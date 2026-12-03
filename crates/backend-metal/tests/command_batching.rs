@@ -1,26 +1,18 @@
-//! `MetalContext` のコマンドバッファ共有バッチ（イシュー #1017・
-//! `docs/backend-metal-command-batching-design.md`）の実機回帰テスト。
+//! `MetalContext` のコマンドバッファ共有バッチ（`docs/backend-metal-command-batching-design.md`）の
+//! 実機回帰テスト。
 //!
-//! `context.rs::MetalContext::encode`／`flush`／`synchronize` は
-//! `pub(crate)`／内部限定のため、本テスト（クレート外の統合テスト）
-//! からは直接呼べない。代わりに、実際にバッチを積む唯一の公開経路
-//! である [`BackendOps::sgd_step_device_tracked`]（`ops.rs::
-//! MetalBackendOps` のオーバーライド）を連続呼び出しし、間に
-//! `download`（暗黙の `synchronize`）を挟まないことで「1 コマンド
-//! バッファに複数 dispatch が積まれ、ホスト実体化まで待たれない」
-//! 経路を exercise する。GPU fault のような決定的な実行時エラーは
-//! 実機でも再現不能なため、失敗伝播（`batch_state::propagate_failure`）
-//! 自体は `crates/tensor-core/src/dispatch_failure.rs`・
-//! `crates/backend-metal/src/batch_state.rs`・
-//! `crates/autodiff/src/optim/device_store.rs` の単体テスト（Linux で
-//! 実行）で検証済みであり、本ファイルは「正しさ」（数値一致・実行順序）
-//! のみを実機で確認する（PR 本文にも明記）。
+//! `context.rs::MetalContext::encode`／`flush`／`synchronize` は `pub(crate)` で統合テストから呼べない。
+//! 代わりに、バッチを積む唯一の公開経路 [`BackendOps::sgd_step_device_tracked`]（`ops.rs::MetalBackendOps` の
+//! オーバーライド）を連続呼び出しし、間に `download`（暗黙の `synchronize`）を挟まないことで
+//! 「1 コマンドバッファに複数 dispatch が積まれ、ホスト実体化まで待たれない」経路を exercise する。
+//! GPU fault のような実行時エラーは実機でも再現不能なため、失敗伝播（`batch_state::propagate_failure`）は
+//! `crates/tensor-core/src/dispatch_failure.rs`・`crates/backend-metal/src/batch_state.rs`・
+//! `crates/autodiff/src/optim/device_store.rs` の単体テスト（Linux）で検証し、本ファイルは
+//! 数値一致・実行順序だけを実機で確認する。
 //!
-//! `cfg(target_os = "macos")` は `crates/backend-metal/tests/
-//! sgd_device_parity.rs` と同じ理由（`MetalBackendOps` 自体が
-//! `cfg(target_os = "macos")` ゲート）で付ける。各 `#[test]` は理由付き
-//! `#[ignore]` で通常 CI（GitHub ホステッド ubuntu-latest。Metal 実機
-//! 非搭載）から除外し、macOS 実機で明示指定したときのみ実行する:
+//! `cfg(target_os = "macos")` は `MetalBackendOps` 自体が macOS ゲートのため付ける
+//! （`sgd_device_parity.rs` と同じ）。各 `#[test]` は理由付き `#[ignore]` で通常 CI から除外し、
+//! macOS 実機で明示指定したときのみ実行する:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture
@@ -249,29 +241,19 @@ fn dispatch_sync_callers_unchanged_regression_is_covered_elsewhere() {
     // 意図的な no-op（モジュール冒頭コメント参照）。
 }
 
-/// イシュー #1099 の核心となる回帰テスト: プールのフリーリスト命中
-/// （`MemoryOps::alloc_zeroed` → `pool::MetalAllocator::alloc_inner` の
-/// zero-on-reuse 経路）が、**open な（未 commit の）バッチが存在する
-/// 状態**で発生しても `MetalContext::synchronize()`（`waitUntilCompleted`）
-/// を発火させないこと・再利用バッファが正しく全ゼロであることを、
-/// 診断カウンタ（`fandhe_ai_backend_metal::
-/// __diagnostic_batch_counters_snapshot`。`#[doc(hidden)]` のテスト・
-/// 診断専用 API）で確認する。
+/// 回帰テスト: プールのフリーリスト命中（`MemoryOps::alloc_zeroed` → `pool::MetalAllocator::alloc_inner` の
+/// zero-on-reuse 経路）が、open な（未 commit の）バッチがある状態で発生しても
+/// `MetalContext::synchronize()`（`waitUntilCompleted`）を発火させないこと、再利用バッファが全ゼロであることを、
+/// 診断カウンタ（`fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot`。`#[doc(hidden)]`）で確認する。
 ///
 /// 手順:
-/// 1. `alloc_zeroed` で確保したバッファを、どのバッチも open していない
-///    状態で drop する（即時 `put()` 経路。設計文書 §3.3「Metal」）→
+/// 1. `alloc_zeroed` したバッファを、open バッチが無い状態で drop する（即時 `put()` 経路）。
 ///    同じサイズクラスのフリーリストへ 1 エントリが載る。
-/// 2. `sgd_step_device_tracked` を 1 回呼んで **待たない** dispatch を
-///    encode し、`open` バッチを作る（`download` 等の同期点を挟まない）。
-/// 3. open バッチが存在する状態のまま `alloc_zeroed` を再度呼ぶ →
-///    手順 1 のフリーリストにヒットし zero-on-reuse 経路を通る。
-///    **#1099 適用前はここで無条件 `synchronize()` が発火し、手順 2 の
-///    open バッチが flush・待機されていた**（SGD バッチング無効化の
-///    直接原因。イシュー本文・設計文書 §4.2 参照）。適用後は同期しない
-///    ため `wait_until_completed` カウンタは手順 3 の前後で不変のはず。
-/// 4. `download` で最終同期し、再利用バッファが全ゼロであること・SGD
-///    の更新結果が正しいこと（REQ-2 複合判定）を確認する。
+/// 2. `sgd_step_device_tracked` を 1 回呼んで待たない dispatch を encode し、open バッチを作る
+///    （`download` 等の同期点を挟まない）。
+/// 3. open バッチが残ったまま `alloc_zeroed` を再度呼び、フリーリストにヒットして zero-on-reuse 経路を通す。
+///    同期しないはずなので `wait_until_completed` カウンタは手順 3 の前後で不変（設計文書 §4.2）。
+/// 4. `download` で最終同期し、再利用バッファが全ゼロで SGD の更新結果が正しいこと（REQ-2 複合判定）を確認する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn pool_reuse_zero_fill_does_not_synchronize_open_batch() {

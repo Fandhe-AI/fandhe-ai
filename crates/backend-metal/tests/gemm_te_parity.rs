@@ -1,28 +1,21 @@
-//! `gemm_simdgroup_tiled_te`（`thread_elements()` 方式 BlockMMA 候補
-//! カーネル。イシュー #1693・親 #1586）の全形状 × 転置 4 パターンの
+//! `gemm_simdgroup_tiled_te`（`thread_elements()` 方式 BlockMMA 候補カーネル）の全形状 × 転置 4 パターンの
 //! parity 確認・本番 `gemm_simdgroup_tiled` との bit 一致・非 staged 拒否。
 //!
-//! 本候補は既存の `MetalGemm::pipeline_for_tile`（classic 経路）自身が
-//! `mma_frag_load` フィールド（`MetalGemm::new_with_mma_frag_load` で
-//! 明示できる instance ゲート）に応じてカーネル関数名を切り替える設計
-//! （`crates/backend-metal/src/gemm.rs::pipeline_for_tile` 冒頭コメント
-//! 参照）のため、専用の dispatch 関数は持たない。本ファイルは
-//! `ThreadElements` インスタンスに対して既存の本番公開入口
-//! （`dispatch_strided_tiled_prepared`・`dispatch_variant`）をそのまま
-//! 呼ぶことで候補カーネルを検証する（`tests/gemm_strided_parity.rs` と
-//! 同型の構成）。
+//! 候補は `MetalGemm::pipeline_for_tile`（classic 経路）が `mma_frag_load` フィールド
+//! （`MetalGemm::new_with_mma_frag_load` で明示できる instance ゲート）に応じてカーネル関数名を切り替える
+//! 設計（`crates/backend-metal/src/gemm.rs::pipeline_for_tile` 冒頭参照）のため専用の dispatch 関数を持たない。
+//! `ThreadElements` インスタンスに既存の公開入口（`dispatch_strided_tiled_prepared`・`dispatch_variant`）を
+//! 呼んで検証する（`tests/gemm_strided_parity.rs` と同型）。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。全ケース
-//! `#[ignore]`（実機依存テストの分離。`.claude/rules/coding-rust.md`）。
-//! 実行するには macOS 実機で以下を叩く:
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。全ケース `#[ignore]`
+//! （`.claude/rules/coding-rust.md`）:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release --test gemm_te_parity \
 //!   -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! **性能実測・本番結線可否判断は兄弟イシュー #1694 のスコープ**
-//! （`docs/perf/metal-gemm-thread-elements-candidate.md`）。
+//! 性能実測・本番結線可否の判断は #1694 のスコープ（`docs/perf/metal-gemm-thread-elements-candidate.md`）。
 
 #![cfg(target_os = "macos")]
 

@@ -1,57 +1,23 @@
-//! CPU-Metal ペアの数値一致回帰テスト: f16 `gemm_simdgroup_f16`
-//! （TASK-8.3b・#156）。
+//! CPU-Metal ペアの数値一致回帰テスト: f16 `gemm_simdgroup_f16`。
 //!
-//! `tests/cpu_metal_parity.rs`（f32・TASK-2.2c）と同じ判定基盤
-//! （`fandhe_ai_backend_cpu::assert_parity`。REQ-2 統一複合判定「相対誤差 1e-3 未満
-//! または 絶対誤差 1e-5 未満」の唯一の実体）を使うが、参照実装との比較
-//! 方法は CUDA 側 f16 WMMA パリティテスト
-//! （`crates/backend-cuda/tests/cpu_cuda_wmma_parity.rs`）の方式を移植する
-//! （実装計画 §4.2 の指示・advisor 助言: 「Metal パリティテストが参照値
-//! 構築で CUDA 版と異なると reviewer に弾かれる」）。
+//! `tests/cpu_metal_parity.rs`（f32）と同じ判定基盤（`fandhe_ai_backend_cpu::assert_parity`。REQ-2 統一
+//! 複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の唯一の実体）を使い、参照値の構築は CUDA 側 f16 WMMA
+//! パリティテスト（`crates/backend-cuda/tests/cpu_cuda_wmma_parity.rs`）の 3 段階に揃える。
 //!
-//! # 参照実装との比較方法（`cpu_cuda_wmma_parity.rs` と同一の 3 段階）
+//! 1. f16 入力を f32 化し `fandhe_ai_backend_cpu::matmul_reference_fma`（FMA 契約の唯一の参照点）で参照値を計算する。
+//! 2. 参照値を f16 経由で丸める（カーネルの `simdgroup_store` による half エピローグ store と同じ量子化を
+//!    ホスト側で再現し、丸め方式の差ではなく計算経路の差だけを判定対象にする）。
+//! 3. GPU 出力（f16）・丸め済み参照値（f16→f32）の双方を f32 化して `assert_parity` へ渡す。
 //!
-//! 1. f16 入力を f32 化し `fandhe_ai_backend_cpu::matmul_reference_fma`（FMA 契約の
-//!    唯一の参照点）で参照値を計算する。
-//! 2. 参照値を f16 経由で丸める（カーネルの `simdgroup_store` による half
-//!    エピローグ store と同じ量子化をホスト側でも再現し、丸め方式の差では
-//!    なく計算経路の差のみを判定対象にする。CUDA 版の `__float2half` と
-//!    同じ役割）。
-//! 3. GPU 出力（f16）・丸め済み参照値（f16→f32）の双方を f32 化して
-//!    `assert_parity` へ渡す。
-//!
-//! # f16 適用の位置づけ（`cpu_cuda_wmma_parity.rs` 冒頭コメントと同じ整理）
-//!
-//! 本ファイルは #156 の受け入れ条件「実測記録が残されている」に対応する
-//! 実測手段の一部であり、`gemm_simdgroup_f16` 経路
-//! （[`fandhe_ai_backend_metal::MetalGemm::dispatch_f16_unverified`]）にのみ複合判定を
-//! 適用する明示的な例外として扱う（他の f16 経路一般を対象化するものでは
-//! ない）。
-//!
-//! # 累算精度契約（`shaders/gemm.metal::gemm_simdgroup_f16` と同一の注意）
-//!
-//! `gemm_simdgroup_f16` は A・B に `simdgroup_half8x8`、アキュムレータに
-//! `simdgroup_float8x8`（f32 累算）を使う（カーネル冒頭コメント参照）。
-//! イシュー #380 の Apple Silicon 実機 spike で「A/B=half・アキュムレータ=
-//! float の混在オーバーロードは実在するが `simdgroup_store` は float→half
-//! 直接変換に非対応」と判明し、f32 累算 + スレッド単位 half 変換の
-//! 2 段エピローグへ変更済み（実装計画時点の half 統一からの変更）。CUDA 側
-//! WMMA f16（`f32.f16.f16.f32`。f32 累算）と精度契約が整合する。実機実測
-//! （M4 Max・macOS 26.6）で本ファイル 6 件全件が複合判定 green であることを
-//! 確認済み（`docs/backend-metal-real-device-testing.md`）。
-//!
-//! # 実行環境
-//!
-//! `tests/cpu_metal_parity.rs` と同じく `#![cfg(target_os = "macos")]` で
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（self-hosted・
-//! Linux）ではコンパイル対象外になる。全ケース `#[ignore]` とし、
-//! `cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture` で
-//! 実行する（K=4096 ストレスケースは debug では遅いため release 推奨）。
-//! CUDA 側のような「環境適応型スモーク」（`#[ignore]` なしで通常 CI 実行）
-//! は設けない: Metal は self-hosted Linux runner 上に実機がなく
-//! `#![cfg(target_os = "macos")]` によりそもそも Linux でコンパイルされない
-//! ため、CUDA の「ドライバ非搭載を実行時検出して early return」という
-//! 環境適応パターンが成立しない（`tests/cpu_metal_parity.rs` と同じ制約）。
+//! - 適用範囲: `gemm_simdgroup_f16` 経路（[`fandhe_ai_backend_metal::MetalGemm::dispatch_f16_unverified`]）
+//!   にだけ複合判定を適用する明示的な例外（他の f16 経路一般を対象化するものではない）。
+//! - 累算精度契約: A・B は `simdgroup_half8x8`、アキュムレータは `simdgroup_float8x8`（f32 累算）。
+//!   `simdgroup_store` は float→half 直接変換に非対応のため f32 累算 + スレッド単位 half 変換の 2 段
+//!   エピローグとし、CUDA 側 WMMA f16（f32 累算）と精度契約が整合する。実機（M4 Max）で全 6 件が複合判定 green
+//!   （`docs/backend-metal-real-device-testing.md`）。
+//! - 実行環境: `#![cfg(target_os = "macos")]` で macOS 実機でのみコンパイル・実行する。全ケース `#[ignore]` とし
+//!   `cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture` で流す（K=4096 は release 推奨）。
+//!   CUDA 側のような環境適応型スモークは設けない（Linux では `cfg` によりコンパイルされない）。
 
 #![cfg(target_os = "macos")]
 
@@ -181,9 +147,8 @@ fn f16_dispatch_is_bit_deterministic_across_runs() {
     );
 }
 
-/// `MetalGemm::dispatch_f16_prepared_unverified` の入力検証回帰（PR #346 codex-review
-/// P1-1 指摘）。呼び出し元が公開コンストラクタ（`MetalHalfBuffer::
-/// new_with_data`/`new_zeroed`）で確保した任意長のバッファを渡せるため、
+/// `MetalGemm::dispatch_f16_prepared_unverified` の入力検証回帰。
+/// 呼び出し元が公開コンストラクタ（`MetalHalfBuffer::new_with_data`/`new_zeroed`）で確保した任意長のバッファを渡せるため、
 /// `a_buf`/`b_buf`/`c_buf` の実長が実効次元（m_eff*k_eff 等）と一致しない
 /// 場合・実効次元が 8 の倍数でない場合にエンコード前でエラーを返し、
 /// Metal カーネルへ到達しないことを確認する。

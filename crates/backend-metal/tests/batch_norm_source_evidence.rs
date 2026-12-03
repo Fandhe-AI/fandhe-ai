@@ -70,14 +70,10 @@ fn train_kernel_uses_persistent_threadgroup_loop_over_channels() {
     );
 }
 
-/// train カーネルのチャネル走査ループ・要素走査ループ（パス 1〜3）は
-/// いずれもループ変数を `ulong`（64-bit）にしている（`uint` の
-/// ままだと `m`／`c` が `u32::MAX` 近傍の受理形状で
-/// `i += BATCH_NORM_SIMD_WIDTH` や `ch += grid_size` が折り返し、
-/// ループが終了しない・GPU がハングしうる。codex-review・Cursor
-/// Bugbot 指摘）。`channel_index_macro_uses_64bit_arithmetic_to_avoid_overflow`
-/// は添字計算の overflow 安全性、本テストはループ終了条件の
-/// overflow 安全性をロックする（別の懸念）。
+/// train カーネルのチャネル走査ループ・要素走査ループ（パス 1〜3）はいずれもループ変数を `ulong`（64-bit）にする。
+/// `uint` のままだと `m`／`c` が `u32::MAX` 近傍の受理形状で `i += BATCH_NORM_SIMD_WIDTH` や `ch += grid_size` が
+/// 折り返し、ループが終了せず GPU がハングしうる。`channel_index_macro_uses_64bit_arithmetic_to_avoid_overflow`
+/// は添字計算の overflow 安全性、本テストはループ終了条件の overflow 安全性をロックする（別の懸念）。
 #[test]
 fn channel_and_element_loops_use_64bit_counters_to_avoid_wraparound() {
     let occurrences = BATCH_NORM_METAL_SOURCE
@@ -275,20 +271,15 @@ fn extract_fn_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// [`bn_f64_*`]（本ファイル）の各関数本体が [`ln_f64_*`]
-/// （`layer_norm.metal`）の対応する関数本体と接頭辞以外で逐語一致する
-/// ことを固定する（`shaders/batch_norm.metal` 冒頭コメント「soft-f64
-/// プリミティブ」の複製契約。`layer_norm.metal` を変更した場合に本
-/// ファイルへの追従漏れを検出するドリフトガード）。
+/// [`bn_f64_*`]（本ファイル）の各関数本体が [`ln_f64_*`]（`layer_norm.metal`）の対応する関数本体と
+/// 接頭辞以外で逐語一致することを固定する（`shaders/batch_norm.metal` 冒頭「soft-f64 プリミティブ」の複製契約。
+/// `layer_norm.metal` の変更への追従漏れを検出するドリフトガード）。
 ///
-/// シグネチャ文字列の存在だけでなく、[`extract_fn_body`] で波括弧
-/// 対応から抽出した**関数本体そのもの**を（接頭辞置換後の）
-/// `layer_norm.metal` 側と突き合わせる（PR #1881 codex-review 指摘:
-/// 従来はシグネチャの存在確認のみで、関数名さえ残っていれば本体の
-/// 丸め処理・演算が変更されても検出できなかった）。
+/// シグネチャ文字列の存在だけでなく、[`extract_fn_body`] で波括弧対応から抽出した関数本体そのものを
+/// （接頭辞置換後の）`layer_norm.metal` 側と突き合わせる（関数名さえ残っていれば本体の丸め処理・演算が
+/// 変更されても検出できないシグネチャ確認だけの検査を避けるため）。
 ///
-/// 比較対象の関数名一覧（`clz64` は接頭辞のみ・他は `f64`／構造体名も
-/// 含めて機械的に置換して比較する）。
+/// 比較対象の関数名一覧（`clz64` は接頭辞のみ・他は `f64`／構造体名も含めて機械的に置換して比較する）。
 #[test]
 fn bn_f64_primitives_match_ln_f64_primitives_verbatim_modulo_prefix() {
     // `layer_norm.metal` 側の関数本体を接頭辞置換して

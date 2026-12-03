@@ -96,24 +96,16 @@ impl MetalSgd {
 
     /// SGD 1 ステップを in-place で実行する（readback なし）。
     ///
-    /// `param`／`grad` は同じ要素数を要求する（呼び出し元
-    /// `ops.rs::MetalBackendOps::sgd_step_device` が shape 検証済みの
-    /// バッファを渡す契約）。`velocity` は momentum 有効時のみ `Some` を
-    /// 要求する。`numel == 0` の場合はディスパッチ自体を回避する
-    /// （`elementwise.rs::MetalElementwise::run_binary` と同じ理由）。
-    ///
-    /// イシュー #1017（コマンドバッファ共有）で `token` の有無によって
-    /// 同期方式を分岐する（PR #1057 レビュー指摘。既存公開 API
-    /// `BackendOps::sgd_step_device`〈`token: None`〉の同期契約を壊さない
-    /// ため）: `token` が `None`（`ops.rs::MetalBackendOps::
-    /// sgd_step_device` 経由）の場合は `encode` 直後に本メソッド内で
-    /// `ctx.synchronize()` まで行い、復帰時点で GPU 実行の完了・成否
-    /// （`Result`）を呼び出し元へ返す（従来の `ctx.dispatch_sync` と
-    /// 同じ「1 呼び出し = 完了保証」契約）。`token` が `Some`（`ops.rs::
-    /// MetalBackendOps::sgd_step_device_tracked` 経由）の場合はバッチ化
-    /// のため待たず、実行時エラーは `ctx.encode` と同一ロック区間で
-    /// バッチへ登録した `token` へ、後続の `ctx.synchronize()`（ホスト
-    /// 実体化時）が検出した際に書き込まれる（非同期契約）。
+    /// - 前提: `param`／`grad` は同じ要素数（呼び出し元 `ops.rs::MetalBackendOps::sgd_step_device` が
+    ///   shape 検証済みのバッファを渡す）。`velocity` は momentum 有効時のみ `Some`。`numel == 0` は
+    ///   ディスパッチ自体を回避する（`elementwise.rs::MetalElementwise::run_binary` と同じ理由）。
+    /// - 同期方式は `token` の有無で分岐する（既存公開 API `BackendOps::sgd_step_device` の同期契約を
+    ///   壊さないため）。
+    ///   - `None`（`sgd_step_device` 経由）: `encode` 直後に `ctx.synchronize()` まで行い、復帰時点で
+    ///     GPU 実行の完了・成否（`Result`）を返す（「1 呼び出し = 完了保証」）。
+    ///   - `Some`（`sgd_step_device_tracked` 経由）: バッチ化のため待たない。実行時エラーは `ctx.encode` と
+    ///     同一ロック区間でバッチへ登録した `token` へ、後続の `ctx.synchronize()`（ホスト実体化時）が検出した際に
+    ///     書き込まれる（非同期契約）。
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,

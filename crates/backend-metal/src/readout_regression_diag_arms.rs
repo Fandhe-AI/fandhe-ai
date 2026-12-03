@@ -1,61 +1,23 @@
-//! `readout_regression_diag_tests_1695.rs`（Metal 実機依存の診断テスト
-//! 本体）が使う 4 腕の定義・純関数ヘルパ（イシュー #1695。CUDA 側
-//! `crates/backend-cuda/src/readout_regression_diag_tests_1436.rs`
-//! （イシュー #1436）と同型の腕構成を Metal へ移植する）。
+//! `readout_regression_diag_tests_1695.rs`（Metal 実機依存の診断テスト本体）が使う 4 腕の定義と
+//! 純関数ヘルパ。CUDA 側 `crates/backend-cuda/src/readout_regression_diag_tests_1436.rs` と
+//! 同型の腕構成を Metal へ移植したもの。
 //!
-//! # `objc2` 系 FFI に触れない理由（`gather_scatter_model`／`soft_f64`
-//! と同じ配置判断）
-//!
-//! 本モジュールが定義する型・関数はいずれも `Vec<f32>` 等の純粋な
-//! ホスト側データのみを扱い、Metal デバイス・バッファへは一切触れない
-//! （実機呼び出しは `readout_regression_diag_tests_1695.rs` 側が担う）。
-//! そのため `cfg(target_os = "macos")` を付けず、Linux（本実装環境・CI）
-//! でも単体テストが回る。`pub` にしない理由: crates.io 公開クレートの
-//! 公開 API 面へ診断専用の型を増やさないため（`compat-api-scope.md`
-//! §0「`facade` が唯一のサポートされる公開 API 面」）。`#[cfg(test)]`
-//! にする理由: 非 test ビルドで `dead_code` にならないようにするため
-//! （本モジュールの全項目は Linux 側 `mod tests` と macOS 側の診断
-//! テスト本体からのみ参照される）。
-//!
-//! # 4 腕の定義（#1436 からの移植・Metal 向け再解釈）
-//!
-//! Metal は UMA（統合メモリ）のため CUDA の「D2H（`clone_dtoh`／
-//! `memcpy_dtoh`）」に相当する明示転送は存在せず、`MetalBuffer::
-//! read_to_vec`（`contents()` からの memcpy。`buffer.rs` 参照）が
-//! その対応物になる（`docs/perf/metal-gemm-reuse-phase-breakdown.md`
-//! の `readback` 区間定義と同じ整理）。
-//!
-//! - `LegacyToVec`（`bench-fandhe` legacy readout の再現）: `read_to_vec`
-//!   で 1 本目を受け取り、`to_vec()` で 2 本目を確保して読み出し、
-//!   2 本目を drop する。1 本目は `keep_alive` で保持する
-//! - `BorrowedKeepAlive`（`bench-fandhe` borrowed readout の再現）:
-//!   `read_to_vec` が返す `Vec` を直接読み出し、追加確保・free なしで
-//!   `keep_alive` へ積む
-//! - `BorrowedWithDummyAllocFree`: `BorrowedKeepAlive` と同じ読み出しに
-//!   加え、読み出し後に同サイズ `Vec` を確保・全要素へ書き込み・即 drop
-//!   する（「2 本目のコピー」と「アロケータへの free 副作用」を分離する
-//!   対照腕）
-//! - `PretouchedReusedDest`: 計測外で 1 回だけ確保し全要素を明示書き込み
-//!   （事前タッチ）した宛先 `Vec` へ `MetalBuffer::read_into_slice`
-//!   （`buffer.rs` に本イシューで追加した `#[cfg(test)]` 限定ヘルパ。
-//!   `read_to_vec` と異なり確保を伴わない memcpy）し、読み出し後にその
-//!   内容を `keep_alive` 用の別 `Vec` へ copy-out する
-//!
-//! CUDA 版の 5 腕目 `PretouchedFreshDest`（CUDA 本番の是正
-//! `ReadbackDest::PretouchedFresh`〈#1437〉に対応する腕）は、Metal 側に
-//! 対応する本番機構が存在しないため本イシューでは移植しない（意図的な
-//! スコープ判断。イシュー本文の 4 腕限定に従う）。
-//!
-//! # 機構仮説は中立表現に留める
-//!
-//! CUDA 側モジュール冒頭コメントの機構説明（glibc の `M_MMAP_THRESHOLD`
-//! 動的適応・`MALLOC_MMAP_THRESHOLD_` 確証実験）は glibc 固有であり、
-//! M4 Max（macOS・libmalloc）にそのまま適用できる保証はない。本モジュール
-//! およびそれを使う診断テストの doc comment は「keep-alive により
-//! `read_to_vec` の宛先が毎回 first-touch ページになるか、legacy の
-//! free-and-reuse で既タッチページが再利用されるか」という中立な仮説に
-//! 留め、機構確認・アロケータ環境変数実験は実機実測（イシュー #1696）へ
-//! 委ねる。
+//! - 配置: `Vec<f32>` 等のホスト側データだけを扱い Metal デバイスへ触れないため、
+//!   `cfg(target_os = "macos")` を付けず Linux でも単体テストが回る。`pub` にしないのは
+//!   診断専用の型を公開 API 面へ増やさないため（`compat-api-scope.md` §0）、`#[cfg(test)]` にするのは
+//!   非 test ビルドで `dead_code` にしないため。
+//! - 4 腕: Metal は UMA で明示 D2H 転送が無く、`MetalBuffer::read_to_vec`（`contents()` からの memcpy）が
+//!   その対応物になる（`docs/perf/metal-gemm-reuse-phase-breakdown.md` の `readback` 区間と同じ整理）。
+//!   - `LegacyToVec`: `read_to_vec` で 1 本目（`keep_alive` で保持）を受け、`to_vec()` の 2 本目を
+//!     読み出して drop する。
+//!   - `BorrowedKeepAlive`: `read_to_vec` の `Vec` を直接読み出し、追加確保・free なしで `keep_alive` へ積む。
+//!   - `BorrowedWithDummyAllocFree`: `BorrowedKeepAlive` に加え、同サイズ `Vec` を確保・全要素書き込み・
+//!     即 drop する（2 本目のコピーとアロケータの free 副作用を分離する対照腕）。
+//!   - `PretouchedReusedDest`: 計測外で確保・事前タッチした宛先へ `MetalBuffer::read_into_slice`
+//!     （`#[cfg(test)]` 限定。確保を伴わない memcpy）し、`keep_alive` 用の別 `Vec` へ copy-out する。
+//! - CUDA 版の `PretouchedFreshDest` は Metal に対応する本番機構が無いため移植しない。
+//! - 機構仮説は中立に留める: CUDA 側の glibc `M_MMAP_THRESHOLD` の説明は macOS（libmalloc）へそのまま
+//!   適用できる保証がない。機構確認・アロケータ環境変数実験は実機実測（#1696）へ委ねる。
 
 /// 読み出し方式 4 腕（本ファイル冒頭「4 腕の定義」参照）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +72,7 @@ pub(crate) fn pretouched_host_vec_f32(numel: usize) -> Vec<f32> {
 ///
 /// 書き込み結果を一度も読み出さない dead store はコンパイラ最適化で除去
 /// されうるため、確保・書き込みの両方を [`std::hint::black_box`] で観測
-/// 境界に包み除去を防ぐ（CUDA 側 #1442 レビュー指摘対応を踏襲）。
+/// 境界に包み除去を防ぐ（CUDA 側と同じ）。
 pub(crate) fn dummy_alloc_touch_free(numel: usize) {
     let mut dummy: Vec<f32> = std::hint::black_box(vec![0.0f32; numel]);
     for (i, x) in dummy.iter_mut().enumerate() {

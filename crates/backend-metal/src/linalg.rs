@@ -1,39 +1,22 @@
-//! Metal 線形代数（LU 系: `solve`・`inv`・`det`、および `cholesky`・`qr`）の
-//! 内部 opt-in ゲート・入力検証・ホスト後処理・scale/ssq ノルム（イシュー
-//! #2676・親イシュー #2672・設計判断記録 `docs/backend-gpu-linalg-decision.md`
-//! §3〜§7）。
+//! Metal 線形代数（LU 系: `solve`・`inv`・`det`、および `cholesky`・`qr`）の内部 opt-in ゲート・
+//! 入力検証・ホスト後処理・scale/ssq ノルム（設計判断記録 `docs/backend-gpu-linalg-decision.md` §3〜§7）。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! - `ops.rs::MetalBackendOps::{linalg_inv, linalg_solve, linalg_det,
-//!   linalg_cholesky, linalg_qr}` が [`gpu_linalg_enabled`] と検証関数を
-//!   呼ぶ。ゲートが OFF（既定）なら従来どおり `BackendError::Unsupported`
-//!   を返し、`Var` 側がホスト `f64` 参照実装へフォールバックする既存契約を
-//!   保つ。
-//! - 本モジュールは `objc2` 系 FFI に触れないため `cfg(target_os = "macos")`
-//!   を付けず、Linux（CI）でも単体テストが回る（`split_k_runtime` と同じ判断）。
-//! - [`lu_diag_product`]・[`qr_finalize`] 等は `backend-cpu/src/linalg.rs` の
-//!   同名処理と同一演算列の意図的複製（`backend-cpu` は dev-dependency のみ
-//!   でクレート間依存を作らない。設計記録 §3）。
-//! - [`scale_ssq_norm_f32`] は QR の Householder ノルム用（LAPACK SLASSQ 系。
-//!   要素の二乗を直接作らず overflow を避ける。設計記録 §3）で、
-//!   `shaders/linalg.metal` の同名関数と演算列を一致させる。
-//!
-//! # 公開範囲
-//!
-//! 本モジュールは `backend-metal` 内 `pub`。`facade` は `fandhe_ai::set_metal_gpu_linalg_enabled`／
-//! `metal_gpu_linalg_enabled` で 1 行委譲により公開する（イシュー #3405。`pub use` による
-//! 再公開はしない。`crates/facade/tests/api_surface.rs` の正ガードで機械固定。公開形の
-//! 正は設計記録 §11）。
-//!
-//! # カーネル起動（Stage B。イシュー #3137）
-//!
-//! 起動は `linalg_kernel.rs` が `encoder_args`（`setBuffer`／`setBytes` の `unsafe` を
-//! 集約した共有ヘルパー。監査記録 `docs/gpu-linalg-kernel-launch-unsafe-audit.md`
-//! §3 案 A）経由で行い、`ops.rs` がゲート ON の非空入力で実起動する。本モジュールの
-//! 純関数（`decode_*_status`・[`det_from_lu`]・[`clamp_tg_width`]・
-//! [`validate_launch_stride_headroom`]）はデバイス読み戻し後の `status` 写像と起動前
-//! 検証の判定ロジックを持ち、Linux でも単体テストが回る（判定を `ops.rs` に重複させない）。
+//! - 呼び出し: `ops.rs::MetalBackendOps::{linalg_inv, linalg_solve, linalg_det, linalg_cholesky,
+//!   linalg_qr}` が [`gpu_linalg_enabled`] と検証関数を呼ぶ。ゲート OFF（既定）なら
+//!   `BackendError::Unsupported` を返し、`Var` 側がホスト `f64` 参照実装へフォールバックする契約を保つ。
+//! - 配置: `objc2` 系 FFI に触れないため `cfg(target_os = "macos")` を付けず、Linux（CI）でも単体テストが回る。
+//! - [`lu_diag_product`]・[`qr_finalize`] 等は `backend-cpu/src/linalg.rs` の同名処理と同一演算列の
+//!   意図的複製（`backend-cpu` は dev-dependency のみでクレート間依存を作らない。設計記録 §3）。
+//! - [`scale_ssq_norm_f32`] は QR の Householder ノルム用（LAPACK SLASSQ 系。二乗を直接作らず
+//!   overflow を避ける）で、`shaders/linalg.metal` の同名関数と演算列を一致させる。
+//! - 公開: `backend-metal` 内 `pub`。`facade` は `fandhe_ai::set_metal_gpu_linalg_enabled`／
+//!   `metal_gpu_linalg_enabled` で 1 行委譲により公開する（`pub use` で再公開しない。
+//!   `crates/facade/tests/api_surface.rs` が機械固定。公開形の正は設計記録 §11）。
+//! - カーネル起動: `linalg_kernel.rs` が `encoder_args`（`setBuffer`／`setBytes` の `unsafe` を集約した
+//!   共有ヘルパー。監査記録 `docs/gpu-linalg-kernel-launch-unsafe-audit.md` §3 案 A）経由で行う。
+//!   本モジュールの純関数（`decode_*_status`・[`det_from_lu`]・[`clamp_tg_width`]・
+//!   [`validate_launch_stride_headroom`]）は読み戻し後の `status` 写像と起動前検証の判定を持ち、
+//!   Linux でも単体テストが回る（判定を `ops.rs` に重複させない）。
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 

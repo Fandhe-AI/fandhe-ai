@@ -1,63 +1,23 @@
-//! split-K 2 パス GEMM（イシュー #1474。#1516 で `dispatch_auto` へ
-//! 定数ゲート付きで結線済み・既定 ON〈#1515 ADOPT 確定・2026-09-11 ユーザー判断で切替〉）
-//! の AC-2: split 経路（[`fandhe_ai_backend_metal::SplitKRoute::Split`]）
-//! の出力が CPU 参照実装（`matmul_reference_fma`）と一致することを、
-//! `docs/backend-metal-splitk-decision.md` §3 の対象 9 形状 × NN/NT/TN/TT
-//! で確認する受け入れテスト。K 端数（`tile.bk` の非整除）を含む追加形状
-//! `(64,64,2056)`／`(128,128,2064)` も併せて確認する（イシュー #1474
-//! 計画 §7.2）。
+//! split-K 2 パス GEMM の AC-2: split 経路（[`fandhe_ai_backend_metal::SplitKRoute::Split`]）の出力が
+//! CPU 参照実装（`matmul_reference_fma`）と一致することを、`docs/backend-metal-splitk-decision.md` §3 の
+//! 対象 9 形状 × NN/NT/TN/TT で確認する受け入れテスト。K 端数（`tile.bk` の非整除）を含む追加形状
+//! `(64,64,2056)`／`(128,128,2064)` も確認する。
 //!
-//! **判定方式（実測ベースライン非後退方式。イシュー #1512。承認記録は
-//! `docs/backend-metal-splitk-parity-judgment-decision.md` §7・
-//! 2026-09-10 ユーザー承認）**: 本テストは
-//! `fandhe_ai_backend_cpu::parity::compare` の集計結果（`CompareReport`）を
-//! `crates/backend-metal/tests/common/splitk_parity_baseline.rs::
-//! assert_no_split_k_parity_regression`（CUDA 側 `ParityBaseline` と同型の
-//! 4 指標連言〈`total` 一致・`fail_count`／`mean_abs_diff`／`max_abs_diff`／
-//! `max_rel_err` の非後退〉）で判定する。対象 11 形状すべてへ一律適用する
-//! （承認記録 §3・§7。CUDA 側のような「厳密ゼロ fail 成立形状は厳密判定・
-//! 不成立形状のみ baseline」という形状二分方式は採らない）。
+//! - 判定方式（実測ベースライン非後退方式。承認記録 `docs/backend-metal-splitk-parity-judgment-decision.md` §7）:
+//!   `fandhe_ai_backend_cpu::parity::compare` の `CompareReport` を
+//!   `crates/backend-metal/tests/common/splitk_parity_baseline.rs::assert_no_split_k_parity_regression`
+//!   （CUDA 側 `ParityBaseline` と同型の 4 指標連言〈`total` 一致・`fail_count`／`mean_abs_diff`／
+//!   `max_abs_diff`／`max_rel_err` の非後退〉）で判定する。対象 11 形状すべてへ一律適用し、CUDA 側のような
+//!   形状二分方式は採らない。tolerance 定数（`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`）は変更しない。
+//! - baseline 方式の理由: split-K は K 方向を複数パーティションへ分割して独立に部分和を求め固定順序で結合する
+//!   ため、単一の連続 K ループの classic 経路とは加算の結合順序が異なる。classic 経路は全対象形状で CPU 参照と
+//!   bit 完全一致する一方、split-K は大半の形状で REQ-2 統一複合判定の要素単位 fail が発生する。分割そのものに
+//!   起因する構造的特性で、縮約アルゴリズムの改善では解消できない（`docs/perf/metal-gemm-splitk-two-pass.md` §5）。
+//! - 入口: `crate::tile::should_split_k` の計画を `dispatch_split_k_strided_prepared_with_plan`（明示計画版。
+//!   `gemm.rs::SPLIT_K_NUMERIC_CONTRACT_APPROVED` ゲートの対象外）へ直接渡す。公開入口の到達確認は
+//!   `tests/gemm_splitk_auto_entry_parity.rs` が担う。戻り値が `SplitKRoute::Split` であることを assert し、
+//!   フォールバックによる自明合格を排除する。macOS 実機でのみコンパイル・実行する（`#[ignore]`）。
 //!
-//! 実機実測（M4 Max）では、split-K は K 方向を複数パーティションへ分割し
-//! 独立に部分和を求めてから固定順序で結合するため、単一の連続 K ループで
-//! 求める classic 経路とは加算の結合順序が異なり、丸め誤差の生じ方も異なる
-//! ことを確認している。classic 経路は全対象形状で CPU 参照実装と bit
-//! 完全一致する一方、split-K 経路は対象 11 形状のうち大半で REQ-2 統一
-//! 複合判定の要素単位 fail が発生する（詳細は `docs/perf/metal-gemm-
-//! splitk-two-pass.md` §5 を参照）。この特性は分割そのものに起因する構造的
-//! 特性であり、縮約アルゴリズムの改善だけでは解消できないことを確認済み
-//! （同 §5.2）。
-//!
-//! **経緯（差し戻し→再承認）**: 当初 baseline 方式を実装したが、PR #1496 の
-//! codex-review 指摘（イシュー #1474）により、当時参照していた spec REQ-2
-//! 2026-09-02 追記は TF32/f16 Tensor Core 経路限定であり Metal f32 split-K
-//! への適用拡張には別途ユーザー承認が必要と判明したため、いったん
-//! `assert_parity`（厳密ゼロ fail 判定）へ差し戻した
-//! （`docs/perf/metal-gemm-splitk-two-pass.md` §5.5）。その後イシュー #1511
-//! で適用拡張・baseline 値がユーザー承認され（`docs/backend-metal-splitk-
-//! parity-judgment-decision.md` §7）、本イシュー（#1512）で baseline 方式へ
-//! 再切替した。tolerance 定数（`RELATIVE_TOLERANCE`/
-//! `ABSOLUTE_RESCUE_THRESHOLD`）自体は一貫して変更していない。
-//!
-//! 本テストは `crate::tile::should_split_k` の算出した計画を
-//! `dispatch_split_k_strided_prepared_with_plan`（`tests/
-//! gemm_splitk_bit_match.rs`〈AC-1〉と同じ明示計画版。`gemm.rs::
-//! SPLIT_K_NUMERIC_CONTRACT_APPROVED` ゲートの対象外）へ直接渡す。
-//! 自動判定入口 `dispatch_split_k_strided_prepared`（イシュー #1513 で
-//! `SPLIT_K_NUMERIC_CONTRACT_APPROVED` を `true` へ切替済み・ゲート解除
-//! 完了。`gemm.rs` 該当ドキュメンテーションコメント参照）は本テストの
-//! 対象外で、split-K 経路自体の正しさ検証には明示計画版を使う。公開
-//! 入口自体の到達確認は `tests/gemm_splitk_auto_entry_parity.rs`
-//! （#1513 で新設）が担う。
-//!
-//! いずれのケースも戻り値が `SplitKRoute::Split` であることを assert し、
-//! フォールバック（classic 経路）による自明合格を排除する。
-//!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。`#[ignore]` に
-//! より通常の `cargo test` からは除外される
-//! （`tests/gemm_strided_parity.rs` と同じ方針）。
-//!
-//! 実機実行（Apple Silicon 必須）:
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release --features internal-diagnostics --test gemm_splitk_parity -- --ignored --nocapture
 //! ```

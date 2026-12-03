@@ -109,10 +109,8 @@ fn softmax_uses_exp2_only_not_exp() {
 
 /// softmax の境界外レーン sentinel が有限負値（`-INFINITY` を直接使わない）
 /// であり、かつ sum への寄与が `valid` フラグで明示的にゲートされている
-/// ことをロックする（実装計画 §4.3「境界マスク」・PR #714 codex-review
-/// 是正: sentinel の大小関係のみに依存した暗黙除外は `-f32::MAX` 付近の
-/// 有限入力で sum を汚染しうるため、`valid ? ... : 0.0` の明示ゲートへ
-/// 是正した。`shaders/softmax.metal` ファイル冒頭コメント参照）。
+/// ことをロックする（実装計画 §4.3「境界マスク」。sentinel の大小関係だけに依存した暗黙除外は `-f32::MAX` 付近の
+/// 有限入力で sum を汚染しうるため、`valid ? ... : 0.0` の明示ゲートにする。`shaders/softmax.metal` 冒頭参照）。
 #[test]
 fn softmax_uses_finite_negative_sentinel_not_infinity_and_gates_sum_by_valid() {
     assert!(
@@ -158,19 +156,13 @@ fn rmsnorm_and_softmax_row_base_is_declared_ulong() {
     }
 }
 
-/// 縮約精度契約（§9.9 追補・イシュー #1102。ユーザー承認 2026-09-01）:
-/// RMSNorm の二乗和累算は `f64` アキュムレータ相当の scale/ssq 方式
-/// （overflow-safe な二乗和 + Neumaier 補償和）へ変更したため、単純な
-/// `fma()` 直接蓄積・`v.x * v.x` の直接二乗ではなく `rmsnorm_ssq_add`
-/// ヘルパー（`fabs(v.x)` を渡す。二乗を直接計算しないことが overflow
-/// 安全性の要）の使用をロックする（`.claude/rules/coding-rust.md`
-/// 「正規化統計・勾配の長軸縮約は f64 アキュムレータ（Metal は Kahan
-/// 補償和 f32）で統一する」契約）。単純な Kahan 補償和のみ（`v.x * v.x`
-/// を先に `f32` で計算する実装）は、有限入力（例 `2e20f`）でも二乗が
-/// overflow して `NaN` を生む codex-review 指摘（PR #1120）の再発を防ぐ
-/// ため、`rmsnorm_kahan_add(acc, acc_c, v.x * v.x)` という直接二乗形への
-/// 後退も検出する。正規化出力の積算（`v * rstd * wv` 等）自体の FMA
-/// 契約は本テストの対象外（変更していない）。
+/// 縮約精度契約（§9.9 追補）: RMSNorm の二乗和累算は `f64` アキュムレータ相当の scale/ssq 方式
+/// （overflow-safe な二乗和 + Neumaier 補償和）で、単純な `fma()` 直接蓄積・`v.x * v.x` の直接二乗ではなく
+/// `rmsnorm_ssq_add` ヘルパー（`fabs(v.x)` を渡す。二乗を直接計算しないことが overflow 安全性の要）を
+/// 使うことをロックする（`.claude/rules/coding-rust.md`「正規化統計・勾配の長軸縮約は f64 アキュムレータ
+/// （Metal は Kahan 補償和 f32）で統一する」契約）。Kahan 補償和だけで `v.x * v.x` を先に `f32` で計算すると
+/// 有限入力（例 `2e20f`）でも二乗が overflow して `NaN` になるため、`rmsnorm_kahan_add(acc, acc_c, v.x * v.x)`
+/// という直接二乗形への後退も検出する。正規化出力の積算（`v * rstd * wv` 等）の FMA 契約は本テストの対象外。
 #[test]
 fn rmsnorm_uses_overflow_safe_ssq_for_accumulation() {
     assert!(

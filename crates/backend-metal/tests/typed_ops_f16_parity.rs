@@ -59,16 +59,11 @@ fn gemm_rejects_shape_mismatch_before_touching_device() {
 
 #[test]
 fn gemm_rejects_batched_rank3_input_before_touching_device() {
-    // イシュー #1715 で `matmul_out_shape`（バッチ対応・rank>=3 許容）が
-    // 一般化されたことに伴い、`TypedOps<f16>::gemm`（2 次元専用の GEMM
-    // カーネル入口。`docs/backend-dtype-dispatch-design.md` 同型の他
-    // バックエンド〈CPU/CUDA〉と同じ契約）はカーネル専用の 2 次元厳密版
-    // `gemm_out_shape` で検証しなければならない（PR #1810 codex-review
-    // 指摘）。`matmul_out_shape` のまま呼ぶとバッチ入力の先頭 2 軸を
-    // 誤って m/k として使い、デバイスへ誤った行列寸法で到達しうる
-    // （境界検査の後退）。rank=3 のバッチ入力が
-    // `ShapeError::RankMismatch { expected: 2, .. }` で拒否されることを
-    // 確認し、この後退を回帰検知する。
+    // `matmul_out_shape` はバッチ対応（rank>=3 許容）だが、`TypedOps<f16>::gemm`（2 次元専用の GEMM カーネル入口。
+    // `docs/backend-dtype-dispatch-design.md` 同型の他バックエンド〈CPU/CUDA〉と同じ契約）は 2 次元厳密版の
+    // `gemm_out_shape` で検証しなければならない。`matmul_out_shape` のまま呼ぶとバッチ入力の先頭 2 軸を
+    // 誤って m/k として使い、デバイスへ誤った行列寸法で到達しうる（境界検査の後退）。rank=3 のバッチ入力が
+    // `ShapeError::RankMismatch { expected: 2, .. }` で拒否されることを確認する。
     let ops = MetalBackendOps::new();
     let a = f16_tensor(&[1.0, 2.0, 3.0, 4.0], &[2, 1, 2]);
     let b = f16_tensor(&[1.0, 2.0], &[2, 1]);

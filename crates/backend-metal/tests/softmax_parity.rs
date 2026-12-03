@@ -137,20 +137,15 @@ fn softmax_is_numerically_stable_at_extreme_values() {
     assert_parity("softmax large negative values", &gpu_out, &cpu_out);
 }
 
-/// softmax 事前スケーリングのオーバーフロー・sum 汚染回帰（PR #714
-/// codex-review 指摘の 2 点を同時に検証する）:
+/// softmax 事前スケーリングのオーバーフロー・sum 汚染の回帰:
 ///
-/// 1. `x * log2(e)` を最大値減算より先に適用すると、有限だが `f32::MAX`
-///    付近の入力で `+inf` へオーバーフローし後続の `exp2(inf - inf)` が
-///    `NaN` になっていた（行 0: `f32::MAX` 付近の正の巨大値）。
-/// 2. 範囲外レーンの寄与を sentinel の大小関係のみで暗黙に除外する設計は、
-///    実データが `-f32::MAX` 付近の場合に sentinel と拮抗し sum を汚染
-///    しうる（行 1: `-f32::MAX` 付近の負の巨大値）。
+/// 1. `x * log2(e)` を最大値減算より先に適用すると、`f32::MAX` 付近の有限入力で `+inf` へオーバーフローし
+///    後続の `exp2(inf - inf)` が `NaN` になる（行 0: `f32::MAX` 付近の正の巨大値）。
+/// 2. 範囲外レーンの寄与を sentinel の大小関係だけで暗黙に除外すると、実データが `-f32::MAX` 付近のとき
+///    sentinel と拮抗して sum を汚染しうる（行 1: `-f32::MAX` 付近の負の巨大値）。
 ///
-/// `shaders/softmax.metal` は最大値減算後に `log2(e)` を適用し、かつ
-/// sum への寄与を `valid` フラグで明示的にゲートする構成へ是正済み
-/// 〈ファイル冒頭コメント参照〉。本テストは ±`f32::MAX` 付近の有限値と、
-/// hidden=37（32 の非倍数。SIMD 幅 32 の端数チャンクを強制する）の
+/// `shaders/softmax.metal` は最大値減算後に `log2(e)` を適用し、sum への寄与を `valid` フラグで明示的に
+/// ゲートする。本テストは ±`f32::MAX` 付近の有限値と hidden=37（SIMD 幅 32 の端数チャンクを強制する）の
 /// 組み合わせで実機上の非 NaN・CPU 一致を検証する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]

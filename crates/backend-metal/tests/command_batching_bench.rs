@@ -1,39 +1,20 @@
-//! イシュー #1015（親ツリー）・#1017（実装）・`docs/backend-metal-
-//! command-batching-design.md` §4「期待効果と実機計測計画」の Mac
-//! セッション記入用マイクロベンチ。
+//! `docs/backend-metal-command-batching-design.md` §4「期待効果と実機計測計画」の Mac セッション記入用
+//! マイクロベンチ。
 //!
-//! `crates/backend-metal/tests/command_batching.rs` が正しさ（数値一致・
-//! 実行順序）を検証するのに対し、本ファイルは **#1017 が変更した唯一の
-//! 経路（`BackendOps::sgd_step_device_tracked`）の性能を、変更前の同期
-//! 契約（`BackendOps::sgd_step_device`。呼び出しごとに `encode` +
-//! `ctx.synchronize()` を行う。`ops.rs::MetalBackendOps::
-//! sgd_step_device_tracked` doc「デフォルト実装は `sgd_step_device` へ
-//! 委譲」）と直接比較する**ことで、#1017 の変更を他のイシュー
-//! （#1013・#1023・#1028 等）の効果と混同せず単独に隔離して計測する
-//! （設計文書 §4 は `bench-fandhe --task train --mode reuse` の 5 回計測
-//! 中央値を基準点に挙げるが、その基準点〈crates.io 0.4.0 ピン〉は本
-//! ワークツリーの改善前コードを含まないため #1017 単独の delta を測れ
-//! ない。本ファイルは同一 HEAD 上で「バッチ化した経路」と「バッチ化して
-//! いない経路」を横並びで測ることで、その制約を回避する）。
+//! `crates/backend-metal/tests/command_batching.rs` が正しさを検証するのに対し、本ファイルは
+//! `BackendOps::sgd_step_device_tracked`（バッチ化した経路）の性能を、バッチ化していない同期契約
+//! （`BackendOps::sgd_step_device`。呼び出しごとに `encode` + `ctx.synchronize()`）と同一 HEAD 上で
+//! 横並びに計測し、バッチ化単独の効果を他の変更から隔離する。設計文書 §4 の基準点
+//! （`bench-fandhe --task train --mode reuse`・crates.io 0.4.0 ピン）は改善前コードを含まず
+//! 単独の delta を測れないため。
 //!
-//! `cfg(target_os = "macos")` ＋ 各 `#[test]` の理由付き `#[ignore]` は
-//! `command_batching.rs` と同じ方針。
+//! `cfg(target_os = "macos")` ＋ 各 `#[test]` の理由付き `#[ignore]` は `command_batching.rs` と同じ方針。
 //!
-//! **直列化ガードで安全化済み（イシュー #1550。旧
-//! `--test-threads=1` 必須運用からの変更）**:
-//! [`pool_reuse_interleaved_with_tracked_steps_preserves_batching`] は
-//! プロセスワイド singleton `MetalContext` の診断カウンタ
-//! （`__diagnostic_batch_counters_snapshot`）を読む。既定の並列実行
-//! （`cargo test` は `--test-threads` 未指定だとスレッドプールで
-//! `#[test]` 関数を同時実行する）下では、同一バイナリ内の他テスト
-//! （`command_batching_micro_bench_untracked_vs_tracked`）が同じ
-//! singleton 経由で `encode()` を呼ぶため、カウンタの before/after
-//! 差分が他テストの dispatch で汚染されうる。両テストの冒頭で
-//! `serialize_diagnostic_counter_tests()`（プロセス内 `static Mutex`
-//! ガード。`crates/backend-metal/tests/gemm_splitk_auto_wiring.rs::
-//! RuntimeFlagGuard` と同型）を取得して直列化するため、
-//! `--test-threads=1` なしの既定並列実行でも安全（付けてもロックにより
-//! 無害）。
+//! 直列化ガード: [`pool_reuse_interleaved_with_tracked_steps_preserves_batching`] はプロセスワイド singleton
+//! `MetalContext` の診断カウンタ（`__diagnostic_batch_counters_snapshot`）を読む。並列実行では他テスト
+//! （`command_batching_micro_bench_untracked_vs_tracked`）の `encode()` で before/after 差分が汚染されうるため、
+//! 両テストの冒頭で `serialize_diagnostic_counter_tests()`（プロセス内 `static Mutex`。
+//! `gemm_splitk_auto_wiring.rs::RuntimeFlagGuard` と同型）を取得して直列化する。`--test-threads=1` は不要。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture
@@ -83,9 +64,8 @@ fn sgd_config() -> SgdStepConfig {
     }
 }
 
-/// REQ-2 の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。
-/// `.claude/rules/coding-rust.md`）。非バッチ経路とバッチ経路の最終
-/// パラメータを突き合わせる（codex-review PR #1097 P2 是正）。
+/// REQ-2 の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。`.claude/rules/coding-rust.md`）。
+/// 非バッチ経路とバッチ経路の最終パラメータを突き合わせる。
 fn assert_close(actual: f32, expected: f32, ctx: &str) {
     let abs_diff = (actual - expected).abs();
     let rel_diff = abs_diff / expected.abs().max(1e-12);
@@ -132,15 +112,11 @@ fn run_untracked(ops: &MetalBackendOps, steps: usize) -> (f64, Vec<f32>) {
     (elapsed, values)
 }
 
-/// バッチ経路（`BackendOps::sgd_step_device_tracked`。#1017）で `steps`
-/// 回連続更新した所要秒と、完了後にホストへ実体化した最終パラメータを
-/// 返す。呼び出しごとには待たず（`encode` のみ）、`steps` 回分をまとめて
-/// 1 回の `download`（唯一の同期点。設計文書 §3.5）で完了を確定させる。
-/// `download` の戻り値は計測窓の内側で確定させる必要がある（同期点
-/// そのものであるため。呼び出し元 [`command_batching_micro_bench_untracked_vs_tracked`]
-/// が非バッチ経路の最終パラメータと突き合わせ、100 回更新の反映を検証
-/// する（codex-review PR #1097 P2 是正。従来は戻り値を破棄しており
-/// 反映を未検証のまま計測結果を採用していた）。
+/// バッチ経路（`BackendOps::sgd_step_device_tracked`）で `steps` 回連続更新した所要秒と、完了後にホストへ
+/// 実体化した最終パラメータを返す。呼び出しごとには待たず（`encode` のみ）、`steps` 回分をまとめて
+/// 1 回の `download`（唯一の同期点。設計文書 §3.5）で完了を確定させる。`download` の戻り値は同期点そのものなので
+/// 計測窓の内側で確定させる。呼び出し元 [`command_batching_micro_bench_untracked_vs_tracked`] が
+/// 非バッチ経路の最終パラメータと突き合わせ、100 回更新の反映を検証する。
 fn run_tracked(ops: &MetalBackendOps, steps: usize) -> (f64, Vec<f32>) {
     let mem = ops
         .memory_ops()
@@ -175,12 +151,10 @@ fn run_tracked(ops: &MetalBackendOps, steps: usize) -> (f64, Vec<f32>) {
     (elapsed, values)
 }
 
-/// #1017 の効果を隔離するマイクロベンチ本体。**時間の採用自体は record
-/// only**（`crates/facade/tests/device_param_store_bench.rs` と同じ
-/// 「GPU クロック挙動等の環境揺らぎを hard assert に持ち込まない」方針）
-/// だが、**各 trial の最終パラメータ一致（数値一致複合判定）は hard
-/// assert する**（codex-review PR #1097 P2 是正。バッチ化が結果を壊して
-/// いないことを確認してから時間を採用する）。
+/// バッチ化の効果を隔離するマイクロベンチ本体。時間の採用自体は record only
+/// （`crates/facade/tests/device_param_store_bench.rs` と同じ「GPU クロック挙動等の環境揺らぎを
+/// hard assert に持ち込まない」方針）だが、各 trial の最終パラメータ一致（数値一致複合判定）は
+/// hard assert する（バッチ化が結果を壊していないことを確認してから時間を採用する）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn command_batching_micro_bench_untracked_vs_tracked() {
@@ -198,11 +172,8 @@ fn command_batching_micro_bench_untracked_vs_tracked() {
         let (untracked_elapsed, untracked_values) = run_untracked(&ops, STEPS);
         let (tracked_elapsed, tracked_values) = run_tracked(&ops, STEPS);
 
-        // 非バッチ経路とバッチ経路は同一初期値（0.0）・同一勾配（定数
-        // 0.01）・同一 lr・同一 steps で更新するため、100 回更新後の
-        // 最終パラメータは一致するはず。バッチ化が計算結果を壊していない
-        // ことを、時間を採用する前に検証する（codex-review PR #1097
-        // P2 是正）。
+        // 非バッチ経路とバッチ経路は同一初期値（0.0）・同一勾配（定数 0.01）・同一 lr・同一 steps で
+        // 更新するため最終パラメータは一致するはず。バッチ化が結果を壊していないことを、時間を採用する前に検証する。
         assert_eq!(
             untracked_values.len(),
             tracked_values.len(),
