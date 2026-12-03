@@ -1,25 +1,14 @@
-//! イシュー #1953（親 #1947）: LayerNorm／RMSNorm backward カーネル
-//! （`crate::norm_backward::MetalNormBackward`。recompute-in-backward・
-//! forward カーネルとは独立の新設エントリ）の CPU-Metal 数値一致検証。
+//! LayerNorm／RMSNorm backward カーネル（`crate::norm_backward::MetalNormBackward`。recompute-in-backward）の CPU-Metal 数値一致検証。
 //!
-//! `tests/layer_norm_parity.rs` と同じ構成方針を踏襲する: ファイル全体を
-//! `#![cfg(target_os = "macos")]` にし、各テストに `#[ignore]` を付けて
-//! 通常 CI では実行しない。判定式・許容誤差は再定義せず
-//! `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 統一複合判定）を
-//! 唯一の参照とする（`.claude/rules/coding-rust.md`）。CUDA 側 #1950 と
-//! 同じ理由（行内統計の縮約順序が GPU の並列 reduction であり、CPU の
-//! 逐次走査と異なる）で dx／dw／db いずれも bit 完全一致は主張しない
-//! （`crates/backend-metal/src/shaders/norm_backward.metal` 冒頭コメント
-//! 「数値契約」参照）。
+//! `tests/layer_norm_parity.rs` と同じ構成: ファイル全体を `#![cfg(target_os = "macos")]` にし、各テストに `#[ignore]` を付けて通常 CI では実行しない。
+//! 判定式・許容誤差は再定義せず `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 統一複合判定）を唯一の参照とする（`.claude/rules/coding-rust.md`）。
+//! 行内統計の縮約順序が GPU の並列 reduction で CPU の逐次走査と異なるため、dx／dw／db いずれも bit 完全一致は主張しない
+//! （`crates/backend-metal/src/shaders/norm_backward.metal` 冒頭「数値契約」参照）。
 //!
-//! CPU 参照実装は `fandhe_ai_autodiff::grad::rmsnorm_vjp_rows`／
-//! `layer_norm_vjp_rows`（private）を呼べないため、同じアルゴリズムを
-//! 本ファイル内に複製する（`crates/backend-cuda/tests/norm_backward_
-//! parity.rs` と同じ理由）。
+//! CPU 参照実装は `fandhe_ai_autodiff::grad::rmsnorm_vjp_rows`／`layer_norm_vjp_rows`（private）を呼べないため、同じアルゴリズムを本ファイル内に複製する
+//! （`crates/backend-cuda/tests/norm_backward_parity.rs` と同じ理由）。
 //!
-//! **本エージェント実行環境には Apple Silicon 実機への到達手段がない
-//! ため、`#[ignore]` テストは未実測のまま
-//! `docs/perf/logs/metal-norm-backward-1953/` へ記入欄を残す**。
+//! 未実測: Apple Silicon 実機への到達手段がない環境では `#[ignore]` テストは実行されておらず、`docs/perf/logs/metal-norm-backward-1953/` に記入欄を残す（#1953）。
 //!
 //! 実行コマンド（Apple Silicon 実機。`#[ignore]` テストのみ）:
 //!
