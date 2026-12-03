@@ -1529,8 +1529,6 @@ fn proc_fd_path(dir: &fs::File) -> PathBuf {
 // （[`openat_nofollow`]）は `O_CREAT` を指定せず可変引数を渡さない。同ブロックの
 // `mkdirat`／`renameat` は POSIX で固定引数の非 variadic 関数のため、ABI 上の
 // 注意点は無い。
-// [`create_dir_all_verified`] の macOS 版が使う）は POSIX で固定引数の
-// 非 variadic 関数のため、ABI 上の注意点は無い。
 //
 // SAFETY: 3 関数とも libSystem（macOS の libc 実体）が提供する POSIX
 // 標準シンボルであり、リンク時に解決される（`unsafe extern` の安全性は
@@ -2788,11 +2786,11 @@ pub(crate) fn ensure_cache_root(workspace_root: &Path) -> Result<(PathBuf, fs::F
 /// containment 検証済みのキャッシュルートを渡す想定（本関数は containment を
 /// 再検証しない。責務分離は [`cache_entry_path_in`] と同じ）。
 ///
-/// - 並行競合: [`fs::rename`] が失敗しても、最終パスに [`validate_cache_entry`]
+/// - 並行競合（受け入れ基準 1）: [`fs::rename`] が失敗しても、最終パスに [`validate_cache_entry`]
 ///   を満たす既存エントリがあれば、他プロセス（他スレッド）が同一キーへ先着した
 ///   正常系とみなし、自分の一時ディレクトリを削除して最終パスを返す（`Ok`）。
 ///   rename のアトミック性により途中状態の破損エントリは観測されない（A08）。
-/// - 破損エントリの置換: 既存エントリが検証を満たさない場合、削除対象を
+/// - 破損エントリの置換（受け入れ基準 2）: 既存エントリが検証を満たさない場合、削除対象を
 ///   「検証したその実体」に固定するため、まず一意な退避名へ [`fs::rename`]
 ///   してから退避コピー側を再検証する（パス文字列への `fs::remove_dir_all`
 ///   だと、判定と削除の間に別 writer が置いた正常なエントリを誤って消しうる）。
@@ -2851,14 +2849,14 @@ fn store_cache_entry_in(
 /// （TOCTOU）ため。`root_fd` の注入でテストを決定化する構造は
 /// [`ensure_cache_root_in`] と同型。
 ///
-/// # 並行競合の吸収
+/// # 並行競合の吸収（受け入れ基準 1）
 ///
 /// [`rename_pinned`] が失敗しても、最終エントリに [`validate_cache_entry_at`]
 /// を満たす既存エントリがあれば「他プロセス（他スレッド）が同一キーへ先着した」
 /// 正常系とみなし、自分の一時ディレクトリを削除して最終パスを返す（`Ok`）。
 /// rename のアトミック性により、途中状態の破損エントリは観測されない（A08）。
 ///
-/// # 破損エントリの置換
+/// # 破損エントリの置換（受け入れ基準 2）
 ///
 /// 最終エントリが存在するが検証を満たさない場合、削除対象を「検証したその実体」
 /// に固定するため、まず一意な退避名へ [`rename_pinned`] してから退避コピー側を
