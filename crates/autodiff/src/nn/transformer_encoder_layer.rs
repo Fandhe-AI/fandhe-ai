@@ -1,8 +1,7 @@
-//! `TransformerEncoderLayer` Module（イシュー #2068。親 #2059）。
+//! `TransformerEncoderLayer` Module（親 #2059）。
 //!
-//! **設計方針（新規 `Op`／`BackendOps` メソッド／VJP／カーネルを追加
-//! しない。`nn::attention`（#1640）・`nn::normalization`（#2066）と
-//! 同型）**: self-attention（[`crate::nn::MultiheadAttention`]）・
+//! **設計方針（新規 `Op`／`BackendOps` メソッド／VJP／カーネルを持たない。
+//! `nn::attention`・`nn::normalization` と同型）**: self-attention（[`crate::nn::MultiheadAttention`]）・
 //! LayerNorm（[`crate::nn::LayerNorm`]）・FFN（`nn::Linear` 2 層 +
 //! 活性化）・residual 加算（[`crate::var::Var::add`]）のすべてを既存の
 //! `Var` 演算・既存 `nn` 部品の合成として組み立てる。VJP は各構成演算
@@ -14,7 +13,7 @@
 //! `x1 = norm1(x + self_attn(x))` → `x2 = norm2(x1 + ffn(x1))`。
 //! `norm_first=True`（pre-norm）は対象外（`out-of-scope-tracking.md`）。
 //!
-//! **対象外（PR 本文に記載・`out-of-scope-tracking.md`）**: pre-norm・
+//! **対象外（`out-of-scope-tracking.md`）**: pre-norm・
 //! Dropout 結線（層をモード非依存に保つため。PyTorch 既定 `dropout=0.1`
 //! を省略）・`batch_first=False`・FFN 活性化の facade 公開（GELU
 //! 選択。本層自体は [`FeedForwardActivation`] で両対応）・
@@ -158,8 +157,7 @@ fn validate_layer_vars<'t>(
     self_attn.q.weight.check_same_tape(&linear2.weight)?;
     // `linear1.bias`／`linear2.bias` は `LinearVars` の全 pub フィールドの
     // ため、`bind` を経由しない別 Tape の bias を literal 構築で差し込め
-    // てしまう（#2296。decoder 側は codex-review 指摘・PR #2282 で対応
-    // 済み）。weight と同じ「代表 weight と照合」方式（`MultiheadAttentionVars::new`
+    // てしまう（decoder 側も同様に検査済み）。weight と同じ「代表 weight と照合」方式（`MultiheadAttentionVars::new`
     // 参照）で Tape 一致を検査する。
     if let Some(b) = &linear1.bias {
         self_attn.q.weight.check_same_tape(b)?;
@@ -818,7 +816,7 @@ mod tests {
     /// `TransformerEncoderLayerVars::new`（公開 `Result` コンストラクタ）
     /// は `linear1.weight` の rank を検証してから軸へアクセスすべきで
     /// あり、rank-1／rank-0／rank-3 のいずれを渡しても panic せず
-    /// `Err` を返す必要がある（codex-review／Cursor Bugbot 指摘。PR #2211）。
+    /// `Err` を返す必要がある。
     #[test]
     fn new_vars_rejects_non_rank2_linear1_weight() {
         for bad_shape in [vec![D_MODEL], vec![], vec![D_MODEL, DIM_FF, 1]] {

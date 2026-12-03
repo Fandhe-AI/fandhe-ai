@@ -1,4 +1,4 @@
-//! 連続バッチングのスケジューラ（第 1 段階。イシュー #2888。設計の正は
+//! 連続バッチングのスケジューラ（設計の正は
 //! `docs/facade-speculative-decoding-batching-design.md` §6.3・§7・§8.1・§8.3）。
 //!
 //! # 役割
@@ -18,7 +18,7 @@
 //! |---|---|
 //! | 渡された `caches` だけに状態を持つ（`num_kv_layers() > 0`） | 対象 |
 //! | 状態を持たない（`num_kv_layers() == 0` で呼び出し間で結果が独立） | 対象 |
-//! | 生成状態を、渡された `caches` の外に持つ型（`RefCell<StatefulAttention>` 等） | `step`／`step_batched` では**対象外**（出力を保証しない）。`StatefulAutoregressiveModel` を実装して [`BatchScheduler::step_stateful`] で進める（#3849） |
+//! | 生成状態を、渡された `caches` の外に持つ型（`RefCell<StatefulAttention>` 等） | `step`／`step_batched` では**対象外**（出力を保証しない）。`StatefulAutoregressiveModel` を実装して [`BatchScheduler::step_stateful`] で進める |
 //!
 //! 内部状態保持型とは「生成状態を、渡された `caches` の外に持つ型」であり、
 //! `num_kv_layers()` の値では決まらない（`> 0` を返しつつ内部にも状態を持つ型も作れる）。
@@ -42,15 +42,15 @@
 //! - 完了条件は `max_length` 到達のみ（EOS 停止は扱わない）
 //! - B > 1 の要求は対象外（要求ごとに B = 1。拒否する）
 //! - `step` はテンソル単位で束ねない。束ねる経路は opt-in の [`BatchScheduler::step_batched`]
-//!   （#3106。設計記録 §21。対象モデルの契約・失敗契約・判定方式は同メソッドの doc）。性能保証は持たない
+//!   （設計記録 §21。対象モデルの契約・失敗契約・判定方式は同メソッドの doc）。性能保証は持たない
 //! - 呼び出しスレッド上の同期実行のみ（設計 §8.3 の制約に従い、標準ライブラリの
 //!   コレクションのみを使う）
 //!
 //! # 公開範囲
 //!
-//! 本モジュールは facade `fandhe_ai::inference` へ純再エクスポート済み（イシュー #2934。
-//! `RequestId`・上限の型・`step` の `model` 引数の型・失敗の表現型〈`take_failed`〉は
-//! 承認で確定。設計記録 §17.3・§17.4）。 `Generator` は xorshift64* の非暗号 PRNG であり、生成 token を
+//! 本モジュールは facade `fandhe_ai::inference` へ純再エクスポート済み
+//! （`RequestId`・上限の型・`step` の `model` 引数の型・失敗の表現型〈`take_failed`〉は
+//! 承認で確定。設計記録 §17.3・§17.4）。`Generator` は xorshift64* の非暗号 PRNG であり、生成 token を
 //! セキュリティ用途に使わないこと（OWASP A02。親モジュールと同じ注記）。
 //! 未回収の完了・失敗結果は呼び出し側が `take_*` で回収する前提（件数は submit 済み
 //! 要求数で抑えられる）。

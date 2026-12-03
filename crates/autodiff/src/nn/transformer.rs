@@ -1,4 +1,4 @@
-//! `Transformer` Module（イシュー #2165。親 #2131。PyTorch
+//! `Transformer` Module（親 #2131。PyTorch
 //! `nn.Transformer` 相当の encoder-decoder 全体構築層）。
 //!
 //! **設計方針（新規 `Op`／`BackendOps` メソッド／VJP／カーネルを追加
@@ -21,11 +21,11 @@
 //! `memory_mask`・`tgt_is_causal`・`memory_is_causal = false` 固定） →
 //! ④`decoder_norm` → 出力 `[B, T, E]`。
 //!
-//! **対象外（PR 本文に記載・`out-of-scope-tracking.md`）**:
+//! **対象外（`out-of-scope-tracking.md`）**:
 //! `src_is_causal`／`memory_is_causal`（`Transformer::forward` 引数
 //! として。明示 mask で代替できる）・`src_key_padding_mask` 等・
 //! カスタム encoder／decoder の注入・facade 単体公開以外の拡張
-//! （`Transformer`／`compat::Sequential::add_transformer` はイシュー #2533 で公開済み）。
+//! （`Transformer`／`compat::Sequential::add_transformer` は公開済み）。
 //!
 //! **`Module` trait との関係**: `forward` は `src = tgt = input`・
 //! mask なし・非 causal を表す（`nn/transformer_encoder_layer.rs`・
@@ -289,8 +289,7 @@ fn check_transformer_input_shape(x: &Var<'_>, d_model: usize) -> Result<(), Auto
 }
 
 /// `Transformer::bind` が返す、1 ステップ分のテープに登録済み
-/// パラメータ。`encoder_layers`／`decoder_layers` は private（codex-review
-/// 指摘・PR #2282: `pub Vec` だと `bind` が返した値に対し呼び出し側が
+/// パラメータ。`encoder_layers`／`decoder_layers` は private（`pub Vec` だと `bind` が返した値に対し呼び出し側が
 /// `clear()` 等で要素数を書き換えられてしまい、`forward` が空スタックを
 /// 素通りする——encoder が空だと `src` の shape 検証すら行われず、
 /// decoder が空だと attention が一切走らない。要素数は `bind` 元の
@@ -335,14 +334,14 @@ impl<'t> TransformerVars<'t> {
     /// 対象外（モジュール doc「対象外」参照）。
     ///
     /// 処理順序: ①`src`／`tgt` の rank・最終軸（`== d_model`）を検証
-    /// → ②encoder／decoder 層が 1 つ以上あることを検証（codex-review
-    /// 指摘・PR #2282: `encoder_layers()`／`decoder_layers()` が空だと
+    /// → ②encoder／decoder 層が 1 つ以上あることを検証（`encoder_layers()`／
+    /// `decoder_layers()` が空だと
     /// ①の検証だけでは encoder が `src` を一切処理しないまま `memory`
     /// を返し、decoder は attention を一切実行しないまま `tgt` を
     /// 素通りしてしまう。`Transformer::new` は構築時に層数 `> 0` を
-    /// 検証済みだが、`bind` が返す `TransformerVars` の層配列を
-    /// private 化しただけでは呼び出し側が空の値を構築できる経路
-    /// 自体は塞げないため、`forward` 側でも fail-closed に再検証する）
+    /// 検証済みだが、層配列を private 化しただけでは呼び出し側が空の値を
+    /// 構築できる経路自体は塞げないため、`forward` 側でも fail-closed に
+    /// 再検証する）
     /// → ③encoder 層を順に適用 → ④`encoder_norm` → ⑤decoder 層を
     /// 順に適用 → ⑥`decoder_norm`。
     ///
@@ -806,7 +805,7 @@ mod tests {
     }
 
     /// `encoder_layers`／`decoder_layers` を private 化した目的
-    /// （codex-review 指摘・PR #2282）そのものの回帰: 空スタックでは
+    /// そのものの回帰: 空スタックでは
     /// encoder が `src` を一切処理せず decoder も attention を実行
     /// しないため、fail-closed に `InvalidArgument` を返す必要がある。
     /// private 化しただけでは `mod tests`（子モジュール）から

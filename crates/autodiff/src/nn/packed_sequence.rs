@@ -1,18 +1,18 @@
 //! 可変長系列の pack／unpack（`PackedSequence`）と RNN 系への結線
-//! （イシュー #2647・親 #2625「Phase 4」・ルート #2499）。
+//! （親 #2625「Phase 4」・ルート #2499）。
 //!
 //! PyTorch `torch.nn.utils.rnn` の `pack_padded_sequence`／`pad_packed_sequence`／
 //! `PackedSequence` 相当を、`Rnn`／`Lstm`／`Gru`・`StackedRnn`／`StackedLstm`／
 //! `StackedGru`（`rnn.rs`・`rnn_stacked.rs`）から処理できる形で提供する。既存の
 //! `forward_seq` は全系列が同じ長さの `[T,B,D]` しか受けられず、
-//! `docs/autodiff-rnn-cell-tape-design.md` が v1 スコープ外としていた
-//! 「`pack_padded_sequence` 相当の可変長系列」を本モジュールが内部実装として埋める。
+//! `docs/autodiff-rnn-cell-tape-design.md` が v1 スコープ外とする
+//! 「`pack_padded_sequence` 相当の可変長系列」を本モジュールが内部実装として提供する。
 //!
 //! **新規 `Op`・`BackendOps` メソッド・VJP はゼロ**: pack／unpack は値のコピーだけで
 //! 算術を含まないため、既存の `Var::index_select`（`Op::Gather`）・`Var::cat`
 //! （`Op::Concat`）・`Var::narrow`（`Op::Narrow`）・`Var::reshape` と、RNN 系は既存の
 //! セル `Op`（`Var::rnn_cell`／`lstm_cell`／`gru_cell`）の合成だけで構成する
-//! （#2639 `shape_view_ops`・#2164 `rnn_stacked` と同じ方式）。公開済みクレート
+//! （`shape_view_ops`・`rnn_stacked` と同じ方式）。公開済みクレート
 //! `fandhe-ai-tensor-core` の trait 面は広げず、`crates/tensor-core`・`crates/backend-*`
 //! は変更しない。
 //!
@@ -20,17 +20,16 @@
 //! または `Unsupported`→ホスト参照実装のフォールバックを持つ既存経路で、RNN セルも
 //! 既存の `BackendOps` メソッドを呼ぶ。本モジュールは GPU 専用カーネルを持たない。
 //!
-//! **公開形**: facade（`fandhe_ai::nn::rnn`）へは #2679 で承認形の純再エクスポートとして公開済み
+//! **公開形**: facade（`fandhe_ai::nn::rnn`）へは承認形の純再エクスポートとして公開済み
 //! （決定記録 `docs/autodiff-packed-sequence-decision.md` §7・§12）。承認形に含まれない経路
 //! （`Var`／`Tape` への委譲・`Rnn::forward_packed` 等）は `PackedSequenceHoldDoctestGuard`
-//! （`crates/facade/src/lib.rs`）と `crates/facade/tests/api_surface.rs` の否定ガードが引き続き拒否する。
-//! このため本モジュールの追加物は **自由関数と本モジュール専用の型だけ**とし、facade が
+//! （`crates/facade/src/lib.rs`）と `crates/facade/tests/api_surface.rs` の否定ガードが拒否する。
+//! このため本モジュールの公開物は **自由関数と本モジュール専用の型だけ**とし、facade が
 //! 再エクスポート済みの型（`Var`・`Tape`・`Rnn` など）へ inherent メソッドを足さない。
 //!
 //! **数値契約**: pack／unpack の forward はコピーのみで PyTorch と bit 完全一致する。
 //! 勾配と RNN 出力は REQ-2 の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5
-//! 未満）で比較し、tolerance は変更しない。FMA 契約・`f64` アキュムレータ契約の新たな
-//! 対象はない。
+//! 未満）で比較する。FMA 契約・`f64` アキュムレータ契約の新たな対象はない。
 //!
 //! **PyTorch との差分**:
 //! - 層間 dropout は packed の `data` へ層ごとに 1 回適用する（PyTorch も `data` へ適用

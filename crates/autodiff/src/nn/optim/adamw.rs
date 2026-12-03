@@ -208,15 +208,14 @@ impl AdamW {
             )));
         }
 
-        // イシュー #2174 PR #2304 codex-review P1 是正: `load_state_dict` は
+        // `load_state_dict` は
         // `step_count` の値域を検査せず、`step()` の到達可能な全域（`0..=
         // u64::MAX`）をそのまま受理する（overflow 判定は本 `checked_add` に
         // 一元化。`state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を
         // `self.states` の遅延初期化より前に確定させ、Err 時に状態（`self.
         // states`・`step_count`）が一切変化しないアトミック性を保証する
-        // （従来は states 初期化が先に実行され、初回 step かつ step_count が
-        // u64::MAX のときに空スロットが書き込まれたまま Err を返す部分更新が
-        // 起きていた）。
+        // （states 初期化を先に行うと、初回 step かつ step_count が
+        // u64::MAX のとき空スロットが書き込まれたまま Err を返してしまう）。
         let next_step_count = self.step_count.checked_add(1).ok_or_else(|| {
             AutodiffError::InvalidArgument(
                 "AdamW::step: step_count overflow: too many step() calls (or a restored step_count too \
@@ -248,7 +247,7 @@ impl AdamW {
 
         // 副作用（step_count・beta*_pow_t・m/v の更新）を一切加えない
         // 検証専用フェーズ。全スロットの shape を先に確認しきってから
-        // 状態変更フェーズへ進む（Bugbot 指摘: 形状エラー発生時に
+        // 状態変更フェーズへ進む（形状エラー発生時に
         // step_count・bias-correction・m/v が部分更新のまま残ると、
         // 後続の成功する step が誤った t を適用し破損した状態から
         // 学習してしまうため。検証と状態変更を分離して防ぐ）。
@@ -475,7 +474,7 @@ mod tests {
         assert!(matches!(result, Err(AutodiffError::InvalidArgument(_))));
     }
 
-    /// Bugbot 指摘の回帰テスト: 形状エラーで `step` が失敗した場合、
+    /// 回帰テスト: 形状エラーで `step` が失敗した場合、
     /// `step_count`／`beta*_pow_t`／`m`／`v` のいずれも部分更新されず
     /// 呼び出し前の状態のまま残ることを確認する（状態変更前に全形状
     /// 検証を完了させる。crates/autodiff/src/nn/optim/adamw.rs 内の
@@ -528,7 +527,7 @@ mod tests {
         assert!(matches!(result, Err(AutodiffError::Shape(_))));
     }
 
-    /// P0/P1 レビュー指摘（イシュー #2174 PR #2304）の回帰検査:
+    /// 回帰検査:
     /// `state_dict` からの復元で `step_count` が `u64::MAX` 近傍に
     /// なった状態を模し、2 回目の `step()` で `self.step_count += 1`
     /// の素朴な加算がオーバーフロー panic しないこと（`checked_add`

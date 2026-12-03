@@ -1,20 +1,19 @@
-//! RNN／LSTM／GRU の多層・双方向・層間 dropout（`RnnConfig`。イシュー
-//! #2164・親 #2131）。
+//! RNN／LSTM／GRU の多層・双方向・層間 dropout（`RnnConfig`。親 #2131）。
 //!
 //! `nn::rnn`（`rnn.rs`）が提供する単層・単方向の `Rnn`／`Lstm`／`Gru`
-//! （イシュー #1955 で facade 公開済み）を土台に、PyTorch
+//! （facade 公開済み）を土台に、PyTorch
 //! `nn.RNN`／`nn.LSTM`／`nn.GRU` の `num_layers`・`bidirectional`・
-//! `dropout`（層間）に相当する多層・双方向・層間 dropout を追加する。
+//! `dropout`（層間）に相当する多層・双方向・層間 dropout を提供する。
 //!
 //! # なぜ `Rnn`／`Lstm`／`Gru` に `with_config` を足さないか（重要）
 //!
 //! `crates/facade/src/nn/rnn.rs` は既存 8 型（`Rnn`／`Lstm`／`Gru` を
-//! 含む）を純再エクスポートしている（イシュー #1955）。既存型へ
+//! 含む）を純再エクスポートしている。既存型へ
 //! inherent メソッド（例 `Rnn::with_config`）を追加すると、facade の
 //! 公開面が引数型を facade から名指しできなくても `Default::default()`
 //! の型推論経由で**自動的に**広がってしまう。facade への `RnnConfig`・
-//! `Stacked*` 公開はイシュー #2535 で承認済み・実装済みだが、既存型への
-//! `with_config` 追加は引き続き不採用（`docs/compat-api-scope.md` §5
+//! `Stacked*` 公開は承認済みだが、既存型への
+//! `with_config` 追加は不採用（`docs/compat-api-scope.md` §5
 //! 経路 2。`crates/facade/src/lib.rs::RnnConfigHoldDoctestGuard` は
 //! `with_config` 禁止のみを固定する）ため、多層化は既存型に触れず新しい型（[`StackedRnn`]／
 //! [`StackedLstm`]／[`StackedGru`]）で提供する。`rnn.rs` の公開
@@ -31,8 +30,7 @@
 //! を各 `(layer, direction)` ごとに 1 回だけ呼び、層 1 以降の入力には
 //! 前層の出力 `Var` を `Tensor` へ detach せずそのまま渡す
 //! （`forward_seq` 内部で完結するため、利用者が手組みする必要がない）。
-//! 双方向（決定 4a の対象外として列挙されていた項目）も本 issue で
-//! 内部クレートに実装する。
+//! 双方向（決定 4a の対象外）も本モジュールが実装する。
 //!
 //! # 命名契約（PyTorch 互換の層・方向インデックス）
 //!
@@ -388,7 +386,7 @@ impl StackedRnn {
     /// であることを先に検査する（未検査だと、双方向構成で範囲外の
     /// `direction`〈例 `cell(0, 2)`〉が `layer * num_directions +
     /// direction` の計算結果として別レイヤーのセルの index を指し、
-    /// 誤ったセルを返してしまう。codex-review 指摘）。
+    /// 誤ったセルを返してしまう）。
     pub fn cell(&self, layer: usize, direction: usize) -> Option<&RnnCell> {
         if layer >= self.config.num_layers() || direction >= self.config.num_directions() {
             return None;
@@ -721,8 +719,7 @@ impl StackedGru {
     ///
     /// `cell_index` は算術 overflow のみを検査するため、`layer`／
     /// `direction` がそれぞれ `num_layers`／`num_directions` 未満
-    /// であることを先に検査する（[`StackedRnn::cell`] と同じ理由。
-    /// codex-review 指摘）。
+    /// であることを先に検査する（[`StackedRnn::cell`] と同じ理由）。
     pub fn cell(&self, layer: usize, direction: usize) -> Option<&GruCell> {
         if layer >= self.config.num_layers() || direction >= self.config.num_directions() {
             return None;
@@ -1040,8 +1037,7 @@ impl StackedLstm {
     ///
     /// `cell_index` は算術 overflow のみを検査するため、`layer`／
     /// `direction` がそれぞれ `num_layers`／`num_directions` 未満
-    /// であることを先に検査する（[`StackedRnn::cell`] と同じ理由。
-    /// codex-review 指摘）。
+    /// であることを先に検査する（[`StackedRnn::cell`] と同じ理由）。
     pub fn cell(&self, layer: usize, direction: usize) -> Option<&LstmCell> {
         if layer >= self.config.num_layers() || direction >= self.config.num_directions() {
             return None;

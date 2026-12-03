@@ -1,5 +1,4 @@
-//! bool を返す比較 6 種・logical 3 種・`masked_select`（イシュー #2141・
-//! 親 #2131「5-B 演算」）。
+//! bool を返す比較 6 種・logical 3 種・`masked_select`（親 #2131「5-B 演算」）。
 //!
 //! 既存の `Var::gt`／`ge`／`lt`／`le`／`eq`／`ne`（`var.rs`）は f32 の
 //! `0.0`／`1.0` マスクを `Var`（勾配ゼロの tape ノード）として返す。
@@ -8,14 +7,13 @@
 //! `Var::masked_fill`（同ファイル）は既に条件として `&Tensor<bool>` を
 //! 受け取るため、ここで作った bool マスクをそのまま接続できる。
 //!
-//! **facade 公開範囲（#2510。ルート #2499 一括承認）**: 比較 6 種と
-//! `masked_select` の 7 件は `Var` の薄い委譲メソッド（`Var::gt_bool` 等。
-//! `var.rs`）として facade（`fandhe_ai::Var`）経由で公開済み。本モジュール
-//! の自由関数そのもの・`bool_ops` モジュールの再エクスポートは引き続き
-//! 内部クレート限定である。logical 3 種（`logical_and`／`logical_or`／
-//! `logical_not`）は #2596 で `fandhe_ai::logical_*`（facade 直下の 1 式
-//! 委譲 `pub fn`）として公開済み（`docs/autodiff-bool-ops-exposure-
-//! decision.md` §6.3）。承認形外の配置は
+//! **facade 公開範囲**: 比較 6 種と `masked_select` の 7 件は `Var` の薄い
+//! 委譲メソッド（`Var::gt_bool` 等。`var.rs`）として facade
+//! （`fandhe_ai::Var`）経由で公開済み。本モジュールの自由関数そのもの・
+//! `bool_ops` モジュールの再エクスポートは内部クレート限定である。logical
+//! 3 種（`logical_and`／`logical_or`／`logical_not`）は `fandhe_ai::logical_*`
+//! （facade 直下の 1 式委譲 `pub fn`。`docs/autodiff-bool-ops-exposure-
+//! decision.md` §6.3）として公開済み。承認形外の配置は
 //! `crates/facade/src/lib.rs::VarBoolOpsHoldDoctestGuard` が拒む。
 //!
 //! **数値契約**: 比較 6 種は IEEE 754 準拠（`NaN` を含む比較は `eq` を
@@ -64,8 +62,7 @@ fn materialize_pair<'t>(
 /// fallback`／ホスト fallback 実装が `vec!`／`Vec::with_capacity` で
 /// 無検査に確保し `isize::MAX` 超で capacity overflow panic しうる。
 /// `masked_select`／`logical_*` と同じ理由による同型の事前検査。
-/// 本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`。
-/// codex-review P1 指摘の是正・イシュー #2141・PR #2241）→
+/// 本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`）→
 /// ④層 1 実体化 → ⑤`scalar_binary_with_fallback`（既存 CPU／CUDA／
 /// Metal 比較カーネルを再利用。`Unsupported` のみホスト参照実装へ
 /// フォールバック）→ ⑥`cast_from_f32_with_fallback::<bool>`（既存
@@ -132,26 +129,21 @@ pub fn ne_bool<'t>(a: &Var<'t>, b: &Var<'t>) -> Result<Tensor<bool>, AutodiffErr
 /// `checked_numel_for::<T>`（`fandhe_ai_tensor_core::tensor`。
 /// `pub(crate)` のためクレートを跨いで共有できない）・`backend-cuda::
 /// cast::checked_bytes_for`／`backend-metal::cast::checked_bytes_for`
-/// と同型の独立複製（同じ理由による複製。可視性の意味論が異なる
-/// クレートを跨ぐため個別に持つ）。要素数積の `usize` オーバーフロー
-/// に加え、要素型 `T` 換算のバイトサイズが `Vec` の allocation 上限
-/// （`isize::MAX` バイト）に収まるかも検査する。`Tensor::contiguous()`
-/// （内部で無検査の `numel()` 乗算・`Vec::with_capacity(numel)` を
-/// 呼ぶ）を呼ぶ直前に必ず通す。本モジュールはホスト常駐データを直接
-/// 実体化するため（`Vec<usize>` に切り出す `broadcast_to`
-/// と同型の view を巨大 shape へ broadcast してから `.contiguous()`
-/// する経路は `checked_shape_numel` 単体では検出できない）、確保前に
+/// と同型の独立複製（可視性の意味論が異なるクレートを跨ぐため個別に
+/// 持つ）。要素数積の `usize` オーバーフローに加え、要素型 `T` 換算の
+/// バイトサイズが `Vec` の allocation 上限（`isize::MAX` バイト）に
+/// 収まるかも検査する。`Tensor::contiguous()`（内部で無検査の
+/// `numel()` 乗算・`Vec::with_capacity(numel)` を呼ぶ）を呼ぶ直前に
+/// 必ず通す。巨大 shape へ broadcast した view を `.contiguous()` する
+/// 経路は `checked_shape_numel` 単体では検出できないため、確保前に
 /// 型付きエラーで拒否する（本番経路 panic 禁止規約
-/// `.claude/rules/coding-rust.md`。codex-review P1 指摘の是正・
-/// イシュー #2141・PR #2241）。
+/// `.claude/rules/coding-rust.md`）。
 ///
-/// **`pub(crate)`（同一クレート内共有。イシュー #2147・PR #2263
-/// codex-review P1 是正）**: `crate::reduce_ops::ensure_alloc_fits_f32`
-/// （`prod`／`logsumexp`／`any`／`all`／`norm_p` の全公開入口が冒頭で
-/// 呼ぶ唯一の確保前検査ヘルパ）が `vec![...; numel]` を確保する前の
-/// 同種の境界検査として再利用する。同一クレート内のため「クレートを
-/// 跨ぐため個別に持つ」という上記の複製理由は適用されず、`pub(crate)`
-/// で共有する。
+/// **`pub(crate)`（同一クレート内共有）**:
+/// `crate::reduce_ops::ensure_alloc_fits_f32`（`prod`／`logsumexp`／
+/// `any`／`all`／`norm_p` の全公開入口が冒頭で呼ぶ唯一の確保前検査
+/// ヘルパ）が `vec![...; numel]` を確保する前の同種の境界検査として
+/// 再利用する。同一クレート内のため上記の複製理由は適用されず共有する。
 pub(crate) fn checked_bytes_for<T>(shape: &[usize]) -> Result<(), AutodiffError> {
     let numel = shape
         .iter()
@@ -553,7 +545,7 @@ mod tests {
         ));
     }
 
-    // --- codex-review P1 是正の回帰テスト（イシュー #2141・PR #2241）:
+    // --- 回帰テスト:
     // 巨大 broadcast view の `.contiguous()` 実体化は確保前に型付き
     // エラーで拒否され panic しない。`backend-cuda::cast::
     // checked_contiguous_rejects_huge_broadcast_view_input_without_panicking`
@@ -610,9 +602,7 @@ mod tests {
     // 載せたもの）を渡しても、scalar_binary_with_fallback／
     // cast_from_f32_with_fallback の無検査確保（`vec!`／`Vec::
     // with_capacity`）へ到達する前に `ElementCountOverflow` で拒否
-    // される（codex-review P1 是正の回帰テスト。イシュー #2141・
-    // PR #2241。ai-review 指摘: compare_bool が broadcast_shape の
-    // 結果を検査せず scalar_binary_with_fallback へ渡していた）。---
+    // される。---
 
     #[test]
     fn compare_bool_rejects_huge_broadcast_view_var_without_panicking() {

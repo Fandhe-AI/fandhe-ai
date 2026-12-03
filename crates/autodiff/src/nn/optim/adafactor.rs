@@ -1,7 +1,7 @@
 //! Adafactor（Shazeer & Stern, 2018。`torch.optim.Adafactor` 相当）。
 //!
 //! `torch.optim.Adafactor` の単一テンソル実装（`_single_tensor_adafactor`）
-//! と同一系列を再現する（イシュー #2656・親 #2654。参照値は
+//! と同一系列を再現する（参照値は
 //! `tests/fixtures/adafactor-pytorch-reference/adafactor_reference.json`。
 //! 実 PyTorch 2.14.0+cpu 実行値。README 参照）。演算順（`t` は更新後の
 //! step 数）:
@@ -45,7 +45,7 @@
 //! `nn/optim/mod.rs` の doc が示す通り `step()` は `(param, grad)` の参照列を
 //! 受け取り更新後 `Tensor<f32>` の列を返す。`Tape`／`Var`／`BackendOps` に
 //! 一切依存しない値型・純関数であり、新規 `Op`／`BackendOps` メソッド／VJP
-//! は追加していない（カーネルなし）。`rprop.rs` を鏡写しにした別実装で、
+//! は持たない（カーネルなし）。`rprop.rs` を鏡写しにした別実装で、
 //! 内部ループは他 optimizer と共通化しない。`ParamGroupStep`／
 //! `OptimizerStateDict` は未実装（決定記録 §10）。
 

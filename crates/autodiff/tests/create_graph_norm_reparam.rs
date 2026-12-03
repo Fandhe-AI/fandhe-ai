@@ -656,7 +656,7 @@ fn norm_reparam_sweep_every_structure_path_is_finite_or_rejected() {
 }
 
 /// PowScalar の微分係数 `e·d^(e-1)` 単体が f32 で overflow する入力（cotangent との f64 積の上界は
-/// 通る）を事前に拒否する回帰テスト（PR #3950 codex 指摘 P1）。実装は係数を f32 で先に評価するため、
+/// 通る）を事前に拒否する回帰テスト。実装は係数を f32 で先に評価するため、
 /// 受理すると二階微分が非有限になる。
 #[test]
 fn lrn_pow_scalar_coefficient_f32_overflow_is_rejected_child_empty() {
@@ -669,7 +669,7 @@ fn lrn_pow_scalar_coefficient_f32_overflow_is_rejected_child_empty() {
     expect_rejected(&tape, &loss, &child, "lrn/pow-coefficient-overflow");
 }
 
-// --- 5. レビュー指摘の回帰（#3950） ----------------------------------------------------------
+// --- 5. 回帰テスト ----------------------------------------------------------
 
 /// g が NaN でも入口・段検査は拒否せず、1 階と同じく NaN を伝播させて受理する。
 #[test]
@@ -705,7 +705,7 @@ fn spectral_norm_zero_upstream_with_cancelling_sigma_is_rejected() {
         .expect("loss");
     expect_rejected(&tape, &loss, &child, "spectral/zero-up-cancel");
 }
-/// PR #3950 codex 指摘 P1: WeightNorm の中間商 g/n_s の underflow（二階が 0 になる）を拒否する。
+/// WeightNorm の中間商 g/n_s の underflow（二階が 0 になる）を拒否する。
 #[test]
 fn weight_norm_div_partial_underflow_is_rejected() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -717,7 +717,7 @@ fn weight_norm_div_partial_underflow_is_rejected() {
     expect_rejected(&tape, &loss, &child, "weight_norm/div-underflow");
 }
 
-/// PR #3950 codex 指摘 P1: Div の微分係数単体の overflow（cotangent が 0 でも 0·inf=NaN）を拒否する。
+/// Div の微分係数単体の overflow（cotangent が 0 でも 0·inf=NaN）を拒否する。
 #[test]
 fn weight_norm_div_partial_overflow_is_rejected() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -730,7 +730,7 @@ fn weight_norm_div_partial_overflow_is_rejected() {
     expect_rejected(&tape, &loss, &child, "weight_norm/div-overflow");
 }
 
-/// PR #3950 codex 指摘 P1: SpectralNorm の σ_s 側 Div 係数の overflow を拒否する。
+/// SpectralNorm の σ_s 側 Div 係数の overflow を拒否する。
 #[test]
 fn spectral_norm_div_partial_overflow_is_rejected() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -749,7 +749,7 @@ fn spectral_norm_div_partial_overflow_is_rejected() {
     expect_rejected(&tape, &loss, &child, "spectral/div-overflow");
 }
 
-/// PR #3950 codex 指摘 P1: 上流 up が全ゼロでも、v̂² が 1 に丸まり up への二階係数
+/// 上流 up が全ゼロでも、v̂² が 1 に丸まり up への二階係数
 /// （混合項 g·v₁²/‖v‖³ ≈ 100）が消える WeightNorm は拒否する（up の値に依存しない相殺検査）。
 #[test]
 fn weight_norm_zero_upstream_with_cancelling_vhat_is_rejected() {
@@ -767,7 +767,7 @@ fn weight_norm_zero_upstream_with_cancelling_vhat_is_rejected() {
     expect_rejected(&tape, &loss, &child, "weight_norm/zero-up-cancel");
 }
 
-/// PR #3950 codex 指摘 P1: LRN の対角係数 a - 2ρβ·x_s²·b が f32 の d_s=1+k/x² の丸めで 0 へ消える
+/// LRN の対角係数 a - 2ρβ·x_s²·b が f32 の d_s=1+k/x² の丸めで 0 へ消える
 /// （x=2^-33・k=1e-28。解析値 k/(x²+k)^1.5 ≈ 63）入力を、up=0 でも拒否する。
 #[test]
 fn lrn_zero_upstream_with_cancelling_diagonal_is_rejected() {
@@ -785,7 +785,7 @@ fn lrn_zero_upstream_with_cancelling_diagonal_is_rejected() {
     expect_rejected(&tape, &loss, &child, "lrn/zero-up-diag-cancel");
 }
 
-/// PR #3950 codex 指摘 P1: SpectralNorm の対角係数 1 - Ŵ_i·P_i（I - ŴP）が σ_s の精度検査を通っても
+/// SpectralNorm の対角係数 1 - Ŵ_i·P_i（I - ŴP）が σ_s の精度検査を通っても
 /// 相殺する入力（W=[2^-33,2^-33]・u=[1]・v=[1,1e-8]。解析値 ≈ 86）を、up=0 でも拒否する。
 #[test]
 fn spectral_norm_zero_upstream_with_cancelling_coefficient_matrix_is_rejected() {
@@ -809,10 +809,10 @@ fn spectral_norm_zero_upstream_with_cancelling_coefficient_matrix_is_rejected() 
     expect_rejected(&tape, &loss, &child, "spectral/zero-up-matrix-cancel");
 }
 
-/// PR #3950 codex 指摘 P1（スケール復元の逆伝播の underflow）: x=2^-80・size=1・β=−1・k=0 では
+/// スケール復元の逆伝播の underflow: x=2^-80・size=1・β=−1・k=0 では
 /// `s^{-2β} = 2^-160` を 2^-60・2^-100 のチャンクで戻すため、seed 1 の cotangent が f32 で 0 になり、
 /// 構造の二階は 0 になる（解析値は `6·α·x`。順方向の値は正しいので forward の照合では見えない）。
-/// α を振り、受理なら二階が解析値と REQ-2 で一致し、拒否なら `child` が空であること、Codex の入力
+/// α を振り、受理なら二階が解析値と REQ-2 で一致し、拒否なら `child` が空であること、報告された入力
 /// （α=1e36。解析値 ≈ 4.96e12）は拒否され、受理側（解析値が絶対許容内に収まる小さい α）も現れることを確かめる。
 #[test]
 fn lrn_scale_restoration_cotangent_underflow_is_rejected_or_exact() {
@@ -858,7 +858,7 @@ fn lrn_scale_restoration_cotangent_underflow_is_rejected_or_exact() {
     );
 }
 
-/// LRN の総括判定の計算量の上限が窓内の二重走査（seed ごとに反転窓 × 前方窓）を数える（Codex P2）。
+/// LRN の総括判定の計算量の上限が窓内の二重走査（seed ごとに反転窓 × 前方窓）を数える。
 /// `C = 4096`・`size = 8191`（窓は `C` に打ち切って両窓とも幅 4096）・全ゼロ・`α = 0.5`・`β = 1`・
 /// `k = 1e10`・損失は出力の和。数値の検査では拒否されない入力で、二重走査の合計は約 1374 億回になる。
 /// 上限が出力要素数 × 帯幅だけを数えると判定へ入って長時間止まるので、走査量の上限で短時間に拒否される
@@ -896,7 +896,7 @@ fn lrn_judge_budget_counts_window_double_scan() {
     );
 }
 
-// --- NaN の到達範囲（Codex P1・PR #3950）---------------------------------------------------------
+// --- NaN の到達範囲 ---------------------------------------------------------
 //
 // NaN は伝播させる契約だが、NaN の届かない有限の要素（LRN は窓、WeightNorm は g が NaN のグループの
 // g に依存しない要素）は通常どおり判定する。判定が外すのは f32 の再現と参照の両方が NaN の要素だけ。
@@ -934,9 +934,9 @@ where
     Ok((first, rows))
 }
 
-/// Codex の入力（`x = [NaN, 1]`・`size = 1`・`α = 1e-30`・`β = -0.5`・`k = 0`・損失は出力の和）。窓は互いに
+/// 入力例（`x = [NaN, 1]`・`size = 1`・`α = 1e-30`・`β = -0.5`・`k = 0`・損失は出力の和）。窓は互いに
 /// 独立で、有限側の `b = d_s^{-0.5}` の微分係数 `-0.5·d_s^{-1.5}` が f32 で overflow する。列に NaN が
-/// あっても有限の窓は判定されるので拒否される（以前は列ごと判定を外して受理し、有限側の二階が非有限だった）。
+/// あっても有限の窓は判定されるので拒否される（列ごと判定を外して受理すると、有限側の二階が非有限になる）。
 #[test]
 fn lrn_nan_column_still_judges_independent_finite_window() {
     let shape = [1usize, 2, 1];
@@ -994,8 +994,8 @@ fn lrn_nan_column_finite_window_matches_reference() {
 
 /// WeightNorm の g が NaN のグループも、g に依存しない二階（`dg` への seed の `v` への要素）は判定する。
 /// グループ 0（g = NaN）の `v = [1, 1e-4]`・上流 `[1e4, 0]` は、f32 で `v̂₀² = 1` に丸まり `dg` の `v₀` への
-/// 二階（解析値 `up₀·v̂₁²/n ≈ 1e-4`、項の大きさ約 1e4）が相殺で消えるので拒否される（以前は g が NaN の
-/// グループを判定から外して受理していた）。グループ 1 は有限で無害。
+/// 二階（解析値 `up₀·v̂₁²/n ≈ 1e-4`、項の大きさ約 1e4）が相殺で消えるので拒否される（g が NaN の
+/// グループを判定から外すと受理してしまう）。グループ 1 は有限で無害。
 #[test]
 fn weight_norm_nan_g_group_still_judges_g_independent_entries() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -1078,10 +1078,10 @@ fn spectral_norm_single_nan_reaches_every_entry() {
     assert!(rows.iter().flatten().all(|v| v.is_nan()), "二階: {rows:?}");
 }
 
-// --- ホストの 1 階の非有限・NaN を含む列の除外と順序（Codex P1／P2・Bugbot・PR #3950）-------------
+// --- ホストの 1 階の非有限・NaN を含む列の除外と順序 -------------
 
 /// `α = 0` の分岐でも、有限の入力からホストの 1 階に演算で生まれた NaN（`up·x` の f32 積が inf になり、
-/// `cross = 0` との積で NaN）を拒否する（Codex P1。以前は構造だけを見て受理し、`cg.grad` に NaN が載った）。
+/// `cross = 0` との積で NaN）を拒否する（構造だけを見て受理すると `cg.grad` に NaN が載る）。
 #[test]
 fn lrn_alpha_zero_rejects_generated_nonfinite_host_grad() {
     let shape = [1usize, 1, 1];
@@ -1139,8 +1139,8 @@ fn lrn_alpha_zero_accepts_finite_and_propagates_input_nan() {
 }
 
 /// 1 階・二階の全要素が入力の NaN で NaN になる列は、スケール上界の段検査（`s^{-2β}`）より前に外す
-/// （Codex P2・Bugbot。`x = [NaN, 1e30]`・`size = 3`・`α = 0.5`・`β = -1`・`k = 1` で、以前は有限値の最大から
-/// `s = 2^100` を選び `2^200` の段で拒否していた）。受理され、1 階は全要素 NaN、`child` には構造が積まれる。
+/// （`x = [NaN, 1e30]`・`size = 3`・`α = 0.5`・`β = -1`・`k = 1` で、有限値の最大から
+/// `s = 2^100` を選ぶと `2^200` の段で拒否されるため、先に外す）。受理され、1 階は全要素 NaN、`child` には構造が積まれる。
 /// 同じ入力で `size = 2` にすると有限の二階の経路が残るので外さない（次のテスト）。
 #[test]
 fn lrn_all_nan_window_column_is_skipped_before_stage_checks() {
@@ -1158,10 +1158,10 @@ fn lrn_all_nan_window_column_is_skipped_before_stage_checks() {
     assert!(gx.iter().all(|v| v.is_nan()), "1 階は全要素 NaN: {gx:?}");
 }
 
-/// 全 forward 窓が NaN でも、二階が全要素 NaN とは限らない列は外さない（Codex P1・Bugbot。`x = [NaN, 1e30]`・
+/// 全 forward 窓が NaN でも、二階が全要素 NaN とは限らない列は外さない（`x = [NaN, 1e30]`・
 /// `size = 2`・`α = 0.5`・`β = -1`・`k = 1`）。偶数 size では反転窓がずれ、`β = −1` では `b = d^0 = 1` なので、
 /// 子テープの二階に入力の NaN に依存しない経路が残る（その経路は `1e30` の 2 乗の overflow と 0 との積で
-/// 演算から NaN を生む）。以前は全窓 NaN の列として外して受理していた。有限の `d_s` が無いのに有限の経路が
+/// 演算から NaN を生む）。全窓 NaN の列として外して受理してはならない。有限の `d_s` が無いのに有限の経路が
 /// 残る形として fail-closed で拒否し、`child` は空に戻る。
 #[test]
 fn lrn_all_nan_window_column_with_finite_second_order_path_is_rejected() {
@@ -1186,8 +1186,8 @@ fn lrn_all_nan_window_column_with_finite_second_order_path_is_rejected() {
 }
 
 /// 部分 NaN の列で、NaN の窓にしか入らない巨大値（`x_0 = 1e30`）にスケールを決めさせない（`size = 3` の
-/// forward 窓は ch0〜2 が NaN を含み、ch3・ch4 は `{2,3,4}`・`{3,4}` で有限）。以前は列の全有限値の最大から
-/// `s = 2^100` を選び、有限のチャネルの `d_s` が f32 の非正規数になって拒否していた。受理され、NaN の届かない
+/// forward 窓は ch0〜2 が NaN を含み、ch3・ch4 は `{2,3,4}`・`{3,4}` で有限）。列の全有限値の最大から
+/// `s = 2^100` を選ぶと有限のチャネルの `d_s` が f32 の非正規数になるため、NaN の窓の値でスケールを決めない。受理され、NaN の届かない
 /// ch3・ch4 の 1 階と ch4 の自分への二階が、巨大値と NaN を小さい有限値へ置き換えた入力と REQ-2 で一致する。
 #[test]
 fn lrn_nan_column_scale_ignores_values_only_in_nan_windows() {

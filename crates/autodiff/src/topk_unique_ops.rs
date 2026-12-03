@@ -1,7 +1,6 @@
-//! `topk`・`unique` のオプション拡張（イシュー #2153・親 #2131
-//! 「5-B 演算」）。
+//! `topk`・`unique` のオプション拡張（親 #2131「5-B 演算」）。
 //!
-//! **facade 公開形（イシュー #2519 で承認・公開済み）**: facade には `Var` の
+//! **facade 公開形（承認・公開済み）**: facade には `Var` の
 //! 1 行委譲メソッド（`topk_with_options`・`unique_with_options`・
 //! `unique_consecutive`）としてのみ公開する。本モジュール自体は再エクスポート
 //! せず、入出力型（`TopkOptions`・`UniqueOptions`・`UniqueOutput`）だけを
@@ -18,8 +17,8 @@
 //! | [`unique_consecutive`] | `torch.unique_consecutive(return_inverse, return_counts, dim)` | [`UniqueOutput`]（detached） | 不可 |
 //!
 //! **既存 API 非破壊**: 本モジュールは `Var::topk`（`sorted=True`
-//! 固定・非負 `dim` のみ。イシュー #1733）・`Var::unique`（values
-//! のみ。イシュー #1734）のシグネチャ・意味論を一切変更しない。
+//! 固定・非負 `dim` のみ）・`Var::unique`（values
+//! のみ）のシグネチャ・意味論を一切変更しない。
 //! [`topk_with_options`] は `sorted=true` の場合、正規化済み `dim` で
 //! 既存 `Var::topk` へそのまま委譲する。
 //!
@@ -209,15 +208,11 @@ fn normalize_dim(dim: isize, rank: usize) -> Result<usize, AutodiffError> {
 /// 平坦化）を許す API であり、その経路は `normalize_dim` を一切呼ばない
 /// ため 0-d 拒否契約から漏れる（`unique_with_options` の
 /// `dim=None && !return_inverse && !return_counts` 早期委譲分岐は
-/// なおさら——既存 `Var::unique`〈#1734〉と bit 同一にするため
-/// `materialize_one` へ直行し軸検査を一切経由しない）。codex-review
-/// P2 是正（PR #2270・イシュー #2153）: 両公開入口の冒頭・
-/// `dim` 分岐より前で本関数を呼び、`dim` の有無に関わらず 0-d 入力を
-/// 一律拒否することで契約どおりの動作にする（既存 `Var::unique`
-/// 自体〈`unique_with_fallback` が直接ラップする既存 #1734 API〉の
-/// 0-d 許容契約は本 PR のスコープ外のため変更しない——変更対象は
-/// あくまで本モジュールが追加する `unique_with_options`／
-/// `unique_consecutive` の新規公開入口のみ）。
+/// 既存 `Var::unique` と bit 同一にするため `materialize_one` へ直行し
+/// 軸検査を一切経由しない）。両公開入口の冒頭・`dim` 分岐より前で本関数を
+/// 呼び、`dim` の有無に関わらず 0-d 入力を一律拒否する（既存 `Var::unique`
+/// 自体の 0-d 許容契約は変更しない。対象は本モジュールの
+/// `unique_with_options`／`unique_consecutive` のみ）。
 ///
 /// `topk_with_options` は常に `dim` を要求する API のため
 /// `normalize_dim` の自然な拒否のみで契約を満たし、本関数の呼び出しは
@@ -396,8 +391,7 @@ pub fn unique_with_options<'t>(
     // 確保前検査（あらゆる分岐・委譲より前。モジュール doc 参照）。
     ensure_alloc_fits_f32(&in_shape, None)?;
     // 0-d 拒否契約（`dim=None` の早期委譲分岐は `normalize_dim` を
-    // 経由しないため、ここで明示的に検査する。codex-review P2 是正・
-    // `reject_rank_zero` doc 参照）。
+    // 経由しないため、ここで明示的に検査する。`reject_rank_zero` doc 参照）。
     reject_rank_zero(in_shape.len())?;
 
     if opts.dim.is_none() && !opts.return_inverse && !opts.return_counts {
@@ -442,8 +436,7 @@ pub fn unique_consecutive<'t>(
     // 確保前検査（あらゆる分岐・委譲より前。モジュール doc 参照）。
     ensure_alloc_fits_f32(&in_shape, None)?;
     // 0-d 拒否契約（`dim=None` 経路は `normalize_dim` を経由しないため
-    // ここで明示的に検査する。codex-review P2 是正・`reject_rank_zero`
-    // doc 参照）。
+    // ここで明示的に検査する。`reject_rank_zero` doc 参照）。
     reject_rank_zero(in_shape.len())?;
 
     let rank = in_shape.len();

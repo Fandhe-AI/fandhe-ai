@@ -1,12 +1,10 @@
-//! Dropout（`nn.Dropout` 相当。PyTorch `torch.nn.Dropout` 準拠。
-//! イシュー #1603・親 #1601）。
+//! Dropout（`nn.Dropout` 相当。PyTorch `torch.nn.Dropout` 準拠）。
 //!
 //! `Var::dropout(p, training)`（`var.rs`）の薄いラッパーだが、
-//! `Linear`・活性化関数群等の**モード非依存**な既存実装と異なり、
-//! [`Module::set_training`]／[`Module::training`]（イシュー #1758）を
-//! 実際にオーバーライドしフィールド（`training: bool`）へ保持する
-//! **最初の実装**である（`nn/module.rs` の trait doc「今後 Dropout・
-//! BatchNorm 等のモード依存層を追加する際は…」を本 issue で解消する）。
+//! `Linear`・活性化関数群等の**モード非依存**な層と異なり、
+//! [`Module::set_training`]／[`Module::training`] を
+//! オーバーライドしフィールド（`training: bool`）へ保持する
+//! **モード依存層**である。
 //!
 //! # train／eval と `predict`／`forward_host` の整合
 //!
@@ -136,8 +134,7 @@ impl Module for Dropout {
     }
 }
 
-/// PyTorch `torch.nn.Dropout2d(p=0.5)` 相当（イシュー #2161・親
-/// #2131）。要素単位の [`Dropout`] と異なり、`[N, C, H, W]` 入力の
+/// PyTorch `torch.nn.Dropout2d(p=0.5)` 相当。要素単位の [`Dropout`] と異なり、`[N, C, H, W]` 入力の
 /// `(n, c)` チャネルをまとめて 0 に落とすか `1/(1-p)` 倍する
 /// （`at::native::feature_dropout` 相当。チャネル内の空間的相関を
 /// 考慮した正則化）。`p`／`training` の保持・検査規律は [`Dropout`] と
@@ -304,8 +301,7 @@ impl Module for Dropout2d {
     }
 }
 
-/// PyTorch `torch.nn.AlphaDropout(p=0.5)` 相当（イシュー #2161・親
-/// #2131）。SELU 系ネットワーク向けに、drop 後の出力が入力（自己
+/// PyTorch `torch.nn.AlphaDropout(p=0.5)` 相当。SELU 系ネットワーク向けに、drop 後の出力が入力（自己
 /// 正規化前提の `N(0, 1)`）の平均・分散を保つようアフィン補正する
 /// （`at::native::_dropout_impl` の alpha 分岐相当）。`p`／`training`
 /// の保持・検査規律は [`Dropout`] と同一で、入力の rank は任意
@@ -475,12 +471,11 @@ mod tests {
         Tape::new_with_ops(crate::test_support::test_ops())
     }
 
-    /// codex P1 指摘（PR #2281）: `AlphaDropout` の `p == 1.0` 全ドロップ
-    /// 特例（`forward`。モジュール doc「`p == 1.0` の特例」節）は、
-    /// マスクが全ゼロであっても入力に `NaN`／`±inf` が含まれると
-    /// `x * 0.0 == NaN` で出力が汚染されていた。`dropout_with_fallback`
-    /// の是正（`crate::grad::dropout_with_fallback` doc「ドロップ位置の
-    /// ゼロ出力契約」節）後は入力値に依存せず常に `0.0` を返すこと。
+    /// `AlphaDropout` の `p == 1.0` 全ドロップ特例（`forward`。モジュール
+    /// doc「`p == 1.0` の特例」節）は、入力に `NaN`／`±inf` が含まれても
+    /// （`x * 0.0 == NaN` にならず）入力値に依存せず常に `0.0` を返す
+    /// （`crate::grad::dropout_with_fallback` doc「ドロップ位置の
+    /// ゼロ出力契約」節）。
     #[test]
     fn alpha_dropout_p_one_forward_is_zero_even_with_non_finite_input() {
         let t = tape();
@@ -513,12 +508,11 @@ mod tests {
         assert_eq!(out.as_slice().unwrap(), &[0.0, 0.0, 0.0, 0.0]);
     }
 
-    /// codex P1 指摘（PR #2281）: `Dropout2d`（p==1.0 特例を持たない
-    /// 通常経路。モジュール doc「マスク生成と `Op::Dropout` の再利用」
-    /// 節）でも、抽選結果としてチャネルが全てドロップされた場合
-    /// （`p = 1.0` はチャネル全ドロップを決定的に発生させる）、入力に
-    /// `NaN`／`±inf` が含まれると出力が汚染されていた。同じ
-    /// `dropout_with_fallback` 経由のため是正後は常に `0.0` を返す。
+    /// `Dropout2d`（p==1.0 特例を持たない通常経路。モジュール doc
+    /// 「マスク生成と `Op::Dropout` の再利用」節）でも、チャネルが全て
+    /// ドロップされた場合（`p = 1.0` はチャネル全ドロップを決定的に発生
+    /// させる）、入力に `NaN`／`±inf` が含まれても出力は常に `0.0`
+    /// （同じ `dropout_with_fallback` 経由）。
     #[test]
     fn dropout2d_all_channels_dropped_forward_is_zero_even_with_non_finite_input() {
         let t = tape();

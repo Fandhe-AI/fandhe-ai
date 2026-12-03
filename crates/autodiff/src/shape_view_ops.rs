@@ -1,16 +1,15 @@
 //! `unbind`・`movedim`・`swapaxes`・`tensor_split`・`meshgrid`・`rot90` の 6 種
-//! 形状演算（イシュー #2639・親 #2625「Phase 4」・ルート #2499）。
+//! 形状演算（親 #2625「Phase 4」・ルート #2499）。
 //!
 //! **新規 `Op`・`BackendOps` メソッド・VJP はゼロ**: いずれも値のコピーか
 //! view だけの演算のため、既存の `Var::transpose`（`Op::Transpose`）・
 //! `Var::permute`（`Op::Permute`）・`Var::narrow`（`Op::Narrow`）・
 //! `Var::reshape`（`Op::Reshape`）・`Var::broadcast_to`（`Op::BroadcastTo`）・
 //! `Var::contiguous`（`Op::Contiguous`。`pub(crate)`）と
-//! [`crate::rearrange_ops::flip`] の合成だけで構成する（#2143 の
-//! `rearrange_ops`・#2144 の `matrix_ops` と同じ方式）。直近の兄弟
-//! （#2631〜#2637）は `tensor-core` へ共有カーネルと `BackendOps::*` を足したが、
-//! 本イシューはカーネルが不要で、公開済みクレート `fandhe-ai-tensor-core` の
-//! trait 面を無用に広げないため採らない。`crates/tensor-core`・`crates/backend-*`
+//! [`crate::rearrange_ops::flip`] の合成だけで構成する（`rearrange_ops`・
+//! `matrix_ops` と同じ方式）。カーネルが不要で、公開済みクレート
+//! `fandhe-ai-tensor-core` の trait 面を無用に広げないため、`tensor-core` へ
+//! 共有カーネルや `BackendOps::*` は足さない。`crates/tensor-core`・`crates/backend-*`
 //! は変更しない。
 //!
 //! **バックエンド到達性（受入基準 2）**: 合成先のうち、バックエンドを呼び出して
@@ -25,16 +24,11 @@
 //!   CPU・CUDA・Metal が実カーネルを持つため、実機ではフォールバックにならず
 //!   GPU の gather が走る（`docs/autodiff-shape-view-ops-decision.md` §2）。
 //!
-//! **公開形（未承認・保留）**: facade（`fandhe_ai`）への公開形は未承認で、承認依頼は
-//! #2677・公開自体は承認後の #2678。推奨案は決定記録 §7（推奨案の記録であり承認記録
-//! ではない）。保留中は `ShapeViewOpsHoldDoctestGuard`（`crates/facade/src/lib.rs`）と
-//! `crates/facade/tests/api_surface.rs` の否定ガードが facade への漏出を拒否する。
-//!
 //! **数値契約**: forward はコピーのみで算術を含まず、3 バックエンド間で構造的に
 //! bit 完全一致する（`NaN` の payload も保存される）。勾配は各入力要素への寄与が
 //! 1 つだけで、`meshgrid` のみ `reduce_to_shape` の合算になる。勾配の比較は REQ-2
-//! の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で行い、tolerance は
-//! 変更しない。FMA 契約・`f64` アキュムレータ契約（`.claude/rules/coding-rust.md`）の
+//! の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で行う。
+//! FMA 契約・`f64` アキュムレータ契約（`.claude/rules/coding-rust.md`）の
 //! 新たな対象はない。
 //!
 //! **PyTorch 2.14.0 との差分（実測は `tests/fixtures/shape-view-pytorch-reference/`）**:
@@ -59,9 +53,10 @@
 //! 防ぐ目的である。この見積もりは簿記コスト（`Var` と `TapeNode` の本体サイズ）の
 //! 下限で、ノードが持つヒープ分は数えない。
 //!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{unbind,tensor_split,tensor_split_indices,movedim,swapaxes,rot90,meshgrid}` と `MeshgridIndexing`（クレートルート）。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! **公開状況**: 承認形どおり公開済み: `Var::{unbind,tensor_split,tensor_split_indices,movedim,swapaxes,rot90,meshgrid}` と `MeshgridIndexing`（クレートルート）。本モジュール自体は facade から再エクスポートしない。
+//! 承認記録は `docs/compat-api-scope.md` §5.1・決定記録 §7。承認形外の漏出は
+//! `ShapeViewOpsHoldDoctestGuard`（`crates/facade/src/lib.rs`）と
+//! `crates/facade/tests/api_surface.rs` の否定ガードが拒否する。
 
 use fandhe_ai_tensor_core::ShapeError;
 

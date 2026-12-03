@@ -1,4 +1,4 @@
-//! speculative decoding の内部実装（greedy 版はイシュー #2886、サンプリング版は #3101。
+//! speculative decoding の内部実装（greedy 版とサンプリング版）。
 //! 設計の正は `docs/facade-speculative-decoding-batching-design.md` §3・§4・§4.1・§6.1・§7・§10・§20）。
 //!
 //! # 役割
@@ -10,10 +10,10 @@
 //!
 //! # 制限（いずれも設計記録の未承認論点または承認待ち事項に由来）
 //!
-//! - **facade 公開済み**: イシュー #2934 で `fandhe_ai::inference` へ純再エクスポート
+//! - **facade 公開済み**: `fandhe_ai::inference` へ純再エクスポート
 //!   （承認根拠・公開形は設計記録 §17。`docs/compat-api-scope.md` §5.1 S1）
 //! - **B = 1 限定**: 全系列の `S_cached` が共通である前提（`docs/kv-cache-design.md` §7）
-//! - **サンプリング版（#3101。設計記録 §20）**: `TopK`／`Temperature` は標準の
+//! - **サンプリング版（設計記録 §20）**: `TopK`／`Temperature` は標準の
 //!   speculative sampling（受理確率 `min(1, p/q)`・棄却時は残差 `max(0, p-q)` から再抽出・
 //!   全受理時は bonus）。確率計算はホスト `f64`、乱数は `Generator::new(config.seed)` の
 //!   独立インスタンスだけで、グローバル RNG は消費しない
@@ -282,14 +282,14 @@ pub(super) fn verify_sampling(
 ///
 /// 受理統計は返さない。`draft == target`（同一インスタンス可）でも動作する。
 ///
-/// # サンプリング版（#3101。設計記録 §20）
+/// # サンプリング版（設計記録 §20）
 ///
 /// - `TopK`／`Temperature` は標準の speculative sampling（受理確率 `min(1, p/q)`・棄却時は
 ///   残差 `max(0, p-q)` から再抽出・全受理時は bonus）。確率は `f64`、乱数は
 ///   `Generator::new(config.seed)` の独立インスタンスのみで、グローバル RNG は消費しない
 /// - **同一シードでも `generate` と token 列は一致しない**（RNG の消費順が構成上異なる）。
 ///   保証するのは受理棄却と残差再抽出による target 分布の保存（理論上の構成）で、
-///   統計検定は契約外。Greedy は従前どおり、形状非依存の logits を返すモデルで token 列一致
+///   統計検定は契約外。Greedy は形状非依存の logits を返すモデルで token 列一致
 /// - 再現性は同一実行環境に限る（プラットフォーム間の bit 一致は保証しない）
 /// - RNG 消費順: prefill 末尾で multinomial 1 → ラウンドごとに draft multinomial × `k_eff`
 ///   → 検証位置ごとに bernoulli 1（最初の棄却まで）→ 棄却時は残差 multinomial 1、

@@ -5,8 +5,7 @@
 //! 進む「L2 正則化」方式（coupled）であり、[`super::AdamW`]（decay を
 //! パラメータへ直接乗算する decoupled 方式。Loshchilov & Hutter, 2019）
 //! とは `weight_decay > 0` のとき異なる更新値を生む
-//! （`docs/compat-feature-gap.md` §2.9「Adam（coupled L2 weight decay）」・
-//! イシュー #1742・親 #1610）。両者は `weight_decay == 0` で完全に一致する
+//! （`docs/compat-feature-gap.md` §2.9「Adam（coupled L2 weight decay）」）。両者は `weight_decay == 0` で完全に一致する
 //! （decay 項自体が寄与しないため。`adam_wd_zero_bit_matches_adamw_wd_zero`
 //! で bit 一致を固定する）。
 //!
@@ -32,11 +31,11 @@
 //! 受け取り更新後 `Tensor<f32>` の列を返す（`AdamW::step` と同じ
 //! シグネチャ・呼び出しパターン）。
 //!
-//! **`DeviceParamStore` 結線済み**（イシュー #1959）:
+//! **`DeviceParamStore` 結線済み**（#1959）:
 //! `crate::optim::device_store::DeviceParamStore::step_adam` が
 //! `BackendOps::adam_step_device(_tracked)`（本ファイルの `step()` と
 //! 同一の演算列を CPU 実装で bit 完全一致再現。CUDA／Metal カーネルは
-//! 本イシュー時点で未実装のまま `Unsupported` を返す）経由でデバイス
+//! 未実装のまま `Unsupported` を返す）経由でデバイス
 //! 常駐 1 step を提供する。`Adam::step`（本ファイル）自体は引き続き
 //! ホスト `Tensor<f32>` を介した独立経路であり、`step_adam` はこれを
 //! 呼び出さない（両者は同一演算列を意図的に複製した別実装。`AdamW`
@@ -192,8 +191,8 @@ impl Adam {
     /// `AdamW::step` と同一の遅延初期化・検証専用フェーズ／状態変更
     /// フェーズの分離契約（形状エラー発生時に `step_count`／
     /// `beta*_pow_t`／`m`／`v` を部分更新しない fail-closed 契約）を
-    /// そのまま踏襲する。**`AdamW::step` との差分**（codex-review 指摘
-    /// 対応）: `grad.shape() == param.shape()` の検証は `self.states` の
+    /// そのまま踏襲する。**`AdamW::step` との差分**:
+    /// `grad.shape() == param.shape()` の検証は `self.states` の
     /// 遅延初期化より先に行う。`AdamW::step` の実装順（状態確定 →
     /// `slot.shape` 経由での grad 検証）では、初回呼び出しで grad
     /// shape が不正な場合でも「param shape から states を確定する」副
@@ -260,15 +259,14 @@ impl Adam {
             }
         }
 
-        // イシュー #2174 PR #2304 codex-review P1 是正: `load_state_dict` は
+        // `load_state_dict` は
         // `step_count` の値域を検査せず、`step()` の到達可能な全域（`0..=
         // u64::MAX`）をそのまま受理する（overflow 判定は本 `checked_add` に
         // 一元化。`state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を
         // `self.states` の遅延初期化より前に確定させ、Err 時に状態（`self.
         // states`・`step_count`）が一切変化しないアトミック性を保証する
-        // （従来は states 初期化が先に実行され、初回 step かつ step_count が
-        // u64::MAX のときに空スロットが書き込まれたまま Err を返す部分更新が
-        // 起きていた）。
+        // （states 初期化を先に行うと、初回 step かつ step_count が
+        // u64::MAX のとき空スロットが書き込まれたまま Err を返してしまう）。
         let next_step_count = self.step_count.checked_add(1).ok_or_else(|| {
             AutodiffError::InvalidArgument(
                 "Adam::step: step_count overflow: too many step() calls (or a restored step_count too \

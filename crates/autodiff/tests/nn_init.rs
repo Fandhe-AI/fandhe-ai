@@ -104,7 +104,7 @@ fn uniform_rejects_low_greater_than_high() {
     assert!(matches!(err, AutodiffError::InvalidArgument(_)));
 }
 
-/// codex-review 指摘の回帰（イシュー #2140・PR #2239）: `low`・`high` が
+/// 回帰: `low`・`high` が
 /// 個別には有限でも、幅 `high - low` を `f32` で計算すると overflow する
 /// 極端な境界（`low = -f32::MAX`・`high = f32::MAX`）で、出力が `inf`／
 /// `NaN` にならず `[low, high]` 内の有限値になることを確認する。
@@ -122,7 +122,7 @@ fn uniform_extreme_finite_bounds_do_not_produce_inf_or_nan() {
     }
 }
 
-/// codex-review 指摘の回帰（イシュー #2140・PR #2239）: `uniform` が
+/// 回帰: `uniform` が
 /// 明記する半開区間 `[low, high)` の排他上限を、`low`・`high` を隣接
 /// する正の `f32` に設定して固定する。この設定では `fill_uniform` が
 /// `f64` で計算する真の値のほぼ全てが `low` と `high` の間に他の
@@ -201,8 +201,7 @@ fn normal_std_zero_returns_constant_mean_and_does_not_consume_rng() {
     assert_eq!(before.host_slice(), after.host_slice());
 }
 
-/// codex-review 指摘の回帰（イシュー #2140・PR #2239。`fill_normal`
-/// 同類型点検）: `z * std` を `f32` のまま計算すると、`z`・`std`・`mean`
+/// 回帰（`fill_normal` 同類型）: `z * std` を `f32` のまま計算すると、`z`・`std`・`mean`
 /// が個別に有限でも中間積が overflow し `inf` を出力しうる（真の値
 /// `z * std + mean` は有限域に収まるケースでも発生する）。`std` を
 /// `f32::MAX` 近くまで押し上げつつ `mean` で打ち消す極端な設定で、出力が
@@ -234,9 +233,9 @@ fn trunc_normal_accepts_samples_whose_intermediate_product_would_overflow_f32() 
     let mean = -std;
     // 窓 `[a, b]` は `z ≈ 0.97〜1.18` に相当する範囲を受理する
     // （`std * (0.97 - 1) ≈ -1.0e37`・`std * (1.18 - 1) ≈ 5.9e37`）。
-    // 旧実装（`f32` のまま `z * std + mean` を計算）では `z > 1.031`
-    // の枝が軒並み `inf`（範囲外）として棄却され、受理される最大値は
-    // `std * (1.031 - 1) ≈ 1.02e37` 付近で頭打ちになっていたはずである。
+    // `f32` のまま `z * std + mean` を計算すると `z > 1.031` の枝が
+    // 軒並み `inf`（範囲外）として棄却され、受理される最大値は
+    // `std * (1.031 - 1) ≈ 1.02e37` 付近で頭打ちになる。
     let a = -1.0e37_f32;
     let b = 5.9e37_f32;
     let t = init::trunc_normal(&[3000], mean, std, a, b).unwrap();
@@ -319,11 +318,10 @@ fn calculate_gain_matches_known_values() {
     assert!((leaky - std::f32::consts::SQRT_2).abs() < 1e-6);
 }
 
-/// codex-review 指摘の回帰（イシュー #2140・PR #2239）: `negative_slope`
-/// の二乗を `f32` のまま計算すると、`|negative_slope| > √f32::MAX ≈
-/// 1.85e19` という**有限**な入力で中間値が `inf` になり、
-/// `calculate_gain` が誤って `0.0`（本来は約 `4.2e-39`。`f32` の
-/// subnormal 域だが表現可能）を返していた。`f32::MAX` を渡しても中間
+/// 回帰: `negative_slope` の二乗を `f32` のまま計算すると、
+/// `|negative_slope| > √f32::MAX ≈ 1.85e19` という**有限**な入力で
+/// 中間値が `inf` になり、`calculate_gain` が誤って `0.0`（本来は約
+/// `4.2e-39`。`f32` の subnormal 域だが表現可能）を返す。`f32::MAX` を渡しても中間
 /// overflow せず、有限かつ非ゼロの gain を返すことを確認する。
 #[test]
 fn calculate_gain_leaky_relu_large_finite_slope_does_not_collapse_to_zero() {
@@ -391,7 +389,7 @@ fn xavier_normal_has_expected_variance() {
 #[test]
 fn xavier_uniform_rejects_negative_gain() {
     let _guard = test_lock().lock().unwrap_or_else(|p| p.into_inner());
-    // レビュー指摘（PR #2239・init.rs:460）: 負の gain は bound が非負区間の
+    // 負の gain は bound が非負区間の
     // 半幅であるという前提を壊すため拒否する。RNG を消費していないことも
     // 併せて確認する（`normal_std_zero_returns_constant_mean_and_does_not_
     // consume_rng` と同型のパターン）。
@@ -472,8 +470,8 @@ fn kaiming_rejects_zero_fan() {
 }
 
 /// PyTorch `kaiming_uniform_(tensor, a=..., nonlinearity='leaky_relu')` と
-/// 同じ意味論で `a` が gain（ひいては bound）を決定することを確認する
-/// （codex-review 指摘。PR #2239）。`nonlinearity` に `LeakyRelu(_)` を
+/// 同じ意味論で `a` が gain（ひいては bound）を決定することを確認する。
+/// `nonlinearity` に `LeakyRelu(_)` を
 /// 渡した場合、埋め込まれた負勾配ではなく `a` が採用される。
 #[test]
 fn kaiming_uniform_uses_a_as_leaky_relu_negative_slope() {
@@ -610,7 +608,7 @@ fn orthogonal_rejects_rank_below_2() {
     ));
 }
 
-/// codex-review 指摘の回帰（イシュー #2140・PR #2239）: `orthogonal` は
+/// 回帰: `orthogonal` は
 /// 巨大だが算術上有効な shape（`checked_mul` はオーバーフローしない）を
 /// 渡されても `Err` を返し、allocation panic／プロセス abort に至らない
 /// ことを確認する。`rows * cols == 2^62` は `f32` 換算バイト数
@@ -634,8 +632,7 @@ fn orthogonal_rejects_huge_shape_without_panicking() {
     let err = init::orthogonal(&[1usize << 40, 1usize << 22], 1.0).unwrap_err();
     // 確保失敗は非アロケーションな `AutodiffError::Shape(ShapeError::
     // ElementCountOverflow)` を返す（`nn::init::alloc_failed` の doc
-    // 参照。codex-review 指摘・PR #2239 で `InvalidArgument(String)` の
-    // `format!` 経由の確保から切り替えた）。
+    // 参照。`InvalidArgument(String)` の `format!` 経由の確保は使わない）。
     assert!(matches!(
         err,
         AutodiffError::Shape(ShapeError::ElementCountOverflow)
