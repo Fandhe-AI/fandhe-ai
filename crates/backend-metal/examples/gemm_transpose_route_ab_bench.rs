@@ -1,5 +1,5 @@
 //! 転置タイル variant 自動ルーティング候補（`MetalGemm::dispatch_strided_tiled_prepared`）の性能 A/B 計測 example。
-//! bias/act なし・適格な入力を classic strided 経路から新経路へ自動委譲する結線の可否判断材料を作る（`docs/perf/metal-gemm-transpose-tiled.md` §5・§6）。
+//! bias/act なし・適格な入力を classic strided 経路から新経路へ自動委譲する結線（別イシュー #1187）の可否判断材料を作る（`docs/perf/metal-gemm-transpose-tiled.md` §5・§6）。
 //!
 //! - A（base）: `MetalGemm::dispatch_strided_bias_act_prepared`（現状の本番経路。bias=None・act=false）。
 //!   B（head）: `MetalGemm::dispatch_strided_tiled_prepared`（`tile::select_for_device` が選ぶ構成を明示指定。`dispatch_auto` と同じ選択ロジック）。
