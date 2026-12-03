@@ -1,12 +1,10 @@
 //! PixelShuffle・PixelUnshuffle（`torch.nn.PixelShuffle`／
-//! `torch.nn.PixelUnshuffle` 相当。イシュー #2162・親 #2131）。
+//! `torch.nn.PixelUnshuffle` 相当。イシュー #2162）。
 //!
 //! チャネル軸と空間軸の間で要素を並べ替えるだけの層であり、
-//! [`Var::reshape`]（`var.rs`）・[`Var::permute`]・[`Var::contiguous`]
-//! の合成のみで実装する（新規 `Op`／`BackendOps`／VJP／カーネルは
-//! 追加しない）。VJP は reshape・permute（view）と `Op::Contiguous`
-//! （恒等パススルー）の既存 VJP 合成で自動的に成り立つため
-//! `grad.rs` は変更していない。
+//! [`Var::reshape`]（`var.rs`）・[`Var::permute`]・[`Var::contiguous`] の合成のみで
+//! 実装する（新規 `Op`／`BackendOps`／VJP／カーネルを持たない）。VJP は reshape・
+//! permute（view）と `Op::Contiguous`（恒等パススルー）の既存 VJP 合成で成り立つ。
 //!
 //! PyTorch と同じ軸の並びを採用する:
 //! `out[.., c, h*r+i, w*r+j] = in[.., c*r*r+i*r+j, h, w]`
@@ -14,12 +12,9 @@
 //! （0 本以上）はそのまま素通りする（rank 3 以上の `[*, C, H, W]` を
 //! 受理。rank 2 以下は拒否）。
 //!
-//! `CPU 先行・CUDA／Metal は `Unsupported` フォールバック`という
-//! イシュー #2162 の契約との関係: `reshape`／`permute` は zero-copy
-//! の view ノード、`Op::Contiguous` はホスト側で eager 実行される
-//! ノードのため、CUDA／Metal の tape でも追加実装なしで到達できる
-//! （#2159 の `Unflatten`／`Identity` と同じ判断。
-//! `docs/autodiff-pixel-shuffle-decision.md` §2.1）。
+//! CUDA／Metal の tape でも追加実装なしで到達できる: `reshape`／`permute` は zero-copy の
+//! view ノード、`Op::Contiguous` はホスト側で eager 実行されるノードのため
+//! （`docs/autodiff-pixel-shuffle-decision.md` §2.1）。
 
 use fandhe_ai_tensor_core::{BackendOps, ShapeError, Tensor};
 

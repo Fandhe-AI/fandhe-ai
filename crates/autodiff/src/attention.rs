@@ -1,38 +1,29 @@
 //! scaled dot product attention（PyTorch `torch.nn.functional.
 //! scaled_dot_product_attention` 相当）を既存の `Var` 演算の合成として
-//! 実装する（イシュー #1639。親 #1605「MultiheadAttention」の sub-issue
-//! (a)。`docs/spec/04-requirements.md` REQ-9 2026-09-12 追記 Tier 1・
-//! `docs/compat-api-scope.md` §1.2）。
+//! 実装する（イシュー #1639。設計は `docs/compat-api-scope.md` §1.2）。
 //!
 //! **設計方針（新規 `Op`／`BackendOps` メソッド／カーネルを追加しない。
 //! [`crate::einsum`] と同型）**: `QK^T`（バッチ行列積）→ scale →
-//! （任意の）causal／padding mask → softmax → `V` とのバッチ行列積、
-//! という計算を [`Var::matmul`]（rank≥2 受理・NumPy 互換バッチ
-//! ブロードキャスト。イシュー #1715）・[`Var::transpose`]（zero-copy
-//! view）・[`Var::mul`]（scale。`nn::optim::amp::scale_loss` と同じ
-//! 「スカラー Leaf を 1 つ登録して掛ける」先例）・[`Var::masked_fill`]
-//! （イシュー #1637）・[`Var::softmax`]（イシュー #1594）の合成として
-//! 組み立てる。VJP は各構成演算の VJP 合成として自動的に成立し
-//! （`grad.rs` へ専用 VJP を追加しない）、バックエンド間数値一致も
-//! これら既存演算の parity 契約（CUDA TF32 opt-in の追従を含む）に
-//! そのまま帰着する。「対応する Op／`BackendOps` メソッドを追加する」
-//! という受入要件は、分解先の演算がすでに CPU／CUDA／Metal 全てに
-//! 実装済みであるため合成によって自動的に充足される。
+//! （任意の）causal／padding mask → softmax → `V` とのバッチ行列積を
+//! [`Var::matmul`]（rank≥2・NumPy 互換バッチ broadcast）・
+//! [`Var::transpose`]・[`Var::mul`]（scale）・[`Var::masked_fill`]・
+//! [`Var::softmax`] の合成として組み立てる。VJP は各構成演算の VJP の
+//! 合成として成立し（`grad.rs` へ専用 VJP を追加しない）、バックエンド間
+//! 数値一致も既存演算の parity 契約（CUDA TF32 opt-in の追従を含む）に
+//! 帰着する。分解先の演算は CPU／CUDA／Metal 全てに実装済み。
 //!
-//! **内部 Leaf（scale 用）について**: `scale` を掛けるために内部で
-//! `Tape::var(&Tensor::scalar(scale))` を呼び 1 個の Leaf ノードを
-//! 登録する（`amp::scale_loss` と同一パターン）。`Tape::leaf_count`／
-//! `Tape::leaf` の列挙対象になるが、optimizer・`SequentialVars::
-//! trainable_vars` は明示的な `Var` 集合を扱い全 Leaf を走査しないため
-//! 学習ループへの影響はない。
+//! **内部 Leaf（scale 用）**: `scale` を掛けるために内部で
+//! `Tape::var(&Tensor::scalar(scale))` を呼び 1 個の Leaf ノードを登録する
+//! （`amp::scale_loss` と同一パターン）。`Tape::leaf_count`／`Tape::leaf` の
+//! 列挙対象になるが、optimizer・`SequentialVars::trainable_vars` は明示的な
+//! `Var` 集合を扱うため学習ループへの影響はない。
 //!
-//! **対象外（本 issue のスコープ外。`out-of-scope-tracking.md`）**:
-//! `dropout_p`（SDPA への結線は対象外。`Var::dropout` 自体は #1603 で
-//! 実装済み）・`enable_gqa`・attention
-//! weights の返却・f16／bf16 経路（#1626）・CUDA／Metal 専用の融合
-//! attention カーネル（`docs/kernel-fusion.md` の「複合ワークロードで
-//! 融合を性能目標の前提にしない」方針と整合）・`MultiheadAttention`
-//! Module 自体（in/out projection・head 分割。#1640）。
+//! **対象外（`out-of-scope-tracking.md`）**:
+//! `dropout_p`（SDPA への結線は対象外。`Var::dropout` 自体は実装済み）・
+//! `enable_gqa`・attention weights の返却・f16／bf16 経路（#1626）・
+//! CUDA／Metal 専用の融合 attention カーネル（`docs/kernel-fusion.md` の
+//! 「複合ワークロードで融合を性能目標の前提にしない」方針と整合）・
+//! `MultiheadAttention` Module 自体（in/out projection・head 分割。#1640）。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor, broadcast_shape};
 
@@ -197,9 +188,8 @@ pub(crate) fn scaled_dot_product_attention<'t>(
     // L == 0 または S == 0 は空テンソル契約（§2.4「0 サイズ」）。
     // 「全 masked 行」の値検査は行自体が存在しないため意味をなさず
     // 省略するが、`attn_mask` の broadcast 形状検証（不能形状の
-    // `ShapeError` 化）は 0 サイズでも常に実施する（PR #1845
-    // codex-review 指摘: L==0/S==0 で検証を丸ごとスキップすると
-    // broadcast 不能な `attn_mask` を渡しても受理されてしまう）。
+    // `ShapeError` 化）は 0 サイズでも常に実施する（スキップすると
+    // broadcast 不能な `attn_mask` が受理されてしまう）。
     let scores = if is_causal {
         if l > 0 && s > 0 {
             let blocked = causal_blocked_mask(l, s).map_err(AutodiffError::Shape)?;
@@ -218,15 +208,12 @@ pub(crate) fn scaled_dot_product_attention<'t>(
         // mask の broadcast 先は scores 自身のバッチ形状（query／key
         // 由来）だけでなく、最終的に `weights.matmul(value)` で
         // 合成される value 側のバッチ形状とも共通化する必要がある。
-        // mask の broadcast 先を scores 自身のバッチ形状のみに限定
-        // すると、value 側のみバッチが大きいケース（例: query/key
-        // バッチ=1・value バッチ=5・mask がそのバッチ 5 を明示する
-        // 場合）で本来妥当な mask を誤って拒否してしまう（PR #1845
-        // codex-review 指摘）。value の rank<2 は後続の
-        // `weights.matmul(value)` が検査する契約（§2.4）を崩さない
-        // よう、value の rank が妥当な場合に限りバッチ共通化を試みる
-        // （rank<2 の場合は scores 自身の形状のまま従来どおり進み、
-        // 最終 matmul が適切な `ShapeError` を返す）。
+        // scores 自身のバッチ形状だけに限定すると、value 側のみバッチが
+        // 大きいケース（例: query/key バッチ=1・value バッチ=5・mask が
+        // バッチ 5 を明示）で妥当な mask を誤って拒否する。value の
+        // rank<2 は後続の `weights.matmul(value)` が検査する契約（§2.4）を
+        // 崩さないよう、rank が妥当な場合に限り共通化を試みる
+        // （rank<2 は scores の形状のまま進み、最終 matmul が `ShapeError`）。
         let value_shape = value.shape();
         let mask_target_shape: Vec<usize> = if value_shape.len() >= 2 {
             let value_batch_shape = &value_shape[..value_shape.len() - 2];
@@ -263,7 +250,7 @@ pub(crate) fn scaled_dot_product_attention<'t>(
     // value 側バッチを含む形状へ broadcast されている場合があるため、
     // 軸番号は元の `rank` ではなく broadcast 後の実際の rank から
     // 算出する（`rank - 1` を使うと value 側バッチ拡張時に軸番号が
-    // ずれる。PR #1845 codex-review 指摘の是正に伴う整合修正）。
+    // ずれる）。
     let softmax_axis = scores.shape().len() - 1;
     let weights = scores.softmax(softmax_axis)?;
 

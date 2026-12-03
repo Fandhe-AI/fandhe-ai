@@ -1,69 +1,58 @@
 //! 等重みの重み平均（SWA の `AveragedModel` 相当。PyTorch
-//! `torch.optim.swa_utils.AveragedModel` の既定 `avg_fn`〈等重み平均〉。
-//! イシュー #2658・親 #2657）。
+//! `torch.optim.swa_utils.AveragedModel` の既定 `avg_fn`〈等重み平均〉。イシュー #2658）。
 //!
 //! # 役割・呼び出し文脈
 //!
-//! 学習の後半で各 epoch（または一定間隔）のパラメータを等重みで平均し、
-//! 平坦な極小へ寄せた重み（SWA 重み）を得る。[`AveragedModel`] は平均値の
-//! shadow copy を保持するだけの値型で、[`crate::nn::Module`] は実装せず
-//! forward も持たない。EMA（[`crate::nn::ExponentialMovingAverage`]。
-//! イシュー #2179）と同じ API 形（`new`／`from_named`／`from_module`／
-//! `update*`／`apply`／`restore`）にそろえてあり、呼び出し元も同じ 2 系統:
+//! 学習の後半で各 epoch（または一定間隔）のパラメータを等重みで平均し、平坦な極小へ寄せた
+//! 重み（SWA 重み）を得る。[`AveragedModel`] は平均値の shadow copy を保持するだけの値型で、
+//! [`crate::nn::Module`] は実装せず forward も持たない。EMA（[`crate::nn::ExponentialMovingAverage`]）
+//! と同じ API 形（`new`／`from_named`／`from_module`／`update*`／`apply`／`restore`）で、
+//! 呼び出し元も同じ 2 系統:
 //!
 //! - 本クレート内の手動学習ループ（`crates/autodiff/tests/nn_swa.rs`）:
-//!   [`crate::nn::Module`] を実装する型に対し
-//!   [`AveragedModel::from_module`]／[`AveragedModel::update_from_module`]／
-//!   [`AveragedModel::apply`]／[`AveragedModel::restore`] を使う。
-//! - facade（`fandhe-ai`）の `compat::Sequential`
-//!   （`crates/facade/tests/compat_sequential_swa_manual.rs`）:
-//!   `Module` を実装しないため、公開済みの `named_parameters()`／
-//!   `state_dict()`／`load_state_dict()` と [`AveragedModel::from_named`]／
-//!   [`AveragedModel::update_named`]／[`AveragedModel::averaged_state_dict`]
-//!   を結線する。
+//!   [`crate::nn::Module`] を実装する型に対し [`AveragedModel::from_module`]／
+//!   [`AveragedModel::update_from_module`]／[`AveragedModel::apply`]／[`AveragedModel::restore`]。
+//! - facade（`fandhe-ai`）の `compat::Sequential`（`crates/facade/tests/compat_sequential_swa_manual.rs`）:
+//!   `Module` を実装しないため、公開済みの `named_parameters()`／`state_dict()`／
+//!   `load_state_dict()` と [`AveragedModel::from_named`]／[`AveragedModel::update_named`]／
+//!   [`AveragedModel::averaged_state_dict`] を結線する。
 //!
-//! 学習率側（`SWALR` 相当）は `nn/optim/lr_scheduler.rs` の `SwaLr` が担う。
-//! facade へは #2679 で公開した（`fandhe_ai::optim::AveragedModel`＝facade 独自の薄いラッパー・
-//! `SwaLr`／`SwaAnneal`＝素の再エクスポート。`docs/autodiff-swa-decision.md` §7・§14）。`fit` 統合は
-//! facade の `Callback::Swa`（#3058〜#3060。決定記録 §16〜§19）で提供する。`FitConfig`／`Sequential` への
-//! メソッド追加は禁止経路で、`crates/facade/src/lib.rs::SwaHoldDoctestGuard` が固定する。
+//! 学習率側（`SWALR` 相当）は `nn/optim/lr_scheduler.rs` の `SwaLr` が担う。facade へは公開済み
+//! （`fandhe_ai::optim::AveragedModel`＝facade 独自の薄いラッパー・`SwaLr`／`SwaAnneal`＝素の
+//! 再エクスポート。`docs/autodiff-swa-decision.md` §7・§14）。`fit` 統合は facade の
+//! `Callback::Swa`（決定記録 §16〜§19）で提供する。`FitConfig`／`Sequential` へのメソッド追加は
+//! 禁止経路で、`crates/facade/src/lib.rs::SwaHoldDoctestGuard` が固定する。
 //!
 //! # EMA との関係
 //!
-//! EMA は「`decay` 固定の指数平滑」、本型は「`n_averaged` に応じて重みが
-//! `1/(n+1)` へ減る等重み平均」であり更新式が異なる。EMA を `avg_fn`
-//! 差し替え式へ一般化せず、`ema.rs` は変更しない（名前集合・shape の
-//! two-pass 検証は本ファイルに独立して持つ）。
+//! EMA は「`decay` 固定の指数平滑」、本型は「`n_averaged` に応じて重みが `1/(n+1)` へ減る
+//! 等重み平均」であり更新式が異なる。EMA を `avg_fn` 差し替え式へ一般化せず、`ema.rs` は
+//! 変更しない（名前集合・shape の two-pass 検証は本ファイルに独立して持つ）。
 //!
 //! # 数値契約
 //!
-//! `n_averaged == 0` の更新は渡された値の複製（bit 完全一致。NaN payload
-//! も保存）。それ以降は `w = 1.0 / ((n_averaged + 1) as f32)` として
-//! `avg[i] = f32::mul_add(param[i] - avg[i], w, avg[i])`（lerp 形。
-//! `ema.rs`・`RmsProp::step` と同じ `f32::mul_add` の house style。
+//! `n_averaged == 0` の更新は渡された値の複製（bit 完全一致。NaN payload も保存）。それ以降は
+//! `w = 1.0 / ((n_averaged + 1) as f32)` として `avg[i] = f32::mul_add(param[i] - avg[i], w, avg[i])`
+//! （lerp 形。`ema.rs`・`RmsProp::step` と同じ `f32::mul_add` の house style。
 //! `.claude/rules/coding-rust.md` の CPU 参照実装 FMA 契約に整合）。
 //!
-//! PyTorch の CPU 既定経路は `avg + (param - avg) / (n + 1)`（除算形）
-//! であり、数式は等価だが演算順が異なり丸めが一致しないため **bit 一致は
-//! 主張しない**（判定は統一複合判定「相対 1e-3 未満 または 絶対 1e-5
-//! 未満」のみ）。`f64` アキュムレータ契約は適用対象外: 1 回の演算内の
-//! 長軸縮約ではなく状態を持つ逐次更新であり、PyTorch と同じ `f32` 逐次形に
+//! PyTorch の CPU 既定経路は `avg + (param - avg) / (n + 1)`（除算形）であり、数式は等価だが
+//! 演算順が異なり丸めが一致しないため **bit 一致は主張しない**（判定は統一複合判定
+//! 「相対 1e-3 未満 または 絶対 1e-5 未満」のみ）。`f64` アキュムレータ契約は適用対象外:
+//! 1 回の演算内の長軸縮約ではなく状態を持つ逐次更新であり、PyTorch と同じ `f32` 逐次形に
 //! 合わせる。非有限値は特別扱いせず伝播させる。
 //!
 //! # 検証と原子性
 //!
-//! パス 1 で名前の重複・欠落・余剰（昇順列挙）・shape 一致・
-//! `n_averaged.checked_add(1)` を全件検査し、パス 2 は新テンソルを全件
-//! 一時 `Vec` に作り終えてから差し替える。途中で失敗しても状態を一切
-//! 変えない。`apply`／`restore` は [`Module::load_state_dict`] へ委譲し
-//! その原子性契約を継承する。
+//! パス 1 で名前の重複・欠落・余剰（昇順列挙）・shape 一致・`n_averaged.checked_add(1)` を
+//! 全件検査し、パス 2 は新テンソルを全件一時 `Vec` に作り終えてから差し替える。途中で失敗しても
+//! 状態を一切変えない。`apply`／`restore` は [`Module::load_state_dict`] へ委譲しその原子性契約を継承する。
 //!
 //! # スコープ
 //!
-//! 対象は [`Module::named_parameters`] のみ（BatchNorm の running stats は
-//! 対象外。PyTorch `use_buffers=False` 既定と同じ）。`update_bn`・カスタム
-//! `avg_fn`／`multi_avg_fn`・`DeviceParamStore` 結線・GPU カーネルは対象外
-//! （ホスト `Tensor<f32>` のみ。CUDA／Metal 固有の数値経路を持たない）。
+//! 対象は [`Module::named_parameters`] のみ（BatchNorm の running stats は対象外。PyTorch
+//! `use_buffers=False` 既定と同じ）。`update_bn`・カスタム `avg_fn`／`multi_avg_fn`・
+//! `DeviceParamStore` 結線・GPU カーネルは対象外（ホスト `Tensor<f32>` のみ）。
 
 use std::collections::{HashMap, HashSet};
 

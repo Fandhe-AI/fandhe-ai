@@ -1,11 +1,10 @@
 //! 統計縮約 4 Op（`Var`・`Std`・`VectorNorm`〈`L1`／`L2`〉・`PNorm`）の `create_graph` 対応
-//! （イシュー #3791・親 #3725・設計 `docs/autodiff-higher-order-grad-decision.md` §33、実装記録 §52）。
+//! （イシュー #3791・設計 `docs/autodiff-higher-order-grad-decision.md` §33、実装記録 §52）。
 //!
 //! 親モジュール [`super`]（`create_graph.rs`）の `validate_ancestors`（入口検査
 //! [`validate_stat_varnorm`]）・`replay_op`（forward 再生。公開 `Var::var`／`std`／`norm_l1`／
 //! `norm_l2`／`norm_p` への 1 行委譲なので親側に置く）・`build_cgrads`（1 階 VJP の子テープ記録
-//! [`stat_varnorm_cgrad`]）から呼ばれる。`LogSumExp`・`Nansum`・`Nanmean` は兄弟イシュー #3792 の
-//! 担当でここには含めない。
+//! [`stat_varnorm_cgrad`]）から呼ばれる。`LogSumExp`・`Nansum`・`Nanmean` はここに含めない（#3792）。
 //!
 //! # 方式（値は 1 階 `grad.rs` の VJP と bit 一致。契約は REQ-2 のまま）
 //!
@@ -785,7 +784,7 @@ pub(super) fn stat_varnorm_cgrad<'c>(
             let nrm = s_safe.pow_scalar((1.0 / p as f64) as f32)?;
             // ゼロ要素の比率は PowScalar の前に 1 へ置換する（死に枝の微分係数
             // `(p-1)·r^(p-2)` が inf になり、上流 0 との積が NaN になって共有 nrm 経由で
-            // 非ゼロ要素の二階を汚染するのを防ぐ。PR #3942 Codex P1）。
+            // 非ゼロ要素の二階を汚染するのを防ぐ）。
             let ratio = Var::where_cond(&zelem_t, &ones_ln, &a.div(&nrm)?)?;
             let rp = ratio.pow_scalar((p as f64 - 1.0) as f32)?;
             let sign_c = child.var_no_grad(&Tensor::new(sign, &[lanes, n])?);
@@ -862,7 +861,7 @@ mod tests {
     }
 
     /// 回帰: x=[0.75,0.75], p=400, loss=norm_p(x)*1e-30 は f64 では正だが f32 のべき乗和が
-    /// 0 になる。型付きエラーで拒否されること（PR #3942 Codex P1）。
+    /// 0 になる。型付きエラーで拒否されること。
     #[test]
     fn check_pnorm_rejects_f32_power_sum_underflow() {
         let xs = [0.75f32, 0.75];
@@ -878,7 +877,7 @@ mod tests {
         assert!(check_pnorm(&c).is_err());
     }
 
-    /// 回帰: x=[1e-30,1], p=0.5 は Σ^(1/p) 等の f32 微分係数が inf（PR #3942 Codex P1）。
+    /// 回帰: x=[1e-30,1], p=0.5 は Σ^(1/p) 等の f32 微分係数が inf。
     #[test]
     fn check_pnorm_rejects_f32_coefficient_overflow() {
         let xs = [1e-30f32, 1.0];

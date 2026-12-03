@@ -8,19 +8,15 @@
 //! | [`soft_margin_loss`] | `F.soft_margin_loss` |
 //! | [`gaussian_nll_loss`] | `F.gaussian_nll_loss` |
 //!
-//! **facade 非公開（意図的）**: `crate::loss_ops` と同じ判断枠組み。`Var` は facade から
-//! 再エクスポートされるため `Var` への inherent メソッド追加は即座に公開面へ出る。公開形の
-//! 推奨案（`Var` の委譲メソッド 4 本）は未承認（承認依頼 #2677・公開 #2678）のため、
-//! 自由関数として `Var` の外に置き到達不能にする。facade 側の保留ガード
-//! （`crates/facade/src/lib.rs::ElementwiseLossOpsHoldDoctestGuard`）が再エクスポート・
-//! 同名メソッドを拒否する。
+//! **公開状況**: 4 関数とも `Var` の 1 行委譲メソッドとして公開済み（オプション型は
+//! `nn::loss` 経由。`docs/compat-api-scope.md` §5.1）。本モジュール自体は facade から
+//! 再エクスポートしない。
 //!
 //! **方式**: 新規 `Op` 4 種（`Op::BceWithLogitsPosWeightLoss` 等）とホスト参照実装
 //! （`crate::eval::elementwise_loss`）。`BackendOps` は拡張せず常に `push_eager` する
 //! （`Op::PoissonNllLoss` と同型。CUDA／Metal の tape からも同じホスト経路で到達する）。
 //! [`bce_with_logits_loss_with`] は `pos_weight` 未指定のとき既存
-//! `Var::bce_with_logits_loss` へ丸ごと委譲し、出荷済み経路と bit 一致する
-//! （`Op::BceLoss`・`backend-cpu/src/bce.rs` は変更しない）。
+//! `Var::bce_with_logits_loss` へ丸ごと委譲し、出荷済み経路と bit 一致する。
 //!
 //! **数値契約**: 要素を先に `f64` へ昇格し index 順に蓄積して最後に 1 回だけ `f32` へ
 //! downcast する。`Mean` は `numel` で除算、`numel == 0` は損失 `0.0`・勾配は空
@@ -41,11 +37,6 @@
 //! ③確保前バイト数上限（`checked_bytes_for::<f32>`）→ ④スカラー引数・非追跡テンソルの値検査
 //! → ⑤実体化 → ⑥実体化後の値検査（`var >= 0`）→ ⑦forward → ⑧`push_eager`。エラー時に
 //! tape へ孤児ノードを残さない。
-//!
-//! **公開状況（イシュー #2678・#2677）**: `hinge_embedding_loss`・`soft_margin_loss` の公開は #2678 では保留（`Reduction` の公開経路〈#2602〉が未整備のため）だったが、
-//! #2602 のマージ後に #2677 で `Var` の 1 行委譲メソッドとして公開した。`bce_with_logits_loss_with`・`gaussian_nll_loss` とオプション型は #2854 で公開した（`Var` の委譲メソッド、オプション型は `nn::loss` 経由。本モジュール自体は非再エクスポートのまま）。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
 
 use fandhe_ai_tensor_core::{Tensor, require_same_shape};
 

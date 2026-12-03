@@ -1,5 +1,5 @@
 //! プーリング族（`MaxPool2d`・`MaxPool3d`・`AvgPool2d`・`AvgPool3d`・
-//! `AdaptiveAvgPool2d`）の `create_graph` 対応（イシュー #3085・親 #3076・決定記録
+//! `AdaptiveAvgPool2d`）の `create_graph` 対応（イシュー #3085・決定記録
 //! `docs/autodiff-higher-order-grad-decision.md` §21・§30）。
 //!
 //! 親モジュール [`super`]（`create_graph.rs`）の `replay_op`（forward 再生）と
@@ -11,15 +11,15 @@
 //! - Max 系は forward が確定した勝者 `index`（先勝ちタイ規則・NaN 規則込み）を
 //!   ホスト定数として固定し、forward 再生は `gather`、VJP は `zeros.scatter_add`
 //!   （1 階と同じ `scatter_with_fallback(Add)`。重複索引は `f64` の決定的集約で、
-//!   値は 1 階と bit 一致する）。argmax を再計算しないためタイ規則は構造上 1 階と
-//!   一致する。§21.2 の分類は V2 だが実態は **V1**（index 固定の bit 一致合成）。
+//!   値は 1 階と bit 一致する）。argmax を再計算しないためタイ規則は 1 階と一致する。
+//!   §21.2 の分類は V2 だが実態は **V1**（index 固定の bit 一致合成）。
 //! - Avg 系（`AvgPool2d`・`AvgPool3d`・`AdaptiveAvgPool2d`）は **V3**: 値は 1 階と
 //!   同じホスト関数（`f64` アキュムレータ・1 回 downcast）を `push_v3` で登録し、
 //!   構造は [`window_scatter_structure`]（窓を `(divisor, 窓要素数)` で分類し、
 //!   `gather` → `1/s` → `scatter_add`〈`f64` 集約〉→ `s/d` で入力位置へ戻す索引の合成。
 //!   除算前に集約して精度を保ち、`1/s` で中間和の overflow を避ける）で積む。
-//!   §21.3 は `AvgPool2d` の構造を `Fold` 経由としていたが、Adaptive は窓が可変・
-//!   3D には fold が無いため 3 variant を同一の索引合成へ統一した（逸脱。§30 に理由）。
+//!   Adaptive は窓が可変・3D には fold が無いため、3 variant を同一の索引合成へ
+//!   統一する（§21.3 の `Fold` 経由からの逸脱。理由は §30）。
 
 use fandhe_ai_tensor_core::pool3d::{Pool3dParams, pool3d_layout};
 use fandhe_ai_tensor_core::tolerance::composite_close_f32;
@@ -510,7 +510,7 @@ fn plan_avg3d(
 /// （`s = d` 以下の最大の 2 のべき乗。`s/d ∈ (0.5, 1]`）を作って足す。積む Op はすべて
 /// replayable。窓要素数 `m ≤ d` の窓は同じ分類へ混在させる（`1/s` は窓要素数に依らない）。
 ///
-/// 数値設計（codex-review 指摘・PR #3352。決定記録 §21.1(3)・(5)・§30.3）:
+/// 数値設計（決定記録 §21.1(3)・(5)・§30.3）:
 /// - **除算の前に窓内を集約する**: `g · (1/d)` を f32 で確定してから集約すると、相殺する上流
 ///   で丸め誤差が残り、孫テープ再生で 1 階のホスト値（`f64` 蓄積）と食い違う。`1/s` は 2 の
 ///   べき乗で厳密なので、`scatter_add` の `f64` 決定的集約で窓内の和を 1 回の丸めで作る。
@@ -762,7 +762,7 @@ mod tests {
     }
 
     /// 相殺する上流でも構造側（孫テープ再生で再計算される側）が 1 階のホスト値と一致する
-    /// （codex-review 指摘・PR #3352。除算前に集約するため f32 積の丸めが残らない）。
+    /// （除算前に集約するため f32 積の丸めが残らない）。
     #[test]
     fn structure_keeps_cancellation_precision() {
         let tape = Tape::new_with_ops(naive_ops());

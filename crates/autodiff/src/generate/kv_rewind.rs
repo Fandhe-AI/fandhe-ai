@@ -3,48 +3,42 @@
 //!
 //! # 役割
 //!
-//! speculative decoding（`generate::speculative`。#2886）では、target が
-//! draft の K トークンを 1 回の forward でまとめて検証する。この forward で
-//! target／draft 双方の [`KvCache`] が K トークン分進むため、棄却位置より
-//! 後ろをキャッシュから外す必要がある。本モジュールは設計 §4.1 の**案 (i)**
-//! （検証 forward 前に `KvCache::clone()` を退避 → 棄却時に退避分へ復元 →
-//! 受理分だけを `forward_step` で再 forward）を `generate` 配下の内部
-//! ヘルパーとして提供する。`KvCache` は `Arc` 共有の `Tensor` を持つため
-//! clone は O(1) で、ヘルパー自身はバッファを確保しない。
+//! speculative decoding（`generate::speculative`）では、target が draft の K トークンを
+//! 1 回の forward でまとめて検証する。この forward で target／draft 双方の [`KvCache`] が
+//! K トークン分進むため、棄却位置より後ろをキャッシュから外す必要がある。本モジュールは
+//! 設計 §4.1 の**案 (i)**（検証 forward 前に `KvCache::clone()` を退避 → 棄却時に退避分へ
+//! 復元 → 受理分だけを `forward_step` で再 forward）を `generate` 配下の内部ヘルパーとして
+//! 提供する。`KvCache` は `Arc` 共有の `Tensor` を持つため clone は O(1) で、ヘルパー自身は
+//! バッファを確保しない。
 //!
 //! # 不変条件との関係
 //!
-//! 復元は「過去に `forward_with_cache` が書いた `KvCache` 値を丸ごと書き戻す」
-//! だけである。`k`／`v` を個別に操作したり任意の `Tensor` を注入したりしない
-//! ため、「k／v は両方 Some か両方 None」「書き手は `forward_with_cache`
-//! のみ」の不変条件（`nn/attention.rs` の `KvCache` doc）は緩めない。`KvCache`
-//! への公開メソッド追加（案 (ii)）や `pub(crate)` 切り詰め（案 (iii)）は
-//! 本モジュールでは採らない（公開追加は #3105／設計 §21.1・§21.5 の
-//! `valid_len` 1 件のみで、本モジュールはそれを読むだけ）。
+//! 復元は「過去に `forward_with_cache` が書いた `KvCache` 値を丸ごと書き戻す」だけである。
+//! `k`／`v` を個別に操作したり任意の `Tensor` を注入したりしないため、「k／v は両方 Some か
+//! 両方 None」「書き手は `forward_with_cache` のみ」の不変条件（`nn/attention.rs` の `KvCache`
+//! doc）は緩めない。`KvCache` への公開メソッド追加（案 (ii)）や `pub(crate)` 切り詰め
+//! （案 (iii)）は採らない（公開追加は #3105／設計 §21.1・§21.5 の `valid_len` 1 件のみで、
+//! 本モジュールはそれを読むだけ）。
 //!
-//! padding 付き（可変長）キャッシュは巻き戻し位置が行ごとに異なり取り違え
-//! を生むため、`common_state`（`capture`・`rewind_and_replay` が経由）が
-//! `valid_len(r) != Some(seq_len())` の行を持つキャッシュを
-//! `InvalidArgument` で拒否する（#3105・§21.7。fail-closed）。
+//! padding 付き（可変長）キャッシュは巻き戻し位置が行ごとに異なり取り違えを生むため、
+//! `common_state`（`capture`・`rewind_and_replay` が経由）が `valid_len(r) != Some(seq_len())`
+//! の行を持つキャッシュを `InvalidArgument` で拒否する（§21.7。fail-closed）。
 //!
 //! # 可視性
 //!
-//! 項目は `pub(super)`（見える範囲は `crate::generate` 配下＝将来の兄弟
-//! `speculative.rs` を含む）。`generate` 直下のヘルパーでは `pub(super)` が
-//! `pub(crate)` と同じ範囲になるが、本モジュールは 1 段深いため `pub(super)`
-//! は厳密に狭い（#2894 の申し送り）。関数名は `validate` で始めない
+//! 項目は `pub(super)`（見える範囲は `crate::generate` 配下）。本モジュールは `generate` の 1 段
+//! 深いため `pub(super)` は `pub(crate)` より厳密に狭い。関数名は `validate` で始めない
 //! （facade `api_surface.rs` の `validate*` 非公開インベントリと紛れさせない）。
 //!
 //! # 対象外・失敗時の契約
 //!
 //! - `num_kv_layers() == 0` のモデルは巻き戻す対象がなく、黙って素通りさせず
 //!   `AutodiffError::InvalidArgument` で拒否する（設計 §4.1・§10 論点 3）
-//! - [`rewind_and_replay`] は失敗時に `Err` を返す前に退避時点の状態へ戻す
-//!   （複数層の `forward_step` は層をまたいで原子的でないため）。呼び出し側は
-//!   `Err` を伝播し、そのキャッシュで処理を続けないこと。[`KvSnapshot`] は値で
-//!   消費され使い回せない
-//! - B = 1 の制限は課さない（巻き戻し自体はバッチに依存しない。入口検査は
-//!   設計 §7 の順序で #2886 が行う）
+//! - [`rewind_and_replay`] は失敗時に `Err` を返す前に退避時点の状態へ戻す（複数層の
+//!   `forward_step` は層をまたいで原子的でないため）。呼び出し側は `Err` を伝播し、その
+//!   キャッシュで処理を続けないこと。[`KvSnapshot`] は値で消費され使い回せない
+//! - B = 1 の制限は課さない（巻き戻し自体はバッチに依存しない。入口検査は設計 §7 の順序で
+//!   `generate::speculative` が行う）
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 

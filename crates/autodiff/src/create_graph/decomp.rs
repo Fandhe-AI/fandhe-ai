@@ -1,20 +1,20 @@
-//! 分解族の多出力ノードのうち `QrQ`・`QrR` の `create_graph` 対応（イシュー #3807・親 #3734・
-//! 決定記録 `docs/autodiff-higher-order-grad-decision.md` §44・§67）。後半に `SvdU`・`SvdS`・`SvdVh`・
-//! `EighValues`・`EighVectors` の対応（イシュー #3808・§68。QR と同じ方式。縮退・σ == 0・空分解は拒否し、
+//! 分解族の多出力ノード `QrQ`・`QrR` の `create_graph` 対応（イシュー #3807・決定記録
+//! `docs/autodiff-higher-order-grad-decision.md` §44・§67）。後半に `SvdU`・`SvdS`・`SvdVh`・
+//! `EighValues`・`EighVectors` の対応（#3808・§68。QR と同じ方式。縮退・σ == 0・空分解は拒否し、
 //! 横長 SVD は受理する）を同居させる。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `validate_ancestors`（入口検査 [`check_qr_pair`]）・
+//! 親モジュール [`super`] の `validate_ancestors`（入口検査 [`check_qr_pair`]）・
 //! `build_mirror` 段 2（再生 [`replay_qr`]）・`build_cgrads`（1 階 VJP の子テープ記録 [`qr_cgrad`]）
-//! から呼ばれる。`Svd*`・`Eigh*`（#3808・§68）も [`sibling_of`] を共用する（本ファイル後半）。
+//! から呼ばれる。`Svd*`・`Eigh*` も [`sibling_of`] を共用する。
 //!
 //! **多出力ノードの扱い（push 順序契約）**: `Var::qr` は `QrQ` → `QrR` を連続で `push_eager` する
-//! ため、「`QrQ` が `id` なら `QrR` は `id + 1` で同じ `input` を持つ」が親テープでも子テープでも
-//! 成り立つ。`QrQ.r`・`QrR.q` の payload は追跡されない定数なので構造には使わず（`dR/dA`・`dQ/dA` が
-//! 要るため）、兄弟は子テープ上の隣接ノードとして取る。再生は公開メソッド `Var::qr` への自己再生で
-//! 行い（forward の検証を迂回しない）、`qr()` は 1 回しか呼ばない。
+//! ため、「`QrQ` が `id` なら `QrR` は `id + 1` で同じ `input` を持つ」が親・子テープで成り立つ。
+//! `QrQ.r`・`QrR.q` の payload は追跡されない定数なので構造には使わず、兄弟は子テープ上の隣接
+//! ノードとして取る。再生は公開メソッド `Var::qr` への自己再生で行い（forward の検証を迂回しない）、
+//! `qr()` は 1 回しか呼ばない。
 //!
 //! **方式（V3 + f32 構造。§44.10）**: 値は 1 階と同じホスト関数 `eval::linalg::qr_vjp` の結果で、
-//! `Op::Contiguous` ノード（恒等 VJP）として積む（[`super::push_v3`]）。ゆえに `cg.grad` は CPU で
+//! `Op::Contiguous` ノード（恒等 VJP）として積む（[`super::push_v3`]）ため、`cg.grad` は CPU で
 //! 1 階と bit 一致する。構造は `m ≥ n`（`k = n`）に限り、`M = R dRᵀ − dQᵀ Q`・`C = copyltu(M)`・
 //! `dA = (dQ + Q C) R⁻ᵀ` を f32 の `Var` 合成で積む。`QrQ` は `dR = 0`、`QrR` は `dQ = 0` の部分寄与を
 //! ノードごとに別々に計算し、`accumulate` が合算する（まとめると丸めが変わる）。`m×m` を作らない結合順
@@ -24,7 +24,7 @@
 //! **拒否条件**: 子テープへ書く前に [`check_qr_pair`] が、push 順序契約の破れ・因子の不整合・
 //! 横長（`m < n`。1 階も未対応）・空分解・rank 落ち（`R` の特異）を拒否する。構造を積む前に
 //! [`guard_qr`] が総括判定（`g` の非有限・段の overflow／ゼロ化域・桁落ち・二階の上界）で拒否する。
-//! いずれも `AutodiffError::Backward` で、呼び出し側のロールバックにより `child` は空へ戻る。
+//! いずれも `AutodiffError::Backward` で、ロールバックにより `child` は空へ戻る。
 //!
 //! 保証範囲: 受理した入力で `cg.grad` は 1 階と bit 一致し、二階と孫テープは有限差分と REQ-2 判定で
 //! 一致する（seed の各要素の絶対値が 1 以下）。GPU は opt-in ゲートの後ろのカーネルが既定 OFF でホストへ

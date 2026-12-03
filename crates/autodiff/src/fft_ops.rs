@@ -15,28 +15,23 @@
 //! | [`stft`] | `torch.view_as_real(torch.stft(x, n_fft, hop, win_length, window, center, pad_mode, normalized, onesided, return_complex=True))` | 実 `[L]`／`[B, L]` → `[N, T, 2]`／`[B, N, T, 2]`（**周波数軸がフレーム軸より前**） |
 //! | [`istft`] | `torch.istft(torch.view_as_complex(x), n_fft, hop, win_length, window, center, normalized, onesided, length)` | `[N, T, 2]`／`[B, N, T, 2]` → 実 `[L_out]`／`[B, L_out]` |
 //!
-//! 複素数は末尾次元 2 の `f32` 実テンソル `(re, im)` で表す（complex dtype
-//! は非目標）。`dim` は `usize`（負の添字は受けない）。`irfft` の `dim` は
-//! 複素軸を除いた実軸の添字（既定は rank-2）。`fft`／`ifft` も同じ `dim` 規約で、
-//! 実入力の自動昇格（虚部 0 の付加）はしない（呼び出し側の責務）。
+//! 複素数は末尾次元 2 の `f32` 実テンソル `(re, im)` で表す（complex dtype は非目標）。`dim` は
+//! `usize`（負の添字は受けない）。`irfft` の `dim` は複素軸を除いた実軸の添字（既定は rank-2）。
+//! `fft`／`ifft` も同じ `dim` 規約で、実入力の自動昇格（虚部 0 の付加）はしない（呼び出し側の責務）。
 //!
-//! **経路**: ① 引数解決・形状・確保サイズの検査
-//! （`fandhe_ai_tensor_core::fft::{rfft_layout, irfft_layout, fft_layout}`。
-//! 確保・実体化より前）→ ② 入力の実体化 → ③ `BackendOps::fft_rfft`／
-//! `fft_irfft`／`fft_fft`／`fft_ifft`（`Unsupported` のときだけ共有ホスト
-//! カーネル `fft::rfft_host`／`irfft_host`／`fft_host`／`ifft_host` へ
-//! フォールバックし、他のエラーは伝播する）→ ④ 専用 `Op`（`Op::Rfft`／
-//! `Op::Irfft`／`Op::Fft`／`Op::Ifft`）を積む。VJP は `grad.rs`（共有カーネルの
-//! `*_vjp_host`）。`stft`／`istft` も同じ経路（`fft_stft`／`fft_istft`・
-//! `stft_host`／`istft_host`・`Op::Stft`／`Op::Istft`）で、`istft` は NOLA 検査
-//! （`fft::istft_check_nola`）をバックエンド呼び出し前にも行い迂回させない。
-//! 窓は非追跡の `Tensor<f32>` で、**窓への勾配は流れない**（PyTorch との差分。
+//! **経路**: ① 引数解決・形状・確保サイズの検査（`fandhe_ai_tensor_core::fft::{rfft_layout,
+//! irfft_layout, fft_layout}`。確保・実体化より前）→ ② 入力の実体化 → ③ `BackendOps::fft_rfft`／
+//! `fft_irfft`／`fft_fft`／`fft_ifft`（`Unsupported` のときだけ共有ホストカーネル `fft::rfft_host`／
+//! `irfft_host`／`fft_host`／`ifft_host` へフォールバックし、他のエラーは伝播する）→ ④ 専用 `Op`
+//! （`Op::Rfft`／`Op::Irfft`／`Op::Fft`／`Op::Ifft`）を積む。VJP は `grad.rs`（共有カーネルの
+//! `*_vjp_host`）。`stft`／`istft` も同じ経路（`fft_stft`／`fft_istft`・`stft_host`／`istft_host`・
+//! `Op::Stft`／`Op::Istft`）で、`istft` は NOLA 検査（`fft::istft_check_nola`）をバックエンド呼び出し前
+//! にも行い迂回させない。窓は非追跡の `Tensor<f32>` で、**窓への勾配は流れない**（PyTorch との差分。
 //! 入力信号／スペクトルへの勾配のみ。`docs/autodiff-fft-ops-decision.md` §13）。
 //!
-//! **数値契約**: 内部は `f64` 逐次・固定順序で、最後に 1 回だけ `f32` へ
-//! downcast（`fandhe_ai_tensor_core::fft` のモジュール doc が正。直接 DFT
-//! のため 1 レーンあたり O(n²)）。非有限入力は拒否せず伝播する
-//! （PyTorch と同じ。linalg 系の「非有限は `InvalidArgument`」とは異なる）。
+//! **数値契約**: 内部は `f64` 逐次・固定順序で、最後に 1 回だけ `f32` へ downcast
+//! （`fandhe_ai_tensor_core::fft` のモジュール doc が正。直接 DFT のため 1 レーンあたり O(n²)）。
+//! 非有限入力は拒否せず伝播する（PyTorch と同じ。linalg 系の「非有限は `InvalidArgument`」とは異なる）。
 //! 高階微分（`create_graph`）は `rfft`／`irfft`／`fft`／`ifft` と `stft`／`istft`（随伴 Op 対。後半は
 //! `*_from_resolved`）が対象。activation checkpoint・f64 自動微分経路は対象外。
 
