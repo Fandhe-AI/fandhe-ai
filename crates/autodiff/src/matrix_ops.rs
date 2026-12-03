@@ -1,73 +1,47 @@
-//! `tril`・`triu`・`diag`・`trace`・`outer`・`dot` の 6 種形状・行列演算
-//! （イシュー #2144・親 #2131「5-B 演算」）。
+//! `tril`・`triu`・`diag`・`trace`・`outer`・`dot` の 6 種形状・行列演算。
 //!
-//! **新規 `Op` はゼロ（受け入れ条件）**: いずれも既存の `Var::masked_fill`
-//! （`Op::MaskedFill`）・`Var::gather`（`Op::Gather`）・`Var::narrow`
-//! （`Op::Narrow`）・`Var::broadcast_to`（`Op::BroadcastTo`）・
-//! `Var::transpose`（`Op::Transpose`）・`Var::pad`（`Op::Pad`）・
-//! `Var::squeeze`（`Var::reshape` へ委譲）・`Var::mul`（`Op::Mul`）・
-//! `Var::sum`（`Op::Sum`）の合成のみで構成する。いずれも CPU・CUDA・
-//! Metal の全バックエンドに経路があり（`gather`／`pad` は既定
-//! `Unsupported` でホスト参照実装へフォールバック）、専用カーネルなしで
-//! 到達可能。`crates/backend-*`・`crates/tensor-core` は変更しない
-//! （`crates/autodiff/src/rearrange_ops.rs` の境界検査ヘルパー 2 点
-//! （`checked_axis_len_as_i32`・`checked_index_alloc_len`。いずれも
-//! `pub(crate)` で非公開のため rustdoc intra-doc link は張らずコード
-//! 表記のみとする）のみ `pub(crate)` へ昇格して共有する）。
+//! **新規 `Op` はゼロ**: いずれも既存の `Var::masked_fill`（`Op::MaskedFill`）・`Var::gather`（`Op::Gather`）・
+//! `Var::narrow`（`Op::Narrow`）・`Var::broadcast_to`（`Op::BroadcastTo`）・`Var::transpose`（`Op::Transpose`）・
+//! `Var::pad`（`Op::Pad`）・`Var::squeeze`（`Var::reshape` へ委譲）・`Var::mul`（`Op::Mul`）・`Var::sum`（`Op::Sum`）の
+//! 合成のみで構成する。いずれも CPU・CUDA・Metal の全バックエンドに経路があり（`gather`／`pad` は既定
+//! `Unsupported` でホスト参照実装へフォールバック）、専用カーネルなしで到達可能。`crates/backend-*`・
+//! `crates/tensor-core` は変更しない（`crates/autodiff/src/rearrange_ops.rs` の境界検査ヘルパー 2 点
+//! （`checked_axis_len_as_i32`・`checked_index_alloc_len`。いずれも `pub(crate)` で非公開のため rustdoc
+//! intra-doc link は張らずコード表記のみとする）のみ `pub(crate)` へ昇格して共有する）。
 //!
-//! **公開形（#2513 で承認済み・公開済み）**: `Var` は facade（`fandhe_ai`
-//! クレート）から直接再エクスポートされるため、`Var::tril`／`triu`／`diag`／
-//! `trace`／`outer`／`dot` の薄い委譲メソッド（`crates/autodiff/src/var.rs`。
-//! 本体は本モジュールの同名自由関数への 1 行委譲）が facade 公開面になる
-//! （`docs/autodiff-matrix-ops-decision.md` §2.1・ルート #2499 一括承認）。
-//! 本モジュール自体は facade から再エクスポートしない（承認形以外の経路は
-//! `crates/facade/tests/api_surface.rs` の正ガードが拒否する）。
+//! **公開形**: `Var` は facade（`fandhe_ai` クレート）から直接再エクスポートされるため、`Var::tril`／`triu`／
+//! `diag`／`trace`／`outer`／`dot` の薄い委譲メソッド（`crates/autodiff/src/var.rs`。本体は本モジュールの同名
+//! 自由関数への 1 行委譲）が facade 公開面になる（`docs/autodiff-matrix-ops-decision.md` §2.1）。本モジュール
+//! 自体は facade から再エクスポートしない（承認形以外の経路は `crates/facade/tests/api_surface.rs` の正ガードが
+//! 拒否する）。
 //!
-//! **数値契約**（§ ごとの詳細は `docs/autodiff-matrix-ops-decision.md`
-//! §3 の表を参照）:
-//! - `tril`／`triu`／`diag`（両方向）: forward はコピーまたは定数 0 の
-//!   埋め込みのみ（算術を含まない）のため 3 バックエンド間で構造的に
-//!   bit 完全一致する（`masked_fill`／`gather`／`narrow`／`pad` はいずれ
-//!   もコピー系演算。`NaN` の payload も保存される）。backward は
-//!   `tril`／`triu`／`diag`（2-D→1-D）が `Op::MaskedFill`／`Op::Gather`
-//!   の VJP（fill 位置はゼロ、それ以外は素通し・scatter で寄与は各
-//!   1 つ）を経由し、`diag`（1-D→2-D）はこれに加えて `Op::Pad`
-//!   （非パディング領域は素通し・パディング領域はゼロ勾配）・
-//!   `Op::BroadcastTo` の VJP（軸方向の `reduce_to_shape` 縮約）も
-//!   経由する。`BroadcastTo` の VJP は `outer` backward（REQ-2 統一
-//!   複合判定を要する）と同じ縮約だが、`diag`（1-D→2-D）側は縮約対象
-//!   の行のうち非ゼロ要素が高々 1 つ（対角以外は `masked_fill` で 0
-//!   済み）で残りは厳密 `+0.0`（IEEE 754 で加算順序に依存せず exact）
-//!   のため、`outer`（縮約対象が複数の非ゼロ要素を持ちうる）とは異なり
-//!   bit 完全一致のまま成立する。
-//! - `trace`: `diag(x, 0)`（bit 一致）→ `sum(None)`。`sum` の縮約順序は
-//!   バックエンドで異なりうるため REQ-2 の統一複合判定（相対誤差 1e-3
-//!   未満 または 絶対誤差 1e-5 未満）で比較する。
-//! - `outer`: 乗算 1 回のみ（`mul`）のため forward は bit 一致する。
-//!   backward は `broadcast_to` の VJP（軸方向の `reduce_to_shape`
-//!   縮約）を経由するため REQ-2 の統一複合判定で比較する。
-//! - `dot`: `mul` → `sum(None)`。`mul` 自体は bit 一致するが、続く
-//!   `sum` の縮約順序差により forward 全体としては REQ-2 の統一複合
-//!   判定で比較する。backward（`g * other`。乗算 1 回のみ）は bit 一致
-//!   する。
+//! **数値契約**（詳細は `docs/autodiff-matrix-ops-decision.md` §3 の表）:
+//! - `tril`／`triu`／`diag`（両方向）: forward はコピーまたは定数 0 の埋め込みのみ（算術を含まない）のため
+//!   3 バックエンド間で構造的に bit 完全一致する（`masked_fill`／`gather`／`narrow`／`pad` はいずれもコピー系演算。
+//!   `NaN` の payload も保存される）。backward は `tril`／`triu`／`diag`（2-D→1-D）が `Op::MaskedFill`／
+//!   `Op::Gather` の VJP（fill 位置はゼロ、それ以外は素通し・scatter で寄与は各 1 つ）を経由し、`diag`（1-D→2-D）は
+//!   これに加えて `Op::Pad`（非パディング領域は素通し・パディング領域はゼロ勾配）・`Op::BroadcastTo` の VJP
+//!   （軸方向の `reduce_to_shape` 縮約）も経由する。`BroadcastTo` の VJP は `outer` backward（REQ-2 統一複合判定を
+//!   要する）と同じ縮約だが、`diag`（1-D→2-D）側は縮約対象の行のうち非ゼロ要素が高々 1 つ（対角以外は
+//!   `masked_fill` で 0 済み）で残りは厳密 `+0.0`（IEEE 754 で加算順序に依存せず exact）のため、`outer`
+//!   （縮約対象が複数の非ゼロ要素を持ちうる）とは異なり bit 完全一致のまま成立する。
+//! - `trace`: `diag(x, 0)`（bit 一致）→ `sum(None)`。`sum` の縮約順序はバックエンドで異なりうるため REQ-2 の
+//!   統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で比較する。
+//! - `outer`: 乗算 1 回のみ（`mul`）のため forward は bit 一致する。backward は `broadcast_to` の VJP
+//!   （軸方向の `reduce_to_shape` 縮約）を経由するため REQ-2 の統一複合判定で比較する。
+//! - `dot`: `mul` → `sum(None)`。`mul` 自体は bit 一致するが、続く `sum` の縮約順序差により forward 全体としては
+//!   REQ-2 の統一複合判定で比較する。backward（`g * other`。乗算 1 回のみ）は bit 一致する。
 //!
-//! **PyTorch との差分（doc に明記。facade 公開版でも据え置く
-//! 予定）**:
-//! - `trace`・`diag` の 2-D 入力は rank 2 限定（`torch.diagonal` の
-//!   rank 3 以上・バッチ trace は非対応）。
-//! - 軸番号を持つ引数はない（`tril`／`triu`／`diag` の `diagonal` の
-//!   みが可変パラメータ）。
+//! **PyTorch との差分**:
+//! - `trace`・`diag` の 2-D 入力は rank 2 限定（`torch.diagonal` の rank 3 以上・バッチ trace は非対応）。
+//! - 軸番号を持つ引数はない（`tril`／`triu`／`diag` の `diagonal` のみが可変パラメータ）。
 //!
-//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: 外部から渡る
-//! `diagonal: isize` は `unsigned_abs()`（`isize::MIN` 対策）・
-//! `checked_add`・`saturating_sub` のみで扱い、生の `usize ± isize` 演算
-//! は行わない。マスク・添字の確保前サイズ検査は
-//! `checked_axis_len_as_i32`・`checked_index_alloc_len` を経由する
-//! （`rearrange_ops` と同じ 1 GiB 実用上限）。**要素数が 0 の場合は
-//! 確保前サイズ検査を通過しうるが、個々の軸長（`m`／`n`）は無関係に
-//! 巨大でありうる（`broadcast_to` の stride-0 view 由来）ため、
-//! `build_tril_triu_mask` は総要素数 0 を検査前に早期リターンし、
-//! 軸長に比例するループへ入らない（REQ-8。詳細は同関数のコメント）。
+//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: 外部から渡る `diagonal: isize` は `unsigned_abs()`
+//! （`isize::MIN` 対策）・`checked_add`・`saturating_sub` のみで扱い、生の `usize ± isize` 演算は行わない。
+//! マスク・添字の確保前サイズ検査は `checked_axis_len_as_i32`・`checked_index_alloc_len` を経由する
+//! （`rearrange_ops` と同じ 1 GiB 実用上限）。**要素数が 0 の場合は確保前サイズ検査を通過しうるが、個々の軸長
+//! （`m`／`n`）は無関係に巨大でありうる（`broadcast_to` の stride-0 view 由来）ため、`build_tril_triu_mask` は
+//! 総要素数 0 を検査前に早期リターンし、軸長に比例するループへ入らない（REQ-8。詳細は同関数のコメント）。
 //! 本番経路で `unwrap()`／`expect()` は使わない。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};

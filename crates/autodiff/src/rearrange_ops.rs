@@ -1,50 +1,35 @@
-//! `repeat`・`tile`・`flip`・`roll` の 4 種形状演算（イシュー #2143・親
-//! #2131「5-B 演算」）。
+//! `repeat`・`tile`・`flip`・`roll` の 4 種形状演算。
 //!
-//! **新規 `Op` はゼロ（受け入れ条件）**: いずれも既存の `Var::index_select`
-//! （実体は `Var::gather` → `Op::Gather`）・`Var::broadcast_to`
-//! （`Op::BroadcastTo`）・`Var::reshape`（`Op::Reshape`。`repeat` の空
-//! テンソル最終化のみで使用。PR #2256 codex-review／cursor-review 指摘
-//! 対応）の合成のみで構成する。いずれも CPU・CUDA・Metal の全バック
-//! エンドに経路があり（`gather` は既定 `Unsupported` でホスト参照実装へ
-//! フォールバック）、専用カーネルなしで到達可能。
+//! **新規 `Op` はゼロ**: いずれも既存の `Var::index_select`（実体は `Var::gather` → `Op::Gather`）・
+//! `Var::broadcast_to`（`Op::BroadcastTo`）・`Var::reshape`（`Op::Reshape`。`repeat` の空テンソル最終化のみで
+//! 使用）の合成のみで構成する。いずれも CPU・CUDA・Metal の全バックエンドに経路があり（`gather` は既定
+//! `Unsupported` でホスト参照実装へフォールバック）、専用カーネルなしで到達可能。
 //!
-//! **公開形（#2511 で承認済み・公開済み）**: `Var` は facade（`fandhe_ai`
-//! クレート）から直接再エクスポートされるため、`Var::flip`／`roll`／
-//! `repeat`／`tile` の薄い委譲メソッド（`crates/autodiff/src/var.rs`。本体は
-//! 本モジュールの同名自由関数への 1 行委譲）が facade 公開面になる
-//! （`docs/autodiff-rearrange-ops-decision.md` §2.1・ルート #2499 一括承認）。
-//! 本モジュール自体は facade から再エクスポートしない（承認形以外の経路は
-//! `crates/facade/tests/api_surface.rs` の正ガードが拒否する）。
+//! **公開形**: `Var` は facade（`fandhe_ai` クレート）から直接再エクスポートされるため、`Var::flip`／`roll`／
+//! `repeat`／`tile` の薄い委譲メソッド（`crates/autodiff/src/var.rs`。本体は本モジュールの同名自由関数への
+//! 1 行委譲）が facade 公開面になる（`docs/autodiff-rearrange-ops-decision.md` §2.1）。本モジュール自体は
+//! facade から再エクスポートしない（承認形以外の経路は `crates/facade/tests/api_surface.rs` の正ガードが
+//! 拒否する）。
 //!
-//! **数値契約**: forward は値のコピーのみ（算術を含まない）ため 3
-//! バックエンド間で構造的に bit 完全一致する（`NaN` の payload も保存
-//! される）。backward（`Op::Gather` の VJP。`grad.rs`）は scatter-add で
-//! 行う。`flip`／`roll` は各入力要素への寄与が常に 1 つのため
-//! `0 + g` の単純代入になり bit 一致する。`repeat`／`tile` は `r` 個の
-//! コピーの勾配を合算するため、GPU の scatter 加算順序次第では REQ-2
-//! の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で
-//! 比較する（`.claude/rules/coding-rust.md`）。
+//! **数値契約**: forward は値のコピーのみ（算術を含まない）ため 3 バックエンド間で構造的に bit 完全一致する
+//! （`NaN` の payload も保存される）。backward（`Op::Gather` の VJP。`grad.rs`）は scatter-add で行う。
+//! `flip`／`roll` は各入力要素への寄与が常に 1 つのため `0 + g` の単純代入になり bit 一致する。
+//! `repeat`／`tile` は `r` 個のコピーの勾配を合算するため、GPU の scatter 加算順序次第では REQ-2 の統一複合判定
+//! （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で比較する（`.claude/rules/coding-rust.md`）。
 //!
-//! **PyTorch との差分（doc に明記。facade 公開版でも据え置く）**:
-//! - `roll` の `dims: None`（flatten してから roll する形）は非対応。
-//!   `Var::reshape` の contiguous 制約（`ShapeError::
-//!   NonContiguousReshape`）を回避する設計上の理由による
-//!   （`Var::expand` の「-1 非対応」注記と同じ扱い）。
-//! - 軸番号は非負のみ（PyTorch の負軸表記は非対応。`Var::squeeze`／
-//!   `unsqueeze` 等、本クレートの他の形状演算と同じ規約）。
+//! **PyTorch との差分**:
+//! - `roll` の `dims: None`（flatten してから roll する形）は非対応。`Var::reshape` の contiguous 制約
+//!   （`ShapeError::NonContiguousReshape`）を回避する設計上の理由による（`Var::expand` の「-1 非対応」注記と同じ扱い）。
+//! - 軸番号は非負のみ（PyTorch の負軸表記は非対応。`Var::squeeze`／`unsqueeze` 等、本クレートの他の形状演算と
+//!   同じ規約）。
 //!
-//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: 外部から渡る
-//! `repeats`／`reps`／`dims`／`shifts` はバックエンドを呼ぶ前にすべて
-//! 検査する（長さ・軸範囲・重複・`checked_mul` によるオーバーフロー・
-//! `i32` 範囲）。巨大な繰り返し数による添字ベクタの過大確保は、確保前に
-//! 出力要素数を検査して拒否する（本番経路 panic 禁止規約）。この検査は
-//! `usize` オーバーフローの有無だけでなく、`checked_index_alloc_len` の
-//! 実用上の確保バイト数上限（`MAX_INDEX_ALLOC_BYTES`。既定 1 GiB）も
-//! 含む——`isize::MAX` 検査のみでは技術的にオーバーフローしない範囲の
-//! 巨大値（例: shape `[1]` に `repeats=[1_000_000_000]` で 4GB）を
-//! 確保前に拒否できず、`collect()` の実確保失敗による abort を招き
-//! うるため（codex-review 指摘・PR #2256）。
+//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: 外部から渡る `repeats`／`reps`／`dims`／`shifts` は
+//! バックエンドを呼ぶ前にすべて検査する（長さ・軸範囲・重複・`checked_mul` によるオーバーフロー・`i32` 範囲）。
+//! 巨大な繰り返し数による添字ベクタの過大確保は、確保前に出力要素数を検査して拒否する（本番経路 panic 禁止規約）。
+//! この検査は `usize` オーバーフローの有無だけでなく、`checked_index_alloc_len` の実用上の確保バイト数上限
+//! （`MAX_INDEX_ALLOC_BYTES`。既定 1 GiB）も含む。`isize::MAX` 検査のみでは技術的にオーバーフローしない範囲の
+//! 巨大値（例: shape `[1]` に `repeats=[1_000_000_000]` で 4GB）を確保前に拒否できず、`collect()` の実確保失敗に
+//! よる abort を招きうるため。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 

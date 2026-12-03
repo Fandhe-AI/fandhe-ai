@@ -1,47 +1,28 @@
-//! PR #1681（イシュー #1624 activation checkpointing）の codex-review・
-//! Cursor Bugbot 指摘に対する回帰テスト。
+//! activation checkpointing の再計算失敗・poison 伝播の回帰テスト。
 //!
-//! - `layer1_recompute_error_propagates_instead_of_zero_fallback`:
-//!   checkpoint 解放済みノードの再計算が backend エラーを起こした場合、
-//!   層 1（`materialize_fallible` 経由）がゼロテンソルへ静かに吸収せず
-//!   `Err` をそのまま伝播することを確認する（P0 是正の回帰）。
-//! - `backward_with_held_value_ref_returns_typed_error_not_panic`:
-//!   checkpoint 登録済みテープに対し `Var::value()` の `Ref` を保持した
-//!   まま `Tape::backward` を呼んでも panic せず型付きエラーを返す
-//!   ことを確認する（P1 是正の回帰）。
-//! - `checkpoint_recompute_of_shared_ancestor_is_memoized`: `h =
-//!   h.matmul(&h)` を繰り返す DAG（`Op::MatMul` の左右入力が同一
-//!   `NodeId` を指す fan-in）を checkpoint 区間に収めた場合、
-//!   `gemm` 呼び出し回数が指数的に増加せず線形〜多項式に収まることを
-//!   確認する（P1 是正の回帰。共有祖先の重複再計算対策）。
-//! - `layer2_poisoned_recompute_is_detected_by_layer1_backward`:
-//!   層 2（`to_tensor()`）が checkpoint 解放済みノードの再計算失敗を
-//!   ゼロ値へ吸収して poison フラグを立てた場合、その後の層 1
-//!   （`Tape::backward`）がキャッシュ済みゼロ値を信頼せず `Err` を
-//!   返すことを確認する（P0 是正の回帰。祖先自身の poison 検出）。
-//! - `layer2_poison_propagates_to_lazy_descendant`: `out = m.relu()`
-//!   のような lazy elementwise 子孫を、祖先 `m`（checkpoint 解放済み）
-//!   の再計算に一度も成功していない状態で層 2（`to_tensor()`）から
-//!   直接読み出すと、旧実装は `materialize_non_fallible` の最終手段
-//!   `eval_fallback`（poison 検査なし）を経由してゼロ値を「正常な値」
-//!   として `out` 自身の `OnceCell` へキャッシュしてしまい、`out` の
-//!   `recompute_failed` が立たないまま以後の層 1 が汚染を見逃していた。
-//!   祖先の再計算失敗が子孫（lazy 出力）の poison にも伝播し、以後の
-//!   `Tape::backward` が確実に `Err` を返すことを確認する（P0 是正の
-//!   回帰。codex-review・Cursor Bugbot 指摘）。
-//! - `deep_checkpoint_chain_recompute_does_not_overflow_stack`: 数万段
-//!   の `sigmoid` 連鎖を checkpoint 区間に収め、解放後の単一の
-//!   再計算呼び出し（`recompute_value`）がこの深さを反復的な作業
-//!   スタックで評価し切り、Rust の呼び出しスタックオーバーフローで
-//!   プロセスが abort しないことを確認する（P1 是正の回帰）。
-//! - `eager_sigmoid_propagates_poison_from_checkpoint_freed_input`:
-//!   `push_eager`（`Var::sigmoid` 等、`.value()` で入力を infallible に
-//!   読んでから即座に計算する経路）が、checkpoint 解放済み入力の
-//!   再計算失敗（poison）を出力ノードへ伝播し損ねていた P0 是正の
-//!   回帰（codex-review 指摘。PR #1681 スレッド
-//!   `crates/autodiff/src/tape.rs:1267`）。`m.sigmoid()` の出力が
-//!   `m` の poison を継承し、以後の `sum(None)`（fallible）と
-//!   `Tape::backward` がいずれも `Err` を返すことを確認する。
+//! - `layer1_recompute_error_propagates_instead_of_zero_fallback`: checkpoint 解放済みノードの再計算が backend
+//!   エラーを起こした場合、層 1（`materialize_fallible` 経由）がゼロテンソルへ静かに吸収せず `Err` をそのまま
+//!   伝播することを確認する。
+//! - `backward_with_held_value_ref_returns_typed_error_not_panic`: checkpoint 登録済みテープに対し `Var::value()` の
+//!   `Ref` を保持したまま `Tape::backward` を呼んでも panic せず型付きエラーを返すことを確認する。
+//! - `checkpoint_recompute_of_shared_ancestor_is_memoized`: `h = h.matmul(&h)` を繰り返す DAG（`Op::MatMul` の左右入力が
+//!   同一 `NodeId` を指す fan-in）を checkpoint 区間に収めた場合、`gemm` 呼び出し回数が指数的に増加せず線形〜多項式に
+//!   収まることを確認する（共有祖先の重複再計算対策）。
+//! - `layer2_poisoned_recompute_is_detected_by_layer1_backward`: 層 2（`to_tensor()`）が checkpoint 解放済みノードの
+//!   再計算失敗をゼロ値へ吸収して poison フラグを立てた場合、その後の層 1（`Tape::backward`）がキャッシュ済みゼロ値を
+//!   信頼せず `Err` を返すことを確認する（祖先自身の poison 検出）。
+//! - `layer2_poison_propagates_to_lazy_descendant`: `out = m.relu()` のような lazy elementwise 子孫を、祖先 `m`
+//!   （checkpoint 解放済み）の再計算に一度も成功していない状態で層 2（`to_tensor()`）から直接読み出したとき、
+//!   祖先の再計算失敗が子孫（lazy 出力）の poison にも伝播し、以後の `Tape::backward` が確実に `Err` を返すことを
+//!   確認する（`materialize_non_fallible` の最終手段 `eval_fallback` は poison 検査を持たないため、伝播しないと
+//!   ゼロ値が `out` の `OnceCell` へ正常値としてキャッシュされる）。
+//! - `deep_checkpoint_chain_recompute_does_not_overflow_stack`: 数万段の `sigmoid` 連鎖を checkpoint 区間に収め、
+//!   解放後の単一の再計算呼び出し（`recompute_value`）がこの深さを反復的な作業スタックで評価し切り、Rust の
+//!   呼び出しスタックオーバーフローでプロセスが abort しないことを確認する。
+//! - `eager_sigmoid_propagates_poison_from_checkpoint_freed_input`: `push_eager`（`Var::sigmoid` 等、`.value()` で
+//!   入力を infallible に読んでから即座に計算する経路）が、checkpoint 解放済み入力の再計算失敗（poison）を出力ノードへ
+//!   伝播することを確認する。`m.sigmoid()` の出力が `m` の poison を継承し、以後の `sum(None)`（fallible）と
+//!   `Tape::backward` がいずれも `Err` を返す。
 
 mod common;
 
@@ -391,42 +372,27 @@ fn layer2_poisoned_recompute_is_detected_by_layer1_backward() {
     );
 }
 
-/// **P0 是正の回帰（lazy descendant poison 伝播。codex-review・Cursor
-/// Bugbot 指摘。イシュー #1624 PR #1681 レビュー）**。
+/// **lazy descendant への poison 伝播**。
 ///
-/// 前テスト（`layer2_poisoned_recompute_is_detected_by_layer1_backward`）
-/// は `m.to_tensor()` を**先に**呼んで `m` 自身を直接 poison するため、
-/// 以後の `build_lazy_plan` は「既に実体化済み（かつ poison 済み）の
-/// 葉」として `m` を検出でき、`lazy_leaf_value_fallible` の
-/// `poisoned_err` チェックだけで層 1 が正しく `Err` を返す——この経路は
-/// 旧実装でも正しく動いており、`materialize_non_fallible` の最終手段
-/// `eval_fallback`（poison 検査を持たない旧 `lazy_leaf_value` 経由）は
-/// 一度も通らない。
+/// 前テスト（`layer2_poisoned_recompute_is_detected_by_layer1_backward`）は `m.to_tensor()` を**先に**呼んで `m` 自身を
+/// 直接 poison するため、以後の `build_lazy_plan` は「既に実体化済み（かつ poison 済み）の葉」として `m` を検出でき、
+/// `lazy_leaf_value_fallible` の `poisoned_err` チェックだけで層 1 が正しく `Err` を返す。この経路では
+/// `materialize_non_fallible` の最終手段 `eval_fallback`（poison 検査を持たない `lazy_leaf_value` 経由）は通らない。
 ///
-/// 本テストは `m` を**一度も単独で読み出さず**、`out = m.relu()` を
-/// 層 2（`to_tensor()`）から直接実体化させる。`m` は未実体化のまま
-/// なので、`materialize_non_fallible(out)` は `build_lazy_plan` →
-/// `fallback_per_op` → `eval_fallback` の 3 段の再計算試行をすべて
-/// 経由する（`fail_from_call`〜`fail_until_call` の区間 `[2, 4]` で
-/// この 3 段だけを確実に失敗させる。実測値: `to_tensor()` 完了時点で
-/// `gemm_calls == 4`〈1 回目の forward + 3 段の再計算試行〉）。
+/// 本テストは `m` を**一度も単独で読み出さず**、`out = m.relu()` を層 2（`to_tensor()`）から直接実体化させる。
+/// `m` は未実体化のままなので、`materialize_non_fallible(out)` は `build_lazy_plan` → `fallback_per_op` →
+/// `eval_fallback` の 3 段の再計算試行をすべて経由する（`fail_from_call`〜`fail_until_call` の区間 `[2, 4]` で
+/// この 3 段だけを確実に失敗させる。実測値: `to_tensor()` 完了時点で `gemm_calls == 4`〈1 回目の forward + 3 段の
+/// 再計算試行〉）。
 ///
-/// **区間指定にした理由**（単なる `fail_from_call`〈無期限〉ではなく
-/// `[2, 4]` に限定する理由）: `Tape::backward` 自身の逆走査ループは
-/// `id = out` を処理した**後**、`id = m` を処理する際にも
-/// （`grad::vjp` が実際に値を使うかどうかに関わらず）
-/// `materialize_fallible(m)` を無条件に呼び、`m` の再計算を独立に
-/// もう一度試みる（`backward.rs` 該当行 doc 参照）。この 5 回目の
-/// 呼び出しまで失敗させ続けると、`out` 自身の poison 検出が効いて
-/// いなくても「`m` の再計算自体が失敗して `Err` になる」という
-/// **別の理由**で本テストが `is_err()` を満たしてしまい、目的の
-/// 伝播漏れを検出できなくなる（是正前のコードでも偶然 pass する）。
-/// 5 回目以降を成功させることで、是正前のコードでは「`out` の
-/// poison が検出されないまま `materialize_fallible(out)` がキャッシュ
-/// 済みゼロ値を正常値として通し、`m` 自身は 5 回目の再計算で正しい
-/// 値を得て `Tape::backward` 全体が **`Ok`** で完走してしまう
-/// （ゼロ埋めされた `out_value` に由来する誤った——ゼロに潰れた——
-/// 勾配を silently 返す）」という本来の不具合を明確に区別できる。
+/// **区間指定にした理由**（無期限の `fail_from_call` ではなく `[2, 4]` に限定する）: `Tape::backward` 自身の逆走査
+/// ループは `id = out` を処理した**後**、`id = m` を処理する際にも（`grad::vjp` が実際に値を使うかどうかに関わらず）
+/// `materialize_fallible(m)` を無条件に呼び、`m` の再計算を独立にもう一度試みる（`backward.rs` 該当行 doc 参照）。
+/// この 5 回目の呼び出しまで失敗させ続けると、`out` 自身の poison 検出が効いていなくても「`m` の再計算自体が失敗して
+/// `Err` になる」という**別の理由**で `is_err()` を満たしてしまい、目的の伝播漏れを検出できなくなる。5 回目以降を
+/// 成功させることで、`out` の poison が検出されないまま `materialize_fallible(out)` がキャッシュ済みゼロ値を正常値として
+/// 通し、`m` 自身は 5 回目の再計算で正しい値を得て `Tape::backward` 全体が **`Ok`** で完走してしまう（ゼロに潰れた
+/// 勾配を silently 返す）不具合を明確に区別できる。
 #[test]
 fn layer2_poison_propagates_to_lazy_descendant() {
     let gemm_calls = Arc::new(AtomicUsize::new(0));
@@ -563,30 +529,20 @@ fn deep_checkpoint_chain_recompute_does_not_overflow_stack() {
     }
 }
 
-/// **P0 是正の回帰（eager 演算の poison 伝播漏れ。codex-review 指摘。
-/// PR #1681 スレッド `crates/autodiff/src/tape.rs:1267`）**。
+/// **eager 演算の poison 伝播**。
 ///
-/// `Var::sigmoid`（`push_eager` 経由の eager 演算。`materialize_
-/// fallible` を経由せず `.value()`〈層 2・非 fallible〉で入力を読んで
-/// 即座に計算する）が、checkpoint 解放済み入力の再計算失敗（poison）を
-/// 出力ノードへ伝播していなかった不具合の回帰。
+/// `Var::sigmoid`（`push_eager` 経由の eager 演算。`materialize_fallible` を経由せず `.value()`〈層 2・非 fallible〉で
+/// 入力を読んで即座に計算する）は、checkpoint 解放済み入力の再計算失敗（poison）を出力ノードへ伝播しなければならない。
 ///
-/// `m = a.matmul(&b)` を checkpoint 区間の**内部**ノードとして解放した
-/// 後（区間の出力は `m.relu()`。`layer2_poisoned_recompute_is_detected_
-/// by_layer1_backward` と同じ `checkpoint_from` パターン）、`m.sigmoid()`
-/// を呼ぶと `Var::sigmoid` 内部の `self.value()` が `m` の再計算
-/// （意図的に失敗させた 2 回目の `gemm`）を誘発し、`m` の
-/// `TapeNode::recompute_failed`（poison）を立てたうえで契約どおり
-/// ゼロテンソルを返す（`eval::sigmoid(0.0) == 0.5`）。
+/// `m = a.matmul(&b)` を checkpoint 区間の**内部**ノードとして解放した後（区間の出力は `m.relu()`。
+/// `layer2_poisoned_recompute_is_detected_by_layer1_backward` と同じ `checkpoint_from` パターン）、`m.sigmoid()` を
+/// 呼ぶと `Var::sigmoid` 内部の `self.value()` が `m` の再計算（意図的に失敗させた 2 回目の `gemm`）を誘発し、`m` の
+/// `TapeNode::recompute_failed`（poison）を立てたうえで契約どおりゼロテンソルを返す（`eval::sigmoid(0.0) == 0.5`）。
 ///
-/// 是正前は `push_eager` がこの poison を無視して `sigmoid` の出力を
-/// 常に `recompute_failed: false` で登録していたため、`sig.sum(None)`
-/// （fallible）が「0.5 の一様値」を正常な計算結果として `Ok` を返し、
-/// `Tape::backward` も poison を検出できずに完走してしまっていた
-/// （fail-closed 契約違反。`.claude/rules/security.md` A08）。是正後は
-/// `push_eager` が `Op::for_each_input` で `m` の poison を検出し
-/// `sig` へ継承するため、`sum(None)`・`backward` のいずれも `Err` を
-/// 返す。
+/// poison を無視して `sigmoid` の出力を `recompute_failed: false` で登録すると、`sig.sum(None)`（fallible）が
+/// 「0.5 の一様値」を正常な計算結果として `Ok` を返し、`Tape::backward` も poison を検出できずに完走する
+/// （fail-closed 契約違反。`.claude/rules/security.md` A08）。`push_eager` は `Op::for_each_input` で `m` の poison を
+/// 検出し `sig` へ継承するため、`sum(None)`・`backward` のいずれも `Err` を返す。
 #[test]
 fn eager_sigmoid_propagates_poison_from_checkpoint_freed_input() {
     let gemm_calls = Arc::new(AtomicUsize::new(0));

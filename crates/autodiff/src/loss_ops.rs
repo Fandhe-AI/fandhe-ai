@@ -1,118 +1,70 @@
 //! L1 損失（`l1_loss`）と、label_smoothing・ignore_index・class_weight
-//! 付き CrossEntropy 損失（`cross_entropy_loss_with`）の自由関数（イシュー
-//! #2166・親イシュー #2131「PyTorch／TF 置き換えの API 網羅」）。
+//! 付き CrossEntropy 損失（`cross_entropy_loss_with`）の自由関数。
 //!
-//! イシュー #2167（親 #2131）で、距離ベースの損失 3 種
-//! （[`cosine_embedding_loss`]・[`margin_ranking_loss`]・
-//! [`triplet_margin_loss`]）と [`poisson_nll_loss`] を同じ設計枠組み
-//! （facade 非公開・`Op` 融合対象外・ホスト参照実装）で追加した。
-//! これら 4 損失の数式・境界規約・検査順序は各関数 doc に記す。
+//! 距離ベースの損失 3 種（[`cosine_embedding_loss`]・[`margin_ranking_loss`]・
+//! [`triplet_margin_loss`]）・[`poisson_nll_loss`]・[`ctc_loss`] も同じ設計枠組み
+//! （`Op` 融合対象外・ホスト参照実装）で置く。数式・境界規約・検査順序は各関数 doc に記す。
 //!
-//! **facade 非公開（意図的）**: `crates/autodiff/src/reduce_ops.rs`
-//! モジュール doc と同じ理由・同じ判断枠組みによる。`Var` は facade
-//! （`fandhe_ai` クレート）から直接再エクスポートされるため、`Var` への
-//! inherent メソッド追加は即座に facade 公開面へ出てしまう。イシュー
-//! #2166 実装計画は facade 公開面（`Var::l1_loss`／`Var::
-//! cross_entropy_loss_with` の委譲メソッド追加）を承認事項として明示し、
-//! 承認が取れるまでは自由関数として `Var` の外に置き到達不能にする
-//! （`docs/autodiff-loss-ops-decision.md` §5「承認事項」）。
-//! **#2538 で [`l1_loss`]・[`cross_entropy_loss_with`] の 2 関数は `Var` の
-//! 薄い委譲メソッド（`Var::l1_loss`・`Var::cross_entropy_loss_with`）として
-//! facade 公開済み**（ルート #2499 一括承認）。**#2539 で
-//! [`cosine_embedding_loss`]・[`margin_ranking_loss`]・[`triplet_margin_loss`]・
-//! [`poisson_nll_loss`] の 4 関数も同じ形で `Var` の委譲メソッドとして公開済み**。
-//! **#2540 で [`ctc_loss`] も `Var::ctc_loss` として公開済み**で、7 関数すべてが
-//! `Var` の委譲メソッドとして facade から到達できる。`loss_ops` モジュール自体・
-//! `CrossEntropyOptions`・`CtcLossOptions` 等のオプション型は引き続き非公開で、
-//! facade 側の保留ガード（`crates/facade/src/lib.rs::LossOpsHoldDoctestGuard`）が
-//! `Tensor`／`Tape` 上の同名メソッド・モジュール再エクスポートを拒否し続ける。
+//! **facade 公開状況**: 上記 7 関数はすべて `Var` の薄い委譲メソッド（`Var::l1_loss`・
+//! `Var::cross_entropy_loss_with`・`Var::ctc_loss` 等）として facade から到達できる
+//! （設計 `docs/autodiff-loss-ops-decision.md` §5）。`loss_ops` モジュール自体・
+//! `CrossEntropyOptions`・`CtcLossOptions` 等のオプション型は非公開で、facade 側の保留ガード
+//! （`crates/facade/src/lib.rs::LossOpsHoldDoctestGuard`）が `Tensor`／`Tape` 上の同名メソッド・
+//! モジュール再エクスポートを拒否し続ける。
 //!
-//! **既存 API との関係（R3・後方互換）**: 既存 `Var::cross_entropy_loss`
-//! （`var.rs`）のシグネチャ・数値経路は本モジュールの追加によって
-//! 一切変更しない。[`cross_entropy_loss_with`] は `options` が既定値
-//! （[`CrossEntropyOptions::default`]。`is_default()`）のとき
-//! `Var::cross_entropy_loss` をそのまま呼んで返す「丸ごと委譲」経路を
-//! 取る（`crate::tape::Op::CrossEntropyLossWithOptions` は非既定
-//! オプション時にのみ構築される）ため、既存経路（`eval::
-//! cross_entropy_loss`・`grad.rs::cross_entropy_loss_vjp`）には一切
-//! 手を入れない。この委譲は `crates/facade/tests/loss_ops_backend_
-//! parity.rs` で bit 完全一致を検証する。
+//! **既存 API との関係**: 既存 `Var::cross_entropy_loss`（`var.rs`）のシグネチャ・数値経路は変えない。
+//! [`cross_entropy_loss_with`] は `options` が既定値（[`CrossEntropyOptions::default`]。`is_default()`）の
+//! とき `Var::cross_entropy_loss` をそのまま呼ぶ「丸ごと委譲」経路を取る
+//! （`crate::tape::Op::CrossEntropyLossWithOptions` は非既定オプション時にのみ構築される）。この委譲は
+//! `crates/facade/tests/loss_ops_backend_parity.rs` で bit 完全一致を検証する。
 //!
-//! **PyTorch 相当**: [`l1_loss`] は `nn.L1Loss` 相当（`|pred − target|`
-//! の mean／sum 縮約）。[`cross_entropy_loss_with`] は
-//! `nn.CrossEntropyLoss(label_smoothing=, ignore_index=, weight=)`
-//! 相当（`aten/src/ATen/native/LossNLL.cpp` の label smoothing 実装に
-//! 準拠。数式は [`CrossEntropyOptions`] doc・
+//! **PyTorch 相当**: [`l1_loss`] は `nn.L1Loss`（`|pred − target|` の mean／sum 縮約）。
+//! [`cross_entropy_loss_with`] は `nn.CrossEntropyLoss(label_smoothing=, ignore_index=, weight=)`
+//! （`aten/src/ATen/native/LossNLL.cpp` の label smoothing 実装に準拠。数式は [`CrossEntropyOptions`] doc・
 //! `crate::eval::cross_entropy_loss_with_options_forward` doc 参照）。
 //!
-//! **新規 `Op`**: [`l1_loss`] は `crate::tape::Op::L1Loss`、非既定
-//! オプションの [`cross_entropy_loss_with`] は `crate::tape::Op::
-//! CrossEntropyLossWithOptions` を新設する。いずれも既存 `Op::
-//! MseLoss`／`Op::CrossEntropyLoss` と同じく `BackendOps` に対応
-//! メソッドを持たない融合対象外の演算のため、常にホスト参照実装
-//! （`crate::eval`）で計算し `push_eager`（実体化済み）でテープへ
-//! 記録する。GPU 専用カーネル（`BackendOps::l1_loss` 等）は本イシューの
-//! スコープ外（`docs/autodiff-loss-ops-decision.md` §7「スコープ外」）。
+//! **新規 `Op`**: [`l1_loss`] は `crate::tape::Op::L1Loss`、非既定オプションの [`cross_entropy_loss_with`] は
+//! `crate::tape::Op::CrossEntropyLossWithOptions`。いずれも既存 `Op::MseLoss`／`Op::CrossEntropyLoss` と同じく
+//! `BackendOps` に対応メソッドを持たない融合対象外の演算のため、常にホスト参照実装（`crate::eval`）で計算し
+//! `push_eager`（実体化済み）でテープへ記録する。GPU 専用カーネルはスコープ外
+//! （`docs/autodiff-loss-ops-decision.md` §7）。
 //!
 //! **数値契約**:
-//! - [`l1_loss`]: `eval::l1_loss_forward` が `f64` アキュムレータで
-//!   `Σ|pred − target|` を蓄積し 1 回だけ `f32` へ downcast する。
-//!   `numel == 0` は mean／sum とも `0.0`（既存 `mse_loss` と同じ
-//!   規約）。勾配は `dPred = scale·sign(pred − target)`
-//!   （`sign(0) = 0`・`NaN` は `NaN` を伝播。`grad.rs::l1_grad_sign`）・
-//!   `dTarget = −dPred`（既存 `Op::MseLoss` と同じ符号反転パターン）。
-//! - [`cross_entropy_loss_with`]（非既定オプション経路）: サンプル
-//!   `s`・クラス `c` について `lp_c = x_c − lse`（既存 `cross_entropy_
-//!   loss` と同じ max シフト安定化）、`w_c` はクラス重み
-//!   （[`CrossEntropyOptions::class_weight`] 未指定は全クラス `1.0`）、
-//!   `W = Σ_{非 ignore} w[t_s]`。
-//!   `L_s = (1−ε)·w[t_s]·(−lp_{t_s}) + (ε/C)·Σ_c w_c·(−lp_c)`
-//!   （ignore されたサンプルは寄与 0・`W` にも含めない）。`Mean` は
-//!   `(Σ_s L_s)/W`、`Sum` は `Σ_s L_s`。全サンプル ignore、または
-//!   `class_weight` の全クラス重み和（`Σ_c w_c`）が 0 のときは
-//!   `Mean`／`Sum` いずれも損失 `0.0`・勾配 `0`（既存 `mse_loss` の
-//!   `n == 0 → 0.0` 規約と同型）。`W == 0` だが `Σ_c w_c != 0`
-//!   （target クラスの重みのみ 0）のときは `Mean`／`Sum` で扱いが
-//!   異なる: `Sum` は `Σ_s L_s`（smoothing 項の非ゼロ寄与を反映）、
-//!   `Mean` は `Σ_s L_s / 0` が未定義になるため `0.0`・勾配 `0`
-//!   （2026-09-26 是正・codex-review 指摘・PR #2283。詳細は
-//!   `docs/autodiff-loss-ops-decision.md` §2.2）。蓄積は `f64`・
-//!   index 順で行い最後に 1 回だけ `f32` へ downcast する（詳細は
-//!   `crate::eval::cross_entropy_loss_with_options_forward`／
-//!   `crate::grad::cross_entropy_loss_with_options_vjp` doc 参照）。
+//! - [`l1_loss`]: `eval::l1_loss_forward` が `f64` アキュムレータで `Σ|pred − target|` を蓄積し 1 回だけ
+//!   `f32` へ downcast する。`numel == 0` は mean／sum とも `0.0`（既存 `mse_loss` と同じ規約）。勾配は
+//!   `dPred = scale·sign(pred − target)`（`sign(0) = 0`・`NaN` は `NaN` を伝播。`grad.rs::l1_grad_sign`）・
+//!   `dTarget = −dPred`。
+//! - [`cross_entropy_loss_with`]（非既定オプション経路）: サンプル `s`・クラス `c` について
+//!   `lp_c = x_c − lse`（既存 `cross_entropy_loss` と同じ max シフト安定化）、`w_c` はクラス重み
+//!   （[`CrossEntropyOptions::class_weight`] 未指定は全クラス `1.0`）、`W = Σ_{非 ignore} w[t_s]`。
+//!   `L_s = (1−ε)·w[t_s]·(−lp_{t_s}) + (ε/C)·Σ_c w_c·(−lp_c)`（ignore されたサンプルは寄与 0・`W` にも含めない）。
+//!   `Mean` は `(Σ_s L_s)/W`、`Sum` は `Σ_s L_s`。全サンプル ignore、または `class_weight` の全クラス重み和
+//!   （`Σ_c w_c`）が 0 のときは `Mean`／`Sum` いずれも損失 `0.0`・勾配 `0`。`W == 0` だが `Σ_c w_c != 0`
+//!   （target クラスの重みのみ 0）のときは扱いが異なる: `Sum` は `Σ_s L_s`（smoothing 項の非ゼロ寄与を反映）、
+//!   `Mean` は `Σ_s L_s / 0` が未定義になるため `0.0`・勾配 `0`（`docs/autodiff-loss-ops-decision.md` §2.2）。
+//!   蓄積は `f64`・index 順で行い最後に 1 回だけ `f32` へ downcast する（詳細は
+//!   `crate::eval::cross_entropy_loss_with_options_forward`／`crate::grad::cross_entropy_loss_with_options_vjp` doc）。
 //!
 //! **PyTorch との差分**（`docs/autodiff-loss-ops-decision.md` §6）:
-//! - `ignore_index` は PyTorch の既定 `-100` を採用せず、既定
-//!   `None`（無効）とする。明示指定時のみ有効になる。
-//! - 全サンプル ignore、または `class_weight` の全クラス重み和が
-//!   0 のとき、PyTorch は `NaN` を返すが、本実装は `0.0`（損失・
-//!   勾配とも）を返す（`Op::MseLoss` の空バッチ規約を踏襲する
-//!   安全側の判断）。`W` のみが 0（他クラスは非ゼロ）の場合は上記
-//!   のとおり `Mean`／`Sum` で扱いが分かれる。
-//! - `class_weight` は非負値のみ許容する（PyTorch は負値も受け付ける
-//!   が、負の重みは損失の単調性が崩れるため fail-closed に拒否する
-//!   安全側の判断）。
+//! - `ignore_index` は PyTorch の既定 `-100` を採用せず、既定 `None`（無効）とする。明示指定時のみ有効。
+//! - 全サンプル ignore、または `class_weight` の全クラス重み和が 0 のとき、PyTorch は `NaN` を返すが、
+//!   本実装は `0.0`（損失・勾配とも）を返す（`Op::MseLoss` の空バッチ規約を踏襲する安全側の判断）。
+//!   `W` のみが 0（他クラスは非ゼロ）の場合は上記のとおり `Mean`／`Sum` で扱いが分かれる。
+//! - `class_weight` は非負値のみ許容する（PyTorch は負値も受け付けるが、負の重みは損失の単調性が崩れるため
+//!   fail-closed に拒否する）。
 //!
-//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: 両公開
-//! 入口は、確保を伴う経路（`materialize_fallible`／`dense_vec`／
-//! 出力 `Vec` 確保）よりも前に `checked_bytes_for::<f32>` で入力 shape
-//! の確保前バイト数上限を検査する（`reduce_ops.rs` の規律を踏襲）。
-//! [`cross_entropy_loss_with`] は加えて targets 添字範囲（`ignore_index`
-//! に一致する場合を除き `0 <= t < C`）・`label_smoothing` の有限性と
-//! `[0, 1]` 範囲・`class_weight` の shape（厳密に `[C]`）と有限性・
-//! 非負性を、いずれも実体化・forward 計算より前に検査する
+//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: 両公開入口は、確保を伴う経路
+//! （`materialize_fallible`／`dense_vec`／出力 `Vec` 確保）よりも前に `checked_bytes_for::<f32>` で入力 shape の
+//! 確保前バイト数上限を検査する（`reduce_ops.rs` の規律を踏襲）。[`cross_entropy_loss_with`] は加えて targets
+//! 添字範囲（`ignore_index` に一致する場合を除き `0 <= t < C`）・`label_smoothing` の有限性と `[0, 1]` 範囲・
+//! `class_weight` の shape（厳密に `[C]`）と有限性・非負性を、いずれも実体化・forward 計算より前に検査する
 //! （本番経路で `unwrap()`／`expect()` を使わない）。
 //!
-//! イシュー #2168（親 #2131）で [`ctc_loss`]（CTC 損失。PyTorch
-//! `nn.CTCLoss` 相当）を同じ枠組みで追加した。`log_probs`（`[T, N, C]`。
-//! 追跡対象）以外の入力（`targets`・`input_lengths`・`target_lengths`・
-//! `options`）は非追跡データのため `Op::CtcLoss` payload に直接
-//! 埋め込む（勾配は `log_probs` の 1 系統のみ）。CPU 上の `f64`
-//! アキュムレータ参照実装のみを持ち、CUDA／Metal からはホスト計算への
-//! フォールバックで到達する（GPU 専用カーネルはスコープ外）。
-//! 数式・境界規約・VJP の設計判断（PyTorch 勾配規約との差分を含む）は
-//! `docs/autodiff-ctc-design.md` を正とし、要旨のみ [`ctc_loss`] doc に
-//! 記す。
+//! [`ctc_loss`]（PyTorch `nn.CTCLoss` 相当）は `log_probs`（`[T, N, C]`。追跡対象）以外の入力（`targets`・
+//! `input_lengths`・`target_lengths`・`options`）を非追跡データとして `Op::CtcLoss` payload に直接埋め込む
+//! （勾配は `log_probs` の 1 系統のみ）。CPU 上の `f64` アキュムレータ参照実装のみを持ち、CUDA／Metal からは
+//! ホスト計算へのフォールバックで到達する。数式・境界規約・VJP の設計判断は `docs/autodiff-ctc-design.md` を
+//! 正とし、要旨のみ [`ctc_loss`] doc に記す。
 
 use fandhe_ai_tensor_core::{Tensor, reduce_out_shape, require_same_shape};
 
@@ -550,7 +502,7 @@ pub(crate) fn check_pm_one_labels(y: &Tensor<f32>, fn_name: &str) -> Result<(), 
 
 /// Cosine 類似度に基づく埋め込み損失（`x1`・`x2` は追跡対象、`y`
 /// （`+1`／`-1` ラベル）は非追跡。PyTorch `nn.CosineEmbeddingLoss`
-/// 相当。イシュー #2167・親イシュー #2131）。
+/// 相当）。
 ///
 /// **shape 契約**: `x1`・`x2` は同一 shape で rank 1（`[D]`。この場合
 /// `y` は 0 次元 `[]`）または rank 2（`[N, D]`。この場合 `y` は
@@ -681,8 +633,7 @@ pub fn margin_ranking_loss<'t>(
 }
 
 /// トリプレットマージン損失（`anchor`・`positive`・`negative` はいずれも
-/// 追跡対象で同一 shape。PyTorch `nn.TripletMarginLoss` 相当。イシュー
-/// #2167）。
+/// 追跡対象で同一 shape。PyTorch `nn.TripletMarginLoss` 相当）。
 ///
 /// **shape 契約**: 3 入力は同一 shape で rank 1（`[D]`。単一サンプル）
 /// または rank 2（`[N, D]`）のいずれか。
@@ -825,11 +776,9 @@ pub fn poisson_nll_loss<'t>(
 
 /// CTC（Connectionist Temporal Classification）損失（`log_probs` は
 /// 追跡対象、`targets`・`input_lengths`・`target_lengths` は非追跡。
-/// PyTorch `nn.CTCLoss` 相当。イシュー #2168・親イシュー #2131）。CPU 上の
-/// `f64` アキュムレータ参照実装のみを持ち、CUDA／Metal からは
-/// ホスト計算へのフォールバックで到達する（GPU 専用カーネルは
-/// スコープ外）。数式・VJP の設計判断は `docs/autodiff-ctc-design.md`
-/// を正とする。
+/// PyTorch `nn.CTCLoss` 相当）。CPU 上の `f64` アキュムレータ参照実装のみを持ち、CUDA／Metal からは
+/// ホスト計算へのフォールバックで到達する（GPU 専用カーネルはスコープ外）。数式・VJP の設計判断は
+/// `docs/autodiff-ctc-design.md` を正とする。
 ///
 /// **shape 契約**: `log_probs` は rank 3（`[T, N, C]`。unbatched
 /// `[T, C]` は非対応——モジュール doc「PyTorch との差分」参照）。
@@ -854,16 +803,15 @@ pub fn poisson_nll_loss<'t>(
 /// `log P = −nll_n`、`γ = exp(lcab − log P)`）・
 /// `∂nll_n/∂lp[t,n,k] = −γ_{t,k}`
 /// を得る（`log_softmax` 合成後は `softmax − γ` に一致し PyTorch
-/// 勾配と揃う。テストで固定）。`t >= T_n` の勾配は `0`。
+/// 勾配と揃う）。`t >= T_n` の勾配は `0`。
 /// `zero_infinity=true` かつ `nll_n=+∞` のサンプルは勾配も全 `0`。
 /// `zero_infinity=false` かつ `nll_n=+∞` のとき、有効フレームの勾配は
 /// `NaN`（数学的に未定義。PyTorch も `NaN` を返す規約に合わせる）。
 ///
 /// **検査順序**（確保・全データ複製より前に全て終える。REQ-8・A03。
-/// 本番経路で `unwrap()`／`expect()` は使わない。2026-09-26 codex-review
-/// 是正〈PR #2292〉: `targets` の全データ複製〈`eval::dense_vec_i32`〉を
-/// 形式・長さ・オーバーフロー・バッファ上限検査の後段へ移し、確保前
-/// 検証より先に大きな不正入力を複製しないようにした）:
+/// 本番経路で `unwrap()`／`expect()` は使わない。`targets` の全データ複製
+/// 〈`eval::dense_vec_i32`〉は形式・長さ・オーバーフロー・バッファ上限検査の後段で行い、
+/// 確保前検証より先に大きな不正入力を複製しない）:
 /// ①`log_probs` が rank 3・`C>=1` → ②確保前のバイト数上限検査
 /// （`checked_bytes_for::<f32>`） → ③`options.blank < C` →
 /// ④`input_lengths.len()==N`・`target_lengths.len()==N` →

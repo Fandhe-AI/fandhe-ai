@@ -1,15 +1,14 @@
 //! 常駐学習チェーン（[`super::train_chain`]）の更新段に optimizer（SGD／Adam／AdamW）を
-//! 選ばせる内部入口と、Adam 系の状態のホストへの書き出し・取り込み（イシュー #4368。親 #4367・
-//! ルート #4357。決定記録 `docs/compat-gpu-fit-entry-decision.md` §9 段階 1・§17 項目 1／7／11）。
+//! 選ばせる内部入口と、Adam 系の状態のホストへの書き出し・取り込み（決定記録
+//! `docs/compat-gpu-fit-entry-decision.md` §9 段階 1・§17 項目 1／7／11）。
 //!
 //! # 役割と呼び出し元
-//! - 呼ぶ: facade の学習入口（`Sequential::fit` 系・#4375 以降）と、CPU／実機の比較テスト
-//!   （#4369）。公開面ではない（facade は再エクスポートしない。`DeviceParamStore` の inherent
-//!   `pub fn` は facade が型ごと再エクスポートして公開面になるため、入口は **フリー関数**として
-//!   `optim::resident_train_chain` にだけ出す。`tests/api_surface.rs` が宣言位置と
-//!   facade 非再エクスポートを機械検査する）
+//! - 呼ぶ: facade の学習入口（`Sequential::fit` 系）と、CPU／実機の比較テスト。公開面ではない
+//!   （facade は再エクスポートしない。`DeviceParamStore` の inherent `pub fn` は facade が型ごと
+//!   再エクスポートして公開面になるため、入口は **フリー関数**として `optim::resident_train_chain` にだけ出す。
+//!   `tests/api_surface.rs` が宣言位置と facade 非再エクスポートを機械検査する）
 //! - 呼ぶ先: [`super::train_chain`] の本体（SGD の既存入口と同じ待機・再試行ループ）。損失は
-//!   [`ResidentChainLoss`]（MSE／CrossEntropy。#4363）の引数で選び、CE の事前検証・capture 不使用は
+//!   [`ResidentChainLoss`]（MSE／CrossEntropy）の引数で選び、CE の事前検証・capture 不使用は
 //!   CE 入口と同じ本体が担う
 //!
 //! # Adam 系の更新段
@@ -28,7 +27,8 @@
 //! その逆で、次の fit 呼び出しへ状態を持ち越すための入口（`adam_m` 等が private で facade
 //! からは足せないため本ツリーで用意する）。外部由来になりうる state は、キー集合の件数・存在
 //! （借用参照。`decode_state_dict` の前）→ `layout` との slot 数・shape 突合 → `decode_state_dict`
-//! （kind・値域）を通し、デバイスの確保・H2D は検証後にだけ行う（OWASP A03）。いずれも成功時だけ store を確定し、失敗時は store を変えない。
+//! （kind・値域）を通し、デバイスの確保・H2D は検証後にだけ行う（OWASP A03）。いずれも成功時だけ
+//! store を確定し、失敗時は store を変えない。
 
 use std::collections::HashMap;
 
@@ -1086,7 +1086,7 @@ fn check_state_key_set(
 
 /// [`export_adam_state`] の逆。ホスト `Adam`／`AdamW` の `state_dict()` 形式の state から、
 /// Adam 系の `m`・`v`・`step_count`・`beta*_pow_t` を store へ取り込む（次の fit 呼び出しへの
-/// 持ち越し用。#4376 が呼ぶ）。
+/// 持ち越し用）。
 ///
 /// - 対象は optimizer 履歴の無い store（`adam_state`・SGD・RmsProp／Adagrad／LAMB の履歴なし、
 ///   pending なし）。違反は `InvalidArgument`。`Sgd` を渡しても `InvalidArgument`
@@ -1099,12 +1099,13 @@ fn check_state_key_set(
 ///   対応付ける。ホスト optimizer の呼び出し順と、復元先 store の登録順が同じパラメータを指して
 ///   いることは呼び出し側が保証する（shape が同じパラメータ同士の入れ替えは検証を通過し、
 ///   `m`・`v` が取り違えられる）
-/// - 検証の順（実コードどおり）: キー集合の件数（期待数と**等しい**）と期待キーの存在を借用参照で
+/// - 検証の順: キー集合の件数（期待数と**等しい**）と期待キーの存在を借用参照で
 ///   確認（`decode_state_dict` がキー名を複製する前。拒否メッセージには件数だけを入れ、外部のキー文字列は
 ///   並べない）→ `num_slots`（0 か `layout` 長）と各テンソルの shape を `layout` と突合 →
 ///   `decode_state_dict`（kind・値域・ホスト側の稠密化。大きさは上の突合で `layout` に有界）→
 ///   バッファ長 → 両 beta の O(1) 拒否（`beta*_pow_t` と `step_count` の事前検査）→ 二次モーメント `v` の符号
-///   （全要素の走査。処理量は要素数に比例）→ 逐次再現（最も重いので最後）。**デバイスの確保・転送はすべての検証の後**。確保サイズは受け取った state ではなく `layout` から決める
+///   （全要素の走査。処理量は要素数に比例）→ 逐次再現（最も重いので最後）。**デバイスの確保・転送はすべての
+///   検証の後**。確保サイズは受け取った state ではなく `layout` から決める
 /// - **`beta*_pow_t` の整合**: `step_count` 回の逐次積（`pow_t *= beta as f64`。ホストと同じ丸め）を
 ///   `1.0` から再現して検査する。再現の前に O(1) で、NaN・符号ビットが負（`-0.0` を含む）・`beta` 超・
 ///   終着点 `from_bits(K)` 未満を拒否する。再現は、`step_count` に達する・固定点（アンダーフロー等で値が
@@ -1113,8 +1114,8 @@ fn check_state_key_set(
 ///   厳密に成り立つ（以後の全 step でも）ため更新に影響しない。再現回数の**最悪値**は beta の設定が決め
 ///   （f32 の beta < 1 で beta ごとに最大約 6.3e8 回。beta1・beta2 が同じ bit なら再現は 1 回に
 ///   まとめる。入力の `step_count` と `pow` の値が、その範囲内で実際の回数を決める。逐次積が `pow` を
-///   下回った時点で止める早期拒否は、単調非増加性だけに基づき正当な値を拒否しない）。release の実測は 1 未満で最大の f32 で約 1 秒（通常の
-///   beta では数ミリ秒以下）。`beta == ±0.0` は閉形式
+///   下回った時点で止める早期拒否は、単調非増加性だけに基づき正当な値を拒否しない）。release の実測は
+///   1 未満で最大の f32 で約 1 秒（通常の beta では数ミリ秒以下）。`beta == ±0.0` は閉形式
 /// - **更新に影響しない領域（3 つ目で止まった場合）**: `pow` が固定区間 `[from_bits(K), p_cut]`（`p_cut` は
 ///   打ち切り時点の厳密値。区間は `step_count` によらず beta だけで決まる）に入れば受理し、値はそのまま
 ///   保持する。区間内なら**到達不能な値も受理する**。再開後の更新は連続実行と bit 一致するが、取り込んだ
@@ -1122,8 +1123,8 @@ fn check_state_key_set(
 /// - **二次モーメント `v` の値**: 負の要素（`-inf` を含む）は `InvalidArgument`。`-0.0` は
 ///   `sqrt(-0.0) == -0.0` で無害なため受理する。NaN・`+inf` は、ホスト `load_state_dict` がバッファ値
 ///   （`m`・`v`）を検証せず bit 単位で復元する契約（`nn::optim::state_dict` モジュール doc）に
-///   合わせて受理する（学習が生んだ値の往復を壊さない。受理後の更新は Tape 経路・ホストと同じ式で
-///   NaN／`inf` を伝播する）。`m` は符号を問わない。AMSGrad 等の追加状態は `Adam`／`AdamW` に無い
+///   合わせて受理する（受理後の更新は Tape 経路・ホストと同じ式で NaN／`inf` を伝播する）。`m` は符号を
+///   問わない。AMSGrad 等の追加状態は `Adam`／`AdamW` に無い
 /// - 検証と 2 回の upload が全部成功し、確定の直前の `check_not_poisoned()`（失敗トークンの再確認）を
 ///   通ってから一括で確定する。失敗時は store 不変
 /// - **設定の前提**: state 形式は `lr` 以外のハイパーパラメータ（`beta1`・`beta2`・`eps`・

@@ -494,34 +494,24 @@ impl Linear {
         }
     }
 
-    /// [`crate::nn::module::Module::forward_host`]（`Linear` 実装。
-    /// `gemm_out_shape` → `ops.gemm` → `ops.add` の非融合合成。
-    /// `nn/module.rs` 参照）の epilogue 融合版（イシュー #1218・
-    /// `docs/perf/cpu-infer-predict-profile.md`）。[`LinearVars::
-    /// forward_with_activation`]（tape 経路。`Var::linear_act` 経由）と
-    /// 対をなす tape 不要版で、`y = act(input.matmul(weight) (+ bias))`
-    /// を `ops.gemm_bias_act` へ 1 呼び出しで委ねる。
+    /// [`crate::nn::module::Module::forward_host`]（`Linear` 実装。`gemm_out_shape` → `ops.gemm` → `ops.add` の
+    /// 非融合合成。`nn/module.rs` 参照）の epilogue 融合版（`docs/perf/cpu-infer-predict-profile.md`）。
+    /// [`LinearVars::forward_with_activation`]（tape 経路。`Var::linear_act` 経由）と対をなす tape 不要版で、
+    /// `y = act(input.matmul(weight) (+ bias))` を `ops.gemm_bias_act` へ 1 呼び出しで委ねる。
     ///
-    /// **呼び出し元が守る契約**: `ops.gemm_bias_act` の融合オーバーライドが
-    /// 非融合合成（`gemm` → `add` → `act`）と bit 完全一致するバックエンド
-    /// でのみ使うこと。CPU（CPU バックエンドクレートの `CpuBackendOps`）は
-    /// `crates/backend-cpu/tests/gemm_epilogue_parity.rs` が MR/NR/MC/KC/NC
-    /// 境界を跨ぐ形状グリッドで bit 完全一致を hard assert 済み
-    /// （`docs/perf/cpu-gemm-epilogue-fusion.md`「数値一致」節）。CUDA／
-    /// Metal の融合オーバーライドはこの一致が未保証のため（`docs/
-    /// inference-forward-fixed-cost-design.md` §3.1「段階 A」の
-    /// bit-exactness 契約は `Module::forward_host`〈trait レベル・汎用
-    /// バックエンド向け〉に適用され続ける）、汎用 `&dyn BackendOps` を
-    /// 受け取る `Module::forward_host` 自体はこのメソッドを使わず非融合
-    /// のまま維持する。呼び出し元は現状 CPU 固定経路
-    /// （`fandhe_ai_facade::compat::sequential::Sequential::
-    /// predict_tape_free_with_ops`。Linear→ReLU の先読み結線）に限定する。
+    /// **呼び出し元が守る契約**: `ops.gemm_bias_act` の融合オーバーライドが非融合合成（`gemm` → `add` → `act`）と
+    /// bit 完全一致するバックエンドでのみ使うこと。CPU（`CpuBackendOps`）は
+    /// `crates/backend-cpu/tests/gemm_epilogue_parity.rs` が MR/NR/MC/KC/NC 境界を跨ぐ形状グリッドで bit 完全一致を
+    /// hard assert 済み（`docs/perf/cpu-gemm-epilogue-fusion.md`「数値一致」節）。CUDA／Metal の融合オーバーライドは
+    /// この一致が未保証のため、汎用 `&dyn BackendOps` を受け取る `Module::forward_host` 自体はこのメソッドを使わず
+    /// 非融合のまま維持する（bit-exactness 契約は `docs/inference-forward-fixed-cost-design.md` §3.1）。
+    /// 呼び出し元は現状 CPU 固定経路（`fandhe_ai_facade::compat::sequential::Sequential::predict_tape_free_with_ops`。
+    /// Linear→ReLU の先読み結線）に限定する。
     ///
-    /// **エラー型の一致契約**: `forward_host` と同じ理由（同ファイル
-    /// `forward_host` doc 参照）で、`ops.gemm_bias_act` の `?` に検査を
-    /// 任せず `gemm_out_shape`／`broadcast_shape` を先に呼び、shape
-    /// 不整合を `forward_host` と同じ `AutodiffError::Shape` として返す
-    /// （`AutodiffError::Backend` へ variant が変わらないようにする）。
+    /// **エラー型の一致契約**: `forward_host` と同じ理由（同ファイル `forward_host` doc 参照）で、
+    /// `ops.gemm_bias_act` の `?` に検査を任せず `gemm_out_shape`／`broadcast_shape` を先に呼び、shape 不整合を
+    /// `forward_host` と同じ `AutodiffError::Shape` として返す（`AutodiffError::Backend` へ variant が変わらない
+    /// ようにする）。
     pub fn forward_host_with_activation(
         &self,
         ops: &dyn BackendOps,
@@ -616,37 +606,27 @@ impl<'t> LinearVars<'t> {
     }
 }
 
-/// [`LinearVars::forward_with_activation`] の opt-in 低精度版（イシュー
-/// #1960・親 #1626／#1648）。`y = act(input.matmul(weight) (+ bias))` を
-/// `dtype`（[`ScalarDType::F16`]／[`ScalarDType::Bf16`]）で指定した
-/// 精度で計算する（**f32 master weight**: `vars.weight`／`vars.bias`
-/// 自体は変更せず、`TypedOps<T>` 経由の forward 計算のみが低精度）。
+/// [`LinearVars::forward_with_activation`] の opt-in 低精度版。`y = act(input.matmul(weight) (+ bias))` を
+/// `dtype`（[`ScalarDType::F16`]／[`ScalarDType::Bf16`]）で指定した精度で計算する（**f32 master weight**:
+/// `vars.weight`／`vars.bias` 自体は変更せず、`TypedOps<T>` 経由の forward 計算のみが低精度）。
 ///
-/// **`LinearVars` へメソッドとして追加しない理由**: `LinearVars` は
-/// `pub weight`／`pub bias` の公開フィールドを持つ struct であり
-/// （`crates/facade/tests/mha_backend_parity.rs` 等が外部から struct
-/// literal で構築する。facade crates.io 公開互換のため破壊的変更を
-/// 避ける必要がある）、フィールド追加なしに opt-in 精度指定を渡す
-/// 手段としてメソッドではなく自由関数を選んだ（実装計画 §2.2）。
+/// **`LinearVars` へメソッドとして追加しない理由**: `LinearVars` は `pub weight`／`pub bias` の公開フィールドを
+/// 持つ struct であり（`crates/facade/tests/mha_backend_parity.rs` 等が外部から struct literal で構築する。
+/// facade crates.io 公開互換のため破壊的変更を避ける必要がある）、フィールド追加なしに opt-in 精度指定を渡す
+/// 手段としてメソッドではなく自由関数を選んだ。
 ///
-/// **backward は常に f32**: `Var::linear_act_low_precision`
-/// （唯一の呼び出し元）が記録する `Op::LinearAct` ノードは `grad::vjp`
-/// から見れば通常の `LinearAct` と同一であり、`compute_dtype`
-/// フィールドは forward 経路の記録専用（VJP は読まない）。真の混合
-/// 精度（勾配も低精度で計算する経路）・`DeviceParamStore` 常駐経路
-/// への結線は本関数のスコープ外（`docs/autodiff-low-precision-linear-
-/// design.md` §6「スコープ外」）。
+/// **backward は常に f32**: `Var::linear_act_low_precision`（唯一の呼び出し元）が記録する `Op::LinearAct` ノードは
+/// `grad::vjp` から見れば通常の `LinearAct` と同一で、`compute_dtype` フィールドは forward 経路の記録専用
+/// （VJP は読まない）。真の混合精度（勾配も低精度で計算する経路）・`DeviceParamStore` 常駐経路への結線は
+/// スコープ外（`docs/autodiff-low-precision-linear-design.md` §6）。
 ///
-/// **`Activation` が `#[non_exhaustive]`**：未対応 variant（`None`／
-/// `Relu` 以外）は `tensor-core::linear_forward_low_precision` 側で
-/// `AutodiffError::Backend(BackendError::InvalidArgument(_))` として
-/// fail-closed に拒否される。`typed_ops_f16`／`typed_ops_bf16`
-/// accessor が `None`（低精度カーネル未実装のバックエンド）の場合も
-/// 同様に `AutodiffError::Backend(BackendError::Unsupported(_))` を
-/// 返す（f32 へのフォールバックはしない）。
+/// **`Activation` が `#[non_exhaustive]`**: 未対応 variant（`None`／`Relu` 以外）は
+/// `tensor-core::linear_forward_low_precision` 側で `AutodiffError::Backend(BackendError::InvalidArgument(_))`
+/// として fail-closed に拒否される。`typed_ops_f16`／`typed_ops_bf16` accessor が `None`（低精度カーネル未実装の
+/// バックエンド）の場合も同様に `AutodiffError::Backend(BackendError::Unsupported(_))` を返す（f32 への
+/// フォールバックはしない）。
 ///
-/// **rank≥3 は対象外**: [`LinearVars::forward`] と同じく
-/// `gemm_out_shape`（2 次元厳密版）で明示検査する。
+/// **rank≥3 は対象外**: [`LinearVars::forward`] と同じく `gemm_out_shape`（2 次元厳密版）で明示検査する。
 pub fn linear_forward_low_precision<'t>(
     vars: &LinearVars<'t>,
     input: &Var<'t>,
