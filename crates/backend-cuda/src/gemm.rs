@@ -160,12 +160,13 @@ thread_local! {
     /// **スレッドローカルにする理由**: プロセス全体共有の `static AtomicU64` だと、`cargo test` 既定の並列実行下で
     /// 「`before` 読み取り〜`gemm_bias_act` 呼び出し〜`after` 読み取り」の間に別スレッドの別テストが同じ融合カーネルを
     /// 起動し、当該呼び出しが融合経路を通らなくても `after > before` が成立しうる（偽陽性）。
-    /// スレッドローカルなら呼び出し元スレッドが起動した回数だけを観測でき、直列化やプロセス全体 Mutex を要さない。
+    /// 各テストは単一スレッド内で完結するため、スレッドローカルなら呼び出し元スレッドが起動した回数だけを観測でき、
+    /// 直列化やプロセス全体 Mutex を要さない。
     pub(crate) static BIAS_ACT_FUSED_LAUNCH_COUNT: Cell<u64> = const { Cell::new(0) };
 
     /// `ops.rs::CudaBackendOps::gemm` が `crate::precision::tf32_gemm_enabled()`
-    /// opt-in 時に [`CudaGemm::run_wmma_tf32`] へ実際にルーティングした回数
-    /// 。`BIAS_ACT_FUSED_LAUNCH_COUNT` と同型の可観測点で、
+    /// opt-in 時に [`CudaGemm::run_wmma_tf32`] へ実際にルーティングした回数。
+    /// `BIAS_ACT_FUSED_LAUNCH_COUNT` と同型の可観測点で、
     /// 実機なしの単体テストが opt-in フラグの分岐（TF32 経路 vs 既定の
     /// `run_tiled_f32`）を検証するために使う。スレッドローカルにする理由も
     /// 同上（並列テスト間の偽陽性混入を避ける）。
@@ -462,7 +463,8 @@ pub struct CudaGemm {
     /// （H2D／カーネル起動／D2H／解放）自体をこの構造体側でも capture 排他へ参加させ、`ops.rs` を経由しない
     /// 直接呼び出しが SGD capture の drain／拒否を迂回できないようにする。`ops.rs` 経由では外側の
     /// `with_driver_call` と二重に排他区間へ入るが、`begin_driver_call` は同一スレッドからの再入を拒否しない
-    /// 設計（`context_cache::begin_driver_call` doc コメント「別スレッドの呼び出しは...」節参照）のため、
+    /// 設計（`context_cache::begin_driver_call` doc コメント「別スレッドの呼び出しは...」節参照。capture 中の拒否は
+    /// 別スレッドのみが対象）のため、
     /// 二重の排他は安全側の重複であり挙動を変えない。
     ordinal: usize,
     /// 出力バッファのサイズクラス別プール（REQ-14）。`run_f32_kernel`／`run_tiled_bias_act_f32` が
@@ -1120,7 +1122,8 @@ pub enum TiledPipelineTile {
 ///
 /// 本型はフィールドを非公開にし、[`CudaGemm::compile_tiled_pipeline_variant`]（64×64）・
 /// [`CudaGemm::compile_tiled_pipeline_128x64_variant`]（128×64）と、本モジュール内の `compile_tiled_pipeline`／
-/// `compile_tiled_pipeline_128x64` 以外に生成手段を持たない。いずれも固定の記述子と `func_name` を経由してのみ
+/// `compile_tiled_pipeline_128x64` 以外に生成手段を持たない。いずれも固定の記述子と `func_name`
+/// （`"gemm_tiled_pipeline_f32"`／`"gemm_tiled_pipeline_128x64_f32"`）を経由してのみ
 /// [`CudaFunction`] を得るため、この値は必ず期待するシグネチャ・タイル構成（[`TiledPipelineTile`] と整合）を指す。
 ///
 /// `context_ptr`: 別の `CudaDevice` で得たハンドルを `CudaGemm::launch_tiled_pipeline_f32`（別 context の `stream` を
@@ -1240,12 +1243,12 @@ fn compile_tiled_pipeline_128x64(device: &CudaDevice) -> Result<TiledPipelineFun
 
 /// 128×64×16 pipeline カーネルの本番結線スイッチ。
 ///
-/// `false`: [`CudaGemm::new`] は 64×64 版（[`compile_tiled_pipeline`]。`tiled_pipeline` スロット）のみを
+/// `false`（既定）: [`CudaGemm::new`] は 64×64 版（[`compile_tiled_pipeline`]。`tiled_pipeline` スロット）のみを
 /// コンパイルし、128×64 版（`tiled_pipeline_128x64` 第 2 スロット）は一切コンパイルしない（JIT コスト・
 /// `run_tiled_f32` 系 3 入口の挙動とも不変）。128×64 版へは `internal-diagnostics` feature 限定の診断入口
 /// （[`CudaGemm::new_with_tiled_pipeline_128x64`]・[`CudaGemm::compile_tiled_pipeline_128x64_variant`]）からのみ到達する。
 ///
-/// `true`（現在値）: 64×64 版に**加えて**128×64 版も第 2 スロットへ追加コンパイルする（「置換」ではなく「追加」）。
+/// `true`: 64×64 版に**加えて**128×64 版も第 2 スロットへ追加コンパイルする（「置換」ではなく「追加」）。
 /// `select_tiled_f32_kernel` は形状が [`tiled_pipeline_tile_kind`] の閾値（`TILED_PIPELINE_128X64_MIN_M`／
 /// `_MIN_N`／`_MIN_K`）を満たす場合のみ 128×64 側へ分岐し、それ以外は 64×64 側を使う。
 ///
@@ -1381,8 +1384,9 @@ pub(crate) fn persistent_tile_count(
 ///
 /// - `func`／`context_ptr`: [`TiledPipelineFunction`] と同じ理由（safe な launch API の前提となる `CUfunction`・
 ///   生成元 context の型的封じ込め）。
-/// - `tile_counter`: 長さ 1 の `CudaSlice<u32>`。[`CudaGemm::launch_tiled_pipeline_persistent_f32`] が起動直前に
-///   ストリーム順序でゼロ化する。`func` と同じ `CudaDevice` から確保するため、`context_ptr` の一致検証が
+/// - `tile_counter`: 起動のたびにゼロへリセットする長さ 1 の `CudaSlice<u32>`。
+///   [`CudaGemm::launch_tiled_pipeline_persistent_f32`] が起動直前にストリーム順序でゼロ化する。
+///   ハンドルへ封じ込めることで呼び出し元が毎回確保し直すコストを避ける。`func` と同じ `CudaDevice` から確保するため、`context_ptr` の一致検証が
 ///   このバッファの context も保証する。
 /// - `num_sms`／`blocks_per_sm`: grid サイズ（`persistent_grid_blocks`）の算出に使う実測 SM 数・
 ///   SM あたり占有可能 block 数（またはホスト指定値）。
@@ -1438,7 +1442,7 @@ impl PersistentTiledPipelineFunction {
 /// （[`CudaGemm::compile_tiled_pipeline_persistent_128x64_variant`]）の
 /// 両公開ラッパーが `tile` タグのみを変えて委譲する private 実装。
 /// ソース生成・記述子・関数名・占有率照会のブロックスレッド数を
-/// `tile` から導出する以外は、64×64 専用の
+/// `tile` から導出する以外は、分割前の
 /// `compile_tiled_pipeline_persistent_variant` と同一のロジック
 /// （`internal-diagnostics` feature ゲート・エラー契約を含む）。
 #[cfg(feature = "internal-diagnostics")]
@@ -1716,7 +1720,8 @@ impl StreamKPlan {
 /// `num_tiles`（`T`）・`grid_capacity`（`G`）・`num_k_tiles`（`nk`）から、[`kernels_tiled_pipeline`] モジュール
 /// 冒頭コメント「Stream-K」節・`TP_SK_KERNEL_PREFIX` ドキュメンテーションコメントと同一の整数演算で配布計画を導出する。
 /// `grid_capacity == 0` は [`CudaGemm::compile_tiled_pipeline_streamk_variant`] が SM 数・占有率照会を経て渡すため
-/// 実際には到達しないが、`CudaError::InvalidKernelConfig` を返す契約にしておく（fail-closed）。
+/// 実際には到達しないが、`CudaError::InvalidKernelConfig` を返す契約にしておく（fail-closed。
+/// `persistent_grid_blocks` は 0 除算防止を安全弁で行うが、本関数は `Result` を返せるため明示的に拒否する）。
 ///
 /// `num_tiles == 0 || num_k_tiles == 0` は非活性（`remainder_tiles == 0`）として扱い、
 /// [`CudaGemm::launch_tiled_pipeline_streamk_f32`]・[`CudaGemm::run_tiled_pipeline_streamk_f32`] の
@@ -1858,7 +1863,8 @@ fn u32_from_u64_bounded(value: u64, context: &str) -> Result<u32, CudaError> {
 ///   （起動ごとにゼロ化する `unsigned int` カウンタ 1 個）。
 /// - `partials`: 部分和バッファ。長さ固定 `3 * grid_capacity * TP_BM * TP_BN`（`grid_capacity = num_sms * blocks_per_sm`）
 ///   floats。`R*MAXC < 3*grid_capacity` の証明（`streamk_plan`（`pub(crate)`）のドキュメンテーションコメント参照）により
-///   任意の形状で per-launch 再確保・memset なしに使い回せる（書かれたスロットだけが読まれるため）。
+///   任意の形状で per-launch 再確保・memset なしに使い回せる（`unit_counter` のみ起動ごとにゼロ化する。`partials` は
+///   各起動で書かれるスロットが必ず先に書かれてから読まれるため memset 不要）。
 /// - `num_sms`／`blocks_per_sm`: [`PersistentTiledPipelineFunction`] と同じ意味。
 ///
 /// 生成手段・利用箇所はすべて `internal-diagnostics` feature 限定のため、feature 無効時は本型自体が dead code。
@@ -2059,8 +2065,8 @@ pub(crate) struct GemmKernelSpec {
 }
 
 impl GemmKernelSpec {
-    /// `self` から [`crate::nvrtc::CudaKernelDescriptor`] を導出する
-    /// 。`CudaGemm::new` が構築する各カーネルは shape
+    /// `self` から [`crate::nvrtc::CudaKernelDescriptor`] を導出する。
+    /// `CudaGemm::new` が構築する各カーネルは shape
     /// 特化を行わない（同一 device 上では常に同一ソース・同一パラメータ
     /// でコンパイルする）ため、`shape` は全次元 sentinel `0`・
     /// `compiled_dims` は [`CompiledDims::DYNAMIC_ALL`] を渡す
@@ -2315,14 +2321,16 @@ impl CudaGemm {
     /// `device` 上で naive／tiled GEMM カーネル（f32/f16 各 2 種）を NVRTC コンパイルし保持するハンドルを構築する。
     ///
     /// 手順: `kernels::{NAIVE_F32,NAIVE_F16,TILED_F32,TILED_F16}` を `device.arch()` 向けに `nvrtc::compile_ptx` で
-    /// コンパイル → `device.context().load_module()` → `load_function`。`libnvrtc` 不在時は `CudaDevice::new` と
+    /// コンパイル → `device.context().load_module()` →
+    /// `load_function("gemm_naive_f32"/"gemm_naive_f16"/"gemm_tiled_f32"/"gemm_tiled_f16")`。`libnvrtc` 不在時は `CudaDevice::new` と
     /// 同じく `CudaError::NvrtcUnavailable` を返す（`compile_ptx` のプローブゲート経由。panic しない）。
     ///
     /// WMMA(TF32) カーネル（`kernels::WMMA_TF32_F32`）のコンパイル・ロードは上記 4 カーネルとは独立に扱う。
     /// `#include <mma.h>` の解決失敗や compute capability 8.0 未満といった、naive/tiled より広い環境で
     /// 失敗しうるため、失敗しても `new` 全体を `Err` にせず `wmma_tf32` を `None`・detail を `wmma_tf32_error` に
     /// 保持する（`Self::wmma_tf32` フィールドのドキュメンテーションコメント参照）。naive/tiled は引き続き使用できる。
-    /// f16 WMMA 経路（`gemm_wmma.rs::CudaWmmaGemm::new`）は NVRTC 前に cc≥7.0 を検査する事前ゲート方式だが、
+    /// f16 WMMA 経路（`gemm_wmma.rs::CudaWmmaGemm::new`）は NVRTC 前に cc≥7.0 を検査して
+    /// `CudaError::TensorCoreUnsupported` を返す事前ゲート方式だが、
     /// 本経路は NVRTC のコンパイル結果のみで可否を判定する事後判定方式を採る。TF32 WMMA が要求する cc≥8.0 は、
     /// 非対応アーキテクチャ向け PTX を NVRTC が拒否することで間接的に検査される
     /// （実機での網羅検証は未実施。`docs/cuda-tensor-core-design.md` 参照）。
@@ -2579,6 +2587,8 @@ impl CudaGemm {
     ///
     /// 手順: `new` で通常構築した後、`wmma_tf32_staged` スロットのみを
     /// `kernels_wmma_opt::wmma_tf32_f32_staged_source_with_swizzle(group_width)` のコンパイル結果へ差し替える。
+    /// naive/tiled・WMMA 基本版・opt 版の各スロットは `new` の構築結果をそのまま保持し、swizzle 変種のコンパイル失敗の
+    /// 影響を受けない。
     /// **`new` が構築した動的変種（`wmma_tf32_staged_swizzle`）は破棄し、`wmma_tf32_staged_swizzle_group_width` のみへ
     /// 指定の `group_width` を保持する**（`should_launch_wmma_tf32_staged_swizzle` の `None` 分岐が常に `true` を
     /// 返すようにするため。破棄しないと動的幅へ黙ってすり替わり、A/B 計測が固定幅を計測できない）。
@@ -2586,8 +2596,10 @@ impl CudaGemm {
     ///
     /// **変種のコンパイル失敗は base へ黙ってフォールバックせず `Err` を返す**
     /// （`None` へ退避すると、A/B ベンチが無 swizzle の base を計測してしまう A/A 誤認を招くため。fail-closed）。
-    /// 任意ソースを受ける公開 API は作らず `group_width: u32` のみを受ける（外部入力をカーネルソースへ流さない。
-    /// `.claude/rules/security.md` A03）。`group_width < 2` は `CudaError::InvalidShape` で拒否される。
+    /// 任意ソースを受ける公開 API は作らず `group_width: u32` のみを受ける（`kernels_wmma_opt.rs` 側で固定文字列アンカーの
+    /// `replacen` と数値 `format!` 埋め込みのみを行う契約を維持し、外部入力をカーネルソースへ流さない。
+    /// `.claude/rules/security.md` A03）。`group_width < 2` は `kernels_wmma_opt::wmma_tf32_f32_staged_source_with_swizzle` が
+    /// `CudaError::InvalidShape` で拒否する。
     ///
     /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**。専用の呼び出し元は
     /// `examples/gemm_wmma_tf32_swizzle_bench.rs` と bit 一致テスト（`docs/perf/cuda-gemm-swizzle-ab.md` §7 参照）。
@@ -2623,19 +2635,22 @@ impl CudaGemm {
     /// **本番既定 f32 経路（`TILED_F32`）**へ**強制適用**した変種を NVRTC コンパイルし保持するハンドルを構築する
     /// （**診断用・明示幅指定の入口**。[`new_with_tf32_staged_swizzle`](Self::new_with_tf32_staged_swizzle) と同型）。
     ///
-    /// **本番既定コンストラクタ（[`new`](Self::new)）への結線はスコープ外**（追跡は #1034）。`new`・`run_tiled_f32`／
+    /// **本番既定コンストラクタ（[`new`](Self::new)）への結線はスコープ外**。`new`・`run_tiled_f32`／
     /// `launch_tiled_f32` は本コンストラクタが返す変種を経由しない限り影響を受けない。ncu による L2 ヒット率実測・
     /// サイズ条件付き適用への承認を実機セッションで得てから、`swizzle.rs::should_apply_swizzle` 相当を `new` へ結線する。
     ///
     /// 手順: [`new`](Self::new) で通常構築した後、`tiled_f32` スロットのみを
-    /// `kernels::tiled_f32_source_with_swizzle(group_width)` のコンパイル結果へ差し替える。`new` は `tiled_f32` へ
+    /// `kernels::tiled_f32_source_with_swizzle(group_width)` のコンパイル結果へ差し替える。naive・tiled_f16・
+    /// tiled_bias_act_f32・WMMA 系の各スロットは `new` の構築結果をそのまま保持し、swizzle 変種のコンパイル失敗の
+    /// 影響を受けない。`new` は `tiled_f32` へ
     /// 動的変種を構築しないため、動的変種を破棄する後始末は不要。
     ///
     /// **変種のコンパイル失敗は base へ黙ってフォールバックせず `Err` を返す**
     /// （A/B ベンチが無 swizzle の base を計測してしまう A/A 誤認を防ぐ fail-closed）。
     /// swizzle は積和順序を変えないため、grid/block 構成・形状検証は `new` と共有できる。
     /// 任意ソースを受ける公開 API は作らず `group_width: u32` のみを受ける（外部入力をカーネルソースへ流さない。
-    /// `.claude/rules/security.md` A03）。`group_width < 2` は `CudaError::InvalidShape` で拒否される。
+    /// `.claude/rules/security.md` A03）。`group_width < 2` は `kernels::tiled_f32_source_with_swizzle` が
+    /// `CudaError::InvalidShape` で拒否する。
     ///
     /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**。専用の呼び出し元は
     /// `examples/gemm_tiled_f32_swizzle_bench.rs` と bit 一致テスト `tiled_f32_swizzle_variant_matches_base_bit_exact_output`。
