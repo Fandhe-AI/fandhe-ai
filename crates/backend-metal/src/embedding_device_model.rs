@@ -10,7 +10,7 @@
 //!
 //! # カーネルの逐語モデル
 //! `shaders/embedding_resident.metal` の 2 カーネルを 1 要素ぶんずつ写す純関数
-//! （[`decode_id_model`]・[`forward_model`]・[`backward_model`]）。soft-f64 は `crate::soft_f64` を使い、
+//! （[`decode_id_model`]・[`forward_model`]・[`backward_model`]）。soft-f64 は `crate::soft_f64`（MSL の `emb_f64_*` の元）を使い、
 //! 単体テストで CPU 部品（`CpuBackendOps::embedding_*_device_tracked`）との bit 一致を固定する。
 //!
 //! # 不正 id の契約（監査記録 §20）

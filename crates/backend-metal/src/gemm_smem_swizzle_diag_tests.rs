@@ -17,7 +17,8 @@
 //! 集計側（`aggregate.py`）で判定する。
 //!
 //! # 配置・実行時の注意
-//! `gemm_coop_load_diag_tests.rs` と同じ（`lib.rs` の兄弟モジュール・`--test-threads=1` 前提・`kernel_gpu` の
+//! `gemm_coop_load_diag_tests.rs` と同じ（`MetalGemm::new_with_smem_swizzle`・`gemm_reuse_phase_diag_tests` の
+//! `pub(crate)` 面へ到達するため `lib.rs` の兄弟モジュールとして配置・`--test-threads=1` 前提・`kernel_gpu` の
 //! 大小関係へ `assert!` しない）。本ファイルは `gemm.rs`／`tile.rs`／`shaders/gemm.metal` を変更しない。
 //! `tile::select` の候補表・本番既定（`tile::SMEM_SWIZZLE`）への組み込みはスコープ外
 //! （実機〈Apple Silicon〉未実測のまま出荷。`docs/perf/metal-gemm-n4096-kernel-gap.md` 参照）。

@@ -12,16 +12,17 @@
 //!
 //! # Metal 固有の上限
 //! 常駐経路にホストフォールバックはない。`rows`・`hidden`・`numel > i32::MAX`
-//! （`row_kernel::validate_row_kernel_launch`）と `hidden > 2^24`（`(float)hidden` が丸め無しで表せる上限）は
+//! （`row_kernel::validate_row_kernel_launch`）と `hidden > 2^24`（`(float)hidden` が丸め無しで表せる上限。
+//! `layer_norm.rs`・`norm_backward_model.rs`）は
 //! 書き込み前に `Unsupported` で拒否する。
 //!
 //! # Transposed の g（im2col を転置器として流用する）
 //! 上流 Linear の d_input は転置格納 `[hidden, rows]` で渡り、汎用の device 転置カーネルは無いので、既存の
 //! `im2col_f32`（純コピー）を転置器として使う（監査記録 §4.2 の MT-4 の流用先。新しい `unsafe`・シェーダーなし）。
 //! 格納 `[hidden, rows]` を image `[1, 1, H = hidden, W = rows]`、kernel `(1, rows)`・stride 1・padding 0・
-//! dilation 1・groups 1 とみなすと、col の配置が論理形 `[rows, hidden]` の行優先
-//! `dy[r * hidden + h] = stored[h * rows + r]` と一致する。[`transpose_via_im2col_model`] がこの写像のホスト参照で、CPU 部品の転置ループとの一致を単体テストで
-//! 固定する。
+//! dilation 1・groups 1 とみなすと col は `[1, 1, K = rows, P = hidden]` で、`col[k][p] = image[p][k] = stored[p * rows + k]`。
+//! これは論理形 `[rows, hidden]` の行優先 `dy[r * hidden + h] = stored[h * rows + r]` と同じ配置になる。
+//! [`transpose_via_im2col_model`] がこの写像のホスト参照で、CPU 部品の転置ループとの一致を単体テストで固定する。
 
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{Conv2dParams, DeviceMatrixLayout, ShapeError};

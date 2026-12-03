@@ -13,7 +13,8 @@
 //! - 規則の正（計測前に固定）: `docs/perf/logs/metal-tile-macmini-3181/RULE.txt`
 //! - 結論: `docs/perf/metal-gemm-tile-select-macmini.md`
 //! - 雛形: `gemm_steel_candidate_diag_tests.rs`・`gemm_tile_class_diag_tests.rs`。`gemm_reuse_phase_diag_tests` の
-//!   `pub(crate)` 面へ到達するため `lib.rs` のクレートルート兄弟モジュールとして置く。
+//!   `pub(crate)` 面（`measure_one_phase_trial`・`gen_square_ab`・`median_of`）へ到達するため
+//!   `lib.rs` のクレートルート兄弟モジュールとして置く。
 //! - 呼び出し元: `docs/perf/logs/metal-tile-macmini-3181/orchestrate_macmini.sh`（出力行は同ディレクトリの
 //!   `aggregate.py` の正規表現と 1 対 1 で対応する。変更時は両方を更新する）。
 //!
@@ -23,6 +24,7 @@
 //! - assert あり（前提ゲート）: `tile_candidates_match_cpu_reference`（REQ-2 `assert_parity`。tolerance は不変）
 //!
 //! `--test-threads=1` で実行する。N=4096 の出力（64 MiB）は試行ごとに解放する（16 GB 機向け）。
+//! `tile.rs`・`gemm.rs`・`shaders/` は無変更で、選択ロジックと tolerance には触れない。
 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;

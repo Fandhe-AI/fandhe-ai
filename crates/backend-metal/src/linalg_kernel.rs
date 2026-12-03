@@ -12,7 +12,7 @@
 //! # 不変条件（監査 §6）
 //! - `dispatch_sync` に固定する。バッファは関数スコープで生存し、`synchronize` 完了後に読み戻すため
 //!   MT-1 の生存契約を満たす。
-//! - `status`／`applied` は 0 初期化バッファ（`new_zeroed_i32`）で起動する（カーネルは 1 を立てるのみ）。
+//! - `status`／`applied` は 0 初期化バッファ（`new_zeroed_i32`）で起動する（カーネルは 0 初期化を前提に 1 を立てるのみ）。
 //! - 因数分解 3 カーネルは単一 threadgroup（`(1,1,1)`）で起動し、幅は `maxTotalThreadsPerThreadgroup` で
 //!   clamp する（`crate::linalg::clamp_tg_width`）。
 //! - solve は `k == 0` では encode しない（grid 0 起動・0 長確保の回避。監査 §6-2）。

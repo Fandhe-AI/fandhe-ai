@@ -9,13 +9,14 @@
 //!
 //! # 数値契約（REQ-2・`.claude/rules/coding-rust.md`）
 //! [`crate::pipeline::compile_source`] は必ず `MathMode::Safe` + `MathFloatingPointFunctions::Precise`
-//! （`pipeline.rs::compile_options`）を適用する（迂回禁止）。この既定下で `+`／`*` は correctly rounded かつ
-//! **暗黙の FMA 縮約を行わない**（`scalar_op_source.rs` の契約と同一根拠）ため、本モジュールは
+//! （`pipeline.rs::compile_options`）を適用する（迂回禁止契約。`pipeline.rs` モジュール冒頭コメント「2 経路で確実に同一適用」）。この既定下で `+`／`*` は correctly rounded かつ
+//! **暗黙の FMA 縮約を行わない**（`scalar_op_source.rs` モジュール冒頭「コンパイルオプションと数値契約」で `+ - * /` が correctly rounded・bit 同一と
+//! 確立済みの契約と同一根拠）ため、本モジュールは
 //! 新たな pragma を追加しない——**`#pragma METAL fp contract(off)` は
-//! 使わない**: 検証済みの綴りがなく、`MathMode::Safe` 単独で同一の縮約遮断契約を達成している既存 kind〈`scalar_op_source.rs` の
+//! 使わない**: リポジトリ内に既存使用例・検証済み綴りがなく、`MathMode::Safe` 単独で同一の縮約遮断契約を達成している既存 kind〈`scalar_op_source.rs` の
 //! `Sub`／`Div`〉があるため、未検証の pragma を追加するより既存契約への
 //! 依拠を選ぶ。
-//! `Relu` は `elementwise.metal::ew_relu_f32` と同一の三項式、`Exp`／`Tanh` は同一の `metal::precise::exp`／
+//! `Relu` は `elementwise.metal::ew_relu_f32` と同一の三項式（`x > 0.0f ? x : 0.0f`）、`Exp`／`Tanh` は同一の `metal::precise::exp`／
 //! `metal::precise::tanh` を用いる。
 //!
 //! # REQ-8（カーネル境界検査規約）
