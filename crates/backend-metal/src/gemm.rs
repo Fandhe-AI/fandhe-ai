@@ -1,25 +1,14 @@
-//! GEMM 公開入口（naive: TASK-1.8b・#39／tiled・simdgroup: TASK-1.8c・#40）。
+//! GEMM 公開入口（naive・tiled・simdgroup）。
 //!
-//! `crate::pipeline::compile_gemm_library`・`crate::pipeline::make_pipeline`
-//! でビルドした `gemm_naive`/`gemm_tiled`/`gemm_simdgroup` の 3 パイプライン
-//! を保持する [`MetalGemm`] を介して [`crate::context::MetalContext::dispatch_sync`]
-//! へエンコーダ結線を委ね、[`crate::buffer::MetalBuffer`] で A・B・C を
-//! 確保・readback する。`GemmVariant::Simdgroup` は [`crate::pad`] で
-//! 8 の倍数へパディングした実効次元でディスパッチし、readback 後に
-//! 元の m×n 形状へ切り出す（呼び出し元へパディングを隠蔽する）。
-//! `fandhe_ai_backend_cpu::parity::matmul_reference_fma`（本クレートの `dev-dependencies`
-//! 経由）との数値一致（REQ-2 統一複合判定）は `tests/gemm_naive_parity.rs`・
-//! `tests/gemm_simdgroup_parity.rs` で検証する。
+//! `pipeline::compile_gemm_library`・`make_pipeline` でビルドした `gemm_naive`/`gemm_tiled`/`gemm_simdgroup` を保持する
+//! [`MetalGemm`] が、[`crate::context::MetalContext::dispatch_sync`] へエンコーダ結線を委ね、
+//! [`crate::buffer::MetalBuffer`] で A・B・C を確保・readback する。`GemmVariant::Simdgroup` は [`crate::pad`] で 8 の倍数へ
+//! パディングした実効次元でディスパッチし、readback 後に元の m×n へ切り出す（呼び出し元へパディングを隠蔽する）。
 //!
-//! **移植元**: `docs/spec/03-poc/poc-v2-4-metal-gemm/code/rust/src/metal_gemm.rs`
-//! の `MetalGemm::prepare`/`GemmCase::dispatch`。PoC の `unsafe`・`expect`
-//! 呼び出しは維持しつつ、確保直前の形状検証を追加し型付きエラー化した
-//! （coding-rust.md）。
-//!
-//! `MetalGemm` は `pipeline_naive`/`pipeline_tiled`/`pipeline_simdgroup` の
-//! 3 パイプラインを並べて保持する（`docs/spec/.../metal_gemm.rs` の
-//! `MetalGemm { pipeline_naive, pipeline_tiled, pipeline_simdgroup, .. }`
-//! と同型の設計。#39 時点は naive のみを productize していた）。
+//! 数値一致（REQ-2 統一複合判定）は `fandhe_ai_backend_cpu::parity::matmul_reference_fma`（`dev-dependencies` 経由）に対し
+//! `tests/gemm_naive_parity.rs`・`tests/gemm_simdgroup_parity.rs` で検証する。
+//! 移植元は `docs/spec/03-poc/poc-v2-4-metal-gemm/code/rust/src/metal_gemm.rs` の `MetalGemm::prepare`/`GemmCase::dispatch`。
+//! PoC の `unsafe`・`expect` は維持しつつ、確保直前の形状検証を加えて型付きエラーにしている（coding-rust.md）。
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -52,30 +41,14 @@ const THREADGROUP_SIDE: usize = 16;
 const SIMDGROUP_THREADGROUP_WIDTH: usize = 32;
 
 thread_local! {
-    /// [`MetalGemm::run_tiled_bias_act_f32`] が実際に GPU カーネルを起動した
-    /// 回数（イシュー #605。CUDA 側
-    /// `fandhe_ai_backend_cuda::gemm::BIAS_ACT_FUSED_LAUNCH_COUNT`〈#599〉と同じ
-    /// 役割・同じスレッドローカル化の理由）。
+    /// [`MetalGemm::run_tiled_bias_act_f32`] が実際に GPU カーネルを起動した回数（CUDA 側 `BIAS_ACT_FUSED_LAUNCH_COUNT` と同じ役割）。
     ///
-    /// `ops.rs::MetalBackendOps::gemm_bias_act` の経路選択（融合 vs
-    /// `fandhe_ai_tensor_core::backend_ops::BackendOps::gemm_bias_act` デフォルト実装の
-    /// 非融合 3 段合成）が実際に融合カーネルへ到達しているかを、実機なしの
-    /// 単体テスト（`ops.rs` 内 `#[cfg(test)]`）が検証するための可観測点。
-    /// テスト専用の計測であり公開 API の意味論・数値契約には一切影響しない。
-    /// `m == 0 || n == 0`（no-op）・`k == 0`（ホスト側で直接 epilogue のみ
-    /// 計算し GPU 起動を回避する分岐）の場合はカーネルを起動しないため
-    /// カウントしない。バッファ確保・`dispatch_sync` の**成功後**にのみ
-    /// 増加させる（codex-review 指摘・PR #717: 確保／dispatch 失敗時に
-    /// 「起動済み」として誤記録すると経路検証テスト・診断が偽陽性になる）。
+    /// `ops.rs::MetalBackendOps::gemm_bias_act` の経路選択が融合カーネルへ到達しているかを、実機なしの単体テストが検証するための
+    /// 可観測点で、公開 API の意味論・数値契約には影響しない。`m == 0 || n == 0`（no-op）・`k == 0`（ホスト側 epilogue のみ）は
+    /// カーネルを起動しないため数えず、バッファ確保・`dispatch_sync` の成功後にだけ増やす（失敗時に「起動済み」と誤記録すると経路検証が偽陽性になる）。
     ///
-    /// **スレッドローカルにする理由**（CUDA 側 `gemm.rs` の該当コメントと
-    /// 同一の論拠）: `static AtomicU64`（プロセス全体共有）だと `cargo test`
-    /// 既定の並列実行下で「`before` 読み取り〜`gemm_bias_act` 呼び出し〜
-    /// `after` 読み取り」の間に別スレッドで実行中の別テストが同じ融合
-    /// カーネルを起動すると偽陽性になりうる。Rust の既定テストハーネストは
-    /// 各テスト関数の実行を単一スレッド内で完結させるため、カウンタを
-    /// スレッドローカルにすれば呼び出し元スレッドが実際に起動した回数のみを
-    /// 観測できる。
+    /// スレッドローカルにする理由: プロセス共有の `static AtomicU64` だと、`cargo test` の並列実行下で別スレッドの別テストが
+    /// 同じ融合カーネルを起動して偽陽性になりうる。各テストは単一スレッド内で完結するため、呼び出し元スレッドの起動回数だけを観測できる。
     pub(crate) static BIAS_ACT_FUSED_LAUNCH_COUNT: Cell<u64> = const { Cell::new(0) };
 
     /// [`MetalGemm::encode_weight_and_bias_grad_with_offsets`] が
@@ -129,43 +102,18 @@ thread_local! {
     pub(crate) static SPLIT_K_FALLBACK_COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
-/// split-K 自動判定入口（[`MetalGemm::dispatch_split_k_strided_prepared`]）
-/// の数値契約承認ゲート。
+/// split-K 自動判定入口（[`MetalGemm::dispatch_split_k_strided_prepared`]）の数値契約承認ゲート。
 ///
-/// **承認記録（イシュー #1513。2026-09-10）**: 実機実測（`docs/perf/
-/// metal-gemm-splitk-two-pass.md` §5）で、split-K はパーティション分割の
-/// 結合順序差に起因する丸め誤差により対象 11 形状中 8 形状が REQ-2 統一
-/// 複合判定（相対誤差 1e-3 未満または絶対誤差 1e-5 未満）の厳密ゼロ fail
-/// を満たさないと判明していた。この誤差は入力データにも依存する（近ゼロ
-/// 要素での相対誤差外れ値）ため、形状単位の allowlist では数値契約を
-/// 機構的に保証できず、CUDA 側 TF32/f16 経路（spec REQ-2 2026-09-02
-/// 追記）と同型の実測ベースライン非後退方式への適用拡張が
-/// `.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容
-/// 誤差を単独で緩和しない」原則によりユーザー承認事項だった（PR #1496
-/// codex-review P1 指摘。イシュー #1474）。イシュー #1511 で適用拡張・
-/// `BASELINES` 11 行の ceiling 値がユーザー承認され
-/// （`docs/backend-metal-splitk-parity-judgment-decision.md` §7・
-/// 2026-09-10）、本定数を `true` へ切り替えた。
+/// 実機実測（`docs/perf/metal-gemm-splitk-two-pass.md` §5）で、split-K はパーティション結合順序の差による丸め誤差のため
+/// 対象 11 形状中 8 形状が REQ-2 統一複合判定の厳密ゼロ fail を満たさない。誤差は入力データにも依存し形状単位の allowlist では
+/// 保証できないため、CUDA 側 TF32/f16 経路と同型の実測ベースライン非後退方式（`BASELINES` 11 行の ceiling。
+/// `docs/backend-metal-splitk-parity-judgment-decision.md` §7）をユーザー承認のうえ適用しており、現在値は `true`。
+/// `true` の間、本入口は `should_split_k` が `Some` を返す形状で split-K 2 パス経路（[`SplitKRoute::Split`]）を実行し、
+/// `None` なら classic 経路（[`SplitKFallbackReason::NotEligible`]）へ落ちる。正しさは
+/// `crate::tests::common::splitk_parity_baseline` が担保し、tolerance 定数自体は変えない。
 ///
-/// `true`（現在値）の間は `should_split_k` が `Some` を返す形状で本入口
-/// が実際に split-K 2 パス経路（[`SplitKRoute::Split`]）を実行し、`None`
-/// を返す形状のみ classic 経路（[`SplitKFallbackReason::NotEligible`]）
-/// へフォールバックする。split-K 経路の正しさは
-/// `crate::tests::common::splitk_parity_baseline`（実測ベースライン
-/// 非後退契約）が担保し、tolerance 定数自体は変更しない。
-///
-/// **残るブロッカー（本定数とは独立）**: `dispatch_auto`／
-/// `crate::tile::select_for_device` への結線（性能上デフォルト経路と
-/// して選ばれるようにする変更）は本イシューのスコープ外で #1516
-/// （Phase 2）へ引き継ぐ。それまで split-K は本関数を明示的に呼んだ
-/// 場合にのみ発火する opt-in のままであり、`MetalBackendOps::gemm` の
-/// 挙動・性能は本切替の前後で変化しない（`crate::ops` は本関数を
-/// 呼ばない）。
-///
-/// **`false` へ戻す条件**: `BASELINES` の ceiling を緩める「上方更新」
-/// など、`docs/backend-metal-splitk-parity-judgment-decision.md` §7 の
-/// 承認範囲を超える変更が必要になった場合は、再度ユーザー承認を得るまで
-/// 本定数を `false` へ差し戻す。
+/// `false` へ戻す条件: `BASELINES` の ceiling を緩める上方更新など、§7 の承認範囲を超える変更が必要になった場合は、
+/// 再度ユーザー承認を得るまで `false` へ差し戻す。
 pub(crate) const SPLIT_K_NUMERIC_CONTRACT_APPROVED: bool = true;
 
 // `MetalGemm::dispatch_auto` の split-K 本番結線（イシュー #1516）。
@@ -432,37 +380,20 @@ pub struct MetalGemm {
     /// make_pipeline_with_constants` が構成キーごとにパイプラインを特殊化
     /// する際に再利用する。TASK-1.8f・#188）。
     library: objc2::rc::Retained<MtlLibrary>,
-    /// 構成キー（[`TileConfig`]）→ パイプラインの遅延キャッシュ
-    /// （[`Self::pipeline_for_tile`]）。候補構成は有限個のため、初回
-    /// ディスパッチ時に構築したパイプラインを以降のディスパッチで使い回す
-    /// （`MTLFunctionConstantValues` を介したコンパイルは比較的重い処理。
-    /// イシュー #188 計画「パイプライン管理」節）。`&self` の非可変参照から
-    /// 書き込むため内部可変性を持たせる。イシュー #930（プロセス内
-    /// コンテキストキャッシュ化）で `MetalGemm` を `Arc` 経由の複数スレッド
-    /// 共有ハンドル（`crate::context_cache::cached_gemm`）にしたため、
-    /// `!Sync` な `RefCell` から `Mutex` へ変更した（`RefCell` のままだと
-    /// `MetalGemm: !Sync` となり `Arc<MetalGemm>` を跨スレッド共有できず
-    /// `context_cache` の `Send + Sync` コンパイル時アサーションが破綻する）。
-    /// イシュー #1138: キーへ [`TransposePattern`] を加えた
-    /// `(TileConfig, TransposePattern)`。`gemm_simdgroup_tiled` が
-    /// `TRANS_A`/`TRANS_B` function constant で NT/TN/TT へも特殊化される
-    /// ようになったため、同一 `TileConfig` でもパターンが異なれば別
-    /// パイプライン（MSL コンパイル結果）になる。NN（`TransposePattern::Nn`）
-    /// のみを渡す既存呼び出し元（`dispatch_variant`・`dispatch_tiled_prepared`）
-    /// の挙動・キャッシュヒット率は変わらない。
+    /// 構成キー（[`TileConfig`]）→ パイプラインの遅延キャッシュ（[`Self::pipeline_for_tile`]）。候補構成は有限個のため、
+    /// 初回ディスパッチ時に構築したパイプラインを使い回す（`MTLFunctionConstantValues` を介したコンパイルは比較的重い）。
+    /// `&self` から書き込むため内部可変性を持たせる。`MetalGemm` は `Arc` 経由で複数スレッドが共有するハンドル
+    /// （`crate::context_cache::cached_gemm`）で、`!Sync` な `RefCell` では `Arc<MetalGemm>` を跨スレッド共有できず
+    /// `context_cache` の `Send + Sync` コンパイル時アサーションが破綻するため `Mutex` を使う。
+    /// キーに [`TransposePattern`] を含むのは、`gemm_simdgroup_tiled` が `TRANS_A`/`TRANS_B` function constant で NT/TN/TT へも
+    /// 特殊化され、同一 `TileConfig` でもパターンが違えば別パイプラインになるため。
     tiled_cache: Mutex<
         HashMap<(TileConfig, TransposePattern, tile::TileClass), objc2::rc::Retained<MtlPipeline>>,
     >,
-    /// `gemm_simdgroup_tiled_f16`（イシュー #796）の構成キー
-    /// （[`TileConfig`]）→ パイプラインの遅延キャッシュ（[`Self::pipeline_for_tile_f16`]）。
-    /// f32 版 [`Self::tiled_cache`] と同じ設計判断（候補構成は有限個のため
-    /// 初回ディスパッチ時に構築したパイプラインを使い回す）だが、
-    /// `gemm_simdgroup_tiled`（f32）と `gemm_simdgroup_tiled_f16`
-    /// は関数名が異なる別パイプラインのため、同一 `TileConfig` キーで
-    /// あってもキャッシュを混在させない（f32 版キャッシュとの取り違えは
-    /// 誤った関数へのディスパッチに直結するため独立フィールドとして持つ）。
-    /// `tiled_cache` と同じ理由（イシュー #930）で `RefCell` から `Mutex`
-    /// へ変更した。
+    /// `gemm_simdgroup_tiled_f16` の構成キー（[`TileConfig`]）→ パイプラインの遅延キャッシュ（[`Self::pipeline_for_tile_f16`]）。
+    /// f32 版 [`Self::tiled_cache`] と同じ設計（候補構成は有限個のため初回に構築して使い回す）だが、関数名が異なる別パイプラインなので、
+    /// 同一 `TileConfig` キーでもキャッシュを混在させない（取り違えは誤った関数へのディスパッチに直結するため独立フィールドにする）。
+    /// `tiled_cache` と同じ理由で `Mutex` を使う。
     tiled_f16_cache: Mutex<HashMap<TileConfig, objc2::rc::Retained<MtlPipeline>>>,
     /// `gemm_simdgroup_tiled_hfrag`（half フラグメント／f32 累算候補。
     /// イシュー #1369）の構成キー（`(TileConfig, TransposePattern)`。
@@ -651,32 +582,16 @@ pub struct MetalGemm {
     steel_large_n_cache: Mutex<
         HashMap<(TileConfig, TransposePattern, tile::TileClass), objc2::rc::Retained<MtlPipeline>>,
     >,
-    /// タイルクラス分割（イシュー #1327・E6 試作）をこのインスタンスの
-    /// `SimdgroupTiled` **f32 経路**（[`Self::pipeline_for_tile`]・
-    /// [`Self::encode_tiled_by_class`]）で有効化するかどうか。
-    /// `swizzle_enabled`/`fine_barrier_enabled`/`unroll_acc_enabled`/
-    /// `source_specialized`/`frag_load`/`coop_load` と同じ設計判断
-    /// （instance フィールド化により base（`TileClassMode::Legacy`。既定）/
-    /// head（`TileClassMode::Split`）の 2 `MetalGemm` を同一プロセス内に
-    /// 構築して bit 一致を自己検証できるようにする）。`MetalGemm::new` は
-    /// 本番既定 `tile::TILE_CLASS_MODE`（`Legacy`）を渡すため既定挙動は
-    /// 不変。[`Self::pipeline_for_tile_f16`] には常に `TileClass::Legacy`
-    /// のみを渡す no-op 契約（呼び出し側コメント参照）。本 sub-issue
-    /// （#1327）は機構の実装と bit 一致の自己検証のみを行い、性能実測・
-    /// `tile::select` への組み込み判断は行わない（兄弟イシュー #1328 の
-    /// スコープ）。
+    /// タイルクラス分割をこのインスタンスの `SimdgroupTiled` f32 経路（[`Self::pipeline_for_tile`]・[`Self::encode_tiled_by_class`]）で
+    /// 有効化するか。`swizzle_enabled`/`fine_barrier_enabled`/`unroll_acc_enabled`/`source_specialized`/`frag_load`/`coop_load` と同じ設計で、
+    /// base（`TileClassMode::Legacy`。既定）と head（`Split`）の 2 `MetalGemm` を同一プロセス内に構築して bit 一致を自己検証できる。
+    /// `MetalGemm::new` は `tile::TILE_CLASS_MODE`（`Legacy`）を渡すため既定挙動は不変。[`Self::pipeline_for_tile_f16`] には
+    /// 常に `TileClass::Legacy` だけを渡す no-op 契約。性能実測・`tile::select` への組み込み判断は行わない（#1328）。
     tile_class_mode: tile::TileClassMode,
-    /// split-K 2 パス GEMM（イシュー #1474。#1516 で `dispatch_auto` へ
-    /// 定数ゲート付きで結線済み・既定 ON〈2026-09-11・#1515 §10.4 の
-    /// ADOPT 確定を受けて切替〉）のパス 1
-    /// （`gemm_simdgroup_tiled`。`SPLIT_K_ENABLED=true`）専用パイプライン
-    /// キャッシュ。`tiled_cache`（classic 経路）とは独立に持つ設計判断
-    /// （`tiled_spec_cache`／`tiled_hfrag_cache` と同じ理由: 関数の
-    /// function constant 構成が異なるため取り違えを構造的に防ぐ）。
-    /// キーは `tiled_cache` と同じ `(TileConfig, TransposePattern,
-    /// tile::TileClass)` だが、split-K は `TileClass::Legacy` 固定で
-    /// dispatch する契約（`Self::pipeline_for_tile_split_k` 参照。
-    /// `TileClassMode::Split` との併用は本イシューのスコープ外）。
+    /// split-K 2 パス GEMM のパス 1（`gemm_simdgroup_tiled`。`SPLIT_K_ENABLED=true`）専用パイプラインキャッシュ。
+    /// function constant 構成が異なるため、`tiled_cache`（classic 経路）とは独立に持って取り違えを構造的に防ぐ
+    /// （`tiled_spec_cache`／`tiled_hfrag_cache` と同じ理由）。キーは `tiled_cache` と同じ `(TileConfig, TransposePattern, tile::TileClass)` だが、
+    /// split-K は `TileClass::Legacy` 固定で dispatch する契約（`Self::pipeline_for_tile_split_k` 参照）。`TileClassMode::Split` との併用は未対応。
     tiled_splitk_cache: Mutex<
         HashMap<(TileConfig, TransposePattern, tile::TileClass), objc2::rc::Retained<MtlPipeline>>,
     >,
@@ -685,35 +600,17 @@ pub struct MetalGemm {
     /// カーネルと異なり `MetalGemm::new_with_gates` 構築時に eager に
     /// 1 回だけ構築する（`pipeline_tiled_bias_act` と同じ設計判断）。
     pipeline_splitk_reduce: objc2::rc::Retained<MtlPipeline>,
-    /// bias 勾配（`Op::LinearResident` の VJP における `g` の行方向和）を
-    /// GPU 側で計算する `gemm_bias_grad_reduce_f32`（イシュー #1566）の
-    /// パイプライン。function constant を持たない単一カーネルのため
-    /// `pipeline_tiled_bias_act`／`pipeline_splitk_reduce` と同じく
-    /// `MetalGemm::new_with_gates` 構築時に eager に 1 回だけ構築する。
-    /// `ops::MetalBackendOps::gemm_fp32_strict_into_with_bias_reduce_
-    /// tracked` の NT/TN encode-only 経路（`Self::
-    /// encode_weight_and_bias_grad_with_offsets`）からのみ参照する。
+    /// bias 勾配（`Op::LinearResident` の VJP における `g` の行方向和）を GPU 側で計算する `gemm_bias_grad_reduce_f32` のパイプライン。
+    /// function constant を持たない単一カーネルのため、`pipeline_tiled_bias_act`／`pipeline_splitk_reduce` と同じく
+    /// `MetalGemm::new_with_gates` 構築時に eager に 1 回だけ構築する。`ops::MetalBackendOps::gemm_fp32_strict_into_with_bias_reduce_tracked` の
+    /// NT/TN encode-only 経路（`Self::encode_weight_and_bias_grad_with_offsets`）からのみ参照する。
     pipeline_bias_grad_reduce: objc2::rc::Retained<MtlPipeline>,
-    /// [`Self::dispatch_auto`] が `tile::should_split_k` 判定に基づき
-    /// split-K 2 パス経路へ分岐するかどうか（イシュー #1516）。
-    /// `swizzle_enabled`/`fine_barrier_enabled`/`unroll_acc_enabled` 等と
-    /// 同じ設計判断（instance フィールド化により明示 `false`（opt-out）/
-    /// head（`true`。既定）の 2 `MetalGemm` を同一プロセス内に構築して
-    /// bit 一致・性能を A/B できるようにする）。`MetalGemm::new` は
-    /// `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED`（**`true`**。
-    /// #1547 でコンパイル時定数ゲート `tile::
-    /// SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED` を撤去し、`split_k_runtime`
-    /// の単一定数（Linux 実行可能な契約テストでドリフト検出）へ
-    /// 一本化。2026-09-11・イシュー #1516・#1515 §10.4 の ADOPT 確定を
-    /// 受けた本番既定は不変）を渡す。実際の分岐先
-    /// （split-K か classic か）
-    /// は `tile::select_route_for_device` が `(m, n, k)` から純粋に決める。
-    /// **本フィールドが `true` でも、実行時トグル（`crate::
-    /// split_k_runtime::split_k_enabled()`。イシュー #1545）が `false`
-    /// の間は classic 経路へ固定される**（`dispatch_auto_with_route_impl`
-    /// 参照。本フィールドはコンパイル時・構築時に固定される値であり、
-    /// 実行中のプロセスから一時的に無効化する手段は実行時トグル側が
-    /// 担う）。
+    /// [`Self::dispatch_auto`] が `tile::should_split_k` 判定に基づき split-K 2 パス経路へ分岐するか。
+    /// `swizzle_enabled`/`fine_barrier_enabled`/`unroll_acc_enabled` 等と同じ設計で、明示 `false`（opt-out）と head（`true`。既定）の
+    /// 2 `MetalGemm` を同一プロセス内に構築して bit 一致・性能を A/B できる。`MetalGemm::new` は
+    /// `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED`（`true`）を渡す。実際の分岐先は `tile::select_route_for_device` が `(m, n, k)` から純粋に決める。
+    /// 本フィールドが `true` でも、実行時トグル（`crate::split_k_runtime::split_k_enabled()`）が `false` の間は classic 経路に固定される
+    /// （`dispatch_auto_with_route_impl` 参照）。本フィールドは構築時に固定される値で、実行中に一時的に無効化する手段は実行時トグル側が担う。
     split_k_auto_enabled: bool,
 }
 
@@ -886,29 +783,15 @@ impl MetalGemm {
         )
     }
 
-    /// [`Self::new`] と同じ構築を行うが、`gemm_simdgroup_tiled` の
-    /// フラグメントロード方式候補（イシュー #1293）を明示的な `frag_load`
-    /// 引数で指定する。実機 `#[ignore]` bit 一致自己検証テスト・#1295 の
-    /// A/B 計測専用の入口: 同一プロセス内で base（`tile::FRAG_LOAD_CONFIG`。
-    /// 既定）/head（任意の [`tile::FragLoadConfig`]）の 2 インスタンスを
-    /// 構築して比較する（[`Self::new_with_unroll_acc`]・
-    /// [`Self::new_with_source_specialization`] と同型の設計）。他 4 フラグ
-    /// （threadgroup ID スウィズル・simdgroup 細粒度同期・条件付き loop
-    /// unroll・ソーステキスト特殊化）は本番既定のまま据え置く。本番経路
-    /// （[`Self::new`]）は常に `tile::FRAG_LOAD_CONFIG`（`device_hoisted=false`・
-    /// `ksteps=One`）を渡すため、本関数の追加自体は既定挙動を変えない。
-    /// 性能実測・`tile::select` への組み込み判断は行わない（兄弟イシュー
-    /// #1295 のスコープ）。
+    /// [`Self::new`] と同じ構築で、`gemm_simdgroup_tiled` のフラグメントロード方式候補を `frag_load` 引数で明示指定する。
+    /// 実機 `#[ignore]` bit 一致自己検証テストと A/B 計測（#1295）専用: 同一プロセス内で base（`tile::FRAG_LOAD_CONFIG`。既定）と
+    /// head（任意の [`tile::FragLoadConfig`]）の 2 インスタンスを比較する（[`Self::new_with_unroll_acc`]・
+    /// [`Self::new_with_source_specialization`] と同型）。他 4 フラグ（threadgroup ID スウィズル・simdgroup 細粒度同期・
+    /// 条件付き loop unroll・ソーステキスト特殊化）は本番既定のまま。本番経路（[`Self::new`]）は常に `tile::FRAG_LOAD_CONFIG` を渡す。
+    /// 性能実測・`tile::select` への組み込み判断は行わない。
     ///
-    /// `pub`（`tile::FragLoadConfig`/`FragLoadKSteps` を `pub` にしている
-    /// 理由も同じ）にする理由: `pub(crate)` のまま `#[cfg(test)]` を
-    /// 付けない場合、他クレートからの通常の依存ビルド（`cfg(test)` が
-    /// 付かない）で「crate 内に呼び出し元が無い」dead_code 検査に抵触する
-    /// （`tile::FragLoadKSteps` doc comment 参照）。`new_with_swizzle`・
-    /// `new_with_fine_barrier`・`new_with_unroll_acc`・
-    /// `new_with_source_specialization` と同型の設計（実機 `#[ignore]`
-    /// bit 一致自己検証テスト・兄弟イシュー #1295 の A/B 計測 example の
-    /// 両方から呼べる公開入口）。
+    /// `pub` にする理由: `pub(crate)` のまま `#[cfg(test)]` を付けないと、他クレートからの通常の依存ビルドで
+    /// 「crate 内に呼び出し元が無い」dead_code 検査に抵触する（`tile::FragLoadKSteps` doc 参照）。
     pub fn new_with_frag_load(
         ctx: &MetalContext,
         frag_load: tile::FragLoadConfig,
@@ -1322,31 +1205,16 @@ impl MetalGemm {
         )
     }
 
-    /// [`Self::new`] と同じ構築を行うが、`tile::should_split_k` 判定に
-    /// 基づく split-K 2 パス経路への本番結線ゲート（イシュー #1516）を
-    /// 明示的な `split_k_auto_enabled` 引数で指定する。実機 `#[ignore]`
-    /// bit 一致自己検証テスト（`tests/gemm_splitk_auto_wiring.rs`）・
-    /// イシュー #1517 の framework-compare A/B 専用の入口: 同一プロセス内
-    /// で base（既定 `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED`。
-    /// `true`。2026-09-11・#1515 §10.4 の ADOPT 確定を受けた本番既定。
-    /// #1547 でコンパイル時定数ゲートを撤去し `split_k_runtime` の単一
-    /// 定数へ一本化）/ 明示 `false`（opt-out）の 2 インスタンスを
-    /// 構築して比較する（[`Self::new_with_tile_class`] と同型の設計）。
-    /// 他 7 フラグ（threadgroup ID スウィズル・simdgroup 細粒度同期・
-    /// 条件付き loop unroll・ソーステキスト特殊化・フラグメントロード
-    /// 方式候補・協調ロードレイアウト候補・タイルクラス分割）は本番既定
-    /// のまま据え置く。本番経路（[`Self::new`]）は常に `true` を渡すため、
-    /// 本関数の追加自体は既定挙動を変えない。
+    /// [`Self::new`] と同じ構築で、split-K 2 パス経路への本番結線ゲートを `split_k_auto_enabled` 引数で明示指定する。
+    /// 実機 `#[ignore]` bit 一致自己検証テスト（`tests/gemm_splitk_auto_wiring.rs`）と framework-compare A/B 専用:
+    /// 同一プロセス内で base（既定 `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED` = `true`）と明示 `false`（opt-out）の
+    /// 2 インスタンスを比較する（[`Self::new_with_tile_class`] と同型）。他 7 フラグ（threadgroup ID スウィズル・simdgroup 細粒度同期・
+    /// 条件付き loop unroll・ソーステキスト特殊化・フラグメントロード方式・協調ロードレイアウト・タイルクラス分割）は本番既定のまま。
+    /// 本番経路（[`Self::new`]）は常に `true` を渡す。
     ///
-    /// `pub` にする理由は [`Self::new_with_tile_class`] doc comment と同じ
-    /// （`pub(crate)` のまま `#[cfg(test)]` を付けない場合の dead_code
-    /// 検査抵触も同型）。
-    ///
-    /// 本引数は `crate::split_k_runtime`（イシュー #1545・プロセスワイド
-    /// な実行時トグル）とは独立の軸である: 本引数はインスタンス構築時に
-    /// 固定されるのに対し、`split_k_runtime` は構築後も実行時に切り替え
-    /// 可能な 3 段目のゲート（`docs/backend-metal-splitk-decision.md`
-    /// §5「実行時トグル」参照）。
+    /// `pub` にする理由は [`Self::new_with_tile_class`] と同じ（`pub(crate)` のまま `#[cfg(test)]` を付けない場合の dead_code 検査抵触）。
+    /// 本引数はインスタンス構築時に固定される。構築後も実行時に切り替えられる `crate::split_k_runtime`（プロセスワイドな 3 段目のゲート。
+    /// `docs/backend-metal-splitk-decision.md` §5）とは独立の軸。
     pub fn new_with_split_k_auto(
         ctx: &MetalContext,
         split_k_auto_enabled: bool,
@@ -1367,33 +1235,15 @@ impl MetalGemm {
         )
     }
 
-    /// [`Self::new`] と同じ構築を行うが、`gemm_simdgroup_tiled` の
-    /// `thread_elements()` 方式 BlockMMA 候補カーネル（`gemm_simdgroup_
-    /// tiled_te`。イシュー #1693・親 #1586）を明示的な `mma_frag_load`
-    /// 引数で指定する。実機 `#[ignore]` parity／bit 一致自己検証テスト・
-    /// 兄弟イシュー #1694 の A/B 計測専用の入口: 同一プロセス内で base
-    /// （`tile::MMA_FRAG_LOAD`＝`SimdgroupLoad`。既定）/head
-    /// （`MmaFragLoad::ThreadElements`）の 2 インスタンスを構築して比較
-    /// する（[`Self::new_with_tile_class`] と同型の設計）。他 8 フラグ
-    /// （threadgroup ID スウィズル・simdgroup 細粒度同期・条件付き loop
-    /// unroll・ソーステキスト特殊化・フラグメントロード方式候補・協調
-    /// ロードレイアウト候補・タイルクラス分割・split-K 自動結線）は本番
-    /// 既定のまま据え置く。本番経路（[`Self::new`]）は常に
-    /// `tile::MMA_FRAG_LOAD`（`SimdgroupLoad`）を渡すため、本関数の追加
-    /// 自体は既定挙動を変えない。`ThreadElements` では [`Self::
-    /// pipeline_for_tile`] 自身がカーネル関数名を `"gemm_simdgroup_tiled_te"`
-    /// へ切り替えるため、head インスタンスでは `dispatch_auto`／
-    /// `dispatch_tiled_prepared`／`dispatch_strided_tiled_prepared`／
-    /// `dispatch_variant` 等の既存入口がそのまま候補カーネルへ到達する
-    /// （`mma_frag_load` フィールドのドキュメンテーションコメント参照）。
-    /// 性能実測・`tile::select`／`dispatch_auto` への組み込み判断は行わない
-    /// （兄弟イシュー #1694 のスコープ。`docs/perf/
-    /// metal-gemm-thread-elements-candidate.md`）。
+    /// [`Self::new`] と同じ構築で、`thread_elements()` 方式 BlockMMA 候補カーネル（`gemm_simdgroup_tiled_te`）を `mma_frag_load` 引数で明示指定する。
+    /// 実機 `#[ignore]` parity／bit 一致自己検証テストと A/B 計測（#1694）専用: 同一プロセス内で base（`tile::MMA_FRAG_LOAD` = `SimdgroupLoad`。既定）と
+    /// head（`MmaFragLoad::ThreadElements`）の 2 インスタンスを比較する（[`Self::new_with_tile_class`] と同型）。他 8 フラグは本番既定のまま。
+    /// `ThreadElements` では `Self::pipeline_for_tile` がカーネル関数名を `"gemm_simdgroup_tiled_te"` へ切り替えるため、head インスタンスの
+    /// 既存入口（`dispatch_auto`・`dispatch_tiled_prepared`・`dispatch_strided_tiled_prepared`・`dispatch_variant`）がそのまま候補カーネルへ届く
+    /// （`mma_frag_load` フィールド doc 参照）。性能実測・`tile::select`／`dispatch_auto` への組み込み判断は行わない
+    /// （`docs/perf/metal-gemm-thread-elements-candidate.md`）。
     ///
-    /// `pub` にする理由は [`Self::new_with_tile_class`] doc comment と同じ
-    /// （`tile::MmaFragLoad` を `pub` にしている以上、本関数も少なくとも
-    /// 同じ可視性が必要。`pub(crate)` のまま `#[cfg(test)]` を付けない
-    /// 場合の dead_code 検査抵触も同型）。
+    /// `pub` にする理由は [`Self::new_with_tile_class`] と同じ。
     pub fn new_with_mma_frag_load(
         ctx: &MetalContext,
         mma_frag_load: tile::MmaFragLoad,
@@ -1716,15 +1566,10 @@ impl MetalGemm {
             // `setThreadgroupMemoryLength` 呼び出しも同じ式を使う契約
             // — 下記 `tgp_pad_elems` 変数参照）。
             let tgp_pad_elems = self.coop_load.pad_elems(candidate);
-            // イシュー #1327 codex-review／Bugbot 指摘（PR #1388）: `TILE_CLASS
-            // == 2`（Edge）は `cfg.staged`（`USE_TGP_STAGING`）の値に関わらず
-            // 常に staged ロード経路を強制する（`shaders/gemm.metal` の
-            // `staging_active` 定義）。事前検証もこの実効値
-            // （`TileConfig::shared_mem_bytes_for_class`）で行い、
-            // `cfg.staged == false` の構成が Edge クラスとして実際に
-            // アクセスする共有メモリ量を過小評価しないようにする
-            // （`encode_dispatch_tiled` の実確保量計算と同じ式を使う
-            // fail-closed 契約）。
+            // `TILE_CLASS == 2`（Edge）は `cfg.staged`（`USE_TGP_STAGING`）に関わらず常に staged ロード経路を強制する
+            // （`shaders/gemm.metal` の `staging_active` 定義）。事前検証もこの実効値（`TileConfig::shared_mem_bytes_for_class`）で行い、
+            // `cfg.staged == false` の構成が Edge として実際にアクセスする共有メモリ量を過小評価しない
+            // （`encode_dispatch_tiled` の実確保量計算と同じ式を使う fail-closed 契約）。
             if candidate.shared_mem_bytes_for_class(pattern, tgp_pad_elems, tile_class)
                 > max_shared_mem_bytes
             {
@@ -1812,16 +1657,10 @@ impl MetalGemm {
         }
 
         Err(last_err.unwrap_or_else(|| {
-            // イシュー #1693 codex-review 指摘: `mma_frag_load ==
-            // ThreadElements` で fallback chain が非適格候補（非 staged・
-            // 非 Legacy）のみを残して尽きた場合（例:
-            // `TileConfig::SINGLE_SIMDGROUP_8X8` 単独要求）、上記ガードで
-            // 一度もパイプライン構築を試みないため `last_err` は `None` の
-            // まま本分岐に落ちる。汎用メッセージのみでは te 固有の拒否理由
-            // が失われテスト（`gemm_te_parity.rs::
-            // te_rejects_non_staged_candidate`）の期待文言 `"(te)"` と
-            // 食い違うため、`mma_frag_load` に応じてメッセージへ te の言及
-            // を付加する。
+            // `mma_frag_load == ThreadElements` で fallback chain が非適格候補（非 staged・非 Legacy）だけを残して尽きた場合
+            // （例: `TileConfig::SINGLE_SIMDGROUP_8X8` 単独要求）、ガードで一度もパイプライン構築を試みず `last_err` は `None` のままここへ来る。
+            // 汎用メッセージだけだと te 固有の拒否理由が失われ、`gemm_te_parity.rs::te_rejects_non_staged_candidate` の期待文言 `"(te)"` と
+            // 食い違うため、`mma_frag_load` に応じて te の言及を付加する。
             let message = if self.mma_frag_load == tile::MmaFragLoad::ThreadElements {
                 "no tile configuration in fallback chain was accepted (te)".to_string()
             } else {
@@ -1924,41 +1763,21 @@ impl MetalGemm {
         }))
     }
 
-    /// [`Self::encode_tiled_by_class`]・[`Self::diag_encode_tiled_nn`]
-    /// （イシュー #1328）が共有する、タイルクラス分割の「どのパイプライン・
-    /// 領域・構成で何回 dispatch するか」を決める計画フェーズ（副作用なし。
-    /// GPU への実際の記録は行わない）。本番 3 入口（`dispatch_tiled_
-    /// prepared`・`dispatch_strided_tiled_prepared`・`dispatch_variant`）は
-    /// `self.tile_class_mode == TileClassMode::Legacy`（既定）のため常に
-    /// 1 要素の `dispatches` を返す。
+    /// [`Self::encode_tiled_by_class`]・[`Self::diag_encode_tiled_nn`] が共有する、タイルクラス分割の計画フェーズ
+    /// （どのパイプライン・領域・構成で何回 dispatch するかを決める。副作用なし・GPU への記録なし）。
+    /// 本番 3 入口（`dispatch_tiled_prepared`・`dispatch_strided_tiled_prepared`・`dispatch_variant`）は
+    /// `self.tile_class_mode == TileClassMode::Legacy`（既定）のため常に 1 要素の `dispatches` を返す。
     ///
-    /// `self.tile_class_mode` で分岐する:
+    /// 1. [`tile::TileClassMode::Legacy`]（本番既定）: `Self::pipeline_for_tile` を [`tile::TileClass::Legacy`] で 1 回呼び、恒等領域（grid 全体）を 1 件返す。
+    /// 2. [`tile::TileClassMode::Split`]: Edge クラスでパイプラインを解決して `resolved_cfg` を確定し、それを起点に Interior クラスを要求する
+    ///    （`tile::fallback_chain` は渡した構成を先頭に持つため、同じデバイス制約下なら同一候補で解決される契約）。
+    ///    両者の解決構成が一致しなければ fail-closed に Legacy 単一 dispatch へフォールバックする（`TILE_CLASS_SPLIT_FALLBACK_COUNT` で可観測。エラーにはしない）。
+    ///    一致すれば `tile::tile_class_plan` の領域（互いに素・grid 全体を被覆）ごとに Interior（あれば）→ Edge（右ストリップ・下ストリップ）の順で積む。
+    ///    領域は互いに素なので dispatch 順序は出力に影響しない。
     ///
-    /// 1. [`tile::TileClassMode::Legacy`]（本番既定）: [`Self::
-    ///    pipeline_for_tile`] を [`tile::TileClass::Legacy`] で 1 回呼び、
-    ///    恒等領域（grid 全体）を 1 件返す（既存挙動と完全に同一）。
-    /// 2. [`tile::TileClassMode::Split`]: まず Edge クラスでパイプラインを
-    ///    解決し（`resolved_cfg` を確定）、続けてその `resolved_cfg` を
-    ///    起点に Interior クラスを要求する（`tile::fallback_chain` は
-    ///    渡した構成自身を先頭に持つため、両者が同じデバイス制約下にある
-    ///    限り同一候補で解決される契約）。**両者の解決構成が一致しない
-    ///    場合は fail-closed に [`tile::TileClassMode::Legacy`] 単一
-    ///    dispatch へフォールバックする**（`TILE_CLASS_SPLIT_FALLBACK_COUNT`
-    ///    で可観測。エラーにはしない）。一致した場合は
-    ///    `tile::tile_class_plan` が求めた領域（互いに素・grid 全体を
-    ///    過不足なく被覆する。`tile.rs` の網羅テスト参照）ごとに、
-    ///    Interior（存在すれば）→ Edge（右ストリップ・下ストリップの順）
-    ///    の dispatch 仕様を積む。領域は互いに素なので dispatch順序は
-    ///    出力に影響しない。
-    ///
-    /// `TILE_CLASS_INTERIOR_DISPATCH_COUNT`／`TILE_CLASS_EDGE_DISPATCH_
-    /// COUNT`／`TILE_CLASS_SPLIT_FALLBACK_COUNT` の加算は本関数（plan
-    /// フェーズ）で行う。旧実装は encode クロージャ内（実際の dispatch
-    /// 直前）で加算していたが、`plan_tiled_by_class` は常に直後に
-    /// [`Self::encode_tiled_plan`] へ渡されて即座に消費される（呼び出し元
-    /// が計画だけ作って握り潰すことはない）ため、可観測な回数は不変。
-    /// ただし steel の組み直し（#4265）で steel 側の plan を捨てて表経路で作り直す場合は、
-    /// 捨てた plan が Split のフォールバック計数を進めうる（steel 失敗時のみ。成功時は不変）。
+    /// `TILE_CLASS_INTERIOR_DISPATCH_COUNT`／`TILE_CLASS_EDGE_DISPATCH_COUNT`／`TILE_CLASS_SPLIT_FALLBACK_COUNT` は本関数で加算する。
+    /// 直後に [`Self::encode_tiled_plan`] が消費するため、可観測な回数は encode 時に加算する場合と同じ。steel の組み直し（#4265）で
+    /// steel 側の plan を捨てて表経路で作り直す場合は、捨てた plan が Split のフォールバック計数を進めうる（steel 失敗時のみ）。
     #[cfg(test)]
     fn plan_tiled_by_class(
         &self,
@@ -2214,27 +2033,15 @@ impl MetalGemm {
         Ok(resolved_cfg)
     }
 
-    /// [`TileConfig`] 候補に対する `gemm_simdgroup_tiled_f16`
-    /// （イシュー #796）パイプラインをキャッシュから取得、無ければ構築して
-    /// キャッシュする。[`Self::pipeline_for_tile`]（f32 版）と同じ
-    /// フォールバック戦略（`crate::tile::fallback_chain`。デバイス上限超過
-    /// 等で次候補・最終的には常に妥当な [`TileConfig::SINGLE_SIMDGROUP_8X8`]
-    /// へ fail-closed でフォールバック）を踏襲するが、以下 2 点が異なる:
+    /// [`TileConfig`] 候補に対する `gemm_simdgroup_tiled_f16` パイプラインをキャッシュから取得し、無ければ構築してキャッシュする。
+    /// [`Self::pipeline_for_tile`]（f32 版）と同じフォールバック戦略（`crate::tile::fallback_chain`。最終的に常に妥当な
+    /// [`TileConfig::SINGLE_SIMDGROUP_8X8`] へ fail-closed）を踏襲し、次の 2 点が異なる:
     ///
-    /// 1. `self.tiled_f16_cache`（f32 版とは独立したキャッシュ。構造体
-    ///    フィールドのドキュメンテーションコメント参照）を使う。
-    /// 2. デバイス上限の事前検証を `candidate.validate(1024,
-    ///    max_shared_mem_bytes)`（f32 単位の `shared_mem_bytes` を見る）に
-    ///    加えて `candidate.shared_mem_bytes_f16() <= max_shared_mem_bytes`
-    ///    でも行う。f16 版はエピローグ staging 領域（f32。`bm*bn*4`
-    ///    バイト。イシュー #797 でタイル粒度へ拡大）を常に追加確保するため、
-    ///    `staged=false`（f32 版
-    ///    `shared_mem_bytes()` は 0 を返し `validate` を素通りする）構成
-    ///    でも f16 版は非 0 バイトを要求する（`TileConfig::
-    ///    shared_mem_bytes_f16` ドキュメントコメント参照）。この追加検査を
-    ///    怠ると、f32 版 `validate` だけを通過した構成が実際には f16 版の
-    ///    デバイス上限を超過したまま `setThreadgroupMemoryLength_atIndex`
-    ///    （`encode_dispatch_tiled_f16`）へ渡ってしまう。
+    /// 1. `self.tiled_f16_cache`（f32 版とは独立のキャッシュ）を使う。
+    /// 2. 上限検証に `candidate.validate(1024, max_shared_mem_bytes)` に加え `candidate.shared_mem_bytes_f16() <= max_shared_mem_bytes` も使う。
+    ///    f16 版はエピローグ staging 領域（f32。`bm*bn*4` バイト）を常に確保するため、`staged=false`（f32 版は 0 を返し `validate` を素通り）でも
+    ///    非 0 を要求する。怠ると、f32 版 `validate` だけ通った構成が f16 版の上限を超えたまま `setThreadgroupMemoryLength_atIndex`
+    ///    （`encode_dispatch_tiled_f16`）へ渡る。
     fn pipeline_for_tile_f16(
         &self,
         ctx: &MetalContext,
@@ -2431,40 +2238,15 @@ impl MetalGemm {
         }))
     }
 
-    /// [`Self::pipeline_for_tile`] が実際に採用した [`TileConfig`]（フォール
-    /// バック後の構成）を検証する（イシュー #532・PR #651 codex-review 指摘
-    /// 対応。P2/P3）。
+    /// [`Self::pipeline_for_tile`] が実際に採用した [`TileConfig`]（フォールバック後の構成）を検証する。
     ///
-    /// `dispatch_variant`（`SimdgroupTiled`）は `pipeline_for_tile` が
-    /// `crate::tile::fallback_chain` で構成失敗時に
-    /// `TileConfig::SINGLE_SIMDGROUP_8X8` へサイレントにフォールバックして
-    /// も戻り値の `Vec<f32>` だけを見ると成功にしか見えず、指定した構成が
-    /// 実際にコンパイル・パイプライン構築（実デバイスの
-    /// `maxThreadgroupMemoryLength`・パイプライン構築後実測の
-    /// `maxTotalThreadsPerThreadgroup` を含む）まで通ったかを外側から検証
-    /// できない問題があった。`crate::tile` モジュール末尾の実機依存テスト、
-    /// および `tests/gemm_dynamic_tile_parity.rs`（別コンパイル単位の統合
-    /// テスト）が本メソッドで `resolve_tile_config(cfg) == cfg` を確認した
-    /// うえで初めて実際のディスパッチへ進む契約にする。
+    /// `dispatch_variant`（`SimdgroupTiled`）は構成失敗時に `TileConfig::SINGLE_SIMDGROUP_8X8` へ黙ってフォールバックしても、
+    /// 戻り値の `Vec<f32>` では成功にしか見えない。`crate::tile` の実機依存テスト（`#[cfg(test)] mod tests`）が本メソッドで
+    /// `resolve_tile_config(cfg) == cfg` を確認してから実ディスパッチへ進む契約にする。統合テスト
+    /// （`tests/gemm_dynamic_tile_parity.rs`）は本メソッドを呼ばず `dispatch_variant` の数値一致に限る。
     ///
-    /// `pub(crate)`（PR #651 codex-review 再指摘・P1）: 当初は統合テスト
-    /// （`tests/` 配下・クレート境界の外）から参照するため `#[doc(hidden)]
-    /// pub` としていたが、`doc(hidden)` はドキュメント表示を抑えるだけで
-    /// 可視性・semver 契約は変更されず、パイプライン構築・フォールバック
-    /// というバックエンド内部実装が外部から呼び出し可能な公開 API に
-    /// なってしまう問題があった。実セット（`crate::tile::CANDIDATES`）を
-    /// 検証するテストはクレート内テスト（本ファイル末尾ではなく
-    /// `crate::tile` の `#[cfg(test)] mod tests`。同モジュールは
-    /// クレート境界の内側のため `pub(crate)` で届く）へ集約し、統合テスト
-    /// （`tests/gemm_dynamic_tile_parity.rs`）側は本メソッドを呼ばず
-    /// `dispatch_variant` の数値一致確認に限定した（フォールバック検知は
-    /// クレート内テストが担う）。
-    ///
-    /// 呼び出し元は `crate::tile` の `#[cfg(test)] mod tests`（実機依存・
-    /// `#[ignore]`）のみで、本番ディスパッチ経路（[`Self::dispatch_auto`]・
-    /// [`Self::dispatch_variant`]）からは呼ばれない。よってテストを含まない
-    /// 通常の `lib` ターゲットビルドでは到達不能になる（dead_code 判定は
-    /// ターゲットごとのため）ため `#[cfg(test)]` を付ける。
+    /// `pub(crate)`: `#[doc(hidden)] pub` では semver 契約上の公開 API になってしまうため、クレート内に閉じる。
+    /// 呼び出し元は `crate::tile` のテスト（`#[ignore]`）だけで、通常の `lib` ターゲットでは dead_code になるため `#[cfg(test)]` を付ける。
     #[cfg(test)]
     pub(crate) fn resolve_tile_config(
         &self,
@@ -2489,19 +2271,13 @@ impl MetalGemm {
             .map(|(_, resolved)| resolved)
     }
 
-    /// [`Self::pipeline_for_tile`] が構築・キャッシュした
-    /// `MTLComputePipelineState` の反射値（`maxTotalThreadsPerThreadgroup`／
-    /// `threadExecutionWidth`／`staticThreadgroupMemoryLength`）を取得する
-    /// （イシュー #1289。§8.3「#1289 への引き継ぎ」の指示どおり `#[cfg(test)]
-    /// pub(crate)` の薄いアクセサとし、`TilePipelineReflection` 相当の型を
-    /// 公開 API 面へ出さない — `docs/perf/metal-gemm-n4096-kernel-gap.md`
-    /// §2 の削除記録・PR #1168 codex-review 指摘〈P1〉と同じ判断）。
-    /// `self.source_specialized` の値に応じて `pipeline_for_tile` が
-    /// function constant 経路／ソーステキスト特殊化経路のどちらを構築するか
-    /// が自動的に切り替わるため、呼び出し元は base（`source_specialized=
-    /// false`）/head（`true`）の 2 インスタンスへ同じ `cfg`／`pattern` を
-    /// 渡すだけで両経路の反射値を取得できる（`gemm_spec_source_diag_tests`
-    /// から呼ばれる）。ディスパッチを伴わないため秒未満で完了する。
+    /// [`Self::pipeline_for_tile`] が構築・キャッシュした `MTLComputePipelineState` の反射値
+    /// （`maxTotalThreadsPerThreadgroup`／`threadExecutionWidth`／`staticThreadgroupMemoryLength`）を取得する。
+    /// `TilePipelineReflection` 相当の型を公開 API 面へ出さないため、`#[cfg(test)] pub(crate)` の薄いアクセサにとどめる
+    /// （`docs/perf/metal-gemm-n4096-kernel-gap.md` §2）。
+    /// `self.source_specialized` に応じて `pipeline_for_tile` が function constant 経路／ソーステキスト特殊化経路を切り替えるため、
+    /// base（`source_specialized=false`）と head（`true`）の 2 インスタンスへ同じ `cfg`／`pattern` を渡すだけで両経路の反射値を取れる
+    /// （`gemm_spec_source_diag_tests` から呼ばれる）。ディスパッチを伴わないため秒未満で完了する。
     #[cfg(test)]
     pub(crate) fn diag_tile_pipeline_reflection(
         &self,
@@ -2580,72 +2356,27 @@ impl MetalGemm {
         self.frag_load
     }
 
-    /// 動的タイル選択（TASK-1.8f・#188）の自動入口。`(m, n, k)` から
-    /// [`tile::select`] で [`TileConfig`] を選び、[`GemmVariant::SimdgroupTiled`]
-    /// で [`Self::dispatch_variant`] へ委譲する。バックエンド抽象層からの
-    /// accelerated/tiled 経路選択（#67/#68）とはレイヤが異なる（本関数は
-    /// 「Metal GEMM を実行すると決まった後」のタイル構成選択のみを担う。
-    /// イシュー #188 計画「スコープ外」節）。
+    /// 動的タイル選択の自動入口。`(m, n, k)` から [`tile::select`] で [`TileConfig`] を選び、
+    /// [`GemmVariant::SimdgroupTiled`] で [`Self::dispatch_variant`] へ委譲する。
+    /// 「Metal GEMM を実行すると決まった後」のタイル構成選択だけを担い、バックエンド抽象層の経路選択（`dispatch_backend_auto`）とはレイヤが異なる。
     ///
-    /// **occupancy 判定（イシュー #542・[`tile::select_with_occupancy_for_device`]）
-    /// は不採用確定（イシュー #747）**: `ctx.occupancy_params()` は実機値
-    /// （GPU コア数・threadgroup memory 上限）からキャッシュされるが、
-    /// #744 是正（段 1 の正方立方形状判定是正）により実測帯域
-    /// 〈512/1024/2048/4096〉では occupancy 縮退の適用対象が実質消滅し
-    /// [`tile::select_for_device`] と常に同一結果になることを確認したため、
-    /// 本番ディスパッチへは組み込まない（`docs/perf/
-    /// metal-gemm-occupancy-select.md`「#747 判断」節・`crate::tile::
-    /// select_with_occupancy_for_device` ドキュメンテーションコメント参照）。
-    /// **`ctx.verified_m4_max_gpu_core_count()` は occupancy 縮退の有効化
-    /// とは別に、イシュー #1039 の M4 Max 実測厳密一致テーブル
-    /// （`tile::select_with_occupancy_for_device` 内の `exact_match_cfg`）
-    /// の機種ゲートとして [`tile::select_for_device`] へ渡す**（P1・
-    /// codex-review 指摘・PR #1108 レビュー: 実測機種以外へ無条件適用され
-    /// ないようにするため。GPU コア数だけでは機種〈M3 Max との 40 コア
-    /// 構成の混同〉を一意に識別できないため、[`MetalContext::
-    /// verified_m4_max_gpu_core_count`] が SoC ブランド文字列と組み合わせて
-    /// 検証済みの値を渡す。`crate::tile` モジュール `verify_m4_max` 参照）。
-    ///
-    /// **split-K 本番結線（イシュー #1516）**: `self.split_k_auto_enabled`
-    /// （既定 `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED`。**`true`**
-    /// 固定。2026-09-11・#1515 §10.4 の ADOPT 確定を受けた本番既定。
-    /// #1547 でコンパイル時定数ゲートを撤去し `split_k_runtime` の単一
-    /// 定数へ一本化）・`SPLIT_K_NUMERIC_CONTRACT_
-    /// APPROVED`・実行時トグル（`crate::split_k_runtime::
-    /// split_k_enabled()`。イシュー #1545）がいずれも `true` の場合のみ、
-    /// `tile::should_split_k` 判定を 8 の倍数へパディング済みの実効次元
-    /// （[`pad8`]）で評価し、対象形状（`crate::tile::select_route_for_device`
-    /// が [`tile::GemmRoute::SplitK`] を返す形状）を split-K 2 パス経路
-    /// （`Self::dispatch_split_k_strided_prepared_with_plan`）へ振り向ける。
-    /// 対象外の形状・いずれかのゲート無効時は本関数追加前と 1 バイトも
-    /// 変わらない classic 経路（[`tile::select_for_device`] を**非パディング
-    /// 次元**で呼び直す）を通る——`select_route_for_device` が実効次元で
-    /// 返す `Classic` 側の `TileConfig` は「対象外と判定された」ことを示す
-    /// のみに使い、実際のディスパッチには使わない（`tile::
-    /// select_route_for_device` doc コメント「判定入力の次元について」・
-    /// `docs/backend-metal-splitk-decision.md` §5 参照）。
-    ///
-    /// **数値契約ゲートの二重適用（PR #1530 codex-review P1 指摘対応）**:
-    /// `SPLIT_K_NUMERIC_CONTRACT_APPROVED` は本来
-    /// `Self::dispatch_split_k_strided_prepared`（`should_split_k` の自動
-    /// 判定入口）が確認するが、本関数（`dispatch_auto`）の split-K 分岐は
-    /// `select_route_for_device` で事前判定した `plan` を
-    /// `Self::dispatch_split_k_strided_prepared_with_plan`（`plan` 明示指定・
-    /// 数値契約ゲート非経由。`internal-diagnostics` feature 無効時も
-    /// `pub(crate)` でクレート内部からは到達可能）へ直接渡すため、
-    /// `SPLIT_K_NUMERIC_CONTRACT_APPROVED` を経由しない。`new_with_split_k_auto`
-    /// は `pub` な通常 API であり、`split_k_auto_enabled=true` で構築された
-    /// `MetalGemm` は本関数を経由する限り数値契約ゲートの外側で split-K が
-    /// 発火してしまう。将来 `SPLIT_K_NUMERIC_CONTRACT_APPROVED` を `false` へ
-    /// 差し戻す運用（本モジュール冒頭 doc コメント「`false` へ戻す条件」）を
-    /// 全入口で一貫させるため、本関数でも明示的に確認する。
-    ///
-    /// **3 段ゲート（イシュー #1545）**: split-K 分岐は上記の数値契約定数・
-    /// インスタンス単位の `split_k_auto_enabled` に加え、プロセスワイドな
-    /// 実行時 opt-out トグル `crate::split_k_runtime::split_k_enabled()`
-    /// （`facade::set_metal_split_k_gemm_enabled`。既定 `true`）の 3 つが
-    /// すべて `true` のときのみ発火する（実体は
-    /// `dispatch_auto_with_route_impl` の条件式）。
+    /// - occupancy 判定（[`tile::select_with_occupancy_for_device`]）は不採用: 実測帯域（512/1024/2048/4096）では
+    ///   occupancy 縮退の対象が実質消滅し [`tile::select_for_device`] と同一結果になるため、本番ディスパッチへ組み込まない
+    ///   （`docs/perf/metal-gemm-occupancy-select.md`「#747 判断」節）。
+    /// - 機種ゲート: `ctx.verified_m4_max_gpu_core_count()` は occupancy とは別に、M4 Max 実測の厳密一致テーブル
+    ///   （`tile::select_with_occupancy_for_device` 内の `exact_match_cfg`）の機種ゲートとして [`tile::select_for_device`] へ渡す。
+    ///   GPU コア数だけでは M3 Max の 40 コア構成と区別できないため、`MetalContext::verified_m4_max_gpu_core_count` が
+    ///   SoC ブランド文字列と合わせて検証済みの値を返す。
+    /// - split-K 本番結線: `self.split_k_auto_enabled`（既定 `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED` = `true`）・
+    ///   `SPLIT_K_NUMERIC_CONTRACT_APPROVED`・実行時トグル `crate::split_k_runtime::split_k_enabled()`
+    ///   （`facade::set_metal_split_k_gemm_enabled`。既定 `true`）の 3 つがすべて `true` のときだけ、[`pad8`] 済みの実効次元で
+    ///   `crate::tile::select_route_for_device` が [`tile::GemmRoute::SplitK`] を返す形状を
+    ///   `Self::dispatch_split_k_strided_prepared_with_plan` へ振り向ける（条件式の実体は `dispatch_auto_with_route_impl`）。
+    ///   対象外またはゲート無効時は classic 経路（[`tile::select_for_device`] を非パディング次元で呼び直す）を通り、
+    ///   実効次元で返る `Classic` 側の `TileConfig` は「対象外」の印にだけ使う（`docs/backend-metal-splitk-decision.md` §5）。
+    /// - 数値契約ゲート: `_with_plan` は `SPLIT_K_NUMERIC_CONTRACT_APPROVED` を経由しないため、`new_with_split_k_auto`（`pub`）で
+    ///   構築した `MetalGemm` が本関数経由でゲート外の split-K を発火しないよう、本関数でも定数を明示的に確認する
+    ///   （`false` へ差し戻す運用を全入口で一貫させる。定数 doc「`false` へ戻す条件」）。
     pub fn dispatch_auto(
         &self,
         ctx: &MetalContext,
@@ -2892,19 +2623,13 @@ impl MetalGemm {
         }
     }
 
-    /// [`Self::dispatch_auto`] と同じ結線判断を行うが、実際に採用した
-    /// 経路（[`tile::GemmRoute`]）を戻り値で返す診断専用入口（イシュー
-    /// #1516）。`dispatch_auto` は本関数の結果からベクトルのみを取り出す
-    /// 薄いラッパーとして委譲する。
+    /// [`Self::dispatch_auto`] と同じ結線判断を行うが、実際に採用した経路（[`tile::GemmRoute`]）を戻り値で返す診断専用入口。
+    /// `dispatch_auto` は本関数の結果からベクトルだけを取り出す薄いラッパーとして委譲する。
     ///
-    /// **可視性ゲート（`Self::encode_tiled_prepared`・`Self::
-    /// dispatch_split_k_strided_prepared_with_plan` と同型の 2 分岐構成。
-    /// PR #1496 codex-review P1 指摘と同じ懸念）**: `dispatch_auto` の内部
-    /// 分岐先（split-K か classic か）を外部から無条件に観測できる恒久的な
-    /// 公開 API 面を作らないよう、`internal-diagnostics` feature（既定
-    /// OFF）限定の `pub` とし、既定ビルドでは `pub(crate)` に絞る。実機
-    /// `#[ignore]` テスト（`tests/gemm_splitk_auto_wiring.rs`）が
-    /// `required-features` 経由でのみ到達できる。
+    /// 可視性ゲート: `dispatch_auto` の内部分岐先（split-K か classic か）を外部から無条件に観測できる恒久的な公開 API 面にしないよう、
+    /// `Self::encode_tiled_prepared`・`Self::dispatch_split_k_strided_prepared_with_plan` と同型の 2 分岐構成にする。
+    /// `internal-diagnostics` feature（既定 OFF）限定の `pub`、既定ビルドでは `pub(crate)`。
+    /// 実機 `#[ignore]` テスト（`tests/gemm_splitk_auto_wiring.rs`）が `required-features` 経由でのみ到達できる。
     #[cfg(feature = "internal-diagnostics")]
     pub fn dispatch_auto_with_route(
         &self,
@@ -2998,28 +2723,17 @@ impl MetalGemm {
         Ok((out, tile::GemmRoute::Classic(cfg)))
     }
 
-    /// [`Self::dispatch_auto`] の split-K 分岐（イシュー #1516）専用ヘルパー。
-    /// `m_eff`/`n_eff`/`k_eff`（[`pad8`] 済みの実効次元。`select_route_for_device`
-    /// の判定入力と一致させる契約——[`tile::SplitKPlan::k_per_partition`]
-    /// が `k_eff` から導出されているため、ここで異なる次元のバッファを
-    /// 渡すと分割計画と実際のスクラッチ確保量が食い違う）で A・B・C
-    /// バッファを確保し、[`Self::dispatch_split_k_strided_prepared_with_plan`]
-    /// （`plan` は `select_route_for_device` が確定済みのため
-    /// `should_split_k` の再判定は行わない）へ委譲する。[`Self::
-    /// dispatch_variant`] の classic 経路と同じ pad→dispatch→unpad の構造
-    /// （[`pad_matrix`]/[`unpad_matrix`]）を踏む。
+    /// [`Self::dispatch_auto`] の split-K 分岐専用ヘルパー。
+    /// `m_eff`/`n_eff`/`k_eff`（[`pad8`] 済み。`select_route_for_device` の判定入力と一致させる契約）で A・B・C を確保し、
+    /// [`Self::dispatch_split_k_strided_prepared_with_plan`] へ委譲する（`plan` は確定済みのため `should_split_k` を再判定しない）。
+    /// [`tile::SplitKPlan::k_per_partition`] は `k_eff` から導出されるため、別次元のバッファを渡すと分割計画とスクラッチ確保量が食い違う。
+    /// pad→dispatch→unpad の構造は [`Self::dispatch_variant`] の classic 経路と同じ（[`pad_matrix`]/[`unpad_matrix`]）。
     ///
-    /// 戻り値の [`SplitKRoute`] は `_with_plan` が**実際に実行した**経路
-    /// （スクラッチ確保・パイプライン構築失敗時は classic へ fail-closed
-    /// フォールバックしうる）をそのまま返す。呼び出し元（`dispatch_auto_
-    /// with_route_impl`）はこれを使って `tile::GemmRoute` を確定するため、
-    /// ここで破棄してはならない（フォールバックによる自明合格を排除する
-    /// ための契約）。
+    /// 戻り値の [`SplitKRoute`] は `_with_plan` が実際に実行した経路（スクラッチ確保・パイプライン構築失敗時は classic へ
+    /// fail-closed フォールバックしうる）。呼び出し元（`dispatch_auto_with_route_impl`）が `tile::GemmRoute` の確定に使うため破棄しない
+    /// （フォールバックによる自明合格を排除する）。
     ///
-    /// `#[allow(clippy::too_many_arguments)]`: `dispatch_variant` と同じ
-    /// 判断根拠（呼び出し側の意図明確化のため個別引数のまま構造体へ
-    /// まとめ込まない。`.claude/rules/coding-rust.md` の理由コメント
-    /// 必須ルールに対応）。
+    /// `#[allow(clippy::too_many_arguments)]`: `dispatch_variant` と同じ理由（個別引数のほうが意図が明確）。
     #[allow(clippy::too_many_arguments)]
     fn dispatch_split_k_auto_padded(
         &self,
@@ -3069,53 +2783,26 @@ impl MetalGemm {
         Ok((unpad_matrix(padded_c, m_eff, n_eff, m, n), route))
     }
 
-    /// f16 動的タイル選択（イシュー #798）の自動入口。[`Self::dispatch_auto`]
-    /// （f32 版）と同じ「Metal GEMM を実行すると決まった後のタイル構成選択」
-    /// 責務を f16 でも提供する。`(m, n, k)` から [`tile::select`] で
-    /// [`TileConfig`] を選び、[`Self::dispatch_f16_tiled_unverified`]
-    /// （`gemm_simdgroup_tiled_f16`。イシュー #796）へ委譲する。
+    /// f16 動的タイル選択の自動入口。[`Self::dispatch_auto`]（f32 版）と同じ「Metal GEMM を実行すると決まった後の
+    /// タイル構成選択」責務を f16 でも提供する。`(m, n, k)` から [`tile::select`] で [`TileConfig`] を選び、
+    /// [`Self::dispatch_f16_tiled_unverified`]（`gemm_simdgroup_tiled_f16`）へ委譲する。選択機構は f32 と完全共有する。
     ///
-    /// `GemmVariant` enum への f16 統合は行わない（`dispatch_variant` が
-    /// `&[f32]` 型に閉じている既存設計判断は維持。[`Self::pipeline_simdgroup_f16`]
-    /// フィールドコメント参照）。動的タイル選択機構そのもの（[`tile::select`]・
-    /// fallback chain・パイプラインキャッシュ）は f32 と完全共有するため、
-    /// f16 専用の選択ロジックを別途持たない。
+    /// `GemmVariant` enum へは統合しない（`dispatch_variant` が `&[f32]` に閉じる設計を維持。[`Self::pipeline_simdgroup_f16`] 参照）。
     ///
-    /// **後方互換方針（イシュー #798 受け入れ条件 3）**: `gemm_simdgroup_f16`
-    /// （非タイル 8x8 カーネル）・[`Self::dispatch_f16_unverified`] 系の明示
-    /// 入口は削除・置換せず維持する。理由は (a)
-    /// `crates/backend-metal/examples/gemm_f16_bench.rs`（REQ-8 実測境界）・
-    /// `tests/cpu_metal_f16_parity.rs` が参照する計測・回帰基線であること、
-    /// (b) 新旧カーネルの相互照合（`tests/cpu_metal_f16_tiled_parity.rs`）の
-    /// 対向として必要なこと。本関数（自動経路）は `gemm_simdgroup_tiled_f16`
-    /// のみを使い、微小形状・フォールバック時も同カーネルの
-    /// `TileConfig::SINGLE_SIMDGROUP_8X8` 構成（旧カーネルと同一の
-    /// 1 threadgroup = 1 simdgroup = 8x8 構造）で賄う——すなわち旧カーネル
-    /// 自体は自動経路の縮退先ではなく、明示入口専用の計測・回帰基線として
-    /// 存置する。
+    /// 非タイルの `gemm_simdgroup_f16` と [`Self::dispatch_f16_unverified`] 系の明示入口は削除・置換せず維持する。
+    /// `examples/gemm_f16_bench.rs`・`tests/cpu_metal_f16_parity.rs` の計測・回帰基線であり、新旧カーネルの相互照合
+    /// （`tests/cpu_metal_f16_tiled_parity.rs`）の対向として要るため。本関数は常に `gemm_simdgroup_tiled_f16` を使い、
+    /// 微小形状・フォールバック時も `TileConfig::SINGLE_SIMDGROUP_8X8` 構成で賄う（旧カーネルは縮退先ではない）。
     ///
-    /// # 精度検証状況・`_unverified` suffix（PR #819 codex-review P1 指摘対応）
+    /// # 精度検証状況・`_unverified` suffix
     ///
-    /// REQ-2 統一複合判定（相対誤差 1e-3 未満または絶対誤差 1e-5 未満）の
-    /// 検証は `tests/gemm_f16_auto_parity.rs`（Metal 実機依存・`#[ignore]`）
-    /// の契約だが、本 PR 時点では実機（M4 Max 等）での実行が未完了であり、
-    /// 実機実行は #799 実機セッションで実施する（#796 の
-    /// `tests/cpu_metal_f16_tiled_parity.rs` 引き継ぎと同一様式）。すなわち
-    /// 本関数が委譲する `gemm_simdgroup_tiled_f16`（[`Self::dispatch_f16_tiled_unverified`]。
-    /// `_unverified` suffix・`#[doc(hidden)]`）自体が精度未検証カーネルであり、
-    /// 未検証カーネルを検証済み production 入口へ直接結線しない既存の安全境界
-    /// （[`Self::dispatch_f16_unverified`] ドキュメントコメント参照）に従い、
-    /// 本関数自身も `_unverified` suffix・`#[doc(hidden)]` とする。#799 の
-    /// 実機検証結果をこの経路へ反映し `tests/gemm_f16_auto_parity.rs` が
-    /// green になった時点で、suffix・`#[doc(hidden)]` の解除を別イシューで
-    /// 検討する（[`Self::dispatch_f16_unverified`] と同型の解除条件）。
+    /// REQ-2 統一複合判定の検証は `tests/gemm_f16_auto_parity.rs`（Metal 実機依存・`#[ignore]`）の契約だが、実機実行は未完了
+    /// （#799）。委譲先の `gemm_simdgroup_tiled_f16` が精度未検証のため、未検証カーネルを検証済み production 入口へ結線しない
+    /// 安全境界（[`Self::dispatch_f16_unverified`] 参照）に従い、本関数も `_unverified` suffix・`#[doc(hidden)]` とする。
+    /// `tests/gemm_f16_auto_parity.rs` が green になったら別イシューで解除を検討する。
     ///
-    /// **#1705 で `crate::typed_f16`（`TypedOps<half::f16>::gemm`）から
-    /// 内部結線した**。`typed_f16::gemm` へは `Tensor<f16>` を構築した
-    /// 呼び出し元からのみ到達し、`f32` production 経路
-    /// （`ops::MetalBackendOps::gemm`／`dispatch_backend_auto`）からは
-    /// 引き続き不到達のまま。suffix・`#[doc(hidden)]` の解除は #1651 の
-    /// 承認事項（§7-4。本イシュー時点で未承認）のため維持する。
+    /// `crate::typed_f16`（`TypedOps<half::f16>::gemm`）から内部結線している。`Tensor<f16>` を構築した呼び出し元からのみ到達し、
+    /// `ops::MetalBackendOps::gemm`／`dispatch_backend_auto`（f32 production 経路）からは不到達。解除は #1651（§7-4）の承認待ち。
     #[doc(hidden)]
     pub fn dispatch_f16_auto_unverified(
         &self,
@@ -3131,31 +2818,18 @@ impl MetalGemm {
         self.dispatch_f16_tiled_unverified(ctx, a, b, m, n, k, cfg)
     }
 
-    /// バックエンド抽象層からの GEMM 自動経路選択入口（TASK-11.2b・#68）。
+    /// バックエンド抽象層からの GEMM 自動経路選択入口。
     ///
-    /// `ctx.caps()`（`MetalContext::new` 時にキャッシュした
-    /// `MTLDevice::supportsFamily(MTLGPUFamily::Apple7)` 判定）と `(m, n, k)`
-    /// から `fandhe_ai_tensor_core::dispatch::select_gemm_kernel` を呼び、その結果
-    /// （[`fandhe_ai_tensor_core::dispatch::KernelKind`]）を [`GemmVariant`] へ写像
-    /// する（`docs/dispatch-rules-design.md` §5.3 決定表の Metal 側行）:
+    /// `ctx.caps()`（`MetalContext::new` 時にキャッシュした `supportsFamily(Apple7)` 判定）と `(m, n, k)` から
+    /// `fandhe_ai_tensor_core::dispatch::select_gemm_kernel` を呼び、結果（[`fandhe_ai_tensor_core::dispatch::KernelKind`]）を
+    /// [`GemmVariant`] へ写像する（`docs/dispatch-rules-design.md` §5.3 決定表の Metal 側行）:
     ///
-    /// - `MatrixUnit` → [`Self::dispatch_auto`]（[`tile::select`] による
-    ///   動的タイル選択。occupancy 判定〈イシュー #542〉はイシュー #747 で
-    ///   不採用確定のため未適用〈[`Self::dispatch_auto`] ドキュメンテー
-    ///   ションコメント参照〉。「Metal GEMM を実行すると決まった後のタイル構成選択」と
-    ///   いう別レイヤの責務は [`Self::dispatch_auto`] のドキュメンテー
-    ///   ションコメントどおり変更しない。実装計画 §3.3）
+    /// - `MatrixUnit` → [`Self::dispatch_auto`]（[`tile::select`] による動的タイル選択。occupancy 判定は不採用確定のため未適用）
     /// - `Tiled` → [`GemmVariant::Tiled`]
-    /// - `Naive` → [`GemmVariant::Naive`]（現決定表では Metal 行から到達
-    ///   しないが、`select_gemm_kernel` の将来変更に対する fail-safe と
-    ///   して網羅する）
+    /// - `Naive` → [`GemmVariant::Naive`]（現決定表では到達しないが、`select_gemm_kernel` の将来変更への fail-safe として網羅する）
     ///
-    /// `dtype` は現時点で `f32` 固定（`BackendOps` v1 が f32 専用のため。
-    /// `docs/public-api-design.md:469`、設計文書 §5.3 注記）。`m`／`n`／`k`
-    /// は `u32` へ飽和変換して形状判定に使う（`u32::MAX` を超える巨大な
-    /// 形状は後段 [`Self::dispatch_variant`] の `validate_dims` が
-    /// `DimensionExceedsU32` として確実に拒否するため、選択段階での
-    /// 変換は判定用途に限定され安全性に影響しない）。
+    /// `dtype` は f32 固定（`BackendOps` v1 が f32 専用。`docs/public-api-design.md:469`）。`m`／`n`／`k` は `u32` へ飽和変換して
+    /// 形状判定にだけ使う。`u32::MAX` 超の形状は後段 [`Self::dispatch_variant`] の `validate_dims` が `DimensionExceedsU32` で拒否する。
     pub fn dispatch_backend_auto(
         &self,
         ctx: &MetalContext,
