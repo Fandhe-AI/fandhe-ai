@@ -1,52 +1,35 @@
-//! f64 専用の独立自動微分グラフ（イシュー #2195・親 #2142「f64 autograd
-//! の最小集合」の第 1 段）。
+//! f64 専用の独立自動微分グラフ（f64 autograd の最小集合）。
 //!
 //! # 設計の位置づけ（`docs/autodiff-var-dtype-multiplexing-design.md` との関係）
 //!
-//! 同 doc は §5 で「案 A（`Var<'t, T>` へのフル一般化）に着手しない」、
-//! 「案 B（1 本のテープ内で dtype が混在する型消去ノード）は不採用」と
-//! 結論している。本モジュールは**そのどちらでもない第 3 の形**として実装する:
-//! f32 の [`crate::tape::Tape`]／[`crate::var::Var`] とは完全に独立した、
-//! f64 専用・dtype 混在なしの小さなグラフ（[`TapeF64`]／[`VarF64`]）を
-//! 新規ファイルのみで構成する。既存の `Var`（`var.rs`）へ inherent
-//! メソッドを追加せず、`Var` の型エイリアスも作らない。`facade` は本
-//! モジュールを再エクスポートしない（本モジュールの型は内部クレート限定
-//! `pub` API のまま）。利用者向けには、イシュー #2599 で `facade` が
-//! 同名の newtype（`fandhe_ai::TapeF64`／`VarF64`／`GradientsF64`。
-//! 1 式委譲・フィールド `pub(crate)`）を承認形 D-2 で公開している
-//! （同 doc §4.1・§10.1）。§10 の項目 3 のうち本 3 型の分のみを消費し、
-//! 項目 1・2・4・5 は未承認のまま消費しない。
+//! 同 doc は §5 で案 A（`Var<'t, T>` へのフル一般化）に着手せず、案 B（1 本のテープ内で
+//! dtype が混在する型消去ノード）は不採用と結論している。本モジュールは**そのどちらでもない
+//! 第 3 の形**として、f32 の [`crate::tape::Tape`]／[`crate::var::Var`] とは完全に独立した
+//! f64 専用・dtype 混在なしの小さなグラフ（[`TapeF64`]／[`VarF64`]）を新規ファイルのみで構成する。
+//! 既存の `Var`（`var.rs`）へ inherent メソッドを足さず、`Var` の型エイリアスも作らない。
+//! `facade` は本モジュールを再エクスポートしない（内部クレート限定 `pub`）。利用者向けには
+//! `facade` が同名の newtype（`fandhe_ai::TapeF64`／`VarF64`／`GradientsF64`。1 式委譲・
+//! フィールド `pub(crate)`）を承認形 D-2 で公開している（同 doc §4.1・§10.1）。
+//! §10 の項目 3 のうち本 3 型の分のみを消費し、項目 1・2・4・5 は未承認のまま消費しない。
 //!
 //! # cast との関係
 //!
-//! [`crate::var::Var::cast`]`::<f64>()` は既存どおり**勾配の切れた
-//! （detached な）`Tensor<f64>`** を返す（挙動は変更しない）。f32 の
-//! グラフから f64 のグラフへは、この cast を経由して
-//! [`TapeF64::var`]／[`TapeF64::var_no_grad`] へ渡す「勾配の切れた経路」
-//! だけで渡る。f64 側の [`TapeF64::backward`] は f32 テープへは一切
-//! 勾配を流さない（両グラフは `NodeIdF64`／`NodeId` という別々の
-//! 添字空間を持ち、相互参照する構造を持たないため構造的に不可能）。
+//! [`crate::var::Var::cast`]`::<f64>()` は**勾配の切れた（detached な）`Tensor<f64>`** を返す。
+//! f32 のグラフから f64 のグラフへは、この cast を経由して [`TapeF64::var`]／
+//! [`TapeF64::var_no_grad`] へ渡す「勾配の切れた経路」だけで渡る。[`TapeF64::backward`] は
+//! f32 テープへ一切勾配を流さない（`NodeIdF64`／`NodeId` は別々の添字空間で相互参照しない）。
 //!
 //! # バックエンド別 dispatch
 //!
-//! `add`／`mul`／`matmul`／`sum`／`max` は
-//! [`crate::tape::Tape::typed_ops_f64`]（`BackendOps` の capability
-//! accessor）が `Some` を返せばそちらへ委譲し、`None` または
-//! `BackendError::Unsupported` が返った場合はホスト上の f64 参照実装へ
-//! フォールバックする（イシュー #2196 で `matmul`／`sum`／`max` を追加。
-//! CPU（#1697）・CUDA（#2060）はいずれもネイティブ実装を返す。Metal は
-//! MSL の `double` 非対応が恒久的なため常に `None` を返し、ホスト経路へ
-//! 到達する）。**`div`／`pow`／`mean` は `TypedOps<f64>` に演算が存在
-//! しない**（trait は `gemm`／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／
-//! `max` の 8 演算に固定済み。`crates/tensor-core/src/typed_ops.rs`
-//! 参照）ため、`div`／`pow` はバックエンドに依らず常にホスト上の f64
-//! 参照実装で計算し、`mean` は `sum` の dispatch 結果をホスト上で
-//! 縮約対象要素数 `n` により 1 回だけ除算する合成実装とする（`Var::mean`
-//! と同じ「sum の後に 1 回だけ除算する」丸め規律）。f32 へ黙って
-//! フォールバックすることは決してしない（`Unsupported` 以外のバック
-//! エンドエラーはそのまま伝播する）。
-//!
-//! 演算 × バックエンドの dispatch 表（イシュー #2196）:
+//! `add`／`mul`／`matmul`／`sum`／`max` は [`crate::tape::Tape::typed_ops_f64`]
+//! （`BackendOps` の capability accessor）が `Some` を返せばそちらへ委譲し、`None` または
+//! `BackendError::Unsupported` ならホスト上の f64 参照実装へフォールバックする（CPU・CUDA は
+//! ネイティブ実装を返す。Metal は MSL の `double` 非対応が恒久的なため常に `None`）。
+//! **`div`／`pow`／`mean` は `TypedOps<f64>` に演算が存在しない**（trait は `gemm`／`add`／
+//! `mul`／`relu`／`exp`／`tanh`／`sum`／`max` の 8 演算に固定。`crates/tensor-core/src/typed_ops.rs`）。
+//! `div`／`pow` はバックエンドに依らず常にホスト実装で計算し、`mean` は `sum` の dispatch 結果を
+//! ホスト上で縮約対象要素数 `n` により 1 回だけ除算する（`Var::mean` と同じ丸め規律）。
+//! f32 へ黙ってフォールバックしない（`Unsupported` 以外のバックエンドエラーはそのまま伝播する）。
 //!
 //! | 演算 | CPU／CUDA | Metal |
 //! |------|-----------|-------|
@@ -56,68 +39,47 @@
 //!
 //! # 数値契約
 //!
-//! すべての値は eager に `f64` のまま計算する（融合・遅延実行は行わ
-//! ない。`FusionPlan` は f32 固定のまま不変）。ブロードキャストの逆
-//! 演算（`reduce_to_shape_f64`・`unreduce_broadcast_f64`）はホスト上の
-//! `f64` 逐次和（row-major index 順）で実装し、出力 dtype が既に `f64`
-//! であるため `.claude/rules/coding-rust.md` の f64 アキュムレータ契約
-//! を自明に満たす。勾配の蓄積（fan-out 合流）も [`TapeF64::backward`]
-//! 内で add と同じ dispatch 規則（native → host fallback）を通すため、
-//! CPU ネイティブ経路とホスト経路で bit が一致する。
+//! すべての値は eager に `f64` のまま計算する（`FusionPlan` は f32 固定のまま不変）。
+//! ブロードキャストの逆演算（`reduce_to_shape_f64`・`unreduce_broadcast_f64`）はホスト上の
+//! `f64` 逐次和（row-major index 順）で、出力 dtype が既に `f64` のため `.claude/rules/coding-rust.md` の f64 アキュムレータ
+//! 契約を自明に満たす。勾配の蓄積（fan-out 合流）も [`TapeF64::backward`] 内で add と同じ
+//! dispatch 規則（native → host fallback）を通すため、CPU ネイティブ経路とホスト経路で bit が一致する。
 //!
-//! # bit 一致の境界（イシュー #2196）
+//! # bit 一致の境界
 //!
-//! - `matmul`（rank 2 限定）: ホスト参照実装（`host_gemm_f64`）は出力
-//!   要素ごとに `p`（縮約軸）昇順で `f64::mul_add` を適用する ikj 順の
-//!   累積であり、CPU ネイティブ実装（`crate::tape::Tape::
-//!   typed_ops_f64` 経由。CPU バックエンドクレートの `gemm_row_parallel_f64`）・
-//!   同クレートの `matmul_reference_fma_f64`（`fandhe-ai-backend-cpu`
-//!   の parity ユーティリティ）の 3 者は常に bit 完全一致する
-//!   （`autodiff` クレート自体はバックエンド crate へ直接依存しない
-//!   設計上の不変条件のため、本 doc も crate 識別子を直接書かない）。
-//!   rank≥3 のバッチ matmul は本イシューの対象外（`gemm_out_shape` が
-//!   `ShapeError::RankMismatch` で拒否する）。
-//! - `sum`（軸指定 `Some(axis)`）: ホスト・CPU ネイティブとも縮約軸を
-//!   昇順で逐次和する構造が同一のため、任意の要素数で bit 一致する。
-//! - `sum`（全軸 `None`）: CPU ネイティブは `CHUNK = 4096`
-//!   （`crates/backend-cpu/src/reduction.rs`）単位の 2 段構成（チャンク
-//!   内逐次・チャンク間固定順結合）である一方、ホスト参照実装は単純な
-//!   単一逐次和である。**両者の bit 一致は縮約対象要素数が
-//!   `CHUNK`（4096）以下の場合に限って成立する**（`CHUNK` は
-//!   `pub(crate)` で本モジュールから参照できないためハードコードで
-//!   再現せず、境界を doc に明記するに留める）。
-//! - `max`: NaN は伝播しない（`f64::max` の既知の挙動。CPU ネイティブと
-//!   同じ既知事項）。同値タイは「走査順で最初に一致した要素」へ勾配を
-//!   伝播する（`max_first_match_vjp_f64`。`grad.rs::
-//!   extremum_first_match_vjp` の f64 版・PyTorch `max(dim)` と同じ
-//!   決定的方式）。`max` の値そのものは走査順に依らないため（NaN を
-//!   除き）常に bit 一致する。
+//! - `matmul`（rank 2 限定）: ホスト参照実装（`host_gemm_f64`）は出力要素ごとに `p`（縮約軸）昇順で
+//!   `f64::mul_add` を適用する ikj 順の累積で、CPU ネイティブ実装（`crate::tape::Tape::typed_ops_f64`
+//!   経由。CPU バックエンドの `gemm_row_parallel_f64`）・CPU バックエンドの `matmul_reference_fma_f64`（parity ユーティリティ）の 3 者は常に
+//!   bit 完全一致する（`autodiff` はバックエンド crate へ直接依存しないため crate 識別子は書かない）。
+//!   rank≥3 のバッチ matmul は `gemm_out_shape` が `ShapeError::RankMismatch` で拒否する。
+//! - `sum`（軸指定 `Some(axis)`）: ホスト・CPU ネイティブとも縮約軸を昇順で逐次和するため、
+//!   任意の要素数で bit 一致する。
+//! - `sum`（全軸 `None`）: CPU ネイティブは `CHUNK = 4096`（`crates/backend-cpu/src/reduction.rs`）
+//!   単位の 2 段構成（チャンク内逐次・チャンク間固定順結合）、ホストは単一逐次和。
+//!   **bit 一致は縮約対象要素数が `CHUNK`（4096）以下の場合に限る**（`CHUNK` は `pub(crate)` で
+//!   参照できないためハードコードで再現せず、境界を doc に明記する）。
+//! - `max`: NaN は伝播しない（`f64::max` の挙動。CPU ネイティブと同じ）。同値タイは「走査順で
+//!   最初に一致した要素」へ勾配を伝播する（`max_first_match_vjp_f64`。`grad.rs::
+//!   extremum_first_match_vjp` の f64 版・PyTorch `max(dim)` と同じ決定的方式）。`max` の値は
+//!   走査順に依らないため（NaN を除き）常に bit 一致する。
 //!
-//! # create_graph（イシュー #3785・親 #3719。第 1 段）
+//! # create_graph
 //!
-//! [`TapeF64::backward_create_graph`] は loss の逆伝播グラフを空の子 [`TapeF64`]
-//! 上へ `VarF64` 演算として記録する（f32 の `Tape::backward_create_graph` の
-//! f64 版。実装は子モジュール `create_graph.rs`、設計は
-//! `docs/autodiff-functional-transforms-design.md` §35／§37）。第 1 段の対象は
-//! `add`／`mul`／`div`／`pow` と、勾配グラフの閉包性のための crate 内部
-//! variant（`BroadcastTo`／`ReduceTo`／`Log`／`Where`）。第 2 段（#3786）で
-//! `matmul`（rank 2）／`sum`／`mean` と内部 variant `Transpose`／`Unreduce`
-//! を足し、`max` は fail-closed（追跡対象の祖先にあれば拒否）のまま固定した。
-//! 公開面（`VarF64` の公開メソッド）は増やさない。facade への公開は #3786
-//! （newtype `CreateGraphResultF64`）。
+//! [`TapeF64::backward_create_graph`] は loss の逆伝播グラフを空の子 [`TapeF64`] 上へ `VarF64`
+//! 演算として記録する（f32 の `Tape::backward_create_graph` の f64 版。実装は子モジュール
+//! `create_graph.rs`、設計は `docs/autodiff-functional-transforms-design.md` §35／§37）。
+//! 対象は `add`／`mul`／`div`／`pow`／`matmul`（rank 2）／`sum`／`mean` と、勾配グラフの閉包性の
+//! ための crate 内部 variant（`BroadcastTo`／`ReduceTo`／`Log`／`Where`／`Transpose`／`Unreduce`）。
+//! `max` は fail-closed（追跡対象の祖先にあれば拒否）。公開面（`VarF64` の公開メソッド）は
+//! 増やさない。facade へは newtype `CreateGraphResultF64` として公開する。
 //!
-//! # 次段への申し送り
+//! # スコープ外
 //!
-//! 本イシュー（#2196）のスコープ外（`docs/autodiff-var-dtype-multiplexing-
-//! design.md` §10 承認事項が未承認のまま）:
+//! `docs/autodiff-var-dtype-multiplexing-design.md` §10 承認事項が未承認のため扱わない:
 //!
-//! - CUDA／Metal のネイティブ f64 カーネル追加・`TypedOps<f64>` への
-//!   演算追加（バッチ matmul・`mean`・`div`・`pow`）
-//! - facade からの公開（本イシュー時点では未実施。後続の #2599 で
-//!   facade newtype として承認形 D-2 により公開済み。再エクスポートでは
-//!   ない）
-//! - rank≥3 のバッチ matmul・`keepdim`・多軸縮約（`sum_dims` 相当）・
-//!   `min`
+//! - CUDA／Metal のネイティブ f64 カーネル追加・`TypedOps<f64>` への演算追加
+//!   （バッチ matmul・`mean`・`div`・`pow`）
+//! - rank≥3 のバッチ matmul・`keepdim`・多軸縮約（`sum_dims` 相当）・`min`
 
 mod create_graph;
 mod functional_ops;
@@ -482,9 +444,9 @@ impl<'t> TapeF64<'t> {
                     let da = max_first_match_vjp_f64(&input_val, dim, &out_val, &grad_g)?;
                     vec![(input, da)]
                 }
-                // 以下 4 腕はイシュー #3785 で追加した内部 variant の 1 階 VJP
+                // 以下 4 腕は内部 variant の 1 階 VJP
                 // （`backward_create_graph` が構築する勾配グラフを、その子
-                // テープ上でさらに逆伝播するときに通る）。既存の腕は不変。
+                // テープ上でさらに逆伝播するときに通る）。
                 OpKindF64::BroadcastTo(input) => {
                     let input_shape = self.nodes.borrow()[input.0].shape.clone();
                     let da = reduce_to_shape_f64(&grad_g, &input_shape)?;
@@ -512,9 +474,9 @@ impl<'t> TapeF64<'t> {
                     // 寄与を返さない。
                     vec![(on_true, d_true), (on_false, d_false)]
                 }
-                // 以下 2 腕はイシュー #3786 で追加した内部 variant の 1 階 VJP
+                // 以下 2 腕は内部 variant の 1 階 VJP
                 // （`matmul`／`sum` の勾配グラフを子テープ上で再度逆伝播する
-                // ときに通る）。既存の腕は不変。
+                // ときに通る）。
                 OpKindF64::Transpose(input) => {
                     let da = grad_g
                         .transpose(0, 1)
@@ -1022,8 +984,7 @@ fn checked_bytes_for_f64(shape: &[usize]) -> Result<(), ShapeError> {
 
 /// 部分次元列（`outer`／`inner` 等）の要素数積を overflow 検査付きで
 /// 計算する共通ヘルパー（`host_sum_f64`／`host_max_f64`／
-/// `max_first_match_vjp_f64` 共用。codex-review／Cursor Bugbot 指摘是正。
-/// イシュー #2196）。`out_shape`（縮約軸を除いた shape）全体の積が
+/// `max_first_match_vjp_f64` 共用）。`out_shape`（縮約軸を除いた shape）全体の積が
 /// `checked_bytes_for_f64` を通過していても、`outer`（縮約軸より前の
 /// 次元列）と `inner`（縮約軸より後ろの次元列）は互いに独立な
 /// `.iter().product()` として再計算されるため、`out_shape` 側の検査
@@ -1142,7 +1103,7 @@ fn native_or_host_gemm(
 /// （出力が空）のとき `m` 自体が巨大（`usize::MAX` 等）だと、`i` 行
 /// ループは panic しないまま `m` 回逐次走査してしまい実質ハングする
 /// （`gemm_row_parallel_f64` が `n == 0` を早期 return で弾く契約と
-/// 揃っていなかった。codex-review 指摘是正。イシュー #2196）。出力
+/// 揃える）。出力
 /// 要素数（`= m * n`）が 0 の時点で走査すべき要素が存在しないため、
 /// 確保済みの空 `data` をそのまま返す早期 return で対処する。
 fn host_gemm_f64(a: &Tensor<f64>, b: &Tensor<f64>) -> Result<Tensor<f64>, ShapeError> {
@@ -1160,7 +1121,7 @@ fn host_gemm_f64(a: &Tensor<f64>, b: &Tensor<f64>) -> Result<Tensor<f64>, ShapeE
     // ループを回すべき理由が無い。`m` が巨大（`usize::MAX` 等）で
     // `n == 0` の組合せは、走査対象が無いにもかかわらず `i` ループが
     // `m` 回逐次実行されて実質ハングする（`gemm_row_parallel_f64` が
-    // `n == 0` を早期 return する契約と揃える。codex-review 指摘是正）。
+    // `n == 0` を早期 return する契約と揃える）。
     if data.is_empty() {
         return Tensor::new(data, &out_shape);
     }
@@ -1227,8 +1188,7 @@ fn native_or_host_reduce(
 /// 部分列）と `inner`（縮約軸より後ろの部分列）を素の `.iter().product()`
 /// で独立に再計算すると、0 次元を含む shape（例
 /// `[0, usize::MAX, usize::MAX]`）で `inner` 単独の積が overflow しうる
-/// （codex-review／Cursor Bugbot 指摘是正。`checked_product` の doc
-/// comment 参照）。
+/// （`checked_product` の doc comment 参照）。
 fn host_sum_f64(a: &Tensor<f64>, dim: Option<usize>) -> Result<Tensor<f64>, ShapeError> {
     let out_shape = reduce_out_shape(a.shape(), dim)?;
     checked_bytes_for_f64(&out_shape)?;
@@ -1253,8 +1213,7 @@ fn host_sum_f64(a: &Tensor<f64>, dim: Option<usize>) -> Result<Tensor<f64>, Shap
             // `axis_len` より内側）のため `inner == 0` はここで自然に
             // 空になるが、`axis_reduce_f64`（`crates/backend-cpu/src/
             // typed_f64.rs`）が出力要素数 0 を明示的に走査しない契約と
-            // 揃えるため、[`host_max_f64`] と同じ早期 return で明示する
-            // （codex-review 指摘是正。イシュー #2196）。
+            // 揃えるため、[`host_max_f64`] と同じ早期 return で明示する。
             if data_len == 0 {
                 return Tensor::new(data, &out_shape);
             }
@@ -1273,17 +1232,16 @@ fn host_sum_f64(a: &Tensor<f64>, dim: Option<usize>) -> Result<Tensor<f64>, Shap
     }
 }
 
-/// `max` のホスト参照実装（イシュー #2196）。単位元 `f64::NEG_INFINITY`
+/// `max` のホスト参照実装。単位元 `f64::NEG_INFINITY`
 /// から `f64::max` で fold する（NaN 非伝播は CPU ネイティブと同じ既知
 /// 事項）。`outer`／`inner` の overflow 検査は [`host_sum_f64`] と同じ
 /// `checked_product` に委譲する（0 次元を含む shape での独立部分積
-/// overflow を個別検査する理由も同一。codex-review／Cursor Bugbot
-/// 指摘是正）。呼び出し元（[`forward_max`]／[`VarF64::max`]）が
+/// overflow を個別検査する理由も同一）。呼び出し元（[`forward_max`]／[`VarF64::max`]）が
 /// **縮約対象**の要素数 0（`axis_len == 0`）を dispatch 前に拒否する
 /// 契約のため、本関数はその意味での空縮約を想定しない。ただし**出力**
 /// 要素数 0（`outer == 0` または `inner == 0`。`axis_len` 自体は非 0
 /// のまま巨大でもよい）は別の軸で発生しうる契約違反ではない正常系
-/// であり、下記の早期 return で扱う（codex-review 指摘是正）。
+/// であり、下記の早期 return で扱う。
 fn host_max_f64(a: &Tensor<f64>, dim: Option<usize>) -> Result<Tensor<f64>, ShapeError> {
     let out_shape = reduce_out_shape(a.shape(), dim)?;
     checked_bytes_for_f64(&out_shape)?;
@@ -1312,8 +1270,7 @@ fn host_max_f64(a: &Tensor<f64>, dim: Option<usize>) -> Result<Tensor<f64>, Shap
             // 逐次走査してしまい実質ハングする。`axis_reduce_f64`
             // （`crates/backend-cpu/src/typed_f64.rs`。出力要素数を
             // `total_out` として走査対象を決めるため `total_out == 0`
-            // では走査自体が発生しない）と挙動を揃える（codex-review
-            // 指摘是正。イシュー #2196）。
+            // では走査自体が発生しない）と挙動を揃える。
             if data_len == 0 {
                 return Tensor::new(data, &out_shape);
             }
@@ -1405,8 +1362,8 @@ fn accumulate_f64(
 
 /// [`BinOpF64`] の VJP 係数 `(da, db)`（`d/da[op(a,b)]`・`d/db[op(a,b)]`）。
 /// `crate::eval::scalar::binary_partials`（f32 版）と同じ式を `f64` で
-/// 書き写したもの（PR #1686 codex-review 指摘の overflow/underflow
-/// 耐性のある変形・`b == 0`／`a == 0` マスクを含む）。`y` は forward
+/// 書き写したもの（overflow/underflow 耐性のある変形・
+/// `b == 0`／`a == 0` マスクを含む）。`y` は forward
 /// 出力値（`Pow` の `db` が再計算を避けて再利用する）。
 fn binary_partials_f64(op: BinOpF64, a: f64, b: f64, y: f64) -> (f64, f64) {
     match op {
@@ -1457,8 +1414,7 @@ fn reduce_to_shape_f64(
     let mut cur_shape = g_shape;
 
     // 空テンソル（`numel == 0`）は縮約すべき要素が存在しないため、
-    // 対象 shape のゼロ勾配として早期に返す（codex-review P1 是正・
-    // PR #2253）。空でない場合、`outer * axis_len * inner` は常に
+    // 対象 shape のゼロ勾配として早期に返す。空でない場合、`outer * axis_len * inner` は常に
     // `data.len()`（縮約前の総要素数。`Tensor::new` で既に確保検査済み
     // で usize に収まることが保証済み）と一致するため、`outer * inner`
     // は `data.len()` 以下に収まり overflow しない。しかし空テンソル
@@ -1486,8 +1442,7 @@ fn reduce_to_shape_f64(
             // それでも「本番経路 panic 禁止規約」を実装として自明に満たす
             // ため、想定外の不変条件破れに備えて `checked_mul` で明示的に
             // 検査し、破れていれば `unreachable!` ではなく型付きエラー
-            // （`ShapeError::ElementCountOverflow`）を返す（codex-review
-            // P1 是正・PR #2253）。
+            // （`ShapeError::ElementCountOverflow`）を返す。
             let reduced_len = outer
                 .checked_mul(inner)
                 .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
@@ -1636,9 +1591,8 @@ fn matmul_vjp_f64(
 }
 
 /// `Sum{input, dim}` の VJP（`crate::grad::unreduce_broadcast` の f64
-/// 版。イシュー #2196）。`grad.rs` の「契約違反時は `debug_assert!` +
-/// 無加工の `g` を返す」フォールバック方針は真似ず（モジュール doc
-/// 「#2196 への申し送り」旧節参照）、失敗は型付きエラーとして伝播する。
+/// 版）。`grad.rs` の「契約違反時は `debug_assert!` +
+/// 無加工の `g` を返す」フォールバック方針は真似ず、失敗は型付きエラーとして伝播する。
 fn unreduce_broadcast_f64(
     g: &Tensor<f64>,
     input_shape: &[usize],
@@ -1729,8 +1683,7 @@ fn max_first_match_vjp_f64(
         Some(axis) => {
             // `outer`／`inner` の overflow 検査は `host_sum_f64` と同じ
             // `checked_product` に委譲する（0 次元を含む shape での
-            // 独立部分積 overflow を個別検査する理由も同一。
-            // codex-review／Cursor Bugbot 指摘是正）。
+            // 独立部分積 overflow を個別検査する理由も同一）。
             let outer = checked_product(&in_shape[..axis]).map_err(AutodiffError::Shape)?;
             let axis_len = in_shape[axis];
             let inner = checked_product(&in_shape[axis + 1..]).map_err(AutodiffError::Shape)?;
@@ -1740,8 +1693,7 @@ fn max_first_match_vjp_f64(
             // shape では、この早期 return が無いと内側 `i` ループが
             // 0 回で実質何もしないにもかかわらず外側 `o` ループを
             // `outer` 回逐次走査してしまいハングする。`host_max_f64`
-            // の同型早期 return と挙動を揃える（Cursor Bugbot 指摘是正。
-            // イシュー #2196）。
+            // の同型早期 return と挙動を揃える。
             if outer == 0 || inner == 0 {
                 return Tensor::new(grad, &in_shape).map_err(AutodiffError::Shape);
             }
@@ -1785,7 +1737,7 @@ mod tests {
         Tensor::new(data, shape).expect("test fixture: shape 構築に失敗した")
     }
 
-    /// codex-review P1 是正の回帰テスト（PR #2253）: 空テンソル（要素数
+    /// 空テンソル（要素数
     /// 0）だが個々の次元は `usize::MAX` を含む shape
     /// （`[0, usize::MAX, usize::MAX]`）を `reduce_to_shape_f64` へ渡し
     /// ても、`outer * inner` の通常乗算 overflow で panic せず・
@@ -1805,7 +1757,6 @@ mod tests {
         assert_eq!(reduced.numel(), 0);
     }
 
-    /// codex-review P1 是正の回帰テスト（PR #2255・イシュー #2196）:
     /// `n == 0`（出力が空）だが `m` 側の次元が `usize::MAX` 級の
     /// `host_gemm_f64` を、早期 return 無しでは `i` 行ループが `m` 回
     /// 逐次走査して実質ハングする形状で呼び出し、即座に空出力
@@ -1823,7 +1774,6 @@ mod tests {
         assert_eq!(out.numel(), 0);
     }
 
-    /// codex-review P1 是正の回帰テスト（PR #2255・イシュー #2196）:
     /// `axis_len`（縮約軸の要素数）が `usize::MAX` 級でも、出力側の
     /// `inner` が 0（`shape [usize::MAX, 0]` に `max(Some(0))`）であれば
     /// 出力要素数は 0 であり、早期 return 無しでは `o -> x -> i` の
@@ -1840,8 +1790,7 @@ mod tests {
         assert_eq!(out.numel(), 0);
     }
 
-    /// Cursor Bugbot 指摘（High Severity。PR #2255・イシュー #2196）の
-    /// 回帰テスト: `max_first_match_vjp_f64` は `forward` 側
+    /// `max_first_match_vjp_f64` は `forward` 側
     /// （`host_max_f64`）と異なり `outer` を最外周に置く走査順
     /// （`o -> i -> a`）のため、`inner == 0` で出力要素数が 0 でも
     /// `outer` 自体が巨大（`usize::MAX` 級）だと早期 return 無しでは
@@ -1869,7 +1818,6 @@ mod tests {
         assert_eq!(grad.numel(), 0);
     }
 
-    /// codex-review 指摘の類型調査（PR #2255・イシュー #2196）:
     /// `unreduce_broadcast_f64`（`Sum`／`Mean` の VJP）は
     /// `host_gemm_f64`／`host_max_f64` と異なり `outer`／`axis_len`／
     /// `inner` の手書き三重ループを持たず、`reshape` + `broadcast_to` +

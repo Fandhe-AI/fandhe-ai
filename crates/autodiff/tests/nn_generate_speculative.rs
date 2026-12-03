@@ -1,40 +1,32 @@
-//! `generate_speculative`（greedy 版 speculative decoding。イシュー #2886）が
-//! target 単独の `generate`（`SamplingStrategy::Greedy`）と一致することの
-//! 統合テスト（イシュー #2887。設計記録
-//! `docs/facade-speculative-decoding-batching-design.md` §6.1・§11）。
+//! `generate_speculative`（greedy 版 speculative decoding）が target 単独の
+//! `generate`（`SamplingStrategy::Greedy`）と一致することの統合テスト
+//! （設計 `docs/facade-speculative-decoding-batching-design.md` §6.1・§11）。
 //!
-//! 別クレート扱いの統合テストとして autodiff の公開経路
-//! （`fandhe_ai_autodiff::generate::speculative`）だけを使い、`backend-cpu` へは
-//! 依存しない（`architecture_boundaries.rs` の不変条件。REQ-2 判定は
-//! `common::req2_close` を使う）。
+//! autodiff の公開経路だけを使い `backend-cpu` へは依存しない
+//! （`architecture_boundaries.rs` の不変条件。REQ-2 判定は `common::req2_close`）。
 //!
 //! # 判定の 2 段構成
 //!
-//! 1. **表引きモデル（テスト A）**: KV キャッシュは実 `MultiheadAttentionVars` で
-//!    進めるが、logits は `(token, 絶対位置)` の表引き one-hot だけで決まるため
-//!    形状（`L_new`）に依らず bit 同一になる。token 列と、比較可能な全位置の
-//!    logits を **完全一致**（`f32::to_bits`）で確かめる。
-//!    `num_kv_layers() == 0` のモデルは入口で拒否される（設計 §10 論点 3）ため
-//!    フィクスチャに含めない。
-//! 2. **attention 依存モデル（テスト B）**: logits が KV 経路の数値（CPU GEMM の
-//!    形状依存ブロッキング。`docs/kv-cache-design.md` §3.5）に依存する。契約は
-//!    位置ごとの logits を REQ-2 統一複合判定（相対誤差 1e-3 未満 または
-//!    絶対誤差 1e-5 未満）で確かめること。
+//! 1. **表引きモデル（テスト A）**: KV キャッシュは実 `MultiheadAttentionVars` で進めるが、
+//!    logits は `(token, 絶対位置)` の表引き one-hot だけで決まり形状（`L_new`）に依らず bit 同一。
+//!    token 列と比較可能な全位置の logits を完全一致（`f32::to_bits`）で確かめる。
+//!    `num_kv_layers() == 0` のモデルは入口で拒否される（設計 §10 論点 3）ためフィクスチャに含めない。
+//! 2. **attention 依存モデル（テスト B）**: logits が KV 経路の数値（CPU GEMM の形状依存
+//!    ブロッキング。`docs/kv-cache-design.md` §3.5）に依存する。位置ごとの logits を
+//!    REQ-2 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で確かめる。
 //!
 //! # 事前登録の仮説 H1
 //!
-//! margin 前提（`assert_margin`）を満たす入力では、attention 依存モデルでも
-//! `generate_speculative` の token 列が `generate`（Greedy）と一致する。
-//! H1 は契約ではなく仮説であり、破れた場合は判定を緩めず設計 §10 論点 2 として
-//! 承認依頼に戻す。tolerance・baseline は新設しない。margin 前提は既存 REQ-2
+//! margin 前提（`assert_margin`）を満たす入力では attention 依存モデルでも token 列が
+//! `generate`（Greedy）と一致する。H1 は契約ではなく仮説で、破れた場合は判定を緩めず
+//! 設計 §10 論点 2 として承認依頼に戻す。tolerance・baseline は新設しない。margin 前提は既存 REQ-2
 //! 定数から導いた入力の妥当性検査であり、新しい判定閾値ではない。
 //!
 //! サンプリング版（#3101）はグローバル RNG 非消費の 1 件だけを本ファイルに置く
 //! （分布・決定性・退化ケースは lib 側のユニットテスト）。
 //!
 //! 対象外: CUDA／Metal 実機 parity（#2890）、サンプリング版の分布検定（設計 §20.6。契約外）、
-//! `num_kv_layers() == 0` のモデル（論点 3）、入口の fail-closed 検査（#2886 の
-//! 単体テストの担当）。
+//! `num_kv_layers() == 0` のモデル（論点 3）、入口の fail-closed 検査（#2886 の単体テストの担当）。
 
 mod common;
 

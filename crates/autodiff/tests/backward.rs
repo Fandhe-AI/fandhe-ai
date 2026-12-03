@@ -498,8 +498,7 @@ fn squeeze_unsqueeze_flatten_backward_matches_expected() {
 ///     （forward・`dx`／`dy`）が、`add` の暗黙ブロードキャストのみで
 ///     計算した結果と bit 同一であることを検証する（`Op::BroadcastTo`
 ///     の VJP と `Op::Add` の暗黙ブロードキャスト VJP が同じ
-///     `reduce_bias_grad` を使うため。イシュー #1597 の parity 要件・
-///     codex-review P1 是正で `reduce_to_shape` から切替済み）。
+///     `reduce_bias_grad` を使うため）。
 #[test]
 fn broadcast_to_then_add_matches_implicit_broadcast_add_bit_exact() {
     let x_data = vec![1.0f32, -2.0, 3.0];
@@ -537,10 +536,9 @@ fn broadcast_to_then_add_matches_implicit_broadcast_add_bit_exact() {
 ///      縮約（`reduce_bias_grad`。行方向縮約パターンは `f64`
 ///      アキュムレータ〈`eval::reduce_bias_grad_rows`〉経由）と同じ
 ///      数値契約であることを、相殺を含む上流勾配（行順
-///      `[1e8, 1, -1e8]`）で検証する（codex-review P1 是正の回帰:
-///      旧実装は `reduce_to_shape`〈`f32` 逐次和〉のみを使い、
-///      `1e8 + 1` が `f32` 丸めで `1e8` へ吸収されたあと `-1e8` すると
-///      `0.0` になってしまっていたが、`f64` 経由では `1.0` が正しい
+///      `[1e8, 1, -1e8]`）で検証する（`f32` 逐次和だと
+///      `1e8 + 1` が丸めで `1e8` へ吸収されたあと `-1e8` すると
+///      `0.0` になるが、`f64` 経由では `1.0` が正しい
 ///      解析値）。`loss = sum(broadcast_to(x, [3,1]) * c)` は
 ///      `dx = sum(c)`（`c` は broadcast_to の上流勾配そのものに一致
 ///      させるための定数）となり、`Op::Add` の行方向縮約と同一の
@@ -1018,9 +1016,9 @@ fn where_backward_broadcast_reduces_dy_to_input_shape() {
 }
 
 /// ③b `cond` 単独が軸を拡張するケース（`a`／`b:[3]`・`cond:[2,1]` →
-/// 出力 `[2, 3]`）。出力 shape を `a`／`b` だけから決めていた旧実装
-/// では `cond` を `[3]` へ broadcast しようとして `Shape` エラーに
-/// なっていた（codex-review 指摘・PR #1684）。forward・backward
+/// 出力 `[2, 3]`）。出力 shape を `a`／`b` だけから決めると
+/// `cond` を `[3]` へ broadcast しようとして `Shape` エラーに
+/// なる。forward・backward
 /// （数値微分突合）の両方を検証する。
 #[test]
 fn where_cond_alone_expands_output_shape() {
@@ -1288,10 +1286,10 @@ fn index_select_rank_mismatch_is_rejected() {
 /// `index_select` は strided（非 contiguous）な 1 次元 `index` も
 /// 受け付ける必要がある。`Var::gather` は `index.contiguous()` を
 /// 経由するが、`index_select` は内部で `index.reshape(..)` を直接
-/// 呼んでいたため、非 contiguous な `index`（例: `broadcast_to` で
-/// stride 0 に拡張した rank-1 テンソル）を渡すと
+/// 呼ぶと、非 contiguous な `index`（例: `broadcast_to` で
+/// stride 0 に拡張した rank-1 テンソル）を渡したとき
 /// `ShapeError::NonContiguousReshape` になり `gather` との間で非対称
-/// だった（Bugbot 指摘。イシュー #1776）。
+/// になる。
 #[test]
 fn index_select_accepts_non_contiguous_index() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -1354,7 +1352,7 @@ fn scatter_overwrite_backward_matches_numeric() {
 /// `scatter`（`Overwrite`）で同一出力位置へ複数回書き込まれる場合、
 /// forward の決定的集約契約（行優先走査順で「最後に処理された値」
 /// のみが残る）どおり、上書きされて消えた重複書き込みへの `d_src`
-/// は 0 になる必要がある（codex-review 指摘。イシュー #1776）。
+/// は 0 になる必要がある。
 /// `input=[0]`／`index=[0,0]`／`src=[2,3]`（dim=0）は
 /// `out = scatter(...) = [3]`（`src[1]=3` が最後の書き手）となり、
 /// `d_src` は `[0, 1]`（`src[0]` は 0・`src[1]` は 1）になるはず。
@@ -1394,8 +1392,7 @@ fn scatter_overwrite_backward_last_writer_wins_duplicate_indices() {
 /// より小さいことを許容する（`index_shape[axis] <= input_shape[axis]`）
 /// が、`d_src` を求める `gather` は `dim` 以外の軸の完全一致を要求
 /// するため、`upstream` を `src_shape` へ narrow しないと有効な
-/// forward 入力に対し backward が `ShapeMismatch` になっていた
-/// （codex-review 指摘。イシュー #1776）。`input` shape `[3, 4]`・
+/// forward 入力に対し backward が `ShapeMismatch` になる。`input` shape `[3, 4]`・
 /// `index`／`src` shape `[2, 2]`（dim=1。行 0・1 のみ、列 0 の
 /// 位置のみ書き込む）で backward が成功し中央差分と一致することを
 /// 確認する。
@@ -2090,7 +2087,7 @@ fn one_hot_empty_index_returns_empty_output() {
     assert_eq!(out.to_tensor().shape(), &[0, 3]);
 }
 
-/// ⑩エラー経路（codex-review P2 是正。イシュー #1755）: `i32::MAX`
+/// ⑩エラー経路: `i32::MAX`
 /// を超えるクラス id は `[0, num_classes)` の範囲検査（`usize` 同士の
 /// 比較）自体は通過しうる（`num_classes` も `i32::MAX` を超える場合）
 /// が、`index` テンソルの要素型 `i32` へ収まらないため `v as i32` の
@@ -2104,13 +2101,12 @@ fn one_hot_class_id_exceeding_i32_max_is_rejected() {
     assert!(matches!(err, AutodiffError::InvalidArgument(_)));
 }
 
-/// ⑪エラー経路（境界値回帰。codex-review P2／Cursor Bugbot 再指摘。
-/// イシュー #1755 PR #1827）: `v == 2_147_483_648.0`（2^31。
+/// ⑪エラー経路（境界値回帰）: `v == 2_147_483_648.0`（2^31。
 /// `i32::MAX + 1`）は f32 として正確に表現できる値であり、`i32::MAX
 /// as f32` が同じ `2_147_483_648.0` へ丸め上がるため、`v > i32::MAX
 /// as f32` という f32 のままの比較では等号非成立で検査を素通りして
-/// しまう（是正前は `v as i32` が `i32::MAX` へ saturating キャスト
-/// され誤ったクラスをエンコードしていた）。`f64` 昇格後の比較
+/// しまい、`v as i32` が `i32::MAX` へ saturating キャスト
+/// され誤ったクラスをエンコードする。`f64` 昇格後の比較
 /// （`v as f64 > i32::MAX as f64`）であれば `2_147_483_648.0 >
 /// 2_147_483_647.0` が正しく成立し拒否されることを確認する。
 #[test]
@@ -2234,7 +2230,7 @@ fn cumprod_underflow_recovers_via_f64_accumulator() {
 /// `dim` を指定できるようにして、`inner > 1`（縮約軸より後ろに別軸が
 /// あり `idx_next = (o*axis_len+(a+1))*inner+i` のような lane 添字計算を
 /// 経由する）多次元ケースも同一関数で検証できるようにしている
-/// （レビュー指摘: rank-1 限定だったカバレッジの拡張）。
+/// （rank-1 限定でないカバレッジ）。
 fn cumprod_backward_case_along(
     x0: Tensor<f32>,
     w: Tensor<f32>,
@@ -2325,8 +2321,7 @@ fn cumprod_backward_matches_numeric_with_two_zeros() {
 /// `[2, 4, 3]` で軸 1（`outer=2`・`axis_len=4`・`inner=3`）を縮約軸に取り、
 /// `backend-cpu::scan` の lane 添字計算
 /// `idx_next = (o*axis_len+(a+1))*inner+i` を実際に経由する経路を
-/// 中央差分と突合する（レビュー指摘: rank-1 限定だったカバレッジの
-/// 拡張）。全 lane（`outer × inner` の各組）の軸 1 = 0 位置を零要素に
+/// 中央差分と突合する（rank-1 限定でないカバレッジ）。全 lane（`outer × inner` の各組）の軸 1 = 0 位置を零要素に
 /// 揃えることで、どの lane でも `L[a]=0 (a>=1)` が成り立ち、縮約軸方向
 /// の勾配ゼロ伝播（`first_zero_along_axis = 0`）を全 lane 一律で検証
 /// できるようにしている。
@@ -2365,8 +2360,8 @@ fn cumprod_backward_matches_numeric_with_inner_axis() {
     cumprod_backward_case_along(x0, w, 1, "cumprod dX (3d inner axis)", Some(0));
 }
 
-/// ⑨.5 `cumprod` backward のオーバーフロー×零遮断の相互作用回帰テスト
-/// （codex-review 指摘・PR #1819）。長い軸（`axis_len = 40`）の先頭を
+/// ⑨.5 `cumprod` backward のオーバーフロー×零遮断の相互作用回帰テスト。
+/// 長い軸（`axis_len = 40`）の先頭を
 /// 零要素、以降を `1e30`（`f32` 表現域には収まるが、`f64` でも十数個の連続積で表現域
 /// `1.8e308` を突破する規模）で埋める。素朴な浮動小数点乗算のままだと
 /// `S`（Horner 型再帰の後方累積）が零要素より後ろの区間で `inf` へ
@@ -2410,8 +2405,7 @@ fn cumprod_backward_no_nan_when_zero_blocks_overflowing_suffix() {
 }
 
 /// ⑨.6 同上のオーバーフロー×零遮断の相互作用を、複数の零要素を含む
-/// 長い軸で再確認する（codex-review 指摘の「複数零を含む回帰テスト」
-/// 要求への対応）。`axis_len = 50` に零要素を 2 箇所（先頭付近と中間）
+/// 長い軸で再確認する。`axis_len = 50` に零要素を 2 箇所（先頭付近と中間）
 /// 配置し、両方の零要素より後ろで一貫して勾配が厳密 `0.0`・かつ
 /// `NaN` が出現しないことを検証する。
 #[test]
@@ -2448,8 +2442,8 @@ fn cumprod_backward_no_nan_with_multiple_zeros_and_overflow() {
     }
 }
 
-/// ⑨.7 `cumprod` backward の suffix 積自体がオーバーフローする反例
-/// （codex-review P1 指摘・PR #1819）。`x = [0] + [2^-100]×11 +
+/// ⑨.7 `cumprod` backward の suffix 積自体がオーバーフローする反例。
+/// `x = [0] + [2^-100]×11 +
 /// [2^100]×11`（`axis_len = 23`）・`w = 1`（`loss = sum(cumprod(x))`）
 /// では、forward は全要素 `0.0`（先頭が零のため）だが、`S`（Horner
 /// 型後方再帰）を素朴な `f64` で計算すると軸後半の `2^100` の連続積で
@@ -2513,8 +2507,8 @@ fn cumprod_backward_no_overflow_when_suffix_product_diverges() {
 
 /// ⑨.8 上記と対称なケース: 軸前半が極端に大きい `2^100`、後半が
 /// 極端に小さい `2^-100`（`axis_len = 22`・零要素なし）で、`w` を
-/// 末尾のみ `1`（他は `0`）の one-hot にする。`旧実装`（素朴な `f64`
-/// アキュムレータ）はこのケースを 2 通りの経路で壊していた:
+/// 末尾のみ `1`（他は `0`）の one-hot にする。素朴な `f64`
+/// アキュムレータはこのケースを 2 通りの経路で壊す:
 /// `L`（先頭からの累積積。前半 11 個の `2^100` 連続積）が `f64`
 /// 表現域を超えて `inf` へ発散し、`S`（後半の `2^-100` 連続積からの
 /// 後方累積）は逆に `f64` 表現域の下限（アンダーフロー）を割って
@@ -2747,11 +2741,9 @@ fn interpolate_nearest_2d_leading_batch_axis_is_independent() {
 
 /// ⑤b 空の先頭軸（batch=0）を持つ入力を極端に大きい `size` へ
 /// interpolate する場合、forward・backward とも panic せず空勾配を
-/// 返すことを確認する（イシュー #1834 codex-review P1 是正:
-/// `grad::nearest_src_index_map` が `outer` に関わらず `sp_out_numel`
-/// 分の index 行を無条件確保していたため、`outer==0` のまま
-/// `size=[usize::MAX]` を渡すと capacity overflow で panic して
-/// いた）。`size` が大きいほど本来の不具合を再現しやすいが、テスト
+/// 返すことを確認する（`grad::nearest_src_index_map` が `outer` に関わらず
+/// `sp_out_numel` 分の index 行を無条件確保すると、`outer==0` のまま
+/// `size=[usize::MAX]` を渡したとき capacity overflow で panic する）。`size` が大きいほど本来の不具合を再現しやすいが、テスト
 /// 実行時間を抑えるため `usize::MAX` 自体を使う（backward が
 /// `outer==0` で早期 return するため実際には走査されない）。
 #[test]

@@ -1,5 +1,5 @@
 //! 正規化・再パラメータ 3 Op（`LocalResponseNorm`・`WeightNorm`・`SpectralNorm`）の `create_graph` 対応
-//! （イシュー #3794・親 #3727・設計 `docs/autodiff-higher-order-grad-decision.md` §36、実装記録 §57）。
+//! （設計 `docs/autodiff-higher-order-grad-decision.md` §36、実装記録 §57）。
 //!
 //! 親モジュール [`super`]（`create_graph.rs`）の `validate_ancestors`（入口検査
 //! [`validate_norm_reparam`]）・`replay_op`（forward 再生。公開 `Var::local_response_norm`／
@@ -16,16 +16,15 @@
 //!
 //! - `LocalResponseNorm`: `[N, C, inner]` へ畳み、`(n, inner)` の列ごとに `s = pow2ceil(max(max|x|,
 //!   √(|k|·size/|α|)))`。`x_s = x/s`、`d_s = k/s² + (α/size)·Σ_W x_s²`、
-//!   `dx = s^{-2β}·[g·d_s^{-β} − (2αβ/size)·x_s·Σ_{W'} g·x_s·d_s^{-β-1}]`。窓和は `Pad`（値 0）＋
-//!   ずらした `Narrow` の `Add`。前方窓 `W` と反転窓 `W'` は別々に作る（偶数 `size` で非対称）。
-//!   `s^{-2β}` は ±2^100 以下の 2 のべき乗チャンクへ分けて順に `Mul` する（forward の値に f32 の非正規数を
-//!   作らないため）。二階の逆伝播の cotangent はチャンクの積 `s^{-2β}` そのもの（真の偏微分）になるので、
-//!   それが f32 で表せない列（例 `s = 2^-80`・`β = −1` で `2^-160`）は第 2 軸で拒否する。
-//!   `α = 0` は `dx = g·k^{-β}` に縮退するので別分岐にする。
+//!   `dx = s^{-2β}·[g·d_s^{-β} − (2αβ/size)·x_s·Σ_{W'} g·x_s·d_s^{-β-1}]`。窓和は `Pad`（値 0）＋ずらした `Narrow` の `Add`。前方窓 `W` と反転窓 `W'` は
+//!   別々に作る（偶数 `size` で非対称）。`s^{-2β}` は ±2^100 以下の 2 のべき乗チャンクへ分けて順に
+//!   `Mul` する（forward の値に f32 の非正規数を作らないため）。二階の逆伝播の cotangent はチャンクの
+//!   積 `s^{-2β}` そのもの（真の偏微分）になるので、それが f32 で表せない列（例 `s = 2^-80`・
+//!   `β = −1` で `2^-160`）は第 2 軸で拒否する。`α = 0` は `dx = g·k^{-β}` に縮退するので別分岐にする。
 //! - `WeightNorm`: `dim` 軸を先頭へ寄せた `[groups, rest]` に正準化し、グループごとに
 //!   `v_s = v/s`、`n_s = ‖v_s‖`、`v̂ = v_s/n_s`、`dg = Σ(g_up⊙v̂)`、
-//!   `dv = (g/(n_s·s))·(g_up − dg·v̂)`。`g`（パラメータ）は子テープ上の `Var` のまま使い、
-//!   v と g の混合二階項を保つ。`dv` と `dg` の 2 出力を `v`・`g` の両方へ蓄積する。
+//!   `dv = (g/(n_s·s))·(g_up − dg·v̂)`。`g`（パラメータ）は子テープ上の `Var` のまま使い、v と g の混合二階項を
+//!   保つ。`dv` と `dg` の 2 出力を `v`・`g` の両方へ蓄積する。
 //! - `SpectralNorm`: `u`・`v` は forward 時点の非追跡スナップショットで、**power iteration は定数扱い**
 //!   （再生も `create_graph` も状態を進めない。#3767 の承認）。ホスト定数 `P[i,j] = u_i·v_j`（W と
 //!   同じ並び）と `s = pow2ceil(max|W|)` から `W_s = W/s`、`σ_s = Σ(W_s⊙P)`、`Ŵ = W_s/σ_s`、
@@ -51,7 +50,7 @@
 //!   `eval/scalar.rs` の VJP 係数・`cot·係数` の積・チャンクの `Mul` を逆順にたどる cotangent）を f32 で
 //!   再現した `V_str` で求め、`(|V_str − V| + coeff·M)` が絶対 1e-5 未満か相対の半分以内でない要素が 1 つでも
 //!   あれば拒否する（`loss_class.rs::struct_check` と同じ形。tolerance 定数は変えない）。f32 の forward 値・
-//!   VJP 係数に `±inf` が 1 つでもあれば（逆伝播は全要素に `cot·係数` を作るので `0·inf = NaN`）拒否する。
+//!   VJP 係数に `±inf` が 1 つでもあれば（要素数 0 でない cotangent に掛かる係数だけでなく、逆伝播は全要素に `cot·係数` を作るので `0·inf = NaN`）拒否する。
 //! - **NaN の到達範囲**: NaN は伝播させるが、NaN の届かない有限の要素は検査なしで通さない。到達範囲は
 //!   f32 の再現と参照の両方に NaN を伝播させて構造の演算そのもので決め、判定が外すのは両方が NaN の要素
 //!   だけ（片側だけ NaN は拒否。forward の NaN の位置の一致は [`same_nan`]）。LRN は NaN を含む列でも
@@ -63,17 +62,17 @@
 //!   （§57.2）。参照の NaN は入力の NaN への依存（[`Rf`] の taint）を持ち、演算で生まれた NaN は外さない。
 //! - **ホストの 1 階**（[`host_nonfinite_check`]。全分岐・構造を積む前）: 非有限は、入力の NaN が届く
 //!   位置の NaN だけを伝播として通し、有限の入力から演算で生まれた非有限（f32 の積の overflow・`0·inf`）は
-//!   拒否する。
-//!   走査量（f32 の再現 1 系統が回す内側ループの反復回数。LRN は seed ごとの反転窓 × 前方窓の二重走査を
-//!   含む。[`lrn_judge_cost`] 等）が `2^27` を超える入力は計算量の fail-closed として拒否する。構造を積んだ
-//!   後の 1 階の値の照合（[`shadow_check`]）も残す。
-//!   SpectralNorm の照合の見積りは `Lin` の上界 + ホスト側の丸めの上界（[`sn_shadow_bound`]）で、出せない
-//!   ときだけ従来の `rounding_coeff(N+4)·m_abs`（#4081。docs の決定記録 §81.9）。
-//!   LRN の総括判定（第 2 軸）は、[`Rf`] の見積りが拒否した要素だけを [`Lin`] の上界で評価し直し、どちらかが閾値内なら
-//!   受理する（either 受理。[`lrn_col_judge`]。条件内のテンソルだけ［[`lrn_use_lin`]］。冪は `Lin` の `powf` の規則
-//!   〔#4084〕、複数の寄与の蓄積は順序に依らない [`Num::total`]。#4088・§81.11）。`α = 0` の分岐は `f` を f32 へ丸めた
-//!   誤差の定数の事象（[`Lin::k`]）と [`lrn_alpha0_shadow_bound`] で見積もる。一般の分岐の照合は、ホストの f64 の
-//!   `powf` の精度の仮定が要るため従来の `rounding_coeff(nt_f + nt_r + 4)·m_abs` のまま据え置く（§81.11.5）。
+//!   拒否する。走査量（f32 の再現 1 系統が回す内側ループの反復回数。LRN は seed ごとの反転窓 × 前方窓の
+//!   二重走査を含む。[`lrn_judge_cost`] 等）が `2^27` を超える入力は計算量の fail-closed として拒否する。
+//!   構造を積んだ後の 1 階の値の照合（[`shadow_check`]）も残す。SpectralNorm の照合の見積りは `Lin` の
+//!   上界 + ホスト側の丸めの上界（[`sn_shadow_bound`]）で、出せないときだけ `rounding_coeff(N+4)·m_abs`
+//!   （docs の決定記録 §81.9）。
+//! - **LRN の総括判定（第 2 軸）**: [`Rf`] の見積りが拒否した要素だけを [`Lin`] の上界で評価し直し、
+//!   どちらかが閾値内なら受理する（either 受理。[`lrn_col_judge`]。条件内のテンソルだけ［[`lrn_use_lin`]］。
+//!   冪は `Lin` の `powf` の規則、複数の寄与の蓄積は順序に依らない [`Num::total`]。§81.11）。`α = 0` の分岐は
+//!   `f` を f32 へ丸めた誤差の定数の事象（[`Lin::k`]）と [`lrn_alpha0_shadow_bound`] で見積もる。
+//!   一般の分岐の照合は、ホストの f64 の `powf` の精度の仮定が要るため `rounding_coeff(nt_f + nt_r + 4)·m_abs`
+//!   のまま据え置く（§81.11.5）。
 //! - 拒否は `AutodiffError::Backward`。`backward_create_graph` のロールバックで `child` は空へ戻り、
 //!   安全な入力で再試行できる。
 //!
@@ -183,7 +182,7 @@ fn shadow_check(
 }
 
 // ---------------------------------------------------------------------
-// 総括判定・第 2 軸の本体: 二階の各要素の f32 再現（PR #3950 の codex 指摘の類型を 1 つに寄せる）
+// 総括判定・第 2 軸の本体: 二階の各要素の f32 再現
 // ---------------------------------------------------------------------
 //
 // 3 Op の構造は、二階（子テープの `backward`）で forward の中間値と VJP 係数・cotangent を f32 で
@@ -199,11 +198,10 @@ fn shadow_check(
 //   `grad.rs` の `cot·係数` の積・チャンクの `Mul` を逆順にたどる cotangent）を同じ順に f32 で再現した値。
 //
 // 構造は f32 の値から離散量（符号・マスク・分岐）を決めない（スケール指数・窓・グループ分けはホストの
-// V2 定数で、`V_str` もそれを共有して正しい）。要素数 0 でない cotangent に掛かる係数だけでなく、
-// 逆伝播は全要素に `cot·係数` を作るので、f32 の forward 値・VJP 係数が 1 つでも `±inf` なら `V_str` は
-// NaN になる（`0·inf`）。これは forward の再現で `±inf` を見つけた時点で拒否する。入力の NaN は f32 と
-// 参照の両方に同じ演算で伝播させ（forward で位置が一致することを [`same_nan`] で確かめる）、両方が NaN の
-// 要素だけを判定から外す（[`entry_check`]）。
+// V2 定数で、`V_str` もそれを共有して正しい）。逆伝播は全要素に `cot·係数` を作るので、f32 の forward 値・
+// VJP 係数が 1 つでも `±inf` なら `V_str` は NaN になる（`0·inf`）。これは forward の再現で `±inf` を
+// 見つけた時点で拒否する。入力の NaN は f32 と参照の両方に同じ演算で伝播させ（forward で位置が一致する
+// ことを [`same_nan`] で確かめる）、両方が NaN の要素だけを判定から外す（[`entry_check`]）。
 
 // 総括判定の走査量の上限 `JUDGE_BUDGET` は `judge.rs` に集約した（#4086・§83.2）。走査量は f32 の再現
 // （`V_str`）1 系統が回す内側ループの反復回数で数え（[`lrn_judge_cost`]・[`wn_judge_cost`]・
@@ -2970,7 +2968,7 @@ mod tests {
         assert!(nan > 0);
     }
 
-    /// Codex 指摘（PR #3950・未解決スレッド）の入力で、f32 再現がスケール復元の cotangent の
+    /// f32 再現がスケール復元の cotangent の
     /// underflow（2^-60·2^-100 = 2^-160 → 0）を再現し、判定が拒否することを直接確かめる。
     #[test]
     fn lrn_emulation_sees_scale_restoration_cotangent_underflow() {
@@ -3080,7 +3078,7 @@ mod tests {
     }
 
     /// NaN を含む LRN の列の分類。全窓 NaN でも偶数 size・`β = −1`（`b = d^0 = 1`）では二階に有限の経路が
-    /// 残る（Codex P1・Bugbot の入力）ので外さず、奇数 size の同じ入力（P2）は全要素 NaN なので外す。
+    /// 残るので外さず、奇数 size の同じ入力は全要素 NaN なので外す。
     #[test]
     fn lrn_col_scan_classifies_nan_columns() {
         let x = [f32::NAN, 1e30];
@@ -3120,7 +3118,7 @@ mod tests {
     }
 
     /// 走査量が forward の窓和（`win_sum`）と `lrn_col_rev` の seed ごとのループ（初期化・反転窓・二重走査・
-    /// 戻し）・判定の反復回数を下回らないこと、Codex の入力（`C = 4096`・`size = 8191`）が上限を超えること（二重走査を数える）。
+    /// 戻し）・判定の反復回数を下回らないこと、`C = 4096`・`size = 8191` の入力が上限を超えること（二重走査を数える）。
     #[test]
     fn judge_cost_counts_inner_loops() {
         for c in [1usize, 2, 3, 5, 8, 17] {
@@ -5513,7 +5511,7 @@ mod tests {
     /// `Lin` の上界を 0 に壊すと失敗する（変異確認: `Lin::bound` を 0 にして実測。決定記録 §81.11）。
     #[test]
     fn lrn_col_judge_lin_still_rejects_probes() {
-        // 相殺（PR #3950 の対角係数。x = 2^-33・k = 1e-28・up = 0）。
+        // 相殺（対角係数。x = 2^-33・k = 1e-28・up = 0）。
         let col = LrnProdCol::new(&[(-33f32).exp2()], &[0.0], 1, 1.0, 0.5, 1e-28);
         assert_eq!(col.verdicts(), (false, false), "相殺の入力は拒否のまま");
         // スケール復元の cotangent の underflow（x = 2^-80・β = −1・k = 0・α = 1e36）。

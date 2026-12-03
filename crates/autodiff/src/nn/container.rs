@@ -1,71 +1,38 @@
-//! `ModuleList`／汎用 `Sequential` コンテナ（イシュー #1759・親 #1617）。
+//! `ModuleList`／汎用 `Sequential`／`ModuleDict` コンテナと `summary`。
 //!
-//! [`crate::nn::module::Module`] trait の `set_training`／`training`
-//! doc（イシュー #1758）が「モードの正はコンテナ（当時は
-//! `fandhe_ai_facade::compat::sequential::Sequential`・将来の
-//! `ModuleList`／汎用 `Sequential`）が保持するフラグ」と明記していた
-//! 汎用コンテナを本イシューで実装する。PyTorch `nn.ModuleList`／
-//! `nn.Sequential` 相当。
+//! [`crate::nn::module::Module`] trait の `set_training`／`training` doc が
+//! 「モードの正はコンテナが保持するフラグ」と定める汎用コンテナの実装。
+//! PyTorch `nn.ModuleList`／`nn.Sequential`／`nn.ModuleDict` 相当。
 //!
 //! # 配置（REQ-9・facade は薄いラッパーに徹する）
 //!
-//! `fandhe_ai::facade` は `Module` trait を公開していない
-//! （`docs/compat-api-scope.md` §0）ため、`Box<dyn Module>` を受ける
-//! 汎用コンテナは facade からは構築できない。したがって本コンテナは
+//! `fandhe_ai::facade` は `Module` trait を公開していない（`docs/compat-api-scope.md` §0）ため、
+//! `Box<dyn Module>` を受ける汎用コンテナは facade からは構築できない。そこで本コンテナは
 //! 内部クレート `fandhe_ai_autodiff::nn` に置き、
-//! [`fandhe_ai_facade::compat::sequential::Sequential`]（レイヤー種別を
-//! Linear／活性化関数の閉集合〈`docs/compat-api-scope.md` §1〉に限定した
-//! ビルダー）は本モジュールの [`Sequential`] を `inner` として合成する
-//! 薄いラッパーへ再構成した（本イシュー）。両者はパスが異なるため
-//! 名前は衝突しない（`fandhe_ai_autodiff::nn::Sequential` と
-//! `fandhe_ai_facade::compat::Sequential`）。`fandhe_ai_autodiff::
-//! compat::Sequential`（#411 で `facade` へ移設済みの非推奨シム）とも
-//! 別物であり、本イシューの対象外（触れない）。
+//! [`fandhe_ai_facade::compat::sequential::Sequential`]（レイヤー種別を Linear／活性化関数の
+//! 閉集合〈`docs/compat-api-scope.md` §1〉に限定したビルダー）は本モジュールの [`Sequential`] を
+//! `inner` として合成する薄いラッパーである。パスが異なるため名前は衝突しない
+//! （`fandhe_ai_autodiff::nn::Sequential` と `fandhe_ai_facade::compat::Sequential`）。
+//! `fandhe_ai_autodiff::compat::Sequential`（facade へ移設済みの非推奨シム）とは別物。
 //!
-//! # facade との関係（実施済み: イシュー #2338・2026-09-29 承認）
+//! # facade との関係
 //!
 //! 本モジュールの `ModuleList`／`Sequential`／`ModuleDict`／`summary` は facade から
-//! 再エクスポートしない。facade は案 B（`docs/facade-nn-module-exposure-decision.md`
-//! §15・§19）に従い、独自の `nn::{ModuleList, Sequential, ModuleDict, summary}` を
-//! 新設して facade 側で子を直接保持しており、autodiff の型は公開面に現れない。
-//! 以下は #2134 時点（承認前）の判断記録で、当時の理由として残す。
-//!
-//! 当時の判断: `ModuleList`／`Sequential`（本モジュール）は facade から
-//! 再エクスポートしない（`Module` trait 自体が非公開のため使途がなく、
-//! `crates/facade/tests/api_surface.rs` の走査対象を増やさない）。
-//!
-//! イシュー #2134（親 #2131）で追加した [`ModuleDict`]（PyTorch
-//! `nn.ModuleDict` 相当）・[`summary`] 自由関数（PyTorch
-//! `print(model)` 相当の簡易表示）も同じ理由で非公開のままとする。
-//! イシュー本文が挙げる facade 公開面の拡張（`Module::named_modules`／
-//! `Module::parameter_count`・`ModuleDict`・`summary` の再エクスポート）
-//! は、(a) #2134・親 #2131 とも承認コメントが確認できない、(b) facade
-//! が `Module` trait 自体を公開していないため `Box<dyn Module>` を
-//! 受ける `ModuleDict`・`&dyn Module` を受ける `summary` は #2133
-//! （`Module` trait の facade 公開）完了まで意味を成さない、(c) 既存
-//! ガード `nn_mod_declares_only_rnn_submodule`（`crates/facade/tests/
-//! api_surface.rs`）が facade `nn/mod.rs` の公開宣言を `pub mod rnn;`
-//! 1 件へ固定している、という 3 点により本イシューでは実施しない
-//! （`docs/compat-feature-gap.md` 追補・`crates/facade/tests/
-//! api_surface.rs` の否定ガードで固定する）。承認取得後の実施形は
-//! #2133 完了後の `crates/facade/src/nn/mod.rs` 再エクスポート、または
-//! `fandhe_ai_facade::compat::Sequential::parameter_count()`／
-//! `summary()` の薄い委譲のいずれかを想定する（後続 issue で判断）。
-//! 実施結果: facade 側の鏡写しで公開済み（#2338）。`compat::Sequential` への
-//! 委譲は未実施。
+//! 再エクスポートしない。facade は案 B（`docs/facade-nn-module-exposure-decision.md` §15・§19）に
+//! 従い、独自の `nn::{ModuleList, Sequential, ModuleDict, summary}` を新設して facade 側で
+//! 子を直接保持しており、autodiff の型は公開面に現れない。
+//! `compat::Sequential` への委譲も未実施（再エクスポートしない当初の理由は
+//! `docs/compat-feature-gap.md` 追補参照。facade の `Module` 公開後は当初の理由の一部が当てはまらない）。
 //!
 //! # ネストの限界（既知の制限。解消は行わない）
 //!
-//! `fandhe_ai_facade::compat::sequential::Sequential` の学習契約
-//! （`bind`／`trainable_parameters`／`apply_parameters`・
-//! `init_device_param_store` 等のデバイス常駐経路）は最上位の
-//! `as_linear()`／`as_conv2d()`／`as_conv1d()`（イシュー #1770）のみを
-//! 見る。本モジュールの `Sequential`／`ModuleList` をネストして構築
-//! した `Box<dyn Module>` を compat 層へ積んだ場合、ネスト内部の
-//! `Linear`／`Conv2d`／`Conv1d` は上記フックが `None` を返すため学習
-//! 可能パラメータとして認識されない。facade は本モジュールの型を構築する経路を
-//! 公開していないが、`compat::Sequential::add_module`（#2398）で包んだ facade
-//! コンテナを積めるようになったため、型付きアクセサに当たらないパラメータ持ち層は
+//! `fandhe_ai_facade::compat::sequential::Sequential` の学習契約（`bind`／`trainable_parameters`／
+//! `apply_parameters`・`init_device_param_store` 等のデバイス常駐経路）は最上位の
+//! `as_linear()`／`as_conv2d()`／`as_conv1d()` のみを見る。本モジュールの `Sequential`／`ModuleList` を
+//! ネストした `Box<dyn Module>` を compat 層へ積むと、ネスト内部の `Linear`／`Conv2d`／`Conv1d` は
+//! 上記フックが `None` を返すため学習可能パラメータとして認識されない。facade は本モジュールの型を
+//! 構築する経路を公開していないが、`compat::Sequential::add_module`（#2398）で包んだ facade
+//! コンテナを積めるため、型付きアクセサに当たらないパラメータ持ち層は
 //! `first_untracked_parametric_layer` が学習経路で fail-closed に拒否する
 //! （`docs/facade-nn-module-exposure-decision.md` §17）。
 
@@ -240,38 +207,26 @@ impl Module for ModuleList {
         }
     }
 
-    /// [`Module::set_requires_grad`] の実装（イシュー #2137。レビュー
-    /// 是正 PR #2234: 集約判定を `any` へ修正し、ロールバックを
-    /// 再帰的な子別スナップショット方式へ変更）。全子 `Module` へ
-    /// 層順に伝播する。`Module::load_state_dict`（本ファイル冒頭 doc が
-    /// 参照する `module.rs`）と同型の**ベストエフォート・ロールバック**:
-    /// 子の 1 つが `Err` を返した場合、それより前に適用済みの子
-    /// **と失敗した子自身**（`0..=index`。逆順。P1 是正・#2234 レビュー
-    /// 指摘 `PRRT_kwDOTuUCJc6lE8Gn`）を元の状態へ戻す（`freeze()` が
-    /// 途中で失敗しても「一部の層だけ凍結された」状態を残さない意図。
+    /// [`Module::set_requires_grad`] の実装。全子 `Module` へ層順に伝播する。
+    /// `Module::load_state_dict`（本ファイル冒頭 doc が参照する `module.rs`）と同型の
+    /// **ベストエフォート・ロールバック**: 子の 1 つが `Err` を返した場合、それより前に
+    /// 適用済みの子 **と失敗した子自身**（`0..=index`。逆順）を元の状態へ戻す
+    /// （`freeze()` が途中で失敗しても「一部の層だけ凍結された」状態を残さない。
     /// `Module::set_requires_grad` 既定実装 doc「fail-closed」節参照）。
-    /// 個々のロールバックが失敗しても打ち切らず、残りの子のロール
-    /// バックは続行する（1 子が復元不能でも、それより前の適用済みの
-    /// 子まで未復元のまま諦めない）。
+    /// 個々のロールバックが失敗しても打ち切らず、残りの子のロールバックは続行する。
     ///
-    /// # 入れ子コンテナの混在状態（P1 是正・#2234 レビュー指摘）
+    /// # 入れ子コンテナの混在状態
     ///
-    /// 子が入れ子の `ModuleList`／`Sequential`（[`Module::
-    /// as_module_list`] が `Some` を返す）または `ModuleDict`
-    /// （[`Module::as_module_dict`] が `Some` を返す。第 2 ラウンドの
-    /// レビュー是正・cursor\[bot\] `PRRT_kwDOTuUCJc6lE80z`）である場合、
-    /// その子は内部に混在状態（一部凍結・一部解凍）を持ちうる。単純に
-    /// 集約 bool 1 つをスナップショットして `set_requires_grad(bool)` で
-    /// 復元すると、復元時に子の全孫へ同一値が強制され混在状態を破壊
-    /// してしまう（旧実装の fail-closed 契約違反）。このため
-    /// `snapshot_requires_grad` で子孫の bool を末端層単位まで再帰的に
-    /// スナップショットし、`restore_requires_grad` で同じ構造をたどって
-    /// 1 つずつ復元する（`RequiresGradSnapshot::Nested`／`NestedDict` の
-    /// 子数が実行時の子数と一致しない場合は形状不一致として
-    /// `InvalidArgument` を返す。ロールバック中に構造が変わることは
-    /// 通常起こらないが、fail-closed のため検査する）。ロールバック
-    /// 自体が失敗した場合は、その旨を明示した `InvalidArgument` を
-    /// 返す（`load_state_dict` と同じ方針）。
+    /// 子が入れ子の `ModuleList`／`Sequential`（[`Module::as_module_list`] が `Some`）
+    /// または `ModuleDict`（[`Module::as_module_dict`] が `Some`）の場合、その子は内部に
+    /// 混在状態（一部凍結・一部解凍）を持ちうる。集約 bool 1 つをスナップショットして
+    /// `set_requires_grad(bool)` で復元すると、子の全孫へ同一値が強制され混在状態を
+    /// 破壊してしまう。このため `snapshot_requires_grad` で子孫の bool を末端層単位まで
+    /// 再帰的にスナップショットし、`restore_requires_grad` で同じ構造をたどって 1 つずつ
+    /// 復元する（`RequiresGradSnapshot::Nested`／`NestedDict` の子数が実行時の子数と
+    /// 一致しなければ `InvalidArgument`。ロールバック中に構造が変わることは通常ないが
+    /// fail-closed のため検査する）。ロールバック自体が失敗した場合は、その旨を明示した
+    /// `InvalidArgument` を返す（`load_state_dict` と同じ方針）。
     fn set_requires_grad(&mut self, requires_grad: bool) -> Result<(), AutodiffError> {
         // 適用前の状態を層順に再帰的スナップショットとして記録する
         // （ロールバック用）。`Module::requires_grad`（既定 `true`）は
@@ -286,8 +241,7 @@ impl Module for ModuleList {
         for (index, module) in self.modules.iter_mut().enumerate() {
             if let Err(err) = module.set_requires_grad(requires_grad) {
                 // 適用済みの子（`0..index`）に加え、失敗した子自身
-                // （`index`）も逆順に元の状態へ戻す（P1 是正・#2234
-                // レビュー指摘 `PRRT_kwDOTuUCJc6lE8Gn`）。`Module` は外部
+                // （`index`）も逆順に元の状態へ戻す。`Module` は外部
                 // 実装可能で「エラーを返したら状態を変更しない」契約を
                 // 持たないため、複数内部パラメータを順に変更するカスタム
                 // 複合層では、エラーを返した子自身が部分適用状態
@@ -297,9 +251,8 @@ impl Module for ModuleList {
                 //
                 // 1 子のロールバックが失敗しても、そこで打ち切らず
                 // 残りの子（`0..rollback_index`）のロールバックは続行
-                // する（是正。復元不能な子が 1 つあるからといって、
-                // それより前の適用済みの子——是正前の実装が確実に
-                // 復元していた範囲——まで未復元のまま諦めるのは
+                // する（復元不能な子が 1 つあるからといって、
+                // それより前の適用済みの子まで未復元のまま諦めるのは
                 // 「全体ロールバック」契約に反する）。失敗した
                 // ロールバックはすべて集約してエラーメッセージへ含める。
                 let mut rollback_failures: Vec<String> = Vec::new();
@@ -328,41 +281,21 @@ impl Module for ModuleList {
     }
 
     /// パラメータを持つ子が 1 つでも `true` を返せば `true`
-    /// （[`Module::requires_grad`] の複合層契約「子が 1 つでも `true`
-    /// なら `true`」どおり）。子が 1 つも無い、またはどの子も
-    /// パラメータを持たない場合は `true` を返す（`any` の空列に対する
-    /// 数学的な既定は `false` だが、[`Module::requires_grad`] 既定実装
-    /// doc の「既定 `true`。パラメータを持たない層は状態を保持しない
-    /// ため `freeze()` 後も `true` のまま」契約に合わせる——`ModuleList`
-    /// 自体もパラメータを持たない空コンテナのときは同じ契約に従うべき
-    /// であり、素の `any` の空列既定 `false` を採用すると、空の
-    /// `ModuleList`／`Sequential` だけ「常に凍結扱い」という他の無状態層
-    /// と矛盾する挙動になる）。
+    /// （[`Module::requires_grad`] の複合層契約「子が 1 つでも `true` なら `true`」どおり）。
+    /// 子が 1 つも無い、またはどの子もパラメータを持たない場合は `true` を返す
+    /// （[`Module::requires_grad`] 既定実装 doc の「既定 `true`。パラメータを持たない層は
+    /// 状態を保持しないため `freeze()` 後も `true` のまま」契約に合わせる。素の `any` の
+    /// 空列既定 `false` だと、空の `ModuleList`／`Sequential` だけ「常に凍結扱い」になり
+    /// 他の無状態層と矛盾する）。
     ///
-    /// # 是正記録（P1・#2234 レビュー指摘）
+    /// # 無状態層の除外
     ///
-    /// 旧実装は `all`（全子が `true` の場合のみ `true`。空列は `true`）
-    /// だったが、上記 doc の公開契約（「子が 1 つでも `true` なら
-    /// `true`」）と逆であり、一部凍結・一部解凍の `ModuleList`／
-    /// `Sequential` が誤って `false` を返す不具合だった。`any` へ修正
-    /// する際、空列既定は `Module::requires_grad` の無状態層契約を
-    /// 保つため `all` と同じ `true` のまま変更していない。
-    ///
-    /// # 是正記録（P1・Cursor Bugbot 指摘・PR #2234 review thread
-    /// `PRRT_kwDOTuUCJc6lEbAQ`）
-    ///
-    /// 単純な `any` 集約は、`Relu` 等パラメータを持たない層
-    /// （[`Module::requires_grad`] 既定実装により常に `true` を返す）を
-    /// 無条件に集約対象へ含めてしまうため、典型的な
-    /// `Linear → Relu → Linear` 構成では、両 `Linear` を `freeze()` して
-    /// 全パラメータ leaf が凍結済みでも `Relu` の既定 `true` に引きずら
-    /// れて全体が `true`（trainable）と誤って報告される不具合があった。
-    /// 是正: [`Module::parameter_count`]（`named_parameters` を再帰的に
-    /// 数える）でパラメータを 1 つも持たない子（無状態層。入れ子コン
-    /// テナの場合は子孫すべてが無状態のケースを含む）を集約対象から
-    /// 除外し、パラメータを持つ子のみで `any` を取る。パラメータを持つ
-    /// 子が 1 つも無ければ（無状態層のみ、または空列）上記「無状態層は
-    /// 既定 `true`」契約に従い `true` を返す。
+    /// `Relu` 等パラメータを持たない層（[`Module::requires_grad`] 既定実装により常に
+    /// `true`）を集約に含めると、`Linear → Relu → Linear` で両 `Linear` を `freeze()` しても
+    /// 全体が `true`（trainable）と誤報告される。そこで [`Module::parameter_count`]
+    /// （`named_parameters` を再帰的に数える）が 0 の子（入れ子コンテナは子孫すべてが
+    /// 無状態の場合を含む）を集約対象から除外し、パラメータを持つ子のみで `any` を取る。
+    /// パラメータを持つ子が 1 つも無ければ（無状態層のみ、または空列）`true` を返す。
     fn requires_grad(&self) -> bool {
         let mut saw_param_bearing_child = false;
         for module in &self.modules {
@@ -430,8 +363,7 @@ impl Module for ModuleList {
 }
 
 /// 子の列を [`RequiresGradSnapshot`] の子スナップショット列へ復元する共有ロジック
-/// （`ModuleList`／`ModuleDict` の [`Module::restore_requires_grad_snapshot`] 本体。
-/// P1 是正・codex-review 指摘 `PRRT_kwDOTuUCJc6lFh9N`）。
+/// （`ModuleList`／`ModuleDict` の [`Module::restore_requires_grad_snapshot`] 本体）。
 ///
 /// 子数が一致しなければ fail-closed で `InvalidArgument`（ロールバック中に構造が変わる
 /// ことは通常ないが、想定外の構成変化を静かに無視しないため検査する）。子の 1 つが
@@ -440,7 +372,7 @@ impl Module for ModuleList {
 /// `ModuleList::set_requires_grad` のロールバック失敗集約〈`"module {index} ({err})"`〉と
 /// 揃える）。子の復元は各子の [`Module::restore_requires_grad_snapshot`] 経由で行うため、
 /// 別クレートのコンテナ（`fandhe-ai` の facade アダプタ）が内側の混在状態を葉単位で
-/// 復元できる（PR #2426 P1 是正・2026-09-29 ユーザー承認）。
+/// 復元できる。
 fn restore_children<'a, I>(
     owner: &str,
     expected_len: usize,
@@ -554,8 +486,7 @@ impl From<ModuleList> for Sequential {
 }
 
 impl Module for Sequential {
-    /// `fandhe_ai_facade::compat::sequential::Sequential::forward`
-    /// （旧実装。イシュー #1044 の Linear→ReLU 融合先読み走査）を移設。
+    /// Linear→ReLU 融合先読み走査。
     /// `Linear` 層に出会うたび次層が `ReLU` かを先読みし、実際に続く
     /// 場合のみ `LinearVars::forward_with_activation(.., Activation::
     /// Relu)`（1 ノード・1 カーネル起動）へ結線して `ReLU` 層自体の
@@ -572,7 +503,7 @@ impl Module for Sequential {
                 let fuse_relu = layers.get(i + 1).is_some_and(|next| next.as_relu());
                 let bound = linear.bind(tape);
                 // 再パラメータ化済み（イシュー #3048）は補助葉 g を登録し有効重みを再構成する。
-                // 非再パラメータ化は従来と bit 同一（`forward_bound` が従来経路へ委譲）。
+                // 非再パラメータ化は `forward_bound` が従来経路へ委譲し bit 同一。
                 let g = linear.bind_weight_norm_g(tape);
                 current = linear.forward_bound(&bound, g.as_ref(), &current, fuse_relu)?;
                 i += if fuse_relu { 2 } else { 1 };
@@ -646,8 +577,7 @@ impl Module for Sequential {
         self.inner.restore_requires_grad_snapshot(snapshot)
     }
 
-    /// `self.inner`（`ModuleList`）を返す（P1 是正・#2234 レビュー指摘。
-    /// `ModuleList::as_module_list` doc 参照）。`Sequential` は `inner`
+    /// `self.inner`（`ModuleList`）を返す（`ModuleList::as_module_list` doc 参照）。`Sequential` は `inner`
     /// の薄いラッパーであり、混在状態のスナップショット・ロールバック
     /// 対象は `inner` 側に存在するため、こちらへそのまま委譲する。
     fn as_module_list(&self) -> Option<&ModuleList> {
@@ -889,15 +819,13 @@ impl Module for ModuleDict {
             .collect()
     }
 
-    /// [`Module::set_requires_grad`] の実装（P1 是正・#2234 レビュー
-    /// 指摘 `PRRT_kwDOTuUCJc6lE8Gg`／cursor\[bot\] `PRRT_kwDOTuUCJc6lE80z`。
-    /// イシュー #2137）。`ModuleList::set_requires_grad` と同じ伝播・
+    /// [`Module::set_requires_grad`] の実装。`ModuleList::set_requires_grad` と同じ伝播・
     /// 集約・ロールバック処理（`snapshot_requires_grad`／
     /// `restore_requires_grad`）を再利用する: 挿入順に全子 `Module` へ
     /// 伝播するベストエフォート・ロールバック方式で、子の 1 つが `Err`
     /// を返した場合はそれより前に適用済みの子 **と失敗した子自身**
     /// （`0..=index`。`ModuleList::set_requires_grad` の同ロールバック
-    /// 範囲是正〈review thread `PRRT_kwDOTuUCJc6lE8Gn`〉と同じ理由）を
+    /// 範囲と同じ理由）を
     /// 逆順に元の状態へ戻す。
     fn set_requires_grad(&mut self, requires_grad: bool) -> Result<(), AutodiffError> {
         // 適用前の状態を層順（挿入順）に再帰的スナップショットとして
@@ -1019,8 +947,7 @@ fn short_type_name(full: &str) -> &str {
 }
 
 /// `module`（および子孫を持つ場合はその全体）の構造を人間可読な文字列
-/// へ整形する（PyTorch `print(model)` 相当の簡易表示。イシュー
-/// #2134）。
+/// へ整形する（PyTorch `print(model)` 相当の簡易表示）。
 ///
 /// # 出力形式
 ///
@@ -1031,39 +958,19 @@ fn short_type_name(full: &str) -> &str {
 /// 末尾に `"Submodules: {[Module::named_modules] の要素数}\n"`・
 /// `"Total parameters: {[Module::parameter_count]}\n"` を追加する。
 ///
-/// 入出力 shape 推定・`extra_repr` 相当（`in_features` 等の属性表示）
-/// は対象外（イシュー本文のスコープ外指定）。型名は
-/// [`Module::type_name`] をモジュール非公開のヘルパー（型パスの最終
-/// セグメントのみを残す縮約）で短縮したものを使う。
+/// 入出力 shape 推定・`extra_repr` 相当は対象外。型名は [`Module::type_name`] を
+/// 型パスの最終セグメントへ縮約したものを使う。
 ///
-/// # 循環・重複ノードの扱い（イシュー #2134 codex-review 指摘。
-/// PR #2231）
+/// # 循環・重複ノードの扱い
 ///
-/// `write_module`（本関数直下の再帰本体）は [`Module::named_modules`] と同じ理由
-/// （`Module::children` の実装者が自身や既出の `Module` を任意に
-/// 返せる）で無限再帰しうる。本関数は [`Module::named_modules`]
-/// （`collect_named_modules`）と同じ 2 段階の判定方式（祖先限定の
-/// 循環検出＋ゼロサイズ型を除くグローバル共有 dedup）を使う
-/// （`.claude/rules/security.md` A03・本番経路 panic 禁止の方針に
-/// 合わせる）。
-///
-/// **ZST をグローバル dedup から除外する理由・型名を同一性キーに
-/// 含める理由（イシュー #2134 codex-review／Bugbot 指摘・PR #2231
-/// 是正）**: データポインタ単独のグローバル訪問済み集合を無条件適用
-/// すると、ZST（`Relu`・`Gelu` 等）を `Box` へ格納した際に複数
-/// インスタンスがアロケータの well-known dangling address を共有
-/// しうるため、`Sequential` に同種の ZST 活性化層を複数積んだ場合に
-/// 後続レイヤーを「既出」と誤判定して出力から欠落させる。さらに、
-/// データポインタ単独では `MultiheadAttention { q_proj: Linear,
-/// ... }` のような複合 `Module` で、ルート自身と最初の子フィールド
-/// （先頭に配置されうる）のデータポインタが異なる型でありながら
-/// 数値としては一致しうるため、祖先限定の循環検出単独でも最初の子を
-/// 「ルート自身の既出」と誤判定して子孫ごと欠落させる。本関数は
-/// [`Module::named_modules`]（`collect_named_modules`）と同じ
-/// `(データポインタ, 型名)` の組（`crate::nn::module::NodeKey`）を
-/// 同一性キーとして使い、ZST は祖先限定の循環検出のみで保護し
-/// グローバル dedup の対象からは外す（詳細は [`Module::named_modules`]
-/// の「循環・重複ノードの扱い」節参照）。
+/// `write_module`（再帰本体）は [`Module::children`] が自身や既出の `Module` を返しうるため
+/// 無限再帰しうる。[`Module::named_modules`]（`collect_named_modules`）と同じ 2 段階の判定
+/// （祖先限定の循環検出＋ZST を除くグローバル共有 dedup）で防ぐ（`.claude/rules/security.md` A03・
+/// 本番経路 panic 禁止）。同一性キーは `(データポインタ, 型名)`（`crate::nn::module::NodeKey`）。
+/// データポインタ単独だと、ZST（`Relu`・`Gelu` 等）が dangling address を共有して同種の層を
+/// 「既出」と誤判定して欠落させ、複合 `Module` ではルートと先頭の子フィールドのポインタが
+/// 一致しうる。ZST は祖先限定の循環検出のみで保護する（詳細は [`Module::named_modules`] の
+/// 「循環・重複ノードの扱い」節）。
 pub fn summary(module: &dyn Module) -> String {
     let mut out = String::new();
     let mut ancestors: Vec<NodeKey> =
@@ -1342,10 +1249,8 @@ mod tests {
     }
 
     /// `ModuleList::set_requires_grad`／`ModuleDict::set_requires_grad`
-    /// ロールバック範囲の回帰テスト用モジュール（P1 是正・#2234
-    /// レビュー指摘 `PRRT_kwDOTuUCJc6lE8Gn`／cursor\[bot\]
-    /// `PRRT_kwDOTuUCJc6lE80z` の「複数内部パラメータを順に変更する
-    /// カスタム複合層で部分適用状態が残る」再現）。`set_requires_grad`
+    /// ロールバック範囲の回帰テスト用モジュール（複数内部パラメータを順に変更する
+    /// カスタム複合層で部分適用状態が残る場合の模型）。`set_requires_grad`
     /// は要求された値へ**先に自身の内部状態を書き換えてから** `Err`
     /// を返す。ロールバックが失敗した子自身（`index`）を含めて
     /// 復元しなければ、この部分適用状態（`state` だけが書き変わった
@@ -1379,8 +1284,7 @@ mod tests {
     }
 
     /// `restore_requires_grad` の `Leaf` 分岐の false positive 回帰
-    /// テスト用モジュール（P1 是正・codex-review 指摘
-    /// `PRRT_kwDOTuUCJc6lFaVh`）: `as_module_list`／`as_module_dict` を
+    /// テスト用モジュール: `as_module_list`／`as_module_dict` を
     /// 実装せず `Leaf` 扱いされる不透明な「複合 Module」を模擬する。
     /// 内部に独立した 2 つのフラグ（`a`／`b`）を持ち、公開する
     /// `requires_grad()` は「どちらかが `true` なら `true`」という
@@ -1388,9 +1292,9 @@ mod tests {
     /// 順方向（`false` への設定）は両フラグを正しく更新して成功するが、
     /// 復元方向（`true` への設定＝ロールバック経路）は `a` だけ書き換え
     /// `b` を放置したまま `Err` を返す——`a || b` が偶然 desired value
-    /// （`true`）と一致してしまうため、旧実装の「呼び出し後の集約
+    /// （`true`）と一致してしまうため、「呼び出し後の集約
     /// `requires_grad()` が一致するか」判定では `b` が未復元のまま
-    /// 「復元成功」と誤判定されていた（false positive）。
+    /// 「復元成功」と誤判定される（false positive）。
     struct AggregateLeafPartialRestoreFailure {
         param: Tensor<f32>,
         a: bool,
@@ -1428,8 +1332,7 @@ mod tests {
         }
     }
 
-    /// 外部実装 `Module` の回帰テスト用モジュール（`advisor` レビュー
-    /// 指摘: 「`set_requires_grad` を正しくオーバーライドしつつ
+    /// 外部実装 `Module` の回帰テスト用モジュール（「`set_requires_grad` を正しくオーバーライドしつつ
     /// `requires_grad()` は既定 `true` のまま公開する」実装も `Module`
     /// が外部実装可能な trait である以上ありうる）。`restore_requires_grad`
     /// の `Leaf` 分岐が「呼び出し前にすでに一致しているか」を見て
@@ -1465,9 +1368,7 @@ mod tests {
     }
 
     /// 子が 1 つでも `true` を返せば `true`（[`Module::requires_grad`]
-    /// の公開契約どおり。P1 是正・#2234 レビュー指摘: 旧実装は `all`
-    /// だったため一部凍結・一部解凍の `ModuleList` が誤って `false` を
-    /// 返していた）。
+    /// の公開契約どおり。`all` ではなく `any`）。
     #[test]
     fn module_list_requires_grad_is_any_not_all() {
         let mut list = ModuleList::new();
@@ -1478,8 +1379,7 @@ mod tests {
         assert!(list.requires_grad());
 
         // 片方だけ凍結（混在状態）。「子が 1 つでも `true`」なので
-        // 全体は引き続き `true` のはず（旧 `all` 実装なら誤って
-        // `false` になる）。
+        // 全体は引き続き `true` のはず（`all` なら誤って `false` になる）。
         list.get_mut(0).unwrap().set_requires_grad(false).unwrap();
         assert!(
             list.requires_grad(),
@@ -1501,12 +1401,11 @@ mod tests {
         assert!(list.requires_grad());
     }
 
-    /// P1 是正・#2234 レビュー指摘: 入れ子 `ModuleList` が混在状態
+    /// 入れ子 `ModuleList` が混在状態
     /// （一部凍結・一部解凍）を持つ状態で、外側の `set_requires_grad`
     /// 呼び出しが途中失敗した場合、ロールバックは混在状態を保ったまま
     /// 各子ごとに元の値へ復元しなければならない（集約 bool 1 つでの
-    /// 復元は入れ子の孫全員へ同一値を強制し混在状態を破壊してしまう
-    /// ——旧実装の fail-closed 契約違反）。
+    /// 復元は入れ子の孫全員へ同一値を強制し混在状態を破壊してしまう）。
     #[test]
     fn module_list_set_requires_grad_rollback_preserves_nested_mixed_state() {
         // 子 0: 入れ子 ModuleList（孫 0 は解凍のまま・孫 1 は事前に
@@ -1557,8 +1456,7 @@ mod tests {
         );
     }
 
-    /// Cursor Bugbot 指摘の再現・是正確認テスト（PR #2234 review thread
-    /// `PRRT_kwDOTuUCJc6lEbAQ`）: `Linear → Relu → Linear` 構成で両
+    /// `Linear → Relu → Linear` 構成で両
     /// `Linear` を `freeze()` すると、パラメータを持たない `Relu`
     /// （`requires_grad()` の既定 `true`）に引きずられず、全体の
     /// `requires_grad()` が `false`（凍結済み）を正しく報告すること。
@@ -1597,13 +1495,11 @@ mod tests {
         assert!(list.requires_grad());
     }
 
-    /// P1 是正回帰テスト（#2234 レビュー指摘 `PRRT_kwDOTuUCJc6lE8Gn`）:
     /// ロールバック範囲は `0..index` ではなく `0..=index`（失敗した子
     /// 自身を含む）でなければならない。`PartiallyMutatingFailingModule`
     /// は `set_requires_grad` 内で先に自身の状態を書き換えてから失敗
     /// するため、`0..index` のみのロールバックだと失敗した子自身
-    /// （`index`）の部分適用状態が残ってしまう（是正前の実装で失敗
-    /// する再現テスト）。
+    /// （`index`）の部分適用状態が残ってしまう。
     #[test]
     fn module_list_set_requires_grad_rollback_restores_failed_child_itself() {
         let mut list = ModuleList::new();
@@ -1631,16 +1527,14 @@ mod tests {
         );
     }
 
-    /// P1 是正回帰テスト（codex-review 指摘 `PRRT_kwDOTuUCJc6lFaVh`）:
     /// `restore_requires_grad` の `Leaf` 分岐は「呼び出し後の集約
     /// `requires_grad()` が desired value と一致するか」を復元成功の
     /// 根拠にしてはならない。`AggregateLeafPartialRestoreFailure`
     /// （`a || b` の集約のみを公開する複合 Leaf）で、復元呼び出しが
     /// `a` だけ書き換えて `b` を放置したまま `Err` を返しても、`a || b`
-    /// が偶然 desired value と一致するため、旧実装は「復元成功」と
-    /// 誤判定していた（`b` は実際には復元されていない）。是正後は
-    /// `Err` をそのまま伝播し、外側のロールバック失敗として報告
-    /// されなければならない。
+    /// が偶然 desired value と一致しても「復元成功」と誤判定してはならない
+    /// （`b` は実際には復元されていない）。`Err` をそのまま伝播し、外側の
+    /// ロールバック失敗として報告されなければならない。
     #[test]
     fn module_list_set_requires_grad_rollback_leaf_with_aggregate_requires_grad_reports_partial_restore_failure()
      {
@@ -1671,7 +1565,7 @@ mod tests {
         );
     }
 
-    /// `advisor` レビュー指摘の回帰テスト: `restore_requires_grad` の
+    /// 回帰テスト: `restore_requires_grad` の
     /// `Leaf` 分岐が「呼び出し前にすでに `requires_grad()` の戻り値が
     /// スナップショット値と一致しているか」を見て `set_requires_grad`
     /// の呼び出し自体を省略する実装だと、`requires_grad()` を
@@ -1866,11 +1760,8 @@ mod tests {
         assert_eq!(names, vec!["a", "b"]);
     }
 
-    // `ModuleDict::set_requires_grad`／`requires_grad`（P1 是正・#2234
-    // レビュー指摘 `PRRT_kwDOTuUCJc6lE8Gg`／cursor\[bot\]
-    // `PRRT_kwDOTuUCJc6lE80z`: `ModuleList`／`Sequential` には実装した
-    // 凍結操作が同じ公開 `Module` である `ModuleDict` に未実装で
-    // `freeze()` が `InvalidArgument` を返していた不具合の是正確認）。
+    // `ModuleDict::set_requires_grad`／`requires_grad` のテスト
+    // （`ModuleList`／`Sequential` と同じ凍結操作が `ModuleDict` でも動くこと）。
 
     /// `ModuleList::set_requires_grad`（`ModuleList::requires_grad_is_any_not_all`
     /// と対）と同じ挙動: 挿入順に全子へ伝播し、`requires_grad()` は
@@ -1930,9 +1821,8 @@ mod tests {
         assert!(stateless.requires_grad());
     }
 
-    /// P1 是正回帰テスト（#2234 レビュー指摘 `PRRT_kwDOTuUCJc6lE8Gg`。
     /// `ModuleList::set_requires_grad_rollback_restores_failed_child_itself`
-    /// と対）: `ModuleDict::set_requires_grad` のロールバックも
+    /// と対のテスト: `ModuleDict::set_requires_grad` のロールバックも
     /// 失敗した子自身（キー）を含めて復元しなければならない。
     #[test]
     fn module_dict_set_requires_grad_rollback_restores_failed_child_itself() {
@@ -1965,9 +1855,8 @@ mod tests {
         );
     }
 
-    /// P1 是正回帰テスト（cursor\[bot\] 指摘 `PRRT_kwDOTuUCJc6lE80z`:
-    /// 「`as_module_list` が dict を leaf 扱いしロールバックで混在状態を
-    /// 保持できない」の再現・是正確認）: 親 `ModuleList` に入れ子の
+    /// `as_module_list` が dict を leaf 扱いするとロールバックで混在状態を
+    /// 保持できない問題の回帰テスト: 親 `ModuleList` に入れ子の
     /// `ModuleDict`（混在状態）を持たせ、外側の `set_requires_grad` が
     /// 途中失敗した場合でも、`ModuleDict` 側の混在状態（キーごとの
     /// 個別 `requires_grad`）を保ったままロールバックできること。
@@ -2021,7 +1910,7 @@ mod tests {
         assert!(outer.get(0).unwrap().as_module_list().is_none());
     }
 
-    /// 上記の逆方向（cursor\[bot\] 指摘のネスト方向カバレッジ）: 親
+    /// 上記の逆方向（ネスト方向のカバレッジ）: 親
     /// `ModuleDict` に入れ子の `ModuleList`（混在状態）を持たせた場合も
     /// 同様にロールバックが混在状態を保つこと。
     #[test]
@@ -2057,7 +1946,7 @@ mod tests {
     }
 
     /// `requires_grad_snapshot`／`restore_requires_grad_snapshot` を override した
-    /// 不透明な複合層（別クレートのコンテナをアダプタ越しに積む場合の模型。PR #2426 P1）。
+    /// 不透明な複合層（別クレートのコンテナをアダプタ越しに積む場合の模型）。
     /// 内部に独立な 2 状態 `(a, b)` を持ち、`set_requires_grad(v)` は両方を `v` へ揃える。
     /// 集約 `requires_grad()`（`a || b`）だけで保存・復元すると混在状態 `(false, true)` が
     /// 均一化される。スナップショットは `(a, b)` を `Opaque` に包む。
@@ -2138,7 +2027,7 @@ mod tests {
         m
     }
 
-    /// PR #2426 P1: 内側に混在状態 `(false, true)` を持つ複合層が `ModuleList` の子のとき、
+    /// 内側に混在状態 `(false, true)` を持つ複合層が `ModuleList` の子のとき、
     /// 後続の子の失敗後に内側の 2 状態が呼び出し前と完全一致する（集約値
     /// `requires_grad() == true` で保存・復元すると `(true, true)` に均一化される）。
     #[test]
