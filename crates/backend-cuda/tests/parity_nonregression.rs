@@ -1,70 +1,24 @@
 //! parity 非後退契約のテスト（イシュー #491・GEMM 性能改善ツリー B-0）。
 //!
-//! `wmma_tf32`・`wmma_tf32_opt`・`mma_f16` 系経路は REQ-2 統一複合判定で
-//! 恒常 fail の既知状態にある（#186・`docs/backend-cuda-real-device-testing.md`
-//! §5.3）。以降の Phase B/C カーネル改修は「parity green」ではなく
-//! 「非後退」（fail 比率・平均絶対誤差が記録済みベースラインを上回らない）
-//! で受け入れ判定する必要があり、本ファイルはその機械検査を提供する。
+//! `wmma_tf32`・`wmma_tf32_opt`・`mma_f16` 系経路は REQ-2 統一複合判定で恒常 fail の既知状態にある
+//! （#186・`docs/backend-cuda-real-device-testing.md` §5.3）。カーネル改修は「parity green」ではなく
+//! 「非後退」（fail 比率・平均絶対誤差が記録済みベースラインを上回らない）で受け入れ判定し、本ファイルが
+//! その機械検査を提供する。
 //!
-//! # テスト構成
-//!
-//! - **通常 CI（`#[ignore]` なし・GPU 不要）**: [`common::parity_baseline`]
-//!   の tolerance 定数 pin・fixture 自己整合性・検査関数自体の
-//!   falsification（常に pass する壊れ方の防止）を検査する。GPU・CUDA
-//!   非搭載環境（GitHub ホステッド runner 等）でも実行できる純粋なロジック
-//!   検査のみで構成する。
-//! - **実機必須（`#[ignore = "CUDA 実機必須"]`）**: fixture の各行について
-//!   記録時と同一の (エントリポイント・形状・シード・データ生成・参照計算
-//!   経路) で GPU 実行し、[`common::parity_baseline::assert_no_parity_regression`]
-//!   で非後退を検査する。既存の `assert_parity` ベーステスト（最初の fail
-//!   で panic）と異なり、fixture の全行を検査する（1 行の fail で残りの
-//!   行の検査を打ち切らない。どの行が後退したかを特定可能にするため）。
-//!
-//! ## `ParityPath::WmmaTf32`（基本版）行の検査場所（PR #640 codex-review
-//! P1 指摘対応・イシュー #491）
-//!
-//! `ParityPath::WmmaTf32`（基本版カーネル単独）の非後退検査は
-//! `fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_basic_kernel_parity_does_not_regress`
-//! （`crates/backend-cuda/src/gemm.rs` 内のライブラリ単体テスト。`cargo test
-//! -p fandhe-ai-backend-cuda --lib -- --ignored` で実行）へ移設済みである。
-//!
-//! 以前は `run_wmma_tf32`（opt 可用なら常に opt を優先する公開 API）とは
-//! 別に、基本版カーネルを強制実行するテスト専用エントリポイント
-//! （`run_wmma_tf32_basic_for_test`）を `internal-testing` という通常の
-//! Cargo feature 経由で `pub` 化して本ファイルから呼んでいた。Cargo
-//! feature は依存グラフ全体で単一に統合されるため、downstream が自分の
-//! `Cargo.toml` で当該 feature を明示指定すればこのメソッドへ到達でき、
-//! `[dev-dependencies]` の自己参照だけでは外部からの有効化を防げない
-//! （REQ-11「明示切替 API を提供しない」方針・公開 API 設計〈内部表現の
-//! 非漏出〉に抵触。指摘対応でこの feature・メソッドは削除した）。
-//!
-//! `tests/*.rs` は独立クレート扱いのため公開 API しか呼べず、基本版
-//! カーネル（private field）へ公開 API を増やさずに到達する唯一の方法は
-//! ライブラリ自身の単体テストであるため、上記の通り移設した
-//! （`gemm.rs` 内の該当テストのドキュメンテーションコメント参照）。
-//!
-//! ## `ParityPath::WmmaTf32Opt` 行の検査場所（PR #678 codex-review P1
-//! 指摘対応・イシュー #500）
-//!
-//! 本ファイルの実機必須テストは `ParityPath::WmmaTf32Opt` を**対象としない**
-//! （`ParityPath::WmmaTf32` と同じ理由で `gemm.rs` へ移設済み）。イシュー
-//! #500 で TF32 opt-staged カーネル（cp.async 多段パイプライン）が追加され、
-//! `run_wmma_tf32`（公開 API）は staged カーネルが利用可能かつ cp.async 16
-//! バイト整列条件（`n%4==0 && k%4==0`）を満たす形状では staged 経路を
-//! 最優先で選ぶようになった（`gemm.rs::run_wmma_tf32` 3 段選択）。既存
-//! `WmmaTf32Opt` ベースライン行（512×512×512・64×64×64・512×512×4096）は
-//! いずれも 4 の倍数形状のため、以前ここで `wmma_tf32_opt_available()` を
-//! assert してから公開 `run_wmma_tf32` を呼んでいた検査は、#500 以降は
-//! 実際には staged カーネルの実測になってしまい、opt カーネル自体の回帰を
-//! 検出できなくなっていた（opt 非後退テストが黙って staged 経路へ
-//! すり替わる。codex-review P1 指摘）。修正として、opt カーネル単独の検査は
-//! `fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_opt_kernel_parity_does_not_regress`
-//! （`src/gemm.rs`。private field `wmma_tf32_opt`・private fn
-//! `run_wmma_tf32_opt_kernel` へ同一モジュール内から直接アクセスし、
-//! 3 段選択を経由せず opt カーネルを強制実行する）へ移設した。本ファイルは
-//! 代わりに新設の `ParityPath::WmmaTf32Staged`（[`check_wmma_tf32_staged_baseline`]）
-//! を検査する。staged は #500 以降の `run_wmma_tf32` が整列形状で実際に
-//! 選ぶ経路であるため、公開 API 経由でも正しく強制実行できる。
+//! - 通常 CI（GPU 不要）: [`common::parity_baseline`] の tolerance 定数 pin・fixture 自己整合性・検査関数自体の
+//!   falsification（常に pass する壊れ方の防止）。
+//! - 実機必須（`#[ignore = "CUDA 実機必須"]`）: fixture の各行を記録時と同一の条件で GPU 実行し、
+//!   [`common::parity_baseline::assert_no_parity_regression`] で非後退を検査する。全行を検査し（1 行の fail で
+//!   打ち切らない）、後退した行を特定可能にする。
+//! - `ParityPath::WmmaTf32`（基本版）・`WmmaTf32Opt` の検査場所: `tests/*.rs` は公開 API しか呼べず、private field
+//!   へ到達するにはライブラリ単体テストが必要なため、`fandhe_ai_backend_cuda::gemm::tests::
+//!   wmma_tf32_basic_kernel_parity_does_not_regress`・`wmma_tf32_opt_kernel_parity_does_not_regress`
+//!   （`src/gemm.rs`。`cargo test -p fandhe-ai-backend-cuda --lib -- --ignored`）にある。強制実行用の
+//!   `internal-testing` feature を `pub` 化すると REQ-11「明示切替 API を提供しない」方針に抵触するため行わない。
+//! - 本ファイルが `WmmaTf32Opt` を測らない理由: `run_wmma_tf32` は staged カーネルが利用可能かつ `n%4==0 && k%4==0`
+//!   なら staged 経路を最優先で選ぶ（`gemm.rs::run_wmma_tf32` の 3 段選択）ため、4 の倍数形状の opt 行を公開 API で
+//!   測ると staged が実測される。代わりに `ParityPath::WmmaTf32Staged`（[`check_wmma_tf32_staged_baseline`]）を
+//!   検査する（整列形状で実際に選ばれる経路のため公開 API 経由で強制実行できる）。
 
 mod common;
 
@@ -84,17 +38,12 @@ fn tolerance_constants_are_pinned() {
     assert_tolerance_constants_pinned();
 }
 
-/// fixture 自体の妥当性検査: 各行の `baseline_fail_count <= total`・
-/// `total == m*n`・8 経路（`WmmaF16` を含む。codex-review P2 指摘対応・
-/// イシュー #1106 PR #1124。`MmaTf32`・`MmaTf32VsWmmaStaged` はイシュー
-/// #1122 の再割り当てで追加。`SpecializedMmaF16` はイシュー #1161 で追加）
-/// すべてに 1 行以上存在することを確認する。
-/// fixture 値の入力ミス（転記ミス等）を CI で機械的に検出する。
+/// fixture 自体の妥当性検査: 各行の `baseline_fail_count <= total`・`total == m*n`、全経路
+/// （`WmmaF16`・`MmaTf32`・`MmaTf32VsWmmaStaged`・`SpecializedMmaF16` を含む）に 1 行以上存在することを
+/// 確認し、fixture 値の入力ミス（転記ミス等）を CI で機械的に検出する。
 ///
-/// `baseline_max_abs_diff_ceiling`/`baseline_max_rel_err_ceiling`
-/// （`Option<f64>`）は `Some` の場合に限り有限・非負であることも検査する
-/// （`Some(f64::INFINITY)` 等の混入で外れ値ゲートが静かに無効化される
-/// 回帰を防ぐ。codex-review P2 指摘対応・イシュー #1106 PR #1124）。
+/// `baseline_max_abs_diff_ceiling`/`baseline_max_rel_err_ceiling`（`Option<f64>`）は `Some` の場合に限り
+/// 有限・非負であることも検査する（`Some(f64::INFINITY)` 等の混入で外れ値ゲートが静かに無効化される回帰を防ぐ）。
 #[test]
 fn baseline_fixture_is_self_consistent() {
     assert!(!BASELINES.is_empty(), "BASELINES must not be empty");
@@ -155,20 +104,12 @@ fn baseline_fixture_is_self_consistent() {
     }
 }
 
-/// `baseline_provenance_unconfirmed` フィールドの誤用防止（codex-review P1
-/// 指摘対応・イシュー #491。PR #678 codex-review P1 指摘対応で
-/// `WmmaTf32Staged` を許容経路へ追加・フィールド名変更に追従）: このフラグは
-/// 「記録値の provenance が確定していない」ケース専用であり、
-/// `WmmaTf32Opt`・`MmaF16` の記録元は opt 可用性確認済み／基本-opt 分岐が
-/// 存在しないためこの不確実性が原理的に生じない（`common/parity_baseline.rs`
-/// 各行コメント参照）。このテストは全経路の行に
-/// `baseline_provenance_unconfirmed: true` が誤って付与されていないことを
-/// 固定し、非後退ゲートが意図せず広くスキップされる回帰を防ぐ（`WmmaTf32`
-/// はイシュー #1106 の GB10 実機実測で基本版カーネル単独の確定測定が
-/// 完了したため、他経路と同じく `false` 固定の対象へ含める。`WmmaTf32Opt`・
-/// `WmmaTf32Staged`・`MmaF16` はそれぞれ #491／#726 の実機実測で確定済み。
-/// いずれかの経路が再び unconfirmed へ戻る変更はゲートの弱体化であり
-/// このテストが検出する）。
+/// `baseline_provenance_unconfirmed` フィールドの誤用防止: このフラグは「記録値の provenance が確定
+/// していない」ケース専用であり、`WmmaTf32Opt`・`MmaF16` の記録元は opt 可用性確認済み／基本-opt 分岐が
+/// 存在しないためこの不確実性が原理的に生じない（`common/parity_baseline.rs` 各行コメント参照）。
+/// 全経路の行に `baseline_provenance_unconfirmed: true` が誤って付与されていないことを固定し、非後退
+/// ゲートが意図せず広くスキップされる回帰を防ぐ（`WmmaTf32`・`WmmaTf32Opt`・`WmmaTf32Staged`・`MmaF16` は
+/// GB10 実機実測で確定済み。いずれかの経路が再び unconfirmed へ戻る変更はゲートの弱体化として検出する）。
 #[test]
 fn baseline_provenance_unconfirmed_is_scoped_to_unmeasured_paths_only() {
     for b in BASELINES {
@@ -182,22 +123,13 @@ fn baseline_provenance_unconfirmed_is_scoped_to_unmeasured_paths_only() {
     }
 }
 
-/// 「非後退ゲートが実際に機能しているか」を経路ごとに可視化する
-/// （codex-review P1 指摘対応の副作用への対策・イシュー #491）。
+/// 「非後退ゲートが実際に機能しているか」を経路ごとに可視化する。
 ///
-/// `WmmaTf32Opt`・`MmaF16` は provenance 不確実性が原理的に生じない経路
-/// （`common/parity_baseline.rs` 各行コメント参照）、`WmmaTf32Staged` は
-/// イシュー #726 の実機実測で確定済みの経路、`WmmaTf32`（基本版）は
-/// イシュー #1106 の GB10 実機実測（基本版カーネル専用の単体テスト
-/// `fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_basic_kernel_parity_does_not_regress`
-/// の release 2 回実行で値の安定を確認）で確定済みの経路、`WmmaF16`
-/// （`run_f16` 実効経路）も同じくイシュー #1106 の GB10 実機実測で確定済みの
-/// 経路のため、全行が enforced（`baseline_provenance_unconfirmed ==
-/// false`）であることを固定する。0 件を green として固定するテストは置かない
-/// —— それ自体が codex-review P1 指摘が問題視した「機能していないゲートを
-/// 正常状態として固定する」パターンになるため）。`MmaTf32`・
-/// `MmaTf32VsWmmaStaged` はイシュー #1122 の GB10 実機実測（2026-09-03・
-/// 2 回実行で完全一致）で確定済みの経路として追加した。
+/// 全経路の全行が enforced（`baseline_provenance_unconfirmed == false`）であることを固定する。
+/// `WmmaTf32Opt`・`MmaF16` は provenance 不確実性が原理的に生じない経路（`common/parity_baseline.rs`
+/// 各行コメント参照）、それ以外（`WmmaTf32Staged`・`WmmaTf32`・`WmmaF16`・`MmaTf32`・
+/// `MmaTf32VsWmmaStaged`）は GB10 実機実測で確定済みの経路。0 件を green として固定するテストは置かない
+/// （機能していないゲートを正常状態として固定するパターンになるため）。
 #[test]
 fn wmma_tf32_opt_and_mma_f16_rows_are_fully_enforced() {
     for path in [
@@ -225,15 +157,12 @@ fn wmma_tf32_opt_and_mma_f16_rows_are_fully_enforced() {
     }
 }
 
-/// fail-closed 契約の falsification テスト（codex-review P1 再指摘対応・
-/// イシュー #491）: `baseline_provenance_unconfirmed: true` の行を
-/// `assert_no_parity_regression` に渡すと、実測値の良否に関わらず
-/// **必ず panic する**ことを固定する（黙って skip して pass する壊れ方の
-/// 防止。`assert_no_parity_regression_panics_on_*` 3 兄弟と同方針）。
+/// fail-closed 契約の falsification テスト: `baseline_provenance_unconfirmed: true` の行を
+/// `assert_no_parity_regression` に渡すと、実測値の良否に関わらず**必ず panic する**ことを固定する
+/// （黙って skip して pass する壊れ方の防止。`assert_no_parity_regression_panics_on_*` 3 兄弟と同方針）。
 ///
-/// 実測 report 側は baseline を上回らない（=通常なら pass する）合成値に
-/// あえて設定し、それでも provenance 未確定の一点だけで fail-closed に
-/// panic することを検証する。
+/// 実測 report 側は baseline を上回らない（=通常なら pass する）合成値にあえて設定し、それでも
+/// provenance 未確定の一点だけで fail-closed に panic することを検証する。
 #[test]
 #[should_panic(expected = "baseline_provenance_unconfirmed")]
 fn assert_no_parity_regression_panics_on_unconfirmed_baseline() {
@@ -351,11 +280,9 @@ fn assert_no_parity_regression_panics_on_total_mismatch() {
     assert_no_parity_regression("synthetic total mismatch", &report, &baseline);
 }
 
-/// max_abs_diff 側の非後退違反を単独で検知することを確認する
-/// （fail_count・mean_abs_diff は据え置き、max_abs_diff のみベースライン
-/// 超過とする合成ケース。コーディネータ指示・ユーザー承認 2026-09-02。
-/// codex-review 指摘「fail_count 同数・平均相殺で個別要素の大幅悪化を
-/// 見逃す」への補強検査の falsification テスト）。
+/// max_abs_diff 側の非後退違反を単独で検知することを確認する（fail_count・mean_abs_diff は据え置き、
+/// max_abs_diff のみベースライン超過とする合成ケース。fail_count 同数・平均相殺で個別要素の大幅悪化を
+/// 見逃さないための補強検査の falsification テスト）。
 #[test]
 #[should_panic(expected = "max_abs_diff が後退しました")]
 fn assert_no_parity_regression_panics_on_max_abs_diff_regression() {
@@ -433,43 +360,26 @@ fn parity_baselines_do_not_regress() {
     let mut failures: Vec<String> = Vec::new();
 
     for baseline in BASELINES {
-        // `ParityPath::WmmaTf32`（基本版カーネル単独）・`ParityPath::WmmaTf32Opt`
-        // 行はここでは検査しない。どちらも private field（`self.wmma_tf32`／
-        // `self.wmma_tf32_opt`）へ直接アクセスしないと 3 段選択を経由せず
-        // 強制実行できず、独立クレート扱いの本ファイルから公開 API を
-        // 増やさずに到達する手段がないため、ライブラリ自身の単体テスト
-        // （`fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_basic_kernel_parity_does_not_regress`・
-        // `wmma_tf32_opt_kernel_parity_does_not_regress`。`src/gemm.rs`）へ
-        // 検査自体を移設済み（本ファイル冒頭ドキュメンテーションコメント
-        // 参照。PR #640・#678 codex-review P1 指摘対応）。
-        // `ParityPath::WmmaF16` 行（イシュー #1106・GB10 全件洗い出しで
-        // 追加。PR #1124 codex-review〈Cursor Bugbot Medium〉指摘で
-        // `WmmaF16Opt` から統合。`ParityPath::WmmaF16` ドキュメンテーション
-        // コメント参照）もここでは検査しない。それぞれの記録元ファイル
-        // （`tests/cpu_cuda_wmma_parity.rs::wmma_f16_k4096_stress_non_regression`・
-        // `tests/gemm_wmma_f16_opt.rs::wmma_f16_opt_k4096_stress_non_regression`）
-        // が同一 baseline 行を直接検査済みのため、ここでの重複検査は
-        // 行わない（`WmmaTf32`／`WmmaTf32Opt` の除外と同じ理由）。
-        // `ParityPath::MmaTf32`・`ParityPath::MmaTf32VsWmmaStaged`
-        // （イシュー #1122 で追加）も同じ理由でここでは検査しない:
-        // 検査対象のカーネル（`CudaMmaTf32Gemm`）は本ファイルが構築する
-        // `CudaGemm`／`CudaMmaGemm` とは別型であり、`tests/gemm_mma_tf32.rs::
-        // mma_tf32_matches_reference_across_shapes`／`mma_tf32_k4096_stress`・
-        // `tests/mma_tf32_vs_wmma_tf32_staged.rs::
-        // mma_tf32_matches_wmma_tf32_staged_across_shapes`／
-        // `..._k4096_stress` が同一 baseline 行を直接検査済み。
-        // `ParityPath::FacadeLowPrecisionMatmulF16`（イシュー #3617）は facade の
-        // tape 経路（`matmul_low_precision`）であり、本ファイルの `CudaGemm`／
-        // `CudaMmaGemm` からは到達できない。検査は facade 側
-        // `tests/low_precision_ops_backend_parity.rs::
-        // cuda_low_precision_matmul_f16_nonzero_fail_shapes_do_not_regress` が担う。
-        // `ParityPath::SpecializedMmaF16`（イシュー #1161 で追加）も同じ
-        // 理由でここでは検査しない: `run_specialized_mma_f16` は
-        // `internal-diagnostics` feature ゲート下にあり、`required-features`
-        // を持たない本ファイルからは到達不能。記録元
-        // `tests/specialized_mma_parity.rs::
-        // specialized_mma_f16_matches_default_and_reference_across_shapes`
-        // が同一 baseline 行を直接検査済みのため重複検査しない。
+        // 次の経路の行はここでは検査しない（移設先・記録元が同一 baseline 行を直接検査済みで重複しない）:
+        // - `WmmaTf32`（基本版）・`WmmaTf32Opt`: private field（`self.wmma_tf32`／`self.wmma_tf32_opt`）
+        //   へ直接アクセスしないと 3 段選択を経由せず強制実行できず、独立クレート扱いの本ファイルから
+        //   公開 API を増やさず到達できないため、ライブラリ自身の単体テスト
+        //   （`fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_basic_kernel_parity_does_not_regress`・
+        //   `wmma_tf32_opt_kernel_parity_does_not_regress`。`src/gemm.rs`）へ移設済み（本ファイル冒頭参照）。
+        // - `WmmaF16`（`ParityPath::WmmaF16` ドキュメンテーションコメント参照）: 記録元
+        //   `tests/cpu_cuda_wmma_parity.rs::wmma_f16_k4096_stress_non_regression`・
+        //   `tests/gemm_wmma_f16_opt.rs::wmma_f16_opt_k4096_stress_non_regression`。
+        // - `MmaTf32`・`MmaTf32VsWmmaStaged`: 検査対象の `CudaMmaTf32Gemm` は本ファイルが構築する
+        //   `CudaGemm`／`CudaMmaGemm` と別型。`tests/gemm_mma_tf32.rs`
+        //   （`mma_tf32_matches_reference_across_shapes`／`mma_tf32_k4096_stress`）と
+        //   `tests/mma_tf32_vs_wmma_tf32_staged.rs`（`mma_tf32_matches_wmma_tf32_staged_across_shapes`／
+        //   `..._k4096_stress`）が直接検査する。
+        // - `FacadeLowPrecisionMatmulF16`: facade の tape 経路（`matmul_low_precision`）で、本ファイルの
+        //   `CudaGemm`／`CudaMmaGemm` から到達できない。`tests/low_precision_ops_backend_parity.rs::
+        //   cuda_low_precision_matmul_f16_nonzero_fail_shapes_do_not_regress` が担う。
+        // - `SpecializedMmaF16`: `run_specialized_mma_f16` は `internal-diagnostics` feature ゲート下で、
+        //   `required-features` を持たない本ファイルから到達不能。`tests/specialized_mma_parity.rs::
+        //   specialized_mma_f16_matches_default_and_reference_across_shapes` が担う。
         if baseline.path == ParityPath::WmmaTf32
             || baseline.path == ParityPath::WmmaTf32Opt
             || baseline.path == ParityPath::WmmaF16
@@ -516,11 +426,10 @@ fn parity_baselines_do_not_regress() {
     );
 }
 
-/// `wmma_tf32_staged` 経路 1 行の非後退検査（`ParityPath::WmmaTf32Staged`
-/// 専用。PR #678 codex-review P1 指摘対応・イシュー #500）。
+/// `wmma_tf32_staged` 経路 1 行の非後退検査（`ParityPath::WmmaTf32Staged` 専用）。
 ///
-/// `ParityPath::WmmaTf32Opt` はここでは検査しない（`gemm.rs` の内部テストへ
-/// 移設済み。本ファイル冒頭ドキュメンテーションコメント参照）。この行は
+/// `ParityPath::WmmaTf32Opt` はここでは検査しない（`gemm.rs` の内部テストへ移設済み。本ファイル冒頭
+/// ドキュメンテーションコメント参照）。この行は
 /// 逆に公開 API（`run_wmma_tf32`）経由で正しく staged カーネルを強制実行
 /// できる: fixture のこの経路の形状は cp.async 16 バイト整列条件
 /// （`n%4==0 && k%4==0`）を満たすよう選定済みであり、staged カーネルが

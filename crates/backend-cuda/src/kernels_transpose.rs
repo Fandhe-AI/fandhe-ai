@@ -1,47 +1,24 @@
-//! smem パディング + スウィズルによる転置カーネルの CUDA C カーネルソース
-//! （NVRTC 実行時コンパイル用の静的文字列。イシュー #601・親 #582 の
-//! G-11）。
+//! smem パディング + スウィズルによる転置カーネルの CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列。
+//! イシュー #601・親 #582 の G-11）。
 //!
-//! `transpose.rs`（呼び出し元）は本モジュールの定数・関数を
-//! `nvrtc::compile_ptx` に渡し `CudaFunction` を得る。他のカーネルモジュール
-//! （`kernels.rs`・`kernels_mma.rs`）と同じく、ソースを `nvcc` で事前
-//! コンパイルせず文字列のまま埋め込むことで「CUDA toolkit 非搭載環境でも
-//! `cargo build --workspace` が成立する」契約（`.claude/rules/deps-policy.md`）
-//! を維持する。
+//! `transpose.rs`（呼び出し元）は本モジュールの定数・関数を `nvrtc::compile_ptx` に渡し `CudaFunction` を得る。
+//! ソースは `nvcc` で事前コンパイルせず文字列で埋め込み、「CUDA toolkit 非搭載環境でも `cargo build --workspace`
+//! が成立する」契約（`.claude/rules/deps-policy.md`）を維持する。TileLang の転置カーネル群から抽出した整数式のみを
+//! 転写した独立実装（TileLang には依存しない）。
 //!
-//! # アルゴリズムの出自
+//! 1. **smem パディング**: `tile[TILE][TILE + PAD]` で行幅をタイル一辺より広く確保し、行間のバンク位相をずらして
+//!    バンクコンフリクトを回避する（`kernels_mma.rs::MMA_A_PAD`/`MMA_B_PAD` と同じ設計思想。
+//!    [`SMEM_PAD_F32`]/[`SMEM_PAD_F16`] 参照）。
+//! 2. **dtype 依存スウィズル**: 行ごとに列インデックスを XOR で並べ替え、バンク衝突を分散する
+//!    （[`transpose::swizzled_smem_col`](crate::transpose::swizzled_smem_col) がホスト側の唯一の参照実装。
+//!    カーネル側は同一整数式を独立した文字列で保持し、`swizzle.rs` と同じく needle テストで不一致を検出する）。
 //!
-//! 親イシュー #582（Phase G）が TileLang の転置カーネル群から抽出した
-//! アルゴリズム（TileLang 自体には依存しない。整数式のみを NVRTC カーネル
-//! へ手動転写した独立実装）。要点は 2 つ:
+//! 検証状態: NVRTC コンパイル・実機 A/B・nsight-compute 計測は未実施（スコープ外。追跡: G-12 #602）。GPU 非依存の
+//! 単体テスト（needle・smem サイズ assert）までが現状で、詳細は `docs/perf/cuda-gemm-transpose-ab.md` 参照。
 //!
-//! 1. **smem パディング**: `tile[TILE][TILE + PAD]` の形で共有メモリタイルの
-//!    行幅をタイル一辺より広く確保し、行間のバンク位相をずらしてバンク
-//!    コンフリクトを回避する（`kernels_mma.rs::MMA_A_PAD`/`MMA_B_PAD` と
-//!    同じ設計思想。本ファイルの [`SMEM_PAD_F32`]/[`SMEM_PAD_F16`] 参照）。
-//! 2. **dtype 依存スウィズル**: 行ごとに列インデックスを XOR で並べ替える
-//!    ことで、smem タイル自体の物理配置を変えずにバンク衝突を分散する
-//!    （[`transpose::swizzled_smem_col`](crate::transpose::swizzled_smem_col)
-//!    がホスト側の唯一の参照実装。カーネル側は同一整数式を独立した文字列
-//!    として保持し、`swizzle.rs` と同じく needle テストで不一致を検出する）。
-//!
-//! # 検証状態（実装計画 2 節「実行環境制約」）
-//!
-//! 本セッションのホストは RTX 3060（sm_86）・NVRTC 非搭載のため、NVRTC
-//! コンパイル・実機実行・nsight-compute 計測は到達不能。#498・#499・#688
-//! と同一の先例に従い、GPU 非依存の単体テスト（needle・smem サイズ
-//! assert）までを本 PR の完了条件とし、実機 A/B・採否確定は実機セッション
-//! （#408 系／G-12 #602）へ引き継ぐ（`docs/perf/cuda-gemm-transpose-ab.md`
-//! 参照）。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! naive カーネルは `if (row < m && col < n)` の手動境界チェックを性能上の
-//! 理由で省略していない（`kernels.rs::NAIVE_F32` と同じ理由: 末尾ブロックで
-//! `row`/`col` が `m`/`n` を超えるスレッドが必ず発生するため）。smem 版も
-//! ロード側（`src` 範囲内のみ smem へ書く）・ストア側（`dst` 範囲内のみ書く）
-//! の両方で手動境界チェックを維持する（`kernels.rs::TILED_F32` の三項ガード
-//! と同じ方式）。
+//! REQ-8（カーネル境界検査規約）: naive カーネルは `if (row < m && col < n)` の手動境界チェックを省略しない
+//! （末尾ブロックで `m`/`n` を超えるスレッドが必ず発生するため。`kernels.rs::NAIVE_F32` と同じ）。smem 版もロード側
+//! （`src` 範囲内のみ書く）・ストア側（`dst` 範囲内のみ書く）の両方で維持する（`kernels.rs::TILED_F32` と同方式）。
 
 use crate::kernels;
 

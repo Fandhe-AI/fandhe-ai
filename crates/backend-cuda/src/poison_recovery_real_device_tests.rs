@@ -1,82 +1,28 @@
-//! イシュー #1084: `context_cache` の poison 回復経路（[`super::invalidate_with`]
-//! を実 CUDA の `sync`／`probe` クロージャで駆動する経路）を実機
-//! （DGX Spark GB10 等）で検証する。`async_ordering_poison_tests.rs`
-//! （T3i・イシュー #1014）と同じ配置方式（`context_cache.rs` の子モジュール。
-//! `[OrdinalRegistry]`／`[invalidate_with]`／`[ProbeFailure]`／
-//! `[begin_driver_call]`／`[observe_cuda_result]`／`[is_poisoned]`／
-//! `[current_generation]`／`[ordinal_registry]` がモジュール非公開のため
-//! `tests/`（統合テスト・クレート外部扱い）からは到達できない）。
+//! イシュー #1084: `context_cache` の poison 回復経路（[`super::invalidate_with`] を実 CUDA の `sync`／`probe`
+//! クロージャで駆動する経路）を実機（DGX Spark GB10 等）で検証する。`OrdinalRegistry`・`invalidate_with`・
+//! `begin_driver_call` 等がモジュール非公開で `tests/` から到達できないため、`context_cache.rs` の子モジュールに
+//! 置く（`async_ordering_poison_tests.rs`〈T3i〉と同じ）。T3i が独立レジストリで回復成功時の drain・同期の配線を
+//! 検証するのに対し、本ファイルは次の 2 点を検証する。
 //!
-//! # T3i との違い（本ファイルが追加する検証範囲）
+//! 1. T-R1（`poison_recovery_real_probe_restores_active_and_rejects_stale_generation`）: **本番のグローバル
+//!    レジストリ**（[`super::ordinal_registry`]）で、本番の観測経路（[`super::begin_driver_call`]／
+//!    [`super::observe_cuda_result`]）による poison → 実 CUDA の `sync`＋実処理プローブ（既知データの GPU 往復と
+//!    値照合）で回復 → 新世代での演算成功・旧世代バッファの拒否、を通しで検証する。
+//! 2. T-R2（`poison_from_real_cuda_error_fails_closed_to_unrecoverable`）: 実際の CUDA driver エラー（block 次元
+//!    超過・`__trap()` カーネル）を発生させ、「operation-local は poison しない」「sticky は poison し、context
+//!    破壊後は `invalidate_with` の sync が失敗して恒久 poison へ fail-closed に倒れる」ことを確認する。
 //!
-//! T3i は「回復成功時の drain・ストリーム完了同期の配線」を**独立
-//! レジストリ**（`OrdinalRegistry::new()`。本番の `ordinal_registry()` とは
-//! 無関係）で検証する。本ファイルはそれに対して以下 2 点を追加する:
+//! 範囲外: production `invalidate(ordinal)` の呼び出しタイミング（`docs/backend-cuda-async-execution-design.md` §12b）。
 //!
-//! 1. [`poison_recovery_real_probe_restores_active_and_rejects_stale_
-//!    generation`]（T-R1）: **本番のグローバルレジストリ**
-//!    （[`super::ordinal_registry`]）を使い、「本番の観測経路
-//!    （[`super::begin_driver_call`]／[`super::observe_cuda_result`]。
-//!    `ops.rs`／`memory.rs` の演算入口が実際に呼ぶのと同じ関数）で
-//!    poison → 実 CUDA の `sync`（`stream.synchronize()`）＋実処理
-//!    プローブ（既知データの GPU 往復と値照合）で回復 → 新世代での
-//!    演算成功・旧世代バッファの拒否」を通しで検証する。
-//! 2. [`poison_from_real_cuda_error_fails_closed_to_unrecoverable`]
-//!    （T-R2）: 実際に CUDA driver が返すエラー（block 次元超過の
-//!    `CUDA_ERROR_INVALID_VALUE` 相当・メモリアクセスを伴わない
-//!    `__trap()` カーネルによる `CUDA_ERROR_ASSERT`／`CUDA_ERROR_
-//!    LAUNCH_FAILED` 相当）を発生させ、
-//!    `classify_cuda_result`（`context_cache.rs` 本体・変更なし）の
-//!    分類どおりに「operation-local は poison しない」「sticky は
-//!    poison し、context 破壊後は `invalidate_with` の sync 自体が
-//!    失敗して恒久 poison へ fail-closed に倒れる」ことを実機で確認する。
+//! # 運用契約（1 テスト = 1 プロセス。T-R2 はプロセス破壊的）
 //!
-//! # 検証できないこと（`docs/backend-cuda-async-execution-design.md`
-//! §12b で別追跡と明記済みの範囲）
-//!
-//! production `invalidate(ordinal)` の**呼び出しタイミング**（poison
-//! 検出後にいつ・どこから `invalidate_with` を呼ぶか）は本ファイルの
-//! 対象外のまま残る。本ファイルは `invalidate_with` 自体を実 CUDA
-//! クロージャで直接呼び出すことで回復経路そのものを検証するに留まる。
-//!
-//! # 運用契約（プロセス分離が必須。T-R2 はプロセス破壊的）
-//!
-//! `context_cache::ordinal_registry()` はプロセスワイド static であり、
-//! 本ファイルの 2 テストはいずれも ordinal 0（本番のデフォルト ordinal。
-//! `async_ordering_poison_tests.rs` の SGD 部分と同じ選択）を直接
-//! poison／回復させる。他の実機テスト（`async_ordering_real_device`
-//! （`tests/` 配下）等）が同一プロセス内で並走すると、ordinal 0 の状態
-//! 機械を奪い合い、意図しない `DeviceContextRetiring`／
-//! `StaleDeviceGeneration` を誘発しうる。したがって:
-//!
-//! - 各テストは**単独のプロセス**（`cargo test ... -- --ignored
-//!   <test_name> --test-threads=1` のようにテスト名でフィルタした個別
-//!   起動）で実行する（`nvrtc.rs` の `setmaxnreg` プローブの外部
-//!   タイムアウト運用契約と同型の「1 テスト = 1 プロセス」契約）。
-//! - [`poison_from_real_cuda_error_fails_closed_to_unrecoverable`]
-//!   （T-R2）は CUcontext を意図的に破壊し ordinal 0 を恒久 poison
-//!   （`unrecoverable: true`。プロセス再起動以外に回復手段がない）へ
-//!   確定させる。**同一プロセス内で他のテスト（T-R1 を含む）より前に
-//!   実行してはならない**。実機実行の全体順序（既存実機テストの非後退
-//!   確認を含む）は `docs/backend-cuda-async-execution-design.md` §12c
-//!   を正とする。
-//!
-//! 上記の運用契約はコメントだけでは強制されない（`cargo test -p
-//! fandhe-ai-backend-cuda --lib -- --ignored` のようにテスト名フィルタ
-//! なしでフィルタなしで起動すると、同一プロセス・マルチスレッドで T-R1・
-//! T-R2 が並行または意図しない順序で実行されうる。review 指摘）ため、
-//! 各テストの冒頭で opt-in 環境変数を fail-closed に検査する
-//! （未設定なら即 return して何もしない。テストは実行されたが何も
-//! 検証しなかった扱いになる＝安全側）。
-//!
-//! - `FANDHE_AI_CUDA_POISON_RECOVERY_REAL_DEVICE=1`: T-R1・T-R2 共通の
-//!   基本 opt-in（実機・単独プロセス起動であることの明示的同意）。
-//! - `FANDHE_AI_CUDA_POISON_RECOVERY_ALLOW_UNRECOVERABLE=1`: T-R2 のみが
-//!   追加で要求する opt-in（本番グローバルレジストリの ordinal 0 を
-//!   恒久 poison させ、以降そのプロセスでは CUDA を一切使えなくする
-//!   ことへの明示的同意）。この 2 段構えにより、基本 opt-in のみを
-//!   設定してテスト名フィルタなしで実行した場合でも T-R2 は自動では
-//!   走らない。
+//! 2 テストは本番レジストリの ordinal 0 を直接 poison／回復させるため、他の実機テストと同一プロセスで並走すると
+//! 状態機械を奪い合う。各テストはテスト名でフィルタした個別起動（`cargo test ... -- --ignored <test_name>
+//! --test-threads=1`）で実行する。T-R2 は CUcontext を破壊し ordinal 0 を恒久 poison へ確定させるため、**同一
+//! プロセス内で他のテスト（T-R1 を含む）より前に実行してはならない**（全体順序は同設計文書 §12c）。契約は
+//! コメントだけでは強制されないため、各テスト冒頭で opt-in 環境変数を fail-closed に検査する（未設定なら即 return）:
+//! `FANDHE_AI_CUDA_POISON_RECOVERY_REAL_DEVICE=1`（T-R1・T-R2 共通）と、T-R2 のみが追加で要求する
+//! `FANDHE_AI_CUDA_POISON_RECOVERY_ALLOW_UNRECOVERABLE=1`（以降そのプロセスで CUDA を使えなくすることへの同意）。
 
 use std::sync::Arc;
 
@@ -143,28 +89,14 @@ extern "C" __global__ void poison_recovery_probe_write_f32(float* __restrict__ o
 }
 "#;
 
-/// テストローカルの NVRTC カーネル 2（[`poison_from_real_cuda_error_
-/// fails_closed_to_unrecoverable`] 専用）。
+/// テストローカルの NVRTC カーネル 2（`poison_from_real_cuda_error_fails_closed_to_unrecoverable` 専用）。
 ///
-/// 引数を取らず、メモリアクセスを一切行わない `__trap()`（PTX `trap`
-/// 命令）のみを実行する。目的は sticky なデバイス異常（
-/// `context_cache::classify_cuda_result` の分類で sticky 側へ倒れる
-/// `CUDA_ERROR_ASSERT`／`CUDA_ERROR_LAUNCH_FAILED` 等。同関数の未知
-/// コードを sticky 側へ倒す既定コメントに明記済み）を確実に発生させる
-/// ことである。メモリアクセスが存在しないためカーネル自身に境界検査
-/// 対象がなく、`.claude/rules/coding-rust.md`「カーネル実装の境界検査
-/// （REQ-8）」規約（性能・テスト目的を理由に境界チェックを省略しない）
-/// を回避ではなく自明に満たす。
-///
-/// review 指摘（P0・2 ラウンド目）: 以前の実装は null ポインタ
-/// （アドレス 0）への意図的な範囲外書き込みだったが、境界チェック
-/// 省略には「テスト・故障注入目的」の例外が規約上存在しないという
-/// 指摘を受けた。本ラウンドでは書き込みそのものをなくし、`__trap()`
-/// という「メモリアクセスを伴わない」故障注入手段へ置き換える
-/// （driver API 経由でポインタを解放してダングリングにする代替案は、
-/// `cuMemFree` 後もサブアロケータが VA を保持しマップされたままになり
-/// うるため確実性を欠くとして不採用。値ではなく命令自体で確実に
-/// 異常を発生させる本方式を採用した）。
+/// 引数を取らずメモリアクセスを一切行わない `__trap()`（PTX `trap` 命令）のみを実行し、sticky な
+/// デバイス異常（`context_cache::classify_cuda_result` で sticky 側へ倒れる `CUDA_ERROR_ASSERT`／
+/// `CUDA_ERROR_LAUNCH_FAILED` 等）を確実に発生させる。メモリアクセスが無いためカーネル自身に境界検査
+/// 対象がなく、`.claude/rules/coding-rust.md`「カーネル実装の境界検査（REQ-8）」規約（テスト目的でも
+/// 境界チェックを省略しない）を自明に満たす。null ポインタへの範囲外書き込みは規約に反し、`cuMemFree`
+/// 後のダングリングポインタはサブアロケータの VA 保持で確実性を欠くため採らない。
 const TRAP_SRC: &str = r#"
 extern "C" __global__ void poison_recovery_trap() {
     __trap();
@@ -197,11 +129,9 @@ fn poison_recovery_real_probe_restores_active_and_rejects_stale_generation() {
     let memory = CudaMemory::new(&device);
     let cuda_ops = CudaBackendOps::new(ordinal);
 
-    // 実処理プローブに使う SGD カーネルは `invalidate_with` 呼び出し前に
-    // コンパイルしておく（advisor レビュー指摘: プローブクロージャの中で
-    // NVRTC コンパイルを行うと、`Phase::Retiring` 中に
-    // `begin_driver_call` を経由しない driver 呼び出しが混在し、
-    // 「回復クロージャそのものの配線」という検証対象が曖昧になる）。
+    // 実処理プローブに使う SGD カーネルは `invalidate_with` 呼び出し前にコンパイルしておく
+    // （プローブクロージャ内で NVRTC コンパイルすると、`Phase::Retiring` 中に `begin_driver_call` を
+    // 経由しない driver 呼び出しが混在し、検証対象〈回復クロージャそのものの配線〉が曖昧になる）。
     let sgd = CudaSgd::new(&device).expect("CudaSgd::new must succeed on real hardware");
 
     // 1. ベースライン演算が成功することを確認する（poison していない
@@ -226,13 +156,10 @@ fn poison_recovery_real_probe_restores_active_and_rejects_stale_generation() {
         "upload 直後のバッファ世代は現行世代と一致するはず"
     );
 
-    // 3. 本番の観測経路（`ops.rs`／`memory.rs` の演算入口が実際に呼ぶのと
-    //    同じ `begin_driver_call`／`observe_cuda_result`）で sticky エラー
-    //    を注入し poison する（`ops.rs::tests::sticky_driver_error` と
-    //    同じ作り方）。`CallToken` はこのブロックを抜ける時点で drop し
-    //    `in_flight` を確定させる（advisor レビュー指摘: drop し忘れると
-    //    後段の `invalidate_with` の drain フェーズが
-    //    `in_flight == 0` を待ち続け無期限に停止する）。
+    // 3. 本番の観測経路（`ops.rs`／`memory.rs` の演算入口が実際に呼ぶ `begin_driver_call`／
+    //    `observe_cuda_result`）で sticky エラーを注入し poison する（`ops.rs::tests::sticky_driver_error`
+    //    と同じ作り方）。`CallToken` はこのブロックを抜ける時点で drop し `in_flight` を確定させる
+    //    （drop し忘れると後段の `invalidate_with` の drain が `in_flight == 0` を待ち続け無期限に停止する）。
     {
         let token = begin_driver_call(ordinal, &[0])
             .expect("ordinal must be Active with generation 0 before poisoning");
@@ -366,11 +293,9 @@ fn poison_recovery_real_probe_restores_active_and_rejects_stale_generation() {
 /// 恒久 poison へ確定させる）ため、モジュール冒頭コメント「運用契約」の
 /// とおり必ず最後・単独プロセスで実行する。
 ///
-/// 手順 1（block 次元超過）の実エラーコードは環境依存でありうるため
-/// 具体的な `CUresult` は固定検査しない（advisor レビュー指摘）。
-/// 「起動が同期的に失敗すること」「その失敗が ordinal を poison しない
-/// こと」（`classify_cuda_result` の operation-local 分類）の 2 点のみを
-/// 検証する。
+/// 手順 1（block 次元超過）の実エラーコードは環境依存でありうるため具体的な `CUresult` は固定検査せず、
+/// 「起動が同期的に失敗すること」「その失敗が ordinal を poison しないこと」
+/// （`classify_cuda_result` の operation-local 分類）の 2 点のみを検証する。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須。プロセス破壊的（本番グローバル \
             レジストリの ordinal 0 を恒久 poison へ確定させる）。単独プロセス \
@@ -394,9 +319,8 @@ fn poison_from_real_cuda_error_fails_closed_to_unrecoverable() {
     let memory = CudaMemory::new(&device);
     let cuda_ops = CudaBackendOps::new(ordinal);
 
-    // カーネル 2 種は context 破壊前にコンパイル・ロードしておく
-    // （advisor レビュー指摘: NVRTC コンパイル自体を poison 後の状態
-    // 遷移の検証と混同しないため）。
+    // カーネル 2 種は context 破壊前にコンパイル・ロードしておく（NVRTC コンパイル自体を
+    // poison 後の状態遷移の検証と混同しないため）。
     let arch = device.arch();
     let noop_ptx = compile_ptx(NOOP_PROBE_SRC, arch).expect("noop kernel must compile");
     let noop_fn: CudaFunction = device
@@ -460,35 +384,24 @@ fn poison_from_real_cuda_error_fails_closed_to_unrecoverable() {
     // 検査である。実 CUresult 自体は driver バージョン依存で理論上は
     // 未列挙コード（sticky 側デフォルト）が返る可能性が残るため、実機
     // 実測で本前提と食い違いが生じた場合は
-    // `docs/backend-cuda-async-execution-design.md` §12c へ記録する
-    // （review 指摘）。
+    // `docs/backend-cuda-async-execution-design.md` §12c へ記録する。
     assert!(
         !is_poisoned(ordinal),
         "operation-local な起動エラー（classify_cuda_result の分類）は \
          ordinal を poison しないはず"
     );
 
-    // 手順 2: 実 sticky エラーを発生させる。メモリアクセスを一切
-    // 行わない `__trap()` カーネルを、本番の観測経路
-    // （`begin_driver_call`／`observe_cuda_result`）を経由せず直接
-    // 投入する（非同期投入契約〈イシュー #1013・設計文書 §5〉により
-    // launch 自体の戻り値は多くの場合 `Ok` に見える。遅延エラーは
-    // 後続の同期呼び出しで観測される）。
+    // 手順 2: 実 sticky エラーを発生させる。メモリアクセスを行わない `__trap()` カーネルを、本番の観測経路
+    // （`begin_driver_call`／`observe_cuda_result`）を経由せず直接投入する（非同期投入契約〈#1013・設計文書
+    // §5〉により launch 自体は多くの場合 `Ok` に見え、遅延エラーは後続の同期呼び出しで観測される）。
     //
     // SAFETY: `poison_recovery_trap`（本ファイル上部の `TRAP_SRC`）は
-    // 引数を取らず、いかなるメモリへもアクセスしない（PTX `trap`
-    // 命令のみを実行する）。したがってカーネル自身に境界検査対象は
-    // 存在せず、`.claude/rules/coding-rust.md`「カーネル実装の境界検査
-    // （REQ-8）」規約に抵触しない（review 指摘・2 ラウンド目: 以前の
-    // 実装は null ポインタへの意図的な範囲外書き込みだったが、境界
-    // チェック省略にテスト・故障注入目的の例外はないとの指摘を受け、
-    // 書き込みを伴わない `__trap()` へ置き換えた。上部ドキュメント
-    // コメント参照）。`__trap()` はデバイス異常（`CUDA_ERROR_ASSERT`
-    // または `CUDA_ERROR_LAUNCH_FAILED` 相当。`context_cache::
-    // classify_cuda_result` の分類でいずれも sticky 側へ倒れる）を
-    // 確実に発生させ、後続の本番演算がこれを遅延エラーとして観測し
-    // ordinal を poison することを確認する目的で使う。本呼び出し後は
-    // CUcontext が破壊される前提であり、本テストは `#[ignore]` かつ
+    // 引数を取らず、いかなるメモリへもアクセスしない（PTX `trap` 命令のみを実行する）。したがって
+    // カーネル自身に境界検査対象は存在せず、`.claude/rules/coding-rust.md`「カーネル実装の境界検査
+    // （REQ-8）」規約に抵触しない。`__trap()` はデバイス異常（`CUDA_ERROR_ASSERT` または
+    // `CUDA_ERROR_LAUNCH_FAILED` 相当。`classify_cuda_result` でいずれも sticky 側）を確実に発生させ、
+    // 後続の本番演算が遅延エラーとして観測し ordinal を poison することを確認する。本呼び出し後は
+    // CUcontext が破壊される前提で、本テストは `#[ignore]` かつ
     // プロセス末尾専用（モジュール冒頭コメント「運用契約」参照）。
     unsafe {
         // 起動自体の Result は意図的に無視する（非同期投入契約。後続の

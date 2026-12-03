@@ -1,104 +1,31 @@
-//! 借用ビュー readout（`scripts/bench/framework-compare` `bench-fandhe`。
-//! #1335／#1336／#1337。当時は cargo feature `host-view-readout` 有効時、
-//! #1438 で bench-fandhe の既定経路化に伴い旧 feature は撤去済み）有効時
-//! の CUDA reuse N=1024/2048 後退（15.04 倍・1.20 倍。`docs/perf/
-//! cuda-gemm-candle-gate-remeasurement.md` §12.3／§12.4／§13）を D2H
-//! 読み出し方式別に再現・分解する診断テスト（イシュー #1436・親 #1435）。
+//! 借用ビュー readout（`scripts/bench/framework-compare` `bench-fandhe`。#1335／#1336／#1337／#1438）有効時の
+//! CUDA reuse N=1024/2048 後退（15.04 倍・1.20 倍。`docs/perf/cuda-gemm-candle-gate-remeasurement.md`
+//! §12.3／§12.4／§13）を D2H 読み出し方式別に再現・分解する診断テスト（イシュー #1436・親 #1435）。
 //!
-//! # 背景
-//!
-//! `readout_var`（off 腕）は `Var::to_tensor()`（`Arc` 複製）→
-//! `.contiguous().as_slice().to_vec()` で **反復ごとに新規 `Vec` を確保・
-//! 反復末尾で free する**。一方借用ビュー readout 有効時（on 腕。#1438 で既定経路）は
-//! `Var::host_view()`（`Arc` 複製のみ）を `Deref` で借用するだけで、
-//! **追加確保・free が一切無い**。いずれの腕も出力元は同一
-//! （`Var::matmul` → `CudaBackendOps::gemm_fp32_strict` → `run_f32_kernel`
-//! → `memory::readback` = `clone_dtoh` + `synchronize`。`gemm.rs`／
-//! `memory.rs` 参照）であり、`MemoryOps::with_host_view`
-//! （`HostStagingCache`・`Pinned`／`Pageable`・世代検査。#1336）は
-//! この経路に到達しない（`docs/perf/cuda-host-view-staging-readout.md`
-//! §7・`cuda-gemm-candle-gate-remeasurement.md` §13.3 で確認済み）。
-//!
-//! off/on の唯一の実質差は「`clone_dtoh` の宛先 `Vec<f32>` を反復ごとに
-//! 確保・free するか、確保だけして keep-alive するか」に集約される。
-//! glibc malloc は free された領域のサイズへ動的 mmap 閾値
-//! （`M_MMAP_THRESHOLD`）を適応させるため、off 腕は定常状態で
-//! brk ヒープ（既タッチ・再利用ページ）から確保される一方、on 腕は
-//! free が無いため `clone_dtoh` の宛先が毎回 fresh mmap ページになり
-//! うる（先行知見: `docs/perf/cuda-large-buffer-percall-alloc-transfer-
-//! threshold.md` #1146 §4。ただし #1146 の P4/P5 は「未タッチ」と
-//! 「区間内新規確保」が未分離だった）。本ファイルはこの 2 要因
-//! （新規確保の有無・宛先ページの事前タッチ有無）を分離した 5 腕で
-//! `d2h`／`host_read` 区間を実測し、後退フェーズを特定する。
-//!
-//! # 配置理由（`gemm_reuse_phase_diag_tests.rs` と同じ判断）
-//!
-//! `context_cache::{cached_device, cached_gemm, cached_allocator}`・
-//! `CudaGemm::launch_tiled_f32_pooled`（いずれも `pub(crate)`）へ
-//! 到達するため、integration test ではなく `lib.rs` の兄弟モジュール
-//! として配置する。本ファイルはあくまで**診断専用**であり、
-//! `memory::readback`／`gemm.rs`／`host_staging.rs` 等の本番経路は
-//! 一切変更しない。
-//!
-//! # 5 腕の定義
-//!
-//! - `LegacyToVec`（off 腕の再現）: `clone_dtoh` で 1 本目を受け取り、
-//!   `to_vec()` で 2 本目を確保して読み出し、2 本目を drop する。1 本目は
-//!   `keep_alive` で保持する（`gemm_reuse_phase_diag_tests.rs` の
-//!   `host_copy` 区間と同じ構成）
-//! - `BorrowedKeepAlive`（on 腕の再現）: `clone_dtoh` が返す `Vec` を
-//!   直接読み出し、追加確保・free なしで `keep_alive` へ積む
-//! - `BorrowedWithDummyAllocFree`: `BorrowedKeepAlive` に加え、読み出し
-//!   後に同サイズ `Vec` を確保・全ページへ書き込み・即 drop する
-//!   （「2 本目のコピー」と「アロケータへの free 副作用」を分離する
-//!   対照腕）
-//! - `PretouchedReusedDest`: 計測外で 1 回だけ確保し全要素を明示
-//!   書き込み（事前タッチ）した宛先 `Vec` へ `stream.memcpy_dtoh` し、
-//!   読み出し後にその内容を `keep_alive` 用の別 `Vec` へ `copy_from_slice`
-//!   する（reuse tape がノード storage として D2H 結果を所有する契約を
-//!   模した copy-out込み）。#1437 の是正候補 A（`HostStagingCache` 再利用
-//!   経由の readback）を先取りする対照腕
-//! - `PretouchedFreshDest`（#1437 で追加）: `readout` 反復ごとに
-//!   `crate::memory::pretouched_host_vec::<f32>`（本番 [`crate::memory::
-//!   ReadbackDest::PretouchedFresh`] と同一のヘルパー・同一の非ゼロ
-//!   sentinel）で新規確保した宛先へ `memcpy_dtoh` し、そのまま
-//!   `keep_alive` へ積む（copy-out なし）。`PretouchedReusedDest` が
-//!   「宛先を使い回す」候補 A の先取りであるのに対し、本腕は「宛先を
-//!   fresh 確保するが事前タッチだけはしておく」#1437 採用候補 B
-//!   （`ReadbackDest::PretouchedFresh`）の先取りであり、`readback` の
-//!   実装そのものと同じ D2H 区間費用（fill を含む）を計測する
-//!
-//! # gating しない方針（`gemm_reuse_phase_diag_tests.rs` と同じ理由）
-//!
-//! 本ファイルの `#[test]` は実行が成功すること（各腕が例外なく完了し
-//! 有限・非ゼロの出力を返すこと）のみを検証条件とし、腕間の大小関係・
-//! 絶対値への `assert!` は行わない（環境揺らぎによる flaky 化防止）。
-//! 数値は `println!` に残し `docs/perf/cuda-host-view-readout-small-
-//! shape-regression.md` へ転記する一次情報とする。腕間の checksum
-//! 一致（同一入力・同一カーネルなら同一出力になるはずという sanity）
-//! のみ `assert!` する。
-//!
-//! # 実行時は必ず `--test-threads=1`（同一 GPU 上の競合を避ける。
-//! `gemm_reuse_phase_diag_tests.rs` と同じ理由）
-//!
-//! # プロセス分離実行（#1442 レビュー指摘対応）
-//!
-//! `*_all_arms`／`*_n1024`／`*_n2048`／`*_n4096` は 5 腕を同一プロセス
-//! 内で順に実行するため、glibc の動的 mmap 閾値適応・`keep_alive` の
-//! 一括解放が後続の腕へアロケータ状態として引き継がれうる。腕間の
-//! 独立性を保証した比較が必要な場合はファイル末尾の単一腕専用テスト
-//! （`readout_regression_diag_n{1024,2048,4096}_{legacy_to_vec,
-//! borrowed_keep_alive,borrowed_with_dummy_alloc_free,
-//! pretouched_reused_dest,pretouched_fresh_dest}`）を使う。cargo test は
-//! 単一テスト名で
-//! filter すると新規プロセスを起動するため、これらを個別に呼べば
-//! 腕ごとに独立したプロセス状態で計測できる。
-//!
-//! # メモリ使用量
-//!
-//! keep-alive は N=4096・1 腕あたり (20 warmup + 20 測定) ×
-//! 4096² × 4 bytes ≈ 2.7 GiB。腕ごとに次の腕へ進む前に `keep_alive` を
-//! drop する（`gemm_reuse_phase_diag_tests.rs` と同型の方針）。
+//! - 背景: off 腕は `Var::to_tensor()` → `.contiguous().as_slice().to_vec()` で反復ごとに新規 `Vec` を確保・free し、
+//!   on 腕（借用ビュー）は追加確保・free が無い。出力元は同一（`memory::readback` = `clone_dtoh` + `synchronize`）で、
+//!   `MemoryOps::with_host_view` はこの経路に到達しない（`docs/perf/cuda-host-view-staging-readout.md` §7）。
+//!   実質差は「`clone_dtoh` の宛先 `Vec<f32>` を反復ごとに確保・free するか keep-alive するか」。glibc malloc は
+//!   free された領域のサイズへ動的 mmap 閾値を適応させるため、off 腕は定常状態で brk ヒープ（既タッチ）から
+//!   確保され、on 腕は宛先が毎回 fresh mmap ページになりうる（`docs/perf/cuda-large-buffer-percall-alloc-
+//!   transfer-threshold.md` #1146 §4）。2 要因（新規確保の有無・宛先ページの事前タッチ有無）を 5 腕に分離して
+//!   `d2h`／`host_read` 区間を実測し、後退フェーズを特定する。
+//! - 配置: `context_cache::{cached_device, cached_gemm, cached_allocator}`・`CudaGemm::launch_tiled_f32_pooled`
+//!   （いずれも `pub(crate)`）へ到達するため `lib.rs` の兄弟モジュールに置く。**診断専用**で本番経路は変更しない。
+//! - 5 腕: `LegacyToVec`（off 腕の再現。`clone_dtoh` の 1 本目を保持し `to_vec()` の 2 本目を読み出して drop）・
+//!   `BorrowedKeepAlive`（on 腕の再現。追加確保なしで `keep_alive` へ積む）・`BorrowedWithDummyAllocFree`
+//!   （読み出し後に同サイズ `Vec` を確保・全ページ書き込み・即 drop する対照腕）・`PretouchedReusedDest`
+//!   （事前タッチ済みの宛先へ `memcpy_dtoh` し `copy_from_slice` する。#1437 の是正候補 A の先取り）・
+//!   `PretouchedFreshDest`（反復ごとに `crate::memory::pretouched_host_vec::<f32>` で fresh 確保。#1437 採用候補 B の先取り）。
+//! - 方針: `#[test]` は各腕が例外なく完了し有限・非ゼロの出力を返すことと腕間の checksum 一致のみ `assert!` し、
+//!   大小・絶対値は flaky 化を避けるため検証しない（数値は `println!` に残し
+//!   `docs/perf/cuda-host-view-readout-small-shape-regression.md` へ転記）。実行は必ず `--test-threads=1`。
+//! - プロセス分離: `*_all_arms`／`*_n1024`／`*_n2048`／`*_n4096` は 5 腕を同一プロセスで順に実行し、アロケータ状態が
+//!   後続の腕へ引き継がれうる。独立性が必要なら、ファイル末尾の単一腕専用テスト
+//!   （`readout_regression_diag_n{1024,2048,4096}_{legacy_to_vec,borrowed_keep_alive,
+//!   borrowed_with_dummy_alloc_free,pretouched_reused_dest,pretouched_fresh_dest}`）を個別に呼ぶ。
+//! - メモリ: keep-alive は N=4096・1 腕あたり (20 warmup + 20 測定) × 4096² × 4 bytes ≈ 2.7 GiB。腕ごとに次の腕へ
+//!   進む前に `keep_alive` を drop する。
 
 use std::time::Instant;
 
@@ -353,27 +280,14 @@ fn run_size_arm(n: usize, arm: ReadoutArm) {
     let a_dev = stream.clone_htod(&a).expect("H2D A upload must succeed");
     let b_dev = stream.clone_htod(&b).expect("H2D B upload must succeed");
 
-    // 腕間・プロセス分離実行間で共通に使う参照 checksum（#1442 レビュー
-    // 指摘対応）。計測ループ（warmup／測定とも）に含めない独立実行で
-    // 1 回だけ求める。`a`／`b` は `n` から決定的に生成されるため
-    // （`gen_square_ab` の seed が `n` 依存）、この参照値は「どの腕を
-    // どのプロセスで単体実行しても同じ入力に対する同じカーネル出力」
-    // という不変量に基づき、腕間の checksum 一致・非ゼロを独立に
-    // 検証できる基準になる（同一腕内の先頭値との比較だけでは、ある腕が
-    // 一貫してゼロ・誤値を返しても自己無矛盾のため検出できない、という
-    // 指摘への対応）。
-    // `reference_checksum` 用に `clone_dtoh` が確保した host `Vec` は
-    // ここでは drop しない（#1442 レビュー指摘対応）。`BorrowedKeepAlive`
-    // 腕（プロセス分離実行時は単独腕）が検証しようとしている対照条件は
-    // 「D2H 宛先 `Vec` の free が一切発生しない」状態であり、この参照
-    // checksum 計算がここで `out` を drop すると、その「同サイズの
-    // free」が glibc 動的 mmap 閾値（`M_MMAP_THRESHOLD`）を適応させ、
-    // 単独プロセス実行であっても以降の測定ループ（warmup／計測とも）が
-    // 「free 済みの定常状態」から開始してしまい、H1（オンアーム固有の
-    // free 欠如がヒープ汚染を招く）の検証がそもそも隔離できていない
-    // 対照条件になる。`reference_out` を関数末尾まで保持することで、
-    // この参照 checksum 計算自体を「D2H 宛先を確保するだけで free
-    // しない」観測対象と同じ副作用形状に揃える。
+    // 腕間・プロセス分離実行間で共通に使う参照 checksum。計測ループに含めない独立実行で 1 回だけ求める。
+    // `a`／`b` は `n` から決定的に生成されるため、どの腕をどのプロセスで単体実行しても同じ入力に対する
+    // 同じカーネル出力という不変量に基づき、腕間の checksum 一致・非ゼロを独立に検証できる基準になる
+    // （同一腕内の先頭値との比較だけでは、ある腕が一貫してゼロ・誤値を返しても検出できない）。
+    // `clone_dtoh` が確保した host `Vec`（`reference_out`）はここでは drop せず関数末尾まで保持する:
+    // `BorrowedKeepAlive` 腕が検証する対照条件は「D2H 宛先 `Vec` の free が一切発生しない」状態で、
+    // ここで drop すると同サイズの free が glibc 動的 mmap 閾値を適応させ、単独プロセスでも測定ループが
+    // 「free 済みの定常状態」から始まって H1（オンアーム固有の free 欠如がヒープ汚染を招く）を隔離できない。
     let (reference_checksum, reference_out) = {
         let mut c_dev = allocator
             .alloc_uninit_f32(numel)
@@ -409,13 +323,10 @@ fn run_size_arm(n: usize, arm: ReadoutArm) {
     // `PretouchedReusedDest` 専用の事前タッチ済み再利用宛先（ループの
     // 外で 1 回だけ確保・全要素書き込み。§冒頭「5 腕の定義」参照）。
     //
-    // `vec![0.0f32; numel]` は glibc の `alloc_zeroed` 経由で確保される
-    // ため、大きいサイズでは mmap の COW ゼロページ（実ページはまだ
-    // 未コミット）を返しうる。これでは「事前タッチ済み」の意図
-    // （ページフォールトを計測区間の外で先に起こしておく）を満たさない
-    // ため、確保直後に全要素へ明示的な非ゼロ値を書き込み、実ページを
-    // コミットしてから 0.0 へ戻す（`fresh_overhead_diag_tests.rs` の
-    // dummy 腕と同種の懸念を明示的に扱う。#1442 Bugbot 指摘対応）。
+    // `vec![0.0f32; numel]` は glibc の `alloc_zeroed` 経由で、大きいサイズでは mmap の COW ゼロページ
+    // （実ページ未コミット）を返しうる。「事前タッチ済み」（ページフォールトを計測区間の外で起こす）を
+    // 満たすため、確保直後に全要素へ非ゼロ値を書き込んで実ページをコミットしてから 0.0 へ戻す
+    // （`fresh_overhead_diag_tests.rs` の dummy 腕と同種の懸念）。
     let mut pretouched_dest = vec![0.0f32; numel];
     for v in pretouched_dest.iter_mut() {
         *v = 1.0;
@@ -545,20 +456,15 @@ fn readout_regression_diag_n4096() {
     }
 }
 
-/// 単一腕・単一サイズ限定の分離実行エントリ（#1442 レビュー指摘対応）。
+/// 単一腕・単一サイズ限定の分離実行エントリ。
 ///
-/// 上記の `*_n1024`／`*_n2048`／`*_n4096` は 5 腕を同一プロセス内で順に
-/// 実行するため、glibc の動的 mmap 閾値適応・`keep_alive` の一括解放が
-/// 後続の腕へ状態として引き継がれうる（例: `LegacyToVec` が先に free を
-/// 発生させて以降の腕の確保が既タッチページを再利用できてしまう等）。
-/// 「free がないため閾値が適応しない」という H1 の機構は本来腕ごとに
-/// 独立したプロセス状態で検証すべきであり、この汚染の有無自体を切り
-/// 分けるため、腕単体を新規プロセスとして起動できる入口を用意する。
+/// `*_n1024`／`*_n2048`／`*_n4096` は 5 腕を同一プロセスで順に実行するため、glibc の動的 mmap 閾値適応・
+/// `keep_alive` の一括解放が後続の腕へ引き継がれうる（例: `LegacyToVec` の free で以降の腕が既タッチ
+/// ページを再利用できてしまう）。H1「free がないため閾値が適応しない」の検証は腕ごとに独立した
+/// プロセス状態で行うべきなので、腕単体を新規プロセスで起動できる入口を用意する。
 /// `cargo test --release -p fandhe-ai-backend-cuda --lib
-/// readout_regression_diag_n2048_borrowed_keep_alive -- --ignored
-/// --test-threads=1` のように単一テスト名で filter すれば、cargo test
-/// が腕ごとに新規プロセスを起動するため、他腕のアロケータ状態を一切
-/// 引き継がない計測になる。
+/// readout_regression_diag_n2048_borrowed_keep_alive -- --ignored --test-threads=1` のように
+/// 単一テスト名で filter すれば、他腕のアロケータ状態を引き継がない計測になる。
 macro_rules! single_arm_test {
     ($fn_name:ident, $n:expr, $arm:expr) => {
         #[test]

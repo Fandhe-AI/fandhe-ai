@@ -1,79 +1,26 @@
-//! 3×TF32（split-single 法）`mma.sync`(m16n8k8) GEMM の CUDA カーネル
-//! ソース（イシュー #1355。親ツリー #1354・承認元 #1338）。
+//! 3×TF32（split-single 法）`mma.sync`(m16n8k8) GEMM の CUDA カーネルソース（イシュー #1355。親ツリー #1354）。
 //!
-//! # 位置づけ
+//! `kernels_mma_tf32.rs::MMA_TF32_BODY`（単発 TF32 経路）を基点に、A・B を hi/lo の 2 語（各々 TF32 丸め済み）へ
+//! レジスタ段で分割し、`mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` を
+//! `(a_hi, b_lo) → (a_lo, b_hi) → (a_hi, b_hi)` の順で 3 回累積して単発 TF32 より高い実効精度を得る
+//! （CUTLASS `mma_tensor_op_fast_f32` と同型。`lo·lo` 項は相対 ~2^-22 のため省略。小さい寄与を先に累積する
+//! 理由は `docs/cuda-tf32x3-split-single-decision.md` §4）。`ops.rs::gemm` が `precision.rs`
+//! （`CudaGemmPrecision`）の第 3 モードとして opt-in 結線する（本ファイルは結線を持たない）。
 //!
-//! `kernels_mma_tf32.rs::MMA_TF32_BODY`（単発 TF32 経路。#801）を基点に、
-//! A・B オペランドを hi/lo の 2 語（各々 TF32 丸め済み）へレジスタ段で
-//! 分割し、`mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` を
-//! `(a_hi, b_lo) → (a_lo, b_hi) → (a_hi, b_hi)` の順で 3 回累積すること
-//! で、単発 TF32（仮数 10bit 丸め）より高い実効精度を Tensor Core 上で
-//! 得る（CUTLASS `mma_tensor_op_fast_f32` と同型の split-single 法。
-//! `lo·lo` 項は相対 ~2^-22 のため省略する）。
-//!
-//! `Fp32Strict`（既定）・`Tf32`（単発。#1042）に続く `precision.rs`
-//! （`CudaGemmPrecision`）の第 3 モードとして `ops.rs::gemm` へ opt-in
-//! 結線する（本ファイル自体は結線を持たない。結線は `ops.rs`）。
-//!
-//! # タイル構成のエイリアス
-//!
-//! 本カーネルはブロックタイル・ステージ数・warp 構成のいずれも
-//! `kernels_mma_tf32.rs` の定数を `pub const … = kernels_mma_tf32::…;`
-//! でそのままエイリアスし独自の値を持たない（#1356 の A/B 比較条件を
-//! 単発 TF32 と揃えるため）。共有メモリは hi/lo 分割を **レジスタ段**
-//! （フラグメントロード直後）で行うため smem 上には生の f32 をそのまま
-//! 保持すればよく、単発 TF32 経路と静的 SMEM サイズは完全に同一
-//! （[`MMA_TF32X3_SHARED_MEM_BYTES`] は
-//! `kernels_mma_tf32::MMA_TF32_SHARED_MEM_BYTES` とコンパイル時 assert で
-//! 一致を固定する）。hi/lo 2 面の smem 分離案（各面 28,416B・合計
-//! 56,832B）は静的 SMEM 上限（[`crate::kernels_mma::
-//! MMA_STATIC_SMEM_LIMIT_BYTES`]・48KiB）を超えるため不採用（設計判断の
-//! 詳細は `docs/cuda-tf32x3-split-single-decision.md`）。
-//!
-//! # 分割式（hi/lo 分割。レジスタ段）
-//!
-//! `float v = __uint_as_float(raw); float hi = wmma::__float_to_tf32(v);
-//! float lo = wmma::__float_to_tf32(v - hi);`（`v - hi` は f32 減算で
-//! 計算し、その残差を再度 TF32 丸めして `lo` を得る）。A オペランドは
-//! `kernels_mma_tf32.rs::LDSM_A_FRAG` と同じ `ldmatrix.x4` の b16 流用
-//! ロードで smem 上の生ビットをレジスタへ運んだ直後にこの分割を適用する
-//! （ldmatrix はビットパターンをそのまま転置なしで再配置するのみのため、
-//! smem に生 f32 を置いても正しく `raw` を得られる）。B オペランドは
-//! `.trans` ldmatrix を使わない直接 smem ロード（`kernels_mma_tf32.rs::
-//! LDS_B_FRAG` と同型）の直後に同じ分割を適用する。
-//!
-//! # 3 回の累積順序
-//!
-//! `(a_hi, b_lo) → (a_lo, b_hi) → (a_hi, b_hi)`（小さい寄与 2 項
-//! （`hi·lo`・`lo·hi`）を先に累積し、大きい寄与 `hi·hi` を最後に累積する。
-//! CUTLASS `mma_tensor_op_fast_f32` が採る 3-pass split-single 近似と
-//! 同じ設計意図。詳細・出典の扱いは
-//! `docs/cuda-tf32x3-split-single-decision.md` §4 を参照）。`mma.sync`
-//! 命令文字列自体は
-//! `MMA_TF32X3_ISSUE`（本ファイル内 CUDA C マクロ。カーネルソース文字列
-//! 内の定義であり Rust アイテムではない。ソース上 1 箇所）から 3 回
-//! 呼び出す（コピペ増殖の回帰検出テスト参照）。
-//!
-//! # FMA 契約の例外（重要）
-//!
-//! 本経路の結果は f32 SIMT 参照実装と **bit 一致しない**
-//! （`.claude/rules/coding-rust.md` の FMA 契約統一節の明示的な例外。
-//! ユーザー承認 2026-09-06・#1338 コメント）。数値一致は
-//! `.claude/rules/coding-rust.md` の統一複合判定（相対誤差 1e-3 未満
-//! または 絶対誤差 1e-5 未満）の範囲内で扱う。
-//!
-//! # 境界検査（REQ-8。省略禁止）・整列制約
-//!
-//! `kernels_mma_tf32.rs` 冒頭コメント「境界検査」「整列制約」と同一
-//! （cp.async ゼロ充填・16B/f32 4 要素境界クランプ・エピローグ guarded
-//! store。ホスト側整列検証は `gemm_mma_tf32x3.rs` が
-//! `gemm_mma_tf32::validate_mma_tf32_alignment` 等を再利用する）。
-//!
-//! # 非対象（スコープ外）
-//!
-//! `mma_tf32_source_with_block_tile`（診断専用・候補タイル生成）相当の
-//! x3 版は本イシューでは実装しない（`.claude/rules/out-of-scope-
-//! tracking.md`。実測・性能評価は #1356 が引き継ぐ）。
+//! - タイル構成: ブロックタイル・ステージ数・warp 構成は `kernels_mma_tf32.rs` の定数をエイリアスし独自の値を
+//!   持たない（#1356 の A/B 比較条件を揃えるため）。smem には生の f32 を置くため静的 SMEM サイズは単発 TF32 と
+//!   同一（[`MMA_TF32X3_SHARED_MEM_BYTES`] をコンパイル時 assert で固定）。hi/lo 2 面の smem 分離案
+//!   （56,832B）は静的 SMEM 上限（[`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`]・48KiB）超過で不採用。
+//! - 分割式: `float v = __uint_as_float(raw); float hi = wmma::__float_to_tf32(v); float lo =
+//!   wmma::__float_to_tf32(v - hi);`。A は `LDSM_A_FRAG` と同じ `ldmatrix.x4` の b16 流用ロード、B は直接 smem
+//!   ロードの直後に適用する。`mma.sync` 命令文字列は CUDA C マクロ `MMA_TF32X3_ISSUE`（ソース上 1 箇所）から
+//!   3 回呼び出す（コピペ増殖の回帰検出テスト参照）。
+//! - FMA 契約の例外: 結果は f32 SIMT 参照実装と **bit 一致しない**（`.claude/rules/coding-rust.md` の FMA 契約
+//!   統一節の明示的な例外。承認元 #1338）。数値一致は統一複合判定（相対 1e-3 未満または絶対 1e-5 未満）で扱う。
+//! - 境界検査（REQ-8。省略禁止）・整列制約: `kernels_mma_tf32.rs` 冒頭と同一（cp.async ゼロ充填・16B 境界
+//!   クランプ・エピローグ guarded store。ホスト側の整列検証は `gemm_mma_tf32x3.rs` が再利用）。
+//! - 未実装: `mma_tf32_source_with_block_tile` 相当の x3 版（スコープ外。追跡: #1356。
+//!   `.claude/rules/out-of-scope-tracking.md`）。
 
 use std::sync::LazyLock;
 

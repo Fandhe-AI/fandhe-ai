@@ -82,33 +82,22 @@ extern "C" __global__ void interpolate_nearest_f32(
 }
 "#;
 
-/// `torch.nn.functional.interpolate(mode='bilinear', align_corners=…)`
-/// 相当（イシュー #1762）。CPU 参照実装（`backend-cpu::interpolate::
-/// interpolate_bilinear`）と**同じ座標・重み式**（`scale`／`src` の
-/// 計算・ブレンド順序）を逐語で書き写す——ただし NVRTC は `fmad`
-/// 既定契約（`nvrtc.rs`。上書き禁止）のため、Rust ホスト参照実装
-/// （`f32::mul_add`）と丸めが完全一致する保証はない。受入契約は
-/// REQ-2 統一複合判定（`InterpolateMode::Bilinear` doc 参照）。
+/// `torch.nn.functional.interpolate(mode='bilinear', align_corners=…)` 相当（イシュー #1762）。
+/// CPU 参照実装（`backend-cpu::interpolate::interpolate_bilinear`）と**同じ座標・重み式**
+/// （`scale`／`src` の計算・ブレンド順序）を逐語で書き写すが、NVRTC は `fmad` 既定契約
+/// （`nvrtc.rs`。上書き禁止）のため Rust ホスト参照実装（`f32::mul_add`）と丸めが完全一致する保証は
+/// ない。受入契約は REQ-2 統一複合判定（`InterpolateMode::Bilinear` doc 参照）。
 ///
-/// `INTERPOLATE_NEAREST_F32` と異なり空間軸は**ちょうど 2 軸**
-/// （末尾 2 軸 = `spatial_start=rank-2`〈H〉・`rank-1`〈W〉）限定
-/// （`InterpolateMode::Bilinear` doc・`interpolate_out_shape_for_mode`
-/// 参照）。`rank` は可変（先頭の残り軸——batch／channel 等——は素通し）
-/// のため、`out_shape`／`in_strides` を末尾軸から剥がしながら、
-/// 最後の 2 軸だけを `cy`／`cx`（座標値そのもの）として保持し、
-/// それ以外の軸は即座に `base_flat` へ畳み込む（`kernels_constant_
-/// pad.rs`・`INTERPOLATE_NEAREST_F32` と同じ「座標配列を保持しない」
-/// 設計）。
-///
-/// `scale_h`／`scale_w`（`bilinear_scale` の結果）はホスト側 Rust で
-/// 1 回だけ計算しカーネル引数として渡す（実装計画「設計判断」§3.3。
-/// スレッド内で除算を再計算しない）。
+/// `INTERPOLATE_NEAREST_F32` と異なり空間軸は**ちょうど 2 軸**（末尾 2 軸 = H・W）限定
+/// （`InterpolateMode::Bilinear` doc・`interpolate_out_shape_for_mode` 参照）。先頭の残り軸
+/// （batch／channel 等）は素通しで、`out_shape`／`in_strides` を末尾軸から剥がしながら最後の 2 軸だけを
+/// `cy`／`cx` として保持し、他の軸は即座に `base_flat` へ畳み込む（座標配列を保持しない）。
+/// `scale_h`／`scale_w`（`bilinear_scale` の結果）はホスト側で 1 回だけ計算してカーネル引数で渡す。
 ///
 /// # REQ-8（カーネル境界検査規約）
 ///
-/// `if (idx < numel)` を維持する。空間軸の src 添字は整数除算・floor
-/// 後、数学的に `[0, in_size)` の範囲内が保証されるが、縦深防御として
-/// `min(i0, in_size-1)`／`min(i0+1, in_size-1)` を明示的に取る。
+/// `if (idx < numel)` を維持する。空間軸の src 添字は数学的に範囲内だが、縦深防御として
+/// `min(i0, in_size-1)`／`min(i0+1, in_size-1)` を取る。
 pub const INTERPOLATE_BILINEAR_F32: &str = r#"
 extern "C" __global__ void interpolate_bilinear_f32(
     const float* __restrict__ in,

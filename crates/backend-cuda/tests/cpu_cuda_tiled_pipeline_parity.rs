@@ -341,14 +341,11 @@ fn tiled_pipeline_rejects_misaligned_shape() {
     assert!(matches!(err, CudaError::InvalidShape { .. }));
 }
 
-/// codex-review P1 指摘（PR #1071）の回帰テスト: `compile_tiled_pipeline_variant`
-/// で**別の** `CudaDevice`（＝別 `CudaContext`。`CudaDevice::new` は同一
-/// ordinal でも呼ぶたびに新しい `CudaContext` を生成する。
-/// `context_cache.rs::ContextKey` ドキュメントコメント参照）から得た
-/// ハンドルを、それとは異なる `CudaGemm` インスタンスへ渡すと、
+/// `compile_tiled_pipeline_variant` で**別の** `CudaDevice`（＝別 `CudaContext`。`CudaDevice::new` は
+/// 同一 ordinal でも呼ぶたびに新しい `CudaContext` を生成する。`context_cache.rs::ContextKey`
+/// ドキュメンテーションコメント参照）から得たハンドルを、それとは異なる `CudaGemm` インスタンスへ渡すと、
 /// `launch_tiled_pipeline_f32` が `unsafe` launch へ到達する前に
-/// `CudaError::TiledPipelineContextMismatch` を返し fail-closed に拒否する
-/// ことを確認する。
+/// `CudaError::TiledPipelineContextMismatch` を返し fail-closed に拒否することを確認する。
 #[test]
 #[ignore = "CUDA 実機（compute capability 8.0 以降、cp.async 対応）必須"]
 fn tiled_pipeline_rejects_mismatched_context_handle() {
@@ -387,16 +384,12 @@ fn tiled_pipeline_rejects_mismatched_context_handle() {
     ));
 }
 
-/// codex-review P0 指摘（PR #1071）の回帰テスト: `func` は `gemm` 自身の
-/// context から生成された正しいハンドルであっても、`a_dev`/`b_dev`/`c_dev`
-/// が**別の** `CudaDevice`（＝別 `CudaContext`。上記テストと同じ
-/// `CudaDevice::new` の性質）から確保した `CudaSlice` であれば
-/// `launch_tiled_pipeline_f32` が `unsafe` launch へ到達する前に
-/// `CudaError::TiledPipelineContextMismatch` を返し fail-closed に拒否する
-/// ことを確認する。`func` の context 一致検証（上記テスト）だけでは
-/// バッファの生成元 context 不一致を検出できないという穴を塞いだことの
-/// 回帰テスト（`validate_gemm_dims` は長さのみ検証するため、同じ長さの
-/// 別 context バッファは以前この検証を素通りしていた）。
+/// `func` は `gemm` 自身の context から生成された正しいハンドルでも、`a_dev`/`b_dev`/`c_dev` が**別の**
+/// `CudaDevice`（＝別 `CudaContext`。上記テストと同じ `CudaDevice::new` の性質）から確保した `CudaSlice`
+/// なら、`launch_tiled_pipeline_f32` が `unsafe` launch へ到達する前に
+/// `CudaError::TiledPipelineContextMismatch` を返し fail-closed に拒否することを確認する。`func` の
+/// context 一致検証（上記テスト）だけではバッファの生成元 context 不一致を検出できない
+/// （`validate_gemm_dims` は長さのみ検証するため、同じ長さの別 context バッファは素通りする）。
 #[test]
 #[ignore = "CUDA 実機（compute capability 8.0 以降、cp.async 対応）必須"]
 fn tiled_pipeline_rejects_mismatched_context_buffers() {
@@ -437,14 +430,11 @@ fn tiled_pipeline_rejects_mismatched_context_buffers() {
     ));
 }
 
-/// codex-review P1 指摘（PR #1071）の回帰テスト:
-/// `launch_tiled_pipeline_f32`（常駐 API）は `run_tiled_pipeline_f32` と
-/// 同じく m==0／n==0 を no-op として受理し、`unsafe` launch へ到達せず
-/// `Ok(())` を返すことを確認する（`tiled_pipeline_zero_dim_shape_returns_
-/// empty_without_launch` の常駐 API 版）。修正前は検証後に無条件で
-/// grid_dim の一方が 0 の `LaunchConfig` を構築して driver launch へ
-/// 進んでいたため、ゼロ次元形状で `CUDA_ERROR_INVALID_VALUE` 等になり
-/// 得た（`launch_tiled_pipeline_f32` ドキュメンテーションコメント参照）。
+/// `launch_tiled_pipeline_f32`（常駐 API）は `run_tiled_pipeline_f32` と同じく m==0／n==0 を no-op として
+/// 受理し、`unsafe` launch へ到達せず `Ok(())` を返すことを確認する
+/// （`tiled_pipeline_zero_dim_shape_returns_empty_without_launch` の常駐 API 版。検証後に無条件で
+/// grid_dim の一方が 0 の `LaunchConfig` で driver launch へ進むと `CUDA_ERROR_INVALID_VALUE` 等になる。
+/// `launch_tiled_pipeline_f32` ドキュメンテーションコメント参照）。
 #[test]
 #[ignore = "CUDA 実機（compute capability 8.0 以降、cp.async 対応）必須"]
 fn launch_tiled_pipeline_zero_dim_shape_is_noop_without_launch() {
@@ -856,13 +846,10 @@ fn default_new_dispatches_128x64_for_shapes_meeting_threshold_when_enabled() {
         Err(other) => panic!("unexpected CudaError variant from CudaGemm::new: {other}"),
     };
 
-    // 環境非対応判定（cp.async 非対応・sm_80 未満）と期待値検証を分離する
-    // （codex-review P2 指摘・PR #1385）。以前は `tiled_pipeline_tile_for
-    // (1024, 1024) != Some(Bm128Bn64)` の 1 つの条件で早期 return して
-    // いたため、本番結線解除（`TILED_PIPELINE_128X64_PRODUCTION_ENABLED`
-    // が誤って `false` へ差し戻された）・128×64 側のみのコンパイル失敗・
-    // 選択条件の回帰のいずれが起きても、このテストは黙って skip される
-    // だけで検知できなかった。
+    // 環境非対応判定（cp.async 非対応・sm_80 未満）と期待値検証を分離する。
+    // 1 つの条件（`tiled_pipeline_tile_for(1024, 1024) != Some(Bm128Bn64)`）で早期 return すると、
+    // 本番結線解除（`TILED_PIPELINE_128X64_PRODUCTION_ENABLED` の `false` 差し戻し）・128×64 側のみの
+    // コンパイル失敗・選択条件の回帰のいずれもが黙って skip され、検知できなくなる。
     //
     // `tiled_pipeline_available()`（第 1 スロット。64×64。cp.async 対応
     // 環境なら常に `Self::new` がコンパイルする）が `false` の場合のみ

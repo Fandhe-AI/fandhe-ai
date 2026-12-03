@@ -1,31 +1,17 @@
-//! MaxPool／AvgPool／AdaptiveAvgPool（2d。イシュー #1729・親 #1607・
-//! 設計 `docs/pooling-ops-design.md`）の起動 API（NVRTC コンパイル・
-//! 保持・実行）。
+//! MaxPool／AvgPool／AdaptiveAvgPool（2d。イシュー #1729・親 #1607・設計 `docs/pooling-ops-design.md`）の
+//! 起動 API（NVRTC コンパイル・保持・実行）。
 //!
-//! `im2col.rs::CudaIm2col`・`sort.rs::CudaSort` と同じ構成方針を
-//! 踏襲する: [`CudaPooling::new`] が `CudaDevice` から 3 カーネル
-//! （`kernels_pooling.rs`）を NVRTC コンパイルして保持し、以降は
-//! [`CudaPooling::run_max_pool2d_f32`]／
-//! [`CudaPooling::run_avg_pool2d_f32`]／
-//! [`CudaPooling::run_adaptive_avg_pool2d_f32`]
-//! へホスト側スライスを渡すだけで GPU 実行できる。
+//! `im2col.rs::CudaIm2col`・`sort.rs::CudaSort` と同じ構成方針: [`CudaPooling::new`] が `CudaDevice` から
+//! 3 カーネル（`kernels_pooling.rs`）を NVRTC コンパイルして保持し、以降は
+//! [`CudaPooling::run_max_pool2d_f32`]／[`CudaPooling::run_avg_pool2d_f32`]／
+//! [`CudaPooling::run_adaptive_avg_pool2d_f32`] へホスト側スライスを渡すだけで GPU 実行できる。
 //!
-//! **`ops.rs::CudaBackendOps` への配線（イシュー #1729・追従イシュー。
-//! #1607 ツリー）**: イシュー #1729 実装時点（2026-09-15）では兄弟
-//! イシュー #1728（`backend-cpu`。設計 doc §9 が指す共有基盤
-//! `fandhe_ai_tensor_core::backend_ops::BackendOps::max_pool2d`／
-//! `avg_pool2d`／`adaptive_avg_pool2d`・`Pool2dParams`・出力 shape
-//! 関数）が `main` に未マージだったため、本モジュールは
-//! `Pool2dParams` へ依存せずプリミティブ引数（`[usize; 2]`・`bool`）
-//! で shape・パラメータを受け取り、**自己完結**で検査・出力 shape
-//! 導出を行う設計（`pool_out_len`／`validate_*` 関数群。設計 doc §3／
-//! §4 の式をクレート内へ複製）を維持したまま、追従イシューで
-//! `ops.rs::CudaBackendOps::max_pool2d`／`avg_pool2d`／
-//! `adaptive_avg_pool2d`（`Pool2dParams` を受け取り [`pool2d_out_shape`]
-//! 等で shape を再検査してから本モジュールの `run_*` へ委譲する
-//! `im2col.rs` と同じ二重検査方針）・`context_cache::cached_pooling`
-//! を追加した。本モジュール自体は `Pool2dParams` に非依存のまま
-//! （`ops.rs` 側が `Pool2dParams` の getter で分解してから渡す）。
+//! 本モジュールは `Pool2dParams` に依存せずプリミティブ引数（`[usize; 2]`・`bool`）で shape・
+//! パラメータを受け取り、自己完結で検査・出力 shape 導出を行う（`pool_out_len`／`validate_*` 関数群。
+//! 設計 doc §3／§4 の式をクレート内へ複製）。`ops.rs::CudaBackendOps::max_pool2d`／`avg_pool2d`／
+//! `adaptive_avg_pool2d` が `Pool2dParams` を getter で分解し、[`pool2d_out_shape`] 等で shape を
+//! 再検査してから本モジュールの `run_*` へ委譲する（`im2col.rs` と同じ二重検査方針。
+//! `context_cache::cached_pooling` 経由）。
 //!
 //! [`pool2d_out_shape`]: fandhe_ai_tensor_core::pool2d_out_shape
 
@@ -92,20 +78,14 @@ fn checked_numel(shape: &[usize; 4]) -> Result<usize, CudaError> {
         })
 }
 
-/// `docs/pooling-ops-design.md` §4 の `pool_out_len` を実装する。
-/// 分子（`in + 2p − d(k−1) − 1`）が負の場合は floor 除算を行わず直ちに
-/// 拒否する（設計 doc §4「実装契約」。Rust の符号付き整数 `/` は
-/// ゼロ方向丸めのため、分子が負のまま素通しすると誤った出力長を
-/// 返しうる）。全項を `usize` の `checked_*` 演算で連鎖する
-/// （`tensor_core::ops_shape::conv_out_len` と同型。呼び出し元
-/// `validate_and_shape` は本関数の呼び出し前に `validate_ge_one` で
-/// `kernel`／`stride`／`dilation` が `>= 1` であることを保証するが、
-/// `padding` は上限のみ検査され巨大な `usize` 値をそのまま受け取り
-/// うるため、生の `i64` 演算〈本関数の旧実装〉では `2 * padding` や
-/// `dilation * (kernel - 1)` が i64 乗算オーバーフローしうる。
-/// `checked_mul`／`checked_add`／`checked_sub` の連鎖により、
-/// オーバーフローは `usize` の桁あふれとして `None` に写像され
-/// `InvalidPoolingShape` へ fail-closed で変換される）。
+/// `docs/pooling-ops-design.md` §4 の `pool_out_len` を実装する。分子（`in + 2p − d(k−1) − 1`）が負の
+/// 場合は floor 除算を行わず直ちに拒否する（設計 doc §4「実装契約」。符号付き整数の `/` はゼロ方向
+/// 丸めのため、負の分子を素通しすると誤った出力長を返しうる）。全項を `usize` の `checked_*` 演算で
+/// 連鎖する（`tensor_core::ops_shape::conv_out_len` と同型）。呼び出し元 `validate_and_shape` は
+/// `kernel`／`stride`／`dilation` が `>= 1` であることを保証するが、`padding` は上限のみ検査され巨大な
+/// `usize` を受け取りうるため、生の `i64` 演算では `2 * padding` 等がオーバーフローしうる。
+/// オーバーフローは `checked_mul`／`checked_add`／`checked_sub` により `None` に写像され、
+/// `InvalidPoolingShape` へ fail-closed で変換される。
 fn pool_out_len(
     in_len: usize,
     kernel: usize,
@@ -1143,16 +1123,9 @@ mod tests {
         assert_eq!(pool_out_len(9, 3, 2, 1, 2).unwrap(), 4);
     }
 
-    /// Review 指摘（イシュー #1729）: `pool_out_len` が生の `i64` 演算
-    /// （`2 * padding_i` 等）を使っていた旧実装では、`validate_padding`
-    /// による上限検査を経ない巨大な `padding`（`usize` としては有効な
-    /// 値）を渡すと `i64` 乗算オーバーフローで panic
-    /// （debug ビルド）／誤った出力長へサイレントにラップ
-    /// （release ビルド）しうった。`checked_mul`／`checked_add` へ
-    /// 是正した後は、同じ巨大 `padding` に対して panic せず
-    /// `InvalidPoolingShape` を fail-closed に返すことを検証する
-    /// （`tensor_core::ops_shape::conv_out_len` と同じ `checked_*`
-    /// 連鎖の複製であることの回帰）。
+    /// `pool_out_len` は `validate_padding` の上限検査を経ない巨大な `padding`（`usize` としては有効）を
+    /// 渡されても、`checked_mul`／`checked_add` により panic せず `InvalidPoolingShape` を fail-closed に
+    /// 返すこと（`tensor_core::ops_shape::conv_out_len` と同じ `checked_*` 連鎖の複製の回帰）。
     #[test]
     fn pool_out_len_rejects_overflowing_padding_without_panicking() {
         let err = pool_out_len(4, 3, 1, usize::MAX / 2, 1).unwrap_err();
