@@ -3,14 +3,16 @@
 //! 宛先確保・事前タッチが占める割合を定量化する診断テスト（#2107・Layer B 計装）。
 //!
 //! - 本番 `memory::readback`（既定 `ReadbackDest::PretouchedFresh`）の宛先確保・事前タッチへの帰属を検証する
-//!   （既存 Layer B の `clone_dtoh` は宛先確保方式が本番と異なる）。4 腕は `readout_regression_diag_tests_1436.rs` の
-//!   `ReadoutArm` と 1:1 に揃え（`PretouchedReusedDest` は対象外）、サブフェーズ分解・Σ(matmul 相当)・腕単位のプロセス分離を加える。
+//!   （既存 Layer B の `clone_dtoh` は宛先確保方式が本番と異なる）。4 腕（`LegacyToVec`／`BorrowedKeepAlive`／`BorrowedWithDummyAllocFree`／
+//!   `PretouchedFreshDest`）は `readout_regression_diag_tests_1436.rs` の `ReadoutArm` と 1:1 に揃え（`PretouchedReusedDest` は対象外）、サブフェーズ分解・Σ(matmul 相当)・腕単位のプロセス分離を加える。
 //! - **順序契約**: 直列腕（`kernel_wait` で事前同期する 5 腕）は内訳を見る補助診断で、本番の順序（起動後に同期せず、
 //!   宛先確保・事前タッチ・D2H 発行・同期）と異なり CPU 準備と GPU 実行の重なりを含まないため、帰属の基準にならない。
 //!   帰属・share の判定には本番順序の 2 腕（`prod_order_fresh`／`prod_order_reused`）の壁時計差（exposed cost）だけを使う。
 //!   `prod_order_reused` は計測対照で、宛先再利用の施策の再評価ではない（施策判断は #2107 のスコープ外）。
-//! - 判定規則は `docs/perf/logs/cuda-gemm-readback-attribution-2107/RULE.txt`（実測前に固定）が正。腕間の大小・絶対値へは
-//!   `assert!` しない（flaky 回避）。`pub(crate)` の `context_cache`・`memory::{readback, ReadbackSentinel}` へ到達するため
+//!   重なりに隠れた費用は判定では検出できず、直列腕との差として記録するに留まる。
+//! - 判定規則は `docs/perf/logs/cuda-gemm-readback-attribution-2107/RULE.txt`（実測前に固定）が正。集計は同ディレクトリの
+//!   `aggregate.py`、起動は `orchestrate.sh` が担い、本ファイルは計測値の出力のみを担う。腕間の大小・絶対値へは
+//!   `assert!` しない（gating しない方針。flaky 回避）。`pub(crate)` の `context_cache`・`memory::{readback, ReadbackSentinel}` へ到達するため
 //!   クレートルートの兄弟モジュール（`#[cfg(test)]`）に置き、本番経路は変更しない。
 //! - 確保は `Vec::with_capacity(n)`、事前タッチは `resize(n, SENTINEL)` で分離する（本番の `vec![SENTINEL; n]` と費用は等価。
 //!   補助腕 `pretouched_fresh_production` の中央値と分解腕のサブフェーズ和の一致で裏付ける）。`clone_dtoh` 系は確保と

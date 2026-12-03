@@ -14,8 +14,10 @@
 //!   `readback`・`synchronize` は行わず（#1692 のストリーム順序契約。起動エラーは次の同期点の poison／世代検査で観測される）、
 //!   ホスト版と同じ起動ヘルパ（`launch_partial_finalize`／`launch_backward`）を共有するため出力はホスト版と bit 一致し、
 //!   `unsafe` ブロックもヘルパの 3 か所のまま増えない。
-//!   forward の `partial` はプールへ返すと finalize の読み出し中に再利用される race になるため、`CudaMse` の永続ワークスペースを使う。
-//!   条件: ロックは partial・finalize の両起動をまたいで保持し、プールへは渡さない。再利用はストリーム順序で安全で、
+//!   forward の `partial` はプールへ返すと（readback の同期が無いため）finalize の読み出し中に再利用される race になるので、
+//!   `CudaMse` の永続ワークスペースを使う。
+//!   条件: ロックは partial・finalize の両起動をまたいで保持し、プールへは渡さない。再利用はストリーム順序で安全
+//!   （次回の partial 書き込みは前回の finalize 読み出しより後に積まれる）で、
 //!   partial カーネルは全ブロックが `partial[blockIdx.x]` を必ず書くので前回の内容は結果に影響しない。
 
 use std::sync::{Arc, Mutex};

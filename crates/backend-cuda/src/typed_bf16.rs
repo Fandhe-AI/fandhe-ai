@@ -14,9 +14,10 @@
 //!   暗黙に精度が変わりうるが、設計 §6 は f32 厳密契約を要求する（CPU 版が `gemm` を使えるのは CPU に TF32 がないため）。
 //! - accessor `typed_ops_bf16` は無条件に `Some(self)` を返す。driver に触れず（`ops.rs` 冒頭の poison 検査迂回の
 //!   注意どおり `device_handle()` を呼ばない）、CUDA 不在は各演算が `BackendError::CudaUnavailable` で返す。
+//! - 丸めは最近接偶数丸めで、bf16 の表現範囲を超える結果は ±inf、絶対値が小さい結果は非正規化数／0 へ落ちる。
 //! - `sum` は f64→f32→bf16 の二段丸め（`typed_f16.rs` と同じ）。`max` は f32 版と同じ NaN 非伝播。ブロードキャストは
 //!   f32 版（NumPy 互換）と同一。非 contiguous は実体化するため stride 読みの fast path は経由しない。
-//! - スコープ外: bf16 常駐の widen/narrow カーネル・bf16 `mma.sync` GEMM・Var／Tape／VJP の dtype 一般化・
+//! - スコープ外: bf16 常駐の widen/narrow カーネル・bf16 `mma.sync` GEMM・Metal（#1651）・Var／Tape／VJP の dtype 一般化・
 //!   facade 公開面への昇格・GB10 実機での `#[ignore]` テスト実測（未実測。設計 §12 記入欄・親 #1650）。
 
 use half::bf16;
