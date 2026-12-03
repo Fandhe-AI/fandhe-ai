@@ -1,31 +1,14 @@
 //! CPU GEMM カーネル 3 種（naive / blocked / parallel）。
 //!
-//! `backend-cpu` の数値一致の参照点となる GEMM 実装（REQ-2）。TASK-1.9
-//! （#43・`BackendOps` トレイト導入）から `gemm_parallel` が最終形として
-//! 呼ばれる想定で、3 関数を公開のまま残すのは #24（PoC-v2-1 比
-//! naive/blocked 比 約 6〜8.5 倍改善の再現確認）が 3 段階比較を
-//! 必要とするため（本クレートの雛形段階では未結線。呼び出し文脈は
-//! `docs/spec/05-tasks.md` TASK-1.6・TASK-1.9 参照）。
+//! `backend-cpu` の数値一致の参照点となる GEMM 実装（REQ-2）。段階比較のため各関数を公開のまま
+//! 残す（呼び出し文脈: `docs/spec/05-tasks.md` TASK-1.6・TASK-1.9）。
+//! 移植元は `docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/code/rust/src/gemm.rs`。
 //!
-//! **移植元**: `docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/code/rust/src/gemm.rs`。
-//! PoC は 3 段階（素朴実装 → キャッシュ/レジスタブロッキング → `rayon`
-//! 並列化）を独立した関数として残し、各段の性能寄与を要因分解できる
-//! ようにしている（PoC README「設計判断」節）。productize にあたり
-//! 以下 2 点を変更した:
-//!
-//! 1. **FMA 契約統一**（REQ-2・`.claude/rules/coding-rust.md`）: PoC の
-//!    内側ループは `c += a * b`（乗算・加算を別々に丸める）だったが、
-//!    本実装は `f32::mul_add` に置き換え、GPU 側（CUDA NVRTC・Metal
-//!    `simdgroup_multiply_accumulate`）の既定 FMA 契約と揃える
-//!    （PoC-v2-5 の K=4096 ストレスケースで `mul_add` 化により GPU と
-//!    完全一致〈fail_cells=0/262144〉を実測確認済み）。
-//! 2. **型付きエラー化**（coding-rust.md「本番経路で unwrap/expect を
-//!    使わない」）: PoC の `debug_assert` による shape 検査を廃し、
-//!    公開入口で [`GemmError`] を返す検証に置き換えた。
-//!
-//! すべて `unsafe` を使わない安全な Rust で実装する（境界検査は
-//! コンパイラの範囲検査＋入口の明示検証に委ね、最適化を理由に手動境界
-//! チェックを省略しない。REQ-8・`.claude/rules/coding-rust.md`）。
+//! - FMA 契約（REQ-2・`.claude/rules/coding-rust.md`）: 内側ループは `f32::mul_add` で、GPU 側
+//!   （CUDA NVRTC・Metal `simdgroup_multiply_accumulate`）の既定 FMA 契約と揃える。
+//! - 型付きエラー: shape 検査は公開入口で [`GemmError`] を返す（本番経路で unwrap/expect を使わない）。
+//! - 安全性: `unsafe` を使わない。境界検査は範囲検査＋入口の明示検証に委ね、最適化を理由に
+//!   手動境界チェックを省略しない（REQ-8）。
 
 use rayon::prelude::*;
 use std::fmt;
@@ -36,12 +19,9 @@ use std::fmt;
 /// 共有 16MiB 級）で、A パネル（MC×KC×4B）が L2 に収まる範囲で複数水準を
 /// 試し採用した値（選定根拠は PoC README「設計判断」節に記録）。
 ///
-/// #24 実測（`docs/perf/cpu-gemm-rayon-tuning.md`。QEMU Virtual CPU 12
-/// 論理コア環境、M=N=K=2048 での MC/KC/NC 近傍水準の座標降下法スイープ）
-/// では、この PoC 値の近傍に有意な改善が見られなかったため現行値を
-/// 維持した（実測差が Q1〜Q3 幅の内側）。[`BlockSizes`] へパラメータ化した
-/// のは、以降のスイープ実測を再コンパイルなしで `examples/gemm_bench.rs`
-/// から行えるようにするためであり、既定値としては本 PoC 値を使い続ける。
+/// 近傍水準のスイープ（`docs/perf/cpu-gemm-rayon-tuning.md`）でも有意な改善が無く、
+/// 既定値は本 PoC 値を使い続ける。[`BlockSizes`] へパラメータ化したのは、スイープ実測を
+/// 再コンパイルなしで `examples/gemm_bench.rs` から行えるようにするため。
 const MC: usize = 128;
 /// 縮約次元（K）のブロックサイズ。B パネル（KC×NC×4B）が L1/L2 に収まる値。
 const KC: usize = 256;
@@ -51,11 +31,8 @@ const NC: usize = 512;
 /// キャッシュブロッキングのブロックサイズ 3 つ組（MC/KC/NC）。
 ///
 /// `gemm_blocked`／`gemm_parallel` は既定値（[`BlockSizes::poc_v2_1_default`]。
-/// 上記 `MC`/`KC`/`NC` 定数）で呼ばれる。本構造体でパラメータ化した目的は
-/// #24（TASK-1.6d）のチューニングスイープを `examples/gemm_bench.rs` から
-/// 再コンパイルなしで実行できるようにするためであり、`gemm_blocked_region`
-/// の内部ロジック自体は変更していない（K 方向の加算順序は不変のため
-/// `tests/gemm_parity.rs` の bit-exact 契約に影響しない）。
+/// 上記 `MC`/`KC`/`NC` 定数）で呼ばれる。チューニングスイープ用のパラメータ化であり、
+/// K 方向の加算順序は不変のため `tests/gemm_parity.rs` の bit-exact 契約に影響しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockSizes {
     pub mc: usize,
@@ -85,8 +62,7 @@ impl Default for BlockSizes {
 /// `#[non_exhaustive]` を付す理由: 公開 API 非破壊はガードレール条件
 /// （`.claude/rules/security.md`）であり、後続タスクで検査項目が増えても
 /// 呼び出し側の網羅的 match を破壊しないため（`tensor-core::ShapeError`
-/// と同方針。`crates/tensor-core/src/error.rs` 参照）。共通化（`tensor-core`
-/// への統合）は #25 以降で判断する。
+/// と同方針。`crates/tensor-core/src/error.rs` 参照）。
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum GemmError {
@@ -100,15 +76,12 @@ pub enum GemmError {
     /// （`checked_mul` によりアクセス前に検出する。OWASP A03 観点。
     /// `.claude/rules/security.md`）。
     DimProductOverflow,
-    /// `BlockSizes` の `mc`／`kc`／`nc` のいずれかが 0（Cursor Bugbot 指摘
-    /// #231: `gemm_parallel_tuned` へ渡す `BlockSizes` はフィールドが
-    /// public かつ未検証で受理されていたため、`nc`／`kc` が 0 だと
-    /// `step_by(0)` がパニックし、`mc` が 0 だと `gemm_blocked_region` の
-    /// 内側 `while` ループが `ic` を進められず無限ループになっていた。
-    /// `oversubscription`（`.max(1)` で下限クランプ済み）と同様に、公開
-    /// 入口の shape 検証で早期に拒否する）。
+    /// `BlockSizes` の `mc`／`kc`／`nc` のいずれかが 0。
+    /// フィールドが public で未検証のため、`nc`／`kc` が 0 だと `step_by(0)` が panic し、
+    /// `mc` が 0 だと `gemm_blocked_region` の内側 `while` が進まず無限ループになる。
+    /// 公開入口の shape 検証で早期に拒否する。
     ZeroBlockSize { mc: usize, kc: usize, nc: usize },
-    /// GEMM epilogue（TASK-12.1f・#203）の `bias` 長が `n`（`B` の列数）と
+    /// GEMM epilogue の `bias` 長が `n`（`B` の列数）と
     /// 一致しない。`gemm_blis::gemm_blis_bias_act_parallel` の公開入口で
     /// カーネル本体アクセス前に検証する（REQ-8・OWASP A03）。
     BiasLenMismatch { expected: usize, actual: usize },
@@ -122,8 +95,7 @@ pub enum GemmError {
     UnsupportedActivation,
     /// `gemm_blis` の 5-loop ドライバ（`gemm_blis::gemm_blis_region`）が
     /// マイクロカーネル入口（[`crate::gemm_blis::microkernel::Microkernel::run_with_ldc`]）
-    /// から返された `TileBoundsError` を受け取った（#691 レビュー P1
-    /// 再指摘への対応）。ドライバ内部の呼び出しは構築上
+    /// から返された `TileBoundsError` を受け取った。ドライバ内部の呼び出しは構築上
     /// （組み込みカーネルの `MR`／`NR` はコンパイル時定数で 1 以上、
     /// タイル分割ロジックが必要長ちょうどのスライス／バッファを渡す）
     /// 常に境界検査を満たすため通常到達しないが、`unreachable!`／
@@ -183,7 +155,7 @@ impl From<crate::gemm_blis::microkernel::TileBoundsError> for GemmError {
 /// （REQ-8・security.md「外部フォーマットパースは長さ・形状の検証を
 /// 先に行う」と同じ思想を GEMM カーネル入口に適用）。
 ///
-/// `pub(crate)`: TASK-1.6f（#184・`gemm_blis` モジュール）の公開入口
+/// `pub(crate)`: `gemm_blis` モジュールの公開入口
 /// （`gemm_blis`／`gemm_blis_parallel`）が同一クレート内から同じ検証を
 /// 再利用するため（`gemm_naive` との bit 完全一致契約を担保する数値一致
 /// 参照点は本関数のみに統一し、検証ロジックを重複させない）。
@@ -244,7 +216,7 @@ pub fn gemm_naive(
             let b_row = &b[p * n..p * n + n];
             for j in 0..n {
                 // FMA 契約統一（REQ-2）: GPU 側の既定 FMA 契約と揃えるため
-                // `mul_add` を用いる（PoC の `c += a * b` から変更した箇所）。
+                // `mul_add` を用いる（PoC の `c += a * b` は別丸め）。
                 c_row[j] = a_ip.mul_add(b_row[j], c_row[j]);
             }
         }
@@ -255,18 +227,9 @@ pub fn gemm_naive(
 /// C の `[row_start, row_end) × [jc, jc+nc_len)` ブロックへ、K 範囲
 /// `[pc, pc+kc_len)` ぶんの寄与を加算するマイクロカーネル。
 ///
-/// **設計変更の経緯**（PoC-v2-1 README「設計判断」節）: 当初は 4×4 の
-/// レジスタブロッキング（ローカル配列にアキュムレートしてから書き戻す
-/// 方式）を実装したが、実測したところ naive 版より遅くなる逆転現象が
-/// 生じた。原因は、内側ループを `p`（K 方向）を最外周にした構成に
-/// したため、A の同一 p に対する複数行アクセスが `a_row_stride`
-/// （= K 全体幅、数百〜数千要素）分のストライドアクセスになり、かつ
-/// `.iter_mut().enumerate().take(n)` の境界検査でオートベクトル化が
-/// 阻害されていたためと考えられる（具体的な原因切り分けは未実施で、
-/// 対処として下記の構成に置き換えた）。本カーネルは naive と同じ
-/// 「行 i を外側、K を中側、N を内側（連続アクセス）」の ikj 順を、
-/// キャッシュブロック単位に限定して適用する構成に改め、naive が持つ
-/// 良好なメモリアクセスパターンをブロック内でも維持する。
+/// 構成（PoC-v2-1 README「設計判断」節）: naive と同じ「行 i を外側、K を中側、N を内側
+/// （連続アクセス）」の ikj 順をキャッシュブロック単位に適用し、良好なメモリアクセス
+/// パターンをブロック内でも維持する。
 ///
 /// `#[allow(clippy::too_many_arguments)]`: ブロック境界（row/pc/kc_len/
 /// jc/nc_len）を個別引数として持つことで呼び出し側の意図が明確になる
@@ -314,9 +277,7 @@ pub fn gemm_blocked(
     // 単一スレッド実行は「パネルが 1 枚（行範囲 [0, m) 全体）だけの並列実行」
     // と等価なため、`gemm_parallel` と共通のブロッキング本体
     // （`gemm_blocked_region`）をそのまま呼ぶ（row_start=0 なので `a`・`c`
-    // とも絶対オフセット＝相対オフセットが一致する）。以前は本関数専用の
-    // 絶対オフセット版を別途持っていたが、パネル分割版とロジックが
-    // 完全重複していたため統合した（issue #21 レビュー指摘の Low 項目）。
+    // とも絶対オフセット＝相対オフセットが一致する）。
     gemm_blocked_region(a, b, c, n, k, 0, m, BlockSizes::poc_v2_1_default());
     Ok(())
 }
@@ -420,7 +381,7 @@ pub fn gemm_parallel_tuned(
     // フィールドが public で `examples/gemm_bench.rs` から任意値を渡せる
     // ため、他の公開入口検証（`validate_dims`・`oversubscription` の
     // `.max(1)` クランプ）と同様に、本体アクセス前に明示的に拒否する
-    // （Cursor Bugbot 指摘 #231。REQ-8 の境界検査省略禁止と同じ思想）。
+    // （REQ-8 の境界検査省略禁止と同じ思想）。
     if blocks.mc == 0 || blocks.kc == 0 || blocks.nc == 0 {
         return Err(GemmError::ZeroBlockSize {
             mc: blocks.mc,
