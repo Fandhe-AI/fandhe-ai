@@ -1,138 +1,33 @@
-//! 融合 RMSNorm 順伝播カーネル（NVRTC 実行時コンパイル用の静的文字列。
-//! イシュー #592）。
+//! 融合 RMSNorm 順伝播カーネル（NVRTC 実行時コンパイル用の静的文字列）。
 //!
-//! `rmsnorm.rs`（呼び出し元）は本モジュールの 2 定数を `nvrtc::compile_ptx`
-//! に渡し `CudaFunction` を得る。`kernels_elementwise.rs` と同じ理由で
-//! ソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む（ビルド時に
-//! nvcc/CUDA ヘッダを一切要求しない。「CUDA toolkit 非搭載環境でも
-//! `cargo build --workspace` が成立する」契約を維持する。
-//! `.claude/rules/deps-policy.md`）。
+//! `rmsnorm.rs` が 2 定数を `nvrtc::compile_ptx` に渡す。`kernels_elementwise.rs` と同じ理由で
+//! `nvcc` 事前コンパイルはせず文字列のまま埋め込み、CUDA toolkit 非搭載環境でも
+//! `cargo build --workspace` が成立する契約を保つ（`.claude/rules/deps-policy.md`）。
 //!
-//! # 設計（TileKernels engram gate カーネルの構造イディオムを転用）
-//!
-//! - **1 CTA = 1 warp（`blockDim.x == 32`）**。`__syncthreads()` は一切
-//!   使わず、共有メモリの可視性が必要な箇所のみ `__syncwarp()`（warp 内
-//!   バリア）で確立する。ブロック全体の同期プリミティブを要求しない
-//!   （設計上の主張。実装計画 §4.1）。
-//! - **persistent block 方式**: 各 CTA は `for (row = blockIdx.x; row <
-//!   rows; row += gridDim.x)` で複数行を serial に処理する。grid 次元
-//!   （persistent block 数）は `rmsnorm.rs::derive_persistent_grid_*` が
-//!   デバイスの SMEM/SM 予算から実行時に導出する（Hopper 固定値を流用
-//!   しない。`docs/perf/sm121-device-attributes.md` C-8 注記と同方針）。
-//! - **意味論**: `out = x * rsqrt(sum(x^2) * inv_n + eps) * w`（`w` は
-//!   `has_weight == 0` なら乗算をスキップする）。`sum(x^2)` の縮約 1 本が
-//!   数学的に必要な唯一の縮約だが、「単一ロードパス内で複数アキュムレータを
-//!   同時縮約する」という参照実装の構造イディオムは、逆伝播（#596。dx/dw
-//!   算出に追加の縮約が要る）拡張を見込んだ構造として維持する（実装計画
-//!   §1「3 本同時」の位置づけ）。
-//!
-//! # ベクトル化と REQ-8（カーネル境界検査規約）
-//!
-//! `float4` ベクトル化ロード／ストアは **`hidden % 4 == 0` の場合のみ**
-//! 適用する（`vec_hidden = hidden`）。それ以外（`hidden % 4 != 0`）では
-//! 一切ベクトル化せず全要素をスカラー経路で処理する（`vec_hidden = 0`）。
-//!
-//! この判定を「行の先頭が 16 バイト境界に整列していることを保証できる
-//! かどうか」で行う理由: `x_row = x + row * hidden` の行頭オフセットは
-//! `hidden` の倍数で進むため、`hidden % 4 != 0` だと行ごとにオフセットの
-//! 4 要素剰余（アライメント位相）が変化し、`row >= 1` では
-//! `reinterpret_cast<const float4*>` が 16 バイト非整列ポインタを指しうる
-//! （未定義動作・実機での fault リスク）。`hidden % 4 == 0` なら
-//! `x`（`cudarc` の `alloc_zeros`/`clone_htod` が返すデバイスバッファは
-//! ページ単位で確保され十分整列している）からの全行オフセットが 4 要素の
-//! 倍数になり安全に整列する。この判定は「行内の端要素のみスカラー化」する
-//! という実装計画の記述を、行間アライメント位相という実装上の制約に対し
-//! 安全側に具体化したものである（値としては何ら緩和していない: 手動境界
-//! チェック `if (base + 3 < hidden)` はベクトル化適用時も維持する）。
-//!
-//! # ループ添字のオーバーフロー安全性（REQ-8 境界検査規約）
-//!
-//! `validate_rmsnorm_launch`（`rmsnorm.rs`）は `hidden`／`rows` を
-//! `i32::MAX` 以下であれば受理する。カーネル引数の型は `int`（kernel
-//! ABI 契約。行頭オフセット計算のみ `long long` へ昇格済み）だが、grid
-//! -stride ループの添字（`base`／`i`／`row`）を `int` のまま
-//! `+= 32*4`／`+= 32`／`+= gridDim.x` で進めると、`hidden`（または
-//! `rows`）が `i32::MAX` 近傍の場合に添字が符号あり `int` の範囲を
-//! signed overflow（C++ の未定義動作）でラップし負値化しうる。ラップ後
-//! `i < hidden` 等のループ条件が負値相手に再度真となり、`x_row[i]`／
-//! `out_row[i]` へ負インデックスで範囲外アクセスする（手動境界チェック
-//! `if (base + 3 < hidden)` を実質迂回する。codex-review 指摘・PR #706
-//! レビュー r3793473231 相当）。よって `base`／`i`／`row` は
-//! `long long`（`vec_hidden`／`hidden`／`rows` との比較は暗黙昇格）で
-//! 宣言し、`i32::MAX` 近傍でもオーバーフローしない終了条件を保証する
-//! （`hidden`／`rows` 自体の型は kernel ABI 契約のため `int` のまま
-//! 据え置く）。
-//!
-//! # 数値契約（FMA・丸め・精度）
-//!
-//! 正規化の積和は `fmaf` を明示使用し、CPU 参照実装（`f32::mul_add`）と
-//! 丸め方針を揃える（`.claude/rules/coding-rust.md`）。二乗和 `acc` の
-//! 蓄積・縮約・`rstd` の除算＋平方根は `double`（53 bit 仮数）で行い、
-//! `rstd` へ代入する 1 回だけ `float` へ downcast する（§「精度契約
-//! （§9.7 追補）」参照。`run_fused` 経由（`ops.rs`）で呼ばれる場合は
-//! `inv_n = 1.0`・`eps = 0.0`・`has_weight = 0` を渡し、プランの意味論
-//! `x * rsqrt(sum(x^2))` と厳密一致させる（`ops.rs` ドキュメンテーション
-//! コメント参照）。
-//!
-//! **近似 intrinsic `rsqrtf` を使わない理由**（イシュー #1105）:
-//! `rsqrtf`（MUFU.RSQ 近似 intrinsic。丸めがアーキテクチャ実装依存・
-//! 最大 ~2 ulp）は CPU 参照実装・`backend-cpu` 側 RMSNorm 本番実装が
-//! 共に使う `1.0f32 / (...).sqrt()`（IEEE 丸め）と丸め契約が不一致
-//! だったため統一した（`.claude/rules/coding-rust.md` の FMA・丸め契約
-//! 統一規約。NVRTC は既定で `prec-div`／`prec-sqrt` が true〈fast-math
-//! 未指定。`nvrtc.rs`〉のため IEEE 丸めになる）。forward は行あたり
-//! 1 回の演算でメモリ律速のため性能への影響は無視できる。
-//!
-//! **精度契約（§9.7 追補・イシュー #1102）**: DGX Spark GB10（sm_121）
-//! 実機で観測された `rmsnorm_backward_dw_split_matches_cpu_across_shapes`
-//! の REQ-2 統一複合判定（相対 1e-3 未満 または絶対 1e-5 未満。
-//! `crates/backend-cpu/src/parity.rs`）超過 FAIL の主因は `rsqrtf` の
-//! 丸め契約不一致ではなく、本カーネルの二乗和 `acc` を求める warp 内
-//! `__shfl_xor_sync` butterfly reduction（並列木構造）と CPU 参照実装の
-//! 逐次和という**縮約順序の違い（浮動小数点加算の非結合性）**に起因する
-//! `rstd` の ULP 差であることが実機実測で確定している
-//! （`docs/perf/cuda-parity-baseline.md` §9.2）。codex-review 指摘
-//! （PR #1120）を受け、この非結合性そのものへの対応として二乗和 `acc`
-//! を `float` から `double` アキュムレータへ変更した（レーン内部分和・
-//! warp shuffle 縮約・最終の除算＋平方根のいずれも `double`）。
-//! `hidden` 程度の要素数の総和では `double`（53 bit 仮数）の丸め誤差は
-//! 最終 `float` downcast の 1 ULP 未満に収まるため、独立 CPU 参照実装
-//! （逐次和）との差を tolerance に対して無視できる水準へ縮小する
-//! （tolerance 自体は一切変更していない。`RELATIVE_TOLERANCE`／
-//! `ABSOLUTE_RESCUE_THRESHOLD` の変更はユーザー承認必須。
-//! `.claude/rules/security.md`）。切り分け・実測記録は
-//! `docs/perf/cuda-parity-baseline.md` §9 を参照。
-//!
-//! **精度契約の精密化（§9.10 追補・イシュー #1102。codex-review 指摘・
-//! PR #1120）**: 「正規化統計・勾配の長軸縮約は f64 アキュムレータで
-//! 統一する」契約（`AGENTS.md`・`.claude/rules/coding-rust.md`）は
-//! 「要素ごとの積和自体は `f32` のまま、蓄積のみ `f64`」と定めるが、
-//! 本ファイル内の 2 系統の縮約はこの一般原則に対し異なる扱いを要する:
-//!
-//! - **forward の二乗和**（`RMSNORM_F32_ONEPASS`／`RMSNORM_F32_TWOPASS`
-//!   の `acc`）: 要素を**先に `double` へ昇格してから二乗**する
-//!   （`fma((double)v, (double)v, acc)`）。単純な `v*v` を `float` の
-//!   まま計算すると、有限入力（例 `2e20f`）でも二乗が `float` の表現
-//!   範囲（最大約 3.4e38）を超えて `inf` になりうる（Metal 側で
-//!   codex-review が指摘した scale/ssq 方式採用の理由と同根の問題。
-//!   `crates/backend-metal/src/shaders/rmsnorm.metal` 冒頭コメント参照）。
-//!   このため二乗和については「要素演算は `f32`」の原則の**例外**として
-//!   `double` 昇格後に二乗する
-//! - **dw の行方向勾配縮約**（`RMSNORM_BWD_DW_F32`／
-//!   `RMSNORM_BWD_DW_PARTIAL_F32` の `acc`）: `dy・rstd・x` の 3 項の積
-//!   （二乗ではない）は実用上そのような overflow リスクが小さいため、
-//!   原則どおり**要素積を `float` のまま確定してから** `double` へ
-//!   昇格して蓄積する（`float term = dyv * r * xv; acc = (double)term +
-//!   acc;`）
-//!
-//! この使い分けにより、契約文言（「要素ごとの積和は `f32`」）と実装
-//! （forward は例外的に `double` 昇格後に二乗）の不一致を解消した。
-//!
-//! # 意味論の正
-//!
-//! `tests/rmsnorm_parity.rs` 内のテスト専用 CPU 参照実装（`f32::mul_add`
-//! 使用）が意味論の正である。`backend-cpu` 側 RMSNorm 実装は別スコープ
-//! （#607）のため本カーネルはこれに依存しない。
+//! - **設計**: 1 CTA = 1 warp（`blockDim.x == 32`）。`__syncthreads()` は使わず
+//!   `__syncwarp()` だけを使う。各 CTA は `row += gridDim.x` で複数行を serial 処理し、
+//!   grid 次元（persistent block 数）は `rmsnorm.rs::derive_persistent_grid_*` がデバイスの
+//!   SMEM/SM 予算から実行時に導出する（Hopper 固定値を流用しない）。
+//! - **意味論**: `out = x * rsqrt(sum(x^2) * inv_n + eps) * w`（`has_weight == 0` なら
+//!   `w` を掛けない）。正は `tests/rmsnorm_parity.rs` の CPU 参照実装（`f32::mul_add`）で、
+//!   `backend-cpu` 側 RMSNorm は別スコープ（#607）のため依存しない。`run_fused`
+//!   （`ops.rs`）は `inv_n = 1.0`・`eps = 0.0`・`has_weight = 0` を渡す。
+//! - **ベクトル化と REQ-8**: `float4` は `hidden % 4 == 0` のときだけ（`vec_hidden = hidden`）。
+//!   それ以外は全要素スカラー（`vec_hidden = 0`）。`hidden % 4 != 0` だと行ごとに
+//!   アライメント位相が変わり `float4*` が非整列を指しうるため。手動境界チェック
+//!   `if (base + 3 < hidden)` はベクトル化適用時も維持する。
+//! - **ループ添字のオーバーフロー安全性**: `hidden`／`rows` は `i32::MAX` まで受理される
+//!   ため、`base`／`i`／`row` は `long long`（`int` では signed overflow で負値化し、境界
+//!   チェックを迂回した範囲外アクセスになる）。引数型は kernel ABI 契約で `int` のまま
+//!   （行頭オフセット計算のみ `long long` へ昇格済み）。
+//! - **丸め**: 積和は `fmaf` で CPU 参照と揃える。二乗和・縮約・`rstd` の除算＋平方根は
+//!   `double` で行い、`rstd` へ代入する 1 回だけ `float` へ downcast する（warp 内 butterfly
+//!   と CPU 逐次和の加算順序差を tolerance に収めるため。tolerance の変更はユーザー承認必須。
+//!   `.claude/rules/security.md`。実測は `docs/perf/cuda-parity-baseline.md` §9）。近似 `rsqrtf`
+//!   は使わず、CPU 参照・`backend-cpu` と同じ IEEE 丸め（NVRTC 既定で `prec-div`／`prec-sqrt` が true）の
+//!   `double` の `1.0 / sqrt(...)` を使う。forward の二乗和は要素を先に `double`
+//!   へ昇格してから二乗する（`float` の `v*v` は有限入力でも `inf` になりうる）。dw の縮約は
+//!   `float` の要素積を確定してから `double` へ昇格する。
 
 /// 1 スレッドブロックあたりのスレッド数（1 warp = 32 固定）。
 ///
@@ -545,37 +440,25 @@ extern "C" __global__ void rmsnorm_bwd_dx_f32(
 }
 "#;
 
-/// 逆伝播 dw カーネル（`has_weight` 時のみホスト側が起動する。イシュー
-/// #596）: `dw_i = Σ_r dy[r,i]·x[r,i]·rstd[r]` を列（`hidden`）方向
-/// grid-stride で導出する。1 スレッドが 1 列を担当し `rows` を serial に
-/// 蓄積する（atomics 不使用のため決定的。`fmaf` で FMA 契約統一）。
-/// dx カーネルとはグリッド構成の軸が異なる（dx は行方向 persistent grid・
-/// dw は列方向 grid-stride）ため、grid 導出は共有しない
-/// （`rmsnorm.rs::derive_persistent_grid_dw` 参照）。
+/// 逆伝播 dw カーネル（`has_weight` 時のみホスト側が起動する）:
+/// `dw_i = Σ_r dy[r,i]·x[r,i]·rstd[r]` を列（`hidden`）方向 grid-stride で導出する。
+/// 1 スレッドが 1 列を担当し `rows` を serial に蓄積する（atomics 不使用で決定的。
+/// `fmaf` で FMA 契約統一）。dx は行方向 persistent grid・dw は列方向
+/// grid-stride のため grid 導出は共有しない（`rmsnorm.rs::derive_persistent_grid_dw`）。
 ///
-/// **行数が大きい形状では並列度 1（列方向のみ）に頭打ちになる**性能限界を
-/// 持つ（1 スレッドが `rows` 全体を serial 蓄積するため）。この限界を
-/// 解消する split-K 二段構成（[`RMSNORM_BWD_DW_PARTIAL_F32`]／
-/// [`RMSNORM_BWD_DW_REDUCE_F32`]。イシュー #597）を新設したが、本カーネルは
-/// 小規模形状（`rmsnorm.rs::derive_dw_split` が `num_blocks <= 1` を返す
-/// 場合）のフォールバック経路として削除せず維持する（余分なカーネル起動・
-/// 部分和バッファ確保を避けるため）。**`derive_dw_split` に加え
-/// `run_rmsnorm_bwd_f32_with_forced_dw_split` テストフックで `num_blocks
-/// == 1` を明示指定した場合も本カーネルへルーティングされる**（`rmsnorm.rs`
-/// の分岐は `num_blocks <= 1` で判定するため、split-K 側の
-/// `RMSNORM_BWD_DW_PARTIAL_F32`／`RMSNORM_BWD_DW_REDUCE_F32` は経由しない）。
+/// 行数が大きい形状では並列度が列方向のみに頭打ちになる。この限界は split-K
+/// 二段構成（[`RMSNORM_BWD_DW_PARTIAL_F32`]／[`RMSNORM_BWD_DW_REDUCE_F32`]）が
+/// 解消し、本カーネルは `derive_dw_split` が `num_blocks <= 1` を返す小規模形状の
+/// フォールバック（余分な起動・部分和バッファを避ける）として残す。
+/// `run_rmsnorm_bwd_f32_with_forced_dw_split` で `num_blocks == 1` を指定した
+/// 場合も本カーネルへ分岐する。
 ///
-/// # 精度契約（§9.8 追補・イシュー #1102）
+/// # 精度契約
 ///
-/// GB10 実機再検証（PR #1120 コミット `0db80f6`）で観測された
-/// `rmsnorm_backward_dw_split_matches_cpu_across_shapes` の FAIL ケース
-/// `(rows=8192, hidden=4096, num_blocks=1)` は、上記のルーティングにより
-/// 実際には本カーネル（split-K の `RMSNORM_BWD_DW_PARTIAL_F32`／
-/// `RMSNORM_BWD_DW_REDUCE_F32` ではない）を経由する。したがって
-/// split-K 側だけを `double` 化しても本ケースの FAIL は解消しないため、
-/// 本カーネルの `acc`（`rows` 方向の逐次蓄積）も `double` アキュムレータ化
-/// した（`dw[i]` へ代入する 1 回だけ `float` へ downcast する）。設計判断・
-/// 実測記録は `docs/perf/cuda-parity-baseline.md` §9.8 を参照。
+/// `acc`（`rows` 方向の逐次蓄積）は `double` アキュムレータで、`dw[i]` へ代入する
+/// 1 回だけ `float` へ downcast する。`num_blocks == 1` の経路も本カーネルを通る
+/// ため、split-K 側だけでなく本カーネルも `double` 化が要る
+/// （`docs/perf/cuda-parity-baseline.md` §9.8）。
 pub const RMSNORM_BWD_DW_F32: &str = r#"
 extern "C" __global__ void rmsnorm_bwd_dw_f32(
     const float* __restrict__ x,

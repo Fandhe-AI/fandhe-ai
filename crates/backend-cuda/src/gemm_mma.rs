@@ -3,8 +3,7 @@
 //! `CudaMmaGemm` は `kernels_mma::mma_f16_source()`（`m16n8k16` mma・3 ステージ
 //! `cp.async` パイプライン）をコンパイル・保持し、以降はホスト側スライスを
 //! 渡すだけで GPU 実行できる境界を担う（`gemm_wmma.rs::CudaWmmaGemm` と
-//! 同じ責務分割。並行 issue #62/#63 が `gemm.rs`／`gemm_wmma.rs` を編集中の
-//! ため、本イシューでは既存ファイルに触れず独立ファイルへ分離する）。
+//! 同じ責務分割。独立ファイルに分離している）。
 //!
 //! ホスト側形状検証は `gemm.rs::validate_gemm_dims`（`pub(crate)`）を
 //! そのまま再利用し、判定ロジックを複製しない。加えて本経路固有の
@@ -46,26 +45,17 @@ const MIN_COMPUTE_CAPABILITY_MAJOR: i32 = 8;
 /// `kernels_mma::MMA_BLOCK_THREADS` に 1:1 対応するブロック次元。
 const MMA_BLOCK_DIM: (u32, u32, u32) = (kernels_mma::MMA_BLOCK_THREADS, 1, 1);
 
-/// `swizzle::SWIZZLE_APPLY_MIN_M_BLOCKS`/`SWIZZLE_APPLY_MIN_N_BLOCKS`
-/// （PR #784 codex-review P1 是正で追加した軸別ガード。実測点 M=N=K=4096 を
-/// `kernels_mma::MMA_BM`/`MMA_BN` で割った値として導出）が、`swizzle.rs`
-/// 側で `kernels_mma` に依存しない独立定数として焼き込まれている値
-/// （`swizzle.rs::SWIZZLE_APPLY_MIN_M_BLOCKS` ドキュメンテーションコメント
-/// 「本モジュールが `kernels_mma` に依存しない参照実装として独立性を保つ」
-/// 参照）と、この本番結線側から見た再導出値（`4096 / MMA_BM`・
-/// `4096 / MMA_BN`）とで乖離していないことをコンパイル時に検証する
-/// （`kernels_mma.rs:352`/`:387` の `const` アサートと同型の設計時契約
-/// 検査。GPU 実機到達可否に依存せず通常ビルドで常時検査されるため、
-/// `MMA_BM`/`MMA_BN` を将来変更した際に軸別ガードの更新漏れを fail-closed
-/// で検知する）。
+/// `swizzle::SWIZZLE_APPLY_MIN_M_BLOCKS`/`SWIZZLE_APPLY_MIN_N_BLOCKS`（軸別ガード。実測点
+/// M=N=K=4096 を `kernels_mma::MMA_BM`/`MMA_BN` で割った値）は `swizzle.rs` 側で `kernels_mma` に
+/// 依存しない独立定数として焼き込まれている（`swizzle.rs::SWIZZLE_APPLY_MIN_M_BLOCKS` doc 参照）。
+/// これがこの本番結線側からの再導出値（`4096 / MMA_BM`・`4096 / MMA_BN`）と乖離していないことを
+/// コンパイル時に検証する（`kernels_mma.rs:352`/`:387` の `const` アサートと同型。GPU 実機に依存せず
+/// 通常ビルドで常時検査されるため、`MMA_BM`/`MMA_BN` の将来変更時に軸別ガードの更新漏れを
+/// fail-closed で検知する）。
 ///
-/// `swizzle::SWIZZLE_APPLY_MIN_K`（PR #784 codex-review 追加指摘の是正で
-/// 追加した K ガード）は K がグリッド分割軸ではない（`kernels_mma::MMA_BK`
-/// 単位のブロック数への換算対象ではない）ため `MMA_BM`/`MMA_BN` 同様の
-/// 再導出はできないが、実測承認点 M=N=K=4096 の生の K 値からの乖離が
-/// ないことは同じ assert 内で検査する（M/N と別々の値に静かに更新される
-/// のを防ぐ多層防御。`swizzle.rs::SWIZZLE_APPLY_MIN_K` ドキュメンテーション
-/// コメント参照）。
+/// `swizzle::SWIZZLE_APPLY_MIN_K`（K ガード）は K がグリッド分割軸ではなく再導出できないが、
+/// 実測承認点の生の K 値（4096）からの乖離がないことも同じ assert で検査する
+/// （M/N と別々の値に静かに更新されるのを防ぐ多層防御）。
 const _: () = assert!(
     crate::swizzle::SWIZZLE_APPLY_MIN_M_BLOCKS == 4096 / kernels_mma::MMA_BM
         && crate::swizzle::SWIZZLE_APPLY_MIN_N_BLOCKS == 4096 / kernels_mma::MMA_BN
@@ -108,11 +98,9 @@ pub(crate) fn validate_mma_alignment(n: u32, k: u32) -> Result<(), CudaError> {
 /// しない）。
 const MAX_GRID_DIM_Y: u32 = 65_535;
 
-/// `mma_launch_config` が構築するグリッドの y 成分（`m.div_ceil(MMA_BM)`）
-/// が CUDA の上限（65,535）を超えないことを検証する（PR #255 レビュー
-/// 指摘。超過するとホスト側の形状・整列検証はすべて通過した上で、
-/// ドライバのカーネル起動が失敗する。`validate_mma_alignment` と同種の
-/// 「経路固有の追加検証」パターン）。
+/// `mma_launch_config` が構築するグリッドの y 成分（`m.div_ceil(MMA_BM)`）が CUDA の上限
+/// （65,535）を超えないことを検証する（超過するとホスト側の形状・整列検証を通過した上で
+/// ドライバのカーネル起動が失敗する。`validate_mma_alignment` と同種の「経路固有の追加検証」）。
 ///
 /// `pub(crate)`: `tests/gemm_mma.rs` から実機非依存の単体テストとして
 /// 直接呼べるようにする（`validate_mma_alignment` と同じ公開範囲方針）。
@@ -130,53 +118,28 @@ pub(crate) fn validate_mma_grid_bounds(m: u32) -> Result<(), CudaError> {
     Ok(())
 }
 
-/// f16 `mma.sync`/`ldmatrix`/`cp.async` GEMM カーネルのコンパイル済み
-/// ハンドルを保持する。
+/// f16 `mma.sync`/`ldmatrix`/`cp.async` GEMM カーネルのコンパイル済みハンドルを保持する。
 ///
-/// `stream` は `CudaDevice` から `Arc` クローンで受け取る（`gemm_wmma.rs`
-/// と同じ共有契約）。
+/// `stream` は `CudaDevice` から `Arc` クローンで受け取る（`gemm_wmma.rs` と同じ共有契約）。
 ///
-/// `mma_f16`: 常時保持する起動カーネル（[`new`](Self::new)（本番既定
-/// コンストラクタ。イシュー #782 でサイズ条件付き swizzle 選択機構を結線
-/// した後も base カーネル自体は常に保持する）・
-/// `new_without_swizzle` では swizzle 無適用
-/// base カーネル、`new_with_swizzle` では
-/// swizzle 変種そのもの。詳細は各コンストラクタ doc comment 参照）。
-///
-/// `mma_f16_swizzle`: [`new`](Self::new)（本番既定コンストラクタ。イシュー
-/// #782 で `new_with_size_conditional_swizzle` 相当のロジックを昇格）が
-/// サイズ条件付き適用のために追加コンパイルする swizzle 変種ハンドル。
-/// `Some(_)` は `new` が `device.multiprocessor_count()` を取得でき変種を
-/// コンパイルできた場合（`launch_f16` は呼び出し形状ごとに [`crate::
-/// swizzle::should_apply_swizzle`] で `mma_f16`／`mma_f16_swizzle` の
-/// いずれを起動するか判定する）。`None` は
-/// `new_without_swizzle`・
-/// `new_with_swizzle`（いずれも単一カーネルを
-/// 強制適用／非適用する診断用入口のため追加変種を持たない）、または
-/// `new` が SM 数を取得できず安全側で base のみを保持した場合（fail-soft。
-/// 下記 [`new`](Self::new) doc comment 参照）を意味する。
-///
-/// `swizzle_group_width`: L2 再利用のためのタイル→SM 割り当てスウィズル
-/// （イシュー #499・#775・#782）のグルーピング幅。`Some(_)` は
-/// `mma_f16`／`mma_f16_swizzle` のいずれかが swizzle 変種を保持している
-/// ことを意味する（[`swizzle_group_width`](Self::swizzle_group_width)
-/// アクセサ経由で可観測にする。#733 の `wmma_tf32_staged` 可用性出力と
-/// 同型の起動時診断。`examples/cuda_floor_bench.rs` 参照）。個別呼び出し
-/// で実際に swizzle が適用されるかは
-/// [`swizzle_applies`](Self::swizzle_applies) を使う。
-///
-/// `swizzle_compile_error`: [`new`](Self::new) が SM 数実測に成功した
-/// にもかかわらず swizzle 変種のソース生成・NVRTC コンパイルに失敗した
-/// 場合の理由文字列（`gemm_wmma.rs::CudaWmmaGemm::wmma_f16_opt_error` と
-/// 同型の fail-soft 方針。swizzle は base カーネルの可用性とは独立な
-/// 性能最適化に過ぎないため、この失敗で `new` 全体を `Err` にはしない）。
-/// [`swizzle_unavailable_reason`](Self::swizzle_unavailable_reason) 経由で
-/// 読み取れる。
+/// - `mma_f16`: 常時保持する起動カーネル。[`new`](Self::new)・`new_without_swizzle` では swizzle 無適用の
+///   base、`new_with_swizzle` では swizzle 変種そのもの。
+/// - `mma_f16_swizzle`: [`new`](Self::new) がサイズ条件付き適用のために追加コンパイルする変種。
+///   `Some(_)` は SM 数を取得でき変種をコンパイルできた場合（`launch_f16` が形状ごとに
+///   `crate::swizzle::should_apply_swizzle` で `mma_f16`／`mma_f16_swizzle` を選ぶ）。`None` は
+///   `new_without_swizzle`・`new_with_swizzle`（単一カーネルを強制非適用／適用する診断用入口）、または
+///   `new` が SM 数を取得できず base のみを保持した場合（fail-soft）。
+/// - `swizzle_group_width`: タイル→SM 割り当てスウィズルの幅。`Some(_)` は `mma_f16`／`mma_f16_swizzle` の
+///   いずれかが swizzle 変種を保持していることを意味し、[`swizzle_group_width`](Self::swizzle_group_width)
+///   で起動時診断に使える（`examples/cuda_floor_bench.rs`）。個別呼び出しの適用有無は
+///   [`swizzle_applies`](Self::swizzle_applies)。
+/// - `swizzle_compile_error`: SM 数実測に成功したのに変種の生成・NVRTC コンパイルが失敗した場合の理由
+///   （swizzle は性能最適化に過ぎないため `new` 全体は `Err` にしない。
+///   [`swizzle_unavailable_reason`](Self::swizzle_unavailable_reason) で読める）。
 pub struct CudaMmaGemm {
     stream: Arc<CudaStream>,
     /// capture 排他（`with_driver_call`）に使うデバイス ordinal
-    /// （codex-review P0 指摘対応・PR #1390 再々修正。`gemm.rs::
-    /// CudaGemm::ordinal` と同じ役割）。
+    /// （`gemm.rs::CudaGemm::ordinal` と同じ役割）。
     ordinal: usize,
     mma_f16: CudaFunction,
     mma_f16_swizzle: Option<CudaFunction>,
@@ -195,21 +158,12 @@ pub struct CudaMmaGemm {
     allocator: Arc<crate::pool::CudaAllocator>,
 }
 
-/// [`check_min_compute_capability`] のゲート検査後、`source` を NVRTC
-/// コンパイルし `gemm_mma_f16` 関数ハンドルをロードする共通手順
-/// （[`CudaMmaGemm::new`]・[`new_with_swizzle`](CudaMmaGemm::new_with_swizzle)・
-/// [`new_without_swizzle`](CudaMmaGemm::new_without_swizzle) の 3
-/// コンストラクタが、base カーネルのコンパイルに共有する。[`new`
-/// ](CudaMmaGemm::new) はさらに swizzle 変種ソース（コンパイル対象文字列
-/// のみが異なる）のコンパイルにもこの共通手順を再利用する。イシュー #740
-/// で（当時の）`new` が swizzle 変種をコンパイルするようになり、コンパイル
-/// 対象ソース文字列のみが異なる同一手順になったため重複を排除した。
-/// イシュー #775 で `new` を一旦 base 専用へ戻し、サイズ条件付き変種の
-/// コンパイルは `new_with_size_conditional_swizzle`（`internal-diagnostics`
-/// feature 限定の実機検証専用入口）へ切り出したが、イシュー #782 で GB10
-/// 実機ゲート通過（2026-08-21）を根拠に同ロジックを `new` へ昇格し、
-/// 実機検証専用入口としての `new_with_size_conditional_swizzle` は
-/// （`new` と重複するため）廃止した。
+/// [`check_min_compute_capability`] のゲート検査後、`source` を NVRTC コンパイルし
+/// `gemm_mma_f16` 関数ハンドルをロードする共通手順（[`CudaMmaGemm::new`]・
+/// [`new_with_swizzle`](CudaMmaGemm::new_with_swizzle)・
+/// [`new_without_swizzle`](CudaMmaGemm::new_without_swizzle) が base カーネルのコンパイルに共有する）。
+/// [`new`](CudaMmaGemm::new) は swizzle 変種ソース（コンパイル対象文字列のみが異なる）の
+/// コンパイルにも再利用する。
 fn compile_mma_f16(
     device: &CudaDevice,
     source: &str,
@@ -223,23 +177,14 @@ fn compile_mma_f16(
     Ok((device.stream().clone(), mma_f16))
 }
 
-/// [`MIN_COMPUTE_CAPABILITY_MAJOR`]（8.0）のゲート検査を行う（
-/// [`CudaMmaGemm::new`]・[`CudaMmaGemm::new_with_swizzle`] 共通の前段）。
+/// [`MIN_COMPUTE_CAPABILITY_MAJOR`]（8.0）のゲート検査を行う（[`CudaMmaGemm::new`]・
+/// [`CudaMmaGemm::new_with_swizzle`] 共通の前段）。両コンストラクタはコンパイルするカーネルソースが
+/// 異なるが、使う命令セット（`MMA_M`/`MMA_N`/`MMA_K`/`cp.async`/`ldmatrix`）が同じため cc ゲートも
+/// 同一で、重複を避けて切り出している。
 ///
-/// イシュー #499 で `new_with_swizzle` を追加した際に、両コンストラクタが
-/// コンパイルするカーネルソースが異なる（`MMA_F16` 定数 vs
-/// `kernels_mma::mma_f16_source_with_swizzle` が生成する変種）一方で cc
-/// ゲート自体は同一（ブロックタイル定数・命令選定はどちらも
-/// `MMA_M`/`MMA_N`/`MMA_K`/`cp.async`/`ldmatrix` を使う同じ命令セットの
-/// ため）であることから、重複を避けて切り出した。
-///
-/// `pub(crate)`: `gemm_auto.rs::SpecializedMmaKernelHandle::compile` も
-/// 同じ `mma.sync`/`ldmatrix`/`cp.async` 命令セットを NVRTC コンパイルする
-/// ため同一ゲートを再利用する（PR #685 Bugbot 指摘〈Low〉・codex-review
-/// 指摘への対応: `SpecializedMmaKernelHandle::compile` が `CudaMmaGemm::new`
-/// と同じカーネルを構築するにもかかわらず cc ゲートを欠いており、旧世代
-/// GPU 上で `CudaError::TensorCoreUnsupported` の代わりに不透明な NVRTC
-/// コンパイル／起動失敗になっていた）。
+/// `pub(crate)`: `gemm_auto.rs::SpecializedMmaKernelHandle::compile` も同じ命令セットを NVRTC
+/// コンパイルするため同一ゲートを再利用する（欠くと旧世代 GPU で `CudaError::TensorCoreUnsupported`
+/// ではなく不透明な NVRTC コンパイル／起動失敗になる）。
 pub(crate) fn check_min_compute_capability(device: &CudaDevice) -> Result<(), CudaError> {
     let (major, minor) = device.compute_capability();
     if major < MIN_COMPUTE_CAPABILITY_MAJOR {
@@ -255,97 +200,33 @@ pub(crate) fn check_min_compute_capability(device: &CudaDevice) -> Result<(), Cu
 }
 
 impl CudaMmaGemm {
-    /// `device` 上で `mma.sync`/`ldmatrix`/`cp.async` GEMM カーネルを
-    /// NVRTC コンパイルし保持するハンドルを構築する（**本番既定
-    /// コンストラクタ**。base カーネルに加え、**サイズ条件付き適用**の
-    /// L2 再利用スウィズル変種（イシュー #499・#775・#782）を結線する）。
+    /// `device` 上で `mma.sync`/`ldmatrix`/`cp.async` GEMM カーネルを NVRTC コンパイルし保持する
+    /// ハンドルを構築する（**本番既定コンストラクタ**。base カーネルに加え、**サイズ条件付き適用**の
+    /// L2 再利用スウィズル変種を結線する）。
     ///
-    /// 手順: (1) `device.compute_capability()` が
-    /// `MIN_COMPUTE_CAPABILITY_MAJOR`（8.0）未満なら NVRTC コンパイルを
-    /// 試みず `CudaError::TensorCoreUnsupported` を返す（`gemm_wmma.rs::new`
-    /// と同じ判断。cc 判定をコンパイル前に行うことで、非対応デバイス上での
-    /// 無駄な NVRTC 呼び出し・コンパイル失敗の紛れ込みを避ける）。(2)
-    /// `kernels_mma::mma_f16_source()`（swizzle 無適用の base カーネル）を
-    /// `device.arch()` 向けに `nvrtc::compile_ptx` でコンパイルする。(3)
-    /// `device.context().load_module()` → `load_function("gemm_mma_f16")`。
-    /// `libnvrtc` 不在時は `CudaError::NvrtcUnavailable` を返す
-    /// （`compile_ptx` のプローブゲートを経由。panic しない。本セッションの
-    /// 実行環境がまさにこの分岐——CUDA driver はあるが NVRTC はない——で
-    /// あり、`tests/gemm_mma.rs` の環境適応テストで確認済み。
-    /// `kernels_mma.rs` 冒頭「検証状態」参照）。(4)
-    /// `device.multiprocessor_count()` が実測 SM 数を返せた場合、
-    /// `crate::swizzle::select_swizzle_group_width`（動的幅選択）で
-    /// グルーピング幅を決め、`kernels_mma::mma_f16_source_with_swizzle`
-    /// 変種を追加コンパイルして `mma_f16_swizzle` に保持する。
+    /// 手順: (1) `compute_capability()` が `MIN_COMPUTE_CAPABILITY_MAJOR`（8.0）未満なら NVRTC 呼び出しを
+    /// 避けて `CudaError::TensorCoreUnsupported`。(2) base `kernels_mma::mma_f16_source()` を
+    /// `nvrtc::compile_ptx` でコンパイルし `gemm_mma_f16` をロードする（`libnvrtc` 不在時は panic せず
+    /// `CudaError::NvrtcUnavailable`。`kernels_mma.rs` 冒頭「検証状態」）。(3) `multiprocessor_count()` が
+    /// 実測 SM 数を返せた場合、`crate::swizzle::select_swizzle_group_width` で幅を決め、
+    /// `kernels_mma::mma_f16_source_with_swizzle` 変種を追加コンパイルして `mma_f16_swizzle` に保持する。
     ///
-    /// **fail-soft 契約**: SM 数を取得できなかった場合、または変種の
-    /// ソース生成・NVRTC コンパイル自体が失敗した場合は、いずれも本関数
-    /// 全体を `Err` にはせず fail-soft に base カーネルのみを保持する
-    /// （`mma_f16_swizzle = None`。swizzle は base カーネルの可用性とは
-    /// 独立な L2 再利用の性能最適化に過ぎないため。`gemm_wmma.rs::
-    /// CudaWmmaGemm::new` の `wmma_f16_opt` 分岐と同型の判断）。コンパイル
-    /// 失敗時の理由は [`swizzle_unavailable_reason`
-    /// ](Self::swizzle_unavailable_reason) から読める。
+    /// **fail-soft 契約**: SM 数を取得できない場合、または変種のコンパイルが失敗した場合は `Err` に
+    /// せず base のみを保持する（swizzle は base の可用性と独立な性能最適化のため。
+    /// `gemm_wmma.rs::CudaWmmaGemm::new` の `wmma_f16_opt` 分岐と同型）。失敗理由は
+    /// [`swizzle_unavailable_reason`](Self::swizzle_unavailable_reason) から読める。
     ///
-    /// `launch_f16` は呼び出し形状ごとに [`crate::swizzle::
-    /// should_apply_swizzle`]（総ブロックタイル数
-    /// `num_m_blocks * num_n_blocks >= 2048` **かつ** M/N 各軸のブロック数が
-    /// 実測点 M=N=K=4096 級以上〈`swizzle::SWIZZLE_APPLY_MIN_M_BLOCKS`/
-    /// `SWIZZLE_APPLY_MIN_N_BLOCKS`〉**かつ** K も実測点 M=N=K=4096 級以上
-    /// 〈`swizzle::SWIZZLE_APPLY_MIN_K`〉。イシュー #775 のユーザー起票の
-    /// 受け入れ条件〈4096 級のみ適用・512〜2048 は劣化 5% 以内〉を承認記録
-    /// として採用し、PR #784 codex-review P1 是正で軸別ガードを、追加指摘
-    /// の是正で K ガードを加え、未検証の非正方形形状〈例: M=32768,
-    /// N=512〉・未検証の極端な K 形状〈例: M=N=4096, K=8〉への外挿を防いだ。
-    /// `docs/perf/cuda-gemm-swizzle-ab.md` §4）で
-    /// `mma_f16`（base）／`mma_f16_swizzle`（変種）のいずれを起動するか
-    /// 判定する。個別呼び出しで実際に適用されたかは
-    /// [`swizzle_applies`](Self::swizzle_applies) で確認できる。SM 数は
-    /// `device.multiprocessor_count()` の実測値を動的に使うため、CI 恒久
-    /// 検査（`swizzle.rs`）のハードコード値誤用は本コンストラクタの判定に
-    /// 影響しない（#758 差し戻し理由(c)の解消）。明示幅指定・強制適用が
-    /// 必要な場合（A/B 計測用途）は
-    /// `new_with_swizzle` を使う。
-    ///
-    /// **本番結線の経緯**: イシュー #740 で一度無条件適用として本番結線
-    /// し、PR #758 レビュー指摘（採用基準の無承認読み替え・結線前必須確認
-    /// 〈レジスタスピル・bit 一致・parity 非後退〉未実施・CI 恒久検査の
-    /// SM 数入力誤り）により差し戻した。イシュー #775 でサイズ条件付き
-    /// 適用ロジック自体は実装したが、結線前必須確認が実機（GB10）到達可能
-    /// なセッションで未実施だったため、本コンストラクタへの結線は見送り
-    /// `new_with_size_conditional_swizzle`（`internal-diagnostics` feature
-    /// 限定の実機検証専用入口）に留めていた。イシュー #782 で 2026-08-21
-    /// の GB10 実機再計測（A/B: 4096 で ×1.592・512〜2048 劣化 5% 以内・
-    /// bit 一致テスト ok）を根拠にユーザー承認のもと本コンストラクタへ
-    /// 結線し `new_with_size_conditional_swizzle`（重複となるため）を
-    /// 廃止した。**parity 非後退確認・結線後の `cuda_floor_bench` 実測
-    /// （≥50 TFLOPS 確認）・レジスタスピル確認はイシュー #782 の受け入れ
-    /// 条件チェックリストで「マージ後確認可」と明記されていたが、
-    /// PR #784 codex-review 指摘への対応として結線済みコード自身に対する
-    /// マージ前検証（2026-08-21・DGX Spark GB10 実機）で全項目解消済み**
-    /// （`docs/perf/cuda-gemm-swizzle-ab.md` §6.3 参照）。
+    /// `launch_f16` は形状ごとに `crate::swizzle::should_apply_swizzle` で base／変種を選ぶ。適用条件は
+    /// 総ブロックタイル数 `>= 2048` **かつ** M/N 各軸のブロック数が実測点 M=N=K=4096 級以上
+    /// （`swizzle::SWIZZLE_APPLY_MIN_M_BLOCKS`/`SWIZZLE_APPLY_MIN_N_BLOCKS`）**かつ** K も同級以上
+    /// （`swizzle::SWIZZLE_APPLY_MIN_K`）で、未検証の非正方形形状（例: M=32768, N=512）・極端な K 形状
+    /// （例: M=N=4096, K=8）への外挿を防ぐ（`docs/perf/cuda-gemm-swizzle-ab.md` §4・§6.3）。適用有無は
+    /// [`swizzle_applies`](Self::swizzle_applies)、明示幅指定・強制適用は `new_with_swizzle`。
     pub fn new(device: &CudaDevice) -> Result<Self, CudaError> {
-        // カーネル定数の内部整合性（静的共有メモリの 48KiB 上限・`MMA_BK`
-        // の `MMA_K` 整除性・`MMA_STAGES >= 2`）は `kernels_mma.rs` の
-        // `const _: () = assert!(...)` でコンパイル時に検査済み（実機
-        // コンパイルできない本セッションでも `cargo build` の時点で機械
-        // 検出できる代替チェック。本ファイル冒頭コメント参照）。
-        //
-        // #492 でカーネルソース側の wait_group を「ループ内固定即値
-        // （`"n"(STAGES - 2)`）＋ループ外 drain」構造へ整理したことにより、
-        // ここでの追加確認はカーネルソース中のハードコード数字即値
-        // （旧 `cp.async.wait_group 1;`）との対応検査ではなくなった
-        // （ループ内 wait はもはや `MMA_STAGES` 由来の数字即値を持たず、
-        // `"n"` 制約を通じてカーネル側が自身で `STAGES - 2` を計算する
-        // ため）。かつてここには Rust 側 `MMA_WAIT_GROUP_IMMEDIATE` 定数を
-        // その定義式自身（`MMA_STAGES - 2`）と比較するだけの
-        // `debug_assert_eq!` があったが、常に真となるトートロジーで
-        // 検査価値がなかったため定数ごと撤去した（#492 レビュー指摘）。
-        // 非負性（`STAGES - 2` の u32 アンダーフロー回避）は上記
-        // コンパイル時 assert（`MMA_STAGES >= 2`）が既に担保している。
-        // 段数非依存になった今でも `MMA_K_STEPS_PER_STAGE` はカーネル内
-        // `for (int kstep = 0; kstep < BK / MMA_K; ++kstep)` に対応する
-        // Rust 側唯一の真実源であり続けるため、引き続き実利用しておく
+        // カーネル定数の内部整合性（静的共有メモリの 48KiB 上限・`MMA_BK` の `MMA_K` 整除性・
+        // `MMA_STAGES >= 2`）は `kernels_mma.rs` の `const _: () = assert!(...)` でコンパイル時に検査済み。
+        // `MMA_K_STEPS_PER_STAGE` はカーネル内 `for (int kstep = 0; kstep < BK / MMA_K; ++kstep)` に
+        // 対応する Rust 側唯一の真実源のため、ここで固定値を確認する
         // （`kernels_mma.rs` 冒頭ドキュメントコメント参照）。
         debug_assert_eq!(kernels_mma::MMA_K_STEPS_PER_STAGE, 2);
 
@@ -353,24 +234,15 @@ impl CudaMmaGemm {
 
         let (stream, mma_f16) = compile_mma_f16(device, kernels_mma::mma_f16_source())?;
 
-        // SM 数が実測できた場合のみ swizzle 変種を追加コンパイルする。
-        // swizzle はあくまで L2 再利用の性能最適化であり base カーネルの
-        // 可用性とは独立であるべきため、対応外 capability・NVRTC コンパ
-        // イル失敗・operation-local な `CudaError::Driver`
-        // （`context_cache::is_sticky_driver_error` が `false` を返す
-        // もの）は本関数全体の `Err` へ波及させず fail-soft に
-        // `(mma_f16_swizzle: None, swizzle_group_width: None)` へ縮退する
-        // （`gemm_wmma.rs::CudaWmmaGemm::new` の `wmma_f16_opt` 分岐と同型
-        // の判断。構造体ドキュメンテーションコメント「mma_f16_swizzle」
-        // 節参照）。失敗理由は [`swizzle_unavailable_reason`
-        // ](Self::swizzle_unavailable_reason) 経由でテストから参照できる
-        // ようにする。**一方、`load_module`/`load_function` 経由の sticky
-        // な `CudaError::Driver` のみはフォールバック対象外**であり
-        // `Self::new` 自体の `Err` として呼び出し元（`gemm_auto.rs::
-        // CudaGemmAuto::new`）へ伝播する（codex-review P0 指摘・
-        // PR #1797。base カーネル `mma_f16` の構築失敗〈上の `?` 経由〉と
-        // 同じ扱いへ揃え、swizzle 版だけ sticky エラーを吸収して
-        // `with_driver_call` が観測できないまま先へ進む抜け道を塞ぐ）。
+        // SM 数が実測できた場合のみ swizzle 変種を追加コンパイルする。swizzle は L2 再利用の性能最適化で
+        // base カーネルの可用性とは独立なため、対応外 capability・NVRTC コンパイル失敗・operation-local な
+        // `CudaError::Driver`（`context_cache::is_sticky_driver_error` が `false`）は `new` 全体の `Err` へ
+        // 波及させず `(mma_f16_swizzle: None, swizzle_group_width: None)` へ縮退する
+        // （`gemm_wmma.rs::CudaWmmaGemm::new` の `wmma_f16_opt` 分岐と同型）。失敗理由は
+        // [`swizzle_unavailable_reason`](Self::swizzle_unavailable_reason) で参照できる。
+        // **sticky な `CudaError::Driver` だけはフォールバック対象外**で、base カーネル `mma_f16` の構築失敗と
+        // 同じく `Self::new` の `Err` として呼び出し元（`gemm_auto.rs::CudaGemmAuto::new`）へ伝播する
+        // （`with_driver_call` が観測できないまま先へ進む抜け道を塞ぐ）。
         let (mma_f16_swizzle, swizzle_group_width, swizzle_compile_error) =
             match device.multiprocessor_count() {
                 Some(num_sms) => {
@@ -446,51 +318,23 @@ impl CudaMmaGemm {
     }
 
     /// `device` 上で、L2 再利用のためのタイル→SM 割り当てスウィズル
-    /// （イシュー #499・`kernels_mma::mma_f16_source_with_swizzle`）を
-    /// 明示指定の `group_width` で**強制適用**した変種カーネルを NVRTC
-    /// コンパイルし保持するハンドルを構築する（**診断用・明示幅指定の
-    /// 入口**。[`new`](Self::new)（本番既定コンストラクタ。イシュー #782 で
-    /// サイズ条件付き適用〈`should_apply_swizzle` の閾値判定〉を結線済み）
-    /// とは異なり、本コンストラクタは形状・SM 数の判定を経ずに指定幅を
-    /// 全サイズへ強制適用するため、A/B 計測・bit 一致検証で候補幅
-    /// `{8, 16}` を個別に指定・強制適用したい場合の用途に限定される）。
-    /// `mma_f16_swizzle` は持たない（swizzle 変種そのものを `mma_f16` に
-    /// 格納し、`launch_f16` はサイズ判定を経ずに常にそれを起動する）。
+    /// （`kernels_mma::mma_f16_source_with_swizzle`）を明示指定の `group_width` で**強制適用**した
+    /// 変種カーネルを NVRTC コンパイルし保持するハンドルを構築する（**診断用・明示幅指定の入口**）。
+    /// [`new`](Self::new)（本番既定。サイズ条件付き適用）と異なり、形状・SM 数の判定を経ずに指定幅を
+    /// 全サイズへ強制適用し、A/B 計測・bit 一致検証で候補幅 `{8, 16}` を個別に指定する用途に限る。
+    /// `mma_f16_swizzle` は持たず、swizzle 変種そのものを `mma_f16` に格納する。
     ///
-    /// [`new`](Self::new) と同じ cc ゲート・NVRTC コンパイル手順を共有し
-    /// （`check_min_compute_capability`）、コンパイルするソース文字列
-    /// のみが `kernels_mma::MMA_F16`（変更なし）から
-    /// `kernels_mma::mma_f16_source_with_swizzle(group_width)`（M 方向
-    /// ブロック割り当てを remap した変種）へ変わる。返す
-    /// [`CudaMmaGemm`] は [`new`](Self::new) が返すものと同一の型・API
-    /// （`run_f16`／`upload_f16`／`launch_f16`／`download_f16`）を持ち、
-    /// grid/block 構成・形状検証・SAFETY 根拠はブロックタイル定数
-    /// （`MMA_BM`/`MMA_BN`/`MMA_BK`）を変更しないため共有できる（swizzle
-    /// はブロックがどの `(m_block, n_block)` を担当するかの割り当てのみを
-    /// 変え、各出力要素のアキュムレート順序・ブロックあたりの計算内容は
-    /// 変えない）。
+    /// cc ゲート・コンパイル手順・型・API・SAFETY 根拠は [`new`](Self::new) と共有し、ソースだけが
+    /// 変わる（swizzle はブロックの `(m_block, n_block)` 割り当てだけを変え、累積順序は変えない）。
+    /// 任意ソースを受ける公開 API は作らず `group_width: u32` だけを受ける（`kernels_mma.rs` が固定
+    /// 文字列アンカーの `replacen` と数値 `format!` 埋め込みだけを行う契約を保ち、外部入力が直接
+    /// カーネルソースへ流れる経路を作らない。`.claude/rules/security.md` A03）。`group_width < 2` は
+    /// `CudaError::InvalidShape` で拒否される。
     ///
-    /// 任意ソースを受ける公開 API（`new_with_source` 型）は意図的に作らず、
-    /// `group_width: u32` のみを受けてカプセル化する（`kernels_mma.rs`
-    /// 側で固定文字列アンカーの `replacen` と数値 `format!` 埋め込みのみを
-    /// 行う契約を維持し、外部入力を直接カーネルソースへ流し込む経路を
-    /// 作らない。`.claude/rules/security.md` A03 インジェクション対策）。
-    /// `group_width < 2` は `kernels_mma::mma_f16_source_with_swizzle` が
-    /// `CudaError::InvalidShape` で拒否する。
-    ///
-    /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**
-    /// （`Cargo.toml` の `[features]` 参照。PR #667 codex-review P1 是正:
-    /// `CudaMmaGemm` 自体は `run_f16` 等の安定 API を持つ常時公開の型だが、
-    /// 本コンストラクタが返す「未計測の実験カーネル変種」だけは
-    /// `lib.rs::diagnostics` モジュールと同じ feature ゲート方針で通常
-    /// ビルドの公開 API 面から除外する。ゲートしない場合、doc comment
-    /// 上で「opt-in／本番経路から到達不能」と謳っていても、通常ビルドの
-    /// crate 外部利用者が feature 指定なしに直接呼べてしまい実態と矛盾
-    /// する）。`examples/gemm_mma_swizzle_bench.rs`（`Cargo.toml` の
-    /// `required-features` で同 feature を要求）専用の入口であり、
-    /// イシュー #782 で本番結線が完了した [`new`](Self::new) とは独立に、
-    /// 明示幅指定の A/B 計測用途専用として feature ゲートを維持し続ける
-    /// （`docs/perf/cuda-gemm-swizzle-ab.md` 参照）。
+    /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**: 未計測の実験カーネル変種を
+    /// 通常ビルドの公開 API 面から除外するため（`lib.rs::diagnostics` と同じ方針）。
+    /// `examples/gemm_mma_swizzle_bench.rs`（`Cargo.toml` の `required-features`）専用の入口
+    /// （`docs/perf/cuda-gemm-swizzle-ab.md`）。
     #[cfg(feature = "internal-diagnostics")]
     pub fn new_with_swizzle(device: &CudaDevice, group_width: u32) -> Result<Self, CudaError> {
         check_min_compute_capability(device)?;
@@ -547,51 +391,29 @@ impl CudaMmaGemm {
         self.swizzle_compile_error.as_deref()
     }
 
-    /// `run_f16`/`launch_f16` が形状 `(m, n, k)` に対して実際に swizzle
-    /// 変種カーネルを起動するかを返す（構造体ドキュメンテーションコメント
-    /// 「mma_f16_swizzle」参照。イシュー #775・#782）。
+    /// `run_f16`/`launch_f16` が形状 `(m, n, k)` に対して実際に swizzle 変種カーネルを起動するかを返す
+    /// （構造体 doc「mma_f16_swizzle」参照）。判定は `should_launch_swizzle_kernel` と単一の真実源を共有する:
+    /// - [`new`](Self::new) 経由で `mma_f16_swizzle` が `Some`: `crate::swizzle::should_apply_swizzle` を
+    ///   `(m, n)`（正方形条件 `m == n` の判定用）・ブロックタイル数（`MMA_BM`/`MMA_BN` 単位の
+    ///   `div_ceil`。`mma_launch_config` と同じ導出）・`k`（グリッド分割軸でないため生の値）へ適用した結果
+    /// - `new_with_swizzle` 経由（強制適用。`mma_f16_swizzle` は `None` で `swizzle_group_width` が
+    ///   `Some`）: 常に `true`
+    /// - `new_without_swizzle`・SM 数未取得時の [`new`](Self::new)（強制非適用。両フィールド `None`）:
+    ///   常に `false`
     ///
-    /// 判定規則（`should_launch_swizzle_kernel`
-    /// と単一の真実源を共有）:
-    /// - [`new`](Self::new)（本番既定コンストラクタ）経由・
-    ///   `mma_f16_swizzle` が `Some`（SM 数実測に成功しサイズ条件付き
-    ///   変種を保持している）: `crate::swizzle::should_apply_swizzle` を
-    ///   `(m, n)`（raw 次元。PR #784 codex-review P1 是正で追加した正方形
-    ///   条件 `m == n` の判定に使う）・そこから導出したブロックタイル数
-    ///   （`MMA_BM`/`MMA_BN` 単位の `div_ceil`。`mma_launch_config` の
-    ///   grid 次元と同じ導出式）・`k`（PR #784 codex-review 追加指摘の
-    ///   是正で追加した K ガード。K はグリッド分割軸ではないため生の値を
-    ///   そのまま渡す）へ適用した結果
-    /// - `new_with_swizzle` 経由（強制適用。
-    ///   `mma_f16_swizzle` は `None` だが `swizzle_group_width` が
-    ///   `Some`）: 形状に関わらず常に `true`
-    /// - `new_without_swizzle`・SM 数未取得時の
-    ///   [`new`](Self::new)（いずれも強制非適用。両フィールドとも
-    ///   `None`）: 形状に関わらず常に `false`
-    ///
-    /// `examples/cuda_floor_bench.rs` の起動時診断が、判定対象サイズ
-    /// （512/1024/2048/4096。M=N=K の正方形のため `k` に同じ値を渡す）
-    /// ごとの適用有無を出力するために呼ぶ。
+    /// `examples/cuda_floor_bench.rs` の起動時診断が、判定対象サイズごとの適用有無を出力するために呼ぶ。
     pub fn swizzle_applies(&self, m: u32, n: u32, k: u32) -> bool {
         self.should_launch_swizzle_kernel(m, n, k)
     }
 
-    /// raw 次元 `(m, n)`（PR #784 codex-review P1 是正で追加した正方形
-    /// 条件 `m == n` の判定に使う）と `k`（グリッド分割軸ではなく生の K
-    /// 値。PR #784 codex-review 追加指摘の是正で追加）から、`launch_f16`
-    /// が起動すべきカーネルが swizzle 変種か base かを判定する共通ロジック
-    /// （[`swizzle_applies`](Self::swizzle_applies) と `launch_f16` の
-    /// 両方が参照する単一の真実源）。
+    /// raw 次元 `(m, n)`（正方形条件 `m == n` の判定用）と `k`（グリッド分割軸でない生の K 値）から、
+    /// `launch_f16` が起動すべきカーネルが swizzle 変種か base かを判定する共通ロジック
+    /// （[`swizzle_applies`](Self::swizzle_applies) と `launch_f16` が参照する単一の真実源）。
     ///
-    /// `mma_f16_swizzle` が `Some`（[`new`](Self::new)（本番既定
-    /// コンストラクタ）が SM 数実測に成功しサイズ条件付き変種を保持して
-    /// いる）場合は `(m, n)` からブロックタイル数（`mma_launch_config` の
-    /// grid 次元と同じ `MMA_BM`/`MMA_BN` 単位の `div_ceil`）を導出し
-    /// [`crate::swizzle::should_apply_swizzle`] で判定し、`None` の場合は
-    /// `swizzle_group_width` の有無で強制適用（[`new_with_swizzle`
-    /// ](Self::new_with_swizzle)。`mma_f16` 自体が swizzle 変種）／強制
-    /// 非適用（`new_without_swizzle`・SM 数
-    /// 未取得時の `new`。`mma_f16` は base）のいずれかを返す。
+    /// `mma_f16_swizzle` が `Some` の場合は `(m, n)` からブロックタイル数を導出して
+    /// `crate::swizzle::should_apply_swizzle` で判定し、`None` の場合は `swizzle_group_width` の
+    /// 有無で強制適用（[`new_with_swizzle`](Self::new_with_swizzle)。`mma_f16` 自体が swizzle 変種）／
+    /// 強制非適用（`new_without_swizzle`・SM 数未取得時の `new`。`mma_f16` は base）を返す。
     fn should_launch_swizzle_kernel(&self, m: u32, n: u32, k: u32) -> bool {
         match &self.mma_f16_swizzle {
             Some(_) => {
@@ -603,42 +425,25 @@ impl CudaMmaGemm {
         }
     }
 
-    /// f16 `mma.sync`/`ldmatrix`/`cp.async` GEMM を実行する。C = A @ B
-    /// （`m x k` @ `k x n`）。入出力は `half::f16`、GPU 内部アキュムレートは
-    /// f32（`kernels_mma::mma_f16_source()` 参照。数値契約は `CudaWmmaGemm::run_f16`
-    /// と同一）。
+    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・カーネル起動・D2H readback）を
+    /// CUDA Graph capture 排他へ参加させる（実体は `context_cache::with_driver_call`。
+    /// `gemm.rs::CudaGemm::with_driver_call` 参照）。
     ///
-    /// ホスト側形状検証を 3 段で行う: `validate_gemm_dims`（naive/tiled/WMMA
-    /// と共通の一般契約。スライス長の整合性のみを見るため no-op 形状でも
-    /// 常に先行させる）→ no-op 形状（`m==0 || n==0 || k==0`）の早期
-    /// return → `validate_mma_alignment`／`validate_mma_grid_bounds`
-    /// （本経路固有の `cp.async` 16 バイト整列制約・grid_dim.y 上限）。
+    /// 注: 以下は直後の [`Self::run_f16`] の doc（関数の並びの都合で本関数に付いている）。
     ///
-    /// 整列検証・grid 上限検証を no-op 判定より後に置く（PR #255 レビュー
-    /// 指摘）: 例えば `(m,n,k)=(8,7,0)` のような有効な no-op 形状は
-    /// `n=7` が 8 の倍数でないため、整列検証を先に行うと実際には
-    /// カーネルを起動しない形状まで誤って `CudaError::InvalidShape` で
-    /// 拒否してしまう。整列・grid 上限はいずれもカーネル起動時にのみ
-    /// 意味を持つ制約であるため、起動しないと決まった時点（no-op 判定）
-    /// より後で検証すれば十分。
+    /// f16 `mma.sync`/`ldmatrix`/`cp.async` GEMM を実行する。C = A @ B（`m x k` @ `k x n`）。
+    /// 入出力は `half::f16`、GPU 内部アキュムレートは f32（数値契約は `CudaWmmaGemm::run_f16` と同一）。
+    /// **本番経路の唯一の入口**（`CudaGemmAuto::run_f16` の `MatrixUnit`/`Mma` 分岐から呼ばれる）で、
+    /// per-call の H2D・出力確保は [`Self::upload_f16`]・[`Self::alloc_output_f16`] を使う。
+    /// `pool.rs::CudaAllocator` 経由のプール確保（`internal-diagnostics` feature 限定）は GB10 実機で
+    /// dim4096 が後退したため本番結線を見送った（`docs/perf/cuda-gemm-mma-f16-pool-wiring.md` §7）。
     ///
-    /// グリッド次元は `kernels_mma::MMA_BM`/`MMA_BN` 単位の `div_ceil` で
-    /// 構築し、末尾タイルの余剰はカーネル内 REQ-8 境界チェック
-    /// （`kernels_mma.rs` 参照）に委ねる。
-    /// **本番経路の唯一の入口**（`CudaGemmAuto::run_f16` の
-    /// `MatrixUnit`/`Mma` 分岐から呼ばれる）。per-call の H2D・出力
-    /// バッファ確保は下記の生 API（[`Self::upload_f16`]・
-    /// [`Self::alloc_output_f16`]）を使う。イシュー #1153 で
-    /// `pool.rs::CudaAllocator` 経由のプール確保（`upload_f16_pooled`・
-    /// `alloc_output_f16_pooled`。`internal-diagnostics` feature 限定）を
-    /// 試作したが、GB10 実機の before/after 計測で dim4096 が明確に
-    /// 後退したため本番結線は見送った（`docs/perf/
-    /// cuda-gemm-mma-f16-pool-wiring.md` §7）。
-    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・
-    /// カーネル起動・D2H readback）を CUDA Graph capture 排他へ参加
-    /// させる（codex-review P0 指摘対応・PR #1390 再々修正。実体は
-    /// `context_cache::with_driver_call` へ委譲。`gemm.rs::CudaGemm::
-    /// with_driver_call` doc コメント参照）。
+    /// ホスト側形状検証は `validate_gemm_dims` → no-op 形状（`m==0 || n==0 || k==0`）の早期 return →
+    /// `validate_mma_alignment`／`validate_mma_grid_bounds`（本経路固有の整列・grid_dim.y 上限）の順。
+    /// 整列・grid 上限はカーネル起動時にのみ意味を持つため、有効な no-op 形状（例 `(8,7,0)`）を
+    /// 誤って `CudaError::InvalidShape` にしないよう no-op 判定より後に置く。グリッドは
+    /// `MMA_BM`/`MMA_BN` 単位の `div_ceil` で構築し、末尾タイルの余剰はカーネル内の REQ-8 境界
+    /// チェックに委ねる。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,
@@ -683,24 +488,17 @@ impl CudaMmaGemm {
         self.download_f16(&c_dev)
     }
 
-    /// A・B をホスト→デバイスへ転送する（`stream.clone_htod` 直呼びで
-    /// per-call 確保する。[`Self::run_f16`]（本番経路）が使う唯一の H2D
-    /// 手段——イシュー #1153 でプール経由化（[`Self::
-    /// upload_f16_pooled`]。`internal-diagnostics` feature 限定）を試作
-    /// したが、GB10 実機計測で dim4096 が後退したため本番結線は見送った
-    /// 〈`docs/perf/cuda-gemm-mma-f16-pool-wiring.md` §7〉）。ベンチマーク
-    /// が GPU 実行時間のみを計測できるよう、転送とカーネル実行を分離する
-    /// 目的でも公開する。PR #255 レビュー指摘 ——
-    /// `examples/gemm_mma_bench.rs` が転送・バッファ確保込みで TFLOPS を
-    /// 算出していた問題への対処。`examples/gemm_mma_bench.rs`・
-    /// `examples/cuda_floor_bench.rs`・`tests/tensor_core_real_device.rs`・
-    /// `tests/dispatch_boundary.rs`・
-    /// `tests/large_buffer_percall_alloc_ab_1149.rs` からも利用される）。
+    /// A・B をホスト→デバイスへ転送する（`stream.clone_htod` 直呼びで per-call 確保する。
+    /// [`Self::run_f16`]（本番経路）が使う唯一の H2D 手段。プール経由化
+    /// （`upload_f16_pooled`。`internal-diagnostics` feature 限定）は GB10 実機計測で
+    /// dim4096 が後退したため本番結線を見送った〈`docs/perf/cuda-gemm-mma-f16-pool-wiring.md` §7〉）。
+    /// ベンチマークが GPU 実行時間だけを計測できるよう、転送とカーネル実行を分離する目的でも公開する
+    /// （`examples/gemm_mma_bench.rs`・`examples/cuda_floor_bench.rs`・
+    /// `tests/tensor_core_real_device.rs`・`tests/dispatch_boundary.rs`・
+    /// `tests/large_buffer_percall_alloc_ab_1149.rs` が利用）。
     ///
-    /// 戻り値は生の `CudaSlice<f16>` ではなく [`GuardedSlice<f16>`]
-    /// （codex-review P0 指摘対応・PR #1390 再々修正。理由は
-    /// `gemm.rs::CudaGemm::upload_f32` ドキュメンテーションコメント
-    /// 参照）。
+    /// 戻り値は生の `CudaSlice<f16>` ではなく [`GuardedSlice<f16>`]（理由は
+    /// `gemm.rs::CudaGemm::upload_f32` ドキュメンテーションコメント参照）。
     pub fn upload_f16(
         &self,
         a: &[f16],
@@ -777,21 +575,16 @@ impl CudaMmaGemm {
     /// `alloc_output_f16` と組み合わせてベンチマークの計測対象を絞る
     /// ために公開する）。
     ///
-    /// safe な公開 API であるため、呼び出し元（`run_f16` あるいは
-    /// ベンチマーク）の事前検証に依存せず、本関数自身が `run_f16` と同じ
-    /// 形状検証（`validate_gemm_dims`・`validate_mma_alignment`・
-    /// `validate_mma_grid_bounds`）およびデバイスバッファ長検証
-    /// （`a_dev`/`b_dev`/`c_dev`）を行う（PR #349 codex-review 指摘 P0。
-    /// `gemm.rs::launch_tiled_f32` のドキュメンテーションコメント参照。
-    /// `gemm_wmma.rs::launch_f16` には同種の指摘があったが本関数は指摘に
-    /// 明示されていなかった — 同一パターンの脆弱性のため一貫して修正する）。
+    /// safe な公開 API であるため、呼び出し元（`run_f16` あるいはベンチマーク）の事前検証に依存せず、
+    /// 本関数自身が `run_f16` と同じ形状検証（`validate_gemm_dims`・`validate_mma_alignment`・
+    /// `validate_mma_grid_bounds`）およびデバイスバッファ長検証（`a_dev`/`b_dev`/`c_dev`）を行う
+    /// （`gemm.rs::launch_tiled_f32` の doc 参照）。
     ///
     /// 本体は `launch_f16_views`（view ベースの単一実装。イシュー
     /// #1153 で raw `CudaSlice` 版・プール版の両方から共有できるよう
     /// 集約）へ委譲する薄い wrapper。
     ///
-    /// codex-review P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call`
-    /// で本体（`launch_f16_views` への委譲）を capture 排他へ参加させる。
+    /// `Self::with_driver_call` で本体（`launch_f16_views` への委譲）を capture 排他へ参加させる。
     pub fn launch_f16(
         &self,
         a_dev: &GuardedSlice<f16>,
@@ -801,10 +594,8 @@ impl CudaMmaGemm {
         n: u32,
         k: u32,
     ) -> Result<(), CudaError> {
-        // `GuardedSlice::as_raw`／`as_raw_mut`（crate 内部限定）で内部の
-        // `CudaSlice` へアクセスする（`memory.rs::GuardedSlice`
-        // ドキュメンテーションコメント「公開アクセス面」参照。codex-review
-        // P0 再指摘対応・PR #1390 再々々修正）。
+        // `GuardedSlice::as_raw`／`as_raw_mut`（crate 内部限定）で内部の `CudaSlice` へアクセスする
+        // （`memory.rs::GuardedSlice` ドキュメンテーションコメント「公開アクセス面」参照）。
         self.with_driver_call(|| {
             self.launch_f16_views(
                 &a_dev.as_raw().slice(..),
@@ -817,19 +608,14 @@ impl CudaMmaGemm {
         })
     }
 
-    /// [`Self::launch_f16`] の C バッファのみ生 `CudaSlice` を受け取る版
-    /// （`internal-diagnostics` feature 限定の診断専用入口）。
-    /// `tests/large_buffer_percall_alloc_ab_1149.rs` の A/B 計測
-    /// （A/B とも共有の `upload_f16`〈`GuardedSlice`〉で確保した
-    /// a_dev/b_dev はそのままに、C 出力バッファのみ `SyncDeviceBuffer`
-    /// 〈`GuardedSlice` を経由しない同期割当〉と `alloc_output_f16`
-    /// 〈`GuardedSlice` 経由のプール確保〉を切り替えて比較する）専用。
-    /// codex-review P0 再指摘対応（PR #1390 再々々修正）で
-    /// [`Self::launch_f16`] の公開シグネチャを `&GuardedSlice<f16>` へ
-    /// 変更した際、crate 外の `SyncDeviceBuffer` 由来 C バッファ（
-    /// `GuardedSlice::new` が `pub(crate)` のため crate 外からは包めない）
-    /// を渡す経路が失われたため新設した。本体は `Self::launch_f16_views`
-    /// を共有し、検証・SAFETY 根拠は [`Self::launch_f16`] と同一。
+    /// [`Self::launch_f16`] の C バッファのみ生 `CudaSlice` を受け取る版（`internal-diagnostics`
+    /// feature 限定の診断専用入口）。`tests/large_buffer_percall_alloc_ab_1149.rs` の A/B 計測
+    /// （共有の `upload_f16`〈`GuardedSlice`〉で確保した a_dev/b_dev はそのままに、C 出力バッファだけ
+    /// `SyncDeviceBuffer`〈同期割当〉と `alloc_output_f16`〈`GuardedSlice` 経由のプール確保〉を
+    /// 切り替えて比較する）専用。[`Self::launch_f16`] は `&GuardedSlice<f16>` を取り、
+    /// `GuardedSlice::new` が `pub(crate)` で crate 外の `SyncDeviceBuffer` 由来バッファを包めない
+    /// ため新設した。本体は `Self::launch_f16_views` を共有し、検証・SAFETY 根拠は
+    /// [`Self::launch_f16`] と同一。
     #[cfg(feature = "internal-diagnostics")]
     pub fn launch_f16_c_raw(
         &self,
@@ -885,13 +671,10 @@ impl CudaMmaGemm {
         let cfg = mma_launch_config(m, n);
         let (m_i, n_i, k_i) = (m as i32, n as i32, k as i32);
 
-        // カーネル選択（構造体ドキュメンテーションコメント
-        // 「mma_f16_swizzle」・`should_launch_swizzle_kernel` 参照）。
-        // `should_launch_swizzle_kernel` は raw 次元 (m, n) を直接受け取り
-        // （PR #784 codex-review P1 是正で追加した正方形条件 `m == n` の
-        // 判定に raw 値が必要なため）、ブロックタイル数への変換は内部で
-        // 行う（`mma_launch_config` の grid 次元導出式と同一の
-        // `MMA_BM`/`MMA_BN` 単位の `div_ceil`）。
+        // カーネル選択（構造体 doc「mma_f16_swizzle」・`should_launch_swizzle_kernel` 参照）。
+        // `should_launch_swizzle_kernel` は正方形条件 `m == n` の判定に raw 値が要るため raw 次元
+        // (m, n) を直接受け取り、ブロックタイル数への変換は内部で行う（`mma_launch_config` の
+        // grid 次元導出式と同一）。
         let kernel = if self.should_launch_swizzle_kernel(m, n, k) {
             // `mma_f16_swizzle` が `None`（`new_with_swizzle` 経由。
             // `mma_f16` 自体が swizzle 変種）の場合は `mma_f16` へ
@@ -941,19 +724,13 @@ impl CudaMmaGemm {
     /// upload_f16_pooled`] と同じ feature ゲート方針（本番未結線・
     /// 診断専用入口）。
     ///
-    /// **context 一致検証（codex-review P0 指摘・PR #1200）**:
-    /// `PooledF16Buffer` は不透明な公開ラッパーのため、呼び出し元は
-    /// 任意の `CudaMmaGemm`（別 `CudaDevice`／`CudaContext` 上で構築
-    /// されたインスタンスを含む）が確保したバッファを、この `self` へ
-    /// safe Rust から渡せてしまう。`gemm.rs::CudaGemm::
-    /// launch_tiled_pipeline_f32` の「バッファ生成元 context の検証」
-    /// （PR #1071 codex-review P0 是正）と同じ脅威モデルのため同じ
-    /// 対処を適用する: 起動前に 3 バッファそれぞれの確保元
-    /// `Arc<CudaContext>`（`PooledCudaHandle::context`）が `self.stream`
-    /// の context と一致するかをポインタ同一性で fail-closed に検証し、
-    /// いずれか 1 つでも不一致なら `CudaError::
-    /// PooledBufferContextMismatch` を返して `unsafe` launch
-    /// （`launch_f16_views`）へ到達させない。
+    /// **context 一致検証**: `PooledF16Buffer` は不透明な公開ラッパーのため、別 `CudaDevice`／
+    /// `CudaContext` 上で構築された `CudaMmaGemm` が確保したバッファも、この `self` へ safe Rust から
+    /// 渡せてしまう。`gemm.rs::CudaGemm::launch_tiled_pipeline_f32` の「バッファ生成元 context の検証」
+    /// と同じ脅威モデルのため同じ対処を適用する: 起動前に 3 バッファそれぞれの確保元
+    /// `Arc<CudaContext>`（`PooledCudaHandle::context`）が `self.stream` の context と一致するかを
+    /// ポインタ同一性で fail-closed に検証し、不一致なら `CudaError::PooledBufferContextMismatch` を
+    /// 返して `unsafe` launch（`launch_f16_views`）へ到達させない。
     #[cfg(feature = "internal-diagnostics")]
     pub fn launch_f16_pooled(
         &self,
@@ -995,10 +772,8 @@ impl CudaMmaGemm {
     /// C をデバイス→ホストへ転送する（`run_f16` の D2H 部分の切り出し。
     /// `upload_f16` と同じ理由で公開する）。
     ///
-    /// 同期点（#1013）: 常駐 `launch_f16` は非同期投入のみで完了を待たない
-    /// ため、本関数が readback ヘルパー経由で完了を確定する。codex-review
-    /// P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call` で
-    /// capture 排他へ参加させる。
+    /// 同期点: 常駐 `launch_f16` は非同期投入のみで完了を待たないため、本関数が readback ヘルパー
+    /// 経由で完了を確定する。`Self::with_driver_call` で capture 排他へ参加させる。
     pub fn download_f16(&self, c_dev: &GuardedSlice<f16>) -> Result<Vec<f16>, CudaError> {
         self.with_driver_call(|| crate::memory::readback(&self.stream, c_dev.as_raw()))
     }
@@ -1017,12 +792,10 @@ impl CudaMmaGemm {
     /// upload_f16_pooled`] と同じ feature ゲート方針（本番未結線・
     /// 診断専用入口）。
     ///
-    /// **context 一致検証（codex-review P0 指摘・PR #1200）**:
-    /// [`Self::launch_f16_pooled`] と同じ理由・同じ対処。`c_dev` が
-    /// `self.stream` と異なる `CudaContext` 由来の場合、別 context の
-    /// デバイスポインタをこのインスタンスの `stream` で readback する
-    /// 不正アクセスに到達しうるため、readback 前にポインタ同一性を
-    /// fail-closed に検証する。
+    /// **context 一致検証**: [`Self::launch_f16_pooled`] と同じ理由・同じ対処。`c_dev` が
+    /// `self.stream` と異なる `CudaContext` 由来だと、別 context のデバイスポインタをこの `stream`
+    /// で readback する不正アクセスに到達しうるため、readback 前にポインタ同一性を fail-closed に
+    /// 検証する。
     #[cfg(feature = "internal-diagnostics")]
     pub fn download_f16_pooled(
         &self,
@@ -1041,8 +814,7 @@ impl CudaMmaGemm {
 
     /// ストリームの完了を明示的に待つ（イシュー #1013。
     /// `gemm.rs::CudaGemm::synchronize` と同じ理由の公開 API）。
-    /// codex-review P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call`
-    /// で capture 排他へ参加させる。
+    /// `Self::with_driver_call` で capture 排他へ参加させる。
     pub fn synchronize(&self) -> Result<(), CudaError> {
         self.with_driver_call(|| Ok(self.stream.synchronize()?))
     }
@@ -1129,7 +901,7 @@ mod tests {
     /// `(m,n,k)=(8,7,0)` のような有効な no-op 形状を誤って拒否しない
     /// 契約は、実機依存の統合テスト
     /// `tests/gemm_mma.rs::mma_f16_accepts_noop_shape_with_misaligned_n_when_k_is_zero`
-    /// （`#[ignore]`）で確認する（PR #255 レビュー指摘）。
+    /// （`#[ignore]`）で確認する。
     #[test]
     fn validate_mma_alignment_rejects_misaligned_n_independent_of_noop_shape() {
         assert!(validate_mma_alignment(7, 0).is_err());
@@ -1348,48 +1120,24 @@ mod tests {
         }
     }
 
-    /// #499/#775/#782 受け入れ基準（実機検証）: [`CudaMmaGemm::new_with_swizzle`]
-    /// が生成する各 `group_width` の変種が、swizzle 無適用の
-    /// [`CudaMmaGemm::new_without_swizzle`]（base）と**ビット一致**の
-    /// 出力を返すことを確認する。[`CudaMmaGemm::new`]（本番既定
-    /// コンストラクタ。イシュー #782 でサイズ条件付き適用機構を結線済み）
-    /// についても、`should_launch_swizzle_kernel` の契約
-    /// （`swizzle_group_width()` は SM 数実測に成功すれば `Some(_)`・
-    /// 閾値未満形状は base 選択・閾値以上形状は swizzle 選択）を本テストで
-    /// ピン留めする（旧: 実機検証専用の opt-in 入口
-    /// `new_with_size_conditional_swizzle` を検証対象としていたが、イシュー
-    /// #782 で同ロジックが `new` へ統合されたため、検証対象を `new` 自身へ
-    /// 戻した）。
+    /// 実機検証: [`CudaMmaGemm::new_with_swizzle`] が生成する各 `group_width` の変種が、swizzle 無適用の
+    /// [`CudaMmaGemm::new_without_swizzle`]（base）と**ビット一致**の出力を返すことを確認する。
+    /// [`CudaMmaGemm::new`]（本番既定）についても `should_launch_swizzle_kernel` の契約
+    /// （`swizzle_group_width()` は SM 数実測に成功すれば `Some(_)`・閾値未満の形状は base・閾値以上は
+    /// swizzle を選択）をピン留めする。
     ///
-    /// swizzle はブロックがどの `(m_block, n_block)` を担当するかの割り当て
-    /// のみを変え、各ブロック内部の計算（mma/ldmatrix の発行順序・
-    /// アキュムレート順序）は変えないため（`kernels_mma.rs::
-    /// mma_f16_source_with_swizzle` ドキュメンテーションコメント参照）、
-    /// `mma_f16_stage_count_does_not_change_bit_exact_output` と同じ論法で
-    /// tolerance を使わない bit 等値で主張できる（`.claude/rules/
-    /// coding-rust.md` の「バックエンド間数値一致テストの許容誤差を単独で
-    /// 緩和しない」契約に抵触しない。swizzle 変種間比較はバックエンド間
-    /// 比較ではなく同一バックエンド内の実装詳細比較のため tolerance の
-    /// 対象外）。
+    /// swizzle はブロックの `(m_block, n_block)` 割り当てだけを変え、ブロック内部の計算順序は変えない
+    /// （`kernels_mma.rs::mma_f16_source_with_swizzle` 参照）ため、
+    /// `mma_f16_stage_count_does_not_change_bit_exact_output` と同じく tolerance を使わない bit 等値で
+    /// 主張できる（同一バックエンド内の実装詳細比較で、`.claude/rules/coding-rust.md` の許容誤差契約の
+    /// 対象外）。`group_width` は [`crate::swizzle::select_swizzle_group_width`] の動的選択結果に加え、
+    /// 固定候補 `8`/`16` も検査する。
     ///
-    /// `group_width` は [`crate::swizzle::select_swizzle_group_width`] の
-    /// 動的選択結果（`device.multiprocessor_count()` 実測値ベース）に
-    /// 加え、参考として固定候補 `8`/`16` も検査する（実装計画 4 節
-    /// 「gemm_mma.rs（起動側）」）。
-    ///
-    /// `#[ignore]`: 本セッション（本ファイル冒頭コメント「検証状態」）は
-    /// NVRTC 非搭載のため実行できない。DGX Spark GB10 等の実機で
-    /// `cargo test -p fandhe-ai-backend-cuda --lib --features internal-diagnostics --
-    /// --ignored` から実行する（`--features internal-diagnostics` を欠くと
-    /// 下記の理由で本テスト自体がコンパイルされず green と誤認する。PR #667
-    /// codex-review P1 是正。`docs/perf/cuda-gemm-swizzle-ab.md` の実機検証
-    /// 手順コマンドも同時に是正済み）。
-    ///
-    /// `internal-diagnostics` feature（既定 off）でのみコンパイルされる
-    /// （[`CudaMmaGemm::new_with_swizzle`] 自体が同 feature でゲートされて
-    /// いるため）。`Makefile` の `test` ターゲットは `--all-features` の
-    /// ため通常の `make test`（コンパイルのみ・`--ignored` なしでは実行
-    /// されない）でも本 feature は有効。
+    /// `#[ignore]`: NVRTC 搭載の実機（DGX Spark GB10 等）で
+    /// `cargo test -p fandhe-ai-backend-cuda --lib --features internal-diagnostics -- --ignored` から
+    /// 実行する（`--features internal-diagnostics` を欠くと本テスト自体がコンパイルされず green と
+    /// 誤認する）。[`CudaMmaGemm::new_with_swizzle`] と同じく `internal-diagnostics` feature
+    /// （既定 off）でのみコンパイルされ、`Makefile` の `test` は `--all-features` のため有効。
     #[cfg(feature = "internal-diagnostics")]
     #[test]
     #[ignore = "CUDA 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須"]
@@ -1473,30 +1221,12 @@ mod tests {
             kernels_mma::MMA_BN,
         );
 
-        // (m, n, k): 小形状（16x8x16。単一 mma タイル。grid は 1x1 のため
-        // swizzle remap は恒等的に自明）・タイル端形状（80x136x160。
-        // MMA_BM=64/MMA_BN=128/MMA_BK=32 に対し
-        // grid=(n.div_ceil(MMA_BN), m.div_ceil(MMA_BM))=(2, 2) となり
-        // （`mma_launch_config`。両軸とも非整数倍の端数タイルを含む）
-        // remap が非自明に効く。旧値 40x72x160 は grid=(1,1) となり remap
-        // が恒等写像に縮退していたため是正した〈Bugbot 指摘・PR #667
-        // レビュー是正〉）・full_groups 分岐形状（1088x256x2048。
-        // `swizzled_block_idx`〈`swizzle.rs`〉は `num_m_blocks` を
-        // `group_width` 単位でグルーピングし、`full_groups`（`group_width`
-        // 個ぴったり埋まるグループ）と末尾の縮小 `remainder` グループの
-        // 2 分岐を持つ。旧値 256x256x2048 は
-        // num_m_blocks=m.div_ceil(MMA_BM)=4 のため候補幅 group_width∈
-        // {8, 16}（`swizzle::GROUP_WIDTH_CANDIDATES`）のいずれでも
-        // full_groups=num_m_blocks/group_width=0 となり、生成 CUDA 側の
-        // full_groups リマップ分岐（ベクトル化ロードの境界検査を伴う。
-        // REQ-8）が一度も経由されず remainder 分岐のみ検査していた
-        // 〈Bugbot 指摘・PR #667 レビュー是正〉。1088=17*MMA_BM により
-        // num_m_blocks=17 となり、group_width=8 では full_groups=2・
-        // remainder=1、group_width=16 では full_groups=1・remainder=1 と
-        // なり両候補幅で full_groups・remainder の両分岐を経由する
-        // （k=2048 は実装計画 5 節「実機（引き継ぎ）」の A/B 計測 k 値と
-        // 揃える値をそのまま踏襲。4096 は本テストの目的〈bit 一致の
-        // 確認〉には過大なため採らない）。
+        // (m, n, k): 小形状（16x8x16。単一 mma タイルで grid 1x1・remap は自明）・タイル端形状
+        // （80x136x160。grid=(2, 2) で両軸に端数タイルを含み remap が非自明に効く）・
+        // full_groups 分岐形状（1088x256x2048。`swizzled_block_idx`〈`swizzle.rs`〉は `num_m_blocks` を
+        // `group_width` 単位でグルーピングし、`full_groups` と末尾の縮小 `remainder` の 2 分岐を持つ。
+        // 1088=17*MMA_BM で num_m_blocks=17 となり、候補幅 8／16 のどちらでも両分岐を経由する）。
+        // k=2048 は A/B 計測の k 値と揃える（4096 は bit 一致の確認には過大）。
         let shapes: [(u32, u32, u32); 3] = [(16, 8, 16), (80, 136, 160), (1088, 256, 2048)];
         let seed: u64 = 424_242;
 
@@ -1558,18 +1288,13 @@ mod tests {
             }
         }
 
-        // 閾値以上（総ブロックタイル数 >= 2048 かつ M/N/K いずれも実測承認点
-        // M=N=K=4096 相当以上）の形状で production（CudaMmaGemm::new）の
-        // 経路が実際に swizzle 変種へディスパッチすることを検証する
-        // （実装計画 2 節「gemm_mma.rs」。PR #784 codex-review 追加指摘の
-        // 是正で K ガードを追加したため、下記 2 段に分けて検証する）。
-        // m=n=4096 で num_m_blocks=4096.div_ceil(MMA_BM=64)=64・
-        // num_n_blocks=4096.div_ceil(MMA_BN=128)=32 → 総タイル数
-        // 64*32=2048（`SWIZZLE_APPLY_TILE_COUNT_THRESHOLD` ちょうど）。
-        // `production.swizzle_group_width()` が `Some`（fail-soft 分岐
-        // (b)：SM 数取得成功・変種コンパイル成功）の場合のみ
-        // `mma_f16_swizzle` が使用可能で本チェックが意味を持つため、
-        // それ以外（分岐 (a)/(c)）はスキップする。
+        // 閾値以上（総ブロックタイル数 >= 2048 かつ M/N/K いずれも実測承認点 M=N=K=4096 相当以上）の
+        // 形状で production（CudaMmaGemm::new）が実際に swizzle 変種へディスパッチすることを、K ガードを
+        // 含めて下記 2 段に分けて検証する。m=n=4096 で num_m_blocks=4096.div_ceil(MMA_BM=64)=64・
+        // num_n_blocks=4096.div_ceil(MMA_BN=128)=32 → 総タイル数 64*32=2048
+        // （`SWIZZLE_APPLY_TILE_COUNT_THRESHOLD` ちょうど）。`production.swizzle_group_width()` が `Some`
+        // （fail-soft 分岐 (b)：SM 数取得成功・変種コンパイル成功）の場合のみ `mma_f16_swizzle` が使え
+        // 本チェックが意味を持つため、それ以外（分岐 (a)/(c)）はスキップする。
         if production.swizzle_group_width().is_some() {
             let (m, n) = (4096u32, 4096u32);
 
@@ -1598,35 +1323,17 @@ mod tests {
                  追加指摘の是正）"
             );
 
-            // 段 2: swizzle 変種カーネル自体（M=N=4096 スケールでの remap
-            // ロジック）が base と bit 一致することの実機検証。
+            // 段 2: swizzle 変種カーネル自体（M=N=4096 スケールでの remap）が base と bit 一致する
+            // ことの実機検証。K を 4096 まで膨らませると計算量が過大なため、production の dispatch
+            // 判定は経由せず、強制適用の診断入口（`new_with_swizzle`）で省メモリ用の k=32 を保つ
+            // （production はこの k=32 では base を選ぶ契約）。
             //
-            // K まで実測承認点（4096）まで膨らませると 4096^3 の計算量に
-            // なり本テストの目的（dispatch 判定・remap ロジックの正しさ
-            // 確認）には過大なため、production の dispatch 判定は経由せず
-            // 強制適用の診断入口（`new_with_swizzle`。`internal-diagnostics`
-            // feature 限定）を使って、旧テストと同じ省メモリ用 k=32 の
-            // まま検証を維持する（production 自体は上記段 1 の検査により
-            // この k=32 では base を選択する契約になったため、production
-            // ではなく明示的に swizzle 変種を保持するハンドルを使う）。
-            //
-            // **同一ソース契約**: この bit 一致の結果が production
-            // （`new`）の swizzle 分岐にも転用できる根拠は、`new` が SM 数
-            // 実測成功時に `mma_f16_swizzle` へ保持するソースと
-            // `new_with_swizzle(group_width)` がコンパイルするソースが
-            // 同一の生成関数 `kernels_mma::mma_f16_source_with_swizzle(
-            // group_width)` の呼び出し結果である点にある（`new` 実装
-            // 冒頭・`new_with_swizzle` 実装冒頭を参照。group_width が同じ
-            // であれば生成される CUDA C++ ソース文字列も同一になる —— ソース
-            // 生成に SM 数以外の実行時状態は関与しない）。`dynamic_group_width`
-            // はこのブロックの外で `select_swizzle_group_width` の純計算
-            // から求めており、`production.swizzle_group_width()` が
-            // `Some` である分岐（上記 `if` の前提）では `new` 内部で実際に
-            // 選ばれた幅と一致することを上記「分岐 (b)」の pin テスト
-            // （`mma_f16_new_wires_size_conditional_swizzle_into_production_
-            // constructor`）が別途検証済みのため、ここでは
-            // `forced_variant`（`new_with_swizzle(dynamic_group_width)`）が
-            // production と同一ソースをコンパイルしていると言える。
+            // **同一ソース契約**: この結果が production（`new`）の swizzle 分岐にも転用できる根拠は、
+            // `new` が `mma_f16_swizzle` に保持するソースと `new_with_swizzle(group_width)` のソースが
+            // 同一の生成関数 `kernels_mma::mma_f16_source_with_swizzle(group_width)` の結果で、生成に
+            // SM 数以外の実行時状態が関与しない点にある。`production.swizzle_group_width()` が `Some` の
+            // 分岐では、`new` が選んだ幅と `dynamic_group_width` の一致を pin テスト
+            // （`mma_f16_new_wires_size_conditional_swizzle_into_production_constructor`）が検証済み。
             let (m, n, k) = (4096u32, 4096u32, 32u32);
             let forced_variant = CudaMmaGemm::new_with_swizzle(&device, dynamic_group_width)
                 .unwrap_or_else(|err| {
@@ -1655,36 +1362,15 @@ mod tests {
                  の正しさを production の dispatch 判定とは独立に確認する）"
             );
 
-            // 段 3（PR #784 codex-review P1 是正）: 上記の段 1（dispatch
-            // 判定のみ）・段 2（強制適用ハンドル・k=32）はいずれも
-            // `production`（`CudaMmaGemm::new` 経由のハンドル）自身が
-            // 実際に swizzle カーネルを起動する経路を検証していない
-            // （段 1 は `swizzle_applies` の述語確認のみ・段 2 は
-            // `new_with_swizzle` という別ハンドルで k=32 のため
-            // `swizzle_applies` が false になり production では base を
-            // 選ぶ形状）。ここでは `should_apply_swizzle` の全ガード
-            // （タイル数閾値・K 閾値・M=N 正方形制約）を満たす
-            // m=n=k=4096 で `production.run_f16`（`new` 経由の本番
-            // ディスパッチ）を実行し、実際に `mma_f16_swizzle` へ
-            // 分岐していることを前提に base と bit 一致することを検証
-            // する。
-            //
-            // **`swizzle_applies` の assert が実ディスパッチの根拠になる
-            // 理由**: `run_f16` は受け取った `k` をそのまま `launch_f16`
-            // へ渡し（途中で欠落・デフォルト化されない。`run_f16` 実装
-            // 冒頭を参照）、`launch_f16` のカーネル選択分岐は
-            // `self.should_launch_swizzle_kernel(m, n, k)` を条件式に
-            // 直接使う。`swizzle_applies` はこの `should_launch_swizzle_
-            // kernel` を呼ぶだけの薄いラッパーであるため（同関数の実装
-            // 冒頭を参照）、上記の `assert!(production.swizzle_applies(
-            // m, n, k))` は `launch_f16` が実際に選ぶ分岐と単一の真実源を
-            // 共有しており、host 側の述語確認が実カーネル選択の根拠として
-            // 成立する（`launch_f16` ドキュメンテーションコメント「カーネル
-            // 選択」節も参照）。
-            //
-            // 4096^3 は本テストの他の形状より計算量が大きいため
-            // 反復は 1 回のみとし、決定的シードで入力を生成する
-            // （f16 32MiB バッファ x3 は GB10 unified memory で許容量）。
+            // 段 3: 段 1（dispatch 判定のみ）・段 2（強制適用ハンドル・k=32）は、`production`
+            // （`CudaMmaGemm::new` 経由）自身が swizzle カーネルを実際に起動する経路を検証していない。
+            // `should_apply_swizzle` の全ガード（タイル数閾値・K 閾値・M=N 正方形制約）を満たす
+            // m=n=k=4096 で `production.run_f16` を実行し、swizzle へ分岐した結果が base と bit 一致する
+            // ことを検証する。`swizzle_applies` の assert が実ディスパッチの根拠になるのは、
+            // `run_f16` が `k` をそのまま `launch_f16` へ渡し、`launch_f16` が
+            // `should_launch_swizzle_kernel(m, n, k)` を条件式に直接使い、
+            // `swizzle_applies` がそれを呼ぶだけの薄いラッパーで単一の真実源を共有するため。
+            // 4096^3 は計算量が大きいので反復は 1 回、入力は決定的シードで生成する（f16 32MiB x3）。
             let (m, n, k) = (4096u32, 4096u32, 4096u32);
             assert!(
                 production.swizzle_applies(m, n, k),
@@ -1716,32 +1402,20 @@ mod tests {
         }
     }
 
-    /// C-8（#521）受け入れ基準「B-1（#492）可変化カーネルとの接続実証」の
-    /// 実機検証: 実デバイスの SMEM 予算から
-    /// `gemm_auto::derive_stages_for_device` で段数を導出し、
-    /// `run_f16_with_stages`（B-1 の段数可変化ヘルパー）でその導出値を
-    /// 使ってカーネルを生成・実行し、既定の `MMA_STAGES=3` 構成の出力と
-    /// bit 一致することを確認する。
+    /// C-8（#521）受け入れ基準「B-1（#492）可変化カーネルとの接続実証」の実機検証:
+    /// 実デバイスの SMEM 予算から `gemm_auto::derive_stages_for_device` で導出した段数を
+    /// `run_f16_with_stages` に渡して実行し、既定の `MMA_STAGES=3` 構成と bit 一致することを確認する。
+    /// `mma_f16_stage_count_does_not_change_bit_exact_output` が固定リテラルの段数を横断するのに対し、
+    /// 本テストは**導出ロジックが返した値**をカーネル起動へ結線できることを検証する。
     ///
-    /// `mma_f16_stage_count_does_not_change_bit_exact_output` が段数
-    /// `{2,3,4}` を固定リテラルで横断するのに対し、本テストは
-    /// **導出ロジックが返した値**を実際にカーネル起動へ結線できることを
-    /// 検証する点が異なる（実装計画 §4 の受け入れ基準対応表）。
-    ///
-    /// `#[ignore]`: 本セッション（本ファイル冒頭コメント「検証状態」）は
-    /// NVRTC 非搭載のため実行できない。DGX Spark GB10 等の実機で
+    /// `#[ignore]`: NVRTC 搭載の実機（DGX Spark GB10 等）で
     /// `cargo test -p fandhe-ai-backend-cuda --lib -- --ignored` から実行する。
     ///
-    /// **実機実行時の注意**: 現行タイル構成（#494。`MMA_BM=64`/`MMA_BN=128`/
-    /// `MMA_BK=32`・f16）では導出段数は 4（`docs/perf/sm121-device-attributes.md`
-    /// の検算参照）で、これは静的 SMEM 予算 49,152 バイトをちょうど使い切る
-    /// （余裕ゼロ）値である。もし実機のドライバが宣言済み静的確保に加えて
-    /// per-block の予約領域（同ドキュメントの `RESERVED_SHARED_MEMORY_PER_BLOCK`
-    /// 実測欄参照）を上乗せする場合、`run_f16_with_stages(derived_stages, ...)`
-    /// がコンパイル・起動エラーになりうる。その場合の原因は
-    /// `derive_stages_for_device`／`derive_pipeline_stages` の結線ではなく
-    /// 予算値そのもの（クランプ上限 49,152 が実機の実効上限より大きい）で
-    /// ある可能性を先に疑うこと。
+    /// 現行タイル構成（`MMA_BM=64`/`MMA_BN=128`/`MMA_BK=32`・f16）の導出段数 4 は静的 SMEM 予算
+    /// 49,152 バイトを使い切る（余裕ゼロ。`docs/perf/sm121-device-attributes.md` の検算参照）。
+    /// ドライバが per-block の予約領域（同ドキュメントの `RESERVED_SHARED_MEMORY_PER_BLOCK`）を上乗せして
+    /// コンパイル・起動エラーになる場合は、`derive_stages_for_device`／`derive_pipeline_stages` の結線では
+    /// なく予算値（クランプ上限 49,152）自体を先に疑うこと。
     #[test]
     #[ignore = "CUDA 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須"]
     fn mma_f16_derived_stage_count_matches_default_stage_count_bit_exact() {
