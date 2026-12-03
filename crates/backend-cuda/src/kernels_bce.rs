@@ -7,7 +7,8 @@
 //! `kernels_mse.rs` と同じ 2 段 reduction で、`Σ bce_elem_loss(input, target, kind)`
 //! （`logf`／`log1pf`／`expf` を含む合成式）を縮約する。`kind`（`int`。`0` =
 //! [`fandhe_ai_tensor_core::BceKind::Probabilities`]、`1` =
-//! [`fandhe_ai_tensor_core::BceKind::Logits`]）は通常のカーネル引数で、`bce_elem_loss`
+//! [`fandhe_ai_tensor_core::BceKind::Logits`]）は function constant ではなく通常のカーネル引数
+//! （分岐コストは 2 択のみで軽微）で、`bce_elem_loss`
 //! device 関数が分岐する。
 //!
 //! # 決定性・境界検査

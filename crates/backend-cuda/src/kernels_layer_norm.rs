@@ -8,7 +8,8 @@
 //! 平均 → 分散 → 書き出しの 3 段に分ける（`__shared__` は使わない）。LayerNorm は 2 回の
 //! 縮約を要し RMSNorm のような 1 パス化ができないため。persistent grid・occupancy 予算に
 //! 基づく最適化は後続の性能課題として `docs/norm-ops-design.md` に切り出している。
-//! `rows` は `i32::MAX` 以下（`validate_layer_norm_launch` がホスト側で検証）。
+//! `rows` は `i32::MAX` 以下（`validate_layer_norm_launch` がホスト側で検証。CUDA の grid.x
+//! 上限は `2^31-1` のため 1 対 1 マッピングでも起動できる）。
 //!
 //! # 縮約精度契約（`.claude/rules/coding-rust.md`）
 //!

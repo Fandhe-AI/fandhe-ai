@@ -7,21 +7,24 @@
 //! bit 一致の可能性を残すため並列縮約・`atomicAdd` は使わず、`backend-cpu::
 //! ops_train_chain_parts` と同順にする: NaN 伝播 max の左畳み込み（初期値 -inf。`fmaxf`
 //! 単独は不可）→ `sum += expf(v - mx)` を列順に逐次 → `lse = mx + logf(sum)` → 行ごとの
-//! `lse - row[t]` を行順に f32 で逐次加算 → `total / (float)m`。`expf`／`logf` のホスト libm との
+//! `lse - row[t]` を行順に f32 で逐次加算 → `total / (float)m`（逆数乗算にしない）。`float` の積和は現れないため FMA 契約・NVRTC の
+//! `fmad` 既定は変えない。`expf`／`logf` のホスト libm との
 //! bit 一致は実機でしか決まらない（判定は REQ-2 統一複合判定。実測は決定記録 §10）。
 //!
 //! # カーネル
 //! - forward（`ce_loss_f32`）: 1 ブロック 256 スレッド。256 行ごとのチャンクで各スレッドが
 //!   1 行の loss を共有メモリへ書き、thread 0 が行順に逐次加算する（m×C が大きいと並列度が
 //!   頭打ちになる既知の制約。多ブロック化は別イシュー）。
-//! - backward（`ce_loss_backward_f32`）: 1 スレッド 1 行。`expf` の逐次和 → `/= sum` →
+//! - backward（`ce_loss_backward_f32`）: 1 スレッド 1 行（`grid = ceil(m/256)`）。`expf` の逐次和 → `/= sum` →
 //!   `dlogits[t] -= 1.0f` → `*= scale`。
 //!
 //! # target 検査（REQ-8・OWASP A03）
 //! `tf >= 0 && tf < 2^31 && floorf(tf) == tf` を確かめ `int` へ変換した後に整数で `t < c` を
 //! 比べる（`(float)c` との比較は C > 2^24 で壊れる）。不正値では `t` で索引せず、forward は
-//! その行の loss を NaN、backward はその行の全要素へ NaN を書く（`__trap()` は sticky error で
-//! 他 store まで壊すため採らない）。添字は `long long`、手動境界チェックを残す。
+//! その行の loss を NaN、backward はその行の全要素へ NaN を書く（未書き込みを残さない）。CUDA はストリーム順序契約で
+//! `DispatchFailureCell` を使わないため（設計 §5）失敗を値で表す多層防御で、正規経路は
+//! `upload_class_targets` のホスト検証とチェーンの事前検証が先に止める。`__trap()` は sticky
+//! error で他 store まで壊すため採らない。添字は `long long`、手動境界チェックを残す。
 
 /// 1 スレッドブロックあたりのスレッド数（forward のチャンク幅・backward の行数/ブロック）。
 pub const CE_BLOCK_DIM: u32 = 256;

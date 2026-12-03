@@ -18,9 +18,10 @@
 //! （auto。占有率実測）・`--tile 64x64|128x64|both`（both）。
 //!
 //! `--streamk on|off`（既定 `off`）で 64×64 タイルの Stream-K 版
-//! （`CudaGemm::launch_tiled_pipeline_streamk_f32`）も同一区間で計測し、
-//! `streamk_gpu_only_tflops` 等を追加出力する（`docs/perf/cuda-gemm-tiled-pipeline-streamk.md`
-//! §5）。128×64 では未実装のため `n/a`。`off` では出力列を変えない。
+//! （`CudaGemm::launch_tiled_pipeline_streamk_f32`）も同一区間（fixup 起動を含む GPU-only）で
+//! 計測し、`streamk_gpu_only_tflops`・`streamk_over_pipeline3`・配布計画要約
+//! （`remainder_tiles`/`q`/`sk_units`/`max_contributors`/`grid_blocks`）を追加出力する
+//! （`docs/perf/cuda-gemm-tiled-pipeline-streamk.md` §5）。128×64 では未実装のため `n/a`。`off` では出力列を変えない。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};

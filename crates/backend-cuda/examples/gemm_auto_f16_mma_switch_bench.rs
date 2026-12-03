@@ -13,6 +13,9 @@
 //! `size=<N> auto_f16_tflops=<value>` を 1 行ずつ出力して終了する。5 回起動と中央値の
 //! 集約は `scripts/bench/run_gemm_auto_f16_mma_switch_bench.sh` が担う。
 //!
+//! `examples/` に置くのは通常の `cargo test`／CI では実行されずビルド検証のみが走るようにするため
+//! （self-hosted runner をベンチ実行で占有しない。`.claude/rules/ci.md`）。
+//!
 //! ## 実行手順
 //!
 //! ```sh

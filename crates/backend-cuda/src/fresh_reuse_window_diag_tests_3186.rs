@@ -3,8 +3,8 @@
 //!
 //! - 仮説: reuse 窓は結果ノード（readout のホスト `Vec`）を tape に溜め続けて free が
 //!   起きず、毎回未タッチの新規ページへ事前タッチと D2H を行う。fresh 窓は毎反復で
-//!   宛先を解放するため glibc の動的 mmap 閾値が上がり、タッチ済み brk ヒープを再利用できる。
-//! - 計測: 「窓パターン（`drop`／`keep`）」×「宛先方式（`pretouched`／`untouched`／
+//!   宛先を解放するため glibc の動的 mmap 閾値が上がり（32 MiB 以下）、タッチ済み brk ヒープを再利用できる。
+//! - 計測: 「窓パターン（`drop`＝反復ごとに宛先解放／`keep`＝宛先を溜める）」×「宛先方式（`pretouched`／`untouched`／
 //!   `reused`／`pinned`）」を本番順序（起動後に同期せず、確保・事前タッチ・D2H・同期）で
 //!   計測し、ページフォールト数（`/proc/self/stat` の minflt/majflt）を併記する。
 //! - 判定規則は `docs/perf/logs/cuda-gemm-reuse-fresh-gap-3186/RULE.txt` が正。起動は
@@ -12,7 +12,8 @@
 //!
 //! 配置: `context_cache`・`launch_tiled_f32_pooled`・`memory::{readback_with, ReadbackDest,
 //! ReadbackSentinel}` が `pub(crate)` のためクレートルートの兄弟に置く。`#[cfg(test)]` に
-//! 閉じ、新規 `unsafe` なし。ページフォールト計数は libc を使わず `/proc` の std 読み取りのみ。
+//! 閉じ、新規 `unsafe` なし。ページフォールト計数は libc（deps-policy 第 10 区分の用途外）を使わず `/proc` の std 読み取りのみで、
+//! THP 設定などシステムの状態は読むだけで変更しない。
 //!
 //! 実行は `--test-threads=1`、(N, 腕) 単位の `#[ignore]` テストを `orchestrate.sh` が
 //! 1 件ずつ独立プロセスで起動する（allocator／glibc ヒープの状態を持ち越さないため）。
