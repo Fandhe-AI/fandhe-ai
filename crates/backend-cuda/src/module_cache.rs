@@ -1,41 +1,22 @@
-//! プロセス内 LRU カーネルモジュールキャッシュ（Phase C-4・イシュー #511）。
+//! プロセス内 LRU カーネルモジュールキャッシュ（Phase C-4）。
 //!
-//! 親イシュー #503（Phase C: CUDA JIT shape 特化・コンパイルキャッシュ・
-//! 静的タイル選定）の最終タスク。C-1〜C-3・C-5（[`crate::nvrtc`] の
-//! `CudaKernelCacheKey`／ディスクキャッシュ `store_cache_entry`／
-//! `load_cache_entry`）は実装済みだが GEMM 経路へ未結線であり、繰り返し
-//! 形状での NVRTC 再コンパイル・`load_module` 再ロードのコストが残って
-//! いた（`kernels_mma.rs::RenderedMmaKernel::compile` からの結線で解消、
-//! さらにイシュー #1024 で `gemm.rs::CudaGemm::new`（f32 本番経路の 9
-//! カーネル）へも結線した）。
-//!
-//! [`load_function_cached`] が 3 段フォールバック（プロセス内 LRU →
-//! ディスクキャッシュ照合 → NVRTC 直コンパイル）の単一実装であり、
-//! `kernels_mma.rs::RenderedMmaKernel::compile` と `gemm.rs::CudaGemm::new`
-//! の双方がこのヘルパーを呼ぶ（イシュー #1024。ロジックの二重管理を
-//! 避けるための共通化）。
+//! 繰り返し形状での NVRTC 再コンパイル・`load_module` 再ロードのコストを避ける。
+//! [`load_function_cached`] が 3 段フォールバック（プロセス内 LRU → ディスクキャッシュ照合 →
+//! NVRTC 直コンパイル）の単一実装で、`kernels_mma.rs::RenderedMmaKernel::compile` と
+//! `gemm.rs::CudaGemm::new` の双方が呼ぶ（`CudaKernelCacheKey`・ディスクキャッシュは [`crate::nvrtc`]）。
 //!
 //! # 所有モデル（cudarc 0.19.8）
 //!
-//! `CudaContext::load_module` は `Arc<CudaModule>` を返し（`Drop` で
-//! `cuModuleUnload`）、`CudaModule::load_function` が返す `CudaFunction` は
-//! ロード元 `Arc<CudaModule>` を内部に clone 保持する（cudarc-0.19.8
-//! `src/driver/safe/core.rs:2152-2226`）。したがって本キャッシュが
-//! エビクション時に保持していた `Arc<CudaModule>` を drop しても、未解放の
-//! `CudaFunction` が別途生存していれば実際のアンロードはその最後の参照が
-//! 落ちるまで自然に遅延するだけで、ダングリングにはならない
-//! （`KernelModuleCache` ドキュメンテーションコメント参照）。
+//! `CudaContext::load_module` は `Arc<CudaModule>` を返し（`Drop` で `cuModuleUnload`）、
+//! `CudaModule::load_function` が返す `CudaFunction` はロード元 `Arc<CudaModule>` を clone 保持する。
+//! eviction で本キャッシュが `Arc<CudaModule>` を drop しても、`CudaFunction` が生存していれば
+//! アンロードは最後の参照が落ちるまで遅延するだけで、ダングリングにはならない。
 //!
 //! # 縮退方針
 //!
-//! 本キャッシュは純粋な最適化であり、ロック取得に失敗した場合
-//! （[`CudaError::ModuleCacheUnavailable`]。`Mutex` poison。本モジュールの
-//! 臨界区間自体は `unwrap`/`expect` を持たないため通常到達しない）でも
-//! 呼び出し元（`kernels_mma.rs::RenderedMmaKernel::compile`）はキャッシュ
-//! なしの直接コンパイルへフォールバックすればよい。数値正しさはディスク
-//! キャッシュ側のソース全文照合（`nvrtc.rs::load_cache_entry`）・NVRTC
-//! 直コンパイルのいずれの経路でも独立に保たれるため、本キャッシュの可用性
-//! 低下が誤った PTX の実行につながることはない。
+//! 本キャッシュは純粋な最適化。ロック取得失敗（[`CudaError::ModuleCacheUnavailable`]。`Mutex` poison）でも
+//! 呼び出し元はキャッシュなしの直接コンパイルへフォールバックすればよい。数値正しさはディスクキャッシュの
+//! ソース全文照合（`nvrtc.rs::load_cache_entry`）と NVRTC 直コンパイルで独立に保たれ、誤った PTX は実行されない。
 
 use std::collections::HashMap;
 use std::hash::Hash;

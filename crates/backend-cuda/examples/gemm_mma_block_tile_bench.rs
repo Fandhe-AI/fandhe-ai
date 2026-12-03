@@ -1,82 +1,24 @@
-//! f16 `mma.sync` ブロックタイル・ステージ数候補の実機 A/B 計測バイナリ
-//! （イシュー #840）。
+//! f16 `mma.sync` ブロックタイル・ステージ数候補の実機 A/B 計測バイナリ（#840）。
 //!
-//! #804（PR #831）は `mma_f16` のブロックタイル拡大・ステージ数増候補を
-//! 「候補ソース生成（[`diagnostics::mma_f16_source_with_block_tile`]）＋
-//! PTX ダンプ（`examples/mma_ptx_dump.rs`）」までの**診断専用パス**として
-//! 整備したが、実機・CUDA toolkit のいずれにも到達できず「候補を実際に
-//! 起動して計測する経路」は未実装のまま残った
-//! （`docs/perf/cuda-gemm-mma-block-tile-stages.md` §4 実測表が全欄
-//! 「未実測」）。本バイナリはその欠落を埋め、
-//! [`diagnostics::render_mma_f16_block_tile`]（本イシューで追加した A/B
-//! ランナー型。`kernels_wmma_opt.rs::RenderedWmmaTf32StagedDynKernel`と
-//! 同型設計）を使って候補を NVRTC コンパイル・起動し、比較基準行
-//! （現行本番定数の [`CudaMmaGemm`]）と同条件で TFLOPS を計測する。
+//! 候補を [`diagnostics::render_mma_f16_block_tile`] で NVRTC コンパイル・起動し、比較基準行
+//! （現行本番定数の [`CudaMmaGemm`]）と同条件で TFLOPS を計測する。本番経路（`gemm_mma.rs::CudaMmaGemm`・
+//! `MMA_BM`/`MMA_BN`/`MMA_STAGES` 等）は変更しない。採否と本番結線は #842。
 //!
-//! **本番経路（`gemm_mma.rs::CudaMmaGemm`・`MMA_BM`/`MMA_BN`/`MMA_STAGES`
-//! 等の本番定数）は一切変更しない**。採否判断・本番結線は後続イシュー
-//! #842 のスコープ。
+//! 数値一致の注記: 動的 SMEM 候補の CPU 参照との不一致は `extern __shared__` 変換の欠陥ではない。
+//! 対照行 `CONTROL_CANDIDATES::debug_default_via_diagnostics_path` が production
+//! （`production_direct(no diagnostics path):` 行）と同一の座標・値（`mismatch_count=2/266240`・
+//! `first_mismatch=(168, 2)`）で不一致を出し、`compute-sanitizer --tool memcheck` も（起動不能な `bt128x256_s3_wt4x4` を除く）全候補でメモリ安全性エラーを
+//! 検出しなかった（#855）。production の base カーネルが検査データ
+//! （`CORRECTNESS_M=520`・`SEED=0xC0FFEE`）に対して持つ不一致で、`tests/cpu_cuda_mma_parity.rs::mma_f16_k4096_stress`
+//! も同系統で fail する別課題（追跡: `docs/perf/cuda-gemm-mma-block-tile-stages.md` §9.4）。
 //!
-//! ## 実行時観測（イシュー #855）
+//! ## 計測対象候補（同 doc §3.1。BM/BN/BK・STAGES・warp タイル・SMEM 机上見積もり）
 //!
-//! #840 の GB10 実機 A/B で `bt64x128_s4`／`bt128x128_s3_wt2x4`
-//! （いずれも `extern __shared__` 動的 SMEM 変換を通る候補）のみが CPU
-//! `f32::mul_add` 参照との数値一致に fail し、#842 の机上調査ではアドレス
-//! 計算・アライメントに欠陥を特定できなかった。イシュー #855 は
-//! `CONTROL_CANDIDATES`（対照実験行）と `compute-sanitizer` による実機
-//! 実行時観測でこれを切り分けた。
-//!
-//! **結論: 不一致の原因は `extern __shared__` 変換にもタイル候補定数にも
-//! ない**。`CONTROL_CANDIDATES::debug_default_via_diagnostics_path`
-//! （production とバイト一致のソース・静的 SMEM のまま、診断コンパイル・
-//! 起動経路のみを経由）が production 自身（本ファイルが標準出力へ書く
-//! `production_direct(no diagnostics path):` 行）と全く同一の座標・同一値
-//! （`mismatch_count=2/266240`・`max_abs_diff=1.562e-2`・
-//! `max_rel_err=6.818e-2`・`first_mismatch=(168, 2)`）で不一致を出すことを
-//! 確認した。すなわち production の base カーネル自身が、本バイナリの
-//! 正しさ検査データ（`CORRECTNESS_M=520`・`SEED=0xC0FFEE`）に対して
-//! この不一致を既に持っており、#840/#842 はこれを「動的 SMEM 変換の
-//! 欠陥」と誤って帰属していた。`compute-sanitizer --tool memcheck` は
-//! 全候補（`extern __shared__` 変種を含む）でメモリ安全性エラーを検出
-//! しなかった（起動不能な `bt128x256_s3_wt4x4` の
-//! `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` を除く。これは #854 で既知の
-//! レジスタ不足）。既存の `#[ignore]` テスト
-//! `tests/cpu_cuda_mma_parity.rs::mma_f16_k4096_stress` も本パッチと無関係
-//! に（`main` ブランチ単体でも）同系統の小規模不一致で fail することを
-//! 確認しており、これは本イシューのスコープ外の別課題である（詳細・
-//! 追跡方針は `docs/perf/cuda-gemm-mma-block-tile-stages.md` §9.4）。
-//!
-//! ## 計測対象候補（`docs/perf/cuda-gemm-mma-block-tile-stages.md` §3.1）
-//!
-//! | 識別子 | BM/BN/BK | STAGES | warp タイル | SMEM（机上見積もり） |
-//! |--------|----------|--------|------------|----------------------|
-//! | `mma_f16_base`（現行・比較基準） | 64/128/32 | 3 | 2x2 | 41,472B（静的） |
-//! | `bt64x128_s4` | 64/128/32 | 4 | 2x2 | 55,296B |
-//! | `bt128x128_s3_wt2x4` | 128/128/32 | 3 | 2x4 | 56,832B |
-//! | `bt128x256_s3_wt4x4` | 128/256/32 | 3 | 4x4 | 81,408B |
-//! | `bt128x256_s4` | 128/256/32 | 4 | 4x4 | 108,544B（GB10 実測 opt-in 上限
-//! 超のため除外候補。固定除外ではなく実測上限との動的比較で判定する。
-//! `mma_ptx_dump.rs` の同種コメント・PR #831 codex-review P1 是正と同じ
-//! 方針） |
-//! | `bt128x256_s3_wt4x4_lb512`（イシュー #854 で追加） | 128/256/32 | 3 |
-//! 4x4 | 81,408B（`bt128x256_s3_wt4x4` と同一形状・`__launch_bounds__(512)`
-//! のみが異なる） |
-//!
-//! 最初の 4 候補は threads/block=512（`launch_bounds` は付与しない。占有率
-//! ヒント無しでのレジスタ割り当てを比較基準行と揃えるため）。
-//! `bt128x256_s3_wt4x4_lb512` のみ `launch_bounds: Some(512)` を付与する
-//! （イシュー #854。命名は `mma_ptx_dump.rs` の `_lb{v}` サフィックス規約に
-//! 一致）。`bt128x256_s3_wt4x4`〈`launch_bounds` なし〉は 130
-//! registers/thread × 512 threads = 66,560 > 65,536（GB10 per-SM レジスタ
-//! 上限）で 1 ブロックも起動できないと実測済み（`docs/perf/
-//! cuda-gemm-mma-block-tile-stages.md` §4・#840）。一方 `ptxas -v` 実測では
-//! `__launch_bounds__(512)` 付き変種が 128 registers/thread（128×512=65,536
-//! の境界値ちょうど）となり、机上では 1 block/SM で起動可能と見積もられる
-//! が、#840 の A/B 計測は `launch_bounds` を付与しない構成のみを対象とした
-//! ため未計測のまま #842 へ引き継がれた（同 doc §4「未計測」・§6 引き継ぎ
-//! 事項）。**本イシュー（#854）はこの境界値変種の実起動可否を実測する**
-//! （実起動不能なら #847 の不採用判断を確定、起動できれば性能比較へ進む）。
-//! `MMA_BK=32` は全候補で不変。
+//! - `mma_f16_base`（現行・比較基準）64/128/32・3・2x2・41,472B（静的）／`bt64x128_s4` 64/128/32・4・2x2・55,296B
+//! - `bt128x128_s3_wt2x4` 128/128/32・3・2x4・56,832B／`bt128x256_s3_wt4x4` 128/256/32・3・4x4・81,408B
+//! - `bt128x256_s4` 128/256/32・4・4x4・108,544B（GB10 の opt-in 上限超のため、固定除外でなく実測上限との動的比較で除外）
+//! - `bt128x256_s3_wt4x4_lb512`: 同形状に `__launch_bounds__(512)` のみ付与。付与なしは 130 registers/thread ×
+//!   512 threads が per-SM 上限 65,536 を超え起動できない（実測）。128 registers/thread の境界値で、起動可否が測定目的（#854）。
 //!
 //! ## 実行手順
 //!
@@ -85,25 +27,10 @@
 //!     --features internal-diagnostics
 //! ```
 //!
-//! CUDA 非搭載・NVRTC 非搭載・cc<8.0（`mma.sync` の下限）・opt-in 予算
-//! 未取得環境では、理由を表示して正常終了する
-//! （`gemm_wmma_tf32_staged_stages_bench.rs` と同じ環境適応分岐）。
-//! 候補ごとのコンパイル失敗・opt-in 予算超過（机上除外）・数値一致 fail・
-//! 計測中の CUDA 起動失敗は理由付きで SKIP／FAIL／desk-excluded 表示し、
-//! 残りの候補の計測は継続する（fail-closed だがスイープ全体は止めない
-//! 設計。実装計画 §7「リスクと安全側の倒し方」）。
-//!
-//! 「5 回計測の中央値」（`.claude/rules/coding-rust.md`）は**本バイナリを
-//! 5 回プロセス起動**し、候補×形状ごとに 5 run の出力（本バイナリ自体は
-//! `bench_harness::protocol::run` の warmup 20/計測 20 の中央値を 1 run
-//! として出力する）から中央値を取ることで満たす契約とする
-//! （`gemm_wmma_tf32_staged_stages_bench.rs` と同じ「1 プロセス起動 = 1
-//! run」設計。本バイナリ自体は 1 回の起動につき候補×形状ごとに 1 行の
-//! CSV を出力するのみで、5 run 分の集計は呼び出し側〈実機セッションの
-//! 記録手順。`docs/perf/cuda-gemm-mma-block-tile-stages.md` §4〉が担う）。
-//!
-//! 実測値・対現行比・数値一致結果は
-//! `docs/perf/cuda-gemm-mma-block-tile-stages.md` §4 へ記録する。
+//! CUDA／NVRTC 非搭載・cc<8.0・opt-in 予算未取得の環境では理由を表示して正常終了する。候補ごとの失敗は
+//! SKIP／FAIL／desk-excluded として表示し、残りの計測は継続する。「5 回計測の中央値」
+//! （`.claude/rules/coding-rust.md`）は本バイナリを 5 回起動し（1 起動 = 候補×形状ごとに 1 行 CSV）、呼び出し側が
+//! 中央値を取る契約。記録先は同 doc §4。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};
@@ -126,17 +53,12 @@ const CORRECTNESS_M: u32 = 520;
 const CORRECTNESS_N: u32 = 512;
 const CORRECTNESS_K: u32 = 512;
 
-/// 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の要素単位
-/// 判定を `fandhe_ai_backend_cpu::compare`（`RELATIVE_TOLERANCE`/
-/// `ABSOLUTE_RESCUE_THRESHOLD`。`.claude/rules/coding-rust.md`「バックエンド
-/// 構成」）と**同一式**で再現する（`docs/perf/
-/// cuda-gemm-mma-tf32-ab.md`／`parity_baseline.rs` が引用する
-/// `fail_count`/`max_abs_diff`/`max_rel_err` はいずれも `compare` 由来の
-/// ため、初回不一致座標の特定にも同じ分母規約〈`max(|a|,|b|,1e-12)`〉を
-/// 使い、集計値〈`ParityDiagnostics`〉との整合を保つ。#842 codex-review
-/// 想定是正: 独自の許容誤差式を再実装すると `expected.abs()` のみを分母に
-/// 使う旧実装との間で判定境界がわずかに乖離しうるため、既存の唯一の正
-/// である `compare` の式へ委譲する）。
+/// 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の要素単位判定を、
+/// `fandhe_ai_backend_cpu::compare`（`RELATIVE_TOLERANCE`/`ABSOLUTE_RESCUE_THRESHOLD`。
+/// `.claude/rules/coding-rust.md`「バックエンド構成」）と同一式で再現する。集計値
+/// （`ParityDiagnostics` の `fail_count` 等）は `compare` 由来のため、初回不一致座標の特定にも
+/// 同じ分母規約（`max(|a|,|b|,1e-12)`）を使って整合を保つ。独自の許容誤差式は判定境界が
+/// 乖離しうるので、唯一の正である `compare` の式に揃える。
 fn is_mismatch(actual: f32, expected: f32) -> bool {
     let diff = (actual as f64 - expected as f64).abs();
     let scale = (actual as f64)
@@ -265,48 +187,22 @@ const CANDIDATES: [Candidate; 5] = [
     },
 ];
 
-/// イシュー #855 対照実験行（本ファイル冒頭コメント「実行時観測（イシュー
-/// #855）」節）。`CANDIDATES` とは独立の配列にし、既存 5 候補の意味
-/// （#840/#842 実測の対象）を変えずに切り分け専用行を追加する。
+/// 対照実験行（本ファイル冒頭の数値一致の注記）。`CANDIDATES` とは独立の配列にし、既存候補の意味を
+/// 変えずに切り分け専用行を追加する。4 行とも `MMA_STATIC_SMEM_LIMIT_BYTES`＝49,152B 以下
+/// （`derive_mma_block_tile_layout`: `(bm*a_pad + bk*b_pad) * 2 * stages`、`a_pad=bk+8`・`b_pad=bn+8`）。
+/// 実機では全行が production と同一箇所・同一値で fail し、不一致が動的 SMEM 変換にもタイル候補定数にも
+/// 起因しないことを示した（`docs/perf/cuda-gemm-mma-block-tile-stages.md` §9.3）。
 ///
-/// **実機観測の結論（#855。本ファイル冒頭コメント参照）**: 以下 4 行の
-/// うち `debug_default_via_diagnostics_path`（production とバイト一致
-/// ソース・静的 SMEM のまま、診断コンパイル・起動経路のみを経由）が
-/// production 自身と同じ座標（`(row=168, col=2)`・
-/// `mismatch_count=2/266240`）で fail したことにより、**#840/#842 が
-/// 「動的 SMEM 変換の欠陥」と推定した不一致は、実際には extern
-/// __shared__ 変換にもタイル候補定数にも起因しない**ことが判明した。
-/// 詳細は `docs/perf/cuda-gemm-mma-block-tile-stages.md` §9.3 を参照。
-///
-/// - `debug_default_via_diagnostics_path`: 現行本番定数（BM=64/BN=128/
-///   BK=32/STAGES=3/warp2x2）を非強制（`mma_f16_source()` とバイト一致・
-///   静的 `__shared__` のまま）で診断コンパイル・起動経路
-///   （`RenderedMmaF16BlockTileKernel::compile`／
-///   `CompiledMmaF16BlockTileKernel::launch_f16`）のみを経由して起動する。
-///   production（`CudaMmaGemm`）との差はコンパイル・起動コードパスの
-///   みであり、これが fail することで「診断ハーネスの compile/launch
-///   コードパス自体のバグではなく、カーネル・参照値比較そのものに起因
-///   する不一致」（実際には後述の通り production 自身も同じ不一致を
-///   出す）と判明した。
-/// - `mma_f16_base_dynsmem`: 現行本番定数を [`Candidate::
-///   force_dynamic_smem`] で強制動的化したもの（動的 41,472B）。
-///   `debug_default_via_diagnostics_path` と同一箇所・同一値で fail し、
-///   動的 SMEM 変換の有無が結果に影響しないことを追加確認する。
-/// - `bt64x64_s4_static`: `bt64x128_s4`（BM=64/BN=128/BK=32/STAGES=4。
-///   動的 55,296B）から BN のみ 64 へ縮小し、STAGES=4 のパイプライン
-///   段数を静的予算内（38,912B。`extern __shared__` 変換を経ない）で
-///   単独検証する。これも同一箇所・同一値で fail し、STAGES=4 側にも
-///   欠陥がないことを確認した。
-/// - `bt128x64_s3_wt2x4_static`: `bt128x128_s3_wt2x4`（BM=128/BN=128/
-///   BK=32/STAGES=3・warp2x4。動的 56,832B）から BN のみ 64 へ縮小し、
-///   BM=128・warp2x4 のタイル写像を静的予算内（44,544B。`extern
-///   __shared__` 変換を経ない）で単独検証する。同じく同一箇所・同一値で
-///   fail し、BM=128/warp2x4 タイル写像側にも欠陥がないことを確認した。
-///
-/// いずれも `derive_mma_block_tile_layout`（`(bm*a_pad + bk*b_pad) * 2 *
-/// stages`、`a_pad=bk+8`・`b_pad=bn+8`）から机上算出した値
-/// （下記コメント）で `MMA_STATIC_SMEM_LIMIT_BYTES`＝49,152B 以下に収まる
-/// ことを確認済み。
+/// - `debug_default_via_diagnostics_path`: 現行本番定数（BM=64/BN=128/BK=32/STAGES=3/warp2x2）を
+///   `mma_f16_source()` とバイト一致・静的 `__shared__` のまま、診断コンパイル・起動経路
+///   （`RenderedMmaF16BlockTileKernel::compile`／`CompiledMmaF16BlockTileKernel::launch_f16`）だけ
+///   経由して起動する。production との差はコードパスのみ。
+/// - `mma_f16_base_dynsmem`: 現行本番定数を [`Candidate::force_dynamic_smem`] で強制動的化（動的 41,472B）。
+///   動的 SMEM 変換の有無が結果に影響しないことを確認する。
+/// - `bt64x64_s4_static`: `bt64x128_s4`（動的 55,296B）から BN のみ 64 へ縮小し、STAGES=4 を
+///   静的予算内（38,912B）で単独検証する。
+/// - `bt128x64_s3_wt2x4_static`: `bt128x128_s3_wt2x4`（動的 56,832B）から BN のみ 64 へ縮小し、
+///   BM=128・warp2x4 のタイル写像を静的予算内（44,544B）で単独検証する。
 const CONTROL_CANDIDATES: [Candidate; 4] = [
     Candidate {
         label: "debug_default_via_diagnostics_path",
@@ -536,10 +432,8 @@ fn candidate_parity_ok(
     })
 }
 
-/// 候補が opt-in 予算内かを実測レイアウトから判定する（固定除外を
-/// 避け、接続中の実デバイスの opt-in 上限との動的比較で行う。
-/// `mma_ptx_dump.rs` の `desk-excluded` 分岐・PR #831 codex-review P1
-/// 是正と同じ方針）。
+/// 候補が opt-in 予算内かを実測レイアウトから判定する（固定除外を避け、接続中の実デバイスの
+/// opt-in 上限との動的比較で行う。`mma_ptx_dump.rs` の `desk-excluded` 分岐と同じ方針）。
 fn layout_or_print_excluded(
     candidate: &Candidate,
     optin_budget_bytes: u32,
@@ -637,33 +531,15 @@ fn main() {
         .map(|&x| f16::from_f32(x).to_f32())
         .collect();
 
-    // production 直接検査行（イシュー #855）: production 経路
-    // （`CudaMmaGemm::launch_f16`。診断ハーネスの
-    // `CompiledMmaF16BlockTileKernel` を一切経由しない）が同じ
-    // CORRECTNESS_M/N/K・同じ a_ref/b_ref・同じ expected_f32 に対しても
-    // 同一箇所で不一致を出すかを検査する行。実機観測の結果、production
-    // 自身も `CONTROL_CANDIDATES::debug_default_via_diagnostics_path` と
-    // 同一箇所・同一値（`mismatch_count=2/266240`・
-    // `first_mismatch=(168, 2)`）で不一致を出すことを確認した（イシュー
-    // #855。`docs/perf/cuda-gemm-mma-block-tile-stages.md` §9.3）。これにより
-    // #840/#842 が観測した不一致は診断ハーネス（extern __shared__ 変換・
-    // タイル候補定数・compile/launch コードパス）に起因せず、production の
-    // base カーネル自体が本テストデータ（M=520 非整列端・SEED=0xC0FFEE）
-    // に対して持つ既存の狭い数値差（`docs/perf/
-    // cuda-gemm-mma-block-tile-stages.md` §9.4 参照。既存 `#[ignore]` テスト
-    // `cpu_cuda_mma_parity.rs::mma_f16_k4096_stress` の失敗と同系統）に
-    // 起因すると確定できた。以降の A/B 実行でも production 自身の実測値を
-    // 常に記録できるよう、この検査は一時デバッグではなく本バイナリの
-    // 標準出力の一部として残す。
-    // `production_direct_fail_count` はブロック外（下記 fail-closed 分岐）
-    // でも参照するため、ブロック式の値として持ち出す（codex-review 是正:
-    // PR #862 review。以前は `report.fail_count` を println するだけで
-    // ブロック外へ持ち出さず、直後の性能計測（`production_medians`
-    // 構築・全候補の ratio 分母採用）が production 自身の parity 結果を
-    // 一切見ずに進んでいた。本ファイル冒頭コメントおよび PR 本文が掲げる
-    // 「parity ゲートが性能値採用に先立つ」契約・AGENTS.md の数値契約に
-    // 反するため、production も候補〈`candidate_parity_ok` 呼び出し側の
-    // fail-closed 分岐〉と同じ fail-closed ゲートを通す）。
+    // production 直接検査行: production 経路（`CudaMmaGemm::launch_f16`。診断ハーネスを経由しない）が
+    // 同じ CORRECTNESS_M/N/K・a_ref/b_ref・expected_f32 に対しても同一箇所で不一致を出すかを検査する。
+    // production 自身が `CONTROL_CANDIDATES::debug_default_via_diagnostics_path` と同一箇所・同一値
+    // （`mismatch_count=2/266240`・`first_mismatch=(168, 2)`）で不一致を出すため、不一致は診断ハーネスでなく
+    // base カーネルが本テストデータ（M=520 非整列端・SEED=0xC0FFEE）に対して持つ既存の狭い数値差による
+    // （`docs/perf/cuda-gemm-mma-block-tile-stages.md` §9.3・§9.4）。A/B 実行のたびに production の
+    // 実測値を記録できるよう、標準出力の一部として残す。
+    // `production_direct_fail_count` はブロック外の fail-closed 分岐でも参照するため値として持ち出す。
+    // production も候補と同じゲートを通し、parity が性能値採用に先立つ契約（数値契約）を守る。
     let production_direct_fail_count: usize = {
         let (a_dev, b_dev) = gemm
             .upload_f16(&a_ref, &b_ref)
@@ -702,23 +578,13 @@ fn main() {
         report.fail_count
     };
 
-    // 二段階ゲート（codex-review P1 是正・PR #862 review 追補。イシュー
-    // #855）: production 自身が本テストデータに対して統一複合判定に
-    // 不合格（`mismatch_count != 0`）の場合でも、**性能計測のみ**を
-    // スキップし、候補（`CANDIDATES`・`CONTROL_CANDIDATES`）の
-    // render/compile/parity 診断（`candidate_parity_ok`）までは実行する。
-    // GB10 実機では `CORRECTNESS_M=520`・固定シードにより production の
-    // parity が常に不合格になるため（`docs/perf/
-    // cuda-gemm-mma-block-tile-stages.md` §9.3）、旧実装（不合格時に即
-    // `return`）だと `CONTROL_CANDIDATES`（強制 dynamic SMEM・静的対照
-    // 候補・diagnostics 経路）の compile/parity 検査自体が実機で恒常的に
-    // 到達不能になっていた（PR #862 codex-review P2 指摘）。
-    // `ratio_vs_production` 等の性能値は不正な基準実装との比率になり
-    // 得るため採用禁止のまま維持し（本ファイル冒頭コメント・PR 本文の
-    // 契約）、`skip_performance_measurement` で production・候補いずれの
-    // 実測ループも perf 計測部分だけを SKIP させる。既知の狭い数値差
-    // 自体は上記 `production_direct` ログ・
-    // docs/perf/cuda-gemm-mma-block-tile-stages.md §9.3 に記録済み。
+    // 二段階ゲート: production 自身が統一複合判定に不合格（`mismatch_count != 0`）でも、
+    // 性能計測だけをスキップし、候補（`CANDIDATES`・`CONTROL_CANDIDATES`）の
+    // render/compile/parity 診断（`candidate_parity_ok`）は実行する。GB10 実機では
+    // `CORRECTNESS_M=520`・固定シードで production の parity が常に不合格になり
+    // （`docs/perf/cuda-gemm-mma-block-tile-stages.md` §9.3）、即 `return` すると
+    // `CONTROL_CANDIDATES` の検査に到達できないため。`ratio_vs_production` 等は不正な基準との
+    // 比率になりうるので採用せず、`skip_performance_measurement` で perf 計測だけを SKIP する。
     let skip_performance_measurement = production_direct_fail_count != 0;
     if skip_performance_measurement {
         println!(
@@ -744,13 +610,10 @@ fn main() {
             .join(",")
     );
 
-    // 比較基準行（現行本番定数）。候補と同じ CSV スキーマで先頭行として
-    // 出力する。`bm`/`bn`/`bk`/`stages`/warp タイル・`threads`/
-    // `smem_bytes`/`dynamic_smem` は候補行と同じ「単一の真実源」
-    // （`diagnostics::mma_f16_block_tile_layout_production`
-    // → `derive_mma_block_tile_layout`）から導出する（codex-review 是正:
-    // 以前は `MMA_STAGES` 等をリテラルで再記述しており、定数変更時に
-    // 追従しない不整合の余地があった）。
+    // 比較基準行（現行本番定数）。候補と同じ CSV スキーマで先頭行として出力する。
+    // `bm`/`bn`/`bk`/`stages`/warp タイル・`threads`/`smem_bytes`/`dynamic_smem` は
+    // 候補行と同じ単一の真実源（`diagnostics::mma_f16_block_tile_layout_production`
+    // → `derive_mma_block_tile_layout`）から導出し、定数変更に追従させる。
     let production_medians: std::collections::HashMap<usize, f64> = {
         let layout = diagnostics::mma_f16_block_tile_layout_production()
             .expect("production MMA_BM/BN/BK/STAGES/WARP_TILES must derive a valid layout");
@@ -773,16 +636,10 @@ fn main() {
             "mma_f16_base(production),{bm},{bn},{bk},{stages},{warp_tiles_m},{warp_tiles_n},none,\
              {threads},{smem_bytes},{dynamic_smem}"
         );
-        // 比較基準行の実測値は `measure_production` を size ごとに 1 回だけ
-        // 呼び、以下の `production_medians`（ratio 分母）にも同じ結果を
-        // 使い回す（codex-review 是正: 以前は本ブロックと下の
-        // `production_medians` 構築ループが `measure_production` を size
-        // ごとに独立計測しており、直下コメント「単一のベースライン計測
-        // 結果を全候補で共有する」の意図に反して base 行の
-        // `tflops_median_*` と各候補の ratio 分母が別計測値になっていた。
-        // GPU 計測は試行間でばらつくため、この不一致は base 行の
-        // `ratio_vs_production=1.0000` が実際の分母と一致しない・
-        // 計測時間が 2 倍になる、の 2 点の実害を生む）。
+        // 比較基準行の実測値は `measure_production` を size ごとに 1 回だけ呼び、
+        // 下の `production_medians`（ratio 分母）にも同じ結果を使い回す
+        // （別計測にすると base 行の `ratio_vs_production=1.0000` が実際の分母と一致せず、
+        // 計測時間も 2 倍になる）。
         let mut production_medians: std::collections::HashMap<usize, f64> =
             std::collections::HashMap::new();
         // `skip_performance_measurement` が真の場合（production 自身が

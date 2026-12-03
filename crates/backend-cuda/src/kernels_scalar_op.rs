@@ -1,94 +1,25 @@
-//! `ScalarUnaryOp`／`ScalarBinaryOp` の CUDA C カーネルソース生成
-//! （式テンプレート。イシュー #1700・親 #1635・祖 #1592）。
+//! `ScalarUnaryOp`／`ScalarBinaryOp` の CUDA C カーネルソース生成（式テンプレート）。
 //!
-//! `kernels_elementwise.rs`（固定 7 カーネルの静的文字列）とは異なり、
-//! 本モジュールは `ScalarUnaryOp`／`ScalarBinaryOp`（`tensor-core::
-//! scalar_op`）の任意 kind から NVRTC 実行時コンパイル用のカーネル
-//! ソースを実行時に生成する。1 kind = 1 独立コンパイル単位（関数名は
-//! `scalar_unary_<kind_name>`／`scalar_binary_<kind_name>`。`kind_name`
-//! は [`ScalarOpKind::kind_name`]（ペイロード値を含まない安定文字列）
-//! を使う。`scalar_op.rs` モジュール doc「#1635 への申し送り」の契約
-//! どおり NVRTC キャッシュキー・カーネル関数名はこの `kind_name` のみに
-//! 依存し、`f32` ペイロード（将来 `Clamp` 等が追加する場合）はソース
-//! 文字列へ埋め込まずカーネル起動引数として渡す設計とする）。
+//! `kernels_elementwise.rs`（固定 7 カーネルの静的文字列）と違い、任意 kind から NVRTC 実行時コンパイル用の
+//! ソースを生成する。1 kind = 1 独立コンパイル単位（関数名は `scalar_unary_<kind_name>`／
+//! `scalar_binary_<kind_name>`。`kind_name` は [`ScalarOpKind::kind_name`]）。NVRTC キャッシュキー・関数名は
+//! `kind_name` のみに依存し（`scalar_op.rs` モジュール doc「#1635 への申し送り」）、`f32` ペイロードはソースへ埋め込まず
+//! 起動引数で渡す（`unary_kernel_source` が `numel` の後ろへ `float p0, float p1` を宣言し、`elementwise.rs::run_unary`／
+//! `run_scalar_unary_f32` が [`unary_payload`] の値をその順序で渡す）。
 //!
-//! # forward 数式の正
-//!
-//! `tensor-core::scalar_op::{ScalarUnaryOp, ScalarBinaryOp}::apply`
-//! （`scalar_op.rs` モジュール doc「forward 数式の単一情報源」参照）が
-//! forward 数式の単一情報源であり、本モジュールの `unary_expr`／
-//! `binary_expr` は crate 境界（Rust と CUDA C という別言語）のため
-//! やむを得ずその CUDA C 版の意図的複製である
-//! （`docs/scalar-op-dispatch-design.md` §9 と同型の事情）。
-//!
-//! # NVRTC 既定オプションと数値契約
-//!
-//! `nvrtc::compile_ptx` は `prec-div`／`prec-sqrt` が既定 true
-//! （fast-math 未指定）で IEEE 754 丸めになる（`kernels_rmsnorm.rs`
-//! 冒頭コメント「近似 intrinsic `rsqrtf` を使わない理由」で実機確認済み）。
-//! よって `Sub`（`-`）・`Div`（`/`）・`Sqrt`（`sqrtf`。`rsqrtf` は使わない）・
-//! `Neg`（`-x`。符号ビット反転）・`Abs`（`fabsf`。符号ビットクリア）
-//! はホスト `f32` 演算と bit 同一になる想定（`elementwise_matches_cpu_
-//! across_ops` の `add`／`mul`／`relu` と同じ扱い。`NaN` 入力は payload
-//! が処理系依存のためクラス一致で検証する）。`Pow`（`powf`）・
-//! `Log`／`Log2`／`Log10`（`logf`／`log2f`／`log10f`）・`Sin`／`Cos`／
-//! `Tan`（`sinf`／`cosf`／`tanf`）は超越関数（CUDA libm の ulp 誤差が
-//! ホスト側 glibc libm と一致する保証がない）のため bit 同一を主張せず
-//! REQ-2 複合判定のみで検証する（既存 `exp`／`tanh` と同じ扱い）。
-//! 近似 intrinsic（`__logf`／`__sinf` 等の `__` プレフィックス付き）・
-//! `double` 版（`log`／`sin` 等への暗黙昇格）は使わない。
-//!
-//! # スコープ
-//!
-//! [`ScalarBinaryOp::Sub`]／[`ScalarBinaryOp::Div`]／[`ScalarBinaryOp::Pow`]
-//! （#1700）に加え、[`ScalarUnaryOp::Sqrt`]（#1700）・[`ScalarUnaryOp::Neg`]／
-//! [`ScalarUnaryOp::Abs`]／[`ScalarUnaryOp::Log`]／[`ScalarUnaryOp::Log2`]／
-//! [`ScalarUnaryOp::Log10`]／[`ScalarUnaryOp::Sin`]／[`ScalarUnaryOp::Cos`]／
-//! [`ScalarUnaryOp::Tan`]（#1701）・比較演算（[`ScalarBinaryOp::Gt`]／
-//! [`Ge`]／[`Lt`]／[`Le`]／[`Eq`]／[`Ne`]）＋[`ScalarUnaryOp::Clamp`]
-//! （#1702）に加え、[`ScalarUnaryOp::Silu`]／[`ScalarUnaryOp::Hardswish`]／
-//! [`ScalarUnaryOp::LeakyRelu`]／[`ScalarUnaryOp::Elu`]（イシュー #1714）を
-//! 実装する。`LeakyRelu`／`Elu` は本モジュールで初めて 1 引数ペイロード
-//! （[`UnaryPayload::One`]）を持つ unary kind（`Clamp` の
-//! [`UnaryPayload::Two`] と同型の拡張）。他 kind は `None`（未実装。
-//! 呼び出し元 `ops::CudaBackendOps::scalar_unary`／`scalar_binary` が
-//! `BackendError::Unsupported` を返しホスト参照実装（`ScalarUnaryOp::apply`／
-//! `ScalarBinaryOp::apply`）へフォールバックする既存契約。
-//! `fandhe_ai_autodiff::grad::scalar_unary_with_fallback`／
-//! `scalar_binary_with_fallback` 参照）。[`ScalarUnaryOp::Gelu`]／
-//! [`GeluTanh`](ScalarUnaryOp::GeluTanh)／[`Softplus`](ScalarUnaryOp::Softplus)
-//! はイシュー #1713 で、[`ScalarUnaryOp::Silu`]／[`ScalarUnaryOp::Hardswish`]／
-//! [`ScalarUnaryOp::LeakyRelu`]／[`ScalarUnaryOp::Elu`] はイシュー #1714 で
-//! それぞれ実装済み。`PowScalar`（残るペイロードあり unary kind）・
-//! `Relu`／`Exp`／`Tanh`／`Sigmoid`（残る活性化 unary kind）・
-//! `Add`／`Mul`／`Maximum`／`Minimum`（比較・算術以外の残り binary
-//! kind）はいずれの sub issue にも含まれず対象外のまま残る
-//! （`.claude/rules/out-of-scope-tracking.md` 対象。必要なら別イシューで
-//! 追跡）。イシュー #2145 が `tensor-core` 側へ追加した
-//! [`ScalarUnaryOp::Floor`]／[`Ceil`](ScalarUnaryOp::Ceil)／
-//! [`Round`](ScalarUnaryOp::Round)／[`Sign`](ScalarUnaryOp::Sign)／
-//! [`Reciprocal`](ScalarUnaryOp::Reciprocal)／[`Rsqrt`](ScalarUnaryOp::Rsqrt)／
-//! [`Erf`](ScalarUnaryOp::Erf) の 7 kind と、イシュー #2634 の逆三角関数・
-//! 双曲線関数 9 kind（`Atan`〜`Atanh`・`Atan2`）も GPU 専用カーネルは別
-//! イシューのスコープ外で、`unary_expr` に明示 `None` arm を持つ
-//! （末尾ワイルドカード任せにしない）。
-//!
-//! イシュー #1713 で GELU（誤差関数版・tanh 近似版）・Softplus を実装
-//! した。`Gelu`／`GeluTanh` は超越関数（`erff`／`tanhf`）のためホスト
-//! `f32` 演算・NVRTC 単精度 libm いずれも bit 同一は主張せず REQ-2
-//! 複合判定のみで検証する（`Pow`／`Log` 系と同じ扱い）。`Softplus` は
-//! `Clamp` と同型の 2 引数ペイロード（`beta`・`threshold`）を持つ最初の
-//! 超越関数系 kind で、ホスト `ScalarUnaryOp::apply` の `ln_1p`
-//! （桁落ち回避）形を CUDA C の `log1pf`／`expf` へ逐語で写す。
-//!
-//! `Clamp` は本モジュールで初めて `f32` ペイロードを持つ unary kind
-//! （[`UnaryPayload`] 参照）。モジュール doc冒頭「#1635 への申し送り」の
-//! 契約どおり、NVRTC キャッシュキー・カーネル関数名は `kind_name()`
-//! （ペイロード非依存）のみに依存させ、ペイロード値はソース文字列へ
-//! 埋め込まずカーネル起動引数として渡す（`unary_kernel_source` が
-//! `numel` の後ろへ `float p0, float p1` を宣言し、
-//! `elementwise.rs::run_unary`／`run_scalar_unary_f32` が
-//! [`unary_payload`] の返す値をその順序で追加起動引数として渡す）。
+//! - forward 数式の正: `tensor-core::scalar_op::{ScalarUnaryOp, ScalarBinaryOp}::apply` が単一情報源。
+//!   `unary_expr`／`binary_expr` は言語境界のための意図的な CUDA C 版の複製（`docs/scalar-op-dispatch-design.md` §9）。
+//! - 数値契約: NVRTC は `prec-div`／`prec-sqrt` が既定 true で IEEE 754 丸めのため、`Sub`・`Div`・`Sqrt`（`rsqrtf` は
+//!   使わない）・`Neg`・`Abs` はホスト `f32` と bit 同一の想定（`NaN` の payload は処理系依存のためクラス一致）。
+//!   `Pow`・`Log` 系・三角関数・`Gelu`／`GeluTanh` は CUDA libm とホスト glibc の ulp 一致が保証されず、REQ-2 複合判定のみで
+//!   検証する。近似 intrinsic（`__logf` 等）と `double` 版への暗黙昇格は使わない。
+//! - 対象 kind: 算術・比較・`Sqrt`・`Neg`・`Abs`・`Log` 系・三角関数・`Clamp`・`Silu`・`Hardswish`・`LeakyRelu`・`Elu`・
+//!   `Gelu`・`GeluTanh`・`Softplus`。ペイロードは `LeakyRelu`／`Elu` が [`UnaryPayload::One`]、`Clamp`／`Softplus`
+//!   （ホスト `apply` の `ln_1p` 形を `log1pf`／`expf` へ逐語で写す）が [`UnaryPayload::Two`]。
+//! - 対象外: 上記以外は `None` を返し、`ops::CudaBackendOps::scalar_unary`／`scalar_binary` が `BackendError::Unsupported` で
+//!   ホスト参照実装へフォールバックする。`PowScalar`・`Relu`／`Exp`／`Tanh`／`Sigmoid`・`Floor`〜`Erf` の 7 kind・逆三角／双曲線関数
+//!   9 kind（#2634）は GPU 専用カーネルが別イシューのスコープ外（`.claude/rules/out-of-scope-tracking.md`）で、
+//!   `unary_expr` に明示 `None` arm を持つ。
 
 use fandhe_ai_tensor_core::{ScalarBinaryOp, ScalarOpKind, ScalarUnaryOp};
 

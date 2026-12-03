@@ -1,31 +1,18 @@
-//! naive GEMM の CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列）。
+//! naive／tiled GEMM の CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列）。
 //!
-//! `gemm.rs`（呼び出し元）は本モジュールの定数を `nvrtc::compile_ptx` に渡し
-//! `CudaFunction` を得る。ソースを `nvcc` で事前コンパイルせず文字列のまま
-//! 埋め込むのは、ビルド時に nvcc/CUDA ヘッダを一切要求しないためであり、
-//! これが TASK-1.7（#31）の維持条件である「CUDA toolkit 非搭載環境でも
-//! `cargo build --workspace` が成立する」ことの要になる
-//! （`nvrtc.rs` の A03 対応コメント・`.claude/rules/deps-policy.md` 参照）。
-//!
-//! **移植元**: `docs/spec/03-poc/poc-v2-3-cuda-gemm/code/rust/src/cuda/kernels.rs`
-//! の `NAIVE_F32`／`NAIVE_F16`（#33）・`TILED_F32`／`TILED_F16`（本ファイル。#34）。
+//! `gemm.rs` が本モジュールの定数を `nvrtc::compile_ptx` に渡して `CudaFunction` を得る。`nvcc` で
+//! 事前コンパイルせず文字列のまま埋め込むのは、CUDA toolkit 非搭載環境でも
+//! `cargo build --workspace` を成立させるため（`nvrtc.rs` の A03 対応コメント・
+//! `.claude/rules/deps-policy.md`）。移植元は `docs/spec/03-poc/poc-v2-3-cuda-gemm/code/rust/src/cuda/kernels.rs`。
 //!
 //! # REQ-8（カーネル境界検査規約）
 //!
-//! naive カーネルは `if (row < m && col < n)` の手動境界チェックを、性能上の
-//! 理由で省略していない。1 スレッド = C の 1 要素でグリッドを `div_ceil`
-//! により切り上げ生成するため、末尾ブロックでは `row`／`col` が `m`／`n` を
-//! 超えるスレッドが必ず発生する（`gemm.rs` のグリッド計算参照）。この境界
-//! チェックを外すと OOB 書き込みが発生するため、
-//! `.claude/rules/coding-rust.md` の REQ-8 規約に従い必須要件として維持する。
-//!
-//! tiled カーネルも同様に、共有メモリタイルへのロード時（`(row < m &&
-//! a_col < k) ? ... : 0` 相当の三項ガード）と C への書き込み時（`if (row < m
+//! グリッドは `div_ceil` で切り上げ生成するため、末尾ブロックでは `row`／`col` が `m`／`n` を超える
+//! スレッドが必ず出る。naive は `if (row < m && col < n)`、tiled はタイルロード時の三項ガードと
+//! C への書き込み時（`if (row < m
 //! && col < n)`）の両方で手動境界チェックを維持する。`#pragma unroll` に
-//! よるタイル内積和ループの展開は演算命令数を削減する最適化であり、
-//! 境界チェックそのものを無効化しないため REQ-8 の許容範囲内である
-//! （「境界検査を無効化する最適化を適用する場合は境界チェックを維持した
-//! うえで行う」の実例）。
+//! よる展開は境界チェックを無効化しないため REQ-8 の許容範囲内（外すと OOB 書き込み。
+//! `.claude/rules/coding-rust.md`）。
 
 /// naive GEMM（f32）。1 スレッド = C の 1 要素。
 ///
@@ -91,13 +78,10 @@ extern "C" __global__ void gemm_naive_f16(
 pub const TILE: u32 = 32;
 
 /// tiled f32 GEMM（[`TILED_F32`]／[`TILED_BIAS_ACT_F32`]）のブロックタイル
-/// M 一辺。イシュー #1032（レジスタブロッキング拡大・smem バンク
-/// コンフリクト対策）で `TILE`（32、1 スレッド 1 出力）から刷新し、
-/// Tensor Core 経路のレジスタブロッキング先例（#493 の `kernels_mma.rs`
-/// 2x2 warp タイル）を FP32 SIMT 経路へ水平展開したもの。1 スレッドが
-/// `TILED_F32_TM` x `TILED_F32_TN`（4x4=16）出力を担当することで、
-/// 共有メモリからの 1 ロードあたり再利用される演算数を旧実装比 4 倍に
-/// 増やす（`docs/perf/cuda-gemm-simt-register-blocking.md` 設計根拠節）。
+/// M 一辺。レジスタブロッキング（Tensor Core 経路 `kernels_mma.rs` の 2x2 warp タイルの
+/// 先例を FP32 SIMT 経路へ展開）で、1 スレッドが `TILED_F32_TM` x `TILED_F32_TN`（4x4=16）
+/// 出力を担当し、共有メモリ 1 ロードあたりの再利用演算数を増やす
+/// （`docs/perf/cuda-gemm-simt-register-blocking.md` 設計根拠節）。
 pub const TILED_F32_BM: u32 = 64;
 /// ブロックタイル N 一辺。[`TILED_F32_BM`] と同一の設計根拠。
 pub const TILED_F32_BN: u32 = 64;
@@ -132,42 +116,22 @@ pub const TILED_F32_THREADS_X: u32 = 16;
 /// スレッドブロックの y 方向スレッド数（`TILED_F32_BM / TILED_F32_TM`）。
 pub const TILED_F32_THREADS_Y: u32 = 16;
 
-/// tiled GEMM（f32）。レジスタブロッキング（スレッドあたり
-/// `TILED_F32_TM` x `TILED_F32_TN` 出力）+ 転置 A タイル + 共有メモリ
-/// パディングによる 2D ブロックタイリング版（イシュー #1032）。
+/// tiled GEMM（f32）。レジスタブロッキング（スレッドあたり `TILED_F32_TM` x `TILED_F32_TN` 出力）
+/// + 転置 A タイル + 共有メモリパディングによる 2D ブロックタイリング版。
 ///
-/// **旧実装（1 スレッド 1 出力・32x32 タイル）からの刷新理由**: 旧実装は
-/// 共有メモリからの 1 ロードにつき 1 回の積和しか行わず、スレッドあたり
-/// 算術強度が低いままメモリ律速になっていた（`docs/perf/
-/// cuda-gemm-optimization-baseline.md`・#928 ベースライン。N=2048/4096 で
-/// candle/Burn 比 約 0.56〜0.87 倍）。本実装は `as_tile`／`bs_tile` から
-/// 読んだ 1 要素を `TILED_F32_TM`／`TILED_F32_TN` 通りの積和で再利用する
-/// ことで、同じ共有メモリ帯域あたりの FLOPs を増やす（siboehm 系 2D
-/// register-blocked SGEMM と同型の構成）。
+/// `as_tile`／`bs_tile` から読んだ 1 要素を `TILED_F32_TM`／`TILED_F32_TN` 通りの積和で再利用し、
+/// 共有メモリ帯域あたりの FLOPs を増やす（ベースライン: `docs/perf/cuda-gemm-optimization-baseline.md`）。
 ///
-/// **A タイルは転置格納**する（`as_tile[kk][mm]`。K 方向を先頭添字にする
-/// ことで、積和ループ内の `as_tile[p][threadIdx.y * TM + i]` アクセスが
-/// 固定の `p` 行内で完結し、M 方向へ連続アクセスできる）。ロード段階は
-/// `TILED_F32_BM * TILED_F32_BK`（1024）要素を 256 スレッドで 4 要素ずつ
-/// 分担する（`BM/BN` が `THREADS_X * THREADS_Y`（256）の整数倍であること
-/// はホスト側静的テスト `tiled_f32_constants_satisfy_thread_and_tile_
-/// invariants` で検査する）。
-///
-/// **num_tiles の桁溢れ対策**: [`TILED_F32_BK`] 基準で `(k > 0) ? (k - 1) /
-/// TILED_F32_BK + 1 : 0` を用いる（`TILE` 版と同じ理由・同じ式形。#240 の
-/// Cursor Bugbot 指摘と同系統の 32bit int 算術保護）。
-///
-/// # REQ-8（カーネル境界検査規約）
-///
-/// - タイルロード時: `as_tile`／`bs_tile` への書き込みはいずれも
-///   `(グローバル行 < 上限 && グローバル列 < 上限)` の三項ガードを通し、
-///   範囲外要素はゼロ充填する（旧実装と同じ方式）。
-/// - C への書き込み時: `row < m` と `col < n` を個別にガードしてから
-///   書き込む（レジスタタイルの各要素ごとに判定するため、旧実装の単一
-///   ガードより判定回数は増えるが OOB 書き込みを防ぐ契約は同一）。
+/// - A タイル: 転置格納（`as_tile[kk][mm]`）して、積和ループ内の `as_tile[p][threadIdx.y * TM + i]` を
+///   固定 `p` 行内で M 方向へ連続アクセスにする。ロードは `TILED_F32_BM * TILED_F32_BK`（1024）要素を
+///   256 スレッドで 4 要素ずつ分担する（整数倍であることは静的テスト
+///   `tiled_f32_constants_satisfy_thread_and_tile_invariants` が検査する）。
+/// - num_tiles: [`TILED_F32_BK`] 基準で `(k > 0) ? (k - 1) / TILED_F32_BK + 1 : 0`（32bit int の桁溢れ対策）。
+/// - REQ-8 タイルロード: `as_tile`／`bs_tile` への書き込みは `(グローバル行 < 上限 && グローバル列 < 上限)`
+///   の三項ガードを通し、範囲外要素はゼロ充填する。
+/// - REQ-8 C 書き込み: レジスタタイルの要素ごとに `row < m` と `col < n` を個別に判定する。
 /// - `#pragma unroll` によるループ展開は演算命令数を削減する最適化で
-///   あり境界チェック自体は無効化しないため REQ-8 の許容範囲内
-///   （`TILED_F32`〈旧実装〉ドキュメントコメントと同じ論拠）。
+///   あり境界チェック自体は無効化しないため REQ-8 の許容範囲内。
 pub const TILED_F32: &str = r#"
 #define BM 64
 #define BN 64
@@ -328,43 +292,23 @@ extern "C" __global__ void gemm_tiled_f16(
 "#;
 
 /// GEMM epilogue（bias 加算・activation）を融合した tiled GEMM（f32）。
-/// イシュー #599（TASK-12.1f `gemm_bias_act` の実融合化）。イシュー #1032
-/// で [`TILED_F32`] のレジスタブロッキング刷新に合わせて同時に書き換えた
-/// （下記「数値契約」参照。片側だけの変更は bit 完全一致契約を崩すため
-/// 禁止。実装計画 §3.3）。
 ///
 /// [`TILED_F32`] のアキュムレーション部分（共有メモリタイリング・
 /// レジスタブロッキング・`#pragma unroll` による積和ループ）はそのまま
-/// 同一構造で維持し、C への書き込み直前の epilogue で `has_bias` が真なら
-/// `acc + bias[col]`、`act == 1` なら続けて `max(v, 0)` を適用してから
-/// 1 回だけ HBM へ書く（`gemm` → `add` → `relu` の非融合合成のように
-/// 中間結果を HBM へ書いて読み直すことをしない。CPU 側
-/// `gemm_blis_bias_act_parallel`
-/// （`crates/backend-cpu/src/gemm_blis/mod.rs`）と同じ「epilogue をカーネル
-/// 内で完結させる」設計思想を CUDA へ適用したもの。
-/// `docs/kernel-fusion.md` §2.2）。
+/// 同一構造で維持し、C への書き込み直前に `has_bias` が真なら `acc + bias[col]`、
+/// `act == 1` なら続けて `max(v, 0)` を適用し、1 回だけ HBM へ書く
+/// （設計は `docs/kernel-fusion.md` §2.2。CPU 側 `gemm_blis_bias_act_parallel` と同じ思想）。
 ///
-/// **数値契約**: アキュムレーション自体は [`TILED_F32`] と完全に同一の
-/// 演算順序（同じ共有メモリタイリング・同じレジスタブロッキング・同じ
-/// `#pragma unroll` ループ）のため、`gemm`→`add`→`relu` の非融合合成
-/// （同じ [`TILED_F32`] を経由した後に別カーネルで bias 加算・relu を
-/// 適用する経路）と bit 完全一致になる（epilogue の加算・比較は要素
-/// 独立で演算順序に依存しないため。`.claude/rules/coding-rust.md` の
-/// FMA 契約統一節・`docs/kernel-fusion.md` §2.2「bit 完全一致」と同じ
-/// 論拠）。
-///
-/// **`bias` が `None`（`has_bias == 0`）の場合**: ホスト側
-/// （`gemm.rs::CudaGemm::run_tiled_bias_act_f32`）は null ポインタではなく
-/// ダミーの 1 要素デバイスバッファを `bias` へ渡す契約とする（`has_bias`
-/// ガードにより当該バッファは実際には参照されないが、CUDA カーネル引数に
-/// null を渡す経路を作らないため）。
-///
-/// # REQ-8（カーネル境界検査規約）
-///
-/// タイルロード時の三項ガード・C への書き込み時の要素単位ガードは
-/// [`TILED_F32`] と同一（該当コメント参照）。epilogue の `bias[col]`
-/// 参照は書き込みガード（`col < n`）の内側でのみ行うため、`bias`
-/// （`n` 要素想定）への範囲外読み出しは発生しない。
+/// - 数値契約: アキュムレーションは [`TILED_F32`] と完全に同一の演算順序（同じ共有メモリタイリング・
+///   同じレジスタブロッキング・同じ
+///   `#pragma unroll` ループ）のため、`gemm`→`add`→`relu` の非融合合成
+///   と bit 完全一致になる（epilogue は要素独立。`.claude/rules/coding-rust.md` の FMA 契約）。
+///   [`TILED_F32`] と本カーネルは片側だけ変更しない（実装計画 §3.3）。
+/// - `bias` が `None`（`has_bias == 0`）: ホスト側（`gemm.rs::CudaGemm::run_tiled_bias_act_f32`）は
+///   null ではなくダミーの 1 要素デバイスバッファを渡す（`has_bias` ガードで参照されないが、
+///   カーネル引数に null を渡す経路を作らないため）。
+/// - REQ-8: タイルロードの三項ガード・C 書き込みの要素単位ガードは [`TILED_F32`] と同一。
+///   `bias[col]` の参照は書き込みガード（`col < n`）の内側でのみ行うため、範囲外読み出しは起きない。
 pub const TILED_BIAS_ACT_F32: &str = r#"
 #define BM 64
 #define BN 64
@@ -499,17 +443,11 @@ pub const WMMA_TF32_K_TILE: u32 = 8;
 /// 16 で割った 2×2 が block 内の warp グリッド次元になる
 /// （`WMMA_TF32_BLOCK_M / WMMA_TF32_FRAG == 2` 等が `gemm.rs` 側の暗黙契約）。
 ///
-/// Rust 側での実利用は `gemm.rs::CudaGemm::new` 内の
-/// `const _: () = assert!(...)`（ブロックタイル・warp グリッドの倍数関係
-/// をコンパイル時検査する）のみで、通常の実行時コードパスからは参照され
-/// ない（`#[cfg(test)]` の `wmma_tf32_constants_match_kernel_source_defines`
-/// テストからは参照されるが、`cargo clippy --lib`〈非 test 版〉には効かな
-/// い）。rustc 1.88 系の dead-code 解析はネストした無名 `const _` 内から
-/// のみ参照される `pub const` を誤って未使用と判定する（1.92 以降では
-/// 解消済み。`cargo +1.88.0 clippy` と `cargo +1.92.0 clippy` の実測差分で
-/// 確認済み。#149 PR CI 指摘対応）。実行時 `debug_assert` への置換は
-/// 「CUDA 非搭載の通常 CI では `new` 自体が実行されず検査が効かない」
-/// というレビュー指摘 #62 の踏襲事項に反するため行わない。
+/// Rust 側の実利用は `gemm.rs::CudaGemm::new` 内の `const _: () = assert!(...)`（ブロックタイル・
+/// warp グリッドの倍数関係のコンパイル時検査）のみで、実行時コードパスからは参照されない。
+/// rustc 1.88 系の dead-code 解析は、ネストした無名 `const _` 内からだけ参照される `pub const` を
+/// 未使用と誤判定する（1.92 以降は解消）。実行時 `debug_assert` への置換は、CUDA 非搭載の通常 CI では
+/// `new` が実行されず検査が効かないため行わない。
 #[allow(dead_code)]
 pub const WMMA_TF32_FRAG: u32 = 16;
 
@@ -520,51 +458,25 @@ pub const WMMA_TF32_FRAG: u32 = 16;
 pub const WMMA_TF32_THREADS: u32 = 128;
 
 /// WMMA（Tensor Core）を用いた TF32 GEMM。入出力は f32、Tensor Core への投入時に
-/// `wmma::__float_to_tf32` で明示的に丸める（REQ-11・TASK-11.1c・#62）。
+/// `wmma::__float_to_tf32` で明示的に丸める（REQ-11）。
 ///
-/// **設計根拠**: `docs/cuda-tensor-core-design.md`（#60。3.3 節で方式 A =
-/// WMMA C++ API `<mma.h>` を採用、4.1 節で fragment `m16n16k8`・TF32 精度・
-/// f32 累算を選定）。本カーネルは同メモリの「共有メモリ配置・タイル形状の
-/// 基本実装」（#62 イシュー追記のスコープ）にあたり、レジスタブロッキング・
-/// ダブルバッファリング・ベクトル化ロード等の本格最適化は #63 に委ねる。
+/// 設計根拠は `docs/cuda-tensor-core-design.md`（方式 A = WMMA C++ API、fragment `m16n16k8`・
+/// f32 累算）。共有メモリ配置・タイル形状の基本実装で、本格最適化は #63 に委ねる。
 ///
-/// **構成**: ブロックタイル `WMMA_TF32_BLOCK_M` x `WMMA_TF32_BLOCK_N`（32×32）を
-/// 4 warp（2×2 グリッド）で分担し、各 warp が `m16n16k8` fragment を 1 個直接
-/// 担当する。K 方向は `WMMA_TF32_K_TILE`（8。fragment の K と一致）単位で
-/// 共有メモリへロード → 全 warp が `load_matrix_sync` → 丸め → `mma_sync` を
-/// 繰り返し、ブロック内 warp 間でグローバルメモリアクセスを共有する
-/// （naive・tiled 版と同じ「共有メモリで再利用する」思想を Tensor Core 経路にも
-/// 適用する）。
-///
-/// # REQ-8（カーネル境界検査規約）
-///
-/// - **入力タイルの guarded load**: `as_tile`／`bs_tile` への共有メモリロードは
-///   `(global_row < m/k && global_col < k/n)` の三項ガードを通し、範囲外要素は
-///   ゼロ充填する（`kernels::TILED_F32` と同じ方式。設計メモ 5 節 1）。これにより
-///   `wmma::load_matrix_sync` は常にゼロ充填済み共有メモリのみを読み、グローバル
-///   メモリへの範囲外アクセスは発生しない。
-/// - **エピローグ store のガード条件**: `wmma::store_matrix_sync` は fragment
-///   （16×16 全体）を無条件で書き込む API であり、境界を跨ぐ warp の店頭書き込み
-///   をそのままグローバル C へ向けると OOB write になりうる。本カーネルは
-///   いったん共有メモリ `c_tile` へ store し、`__syncthreads()` 後に
-///   要素単位で `(global_row < m && global_col < n)` を判定してから
-///   グローバル C へコピーする（設計メモ 5 節 2 の「範囲外の fragment 要素は
-///   書き戻さない」を、store 後のガード付きコピーという形で満たす）。
-/// - K 端（k が `WMMA_TF32_K_TILE` の倍数でない）は `num_k_tiles` を
-///   `TILED_F32` と同じ桁溢れしない式（`(k > 0) ? (k - 1) / K_TILE + 1 : 0`）で
-///   計算し、最終タイルの余剰要素は上記 guarded load のゼロ充填で処理する。
-///
-/// # 数値契約
-///
-/// TF32 は f32 の仮数部 23bit を 10bit に丸めて Tensor Core へ投入する
-/// （`wmma::__float_to_tf32` による明示変換。NVIDIA 公式 `cudaTensorCoreGemm`
-/// サンプルと同じ「load 後に fragment の各要素を変換してから mma_sync に渡す」
-/// 手順を踏襲）。これにより `f32::mul_add`（CPU 参照実装、REQ-2 の FMA 契約統一）
-/// との比較では tiled f32 版より誤差が大きくなりうるが、統一複合判定
-/// （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）は既に TF32 前提の複合指標に
-/// 改定済みである（`.claude/rules/coding-rust.md`「バックエンド構成（REQ-2）」・
-/// 設計メモ 6 節）。この閾値自体は本カーネルでは変更しない
-/// （変更はユーザー承認必須。#186 のスコープ）。
+/// - 構成: ブロックタイル `WMMA_TF32_BLOCK_M` x `WMMA_TF32_BLOCK_N`（32×32）を 4 warp（2×2）で分担し、
+///   各 warp が `m16n16k8` fragment を 1 個担当する。K 方向は `WMMA_TF32_K_TILE`（8）単位で
+///   共有メモリへロードし、`load_matrix_sync` → 丸め → `mma_sync` を繰り返す。
+/// - REQ-8 入力: `as_tile`／`bs_tile` へのロードは `(global_row < m/k && global_col < k/n)` の
+///   三項ガードでゼロ充填する。`load_matrix_sync` は充填済み共有メモリだけを読む。
+/// - REQ-8 出力: `store_matrix_sync` は fragment 全体を無条件に書くため、境界を跨ぐ warp は OOB write に
+///   なりうる。共有メモリ `c_tile` へ store し、`__syncthreads()` 後に要素単位で
+///   `(global_row < m && global_col < n)` を判定してグローバル C へコピーする。
+/// - K 端: `num_k_tiles` は `TILED_F32` と同じ桁溢れしない式（`(k > 0) ? (k - 1) / K_TILE + 1 : 0`）で
+///   計算し、余剰要素は guarded load のゼロ充填で処理する。
+/// - 数値契約: TF32 は仮数部 23bit を 10bit に丸めるため、`f32::mul_add`（CPU 参照、REQ-2 の FMA 契約）
+///   との誤差は tiled f32 版より大きくなりうる。統一複合判定（相対 1e-3 未満 または 絶対 1e-5 未満）は
+///   TF32 前提の指標で（`.claude/rules/coding-rust.md`「バックエンド構成（REQ-2）」）、閾値の変更は
+///   ユーザー承認必須。
 pub const WMMA_TF32_F32: &str = r#"
 #include <mma.h>
 
@@ -677,62 +589,23 @@ extern "C" __global__ void gemm_wmma_tf32(
 }
 "#;
 
-/// `TILED_F32` のアンカー 2 行（`row`/`col` のグローバル添字計算）を、
-/// `swizzle.rs::swizzled_block_idx` と同一の整数式（グループ幅
-/// `group_width` の M 方向グルーピング remap）へ差し替えた変種ソースを
-/// 生成する（イシュー #1034。f16 `mma.sync` 経路の #499・TF32 opt-staged
-/// 経路の #741 と同一設計。`kernels_mma.rs::mma_f16_source_with_swizzle`
-/// 参照）。
+/// `TILED_F32` のアンカー 2 行（`row`/`col` のグローバル添字計算）を、`swizzle.rs::swizzled_block_idx`
+/// と同一の整数式（幅 `group_width` の M 方向グルーピング remap）へ差し替えた変種ソースを生成する
+/// （`kernels_mma.rs::mma_f16_source_with_swizzle` と同一設計）。`TILED_F32` 自体は変更しない。
 ///
-/// **`TILED_F32`（本番既定 f32 カーネル。`docs/perf/
-/// cuda-gemm-kernel-improvement-policy.md` §1）自体は変更しない**
-/// （`replacen` で新規 `String` を都度構築するのみ）。
+/// - 呼び出し元: `gemm.rs::CudaGemm::new_with_tiled_f32_swizzle`（`internal-diagnostics` feature 限定の
+///   診断用 opt-in 入口）専用。本番既定の `CudaGemm::new`・`run_tiled_f32`／`launch_tiled_f32` は
+///   呼ばない（ncu による L2 ヒット率実測と承認を経るまで本番結線しない。実装計画 §2）。
+/// - remap: grid は `gridDim.x = num_n_blocks`・`gridDim.y = num_m_blocks`（単位は
+///   `TILED_F32_BN`/`TILED_F32_BM`）。線形 index・ブロック数・積は `long long` で計算し、最終座標を
+///   範囲検査してから `int` へ縮小する（REQ-8「境界検査の省略禁止」）。タイルロードの三項ガード・
+///   C 書き込みの `if (row < m && col < n)` は変えない（担当ブロックの割り当てだけを変え、
+///   各要素の積和順序・境界検査の要否は変えないため）。
+/// - エラー: `group_width < 2`（1 は恒等写像で L2 再利用効果が無い）と、アンカー未検出・複数検出
+///   （`TILED_F32` 改変で前提が崩れた場合）は `CudaError::InvalidShape` で拒否し、panic しない。
 ///
-/// # 呼び出し元
-///
-/// `gemm.rs::CudaGemm::new_with_tiled_f32_swizzle`（`internal-diagnostics`
-/// feature 限定・診断用 opt-in 入口）専用。**本番既定コンストラクタ
-/// （`CudaGemm::new`）・`run_tiled_f32`／`launch_tiled_f32` はこの関数を
-/// 呼ばない**（実装計画 §2「本番結線を本ランで行わない判断」。ncu による
-/// L2 ヒット率実測・N=4096 改善値・サイズ条件付き適用へのユーザー承認を
-/// 実機セッションで経てから `new` への昇格を検討する。`swizzle.rs`
-/// 冒頭コメントが記録する f16 経路の先例〈#740 差し戻し→#775/#782 実機
-/// ゲート後に `new` へ昇格〉と同じ安全側の順序を踏む）。
-///
-/// # remap の整数式（`swizzle.rs::swizzled_block_idx` と単一の設計を共有）
-///
-/// `gemm.rs::tiled_f32_launch_config` は `TILED_F32_BLOCK_DIM`（16x16=256
-/// スレッド）版のグリッドを `gridDim.x = num_n_blocks`・`gridDim.y =
-/// num_m_blocks`（`blockIdx.x` が N 方向・`blockIdx.y` が M 方向。ブロック
-/// タイル一辺は `TILED_F32_BN`/`TILED_F32_BM`）で構築する
-/// （`kernels_mma.rs::mma_f16_source_with_swizzle` の grid レイアウトと
-/// 同一）。したがって remap 式自体は `mma_f16_source_with_swizzle` と
-/// 同一構造（イシュー #1139 是正: 単位は `TILE` ではなく `TILED_F32_BM`/
-/// `BN`）をそのまま適用できる。線形 index・ブロック数・積は `long long`
-/// （64 bit）で計算し、最終座標を明示的に範囲検査してから `int` へ縮小
-/// する（PR #667 codex-review P0 是正を踏襲。REQ-8「境界検査の省略
-/// 禁止」）。
-///
-/// remap 後も、タイルロード時の三項ガード・C 書き込み時の `if (row < m &&
-/// col < n)`（`TILED_F32` 本体の既存手動境界チェック）は一切変更しない
-/// （swizzle はブロックがどの `(m_block, n_block)` を担当するかの割り当て
-/// のみを変え、各出力要素の積和順序・境界チェックの要否は変えないため）。
-///
-/// # エラー契約
-///
-/// `group_width < 2` は `CudaError::InvalidShape` で拒否する
-/// （`mma_f16_source_with_swizzle` と同一の理由。`group_width == 1` は
-/// 恒等写像に等しく L2 再利用効果を持たない）。アンカー未検出・複数検出
-/// （`TILED_F32` 改変で本関数の前提が崩れた場合）も `CudaError::
-/// InvalidShape` で拒否し、panic しない（本番経路から呼ばれる
-/// `mma_f16_source_with_swizzle` と同じ fail-closed 契約。本関数自体は
-/// `internal-diagnostics` feature 限定の opt-in 入口のみから呼ばれるが、
-/// 契約を弱めない）。
-///
-/// イシュー #2299: 本番の呼び出し元（`gemm.rs::new_with_tiled_f32_swizzle`）
-/// は `internal-diagnostics` feature 限定だが、本関数自体は GPU 非依存
-/// の純粋なソース生成関数のため unit test（下部）からも feature 無効時
-/// に検証する。`any(test, feature)` gate。
+/// 本関数は GPU 非依存の純粋なソース生成のため、feature 無効時も unit test から検証する
+/// （`any(test, feature)` gate）。
 #[cfg(any(test, feature = "internal-diagnostics"))]
 pub fn tiled_f32_source_with_swizzle(group_width: u32) -> Result<String, crate::error::CudaError> {
     if group_width < 2 {
@@ -819,7 +692,7 @@ mod tests {
     /// 両者をリンクする仕組み（コード生成等）が存在しないため、`TILE` の値を
     /// 変更した際に片方だけ更新し忘れると `TILED_BLOCK_DIM` とカーネル内
     /// `__shared__` 配列サイズ・ループ範囲がずれ、コンパイルエラーにもならず
-    /// 誤った積和結果を静かに生成しうる（レビュー指摘 #34）。この test は
+    /// 誤った積和結果を静かに生成しうる。この test は
     /// その不整合を CI 上（`cargo test -p fandhe-ai-backend-cuda`。実機不要・文字列
     /// 突合のみ）で機械検出する。
     #[test]
@@ -848,11 +721,8 @@ mod tests {
             ("TM", TILED_F32_TM),
             ("TN", TILED_F32_TN),
             ("PAD", TILED_F32_PAD),
-            // カーネルソース内のロード段階スレッド分担（`(BM*BK)/THREADS`
-            // 等）が生の `256` を重複保持せず `THREADS` マクロ経由に
-            // なったため、その `#define THREADS` も Rust 側の唯一の
-            // 真実源（`TILED_F32_THREADS_X * TILED_F32_THREADS_Y`）との
-            // 突合対象に加える（レビュー指摘。イシュー #1032）。
+            // カーネルソースの `#define THREADS` も、Rust 側の唯一の真実源
+            // （`TILED_F32_THREADS_X * TILED_F32_THREADS_Y`）と突合する。
             ("THREADS", TILED_F32_THREADS_X * TILED_F32_THREADS_Y),
         ];
         for (name, value) in checks {

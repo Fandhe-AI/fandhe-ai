@@ -1,155 +1,49 @@
-//! イシュー #482（親 #480 A-2）: sm_121 実機のデバイス属性・L1/L2 実効帯域を
-//! 実測記録するための spike バイナリ。
+//! sm_121 実機のデバイス属性・L1/L2 実効帯域を実測記録するための spike バイナリ（#482）。
 //!
-//! ## 背景・なぜ本バイナリが必要か
+//! 後続の CUDA GEMM 最適化（共有メモリ予算からのパイプライン段数逆算・タイル候補列挙・L2 スウィズル等）は
+//! DeepGEMM 型の「SMEM 予算逆算」「L1/L2 帯域コストモデル」を前提とするが、その定数は Hopper（SM90）固有値
+//! （DeepGEMM `csrc/jit_kernels/heuristics/sm90.hpp`）で、DGX Spark GB10（sm_121）へ流用できない。
+//! 本バイナリは実装変更を伴わない計測で、`docs/perf/sm121-device-attributes.md` へ記録する材料を出力する。
 //!
-//! 後続の CUDA GEMM 最適化（Phase C: 共有メモリ予算からのパイプライン段数
-//! 逆算・#521／タイル候補列挙・#524／L2 スウィズル・#499 等）は、DeepGEMM
-//! 型の「SMEM 予算逆算」「L1/L2 帯域コストモデル」を前提とする。DeepGEMM が
-//! 持つ定数は Hopper（SM90）固有値（smem 容量 232448 バイト・L2/L1 帯域の
-//! per-cycle モデル。参照: DeepGEMM `csrc/jit_kernels/heuristics/sm90.hpp`
-//! の 14 行付近・201-238 行付近）であり、DGX Spark GB10（sm_121）へは
-//! そのまま流用できない。本バイナリは実装変更を伴わない **spike（計測・
-//! 記録）** であり、sm_121 実機のデバイス属性と L1/L2 実効帯域を実測し、
-//! C-8/C-9 系タスクが参照できるコストモデル定数として
-//! `docs/perf/sm121-device-attributes.md` へ記録する材料を出力する。
-//!
-//! ## 構成
-//!
-//! 1. デバイス属性ダンプ（SMEM/SM・SM 数・レジスタ・L2 サイズ・クロック等）
-//! 2. L1/L2/global メモリの実効帯域マイクロベンチ（grid-stride コピー
-//!    カーネル。5 回以上計測の中央値。`.claude/rules/coding-rust.md`）
-//!
-//! `examples/` に置くのは、通常の `cargo test`／CI では実行されずビルド
-//! 検証（`cargo build --workspace --all-targets`）のみが CI で走るように
-//! するため（`cuda_floor_bench.rs` と同じ判断。`.claude/rules/ci.md`）。
-//! CUDA 非搭載環境では `CudaDevice::new` の失敗を検出した時点でスキップ
-//! 終了する（`unwrap()`/`expect()` は本番経路に置かない。
-//! `.claude/rules/coding-rust.md`）。
-//!
-//! ## 実行手順
+//! - 構成: (1) デバイス属性ダンプ（SMEM/SM・SM 数・レジスタ・L2 サイズ・クロック等）、
+//!   (2) L1/L2/global の実効帯域マイクロベンチ（grid-stride コピーカーネル。5 回以上計測の中央値。
+//!   `.claude/rules/coding-rust.md`）。
+//! - 配置: `examples/` に置くのは、通常の `cargo test`／CI では実行せずビルド検証だけを走らせるため
+//!   （`cuda_floor_bench.rs` と同じ判断。`.claude/rules/ci.md`）。CUDA 非搭載環境では `CudaDevice::new` の
+//!   失敗を検出した時点でスキップ終了する。
+//! - 実行: 出力を上記ドキュメントの表へ転記する（実機接続不能な環境では「skipping」のみ。
+//!   実測記録は別途実機実行が必要）。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-cuda --example device_attributes_dump --release
 //! ```
 //!
-//! 出力（属性名・実測値・単位換算値、帯域 GB/s・bytes/cycle）を
-//! `docs/perf/sm121-device-attributes.md` の表へ転記する。実機接続不能な
-//! 環境では属性・帯域ともに取得できず「skipping」のみが出力される
-//! （実測記録は別途実機実行が必要。イシュー #482 実装計画 §4 Step 3）。
-//!
-//! ## L1 帯域計測の限界（安全側フォールバック）
-//!
-//! 受入基準（#482）は「L1/L2 の実効帯域について、マイクロベンチ実測値
-//! **または** スペック値＋出典を記録する」ことを許容している。SM 単体を
-//! 占有して L1 のみを計測する信頼できるマイクロベンチはウォームアップ・
-//! 占有率制御など実装コストが高く 4h 見積を圧迫するため、本バイナリは
-//! global／L2 相当（デバイス側 L2 キャッシュサイズ未満のバッファに対する
-//! 繰り返しアクセス）の 2 段のみを実測し、L1 は
-//! `docs/perf/sm121-device-attributes.md` 側でスペック由来の値（出典明記）
-//! として記録する方針とする（イシュー #482 実装計画 §4 Step 2 の安全側
-//! フォールバック）。
+//! - L1 帯域の限界: SM 単体を占有して L1 のみを計測するマイクロベンチは実装コストが高いため、global／L2 相当
+//!   （L2 サイズ未満のバッファへの繰り返しアクセス）の 2 段のみを実測し、L1 はスペック由来の値（出典明記）で記録する。
 
 use bench_harness::{MeasurementConfig, run as bench_run};
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, compile_ptx};
 
-/// grid-stride の単純コピー（+1）カーネル。読み出し帯域・書き込み帯域を
-/// 両方含めて 1 回の反復（内側ループ 1 周）で 2N 要素分のメモリトラフィック
-/// を生成する（STREAM ベンチマークの `copy` 相当）。
+/// grid-stride の単純コピー（+1）カーネル。1 反復で 2N 要素分のメモリトラフィックを生成する（STREAM の `copy` 相当）。
 ///
-/// `repeats` 引数でカーネル**内部**で同じコピーを繰り返す（外側ループ）。
-/// カーネル起動そのものは呼び出し側で 1 回のみ行う設計とすることで、
-/// 起動オーバーヘッドを `repeats` に依らず定数（起動 1 回分）に固定し、
-/// 転送時間だけを `repeats` 倍に伸ばして相対的に希釈する（イシュー #482
-/// codex-review 指摘: 呼び出し側で `repeats` 回連続 `launch` する旧方式は
-/// 最後の `synchronize()` の固定コストは償却できるが、起動そのものの
-/// コスト〈GPU 側キュー投入・カーネルディスパッチ〉は起動回数に比例して
-/// 発生し続けるため、小サイズ計測〈L2 常駐バッファ〉では償却できていな
-/// かった。`measure_bandwidth_secs` のドキュメンテーションコメント参照）。
-///
-/// **`a`/`b` 間の ping-pong で `repeats` 反復を最適化から保護する（イシュー
-/// #482 codex-review 指摘。PR #635）**: 当初は `src`（不変）→`dst` の
-/// 単方向コピーを `repeats` 回繰り返す実装だったが、各反復が全く同じ
-/// アドレスへ全く同じ値を書くだけで反復間に観測可能な依存がないため、
-/// NVRTC（LLVM/NVVM ベース）の冗長ストア除去最適化が最後の 1 回を残して
-/// 残りを削除しうる（トリップ回数 `repeats` はカーネル引数＝実行時の値
-/// でありコンパイル時には不明だが、ループ本体がループ不変〈毎回同一
-/// アドレス・同一値〉であることの排除にはトリップ回数の静的知識は不要）。
-/// これが成立すると実質 1 回分の転送時間を `repeats` で割ることになり
-/// `bandwidth_gbps` が帯域を `repeats` 倍（本バイナリでは 64 倍）
-/// 過大評価する。対策として `a`/`b` を反復ごとに読み出し役・書き込み役
-/// として入れ替える（ping-pong）よう変更した: 各反復の書き込み先アドレス
-/// および書き込む値は前反復の結果に依存して変化する〈r=0: b=a+1、
-/// r=1: a=b+1、…〉ため、次反復の読み出しが前反復の書き込みに真に依存する
-/// （global メモリ経由の RAW 依存）。ストアの宛先・値のいずれも
-/// ループ不変ではなくなるため、冗長ストア除去は適用できず `repeats` 回
-/// 分の実メモリトラフィック（読み出し＋書き込み）が保証される。
-///
-/// 手動境界チェック（内側ループの `i < n` 条件）は最適化・計測目的を
-/// 理由に省略しない（REQ-8。`.claude/rules/coding-rust.md`「カーネル実装の
-/// 境界検査」は計測用カーネルにも適用する。イシュー #482 実装計画
-/// §2 共通契約）。
-///
-/// **grid-stride のインデックス演算を 64 bit にする（イシュー #482 Review
-/// 指摘）**: `idx`/`stride`/内側ループ変数 `i` を `unsigned long long` にし、
-/// `n` 引数も `unsigned long long` にした。当初 `int`（32 bit 符号付き）
-/// だった実装は、ホスト側で `n` を `i32::MAX` 以下に検証していても
-/// `i += stride` 自体（`i` が `n` に近づいた最終反復で計算される次の値）が
-/// `i32::MAX` を超えうると符号付き整数オーバーフロー（C/CUDA では UB）を
-/// 起こす可能性が残り、`measure_bandwidth_secs` 側の検証コメントが
-/// 「関数境界で不変条件を強制する」と主張する内容と実際の保証範囲が
-/// 一致していなかった。`unsigned long long`（64 bit）にすることで、
-/// ホスト側が確保できる現実的な `n`（`usize` 由来。64 bit ターゲットでは
-/// `usize` も 64 bit）に対してインデックス演算がオーバーフローする余地を
-/// なくし、コメントの主張と実装を一致させる（`unsigned int` への変更では
-/// 32 bit の壁が `u32::MAX` へ広がるだけで同種の問題が残るうえ、
-/// オーバーフロー時に `i` が小さい値へラップして `i < n` を再び満たし
-/// カーネルが実質無限ループ化するリスクがあるため採用しなかった）。
-///
-/// **`a`/`b` を `volatile` 経由でアクセスする（イシュー #482 Cursor Bugbot
-/// 指摘・PR #635 追加コミット）**: ping-pong により反復間の RAW 依存
-/// （`b[i]` は前反復の `a[i]` に依存、逆も同様）を作っても、その依存は
-/// 「同一スレッドが同一アドレスを順に読み書きする」だけの単純な逐次
-/// アクセスであり、他スレッドはそのアドレスへ一切触れない
-/// （`__restrict__` によりエイリアシングも否定済み）。このため NVRTC は
-/// `a[i]`/`b[i]` を実際の global メモリ往復なしにレジスタへ昇格
-/// （store-to-load forwarding／mem2reg 相当）でき、`repeats` 回の反復の
-/// うち実際に global メモリへ到達するのは最後の 1 回分の書き込みだけに
-/// 削減されうる（可視な副作用は最終値のみのため。とくに `n` が
-/// `bw_grid_dim` によりスレッドあたり約 1 要素になる L2 計測ケースで
-/// 起きやすい）。これが成立すると `measure_bandwidth_secs` が
-/// `BW_LAUNCH_REPEATS` で割って正規化する前提（反復ごとに実メモリ
-/// トラフィックが発生する）が崩れ、`bandwidth_gbps` が最大 `repeats`
-/// 倍（本バイナリでは 64 倍）過大評価されうる。対策として `a`/`b` を
-/// `volatile` ポインタ経由でアクセスし、各反復の読み出し・書き込みを
-/// 最適化で除去・並べ替え不能な実メモリアクセスとして強制する
-/// （C++/CUDA の `volatile` は「観測可能な副作用」として扱われるため
-/// コンパイラは削除・キャッシュできない）。
-///
-/// **`volatile` のトレードオフ（実機再検証が必要。イシュー #482 Review
-/// 指摘）**: `volatile` は上記の冗長ストア除去だけでなく、ベクトル化
-/// ロード／ストア（例: `float4` 相当へのまとめ上げ）やレジスタ経由の
-/// 一般的な最適化も全面的に禁止する。ping-pong による RAW 依存
-/// （同一アドレスへの逐次読み書き）だけでも global メモリ経由の実
-/// トラフィックを強制するには十分である可能性が高く、`volatile` は
-/// その上に安全側で追加した保護であるため、本バイナリが報告する
-/// `global`/`l2` の実効帯域はハードウェアの真の実効帯域より**主に
-/// 過小評価する方向へ**歪みうる（過大評価方向〈上記の 64 倍バグ〉より
-/// 安全だが、ゼロではない）。ただし CUDA の `volatile` は L1／
-/// non-coherent キャッシュも経由させない（毎回 global メモリまで
-/// 到達させる）ため、`l2` 行については non-volatile 実装であれば
-/// L1 ヒットにより本来の L2 帯域より**過大**な値を報告した可能性も
-/// 排除できず、歪みの向きは `global` 行ほど一意ではない
-/// （L1 バイパスと冗長ストア除去防止が同時に効くため）。
-/// `docs/perf/sm121-device-attributes.md` の「限界・注意」にもこの
-/// 歪みの向きを明記しており、実測値は保守的な参考値（`global` 行は
-/// 下限値寄り）として扱うこと。sm_121 実機実行時（NVRTC が使える環境）
-/// に `volatile` を外した
-/// 版と比較計測し、ping-pong 単独で冗長ストア除去が防げるか（`nvdisasm`
-/// でロード／ストア命令が反復ごとに残っているか確認する等）を検証し、
-/// 安全に外せるなら本コメントごと更新すること。
+/// - `repeats`: カーネル内部の外側ループで繰り返す。呼び出し側の起動は 1 回のみで、起動オーバーヘッドを
+///   `repeats` に依らない定数にして希釈する（`measure_bandwidth_secs` の doc 参照）。
+/// - ping-pong: `a`/`b` を反復ごとに読み出し役・書き込み役として入れ替える（r=0: b=a+1、r=1: a=b+1）。
+///   同じアドレスへ同じ値を書くだけだと NVRTC の冗長ストア除去が最後の 1 回を残して消しうるが、
+///   各反復が前反復の書き込みに依存するため除去できない（除去されると帯域が最大 64 倍過大評価される）。
+/// - 境界検査: 内側ループの `i < n` は計測目的でも省略しない（REQ-8。`.claude/rules/coding-rust.md`）。
+/// - 64 bit インデックス: `idx`/`stride`/`i` と引数 `n` は `unsigned long long`。32 bit だと最終反復の
+///   `i += stride` が符号付きオーバーフロー（UB）になりうる。`unsigned int` でもラップして `i < n` を
+///   再び満たし無限ループ化しうる。
+/// - `volatile`: ping-pong の依存は同一スレッドの同一アドレスだけなので、NVRTC がレジスタ昇格して最後の
+///   1 回分しか global メモリへ到達させないことがありうる（L2 計測ケースで起きやすい）。`a`/`b` を
+///   `volatile` 経由にして各反復を実メモリアクセスとして強制する。
+/// - トレードオフ: `volatile` はベクトル化・L1 経由も禁止するため、`global` 行は過小評価寄り、`l2` 行は
+///   向きが一意でない（`docs/perf/sm121-device-attributes.md`「限界・注意」）。実測値は保守的な参考値。
+///   実機で `volatile` を外した版と比較し（`nvdisasm` でロード／ストアが反復ごとに残るか）、外せるなら
+///   本コメントごと更新する（#482）。
 const BW_COPY_F32: &str = r#"
 extern "C" __global__ void bw_copy_f32(float* __restrict__ a, float* __restrict__ b, unsigned long long n, unsigned int repeats) {
     unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -173,30 +67,15 @@ extern "C" __global__ void bw_copy_f32(float* __restrict__ a, float* __restrict_
 /// 持たない。一般的な occupancy 確保値として 256 を用いる）。
 const BW_BLOCK_THREADS: u32 = 256;
 
-/// 1 計測サンプルあたりの「カーネル内部での」コピー繰り返し回数
-/// （`bw_copy_f32` の `repeats` 引数へ渡す）。L2 常駐サイズの小バッファは
-/// カーネル実行そのものが数マイクロ秒程度になり、`stream.synchronize()`
-/// 込みの 1 回計測ではカーネル起動・同期のオーバーヘッドが支配的になって
-/// 帯域ではなくオーバーヘッドを測ってしまう（イシュー #482 Review 指摘:
-/// RTX 3060 動作検証で `l2` 実効帯域〈190.42 GB/s〉が `global` 実効帯域
-/// 〈324.26 GB/s〉を下回った事象。L2 常駐コピーが global より遅いのは
-/// 物理的にありえず、median_secs=6µs という極小区間では起動＋同期コスト
-/// が支配的だった）。
+/// 1 計測サンプルあたりの「カーネル内部での」コピー繰り返し回数（`bw_copy_f32` の `repeats` 引数）。
 ///
-/// **旧方式の限界（イシュー #482 codex-review 指摘。PR #635）**: 当初は
-/// 呼び出し側で `launch` を `BW_LAUNCH_REPEATS` 回連続実行してから 1 回
-/// だけ `synchronize()` する方式だったが、これは `synchronize()` の
-/// 固定コストしか償却できず、カーネル起動そのもの（GPU 側キュー投入・
-/// ディスパッチ）のコストは起動回数に比例して発生し続けるため、小サイズ
-/// 計測では依然として起動オーバーヘッドが支配的になり得た。現方式は
-/// `repeats` をカーネル**内部**の外側ループへ渡し、呼び出し側の起動は
-/// 常に 1 回のみとすることで、起動コストを `repeats` に依らない定数
-/// （起動 1 回分）に固定し、転送時間だけを `repeats` 倍に伸ばして
-/// 相対的に希釈する（`measure_bandwidth_secs` が返す秒数は計測した秒数を
-/// `BW_LAUNCH_REPEATS` で割った「反復 1 回あたり」の値）。global
-/// （256 MiB）側は元々転送時間がオーバーヘッドを大きく上回るため実測値
-/// への影響は小さいが、両区分で同一の計測境界を使うことで比較可能性を
-/// 保つ。
+/// L2 常駐サイズの小バッファはカーネル実行が数マイクロ秒程度で、起動・同期のオーバーヘッドが支配的に
+/// なり帯域ではなくオーバーヘッドを測ってしまう。呼び出し側の起動を常に 1 回にして `repeats` を
+/// カーネル内部の外側ループへ渡し、起動コストを `repeats` に依らない定数にして転送時間を `repeats` 倍に
+/// 伸ばす（`measure_bandwidth_secs` の返す秒数は `BW_LAUNCH_REPEATS` で割った反復 1 回あたりの値）。
+/// 起動を `repeats` 回連続で行う方式は、`synchronize()` の固定コストしか償却できず起動コストが回数に
+/// 比例するため採らない。global（256 MiB）側は転送時間が支配的で影響は小さいが、両区分で同一の
+/// 計測境界を使い比較可能性を保つ。
 const BW_LAUNCH_REPEATS: u32 = 64;
 
 /// grid-stride ループでバッファ全体を確実にカバーしつつ、SM 数に応じて
@@ -234,23 +113,14 @@ fn compile_bw_copy(device: &CudaDevice, arch: &str) -> Result<CudaFunction, Cuda
     Ok(func)
 }
 
-/// `n` 要素（f32）の src/dst バッファに対して `bw_copy_f32` を
-/// `bench_harness::run`（warmup 20 回・計測 20 回以上・中央値/Q1/Q3。
-/// `.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」の下限を
-/// 満たす）で計測する。1 サンプルは **カーネル起動 1 回**（`repeats`
-/// 引数に `BW_LAUNCH_REPEATS` を渡し、コピーの反復はカーネル内部の
-/// 外側ループで行う）+ 1 回同期のため、返す秒数は計測した中央値を
-/// `BW_LAUNCH_REPEATS` で割った**反復 1 回あたり**の正規化値
-/// （`bandwidth_gbps` が前提とする「1 回の反復で 2N 要素分のトラフィック」
-/// という単位に揃えるため）。起動そのものが 1 回のみのため起動オーバー
-/// ヘッドは `repeats` に依らない定数として計測秒数へ加算され、反復回数を
-/// 増やすほど転送時間に対する相対比率が小さくなる（定数 `BW_LAUNCH_REPEATS`
-/// のドキュメンテーションコメント参照。イシュー #482 codex-review 指摘。
-/// PR #635）。バッファの初期値は帯域計測の正当性に無関係（`a`/`b` を
-/// ping-pong で読み書きするだけで最終値を利用しない。`BW_COPY_F32`
-/// ドキュメンテーションコメント参照）のため `alloc_zeros` で確保し、
-/// ホスト⇔デバイス転送は計測区間の外に置く（`cuda_floor_bench.rs` と
-/// 同じ「計測境界の統一」方針）。
+/// `n` 要素（f32）の src/dst バッファに対して `bw_copy_f32` を `bench_harness::run`
+/// （warmup 20 回・計測 20 回以上・中央値/Q1/Q3。`.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」）
+/// で計測する。1 サンプルはカーネル起動 1 回（`repeats` に `BW_LAUNCH_REPEATS` を渡す）+ 1 回同期で、
+/// 返す秒数は中央値を `BW_LAUNCH_REPEATS` で割った反復 1 回あたりの値（`bandwidth_gbps` が前提とする
+/// 「1 反復で 2N 要素分のトラフィック」に揃えるため）。起動オーバーヘッドは `repeats` に依らない定数で、
+/// 反復を増やすほど相対比率が小さくなる（`BW_LAUNCH_REPEATS` の doc 参照）。
+/// バッファの初期値は計測に無関係なので `alloc_zeros` で確保し、ホスト⇔デバイス転送は計測区間の外に置く
+/// （`cuda_floor_bench.rs` と同じ計測境界）。
 fn measure_bandwidth_secs(
     device: &CudaDevice,
     func: &CudaFunction,
@@ -263,24 +133,11 @@ fn measure_bandwidth_secs(
     // 「`a`/`b` 間の ping-pong で `repeats` 反復を最適化から保護する」参照）。
     let mut a = stream.alloc_zeros::<f32>(n)?;
     let mut b = stream.alloc_zeros::<f32>(n)?;
-    // イシュー #482 codex-review 指摘（PR #635, P0）を受けて `n as i32` の
-    // サイレント切り詰めを `i32::try_from` 検証で塞いだ後、さらに Review
-    // 指摘（本コミット）でカーネル側インデックス演算を 64 bit
-    // （`unsigned long long`。`BW_COPY_F32` ドキュメンテーションコメント
-    // 「grid-stride のインデックス演算を 64 bit にする」参照）へ変更した
-    // ため、host 側の検証も `u64::try_from` へ揃える。`usize`（64 bit
-    // ターゲットでは `u64` と同幅）から `u64` への変換は本リポジトリが
-    // 対象とする 64 bit プラットフォームでは失敗しえないが、`try_from` を
-    // 残すことで特定の語長を暗黙に仮定しない（32 bit ターゲットが将来
-    // 対象になっても静かに壊れない）。`unsafe` ブロックの安全性根拠を
-    // 本関数自身で強制する方針は維持し、失敗時は `CudaError::InvalidShape`
-    // （`gemm.rs::validate_gemm_dims` と同じ host 側形状検証の型付き
-    // エラー方針。GPU 起動前に外部由来の形状値へ境界チェックを課す
-    // A03 対策。`.claude/rules/security.md`）を返す。実際に成立する
-    // 不変条件: カーネル側のインデックス演算（`idx`/`stride`/`i`）が
-    // 64 bit のため、host が確保可能な任意の `n`（`usize` 由来）に対して
-    // `i += stride` が符号付きオーバーフロー（C/CUDA では UB）を起こす
-    // 余地はない（`BW_COPY_F32` ドキュメンテーションコメント参照）。
+    // カーネル側のインデックス演算（`idx`/`stride`/`i`）は 64 bit のため、host 側の検証も
+    // `u64::try_from` に揃える（`BW_COPY_F32` の doc 参照）。64 bit ターゲットでは失敗しえないが、
+    // `try_from` で特定の語長を暗黙に仮定しない。`unsafe` 起動の安全性根拠を本関数自身で強制する方針で、
+    // 失敗時は `CudaError::InvalidShape`（GPU 起動前に外部由来の形状値へ境界チェックを課す A03 対策。
+    // `.claude/rules/security.md`）。
     let n_u64 = u64::try_from(n).map_err(|_| CudaError::InvalidShape {
         detail: format!(
             "measure_bandwidth_secs: n={n} exceeds u64::MAX; \
@@ -299,18 +156,10 @@ fn measure_bandwidth_secs(
         shared_mem_bytes: 0,
     };
 
-    // `bench_run` のクロージャは `FnMut()`（戻り値なし）で、本関数は
-    // `Result<f64, CudaError>` を返す設計のため、クロージャ内部で起きた
-    // `launch`/`synchronize` の失敗をクロージャの戻り値として直接伝播
-    // できない（イシュー #482 Review 指摘: 従来はここで `.expect()` して
-    // いたため、実行時エラーが `Result` を素通りしてパニックになり、
-    // 関数シグネチャが約束する fail-soft な `Result` 伝播と非対称だった）。
-    // クロージャ外の `first_launch_err` へ最初のエラーを退避し、
-    // `bench_run` から戻った直後に `?` で本関数の `Result` へ合流させる
-    // ことで、`.expect()` を使わずに `Result<f64, CudaError>` の契約を
-    // 一貫させる（`.claude/rules/coding-rust.md`「本番経路で `unwrap()` /
-    // `expect()` を使わない」。本バイナリは spike の計測経路だが同方針を
-    // 適用する）。
+    // `bench_run` のクロージャは `FnMut()`（戻り値なし）のため、`launch`/`synchronize` の失敗を
+    // 直接伝播できない。最初のエラーをクロージャ外の `first_launch_err` へ退避し、`bench_run`
+    // から戻った直後に `?` で合流させる（`.expect()` を使わず `Result` 契約を保つ。
+    // `.claude/rules/coding-rust.md`）。
     let mut first_launch_err: Option<CudaError> = None;
     let measurement = bench_run(&MeasurementConfig::default(), || {
         // カーネル起動は 1 回のみ行い、コピーの `BW_LAUNCH_REPEATS` 回反復は
@@ -619,15 +468,9 @@ mod tests {
         assert_eq!(g, 1);
     }
 
-    // イシュー #482 Review 指摘（Low）の回帰確認: 旧実装は `n as u32` で
-    // 直接切り詰めていたため、`n = 2^32` では `(2^32) as u32 == 0` となり
-    // `needed = 0.div_ceil(256) == 0` に縮退し、SM 数による下限
-    // `sm_count.saturating_mul(32).max(1)` との `min` を経ても最終的に
-    // `bw_grid_dim` が 0 を返しえた（空グリッド起動）。`1usize << 32` は
-    // 32 bit ターゲットでは無効な shift のため、本テストはこのリポジトリが
-    // 対象とする 64 bit プラットフォーム限定で実行する
-    // （`.claude/rules/coding-rust.md` は 64 bit ターゲットを前提とする
-    // 既存の `measure_bandwidth_secs` の `u64::try_from` 検証と同様の理由）。
+    // 回帰確認: `n = 2^32` を `n as u32` で切り詰めると 0 に縮退し、`bw_grid_dim` が
+    // 0 を返しえた（空グリッド起動）。`1usize << 32` は 32 bit ターゲットで無効な shift
+    // のため、64 bit プラットフォーム限定で実行する。
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn bw_grid_dim_does_not_truncate_n_beyond_u32_max() {
