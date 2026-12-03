@@ -1,32 +1,19 @@
 //! `backend-cpu` のビルドスクリプト。
 //!
-//! AVX-512 intrinsics（`std::arch::x86_64::_mm512_*`）と
-//! `#[target_feature(enable = "avx512f")]` は、Rust の stable チャネルで
-//! 段階的に安定化された（`stdarch_x86_avx512` ライブラリ機能・
-//! `avx512_target_feature` の 2 系統。安定化バージョンをここで断定的に
-//! 記述すると将来の rustc リリースでずれるおそれがあるため、バージョン
-//! 比較ではなく実際にコンパイルを試す probe 方式を採る）。
+//! AVX-512 intrinsics と `#[target_feature(enable = "avx512f")]` が使える
+//! rustc かを、バージョン番号ではなく実コンパイルの probe で判定し、
+//! 成功時に `avx512_stable` cfg を発行する。
 //!
-//! self-hosted CI runner（`.claude/rules/ci.md`）は「未導入の場合のみ
-//! 導入する」冪等セルフヒール方針（`rustup show` のみで `rustup update`
-//! は行わない）のため、rustc の実バージョンは runner ごとに異なりうる
-//! （PR #337 の CI 実測: `runs-on: self-hosted` プール中の 1 台が rustc
-//! 1.88.0 でビルド失敗〈E0658 計 14 件〉。同一 PR の他ジョブは 1.89 以上の
-//! runner に着地して成功していたと推測される）。
-//!
-//! [`crate::gemm_blis::microkernel::avx512`] モジュールおよび
-//! [`crate::gemm_blis::microkernel::Avx512Kernel`] は本スクリプトが
-//! probe 成功時に発行する `avx512_stable` cfg が立っている場合のみ
-//! コンパイル対象となる（未安定化の rustc では AVX2 へ自動的に
-//! フォールバックする。[`crate::gemm_blis::mod::dispatch_region`] 参照）。
-//! rustc バージョンではなく実コンパイルで判定する理由:
-//! `is_x86_feature_detected!` は実行時 CPU 機能検出でありコンパイラの
-//! stable 化状況とは無関係のため使えず、バージョン番号の決め打ちは
-//! 安定化タイミングの記憶違い・将来の rustc 変更に対して脆いため。
-//!
-//! probe は x86_64 ターゲット時のみ実行する（[`microkernel`] モジュール
-//! 側もモジュール宣言を `target_arch = "x86_64"` で絞っており、他 arch
-//! では avx512 経路自体が存在しないため probe 自体が無意味）。
+//! - probe 方式の理由: 安定化バージョンの決め打ちは将来の rustc 変更に脆い。
+//!   `is_x86_feature_detected!` は実行時 CPU 機能検出で、コンパイラの
+//!   stable 化状況とは無関係。
+//! - self-hosted runner の rustc は台ごとに異なりうる
+//!   （`.claude/rules/ci.md`: 未導入時のみ導入する冪等セルフヒール方針）。
+//!   古い rustc では E0658 でビルドが失敗する。
+//! - `avx512_stable` が立つときだけ AVX-512 カーネル
+//!   （[`crate::gemm_blis::microkernel::Avx512Kernel`]）をコンパイルし、
+//!   立たなければ AVX2 へフォールバックする。
+//! - probe は x86_64 ターゲット時のみ実行する（他 arch に avx512 経路は無い）。
 
 use std::env;
 use std::path::Path;

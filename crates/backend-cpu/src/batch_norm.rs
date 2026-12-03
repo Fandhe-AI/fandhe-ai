@@ -1,44 +1,24 @@
-//! BatchNorm1d／2d 順伝播カーネル（CPU 参照実装。`rayon` チャネル方向
-//! 並列。イシュー #1732・親 #1608）。
+//! BatchNorm1d／2d 順伝播カーネル（CPU 参照実装。`rayon` チャネル方向並列。イシュー #1732）。
 //!
-//! `layer_norm.rs`（#1596）と同じモジュール構成方針を踏襲する:
-//! [`run_batch_norm_train_f32`]／[`run_batch_norm_infer_f32`] を公開
-//! エントリとし、`ops.rs::CpuBackendOps::batch_norm_train`／
-//! `batch_norm_infer` から直接呼ばれる。
+//! `layer_norm.rs` と同じ構成で、[`run_batch_norm_train_f32`]／[`run_batch_norm_infer_f32`] を
+//! 公開エントリとし、`ops.rs::CpuBackendOps::batch_norm_train`／`batch_norm_infer` から呼ばれる。
 //!
 //! # チャネル軸・レイアウト契約
 //!
-//! `x` は `[n, c, spatial]` 相当の行優先平坦化済みスライス（NCHW／NCL
-//! 固定。`fandhe_ai_tensor_core::batch_norm_layout` が導出。チャネル
-//! `ch` の要素は `batch*(c*spatial) + ch*spatial + sp`〈`batch in
-//! 0..n`・`sp in 0..spatial`〉に位置する非連続ストライドアクセス）。
+//! `x` は `[n, c, spatial]` 相当の行優先平坦化済みスライス（NCHW／NCL 固定。
+//! `fandhe_ai_tensor_core::batch_norm_layout` が導出）。チャネル `ch` の要素は
+//! `batch*(c*spatial) + ch*spatial + sp` に位置する非連続ストライドアクセス。
 //!
 //! # 縮約精度契約（`.claude/rules/coding-rust.md`）
 //!
-//! `layer_norm.rs::warp_reduce_f64`（GPU warp／simdgroup butterfly 縮約
-//! と同一の加算順序）をチャネル方向の `M = n*spatial` 要素へ適用する
-//! （`fandhe_ai_autodiff::eval::channel_bn_stats` のホスト参照実装と
-//! 同一の縮約順序・同一の演算列——両者は bit 完全一致する）。分散は
-//! 「二パス」（`Σ(x−μ)²/M`）。`mean`／`rstd` を `f64` のまま偏差計算
-//! まで保持し、出力書き込み直前の 1 回だけ `f32` へ downcast する
-//! （`layer_norm_row` と同じ理由）。
+//! `layer_norm.rs::warp_reduce_f64`（GPU の butterfly 縮約と同一の加算順序）を
+//! チャネル方向の `M = n*spatial` 要素へ適用する（`fandhe_ai_autodiff::eval::channel_bn_stats`
+//! と bit 完全一致）。分散は二パス。`mean`／`rstd` は `f64` のまま保持し、出力直前に 1 回だけ `f32` へ downcast する。
 //!
-//! # 並列化方式（scatter 書き込みの安全性）
+//! # 並列化方式
 //!
-//! チャネルごとの出力要素は元データ上で非連続（ストライド `spatial`・
-//! `c*spatial`）であるため、`layer_norm.rs` の `par_chunks_mut` の
-//! ように出力バッファを連続チャンクへ直接分割する並列化はできない。
-//! 本実装はチャネルごとに独立な結果 `Vec<f32>`（長さ `M`）を
-//! `rayon::par_iter` で計算し（各クロージャは他チャネルの状態に触れ
-//! ないため `unsafe` を要しない）、最後に単一スレッドでスキャッタ
-//! 書き込みする 2 段構成を取る（`unsafe` 非導入。`.claude/rules/
-//! coding-rust.md` の REQ-8 手動境界検査規約はスライス添字アクセスの
-//! みのため該当しない）。
-//!
-//! # 境界検査（REQ-8）
-//!
-//! `unsafe` intrinsics を使わない（スライス添字アクセスはすべて
-//! Rust の境界検査を経る）ため、REQ-8 の手動境界検査規約は該当しない。
+//! チャネルごとの出力は非連続のため連続チャンク分割はできない。チャネルごとの結果 `Vec<f32>`（長さ `M`）を
+//! `rayon::par_iter` で計算し、単一スレッドでスキャッタ書き込みする（`unsafe` 不要・添字は境界検査を経る）。
 
 use rayon::prelude::*;
 
@@ -112,17 +92,12 @@ fn validate_batch_norm_launch(
     if !eps.is_finite() || eps < 0.0 {
         return Err(BatchNormError::InvalidEps { eps });
     }
-    // `run_batch_norm_train_f32`／`run_batch_norm_eval_f32` はいずれも
-    // 本関数の検査を通過したあとチャネル数 `c` だけに依存する `Vec<f32>`
-    // （`mean`／`var`。n==0 早期 return 経路も含む）を確保する。
-    // `n*c*spatial` の `usize` 積オーバーフローを検査するだけでは、
-    // 例えば `n=0, c=usize::MAX, spatial=1` のように積自体は 0 へ
-    // 潰れて検査を通過するが `vec![0.0f32; c]` 単体が `isize::MAX` バイト
-    // 上限で capacity overflow panic する経路を防げない
-    // （`fandhe_ai_tensor_core::tensor::checked_numel_for` と同じ理由。
-    // 本番経路 panic 禁止規約 `.claude/rules/coding-rust.md` に反する。
-    // イシュー #1732・PR #1874 codex-review P1 是正）。確保前に
-    // `c * size_of::<f32>()` を `isize::MAX` 上限まで検査する。
+    // `run_batch_norm_train_f32`／`run_batch_norm_eval_f32` は検査通過後、チャネル数 `c` だけに
+    // 依存する `Vec<f32>`（`mean`／`var`。n==0 早期 return 経路も含む）を確保する。
+    // `n*c*spatial` の積オーバーフロー検査だけでは、`n=0, c=usize::MAX` のように積が 0 へ
+    // 潰れて通過し `vec![0.0f32; c]` が capacity overflow で panic する
+    // （`fandhe_ai_tensor_core::tensor::checked_numel_for` と同じ理由。本番経路 panic 禁止規約
+    // `.claude/rules/coding-rust.md`）。確保前に `c * size_of::<f32>()` を `isize::MAX` 上限まで検査する。
     if c.checked_mul(std::mem::size_of::<f32>())
         .is_none_or(|bytes| bytes > isize::MAX as usize)
     {
@@ -495,14 +470,11 @@ mod tests {
         assert!(!raw.mean[1].is_nan());
     }
 
-    /// `n=0, c=usize::MAX, spatial=1` は `n*c*spatial` が `usize` 積として
-    /// は `0` に潰れて `validate_batch_norm_launch` の旧実装（オーバー
-    /// フロー検査のみ）を通過し、`n==0` 早期 return 経路の
-    /// `vec![0.0f32; c]`（`mean`／`var`）が `isize::MAX` バイト上限で
-    /// capacity overflow panic していた（本番経路 panic 禁止規約
-    /// `.claude/rules/coding-rust.md` 違反。PR #1874 codex-review P1）。
-    /// `c * size_of::<f32>()` の確保前上限検査後は型付きエラーへ収束
-    /// することを確認する（panic しないこと自体が本テストの主目的）。
+    /// `n=0, c=usize::MAX, spatial=1` は `n*c*spatial` が `usize` 積として `0` に潰れて
+    /// オーバーフロー検査を通過するため、`vec![0.0f32; c]`（`mean`／`var`）が
+    /// capacity overflow で panic しうる。`c * size_of::<f32>()` の確保前上限検査により
+    /// 型付きエラーへ収束し、panic しないこと自体が本テストの主目的
+    /// （本番経路 panic 禁止規約 `.claude/rules/coding-rust.md`）。
     #[test]
     fn run_batch_norm_train_f32_rejects_huge_channel_count_without_panicking() {
         let err = run_batch_norm_train_f32(&[], None, None, 1e-5, 0, usize::MAX, 1).unwrap_err();

@@ -1,36 +1,22 @@
-//! 定数パディングカーネル（`torch.nn.functional.pad(mode='constant')`
-//! 相当。イシュー #1756）。
+//! 定数パディングカーネル（`torch.nn.functional.pad(mode='constant')` 相当。イシュー #1756）。
 //!
-//! [`fandhe_ai_tensor_core::BackendOps::pad`]（`ops.rs`）の CPU 実装
-//! 本体。呼び出し元（`ops.rs`）が `input.shape()`／`pads` を
-//! [`fandhe_ai_tensor_core::pad_out_shape`] で再検査してから本モジュール
-//! へ委譲する契約のため、本モジュール自身は呼び出し元が渡す `out_shape`
-//! （検査・確定済み）をそのまま信頼し shape の再検査は行わない（`ops.rs`
-//! 側の二重検査が fail-closed 境界。`.claude/rules/security.md` A08。
-//! `gather_scatter.rs` モジュール doc と同型の契約）。
+//! [`fandhe_ai_tensor_core::BackendOps::pad`]（`ops.rs`）の CPU 実装本体。
+//! 呼び出し元（`ops.rs`）が `input.shape()`／`pads` を [`fandhe_ai_tensor_core::pad_out_shape`]
+//! で再検査してから委譲する契約のため、本モジュールは渡された `out_shape`（検査・確定済み）を
+//! 信頼し shape の再検査は行わない（`ops.rs` 側の二重検査が fail-closed 境界。
+//! `.claude/rules/security.md` A08。`gather_scatter.rs` と同型の契約）。
 //!
-//! **確保前サイズの実用上限（イシュー #2264）**: 本 crate（`backend-cpu`）
-//! は `autodiff` に依存できないため（アーキテクチャ境界。
-//! `architecture_boundaries.rs`）、`autodiff::rearrange_ops::
-//! checked_index_alloc_len`（1 GiB）のような実用上限は本モジュールに
-//! 持ち込まない。1 GiB の実用上限検査は、唯一の公開呼び出し元
-//! `fandhe_ai_autodiff::Var::pad` が確保前に行う（`out_numel` を実際に
-//! 確保する前に `Err` で拒否する）。本モジュール自身は要素数積の
-//! `usize` オーバーフロー検査に加え、`Vec::try_reserve_exact` で
-//! アロケータの確保失敗・`isize::MAX` バイトを超える capacity
-//! overflow を明示的な `Err`（`ShapeError::ElementCountOverflow`）
-//! として返す（`handle_alloc_error` による abort を避ける
-//! fail-closed。`.claude/rules/security.md` サービス拒否対策）。
+//! **確保前サイズの上限**: 本 crate は `autodiff` に依存できない（`architecture_boundaries.rs`）ため、
+//! 1 GiB の実用上限検査は持たず、唯一の公開呼び出し元 `fandhe_ai_autodiff::Var::pad` が
+//! 確保前に行う。本モジュールは要素数積の `usize` オーバーフロー検査に加え、
+//! `Vec::try_reserve_exact` でアロケータの確保失敗・`isize::MAX` バイト超の capacity overflow を
+//! `Err`（`ShapeError::ElementCountOverflow`）として返す（abort を避ける fail-closed。
+//! `.claude/rules/security.md` サービス拒否対策）。
 //!
-//! 出力の各要素は「`input` 内部位置ならそのままコピー・パディング
-//! 領域なら `value`」の 2 分岐のみで決まる純粋なコピー演算（算術を
-//! 含まない）のため、数値契約は 3 バックエンド間 **bit 完全一致**
-//! （`.claude/rules/coding-rust.md` 数値契約節参照）。`Tensor::get`
-//! （境界チェック付き安全アクセス。REQ-8「境界検査を省略しない」）
-//! のみを用い、`unsafe`／`unwrap`／`expect` は使わない
-//! （`.claude/rules/coding-rust.md`）。非 contiguous な `input`
-//! （strided view）も `Tensor::get` で正しく読める（`gather_scatter.rs`
-//! と同じ方針）。
+//! 出力の各要素は「`input` 内部ならコピー・パディング領域なら `value`」の 2 分岐だけの
+//! 純粋なコピー演算（算術なし）のため、3 バックエンド間で **bit 完全一致**
+//! （`.claude/rules/coding-rust.md` 数値契約節）。境界チェック付きの `Tensor::get`
+//! （REQ-8）のみを用い、`unsafe`／`unwrap`／`expect` は使わない。strided view も読める。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 

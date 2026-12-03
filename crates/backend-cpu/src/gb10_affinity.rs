@@ -1,117 +1,28 @@
-//! GB10（DGX Spark GB10。Cortex-X925 ×10 + Cortex-A725 ×10）の小形状
-//! GEMM 向け大コア OS affinity 自機判定モジュール（イシュー #1576・
-//! 親 #1571・依存 #1574）。
+//! GB10（DGX Spark。Cortex-X925 ×10 + Cortex-A725 ×10）の小形状 GEMM 向け大コア OS affinity 自機判定
+//! （イシュー #1576）。
 //!
-//! ## 背景・[`crate::thread_limit`] との違い
+//! 実機実測（`docs/perf/logs/lowlayer-diagnosis-2026-09-12/dgx/rayon-sweep.jsonl`）では、小形状 GEMM
+//! （train reuse・size=64）は無 pin T20 が 1.029 s、スレッド数だけ絞る無 pin T10 が 2.359 s（悪化）、
+//! 大コア pin T10 が 0.857 s（最速）。[`crate::thread_limit`] はスレッド**数**を絞るだけで効果がないため、
+//! 本モジュールは OS レベルの affinity を設定する別系統の機構である（[`crate::thread_limit`] とは独立。
+//! 既定 OFF・`GB10_AFFINITY_ENABLED` 単一 const で無効化。設計は `docs/backend-cpu-gb10-affinity-design.md`）。
 //!
-//! `docs/perf/logs/lowlayer-diagnosis-2026-09-12/dgx/rayon-sweep.jsonl`／
-//! `rayon-sweep-pinned.jsonl`（実機実測）により、GB10 の小形状 GEMM
-//! （train reuse・size=64）は次の非自明な特性を持つことが確定している。
-//!
-//! | 条件 | train reuse（size=64・3 起動中央値） |
-//! |---|---|
-//! | 無 pin T20（全コア） | 1.029 s |
-//! | 無 pin T10（スレッド数のみ大コア数に一致） | 2.359 s（**T20 より遅い**） |
-//! | 大コア pin T10（`taskset -c 5-9,15-19`） | 0.857 s（**T20 より速い**） |
-//!
-//! [`crate::thread_limit`]（#1363・`BIG_CORE_LIMIT_ENABLED`）はスレッド
-//! **数**を大コア数へ制限するだけで OS レベルの affinity は設定せず、
-//! GB10 実機実測（#1364）で REJECT 確定済み（`cpu_capacity` sysfs 誤検出
-//! に加え、上表が示す通りスレッド数を絞るだけではむしろ悪化する）。
-//! 効果があるのは実際に OS レベルで大コアへ thread affinity を設定する
-//! ことであり、本モジュールはそのための**別系統**の機構を実装する
-//! （[`crate::thread_limit`] の判定・ゲート・キャッシュとは完全に独立
-//! しており、両モジュールが同時に活性化することはない。本モジュールは
-//! 常に既定 OFF・`GB10_AFFINITY_ENABLED` 単一 const ゲートで無効化
-//! できる。詳細設計は `docs/backend-cpu-gb10-affinity-design.md`）。
-//!
-//! ## 大コア判定（検出）
-//!
-//! `cpu_capacity`（#1364 で誤検出確定）は使わず、GB10 実機実測
-//! （`docs/perf/logs/cpu-gemm-rayon-sweep-1305/env_info_raw-dgx.txt`）で
-//! 相互に完全一致することを確認済みの 2 つの独立 sysfs 指標を
-//! **クロスバリデーション**する:
-//!
-//! 1. `cpufreq/cpuinfo_max_freq`（`/sys/devices/system/cpu/cpu<N>/cpufreq/
-//!    cpuinfo_max_freq`）: 2 群に分かれる（3900MHz 群＝X925 / 2808MHz
-//!    群＝A725）
-//! 2. `regs/identification/midr_el1`（ARM MIDR_EL1 の partnum ビット
-//!    `[15:4]`）: `cpu0`＝`0xd87`（A725）・`cpu5`＝`0xd85`（X925）
-//!
-//! 両指標がそれぞれ厳密に 2 群へ分かれ、かつ両者の CPU-id 分割が
-//! （群の順序に依らず）完全一致する場合のみ、周波数の高い方の群を
-//! 大コア群として確定する（partnum の大小や ARM コアコード表の
-//! ハードコードは行わない＝将来の SoC 世代でも破綻しない）。
-//! いずれかのファイルが 1 つでも欠損・parse 不能、2 群にきれいに
-//! 分かれない、または両指標の分割が食い違う場合は `None`（判定不能・
-//! no-op）とする（[`crate::thread_limit`] と同じ fail-safe 方針）。
-//!
-//! `midr_el1` は x86_64 には存在しないため、この判定は構造的に ARM 系の
-//! 非対称構成にのみ発火する（Intel P/E コア機・CI の x86_64 ランナーは
-//! 自然に `None` へフォールバックする）。
-//!
-//! ### cgroup／cpuset 制約への fail-closed 対応
-//!
-//! `/proc/thread-self/status` の `Cpus_allowed_list:` 行を読み、検出した大コア
-//! CPU-id 集合が allowed 集合の**部分集合**であることを確認する
-//! （`sched_setaffinity` が禁止 CPU に対し `EINVAL` を返すのを待たず、
-//! 事前に安全側へ倒す）。allowed 一覧自体が読めない・parse できない
-//! 場合も安全側（判定不能）へ倒す。
-//!
-//! ## `RAYON_NUM_THREADS` との関係
-//!
-//! [`crate::thread_limit`] と同じ設計判断として、`RAYON_NUM_THREADS` が
-//! 有効な正整数として明示設定されている場合は本機構自体を適用しない
-//! （ユーザーの明示指定を上書きしない）。
-//!
-//! ## Affinity 設定（unsafe FFI）
-//!
-//! Linux では `sched_setaffinity(2)` システムコールが必要で Rust std に
-//! 対応 API が無い。許容依存 9 区分（`.claude/rules/deps-policy.md`）に
-//! `libc`／`core_affinity` は含まれないため、新規クレートを追加せず
-//! [`crate::gemm_blis::cache_params`] の macOS `sysctlbyname` FFI・
-//! [`crate::thread_limit`] doc 記載の `sysctlbyname` FFI と同型の、
-//! glibc に常にリンクされる C ABI 関数への直接 `extern "C"` 宣言で
-//! 実装する（[`affinity_ffi`] モジュール参照）。`unsafe` はこの syscall
-//! 呼び出し 1 箇所のみで、戻り値のエラーは panic させず `bool` として
-//! 返す（`.claude/rules/coding-rust.md`「本番経路で `unwrap`/`expect`
-//! を使わない」）。GEMM の数値正しさは専用プールの有無に依存しない
-//! （モジュール doc「正しさ（bit 完全一致）契約」節）ため syscall 失敗
-//! 自体は安全だが、1 スレッドでも pin に失敗した場合は
-//! `build_affinity_pool` が専用プール全体を破棄し既存の全コア経路
-//! （グローバル rayon プール）へフォールバックする（Cursor Bugbot
-//! Medium 指摘。affinity なしの縮小プールを残さない）。
-//!
-//! ## 専用スレッドプール（グローバルプールを汚染しない）
-//!
-//! `rayon::ThreadPoolBuilder::build_global()` はプロセス全体の既定
-//! プールを差し替え、`backend-cpu` 以外の rayon 利用（[`crate::mse`]
-//! 等）にも影響するため、GEMM 専用の `OnceLock<Option<ThreadPool>>`
-//! （`affinity_pool`）を新設し影響範囲を GEMM の並列公開入口 2 関数
-//! （[`crate::gemm_blis::gemm_blis_parallel_with_transpose`]・
-//! [`crate::gemm_blis::gemm_blis_bias_act_parallel`]）に限定する。
-//! 専用プール（大コア数スレッド）とグローバルプール（全コア数
-//! スレッド）が同時に活性化しうる（例: train の backward 中に非 GEMM
-//! rayon 処理が並走する場合）ためオーバーサブスクリプションの余地は
-//! 残るが、GEMM 専用プールは `.install()` される短命スコープに限られる。
-//!
-//! ## 適用範囲（小形状限定）
-//!
-//! 大形状（N=1024/2048/4096 の正方 GEMM）を専用プール（大コア数のみ）
-//! へ回すと、既に本番採用済みの 2D 動的分配（[`crate::gemm_blis::
-//! TWO_D_DYNAMIC_PRODUCTION_ENABLED`]。全コア前提・#1313 で ADOPT）から
-//! 性能を奪う。よって全 GEMM 呼び出しを無条件に専用プールへ通さず、
-//! `m * n * k`（総仕事量）が [`GB10_AFFINITY_MAX_WORK`] 以下の形状に
-//! 限定する（[`should_route_to_affinity_pool`]）。
-//!
-//! ## 正しさ（bit 完全一致）契約
-//!
-//! `gemm_blis` の並列分割はスレッド数に依らず出力が bit 完全一致で
-//! あることが既存の全 A/B（#1364・#1312・#1367・#1318・#1481 等）で
-//! 確認済みの不変条件。本モジュールはスレッドの**実行位置**のみを
-//! 変え、GEMM の数学的分割は `rayon::current_num_threads()`
-//! （専用プール内では専用プールのスレッド数を返す）を経由して既存
-//! ロジックがそのまま処理するため、新規の数値一致リスクは生じない。
+//! - 大コア判定: `cpufreq/cpuinfo_max_freq` と `regs/identification/midr_el1`（partnum `[15:4]`）の
+//!   2 指標をクロスバリデーションする。どちらも厳密に 2 群へ分かれ CPU-id の分割が一致する場合のみ、
+//!   周波数の高い群を大コア群とする（コアコード表は持たない）。欠損・parse 不能・不一致は `None`（no-op）。
+//! - cgroup／cpuset: `/proc/thread-self/status` の `Cpus_allowed_list:` を読み、大コア集合がその部分集合で
+//!   なければ `sched_setaffinity` の `EINVAL` を待たず判定不能へ倒す（読めない・parse できない場合も同じ）。
+//! - `RAYON_NUM_THREADS` が有効な正整数で明示設定されていれば本機構を適用しない（[`crate::thread_limit`] と同じ）。
+//! - FFI: `sched_setaffinity(2)` の Rust std API は無く、許容依存（`.claude/rules/deps-policy.md`）に `libc` も
+//!   無いため、[`crate::gemm_blis::cache_params`] の `sysctlbyname` FFI と同型に glibc の C ABI 関数を直接
+//!   `extern "C"` 宣言する（[`affinity_ffi`]）。`unsafe` は syscall 呼び出し 1 箇所のみで、失敗は `bool` で返す。
+//!   1 スレッドでも pin に失敗すると `build_affinity_pool` が専用プールを破棄し、全コア経路へ戻す。
+//! - 専用プール: `build_global()` は他の rayon 利用にも影響するため、GEMM 専用の `OnceLock<Option<ThreadPool>>`
+//!   （`affinity_pool`）で影響を GEMM の並列公開入口 2 関数（[`crate::gemm_blis::gemm_blis_parallel_with_transpose`]・
+//!   [`crate::gemm_blis::gemm_blis_bias_act_parallel`]）に限定する。
+//! - 適用範囲: 大形状は全コア前提の 2D 動的分配（[`crate::gemm_blis::TWO_D_DYNAMIC_PRODUCTION_ENABLED`]）から
+//!   性能を奪うため、`m * n * k` が [`GB10_AFFINITY_MAX_WORK`] 以下のときだけ専用プールへ通す（[`should_route_to_affinity_pool`]）。
+//! - bit 完全一致: 並列分割は `rayon::current_num_threads()` 経由で既存ロジックが処理し、変わるのは実行位置だけ。
 
 use std::sync::OnceLock;
 
@@ -212,14 +123,10 @@ fn build_affinity_pool() -> Option<rayon::ThreadPool> {
         ids.get(ctx.index())
             .is_some_and(|&cpu_id| pin_current_thread_to_cpu(cpu_id))
     });
-    // Cursor Bugbot Medium 指摘: 1 スレッドでも pin に失敗すると、OS
-    // affinity なしの縮小プール（大コア数のみに間引かれただけの構成）
-    // が残ってしまい、この PR 自身の GB10 実測（無 pin T10 が無 pin
-    // T20 より遅い。モジュール doc 冒頭の表）が示すとおり既存の全コア
-    // 経路より遅くなりうる。専用プールを使わず既存の全コア経路
-    // （グローバル rayon プール）へフォールバックさせるため `None` を
-    // 返す（呼び出し元 `affinity_pool` はこれをキャッシュし、以降
-    // 常に `f()` 直呼びへフォールバックする）。
+    // 1 スレッドでも pin に失敗すると、affinity なしの縮小プールが残り、無 pin T10 が T20 より
+    // 遅い実測（モジュール doc 冒頭）のとおり既存の全コア経路より遅くなりうる。
+    // そのため `None` を返してグローバル rayon プールへフォールバックさせる
+    // （呼び出し元 `affinity_pool` はこれをキャッシュし、以降は `f()` 直呼びになる）。
     if pin_ok.len() != ids.len() || pin_ok.iter().any(|&ok| !ok) {
         return None;
     }
@@ -248,13 +155,10 @@ pub struct Gb10AffinityReport {
     /// プラットフォーム判定で検出した大コア CPU-id 集合
     /// （判定不能なら `None`）。
     pub detected_big_core_ids: Option<Vec<usize>>,
-    /// 専用 affinity プールが実際に利用可能か（`affinity_pool` の
-    /// `OnceLock` キャッシュを直接読んだ値。`enabled &&
-    /// !env_override && detected_big_core_ids.is_some()` とは**同値
-    /// ではない**: 検出が成功していてもスレッド生成失敗・pin 失敗
-    /// （Cursor Bugbot Medium 指摘。`build_affinity_pool` 参照）で
-    /// キャッシュが `None` になりうるため、実際にキャッシュ済み
-    /// プールが利用可能かを問う）。
+    /// 専用 affinity プールが実際に利用可能か（`affinity_pool` の `OnceLock` キャッシュを直接読んだ値）。
+    /// `enabled && !env_override && detected_big_core_ids.is_some()` とは**同値ではない**:
+    /// 検出が成功していても、スレッド生成失敗・pin 失敗（`build_affinity_pool` 参照）で
+    /// キャッシュが `None` になりうる。
     pub pool_active: bool,
 }
 
@@ -265,15 +169,9 @@ pub fn gb10_affinity_report() -> Gb10AffinityReport {
     let enabled = GB10_AFFINITY_ENABLED;
     let env_override = env_override_active();
     let detected_big_core_ids = detect_big_core_ids();
-    // `pool_active` は本番 GEMM 経路が実際に参照する
-    // `affinity_pool` の `OnceLock` キャッシュそのものを読む
-    // （codex P2 是正）。検出（`detect_big_core_ids`）が成功しても
-    // `build_affinity_pool` はスレッド生成失敗・pin 失敗（Cursor
-    // Bugbot Medium 指摘）を `None` としてキャッシュするため、
-    // `enabled && !env_override && detected_big_core_ids.is_some()`
-    // のように判定条件を独自に再計算すると「検出は成功したが
-    // プールは実際にはフォールバックしている」ケースで診断が実態と
-    // 乖離する。
+    // `pool_active` は本番 GEMM 経路が参照する `affinity_pool` の `OnceLock` キャッシュそのものを読む。
+    // 検出が成功してもスレッド生成失敗・pin 失敗は `None` としてキャッシュされるため、
+    // 判定条件を再計算すると「検出は成功したがプールはフォールバック中」の実態と乖離する。
     let pool_active = affinity_pool().is_some();
     Gb10AffinityReport {
         enabled,
@@ -436,15 +334,11 @@ fn parse_cpus_allowed_list(text: &str) -> Option<Vec<usize>> {
     if ids.is_empty() { None } else { Some(ids) }
 }
 
-/// 検出した大コア CPU-id 集合が `/proc/thread-self/status`（プールを
-/// 初期化する呼び出しスレッド自身の affinity。`/proc/self/status` は
-/// メインスレッドの affinity を示すため、GEMM を呼ぶスレッドが別の
-/// CPU 集合へ制限されている構成では検査がすり抜ける／逆に不要な
-/// フォールバックが起きる。codex-review P2・PR #1660）の
-/// `Cpus_allowed_list:` の部分集合であることを確認する。`status_path`
-/// はテスト用 fixture 差し替えのため引数化する。読み取り・parse に
-/// 失敗した場合は制約を検証できないため `false`（安全側。
-/// [`big_core_ids_within_allowed`] ドキュメント参照）。
+/// 検出した大コア CPU-id 集合が `/proc/thread-self/status`（プールを初期化する呼び出し
+/// スレッド自身の affinity。`/proc/self/status` はメインスレッドの affinity を示すため、
+/// GEMM を呼ぶスレッドが別の CPU 集合へ制限されている構成で検査がすり抜ける）の
+/// `Cpus_allowed_list:` の部分集合であることを確認する。`status_path` はテスト用 fixture
+/// 差し替えのため引数化する。読み取り・parse に失敗した場合は制約を検証できないため `false`（安全側）。
 #[cfg(any(target_os = "linux", test))]
 fn big_core_ids_within_allowed(big_core_ids: &[usize], status_path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(status_path) else {
@@ -512,13 +406,9 @@ mod affinity_ffi {
     /// レイアウト）。
     pub(super) type CpuSet = [u64; 16];
 
-    /// `cpu_set_t` が表現可能な最大 CPU 番号（`CPU_SETSIZE`）。
-    /// `CpuSet::len_bits()` のようなトレイトメソッド経由の定義は
-    /// const コンテキストで呼び出し不能（`E0015`）なため、
-    /// `size_of::<CpuSet>() * 8` という const 評価可能な式で直接
-    /// 定義する（`GB10_AFFINITY_ENABLED` の実行時ゲートに関わらず
-    /// const 評価自体は常に走るため、ゲート OFF でも Linux ターゲット
-    /// でのコンパイル成立が必須。codex P1 是正）。
+    /// `cpu_set_t` が表現可能な最大 CPU 番号（`CPU_SETSIZE`）。トレイトメソッド経由の定義は
+    /// const コンテキストで呼べない（`E0015`）ため、`size_of::<CpuSet>() * 8` で直接定義する
+    /// （const 評価はゲート OFF でも常に走るため、Linux ターゲットでのコンパイル成立が必須）。
     pub(super) const CPU_SETSIZE: usize = std::mem::size_of::<CpuSet>() * 8;
 
     // SAFETY: この `extern "C"` 宣言は Linux glibc が公開する標準 API
@@ -542,17 +432,12 @@ mod affinity_ffi {
         fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> c_int;
     }
 
-    /// 呼び出しスレッド自身（`pid=0`）の CPU affinity を `cpu_id` 1 個
-    /// のみへ設定する。`cpu_id` が [`CPU_SETSIZE`] 以上、または syscall
-    /// 自体が失敗（戻り値 != 0。例: 対象 CPU が現在の cpuset で許可
-    /// されていない）した場合は `false` を返すのみで panic しない
-    /// （`.claude/rules/coding-rust.md`「本番経路で `unwrap()` /
-    /// `expect()` を使わない」）。呼び出し元 [`super::
-    /// build_affinity_pool`] は戻り値を無視せず、`broadcast` で集約
-    /// した全 worker 分の結果に 1 つでも `false` があれば専用プール
-    /// 自体を破棄して既存の全コア経路へフォールバックする
-    /// （Cursor Bugbot Medium 指摘。affinity 未設定のまま縮小プールを
-    /// 使い続けることはしない）。
+    /// 呼び出しスレッド自身（`pid=0`）の CPU affinity を `cpu_id` 1 個のみへ設定する。
+    /// `cpu_id` が [`CPU_SETSIZE`] 以上、または syscall 自体が失敗（戻り値 != 0。例: 対象 CPU が
+    /// 現在の cpuset で許可されていない）した場合は `false` を返すのみで panic しない
+    /// （`.claude/rules/coding-rust.md`「本番経路で `unwrap()` / `expect()` を使わない」）。
+    /// 呼び出し元 [`super::build_affinity_pool`] は `broadcast` で集約した全 worker 分の結果に
+    /// 1 つでも `false` があれば専用プールを破棄し、既存の全コア経路へフォールバックする。
     pub(super) fn pin_current_thread_to_cpu(cpu_id: usize) -> bool {
         if cpu_id >= CPU_SETSIZE {
             return false;

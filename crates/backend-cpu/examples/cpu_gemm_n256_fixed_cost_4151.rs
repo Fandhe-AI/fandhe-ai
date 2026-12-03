@@ -1,26 +1,22 @@
-//! イシュー #4151 計測バイナリ（base 腕）: M4（`<metal-node>`）の CPU GEMM N=256（m=n=k=256・`nn`）の
+//! イシュー #4151 計測バイナリ（base 腕）: M4 の CPU GEMM N=256（m=n=k=256・`nn`）の
 //! 1 回あたり wall 時間を、系列ごとに記録する。
 //!
-//! 役割: スコアボード 0.14.0 の M-CPU-G256 の分類（現「ハードの上限」）が成り立つかを、GEMM 駆動部の
-//! 固定費（worker の起床・fork-join・pack・C staging・確保・SME の `smstart`／`smstop`）の
-//! 実測で確かめる診断の土台。区間の内訳は本番コードに入れず、計測用の複製ツリーにだけ当てる
-//! `docs/perf/logs/diag-0140-m-cpu-g256-4151/diag_timing.patch` が本ファイルのフック行を差し替えて
-//! 追加出力を足す。SME ON の腕は同ディレクトリの `on-arm.patch`（const を 1 行 true にする）で作る。
-//! 事前登録規則は同ディレクトリの `RULE.txt`（PR-1 時点は雛形 `RULE.template.txt`）。
+//! 役割: GEMM 駆動部の固定費（worker の起床・fork-join・pack・C staging・確保・SME の
+//! `smstart`／`smstop`）の実測で、M-CPU-G256 の分類が成り立つかを確かめる診断の土台。
+//! 区間の内訳は本番コードに入れず、計測用の複製ツリーにだけ当てる
+//! `docs/perf/logs/diag-0140-m-cpu-g256-4151/diag_timing.patch` が本ファイルのフック行を差し替える。
+//! SME ON の腕は同ディレクトリの `on-arm.patch`、事前登録規則は `RULE.txt`。
 //!
 //! 使い方: `cpu_gemm_n256_fixed_cost_4151 <arm-label>`（`off-base`／`on-base`／`off-timed`／`on-timed`。
-//! ラベルは記録するだけで挙動は変えない）。スレッド数は機体の既定プール（`RAYON_NUM_THREADS` 禁止）。
-//! 呼び出し元: `run_round.sh`。出力の集計先: `aggregate_4151.py`（`ROW4151`／`ENV4151` を厳格にパース）。
+//! ラベルは記録するだけ）。スレッド数は機体の既定プール（`RAYON_NUM_THREADS` 禁止）。
+//! 呼び出し元は `run_round.sh`、集計は `aggregate_4151.py`（`ROW4151`／`ENV4151` を厳格にパース）。
 //!
-//! 出力は 1 行 1 レコード、`key=value` を空白区切りで並べる。
-//! `ROW4151 arm= series= m= n= k= rayon_threads= calls= median_ns= mean_ns= bits_hash=0x..` に、
-//! timed 腕では区間の内訳（`diag_fixed_cost_timer`）が後ろに続く。
-//! `bits_hash` は全要素 `to_bits()` を FNV-1a 64 で畳んだ値。GEMM 系列（hot・gap・serial_t1）は、
-//! 計測ループの最後の 1 回の前に C をゼロへ戻し（計時の外）、その呼び出し（計時フック有効のまま）の
-//! 出力を計測窓の後で畳む。cold_first_call と forkjoin 系（GEMM 出力なし）は起動直後の 1 回の出力の値。
-//! 腕・系列間の一致で、計時フックと SME の有無が数値を変えないことを確かめる。
-//!
-//! 公開入口 `gemm_blis_parallel`／`gemm_blis` と公開の診断 API だけを呼ぶ。`unsafe`・`asm!`・依存の追加はない。
+//! 出力は 1 行 1 レコードの `key=value`（空白区切り）。
+//! `ROW4151 arm= series= m= n= k= rayon_threads= calls= median_ns= mean_ns= bits_hash=0x..`、
+//! timed 腕では区間の内訳（`diag_fixed_cost_timer`）が続く。
+//! `bits_hash` は全要素 `to_bits()` を FNV-1a 64 で畳んだ値。GEMM 系列は計測ループ最後の 1 回の出力、
+//! cold_first_call と forkjoin 系は起動直後の 1 回の出力を畳む。腕・系列間の一致で、
+//! 計時フックと SME の有無が数値を変えないことを確かめる。公開入口と公開の診断 API だけを呼ぶ。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_backend_cpu::{

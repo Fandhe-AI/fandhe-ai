@@ -1,33 +1,22 @@
 //! イシュー #1575 Phase 0（M4 Max・定数確定スイープ）計測バイナリ。
 //!
-//! `docs/perf/cpu-gemm-small-shape-thread-cap.md`・イシュー #1575 コメント
-//! （事前登録規則）に定めた形状・腕を、単一プロセス起動ごとに 1 腕ずつ
-//! 計測する（`RAYON_NUM_THREADS`〈プロセス全体〉腕はプロセス起動時に固定
-//! されるため、複数腕を 1 プロセス内で切り替えられない。オーケストレー
-//! ション側〈`docs/perf/logs/cpu-gemm-small-shape-thread-cap-1575/
-//! orchestrate_m4max.sh`〉が本バイナリをプロセスごとに再起動して腕を
-//! 切り替える設計とする。`examples/gemm_bench.rs` と同じ理由で
-//! `examples/` に置く: `dev-dependencies`〈`bench-harness`〉を使いつつ
-//! 通常の `cargo test`／CI では実行されず self-hosted runner を占有しない）。
+//! `docs/perf/cpu-gemm-small-shape-thread-cap.md` の事前登録規則に定めた形状・腕を、
+//! 単一プロセス起動ごとに 1 腕ずつ計測する。`RAYON_NUM_THREADS`（プロセス全体）腕は
+//! 起動時に固定されるため、オーケストレーション側
+//! （`docs/perf/logs/cpu-gemm-small-shape-thread-cap-1575/orchestrate_m4max.sh`）が
+//! 本バイナリをプロセスごとに再起動して腕を切り替える。
+//! `examples/` に置く理由は `examples/gemm_bench.rs` と同じ。
 //!
-//! ## 使い方
-//!
-//! `cargo run --release -p fandhe-ai-backend-cpu --example small_shape_cap_sweep -- <arm>`
-//!
-//! `<arm>`:
-//! - `global` — 現行プール（`RAYON_NUM_THREADS` 環境変数に従う。既定 16）
-//!   でそのまま `gemm_blis_parallel` を呼ぶ（off 腕・参照腕を兼ねる。
-//!   オーケストレーション側が `RAYON_NUM_THREADS=4` 等を設定して起動すれば
-//!   「プロセス全体 RAYON_NUM_THREADS=N」腕になる）
+//! 使い方: `cargo run --release -p fandhe-ai-backend-cpu --example small_shape_cap_sweep -- <arm>`
+//! - `global` — 現行プール（`RAYON_NUM_THREADS` に従う。既定 16）でそのまま
+//!   `gemm_blis_parallel` を呼ぶ（off 腕・参照腕を兼ねる）
 //! - `dedicated:<N>` — 専用の `rayon::ThreadPool`（`N` スレッド）を構築し
-//!   `pool.install(|| gemm_blis_parallel(...))` で実行する（本機構
-//!   `run_capped` が有効時に選ぶ経路そのものと同一挙動の計測用複製）
+//!   `pool.install(|| gemm_blis_parallel(...))` で実行する（`run_capped` が有効時に選ぶ経路の計測用複製）
 //!
-//! 全対象形状（学習 5 形状＋交差確認用正方 128/256/512）を 1 回の起動で
-//! 順に計測し、`arm=<arm> shape=<label> m=.. n=.. k=.. median_secs=..
-//! checksum=<f32 全要素和の bit 表現 16 進>` を 1 行ずつ標準出力へ書く
-//! （`checksum` は全腕・全 run で bit 完全一致するはず。本機構は並列度
-//! のみを変え GEMM 本体を変えないため。`aggregate.py` が一致検証に使う）。
+//! 全対象形状（学習 5 形状＋交差確認用正方 128/256/512）を 1 回の起動で順に計測し、
+//! `arm=<arm> shape=<label> m=.. n=.. k=.. median_secs=.. checksum=<f32 全要素和の bit 表現 16 進>`
+//! を 1 行ずつ標準出力へ書く。`checksum` は全腕・全 run で bit 完全一致する
+//! （並列度のみを変え GEMM 本体を変えないため。`aggregate.py` が検証に使う）。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};
@@ -64,12 +53,9 @@ fn run_shape(arm_label: &str, label: &str, m: usize, n: usize, k: usize, dedicat
 
     let config = MeasurementConfig::default();
 
-    // `bench_run` のクロージャは GEMM 本体（`gemm_blis_parallel`）のみを計時
-    // 対象とする。checksum（f64 逐次和）の計算をクロージャ内に含めると、
-    // 全 run の計時に checksum 計算コストが混入し、幾何平均によるスレッド数
-    // 選択（Phase 0 事前登録規則）の根拠が歪む（codex-review 指摘。イシュー
-    // #1575）。checksum は bit 完全一致検証専用の診断値であり性能計測対象で
-    // はないため、`bench_run` 完了後に最終状態の `c` から 1 回だけ計算する。
+    // `bench_run` のクロージャは GEMM 本体（`gemm_blis_parallel`）のみを計時する。
+    // checksum（f64 逐次和）をクロージャ内で計算すると計時に混入し、スレッド数選択
+    // （Phase 0 事前登録規則）の根拠が歪むため、`bench_run` 完了後に最終状態の `c` から 1 回だけ計算する。
     let measurement = match dedicated {
         Some(threads) => {
             let pool = rayon::ThreadPoolBuilder::new()

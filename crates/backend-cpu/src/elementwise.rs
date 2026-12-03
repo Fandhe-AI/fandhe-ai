@@ -1,63 +1,22 @@
-//! elementwise カーネル（二項演算 `add`・`mul`、活性化 `relu`・`exp`・`tanh`。
-//! TASK-1.6b・#22）。
-//!
-//! 演算セットは PoC-v2-2／PoC-v2-5 実測済みセット（`docs/public-api-design.md`
-//! §3.2・§4.2 `BackendOps`）に合わせる。`BackendOps` トレイト・`DeviceBuffer`
-//! への接続は TASK-1.9（#43）のスコープであり、本モジュールはそこから後で
-//! 呼び出せる関数ベースのカーネル API のみを提供する（トレイト定義はしない）。
-//! `autodiff` の演算入口（#16〜#18）からも同様に呼ばれる想定。
+//! elementwise カーネル（二項演算 `add`・`mul`、活性化 `relu`・`exp`・`tanh`。TASK-1.6b・#22）。
 //!
 //! # 2 層構成
 //!
-//! 1. **スライスカーネル層**（`*_slice` 関数）: `tensor-core` に依存しない
-//!    低レベル層。両オペランドが contiguous であることを呼び出し元が
-//!    保証した上で呼ぶ契約とする（PoC-v2-5 `cpu_ref.rs` の参照実装
-//!    〈`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/code/rust/src/cpu_ref.rs`〉
-//!    を productize したもの）。
-//! 2. **Tensor 入口層**（`add`/`mul`/`relu`/`exp`/`tanh`）: `Tensor<f32>` を
-//!    受け取り `elementwise_out_shape`（NumPy 互換ブロードキャスト。
-//!    `tensor-core::broadcast_shape` 委譲）で出力 shape を確定し、
-//!    contiguous な場合はスライスカーネルへ直行（fast path）、
-//!    非 contiguous（ブロードキャスト view・transpose 後 view 等）な場合は
-//!    strided 反復で読む（general path）。
+//! 1. **スライスカーネル層**（`*_slice`）: `tensor-core` に依存しない低レベル層。両オペランドが
+//!    contiguous であることを呼び出し元が保証する（PoC-v2-5 の `cpu_ref.rs` を productize）。
+//! 2. **Tensor 入口層**（`add`/`mul`/`relu`/`exp`/`tanh`）: `elementwise_out_shape`（NumPy 互換
+//!    ブロードキャスト）で出力 shape を確定し、contiguous ならスライスカーネルへ直行、
+//!    非 contiguous（ブロードキャスト view・transpose 後 view 等）なら strided 反復で読む。
 //!
-//! # 並列化（rayon）
+//! # 並列化（rayon）・数値契約（REQ-2・`.claude/rules/coding-rust.md`）
 //!
-//! 二項演算・活性化はいずれも要素ごとに独立な map 演算であり、演算順序が
-//! 結果に影響しない（浮動小数点の結合則非成立は要素間で加算・乗算を跨がない
-//! elementwise 演算には現れないため無関係）。このため rayon による並列化は
-//! 数値へ影響しない。小サイズ入力での rayon オーバーヘッド（タスク分割・
-//! 同期コスト）を避けるため、要素数が [`PARALLEL_THRESHOLD`] 未満の場合は
-//! 逐次実行にフォールバックする。閾値はベンチ根拠が出るまでの保守的な
-//! 固定値であり、チューニングは #24（TASK-1.6d）のスコープとする。
-//!
-//! # 数値契約（REQ-2・`.claude/rules/coding-rust.md`）
-//!
-//! - `add`/`mul`/`relu` は加減乗算・比較のみで libm を経由しない（PoC-v2-5 で
-//!   backend 間 bit 一致を実測済みの区分）。
-//! - `exp`/`tanh` は `f32::exp`/`f32::tanh`（libm）を使用する。GPU との数値
-//!   突合は統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の
-//!   対象だが、これは TASK-2.2 のスコープであり本モジュールの単体テストは
-//!   CPU 単体の厳密一致（`f32::exp`/`f32::tanh` の直接計算値との一致）まで
-//!   とする。
-//! - FMA 契約（`f32::mul_add`）は積和演算（GEMM。#21）の契約であり、
-//!   elementwise 演算には積和（1 回の乗算結果を別の加算に畳み込む処理）が
-//!   現れないため適用外とする。
-//! - `relu` は `f32::max`（`x.max(0.0)`）を用いるため、Rust の `f32::max`
-//!   仕様どおり NaN 入力を無視し `relu(NaN) == 0.0` を返す（NumPy の
-//!   `maximum(x, 0)`・PyTorch の `relu` は NaN を伝播するため異なる）。本
-//!   モジュールは CPU 参照実装候補であり、GPU バックエンド（CUDA・Metal）が
-//!   NaN 伝播する実装を採る場合は数値一致判定（TASK-2.2）で不一致となりうる
-//!   ため、GPU 側実装時に本挙動との整合を確認すること。
-//!
-//! # 境界検査（REQ-8）
-//!
-//! 添字アクセスは Rust の境界検査付きインデックス（スライスの `[]`・
-//! `Tensor::get`）のみを用い、`get_unchecked` 等の unchecked アクセスや
-//! `unsafe` は使わない（本モジュールに `unsafe` は不要）。strided 反復の
-//! offset 計算は `Tensor::get` 内部で `offset + Σ idx[i] * strides[i]` を
-//! `isize` で行う契約（`tensor.rs`）に委ねる。現行 `tensor-core` は負
-//! stride を生成しないため、本モジュールは非負 stride のみを前提とする。
+//! - 要素ごとに独立な map 演算で演算順序が結果に影響しないため、並列化は数値へ影響しない。
+//!   要素数が [`PARALLEL_THRESHOLD`]（保守的な固定値）未満なら逐次へフォールバックする。
+//! - `add`/`mul`/`relu` は libm 非経由。`exp`/`tanh` は `f32::exp`/`f32::tanh`。FMA 契約は適用外。
+//! - `relu` は `x.max(0.0)` のため `relu(NaN) == 0.0`（NumPy・PyTorch は NaN を伝播）。
+//!   GPU が NaN 伝播する場合は数値一致判定（TASK-2.2）で不一致になりうる。
+//! - 境界検査（REQ-8）: 添字アクセスは境界検査付き（`[]`・`Tensor::get`）のみで `unsafe` は使わない。
+//!   現行 `tensor-core` は負 stride を生成しないため、非負 stride のみを前提とする。
 
 use fandhe_ai_tensor_core::{Element, ShapeError, Tensor, elementwise_out_shape};
 use rayon::prelude::*;
@@ -222,19 +181,14 @@ pub fn masked_fill_slice(x: &[f32], mask: &[f32], value: f32, out: &mut [f32]) {
 
 // --- ベンチ専用: 逐次／並列強制版（`#[cfg(test)]` 限定） ---
 //
-// `add_slice`／`mul_slice`／`exp_slice` は `PARALLEL_THRESHOLD` による
-// 自動判定を内蔵するため、同一要素数で逐次経路と並列経路を比較できない
-// （codex-review 指摘・イシュー #1027）。下記モジュールは判定を経由せず
-// 経路を固定するベンチ専用版と、その同一サイズ比較スイープ（`#[ignore]`）を
-// 提供する。
+// `add_slice`／`mul_slice`／`exp_slice` は `PARALLEL_THRESHOLD` による自動判定を内蔵するため、
+// 同一要素数で逐次経路と並列経路を比較できない。下記モジュールは判定を経由せず経路を固定する
+// ベンチ専用版と、その同一サイズ比較スイープ（`#[ignore]`）を提供する（イシュー #1027）。
 //
-// `#[cfg(test)]` の private モジュールに限定する理由（PR #1066 codex-review
-// P1 再指摘対応）: 当初の `#[doc(hidden)] pub` 方式は rustdoc 表示を隠す
-// だけで可視性・semver 上の公開性は変わらず、release ビルドで
-// `debug_assert_eq!` が消えた状態の関数（長さ不一致を `zip` が黙って短い方へ
-// 切り詰める、本番 `*_slice` の release でも有効な `assert_eq!` 契約と異なる
-// 面）を外部クレートが呼べてしまう。`#[cfg(test)]` 化により通常ビルド・
-// 公開面から完全に消え、本番 panic 経路も外部到達可能な異契約面も残らない。
+// `#[cfg(test)]` の private モジュールに限定する理由: `#[doc(hidden)] pub` は rustdoc 表示を
+// 隠すだけで公開性は変わらず、release ビルドで `debug_assert_eq!` が消えた関数（長さ不一致を
+// `zip` が黙って切り詰める）を外部クレートが呼べてしまう。`#[cfg(test)]` なら通常ビルド・
+// 公開面から消え、本番 panic 経路も外部到達可能な異契約面も残らない。
 
 #[cfg(test)]
 mod bench_internal {
@@ -324,11 +278,10 @@ mod bench_internal {
     /// 1.0 未満＝並列が有利）を報告する。サイズを固定するため、要素数増加の
     /// 影響を排除して並列化オーバーヘッドそのものを捉える。
     ///
-    /// `run` はクロージャ呼び出し自体を `black_box` するのみで、クロージャ
-    /// 内部の入出力までは保護しない（`bench_harness::protocol::run`
-    /// ドキュメンテーションコメント参照）。release/LTO で入力・出力バッファが
-    /// 定数畳み込み・dead code 除去の対象にならないよう、計測対象の入出力を
-    /// 明示的に `black_box` で保護する（codex-review 指摘・イシュー #1027）。
+    /// `run` はクロージャ呼び出し自体を `black_box` するのみで内部の入出力は保護しない
+    /// （`bench_harness::protocol::run` の doc 参照）。release/LTO で入出力バッファが
+    /// 定数畳み込み・dead code 除去の対象にならないよう、計測対象の入出力を明示的に
+    /// `black_box` で保護する。
     fn measure_size_serial_vs_parallel(label: &str, n: usize) {
         let a = random_vec(7000 + n as u64, n);
         let b = random_vec(8000 + n as u64, n);
@@ -400,8 +353,7 @@ mod bench_internal {
         );
     }
 
-    /// [`measure_size_serial_vs_parallel`] による同一サイズ直列 vs 並列
-    /// 比較のスイープ（codex-review 指摘・イシュー #1027）。
+    /// [`measure_size_serial_vs_parallel`] による同一サイズ直列 vs 並列比較のスイープ（イシュー #1027）。
     /// `PARALLEL_THRESHOLD` を挟む要素数 2^12〜2^18 で、要素数増加の影響を
     /// 排除した並列化オーバーヘッドそのものの交差点を実測する。
     #[test]
