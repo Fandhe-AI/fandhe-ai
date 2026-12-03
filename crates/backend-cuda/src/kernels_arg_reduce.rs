@@ -1,61 +1,22 @@
-//! `argmax`／`argmin`（`torch.argmax`／`torch.argmin` 相当。イシュー
-//! #1948・親イシュー #1947）の CUDA C カーネルソース（NVRTC 実行時
-//! コンパイル用の静的文字列）。
+//! `argmax`／`argmin`（`torch.argmax`／`torch.argmin` 相当）の CUDA C カーネルソース（NVRTC 用の静的文字列）。
+//! `kernels_reduce.rs` と同じく nvcc/CUDA ヘッダをビルド時に要求しないよう文字列のまま埋め込む
+//! （`.claude/rules/deps-policy.md`）。
 //!
-//! `kernels_reduce.rs`（`sum`／`max`／`min`）と同じ「ビルド時に
-//! nvcc/CUDA ヘッダを一切要求しない」方針でソースを文字列のまま埋め
-//! 込む（`.claude/rules/deps-policy.md`。「CUDA toolkit 非搭載環境でも
-//! `cargo build --workspace` が成立する」契約）。
-//!
-//! # 走査契約（`fandhe_ai_tensor_core::BackendOps::argmax`／`argmin` doc
-//! が正。`backend-cpu::reduction::axis_arg_reduce`／`arg_slice` と同一）
-//!
-//! 1. タイ（`==`。`+0.0` と `-0.0` も同値）は縮約軸上の**最初の**添字。
-//!    argmax は `v > best` の厳密比較でのみ更新し、argmin は `v < best`。
-//! 2. NaN は無視する。`best` が未確定なら最初の非 NaN 要素で確定する。
-//!    全要素 NaN の場合は添字 0。
-//! 3. 決定的な走査順序（軸縮約は `0..axis_len` 昇順・全軸縮約は
-//!    チャンク昇順＋チャンク内昇順）であり run-to-run bit 同一。
-//!
-//! # 添字選択は結合順序に依存しない（並列分割の正当化）
-//!
-//! 「値がより良い・同値なら小さい添字を残す・NaN は無視する」という
-//! 更新規則は浮動小数点演算（加算・乗算）を一切含まない純粋な順序選択
-//! （`>`／`<` の厳密比較のみ）であり、区間を分割してから結合しても
-//! 全体を逐次走査した場合と厳密に同じ添字を得る（本ファイル `tests`
-//! モジュールおよび `arg_reduce.rs` のホストモデルテストがこの結合律を
-//! 実データで検証する）。よって `sum`／正規化統計の `f64` アキュムレータ
-//! 契約（`.claude/rules/coding-rust.md`）とは異なる系統の演算であり、
-//! 本カーネルは丸め・結合順序に関する数値契約を一切必要としない。
-//!
-//! # 全軸縮約の 2 段構成（チャンク分割・`kernels_reduce.rs` の
-//! sum/max/min とは異なる粒度）
-//!
-//! `reduce_arg{max,min}_all_partial_f32` は 1 スレッドが**連続チャンク**
-//! `[t*chunk_len, min((t+1)*chunk_len, numel))` を昇順走査し、`pval[t]`・
-//! `pidx[t]`（グローバル添字。非 NaN 要素が 1 つも無ければ `-1`）を書く。
-//! `reduce_arg{max,min}_all_finalize_f32` は単一スレッド（`grid=1,
-//! block=1`）が `pidx[c] < 0` のチャンクを skip しつつ `0..num_chunks`
-//! 昇順・厳密比較のみで結合する。チャンクが連続・昇順かつ finalize が
-//! 昇順・厳密比較のため、タイは必ず最小添字を含むチャンクが勝つ
-//! （`arg_reduce.rs::arg_all_plan` がチャンク分割自体を決定する）。
-//! `atomicAdd`／`atomicMax` は使わない（`kernels_reduce.rs` と同じ
-//! 非決定性回避の理由）。
-//!
-//! # NaN 判定（bit パターン直接検査。イシュー #1893 と同じ理由）
-//!
-//! `isnan()`（NVRTC で `<math.h>` 暗黙 include が無いため未定義になり
-//! うる）ではなく、`kernels_cast.rs` 等で実績のある `__float_as_uint`
-//! による bit パターン検査 `(__float_as_uint(v) & 0x7fffffffu) >
-//! 0x7f800000u`（指数部全 1・仮数部非ゼロ）を使う。単位元（`±inf` 相当）
-//! も `INFINITY` マクロ（NVRTC 未定義。イシュー #1893）を使わず、
-//! 「未確定」状態を明示フラグ（`has_best`／`pidx[t] = -1`）で表現する
-//! ため単位元の bit パターン自体は不要。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! 全カーネルで手動境界チェック（`idx < total`／`t < num_chunks`／
-//! `blockIdx.x == 0 && threadIdx.x == 0`）を維持する。
+//! - 走査契約（`BackendOps::argmax`／`argmin` doc が正。`backend-cpu::reduction::axis_arg_reduce` と同一）:
+//!   タイ（`+0.0` と `-0.0` も同値）は縮約軸上の最初の添字（argmax は `v > best`、argmin は `v < best` の
+//!   厳密比較でのみ更新）。NaN は無視し、`best` 未確定なら最初の非 NaN で確定、全要素 NaN なら添字 0。
+//!   走査順は決定的（軸縮約は `0..axis_len` 昇順、全軸縮約はチャンク昇順＋チャンク内昇順）で run-to-run bit 同一。
+//! - 並列分割の正当化: 更新規則は浮動小数点演算を含まない純粋な順序選択（`>`／`<` の厳密比較のみ）なので、
+//!   区間を分割して結合しても逐次走査と同じ添字になる（本ファイル `tests` と `arg_reduce.rs` のホストモデル
+//!   テストが検証）。`sum` 等の `f64` アキュムレータ契約は不要。
+//! - 全軸縮約は 2 段: `reduce_arg{max,min}_all_partial_f32` は 1 スレッドが連続チャンクを昇順走査して
+//!   `pval[t]`・`pidx[t]`（グローバル添字。非 NaN が無ければ `-1`）を書き、`..._all_finalize_f32` は単一スレッド
+//!   （`grid=1, block=1`）が `pidx[c] < 0` を skip して昇順・厳密比較で結合する。タイは最小添字を含むチャンクが勝つ
+//!   （チャンク分割は `arg_reduce.rs::arg_all_plan`）。非決定性回避のため `atomicAdd`／`atomicMax` は使わない。
+//! - NaN 判定: NVRTC は `<math.h>` を暗黙 include せず `isnan()`・`INFINITY` が未定義になりうるため、
+//!   `(__float_as_uint(v) & 0x7fffffffu) > 0x7f800000u` の bit 検査を使い、未確定は明示フラグ
+//!   （`has_best`／`pidx[t] = -1`）で表して単位元を持たない。
+//! - REQ-8: 手動境界チェック（`idx < total`／`t < num_chunks`／`blockIdx.x == 0 && threadIdx.x == 0`）を維持する。
 
 /// `argmax` 単一軸縮約（`arg_reduce.rs::CudaArgReduce::run_argmax_axis_f32`
 /// が起動する。`outer`／`axis_len`／`inner` は呼び出し元

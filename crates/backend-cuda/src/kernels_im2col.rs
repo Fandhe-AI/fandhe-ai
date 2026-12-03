@@ -1,58 +1,21 @@
-//! Conv2d の im2col／col2im（イシュー #1766・親 #1643・設計
-//! `docs/conv-ops-design.md`）の CUDA C カーネルソース（NVRTC 実行時
-//! コンパイル用の静的文字列）。
+//! Conv2d の im2col／col2im（設計 `docs/conv-ops-design.md`）の CUDA C カーネルソース（NVRTC 用の静的文字列）。
 //!
-//! `im2col.rs`（呼び出し元）は本モジュールの定数を `nvrtc::compile_ptx`
-//! に渡し `CudaFunction` を得る。`kernels_constant_pad.rs`／
-//! `kernels_gather_scatter.rs` と同じ理由でソースを `nvcc` 事前
-//! コンパイルせず文字列のまま埋め込む（ビルド時に nvcc/CUDA ヘッダを
-//! 一切要求しない。「CUDA toolkit 非搭載環境でも
-//! `cargo build --workspace` が成立する」契約を維持する。
-//! `.claude/rules/deps-policy.md`）。
+//! `im2col.rs` が定数を `nvrtc::compile_ptx` へ渡す。`kernels_constant_pad.rs` と同じく nvcc/CUDA ヘッダを
+//! ビルド時に要求しないよう文字列のまま埋め込む（`.claude/rules/deps-policy.md`）。対象は rank 固定 4D NCHW の
+//! `Conv2dParams` のため、形状パラメータはすべてスカラー `int` 引数で渡し shape 配列は H2D 転送しない
+//! （`im2col.rs::CudaIm2col::run_im2col_f32`／`run_col2im_f32`）。
 //!
-//! `Conv2dParams`（rank 固定 4D NCHW）を対象とするため
-//! `kernels_gather_scatter.rs`／`kernels_constant_pad.rs` と異なり
-//! rank 可変の shape 配列を H2D 転送しない。すべての形状パラメータを
-//! カーネル起動時のスカラー `int` 引数として渡す（`im2col.rs::
-//! CudaIm2col::run_im2col_f32`／`run_col2im_f32` 参照）。
-//!
-//! # 出力レイアウト（[`fandhe_ai_tensor_core::im2col_out_shape`] と同一）
-//!
-//! `im2col_f32`: `input: [N, Cin, H, W]` を `out: [N, G, K_g, P]`
-//! （`K_g` 軸は `(c_in_g, kh, kw)` の row-major・`P` 軸は `(oh, ow)` の
-//! row-major）へ展開する。`col2im_f32` はその随伴（転置畳み込み）で
-//! `d_col: [N, G, K_g, P]` を `out: [N, Cin, H, W]` へ畳み戻す。
-//!
-//! # 数値契約
-//!
-//! [`IM2COL_F32`] は「`input` 内部位置ならそのままコピー・padding
-//! 位置なら `0.0`」の 2 分岐のみで決まる純粋なコピー演算（算術を
-//! 含まない）のため CPU 参照実装（`backend-cpu::im2col::im2col`）と
-//! **bit 完全一致**（`.claude/rules/coding-rust.md` 数値契約節・
-//! `kernels_constant_pad.rs::CONSTANT_PAD_F32` と同型）。
-//!
-//! [`COL2IM_F32`] は重なり窓（`stride < dilation·(kernel−1)+1`）の
-//! 加算順を `(kh, kw)` row-major に固定し `double` アキュムレータへ
-//! 逐次加算・最後に 1 回 `float` へ downcast する（`.claude/rules/
-//! coding-rust.md` の勾配の長軸縮約規約。CPU 参照実装
-//! `backend-cpu::im2col::col2im` の `f64` 逐次和と **bit 完全一致**。
-//! CUDA は `double` をハードウェアでネイティブサポートするため
-//! Metal（`soft_f64`）のようなソフトウェアエミュレーションは不要）。
-//! ここでの加算は乗算を伴わない純粋な和のため FMA 融合の余地がなく、
-//! Rust ホスト側の `acc += f64::from(v)` と CUDA の `acc += (double)v`
-//! は同一の丸め結果になる。
-//!
-//! 座標計算（`h + p_h − kh·d_h` 等）は `backend-cpu::im2col` の
-//! `checked_sub` 相当を `long long`（符号付き 64bit）演算で表現する
-//! （減算結果が負になれば「この窓には寄与しない」。C の負数 `%` の
-//! 符号曖昧性を避けるため、剰余を取る**前**に符号判定する。設計 doc
-//! §6.2「訂正 2」と同じ理由）。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! `if (idx < numel)` を維持する（グリッドがちょうど割り切れない場合の
-//! 末尾ブロック対策）。添字演算はすべて `long long`（イシュー #1675 の
-//! 教訓と同じ理由。`i32::MAX` 近傍でのオーバーフロー回避）。
+//! - レイアウト（[`fandhe_ai_tensor_core::im2col_out_shape`] と同一）: `im2col_f32` は `input: [N, Cin, H, W]` を
+//!   `out: [N, G, K_g, P]`（`K_g` は `(c_in_g, kh, kw)`・`P` は `(oh, ow)` の row-major）へ展開し、
+//!   `col2im_f32` はその随伴で `d_col: [N, G, K_g, P]` を `out: [N, Cin, H, W]` へ畳み戻す。
+//! - [`IM2COL_F32`]: 「`input` 内部位置ならコピー・padding 位置なら `0.0`」の 2 分岐だけの純粋なコピーで、
+//!   CPU 参照実装（`backend-cpu::im2col::im2col`）と **bit 完全一致**（`.claude/rules/coding-rust.md` 数値契約節）。
+//! - [`COL2IM_F32`]: 重なり窓の加算順を `(kh, kw)` row-major に固定して `double` アキュムレータへ逐次加算し、
+//!   最後に 1 回 `float` へ downcast する（勾配の長軸縮約規約）。乗算を伴わない和なので FMA 融合の余地が無く、
+//!   CPU 参照実装 `backend-cpu::im2col::col2im` の `f64` 逐次和と **bit 完全一致**。
+//! - 座標計算（`h + p_h − kh·d_h` 等）は `long long` で行い、減算結果が負なら「この窓には寄与しない」。
+//!   C の負数 `%` の符号曖昧性を避けるため剰余を取る**前**に符号判定する（設計 doc §6.2「訂正 2」）。
+//! - REQ-8: `if (idx < numel)` を維持する（末尾ブロック対策）。添字演算はすべて `long long`（`i32::MAX` 近傍対策）。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_constant_pad::
 /// CONSTANT_PAD_BLOCK_DIM` と同じ値・同じ理由）。

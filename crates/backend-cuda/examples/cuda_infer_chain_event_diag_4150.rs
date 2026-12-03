@@ -1,59 +1,22 @@
 //! G-CUDA-INF（GB10・推論 batch 64）の導出値 `kernel_wait`（約 63 µs）を、GPU 実行の幅と
-//! 待ち（起動遅延・間隙・同期復帰）に分けて記録する診断 example（イシュー #4150。GB10 実機専用）。
+//! 待ち（起動遅延・間隙・同期復帰）に分けて記録する診断 example（GB10 実機専用・record_only）。
 //!
-//! # 役割と呼び出し文脈
+//! - 起動: `docs/perf/logs/diag-0140-cuda-inf-wait-4150/run_round.sh` が `--round` ごとに 1 プロセスで
+//!   起動し、標準出力の `CHAIN4150` 行を同ディレクトリの `aggregate_4150.py` が厳密にパースする。
+//!   規則の正は同ディレクトリの `RULE.txt`。
+//! - チェーン: `tests/infer_chain_phase_diag_3189.rs` と同じ公開 trait の呼び出し列
+//!   （upload → L1 784→256＋bias＋ReLU → L2 256→10＋bias → download）。
+//! - 腕: P=host `Instant` のみ（確保経路）、E=P に event 4 本、PR=本番 `predict_device_chain_resident`
+//!   の 2 回目以降相当（常駐入力・層出力使い回しの into 経路）、ER=PR に event 3 本、
+//!   I=融合カーネルの into 経路のみ、F=固定費（idle sync・1x1 往復・1x1 発行・event 対の床）。
+//!   実行順は反復ごとに巡回させて位置バイアスを均す。ホスト入力版 `predict_device_chain` は未計測（#4150）。
+//! - 逸脱: `internal-diagnostics` 有効時 `CudaDevice` は常に Legacy（NULL）stream を使う
+//!   （`device.rs`）ため、event を本番チェーンと同じ stream に差し込める。冒頭で `cu_stream()` が
+//!   null であることを検査し、違えば停止する。
+//! - 不変: 本番ディスパッチ・NVRTC カーネル文字列・REQ-8 の手動境界検査・FMA 契約・tolerance は
+//!   変えない。新規 `unsafe` は 0 件。入力は `--round <1..=999>` のみ（A03）。
 //!
-//! - `docs/perf/logs/diag-0140-cuda-inf-wait-4150/run_round.sh` が 1 round につき 1 プロセスで起動し、
-//!   標準出力の `CHAIN4150` 行を同ディレクトリの `aggregate_4150.py` が厳密にパースして内訳にする。
-//!   規則の正は同ディレクトリの `RULE.txt`（計測前に固定）。record_only の内訳であり合否は判定しない。
-//! - チェーンは `tests/infer_chain_phase_diag_3189.rs`（#3189・`docs/perf/infer-reuse-phase-breakdown.md` §12）と
-//!   同じ公開 trait の呼び出し列（upload → L1 784→256＋bias＋ReLU → L2 256→10＋bias → download）。
-//!   #4147（`cuda_mlp_event_bench_4147`）は純 GEMM 入口の event 計測で、本 example は bias・活性化融合込みの
-//!   `linear_forward_device` と同じカーネル（I 腕は into 経路）を挟む点が境界差。
-//!
-//! # 腕
-//!
-//! - P: host `Instant` のみ（3189 と同じ呼び出し列。`kernel_wait_derived = download - download_again` の再現）。
-//!   層ごとに `linear_forward_device`（確保経路）を呼ぶため、`l1_issue`／`l2_issue` は出力の確保＋ゼロ初期化
-//!   （`alloc_zeroed`）の発行・カーネル発行・前段バッファの drop を含む。`h2d_upload` は入力の device 確保＋H2D。
-//!   0.14.0 の本番は 2 回目以降、層出力を into 経路で再利用する（#3205）ため、この点で本番と異なる
-//!   （#3189 の再現を優先し呼び出し列は変えない）。本番相当の列は PR・ER 腕（系列 `prod0140`）。
-//! - E: P と同じチェーンに CUDA event を 4 本差す（GPU 側の幅。host 時計も同時に取る）。GPU 側の幅は
-//!   層出力のゼロ初期化と、host が確保している間の GPU の空きを含む。
-//! - PR: 0.14.0 本番の `DeviceParamStore::predict_device_chain_resident` の 2 回目以降（R は reuse）を
-//!   BackendOps 層で再現する。入力は区間外で 1 回だけ upload した常駐入力、層出力 h・y は区間外で 1 回だけ
-//!   確保して全反復で使い回し、区間内は L1 into 発行・L2 into 発行・download だけ（確保・ゼロ初期化・
-//!   H2D・drop を含まない）。0.14.0 G-CUDA-INF reuse の窓（`run_infer_reuse`＝常駐入力）に対応する。
-//!   store 層の try_lock・key 照合・poison 検査、facade の tape・snapshot・steps は含まない。
-//!   ホスト入力版 `predict_device_chain` は本番列に入力の確保＋H2D＋L1 後の drop が加わった形で、未計測。
-//! - ER: PR と同じ列に CUDA event を 3 本差す（e0=L1 発行前・e1=L1 発行直後・e2=L2 発行直後。
-//!   `chain_gpu` は e0→e2）。
-//! - I: drain 後に event 対で、層ごとに 1 回、同じ融合カーネルの `linear_forward_device_into_tracked`
-//!   （事前確保した出力へ書く into 経路）を挟む。出力の確保・ゼロ初期化・入力の H2D・event 生成は区間外。
-//! - F: 固定費（idle sync・1x1 往復・1x1 発行・event 対の床）。1x1 カーネルは I 腕と同じく事前確保した
-//!   出力への into 経路で、区間内に device 側の確保・ゼロ初期化を含まない。#4149 の `cuda_fixed` と区間定義が
-//!   同じなのは `sync_idle`（drain 後の synchronize）・`tiny_roundtrip`（drain 後に 1 要素 kernel の発行＋
-//!   1 要素 D2H＋同期を 1 区間で計る。D2H は host 側 `Tensor` の確保を含む）・`event_record_pair`（drain 後の
-//!   event 記録 2 本）。`launch_floor_1x1` は 1x1 into 1 回の発行（drain 後）で、#4149 の `launch_floor_add`
-//!   （1 要素 add を 100 回 enqueue した 1 回あたり）とは演算も回数も異なる（対応表では参考）。
-//!
-//! 反復ごとに P/E/PR/ER/I の実行順を巡回させて位置バイアスを均す。
-//!
-//! # 意図的な逸脱
-//!
-//! `internal-diagnostics` 有効時、`CudaDevice` は常に Legacy（NULL）stream を使う（`device.rs`）。
-//! NULL stream はプロセス内で単一のため、本 example が `CudaDevice::new(0)` から得た stream に
-//! event を記録すると `CudaBackendOps` の本番チェーンと同じ stream に差し込める。冒頭で
-//! `cu_stream()` が null であることを検査し、違えば停止する。
-//!
-//! # 不変事項
-//!
-//! 本番ディスパッチ・NVRTC カーネル文字列・REQ-8 の手動境界検査・FMA 契約・tolerance は変更しない。
-//! 新規 `unsafe` は 0 件（event は cudarc の safe API）。入力は `--round <1..=999>` のみ（A03）。
-//!
-//! # 実行方法
-//!
-//! `cargo run --release -p fandhe-ai-backend-cuda --features internal-diagnostics
+//! 実行: `cargo run --release -p fandhe-ai-backend-cuda --features internal-diagnostics
 //! --example cuda_infer_chain_event_diag_4150 -- --round 1`
 
 use std::time::Instant;

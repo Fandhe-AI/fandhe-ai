@@ -1,62 +1,23 @@
-//! 負対数尤度損失（`NLLLoss`）融合カーネルの CUDA C カーネルソース
-//! （NVRTC 実行時コンパイル用の静的文字列。イシュー #1738・親イシュー
-//! #1609「損失関数の拡張」）。`kernels_mse.rs` を雛形にした同型構成。
+//! 負対数尤度損失（`NLLLoss`）融合カーネルの CUDA C カーネルソース（NVRTC 用の静的文字列）。
 //!
-//! `nll.rs`（呼び出し元）は本モジュールの 3 定数を `nvrtc::compile_ptx`
-//! に渡し `CudaFunction` を得る。`kernels_mse.rs` と同じ理由でソースを
-//! `nvcc` 事前コンパイルせず文字列のまま埋め込む（ビルド時に nvcc/CUDA
-//! ヘッダを一切要求しない。`.claude/rules/deps-policy.md`）。
-//!
-//! # forward の 2 段構成（`nll_partial_f32` → `nll_finalize_f32`）
-//!
-//! `kernels_mse.rs` と同じ 2 段 reduction 方式だが、縮約対象は要素
-//! （`numel`）ではなく**サンプル**（`n_samples = outer*inner`。1 サンプル
-//! = 1 スレッドの粒度）で、各サンプル `s` は正解クラス添字
-//! `targets[s]`（`const int*`）を読み `−input[(o·C+t)·inner+i]` を
-//! 加算する（`o = s/inner`, `i = s%inner`）。`class_dim` は `C`（クラス
-//! 数）・`inner`・`outer` の 3 パラメータとしてホスト側から渡す。
-//!
-//! # 決定性（float atomicAdd を使わない理由）
-//!
-//! `kernels_mse.rs` と同じ理由・同じ設計（ブロック間は `blockIdx.x`
-//! 昇順の逐次結合、ブロック内は `__shfl_xor_sync` の固定 offset 列）。
-//!
-//! # backward（`nll_backward_f32`）の書き込み一意性
-//!
-//! 1 サンプル 1 スレッドで `dinput[(o·C+t)·inner+i] = −scale` を書く。
-//! `(o, i)` の組ごとに書き込み添字 `idx = o·C·inner + t·inner + i` は
-//! 一意（`i < inner` かつ `t*inner` は `inner` の倍数のため `idx mod
-//! inner = i` から `i` が、`(idx - i)/inner mod C = t` から `t` が、
-//! `idx/(C·inner) = o` から `o` がそれぞれ一意に復元できる）ため、
-//! 異なるサンプルが同じ `idx` へ書き込むことはなく `atomicAdd` は不要
-//! （呼び出し元 `nll.rs::run_nll_backward_f32` が `dinput` を
-//! `alloc_zeroed_f32` でゼロ初期化してから本カーネルを起動する契約。
-//! ターゲット位置以外は `0.0` のまま残る）。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! `nll_partial_f32`・`nll_backward_f32` は `idx < n_samples`
-//! （grid-stride ループの場合は `for (...; idx < n_samples; ...)`）の
-//! 手動境界チェックを維持する。`nll_finalize_f32` も `idx <
-//! num_partials` を維持する。`t`（`targets[idx]`）の範囲外検査
-//! （`0 <= t < num_classes`）はホスト側起動 API（`nll.rs::
-//! validate_nll_buffers`）が起動前に検証し拒否する契約だが、`t` は
-//! カーネル自身も `0 <= t < num_classes` を手動検査してから
-//! `input_idx`／`dinput` の添字算出へ用いる（PR #1850 codex-review P0
-//! 是正 2: ホスト側検証を回避する経路〈将来の呼び出し口追加等〉が
-//! 生じても範囲外読み書きへ波及しない縦深防御。REQ-8 の手動境界検査
-//! 方針・`.claude/rules/coding-rust.md` unsafe 不変条件保証と同じ
-//! 理由）。範囲外 `t` は寄与ゼロ（forward はスキップ・backward は
-//! 書き込みなし）として扱う（ホスト側検証済みのため通常到達しない）。
-//!
-//! # 意味論の正
-//!
-//! `backend-cpu::nll`（`crates/backend-cpu/src/nll.rs`）・
-//! `fandhe_ai_autodiff::eval::nll_loss` が意味論の正。累積順序（CPU:
-//! 固定チャンク／CUDA: grid-stride → warp butterfly → ブロック間逐次
-//! 結合）は異なるため、バックエンド間の数値突合は統一複合判定
-//! 「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」で検証する
-//! （`.claude/rules/coding-rust.md`）。
+//! `nll.rs` が 3 定数を `nvrtc::compile_ptx` へ渡す。`kernels_mse.rs` と同じく nvcc/CUDA ヘッダを
+//! ビルド時に要求しないよう文字列のまま埋め込む（`.claude/rules/deps-policy.md`）。
+//! - forward（`nll_partial_f32` → `nll_finalize_f32`）: `kernels_mse.rs` と同じ 2 段 reduction だが、縮約対象は
+//!   要素ではなく**サンプル**（`n_samples = outer*inner`・1 サンプル = 1 スレッド）。各サンプル `s` は
+//!   `targets[s]` を読み `−input[(o·C+t)·inner+i]` を加算する（`o = s/inner`, `i = s%inner`）。
+//!   `C`・`inner`・`outer` はホストから渡す。
+//! - 決定性: `atomicAdd` を使わず、ブロック間は `blockIdx.x` 昇順の逐次結合、ブロック内は `__shfl_xor_sync` の
+//!   固定 offset 列（`kernels_mse.rs` と同じ）。
+//! - backward（`nll_backward_f32`）: 1 サンプル 1 スレッドで `dinput[(o·C+t)·inner+i] = −scale` を書く。
+//!   書き込み添字 `idx = o·C·inner + t·inner + i` は `(o, t, i)` から一意に復元できるため衝突せず `atomicAdd` 不要。
+//!   呼び出し元 `nll.rs::run_nll_backward_f32` が `dinput` をゼロ初期化してから起動する契約で、ターゲット位置以外は `0.0`。
+//! - REQ-8: `nll_partial_f32`・`nll_backward_f32` は `idx < n_samples`、`nll_finalize_f32` は `idx < num_partials` の
+//!   手動境界チェックを維持する。`t`（`targets[idx]`）の範囲（`0 <= t < num_classes`）はホスト側
+//!   `nll.rs::validate_nll_buffers` が検証するが、カーネルも添字算出の前に自分で検査する（ホスト検証を迂回する経路が
+//!   生じても範囲外読み書きへ波及させない縦深防御）。範囲外 `t` は寄与ゼロ（forward はスキップ・backward は書かない）。
+//! - 意味論の正: `backend-cpu::nll`（`crates/backend-cpu/src/nll.rs`）・`fandhe_ai_autodiff::eval::nll_loss`。
+//!   累積順序が CPU と異なるため、バックエンド間の突合は統一複合判定（相対誤差 1e-3 未満または絶対誤差 1e-5 未満。
+//!   `.claude/rules/coding-rust.md`）で行う。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_mse::MSE_BLOCK_DIM`
 /// と同値・同じ理由）。
@@ -221,10 +182,8 @@ mod tests {
         assert!(!NLL_BACKWARD_F32.contains("atomicAdd"));
     }
 
-    /// PR #1850 codex-review P0 是正 2 の証跡: `t`（`targets[idx]`）の
-    /// 手動境界検査（`0 <= t < num_classes`）がカーネルソース自身に
-    /// 含まれることを確認する（`nll_partial_f32_has_grid_stride_bound_
-    /// check`／`nll_backward_f32_has_bound_check` と同型の文字列検査）。
+    /// `t`（`targets[idx]`）の手動境界検査（`0 <= t < num_classes`）がカーネルソース自身に含まれることを確認する
+    /// （`nll_partial_f32_has_grid_stride_bound_check`／`nll_backward_f32_has_bound_check` と同型の文字列検査）。
     #[test]
     fn nll_partial_f32_has_target_bound_check() {
         assert!(NLL_PARTIAL_F32.contains("if (t < 0 || t >= num_classes)"));

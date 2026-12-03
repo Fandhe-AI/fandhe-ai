@@ -1,50 +1,23 @@
-//! CUDA GEMM の精度モードを opt-in で選択する公開スイッチ
-//! （イシュー #1042・#1355。親ツリー #1029 Phase 2・#1354）。
+//! CUDA GEMM の精度モードを opt-in で選択する公開スイッチ。
+//! `CudaBackendOps::gemm`（`ops.rs`）は既定で FP32 厳密（`run_tiled_f32`）のみを使う。本モジュールは
+//! プロセスワイドな `AtomicU8` フラグで精度モードを 3 択（[`CudaGemmPrecision`]）で切り替える
+//! （candle の `MM_F32_REDUCED_PRECISION` と同型の opt-in）。
+//! - 既定: [`CudaGemmPrecision::Fp32Strict`]。この間の `CudaBackendOps::gemm` の経路・出力は FP32 厳密と bit-exact。
+//! - `Tf32`: バックエンド間の数値一致が `.claude/rules/coding-rust.md` の統一複合判定（相対誤差 1e-3 未満または
+//!   絶対誤差 1e-5 未満）の範囲内であることを GB10 実機で実測済み（`docs/perf/cuda-tensor-core-tolerance-*.md`）。
+//!   許容誤差そのものはどのモードでも変えない。
+//! - `Tf32x3`（3×TF32・split-single 法。hi/lo 分割と 3 回の `mma.sync` 累積で f32 相当精度を近似）: f32 SIMT と
+//!   **bit 一致しない**（`.claude/rules/coding-rust.md` の FMA 契約統一節の例外。詳細は
+//!   `docs/cuda-tf32x3-split-single-decision.md`）。同じ統一複合判定を目標とするが GB10 実機は未実測で、
+//!   実測・採否判断は #1356（同 doc §8）。
+//! - fail-closed: モード固有のカーネルが使用不能（cc<8.0・NVRTC コンパイル失敗・整列制約不成立等）なら型付きエラーを
+//!   そのまま伝播し、FP32 への黙示フォールバックはしない（明示 opt-in の計測条件を静かに崩さない）。
+//! - 適用範囲は素の f32 GEMM（`CudaBackendOps::gemm`）のみ。`gemm_bias_act`・`gemm_resident_*`・学習経路は
+//!   対象外で FP32 のまま（`docs/cuda-tf32-optin-api-decision.md`）。
 //!
-//! `CudaGemm::run_wmma_tf32`（`gemm.rs`）は GB10 実機で誤差分布を実測済み
-//! （`docs/perf/cuda-tensor-core-tolerance-opt-remeasurement.md`・
-//! `cuda-tensor-core-tolerance-gb10-scale-sweep.md`）だが、`ops.rs` の
-//! 公開経路（`CudaBackendOps::gemm`）は既定で FP32 厳密（`run_tiled_f32`）
-//! のみを使う。本モジュールはプロセスワイドな `AtomicU8` フラグで
-//! GEMM の精度モードを 3 択（[`CudaGemmPrecision`]）で切り替える
-//! （candle の `MM_F32_REDUCED_PRECISION` と同型の opt-in 方式）。
-//!
-//! **契約（REQ-2 複合判定・既定 `Fp32Strict`）**:
-//! - 既定値は [`CudaGemmPrecision::Fp32Strict`]（FP32 厳密）。フラグが
-//!   `Fp32Strict` の間の `CudaBackendOps::gemm` の経路・出力は本モジュール
-//!   導入前と bit-exact に不変（`ops.rs::gemm` のドキュメンテーション
-//!   コメント参照）。
-//! - `Tf32` は opt-in 時、バックエンド間数値一致が
-//!   `.claude/rules/coding-rust.md` の統一複合判定「相対誤差 1e-3 未満
-//!   または 絶対誤差 1e-5 未満」（TF32 前提へ改定済みの REQ-2）の範囲内で
-//!   動作することを実機実測済み（`docs/perf/cuda-tensor-core-tolerance-*
-//!   .md`）。`Tf32x3` は同一の統一複合判定を目標とするが、本モジュール
-//!   導入時点（イシュー #1355）では GB10 実機未実測であり、実測・採否
-//!   判断は #1356 が引き継ぐ（`docs/cuda-tf32x3-split-single-decision.md`
-//!   §8）。いずれのモードも許容誤差そのものは変更しない。
-//! - `Tf32x3`（3×TF32・split-single 法。hi/lo 分割・3 回の `mma.sync`
-//!   累積で f32 相当精度を Tensor Core 上で近似する。CUTLASS
-//!   `mma_tensor_op_fast_f32` 相当）は f32 SIMT と **bit 一致しない**
-//!   （`.claude/rules/coding-rust.md` の FMA 契約統一節の **例外**。
-//!   ユーザー承認 2026-09-06・#1338 コメント。詳細は
-//!   `docs/cuda-tf32x3-split-single-decision.md`）。
-//! - opt-in 時にモード固有のカーネルが使用不能（cc<8.0・NVRTC コンパイル
-//!   失敗・整列制約不成立等）の場合は **fail-closed**: 型付きエラーを
-//!   そのまま伝播し、FP32 への黙示フォールバックはしない（#994 の診断
-//!   コンストラクタと同じ方針。明示 opt-in の計測条件を静かに崩さない）。
-//! - 適用範囲は `CudaBackendOps::gemm`（素の f32 GEMM）のみ。
-//!   `gemm_bias_act`・`gemm_resident_*`・学習経路は本モジュールのスコープ
-//!   外のまま FP32 で動作する（`docs/cuda-tf32-optin-api-decision.md`
-//!   参照）。
-//!
-//! プロセスワイドである理由: `facade` の公開 API
-//! （`fandhe_ai::set_cuda_tf32_gemm_enabled`／`set_cuda_gemm_precision`）は
-//! デバイスハンドルを介さないグローバルスイッチとして設計する（`Device`
-//! 単位のインスタンスを都度引き回す設計は呼び出し側の負担が大きく、
-//! candle の前例（プロセスグローバル環境変数相当の設定）を踏襲する）。
-//! `AtomicU8`（`Ordering::SeqCst`。頻度が低い設定変更のため緩い順序に
-//! よる最適化は不要と判断）はスレッド間で安全に共有できるため、`Mutex`
-//! 等は要さない。
+//! プロセスワイドなのは、`facade` の公開 API（`fandhe_ai::set_cuda_tf32_gemm_enabled`／`set_cuda_gemm_precision`）を
+//! デバイスハンドルを介さないグローバルスイッチとするため（candle の前例を踏襲）。`AtomicU8`
+//! （`Ordering::SeqCst`。設定変更は低頻度）はスレッド間で安全に共有でき、`Mutex` は要らない。
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -121,17 +94,10 @@ pub fn tf32_gemm_enabled() -> bool {
     gemm_precision() == CudaGemmPrecision::Tf32
 }
 
-/// `GEMM_PRECISION` を操作するテスト間で共有する直列化ロック
-/// （`cfg(test)` 限定）。
+/// `GEMM_PRECISION` を操作するテスト間で共有する直列化ロック（`cfg(test)` 限定）。
 ///
-/// 当初は本モジュールの `tests::FlagGuard` と `ops.rs::tests::
-/// Tf32FlagGuard` がそれぞれ独立した `static LOCK: Mutex<()>` を
-/// 持っていたため、`cargo test` の既定並列実行下で異なるテストバイナリ
-/// 内のテストが別々のロックを取得しつつ同一のプロセスグローバル
-/// `GEMM_PRECISION` を書き換え合い、直列化が効かないレースが起こり
-/// うる不具合があった（codex-review P2・Cursor Bugbot Medium 指摘。
-/// PR #1091）。両モジュールの RAII ガードは本関数が返す単一の `Mutex`
-/// を経由することで直列化を統一する。
+/// `tests::FlagGuard` と `ops.rs::tests::Tf32FlagGuard` の RAII ガードが単一の `Mutex` を経由することで、
+/// 並列実行下でも同一のプロセスグローバル `GEMM_PRECISION` の書き換えを直列化する。
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::sync::Mutex;

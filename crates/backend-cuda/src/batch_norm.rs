@@ -38,10 +38,8 @@ const BATCH_NORM_INFER_BLOCK_DIM: u32 = 256;
 /// `n*c*spatial == x_len`（checked 乗算）・`w_len`／`b_len`／
 /// `mean_len`／`var_len` が指定時のみ `c` と一致・各次元／`numel` が
 /// `i32::MAX`（カーネル引数の `int` 契約）に収まること・
-/// `c * size_of::<f32>() <= isize::MAX`（`n=0, c=usize::MAX` のような
-/// 退化入力での確保時 capacity overflow panic を防ぐ。CPU 側
-/// `batch_norm::validate_batch_norm_launch`〈PR #1874 codex-review
-/// P1〉と同じ対策）。
+/// `c * size_of::<f32>() <= isize::MAX`（`n=0, c=usize::MAX` のような退化入力での確保時 capacity
+/// overflow panic を防ぐ。CPU 側 `batch_norm::validate_batch_norm_launch` と同じ対策）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_batch_norm_launch(
     n: usize,
@@ -437,10 +435,8 @@ mod tests {
         assert!(matches!(err, CudaError::InvalidBatchNormShape { .. }));
     }
 
-    /// `n=0, c=usize::MAX, spatial=1` は `n*c*spatial` が `usize` 積と
-    /// しては `0` に潰れてしまうが、`c*size_of::<f32>()` の確保前上限
-    /// 検査により型付きエラーへ収束する（CPU 側 PR #1874 codex-review
-    /// P1 是正と同じ対策）。
+    /// `n=0, c=usize::MAX, spatial=1` は `n*c*spatial` が `usize` 積としては `0` に潰れるが、
+    /// `c*size_of::<f32>()` の確保前上限検査により型付きエラーへ収束する（CPU 側と同じ対策）。
     #[test]
     fn validate_batch_norm_launch_rejects_huge_channel_count_without_overflow() {
         let err = validate_batch_norm_launch(0, usize::MAX, 1, 0, None, None, None, None, 1e-5)

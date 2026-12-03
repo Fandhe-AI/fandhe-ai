@@ -1,64 +1,22 @@
-//! デバイス上パラメータ更新（Adam・AdamW in-place）の CUDA C カーネル
-//! ソース（NVRTC 実行時コンパイル用の静的文字列。イシュー #2069・
-//! `docs/device-resident-update-design.md`「Adam／AdamW の常駐 step
-//! 結線」節）。
+//! デバイス上パラメータ更新（Adam・AdamW in-place）の CUDA C カーネルソース（NVRTC 用の静的文字列。
+//! 設計は `docs/device-resident-update-design.md`「Adam／AdamW の常駐 step 結線」節）。
 //!
-//! `adam.rs`（呼び出し元）は本モジュールの定数を `nvrtc::compile_ptx` に
-//! 渡し `CudaFunction` を得る。`kernels_sgd.rs` と同じ理由でソースを
-//! `nvcc` 事前コンパイルせず文字列のまま埋め込む（ビルド時に nvcc/CUDA
-//! ヘッダを一切要求しない。「CUDA toolkit 非搭載環境でも `cargo build
-//! --workspace` が成立する」契約を維持する。`.claude/rules/
-//! deps-policy.md`）。
+//! `adam.rs` が定数を `nvrtc::compile_ptx` へ渡す。`kernels_sgd.rs` と同じく nvcc/CUDA ヘッダを
+//! ビルド時に要求しないよう文字列のまま埋め込む（`.claude/rules/deps-policy.md`）。
 //!
-//! # 意味論の正
-//!
-//! `fandhe_ai_autodiff::nn::optim::{adam::Adam::step, adamw::AdamW::step}`
-//! （ホスト参照実装。`backend-cpu::ops::CpuBackendOps::adam_step_device`
-//! がこれと bit 一致済み）が意味論の正。演算列（`g_eff` → `p_eff` →
-//! `m`／`v` 更新 → `denom` → 減算）は `crates/backend-cpu/src/ops.rs::
-//! adam_step_device` を逐語再現する。
-//!
-//! # FMA 契約・非縮約 intrinsic の使い分け（bit 一致の設計目標）
-//!
-//! NVRTC は `--fmad` 既定 ON（`nvrtc.rs::compile_ptx` doc コメント参照）
-//! のため、何も対策しないと `p * decay_factor` → 減算のような mul→sub
-//! 列がコンパイラ最適化で FMA へ縮約され、CPU（Rust は明示しない限り
-//! 縮約しない）と丸めが変わりうる。よって:
-//!
-//! - CPU 参照実装が **明示的に** `f32::mul_add` を使う 2 箇所（`m`／`v`
-//!   の指数移動平均更新）のみ `fmaf(...)` を使う。
-//! - それ以外の全ての四則演算は **非縮約 intrinsic**
-//!   （`__fmul_rn`／`__fadd_rn`／`__fsub_rn`／`__fdiv_rn`。CUDA C++
-//!   Programming Guide の IEEE 754 round-to-nearest-even 丸め single
-//!   instruction intrinsic）で書き、コンパイラによる暗黙の FMA 縮約を
-//!   避ける。
-//! - `sqrtf` は既定 `--prec-sqrt=true`（IEEE 754 正確丸め）のまま使う
-//!   （`rsqrtf`／`__fdividef` 等の近似 intrinsic は使わない。イシュー
-//!   #1105／#1893 の教訓を踏襲）。
-//!
-//! # 分岐構造の一致
-//!
-//! `AdamStepKind::Coupled`／`Decoupled` の分岐は呼び出し元
-//! （`adam.rs::CudaAdam::run`）がホストで `use_coupled_wd` フラグへ
-//! 事前計算してから渡す（CPU 参照実装の match 分岐と同じ条件式
-//! `kind == Coupled && weight_decay != 0.0` をホスト側で 1 回だけ評価
-//! する）。Decoupled 側の `p_eff = p * decay_factor` はカーネル内で
-//! **無条件** に適用する（`weight_decay == 0.0` でも `decay_factor ==
-//! 1.0` として同じ演算列を通る CPU 契約と同一。`backend_ops.rs::
-//! AdamStepConfig` doc コメント参照）。
-//!
-//! # in-place 更新（ホスト往復排除）
-//!
-//! `kernels_sgd.rs` と同様、`param`／`m`／`v` を直接書き換える
-//! （独立した `out` バッファを持たない）。呼び出し元はデバイス上に
-//! 既に存在する `CudaSlice<f32>` へ直接ポインタを渡すため、`grad` の
-//! みを毎ステップアップロードすれば `param`／`m`／`v` はステップを
-//! またいでデバイス上に常駐できる。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! `if (idx < numel)` の手動境界チェックを維持する（`kernels_sgd.rs`
-//! と同じ理由。`.claude/rules/coding-rust.md`）。
+//! - 意味論の正: `fandhe_ai_autodiff::nn::optim::{adam::Adam::step, adamw::AdamW::step}`（ホスト参照実装。
+//!   `CpuBackendOps::adam_step_device` と bit 一致済み）。演算列（`g_eff` → `p_eff` → `m`／`v` 更新 →
+//!   `denom` → 減算）は `crates/backend-cpu/src/ops.rs::adam_step_device` を逐語再現する。
+//! - FMA 契約: NVRTC は `--fmad` 既定 ON（`nvrtc.rs::compile_ptx` doc 参照）で、放置すると mul→sub 列が
+//!   FMA に縮約され CPU と丸めが変わる。CPU が明示的に `f32::mul_add` を使う 2 箇所（`m`／`v` の指数移動
+//!   平均）だけ `fmaf` を使い、他の四則は非縮約 intrinsic（`__fmul_rn`／`__fadd_rn`／`__fsub_rn`／
+//!   `__fdiv_rn`）で書く。`sqrtf` は既定の正確丸めのまま使い、近似 intrinsic は使わない。
+//! - 分岐: `Coupled`／`Decoupled` は呼び出し元（`adam.rs::CudaAdam::run`）がホストで `use_coupled_wd`
+//!   （`kind == Coupled && weight_decay != 0.0`）へ事前計算して渡す。Decoupled 側の
+//!   `p_eff = p * decay_factor` は `weight_decay == 0.0` でも無条件に適用する（CPU 契約と同じ演算列。
+//!   `backend_ops.rs::AdamStepConfig` doc 参照）。
+//! - in-place: `param`／`m`／`v` を直接書き換える（`kernels_sgd.rs` と同様）。毎ステップ送るのは `grad` だけ。
+//! - REQ-8: `if (idx < numel)` の手動境界チェックを維持する（`.claude/rules/coding-rust.md`）。
 
 /// 1 スレッドブロックあたりのスレッド数（1 次元）。`kernels_sgd::
 /// SGD_BLOCK_DIM` と同じ値・同じ理由（PoC 実測なしの保守的な固定値）。

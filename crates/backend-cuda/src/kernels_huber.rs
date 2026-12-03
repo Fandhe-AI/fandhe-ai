@@ -1,52 +1,20 @@
-//! Huber／SmoothL1 損失融合カーネルの CUDA C カーネルソース（NVRTC
-//! 実行時コンパイル用の静的文字列。イシュー #1739）。
+//! Huber／SmoothL1 損失融合カーネルの CUDA C カーネルソース（NVRTC 用の静的文字列）。
 //!
-//! `kernels_mse.rs`（MSE。イシュー #1045）と同じ 2 段 reduction 構成を
-//! 踏襲する: [`HUBER_PARTIAL_F32`]（forward 1 段目・grid-stride ループで
-//! 各ブロックが担当区間の `Σ l(pred−target)` を計算）→
-//! [`HUBER_FINALIZE_F32`]（forward 2 段目・`partial` を単一ブロックで
-//! 再度総和し `factor` を乗じる）。`kernels_mse.rs::MSE_FINALIZE_F32` を
-//! 再利用せず本モジュール専用に複製する理由: 両者は数式的に同一（総和
-//! とスカラー乗算）だが、モジュール独立性（`huber.rs` が `kernels_mse`
-//! へ依存しない）を優先する——将来 MSE 側の `finalize` 実装が変わっても
-//! Huber 側が意図せず影響を受けない（`docs/kernel-fusion.md` の各融合
-//! カーネルの独立複製方針と同じ判断）。
+//! `kernels_mse.rs` と同じ 2 段 reduction: [`HUBER_PARTIAL_F32`]（forward 1 段目。grid-stride ループで各ブロックが
+//! `Σ l(pred−target)` を計算）→ [`HUBER_FINALIZE_F32`]（2 段目。`partial` を単一ブロックで総和し `factor` を乗じる）。
+//! `MSE_FINALIZE_F32` を再利用せず複製するのは、`huber.rs` が `kernels_mse` へ依存せず MSE 側の変更に影響されない
+//! ようにするため（`docs/kernel-fusion.md` の独立複製方針）。
 //!
-//! `kind`（`int`。0=Huber, 1=SmoothL1）・`delta`（`float`）はカーネル
-//! 引数として渡す（`autodiff::eval::huber_elem_loss`／`huber_elem_grad`
-//! の意味論を GPU 側で複製する。分岐は呼び出し単位で全スレッド一様
-//! ——ダイバージェンスなし）。`huber_elem_loss`／`huber_elem_grad`
-//! （`__device__` inline）は forward・backward 両カーネルソースへ
-//! `concat!` でコンパイル時に埋め込む（ソースが実行時コンパイル用の
-//! 静的文字列のため、`kernels_mse.rs` と同じく `pub const &'static str`
-//! のまま公開する）。
-//!
-//! # 決定性（float atomicAdd を使わない理由）・warp butterfly
-//!
-//! `kernels_mse.rs` 冒頭コメントと同一の設計判断（`atomicAdd` 不使用・
-//! `blockIdx.x` 昇順結合・`HUBER_BLOCK_DIM = 256`〈8 warp〉の 5 段
-//! butterfly）をそのまま踏襲する。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! `huber_partial_f32`・`huber_backward_f32` は `idx < numel`（grid-stride
-//! ループ）、`huber_finalize_f32` は `idx < num_partials` の手動境界
-//! チェックを維持する。
-//!
-//! # sign(d) の統一（`copysignf`）
-//!
-//! `sign(d)`（`d = pred − target`）は 3 バックエンドとも `copysign` で
-//! 統一する（`.claude/rules/coding-rust.md` の丸め方針統一と同じ理由で
-//! `±0`／符号の扱いをバックエンド間で一致させる。実装計画 §2.1）。CUDA
-//! は `copysignf` を使う。
-//!
-//! # 意味論の正
-//!
-//! `fandhe_ai_autodiff::eval::huber_elem_loss`／`huber_elem_grad` が
-//! 意味論の正。累積順序（grid-stride → warp butterfly → ブロック間
-//! 逐次結合）は CPU 側と異なるため、バックエンド間の数値突合は統一
-//! 複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」で検証する
-//! （`.claude/rules/coding-rust.md`）。
+//! - `kind`（`int`。0=Huber, 1=SmoothL1）・`delta`（`float`）はカーネル引数で渡す。意味論の正は
+//!   `fandhe_ai_autodiff::eval::huber_elem_loss`／`huber_elem_grad` で、`__device__` inline の複製を forward・backward 両ソースへ
+//!   `concat!` で埋め込む（分岐は呼び出し単位で全スレッド一様でダイバージェンスなし）。
+//! - 決定性: `kernels_mse.rs` 冒頭と同じ設計（`atomicAdd` 不使用・`blockIdx.x` 昇順結合・`HUBER_BLOCK_DIM = 256`〈8 warp〉の
+//!   5 段 warp butterfly）。累積順序は CPU と異なるため、バックエンド間の突合は統一複合判定
+//!   （相対誤差 1e-3 未満または絶対誤差 1e-5 未満。`.claude/rules/coding-rust.md`）で行う。
+//! - `sign(d)`（`d = pred − target`）は 3 バックエンドとも `copysign` で統一して `±0` の扱いを揃える
+//!   （CUDA は `copysignf`。`.claude/rules/coding-rust.md` の丸め方針統一）。
+//! - REQ-8: `huber_partial_f32`・`huber_backward_f32` は grid-stride ループの `idx < numel`、
+//!   `huber_finalize_f32` は `idx < num_partials` の手動境界チェックを維持する。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_mse::MSE_BLOCK_DIM`
 /// と同値・同じ理由）。

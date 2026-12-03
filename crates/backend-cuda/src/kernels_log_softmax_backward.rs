@@ -1,57 +1,22 @@
-//! `log_softmax` backward（VJP）カーネル（NVRTC 実行時コンパイル用の
-//! 静的文字列。イシュー #1949・親 #1947「GPU ホストフォールバック残存
-//! 演算の専用カーネル化」）。
+//! `log_softmax` backward（VJP）カーネル（NVRTC 用の静的文字列）。
 //!
-//! `kernels_layer_norm.rs`（#1596）と同じ理由でソースを `nvcc` 事前
-//! コンパイルせず文字列のまま埋め込む（CUDA toolkit 非搭載環境でも
-//! `cargo build --workspace` が成立する契約を維持する。`.claude/rules/
-//! deps-policy.md`）。
+//! `kernels_layer_norm.rs` と同じく nvcc 事前コンパイルせず文字列のまま埋め込む
+//! （`.claude/rules/deps-policy.md`）。
 //!
-//! # 設計
-//!
-//! `kernels_layer_norm.rs` と同型: **1 CTA = 1 warp（32 レーン）が行を
-//! 1 行担当し、grid 次元 = `rows`**（persistent block ではない単純な
-//! 1 対 1 マッピング）。行方向の縮約は `Σ_dim(g)` の 1 回のみ（LayerNorm
-//! の 2 回縮約より単純）。
-//!
-//! 意味論: `dx = g − exp(y)·Σ_dim(g)`（`y` = forward 記録値
-//! `log_softmax(x, dim)`・`g` = upstream 勾配。`grad::log_softmax_vjp_along`
-//! と同じ式）。
-//!
-//! # 縮約精度契約（`.claude/rules/coding-rust.md`）
-//!
-//! `Σ_dim(g)` は要素積を伴わない単純和のため、要素を**直接** `double`
-//! へ昇格してから加算する（二乗和方式の正規化統計とは異なる区分。
-//! `kernels_layer_norm.rs` の平均縮約〈パス 1〉と同じ扱い）。
-//!
-//! **縮約順序はホスト参照実装（`grad::log_softmax_vjp_along` の `dim`
-//! 添字昇順逐次和）と一致させる**（PR #1994 codex-review 指摘。当初
-//! 採用していた `__shfl_xor_sync` による warp butterfly reduction は
-//! 加算順序がホストと異なるため、大きさの近い符号違いの値が相殺する
-//! 入力（例: `logits=[0,0,0,0]`・`g=[1e20,-1e20,1,0]`）で桁落ちの位置
-//! がホストとずれ、`dx` の一部要素が REQ-2 統一複合判定〈相対誤差
-//! 1e-3 未満 または 絶対誤差 1e-5 未満〉を外れるケースが実在すると判明
-//! したため撤回した）。行あたり 1 レーン（`lane == 0`）のみが `i = 0,
-//! 1, …, cols-1` の昇順で逐次和を計算し（ホストと完全同順）、
-//! `__shared__` 変数へ書いてから `__syncthreads()` で残り 31 レーンへ
-//! 公開する。warp 内並列縮約は行わないため縮約自体の速度は host と
-//! 同じ O(cols) だが、行間（grid 次元 `rows`）・列方向の後続
-//! elementwise 書き出しは従来どおり 32 レーン並列のまま。
-//!
-//! **bit 完全一致は主張しない**（`expf` の丸めが `f32::exp`〈ホスト側〉
-//! と厳密に一致する保証はない）。REQ-2 統一複合判定（相対誤差 1e-3
-//! 未満 または 絶対誤差 1e-5 未満）で検証する（`crates/tensor-core/
-//! src/backend_ops.rs::BackendOps::log_softmax_backward` doc 参照）。
-//!
-//! # REQ-8 境界検査
-//!
-//! `if (row >= rows) return;`（grid-stride しない単純な 1 対 1 マッピング
-//! のため CTA 単位のガードのみ）・`for (i = lane; i < cols; i += 32)`
-//! （warp 内ループの手動ガード）。ループ添字は `long long`（`row_base`）
-//! で `rows * cols` の乗算オーバーフローを避ける（`kernels_layer_norm.rs`
-//! と同じ対策）。`INFINITY`／`__FLT_MAX__`／`#include` は使わない
-//! （イシュー #1893／#1101 の NVRTC 未定義マクロ教訓を踏襲。本カーネルは
-//! そもそも境界マスク定数を必要としない）。
+//! - 設計: `kernels_layer_norm.rs` と同型の **1 CTA = 1 warp（32 レーン）= 1 行**（grid 次元 = `rows`）。
+//!   縮約は `Σ_dim(g)` の 1 回のみ。意味論は `dx = g − exp(y)·Σ_dim(g)`（`y` = forward 記録値、
+//!   `g` = upstream 勾配。`grad::log_softmax_vjp_along` と同じ式）。
+//! - 縮約精度（`.claude/rules/coding-rust.md`）: 要素積を伴わない単純和なので要素を直接 `double` へ昇格して加算する。
+//!   **縮約順序はホスト参照実装（`dim` 添字昇順の逐次和）と一致させる**。warp butterfly は加算順がホストと
+//!   異なり、符号違いで相殺する入力（例: `logits=[0,0,0,0]`・`g=[1e20,-1e20,1,0]`）で桁落ち位置がずれ REQ-2
+//!   統一複合判定（相対誤差 1e-3 未満または絶対誤差 1e-5 未満）を外れるため使わない。行あたり `lane == 0` の
+//!   1 レーンが `i = 0..cols-1` を昇順に逐次和し、`__shared__` へ書いて `__syncthreads()` で残りへ公開する。
+//!   縮約は host と同じ O(cols) だが、行間と後続の elementwise 書き出しは 32 レーン並列のまま。
+//! - 数値: **bit 完全一致は主張しない**（`expf` が `f32::exp` と厳密一致する保証はない）。REQ-2 統一複合判定で
+//!   検証する（`crates/tensor-core/src/backend_ops.rs::BackendOps::log_softmax_backward` doc）。
+//! - REQ-8: `if (row >= rows) return;`（CTA 単位のガード）と `for (i = lane; i < cols; i += 32)` の手動ガード。
+//!   `row_base` は `long long` で `rows * cols` のオーバーフローを避ける。`INFINITY`／`__FLT_MAX__`／`#include` は
+//!   NVRTC で未定義になりうるため使わない（本カーネルは境界マスク定数を要さない）。
 
 /// `log_softmax` backward カーネル（単一カーネル。冒頭コメント参照）。
 ///
@@ -152,13 +117,10 @@ mod tests {
         );
     }
 
-    /// PR #1994 codex-review 指摘の逆戻り防止テスト: `Σ_dim(g)` の
-    /// warp butterfly reduction（`__shfl_xor_sync`）を再導入しないこと
-    /// を固定する（`__shfl_sync` broadcast 系〈`row_sum` の
-    /// `__syncthreads()` 経由公開〉のみ許容）。butterfly reduction は
-    /// 加算順序がホスト参照実装〈`grad::log_softmax_vjp_along` の添字
-    /// 昇順逐次和〉と異なり、大きさの近い符号違いの値が相殺する入力で
-    /// 桁落ちの位置がずれる（冒頭コメント「縮約精度契約」参照）。
+    /// `Σ_dim(g)` に warp butterfly reduction（`__shfl_xor_sync`）を使わないことを固定する
+    /// （`row_sum` を `__syncthreads()` 経由で公開する形のみ許容）。butterfly は加算順序がホスト参照実装
+    /// （`grad::log_softmax_vjp_along` の添字昇順逐次和）と異なり、相殺する入力で桁落ち位置がずれる
+    /// （冒頭コメント参照）。
     #[test]
     fn kernel_source_does_not_use_butterfly_reduction_for_sum() {
         assert!(
@@ -206,16 +168,9 @@ mod tests {
             .collect()
     }
 
-    /// PR #1994 codex-review 指摘の具体例（`logits=[0,0,0,0]`・
-    /// `g=[1e20,-1e20,1,0]`）で、ホストと完全同順の逐次和（butterfly
-    /// reduction 是正後の本カーネル設計）が桁落ちなく `Σ_dim(g)=1`
-    /// を再現し、指摘が挙げた `dx[2]≈0.75`〈CUDA 側は是正前 butterfly
-    /// reduction では 1 になっていた〉と一致することを確認する。
-    /// `logits=[0,0,0,0]` の `log_softmax` は全要素 `ln(0.25)` で
-    /// `y.exp()=0.25` （`Var::log_softmax` の forward と同じ式。
-    /// 本テストは `Op::LogSoftmax` の forward を経由せず `y` を
-    /// 直接与える単体テストのため `autodiff` クレートへの依存は
-    /// 発生しない）。
+    /// `logits=[0,0,0,0]`・`g=[1e20,-1e20,1,0]` の相殺入力で、ホストと完全同順の逐次和が桁落ちなく
+    /// `Σ_dim(g)=1`（`dx[2]≈0.75`）を再現することを確認する。`logits=[0,0,0,0]` の `log_softmax` は
+    /// 全要素 `ln(0.25)` で `y.exp()=0.25`。`y` を直接与える単体テストのため `autodiff` クレートに依存しない。
     #[test]
     fn host_model_matches_sequential_sum_for_cancelling_upstream_grad() {
         let y_row = [0.25f32.ln(); 4];
