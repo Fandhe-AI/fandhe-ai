@@ -1,12 +1,8 @@
-//! デバイス常駐 KV（K-3）の CPU 参照実装（イシュー #3111。設計
-//! `docs/device-resident-kv-paged-attention-design.md` §4・§5）。
+//! デバイス常駐 KV の CPU 参照実装（設計 `docs/device-resident-kv-paged-attention-design.md` §4・§5）。
 //!
-//! # 役割と責務境界
-//!
-//! `ops.rs::CpuBackendOps` の `paged_kv_append`・`paged_attention_forward` が呼ぶ
-//! ホスト slice 上の計算本体。CUDA・Metal のカーネルと同じ入力契約（スロット写像・
-//! ブロックテーブル・`seq_lens`）を持つので、実機 parity テスト（#3113）の期待値生成器に
-//! なる。引数検証は `tensor-core` の共通関数
+//! `ops.rs::CpuBackendOps` の `paged_kv_append`・`paged_attention_forward` が呼ぶホスト slice 上の
+//! 計算本体。CUDA・Metal と同じ入力契約（スロット写像・ブロックテーブル・`seq_lens`）を持ち、
+//! 実機 parity テストの期待値生成器になる。引数検証は `tensor-core` の共通関数
 //! （[`fandhe_ai_tensor_core::validate_paged_kv_append`]・
 //! [`fandhe_ai_tensor_core::validate_paged_attention`]）を `ops.rs` が先に通す。
 //!
@@ -14,11 +10,9 @@
 //!
 //! query へ先に `scale` を掛け、score は `Dh` 方向に `f32::mul_add` で逐次累積する。
 //! 系列方向は論理位置 `j = 0..` の単一の連続ループで max → `exp(s − max)` の和 →
-//! 正規化重みの `mul_add` 加重和を求める。結合順序が単一の連続 K ループと異ならない
-//! ので統一複合判定をそのまま適用できる（REQ-2）。
+//! 正規化重みの `mul_add` 加重和を求める（結合順序が単一の連続 K ループと同じ。REQ-2）。
 //!
-//! 本ファイルは `unsafe` を持たず、添字アクセスはすべて `get`／`get_mut`（範囲外は
-//! panic でなく `Err`。REQ-8）。
+//! `unsafe` は持たず、添字アクセスはすべて `get`／`get_mut`（範囲外は panic でなく `Err`。REQ-8）。
 
 #![forbid(unsafe_code)]
 

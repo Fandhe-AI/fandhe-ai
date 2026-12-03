@@ -876,11 +876,9 @@ pub(super) fn cross_entropy_loss_backward_device_core(
     if let Some(o) = out.as_deref() {
         check_cpu_into_out(o, logits.shape())?;
     }
-    // 非有限（NaN・±inf）の `scale` は書き込みの前に拒否する（契約: 所有者承認 2026-11-24・
-    // #4365 コメント 7125569393。チェーンが渡す `1/m`（m >= 1）は常に有限で通常経路は不変）。
-    // 検証順序は「デバイス・rank・target 形状・空形状（Unsupported）・要素数・target 値・出力形状」の
-    // あとの最後に置く: 既存の `Err` の優先順位（とそれを固定する既存テスト）を一切変えず、
-    // `scale` 起因の拒否だけが追加の入口になる。出力へは 1 要素も書かない（`run` より前）。
+    // 非有限（NaN・±inf）の `scale` は書き込みの前に拒否する（チェーンが渡す `1/m`（m >= 1）は
+    // 常に有限で通常経路は不変）。検証順序はデバイス〜出力形状の検査の最後に置き、
+    // 既存の `Err` の優先順位を変えない。出力へは 1 要素も書かない（`run` より前）。
     if !scale.is_finite() {
         return Err(invalid(format!(
             "{ctx}: scale must be finite (got {scale})"
@@ -1584,7 +1582,7 @@ mod ce_tests_4363 {
         (x, vec![2, 0, 3])
     }
 
-    /// C = 2^24 + 1・t = 2^24 は `c as f32` の丸めで誤拒否されない（codex P1）。
+    /// C = 2^24 + 1・t = 2^24 は `c as f32` の丸めで誤拒否されない。
     #[test]
     fn class_index_above_f32_exact_range_is_accepted() {
         let c = (1usize << 24) + 1;
@@ -1720,7 +1718,7 @@ mod ce_tests_4363 {
     }
 
     /// `[m, C]` の積が `usize` を超える shape のバッファは、バッファ参照（`numel()` の未検査の積）より前に
-    /// 型付きエラーで拒否し、panic しない（forward・backward・`_into` 共通。codex P1）。
+    /// 型付きエラーで拒否し、panic しない（forward・backward・`_into` 共通）。
     #[test]
     fn overflowing_logits_shape_is_rejected_without_panic() {
         let c = usize::MAX / 2 + 1;

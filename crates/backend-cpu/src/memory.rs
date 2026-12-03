@@ -320,7 +320,7 @@ impl MemoryOps for CpuMemory {
             return Err(BackendError::DeviceMismatch);
         }
         // プール付きバッファは drop で内部ハンドルがプールへ戻るため、Vec を奪うと
-        // 抜け殻が再利用される（codex P1）。コピー版へ退いて実体を保つ。
+        // 抜け殻が再利用される。コピー版へ退いて実体を保つ。
         if buffer.is_pool_owned() {
             return self.download(&buffer);
         }
@@ -328,7 +328,7 @@ impl MemoryOps for CpuMemory {
         let numel = buffer.numel();
         // 不変ダウンキャストで型を先に確認する。`as_any` のみ実装した外部ハンドルに
         // 可変ダウンキャスト（`as_any_mut` 既定実装は panic）を行うと、
-        // `DeviceMismatch` の前に panic するため（codex P1）。
+        // `DeviceMismatch` の前に panic するため。
         if buffer.downcast_handle::<CpuBufferHandle>().is_none() {
             return Err(BackendError::DeviceMismatch);
         }
@@ -728,7 +728,7 @@ mod tests {
         ));
     }
 
-    /// `as_any` のみ実装した外部ハンドルでも panic せず `DeviceMismatch` を返す（codex P1）。
+    /// `as_any` のみ実装した外部ハンドルでも panic せず `DeviceMismatch` を返す。
     #[test]
     fn download_owned_foreign_handle_without_as_any_mut_is_mismatch() {
         #[derive(Debug)]
@@ -746,7 +746,7 @@ mod tests {
         ));
     }
 
-    /// プール付きバッファは `download_owned` で Vec を奪わず、同サイズ再確保が健全（codex P1）。
+    /// プール付きバッファは `download_owned` で Vec を奪わず、同サイズ再確保が健全。
     #[test]
     fn download_owned_pooled_buffer_keeps_shell_intact() {
         use fandhe_ai_tensor_core::pool::{PoolConfig, PooledMemory};

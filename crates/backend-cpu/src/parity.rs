@@ -1,24 +1,17 @@
-//! バックエンド間数値一致の統一複合判定ユーティリティ・FMA 契約参照点（TASK-2.2a・#53）。
+//! バックエンド間数値一致の統一複合判定ユーティリティ・FMA 契約参照点。
 //!
-//! `backend-cpu` は「無条件で有効化される数値一致の参照点」（`crate` ルートの
-//! ドキュメント参照）であり、本モジュールはその責務を 2 点に具体化する。
+//! `backend-cpu` は「無条件で有効化される数値一致の参照点」で、本モジュールはその責務を 2 点に具体化する。
 //!
-//! 1. **複合判定** ([`compare`]・[`assert_parity`]): REQ-2 が定める統一複合判定
-//!    「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の唯一の実体。#54（CPU-CUDA
-//!    ペア）・#55（CPU-Metal ペア）はいずれも本関数を呼んで判定する想定であり、
-//!    `&[f32]` のみを引数に取るバックエンド非依存インターフェースとすることで
-//!    全ペア共通利用を成立させる（受け入れ条件）。
+//! 1. **複合判定** ([`compare`]・[`assert_parity`]): REQ-2 の統一複合判定
+//!    「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の唯一の実体。`&[f32]` のみを引数に取る
+//!    バックエンド非依存インターフェースで、全ペアが共通に呼ぶ。
 //! 2. **FMA 契約の参照 matmul** ([`matmul_reference_fma`]): CPU 参照実装の丸め方針
-//!    （`f32::mul_add`・逐次 k 昇順の演算順序固定）を GPU 側の既定 FMA 契約と
-//!    揃える基準点（PoC-v2-5 の K=4096 ストレスケースで実測確認済み。
-//!    `.claude/rules/coding-rust.md`）。[`crate::gemm`] の公開 GEMM 入口群は
-//!    本関数と bit 完全一致する契約を `tests/fma_contract.rs` で固定する。
+//!    （`f32::mul_add`・逐次 k 昇順の演算順序固定）を GPU 側の既定 FMA 契約と揃える基準点
+//!    （`.claude/rules/coding-rust.md`）。[`crate::gemm`] の公開 GEMM 入口群は本関数と
+//!    bit 完全一致する契約を `tests/fma_contract.rs` で固定する。
 //!
-//! **移植元**: `docs/spec/03-poc/poc-v2-5-backend-numeric-parity/code/rust/src/compare.rs`
-//! （判定ロジックは差分なしで移植。`assert` による panic を型付きエラー
-//! （[`ParityError`]）に置き換え、テスト支援 API（[`assert_parity`]）を追加した
-//! 点のみ productize している。coding-rust.md「本番経路で unwrap/expect を
-//! 使わない」に対応するため）。
+//! 判定ロジックの `assert` による panic は型付きエラー（[`ParityError`]）に置き換えてある
+//! （coding-rust.md「本番経路で unwrap/expect を使わない」）。
 
 use crate::gemm::GemmError;
 
@@ -53,19 +46,13 @@ impl std::fmt::Display for ParityError {
 
 impl std::error::Error for ParityError {}
 
-/// 複合判定結果と誤差分布（PoC-v2-5 `CompareReport` の移植）。
+/// 複合判定結果と誤差分布。
 ///
-/// #54/#55 の失敗時診断・`evidence/compare_*.log` 相当のレポート転記に使う
-/// 想定のため、判定結果（[`fail_count`](Self::fail_count)）に加え
+/// 判定結果（[`fail_count`](Self::fail_count)）に加え、失敗時診断・レポート転記用に
 /// 分布統計（max/mean・p50/p99/p99.9）を保持する。
-///
-/// [`max_fail_abs_diff`](Self::max_fail_abs_diff) は #186 Codex Review 指摘
-/// （PR #257）対応で追加した診断フィールド: `max_abs_diff`（全セル対象）と
-/// `max_rel_err`（全セル対象）はそれぞれ別セル由来でありうるため、
-/// `ABSOLUTE_RESCUE_THRESHOLD` 引き上げ案の根拠には「fail したセルに限定した
-/// 絶対誤差の最大値」（＝その値まで閾値を上げれば全 fail セルが救済される
-/// 境界値）を使う必要がある。判定式（`compare` 内の `pass`/`fail`）自体は
-/// 変更していない（単なる集計対象の追加）。
+/// [`max_fail_abs_diff`](Self::max_fail_abs_diff) は fail セルに限定した絶対誤差の最大値で、
+/// `ABSOLUTE_RESCUE_THRESHOLD` 引き上げ案の根拠（全 fail セルが救済される境界値）に使う。
+/// `max_abs_diff`／`max_rel_err`（全セル対象）はそれぞれ別セル由来でありうるため代用できない。
 #[derive(Debug, Clone, Copy)]
 pub struct CompareReport {
     pub total: usize,
@@ -77,20 +64,12 @@ pub struct CompareReport {
     pub p50_abs_diff: f64,
     pub p99_abs_diff: f64,
     pub p999_abs_diff: f64,
-    /// fail したセル（`compare` の複合判定で不合格）に限定した `abs_diff` の
-    /// 最大値。fail セルが 1 つもない場合は 0.0。
+    /// fail したセル（`compare` の複合判定で不合格）に限定した `abs_diff` の最大値。
+    /// fail セルが 1 つもない場合は 0.0。
     ///
-    /// fail セルの `abs_diff` が非有限（NaN・Inf。GPU 側が NaN を返した場合等）
-    /// の場合は `f64::INFINITY` を保持する（#186・PR #257 Codex Review
-    /// 再指摘対応: `0.0f64.max(NaN)` は NaN 側を残さず `0.0` のままになり
-    /// 「fail セルなし」と誤認されるため、非有限 diff は通常の `f64::max`
-    /// 集計に混ぜず `INFINITY` センチネルへ退避する）。呼び出し側は
-    /// この値を集計・表示に使う前に必ず `is_finite()` で確認すること
-    /// （`INFINITY` は「非有限 diff の fail セルが存在した」ことを示す
-    /// センチネルであり、通常の有限値と同じ扱いで平均等の計算に混ぜると
-    /// 結果が汚染される。`wmma_tolerance_probe.rs::report_row` の
-    /// マージン列は `max_abs_diff`（全セル対象。本フィールドとは別集計）を
-    /// 使っており本フィールドの非有限化に影響されない）。
+    /// fail セルの `abs_diff` が非有限（NaN・Inf）なら `f64::INFINITY` センチネルを保持する
+    /// （`0.0f64.max(NaN)` は 0.0 のままで「fail セルなし」と誤認されるため）。
+    /// 集計・表示に使う前に必ず `is_finite()` で確認すること（平均等に混ぜると結果が汚染される）。
     pub max_fail_abs_diff: f64,
 }
 
@@ -101,29 +80,12 @@ impl CompareReport {
     }
 }
 
-/// REQ-2 統一複合判定。`a`・`b` は同じ shape の flat データを想定し、
-/// 呼び出し元（#54・#55 のペアテスト）が長さ一致を保証できない場合は
-/// [`ParityError::LengthMismatch`] を返す。
+/// `values` の最大値を求める。非有限（NaN・Inf）要素を黙って無視しない。
 ///
-/// バックエンド非依存の `&[f32]` インターフェースのため、CPU-CUDA・
-/// CPU-Metal・（将来の）CUDA-Metal のいずれのペアでも同一関数を呼べる
-/// （受け入れ条件: 全ペア共通で成立する判定ユーティリティ）。
-/// `values` の最大値を求める（`f64::max` ベースの素朴な `fold` と異なり、
-/// 非有限（NaN・Inf）要素を silently に無視しない）。
-///
-/// `f64::max` は IEEE 754 の `maxNum` 相当で NaN を相手側の値に置き換える
-/// （`0.0f64.max(f64::NAN) == 0.0`）。同符号 Inf 同士の差分（`Inf - Inf`）は
-/// NaN になるため、`abs_diffs`/`rel_errs`（`max_fail_abs_diff` と異なり
-/// fail セル限定ではなく全セル対象の集計）に素朴な `fold(0.0, f64::max)` を
-/// 使うと、NaN 要素が「最大値に寄与しない」として扱われ、他の要素が
-/// すべて 0.0 のとき集計値が 0.0 のまま残ってしまう。呼び出し元の
-/// `margin()`（`wmma_tolerance_probe.rs`）は `observed <= 0.0` を
-/// 「誤差ゼロ・余裕は無限大」として `"inf"` と表示するため、f16
-/// オーバーフロー等で本来使用不能なスイープ行が誤って `inf` margin
-/// （最良の結果）と誤表示される（#997 Cursor Bugbot 指摘）。
-/// 非有限要素が 1 件でもあれば `f64::INFINITY` を返し、以後 `.max()` で
-/// 上書きされないセンチネルとして扱う（`max_fail_abs_diff` と同じ設計。
-/// 本関数コメント中段参照）。
+/// `f64::max` は NaN を相手側の値に置き換える（`0.0f64.max(f64::NAN) == 0.0`）ため、素朴な
+/// `fold(0.0, f64::max)` は他要素がすべて 0.0 のとき 0.0 を返し、呼び出し元の `margin()`
+/// （`wmma_tolerance_probe.rs`）が `inf` margin（最良）と誤表示する。
+/// 非有限要素が 1 件でもあれば `f64::INFINITY`（以後 `.max()` で上書きされないセンチネル）を返す。
 fn max_nonfinite_aware(values: &[f64]) -> f64 {
     let mut acc = 0.0f64;
     for &v in values {
