@@ -1,27 +1,20 @@
-//! `SWIZZLE_ENABLED`（threadgroup ID スウィズル。イシュー #540・#795・
-//! #1279）の数値契約: base（`swizzle_enabled=false`）/head（`true`）の
-//! 出力がビット単位で一致することを実機で確認する受け入れテスト（AC-1）。
+//! `SWIZZLE_ENABLED`（threadgroup ID スウィズル。イシュー #540・#795・#1279）の数値契約: base
+//! （`swizzle_enabled=false`）/head（`true`）の出力がビット単位で一致することを実機で確認する
+//! 受け入れテスト（AC-1）。
 //!
-//! `examples/gemm_swizzle_ab_bench.rs` のフェーズ 0 は `dispatch_auto`
-//! 経路のみを毎回の A/B 計測前セルフチェックとして自己検証するが、本ファイル
-//! は独立した `#[ignore]` テストとして `dispatch_auto`・`dispatch_tiled_prepared`
-//! の両経路を size 512/1024/2048/4096 で固定する
-//! （`tests/gemm_fine_barrier_bit_match.rs`〈#809・#1278〉と同型構成）。
+//! `examples/gemm_swizzle_ab_bench.rs` のフェーズ 0 は `dispatch_auto` 経路のみを自己検証するが、
+//! 本ファイルは独立した `#[ignore]` テストとして `dispatch_auto`・`dispatch_tiled_prepared` の
+//! 両経路を size 512/1024/2048/4096 で固定する（`gemm_fine_barrier_bit_match.rs` と同型構成）。
 //!
-//! threadgroup ID スウィズルは各 C タイルを担当する threadgroup の
-//! tgid→タイル座標写像のみを変え、その threadgroup が実行する演算
-//! （K ループ順・FMA 契約・simdgroup 分担）自体は変わらない。また各出力
-//! 要素は正確に 1 threadgroup が 1 回書くため（`shaders/gemm.metal` の
-//! `tiled_block_out_of_range` 早期 return により余剰 threadgroup は無害化
-//! される。`docs/perf/metal-gemm-tgid-swizzle-ab.md` 参照）、base/head の
-//! 出力は演算オペランド列レベルで不変であり、両経路とも `assert_eq!` の
-//! 厳密一致（tolerance 不使用）で検証する。
+//! スウィズルは各 C タイルを担当する threadgroup の tgid→タイル座標写像のみを変え、演算
+//! （K ループ順・FMA 契約・simdgroup 分担）自体は変えない。各出力要素は正確に 1 threadgroup が
+//! 1 回書く（`shaders/gemm.metal` の `tiled_block_out_of_range` 早期 return で余剰 threadgroup は
+//! 無害化される。`docs/perf/metal-gemm-tgid-swizzle-ab.md`）ため、base/head は演算オペランド列
+//! レベルで不変で、両経路とも `assert_eq!` の厳密一致（tolerance 不使用）で検証する。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（GitHub
-//! ホステッド・ubuntu-latest）では `#![cfg(target_os = "macos")]` により
-//! コンパイル対象外になり、`#[ignore]` により通常の `cargo test` からも
-//! 除外される（`tests/gemm_fine_barrier_bit_match.rs` と同じ方針）。実行するには
-//! macOS 実機で以下を叩く:
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する（`#![cfg(target_os = "macos")]` により CI では
+//! コンパイル対象外、`#[ignore]` により通常の `cargo test` からも除外。`gemm_fine_barrier_bit_match.rs`
+//! と同じ方針）。実行するには macOS 実機で以下を叩く:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release --test gemm_swizzle_bit_match -- --ignored --nocapture
@@ -36,13 +29,10 @@ use fandhe_ai_backend_metal::{MetalBuffer, MetalContext, MetalGemm, tile};
 /// プロトコルであることを明示するため揃える）。
 const SEED: u64 = 0xC0FFEE;
 
-/// AC-1 のビット単位一致検証を `to_bits()` 経由で行う（`assert_eq!` の
-/// `f32` 数値比較は IEEE 754 の `+0.0 == -0.0` を区別できず、符号ビットの
-/// 差異を見逃しうるため。`gemm_fine_barrier_bit_match.rs::assert_bit_exact`
-/// と同じ理由。PR #1372 codex-review P2 指摘 discussion r3943195893 の
-/// 教訓を踏襲）。`NaN` は `to_bits()` がビットパターンをそのまま返すため
-/// `NaN != NaN` の数値比較特性に引きずられず、ビットパターンが完全一致
-/// する場合のみ一致と判定する。
+/// AC-1 のビット単位一致検証を `to_bits()` 経由で行う（`assert_eq!` の `f32` 数値比較は
+/// `+0.0 == -0.0` を区別できず符号ビットの差異を見逃しうるため。
+/// `gemm_fine_barrier_bit_match.rs::assert_bit_exact` と同じ理由）。`NaN` は `to_bits()` が
+/// ビットパターンをそのまま返すため、ビットパターンが完全一致する場合のみ一致と判定する。
 fn assert_bit_exact(base: &[f32], head: &[f32], size: usize, dispatch_name: &str) {
     let base_bits: Vec<u32> = base.iter().map(|v| v.to_bits()).collect();
     let head_bits: Vec<u32> = head.iter().map(|v| v.to_bits()).collect();

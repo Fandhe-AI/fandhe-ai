@@ -1,52 +1,23 @@
-//! イシュー #1706 調査: MSL `bfloat` 型・`simdgroup_bfloat8x8` の
-//! コンパイル可用性を実機でコンパイルプローブし、将来のデバイス常駐
-//! ネイティブ bf16 経路（bf16 のまま H2D・`simdgroup_bfloat8x8` GEMM 等）
-//! の実現可能性を判断する材料を整備する診断テスト群。
+//! イシュー #1706 調査: MSL `bfloat` 型・`simdgroup_bfloat8x8` のコンパイル可用性を実機でプローブし、
+//! 将来のデバイス常駐ネイティブ bf16 経路（bf16 のまま H2D・`simdgroup_bfloat8x8` GEMM 等）の
+//! 実現可能性を判断する材料を整備する診断テスト群。
 //!
-//! # 位置づけ（調査限定。本番結線なし）
+//! - 調査限定で本番結線なし。`crate::typed_bf16`（ホスト側変換＋既存 f32 カーネル委譲）の実装可否は
+//!   本ファイルの結果に依存しない。`gemm.rs`／`shaders/gemm.metal`／`tile.rs`／`Cargo.toml` は変更しない。
+//! - MSL ソースは `src/shaders/` に置かず本モジュール内の `const &str` で保持する
+//!   （`crate::gemm_mpp_diag_tests` と同じ判断: `src/shaders/*.metal` は本番 `include_str!`・
+//!   `shader_source_evidence` テストの走査対象で、調査専用ソースが本番シェーダ集合に見えるため）。
+//! - `lib.rs` の兄弟モジュールに置くのは `crate::context::MetalContext`・
+//!   `crate::pipeline::compile_options`（`pub(crate)`）へ到達するため。`objc2` 系 FFI 型に触れるので
+//!   `cfg(all(test, target_os = "macos"))`。
+//! - 非 gating: 可否自体が調査対象のデータなので、成否を `println!` で記録し panic しない
+//!   （`crate::gemm_mpp_diag_tests::mpp_metal4_compile_probe` と同方針）。すべて `#[ignore]`（Metal 実機依存）。
+//! - 新規 `unsafe` は本ファイル内（`#[cfg(test)]` 限定）に閉じ、`encode_mpp_nn` と同一形の FFI 呼び出し
+//!   （`setBuffer_offset_atIndex`／`newBufferWithBytes_length_options`）のみを追加する。
 //!
-//! `crate::typed_bf16`（`impl TypedOps<half::bf16> for MetalBackendOps`。
-//! ホスト側変換＋既存 f32 カーネル委譲）の実装可否は本ファイルの結果に
-//! **依存しない**（`typed_bf16.rs` モジュール doc 「(a) と (b) の分離」
-//! 参照）。本ファイルが決めるのは (b)（ネイティブ bf16 経路の実現可能性）
-//! のみであり、`gemm.rs`／`shaders/gemm.metal`／`tile.rs`／`Cargo.toml`
-//! への変更を一切含まない（新規診断テストファイルの追加のみ）。
-//!
-//! # MSL ソースの配置（`src/shaders/` に置かない理由）
-//!
-//! `crate::gemm_mpp_diag_tests` と同じ判断: `src/shaders/*.metal` は
-//! 本番 `include_str!` 対象・`shader_source_evidence` テストの走査対象
-//! のため、本調査専用のソースをそこへ置くと本番シェーダ集合に誤って
-//! 混入したように見える。本モジュール内の `const &str` として保持する。
-//!
-//! # 配置理由
-//!
-//! `crate::context::MetalContext`・`crate::pipeline::compile_options`
-//! （`pub(crate)`）へ到達するため、integration test ではなく `lib.rs`
-//! の兄弟モジュールとして配置する（`crate::gemm_mpp_diag_tests` と
-//! 同じ理由）。`objc2` 系 FFI 型に触れるため
-//! `cfg(all(test, target_os = "macos"))` を付ける。
-//!
-//! # 非 gating（成否を `println!` で記録し panic しない）
-//!
-//! 可否自体が調査対象のデータであり、失敗を異常系として扱わない
-//! （`crate::gemm_mpp_diag_tests::mpp_metal4_compile_probe` と同方針）。
-//! すべて `#[ignore]`（Metal 実機依存）。
-//!
-//! # unsafe の範囲
-//!
-//! 新規 `unsafe` は本ファイル内（`#[cfg(test)]` 限定）に閉じ、
-//! `crate::gemm_mpp_diag_tests::encode_mpp_nn` と同一形の FFI 呼び出し
-//! （`setBuffer_offset_atIndex`／`newBufferWithBytes_length_options`）
-//! のみを追加する。本番コードへの unsafe 追加はない。
-//!
-//! # 実測記入欄
-//!
-//! 本エージェント実行環境（Linux）には Apple Silicon 実機への到達手段が
-//! ないため、本ファイルの `#[ignore]` テストは未実測のまま Mac
-//! セッションへ申し送る。実行コマンド・保存先は
-//! `docs/perf/logs/metal-typed-bf16-probe-1706/README.md`・実測結果の
-//! 転記先は `docs/backend-dtype-dispatch-design.md` §13.6 を参照。
+//! 実測記入欄: 実機（Apple Silicon）での `#[ignore]` テストは未実測。実行コマンド・保存先は
+//! `docs/perf/logs/metal-typed-bf16-probe-1706/README.md`、結果の転記先は
+//! `docs/backend-dtype-dispatch-design.md` §13.6。
 
 use objc2::rc::Retained;
 use objc2_foundation::NSString;
@@ -273,8 +244,7 @@ fn p4_probe_inputs() -> Vec<f32> {
         state ^= state << 17;
         // 上位 32bit を符号なし整数として取り出し `u32::MAX` で正規化する
         // （`f32::from_bits` へ直接投げると指数部が偏り極小値に潰れる。
-        // レビュー指摘: 旧実装は `state >> 40` で 24bit しか残らず
-        // 全反復で同一の極小値近傍〈= -500.0〉に収束していた）。
+        // 下位の少数ビットだけを使うと全反復が同一の極小値近傍へ収束するため上位を使う）。
         let raw = (state >> 32) as u32;
         let unit = raw as f32 / u32::MAX as f32; // [0.0, 1.0]
         let v = unit * 1000.0 - 500.0; // [-500.0, 500.0]
@@ -283,18 +253,14 @@ fn p4_probe_inputs() -> Vec<f32> {
     inputs
 }
 
-/// P4: `float(bfloat(in[i]))` の数値スモーク（P1 可の場合のみ意味を
-/// 持つ。P1 が不可ならこのテストもコンパイル失敗として同じ理由で
-/// 失敗する）。ホスト `half::bf16::from_f32` と bit 単位で突き合わせ、
+/// P4: `float(bfloat(in[i]))` の数値スモーク（P1 可の場合のみ意味を持つ。P1 が不可ならこのテストも
+/// コンパイル失敗として同じ理由で失敗する）。ホスト `half::bf16::from_f32` と bit 単位で突き合わせ、
 /// 一致件数・不一致件数を `println!` する（非 gating）。
 ///
-/// P1〜P3 は本番既定言語版・`Version3_1` 明示のいずれかが成功すれば
-/// bfloat 利用可能と判定する（`probe_compile_both_lang_conditions`）ため、
-/// 本テストも同じ 2 条件フォールバック（既定 → 失敗時のみ `Version3_1`）
-/// でコンパイルする。既定が失敗し `Version3_1` のみ成功する環境で
-/// 早期 return すると (b) roundtrip 数値データが収集されず Mac
-/// セッションへ引き継がれないため（Cursor Bugbot 指摘・イシュー #1706
-/// PR #1803 レビュー）。
+/// P1〜P3 は本番既定言語版・`Version3_1` 明示のいずれかが成功すれば bfloat 利用可能と判定する
+/// （`probe_compile_both_lang_conditions`）ため、本テストも同じ 2 条件フォールバック
+/// （既定 → 失敗時のみ `Version3_1`）でコンパイルする。既定が失敗し `Version3_1` のみ成功する環境で
+/// 早期 return すると roundtrip の数値データが収集されないため。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn p4_bfloat_roundtrip_numeric_smoke() {

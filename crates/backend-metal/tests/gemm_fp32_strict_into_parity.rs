@@ -1,18 +1,13 @@
-//! `MetalBackendOps::gemm_fp32_strict_into`（`BackendOps::
-//! gemm_fp32_strict_into` の Metal 実装。イシュー #1555・
-//! `docs/device-resident-update-design.md` 追補）の実機テスト。
+//! `MetalBackendOps::gemm_fp32_strict_into`（`BackendOps::gemm_fp32_strict_into` の Metal 実装。
+//! イシュー #1555・`docs/device-resident-update-design.md` 追補）の実機テスト。
 //!
-//! `crates/backend-cpu/tests/gemm_into_parity.rs`（イシュー #1212）と同型
-//! の受け入れ基準（`gemm_fp32_strict` との bit 完全一致・NaN 事前充填
-//! 領域の非破壊・範囲外オフセットの拒否）に加え、Metal 実装固有の契約
-//! （NT/TN は encode-only 直接書き込み・NN/TT/分類不能形状はホスト経路
-//! フォールバックで成功〈codex-review 指摘・PR #1556〉・デバイス不一致の
-//! 拒否）を検証する。
+//! `crates/backend-cpu/tests/gemm_into_parity.rs`（イシュー #1212）と同型の受け入れ基準
+//! （`gemm_fp32_strict` との bit 完全一致・NaN 事前充填領域の非破壊・範囲外オフセットの拒否）に加え、
+//! Metal 実装固有の契約（NT/TN は encode-only 直接書き込み・NN/TT/分類不能形状はホスト経路
+//! フォールバックで成功・デバイス不一致の拒否）を検証する。
 //!
-//! **イシュー #1566 追加**: `MetalBackendOps::gemm_fp32_strict_into_
-//! with_bias_reduce_tracked`（bias 勾配も同一ディスパッチで同時に
-//! 計算する拡張版）の bit 完全一致・NaN 事前充填非破壊・境界検査を
-//! 本ファイル末尾のテスト群で検証する。
+//! 拡張版 `gemm_fp32_strict_into_with_bias_reduce_tracked`（bias 勾配も同一ディスパッチで同時計算。
+//! イシュー #1566）の bit 完全一致・NaN 事前充填非破壊・境界検査は末尾のテスト群で検証する。
 //!
 //! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
 //!
@@ -42,11 +37,9 @@ fn tensor(data: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
     Tensor::new(data, shape).unwrap()
 }
 
-/// 要素ごとの `to_bits()` 比較（bit 完全一致契約の検証。codex-review
-/// 指摘・PR #1556: `assert_eq!(&[f32], &[f32])` は `+0.0`／`-0.0` を
-/// 同一値として扱い区別できないため、符号付きゼロの取り違えを見逃す
-/// おそれがある。`f32::to_bits()` はビット表現をそのまま比較するため
-/// `+0.0`（`0x0000_0000`）と `-0.0`（`0x8000_0000`）を確実に区別する）。
+/// 要素ごとの `to_bits()` 比較（bit 完全一致契約の検証）。`assert_eq!(&[f32], &[f32])` は
+/// `+0.0`／`-0.0` を同一値として扱い符号付きゼロの取り違えを見逃すが、`f32::to_bits()` は
+/// `+0.0`（`0x0000_0000`）と `-0.0`（`0x8000_0000`）を確実に区別する。
 fn assert_bits_eq(actual: &[f32], expected: &[f32], ctx: &str) {
     assert_eq!(
         actual.len(),
@@ -204,18 +197,13 @@ fn gemm_fp32_strict_into_rejects_device_mismatch() {
     );
 }
 
-/// NN（両オペランドとも行優先 contiguous。`layout::classify_2d` の
-/// NT/TN 判定条件を満たさない形状）は `Unsupported` を返さず、ホスト経路
-/// `gemm_fp32_strict` の結果を [`MemoryOps::upload_into`] で書き込む
-/// フォールバックにより成功する（codex-review 指摘・PR #1556。
-/// `ops::MetalBackendOps::gemm_fp32_strict_into` doc「`Unsupported` を
-/// 返さない理由」）。`Unsupported` を返すと呼び出し元
-/// `DeviceParamStore::fill_resident_weight_grad` がストア全体の
-/// `resident_grad_capability` を `Some(false)` に確定させてしまい、
-/// 同一 backward 内で先に成功済みの resident slot を読めなくする
-/// （`crates/facade/tests/device_param_store_metal_mixed_shape_grad.rs`
-/// の回帰テストが実例を検証する）。NT/TN 経路と同じく `gemm_fp32_strict`
-/// と bit 完全一致し、範囲外の NaN 事前充填領域も変更されない。
+/// NN（両オペランドとも行優先 contiguous。`layout::classify_2d` の NT/TN 判定条件を満たさない形状）は
+/// `Unsupported` を返さず、ホスト経路 `gemm_fp32_strict` の結果を [`MemoryOps::upload_into`] で書き込む
+/// フォールバックにより成功する（`ops::MetalBackendOps::gemm_fp32_strict_into` doc「`Unsupported` を
+/// 返さない理由」）。`Unsupported` を返すと呼び出し元 `DeviceParamStore::fill_resident_weight_grad` が
+/// ストア全体の `resident_grad_capability` を `Some(false)` に確定させ、同一 backward 内で先に成功済みの
+/// resident slot を読めなくする（`crates/facade/tests/device_param_store_metal_mixed_shape_grad.rs` が検証）。
+/// NT/TN 経路と同じく `gemm_fp32_strict` と bit 完全一致し、範囲外の NaN 事前充填領域も変更されない。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn gemm_fp32_strict_into_falls_back_to_host_path_for_nn_shape() {
@@ -262,10 +250,8 @@ fn gemm_fp32_strict_into_falls_back_to_host_path_for_nn_shape() {
     );
 }
 
-/// `x_t` の strides が `[1, 1]` になる `in_features=1` の縮退ケース
-/// （codex-review 指摘の実例そのもの。`Linear(1, 8)` の d_weight）は
-/// `layout::classify_2d` が NN と分類し本メソッド旧実装では
-/// `Unsupported` になっていたが、NN フォールバックにより成功する。
+/// `x_t` の strides が `[1, 1]` になる `in_features=1` の縮退ケース（`Linear(1, 8)` の d_weight）は
+/// `layout::classify_2d` が NN と分類し、NN フォールバックにより成功する（`Unsupported` にしない）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn gemm_fp32_strict_into_falls_back_for_in_features_one_transpose() {
@@ -307,14 +293,10 @@ fn gemm_fp32_strict_into_falls_back_for_in_features_one_transpose() {
     );
 }
 
-/// 符号付きゼロ（`-0.0`）を含むオペランドでも `gemm_fp32_strict_into` が
-/// `gemm_fp32_strict` と bit 完全一致することを確認する（codex-review
-/// 指摘・PR #1556）。`assert_eq!(&[f32], &[f32])` は `-0.0 == 0.0`
-/// （IEEE 754 の等価性）のため符号の取り違えを検出できず、旧版の
-/// テストは実際には符号ビットを検証していなかった。`assert_bits_eq`
-/// （`to_bits()` 比較）へ置き換えたことで、本テストが実際に符号ビット
-/// まで検証していることを NT/TN 経路・NN フォールバック経路の双方で
-/// 確認する。
+/// 符号付きゼロ（`-0.0`）を含むオペランドでも `gemm_fp32_strict_into` が `gemm_fp32_strict` と
+/// bit 完全一致することを確認する。`assert_eq!(&[f32], &[f32])` は `-0.0 == 0.0` のため符号の取り違えを
+/// 検出できないので、`assert_bits_eq`（`to_bits()` 比較）で符号ビットまで NT/TN 経路・NN フォールバック
+/// 経路の双方で検証する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn gemm_fp32_strict_into_bit_matches_with_negative_zero_operands() {

@@ -217,16 +217,11 @@ fn rmsnorm_matches_backend_cpu_directly() {
     );
 }
 
-/// 極値入力（有限だが `f32` の二乗が overflow する大きさ・非正規化数級の
-/// 極小値）での CPU-Metal parity（イシュー #1102。codex-review 指摘・
-/// PR #1120: 単純な Kahan 補償和は `v.x * v.x` を `f32` のまま先に計算
-/// するため、有限入力〈例 `2e20f`〉でも二乗が overflow して `inf` になり、
-/// Kahan 補償計算が `inf - inf` で `NaN` を生んでいた。scale/ssq 方式
-/// 〈`rmsnorm.metal::rmsnorm_ssq_add` 等。overflow-safe な二乗和
-/// アルゴリズム〉でこれを解消したことを実機で確認する）。CPU 参照は
-/// `fandhe_ai_backend_cpu::rmsnorm::run_rmsnorm_f32`（本 PR で `f64`
-/// アキュムレータ化済み。同じ極値でも二乗和が overflow しない）を使う。
-/// tolerance は変更していない。
+/// 極値入力（有限だが `f32` の二乗が overflow する大きさ・非正規化数級の極小値）での CPU-Metal parity
+/// （イシュー #1102）。単純な Kahan 補償和は `v.x * v.x` を `f32` のまま計算するため、有限入力
+/// （例 `2e20f`）でも二乗が overflow して `inf`、Kahan が `inf - inf` で `NaN` を生む。scale/ssq 方式
+/// （`rmsnorm.metal::rmsnorm_ssq_add` 等。overflow-safe な二乗和）でこれを解消したことを実機で確認する。
+/// CPU 参照は `fandhe_ai_backend_cpu::rmsnorm::run_rmsnorm_f32`（`f64` アキュムレータ）を使う。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn rmsnorm_matches_backend_cpu_with_extreme_magnitude_values() {
@@ -267,15 +262,10 @@ fn rmsnorm_matches_backend_cpu_with_extreme_magnitude_values() {
     );
 }
 
-/// `eps` が極端に大きい場合（`f32::MAX` 級）の CPU-Metal parity（イシュー
-/// #1102。codex-review 指摘・PR #1120 1 件目: `eps` を疑似要素として
-/// `scale/ssq` へ折り込む際に `sqrt(eps * n)` を素朴に計算すると、`eps`
-/// が `f32::MAX` 級・`hidden` がある程度大きい場合に `eps * n` 自体が
-/// `f32` の表現範囲を超えて `inf` になり、`rstd` が誤って `0` になって
-/// いた〈CPU/CUDA は `f64` で `sum_sq*inv_n + eps` を計算するため有限〉。
-/// `sqrt(eps) * sqrt(n)` への変形〈`rmsnorm.metal::rmsnorm_finalize_rstd`〉
-/// でこの中間 overflow を解消したことを実機で確認する）。tolerance は
-/// 変更していない。
+/// `eps` が極端に大きい場合（`f32::MAX` 級）の CPU-Metal parity（イシュー #1102）。`eps` を疑似要素として
+/// `scale/ssq` へ折り込む際に `sqrt(eps * n)` を素朴に計算すると、`eps * n` が `f32` の範囲を超えて `inf` に
+/// なり `rstd` が誤って `0` になる（CPU/CUDA は `f64` で計算するため有限）。`sqrt(eps) * sqrt(n)` への変形
+/// （`rmsnorm.metal::rmsnorm_finalize_rstd`）で中間 overflow を解消したことを実機で確認する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn rmsnorm_matches_backend_cpu_with_extreme_eps() {
@@ -313,16 +303,12 @@ fn rmsnorm_matches_backend_cpu_with_extreme_eps() {
     );
 }
 
-/// `NaN` 要素を含む行の CPU-Metal parity（イシュー #1102。codex-review
-/// 指摘・PR #1120 2 件目: `rmsnorm_ssq_add` の `a > scale` 比較は `NaN`
-/// で常に偽になり、`scale` が未だ `0.0f`（このレーンで最初の要素が
-/// `NaN` だった場合）だと寄与が黙って捨てられ非有限値が伝播しなかった。
-/// CPU/CUDA は `f64` 逐次和のため `NaN` を含む行全体が `NaN` になる意味論
-/// であり、Metal も同じ意味論へ揃えたことを実機で確認する）。`NaN` を
-/// 含む行と含まない行を混在させ、`NaN` 要素の位置（先頭・非先頭）も
-/// 変えて検証する。tolerance は変更していない（`NaN` 同士は
-/// `assert_parity` の複合判定では比較できないため、本テストは
-/// `is_nan()`／`is_finite()` の直接検査で判定する）。
+/// `NaN` 要素を含む行の CPU-Metal parity（イシュー #1102）。`rmsnorm_ssq_add` の `a > scale` 比較は
+/// `NaN` で常に偽になり、`scale` が未だ `0.0f`（このレーンで最初の要素が `NaN`）だと寄与が黙って
+/// 捨てられ非有限値が伝播しない。CPU/CUDA は `f64` 逐次和のため `NaN` を含む行全体が `NaN` になる意味論で、
+/// Metal も揃えたことを実機で確認する。`NaN` を含む行と含まない行を混在させ、`NaN` 要素の位置
+/// （先頭・非先頭）も変えて検証する。`NaN` 同士は `assert_parity` の複合判定で比較できないため、
+/// `is_nan()`／`is_finite()` の直接検査で判定する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn rmsnorm_propagates_nan_matching_backend_cpu() {
@@ -333,8 +319,7 @@ fn rmsnorm_propagates_nan_matching_backend_cpu() {
     let hidden = 17usize; // 非 4 の倍数。スカラー経路を含む。
     let eps = 1e-5f32;
     let mut x_data = Xorshift64Star::new(53_001).fill_vec(rows * hidden);
-    // 行 0: 先頭要素（このレーンで最初に処理される要素）が NaN
-    // （codex-review が指摘した scale==0 のまま捨てられるケースの直撃）。
+    // 行 0: 先頭要素（このレーンで最初に処理される要素）が NaN（scale==0 のまま捨てられるケース）。
     x_data[0] = f32::NAN;
     // 行 1: 非先頭要素が NaN（scale が既に非ゼロになった後の NaN 遭遇）。
     x_data[hidden + 3] = f32::NAN;
@@ -373,34 +358,18 @@ fn rmsnorm_propagates_nan_matching_backend_cpu() {
     );
 }
 
-/// 同一行に複数の `+inf` 要素がある場合の CPU-Metal parity（イシュー
-/// #1102。codex-review・Bugbot 指摘・PR #1120 の同根バグ: `rmsnorm_ssq_add`
-/// で `scale` が既に `+inf` の状態に次の `a == +inf` が来ると、`a > scale`
-/// が偽（`inf > inf` は偽）になり `else if` 分岐の `ratio = a / scale =
-/// inf/inf` が `NaN` になって `ssq` を汚染していた。CPU/CUDA の `f64`
-/// 意味論では二乗和が `inf` になり `rstd` は有限の `0` になる（`ssq` 自体
-/// は `NaN` にならない）ため、この汚染は意味論の不一致だった。
-/// `isinf(scale) && isinf(a)` の明示分岐（リスケール計算をスキップし
-/// `scale` を `+inf` のまま維持する）でこれを解消したことを実機で確認
-/// する。
+/// 同一行に複数の `+inf` 要素がある場合の CPU-Metal parity（イシュー #1102）。`rmsnorm_ssq_add` で
+/// `scale` が既に `+inf` の状態に次の `a == +inf` が来ると、`a > scale` が偽になり `ratio = inf/inf = NaN`
+/// が `ssq` を汚染する。CPU/CUDA の `f64` 意味論では二乗和が `inf`・`rstd` は有限の `0` になるため、
+/// `isinf(scale) && isinf(a)` の明示分岐（リスケールをスキップし `scale` を `+inf` のまま維持）で
+/// 揃えたことを実機で確認する。
 ///
-/// `hidden=65`（非 4 の倍数のためスカラー経路。`hidden > 32` でレーン
-/// 割当 `idx % 32` が複数レーンにまたがる）で、**同一レーン配置**
-/// （grid-stride ストライドの性質により 1 レーンは `idx, idx+32,
-/// idx+64, ...` を担当する。`idx=0` と `idx=32` はいずれもレーン 0 が
-/// 同一ループ内で逐次処理する）と**別レーン配置**（`idx=0` はレーン 0・
-/// `idx=1` はレーン 1。butterfly 縮約で `rmsnorm_ssq_combine` の
-/// `isinf(scale) && isinf(other_scale)` 分岐を経由する）の両方を検証
-/// する。
+/// `hidden=65`（スカラー経路。`idx % 32` が複数レーンにまたがる）で、同一レーン配置（`idx=0` と `idx=32`）と
+/// 別レーン配置（`idx=0` と `idx=1`。butterfly 縮約で `rmsnorm_ssq_combine` の
+/// `isinf(scale) && isinf(other_scale)` 分岐を経由する）の両方を検証する。
 ///
-/// `rstd = 0`（`sum(x^2) = inf` により有限に帰着する）が正しい意味論
-/// だが、`+inf` 要素**自体**の出力は `x_i * rstd = inf * 0 = NaN`
-/// （IEEE 754 の不定形）になる——これは実装のバグではなく、無限大を
-/// 「無限小の rstd で正規化する」という操作が数学的に不定であることの
-/// 反映であり、CPU 参照実装（`f64` 蓄積の素朴な `x * rstd` 計算）でも
-/// 同じ `NaN` になる（本テストはこの一致も検証する）。それ以外の
-/// 有限要素の出力は `finite * 0 = 0.0`（丸め誤差の入り込む余地がない
-/// 厳密な等式）になるため、tolerance を使わず直接値検査で判定する
+/// 正しい意味論は `rstd = 0` で、`+inf` 要素自体の出力は `inf * 0 = NaN`（CPU 参照も同じ）、有限要素は
+/// `finite * 0 = 0.0`（厳密な等式）。このため tolerance を使わず直接値検査で判定する
 /// （`assert_parity` は `NaN` 位置を含む比較に使わない）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]

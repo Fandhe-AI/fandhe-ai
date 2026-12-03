@@ -1,90 +1,36 @@
-//! `MetalGemm::dispatch_auto` の split-K 2 パス経路（イシュー #1516 で
-//! 本番結線・#1544 で既定有効化）を実行時に無効化する opt-out スイッチ
-//! （イシュー #1545）。
+//! `MetalGemm::dispatch_auto` の split-K 2 パス経路（本番結線・既定有効）を実行時に無効化する
+//! opt-out スイッチ（イシュー #1545）。
 //!
-//! # 背景・2 段ゲートの関係
-//!
-//! split-K 経路への到達は次の 2 段すべてが揃って初めて成立する
-//! （`gemm.rs::dispatch_auto_with_route_impl` の分岐条件を参照。かつては
-//! コンパイル時定数 `tile::SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED` を
-//! 含む 3 段ゲートだったが、#1547 で当該定数とドリフト検出テストを撤去し
-//! 本モジュールの実行時トグルへ一本化した）。
-//!
-//! 1. `MetalGemm::split_k_auto_enabled`（インスタンス単位フィールド。
-//!    `MetalGemm::new` は常に `true` 固定で渡す。`new_with_split_k_auto`
-//!    で個別インスタンスごとに明示 `true`／`false` を指定できる A/B
-//!    診断用の入口）。
-//! 2. 本モジュールの [`split_k_enabled`]（**プロセスワイドな実行時
-//!    フラグ**。イシュー #1545 で新設）。
-//!
-//! 上記 1. はコンパイル時・構築時に固定される値であり、実行中の
-//! プロセスから split-K を一時的に無効化する手段がなかった
-//! （`docs/backend-metal-splitk-parity-judgment-decision.md` の baseline
-//! 非後退方式は split-K 到達形状で classic 経路と bit 一致しないため、
-//! 運用上「今だけ classic に固定したい」場面〈例: candle 比ゲート再計測
-//! での切り分け〉に対応できない）。本モジュールはその間隙を埋める
-//! 実行時トグルであり、`crates/backend-cuda/src/precision.rs`
-//! （`AtomicU8` によるプロセスワイド精度モード切替）と同型の設計を
-//! `AtomicBool` で踏襲する。
+//! split-K 経路への到達は次の 2 段が揃って成立する（`gemm.rs::dispatch_auto_with_route_impl`）。
+//! 1. `MetalGemm::split_k_auto_enabled`（インスタンス単位。`MetalGemm::new` は常に `true`、
+//!    `new_with_split_k_auto` で A/B 診断用に指定できる。構築時に固定される）
+//! 2. 本モジュールの [`split_k_enabled`]（プロセスワイドな `AtomicBool`。`backend-cuda::precision` と同型）
 //!
 //! # 契約
 //!
-//! - **既定値は `true`**（#1544 の本番既定と同一。フラグ導入前後で
-//!   デフォルト挙動は完全に不変）。
-//! - `false` の間、`dispatch_auto`（`gemm.rs::dispatch_auto_with_route_impl`
-//!   の分岐条件に本フラグが AND で加わる）は 1. の値に関わらず常に
-//!   classic 経路（`GemmRoute::Classic`）へ固定され、結線前
-//!   （`fandhe-ai =0.8.0` 相当）と bit 同一の出力を返す（fail-closed に
-//!   「安全な既知の経路」へ倒す設計。split-K 側で問題が起きても `false`
-//!   にすれば必ず classic へ戻せる）。
-//! - `true` に戻すと `split_k_auto_enabled` の値で決まる従来どおりの
-//!   経路選択に戻る（本フラグが `true` であること自体は split-K 到達を
-//!   保証しない。1. が `true` かつ `tile::should_split_k` が対象形状と
-//!   判定した場合のみ split-K に到達する）。
-//! - **プロセスワイド**（`Device` 単位ではない）。`context_cache::
-//!   cached_gemm` が保持する `MetalGemm` シングルトンはシェーダの
-//!   実行時コンパイルを伴う重い構築コストを持つため、本フラグの
-//!   切り替えのために `MetalGemm` を作り直すことはしない
-//!   （`split_k_auto_enabled` フィールド自体は不変のまま、呼び出しの
-//!   都度本フラグを読み取ることで対応する）。
-//! - `AtomicBool`（`Ordering::SeqCst`。頻度が低い設定変更のため緩い
-//!   順序による最適化は不要と判断。`precision.rs` の `AtomicU8` と同じ
-//!   判断）でスレッド間で安全に共有できるため `Mutex` 等は要さない。
+//! - 既定値は `true`（本番既定）。`false` の間、`dispatch_auto` は 1. に関わらず常に classic 経路（`GemmRoute::Classic`）へ固定され、
+//!   結線前（`fandhe-ai =0.8.0` 相当）と bit 同一の出力を返す（fail-closed に既知の経路へ倒す）。
+//! - `true` に戻しても split-K 到達は保証されない（1. が `true` かつ `tile::should_split_k` が
+//!   対象形状と判定した場合のみ）。
+//! - プロセスワイド（`Device` 単位ではない）。`cached_gemm` のシングルトンは構築コストが重いため
+//!   作り直さず、呼び出しの都度本フラグを読む。`Ordering::SeqCst`（変更頻度が低く緩い順序は不要）。
 //!
-//! `facade::set_metal_split_k_gemm_enabled`／`metal_split_k_gemm_enabled`
-//! から委譲される（composition root。`docs/compat-api-scope.md` §0）。
+//! `facade::set_metal_split_k_gemm_enabled`／`metal_split_k_gemm_enabled` から委譲される
+//! （composition root。`docs/compat-api-scope.md` §0）。
 //!
-//! # 既定値の単一情報源（イシュー #1547 是正・PR #1553 codex-review 指摘）
+//! # 既定値の単一情報源
 //!
-//! `SPLIT_K_DEFAULT_ENABLED` は split-K 到達の既定値を表す単一の契約
-//! 定数であり、次の 2 箇所の既定値をこの定数から seed する:
-//!
-//! (a) 本モジュールの実行時トグル初期値
-//!     `SPLIT_K_RUNTIME_ENABLED = AtomicBool::new(SPLIT_K_DEFAULT_ENABLED)`
-//! (b) `crate::gemm::MetalGemm::new` 系の通常コンストラクタが
-//!     `Self::new_with_gates` へ渡す per-instance フィールド
-//!     `split_k_auto_enabled` の既定値（`gemm.rs` の 7 箇所すべてが
-//!     `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED` を参照する）
-//!
-//! #1547 で撤去したコンパイル時ゲート `tile::
-//! SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED`（`dispatch_auto` 自体の結線
-//! 有無を切り替えるゲート）の代替ではない点に注意: 本番経路を無効化する
-//! 唯一の切替手段は上記 2 段ゲート（per-instance フィールド・実行時
-//! トグル）であり、本定数は「その 2 段が seed する既定値が意図せず
-//! `false` へドリフトしていないか」を Linux（macOS 実機を要さない）
-//! でも検出するための契約定数に過ぎない（本モジュール自体は
-//! `cfg(target_os = "macos")` に閉じておらず常時コンパイルされるため、
-//! `tests` モジュールのドリフト検出テストは CI で実行される）。
+//! `SPLIT_K_DEFAULT_ENABLED` は実行時トグルの初期値と `MetalGemm::new` 系が渡す `split_k_auto_enabled` の
+//! 既定値（`gemm.rs` の 7 箇所）の両方を seed する契約定数で、seed 値が `false` へドリフトしていないかを
+//! Linux でも検出する（ドリフト検出テストは CI で実行される）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// split-K 到達の既定値の単一情報源（イシュー #1547 是正。本モジュール
-/// 冒頭「既定値の単一情報源」節参照）。`true`（#1544 の本番既定・#1516
-/// の本番結線・#1515 §10.4 の ADOPT 確定と同一）。
+/// split-K 到達の既定値の単一情報源（本モジュール冒頭「既定値の単一情報源」節参照）。
+/// `true`（本番既定）。
 pub(crate) const SPLIT_K_DEFAULT_ENABLED: bool = true;
 
-/// split-K 実行時トグル本体。既定は `SPLIT_K_DEFAULT_ENABLED`
-/// （`true`。#1544 の本番既定と同一）。
+/// split-K 実行時トグル本体。既定は `SPLIT_K_DEFAULT_ENABLED`（`true`）。
 static SPLIT_K_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(SPLIT_K_DEFAULT_ENABLED);
 
 /// split-K 2 パス経路への実行時分岐を有効化・無効化する。
@@ -148,17 +94,10 @@ mod tests {
         }
     }
 
-    /// `SPLIT_K_DEFAULT_ENABLED` 自体が `true` にコミットされていることを
-    /// ロックする（Linux でも実行される契約テスト。PR #1553 codex-review
-    /// P1 指摘: 削除された旧 `tile.rs` の
-    /// `split_k_dispatch_auto_production_enabled_is_true_by_default` は
-    /// 本番コンストラクタへ渡す既定値が `true` であることを Linux でも
-    /// 検証していたが、置換後の 7 箇所のリテラルには同等の検証がなかった。
-    /// 本テストと `gemm.rs` の 7 箇所の参照〈`crate::split_k_runtime::
-    /// SPLIT_K_DEFAULT_ENABLED`〉・実行時トグル初期値〈直下の定義〉が
-    /// いずれも本定数から seed されるため、本定数のドリフト検出のみで
-    /// 両方をカバーする）。`black_box` は削除された旧テストと同じく
-    /// 定数評価への最適化での握り潰しを避ける目的。
+    /// `SPLIT_K_DEFAULT_ENABLED` 自体が `true` にコミットされていることをロックする
+    /// （Linux でも実行される契約テスト）。本番コンストラクタの既定値（`gemm.rs` の 7 箇所の参照）と
+    /// 実行時トグル初期値はいずれも本定数から seed されるため、本定数のドリフト検出だけで両方を
+    /// カバーする。`black_box` は定数評価の最適化による握り潰しを避けるため。
     #[test]
     fn split_k_default_enabled_is_true() {
         assert!(
@@ -172,23 +111,14 @@ mod tests {
         );
     }
 
-    /// [`split_k_enabled`] の**現在値**が `SPLIT_K_DEFAULT_ENABLED` と
-    /// 一致することを、`set_split_k_enabled` を一切呼ばずに検証する
-    /// （PR #1553 codex-review P1 指摘: 旧
-    /// `default_is_enabled_when_no_prior_test_left_it_disabled` は
-    /// 「明示的に true へ戻した直後は true を観測できる」という
-    /// setter 呼び出し後の往復契約しか検証していなかった）。
+    /// [`split_k_enabled`] の現在値が `SPLIT_K_DEFAULT_ENABLED` と一致することを、
+    /// `set_split_k_enabled` を一切呼ばずに検証する（setter 呼び出し後の往復だけでは既定値の
+    /// ドリフトを検出できないため）。
     ///
-    /// 本テストが安全である根拠（帰納法）: 本ファイル内の他の全テストは
-    /// [`FlagGuard`] を経由し、`Drop` が `acquire()` 時点で捕捉した
-    /// `original` へ必ず復元する（panic 時も unwind 経由で `Drop` が
-    /// 走る）。ロック未取得のままフラグを書き換えるテスト（クレート内・
-    /// `tests/*.rs` の別プロセス実行分を含め）は本クレートに存在しない
-    /// （`grep -rn set_split_k_enabled` で確認済み）。したがって
-    /// プロセス起動直後の初期値が `SPLIT_K_DEFAULT_ENABLED` である限り、
-    /// 以降どのテストが何回実行されても「区間の始点で読んだ値へ必ず
-    /// 戻す」性質が保たれ、他のどのテストの後に本テストが実行されても
-    /// 観測値は `SPLIT_K_DEFAULT_ENABLED` のままになる。
+    /// 安全である根拠: 本ファイル内の他の全テストは [`FlagGuard`] を経由し、`Drop`（panic 時の
+    /// unwind を含む）が `acquire()` 時点の値へ必ず復元する。ロック未取得のままフラグを書き換える
+    /// テストは本クレートに存在しないため、プロセス起動直後の初期値が既定値である限り、
+    /// どのテストの後に実行しても観測値は `SPLIT_K_DEFAULT_ENABLED` のままになる。
     #[test]
     fn current_value_matches_default_without_prior_setter_call() {
         let _guard = FlagGuard::acquire();
@@ -213,24 +143,15 @@ mod tests {
 
     #[test]
     fn disabling_then_restoring_round_trips_via_guard() {
-        // 初期値の取得から復元確認までを同一のロック区間内（`guard` が
-        // 生存している間）に収める。当初は `_guard` をブロックで早期
-        // drop し、ロック解放後に外側で読んだ `outer_original` と比較して
-        // いたが、その両読み取り（ロック取得前の初期値読み取り・ロック
-        // 解放後の復元確認）はいずれも本ロックの保護区間外であり、
-        // 並列実行される他テスト（例: `set_true_then_false_round_trips`）
-        // がその隙間でフラグを書き換えると比較が偽陰性・偽陽性になり
-        // うる欠陥だった（PR #1546 codex-review P2 指摘）。`guard` を
-        // スコープ末尾まで生存させることで、初期値の捕捉・書き換え・
-        // 復元操作の検証をすべてロック保持中に行う。
+        // 初期値の捕捉・書き換え・復元の検証をすべて `guard` が生存する同一ロック区間内で行う
+        // （保護区間外で読むと、並列実行される他テストがその隙間でフラグを書き換えて
+        // 偽陰性・偽陽性になりうる）。
         let guard = FlagGuard::acquire();
         let original = guard.original;
         set_split_k_enabled(false);
         assert!(!split_k_enabled());
-        // `Drop for FlagGuard` が行う復元処理（`set_split_k_enabled(self.
-        // original)`）と同じ操作をロックを保持したまま直接検証する
-        // （`guard` をここで drop してロック解放後に確認すると上記と同じ
-        // 欠陥が再発するため、drop を待たずに検証する）。
+        // `Drop for FlagGuard` が行う復元処理と同じ操作をロック保持中に直接検証する
+        // （`guard` をここで drop してロック解放後に確認すると保護区間外の読み取りになるため）。
         set_split_k_enabled(original);
         assert_eq!(split_k_enabled(), original);
         // スコープ末尾で `guard` が drop され、同じ復元処理が冪等に
