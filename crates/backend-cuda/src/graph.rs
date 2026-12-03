@@ -1,70 +1,27 @@
-//! 学習 step の CUDA Graph capture／instantiate／launch 経路（opt-in・
-//! 既定 OFF。イシュー #1349・親 #1348・ルート #1341 → #1269）。
+//! 学習 step の CUDA Graph capture／instantiate／launch 経路（opt-in・既定 OFF）。
+//! 設計は `docs/backend-cuda-graph-step-capture-design.md`。
 //!
-//! # スコープ（設計は `docs/backend-cuda-graph-step-capture-design.md`）
+//! # capture の種類
 //!
-//! 本モジュールが capture できるのは学習 step のうち **update 区間
-//! （`BackendOps::sgd_step_device_tracked`）のみ**であり、forward／
-//! backward は対象外（既存データパスがホスト境界・pageable H2D を含み
-//! capture の前提〈同一ストリーム上の driver 呼び出しのみで完結する
-//! こと〉を満たさないため。同 design doc §1・§3.2）。`exec update`
-//! （`cuGraphExecUpdate_v2`）は cudarc の安全 API に存在せず `unsafe`
-//! 導入がユーザー承認事項のため本モジュールでは実装しない（同 doc
-//! §3。構造変化時は再 capture + 再 instantiate で置き換える）。
-//!
-//! # 推論 forward チェーンの capture（イシュー #2115。別機構）
-//!
-//! 学習 step の update 区間（上記・`STEP_GRAPH_MODE`・#1349）とは**別の
-//! 機構**として（#4167 以降は**既定 ON**・opt-out 可）、推論 forward チェーン（`DeviceParamStore::
-//! predict_device_chain` の層カーネル列）を 1 本の graph へ capture し、
-//! 2 回目以降は graph launch 1 回で再生する経路を持つ
-//! （`run_captured_linear_chain`・opt-in は [`infer_graph_enabled`]・
-//! 環境変数 `FANDHE_AI_CUDA_GRAPH_INFER`・#4167 以降は既定 ON。
-//! `0` 等の `1`／`true` 以外の値や API 明示 false で OFF）。層ごとの kernel
-//! launch と出力バッファの `alloc_zeroed`・入力の `upload` 新規確保を
-//! 除去することが目的で、graph・staging・中間バッファは thread-local の
-//! `INFER_GRAPHS` が所有する。**stream 種別（created stream）の決定は
-//! 学習側と共通**（`device.rs` が `step_graph_mode` と本 opt-in の OR で
-//! 決める。ordinal ごとに sticky）。設計・判定規則は
-//! `docs/perf/infer-chain-graphcapture-cuda-ab.md`・
-//! `docs/inference-chain-single-sync-design.md` §11。
-//!
-//! # 学習 step 全体の capture（イシュー #3260。さらに別機構）
-//!
-//! 上の update 区間のみの capture は効果が中立と判定され既定 OFF のまま（design doc §6）。
-//! #3252 で forward・MSE・backward・SGD の全カーネルが同期なしの 1 区間に並ぶようになったため、
-//! その区間全体を 1 本の graph へ capture・再生する **3 つ目の opt-in** を持つ
-//! （`run_captured_train_chain`・opt-in は [`train_graph_enabled`]・環境変数
-//! `FANDHE_AI_CUDA_GRAPH_TRAIN`・既定 OFF・API setter なし）。方式は (A) 再 capture だけ
-//! （`cuGraphExecUpdate` は使わず新規 `unsafe` なし。design doc §8）。stream 種別の決定は
-//! 学習 update・推論と共通の OR（`device.rs`）。キャッシュ（`TRAIN_GRAPHS`）・診断カウンタ
-//! （[`TrainGraphStats`]）・抑止（`TrainCaptureThrottle`）は他の 2 機構と独立。
+//! - **update 区間のみ**（`BackendOps::sgd_step_device_tracked`）: forward／backward は対象外
+//!   （ホスト境界・pageable H2D を含み capture の前提を満たさない）。`cuGraphExecUpdate_v2` は
+//!   `unsafe` 導入が承認事項のため使わず、構造変化時は再 capture + 再 instantiate する。
+//! - **推論 forward チェーン**（別機構・既定 ON）: `DeviceParamStore::predict_device_chain` を
+//!   1 本の graph へ capture し、2 回目以降は launch 1 回で再生する（`run_captured_linear_chain`・
+//!   [`infer_graph_enabled`]・`FANDHE_AI_CUDA_GRAPH_INFER`。`1`／`true` 以外か API の明示 false で
+//!   OFF）。設計は `docs/perf/infer-chain-graphcapture-cuda-ab.md`。
+//! - **学習 step 全体**（別機構・既定 OFF）: forward・MSE・backward・SGD の同期なし区間を
+//!   capture・再生する（`run_captured_train_chain`・[`train_graph_enabled`]・
+//!   `FANDHE_AI_CUDA_GRAPH_TRAIN`。再 capture のみで新規 `unsafe` なし。design doc §8）。
 //!
 //! # opt-in フラグと共有ストリーム（`device.rs` との契約）
 //!
-//! `STEP_GRAPH_MODE` は 3 値（`GraphMode::Off`／`GraphMode::StreamOnly`／
-//! `GraphMode::On`）。`device.rs::CudaDevice::new` は
-//! `step_graph_mode` が `StreamOnly` 以上のときのみ `ctx.new_stream()`
-//! （capture 可能な非 legacy ストリーム）を保持し、`Off` のときは現行の
-//! `default_stream()`（legacy NULL stream。capture 不可）を維持する。
-//! `StreamOnly` は「created stream の event 管理コストのみを計測したい」
-//! 診断用の中間状態（イシュー #1350 が「ストリーム種別の効果」と
-//! 「capture の効果」を分離計測するために使う。design doc §9）で、
-//! capture 自体は行わない（`captured_segment_key`（`ops.rs::CudaBackendOps::captured_segment_key`）相当の判定は `On`
-//! のみ `Some` を返す）。
-//!
-//! **フラグは最初の CUDA デバイス初期化より前に設定する必要がある**
-//! （`CudaDevice` は ordinal ごとに 1 回だけ `context_cache::cached_device`
-//! で構築され、以後生存し続けるため。design doc §4.1）。
-//!
-//! # thread-local graph キャッシュ
-//!
-//! `CudaGraph`（`cudarc::driver::CudaGraph`）は `Send`/`Sync` を実装せず
-//! （NVIDIA の規定でも graph オブジェクトはスレッド非安全）、プロセス
-//! ワイド static へは `unsafe impl Send` なしに置けない。そのため
-//! `STEP_GRAPHS` は `thread_local!` とし、[`SegmentKey`] をキーに
-//! 最大 `MAX_CACHED_GRAPHS_PER_THREAD` 件まで保持する（超過時は挿入順
-//! 最古を evict）。
+//! 3 機構の opt-in の OR で stream 種別を決める（ordinal ごとに sticky）。`STEP_GRAPH_MODE` は
+//! `GraphMode::Off`／`StreamOnly`／`On` で、`CudaDevice::new` は `StreamOnly` 以上のときだけ
+//! capture 可能な `ctx.new_stream()` を保持する（`Off` は legacy NULL stream で capture 不可）。
+//! **フラグは最初の CUDA デバイス初期化より前に設定する**（`CudaDevice` は ordinal ごとに 1 回だけ
+//! 構築されるため）。キャッシュ `STEP_GRAPHS` は `thread_local!`（`CudaGraph` が `Send`/`Sync` で
+//! ないため）で、[`SegmentKey`] をキーに最大 `MAX_CACHED_GRAPHS_PER_THREAD` 件を保持する。
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -120,12 +77,10 @@ impl GraphMode {
     /// `device.rs::CudaDevice::new` が created stream を選ぶべきかどうか
     /// （`StreamOnly` 以上）。
     ///
-    /// `internal-diagnostics` feature 有効時は未使用になる（codex-review
-    /// P0 再々指摘対応・PR #1390 マージ時是正）: `device.rs::CudaDevice::
-    /// new` は同 feature が有効な間、`unsafe { ctx.disable_event_tracking()
-    /// }` を呼ぶ分岐自体を cfg でコンパイル対象から外し `StreamKind::
-    /// Legacy` に固定するため、本メソッドを呼ぶ側の分岐が存在しなくなる
-    /// （`device.rs::CudaDevice::new` の cfg 分岐コメント参照）。
+    /// `internal-diagnostics` feature 有効時は未使用になる: `device.rs::CudaDevice::
+    /// new` は同 feature が有効な間、`unsafe { ctx.disable_event_tracking() }` を
+    /// 呼ぶ分岐自体を cfg で外して `StreamKind::Legacy` に固定するため、本メソッドを
+    /// 呼ぶ側の分岐が存在しなくなる。
     #[cfg_attr(feature = "internal-diagnostics", allow(dead_code))]
     pub(crate) fn requires_created_stream(self) -> bool {
         !matches!(self, GraphMode::Off)
@@ -317,24 +272,12 @@ struct CachedGraph {
 const MAX_CACHED_GRAPHS_PER_THREAD: usize = 8;
 
 thread_local! {
-    // Cursor Bugbot Medium 指摘対応（PR #1390 マージ時是正）: 旧稿は
-    // `SegmentKey`（`generation`・`config_key`・リソース `addr`／
-    // `numel`）のみをキーとする単一 `HashMap` だったため、device
-    // ordinal を一切区別しなかった。`generation` は ordinal ごとに 0
-    // から始まる独立したカウンタ（`context_cache::current_generation`）
-    // であり、`addr`（CUDA driver の仮想アドレス）も別デバイス上の
-    // 別バッファが同じ値になりうる（driver の確保パターン次第で現実に
-    // 起こりうる）ため、同一スレッドが複数 GPU 上で capture を行うと
-    // 「別デバイスの graph を誤って replay する」「別デバイスの graph
-    // キャッシュを誤って evict する」双方が起こりえた（opt-in は
-    // プロセスワイドで全 CUDA device に適用されるため、multi-GPU 構成
-    // では実際に到達しうる経路。design doc の前提「1 スレッドが同時に
-    // 触るのは 1 ordinal」を型で保証していなかった）。
-    //
-    // 外側を ordinal でパーティションし、世代不一致の evict（下記
-    // `put_cached_graph` の `retain`）も同一 ordinal のサブマップ内に
-    // 閉じることで、別 ordinal の graph を replay・evict する経路を
-    // 構造的になくす。
+    // キャッシュは ordinal ごとにパーティションする。`generation` は ordinal ごとに
+    // 0 から始まる独立カウンタで、`addr`（driver の仮想アドレス）も別デバイスの別
+    // バッファが同じ値になりうるため、`SegmentKey` だけをキーにすると multi-GPU
+    // 構成で別デバイスの graph を replay・evict しうる。世代不一致の evict
+    // （`put_cached_graph` の `retain`）も同一 ordinal のサブマップ内に閉じ、別
+    // ordinal の graph に触れる経路を構造的になくす。
     static STEP_GRAPHS: RefCell<HashMap<usize, HashMap<SegmentKey, CachedGraph>>> =
         RefCell::new(HashMap::new());
     static NEXT_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -393,53 +336,23 @@ fn put_cached_graph(ordinal: usize, key: SegmentKey, graph: CudaGraph) {
     });
 }
 
-/// [`crate::ops::CudaBackendOps::run_captured_sgd_step_segment`] の実体
-/// （イシュー #1349）。
+/// [`crate::ops::CudaBackendOps::run_captured_sgd_step_segment`] の実体。
 ///
-/// **codex-review P0 指摘対応（旧稿からの 2 つの変更）**:
+/// - 任意クロージャを受け取らない: `param`／`grad`／`velocity`（SGD 更新区間が触れる全リソース）を
+///   直接引数に取り、区間本体も本関数が固定的に [`CudaBackendOps::sgd_step_device_tracked`] を呼ぶ。
+///   呼び出し元は任意コードを注入できない（`BackendOps::run_captured_sgd_step_segment` の doc 参照）。
+/// - capture 開始前に in_flight をドレインする: キャッシュミスの分岐で
+///   `context_cache::begin_capture_session` を**呼び出しスレッド自身のトークンを 1 つも保持していない
+///   状態で**呼び、その後に初めて `begin_driver_call` を呼ぶ。逆順だと、`begin_driver_call` 通過済みの
+///   他スレッドの呼び出しが capture 開始後にカーネルを起動し、graph へ混入しうる。
 ///
-/// 1. **任意クロージャの撤廃**: 旧稿は `resources: &mut [&mut
-///    DeviceBuffer<f32>]` と任意クロージャ `body` を受け取っていたが、
-///    `body` が `resources` に含まれない外部 `DeviceBuffer<f32>` を
-///    クロージャキャプチャ経由で直接触れる抜け道があった
-///    （`fandhe_ai_tensor_core::backend_ops::BackendOps::
-///    run_captured_sgd_step_segment` doc コメント参照）。本関数は
-///    `param`／`grad`／`velocity`（SGD 更新区間が触れる全リソース）を
-///    直接引数として受け取り、区間本体（capture 対象のカーネル起動）も
-///    本関数が固定的に [`CudaBackendOps::sgd_step_device_tracked`] を
-///    呼ぶことで行う。呼び出し元は任意コードを注入できない。
-/// 2. **capture 開始前の in_flight ドレイン**: 旧稿は `begin_driver_call`
-///    （呼び出しスレッド自身のトークン取得）を `begin_capture_session`
-///    より前に呼んでいたため、他スレッドが capture 開始の**直前**に
-///    `begin_driver_call` を通過済み（`in_flight` に計上済みだが実際の
-///    driver 呼び出しはまだ）だった場合、その呼び出しが capture 開始後に
-///    共有ストリームへカーネル起動を発行し、意図せず graph へ混入し
-///    うる窓があった。本関数はキャッシュミスの分岐で
-///    `context_cache::begin_capture_session`（他スレッドの `in_flight`
-///    をドレインしてから返る）を**呼び出しスレッド自身のトークンを
-///    1 つも保持していない状態で**呼び、その後に初めて
-///    `begin_driver_call` を呼ぶ（`context_cache::begin_capture_session`
-///    doc コメントの契約）。
-///
-/// 手順（モジュール冒頭コメント・design doc §4.3。PR #1390 再修正で
-/// ウォームアップの位置を変更）:
-/// 1. thread-local キャッシュに `key` があれば `begin_driver_call` で
-///    poison／世代検査してから `graph.launch()` して
-///    [`SegmentRun::Replayed`] を返す。
-/// 2. なければ、まず独立した `begin_driver_call` 境界で SGD カーネルを
-///    ウォームアップ（NVRTC コンパイル・モジュールロードを capture の
-///    排他区間の外で済ませる。Bugbot Medium 指摘対応）→
-///    `begin_capture_session`（in_flight ドレイン完了と同一ロック区間で
-///    `capturing_active` を設定済み）→ `begin_driver_call` →
-///    `stream.begin_capture` → SGD 更新 1 回 →
-///    `stream.end_capture`（成功時は `graph.upload()` を 1 回）→
-///    初回 `graph.launch()` → キャッシュへ格納して
-///    [`SegmentRun::Captured`] を返す。
-///
-/// SGD 更新が `Err` を返した場合・`end_capture` 自体が失敗した場合は、
-/// capture を安全に終了させたうえで `Err` を返す（graph はキャッシュに
-/// 残さない）。空 graph（`end_capture` が `Ok(None)`）は fail-closed
-/// エラーとする（design doc §4.3 手順 3）。
+/// 手順（design doc §4.3）: (1) キャッシュに `key` があれば `begin_driver_call` で poison／世代検査して
+/// から `graph.launch()` し [`SegmentRun::Replayed`] を返す。(2) なければ、独立した `begin_driver_call`
+/// 境界で SGD カーネルをウォームアップ（NVRTC コンパイルを capture の排他区間の外で済ませる）→
+/// `begin_capture_session` → `begin_driver_call` → `stream.begin_capture` → SGD 更新 1 回 →
+/// `stream.end_capture`（成功時は `graph.upload()`）→ 初回 `graph.launch()` → キャッシュへ格納して
+/// [`SegmentRun::Captured`] を返す。SGD 更新や `end_capture` が失敗した場合は capture を安全に終了
+/// させて `Err` を返し、graph はキャッシュに残さない。空 graph は fail-closed のエラーとする。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_captured_sgd_step_segment(
     ordinal: usize,
@@ -454,14 +367,10 @@ pub(crate) fn run_captured_sgd_step_segment(
 ) -> Result<SegmentRun, BackendError> {
     // ① キャッシュヒット: 既存 graph を再生する。
     //
-    // `begin_driver_call` は別スレッドの capture と競合しただけでも
-    // 一過性の `BackendError::DeviceContextCaptureInProgress` を返しうる
-    // （`context_cache::begin_driver_call` doc コメント参照）。この場合
-    // graph 自体は破損しておらず再利用可能なため、素朴に `?` で早期
-    // return すると take 済みの graph がどこにも戻らずキャッシュから
-    // 失われ、次回呼び出しで再 capture・re-instantiate が必要になって
-    // しまう（codex-review P2 指摘・PR #1390）。よってエラー発生時は
-    // graph をキャッシュへ戻してからエラーを返す。
+    // `begin_driver_call` は別スレッドの capture と競合しただけでも一過性の
+    // `BackendError::DeviceContextCaptureInProgress` を返しうる。graph は壊れて
+    // いないため、`?` で早期 return せずキャッシュへ戻してからエラーを返す
+    // （take 済みの graph を失うと再 capture・re-instantiate が要る）。
     if let Some(graph) = take_cached_graph(ordinal, &key) {
         let call_token = match context_cache::begin_driver_call(ordinal, &[key.generation]) {
             Ok(token) => token,
@@ -481,43 +390,22 @@ pub(crate) fn run_captured_sgd_step_segment(
         return Ok(SegmentRun::Replayed);
     }
 
-    // SGD カーネルを確実にコンパイル・ロード済みにする（Cursor Bugbot
-    // Medium 指摘対応・PR #1390 再修正）: `sgd_step_device_tracked` は
-    // 内部で `context_cache::cached_sgd`（`ordinal` キーの NVRTC
-    // コンパイル済みカーネルの singleflight キャッシュ）を参照するが、
-    // プロセス内でこの ordinal の SGD が一度も呼ばれていない場合、
-    // キャッシュミスにより NVRTC コンパイル＋`cuModuleLoadDataEx`
-    // （driver へのモジュールロード）が初回発生する。この初回発生が
-    // `stream.begin_capture` 後（＝下記 `body_outcome` 内の
-    // `sgd_step_device_tracked` 呼び出し時）まで遅延すると、capture
-    // 領域内でモジュールロードという「ストリームに紐づかない driver
-    // 操作」が走ることになり、`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` の
-    // 下で未定義動作・capture 失敗（ordinal poison）につながりうる。
-    //
-    // **`begin_capture_session` より前で行う（Bugbot Medium 再指摘:
-    // 旧稿は `begin_capture_session`／`begin_driver_call` の後でこの
-    // ウォームアップを行っていたため、NVRTC コンパイルという遅い操作の
-    // 間ずっと `state.capture` が設定済みのまま——他スレッドの
-    // `begin_driver_call` を Unsupported で拒否し続けていた。コンパイル
-    // 自体は capture の排他と無関係〈このスレッドの capture 意図さえ
-    // 登録されていなければ、他スレッドの通常呼び出しを妨げる理由が
-    // ない〉ため、専用の `begin_driver_call` 境界（poison／世代検査を
-    // 保ったまま）で先に済ませ、`begin_capture_session` は実際に
-    // capture を開始する直前まで呼ばない）**。
+    // SGD カーネルを capture 前に確実にコンパイル・ロード済みにする。
+    // `sgd_step_device_tracked` が参照する `context_cache::cached_sgd` は初回に
+    // NVRTC コンパイルと `cuModuleLoadDataEx` を行うため、capture 領域内で走ると
+    // `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` 下で capture 失敗（ordinal poison）に
+    // つながりうる。
+    // **`begin_capture_session` より前に行う**: 遅いコンパイルの間 `state.capture`
+    // が設定済みだと他スレッドの `begin_driver_call` を拒否し続けるため、専用の
+    // `begin_driver_call` 境界（poison／世代検査は保つ）で先に済ませる。
     {
         let warmup_token = context_cache::begin_driver_call(ordinal, &[key.generation])?;
         let warmup_result = context_cache::cached_device(ordinal)
             .and_then(|device| context_cache::cached_sgd(&device).map(|_| ()));
-        // Cursor Bugbot Medium 指摘対応（PR #1390 マージ時是正）: 旧稿は
-        // `warmup_token` を観測に使わず drop していたため、初回 NVRTC
-        // コンパイル・モジュールロード（`cached_sgd` がキャッシュミスの
-        // 場合に発生）が sticky な driver エラーで失敗しても、この
-        // ordinal が poison されなかった（本クレート全体の「最初の
-        // driver エラーを観測する」契約からの逸脱。`captured_segment_key`
-        // の `context_cache::observe_cuda_result(self.ordinal, &token,
-        // self.device_handle_raw())` と同じパターンをここでも適用する）。
-        // `observe_cuda_result` は `&CallToken` を要求するため、token を
-        // 消費（drop）する前に結果を通す。
+        // `warmup_token` を観測せず drop すると、初回 NVRTC コンパイル・モジュール
+        // ロードが sticky な driver エラーで失敗しても ordinal が poison されない
+        // （「最初の driver エラーを観測する」契約違反）。`captured_segment_key` と
+        // 同じく、token を drop する前に `observe_cuda_result` を通す。
         let warmup_result =
             context_cache::observe_cuda_result(ordinal, &warmup_token, warmup_result);
         drop(warmup_token);
@@ -537,15 +425,9 @@ pub(crate) fn run_captured_sgd_step_segment(
         }
     };
 
-    // codex-review P0 再指摘対応（Cursor Bugbot High。PR #1390 再修正）:
-    // `context_cache::begin_buffer_release`（`memory.rs::
-    // CudaBufferHandle::Drop` が使う）が別スレッドからの解放を正しく
-    // 駐機できるよう、`state.capturing_active` は `begin_capture_session`
-    // が in_flight ドレイン完了と同一ロック区間内で既に立てている
-    // （`begin_capture_session` doc コメント「P0 再修正」参照。以前は
-    // 本関数が `stream.begin_capture()` 成功後に別関数
-    // `mark_capture_active` を呼んで立てていたが、drain 完了からこの
-    // 呼び出しまでの間に競合窓が生じるため撤廃した）。
+    // `state.capturing_active` は `begin_capture_session` が in_flight ドレイン
+    // 完了と同一ロック区間で既に立てている（`context_cache::begin_buffer_release`
+    // が別スレッドからの解放を駐機できるよう、競合窓を作らない）。
     let begin_result =
         stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
     if let Err(e) = context_cache::observe_driver_result(ordinal, &_token, begin_result) {
@@ -553,27 +435,13 @@ pub(crate) fn run_captured_sgd_step_segment(
         return Err(crate::memory::map_cuda_error(CudaError::Driver(e)));
     }
 
-    // SGD 更新本体の実行を `catch_unwind` で包み、panic（unwind）した
-    // 場合でも直後で必ず `end_capture` を呼んでから、panic を
-    // `BackendError` へ変換して呼び出し元の `Result` 経由の失敗処理へ
-    // 合流させる（codex-review P1・Cursor Bugbot 指摘: body が panic
-    // すると driver 側の stream capture が終了されないまま残り、以後
-    // その ストリームへの通常呼び出しが `CUDA_ERROR_STREAM_CAPTURE_*`
-    // 系で恒久的に失敗しうる整合性違反になる。design doc §4.3 手順 3 の
-    // 拡張）。
-    //
-    // codex-review P1 再指摘対応（PR #1390 再修正）: 旧稿は
-    // `end_capture` 実行後に `std::panic::resume_unwind(payload)` で
-    // panic をライブラリ境界外へ再送出していたが、これは
-    // `.claude/rules/coding-rust.md`「本番経路で panic しない」規約
-    // （AGENTS.md 同旨）に反し、呼び出し元（`fandhe_ai_autodiff::optim::
-    // device_store::DeviceParamStore::step`）の `Result` ベースの
-    // poison・pending 復元処理を丸ごと迂回してしまう。捕捉した panic は
-    // 下記 `body_result` を `Err(BackendError::KernelLaunchFailed(..))`
-    // にすることで、直後の「body 成功・グラフ空・end_capture 失敗」判定
-    // ロジック（`body_err` 変数。このコメントの下）へそのまま合流させ、
-    // panic 発生時も end_capture の失敗を観測したうえで `Result` として
-    // 返す。
+    // SGD 更新本体を `catch_unwind` で包み、panic でも直後で必ず `end_capture`
+    // を呼んでから `BackendError` へ変換して合流させる（capture が終了しないと、
+    // 以後その stream への通常呼び出しが `CUDA_ERROR_STREAM_CAPTURE_*` で恒久的に
+    // 失敗しうる。design doc §4.3 手順 3）。panic は再送出せず `body_result` を
+    // `Err(BackendError::KernelLaunchFailed(..))` にして下の `body_err` 判定へ
+    // 合流させ、`Result` として返す（`.claude/rules/coding-rust.md`
+    // 「本番経路で panic しない」）。
     let body_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         ops.sgd_step_device_tracked(param, grad, velocity.as_deref_mut(), config, token)
     }));
@@ -635,14 +503,11 @@ pub(crate) fn run_captured_sgd_step_segment(
         return Err(e);
     }
 
-    // instantiate 直後に 1 回 upload しておく（初回 launch の setup 費を
-    // 前倒しする。design doc F5）。**upload 失敗は fail-closed で伝播する**
-    // （codex-review P0 指摘: 以前は失敗を poison 化のみで握りつぶし、
-    // 直後の `launch` が別途成功すると全体が `Ok(Captured)` 扱いになって
-    // いた——「最初に失敗した driver エラーを伝播する」という本クレート
-    // 全体の契約〈`context_cache.rs::observe_cuda_result` doc コメント
-    // 参照〉に反する後退だった。graph はキャッシュへ入れず、poison 化は
-    // 行ったうえでこのエラーをそのまま返す）。
+    // instantiate 直後に 1 回 upload しておく（初回 launch の setup 費を前倒しする。
+    // design doc F5）。**upload 失敗は fail-closed で伝播する**（握りつぶすと直後の
+    // `launch` が成功した場合に `Ok(Captured)` になり、最初の driver エラーを伝播する
+    // 本クレートの契約〈`context_cache.rs::observe_cuda_result`〉に反する）。graph は
+    // キャッシュへ入れず、poison 化したうえでエラーを返す。
     if let Err(e) = graph.upload() {
         context_cache::observe_cuda_error_ref(ordinal, &_token, &CudaError::Driver(e));
         return Err(crate::memory::map_cuda_error(CudaError::Driver(e)));
@@ -1621,7 +1486,7 @@ fn capture_train_chain(
     let end_result = stream.end_capture(instantiate_flags());
     // capture 中は他スレッドの driver 呼び出し（= GEMM ワークスペースの grow）が排他されている。
     // この排他の内側で焼き込み時点のワークスペース世代を確定し、guard 解放後の初回 launch は
-    // ワークスペース mutex 下で世代を再検証してから行う（#3260 codex P0・Bugbot High）。
+    // ワークスペース mutex 下で世代を再検証してから行う。
     let captured_epoch = context_cache::cached_gemm(device).map(|g| g.workspace_epoch());
     drop(guard);
 
@@ -1758,7 +1623,7 @@ pub(crate) fn run_captured_train_chain(
             }
         };
         // Graph が焼き込む GEMM 内部ワークスペースが grow されていないことを、ワークスペース
-        // mutex 下で確認してから launch する（#3260 codex P0。別 store の大きい step が
+        // mutex 下で確認してから launch する（別 store の大きい step が
         // ワークスペースを拡張すると旧領域は解放され、再生すると解放済み領域を読み書きする）。
         // 世代が進んでいれば graph を捨て、この step は既存チェーンへ戻す。
         let guarded = context_cache::cached_gemm(device).and_then(|gemm| {

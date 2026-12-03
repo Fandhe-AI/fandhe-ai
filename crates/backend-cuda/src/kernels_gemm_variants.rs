@@ -25,32 +25,19 @@
 /// （`kernels.rs::TILE` ドキュメンテーションコメント参照）。
 pub const TILED_DB_TILE: u32 = 32;
 
-/// tiled GEMM（f32）の smem 2 面（double-buffer）プリフェッチ版
-/// （イシュー #1035）。
+/// tiled GEMM（f32）の smem 2 面（double-buffer）プリフェッチ版。
 ///
-/// [`crate::kernels::TILED_F32`] は「タイルをロード → `__syncthreads()`
-/// → 積和 → `__syncthreads()`」を K タイルごとに直列に繰り返すため、
-/// ロードのレイテンシと積和の演算がオーバーラップしない。本カーネルは
-/// smem を 2 面（`as_tile[2][TILE][TILE]`・`bs_tile[2][TILE][TILE]`）
-/// 持ち、「次タイルのロードを発行してから今タイルの積和を行う」順に
-/// 進めることでロードと演算をソフトウェアパイプライン化する
-/// （`kernels_rmsnorm.rs::RMSNORM_BWD_DW_REDUCE_F32` の smem double
-/// buffer と同じ考え方。cp.async は使わず通常のグローバルロード命令の
-/// 発行順序のみで重ねる——#1033 の cp.async 多段パイプラインとスコープを
-/// 分ける設計判断。実装計画 §3 の 3 番）。
+/// [`crate::kernels::TILED_F32`] はロードと積和が直列でオーバーラップしない。
+/// 本カーネルは smem を 2 面（`as_tile[2][TILE][TILE]`・`bs_tile[2][TILE][TILE]`）
+/// 持ち、次タイルのロードを発行してから今タイルの積和を行う。cp.async は
+/// 使わず通常ロード命令の発行順だけで重ねる。
 ///
-/// # 手動境界チェック（REQ-8）
+/// 末尾タイルの範囲外読み出しは [`crate::kernels::TILED_F32`] と同じ三項
+/// ガード（0.0f 充填）で防ぎ、プロローグと本ループの両方に適用する。
+/// `num_tiles` は桁溢れしない式 `(k > 0) ? (k - 1) / TILE + 1 : 0`。
 ///
-/// [`crate::kernels::TILED_F32`] と同じ三項ガード（末尾タイルの範囲外
-/// 読み出しを 0.0f 充填で防ぐ）をプロローグ・本ループの両方のロードに
-/// 適用する。`num_tiles` は `kernels::TILED_F32` と同じ桁溢れしない式
-/// （`(k > 0) ? (k - 1) / TILE + 1 : 0`）を使う。
-///
-/// # 呼び出し元
-///
-/// `gemm_variant_selection.rs::CudaGemmF32VariantSelection::new`
-/// （`internal-diagnostics` feature 限定）が NVRTC コンパイルし、
-/// `gemm_tiled_db_f32` エントリポイントをロードする。本番既定経路
+/// 呼び出し元は `gemm_variant_selection.rs::CudaGemmF32VariantSelection::new`
+/// （`internal-diagnostics` feature 限定）で、本番既定経路
 /// （`run_tiled_f32`）からは呼ばれない。
 pub const TILED_DB_F32: &str = r#"
 #define TILE 32
@@ -118,28 +105,19 @@ extern "C" __global__ void gemm_tiled_db_f32(
 }
 "#;
 
-/// split-K GEMM 第 1 カーネル（部分和生成。イシュー #1035）。
+/// split-K GEMM 第 1 カーネル（部分和生成）。
 ///
-/// K 方向を `gridDim.z`（= `num_splits`）個の CTA へ分割し、各 `(bz)` が
-/// 担当する K 範囲 `[bz*k_per_split, min((bz+1)*k_per_split, k))`
-/// （`k_per_split = ceil(k / num_splits)`）についてのみ
-/// [`crate::kernels::TILED_F32`] と同じ tiled 積和を行い、結果を
-/// `c_partial[bz * m * n + row * n + col]` へ**一意に**書く（atomics
-/// 不使用。各 `(bz, row, col)` の書き手は 1 CTA のみのため決定的。
-/// `kernels_rmsnorm.rs::RMSNORM_BWD_DW_PARTIAL_F32` と同型の設計）。
+/// K 方向を `gridDim.z`（= `num_splits`）個の CTA へ分割し、各 `bz` が
+/// K 範囲 `[bz*k_per_split, min((bz+1)*k_per_split, k))`
+/// （`k_per_split = ceil(k / num_splits)`）だけ [`crate::kernels::TILED_F32`]
+/// と同じ tiled 積和を行い、`c_partial[bz * m * n + row * n + col]` へ
+/// 一意に書く（atomics 不使用で決定的）。
 ///
-/// # 末尾要素ブロックの扱い（REQ-8・決定的性）
+/// K 範囲が空になる末尾分割も `acc = 0.0f` を無条件に書く（早期 return
+/// せず全要素を書く fail-closed 方針。`alloc_zeros` の初期化に依存しない）。
 ///
-/// `bz*k_per_split >= k` となる末尾分割（`num_splits` が `k` を割り切ら
-/// ない場合に生じる）は K 範囲が空になるが、`acc = 0.0f` のまま
-/// **無条件に** `c_partial` へ書く（`RMSNORM_BWD_DW_PARTIAL_F32` と同じ
-/// 「早期 return せず全要素を書く」fail-closed 方針。`alloc_zeros` の
-/// ゼロ初期化に依存しない）。
-///
-/// # 呼び出し元
-///
-/// `gemm_variant_selection.rs::CudaGemmF32VariantSelection::new`
-/// （`internal-diagnostics` feature 限定）。`c_partial` バッファサイズは
+/// 呼び出し元は `gemm_variant_selection.rs::CudaGemmF32VariantSelection::new`
+/// （`internal-diagnostics` feature 限定）。`c_partial` のサイズは
 /// `gemm_variant::validate_split_k_launch` が起動前に cap 検査する。
 pub const SPLITK_PARTIAL_F32: &str = r#"
 #define TILE 32
