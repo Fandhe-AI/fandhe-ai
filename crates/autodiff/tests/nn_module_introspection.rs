@@ -438,7 +438,7 @@ fn module_list_children_names_are_index_order() {
     assert_eq!(names, vec!["0", "1"]);
 }
 
-// --- 循環参照・共有子の回帰テスト（codex-review 指摘・PR #2231） -------
+// --- 循環参照・共有子の回帰テスト -------
 //
 // `Module::children` は trait object を返す性質上、実装者が自身
 // （`self`）や既出の `Module` を任意に返せる。`named_modules`／
@@ -561,7 +561,7 @@ fn named_modules_dedups_shared_child_module_like_pytorch_memo() {
     assert_eq!(names, vec!["a"]);
 }
 
-/// 回帰テスト（イシュー #2134 codex-review／Bugbot 指摘・PR #2231）:
+/// 回帰テスト:
 /// `MultiheadAttention { q_proj: Linear, k_proj: Linear, ... }` は
 /// 最初のフィールド `q_proj` がルート構造体の先頭（オフセット 0）に
 /// 配置されうるため、`self as *const Self as *const ()` と
@@ -665,7 +665,7 @@ fn transformer_decoder_layer_named_modules_does_not_drop_nested_offset_zero_desc
     );
 }
 
-/// 回帰テスト（イシュー #2134 codex-review／Bugbot 指摘・PR #2231）:
+/// 回帰テスト:
 /// `Relu` は `struct Relu;`（フィールドなしのゼロサイズ型）のため、
 /// `Box<Relu>` として複数インスタンスを保持すると、アロケータの
 /// well-known dangling address を共有し同一データポインタを持ちうる。

@@ -314,9 +314,8 @@ fn sdpa_forward_explicit_attn_mask_matches_brute_reference() {
 
 #[test]
 fn sdpa_forward_explicit_attn_mask_broadcasts_against_value_only_batch() {
-    // PR #1845 codex-review 指摘（§P2）: mask の broadcast 先を
-    // scores 自身のバッチ形状（query／key 由来）のみから決めると、
-    // value 側だけバッチが大きく mask がそのバッチを明示するケース
+    // mask の broadcast 先を scores 自身のバッチ形状（query／key 由来）のみから
+    // 決めると、value 側だけバッチが大きく mask がそのバッチを明示するケース
     // （query=[1,2,3]・key=[1,4,3]・value=[5,4,2]・mask=[5,2,4]。
     // 出力 [5,2,2]）で本来妥当な mask が誤って拒否される。
     // query／key のバッチ=1・value のバッチ=5・mask がバッチ 5 を
@@ -646,7 +645,7 @@ fn sdpa_rejects_mask_not_broadcastable() {
 
 #[test]
 fn sdpa_rejects_mask_not_broadcastable_even_with_zero_l() {
-    // PR #1845 codex-review 指摘（§P2）: L == 0（query の行が 0 本）でも
+    // L == 0（query の行が 0 本）でも
     // attn_mask の broadcast 形状検証は省略してはならない。
     // query=[0,3]・key=[4,3]・value=[4,2] のとき scores shape は
     // [0, 4] だが、mask=[5] はそれへ broadcast 不能なため Shape
@@ -788,10 +787,9 @@ fn sdpa_zero_s_returns_empty_tensor_without_panic() {
 
 #[test]
 fn sdpa_zero_l_with_valid_attn_mask_returns_empty_tensor_without_panic() {
-    // PR #1845 codex-review 指摘（§P2）是正の反例カバレッジ: L == 0 でも
-    // broadcast 可能な attn_mask（[1, 4] -> [0, 4]）は受理され、値検査
-    // （全 masked 行検査）のみが省略されて空テンソルを返すことを確認する
-    // （§P2 修正が正当な mask まで誤って拒否しないことの確認）。
+    // 回帰: L == 0 でも broadcast 可能な attn_mask（[1, 4] -> [0, 4]）は受理され、
+    // 値検査（全 masked 行検査）のみが省略されて空テンソルを返すことを確認する
+    // （正当な mask まで拒否しないことの確認）。
     let q = t(Vec::new(), &[0, 3]);
     let k = t(seq(681, 4 * 3), &[4, 3]);
     let v = t(seq(691, 4 * 2), &[4, 2]);

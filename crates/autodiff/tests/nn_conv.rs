@@ -184,18 +184,14 @@ fn conv1d_from_parameters_rejects_wrong_rank() {
     ));
 }
 
-/// codex-review P1 指摘（イシュー #1770 PR #1880）の回帰: `checked_mul`
-/// のみでは `usize` オーバーフローしか検査できず、`Vec<f32>` の
-/// `isize::MAX` バイト制限を超える確保は `uniform_init` 内の
-/// `collect()` が capacity overflow で panic していた。`weight_numel =
-/// out_channels * cin_g * kh * kw = 1 * (1<<61) * 1 * 1 = 1<<61` は
-/// `checked_mul` を素通りするが、f32 4 バイト換算で `1<<63` バイトと
-/// なり 64-bit の `isize::MAX`（`2^63 - 1`）を超える。本番経路 panic
-/// 禁止（`.claude/rules/coding-rust.md`）のため `Err` を返す契約を
-/// 固定する（panic せず `Err` が返ること自体が検証対象）。返り値は
-/// イシュー #2248 で `InvalidArgument` から非アロケーションな
-/// `Shape(ShapeError::ElementCountOverflow)` へ変更した（確保失敗の
-/// 報告経路自体で新たな `String` 確保を行わないため）。
+/// 回帰: `checked_mul` のみでは `usize` オーバーフローしか検査できず、`Vec<f32>` の
+/// `isize::MAX` バイト制限を超える確保は `uniform_init` 内の `collect()` が capacity
+/// overflow で panic しうる。`weight_numel = out_channels * cin_g * kh * kw =
+/// 1 * (1<<61) * 1 * 1 = 1<<61` は `checked_mul` を素通りするが、f32 4 バイト換算で
+/// `1<<63` バイトとなり 64-bit の `isize::MAX`（`2^63 - 1`）を超える。本番経路 panic
+/// 禁止（`.claude/rules/coding-rust.md`）のため `Err` を返す契約を固定する
+/// （panic せず `Err` が返ること自体が検証対象）。返り値は確保失敗の報告経路自体で
+/// 新たな `String` 確保を行わないよう `Shape(ShapeError::ElementCountOverflow)`。
 #[test]
 fn conv2d_new_rejects_weight_allocation_exceeding_isize_max() {
     let err = err_of(Conv2d::new(
@@ -609,7 +605,7 @@ fn conv_transpose2d_from_parameters_rejects_wrong_rank() {
 fn conv_transpose2d_from_parameters_rejects_in_channels_zero() {
     // weight.shape()[0] == 0（in_channels = 0）は forward の GEMM が
     // Cin_g = weight.shape()[0] / groups で縮約するため zero-K GEMM を
-    // サイレントに構築させないよう拒否する（cursor Bugbot 指摘・#2209）。
+    // サイレントに構築させないよう拒否する。
     let weight = t(vec![], &[0, 3, 1, 1]);
     let err = err_of(ConvTranspose2d::from_parameters(
         weight,

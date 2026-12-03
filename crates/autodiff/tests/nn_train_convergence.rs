@@ -1,40 +1,31 @@
-//! TASK-9.1c（親イシュー #90・本イシュー #93）: `nn` モジュール
-//! （`Linear`・活性化関数。TASK-9.1a/#91・TASK-9.1b/#92）を経由した
-//! 学習収束テスト。
+//! TASK-9.1c（親イシュー #90・本イシュー #93）: `nn` モジュール（`Linear`・活性化関数）を
+//! 経由した学習収束テスト。
 //!
-//! `tests/poc_v2_2_parity.rs`（TASK-1.5d・#19）は生の `Var` 演算
-//! （`matmul`/`add`/`relu`/`mse_loss`）を直接組んだ 50 step SGD の
-//! 決定性テストを持つが、本ファイルは **`fandhe_ai_autodiff::nn::Linear`/
-//! `fandhe_ai_autodiff::nn::activation::{Relu, Sigmoid}` を経由した学習ループ**
-//! が収束・再現することを固定する点が異なる（互換 API 層の受け入れ
-//! 検証。REQ-9・受け入れ条件「決定的シードで再現可能な収束テストが
-//! green」）。
+//! `tests/poc_v2_2_parity.rs` は生の `Var` 演算（`matmul`/`add`/`relu`/`mse_loss`）を直接組んだ
+//! 50 step SGD の決定性テストを持つが、本ファイルは **`fandhe_ai_autodiff::nn::Linear`/
+//! `fandhe_ai_autodiff::nn::activation::{Relu, Sigmoid}` を経由した学習ループ** が収束・再現
+//! することを固定する点が異なる（互換 API 層の受け入れ検証。REQ-9・受け入れ条件
+//! 「決定的シードで再現可能な収束テストが green」）。
 //!
-//! **loss/optimizer をテストローカルに閉じる理由**: 損失関数の集約
-//! （CrossEntropy 等・#189）・optimizer（SGD/AdamW・#192）は本イシュー
-//! の依存ではなく未実装のため、`Var::mse_loss`（既存 API）と
-//! `sgd_step`（`poc_v2_2_parity.rs:439` の先例と同一パターンをテスト
-//! ローカルに再掲）で代替する。`Linear` はパラメータの `Tensor<f32>`
-//! を不変に保持し、更新後の値は `Linear::from_parameters` で新しい
-//! `Linear` を都度構築して差し替える（`nn/linear.rs` の
-//! `LinearVars::forward` が勾配取得 API を持たない設計に合わせた運用。
-//! optimizer 未実装下でパラメータ更新を成立させる唯一の経路）。
+//! **loss/optimizer をテストローカルに閉じる理由**: 損失は `Var::mse_loss`（既存 API）、
+//! optimizer は `sgd_step`（`poc_v2_2_parity.rs:439` と同一パターンをテストローカルに再掲）で
+//! 代替する。`Linear` はパラメータの `Tensor<f32>` を不変に保持し、更新後の値は
+//! `Linear::from_parameters` で新しい `Linear` を都度構築して差し替える
+//! （`nn/linear.rs` の `LinearVars::forward` が勾配取得 API を持たない設計に合わせた運用）。
 //!
-//! **決定的シード**: 重み初期化（`Linear::new` の `seed` 引数）・
-//! データ生成（`bench_harness::rng::Xorshift64Star`）の双方を固定シード
-//! で駆動する（`coding-rust.md`「学習系回帰テストには決定的シード設定
-//! ユーティリティを使う」）。`bench-harness` は dev-dependency 経由の
-//! 再利用のみで新規依存追加なし（`Cargo.toml` は変更しない）。
+//! **決定的シード**: 重み初期化（`Linear::new` の `seed` 引数）・データ生成
+//! （`bench_harness::rng::Xorshift64Star`）の双方を固定シードで駆動する
+//! （`coding-rust.md`「学習系回帰テストには決定的シード設定ユーティリティを使う」）。
+//! `bench-harness` は dev-dependency 経由の再利用のみで新規依存追加なし。
 //!
-//! **数値判定の規律**: バックエンド間数値一致の統一複合判定・grad
-//! check 閾値（`coding-rust.md`）は本ファイルで新設・緩和しない。
-//! 収束判定（最終 loss が初期 loss から十分減少すること）は本イシュー
-//! で新設する判定だが、既存 tolerance の緩和ではなく、実測値に対し
-//! 十分な余裕を持つ値をコメントで根拠付ける。
+//! **数値判定の規律**: バックエンド間数値一致の統一複合判定・grad check 閾値
+//! （`coding-rust.md`）は本ファイルで新設・緩和しない。収束判定（最終 loss が初期 loss から
+//! 十分減少すること）は既存 tolerance の緩和ではなく、実測値に対し十分な余裕を持つ値を
+//! コメントで根拠付ける。
 //!
-//! **契約: CI（self-hosted）は `docs/spec`（submodule）を checkout
-//! しない**（`poc_v2_2_parity.rs` 冒頭コメントと同じ制約）。本ファイル
-//! の全テストは `docs/spec` 配下のいかなるファイルにも依存しない。
+//! **契約: CI（self-hosted）は `docs/spec`（submodule）を checkout しない**
+//! （`poc_v2_2_parity.rs` 冒頭コメントと同じ制約）。本ファイルの全テストは `docs/spec` 配下の
+//! いかなるファイルにも依存しない。
 //!
 //! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない。
 

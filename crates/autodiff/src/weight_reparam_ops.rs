@@ -1,17 +1,17 @@
 //! 重み再パラメータ化の自由関数（`weight_norm`・`norm_except_dim`・`spectral_norm`）と内部型
-//! [`SpectralNormState`]（イシュー #2646・親 #2625「Phase 4」・ルート #2499）。
+//! [`SpectralNormState`]（イシュー #2646）。
 //!
 //! **facade 公開状況**: 入口の `Var::weight_norm`／`Var::spectral_norm`（本モジュールの関数への 1 行委譲
-//! メソッド）と `SpectralNormState`（クレートルートの別名なし再エクスポート 1 行）は #2851 で facade へ公開済み
+//! メソッド）と `SpectralNormState`（クレートルートの別名なし再エクスポート 1 行）は facade へ公開済み
 //! （モジュール自体は再エクスポートしない。公開形は `docs/autodiff-lrn-weight-reparam-decision.md` §12）。
-//! `norm_except_dim` は保留継続（非公開）。層化（`Linear`／`Conv` の重みへの parametrization 結線）と保存復元は
-//! `compat::Sequential::parametrize_weight_norm`／`parametrize_spectral_norm`（#3048・#3049）と
-//! `save_model`／`load_model`（#3050。`SpectralNormState` の `u`／`v` は `pub(crate)` の bit 厳密復元経路で戻す）で
-//! 公開済み。残る保留は `crates/facade/src/lib.rs` の `LrnWeightReparamHoldDoctestGuard` と
+//! `norm_except_dim` は非公開のまま。層化（`Linear`／`Conv` の重みへの parametrization 結線）と保存復元は
+//! `compat::Sequential::parametrize_weight_norm`／`parametrize_spectral_norm` と
+//! `save_model`／`load_model`（`SpectralNormState` の `u`／`v` は `pub(crate)` の bit 厳密復元経路で戻す）で
+//! 公開済み。非公開側は `crates/facade/src/lib.rs` の `LrnWeightReparamHoldDoctestGuard` と
 //! `crates/facade/tests/api_surface.rs` の否定ガードが機械的に固定し、公開済み側は同ファイルの正ガードと
 //! ダウンキャスト消費箇所のインベントリ（`parametrize_downcast_sites_are_gated_or_exempt`）が固定する。
 //!
-//! **create_graph**: 3 Op（`LocalResponseNorm`・`WeightNorm`・`SpectralNorm`）はイシュー #3794 で対象になった
+//! **create_graph**: 3 Op（`LocalResponseNorm`・`WeightNorm`・`SpectralNorm`）は対象
 //! （方式は `create_graph/norm_reparam.rs`、決定記録 §36・§57）。`SpectralNorm` の forward 再生には
 //! 状態を進めない `spectral_norm_from_snapshot`（`pub(crate)`）を使う。
 //!

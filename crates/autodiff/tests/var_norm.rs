@@ -150,13 +150,11 @@ fn norm_l1_l2_axis_reduce_rejects_huge_broadcast_output_without_panicking() {
     ));
 }
 
-// codex-review P1 是正（イシュー #2287・PR #2332）: 縮約対象軸自体は
-// 空（`n == 0`）だが、`out_shape`（縮約対象軸を取り除いた残りの軸）が
-// `broadcast_to` 由来で巨大というケース。確保前検査
-// （`checked_bytes_for`）を空縮約判定より先に呼ぶと、従来契約の
-// `AutodiffError::InvalidArgument` ではなく確保前検査由来の
-// `ShapeError::ElementCountOverflow` を返してしまう（`Var::norm` が
-// `out_shape` を確保前検査より先に空縮約判定する是正の回帰防止）。
+// 縮約対象軸自体は空（`n == 0`）だが、`out_shape`（縮約対象軸を取り除いた残りの軸）が
+// `broadcast_to` 由来で巨大というケース。確保前検査（`checked_bytes_for`）を空縮約判定より
+// 先に呼ぶと、`AutodiffError::InvalidArgument` ではなく確保前検査由来の
+// `ShapeError::ElementCountOverflow` を返してしまう（`Var::norm` は `out_shape` を確保前検査
+// より先に空縮約判定する。その回帰防止）。
 #[test]
 fn norm_l1_l2_axis_reduce_empty_reduction_with_huge_broadcast_out_shape_is_invalid_argument() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -476,8 +474,7 @@ fn var_constant_input_gradient_is_zero() {
 fn std_constant_input_gradient_is_zero_not_nan() {
     // 定数入力（std == 0）の勾配は PyTorch `torch.std` backward の
     // `masked_fill_(result == 0, 0)` と同じ規約でゼロへ明示的に
-    // マスクされる（`0.0 / 0.0 = NaN` を伝播しない。codex-review
-    // 指摘・PR #1826 レビュー是正）。`dim=None`／`Some` の両方と
+    // マスクされる（`0.0 / 0.0 = NaN` を伝播しない）。`dim=None`／`Some` の両方と
     // `correction` 0／1 の両方で確認する。
     for correction in [0usize, 1usize] {
         // dim=None（全体縮約）。
@@ -538,16 +535,14 @@ fn norm_l2_zero_vector_gradient_is_zero() {
 }
 
 // =====================================================================
-// `Op::Std` の f64 内部精度契約（codex-review P2 指摘・イシュー #1723
-// レビュー是正）。
+// `Op::Std` の f64 内部精度契約。
 // =====================================================================
 
 /// `[-1e20, 1e20]` は分散 `≈1e40` が `f32` の有限最大値（約 `3.4e38`）を
 /// 超えて overflow するが、真の標準偏差 `≈1.4142e20` 自体は `f32` で
-/// 表現可能。`Var::std` が当初 `Var::var(..).sqrt()`（`Op::Var` の `f32`
-/// downcast 済み分散を経由）として実装されていた場合、この overflow に
-/// より `std` が `inf` になっていた。`Op::Std` が forward を `f64` の
-/// まま `sqrt` してから 1 回だけ downcast することを確認する。
+/// 表現可能。`Var::var(..).sqrt()`（`Op::Var` の `f32` downcast 済み分散を
+/// 経由）ではこの overflow により `std` が `inf` になる。`Op::Std` が
+/// forward を `f64` のまま `sqrt` してから 1 回だけ downcast することを確認する。
 #[test]
 fn std_extreme_scale_input_does_not_overflow_to_inf() {
     let tape = Tape::new_with_ops(common::naive_ops());

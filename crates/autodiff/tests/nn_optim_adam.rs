@@ -1,33 +1,29 @@
-//! イシュー #1742（親 #1610）: `fandhe_ai_autodiff::nn::optim::Adam`
-//! （coupled L2 weight decay）の受け入れテスト。
+//! イシュー #1742: `fandhe_ai_autodiff::nn::optim::Adam`（coupled L2 weight decay）の
+//! 受け入れテスト。
 //!
-//! `Adam` は `AdamW` の decay 適用箇所（勾配へ加算 vs パラメータへ直接
-//! 減算）を分岐する薄い派生であり（`crates/autodiff/src/nn/optim/adam.rs`
-//! doc・`docs/compat-feature-gap.md` §2.9）、新規 PyTorch 参照値 fixture
-//! は追加しない。代わりに以下 3 段で受け入れを担保する:
+//! `Adam` は `AdamW` の decay 適用箇所（勾配へ加算 vs パラメータへ直接減算）を分岐する薄い
+//! 派生であり（`crates/autodiff/src/nn/optim/adam.rs` doc・`docs/compat-feature-gap.md` §2.9）、
+//! 新規 PyTorch 参照値 fixture は追加しない。代わりに以下 3 段で受け入れを担保する:
 //!
 //! 1. `weight_decay=0` ケースでは `Adam` と `torch.optim.Adam` は定義上
 //!    `torch.optim.AdamW(weight_decay=0)` と完全に一致するため、既存の
-//!    `adamw-pytorch-reference/adamw_reference.json`（実 PyTorch 2.13.0+cpu
-//!    実行値）の `weight_decay_zero` ケースへ `Adam` を直接突合する
+//!    `adamw-pytorch-reference/adamw_reference.json`（実 PyTorch 2.13.0+cpu 実行値）の
+//!    `weight_decay_zero` ケースへ `Adam` を直接突合する
 //!    （[`adam_matches_pytorch_reference_weight_decay_zero_case`]）。
-//! 2. 全 3 ケースのハイパーパラメータで `weight_decay` を 0 に強制し、
-//!    `Adam` と `AdamW` が bit 完全一致することを固定する
-//!    （[`adam_wd_zero_bit_matches_adamw_wd_zero`]）。
+//! 2. 全 3 ケースのハイパーパラメータで `weight_decay` を 0 に強制し、`Adam` と `AdamW` が
+//!    bit 完全一致することを固定する（[`adam_wd_zero_bit_matches_adamw_wd_zero`]）。
 //! 3. `weight_decay>0` は PyTorch `_single_tensor_adam` の定義
 //!    （`grad = grad.add(param, alpha=weight_decay)`）に基づく恒等式
-//!    `Adam(wd).step(p, g) == AdamW(wd=0).step(p, mul_add(wd, p, g))`
-//!    を bit 完全一致で固定する（[`adam_coupled_l2_bit_matches_adamw_on_shifted_grads`]）。
+//!    `Adam(wd).step(p, g) == AdamW(wd=0).step(p, mul_add(wd, p, g))` を bit 完全一致で
+//!    固定する（[`adam_coupled_l2_bit_matches_adamw_on_shifted_grads`]）。
 //!
-//! **数値判定の規律**: 1 のみバックエンド間統一複合判定「相対誤差 1e-3
-//! 未満 または 絶対誤差 1e-5 未満」（`.claude/rules/coding-rust.md`）を
-//! 使う（新設 tolerance の緩和ではない）。2・3 は bit 完全一致
-//! （`assert_eq!`）で、既存複合判定より厳しい規律である。
+//! **数値判定の規律**: 1 のみバックエンド間統一複合判定「相対誤差 1e-3 未満 または 絶対誤差
+//! 1e-5 未満」（`.claude/rules/coding-rust.md`）を使う（新設 tolerance の緩和ではない）。
+//! 2・3 は bit 完全一致（`assert_eq!`）で、既存複合判定より厳しい規律である。
 //!
-//! **契約: CI は `docs/spec`（submodule）を checkout しない構成である**
-//! （`nn_optim_adamw.rs` 冒頭コメントと同じ制約）。本ファイルは
-//! `tests/fixtures/adamw-pytorch-reference/`（既存・複製済み）のみを
-//! 参照し、`docs/spec` 配下のいかなるファイルにも依存しない。
+//! **契約: CI は `docs/spec`（submodule）を checkout しない構成である**（`nn_optim_adamw.rs`
+//! 冒頭コメントと同じ制約）。本ファイルは `tests/fixtures/adamw-pytorch-reference/`
+//! （既存・複製済み）のみを参照し、`docs/spec` 配下のいかなるファイルにも依存しない。
 
 mod common;
 
@@ -464,28 +460,17 @@ fn mlp_converges_with_adam() {
     );
 }
 
-/// codex-review（P2）・Cursor Bugbot 指摘（PR #1852）対応の回帰テスト:
-/// 初回 `step()` 呼び出しで grad shape が不正な場合、`self.states`
+/// 回帰テスト: 初回 `step()` 呼び出しで grad shape が不正な場合、`self.states`
 /// （`m`/`v` の遅延初期化）を一切変更しないこと。
 ///
-/// 旧版の本テストは「失敗直後に同一 shape（`[3]`）の param で再試行
-/// すれば成功する」ことのみを検証していたが、これは
-/// `AdamW::step` の旧実装順（`grad` shape 検証より先に `self.states`
-/// を `param` shape から確定する）へ回帰しても検知できない
-/// （最初の失敗した呼び出しに使った `param` と再試行の `param` が
-/// 同一 shape `[3]` であるため、たとえ `self.states` がその失敗した
-/// 呼び出し由来の shape `[3]` で誤って確定していても、再試行の
-/// `slot.shape` 検証は偶然通ってしまう）。
-///
-/// 本テストは、失敗した 1 回目の呼び出しとは**異なる shape**（`[2]`）の
-/// `param`／`grad` で再試行することで、`self.states` が本当に空の
-/// ままであった（＝真の「初回」呼び出しとして扱われた）ことを
-/// 直接検証する。`self.states` が失敗した呼び出しの `param` shape
-/// （`[3]`）で誤って確定していれば、この再試行は
-/// `slot count changed across calls` ではなく `param.shape() !=
-/// slot.shape` の `ShapeError::ShapeMismatch`（フェーズ 2 の検証）で
-/// 拒否されるはずであり、`step_count()` が 0 のままであることと
-/// あわせて `self.states` 未変更の証跡とする。
+/// 失敗直後に同一 shape（`[3]`）の param で再試行するだけでは、`self.states` が失敗した
+/// 呼び出し由来の shape `[3]` で誤って確定していても再試行の `slot.shape` 検証は偶然通るため
+/// 検知できない。そこで失敗した 1 回目とは**異なる shape**（`[2]`）の `param`／`grad` で
+/// 再試行し、`self.states` が本当に空のまま（真の「初回」呼び出し）であったことを直接検証する。
+/// 誤って確定していれば、この再試行は `slot count changed across calls` ではなく
+/// `param.shape() != slot.shape` の `ShapeError::ShapeMismatch`（フェーズ 2 の検証）で
+/// 拒否されるはずであり、`step_count()` が 0 のままであることとあわせて `self.states`
+/// 未変更の証跡とする。
 #[test]
 fn adam_step_rejects_bad_grad_shape_without_mutating_state_on_first_call() {
     let mut opt = Adam::new(AdamConfig::default()).unwrap();

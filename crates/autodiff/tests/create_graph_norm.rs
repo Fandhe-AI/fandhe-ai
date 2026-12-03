@@ -653,9 +653,9 @@ fn neighbouring_unsupported_norm_op_stays_fail_closed() {
     assert!(child.is_empty());
 }
 
-// --- 6. 総括的な適用判定（PR #3346 のレビュー指摘の全類型）: 受理なら有限・一致、拒否なら child 空 ---
+// --- 6. 総括的な適用判定: 受理なら有限・一致、拒否なら child 空 ---
 //
-// 指摘はいずれも「有限な入力・upstream で、構造（cg.grad・二階の逆伝播・孫テープ再生）の
+// 対象は「有限な入力・upstream で、構造（cg.grad・二階の逆伝播・孫テープ再生）の
 // 中間値が f32 を超える」類型だった（g=3e38 の縮約、hidden·g 規模の cotangent 和、低分散行の
 // rstd 増幅、w=0 で g·w 検査を素通りする dw 経路）。経路ごとの個別条件ではなく、構造の各段の
 // 上界を一括で判定する（`create_graph_norm::check_structure_stages`。決定記録 §27.3）。ここでは

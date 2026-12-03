@@ -939,7 +939,7 @@ fn forward_zero_seq_len_does_not_panic() {
     assert!(out2.is_ok(), "S=0 は panic せず動作するはず: {out2:?}");
 }
 
-/// codex-review（P2）・Cursor Bugbot 指摘の回帰テスト（PR #1846）:
+/// 回帰テスト:
 /// `L == 0`（query が空系列）でも `attn_mask` の broadcast 形状検証を
 /// 省略してはならない。`forward_rejects_mask_broadcast_incompatible_
 /// shape`（非空系列）と対をなし、空系列側でも同じ契約が保たれることを

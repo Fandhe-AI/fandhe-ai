@@ -229,14 +229,12 @@ macro_rules! optimizer_state_dict_tests {
 
             #[test]
             fn load_state_dict_rejects_trailing_slot_fully_missing_without_mutation() {
-                // P0 レビュー指摘（イシュー #2174 PR #2304）で固定した
-                // 是正: 末尾スロット（index 1）の全バッファを削除しても、
+                // 回帰: 末尾スロット（index 1）の全バッファを削除しても、
                 // `num_slots` メタデータが「2 スロットあるはず」を独立に
                 // 保持しているため、単一バッファ optimizer（`Adagrad`
                 // 等）を含めて必ず「欠落キー」として拒否される
-                // （旧実装は実在バッファキーの最大添字から `num_slots`
-                // を推測していたため、この入力は index 0 だけの
-                // state_dict として黙って受理されてしまっていた）。
+                // （実在バッファキーの最大添字から `num_slots` を推測すると、
+                // この入力は index 0 だけの state_dict として黙って受理される）。
                 let mut opt = new_opt();
                 let p0 = t(vec![1.0], &[1]);
                 let g0 = t(vec![0.1], &[1]);
@@ -256,8 +254,7 @@ macro_rules! optimizer_state_dict_tests {
 
             #[test]
             fn load_state_dict_rejects_oversized_num_slots_claim_without_mutation() {
-                // P0 レビュー指摘（イシュー #2174 PR #2304）で固定した
-                // 是正: `num_slots` メタデータへ実際のキー総数と整合
+                // 回帰: `num_slots` メタデータへ実際のキー総数と整合
                 // しない巨大値を書き込む攻撃入力は、`expected` 集合を
                 // 構築する巨大ループへ入る前に拒否される。
                 let mut opt = new_opt();
@@ -472,8 +469,7 @@ macro_rules! optimizer_state_dict_tests {
                 assert_state_dicts_bit_equal(&sd, &b.state_dict().unwrap());
             }
 
-            /// P1 レビュー指摘（イシュー #2174 PR #2304・未解決コメント）
-            /// の回帰検査: `step()` は `step_count == u64::MAX - 1` から
+            /// 回帰検査: `step()` は `step_count == u64::MAX - 1` から
             /// の呼び出しに成功し、その結果生じた `step_count ==
             /// u64::MAX` の状態を `state_dict()` で保存できる。
             /// `load_state_dict` がこれを拒否すると、optimizer 自身が
@@ -513,15 +509,11 @@ macro_rules! optimizer_state_dict_tests {
                 assert_state_dicts_bit_equal(&sd_after, &restored.state_dict().unwrap());
             }
 
-            /// P1 レビュー指摘（イシュー #2174 PR #2304・未解決コメント）
-            /// の回帰検査: `step_count == u64::MAX` を load した直後の
-            /// `step()` は `checked_add` の overflow により
-            /// `AutodiffError::InvalidArgument` を返し、状態
-            /// （`step_count`・スロットバッファ）を一切変更しない
-            /// （codex-review 指摘: 従来は `self.states` の遅延初期化が
-            /// `checked_add` より前に実行されており、空スロットから
-            /// の初回 step 失敗時に空スロットが書き込まれたまま残る
-            /// 部分更新が起きていた）。空スロット（初回 step 前）・
+            /// 回帰検査: `step_count == u64::MAX` を load した直後の `step()` は
+            /// `checked_add` の overflow により `AutodiffError::InvalidArgument` を返し、
+            /// 状態（`step_count`・スロットバッファ）を一切変更しない（`self.states` の
+            /// 遅延初期化が `checked_add` より前に走ると、空スロットからの初回 step 失敗時に
+            /// 空スロットが書き込まれたまま残る部分更新になる）。空スロット（初回 step 前）・
             /// 既存スロットありの両パターンを固定する。
             #[test]
             fn step_after_loading_step_count_u64_max_fails_without_mutation() {
