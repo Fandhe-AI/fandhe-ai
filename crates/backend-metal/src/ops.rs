@@ -4544,41 +4544,25 @@ impl BackendOps for MetalBackendOps {
         self.gemm_fp32_strict_into_impl(a, b, out, out_offset, Some(token))
     }
 
-    /// [`BackendOps::gemm_fp32_strict_into_with_bias_reduce_tracked`] の
-    /// Metal 実装（イシュー #1566・`docs/backend-metal-command-batching-
-    /// design.md` §10「案 A′」）。`gemm_fp32_strict_into_impl` と同じ
-    /// NT/TN 判定条件（`layout::classify_2d` が両方 `Some` かつ
-    /// `transposed` が互いに異なり、かつ両方 `as_view_slice().is_some()`）
-    /// を使うが、bias 縮約も同時に試みる:
+    /// [`BackendOps::gemm_fp32_strict_into_with_bias_reduce_tracked`] の Metal 実装
+    /// （`docs/backend-metal-command-batching-design.md` §10「案 A′」）。`gemm_fp32_strict_into_impl` と同じ
+    /// NT/TN 判定条件（`layout::classify_2d` が両方 `Some` かつ `transposed` が互いに異なり、かつ両方
+    /// `as_view_slice().is_some()`）を使うが、bias 縮約も同時に試みる:
     ///
-    /// - **NT/TN**: `gemm::MetalGemm::encode_weight_and_bias_grad_with_
-    ///   offsets`（**同一 `ctx.encode` 呼び出し**で weight・bias 両方を
-    ///   dispatch する。encode-only・待たない）へ委譲する。
-    /// - **NN/TT・分類不能形状**: `gemm_fp32_strict_into_impl` と同じ
-    ///   理由（`Unsupported` を返さない理由。同メソッド doc 参照）で
-    ///   ホスト経路にフォールバックする。weight は
-    ///   `self.gemm_fp32_strict(a, b)` → `upload_into`（既存と同型）。
-    ///   bias は `b`（`g`）を `contiguous()` してから
-    ///   `layout::reduce_bias_grad_rows_host`（行優先 `[m, n]` として
-    ///   読む。`grad::reduce_to_shape` の rank-2→rank-1 特殊ケースと
-    ///   同一アルゴリズムを独立実装。同関数 doc 参照）で計算し、
-    ///   `upload_into` で `out` の `bias_offset` へ書き込む。この
-    ///   2 回目の `upload_into`（weight に続く）は `docs/backend-metal-
-    ///   command-batching-design.md` §10.2-3「`committed` が空なら
-    ///   `synchronize` は早期リターン」により、NN/TT 経路が既に weight
-    ///   の `upload_into` で同期済みのため事実上 no-op wait であり、
-    ///   新規の恒久的な同期増加にはならない。
+    /// - **NT/TN**: `gemm::MetalGemm::encode_weight_and_bias_grad_with_offsets`（同一 `ctx.encode` 呼び出しで
+    ///   weight・bias 両方を dispatch する。encode-only・待たない）へ委譲する。
+    /// - **NN/TT・分類不能形状**: `gemm_fp32_strict_into_impl` と同じ理由（`Unsupported` を返さない理由は同メソッド doc
+    ///   参照）でホスト経路にフォールバックする。weight は `self.gemm_fp32_strict(a, b)` → `upload_into`、bias は
+    ///   `b`（`g`）を `contiguous()` して `layout::reduce_bias_grad_rows_host`（行優先 `[m, n]`。
+    ///   `grad::reduce_to_shape` の rank-2→rank-1 特殊ケースと同一アルゴリズムを独立実装）で計算し、
+    ///   `upload_into` で `out` の `bias_offset` へ書く。この 2 回目の `upload_into` は、weight の `upload_into` が
+    ///   既に同期済みで `committed` が空なら `synchronize` が早期リターンする（同 §10.2-3）ため、
+    ///   恒久的な同期増加にはならない。
     ///
-    /// **数値方式（2026-09-12 ユーザー承認 A・PR #1659 codex-review P1
-    /// 是正）**: `.claude/rules/coding-rust.md` の勾配長軸縮約 `f64`
-    /// アキュムレータ方針に従い、ホスト経路 `reduce_bias_grad_rows_host`
-    /// は `f64` アキュムレータへ統一済み。GPU カーネル
-    /// `gemm_bias_grad_reduce_f32`（`double` 非対応の Metal）は IEEE 754
-    /// binary64 の逐次加算を 64bit 整数演算でソフトウェアエミュレート
-    /// し（ホスト側逐語モデル `crate::soft_f64`）、同じ演算列を辿る。
-    /// このため両経路は bit 完全一致する契約（`docs/backend-metal-
-    /// command-batching-design.md` §10.14・`shaders/gemm.metal::
-    /// gemm_bias_grad_reduce_f32` 冒頭コメント）。
+    /// **数値方式**（`.claude/rules/coding-rust.md` の勾配長軸縮約 `f64` アキュムレータ方針）: ホスト経路
+    /// `reduce_bias_grad_rows_host` は `f64` アキュムレータ。GPU カーネル `gemm_bias_grad_reduce_f32`（Metal は
+    /// `double` 非対応）は binary64 の逐次加算を 64bit 整数演算でエミュレートし（ホスト側逐語モデル `crate::soft_f64`）
+    /// 同じ演算列を辿るため、両経路は bit 完全一致する（同 §10.14・`shaders/gemm.metal::gemm_bias_grad_reduce_f32` 冒頭コメント）。
     #[allow(clippy::too_many_arguments)]
     fn gemm_fp32_strict_into_with_bias_reduce_tracked(
         &self,
@@ -4598,15 +4582,10 @@ impl BackendOps for MetalBackendOps {
         let n = b.shape()[1];
         let _ = out_shape;
 
-        // REQ-8・OWASP A03: weight・bias 双方の書き込み範囲（および両者の
-        // 重複禁止。PR #1659 codex-review P1 是正: 従来は重複を検証して
-        // おらず、weight・bias が同一領域を指すと bias の書き込みが
-        // weight の一部を無言で上書きしていた）をカーネル起動・NT/TN
-        // 判定より前に検証する（`gemm_fp32_strict_into_impl` と同じ順序
-        // 規約）。検証本体（`m * n`／オフセット加算のオーバーフロー・
-        // バッファ範囲超過・weight/bias 範囲重複）は Linux 実行可能な
-        // 単体テストを持つ純関数 `layout::validate_gemm_bias_write_ranges`
-        // に委譲する。
+        // REQ-8・OWASP A03: weight・bias 双方の書き込み範囲（および両者の重複禁止。同一領域を指すと bias の書き込みが
+        // weight の一部を無言で上書きする）をカーネル起動・NT/TN 判定より前に検証する（`gemm_fp32_strict_into_impl` と
+        // 同じ順序規約）。検証本体（`m * n`／オフセット加算のオーバーフロー・バッファ範囲超過・weight/bias 範囲重複）は
+        // Linux 実行可能な単体テストを持つ純関数 `layout::validate_gemm_bias_write_ranges` に委譲する。
         layout::validate_gemm_bias_write_ranges(m, n, out_offset, out.numel(), bias)?;
 
         let layout_pair = match (
@@ -4783,20 +4762,12 @@ impl BackendOps for MetalBackendOps {
                     fandhe_ai_tensor_core::broadcast_shape(&out_shape, bias.shape())
                         .map_err(BackendError::ShapeMismatch)?;
                 }
-                // `self.gemm`（`MetalGemm::dispatch_auto` 経由）は
-                // `m`/`n`/`k == 0` を `ZeroDimension` として拒否する
-                // （`gemm.rs::validate_dims`）が、CPU／CUDA の `gemm`
-                // （`gemm_blis_parallel`・CUDA 側実装）はゼロ次元を合法な
-                // 形状として受理しゼロ初期化バッファをそのまま返す。この
-                // 非対称のため、ブロードキャスト bias（`[1]`・`[1, n]` 等。
-                // `Fused` 経路に乗らない形状）かつゼロ次元の場合に
-                // `self.gemm` を呼ぶと Metal のみ `ZeroDimension` で失敗し
-                // `gemm_bias_act` の CPU／CUDA と共有される契約が破れる
-                // （Cursor Bugbot 指摘。PR #717 レビュースレッド）。
-                // `Fused` 経路（本関数末尾）は既にゼロ次元をホスト側
-                // epilogue で受理しているため、ここでも `self.gemm` を
-                // 経由せず CPU／CUDA と同じゼロ初期化 `m * n` 結果を直接
-                // 構築することで両経路の zero-dim 挙動を揃える。
+                // `self.gemm`（`MetalGemm::dispatch_auto` 経由）は `m`/`n`/`k == 0` を `ZeroDimension` として拒否する
+                // （`gemm.rs::validate_dims`）が、CPU／CUDA の `gemm` はゼロ次元を合法な形状として受理しゼロ初期化バッファを
+                // 返す。この非対称のため、ブロードキャスト bias（`[1]`・`[1, n]` 等。`Fused` 経路に乗らない形状）かつ
+                // ゼロ次元で `self.gemm` を呼ぶと Metal のみ `ZeroDimension` で失敗し、`gemm_bias_act` の CPU／CUDA と
+                // 共有される契約が破れる。`Fused` 経路（本関数末尾）は既にゼロ次元をホスト側 epilogue で受理しているため、
+                // ここでも `self.gemm` を経由せず CPU／CUDA と同じゼロ初期化 `m * n` 結果を直接構築して zero-dim 挙動を揃える。
                 let mut out = if m == 0 || n == 0 || k == 0 {
                     Tensor::new(vec![0.0f32; m * n], &out_shape)
                         .map_err(BackendError::ShapeMismatch)?
@@ -5050,40 +5021,24 @@ impl BackendOps for MetalBackendOps {
         }
     }
 
-    /// `a`（デバイス常駐）・`w`（デバイス常駐）・`bias`（デバイス常駐・
-    /// 任意）から `y = act(a @ w + bias)` を、入力・出力いずれも
-    /// ホストへ実体化せずに計算する（イシュー #1216・`docs/inference-
-    /// forward-fixed-cost-design.md` §3.2「段階 B」）。[`Self::
-    /// gemm_resident_rhs`] と同じ融合カーネルの encode-only 版
-    /// （[`crate::gemm::MetalGemm::encode_strided_bias_act_prepared`]。
-    /// codex-review・Cursor Bugbot 指摘対応で同期版 [`crate::gemm::
-    /// MetalGemm::dispatch_strided_bias_act_prepared`] から切替済み）を
-    /// 使うが、`a` も呼び出し元が既にデバイスへ置いた [`fandhe_ai_tensor_core::buffer::DeviceBuffer`] として受け取り、結果も
-    /// `DeviceBuffer` のまま返す点が異なる（`gemm_resident_rhs*` 系は
-    /// 「`w`／`bias` のみ常駐」・本メソッドは「`a`／`w`／`bias`／戻り値の
-    /// 全てが常駐」）。多層 MLP 推論チェーン（`fandhe_ai_autodiff::
-    /// optim::device_store` の呼び出し元）が本メソッドを連鎖させる
-    /// ことで、層間の D2H→H2D を発生させず最終出力の 1 回の `download`
-    /// へ同期点を集約できる（trait 定義側 doc comment 参照）。
+    /// `a`（デバイス常駐）・`w`（デバイス常駐）・`bias`（デバイス常駐・任意）から `y = act(a @ w + bias)` を、
+    /// 入力・出力いずれもホストへ実体化せずに計算する（`docs/inference-forward-fixed-cost-design.md` §3.2「段階 B」）。
+    /// [`Self::gemm_resident_rhs`] と同じ融合カーネルの encode-only 版
+    /// （[`crate::gemm::MetalGemm::encode_strided_bias_act_prepared`]）を使うが、`a` も常駐
+    /// [`fandhe_ai_tensor_core::buffer::DeviceBuffer`] で受け取り結果も `DeviceBuffer` のまま返す点が異なる
+    /// （`gemm_resident_rhs*` 系は `w`／`bias` のみ常駐）。多層 MLP 推論チェーン
+    /// （`fandhe_ai_autodiff::optim::device_store`）が連鎖させることで、層間の D2H→H2D を発生させず最終出力の
+    /// 1 回の `download` へ同期点を集約できる（trait 定義側 doc 参照）。
     ///
-    /// **同期契約（イシュー #1017 コマンドバッファ共有との整合。#1216
-    /// codex-review 指摘対応で encode-only 化）**:
-    /// [`crate::gemm::MetalGemm::encode_strided_bias_act_prepared`] は
-    /// `ctx.encode` でバッチへ積むのみで待たない（`ctx.dispatch_sync`
-    /// を呼ぶ同期版と異なり、本メソッドの呼び出しごとに
-    /// `waitUntilCompleted` が発生しない）。次層の dispatch は同一
-    /// コマンドバッファ内
-    /// （または `should_auto_flush` で分割された後続コマンドバッファ。
-    /// 同一キューの serial 実行順）に積まれるため、前層出力 `c` を次層の
-    /// `a` として読む順序は GPU 側で保証される。CPU 側からの読み取りは
-    /// `download`（`synchronize`）のみで、Apple Silicon の UMA・
-    /// `StorageModeShared` のため CUDA のような明示的なストリーム同期は
-    /// 不要（`gemm_resident_rhs` doc 参照）。
+    /// **同期契約**: `encode_strided_bias_act_prepared` は `ctx.encode` でバッチへ積むのみで待たない
+    /// （呼び出しごとの `waitUntilCompleted` は発生しない）。次層の dispatch は同一コマンドバッファ
+    /// （または `should_auto_flush` で分割された後続コマンドバッファ。同一キューの serial 実行順）に積まれるため、
+    /// 前層出力 `c` を次層の `a` として読む順序は GPU 側で保証される。CPU 側からの読み取りは `download`
+    /// （`synchronize`）のみで、UMA・`StorageModeShared` のため明示的なストリーム同期は不要（`gemm_resident_rhs` doc 参照）。
     ///
-    /// **出力バッファの確保元**: 呼び出し元へ escape する戻り値のため
-    /// `static_metal_memory()`（`memory_ops()` と同一インスタンス・
-    /// `context_cache::cached_context()` 共有）で確保する（REQ-14 の
-    /// 単一計測系列。`docs/device-resident-update-design.md` §3.3d）。
+    /// **出力バッファの確保元**: 呼び出し元へ escape する戻り値のため `static_metal_memory()`
+    /// （`memory_ops()` と同一インスタンス・`context_cache::cached_context()` 共有）で確保する
+    /// （REQ-14 の単一計測系列。`docs/device-resident-update-design.md` §3.3d）。
     fn linear_forward_device(
         &self,
         a: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
@@ -5094,8 +5049,7 @@ impl BackendOps for MetalBackendOps {
         self.linear_forward_device_impl(a, w, bias, act, None)
     }
 
-    /// [`BackendOps::linear_forward_device_tracked`] の Metal オーバー
-    /// ライド（イシュー #1688 codex-review 指摘対応）。`token` を
+    /// [`BackendOps::linear_forward_device_tracked`] の Metal オーバーライド。`token` を
     /// `linear_forward_device_impl` → `gemm::MetalGemm::
     /// encode_strided_bias_act_prepared_with_c_offset` → `context.rs::
     /// MetalContext::encode` へそのまま渡し、`encode` と同一ロック区間で
@@ -5934,42 +5888,24 @@ impl BackendOps for MetalBackendOps {
         self.elementwise_unary(a, |ew, ctx, a_s| ew.run_tanh_f32(ctx, a_s))
     }
 
-    /// `torch.sum(x)` / `torch.sum(x, dim=dim)` 相当（イシュー #1896。
-    /// `reduce::MetalReduce::run_sum_all_f32`／`run_sum_axis_f32` への
-    /// 委譲。`Var::sum`／`Var::mean`／`sum_dims`／`Op::Mean` 再計算・
-    /// `TypedOps<f16|bf16>::sum`〈f32 経路への薄い委譲〉の唯一の到達
-    /// 先）。
+    /// `torch.sum(x)` / `torch.sum(x, dim=dim)` 相当（`reduce::MetalReduce::run_sum_all_f32`／`run_sum_axis_f32` への
+    /// 委譲。`Var::sum`／`Var::mean`／`sum_dims`／`Op::Mean` 再計算・`TypedOps<f16|bf16>::sum`〈f32 経路への薄い委譲〉の
+    /// 唯一の到達先）。
     ///
-    /// 検査順序（`run_scan`・CUDA `reduce_dispatch` と同型。`ops.rs`
-    /// 側は shape の正しさのみ検査し、カーネル `uint` 引数上限等の
-    /// 起動前検証は `reduce_model::plan_reduce_*` に委ねる二重責務
-    /// 分離）:
-    /// 1. [`reduce_out_shape`] で `dim` の範囲を検査し出力 shape を
-    ///    導出する（デバイス初期化前）。
-    /// 2. **0 サイズ契約を要素数積の検査より先に処理する**（`shape`
-    ///    が 0 を含む場合、巨大な非零軸〈例 `[1<<40, 0, 1<<40]`〉でも
-    ///    中間積の overflow で `checked_numel` が誤って `ShapeMismatch`
-    ///    を返すのを避けるため。`fandhe_ai_backend_cpu::reduction::sum`
-    ///    の空縮約契約と同じ: `dim=None` → `0.0`・`dim=Some` かつ
-    ///    `out_shape` に 0 を含む → 空テンソル・`dim=Some` かつ
-    ///    `shape[axis]==0` のみ → 出力を `0.0` で埋める）。いずれも
-    ///    `contiguous()`／デバイスに触れず GPU 起動なし（`MetalReduce`
-    ///    側も同契約で二重に安全）。
-    /// 3. `gather_scatter_model::checked_numel` で要素数積の
-    ///    `usize` オーバーフローを検査（`a.numel()` を無検査で呼ぶ前）。
-    /// 4. 起動計画を先出しし（`reduce_model::plan_reduce_all`／
-    ///    `plan_reduce_axis`）、カーネル `uint` 引数の上限超過を
-    ///    `Unsupported` へ写像する（`map_reduce_prepare_error`）。
-    ///    `Var::sum` はホストフォールバックを持たない（段階 0。
-    ///    `docs/backend-metal-reduce-sum-design.md` §10）ため、この
-    ///    `Unsupported` は `AutodiffError::Backend` としてそのまま
-    ///    呼び出し元へ伝播する。
-    /// 5. `context_cache::cached_reduce` 経由で [`crate::reduce::
-    ///    MetalReduce`] へ委譲する。
+    /// 検査順序（`run_scan`・CUDA `reduce_dispatch` と同型。ここでは shape の正しさのみ検査し、カーネル `uint` 引数上限等の
+    /// 起動前検証は `reduce_model::plan_reduce_*` に委ねる）:
+    /// 1. [`reduce_out_shape`] で `dim` の範囲を検査し出力 shape を導出する（デバイス初期化前）。
+    /// 2. 0 サイズ契約を要素数積の検査より先に処理する（`shape` が 0 を含むとき、巨大な非零軸〈例 `[1<<40, 0, 1<<40]`〉の
+    ///    中間積 overflow で `checked_numel` が誤って `ShapeMismatch` を返すのを避ける）。
+    ///    `fandhe_ai_backend_cpu::reduction::sum` の空縮約契約と同じ: `dim=None` → `0.0`・`dim=Some` かつ `out_shape` に 0 を
+    ///    含む → 空テンソル・`dim=Some` かつ `shape[axis]==0` のみ → 出力を `0.0` で埋める。いずれも GPU 非接触。
+    /// 3. `gather_scatter_model::checked_numel` で要素数積の `usize` オーバーフローを検査する（`a.numel()` を無検査で呼ぶ前）。
+    /// 4. 起動計画を先出しし（`plan_reduce_all`／`plan_reduce_axis`）、カーネル `uint` 引数の上限超過を `Unsupported` へ
+    ///    写像する（`map_reduce_prepare_error`）。`Var::sum` はホストフォールバックを持たない
+    ///    （`docs/backend-metal-reduce-sum-design.md` §10）ため、`AutodiffError::Backend` としてそのまま伝播する。
+    /// 5. `context_cache::cached_reduce` 経由で [`crate::reduce::MetalReduce`] へ委譲する。
     ///
-    /// 数値契約: `fandhe_ai_backend_cpu::reduction::sum` と bit 完全
-    /// 一致（`crate::reduce_model` doc「CPU 参照実装との演算順序の
-    /// 対応」参照）。
+    /// 数値契約: `fandhe_ai_backend_cpu::reduction::sum` と bit 完全一致（`crate::reduce_model` doc 参照）。
     fn sum(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
         let out_shape = reduce_out_shape(a.shape(), dim).map_err(BackendError::ShapeMismatch)?;
         let shape = a.shape().to_vec();
@@ -5980,14 +5916,10 @@ impl BackendOps for MetalBackendOps {
             if out_shape.contains(&0) {
                 return Tensor::new(Vec::new(), &out_shape).map_err(BackendError::ShapeMismatch);
             }
-            // `dim=Some(axis)` かつ `shape[axis]==0` のみ（他軸は非零）:
-            // 空縮約契約により各出力要素が `0.0` になる。`out_shape` の
-            // 要素数積は `usize` に収まっても `f32` 込みのバイトサイズが
-            // `Vec` の allocation 上限（`isize::MAX` バイト）を超えうる
-            // ため、`vec![0.0; lanes]` を直接確保せず `Tensor::zeros`
-            // （内部で `checked_numel_for::<f32>` によるバイトサイズ検査
-            // を経る）を使い `ShapeError` として伝播する（PR #1926
-            // codex-review P1 是正）。
+            // `dim=Some(axis)` かつ `shape[axis]==0` のみ（他軸は非零）: 空縮約契約により各出力要素が `0.0` になる。
+            // `f32` 込みのバイトサイズが `Vec` の allocation 上限（`isize::MAX` バイト）を超えうるため、
+            // `vec![0.0; lanes]` を直接確保せず `Tensor::zeros`（内部で `checked_numel_for::<f32>` を経る）を使い
+            // `ShapeError` として伝播する。
             return Tensor::zeros(&out_shape).map_err(BackendError::ShapeMismatch);
         }
         let numel = crate::gather_scatter_model::checked_numel(&shape)
@@ -6032,28 +5964,19 @@ impl BackendOps for MetalBackendOps {
         Tensor::new(data, &out_shape).map_err(BackendError::ShapeMismatch)
     }
 
-    /// `torch.max(x)` / `torch.max(x, dim=dim).values` 相当（イシュー
-    /// #3475。`reduce::MetalReduce::run_max_all_f32`／`run_max_axis_f32`
-    /// への委譲）。段取りは [`Self::min`] と同一（shape 検査 → 空縮約の
-    /// 早期分岐 → `checked_numel` → 起動計画の先出し → `contiguous()` →
-    /// `context_cache::cached_reduce`）。空縮約（`dim=None` かつ
-    /// `numel==0`、または `dim=Some(axis)` かつ `shape[axis]==0`）は
-    /// GPU を起動せず `KernelLaunchFailed("empty reduction for op
-    /// \"max\"")` を返す（CPU `reduce_error_to_backend_error` の `"max"`
-    /// 分岐と同じ分類）。
+    /// `torch.max(x)` / `torch.max(x, dim=dim).values` 相当（`reduce::MetalReduce::run_max_all_f32`／
+    /// `run_max_axis_f32` への委譲）。段取りは [`Self::min`] と同一（shape 検査 → 空縮約の早期分岐 →
+    /// `checked_numel` → 起動計画の先出し → `contiguous()` → `context_cache::cached_reduce`）。空縮約
+    /// （`dim=None` かつ `numel==0`、または `dim=Some(axis)` かつ `shape[axis]==0`）は GPU を起動せず
+    /// `KernelLaunchFailed("empty reduction for op \"max\"")` を返す（CPU `reduce_error_to_backend_error` の
+    /// `"max"` 分岐と同じ分類）。
     ///
-    /// **挙動変更の記録**（イシュー #3475）: 従来は常に `Unsupported` を
-    /// 返していたが、本結線で実際に計算される。範囲外 `dim` は
-    /// `Unsupported` から `ShapeMismatch` に、空縮約は `Unsupported`
-    /// から `KernelLaunchFailed` に変わる。`Var::max`／`amax`／
-    /// `Op::Max` の再計算はホストフォールバックを持たない（`sum` と
-    /// 同じ）ため、カーネル引数上限超過の `Unsupported` は
-    /// `AutodiffError::Backend` として伝わる。これにより `Var::max`／
-    /// `EmbeddingBag(Max)` などが Metal で動く。
+    /// 範囲外 `dim` は `ShapeMismatch`、空縮約は `KernelLaunchFailed`。`Var::max`／`amax`／`Op::Max` の再計算は
+    /// ホストフォールバックを持たない（`sum` と同じ）ため、カーネル引数上限超過の `Unsupported` は
+    /// `AutodiffError::Backend` として伝わる。
     ///
-    /// 数値契約: `fandhe_ai_backend_cpu::reduction::max` と **bit 一致**
-    /// （NaN は読み飛ばし全 NaN は `-inf`。±0 混在は `+0` 優先で、
-    /// CPU の aarch64 実測挙動と一致。`crate::reduce_model` doc・
+    /// 数値契約: `fandhe_ai_backend_cpu::reduction::max` と **bit 一致**（NaN は読み飛ばし全 NaN は `-inf`。±0 混在は
+    /// `+0` 優先で、CPU の aarch64 実測挙動と一致。`crate::reduce_model` doc・
     /// `docs/backend-metal-reduce-sum-design.md` §14）。
     fn max(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
         let out_shape = reduce_out_shape(a.shape(), dim).map_err(BackendError::ShapeMismatch)?;
@@ -6121,38 +6044,18 @@ impl BackendOps for MetalBackendOps {
         Tensor::new(data, &out_shape).map_err(BackendError::ShapeMismatch)
     }
 
-    /// `torch.min(x)` / `torch.min(x, dim=dim).values` 相当（イシュー
-    /// #2155。`reduce::MetalReduce::run_min_all_f32`／
-    /// `run_min_axis_f32` への委譲）。段取りは `metal_argext` と対称
-    /// （`sum`・argmax／argmin と同じ「shape 検査 → 空縮約の早期分岐 →
-    /// `checked_numel` → 起動計画の先出し → `contiguous()` →
-    /// `context_cache::cached_reduce`」の順）だが、`min` は
-    /// argmax／argmin と異なり**縮約結果の値そのもの**を返すため
-    /// `sum` と同じ「空縮約はエラー（CPU `reduction::min` は単位元を
-    /// 持たない `fold` のため `EmptyReduction`）」契約を持つ
-    /// （argmax／argmin の「空出力は空 Tensor」は本関数にも適用される
-    /// が、「`dim=None` かつ `numel==0`」または「`dim=Some(axis)` かつ
-    /// `shape[axis]==0`」は `KernelLaunchFailed` として GPU を起動
-    /// しない。`fandhe_ai_backend_cpu::reduction::min` の
-    /// `ReduceError::EmptyReduction { op: "min" }` と同じ文言・同じ
-    /// エラー分類。`crate::reduce_error_to_backend_error` の `"min"`
-    /// 分岐と一致させる）。
+    /// `torch.min(x)` / `torch.min(x, dim=dim).values` 相当（`reduce::MetalReduce::run_min_all_f32`／
+    /// `run_min_axis_f32` への委譲）。段取りは `metal_argext` と対称（shape 検査 → 空縮約の早期分岐 →
+    /// `checked_numel` → 起動計画の先出し → `contiguous()` → `context_cache::cached_reduce`）。
     ///
-    /// **挙動変更の記録**（イシュー #2155）: 本結線により、Metal で
-    /// 空 `min` を呼んだときの結果は、従来の「未結線 → `Unsupported`
-    /// → `Var::min` のホスト参照実装〈`eval::min`〉フォールバック →
-    /// `AutodiffError::InvalidArgument`」から「GPU 起動なしで
-    /// `BackendError::KernelLaunchFailed` を直接返す」へ変わる。CPU・
-    /// CUDA（`fandhe_ai_backend_cpu::reduction::min`・`backend-cuda::
-    /// ops::CudaBackendOps::min`）と同じエラー分類へ揃う変更であり、
-    /// 非空 `min` の結果自体（値）は変わらない（実装計画 §2.1「エラー
-    /// 契約」参照）。
+    /// 空縮約（`dim=None` かつ `numel==0`、または `dim=Some(axis)` かつ `shape[axis]==0`）は、縮約結果の値そのものを
+    /// 返すため argmax／argmin の「空出力は空 Tensor」と異なり `KernelLaunchFailed` として GPU を起動しない
+    /// （CPU `reduction::min` は単位元を持たない `fold` のため `ReduceError::EmptyReduction { op: "min" }`。
+    /// `crate::reduce_error_to_backend_error` の `"min"` 分岐と同じ文言・分類で、CPU・CUDA と揃う）。
     ///
-    /// 数値契約: `fandhe_ai_backend_cpu::reduction::min`
-    /// （`fold(f32::INFINITY, f32::min)`。NaN は伝播しない）と値が
-    /// 一致する（`0.0 == -0.0` として比較。±0 の符号は実装依存のため
-    /// bit 一致は主張しない。詳細は `crate::reduce_model` doc・
-    /// `docs/backend-metal-reduce-sum-design.md` §13）。
+    /// 数値契約: `fandhe_ai_backend_cpu::reduction::min`（`fold(f32::INFINITY, f32::min)`。NaN は伝播しない）と
+    /// 値が一致する（`0.0 == -0.0` として比較。±0 の符号は実装依存のため bit 一致は主張しない。
+    /// `crate::reduce_model` doc・`docs/backend-metal-reduce-sum-design.md` §13）。
     fn min(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
         let out_shape = reduce_out_shape(a.shape(), dim).map_err(BackendError::ShapeMismatch)?;
         let shape = a.shape().to_vec();
@@ -6219,58 +6122,40 @@ impl BackendOps for MetalBackendOps {
         Tensor::new(data, &out_shape).map_err(BackendError::ShapeMismatch)
     }
 
-    /// `argmax`（イシュー #1951）。`crate::reduce::MetalReduce` の
-    /// argmax カーネル（全要素 2 段・単一軸 1 段。CPU 参照実装
-    /// `fandhe_ai_backend_cpu::reduction::argmax` と添字が完全一致する
-    /// 契約）へ結線する。エラー契約は [`Self::sum`] と対称
-    /// （`docs/backend-metal-reduce-sum-design.md` §11「サイズ上限・
-    /// エラー契約」参照）:
-    /// 1. 空縮約（`dim=None` かつ `numel==0`、または `dim=Some(axis)`
-    ///    かつ `shape[axis]==0` で他軸が非零）は CPU `reduction::argmax`
-    ///    と同じ `EmptyReduction` 相当のエラー
-    ///    （`BackendError::KernelLaunchFailed`）を GPU 起動なしで返す
-    ///    （`reduce_error_to_backend_error` の `"argmax"`／`"argmin"`
-    ///    分岐と同じ写像。CPU と Metal で同一形状に対し同一のエラー
-    ///    分類が返る）。
+    /// `argmax`。`crate::reduce::MetalReduce` の argmax カーネル（全要素 2 段・単一軸 1 段。CPU 参照実装
+    /// `fandhe_ai_backend_cpu::reduction::argmax` と添字が完全一致する契約）へ結線する。エラー契約は
+    /// [`Self::sum`] と対称（`docs/backend-metal-reduce-sum-design.md` §11「サイズ上限・エラー契約」参照）:
+    /// 1. 空縮約（`dim=None` かつ `numel==0`、または `dim=Some(axis)` かつ `shape[axis]==0` で他軸が非零）は
+    ///    CPU `reduction::argmax` と同じ `EmptyReduction` 相当（`BackendError::KernelLaunchFailed`）を GPU 起動なしで
+    ///    返す（`reduce_error_to_backend_error` の `"argmax"`／`"argmin"` 分岐と同じ写像）。
     /// 2. `out_shape` に 0 を含む形状（空出力）は空 `Tensor` を返す。
     /// 3. `checked_numel` で要素数積のオーバーフローを検査する。
-    /// 4. `reduce_model::plan_argext_all`／`plan_argext_axis`（`sum`
-    ///    用の `plan_reduce_*` に加えて添字が `i32` 範囲へ収まる形状か
-    ///    どうかも検査する）を先出しし、カーネル `uint` 引数の上限
-    ///    超過・添字が `i32` 範囲を超えうる形状は `Unsupported` へ
-    ///    写像する。`Var::argmax` はホスト参照実装（`eval::argmax`）
-    ///    フォールバックを持つため、この `Unsupported` は `sum` とは
-    ///    異なりホストへ迂回される。
+    /// 4. `reduce_model::plan_argext_all`／`plan_argext_axis`（`plan_reduce_*` に加えて添字が `i32` 範囲へ収まるかも
+    ///    検査）を先出しし、カーネル `uint` 引数の上限超過・添字が `i32` 範囲を超えうる形状は `Unsupported` へ
+    ///    写像する。`Var::argmax` はホスト参照実装（`eval::argmax`）フォールバックを持つため、`sum` と異なり
+    ///    ホストへ迂回される。
     fn argmax(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<i32>, BackendError> {
         metal_argext(a, dim, crate::reduce::ArgExtKind::Max)
     }
 
-    /// [`Self::argmax`] と対称（イシュー #1951。`v < best` のみ更新）。
+    /// [`Self::argmax`] と対称（`v < best` のみ更新）。
     fn argmin(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<i32>, BackendError> {
         metal_argext(a, dim, crate::reduce::ArgExtKind::Min)
     }
 
-    /// `log_softmax` backward（`dx = g − exp(y)·Σ_dim(g)`。イシュー
-    /// #1952・親 #1947）。`crate::log_softmax_backward::
-    /// MetalLogSoftmaxBackward` の 2 カーネル（lane 単位の
-    /// `Σ_dim(g)`・要素単位の `dx` 計算）へ結線する。数値契約は
-    /// `BackendOps::log_softmax_backward` trait doc・`shaders/
-    /// log_softmax_backward.metal` 冒頭コメント参照（`exp(y)` 自体の
-    /// 丸めは bit 一致を主張せず REQ-2 統一複合判定で検証する）。
+    /// `log_softmax` backward（`dx = g − exp(y)·Σ_dim(g)`）。`crate::log_softmax_backward::MetalLogSoftmaxBackward` の
+    /// 2 カーネル（lane 単位の `Σ_dim(g)`・要素単位の `dx` 計算）へ結線する。数値契約は
+    /// `BackendOps::log_softmax_backward` trait doc・`shaders/log_softmax_backward.metal` 冒頭コメント参照
+    /// （`exp(y)` 自体の丸めは bit 一致を主張せず REQ-2 統一複合判定で検証する）。
     ///
-    /// `sum` と異なり任意の `dim`（最終軸限定ではない）を受理する
-    /// （`crate::log_softmax_backward::MetalLogSoftmaxBackward::
-    /// run_f32` がカーネルへ渡す `outer`／`axis_len`／`inner` 分解は
+    /// `sum` と異なり任意の `dim`（最終軸限定ではない）を受理する（`outer`／`axis_len`／`inner` 分解は
     /// `reduce_sum_axis_f32` と同じ添字規約のため軸位置に依存しない）。
     ///
-    /// 手順（`Self::sum` と対称）: 1. shape 一致検査。2. `dim` 範囲
-    /// 検査。3. 空 shape（`0` を含む）は空 `Tensor` を早期 return（GPU
-    /// 非接触）。4. `reduce_model::plan_reduce_axis` を先出しして
-    /// カーネル `uint` 引数の上限超過を検査し `Unsupported` へ写像する
-    /// （`Op::LogSoftmax` の VJP は `Unsupported` のときのみホスト
-    /// フォールバックへ委ねる契約。`grad.rs` の 3 分岐ディスパッチ
-    /// 参照）。5. 両入力 `contiguous()`。6. `context_cache::
-    /// cached_log_softmax_backward` 経由でカーネルを実行する。
+    /// 手順（`Self::sum` と対称）: 1. shape 一致検査。2. `dim` 範囲検査。3. 空 shape（`0` を含む）は空 `Tensor` を
+    /// 早期 return（GPU 非接触）。4. `reduce_model::plan_reduce_axis` を先出しし、カーネル `uint` 引数の上限超過を
+    /// `Unsupported` へ写像する（`Op::LogSoftmax` の VJP は `Unsupported` のときのみホストフォールバックへ委ねる。
+    /// `grad.rs` の 3 分岐ディスパッチ参照）。5. 両入力 `contiguous()`。
+    /// 6. `context_cache::cached_log_softmax_backward` 経由でカーネルを実行する。
     fn log_softmax_backward(
         &self,
         out: &Tensor<f32>,
@@ -6512,18 +6397,10 @@ impl BackendOps for MetalBackendOps {
             .map_err(BackendError::ShapeMismatch)?;
         let in_shape = input.shape().to_vec();
         let index_shape = index.shape().to_vec();
-        // `gather_out_shape` はテンソルとして有効な shape（rank 一致・
-        // 非 dim 軸整合）であることまでしか検査しないため、rank が
-        // カーネルのスタック配列上限（`GS_MAX_RANK`）を超える有効な
-        // テンソルもここまで到達しうる。以前は `validate_shapes_fit_u32`
-        // の `RankMismatch` をそのまま `ShapeMismatch` へ変換していた
-        // ため、shape=[1; 9] のような有効な高階テンソルの gather も
-        // 「shape が不正」として autodiff まで伝播していた（変更前は
-        // ホスト実装〈`Var` 側フォールバック〉へ委譲できていたのに
-        // 委譲できなくなる後退。codex-review 指摘。イシュー #1799）。
-        // カーネル固有の対応上限は入力形状の不正と区別し、`Unsupported`
-        // で返す（呼び出し元がホストフォールバックへ切り替えられる
-        // ようにする）。
+        // `gather_out_shape` はテンソルとして有効な shape（rank 一致・非 dim 軸整合）までしか検査しないため、
+        // rank がカーネルのスタック配列上限（`GS_MAX_RANK`）を超える有効なテンソル（shape=[1; 9] 等）もここまで
+        // 到達しうる。これを `ShapeMismatch`（shape 不正）にするとホスト実装（`Var` 側フォールバック）へ
+        // 委譲できなくなるため、カーネル固有の対応上限は入力形状の不正と区別して `Unsupported` で返す。
         if in_shape.len() > GS_MAX_RANK || index_shape.len() > GS_MAX_RANK {
             return Err(BackendError::Unsupported(format!(
                 "gather: rank exceeds Metal kernel limit (GS_MAX_RANK={GS_MAX_RANK}): \
@@ -6563,13 +6440,10 @@ impl BackendOps for MetalBackendOps {
     /// 検査方針。`.claude/rules/security.md` A08）。pad は `dim` 軸限定の
     /// gather／scatter と異なりカーネル側が固定長スタック配列
     /// （`GS_MAX_RANK`）を使わない設計（`shaders/constant_pad.metal`
-    /// モジュール doc 参照）のため rank 上限は存在しない。**この u32
-    /// 収容検査には gather／scatter 専用の [`validate_shapes_fit_u32`]
-    /// を使わない**（同関数は `GS_MAX_RANK`〈8〉の rank 上限も併せて
-    /// 課すため、rank 9 以上の pad 入力を `BackendError::ShapeMismatch`
-    /// として fail し、`Unsupported` でないためホストフォールバックへ
-    /// 切り替わらず CPU／CUDA〈rank 上限なし〉と非対称になっていた
-    /// ——Cursor Bugbot 指摘）。
+    /// モジュール doc 参照）のため rank 上限は存在しない。**この u32 収容検査には gather／scatter 専用の
+    /// [`validate_shapes_fit_u32`] を使わない**（同関数は `GS_MAX_RANK`〈8〉の rank 上限も課すため、
+    /// rank 9 以上の pad 入力が `BackendError::ShapeMismatch` で fail し、`Unsupported` でないためホスト
+    /// フォールバックへ切り替わらず CPU／CUDA〈rank 上限なし〉と非対称になる）。
     fn pad(
         &self,
         input: &Tensor<f32>,
@@ -6650,12 +6524,10 @@ impl BackendOps for MetalBackendOps {
     /// [`im2col_out_shape`] で `input_shape`／`params` から期待する
     /// `d_col` 形状（`[N, G, Cin_g·kH·kW, Hout·Wout]`）を導出し、
     /// `d_col.shape()` との完全一致を検査したうえで `input_shape`
-    /// （＝戻り値として確保する出力 shape）自体のバイトサイズも
-    /// `checked_bytes_for::<f32>` で検査してから `im2col::MetalIm2col::
-    /// run_col2im_f32` へ委譲する（`im2col` と同じ二重検査方針。
-    /// `backend-cuda::ops::CudaBackendOps::col2im` の PR #1862
-    /// codex-review 是正と同じ理由で、`d_col` のサイズに依らず
-    /// `input_shape` 自体を確保前検査する）。
+    /// `d_col.shape()` との完全一致を検査したうえで、`input_shape`（＝戻り値として確保する出力 shape）自体の
+    /// バイトサイズも `checked_bytes_for::<f32>` で検査してから `im2col::MetalIm2col::run_col2im_f32` へ
+    /// 委譲する（`im2col` と同じ二重検査方針。`backend-cuda::ops::CudaBackendOps::col2im` と同じ理由で、
+    /// `d_col` のサイズに依らず `input_shape` 自体を確保前検査する）。
     fn col2im(
         &self,
         d_col: &Tensor<f32>,
@@ -6710,9 +6582,7 @@ impl BackendOps for MetalBackendOps {
         let out_shape = scatter_out_shape(input.shape(), index.shape(), src.shape(), dim)
             .map_err(BackendError::ShapeMismatch)?;
         let index_shape = index.shape().to_vec();
-        // `Self::gather` と同じ理由（カーネル固有の rank 上限は入力形状
-        // の不正と区別し `Unsupported` を返す。codex-review 指摘。
-        // イシュー #1799）。
+        // `Self::gather` と同じ理由（カーネル固有の rank 上限は入力形状の不正と区別し `Unsupported` を返す）。
         if out_shape.len() > GS_MAX_RANK || index_shape.len() > GS_MAX_RANK {
             return Err(BackendError::Unsupported(format!(
                 "scatter: rank exceeds Metal kernel limit (GS_MAX_RANK={GS_MAX_RANK}): \
@@ -6795,11 +6665,9 @@ impl BackendOps for MetalBackendOps {
             return Tensor::new(Vec::new(), &out_shape).map_err(BackendError::ShapeMismatch);
         }
 
-        // `.contiguous()` より前に、`f32` 換算バイト数が `Vec` の
-        // 確保上限に収まるか検査する（巨大な `broadcast_to` view を
-        // 小さい `size` へ縮小するケースの capacity overflow panic
-        // 防止。`checked_bytes_for` doc 参照。イシュー #1834 Cursor
-        // Bugbot 指摘）。
+        // `.contiguous()` より前に、`f32` 換算バイト数が `Vec` の確保上限に収まるか検査する
+        // （巨大な `broadcast_to` view を小さい `size` へ縮小するケースの capacity overflow panic 防止。
+        // `checked_bytes_for` doc 参照）。
         checked_bytes_for::<f32>(input.shape()).map_err(BackendError::ShapeMismatch)?;
 
         let input_owned = input.contiguous();
@@ -6871,18 +6739,13 @@ impl BackendOps for MetalBackendOps {
     /// （totalOrder ソート・`==` による重複判定）は
     /// `fandhe_ai_tensor_core::BackendOps::unique` doc を正とする。
     ///
-    /// `padded`（次の 2 のべき乗）がカーネル引数の範囲を超える場合は
-    /// `Self::gather`／`scatter` の `GS_MAX_RANK` 超過と同じ設計判断で
-    /// `BackendError::Unsupported` を返す（呼び出し元 `Var::unique` の
-    /// ホストフォールバックへ委ねる。入力形状の不正〈`ShapeMismatch`〉
-    /// とバックエンド固有上限〈`Unsupported`〉を区別する。イシュー
-    /// #1799 レビュー指摘と同型の判断）。
+    /// `padded`（次の 2 のべき乗）がカーネル引数の範囲を超える場合は `Self::gather`／`scatter` の `GS_MAX_RANK`
+    /// 超過と同じ設計判断で `BackendError::Unsupported` を返す（呼び出し元 `Var::unique` のホストフォールバックへ
+    /// 委ねる。入力形状の不正〈`ShapeMismatch`〉とバックエンド固有上限〈`Unsupported`〉を区別する）。
     fn unique(&self, x: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
-        // `x.numel()`（内部で無検査の `.iter().product()` を使い
-        // `overflow-checks` 有効ビルドで panic しうる）を呼ぶ前に
-        // 要素数積のオーバーフローを検査する（PR #1828 codex-review
-        // P1 是正。`gather`／`scatter` が使う
-        // `gather_scatter_model::checked_numel` と同一の検査を再利用）。
+        // `x.numel()`（内部で無検査の `.iter().product()` を使い `overflow-checks` 有効ビルドで panic しうる）を
+        // 呼ぶ前に要素数積のオーバーフローを検査する（`gather`／`scatter` が使う
+        // `gather_scatter_model::checked_numel` を再利用）。
         crate::gather_scatter_model::checked_numel(x.shape())
             .map_err(BackendError::ShapeMismatch)?;
         let n = x.numel();
@@ -6911,12 +6774,9 @@ impl BackendOps for MetalBackendOps {
     /// （lane ごとの binary64 ソフトウェアエミュレーションアキュムレータ
     /// 逐次計算・CPU 参照実装と bit 完全一致）は `shaders/scan.metal`
     /// 冒頭コメント・`fandhe_ai_tensor_core::BackendOps::cumsum` doc が
-    /// 正。`dim` を [`reduce_out_shape`] で再検査してから
-    /// `x.numel()`（内部で無検査の `.iter().product()` を使い
-    /// `overflow-checks` 有効ビルドで panic しうる）を呼ぶ前に要素数積
-    /// のオーバーフローを検査する（`unique` と同じ `gather_scatter_
-    /// model::checked_numel` 適用方針。PR #1828 codex-review P1 の
-    /// 教訓と同型）。
+    /// 正。`dim` を [`reduce_out_shape`] で再検査してから `x.numel()`（内部で無検査の `.iter().product()` を使い
+    /// `overflow-checks` 有効ビルドで panic しうる）を呼ぶ前に要素数積のオーバーフローを検査する
+    /// （`unique` と同じ `gather_scatter_model::checked_numel` 適用方針）。
     fn cumsum(&self, x: &Tensor<f32>, dim: usize) -> Result<Tensor<f32>, BackendError> {
         self.run_scan(x, dim, ScanOpKind::Sum)
     }
@@ -6952,9 +6812,8 @@ impl BackendOps for MetalBackendOps {
                 Tensor::new(Vec::new(), &out_shape).map_err(BackendError::ShapeMismatch)?,
             ));
         }
-        // `x.numel()`（無検査の `.iter().product()`）を呼ぶ前に要素数積
-        // のオーバーフローを検査する（`Self::unique` と同一の PR #1828
-        // codex-review 是正パターン）。
+        // `x.numel()`（無検査の `.iter().product()`）を呼ぶ前に要素数積のオーバーフローを検査する
+        // （`Self::unique` と同一パターン）。
         crate::gather_scatter_model::checked_numel(input.shape())
             .map_err(BackendError::ShapeMismatch)?;
         // `sort.rs::MetalSort::run_sort_f32` 内部の `plan_sort` 検証を
@@ -7706,28 +7565,16 @@ impl BackendOps for MetalBackendOps {
         Tensor::new(out, x.shape()).map_err(BackendError::ShapeMismatch)
     }
 
-    /// `BackendOps::max_pool2d` の Metal 実装（イシュー #1730・
-    /// 追従イシュー。#1607 ツリー）。[`pool2d_out_shape`] で
-    /// `input.shape()`／`params` を再検査し、さらに
-    /// `pooling_model::check_max_index_range`（非公開）で
-    /// `H·W <= i32::MAX`（索引は `i32` のため）を検査してから
-    /// `pooling::MetalPooling::run_max_pool2d_f32` へ委譲する
-    /// （`im2col` と同じ二重検査方針。`.contiguous()` 前の
-    /// `checked_bytes_for` も `im2col`／`interpolate` と同型で適用し、
-    /// 非空入力の要素数積が `isize::MAX` バイト相当を超える場合の
-    /// `.contiguous()` 側 capacity overflow panic を未然に防ぐ。
-    /// Cursor Bugbot 指摘の是正・PR #1888）。`索引` テンソルの dtype
-    /// は `i32` 固定（`crate::pooling::MetalPooling::
-    /// run_max_pool2d_f32` doc 参照）。
+    /// `BackendOps::max_pool2d` の Metal 実装。[`pool2d_out_shape`] で `input.shape()`／`params` を再検査し、
+    /// `pooling_model::check_max_index_range`（非公開）で `H·W <= i32::MAX`（索引は `i32`）を検査してから
+    /// `pooling::MetalPooling::run_max_pool2d_f32` へ委譲する（`im2col` と同じ二重検査方針）。
+    /// `.contiguous()` 前の `checked_bytes_for` も `im2col`／`interpolate` と同型で適用し、非空入力の要素数積が
+    /// `isize::MAX` バイト相当を超える場合の capacity overflow panic を防ぐ。索引テンソルの dtype は `i32` 固定
+    /// （`crate::pooling::MetalPooling::run_max_pool2d_f32` doc 参照）。
     ///
-    /// 索引範囲検査は出力が空（`out_shape.contains(&0)`）かどうかの
-    /// 早期 return より前に `input` の `H`／`W` を直接見て行う（`N=0`
-    /// でも `H·W` が `i32::MAX` 超なら拒否する契約を CPU・CUDA・
-    /// tape 経路と揃える。イシュー #2297）。`pooling::
-    /// MetalPooling::run_max_pool2d_f32` が内部で呼ぶ
-    /// `pooling_model::derive_pool_dims` の `plane_in` 検査はそのまま
-    /// 残り多層防御となる（`pooling_model::check_max_index_range`
-    /// doc 参照）。
+    /// 索引範囲検査は出力が空（`out_shape.contains(&0)`）かどうかの早期 return より前に `input` の `H`／`W` を
+    /// 直接見て行う（`N=0` でも `H·W` が `i32::MAX` 超なら拒否する契約を CPU・CUDA・tape 経路と揃える）。
+    /// `derive_pool_dims` の `plane_in` 検査は残り多層防御となる（`check_max_index_range` doc 参照）。
     fn max_pool2d(
         &self,
         input: &Tensor<f32>,
@@ -8127,28 +7974,21 @@ impl BackendOps for MetalBackendOps {
         Tensor::new(out, x.shape()).map_err(BackendError::ShapeMismatch)
     }
 
-    /// [`fandhe_ai_tensor_core::BackendOps::run_fused`] のデフォルト実装
-    /// （`Unsupported` fail-safe）を、canonical RMSNorm／softmax 融合プラン
-    /// 検出時のみ融合カーネル（[`crate::rmsnorm::MetalRmsNorm`]／
-    /// [`crate::softmax::MetalSoftmax`]）へルーティングする（イシュー #604）。
-    /// CUDA 側 `CudaBackendOps::run_fused`
-    /// （#592）の fail-closed 検証列をそのまま踏襲する:
+    /// [`fandhe_ai_tensor_core::BackendOps::run_fused`] のデフォルト実装（`Unsupported` fail-safe）を、
+    /// canonical RMSNorm／softmax 融合プラン検出時のみ融合カーネル（[`crate::rmsnorm::MetalRmsNorm`]／
+    /// [`crate::softmax::MetalSoftmax`]）へルーティングする。CUDA 側 `CudaBackendOps::run_fused` の
+    /// fail-closed 検証列を踏襲する:
     ///
-    /// 1. `row_kernel::match_rmsnorm_plan`（6 op 列・leaf 1 個・
-    ///    `axis: None` のみ受理）→ 一致時 [`crate::rmsnorm::MetalRmsNorm`] へ
-    /// 2. `row_kernel::match_softmax_plan`（8 op 列・leaf 1 個・`axis` が
-    ///    最終次元または `None` のみ受理）→ 一致時 [`crate::softmax::MetalSoftmax`] へ
-    /// 3. どちらにも一致しないプランは `Unsupported` を返し per-op
-    ///    フォールバックへ委ねる（allowlist 拒否・迂回経路を作らない。
-    ///    `.claude/rules/security.md` A08）
-    /// 4. 一致後も `plan.dtype() == DType::F32`・leaf 個数 = 1・
-    ///    `leaf.shape() == plan.output_shape()` を明示検証する
-    ///    （CUDA 側 codex-review 是正 PR #706 と同等の起動前検証）
+    /// 1. `row_kernel::match_rmsnorm_plan`（6 op 列・leaf 1 個・`axis: None` のみ受理）→ 一致時 `MetalRmsNorm`
+    /// 2. `row_kernel::match_softmax_plan`（8 op 列・leaf 1 個・`axis` が最終次元または `None` のみ受理）
+    ///    → 一致時 `MetalSoftmax`
+    /// 3. どちらにも一致しないプランは `Unsupported` を返し per-op フォールバックへ委ねる
+    ///    （allowlist 拒否・迂回経路を作らない。`.claude/rules/security.md` A08）
+    /// 4. 一致後も `plan.dtype() == DType::F32`・leaf 個数 = 1・`leaf.shape() == plan.output_shape()` を
+    ///    明示検証する（CUDA 側と同等の起動前検証）
     ///
-    /// softmax の run_fused 配線は CUDA（G-7・#594）に先行するが、プラン
-    /// 形状は `tensor-core` の融合 IR（#588）のテストで固定済みのため
-    /// 乖離リスクは低い（`row_kernel.rs` モジュール冒頭コメント・`softmax.rs`
-    /// ドキュメンテーションコメント「CUDA との parity 状況」参照）。
+    /// softmax の run_fused 配線は CUDA に先行するが、プラン形状は `tensor-core` の融合 IR のテストで固定済みのため
+    /// 乖離リスクは低い（`row_kernel.rs` モジュール冒頭コメント・`softmax.rs` doc「CUDA との parity 状況」参照）。
     fn run_fused(
         &self,
         plan: &FusionPlan,
@@ -8257,14 +8097,10 @@ impl MetalBackendOps {
         let out_shape: Vec<usize> = batch_dims.iter().copied().chain([n]).collect();
         let m: usize = batch_dims.iter().product();
 
-        // イシュー #1040 是正（codex-review・Cursor Bugbot 指摘）: `m == 0`
-        // （バッチ次元のいずれかが 0）または `n == 0` の場合、出力の要素数
-        // は 0 であり GPU 起動は不要（`gemm_resident_lhs`／
-        // `gemm_resident_rhs` と同じ「numel == 0 は空 Tensor」の判断。
-        // Metal context 取得前に判定することで `MetalBufferHandle::
-        // buffer == None`（空バッファ）に起因する `DeviceAllocationFailed`
-        // を回避する）。`k == 0`（`m`・`n` は非 0）は GEMM の数学的定義
-        // どおり結果が全 0（`gemm_resident_lhs` の同分岐と同じ判断）で、
+        // `m == 0`（バッチ次元のいずれかが 0）または `n == 0` の場合、出力の要素数は 0 で GPU 起動は不要
+        // （`gemm_resident_lhs`／`gemm_resident_rhs` と同じ「numel == 0 は空 Tensor」の判断）。Metal context 取得前に
+        // 判定し、`MetalBufferHandle::buffer == None`（空バッファ）に起因する `DeviceAllocationFailed` を回避する。
+        // `k == 0`（`m`・`n` は非 0）は GEMM の数学的定義どおり結果が全 0（`gemm_resident_lhs` の同分岐と同じ）で、
         // こちらも GPU 起動を避けホスト側で直接構築する。
         if m == 0 || n == 0 {
             return Tensor::new(Vec::new(), &out_shape).map_err(BackendError::ShapeMismatch);
@@ -8464,14 +8300,10 @@ impl MetalBackendOps {
                     rhs: leaf.shape().to_vec(),
                 }));
             }
-            // `leaf.contiguous()` は非連続 Tensor（broadcast 由来等）に対し
-            // 内部で `Vec::with_capacity(numel)` を確保する。numel が usize に
-            // 収まっても必要バイト数が isize::MAX を超えると capacity overflow
-            // で panic しうるため（本番経路 panic 禁止規約違反）、`contiguous()`
-            // 呼び出し前に `checked_bytes_for::<f32>` で確保可能性を検証する
-            // （CUDA 側 `CudaBackendOps::run_fused_elementwise_allowlist` と
-            // 同型の修正。codex-review 指摘 PRRT_kwDOTuUCJc6lE7o4。イシュー
-            // #2085）。
+            // `leaf.contiguous()` は非連続 Tensor（broadcast 由来等）に対し内部で `Vec::with_capacity(numel)` を確保する。
+            // numel が usize に収まっても必要バイト数が isize::MAX を超えると capacity overflow で panic しうる
+            // （本番経路 panic 禁止規約違反）ため、`contiguous()` 呼び出し前に `checked_bytes_for::<f32>` で
+            // 確保可能性を検証する（CUDA 側 `CudaBackendOps::run_fused_elementwise_allowlist` と同型）。
             checked_bytes_for::<f32>(leaf.shape()).map_err(BackendError::ShapeMismatch)?;
             leaf_slices.push(leaf.contiguous());
         }
@@ -8515,25 +8347,18 @@ impl MetalBackendOps {
     }
 }
 
-/// [`MetalBackendOps::run_fused_rmsnorm`]／[`run_fused_softmax`] 共通の
-/// カーネル起動前検証（デバイスアクセス前・fail-closed）。
+/// [`MetalBackendOps::run_fused_rmsnorm`]／[`run_fused_softmax`] 共通のカーネル起動前検証
+/// （デバイスアクセス前・fail-closed）。
 ///
-/// `match_rmsnorm_plan`／`match_softmax_plan` は op 列・leaf 数・
-/// `row_fusion()` の形状のみを照合し、`FusionPlan::from_ops` が受理しうる
-/// 任意の `dtype` を検査しない。カーネル起動前に `plan.dtype() ==
-/// DType::F32` を明示検証しないと、例えば `DType::F64` のプランでも f32
-/// Metal カーネルとして実行されてしまう（CUDA 側 codex-review 指摘・
-/// PR #706 レビューと同種の懸念）。leaf の shape が `plan.output_shape()`
-/// と一致することも検証する: canonical プランは leaf 1 個・恒等 shape
-/// （`axis: None`〈全軸縮約〉または行方向縮約後に broadcast で復元）の
-/// 契約のため、要素数が一致しつつ shape（次元分割）が異なる leaf を
-/// 拒否する（`backend-cpu::fused_elementwise` の leaf shape 検証と同じ
-/// 契約）。
+/// `match_rmsnorm_plan`／`match_softmax_plan` は op 列・leaf 数・`row_fusion()` の形状のみを照合し、
+/// `FusionPlan::from_ops` が受理しうる任意の `dtype` を検査しない。`plan.dtype() == DType::F32` を
+/// 明示検証しないと `DType::F64` のプランでも f32 Metal カーネルとして実行されてしまう。leaf の shape が
+/// `plan.output_shape()` と一致することも検証する: canonical プランは leaf 1 個・恒等 shape
+/// （`axis: None`〈全軸縮約〉または行方向縮約後に broadcast で復元）の契約のため、要素数が一致しつつ
+/// shape（次元分割）が異なる leaf を拒否する（`backend-cpu::fused_elementwise` の leaf shape 検証と同じ契約）。
 ///
-/// 検証済みの唯一の leaf（`&Tensor<f32>`）を戻り値として返す（呼び出し元
-/// が `leaves` を再度パターンマッチする必要をなくし、`unreachable!` を
-/// 使わずに済ませる。coding-rust.md「本番経路で unwrap/expect を使わない」
-/// と同じ理由で、到達しないはずの分岐を panic で表現しない）。
+/// 検証済みの唯一の leaf（`&Tensor<f32>`）を戻り値として返す。呼び出し元が `leaves` を再度パターンマッチせず、
+/// `unreachable!` を使わずに済ませる（coding-rust.md「本番経路で unwrap/expect を使わない」）。
 fn validate_fused_leaf<'a>(
     plan: &FusionPlan,
     leaves: &[&'a Tensor<f32>],
@@ -8618,20 +8443,15 @@ mod tests {
         );
     }
 
-    // --- gather／scatter の rank 上限フォールバック（イシュー #1778・
-    // レビュー指摘の是正。イシュー #1799）。ops.rs 内の rank 検査は
-    // Metal コンテキスト取得（`context_cache::cached_context()`）より
-    // 前で早期 return するため、実機（Apple Silicon）非依存で検証
-    // できる（`#[ignore]` 不要）。 ---
+    // --- gather／scatter の rank 上限フォールバック。ops.rs 内の rank 検査は Metal コンテキスト取得
+    // （`context_cache::cached_context()`）より前で早期 return するため、実機非依存で検証できる
+    // （`#[ignore]` 不要）。 ---
 
     #[test]
     fn gather_returns_unsupported_for_rank_exceeding_kernel_limit() {
-        // `GS_MAX_RANK + 1` 階のテンソル（例: shape=[1; 9]）は
-        // `gather_out_shape` 自体は受理する有効な shape だが、カーネルの
-        // `thread ulong coords[GS_MAX_RANK]` 上限を超える。`ShapeMismatch`
-        // ではなく `Unsupported` を返し、呼び出し元（`autodiff::grad::
-        // gather_with_fallback`）がホスト参照実装へフォールバックできる
-        // ことを確認する（codex-review 指摘）。
+        // `GS_MAX_RANK + 1` 階のテンソル（例: shape=[1; 9]）は `gather_out_shape` 自体は受理する有効な shape だが、
+        // カーネルの `thread ulong coords[GS_MAX_RANK]` 上限を超える。`ShapeMismatch` ではなく `Unsupported` を返し、
+        // 呼び出し元（`autodiff::grad::gather_with_fallback`）がホスト参照実装へフォールバックできることを確認する。
         let rank = GS_MAX_RANK + 1;
         let shape = vec![1usize; rank];
         let input = Tensor::new(vec![1.0f32], &shape).unwrap();
@@ -8770,49 +8590,25 @@ mod tests {
         assert_eq!(out.as_slice().unwrap().len(), 0);
     }
 
-    // --- pooling（max_pool2d／avg_pool2d／adaptive_avg_pool2d）の
-    // `.contiguous()` 呼び出し前の確保前検査（Cursor Bugbot 指摘・
-    // PR #1888）。`interpolate_rejects_huge_broadcast_view_input_
-    // without_panicking` と同型だが、pooling は出力 N／C が入力 N／C
-    // の素通しであるため、N 軸を巨大化すると出力側の
-    // `checked_numel_for`（`pool2d_out_shape`／
-    // `adaptive_pool2d_out_shape` 内）が先に overflow を検出して
-    // しまい `.contiguous()` 直前の新規ガード自体は不到達になる。
-    // そこで **H 軸**（N／C=1 のまま）を `broadcast_to` で巨大化し、
-    // max／avg は `kernel=stride=H_in` で `hout=1` へ縮約する（adaptive
-    // は `output_size` が入力 H に依存しないためそのまま `[2, 2]`
-    // で足りる）ことで出力 shape を小さく保ったまま入力側だけを
-    // 巨大にし、`checked_bytes_for::<f32>(input.shape())` が
-    // `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)` を
-    // 呼ぶ）より前に拒否することを固定する。Metal コンテキスト取得前
-    // に完了するため実機非依存の通常テストとして Linux CI でも実行
-    // できる（このファイル自体が `cfg(target_os = "macos")` 限定の
-    // ため実際に実行されるのは macOS 上のみ）。 ---
+    // --- pooling（max_pool2d／avg_pool2d／adaptive_avg_pool2d）の `.contiguous()` 呼び出し前の確保前検査。
+    // `interpolate_rejects_huge_broadcast_view_input_without_panicking` と同型だが、pooling は出力 N／C が
+    // 入力 N／C の素通しのため、N 軸を巨大化すると出力側の `checked_numel_for` が先に overflow を検出して
+    // `.contiguous()` 直前の新規ガードに届かない。そこで H 軸（N／C=1 のまま）を `broadcast_to` で巨大化し、
+    // max／avg は `kernel=stride=H_in` で `hout=1` へ縮約する（adaptive は `output_size` が入力 H に依存しない）
+    // ことで出力 shape を小さく保ったまま入力側だけを巨大にし、`checked_bytes_for::<f32>(input.shape())` が
+    // `.contiguous()` より前に拒否することを固定する。Metal コンテキスト取得前に完了するため実機非依存。 ---
 
-    // fixture は `1usize << 59` を使う（イシュー #1897 是正）。
-    // 当初 `1usize << 62` だった shape `[1, 1, H, 4]` は
-    // `numel = H * 4 = 2usize.pow(64)` となり `Tensor::broadcast_to`
-    // 自身の `checked_numel`（`usize` 積のオーバーフロー検査のみ・
-    // バイトサイズは見ない）が `ElementCountOverflow` を返すため、
-    // fixture 構築の `.unwrap()` 自体が panic していた（本検査対象の
-    // `checked_bytes_for::<f32>` には到達しない）。`H = 1usize << 59`
-    // は `numel = 2usize.pow(61)` で `usize` 積として overflow しない
-    // ため `broadcast_to` は成功し、`checked_bytes_for::<f32>` の
-    // `bytes = numel * size_of::<f32>() = 2usize.pow(63)` が
-    // `isize::MAX`（`2usize.pow(63) - 1`）をちょうど 1 超えることで
-    // 検査対象の分岐（バイトサイズ超過）を確実に通す。
-    // `max_pool2d` のみ他 2 関数と異なる fixture を使う（イシュー
-    // #2297）。`pooling_model::check_max_index_range` が
-    // `pool2d_out_shape` の直後・確保前検査より前に効くようになった
-    // ため、上記の `H = 1usize << 59` のままだと `H*W = 2^59*4 =
-    // 2^61 > i32::MAX` で `IndexRangeOverflow` になってしまい、本来
-    // 検出したい `checked_bytes_for` の確保前検査
-    // （`ElementCountOverflow`）へ到達しない。そこで N・C 軸を
-    // `1<<16` ずつに広げつつ H 軸は `1<<30`（`H*W=2^30 <= i32::MAX`
-    // で索引域検査は通過）に抑え、入力側の総バイト数
-    // （`numel=2^62`・`bytes=2^64` で `usize` overflow）だけを
-    // 溢れさせる。出力 shape は `[2^16, 2^16, 1, 1]`（`numel=2^32`）
-    // で `pool2d_out_shape` 自体は overflow しない。
+    // fixture は `1usize << 59` を使う。`1usize << 62` だと shape `[1, 1, H, 4]` が `numel = 2usize.pow(64)` となり
+    // `Tensor::broadcast_to` 自身の `checked_numel`（`usize` 積のオーバーフロー検査のみ）が
+    // `ElementCountOverflow` を返して fixture 構築が panic し、検査対象の `checked_bytes_for::<f32>` に
+    // 届かない。`H = 1usize << 59` なら `numel = 2usize.pow(61)` で `broadcast_to` が成功し、
+    // `bytes = numel * size_of::<f32>() = 2usize.pow(63)` が `isize::MAX` をちょうど 1 超えて
+    // バイトサイズ超過の分岐を確実に通す。
+    // `max_pool2d` のみ別 fixture を使う: `pooling_model::check_max_index_range` が `pool2d_out_shape` の直後・
+    // 確保前検査より前に効くため、`H = 1usize << 59` だと `H*W = 2^61 > i32::MAX` で `IndexRangeOverflow` になり
+    // `checked_bytes_for` の確保前検査（`ElementCountOverflow`）へ届かない。そこで N・C 軸を `1<<16` ずつに広げ、
+    // H 軸は `1<<30`（`H*W=2^30 <= i32::MAX` で索引域検査は通過）に抑えて、入力側の総バイト数
+    // （`numel=2^62`・`bytes=2^64` で `usize` overflow）だけを溢れさせる。出力 shape は `[2^16, 2^16, 1, 1]`。
     #[test]
     fn max_pool2d_rejects_huge_broadcast_view_input_without_panicking() {
         let base = Tensor::<f32>::new(vec![0.0f32], &[1usize, 1, 1, 1]).unwrap();
@@ -8859,17 +8655,10 @@ mod tests {
         ));
     }
 
-    /// `pad` は `gather`／`scatter` と異なりカーネル側に rank 上限が
-    /// 存在しない（`shaders/constant_pad.metal` モジュール doc 参照）
-    /// ため、`GS_MAX_RANK`（8）を超える rank でも
-    /// `BackendError::ShapeMismatch` を誤って返さないことを確認する
-    /// （Cursor Bugbot 指摘の是正確認）。この shape 要素数積は
-    /// `u32::MAX` 未満に収まるため、`Metal コンテキスト取得
-    /// （`context_cache::cached_context()`）へ到達する前で誤検出される
-    /// ことはないが、後続の GPU 起動自体は実機必須のためここでは検査
-    /// しない。ここでは代わりに `u32::MAX` を超える shape 要素で早期
-    /// return する回帰（`context_cache` へ到達する前に fail-closed
-    /// で拒否される）を実機不要で確認する。
+    /// `pad` は `gather`／`scatter` と異なりカーネル側に rank 上限が無い（`shaders/constant_pad.metal`
+    /// モジュール doc 参照）ため、`GS_MAX_RANK`（8）を超える rank でも `BackendError::ShapeMismatch` を
+    /// 誤って返さないことを確認する。後続の GPU 起動は実機必須でここでは検査せず、代わりに `u32::MAX` を超える
+    /// shape 要素で早期 return する経路（`context_cache` へ到達する前に fail-closed で拒否）を実機不要で確認する。
     #[test]
     fn pad_rejects_dim_exceeding_u32_before_touching_metal_context() {
         // rank 9 以上（`GS_MAX_RANK` 超過）でも受理されること自体は GPU
@@ -8899,16 +8688,11 @@ mod tests {
         );
     }
 
-    /// [`MetalBackendOps::unique`] の回帰テスト（PR #1828 codex-review
-    /// P1 是正確認・イシュー #1734）。`gather_returns_unsupported_for_
-    /// rank_exceeding_kernel_limit` 系と同じ「実機に触れる前に早期
-    /// return する」性質を利用し、`[0, 2, usize::MAX]` を
-    /// `transpose(0, 2)` して得た `[usize::MAX, 2, 0]`（中間積
-    /// `usize::MAX * 2` が `usize` の範囲を超えるが最終的な要素数は 0）
-    /// を渡すと、`x.numel()`（内部で無検査の `.iter().product()` を
-    /// 使う）を呼ぶ前に `checked_numel` で拒否し `overflow-checks`
-    /// 有効ビルドでも panic せず型付きエラーを返すことを確認する
-    /// （実機不要・CI Linux でも実行できる）。
+    /// [`MetalBackendOps::unique`] の回帰テスト。`gather_returns_unsupported_for_rank_exceeding_kernel_limit`
+    /// 系と同じ「実機に触れる前に早期 return する」性質を使い、`[0, 2, usize::MAX]` を `transpose(0, 2)` した
+    /// `[usize::MAX, 2, 0]`（中間積 `usize::MAX * 2` が `usize` の範囲を超えるが最終的な要素数は 0）を渡すと、
+    /// `x.numel()`（内部で無検査の `.iter().product()`）を呼ぶ前に `checked_numel` で拒否し、`overflow-checks`
+    /// 有効ビルドでも panic せず型付きエラーを返すことを確認する（実機不要）。
     #[test]
     fn unique_rejects_transposed_shape_with_overflowing_intermediate_product() {
         let input_base = Tensor::<f32>::new(Vec::new(), &[0usize, 2usize, usize::MAX]).unwrap();
@@ -8923,17 +8707,11 @@ mod tests {
         ));
     }
 
-    /// Cursor Bugbot 指摘（イシュー #1834・PR レビュー）の回帰テスト。
-    /// `[1]` を `broadcast_to([1usize << 63])` した巨大な非 contiguous
-    /// view を小さい `size=[3]` へ縮小する `interpolate` は、
-    /// `interpolate_out_shape` が検査する**出力**側のバイトサイズは
-    /// 小さいため通過するが、`.contiguous()`（内部で無検査の
-    /// `Vec::with_capacity(numel)` を呼ぶ）が**入力**側の巨大な要素数
-    /// （`f32` 換算で `isize::MAX` バイトを超える）で capacity
-    /// overflow panic しうる（是正前）。`checked_bytes_for::<f32>` による
-    /// `.contiguous()` 呼び出し前の確保前検査は Metal コンテキスト
-    /// 取得前に完了するため、実機非依存の通常テストとして Linux CI
-    /// でも実行できる。
+    /// `[1]` を `broadcast_to([1usize << 63])` した巨大な非 contiguous view を小さい `size=[3]` へ縮小する
+    /// `interpolate` は、`interpolate_out_shape` が検査する出力側のバイトサイズは小さいため通過するが、
+    /// `.contiguous()`（内部で無検査の `Vec::with_capacity(numel)` を呼ぶ）が入力側の巨大な要素数
+    /// （`f32` 換算で `isize::MAX` バイト超）で capacity overflow panic しうる。`checked_bytes_for::<f32>` による
+    /// `.contiguous()` 前の確保前検査は Metal コンテキスト取得前に完了するため、実機非依存で実行できる。
     #[test]
     fn interpolate_rejects_huge_broadcast_view_input_without_panicking() {
         let base = Tensor::<f32>::new(vec![0.0f32], &[1usize]).unwrap();
@@ -8950,22 +8728,13 @@ mod tests {
         ));
     }
 
-    /// [`map_interpolate_error`] の回帰テスト（PR #1834 codex-review・
-    /// Cursor Bugbot 指摘の是正確認）。`MetalError::
-    /// InvalidInterpolateShape`（`interpolate.rs::MetalInterpolate::
-    /// run_nearest_f32` が内部の独立検査
-    /// `interpolate_model::validate_interpolate_launch` の失敗時に
-    /// 返す）が `BackendError::ShapeMismatch(ElementCountOverflow)` へ
-    /// 変換されることを固定する。是正前はこの分岐が無く一律
-    /// `BackendError::KernelLaunchFailed`（`interpolate.rs::
-    /// MetalInterpolate::run_nearest_f32` 呼び出し箇所の汎用
-    /// `.map_err(|e: MetalError| BackendError::KernelLaunchFailed(...))`
-    /// 経由）になり、`in_shape=[1]`／`size=[u32::MAX as usize + 1]`
-    /// のように共通形状検証（`interpolate_out_shape`）は通過するが
-    /// `u32` 収容検査で拒否される入力（指摘の再現形状）が
-    /// `ShapeMismatch` 判定を素通りしていた（`CudaBackendOps::
-    /// interpolate` の `map_interpolate_error` とは非対称だった）。
-    /// GPU 非依存: `MetalError` を直接構築して検証する（実機不要）。
+    /// [`map_interpolate_error`] の回帰テスト。`MetalError::InvalidInterpolateShape`
+    /// （`interpolate.rs::MetalInterpolate::run_nearest_f32` が内部の独立検査
+    /// `interpolate_model::validate_interpolate_launch` の失敗時に返す）が
+    /// `BackendError::ShapeMismatch(ElementCountOverflow)` へ変換されることを固定する。
+    /// `in_shape=[1]`／`size=[u32::MAX as usize + 1]` のように共通形状検証は通過するが `u32` 収容検査で
+    /// 拒否される入力が `ShapeMismatch` 判定を素通りしないこと（`CudaBackendOps::interpolate` の
+    /// `map_interpolate_error` と対称）。GPU 非依存: `MetalError` を直接構築して検証する。
     #[test]
     fn map_interpolate_error_treats_invalid_interpolate_shape_as_shape_mismatch() {
         let err = map_interpolate_error(MetalError::InvalidInterpolateShape {
