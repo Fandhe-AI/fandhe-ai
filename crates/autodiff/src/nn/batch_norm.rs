@@ -1,52 +1,32 @@
-//! BatchNorm1d／2d／3d 層（イシュー #1732・親 #1608、3d は #3820。`docs/compat-api-scope.md`
-//! §1.2 Tier 1・`docs/batch-norm-ops-design.md`）。
+//! BatchNorm1d／2d／3d 層（`docs/compat-api-scope.md` §1.2 Tier 1・
+//! `docs/batch-norm-ops-design.md`）。構造は `nn::LayerNorm`／`RmsNorm`（`norm.rs`）と
+//! 同じ「本体 → `bind(&tape)` で `Var` 化した `BatchNormVars`」の分離。
 //!
-//! `nn::LayerNorm`／`RmsNorm`（`norm.rs`）と同じ「本体（`Tensor<f32>` を
-//! 永続保持する層パラメータ）→ `bind(&tape)` で `Var` 化した
-//! `BatchNormVars`（1 ステップ分のテープ登録済みパラメータ）」の分離
-//! パターンを踏襲するが、BatchNorm は本クレート内で**初めて train／
-//! eval でモードにより挙動が変わる層**であり、running mean／var
-//! （`RefCell`。`Module::forward`／`forward_host` が `&self` のため
-//! train モードでの更新に内部可変性が必要——`nn::optim::device_store`
-//! の `RefCell<Option<GradStaging>>` が先例）と `training: bool`
-//! （plain フィールド。`Module::set_training` は `&mut self`）を保持する。
+//! BatchNorm は本クレートで**初めて train／eval でモードにより挙動が変わる層**で、
+//! running mean／var は `RefCell`（`Module::forward`／`forward_host` が `&self` の
+//! ため train モードでの更新に内部可変性が必要）、`training: bool` は plain フィールド
+//! （`Module::set_training` は `&mut self`）で保持する。
 //!
 //! # チャネル軸・rank 契約
 //!
-//! チャネル軸は常に dim 1（NCHW／NCL 固定。`fandhe_ai_tensor_core::
-//! batch_norm_layout` が `(n, c, spatial)` を導出）。`BatchNorm1d` は
-//! rank 2（`[N, C]`）／rank 3（`[N, C, L]`）を受理し、`BatchNorm2d` は
-//! rank 4（`[N, C, H, W]`）のみ、`BatchNorm3d` は rank 5
-//! （`[N, C, D, H, W]`）のみを受理する（`Var::batch_norm`／
-//! `batch_norm_infer` 自体は rank 2〜5 を一様に受理するため、この
-//! rank 限定は本層が forward 時に追加検査する）。
+//! チャネル軸は常に dim 1（NCHW／NCL 固定）。`BatchNorm1d` は rank 2（`[N, C]`）／
+//! rank 3（`[N, C, L]`）、`BatchNorm2d` は rank 4 のみ、`BatchNorm3d` は rank 5 のみを
+//! 受理する（`Var::batch_norm`／`batch_norm_infer` 自体は rank 2〜5 を一様に受理する
+//! ため、この rank 限定は本層が forward 時に追加検査する）。
 //!
 //! # running stats 更新契約
 //!
-//! `running = (1−momentum)·running + momentum·batch_stat`（`f64` で
-//! 計算し 1 回 downcast。`.claude/rules/coding-rust.md` の縮約契約と
-//! 同じ精度規律）。`running_var` には **unbiased** 分散
-//! （`batch_var · M/(M−1)`。`M = n·spatial`）を用いる一方、出力の
-//! 正規化自体は biased 分散（PyTorch `torch.nn.functional.batch_norm`
-//! 互換）。train モードの forward は呼ぶたび必ず running stats を
-//! 更新する（PyTorch の functional と同じ契約。eval モードは更新
-//! しない）。
+//! `running = (1−momentum)·running + momentum·batch_stat`（`f64` で計算し 1 回
+//! downcast。`.claude/rules/coding-rust.md` の縮約契約と同じ精度規律）。
+//! `running_var` には **unbiased** 分散（`batch_var · M/(M−1)`。`M = n·spatial`）を
+//! 用いる一方、出力の正規化自体は biased 分散（PyTorch `torch.nn.functional.batch_norm`
+//! 互換）。train モードの forward は呼ぶたび必ず running stats を更新する
+//! （PyTorch の functional と同じ契約。eval モードは更新しない）。
 //!
-//! # `BatchNormCore` の可視性
-//!
-//! `impl Module for BatchNorm1d`／`BatchNorm2d`（`module.rs`）が
-//! `forward_host`／`set_training`／`named_parameters` から `core`
-//! フィールドへアクセスする必要があるため、`BatchNormCore` 自体とその
-//! メソッド群は `pub(crate)` とする（クレート外には非公開のまま——
-//! `BatchNorm1d`／`BatchNorm2d`／`BatchNorm3d` 自体の公開 API はこのモジュール末尾の
-//! `pub` メソッドに限られる）。
-//!
-//! # 対象外（設計 doc `docs/batch-norm-ops-design.md` §7 参照）
-//!
-//! `momentum=None`（累積移動平均）・`track_running_stats=false`・
-//! `named_buffers`／state_dict 直列化（running stats は buffer であり
-//! `named_parameters` に含めない）・
-//! channels-last レイアウトはいずれも本 issue の対象外。
+//! `BatchNormCore` とそのメソッドは `module.rs` の `impl Module` が `core` へ
+//! アクセスするため `pub(crate)`（クレート外には非公開）。対象外
+//! （`docs/batch-norm-ops-design.md` §7）: `momentum=None`（累積移動平均）・
+//! `track_running_stats=false`・`named_buffers`／state_dict 直列化・channels-last。
 
 use std::cell::{Cell, Ref, RefCell};
 
@@ -70,7 +50,7 @@ pub(crate) const BATCH_NORM_1D_RANKS: &[usize] = &[2, 3];
 /// `BatchNorm2d` が受理する rank（rank 4: `[N, C, H, W]` のみ）。
 pub(crate) const BATCH_NORM_2D_RANKS: &[usize] = &[4];
 
-/// `BatchNorm3d` が受理する rank（rank 5: `[N, C, D, H, W]` のみ。#3820）。
+/// `BatchNorm3d` が受理する rank（rank 5: `[N, C, D, H, W]` のみ）。
 pub(crate) const BATCH_NORM_3D_RANKS: &[usize] = &[5];
 
 /// `eps` の fail-closed 検査（`nn::norm::validate_eps` と同じ「有限かつ
@@ -110,8 +90,7 @@ pub(crate) struct BatchNormCore {
     running_var: RefCell<Tensor<f32>>,
     num_batches_tracked: Cell<u64>,
     training: bool,
-    /// 層別 `requires_grad` 凍結フラグ（イシュー #2137。`nn::Linear`
-    /// と同型）。既定 `true`。`weight`／`bias`（affine パラメータ）
+    /// 層別 `requires_grad` 凍結フラグ（`nn::Linear` と同型）。既定 `true`。`weight`／`bias`（affine パラメータ）
     /// のみに作用し、`running_mean`／`running_var`（buffer）・
     /// `training` モードとは独立（`Module::set_requires_grad` doc
     /// 「`training`／`set_training` とは独立の軸」参照）。
@@ -136,8 +115,7 @@ impl BatchNormCore {
         // まで検査する。ここを素の `vec![1.0f32; num_features]` に
         // 置き換えると `Tensor::new` の検査へ到達する前に `vec!` 自体が
         // capacity overflow で panic し、本番経路 panic 禁止規約
-        // （`.claude/rules/coding-rust.md`）に反する（イシュー #1732・
-        // PR #1874 codex-review P1 是正）。
+        // （`.claude/rules/coding-rust.md`）に反する。
         let weight = Tensor::full(&[num_features], 1.0f32)?;
         let bias = Tensor::full(&[num_features], 0.0f32)?;
         let running_mean = Tensor::full(&[num_features], 0.0f32)?;
@@ -171,8 +149,7 @@ impl BatchNormCore {
                 "{who}: num_features must be non-zero"
             )));
         }
-        // `new` と同じ理由で `Tensor::full` を使い `vec!` 前に確保上限を
-        // 検査する（PR #1874 codex-review P1 是正）。
+        // `new` と同じ理由で `Tensor::full` を使い `vec!` 前に確保上限を検査する。
         let running_mean = Tensor::full(&[num_features], 0.0f32)?;
         let running_var = Tensor::full(&[num_features], 1.0f32)?;
         Ok(Self {
@@ -226,8 +203,7 @@ impl BatchNormCore {
         // `num_features` を間接導出する経路であるため、ここで検査
         // しないと `new`／`without_affine` では拒否される
         // `num_features == 0` 構成がこのコンストラクタだけ素通りして
-        // しまい、コンストラクタ間の入力契約が不統一になる
-        // （PR #1874 codex-review P2・Cursor Bugbot Low 是正）。
+        // しまい、コンストラクタ間の入力契約が不統一になる。
         if num_features == 0 {
             return Err(AutodiffError::InvalidArgument(format!(
                 "{who}: num_features must be non-zero"
@@ -269,8 +245,7 @@ impl BatchNormCore {
     /// で構築済みのため）。`without_affine`（`weight`／`bias` とも
     /// `None`）構成では `c` を検証する経路が無くなるため、呼び出し元
     /// （[`BatchNormCore::forward_var`]／`batch_norm_forward_host`）が
-    /// `c == num_features` を明示検査するのに使うアクセサ（codex-review
-    /// P1・イシュー #1732 fix ループ）。
+    /// `c == num_features` を明示検査するのに使うアクセサ。
     pub(crate) fn num_features(&self) -> usize {
         self.num_features
     }
@@ -324,7 +299,7 @@ impl BatchNormCore {
     }
 
     /// [`crate::nn::module::Module::set_requires_grad`]（`BatchNorm1d`／
-    /// `BatchNorm2d` 実装。`module.rs` 参照）の本体（イシュー #2137）。
+    /// `BatchNorm2d` 実装。`module.rs` 参照）の本体。
     /// `weight`／`bias`（affine パラメータ）のみに作用し、running
     /// stats（buffer）・`training` モードは変更しない（構造体 doc
     /// 「層別 `requires_grad` 凍結フラグ」参照）。
@@ -419,8 +394,7 @@ impl BatchNormCore {
     /// 〈`running_mean`／`running_var`〉は buffer であり
     /// `named_parameters` に含めないため、本メソッドの対象にも
     /// 含めない。`Module::set_parameter` doc「オーバーライド指針」の
-    /// `named_parameters` と対で実装する契約を満たす。PR #1874
-    /// codex-review P1・Cursor Bugbot Medium 是正・イシュー #1732）。
+    /// `named_parameters` と対で実装する契約を満たす）。
     pub(crate) fn set_parameter(
         &mut self,
         name: &str,
@@ -469,9 +443,8 @@ impl BatchNormCore {
     /// が渡り、running stats（長さ `num_features`）との `zip` が
     /// `c < num_features` では debug_assert panic（debug）・
     /// `c > num_features` では黙った切り詰め（release）を招く
-    /// （codex-review P1・Cursor Bugbot 指摘。イシュー #1732 fix
-    /// ループ。eval モードは `batch_norm_infer` が `running_mean`
-    /// shape `[num_features]` を `[c]` と検査するため既に安全）。
+    /// （eval モードは `batch_norm_infer` が `running_mean` shape
+    /// `[num_features]` を `[c]` と検査するため既に安全）。
     fn forward_var<'t>(
         &self,
         input: &Var<'t>,
@@ -959,12 +932,9 @@ mod tests {
         assert!(matches!(err, AutodiffError::InvalidArgument(_)));
     }
 
-    /// `num_features=usize::MAX` は `Tensor::new(vec![...; num_features],
-    /// ..)` の旧実装では `Tensor::new` の検査へ到達する前に `vec!` 自体が
-    /// capacity overflow で panic していた（本番経路 panic 禁止規約
-    /// `.claude/rules/coding-rust.md` 違反。PR #1874 codex-review P1）。
-    /// `Tensor::full` 採用後は型付きエラーへ収束することを確認する
-    /// （panic しないこと自体が本テストの主目的）。
+    /// `num_features=usize::MAX` が capacity overflow の panic ではなく型付き
+    /// エラーへ収束することを確認する（本番経路 panic 禁止規約
+    /// `.claude/rules/coding-rust.md`。panic しないこと自体が主目的）。
     #[test]
     fn batch_norm_1d_new_rejects_huge_num_features_without_panicking() {
         let err = BatchNorm1d::new(
@@ -1037,8 +1007,7 @@ mod tests {
     /// `from_parameters` は `running_mean`／`running_var` の shape から
     /// `num_features` を間接導出するため、`new`／`without_affine` と
     /// 同じ「チャネル数ゼロ拒否」契約を課さないとコンストラクタ間で
-    /// 入力契約が不統一になる（PR #1874 codex-review P2・Cursor
-    /// Bugbot Low 是正）。
+    /// 入力契約が不統一になる。
     #[test]
     fn batch_norm_from_parameters_rejects_zero_num_features() {
         let running_mean = Tensor::new(Vec::<f32>::new(), &[0]).unwrap();
@@ -1081,8 +1050,8 @@ mod tests {
         ));
     }
 
-    /// #3819: `Var::batch_norm` が rank 5 を受理しても、層 1d／2d は
-    /// `accepted_ranks` で rank 5 を拒否し続ける（層 3d は #3820 で実装済み）。
+    /// `Var::batch_norm` が rank 5 を受理しても、層 1d／2d は
+    /// `accepted_ranks` で rank 5 を拒否する（rank 5 を受理するのは層 3d のみ）。
     #[test]
     fn batch_norm_1d_rejects_rank5_input() {
         let tape = Tape::new_with_ops(crate::test_support::test_ops());
@@ -1175,8 +1144,7 @@ mod tests {
         // `c == num_features` を検査しないと `update_running_stats`
         // （長さ `num_features` の running stats と入力由来の長さ `c`
         // の batch 統計を `zip` する）で debug_assert panic（debug）・
-        // 黙った切り詰め（release）を招く（codex-review P1 指摘。
-        // イシュー #1732 fix ループ）。ここでは num_features=3 に対し
+        // 黙った切り詰め（release）を招く。ここでは num_features=3 に対し
         // c=2 の入力を渡し、panic せず型付きエラーで拒否されることを
         // 確認する。
         let tape = Tape::new_with_ops(crate::test_support::test_ops());
