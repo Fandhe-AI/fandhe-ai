@@ -114,8 +114,8 @@ fn argmax_rows_matches_cpu_reference_and_downloads_only_m_elements() {
 
 /// 同サイズの 3 バッファ（パラメータ・Adam の m・v 相当）を繰り返し `download_many` しても、毎回待ちが
 /// ストリーム同期 1 回で、返却 pool が同サイズの staging を置換・破棄する経路を含めて待ちが増えないこと
-/// （PR #4470 レビュー指摘。決定記録 §12）。再記録をしないため破棄時の event 同期は完了済み event に対する
-/// 照会で、各回の `stream_syncs` が 1 のまま、結果が逐次 `download` と一致することを確かめる。
+/// （決定記録 §12）。再記録をしないため破棄時の event 同期は完了済み event に対する照会で、
+/// 各回の `stream_syncs` が 1 のまま、結果が逐次 `download` と一致することを確かめる。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn download_many_same_size_buffers_keep_single_wait_across_pool_replacement() {
