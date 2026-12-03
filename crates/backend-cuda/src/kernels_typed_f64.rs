@@ -1,93 +1,28 @@
-//! `TypedOps<f64>`（`gemm`／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／
-//! `max`。最小集合 8 演算）の CUDA C カーネルソース（NVRTC 実行時コンパイル
-//! 用の静的文字列。イシュー #2060・親 #1650）。
+//! `TypedOps<f64>`（`gemm`／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max`。最小集合 8 演算）の
+//! CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列。#2060）。
 //!
-//! `typed_f64.rs`（呼び出し元）は本モジュールの 12 定数を `nvrtc::
-//! compile_ptx` に渡し `CudaFunction` を得る。`kernels.rs`／
-//! `kernels_elementwise.rs`／`kernels_reduce.rs` と同じ理由でソースを
-//! `nvcc` 事前コンパイルせず文字列のまま埋め込む（ビルド時に nvcc/CUDA
-//! ヘッダを一切要求しない。「CUDA toolkit 非搭載環境でも `cargo build
-//! --workspace` が成立する」契約を維持する。`.claude/rules/deps-policy.md`）。
+//! `typed_f64.rs` が本モジュールの 12 定数を `nvrtc::compile_ptx` に渡す。`nvcc` 事前コンパイルしないのは
+//! CUDA toolkit 非搭載環境でも `cargo build --workspace` を成立させるため（`.claude/rules/deps-policy.md`）。
 //!
-//! # 数値契約: bit 完全一致／REQ-2 統一複合判定の使い分け
+//! 数値契約（意味論の正は `crates/backend-cpu/src/typed_f64.rs`。検証は実機 `#[ignore]` の `tests/typed_ops_f64_parity.rs`）:
 //!
-//! `crates/backend-cpu/src/typed_f64.rs` が意味論の正である。累積順序が
-//! CPU 参照実装と構造的に一致する演算は **bit 完全一致**を目標とし、
-//! 構造的に異なる演算（GPU 側の並列縮約木と CPU 側の `CHUNK` 単位分割が
-//! 異なる順序で結合される全軸縮約）は **REQ-2 統一複合判定**（相対誤差
-//! 1e-3 未満 または 絶対誤差 1e-5 未満。`.claude/rules/coding-rust.md`）を
-//! 適用する（正しさの検証は `crates/backend-cuda/tests/
-//! typed_ops_f64_parity.rs` の実機 `#[ignore]` テストが担う。本ファイル
-//! 自体は文字列定数の定義のみ）。
-//!
-//! - **bit 完全一致を狙う**（累積順序が CPU と同一）:
-//!   - `gemm_naive_f64`: CPU `gemm_row_parallel_f64` は各出力要素
-//!     `c[i,j]` を縮約軸 `p` の昇順で `f64::mul_add` により逐次更新する
-//!     （行 `i` は rayon で並列化するが、固定 `(i,j)` に対する `p` の
-//!     累積順序自体は逐次と同一）。本カーネルは 1 スレッド = 1 出力要素で
-//!     `p` を `0..k` の昇順に走査し `fma(double,double,double)`
-//!     （IEEE 754 correctly-rounded FMA。`.claude/rules/coding-rust.md`
-//!     の FMA 契約統一節を f64 へ拡張）で累積するため、同一の逐次順序に
-//!     なる。
-//!   - `ew_add_f64`／`ew_mul_f64`／`ew_relu_f64`: 順序非依存の純粋算術
-//!     （加算・乗算・比較のみ）のため並列度に関わらず一致する。
-//!   - `reduce_sum_axis_f64`（軸指定 `sum`）: CPU `axis_reduce_f64` は
-//!     出力要素ごとに縮約軸を `0..axis_len` の昇順で `acc = acc + v`
-//!     と単純加算する（`CHUNK` 分割は全軸縮約〈`sum_slice_f64`〉限定で
-//!     軸指定には適用されない）。本カーネルは 1 スレッド = 1 出力要素で
-//!     同じ昇順の単純加算を行うため一致する。
-//!   - `reduce_max_axis_f64`（軸指定 `max`）: CPU `axis_reduce_f64` は
-//!     `acc = f64::max(acc, v)` を同じ昇順で適用する。`f64::max` と
-//!     CUDA `fmax(double,double)` はいずれも「一方が NaN ならもう一方を
-//!     返す」IEEE 754 準拠の意味論（`kernels_reduce.rs` の `fmaxf` と同型）
-//!     のため一致する。
-//! - **REQ-2 複合判定を適用する**（累積順序が構造的に異なる）:
-//!   - `ew_exp_f64`／`ew_tanh_f64`: デバイス側 libm（`exp`／`tanh` の
-//!     double 版組み込み関数）と CPU 側 libm の丸め差
-//!     （`kernels_elementwise.rs` の `expf`／`tanhf` と同型の既知事項）。
-//!   - `reduce_sum_all_partial_f64`／`_finalize_f64`（全軸縮約 `sum`）:
-//!     CPU は `CHUNK=4096` 単位のチャンク分割・チャンク間結合で結合する
-//!     一方、GPU は warp シャッフルによる 2 段木構造で結合するため、
-//!     浮動小数点加算の非結合性により累積順序が異なりうる
-//!     （`kernels_reduce.rs::REDUCE_SUM_ALL_PARTIAL_F32` と同型の判断。
-//!     ただし f64 の場合は `f32→f64` 昇格が不要なぶん CPU 側とアキュムレータ
-//!     型自体は揃う）。
-//!   - `reduce_max_all_partial_f64`／`_finalize_f64`（全軸縮約 `max`）:
-//!     同上の理由（`CHUNK` 分割 対 2 段木）。
-//!
-//! # ブロードキャスト
-//!
-//! 二項カーネル（`ew_add_f64`／`ew_mul_f64`）は同一長の 1 次元化済み
-//! バッファのみを扱う（ブロードキャスト非対応）。ブロードキャスト対応は
-//! 呼び出し元（`typed_f64.rs`）が `Tensor::broadcast_with` →
-//! `contiguous()` で同一 shape へ実体化してから本カーネルへ渡す契約
-//! （`kernels_elementwise.rs` と同じ役割分担）。
-//!
-//! # NVRTC の `INFINITY` マクロ非対応（イシュー #1893）
-//!
-//! NVRTC は `<math.h>` を暗黙に含めないため `INFINITY`／`-INFINITY`
-//! マクロは未定義識別子としてコンパイルエラーになる（DGX Spark GB10・
-//! `compute_121` で実測確認済み）。`max` 系カーネルは単位元 −inf を
-//! `#define NEG_INF_F64 (__longlong_as_double(0xfff0000000000000LL))`
-//! （各カーネル文字列に自己完結する形で埋め込む。定数は各文字列ごと
-//! 個別に NVRTC コンパイルされるため共通プレフィックスへは括り出さ
-//! ない）という bit パターン直接構成で表現する。`__longlong_as_double` は
-//! 同族の `__uint_as_float`（`kernels_reduce.rs`）・`__float_as_uint`
-//! （`kernels_cast.rs`）が GB10 上のコンパイル・実行実績を持つのと同じ
-//! 組み込み device function（include path 不要）である。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! 全カーネルで手動境界チェック（`row < m && col < n`／`idx < numel`／
-//! `idx < num_partials`／`idx < total`）を維持する
-//! （`.claude/rules/coding-rust.md`）。
+//! - bit 完全一致: `gemm_naive_f64`（1 スレッド = 1 出力要素で `p` を `0..k` 昇順に `fma` 累積。CPU と同順）・
+//!   `ew_add_f64`／`ew_mul_f64`／`ew_relu_f64`（順序非依存）・`reduce_{sum,max}_axis_f64`（縮約軸を昇順に逐次。
+//!   CPU `axis_reduce_f64` と同順で、`fmax` は `f64::max` と同じ NaN 非伝播）。
+//! - REQ-2 複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。`.claude/rules/coding-rust.md`）:
+//!   `ew_exp_f64`／`ew_tanh_f64`（libm の丸め差）・全軸縮約 `reduce_{sum,max}_all_*_f64`
+//!   （CPU は `CHUNK=4096` 分割、GPU は warp シャッフルの 2 段木で結合順が異なる）。
+//! - ブロードキャスト: 二項カーネルは同一長の 1 次元化済みバッファのみ扱う。呼び出し元が
+//!   `Tensor::broadcast_with` → `contiguous()` で実体化して渡す契約。
+//! - NVRTC は `INFINITY` マクロを解決できない（GB10・`compute_121`）。`max` 系の単位元 −inf は各カーネル文字列に
+//!   自己完結する `#define NEG_INF_F64 (__longlong_as_double(0xfff0000000000000LL))` で構成する。
+//! - REQ-8: 全カーネルで手動境界チェック（`row < m && col < n`／`idx < numel`／`idx < num_partials`／`idx < total`）を維持する。
 
 /// elementwise／reduction 系カーネルの 1 次元ブロックあたりスレッド数
 /// （`kernels_elementwise::EW_BLOCK_DIM`／`kernels_reduce::
 /// REDUCE_BLOCK_DIM` と同じ値だが、本モジュールは f32 実装から独立した
-/// 定数として保持する。理由は本モジュール冒頭コメント「意味論の正」節
-/// 参照——将来 f32 側の値だけを変更したくなった場合に f64 側が無関係に
-/// 追従してしまう結合を避ける）。
+/// 定数として保持する（将来 f32 側の値だけを変更したくなった場合に f64 側が
+/// 無関係に追従してしまう結合を避ける）。
 pub const TYPED_F64_BLOCK_DIM: u32 = 256;
 
 /// GEMM カーネル起動 1 回あたりのブロック次元（`gemm.rs::

@@ -1,82 +1,23 @@
-//! 汎用 reduction（`sum`／`max`。全軸・単一軸）の CUDA C カーネルソース
-//! （NVRTC 実行時コンパイル用の静的文字列。イシュー #1584・親イシュー
-//! #1571）。
+//! 汎用 reduction（`sum`／`max`。全軸・単一軸）の CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列。#1584）。
 //!
-//! `reduce.rs`（呼び出し元）は本モジュールの 8 定数を `nvrtc::
-//! compile_ptx` に渡し `CudaFunction` を得る。`kernels_mse.rs` と同じ
-//! 理由でソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む（ビルド
-//! 時に nvcc/CUDA ヘッダを一切要求しない。「CUDA toolkit 非搭載環境でも
-//! `cargo build --workspace` が成立する」契約を維持する。`.claude/rules/
-//! deps-policy.md`）。
+//! `reduce.rs` が本モジュールの 8 定数を `nvrtc::compile_ptx` に渡す。`nvcc` 事前コンパイルしないのは
+//! CUDA toolkit 非搭載環境でも `cargo build --workspace` を成立させるため。
 //!
-//! # 全軸縮約の 2 段構成（`kernels_mse.rs` と同型）
-//!
-//! `reduce_*_all_partial_f32` → `reduce_*_all_finalize_f32` の 2 段
-//! reduction。ブロック数・`partial` バッファ長の決定契約（呼び出し元が
-//! `min(ceil_div(numel, REDUCE_BLOCK_DIM), REDUCE_MAX_BLOCKS)` を用いる）
-//! は `kernels_mse.rs` 冒頭コメントと同一。
-//!
-//! # 単一軸縮約（`reduce_*_axis_f32`／`reduce_*_lastaxis_f32`）
-//!
-//! `reduce.rs::reduce_axis_layout` が入力 shape・縮約軸から
-//! `(outer, axis_len, inner)` を導出する（`backend-cpu::reduction::
-//! axis_reduce` と同じ分解）。出力要素数は `outer * inner`。
-//!
-//! - `reduce_*_axis_f32`（`inner != 1` の汎用版）: 1 スレッドが 1 出力
-//!   要素を担当し、縮約軸を `0..axis_len` の昇順で逐次累積する
-//!   （`backend-cpu::reduction::axis_reduce` と同じ決定的順序）。
-//! - `reduce_*_lastaxis_f32`（`inner == 1`。最終軸縮約の coalesced 版）:
-//!   1 warp（32 lane）が 1 出力行を担当し、`cols`（`axis_len`）を
-//!   stride 32 で分割して縮約したのち warp 内 butterfly で結合する
-//!   （`kernels_rmsnorm.rs` の 1 CTA = 1 warp 方針の再利用）。`rows`
-//!   （`outer`）が起動ブロック数を超える場合は persistent row loop で
-//!   ブロックを使い回す。
-//!
-//! いずれも決定的な累積順序（`blockIdx.x` 昇順・`axis` 昇順・`lane`
-//! stride 昇順）であり、bit 決定的（run-to-run で同一入力なら同一結果）。
-//! `atomicAdd`／`atomicMax` は使わない（`kernels_mse.rs` と同じ非決定性
-//! 回避の理由。`.claude/rules/coding-rust.md` の再現性要件）。
-//!
-//! # sum の `double` アキュムレータ契約（`.claude/rules/coding-rust.md`）
-//!
-//! sum 系カーネルは全て `double acc` で累積し、**最後に 1 回だけ**
-//! `(float)` へ downcast する（`reduce_sum_all_finalize_f32`／
-//! `reduce_sum_axis_f32`／`reduce_sum_lastaxis_f32` の書き出し箇所のみ）。
-//! `reduce_sum_all_partial_f32` の `partial` バッファ自体も `double`
-//! （ホスト側 `reduce.rs` が `f64` デバイスバッファとして確保し、
-//! `reduce_sum_all_finalize_f32` がデバイス側で読み切る。ホストへの D2H
-//! は最終 `f32` 出力のみ）。
-//!
-//! # max は厳密選択（丸めなし）
-//!
-//! max 系カーネルは `float acc`・`fmaxf` で累積する（丸めを伴わない
-//! 厳密な値選択のため `f64` アキュムレータ契約の対象外。`fmaxf` は
-//! `f32::max`（`backend-cpu::reduction::max_slice`）と同じ NaN 非伝播
-//! （NaN を無視して他方を返す）意味論）。`Op::Max` の VJP（`grad.rs::
-//! max_vjp`）は forward 記録値と入力の `==` 一致で argmax 位置を決める
-//! ため、丸めを伴う値を返すと勾配が誤って 0 になる。単位元は −inf
-//! （空縮約は呼び出し元がカーネル起動前に拒否する契約。`reduce.rs`
-//! 参照）。
-//!
-//! # NVRTC の `INFINITY` マクロ非対応（イシュー #1893）
-//!
-//! NVRTC は `<math.h>` を暗黙に含めないため、C 標準の `INFINITY`／
-//! `-INFINITY` マクロは未定義識別子としてコンパイルエラーになる
-//! （DGX Spark GB10・`compute_121` で実測確認済み）。max／min 系
-//! カーネルは単位元として ±inf を `#define NEG_INF_F32 (__uint_as_float
-//! (0xff800000u))`／`#define POS_INF_F32 (__uint_as_float(0x7f800000u))`
-//! （各カーネル文字列に自己完結する形で埋め込む。定数は各文字列ごと
-//! 個別に NVRTC コンパイルされるため共通プレフィックスへは括り出さ
-//! ない）という bit パターン直接構成で表現する。`__uint_as_float` は
-//! 同族の `__float_as_uint` が `kernels_cast.rs`／`kernels_sort.rs` の
-//! カーネルで GB10 上のコンパイル・実行実績があり、include path なし
-//! で解決できる組み込み device function である。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! 全カーネルで手動境界チェック（`idx < numel`／`idx < num_partials`／
-//! `idx < total`／`row < rows`）を維持する。ベクトル化ロード等の最適化は
-//! 本イシューでは適用しない（`.claude/rules/coding-rust.md`）。
+//! - 全軸: `reduce_*_all_partial_f32` → `reduce_*_all_finalize_f32` の 2 段（`kernels_mse.rs` と同型。
+//!   ブロック数は `min(ceil_div(numel, REDUCE_BLOCK_DIM), REDUCE_MAX_BLOCKS)` で `partial` 長と一致させる）。
+//! - 単一軸: `reduce.rs::reduce_axis_layout` が `(outer, axis_len, inner)` を導出する。`reduce_*_axis_f32`
+//!   （`inner != 1`）は 1 スレッドが 1 出力を担当し軸を昇順に逐次累積、`reduce_*_lastaxis_f32`（`inner == 1`）は
+//!   1 warp が 1 出力行を担当し stride 32 で縮約後に warp butterfly で結合する（`rows` が多ければ persistent row loop）。
+//! - いずれも累積順序が固定で bit 決定的。`atomicAdd`／`atomicMax` は使わない（非決定性回避。`.claude/rules/coding-rust.md`）。
+//! - sum は `double acc` で累積し、**最後に 1 回だけ** `(float)` へ downcast する。`reduce_sum_all_partial_f32` の
+//!   `partial` も `double` バッファで、D2H は最終 `f32` 出力のみ。
+//! - max は `float acc`・`fmaxf`（丸めを伴わない厳密選択。NaN を無視する `f32::max` と同じ意味論）。`Op::Max` の VJP は
+//!   forward 記録値と入力の `==` 一致で argmax を決めるため、丸めると勾配が誤って 0 になる。単位元は −inf
+//!   （空縮約は呼び出し元が起動前に拒否する。`reduce.rs`）。
+//! - NVRTC は `INFINITY` マクロを解決できない（GB10・`compute_121`）。±inf は各カーネル文字列に自己完結する
+//!   `#define NEG_INF_F32 (__uint_as_float(0xff800000u))`／`POS_INF_F32` の bit パターンで構成する
+//!   （文字列ごとに個別コンパイルされるため共通プレフィックスへ括り出さない）。
+//! - REQ-8: 全カーネルで手動境界チェック（`idx < numel`／`idx < num_partials`／`idx < total`／`row < rows`）を維持する。
 
 /// 1 スレッドブロックあたりのスレッド数（全軸縮約・汎用軸縮約カーネル
 /// 共通。`kernels_mse::MSE_BLOCK_DIM` と同じ値・同じ理由）。
@@ -92,7 +33,7 @@ pub const REDUCE_LASTAXIS_BLOCK_DIM: u32 = 32;
 
 /// sum 全軸縮約 1 段目: 各ブロックが担当区間の `Σ in[i]` を `double`
 /// アキュムレータで計算し `partial[blockIdx.x]` へ書く（本ファイル冒頭
-/// コメント「sum の `double` アキュムレータ契約」参照）。
+/// コメント参照）。
 pub const REDUCE_SUM_ALL_PARTIAL_F32: &str = r#"
 extern "C" __global__ void reduce_sum_all_partial_f32(
     const float* __restrict__ in,
@@ -180,8 +121,7 @@ extern "C" __global__ void reduce_sum_all_finalize_f32(
 /// （`outer*inner` が `i32` 範囲を超えない一方、中間の
 /// `o * axis_len * inner` は超えうるため）。**縮約ループの添字 `a` 自体
 /// も `long long`**（`axis_len == i32::MAX` のとき `int` のままだと
-/// `a += 1` が範囲上端で符号付き overflow を起こすため。イシュー #1675
-/// codex-review 指摘）。
+/// `a += 1` が範囲上端で符号付き overflow を起こすため）。
 pub const REDUCE_SUM_AXIS_F32: &str = r#"
 extern "C" __global__ void reduce_sum_axis_f32(
     const float* __restrict__ in,
@@ -212,8 +152,7 @@ extern "C" __global__ void reduce_sum_axis_f32(
 /// ブロックを使い回す（起動ブロック数は `reduce.rs` が
 /// `min(rows, REDUCE_MAX_BLOCKS)` で決定）。stride 分割ループの添字
 /// `c` は `long long`（`cols == i32::MAX` 付近で `int` のままだと
-/// `c += 32` が符号付き overflow を起こすため。イシュー #1675
-/// codex-review 指摘）。
+/// `c += 32` が符号付き overflow を起こすため）。
 pub const REDUCE_SUM_LASTAXIS_F32: &str = r#"
 extern "C" __global__ void reduce_sum_lastaxis_f32(
     const float* __restrict__ in,
@@ -241,10 +180,8 @@ extern "C" __global__ void reduce_sum_lastaxis_f32(
 "#;
 
 /// max 全軸縮約 1 段目: 各ブロックが担当区間の `max(in[i])` を `float`
-/// アキュムレータ（`fmaxf`。本ファイル冒頭コメント「max は厳密選択」
-/// 参照）で計算し `partial[blockIdx.x]` へ書く。単位元は −inf
-/// （`NEG_INF_F32`。本ファイル冒頭コメント「NVRTC の `INFINITY` マクロ
-/// 非対応」参照）。
+/// アキュムレータ（`fmaxf`）で計算し `partial[blockIdx.x]` へ書く。
+/// 単位元は −inf（`NEG_INF_F32`）。本ファイル冒頭コメント参照。
 pub const REDUCE_MAX_ALL_PARTIAL_F32: &str = r#"
 #define NEG_INF_F32 (__uint_as_float(0xff800000u))
 extern "C" __global__ void reduce_max_all_partial_f32(

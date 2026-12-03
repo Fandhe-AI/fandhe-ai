@@ -1,43 +1,18 @@
-//! `gemm.rs::CudaGemm::new`（f32 GEMM 本番経路）が
-//! `module_cache`／NVRTC ディスクキャッシュへ実際に結線されていることを
-//! 実機で検証する診断テスト（イシュー #1024）。
+//! `gemm.rs::CudaGemm::new`（f32 GEMM 本番経路）が `module_cache`／NVRTC ディスクキャッシュへ結線されていることを実機で検証する診断テスト（#1024）。
 //!
-//! # なぜ `crates/backend-cuda/tests/`（integration test）ではなく本ファイル
-//! （`lib.rs` 直下の兄弟モジュール）に置くか
+//! `context_cache`（非公開 `mod`）・`module_cache::KernelModuleCache`（`pub(crate)`）へ到達するため、integration test ではなく
+//! `lib.rs` 直下の兄弟モジュールに置く（`init_cost_diag_tests.rs` と同じ理由）。
 //!
-//! `context_cache`（非公開 `mod`）・`module_cache::KernelModuleCache`
-//! （`pub(crate)`）へアクセスするため、integration test では到達できない。
-//! `init_cost_diag_tests.rs`（イシュー #926）と同じ理由でクレートルートの
-//! 兄弟モジュールとして配置する（同ファイル冒頭ドキュメンテーション
-//! コメント参照）。
-//!
-//! # 実行方法（実機。DGX Spark GB10 セッション）
-//!
+//! 実機（DGX Spark GB10）での実行:
 //! ```text
 //! cargo test -p fandhe-ai-backend-cuda --release --all-features -- \
 //!     --ignored --nocapture --test-threads=1 module_cache_wiring
 //! ```
+//! libnvrtc 非搭載のローカルでは `CudaGemm::new` が `CudaError::NvrtcUnavailable` を返すため、`tests/gemm_naive.rs` と同じく早期 return する。
 //!
-//! ローカル（libnvrtc 非搭載）では `CudaGemm::new` が
-//! `CudaError::NvrtcUnavailable` を返すため、`tests/gemm_naive.rs` と同じ
-//! パターンで早期 return し誤って fail しない（本ファイル各テスト参照）。
-//!
-//! # 実行時は必ず `--test-threads=1`（イシュー #1107・GB10 実測 2026-09-03）
-//!
-//! 本ファイルの実機テスト（とくに
-//! [`cuda_gemm_new_second_construction_reuses_module_cache`]）は
-//! プロセスワイド `static` の共有 LRU（`module_cache::KernelModuleCache::global`。
-//! 既定容量 32）の hit/miss 増分を厳密検査する。GB10 実機実測では、
-//! `cargo test --lib -- --ignored --test-threads=1`（本ファイル単体の
-//! 直列実行）は pass する一方、`kernels_mma.rs`・`kernels_wmma_opt.rs` 等
-//! shape 特化カーネル群を含む lib 全体の `#[ignore]` テスト（`--all-features`
-//! 込みで 57 件。`--all-features` なしのローカル計測では 28 件）を
-//! 既定の並列テストハーネスで実行すると、他テストが同じ共有 LRU へ
-//! 並行 insert し容量超過で `CudaGemm::new` 1 回目が登録した一部
-//! エントリが 2 回目の構築前に evict されるため、当該テストのみ flaky に
-//! fail する（`init_cost_diag_tests.rs` 冒頭ドキュメンテーションコメント
-//! 「実行時は必ず `--test-threads=1`」節と同型の注意。実装の欠陥ではなく
-//! テストの隔離不足）。実行は必ず以下のように直列化する:
+//! `--test-threads=1` 必須: [`cuda_gemm_new_second_construction_reuses_module_cache`] などは共有 LRU
+//! （`module_cache::KernelModuleCache::global`。既定容量 32）の hit/miss 増分を厳密検査する。lib 全体の `#[ignore]` テストを
+//! 並列実行すると他テストの insert で容量超過し、1 回目の登録エントリが evict されて当該テストだけ flaky に fail する（テストの隔離不足）。
 //!
 //! ```text
 //! cargo test -p fandhe-ai-backend-cuda --release --lib -- \
@@ -76,8 +51,7 @@ const MANDATORY_KERNEL_COUNT: u64 = 5;
 /// ロードへ成功したカーネル数（[`MANDATORY_KERNEL_COUNT`] + 利用可能な
 /// WMMA(TF32) 系フォールバックカーネルの数）を返す。
 ///
-/// [`kernel_specs`] の要素数（8）を無条件の期待値として使わない理由
-/// （イシュー #1024 レビュー指摘。Cursor Bugbot Low Severity）: 末尾 3 件
+/// [`kernel_specs`] の要素数（8）を無条件の期待値として使わない理由: 末尾 3 件
 /// （wmma_tf32／wmma_tf32_opt／wmma_tf32_staged）は `compile_wmma_tf32`
 /// 等が NVRTC コンパイル失敗を `Option::None` へ fail-soft する
 /// フォールバック方式（`gemm.rs::CudaGemm::wmma_tf32` フィールド
@@ -102,9 +76,7 @@ fn compiled_kernel_count(gemm: &CudaGemm) -> u64 {
     // ロードされる（`gemm.rs::CudaGemm::new` の swizzle 分岐参照）。
     // 成功時（`wmma_tf32_staged_swizzle_group_width()` が `Some`）はキャッシュへ
     // insert 済みのため、実際にコンパイル・ロードへ成功したカーネル数へ
-    // 含めないと 1st/2nd 構築間の miss/hit 期待値がずれる
-    // （イシュー #1024 レビュー指摘。Cursor Bugbot Low Severity。
-    // PRRT_kwDOTuUCJc6da-Ta）。
+    // 含めないと 1st/2nd 構築間の miss/hit 期待値がずれる。
     let swizzle_available_count = u64::from(gemm.wmma_tf32_staged_swizzle_group_width().is_some());
     MANDATORY_KERNEL_COUNT + optional_available_count + swizzle_available_count
 }

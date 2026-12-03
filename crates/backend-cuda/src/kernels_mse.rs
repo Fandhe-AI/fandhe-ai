@@ -1,74 +1,26 @@
-//! 平均二乗誤差（MSE）融合カーネルの CUDA C カーネルソース（NVRTC 実行時
-//! コンパイル用の静的文字列。イシュー #1045・親イシュー #1043）。
+//! 平均二乗誤差（MSE）融合カーネルの CUDA C ソース（NVRTC 実行時コンパイル用の静的文字列）。
 //!
-//! `mse.rs`（呼び出し元）は本モジュールの 3 定数を `nvrtc::compile_ptx` に
-//! 渡し `CudaFunction` を得る。`kernels_elementwise.rs`／`kernels_sgd.rs`
-//! と同じ理由でソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む
-//! （ビルド時に nvcc/CUDA ヘッダを一切要求しない。「CUDA toolkit 非搭載
-//! 環境でも `cargo build --workspace` が成立する」契約を維持する。
-//! `.claude/rules/deps-policy.md`）。
+//! `mse.rs` が本モジュールの 3 定数を `nvrtc::compile_ptx` に渡す。`nvcc` 事前コンパイルしないのは CUDA toolkit
+//! 非搭載環境でも `cargo build --workspace` を成立させるため（`.claude/rules/deps-policy.md`）。
 //!
-//! # forward の 2 段構成（`mse_partial_f32` → `mse_finalize_f32`）
+//! forward は 2 段構成:
 //!
-//! `docs/kernel-fusion.md` 限界表が「reduction 融合はバックエンド実行
-//! レベルで未実装」と記録していた対象のうち、MSE の `Σ(pred−target)²`
-//! 全要素縮約を 1 ブロック 1 スレッドの単純カーネルではなく古典的な
-//! 2 段 reduction で実装する:
+//! 1. `mse_partial_f32`: grid-stride ループで各ブロックが `Σ(pred−target)²` を計算し、部分和 1 個を
+//!    `partial[blockIdx.x]` へ書く。起動ブロック数（`mse.rs` が `min(ceil_div(numel, MSE_BLOCK_DIM),
+//!    MSE_MAX_BLOCKS)` で決定）と `partial` の確保長は一致させる呼び出し元契約。ずれると
+//!    `mse_finalize_f32` が無検査で境界外を読む（カーネル内では検査できない）。
+//! 2. `mse_finalize_f32`: 1 ブロックで `partial`（高々 `MSE_MAX_BLOCKS` 要素）を同じ butterfly で総和し、
+//!    `factor`（`Mean` は `1/n`、`Sum` は `1.0`。ホスト側で決定）を乗じて `out[0]` へ書く。
 //!
-//! 1. **`mse_partial_f32`**: grid-stride ループで各ブロックが担当区間の
-//!    `Σ(pred−target)²` を計算し、ブロックごとの部分和 1 個を
-//!    `partial[blockIdx.x]` へ書く（起動ブロック数は `mse.rs` が
-//!    `min(ceil_div(numel, MSE_BLOCK_DIM), MSE_MAX_BLOCKS)` で決定し、
-//!    `partial` バッファの長さと必ず一致させる契約。ホスト側の起動
-//!    グリッド数と `partial` 確保長がずれると `mse_finalize_f32` 側で
-//!    無検査の境界外読み出しになるため、この一致はカーネル内では検査
-//!    できない呼び出し元契約とする）。
-//! 2. **`mse_finalize_f32`**: 1 ブロックのみを起動し、`partial`
-//!    （高々 `MSE_MAX_BLOCKS` 要素）を再度同じ butterfly reduction で
-//!    総和したのち `factor`（`Mean` は `1/n`、`Sum` は `1.0`。呼び出し元
-//!    がホスト側で決定）を乗じて `out[0]` へ書く。
-//!
-//! # 決定性（float atomicAdd を使わない理由）
-//!
-//! いずれの段も **`atomicAdd` を使わない**。ブロック間の結合順序は
-//! `blockIdx.x` 昇順（`partial` への書き込み添字）で固定され、ブロック内
-//! butterfly も `__shfl_xor_sync` の固定 offset 列（16→1）で決定的なため、
-//! 同一入力・同一 grid 構成であれば bit 決定的に同じ結果を返す
-//! （`backend-cpu::mse::mse_sum_sq_f32` の固定チャンク決定性契約と同種の
-//! 設計判断。`.claude/rules/coding-rust.md` の再現性要件）。`atomicAdd`
-//! はスケジューリング順に依存する非決定的な浮動小数点加算となり、
-//! バックエンド間 parity テスト（`fandhe_ai_backend_cpu::parity::
-//! assert_parity`）の再現性を損なうため採用しない。
-//!
-//! # warp 内 butterfly（32 lane 幅で `MSE_BLOCK_DIM/32` warp 分の 0 埋め）
-//!
-//! `MSE_BLOCK_DIM = 256`（8 warp）に対し、各 warp の代表値を
-//! `__shared__ float warp_sums[8]` へ格納したのち、warp 0 の 32 lane が
-//! `lane < 8 ? warp_sums[lane] : 0.0f` を初期値として **フルマスク**
-//! （`0xffffffff`）の 5 段 butterfly（offset 16→1）を行う。lane 8〜31 は
-//! 初期値 0.0 のため総和に寄与せず、実質的に 8 要素分の総和が全 32 lane
-//! に複製される（`kernels_softmax.rs`／`kernels_rmsnorm.rs` の 5 段
-//! butterfly と同じ「CUDA の線形レーンレイアウトでは 2 段シャッフルでは
-//! 全 lane を結合しきれない」という理由の再利用。冒頭コメント参照）。
-//!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! `mse_partial_f32`・`mse_backward_f32` は `if (idx < numel)`
-//! （grid-stride ループの場合は `for (...; idx < numel; ...)`）の手動
-//! 境界チェックを維持する。`mse_finalize_f32` も `idx < num_partials` を
-//! 維持する。ベクトル化ロード等の最適化は本イシューでは適用しない
-//! （必要になった場合も境界チェックは維持する契約。
-//! `.claude/rules/coding-rust.md`）。
-//!
-//! # 意味論の正
-//!
-//! `backend-cpu::mse`（`crates/backend-cpu/src/mse.rs`）が意味論の正。
-//! `diff*diff` の累積に `fmaf`（単精度 FMA）を用いる点は CPU 側
-//! `f32::mul_add` と同じ FMA 契約統一方針（`.claude/rules/coding-rust.md`）
-//! だが、累積順序（CPU: 固定チャンク逐次 → チャンク間逐次結合／CUDA:
-//! grid-stride → warp butterfly → ブロック間逐次結合）は異なるため、
-//! バックエンド間の数値突合は統一複合判定「相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満」で検証する（`.claude/rules/coding-rust.md`）。
+//! - 決定性: `atomicAdd` は使わない（実行順依存）。同一入力・同一 grid 構成なら bit 決定的で、ブロック間は `blockIdx.x` 昇順、ブロック内は `__shfl_xor_sync` の固定 offset 列（16→1）で結合する。
+//! - warp 内 butterfly: 各 warp の代表値を `__shared__ float warp_sums[8]` へ置き、warp 0 の 32 lane が
+//!   `lane < 8 ? warp_sums[lane] : 0.0f` からフルマスク（`0xffffffff`）の 5 段 butterfly を行う。
+//! - REQ-8: `mse_partial_f32`・`mse_backward_f32` は `idx < numel`、`mse_finalize_f32` は
+//!   `idx < num_partials` の手動境界チェックを維持する（`.claude/rules/coding-rust.md`）。
+//! - 意味論の正は `backend-cpu::mse`。`diff*diff` の累積に `fmaf` を用いる点は CPU の `f32::mul_add` と同じ
+//!   FMA 契約統一方針だが、累積順序（CPU: 固定チャンク逐次 → チャンク間逐次結合／CUDA: grid-stride →
+//!   warp butterfly → ブロック間逐次結合）は異なるため、数値突合は統一複合判定（相対誤差 1e-3 未満 または
+//!   絶対誤差 1e-5 未満）で検証する（`.claude/rules/coding-rust.md`）。
 
 /// 1 スレッドブロックあたりのスレッド数（1 次元、8 warp 分）。
 /// `kernels_sgd::SGD_BLOCK_DIM`・`kernels_elementwise::EW_BLOCK_DIM` と
@@ -276,7 +228,7 @@ mod tests {
     /// 理由・同じ検査パターン）。`numel` は `i32::MAX` まで許容する
     /// （`mse.rs::validate_mse_len`）ため、`int` 添字のまま `idx += stride`
     /// を続けると `numel` 近傍で signed overflow（UB）により `idx <
-    /// numel` の境界チェックを迂回しうる（Bugbot 指摘）。
+    /// numel` の境界チェックを迂回しうる。
     #[test]
     fn mse_partial_f32_grid_stride_loop_index_is_declared_long_long() {
         assert!(

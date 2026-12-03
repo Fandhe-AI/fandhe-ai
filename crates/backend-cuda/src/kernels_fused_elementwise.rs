@@ -1,54 +1,23 @@
-//! GPU `run_fused` の elementwise allowlist 融合カーネル向け CUDA C
-//! ソース生成（実行時 NVRTC コンパイル用の文字列組み立て。区分 B-1・
-//! イシュー #2085・`docs/autodiff-graph-optimization-scope-decision.md`
-//! §5）。
+//! GPU `run_fused` の elementwise allowlist 融合カーネル向け CUDA C ソース生成
+//! （実行時 NVRTC コンパイル用の文字列組み立て。区分 B-1・#2085・
+//! `docs/autodiff-graph-optimization-scope-decision.md` §5）。
 //!
-//! `kernels_elementwise.rs`（固定 5 カーネルの静的文字列）とは異なり、
-//! 本モジュールは [`fandhe_ai_tensor_core::FusedOpKind`] の列（`FusionPlan::ops()`
-//! の発生順写し）から**都度**ソースを組み立てる純関数
-//! （[`generate_source`]）を提供する。呼び出し元
-//! （`fused_elementwise.rs::match_elementwise_plan` が受理した
-//! `ElementwiseProgram`）は既に allowlist 検証済みの op 列のみを渡す
-//! 契約であり、本モジュール自体は検証を行わない（fail-closed 判定は
-//! 呼び出し元の責務。設計判断は `docs/autodiff-graph-optimization-scope-
-//! decision.md` §5 B-1 を正とする）。
+//! [`fandhe_ai_tensor_core::FusedOpKind`] の列（`FusionPlan::ops()` の発生順写し）から**都度**ソースを
+//! 組み立てる純関数 [`generate_source`] を提供する。呼び出し元（`fused_elementwise.rs::match_elementwise_plan`
+//! が受理した `ElementwiseProgram`）が allowlist 検証済みの op 列だけを渡す契約で、本モジュールは検証しない。
 //!
 //! # 数値契約（REQ-2・`.claude/rules/coding-rust.md`）
 //!
-//! `Add`／`Mul` は非縮約 intrinsic（`__fadd_rn`／`__fmul_rn`）で生成する
-//! （`kernels_adam.rs` の先例と同一方針）。融合カーネル内で `Mul → Add`
-//! が同一関数内に連続すると、NVRTC 既定の `--fmad=true`
-//! （`nvrtc.rs::compile_ptx`）により FMA へ縮約され、per-op 経路
-//! （`kernels_elementwise.rs::EW_ADD_F32`／`EW_MUL_F32`。生の `+`／`*`）・
-//! CPU `backend-cpu::fused_elementwise::eval_one` と bit 不一致になる
-//! （PR #2085 実装計画 §2.4「FMA 縮約の遮断」）。`Relu` は
-//! `kernels_elementwise.rs::EW_RELU_F32` と同一の三項式
-//! （`x > 0.0f ? x : 0.0f`）、`Exp`／`Tanh` は同一の単精度組み込み
-//! （`expf`／`tanhf`）を用いる。
+//! `Add`／`Mul` は非縮約 intrinsic（`__fadd_rn`／`__fmul_rn`）で生成する（`kernels_adam.rs` と同一方針）。
+//! 連続する `Mul → Add` は NVRTC 既定の `--fmad=true` で FMA へ縮約され、per-op 経路
+//! （`kernels_elementwise.rs`）・CPU `backend-cpu::fused_elementwise::eval_one` と bit 不一致になるため。
+//! `Relu` は `EW_RELU_F32` と同一の三項式、`Exp`／`Tanh` は同一の単精度組み込み（`expf`／`tanhf`）を用いる。
 //!
-//! # REQ-8（カーネル境界検査規約）
-//!
-//! `kernels_elementwise.rs` と同じ `if (idx < numel)` 手動境界チェックを
-//! 維持する（性能下限達成を理由に省略しない）。
-//!
-//! `idx`／`numel` はいずれも `unsigned int` で計算する
-//! （`kernels_elementwise.rs` の `int` 版とは異なる）。1 スレッド = 1
-//! 要素のグリッドは `div_ceil` で切り上げるため、末尾ブロックの `idx`
-//! 最大値は `numel` そのものではなく、ブロック境界での切り上げ分を
-//! 加えた値（最大で `numel + EW_BLOCK_DIM` 弱）まで達しうる。`numel`
-//! はホスト側 `validate_elementwise_len` で `i32::MAX` に収まることの
-//! みを検証しており、この切り上げ分は考慮しない。したがって `numel`
-//! が `i32::MAX` 近傍のとき `idx` を `int` で計算すると `i32::MAX` を
-//! 超えて符号付きオーバーフロー（2 の補数表現での負値化）し、`idx <
-//! numel` の境界チェックを負の `idx` が誤って通過して `l{i}[idx]`／
-//! `out[idx]` が範囲外アクセスになる（codex-review P0 指摘・PR
-//! #2232）。`blockIdx.x`／`blockDim.x`／`threadIdx.x` はいずれも CUDA
-//! 組み込みの `unsigned int` であり、`idx` を `unsigned int` で受ける
-//! ことで実際に生成されうる最大値（`UINT_MAX` を大きく下回る）まで
-//! 正しい非負値のまま扱える。`numel` 側も `unsigned int` 宣言に揃え、
-//! 符号付き／符号無し比較の警告混入を避ける（ホスト側は `numel <=
-//! i32::MAX` の非負値を渡すため、`i32` のビットパターンをそのまま
-//! `unsigned int` として読んでも値は変わらず引数 ABI に影響しない）。
+//! REQ-8（カーネル境界検査）: `kernels_elementwise.rs` と同じ `if (idx < numel)` 手動境界チェックを維持する。`idx`／`numel` は
+//! `unsigned int` で計算する。グリッドは `div_ceil` で切り上げるため `idx` は `numel` を超えうるが、
+//! ホスト側 `validate_elementwise_len` は `numel <= i32::MAX` しか見ない。`numel` が `i32::MAX` 近傍で
+//! `idx` を `int` にすると符号付きオーバーフローで負値化し、境界チェックを通過して `l{i}[idx]`／`out[idx]`
+//! が範囲外アクセスになる。`numel` も `unsigned int` に揃える（`i32` のビットパターンは非負値なので ABI 不変）。
 
 use fandhe_ai_tensor_core::FusedOpKind;
 
@@ -250,7 +219,7 @@ mod tests {
         assert_eq!(generate_source(&[], 0), "");
     }
 
-    /// REQ-8・codex-review P0 是正（PR #2232）の回帰テスト: `idx`／
+    /// REQ-8 の回帰テスト: `idx`／
     /// `numel` はいずれも `unsigned int` で宣言し、`numel` が
     /// `i32::MAX` 近傍でブロック切り上げ分の `idx` が符号付き
     /// オーバーフローして境界チェックを迂回しないことをソース証跡で
