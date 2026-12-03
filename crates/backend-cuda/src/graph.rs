@@ -6,22 +6,30 @@
 //! - **update 区間のみ**（`BackendOps::sgd_step_device_tracked`）: forward／backward は対象外
 //!   （ホスト境界・pageable H2D を含み capture の前提を満たさない）。`cuGraphExecUpdate_v2` は
 //!   `unsafe` 導入が承認事項のため使わず、構造変化時は再 capture + 再 instantiate する。
+//!   効果が中立と判定され既定 OFF のまま（design doc §6）。
 //! - **推論 forward チェーン**（別機構・既定 ON）: `DeviceParamStore::predict_device_chain` を
 //!   1 本の graph へ capture し、2 回目以降は launch 1 回で再生する（`run_captured_linear_chain`・
 //!   [`infer_graph_enabled`]・`FANDHE_AI_CUDA_GRAPH_INFER`。`1`／`true` 以外か API の明示 false で
-//!   OFF）。設計は `docs/perf/infer-chain-graphcapture-cuda-ab.md`。
+//!   OFF）。層ごとの kernel launch と出力バッファの `alloc_zeroed`・入力の `upload` 新規確保を除去する
+//!   ことが目的で、graph・staging・中間バッファは thread-local の `INFER_GRAPHS` が所有する。
+//!   設計は `docs/perf/infer-chain-graphcapture-cuda-ab.md`。
 //! - **学習 step 全体**（別機構・既定 OFF）: forward・MSE・backward・SGD の同期なし区間を
 //!   capture・再生する（`run_captured_train_chain`・[`train_graph_enabled`]・
-//!   `FANDHE_AI_CUDA_GRAPH_TRAIN`。再 capture のみで新規 `unsafe` なし。design doc §8）。
+//!   `FANDHE_AI_CUDA_GRAPH_TRAIN`。再 capture のみで新規 `unsafe` なし。design doc §8）。キャッシュ
+//!   （`TRAIN_GRAPHS`）・診断カウンタ（[`TrainGraphStats`]）・抑止（`TrainCaptureThrottle`）は他の
+//!   2 機構と独立。
 //!
 //! # opt-in フラグと共有ストリーム（`device.rs` との契約）
 //!
 //! 3 機構の opt-in の OR で stream 種別を決める（ordinal ごとに sticky）。`STEP_GRAPH_MODE` は
 //! `GraphMode::Off`／`StreamOnly`／`On` で、`CudaDevice::new` は `StreamOnly` 以上のときだけ
 //! capture 可能な `ctx.new_stream()` を保持する（`Off` は legacy NULL stream で capture 不可）。
+//! `StreamOnly` は created stream の event 管理コストだけを計測する診断用の中間状態で、capture 自体は
+//! 行わない（`captured_segment_key` 相当の判定は `On` のみ `Some`）。
 //! **フラグは最初の CUDA デバイス初期化より前に設定する**（`CudaDevice` は ordinal ごとに 1 回だけ
 //! 構築されるため）。キャッシュ `STEP_GRAPHS` は `thread_local!`（`CudaGraph` が `Send`/`Sync` で
-//! ないため）で、[`SegmentKey`] をキーに最大 `MAX_CACHED_GRAPHS_PER_THREAD` 件を保持する。
+//! ないため）で、[`SegmentKey`] をキーに最大 `MAX_CACHED_GRAPHS_PER_THREAD` 件を保持する
+//! （超過時は挿入順最古を evict）。
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -348,7 +356,7 @@ fn put_cached_graph(ordinal: usize, key: SegmentKey, graph: CudaGraph) {
 ///
 /// 手順（design doc §4.3）: (1) キャッシュに `key` があれば `begin_driver_call` で poison／世代検査して
 /// から `graph.launch()` し [`SegmentRun::Replayed`] を返す。(2) なければ、独立した `begin_driver_call`
-/// 境界で SGD カーネルをウォームアップ（NVRTC コンパイルを capture の排他区間の外で済ませる）→
+/// 境界で SGD カーネルをウォームアップ（NVRTC コンパイル・モジュールロードを capture の排他区間の外で済ませる）→
 /// `begin_capture_session` → `begin_driver_call` → `stream.begin_capture` → SGD 更新 1 回 →
 /// `stream.end_capture`（成功時は `graph.upload()`）→ 初回 `graph.launch()` → キャッシュへ格納して
 /// [`SegmentRun::Captured`] を返す。SGD 更新や `end_capture` が失敗した場合は capture を安全に終了
@@ -440,8 +448,8 @@ pub(crate) fn run_captured_sgd_step_segment(
     // 以後その stream への通常呼び出しが `CUDA_ERROR_STREAM_CAPTURE_*` で恒久的に
     // 失敗しうる。design doc §4.3 手順 3）。panic は再送出せず `body_result` を
     // `Err(BackendError::KernelLaunchFailed(..))` にして下の `body_err` 判定へ
-    // 合流させ、`Result` として返す（`.claude/rules/coding-rust.md`
-    // 「本番経路で panic しない」）。
+    // 合流させ、`Result` として返す（`.claude/rules/coding-rust.md`「本番経路で panic しない」。
+    // 再送出すると呼び出し元の `Result` ベースの poison・pending 復元処理を迂回する）。
     let body_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         ops.sgd_step_device_tracked(param, grad, velocity.as_deref_mut(), config, token)
     }));

@@ -1,10 +1,13 @@
 //! 融合 RMSNorm 順伝播カーネル（NVRTC 実行時コンパイル用の静的文字列）。
 //!
-//! `rmsnorm.rs` が 2 定数を `nvrtc::compile_ptx` に渡す（`nvcc` 事前コンパイルはしない）。
+//! `rmsnorm.rs` が 2 定数を `nvrtc::compile_ptx` に渡す。`kernels_elementwise.rs` と同じ理由で
+//! `nvcc` 事前コンパイルはせず文字列のまま埋め込み、CUDA toolkit 非搭載環境でも
+//! `cargo build --workspace` が成立する契約を保つ（`.claude/rules/deps-policy.md`）。
 //!
 //! - **設計**: 1 CTA = 1 warp（`blockDim.x == 32`）。`__syncthreads()` は使わず
 //!   `__syncwarp()` だけを使う。各 CTA は `row += gridDim.x` で複数行を serial 処理し、
-//!   grid 次元は `rmsnorm.rs::derive_persistent_grid_*` が導出する。
+//!   grid 次元（persistent block 数）は `rmsnorm.rs::derive_persistent_grid_*` がデバイスの
+//!   SMEM/SM 予算から実行時に導出する（Hopper 固定値を流用しない）。
 //! - **意味論**: `out = x * rsqrt(sum(x^2) * inv_n + eps) * w`（`has_weight == 0` なら
 //!   `w` を掛けない）。正は `tests/rmsnorm_parity.rs` の CPU 参照実装（`f32::mul_add`）で、
 //!   `backend-cpu` 側 RMSNorm は別スコープ（#607）のため依存しない。`run_fused`
@@ -12,15 +15,17 @@
 //! - **ベクトル化と REQ-8**: `float4` は `hidden % 4 == 0` のときだけ（`vec_hidden = hidden`）。
 //!   それ以外は全要素スカラー（`vec_hidden = 0`）。`hidden % 4 != 0` だと行ごとに
 //!   アライメント位相が変わり `float4*` が非整列を指しうるため。手動境界チェック
-//!   `if (base + 3 < hidden)` は常に維持する。
+//!   `if (base + 3 < hidden)` はベクトル化適用時も維持する。
 //! - **ループ添字のオーバーフロー安全性**: `hidden`／`rows` は `i32::MAX` まで受理される
 //!   ため、`base`／`i`／`row` は `long long`（`int` では signed overflow で負値化し、境界
-//!   チェックを迂回した範囲外アクセスになる）。引数型は kernel ABI 契約で `int`。
+//!   チェックを迂回した範囲外アクセスになる）。引数型は kernel ABI 契約で `int` のまま
+//!   （行頭オフセット計算のみ `long long` へ昇格済み）。
 //! - **丸め**: 積和は `fmaf` で CPU 参照と揃える。二乗和・縮約・`rstd` の除算＋平方根は
 //!   `double` で行い、`rstd` へ代入する 1 回だけ `float` へ downcast する（warp 内 butterfly
 //!   と CPU 逐次和の加算順序差を tolerance に収めるため。tolerance の変更はユーザー承認必須。
 //!   `.claude/rules/security.md`。実測は `docs/perf/cuda-parity-baseline.md` §9）。近似 `rsqrtf`
-//!   は使わず IEEE 丸めの `1.0f / sqrt(...)` を使う。forward の二乗和は要素を先に `double`
+//!   は使わず、CPU 参照・`backend-cpu` と同じ IEEE 丸め（NVRTC 既定で `prec-div`／`prec-sqrt` が true）の
+//!   `double` の `1.0 / sqrt(...)` を使う。forward の二乗和は要素を先に `double`
 //!   へ昇格してから二乗する（`float` の `v*v` は有限入力でも `inf` になりうる）。dw の縮約は
 //!   `float` の要素積を確定してから `double` へ昇格する。
 

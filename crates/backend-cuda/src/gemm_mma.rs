@@ -217,8 +217,10 @@ impl CudaMmaGemm {
     /// [`swizzle_unavailable_reason`](Self::swizzle_unavailable_reason) から読める。
     ///
     /// `launch_f16` は形状ごとに `crate::swizzle::should_apply_swizzle` で base／変種を選ぶ。適用条件は
-    /// 総ブロックタイル数 `>= 2048` かつ M/N 各軸のブロック数・K が実測承認点 M=N=K=4096 級以上で、
-    /// 未検証形状への外挿を防ぐ（`docs/perf/cuda-gemm-swizzle-ab.md` §4・§6.3）。適用有無は
+    /// 総ブロックタイル数 `>= 2048` **かつ** M/N 各軸のブロック数が実測点 M=N=K=4096 級以上
+    /// （`swizzle::SWIZZLE_APPLY_MIN_M_BLOCKS`/`SWIZZLE_APPLY_MIN_N_BLOCKS`）**かつ** K も同級以上
+    /// （`swizzle::SWIZZLE_APPLY_MIN_K`）で、未検証の非正方形形状（例: M=32768, N=512）・極端な K 形状
+    /// （例: M=N=4096, K=8）への外挿を防ぐ（`docs/perf/cuda-gemm-swizzle-ab.md` §4・§6.3）。適用有無は
     /// [`swizzle_applies`](Self::swizzle_applies)、明示幅指定・強制適用は `new_with_swizzle`。
     pub fn new(device: &CudaDevice) -> Result<Self, CudaError> {
         // カーネル定数の内部整合性（静的共有メモリの 48KiB 上限・`MMA_BK` の `MMA_K` 整除性・
@@ -1365,7 +1367,8 @@ mod tests {
             // `should_apply_swizzle` の全ガード（タイル数閾値・K 閾値・M=N 正方形制約）を満たす
             // m=n=k=4096 で `production.run_f16` を実行し、swizzle へ分岐した結果が base と bit 一致する
             // ことを検証する。`swizzle_applies` の assert が実ディスパッチの根拠になるのは、
-            // `launch_f16` が `should_launch_swizzle_kernel(m, n, k)` を条件式に直接使い、
+            // `run_f16` が `k` をそのまま `launch_f16` へ渡し、`launch_f16` が
+            // `should_launch_swizzle_kernel(m, n, k)` を条件式に直接使い、
             // `swizzle_applies` がそれを呼ぶだけの薄いラッパーで単一の真実源を共有するため。
             // 4096^3 は計算量が大きいので反復は 1 回、入力は決定的シードで生成する（f16 32MiB x3）。
             let (m, n, k) = (4096u32, 4096u32, 4096u32);
