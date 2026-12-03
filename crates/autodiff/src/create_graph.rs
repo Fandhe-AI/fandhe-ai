@@ -1,140 +1,52 @@
-//! 子テープ方式の高階微分（`create_graph`。イシュー #1942・親 #1940・
-//! 設計 `docs/autodiff-higher-order-grad-decision.md` §7〜§9）。
+//! 子テープ方式の高階微分（`create_graph`。設計
+//! `docs/autodiff-higher-order-grad-decision.md` §7〜§9）。
 //!
-//! [`Tape::backward_create_graph`] は既存の 1 階 [`Tape::backward`]
-//! （`backward.rs::backward_impl`。無変更）を呼んで 1 階勾配
-//! （[`CreateGraphResult::first_order`]）を得たうえで、**呼び出し側が
-//! あらかじめ構築した別インスタンスの空 `Tape`**（`child`）へ、
-//! `loss` から到達する祖先ノードの forward 値を「写し」（mirror。
-//! [`build_mirror`]）として登録し、その写しを使って VJP の各ステップを
-//! `Var` 演算として記録する（[`build_cgrads`]）。子テープ上に記録された
-//! 1 階勾配（[`CreateGraphResult::grad`] が返す `Var<'c>`）は通常の
-//! `Var` と同じくさらに `child.backward(..)` で微分できるため、これが
-//! 二階微分（grad of grad）の実体となる。
+//! [`Tape::backward_create_graph`] は 1 階 [`Tape::backward`] で 1 階勾配
+//! （[`CreateGraphResult::first_order`]）を得たうえで、呼び出し側が構築した
+//! 空の `Tape`（`child`）へ祖先ノードの forward 値を写し（[`build_mirror`]）
+//! として登録し、VJP の各ステップを `Var` 演算として記録する
+//! （[`build_cgrads`]）。[`CreateGraphResult::grad`] の `Var<'c>` は
+//! `child.backward(..)` でさらに微分でき、これが二階微分の実体。
 //!
-//! **既存契約への影響（設計 doc §3「契約整理」）**: 1 階
-//! `backward_impl`・`grad.rs`・REQ-2 統一複合判定・tolerance／baseline
-//! は一切変更しない——本モジュールは `Tape::backward`（公開 API）を
-//! 素のまま呼ぶのみで、`backward.rs` へのコード変更を伴わない（`grad.rs` は #3077 の
-//! V3 用にホスト関数を `pub(crate)` 化し LogSoftmax の dispatch を共有
-//! ヘルパーへ移しただけで 1 階の挙動は不変）。二階側の数値方式（本モジュールが子テープへ記録する `Var`
-//! 演算列）は既存 VJP ヘルパー（`grad.rs`）とは独立の実装であり、
-//! 一般には bit 同一を主張しない——正しさは有限差分突合
-//! （`tests/create_graph.rs`）で検証する。ただし broadcast 縮約
-//! （`reduce_to`）は例外で、`grad.rs::reduce_to_shape` の f32 逐次和
-//! アルゴリズムを `Var::narrow`／`Var::add` の連鎖として逐語再現して
-//! おり、1 階 VJP と数値方式（縮約順序・アキュムレータ精度）が一致
-//! する（`reduce_to` のドキュメント参照。codex-review 指摘・PR
-//! #1998 で是正——当初 `Var::sum_dims`〈CPU `sum` の `f64` アキュム
-//! レータ縮約〉を使っていたため、桁落ちを伴う broadcast 入力で 1 階
-//! 勾配と乖離し REQ-2 統一複合判定を満たさない具体例があった）。
-//! `Op::Add` の bias パターン（`upstream: [m, n]` → `[n]`／`[1, n]`
-//! の行方向縮約）に限っては [`reduce_bias_grad_var`] が
-//! `grad.rs::reduce_bias_grad`（f64 相当のアキュムレータ。2026-09-12
-//! ユーザー承認・`.claude/rules/coding-rust.md` の勾配長軸縮約契約）
-//! と数値方式を揃える別経路を使う——`eval::reduce_bias_grad_rows`
-//! （1 階 VJP と同一のホスト関数）でホスト側の値を直接計算し
-//! `Tape::push_eager` で子テープへ登録する（`Var::sum` は
-//! `child.ops()` の実装〈テスト用 `naive_ops()` は f32 逐次和〉に
-//! 依存するため使わない。codex-review 指摘・PR #1998 是正）。
+//! - 1 階 `backward_impl`・`grad.rs` は変更しない。二階側の数値方式は 1 階 VJP と
+//!   独立で bit 同一を主張せず、有限差分突合（`tests/create_graph.rs`）で検証する。
+//! - 例外: broadcast 縮約 `reduce_to` は `grad.rs::reduce_to_shape` の `f32`
+//!   逐次和を再現し、`Op::Add` の bias パターンは [`reduce_bias_grad_var`] が
+//!   `grad.rs::reduce_bias_grad` の `f64` 相当アキュムレータと揃える。
 //!
-//! REQ-12「利用者向け融合制御 API を提供しない」は、`create_graph` が
-//! 二階の勾配グラフを構築するかどうかの選択であり `docs/
-//! fusion-graph-design.md` §3.3 の融合境界制御（forward の elementwise
-//! 遅延グラフ）とは別軸のため抵触しない（設計 doc §9「REQ-12 整理」。
-//! 子テープに記録された `Var` 演算自体は通常どおり融合対象になりうる）。
+//! 対象は `Op::supports_create_graph` が判定する追跡対象のほぼ全 Op（設計 doc §8・
+//! 決定記録 §23〜§76。方式は各サブモジュールの doc を参照）。次は
+//! `Err(AutodiffError::Backward)` で拒否し、`child` は無変更に保つ
+//! （[`validate_ancestors`]）。
+//! - 常に拒否: `CtcLoss`（所有者承認により恒久的に対象外・#3767）、rank≥3 の
+//!   `MatMul`、`F32` 以外の `compute_dtype` を持つ `Conv2d`、低精度 forward の
+//!   ノード、`resident`／`fused` 経路（`ResidentLeaf`／`LinearResident`／
+//!   `LinearAct`）、`Custom`・`OneHot`（`Op::supports_create_graph` が恒久的に
+//!   `false`）、checkpoint 済み親テープ。
+//! - 入力条件つき（満たさなければ拒否）: `Det`（決定記録 §46・§70 の範囲）、
+//!   `Qr*`（`m ≥ n` かつフルランク）、`Svd*`・`Eigh*`・`MatrixNorm` の
+//!   `Nuc`／`Spectral`（縮退・σ == 0・空行列は拒否）、`Pinv`・`Lstsq`
+//!   （`rank == min(m,n)`）。ほかにも `Inv`・`Solve`・`SlogdetLogAbsDet` の
+//!   overflow、正規化の非有限要素、±inf 入力、空テンソルの `BatchNorm` など、
+//!   入口検査が入力の範囲で拒否するものがある（網羅は `Op::supports_create_graph`
+//!   の doc と `validate_ancestors` を参照）。
 //!
-//! **facade 公開済み**（イシュー #2545・決定記録 §17）: facade は
-//! `CreateGraphResult` を crate ルートで再エクスポートし、facade `Tape` に
-//! 本メソッドへの薄い委譲 `Tape::backward_create_graph` を 1 件だけ持つ
-//! （利用者は `fandhe_ai::tape()`／`tape_for(..)` で作った空の `Tape` を
-//! 子テープとして渡す）。`TapeRef` 版・子テープ構築ヘルパー・HVP 専用 API
-//! は公開していない（§17.3。`crates/facade/tests/api_surface.rs` の正ガード
-//! が固定）。
+//! `create_graph` が二階の勾配グラフを構築するかどうかの選択は、
+//! `docs/fusion-graph-design.md` §3.3 の融合境界制御（forward の elementwise
+//! 遅延グラフ）とは別軸であり、REQ-12「利用者向け融合制御 API を提供しない」に
+//! 抵触しない（設計 doc §9「REQ-12 整理」。子テープの `Var` 演算自体は通常どおり
+//! 融合対象になりうる）。
 //!
-//! **対象スコープ（設計 doc §8。`Op::supports_create_graph` が判定する
-//! 対象）**: `Leaf`・`Add`・`Mul`・`Relu`・`Exp`・`Tanh`・`Sigmoid`・
-//! `Sum`・`Mean`・`Reshape`・`BroadcastTo`・`MatMul`（rank 2 × rank 2
-//! 限定。#1943）の 12 variant に加え、イシュー #2062 で
-//! `ScalarUnary`（#3081 で `Gelu`・`GeluTanh`・`Erf` も対象）・`ScalarBinary`（既知 13
-//! variant すべて）・`Transpose`・`Permute`・`Narrow`・`Concat`・
-//! `Contiguous`・`Where`・`RmsNorm`・`LayerNorm`（#3078。`create_graph_norm`
-//! モジュール doc 参照）を拡張済み（[`scalar_unary_replayable`]／
-//! [`scalar_binary_replayable`] 参照）。さらにイシュー #3080 で 2D 畳み込み族
-//! （`Conv2d`・`ConvTranspose2d`・`Unfold`・`Fold`。実装は `conv` サブモジュール、
-//! 決定記録 §23）を拡張済み。`F32` 以外の `compute_dtype` を持つ `Conv2d`
-//! （低精度 forward）は [`validate_ancestors`] が明示拒否する。イシュー #3797 で 3D 畳み込み族
-//! （`Conv3d`・`ConvTranspose3d` と内部 Op `Unfold3d`・`Fold3d`・`ConvWeightGradHost3d`。実装は
-//! `conv3d` サブモジュール、決定記録 §38・§59）も拡張済み。イシュー #3083 で索引・累積族
-//! （`Gather`・`Scatter`・`Embedding`・`Sort`・`Topk`・`Cummax`・`Cummin`・`Cumsum`。実装は
-//! `index_cum` サブモジュール、決定記録 §25）を拡張済み。イシュー #3802 で `IndexedScatterReduce`
-//! （Sum・Mean・Amax・Amin。実装は `scatter_reduce` サブモジュール、決定記録 §41・§62）も拡張済み。
-//! `Cumprod`・`Logcumsumexp` はイシュー #3803（決定記録 §41・§64。実装は `cumulative_b`／`scan`）で
-//! 対象にした。`IndexedScatterReduce` の `Prod` はイシュー #3977（決定記録 §74。実装は `scatter_reduce_prod`）で対象にした。イシュー #3790 で選択縮約の
-//! `OrderSelect`・`MedianAll`・`Quantile`（実装は `stat_select` サブモジュール、決定記録 §34）も拡張済み。イシュー #3791 で統計縮約の
-//! `Var`・`Std`・`VectorNorm`（L1・L2）・`PNorm`（実装は `stat_varnorm` サブモジュール、決定記録 §33・§52）も拡張済み。イシュー #3084 で `Pad`・`PadMode`・`MaskedFill`
-//! （実装は `pad_mask` サブモジュール、決定記録 §29）を拡張済み。
-//! イシュー #3086（決定記録 §30）で FFT 4 件（`Rfft`・`Irfft`・`Fft`・`Ifft`）と線形代数 4 件
-//! （`Inv`・`Solve`・`Det`・`SlogdetLogAbsDet`。実装は `linalg_fft` サブモジュール）を拡張済み。イシュー #3810（決定記録 §46・§70）で `Det` の拒否範囲を行別スケール＋2 のべき乗チャンク（値は V3）で受理へ広げた（`Inv`・`Solve`・`SlogdetLogAbsDet` は対象外として恒久化）。
-//! `MatrixNorm` の `Nuc`・`Spectral` は当初 fail-closed に固定したが、イシュー #3991（決定記録 §75・§76。実装は `linalg_norm_rank`
-//! サブモジュール。縮退・σ == 0・空行列は拒否）で対象にした（`Qr*` はイシュー #3807〈決定記録 §44・§67。実装は
-//! `decomp` サブモジュール。`m ≥ n` かつフルランクの入力だけ〉、`Svd*`・`Eigh*` はイシュー #3808〈決定記録 §44・§68。
-//! 同サブモジュール。縮退・σ == 0・空行列は拒否〉で対象にした）。
-//! `Stft`・`Istft` はイシュー #3804
-//! （決定記録 §42・§63。実装は `stft` サブモジュール。随伴 Op の対 `StftAdjoint`・`IstftAdjoint`）で
-//! 対象にした。`Cholesky`・`Pinv`・`Lstsq` はイシュー #3805（決定記録 §43・§65。実装は
-//! `linalg_cholesky_pinv` サブモジュール。`Pinv`・`Lstsq` は打ち切りなし `rank == min(m,n)` の入力だけ）で
-//! 対象にした。`MatrixNorm`（`Fro`・`One`・`Inf`）・`SlogdetSign`・`MatrixRank` はイシュー #3806（決定記録 §43・§66。
-//! 実装は `linalg_norm_rank` サブモジュールと `stat_varnorm` の `MatrixFro`）で対象にした。
-//! 損失の回帰系 `KlDivLoss`・`PoissonNllLoss`・`GaussianNllLoss` はイシュー #3798
-//! （決定記録 §39/§53・実装は `loss_regression`）で対象にした。
-//! 損失 Op は `MseLoss`・`L1Loss`・`HuberLoss`・`CrossEntropyLoss`・`NllLoss` の 5 variant を
-//! イシュー #3082（決定記録 §26。V1／V2 方式）で対象にした。損失の二値・マージン系
-//! `BceLoss`・`BceWithLogitsPosWeightLoss`・`SoftMarginLoss`・`HingeEmbeddingLoss`・
-//! `MarginRankingLoss`・`SigmoidFocalLoss` の 6 variant はイシュー #3799
-//! （決定記録 §39/§54・実装は `loss_binary_margin`）で対象にした。損失のクラス軸系
-//! `CrossEntropyLossWithOptions`・`MultiMarginLoss`・`MultiLabelMarginLoss`・
-//! `MultiLabelSoftMarginLoss`・`CosineEmbeddingLoss`・`TripletMarginLoss` の 6 variant は
-//! イシュー #3800（決定記録 §40/§55・実装は `loss_class`）で対象にした。残る損失は
-//! `CtcLoss`（イシュー #2168。所有者承認により恒久的に対象外・fail-closed のまま。§40・#3767）
-//! のみである。`BatchNorm`（train／eval。
-//! イシュー #3079）は対象——方式は `create_graph_norm.rs` と決定記録 §28。プーリング族
-//! （`MaxPool2d`・`MaxPool3d`・`AvgPool2d`・`AvgPool3d`・`AdaptiveAvgPool2d`・`AdaptiveAvgPool3d`。イシュー #3085・#3823）、
-//! 選択縮約（`Max`・`Min`・`Amax`・`Amin`。イシュー #3789・決定記録 §34・実装は `select_reduce`）・
-//! 統計縮約（`LogSumExp`・`Nansum`・`Nanmean`。イシュー #3792・決定記録 §33/§51・実装は `stat_reduce_lse_nan`）も対象——
-//! 方式は `pool` サブモジュール doc と決定記録 §30。構造変換の `Dropout`・`Interpolate`・`MaxUnpool` は
-//! イシュー #3793（決定記録 §35/§56・実装は `structural`）で対象にした。RNN セルの
-//! `RnnCell`・`GruCell` はイシュー #3795（決定記録 §37/§58・実装は `rnn_gru_cell`）で、
-//! `LstmCell`・`LstmHidden` はイシュー #3796（決定記録 §37/§61・実装は `lstm_cell`）で対象にした
-//! （C 区分 24 Op の実装はこれで揃う）。それ以外の追跡対象 Op・rank≥3 の
-//! `MatMul` へ到達した場合は `Err(AutodiffError::Backward)`
-//! （fail-closed。後続イシューへ引き継ぐ）。`resident`／`fused` 経路
-//! （`ResidentLeaf`／`LinearResident`／`LinearAct`）・checkpoint 済み
-//! 親テープも同様に fail-closed で拒否する（[`validate_ancestors`]。
-//! `child` へ一切書き込む前の入口で判定するため、途中失敗時も
-//! `child` は無変更のまま保たれる）。
+//! facade は `CreateGraphResult` を crate ルートで再エクスポートし、facade `Tape` に
+//! 本メソッドへの薄い委譲 `Tape::backward_create_graph` を 1 件だけ持つ。`TapeRef` 版・
+//! 子テープ構築ヘルパー・HVP 専用 API は公開しない（決定記録 §17.3。
+//! `crates/facade/tests/api_surface.rs` の正ガードが固定）。
 //!
-//! **`MatMul` の数値契約（イシュー #1943・PR #2003 codex-review 指摘
-//! で是正）**: 子テープの matmul VJP（[`build_cgrads`] の
-//! `Op::MatMul` 腕）は [`Var::matmul_fp32_strict`]（`ops().
-//! gemm_fp32_strict` 経由。`crate::var` 限定公開）を使い、1 階
-//! `matmul_vjp`（`grad.rs`。同じく `ops.gemm_fp32_strict` 経由）と
-//! 入口を揃えている——当初案の `Var::matmul`（`ops().gemm`）は CUDA
-//! TF32 opt-in（`docs/cuda-tf32-optin-api-decision.md`）が有効な間、
-//! 1 階 `matmul_vjp` が守る「バックプロパゲーションは常に FP32 厳密」
-//! という契約を二階微分の記録経路でだけ破ってしまうため、`Var::
-//! matmul_fp32_strict` へ切り替えた。CPU バックエンドは両者が同一
-//! カーネルへ帰着するため bit 同一のまま不変。さらに、
-//! `matmul_fp32_strict` が記録する `Op::MatMul` ノードは
-//! `TapeNode::fp32_strict` フラグにより activation checkpointing
-//! （`Tape::checkpoint`／`Var::checkpoint_from`）の解放対象からも
-//! 除外される（`release_checkpoint_region` doc 参照）——`Op::MatMul`
-//! variant 自体は forward 精度の情報を持たないため、解放後の再計算
-//! （`recompute_value`）が非厳密な `matmul_forward`（`ops.gemm`）を
-//! 使ってしまう事故を防ぐ。本モジュールは元々「子テープの数値方式は
-//! 一般に bit 同一を主張せず、正しさは有限差分突合で検証する」立場
-//! （本ファイル冒頭の既存契約節）を取っており、この整理はその範囲内
-//! に収まる（tolerance／baseline は無変更）。
+//! `MatMul` の VJP は [`Var::matmul_fp32_strict`] を使い、CUDA TF32 opt-in 時も
+//! 1 階と同じく FP32 厳密にする。その `Op::MatMul` は `TapeNode::fp32_strict` に
+//! より checkpoint の解放対象から外れる（`release_checkpoint_region` 参照）。
+//! `Op::MatMul` は forward 精度の情報を持たず、解放後の再計算が非厳密な
+//! `matmul_forward` を使う事故を防ぐため。CPU バックエンドは両者が同一カーネルで bit 同一。
 
 use fandhe_ai_tensor_core::{ScalarBinaryOp, ScalarUnaryOp, Tensor, batch_norm_layout};
 
@@ -323,40 +235,28 @@ impl<'c> CreateGraphResult<'c> {
 
 impl Tape {
     /// 子テープ方式の `create_graph`（PyTorch
-    /// `torch.autograd.grad(..., create_graph=True)` 相当。イシュー
-    /// #1942）。`loss` を起点に逆伝播しつつ、
-    /// `Op::supports_create_graph` を満たす祖先ノードの VJP を
-    /// `child`（呼び出し側があらかじめ [`Tape::new_with_ops`] 等で
-    /// 構築した**空**の `Tape`）上へ `Var` 演算として記録する。
+    /// `torch.autograd.grad(..., create_graph=True)` 相当）。`loss` を起点に
+    /// 逆伝播しつつ、`Op::supports_create_graph` を満たす祖先ノードの VJP を
+    /// `child`（呼び出し側が [`Tape::new_with_ops`] 等で構築した**空**の
+    /// `Tape`）上へ `Var` 演算として記録する。
     ///
-    /// **入口検査（順序固定）**:
+    /// 入口検査（順序固定）:
     /// 1. `loss` が `self` に属さない → `Err(TapeMismatch)`。
-    /// 2. `child` が `self` と同一テープ → `Err(Backward)`
-    ///    （親と子を同一インスタンスにはできない）。
+    /// 2. `child` が `self` と同一テープ → `Err(Backward)`。
     /// 3. `child.device() != self.device()` → `Err(DeviceMismatch)`。
-    /// 4. `child` が空でない → `Err(Backward)`（子テープの葉プレ
-    ///    フィックス契約〈`Tape::reset` doc〉を素直に保つため、既存
-    ///    ノードを持つテープの再利用は許さない）。
+    /// 4. `child` が空でない → `Err(Backward)`（子テープの葉プレフィックス
+    ///    契約〈`Tape::reset` doc〉を保つため再利用を許さない）。
     /// 5. `self` に checkpoint 区間が登録済み → `Err(Backward)`
     ///    （`Tape::has_registered_checkpoints` doc 参照）。
-    /// 6. `loss` から到達する祖先ノードを `collect_ancestors` で
-    ///    走査し、`validate_ancestors` で resident／fused 経路・
-    ///    未対応 Op・rank≥3 の `MatMul` を事前拒否する
-    ///    （`Err(AutodiffError::Backward)`）。**素の [`Tape::backward`]
-    ///    より前に行う**——resident グラフ（`Op::ResidentLeaf`／
-    ///    `Op::LinearResident`）に対しては素の `backward` 自体が
-    ///    `AutodiffError::InvalidArgument`（`DeviceParamStore::
-    ///    backward` を使えという誤誘導的なメッセージ）を返してしまう
-    ///    ため、先に構造的検査で正確な型付きエラーを返す
-    ///    （イシュー #1943）。
-    /// 7. 上記を満たせば既存 [`Tape::backward`] をそのまま呼んで 1 階
-    ///    勾配を得る（`loss.requires_grad() == false` の拒否もここで
-    ///    既存どおり発生する）。
+    /// 6. `collect_ancestors` と `validate_ancestors` で resident／fused 経路・
+    ///    未対応 Op・rank≥3 の `MatMul` を事前拒否する（`Err(Backward)`）。
+    ///    素の [`Tape::backward`] より前に行うのは、resident グラフでは素の
+    ///    `backward` が誤誘導的な `InvalidArgument` を返すため。
+    /// 7. 既存 [`Tape::backward`] を呼んで 1 階勾配を得る
+    ///    （`loss.requires_grad() == false` の拒否もここで発生する）。
     ///
-    /// 4〜7 のいずれかで失敗した場合、`child` は空のまま残る（4 の事前検査により
-    /// `child` の空性が確認済みであること、6 が `build_mirror`／`build_cgrads` より前に
-    /// 走ることに加え、`build_mirror`／`build_cgrads` の途中失敗では積んだノードを
-    /// `Tape::rollback_to` で取り除く）。
+    /// 4〜7 のいずれかで失敗しても `child` は空のまま残る
+    /// （`build_mirror`／`build_cgrads` の途中失敗は `Tape::rollback_to` で戻す）。
     pub fn backward_create_graph<'c>(
         &self,
         loss: &Var<'_>,
@@ -411,7 +311,7 @@ impl Tape {
         let mut mirror: Vec<Option<Var<'c>>> = vec![None; n];
         // `build_mirror`／`build_cgrads` は子テープへノードを積んだ後でも失敗しうる
         // （例: LayerNorm／RmsNorm の upstream 値は子テープ上で初めて分かり、構築の途中で
-        // 拒否される。PR #3346 レビュー指摘）。失敗時は積んだノードをすべて取り除いて
+        // 拒否される）。失敗時は積んだノードをすべて取り除いて
         // `child` を空へ戻し、同じ `child` での再試行を可能にする（空性検査を通る）。
         let point = child.rollback_point();
         let built = build_mirror(self, child, &ancestors, &mut mirror)
@@ -469,28 +369,21 @@ fn collect_ancestors(tape: &Tape, root: NodeId) -> Vec<NodeId> {
 }
 
 /// [`Tape::backward_create_graph`] の入口検査 7（[`build_mirror`]／
-/// [`build_cgrads`] が `child` へ一切書き込む前に呼ぶ純関数。イシュー
-/// #1943）。`ancestors`（[`collect_ancestors`] の結果）を走査し、
-/// 以下のいずれかに該当するノードがあれば即座に `Err` を返す:
+/// [`build_cgrads`] が `child` へ書き込む前に呼ぶ純関数）。`ancestors`
+/// （[`collect_ancestors`] の結果）に次のいずれかのノードがあれば `Err`
+/// を返す。
 ///
-/// (a) `Op::ResidentLeaf`／`Op::LinearResident`／`Op::LinearAct`
-///     （`requires_grad` の値に関わらず。[`build_mirror`] 段 1 の
-///     拒否と同一条件——値の実体化自体が成立しないため）。
-/// (b) `requires_grad == true` かつ非葉（`Op::Leaf` でない）で
-///     `Op::supports_create_graph() == false`。
-/// (d) `requires_grad == true` で `TapeNode::low_precision` が立つノード
-///     （Op を問わず。MatMul と elementwise 5 演算。イシュー #2628）。
-/// (c) `requires_grad == true` の `Op::MatMul` で、いずれかの入力
-///     shape の rank が 2 でない（子テープの matmul VJP は
-///     rank 2 × rank 2 限定。[`Op::supports_create_graph`] の doc
-///     参照）。
+/// - (a) `Op::ResidentLeaf`／`Op::LinearResident`／`Op::LinearAct`
+///   （`requires_grad` を問わない。値の実体化が成立しないため）。
+/// - (b) `requires_grad == true` かつ非葉で `Op::supports_create_graph()
+///   == false`。
+/// - (c) `requires_grad == true` の `Op::MatMul` で入力 shape の rank が
+///   2 でない（[`Op::supports_create_graph`] 参照）。
+/// - (d) `requires_grad == true` で `TapeNode::low_precision` が立つ
+///   ノード（Op を問わない。MatMul と elementwise 5 演算）。
 ///
-/// **多層防御**: [`build_mirror`]／[`build_cgrads`] 自身も同型の
-/// 拒否分岐（(a) は段 1 の手前・(b) は段 2 の `supports_create_graph`
-/// 検査）を保持したまま残す——本関数はそれらより前に実行され、失敗
-/// 時に `child` へ一部ノードが残る事態（4 の事前検査が保証するのは
-/// 「呼び出し開始時点で `child` が空」であって「呼び出し失敗時に
-/// `child` が空のまま」ではない）を避けるための追加ゲートである。
+/// [`build_mirror`]／[`build_cgrads`] も同型の拒否分岐を残す（多層防御）。
+/// 本関数は失敗時に `child` へ一部ノードが残る事態を避ける追加ゲート。
 fn validate_ancestors(parent: &Tape, ancestors: &[NodeId]) -> Result<(), AutodiffError> {
     let parent_nodes = parent.nodes.borrow();
     for &id in ancestors {
@@ -819,8 +712,8 @@ fn get_mirror<'c>(mirror: &[Option<Var<'c>>], id: NodeId) -> Result<Var<'c>, Aut
 /// `Op::BroadcastTo` の目的 shape はこの `shape` から読む——`Op` 自身は
 /// 入力 `NodeId` のみを保持し目的 shape を持たないため）。
 ///
-/// `fp32_strict` は再生対象ノード自身の `TapeNode::fp32_strict`
-/// （PR #2003 codex-review 指摘で追加）。`Op::MatMul` variant 自体は
+/// `fp32_strict` は再生対象ノード自身の `TapeNode::fp32_strict`。
+/// `Op::MatMul` variant 自体は
 /// forward 精度の情報を持たないため、親テープ側で
 /// `Var::matmul_fp32_strict` により記録されたノード（1 階
 /// `matmul_vjp` の `d_input`／`d_weight` 等）を再生する際は、子テープ
@@ -1603,7 +1496,7 @@ pub(super) fn reduce_dim_bcast<'c>(
 /// `grad::softmax_vjp_along`（f64 縮約）、構造は `y⊙g − y⊙Σ(g⊙y)`
 /// （`Σy=1`・`y≥0` ゆえ中間値が `max|g|` 以下で overflow しない並べ方）。
 ///
-/// 二階の逆伝播（codex-review 指摘・PR #3344）: `y` を 1 つのノードで
+/// 二階の逆伝播: `y` を 1 つのノードで
 /// 3 箇所に使うと、`y` への寄与（`g`・`dot`・`g·(-y)` の各項）が同一ノードで
 /// 蓄積され、個々は有限でも和が f32 範囲を超える（Softmax VJP の
 /// 定数シフト不変性で本来は相殺される量）。そこで 3 つの使用ごとに入力から
@@ -1638,11 +1531,10 @@ fn softmax_cgrad_v3<'c>(
 /// レーンごとのスケール `s = max|g|`（`dim` 軸を長さ 1 にした shape）。
 /// `s == 0` と非有限（`g` に `inf`／`NaN`）のレーンは `1`（IEEE 伝播を
 /// 構造側へ任せる。§24）。有限の小さい `max|g|` は下限
-/// [`LANE_SCALE_FLOOR`] で持ち上げる（codex-review 指摘・PR #3344:
-/// `g.div(&s)` の VJP は `1/s`・`-g/s²` を f32 で先に評価するため、
-/// 非正規数級の `s` では二階微分の係数が `inf` になる。構造式は任意の
-/// `s > 0` で数学的に同値なので下限を設けても 1 階値・二階の意味は
-/// 不変）。
+/// [`LANE_SCALE_FLOOR`] で持ち上げる。`g.div(&s)` の VJP は `1/s`・
+/// `-g/s²` を f32 で先に評価するため、非正規数級の `s` では二階微分の
+/// 係数が `inf` になる。構造式は任意の `s > 0` で数学的に同値なので、
+/// 下限を設けても 1 階値・二階の意味は不変。
 /// `lane_scale` の下限（`2^-20`）。`1/s² ≤ 2^40`・`|g|/s² ≤ 2^20/…` が
 /// いずれも f32 で有限に収まる大きさ。
 const LANE_SCALE_FLOOR: f32 = 9.536_743e-7;
@@ -1742,7 +1634,7 @@ fn log_softmax_cgrad_v3<'c>(
     let g_value = child_value(child, g)?;
     let s_lane = lane_scale(&g_value, dim)?;
     let pieces = log_softmax_split_count(out_value, &g_value, &s_lane, dim);
-    // 二階の逆伝播の保護（codex-review 指摘・PR #3344。決定記録 §24.1b）:
+    // 二階の逆伝播の保護（決定記録 §24.1b）:
     // `exp(y)·Σgs` の係数 `Σgs`（最大 `n`）が `exp` ノードへの寄与 `-s·Σgs`
     // を f32 範囲外へ押し出す。`q = exp(y + ln n) = n·p`・`mean_gs = Σgs / n`
     // と分け、`q` への寄与を `-s·mean_gs`（`≤ s`）に抑える。さらに `q` 自身
@@ -1755,7 +1647,7 @@ fn log_softmax_cgrad_v3<'c>(
     let ln_n = child.var_no_grad(&Tensor::full(&shape, n_lane.ln())?);
     let inv_nk = child.var_no_grad(&Tensor::full(&shape, 1.0 / (n_lane * pieces as f32))?);
     // `s ⊙ (gs − q·mean_gs) = g − q·mean_g` と恒等変形し、`s` を掛ける積を
-    // 作らない（codex-review 指摘・PR #3344。入力依存の `g` でも `mean_gs_k`
+    // 作らない（入力依存の `g` でも `mean_gs_k`
     // 側へ `-s·q`（最大 `n·s`）が逆伝播しない）。`mean_g_k = Σ(g/(n·pieces))`
     // は各項 `≤ max|g|/n` で縮約が overflow しない。
     let mean_g_k = reduce_dim_bcast(&g.mul(&inv_nk)?, dim, &shape)?;
@@ -1807,12 +1699,12 @@ fn build_cgrads<'c>(
             Op::Add(a, b) => {
                 let a_shape = parent_nodes[a.0].shape.clone();
                 let b_shape = parent_nodes[b.0].shape.clone();
-                // codex-review 指摘（PR #1998）: `grad.rs::Op::Add` の
+                // `grad.rs::Op::Add` の
                 // VJP は bias パターン（`upstream: [m, n]` →
                 // `[n]`／`[1, n]` の行方向縮約）に限り `reduce_bias_
                 // grad`（f64 相当アキュムレータ）へ委譲する
                 // （`.claude/rules/coding-rust.md` の勾配長軸縮約
-                // 契約・2026-09-12 ユーザー承認）。子テープ側も同じ
+                // 契約）。子テープ側も同じ
                 // 分岐を [`reduce_bias_grad_var`] で再現し、bias
                 // パターン以外は従来どおり [`reduce_to`]（`reduce_to_
                 // shape` と同じ f32 逐次和）のまま維持する。
@@ -1835,8 +1727,7 @@ fn build_cgrads<'c>(
                 // 1 階 `grad.rs::matmul_vjp`（rank 2 経路）と同一の
                 // オペランド順序（`da = gemm(g, bᵀ)`・
                 // `db = gemm(aᵀ, g)`）を `transpose` と
-                // `Var::matmul_fp32_strict`（codex-review 指摘。
-                // PR #2003）の合成として子テープ上へ記録する。
+                // `Var::matmul_fp32_strict` の合成として子テープ上へ記録する。
                 // `Var::matmul`（`ops.gemm`）ではなく
                 // `matmul_fp32_strict`（`ops.gemm_fp32_strict`）を
                 // 使うのは、CUDA TF32 opt-in（`set_cuda_gemm_precision`）
@@ -2534,7 +2425,7 @@ fn build_cgrads<'c>(
                 // `x_val`（materialize のクローン）・`one`（child.var_no_grad
                 // の leaf ノード）は使う variant でのみ構築する（全 variant
                 // 共通の先頭構築は使わない variant でも子テープへ不要な
-                // ノードを積んでしまうため。review 指摘 2026-09-22）。
+                // ノードを積んでしまうため）。
                 let x_m = get_mirror(mirror, input)?;
                 let da = match sop {
                     ScalarUnaryOp::Neg => g.neg()?,
@@ -2764,7 +2655,7 @@ fn build_cgrads<'c>(
                     // `a_bc`／`b_bc`（child tape 上への broadcast_to view
                     // ノード）は Add／Sub／Maximum／Minimum では使わない
                     // ため、使う分岐（Mul／Div／Pow）の内側でのみ構築
-                    // する（review 指摘 2026-09-22。全分岐共通で先頭
+                    // する（全分岐共通で先頭
                     // 構築すると使わない分岐のたびに未使用の子テープ
                     // ノードが 2 つ余分に積まれる）。
                     let (da_full, db_full) = match sop {
@@ -2807,7 +2698,7 @@ fn build_cgrads<'c>(
                             // 発散値になる。`where_cond` の逆伝播は不選択
                             // 枝へ厳密に 0 を流すが、その 0 が発散した局所
                             // 勾配と掛け合わさり `0 * inf = NaN` へ汚染
-                            // される（review 指摘 2026-09-22。db 側の
+                            // される（db 側の
                             // `a_bc.log()` で顕在化。da 側の `a_bc.pow
                             // (b_minus_one)` も `a==0 ∧ b==0` で同型の
                             // 危険〈`0^(-1)` 等〉を持つため同じ安全化を
@@ -3892,11 +3783,9 @@ fn accumulate<'c>(
 /// `reduce_to_shape` の二重ループ `for axis { for a in 0..axis_len {
 /// reduced[...] += data[src] } }` と同じ縮約順序・同じ f32 逐次和で
 /// あり、CPU 上の `Var::add` は要素ごとの単純加算〈f64 アキュムレータ
-/// を挟まない〉のため 1 階 VJP の `reduce_to_shape` と bit 同一になる
-/// ——当初実装〈`Var::sum_dims`。CPU `sum` の f64 アキュムレータ縮約〉
-/// では、桁落ちを伴う broadcast 入力〈大きさの異なる値が完全に
-/// 相殺するケース〉で 1 階勾配と乖離し REQ-2 統一複合判定を満たさない
-/// 具体例が確認されたため是正した。codex-review 指摘（PR #1998）。
+/// を挟まない〉のため 1 階 VJP の `reduce_to_shape` と bit 同一になる）。
+/// `Var::sum_dims` の f64 アキュムレータ縮約は、桁落ちを伴う broadcast
+/// 入力で 1 階勾配と乖離し REQ-2 統一複合判定を満たさないため使わない。
 fn reduce_to<'c>(
     child: &'c Tape,
     v: &Var<'c>,
@@ -3925,8 +3814,7 @@ fn reduce_to<'c>(
                 // 逆縮約する場合）。`reduce_to_shape`（1 階 VJP）の
                 // 対応する二重ループは `for a in 0..axis_len {...}`
                 // が 0 回実行されるため、ゼロ初期化された `reduced`
-                // バッファがそのまま結果になる（codex-review P2
-                // 是正・PR #1998）。`Var::narrow(axis, 0, 1)` は
+                // バッファがそのまま結果になる。`Var::narrow(axis, 0, 1)` は
                 // `axis_len == 0` では範囲外（`NarrowOutOfBounds`）
                 // になるため呼ばず、縮約後 shape を持つ明示的な
                 // ゼロ定数へ直接差し替える。
@@ -3968,50 +3856,22 @@ fn value_of<'c>(child: &'c Tape, v: &Var<'c>) -> Result<Tensor<f32>, AutodiffErr
 
 /// `Op::Add` の bias パターンに限り `grad.rs::reduce_bias_grad`（f64
 /// 相当のアキュムレータで行方向を縮約する）と数値方式を揃える
-/// `reduce_to` の薄いラッパー（codex-review 指摘・PR #1998 是正）。
+/// `reduce_to` の薄いラッパー。
 ///
-/// **背景**: `.claude/rules/coding-rust.md` の「勾配の長軸縮約は `f64`
-/// アキュムレータで統一する」契約は `Op::LinearResident`／
-/// `Op::LinearAct` の bias フォールバックに加え、2026-09-12 ユーザー
-/// 承認により `Op::Add`（`nn::Linear` 既定 forward 経路 `matmul → add`
-/// が経由する）の bias パターンへも横展開済み（`grad.rs::
-/// reduce_bias_grad`）。本モジュール（子テープ上の `Var` 演算列）の
-/// `reduce_to` は 1 階 `reduce_to_shape`（`f32` 逐次和・bias 以外の
-/// 一般的な broadcast 縮約）を逐語再現する設計のため、`Op::Add` を
-/// 無条件に `reduce_to` へ委譲すると bias パターンでのみ 1 階勾配
-/// （`reduce_bias_grad` 経由）と符号レベルで乖離する（例:
-/// `x: [3, 1]`・`b: [1]`・`c = [1e8, 1, -1e8]: [3, 1]` に対する
-/// `loss = ((x + b) * c).sum()` で `b` の 1 階勾配は `1` だが `f32`
-/// 逐次和では丸め誤差により `0` になる）。
-///
-/// **判定条件は `reduce_bias_grad` と同一**（`g_shape.len() == 2` かつ
-/// `target_shape` が「軸 0 方向の縮約」を表す形状——末尾次元が `g` の
-/// 列数と一致し、それより前の全次元が `1`）。条件を満たさない場合は
-/// 従来どおり [`reduce_to`] へそのまま委譲し挙動を変えない（bias
-/// パターン限定の横展開であり、汎用 `Op::Add`・`reduce_to` 本体は
-/// 不変）。
-///
-/// **数値方式の再現方法**: `Var::sum(Some(0))` は `child.ops().sum()`
-/// （`BackendOps` 実装依存。テスト用 `naive_ops()` は `f32` 逐次和・
-/// 本番 `backend-cpu` は `f64` アキュムレータの `axis_reduce_sum` など
-/// バックエンドごとに異なる）を経由するため、`Var::sum` へは委譲
-/// **しない**（当初案は `naive_ops()` を使う統合テストで 1 階 VJP と
-/// 再度乖離する回帰があった。実装時の実測で判明）。代わりに
-/// `eval::reduce_bias_grad_rows`（`grad.rs::reduce_bias_grad` が呼ぶ
-/// のと**同一のホスト関数**。行 `0..m` を列ごとに `f64` で逐次加算し
-/// 最後に 1 回 `f32` へ downcast。`m == 1` の短絡〈符号付きゼロ保持〉
-/// も同関数内で処理される）を直接呼んでホスト側で縮約後の値を計算し、
-/// [`Tape::push_eager`]（`pub(crate)`）で `Op::Sum { input: g.id, dim:
-/// Some(0) }` として子テープへ登録する。`child.ops()` の実装（テスト
-/// 用 `naive_ops()` を含む）に依存せず 1 階 VJP と常に一致する。
-///
-/// `Op` タグを `Op::Sum { dim: Some(0) }` のまま維持することは、
-/// `child.backward(..)`（さらなる微分。設計上 3 階微分は対象外だが、
-/// 2 階勾配 `cg.grad(&b)` 自身を通常の `Var` として扱うために必要）に
-/// 対する整合性を壊さない——`grad.rs::Op::Sum` の VJP（上流勾配を
-/// `input` の shape へ broadcast するのみ）は前方値の精度に一切
-/// 依存しないため、値を host 側で計算し直しても VJP の正しさは
-/// 影響を受けない。
+/// - 理由: `.claude/rules/coding-rust.md` の勾配長軸縮約契約（`f64`
+///   アキュムレータ）は `Op::Add` の bias パターンにも及ぶ。`reduce_to`
+///   は `f32` 逐次和を再現するため、無条件に委譲すると bias パターンで
+///   1 階勾配と符号レベルで乖離する。
+/// - 判定条件: `reduce_bias_grad` と同一（`g_shape.len() == 2` かつ
+///   `target_shape` が軸 0 方向の縮約を表す形状。末尾次元が `g` の列数と
+///   一致し、それより前の全次元が `1`）。満たさなければ [`reduce_to`] へ
+///   そのまま委譲する（汎用 `Op::Add`・`reduce_to` 本体は不変）。
+/// - 縮約: `Var::sum` は `child.ops()` の実装に依存するため使わない。
+///   `eval::reduce_bias_grad_rows`（1 階 VJP と同一のホスト関数）で値を
+///   計算し、[`Tape::push_eager`] で `Op::Sum { input: g.id, dim:
+///   Some(0) }` として子テープへ登録する。
+/// - `Op::Sum` の VJP は前方値の精度に依存しないため、ホスト側で値を
+///   計算しても `child.backward(..)` の正しさは保たれる。
 fn reduce_bias_grad_var<'c>(
     child: &'c Tape,
     g: &Var<'c>,

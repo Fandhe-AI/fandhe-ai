@@ -117,35 +117,29 @@ pub trait Module {
     fn forward<'t>(&self, tape: &'t Tape, input: &Var<'t>) -> Result<Var<'t>, AutodiffError>;
 
     /// `tape`（葉ノード登録・演算記録）を経由せず、`ops` を直接呼んで
-    /// 1 回分の forward をホスト常駐 `Tensor` で計算する（イシュー
-    /// #1028・`docs/inference-forward-fixed-cost-design.md` §3.1「段階
-    /// A」）。推論専用の tape 不要経路（`compat::Sequential::predict`
-    /// が呼ぶ）が、[`Self::forward`] と同じ演算列・同じ丸め（bit
-    /// 完全一致）を保ちつつ、`Tape::var` の葉クローン（`Linear` の
-    /// `weight`/`bias` を毎呼び出しで clone する固定費。`nn/linear.rs`
-    /// の `Linear::bind` 参照）とノード記録のアロケーションを回避する
-    /// ために追加した。
+    /// 1 回分の forward をホスト常駐 `Tensor` で計算する
+    /// （`docs/inference-forward-fixed-cost-design.md` §3.1「段階 A」）。
+    /// 推論専用の tape 不要経路（`compat::Sequential::predict` が呼ぶ）が、
+    /// [`Self::forward`] と同じ演算列・同じ丸め（bit 完全一致）を保ちつつ、
+    /// `Tape::var` の葉クローン（`Linear` の `weight`/`bias` を毎呼び出しで
+    /// clone する固定費。`nn/linear.rs` の `Linear::bind` 参照）とノード記録の
+    /// アロケーションを回避するためのもの。
     ///
     /// # デフォルト実装
     ///
-    /// `fandhe-ai-autodiff` は crates.io 公開クレートであり
-    /// （`docs/crates-io-naming-decision.md`）、本メソッドは非破壊拡張
-    /// （デフォルトメソッド追加。外部実装者の既存 `impl Module` を壊さ
-    /// ない）とする。既定は [`BackendError::Unsupported`] を返す
-    /// fail-safe（本クレート内の既存 18 実装〈`Linear`・`Relu`・`Sigmoid`・
-    /// `Tanh`・`RmsNorm`・`LayerNorm`・`Softmax`・`LogSoftmax`・`Gelu`・
-    /// `GeluTanh`・`Softplus`・`Silu`・`Hardswish`・`LeakyRelu`・`Elu`
-    /// （イシュー #1714）・`Flatten`（イシュー #2065）・`Hardtanh`・
-    /// `Relu6`（イシュー #2146。`clamp` と bit 完全一致するため
-    /// オーバーライド可能。同イシューの `Mish`・`Glu`・`PRelu` は
-    /// 多段合成〈`softplus`／`tanh`／`sigmoid` 等〉のホスト経路が tape
-    /// 経由 forward と bit 一致することを検証していないため既定の
-    /// まま。`supports_forward_host` を `false` へオーバーライドする〉
-    /// はいずれもこのデフォルトを
-    /// オーバーライドする。呼び出し元
-    /// が独自の `Module` 実装をこの経路で使う場合、`Unsupported` を
-    /// フォールバックの合図として扱うこと）。イシュー #2649 で追加した 5 層（`Selu`・`Celu`・
-    /// `Softsign`・`Hardsigmoid`・`LogSigmoid`。合計 23 実装）も同じくオーバーライドする。
+    /// `fandhe-ai-autodiff` は crates.io 公開クレート
+    /// （`docs/crates-io-naming-decision.md`）であり、本メソッドは非破壊拡張
+    /// （デフォルトメソッド追加。外部実装者の既存 `impl Module` を壊さない）
+    /// とする。既定は [`BackendError::Unsupported`] を返す fail-safe。呼び出し元が
+    /// 独自の `Module` 実装をこの経路で使う場合、`Unsupported` を
+    /// フォールバックの合図として扱うこと。
+    ///
+    /// 本クレート内では、ホスト経路が tape 経由 forward と bit 一致する層が
+    /// オーバーライドする（`Relu6`・`Hardtanh` は `clamp` と bit 完全一致する
+    /// ためオーバーライド可能）。`Mish`・`Glu`・`PRelu` は多段合成
+    /// 〈`softplus`／`tanh`／`sigmoid` 等〉のホスト経路が bit 一致を検証して
+    /// いないため既定のままとし、`supports_forward_host` を `false` へ
+    /// オーバーライドする。
     fn forward_host(
         &self,
         _ops: &dyn BackendOps,
@@ -159,31 +153,27 @@ pub trait Module {
     }
 
     /// [`Self::forward_host`] が常に [`BackendError::Unsupported`] を
-    /// 返す層かどうかを、実際には呼ばずに事前判定するフック（イシュー
-    /// #1760・Cursor Bugbot 指摘是正: `compat::Sequential::predict` の
-    /// tape 不要経路が層を順に `forward_host` していき、途中の層
-    /// （`Embedding`／`MultiheadAttention` 等）で初めて `Unsupported`
-    /// に当たって旧経路へフォールバックすると、それより手前の層で
-    /// 既に発生した副作用——`Dropout` の RNG 消費・`BatchNorm` の
-    /// running stats 更新（学習モード時。`RefCell` 越しに `&self` から
-    /// 更新される）——が旧経路の再実行で二重に発生してしまう。
+    /// 返す層かどうかを、呼ばずに事前判定するフック。
     ///
-    /// 既定は `true`（[`Self::forward_host`] のデフォルト実装が
-    /// fail-safe で `Unsupported` を返すのとは非対称だが、既定 `true`
-    /// はこのクレート内の大多数の層——`forward_host` を実装済みの
-    /// 層——の実態と一致する。`forward_host` を未実装のまま残す層
-    /// （[`Embedding`]・[`MultiheadAttention`]）のみが `false` へ
-    /// オーバーライドし、常に `Unsupported` を返すことを事前に
-    /// 申告する）。
+    /// `compat::Sequential::predict` の tape 不要経路が層を順に
+    /// `forward_host` し、途中の層（`Embedding`／`MultiheadAttention` 等）で
+    /// 初めて `Unsupported` に当たって旧経路へフォールバックすると、手前の層で
+    /// 既に発生した副作用（`Dropout` の RNG 消費・学習モード時の `BatchNorm`
+    /// の running stats 更新。`RefCell` 越しに `&self` から更新される）が
+    /// 旧経路の再実行で二重に発生する。これを避けるための事前判定。
     ///
-    /// [`crate::compat::Sequential::predict`]（`fandhe-ai-facade`）が
-    /// 本メソッドで全層を事前判定し、1 層でも `false` を返す場合は
-    /// tape 不要経路を**一切実行せず**旧経路（`Tape` 経由）から
-    /// 開始する（部分的な副作用の発生自体を構造的に防ぐ）。動的な
-    /// 入力依存で `Unsupported` を返す層（本クレート内には存在しない）
-    /// は本メソッドの対象外——既定 `true` のまま実行時に
-    /// `Unsupported` を返した場合の副作用二重化は本イシューの
-    /// スコープ外として残る。
+    /// 既定は `true`（[`Self::forward_host`] の既定が `Unsupported` を返す
+    /// のとは非対称だが、`forward_host` を実装済みの層が大多数である実態と
+    /// 一致する）。`forward_host` を未実装のまま残す層（[`Embedding`]・
+    /// [`MultiheadAttention`] 等）は `false` へオーバーライドし、常に
+    /// `Unsupported` を返すことを事前に申告する。
+    ///
+    /// [`crate::compat::Sequential::predict`]（`fandhe-ai-facade`）は全層を
+    /// 事前判定し、1 層でも `false` を返す場合は tape 不要経路を**一切実行せず**
+    /// 旧経路（`Tape` 経由）から開始する。動的な入力依存で `Unsupported` を
+    /// 返す層（本クレート内には存在しない）は対象外で、既定 `true` のまま
+    /// 実行時に `Unsupported` を返した場合の副作用二重化は #1760 のスコープ外
+    /// として残る。
     fn supports_forward_host(&self) -> bool {
         true
     }
@@ -208,16 +198,14 @@ pub trait Module {
         None
     }
 
-    /// [`Module::as_linear`] と同型の明示フック（イシュー #2137 レビュー
-    /// 是正）。`ModuleList::set_requires_grad`（`nn/container.rs`）が
+    /// [`Module::as_linear`] と同型の明示フック。`ModuleList::set_requires_grad`（`nn/container.rs`）が
     /// 失敗時ロールバックのため、子が入れ子コンテナかどうかを判定して
     /// 再帰的な状態スナップショットを取るのに使う。`ModuleList` 自身に
     /// 加え `Sequential`（内部 `ModuleList` を保持）もオーバーライドし
     /// `Some(&self.inner)` を返す（`Sequential` は `ModuleList` の薄い
     /// ラッパーであり、混在状態は `inner` 側に存在するため）。
     /// `ModuleDict` は本フックではなく別フック [`Module::
-    /// as_module_dict`]（同型・別 downcast 先。第 2 ラウンドのレビュー
-    /// 是正・#2234）をオーバーライドする（`ModuleList` と `ModuleDict`
+    /// as_module_dict`]（同型・別 downcast 先）をオーバーライドする（`ModuleList` と `ModuleDict`
     /// は別の内部表現を持つ別コンテナ型のため）。上記いずれにも該当
     /// しない全層は既定 `None`（末端層として扱われ、単一 bool
     /// スナップショットで復元可能という前提に従う）。
@@ -614,27 +602,24 @@ pub trait Module {
         false
     }
 
-    /// `train()`／`eval()`（PyTorch `Module.training` 相当。イシュー
-    /// #1758・`docs/spec/04-requirements.md` REQ-9 2026-09-12 追記
-    /// Tier 1「Module の train／eval」）。**既定は no-op**。
+    /// `train()`／`eval()`（PyTorch `Module.training` 相当。
+    /// `docs/spec/04-requirements.md` REQ-9 Tier 1「Module の train／eval」）。
+    /// **既定は no-op**。
     ///
     /// # 契約（無状態モジュールはモードを保持しない）
     ///
-    /// 本クレート内実装（`Linear`・活性化関数群・`RmsNorm`／
-    /// `LayerNorm`・`Softmax`／`LogSoftmax`・`MultiheadAttention`・
-    /// `Rnn`／`Lstm`／`Gru`）はいずれも train／eval で挙動が変わらない
-    /// ため、このデフォルト（no-op）のままオーバーライドしない。
-    /// **モードの正はコンテナ**（`fandhe_ai_facade::compat::sequential::
-    /// Sequential`・`crate::nn::container::ModuleList`／`Sequential`
-    /// 〈イシュー #1759 で実装済み〉）**が保持するフラグ**である。
-    /// [`crate::nn::Dropout`]（イシュー #1603）がこの契約に従い
-    /// `set_training`／`training` を実際にオーバーライドする**最初の
-    /// 実装**である（`nn/dropout.rs` モジュール doc 参照）。今後
-    /// BatchNorm（#1608 配下）等のモード依存層を追加する際も、本
-    /// メソッドと [`Module::training`] の両方を必ずオーバーライドし、
-    /// 自層のフィールド（例: `Cell<bool>`）へ実際に保持すること
-    /// （既定のまま放置すると、コンテナ側の `set_training` 呼び出しが
-    /// 当該層へ伝播しても無視されてしまう）。
+    /// 本クレート内実装（`Linear`・活性化関数群・`RmsNorm`／`LayerNorm`・
+    /// `Softmax`／`LogSoftmax`・`MultiheadAttention`・`Rnn`／`Lstm`／`Gru`）
+    /// は train／eval で挙動が変わらないため、既定の no-op のまま
+    /// オーバーライドしない。**モードの正はコンテナ**（`fandhe_ai_facade::
+    /// compat::sequential::Sequential`・`crate::nn::container::ModuleList`／
+    /// `Sequential`）**が保持するフラグ**である。[`crate::nn::Dropout`] が
+    /// この契約に従い `set_training`／`training` を実際にオーバーライドする
+    /// **最初の実装**（`nn/dropout.rs` モジュール doc 参照）。BatchNorm 等の
+    /// モード依存層を追加する際も、本メソッドと [`Module::training`] の両方を
+    /// 必ずオーバーライドし、自層のフィールド（例: `Cell<bool>`）へ実際に
+    /// 保持すること（既定のまま放置すると、コンテナ側の `set_training`
+    /// 呼び出しが当該層へ伝播しても無視されてしまう）。
     fn set_training(&mut self, _training: bool) {}
 
     /// 現在のモード。**既定 `true`**（PyTorch `Module.training` の
@@ -645,61 +630,53 @@ pub trait Module {
         true
     }
 
-    /// 層別 `requires_grad` 凍結（PyTorch `module.requires_grad_(bool)`
-    /// 相当。イシュー #2137・`docs/autodiff-nograd-leaf-dinput-skip-
-    /// decision.md`「実装記録（#2137）」）。この層が保持する全パラメータ
-    /// 葉について、以後の [`Module::forward`]（内部で `Linear::bind`
-    /// 等・`Tape::var`／`var_no_grad` 相当の葉登録を経由する）が
+    /// 層別 `requires_grad` 凍結（PyTorch `module.requires_grad_(bool)` 相当。
+    /// `docs/autodiff-nograd-leaf-dinput-skip-decision.md`「実装記録（#2137）」）。
+    /// この層が保持する全パラメータ葉について、以後の [`Module::forward`]
+    /// （内部の `Linear::bind` 等・`Tape::var`／`var_no_grad` 相当の葉登録）が
     /// `requires_grad` をどちらで登録するかを切り替える。
     ///
     /// # 反映タイミング（次の bind／forward から）
     ///
-    /// フラグは層側（`struct` フィールド）に保持する状態であり、
-    /// **次に `bind`（葉ノードを新規登録する呼び出し）した時点から**
-    /// 反映される。すでに `Tape` へ登録済みの `Var`（過去の `bind`
-    /// 呼び出しが返したもの）は、登録時点のフラグのまま不変
+    /// フラグは層側（`struct` フィールド）に保持する状態で、**次に `bind`
+    /// （葉ノードを新規登録する呼び出し）した時点から**反映される。すでに
+    /// `Tape` へ登録済みの `Var` は登録時点のフラグのまま不変
     /// （`TapeNode::requires_grad` は葉登録時に確定し事後変更されない。
-    /// `tape.rs` の `push_leaf` 参照）。`Tape::reset` 後に保持される
-    /// 葉プレフィックス（`Tape::leaf`）の葉も同様に登録時のフラグを
-    /// 保持し、フラグ変更後の再 bind から新しい値が反映される。
+    /// `tape.rs` の `push_leaf` 参照）。`Tape::reset` 後に保持される葉
+    /// プレフィックス（`Tape::leaf`）の葉も登録時のフラグを保持し、フラグ
+    /// 変更後の再 bind から新しい値が反映される。
     ///
-    /// # `training`／`set_training` とは独立の軸
+    /// # 独立の軸
     ///
-    /// `freeze()`／`set_requires_grad(false)` は
-    /// [`Module::training`]／[`Module::set_training`] を変更しない。
-    /// `BatchNorm` 系の running statistics は、凍結後も training モード
-    /// のままなら引き続き更新される（PyTorch と同じ挙動。学習を完全に
-    /// 止めたい場合は呼び出し元が別途 `set_training(false)` を呼ぶ）。
-    ///
-    /// # `state_dict`／`load_state_dict` とは独立
-    ///
-    /// フラグは [`Module::state_dict`]／[`Module::load_state_dict`] の
-    /// 対象外（両者はテンソル値のみを扱う）。[`Module::set_parameter`]・
-    /// `load_state_dict` でパラメータを差し替えてもフラグは保持される。
+    /// - `training`／`set_training`: `freeze()`／`set_requires_grad(false)` は
+    ///   [`Module::training`]／[`Module::set_training`] を変更しない。
+    ///   `BatchNorm` 系の running statistics は、凍結後も training モード
+    ///   のままなら引き続き更新される（PyTorch と同じ。学習を完全に止めたい
+    ///   場合は呼び出し元が別途 `set_training(false)` を呼ぶ）。
+    /// - `state_dict`／`load_state_dict`: フラグは対象外（テンソル値のみを
+    ///   扱う）。[`Module::set_parameter`]・`load_state_dict` でパラメータを
+    ///   差し替えてもフラグは保持される。
     ///
     /// # 粒度
     ///
     /// per-layer（層内の `weight`／`bias` 等の全パラメータ葉をまとめて
-    /// 切り替える）。名前指定の per-parameter 粒度は本イシューの対象外
+    /// 切り替える）。名前指定の per-parameter 粒度は #2137 の対象外
     /// （`Module::named_parameters` の命名契約とは独立の機構）。
     ///
     /// # 既定実装（fail-closed。`.claude/rules/security.md` A08）
     ///
-    /// [`Module::named_parameters`] が空なら何もせず `Ok(())`
-    /// （パラメータを持たない層は状態を保持する必要がないため）。
-    /// パラメータを持つのに本メソッドをオーバーライドしていない外部
-    /// `Module` 実装（`fandhe-ai-autodiff` は crates.io 公開クレートの
-    /// ため、非破壊拡張＝デフォルトメソッド追加として本イシューを実装
-    /// する。外部実装者が本メソッドを未実装のまま残すケースがある）に
-    /// 対しては `Err(AutodiffError::InvalidArgument)` を返す。
-    /// 「`named_parameters` だけをオーバーライドしたつもりで `freeze()`
-    /// を呼んだら実際には学習が継続していた」という静かな事故
-    /// （A08 ソフトウェア・データ整合性）を防ぐための意図的な設計であり、
-    /// `set_training` と同型の no-op 既定は採らない（実装計画
-    /// §2.1「設計」参照）。[`Module::named_parameters`] をオーバーライド
-    /// する本クレート内の全層は、対で本メソッドもオーバーライドする
-    /// （2.3 節の表。`ModuleList`／`Sequential`／`ModuleDict`（P1 是正・
-    /// #2234 レビュー指摘）は子へ伝播する）。
+    /// [`Module::named_parameters`] が空なら何もせず `Ok(())`（パラメータを
+    /// 持たない層は状態を保持する必要がないため）。パラメータを持つのに本
+    /// メソッドをオーバーライドしていない外部 `Module` 実装
+    /// （`fandhe-ai-autodiff` は crates.io 公開クレートのため、非破壊拡張＝
+    /// デフォルトメソッド追加としている）に対しては
+    /// `Err(AutodiffError::InvalidArgument)` を返す。「`named_parameters`
+    /// だけをオーバーライドしたつもりで `freeze()` を呼んだら実際には学習が
+    /// 継続していた」という静かな事故（A08 ソフトウェア・データ整合性）を
+    /// 防ぐ意図的な設計であり、`set_training` と同型の no-op 既定は採らない。
+    /// [`Module::named_parameters`] をオーバーライドする本クレート内の全層は
+    /// 対で本メソッドもオーバーライドし、`ModuleList`／`Sequential`／
+    /// `ModuleDict` は子へ伝播する。
     fn set_requires_grad(&mut self, _requires_grad: bool) -> Result<(), AutodiffError> {
         let param_count = self.named_parameters().len();
         if param_count == 0 {
@@ -732,8 +709,7 @@ pub trait Module {
         true
     }
 
-    /// 凍結状態（`requires_grad`）の葉単位スナップショットを取る内部フック
-    /// （PR #2426 レビュー是正・2026-09-29 ユーザー承認。イシュー #2400／#2338）。
+    /// 凍結状態（`requires_grad`）の葉単位スナップショットを取る内部フック。
     ///
     /// [`ModuleList`]／[`Sequential`]／[`ModuleDict`] の `set_requires_grad` が失敗時
     /// ロールバックのため子ごとに呼ぶ。既定は集約 `requires_grad()` 1 値の
@@ -793,18 +769,16 @@ pub trait Module {
     }
 
     /// [`Module::named_parameters`] が返す名前に対応するパラメータを
-    /// 書き戻す（イシュー #1752・[`Module::load_state_dict`] の基盤）。
+    /// 書き戻す（[`Module::load_state_dict`] の基盤）。
     ///
     /// # 契約
     ///
     /// - **shape 保存置換のみ**（`compat::Sequential::apply_parameters`
-    ///   の #426 契約と同じ）。既存パラメータと `value.shape()` が
+    ///   の契約と同じ）。既存パラメータと `value.shape()` が
     ///   完全一致しなければ `AutodiffError::Shape`（`tensor-core::
     ///   ShapeError::ShapeMismatch` をラップ。本クレート内実装
     ///   〈`Linear`・`RmsNorm`・`LayerNorm`・`RnnCell`・`LstmCell`・
-    ///   `GruCell`〉はいずれもこの variant を返す。codex-review 指摘・
-    ///   PR #1875 是正: 旧 doc は誤って `InvalidArgument` と記載して
-    ///   いた）。
+    ///   `GruCell`〉はいずれもこの variant を返す）。
     /// - `name` に該当するパラメータが存在しない場合（未知の名前、
     ///   または対象が `Option` で現在 `None` の場合を含む）は
     ///   `AutodiffError::InvalidArgument`（fail-closed。
@@ -843,68 +817,53 @@ pub trait Module {
     }
 
     /// [`Module::state_dict`] の逆（PyTorch
-    /// `Module.load_state_dict(state_dict, strict=True)` 相当。イシュー
-    /// #1752）。**strict 限定**（PyTorch `strict=False` に相当する
-    /// 部分ロードは未実装。必要になれば別 API として設計する）。
+    /// `Module.load_state_dict(state_dict, strict=True)` 相当）。**strict 限定**
+    /// （`strict=False` に相当する部分ロードは未実装。必要になれば別 API として
+    /// 設計する）。
     ///
-    /// # アトミック性（two-pass + ベストエフォート・ロールバック。
-    /// `compat::Sequential::apply_parameters` と同型の意図・#294／#426。
-    /// codex-review 指摘・PR #1875 是正）
+    /// # アトミック性（two-pass + ベストエフォート・ロールバック）
     ///
     /// パス 1（検証のみ・無変更）で (a) `state` のキー集合と
     /// `named_parameters()` の名前集合の**完全一致**（欠落・余剰キーを
     /// それぞれ昇順で列挙し `AutodiffError::InvalidArgument`）、
-    /// (b) 各キーの `shape()` 完全一致を検査する。ここまでは
-    /// `apply_parameters` と同じく代入前の純粋な検証で、失敗しても
-    /// 状態は一切変化しない。
+    /// (b) 各キーの `shape()` 完全一致を検査する。失敗しても状態は一切
+    /// 変化しない（`compat::Sequential::apply_parameters` と同型）。
     ///
-    /// `apply_parameters` と異なり、本メソッドはここから先を
-    /// 「置換前に全件を検証し尽くしてから代入する」形で完結**できない**:
-    /// `apply_parameters` は `Linear::from_parameters` が返す**新しい
-    /// `Linear` を丸ごと構築してから最後に代入する**ため代入自体が
-    /// 失敗し得ないが、[`Module::set_parameter`] は任意の外部 `Module`
-    /// 実装がオーバーライドしうる仮想呼び出しであり、パス 1 が検査した
-    /// `named_parameters()` の名前・shape と実際に一致した書き戻しを
-    /// 行うかは実装側の契約遵守に依存する（[`Module::set_parameter`]
-    /// doc「オーバーライド指針」）。とくに [`crate::nn::container::
-    /// ModuleList`] のような複合層に、`named_parameters` はオーバー
-    /// ライドしたが `set_parameter` を対でオーバーライドし損ねた外部
-    /// `Module`（既定実装のまま常に `Err` を返す）が混在する場合、
-    /// パス 1 は通過するのにパス 2 の途中で `Err` になりうる。
-    ///
+    /// パス 2 は「全件を検証し尽くしてから代入する」形にできない。
+    /// `apply_parameters` は新しい `Linear` を丸ごと構築してから最後に代入する
+    /// ため代入自体が失敗し得ないが、[`Module::set_parameter`] は外部 `Module`
+    /// 実装がオーバーライドしうる仮想呼び出しで、パス 1 が検査した名前・shape
+    /// どおりの書き戻しを行うかは実装側の契約遵守に依存する
+    /// （[`Module::set_parameter`] doc「オーバーライド指針」）。たとえば
+    /// [`crate::nn::container::ModuleList`] のような複合層に、
+    /// `named_parameters` だけオーバーライドし `set_parameter` を対で
+    /// オーバーライドし損ねた外部 `Module`（既定実装は常に `Err`）が混在
+    /// すると、パス 1 を通過してもパス 2 の途中で `Err` になりうる。
     /// そこでパス 2 は次の手順でベストエフォートの原子性を担保する:
     ///
-    /// 1. パス 1 で得た `named_parameters()` の現在値を丸ごと `clone`
-    ///    して `snapshot`（ロールバック用の複製）を保持する。
+    /// 1. パス 1 で得た `named_parameters()` の現在値を丸ごと `clone` して
+    ///    `snapshot`（ロールバック用の複製）を保持する。
     /// 2. `state` の走査順を **キー名の昇順**へ固定してから
-    ///    [`Module::set_parameter`] を順に呼ぶ（`HashMap` の走査順の
-    ///    まま適用すると、失敗時にどこまで適用済みかが実行のたびに
-    ///    変わり再現できない）。
-    /// 3. 途中の呼び出しが `Err` を返したら、**それまでに適用済みの
-    ///    キーを逆順に** `snapshot` の値で `set_parameter` へ書き戻す
-    ///    （後勝ちの上書きを避けるため適用順の逆順で戻す）。ロール
-    ///    バックの各呼び出しは「直前に成功したのと同じ名前・同じ
-    ///    shape」を渡すだけなので通常は成功する。
-    /// 4. ロールバック自体が失敗した場合（外部実装が状態を持つ・
-    ///    非決定的に失敗する等の想定外のケース）は、それを黙って
-    ///    握り潰さず、**モデルが部分適用のまま残っている可能性**を
-    ///    明示した `AutodiffError::InvalidArgument` を返す
-    ///    （`.claude/rules/security.md` A08。fail-closed）。
+    ///    [`Module::set_parameter`] を順に呼ぶ（`HashMap` の走査順のままだと
+    ///    失敗時の適用済み範囲が実行のたびに変わり再現できない）。
+    /// 3. 途中の呼び出しが `Err` を返したら、**それまでに適用済みのキーを
+    ///    逆順に** `snapshot` の値で `set_parameter` へ書き戻す。各呼び出しは
+    ///    「直前に成功したのと同じ名前・同じ shape」を渡すだけなので通常は
+    ///    成功する。
+    /// 4. ロールバック自体が失敗した場合は、握り潰さず、**モデルが部分適用の
+    ///    まま残っている可能性**を明示した `AutodiffError::InvalidArgument`
+    ///    を返す（`.claude/rules/security.md` A08。fail-closed）。
     ///
-    /// 以上により、**すべての `Module` 実装が「パス 1 で受理された
-    /// `(name, shape)` の組を渡された `set_parameter` は、直後の再呼び
-    /// 出しでも成功する」という契約に従う限り**、途中で失敗しても
-    /// 呼び出し前の状態が維持される。この契約自体を破る実装（例:
-    /// 副作用として一度きりしか成功しない `set_parameter`）に対しては
-    /// 完全な原子性を構造的に保証できない（`Self: Clone` を要求せず
-    /// 任意の `Module` トレイトオブジェクトに対応するための限界。
-    /// `apply_parameters` が `Linear` という具象型に対してのみ実現
-    /// できている「代入前に新オブジェクトを完成させる」方式は、
-    /// `dyn Module` の汎用デフォルト実装としては再現できない）。
+    /// **すべての `Module` 実装が「パス 1 で受理された `(name, shape)` の組を
+    /// 渡された `set_parameter` は、直後の再呼び出しでも成功する」という契約に
+    /// 従う限り**、途中で失敗しても呼び出し前の状態が維持される。この契約を
+    /// 破る実装（例: 一度きりしか成功しない `set_parameter`）に対しては完全な
+    /// 原子性を保証できない（`dyn Module` の汎用デフォルト実装では
+    /// 「代入前に新オブジェクトを完成させる」方式を再現できないため）。
     ///
-    /// ピークメモリは通常の約 2 倍（`state` + `snapshot`）になるが、
-    /// [`Module::state_dict`] も同様に全パラメータを `clone` するため
-    /// 既存契約からの追加コストではない。
+    /// ピークメモリは通常の約 2 倍（`state` + `snapshot`）。
+    /// [`Module::state_dict`] も全パラメータを `clone` するため既存契約と
+    /// 同水準。
     fn load_state_dict(
         &mut self,
         state: HashMap<String, Tensor<f32>>,
@@ -991,25 +950,21 @@ pub trait Module {
         Ok(())
     }
 
-    /// この層が直接内包する子 `Module`（PyTorch `Module.children()` 相当。
-    /// イシュー #2134）の「名前, 参照」列を登録順で返す。
+    /// この層が直接内包する子 `Module`（PyTorch `Module.children()` 相当）の
+    /// 「名前, 参照」列を登録順で返す。
     ///
     /// # 命名契約
     ///
-    /// 名前は [`Module::named_parameters`] が使う接頭辞（`prefixed`
-    /// ヘルパーの第 1 引数）と**完全一致**させる（[`Module::
-    /// named_modules`]・[`nn::summary`](crate::nn::container::summary) が
-    /// 本メソッドから辿るパスと `named_parameters` の平坦名の対応を
-    /// 保つため）。`ModuleList`／`Sequential`（`container.rs`）は
-    /// `"{index}"`、`ModuleDict`（同ファイル）は挿入キー、
-    /// `MultiheadAttention` は `q_proj`／`k_proj`／`v_proj`／
-    /// `out_proj`、`TransformerEncoderLayer` は `self_attn`／`linear1`／
-    /// `linear2`／`norm1`／`norm2` をそれぞれ返す。
+    /// 名前は [`Module::named_parameters`] の接頭辞（`prefixed` ヘルパーの
+    /// 第 1 引数）と**完全一致**させる（[`Module::named_modules`]・
+    /// [`nn::summary`](crate::nn::container::summary) が辿るパスと平坦名の
+    /// 対応を保つため）。例: `ModuleList`／`Sequential` は `"{index}"`、
+    /// `ModuleDict` は挿入キー、`MultiheadAttention` は `q_proj`／`k_proj`／
+    /// `v_proj`／`out_proj`、`TransformerEncoderLayer` は `self_attn`／
+    /// `linear1`／`linear2`／`norm1`／`norm2`。
     ///
-    /// `Rnn`／`Lstm`／`Gru` は `RnnCell`／`LstmCell`／`GruCell` が
-    /// `Module` を実装しないため本メソッドを既定（空）のままとする
-    /// （`named_parameters` が使う `"cell."` 接頭辞はサブモジュール
-    /// パスではない。イシュー #2134 のスコープ判断）。
+    /// `Rnn`／`Lstm`／`Gru` は `RnnCell`／`LstmCell`／`GruCell` が `Module` を
+    /// 実装しないため空のまま（`"cell."` 接頭辞はサブモジュールパスではない）。
     ///
     /// # 既定実装
     ///
@@ -1019,77 +974,36 @@ pub trait Module {
     }
 
     /// この層の子孫を深さ優先（子自身 → その子孫の順）で再帰列挙する
-    /// （PyTorch `Module.named_modules()` 相当。イシュー #2134）。
+    /// （PyTorch `Module.named_modules()` 相当）。
     ///
-    /// # PyTorch からの逸脱（意図的）
+    /// # PyTorch との差（意図的）
     ///
-    /// PyTorch の `named_modules()` はルート自身を空文字列 `""` の
-    /// エントリとして先頭に含めるが、**本メソッドはルート自身を
-    /// 含めない**。理由: ルートを含めるには本メソッド内で `self` を
-    /// `&dyn Module` へ強制する必要があり、それには `Self: Sized`
-    /// 境界が要る。`Self: Sized` を付けると本メソッドは vtable から
-    /// 除外され、[`Box<dyn Module>`] 経由の子孫再帰
-    /// （[`Module::children`] が返す `&dyn Module` に対する再帰呼び
-    /// 出し）ができなくなり trait の object safety が壊れる
-    /// （[`crate::nn::container::ModuleDict`]・`Box<dyn Module>` を
-    /// 保持する既存コンテナ全般が本メソッドを呼べなくなる）。
-    /// ルートを含めたい場合は呼び出し側で `(String::new(), self)` を
-    /// 別途 push すること。
+    /// ルート自身は含めない。含めるには `self` を `&dyn Module` へ強制する
+    /// `Self: Sized` 境界が要り、本メソッドが vtable から外れて
+    /// `Box<dyn Module>` 経由の子孫再帰ができなくなる（object safety が
+    /// 壊れる）ため。含めたい場合は呼び出し側で `(String::new(), self)` を
+    /// push する。パスは `"{parent}.{child}"` で連結する（[`Module::children`]
+    /// の命名契約に従う限り [`Module::named_parameters`] の平坦名と対応する）。
     ///
-    /// パスは `"{parent}.{child}"` で連結する（[`Module::children`]
-    /// の命名契約に従う限り、[`Module::named_parameters`] の平坦名と
-    /// `"{path}.{parameter_name}"` の関係が保たれる）。
+    /// # 循環・重複ノード
     ///
-    /// # 循環・重複ノードの扱い（イシュー #2134 codex-review 指摘。
-    /// PR #2231）
+    /// [`Module::children`] は実装者が `self` や列挙済みの `Module` を返せる。
+    /// ノードの同一性は `(データポインタ, 型名)`（[`Module::type_name`]）で
+    /// 判定し、次の 2 つで安全に打ち切る。
     ///
-    /// [`Module::children`] は trait object を返す性質上、実装者が
-    /// 自身（`self`）や既に列挙済みの `Module` を任意に返せる
-    /// （例: 手書きの循環参照構造）。本メソッドはノードの同一性を
-    /// **`(データポインタ, 型名)` の組**（`type_name` は
-    /// [`Module::type_name`]。`&dyn Module` の vtable を除いた実体
-    /// アドレスとセットで比較する）で判定し、2 種類の追跡を組み合わせて
-    /// 安全に打ち切る:
+    /// 1. 祖先限定の循環検出（常時）: ルートから現在ノードまでの経路上の
+    ///    キーだけをスタックで保持し、既出ノードへは再帰しない。循環構造でも
+    ///    panic しない（`.claude/rules/security.md` A03）。
+    /// 2. 共有 dedup（ZST を除く）: 同じ `Module` が複数の親から共有されても
+    ///    最初の経路でのみ列挙する（PyTorch の memo と同じ）。ZST（`Relu`・
+    ///    `Gelu` 等）は別インスタンスでも dangling address を共有しうるため
+    ///    dedup 対象から外し、1. のみで保護する。
     ///
-    /// 1. **祖先限定の循環検出**（常時・無条件）: ルートから現在ノード
-    ///    までの経路（祖先）上のキーのみをスタックで保持し、経路上に
-    ///    既出のノードへは再帰しない。循環構造でも panic
-    ///    （stack overflow）せず有限の結果を返す（`.claude/rules/
-    ///    security.md` A03・本番経路 panic 禁止の方針に合わせる）。
-    /// 2. **グローバルな共有オブジェクト dedup**（ゼロサイズ型を除く）:
-    ///    経路をまたいだ訪問済み集合も保持し、同じ `Module` が複数の
-    ///    親から共有される場合は最初に到達した経路でのみ列挙する
-    ///    （PyTorch `named_modules()` の memo と同じ契約）。ただし
-    ///    `std::mem::size_of_val` でゼロサイズ（ZST。`Relu`・`Gelu`
-    ///    等フィールドを持たない活性化層）と判定できる子はこの
-    ///    グローバル dedup の対象から除外する。理由: ZST を `Box` へ
-    ///    格納すると、実際には異なるインスタンスであっても複数
-    ///    インスタンスがアロケータの well-known dangling address
-    ///    （`align_of::<T>()` 相当の非 null 定数）を共有しうるため、
-    ///    同じ型どうしなら `(ポインタ, 型名)` キーでも「同一オブジェクト
-    ///    の共有」と「たまたまアドレスが一致した別インスタンス」を
-    ///    区別できない。`Sequential` に同種の ZST 活性化層を複数積んだ
-    ///    場合にグローバル dedup を適用すると後続レイヤーが誤って
-    ///    欠落するため、ZST は祖先限定の循環検出（1.）のみで保護し、
-    ///    常に列挙対象に含める。
-    ///
-    /// **型名を同一性キーに含める理由（イシュー #2134 codex-review／
-    /// Bugbot 指摘・PR #2231 是正）**: データポインタ単独をキーにすると
-    /// 上記 ZST 問題に加え、`MultiheadAttention { q_proj: Linear, ... }`
-    /// のような複合 `Module`（子の最初のフィールドがルート構造体の
-    /// 先頭に配置されうる）で、ルート自身のデータポインタと最初の子
-    /// フィールドのデータポインタが**異なる型でありながら数値としては
-    /// 一致**しうる（Rust のフィールドレイアウトは既定で最適化のため
-    /// 順序保証がないが、先頭フィールドがオフセット 0 に来る配置は
-    /// 珍しくない）。この場合、ポインタ単独の祖先チェックだと最初の子
-    /// （型が異なる別オブジェクト）を「ルート自身の既出」と誤判定して
-    /// 打ち切ってしまい、その子孫ごと丸ごと欠落する（`MultiheadAttention`
-    /// の `q_proj` や `TransformerEncoderLayer` の `self_attn` で実測
-    /// 再現。`crates/autodiff/tests/nn_module_introspection.rs` の
-    /// `named_modules_and_summary_do_not_drop_offset_zero_first_child`
-    /// 参照）。[`Module::type_name`] を組み合わせたキーにすれば、
-    /// アドレスが一致してもルート（`MultiheadAttention`）と子
-    /// （`Linear`）の型名が異なるため誤判定されない。
+    /// 型名をキーに含めるのは、先頭フィールドがオフセット 0 に来る複合
+    /// `Module`（`MultiheadAttention` の `q_proj` 等）で、型違いのルートと
+    /// 最初の子のデータポインタが一致しうるため（ポインタ単独だと子孫ごと
+    /// 欠落する。`crates/autodiff/tests/nn_module_introspection.rs` の
+    /// `named_modules_and_summary_do_not_drop_offset_zero_first_child` 参照）。
     ///
     /// # 既定実装
     ///
@@ -1166,16 +1080,13 @@ pub trait Module {
 }
 
 /// [`Module::named_modules`]・[`crate::nn::container::summary`] が
-/// 共有するノード同一性キー（イシュー #2134。データポインタ単独では
-/// 誤判定しうるため型名を組み合わせる是正は codex-review／Bugbot
-/// 指摘・PR #2231）。「`&dyn Module` の vtable を除いた実体データ
-/// アドレス」と「[`Module::type_name`]」の組。詳細は
-/// [`Module::named_modules`] の「型名を同一性キーに含める理由」節
-/// 参照。
+/// 共有するノード同一性キー（データポインタ単独では誤判定しうるため
+/// 型名を組み合わせる）。「`&dyn Module` の vtable を除いた実体データ
+/// アドレス」と「[`Module::type_name`]」の組。型名をキーに含める理由は
+/// [`Module::named_modules`] の doc 参照。
 pub(crate) type NodeKey = (*const (), &'static str);
 
-/// [`Module::named_modules`] の再帰本体（イシュー #2134。ZST・
-/// offset-0 誤判定是正は codex-review／Bugbot 指摘・PR #2231）。
+/// [`Module::named_modules`] の再帰本体（ZST・offset-0 の誤判定対策を含む）。
 ///
 /// `child`（`&dyn Module`。データポインタが一意に取れるため `self`
 /// とは異なり object safety の制約を受けない）を [`NodeKey`] へ写像
@@ -1306,38 +1217,27 @@ impl Module for Linear {
     }
 
     /// [`Module::forward`]（`Linear::bind(tape).forward(input)`。
-    /// `LinearVars::forward` が `input.matmul(&weight)` → `.add(&bias)`
-    /// と非融合合成する）と **同一の演算列**（`ops.gemm` → `ops.add`）を
-    /// 直接呼ぶ。融合カーネル（`ops.gemm_bias_act`）を使わない理由は
-    /// bit-exactness 契約（`Module::forward_host` doc 参照）: 融合
-    /// epilogue はカーネル内 tiling 次第で加算順序が変わりうるため、
-    /// 旧経路と厳密に同じ累積順序を保証できるのは非融合合成のみ。
-    /// この bit-exactness 契約は本 trait メソッド（汎用 `&dyn BackendOps`
-    /// 向け）に対するもので、CUDA／Metal の融合オーバーライドは非融合
-    /// 合成との bit 一致が未保証のため今後もここを融合へ切り替えない。
+    /// `input.matmul(&weight)` → `.add(&bias)` の非融合合成）と**同一の
+    /// 演算列**（`ops.gemm` → `ops.add`）を直接呼ぶ。
     ///
-    /// **CPU 固定経路の例外（イシュー #1218・`docs/perf/
-    /// cpu-infer-predict-profile.md`）**: CPU 融合カーネル
-    /// （CPU バックエンドクレートの `CpuBackendOps::gemm_bias_act`）は epilogue
-    /// を GEMM 完了後に適用するため非融合合成と bit 完全一致することが
-    /// `crates/backend-cpu/tests/gemm_epilogue_parity.rs` で確認済み。
-    /// `fandhe_ai_facade::compat::sequential::Sequential::predict` の
-    /// CPU 固定 tape 不要経路はこの事実を根拠に `Linear::
-    /// forward_host_with_activation`（`nn/linear.rs`。本メソッドとは別の
-    /// inherent メソッド）を Linear→ReLU 限定で使う。本 trait メソッド
-    /// 自体は汎用バックエンド向けのまま変更しない。
-    ///
-    /// **エラー型の一致契約（review 指摘）**: `Var::matmul`/`add`（tape
-    /// 経路。`var.rs`）は shape 不整合を `gemm_out_shape`/
-    /// `broadcast_shape` で `ops.gemm`/`ops.add` 呼び出し**前**に検査し
-    /// `AutodiffError::Shape` として返す。本メソッド（tape 不要経路）が
-    /// この事前検査を省いて `ops.gemm`/`ops.add` の `?` に任せると、同じ
-    /// shape 不整合が `BackendError::ShapeMismatch` 経由の
-    /// `AutodiffError::Backend` として返り、`compat::Sequential::predict`
-    /// のフォールバック判定対象外の経路で `AutodiffError` の variant が
-    /// 呼び出し元から見て変わってしまう（旧経路と新経路で同じ入力が
-    /// 異なるエラー variant を返す）。それを避けるため、tape 経路と
-    /// 同じ関数で同じ順序に事前検査してから `ops` を呼ぶ。
+    /// - 融合カーネル（`ops.gemm_bias_act`）を使わない理由: bit-exactness
+    ///   契約（`Module::forward_host` doc 参照）。融合 epilogue は tiling
+    ///   次第で加算順序が変わりうるため、同じ累積順序を保証できるのは
+    ///   非融合合成のみ。CUDA／Metal の融合オーバーライドも非融合合成との
+    ///   bit 一致が未保証のため、ここを融合へ切り替えない。
+    /// - CPU 固定経路の例外（`docs/perf/cpu-infer-predict-profile.md`）:
+    ///   CPU 融合カーネルは epilogue を GEMM 完了後に適用するため非融合
+    ///   合成と bit 完全一致する（`crates/backend-cpu/tests/
+    ///   gemm_epilogue_parity.rs`）。`fandhe_ai_facade::compat::sequential::
+    ///   Sequential::predict` の CPU 固定 tape 不要経路は
+    ///   `Linear::forward_host_with_activation`（`nn/linear.rs`）を
+    ///   Linear→ReLU 限定で使う。
+    /// - エラー型: tape 経路（`var.rs` の `Var::matmul`/`add`）は shape 不整合を
+    ///   `gemm_out_shape`/`broadcast_shape` で `ops.gemm`/`ops.add` 呼び出し前に
+    ///   検査し `AutodiffError::Shape` として返す。事前検査を省いて `ops` の `?`
+    ///   に任せると `BackendError::ShapeMismatch` 経由の `AutodiffError::Backend`
+    ///   になる。本メソッドも同じ関数・同じ順序で事前検査してから `ops` を呼び、
+    ///   同じ入力が経路によって異なる variant を返さないようにする。
     fn forward_host(
         &self,
         ops: &dyn BackendOps,
@@ -2537,8 +2437,7 @@ impl Module for AdaptiveMaxPool2d {
             .map_err(AutodiffError::Shape)?;
         // tape 経路（`AdaptiveMaxPool2d::forward` →
         // `adaptive_max_pool_ops::adaptive_max_pool2d`）と同じ
-        // `H·W <= i32::MAX` 索引範囲検査（codex-review・Cursor Bugbot
-        // 指摘・イシュー #2160。索引は `i32` のため）。
+        // `H·W <= i32::MAX` 索引範囲検査（索引は `i32` のため）。
         crate::adaptive_max_pool_ops::check_max_index_range(
             in_shape.get(2).copied().unwrap_or(0),
             in_shape.get(3).copied().unwrap_or(0),
@@ -2580,8 +2479,7 @@ impl Module for AdaptiveMaxPool1d {
         let (n, c, l) = (in_shape[0], in_shape[1], in_shape[2]);
         // tape 経路（`AdaptiveMaxPool1d::forward` →
         // `adaptive_max_pool_ops::adaptive_max_pool1d`）と同じ
-        // `l <= i32::MAX` 索引範囲検査（`h=1` 固定のため `hw == l`。
-        // codex-review・Cursor Bugbot 指摘・イシュー #2160）。
+        // `l <= i32::MAX` 索引範囲検査（`h=1` 固定のため `hw == l`）。
         crate::adaptive_max_pool_ops::check_max_index_range(1, l)?;
         let x4 = input
             .contiguous()
@@ -2632,9 +2530,7 @@ impl Module for GlobalPool {
                     GlobalPoolMode::Max => {
                         // tape 経路（`GlobalPool::forward` →
                         // `adaptive_max_pool_ops::adaptive_max_pool2d`）と
-                        // 同じ `H·W <= i32::MAX` 索引範囲検査
-                        // （codex-review・Cursor Bugbot 指摘・イシュー
-                        // #2160）。
+                        // 同じ `H·W <= i32::MAX` 索引範囲検査。
                         crate::adaptive_max_pool_ops::check_max_index_range(
                             in_shape.get(2).copied().unwrap_or(0),
                             in_shape.get(3).copied().unwrap_or(0),
@@ -2659,8 +2555,7 @@ impl Module for GlobalPool {
                 // tape 経路（`GlobalPool::forward` →
                 // `adaptive_max_pool_ops::adaptive_max_pool1d`）と同じ
                 // `l <= i32::MAX` 索引範囲検査（`h=1` 固定のため
-                // `hw == l`。codex-review・Cursor Bugbot 指摘・イシュー
-                // #2160）。`x4` の contiguous 化・reshape（`input` の
+                // `hw == l`）。`x4` の contiguous 化・reshape（`input` の
                 // 前処理）より前に検査を完了させる（`Var::
                 // adaptive_avg_pool1d` 等の規律と同型。孤立 view
                 // ノードを残さない）。
@@ -3261,9 +3156,7 @@ fn batch_norm_forward_host(
     // （両方 `None`）構成ではその経路が無い。`core.update_running_stats`
     // （train 分岐。長さ `num_features` の running stats と `zip` する）
     // へ長さ `c` の batch 統計が渡る前に、ここで明示検査する
-    // （codex-review P1・Cursor Bugbot 指摘。イシュー #1732 fix
-    // ループ。`nn::batch_norm::BatchNormCore::forward_var` と同型の
-    // 検査）。
+    // （`nn::batch_norm::BatchNormCore::forward_var` と同型の検査）。
     require_same_shape(&[c], &[core.num_features()])?;
     if let Some(w) = core.weight() {
         require_same_shape(w.shape(), &[c])?;
@@ -3352,7 +3245,7 @@ impl Module for BatchNorm1d {
 
     /// [`Module::set_parameter`] の実装。`BatchNormCore::set_parameter`
     /// （`nn/batch_norm.rs`）へ委譲する（`LayerNorm::set_parameter` と
-    /// 同型。PR #1874 codex-review P1・Cursor Bugbot Medium 是正）。
+    /// 同型）。
     fn set_parameter(&mut self, name: &str, value: Tensor<f32>) -> Result<(), AutodiffError> {
         self.core.set_parameter(name, value)
     }
@@ -3620,7 +3513,7 @@ impl Module for Embedding {
     /// （trait doc 参照）。[`Module::supports_forward_host`] を `false`
     /// へオーバーライドし、`compat::Sequential::predict` の tape 不要
     /// 経路が本層で `Unsupported` に当たる前に全層を事前判定できる
-    /// ようにする（イシュー #1760・Cursor Bugbot 指摘是正）。
+    /// ようにする。
     fn supports_forward_host(&self) -> bool {
         false
     }
@@ -3860,7 +3753,7 @@ mod tests {
         ));
     }
 
-    /// Cursor Bugbot 指摘（PR #1664）の回帰検証用モック: `softmax`／
+    /// 回帰検証用モック: `softmax`／
     /// `log_softmax` が入力と異なる shape を返す不正なバックエンドを
     /// 模す（他のメソッドは非到達のため `unreachable!` でよい）。
     /// `Var::softmax`（`var.rs`）はこの契約違反を `ShapeMismatch` で
@@ -4084,7 +3977,7 @@ mod tests {
         // 同型の欠落——affine なし構成では `weight`／`bias` 経由の
         // `c == num_features` 間接検証が働かないため、明示検査を
         // `require_same_shape(&[c], &[core.num_features()])` で追加
-        // 済み（codex-review P1 指摘・イシュー #1732 fix ループ）。
+        // 済み。
         // num_features=3 に対し c=2 の入力を渡し、panic せず型付き
         // エラーで拒否されることを確認する。
         use crate::nn::batch_norm::{BATCH_NORM_DEFAULT_EPS, BATCH_NORM_DEFAULT_MOMENTUM};
@@ -4102,7 +3995,7 @@ mod tests {
         assert_eq!(bn.core.num_batches_tracked(), 0);
     }
 
-    /// codex-review 指摘（PR #1875）の回帰テスト用モック: `named_parameters`
+    /// 回帰テスト用モック: `named_parameters`
     /// はオーバーライドするが `set_parameter` は既定実装（常に `Err`）の
     /// まま残した「半分だけ実装した」外部 `Module`。`Module::set_parameter`
     /// doc「オーバーライド指針」に反する構成だが、[`ModuleList`] 等の
@@ -4188,8 +4081,7 @@ mod tests {
         assert_eq!(half.param.contiguous().as_slice().unwrap(), &[1.0f32, 2.0]);
     }
 
-    // `BatchNorm1d`／`BatchNorm2d::set_parameter`（PR #1874 codex-review
-    // P1・Cursor Bugbot Medium 是正・イシュー #1732）の回帰テスト。
+    // `BatchNorm1d`／`BatchNorm2d::set_parameter` の回帰テスト。
     // `named_parameters` はオーバーライド済みだが `set_parameter` が
     // 既定実装（常に `Err`）のままだと、affine ありの層でも自身の
     // `state_dict()` を `load_state_dict()` へ渡すだけで失敗していた
