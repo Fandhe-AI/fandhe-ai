@@ -1,14 +1,8 @@
-//! `rfft`・`irfft`・`fft`・`ifft`・`stft`・`istft` の自由関数（イシュー #2631・
-//! #2632・#2633・親 #2630「FFT」。ルート #2499 Phase 4）。
+//! `rfft`・`irfft`・`fft`・`ifft`・`stft`・`istft` の自由関数（`docs/autodiff-fft-ops-decision.md`）。
 //!
-//! **facade 非公開（保留）**: 公開形（`Var::rfft`／`Var::irfft`／`Var::fft`／
-//! `Var::ifft`／`Var::stft`／`Var::istft` の委譲メソッドと `FftNorm`・
-//! `StftOptions`・`IstftOptions`・`StftPadMode` の再エクスポート）は未承認で、
-//! 承認依頼は #2677
-//! （公開自体は承認後の #2678）。本モジュールは内部クレート限定の入口で、
-//! `Var` に inherent メソッドを足さない。保留は `crates/facade/src/lib.rs`
-//! の `FftOpsHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の
-//! 否定ガードが機械的に固定する（`docs/autodiff-fft-ops-decision.md`）。
+//! **公開状況**: `Var::{rfft,irfft,fft,ifft,stft,istft}` と `FftNorm`・`StftPadMode`・`StftOptions`・
+//! `IstftOptions`（クレートルート）が公開済み。本モジュール自体は facade から再エクスポートしない
+//! （承認: ルート #2499 の issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
 //!
 //! **PyTorch 相当**（`docs/autodiff-fft-ops-decision.md` §1）:
 //!
@@ -43,13 +37,8 @@
 //! downcast（`fandhe_ai_tensor_core::fft` のモジュール doc が正。直接 DFT
 //! のため 1 レーンあたり O(n²)）。非有限入力は拒否せず伝播する
 //! （PyTorch と同じ。linalg 系の「非有限は `InvalidArgument`」とは異なる）。
-//! 高階微分（`create_graph`）は `rfft`／`irfft`／`fft`／`ifft`（イシュー #3086・決定記録 §30）と
-//! `stft`／`istft`（イシュー #3804・§42・§63。随伴 Op 対。後半は `*_from_resolved`）が対象。activation checkpoint・f64 自動微分経路は
-//! 対象外。
-//!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{rfft,irfft,fft,ifft,stft,istft}` と `FftNorm`・`StftPadMode`・`StftOptions`・`IstftOptions`（クレートルート）。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! 高階微分（`create_graph`）は `rfft`／`irfft`／`fft`／`ifft` と `stft`／`istft`（随伴 Op 対。後半は
+//! `*_from_resolved`）が対象。activation checkpoint・f64 自動微分経路は対象外。
 
 use fandhe_ai_tensor_core::fft::{self, FftLayout, IstftParams, StftParams};
 use fandhe_ai_tensor_core::{BackendError, FftNorm, ShapeError, StftPadMode, Tensor};
