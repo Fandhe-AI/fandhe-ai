@@ -519,68 +519,29 @@ pub const RMSNORM_DW_REDUCE_BLOCK_DIM: u32 = 256;
 #[allow(dead_code)]
 pub const RMSNORM_DW_REDUCE_BATCH: u32 = 4;
 
-/// weight gradient の split-K 二段リダクション（イシュー #597）:
-/// 第 1 カーネル。[`RMSNORM_BWD_DW_F32`]（列 1 スレッドが `rows` 全体を
-/// serial 蓄積）の行方向並列度 1 という限界を、行（`rows`）方向を
-/// `num_blocks`（`blockIdx.y`）個の CTA へ分割することで解消する。
+/// weight gradient の split-K 二段リダクションの第 1 カーネル。
+/// [`RMSNORM_BWD_DW_F32`] の並列度の限界を、行（`rows`）方向を `num_blocks`
+/// （`blockIdx.y`）個の CTA へ分割して解消する。
 ///
-/// # 参照実装（TileKernels engram gate カーネル）との対応付け
+/// 各 `(col_tile, b)` の CTA は行範囲 `[b*rows_per_block, min((b+1)*rows_per_block, rows))`
+/// （`rows_per_block = ceil(rows / num_blocks)`）をレジスタ `acc` に蓄積し、最後に
+/// 1 回だけ `dw_partial[b*hidden + i] = acc` を書く（atomics 不使用。書き手が
+/// 一意で決定的）。`acc` と `dw_partial` は `double`（個々の積和の `fma` 契約は
+/// [`RMSNORM_BWD_DW_F32`] と同じ）。`rows=8192` 等に渡る `float` 逐次和は、GPU の
+/// `fmaf` 蓄積と CPU 参照の `mul_add` 蓄積で縮約順序が違い、相殺を含む要素で
+/// 誤差が支配的になるため、本カーネル（ブロック内部分和）と
+/// [`RMSNORM_BWD_DW_REDUCE_F32`]（ブロック間縮約）の両方を `double` にした。
+/// `float` への downcast は縮約カーネルの epilogue の 1 回だけ（中間で downcast
+/// すると精度が落ちる。実測は `docs/perf/cuda-parity-baseline.md` §9.8）。
 ///
-/// 参照実装は `[num_blocks, ...]` 形状の部分和バッファを書き出し、第 2
-/// カーネルで縮約する 2 段構成を取る。本カーネルはその第 1 段に相当し、
-/// 各 `(col_tile, b)` の CTA が担当する行範囲
-/// `[b*rows_per_block, min((b+1)*rows_per_block, rows))`
-/// （`rows_per_block = ceil(rows / num_blocks)`）を **レジスタ `acc` で
-/// 蓄積し、最後に 1 回だけ** `dw_partial[b*hidden + i] = acc` を
-/// 書く（atomics 不使用。各 `(b, i)` の書き手 CTA は一意のため決定的）。
-/// `acc` は `double` アキュムレータ（§9.8 追補。個々の積和自体は
-/// [`RMSNORM_BWD_DW_F32`] と同じ `fma` の FMA 契約を保つが、精度は
-/// `float` から `double` へ引き上げた。`dw_partial` バッファ自体も
-/// `double`。理由は本カーネルのドキュメンテーションコメント「精度契約
-/// （§9.8 追補）」節を参照）。
-///
-/// # §3.1 連鎖則対応付け（設計判断）
-///
-/// 参照実装は重みが 2 因子（`wh`・`we`）で縮約 epilogue に連鎖則の乗算が
-/// 残るが、本リポジトリの RMSNorm は単一重み `w`
-/// （`out = x·rstd ⊙ w`）であり、連鎖則係数 `rstd[row]` は**行ごとの
-/// スカラー**である。よって連鎖則は列方向の後置演算にはならず、本カーネル
-/// （行方向蓄積）のレジスタ加算へ直接融合するしかない
-/// （`acc = fmaf(dy·rstd, x, acc)`）。中間の正規化済みテンソルは HBM へ
-/// 一切書かない（イシュー #596 の recompute-in-backward 契約を split-K化後も
-/// 維持する）。
-///
-/// # 末尾要素ブロックの扱い（REQ-8・決定的性）
-///
-/// `b*rows_per_block >= rows` となる末尾 block（`num_blocks` が `rows` を
-/// 割り切らない場合に生じる）は行範囲が空になるが、`acc = 0.0f` の
-/// まま**無条件に** `dw_partial` へ書く（早期 return や条件付き書き出しに
-/// しない）。これにより `dw_partial` の全要素が必ず書かれることを保証し、
-/// `alloc_zeros` のゼロ初期化に依存しない（ホスト側の未初期化読み出しを
-/// 防ぐ fail-closed な設計）。
-///
-/// # ループ添字のオーバーフロー安全性
-///
-/// `row_start`／`row_end`／`idx` は `long long`（本ファイル冒頭コメント
-/// 「ループ添字のオーバーフロー安全性」と同じ理由。`rows`／`num_blocks`
-/// は `int` の乗算前に `long long` へ昇格する）。
-/// # 精度契約（§9.8 追補・イシュー #1102）
-///
-/// GB10 実機再検証（PR #1120 コミット `0db80f6`）で、forward `rstd` の
-/// `double` 化（§9.7）だけでは `rmsnorm_backward_dw_split_matches_cpu_
-/// across_shapes` の旧ケース `(rows=8192, hidden=4096, num_blocks=1)` の
-/// FAIL が解消しないことが判明した（`fail_count=5/4096`・
-/// `max_rel_err=1.345e-2` — `rstd` 化前より相対誤差が拡大）。原因は
-/// `rows=8192` に渡る dw の `float32` 逐次和（GPU: 本カーネルの `fmaf`
-/// 蓄積／CPU 参照: `mul_add` 蓄積）の縮約順序差が、相殺を含む要素で
-/// 支配的な誤差になったことによる。このため本カーネル（ブロック内部分和）
-/// と [`RMSNORM_BWD_DW_REDUCE_F32`]（ブロック間縮約）の両方を `double`
-/// アキュムレータ化した（`dw_partial` バッファ自体も `double`。中間の
-/// `float` downcast を挟むと精度低下を招くため）。`float` への downcast
-/// は縮約カーネルの epilogue（最終 `dw[col]` 書き出し）1 回のみに限定
-/// する。詳細な実測・性能影響見積もりは `docs/perf/
-/// cuda-parity-baseline.md` §9.8 を参照。
-///
+/// - 連鎖則: `rstd[row]` は行ごとのスカラーで列方向の後置演算にできないため、
+///   行方向蓄積へ直接融合する（`acc = fmaf(dy·rstd, x, acc)`）。正規化済み
+///   テンソルは HBM へ書かない（recompute-in-backward）。
+/// - 末尾要素ブロックの扱い: `b*rows_per_block >= rows` で行範囲が空でも `acc = 0.0f` を
+///   無条件に `dw_partial` へ書く（`alloc_zeros` に依存せず、未初期化読み出しを
+///   防ぐ fail-closed）。
+/// - 添字: `row_start`／`row_end`／`idx` は `long long`（本ファイル冒頭と同じ
+///   理由。`rows`／`num_blocks` は乗算前に昇格する）。
 pub const RMSNORM_BWD_DW_PARTIAL_F32: &str = r#"
 extern "C" __global__ void rmsnorm_bwd_dw_partial_f32(
     const float* __restrict__ x,
@@ -628,41 +589,22 @@ extern "C" __global__ void rmsnorm_bwd_dw_partial_f32(
 }
 "#;
 
-/// weight gradient の split-K 二段リダクション（イシュー #597）:
-/// 第 2 カーネル。[`RMSNORM_BWD_DW_PARTIAL_F32`] が書いた
-/// `[num_blocks, hidden]` 形状の部分和バッファを `num_blocks` 次元方向に
-/// 縮約し、最終 `dw` を **1 回だけ** HBM へ書く（縮約結果を HBM へ書いて
-/// 読み戻す第 3 パスを作らない。§3.1 の epilogue 融合方針）。
+/// weight gradient の split-K 二段リダクションの第 2 カーネル。
+/// [`RMSNORM_BWD_DW_PARTIAL_F32`] が書いた `[num_blocks, hidden]` の部分和を
+/// `num_blocks` 方向に縮約し、最終 `dw` を 1 回だけ HBM へ書く（縮約結果を
+/// 書いて読み戻す第 3 パスを作らない）。
 ///
-/// # 2 段パイプライン（受け入れ基準 3）
+/// `num_blocks` を [`RMSNORM_DW_REDUCE_BATCH`] 個ずつのバッチに分け、静的 smem
+/// double buffer `smem[2][RMSNORM_DW_REDUCE_BATCH][RMSNORM_DW_REDUCE_BLOCK_DIM]`
+/// （8 KiB）で「次バッチの global ロード発行 → 今バッチ加算 → バッファ入替」を
+/// 回す。範囲外（`b >= num_blocks`）は `0.0f` 充填で手動ガードする（REQ-8）。
 ///
-/// `num_blocks` を [`RMSNORM_DW_REDUCE_BATCH`] 個ずつのバッチに分け、
-/// 静的 smem double buffer `smem[2][RMSNORM_DW_REDUCE_BATCH][
-/// RMSNORM_DW_REDUCE_BLOCK_DIM]`（8 KiB）で「次バッチの global ロードを
-/// レジスタ経由で発行してから今バッチの加算を行う」順に進める（プロローグで
-/// バッチ 0 をロード → ループ内で「次バッチロード発行 → 今バッチ加算 →
-/// バッファ入替」を繰り返す）。範囲外バッチ要素（`b >= num_blocks`）は
-/// `0.0f` 充填で手動ガードする（REQ-8）。
-///
-/// # smem の役割（1 スレッド = 1 列という本カーネル構成に固有の注記）
-///
-/// 1 スレッドが 1 列（`col`）を担当し、各スレッドは自分の `col` に対応する
-/// `smem[*][*][threadIdx.x]` スロットのみを読み書きする。**スレッド間で
-/// smem を共有しない**（参照実装〈TileKernels engram gate カーネル〉は
-/// `b` 次元をスレッド次元へ割る変種でスレッド間共有が生じるが、本カーネル
-/// の列並列構成ではその前提が成立しない）。したがって本カーネルの
-/// `__syncthreads()` はスレッド間データ競合の防止としては pass-through
-/// （各スレッドが自分のスロットのみを触るため理論上は不要）であり、
-/// 実際のロード/加算オーバーラップは「次バッチの global ロード命令を
-/// 今バッチの加算命令より先に発行する」というプログラム順序（コンパイラ・
-/// スケジューラによる命令レベル並列性）に由来する。受け入れ基準 3
-/// （2 段パイプライン・smem double buffer）を文字通り満たすため smem
-/// 構成自体は維持するが、この非自明な前提を記録する（`code-comment-
-/// style.md`: 非自明な前提を書く）。
-///
-/// # ループ添字のオーバーフロー安全性
-///
-/// `col` は `long long`（本ファイル冒頭コメントと同じ理由）。
+/// 1 スレッド = 1 列で、各スレッドは自分の `smem[*][*][threadIdx.x]` だけを
+/// 読み書きし、スレッド間で smem を共有しない。そのため `__syncthreads()` は
+/// データ競合防止としては不要（pass-through）で、ロードと加算のオーバーラップは
+/// 「次バッチのロード命令を先に発行する」プログラム順に由来する。2 段パイプ
+/// ライン（受け入れ基準 3）を満たすため smem 構成は維持する。
+/// `col` は `long long`（本ファイル冒頭と同じ理由）。
 pub const RMSNORM_BWD_DW_REDUCE_F32: &str = r#"
 extern "C" __global__ void rmsnorm_bwd_dw_reduce_f32(
     const double* __restrict__ dw_partial,
@@ -820,14 +762,11 @@ mod tests {
     /// 宣言されていることをソース文字列に対して検査する（本ファイル
     /// 冒頭コメント「ループ添字のオーバーフロー安全性」参照）。
     ///
-    /// `hidden`／`rows` は `i32::MAX` まで許容され（`rmsnorm.rs::
-    /// validate_rmsnorm_launch`）、実機で `hidden == i32::MAX` を実行する
-    /// には行あたり約 8 GiB のバッファが要るため決定的な実行検証は
-    /// 非現実的（実機依存の `#[ignore]` テストの対象にもしない）。
-    /// 代わりに、オーバーフロー安全性の根拠となる「添字が `int` へ縮退
-    /// していない」ことをソース文字列上で回帰検出する。1 パス・2 パス
-    /// 双方のカーネルで 3 種の添字（`row`／`base`／`i`）を検査する
-    /// （codex-review 指摘・PR #706 レビュー r3793473231 相当）。
+    /// `hidden`／`rows` は `i32::MAX` まで許容される（`rmsnorm.rs::
+    /// validate_rmsnorm_launch`）が、`hidden == i32::MAX` の実行には行あたり
+    /// 約 8 GiB のバッファが要り決定的な実行検証は非現実的。代わりに、
+    /// 添字が `int` へ縮退していないことをソース文字列上で回帰検出する
+    /// （1 パス・2 パス双方のカーネルで `row`／`base`／`i` を検査する）。
     #[test]
     fn onepass_and_twopass_loop_indices_are_declared_long_long() {
         for src in [RMSNORM_F32_ONEPASS, RMSNORM_F32_TWOPASS] {
@@ -944,11 +883,9 @@ mod tests {
         }
     }
 
-    /// 精度契約の精密化（§9.10 追補・イシュー #1102。codex-review 指摘・
-    /// PR #1120）: dw の行方向勾配縮約は要素積を `float` で確定してから
-    /// `double` へ昇格する契約（本ファイル冒頭コメント「精度契約
-    /// （§9.10 追補）」参照）。`(double)dyv * (double)r` のように要素を
-    /// 先に `double` へ昇格してから積を取る形（forward の二乗和専用の
+    /// dw の行方向勾配縮約は要素積を `float` で確定してから `double` へ昇格
+    /// する契約（本ファイル冒頭コメント参照）。`(double)dyv * (double)r` の
+    /// ように要素を先に昇格してから積を取る形（forward の二乗和専用の
     /// 例外パターン）への後退を検出する。
     #[test]
     fn dw_kernels_finalize_element_product_in_f32_before_double_accumulation() {
@@ -1001,9 +938,8 @@ mod tests {
     fn split_k_dw_reduce_loop_index_is_declared_long_long() {
         let src = RMSNORM_BWD_DW_REDUCE_F32;
         // 外側ループは `base`（ブロック内全スレッド共通）で継続判定する
-        // （codex-review P0 修正・PR #716。本ファイル冒頭「divergent
-        // barrier」コメント参照）。`col` は `base + tid` から `long long`
-        // で導出される。
+        // （カーネル内のコメント参照）。`col` は `base + tid` から
+        // `long long` で導出される。
         assert!(
             src.contains(
                 "for (long long base = (long long)blockIdx.x * blockDim.x; base < hidden;"
@@ -1012,13 +948,10 @@ mod tests {
         assert!(src.contains("long long col = base + tid;"));
     }
 
-    /// `__syncthreads()` を含む外側ループの継続条件が `tid`（スレッド
-    /// 固有の値）に依存しないことを検査する（codex-review P0 指摘・
-    /// PR #716「部分ブロックが `__syncthreads()` に到達せずカーネルが
-    /// 停止する」の回帰防止）。修正前は `col < hidden` という tid 依存の
-    /// 条件でループ本体（バリアを含む）への進入可否が決まっており、
-    /// `hidden` がブロック幅未満の部分ブロックでスレッド間の到達回数が
-    /// 不一致になっていた。
+    /// `__syncthreads()` を含む外側ループの継続条件が `tid`（スレッド固有の
+    /// 値）に依存しないことを検査する。`col < hidden` のような tid 依存条件
+    /// だと、`hidden` がブロック幅未満の部分ブロックでスレッド間のバリア
+    /// 到達回数が不一致になりカーネルが停止する。
     #[test]
     fn split_k_dw_reduce_outer_loop_condition_is_block_uniform() {
         let src = RMSNORM_BWD_DW_REDUCE_F32;
@@ -1040,16 +973,12 @@ mod tests {
         assert!(src.contains("dw_partial[(long long)b * (long long)hidden + i] = acc;"));
     }
 
-    /// ソース中の `needle[` の各出現について、対応する `]` の直後
-    /// （空白を読み飛ばした先）が代入演算子 `=`（`==` 等の比較演算子は
-    /// 除く）であるかどうかを走査し、代入箇所（`needle[<式>] = ...`）の
-    /// 個数を返す。添字式中に `[`／`]` を含む可能性（本カーネルには
-    /// ないが将来の変更に備える）を考慮し、括弧の対応を数えて閉じ括弧
-    /// を特定する（Bugbot 指摘・PR #716: 旧実装は
-    /// `dw_partial[...] = `（`...` はリテラルの 3 文字）という実カーネル
-    /// コードに存在しない文字列をそのまま `contains` していたため、
-    /// 実際に `dw_partial[<式>] = <式>;` という書き戻しが混入しても
-    /// 常に真になり回帰を検知できない vacuous check になっていた）。
+    /// ソース中の `needle[` の各出現について、対応する `]` の直後（空白を
+    /// 読み飛ばした先）が代入演算子 `=`（`==` 等の比較演算子は除く）かを
+    /// 走査し、代入箇所（`needle[<式>] = ...`）の個数を返す。添字式中の
+    /// `[`／`]` に備えて括弧の対応を数え、閉じ括弧を特定する。実カーネルに
+    /// 存在しない文字列を `contains` するだけでは常に真になる（vacuous
+    /// check）ため、この走査で代入の混入を検出する。
     fn count_bracket_assignments(src: &str, needle: &str) -> usize {
         let bytes = src.as_bytes();
         let mut count = 0;
