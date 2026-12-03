@@ -4,7 +4,7 @@
 //! # 役割と呼び出し文脈
 //! `MetalContext::dispatch_sync`（encode → commit → `waitUntilCompleted`）へ中身が空の encoder を渡し、
 //! コマンドバッファ 1 本の生成・commit・完了待ちだけの壁時間を取る。結果は `docs/perf/train-step-phase-breakdown.md`
-//! §18 で、同期回数（11/7/7 の wait 回数）× 固定費による「同期で説明できる時間」の見積りに使う。
+//! §18 で、同期回数（11/7/7 の wait 回数）× 固定費による「同期で説明できる時間」の見積りに使う（後続 #3195 の判断材料）。
 //! 実カーネルを伴う同期を代表しない可能性があるため、`infer_fixed_cost_diag`（wall − GPU busy）と併記して読む。
 //!
 //! # 契約
