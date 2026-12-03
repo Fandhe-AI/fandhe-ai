@@ -1,22 +1,15 @@
-//! イシュー #594: online softmax 順伝播カーネル（NVRTC・log2(e) 事前
-//! スケール + exp2f・補正係数スキップ・境界マスク）の CPU-CUDA 数値一致
-//! 検証。
+//! イシュー #594: online softmax 順伝播カーネル（NVRTC・log2(e) 事前スケール + exp2f・補正係数スキップ・境界マスク）の
+//! CPU-CUDA 数値一致検証。
 //!
-//! `rmsnorm_parity.rs`（#592）と同じ構成方針を踏襲する: 環境適応スモーク
-//! （属性なし。通常 CI で実行し、CUDA 非搭載環境では
-//! `fandhe_ai_backend_cuda::CudaError::DriverUnavailable`／`NvrtcUnavailable` を
-//! 確認して panic しないことのみ検証）と、実機必須の形状網羅・極値入力
-//! （`#[ignore]`。DGX Spark GB10 等）を分離する。判定式・許容誤差は
-//! 再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照とする
-//! （`.claude/rules/coding-rust.md`）。
+//! `rmsnorm_parity.rs`（#592）と同じ構成: 環境適応スモーク（属性なし。通常 CI で実行し、CUDA 非搭載環境では
+//! `fandhe_ai_backend_cuda::CudaError::DriverUnavailable`／`NvrtcUnavailable` を確認して panic しないことのみ検証）と、
+//! 実機必須の形状網羅・極値入力（`#[ignore]`。DGX Spark GB10 等）を分離する。判定式・許容誤差は再定義せず
+//! `fandhe_ai_backend_cpu::parity` を唯一の参照とする（`.claude/rules/coding-rust.md`）。
 //!
-//! CPU 参照実装は本ファイル内のテスト専用関数（自然指数 `f32::exp` を
-//! 使う素朴な max-sub-exp-sum-div 実装）である。`onnx-interop` 側の素朴
-//! softmax 実装との突き合わせは、`backend-cuda` の dev-dependencies へ
-//! 新規の外部依存（advisor 指摘: workspace 内クレートであっても
-//! `Cargo.toml`/`Cargo.lock` の変更は本イシューの「依存追加なし」契約と
-//! 衝突しうるため安全側に見送る）を追加しないスコープ判断により本イシュー
-//! では対象外とする（out-of-scope-tracking.md 対象。実装計画 §8 相当）。
+//! CPU 参照実装は本ファイル内のテスト専用関数（自然指数 `f32::exp` を使う素朴な max-sub-exp-sum-div 実装）。
+//! `onnx-interop` 側の素朴 softmax 実装との突き合わせは、`backend-cuda` の dev-dependencies へ新規の外部依存
+//! （`Cargo.toml`/`Cargo.lock` の変更は「依存追加なし」契約と衝突しうる）を追加しないため対象外とする
+//! （out-of-scope-tracking.md 対象）。
 //!
 //! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
 //!
@@ -68,12 +61,9 @@ fn assert_softmax_parity(softmax: &CudaSoftmax, seed: u64, rows: usize, cols: us
     );
 }
 
-/// 環境適応スモーク（属性なし。通常 CI で実行）。`rmsnorm_parity.rs::
-/// rmsnorm_parity_smoke_env_adaptive` と同じ分岐パターン: 環境不在を表す
-/// 既知の variant（`DriverUnavailable`／`NvrtcUnavailable`）のみを早期
-/// return の対象とし、それ以外は `panic!` する（CUDA/NVRTC が利用可能な
-/// CI 環境で実際のバグが握りつぶされないようにする。codex-review 指摘・
-/// PR #706 レビュー r3793473253 と同じ方針）。
+/// 環境適応スモーク（属性なし。通常 CI で実行）。`rmsnorm_parity.rs::rmsnorm_parity_smoke_env_adaptive` と同じ分岐パターン:
+/// 環境不在を表す既知の variant（`DriverUnavailable`／`NvrtcUnavailable`）のみを早期 return の対象とし、それ以外は
+/// `panic!` する（CUDA/NVRTC が利用可能な CI 環境で実際のバグが握りつぶされないようにする）。
 #[test]
 fn softmax_parity_smoke_env_adaptive() {
     let device = match CudaDevice::new(0) {
@@ -177,12 +167,9 @@ fn softmax_numerically_stable_for_extreme_inputs() {
         "softmax output must sum to ~1.0, got {sum}"
     );
 
-    // `±f32::MAX` 付近（イシュー #594 PR #712 codex-review 指摘・P1
-    // 修正の直接的な回帰テスト）。旧実装は `raw * scale`（`scale =
-    // log2(e)`）を最大値減算より先に行っていたため、`f32::MAX` のような
-    // 有限な極値が `+Inf` へオーバーフローし、続く `exp2f(Inf - Inf) =
-    // NaN` が発生していた（`kernels_softmax.rs` 冒頭コメント「`log2(e)`
-    // 事前スケール」参照）。
+    // `±f32::MAX` 付近の回帰テスト。`raw * scale`（`scale = log2(e)`）を最大値減算より先に行うと、`f32::MAX` のような
+    // 有限な極値が `+Inf` へオーバーフローし、続く `exp2f(Inf - Inf) = NaN` が発生する
+    // （`kernels_softmax.rs` 冒頭「`log2(e)` 事前スケール」参照）。
     let f32_max_x: Vec<f32> = vec![f32::MAX, f32::MAX, 0.0, -f32::MAX];
     let out = softmax
         .run_softmax_f32(&f32_max_x, 1, 4)
@@ -203,13 +190,9 @@ fn softmax_numerically_stable_for_extreme_inputs() {
         "±f32::MAX input: tied maxima should each get ~0.5, got {out:?}"
     );
 
-    // 全要素が `-f32::MAX`（境界マスク値そのもの。イシュー #594 PR #712
-    // codex-review 指摘・Cursor Bugbot 指摘・P1 の直接的な回帰テスト）。
-    // 旧実装は `m` の初期値を有限マージン値（`-0.875 * f32::MAX`）に
-    // していたため、行の全要素がこのマージン値未満（`-f32::MAX` は
-    // `-0.875 * f32::MAX` より小さい）の場合に `m` が一度も更新されず
-    // `l == 0` のまま `inv_l == Inf`・出力が `0 * Inf == NaN` になって
-    // いた（`kernels_softmax.rs` 冒頭コメント「境界マスク定数」参照）。
+    // 全要素が `-f32::MAX`（境界マスク値そのもの）の回帰テスト。`m` の初期値を有限マージン値
+    // （`-0.875 * f32::MAX`）にすると、行の全要素がそれ未満の場合に `m` が一度も更新されず `l == 0` のまま
+    // `inv_l == Inf`・出力が `0 * Inf == NaN` になる（`kernels_softmax.rs` 冒頭「境界マスク定数」参照）。
     // 一様分布（`1/cols`）になるはずの正規の入力である。
     let all_min_x: Vec<f32> = vec![-f32::MAX; 8];
     let out = softmax

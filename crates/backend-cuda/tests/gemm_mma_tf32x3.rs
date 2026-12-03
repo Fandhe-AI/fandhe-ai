@@ -1,36 +1,20 @@
-//! 3×TF32（split-single 法）`mma.sync`(m16n8k8)/`ldmatrix`/`cp.async` GEMM
-//! （`CudaMmaTf32x3Gemm`。イシュー #1355・親ツリー #1354・承認元 #1338）
-//! の API 健全性・数値一致テスト。
+//! 3×TF32（split-single 法）`mma.sync`(m16n8k8)/`ldmatrix`/`cp.async` GEMM（`CudaMmaTf32x3Gemm`。
+//! イシュー #1355・承認元 #1338）の API 健全性・数値一致テスト。
 //!
-//! `tests/gemm_mma_tf32.rs`（単発 TF32 経路。#801）と同じ設計方針:
-//! CUDA 搭載・非搭載どちらの環境でも green になる（初期化・エラー型の
-//! 契約確認・環境適応スモークの複合判定）。
+//! `tests/gemm_mma_tf32.rs`（単発 TF32 経路）と同じ設計方針で、CUDA 搭載・非搭載どちらの環境でも green になる
+//! （初期化・エラー型の契約確認・環境適応スモークの複合判定）。
 //!
-//! **判定方式**: 本イシュー時点では baseline 行・`ParityPath` 変種を
-//! 追加しない（tolerance 定数・baseline の追加はユーザー承認必須。
-//! `.claude/rules/coding-rust.md` テスト・ベンチ節）。よって `#[ignore]`
-//! 実機テストは `fandhe_ai_backend_cpu::assert_parity`（厳密ゼロ fail）
-//! で判定する。3×TF32 は単発 TF32 より高精度だが f32 SIMT とは
-//! bit 一致しない（`.claude/rules/coding-rust.md` FMA 契約統一節の
-//! 明示的例外。`kernels_mma_tf32x3.rs` 冒頭コメント参照）ため、厳密
-//! ゼロ fail が成立するかどうかは GB10 実機実測（#1356 が引き継ぐ）まで
-//! 未確定であり、本ファイルの実機テストは「未実測」のまま `#[ignore]`
-//! 分離する。
-//!
-//! **`internal-diagnostics` feature 依存（Bugbot 指摘対応・PR #1390
-//! 再修正）**: `launch_tf32x3_c_raw`／`download_f32_raw` は
-//! `internal-diagnostics` feature（既定 off）限定の診断専用入口である。
-//! 旧稿はファイル単位（`Cargo.toml` の `required-features`）で本
-//! feature を要求していたが、それだと本ファイルの他のテスト（no-CUDA
-//! 契約テスト・環境適応スモークテスト）まで既定ビルド（`cargo build
-//! --no-cuda`／`cargo test --workspace` 等の feature 未指定コマンド）
-//! から丸ごとスキップされてしまう（Bugbot Medium 指摘）。よって本
-//! ファイル自体は `required-features` を持たず、上記 2 関数を直接呼ぶ
-//! `launch_tf32x3_zero_dim_shape_is_noop_or_zero_fills_without_launch`
-//! 1 関数だけを `#[cfg(feature = "internal-diagnostics")]` で個別に
-//! ゲートする（同関数の doc コメント参照。`cargo test -p
-//! fandhe-ai-backend-cuda --test gemm_mma_tf32x3 --all-features` で
-//! フル実行できる）。
+//! - 判定方式: baseline 行・`ParityPath` 変種は追加しない（tolerance 定数・baseline の追加はユーザー承認必須。
+//!   `.claude/rules/coding-rust.md` テスト・ベンチ節）。`#[ignore]` 実機テストは
+//!   `fandhe_ai_backend_cpu::assert_parity`（厳密ゼロ fail）で判定する。3×TF32 は単発 TF32 より高精度だが f32 SIMT と
+//!   bit 一致しない（FMA 契約統一節の明示的例外。`kernels_mma_tf32x3.rs` 冒頭参照）ため、厳密ゼロ fail が成立するかは
+//!   GB10 実機実測（#1356）まで未確定で、実機テストは「未実測」のまま `#[ignore]` で分離する。
+//! - `internal-diagnostics` feature 依存: `launch_tf32x3_c_raw`／`download_f32_raw` は同 feature（既定 off）限定の
+//!   診断専用入口。ファイル単位の `required-features` にすると他のテスト（no-CUDA 契約テスト・環境適応スモーク）まで
+//!   既定ビルドから丸ごとスキップされるため、本ファイルは `required-features` を持たず、上記 2 関数を直接呼ぶ
+//!   `launch_tf32x3_zero_dim_shape_is_noop_or_zero_fills_without_launch` だけを
+//!   `#[cfg(feature = "internal-diagnostics")]` で個別にゲートする
+//!   （`cargo test -p fandhe-ai-backend-cuda --test gemm_mma_tf32x3 --all-features` でフル実行できる）。
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaMmaTf32x3Gemm};
 
@@ -84,10 +68,9 @@ fn run_tf32x3_rejects_misaligned_shape_without_launch() {
         Err(other) => panic!("unexpected CudaError variant from CudaMmaTf32x3Gemm::new: {other}"),
     };
 
-    // n=9 は 4 の倍数でない（cp.async 16B = f32 4 要素整列制約違反）。
-    // m=4, k=4 のため A は m*k=16 要素（k*n=36 要素にすると
-    // validate_gemm_dims の長さ検証が先に InvalidShape で早期リターンし、
-    // 意図した整列制約検証パスへ到達しない。codex-review 指摘・PR #1400）。
+    // n=9 は 4 の倍数でない（cp.async 16B = f32 4 要素整列制約違反）。m=4, k=4 のため A は m*k=16 要素
+    // （k*n=36 要素にすると validate_gemm_dims の長さ検証が先に InvalidShape で早期リターンし、
+    // 意図した整列制約検証パスへ到達しない）。
     let err = gemm
         .run_tf32x3(&[0.0; 4 * 4], &[0.0; 4 * 9], 4, 9, 4)
         .expect_err("misaligned n must be rejected before any kernel launch");
@@ -100,13 +83,10 @@ fn run_tf32x3_rejects_misaligned_shape_without_launch() {
     assert!(matches!(err, CudaError::InvalidShape { .. }));
 }
 
-/// 起動前検証（fail-closed）の実機非依存契約テスト: 分離された公開
-/// 起動 API（`upload_f32` → `launch_tf32x3` → `download_f32`）でも
-/// 非有限入力が `run_tf32x3` と同じく `NonFiniteInput` で拒否される
-/// ことを確認する（codex-review 指摘・PR #1400。回帰: 修正前は
-/// `run_tf32x3` にしか検証がなく、分離 API 経由では
-/// `upload_f32` がそのまま `+inf` を含む A をデバイスへ転送できて
-/// しまい、`launch_tf32x3` まで到達しえた）。
+/// 起動前検証（fail-closed）の実機非依存契約テスト: 分離された公開起動 API
+/// （`upload_f32` → `launch_tf32x3` → `download_f32`）でも非有限入力が `run_tf32x3` と同じく
+/// `NonFiniteInput` で拒否されることを確認する（`upload_f32` が `+inf` を含む A をそのまま
+/// 転送し `launch_tf32x3` まで到達しえないこと）。
 #[test]
 fn upload_f32_rejects_non_finite_input_in_separated_api() {
     let device = match CudaDevice::new(0) {
@@ -213,17 +193,12 @@ fn mma_tf32x3_zero_dim_shape_returns_empty_without_launch() {
 /// launch_tf32_zero_dim_shape_is_noop_or_zero_fills_without_launch` と
 /// 同型）。
 ///
-/// **`internal-diagnostics` feature 限定（PR #1390 マージ時是正）**:
-/// 本テストは `device.stream()` を直接呼ぶ（下記コメント参照）。
-/// `crate::device::CudaDevice::stream` は codex-review P0 指摘対応
-/// （イシュー #1349）で既定ビルド（同 feature 無効）では `pub(crate)`
-/// に絞られており、このテストファイル自体は他のテスト（環境適応
-/// スモーク等）を通常 CI（feature 未指定）でも実行させるため
-/// `required-features` によるファイル単位ゲートを使わない。かわりに
-/// このテスト関数だけを `internal-diagnostics` feature（`cargo test
-/// --workspace --all-features`。CI の test ジョブ・`make test` が使う
-/// コマンド）限定でコンパイルする（`device.rs::CudaDevice::context`
-/// doc コメント参照。他の diagnostics 専用テストファイルと同じ契約）。
+/// **`internal-diagnostics` feature 限定**: 本テストは `device.stream()` を直接呼ぶ。
+/// `crate::device::CudaDevice::stream` は既定ビルド（同 feature 無効）では `pub(crate)` に絞られており、
+/// 本ファイルは他のテスト（環境適応スモーク等）を通常 CI（feature 未指定）でも実行させるため
+/// `required-features` によるファイル単位ゲートを使わない。かわりにこのテスト関数だけを同 feature
+/// （`cargo test --workspace --all-features`。CI の test ジョブ・`make test` が使う）限定でコンパイルする
+/// （`device.rs::CudaDevice::context` doc 参照。他の diagnostics 専用テストファイルと同じ契約）。
 #[cfg(feature = "internal-diagnostics")]
 #[test]
 #[ignore = "CUDA 実機（compute capability 8.0 以上・NVRTC 搭載）必須"]
@@ -253,14 +228,10 @@ fn launch_tf32x3_zero_dim_shape_is_noop_or_zero_fills_without_launch() {
     assert_eq!(gemm.download_f32(&c_dev).unwrap(), Vec::<f32>::new());
 
     let inputs = gemm.upload_f32(&[], &[]).expect("upload_f32 must succeed");
-    // c_dev を未初期化のゼロ以外の値で事前汚染し、k==0 の zero-fill 契約
-    // が実際にゼロで上書きすることを確認する（`ValidatedTf32x3Inputs`
-    // 経由に限定した `upload_f32` はもう任意バッファの生成に流用でき
-    // ないため、ここは本経路が明示的に許容する公開 API
-    // `device.stream().clone_htod()` を直接使う。codex-review 指摘・
-    // PR #1400 スレッド PRRT_kwDOTuUCJc6f0YV_ が名指ししたのと同じ
-    // 経路だが、ここではテスト用の C バッファ生成に限定して使用して
-    // おり、`launch_tf32x3` へは A/B として渡らない）。
+    // c_dev をゼロ以外の値で事前汚染し、k==0 の zero-fill 契約が実際にゼロで上書きすることを確認する。
+    // `ValidatedTf32x3Inputs` 経由に限定した `upload_f32` は任意バッファの生成に流用できないため、
+    // C バッファ生成に限って公開 API `device.stream().clone_htod()` を直接使う
+    // （`launch_tf32x3` へは A/B として渡らない）。
     let mut c_dev = device
         .stream()
         .clone_htod(&[9.0f32; 16])

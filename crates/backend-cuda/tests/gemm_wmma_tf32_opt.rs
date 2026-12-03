@@ -1,43 +1,22 @@
-//! WMMA(TF32) opt（共有メモリ・タイル最適化版）GEMM の CPU-CUDA 数値一致
-//! 回帰テスト（TASK-11.1d・#63）。
+//! WMMA(TF32) opt（共有メモリ・タイル最適化版）GEMM の CPU-CUDA 数値一致回帰テスト（TASK-11.1d・#63）。
 //!
-//! `tests/gemm_wmma_tf32.rs`（#62）と同じ方針で、判定式・閾値は
-//! `fandhe_ai_backend_cpu::assert_parity`（統一複合判定「相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満」の唯一の実体）に一本化し、ここでローカル複製しない
+//! `tests/gemm_wmma_tf32.rs`（#62）と同じ方針で、判定式・閾値は `fandhe_ai_backend_cpu::assert_parity`
+//! （統一複合判定「相対誤差 1e-3 未満または絶対誤差 1e-5 未満」の唯一の実体）に一本化し、ここでローカル複製しない
 //! （`.claude/rules/coding-rust.md`）。
 //!
-//! **公開 API との関係**: `CudaGemm::run_wmma_tf32` は opt カーネル・
-//! opt-staged カーネルが `CudaGemm::new` 時点でコンパイル・ロードに成功
-//! していれば自動的にそちらを選ぶ 3 段選択（`gemm.rs::run_wmma_tf32`
-//! ドキュメンテーションコメント参照。専用の切替 API は存在しない。REQ-11）。
-//! 本ファイルは `run_wmma_tf32` が実機で実際に選んだ経路（staged が
-//! 利用可能なら staged、そうでなければ opt、それも不可なら basic）が
-//! CPU 参照実装と一致することを検証する「ルーティング後の実効経路」の
-//! parity 検査であり、opt カーネル単独の形状網羅は担わない
-//! （下記「イシュー #500 でのルーティング変更に関する注記」参照）。
-//!
-//! **イシュー #500 でのルーティング変更に関する注記（PR #678 codex-review
-//! P1 指摘対応・PR #678 再指摘対応で移設完了）**: #500 で TF32 opt-staged
-//! カーネルが追加され、`run_wmma_tf32` は staged カーネルが利用可能かつ
-//! cp.async 16 バイト整列条件（`n%4==0 && k%4==0`）を満たす形状では staged
-//! 経路を最優先で選ぶ。本ファイルの形状（64×64×64・128×128×128・
-//! 512×512×512・512×512×4096 等）はいずれも 4 の倍数であるため、staged
-//! カーネル実装済み環境の実機では実際には staged 経路を通り、opt カーネル
-//! 固有のタイル境界を踏まなくなる。数値一致（parity）検査自体は「その時点
-//! で選ばれた経路が CPU 参照実装と一致するか」を見るものであり実行経路に
-//! 依らず有効だが（下記
-//! `wmma_tf32_routed_path_matches_reference_across_shapes`／
-//! `wmma_tf32_routed_path_k4096_stress` が担う）、opt カーネル**単独**の
-//! 形状網羅・回帰検出はこのファイルでは保証できないため
-//! `fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_opt_kernel_matches_reference_across_shapes`・
-//! `wmma_tf32_opt_kernel_k4096_stress`・
-//! `wmma_tf32_opt_kernel_parity_does_not_regress`（いずれも `src/gemm.rs`。
-//! private field 経由で 3 段選択を経由せず opt カーネルを強制実行する）へ
-//! 移設した（`docs/perf/cuda-parity-baseline.md` §3 参照）。
-//!
-//! **実機依存の分離**: `tests/gemm_wmma_tf32.rs` と同じ分岐パターン
-//! （環境適応スモークのみ通常 CI で実行、CUDA/NVRTC 非搭載環境では早期
-//! return で green）。
+//! - 公開 API との関係: `CudaGemm::run_wmma_tf32` は opt／opt-staged カーネルが `CudaGemm::new` 時点でコンパイル・ロードに
+//!   成功していれば自動的にそちらを選ぶ 3 段選択（`gemm.rs::run_wmma_tf32` doc 参照。専用の切替 API は無い。REQ-11）。
+//!   staged は cp.async 16 バイト整列条件（`n%4==0 && k%4==0`）を満たす形状で最優先される。本ファイルの形状
+//!   （64×64×64・128×128×128・512×512×512・512×512×4096 等）はいずれも 4 の倍数なので、staged 実装済みの実機では
+//!   staged 経路を通り、opt カーネル固有のタイル境界を踏まない。
+//! - したがって本ファイルは「`run_wmma_tf32` が実際に選んだ経路（staged → opt → basic の順）が CPU 参照実装と一致するか」
+//!   というルーティング後の実効経路の parity 検査（`wmma_tf32_routed_path_matches_reference_across_shapes`／
+//!   `wmma_tf32_routed_path_k4096_stress`）で、opt カーネル**単独**の形状網羅は担わない。そちらは `src/gemm.rs` の
+//!   `fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_opt_kernel_matches_reference_across_shapes`・
+//!   `wmma_tf32_opt_kernel_k4096_stress`・`wmma_tf32_opt_kernel_parity_does_not_regress` が private field 経由で
+//!   3 段選択を経由せず opt を強制実行する（`docs/perf/cuda-parity-baseline.md` §3）。
+//! - 実機依存の分離: `tests/gemm_wmma_tf32.rs` と同じ分岐パターン（環境適応スモークのみ通常 CI で実行、
+//!   CUDA/NVRTC 非搭載環境では早期 return で green）。
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaGemm};
 
@@ -104,25 +83,15 @@ fn wmma_tf32_opt_parity_smoke_env_adaptive() {
     }
 }
 
-/// 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須の厳密ゼロ
-/// fail 判定テスト（イシュー #1106 案 A で対象形状を縮小）。
+/// 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須の厳密ゼロ fail 判定テスト（対象形状を縮小。#1106）。
 ///
-/// GB10 実機実測（2026-09-02 の診断ダンプ
-/// `wmma_tf32_routed_path_parity_diagnostic_dump_issue_1106`。修正確定に
-/// 伴い削除済み）により、`run_wmma_tf32`（公開 API・3 段選択）が実際に
-/// 選ぶ経路（staged／opt）の値は `ParityPath::WmmaTf32Opt` の既存記録値と
-/// 全 8/9 ケースで完全一致し（opt/staged/basic の bit-identical 性。#995）、
-/// `assert_parity`（厳密ゼロ fail 判定）が実際に成立するのは 1×1×1
-/// （sub-K-tile）のみと判明した。他の 8 形状（64×64×64・128×128×128・
-/// 512×512×512・63×65×33・65×63×17・64×96×256・512×512×4096・
-/// 4096×4096×4096）は既存の `ParityBaseline::BASELINES`
-/// （`ParityPath::WmmaTf32Opt`）行がそのまま対応するため新規行の追加は
-/// 不要——[`wmma_tf32_routed_path_baselines_do_not_regress`]（本ファイル
-/// 下部。公開 API 経由の非後退監視）が検査する。旧
-/// `wmma_tf32_routed_path_k4096_stress`（両ケースとも既存行に対応）は
-/// 全ケースがここへ移管されたため削除した。tolerance 定数は変更して
-/// いない（ユーザー承認 2026-09-02。詳細は
-/// `docs/perf/cuda-parity-baseline.md` §10.5）。
+/// GB10 実機実測により、`run_wmma_tf32`（公開 API・3 段選択）が実際に選ぶ経路（staged／opt）の値は
+/// `ParityPath::WmmaTf32Opt` の既存記録値と全 8/9 ケースで完全一致し（opt/staged/basic の bit-identical 性。#995）、
+/// `assert_parity`（厳密ゼロ fail 判定）が成立するのは 1×1×1（sub-K-tile）のみだった。他の 8 形状
+/// （64×64×64・128×128×128・512×512×512・63×65×33・65×63×17・64×96×256・512×512×4096・4096×4096×4096）は
+/// 既存の `ParityBaseline::BASELINES`（`ParityPath::WmmaTf32Opt`）行が対応するため新規行は不要で、
+/// [`wmma_tf32_routed_path_baselines_do_not_regress`]（本ファイル下部。公開 API 経由の非後退監視）が検査する。
+/// tolerance 定数は変更していない（ユーザー承認済み。詳細は `docs/perf/cuda-parity-baseline.md` §10.5）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須"]
 fn wmma_tf32_routed_path_matches_reference_across_shapes() {
@@ -281,14 +250,10 @@ fn wmma_tf32_opt_exceeds_tiled_f32_tflops_at_4096() {
 
     let device = CudaDevice::new(0).expect("CUDA device must be available on ignored test runner");
     let gemm = CudaGemm::new(&device).expect("WMMA(TF32) kernel compilation must succeed");
-    // PR #256 レビュー指摘（chatgpt-codex-connector「Require the optimized
-    // kernel in the optimized benchmark」）対応: `run_wmma_tf32` は opt
-    // カーネルのコンパイル・ロードに失敗すると基本版へ自動フォールバック
-    // するため、この事前チェックなしでは opt カーネルが一度も実行されない
-    // まま本テスト（および parity テスト）が green になりうる。opt カーネル
-    // の可用性をここで断定し、フォールバックを起こさせない
-    // （`gemm.rs::CudaGemm::wmma_tf32_opt_available` ドキュメンテーション
-    // コメント参照）。
+    // `run_wmma_tf32` は opt カーネルのコンパイル・ロード失敗時に基本版へ自動フォールバックするため、この事前チェック
+    // なしでは opt カーネルが一度も実行されないまま本テスト（および parity テスト）が green になりうる。
+    // opt カーネルの可用性をここで断定し、フォールバックを起こさせない
+    // （`gemm.rs::CudaGemm::wmma_tf32_opt_available` doc 参照）。
     assert!(
         gemm.wmma_tf32_opt_available(),
         "opt kernel must be available on this ignored test runner so that the TFLOPS \

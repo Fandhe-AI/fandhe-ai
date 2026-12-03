@@ -1,83 +1,35 @@
-//! イシュー #1349（親 #1348・ルート #1341 → #1269）: 学習 step の update
-//! 区間を対象とする CUDA Graph capture／instantiate／launch 経路の実機
-//! 検証（`docs/backend-cuda-graph-step-capture-design.md`）。
+//! 学習 step の update 区間を対象とする CUDA Graph capture／instantiate／launch 経路の実機検証
+//! （イシュー #1349。`docs/backend-cuda-graph-step-capture-design.md`）。
 //!
-//! **本ファイルの全テストは opt-in（`CudaGraph::set_step_graph_enabled`
-//! 相当。実体は `fandhe_ai_backend_cuda::graph::set_step_graph_enabled`）
-//! をプロセスグローバルに変更する。`CudaDevice` は ordinal ごとに 1 回
-//! だけ構築されプロセス生存期間中キャッシュされないためテスト間の直接
-//! 干渉は限定的だが、opt-in フラグ自体はプロセスワイドで即座に他テスト
-//! （同一バイナリ内の並行実行スレッド）にも見える。fail-closed の判定
-//! （`captured_segment_key` が「opt-in ON かつ capturable stream」を
-//! 要求する分岐）を安定させるため、本ファイルは
-//! `cargo test -p fandhe-ai-backend-cuda --release --test \
-//! graph_capture_real_device -- --ignored --nocapture --test-threads=1`
-//! （単一スレッド実行）で実行する契約とする（`docs/real-hardware-
-//! verification-env.md` の実行手順に本コマンドを追記する）。
-//!
-//! 受け入れ条件 (a)（10 step の loss・勾配・パラメータが bit 同一）は
-//! `crates/facade/tests/cuda_graph_step_bit_identity.rs`（facade 経由・
-//! `DeviceParamStore::step` 結線を通す。design doc §10）で検証する。
-//! 本ファイルは `backend-cuda` 単体（`BackendOps::captured_segment_key`／
-//! `run_captured_sgd_step_segment`）の契約——capture 可否判定・再利用
-//! （Replayed）・fail-closed（capture エラーの poison 伝播）——を検証
-//! する。
-//!
-//! **codex-review P0 指摘対応（`run_captured_sgd_step_segment` への
-//! 改称）で削除したテスト**: 旧稿は `run_captured_segment` が任意
-//! クロージャ `body` を受け取る設計だったため、「capture 中に同期点
-//! （`MemoryOps::download`）を `body` 内から呼ぶと driver に触れる前に
-//! `Unsupported` で拒否される」ことを `body` へ注入して直接検証する
-//! テストを持っていた。新シグネチャは `param`／`grad`／`velocity` の
-//! 3 引数のみを受け取り、区間本体（SGD 更新）は実装が固定的に行う
-//! ため、そもそも任意コード（同期点呼び出しを含む）を capture 区間へ
-//! 注入する経路自体が型レベルで存在しなくなった——このテストが検証
-//! していた性質は「テストで確認すべき仕様」から「型システムが保証する
-//! 不変条件」へ格上げされた。同期点ガード自体
-//! （`context_cache::begin_sync_point_call`）の状態機械としての正しさ
-//! は実機非依存の `context_cache.rs`
-//! `begin_sync_point_call_rejects_before_touching_driver_while_capturing`
-//! で引き続き検証する。
-//!
-//! **opt-in OFF の検証は別ファイル（codex-review P2／Cursor Bugbot Low
-//! 指摘対応。PR #1390 再修正）**: `opt_in_off_keeps_legacy_stream_and_
-//! returns_none` は `graph_capture_real_device_optin_off.rs` へ移した。
-//! `context_cache::cached_device`（`ordinal` キーのプロセス内
-//! singleflight キャッシュ）はプロセス生存期間中キャッシュされるため、
-//! OFF 側のテストが本ファイルの ON 側テストと同一プロセスで実行される
-//! と、先に走った方が確保した `CudaDevice`（`StreamKind::Legacy`／
-//! `Created` のいずれか）が後から走る側にもそのまま見えてしまい
-//! （`opt-in` フラグを変えても `cached_device` のヒットには影響しない）、
-//! テスト実行順序に判定が依存する競合状態になる。`cargo test` は
-//! `tests/` 配下のファイルをそれぞれ独立プロセスとしてビルド・実行する
-//! ため、別ファイルへ分けることでこのプロセス内キャッシュ共有そのものを
-//! 断つ（レビュー指摘「別プロセスに分けてください」への対応）。
+//! - opt-in: 全テストが `fandhe_ai_backend_cuda::graph::set_step_graph_enabled` をプロセスグローバルに変更し、
+//!   他スレッドにも見える。fail-closed の判定（`captured_segment_key` が「opt-in ON かつ capturable stream」を要求する分岐）を
+//!   安定させるため、直接実行は `cargo test -p fandhe-ai-backend-cuda --release --test graph_capture_real_device --
+//!   --ignored --nocapture --test-threads=1` とする（`docs/real-hardware-verification-env.md` に手順を追記する）。
+//! - 検証範囲: 受け入れ条件 (a)（10 step の loss・勾配・パラメータが bit 同一）は
+//!   `crates/facade/tests/cuda_graph_step_bit_identity.rs`（`DeviceParamStore::step` 結線を通す。design doc §10）が担い、
+//!   本ファイルは `backend-cuda` 単体（`BackendOps::captured_segment_key`／`run_captured_sgd_step_segment`）の契約
+//!   （capture 可否判定・再利用〈Replayed〉・fail-closed の poison 伝播）を検証する。
+//! - 任意クロージャを capture 区間へ注入するテストは無い: `run_captured_sgd_step_segment` は `param`／`grad`／`velocity` の
+//!   3 引数のみを受け、区間本体（SGD 更新）は実装が固定的に行うため、同期点呼び出しを注入する経路が型レベルで存在しない。
+//!   同期点ガードの状態機械は実機非依存の `context_cache.rs` の
+//!   `begin_sync_point_call_rejects_before_touching_driver_while_capturing` が検証する。
+//! - opt-in OFF の検証は別ファイル `graph_capture_real_device_optin_off.rs`: `context_cache::cached_device`
+//!   （`ordinal` キーのプロセス内 singleflight キャッシュ）は opt-in フラグを変えてもヒットに影響しないため、OFF 側と ON 側が
+//!   同一プロセスだと先に走った方の `CudaDevice` が後続にも見えて判定が実行順序に依存する。`tests/` 配下のファイルは
+//!   独立プロセスで実行されるので、別ファイルに分けてこのキャッシュ共有を断つ。
 
 use fandhe_ai_backend_cuda::graph::{set_step_graph_enabled, step_graph_enabled};
 use fandhe_ai_backend_cuda::{CudaBackendOps, CudaDevice};
 use fandhe_ai_tensor_core::buffer::DeviceBuffer;
 use fandhe_ai_tensor_core::{BackendOps, DispatchFailureCell, SegmentRun, SgdStepConfig, Tensor};
 
-/// opt-in を明示的に ON へ切り替え、テスト終了時に OFF へ戻す RAII
-/// ガード（`crate::precision::tests::FlagGuard` と同型）。
+/// opt-in を明示的に ON へ切り替え、テスト終了時に OFF へ戻す RAII ガード（`crate::precision::tests::FlagGuard` と同型）。
 ///
-/// **`Makefile::test-ignored-cuda` との整合（Cursor Bugbot／codex-review
-/// P2 指摘対応。追記）**: ファイル冒頭コメントは本ファイル単体の直接
-/// 実行手順として `--test-threads=1` を前提に書いているが、実運用の
-/// `make test-ignored-cuda` は `cargo test -p fandhe-ai-backend-cuda
-/// --release --all-features -- --ignored --nocapture`（`--test-threads`
-/// 未指定＝既定の並列実行）でこのファイルを含む全 `#[ignore]` テストを
-/// 起動するため、両者は前提が食い違う。opt-in フラグ
-/// （`set_step_graph_enabled`）はプロセスグローバルであり、本ファイル
-/// 内の複数テストが並行実行されると片方が opt-in を OFF へ戻した瞬間
-/// 他方の `captured_segment_key` 判定が崩れる競合状態になりうる。その
-/// ため `crate::precision::tests::FlagGuard` と同じ「プロセスワイド
-/// `Mutex` でテスト間を直列化する」方式を採用し、`--test-threads=1` の
-/// 有無に関わらず安全にする（`Mutex` はガードの生存期間中保持し続ける
-/// ため、同一バイナリ内の本ガード使用テストは事実上直列化される。
-/// opt-in OFF のテストはファイル冒頭コメントのとおり別プロセスへ移した
-/// ため、本ガードで直列化すべき相手は本ファイル内の ON 側テスト同士の
-/// みで足りる）。
+/// opt-in フラグ（`set_step_graph_enabled`）はプロセスグローバルで、本ファイル内の複数テストが並行実行されると
+/// 片方が OFF へ戻した瞬間に他方の `captured_segment_key` 判定が崩れる。そこでプロセスワイド `Mutex` を
+/// ガードの生存期間中保持して ON 側テスト同士を直列化し、`--test-threads=1` の有無に関わらず安全にする
+/// （`make test-ignored-cuda` は `--test-threads` 未指定の並列実行で本ファイルを含む全 `#[ignore]` テストを起動する）。
+/// opt-in OFF のテストは別プロセスに分けてある（ファイル冒頭参照）。
 struct GraphOptInGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
@@ -107,9 +59,7 @@ impl Drop for GraphOptInGuard {
 /// param が期待どおり更新されることを確認 → 2 回目（同一 key）が
 /// [`SegmentRun::Replayed`] を返し、region 本体（実装内部の SGD 更新）を
 /// 再実行しなくても同じ更新が再生されることを param の値で確認する
-/// （codex-review P0 指摘対応で `body` クロージャの呼び出し回数カウンタは
-/// 廃止済み——「本体を呼んだか」は SGD 更新の副作用〈param の値〉でしか
-/// 観測できない設計になった）。
+/// （区間本体は `body` クロージャではなく実装内部の SGD 更新なので、「本体を呼んだか」は param の値でしか観測できない）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須。--test-threads=1 で実行すること"]
 fn sgd_update_segment_captures_then_replays_bit_identically() {
@@ -254,13 +204,8 @@ fn different_config_key_produces_a_different_segment_key() {
         "config_key が異なれば SegmentKey も異なるはず（再 capture の契機）"
     );
 
-    // `device` はここまでの `CudaDevice::new(0)`／`is_capturable_stream()`
-    // 検証で既に使用済み（生存確認は上記の呼び出し自体で足りる）。
-    // codex-review P0 指摘対応（PR #1390 再修正）で `CudaDevice::stream()`／
-    // `context()` は既定ビルドで `pub(crate)` へ絞った（`internal-
-    // diagnostics` feature 有効時のみ `pub`。`device.rs::CudaDevice::
-    // context` doc コメント参照）。本ファイル（`[[test]] required-
-    // features` を指定していない）は同 feature を要求しないため、この
-    // アクセサへは直接アクセスしない。
+    // `device` はここまでの `CudaDevice::new(0)`／`is_capturable_stream()` 検証で使用済み。`CudaDevice::stream()`／
+    // `context()` は既定ビルドで `pub(crate)`（`internal-diagnostics` 有効時のみ `pub`。`device.rs::CudaDevice::context`
+    // doc 参照）で、本ファイル（`[[test]] required-features` 未指定）は同 feature を要求しないため直接アクセスしない。
     drop(device);
 }

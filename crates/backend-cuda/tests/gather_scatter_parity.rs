@@ -230,10 +230,8 @@ fn gather_scatter_parity_smoke_env_adaptive() {
                 "CPU と CUDA は同一の IndexOutOfRange を返す契約"
             );
 
-            // gather も scatter と同じ独立検査を持つ（イシュー #1777
-            // codex-review 指摘: 当初 `gather` にはこの検査が欠落しており
-            // 範囲外 index がカーネル側フォールバックで `0.0` を書いて
-            // `Ok` を返す silent data corruption になっていた）。
+            // gather も scatter と同じ独立検査を持つ（`gather` に検査が無いと、範囲外 index がカーネル側
+            // フォールバックで `0.0` を書いて `Ok` を返す silent data corruption になる）。
             let bad_gather_index =
                 Tensor::<i32>::new(vec![0, 9, 2, 1], &[2, 2]).expect("valid tensor");
             let cpu_gather_err = expect_shape_mismatch(
@@ -285,9 +283,7 @@ fn gather_scatter_parity_smoke_env_adaptive() {
             );
             assert_eq!(cpu_err, cuda_err);
 
-            // gather の範囲外 index 検査もデバイス初期化より前に走るため
-            // CUDA 非搭載環境でも検証できる（イシュー #1777 codex-review
-            // 指摘の是正）。
+            // gather の範囲外 index 検査もデバイス初期化より前に走るため CUDA 非搭載環境でも検証できる。
             let bad_gather_index =
                 Tensor::<i32>::new(vec![0, 9, 2, 1], &[2, 2]).expect("valid tensor");
             let cpu_gather_err = expect_shape_mismatch(
@@ -336,11 +332,9 @@ fn gather_matches_cpu_across_shapes() {
     let cuda = CudaBackendOps::new(0);
     let base = Tensor::new((0..12).map(|v| v as f32).collect(), &[3, 4]).expect("valid tensor");
     let transposed = base.transpose(0, 1).expect("valid transpose");
-    // `transposed` の shape は `[4, 3]`（`base` の `[3, 4]` を転置）のため、
-    // dim=1 の有効添字範囲は `0..=2`（PR #1795 codex-review 指摘の是正・
-    // イシュー #1777）。添字 `3` は範囲外で CPU 側が `IndexOutOfRange` を
-    // 返してしまい、意図していた非 contiguous 入力での CUDA/CPU 比較・
-    // 特殊値検証に到達できていなかった。
+    // `transposed` の shape は `[4, 3]`（`base` の `[3, 4]` を転置）のため、dim=1 の有効添字範囲は `0..=2`。
+    // 添字 `3` は範囲外で CPU 側が `IndexOutOfRange` を返し、意図した非 contiguous 入力での CUDA/CPU 比較・
+    // 特殊値検証に到達できない。
     let index = Tensor::<i32>::new(vec![0, 1, 2, 0, 1, 2, 0, 1], &[4, 2]).expect("valid tensor");
     let cpu_out = cpu.gather(&transposed, 1, &index).expect("cpu gather");
     let cuda_out = cuda.gather(&transposed, 1, &index).expect("cuda gather");

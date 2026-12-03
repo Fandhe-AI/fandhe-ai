@@ -1,50 +1,23 @@
-//! `MemoryOps::with_host_view`（[`crate::host_staging`]。イシュー #1336）の
-//! D2H＋ホスト読み出し時間 before/after を GB10 実機で計測する A/B
-//! ハーネス（**計測専用・本番非変更**。`large_buffer_percall_alloc_
-//! ab_1149.rs` と同じ位置づけ）。
+//! `MemoryOps::with_host_view`（[`crate::host_staging`]。イシュー #1336）の D2H＋ホスト読み出し時間 before/after を
+//! GB10 実機で計測する A/B ハーネス（**計測専用・本番非変更**。`large_buffer_percall_alloc_ab_1149.rs` と同じ位置づけ）。
 //!
-//! ## 3 系列（同一プロセス内・固定順序）
+//! 3 系列（同一プロセス内・固定順序）: `before`（`mem.download(&buf)` で毎回新規 `Vec<f32>` を確保 → 全要素読み出し）・
+//! `after_pageable`（`new_with_host_staging_kind(Pageable)` の `with_host_view` で同じ全要素読み出し。対照腕）・
+//! `after_pinned`（`new_with_host_staging_kind(Pinned)`。本番既定と同じ種別で、`memory.rs::CudaMemory::new_with_host_staging_kind`
+//! doc のとおり本番と同じキャッシュ hit 条件で公平に比較できる）。別途、計測には使わず構築した `CudaMemory::new(&device)` の
+//! `host_staging_kind()`（`internal-diagnostics` 限定）を `default_kind,<kind>` として出力し、本番既定が `after_pinned` と
+//! 同じ種別へ解決されることを自己証明する。各系列は `MeasurementConfig::new(20, 20)`（TASK-8.1 下限）＋ cold 1 回目を
+//! 個別記録し（`large_buffer_percall_alloc_transfer_triage.rs::measure_with_cold` と同型）、3 系列の読み出し結果の
+//! 畳み込み値（`to_bits()` の XOR）が一致することを `assert_eq!` で確認する（bit 同一の副次検証）。
 //!
-//! - `before`: `mem.download(&buf)`（毎回新規 `Vec<f32>` 確保。#1336 導入
-//!   前の既定実装相当）→ 全要素読み出し
-//! - `after_pageable`: `CudaMemory::new_with_host_staging_kind(Pageable)`
-//!   （切替前既定・#1336〜#1438。イシュー #1478 で本番既定は `Pinned` へ
-//!   切替済みのため、対照腕として明示種別で構築する）の `with_host_view`
-//!   でクロージャ内に同じ全要素読み出し
-//! - `after_pinned`: `CudaMemory::new_with_host_staging_kind(Pinned)`
-//!   （**イシュー #1478 の本番既定と同じ種別**。`with_host_view` 経由・
-//!   本番と同じキャッシュ hit 条件で `Pageable` と公平に比較できる。
-//!   `memory.rs::CudaMemory::new_with_host_staging_kind` ドキュメンテー
-//!   ションコメント参照）
-//!
-//! 別途 `mem_default = CudaMemory::new(&device)` を計測に使わず構築し、
-//! `host_staging_kind()`（`internal-diagnostics` feature 限定の診断
-//! アクセサ）を `default_kind,<kind>` として出力する（本番既定
-//! コンストラクタが `after_pinned` と同じ種別へ実際に解決されている
-//! ことの自己証明。イシュー #1478 AC-2）。
-//! 各系列は `bench_harness::MeasurementConfig::new(20, 20)`（TASK-8.1
-//! 下限）＋ cold 1 回目を個別記録する（`large_buffer_percall_alloc_
-//! transfer_triage.rs::measure_with_cold` と同型）。3 系列とも読み出し
-//! 結果の畳み込み値（`to_bits()` の XOR 畳み込み）が一致することを
-//! `assert_eq!` で確認し、bit 同一の副次検証を兼ねる。
-//!
-//! ## 実機前提・実行コマンド
-//!
-//! 通常 CI（GitHub ホステッド・CUDA 実機なし）では実行されない
-//! `#[ignore]` 分離テスト。`internal-diagnostics` feature 必須
-//! （`new_with_host_staging_kind`／`host_staging_stats` が同 feature 限定。
-//! `Cargo.toml` の `[[test]]` エントリ参照）。
+//! 実機前提: 通常 CI（CUDA 実機なし）では実行されない `#[ignore]` 分離テストで、`internal-diagnostics` feature 必須
+//! （`new_with_host_staging_kind`／`host_staging_stats` が同 feature 限定。`Cargo.toml` の `[[test]]` 参照）。
+//! `--release` 必須（最適化なしのビルドは相対比較の意味を失わせる）、`--test-threads=1` 必須（driver ストリームの計測ノイズを避ける）。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --all-features \
 //!     --test host_view_staging_readout_ab_1336 -- --ignored --nocapture --test-threads=1
 //! ```
-//!
-//! `--release` 必須（他 A/B ハーネスと同じく最適化なしのビルドは
-//! 相対比較の意味を失わせる）。`--test-threads=1` 必須（`host_staging`
-//! キャッシュはプロセス内の `CudaMemory` インスタンスごとに独立する
-//! ため直接の競合はないが、driver ストリームの計測ノイズを避けるため
-//! 他実機テストと同じ直列化方針を踏襲する）。
 
 use std::time::Instant;
 
@@ -127,12 +100,10 @@ fn measure_with_cold<F: FnMut() -> u32>(
     let cold_folded = workload();
     let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
     let measurement = bench_harness::run(config, || {
-        // `workload()` は副作用を持たない純粋な XOR fold（`fold_bits`）を返すため、
-        // 戻り値を捨てると release 最適化でホスト読み出し（D2H＋要素走査）全体が
-        // 除去されうる（codex-review P1・Cursor Bugbot 指摘。`bench_harness::run`
-        // 自体は呼び出しを `black_box` で包むだけで内部計算までは保護しない契約
-        // ―― `protocol.rs` の `run` ドキュメンテーションコメント参照）。
-        // 呼び出し側の責務として戻り値を `black_box` に渡し計測対象を保護する。
+        // `workload()` は副作用を持たない純粋な XOR fold（`fold_bits`）を返すため、戻り値を捨てると release 最適化で
+        // ホスト読み出し（D2H＋要素走査）全体が除去されうる。`bench_harness::run` は呼び出しを `black_box` で包む
+        // だけで内部計算までは保護しない契約（`protocol.rs` の `run` doc 参照）なので、戻り値を `black_box` に渡して
+        // 計測対象を保護する。
         std::hint::black_box(workload());
     })
     .expect("phase measurement must satisfy TASK-8.1 protocol");

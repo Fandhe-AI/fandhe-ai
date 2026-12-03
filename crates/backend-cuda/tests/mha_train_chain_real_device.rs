@@ -1,27 +1,22 @@
-//! 常駐学習チェーンの MultiheadAttention 混在列（`ResidentChainNode`。イシュー #4580。親 #4508。
-//! `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §21.11）の CUDA 実機必須テスト。
-//! CPU 版（`backend-cpu/tests/mha_mixed_train_chain_parity.rs`）・Metal 版と同型で、#4579 で入れた
-//! `CudaBackendOps::multihead_attention_backward_device_tracked` が autodiff のノード列
-//! （`train_step_device_chain_nodes_with_loss`）の中で forward・backward・SGD 更新まで通ることを固める。
-//! autodiff → backend の依存は `architecture_boundaries.rs` が禁じるため、実機テストは backend-cuda 側に置く。
+//! 常駐学習チェーンの MultiheadAttention 混在列（`ResidentChainNode`。イシュー #4580・親 #4508。
+//! `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §21.11）の CUDA 実機必須テスト。CPU 版
+//! （`backend-cpu/tests/mha_mixed_train_chain_parity.rs`）・Metal 版と同型で、
+//! `CudaBackendOps::multihead_attention_backward_device_tracked`（#4579）が autodiff のノード列の中で forward・backward・
+//! SGD 更新まで通ることを固める。autodiff → backend の依存は `architecture_boundaries.rs` が禁じるため backend-cuda 側に置く。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --test mha_train_chain_real_device -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! # 判定
-//! 比較先は**同一デバイス（CUDA）の Tape 経路**（チェーンの部品を共有しない独立経路。Embedding は
-//! `Var::embedding`、Linear は `reshape → matmul → add → 活性化`、LayerNorm は `Var::layer_norm`、MHA は
-//! `MultiheadAttentionVars::forward`、最後は `mse_loss`〈mean〉→ `DeviceParamStore::backward` → `step`〈SGD〉）。
-//! step ごとの loss・全パラメータ勾配・更新後パラメータを `to_bits()` の完全一致（NaN はクラス一致）で比べる。
-//! **bit 不一致が出ても本ファイルでは REQ-2 統一複合判定へ切り替えない**。実測値を記録して所有者へ戻す
-//! （tolerance・`RELATIVE_TOLERANCE`・`ABSOLUTE_RESCUE_THRESHOLD`・baseline は不変）。
-//! ローカル GPU での参考実行は「実機検証済み」とは扱わない（GB10 の正式な記録は #4509）。
-//!
-//! # 契約テスト
-//! - Residual を含む列: CUDA の `residual_add_device_tracked` は未実装（既定の `Unsupported`）のため、書き込み前に
+//! - 判定: 比較先は**同一デバイス（CUDA）の Tape 経路**（チェーンの部品を共有しない独立経路。Embedding は `Var::embedding`、
+//!   Linear は `reshape → matmul → add → 活性化`、LayerNorm は `Var::layer_norm`、MHA は `MultiheadAttentionVars::forward`、
+//!   最後は `mse_loss`〈mean〉→ `DeviceParamStore::backward` → `step`〈SGD〉）。step ごとの loss・全パラメータ勾配・更新後
+//!   パラメータを `to_bits()` の完全一致（NaN はクラス一致）で比べる。**bit 不一致が出ても REQ-2 統一複合判定へ切り替えず**、
+//!   実測値を記録して所有者へ戻す（tolerance・`RELATIVE_TOLERANCE`・`ABSOLUTE_RESCUE_THRESHOLD`・baseline は不変）。
+//!   ローカル GPU での参考実行は「実機検証済み」と扱わない（GB10 の正式な記録は #4509）。
+//! - 契約テスト（Residual を含む列）: CUDA の `residual_add_device_tracked` は未実装（既定の `Unsupported`）のため、書き込み前に
 //!   `Unsupported` が返り、store は poison せずパラメータも変わらない。
-//! - `B*L` が転置の grid.y 上限を超える形: MHA backward の `Unsupported` は、MHA が末尾なら書き込み前
+//! - 契約テスト（`B*L` が転置の grid.y 上限を超える形）: MHA backward の `Unsupported` は、MHA が末尾なら書き込み前
 //!   （poison しない）、後ろに Linear があれば書き込み後（`KernelLaunchFailed` へ変換して poison）。
 
 // Tape 側の参照で非推奨の `DeviceParamStore::register_resident_leaves`（D2H を伴う旧経路）を使うため。

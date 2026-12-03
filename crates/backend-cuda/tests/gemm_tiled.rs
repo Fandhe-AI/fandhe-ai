@@ -41,13 +41,9 @@ fn new_compiles_tiled_kernels_or_returns_typed_error_without_panicking() {
 /// 参照点）と GPU tiled カーネルの出力を [`fandhe_ai_backend_cpu::assert_parity`]
 /// で照合する。
 ///
-/// 判定式・閾値（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）は
-/// `fandhe_ai_backend_cpu::parity` の実体を唯一の参照とし、本ファイルではローカル
-/// 複製しない。旧実装はローカル複製の否定形判定（`rel >= TOL && diff >=
-/// TOL`）を使っており、NaN/Inf 混入時に両辺 false となって誤って合格
-/// 判定してしまう盲点を持っていた（`tests/cpu_cuda_parity.rs` 冒頭
-/// コメント・Cursor Bugbot 指摘・PR #244 参照）。`tests/gemm_naive.rs` は
-/// 既にこの一本化を終えており、本ファイルもそれに揃える。
+/// 判定式・閾値（相対誤差 1e-3 未満または絶対誤差 1e-5 未満）は `fandhe_ai_backend_cpu::parity` の実体を唯一の参照とし、
+/// 本ファイルではローカル複製しない（否定形判定 `rel >= TOL && diff >= TOL` は NaN/Inf 混入時に誤って合格する盲点を
+/// 持つ。`tests/cpu_cuda_parity.rs` 冒頭参照）。`tests/gemm_naive.rs` と同じく一本化している。
 fn assert_tiled_f32_matches_cpu_reference(gemm: &CudaGemm, seed: u64, m: u32, n: u32, k: u32) {
     let mut rng = bench_harness::rng::Xorshift64Star::new(seed);
     let a = rng.fill_vec((m as usize) * (k as usize));
@@ -196,35 +192,21 @@ fn tiled_f16_runs_and_returns_expected_shape() {
 /// 性能比較テスト（受け入れ条件の本体）: 「tiled GEMM が naive 比で
 /// PoC-v2-3 相当の性能改善を示す」ことを実機で検証する。
 ///
-/// 同一入力（M=N=K=4096、決定的シード）で naive と tiled の `run_*_f32` を
-/// それぞれ warmup 2 回のあと 5 回計測し、`bench_harness::median_q1_q3`
-/// で中央値を求めて比較する
-/// （`.claude/rules/coding-rust.md` の「ベンチは 5 回計測の中央値を採用」）。
+/// 同一入力（M=N=K=4096、決定的シード）で naive と tiled の `run_*_f32` を warmup 2 回のあと 5 回計測し、
+/// `bench_harness::median_q1_q3` の中央値で比較する（`.claude/rules/coding-rust.md`「5 回計測の中央値」）。
 ///
-/// 判定閾値: PoC-v2-3 実測（README 計測結果節）の 4096 比 tiled/naive =
-/// 1.8316/1.2576 TFLOPS ≒ 1.46 倍に対し、ホスト側転送込み計測（本テストは
-/// `run_*` の呼び出し全体を計測しており、PoC の GPU 実行時間のみの計測とは
-/// 異なる）による希釈と実行環境揺らぎを見込んだ保守値 **1.1 倍以上**とする
-/// （4096 ではカーネル時間がホスト-デバイス転送時間を支配するため希釈は
-/// 限定的と見積もる）。この閾値は受け入れ条件の判定基準であり、
-/// 変更にはユーザー承認が必要（`.claude/rules/coding-rust.md`
-/// 「バックエンド間数値一致テストの許容誤差を単独で緩和しない」と同じ
-/// 精神をベンチ閾値にも適用する）。
+/// 判定閾値は **1.1 倍以上**。PoC-v2-3 実測（README 計測結果節）の 4096 比 tiled/naive =
+/// 1.8316/1.2576 TFLOPS ≒ 1.46 倍に対し、ホスト側転送込み計測（本テストは `run_*` の呼び出し全体を計測しており、
+/// PoC の GPU 実行時間のみの計測とは異なる）による希釈と環境揺らぎを見込んだ保守値（4096 ではカーネル時間が
+/// ホスト-デバイス転送時間を支配するため希釈は限定的と見積もる）で、受け入れ条件の判定基準のため変更には
+/// ユーザー承認が必要（`.claude/rules/coding-rust.md`「許容誤差を単独で緩和しない」と同じ精神）。
 ///
-/// **イシュー #1203 追記**: #1162 の GB10 実機 sweep（2026-09-05・
-/// `--test-threads=1` 直列）で本テストが speedup=0.235x で FAIL した
-/// （`docs/backend-cuda-real-device-testing.md` §5.1 が記す「並列実行のみ
-/// fail」という従来の帰属では説明できない直列条件での FAIL）。原因切り
-/// 分けの一次資料として、各サンプルの生値・分位点を無条件（assert の
-/// 成否に関わらず）で標準エラー出力へ記録する（assert・`MIN_SPEEDUP`・
-/// 計測プロトコル自体は変更しない）。**libtest の既定挙動により、成功
-/// したテストの標準出力／標準エラー出力はキャプチャされ通常表示され
-/// ない**（表示されるのは失敗時、または `--nocapture` 指定時のみ）ため、
-/// 本テストが FAIL せず生サンプルを確認したい場合は
-/// `cargo test -p fandhe-ai-backend-cuda --release --locked \
-/// --test gemm_tiled -- --ignored --nocapture` のように `--nocapture` を
-/// 明示する必要がある（codex-review P2 指摘・PR #1428）。詳細な切り分け
-/// 結果は `docs/perf/cuda-gemm-tiled-naive-speedup-4096-triage.md` 参照。
+/// 原因切り分け（#1203）: #1162 の GB10 実機 sweep（`--test-threads=1` 直列）で speedup=0.235x の FAIL が出た
+/// （`docs/backend-cuda-real-device-testing.md` §5.1 の「並列実行のみ fail」では説明できない）。一次資料として
+/// 生値・分位点を assert の成否に関わらず標準エラー出力へ記録する（assert・`MIN_SPEEDUP`・計測プロトコルは不変）。
+/// libtest は成功したテストの出力をキャプチャするため、生サンプルを見るには
+/// `cargo test -p fandhe-ai-backend-cuda --release --locked --test gemm_tiled -- --ignored --nocapture` と明示する。
+/// 切り分け結果は `docs/perf/cuda-gemm-tiled-naive-speedup-4096-triage.md`。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn tiled_f32_outperforms_naive_at_4096() {
@@ -244,16 +226,11 @@ fn tiled_f32_outperforms_naive_at_4096() {
     // `run_*_f32` シグネチャを同一クロージャ引数として受けるための共通型）。
     type GemmRunFn<'a> = dyn Fn(&[f32], &[f32], u32, u32, u32) -> Result<Vec<f32>, CudaError> + 'a;
 
-    // イシュー #1203: naive/tiled それぞれの 5 サンプル生値・分位点を
-    // eprintln! で出力する。#1130 系が確定した「64 MiB D2H 二峰性」
-    // （約 40 ms 帯と約 540 ms 帯の混在）が発生しているかどうかは分位点
-    // だけでは判別できず、生値の並びが唯一の一次証拠になるため
-    // （`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md`
-    // 参照）。ただし libtest は成功したテストの標準エラー出力を既定で
-    // キャプチャするため、FAIL しない実行でこの生値を確認するには
-    // `--nocapture` の明示指定が必須（本関数冒頭ドキュメンテーション
-    // コメント参照。codex-review P2 指摘・PR #1428）。assert・
-    // MIN_SPEEDUP・warmup/samples 回数・計測区間は不変。
+    // naive/tiled それぞれの 5 サンプル生値・分位点を eprintln! で出力する（#1203）。「64 MiB D2H 二峰性」
+    // （約 40 ms 帯と約 540 ms 帯の混在。`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md`）が
+    // 発生しているかは分位点だけでは判別できず、生値の並びが唯一の一次証拠になるため。libtest は成功した
+    // テストの標準エラー出力を既定でキャプチャするため、FAIL しない実行で確認するには `--nocapture` が必須。
+    // assert・MIN_SPEEDUP・warmup/samples 回数・計測区間は不変。
     let measure = |label: &str, run: &GemmRunFn<'_>| -> f64 {
         for _ in 0..WARMUP {
             run(&a, &b, m, n, k).expect("warmup run must succeed on CUDA-equipped test runner");
