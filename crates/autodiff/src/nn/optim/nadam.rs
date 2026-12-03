@@ -10,7 +10,7 @@
 //! `denom = sqrt(exp_avg_sq / bc2) + eps` →
 //! `param += (-lr*(1-mu)/(1-mu_product)) * grad / denom` →
 //! `param += (-lr*mu_next/(1-mu_product*mu_next)) * exp_avg / denom`
-//! の演算順）と同一系列を再現する（イシュー #2171・親 #2131。参照値は
+//! の演算順）と同一系列を再現する（親 #2131。参照値は
 //! `tests/fixtures/nadam-pytorch-reference/nadam_reference.json`。実
 //! PyTorch 2.14.0+cpu 実行値。README 参照）。
 //!
@@ -20,7 +20,7 @@
 //! `nn/optim/mod.rs` の doc が示す通り、`step()` は `(param, grad)` の
 //! 参照列を受け取り更新後 `Tensor<f32>` の列を返す。`Tape`／`Var`／
 //! `BackendOps` に一切依存しない値型・純関数であり、新規 `Op`／
-//! `BackendOps` メソッド／VJP は追加していない（カーネルなし）。
+//! `BackendOps` メソッド／VJP は持たない（カーネルなし）。
 //!
 //! # `mu_product` の扱い
 //!
@@ -190,9 +190,9 @@ impl NAdam {
         self.step_with_slot_hparams(params_and_grads, &hparams)
     }
 
-    /// [`NAdam::step`] の実装本体（イシュー #2298。param groups 対応の
-    /// ため `lr`／`weight_decay` をスロット単位の [`super::SlotHparams`]
-    /// として受け取る形へ抽出した）。`hparams[i]` はスロット `i`
+    /// [`NAdam::step`] の実装本体（param groups 対応のため
+    /// `lr`／`weight_decay` をスロット単位の [`super::SlotHparams`]
+    /// として受け取る）。`hparams[i]` はスロット `i`
     /// （`params_and_grads[i]`）へ適用する `lr`／`weight_decay`。
     ///
     /// **`step()` との bit 一致契約**: `hparams` の全要素が
@@ -203,10 +203,10 @@ impl NAdam {
     /// bit 完全一致する（式の形・演算順を変えていないため）。
     /// `mu_product`（optimizer 全体で共有する状態。モジュール冒頭 doc
     /// 「`mu_product` の扱い」節）はスロットや `lr` に依存しないため、
-    /// 従来どおりループ外で 1 回だけ更新する（複数スロットに対して
-    /// 誤って繰り返し乗算しないこと自体が bit 一致契約の前提）。
+    /// ループ外で 1 回だけ更新する（複数スロットに対して
+    /// 繰り返し乗算しないこと自体が bit 一致契約の前提）。
     ///
-    /// **`decoupled_weight_decay` の扱い（R3。イシュー #2298）**:
+    /// **`decoupled_weight_decay` の扱い（R3）**:
     /// グループの `weight_decay` は、`self.config.decoupled_weight_decay`
     /// が定める意味（`true` なら decoupled `param *= 1 - lr*wd`、
     /// `false`〈既定〉なら coupled `grad += wd*param`。`lr` もスロット
@@ -269,15 +269,14 @@ impl NAdam {
             }
         }
 
-        // イシュー #2174 PR #2304 codex-review P1 是正: `load_state_dict` は
+        // `load_state_dict` は
         // `step_count` の値域を検査せず、`step()` の到達可能な全域（`0..=
         // u64::MAX`）をそのまま受理する（overflow 判定は本 `checked_add` に
         // 一元化。`state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を
         // `self.states` の遅延初期化より前に確定させ、Err 時に状態（`self.
         // states`・`step_count`）が一切変化しないアトミック性を保証する
-        // （従来は states 初期化が先に実行され、初回 step かつ step_count が
-        // u64::MAX のときに空スロットが書き込まれたまま Err を返す部分更新が
-        // 起きていた）。
+        // （states 初期化を先に行うと、初回 step かつ step_count が
+        // u64::MAX のとき空スロットが書き込まれたまま Err を返してしまう）。
         let next_step_count = self.step_count.checked_add(1).ok_or_else(|| {
             AutodiffError::InvalidArgument(
                 "NAdam::step: step_count overflow: too many step() calls (or a restored step_count too \
@@ -715,7 +714,7 @@ mod tests {
         assert!(matches!(err, AutodiffError::InvalidArgument(_)));
     }
 
-    /// P0/P1 レビュー指摘（イシュー #2174 PR #2304）の回帰検査:
+    /// 回帰検査:
     /// `state_dict` からの復元で `step_count` が `u64::MAX` 近傍になった
     /// 状態を模し、2 回目の `step()` で `self.step_count += 1` の素朴な
     /// 加算がオーバーフロー panic しないこと（`checked_add` により

@@ -1,6 +1,6 @@
 //! `Op::IndexedScatterReduce` の `Prod` mode の `create_graph` 対応
-//! （イシュー #3977・親 #3719 系・追跡表 #3717 項目 4。設計
-//! `docs/autodiff-higher-order-grad-decision.md` §41.10・§41.11・§41.13、実装記録は §74）。
+//! （設計 `docs/autodiff-higher-order-grad-decision.md`
+//! §41.10・§41.11・§41.13、実装記録は §74）。
 //!
 //! 兄弟モジュール [`super::scatter_reduce`] の `cgrad`（Prod のとき）から呼ばれる。区分つき scan
 //! 補助 [`super::scan`]（§64）の上に載り、**除算を使わない**（除算形は 0 を含む寄与列の最初の零より
@@ -406,7 +406,7 @@ fn judge_window(win: &Window) -> Result<(), AutodiffError> {
 ///
 /// 区間ごとの窓は区間をまたぐ項を含まないが、連結 scan の逆伝播では境界スロットの cotangent
 /// （例 `1e30×1e30 = inf`）に `cut` の 0 を掛ける `inf × 0 = NaN` が次区間の非境界スロットへ流れうる
-/// （Codex P1。入力例 `include_self=false`・`index=[0,0,1,1,1]`・`src=[1e30,1,1e-30,1,1e30]`）。
+/// （入力例 `include_self=false`・`index=[0,0,1,1,1]`・`src=[1e30,1,1e-30,1,1e30]`）。
 /// そのため forward（suffix・prefix の 2 scan）と二階の逆伝播の上界を連結 lane 上で再計算し、
 /// 2^125 以上または非有限なら構築前に型付きエラーで拒否する（§74）。
 fn whole_lane_bounds(
@@ -1005,7 +1005,7 @@ mod tests {
         assert_eq!(&hs[2..], &[0.0, 0.0]);
     }
 
-    /// Codex P1 回帰: 区間ごとの窓は通るが連結 scan の逆伝播が区間をまたいで `inf × 0 = NaN` を作る入力は、
+    /// 回帰: 区間ごとの窓は通るが連結 scan の逆伝播が区間をまたいで `inf × 0 = NaN` を作る入力は、
     /// 構築前に型付きエラーで拒否される（NaN の二階を返さない）。
     #[test]
     fn concatenated_scan_overflow_across_segments_is_rejected() {

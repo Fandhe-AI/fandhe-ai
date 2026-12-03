@@ -1,6 +1,5 @@
-//! f64 テープの `create_graph`（二階微分の土台）第 1 段・第 2 段（イシュー
-//! #3785・#3786・親 #3719。設計は `docs/autodiff-functional-transforms-design.md`
-//! §35、実装記録は同 §37・§38）。
+//! f64 テープの `create_graph`（二階微分の土台）。設計は
+//! `docs/autodiff-functional-transforms-design.md` §35、実装記録は同 §37・§38。
 //!
 //! # 役割と呼び出し文脈
 //!
@@ -12,14 +11,13 @@
 //! 値であり、子テープの `backward` でさらに微分できる（double-VJP 法。
 //! 追跡表の項目 2〔`TapeF64`／`VarF64` の `jvp` 系〕の前提）。
 //!
-//! - 呼び出し元: facade の newtype `CreateGraphResultF64`（#3786。
-//!   [`CreateGraphResultF64::into_parts`] で分解して所有する）、`jvp` 系は
-//!   #3787・#3788。
+//! - 呼び出し元: facade の newtype `CreateGraphResultF64`
+//!   （[`CreateGraphResultF64::into_parts`] で分解して所有する）と `jvp` 系。
 //! - 呼び出し先: 親側は無変更の [`super::TapeF64::backward`]（`first_order`）、
 //!   子側は `VarF64` の `add`／`mul`／`div`／`pow`／`matmul`／`sum`／`mean` と
 //!   crate 内部の `cg_*` forward。
 //!
-//! # 第 1 段・第 2 段の範囲（§35.11・§38）
+//! # 対応範囲（§35.11・§38）
 //!
 //! 対応 Op は `add`／`mul`／`div`／`pow`／`matmul`（rank 2）／`sum`／`mean` と、
 //! 勾配グラフの閉包性のための内部 variant（`BroadcastTo`／`ReduceTo`／`Log`／

@@ -1,11 +1,11 @@
 //! advanced indexing（複数軸整数配列索引の読み出し）・`index_put`・
-//! `index_put_`（イシュー #2148・親 #2131「5-B 演算」）。
+//! `index_put_`（親 #2131「5-B 演算」）。
 //!
-//! **facade 公開形（イシュー #2518 で承認済み・公開済み）**: `Var` は facade
+//! **facade 公開形（承認済み・公開済み）**: `Var` は facade
 //! （`fandhe_ai` クレート）から直接再エクスポートされるため、`Var` の
-//! inherent メソッドは即座に facade 公開面になる。ルート #2499 の一括承認を
-//! 受け、`Var::advanced_indexing`／`index_put`／`index_put_` を本モジュールの
-//! 自由関数への 1 行委譲メソッドとして追加した（`crates/autodiff/src/var.rs`。
+//! inherent メソッドは即座に facade 公開面になる。
+//! `Var::advanced_indexing`／`index_put`／`index_put_` は本モジュールの
+//! 自由関数への 1 行委譲メソッド（`crates/autodiff/src/var.rs`。
 //! 正ガードは `crates/facade/tests/api_surface.rs::
 //! var_indexing_ops_methods_are_thin_delegations`）。本モジュール自体は facade
 //! から再エクスポートしない（`docs/autodiff-indexing-inplace-design.md` §6）。
@@ -144,8 +144,8 @@ fn plan_flat_index(
     // head 空間（P 次元）の行優先ストライド。stride[k-1] = 1、
     // stride[j] = stride[j+1] * head[j+1]。`P = Π head` は
     // `checked_axis_len_as_i32(p)` で i32 範囲内と検査済みだが、これは
-    // 「全軸の積」のみの保証であり、途中の部分積（stride）は保証しない
-    // （codex-review 指摘・PR #2267）。例えば先頭軸 `head[0] == 0` の
+    // 「全軸の積」のみの保証であり、途中の部分積（stride）は保証しない。
+    // 例えば先頭軸 `head[0] == 0` の
     // 空テンソルでは `p == 0` が無条件に検査を通過する一方、`head[1..]`
     // の個々の軸長は無検査で任意に大きくなりうるため、`stride[j]` の
     // 計算がこの後続軸だけで i64 をオーバーフローしうる（無検査の
@@ -165,12 +165,12 @@ fn plan_flat_index(
     }
 
     // `flat` は最初から `Vec<i32>`（長さ `m`）として確保し、`Vec<i64>` の
-    // 中間バッファを経由しない（codex-review 指摘・PR #2267）。
+    // 中間バッファを経由しない。
     // `checked_index_alloc_len(m)` は `Vec<i32>` 1 本分の確保サイズしか
     // 検査しないため、ここで `Vec<i64>`（要素 8 バイト）を確保して後から
     // `Vec<i32>` へ変換すると、変換の一時的な二重確保も合わせて検査
-    // 想定（`m * 4` バイト）の最大 3 倍近いピーク確保量になりうる
-    // （旧実装の問題）。各項 `v_j * stride_j`（`v_j < head[j]`）は
+    // 想定（`m * 4` バイト）の最大 3 倍近いピーク確保量になりうる。
+    // 各項 `v_j * stride_j`（`v_j < head[j]`）は
     // 通常の入力では `head[j] * stride_j <= P` に収まり `i32` の範囲へ
     // 収まるが、上記ストライド計算のコメントのとおり先頭軸が 0 の
     // 空テンソルではこの不変条件が成立しない場合があるため、積・和は
@@ -489,7 +489,7 @@ mod tests {
         ));
     }
 
-    // codex-review 指摘（PR #2267）: 先頭軸が 0 の空テンソルでは
+    // 回帰: 先頭軸が 0 の空テンソルでは
     // `P = Π head` は `checked_axis_len_as_i32` を無条件に通過する一方
     // （`p == 0` は常に i32 範囲内）、後続軸（`head[1..]`）の個々の
     // 軸長は無検査のため任意に大きくなりうる。`plan_flat_index` の

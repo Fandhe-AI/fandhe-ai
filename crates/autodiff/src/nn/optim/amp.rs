@@ -1,13 +1,13 @@
 //! 損失スケーリング（loss scaling）・unscale・inf/nan 検出のコア関数
-//! （AMP: Automatic Mixed Precision。親イシュー #1625・本イシュー #1721。
-//! `docs/spec/04-requirements.md` REQ-9 2026-09-12 追記の Tier 2「AMP」）。
+//! （AMP: Automatic Mixed Precision。親 #1625。
+//! `docs/spec/04-requirements.md` REQ-9 の Tier 2「AMP」）。
 //!
 //! f16 forward で勾配が underflow するのを防ぐため、loss を大きな
 //! `scale` 倍してから backward し、得られた勾配を optimizer step の
 //! 直前に `scale` で割り戻す（PyTorch `torch.cuda.amp.GradScaler` と
 //! 同一の考え方）。本モジュールは **`Tensor<f32>` へ実体化済みの勾配**
 //! に対する後処理のみを扱う純関数・純データ構造の集合であり、新規
-//! `Op`／`BackendOps` メソッド／VJP は一切追加しない（`scale_loss` は
+//! `Op`／`BackendOps` メソッド／VJP は持たない（`scale_loss` は
 //! 既存 [`Var::mul`] の合成のみで実装する）。
 //!
 //! **真の混合精度（f16 forward・f32 master weight）は対象外**
@@ -15,29 +15,27 @@
 //! §8 で明示的にスコープ外とされている別軸の変更のため）。本モジュールは
 //! f32 勾配列に対するスケーリング／unscale／非有限検出のみを提供する。
 //!
-//! **Linear 層限定の低精度 forward は本モジュールの対象外**
-//! （イシュー #1960）。`nn::linear::linear_forward_low_precision`
+//! **Linear 層限定の低精度 forward は本モジュールの対象外**。
+//! `nn::linear::linear_forward_low_precision`
 //! （`crate::var::Var::linear_act_low_precision` の唯一の呼び出し元。
 //! `TypedOps<f16>`／`TypedOps<bf16>` へ forward 計算のみを委譲する
 //! opt-in 経路）が Linear 層の forward を f16／bf16 で計算しつつ
 //! master weight・backward は f32 のまま保つ。`Var`／`Tape` dtype の
 //! 一般化は引き続き対象外（上記 §8 参照）。両者は併用可能（低精度
-//! forward の出力を loss scaling する場合、AMP の適用順序契約——
+//! forward の出力を loss scaling する場合も、適用順序契約——
 //! backward → unscale → clip → optimizer step——は変わらない）。
-//! 設計記録は `docs/autodiff-low-precision-linear-design.md`（§7 に
-//! facade 統合〈イシュー #1961〉の実装記録を追記済み）。両者の facade
-//! 統合入口は `fandhe_ai::compat::Sequential::compile_with_amp`（低精度
+//! 設計記録は `docs/autodiff-low-precision-linear-design.md`。facade 統合入口は
+//! `fandhe_ai::compat::Sequential::compile_with_amp`（低精度
 //! forward の dtype 指定と本モジュールの `GradScalerConfig` を束ねる
 //! `compat::AmpConfig` 経由）。
 //!
 //! `nn/optim/mod.rs` の適用順序契約（backward → unscale → clip →
 //! optimizer step）における「unscale」ステップの実体がこのモジュール
 //! （[`unscale_grads`]／[`GradScaler`]）である。facade（`fandhe_ai::optim`）
-//! への公開・識別子の再エクスポートはイシュー #1722 で完了済み（純
-//! 再エクスポート。`crates/facade/src/optim.rs` 参照）。本モジュールは
-//! クレート内実装（`crate::nn::optim` 経由）に留まる。
+//! へは識別子を純再エクスポートで公開済み（`crates/facade/src/optim.rs`
+//! 参照）。本モジュール自体はクレート内実装（`crate::nn::optim` 経由）に留まる。
 //!
-//! [`grad_scaler_from_state`]（イシュー #2365）は保存済み状態から
+//! [`grad_scaler_from_state`] は保存済み状態から
 //! [`GradScaler`] を検証付きで復元する内部 API。inherent メソッドにすると
 //! facade の `fandhe_ai::optim::GradScaler` 経由で公開面が広がるため自由関数とし、
 //! `nn::optim` の `pub use` にも載せない（facade へ再エクスポートしない）。
@@ -104,21 +102,19 @@ fn is_valid_live_scale(scale: f32) -> bool {
 /// 損失を `scale` 倍する（AMP の順伝播側ステップ）。
 ///
 /// 実装は既存 [`Var::mul`] とスカラー葉の合成のみ（`loss.mul(&scale_var)`）
-/// であり、`Var::mul` の既存 VJP がそのまま `d(loss*scale)/dloss = scale`
+/// であり、`Var::mul` の VJP がそのまま `d(loss*scale)/dloss = scale`
 /// を逆伝播へ伝えるため、新規 `Op`／VJP は不要（本モジュール冒頭 doc
 /// 参照）。
 ///
 /// **スカラー葉は `Tape::reset` をまたいで蓄積しない**: 本関数が
 /// `loss.tape().var(&Tensor::scalar(scale))` で登録する葉は、必ず forward の
-/// 他の演算（`matmul`／`mse_loss` 等）より後に呼ばれる（`loss` が既に
-/// 計算済みでなければ呼びようがないため）。`Tape::reset` は「最初の
-/// 非葉ノードが記録される *前* に登録した葉」のみを保持し、それ以降に
-/// 登録された葉は reset のたびに破棄する（`tape.rs::Tape::reset` doc）
-/// ため、本関数の葉は step ごとに無限蓄積しない。
+/// 他の演算より後に呼ばれる。`Tape::reset` は「最初の非葉ノードが
+/// 記録される *前* に登録した葉」のみを保持し、それ以降の葉は reset の
+/// たびに破棄する（`tape.rs::Tape::reset` doc）ため、step ごとに
+/// 無限蓄積しない。
 ///
 /// `loss` の shape は強制しない（`Var::mul` の NumPy 互換ブロード
-/// キャストにより非スカラーの `loss` でも動作するが、通常は
-/// `mse_loss` 等の縮約後スカラーを渡す想定）。
+/// キャストにより非スカラーでも動作するが、通常は縮約後スカラーを渡す）。
 ///
 /// # Errors
 ///
@@ -182,12 +178,12 @@ impl UnscaleResult {
 ///
 /// unscale の式は `v / scale` に固定する（`v * (1.0 / scale)` は
 /// 採用しない）。`scale` が 2 のべき乗のときは [`scale_grads`] の
-/// 厳密な逆写像になる（over/underflow を除き `f32` 除算は 2 のべき乗
-/// による乗算の丸めと同一の指数部シフトのみで、仮数部の丸めが生じ
-/// ないため）。2 のべき乗以外の `scale` では丸め差が生じうる。
+/// 厳密な逆写像になる（over/underflow を除き `f32` 除算は指数部シフト
+/// のみで仮数部の丸めが生じないため）。2 のべき乗以外の `scale` では
+/// 丸め差が生じうる。
 ///
 /// **非有限値を含んでいても `Err` にしない**（[`crate::nn::optim::clip::global_grad_norm`]
-/// が非有限勾配で `Err` を返す既存規約とは意図的に異なる）。AMP では
+/// が非有限勾配で `Err` を返す規約とは意図的に異なる）。AMP では
 /// overflow による非有限勾配の出現は正常な運用パスであり、呼び出し側
 /// は [`UnscaleResult::should_skip_step`] で判定してこの step の
 /// clip／optimizer step をスキップし、`GradScaler` 側のスケールを

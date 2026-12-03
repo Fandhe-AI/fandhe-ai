@@ -1,5 +1,5 @@
 //! 線形代数 Op（`Inv`・`Solve`・`Det`・`SlogdetLogAbsDet`）と FFT 4 件（`Rfft`・`Irfft`・
-//! `Fft`・`Ifft`）の `create_graph` 対応（イシュー #3086・親 #3076・決定記録
+//! `Fft`・`Ifft`）の `create_graph` 対応（決定記録
 //! `docs/autodiff-higher-order-grad-decision.md` §21.2・§30）。
 //!
 //! 親モジュール [`super`]（`create_graph.rs`）の `replay_op`（forward 再生）・`build_cgrads`
@@ -32,12 +32,12 @@
 //! REQ-2 の複合判定を超えうる（桁落ち。`rounding_ok`）」のいずれかなら
 //! `Err(AutodiffError::Backward)` で拒否する（呼び出し側のロールバックで `child` は空へ戻る）。
 //! 判定は保守的で、拒否されても実際に overflow するとは限らない。
-//! `Det` はイシュー #3810（決定記録 §46・§70）で §21.2 の行別スケール＋2 のべき乗チャンク構造を実装した
+//! `Det` は §21.2 の行別スケール＋2 のべき乗チャンク構造（決定記録 §46・§70）を持つ
 //! （値は全入力で V3〈`det_vjp` を `push_v3`。`cg.grad` が 1 階と bit 一致〉）。[`det_row_scale_plan`] が
 //! 非スケール構造（V1: `g * det(A) * inv(A)^T`）の検査を従来と同じ順で行い、区分 (ii)（途中の段が `2^125`
 //! 以上など）だけで落ちた入力に限りスケール域で判定をやり直して行別スケール構造（[`det_row_scaled_cgrad`]）へ
 //! 回す。(i)（真の値が f32 を超える）・(iii)（桁落ち）・(iv) の拒否は残す。`Inv`・`Solve`・
-//! `SlogdetLogAbsDet` は対象外として恒久化した（§46.14・#3767 の承認）。
+//! `SlogdetLogAbsDet` はスケール構造の対象外（§46.14）。
 //! 孫テープ再生: 子テープの `det(B)` への cotangent は `2^c` 倍になるが、A 側へ戻る際に `2^-c` 倍へ
 //! 戻る。`det(B)` ノードへ下流の縮小率を登録し (iii) の `mult` へ渡すため、再生は有限に受理される（§70.3）。
 //! - `Inv`: `dA = -(X^T g X^T)`（`X` は `Inv` ノードの写し）。
@@ -45,7 +45,7 @@
 //! - `SlogdetLogAbsDet`: `dA = broadcast(g) * inv(A)^T`。
 //! - `Det`: `dA = broadcast(g * det) * inv(A)^T`。
 //!
-//! `Cholesky`・`Pinv`・`Lstsq` は同型の判定を `linalg_cholesky_pinv` サブモジュール（イシュー #3805）が
+//! `Cholesky`・`Pinv`・`Lstsq` は同型の判定を `linalg_cholesky_pinv` サブモジュールが
 //! 持ち、本モジュールの判定用ヘルパー（`stage_ok`・`rounding_ok`・`mm` など）を共有する。
 //!
 //! 保証範囲: 判定を通った入力では、`cg.grad` が 1 階と REQ-2 で一致し、seed の絶対値が 1 以下の

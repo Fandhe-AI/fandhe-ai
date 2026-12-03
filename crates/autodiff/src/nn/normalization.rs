@@ -1,11 +1,10 @@
-//! GroupNorm／InstanceNorm 層（イシュー #2066・親 #2058）。
+//! GroupNorm／InstanceNorm 層（親 #2058）。
 //!
-//! いずれも既存の最終軸限定 `Var::layer_norm`（`nn/norm.rs`。イシュー
-//! #1596）を「軸削減（reshape）→ `layer_norm`（affine なし）→ 逆
-//! reshape」で呼ぶだけの合成として実装する（`Var::einsum`
-//! （`crate::einsum`）と同型の「既存カーネルの再利用のみ・新規
-//! `Op`／`BackendOps` を追加しない」方針）。GroupNorm 専用の
-//! `Op`／VJP・カーネルは持たない。
+//! いずれも既存の最終軸限定 `Var::layer_norm`（`nn/norm.rs`）を
+//! 「軸削減（reshape）→ `layer_norm`（affine なし）→ 逆 reshape」で
+//! 呼ぶだけの合成として実装する（`Var::einsum`（`crate::einsum`）と同型の
+//! 「既存カーネルの再利用のみ・新規 `Op`／`BackendOps` を追加しない」方針）。
+//! GroupNorm 専用の `Op`／VJP・カーネルは持たない。
 //!
 //! ## 軸削減公式
 //!
@@ -33,13 +32,11 @@
 //! みなす）とした `GroupNorm` に等しい（PyTorch の既知の等価関係
 //! `GroupNorm(num_groups=C) == InstanceNorm*d(C, affine=False)`）。
 //!
-//! ## affine 非対応（本イシューのスコープ）
+//! ## affine 非対応
 //!
-//! PyTorch の `nn.GroupNorm`／`nn.InstanceNorm*d` はいずれも学習可能な
-//! per-channel `weight`／`bias`（`affine=True` が既定〈GroupNorm〉／
-//! `affine=False` が既定〈InstanceNorm1d/2d〉）を持ちうるが、本実装は
-//! **affine を持たない**（`InstanceNorm1d/2d` の既定 `affine=False` と
-//! 一致・`GroupNorm` は PyTorch 既定〈`affine=True`〉と異なる）。
+//! 本実装は学習可能な per-channel `weight`／`bias` を**持たない**
+//! （`InstanceNorm1d/2d` の既定 `affine=False` と一致・`GroupNorm` は
+//! PyTorch 既定〈`affine=True`〉と異なる）。
 //!
 //! 理由: affine を持たせると per-channel パラメータへの勾配縮約は
 //! `[N,C,*S]` → `[1,C,1,...]` への broadcast reduce になるが、これは
@@ -47,8 +44,8 @@
 //! （`crate::grad::reduce_bias_grad`）に乗らず、汎用 `reduce_to_shape`
 //! （`crate::grad`。純 `f32` 逐次和）にしか乗らない。
 //! `.claude/rules/coding-rust.md` の「勾配の長軸縮約は `f64` 相当」
-//! 契約に抵触しうるため、本イシューでは affine 対応を見送り、別
-//! イシューのスコープとする（`docs/norm-ops-design.md` §11 参照）。
+//! 契約に抵触しうるため affine 対応はスコープ外とする
+//! （`docs/norm-ops-design.md` §11 参照）。
 
 use fandhe_ai_tensor_core::{BackendError, BackendOps, ShapeError, Tensor};
 
@@ -92,20 +89,15 @@ fn checked_product(dims: &[usize]) -> Result<usize, AutodiffError> {
 /// - `shape` が rank < 2 の場合 `ShapeError::RankMismatch`
 ///   （`expected: 2`）を返す（チャネル軸〈dim 1〉自体が存在しないため）。
 /// - `groups == 0` は `AutodiffError::InvalidArgument` で拒否する
-///   （呼び出し元のコンストラクタ引数検査。`Linear::new` の
-///   `in_features == 0` 拒否と同型の「構築不可能な引数を計算前に弾く」
-///   規律）。
+///   （構築不可能な引数を計算前に弾く。`Linear::new` の
+///   `in_features == 0` 拒否と同型）。
 /// - `c % groups != 0` は `AutodiffError::InvalidArgument` で拒否する。
-/// - `n == 0 || cg == 0 || spatial にゼロを含む`（テンソル全体が空
-///   要素数になる場合。`cg == 0` は `c == 0` の場合のみ成立する—— `c %
-///   groups == 0` かつ `groups > 0` を満たしつつ `c/groups == 0` と
-///   なるのは `c == 0` のときのみ）は積の計算自体を避け `hidden = 0`
-///   を返す（`batch_norm_layout` の「4 軸のいずれかが 0 なら
-///   spatial=0」規約と同型。巨大な軸長を伴う正当な空テンソルを誤って
-///   overflow 扱いしないため）。この場合 `rows` は `n` を返す
-///   （`hidden = 0` のとき `reshape([rows, hidden])` は `rows` の値に
-///   依らず要素数 0 で一致するため、どの `rows` を選んでも後続の
-///   `reshape` は成功する）。
+/// - `n == 0 || cg == 0 || spatial にゼロを含む`（`cg == 0` は `c == 0`
+///   の場合のみ成立する）は積の計算自体を避け `hidden = 0` を返す
+///   （`batch_norm_layout` の「4 軸のいずれかが 0 なら spatial=0」規約と
+///   同型。巨大な軸長を伴う正当な空テンソルを誤って overflow 扱いしない
+///   ため）。この場合 `rows` は `n` を返す（`hidden = 0` なら
+///   `reshape([rows, hidden])` は `rows` に依らず要素数 0 で一致する）。
 pub(crate) fn group_norm_layout(
     shape: &[usize],
     groups: usize,

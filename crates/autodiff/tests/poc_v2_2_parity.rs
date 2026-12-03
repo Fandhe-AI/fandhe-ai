@@ -1,9 +1,8 @@
 //! PoC-v2-2（`docs/spec/03-poc/poc-v2-2-autodiff/`）が確定した「動的テープ式
 //! autodiff」の受け入れ条件に対する productize 後 API（`Tape`/`Var`/
-//! `Tape::backward`/`Gradients`）の突合テスト（TASK-1.5d・#19）。
+//! `Tape::backward`/`Gradients`）の突合テスト（TASK-1.5d）。
 //!
-//! `crates/autodiff/src/lib.rs` の残スコープ節（#16〜#18）が指す最後の
-//! 未実装項目。PoC-v2-2 の確定ケースは 2 つ（README「勾配検証」
+//! PoC-v2-2 の確定ケースは 2 つ（README「勾配検証」
 //! 「学習系回帰テストとの親和性」節）:
 //! - 2 層 MLP（8→16→4・batch 4・シード `0xC0FFEE`・xorshift64\*）の
 //!   grad check（f64 中央差分突合。受け入れ条件「勾配が数値微分と一致
@@ -27,8 +26,8 @@
 //! gradcheck` と同じ理由で数値微分の丸め誤差床を下げるため f64 必須、
 //! と PoC README が明記）だが、productize 後の `autodiff` クレートは
 //! f32 のみ（`var.rs`/`eval.rs`）。このため grad check の判定閾値には
-//! PoC 直接の `1e-4` ではなく、`grad.rs`（#17）の grad-check テストが
-//! 導入した f32 前提の値（相対誤差 1e-2 以下 または 絶対誤差 1e-3 以下・
+//! PoC 直接の `1e-4` ではなく、`grad.rs` の grad-check テストが
+//! 用いる f32 前提の値（相対誤差 1e-2 以下 または 絶対誤差 1e-3 以下・
 //! `τ=1e-4`）をそのまま再利用する。値の新設・緩和は行わない
 //! （`.claude/rules/delegation-impl.md`「テスト許容誤差を緩和させない」・
 //! ユーザー承認手続きは Issue #223 で追跡中）。損失値そのものの突合
@@ -64,7 +63,7 @@ const SEED: u64 = 0xC0FFEE;
 // PoC evidence の実測値そのもの。`poc_evidence_cross_check`（#[ignore]）は
 // これらの定数を実際の evidence ログと突合することで、値のインライン化時の
 // 転記ミスを検出する（別のハードコードリテラルとの比較では転記ミスを
-// すり抜けさせてしまうため、参照元をこの定数に一本化する。#227 Bugbot 指摘）。
+// すり抜けさせてしまうため、参照元をこの定数に一本化する）。
 /// `docs/spec/03-poc/poc-v2-2-autodiff/evidence/grad_check.log` 1 行目
 /// `loss(tape)=0.4891096434` の値。
 const POC_LOSS: f64 = 0.4891096434;

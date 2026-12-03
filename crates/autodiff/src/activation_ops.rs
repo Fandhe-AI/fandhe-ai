@@ -1,7 +1,6 @@
-//! `mish`・`hardtanh`・`relu6`・`prelu`・`glu` の 5 活性化演算
-//! （イシュー #2146・親 #2131「5-B 演算」）。
+//! `mish`・`hardtanh`・`relu6`・`prelu`・`glu` の 5 活性化演算（親 #2131「5-B 演算」）。
 //!
-//! **新規 `Op` はゼロ（受け入れ条件）**: いずれも既存の `Var::mul`
+//! **新規 `Op` はゼロ**: いずれも既存の `Var::mul`
 //! （`Op::Mul`）・`Var::tanh`（`Op::Tanh`）・`Var::softplus`
 //! （`Op::ScalarUnary`）・`Var::clamp`（`Op::ScalarUnary`）・
 //! `Var::where_cond`（`Op::Where`）・`Var::detach`・`Var::narrow`・
@@ -11,19 +10,14 @@
 //! フォールバック）、専用カーネルなしで到達可能。`crates/backend-*`・
 //! `crates/tensor-core` は変更しない。
 //!
-//! **公開形（#2516 で承認済み・公開済み）**: facade 公開面は `Var::mish`／
-//! `hardtanh`／`relu6`／`prelu`／`glu` の薄い 1 行委譲メソッド
-//! （`crates/autodiff/src/var.rs`）で、本モジュール自体は facade から
-//! 再エクスポートしない。委譲本体の固定は facade の正ガード
-//! （`crates/facade/tests/api_surface.rs::
-//! var_activation_ops_methods_are_thin_delegations`）が担う。
-//! `compat::Sequential::add_*` 5 種は #2529 で公開済みで、facade 側の
-//! `VarActivationOpsHoldDoctestGuard` は `Tensor<f32>`／`Tape` 上の配置と
-//! モジュール再エクスポートのプローブだけを残している
+//! **公開形**: facade の `Var::mish`／`hardtanh`／`relu6`／`prelu`／`glu` は
+//! `crates/autodiff/src/var.rs` の薄い 1 行委譲で、本モジュール自体は facade
+//! から再エクスポートしない。委譲本体の固定は
+//! `crates/facade/tests/api_surface.rs::var_activation_ops_methods_are_thin_delegations`
+//! が担う。`compat::Sequential::add_*` 5 種も公開済み
 //! （`docs/autodiff-activation-ops-decision.md` §6）。
 //!
-//! **数値契約**（詳細は `docs/autodiff-activation-ops-decision.md` §3
-//! の表を参照）:
+//! **数値契約**（詳細は `docs/autodiff-activation-ops-decision.md` §3 の表）:
 //! - `mish`: `x * tanh(softplus(x, 1.0, 20.0))`。`softplus`／`tanh` は
 //!   いずれも超越関数を含むため forward／backward とも REQ-2 統一
 //!   複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で比較
@@ -46,21 +40,15 @@
 //!   `mul` の合成のため、`sigmoid` を経由する側の丸めにより REQ-2
 //!   統一複合判定で比較する。
 //!
-//! **PyTorch との既知の差分**（`docs/autodiff-activation-ops-decision.md`
-//! §4 に集約）:
-//! - `mish` の softplus 閾値（上記）。
-//! - `glu` は負の `dim` を受け付けない（本クレートの慣例に従い
-//!   `usize`。PyTorch の既定 `dim=-1` は呼び出し側が明示的な軸番号で
-//!   指定する）。
+//! **PyTorch との既知の差分**: `mish` の softplus 閾値（上記）。`glu` は負の
+//! `dim` を受け付けない（`usize`。PyTorch の既定 `dim=-1` は呼び出し側が明示）。
 //!
-//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: 外部から
-//! 渡る `min`／`max`（有限・`min < max`）・`num_parameters`（`C ≥ 1`）・
-//! `weight` の shape（rank 1・`C > 1` なら入力 rank ≥ 2 かつ
-//! `shape[1] == C`）・`dim`（`glu` の `shape[dim]` が偶数）は計算・
-//! メモリ確保の前にすべて検査し、違反は型付きエラー（
-//! `AutodiffError::InvalidArgument`／`AutodiffError::Shape`）で
-//! fail-closed に拒否する。本番経路で `unwrap()`／`expect()` は
-//! 使わない。
+//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: 外部から渡る
+//! `min`／`max`（有限・`min < max`）・`num_parameters`（`C ≥ 1`）・`weight` の
+//! shape（rank 1・`C > 1` なら入力 rank ≥ 2 かつ `shape[1] == C`）・`dim`
+//! （`glu` の `shape[dim]` が偶数）は計算・メモリ確保の前にすべて検査し、違反は
+//! `AutodiffError::InvalidArgument`／`AutodiffError::Shape` で fail-closed に
+//! 拒否する。本番経路で `unwrap()`／`expect()` は使わない。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 
@@ -184,10 +172,8 @@ pub fn prelu<'t>(x: &Var<'t>, weight: &Var<'t>) -> Result<Var<'t>, AutodiffError
     let w_broadcast_shape: Vec<usize> = if c == 1 {
         // `x_rank == 0`（スカラー入力）では空 shape（`[]`）へ reshape
         // する。`x_rank.max(1)` で底上げすると rank-0 入力でも `[1]` へ
-        // broadcast され、活性化演算の shape 保存契約（rank-0 入力 →
-        // rank-0 出力。他の 4 活性化演算・`prelu_scalar_weight_rank0_
-        // preserves_shape` テスト参照）を破る（イシュー #2146 レビュー
-        // 指摘・codex #2262 スレッド・Bugbot 同旨）。
+        // broadcast され、shape 保存契約（rank-0 入力 → rank-0 出力。
+        // `prelu_scalar_weight_rank0_preserves_shape` テスト参照）を破る。
         vec![1; x_rank]
     } else {
         if x_rank < 2 {
@@ -417,12 +403,11 @@ mod tests {
     }
 
     /// PReLU のスカラー入力（`x` が rank 0・`weight` が `C == 1`）で
-    /// 出力の rank が保存されることを固定する（イシュー #2146 レビュー
-    /// 指摘・codex/#2262 スレッド・Bugbot 同旨。`w_broadcast_shape` を
+    /// 出力の rank が保存されることを固定する。`w_broadcast_shape` を
     /// `x_rank.max(1)` で底上げすると `x_rank == 0` でも `[1]` へ
     /// reshape され `[] ⊕ [1] -> [1]` の rank-0 → rank-1 leak が起きる。
     /// `vec![1; x_rank]` は `x_rank == 0` で空 shape（`[]`）になり、他の
-    /// 4 活性化演算と同じ rank 保存契約を満たす）。
+    /// 4 活性化演算と同じ rank 保存契約を満たす。
     #[test]
     fn prelu_scalar_weight_rank0_preserves_shape() {
         let tape = Tape::new();

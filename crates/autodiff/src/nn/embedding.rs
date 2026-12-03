@@ -1,5 +1,4 @@
-//! Embedding 層（イシュー #1604。`docs/compat-api-scope.md` §1.2 Tier
-//! 1「Embedding」）。
+//! Embedding 層（`docs/compat-api-scope.md` §1.2 Tier 1「Embedding」）。
 //!
 //! `nn::Linear`（`linear.rs`）・`nn::RmsNorm`／`LayerNorm`（`norm.rs`）と
 //! 同じ「本体（`Embedding`。`Tensor<f32>` を永続保持する層パラメータ）
@@ -10,21 +9,19 @@
 //!
 //! forward の実体は `Var::embedding`（`var.rs`）——`Op::Embedding`
 //! （`tape.rs`）として tape に記録され、`BackendOps::gather`／
-//! `scatter`（イシュー #1776 で 3 バックエンドとも実装済み）の上に
+//! `scatter`（3 バックエンドとも実装済み）の上に
 //! 直接乗るため、本モジュール自体は新規カーネルを持たない。
 //!
-//! **`Module` trait の実装（イシュー #1760 で解消）**: `Module::forward`
+//! **`Module` trait の実装**: `Module::forward`
 //! は f32 `Var` 入力契約だが、embedding の入力は本来整数クラス id
-//! （`Tensor<i32>`）であり型が一致しない。本イシューでは
-//! [`EmbeddingVars::forward_from_var`] を新設し、入力の `Var<f32>` を
+//! （`Tensor<i32>`）であり型が一致しない。
+//! [`EmbeddingVars::forward_from_var`] が入力の `Var<f32>` を
 //! `Var::to_tensor()` で実体化したうえで [`ids_from_f32`]（非有限・
 //! 非整数・負・`i32::MAX` 超過を fail-closed に拒否する厳格変換。
 //! 黙示の飽和・切り捨て変換はしない。`.claude/rules/security.md`
 //! A03）を通して整数 id へ変換することでこの型不一致を橋渡しする。
 //! `compat::Sequential` 側は [`crate::nn::module::Module::as_embedding`]
-//! フックで `Embedding` 層を認識する（`as_linear` と同型。旧版がここで
-//! 挙げていた「`Sequential` に積んだ `Embedding` が黙って学習されない
-//! 罠」はこのフックで解消済み）。
+//! フックで `Embedding` 層を認識する（`as_linear` と同型）。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 
@@ -66,17 +63,15 @@ impl Embedding {
     /// `Embedding::new(usize::MAX / 2 + 1, 2, ..)`）で overflow し、
     /// `Tensor::new` の検証に到達する前に panic しうる（本番経路
     /// panic 禁止。`.claude/rules/coding-rust.md`。`nn::rnn::
-    /// build_gate_params` と同型の対応。codex-review P1 指摘）。続く
+    /// build_gate_params` と同型の対応）。続く
     /// 重み確保自体も `try_normal_init`（`Vec::try_reserve_exact` 使用）
     /// で行い、要素数乗算が overflow しなくても確保バイト数が
     /// `isize::MAX` を超える場合（例:
     /// `Embedding::new(1, isize::MAX as usize, ..)`）に panic せず
     /// 非アロケーションな `AutodiffError::Shape(ShapeError::
-    /// ElementCountOverflow)` を返す（codex-review P1 指摘。返り値は
-    /// イシュー #2248 で `InvalidArgument` から変更: 確保失敗の
-    /// *報告*経路自体で新たな `String` 確保〈`format!`〉を行う構造
-    /// だったため、`nn::init::alloc_failed` と同じ理由で非アロケー
-    /// ション化した）。
+    /// ElementCountOverflow)` を返す（確保失敗の*報告*経路自体で
+    /// `String` を確保しないよう、`nn::init::alloc_failed` と同じ理由で
+    /// `InvalidArgument` ではなく非アロケーション）。
     pub fn new(
         num_embeddings: usize,
         embedding_dim: usize,
@@ -96,9 +91,8 @@ impl Embedding {
             )));
         }
         // `num_embeddings * embedding_dim` の要素数乗算を `checked_mul`
-        // で検証する（`nn::rnn::build_gate_params` と同型。イシュー
-        // #1604 codex-review P1 指摘: 未検査乗算は大きな入力で
-        // overflow し `Tensor::new` の検証に到達する前に panic する）。
+        // で検証する（`nn::rnn::build_gate_params` と同型。未検査乗算は
+        // 大きな入力で overflow し `Tensor::new` の検証に到達する前に panic する）。
         let weight_len = num_embeddings.checked_mul(embedding_dim).ok_or_else(|| {
             AutodiffError::InvalidArgument(format!(
                 "Embedding::new: num_embeddings (={num_embeddings}) * embedding_dim (={embedding_dim}) \
@@ -109,7 +103,7 @@ impl Embedding {
         // `try_normal_init` は `Vec::try_reserve_exact` で確保可否を
         // 先に検証するため、`weight_len` の乗算自体は overflow しなく
         // ても確保バイト数が `isize::MAX` を超える場合に panic せず
-        // `Err` を返す（イシュー #1604 codex-review P1 指摘）。
+        // `Err` を返す。
         let mut weight_data =
             try_normal_init(weight_len, weight_seed).map_err(|_| alloc_failed())?;
         if let Some(p) = padding_idx {
@@ -305,28 +299,24 @@ impl<'t> EmbeddingVars<'t> {
     }
 
     /// `Module::forward`（f32 `Var` 契約）から embedding を呼べるように
-    /// する橋渡し（イシュー #1760。モジュール doc「`Module` trait の
+    /// する橋渡し（モジュール doc「`Module` trait の
     /// 実装」節参照）。`input` を層 1（fallible）実体化境界
     /// `crate::tape::materialize_fallible` で実体化し
     /// `ids_from_f32`（非公開のためコードスパン表記で参照しリンク化
     /// しない。`nn/attention.rs` の `sdpa_compose` 等と同じ規約）で
     /// 厳格に整数 id へ変換してから [`Self::forward`] へ委譲する。
     ///
-    /// **`Var::to_tensor()`（層 2・非 fallible 境界）を使わない理由**
-    /// （codex-review P0 指摘・イシュー #1760 PR #1884 レビュー）:
+    /// **`Var::to_tensor()`（層 2・非 fallible 境界）を使わない理由**:
     /// `to_tensor()` は checkpoint 解放済みノードの再計算失敗
     /// （poison）をゼロテンソルへ黙って吸収する契約
     /// （`materialize_non_fallible` doc 「poison 契約」節参照）。
-    /// この吸収されたゼロが `ids_from_f32` の「非有限・非整数・負を
-    /// 拒否」検査は素通りし（`0.0` は有限な整数値）「有効な id 0」
-    /// として本関数がそのまま `forward` へ渡してしまい、かつ
+    /// この吸収されたゼロは `ids_from_f32` の検査を素通りし（`0.0` は
+    /// 有限な整数値）「有効な id 0」として `forward` へ渡る。かつ
     /// `Tensor<i32>` へ変換した時点でテープ追跡から切り離されるため
-    /// （doc 下記「勾配経路を持たない」参照）、後続の
-    /// `Tape::backward`（層 1・`materialize_fallible` 経由で poison を
-    /// `AutodiffError` として検出する fail-closed 契約）からもこの
-    /// 汚染を検知する経路がなくなる。`materialize_fallible` を直接
-    /// 使えば、poison 発生時にここで即座に `Err` として呼び出し元へ
-    /// 伝播し、汚染されたゼロを「有効な id」として取り込む事故を防ぐ。
+    /// （下記「勾配経路を持たない」参照）、後続の `Tape::backward`
+    /// （poison を `AutodiffError` として検出する fail-closed 契約）
+    /// からも汚染を検知できない。`materialize_fallible` を直接使えば、
+    /// poison 発生時にここで即座に `Err` を呼び出し元へ伝播できる。
     ///
     /// **`input` 自身は勾配経路を持たない**: [`Var::embedding`] の
     /// `index` 引数が常に非 `Var`（生 `Tensor<i32>`）である契約と同じ
@@ -390,9 +380,8 @@ mod tests {
         assert!(matches!(err, AutodiffError::InvalidArgument(_)));
     }
 
-    // codex-review P1 指摘（イシュー #1604）の回帰テスト: 要素数乗算
-    // オーバーフローを `checked_mul` で検査せずに `Tensor::new` へ
-    // 到達すると panic していた（本番経路 panic 禁止）。
+    // 回帰テスト: 要素数乗算オーバーフローは `checked_mul` で検査し、
+    // `Tensor::new` へ到達させない（本番経路 panic 禁止）。
     #[test]
     fn new_rejects_element_count_overflow_without_panicking() {
         let Err(err) = Embedding::new(usize::MAX / 2 + 1, 2, Some(0), 42) else {
@@ -401,10 +390,9 @@ mod tests {
         assert!(matches!(err, AutodiffError::InvalidArgument(_)));
     }
 
-    // codex-review P1 指摘（イシュー #1604）の回帰テスト: 要素数乗算が
-    // overflow しなくても `Vec::with_capacity` 相当の確保が
-    // `isize::MAX` バイトを超えると capacity overflow で panic して
-    // いた。`try_reserve_exact` で確保失敗を型付きエラーへ変換する。
+    // 回帰テスト: 要素数乗算が overflow しなくても確保が
+    // `isize::MAX` バイトを超える場合は、`try_reserve_exact` で確保失敗を
+    // 型付きエラーへ変換する（capacity overflow で panic しない）。
     #[test]
     fn new_rejects_allocation_too_large_without_panicking() {
         let Err(err) = Embedding::new(1, isize::MAX as usize, None, 42) else {

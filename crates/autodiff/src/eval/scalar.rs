@@ -53,18 +53,16 @@ pub(crate) fn binary(lhs: &Tensor<f32>, rhs: &Tensor<f32>, op: ScalarBinaryOp) -
 // - `Maximum`／`Minimum` の tie（`a == b`）は `0.5`／`0.5` に分配
 //   （PyTorch 準拠。`Var::max`〈縮約〉の先勝ち規約とは別演算）。
 //   **`a`／`b` のいずれかが `NaN` の場合はタイ分割ではなく `(0.0, 0.0)`**
-//   （`Clamp` の NaN 規約と統一。PR #1686 codex-review／Bugbot 指摘の
-//   是正・`docs/scalar-op-dispatch-design.md` 参照）。
-// - イシュー #2145: `Floor`／`Ceil`／`Round`／`Sign` は区分定数のため
-//   勾配は恒等的に `0`（`ScalarUnaryOp::is_piecewise_constant`）。
-//   `Reciprocal` は `-y^2`、`Rsqrt` は `-0.5*y/x`（forward 記録値 `y`
-//   を再利用。`Sqrt`/`Exp` と同型）。`Erf` は `2/√π・exp(-x^2)`
-//   （`f64` で計算し 1 回 downcast。`tensor_core::scalar_op::
-//   erf_grad`）。
-// - イシュー #2634: `Atan`／`Asin`／`Acos`／`Sinh`／`Cosh`／`Asinh`／
-//   `Acosh`／`Atanh`／`Atan2` の係数は `f64` で計算し 1 回 downcast
-//   （定義域の境界・外側は IEEE のまま `inf`／`NaN`。PyTorch 2.14.0 と
-//   の突合は `docs/autodiff-trig-ops-decision.md` §5）。
+//   （`Clamp` の NaN 規約と統一）。
+// - `Floor`／`Ceil`／`Round`／`Sign` は区分定数のため勾配は恒等的に `0`
+//   （`ScalarUnaryOp::is_piecewise_constant`）。`Reciprocal` は `-y^2`、
+//   `Rsqrt` は `-0.5*y/x`（forward 記録値 `y` を再利用。`Sqrt`/`Exp` と
+//   同型）。`Erf` は `2/√π・exp(-x^2)`（`f64` で計算し 1 回 downcast。
+//   `tensor_core::scalar_op::erf_grad`）。
+// - `Atan`／`Asin`／`Acos`／`Sinh`／`Cosh`／`Asinh`／`Acosh`／`Atanh`／
+//   `Atan2` の係数は `f64` で計算し 1 回 downcast（定義域の境界・外側は
+//   IEEE のまま `inf`／`NaN`。PyTorch との突合は
+//   `docs/autodiff-trig-ops-decision.md` §5）。
 // - `Pow`（binary）の `db`（`∂/∂b[a^b] = a^b・ln(a)`）は `a == 0` の
 //   場合 `0` にマスクする（PyTorch のマスク規約。`ln(0) = -inf` に
 //   `y = 0` が掛かり `NaN` になるのを避ける）。`da`
@@ -127,8 +125,7 @@ pub(crate) fn unary_grad_factor(op: ScalarUnaryOp, x: f32, y: f32) -> f32 {
                 // forward 出力 `y` から復元すると `alpha` が大きく `x` が
                 // 負のとき `y` が `-alpha` へ丸まり係数が `0` になって
                 // 勾配が消失する（例: `x=-20, alpha=1e8` で解析値
-                // 約 `0.2061` が `0.0` になる。PR #1686 codex-review
-                // 指摘 P2）。入力 `x` から直接 `alpha * exp(x)` を計算する。
+                // 約 `0.2061` が `0.0` になる）。入力 `x` から直接 `alpha * exp(x)` を計算する。
                 alpha * x.exp()
             }
         }
@@ -150,9 +147,7 @@ pub(crate) fn unary_grad_factor(op: ScalarUnaryOp, x: f32, y: f32) -> f32 {
             // `exponent == 0.0` は forward が定数関数（`x^0 = 1`）に
             // なるため勾配は常に 0。ガードなしだと `x == 0.0` かつ
             // `exponent == 0.0` で `0.0 * 0.0.powf(-1.0)` = `0.0 * inf`
-            // = `NaN` になる（PR #1686 codex-review 指摘 P2。
-            // `docs/scalar-op-dispatch-design.md`「PR #1686 codex-review／
-            // Bugbot 指摘の是正」参照）。
+            // = `NaN` になる。
             if exponent == 0.0 {
                 0.0
             } else {
@@ -265,8 +260,7 @@ pub(crate) fn binary_partials(op: ScalarBinaryOp, a: f32, b: f32, y: f32) -> (f3
         ScalarBinaryOp::Add => (1.0, 1.0),
         ScalarBinaryOp::Sub => (1.0, -1.0),
         ScalarBinaryOp::Mul => (b, a),
-        // `db = -a / b^2` を `-(a / b) / b` へ変形する（PR #1686
-        // codex-review 指摘 P2）。`b * b` を先に計算すると
+        // `db = -a / b^2` を `-(a / b) / b` へ変形する。`b * b` を先に計算すると
         // `a == b == 1e-30` で `b*b` が 0 へ underflow して `-inf`、
         // `a == b == 1e20` で `b*b` が `inf` へ overflow して `-0.0`
         // になり、いずれも数学的に有限な値（`-1/b`）から懸け離れる。
@@ -277,20 +271,19 @@ pub(crate) fn binary_partials(op: ScalarBinaryOp, a: f32, b: f32, y: f32) -> (f3
             // `b == 0.0` は forward が定数関数（`a^0 = 1`）になるため
             // da は常に 0。ガードなしだと `a == 0.0` かつ `b == 0.0` で
             // `0.0 * 0.0.powf(-1.0)` = `0.0 * inf` = `NaN` になる（unary
-            // `PowScalar` と同型の bug。PR #1686 codex-review 指摘 P2）。
+            // `PowScalar` と同型の bug）。
             let da = if b == 0.0 { 0.0 } else { b * a.powf(b - 1.0) };
             let db = if a == 0.0 { 0.0 } else { y * a.ln() };
             (da, db)
         }
         // `a`／`b` のいずれかが `NaN` のとき、IEEE 754 比較
         // （`>`／`<`）はすべて `false` になり `else` 節（タイ分割
-        // `0.5`/`0.5`）へ落ちてしまう（Bugbot 指摘）。forward
+        // `0.5`/`0.5`）へ落ちてしまう。forward
         // （`tensor_core::scalar_op::nan_propagating_max`/`_min`）は
         // `NaN` を明示伝播しており、`Clamp` が `NaN` 入力で勾配を
         // ゼロにする規約（本モジュール doc「数値規約」）と揃え、
         // `Maximum`/`Minimum` も `NaN` 入力では両入力の勾配をゼロに
-        // する（`docs/scalar-op-dispatch-design.md`「PR #1686
-        // codex-review／Bugbot 指摘の是正」で規約として明記）。
+        // する（規約は `docs/scalar-op-dispatch-design.md`）。
         ScalarBinaryOp::Maximum => {
             if a.is_nan() || b.is_nan() {
                 (0.0, 0.0)

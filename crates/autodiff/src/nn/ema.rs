@@ -1,6 +1,6 @@
 //! 指数移動平均（EMA。PyTorch `torch.optim.swa_utils.AveragedModel`
 //! （`avg_fn` に EMA 式を渡した用法）／Keras 3
-//! `EMAOverlay`（`ema_momentum`）相当。イシュー #2179・親 #2131
+//! `EMAOverlay`（`ema_momentum`）相当。親 #2131
 //! 「PyTorch／TF 置き換えの API 網羅」）。
 //!
 //! # 役割・呼び出し文脈
@@ -30,7 +30,7 @@
 //!   結線して同等の効果を得る（`crates/facade/tests/
 //!   compat_sequential_ema_manual.rs`）。
 //!
-//! facade への公開はイシュー #2560（親 #2558）で実施済み: 内部 `nn::Module` を
+//! facade へは公開済み: 内部 `nn::Module` を
 //! 露出させないため素の再エクスポートではなく facade 独自の薄いラッパー
 //! `fandhe_ai::optim::ExponentialMovingAverage`（`crates/facade/src/optim_ema.rs`）
 //! として公開し、`fit` への結線は `compat::Callback::Ema`（`FitConfig` へは
@@ -60,10 +60,10 @@
 //! 呼び出し回数のカウンタのみで、TensorFlow の `num_updates` による
 //! decay ウォームアップ（`min(decay, (1 + n) / (10 + n))`）は opt-in
 //! （既定 OFF）の [`ExponentialMovingAverage::with_warmup`] として
-//! 提供する（イシュー #3833。`docs/autodiff-ema-decision.md` §18・§20）。
+//! 提供する（`docs/autodiff-ema-decision.md` §18・§20）。
 //! n は更新の**前**の `num_updates`（初回は 0）で、実効 decay は
 //! `min(decay, ((1 + n) as f64 / (10 + n) as f64) as f32)`。OFF の経路は
-//! 従来と bit 単位で同一（実効 decay が `self.decay` そのもの）。
+//! ウォームアップなしと bit 単位で同一（実効 decay が `self.decay` そのもの）。
 //!
 //! # スコープ
 //!
