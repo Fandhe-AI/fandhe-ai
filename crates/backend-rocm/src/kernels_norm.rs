@@ -32,7 +32,7 @@
 //! 手動境界チェック（`row >= rows`・`ch >= c`・`i < hidden`／`i < m`・`col >= hidden`・`idx >= numel`）を
 //! 残す。添字・ループカウンタは `long long`。`rsqrtf`・`INFINITY`・`#include` は使わない。カーネル内
 //! コメントは ASCII のみ（HIPRTC への非 ASCII 入力を避ける）。`__shfl_xor` の double オーバーロードの
-//! HIPRTC 実コンパイルと `__builtin_fma` の f64 命令化は実機で未確認。
+//! HIPRTC 実コンパイルと `__builtin_fma` の f64 命令化は実機で未確認（#3159）。
 
 use crate::error::RocmError;
 use crate::kernel_source::KernelSource;

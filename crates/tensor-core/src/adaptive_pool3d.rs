@@ -7,6 +7,7 @@
 //!   `autodiff::grad` の VJP・`backend-cpu` の `adaptive_pool3d_avg`／`adaptive_pool3d_max` が本モジュールを
 //!   直接呼ぶ。窓の走査順・タイ／NaN 規則・アキュムレータ契約をクレート間で複製しない
 //!   （[`crate::pool3d`] と同じ方式）。窓は軸ごとに [`crate::adaptive_window`]（2D 版と共有）で求める。
+//! - CUDA／Metal の専用カーネルは未対応で、GPU 実機 parity は未実測（#3860／#3861）。
 //!
 //! # 数値契約
 //!

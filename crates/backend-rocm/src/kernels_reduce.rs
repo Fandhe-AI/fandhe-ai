@@ -11,7 +11,7 @@
 //! `warp_sums` の長さと 2 段目の読み出し境界は `WARPS_PER_BLOCK = BLOCK_DIM / wave 幅`（wave64 で 4・
 //! wave32 で 8）から導く。8 warp 固定のまま wave64 へ持ち込むと未初期化読みになる
 //! （`warp_model.rs::cuda_fixed_eight_warps_breaks_on_wave64` で固定）。`__shfl_xor` はマスク引数を取らない
-//! 非 sync 版（`WARP_SHFL_XOR`）。`double` オーバーロードの HIPRTC コンパイルは実機未確認。
+//! 非 sync 版（`WARP_SHFL_XOR`）。`double` オーバーロードの HIPRTC コンパイルは実機未確認（#3159）。
 //!
 //! 1 warp = 1 行の coalesced 版（`*_lastaxis_f32`）は持たず、`inner == 1` も汎用の `*_axis_f32`
 //! （1 スレッド = 1 出力・軸を昇順に逐次）で処理する。block = wave 幅の起動には明示 geometry の

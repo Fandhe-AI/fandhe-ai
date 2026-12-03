@@ -8,7 +8,7 @@
 //! 確保のみ。`BackendOps::gemm` 内部の一時確保は `DeviceBuffer` を経由しないため対象外で、
 //! 本ハーネスは代表ワーキングセット（A・B・C）を保持したまま `gemm` を実行して最小限の常駐量を模す。
 //! Linux では参考値として `/proc/self/status` の `VmHWM` を `vm_hwm_bytes` に採取する
-//! （macOS は `libc` 追加が許容依存外のため `None`。`.claude/rules/deps-policy.md`）。
+//! （macOS は `libc` 追加が許容依存外のため `None`。申し送り #180。`.claude/rules/deps-policy.md`）。
 //! `gemm_alloc_peak_bytes`（[`crate::alloc_tracker`]）は CPU 限定で `GlobalAlloc` フックにより `gemm`
 //! 区間の実ヒープ確保量を実測する（CUDA・Metal は `None`）。
 //!
