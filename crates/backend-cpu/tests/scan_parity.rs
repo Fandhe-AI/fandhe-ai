@@ -212,9 +212,7 @@ fn backend_ops_cumsum_and_cumprod_reject_axis_out_of_range() {
 /// 3 次元・中間軸縮約（`outer > 1` かつ `inner > 1` が同時に成立する
 /// shape `[2, 3, 4]`・`dim=1`）でも `cumsum`／`cumprod` の CPU ネイティブ
 /// 実装が `eval::` フォールバックと bit 完全一致することを確認する
-/// （レビュー指摘: 既存の他テストは rank ≤ 2 の形状に限られ、outer/
-/// inner が両方 1 より大きいケースを直接検証していなかった。イシュー
-/// #1731）。
+/// （他テストは rank ≤ 2 に限られるため、outer/inner が両方 1 より大きいケースを直接検証する）。
 #[test]
 fn cumsum_and_cumprod_native_matches_eval_fallback_bit_exact_3d_middle_axis() {
     let x = t(

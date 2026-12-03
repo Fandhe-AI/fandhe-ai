@@ -1,54 +1,22 @@
-//! `TypedOps<half::bf16>` の CPU 実装(イシュー #1699・親 #1649・
-//! `docs/backend-dtype-dispatch-design.md` §4.2)。
+//! `TypedOps<half::bf16>` の CPU 実装(`docs/backend-dtype-dispatch-design.md` §4.2)。
 //!
-//! # 方針: f32 カーネル再利用(bf16 専用カーネルを書かない)
+//! bf16 専用カーネルは書かず、f32 カーネル本体を変えない 3 段の薄いラッパーに徹する。
+//! 数値契約は「f32 へ昇格して計算し、最後に 1 回だけ丸めて bf16 へ戻す」(設計 §5・§6)。
 //!
-//! bf16 は「性能」ではなく「メモリ帯域・省メモリ表現」のための dtype
-//! であり(設計 §5)、数値契約自体が「f32 へ昇格して計算し、最後に
-//! 1 回だけ丸めて bf16 へ戻す」ことを求める(設計 §6)。したがって
-//! 本モジュールは次の 3 段の薄いラッパーに徹し、`elementwise`/
-//! `gemm`/`gemm_blis`/`reduction`/`parity` の f32 カーネル本体を
-//! **1 行も変更しない**:
+//! 1. [`promote`]: `Tensor<bf16>` → `Tensor<f32>`(損失なし。non-contiguous view は
+//!    `contiguous()` で吸収する)
+//! 2. 既存 f32 カーネル(`ops::CpuBackendOps` 経由の `gemm`・`elementwise`・`reduction`)
+//! 3. [`round_to_bf16`]: `Tensor<f32>` → `Tensor<bf16>`(最近接偶数丸めを要素ごとに 1 回)
 //!
-//! 1. [`promote`]: `Tensor<bf16>` → `Tensor<f32>`(bf16→f32 は完全表現
-//!    可能で損失なし。`contiguous()` で non-contiguous view を吸収して
-//!    から複製する)
-//! 2. 既存 f32 カーネル(`ops::CpuBackendOps` 経由の `gemm`・
-//!    `elementwise::{add,mul,relu,exp,tanh}`・`reduction::{sum,max}`)
-//! 3. [`round_to_bf16`]: `Tensor<f32>` → `Tensor<bf16>`
-//!    (`bf16::from_f32` は最近接偶数丸め。要素ごとに 1 回のみ適用)
+//! # 数値契約
 //!
-//! この構成により「f32 経路 bit 同一」(本イシューの受け入れ条件)は
-//! `git diff --stat` で構造的に証明できる(`crate::elementwise`・
-//! `crate::gemm`・`crate::gemm_blis`・`crate::reduction`・`crate::parity`・
-//! `fandhe_ai_tensor_core` を変更しないため)。
+//! bf16 は仮数 8 bit で `parity::RELATIVE_TOLERANCE`(1e-3)より粗いため、参照値も
+//! bf16 へ丸めてから比較する。累積順序の異なる f32 経路どうしを bf16 丸めして比べる
+//! 検証は、丸め境界で 1 ulp ずれうるので行わない(`gemm` は
+//! `parity::matmul_reference_fma` と bit 一致するので参照点をそちらに揃える)。
+//! `sum` の f64 アキュムレータは f32 カーネル側が満たすので、f32 出力を 1 回丸める。
 //!
-//! # 数値契約の要点(設計 §6。tolerance・baseline は不変)
-//!
-//! bf16 は仮数 8 bit(1 ulp ≈ 2^-8・半 ulp ≈ 2^-9)であり、
-//! `parity::RELATIVE_TOLERANCE`(1e-3)より粗い。したがって「参照値も
-//! 出力 dtype(bf16)へ丸めてから比較する」契約でなければ複合判定は
-//! 意味を持たない(`1.0 + 2^-8` が f32 では区別できるが bf16 では
-//! `1.0` へ丸められる、という設計 §6 の例を本モジュールの単体テストで
-//! 固定する)。乱数入力を異なる累積順序の f32 経路(例: 本番 BLIS 経路
-//! と逐次参照)へ通したうえで両側 bf16 丸めして比較する検証は行わない
-//! (丸め境界を跨いで 1 bf16 ulp ずれうるため。`gemm` は本番 BLIS 経路
-//! と `parity::matmul_reference_fma` が bit 完全一致する契約(
-//! `tests/gemm_blis_parity.rs`)があるため、参照点をそちらに揃えれば
-//! この問題を回避できる)。
-//!
-//! `sum` の f64 アキュムレータ契約は f32 カーネル([`crate::reduction`])
-//! 自身が既に満たしている(`sum_slice` は `CHUNK` 単位で f64 累算し
-//! 最後に 1 回 `as f32`)ため、本モジュールは f32 出力を bf16 へ 1 回
-//! 丸めるのみで足りる(方式 (a)。f64 中間値へ直接アクセスして bf16 へ
-//! 丸める方式 (b) は `reduction::CHUNK` 等の可視性拡張を要するため
-//! 採らない)。
-//!
-//! # スコープ外
-//!
-//! `Var`/`Tape`/VJP・facade 公開面・`MemoryOps`/resident 系・
-//! カーネル融合(`gemm_bias_act` 等)・bf16 専用 SIMD は対象外
-//! (設計 §8。親 #1649 の分解方針どおり後続イシューへ引き継ぐ)。
+//! スコープ外: `Var`/`Tape`/VJP・facade 公開面・`MemoryOps`・カーネル融合・bf16 専用 SIMD。
 
 use half::bf16;
 

@@ -1,24 +1,19 @@
-//! TASK-1.9c（#46）の受け入れ条件「同一コードで 3 バックエンド（CPU／
-//! CUDA／Metal）のカーネルが呼び分けられる」を直接検証する統合テスト。
+//! 「同一コードで 3 バックエンド（CPU／CUDA／Metal）のカーネルが呼び分けられる」
+//! ことを直接検証する統合テスト。
 //!
-//! `fandhe_ai_backend_cpu::CpuBackendOps`・`fandhe_ai_backend_cuda::CudaBackendOps`・
-//! （macOS のみ）`fandhe_ai_backend_metal::MetalBackendOps` を `Vec<&dyn BackendOps>`
-//! へ束ね、`fandhe_ai_tensor_core::ops_for` が単一の trait オブジェクト経由で
-//! `Device` ごとに正しい実装へディスパッチできることを、同一の呼び出し
-//! コード（[`run_gemm_through_dispatch`]）で検証する。
+//! `CpuBackendOps`・`CudaBackendOps`・（macOS のみ）`MetalBackendOps` を
+//! `Vec<&dyn BackendOps>` へ束ね、`fandhe_ai_tensor_core::ops_for` が単一の trait
+//! オブジェクト経由で `Device` ごとに正しい実装へディスパッチできることを、同一の
+//! 呼び出しコード（[`run_gemm_through_dispatch`]）で検証する。
 //!
-//! - CPU: 実際に `gemm` を実行し既知値と一致することを確認する（CI で
-//!   常時実行。CPU は無条件で有効なため実カーネル検証が可能）。
-//! - CUDA/Metal: `ops_for` が正しい実装を選択すること、およびデバイス
-//!   不在環境（本 CI 環境は CUDA 非搭載・非 macOS）では型付きエラー
-//!   （`CudaUnavailable` 等）を返すこと（panic しない）を検証する。
-//!   実機での実行検証（GPU 実カーネル一致）は `#[ignore]` 分離し、3
-//!   バックエンド網羅の本格的な統合テストは TASK-1.9d（#47）が
-//!   `backend_ops_integration.rs`（CPU 全 8 演算・非 contiguous・エラー
-//!   経路・端点・3 バックエンド横断エンドツーエンド）・
-//!   `backend-cuda/tests/backend_ops_real_device.rs`・
-//!   `backend-metal/tests/backend_ops_real_device.rs`（実機 `#[ignore]`）で
-//!   引き継いだ（本テストは受け入れ条件検証に必要な最小限に留める）。
+//! - CPU: 実際に `gemm` を実行し既知値と一致することを確認する（CI で常時実行）。
+//! - CUDA/Metal: `ops_for` が正しい実装を選ぶこと、デバイス不在環境（CUDA 非搭載・
+//!   非 macOS）で型付きエラー（`CudaUnavailable` 等）を返し panic しないことを検証する。
+//!   実機での GPU 実カーネル一致は `#[ignore]` に分離する。
+//!
+//! 3 バックエンド網羅の統合テストは `backend_ops_integration.rs`・
+//! `backend-cuda/tests/backend_ops_real_device.rs`・
+//! `backend-metal/tests/backend_ops_real_device.rs` が受け持つ。
 
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_backend_cuda::CudaBackendOps;
@@ -160,8 +155,7 @@ fn same_code_dispatches_gemm_to_metal_backend_or_returns_typed_error() {
     // 不在。`MetalError::DeviceUnavailable`）を `map_metal_error`
     // （`backend-metal/src/memory.rs`）経由で
     // `BackendError::DeviceUnavailable` に統一している
-    // （`backend-metal/src/ops.rs`）ため、この分岐も許容する必要がある
-    // （PR #262 Bugbot 指摘対応）。
+    // （`backend-metal/src/ops.rs`）ため、この分岐も許容する必要がある。
     match run_gemm_through_dispatch(&ops, Device::Metal, &a, &b) {
         Ok(result) => {
             assert_eq!(result.shape(), &[2, 2]);
@@ -782,7 +776,7 @@ fn cuda_adaptive_pool3d_ops_are_unsupported_not_panic() {
     ));
 }
 
-/// イシュー #3823（codex P1）: `adaptive_pool3d_avg`／`adaptive_pool3d_max` は実体化（contiguous）より
+/// `adaptive_pool3d_avg`／`adaptive_pool3d_max` は実体化（contiguous）より
 /// 先に形状を検証するため、巨大 broadcast view を直接渡しても capacity overflow で panic せず
 /// 型付きエラーを返す。
 #[cfg(target_pointer_width = "64")]

@@ -230,8 +230,7 @@ fn gemm_batched_zero_batch_returns_empty_output() {
 
 /// 出力要素数のバイトサイズが `Vec` の allocation 上限（`isize::MAX`
 /// バイト）を超える巨大なバッチ次元は、実際に確保を試みてパニックする
-/// のではなく `BackendError::ShapeMismatch` を返す（PR #1810
-/// codex-review P1 是正の回帰テスト）。
+/// のではなく `BackendError::ShapeMismatch` を返す。
 ///
 /// `B = isize::MAX as usize / 4 + 1` を選ぶと `B * size_of::<f32>()`
 /// （`m = n = 1` なので出力要素数は `B` に一致）がちょうど
@@ -256,12 +255,11 @@ fn gemm_batched_huge_batch_output_bytes_overflow_is_shape_mismatch_not_panic() {
 
 /// 出力要素数が 0（`m == 0` または `n == 0`）の巨大なバッチ次元は、
 /// no-op GEMM を `batch_len` 回繰り返してハングするのではなく直ちに
-/// 空テンソルを返す（PR #1810 Cursor Bugbot Medium 是正の回帰テスト）。
+/// 空テンソルを返す。
 ///
 /// `[B, 0, 0]` × `[B, 0, 1]`（`m = 0`）と `[B, 1, 0]` × `[B, 0, 0]`
 /// （`n = 0`）はいずれも要素数積 0 で実データを確保せずに構築でき、
-/// 出力要素数も 0 なので確保前検証を通過する。是正前はここで
-/// `B ≈ 2^61` 回のループに入っていた。
+/// 出力要素数も 0 なので確保前検証を通過する。
 #[test]
 fn gemm_batched_huge_batch_with_empty_output_returns_immediately() {
     let huge_batch = isize::MAX as usize / 4 + 1;
@@ -280,12 +278,9 @@ fn gemm_batched_huge_batch_with_empty_output_returns_immediately() {
     assert_eq!(out.numel(), 0);
 }
 
-/// 空出力の早期 return はオペランドの broadcast 実体化より前に行う
-/// （PR #1810 codex-review P2 是正の回帰テスト）。`a = [1, 1, 1]`
-/// （1 要素）と `b = [B, 1, 0]`（空）の結果は `[B, 1, 0]` で確定する
-/// ため、`a` を `B` 要素へ実体化してはならない（是正前は
-/// `B = isize::MAX / 4 + 1` で `ShapeMismatch`、より小さい `B` でも
-/// 不要な大量確保が発生していた）。
+/// 空出力の早期 return はオペランドの broadcast 実体化より前に行う。
+/// `a = [1, 1, 1]`（1 要素）と `b = [B, 1, 0]`（空）の結果は `[B, 1, 0]` で
+/// 確定するため、`a` を `B` 要素へ実体化してはならない（不要な大量確保になる）。
 #[test]
 fn gemm_batched_empty_output_skips_broadcast_materialization() {
     let huge_batch = isize::MAX as usize / 4 + 1;

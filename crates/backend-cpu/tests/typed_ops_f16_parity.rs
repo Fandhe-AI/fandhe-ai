@@ -1,25 +1,19 @@
-//! `TypedOps<half::f16>` の受け入れ基準対応テスト（イシュー #1698・親 #1649）。
+//! `TypedOps<half::f16>` の受け入れ基準対応テスト。
 //!
-//! 設計方針（`crates/backend-cpu/src/typed_f16.rs` モジュール doc）は
-//! 「f16 をソフトウェア変換で f32 へ昇格 → 既存 f32 `BackendOps` カーネル
-//! （`gemm`／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max`）へ委譲 →
-//! 出力を f16 へ 1 回丸め」。本ファイルはクレート境界外（統合テスト）
-//! から次を検証する:
+//! 設計方針（`crates/backend-cpu/src/typed_f16.rs` モジュール doc）は、f16 を f32 へ
+//! 昇格 → 既存 f32 `BackendOps` カーネルへ委譲 → 出力を f16 へ 1 回丸め。統合テストとして
+//! 次を検証する。実機依存なし（CPU のみ）のため `#[ignore]` 分離は不要。
 //!
 //! 1. `&dyn BackendOps` 経由で `typed_ops_f16()` が `Some` を返すこと
 //!    （`typed_ops_f64`／`typed_ops_bf16` の状態は assert しない）
-//! 2. `gemm` が `matmul_reference_fma`（p 昇順 `mul_add`）を f32 昇格→f16
-//!    丸めした値と bit 完全一致すること（複数形状）
-//! 3. elementwise（`add`／`mul`／`relu`／`exp`／`tanh`）がスカラー参照
-//!    実装（f32 昇格→f16 丸め）と bit 完全一致すること
-//! 4. reduction（`sum`／`max`）が f64 逐次和／`f32::max` 参照と
-//!    複合判定（`assert_parity`）で一致すること
-//! 5. 非 contiguous view（`transpose_2d`）が contiguous 実体化後と bit 一致
-//!    すること
-//! 6. エラー経路（shape 不整合・空縮約）が型付きエラーで返ること
-//!    （panic しない）
-//!
-//! 実機依存なし（CPU のみ）のため `#[ignore]` 分離は不要。
+//! 2. `gemm` が `matmul_reference_fma`（p 昇順 `mul_add`）を f32 昇格→f16 丸めした値と
+//!    bit 完全一致すること（複数形状）
+//! 3. elementwise（`add`／`mul`／`relu`／`exp`／`tanh`）がスカラー参照実装
+//!    （f32 昇格→f16 丸め）と bit 完全一致すること
+//! 4. reduction（`sum`／`max`）が f64 逐次和／`f32::max` 参照と複合判定
+//!    （`assert_parity`）で一致すること
+//! 5. 非 contiguous view（`transpose_2d`）が contiguous 実体化後と bit 一致すること
+//! 6. エラー経路（shape 不整合・空縮約）が panic せず型付きエラーで返ること
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_backend_cpu::{CpuBackendOps, assert_parity};

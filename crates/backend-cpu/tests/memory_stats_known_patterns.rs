@@ -1,24 +1,18 @@
-//! TASK-14.1c（#176・REQ-14）: 「既知サイズのテンソルを N 個確保した場合の
-//! 期待値」をバックエンド共通シグネチャ（`MemoryOps` + `MemoryStats`）経由
-//! で検証する統合テスト。spec の受け入れ基準の文言（`docs/spec/05-tasks.md`
-//! TASK-14.1）どおり、`tensor-core` 側（`memory_stats_known_patterns.rs`）が
-//! トラッカー層を直接駆動するのに対し、本ファイルは `CpuMemory::alloc_zeroed`／
-//! `upload` を経由した「テンソル確保」単位で期待値を検証する。
+//! 「既知サイズのテンソルを N 個確保した場合の期待値」を、バックエンド共通シグネチャ
+//! （`MemoryOps` + `MemoryStats`）経由で検証する統合テスト。
 //!
-//! 期待バイト数は `numel * size_of::<f32>()`（= numel * 4）から解析的に
-//! 導出する（`crates/backend-cpu/src/memory.rs` の `checked_byte_len` と
-//! 同じ換算式）。
+//! `tensor-core` 側（`memory_stats_known_patterns.rs`）がトラッカー層を直接駆動するのに
+//! 対し、本ファイルは `CpuMemory::alloc_zeroed`／`upload` を経由した「テンソル確保」
+//! 単位で期待値を検証する。期待バイト数は `numel * size_of::<f32>()`（= numel * 4）から
+//! 解析的に導出する（`crates/backend-cpu/src/memory.rs` の `checked_byte_len` と同じ換算式）。
 //!
-//! サイズクラス別プール（`fandhe_ai_tensor_core::pool::PooledMemory`）経由の計測
-//! 反映は `pooled_memory_integration.rs`（#201）が検証済みのため、本ファイル
-//! はプールを介さない素の `CpuMemory` 確保パターンに限定し重複実装しない。
-//! CUDA/Metal（#175・TASK-14.1b は origin/main 未マージ）の実機経路は対象外
-//! とし、テストは `MemoryOps + MemoryStats` を実装する型に対する汎用
-//! ヘルパ関数として書く（#175 マージ後に同パターンを流用しやすくするため）。
+//! サイズクラス別プール（`PooledMemory`）経由の計測反映は
+//! `pooled_memory_integration.rs` が検証するため、本ファイルはプールを介さない素の
+//! `CpuMemory` に限定する。テストは `MemoryOps + MemoryStats` を実装する型に対する
+//! 汎用ヘルパ関数として書き、他バックエンドへ流用しやすくする。
 //!
-//! 各テストは独立した `CpuMemory::new()` インスタンスを使う（並列テスト間
-//! の計数混線を防ぐ。`memory_stats.rs` モジュールコメント「トラッカーの
-//! 共有範囲」と同じ設計意図）。
+//! 各テストは独立した `CpuMemory::new()` を使う（並列テスト間の計数混線を防ぐ。
+//! `memory_stats.rs` モジュールコメント「トラッカーの共有範囲」と同じ設計意図）。
 
 use std::mem::size_of;
 

@@ -232,8 +232,7 @@ fn bce_loss_rejects_shape_mismatch() {
 /// （ホストフォールバック。`BCE_HOST_FALLBACK_CHUNK`）が同じチャンクサイズ・
 /// 同じ縮約順序を使うことを、逆方向（本クレート側から見た固定チャンク
 /// 逐次縮約の意図的複製）で突合する（`autodiff` は `backend-cpu` へ
-/// 依存できない設計上の不変条件のため cross-crate 呼び出しはしない。
-/// PR #1848 codex-review 指摘の再発防止・イシュー #1737）。
+/// 依存できない設計上の不変条件のため cross-crate 呼び出しはしない）。
 const HOST_FALLBACK_REFERENCE_CHUNK: usize = 4096;
 
 /// `eval::bce_elem_loss`（`crates/autodiff/src/eval.rs`）と数式的に同一
@@ -273,7 +272,7 @@ fn host_fallback_reference_sum(input: &[f32], target: &[f32], kind: BceKind) -> 
         .fold(0.0f32, |acc, v| acc + v)
 }
 
-/// codex-review 指摘（PR #1848）の再発防止回帰テスト: 本クレートの
+/// 回帰テスト: 本クレートの
 /// CPU 融合カーネル（`CpuBackendOps::bce_loss` → `bce::bce_sum_f32`）が
 /// `HOST_FALLBACK_REFERENCE_CHUNK`（= `bce::CHUNK`／`eval::
 /// BCE_HOST_FALLBACK_CHUNK` と同値）の固定チャンク縮約と bit 完全一致

@@ -454,8 +454,7 @@ fn end_to_end_dispatch_metal_matches_cpu_when_available_or_returns_typed_error()
         | Err(BackendError::DeviceAllocationFailed(_))
         | Err(BackendError::KernelLaunchFailed(_)) => {
             // Metal 非対応環境での期待経路（panic しない。
-            // `backend_ops_dispatch.rs` と同じ許容 variant 集合。PR #262
-            // Bugbot 指摘対応を踏襲）。
+            // `backend_ops_dispatch.rs` と同じ許容 variant 集合）。
         }
         Err(other) => panic!("unexpected error variant for Metal end-to-end dispatch: {other}"),
     }

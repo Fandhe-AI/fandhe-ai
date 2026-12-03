@@ -210,7 +210,7 @@ fn huber_loss_backward_bit_matches_naive() {
 }
 
 /// `pred`／`target` の一方が NaN のとき backward が NaN を伝播する
-/// ことを確認する（イシュー #1739 レビュー指摘。`elem_grad` の
+/// ことを確認する（`elem_grad` の
 /// `abs_d < delta` は NaN 比較で常に false のため、明示チェックが
 /// ないと `copysign` 系の有限勾配〈±1／±delta〉を返してしまう）。
 #[test]

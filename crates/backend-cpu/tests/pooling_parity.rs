@@ -315,7 +315,7 @@ fn backend_ops_pooling_rejects_zero_spatial_axis() {
 /// `CpuBackendOps::adaptive_max_pool2d`（`ops.rs` の `BackendOps`
 /// 実装）が、出力が空（`N=0`）でも索引範囲検査（`H·W <= i32::MAX`）
 /// を出力形状の早期 return より前に行い `IndexRangeOverflow` を
-/// 返すことを確認する（codex-review 指摘・イシュー #2160）。
+/// 返すことを確認する。
 /// `H*W == i32::MAX + 1` のため `out_shape` の積（`N=0` により `0`）
 /// では検出できない契約違反を、`input` の `H`／`W` を直接見る検査が
 /// 拾うことを確かめる。データは空バッチのため確保しない

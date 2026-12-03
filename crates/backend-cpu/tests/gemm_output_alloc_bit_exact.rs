@@ -1,34 +1,22 @@
-//! `CpuBackendOps::gemm` の出力バッファ確保方式変更（イシュー #1299・
-//! 設計 `docs/cpu-matmul-fixed-cost-design.md` §3.C 案 1a）前後の
-//! bit 完全一致回帰テスト。
+//! `CpuBackendOps::gemm` の出力バッファ確保方式（設計
+//! `docs/cpu-matmul-fixed-cost-design.md` §3.C 案 1a）に対する bit 完全一致回帰テスト。
+//! 本番 `CpuBackendOps::gemm`（`crate::ops::zeroed_output` 経由の確保）の結果を、
+//! 呼び出し元で `vec![0.0f32; m*n]` を確保して `gemm_blis_parallel` へ直接渡した結果と
+//! 比べる。2 経路の差は出力バッファの確保方式だけになる。
 //!
-//! 「変更後」は本番 `CpuBackendOps::gemm`（`crate::ops::zeroed_output`
-//! 経由の出力確保）そのもの。「変更前」は呼び出し元で
-//! `vec![0.0f32; m*n]`（#1299 以前の逐次ゼロ確保）を明示的に確保し、
-//! カーネル本体（`gemm_blis_parallel`）へ直接渡した結果として再現する。
-//! `gemm_blis_parallel` はカーネル本体そのもので #1299 が触っていない
-//! ため、この 2 経路の唯一の差分は「出力バッファの確保方式」に絞られる。
-//!
-//! **本番既定は `GEMM_OUTPUT_PARALLEL_ZERO_MIN_ELEMS = usize::MAX`（並列
-//! 分岐は常に無効）**。M4 Max スモーク実測（#1299・
-//! `docs/perf/cpu-matmul-fixed-cost-impl.md`）で N=2048 の後退を確認した
-//! 後、#1301 の両実機実測 → PR #1448 差し戻し → #1481 の独立再計測
-//! （§20.7）で verdict=REJECT 確定 → #1482 で確定既定、という経緯を
-//! 経ている。したがって本ファイルの `ops.gemm(..)` 呼び出しは（形状に
-//! 依らず）常に `crate::ops::zeroed_output` の逐次分岐を通る。並列分岐
-//! 自体の bit 一致は `crates/backend-cpu/src/ops.rs::zeroed_output_tests::
-//! parallel_branch_output_matches_sequential_branch_through_kernel`
-//! （クレート内テスト。明示的にしきい値 0 を渡して強制する）が別途
-//! 固定する。
+//! **本番既定は `GEMM_OUTPUT_PARALLEL_ZERO_MIN_ELEMS = usize::MAX`（並列分岐は常に
+//! 無効）**。N=2048 で後退が確認され、独立再計測（`docs/perf/cpu-matmul-fixed-cost-impl.md`
+//! §20.7）で REJECT になったため。本ファイルの `ops.gemm(..)` は形状に依らず常に
+//! `zeroed_output` の逐次分岐を通る。並列分岐の bit 一致は
+//! `crates/backend-cpu/src/ops.rs::zeroed_output_tests::
+//! parallel_branch_output_matches_sequential_branch_through_kernel`（しきい値 0 を
+//! 渡して強制）が固定する。
 //!
 //! 形状は次の 3 グループ:
-//! - 小形状: 従来経路のみを通るため差が出ないことを確認
-//! - 「閾値またぎ」相当（旧設計時の並列分岐境界形状。現在は本番既定が
-//!   無効化のため両経路とも逐次を通るが、しきい値を再度有効化した際の
-//!   回帰対象として形状自体は維持する）
-//! - 大形状正方（512/1024/2048。`#[ignore]`・release 実機）:
-//!   本番 gate 対象形状（`docs/perf/cpu-gemm-candle-gate-remeasurement.md`
-//!   の `cpu={512,1024,2048}`）そのもの
+//! - 小形状: 差が出ないことを確認
+//! - 「閾値またぎ」相当: 並列分岐が無効の現在は両経路とも逐次だが、再有効化時の回帰対象
+//! - 大形状正方（512/1024/2048。`#[ignore]`・release 実機）: 本番 gate 対象形状
+//!   （`docs/perf/cpu-gemm-candle-gate-remeasurement.md` の `cpu={512,1024,2048}`）
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_backend_cpu::{CpuBackendOps, gemm_blis_parallel};

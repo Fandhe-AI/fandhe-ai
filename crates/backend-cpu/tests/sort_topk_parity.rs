@@ -1,24 +1,21 @@
-//! `CpuBackendOps::sort`／`topk`（イシュー #1733）の受け入れ条件テスト。
+//! `CpuBackendOps::sort`／`topk` の受け入れ条件テスト。
 //!
-//! `fandhe_ai_autodiff::eval::sort`／`topk`（ホスト参照実装。`autodiff`
-//! クレート非公開のため `backend-cpu` から直接は呼べない）と CPU
-//! ネイティブ実装（本クレート `sort_topk` モジュール）が同一アルゴリズム
-//! （`BackendOps::sort` doc の順序契約 1〜4）であることを、
-//! `Var::sort`／`argsort`／`topk` の 2 系統実行経路を間接的に突き合わせて
-//! 確認する: `CpuBackendOps` をそのまま渡した `Tape` は本クレートの
-//! ネイティブ実装を経由し、`sort`／`topk` だけを強制的に `Unsupported`
-//! にする [`ForceEvalFallback`] を渡した `Tape` は `autodiff` のホスト
-//! フォールバック（`eval::sort`／`topk`）を経由する
-//! （`gather_scatter_parity.rs` と同型の「1 メソッドだけ意図的に
-//! override しない」ラッパー方針）。両経路の `values` の出力が
-//! `f32::to_bits()` で bit 完全一致し、`index` が完全一致することを
-//! 固定し、将来どちらかの実装が並列化された際の決定性回帰を検知する。
+//! `fandhe_ai_autodiff::eval::sort`／`topk`（ホスト参照実装。`autodiff` 非公開のため
+//! 直接は呼べない）と CPU ネイティブ実装（`sort_topk` モジュール）が同一アルゴリズム
+//! （`BackendOps::sort` doc の順序契約 1〜4）であることを、`Var::sort`／`argsort`／
+//! `topk` の 2 系統の実行経路で突き合わせて確認する。
 //!
-//! 本ファイルは §2.2「順序契約」（同値の元添字昇順・NaN・±0・
-//! run-to-run 決定性）を CPU ネイティブ経路（`Var` 経由）で個別に
-//! 固定する契約テストでもある——後続の CUDA／Metal 実装（イシュー
-//! #1741）が同じ観測結果を再現する際の基準として同ファイルを
-//! 横展開できる形にする。
+//! - `CpuBackendOps` をそのまま渡した `Tape`: ネイティブ実装を経由する
+//! - `sort`／`topk` だけを強制的に `Unsupported` にする [`ForceEvalFallback`] を渡した
+//!   `Tape`: `autodiff` のホストフォールバックを経由する
+//!   （`gather_scatter_parity.rs` と同型の「1 メソッドだけ override しない」ラッパー）
+//!
+//! 両経路の `values` が `f32::to_bits()` で bit 完全一致し、`index` が完全一致することを
+//! 固定し、並列化時の決定性回帰を検知する。
+//!
+//! §2.2「順序契約」（同値の元添字昇順・NaN・±0・run-to-run 決定性）を CPU ネイティブ経路
+//! （`Var` 経由）で固定する契約テストでもあり、CUDA／Metal 実装が同じ観測結果を再現する
+//! 際の基準になる。
 
 use fandhe_ai_autodiff::Tape;
 use fandhe_ai_backend_cpu::CpuBackendOps;

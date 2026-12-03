@@ -119,28 +119,19 @@ fn pooled_buffer_roundtrips_through_download() {
     assert_eq!(tensor.as_slice().unwrap(), &[0.0f32; 4]);
 }
 
-/// #202 受け入れ条件そのものの直接検証:
-/// 「解放 API 後にピークが理論値近傍へ戻る」（`docs/memory-pool-design.md`・
+/// 受け入れ条件「解放 API 後にピークが理論値近傍へ戻る」（`docs/memory-pool-design.md`・
 /// REQ-14 14-3）を `CpuMemory` 実バックエンドで確認する。
 ///
-/// `peak_allocated_bytes` は `AllocationTracker` の契約上、単調増加の
-/// high-water mark であり解放だけでは下がらない
-/// （`crates/tensor-core/src/memory_stats.rs` の `MemoryStats::peak_allocated_bytes`
-/// ドキュメンテーションコメント参照）。そのため検証は 2 段構成にする:
+/// `peak_allocated_bytes` は単調増加の high-water mark で、解放だけでは下がらない
+/// （`crates/tensor-core/src/memory_stats.rs` の `MemoryStats::peak_allocated_bytes` 参照）。
+/// そのため検証は 2 段構成にする:
 ///
-/// 1. **主張明（プールが実際に空になったことの直接証拠）**:
-///    `release_all_pooled()` 直後の `allocated_bytes() == 0`・
-///    `pooled_bytes() == 0` を主アサーションとする。これは
-///    `reset_peak()` を経由しない、メモリが実際に戻ったことそのものの
-///    証拠である。
-/// 2. **副次的な実証（ピーク自体の回復）**: `peak_allocated_bytes` は解放
-///    だけでは下がらないため、「ピークが理論値へ戻る」ことを観測するには
-///    `reset_peak()`（peak を現在値へ再基準化。`memory_stats.rs` の
-///    `reset_peak` 契約）を挟んだ新区間での再計測が構造的に必要となる。
-///    再基準化後に代表ワークロード（A・B・C の 3 バッファ）を確保し、
-///    ピークが理論最小ワーキングセット（3 バッファの合計）と一致し、
-///    REQ-14 14-3 の係数上限（2 倍以内。緩和はユーザー承認必須。
-///    `.claude/rules/coding-rust.md`）を満たすことを確認する。
+/// 1. **主張（プールが実際に空になったことの直接証拠）**: `release_all_pooled()` 直後の
+///    `allocated_bytes() == 0`・`pooled_bytes() == 0` を主アサーションとする
+/// 2. **副次（ピーク自体の回復）**: `reset_peak()` で peak を現在値へ再基準化した新区間
+///    で代表ワークロード（A・B・C の 3 バッファ）を確保し、ピークが理論最小ワーキング
+///    セット（3 バッファの合計）と一致し、REQ-14 14-3 の係数上限（2 倍以内。緩和は
+///    ユーザー承認必須。`.claude/rules/coding-rust.md`）を満たすことを確認する
 #[test]
 fn release_api_restores_peak_to_theoretical_working_set() {
     let mem = PooledMemory::new(CpuMemory::new(), Device::Cpu, PoolConfig::default());

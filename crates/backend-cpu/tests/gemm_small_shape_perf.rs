@@ -1,24 +1,19 @@
-//! 小形状・細長形状（gemv/gevv 相当）における `gemm_blis_parallel`
-//! （並列。TASK-1.6f・#184）・`gemm_blis`（直列）・`gemm_naive`（TASK-1.6a
-//! 参照実装）の性能比較ハーネス（イシュー #811）。
+//! 小形状・細長形状（gemv/gevv 相当）における `gemm_blis_parallel`（並列）・
+//! `gemm_blis`（直列）・`gemm_naive`（参照実装）の性能比較ハーネス。
 //!
-//! `gemm` crate（OSS 比較対象。`docs/oss-comparison-harness-decision.md`）
-//! は (jc,pc) ブロック単位の `total_work` が閾値未満なら 1 スレッド実行へ
-//! 落とす（`DEFAULT_THREADING_THRESHOLD = 48*48*256 = 589,824`。
-//! ローカル cargo cache の `gemm-common-0.19.0/src/gemm.rs` で実体確認）。
-//! 本ハーネスは、自作 BLIS 実装（`crates/backend-cpu/src/gemm_blis/mod.rs`）
-//! に同種の閾値直列フォールバックを導入する根拠となる、小形状・細長
-//! 形状での rayon 並列化オーバーヘッドを定量化する（`#[ignore]` 通常計測
-//! ハーネスの前例は `tests/gemm_blis_perf.rs` を踏襲。`bench_harness::run`
-//! は warmup 20・iters 20・中央値/Q1/Q3 記録。TASK-8.1 準拠）。
+//! `gemm` crate（`docs/oss-comparison-harness-decision.md`）は (jc,pc) ブロック単位の
+//! `total_work` が閾値（`DEFAULT_THREADING_THRESHOLD = 48*48*256 = 589,824`）未満なら
+//! 1 スレッド実行に落とす。本ハーネスは、自作 BLIS 実装
+//! （`crates/backend-cpu/src/gemm_blis/mod.rs`）に同種の閾値直列フォールバックを置く
+//! 根拠として、小形状・細長形状での rayon 並列化オーバーヘッドを定量化する
+//! （`#[ignore]` の計測ハーネス。`tests/gemm_blis_perf.rs` と同方針。
+//! `bench_harness::run` は warmup 20・iters 20・中央値/Q1/Q3 記録）。
 //!
-//! **計測環境の注記（重要）**: 本ハーネスの実行環境はローカル QEMU
-//! x86_64 12 コア（AVX2+FMA あり）であり、REQ-8 の正式対象実機（Apple
-//! M4 Max。`docs/perf/gemm-optimization-baseline.md` §3）とは異なる。
-//! rayon タスク分割・スレッド同期オーバーヘッド（µs オーダーの固定費）
-//! の帯域特定はローカル環境でも有意に計測できるが、閾値の最終確定は
-//! M4 Max 実機での再スイープを要する（`docs/perf/
-//! cpu-gemm-small-shape-serial-fallback.md` の残課題として記録）。
+//! **計測環境**: ローカル QEMU x86_64 12 コア（AVX2+FMA あり）で、正式対象実機
+//! （Apple M4 Max。`docs/perf/gemm-optimization-baseline.md` §3）とは異なる。
+//! rayon の固定費（µs オーダー）の帯域特定はローカルでも有意に計測できるが、閾値の
+//! 最終確定には M4 Max での再スイープが要る（`docs/perf/
+//! cpu-gemm-small-shape-serial-fallback.md`）。
 //!
 //! 実行例（AVX2+FMA を有効化してビルド）:
 //! ```text
