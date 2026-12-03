@@ -443,8 +443,9 @@ impl CudaTranspose {
             // 本関数は safe な公開 API で、`c_t_dev` に非ゼロの既存バッファを受け取りうる。起動を省略するだけだと
             // 「正常終了時は必ず `(A @ B)^T` の値になる」数値契約を破るため、`c_t_dev` を明示的にゼロクリアする。
             // `memset_zeros` は同一ストリームへの非同期投入のみ。常駐 API の契約は「非同期投入のみで、
-            // 完了保証は呼び出し元の次の同期点に委ねる」で（`docs/backend-cuda-async-execution-design.md`
-            // §3〜§4）、単一ストリームの FIFO 順序により後続の同期点が本 `memset_zeros` も待つ。
+            // 完了保証は呼び出し元の次の同期点（`download_*`／`MemoryOps::download`／明示 `synchronize`）に
+            // 委ねる」で（`docs/backend-cuda-async-execution-design.md` §3〜§4）、単一ストリームの FIFO 順序により
+            // 後続の同期点が本 `memset_zeros` も待つ。
             self.stream.memset_zeros(c_t_dev)?;
             return Ok(());
         }

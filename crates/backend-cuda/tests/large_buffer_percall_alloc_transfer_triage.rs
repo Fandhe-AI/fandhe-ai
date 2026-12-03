@@ -7,22 +7,27 @@
 //! - P0: 参照（`transfer_only_measurement`〈`wmma_f16_opt_perf_triage.rs` と同一実装〉。clone_htod×2・alloc_zeros・synchronize・clone_dtoh の合算）
 //! - P1: デバイス確保＋解放のみ（H-B: `cuMemAllocAsync` プールのトリム／unified memory ページマッピング仮説）
 //! - P2: `alloc_zeros` のみ（memset を含む。H-B）／P3: H2D のみ（`clone_htod`。H-C: ページャブル転送のステージング仮説）
-//! - P4: D2H のみ・宛先が毎回新規 `Vec`（H-A: 未タッチページ仮説。`docs/perf/cuda-fresh-gemm-n2048-overhead-diagnosis.md` §6.2 の再現確認）
-//! - P5: D2H のみ・宛先が事前タッチ済みの再利用 `Vec`（H-A の対照。同 §6.4）
+//! - P4: D2H のみ・宛先が毎回新規 `Vec`（H-A: 未タッチページ仮説。`docs/perf/cuda-fresh-gemm-n2048-overhead-diagnosis.md` §6.2 の「未タッチ `Vec` への D2H が 539 ms」の再現確認）
+//! - P5: D2H のみ・宛先が事前タッチ済みの再利用 `Vec`（H-A の対照。同 §6.4 の「事前タッチ済み `Vec` への D2H は 1.15 ms」の再現確認）
 //! - P6: ホスト `Vec` 確保＋全ページタッチ＋解放のみ（GPU 非関与。H-A の純ホスト成分・glibc mmap しきい値の寄与）
 //!
 //! P4 と P5 の差が閾値を持てば H-A、P1／P2 なら H-B、P3 なら H-C と判定する。P0 は他フェーズの和と突き合わせる。
 //!
 //! - 二峰性: `min`／`median`／`q1`／`q3`／`max` に加え `slow_count`（`min` の [`SLOW_FACTOR`] 倍超の回数。
 //!   [`count_slow_samples`]）を記録し、各サイズを連続 [`RUNS_PER_SIZE`]（3）回計測する。`warmup` なしの cold 1 回目も記録する。
-//! - 走査順: 昇順・降順の 2 パスで順序依存を確認する。降順パスは P0・P4／P5・P6 に絞る（全組合せは数時間規模になるため）。
-//! - driver プール: スイープ前後で `RESERVED_MEM_CURRENT`／`USED_MEM_CURRENT` を読み取る（読み取りのみ。閾値変更の A/B は #1149）。
+//! - 走査順: 昇順・降順の 2 パスで順序依存を確認する。フル P0〜P6 は昇順パスのみで、降順パスは P0（参照）・P4／P5（H-A 判定に必要な最小集合）・P6 に絞る
+//!   （12 サイズ×2 順×3 ラン×7 フェーズ×40 iters の全組合せは、dim>=32 MiB 帯の病的モード〈約 260 ms〉を踏むと数時間規模になるため）。
+//! - driver プール: `has_async_alloc` が真の環境で、スイープ前後に `RESERVED_MEM_CURRENT`／`USED_MEM_CURRENT` を
+//!   `cuMemPoolGetAttribute` で読み取る（読み取りのみ。`set_attribute` は呼ばない。閾値変更の A/B は #1149）。
+//!   `pool.rs::CudaAllocator::release_cached` の `cuMemPoolTrimTo` 呼び出しと同じ事前条件（`ctx.cu_device()` は
+//!   `CudaContext::new` 済みの有効なデバイスハンドル）に基づく。
 //!
 //! 計測・記録専用: `crates/backend-cuda/src/**`・ディスパッチ規則・tolerance は変更しない。対策（release threshold 変更・プール経由化）は
 //! #1149／#1153 のスコープ（`.claude/rules/coding-rust.md`「テスト・ベンチ」節。診断は受け入れ判定に使わない）。
 //!
 //! 実機前提: 通常 CI では実行しない `#[ignore]` 分離テスト。公開 API のみを使うため `internal-diagnostics` feature は不要。
-//! `--release` 必須（`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` §2.1 と同一条件）、
+//! `--release` 必須（`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` §2.1 と同一条件。debug ビルドでは
+//! §4.1 の P6 median 0.077 ms〈8 MiB〉等の記録値は再現しない）、
 //! `--test-threads=1` は同一 GPU 上の計測競合を避けるため。
 //!
 //! ```sh

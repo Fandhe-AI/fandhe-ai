@@ -3,12 +3,14 @@
 //!
 //! `large_buffer_percall_alloc_transfer_triage.rs`（#1146）で 32→33 MiB 帯にデバイス確保・`alloc_zeros`・H2D の
 //! 約 2.2 倍の段差が観測され、driver プール（`cuMemAllocAsync` 内部のサイズクラス・トリム挙動）が原因かは
-//! 未特定（`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` §4.3・§7）。対策候補 2 つを検証する:
+//! 未特定（`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` §4.3・§7）。
+//! `docs/backend-cuda-pool-allocator-decision.md` §8 の保留事項（`CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` の調整可否）と合わせ、
+//! 対策候補 2 つを検証する:
 //!
 //! - 案 A（[`ReleaseThresholdGuard`]）: driver プールの release threshold を既定（実測して記録。0 と仮定しない）から
 //!   `u64::MAX` へ引き上げ、synchronize 毎の OS 返却（トリム）を抑制する。
 //! - 案 B（[`SyncDeviceBuffer`]）: `ctx.has_async_alloc()` が真なら `stream.alloc`／`alloc_zeros` が常に通る非同期プール経由の
-//!   確保（`cuMemAllocAsync`。cudarc 0.19.8 `CudaStream::alloc`）を迂回し、`result::malloc_sync`＋`result::free_sync` の同期割当にする。
+//!   確保（`cuMemAllocAsync`。cudarc 0.19.8 `CudaStream::alloc`）を迂回し、`result::malloc_sync`（`cuMemAlloc`）＋`result::free_sync`（`cuMemFree`）の同期割当にする。
 //!
 //! 条件は「なし（baseline）」「A」「B」「A+B」の 4 通り。各条件で triage の P0〜P4 相当フェーズを再実行し、段差・二峰性の
 //! 変化を `docs/perf/cuda-percall-alloc-pool-threshold-ab.md` の事前登録判定基準（解消／緩和／効果なし）で判定する。
@@ -825,7 +827,7 @@ fn phase_p0_transfer_only(
 /// 条件別に実行する。baseline は本番と同一の呼び出し列、案 B は `alloc_output_f16` の代わりに
 /// [`SyncDeviceBuffer`] を使い `launch_f16` へその `slice_mut` を渡す（A/B 入力は両条件とも `upload_f16`
 /// 〈`cuMemAllocAsync` 経由の H2D〉のまま。C 出力側の確保・解放 API のみを差し替え、dim4096 相当での効果を見る）。
-/// checksum（f64 総和）は、経路差し替えが数値結果を変えていないことを条件間で検証する材料とする。
+/// checksum（f64 総和）を返し、経路差し替えが数値結果を変えていないことを条件間で検証する材料とする。
 ///
 /// - `config`: 呼び出し元が `MeasurementConfig::new(20, 20)`（TASK-8.1 のプロトコル最小値）を渡す
 ///   （外側ラン数 `P7_RUNS`＝5 を渡すと 20 回未満 reject で `expect` が panic する）。
