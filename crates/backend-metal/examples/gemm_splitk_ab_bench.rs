@@ -1,97 +1,36 @@
-//! split-K 2 パス GEMM（イシュー #1474）と現行 classic 経路の性能 A/B
-//! （イシュー #1475）。
+//! split-K 2 パス GEMM と現行 classic 経路の性能 A/B。
 //!
-//! `docs/perf/metal-gemm-splitk-shapes.md` §4／§6・`docs/backend-metal-
-//! splitk-decision.md` §3 は、K 支配的非正方 9 形状
-//! `(32,32,*)`／`(64,64,*)`／`(128,128,*)`（K ∈ {2048, 4096, 8192}）の
-//! 劣化率が classic 経路の並列度不足によるという因果を**仮説**として
-//! 留保していた（実行時間差のみの観測で split-K 経路自体の改善効果は
-//! 未計測）。本 example はその因果を実測で更新する（`docs/perf/
-//! metal-gemm-splitk-ab.md` §6）。
+//! K 支配的非正方 9 形状 `(32,32,*)`／`(64,64,*)`／`(128,128,*)`（K ∈ {2048, 4096, 8192}）の劣化が
+//! classic 経路の並列度不足によるかを実測する（結果 `docs/perf/metal-gemm-splitk-ab.md`、背景
+//! `docs/perf/metal-gemm-splitk-shapes.md`・`docs/backend-metal-splitk-decision.md`）。
+//! 計測境界は prepared（確保・アップロードは計測外。encode＋完了待ちのみ。readback なし）。
+//! レイアウトは NN 固定。腕と判定規則は事前登録で、計測後に変更しない。
 //!
-//! ## 計測境界・腕の定義（事前登録。計測後に変更しない）
+//! - **A（classic）**: `dispatch_strided_tiled_prepared`（`tile::select_for_device`）
+//! - **B（split-K）**: `dispatch_split_k_strided_prepared_with_plan` に `should_split_k` の計画を渡す。
+//!   `SplitKRoute::Split` でなければ計測を中止する（フォールバックを点として扱わない）
+//! - **B′（対照）**: `(256,256,K)` は `should_split_k` が `None` を返すことを assert して classic を dispatch
+//! - 参考のみ: **A′**（classic だが `tile::split_k_tile`。タイル効果と K 分割効果の分離）・
+//!   **C**（`max_groups=u64::MAX` の強制 split-K）・**フロア**（`K=64` の classic dispatch 固定費）
 //!
-//! prepared 境界（A・B・C バッファの確保・アップロードは計測外。計測対象は
-//! encode ＋ コマンドバッファ完了待ち。readback 対象外。`gemm_splitk_
-//! shapes_bench.rs` と同型）で、以下の腕を比較する（レイアウトは NN 固定。
-//! NT/TN/TT の性能比較は本 example の対象外。#1474 で 4 パターンとも同一
-//! 集計値と確認済み）:
+//! `speedup = median_secs(A) / median_secs(B)`（1 超ほど split-K が速い）。
+//! - **ADOPT**: 対象 9 形状すべてで主指標（run 内比の 5 run 中央値）≥ 1.5 かつ 5/5 run で比 > 1.0、
+//!   対照 3 形状すべてで主指標 ≥ 0.95。
+//! - **REJECT**: 共有負荷下でも上記が不成立（専有ゲートは受け入れ条件にしない）。
+//! - **undetermined**: gated 運用でゲートが規定回数成立しない、または record_only 運用で
+//!   5 run の完全性・フェーズ 0 の run-to-run bit 同一・checksum 一致が崩れた場合。
 //!
-//! - **A（classic）**: [`MetalGemm::dispatch_strided_tiled_prepared`]
-//!   （`cfg = tile::select_for_device(m, n, k, ...)`。split-K のフォール
-//!   バック先と同一経路）
-//! - **A′（classic・split-K タイル）**: 同じ classic 経路だが
-//!   `cfg = tile::split_k_tile(m, n)`。B との差分から「タイル構成効果」
-//!   （A′/A）を「K 分割効果」（B/A′）と分離する（判定には使わない。記録
-//!   のみ。`docs/perf/metal-gemm-splitk-ab.md` §6）。
-//! - **B（split-K）**: [`MetalGemm::dispatch_split_k_strided_prepared_with_plan`]
-//!   に `tile::should_split_k(m, n, k)` の計画を明示的に渡す（`internal-
-//!   diagnostics` feature 限定。`SPLIT_K_NUMERIC_CONTRACT_APPROVED` ゲート
-//!   対象外）。戻り値が `SplitKRoute::Split` でなければ計測を中止する
-//!   （フォールバックをデータ点として扱わない）。
-//! - **B′（対照・classic）**: 対照 `(256,256,K)` は `should_split_k` が
-//!   `max_groups` 条件で `None` を返すため、`None` を assert したうえで
-//!   classic を dispatch する（選択関数の呼び出し費用込み。結線相当経路）。
-//! - **C（対照・強制 split-K。参考のみ）**: `max_groups=u64::MAX` で
-//!   強制した split-K。`max_groups=40` 境界の妥当性を記録するだけで
-//!   ADOPT／REJECT には影響させない。
-//! - **フロア（参考のみ）**: 各 `(M,N)` を `K=64` で classic dispatch した
-//!   時間。dispatch 固定費のフロアの記録。
-//!
-//! **比の方向**: `speedup = median_secs(A) / median_secs(B)`（1 より大きい
-//! ほど split-K が速い）。
-//!
-//! ## 判定規則（事前登録。イシュー #1475 コメント参照）
-//!
-//! - **ADOPT**: 対象 9 形状すべてで (i) 主指標（run 内比の 5 run 中央値）
-//!   ≥ 1.5 かつ (ii) 5/5 run すべてで run 内比 > 1.0、かつ対照 3 形状
-//!   すべてで主指標 ≥ 0.95。
-//! - **REJECT**: 共有負荷下でも上記いずれかが不成立（イシュー #1515・
-//!   ルート #1509 のユーザー指示により専有ゲートは受け入れ条件にしない。
-//!   REJECT は共有負荷下でも有効な REJECT として扱う）。
-//! - **undetermined**: `--max-load-avg` を指定した gated 運用で専有ゲートが
-//!   規定回数で成立しない場合（1 回だけ記録して終了）。`--max-load-avg`
-//!   未指定の record_only 運用（#1515 の既定運用）では、5 run の完全性・
-//!   フェーズ 0 の run-to-run bit 同一・checksum 一致が崩れた場合にのみ
-//!   undetermined とする（`docs/perf/metal-gemm-splitk-ab.md` §10）。
-//!
-//! spread（`spread_a`／`spread_b`。レンジベース）は判定に使わない
-//! （#1308 が同一形状・同一境界で spread 0.78〜1.44 を実測しており、
-//! `STABILITY_SPREAD_GATE` を適用すると本形状群は構造的に undetermined
-//! にしかならないため）。数値契約（各腕の run-to-run bit 同一）は計測
-//! 妥当性の前提条件（フェーズ 0）とし、腕間の差は情報として記録するのみで
-//! verdict の入力にしない（`tests/gemm_splitk_parity.rs` の既知 fail が
-//! 再現することが期待値であり、fail の有無で ADOPT／REJECT を左右しない）。
-//!
-//! **ADOPT は性能上の判定に限る**: 本番結線（`SPLIT_K_NUMERIC_CONTRACT_
-//! APPROVED` の切替）は REQ-2 判定方式の Metal f32 split-K への適用拡張
-//! というユーザー承認が別途必要（#1513 で数値契約自体は承認・
-//! `SPLIT_K_NUMERIC_CONTRACT_APPROVED = true` 済み）。5 run 正式確定の
-//! ADOPT／REJECT 判定は #1515（`docs/perf/metal-gemm-splitk-ab.md` §10）
-//! を正とし、本番結線可否そのものは別イシュー（#1516）へ引き継ぐ。本
-//! example・`crates/backend-metal/src/` はいずれも変更しない（性能 A/B
-//! の実測・記録に限る）。
-//!
-//! ## 実行方法
+//! spread と腕間の数値差は verdict の入力にしない。ADOPT は性能上の判定に限り、本番結線の可否は
+//! 別途ユーザー承認が要る（追跡は #1516）。本 example・`src/` は変更しない。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_splitk_ab_bench \
 //!   --release --features internal-diagnostics
 //! ```
 //!
-//! `--max-load-avg=<f64>` は **省略可能**（イシュー #1515・ルート #1509 の
-//! ユーザー指示により専有ゲートは受け入れ条件にしない）。未指定時は
-//! **record_only**（`GuardRetryOutcome::record_only`。判定なし・load
-//! average 等を記録するのみで即座に計測へ進む。`gemm_transpose_route_
-//! ab_bench.rs::macos_impl::run_env_guard` と同型）で動作し、`--max-
-//! load-avg=<f64>` を指定した場合のみ **gated**（`EnvGuardConfig` による
-//! 判定・バックオフ再試行）で動作する。record_only 運用が #1515 の 5 run
-//! 正式確定における既定運用であり、共有負荷下（他プロセス並走を許容）で
-//! あることを `env_guard_load_avg` 行・`env_guard_mode=record_only` 行で
-//! 記録する。
-//! `--self-check-only` はフェーズ 0（自己検証）のみ実行し終了する。
-//! `--iters=<N>` は warmup・計測回数を引き上げる（未指定なら
-//! `MeasurementConfig::default` = 20/20）。
+//! `--max-load-avg=<f64>` は省略可（未指定は record_only: 判定せず load average を記録して計測へ進む。
+//! 指定時のみ gated で `EnvGuardConfig` の判定・バックオフ再試行）。`--self-check-only` はフェーズ 0 のみ実行。
+//! `--iters=<N>` は warmup・計測回数（既定 `MeasurementConfig::default` = 20/20）。
 
 /// 対象（K 支配的非正方。`M == N`）の `M`/`N` 候補。
 const TARGET_MN: [usize; 3] = [32, 64, 128];
@@ -117,7 +56,7 @@ const FLOOR_MN: [usize; 4] = [32, 64, 128, 256];
 // `cfg(test)` の真偽に関わらず未使用になるため、`test` を条件に含めず
 // `not(target_os = "macos")` のみで dead_code を抑止する
 // （KIND_FLOOR は `format_floor_line` 経由でテストからも到達するため
-// 対象外。イシュー #1499 codex-review 指摘対応）。
+// 対象外）。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const KIND_TARGET: &str = "target";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -177,8 +116,8 @@ fn format_floor_line(m: usize, n: usize, k: usize, median_secs: f64, spread: f64
 /// `checksum_*` の `.6e` 表示は丸めた文字列（例: `100.00001` と
 /// `100.00002` がいずれも同じ表示になりうる）であり、これだけでは
 /// `docs/perf/metal-gemm-splitk-ab.md` §10.2 が要求する 5 run 間
-/// checksum 完全一致を機械検証できない（イシュー #1529 codex-review P2
-/// 指摘）。`f64::to_bits()` は round-trip 可能な bit パターンをそのまま
+/// checksum 完全一致を機械検証できない。
+/// `f64::to_bits()` は round-trip 可能な bit パターンをそのまま
 /// 16 桁 16 進数で出力するため、丸め誤差を介さず checksum の完全一致を
 /// `docs/perf/logs/metal-gemm-splitk-ab-5run-1515/aggregate.py` 側で
 /// 検証できる。既存の `.6e` 表示フィールドは人間が読む用途に残し、
@@ -217,11 +156,9 @@ fn format_phase0_target_line(
 /// `tests/gemm_splitk_bit_match.rs` と同じ理由: `&[f32]` の `==` は
 /// IEEE 754 の `+0.0 == -0.0` を区別できず符号ビットの差異を見逃す。
 /// `NaN` は `to_bits()` がビットパターンをそのまま返すため
-/// `NaN != NaN` の数値比較特性に引きずられない。イシュー #1499
-/// codex-review 指摘対応: フェーズ 0 の `classic_stable`／
-/// `target_tile_stable`／`splitk_stable` 判定が素の `Vec<f32>` 比較
-/// だったため本関数へ置き換える）。macOS（`macos_impl`）とテストから
-/// のみ呼ばれる。
+/// `NaN != NaN` の数値比較特性に引きずられない。フェーズ 0 の
+/// `classic_stable`／`target_tile_stable`／`splitk_stable` 判定に使う）。
+/// macOS（`macos_impl`）とテストからのみ呼ばれる。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn bit_equal(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len()
@@ -567,8 +504,7 @@ mod macos_impl {
             // `seed_offset`（=1）で生成する: 以下の `a_vs_b_fail_count`
             // は同一入力に対する classic／split-K の出力差（丸め順序差
             // 起因と期待される既知 fail）を見る比較であり、異なる入力
-            // 行列同士を比較すると解釈の前提が崩れる（イシュー #1499
-            // codex-review・Cursor Bugbot 指摘）。
+            // 行列同士を比較すると解釈の前提が崩れる）。
             let p2 = prepare(ctx, m, n, k, 1);
             dispatch_split_k(gemm, ctx, &p2, plan);
             let b_run1 = p2.c_buf.read_to_vec();
@@ -743,15 +679,13 @@ mod macos_impl {
             // へ dispatch する（`結線相当経路` を名乗る以上、本番の
             // `dispatch_auto` 相当が毎回払う選択関数の呼び出し費用込みで
             // 計測する必要がある。呼ばないと A と全く同一の経路を測る
-            // だけになり B′ の存在意義がなくなる。イシュー #1499
-            // codex-review 指摘）。対照形状では `None` を返す前提は
+            // だけになり B′ の存在意義がなくなる）。対照形状では `None` を返す前提は
             // ループ先頭の assert で確認済みのため正しさの検査自体は
             // `debug_assert` に留めるが、戻り値をそれだけに任せると
             // release ビルドの計測経路では `debug_assert!` が消え
             // `route` が未使用になり、最適化で `should_split_k` の呼び出し
             // ごと消去されて「選択関数の呼び出し費用込み」の計測契約が
-            // release ビルドで保証されなくなる（イシュー #1499
-            // codex-review 指摘）。`std::hint::black_box` で戻り値を
+            // release ビルドで保証されなくなる）。`std::hint::black_box` で戻り値を
             // 不透明化して消去を防ぎ、debug/release いずれでも
             // `should_split_k` が確実に評価されるようにする。
             let result = run_ab(
@@ -1069,7 +1003,7 @@ mod tests {
         assert!(line.contains("partitions=4"));
     }
 
-    /// [`bit_equal`] の自己検証（イシュー #1499 codex-review 指摘対応）:
+    /// [`bit_equal`] の自己検証:
     /// `&[f32]` の `==` が見逃す `+0.0`／`-0.0` の符号ビット差異・長さ不一致
     /// を `bit_equal` が正しく検出することを確認する。
     #[test]
@@ -1126,7 +1060,7 @@ mod tests {
         assert!(line.contains("kind=floor"));
     }
 
-    /// イシュー #1529 codex-review P2 指摘の回帰: `phase0 kind=target` 行が
+    /// 回帰: `phase0 kind=target` 行が
     /// `.6e` 表示に加え `f64::to_bits()` 由来の `checksum_*_bits=0x<16 桁
     /// hex>` を 3 checksum すべて出力すること。`aggregate.py` 側はこの
     /// bits フィールドで run 間一致を検査するため（`.6e` 表示だけでは

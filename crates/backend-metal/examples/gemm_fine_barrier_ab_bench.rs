@@ -1,65 +1,35 @@
-//! simdgroup 細粒度同期（イシュー #809）の A/B 再計測バイナリ。
+//! simdgroup 細粒度同期の A/B 再計測バイナリ。
 //!
-//! 親ツリー #735（GEMM 第 2 次最適化）→ #790（phase-5 補完・低優先改修）
-//! 配下。MLX steel `mma.h`（`docs/perf/metal-gemm-bottleneck-diagnosis.md`
-//! 〈#487〉・`docs/backend-metal-mlx-classic-nax-decision.md`〈#549〉で構成
-//! 対比済み）が simdgroup フラグメントロード間に用いる
-//! `simdgroup_barrier(mem_flags::mem_none)`（`threadgroup_barrier` より
-//! 軽量な simdgroup スコープのフェンス）を、`gemm_simdgroup_tiled` の
-//! staged 経路 kk ループへ適用する構成（`FINE_BARRIER_ENABLED` function
-//! constant。`shaders/gemm.metal`）の性能効果を実測する。
+//! `simdgroup_barrier(mem_flags::mem_none)`（`threadgroup_barrier` より軽い simdgroup スコープの
+//! フェンス）を `gemm_simdgroup_tiled` の staged 経路 kk ループへ適用する構成
+//! （`FINE_BARRIER_ENABLED` function constant。`shaders/gemm.metal`）の性能効果を実測する。
+//! MLX steel `mma.h` との構成対比は `docs/backend-metal-mlx-classic-nax-decision.md`。
 //!
-//! `gemm_swizzle_ab_bench.rs`（イシュー #540・#746）と同一プロトコル
-//! （`bench_harness::ab`・`docs/perf/metal-bench-noise-protocol.md`）を
-//! 踏襲する: フェーズ 0（bit 一致の自己検証）→ フェーズ 1（安定性
-//! セルフチェック）→ フェーズ 2（prepared 境界 A/B）。
+//! `gemm_swizzle_ab_bench.rs` と同一プロトコル（`bench_harness::ab`・
+//! `docs/perf/metal-bench-noise-protocol.md`）: フェーズ 0（bit 一致の自己検証）→
+//! フェーズ 1（安定性セルフチェック）→ フェーズ 2（prepared 境界 A/B）。
+//! barrier 挿入はオペランド列を変えないため base/head の出力は bit 一致するはずで、
+//! 崩れていれば A/B 計測へ進まない（一致しない構成の性能比較は無意味）。
 //!
-//! フェーズ 0 を追加している理由: barrier 挿入は演算オペランド列を変えない
-//! ため理論上 base/head の出力はビット単位で一致するはずである
-//! （`shaders/gemm.metal` の `FINE_BARRIER_ENABLED` 宣言コメント参照）。
-//! この数値契約を計測前に自己検証し、崩れている場合は A/B 計測へ進まない
-//! （安全側判断: 数値が一致しない構成の性能を比較しても意味がないため）。
-//!
-//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs`
-//! ドキュメンテーションコメント（同ディレクトリ）と同一。
-//!
-//! ## 実機実行手順（macOS・Apple Silicon）
+//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs` と同じ。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_fine_barrier_ab_bench --release
 //! ```
 //!
-//! 実行前後に `pmset -g therm` でサーマル状態を記録すること
-//! （`docs/perf/metal-gemm-fine-barrier-ab.md` 実行手順参照）。フェーズ 1 で
-//! いずれかのサイズが安定性ゲート（`bench_harness::ab::STABILITY_SPREAD_GATE`）
-//! を超過した場合、フェーズ 2 の A/B 判定には進まない（「判定不可」を出力
-//! して終了する。安全側判断: 判定を無効化して中断する方向のみ許す）。
+//! 実行前後に `pmset -g therm` でサーマル状態を記録する（`docs/perf/metal-gemm-fine-barrier-ab.md`）。
+//! フェーズ 1 で `bench_harness::ab::STABILITY_SPREAD_GATE` を超えたサイズがあれば、
+//! フェーズ 2 に進まず「判定不可」を出力して終了する。
 
 /// フェーズ 2（`macos_impl::phase2_fine_barrier_ab`）の 1 run 分の集計から
-/// 単一 run の参考 verdict を計算する純関数（`docs/perf/
-/// metal-gemm-fine-barrier-ab.md` §判断基準をそのまま定数化したもので、
-/// 新規閾値の導入ではない）。macOS 依存部分（Metal コンテキスト・計測）を
-/// 一切持たないため `#[cfg(target_os = "macos")]` の外に置き、Linux CI
-/// （`cargo test --workspace`）でもユニットテストとして検査対象にする
-/// （`gemm_transpose_route_ab_bench.rs::phase2_route_ab` の総括ロジックを
-/// 参考にした判断だが、あちらは verdict 計算がフェーズ 2 内部に閉じている
-/// のに対し、本 example は #1278 AC-3 でクロスプラットフォーム検証可能な
-/// 純関数へ切り出した点が差分）。
+/// 単一 run の参考 verdict を計算する純関数。
 ///
-/// 最終的な採否判断は本関数の 1 run 出力ではなく、5 run 中央値に基づき
-/// `docs/perf/metal-gemm-fine-barrier-ab.md` で人間が確定する（実装計画
-/// §3.3）。本関数の `verdict=` ログ出力はその中間証跡（機械的
-/// `grep verdict=` で単一 run の判定を追える参考表示）にとどまる。
-// Linux CI（`cargo clippy --workspace --all-targets --all-features -- -D
-// warnings`）は本 example の `example` ターゲット（`cfg(test)` 無効・
-// `target_os = "macos"` 無効）を単独でも lint するため、macOS 実機専用の
-// `main`（`macos_impl::main`）からしか呼ばれない本型は非 macOS かつ非
-// テストの経路では文字通り到達不能になり dead_code 検知の対象になる。
-// 本体は macOS 実機（`macos_impl::main`）と `single_run_verdict_tests`
-// （Linux CI でも走る `#[cfg(test)]` ユニットテスト）の双方から使われて
-// おり未使用ではなく cfg 分岐の組み合わせが原因の誤検知にあたるため、
-// その 2 経路以外（非 macOS・非テストの `example` ターゲット単体）でのみ
-// `dead_code` を抑止する（codex-review 指摘 PR #1372）。
+/// 閾値は `docs/perf/metal-gemm-fine-barrier-ab.md` §判断基準の定数化。macOS 依存部分を持たず
+/// `#[cfg(target_os = "macos")]` の外に置き、Linux CI のユニットテストでも検査する。
+/// 最終的な採否は 5 run 中央値に基づき人間が確定し、`verdict=` ログは中間証跡にとどまる。
+// 本体は macOS の `macos_impl::main` と `single_run_verdict_tests` からだけ使われる。
+// 非 macOS・非テストの `example` ターゲット単体では到達不能になり dead_code 誤検知に
+// なるため、その経路だけで抑止する。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SingleRunVerdict {
@@ -73,9 +43,8 @@ enum SingleRunVerdict {
 // （テストは `SingleRunVerdict` の等値比較のみを検証し、`as_str` の文字列
 // 表現までは検証しない）。したがって非 macOS では test cfg の有無に
 // 関わらず常に未使用となるため、`test` を除外条件に含めない
-// （codex-review 指摘 PR #1372 のフォローアップ: `not(any(.., test))` の
-// ままだと Linux の `cargo test`〈`cfg(test)` 有効〉ビルドで dead_code
-// が再発する）。
+// （`not(any(.., test))` のままだと Linux の `cargo test`〈`cfg(test)` 有効〉
+// ビルドで dead_code が再発する）。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl SingleRunVerdict {
     fn as_str(self) -> &'static str {
@@ -93,10 +62,9 @@ impl SingleRunVerdict {
 /// 劣化許容範囲内と判定する）。
 ///
 /// `bench_harness::ab::STABILITY_SPREAD_GATE`（ラウンド間ばらつきの安定性
-/// spread ゲート）とは意味が異なる別軸の閾値のため流用しない
-/// （codex-review 指摘 PR #1372 discussion r3943195886）。
+/// spread ゲート）とは意味が異なる別軸の閾値のため流用しない。
 // enum `SingleRunVerdict` と同じ理由（非 macOS かつ非テストの `example`
-// ターゲット単体でのみ dead_code を抑止。codex-review 指摘 PR #1372）。
+// ターゲット単体でのみ dead_code を抑止）。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 const SMALL_SIZE_REGRESSION_TOLERANCE_RATIO: f64 = 0.95;
 
@@ -110,7 +78,7 @@ const SMALL_SIZE_REGRESSION_TOLERANCE_RATIO: f64 = 0.95;
 /// 256/512/1024 で劣化中央値が `SMALL_SIZE_REGRESSION_TOLERANCE_RATIO`
 /// 超（5% 超）がない場合に採用候補とする。
 // enum `SingleRunVerdict` と同じ理由（非 macOS かつ非テストの `example`
-// ターゲット単体でのみ dead_code を抑止。codex-review 指摘 PR #1372）。
+// ターゲット単体でのみ dead_code を抑止）。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn single_run_verdict(ratios: &[(usize, f64)], gate_exceeded: bool) -> SingleRunVerdict {
     if gate_exceeded {
@@ -522,8 +490,7 @@ mod macos_impl {
 
         let phase1_ok = phase1_stability_selfcheck(&ctx, &default_gemm);
         if !phase1_ok {
-            // codex-review 指摘対応（PR #1198・`gemm_transpose_route_ab_bench.rs`
-            // と同型）: 早期 return もフェーズ 2 完了時と同じ `verdict=` 行を
+            // （`gemm_transpose_route_ab_bench.rs` と同型）: 早期 return もフェーズ 2 完了時と同じ `verdict=` 行を
             // 出力し、全終了経路でログを `grep verdict=` するだけで判定を
             // 一意に読み取れるようにする。
             println!(

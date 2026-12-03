@@ -1,74 +1,38 @@
-//! アキュムレータ系ループ条件付き loop unroll（イシュー #1282）の
-//! **本番 `dispatch_auto` 経路**（実際の選択ロジック `tile::select_for_device`
-//! を経由する構成）における A/B 再計測バイナリ（イシュー #1284）。
+//! アキュムレータ系ループ条件付き loop unroll の、本番 `dispatch_auto` 経路
+//! （`tile::select_for_device` 経由）における A/B 再計測バイナリ。
 //!
-//! `gemm_fine_barrier_ab_bench.rs`（#809/#1278）・`gemm_swizzle_ab_bench.rs`
-//! （#540/#795/#1279）と同一プロトコル（`bench_harness::ab`・
-//! `docs/perf/metal-bench-noise-protocol.md`）を踏襲する: フェーズ 0（bit
-//! 一致の自己検証）→ フェーズ 1（安定性セルフチェック）→ フェーズ 2
-//! （prepared 境界 A/B。本判定対象）→ フェーズ 3（`dispatch_auto` 転送込み
-//! 境界 A/B。参考値）。
+//! `gemm_fine_barrier_ab_bench.rs`・`gemm_swizzle_ab_bench.rs` と同一プロトコル
+//! （`bench_harness::ab`・`docs/perf/metal-bench-noise-protocol.md`）: フェーズ 0（bit 一致の自己検証）
+//! → フェーズ 1（安定性セルフチェック）→ フェーズ 2（prepared 境界 A/B。本判定対象）
+//! → フェーズ 3（`dispatch_auto` 転送込み境界 A/B。参考値）。
 //!
-//! ## 本 example が測る構造的な事実（実装計画 §1.2）
-//!
-//! `tile::select_with_occupancy_for_device`（`ctx.verified_m4_max_gpu_core_count()`
-//! が `Some` の M4 Max 実測経路）は要求 4 形状（512/1024/2048/4096 の正方）
-//! いずれも `acc_rows*acc_cols` 積が 8 の候補（`CANDIDATES[5]`／`[6]`／
-//! `[1]`／`[2]`）を返す。`tile::UNROLL_ACC_MIN_PRODUCT`（16）未満のため、
-//! 本番 `dispatch_auto` 経路はこれら 4 形状では **head（unroll 有効）でも
-//! base と同一の非 unroll 版ループ**をコンパイルする
-//! （`tile::unroll_acc_loops_for` の AND 条件。`docs/perf/
-//! metal-gemm-n4096-kernel-gap.md` §7.9.3 参照）。したがって正方 4 形状の
-//! A/B は「function constant 特殊化の有無による差 ≈ 1.0（ノイズ内）」を
-//! 測る計測になり、`docs/perf/metal-gemm-n4096-kernel-gap.md` §7.5 で確認
-//! した N=4096 +11.5%（`CANDIDATES[2]` を**無条件** unroll した実験値）は
-//! 条件付き gating の下では設計上再現されない。
-//!
-//! 結線の実効が及ぶのは `tile::select_with_occupancy_for_device` の
-//! `_ if m >= LARGE && n >= LARGE => CANDIDATES[0]` 分岐（`acc_rows*acc_cols
-//! = 16`。非正方・非 tall/wide の大形状フォールバック）のみであるため、
-//! 本 example は正方 4 形状に加え、この分岐へ到達する補助形状
-//! （`(2048, 2048, 512)`・`(4096, 4096, 1024)`）も計測する
-//! （`supplementary=true` として出力・判定に含める）。
-//!
-//! ## 実機実行手順（macOS・Apple Silicon）
+//! 要求 4 形状（512/1024/2048/4096 の正方）は `tile::select_with_occupancy_for_device` が
+//! `acc_rows*acc_cols` 積 8 の候補を返し、`tile::UNROLL_ACC_MIN_PRODUCT`（16）未満のため
+//! head でも base と同一の非 unroll ループをコンパイルする（`tile::unroll_acc_loops_for`。
+//! `docs/perf/metal-gemm-n4096-kernel-gap.md` §7.9.3）。この 4 形状の A/B は
+//! function constant 特殊化の有無による差（≈1.0）を測り、無条件 unroll の実験値（N=4096 +11.5%）は
+//! 再現されない。結線の実効が及ぶのは `_ if m >= LARGE && n >= LARGE => CANDIDATES[0]` 分岐
+//! （積 16）だけなので、補助形状 `(2048, 2048, 512)`・`(4096, 4096, 1024)` も `supplementary=true` で
+//! 計測し判定に含める。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example gemm_unroll_acc_ab_bench --release
 //! ```
 //!
-//! 実行前後に `pmset -g therm` でサーマル状態を、`uptime` で他プロセスの
-//! GPU 負荷を記録すること（`docs/perf/metal-bench-noise-protocol.md`・
-//! 実装計画 Phase 2 参照）。フェーズ 1 でいずれかの形状が安定性ゲート
-//! （`bench_harness::ab::STABILITY_SPREAD_GATE`）を超過した場合、フェーズ
-//! 2・3 は実行するが判定は `verdict=undetermined` に倒す（安全側判断）。
-//!
-//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs`
-//! ドキュメンテーションコメント（同ディレクトリ）と同一。
+//! 実行前後に `pmset -g therm` でサーマル状態を、`uptime` で他プロセスの GPU 負荷を記録する。
+//! フェーズ 1 で `bench_harness::ab::STABILITY_SPREAD_GATE` を超えた形状があれば、
+//! フェーズ 2・3 は実行するが判定は `verdict=undetermined` に倒す。
+//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs` と同じ。
 
-/// フェーズ 2・3（`macos_impl`）の 1 run 分の集計から単一 run の参考
-/// verdict を計算する純関数。macOS 依存部分（Metal コンテキスト・計測）を
-/// 一切持たないため `#[cfg(target_os = "macos")]` の外に置き、Linux CI
-/// （`cargo test --workspace`）でもユニットテストとして検査対象にする
-/// （`gemm_fine_barrier_ab_bench.rs::single_run_verdict` と同型の設計）。
+/// フェーズ 2・3（`macos_impl`）の 1 run 分の集計から単一 run の参考 verdict を計算する純関数。
 ///
-/// `gemm_fine_barrier_ab_bench.rs`（大形状の改善を要求）とは判断基準が
-/// 異なる: 本 example の対象形状は「正方 4 形状（unroll 分岐を通らない
-/// 想定。改善なしで同等が期待値）」と「補助 2 形状（unroll 分岐を通る）」
-/// が混在するため、**全形状で改善を要求せず、全形状で非後退（5% 許容）の
-/// みを要求する**（実装計画 §1.2(A)・§3.2「単一 run 参考 verdict」）。
-///
-/// 最終的な採否判断は本関数の 1 run 出力ではなく、5 run 中央値に基づき
-/// `docs/perf/metal-gemm-n4096-kernel-gap.md` §7.10 で人間が確定する
-/// （実装計画 §3.4）。本関数の `verdict=` ログ出力はその中間証跡
-/// （機械的 `grep verdict=` で単一 run の判定を追える参考表示）にとどまる。
-// Linux CI（`cargo clippy --workspace --all-targets --all-features -- -D
-// warnings`）は本 example の `example` ターゲット（`cfg(test)` 無効・
-// `target_os = "macos"` 無効）を単独でも lint するため、macOS 実機専用の
-// `main`（`macos_impl::main`）からしか呼ばれない本型は非 macOS かつ非
-// テストの経路では文字通り到達不能になり dead_code 検知の対象になる
-// （`gemm_fine_barrier_ab_bench.rs` と同じ理由。codex-review 指摘 PR
-// #1372 のパターンを踏襲）。
+/// 対象は unroll 分岐を通らない正方 4 形状（同等が期待値）と通る補助 2 形状の混在なので、
+/// 全形状での改善は要求せず、全形状で非後退（5% 許容）のみを要求する。
+/// macOS 依存部分を持たず `#[cfg(target_os = "macos")]` の外に置き、Linux CI でも検査する。
+/// 最終的な採否は 5 run 中央値に基づき `docs/perf/metal-gemm-n4096-kernel-gap.md` §7.10 で
+/// 人間が確定し、`verdict=` ログは中間証跡にとどまる。
+// 本体は macOS の `macos_impl::main` からしか呼ばれず、非 macOS・非テストの `example`
+// ターゲット単体では到達不能になり dead_code 誤検知になるため、その経路だけで抑止する。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SingleRunVerdict {
@@ -100,7 +64,7 @@ impl SingleRunVerdict {
 /// `gemm_swizzle_ab_bench.rs::SMALL_SIZE_REGRESSION_TOLERANCE_RATIO` と
 /// 同じ導出方式（`0.95` を独自にハードコードせず、単一真実源
 /// `bench_harness::ab::STABILITY_SPREAD_GATE`〈0.05〉から導出する）へ
-/// 揃える（イシュー #1284・codex-review P1 指摘対応。分散定義の解消）。
+/// 揃える（分散定義の解消）。
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 const REGRESSION_TOLERANCE_RATIO: f64 = 1.0 - bench_harness::ab::STABILITY_SPREAD_GATE;
 
@@ -371,7 +335,7 @@ mod macos_impl {
             // `assert_eq!` の `f32` 数値比較は IEEE 754 の `+0.0 == -0.0` を
             // 区別できず符号ビットの差異を見逃しうるため、`to_bits()` 経由の
             // ビットパターン比較で厳密に検証する（`gemm_swizzle_ab_bench.rs`
-            // と同じ理由。イシュー #1284・codex-review P2 指摘）。
+            // と同じ理由）。
             let base_bits: Vec<u32> = base_out.iter().map(|v| v.to_bits()).collect();
             let head_bits: Vec<u32> = head_out.iter().map(|v| v.to_bits()).collect();
             assert_eq!(
@@ -497,8 +461,7 @@ mod macos_impl {
             let acc_product = acc_product(cfg);
             // `tile::UNROLL_ACC_MIN_PRODUCT`（16）とのハードコード複製を
             // 避けるため、本番判定と同じ単一真実源
-            // `TileConfig::unroll_acc_loops`（イシュー #1284 で `pub` 化）
-            // を直接呼ぶ（codex-review P1 指摘対応）。
+            // `TileConfig::unroll_acc_loops` を直接呼ぶ。
             let head_unroll_expected = cfg.unroll_acc_loops();
 
             let mut rng = Xorshift64Star::new(SEED);

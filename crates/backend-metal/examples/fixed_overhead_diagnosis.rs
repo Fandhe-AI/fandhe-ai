@@ -1,105 +1,28 @@
-//! Metal 固定オーバーヘッド（約 5 ms。framework-compare 実測）のフェーズ別
-//! 内訳診断バイナリ（イシュー #927。親 #921「Phase 1・診断タスク」・
-//! トラッキング #920）。
+//! Metal 固定オーバーヘッド（GEMM 1 回あたり約 5 ms）のフェーズ別内訳診断バイナリ。
 //!
-//! ## 背景・出典
+//! framework-compare（`scripts/bench/framework-compare/results/summary.md`）で Metal GEMM は
+//! N=256・512 とも約 5 ms にサイズ非依存で張り付く。原因は `BackendOps::gemm` が
+//! `MetalContext`／`MetalGemm` を呼び出しごとに構築すること（常駐化は TASK-1.9b 以降の未着地）。
 //!
-//! PR #915 のフレームワーク横並び実測
-//! （`scripts/bench/framework-compare/results/summary.md` 「(a) GEMM」
-//! Metal 節）で、fandhe-ai の Metal GEMM は N=256 中央値 5.441 ms・
-//! N=512 中央値 5.724 ms とサイズにほぼ非依存の約 5 ms に張り付く
-//! （candle は同条件 257.6 µs／519.0 µs）。MLP 推論 24.125 ms・学習
-//! 48.845 ms/step（同 summary.md「(b)」「(c)」節）も、GEMM 呼び出し回数に
-//! この固定費を乗じた値と桁が整合する。ベンチ対象の MLP
-//! （`scripts/bench/framework-compare/bench-fandhe/src/main.rs`
-//! `build_model`）は 784→256・256→10 の 2 層構成のため、推論
-//! （forward 1 回）は各層 1 回ずつ計 **GEMM 2 回**の呼び出しを含む
-//! （`Sequential::forward` → 各 `Var::matmul` 呼び出し）。学習は forward
-//! 2 回に加え、`autodiff::grad::matmul_vjp`（`crates/autodiff/src/grad.rs`）
-//! が `matmul` 1 回あたり `da`/`db` 2 回の GEMM を計算するため、backward
-//! は 2 層 × 2 回 = 4 回。1 step 合計で **GEMM 6 回**（forward 2 +
-//! backward 4）が発生する。
+//! - P1〜P3: デバイス取得・キュー生成・`MetalContext::new` 全体（`src/context.rs`）
+//! - P4: MSL 実行時コンパイル（`src/pipeline.rs`。初回／2 回目以降を分離）
+//! - P5: `MetalGemm::new`（ライブラリコンパイル＋固定 5 パイプライン構築）
+//! - P6: 都度構築 end-to-end（`MetalBackendOps::new()` + `gemm` を毎反復）
+//! - P7: 対照。1 回構築して `dispatch_auto` を反復
 //!
-//! 計測ハーネス（`scripts/bench/framework-compare/bench-fandhe/src/
-//! main.rs`）の GEMM 計測窓は `tape.var`（テンソル生成）の**後**・
-//! `matmul` 呼び出しの直前に `Instant::now()` を開始し、ホスト実体化
-//! （checksum）で閉じる（同ファイル 78〜83 行目相当）。したがって固定費は
-//! `tape_for`（デバイス選択・初期化）のコストではなく、演算メソッド
-//! （このバックエンドでは [`fandhe_ai_tensor_core::BackendOps::gemm`]）
-//! 呼び出しそのものの内部コストに由来する。
-//!
-//! `crate::ops::MetalBackendOps::gemm`（`src/ops.rs`）のドキュメンテーション
-//! コメントが明記するとおり、`MetalContext`／`MetalGemm` は
-//! **各メソッド呼び出し時に都度構築**される（デバイスハンドル常駐化は
-//! TASK-1.9b 以降の未着地の最適化）。本 example は、この都度構築が
-//! 具体的にどのフェーズ（デバイス取得・キュー生成・MSL 実行時コンパイル・
-//! パイプライン構築・転送/実行/同期）に何 ms かかっているかを内訳分解する。
-//!
-//! ### 構造分析（コード調査で確定済みの仮説フェーズ分解）
-//!
-//! | フェーズ | 内容 | 出典 |
-//! |---------|------|------|
-//! | P1 | `MTLCreateSystemDefaultDevice` | `src/context.rs::MetalContext::new` |
-//! | P2 | `newCommandQueue` | 同上 |
-//! | P3 | `MetalContext::new`（P1+P2 に加え caps／occupancy 照会を含む合算） | `src/context.rs` |
-//! | P4 | `newLibraryWithSource_options_error`（MSL 実行時コンパイル。初回/2回目以降で分離集計） | `src/pipeline.rs::compile_gemm_library` |
-//! | P5 | `MetalGemm::new(&ctx)`（ライブラリコンパイル＋固定 5 パイプライン構築の合算） | `src/gemm.rs::MetalGemm::new_with_gates` |
-//! | P6 | 都度構築 end-to-end（`MetalBackendOps::new()` + `BackendOps::gemm` を毎反復） | `src/ops.rs::MetalBackendOps::gemm` |
-//! | P7 | 対照: 資源再利用（`MetalContext`/`MetalGemm` を 1 回構築して `dispatch_auto` を反復） | `src/gemm.rs::MetalGemm::dispatch_auto` |
-//!
-//! 導出値 `P6 − P7` はプロセス都度構築による固定費の実測値である。`P6`・`P7`
-//! はいずれも A/B のアップロード・Metal バッファ確保・カーネル実行・同期・
-//! C readback を反復ごとに行う（[`fandhe_ai_backend_metal::gemm::MetalGemm::
-//! dispatch_auto`] 内で共通）ため、これらの転送・バッファ確保コストは
-//! `P6 − P7` の減算で原則相殺される。`P3 + P5`（デバイス/キュー/caps/
-//! occupancy 構築 + ライブラリ/パイプライン構築の合算）との突合で得られる
-//! 残差は、転送・バッファ確保ではなく主に (1) tile 構成別特殊化パイプライン
-//! がインスタンス単位の遅延キャッシュのため都度構築（P6）では毎回コールドに
-//! なる一方、資源再利用（P7）ではキャッシュが温存される差、(2)
-//! `BackendOps::gemm`（`src/ops.rs`）固有の処理（形状検証・contiguous 化・
-//! `Tensor` 再構築）が P6 側にのみ含まれる差、に帰属させて見積もる。
-//!
-//! 参考ベースライン（既存実測との突合に使う）: `docs/perf/
-//! startup-cost-measurement.md` の Metal 実測（Apple M4 Max）はプロセス
-//! 初回（cold）で `device_init_secs` 中央値 約 35 ms・`first_kernel_secs`
-//! 中央値 約 42 ms（同 doc「Metal 実測結果」節）。ただし同 doc「コールド／
-//! ウォームの検証」節が明記するとおり、macOS はコンパイル済み Metal 関数を
-//! **システムレベル**（MTLCompilerService・ユーザーごとキャッシュ）で保持し、
-//! そのハーネスの cold/warm フラグはこのシステムキャッシュを一切制御・削除
-//! しない。したがって同 doc の「cold」観測点は「本プロセスにとっての 1 回目」
-//! を意味するに過ぎず、システムキャッシュが未温であることまでは保証しない。
-//! 本 example の `P4 first`（`measure_p4_library_compile` が返す
-//! `first_secs`）も同様の限界を持つ: warmup を経ない**プロセス内最初の** MSL
-//! コンパイル呼び出しではあるが、直前に他プロセスが同一 `gemm.metal` 相当の
-//! シェーダーをコンパイル済みであれば、システムキャッシュがすでに温存されて
-//! いる可能性を否定できない。よって `P4 first` を「システムキャッシュ未温な
-//! 真のコールド値」と断定せず、**「プロセス内初回（システムキャッシュ状態は
-//! 未制御・未記録）」**として扱う。`P4 rest`（`config.iters` 回の 2 回目以降）・
-//! P5・P6・P7 はいずれもプロセス内 2 回目以降（warmup 済み）の都度構築費で
-//! あり、`P4 first` とは異なる母集団である点に注意する（本 doc「実測結果」節
-//! では `P4 first` を上記の限界を明記したうえで記録し、`P4 rest`/P5/P6/P7 は
-//! warm 側として突合する）。
-//!
-//! ## 実行方法
+//! `P6 − P7` が都度構築の固定費（転送・確保・実行・同期は共通で相殺）。残差は主に tile 別
+//! 特殊化パイプラインのインスタンス単位キャッシュ差と `ops.rs` 固有処理。
+//! `P4 first` は他プロセスのコンパイル結果が OS キャッシュに残り得るため、真のコールド値と
+//! せず「プロセス内初回（システムキャッシュ状態は未制御）」として扱う。
+//! 参考実測は `docs/perf/startup-cost-measurement.md`。
 //!
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example fixed_overhead_diagnosis --release -- --size=256,512
 //! ```
 //!
-//! `--size` は既定 `256,512`（framework-compare の実測対象と同一サイズ）。
-//! `--iters=<N>`（`N` は 20 以上。`bench_harness::MeasurementConfig::new`
-//! が fail-closed で検証する。TASK-8.1 下限）で warmup・計測回数を
-//! 両方 `N` へ引き上げられる（未指定時は既定 20/20）。
-//!
-//! visibility 制約の注意（`gemm_diagnosis.rs` と同じ制約）:
-//! `crate::pipeline::compile_options`／`crate::pipeline::make_pipeline` は
-//! `pub(crate)` のため example（クレート外）から直接呼べない。P4 の
-//! MSL コンパイルオプション（`MTLCompileOptions`）は `pipeline.rs` の
-//! `compile_options` と**同一設定**（`MathMode::Safe` +
-//! `MathFloatingPointFunctions::Precise`。数値一致契約 REQ-2 の前提）を
-//! 本 example 側へ複製する（複製である旨をコード側コメントにも明記）。
-//! `crates/backend-metal/src/` の実装変更（可視性変更を含む）は行わない
-//! （親 #921「実装変更を伴わない調査・計測・記録タスクのみ」）。
+//! `--iters=<N>` は 20 以上（`MeasurementConfig::new` が検証）。`pipeline::compile_options` は
+//! `pub(crate)` で呼べないため、P4 の `MTLCompileOptions`（`MathMode::Safe` + `Precise`。
+//! 数値一致契約 REQ-2 の前提）を同一設定で複製する。
 
 /// 非 macOS 環境向けスタブ。`objc2` 系 FFI は `cfg(target_os = "macos")`
 /// 限定のため実測部分はコンパイル対象外（Linux CI の
@@ -227,18 +150,16 @@ mod macos_impl {
 
     /// `std::env::args()` を**一度だけ**走査して `--size=<N>[,<N>...]`・
     /// `--iters=<N>` を解析する（許可リスト方式。OWASP A03「外部入力の検証」
-    /// 観点）。従来は `parse_sizes`／`resolve_measurement_config` がそれぞれ
-    /// 独立に引数列を走査し、自分の対象外の引数を無条件で無視していたため、
+    /// 観点）。引数ごとに個別に走査すると、対象外の引数を無条件で無視して
     /// 未知の引数（例: typo `--szie=512`）が黙って既定値扱いになり、
-    /// `--size` の重複指定もエラーにならない欠陥があった（イシュー #943
-    /// レビュー指摘）。本関数は全引数を一度の走査で分類し、以下を
+    /// `--size` の重複指定もエラーにならない。本関数は全引数を一度の走査で分類し、以下を
     /// fail-closed で拒否する:
     /// - `--size=`／`--iters=` のいずれの許可プレフィックスにも一致しない引数
     ///   （typo・未知フラグを含む）
     /// - 同一プレフィックスの重複指定（`--size=256 --size=512` 等）
     ///
     /// 未指定時は `--size` が `[256, 512]`（framework-compare の実測対象
-    /// サイズと同一。モジュール冒頭コメント「背景・出典」参照）、`--iters` は
+    /// サイズと同一。モジュール冒頭コメント参照）、`--iters` は
     /// [`MeasurementConfig::default`]（20/20）を使う。
     fn parse_args() -> Result<CliArgs, String> {
         let mut size_raw: Option<String> = None;

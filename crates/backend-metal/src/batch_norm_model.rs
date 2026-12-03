@@ -1,47 +1,24 @@
-//! BatchNorm1d／2d 順伝播カーネル（イシュー #1736・親 #1608・設計
-//! `docs/batch-norm-ops-design.md`）のホスト側検証・逐語モデル。
-//! `crate::soft_f64` の binary64 ソフトウェアエミュレーション
-//! （[`crate::soft_f64::widen_f32_bits`]／[`crate::soft_f64::
-//! add_f64_bits`]／[`crate::soft_f64::sub_f64_bits`]／
-//! [`crate::soft_f64::mul_f64_bits`]／[`crate::soft_f64::div_f64_bits`]／
-//! [`crate::soft_f64::add_f64_bits_round_to_odd`]／[`crate::soft_f64::
-//! narrow_f64_bits`]／[`crate::soft_f64::rsqrt_newton_f64_bits`]）を
-//! `shaders/batch_norm.metal::bn_f64_*` と同じ演算列で呼び出すことで、
-//! GPU 側カーネルが正しい soft-f64 演算列を実行することを Apple
-//! Silicon 実機に到達できない環境（本実装環境。Linux・CI）でも機械的に
-//! 裏付ける（`im2col_model.rs`・`scan_model.rs` と同じ設計判断:
-//! `objc2` 系 FFI に触れないため `cfg(target_os = "macos")` を付けず、
-//! `lib.rs` で cfg なしブロックへ配置する）。
+//! BatchNorm1d／2d 順伝播カーネルのホスト側検証・逐語モデル（設計 `docs/batch-norm-ops-design.md`）。
 //!
-//! # なぜこれが Metal 側の正しさの根拠になるか
+//! `crate::soft_f64` の binary64 エミュレーションを `shaders/batch_norm.metal::bn_f64_*` と
+//! 同じ演算列で呼び、GPU カーネルの演算列の正しさを実機のない環境（Linux・CI）でも裏付ける。
+//! `objc2` 系 FFI に触れないため `cfg(target_os = "macos")` を付けず、`lib.rs` の cfg なしブロックに置く
+//! （`im2col_model.rs`・`scan_model.rs` と同じ）。
+//!
+//! # Metal 側の正しさの根拠
 //!
 //! [`batch_norm_train_host_model`]／[`batch_norm_infer_host_model`] は
-//! `shaders/batch_norm.metal::batch_norm_train_f32`／
-//! `batch_norm_infer_f32` の逐語移植（縮約順序・soft-f64 演算列・
-//! round-to-odd affine とも本ファイルの `crate::soft_f64` 呼び出しと
-//! 1 対 1 対応する）である。本モジュールの単体テストはこれらを
-//! `fandhe_ai_backend_cpu::{run_batch_norm_train_f32, run_batch_norm_infer_f32}`
-//! （dev-dependency）と REQ-2 統一複合判定（`fandhe_ai_backend_cpu::
-//! parity::assert_parity`）で突き合わせる（CPU との bit 一致は
-//! 主張しない。`shaders/batch_norm.metal` 冒頭コメント「REQ-2 判定
-//! 契約」参照）。
+//! `shaders/batch_norm.metal::batch_norm_train_f32`／`batch_norm_infer_f32` の逐語移植
+//! （縮約順序・soft-f64 演算列・round-to-odd affine が 1 対 1 対応）。単体テストは
+//! `fandhe_ai_backend_cpu::{run_batch_norm_train_f32, run_batch_norm_infer_f32}`（dev-dependency）と
+//! REQ-2 統一複合判定（`parity::assert_parity`）で突き合わせる。CPU との bit 一致は主張しない
+//! （`shaders/batch_norm.metal` 冒頭「REQ-2 判定契約」）。
 //!
-//! [`validate_batch_norm_launch`]・[`m_f64_bits`] は `crate::batch_norm`
-//! （macOS 限定の起動 API）からも呼ばれる純関数（`backend-cpu::
-//! batch_norm::validate_batch_norm_launch` の GPU 側複製。カーネル
-//! 引数の `u32` 上限検査のみ CPU 側に無い追加検査）。`channel_index`
-//! は `backend-cpu::batch_norm::channel_index`（非公開）と同じ添字
-//! 式だが、本クレートでは [`batch_norm_train_host_model`]／
-//! [`batch_norm_infer_host_model`] 内部専用のため `pub(crate)` に
-//! 留める（クレート外への公開経路を持たない）。
-//!
-//! [`batch_norm_train_host_model`]／[`batch_norm_infer_host_model`]
-//! は `pub` な入口のため、本体処理へ入る前に必ず
-//! [`validate_batch_norm_launch`] を呼び `n`／`c`／`spatial`・
-//! スライス長の不整合を型付き `Result` で拒否する（本番経路で
-//! panic させない方針。`.claude/rules/coding-rust.md`。
-//! `im2col_model::im2col_model` と同じ設計判断。PR #1881
-//! codex-review 指摘）。
+//! [`validate_batch_norm_launch`]・[`m_f64_bits`] は `crate::batch_norm`（macOS 限定の起動 API）からも
+//! 呼ばれる純関数で、CPU 側の複製に加えカーネル引数の `u32` 上限を検査する。`channel_index` は
+//! 本クレート内専用のため `pub(crate)`。`pub` な 2 つのモデル入口は、本体に入る前に
+//! [`validate_batch_norm_launch`] で `n`／`c`／`spatial`・スライス長の不整合を型付き `Result` で
+//! 拒否する（本番経路で panic させない。`.claude/rules/coding-rust.md`）。
 
 use crate::soft_f64::{
     add_f64_bits, add_f64_bits_round_to_odd, div_f64_bits, mul_f64_bits, narrow_f64_bits,
@@ -59,13 +36,9 @@ const BATCH_NORM_SIMD_WIDTH: usize = 32;
 /// パス 1／パス 2・`crates/backend-cpu/src/batch_norm.rs::
 /// warp_reduce_f64` の soft-f64 版複製）。
 ///
-/// PR #1881 codex-review 指摘: 索引順の逐次加算で代用すると、対消滅
-/// 入力（例 `x=[1e30, 1, -1e30, 1]`）でレーン割り当て・butterfly の
-/// 結合順序に依存する結果と乖離し、REQ-2 統一複合判定（相対誤差
-/// 1e-3 未満または絶対誤差 1e-5 未満）を外れうることが実例で示された
-/// （索引順: mean=0.25／レーン+butterfly: mean=0.5）。よって本モデルは
-/// 「非結合性の影響は無視できる」という判断を撤回し、GPU と同じ縮約
-/// 順序を厳密に再現する。
+/// 索引順の逐次加算で代用すると、対消滅入力（例 `x=[1e30, 1, -1e30, 1]`）で結合順序の違いにより
+/// REQ-2 統一複合判定を外れる（索引順 mean=0.25／レーン+butterfly mean=0.5）ため、
+/// GPU と同じ縮約順序を厳密に再現する。
 ///
 /// `contribute(i)` はチャネル内局所添字 `i`（`0..m`）に対応する
 /// soft-f64 値（総和パスでは `x` 要素、二乗和パスでは `(x-mean)^2`）
@@ -138,8 +111,7 @@ pub const BATCH_NORM_KERNEL_ARG_LIMIT: usize = u32::MAX as usize;
 /// `mean_len`／`var_len` が `Some` の場合は `c` と一致・
 /// `c * size_of::<f32>() <= isize::MAX`（`n=0, c=usize::MAX` のような
 /// 退化入力での `mean`／`var` 確保時 capacity overflow panic を防ぐ。
-/// CPU 側 `batch_norm::validate_batch_norm_launch`〈PR #1874
-/// codex-review P1〉と同じ対策）・`n`／`c`／`spatial`／`m`
+/// CPU 側 `batch_norm::validate_batch_norm_launch` と同じ対策）・`n`／`c`／`spatial`／`m`
 /// （`n*spatial`）／`numel` が [`BATCH_NORM_KERNEL_ARG_LIMIT`]
 /// （`u32::MAX`）以下であること。
 #[allow(clippy::too_many_arguments)]
@@ -272,19 +244,14 @@ pub struct BatchNormTrainHostModel {
 }
 
 /// `shaders/batch_norm.metal::batch_norm_train_f32` の逐語モデル
-/// （縮約順序は `warp_reduce_f64_bits`（本クレート非公開関数）に
-/// よりカーネル側の 32 レーンストライドアクセス + 5 段 butterfly
-/// （`simd_shuffle_xor` 幅 16/8/4/2/1）と同一の加算順序を再現する
-/// ——`warp_reduce_f64_bits` doc comment「PR #1881 codex-review
-/// 指摘」参照: 索引順の逐次加算で代用すると対消滅入力で REQ-2
-/// 統一複合判定を外れる実例が存在したため、索引順への簡略化は行わ
-/// ない。二重丸め回避・round-to-odd affine の構造はカーネルと 1 対
-/// 1 対応する）。
+/// （縮約順序は `warp_reduce_f64_bits` により、カーネル側の 32 レーンストライドアクセス + 5 段
+/// butterfly と同一の加算順序を再現する。索引順への簡略化は対消滅入力で REQ-2 を外れるため行わない。
+/// 二重丸め回避・round-to-odd affine の構造もカーネルと 1 対 1 対応する）。
 ///
 /// 入口で [`validate_batch_norm_launch`] を呼び `n`／`c`／`spatial`・
 /// `x.len() == n*c*spatial`・`w`／`b` の長さ不整合を型付き `Result`
 /// で拒否してから本体処理へ入る（本番経路で panic させない方針。
-/// `.claude/rules/coding-rust.md`。PR #1881 codex-review 指摘）。
+/// `.claude/rules/coding-rust.md`）。
 /// `n == 0 || c == 0 || spatial == 0` は検証通過後に空出力・ゼロ統計
 /// を返す（`crate::batch_norm::run_batch_norm_train_f32` と同じ早期
 /// return 契約）。
@@ -329,9 +296,7 @@ pub fn batch_norm_train_host_model(
     let mut var_out = vec![0.0f32; c];
 
     for ch in 0..c {
-        // パス 1: 平均（[`warp_reduce_f64_bits`] で GPU と同一順序の
-        // soft-f64 総和。関数 doc comment「PR #1881 codex-review 指摘」
-        // 参照）。
+        // パス 1: 平均（[`warp_reduce_f64_bits`] で GPU と同一順序の soft-f64 総和）。
         let sum64 = warp_reduce_f64_bits(m, |i| {
             widen_f32_bits(x[channel_index(i, ch, c, spatial)].to_bits())
         });
@@ -376,8 +341,8 @@ pub fn batch_norm_train_host_model(
 /// 入口で [`validate_batch_norm_launch`] を呼び `n`／`c`／`spatial`・
 /// `x.len() == n*c*spatial`・`mean.len() == var.len() == c`・
 /// `w`／`b` の長さ不整合を型付き `Result` で拒否してから本体処理へ
-/// 入る（本番経路で panic させない方針。`.claude/rules/coding-rust.md`。
-/// PR #1881 codex-review 指摘）。`n == 0 || c == 0 || spatial == 0`
+/// 入る（本番経路で panic させない方針。`.claude/rules/coding-rust.md`）。
+/// `n == 0 || c == 0 || spatial == 0`
 /// は検証通過後に空出力を返す。
 #[allow(clippy::too_many_arguments)]
 pub fn batch_norm_infer_host_model(
@@ -475,8 +440,7 @@ mod tests {
     fn validate_batch_norm_launch_rejects_degenerate_channel_count_allocation() {
         // `n=0, c=usize::MAX` は `n*c*spatial` の積自体は 0 へ潰れるが、
         // `mean`／`var`（長さ `c`）確保時の capacity overflow panic を
-        // 防ぐため事前に拒否する（PR #1874 codex-review P1 是正と同じ
-        // 対策の Metal 側複製）。
+        // 防ぐため事前に拒否する（CPU 側と同じ対策）。
         let err = validate_batch_norm_launch(0, usize::MAX, 1, 0, None, None, None, None, 1e-5)
             .unwrap_err();
         assert!(matches!(err, BatchNormPrepareError::InvalidShape { .. }));
@@ -561,7 +525,7 @@ mod tests {
         );
     }
 
-    /// #4031: 2e20 級入力でホスト soft-f64 逐語モデルが中間 overflow せず
+    /// 2e20 級入力でホスト soft-f64 逐語モデルが中間 overflow せず
     /// CPU 参照と一致することを確かめる。シェーダはこのモデルの逐語複製で、
     /// Linux CI で実行される唯一の裏付け（Metal 実機の実測の代わりには
     /// ならない）。`var` は CPU 参照が `+inf`（f64 では有限・f32 narrow で
@@ -666,11 +630,8 @@ mod tests {
         assert_eq!(model.var, vec![0.0f32; 3]);
     }
 
-    /// PR #1881 codex-review 指摘（threadId `PRRT_kwDOTuUCJc6igFKe`）の
-    /// 反例を固定する回帰テスト: `x.len()` が `n*c*spatial` と不一致
-    /// （範囲外アクセスで panic しうる入力）は [`validate_batch_norm_launch`]
-    /// が本体ループへ入る前に型付き `Err` で拒否する（本番経路で panic
-    /// させない方針）。
+    /// 回帰テスト: `x.len()` が `n*c*spatial` と不一致（範囲外アクセスで panic しうる入力）は
+    /// [`validate_batch_norm_launch`] が本体ループへ入る前に型付き `Err` で拒否する。
     #[test]
     fn train_host_model_rejects_x_len_mismatch_instead_of_panicking() {
         let err = batch_norm_train_host_model(&[], None, None, 1e-5, 1, 1, 1).unwrap_err();
@@ -711,18 +672,10 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    /// PR #1881 codex-review 指摘（threadId `PRRT_kwDOTuUCJc6ifKzk`）の
-    /// 反例を固定する回帰テスト: `n=1, c=1, spatial=4,
-    /// x=[1e30, 1, -1e30, 1]` は索引順の逐次加算だと対消滅
-    /// （`1e30 + 1 - 1e30`）で `1` のみが残り mean=0.25 になるが、
-    /// GPU カーネルと同じ 32 レーンストライド + butterfly 縮約では
-    /// `1e30` 同士・`-1e30` 同士が別レーンに割り当たらず
-    /// `(1e30 + (-1e30)) + (1 + 1)` の順に結合されるため mean=0.5 に
-    /// なる（[`warp_reduce_f64_bits`] doc comment 参照。手計算は
-    /// PR #1881 レビュー本文に記載）。[`warp_reduce_f64_bits`] 導入後は
-    /// 後者（0.5）が再現され、かつ CPU 参照実装
-    /// （`warp_reduce_f64`。同一の縮約順序）と bit 一致することを
-    /// 固定する。
+    /// 回帰テスト: `n=1, c=1, spatial=4, x=[1e30, 1, -1e30, 1]` は索引順の逐次加算だと
+    /// 対消滅で mean=0.25 になるが、GPU と同じ 32 レーンストライド + butterfly 縮約では
+    /// `(1e30 + (-1e30)) + (1 + 1)` の順に結合され mean=0.5 になる（[`warp_reduce_f64_bits`] 参照）。
+    /// 後者が再現され、CPU 参照実装（同一の縮約順序）と bit 一致することを固定する。
     #[test]
     fn train_host_model_reduction_order_matches_gpu_butterfly_not_sequential() {
         let x = [1e30f32, 1.0, -1e30, 1.0];
@@ -743,8 +696,7 @@ mod tests {
         );
     }
 
-    /// PR #1881 codex-review 指摘（threadId `PRRT_kwDOTuUCJc6ifuM9`）の
-    /// 別インスタンス反例を固定する回帰テスト:
+    /// 回帰テスト:
     /// `n=4, c=1, spatial=1, x=[1e20, 1, -1e20, 1]`（[`channel_index`]
     /// の写像により `n` 軸を `M` の走査次元へ使う形状。上記テストと
     /// 同型の相殺入力を `n` 軸側でも検証する）。

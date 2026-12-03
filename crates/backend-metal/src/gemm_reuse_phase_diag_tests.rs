@@ -1,131 +1,30 @@
-//! Metal GEMM reuse 計測境界（`scripts/bench/framework-compare` の
-//! `bench-fandhe --task gemm --device metal --mode reuse --phases`）の
-//! `matmul` 区間内訳を実測分解する診断テスト（イシュー #1189。CUDA 側
-//! 同型調査 `crates/backend-cuda/src/gemm_reuse_phase_diag_tests.rs`・
-//! イシュー #1182 の Metal 版）。
+//! Metal GEMM reuse 計測境界（`bench-fandhe --task gemm --device metal --mode reuse --phases`）の
+//! `matmul` 区間内訳を実測分解する診断テスト（CUDA 側 `backend-cuda` の同名テストの Metal 版）。
+//! 非公開 API（`context_cache::{cached_context, cached_gemm}`・`MetalGemm::diag_encode_tiled_nn`）へ
+//! 到達するため、`lib.rs` の兄弟モジュールとして置く。背景は `docs/perf/metal-gemm-bottleneck-rediagnosis.md`。
 //!
-//! # 背景
+//! `Var::matmul` → `MetalBackendOps::gemm` → `dispatch_auto` の 1 反復を次の区間に分解する
+//! （Apple Silicon の転送は統合メモリ上の memcpy。`docs/perf/metal-gemm-reuse-phase-breakdown.md` §2）:
+//! - `upload_a`／`upload_b`: `MetalBuffer::new_with_data`。`alloc_c`: `alloc_uninit_pooled`（プールヒットが定常）
+//! - `encode`: `MetalContext::encode`（記録のみ・commit しない）
+//! - `commit_wait`: `MetalContext::synchronize`（`endEncoding`＋`commit` → `waitUntilCompleted`）
+//! - `readback`: `read_to_vec`（`contents()` からの memcpy）。`host_copy`: `Vec::to_vec()`
+//!   （`bench-fandhe` の `readout_var` 二重コピーに対応）
 //!
-//! `#1147`（`docs/perf/metal-gemm-candle-gate-remeasurement.md` §8）・
-//! `#1036`/`#1103`（`docs/perf/metal-gemm-bottleneck-rediagnosis.md`
-//! §4.1〜4.3・§7.1b）は、fandhe-ai 自系列内で「転送（アップロード＋
-//! readback）＋同期」が reuse 計測境界の end-to-end 時間の約 38〜46%
-//! （N=4096）を占めることまでは確認したが、candle 比未達の主因を
-//! 転送と確定できず、`bench-fandhe` の reuse 1 反復
-//! （`matmul`／`to_tensor`／`host_copy`／`checksum`）のどこに固定費が
-//! 乗っているかは未分解のままだった。本ファイルはその `matmul` 区間の
-//! 内側を `crates/backend-metal` の非公開 API へ直接アクセスして分解
-//! する。
+//! 対象サイズ（256〜4096。8 の倍数）では `pad::pad_matrix` が no-op のため `pad_a`／`pad_b`／`unpad` は計測しない。
+//! `kernel_gpu`（`GPUEnd − GPUStart`）は `context.rs::synchronize_observed` のオブザーバで取得し、
+//! `commit_wait` の内訳として別出力する（`sum of medians` へ二重計上しない）。
+//! N=1024/2048/4096 の 5 run 実測と数表転記は #1275 配下で行う。
 //!
-//! # 配置理由（CUDA 側 `gemm_reuse_phase_diag_tests.rs` と同型の判断）
+//! 追加テスト（結論は `docs/perf/metal-gemm-reuse-phase-breakdown.md` §12）は `#[ignore]` で出力のみ:
+//! `gemm_window_phase_diag_small_sizes`（N=256/512）と `gemm_window_route_precheck`
+//! （本番 `dispatch_auto` の採用経路と診断経路の bit 一致を `ROUTE`／`DIAG_BITEQ` 行で出力。
+//! SplitK や bit 不一致の N では診断経路は本番経路を代表しない）。
 //!
-//! `context_cache::{cached_context, cached_gemm}`（いずれも
-//! `pub(crate)`）・`MetalGemm::diag_encode_tiled_nn`（`#[cfg(test)]
-//! pub(crate)`。本イシューで新設）へ到達するため、integration test
-//! ではなく `lib.rs` の兄弟モジュールとして配置する。
-//!
-//! # `run_gemm_reuse` 1 反復との対応・Metal 固有の区間定義
-//!
-//! `crates/facade` の `Var::matmul` → `MetalBackendOps::gemm`
-//! （`ops.rs`）→ `MetalGemm::dispatch_auto`（`gemm.rs`）→
-//! `dispatch_variant` の実体は毎反復 `MetalBuffer::new_with_data(A)`・
-//! `MetalBuffer::new_with_data(B)`・`alloc_uninit_pooled(C)`・
-//! `ctx.dispatch_sync`（encode + commit + `waitUntilCompleted`）・
-//! `read_to_vec`。本ファイルはこの 1 反復を次の区間へ分解計測する
-//! （CUDA の H2D／D2H に相当する区間は Apple Silicon の統合メモリ上の
-//! memcpy であり、GPU への明示転送ではない点が CUDA と異なる。
-//! `docs/perf/metal-gemm-reuse-phase-breakdown.md` §2 参照）:
-//!
-//! | 区間名 | 実体 |
-//! | --- | --- |
-//! | `upload_a`／`upload_b` | `MetalBuffer::new_with_data`（`newBufferWithBytes_length_options`。統合メモリへの memcpy） |
-//! | `alloc_c` | `MetalBuffer::alloc_uninit_pooled`（プール経由。本診断は必ず `cached_context()` を使うためプールヒットが定常化する） |
-//! | `encode` | `MetalContext::encode`（`pub(crate)`。エンコーダ生成＋バッファ結線＋ディスパッチ記録。commit しない） |
-//! | `commit_wait` | `MetalContext::synchronize`（`flush_locked`＝`endEncoding`＋`commit` → `waitUntilCompleted`） |
-//! | `readback` | `MetalBuffer::read_to_vec`（`contents()` からの memcpy。D2H 固有の同期は存在しない。`synchronize` 済み） |
-//! | `host_copy` | `Vec::to_vec()`（`bench-fandhe` の `readout_var` 二重コピーに対応） |
-//!
-//! `pad_a`／`pad_b`／`unpad` は対象サイズ（256/512/1024/2048/4096。
-//! いずれも 8 の倍数）では `pad::pad_matrix` が `Cow::Borrowed` の no-op になる
-//! ため計測しない（`docs/perf/metal-gemm-reuse-phase-breakdown.md` §2
-//! に明記）。
-//!
-//! # GPU タイムスタンプ変種（`kernel_gpu`）の実装（イシュー #1276）
-//!
-//! `#1189`（本ファイル。旧版）は `MTLCommandBuffer::GPUStartTime`/
-//! `GPUEndTime` を使う変種 B（`commit_wait` から純カーネル専有時間を
-//! 分離する）を、`MetalContext::encode`/`synchronize` がバッチング
-//! 機構（イシュー #1017・`docs/backend-metal-command-batching-
-//! design.md`）によりコマンドバッファを内部に閉じ込めていることを
-//! 理由に見送っていた。イシュー #1276 は「自前のコマンドキュー経路を
-//! 新設する」のではなく「`MetalContext::synchronize` の内部（完了
-//! バッチを `waitUntilCompleted` した直後・drop する前）にオブザーバ
-//! を差し込む」方式（`context.rs::synchronize_observed`／
-//! `synchronize_with_gpu_timestamps`。イシュー #1259 で `pub` へ公開化
-//! し `examples/gemm_transpose_route_ab_bench.rs` からも到達可能に
-//! した）でこれを解消した。本番 `synchronize()` は no-op オブザーバのままのため
-//! ディスパッチ挙動・数値結果は不変（AC-2）。`commit_wait` は引き続き
-//! 「commit＋カーネル専有＋`waitUntilCompleted`」の合算値として扱い、
-//! `kernel_gpu`（GPUEnd−GPUStart）はその内訳の 1 項目として別途出力
-//! する（`sum of medians` への二重計上はしない。§後述「フェーズ計測
-//! 結果」参照）。N=1024/2048/4096 の 5 run 実測・`docs/perf/metal-
-//! gemm-reuse-phase-breakdown.md` への数表転記は本イシューのスコープ
-//! 外（親 #1275 配下の実測 sub-issue が担う）。
-//!
-//! # Mac mini の窓内訳計測用の追加テスト（イシュー #3182）
-//!
-//! 既存の `SIZES`（1024/2048/4096）と `gemm_reuse_phase_diag_production_
-//! batch` は #1277 のログ・§11.5 の再現コマンドとの比較可能性のため
-//! 変更しない。#3182（Mac mini の計測窓内訳。結論は
-//! `docs/perf/metal-gemm-reuse-phase-breakdown.md` §12）は次の 2 本を
-//! 別名で追加する（いずれも `#[ignore]`。性能値・route・bit 一致を
-//! assert せず出力のみ。判定は集計側 `aggregate.py` が行う）:
-//!
-//! - `gemm_window_phase_diag_small_sizes`: N=256/512 を `run_size` で計測
-//! - `gemm_window_route_precheck`: N=256/512/1024/2048/4096 について
-//!   本番 `dispatch_auto` の採用経路（Classic/SplitK）と診断経路
-//!   （`diag_encode_tiled_nn`）の出力 bit 一致を `ROUTE`／`DIAG_BITEQ`
-//!   行で出力する。SplitK になる N や bit 不一致の N では、診断経路は
-//!   本番経路を代表しない
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! CUDA 側と同じ理由（同一 GPU 上での複数テストスレッド競合を避ける）。
-//!
-//! # メモリ使用量
-//!
-//! ホスト側キープアライブ（`Vec<Vec<f32>>`）は N=4096 で
-//! (20 warmup + 20 測定) × 4096² × 4 bytes ≈ 2.7 GiB（統合メモリ上。
-//! CUDA 側と同じオーダー。16 GB 機〈Mac mini〉でも収まる）。
-//!
-//! # gating しない方針（CUDA 側と同じ理由）
-//!
-//! 本ファイルの `#[test]` は実行が成功すること（各フェーズが例外なく
-//! 完了すること）のみを検証条件とし、フェーズ間の**性能の**大小関係・
-//! 絶対値への `assert!` は行わない（環境揺らぎによる flaky 化防止。
-//! `out.len()`・有限性の sanity assert のみ行う）。数値は `println!` に
-//! 残し、`docs/perf/metal-gemm-reuse-phase-breakdown.md` へ転記する
-//! 一次情報とする。
-//!
-//! これは**正しさの不変条件**（バッチ構成・順序・タイムスタンプの
-//! 内包関係）への assert とは別物である: `gpu_timestamps_within_
-//! commit_wait_window`（イシュー #1276 で新設）は「返却バッチ数が
-//! 1」「`labels` が想定どおり」「両タイムスタンプが `Some`」
-//! 「`kernel_gpu >= 0`」「`kernel_gpu <= commit_wait`」を assert する
-//! が、これらは実行結果の**論理的整合性**の検査であり「値がどれだけ
-//! 速いか」という性能値の大小 gating ではないため、上記の gating しない
-//! 方針とは矛盾しない。
-//!
-//! # プロダクションコード不変（AC-2）
-//!
-//! `gemm.rs` への変更は新規 `pub(crate)` ヘルパ `diag_encode_tiled_nn`
-//! （`#[cfg(test)]`）の追加のみに限定する（既存 `dispatch_auto`／
-//! `dispatch_variant`／`dispatch_tiled_prepared`は無変更）。
-//! `context.rs::synchronize` はイシュー #1276 で内部を `synchronize_
-//! observed`（オブザーバ引数を取る）へ切り出したが、本番
-//! `synchronize()` は no-op オブザーバで呼ぶ薄いラッパーのため、
-//! 挙動・エラー伝播・ロック区間・`pending_pool_returns` 合流順序は
-//! 従来と完全に同一（追加の FFI 呼び出しもゼロ）。
+//! 実行は必ず `--test-threads=1`。N=4096 のホスト側キープアライブは約 2.7 GiB。
+//! `#[test]` は各フェーズの完走だけを検証し、性能の大小・絶対値への `assert!` はしない（flaky 化防止。
+//! 数値は `println!` に残す）。バッチ数・`labels`・タイムスタンプの内包関係
+//! （`gpu_timestamps_within_commit_wait_window`）の assert は論理的整合性の検査で性能 gating ではない。
 
 use std::time::Instant;
 
@@ -138,12 +37,12 @@ use crate::tile;
 pub(crate) const WARMUP_TRIALS: usize = 20;
 pub(crate) const MEASURED_TRIALS: usize = 20;
 
-/// `bench-fandhe --task gemm --mode reuse --phases`（イシュー #1189）が
+/// `bench-fandhe --task gemm --mode reuse --phases` が
 /// 対象とするのと同じサイズ（`docs/perf/metal-gemm-candle-gate-
 /// remeasurement.md` 対象形状。CUDA 側 `SIZES` と同一）。
 const SIZES: [usize; 3] = [1024, 2048, 4096];
 
-/// #3182 が追加で測る小サイズ（`SIZES` と合わせて 256〜4096 を覆う）。
+/// 追加で測る小サイズ（`SIZES` と合わせて 256〜4096 を覆う）。
 const SMALL_SIZES: [usize; 2] = [256, 512];
 
 pub(crate) fn gen_square_ab(seed: u64, n: usize) -> (Vec<f32>, Vec<f32>) {
@@ -175,37 +74,34 @@ pub(crate) struct PhaseSample {
     /// （デバイス上限超過・パイプライン構築失敗時にフォールバックしうる。
     /// `pipeline_for_tile` ドキュメンテーションコメント参照）ため、
     /// 計測時間をどの構成の性能として記録したかを区別するために保持
-    /// する（codex-review 指摘 #1189）。
+    /// する。
     pub(crate) resolved_cfg: tile::TileConfig,
     pub(crate) upload_a_secs: f64,
     pub(crate) upload_b_secs: f64,
     pub(crate) alloc_c_secs: f64,
     pub(crate) encode_secs: f64,
     pub(crate) commit_wait_secs: f64,
-    /// `commit_wait_secs` の内訳（イシュー #1276。`context.rs::
+    /// `commit_wait_secs` の内訳（`context.rs::
     /// synchronize_with_gpu_timestamps` が返す `GPUEndTime−GPUStartTime`）。
     /// `commit_wait_secs` へは二重計上しない（`run_size` の `sum of
-    /// medians` は従来どおり 7 フェーズの合計のまま）。
+    /// medians` は 7 フェーズの合計）。
     pub(crate) kernel_gpu_secs: f64,
     pub(crate) readback_secs: f64,
     pub(crate) host_copy_secs: f64,
 }
 
-/// [`measure_one_phase_trial_with`] が呼び分けるカーネル種別（イシュー
-/// #1370。兄弟イシュー #1369 が追加した `MetalGemm::diag_encode_tiled_
-/// hfrag_nn`〈half フラグメント／f32 累算候補〉の純カーネル時間を、
-/// 本番 f32 経路 `diag_encode_tiled_nn` と同一の計測境界・同一の交互
-/// 測定ハーネス（`gemm_bk32_diag_tests::run_ab_pair` 系）で比較するため
-/// の切替。両バリアントとも `gemm::MetalGemm` の `#[cfg(test)]
-/// pub(crate)` 診断専用入口（1 バッチ・1 ラベルでのみエンコードし、
-/// バッファ確保・readback を計測対象に含めない契約）を呼ぶだけであり、
-/// `gemm.rs`／`tile.rs`／`shaders/gemm.metal` 側の本番経路は変更しない
-/// （AC-2）。
+/// [`measure_one_phase_trial_with`] が呼び分けるカーネル種別。
+/// 本番 f32 経路 `diag_encode_tiled_nn` と hfrag 候補 `diag_encode_tiled_hfrag_nn`
+/// （half フラグメント／f32 累算）の純カーネル時間を、同一の計測境界・交互測定ハーネス
+/// （`gemm_bk32_diag_tests::run_ab_pair` 系）で比較するための切替。両バリアントとも
+/// `gemm::MetalGemm` の `#[cfg(test)] pub(crate)` 診断専用入口
+/// （1 バッチ・1 ラベルでのみエンコードし、バッファ確保・readback を含めない契約）を
+/// 呼ぶだけで、本番経路は変更しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiagKernel {
     /// 本番 f32 経路の診断入口（`MetalGemm::diag_encode_tiled_nn`）。
     F32Tiled,
-    /// half フラグメント／f32 累算候補（イシュー #1369。
+    /// half フラグメント／f32 累算候補（
     /// `MetalGemm::diag_encode_tiled_hfrag_nn`）。
     Hfrag,
 }
@@ -236,9 +132,8 @@ impl DiagKernel {
 /// 反復ごとに解決し直しても結果は同じだが、解決コスト自体をフェーズへ
 /// 混入させないためループ外で 1 回だけ呼ぶ）。
 ///
-/// `kernel` でエンコード対象のカーネルを切り替える（イシュー #1370。
-/// [`DiagKernel`] 参照）。既定の f32 経路は [`measure_one_phase_trial`]
-/// （本関数の 1 行ラッパー。既存呼び出し元・出力形式は不変）を使う。
+/// `kernel` でエンコード対象のカーネルを切り替える（[`DiagKernel`] 参照）。
+/// 既定の f32 経路は [`measure_one_phase_trial`]（本関数の 1 行ラッパー）を使う。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_one_phase_trial_with(
     ctx: &crate::context::MetalContext,

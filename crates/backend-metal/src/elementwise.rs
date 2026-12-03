@@ -75,7 +75,7 @@ pub(crate) fn validate_elementwise_ternary_dims(
 /// カーネル引数 `constant uint& numel`（`shaders/elementwise.metal`）は
 /// 32bit のため、`numel as u32` キャストが検証なしだと `numel >
 /// u32::MAX` で切り詰まり、出力バッファの一部のみ計算されゼロ埋めの
-/// まま正常応答してしまう（数値契約違反。codex-review 指摘・CUDA 側
+/// まま正常応答してしまう（数値契約違反。CUDA 側
 /// `elementwise.rs::validate_elementwise_len` と同じ理由。OWASP A03。
 /// `.claude/rules/security.md`）。
 pub(crate) fn validate_elementwise_len(len: usize) -> Result<(), MetalError> {
@@ -345,30 +345,19 @@ impl MetalElementwise {
         self.run_unary(ctx, &self.tanh_f32, a, &[])
     }
 
-    /// テンプレート生成された [`fandhe_ai_tensor_core::ScalarUnaryOp`]
-    /// カーネルの起動（イシュー #1707。CUDA 側
-    /// `elementwise.rs::run_scalar_unary_f32`〈#1700〉の Metal 対応版）。
-    /// `run_relu_f32` 等と異なり `pipeline` を `new` 時の固定フィールド
-    /// ではなく呼び出し元（`context_cache::cached_scalar_unary_pipeline`）
-    /// から都度受け取る点が違うだけで、バッファ確保・ディスパッチ・
-    /// readback の手続きは既存 `run_unary`（非公開・境界検査・
-    /// `numel == 0` 早期 return を含む）をそのまま再利用する。
+    /// テンプレート生成された [`fandhe_ai_tensor_core::ScalarUnaryOp`] カーネルの起動。
     ///
-    /// `pub(crate)` 限定（イシュー #1798 codex-review 指摘）:
-    /// 呼び出し元は `context_cache` が保持する自クレート内キャッシュ
-    /// 由来の `MtlPipeline` に限られる契約であり、`run_unary`／
-    /// `run_binary` は「渡された `pipeline` が固定のバッファ配置・
-    /// 全出力要素書き切りの契約を満たす」ことを前提に
-    /// `alloc_uninit_pooled` の出力を読み戻す。`pub` のままだと外部
-    /// クレートが任意の `MtlPipeline` を渡せてしまい、契約を満たさない
-    /// カーネルでは境界外アクセスやプールの未初期化内容の返却に
-    /// つながる（CUDA 側 `elementwise.rs::run_scalar_unary_f32`／
-    /// `run_scalar_binary_f32` も同型の理由で `pub(crate)`）。
+    /// `run_relu_f32` 等と違い `pipeline` を呼び出し元（`context_cache::cached_scalar_unary_pipeline`）
+    /// から都度受け取り、バッファ確保・ディスパッチ・readback は `run_unary`
+    /// （境界検査・`numel == 0` 早期 return を含む）を再利用する。
     ///
-    /// `payload`（イシュー #1709 追加）は [`ScalarUnaryOp::Clamp`] 等
-    /// ペイロードあり kind の追加起動引数（`crate::scalar_op_source::
-    /// unary_payload` が返す値をそのまま渡す。ペイロードなし kind は
-    /// 空スライス）。
+    /// `pub(crate)` 限定: `run_unary`／`run_binary` は「渡された `pipeline` が固定のバッファ配置・
+    /// 全出力要素書き切りの契約を満たす」ことを前提に `alloc_uninit_pooled` の出力を読み戻す。
+    /// `pub` だと外部クレートが契約を満たさないカーネルを渡せ、境界外アクセスやプールの
+    /// 未初期化内容の返却につながる（CUDA 側 `run_scalar_unary_f32`／`run_scalar_binary_f32` も同型）。
+    ///
+    /// `payload` は [`ScalarUnaryOp::Clamp`] 等ペイロードあり kind の追加起動引数
+    /// （`crate::scalar_op_source::unary_payload` の戻り値をそのまま渡す。なし kind は空スライス）。
     pub(crate) fn run_scalar_unary_f32(
         &self,
         ctx: &MetalContext,
