@@ -66,14 +66,11 @@ pub struct RmsNormShape {
 /// read_clamped_smem_budget_bytes`] でクランプ済みの per-block SMEM 予算）
 /// に `f32` 換算で収まるかを純関数で判定する（実機なしで単体テスト可能）。
 ///
-/// **1 パス／2 パス判定は本関数（バックエンド側）の責務**である
-/// （`fandhe_ai_tensor_core::fusion::RowFusionMeta` ドキュメンテーションコメント
-/// 「1 パス／2 パス判定は各バックエンドの責務」参照。#588 codex-review
-/// P2 是正で `tensor-core` 側から閾値を切り離した設計を、本関数が CUDA
-/// バックエンド側の具体的な予算判定として実装する）。opt-in SMEM
+/// **1 パス／2 パス判定は本関数（バックエンド側）の責務**
+/// （`fandhe_ai_tensor_core::fusion::RowFusionMeta` の doc 参照）。opt-in SMEM
 /// （`cuFuncSetAttribute`）は使わないため、予算は常に既定 per-block 上限
-/// （[`crate::gemm_auto::STATIC_SMEM_BUDGET_CAP_BYTES`] でクランプ済み）
-/// を超えない（`read_clamped_smem_budget_bytes` 呼び出し元が保証する）。
+/// （[`crate::gemm_auto::STATIC_SMEM_BUDGET_CAP_BYTES`] でクランプ済み）を
+/// 超えない（`read_clamped_smem_budget_bytes` 呼び出し元が保証する）。
 pub(crate) fn rmsnorm_route(row_len: usize, per_block_smem_budget_bytes: u64) -> RmsNormRoute {
     let needed_bytes = (row_len as u64).saturating_mul(4);
     if needed_bytes <= per_block_smem_budget_bytes {
@@ -282,13 +279,10 @@ pub(crate) fn validate_dw_split_launch(
             ),
         });
     }
-    // 部分和バッファの cap 検査は split-K 経路（`num_blocks > 1`）にのみ
-    // 適用する。単段フォールバック（`num_blocks <= 1`）はこのバッファを
-    // 一切確保しないため、cap 超過を理由に拒否すると旧実装（単段カーネル
-    // のみ）で成功していた大きな `hidden` の形状を退行させてしまう
-    // （cursor[bot] 指摘・PR #716: `hidden * 4` だけで cap を超える形状は
-    // `derive_dw_split` が正しく `1` を返すにもかかわらず、分岐前の検証で
-    // 一律に拒否されていた）。
+    // 部分和バッファの cap 検査は split-K 経路（`num_blocks > 1`）にだけ
+    // 適用する。単段フォールバックはこのバッファを確保しないため、
+    // `hidden * 4` だけで cap を超える形状（`derive_dw_split` は `1` を返す）を
+    // 分岐前の検証で拒否してはならない。
     if num_blocks > 1 {
         // `dw_partial` バッファは `double`（8 byte）要素（イシュー #1102
         // §9.8 追補）。
@@ -377,15 +371,12 @@ pub(crate) fn validate_rmsnorm_backward_launch(
 
 /// ホスト側検証（起動前・fail-closed）: `rows * hidden == x_len`（checked
 /// 乗算）・`w_len == Some(hidden)`（`w` 指定時のみ）・`rows`／`hidden`／
-/// `numel` が `i32::MAX`（カーネル引数 `int rows`／`int hidden` 契約）に
-/// 収まること・`eps` が有限かつ非負（`is_finite() && eps >= 0.0`。`0.0`
-/// は許容する——`run_fused` 経由の canonical プラン起動は `eps = 0.0` を
-/// 渡す契約——`ops.rs` ドキュメンテーションコメント参照。負の `eps` を
-/// 許すと `sum(x^2) * inv_n + eps` が負化しうる〈有限入力から `sqrt` が
-/// NaN を生成する経路。codex-review 指摘・PR #706 レビュー
-/// r3793473250〉ため fail-closed で拒否する）を検証する
-/// （`elementwise.rs::validate_elementwise_len` と同じ OWASP A03 対策。
-/// `.claude/rules/security.md`）。
+/// `numel` が `i32::MAX`（カーネル引数 `int` の契約）に収まること・`eps` が
+/// 有限かつ非負を検証する。`eps == 0.0` は許容する（`run_fused` 経由の
+/// canonical プランが渡す。`ops.rs` 参照）。負の `eps` は
+/// `sum(x^2) * inv_n + eps` を負化し、有限入力から `sqrt` が NaN を生むため拒否する。
+/// `elementwise.rs::validate_elementwise_len` と同じ OWASP A03 対策
+/// （`.claude/rules/security.md`）。
 pub(crate) fn validate_rmsnorm_launch(
     rows: usize,
     hidden: usize,
@@ -489,9 +480,8 @@ pub(crate) fn match_rmsnorm_plan(plan: &FusionPlan) -> Option<usize> {
 /// （SMEM 予算・SM 数）を保持する。
 pub struct CudaRmsNorm {
     stream: Arc<CudaStream>,
-    /// 構築元 `CudaDevice` の ordinal（イシュー #1349・codex-review P0
-    /// 指摘・PR #1390 是正）。`Self::with_driver_call` が
-    /// `context_cache::with_driver_call` を呼ぶ際のキーとして使う
+    /// 構築元 `CudaDevice` の ordinal。`Self::with_driver_call` が
+    /// `context_cache::with_driver_call` を呼ぶ際のキーに使う
     /// （`gemm.rs::CudaGemm::ordinal` と同じ役割）。
     ordinal: usize,
     onepass_f32: CudaFunction,
@@ -616,15 +606,12 @@ impl CudaRmsNorm {
         })
     }
 
-    /// `CudaRmsNorm` の driver 呼び出し（H2D 転送・カーネル起動・D2H
-    /// readback）を CUDA Graph capture 排他へ参加させる共通ヘルパー
-    /// （`elementwise.rs::CudaElementwise::with_driver_call` と同じ設計。
-    /// codex-review P0 指摘対応・PR #1390 是正）。`run_rmsnorm_f32_raw`／
-    /// `run_rmsnorm_f32_train`（学習経路。autodiff の `Var::rmsnorm` から
-    /// `ops.rs::CudaBackendOps` を経由せず直接呼ばれる）・
-    /// `run_rmsnorm_bwd_f32` 系はいずれも本ヘルパーを内部実装
-    /// （`run_rmsnorm_f32_inner`／`run_rmsnorm_bwd_f32_inner`）の driver
-    /// 呼び出し区間で共有する。
+    /// `CudaRmsNorm` の driver 呼び出し（H2D・カーネル起動・D2H readback）を
+    /// CUDA Graph capture 排他へ参加させる共通ヘルパー
+    /// （`elementwise.rs::CudaElementwise::with_driver_call` と同じ設計）。
+    /// `run_rmsnorm_f32_raw`／`run_rmsnorm_f32_train`（autodiff の `Var::rmsnorm`
+    /// から直接呼ばれる）・`run_rmsnorm_bwd_f32` 系が内部実装の driver 呼び出し
+    /// 区間で共有する。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,
@@ -732,22 +719,13 @@ impl CudaRmsNorm {
         validate_rmsnorm_launch(rows, hidden, x.len(), w.map(|s| s.len()), eps)?;
 
         if rows == 0 || hidden == 0 {
-            // `save_rstd == true`（学習経路）の契約は「`rstd.len() ==
-            // rows`」（[`Self::run_rmsnorm_f32_train`] ドキュメンテーション
-            // コメント）であり、`hidden == 0` でもこれを維持しなければ
-            // ならない。`hidden == 0` の行は要素を持たないため
-            // `sum(x^2) == 0` が数学的に確定し、`inv_n` の値に関わらず
-            // `rstd = rsqrt(0 * inv_n + eps) = rsqrt(eps)`（全行同一値）が
-            // 一意に定まる（`eps` は `validate_rmsnorm_launch` で有限・
-            // 非負を検証済みのため `eps.sqrt()` は NaN 化しない。`eps ==
-            // 0.0` は `rsqrt(0) == inf` になるが有限性検証の対象外＝許容
-            // 済みの退化値）。`rows == 0` の場合は `vec![_; 0]` が自然に
-            // 空になるため分岐不要。Cursor Bugbot 指摘（PR #711 レビュー
-            // r3794159146）: この早期 return が常に空 Vec を返すと、
-            // `run_rmsnorm_f32_train` 経由で `hidden == 0 && rows > 0` を
-            // 逆伝播へ渡した際 `validate_rmsnorm_backward_launch` の
-            // `rstd.len() == rows` 検証が `hidden == 0` の空判定より先に
-            // 失敗してしまう。
+            // `save_rstd == true`（学習経路）の契約は `rstd.len() == rows`
+            // （[`Self::run_rmsnorm_f32_train`] の doc）で、`hidden == 0` でも
+            // 維持する。`hidden == 0` の行は `sum(x^2) == 0` が確定し、
+            // `rstd = rsqrt(eps)`（全行同一値）が一意に定まる（`eps` は検証済みで
+            // 有限・非負。`eps == 0.0` の `inf` は許容済みの退化値）。常に空 Vec
+            // を返すと、逆伝播側の `rstd.len() == rows` 検証が `hidden == 0` の
+            // 空判定より先に失敗する。
             let rstd = if save_rstd {
                 let degenerate_rstd = 1.0f32 / eps.sqrt();
                 Some(vec![degenerate_rstd; rows])
@@ -757,11 +735,9 @@ impl CudaRmsNorm {
             return Ok((Vec::new(), rstd));
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
-        // で本体（H2D・確保・起動・readback）全体を capture 排他へ参加
-        // させる（`elementwise.rs::run_binary` と同じ「1 回の呼び出しに
-        // まとめて包む」方式）。早期 return（`rows == 0 || hidden == 0`）
-        // は driver に一切触れないため、このヘルパーの外側で処理済み。
+        // `Self::with_driver_call` で本体（H2D・確保・起動・readback）全体を
+        // capture 排他へ参加させる（`elementwise.rs::run_binary` と同じ方式）。
+        // 早期 return（`rows == 0 || hidden == 0`）は driver に触れないため外側で処理済み。
         self.with_driver_call(|| {
             let route = rmsnorm_route(hidden, self.smem_per_block_budget_bytes);
 
@@ -889,17 +865,12 @@ impl CudaRmsNorm {
     /// （`kernels_rmsnorm.rs::RMSNORM_BWD_DX_F32`／`RMSNORM_BWD_DW_F32`
     /// ドキュメンテーションコメント参照）。
     ///
-    /// `inv_n` は公開引数に含めない。現状の唯一の学習用順伝播
-    /// （[`Self::run_rmsnorm_f32_train`]）が `rstd` を常に `inv_n =
-    /// 1/hidden`（`hidden == 0` は `1.0` の退化値。ゼロ除算回避）で導出する
-    /// ため、本関数も `shape.hidden` から同一式で内部導出する（呼び出し元
-    /// が任意の `inv_n` を渡せると、`rstd` の導出時前提と再計算式が食い違い
-    /// `validate_rmsnorm_backward_launch` をすり抜けたまま数学的に誤った
-    /// `dx` を「正常結果」として返しうる。codex-review P1 指摘・PR #711
-    /// レビュー r3794149870）。将来 `ops.rs::run_fused`〈`inv_n = 1.0`〉
-    /// 経路の逆伝播を追加する場合は、`inv_n` を復活させるのではなく
-    /// 順伝播側の係数選択（`raw` か `train` か）を型で分ける設計とし、
-    /// 本関数の暗黙導出を安易に上書きしないこと。
+    /// `inv_n` は公開引数に含めない。学習用順伝播（[`Self::run_rmsnorm_f32_train`]）
+    /// が `rstd` を常に `inv_n = 1/hidden`（`hidden == 0` は `1.0`）で導出する
+    /// ため、本関数も `shape.hidden` から同一式で導出する（任意の `inv_n` を
+    /// 許すと `rstd` の導出前提と食い違い、誤った `dx` を正常結果として返しうる）。
+    /// `ops.rs::run_fused`〈`inv_n = 1.0`〉経路の逆伝播を足す場合は、`inv_n`
+    /// 引数を復活させず順伝播側の係数選択（`raw` か `train` か）を型で分けること。
     pub fn run_rmsnorm_bwd_f32(
         &self,
         x: &[f32],
@@ -971,23 +942,17 @@ impl CudaRmsNorm {
         };
 
         if rows == 0 || hidden == 0 {
-            // `dx` は `x` と同じ形状（`numel = rows*hidden`）のため常に
-            // 空。`dw` は `w` と同じ形状（`len == hidden`）を維持する契約
-            // （`validate_rmsnorm_backward_launch` の `w_len == hidden`
-            // 検証・CPU 参照実装と揃える）。`rows == 0` かつ `hidden > 0`
-            // では「0 行分の勾配和」= 全要素 0 の `hidden` 長ベクトルが
-            // 正しい形状（`w` の長さは検証済みで `hidden` と一致）。
-            // Cursor Bugbot 指摘（PR #711 レビュー r3794159146）: 従来は
-            // 常に空 Vec を返し `w.len() == hidden` の検証・CPU 参照実装と
-            // 形状が食い違っていた。
+            // `dx` は `x` と同じ形状のため常に空。`dw` は `w` と同じ形状
+            // （`len == hidden`）を保つ契約（`validate_rmsnorm_backward_launch`・
+            // CPU 参照実装と揃える）。`rows == 0` かつ `hidden > 0` では
+            // 「0 行分の勾配和」= 全要素 0 の `hidden` 長ベクトルが正しい形状。
             let dw = w.map(|w_slice| vec![0.0f32; w_slice.len()]);
             return Ok((Vec::new(), dw));
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `run_rmsnorm_f32_inner`
-        // と同じ理由で `Self::with_driver_call` へ参加させる。早期
-        // return（`rows == 0 || hidden == 0`）は driver に一切触れない
-        // ためこのヘルパーの外側で処理済み。
+        // `run_rmsnorm_f32_inner` と同じ理由で `Self::with_driver_call` へ参加
+        // させる。早期 return（`rows == 0 || hidden == 0`）は driver に触れない
+        // ため外側で処理済み。
         self.with_driver_call(|| {
             let x_dev = self.stream.clone_htod(x)?;
             let dy_dev = self.stream.clone_htod(dy)?;
@@ -1038,16 +1003,9 @@ impl CudaRmsNorm {
                     derive_dw_split(self.sm_count, rows_i as u32, hidden_i as u32);
                 let num_blocks = force_dw_num_blocks.unwrap_or(auto_num_blocks);
                 // `force_dw_num_blocks`（テストフック経由）はホスト境界から任意値
-                // （`0` を含む）が来うるため、分岐（単段 `num_blocks <= 1` か
-                // split-K か）で検証有無が変わらないよう、分岐前に必ず検証する
-                // （fail-closed。security.md A03。codex-review P2 指摘・PR #716:
-                // 旧実装は `num_blocks <= 1` 分岐内で検証しておらず
-                // `Some(0)` が禁止値のまま単段カーネルへ通っていた）。
-                // `derive_dw_split` によるヒューリスティクス由来（`force_dw_
-                // num_blocks == None`）は常に `>= 1` を返す契約のため、検証は
-                // `force_dw_num_blocks.is_some()` の場合のみで十分だが、
-                // 検証コスト自体が軽量なため分岐なく常に通す（境界条件の
-                // 実装ドリフトを避ける）。
+                // （`0` を含む）が来うる。単段・split-K のどちらの分岐でも同じ検証
+                // になるよう、分岐前に必ず検証する（fail-closed。security.md A03）。
+                // `derive_dw_split` 由来は常に `>= 1` だが、検証は軽量なので常に通す。
                 validate_dw_split_launch(rows, hidden, num_blocks)?;
                 let col_grid = derive_persistent_grid_dw(self.sm_count, hidden_i as u32);
 
@@ -1353,7 +1311,7 @@ mod tests {
     #[test]
     fn validate_rmsnorm_launch_rejects_negative_eps() {
         // 負の eps は `sum(x^2) * inv_n + eps` を負化しうるため fail-closed
-        // で拒否する（codex-review 指摘・PR #706 レビュー r3793473250）。
+        // で拒否する。
         let err = validate_rmsnorm_launch(3, 8, 24, None, -1e-5).unwrap_err();
         assert!(matches!(err, CudaError::InvalidRmsNormShape { .. }));
         let err = validate_rmsnorm_launch(3, 8, 24, None, -0.0001).unwrap_err();

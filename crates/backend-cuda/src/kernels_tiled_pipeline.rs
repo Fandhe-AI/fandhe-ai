@@ -1,98 +1,28 @@
-//! `cp.async` 多段パイプライン（3〜4 stage）を導入した FP32 SIMT（Tensor
-//! Core 不使用・通常の FMA 積和）GEMM の CUDA カーネルソース（イシュー
-//! #1033・親イシュー #1031「FP32 SIMT GEMM 強化」）。
+//! `cp.async` 多段パイプライン（3〜4 stage）を導入した FP32 SIMT（Tensor Core 不使用・
+//! 通常の FMA 積和）GEMM の CUDA カーネルソース。
 //!
-//! # 位置づけ・本番結線（#1137）
+//! # 位置づけ・本番結線
 //!
-//! 本モジュールが生成するカーネルは、GB10 実測（bit 一致確認・parity 0
-//! fail・`cuda_floor_bench` 性能 A/B）に基づき、イシュー #1137 で本番
-//! 既定経路（`ops.rs::CudaBackendOps::gemm` → `context_cache::cached_gemm`
-//! → `CudaGemm::run_tiled_f32`）へ**形状条件付きで結線済み**である
-//! （`gemm.rs::CudaGemm::select_tiled_f32_kernel`・
-//! `gemm.rs::tiled_f32_kernel_kind`）: cp.async 16 バイト整列制約
-//! （`n % 4 == 0 && k % 4 == 0`）を満たし、かつ `CudaGemm::new` 時の
-//! コンパイルに成功している場合にのみ本モジュールのカーネルへ分岐し、
-//! それ以外（非整列形状・sm_80 未満・NVRTC コンパイル失敗環境）は常に
-//! `kernels.rs::TILED_F32`（classic 版）へ fail-closed にフォールバック
-//! する。詳細な実測記録・採否判断根拠は
-//! `docs/perf/cuda-gemm-tiled-pipeline.md`「#1137 本番結線判断」節を正とする。
+//! 本番既定経路（`ops.rs::CudaBackendOps::gemm` → `CudaGemm::run_tiled_f32`）へ形状条件付きで
+//! 結線済み（`gemm.rs::CudaGemm::select_tiled_f32_kernel`）。cp.async 16 バイト整列
+//! （`n % 4 == 0 && k % 4 == 0`）を満たし `CudaGemm::new` 時のコンパイルに成功した場合だけ分岐し、
+//! それ以外は `kernels.rs::TILED_F32` へ fail-closed にフォールバックする（根拠は
+//! `docs/perf/cuda-gemm-tiled-pipeline.md`。[`CudaGemm::run_tiled_f32_classic`]／
+//! [`CudaGemm::run_tiled_pipeline_f32`] は診断・A/B 用の強制入口）。
 //!
-//! 明示的に classic／pipeline いずれかを強制する入口
-//! （[`CudaGemm::run_tiled_f32_classic`]／[`CudaGemm::run_tiled_pipeline_f32`]）
-//! は診断・A/B ベンチ用途として引き続き残す。
+//! `kernels_mma_tf32.rs` の cp.async パイプライン骨格（段数管理の論証は同ファイル参照）を、
+//! `mma.sync` ではなく共有メモリ直接アクセス + `fmaf()`（`f32::mul_add` と同じ融合積和契約。
+//! `.claude/rules/coding-rust.md`）へ移植したもの。ブロックタイル `TP_BM x TP_BN`（64×64）・
+//! `TP_BK`（16）を `TP_BLOCK_THREADS`（256）で分担し、各スレッドが C の
+//! `TP_THREAD_M x TP_THREAD_N`（4×4）を担当する。共有メモリは A・B とも行主導のまま
+//! （A を転置格納すると 16 バイトチャンクを複数の K 添字へ書き分ける必要があり、cp.async
+//! 1 命令で表現できない）。
 //!
-//! # `kernels::TILED_F32` との違い
+//! # REQ-8（境界検査は省略しない）
 //!
-//! `TILED_F32`（`kernels.rs`）は 32×32 共有メモリタイル・1 スレッド 1
-//! 要素・同期ロード（`__syncthreads()` を挟んでロード→計算を毎タイル
-//! 直列化する）のみで、グローバルロードと演算がオーバーラップしない。
-//! 本モジュールは `kernels_mma_tf32.rs`（TF32 `mma.sync` 経路。cp.async
-//! 多段パイプライン・prologue 先行発行・`cp.async.wait_group STAGES-2`
-//! の steady-state・境界外チャンクの `src_size=0` ゼロ充填）と同一の
-//! パイプライン骨格を、Tensor Core を使わない通常の FMA 積和へ移植した
-//! もの。差分は次の 2 点のみ:
-//!
-//! 1. **A/B フラグメントロードが `ldmatrix`/PTX レジスタロードではなく
-//!    共有メモリへの直接インデックスアクセス**（`as_tile[stage][row][kk]`
-//!    ／`bs_tile[stage][kk][col]`）である。
-//! 2. **積和が `mma.sync` PTX 命令ではなく `fmaf()`**（NVRTC 組み込み。
-//!    CPU 参照実装 `f32::mul_add` と同じ「明示的な融合積和」契約。
-//!    `.claude/rules/coding-rust.md`「バックエンド構成（REQ-2）」の
-//!    FMA 契約統一節）である。
-//!
-//! cp.async 段数管理（prologue の `STAGES-1` 先行発行・本体ループの
-//! `wait_group (STAGES-2)`・ループ末尾の無条件 `commit_group` +
-//! `__syncthreads()`・ループ外 `wait_group 0` の drain）は
-//! `kernels_mma_tf32.rs::MMA_TF32_BODY` と同一の正しさ論証を踏襲する
-//! （同ファイル該当コメント参照。本ファイルでは重複記載しない）。
-//!
-//! # タイル構成・レジスタブロッキング
-//!
-//! ブロックタイル `TP_BM x TP_BN`（64×64）・K タイル `TP_BK`（16）を
-//! `TP_BLOCK_THREADS`（256 = 16×16 スレッド）で分担し、各スレッドが C の
-//! `TP_THREAD_M x TP_THREAD_N`（4×4 = 16 要素）を担当する（外積型
-//! レジスタブロッキング。CUTLASS の基本パターンと同型）。共有メモリは
-//! A・B とも「元の行主導レイアウトのまま」保持する（`TILED_F32` と同じ
-//! 転置なし方針）: `as_tile[STAGES][BM][A_PAD]`（各行が K 方向に連続）・
-//! `bs_tile[STAGES][BK][B_PAD]`（各行が N 方向に連続）。A を転置格納
-//! しないのは、`cp.async.cg.shared.global` の 1 回のコピー粒度（16 バイト
-//! = f32 4 要素）が共有メモリ側でも連続であることを要求するため
-//! （転置格納には A の 16 バイトチャンクを 4 つの異なる K 添字へ分散
-//! 書き込みする必要があり cp.async の 1 命令では表現できない）。
-//!
-//! # 整列制約（cp.async 16 バイト境界）
-//!
-//! `gemm.rs` の起動前検証（`validate_tiled_pipeline_alignment` 相当。
-//! `wmma_tf32_staged_alignment_ok` と同じ理由）が `n % 4 == 0 && k % 4 ==
-//! 0` を要求する。A の行ストライドは `k`、B の行ストライドは `n` であり、
-//! いずれも 4 の倍数でなければ 16 バイト境界をまたぐチャンクが生じうる
-//! （`kernels_mma_tf32.rs` 冒頭コメント「整列制約」節と同じ論拠）。
-//!
-//! # REQ-8（カーネル境界検査規約。省略しない）
-//!
-//! 1. A/B タイルの `cp.async` ロードは範囲外チャンクで `src_size = 0` を
-//!    渡しゼロ充填する（`LOAD_A_STAGE`/`LOAD_B_STAGE` マクロ）。列方向は
-//!    f32 4 要素（16 バイト）境界へ切り下げてクランプする
-//!    （`kernels_mma_tf32.rs::LOAD_A_STAGE_GROUP` と同一方式）。
-//! 2. エピローグ store は要素ごとに `if (r < m && c < n)` の手動ガードを
-//!    維持する（`#pragma unroll` によるレジスタブロッキング展開は演算・
-//!    分岐命令数を削減する最適化であり、境界チェックそのものは無効化
-//!    しないため REQ-8 の許容範囲内。`kernels.rs` 冒頭コメントの実例と
-//!    同じ判断）。
-//!
-//! # Stream-K（最終 wave 限定・固定順序 fixup。イシュー #1358）
-//!
-//! 親イシュー #1347 が persistent タイルキュー版（K 分割なし）を REJECT
-//! と確定したのを受け、末尾（最終 wave）の残タイルだけ K 反復を全 CTA へ
-//! 平坦配布する Stream-K 版（`TP_SK_KERNEL_PREFIX`／`TP_SK_TILE_CORE`／
-//! `TP_SK_FIXUP_KERNEL`）を opt-in で追加する。#812
-//! （`docs/cuda-streamk-decision.md`）が保留した fixup 加算順序の非決定性
-//! 懸念を「部分和は一意なスロットへ書く・fixup は寄与者昇順の固定順序で
-//! 直列加算する」設計で解消する。本番既定経路（`CudaGemm::new`）は本
-//! カーネル群を一切生成しない（`internal-diagnostics` feature 限定の
-//! opt-in API。詳細は `TP_SK_FIXUP_KERNEL` ドキュメンテーションコメント
-//! および `crate::gemm::streamk_plan`／`crate::gemm::
-//! compile_tiled_pipeline_streamk_variant` を参照）。
+//! `cp.async` ロードは範囲外チャンクで `src_size = 0` のゼロ充填（列は 4 要素境界へ切り下げ）。
+//! エピローグ store は要素ごとに `if (r < m && c < n)` を維持する。Stream-K 版（`TP_SK_*`。
+//! 最終 wave の残タイルだけ K を全 CTA へ配布する opt-in）は `TP_SK_FIXUP_KERNEL` の doc 参照。
 
 use std::sync::LazyLock;
 
@@ -553,61 +483,26 @@ const TP_TILE_CORE: &str = r#"    int tid = threadIdx.x;
 /// 非 persistent 版カーネル関数の閉じ括弧（`}}`）。
 const TP_KERNEL_SUFFIX: &str = "}\n";
 
-/// persistent 版（イシュー #1346）カーネルの関数シグネチャ・共有
-/// メモリ宣言・グローバル atomic タイルキューからの `block_row0`/
-/// `block_col0` 取得ループ。
+/// persistent 版カーネルの関数シグネチャ・共有メモリ宣言・グローバル atomic タイルキューからの
+/// `block_row0`/`block_col0` 取得ループ。
 ///
-/// # 位置づけ・非結線
+/// grid を [`crate::device::CudaDevice::multiprocessor_count`] 実測 SM 数 × 占有可能 block 数
+/// （またはホスト指定値）で固定起動し、各 CTA が完了するたびに `tile_counter` へ `atomicAdd` して次の
+/// 未処理出力タイルを取得する（K 分割なし。1 タイル = 1 CTA）。タイル数が SM 数の倍数から外れる形状
+/// （wave quantization。`docs/cuda-streamk-decision.md` §2）の末尾 wave の遊休を緩和する候補で、
+/// **本番既定経路（[`crate::gemm::CudaGemm::new`]）は不変**。`internal-diagnostics` feature 限定の
+/// opt-in API（[`crate::gemm::CudaGemm::compile_tiled_pipeline_persistent_variant`]）からだけ
+/// コンパイルされる。
 ///
-/// 本カーネルは grid を [`crate::device::CudaDevice::multiprocessor_count`]
-/// 実測 SM 数 × 占有可能 block 数（またはホスト指定値）で固定起動し、
-/// 各 CTA が完了するたびにグローバル `unsigned int` カウンタ
-/// （`tile_counter`）へ `atomicAdd` して次の未処理出力タイルを取得する
-/// （K 分割なし・1 タイル = 1 CTA が K 全体を担当）。GB10（sm_121・
-/// SM 48 基）でタイル数が SM 数の倍数から外れる形状（wave
-/// quantization。`docs/cuda-streamk-decision.md` §2）において、末尾
-/// wave の CTA 数不足による GPU 遊休時間を緩和しうる候補として追加
-/// する（親イシュー #1345・本イシュー #1346）。**本番既定経路
-/// （[`crate::gemm::CudaGemm::new`]）は不変**であり、本カーネルは
-/// `internal-diagnostics` feature 限定の opt-in API
-/// （[`crate::gemm::CudaGemm::compile_tiled_pipeline_persistent_variant`]）
-/// からのみコンパイルされる。実機性能比較・本番結線可否判断は兄弟
-/// イシュー #1347 が担う。
+/// bit 同一: タイル内の計算（[`TP_TILE_CORE`]）は非 persistent 版（[`TP_NON_PERSISTENT_PREFIX`]）と
+/// 同じ文字列で、異なるのは出力タイル→CTA の割り当てだけ。`atomicAdd` は `unsigned int` の
+/// スケジューリング専用カウンタにだけ作用し `float` の蓄積に触れない（決定性契約。
+/// `.claude/rules/coding-rust.md`）。実機検証は `tests/cpu_cuda_tiled_pipeline_persistent_parity.rs`。
 ///
-/// # bit 同一の根拠
-///
-/// タイル内の計算（[`TP_TILE_CORE`]）は非 persistent 版
-/// （[`TP_NON_PERSISTENT_PREFIX`]）と完全に共有する文字列であり、
-/// smem レイアウト・cp.async ロード順・K ループの `fmaf` 蓄積順序・
-/// エピローグの guarded store はいずれも同一の命令列になる。
-/// 「出力タイル→CTA」の割り当て方法（`blockIdx` 直接 対 atomic タイル
-/// キュー）のみが異なり、これは各出力タイルの**どの CTA が計算するか**
-/// を変えるだけで**各要素がどう計算されるか**は変えない。タイルキュー
-/// 用の `atomicAdd` は `unsigned int` カウンタ（スケジューリング専用）
-/// にのみ作用し、GEMM の数値蓄積（`float` の `acc[][]`）には一切
-/// 触れない（`.claude/rules/coding-rust.md` の FMA 契約・
-/// `kernels_mse.rs`/`kernels_rmsnorm.rs` が禁止する「float `atomicAdd`
-/// による非決定的な結合順序」とは別種の atomic であり、決定性契約を
-/// 破らない）。よって同一入力に対し persistent 版と非 persistent 版は
-/// 出力 bit 同一になる（`tests/cpu_cuda_tiled_pipeline_persistent_
-/// parity.rs` が実機でこれを検証する）。
-///
-/// # 不変条件
-///
-/// - `break` はブロック一様: 全スレッドが `__syncthreads()` の後に同じ
-///   `s_tile` を読んでから判定する（一部スレッドだけが抜けるダイバー
-///   ジェンスは起きない）。
-/// - `s_tile` への WAR（次イテレーションの thread-0 書き込みと前イテ
-///   レーションの全スレッド読み出し）は [`TP_TILE_CORE`] 末尾の drain
-///   `__syncthreads()`（cp.async 完了待ちと共用）が前イテレーション
-///   の読み出しを完了させてから thread 0 が次の `atomicAdd` を発行
-///   する順序で安全になる。
-/// - `acc[][]` は [`TP_TILE_CORE`] 内で毎回宣言される自動変数のため
-///   タイルごとに再初期化される。
-/// - cp.async の `wait_group`/`commit_group` 会計は各タイルの
-///   [`TP_TILE_CORE`] 内で完結する（drain `wait_group 0` により次
-///   タイル開始時点で未完了の cp.async グループが残らない）ため、
-///   タイル境界をまたいでも会計が破綻しない。
+/// 不変条件: `break` はブロック一様（全スレッドが `__syncthreads()` の後に同じ `s_tile` を読んで判定）。
+/// `s_tile` の WAR は [`TP_TILE_CORE`] 末尾の drain `__syncthreads()` が前イテレーションの読み出しを
+/// 完了させてから thread 0 が次の `atomicAdd` を発行する順序で安全。`acc[][]` はタイルごとに再初期化され、
+/// cp.async の `wait_group`/`commit_group` 会計も各タイル内で完結する（drain `wait_group 0`）。
 #[cfg(any(test, feature = "internal-diagnostics"))]
 const TP_KERNEL_PERSISTENT_PREFIX: &str = r#"extern "C" __global__ void gemm_tiled_pipeline_persistent_f32(
     const float* __restrict__ a,
@@ -678,53 +573,33 @@ const TP_KERNEL_PERSISTENT_PREFIX: &str = r#"extern "C" __global__ void gemm_til
 const TP_KERNEL_PERSISTENT_SUFFIX: &str = "    }\n}\n";
 
 // =====================================================================
-// Stream-K（最終 wave 限定・固定順序 fixup。イシュー #1358）
+// Stream-K（最終 wave 限定・固定順序 fixup）
 // =====================================================================
 //
-// 親イシュー #1357 の実測（K 分割なし persistent 化のみでは末尾 wave の
-// 遊休を縮められない。#1347 REJECT）を受け、末尾（最終 wave）の残タイル
-// （[`persistent_grid_blocks`] の容量 `G` に満たない端数タイル `R`）だけ
-// K 反復を全 CTA へ平坦配布する opt-in 版。#812
-// （`docs/cuda-streamk-decision.md`）が保留した「fixup の加算順序が
-// 非決定的になりうる」懸念を、(1) 部分和は `(タイル, 寄与者)` ごとに
-// 一意なスロットへ書く、(2) fixup は寄与者昇順の固定順序で直列加算する、
-// という設計で解消する（詳細な決定性論証は下記 [`TP_SK_FIXUP_KERNEL`]
-// ドキュメンテーションコメント末尾を参照）。
+// 末尾（最終 wave）の残タイル（[`persistent_grid_blocks`] の容量 `G` に満たない端数タイル `R`）
+// だけ K 反復を全 CTA へ平坦配布する opt-in 版。fixup の加算順序が非決定的になりうる懸念
+// （`docs/cuda-streamk-decision.md`）は、(1) 部分和は `(タイル, 寄与者)` ごとに一意なスロットへ書く、
+// (2) fixup は寄与者昇順の固定順序で直列加算する、で解消する（論証は [`TP_SK_FIXUP_KERNEL`] doc）。
 //
-// 配布計画（GPU 不要のホスト側純関数 [`crate::gemm::streamk_plan`]）が
-// 出力タイル総数 `T`・grid 容量 `G`・K タイル数 `nk` から
-// `full_tiles`（先頭 `F` 個。1 CTA が K 全体を担当する従来どおりの
-// タイル）・`remainder_tiles`（末尾 `R` 個。K 反復を `q` 幅ずつ `U` 個の
-// 「SK 単位」へ平坦配布するタイル）・`q`・`max_contributors` を導出する。
-// 本モジュールのカーネルはこの計画をホストから受け取って実行するのみで、
-// 計画そのものの正しさ・網羅性は `gemm.rs` 側のホストシミュレータ
-// テストが担保する（GPU 不要のため通常 CI で検証可能）。
+// 配布計画（ホスト側純関数 [`crate::gemm::streamk_plan`]）が `full_tiles`（先頭 `F` 個。1 CTA が
+// K 全体を担当）・`remainder_tiles`（末尾 `R` 個。K 反復を `q` 幅ずつ `U` 個の「SK 単位」へ平坦
+// 配布）・`q`・`max_contributors` を導出する。カーネルは計画を受け取って実行するだけで、計画の
+// 正しさ・網羅性は `gemm.rs` のホストシミュレータテストが担保する。
 
-/// `crate::gemm::CudaGemm::compile_tiled_pipeline_streamk_variant`
-/// （`internal-diagnostics` feature 限定）からコンパイルされる Stream-K
-/// 版 GEMM カーネルの関数シグネチャ・共有メモリ宣言・タイル取得ループ・
-/// 単位復号（最大 2 個のサブレンジへの分解。本ファイル冒頭コメント
-/// 参照）を生成する。
+/// `crate::gemm::CudaGemm::compile_tiled_pipeline_streamk_variant`（`internal-diagnostics`
+/// feature 限定）からコンパイルされる Stream-K 版 GEMM カーネルの関数シグネチャ・共有メモリ宣言・
+/// タイル取得ループ・単位復号（最大 2 個のサブレンジへの分解。本ファイル冒頭参照）を生成する。
 ///
-/// # 引数の位置づけ
-///
-/// - `unit_counter`: persistent 版の `tile_counter` と同じ役割（起動
-///   ごとにホスト側でゼロ化する `unsigned int` カウンタ 1 個。
-///   スケジューリング専用で GEMM の数値蓄積には触れない）。
-/// - `partials`: 部分和バッファ（`[slot][TP_BM*TP_BN]` 形状。ホスト側
-///   確保サイズは `3 * grid_capacity * TP_BM * TP_BN` floats固定。
-///   `crate::gemm::StreamKPlan` ドキュメンテーションコメント参照）。
-/// - `full_tiles`／`total_units`／`q`／`max_contributors`／
-///   `remainder_tiles`: いずれも [`crate::gemm::streamk_plan`] が算出する
-///   計画値をそのままホストから渡す（本カーネル自身は計画のロジックを
-///   持たず、計画に従って復号するのみ）。
-/// - `partials_capacity`: `partials` バッファの要素数（呼び出し元が
-///   確保したハンドルの `CudaSlice::len()`。REQ-8・fail-closed）。ホスト側
-///   （`streamk_plan`・起動前検査）がスロット添字は容量内であることを
-///   証明済みだが、性能下限・最適化を理由に手動境界チェックを省略しない
-///   （`.claude/rules/coding-rust.md`）ためカーネル側でも `partials` への
-///   書き込み直前に `slot * (TP_BM*TP_BN) + local` を本値と突き合わせる
-///   （[`TP_SK_TILE_CORE`] 参照）。
+/// 引数:
+/// - `unit_counter`: persistent 版の `tile_counter` と同じ役割（起動ごとにホスト側でゼロ化する
+///   `unsigned int` カウンタ。スケジューリング専用）。
+/// - `partials`: 部分和バッファ（`[slot][TP_BM*TP_BN]`。ホスト側確保は
+///   `3 * grid_capacity * TP_BM * TP_BN` floats 固定。`crate::gemm::StreamKPlan` 参照）。
+/// - `full_tiles`／`total_units`／`q`／`max_contributors`／`remainder_tiles`:
+///   [`crate::gemm::streamk_plan`] の計画値をそのまま渡す（カーネルは計画に従って復号するだけ）。
+/// - `partials_capacity`: `partials` の要素数（`CudaSlice::len()`。REQ-8・fail-closed）。ホスト側が
+///   スロット添字の容量内を証明済みでも手動境界チェックは省略せず、`partials` への書き込み直前に
+///   `slot * (TP_BM*TP_BN) + local` を本値と突き合わせる（[`TP_SK_TILE_CORE`] 参照）。
 #[cfg(any(test, feature = "internal-diagnostics"))]
 const TP_SK_KERNEL_PREFIX: &str = r#"extern "C" __global__ void gemm_tiled_pipeline_streamk_f32(
     const float* __restrict__ a,
@@ -817,31 +692,23 @@ const TP_SK_KERNEL_PREFIX: &str = r#"extern "C" __global__ void gemm_tiled_pipel
             int block_col0 = (tile % tiles_x) * TP_BN;
 "#;
 
-/// [`TP_SK_KERNEL_PREFIX`] の `for (int sub ...)` ループ本体（1 サブ
-/// レンジ分の K 範囲 `[kt_begin, kt_end)` に対するタイル内計算）。
+/// [`TP_SK_KERNEL_PREFIX`] の `for (int sub ...)` ループ本体（1 サブレンジ分の K 範囲
+/// `[kt_begin, kt_end)` に対するタイル内計算）。
 ///
-/// [`crate::kernels_tiled_pipeline::TP_TILE_CORE`]
-/// （非 persistent・persistent 版共有のタイル内計算）から派生した K
-/// 範囲付き版。プロローグ・本体ループの段数会計（`commit_group`／
-/// `wait_group` の配置・`__syncthreads()` の位置）は `TP_TILE_CORE` と
-/// 同一の正しさ論証をそのまま踏襲するが、インデックスを絶対タイル番号
-/// `t` ではなく `kt_begin` からのローカルオフセット `tl` で管理する
-/// （K 全体を担当する full タイル単位では `kt_begin == 0` のため
-/// `tl == t` と一致し、`TP_TILE_CORE` と完全に同一の命令列になる——これが
-/// 「full タイル領域は非 Stream-K 版と bit 同一」という受け入れ条件の
-/// 根拠。`LOAD_A_STAGE`／`LOAD_B_STAGE` マクロ・`fmaf` 内積ループは
-/// `TP_TILE_CORE` と文字列として同一——`kt_begin + s`／`kt_begin + tl`
-/// を通じて絶対 K タイル番号を渡すのみで、マクロ自体の本文は変更しない）。
+/// [`crate::kernels_tiled_pipeline::TP_TILE_CORE`] から派生した K 範囲付き版。段数会計
+/// （`commit_group`／`wait_group`・`__syncthreads()` の位置）は `TP_TILE_CORE` と同じ論証を
+/// 踏襲し、絶対タイル番号 `t` の代わりに `kt_begin` からのローカルオフセット `tl` で管理する。
+/// full タイル単位では `kt_begin == 0` で `tl == t` となり `TP_TILE_CORE` と同一の命令列になる
+/// （full タイル領域が非 Stream-K 版と bit 同一になる根拠。`LOAD_A_STAGE`／`LOAD_B_STAGE`・
+/// `fmaf` 内積ループも同一文字列）。
 ///
-/// エピローグは `store_to_c` により分岐する:
-/// - `store_to_c != 0`（full タイル単位）: `TP_TILE_CORE` と同じ guarded
-///   store（`if (r < m && cc < n)`）で `c` へ直接書く。
-/// - `store_to_c == 0`（残タイルのサブレンジ単位）: `partials[slot *
-///   (TP_BM*TP_BN) + local]` へタイル内ローカル添字で**無条件**に書く
-///   （スロットは `crate::gemm::streamk_plan` が一意に割り当てるため、
-///   同一スロットへの書き手は本サブレンジのみ。境界外要素は cp.async の
-///   ゼロ充填ロード由来の 0 が書かれるだけで、[`TP_SK_FIXUP_KERNEL`] の
-///   guarded store が読み捨てる）。
+/// エピローグは `store_to_c` で分岐する:
+/// - `store_to_c != 0`（full タイル単位）: `TP_TILE_CORE` と同じ guarded store
+///   （`if (r < m && cc < n)`）で `c` へ直接書く。
+/// - `store_to_c == 0`（残タイルのサブレンジ単位）: `partials[slot * (TP_BM*TP_BN) + local]` へ
+///   タイル内ローカル添字で**無条件**に書く（スロットは `crate::gemm::streamk_plan` が一意に
+///   割り当てるため書き手は本サブレンジだけ。境界外要素はゼロ充填ロード由来の 0 で、
+///   [`TP_SK_FIXUP_KERNEL`] の guarded store が読み捨てる）。
 #[cfg(any(test, feature = "internal-diagnostics"))]
 const TP_SK_TILE_CORE: &str = r#"            int tid = threadIdx.x;
             int num_threads = blockDim.x;
@@ -999,61 +866,25 @@ const TP_SK_KERNEL_SUFFIX: &str = "        }\n    }\n}\n";
 #[cfg(any(test, feature = "internal-diagnostics"))]
 pub const TP_SK_FIXUP_BLOCK_THREADS: u32 = 256;
 
-/// Stream-K fixup カーネル（部分和の固定順序直列還元。イシュー #1358）。
+/// Stream-K fixup カーネル（部分和の固定順序直列還元）。
 ///
-/// [`TP_SK_KERNEL_PREFIX`]／[`TP_SK_TILE_CORE`] が書いた部分和バッファ
-/// `partials` を、寄与者 `c` 昇順（`c = 0..contributors`）の**固定順序**
-/// で加算し、最終 `c`（出力）へ 1 回だけ書く。`gemm_splitk_reduce_f32`
-/// （[`crate::kernels_gemm_variants::SPLITK_REDUCE_F32`]）と同じ「atomics
-/// 不使用・順序固定により決定的」という設計を踏襲する。
+/// [`TP_SK_KERNEL_PREFIX`]／[`TP_SK_TILE_CORE`] が書いた部分和 `partials` を寄与者 `c` 昇順の
+/// **固定順序**で加算し、最終 `c`（出力）へ 1 回だけ書く（`gemm_splitk_reduce_f32`
+/// 〈[`crate::kernels_gemm_variants::SPLITK_REDUCE_F32`]〉と同じ atomics 不使用・順序固定の設計）。
 ///
-/// # 決定性の根拠（イシュー #1358 の受け入れ条件本体）
+/// 決定性: 部分和スロットは `crate::gemm::streamk_plan` が一意に割り当て、`for (int c = 0;
+/// c < contributors; ++c) acc += partials[...]` の固定昇順で 1 要素 1 スレッドが 1 回だけ書く。
+/// `unit_counter` の `atomicAdd` は `unsigned int` カウンタにだけ作用し `float` の蓄積に触れない
+/// （`.claude/rules/coding-rust.md` の FMA 契約）。同一入力・同一 `crate::gemm::StreamKPlan` なら出力は
+/// bit 同一だが、**残タイルの値は非 Stream-K 版と bit 同一ではない**（K 分割による丸め差。
+/// `splitk_reorder_error_host_model.rs` が示すとおり真値ゼロ近傍で複合判定 fail が出うる。合否判定は
+/// #1359。tolerance は変更しない）。
 ///
-/// 1. full タイルの `c` 書き込みは [`TP_SK_TILE_CORE`] の `store_to_c`
-///    分岐から 1 要素につき 1 単位（1 CTA）のみが書く。
-/// 2. 部分和スロット `(r, c)` は `crate::gemm::streamk_plan` が一意に
-///    割り当てるため、各スロットの書き手はちょうど 1 サブレンジ
-///    （[`TP_SK_TILE_CORE`] の `else` 分岐）。
-/// 3. 本カーネルは寄与者 `c` について **`for (int c = 0; c < contributors;
-///    ++c) acc += partials[...]`** の固定昇順で逐次加算し、`tile =
-///    full_tiles + r` の座標へ 1 要素 1 スレッドが 1 回だけ書く。
-/// 4. `unit_counter` への `atomicAdd`（[`TP_SK_KERNEL_PREFIX`]）は
-///    `unsigned int` カウンタ 1 箇所のみに作用し、GEMM の数値蓄積
-///    （`float` の `acc[][]`・`partials[]`）には一切触れない
-///    （`.claude/rules/coding-rust.md` の FMA 契約・`kernels_mse.rs`／
-///    `kernels_rmsnorm.rs` が禁止する float atomicAdd による非決定的な
-///    結合順序とは別種の atomic）。
-/// 5. Stream-K カーネルの `c` 書き込み領域（full タイル）と本カーネルの
-///    書き込み領域（残タイル）は互いに素であり、同一ストリーム順序
-///    （Stream-K カーネル → 本カーネル。[`crate::gemm::
-///    CudaGemm::launch_tiled_pipeline_streamk_f32`] が同一ストリームへ
-///    投入する）で実行される。
-///
-/// よって同一入力・同一 `crate::gemm::StreamKPlan` に対し出力は実行の
-/// たびに bit 同一になる。**残タイルの値は非 Stream-K 版（`TP_TILE_CORE`
-/// が K 全体を 1 パスで蓄積する版）とは bit 同一ではない**（K 連鎖の
-/// 分割による丸め差。#1100 `splitk_reorder_error_host_model.rs` が示す
-/// とおり真値ゼロ近傍で複合判定 fail が出うる。合否判定は兄弟イシュー
-/// #1359 が担う。tolerance は変更しない）。
-///
-/// # 手動境界チェック（REQ-8）
-///
-/// `r`（`blockIdx.x`）は `remainder_tiles` 未満で起動するため範囲内。
-/// `local`（`blockIdx.y*256+threadIdx.x`）が `TP_BM*TP_BN` 以上のスレッド
-/// は早期 return する（smem を使わないため `SPLITK_REDUCE_F32` と同じく
-/// ブロック同期プリミティブへの到達義務がない）。出力座標は
-/// `if (row < m && col < n)` の guarded store。`contributors`（ホスト側
-/// `streamk_plan` が `max_contributors` 以下であることを証明済み）は
-/// カーネル側でも `max_contributors` へクランプし、`partials` の読み取り
-/// 添字 `slot * (TP_BM*TP_BN) + local` は呼び出し元から渡される
-/// `partials_capacity`（`CudaSlice::len()`）と突き合わせて範囲内のときのみ
-/// 読む（[`TP_SK_KERNEL_PREFIX`] の書き込み側検査と対をなす。性能下限・
-/// 最適化を理由に手動境界チェックを省略しない。
-/// `.claude/rules/coding-rust.md`）。
-///
-/// ブロックあたりスレッド数は [`TP_SK_FIXUP_BLOCK_THREADS`] 固定
-/// （`crate::gemm::CudaGemm::launch_tiled_pipeline_streamk_f32` の
-/// `block_dim` と単一の真実源を共有する）。
+/// 手動境界チェック（REQ-8）: `r`（`blockIdx.x`）は `remainder_tiles` 未満で起動するため範囲内。
+/// `local` が `TP_BM*TP_BN` 以上のスレッドは早期 return（smem 不使用のため同期義務なし）。出力は
+/// `if (row < m && col < n)` の guarded store。`contributors` はカーネル側でも `max_contributors` へ
+/// クランプし、`partials` の添字は `partials_capacity` 内のときだけ読む（書き込み側検査と対）。
+/// ブロックあたりスレッド数は [`TP_SK_FIXUP_BLOCK_THREADS`] 固定。
 #[cfg(any(test, feature = "internal-diagnostics"))]
 const TP_SK_FIXUP_KERNEL: &str = r#"
 extern "C" __global__ void gemm_tiled_pipeline_streamk_fixup_f32(
@@ -1167,56 +998,28 @@ pub fn tiled_pipeline_streamk_f32_source_with_stages(stages: u32) -> Result<Stri
 
 // =====================================================================
 // TMA（cp.async.bulk.tensor）ロード経路 Stage 1（64×64・shared::cta。
-// イシュー #1975・設計 docs/backend-cuda-tma-gemm-load-design.md）
+// 設計 docs/backend-cuda-tma-gemm-load-design.md）
 // =====================================================================
 //
-// 本節は [`TP_TILE_CORE`]（既存 cp.async 版）のロード段
-// （`LOAD_A_STAGE`/`LOAD_B_STAGE`）だけを TMA へ置き換えた派生カーネル
-// を生成する。K 内積の `fmaf` 蓄積順序・エピローグの guarded store は
-// [`TP_TILE_CORE`] と同一の文（`TP_TMA_TILE_CORE` 内に複製）であり、
-// A の読み出しのみ `TP_TMA_A_AT` マクロ経由（`None`：恒等・`B64`：
-// 仮説段階の XOR swizzle 置換）で間接化する。**本番既定経路
-// （[`crate::gemm::CudaGemm::new`]／`select_tiled_f32_kernel`）は本節の
-// カーネルを一切生成しない**（`internal-diagnostics` feature 限定の
-// opt-in API 〈`crate::gemm::CudaGemm::compile_tiled_pipeline_tma_variant`〉
-// からのみコンパイルされる）。
+// [`TP_TILE_CORE`]（cp.async 版）のロード段（`LOAD_A_STAGE`/`LOAD_B_STAGE`）だけを TMA へ置き換えた
+// 派生カーネルを生成する。K 内積の `fmaf` 蓄積順序・エピローグの guarded store は `TP_TMA_TILE_CORE` 内に
+// 複製した同一の文で、A の読み出しだけ `TP_TMA_A_AT` マクロ経由（`None`：恒等・`B64`：仮説段階の XOR
+// swizzle 置換）で間接化する。**本番既定経路（[`crate::gemm::CudaGemm::new`]）は本節のカーネルを
+// 生成せず**、`internal-diagnostics` feature 限定の opt-in API
+// （`crate::gemm::CudaGemm::compile_tiled_pipeline_tma_variant`）からのみコンパイルされる。
 //
-// # 座標系（要素座標・内側次元先行）
-//
-// TMA の `cp.async.bulk.tensor.2d` 命令へ渡す座標はタイル添字ではなく
-// **テンソル要素座標**であり、`{coord0, coord1}` の `coord0` が
-// `globalDim`/`boxDim` の第 0 要素（内側＝メモリ連続方向）に対応する
-// （設計 doc §2「実装の前提」・`tests/tma_probe_real_device.rs` の既存
-// プローブと同じ規約）。A（`[m, k]` 行主導）は `globalDim = [k, m]`・
-// `boxDim = [TP_BK, TP_BM]` で座標 `{k 位置, m 位置} = {t*TP_BK,
-// block_row0}`。B（`[k, n]` 行主導）は `globalDim = [n, k]`・
-// `boxDim = [TP_BN, TP_BK]` で座標 `{n 位置, k 位置} = {block_col0,
-// t*TP_BK}`。ホスト側の `TmaBoxSpec` 構築（`gemm.rs`）はこの規約と
-// 1:1 対応する。
-//
-// # swizzle（R4。仮説段階・実機未検証）
-//
-// [`TmaSwizzleA`] は `None`（正しさ確認用の fail-safe ベースライン。
-// smem 密レイアウトのため A 読み出しで 2-way バンク衝突が生じうるが
-// TMA ロード機構そのものの数値検証は本腕だけで成立する）と `B64`
-// （64B swizzle アトム内の 16B チャンクを行番号で XOR 置換する仮説式
-// `swz = chunk ^ ((row >> 1) & 3)`。物理列 `= swz*4 + (kk % 4)`。
-// 設計 doc §3.1 の仮説をそのまま実装したもので、smem 物理配置が本当に
-// この式どおりかは GB10 実機観測（イシュー #1976）でのみ確定する）の
-// 2 値のみを Stage 1 の対象とする。B（`bs_tile`）は行幅 256B（=
-// `TP_BN*4`）が 64B swizzle アトムを跨ぐため swizzle 対象外（常に
-// `None` 相当の恒等アクセス）に固定する。
-//
-// # 部分和・数値契約
-//
-// TMA ロードは cp.async と異なりチャンク単位ではなくボックス単位で
-// 境界外を扱う（ディスクリプタの OOB fill=NONE。ボックスが `m`/`n`
-// 境界をまたぐ端数タイルでのゼロ充填意味論は GB10 実機で未検証のまま
-// イシュー #1976 へ申し送る。設計 doc §4.3・§8）。K 方向のタイル分割
-// （`num_k_tiles`）自体は `TP_TILE_CORE` と同一のホスト検証
-// （`n % 4 == 0 && k % 4 == 0`。`crate::gemm::tiled_pipeline_alignment_ok`
-// を流用）に従うため、K 内積の蓄積順序・`fmaf` 契約は不変（
-// `.claude/rules/coding-rust.md` の FMA 契約統一節に抵触しない）。
+// - 座標系: `cp.async.bulk.tensor.2d` へ渡す座標はタイル添字ではなく**テンソル要素座標**で、`coord0` が
+//   内側（メモリ連続）次元（設計 doc §2・`tests/tma_probe_real_device.rs`）。A（`[m, k]`）は
+//   `globalDim = [k, m]`・`boxDim = [TP_BK, TP_BM]`・座標 `{t*TP_BK, block_row0}`、B（`[k, n]`）は
+//   `globalDim = [n, k]`・`boxDim = [TP_BN, TP_BK]`・座標 `{block_col0, t*TP_BK}`（ホスト側 `TmaBoxSpec`
+//   〈`gemm.rs`〉と 1:1 対応）。
+// - swizzle（仮説段階・実機未検証）: [`TmaSwizzleA`] は `None`（正しさ確認用の fail-safe。A 読み出しに
+//   2-way バンク衝突が生じうる）と `B64`（16B チャンクを行番号で XOR 置換する仮説式
+//   `swz = chunk ^ ((row >> 1) & 3)`、物理列 `= swz*4 + (kk % 4)`）の 2 値。B は行幅 256B が 64B swizzle
+//   アトムを跨ぐため対象外。物理配置が式どおりかは GB10 実機観測（#1976）でのみ確定する。
+// - 境界・数値契約: TMA はボックス単位で境界外を扱い（OOB fill=NONE）、`m`/`n` 境界をまたぐ端数タイルの
+//   ゼロ充填意味論は GB10 実機で未検証（#1976。設計 doc §4.3・§8）。`num_k_tiles` は `TP_TILE_CORE` と
+//   同一のホスト検証（`crate::gemm::tiled_pipeline_alignment_ok`）に従うため、蓄積順序・`fmaf` 契約は不変。
 
 /// A タイル（`TP_BM x TP_BK`）1 box あたりの転送バイト数（`TP_BM*TP_BK*4`。
 /// 密レイアウト・パディングなし。既存 `TP_A_PAD` 付き cp.async 版とは
@@ -1590,40 +1393,24 @@ const TP_TMA_PREFIX: &str = r#"extern "C" __global__ void gemm_tiled_pipeline_tm
 
 "#;
 
-/// TMA 版タイル内計算本体（[`TP_TILE_CORE`] のロード段のみを TMA へ
-/// 置換したもの）。
+/// TMA 版タイル内計算本体（[`TP_TILE_CORE`] のロード段のみを TMA へ置換したもの）。
 ///
 /// # プロローグ・steady state の不変条件
 ///
-/// - `mbarrier.init` は全 `TP_STAGES` 分を thread 0 が行う（未使用の
-///   ステージが残っても mbarrier 自体の初期化は無害）。
-/// - プロローグは `s < num_k_tiles` の場合のみ `arrive.expect_tx` +
-///   TMA ロードを発行する。`compute_stage = t % TP_STAGES`（`t <
-///   num_k_tiles`）が参照するステージは必ずこの条件で発行済みの
-///   ステージのみである（`num_k_tiles < TP_STAGES - 1` のとき、未発行
-///   ステージは steady state ループでも一切参照されない — `t` の
-///   取りうる範囲が `num_k_tiles` 未満のため）。よって「発行されて
-///   いないステージを待つ」経路は構造的に発生しない。
-/// - grid は `ceil(m/TP_BM) x ceil(n/TP_BN)` で起動するため
-///   `block_row0 < m`・`block_col0 < n` は常に成立する（`m == 0 ||
-///   n == 0` はホスト側 [`crate::gemm::CudaGemm::run_tiled_pipeline_tma_f32`]
-///   が起動前に早期 return する）。`kt < k` は `s < num_k_tiles`
-///   から導かれる。これらのガードは REQ-8 の fail-closed 方針として
-///   明示的に残す（設計 doc §3.1 点 1「タイル起点ガード」）。
-/// - **timed_out のスティッキー化**: mbarrier ポーリングが
-///   [`TP_TMA_POLL_LIMIT`] 回で完了しなかった場合 `timed_out` を立て、
-///   以後の待機・発行を全てスキップする（毎イテレーション上限まで
-///   ポーリングし続ける無期限相当のハングを防ぐ。本ファイル冒頭
-///   コメント「REQ-8」節）。`timed_out` はブロック共有変数で
-///   `__syncthreads()` を挟んで全スレッドが同じ値を見るため、
-///   分岐自体はブロック一様（発散しない）。
-/// - **WAR 安全性**: 「wait → `__syncthreads()` → 計算 →
-///   `__syncthreads()` → 次段発行」の順序により、thread 0 が次段の
-///   TMA ロードで `as_tile[load_stage]`/`bs_tile[load_stage]` を
-///   上書きする前に、全スレッドが同じ物理バッファ（`compute_stage ==
-///   load_stage` となる `STAGES` 反復前の読み取り）を読み終えている
-///   ことを保証する（[`TP_TILE_CORE`] の cp.async 版と同じ論証の
-///   TMA 版）。
+/// - `mbarrier.init` は全 `TP_STAGES` 分を thread 0 が行う（未使用ステージの初期化は無害）。
+/// - プロローグは `s < num_k_tiles` の場合のみ `arrive.expect_tx` + TMA ロードを発行する。
+///   参照されるステージ `compute_stage = t % TP_STAGES`（`t < num_k_tiles`）は必ず発行済みで、
+///   「発行されていないステージを待つ」経路は構造的に発生しない。
+/// - grid は `ceil(m/TP_BM) x ceil(n/TP_BN)` のため `block_row0 < m`・`block_col0 < n` は常に
+///   成立する（`m == 0 || n == 0` はホスト側 [`crate::gemm::CudaGemm::run_tiled_pipeline_tma_f32`]
+///   が早期 return）。`kt < k` は `s < num_k_tiles` から導かれる。これらのガードは REQ-8 の
+///   fail-closed 方針として明示的に残す（設計 doc §3.1 点 1「タイル起点ガード」）。
+/// - **timed_out のスティッキー化**: mbarrier ポーリングが [`TP_TMA_POLL_LIMIT`] 回で完了しなければ
+///   `timed_out` を立て、以後の待機・発行を全てスキップして無期限ハングを防ぐ（REQ-8）。
+///   ブロック共有変数で `__syncthreads()` を挟んで全スレッドが同じ値を見るため、分岐はブロック一様。
+/// - **WAR 安全性**: 「wait → `__syncthreads()` → 計算 → `__syncthreads()` → 次段発行」の順序で、
+///   thread 0 が次段の TMA ロードで `as_tile[load_stage]`/`bs_tile[load_stage]` を上書きする前に
+///   全スレッドが同じ物理バッファの読み取りを終えている（[`TP_TILE_CORE`] の cp.async 版と同じ論証）。
 #[cfg(any(test, feature = "internal-diagnostics"))]
 const TP_TMA_TILE_CORE: &str = r#"    int tid = threadIdx.x;
     int tx = tid % TP_THREADS_X;
@@ -1977,21 +1764,13 @@ mod tests {
         hash
     }
 
-    /// [`TP_CP_ASYNC_HELPER`]・[`TP_NON_PERSISTENT_PREFIX`]・
-    /// [`TP_TILE_CORE`]・[`TP_KERNEL_SUFFIX`] の連結内容が、分割時点で
-    /// 記録した固定ハッシュ（[`EXPECTED_NON_PERSISTENT_FRAGMENTS_FNV1A64`]）
-    /// と一致することを検査する（イシュー #1346 AC-3・PR #1383
-    /// codex-review 指摘への対応）。
+    /// [`TP_CP_ASYNC_HELPER`]・[`TP_NON_PERSISTENT_PREFIX`]・[`TP_TILE_CORE`]・
+    /// [`TP_KERNEL_SUFFIX`] の連結内容が、分割時点で記録した固定ハッシュ
+    /// （[`EXPECTED_NON_PERSISTENT_FRAGMENTS_FNV1A64`]）と一致することを検査する。
     ///
-    /// 旧実装は `expected`（[`tiled_pipeline_f32_source`]。内部で
-    /// [`render_source`] が同じ 4 断片から `format!` する）と
-    /// `reconstructed`（同じ 4 断片を直接連結）を比較する自己参照的な
-    /// 構成だった。この構成では [`TP_TILE_CORE`] 等の断片自体に偶発的な
-    /// 変更が入っても `expected`／`reconstructed` の双方に同じ変更が
-    /// 伝播するため検出できない。本テストは分割時点の連結内容から一度
-    /// だけ計算し固定リテラルとして埋め込んだハッシュ
-    /// （断片の実体に依存しない独立した期待値）と比較することで、断片
-    /// への偶発的変更を検出可能にする。
+    /// [`tiled_pipeline_f32_source`] の出力と 4 断片の直接連結を比べる自己参照的な構成では、
+    /// 断片自体への偶発的な変更が双方へ同じく伝播して検出できない。固定リテラルとして
+    /// 埋め込んだ独立した期待値と比較することで、断片への変更を検出する。
     #[test]
     fn tiled_pipeline_fragments_reconstruct_non_persistent_source() {
         /// 分割時点（イシュー #1346 実装時）の
