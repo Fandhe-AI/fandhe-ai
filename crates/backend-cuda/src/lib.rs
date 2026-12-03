@@ -8,7 +8,7 @@
 //! - **数値契約**: `backend-cpu` との一致は統一複合判定（相対誤差 1e-3 未満 または
 //!   絶対誤差 1e-5 未満）で、FMA 契約は CPU 参照実装（`f32::mul_add`）と揃える
 //!   （`.claude/rules/coding-rust.md`）。f16 向け許容誤差の設計・採用はユーザー承認必須で
-//!   未着手（#36。`tests/cpu_cuda_parity.rs` 冒頭参照）。
+//!   #36 のスコープ外として未着手（`tests/cpu_cuda_parity.rs` 冒頭参照）。
 //! - **安全性**: 手動境界検査は省略しない（REQ-8）。FFI 境界の `unsafe` は必要最小限にして
 //!   理由コメントを付す（`.claude/rules/security.md`）。
 //! - **非 panic ゲート**: `libcuda`/`libnvrtc` が `dlopen` できない環境で `cudarc` を直接呼ぶと
@@ -18,20 +18,35 @@
 //!   `enumerate() == Ok(vec![])`。実機依存テストは `#[ignore]`（`make test-ignored-cuda`）。
 //! - **GEMM 経路**: naive／tiled／f16 WMMA（[`CudaWmmaGemm`]）／TF32 WMMA
 //!   （[`CudaGemm::run_wmma_tf32`]）／`mma.sync`（[`CudaMmaGemm`]。cc>=8.0 ゲート）。設計は
-//!   `docs/cuda-tensor-core-design.md`。[`CudaGemmAuto`] は `select_gemm_kernel`
-//!   （`docs/dispatch-rules-design.md`）に従い選択し、TF32 は #186 の承認まで自動経路に含めない。
-//!   swizzle（`swizzle::should_apply_swizzle`）は総タイル数・M/N ブロック数・K が実測承認点
-//!   （M=N=K=4096）以上のときだけ適用し、外れは base へ倒す（`docs/perf/cuda-gemm-swizzle-ab.md`）。
+//!   `docs/cuda-tensor-core-design.md`。WMMA の opt カーネル（`kernels_wmma_opt`）は `new` 時に
+//!   コンパイル・ロードできれば優先し、失敗なら基本 WMMA カーネルへ自動フォールバックする。
+//!   `mma.sync` の XOR swizzle（バンクコンフリクト低減）は未実装（`kernels_mma.rs` 冒頭参照）。
+//! - **自動選択**: [`CudaGemmAuto`] は `select_gemm_kernel`（`docs/dispatch-rules-design.md`）に従い
+//!   naive／tiled を呼び分け、f32 は常に Tiled。TF32 は #186 の承認まで自動経路に含めない。
+//!   f16 `KernelKind::MatrixUnit` 時の実装選択は `gemm_auto::select_f16_matrix_unit_impl`。
+//!   優先順位は `CudaMmaGemm → CudaWmmaGemm → Tiled`（`gemm_auto::MMA_PRIORITY_PRODUCTION_ENABLED
+//!   = true`）で、cc>=8.0・整列形状で `mma` が構築済みなら優先し、満たさなければ
+//!   `CudaWmmaGemm → Tiled` へ倒れる。直接指定の既存 API はテスト・証跡用途に温存する。
+//! - **swizzle**: `swizzle::should_apply_swizzle` は総タイル数 >= 2048・M/N ブロック数が
+//!   実測点（M=N=K=4096）相当以上・K >= 4096・正方形（`m == n`）のすべてを満たすときだけ適用し、
+//!   外れは base へ倒す（`docs/perf/cuda-gemm-swizzle-ab.md`）。`CudaMmaGemm::new` へ結線済みで、
+//!   明示幅指定・強制適用の `new_with_swizzle`／`new_without_swizzle` と
+//!   `mma_f16_source_with_swizzle` は opt-in・`internal-diagnostics` feature 限定。
+//! - **`memory`**: [`memory::CudaMemory`] は `MemoryOps` の CUDA 実装で、`CudaDevice` 経由でのみ
+//!   構築できるため上記の非 panic ゲートを共有する。
 
 //! - **`ops`**: [`ops::CudaBackendOps`] の `gemm` は tiled f32 固定。elementwise 5 演算・
 //!   `gemm_bias_act`（epilogue 融合）・RMSNorm／softmax 融合を実装済みで、`run_fused` は canonical
-//!   プランだけをルーティングする。reduction（`sum`／`max`）は GPU カーネル未実装で
+//!   プランだけをルーティングし、一致しないプランは既定の `Unsupported` のまま。`bias` の
+//!   ブロードキャスト形状が非厳密一致なら `gemm_bias_act` は非融合合成へ倒す
+//!   （`ops::gemm_bias_act_route`）。reduction（`sum`／`max`）は GPU カーネル未実装で
 //!   `BackendError::Unsupported`（out-of-scope-tracking.md 対象）。
 //! - **コンパイルキャッシュ**: [`CudaKernelDescriptor`]・[`CudaKernelCacheKey`] が shape 特化の鍵。
 //!   `module_cache`（プロセス内 LRU → ディスク → NVRTC。容量は
 //!   `RUST_AI_CUDA_MODULE_CACHE_CAPACITY`、既定 32・上限 1024）を `RenderedMmaKernel::compile`・
 //!   `CudaGemm::new` が使い、ディスク失敗は縮退運転する。ビルド時 PTX 埋め込みは REQ-2 と衝突する
-//!   ため不採用（`docs/backend-cuda-ptx-embedding-decision.md`）。
+//!   ため不採用（`docs/backend-cuda-ptx-embedding-decision.md`）。`CudaWmmaGemm::new`・
+//!   elementwise／transpose 群は未結線（将来の横展開は別イシューで判断する）。
 //! - **TF32 `mma.sync`**: [`CudaMmaTf32Gemm`]（`kernels_mma_tf32.rs`／`gemm_mma_tf32.rs`）は
 //!   `mma.sync`(m16n8k8)/`ldmatrix`/`cp.async` の独立経路で、既存の TF32 本番経路
 //!   （`CudaGemm::run_wmma_tf32`）と並存し、本番ディスパッチへは結線しない。数値一致回帰・
@@ -385,8 +400,9 @@ pub use reduce::CudaReduce;
 // （`CudaGemm::new`）は `run_tiled_f32` 系 3 入口へ形状条件付きに結線済みで、整列形状
 // （`n % 4 == 0 && k % 4 == 0`）かつ `new` 時のコンパイル成功時だけ pipeline へ分岐し、
 // それ以外は classic へ fail-closed にフォールバックする
-// （`gemm.rs::CudaGemm::select_tiled_f32_kernel`）。feature ゲートするのは常駐ハンドルを
-// 外部から扱う診断・ベンチ専用 API 側で、本番結線はこれらに依存しない。
+// （`gemm.rs::CudaGemm::select_tiled_f32_kernel`）。feature ゲートするのは
+// `TiledPipelineFunction` 型・`compile_tiled_pipeline_variant`・`launch_tiled_pipeline_f32`
+// （常駐ハンドルを外部から扱う診断・ベンチ専用 API）で、本番結線はこれらに依存しない。
 // 通常ビルドの公開 API 面へ漏出させないよう `SpecializedMmaKernelHandle` と同じ
 // `internal-diagnostics` feature（既定 off）でゲートし、
 // `examples/gemm_tiled_pipeline_bench.rs`・`tests/cpu_cuda_tiled_pipeline_parity.rs` は

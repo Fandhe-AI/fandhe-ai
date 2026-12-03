@@ -6,7 +6,8 @@
 //! 本番既定経路（`ops.rs::CudaBackendOps::gemm` → `CudaGemm::run_tiled_f32`）へ形状条件付きで
 //! 結線済み（`gemm.rs::CudaGemm::select_tiled_f32_kernel`）。cp.async 16 バイト整列
 //! （`n % 4 == 0 && k % 4 == 0`）を満たし `CudaGemm::new` 時のコンパイルに成功した場合だけ分岐し、
-//! それ以外は `kernels.rs::TILED_F32` へ fail-closed にフォールバックする（根拠は
+//! それ以外（非整列形状・sm_80 未満・NVRTC コンパイル失敗環境）は `kernels.rs::TILED_F32`
+//! へ fail-closed にフォールバックする（根拠は
 //! `docs/perf/cuda-gemm-tiled-pipeline.md`。[`CudaGemm::run_tiled_f32_classic`]／
 //! [`CudaGemm::run_tiled_pipeline_f32`] は診断・A/B 用の強制入口）。
 //!
@@ -21,8 +22,11 @@
 //! # REQ-8（境界検査は省略しない）
 //!
 //! `cp.async` ロードは範囲外チャンクで `src_size = 0` のゼロ充填（列は 4 要素境界へ切り下げ）。
-//! エピローグ store は要素ごとに `if (r < m && c < n)` を維持する。Stream-K 版（`TP_SK_*`。
-//! 最終 wave の残タイルだけ K を全 CTA へ配布する opt-in）は `TP_SK_FIXUP_KERNEL` の doc 参照。
+//! エピローグ store は要素ごとに `if (r < m && c < n)` を維持する（`#pragma unroll` による
+//! レジスタブロッキング展開は境界チェックを無効化しないため REQ-8 の許容範囲内）。
+//! Stream-K 版（`TP_SK_*`。最終 wave の残タイルだけ K を全 CTA へ配布する opt-in）は本番既定経路
+//! （`CudaGemm::new`）では一切生成せず、`internal-diagnostics` feature 限定の opt-in API からだけ
+//! 使う（`TP_SK_FIXUP_KERNEL` の doc・`crate::gemm::streamk_plan` 参照）。
 
 use std::sync::LazyLock;
 
@@ -875,7 +879,10 @@ pub const TP_SK_FIXUP_BLOCK_THREADS: u32 = 256;
 /// 決定性: 部分和スロットは `crate::gemm::streamk_plan` が一意に割り当て、`for (int c = 0;
 /// c < contributors; ++c) acc += partials[...]` の固定昇順で 1 要素 1 スレッドが 1 回だけ書く。
 /// `unit_counter` の `atomicAdd` は `unsigned int` カウンタにだけ作用し `float` の蓄積に触れない
-/// （`.claude/rules/coding-rust.md` の FMA 契約）。同一入力・同一 `crate::gemm::StreamKPlan` なら出力は
+/// （`.claude/rules/coding-rust.md` の FMA 契約。`kernels_mse.rs`／`kernels_rmsnorm.rs` が禁じる
+/// float atomicAdd とは別種）。Stream-K カーネルが書く full タイル（1 要素 1 単位）と本カーネルが
+/// 書く残タイルは互いに素で、同一ストリーム順（Stream-K → 本カーネル。
+/// [`crate::gemm::CudaGemm::launch_tiled_pipeline_streamk_f32`]）で実行される。同一入力・同一 `crate::gemm::StreamKPlan` なら出力は
 /// bit 同一だが、**残タイルの値は非 Stream-K 版と bit 同一ではない**（K 分割による丸め差。
 /// `splitk_reorder_error_host_model.rs` が示すとおり真値ゼロ近傍で複合判定 fail が出うる。合否判定は
 /// #1359。tolerance は変更しない）。

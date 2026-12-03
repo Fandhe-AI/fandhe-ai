@@ -527,14 +527,17 @@ pub const RMSNORM_DW_REDUCE_BATCH: u32 = 4;
 /// （`rows_per_block = ceil(rows / num_blocks)`）をレジスタ `acc` に蓄積し、最後に
 /// 1 回だけ `dw_partial[b*hidden + i] = acc` を書く（atomics 不使用。書き手が
 /// 一意で決定的）。`acc` と `dw_partial` は `double`（個々の積和の `fma` 契約は
-/// [`RMSNORM_BWD_DW_F32`] と同じ）。`float` への downcast は縮約カーネルの
-/// epilogue の 1 回だけ（中間で downcast すると精度が落ちる。実測は
-/// `docs/perf/cuda-parity-baseline.md` §9.8）。
+/// [`RMSNORM_BWD_DW_F32`] と同じ）。`rows=8192` 等に渡る `float` 逐次和は、GPU の
+/// `fmaf` 蓄積と CPU 参照の `mul_add` 蓄積で縮約順序が違い、相殺を含む要素で
+/// 誤差が支配的になるため、本カーネル（ブロック内部分和）と
+/// [`RMSNORM_BWD_DW_REDUCE_F32`]（ブロック間縮約）の両方を `double` にした。
+/// `float` への downcast は縮約カーネルの epilogue の 1 回だけ（中間で downcast
+/// すると精度が落ちる。実測は `docs/perf/cuda-parity-baseline.md` §9.8）。
 ///
 /// - 連鎖則: `rstd[row]` は行ごとのスカラーで列方向の後置演算にできないため、
 ///   行方向蓄積へ直接融合する（`acc = fmaf(dy·rstd, x, acc)`）。正規化済み
 ///   テンソルは HBM へ書かない（recompute-in-backward）。
-/// - 末尾 block: `b*rows_per_block >= rows` で行範囲が空でも `acc = 0.0f` を
+/// - 末尾要素ブロックの扱い: `b*rows_per_block >= rows` で行範囲が空でも `acc = 0.0f` を
 ///   無条件に `dw_partial` へ書く（`alloc_zeros` に依存せず、未初期化読み出しを
 ///   防ぐ fail-closed）。
 /// - 添字: `row_start`／`row_end`／`idx` は `long long`（本ファイル冒頭と同じ
