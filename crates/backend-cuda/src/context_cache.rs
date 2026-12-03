@@ -1,126 +1,27 @@
-//! CUDA コンテキスト／カーネルスイートのプロセス内キャッシュ
-//! （イシュー #929。親: フレームワーク横並びベンチ `docs/perf/
-//! oss-gemm-comparison-baseline.md` 等が指摘する「2 回目以降の
-//! `tape_for(Device::Cuda(_))` も初期化コストを毎回支払う」固定
-//! オーバーヘッドの解消）。
+//! CUDA コンテキスト／カーネルスイートのプロセス内キャッシュ。
 //!
-//! # 何をキャッシュするか
+//! `cached_device` が `ordinal` をキーに `CudaDevice` を、`cached_gemm`／`cached_elementwise`／`cached_rmsnorm`／
+//! `cached_softmax`／`cached_sgd`／`cached_adam`／`cached_allocator` が各カーネルスイート（`new` 内で NVRTC
+//! コンパイル + `load_module`）を [`ContextKey`]（ordinal + `CudaContext` の同一性）で共有する。
+//! `ops::CudaBackendOps` はこれを経由し、2 回目以降の呼び出しはコンテキスト生成・NVRTC コンパイルを再度支払わない。
 //!
-//! デバイス層は [`cached_device`] が `ordinal` をキーに
-//! [`crate::device::CudaDevice`]（`CudaContext::new`・`default_stream`・
-//! name/CC 取得を内包する。`device.rs` 参照）をプロセスワイドに共有する。
-//!
-//! カーネルスイート層は [`cached_gemm`]／[`cached_elementwise`]／
-//! [`cached_rmsnorm`]／[`cached_softmax`] が、それぞれ
-//! [`crate::gemm::CudaGemm`]／[`crate::elementwise::CudaElementwise`]／
-//! [`crate::rmsnorm::CudaRmsNorm`]／[`crate::softmax::CudaSoftmax`]
-//! （いずれも `new` 内で NVRTC コンパイル + `load_module` を複数
-//! カーネル分行う。`ops.rs` 冒頭コメント参照）を [`ContextKey`]
-//! （ordinal + `CudaContext` の同一性）キーで共有する（`cached_allocator`
-//! も同様。単純な `ordinal` キーでは異なる `CudaContext` 間で allocator／
-//! スイートを誤って共有しうる欠陥があった。理由は [`ContextKey`] の
-//! ドキュメントコメント参照。codex-review 指摘。イシュー #1020 PR
-//! #1061）。
-//!
-//! `ops::CudaBackendOps` は演算メソッド呼び出しごとにこれらを都度構築
-//! していた（イシュー #929 実装計画 §2「現状分析」）。本モジュールを
-//! 経由させることで、同一プロセス内の 2 回目以降の呼び出しは
-//! コンテキスト生成・NVRTC コンパイルを再度支払わない。
-//!
-//! # fail-fast 契約（エラーはキャッシュしない）
-//!
-//! ミス時の構築が失敗した場合（driver 不在・範囲外 ordinal・NVRTC
-//! コンパイル失敗等）、その `Err` はキャッシュへ格納しない。次回呼び出しは
-//! 再度構築を試みる。これにより「driver が後から利用可能になった環境」
-//! でも `tape_for(Device::Cuda(_))` は正しく回復する（`device.rs` の
-//! panic 回避ゲート方針・REQ-1 の fail-fast 契約と整合）。`CudaDevice::new`
-//! 冒頭の `is_culib_present()` プローブは軽量であり、失敗経路の再試行
-//! コストは許容範囲（実装計画 §3.1）。
-//!
-//! # 所有モデル・生存期間
-//!
-//! `cached_device` は `ordinal`（`usize`）を、それ以外の `cached_gemm`／
-//! `cached_elementwise`／`cached_rmsnorm`／`cached_softmax`／`cached_sgd`／
-//! `cached_adam`／`cached_allocator` は [`ContextKey`]（ordinal +
-//! `CudaContext` の同一性。
-//! 理由は [`ContextKey`] のドキュメントコメント参照）をキーとする。
-//! `ops::CudaBackendOps` は演算メソッドごとに `Self::device_handle()`
-//! （`cached_device` 経由）を毎回取得し直し、呼び出し終了時にローカル
-//! 変数を drop する（`ops.rs` 参照）。つまり `cached_device`／
-//! `cached_gemm` 等の値を呼び出しをまたいで生かし続けているのは
-//! **このキャッシュ自身の `Arc` 保持だけ**であり、これは #929 受け入れ
-//! 条件 1（2 回目以降の呼び出しが `CudaContext::new`／NVRTC 初期化を
-//! 再度支払わない）を成立させるための意図した設計である。
-//!
-//! ## eternal 組（`cached_device`／`cached_gemm`／`cached_elementwise`／
-//! `cached_rmsnorm`／`cached_softmax`／`cached_sgd`／`cached_adam`）
-//!
-//! `HashMap<K, Arc<Mutex<Option<Arc<T>>>>>`（外側はエントリ登録専用の
-//! 短命ロック、内側はキー単位の single-flight ロック。[`get_or_build`]
-//! 参照）を `OnceLock<Mutex<_>>` で保持するプロセスワイド static。エントリは
-//! プロセスの生存期間中 evict されない（キーは物理デバイス ordinal
-//! （＋実務上ほぼ 1 個に収まる `CudaContext` インスタンス数）で
-//! 有界であり、`module_cache.rs::KernelModuleCache`〈shape 特化コンパイル
-//! キャッシュ。無限に増えうる key 空間のため LRU 容量上限を持つ〉とは
-//! 前提が異なる。本モジュールは常駐させてよい「デバイス数 ×
-//! スイート数」個程度の有界エントリのみを扱うため、容量制御・LRU は
-//! 不要）。`CudaGemm`／`CudaElementwise`／`CudaRmsNorm`／`CudaSoftmax`／
-//! `CudaSgd` の `Arc` はいずれも内部で `Arc<CudaStream>`（延いては
-//! `Arc<CudaContext>`）を強参照するため、スイートキャッシュのエントリが
-//! 1 つでも生存する限り対応する `CudaContext` は解放されない
-//! （`module_cache.rs` の ABA 考察と同型の所有モデル）。この eternal な
-//! 保持は「`cached_device` を経由する正準な呼び出し（`ops.rs` が
-//! 唯一の呼び出し元）」を前提にしており、その前提の下では有界である。
-//!
-//! ## `cached_allocator` のみ Weak 参照＋刈り取り
-//!
-//! [`CudaAllocator`] は上記 eternal 組と異なり、`pub(crate)` な
-//! `CudaGemm::new`／`CudaElementwise::new` 等（`gemm.rs`・`elementwise.rs`
-//! 参照）の**内部**から `device` を受け取って構築される。これらのコンス
-//! トラクタ自体は `context_cache` を経由しない直接呼び出しにも開かれて
-//! いるため（`ContextKey` ドキュメントコメントが指す「公開関数の誤用
-//! パターン」）、`cached_device` に anchor されない `CudaContext`（＝
-//! `CudaDevice::new` を直接呼んで得た使い捨ての context）に対しても
-//! `cached_allocator` は呼ばれうる。旧実装は他の eternal 組と同じく
-//! `Arc<CudaAllocator>` を永久保持していたため、利用者が
-//! `CudaDevice::new`／`CudaGemm::new` を直接繰り返し呼ぶたびに
-//! `ContextKey`（ordinal + context ポインタ）が毎回変わり、
-//! エントリが際限なく積み上がって当該 `CudaContext`・stream・プール内
-//! GPU メモリ（既定最大 128 MiB。`fandhe_ai_tensor_core::pool_core::SizeClassPoolConfig::default()`）が
-//! 全ハンドル drop 後も解放されない欠陥があった（codex-review 指摘。
-//! イシュー #1020 PR #1061）。
-//!
-//! このため `cached_allocator` のみ [`get_or_build_weak`] を使い、
-//! `HashMap<ContextKey, Arc<Mutex<Option<Weak<CudaAllocator>>>>>` として
-//! **`Weak` を保持する**（[`get_or_build`] の `Arc` 保持版とはキャッシュ
-//! 本体の型が異なる。[`WeakSingleFlightCache`] 参照）。呼び出し元
-//! （`CudaGemm`／`CudaElementwise`／`CudaSoftmax` の `allocator`
-//! フィールド〈`CudaRmsNorm`／`CudaSgd` は `allocator` を持たず本キャッシュ
-//! を呼ばない。`gemm.rs`／`elementwise.rs`／`softmax.rs` 参照〉、または
-//! `ops::CudaBackendOps::
-//! release_cached_device_memory`／`device_memory_pool_stats` のローカル
-//! 変数）が `Arc<CudaAllocator>` を保持し続ける限りキャッシュヒットし
-//! 続ける（正準経路では eternal 組の `CudaGemm` 等が `allocator` を
-//! 内部保持し続けるため、実質的に従来同様キャッシュが効き続ける）。
-//! 一方、`Arc<CudaAllocator>` を保持する全ハンドルが drop されれば
-//! `Weak::upgrade()` が失敗し、次回 `get_or_build_weak` 呼び出し時に
-//! 当該エントリを刈り取る（`try_lock` で他スレッドが構築中のエントリを
-//! 誤って刈り取らない。[`get_or_build_weak`] 参照）。これにより
-//! 「利用者が `CudaAllocator` への全参照を drop すれば対応する
-//! `CudaContext`・プールメモリも解放される」ライフサイクル契約になる。
-//!
-//! # `Mutex` poison
-//!
-//! `KernelModuleCache`（`module_cache.rs`）と同じ方針で、`Mutex` の
-//! poison を [`CudaError::ContextCacheUnavailable`] へ変換し panic
-//! させない（本モジュールの臨界区間自体は `unwrap`/`expect` を持たない
-//! ため通常到達しない）。呼び出し元（`ops::CudaBackendOps`）はこの
-//! エラーをそのまま `BackendError` へ伝播してよい（本キャッシュは純粋な
-//! 最適化ではあるが、ロック不能は環境異常を示すため、既存 GEMM 経路
-//! 同様に型付きエラーとして呼び出し元へ伝える。キャッシュなしへの
-//! 縮退運転は行わない — 縮退させると「毎回フレッシュ構築」に戻り
-//! 受け入れ条件 1〈2 回目以降が初期化コストを支払わない〉自体が崩れる
-//! ため）。
+//! - fail-fast: ミス時の構築失敗（driver 不在・範囲外 ordinal・NVRTC コンパイル失敗等）の `Err` は格納せず、
+//!   次回呼び出しが再構築を試みる。driver が後から利用可能になった環境でも `tape_for(Device::Cuda(_))` が
+//!   回復する（`device.rs` の panic 回避ゲート方針・REQ-1 と整合）。
+//! - eternal 組（`cached_allocator` 以外）: `HashMap<K, Arc<Mutex<Option<Arc<T>>>>>`（外側は登録専用の短命ロック、
+//!   内側はキー単位の single-flight ロック。[`get_or_build`] 参照）を `OnceLock<Mutex<_>>` で保持し evict しない。
+//!   キーは物理デバイス数と実務上ほぼ 1 個の `CudaContext` で有界なため容量制御・LRU は不要
+//!   （無限に増えうる `module_cache.rs::KernelModuleCache` とは前提が異なる）。各 `Arc` は `Arc<CudaStream>`
+//!   （延いては `Arc<CudaContext>`）を強参照するため、エントリが生存する限り `CudaContext` は解放されない。
+//!   有界なのは `cached_device` 経由の正準な呼び出し（`ops.rs` が唯一の呼び出し元）が前提。
+//! - `cached_allocator` のみ Weak 参照＋刈り取り: [`CudaAllocator`] は `CudaGemm::new` 等の内部から構築され、
+//!   これらは `context_cache` を経由しない直接呼び出しにも開かれる。`Arc` を永久保持すると、直接呼び出しの
+//!   たびに `ContextKey` が変わってエントリが積み上がり、`CudaContext`・stream・プール内 GPU メモリ
+//!   （既定最大 128 MiB。`fandhe_ai_tensor_core::pool_core::SizeClassPoolConfig::default()`）が全ハンドル drop
+//!   後も解放されない。そこで [`get_or_build_weak`] が `Weak` を保持し（[`WeakSingleFlightCache`]）、全ハンドル
+//!   drop 後は次回呼び出し時に刈り取る（構築中のエントリは `try_lock` で残す）。
+//! - `Mutex` poison: [`CudaError::ContextCacheUnavailable`] へ変換し panic させない。キャッシュなしへの縮退運転は
+//!   しない（毎回フレッシュ構築に戻り、2 回目以降が初期化コストを支払わない目的が崩れるため）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -177,37 +78,28 @@ type Slot<T> = Arc<Mutex<Option<Arc<T>>>>;
 /// エイリアス（clippy `type_complexity` 回避。実体は [`get_or_build`] 冒頭
 /// のドキュメント参照）。
 ///
-/// `K` は [`cached_device`] では `usize`（物理デバイス ordinal。この
-/// 関数はまだ `CudaContext` が存在しない段階で呼ばれるため ordinal しか
-/// キーにできない）、それ以外の `cached_gemm`／`cached_elementwise`／
-/// `cached_rmsnorm`／`cached_softmax`／`cached_sgd` では [`ContextKey`]
-/// （ordinal + context の同一性）を使う（codex-review 指摘。イシュー
-/// #1020 PR #1061。理由は [`ContextKey`] のドキュメントコメント参照）。
+/// `K` は [`cached_device`] では `usize`（物理デバイス ordinal。この関数は `CudaContext` が存在しない段階で
+/// 呼ばれるため ordinal しかキーにできない）、それ以外の `cached_gemm`／`cached_elementwise`／
+/// `cached_rmsnorm`／`cached_softmax`／`cached_sgd` では [`ContextKey`]（ordinal + context の同一性。
+/// 理由は [`ContextKey`] の doc 参照）を使う。
 /// `cached_allocator` のみ本型ではなく [`WeakSingleFlightCache`] を使う
 /// （モジュール冒頭「所有モデル・生存期間」参照）。
 type SingleFlightCache<K, T> = Mutex<HashMap<K, Slot<T>>>;
 
 /// `device` を受け取る各 `cached_*` 関数のキャッシュキー。
 ///
-/// `CudaDevice::new`／`CudaGemm::new` 等は `pub` な公開関数であり、
-/// `context_cache::cached_device` を経由しない呼び出し元は同一
-/// `ordinal` に対して複数の `CudaContext` を生成できてしまう
-/// （`ops::CudaBackendOps` は内部で必ず `cached_device` 経由の単一
-/// `CudaContext` を使うが、それはこのモジュールの利用者に強制できる
-/// 制約ではない）。ordinal のみをキーにすると、後から作られた
-/// `CudaContext`／`CudaStream` に基づく演算（カーネル起動）へ、
-/// 別の（より先に構築された）`CudaContext` の `CudaAllocator` が
-/// 確保した出力バッファを渡してしまい、CUDA context 不一致による
-/// 起動失敗・invalid device pointer を招きうる（codex-review 指摘。
-/// イシュー #1020 PR #1061 の `context_cache.rs:251` 相当）。
+/// `CudaDevice::new`／`CudaGemm::new` 等は `pub` で、`context_cache::cached_device` を経由しない
+/// 呼び出し元は同一 `ordinal` に対して複数の `CudaContext` を生成できる（`ops::CudaBackendOps` は内部で
+/// 必ず `cached_device` 経由の単一 `CudaContext` を使うが、利用者に強制できる制約ではない）。ordinal のみを
+/// キーにすると、後から作られた `CudaContext`／`CudaStream` に基づく演算（カーネル起動）へ、先に構築された
+/// 別 `CudaContext` の `CudaAllocator` が確保した出力バッファを渡し、CUDA context 不一致による起動失敗・
+/// invalid device pointer を招きうる。
 ///
-/// これを防ぐため、ordinal に加えて `Arc<CudaContext>` の同一性
-/// （`Arc::as_ptr` によるポインタ比較。`CudaContext` 自体は `Eq` を
-/// 実装しないため、確保元 `Arc` の生存期間中は不変なアドレスを識別子
-/// として使う）をキーへ含める。同一 `CudaContext`（＝同一 `Arc` の
-/// clone）を共有する呼び出しはヒットし、異なる `CudaContext`（同じ
-/// ordinal でも別インスタンス）はミスとして扱われ、それぞれ自分の
-/// context に紐づく allocator／スイートを個別に持つ。
+/// これを防ぐため、ordinal に加えて `Arc<CudaContext>` の同一性（`Arc::as_ptr` によるポインタ比較。
+/// `CudaContext` 自体は `Eq` を実装しないため、確保元 `Arc` の生存期間中は不変なアドレスを識別子とする）を
+/// キーへ含める。同一 `CudaContext`（同一 `Arc` の clone）を共有する呼び出しはヒットし、異なる
+/// `CudaContext`（同じ ordinal でも別インスタンス）はミスとなり、それぞれ自分の context に紐づく
+/// allocator／スイートを個別に持つ。
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ContextKey {
     ordinal: usize,
@@ -235,28 +127,20 @@ fn lock_cache<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, CudaError> {
         })
 }
 
-/// `K` キーのプロセスワイド `HashMap<K, Arc<Mutex<Option<Arc<T>>>>>`
-/// に対する「ヒットなら clone・ミスなら `build` で構築して登録」の
-/// single-flight ロジック（codex-review 指摘。イシュー #929 PR #946）。
-/// `K` は呼び出し元により `usize`（ordinal。[`cached_device`]）または
-/// [`ContextKey`]（ordinal + context の同一性。それ以外の `cached_*`）
-/// を渡す（イシュー #1020 PR #1061 で `usize` 固定からジェネリック化）。
+/// `K` キーのプロセスワイド `HashMap<K, Arc<Mutex<Option<Arc<T>>>>>` に対する
+/// 「ヒットなら clone・ミスなら `build` で構築して登録」の single-flight ロジック。
+/// `K` は呼び出し元により `usize`（ordinal。[`cached_device`]）または [`ContextKey`]
+/// （ordinal + context の同一性。それ以外の `cached_*`）を渡す。
 ///
-/// ロックを 2 階層に分ける: 外側の `cache` Mutex は「`key` に対応する
-/// キー単位ロック（`Arc<Mutex<Option<Arc<T>>>>`）を取得・登録する」だけの
-/// ごく短い臨界区間に限定し、コストの高い `build`（NVRTC コンパイル等を
-/// 含みうる）を実行している間は保持しない（他キーへの同時アクセスを
-/// 妨げない）。実際の構築は内側のキー単位 `Mutex` を保持したまま行う
-/// ため、同一キーへの並行呼び出しは 2 つ目以降がこのキー単位
-/// ロックの取得で待機し、`build` を二重実行しない（旧実装は「先にロック外
-/// で `build` し、登録は先着 1 件のみ採用・後着は破棄」という楽観的方式
-/// だったため、同一キーへの並行初回呼び出しで `CudaDevice::new`／
-/// `CudaGemm::new` 等の NVRTC コンパイルが重複実行されうる欠陥があった。
-/// 本方式はキー単位ロックで構築区間そのものを直列化することでこれを防ぐ）。
+/// ロックを 2 階層に分ける: 外側の `cache` Mutex は「`key` に対応するキー単位ロック
+/// （`Arc<Mutex<Option<Arc<T>>>>`）を取得・登録する」だけの短い臨界区間に限定し、コストの高い `build`
+/// （NVRTC コンパイル等を含みうる）の実行中は保持しない（他キーへの同時アクセスを妨げない）。実際の
+/// 構築は内側のキー単位 `Mutex` を保持したまま行うため、同一キーへの並行呼び出しの 2 つ目以降は
+/// このロックの取得で待機し、`build` を二重実行しない（ロック外で `build` して先着 1 件のみ採用する
+/// 楽観的方式だと、同一キーへの並行初回呼び出しで NVRTC コンパイルが重複実行されうる）。
 ///
-/// `build` の失敗（`Err`）はスロットへ格納せず（`None` のまま）、そのまま
-/// 呼び出し元へ伝播する（モジュール冒頭「fail-fast 契約」参照）。次回
-/// 呼び出しはキー単位ロックを再度取得できるため `build` を再試行できる。
+/// `build` の失敗（`Err`）はスロットへ格納せず（`None` のまま）そのまま呼び出し元へ伝播する
+/// （モジュール冒頭「fail-fast 契約」参照）。次回呼び出しはキー単位ロックを再取得して `build` を再試行できる。
 fn get_or_build<K, T>(
     cache: &SingleFlightCache<K, T>,
     key: K,
@@ -295,31 +179,20 @@ type WeakSlot<T> = Arc<Mutex<Option<Weak<T>>>>;
 /// （モジュール冒頭「所有モデル・生存期間」参照）。
 type WeakSingleFlightCache<K, T> = Mutex<HashMap<K, WeakSlot<T>>>;
 
-/// `cached_allocator` 専用の「ヒットなら `Weak::upgrade`・ミスまたは
-/// 死んだエントリなら `build` で再構築」の single-flight ロジック。
-/// [`get_or_build`] と 2 階層ロック構成（外側は登録専用の短命ロック、
-/// 内側はキー単位ロックで構築区間を直列化）は同一だが、以下 2 点が
-/// 異なる:
+/// `cached_allocator` 専用の「ヒットなら `Weak::upgrade`・ミスまたは死んだエントリなら `build` で再構築」の
+/// single-flight ロジック。[`get_or_build`] と 2 階層ロック構成（外側は登録専用の短命ロック、内側は
+/// キー単位ロックで構築区間を直列化）は同一だが、以下 2 点が異なる:
 ///
-/// - スロットが保持するのは `Arc<T>` ではなく `Weak<T>`（[`WeakSlot`]）
-///   であり、呼び出し元が返り値の `Arc<T>`（および内部で `Arc<T>` を
-///   保持する `CudaGemm` 等）をすべて drop すれば `T` はキャッシュとは
-///   無関係に破棄される。
-/// - 外側ロック取得時に「死んだエントリ」（`Weak::upgrade()` が失敗する
-///   エントリ）を刈り取る。刈り取りは `try_lock` のみで行い、他スレッドが
-///   `build` 実行中で内側ロックを保持しているエントリ（`try_lock` 失敗）
-///   は無条件に残す（構築中のエントリを誤って刈り取ると、その構築の
-///   `single-flight` 契約〈`get_or_build_single_flights_concurrent_misses`
-///   と同型〉が壊れ、並行呼び出しが `build` を二重実行しうる）。走査対象は
-///   このキャッシュが実際に持つエントリ数のみであり、モジュール冒頭
-///   「所有モデル・生存期間」の想定どおり「デバイス数 × 直接構築の
-///   バイパス呼び出し延べ回数」に閉じる（正準経路ではエントリは 1 個の
-///   まま増えない）。
+/// - スロットが保持するのは `Arc<T>` ではなく `Weak<T>`（[`WeakSlot`]）で、呼び出し元が返り値の `Arc<T>`
+///   （および内部で `Arc<T>` を保持する `CudaGemm` 等）をすべて drop すれば `T` はキャッシュと無関係に破棄される。
+/// - 外側ロック取得時に「死んだエントリ」（`Weak::upgrade()` が失敗するエントリ）を刈り取る。刈り取りは
+///   `try_lock` のみで行い、他スレッドが `build` 実行中で内側ロックを保持するエントリ（`try_lock` 失敗）は
+///   無条件に残す（構築中のエントリを刈ると single-flight 契約が壊れ、並行呼び出しが `build` を二重実行しうる）。
+///   走査対象はこのキャッシュが持つエントリ数のみで、モジュール冒頭「所有モデル・生存期間」の想定どおり
+///   「デバイス数 × 直接構築のバイパス呼び出し延べ回数」に閉じる（正準経路ではエントリは 1 個のまま）。
 ///
-/// `None`（未構築 or 構築失敗直後）のエントリは刈り取り対象にしない
-/// （[`get_or_build`] の同種コメント参照: 外側ロックと内側ロックの間の
-/// 短い区間でスロットが `None` のまま他スレッドから観測されうるため、
-/// ここで刈り取ると two-thread が同時に `build` を実行する退行になる）。
+/// `None`（未構築 or 構築失敗直後）のエントリは刈り取らない（外側ロックと内側ロックの間の短い区間で
+/// スロットが `None` のまま他スレッドから観測されうるため、刈ると 2 スレッドが同時に `build` を実行する退行になる）。
 fn get_or_build_weak<K, T>(
     cache: &WeakSingleFlightCache<K, T>,
     key: K,
@@ -945,45 +818,26 @@ pub(crate) fn cached_scalar_binary_kernel(
 /// .rs::FUSED_EW_BLOCK_DIM` 等と同様、将来ベンチで見直す余地あり）。
 const FUSED_ELEMENTWISE_CACHE_CAP: usize = 256;
 
-/// `device` の `CudaContext` に対応する、GPU `run_fused` の elementwise
-/// allowlist 融合カーネル（[`crate::fused_elementwise::ElementwiseProgram`]
-/// 単位で動的生成・コンパイルされる。区分 B-1・イシュー #2085）の
-/// コンパイル済みハンドルをプロセス内キャッシュから取得する。
+/// `device` の `CudaContext` に対応する、GPU `run_fused` の elementwise allowlist 融合カーネル
+/// （[`crate::fused_elementwise::ElementwiseProgram`] 単位で動的生成）のコンパイル済みハンドルを取得する。
 ///
-/// `cached_scalar_unary_kernel`／`cached_scalar_binary_kernel` と同型の
-/// `(ContextKey, キー文字列)` キー方式だが、キーは固定の kind 名では
-/// なく [`crate::kernels_fused_elementwise::cache_key`] が融合プランの
-/// op 列から都度導出する正準文字列（`String`）である。**上限到達時は
-/// 新規コンパイルを行わず `Ok(None)` を返す**（呼び出し元
-/// `ops::CudaBackendOps::run_fused` の融合分岐は `BackendError::
-/// Unsupported` へ変換し per-op フォールバックへ委ねる。fail-closed。
-/// 実装計画 §2.5「キャッシュ上限」）。
+/// `cached_scalar_unary_kernel`／`cached_scalar_binary_kernel` と同型の `(ContextKey, キー文字列)` キー方式
+/// だが、キーは [`crate::kernels_fused_elementwise::cache_key`] が融合プランの op 列から都度導出する
+/// 正準文字列。**上限到達時は新規コンパイルを行わず `Ok(None)` を返す**（呼び出し元
+/// `ops::CudaBackendOps::run_fused` の融合分岐は `BackendError::Unsupported` へ変換し per-op
+/// フォールバックへ委ねる。fail-closed。実装計画 §2.5「キャッシュ上限」）。
 ///
-/// 上限チェックと枠確保（`HashMap` へのキー登録）は同一の外側ロック
-/// 区間内で原子的に行う（codex-review P2 是正・PR #2232。以前の実装は
-/// 「チェック → guard 解放 → `get_or_build` が再度ロックして登録」の
-/// 2 段構成だったため、チェックと登録の間に異なるキーへの並行呼び出し
-/// が割り込むと、複数の呼び出しが同時に「上限未満」を観測してそれぞれ
-/// 新規エントリを登録でき、並行呼び出し数に応じて上限を任意に超過し
-/// うる欠陥があった〈OWASP A04〉）。本関数は `get_or_build` を呼ばず、
-/// 同型の 2 階層ロック手続き（外側: キー単位ロックの取得・登録専用の
-/// 短命ロック／内側: キー単位ロックで構築区間を直列化）を、上限チェック
-/// を外側ロックの臨界区間へ含めた形でインライン実装する。これにより
-/// 「上限未満の確認」と「エントリ登録（＝枠確保）」が単一の `Mutex`
-/// 取得の間で完結し、他呼び出しの割り込みを許さない。`SingleFlightCache`
-/// 自体の単一飛行契約（同一キーへの並行呼び出しが構築を二重実行しない）
-/// は内側のキー単位ロックにより従来どおり維持する。
+/// 上限チェックと枠確保（`HashMap` へのキー登録）は同一の外側ロック区間内で原子的に行う
+/// （チェックと登録を別ロックにすると、並行呼び出しが同時に「上限未満」を観測して上限を任意に超過
+/// しうる〈OWASP A04〉）。本関数は `get_or_build` を呼ばず、同型の 2 階層ロック手続き
+/// （外側: キー登録専用の短命ロック／内側: キー単位ロックで構築区間を直列化）を、上限チェックを
+/// 外側ロックの臨界区間へ含めてインライン実装する。同一キーへの並行呼び出しが構築を二重実行しない
+/// 単一飛行契約は内側のキー単位ロックで維持する。
 ///
-/// コンパイル失敗時はスロットの登録自体を取り消す（codex-review P2 是正・
-/// PR #2232）。以前の実装は空スロットを外側 `HashMap` へ登録した後に
-/// コンパイルしていたが、`compile_ptx`／`load_module`／`load_function`
-/// のいずれかが失敗しても登録済みスロットを削除しなかったため、一時的な
-/// コンパイル失敗（NVRTC の環境依存の失敗等）が累積すると `guard.len()`
-/// が [`FUSED_ELEMENTWISE_CACHE_CAP`] へ達し、以後の正常な融合プランまで
-/// 恒久的に `Ok(None)`（呼び出し元フォールバック）へ落ちる欠陥があった。
-/// 本関数は構築に失敗した場合、他スレッドが同じキーで構築に成功して
-/// いない（スロットが `None` のまま）ことを確認したうえでエントリを
-/// 削除し、次回呼び出しが枠を再利用して再試行できるようにする。
+/// コンパイル失敗時はスロットの登録自体を取り消す。登録済みスロットを残すと、一時的なコンパイル失敗が
+/// 累積して `guard.len()` が [`FUSED_ELEMENTWISE_CACHE_CAP`] へ達し、以後の正常な融合プランまで恒久的に
+/// `Ok(None)` に落ちる。構築失敗時は、他スレッドが同じキーで構築に成功していない（スロットが `None` の
+/// まま）ことを確認してからエントリを削除し、次回呼び出しが枠を再利用して再試行できるようにする。
 pub(crate) fn cached_fused_elementwise_kernel(
     device: &CudaDevice,
     key: &str,
@@ -1025,35 +879,20 @@ pub(crate) fn cached_fused_elementwise_kernel(
             Ok(Some(built))
         }
         Err(err) => {
-            // コンパイル失敗（`compile_ptx`／`load_module`／`load_function`
-            // のいずれか）時は、枠だけ確保して中身が空のまま残るスロット
-            // が `FUSED_ELEMENTWISE_CACHE_CAP` の枠を恒久的に消費するのを
-            // 防ぐため、外側 `HashMap` からエントリ自体を取り消す
-            // （codex-review 指摘・PR #2232。以前の実装は失敗時もスロット
-            // を登録済みのまま放置していたため、一時的なコンパイル失敗が
-            // 累積すると `guard.len()` が上限へ達し、以後の正常なプランも
-            // 恒久的に `Ok(None)`〈呼び出し元は `Unsupported` フォール
-            // バック〉へ落ちる欠陥があった）。本関数内のロック順序は常に
-            // 外側 → 内側（[`get_or_build`] と同型）のため、内側
-            // `slot_guard` を保持したまま外側ロックを取ると逆順になり
-            // 他呼び出しの通常経路とデッドロックしうる。よって一旦内側
-            // ロックを解放してから外側ロックを取得する。
+            // コンパイル失敗（`compile_ptx`／`load_module`／`load_function` のいずれか）時は、中身が空の
+            // まま残るスロットが `FUSED_ELEMENTWISE_CACHE_CAP` の枠を恒久的に消費するのを防ぐため、
+            // 外側 `HashMap` からエントリ自体を取り消す（一時的な失敗が累積すると `guard.len()` が上限へ
+            // 達し、以後の正常なプランも恒久的に `Ok(None)`〈呼び出し元は `Unsupported` フォールバック〉
+            // へ落ちる）。本関数内のロック順序は常に外側 → 内側（[`get_or_build`] と同型）のため、
+            // 内側 `slot_guard` を保持したまま外側ロックを取ると逆順になり他呼び出しとデッドロック
+            // しうる。よって一旦内側ロックを解放してから外側ロックを取得する。
             //
-            // 内側ロックの再取得は非ブロッキングの `try_lock` に限定する
-            // （Cursor Bugbot 指摘・PR #2232）。当初の実装はここで
-            // `lock_cache(&slot)`（ブロッキング）を呼んでいたが、外側
-            // `guard` を保持したまま内側ロックの獲得を待つ構成のため、
-            // 同じキーで並行 retry が既にコンパイル中（内側ロックを
-            // 保持）だと、そのコンパイルが終わるまで外側ロック全体が
-            // 占有され、無関係な別キーの lookup まで停止してしまう。
-            // `try_lock` が失敗する（＝他スレッドが構築中）場合は削除を
-            // 見送る。そのスレッドがのちに失敗すれば、そのスレッド自身の
-            // クリーンアップが同じ経路で削除を再試行するため安全側に
-            // 倒れる。`try_lock` が成功した場合は内側ロックを保持した
-            // まま「まだ未構築のまま」を確認し、確認と削除の間に他
-            // スレッドの成功した書き込みが割り込む TOCTOU を排除する
-            // （内側ロックを保持したまま `guard.remove` まで行うため、
-            // 確認後に他スレッドが割り込んで書き込む余地がない）。
+            // 内側ロックの再取得は非ブロッキングの `try_lock` に限定する。ブロッキングだと、外側 `guard` を
+            // 保持したまま内側ロックを待つため、同じキーの並行 retry がコンパイル中（内側ロック保持）だと、
+            // 無関係な別キーの lookup まで外側ロックの占有で停止する。`try_lock` が失敗する（他スレッドが
+            // 構築中）場合は削除を見送る（そのスレッドがのちに失敗すれば自身が同じ経路で削除を再試行する）。
+            // 成功した場合は内側ロックを保持したまま「未構築のまま」を確認して `guard.remove` まで行い、
+            // 確認と削除の間に他スレッドの書き込みが割り込む TOCTOU を排除する。
             drop(slot_guard);
             if let Ok(mut guard) = lock_cache(cache)
                 && guard
@@ -1061,46 +900,20 @@ pub(crate) fn cached_fused_elementwise_kernel(
                     .is_some_and(|existing| Arc::ptr_eq(existing, &slot))
                 && let Ok(inner_guard) = slot.try_lock()
                 && inner_guard.is_none()
-                // 待機中の同一キー retry を孤立スロットへ追い出さない
-                // （codex-review 指摘・PR #2232）。ここまでの `try_lock`
-                // + `is_none()` 確認だけでは、`slot_guard` を解放してから
-                // 本節の外側ロック再取得までの短い区間に、既に `slot` の
-                // `Arc` clone を持って `lock_cache(&slot)`（ブロッキング）
-                // で待機していた別スレッドの retry が先に内側ロックへ
-                // 滑り込む競合を排除できない: その retry は「削除された
-                // 後の（map から見えなくなった）孤立 `slot`」上で
-                // ビルドし直し、たとえ成功しても以後の呼び出しからは
-                // 二度と観測できず single-flight 契約が崩れる。この
-                // ウィンドウで A（このスレッド）が先に外側ロック＋
-                // `try_lock` を獲得できてしまう可能性を防ぐため、
-                // 「他に誰も `slot` を参照していない」ことを
-                // `Arc::strong_count` で確認してから削除する。外側
-                // `cache` ロックを保持している間は新規の clone（マップ
-                // 経由の登録）が発生し得ないため、ここでの `strong_count`
-                // は「マップの 1 参照＋このスレッドのローカル `slot`
-                // 変数の 1 参照」の 2 のみで済むはずであり、それを超える
-                // 場合は他スレッドが既に `slot` を clone 済み（＝退避
-                // すべき待機 retry が存在する）と判定できる。retry 側が
-                // 後で自分自身の構築に失敗すれば、そのスレッド自身が
-                // 同じ経路でこの削除を再試行するため、削除を見送っても
-                // 恒久的なスロット枠の浪費にはならない（本コメント冒頭
-                // 「コンパイル失敗時はスロットの登録自体を取り消す」の
-                // 意図はそのスレッドのうち最後に確認できたスレッドが
-                // 担保する）。
+                // 待機中の同一キー retry を孤立スロットへ追い出さない。`try_lock` + `is_none()` 確認だけでは、
+                // `slot_guard` 解放から外側ロック再取得までの短い区間に、既に `slot` の `Arc` clone を持って
+                // `lock_cache(&slot)` で待機していた別スレッドの retry が先に内側ロックへ滑り込む競合を
+                // 排除できない（その retry は map から見えなくなった孤立 `slot` 上でビルドし直し、成功しても
+                // 以後の呼び出しから観測できず single-flight 契約が崩れる）。そこで「他に誰も `slot` を参照
+                // していない」ことを `Arc::strong_count` で確認してから削除する。外側 `cache` ロック保持中は
+                // 新規 clone が発生しないため、`strong_count` は「マップ 1 + このスレッドのローカル `slot` 1」の
+                // 2 のみで済むはずで、超えるなら待機 retry が存在する。retry 側が構築に失敗すればそのスレッド
+                // 自身が同じ経路で削除を再試行するため、削除を見送っても枠は恒久的には浪費されない。
                 //
-                // 残存する安全側の縮退: 同一キーへの並行呼び出しが
-                // いずれも構築に失敗し、かつ双方がこの `strong_count`
-                // 判定へほぼ同時に到達した場合、互いを「待機 retry が
-                // 存在する」と誤認して双方が削除を見送りうる（各々の
-                // ローカル `slot` 変数自体が相手から見た `+1` になる
-                // ため）。この場合エントリは `None` のまま `HashMap` に
-                // 残り、次回同一キー呼び出しはこのスロットを再利用
-                // できる（孤立はしない）が、恒久的に失敗し続けるキー
-                // では `FUSED_ELEMENTWISE_CACHE_CAP` の枠を 1 個分
-                // 消費し続ける狭い窓が生じうる。これは「待機 retry を
-                // 孤立スロットへ追い出さない」という safety 側の性質を
-                // 保つための許容される trade-off であり、孤立
-                // （single-flight 契約破り）は起きない。
+                // 残存する縮退: 同一キーへの並行呼び出しがいずれも構築に失敗しこの判定へほぼ同時に到達すると、
+                // 互いを待機 retry と誤認して双方が削除を見送りうる。エントリは `None` のまま残り次回は再利用
+                // される（孤立はしない）が、恒久的に失敗し続けるキーでは `FUSED_ELEMENTWISE_CACHE_CAP` の枠を
+                // 1 個消費し続ける。待機 retry を孤立スロットへ追い出さない性質を保つための許容 trade-off。
                 && Arc::strong_count(&slot) <= 2
             {
                 guard.remove(&cache_key);
@@ -1158,33 +971,22 @@ pub(crate) fn cached_gemm_auto(
     })
 }
 
-/// `device` の `CudaContext` に対応する [`CudaAllocator`]（出力バッファの
-/// サイズクラス別プール。イシュー #1020・REQ-14）をプロセス内キャッシュ
-/// から取得する。キーは [`ContextKey`]（ordinal + context の同一性）
-/// であり、同じ ordinal でも異なる `CudaContext`（`cached_device` を
-/// 経由しない `CudaDevice::new` の直接呼び出し等）には別々の
-/// `CudaAllocator`（＝別々の `stream`）を割り当てる。ordinal のみを
-/// キーにすると、後から構築された `CudaContext`／`CudaStream` 上の
-/// 演算へ、別 `CudaContext` の `CudaAllocator` が確保した出力バッファを
-/// 渡してしまい、CUDA context 不一致による起動失敗・invalid device
-/// pointer を招く欠陥があった（codex-review 指摘。イシュー #1020
-/// PR #1061。[`ContextKey`] のドキュメントコメント参照）。
+/// `device` の `CudaContext` に対応する [`CudaAllocator`]（出力バッファのサイズクラス別プール・REQ-14）を
+/// プロセス内キャッシュから取得する。キーは [`ContextKey`]（ordinal + context の同一性）で、同じ ordinal でも
+/// 異なる `CudaContext`（`cached_device` を経由しない `CudaDevice::new` の直接呼び出し等）には別々の
+/// `CudaAllocator`（＝別々の `stream`）を割り当てる。ordinal のみをキーにすると、後から構築された
+/// `CudaContext`／`CudaStream` 上の演算へ別 `CudaContext` の `CudaAllocator` が確保した出力バッファを
+/// 渡し、CUDA context 不一致による起動失敗・invalid device pointer を招く（[`ContextKey`] の doc 参照）。
 ///
-/// `crate::ops::CudaBackendOps::release_cached_device_memory`／
-/// `device_memory_pool_stats` の唯一の呼び出し先であり、`gemm.rs`・
-/// `elementwise.rs`・`softmax.rs`（各 `CudaXxx::new` が本関数を呼び、
-/// `allocator` フィールドとして保持する。`CudaRmsNorm`／`CudaSgd` は
-/// `allocator` を持たず本関数を呼ばない）からも参照される。
-/// `CudaAllocator::new` はカーネルコンパイルを伴わず失敗しない
-/// （`Result` を返さない）ため、`build` クロージャは常に `Ok` を返す。
+/// `crate::ops::CudaBackendOps::release_cached_device_memory`／`device_memory_pool_stats` の唯一の
+/// 呼び出し先であり、`gemm.rs`・`elementwise.rs`・`softmax.rs`（各 `CudaXxx::new` が本関数を呼び、
+/// `allocator` フィールドとして保持する。`CudaRmsNorm`／`CudaSgd` は `allocator` を持たない）からも
+/// 参照される。`CudaAllocator::new` は失敗しないため、`build` クロージャは常に `Ok` を返す。
 ///
-/// 他の `cached_*` と異なり [`get_or_build_weak`]（`Weak` 保持・死んだ
-/// エントリの刈り取りあり）を使う。理由はモジュール冒頭「所有モデル・
-/// 生存期間」§「`cached_allocator` のみ Weak 参照＋刈り取り」を参照
-/// （codex-review 指摘。イシュー #1020 PR #1061）。正準経路（`ops.rs`
-/// 経由）では `CudaGemm` 等の eternal キャッシュが `allocator` を内部
-/// 保持し続けるため、キャッシュ効果（2 回目以降が確保をやり直さない）は
-/// 従来と変わらない。
+/// 他の `cached_*` と異なり [`get_or_build_weak`]（`Weak` 保持・死んだエントリの刈り取りあり）を使う。
+/// 理由はモジュール冒頭「所有モデル・生存期間」§「`cached_allocator` のみ Weak 参照＋刈り取り」を参照。
+/// 正準経路（`ops.rs` 経由）では `CudaGemm` 等の eternal キャッシュが `allocator` を保持し続けるため、
+/// キャッシュ効果（2 回目以降が確保をやり直さない）は保たれる。
 pub(crate) fn cached_allocator(device: &CudaDevice) -> Result<Arc<CudaAllocator>, CudaError> {
     static CACHE: OnceLock<WeakSingleFlightCache<ContextKey, CudaAllocator>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1194,24 +996,17 @@ pub(crate) fn cached_allocator(device: &CudaDevice) -> Result<Arc<CudaAllocator>
 }
 
 // =========================================================================
-// 非同期実行の遅延エラー伝播（イシュー #1013・
-// `docs/backend-cuda-async-execution-design.md` §5「エラー伝播」）
+// 非同期実行の遅延エラー伝播（`docs/backend-cuda-async-execution-design.md` §5「エラー伝播」）
 // =========================================================================
 //
-// カーネル起動直後の都度 `synchronize()` を除去した非同期実行契約の下では、
-// ある演算の実行時エラー（sticky な driver エラー）の発覚が後続の別演算
-// まで遅延しうる。本節は ordinal 単位の状態機械（[`Phase`]）で sticky
-// エラーを検出した ordinal を fail-closed に poison し、以降の演算入口
-// （[`begin_driver_call`]）で拒否することで、poison 後も気づかずに処理を
-// 継続する fail-open を防ぐ。
+// 都度 `synchronize()` を除去した非同期実行契約の下では、sticky な driver エラーの発覚が後続の別演算まで
+// 遅延しうる。本節は ordinal 単位の状態機械（[`Phase`]）で、sticky エラーを検出した ordinal を
+// fail-closed に poison し、以降の演算入口（[`begin_driver_call`]）で拒否して fail-open を防ぐ。
 //
-// 各 ordinal の状態は [`OrdinalState`]（`generation`・`phase`・
-// `in_flight`）として `Mutex` + `Condvar` で保護する。単一の
-// `Mutex<HashMap<usize, ...>>` ではなく ordinal ごとに独立した
-// `Mutex`/`Condvar` ペアを持たせることで、ある ordinal の `invalidate`
-// （drain 待ち。`Condvar::wait` でブロックしうる）が他 ordinal の
-// `begin_driver_call` を妨げない（`get_or_build` の 2 階層ロック設計と
-// 同じ「他 ordinal への同時アクセスを妨げない」判断）。
+// 各 ordinal の状態は [`OrdinalState`]（`generation`・`phase`・`in_flight`）として ordinal ごとに独立した
+// `Mutex`/`Condvar` ペアで保護する。単一の `Mutex<HashMap<usize, ...>>` にしないのは、ある ordinal の
+// `invalidate`（drain 待ちで `Condvar::wait` にブロックしうる）が他 ordinal の `begin_driver_call` を妨げ
+// ないため（`get_or_build` の 2 階層ロック設計と同じ判断）。
 //
 // state 遷移:
 //   Active（世代 g） --sticky エラー観測--> Poisoned{unrecoverable:false}
@@ -1227,36 +1022,23 @@ use std::sync::Condvar;
 use fandhe_ai_tensor_core::device::BackendError;
 
 thread_local! {
-    /// このスレッドが現在保持している ordinal ごとの未解放 [`CallToken`]
-    /// 数（ネスト深度。Cursor Bugbot High 指摘対応・PR #1390 再々修正）。
+    /// このスレッドが現在保持している ordinal ごとの未解放 [`CallToken`] 数（ネスト深度）。
     ///
-    /// **背景**: `ops.rs::CudaBackendOps::with_driver_call` が確立した
-    /// 排他区間の内側から、`gemm.rs::CudaGemm::with_driver_call`（本 PR
-    /// で追加した sub-struct 側の排他区間。`gemm_wmma.rs` 等も同型）が
-    /// 二重に [`begin_driver_call`] を呼ぶネスト経路が実在する
-    /// （`ops.rs::CudaBackendOps::gemm` の `Tf32`／`Tf32x3` 分岐が
-    /// 外側の `with_driver_call` の中で `gemm.run_wmma_tf32`／
-    /// `gemm.run_tf32x3` を呼び、その内部が今度は自分自身の
-    /// `with_driver_call` を呼ぶ）。この状態で**別スレッド**が
-    /// [`begin_capture_session`] を呼ぶと、`state.capture` はドレイン
-    /// 完了前（＝この外側呼び出しの `in_flight` がまだ残っている段階）
-    /// に設定されるため、内側のネスト呼び出しが「別スレッドが capture
-    /// 中」の判定に該当し [`BackendError::DeviceContextCaptureInProgress`]
-    /// で拒否されてしまう。しかしこの内側呼び出しは**外側の呼び出しが
-    /// 既に `in_flight` へ計上済みの、まさに `begin_capture_session` の
-    /// drain が完了を待っている作業そのもの**であり、ここで拒否すると
-    /// 外側の呼び出しがエラーで異常終了し、capture 開始より前に始まって
-    /// いた正当な非 capture 処理が失敗する（Cursor Bugbot 指摘）。
+    /// **背景**: `ops.rs::CudaBackendOps::with_driver_call` が確立した排他区間の内側から、
+    /// `gemm.rs::CudaGemm::with_driver_call`（`gemm_wmma.rs` 等も同型）が二重に [`begin_driver_call`]
+    /// を呼ぶネスト経路が実在する（`ops.rs::CudaBackendOps::gemm` の `Tf32`／`Tf32x3` 分岐が外側の
+    /// `with_driver_call` の中で `gemm.run_wmma_tf32`／`gemm.run_tf32x3` を呼ぶ）。この状態で別スレッドが
+    /// [`begin_capture_session`] を呼ぶと、`state.capture` はドレイン完了前に設定されるため、内側の
+    /// ネスト呼び出しが「別スレッドが capture 中」に該当し [`BackendError::DeviceContextCaptureInProgress`]
+    /// で拒否されてしまう。しかしこの内側呼び出しは外側が既に `in_flight` へ計上済みの、まさに drain が
+    /// 完了を待っている作業そのものであり、ここで拒否すると capture 開始より前に始まっていた正当な
+    /// 非 capture 処理が失敗する。
     ///
-    /// **対策**: このスレッドがこの ordinal で既に 1 つ以上
-    /// [`CallToken`] を保持している（＝外側の `begin_driver_call` を
-    /// 通過済みで `in_flight` に計上済み）場合に限り、[`begin_driver_call`]
-    /// の capture-in-progress 拒否検査をスキップする（poison／世代検査は
-    /// 引き続き通す。fail-closed の他の判定を弱めない）。`state.capture
-    /// == Some(current thread)`（capture 開始スレッド自身）の既存の通過
-    /// 条件とは独立で、こちらは「別スレッドが capture 中でも、このスレッド
-    /// 自身が capture 開始より前から続けている作業は継続を許す」という
-    /// 補完条件。`begin_driver_call` 冒頭コメント参照。
+    /// **対策**: このスレッドがこの ordinal で既に 1 つ以上 [`CallToken`] を保持している場合に限り、
+    /// [`begin_driver_call`] の capture-in-progress 拒否検査をスキップする（poison／世代検査は引き続き
+    /// 通す。fail-closed の他の判定を弱めない）。`state.capture == Some(current thread)` の既存の通過条件とは
+    /// 独立の補完条件で、「別スレッドが capture 中でも、このスレッド自身が capture 開始より前から続けている
+    /// 作業は継続を許す」。
     static DRIVER_CALL_DEPTH: RefCell<HashMap<usize, u32>> = RefCell::new(HashMap::new());
 }
 
@@ -1360,49 +1142,30 @@ struct OrdinalState {
     /// 診断（「現在この ordinal の回復待ちで停止しているスレッド数」）
     /// にも転用できる。
     retiring_waiters: u64,
-    /// CUDA Graph stream capture 中の区間（イシュー #1349・`docs/
-    /// backend-cuda-graph-step-capture-design.md` §4.2）。`Some` の間は
-    /// `begin_capture_session` が同一 ordinal への再入・別スレッドからの
-    /// capture 開始を拒否し、`is_capturing_on_current_thread` が
-    /// 同期点呼び出し（`memory.rs`／`ops.rs` の各ガード。`gemm.rs::
-    /// synchronize()` は診断専用・本番ディスパッチから呼ばれないため
-    /// 個別のガードを追加していない。`docs/backend-cuda-graph-step-
-    /// capture-design.md` §3.2）の判定に使う。**さらに `begin_driver_call`
-    /// 自身も本フィールドを検査し（codex-review P0 指摘対応）、capture
-    /// を開始したスレッド以外からの driver 呼び出し全般を一律拒否する**
-    /// （`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` は「capture を乱しうる
-    /// driver API 呼び出し」の判定をスレッドローカルにする目的のモード
-    /// であり、別スレッドが共有ストリームへ直接カーネル起動すること
-    /// 自体を driver 側が防いでくれる保証ではないため、ホスト側で
-    /// 明示的に排他する。`begin_driver_call` doc コメント参照）。
+    /// CUDA Graph stream capture 中の区間（`docs/backend-cuda-graph-step-capture-design.md` §4.2）。
+    /// `Some` の間は `begin_capture_session` が同一 ordinal への再入・別スレッドからの capture 開始を
+    /// 拒否し、`is_capturing_on_current_thread` が同期点呼び出し（`memory.rs`／`ops.rs` の各ガード。
+    /// `gemm.rs::synchronize()` は診断専用・本番ディスパッチから呼ばれないため個別のガードを追加して
+    /// いない。同 doc §3.2）の判定に使う。**さらに `begin_driver_call` 自身も本フィールドを検査し、
+    /// capture を開始したスレッド以外からの driver 呼び出し全般を一律拒否する**
+    /// （`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` は別スレッドが共有ストリームへ直接カーネル起動すること自体を
+    /// driver 側が防ぐ保証ではないため、ホスト側で明示的に排他する。`begin_driver_call` の doc 参照）。
     capture: Option<std::thread::ThreadId>,
-    /// `capture` が `Some` の区間のうち、**in_flight ドレインが完了した
-    /// 後**だけ `true` になるサブフラグ（Cursor Bugbot High 指摘対応・
-    /// PR #1390 再修正）。[`begin_capture_session`] がドレイン完了と
-    /// **同一ロック区間内**で立てる（ロックを一旦手放してから別関数で
-    /// 立てる設計は、drain 完了から本フラグ設定までの間に他スレッドの
-    /// `begin_buffer_release` が素通りしてしまう競合窓を生むため不採用。
-    /// `begin_capture_session` doc コメント「P0 再修正」参照）。
+    /// `capture` が `Some` の区間のうち、**in_flight ドレインが完了した後**だけ `true` になる
+    /// サブフラグ。[`begin_capture_session`] がドレイン完了と**同一ロック区間内**で立てる
+    /// （ロックを手放してから別関数で立てると、drain 完了から本フラグ設定までの間に他スレッドの
+    /// `begin_buffer_release` が素通りする競合窓が生じる。`begin_buffer_release` の doc 参照）。
     ///
     /// **この区別が必要な理由（デッドロック回避）**: [`begin_buffer_release`]
-    /// （`memory.rs::CudaBufferHandle::Drop` が使う）は「別スレッドが
-    /// 実際に driver capture 中」の間だけ駐機し、`capture` が
-    /// `Some`（ドレイン待機中を含む）というだけでは駐機しない。もし
-    /// ドレイン待機中も駐機してしまうと、あるスレッド B が既に
-    /// [`CallToken`] を保持したまま（＝ `in_flight` に計上済みのまま）
-    /// 一時バッファを drop し、その `Drop` が `begin_buffer_release` 経由で
-    /// 別スレッド A の capture 完了を待つ一方、A は
-    /// `begin_capture_session` の drain で B の `in_flight` が 0 になるのを
-    /// 待ち続ける——という相互待機（AB-BA デッドロック）が生じる。
-    /// ドレイン中（`capturing_active == false`）は driver 側で実際に
-    /// capture が始まっていないため、この間に他スレッドの
-    /// `cuMemFreeAsync` が共有ストリームへ発行されても捕獲対象の graph を
-    /// 汚染しない（捕獲はまだ始まっていない）。よってこの間は
-    /// [`begin_buffer_release`] を通し、B の `in_flight` が速やかに
-    /// 減ってドレインが完了できるようにする。真に危険な区間
-    /// （driver capture が実際に進行中）でのみ [`begin_buffer_release`]
-    /// を駐機させれば、`memory.rs` P0 の脆弱性（capture 中の共有
-    /// ストリームへの無関係な解放混入）は防げる。
+    /// （`memory.rs::CudaBufferHandle::Drop` が使う）は「別スレッドが実際に driver capture 中」の間
+    /// だけ駐機し、`capture` が `Some`（ドレイン待機中を含む）というだけでは駐機しない。ドレイン待機中も
+    /// 駐機すると、[`CallToken`] を保持したまま一時バッファを drop するスレッド B が別スレッド A の
+    /// capture 完了を待ち、A は `begin_capture_session` の drain で B の `in_flight` が 0 になるのを
+    /// 待ち続ける相互待機（AB-BA デッドロック）になる。ドレイン中（`capturing_active == false`）は
+    /// driver 側でまだ capture が始まっていないため、他スレッドの `cuMemFreeAsync` が共有ストリームへ
+    /// 発行されても捕獲対象の graph を汚染しない。よってこの間は [`begin_buffer_release`] を通し、
+    /// driver capture が実際に進行中の区間でのみ駐機させれば、capture 中の共有ストリームへの無関係な
+    /// 解放混入（`memory.rs` の脆弱性）は防げる。
     capturing_active: bool,
 }
 
@@ -1440,12 +1203,9 @@ impl Drop for CaptureGuard {
             && let Ok(mut state) = cell.0.lock()
         {
             state.capture = None;
-            // codex-review P0 再指摘対応（PR #1390 再修正）: `capturing_active`
-            // も必ず false へ戻す（`begin_capture_session` が drain 完了と
-            // 同一ロック区間で立てる。`OrdinalState::capturing_active` doc
-            // コメント参照。`stream.begin_capture` 自体が失敗した早期
-            // return 経路でも `capturing_active` は既に true になって
-            // いるため、ここで確実に戻す必要がある）。
+            // `capturing_active` も必ず false へ戻す（`begin_capture_session` が drain 完了と同一
+            // ロック区間で立てる。`OrdinalState::capturing_active` の doc 参照。`stream.begin_capture`
+            // 自体が失敗した早期 return 経路でも既に true になっているため、ここで確実に戻す）。
             state.capturing_active = false;
             // `begin_buffer_release`（`memory.rs::CudaBufferHandle::Drop`
             // が使う）が `capturing_active` の解除を待って駐機している
@@ -1521,58 +1281,36 @@ pub(crate) fn in_flight_for_test(ordinal: usize) -> u64 {
     state.in_flight
 }
 
-/// `graph::run_captured_sgd_step_segment` が stream capture 開始直前に 1 回だけ
-/// 呼ぶ（イシュー #1349・codex-review P0 指摘対応）。同一 ordinal で既に
-/// capture 中（別スレッド・同一スレッドいずれも）なら
-/// [`BackendError::InvalidArgument`] で再入を拒否する
-/// （`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` は同一 ordinal・同一
-/// ストリームへの多重 capture を想定しない）。`Active` 以外の `phase`
-/// （`Poisoned`／`Retiring`）でも同様に拒否する（fail-closed。capture
-/// 開始を許してしまうと、直後の driver 呼び出しが健全でないコンテキスト
-/// 上で行われる）。
+/// `graph::run_captured_sgd_step_segment` が stream capture 開始直前に 1 回だけ呼ぶ。同一 ordinal で
+/// 既に capture 中（別スレッド・同一スレッドいずれも）なら再入を拒否する
+/// （`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` は同一 ordinal・同一ストリームへの多重 capture を想定しない）。
+/// `Active` 以外の `phase`（`Poisoned`／`Retiring`）でも拒否する（fail-closed。健全でない
+/// コンテキスト上で capture を始めさせない）。
 ///
-/// **`in_flight` ドレイン（codex-review P0 指摘対応。`invalidate_with`
-/// の retire→drain と同型のパターン）**: 本関数を呼ぶ時点で**呼び出し
-/// スレッド自身は当該 ordinal の [`CallToken`] を 1 つも保持していない
-/// 契約**とする（`graph::run_captured_sgd_step_segment` は cache miss を確認した
-/// 直後・`begin_driver_call` を呼ぶ**前**に本関数を呼ぶよう構成する）。
-/// この契約により、本関数がロック中に観測する `state.capture` を
-/// `Some(current thread)` へ設定した瞬間から、以後の他スレッドの
-/// [`begin_driver_call`] 呼び出しはすべて拒否される（新規呼び出しの
-/// 遮断）一方、**このロック取得より前に既に [`begin_driver_call`] を
-/// 通過し `in_flight` へ計上済みの呼び出し**（他スレッドが capture 開始
-/// より前にカーネル起動を予約済みだが、実際の driver 呼び出しは
-/// まだこれから行う場合）は、そのまま共有ストリームへ driver 呼び出しを
-/// 発行しうる。これを許すと、capture 開始直後に「capture 対象外の
-/// つもりだった」他スレッドのカーネル起動が graph へ意図せず混入する
-/// （`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` は「別スレッドから同一
-/// ストリームへの発行」自体を必ず防ぐ保証ではない。`begin_driver_call`
-/// doc コメント参照）。そのため `state.capture` 設定後、`state.in_flight
-/// == 0` になるまで [`Condvar`] で待ってから返す（[`CallToken::drop`]
-/// が `notify_all` する。呼び出しスレッド自身は上記契約によりこの時点で
-/// 0 件のため、待つのは常に他スレッド分のみで自己デッドロックしない）。
+/// **`in_flight` ドレイン**（`invalidate_with` の retire→drain と同型）: 呼び出しスレッド自身は当該
+/// ordinal の [`CallToken`] を 1 つも保持していない契約とする（`graph::run_captured_sgd_step_segment` は
+/// cache miss を確認した直後・`begin_driver_call` を呼ぶ**前**に本関数を呼ぶ）。`state.capture` を
+/// `Some(current thread)` へ設定した瞬間から以後の他スレッドの [`begin_driver_call`] は拒否されるが、
+/// **ロック取得より前に既に通過して `in_flight` へ計上済みの呼び出し**は共有ストリームへ driver 呼び出しを
+/// 発行しうる。これを許すと capture 対象外のつもりの他スレッドのカーネル起動が graph へ混入する
+/// （`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` は別スレッドから同一ストリームへの発行自体を防ぐ保証ではない。
+/// `begin_driver_call` の doc 参照）。そのため `state.capture` 設定後、`state.in_flight == 0` になるまで
+/// [`Condvar`] で待ってから返す（[`CallToken::drop`] が `notify_all` する。上記契約により待つのは常に
+/// 他スレッド分のみで自己デッドロックしない）。
 ///
-/// 返した [`CaptureGuard`] が drop されるまで
-/// [`is_capturing_on_current_thread`] はこのスレッドに対して `true` を
-/// 返す。
+/// 返した [`CaptureGuard`] が drop されるまで [`is_capturing_on_current_thread`] はこのスレッドに対して
+/// `true` を返す。
 pub(crate) fn begin_capture_session(ordinal: usize) -> Result<CaptureGuard, BackendError> {
-    // codex-review P1 指摘対応（イシュー #1349・PR #1390 再修正）:
-    // 本関数 doc コメント「`in_flight` ドレイン」節が要求する契約
-    // （呼び出しスレッド自身は当該 ordinal の `CallToken` を 1 つも
-    // 保持していないこと）を、ロック取得・`state.capture` 設定より前に
-    // 明示検査する。
+    // 本関数 doc の「`in_flight` ドレイン」節が要求する契約（呼び出しスレッド自身は当該 ordinal の
+    // `CallToken` を 1 つも保持していないこと）を、ロック取得・`state.capture` 設定より前に明示検査する。
     //
-    // **デッドロック経路**: `memory.rs::MemoryOps::with_host_view` は
-    // `CallToken` を保持したまま（＝ `with_driver_call` の閉じクロージャ
-    // 内で）利用者のコールバック `f` を呼ぶ。そのコールバックの中から
-    // 同じ ordinal に対して本関数が呼ばれた場合、契約検査なしでは
-    // `state.capture` を設定した直後の `while state.in_flight != 0`
-    // ドレイン待機が、まさにこの呼び出しスレッド自身が保持している
-    // 外側の `CallToken`（`f` が戻るまで解放されない）を待ち続けることに
-    // なり、`f` 自身が戻れない以上ドレインは永久に完了しない
-    // （自己デッドロック）。`has_in_flight_call_on_this_thread` は
-    // スレッドローカルな [`DRIVER_CALL_DEPTH`] のみを参照するため
-    // `state` のロックを取得する前に安全に呼べる。
+    // **デッドロック経路**: `memory.rs::MemoryOps::with_host_view` は `CallToken` を保持したまま
+    // （`with_driver_call` の閉じクロージャ内で）利用者のコールバック `f` を呼ぶ。そのコールバックから
+    // 同じ ordinal に対して本関数が呼ばれると、契約検査なしでは `state.capture` を設定した直後の
+    // `while state.in_flight != 0` ドレイン待機が、呼び出しスレッド自身が保持する外側の `CallToken`
+    // （`f` が戻るまで解放されない）を待ち続けて永久に完了しない（自己デッドロック）。
+    // `has_in_flight_call_on_this_thread` はスレッドローカルな [`DRIVER_CALL_DEPTH`] のみを参照する
+    // ため、`state` のロックを取得する前に安全に呼べる。
     if has_in_flight_call_on_this_thread(ordinal) {
         return Err(BackendError::InvalidArgument(format!(
             "begin_capture_session: ordinal {ordinal} cannot start a capture session while this \
@@ -1610,22 +1348,14 @@ pub(crate) fn begin_capture_session(ordinal: usize) -> Result<CaptureGuard, Back
         Phase::Active => {}
     }
     if let Some(owner) = state.capture {
-        // codex-review P1 指摘対応（イシュー #1349・PR #1390 再々修正）:
-        // 「このスレッド自身の再入」（真のプログラミング契約違反。
-        // `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` は同一スレッド・同一
-        // ストリームへの多重 capture を想定しない）と「別スレッドが
-        // 既に capture 中」（一過性の競合。少し待てば解消しうる）を
-        // 区別する。旧稿はいずれも `BackendError::InvalidArgument` で
-        // 返していたため、`fandhe_ai_autodiff::optim::device_store::
-        // DeviceParamStore::step` が graph capture を試みて後着になった
-        // 場合にこれを恒久的な設定誤りと誤認し、`pending` を復元せず
-        // `DeviceParamStore` を永久 poison してしまう欠陥があった
-        // （`begin_driver_call` の同型の是正〈P0 コメント「Cursor Bugbot
-        // 指摘対応」参照〉と対になる修正）。所有者が別スレッドの場合は
-        // 専用の一過性 variant [`BackendError::DeviceContextCaptureInProgress`]
-        // を返し、呼び出し元（`device_store.rs`）が pending を復元して
-        // 再試行できるようにする。所有者が自スレッド自身の場合のみ
-        // 従来どおり `InvalidArgument`（真の再入バグ）を返す。
+        // 「このスレッド自身の再入」（真のプログラミング契約違反。`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`
+        // は同一スレッド・同一ストリームへの多重 capture を想定しない）と「別スレッドが既に capture 中」
+        // （一過性の競合。少し待てば解消しうる）を区別する。いずれも `InvalidArgument` で返すと、
+        // `DeviceParamStore::step` が graph capture を試みて後着になった場合に恒久的な設定誤りと誤認し、
+        // `pending` を復元せず `DeviceParamStore` を永久 poison してしまう（`begin_driver_call` の同型の
+        // 区別と対になる）。所有者が別スレッドなら一過性の専用 variant
+        // [`BackendError::DeviceContextCaptureInProgress`] を返し、呼び出し元（`device_store.rs`）が
+        // pending を復元して再試行できるようにする。自スレッド自身の場合のみ `InvalidArgument`（真の再入バグ）。
         if owner == std::thread::current().id() {
             return Err(BackendError::InvalidArgument(format!(
                 "begin_capture_session: ordinal {ordinal} is already capturing on this thread \
@@ -1648,20 +1378,13 @@ pub(crate) fn begin_capture_session(ordinal: usize) -> Result<CaptureGuard, Back
             ))
         })?;
     }
-    // codex-review P0 再指摘対応（PR #1390 再修正。旧稿は
-    // `graph::run_captured_sgd_step_segment` が実際の
-    // `stream.begin_capture()` 成功後に別関数 `mark_capture_active` を
-    // 呼んで立てていたが、drain 完了（ここ）から `stream.begin_capture()`
-    // 呼び出しまでの間、ロックを一旦手放す窓が生じ、その間に別スレッドの
-    // `begin_buffer_release`（`state.capturing_active` 未設定のため
-    // 素通り）が `in_flight` を増減させて素通り、実際の driver capture
-    // 開始と競合しうる〈`begin_buffer_release` doc コメント「P0 再修正」
-    // の窓と同型〉）: **drain 完了と同一ロック区間内**で `capturing_active`
-    // を立てる。`in_flight == 0` をこのロックの下で確認した直後のため、
-    // この時点で存命の `BufferReleaseToken`（他スレッド分）は存在せず、
-    // 以後の `begin_buffer_release` 呼び出しは（capture 開始スレッド
-    // 自身を除き）必ずここで立てた `capturing_active` を見て駐機する
-    // （`OrdinalState::capturing_active` doc コメント参照）。
+    // `capturing_active` は **drain 完了と同一ロック区間内**で立てる。別関数で `stream.begin_capture()`
+    // 成功後に立てると、drain 完了から実際の capture 開始までロックを手放す窓が生じ、その間に別スレッドの
+    // `begin_buffer_release`（`capturing_active` 未設定のため素通り）が実際の driver capture 開始と競合しうる
+    // （`begin_buffer_release` の doc の窓と同型）。`in_flight == 0` をこのロックの下で確認した直後の
+    // ため、この時点で存命の `BufferReleaseToken`（他スレッド分）は存在せず、以後の `begin_buffer_release`
+    // は（開始スレッド自身を除き）必ずここで立てた `capturing_active` を見て駐機する
+    // （`OrdinalState::capturing_active` の doc 参照）。
     state.capturing_active = true;
     Ok(CaptureGuard { ordinal })
 }
@@ -1683,11 +1406,9 @@ pub(crate) fn is_capturing_on_current_thread(ordinal: usize) -> bool {
     state.capture == Some(std::thread::current().id())
 }
 
-/// [`begin_buffer_release`] が返す RAII トークン（codex-review P0 再指摘
-/// 対応・PR #1390）。`memory.rs::CudaBufferHandle::Drop` はこのトークンを
-/// 実際の `cudarc::driver::CudaSlice::drop`（`cuMemFreeAsync`/
-/// `cuMemFree` の発行そのもの）が完了するまで保持し続ける契約とする
-/// （[`begin_buffer_release`] doc コメント「P0 再修正」参照）。
+/// [`begin_buffer_release`] が返す RAII トークン。`memory.rs::CudaBufferHandle::Drop` は実際の
+/// `cudarc::driver::CudaSlice::drop`（`cuMemFreeAsync`/`cuMemFree` の発行そのもの）が完了する
+/// まで保持し続ける契約とする（[`begin_buffer_release`] doc「競合窓の閉じ方」参照）。
 #[derive(Debug)]
 pub(crate) struct BufferReleaseToken {
     ordinal: usize,
@@ -1717,61 +1438,26 @@ impl Drop for BufferReleaseToken {
     }
 }
 
-/// `memory.rs::CudaBufferHandle` の `Drop` 実装（codex-review P1 指摘
-/// 対応。PR #1390）が、実際に `cudarc::driver::CudaSlice::drop`
-/// （`cuMemFreeAsync`/`cuMemFree` をこのハンドルの `stream` へ直接
-/// 発行する。`memory.rs` モジュール冒頭コメント「解放は `CudaSlice` の
-/// `Drop` に一本化する」参照）を走らせる**前**に呼び、返した
+/// `memory.rs::CudaBufferHandle` の `Drop` 実装が、実際に `cudarc::driver::CudaSlice::drop`
+/// （`cuMemFreeAsync`/`cuMemFree` を `stream` へ直接発行する）を走らせる**前**に呼び、返した
 /// [`BufferReleaseToken`] を実際の解放が終わるまで保持する契約とする。
 ///
-/// **背景**: `CudaSlice::drop` は `begin_driver_call`／
-/// `begin_capture_session` の排他機構を一切経由しない（`cudarc` 側の
-/// 実装であり本クレートが介入できない）。そのため、あるスレッドが
-/// `run_captured_sgd_step_segment`（`graph.rs`）で当該 ordinal を実際に
-/// driver capture 中に、**別スレッド**が同じ ordinal 上の
-/// `DeviceBuffer`（SGD 更新区間とは無関係な、例えば古い活性化テンソル）
-/// を drop すると、その `cuMemFreeAsync` が capture 中の共有ストリームへ
-/// 直接記録されてしまい、capture 対象の graph に「本来含めるつもりの
-/// ない解放操作」が混入する（再生のたびに既に無効なポインタへ
-/// `cuMemFreeAsync` を発行する二重解放相当の破損）。
+/// **背景**: `CudaSlice::drop` は `begin_driver_call`／`begin_capture_session` の排他機構を経由しない
+/// （`cudarc` 側の実装で介入できない）。別スレッドが driver capture 中の同じ ordinal 上の `DeviceBuffer` を
+/// drop すると、その `cuMemFreeAsync` が capture 中の共有ストリームへ記録され、再生のたびに無効な
+/// ポインタを解放する。
 ///
-/// **P0 再修正（codex-review 指摘。旧稿は「待ってから戻るだけ」だった）**:
-/// 旧稿の `wait_until_not_capturing` は駐機から戻った直後にロックを
-/// 手放していたため、戻った瞬間から実際の `cuMemFreeAsync` 発行までの
-/// 間に**別の**capture セッションが開始・実際の driver capture まで
-/// 進んでしまう競合窓が残っていた。本関数はこの窓を閉じるため、
-/// 駐機が終わったら（ロックを保持したまま）[`CallToken`] と同じ
-/// `state.in_flight` カウンタへ登録してから返す。以後
-/// [`begin_capture_session`] が新たに呼ばれても、そのドレイン
-/// （`state.in_flight == 0` 待ち）は本トークンが drop される（＝実際の
-/// 解放が完了する）までブロックされるため、「駐機解除後・解放発行前」
-/// の間に新しい capture が実際に始まることはない。
+/// **競合窓の閉じ方**: 駐機から戻った直後にロックを手放すと、実際の解放発行までの間に別の capture が
+/// driver capture まで進みうる。そこで駐機後（ロックを保持したまま）[`CallToken`] と同じ `state.in_flight`
+/// へ登録してから返し、[`begin_capture_session`] のドレインが本トークンの drop まで待つようにする。
 ///
-/// **駐機条件は「実際に driver capture が進行中」（[`OrdinalState::
-/// capturing_active`]）のみ（Cursor Bugbot High 指摘対応・PR #1390
-/// 再修正）**: `state.capture` が `Some`（`begin_capture_session` の
-/// in_flight ドレイン待機中を含む）というだけでは駐機しない。`capture`
-/// だけを条件にすると、既に [`CallToken`] を保持したまま（＝
-/// `in_flight` に計上済みのまま）一時バッファを drop する別スレッドが
-/// 本関数で駐機し、一方 capture 側は当のスレッドの `in_flight` が
-/// 減るのを待ち続けるという相互待機（Cursor Bugbot 指摘のデッドロック）
-/// が生じる。`capturing_active` のみを条件にすることで、ドレイン中
-/// （driver 側はまだ capture していない）の解放は素通しし、実際に
-/// capture が進行中の区間だけを対象にする（`capturing_active` doc
-/// コメント参照）。
+/// **駐機条件は「実際に driver capture が進行中」（[`OrdinalState::capturing_active`]）のみ**:
+/// `state.capture` が `Some`（ドレイン待機中を含む）というだけで駐機すると、[`CallToken`] を保持した
+/// まま一時バッファを drop する別スレッドと capture 側のドレインが相互待機（デッドロック）になる。
+/// **capture 中のスレッド自身**は待たずに登録して返す（自己デッドロック回避。呼び出し元〈`graph.rs`〉の責務）。
 ///
-/// **capture 中のスレッド自身**からの呼び出しは待たずに即座に登録・
-/// 返す（`state.capture == Some(current thread)` の場合。同一スレッドが
-/// 自身の capture 中に意図してバッファを解放するケース〈capture 本体が
-/// テンポラリを確保・解放する場合等〉を自己デッドロックさせないため。
-/// この場合の解放は「このスレッド自身が構成している capture の一部」
-/// として cudarc の `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` 契約の範囲内
-/// であり、本関数の対象外＝呼び出し元〈`graph.rs`〉の責務とする）。
-///
-/// `Drop::drop` から呼ばれる想定のため `Result` を返さない。レジストリ・
-/// ロック取得の失敗時は他の `Drop` 実装（[`CaptureGuard::drop`]・
-/// [`CallToken::drop`]）と同じ方針で静かに諦め、`registered: false` の
-/// トークンを返す（fail-open。これ以上安全にできることがない）。
+/// `Drop::drop` から呼ばれるため `Result` を返さない。レジストリ・ロック取得の失敗時は他の `Drop` 実装と
+/// 同じく静かに諦め、`registered: false` のトークンを返す（fail-open。これ以上安全にできることがない）。
 pub(crate) fn begin_buffer_release(ordinal: usize) -> BufferReleaseToken {
     let Ok(cell) = ordinal_registry().entry(ordinal) else {
         return BufferReleaseToken {
@@ -1890,9 +1576,8 @@ pub(crate) fn begin_driver_call_waiting(
     }
 }
 
-/// [`begin_driver_call_waiting`] が別スレッドの capture を待つ分岐へ入った累計回数
-/// （イシュー #3608 の codex 指摘対応）。GB10 の並行回帰テストが「待機経路に実際に到達した」
-/// ことを観測するための診断用カウンタで、挙動には影響しない。
+/// [`begin_driver_call_waiting`] が別スレッドの capture を待つ分岐へ入った累計回数。GB10 の並行回帰
+/// テストが「待機経路に実際に到達した」ことを観測するための診断用カウンタで、挙動には影響しない。
 static FOREIGN_CAPTURE_WAIT_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -2006,56 +1691,33 @@ impl Drop for CallToken {
             state.in_flight = state.in_flight.saturating_sub(1);
             cell.1.notify_all();
         }
-        // Cursor Bugbot 指摘対応（PR #1390 再々修正）: `DRIVER_CALL_DEPTH`
-        // のネスト深度も対で減らす（`begin_driver_call` doc コメント
-        // 「# 対策」節参照）。レジストリ・ロック取得の成否に関わらず
-        // 必ず実行する（スレッドローカルであり `Mutex` poison の影響を
-        // 受けない）。
+        // `DRIVER_CALL_DEPTH` のネスト深度も対で減らす（`begin_driver_call` の doc 参照）。
+        // レジストリ・ロック取得の成否に関わらず必ず実行する（スレッドローカルであり `Mutex`
+        // poison の影響を受けない）。
         decrement_driver_call_depth(self.ordinal);
     }
 }
 
-/// 演算入口（`ops.rs` の各公開メソッド）が driver 呼び出し直前に 1 回だけ
-/// 呼ぶ（イシュー #1013 設計文書 §9 item 9「TOCTOU 回避のため事前検査を
-/// 別ステップにしない」）。
+/// 演算入口（`ops.rs` の各公開メソッド）が driver 呼び出し直前に 1 回だけ呼ぶ（検査と投入を別ステップに
+/// しない TOCTOU 回避。`docs/backend-cuda-async-execution-design.md` §9 item 9）。
 ///
-/// `resource_generations` には、当該演算が触れる全デバイスバッファ・
-/// ハンドルの [`fandhe_ai_tensor_core::buffer::DeviceBuffer::generation`]
-/// を渡す。現行世代（`ordinal` の `generation`）と 1 つでも不一致なら
-/// [`BackendError::StaleDeviceGeneration`] で拒否する（`in_flight` は
-/// 変更しない。世代不一致は「投入前」の拒否であり実行そのものが
-/// 行われないため）。
+/// `resource_generations` には当該演算が触れる全デバイスバッファ・ハンドルの
+/// [`fandhe_ai_tensor_core::buffer::DeviceBuffer::generation`] を渡す。現行世代と 1 つでも不一致なら
+/// [`BackendError::StaleDeviceGeneration`] で拒否する（「投入前」の拒否のため `in_flight` は変更しない）。
+/// 拒否条件（`phase` 優先）: `Poisoned{false}` → [`BackendError::DeviceContextPoisoned`]、
+/// `Poisoned{true}` → [`BackendError::DeviceContextUnrecoverable`]、`Retiring` →
+/// [`BackendError::DeviceContextRetiring`]。`Active` かつ世代一致なら `in_flight += 1` して [`CallToken`] を返す。
 ///
-/// 拒否条件（`phase` 優先）: `Poisoned{false}` →
-/// [`BackendError::DeviceContextPoisoned`]、`Poisoned{true}` →
-/// [`BackendError::DeviceContextUnrecoverable`]、`Retiring` →
-/// [`BackendError::DeviceContextRetiring`]。`Active` かつ世代一致なら
-/// `in_flight += 1` して [`CallToken`] を返す。
+/// **CUDA Graph capture 中の排他制御**（`docs/backend-cuda-graph-step-capture-design.md` §4.2）:
+/// `state.capture`（開始スレッドの [`std::thread::ThreadId`]）が `Some` の間、**開始スレッド以外**からの
+/// 呼び出しは [`BackendError::DeviceContextCaptureInProgress`]（一過性の競合）で拒否する（driver に触れる前の
+/// 早期拒否。`begin_sync_point_call` と同じ方針）。`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` は別スレッドの
+/// 共有ストリームへの直接カーネル起動までは防がない（driver 依存の未定義動作になりうる）ため、ホスト側で
+/// capture 完了（[`CaptureGuard`] の drop）まで一律拒否し、SGD 更新等の graph 混入を防ぐ。**開始スレッド
+/// 自身**は通す（`graph::run_captured_sgd_step_segment` の `body()` が実カーネルを起動する正常フロー）。
 ///
-/// **CUDA Graph capture 中の排他制御（イシュー #1349・codex-review P0
-/// 指摘・`docs/backend-cuda-graph-step-capture-design.md` §4.2）**:
-/// `state.capture`（capture 開始スレッドの [`std::thread::ThreadId`]）が
-/// `Some` の間、**capture を開始したスレッド以外**からの本関数呼び出しは
-/// [`BackendError::DeviceContextCaptureInProgress`] で拒否する（driver に
-/// 一切触れる前。`begin_sync_point_call` と同じ「早期拒否」方針。この
-/// variant は一過性の競合を表し `Unsupported` とは意味が異なる——
-/// Cursor Bugbot 指摘対応・PR #1390 是正。`tensor-core::device::
-/// BackendError::DeviceContextCaptureInProgress` doc コメント参照）。`CU_STREAM_
-/// CAPTURE_MODE_THREAD_LOCAL` は「capture を乱しうる driver API 呼び
-/// 出し」を capture 開始スレッドに限定する目的のモードであり、
-/// **別スレッドが同じ共有ストリームへ直接カーネル起動すること自体を
-/// driver 側が防いでくれる保証ではない**（起動する演算・driver バージョン
-/// 依存の未定義動作になりうる）。そのため本関数がホスト側で明示的に
-/// 排他する: 別スレッドの呼び出しは capture 完了（[`CaptureGuard`] の
-/// drop）まで一律拒否し、SGD 更新等が capture 中の graph へ意図せず
-/// 混入する事態を防ぐ。**capture を開始したスレッド自身**の呼び出しは
-/// 通す（`graph::run_captured_sgd_step_segment` の `body()` 実行自体が同一
-/// スレッドから `begin_driver_call` 経由で実カーネルを起動する契約の
-/// ため。再入拒否ではなく同一スレッドの正常フロー）。
-///
-/// **本関数は即時拒否の契約のまま**（イシュー #3608・設計 §8.12.5）。待たない入口が前提の
-/// 呼び出し元（graph.rs・`captured_segment_key`・`begin_device_chain_scope`）はこちらを使う。
-/// チェーン外の通常操作の入口は待ち型の [`begin_driver_call_waiting`] を使う。
+/// **本関数は即時拒否の契約**。待たない入口が前提の呼び出し元（graph.rs・`captured_segment_key`・
+/// `begin_device_chain_scope`）はこちらを、チェーン外の通常操作の入口は待ち型の [`begin_driver_call_waiting`] を使う。
 pub(crate) fn begin_driver_call(
     ordinal: usize,
     resource_generations: &[u64],
@@ -2092,29 +1754,18 @@ pub(crate) fn begin_driver_call(
         && owner != std::thread::current().id()
         && !has_in_flight_call_on_this_thread(ordinal)
     {
-        // Cursor Bugbot 指摘対応（PR #1390 再々修正）: このスレッドが
-        // `ordinal` 上で既に `CallToken` を 1 つ以上保持している
-        // （`DRIVER_CALL_DEPTH` 参照）場合はこの拒否をスキップする。
-        // これは「ネストした `with_driver_call` 呼び出し」（`gemm.rs::
-        // CudaGemm::with_driver_call` 等が `ops.rs` の排他区間の内側で
-        // 二重に `begin_driver_call` を呼ぶ経路）が、別スレッドが
-        // ちょうど `begin_capture_session` の drain 待機に入った直後の
-        // 窓で不当に拒否され、`begin_capture_session` が正当に待って
-        // いる in-flight 作業自体を失敗させてしまう欠陥（Cursor Bugbot
-        // 指摘「Nested GEMM lock fails in-flight work」）の是正。
-        // poison／世代検査（このガードより前）はスキップしない。
+        // このスレッドが `ordinal` 上で既に `CallToken` を 1 つ以上保持している
+        // （`DRIVER_CALL_DEPTH` 参照）場合はこの拒否をスキップする。ネストした `with_driver_call`
+        // 呼び出し（`gemm.rs::CudaGemm::with_driver_call` 等が `ops.rs` の排他区間の内側で二重に
+        // `begin_driver_call` を呼ぶ経路）が、別スレッドが `begin_capture_session` の drain 待機に
+        // 入った直後の窓で不当に拒否され、drain が正当に待っている in-flight 作業自体を失敗させて
+        // しまうため。poison／世代検査（このガードより前）はスキップしない。
         //
-        // Cursor Bugbot 指摘対応（PR #1390 是正）: 旧稿は
-        // `BackendError::Unsupported` を返していたが、この variant は
-        // 「恒久的な未実装・設定誤り」を意味する契約（`captured_segment_key`
-        // の legacy stream 判定等）で使われるため、`fandhe_ai_autodiff::
-        // optim::device_store::DeviceParamStore::step` の graph 可用性
-        // 問い合わせがこの一過性の競合（別スレッドが capture 中なだけ）を
-        // 恒久的失敗と誤認して `DeviceParamStore` を永久 poison してしまう
-        // 欠陥があった（関連: `ops.rs::CudaBackendOps::captured_segment_key`・
-        // `device_store.rs` の該当 `match`）。専用の `BackendError::
-        // DeviceContextCaptureInProgress` variant（`tensor-core::device`）を
-        // 返すことで、恒久的失敗と型レベルで区別できるようにする。
+        // 拒否時の variant は `BackendError::Unsupported`（恒久的な未実装・設定誤りの契約）ではなく
+        // `DeviceContextCaptureInProgress`（一過性の競合）にする。`Unsupported` だと
+        // `DeviceParamStore::step` の graph 可用性問い合わせ（`ops.rs::CudaBackendOps::
+        // captured_segment_key`・`device_store.rs` の該当 `match`）が別スレッドの capture 中という
+        // だけの状態を恒久的失敗と誤認し、`DeviceParamStore` を永久 poison してしまう。
         return Err(BackendError::DeviceContextCaptureInProgress { ordinal });
     }
     let current_generation = state.generation;
@@ -2129,11 +1780,8 @@ pub(crate) fn begin_driver_call(
         });
     }
     state.in_flight += 1;
-    // Cursor Bugbot 指摘対応（PR #1390 再々修正）: `DRIVER_CALL_DEPTH`
-    // をロック解放後に更新すると、他スレッドから見た `in_flight` と
-    // このスレッドから見た「自分のネスト深度」の更新順序に意味は
-    // ないため、ロック区間の外（drop 後）で構わない（`DRIVER_CALL_DEPTH`
-    // はスレッドローカルであり `state` の排他制御と独立）。
+    // `DRIVER_CALL_DEPTH` はスレッドローカルで `state` の排他制御と独立のため、ロック区間の外
+    // （drop 後）で更新してよい（他スレッドから見た `in_flight` との更新順序に意味はない）。
     increment_driver_call_depth(ordinal);
     Ok(CallToken {
         ordinal,
@@ -2141,43 +1789,25 @@ pub(crate) fn begin_driver_call(
     })
 }
 
-/// `CudaGemm`（`gemm.rs`）・`CudaWmmaGemm`（`gemm_wmma.rs`）・
-/// `CudaMmaGemm`（`gemm_mma.rs`）・`CudaMmaTf32Gemm`（`gemm_mma_tf32.rs`）・
-/// `CudaMmaTf32x3Gemm`（`gemm_mma_tf32x3.rs`）・`CudaTranspose`
-/// （`transpose.rs`）が公開 driver 呼び出し系メソッド（H2D 転送・確保・
-/// カーネル起動・D2H readback）を CUDA Graph capture 排他へ参加させる
-/// 共通ヘルパー（codex-review P0 指摘対応・PR #1390 再々修正。
-/// `gemm.rs::CudaGemm::with_driver_call` を汎化し重複実装を避ける）。
+/// `CudaGemm`（`gemm.rs`）・`CudaWmmaGemm`・`CudaMmaGemm`・`CudaMmaTf32Gemm`・`CudaMmaTf32x3Gemm`・
+/// `CudaTranspose`（`transpose.rs`）が公開 driver 呼び出し系メソッド（H2D 転送・確保・カーネル
+/// 起動・D2H readback）を CUDA Graph capture 排他へ参加させる共通ヘルパー。
 ///
-/// これらの構造体の公開低レベル API はいずれも `CudaBackendOps`
-/// （`ops.rs`）を経由せず crate 外から直接呼び出せるベンチ・診断専用の
-/// 入口であり（`gemm.rs::CudaGemm::upload_f32` ドキュメンテーション
-/// コメント「PyTorch 参照計測」参照）、従来はこれらの呼び出しが
-/// `begin_driver_call` の capture 排他検査を一切通らず、共有ストリームへ
-/// 直接転送・確保・カーネル起動を発行していた（別スレッドが SGD capture
-/// 中でも拒否されず、drain・拒否を迂回して一時バッファ等の無関係な操作が
-/// graph に混入しうる欠陥。codex-review 指摘）。本ヘルパーを各公開
-/// エントリの本体先頭で呼ぶことで、直接構築・`ops.rs` 経由いずれの
-/// 呼び出し経路でも同じ排他区間を通るようにする。
+/// これらの公開低レベル API は `CudaBackendOps`（`ops.rs`）を経由せず crate 外から直接呼べる
+/// ベンチ・診断専用の入口（`gemm.rs::CudaGemm::upload_f32` の doc「PyTorch 参照計測」参照）で、
+/// capture 排他検査を通らないと、別スレッドが SGD capture 中でも拒否されず、一時バッファ等の
+/// 無関係な操作が graph に混入しうる。各公開エントリの本体先頭で本ヘルパーを呼ぶことで、直接構築・
+/// `ops.rs` 経由いずれの経路でも同じ排他区間を通る。
 ///
-/// `resource_generations` は空スライス固定（`gemm.rs::CudaGemm::
-/// with_driver_call` doc コメントと同じ理由。呼び出し元がホスト
-/// `&[f32]`／`&[f16]` 引数のみを読み書きし、呼び出しを跨いで生存する
-/// 既存 `DeviceBuffer` を検査対象に持たないため）。
+/// `resource_generations` は空スライス固定（呼び出し元はホスト `&[f32]`／`&[f16]` 引数のみを読み書きし、
+/// 呼び出しを跨いで生存する既存 `DeviceBuffer` を検査対象に持たないため）。`f` より先に [`CallToken`] を
+/// 束縛することで、Rust の drop 順序（宣言の逆順）により `f` 内部で確保するデバイスバッファの解放が必ず
+/// このトークンの生存区間の内側で起こる。
 ///
-/// `f` の呼び出しより先に [`CallToken`] を束縛することで、Rust の drop
-/// 順序（宣言の逆順）により `f` 内部で確保するデバイスバッファの解放が
-/// 必ずこのトークンの生存区間の内側で起こる（`with_driver_call` doc
-/// コメント「解放」節と同じ設計判断）。
-///
-/// **ネスト経路（Cursor Bugbot 指摘対応）**: `ops.rs::CudaBackendOps::
-/// with_driver_call` が既に確立した排他区間の内側から本関数が呼ばれる
-/// 経路（`ops.rs::CudaBackendOps::gemm` の `Tf32`／`Tf32x3` 分岐）が
-/// 実在する。この場合 [`begin_driver_call`] は [`DRIVER_CALL_DEPTH`]
-/// によりこのスレッドの既存 in-flight 作業を検出し、別スレッドが
-/// ちょうど capture を開始した直後の窓でも不当に拒否しない
-/// （[`begin_driver_call`] doc コメント「CUDA Graph capture 中の排他
-/// 制御」節参照）。
+/// **ネスト経路**: `ops.rs::CudaBackendOps::with_driver_call` の排他区間の内側から本関数が呼ばれる経路
+/// （`CudaBackendOps::gemm` の `Tf32`／`Tf32x3` 分岐）がある。この場合 [`begin_driver_call`] は
+/// [`DRIVER_CALL_DEPTH`] によりこのスレッドの既存 in-flight 作業を検出し、別スレッドが capture を開始した
+/// 直後の窓でも不当に拒否しない（[`begin_driver_call`] の doc「CUDA Graph capture 中の排他制御」節参照）。
 pub(crate) fn with_driver_call<T>(
     ordinal: usize,
     f: impl FnOnce() -> Result<T, CudaError>,
@@ -2224,28 +1854,20 @@ pub(crate) fn observe_driver_result<T>(
     result
 }
 
-/// [`observe_driver_result`] の `CudaError` 版（イシュー #1013 設計文書
-/// §9 item 7・本 PR #1064 の Phase C 結線）。
+/// [`observe_driver_result`] の `CudaError` 版。
 ///
-/// `ops.rs`／`memory.rs` の演算入口は、内部の `gemm.rs`／`elementwise.rs`／
-/// `softmax.rs`／`rmsnorm.rs`／`sgd.rs` の起動 API から
-/// `Result<T, CudaError>` を受け取る（これらは `?` により
-/// `cudarc::driver::result::DriverError` を必ず [`CudaError::Driver`] へ
-/// 変換する契約。`error.rs` の `impl From<DriverError> for CudaError`
-/// 参照）。本関数はその境界で 1 回だけ呼び、`CudaError::Driver(e)` のみを
-/// [`observe_driver_result`] へ委譲して分類・poison 化する
-/// （`CudaError::Driver` 以外の variant は driver 呼び出し由来ではない
-/// ため素通しする）。
+/// `ops.rs`／`memory.rs` の演算入口は、内部の起動 API（`gemm.rs`／`elementwise.rs`／`softmax.rs`／
+/// `rmsnorm.rs`／`sgd.rs`）から `Result<T, CudaError>` を受け取る（`?` により
+/// `cudarc::driver::result::DriverError` は必ず [`CudaError::Driver`] へ変換される。
+/// `error.rs` の `impl From<DriverError> for CudaError` 参照）。本関数はその境界で 1 回だけ呼び、
+/// `CudaError::Driver(e)` のみを [`observe_driver_result`] へ委譲して分類・poison 化する
+/// （それ以外の variant は driver 呼び出し由来ではないため素通しする）。
 ///
-/// `?` チェーンは最初に失敗した 1 回の driver 呼び出しで早期 return する
-/// ため（本クレート全体の契約。個々の `.launch()`／`clone_htod`／
-/// `clone_dtoh`／`synchronize()` はいずれも `?` で直結している）、演算
-/// 内部で複数回の driver 呼び出しが起きても、呼び出し元まで伝播する
-/// `CudaError` は常にその「最初に失敗した 1 回」を表す。したがって
-/// 演算入口で 1 個の [`CallToken`]（`begin_driver_call` で 1 回だけ取得）
-/// に対して本関数を 1 回呼ぶだけで、個々の内部呼び出しをすべて
-/// `observe_driver_result` でラップした場合と同じ分類結果が得られる
-/// （成功した先行呼び出しは `Ok` のため観測しても副作用がない）。
+/// `?` チェーンは最初に失敗した 1 回の driver 呼び出しで早期 return するため、演算内部で複数回
+/// driver 呼び出しが起きても、伝播する `CudaError` は常に「最初に失敗した 1 回」を表す。
+/// したがって演算入口で 1 個の [`CallToken`]（`begin_driver_call` で 1 回だけ取得）に対して本関数を
+/// 1 回呼ぶだけで、個々の内部呼び出しをすべて `observe_driver_result` でラップした場合と同じ
+/// 分類結果が得られる（成功した先行呼び出しは `Ok` のため観測しても副作用がない）。
 pub(crate) fn observe_cuda_result<T>(
     ordinal: usize,
     token: &CallToken,
@@ -2263,8 +1885,7 @@ pub(crate) fn observe_cuda_result<T>(
     }
 }
 
-/// [`observe_cuda_result`] の「値を消費しない」版（codex-review P0
-/// 指摘・PR #1064 追補）。
+/// [`observe_cuda_result`] の「値を消費しない」版。
 ///
 /// `pool.rs::ReleaseCacheError` のように、driver 呼び出しの失敗を
 /// `CudaError` 単体ではなく他のコンテキスト情報（`ReleasePhase` 等）と
@@ -2387,25 +2008,18 @@ fn classify_cuda_result(err: &cudarc::driver::result::DriverError) -> ResultClas
     }
 }
 
-/// [`classify_cuda_result`] を呼び出し元（`gemm_auto.rs::CudaGemmAuto::new`
-/// 等）へ公開する薄いラッパー（イシュー #1703・PR #1797 codex-review
-/// 指摘対応）。
+/// [`classify_cuda_result`] を呼び出し元（`gemm_auto.rs::CudaGemmAuto::new` 等）へ公開する
+/// 薄いラッパー。
 ///
-/// `CudaGemmAuto::new` は WMMA／MMA サブカーネルの構築失敗時、sticky な
-/// `CudaError::Driver`（load_module/load_function 経由）のみを `Self::new`
-/// 自体の `Err` として伝播し、それ以外（`OperationLocal` 分類の
-/// `CUDA_ERROR_OUT_OF_MEMORY`／`CUDA_ERROR_NO_BINARY_FOR_GPU`／
-/// `CUDA_ERROR_INVALID_PTX` 等）は従来どおり `wmma`/`mma` を `None` として
-/// fail-soft に握り潰し `run_f16` を tiled へフォールバックさせる必要が
-/// ある。両者を区別せず全ての `CudaError::Driver` を即座に `Err` へ倒すと、
-/// 本来 `None` キャッシュすべき operation-local な構築失敗（例:
-/// 特定 GPU アーキテクチャ向け PTX が生成できない環境）でも
-/// `cached_gemm_auto`（`context_cache`）へキャッシュされず、
-/// `TypedOps<f16>::gemm` の呼び出しのたびに `CudaGemmAuto::new` が
-/// 再試行され、失敗するたびに NVRTC フルコンパイルを再実行してしまう
-/// （性能劣化。Cursor Bugbot 指摘）。本関数は `classify_cuda_result` と
-/// 同じ分類ロジックを再利用することで、この区別の重複実装・分岐先の
-/// ドリフトを避ける。
+/// `CudaGemmAuto::new` は WMMA／MMA サブカーネルの構築失敗時、sticky な `CudaError::Driver`
+/// （load_module/load_function 経由）のみを `Self::new` 自体の `Err` として伝播し、それ以外
+/// （`OperationLocal` 分類の `CUDA_ERROR_OUT_OF_MEMORY`／`CUDA_ERROR_NO_BINARY_FOR_GPU`／
+/// `CUDA_ERROR_INVALID_PTX` 等）は `wmma`/`mma` を `None` として fail-soft に握り潰し、`run_f16` を
+/// tiled へフォールバックさせる必要がある。両者を区別せず全ての `CudaError::Driver` を即座に
+/// `Err` へ倒すと、本来 `None` キャッシュすべき operation-local な構築失敗でも
+/// `cached_gemm_auto`（`context_cache`）へキャッシュされず、`TypedOps<f16>::gemm` の呼び出しの
+/// たびに NVRTC フルコンパイルが再実行される（性能劣化）。本関数は `classify_cuda_result` の
+/// 分類ロジックを再利用し、この区別の重複実装・分岐先のドリフトを避ける。
 pub(crate) fn is_sticky_driver_error(err: &cudarc::driver::result::DriverError) -> bool {
     classify_cuda_result(err) == ResultClass::Sticky
 }
@@ -2440,19 +2054,14 @@ fn invalidate_with(
     // Condvar でその完了を待つ（drain 中に別スレッドが invalidate を
     // 呼んでも二重に実処理プローブを走らせない）。
     //
-    // Cursor Bugbot 指摘（PR #1064）: 待機側が `Retiring` の完了を待った
-    // 後、単純にループの先頭へ戻って `state.phase` を再マッチすると、
-    // 先行呼び出しが回復に成功して `Active` へ戻った直後の状態を
-    // 「新規の Active」と誤認し、待機側自身が③（新たな retire の所有者）
-    // へ遷移してしまう。これは 1 回の `invalidate` 要求ストームに対して
-    // 世代を 2 回進めてしまい、直後（1 回目の回復で正しくなったはず）の
-    // ハンドル・バッファを再び stale 世代にしてしまう欠陥だった。設計文書
-    // `docs/backend-cuda-async-execution-design.md` §5 item 4a②の契約
-    // 「待機側は先行呼び出しが確定させた結果をそのまま返して終了する
-    // （③へ遷移して所有権を新たに得ることはない）」に従い、`Retiring` を
-    // 一度でも観測した呼び出しは `became_waiter` を立てて待機専用の経路へ
-    // 固定し、ループを抜けたあとは新規 retire の所有者にはならず、先行
-    // 呼び出しが残した最終状態をそのまま Ok/Err に変換して return する。
+    // 待機側が `Retiring` の完了を待った後に単純にループ先頭へ戻って `state.phase` を再マッチすると、
+    // 先行呼び出しが回復に成功して `Active` へ戻った直後の状態を「新規の Active」と誤認し、
+    // 待機側自身が③（新たな retire の所有者）へ遷移してしまう。1 回の `invalidate` 要求ストームで
+    // 世代が 2 回進み、直後のハンドル・バッファを再び stale 世代にする。設計文書
+    // `docs/backend-cuda-async-execution-design.md` §5 item 4a②の契約「待機側は先行呼び出しが
+    // 確定させた結果をそのまま返して終了する（③へ遷移して所有権を新たに得ることはない）」に従い、
+    // `Retiring` を一度でも観測した呼び出しは `became_waiter` を立てて待機専用の経路へ固定し、
+    // ループを抜けたあとは先行呼び出しが残した最終状態をそのまま Ok/Err に変換して return する。
     let mut became_waiter = false;
     let mut state = cell.0.lock().map_err(|e| {
         BackendError::DeviceContextPoisoned(format!(
@@ -2656,13 +2265,10 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second), "同一 Arc を共有するはず");
     }
 
-    /// codex-review 指摘の回帰テスト（イシュー #929 PR #946）: 同一
-    /// `ordinal` への並行初回呼び出しは `build` を single-flight で
-    /// 直列化し、二重実行しない（旧実装は「先にロック外で build し登録は
-    /// 先着 1 件のみ採用」という楽観的方式のため、同時ミス時に `build` が
-    /// 複数回実行されうる欠陥があった）。`build` 内にスリープを挟んで
-    /// 2 スレッドの実行区間を重ねさせ、それでも `build` が 1 回しか
-    /// 呼ばれないことを確認する。
+    /// 回帰テスト: 同一 `ordinal` への並行初回呼び出しは `build` を single-flight で直列化し、
+    /// 二重実行しない（ロック外で build して先着 1 件のみ採用する楽観的方式だと、同時ミス時に
+    /// `build` が複数回実行されうる）。`build` 内にスリープを挟んで 2 スレッドの実行区間を重ねさせ、
+    /// それでも `build` が 1 回しか呼ばれないことを確認する。
     #[test]
     fn get_or_build_single_flights_concurrent_misses() {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -2764,13 +2370,10 @@ mod tests {
         Mutex::new(HashMap::new())
     }
 
-    /// codex-review 指摘の回帰テスト（イシュー #1020 PR #1061。
-    /// `context_cache.rs:146` 付近）: [`get_or_build_weak`] はキャッシュ
-    /// 自体が値を強参照しないため、呼び出し元が返り値の `Arc` を drop
-    /// すれば値は破棄される（＝「利用者が全ハンドルを drop すれば
-    /// context・プールも解放される」ライフサイクル契約）。`get_or_build`
-    /// （`Arc` 保持版）ではこの `Arc::downgrade` した `Weak` は破棄後に
-    /// 必ず `upgrade` が `None` になる。
+    /// 回帰テスト: [`get_or_build_weak`] はキャッシュ自体が値を強参照しないため、呼び出し元が
+    /// 返り値の `Arc` を drop すれば値は破棄される（「利用者が全ハンドルを drop すれば
+    /// context・プールも解放される」ライフサイクル契約）。`get_or_build`（`Arc` 保持版）では
+    /// この `Arc::downgrade` した `Weak` は破棄後に必ず `upgrade` が `None` になる。
     #[test]
     fn get_or_build_weak_does_not_keep_value_alive() {
         let cache = fresh_weak_cache::<u32>();
@@ -2853,11 +2456,9 @@ mod tests {
         );
     }
 
-    /// 死んだエントリの刈り取り（codex-review 指摘。イシュー #1020
-    /// PR #1061）: 異なるキーのエントリが死んでも生存中のエントリには
-    /// 影響しない。かつ、別キーへの呼び出しをきっかけに死んだエントリが
-    /// 外側 `HashMap` から取り除かれる（マップサイズの回帰確認。
-    /// [`get_or_build_weak`] 冒頭コメント「外側ロック取得時に...刈り取る」
+    /// 死んだエントリの刈り取り: 異なるキーのエントリが死んでも生存中のエントリには影響しない。
+    /// かつ、別キーへの呼び出しをきっかけに死んだエントリが外側 `HashMap` から取り除かれる
+    /// （マップサイズの回帰確認。[`get_or_build_weak`] 冒頭コメント「外側ロック取得時に...刈り取る」
     /// 参照）。
     #[test]
     fn get_or_build_weak_prunes_dead_entries_on_other_key_access() {
@@ -2895,16 +2496,12 @@ mod tests {
         assert!(matches!(err, CudaError::ContextCacheUnavailable { .. }));
     }
 
-    /// codex-review 指摘の回帰テスト（イシュー #1020 PR #1061。
-    /// `context_cache.rs:251` 相当）: `CudaDevice::new`／`CudaGemm::new`
-    /// は `pub` であり、`cached_device` を経由しない呼び出し元は同一
-    /// `ordinal` に対して複数の `CudaContext` を生成できる。ordinal のみ
-    /// をキーにしていた旧実装では、後から作られた `CudaContext`（デバイス
-    /// `B`）の `cached_allocator` 呼び出しが先に作られた `CudaContext`
-    /// （デバイス `A`）の `CudaAllocator` をヒットしてしまい、`A` の
-    /// `stream`／`ctx` を `B` の演算へ渡す context 不一致を招いていた。
-    /// [`ContextKey`] 導入後は同じ ordinal でも異なる `CudaContext` は
-    /// 別エントリになる（＝それぞれ自分の `CudaContext` に紐づく
+    /// 回帰テスト: `CudaDevice::new`／`CudaGemm::new` は `pub` であり、`cached_device` を経由しない
+    /// 呼び出し元は同一 `ordinal` に対して複数の `CudaContext` を生成できる。ordinal のみを
+    /// キーにすると、後から作られた `CudaContext`（デバイス `B`）の `cached_allocator` 呼び出しが
+    /// 先に作られた `CudaContext`（デバイス `A`）の `CudaAllocator` をヒットし、`A` の
+    /// `stream`／`ctx` を `B` の演算へ渡す context 不一致を招く。[`ContextKey`] により同じ ordinal でも
+    /// 異なる `CudaContext` は別エントリになる（それぞれ自分の `CudaContext` に紐づく
     /// `CudaAllocator` を持つ）ことを実 CUDA デバイスで検証する。
     ///
     /// 実機（CUDA トールキット・GPU）依存のため通常 CI では実行しない
@@ -3042,10 +2639,9 @@ mod poison_state_tests {
         );
     }
 
-    /// [`is_sticky_driver_error`] が `classify_cuda_result` と同じ分類結果を
-    /// 返すことを確認する（イシュー #1703・PR #1797 Cursor Bugbot 指摘。
-    /// `gemm_auto.rs::CudaGemmAuto::new` が本関数経由で sticky／
-    /// operation-local を区別する契約の直接検証）。
+    /// [`is_sticky_driver_error`] が `classify_cuda_result` と同じ分類結果を返すことを確認する
+    /// （`gemm_auto.rs::CudaGemmAuto::new` が本関数経由で sticky／operation-local を区別する
+    /// 契約の直接検証）。
     #[test]
     fn is_sticky_driver_error_matches_classify_cuda_result() {
         assert!(is_sticky_driver_error(&sticky_err()));
@@ -3133,9 +2729,7 @@ mod poison_state_tests {
              （ops.rs／memory.rs の境界結線が観測する形そのもの）"
         );
 
-        // 演算入口の P0 契約: poison 後の次回呼び出しは `begin_driver_call`
-        // が fail-closed に拒否する（PR #1064・`sgd.rs:180` codex-review
-        // P0 指摘への対応そのもの）。
+        // 演算入口の契約: poison 後の次回呼び出しは `begin_driver_call` が fail-closed に拒否する。
         let rejected = begin_driver_call(ordinal, &[0]);
         assert!(matches!(
             rejected,
@@ -3143,8 +2737,7 @@ mod poison_state_tests {
         ));
     }
 
-    /// [`observe_cuda_error_ref`] の回帰テスト（codex-review P0 指摘・
-    /// `ops.rs:1117` 相当・PR #1064 追補）: `pool.rs::ReleaseCacheError`
+    /// [`observe_cuda_error_ref`] の回帰テスト: `pool.rs::ReleaseCacheError`
     /// のように `CudaError` を他の情報（フェーズ識別子等）と組にして
     /// 保持する独自エラー型からでも、`&CudaError` を取り出して渡せば
     /// 同じ分類・poison 化が行われることを確認する（値を消費しないため
@@ -3434,38 +3027,19 @@ mod poison_state_tests {
         assert_eq!(current_generation(isolated), 0);
     }
 
-    /// Cursor Bugbot 指摘（PR #1064・`context_cache.rs:679` 相当）の
-    /// 回帰テスト: 並行 `invalidate` 要求のうち、先に `Retiring` を観測
-    /// して待機した側（waiter）は、所有者（owner）が回復を確定させた後に
-    /// 自ら新たな所有者へ遷移して 2 回目の retire/probe を走らせては
-    /// ならない。これが起きると 1 回の要求ストームで `generation` が
-    /// 2 回進んでしまい、1 回目の回復で正しくなったはずのハンドルを
-    /// 再び stale 世代にしてしまう。
+    /// 回帰テスト: 並行 `invalidate` 要求のうち、先に `Retiring` を観測して待機した側（waiter）は、
+    /// 所有者（owner）が回復を確定させた後に自ら新たな所有者へ遷移して 2 回目の retire/probe を
+    /// 走らせてはならない（1 回の要求ストームで `generation` が 2 回進み、1 回目の回復で正しく
+    /// なったハンドルを再び stale 世代にしてしまうため）。
     ///
-    /// `std::thread::scope` で owner／waiter を同時に起動する。owner の
-    /// `sync` クロージャ内でチャネル通知した後、`OrdinalState::
-    /// retiring_waiters`（waiter 自身の `invalidate_with` 呼び出しが
-    /// `Phase::Retiring` を観測し `Condvar::wait` で実際に駐機した
-    /// ことを示す明示カウンタ）が 1 になるまでポーリングしてから owner
-    /// の sync を完了させる。
-    ///
-    /// CI 実測で間欠的に FAILED（イシュー #1064 追補）: 旧実装は
-    /// waiter 側で `Phase::Retiring` を別途ポーリングしてから
-    /// `invalidate_with` を呼んでいたが、「ポーリングが `Retiring` を
-    /// 観測する」タイミングと「waiter 自身の `invalidate_with` 呼び出しが
-    /// 実際に `Phase::Retiring` を観測して `wait` に入る」タイミングは
-    /// 別々のロック取得であり、両者の間に owner が sync/probe を完了
-    /// させてしまうと waiter の `invalidate_with` 呼び出しは
-    /// `Phase::Active` を最初から観測し、became_waiter とはならず
-    /// **自ら新たな所有者になってしまう**（`Condvar` は「現在待機中の
-    /// スレッド数」を問い合わせる API を持たないため、外側からの
-    /// ポーリングだけでは「waiter の呼び出しが `wait` に入った」ことを
-    /// 判定できなかった）。`retiring_waiters` は waiter の
-    /// `invalidate_with` 呼び出し自身が `wait` へ入る直前に増分する
-    /// ため、これをポーリングすれば「waiter は必ず `Phase::Retiring` を
-    /// 観測して `wait` に入った」ことを取りこぼしなく判定できる
-    /// （`OrdinalState::retiring_waiters` ドキュメンテーションコメント
-    /// 参照）。
+    /// `std::thread::scope` で owner／waiter を同時に起動する。owner の `sync` クロージャ内で
+    /// チャネル通知した後、`OrdinalState::retiring_waiters`（waiter 自身の `invalidate_with` が
+    /// `Phase::Retiring` を観測し `Condvar::wait` で実際に駐機したことを示す明示カウンタ）が 1 に
+    /// なるまでポーリングしてから owner の sync を完了させる。外側から waiter を別途ポーリング
+    /// するだけでは、waiter 自身の呼び出しが `wait` に入る前に owner が完了し、waiter が
+    /// `Phase::Active` を観測して自ら新たな所有者になりうる（`Condvar` は待機スレッド数を問い合わせる
+    /// API を持たない）。`retiring_waiters` は `wait` へ入る直前に増分されるため取りこぼしなく判定
+    /// できる（`OrdinalState::retiring_waiters` の doc 参照）。
     #[test]
     fn invalidate_with_concurrent_waiter_does_not_become_a_new_owner() {
         use std::sync::mpsc;
@@ -3899,16 +3473,12 @@ mod poison_state_tests {
         );
     }
 
-    /// codex-review P1 指摘対応（イシュー #1349・PR #1390 再々修正）:
-    /// **別スレッド**が既に capture 中の場合、`begin_capture_session` は
-    /// 一過性の `BackendError::DeviceContextCaptureInProgress` を返す
-    /// べきで、`InvalidArgument`（恒久的な設定誤り）を返してはならない
-    /// （`fandhe_ai_autodiff::optim::device_store::DeviceParamStore::step`
-    /// がこの一過性の競合を恒久的失敗と誤認して `pending` を復元せず
-    /// ストアを永久 poison する欠陥があった。`begin_capture_session`
-    /// doc コメント「codex-review P1 指摘対応」節参照）。上記
-    /// `begin_capture_session_rejects_reentrant_capture_on_same_ordinal`
-    /// （同一スレッドの再入）とは対照的なケース。
+    /// **別スレッド**が既に capture 中の場合、`begin_capture_session` は一過性の
+    /// `BackendError::DeviceContextCaptureInProgress` を返すべきで、`InvalidArgument`（恒久的な
+    /// 設定誤り）を返してはならない（`DeviceParamStore::step` が一過性の競合を恒久的失敗と誤認して
+    /// `pending` を復元せずストアを永久 poison するため。`begin_capture_session` の doc 参照）。
+    /// 上記 `begin_capture_session_rejects_reentrant_capture_on_same_ordinal`（同一スレッドの再入）
+    /// とは対照的なケース。
     #[test]
     fn begin_capture_session_from_other_thread_returns_capture_in_progress_not_invalid_argument() {
         let ordinal = unique_ordinal();
@@ -3931,17 +3501,12 @@ mod poison_state_tests {
         drop(guard);
     }
 
-    /// Cursor Bugbot High 指摘対応（イシュー #1349・PR #1390 再々修正
-    /// 「Nested GEMM lock fails in-flight work」）: `ops.rs::
-    /// CudaBackendOps::with_driver_call` の排他区間内から `gemm.rs::
-    /// CudaGemm::with_driver_call`（`gemm_wmma.rs` 等の sub-struct も
-    /// 同型）が二重に `begin_driver_call` を呼ぶネスト経路で、別スレッド
-    /// が `begin_capture_session` の in_flight ドレイン待機に入った
-    /// 直後の窓でも、ネストした（＝このスレッドが既に `CallToken` を
-    /// 保持している）呼び出しは `DeviceContextCaptureInProgress` で
-    /// 拒否されず成功し続けるはず（`DRIVER_CALL_DEPTH` 機構。
-    /// `begin_driver_call` doc コメント「CUDA Graph capture 中の排他
-    /// 制御」節参照）。
+    /// `ops.rs::CudaBackendOps::with_driver_call` の排他区間内から
+    /// `gemm.rs::CudaGemm::with_driver_call`（`gemm_wmma.rs` 等の sub-struct も同型）が二重に
+    /// `begin_driver_call` を呼ぶネスト経路では、別スレッドが `begin_capture_session` の
+    /// in_flight ドレイン待機に入った直後の窓でも、ネストした（このスレッドが既に `CallToken` を
+    /// 保持している）呼び出しは `DeviceContextCaptureInProgress` で拒否されず成功し続けるはず
+    /// （`DRIVER_CALL_DEPTH` 機構。`begin_driver_call` の doc「CUDA Graph capture 中の排他制御」節参照）。
     #[test]
     fn begin_driver_call_allows_nested_call_from_thread_with_existing_in_flight_token_even_while_another_thread_drains()
      {
@@ -4148,10 +3713,9 @@ mod poison_state_tests {
     /// `false` を返す——これは `begin_sync_point_call`（同期点の早期
     /// 拒否判定）が別スレッドを対象にしない、という**この関数専用**の
     /// 契約であり、別スレッドの driver 呼び出し一般が野放しという意味
-    /// ではない（codex-review P0 指摘対応で `begin_driver_call` 自体が
-    /// 別途、capture 中は capture 開始スレッド以外を一律拒否するように
-    /// なった。上記 `begin_driver_call_rejects_other_thread_while_
-    /// capturing` 参照。design doc §4.2 追記）。
+    /// ではない（`begin_driver_call` 自体が別途、capture 中は capture 開始スレッド以外を
+    /// 一律拒否する。上記 `begin_driver_call_rejects_other_thread_while_capturing` 参照。
+    /// design doc §4.2）。
     #[test]
     fn is_capturing_on_current_thread_is_thread_local() {
         let ordinal = unique_ordinal();
@@ -4190,17 +3754,12 @@ mod poison_state_tests {
         }
     }
 
-    /// codex-review P0 指摘（イシュー #1349）: capture 中は capture を
-    /// 開始したスレッド以外からの `begin_driver_call` を拒否し、共有
-    /// ストリームへの意図しないカーネル起動混入を防ぐ（`design doc`
-    /// §4.2 追記）。
-    ///
-    /// Cursor Bugbot 指摘対応（PR #1390 是正）: 拒否時の variant は
-    /// `BackendError::DeviceContextCaptureInProgress`（一過性の競合。
-    /// `tensor-core::device::BackendError` doc コメント参照）であり、
-    /// `Unsupported`（恒久的な未実装・設定誤り）ではない——呼び出し元
-    /// （`DeviceParamStore::step`）がこの一過性の競合を恒久的失敗と誤認
-    /// してストアを永久 poison する欠陥を避けるための型的区別。
+    /// capture 中は capture を開始したスレッド以外からの `begin_driver_call` を拒否し、共有
+    /// ストリームへの意図しないカーネル起動混入を防ぐ（design doc §4.2）。拒否時の variant は
+    /// `BackendError::DeviceContextCaptureInProgress`（一過性の競合。`tensor-core::device::
+    /// BackendError` の doc 参照）であり、`Unsupported`（恒久的な未実装・設定誤り）ではない
+    /// ——呼び出し元（`DeviceParamStore::step`）が一過性の競合を恒久的失敗と誤認してストアを
+    /// 永久 poison するのを避けるための型的区別。
     #[test]
     fn begin_driver_call_rejects_other_thread_while_capturing() {
         let ordinal = unique_ordinal();
@@ -4237,10 +3796,8 @@ mod poison_state_tests {
     }
 
     // =====================================================================
-    // `begin_buffer_release`／`capturing_active` の状態機械（codex-review
-    // P0 再指摘・Cursor Bugbot High 指摘対応・PR #1390 再修正）。
-    // `memory.rs::CudaBufferHandle::Drop` の排他契約をホストモデルで検証
-    // する（`.claude/rules/coding-rust.md` テスト規約: 受け入れ基準に
+    // `begin_buffer_release`／`capturing_active` の状態機械。`memory.rs::CudaBufferHandle::Drop` の
+    // 排他契約をホストモデルで検証する（`.claude/rules/coding-rust.md` テスト規約: 受け入れ基準に
     // 対応するテストを同一 PR に含める）。
     // =====================================================================
 
@@ -4281,12 +3838,10 @@ mod poison_state_tests {
         }
 
         // ドレイン中（`capturing_active == false`）の別スレッドからの
-        // `begin_buffer_release` は駐機せず即座に登録されるはず。もし
-        // 誤って `state.capture.is_some()` だけを条件に駐機してしまうと、
-        // ここで `begin_capture_session` 側の drain（`in_flight_token` の
-        // drop 待ち）と本呼び出しの `Condvar::wait` が互いを待ち合い、
-        // このテスト自体がハングして CI タイムアウトで検出される
-        // （Cursor Bugbot High 指摘のデッドロックそのもの）。
+        // `begin_buffer_release` は駐機せず即座に登録されるはず。もし誤って
+        // `state.capture.is_some()` だけを条件に駐機すると、`begin_capture_session` 側の drain
+        // （`in_flight_token` の drop 待ち）と本呼び出しの `Condvar::wait` が互いを待ち合い、
+        // このテスト自体がハングして CI タイムアウトで検出される（デッドロックの再現）。
         let release_token = begin_buffer_release(ordinal);
         drop(release_token);
 

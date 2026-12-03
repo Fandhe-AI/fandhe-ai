@@ -1,107 +1,28 @@
-//! WMMA（Tensor Core）GEMM の共有メモリ・タイル最適化版カーネルソース
-//! （TASK-11.1d・#63。NVRTC 実行時コンパイル用の静的文字列）。
+//! WMMA（Tensor Core）GEMM の共有メモリ・タイル最適化版カーネルソース（NVRTC 用の静的文字列）。
 //!
-//! `kernels.rs::WMMA_TF32_F32`（#62）・`kernels_wmma.rs::WMMA_F16`（#61）は
-//! いずれもブロックタイル = warp タイル = fragment タイルという「warp あたり
-//! fragment 1 個のみ」の安全側最小構成であり、Tensor Core の計算密度を
-//! 活かせていない（両ファイル冒頭ドキュメントコメント「タイル拡大・
-//! warp あたり複数 fragment 化は #63 のスコープ」参照）。本モジュールは
-//! `docs/cuda-tensor-core-design.md` 4.2 節が #63 に引き継いだ最適化
-//! （タイル拡大・レジスタブロッキング・バンクコンフリクト回避パディング・
-//! ダブルバッファリング）を実装する。
+//! `kernels.rs::WMMA_TF32_F32`・`kernels_wmma.rs::WMMA_F16`（warp あたり fragment 1 個）に、
+//! `docs/cuda-tensor-core-design.md` 4.2 節の最適化（タイル拡大・レジスタブロッキング・バンク
+//! コンフリクト回避パディング・ダブルバッファリング）を加える。ソースは文字列のまま埋め込み、
+//! ビルド時に nvcc／CUDA ヘッダを要求しない（`.claude/rules/deps-policy.md`）。
 //!
-//! `gemm.rs`／`gemm_wmma.rs`（呼び出し元）は本モジュールの定数・カーネルを
-//! `nvrtc::compile_ptx` に渡して `CudaFunction` を得る。既存カーネルと同じく
-//! ソースを `nvcc` で事前コンパイルせず文字列のまま埋め込み、ビルド時に
-//! nvcc／CUDA ヘッダを一切要求しない契約（TASK-1.7・
-//! `.claude/rules/deps-policy.md`）を維持する。
-//!
-//! # 公開 API への影響（フォールバック方針）
-//!
-//! REQ-11 は明示切替 API を提供しない方針（設計メモ 10 節）のため、公開 API
-//! （`CudaGemm::run_wmma_tf32`／`CudaWmmaGemm::run_f16`）のシグネチャは変更
-//! しない。本モジュールのカーネルは `gemm.rs`／`gemm_wmma.rs` 側で
-//! 「opt カーネルが `CudaGemm::new`／`CudaWmmaGemm::new` 時点でコンパイル・
-//! ロードに成功していればそちらを優先し、失敗していれば #61/#62 の基本
-//! WMMA カーネルへ自動フォールバックする」という `Option` パターン
-//! （`kernels.rs::WMMA_TF32_F32` の `wmma_tf32`／`wmma_tf32_error` と同方式）
-//! で結線される。opt カーネルのコンパイル失敗は naive／tiled／基本 WMMA の
-//! 可用性を道連れにしない。
-//!
-//! # サンドボックス制約と安全側設計
-//!
-//! このモジュールの CUDA C++ ソースは、CUDA toolkit／実機が存在しない
-//! サンドボックス環境で作成されており、NVRTC による実コンパイル検証が
-//! できない（#61 冒頭ドキュメントコメントと同じ制約）。緩和策:
-//!
-//! 1. opt カーネルは基本 WMMA カーネルと独立にコンパイル・ロードし、
-//!    失敗しても `Option::None` として扱い基本カーネルへフォールバックする
-//!    （上記「公開 API への影響」参照）。
-//! 2. タイル・パディング定数は `#define` パラメータ化し、Rust 側の定数を
-//!    「唯一の真実源」として文字列突合テストでロックする（`kernels.rs::
-//!    tile_constant_matches_kernel_source_define` と同じ方式。実機での
-//!    チューニング（#64）を小差分化する）。
-//! 3. 不変条件（ブロックタイルが fragment 辺の倍数・スレッド数が warp 数
-//!    ×32 に一致等）は `gemm.rs`／`gemm_wmma.rs` 側の `const` アサーション
-//!    で機械検査する（`kernels.rs::WMMA_TF32_BLOCK_M` 系と同じ方式）。
-//!
-//! # タイル構成
-//!
-//! TF32 opt・f16 opt とも共通してブロックタイル 64×64・warp タイル 32×32
-//! （2×2 warp グリッド、4 warp = 128 スレッド）・warp あたり `m16n16k*`
-//! fragment 2×2 個（レジスタブロッキング）を採用する。K タイル幅・共有
-//! メモリのパディング幅は各カーネルのドキュメンテーションコメント参照。
-//!
-//! # ダブルバッファリング
-//!
-//! A／B の共有メモリタイルを 2 面確保し、現在の K タイル（`cur`）の
-//! `mma_sync` 計算と次の K タイル（`nxt`）のグローバル→共有メモリ
-//! プリフェッチを同一ループ本体内で発行する。`cur`／`nxt` は互いに独立した
-//! 配列要素（`tile[cur]`／`tile[nxt]`）を指すため、プリフェッチ書き込みと
-//! 計算読み出しの間にレースは生じない。ループ末尾の 1 回の `__syncthreads()`
-//! が「今回の `cur` 読み出し（計算）」と「今回の `nxt` 書き込み
-//! （プリフェッチ）」の両方の完了を保証したうえで `cur`/`nxt` を入れ替える
-//! （標準的な 2 段パイプラインの契約。`WMMA_TF32_F32_OPT_BODY`／
-//! `WMMA_F16_OPT_BODY` は `cp.async` 等の非同期コピー命令は使わず
-//! `__syncthreads()` ベースに限定する。#187 のスコープ外事項）。
-//!
-//! **イシュー #500 での追記**: 上記の「`cp.async` 不使用」は
-//! `WMMA_TF32_F32_OPT_BODY`／`WMMA_F16_OPT_BODY` 2 経路に閉じた制約であり、
-//! 本モジュール全体の制約ではない。TF32 opt-staged 経路
-//! （`WMMA_TF32_F32_STAGED_BODY`。本ファイル該当節参照）は
-//! `kernels_mma.rs::MMA_F16_BODY`（Phase B・#492〜#499）で確立した
-//! `cp.async` 多段パイプライン・fragment 先読みダブルバッファを WMMA C++
-//! API（`nvcuda::wmma`）の TF32 経路へ横展開したものであり、`cp.async` を
-//! 使用する。既存 2 経路（`__syncthreads()` ベース）は変更せず併存させる
-//! （`gemm.rs::run_wmma_tf32` の cp.async 16 バイト整列非対応形状の
-//! フォールバック先として温存する）。
-//!
-//! # 境界検査（REQ-8。省略禁止）
-//!
-//! 1. **guarded load**: グローバル→共有メモリのロードは全て
-//!    `(gr < 境界) ? ... : 0` の三項ガード＋ゼロ充填を維持する
-//!    （`kernels.rs::TILED_F32`・`kernels_wmma.rs::WMMA_F16` と同方式）。
-//! 2. **エピローグ**: `store_matrix_sync` は fragment 全体を無条件に書く
-//!    ため、いったん warp 専有の共有メモリ `c_tile`／`cs_tile` へ store し、
-//!    `__syncthreads()` 後に要素単位のガード付きコピーでグローバル C へ
-//!    書き戻す（`kernels.rs::WMMA_TF32_F32` エピローグと同方式）。
-//! 3. K 端（`k` が K タイル幅の倍数でない）は `num_k_tiles` を桁溢れしない
-//!    式 `(k > 0) ? (k - 1) / K_TILE + 1 : 0`（`kernels.rs::TILED_F32` と
-//!    同一）で計算し、末尾タイルの余剰要素は guarded load のゼロ充填で
-//!    処理する。
-//!
-//! # アライメント
-//!
-//! `load_matrix_sync`／`store_matrix_sync` が要求するのは要素サイズへの
-//! 自然アライメント（f32: 4 byte、half: 2 byte。16 byte 境界に揃うと
-//! 追加の高速パスが選択されるが必須要件ではない）。本モジュールの共有
-//! メモリタイルはバンクコンフリクト回避のためパディング幅を `K_TILE`／
-//! `BLOCK_N` の非 2 冪数（+4／+8）に取るため、warp オフセット先頭ポインタは
-//! 32 byte 境界には揃わない。これは意図した設計判断であり（パディングと
-//! 32 byte アライメントは両立不可能なため、バンクコンフリクト回避を優先
-//! した）、要素サイズへの自然アライメントは配列宣言の `__align__(32)`
-//! （配列全体の先頭アライメント）と要素サイズの倍数であるパディング幅
-//! （f32: 4 の倍数、half: 8 の倍数）により常に満たされる。
+//! - フォールバック: 公開 API のシグネチャは変えない。`gemm.rs`／`gemm_wmma.rs` が `new` 時点で
+//!   opt カーネルをコンパイル・ロードし、失敗なら基本 WMMA カーネルへ自動フォールバックする
+//!   （`Option` パターン。`kernels.rs::WMMA_TF32_F32` の `wmma_tf32`／`wmma_tf32_error` と同方式）。
+//! - タイル: ブロック 64×64・warp 32×32（2×2 warp = 128 スレッド）・warp あたり `m16n16k*`
+//!   fragment 2×2 個。定数は `#define` 化し、Rust 側定数を唯一の真実源として文字列突合テストで
+//!   ロックする。不変条件は `gemm.rs`／`gemm_wmma.rs` の `const` アサーションで検査する。
+//! - ダブルバッファ: A／B タイルを 2 面確保し、`cur` の `mma_sync` と `nxt` のプリフェッチを同一
+//!   ループで発行する（独立要素のためレース無し）。末尾の `__syncthreads()` が両方の完了を保証して
+//!   入れ替える。`WMMA_TF32_F32_OPT_BODY`／`WMMA_F16_OPT_BODY` は `cp.async` 不使用で、TF32
+//!   opt-staged 経路（`WMMA_TF32_F32_STAGED_BODY`）だけが `kernels_mma.rs::MMA_F16_BODY` 由来の
+//!   `cp.async` 多段パイプラインを使い、既存 2 経路と併存する（cp.async 非対応形状のフォールバック先）。
+//! - 境界検査（REQ-8。省略禁止）: (1) グローバル→共有のロードは全て `(gr < 境界) ? ... : 0` の
+//!   ガード＋ゼロ充填。(2) `store_matrix_sync` は fragment 全体を書くため、warp 専有の共有
+//!   `c_tile`／`cs_tile` へ store し、`__syncthreads()` 後に要素単位のガード付きコピーで C へ書く。
+//!   (3) K 端は `num_k_tiles = (k > 0) ? (k - 1) / K_TILE + 1 : 0`（桁溢れしない式）で数え、
+//!   余剰要素はゼロ充填する。
+//! - アライメント: `load/store_matrix_sync` の要求は要素サイズへの自然アライメントのみ。パディング
+//!   （+4／+8）で warp オフセット先頭は 32 byte 境界に揃わないが、常に要素サイズの倍数で満たされる。
 
 /// TF32 opt GEMM のブロックタイル一辺（M・N とも 64。2×2 warp グリッド、
 /// warp あたり 32×32 = `m16n16k8` fragment 2×2 個を担当する）。
@@ -116,15 +37,12 @@ pub const WMMA_TF32_OPT_K_TILE: u32 = 16;
 
 /// TF32 opt GEMM の fragment M・N 一辺（`m16n16k8` の 16）。
 ///
-/// Rust 側での実利用は `gemm.rs::CudaGemm::new` 内の
-/// `const _: () = assert!(...)`（ブロックタイル・warp タイルの倍数関係を
-/// コンパイル時検査する）のみで、通常の実行時コードパスからは参照され
-/// ない。rustc 1.88 系の dead-code 解析はネストした無名 `const _` 内から
-/// のみ参照される `pub const` を誤って未使用と判定する（1.92 以降では
-/// 解消済み。`cargo +1.88.0 clippy` と `cargo +1.92.0 clippy` の実測差分で
-/// 確認済み。#149 PR CI 指摘対応）。実行時 `debug_assert` への置換は
-/// 「CUDA 非搭載の通常 CI では `new` 自体が実行されず検査が効かない」
-/// というレビュー指摘 #62 の踏襲事項に反するため行わない。
+/// Rust 側での実利用は `gemm.rs::CudaGemm::new` 内の `const _: () = assert!(...)`
+/// （ブロックタイル・warp タイルの倍数関係をコンパイル時検査する）のみで、通常の実行時
+/// コードパスからは参照されない。rustc 1.88 系の dead-code 解析はネストした無名 `const _`
+/// 内からのみ参照される `pub const` を誤って未使用と判定する（1.92 以降では解消済み）。
+/// 実行時 `debug_assert` への置換は「CUDA 非搭載の通常 CI では `new` 自体が実行されず
+/// 検査が効かない」ため行わない。
 #[allow(dead_code)]
 pub const WMMA_TF32_OPT_FRAG: u32 = 16;
 
@@ -183,30 +101,23 @@ pub const WMMA_TF32_OPT_A_PAD: u32 = WMMA_TF32_OPT_K_TILE + 4;
 #[allow(dead_code)]
 pub const WMMA_TF32_OPT_B_PAD: u32 = WMMA_TF32_OPT_BLOCK_N + 4;
 
-/// WMMA（Tensor Core）を用いた TF32 GEMM の共有メモリ・タイル最適化版
-/// （TASK-11.1d・#63）。`kernels::WMMA_TF32_F32`（#62。warp あたり fragment
-/// 1 個のみ）に対し、ブロックタイル 64×64・warp あたり fragment 2×2 個
-/// （レジスタブロッキング）・バンクコンフリクト回避パディング・
-/// ダブルバッファリングを適用する（本ファイル冒頭ドキュメントコメント
-/// 参照）。数値契約（TF32 丸め・f32 累算）は `kernels::WMMA_TF32_F32` と
-/// 同一（`wmma::__float_to_tf32` による明示変換。統一複合判定の閾値は
-/// 変更しない）。
+/// WMMA（Tensor Core）を用いた TF32 GEMM の共有メモリ・タイル最適化版。`kernels::WMMA_TF32_F32`
+/// （warp あたり fragment 1 個のみ）に対し、ブロックタイル 64×64・warp あたり fragment 2×2 個
+/// （レジスタブロッキング）・バンクコンフリクト回避パディング・ダブルバッファリングを適用する
+/// （本ファイル冒頭コメント参照）。数値契約（TF32 丸め・f32 累算）は `kernels::WMMA_TF32_F32` と
+/// 同一（`wmma::__float_to_tf32` による明示変換。統一複合判定の閾値は変更しない）。
 ///
-/// 受け入れ条件（#63）: tiled 実装（1.832 TFLOPS、PoC-v2-3、M=N=K=4096
-/// の f32）を上回る実測（5 回中央値）。実測確定は #64（実機チューニング）
-/// に引き継ぐ（本カーネルはサンドボックス環境でコンパイル未検証。上記
-/// 「サンドボックス制約と安全側設計」参照）。
+/// 受け入れ基準: tiled 実装（1.832 TFLOPS、M=N=K=4096 の f32）を上回る実測（5 回中央値）。
+/// 実測確定は #64（実機チューニング）。
 ///
-/// # テンプレート文字列展開（イシュー #516）
+/// # テンプレート文字列展開
 ///
-/// 本カーネルは [`render_wmma_tf32_opt`] のテンプレート展開結果であり、
-/// [`WMMA_TF32_OPT_BLOCK_M`] 等 Rust 側タイル定数を初期値とする既定
-/// [`WmmaOptKernelConfig`] で展開したソースを [`wmma_tf32_f32_opt_source`]
-/// が 1 回だけキャッシュして返す。`kernels_mma.rs::mma_f16_source()` と同じ方針
-/// （`DimSpec` による M/N/K の動的／静的焼き込み選択・fail-closed 構成
-/// 検証）だが、本カーネルは `cp.async` パイプライン段数を持たない
-/// （ダブルバッファ `cur`/`nxt` は 2 固定）ため config に `stages` 相当の
-/// フィールドはない。
+/// 本カーネルは [`render_wmma_tf32_opt`] のテンプレート展開結果で、[`WMMA_TF32_OPT_BLOCK_M`] 等の
+/// Rust 側タイル定数を初期値とする既定 [`WmmaOptKernelConfig`] で展開したソースを
+/// [`wmma_tf32_f32_opt_source`] が 1 回だけキャッシュして返す。`kernels_mma.rs::mma_f16_source()`
+/// と同じ方針（`DimSpec` による M/N/K の動的／静的焼き込み選択・fail-closed 構成検証）だが、
+/// `cp.async` パイプライン段数を持たない（ダブルバッファ `cur`/`nxt` は 2 固定）ため config に
+/// `stages` 相当のフィールドはない。
 pub fn wmma_tf32_f32_opt_source() -> &'static str {
     &WMMA_TF32_F32_OPT_SOURCE
 }
@@ -268,12 +179,10 @@ impl WmmaOptKernelConfig {
         }
     }
 
-    /// [`RenderedWmmaOptKernel::validate_launch_shape`] の実体（起動前
-    /// 検査）。`dim_m`/`dim_n`/`dim_k` それぞれについて
-    /// [`DimSpec::matches_launch_dim`] を実引数 `m`/`n`/`k` に対して検査し、
-    /// `Static` 次元の食い違いを fail-closed で拒否する（PR #643
-    /// codex-review P1 指摘への対応。`kernels_mma::MmaKernelConfig::validate_launch_shape`
-    /// と同じ設計）。`Dynamic` のみの既定 config（`default_tf32`／
+    /// [`RenderedWmmaOptKernel::validate_launch_shape`] の実体（起動前検査）。`dim_m`/`dim_n`/
+    /// `dim_k` それぞれについて [`DimSpec::matches_launch_dim`] を実引数 `m`/`n`/`k` に対して検査し、
+    /// `Static` 次元の食い違いを fail-closed で拒否する（`kernels_mma::MmaKernelConfig::
+    /// validate_launch_shape` と同じ設計）。`Dynamic` のみの既定 config（`default_tf32`／
     /// `default_f16`）では常に `Ok`。
     #[allow(dead_code)] // 理由は kernels_mma::DimSpec::matches_launch_dim と同じ
     pub fn validate_launch_shape(&self, m: u32, n: u32, k: u32) -> Result<(), CudaError> {
@@ -283,37 +192,24 @@ impl WmmaOptKernelConfig {
         Ok(())
     }
 
-    /// `m`/`n` から実際の起動グリッドを構築する（`gemm_wmma.rs::wmma_opt_launch_config`
-    /// と同じ「ブロックタイル `block_m x block_n` を `div_ceil` で敷き詰める」
-    /// 設計を、既定タイル定数ではなく本 `cfg` のタイル値〈`self.block_m`/
-    /// `self.block_n`〉に一般化したもの。[`CompiledWmmaOptKernel::launch_f16`]／
-    /// [`CompiledWmmaOptKernel::launch_tf32`] が本メソッドの戻り値を内部
-    /// でのみ使い、呼び出し元へは一切公開しないことで、検証済み `m`/`n`/`k`
-    /// とは無関係な grid/block 設定を持ち込んで起動する経路を型で塞ぐ
+    /// `m`/`n` から実際の起動グリッドを構築する（`gemm_wmma.rs::wmma_opt_launch_config` と同じ
+    /// 「ブロックタイル `block_m x block_n` を `div_ceil` で敷き詰める」設計を、本 `cfg` のタイル値
+    /// 〈`self.block_m`/`self.block_n`〉に一般化したもの）。[`CompiledWmmaOptKernel::launch_f16`]／
+    /// [`CompiledWmmaOptKernel::launch_tf32`] が戻り値を内部でのみ使い公開しないことで、検証済み
+    /// `m`/`n`/`k` と無関係な grid/block 設定で起動する経路を型で塞ぐ
     /// （`kernels_mma::MmaKernelConfig::launch_config` と同じ設計）。
     ///
-    /// warp タイル辺（32）は TF32 opt（`WMMA_TF32_OPT_WARP_TILE`）・f16 opt
-    /// （`WMMA_F16_OPT_WARP_TILE`）のいずれも同一のハードウェア形状固定値
-    /// （両定数の値は 32 で一致。`validate_wmma_tf32_opt_config`／
-    /// `validate_wmma_f16_opt_config` が `block_m`/`block_n` をこの倍数と
-    /// して検査済み）であり、`WmmaOptKernelConfig` は dtype を持たない
-    /// （dtype 差異は呼び出す `render_*` 関数の選択で表現する設計。本構造体
-    /// ドキュメンテーションコメント参照）ため、本メソッドはどちらの dtype
-    /// でも共通のグリッド／ブロック計算として使える。
-    ///
-    /// 静的共有メモリ（`__shared__` 配列としてカーネルソースへ焼き込み
-    /// 済み）のみを使う設計のため `shared_mem_bytes` は常に 0
-    /// （`gemm_wmma.rs::wmma_opt_launch_config` と同じ契約）。
+    /// warp タイル辺（32）は TF32 opt・f16 opt とも同一のハードウェア形状固定値（両定数の値は 32 で
+    /// 一致。`validate_wmma_*_opt_config` が `block_m`/`block_n` をこの倍数として検査済み）で、
+    /// `WmmaOptKernelConfig` は dtype を持たない（dtype 差異は呼ぶ `render_*` の選択で表す）ため、
+    /// どちらの dtype でも共通に使える。静的共有メモリ（カーネルソースへ焼き込み済み）のみを使うため
+    /// `shared_mem_bytes` は常に 0（`gemm_wmma.rs::wmma_opt_launch_config` と同じ契約）。
     #[allow(dead_code)] // 理由は validate_launch_shape と同じ（非公開モジュール）
     pub fn launch_config(&self, m: u32, n: u32) -> LaunchConfig {
-        // TF32 opt・f16 opt 共通のハードウェア warp タイル辺（両定数とも
-        // 32 で一致。値の根拠は本メソッドのドキュメンテーションコメント
-        // 参照）。下記コンパイル時アサーションで
-        // `WMMA_TF32_OPT_WARP_TILE`/`WMMA_F16_OPT_WARP_TILE` との一致を
-        // 保証する（レビュー指摘: 将来どちらか一方の定数値のみが変更
-        // された場合に `validate_wmma_*_opt_config` 側は正しい定数で
-        // 倍数関係を検査する一方、本メソッドはハードコードされた 32 の
-        // ままとなり両者が無言で食い違う経路を塞ぐ）。
+        // TF32 opt・f16 opt 共通のハードウェア warp タイル辺（両定数とも 32 で一致。値の根拠は
+        // 本メソッドの doc 参照）。下記コンパイル時アサーションで
+        // `WMMA_TF32_OPT_WARP_TILE`/`WMMA_F16_OPT_WARP_TILE` との一致を保証し、どちらか一方の
+        // 定数のみが変更されて本メソッドのハードコード 32 と無言で食い違う経路を塞ぐ。
         const WARP_TILE: u32 = 32;
         const _: () = assert!(
             WARP_TILE == WMMA_TF32_OPT_WARP_TILE && WARP_TILE == WMMA_F16_OPT_WARP_TILE,
@@ -329,31 +225,22 @@ impl WmmaOptKernelConfig {
     }
 }
 
-/// [`render_wmma_tf32_opt`] が返す、展開済み TF32 opt カーネルソースと
-/// 展開元 [`WmmaOptKernelConfig`] を 1 個にまとめた descriptor（PR #643
-/// codex-review P1 指摘への対応。`kernels_mma::RenderedMmaKernel` と同じ
-/// 設計）。
+/// [`render_wmma_tf32_opt`] が返す、展開済み TF32 opt カーネルソースと展開元
+/// [`WmmaOptKernelConfig`] を 1 個にまとめた descriptor（`kernels_mma::RenderedMmaKernel` と同じ設計）。
 ///
-/// PR #643 codex-review 再々々々々指摘（P0。`WmmaOptKernelConfig` が
-/// dtype を保持しないため、単一の `RenderedWmmaOptKernel`/
-/// `CompiledWmmaOptKernel` 型に TF32・f16 双方の `compile`/`launch_f16`/
-/// `launch_tf32` を持たせると、TF32 用にコンパイルした `CudaFunction` を
-/// `launch_f16` で（またはその逆で）起動する誤りを型で防げなかった）
-/// への対応として、TF32 経路専用の本型と f16 経路専用の
-/// [`RenderedWmmaF16OptKernel`] へ分離した。dtype ごとに別の Rust 型が
-/// 存在するため、[`Self::compile`] は TF32 用エントリポイント
-/// `"gemm_wmma_tf32_opt"` のみを、対応する [`CompiledWmmaTf32OptKernel`]
-/// は `launch_tf32` のみを公開し、f16 側のメソッドは型として存在しない
-/// （呼び出し元が dtype を取り違えてもコンパイルが通らない）。
+/// `WmmaOptKernelConfig` は dtype を保持しないため、単一の型に TF32・f16 双方の
+/// `compile`/`launch_*` を持たせると、TF32 用にコンパイルした `CudaFunction` を `launch_f16` で
+/// （またはその逆で）起動する誤りを型で防げない。そのため TF32 専用の本型と f16 専用の
+/// [`RenderedWmmaF16OptKernel`] に分け、[`Self::compile`] は TF32 用エントリポイント
+/// `"gemm_wmma_tf32_opt"` のみを、対応する [`CompiledWmmaTf32OptKernel`] は `launch_tf32` のみを
+/// 公開する（dtype を取り違えるとコンパイルが通らない）。
 ///
-/// フィールドは非公開。生ソースを `&str`/`String` として外へ返す公開
-/// メソッドは一切持たない（`kernels_mma::RenderedMmaKernel` と同じ理由。
-/// ソースの受け渡し先を [`Self::compile`] 内部に限定する）。
+/// フィールドは非公開で、生ソースを返す公開メソッドは持たない（`kernels_mma::RenderedMmaKernel`
+/// と同じ理由。ソースの受け渡し先を [`Self::compile`] 内部に限定する）。
 ///
-/// `mod kernels_wmma_opt` が非公開モジュールのため、既定構成のみ消費する
-/// 現状の呼び出し元からは本構造体・以下の全メソッドが呼ばれず dead-code
-/// 解析が誤検知する。`#[allow(dead_code)]` の理由は [`render_wmma_tf32_opt`]
-/// と同じ。
+/// `mod kernels_wmma_opt` が非公開モジュールのため、既定構成のみ消費する現状の呼び出し元からは
+/// 本構造体・以下の全メソッドが呼ばれず dead-code 解析が誤検知する（`#[allow(dead_code)]` の
+/// 理由は [`render_wmma_tf32_opt`] と同じ）。
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct RenderedWmmaTf32OptKernel {
@@ -362,13 +249,10 @@ pub struct RenderedWmmaTf32OptKernel {
 }
 
 impl RenderedWmmaTf32OptKernel {
-    /// カーネルソースを NVRTC コンパイル → 固定エントリポイント
-    /// `"gemm_wmma_tf32_opt"` のロードまで descriptor 内部で完結させ、
-    /// 結果（`CudaFunction`）と展開元 `cfg` を不可分に束ねた
-    /// [`CompiledWmmaTf32OptKernel`] を返す唯一の公開経路
-    /// （`kernels_mma::RenderedMmaKernel::compile` と同じ設計。PR #643
-    /// codex-review 再々々々々指摘〈P0〉への対応。`RenderedWmmaTf32OptKernel`
-    /// ドキュメンテーションコメント参照）。
+    /// カーネルソースを NVRTC コンパイル → 固定エントリポイント `"gemm_wmma_tf32_opt"` の
+    /// ロードまで descriptor 内部で完結させ、結果（`CudaFunction`）と展開元 `cfg` を不可分に束ねた
+    /// [`CompiledWmmaTf32OptKernel`] を返す唯一の公開経路（`kernels_mma::RenderedMmaKernel::compile`
+    /// と同じ設計）。
     #[allow(dead_code)]
     pub fn compile(
         &self,
