@@ -1,156 +1,28 @@
-//! TF32 `mma.sync`(m16n8k8)/`ldmatrix`/`cp.async` GEMM の CUDA カーネルソース
-//! （イシュー #801。TF32 経路を WMMA C++ API〈`kernels_wmma_opt.rs` の
-//! `WMMA_TF32_F32_STAGED_BODY`〉から生 PTX 直叩きへ移行する refactor）。
+//! TF32 `mma.sync`(m16n8k8)/`ldmatrix`/`cp.async` GEMM の CUDA カーネルソース。`kernels_mma.rs::MMA_F16_BODY` の
+//! 構造（パイプライン骨格と正しさ論証を含む）を TF32 へ移植し、ldmatrix 運用・タイル形状を直接制御する。
 //!
 //! # 位置づけ・非結線（重要）
 //!
-//! 本モジュールは `kernels_mma.rs::MMA_F16_BODY`（f16 `mma.sync`/`ldmatrix`/
-//! `cp.async` 経路。TASK-11.1h・#187）の構造を TF32 精度へ移植したもので
-//! あり、fragment が opaque な WMMA C++ API とは異なり ldmatrix 運用・
-//! レジスタダブルバッファ・タイル形状を直接制御できる（実装計画 1 節）。
-//! **本イシューでは本番ディスパッチ経路（`gemm.rs`／`ops.rs`／
-//! `gemm_auto.rs` の 3 段選択・JIT 特化基盤）へは一切結線しない**。数値
-//! 一致回帰・parity 非後退契約の実機確定は #838 が引き継ぎ、その実測
-//! （数値一致 6 本中 4 本 FAIL＝機能欠陥の疑い）を根拠に本番採否判断は
-//! **#839 で不採用（凍結）と確定した**。#852 で原因（A フラグメント
-//! ldmatrix 象限マッピングの PTX ISA 誤読）を特定・修正し、実機
-//! （DGX Spark GB10）再実測で FAIL 件数を大幅に縮小した（詳細・残存差分
-//! は `docs/perf/cuda-gemm-mma-tf32-ab.md` §8）。**ただし数値一致 6 本
-//! 全 pass には至っておらず、凍結は継続する**。凍結解除の判断・性能
-//! 再評価は引き続き #835 系の後続に委ねる。再評価条件は
-//! `docs/perf/cuda-gemm-mma-tf32-ab.md` §5.1 を参照
-//! （`.claude/rules/out-of-scope-tracking.md`）。
+//! 本番ディスパッチ経路（`gemm.rs`／`ops.rs`／`gemm_auto.rs`）へは結線せず、実機（DGX Spark GB10）で数値一致が
+//! 6 本全 pass に至らないため凍結を継続する。解除の判断・性能再評価は #835 系の後続に委ねる
+//! （再評価条件は `docs/perf/cuda-gemm-mma-tf32-ab.md` §5.1。`.claude/rules/out-of-scope-tracking.md`）。
 //!
-//! # 検証状態（#852 で実機検証済み）
+//! # 検証状態
 //!
-//! 本ファイルのカーネルソースは実機（DGX Spark GB10・driver 580.159.03・
-//! CUDA 13.0 V13.0.88）の NVRTC 構文検証・実行を通過済み（#852。詳細は
-//! `docs/perf/cuda-gemm-mma-tf32-ab.md` §8）。数値一致は同梱テスト（
-//! `tests/gemm_mma_tf32.rs`／`tests/mma_tf32_vs_wmma_tf32_staged.rs`）で
-//! 実機確認済みだが、残存 FAIL がある。この残存 FAIL の原因は TF32 丸め
-//! 誤差・機能欠陥のいずれとも確定していない（`wmma_tf32` との GPU-GPU
-//! 相互一致誤差が CPU 参照比較より小さいことは、両経路が共有する TF32
-//! 丸め誤差成分の相殺でも説明でき、TF32 丸め誤差説への反証にはならない。
-//! §8.4 参照）。
+//! 実機の NVRTC 構文検証・実行を通過済み。数値一致は `tests/gemm_mma_tf32.rs`／`tests/mma_tf32_vs_wmma_tf32_staged.rs`
+//! で確認し、残存 FAIL の原因は TF32 丸め誤差・機能欠陥のいずれとも確定していない（同 doc §8 参照）。
 //!
-//! # 命令選定
-//!
-//! `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` は TF32 tensor core
-//! 経路の `mma.sync` 標準 shape（sm_80+。PTX ISA 9.7.15.5.3 相当）。cc>=8.0
-//! ゲートは `kernels_mma.rs::MIN_COMPUTE_CAPABILITY_MAJOR`（f16 経路）と
-//! 同一根拠（`cp.async`/`ldmatrix` は LDGSTS・sm_80+ 限定）を
-//! `gemm_mma.rs::check_min_compute_capability` から再利用する
-//! （`gemm_mma_tf32.rs` 参照）。
-//!
-//! ## A フラグメント: ldmatrix の b16 流用
-//!
-//! TF32 の A タイル（16 行 x 8 列・f32 4B/要素）を、メモリレイアウトが
-//! ビット等価な 16 行 x 16 列の b16（2B/要素）タイルとして再解釈すると、
-//! `ldmatrix.sync.aligned.m8n8.x4.shared.b16` が読む 4 個の 8x8 b16
-//! 象限（各象限 = 8 行 x 4 f32 列）にちょうど一致する（CUTLASS が用いる
-//! 既知の技法）。
-//!
-//! PTX ISA の m16n8k8 tf32 A オペランド分解（groupID = lane/4,
-//! tid_in_group = lane%4 という標準表記とは別に、ldmatrix.x4 が実際に
-//! 各出力レジスタへどの物理象限を配るかは「アドレスを供給したレーン
-//! グループ（lane/8 の 0..3）」で決まる。本カーネルの `a0..a3` 各々が
-//! 保持すべき象限は PTX ISA の当該命令の A オペランドテーブルから
-//! 以下のとおり導出される（`row = groupID` は a0/a2、`row = groupID+8`
-//! は a1/a3、`col = tid_in_group` は a0/a1、`col = tid_in_group+4` は
-//! a2/a3。ここでの groupID/tid_in_group は「オペランド論理位置」の表記
-//! であり後述のレーン→ldmatrix 対応とは独立）:
-//!
-//! - a0 = 左上象限（行 0-7・列 0-3）
-//! - a1 = 左下象限（行 8-15・列 0-3）
-//! - a2 = 右上象限（行 0-7・列 4-7）
-//! - a3 = 右下象限（行 8-15・列 4-7）
-//!
-//! すなわち象限順序は **TL, BL, TR, BR**（`kernels_mma.rs::LDSM_A_FRAG` の
-//! f16 版と同一。#852 是正: 旧実装は「TF32 m16n8k8 の A オペランドは
-//! f16 m16n8k16 と行/列分解が異なるため象限順序も異なる」と主張し
-//! `a_quad_row = g/2`・`a_quad_col = g%2`〈{TL,TR,BL,BR}〉としていたが、
-//! これは PTX ISA「Matrix Fragments for mma.m16n8k8（.tf32）」の A
-//! オペランド表の誤読だった。同表の a1 は `row = groupID+8`（行8ずれ＝
-//! 下段）・a2 は `col = tid_in_group+4`（列4ずれ＝右列）であり、
-//! a1=左下・a2=右上という f16 版と同一の対応になる（CUTLASS/CuTe の
-//! `SM80_16x8x8_F32TF32TF32F32_TN` の `ALayout`〈value stride (8, 64):
-//! v0 が m+8 方向＝BL、v1 が k+4 方向＝TR〉からも同一結論が導出できる）。
-//! 実機（GB10）で数値一致 6 本中 4 本 FAIL・GPU-GPU 相互一致 FAIL
-//! （最小形状 m16n8k8 で 128/128 要素 FAIL）という #839 の実測は、
-//! a1↔a2 のレジスタ入れ替えに相当する本誤りで説明できる。
-//! `ldmatrix.x4` はアドレスを供給したレーングループ `g = lane/8`
-//! （0..3）の象限データを出力レジスタ `r_g` へ配る（f16 版と共通の
-//! ldmatrix 仕様）ため、`LDSM_A_FRAG` は `g` から上記 4 象限への写像を
-//! `a_quad_row = g%2`・`a_quad_col = g/2`（f16 版〈`kernels_mma.rs`
-//! 1588-1589 行〉と同一の式）とすることで a_frag[0..3] = {TL,BL,TR,BR}
-//! を得る。
-//!
-//! ## B フラグメント: 素の共有メモリロード（`.trans` ldmatrix 不使用）
-//!
-//! `ldmatrix .trans` は b16 粒度の転置命令であり、32bit 要素（tf32）を
-//! 2 個の b16 に分断してしまうため使用できない。B オペランド分解
-//! （`row = tid_in_group(+4)`・`col = groupID`。groupID=lane/4,
-//! tid_in_group=lane%4）に従い、row-major の共有メモリ（`cp.async` の
-//! 生バイトコピーの帰結）から `bs_tile[stage][k0+tid_in_group][col+group_id]`・
-//! `bs_tile[stage][k0+tid_in_group+4][col+group_id]` を `__float_as_uint`
-//! でレジスタへ直接ロードする（`LDS_B_FRAG` マクロ）。
-//!
-//! ## TF32 丸め（イシュー #800 の設計を踏襲）
-//!
-//! `mma.sync` の tf32 オペランドは明示変換済みビットを要求する。cp.async
-//! は生バイトコピーのため転送「中」に丸めを挟めない。よって本ファイル
-//! `CONVERT_A_STAGE_GROUP`/`CONVERT_B_STAGE_GROUP`（走査添字が
-//! `LOAD_A_STAGE_GROUP`/`LOAD_B_STAGE_GROUP` と完全一致することに依存する
-//! 3 点論証。定義直上コメント参照）により、各 compute イテレーション t の
-//! 先頭・`cp.async.wait_group` 直後・`__syncthreads()` 前に、その stage の
-//! smem チャンクを 1 回だけ丸める。#800 で `kernels_wmma_opt.rs`（wmma
-//! 経路）へ同型の丸め位置変更を導入したが、512〜2048 で性能回帰したため
-//! #851 で revert された（記録: `docs/perf/cuda-gemm-wmma-tf32-smem-
-//! staging-rounding.md`）。本ファイル（mma 経路）は bisect 対象外で回帰が
-//! 確認されていないため本設計を維持する（正しさ論証は本ファイル内で完結
-//! し、他ファイルの残存構造には依存しない）。
-//! 変換関数は `wmma::__float_to_tf32`（`#include <mma.h>` 経由。インライン
-//! PTX `cvt.rna.tf32.f32` と同一命令でビット一致・NVRTC 構文検証不能環境
-//! での asm 構文リスクを避けるため既存カーネルで実証済みのこちらを採用）。
-//!
-//! # パイプライン骨格
-//!
-//! `kernels_mma.rs::MMA_F16_BODY` を忠実に踏襲する: プロローグ無条件
-//! commit（1 イテレーション = 1 commit 不変条件・#492）、ループ内
-//! `cp.async.wait_group (STAGES-2)` 固定即値、cp.async issue interleaving
-//! （`K_GROUPS = BK / MMA_K` を kstep ループへ分散・#496）、ldmatrix/lds
-//! 先読み 2 面レジスタダブルバッファ（タイル内限定・クロスタイル先読み
-//! 不採用・#495）、ループ外 `wait_group 0` drain。各所の正しさ論証は
-//! f16 版と同一のためここでは繰り返さず、`kernels_mma.rs` 該当コメントを
-//! 参照する形にする。
-//!
-//! # 整列制約（cp.async 16 バイト境界。`gemm_mma_tf32.rs` が起動前検証）
-//!
-//! `cp.async.cg.shared.global` の 1 回のコピー粒度は 16 バイト（f32 4
-//! 要素）に固定される（`kernels_wmma_opt.rs::WMMA_TF32_F32_STAGED_BODY`
-//! と同じ粒度・同じ理由。f16 版の 8 要素/16B とは粒度が異なる）。
-//! `gemm_mma_tf32.rs::CudaMmaTf32Gemm::run_tf32` はホスト側で
-//! `n % 4 == 0 && k % 4 == 0` を検証する。
-//!
-//! # 境界検査（REQ-8。省略禁止）
-//!
-//! `kernels_mma.rs` 冒頭コメント「境界検査」と同一方針:
-//! 1. A/B タイルの `cp.async` ロードは範囲外チャンクで `src_size = 0`
-//!    を渡しゼロ充填する。アドレスクランプは f32 4 要素（16B）境界へ
-//!    切り下げる（`kernels_wmma_opt.rs` の staged tf32 版と同一式。f16 版
-//!    の 8 要素境界とは異なる点に注意）。
-//! 2. エピローグの guarded store は `(r < m && c < n)` を満たす要素のみ
-//!    書き込む。
-//! 3. ホスト側 `gemm_mma_tf32.rs::CudaMmaTf32Gemm::run_tf32` は起動前に
-//!    `gemm::validate_gemm_dims`・整列検証・グリッド上限検証・K タイル
-//!    添字オーバーフロー検証を必ず先行させる。
-//!
-//! # 数値契約
-//!
-//! f32 入出力・f32 内部アキュムレート、TF32 丸めは `mma.sync` 投入直前に
-//! smem 上で 1 回適用する（`.claude/rules/coding-rust.md` FMA 契約統一節。
-//! 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」は
-//! TF32 前提の複合指標として適用する）。
+//! - 命令: `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32`（sm_80+。cc>=8.0 ゲートは f16 経路と共通で
+//!   `gemm_mma.rs::check_min_compute_capability`）。
+//! - A フラグメント: 16 行 x 8 列の TF32 タイルを同一バイト配置の 16 行 x 16 列 b16 として `ldmatrix.x4` で読む。
+//!   象限順序は **TL, BL, TR, BR**（PTX ISA の A オペランド表で a1 は row+8・a2 は col+4。f16 版 `LDSM_A_FRAG` と同一）。
+//! - B フラグメント: `.trans` ldmatrix は 32bit 要素を b16 に分断するため使えず、`__float_as_uint` で直接ロードする。
+//! - TF32 丸め: cp.async は転送中に丸めを挟めないため、`wait_group` 直後・`__syncthreads()` 前に
+//!   `CONVERT_{A,B}_STAGE_GROUP` が stage の smem を 1 回だけ丸める（論証は定義直上コメント）。数値契約は f32 入出力・
+//!   f32 アキュムレートで、複合判定は相対 1e-3 未満または絶対 1e-5 未満（`.claude/rules/coding-rust.md` FMA 契約統一節）。
+//! - 整列制約・境界検査（REQ-8。省略禁止）: cp.async の粒度は 16 バイト（f32 4 要素）で、`gemm_mma_tf32.rs::
+//!   CudaMmaTf32Gemm::run_tf32` が `n % 4 == 0 && k % 4 == 0`・形状・グリッド上限・K タイル添字を起動前に検証する。
+//!   範囲外チャンクは `src_size = 0` でゼロ充填し、エピローグは `(r < m && c < n)` のみ書く。
 
 use std::sync::LazyLock;
 
@@ -310,8 +182,8 @@ static MMA_TF32_SOURCE: LazyLock<String> = LazyLock::new(|| {
 /// ロード粒度が f16 8 要素/16B ではなく f32 4 要素/16B である点、
 /// (2) A フラグメントは ldmatrix の b16 流用・B フラグメントは素の
 /// 共有メモリロード（`.trans` ldmatrix 不使用）である点、(3) 各 stage
-/// 到着直後に TF32 丸め（`CONVERT_A_STAGE_GROUP`/`CONVERT_B_STAGE_GROUP`。
-/// イシュー #800 の設計踏襲）を挟む点のみで、cp.async 段数管理・
+/// 到着直後に TF32 丸め（`CONVERT_A_STAGE_GROUP`/`CONVERT_B_STAGE_GROUP`）
+/// を挟む点のみで、cp.async 段数管理・
 /// commit/wait 配置・issue interleaving の骨格は f16 版と同一の t/stage
 /// 添字算術を使う。
 const MMA_TF32_BODY: &str = r#"
@@ -643,50 +515,27 @@ extern "C" __global__ void gemm_mma_tf32(
 }
 "#;
 
-/// 診断専用（`internal-diagnostics` feature 限定。イシュー #806）:
-/// ブロックタイル（`bm`/`bn`/`bk`）・`cp.async` パイプライン段数
-/// （`stages`）・warp タイル形状（`warp_tiles_m`/`_n`）・
-/// `__launch_bounds__` を任意に組み合わせた候補 TF32 カーネルソースを
-/// 生成する。`kernels_mma.rs::mma_f16_source_with_block_tile`（#804）と
-/// 同型の設計（アンカー完全一致置換・2 段階 SMEM 予算判定・fail-closed
-/// 検証）を TF32 `mma.sync`(m16n8k8) 経路へ移植したもの。
+/// 診断専用（`internal-diagnostics` feature 限定）: ブロックタイル（`bm`/`bn`/`bk`）・`cp.async` パイプライン段数
+/// （`stages`）・warp タイル形状（`warp_tiles_m`/`_n`）・`__launch_bounds__` を任意に組み合わせた候補 TF32 カーネル
+/// ソースを生成する。`kernels_mma.rs::mma_f16_source_with_block_tile` と同型の設計（アンカー完全一致置換・
+/// 2 段階 SMEM 予算判定・fail-closed 検証）を TF32 `mma.sync`(m16n8k8) 経路へ移植したもの。本番ディスパッチ
+/// （冒頭コメント「位置づけ・非結線」参照）からは呼ばれず、`examples/mma_tf32_ptx_dump.rs` 専用。
 ///
 /// # f16 版との差分
 ///
-/// - cp.async 転送粒度は f32 4 要素（16B）であり、f16 版の 8 要素/16B
-///   とは異なる（本ファイル冒頭コメント「整列制約」参照）。よって
-///   `bm`/`bn` の倍数制約は 4（f16 版は 8）。
-/// - `A_PAD`/`B_PAD` は `BK+4`/`BN+4`（f16 版は `BK+8`/`BN+8`。要素サイズが
-///   4B〈f32〉であるためパディング加算量も異なる。本ファイル
-///   `MMA_TF32_A_PAD`/`MMA_TF32_B_PAD` 定数直下コメント参照）。
-/// - 共有メモリ 1 要素あたり 4B（f32。f16 版は 2B）のため SMEM 予算式の
-///   乗数が異なる（`MMA_TF32_SHARED_MEM_BYTES` 定数と同じ式）。
-/// - `#define` 名前空間は `MMA_TF32_*` 接頭辞（f16 版は無接頭辞の
-///   `BM`/`BN`/`STAGES` 等）。
+/// - cp.async 転送粒度は f32 4 要素（16B。冒頭コメント「整列制約」参照）のため、`bm`/`bn` の倍数制約は 4（f16 版は 8）。
+/// - `A_PAD`/`B_PAD` は `BK+4`/`BN+4`（f16 版は `BK+8`/`BN+8`。`MMA_TF32_A_PAD`/`MMA_TF32_B_PAD` 直下コメント参照）。
+/// - 共有メモリは 1 要素 4B（f16 版は 2B）のため SMEM 予算式の乗数が異なる（`MMA_TF32_SHARED_MEM_BYTES` と同じ式）。
 ///
-/// # 本番結線との違い
+/// # 共有メモリ予算（2 段階判定。`kernels_mma.rs::mma_f16_source_with_block_tile` と同じ方針）
 ///
-/// 本関数は本番ディスパッチ（`gemm_mma_tf32.rs::CudaMmaTf32Gemm`。本
-/// ファイル冒頭コメント「位置づけ・非結線」参照）から一切呼ばれない。
-/// `examples/mma_tf32_ptx_dump.rs`（`internal-diagnostics` feature 限定・
-/// `lib.rs::diagnostics` 経由）専用。
+/// `optin_budget_bytes` は呼び出し元がデバイス実測値（`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`）から渡す。
 ///
-/// # 共有メモリ予算（2 段階判定。`kernels_mma.rs::
-/// mma_f16_source_with_block_tile` と同じ方針）
-///
-/// `optin_budget_bytes` は呼び出し元がデバイス実測値
-/// （`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`）から渡す。
-///
-/// - 静的共有メモリ予算（`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`・
-///   48KiB）以下: 本番と同じ静的 `__shared__` 配列宣言のまま候補ソース
-///   を返す。
-/// - 静的予算超・`optin_budget_bytes` 以下: `as_tile`/`bs_tile` の静的
-///   宣言を `extern __shared__` バッファ上のポインタへ変換した候補
-///   ソースを返す（宣言 2 行のみの置換。**この経路は `nvrtc`/`ptxas`
-///   実機での構文検証を経ていない**）。本番起動側の動的 SMEM opt-in
-///   結線は本関数のスコープ外。
-/// - `optin_budget_bytes` 超: 机上除外として `CudaError::InvalidKernelConfig`
-///   を返す。
+/// - 静的予算（`crate::kernels_mma::MMA_STATIC_SMEM_LIMIT_BYTES`・48KiB）以下: 本番と同じ静的 `__shared__` 宣言の候補を返す。
+/// - 静的予算超・`optin_budget_bytes` 以下: `as_tile`/`bs_tile` の静的宣言を `extern __shared__` 上のポインタへ変換した
+///   候補を返す（宣言 2 行のみの置換。**この経路は `nvrtc`/`ptxas` 実機での構文検証を経ていない**）。
+///   本番起動側の動的 SMEM opt-in 結線は本関数のスコープ外。
+/// - `optin_budget_bytes` 超: 机上除外として `CudaError::InvalidKernelConfig` を返す。
 #[allow(dead_code)] // 理由は mma_f16_source_with_block_tile と同じ（非公開モジュール）
 #[allow(clippy::too_many_arguments)] // 診断専用の候補パラメータを 1 関数に集約する設計上の要求
 pub fn mma_tf32_source_with_block_tile(
@@ -1118,9 +967,8 @@ pub(crate) fn derive_mma_tf32_block_tile_layout(
 /// `examples/gemm_mma_tf32_block_tile_bench.rs` が唯一の呼び出し元。
 /// 本番経路（`gemm_mma_tf32.rs::CudaMmaTf32Gemm`）はこの型に一切依存
 /// しない（`MMA_TF32_BM`/`MMA_TF32_BN`/`MMA_TF32_STAGES` 等の本番定数は
-/// 本イシューでは無変更。`CudaMmaTf32Gemm` 自体が #839 で不採用〈凍結〉
-/// 判断済みであることに変わりはない。本ファイル冒頭コメント「位置づけ・
-/// 非結線」参照）。
+/// 変更しない。`CudaMmaTf32Gemm` 自体は凍結中。本ファイル冒頭コメント
+/// 「位置づけ・非結線」参照）。
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct RenderedMmaTf32BlockTileKernel {
@@ -1406,13 +1254,12 @@ mod tests {
         }
     }
 
-    /// #852 の回帰防止: A フラグメントの ldmatrix.x4 4 象限が
+    /// 回帰防止: A フラグメントの ldmatrix.x4 4 象限が
     /// mma.m16n8k8（.tf32）要求順序（TL/BL/TR/BR。`kernels_mma.rs::
     /// LDSM_A_FRAG` の f16 版・`mma_f16_source_uses_mma_fragment_
     /// quadrant_order_for_a` と同一契約）どおりに割り当てられていることを
     /// ロックする。誤って `a_quad_group / 2` を行、`a_quad_group % 2` を
-    /// 列に対応させると TL/TR/BL/BR の順になり（#839 で実測した数値一致
-    /// 6 本中 4 本 FAIL・GPU-GPU 相互不一致の原因）不正な結果を招く。
+    /// 列に対応させると TL/TR/BL/BR の順になり、数値一致が崩れて不正な結果を招く。
     #[test]
     fn mma_tf32_source_uses_mma_fragment_quadrant_order_for_a() {
         let src = mma_tf32_source();
@@ -1426,10 +1273,8 @@ mod tests {
     /// TF32 丸め（`wmma::__float_to_tf32`）の出現箇所が
     /// `CONVERT_A_STAGE_GROUP`/`CONVERT_B_STAGE_GROUP` マクロ定義内のみ
     /// であり、kstep ループ内（mma.sync 発行帯）には存在しないことを検査
-    /// する（イシュー #800 の設計「smem ステージング時 1 回化」を本移植
-    /// でも壊していないことの回帰検査。`kernels_wmma_opt.rs`〈wmma 経路〉
-    /// は #851 で同型構造を revert 済みのため、本テストは mma_tf32 経路
-    /// 単独の契約として維持する）。
+    /// する（設計「smem ステージング時 1 回化」を壊していないことの回帰検査。
+    /// 本テストは mma_tf32 経路単独の契約）。
     #[test]
     fn mma_tf32_source_rounds_only_in_convert_stage_group_macros() {
         let src = mma_tf32_source();
@@ -1453,7 +1298,7 @@ mod tests {
 
     /// `cp.async.commit_group` がループ内で 1 箇所（無条件・ループ末尾）
     /// のみから発行され、`cp.async.wait_group` がプロローグ後・ループ内・
-    /// drain の計 3 箇所から発行されることを検査する（#492 の「1
+    /// drain の計 3 箇所から発行されることを検査する（「1
     /// イテレーション = 必ず 1 commit」不変条件・段数一般形固定即値の
     /// 構造回帰検査）。
     #[test]

@@ -14,7 +14,7 @@
 //!
 //! 両カーネルとも入力 A/B を `wmma::__float_to_tf32`（PTX `cvt.rna.tf32.f32`
 //! 相当。仮数部下位 13 bit を round-to-nearest-away で切り捨てる）で丸めて
-//! から積和する（`crates/backend-cuda/src/kernels_mma_tf32.rs:442,453`
+//! から積和する（`crates/backend-cuda/src/kernels_mma_tf32.rs` の
 //! `CONVERT_A_STAGE_GROUP`/`CONVERT_B_STAGE_GROUP` マクロ参照）。
 //!
 //! よって、ホスト側で A/B を同じ TF32 RNA 丸めへ事前に丸めてから CPU 参照
