@@ -31,7 +31,8 @@
 //! - 整列: `cp.async` は転送元・転送先とも 16 バイト（f16 8 要素）整列が必要。
 //!   `CudaMmaGemm::run_f16` が `k % 8 == 0 && n % 8 == 0` を検証し、満たさない
 //!   形状を `CudaError::InvalidShape` で拒否する。K/N 方向の境界チェックは
-//!   「8 要素チャンクが全体有効か全体無効か」の二値になる。
+//!   「8 要素チャンクが全体有効か全体無効か」の二値になる。`m` 方向には整列制約を
+//!   課さない（行方向の可変長はゼロ充填のみで済む）。
 //! - `cp.async` ロード: 範囲外チャンクは `src_size = 0`（実読み出しなし・共有
 //!   メモリ側をゼロ充填）。アドレスは `m-1`/`k-1` にクランプする。
 //! - エピローグの guarded store: 有効要素のみ書く。`__half2` ペア store は
@@ -551,9 +552,8 @@ fn validate_mma_kernel_config(cfg: &MmaKernelConfig) -> Result<(), CudaError> {
         }
     }
 
-    // `DIM_K`/`DIM_N` は
-    // `LOAD_A_STAGE`/`LOAD_B_STAGE`（本ファイル `MMA_F16_BODY`）で A/B の
-    // 行ストライドとして直接使われ、`mma_cp_async16` の 16 バイト転送先
+    // `DIM_K`/`DIM_N` は `LOAD_A_STAGE`/`LOAD_B_STAGE`（本ファイル
+    // `MMA_F16_BODY`）で A/B の行ストライドとして直接使われ、`mma_cp_async16` の 16 バイト転送先
     // アドレス計算（`&a[gr_c * DIM_K + gc_c]`／`&b[gr_c * DIM_N + gc_c]`）に
     // 畳み込まれる。`Static` で焼き込む場合、値が 8 要素（f16 で 16 バイト）
     // の倍数でないと非既定行の開始アドレスが 16 バイト境界からずれ、
@@ -585,8 +585,7 @@ fn validate_mma_kernel_config(cfg: &MmaKernelConfig) -> Result<(), CudaError> {
 /// `gemm.rs::validate_wmma_tf32_opt_k_bound` と同型だが、こちらは
 /// `kernels_mma::MMA_BK` 固定ではなく引数 `bk`〈テンプレート展開元の
 /// タイル値〉で計算する。実際にカーネルが計算しうる最大インデックスは
-/// `ceil(k / bk) *
-/// bk - 1`（`k == 0` のときは計算自体が発生しないため 0）であり、これが
+/// `ceil(k / bk) * bk - 1`（`k == 0` のときは計算自体が発生しないため 0）であり、これが
 /// `i32::MAX` を超えると当該算術が i32 の範囲でオーバーフローしうる
 /// （符号付きオーバーフロー後に境界ガード式 `gk < DIM_K` が誤って成立し
 /// REQ-8 の境界チェックを迂回しうるため P0）。`validate_mma_kernel_config`
@@ -794,9 +793,10 @@ impl CompiledMmaKernel {
     /// 公開経路（[`CompiledMmaKernel`] 参照）。起動直前に毎回これを経由する。
     ///
     /// 手順: (1) [`MmaKernelConfig::validate_launch_shape`] で `Static` 次元と
-    /// 実引数の不一致を拒否、(2) `a_dev`/`b_dev`/`c_dev` の長さが `m`/`n`/`k` と
-    /// 一致することを検証、(3) `m==0 || n==0` の no-op 形状は早期 return
-    /// （0 次元 grid はドライバが拒否するため）、(4) `gemm_mma.rs::
+    /// 実引数の不一致を拒否、(2) `gemm.rs::validate_gemm_dims`／`validate_output_len`
+    /// で `a_dev`/`b_dev`/`c_dev` の長さが `m`/`n`/`k` と一致することを検証、
+    /// (3) `m==0 || n==0` の no-op 形状は早期 return（0 次元 grid はドライバが
+    /// 拒否するため）、(4) `gemm_mma.rs::
     /// validate_mma_alignment` で `n`/`k` が 8 の倍数であることを検証、
     /// (5) `grid_dim.y` が CUDA の上限 65,535 を超えないことを検証。その後
     /// [`MmaKernelConfig::launch_config`] が導出した `LaunchConfig` で起動する。
@@ -894,7 +894,6 @@ impl CompiledMmaKernel {
     /// `gk < DIM_K` が誤って成立し REQ-8 の境界チェックを迂回しうるため
     /// P0）。`validate_mma_kernel_config` は `bk` が 8/`MMA_K` の倍数
     /// であること等は検査するが、`k` との組合せによる算術オーバーフローは
-    /// 起動時の `k` に依存するためここで検査する。
     /// 起動時の `k` に依存するためここで検査する。
     fn validate_k_tile_bound(&self, k: u32) -> Result<(), CudaError> {
         validate_mma_k_tile_bound(k, self.cfg.bk)
@@ -1440,8 +1439,10 @@ extern "C" __global__ void gemm_mma_f16(
 /// `launch_f16` が `swizzle::should_apply_swizzle` で選ぶ）と `new_with_swizzle`
 /// （`internal-diagnostics` 限定・強制適用）。
 ///
-/// remap は `linear_idx = blockIdx.y * gridDim.x + blockIdx.x` を `group_width`
-/// 個の M ブロックごとにグルーピングした順序へ並べ替える。ホスト側
+/// remap は `linear_idx = blockIdx.y * gridDim.x + blockIdx.x`（CUDA が
+/// `blockIdx.x` を先に増分する既定の線形化。`gridDim.x` = `num_n_blocks`・
+/// `gridDim.y` = `num_m_blocks`）を `group_width` 個の M ブロックごとに
+/// グルーピングした順序へ並べ替える。ホスト側
 /// `swizzle.rs::swizzled_block_idx` とは独立した文字列（共有ソースなし）の
 /// ため、不一致は `mma_f16_source_with_swizzle_matches_group_width_define` と
 /// `gemm_mma.rs` の実機 bit 一致テストの二段で検出する。
@@ -1545,7 +1546,7 @@ pub fn mma_f16_source_with_swizzle(group_width: u32) -> Result<String, crate::er
 /// 本番定数は変えずソース文字列だけを差し替える。本番結線は #804 が担う。
 ///
 /// - `warp_tiles_m`/`warp_tiles_n`: 候補の warp あたりレジスタブロッキング係数。
-/// - `launch_bounds`: `Some(v)` で `__launch_bounds__(v)` を付与する
+/// - `launch_bounds`: `Some(v)` で `__launch_bounds__(v)` を付与する、`None` は付与しない
 ///   （`docs/cuda-tensor-core-design.md` §14）。`v` が導出ブロックスレッド数と
 ///   不一致だと誤った `.maxntid` での計測を招くため拒否する。
 ///
@@ -1554,7 +1555,8 @@ pub fn mma_f16_source_with_swizzle(group_width: u32) -> Result<String, crate::er
 /// - `warp_tiles_m == 0 || warp_tiles_n == 0`
 /// - `MMA_BM`/`MMA_BN` が `MMA_M * warp_tiles_m`/`MMA_N * warp_tiles_n` の
 ///   倍数でない（整数除算が余りを切り捨て、誤ったタイル被覆を生成する）
-/// - 導出ブロックスレッド数が `1024` を超える、または `launch_bounds` と不一致
+/// - 導出ブロックスレッド数が `1024`（CUDA の per-block 上限）を超える
+/// - `launch_bounds == Some(v)` かつ `v` が導出ブロックスレッド数と不一致
 ///
 /// 既定値 `(MMA_WARP_TILES_M, MMA_WARP_TILES_N, None)` は `mma_f16_source()` と
 /// 同一のバイト列を返す。`examples/mma_ptx_dump.rs`（`internal-diagnostics`
@@ -1781,7 +1783,7 @@ pub(crate) fn derive_mma_block_tile_layout(
     }
     // `cp.async.wait_group "n"(STAGES - 2)` の即値は 0〜7 の範囲でなければ
     // ならない（PTX ISA）。超過（`stages >= 10`）を受理すると NVRTC/ptxas 側の
-    // 後段で失敗し fail-closed に反するため、`stages <= 9` を机上で拒否する。
+    // 後段で失敗し fail-closed に反するため、`stages <= 9`（`STAGES - 2 <= 7`）を
     // 実機・NVRTC 到達前に机上で拒否する。
     const MAX_WAIT_GROUP_IMMEDIATE: u32 = 7;
     const MAX_STAGES: u32 = MAX_WAIT_GROUP_IMMEDIATE + 2;
@@ -3043,7 +3045,6 @@ mod tests {
                 // して検査する。`warps_m`/`warps_n` が 0 になる境界値（bm=16 は
                 // MMA_WARP_M(32) 未満のため warps_m=0）で block_dim.x=0 の
                 // 無効な起動設定を防ぐ検査が効くことを確認する。
-                // の無効な起動設定を防ぐ検査が効くことを確認する。
                 "bn not multiple of MMA_WARP_N",
                 MmaKernelConfig { bn: 8, ..base },
             ),
@@ -3066,7 +3067,6 @@ mod tests {
                 // 検査を通過）で、bm=512・bn=512 由来の threads=16*32*32=16384
                 // が k_steps 検査より後段のスレッド数上限検査で拒否される
                 // ことを専用に検査する。
-                // §544）で拒否されることを専用に検査する。
                 "thread count exceeds 1024",
                 MmaKernelConfig {
                     bm: 512,
@@ -3082,7 +3082,6 @@ mod tests {
             // アサーション）を満たさない。cp.async ソフトウェア
             // パイプラインが 1 ステップでは成立しないため fail-closed で
             // 拒否されなければならない。
-            // 見逃されていた構成）。
             (
                 "bk / MMA_K below MMA_K_STEPS_PER_STAGE (bk=MMA_K)",
                 MmaKernelConfig { bk: MMA_K, ..base },
@@ -3217,7 +3216,6 @@ mod tests {
     /// グリッドを構築し、`shared_mem_bytes` が常に 0（静的共有メモリのみの契約）
     /// であることを検査する（`CompiledMmaKernel::launch_f16` が本メソッドの
     /// 戻り値を内部起動にのみ使う設計の土台）。
-    /// 本メソッドの戻り値を内部起動にのみ使う設計の土台）。
     #[test]
     fn mma_kernel_config_launch_config_grid_dim_covers_m_and_n_via_div_ceil() {
         let cfg = MmaKernelConfig {
@@ -3313,7 +3311,6 @@ mod tests {
     /// 既定より大きい `bk`（16 の倍数だが `MMA_BK` とは異なる非既定値）と、
     /// 最終タイルの `s * bk + col0` が `i32::MAX` を超える `k` の組合せを
     /// `InvalidShape` として fail-closed に拒否することを検証する。
-    /// として fail-closed に拒否することを検証する。
     #[test]
     fn validate_mma_k_tile_bound_rejects_i32_overflow_for_non_default_bk() {
         let bk: u32 = 48; // MMA_K(16) の倍数・8 の倍数だが既定 MMA_BK(32) とは異なる
