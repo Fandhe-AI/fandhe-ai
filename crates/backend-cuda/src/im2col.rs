@@ -1,33 +1,20 @@
-//! Conv2d の im2col／col2im 起動 API（NVRTC コンパイル・保持・実行。
-//! イシュー #1766・親 #1643・設計 `docs/conv-ops-design.md`）。
+//! Conv2d の im2col／col2im 起動 API（NVRTC コンパイル・保持・実行。設計 `docs/conv-ops-design.md`）。
 //!
-//! `constant_pad.rs::CudaConstantPad`・`scan.rs::CudaScan` と同じ構成
-//! 方針を踏襲する: [`CudaIm2col::new`] が `CudaDevice` から
-//! `im2col_f32`／`col2im_f32`（`kernels_im2col.rs`）を NVRTC
-//! コンパイルして保持し、以降は [`CudaIm2col::run_im2col_f32`]／
-//! [`CudaIm2col::run_col2im_f32`] へホスト側スライスを渡すだけで GPU
-//! 実行できる。`ops.rs::CudaBackendOps::im2col`／`col2im` から
-//! `BackendOps` の実装として呼ばれる。
+//! `constant_pad.rs::CudaConstantPad`・`scan.rs::CudaScan` と同じ構成: [`CudaIm2col::new`] が
+//! `im2col_f32`／`col2im_f32`（`kernels_im2col.rs`）を NVRTC コンパイルして保持し、
+//! [`CudaIm2col::run_im2col_f32`]／[`CudaIm2col::run_col2im_f32`] へホスト側スライスを渡すだけで GPU 実行できる。
+//! `ops.rs::CudaBackendOps::im2col`／`col2im` から `BackendOps` の実装として呼ばれる。
 //!
-//! **shape 検証の責務分担**（`gather_scatter.rs`／`constant_pad.rs`
-//! モジュール doc・`.claude/rules/security.md` A08 と同じ二重検査
-//! 方針）: 呼び出し元 `ops.rs` が
-//! [`fandhe_ai_tensor_core::im2col_out_shape`] で `input.shape()`／
-//! `params`（`im2col`）または `d_col.shape()`／`input_shape`／`params`
-//! （`col2im`）の rank・整合を再検査してから本モジュールへ委譲する
-//! 契約のため、本モジュール自身は `in_shape`／`out_shape` の rank を
-//! `debug_assert!` でのみ確認する（release ビルドでは無効化される
-//! 内部契約検証）。一方でホストスライスの**要素数**（`in_shape`／
-//! `out_shape` から導出した期待長との一致）とカーネル引数 `int`
-//! 上限（`i32::MAX`）は release ビルドでも独立に検証する
-//! （`scan.rs::validate_i32_bound` と同じ理由: ホストスライスが短いと
-//! GPU 側で未定義動作になりうるため、H2D 転送前に必須の独立した
-//! 安全策）。
+//! shape 検証の責務分担（`gather_scatter.rs`／`constant_pad.rs`・`.claude/rules/security.md` A08 と同じ二重検査）:
+//! - 呼び出し元 `ops.rs` が [`fandhe_ai_tensor_core::im2col_out_shape`] で `input.shape()`／`params`（`im2col`）
+//!   または `d_col.shape()`／`input_shape`／`params`（`col2im`）の rank・整合を再検査してから委譲するため、
+//!   本モジュールは `in_shape`／`out_shape` の rank を `debug_assert!` でのみ確認する。
+//! - ホストスライスの要素数（`in_shape`／`out_shape` から導出した期待長との一致）とカーネル引数 `int` 上限
+//!   （`i32::MAX`）は release ビルドでも独立に検証する（短いスライスは GPU 側で未定義動作になりうるため。
+//!   `scan.rs::validate_i32_bound` と同じ理由）。
 //!
-//! `kernels_gather_scatter.rs`／`kernels_constant_pad.rs` と異なり
-//! rank 可変の shape を配列 H2D で渡す必要がない（`Conv2dParams` は
-//! rank 固定 4D NCHW）ため、すべての形状パラメータをスカラー `int`
-//! 引数として渡す（`kernels_im2col.rs` モジュール doc 参照）。
+//! `Conv2dParams` は rank 固定 4D NCHW のため、形状パラメータはすべてスカラー `int` 引数で渡す
+//! （`kernels_im2col.rs` モジュール doc 参照）。
 
 use std::sync::{Arc, Mutex};
 
@@ -662,7 +649,7 @@ fn slot_ref(slot: &mut Option<CudaSlice<f32>>) -> Result<&mut CudaSlice<f32>, Cu
 ///
 /// bias なしでは重みを GEMM の A 引数へ view のまま渡す。ホストの Tape 経路が Pipeline を選ぶ形状
 /// （`P % 4 == 0 && K_g % 4 == 0`）で view の offset が 4 要素境界でないと、`tiled_f32_kernel_kind` は
-/// Classic を選び、ホストと異なるカーネルになって bit 一致が崩れる。所有者の決定（2026-11-28）により
+/// Classic を選び、ホストと異なるカーネルになって bit 一致が崩れる。所有者の決定により
 /// 整列コピー（staging）は採らず、この構成は起動前に `Unsupported` で拒否する。bias あり経路は重みを
 /// 転置カーネルで写してから使うため offset の整列に依らず、対象外。
 pub(crate) fn check_conv_weight_alignment(
@@ -700,33 +687,26 @@ pub(crate) struct ConvForwardArgs<'a> {
 }
 
 impl CudaIm2col {
-    /// 常駐チェーンの Conv2d forward（イシュー #4502。親 #4487）。
-    /// `out = act(conv2d(input, weight) + bias)`（`[N, Cout, Hout, Wout]`）を、H2D・D2H・同期なしで
-    /// ストリームへ積む。起動列は Tape 経路 `conv2d_with_fallback` の合成に対応する:
+    /// 常駐チェーンの Conv2d forward。`out = act(conv2d(input, weight) + bias)`（`[N, Cout, Hout, Wout]`）を、
+    /// H2D・D2H・同期なしでストリームへ積む。起動列は Tape 経路 `conv2d_with_fallback` の合成に対応する:
     /// im2col（CU-1）→ `(n, g)` ごとの GEMM → bias → Relu。
     ///
     /// # bit 一致の根拠（静的。実機の bit 比較は #4509）
-    /// - **bias なし**: GEMM は Tape の `gemm_batched`（`run_tiled_f32_batched`）と同じ
-    ///   `launch_tiled_f32_resident` を `(n, g)` ごとに呼ぶ。ホストが Pipeline を選ぶ形状で重みの view の
-    ///   offset が 4 要素境界でないときは、ホストと異なる Classic が選ばれてしまうため、整列コピーはせず
-    ///   起動前に `UnsupportedLaunchLayout` で拒否する（[`check_conv_weight_alignment`]。所有者決定
-    ///   2026-11-28）。拒否に当たらない構成では Pipeline／Classic の選択がホスト側
-    ///   （offset `(n*G+g)*Cout_g*K_g`）と一致する（`tiled_f32_kernel_kind` は A の offset と `n`・`k` の
-    ///   4 の倍数性だけを見る）。Relu は Tape と同じ `ew_relu_f32`。
-    /// - **bias あり**（監査記録 §6 N-3 の代替案「GEMM の出力レイアウトで吸収」）: bias はチャネル
-    ///   （GEMM の行）方向で、常駐 GEMM の epilogue は列方向なので、`Cᵀ [P, Cout_g] = colᵀ · W_gᵀ + bias`
-    ///   を epilogue 融合の GEMM で求め、転置して戻す。各出力の積和は同じ k 順・同じ乗数の fma で、
-    ///   `+ bias` は Tape の `ew_add_f32` と同じ単一の IEEE 加算、Relu の式も同一、転置は丸めのない
-    ///   コピーである。残る未確認点は、ホストが Pipeline を選ぶ形状（`P % 4 == 0 && K_g % 4 == 0`）で
-    ///   Classic 構造の epilogue 版と bit 一致するか（`Linear` の常駐 forward と同じ前提）で、
-    ///   実機での確認は #4509 に回す。
-    /// - 精度は常に FP32 strict の tiled 経路（`linear_forward_device` と同じ）。`gemm_precision()` が
-    ///   TF32 系の opt-in のときの Tape 側（per-batch TF32）とは bit 一致の対象外。
-    ///
-    /// # 検査
-    /// rank・groups・`k_g`・`P`・長さ（等値）・`i32` 上限・転置の grid.y 上限はすべて最初の起動より前に
-    /// 済ませる（途中で失敗して一部だけ書く状態を作らない）。CUDA Graph capture 中は拒否する
-    /// （ワークスペースのアドレスを Graph へ焼き込む設計は別 issue。#4503 の backward も同じ理由で拒否する）。
+    /// - bias なし: Tape の `gemm_batched`（`run_tiled_f32_batched`）と同じ `launch_tiled_f32_resident` を
+    ///   `(n, g)` ごとに呼ぶ。ホストが Pipeline を選ぶ形状で重みの view の offset が 4 要素境界でないときは
+    ///   ホストと異なる Classic が選ばれるため、整列コピーはせず起動前に `UnsupportedLaunchLayout` で拒否する
+    ///   （[`check_conv_weight_alignment`]。所有者決定）。拒否に当たらない構成では選択がホスト側と一致する
+    ///   （`tiled_f32_kernel_kind` は A の offset と `n`・`k` の 4 の倍数性だけを見る）。Relu は Tape と同じ `ew_relu_f32`。
+    /// - bias あり: bias はチャネル（GEMM の行）方向で常駐 GEMM の epilogue は列方向のため、
+    ///   `Cᵀ [P, Cout_g] = colᵀ · W_gᵀ + bias` を epilogue 融合の GEMM で求めて転置して戻す（監査記録 §6 N-3）。
+    ///   積和は同じ k 順・同じ乗数の fma、`+ bias` は Tape の `ew_add_f32` と同じ IEEE 加算、Relu の式も同一、
+    ///   転置は丸めのないコピー。未確認点は、ホストが Pipeline を選ぶ形状（`P % 4 == 0 && K_g % 4 == 0`）で
+    ///   Classic 構造の epilogue 版と bit 一致するか（`Linear` の常駐 forward と同じ前提）で、実機での確認は #4509。
+    /// - 精度は常に FP32 strict の tiled 経路（`linear_forward_device` と同じ）。`gemm_precision()` が TF32 系の
+    ///   opt-in のときの Tape 側（per-batch TF32）とは bit 一致の対象外。
+    /// - 検査: rank・groups・`k_g`・`P`・長さ（等値）・`i32` 上限・転置の grid.y 上限は最初の起動より前に済ませる
+    ///   （途中失敗で一部だけ書かない）。CUDA Graph capture 中は拒否する
+    ///   （ワークスペースのアドレスを Graph へ焼き込む設計は未対応。#4503 の backward も同じ理由で拒否する）。
     pub(crate) fn launch_conv2d_forward(
         &self,
         args: ConvForwardArgs<'_>,
@@ -976,7 +956,7 @@ impl CudaIm2col {
 /// dW の転置の行数（grid.y 上限）を検査する純関数（driver 非接触。#4573）。col スライス `[K_g, P]`
 /// （行数 `k_g`）は常に転置する。`g` の n 番目 `[Cout, P]` の転置（行数 `cout`）は **db を書くときだけ**
 /// 使う（dW の GEMM は `m = Cout_g`、縮約は `numel_w`。`N*P*Cout` の上限は `validate_i32_bound` が別に見る）ため、
-/// `has_db == false` では `cout` を検査しない（従来は db なしでも大きな `Cout` を不要に拒否していた）。
+/// `has_db == false` では `cout` を検査しない（db なしで大きな `Cout` を不要に拒否しないため）。
 pub(crate) fn check_backward_weight_transpose_rows(
     k_g: u32,
     cout: u32,
@@ -1029,7 +1009,7 @@ pub(crate) enum ConvBackwardPart {
 ///
 /// ホストの Tape 経路が Pipeline を選ぶ形状（dW: `P % 4 == 0 && K_g % 4 == 0`、dX: `P % 4 == 0 &&
 /// Cout_g % 4 == 0`）で `g` の offset が 4 要素境界でないと、dW では `tiled_f32_kernel_kind` が Classic を
-/// 選んで（dX では B の `cp.async` 整列が崩れ）ホストと異なる結果になりうる。所有者の決定（2026-11-28）により
+/// 選んで（dX では B の `cp.async` 整列が崩れ）ホストと異なる結果になりうる。所有者の決定により
 /// 整列コピー（staging）は採らず、起動前に `Unsupported` で拒否する。チェーン（`conv_train.rs`）は `g` を
 /// 常に offset 0 の view で渡すため、チェーンからは当たらない。
 pub(crate) fn check_conv_backward_g_alignment(
@@ -1563,7 +1543,7 @@ mod tests {
     }
 
     /// bias なしで重みの offset が 4 要素境界でなく、ホストが Pipeline を選ぶ形状（`P`・`K_g` とも 4 の倍数）の
-    /// ときだけ、起動前に `UnsupportedLaunchLayout` で拒否する（staging は採らない。所有者決定 2026-11-28）。
+    /// ときだけ、起動前に `UnsupportedLaunchLayout` で拒否する（staging は採らない。所有者決定）。
     #[test]
     fn check_conv_weight_alignment_rejects_only_unaligned_pipeline_no_bias() {
         let rejected = |bias, off, p, k| {

@@ -153,10 +153,8 @@ impl<T: Clone> ActivationKernels<T> {
 /// しない。
 pub struct CudaElementwise {
     stream: Arc<CudaStream>,
-    /// 構築元 `CudaDevice` の ordinal（イシュー #1349・codex-review P0
-    /// 指摘・PR #1390 是正）。`Self::with_driver_call` が
-    /// `context_cache::with_driver_call` を呼ぶ際のキーとして使う
-    /// （`gemm.rs::CudaGemm::ordinal` と同じ役割）。
+    /// 構築元 `CudaDevice` の ordinal。`Self::with_driver_call` が `context_cache::with_driver_call` を
+    /// 呼ぶ際のキーとして使う（`gemm.rs::CudaGemm::ordinal` と同じ役割）。
     ordinal: usize,
     /// 出力バッファのサイズクラス別プール（イシュー #1020・REQ-14）。
     /// `gemm.rs::CudaGemm::allocator` と同一の設計（`crate::pool` 冒頭
@@ -292,21 +290,13 @@ impl CudaElementwise {
         )
     }
 
-    /// `CudaElementwise` の driver 呼び出し（H2D 転送・カーネル起動・
-    /// D2H readback）を CUDA Graph capture 排他へ参加させる共通ヘルパー
-    /// （`gemm.rs::CudaGemm::with_driver_call` と同じ設計。codex-review
-    /// P0 指摘対応・PR #1390 是正）。
+    /// `CudaElementwise` の driver 呼び出し（H2D 転送・カーネル起動・D2H readback）を CUDA Graph
+    /// capture 排他へ参加させる共通ヘルパー（`gemm.rs::CudaGemm::with_driver_call` と同じ設計）。
     ///
-    /// `run_add_f32`／`run_relu_f32` 等の公開低レベル API は
-    /// `CudaBackendOps`（`ops.rs`）を経由せず crate 外から直接呼び出せる
-    /// ため、従来はこれらの呼び出しが `context_cache::begin_driver_call`
-    /// の capture 排他検査を一切通らず、共有ストリームへ直接転送・確保・
-    /// カーネル起動を発行していた（別スレッドが SGD capture 中でも
-    /// 拒否されず、drain・拒否を迂回して一時バッファ等の無関係な操作が
-    /// graph に混入しうる欠陥。codex-review 指摘）。本ヘルパーを
-    /// `run_binary`／`run_unary`（全公開エントリの共通実装）の本体先頭で
-    /// 呼ぶことで、直接構築・`ops.rs` 経由いずれの呼び出し経路でも同じ
-    /// 排他区間を通るようにする。
+    /// `run_add_f32`／`run_relu_f32` 等の公開低レベル API は `CudaBackendOps`（`ops.rs`）を経由せず
+    /// crate 外から直接呼べるため、本ヘルパーが無いと `context_cache::begin_driver_call` の capture 排他を
+    /// 通らず、別スレッドの capture 中に無関係な操作が graph に混入しうる。`run_binary`／`run_unary`
+    /// （全公開エントリの共通実装）の本体先頭で呼び、直接構築・`ops.rs` 経由のどちらも同じ排他区間を通す。
     ///
     /// `ops.rs` 経由の呼び出しは外側の `with_driver_call` と二重に排他
     /// 区間へ入るが、`begin_driver_call` は同一スレッドからの再入を
@@ -332,10 +322,8 @@ impl CudaElementwise {
             return Ok(Vec::new());
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `Self::with_driver_call`
-        // で本体（H2D・確保・起動・readback）全体を capture 排他へ参加
-        // させる（`gemm_wmma.rs::CudaWmmaGemm::launch_f16_kernel` と同じ
-        // 「1 回の呼び出しにまとめて包む」方式）。
+        // `Self::with_driver_call` で本体（H2D・確保・起動・readback）全体を capture 排他へ参加させる
+        // （`gemm_wmma.rs::CudaWmmaGemm::launch_f16_kernel` と同じ「1 回の呼び出しにまとめて包む」方式）。
         self.with_driver_call(|| {
             let a_dev = self.stream.clone_htod(a)?;
             let b_dev = self.stream.clone_htod(b)?;
@@ -487,8 +475,7 @@ impl CudaElementwise {
             return Ok(Vec::new());
         }
 
-        // codex-review P0 指摘対応（PR #1390 是正）: `run_binary` と同じ
-        // 理由で `Self::with_driver_call` へ参加させる。
+        // `run_binary` と同じ理由で `Self::with_driver_call` へ参加させる。
         self.with_driver_call(|| {
             let a_dev = self.stream.clone_htod(a)?;
             let mut out_dev = self.allocator.alloc_uninit_f32(numel)?;
@@ -886,40 +873,31 @@ fn launch_three_buffer_resident(
     // SAFETY: 不変条件は寸法引数・バッファ長・起動構成の対応で、次のとおり満たされる。
     // - 実長: `a`／`b`／`out` の実長が `lens`（非 0・`i32::MAX` 以下）と一致することを上で本関数自身が
     //   検査している。呼び出し元は `lens` を検査済みの値から作る。elementwise 二項は 3 本とも `numel`。
-    //   CrossEntropy は `CrossEntropyPlan`（非公開フィールド・`revalidate` 済みで `m*c == numel`）から
-    //   `logits = [m*c]`・`targets = [m]` を作り、カーネルが `targets[s]`（`s < m`）と
-    //   `logits[s*c + j]`（`j < c`、行起点は `long long`）で読む範囲は、ちょうどこの 2 本の長さに収まる。
-    //   `ints = [m, c]` は同じ plan から `i32` へ checked 変換した値で、実長との食い違いは起こらない。
-    //   ただし `ints` の値と `lens` の整合（`ints = [m, c]` と `lens = [m*c, m, ..]` の対応）は本関数では
-    //   検査しない。整合は呼び出し元（`CrossEntropyPlan`・`revalidate` 済み）の責務で、カーネル側の
-    //   手動境界チェックは `ints` を信頼して `lens` との食い違いを検出できない。
-    // - 起動構成: CE forward の共有配列 `row_loss[CE_BLOCK_DIM]` の長さと起動ブロック幅
-    //   （`block_dim.x = CE_BLOCK_DIM`）は同じ定数 `kernels_cross_entropy::CE_BLOCK_DIM` から導かれ
-    //   （カーネルも `blockDim.x != CE_BLOCK_DIM` なら何も書かず return する）、チャンクの
-    //   スレッド添字は `row_loss` の範囲に収まる。backward は 1 スレッド 1 行で `grid = ceil(m / 256)`、
-    //   余剰スレッドは `sl >= m` で戻る。
-    // - softmax VJP（`softmax_vjp`。イシュー #4578）: `SoftmaxVjpPlan`（非公開フィールド・`revalidate`
-    //   済みで `rows*cols == numel`）から `lens = [numel; 3]`・`ints = [rows, cols]` を作る。カーネルが
-    //   読み書きする `off + j`（`off = r*cols`、`r < rows`、`j < cols`、`long long`）は `numel` 未満に
-    //   収まり、3 本の長さはちょうど `numel`。起動は 1 スレッド 1 行・`grid = ceil(rows/256)`・共有メモリなしで、
-    //   余剰スレッドは `r >= rows` で戻る。この呼び出し元の追加で到達カーネルが 1 本増える
-    //   （`softmax_vjp_f32`。監査記録 §13・§21.3 (A)）。`unsafe` ブロック自体は増えない。
-    // - Embedding（`embedding`。イシュー #4506）: forward は `EmbeddingFwdPlan`（非公開フィールド・
-    //   `revalidate` 済みで `out_numel == m*D`・`weight_numel == V*D`・全寸法 `i32::MAX` 以下）から
-    //   `lens = [m, V*D, m*D]`・`ints = [m, V, D]` を作る。カーネルが読む `ids[i]`（`i < m`）・
-    //   `weight[t*D + d]`（`0 <= t < V` を復号で確かめた後。`d < D`、`long long`）と書く `out[idx]`
-    //   （`idx < m*D`）は、この 3 本の長さに収まる。backward は `EmbeddingBwdPlan`（同様）から
-    //   `lens = [m, m*D, V*D]`・`ints = [m, V, D, transposed, padding_idx]` を作り、読む `ids[i]`・
-    //   `g[i*D + d]` または `g[d*m + i]`（`i < m`・`d < D`）と書く `out[idx]`（`idx < V*D`。grad 範囲の部分
-    //   ビュー）は同様に収まる。起動は 1 スレッド 1 出力要素・`grid = ceil(要素数/256)`・共有メモリなしで、
-    //   余剰スレッドは `idx >= 要素数` で戻る。`ints` の値と `lens` の整合は plan が同じ値から作ることで
-    //   担保する（本関数は検査しない）。この呼び出し元の追加で到達カーネルが 2 本増える
-    //   （`embedding_fwd_f32`・`embedding_bwd_f32`。承認記録 §19）。`unsafe` ブロック自体は増えない。
-    // カーネル側は各呼び出し元の手動境界チェック（REQ-8。`kernels_elementwise.rs`・
-    // `kernels_cross_entropy.rs` 参照）で OOB を防ぐ。前提（本関数では検査できない）: `func` の
-    // シグネチャは `(a, b, out, int × ints.len(), float × floats.len())`。`ints`／`floats` は
-    // スカラー値渡しでデバイスメモリの境界とは無関係。`CudaArg`／`CudaArgMut` は配置ごとの cudarc
-    // 型へ委譲するだけで、カーネル・起動 config は配置に依らず共有する。
+    //   ただし `ints` の値と `lens` の整合（`ints = [m, c]` と `lens = [m*c, m, ..]` の対応など）は本関数では
+    //   検査しない。整合は呼び出し元（各 plan。非公開フィールド・`revalidate` 済み）の責務で、カーネル側の
+    //   手動境界チェックは `ints` を信頼するため `lens` との食い違いを検出できない。
+    // - CrossEntropy: `CrossEntropyPlan`（`m*c == numel`）から `logits = [m*c]`・`targets = [m]`・
+    //   `ints = [m, c]`（`i32` へ checked 変換）を作る。カーネルが読む `targets[s]`（`s < m`）・
+    //   `logits[s*c + j]`（`j < c`、行起点は `long long`）はこの 2 本の長さに収まる。forward の共有配列
+    //   `row_loss[CE_BLOCK_DIM]` と起動ブロック幅 `block_dim.x` は同じ定数 `kernels_cross_entropy::CE_BLOCK_DIM`
+    //   から導かれ（カーネルも `blockDim.x != CE_BLOCK_DIM` なら何も書かず return）、backward は
+    //   1 スレッド 1 行・`grid = ceil(m / 256)` で、余剰スレッドは `sl >= m` で戻る。
+    // - softmax VJP: `SoftmaxVjpPlan`（`rows*cols == numel`）から `lens = [numel; 3]`・`ints = [rows, cols]`。
+    //   カーネルの `off + j`（`off = r*cols`、`r < rows`、`j < cols`、`long long`）は `numel` 未満。
+    //   1 スレッド 1 行・`grid = ceil(rows/256)`・共有メモリなしで、余剰は `r >= rows` で戻る。
+    //   到達カーネルは `softmax_vjp_f32`（監査記録 §13・§21.3 (A)）。`unsafe` ブロック自体は増えない。
+    // - Embedding: forward は `EmbeddingFwdPlan`（`out_numel == m*D`・`weight_numel == V*D`・全寸法
+    //   `i32::MAX` 以下）から `lens = [m, V*D, m*D]`・`ints = [m, V, D]`。読む `ids[i]`（`i < m`）・
+    //   `weight[t*D + d]`（`0 <= t < V` を復号で確認後。`d < D`）と書く `out[idx]`（`idx < m*D`）は 3 本の
+    //   長さに収まる。backward は `EmbeddingBwdPlan` から `lens = [m, m*D, V*D]`・
+    //   `ints = [m, V, D, transposed, padding_idx]`。読む `ids[i]`・`g[i*D + d]` または `g[d*m + i]`
+    //   （`i < m`・`d < D`）と書く `out[idx]`（`idx < V*D`、grad 範囲の部分ビュー）も同様に収まる。
+    //   起動は 1 スレッド 1 出力要素・`grid = ceil(要素数/256)`・共有メモリなしで、余剰は `idx >= 要素数` で戻る。
+    //   到達カーネルは `embedding_fwd_f32`・`embedding_bwd_f32`（承認記録 §19）。`unsafe` ブロック自体は増えない。
+    // - カーネル側は各呼び出し元の手動境界チェック（REQ-8。`kernels_elementwise.rs`・
+    //   `kernels_cross_entropy.rs`）で OOB を防ぐ。前提（本関数では検査できない）: `func` のシグネチャは
+    //   `(a, b, out, int × ints.len(), float × floats.len())`。`ints`／`floats` はスカラー値渡しで
+    //   デバイスメモリの境界と無関係。`CudaArg`／`CudaArgMut` は配置ごとの cudarc 型へ委譲するだけ。
     unsafe {
         let mut builder = stream.launch_builder(func);
         a.push(&mut builder);
@@ -977,9 +955,7 @@ pub(crate) fn launch_nary(
         return Ok(Vec::new());
     }
 
-    // `run_binary`／`run_unary` と同じ理由（codex-review P0 指摘対応・
-    // PR #1390 是正の踏襲）で本体全体を CUDA Graph capture 排他へ
-    // 参加させる。
+    // `run_binary`／`run_unary` と同じ理由で、本体全体を CUDA Graph capture 排他へ参加させる。
     context_cache::with_driver_call(ordinal, || {
         let mut dev_bufs = Vec::with_capacity(leaves.len());
         for l in leaves {

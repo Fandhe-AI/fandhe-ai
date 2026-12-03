@@ -1,77 +1,24 @@
-//! CUDA f32 GEMM の形状別カーネル選択ヒューリスティック（イシュー #1035）。
+//! CUDA f32 GEMM の形状別カーネル選択ヒューリスティック。
 //!
-//! # このモジュールの役割
+//! 純関数 [`select_f32_gemm_variant`] が、M/N/K 歪度・SM 数・アラインメントから
+//! [`GemmVariantKind::Simple`]（現行 `TILED_F32`）／[`GemmVariantKind::DoubleBuffer`]（smem 2 面プリフェッチ）を選ぶ。
+//! 実測なしで決定的に切り替え、判定不能時は現行実装へ倒す（`docs/perf/cuda-gemm-cost-model-selection.md`）。
 //!
-//! 親ツリー #1029（GEMM カーネルの candle 超え）・#1007 の Phase 2。
-//! 現行の f32 本番経路（`gemm_auto.rs::CudaGemmAuto::run_f32` →
-//! `tensor_core::dispatch::select_gemm_kernel` → `CudaGemm::run_tiled_f32`
-//! 固定）は `kernels::TILED_F32`（32x32 単段 smem タイル）1 種のみで、
-//! grid が SM を埋めきれない小サイズ（N=256〜512 級。candle 実測
-//! 423〜1,109 GFLOP/s @GB10。`docs/perf/cuda-gemm-kernel-vs-frameworks-
-//! baseline.md` §3.2）で SM が遊ぶ問題に対処できない。
+//! # SplitK 撤退の判断
 //!
-//! 本モジュールは `docs/perf/cuda-gemm-cost-model-selection.md`（#527・
-//! C-9b）の静的コストモデルの考え方（実測なしで決定的に候補を切り替える
-//! 純関数設計・判定不能時は安全側〈= 現行実装〉へフォールバック）を踏襲し、
-//! M/N/K 歪度・SM 数・アラインメントを入力に
-//! [`GemmVariantKind::Simple`]（現行 `TILED_F32`）／
-//! [`GemmVariantKind::DoubleBuffer`]（smem 2 面プリフェッチ）のいずれかを
-//! 選ぶ [`select_f32_gemm_variant`] を提供する。
+//! [`GemmVariantKind::SplitK`]（K 方向分割 + 決定的縮約）は GB10 実機で REQ-2 複合判定 FAIL
+//! （m=n=128,k=8192,`num_splits=8`。`docs/perf/cuda-gemm-f32-variant-selection.md` §1a）。
+//! 原因は K 分割縮約の演算順序が CPU 参照実装（単一の逐次 `mul_add` 連鎖）と異なる丸め結果を生むこと
+//! （`tests/splitk_reorder_error_host_model.rs`）。tolerance・参照実装の変更はユーザー承認必須
+//! （`.claude/rules/security.md` A08）なので、選択候補から外し K 支配的形状も Simple へ倒す。
+//! `SplitK` 型・[`derive_split_count`]・[`validate_split_k_launch`]・カーネルソースは
+//! `internal-diagnostics` feature 限定の診断入口（`run_split_k_forced`）として残す
+//! （split 順序を反映した parity 契約の是非は spec 側の議論候補。`out-of-scope-tracking.md` 準拠）。
 //!
-//! # SplitK 撤退の判断（イシュー #1100）
-//!
-//! [`GemmVariantKind::SplitK`]（K 方向分割 + 決定的縮約。
-//! `rmsnorm.rs::derive_dw_split` と同型の 2 段リダクション）は #1035 で
-//! ヒューリスティック候補として追加したが、GB10 実機実測（#1031。
-//! `docs/perf/cuda-gemm-f32-variant-selection.md` §1a）で REQ-2 複合判定
-//! FAIL（m=n=128,k=8192,`num_splits=8`: fail_count=8/16384）を検出した。
-//! イシュー #1100 の計画セッションでホスト側 Rust シミュレーション
-//! （`tests/splitk_reorder_error_host_model.rs`）により、この不一致は
-//! カーネルのバグではなく **K 方向を複数の部分和へ分割してから縮約する
-//! という split-K の演算順序そのものが、CPU 参照実装（`backend-cpu::
-//! matmul_reference_fma`。K 方向を分割しない単一の逐次 `mul_add` 連鎖）
-//! と異なる丸め結果を生む**ことを確認した。精度を f32→f64 へ引き上げても
-//! fail 数は減らず（差分の支配項は CPU 参照実装自身の丸め誤差であり、
-//! 真値ゼロ近傍〈桁落ち〉要素では絶対誤差救済閾値を超える）、tolerance・
-//! 参照実装の変更はユーザー承認必須（`.claude/rules/security.md` A08）の
-//! ため本イシューでは行えない。よって **[`select_f32_gemm_variant`] は
-//! SplitK を選択候補から撤退させ、K 支配的形状も
-//! [`GemmVariantKind::Simple`]（`blocks < num_sms` のため
-//! [`GemmVariantKind::DoubleBuffer`] の前提〈`blocks >= num_sms`〉も
-//! 満たさない）へ倒す**（安全側＝現行本番既定と同一の数値契約）。
-//!
-//! [`GemmVariantKind::SplitK`] 型・[`derive_split_count`]・
-//! [`validate_split_k_launch`]・カーネルソース
-//! （[`crate::kernels_gemm_variants::SPLITK_PARTIAL_F32`]／
-//! [`crate::kernels_gemm_variants::SPLITK_REDUCE_F32`]）自体は削除せず、
-//! `internal-diagnostics` feature 限定の診断専用エントリ
-//! （`gemm_variant_selection.rs::CudaGemmF32VariantSelection::
-//! run_split_k_forced`）として保持する（split 順序を反映した parity
-//! 契約の是非は spec 側の議論候補として引き継ぐ。`out-of-scope-tracking.md`
-//! 準拠）。
-//!
-//! # 呼び出し元・呼び出し先の文脈
-//!
-//! - GPU 資源を必要としない純関数のみで構成する（受け入れ条件 (b)
-//!   「選択ロジックのユニットテスト」を通常 CI（`#[ignore]` 不要）で
-//!   充足するため）。
-//! - 実際のカーネル起動・NVRTC コンパイルは呼び出し側
-//!   （`gemm_variant_selection.rs::CudaGemmF32VariantSelection::new`。
-//!   `internal-diagnostics` feature 限定の opt-in 経路）が担う。
-//!   本モジュールはどのカーネルを使うべきかの「判定」のみを返し、
-//!   実行はしない（A03 インジェクション対策と同じ関心の分離: 判定に
-//!   使う入力は形状の数値のみで、外部文字列を一切埋め込まない）。
-//! - **本番既定経路（`CudaGemm::new`・`run_tiled_f32`・
-//!   `CudaGemmAuto::run_f32`）へは結線しない**（#1035 実装計画 §3・§8。
-//!   実機実測〈全 N で candle 以上の判定・暫定閾値の補正〉とユーザー承認を
-//!   経てから後続 Issue で判断する）。
-//!
-//! # 暫定閾値についての注記
-//!
-//! [`SPLITK_MIN_K`] 等の定数は実機実測前の**暫定値**である。GB10 実機での
-//! A/B 計測後に補正することを想定しているが、`cost_model`（#527）と同じ
-//! 方針で**補正は 1 回限りとし、実測を追わない補正ループは行わない**
-//! （`docs/perf/cuda-gemm-f32-variant-selection.md` 参照）。
+//! - GPU 資源を使わない純関数のみ。起動・NVRTC コンパイルは呼び出し側（`gemm_variant_selection.rs`）が担い、入力は形状の数値のみ。
+//! - 本番既定経路（`CudaGemm::new`・`run_tiled_f32`・`CudaGemmAuto::run_f32`）へは結線しない（実装計画 §3・§8。実機実測とユーザー承認を経て後続 Issue で判断）。
+//!   [`SPLITK_MIN_K`] 等の閾値は実測前の暫定値で、補正は 1 回限りで、実測を追わない補正ループは行わない
+//!   （`docs/perf/cuda-gemm-f32-variant-selection.md`）。
 
 use crate::error::CudaError;
 
@@ -180,37 +127,19 @@ fn derive_split_count(num_blocks: u64, num_sms: u32, k: u32) -> u32 {
     splits.min(max_by_k).max(1)
 }
 
-/// SplitK（診断専用。イシュー #1100）を明示的に起動する前に、`m`/`n`/`k`・
-/// `num_sms` から [`derive_split_count`] が導く「妥当な分割数」を計算する
-/// クレート内公開ラッパー。`gemm_variant_selection.rs::
-/// CudaGemmF32VariantSelection::recommend_split_count`（`internal-
-/// diagnostics` feature 限定）が呼ぶ唯一の呼び出し元であり、選択候補から
-/// 撤退した SplitK を `run_split_k_forced` で診断的に再現する際に
-/// `derive_split_count`／[`SPLITK_MIN_K`]／`num_blocks` を到達可能に
-/// 保つ（`select_f32_gemm_variant` 自体はこれらを呼ばなくなったため）。
+/// SplitK（診断専用）を明示的に起動する前に、`m`/`n`/`k`・`num_sms` から [`derive_split_count`] が導く
+/// 「妥当な分割数」を計算するクレート内公開ラッパー。唯一の呼び出し元は
+/// `gemm_variant_selection.rs::CudaGemmF32VariantSelection::recommend_split_count`
+/// （`internal-diagnostics` feature 限定）で、`run_split_k_forced` による診断的な再現のために
+/// `derive_split_count`／[`SPLITK_MIN_K`]／`num_blocks` を到達可能に保つ。
 ///
-/// # 戻り値の契約（イシュー #1100 codex-review 指摘で `Option<u32>` 化）
-///
-/// `derive_split_count` は分割の意義が薄い場合（`k < SPLITK_MIN_K`・
-/// `num_blocks(m, n) == 0`・`num_sms == 0`・K が小さく
-/// `SPLITK_MIN_K_PER_SPLIT` 制約で 1 分割にクランプされる場合を含む）に
-/// `1`（= 事実上分割なし）を返しうるが、[`validate_split_k_launch`] は
-/// `num_splits == 1` を常に拒否する（`[2, SPLITK_MAX_SPLITS]` のみ許容）。
-/// 内部値が `1` のまま `Some(1)` を返すと、呼び出し元が戻り値をそのまま
-/// `run_split_k_forced` へ渡す正規呼び出しが必ず `InvalidShape` になる
-/// 契約不整合が生じるため、本関数は分割不能を `None` で明示し、`Some` の
-/// 場合は必ず `[2, SPLITK_MAX_SPLITS]`（`validate_split_k_launch` が
-/// 受理可能な範囲）の値であることを保証する。
-///
-/// さらに `derive_split_count` は `num_splits` の範囲（`[2,
-/// SPLITK_MAX_SPLITS]`）のみを決定し、`m`／`n` に応じた部分和バッファ
-/// サイズ（[`SPLITK_PARTIAL_MAX_BYTES`] cap・オーバーフロー）は考慮しない。
-/// そのため範囲内の `num_splits` でも `m`／`n` が大きい形状では
-/// `validate_split_k_launch` が `InvalidShape` を返しうる（PR #1111
-/// codex-review／Cursor Bugbot 指摘）。本関数は `Some` を返す前に必ず
-/// [`validate_split_k_launch`] を適用し、失敗した場合は `None` を返す
-/// ことで「本関数が `Some` を返せば `validate_split_k_launch` を必ず
-/// 通る」契約を保証する。
+/// - 戻り値: 分割不能なら `None`。`Some` の値は必ず `[2, SPLITK_MAX_SPLITS]` で、
+///   [`validate_split_k_launch`] を通る。
+/// - 理由: `derive_split_count` は分割の意義が薄い場合（`k < SPLITK_MIN_K`・`num_blocks(m, n) == 0`・
+///   `num_sms == 0`・`SPLITK_MIN_K_PER_SPLIT` 制約で 1 分割にクランプされる場合）に `1`（分割なし）を返しうるが、
+///   [`validate_split_k_launch`] は `num_splits == 1` を常に拒否する（`[2, SPLITK_MAX_SPLITS]` のみ許容）。また範囲だけを決め、`m`／`n` に応じた部分和バッファサイズ
+///   （[`SPLITK_PARTIAL_MAX_BYTES`] cap・オーバーフロー）は見ないため、`Some` を返す前に
+///   [`validate_split_k_launch`] を適用し、失敗なら `None` にする。
 pub(crate) fn recommend_split_count(m: u32, n: u32, k: u32, num_sms: u32) -> Option<u32> {
     if k < SPLITK_MIN_K {
         return None;
@@ -233,42 +162,25 @@ fn split_k_partial_bytes(num_splits: u32, m: u32, n: u32) -> Option<u64> {
         .and_then(|v| v.checked_mul(4))
 }
 
-/// M/N/K・SM 数・候補可用性から使うべき GEMM 変種を判定する（純関数・
-/// 決定的・オーバーフロー安全）。
+/// M/N/K・SM 数・候補可用性から使うべき GEMM 変種を判定する（純関数・決定的・オーバーフロー安全）。
 ///
-/// # SplitK を選択しない理由（イシュー #1100）
-///
-/// 本関数はかつて（#1035）K 支配的形状で [`GemmVariantKind::SplitK`] を
-/// 選ぶ分岐を持っていたが、GB10 実機実測（#1031）で REQ-2 複合判定 FAIL
-/// を検出し、イシュー #1100 の計画セッションでその原因が K 方向分割
-/// 縮約による累積順序の再結合誤差（CPU 参照実装との丸め方式の非両立。
-/// tolerance・参照実装の変更はユーザー承認必須のため是正不能）と判明した
-/// ため、SplitK 分岐を撤退した（本モジュール冒頭「SplitK 撤退の判断」
-/// 参照）。K 支配的形状（`blocks < num_sms`）は下記 DoubleBuffer の前提
+/// SplitK は選択しない。K 方向分割縮約の累積順序の再結合誤差が CPU 参照実装との REQ-2 複合判定を
+/// 満たさず、tolerance・参照実装の変更はユーザー承認必須で是正できないため（本モジュール冒頭
+/// 「SplitK 撤退の判断」参照）。K 支配的形状（`blocks < num_sms`）は DoubleBuffer の前提
 /// （`blocks >= num_sms`）も満たさないため、自然に Simple へ落ちる。
 ///
-/// # 引数
+/// - `m`／`n`／`k`: GEMM の形状（`gemm.rs::validate_gemm_dims` 通過後の正の値を想定するが、
+///   0 を含む任意の `u32` に対し panic しない）。
+/// - `num_sms`: `device.multiprocessor_count()` の実測結果。`None`（取得失敗）は判定不能として
+///   常に [`GemmVariantKind::Simple`] を返す（fail-safe。`swizzle::should_apply_swizzle` と同方針）。
+/// - `double_buffer_available`: `TILED_DB_F32` のコンパイル・ロードが成功しているか。`false` なら
+///   DoubleBuffer を選ばず Simple へフォールバックする（未コンパイルのカーネルを選ばないため）。
 ///
-/// - `m`／`n`／`k`: GEMM の形状（`gemm.rs::validate_gemm_dims` 通過後の
-///   正の値を想定するが、0 を含む任意の `u32` に対し panic しない）。
-/// - `num_sms`: `device.multiprocessor_count()` の実測結果。`None` は
-///   取得失敗を意味し、判定不能として常に [`GemmVariantKind::Simple`]
-///   を返す（fail-safe。`swizzle::should_apply_swizzle` と同じ「SM 数が
-///   取れない環境では高度な分岐をしない」方針）。
-/// - `double_buffer_available`: 呼び出し側で `TILED_DB_F32` のコンパイル・
-///   ロードが成功しているか（`gemm_variant_selection.rs` の
-///   `Option<CudaFunction>` フィールドが `Some` か）。`false` の場合は
-///   DoubleBuffer を選ばず Simple へフォールバックする（未コンパイルの
-///   カーネルを選んでしまう事故を防ぐ）。
-///
-/// # 判定順序（実装計画 §3 のヒューリスティック仕様。#1100 で SplitK 分岐を撤退）
-///
-/// 1. **DoubleBuffer**: `num_blocks >= num_sms`（grid が SM を十分埋める）
-///    かつ `k >= DOUBLE_BUFFER_MIN_K` かつ M/N/K が `VARIANT_TILE` の倍数
-///    （アラインメント。整列時のみ利得を見込み、非整列は Simple のまま
-///    ——正しさ自体はカーネル側の手動境界チェックで担保するため、ここでの
-///    アラインメント判定は純粋に利得予測であり安全性の条件ではない）。
-/// 2. それ以外・入力不能（`num_sms.is_none()`）: **Simple**。
+/// 判定順序（実装計画 §3）:
+/// 1. DoubleBuffer: `num_blocks >= num_sms` かつ `k >= DOUBLE_BUFFER_MIN_K` かつ M/N/K が
+///    `VARIANT_TILE` の倍数。整列は利得予測であり安全性の条件ではない（正しさはカーネル側の
+///    手動境界チェックで担保する）。
+/// 2. それ以外・入力不能（`num_sms.is_none()`）: Simple。
 pub fn select_f32_gemm_variant(
     m: u32,
     n: u32,
@@ -441,9 +353,8 @@ mod tests {
         assert!(splits <= 2);
     }
 
-    // --- recommend_split_count（イシュー #1100 codex-review 指摘: 戻り値
-    // Option<u32> 化。`Some` は必ず validate_split_k_launch が受理する
-    // [2, SPLITK_MAX_SPLITS] の範囲内であることを保証する契約） ---
+    // --- recommend_split_count（戻り値 Option<u32>。`Some` は必ず validate_split_k_launch が
+    // 受理する [2, SPLITK_MAX_SPLITS] の範囲内であることを保証する契約） ---
 
     #[test]
     fn recommend_split_count_returns_none_when_k_below_min() {
@@ -476,8 +387,7 @@ mod tests {
     #[test]
     fn recommend_split_count_some_is_always_validate_split_k_launch_acceptable() {
         // Some(num_splits) を返す場合は run_split_k_forced へそのまま
-        // 渡しても validate_split_k_launch が受理する範囲であることを
-        // 保証する（codex-review P2 指摘の再発防止）。
+        // 渡しても validate_split_k_launch が受理する範囲であることを保証する。
         let m = 4096;
         let n = 4096;
         let k = 65536;
@@ -490,13 +400,10 @@ mod tests {
 
     #[test]
     fn recommend_split_count_returns_none_when_partial_buffer_exceeds_cap() {
-        // PR #1111 codex-review／Cursor Bugbot 指摘: derive_split_count が
-        // [2, SPLITK_MAX_SPLITS] 範囲内の値を返しても、m/n が大きいと
+        // derive_split_count が [2, SPLITK_MAX_SPLITS] 範囲内の値を返しても、m/n が大きいと
         // 部分和バッファが SPLITK_PARTIAL_MAX_BYTES cap を超えうる。
         // m=n=8192・num_splits=2 で 2*8192*8192*4 = 536,870,912 bytes
-        // (> cap の 268,435,456 bytes) となる形状で None を返すことを
-        // 検証する（従来は cap 検査なしで Some を返し run_split_k_forced/
-        // validate_split_k_launch で InvalidShape になっていた）。
+        // (> cap の 268,435,456 bytes) となる形状で None を返すことを検証する。
         let m = 8192;
         let n = 8192;
         let k = 65536;

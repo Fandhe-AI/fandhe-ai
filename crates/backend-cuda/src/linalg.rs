@@ -1,55 +1,25 @@
-//! CUDA 線形代数（LU 系: `solve`・`inv`・`det`）の内部 opt-in ゲート・
-//! 入力検証・ホスト後処理・NVRTC ハンドル（イシュー #2674・親イシュー
-//! #2672・設計判断記録 `docs/backend-gpu-linalg-decision.md` §3〜§7）。
+//! CUDA 線形代数（LU 系: `solve`・`inv`・`det`、分解系: `cholesky`・`qr`・`eigh`）の内部 opt-in ゲート・
+//! 入力検証・ホスト後処理・NVRTC ハンドル（設計判断記録 `docs/backend-gpu-linalg-decision.md` §3〜§7）。
 //!
-//! # 役割と呼び出し文脈
+//! - 呼び出し: `ops.rs::CudaBackendOps::{linalg_inv, linalg_solve, linalg_det, linalg_cholesky, linalg_qr,
+//!   linalg_eigh}` が [`gpu_linalg_enabled`] と検証関数（[`validate_square_factor_dims`]・[`validate_qr_dims`]）を呼ぶ。
+//!   ゲートが OFF（既定）なら `BackendError::Unsupported` を返し、`Var` 側がホスト `f64` 参照実装へフォールバックする。
+//! - NVRTC ハンドル: [`CudaLinalg::new`] が `kernels_linalg.rs` の 2 カーネル、[`CudaLinalgFactor::new`] が
+//!   `kernels_linalg_factor.rs` の 3 カーネルをコンパイル・ロードする（safe API のみ）。
+//! - ホスト後処理: [`lu_diag_product`]・[`normalize_max_abs_sign`]・[`eigh_sort_and_normalize`]・[`qr_finalize`] は
+//!   `backend-cpu/src/linalg.rs` の同名処理と同一演算列の意図的複製（クレート間依存を作らない。設計記録 §3）。
+//! - 公開範囲: 本モジュールは `backend-cuda` 内 `pub`。`facade` は `fandhe_ai::set_cuda_gpu_linalg_enabled`／
+//!   `cuda_gpu_linalg_enabled` で 1 行委譲により公開する（`pub use` はしない。`crates/facade/tests/api_surface.rs` の
+//!   正ガードで固定。公開形の正は設計記録 §11）。
 //!
-//! - `ops.rs::CudaBackendOps::{linalg_inv, linalg_solve, linalg_det}` が
-//!   [`gpu_linalg_enabled`] と検証関数を呼ぶ。ゲートが OFF（既定）なら従来
-//!   どおり `BackendError::Unsupported` を返し、`Var` 側がホスト `f64` 参照
-//!   実装へフォールバックする既存契約を保つ。
-//! - [`CudaLinalg::new`] が `kernels_linalg.rs` の 2 カーネルを NVRTC
-//!   コンパイル・ロードする（safe API のみ）。
-//! - [`lu_diag_product`] は LU 対角積のホスト後処理（`backend-cpu/src/
-//!   linalg.rs::lu_diag_product` と同一演算列の意図的複製。クレート間依存を
-//!   作らない。設計記録 §3）。
-//!
-//! - 分解系 3 演算（`linalg_cholesky`／`linalg_qr`／`linalg_eigh`。イシュー
-//!   #2675）は同じゲートの背後にあり、[`validate_square_factor_dims`]・
-//!   [`validate_qr_dims`]（サイズ検証）、[`normalize_max_abs_sign`]・
-//!   [`eigh_sort_and_normalize`]・[`qr_finalize`]（ホスト後処理。
-//!   `backend-cpu/src/linalg.rs` の同名処理と同一演算列の意図的複製）、
-//!   [`CudaLinalgFactor::new`]（`kernels_linalg_factor.rs` の 3 カーネルの
-//!   NVRTC コンパイル・ロード）を提供する。
-//!
-//! # 公開範囲
-//!
-//! 本モジュールは `backend-cuda` 内 `pub`。`facade` は `fandhe_ai::set_cuda_gpu_linalg_enabled`／
-//! `cuda_gpu_linalg_enabled` で 1 行委譲により公開する（イシュー #3405。`pub use` による
-//! 再公開はしない。`crates/facade/tests/api_surface.rs` の正ガードで機械固定。公開形の
-//! 正は設計記録 §11）。
-//!
-//! # カーネル起動（Stage B。イシュー #3135・親イシュー #3133）
-//!
-//! cudarc の `launch` は `unsafe fn` のため、起動 2 箇所だけが本モジュールの
-//! 起動ブロックになる（`docs/gpu-linalg-kernel-launch-unsafe-audit.md` の
-//! 行 ID CU-1＝`launch_lu`・CU-2＝`run_lu_solve_f32`。共通不変条件 (a)〜(h)
-//! は同記録 §3）。承認状態は同記録 §1 のとおり「親 #3133 本文に承認済みの
-//! 記載あり（承認コメントの URL は未確認）」であり、security-auditor の
-//! 監査結果は同記録 §8 に記す。
-//!
-//! - 実行 API: `CudaLinalg::run_lu_solve_f32`・`CudaLinalg::run_lu_inv_f32`・
-//!   `CudaLinalg::run_lu_det_f32`（`ops.rs` の LU 系 3 演算が
-//!   `context_cache::cached_linalg` 経由で呼ぶ）。H2D の前にホストで
-//!   `f32`→`f64` へ変換し、D2H の後に 1 回だけ `as f32` する（設計記録 §4）。
-//!   `status` は必ず読み戻し、特異は `LuSolveOutcome`（solve／inv）・`0.0`
-//!   （det）へ写す。
-//! - 実機（GB10）での NVRTC コンパイル・parity・特異写像の実測は #3138。
-//!   `docs/perf/logs/cuda-linalg-lu-2674/README.md` に状態を記す。
-//!
-//! 分解系 3 演算（cholesky・QR・eigh）は D-C 承認（親 #3133）と監査記録（CU-3・CU-4・CU-5）に基づき
-//! イシュー #3136 で起動を実装済みで、[`CudaLinalgFactor::run_cholesky_f32`]・
-//! [`CudaLinalgFactor::run_qr_f32`]・[`CudaLinalgFactor::run_eigh_f32`] が `unsafe`（`launch`）を持つ。
+//! cudarc の `launch` は `unsafe fn` のため、LU 系の起動ブロックは `launch_lu`・`run_lu_solve_f32` の 2 箇所
+//! （`docs/gpu-linalg-kernel-launch-unsafe-audit.md` の CU-1・CU-2。共通不変条件 (a)〜(h) は同記録 §3。監査結果は §8）。
+//! 分解系は [`CudaLinalgFactor::run_cholesky_f32`]・[`CudaLinalgFactor::run_qr_f32`]・[`CudaLinalgFactor::run_eigh_f32`]
+//! が `unsafe`（`launch`）を持つ（CU-3・CU-4・CU-5）。承認は親 #3133 本文に記載があるが承認コメントの URL は未確認。
+//! LU 系の実行 API（`CudaLinalg::run_lu_solve_f32`・`run_lu_inv_f32`・`run_lu_det_f32`。`ops.rs` が
+//! `context_cache::cached_linalg` 経由で呼ぶ）は H2D の前にホストで `f32`→`f64` へ変換し、D2H の後に 1 回だけ
+//! `as f32` する（設計記録 §4）。`status` は必ず読み戻し、特異は `LuSolveOutcome`（solve／inv）・`0.0`（det）へ写す。
+//! 実機（GB10）での NVRTC コンパイル・parity・特異写像の実測は #3138（`docs/perf/logs/cuda-linalg-lu-2674/README.md`）。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,8 +136,7 @@ fn ldexp(m: f64, e: i32) -> f64 {
 /// LU 対角（`diag`）の総積（置換符号 `sign` 込み）を仮数・指数分離で
 /// 計算する。`diag([1e30; 11], [1e-30; 11])` のような大小スケール混在でも
 /// 中間積が overflow しない（`backend-cpu/src/linalg.rs::lu_diag_product`
-/// と同一演算列。codex-review 指摘 PRRT_kwDOTuUCJc6hxiys の是正を踏襲）。
-/// 最終合成が `f64` 範囲外のときのみ `Inf`／`0.0`。
+/// と同一演算列）。最終合成が `f64` 範囲外のときのみ `Inf`／`0.0`。
 pub fn lu_diag_product(diag: &[f64], sign: f64) -> f64 {
     let mut mantissa = 1.0f64;
     let mut exponent: i64 = 0;
