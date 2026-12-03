@@ -1,30 +1,28 @@
 //! 索引・累積族（`Gather`・`Scatter`・`Embedding`・`Sort`・`Topk`・`Cummax`・
-//! `Cummin`・`Cumsum`）の `create_graph` 対応（イシュー #3083・親 #3076・決定記録
+//! `Cummin`・`Cumsum`）の `create_graph` 対応（決定記録
 //! `docs/autodiff-higher-order-grad-decision.md` §21・§25）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `replay_op`（forward 再生）と
-//! `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。子テープへ積む Op は
-//! すべて `supports_create_graph() == true` な構造 Op（`Gather`・`Scatter`・
-//! `Where`・`Narrow`・`Contiguous`・`Cumsum`）に限り、閉包性（子テープ上の勾配を
-//! さらに `backward_create_graph` で微分できること。§21.1(4)）を保つ。
-//! `Gather` の cgrad は `Scatter{Add}`、`Scatter` の d_src は `Gather` を積むため、
-//! この 2 variant は同時に対象にする必要がある。
+//! 親モジュール [`super`] の `replay_op`（forward 再生）と `build_cgrads`（1 階 VJP の
+//! 子テープ記録）から呼ばれる。子テープへ積む Op はすべて
+//! `supports_create_graph() == true` な構造 Op（`Gather`・`Scatter`・`Where`・`Narrow`・
+//! `Contiguous`・`Cumsum`）に限り、閉包性（子テープ上の勾配を `backward_create_graph` で
+//! さらに微分できること。§21.1(4)）を保つ。`Gather` の cgrad は `Scatter{Add}`、
+//! `Scatter` の d_src は `Gather` を積むため、この 2 variant は同時に対象にする。
 //!
 //! **方式**（1 階 `grad.rs` の同名 Op の VJP と同じ式。値は 1 階と bit 一致する）:
 //! - 索引系（`Gather`・`Sort`・`Topk`・`Cummax`・`Cummin`）は **V1/V2**: `index` を
 //!   ホストの定数として固定し、`zeros.scatter_add(dim, index, g)` を積む
-//!   （1 階と同じ `scatter_with_fallback(Add)` を通る。重複索引は f64 決定的集約）。
+//!   （1 階と同じ `scatter_with_fallback(Add)`。重複索引は f64 決定的集約）。
 //!   `Sort`／`Topk`／`Cummax`／`Cummin` の `Op` payload は `descending`／`largest` を
 //!   持たないため、写しの forward は値の選択だけを行う `Var::gather` で再生する
 //!   （値は親と bit 一致。子テープ上の Op タグだけが `Gather` になる）。
 //! - `Scatter` は d_src が `gather`（`Overwrite` は last-writer マスクの
 //!   `where_cond`。`mul` を使わず `inf*0` を避ける）、d_input は `Add` なら恒等、
 //!   `Overwrite` なら `scatter(g, index, 0)`。
-//! - `Embedding` は `Op::Embedding` として再生し（イシュー #3811・決定記録 §47・§71。
-//!   子テープ上の 1 階 VJP が行 `p` をマスクするため二階でも行・列 `p` が 0 になる）、
-//!   cgrad は `scatter_add` の後に `padding_idx` 行を `where_cond` で 0 にする。
-//! - `Cumsum` は **V3**: 構造は `flip → cumsum → flip`、ノードの前方値は 1 階と
-//!   同じホスト関数 `grad::cumsum_vjp_along`（lane ごとの f64 アキュムレータ）。
+//! - `Embedding` は `Op::Embedding` として再生し（決定記録 §47・§71）、cgrad は
+//!   `scatter_add` の後に `padding_idx` 行を `where_cond` で 0 にする。
+//! - `Cumsum` は **V3**: `flip → cumsum → flip`、前方値は 1 階と同じホスト関数
+//!   `grad::cumsum_vjp_along`（lane ごとの f64 アキュムレータ）。
 
 use fandhe_ai_tensor_core::{ScatterReduce, Tensor};
 

@@ -1,11 +1,10 @@
 //! 構造変換 3 Op（`Dropout`・`Interpolate`・`MaxUnpool`）の `create_graph` 対応
-//! （イシュー #3793・親 #3726・決定記録 `docs/autodiff-higher-order-grad-decision.md`
-//! §35・§56）。
+//! （決定記録 `docs/autodiff-higher-order-grad-decision.md` §35・§56）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `replay_op`（forward 再生）と
-//! `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。3 Op はどれも入力 x について
-//! 線形（`y = A·x`）なので cgrad は `Aᵀ g` で g だけに依存し、x についての二階の項は
-//! 恒等的に 0 になる（二階は下流の非線形からだけ流れる）。payload の追加は要らない。
+//! 親モジュール [`super`] の `replay_op`（forward 再生）と `build_cgrads`（1 階 VJP の
+//! 子テープ記録）から呼ばれる。3 Op はどれも入力 x について線形（`y = A·x`）なので
+//! cgrad は `Aᵀ g` で g だけに依存し、x についての二階の項は恒等的に 0 になる
+//! （二階は下流の非線形からだけ流れる）。
 //!
 //! 子テープへ積む Op は `Reshape`・`Contiguous`・`BroadcastTo`・`Mul`・`Where`・`Gather`・
 //! `Scatter(Add)` と、写しの `Dropout`・`Interpolate`・`MaxUnpool` で、すべて

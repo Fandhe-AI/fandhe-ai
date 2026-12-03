@@ -1,10 +1,9 @@
 //! 選択縮約 3 Op（`OrderSelect`・`MedianAll`・`Quantile`）の `create_graph` 対応
-//! （イシュー #3790・親 #3724・追跡表 #3717 項目 3。決定記録
-//! `docs/autodiff-higher-order-grad-decision.md` §34）。
+//! （決定記録 `docs/autodiff-higher-order-grad-decision.md` §34）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `replay_op`（forward 再生）・
-//! `build_cgrads`（1 階 VJP の子テープ記録）・`validate_ancestors`（入口検査）から
-//! 呼ばれる。`Max`／`Min`／`Amax`／`Amin` は別イシュー（#3789）の担当でここには含めない。
+//! 親モジュール [`super`] の `replay_op`（forward 再生）・`build_cgrads`（1 階 VJP の
+//! 子テープ記録）・`validate_ancestors`（入口検査）から呼ばれる。
+//! `Max`／`Min`／`Amax`／`Amin` はここに含めない（別イシュー #3789）。
 //!
 //! **方式**（値は 1 階 `grad.rs` の VJP と bit 一致する。契約は REQ-2 のまま）:
 //! - `OrderSelect` は **V1**: forward は `gather(dim, index_keep)` → `reshape`（値の選択のみ）、
@@ -19,7 +18,7 @@
 //! - 位置情報は tensor-core の `stat_reduce::quantile_select_host`（選択規則の単一情報源）。
 //!
 //! GPU: `BackendOps::stat_*` は CPU のみ実装で、CUDA／Metal ではホストへフォールバックする
-//! （経路区分 `H`）。実機 parity は未実測（Phase 10 の #3856・#3858）。
+//! （経路区分 `H`）。実機 parity は未実測（#3856）。
 
 use fandhe_ai_tensor_core::stat_reduce::{
     QuantileLaneSelect, median_all_host, median_all_vjp_host, quantile_select_host,

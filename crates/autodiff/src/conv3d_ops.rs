@@ -1,28 +1,22 @@
-//! Conv3d（`torch.nn.functional.conv3d`／`nn.Conv3d` 相当の
-//! cross-correlation。NCDHW 固定。イシュー #2158・設計
-//! `docs/conv-ops-design.md` §16）。`Var::conv2d` の空間 3 軸一般化
+//! Conv3d（`torch.nn.functional.conv3d`／`nn.Conv3d` 相当の cross-correlation。NCDHW 固定。
+//! 設計 `docs/conv-ops-design.md` §16）。`Var::conv2d` の空間 3 軸一般化
 //! （im2col3d＋GEMM の段階的合成）。
 //!
-//! **facade 公開（イシュー #2524。ルート #2499 の一括承認）**: `Var` は
-//! facade（`fandhe_ai` クレート）から直接再エクスポートされるため、
-//! `Var::conv3d`（本自由関数への 1 行委譲メソッド）として公開され、
+//! **facade 公開**: `Var::conv3d`（本自由関数への 1 行委譲）として公開済みで、
 //! `compat::Sequential::add_conv3d` からも学習・保存経路で使える
-//! （`docs/conv-ops-design.md` §16.7）。本モジュール自体と `nn::Conv3d`
-//! 型は facade から再エクスポートしない（承認範囲外。`crates/facade/
-//! src/lib.rs::VarConv3dHoldDoctestGuard` が縮小して衝突プローブを残す）。
+//! （`docs/conv-ops-design.md` §16.7）。本モジュール自体と `nn::Conv3d` 型は
+//! facade から再エクスポートしない。
 //!
-//! **新規 `Op`**: `crate::tape::Op::Conv3d`。`Op::Conv2d` と同じ
-//! 段階的合成（`ops.conv3d`〈override フック〉→ im2col3d →
-//! `gemm_batched`〈常にバックエンド〉→ `add`〈bias〉）で、`col`
-//! （im2col3d の中間結果）は `Op::Conv3d` に保持せず backward で
-//! 再計算する。低精度 conv3d はスコープ外のため `compute_dtype`
-//! フィールドを持たない（`Op::Conv2d` との差異）。
+//! **新規 `Op`**: `crate::tape::Op::Conv3d`。`Op::Conv2d` と同じ段階的合成
+//! （`ops.conv3d`〈override フック〉→ im2col3d → `gemm_batched`〈常にバックエンド〉→
+//! `add`〈bias〉）で、`col`（im2col3d の中間結果）は `Op::Conv3d` に保持せず backward で
+//! 再計算する。低精度 conv3d はスコープ外のため `compute_dtype` フィールドを持たない
+//! （`Op::Conv2d` との差異）。
 //!
-//! **数値契約**: `im2col3d` は算術を含まない純粋なコピー演算のため
-//! bit 完全一致、`col2im3d`（backward の d_input）は `f64` アキュム
-//! レータへの逐次加算契約（`.claude/rules/coding-rust.md` の勾配の
-//! 長軸縮約規約）、GEMM は forward が `gemm_batched`・VJP が
-//! `gemm_batched_fp32_strict`（`Op::Conv2d` と同一の数値契約）。
+//! **数値契約**: `im2col3d` は算術を含まない純粋なコピー演算のため bit 完全一致、
+//! `col2im3d`（backward の d_input）は `f64` アキュムレータへの逐次加算契約
+//! （`.claude/rules/coding-rust.md` の勾配の長軸縮約規約）、GEMM は forward が
+//! `gemm_batched`・VJP が `gemm_batched_fp32_strict`（`Op::Conv2d` と同一の数値契約）。
 
 use fandhe_ai_tensor_core::{Conv3dParams, ShapeError, conv3d_out_shape};
 

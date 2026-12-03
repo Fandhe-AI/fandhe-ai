@@ -1,6 +1,5 @@
 //! `bilinear`（PyTorch `F.bilinear(input1, input2, weight, bias)`、`nn.Bilinear` の計算本体
-//! 相当）の自由関数（イシュー #3818・親 #3813。設計記録
-//! `docs/nn-shrink-bilinear-channel-shuffle-decision.md` §2）。
+//! 相当）の自由関数（設計記録 `docs/nn-shrink-bilinear-channel-shuffle-decision.md` §2）。
 //!
 //! **新規 `Op`・`BackendOps`・カーネル・`unsafe`・依存はゼロ**（設計 §2 の不変条件）。既存の
 //! `Var::{permute, reshape, contiguous, matmul, unsqueeze, mul, sum, add}` の合成のみで、CPU・CUDA・
@@ -14,15 +13,14 @@
 //! `weight = [out, in1, in2]`、`bias = [out]`、出力 `[*, out]`。PyTorch は rank 1 入力も受けるが
 //! 本実装は拒否する（差分）。
 //!
-//! **合成**: 先頭の次元の積を `N` として `x1f = [N, in1]`・`x2f = [N, in2]` へ畳み、
-//! `W' = weight.permute([1,0,2]) → [in1, out·in2]` と `x1f.matmul(W')` → `[N, out, in2]` →
-//! `x2f` を `unsqueeze(1)` して `mul`（broadcast）→ `sum(軸 2)` → `[N, out]`。rank 2 の
-//! `MatMul`・`Permute`・`Contiguous`・`Reshape`・`Mul`・単一軸 `Sum`・`Add` はすべて
+//! **合成**: 先頭の次元の積 `N` へ畳んだ `x1f.matmul(weight.permute([1,0,2]) → [in1, out·in2])`
+//! → `[N, out, in2]` に `x2f.unsqueeze(1)` を `mul`（broadcast）→ `sum(軸 2)` → `[N, out]`。
+//! rank 2 の `MatMul`・`Permute`・`Contiguous`・`Reshape`・`Mul`・単一軸 `Sum`・`Add` はすべて
 //! `create_graph` の対象（`docs/autodiff-higher-order-grad-decision.md`）で、二階が追加実装なしで通る。
 //!
-//! **数値契約**: 縮約は `Var::matmul` の FMA 契約と `sum` の既存契約をそのまま継承する。バックエンド間の
+//! **数値契約**: 縮約は `Var::matmul` の FMA 契約と `sum` の既存契約を継承する。バックエンド間の
 //! bit 一致は主張せず、PyTorch・バックエンド間とも REQ-2 統一複合判定（相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満）で比較する。tolerance は変更しない。
+//! 絶対誤差 1e-5 未満）で比較する。
 //!
 //! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: tape・rank・各次元・bias shape の検査と
 //! 要素数の `checked_mul` は、tape へノードを積む前にすべて行う（エラー時に孤児ノードを残さない）。

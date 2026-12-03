@@ -1,39 +1,30 @@
-//! 決定性モード（イシュー #2157・親 #2131）。PyTorch
-//! `torch.use_deterministic_algorithms` に相当する、プロセスワイドな
-//! opt-in 状態を管理する。
+//! 決定性モード。PyTorch `torch.use_deterministic_algorithms` に相当する、
+//! プロセスワイドな opt-in 状態を管理する。
 //!
-//! **facade 公開（イシュー #2507。ルート #2499 のユーザー一括承認に基づく）**:
-//! crate ルート `fandhe_ai::set_deterministic`／`fandhe_ai::is_deterministic`
+//! **facade 公開**: crate ルート `fandhe_ai::set_deterministic`／`fandhe_ai::is_deterministic`
 //! が本モジュールへの薄い委譲として公開済み。本モジュール自体の再エクスポート
 //! （`fandhe_ai::determinism`）は承認形外で、facade の正ガードが拒否する
-//! （`docs/autodiff-determinism-mode-design.md` §6）。`Var` を経由しない
-//! 自由関数で構成するのは、`Var` への inherent メソッド追加が即座に facade
-//! 公開面へ出てしまうため（`crate::matrix_ops`／`crate::reduce_ops` と同じ判断）。
+//! （`docs/autodiff-determinism-mode-design.md` §6）。`Var` を経由しない自由関数で
+//! 構成するのは、`Var` への inherent メソッド追加が即座に facade 公開面へ出てしまうため
+//! （`crate::matrix_ops`／`crate::reduce_ops` と同じ判断）。
 //!
-//! **no-op 契約**（`docs/autodiff-determinism-mode-design.md` §0・§3。
-//! 必読）: `crates/backend-cpu` の棚卸し結果、`Tape::new()`（`NaiveOps`）
-//! ・`Tape::new_with_ops(Box::new(CpuBackendOps::new()))` いずれの本番
-//! 経路にも、結果がスレッド数・実行順に依存する非決定的な縮約は
-//! 見つからなかった（rayon 縮約は固定チャンク分割・チャンク番号順の
-//! 逐次結合、または出力要素ごとの排他書き込み。atomic 蓄積は本番
-//! 未結線）。そのため [`set_deterministic`] は状態を記録するのみで、
-//! 実行時の分岐・拒否は一切行わない。呼び出し元のない
-//! `AutodiffError` variant・使われないヘルパーは追加しない
-//! （`.claude/rules/coding-rust.md` の `#[allow(dead_code)]` 濫用禁止
-//! 方針）。
+//! **no-op 契約**（`docs/autodiff-determinism-mode-design.md` §0・§3。必読）:
+//! `crates/backend-cpu` の棚卸し結果、`Tape::new()`（`NaiveOps`）・
+//! `Tape::new_with_ops(Box::new(CpuBackendOps::new()))` いずれの本番経路にも、
+//! 結果がスレッド数・実行順に依存する非決定的な縮約は見つからなかった
+//! （rayon 縮約は固定チャンク分割・チャンク番号順の逐次結合、または出力要素ごとの
+//! 排他書き込み。atomic 蓄積は本番未結線）。そのため [`set_deterministic`] は状態を
+//! 記録するのみで、実行時の分岐・拒否は一切行わない。呼び出し元のない `AutodiffError`
+//! variant・使われないヘルパーは追加しない（`.claude/rules/coding-rust.md` の
+//! `#[allow(dead_code)]` 濫用禁止方針）。
 //!
-//! **保証範囲**: CPU バックエンド（`Tape::new()`・`Tape::new_with_ops`
-//! への `CpuBackendOps` 注入）に限る。CUDA／Metal の `Tape` に対しても
-//! 本モジュールの関数は等しく no-op で、GPU 経路の決定性は本イシューの
-//! 棚卸し・保証の対象外（未検証。`docs/autodiff-determinism-mode-
-//! design.md` §5・§7）。複数スレッドから並行にグローバル RNG
-//! （`crate::eval` が経由する `fandhe_ai_tensor_core::rng`）を消費
-//! する順序も対象外（既存の RNG 契約どおり保証しない）。
-//!
-//! 将来 CPU・GPU いずれかに非決定的な経路が追加された場合の規則は
-//! `docs/autodiff-determinism-mode-design.md` §3.3・§7 を参照
-//! （`AutodiffError` への `#[non_exhaustive]` variant 追加・決定性
-//! モード中の拒否）。
+//! **保証範囲**: CPU バックエンド（`Tape::new()`・`Tape::new_with_ops` への
+//! `CpuBackendOps` 注入）に限る。CUDA／Metal の `Tape` に対しても本モジュールの関数は
+//! 等しく no-op で、GPU 経路の決定性は棚卸し・保証の対象外（未検証。
+//! `docs/autodiff-determinism-mode-design.md` §5・§7）。複数スレッドから並行にグローバル RNG
+//! （`crate::eval` が経由する `fandhe_ai_tensor_core::rng`）を消費する順序も対象外
+//! （既存の RNG 契約どおり保証しない）。非決定的な経路が追加された場合の規則は
+//! 同設計 §3.3・§7（`AutodiffError` への `#[non_exhaustive]` variant 追加・決定性モード中の拒否）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

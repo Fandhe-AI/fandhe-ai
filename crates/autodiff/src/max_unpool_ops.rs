@@ -1,31 +1,27 @@
-//! `max_unpool1d`／`max_unpool2d`／`max_unpool3d` の自由関数（`F.max_unpool1d/2d/3d` 相当。
-//! イシュー #2644・親 #2625「Phase 4」・ルート #2499）。
+//! `max_unpool1d`／`max_unpool2d`／`max_unpool3d` の自由関数（`F.max_unpool1d/2d/3d` 相当）。
 //!
-//! **facade 公開状況**: `Var::max_unpool1d/2d/3d`（本モジュールの自由関数への 1 行委譲）は #2850 で
-//! 公開済み（公開形は `docs/autodiff-conv-transpose3d-max-unpool-decision.md` §12.1。索引は
-//! `Var::max_pool1d/2d/3d` が返す `Tensor<i32>` をそのまま渡せる）。モジュール自体は再エクスポートしない。
-//! autodiff 側の層 struct `nn::MaxUnpool{1,2,3}d` は #3035 で追加済み（`Module` 非実装の固有メソッド型。`Sequential::add_max_unpool*` は設けない。#3025 §6）。facade 側（`FunctionalBuilder`）は未公開で、`crates/facade/src/lib.rs` の
-//! `ConvTranspose3dMaxUnpoolHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の否定ガードが
-//! 機械的に固定する。
+//! **facade 公開状況**: `Var::max_unpool1d/2d/3d`（本モジュールの自由関数への 1 行委譲）は公開済み
+//! （`docs/autodiff-conv-transpose3d-max-unpool-decision.md` §12.1。索引は `Var::max_pool1d/2d/3d` が返す
+//! `Tensor<i32>` をそのまま渡せる）。モジュール自体は再エクスポートしない。層 struct `nn::MaxUnpool{1,2,3}d` は
+//! `Module` 非実装の固有メソッド型（`Sequential::add_max_unpool*` は設けない）。facade 側（`FunctionalBuilder`）は
+//! 未公開で、`crates/facade/src/lib.rs` の `ConvTranspose3dMaxUnpoolHoldDoctestGuard` と
+//! `crates/facade/tests/api_surface.rs` の否定ガードが機械的に固定する。
 //!
 //! **PyTorch 相当**: `F.max_unpool{1,2,3}d(input, indices, kernel_size, stride, padding, output_size)`。
-//! 入力 `[N, C, 空間...]`・`indices` は同 shape の `Tensor<i32>`（`Var::max_pool1d`／`max_pool2d`／
-//! `pool3d_ops::max_pool3d` などが返す `(n, c)` 平面内 flat 添字をそのまま渡せる）。出力は
+//! 入力 `[N, C, 空間...]`・`indices` は同 shape の `Tensor<i32>`（`(n, c)` 平面内 flat 添字）。出力は
 //! `[N, C, 出力空間...]`（既定長 `(in − 1)·stride − 2·padding + kernel`。`output_size` は空間軸のみで
 //! PyTorch 実測どおり `default ± stride` の開区間）。`stride = None` は `kernel_size`。
 //!
-//! **経路**: ① shape・サイズ検査（`tensor_core::max_unpool::max_unpool_layout`。tape 操作・実体化より
-//! 前）→ ② 索引値の範囲検査（負値・`>= 出力平面長` は `AutodiffError::InvalidArgument`。
-//! `Var::scatter` と同じ慣例）→ ③ 入力を `[N·C, L_in]` へ平坦化して
-//! `scatter_with_fallback`（既存 `BackendOps::scatter` フック。`Unsupported` のときだけホスト
-//! `eval::scatter`。他のエラーは伝播）で `ScatterReduce::Overwrite` → ④ 戻り shape 再検証 →
-//! ⑤ `Op::MaxUnpool` を `push_eager`（1 ノード）。VJP は `grad.rs`（`gather`＋last-writer マスク）。
+//! **経路**: ① shape・サイズ検査（`tensor_core::max_unpool::max_unpool_layout`。tape 操作・実体化より前）→
+//! ② 索引値の範囲検査（負値・`>= 出力平面長` は `AutodiffError::InvalidArgument`。`Var::scatter` と同じ慣例）→
+//! ③ 入力を `[N·C, L_in]` へ平坦化して `scatter_with_fallback`（`Unsupported` のときだけホスト `eval::scatter`。
+//! 他のエラーは伝播）で `ScatterReduce::Overwrite` → ④ 戻り shape 再検証 → ⑤ `Op::MaxUnpool` を `push_eager`
+//! （1 ノード）。VJP は `grad.rs`（`gather`＋last-writer マスク）。
 //!
-//! **数値契約**: 算術を含まないコピーなので値は入力要素と bit 一致（NaN／inf も保存）。重複索引の
-//! forward は `ScatterReduce::Overwrite` の決定的契約（row-major 走査で最後の書き手が残る。PyTorch の
-//! 重複索引時の勝者は未規定〈実測では書き手により異なる〉）。高階微分（`create_graph`）は
-//! イシュー #3793（決定記録 §35/§56）で対象になった（`replay_max_unpool`）。activation
-//! checkpoint・f64 経路は対象外。`N = 0`／`C = 0` は受理して空出力を返す（PyTorch は `C = 0` を拒否）。
+//! **数値契約**: 算術を含まないコピーなので値は入力要素と bit 一致（NaN／inf も保存）。重複索引の forward は
+//! `ScatterReduce::Overwrite` の決定的契約（row-major 走査で最後の書き手が残る。PyTorch の重複索引時の勝者は
+//! 未規定）。高階微分（`create_graph`）は決定記録 §35/§56（`replay_max_unpool`）。activation checkpoint・
+//! f64 経路は対象外。`N = 0`／`C = 0` は受理して空出力を返す（PyTorch は `C = 0` を拒否）。
 
 use fandhe_ai_tensor_core::max_unpool::{MaxUnpoolLayout, max_unpool_layout};
 use fandhe_ai_tensor_core::{ScatterReduce, Tensor};

@@ -1,7 +1,7 @@
-//! anomaly detection（`backward_detect_anomaly`。イシュー #2671・親 #2668。契約の正は
+//! anomaly detection（`backward_detect_anomaly`。契約の正は
 //! `docs/autodiff-jacobian-hessian-gradcheck-decision.md` §3.5）。
 //!
-//! PyTorch `torch.autograd.detect_anomaly` に相当する機能を、**プロセスワイド／テープ単位の
+//! PyTorch `torch.autograd.detect_anomaly` 相当を、**プロセスワイド／テープ単位の
 //! モードを持たない自由関数**として提供する。既存の [`Tape::backward`] を 1 回呼んだうえで、
 //! テープ上の値と勾配を読み取り専用で走査し、最初に NaN／±inf を持つノードの
 //! 段階（forward／gradient）・node id・Op 種別名・shape を型付きエラー
@@ -23,13 +23,8 @@
 //! テンソルの値、`Op` の payload（`CrossEntropyLoss` の targets・スカラー演算の定数・
 //! `Custom` の利用者定義名）は載せない（`op_kind_name` 参照）。
 //!
-//! **公開形は未承認（保留）**: facade（`fandhe_ai`）へは公開しない（承認依頼 #2677・公開
-//! #2678）。保留は facade の `GradcheckAnomalyHoldDoctestGuard` と `tests/api_surface.rs` の
-//! 否定ガードで機械固定している。
-//!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: facade `Tape::backward_detect_anomaly`。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! **公開形**: facade の `Tape::backward_detect_anomaly` として公開済み。本モジュール自体は
+//! facade から再エクスポートしない。
 
 use std::fmt::{self, Write as _};
 
