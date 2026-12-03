@@ -1,40 +1,28 @@
-//! 線形代数（inv／solve／det／qr／cholesky／svd）・matrix_norm のホスト
-//! 参照実装（イシュー #1621・親イシュー #1573「Tier 2: 線形代数」・
-//! `docs/spec/04-requirements.md` REQ-9 2026-09-12 追記）。
+//! 線形代数（inv／solve／det／qr／cholesky／svd）・matrix_norm のホスト参照実装
+//! （親 #1573「Tier 2: 線形代数」・`docs/spec/04-requirements.md` REQ-9）。
 //!
-//! `crate::eval`（`NaiveOps`／`TestOps` compat 経路の forward 参照実装）
-//! と同じ役割の拡張だが、行数が大きいためファイルを分ける
-//! （`crate::eval` モジュールの子モジュールとして `eval/linalg.rs` に
-//! 置く。`lib.rs` の `mod eval;` は変更しない）。
-//!
-//! `crates/backend-cpu/src/linalg.rs`（本番 CPU 実装）は本モジュールと
-//! **同一のアルゴリズム・同一の符号／ゲージ規約**で実装する
-//! （`docs/autodiff-linalg-design.md` §3「eval と CPU の関係」）。ただし
-//! 依存方向の制約（`autodiff` → `backend-cpu` の依存は作らない。
-//! `.claude/rules/delegation-impl.md`）により、コードは意図的に複製する
-//! （数式の実体を 2 か所に持つこと自体は avoid しないが、shape 検査等の
-//! 「呼び出し元が保証すべき前提」は本モジュールに一元化しない——
-//! `crate::eval` モジュール冒頭コメントの契約と同じく、本モジュールの
-//! 関数は shape が既に整合していることを前提とする）。
+//! `crate::eval`（`NaiveOps`／`TestOps` compat 経路の forward 参照実装）の拡張で、行数が大きい
+//! ためファイルを分ける。`crates/backend-cpu/src/linalg.rs`（本番 CPU 実装）は本モジュールと
+//! **同一のアルゴリズム・同一の符号／ゲージ規約**で実装する（`docs/autodiff-linalg-design.md`
+//! §3「eval と CPU の関係」）。依存方向の制約（`autodiff` → `backend-cpu` の依存は作らない。
+//! `.claude/rules/delegation-impl.md`）によりコードは意図的に複製する。shape 検査等の
+//! 「呼び出し元が保証すべき前提」は本モジュールに一元化せず、関数は shape が既に整合していることを
+//! 前提とする（`crate::eval` モジュール冒頭コメントの契約と同じ）。
 //!
 //! # 数値契約（`docs/autodiff-linalg-design.md` §3.5 が正）
 //!
-//! - **内部精度**: 分解・解法は `f64` で逐次固定順序に計算し、出力時に
-//!   1 回だけ `f32` へ downcast する（正規化統計の `f64` アキュムレータ
-//!   契約と同じ思想。matmul 系 FMA 契約は変更しない。
-//!   `.claude/rules/coding-rust.md`）。
-//! - **符号・ゲージ規約**: QR は `R` の対角を非負に正規化する
-//!   （Householder 反射の符号をここで吸収する）。SVD は特異値を降順
-//!   （同値は安定ソート）に並べ、各 `V` 列は最大絶対値成分（同値は
-//!   最小添字）が正になるよう符号を正規化し、`U = A V / σ` で導出する
-//!   （`σ == 0` の列は Gram–Schmidt で補完する）。Cholesky は下三角のみ
-//!   を返す（上三角は 0）。
-//! - **エラー分類**: 特異／非正定値／非収束は
-//!   `AutodiffError::InvalidArgument`（`crate::error`）。本モジュールの
-//!   関数は shape 検査を行わない契約（呼び出し元 `var.rs` の責務）だが、
-//!   数値的な失敗（特異・非収束等）はここで検出し `Result` で返す。
-//! - **空行列（`n=0`）**: `det` は空積 `1.0`。`inv`／`cholesky`／`qr`／
-//!   `svd` は対応する空 shape のテンソルを返す。`solve` は `[0,k]`。
+//! - **内部精度**: 分解・解法は `f64` で逐次固定順序に計算し、出力時に 1 回だけ `f32` へ
+//!   downcast する（正規化統計の `f64` アキュムレータ契約と同じ思想。matmul 系 FMA 契約は
+//!   変更しない。`.claude/rules/coding-rust.md`）。
+//! - **符号・ゲージ規約**: QR は `R` の対角を非負に正規化する（Householder 反射の符号を吸収）。
+//!   SVD は特異値を降順（同値は安定ソート）に並べ、各 `V` 列は最大絶対値成分（同値は最小添字）が
+//!   正になるよう符号を正規化し、`U = A V / σ` で導出する（`σ == 0` の列は Gram–Schmidt で補完）。
+//!   Cholesky は下三角のみを返す（上三角は 0）。
+//! - **エラー分類**: 特異／非正定値／非収束は `AutodiffError::InvalidArgument`（`crate::error`）。
+//!   関数は shape 検査を行わない契約（呼び出し元 `var.rs` の責務）だが、数値的な失敗
+//!   （特異・非収束等）はここで検出し `Result` で返す。
+//! - **空行列（`n=0`）**: `det` は空積 `1.0`。`inv`／`cholesky`／`qr`／`svd` は対応する空 shape の
+//!   テンソルを返す。`solve` は `[0,k]`。
 
 use fandhe_ai_tensor_core::{MatrixNormOrd, ShapeError, Tensor};
 
@@ -126,13 +114,11 @@ impl Mat {
     /// ユーザー指定 shape がほぼそのまま渡りうる公開 API の内部実装
     /// であり、事前の 1 回きり probe-then-drop（`try_reserve_exact` で
     /// 予約後すぐ解放するだけの検査）では `qr` 内部で複数の `f64` 作業
-    /// 領域を同時に保持する確保失敗を防げない（codex-review 指摘。
-    /// PR #2239）ため、実際に保持する確保そのものを `try_reserve_exact`
-    /// 経由のフォールブルにする。
+    /// 領域を同時に保持する確保失敗を防げないため、実際に保持する確保
+    /// そのものを `try_reserve_exact` 経由のフォールブルにする。
     fn try_zeros(rows: usize, cols: usize) -> Result<Mat, AutodiffError> {
         // 両分岐とも確保サイズ計算の失敗であり `alloc_failed`（非
-        // アロケーション）の適用対象（`alloc_failed` の doc 参照。
-        // codex-review 指摘・PR #2239）。
+        // アロケーション）の適用対象（`alloc_failed` の doc 参照）。
         let len = rows.checked_mul(cols).ok_or_else(alloc_failed)?;
         let mut data: Vec<f64> = Vec::new();
         data.try_reserve_exact(len).map_err(|_| alloc_failed())?;
@@ -141,8 +127,8 @@ impl Mat {
     }
 
     /// フォールブルな [`Mat::from_tensor`]（[`qr`] 専用。`try_zeros` と
-    /// 同じ理由）。**`Tensor::host_slice`／`Tensor::contiguous` は使わない**
-    /// （codex-review 再指摘。PR #2239）: `host_slice()` は非 contiguous
+    /// 同じ理由）。**`Tensor::host_slice`／`Tensor::contiguous` は使わない**:
+    /// `host_slice()` は非 contiguous
     /// な `t`（`var.rs::Var::qr` から非 contiguous な `Var`——転置・narrow
     /// 済みの view 等——を渡せる本番経路で現実に発生しうる）に対して
     /// 内部で `Tensor::contiguous()`（`tensor-core` 全体で共有される既存
@@ -234,32 +220,21 @@ fn invalid(msg: impl Into<String>) -> AutodiffError {
     AutodiffError::InvalidArgument(msg.into())
 }
 
-/// 確保不能（要素数積の `usize` オーバーフロー、または
-/// `Vec::try_reserve_exact` が実際に確保失敗を報告した）を表す
-/// **非アロケーションな** `AutodiffError`（codex-review 指摘。PR
-/// #2239。`nn::init::alloc_failed` と同型・同じ判断根拠）。
+/// 確保不能（要素数積の `usize` オーバーフロー、または `Vec::try_reserve_exact` が実際に確保失敗を
+/// 報告した）を表す**非アロケーションな** `AutodiffError`（`nn::init::alloc_failed` と同型）。
 ///
-/// `[qr]` 経路の `Mat::try_zeros`／`Mat::try_from_tensor`／`Mat::
-/// try_to_tensor`／`try_vec_zeroed`／`qr` 自身は、`invalid(msg)`
-/// （`msg.into()` で `String` へ変換するため必ずヒープ確保を伴う）を
-/// 確保失敗の**報告**に使っていた。固定文字列でも `Into<String>` は
-/// 新規確保を行うため、実メモリ枯渇による確保失敗の直後にエラーを
-/// 組み立てる際、その組み立て自体が確保失敗（`handle_alloc_error`
-/// 経由の abort）を招きうる——「確保失敗は `Err` で伝播する」契約
-/// （本ファイル上部のコメント参照）を報告経路自体が破っていた。
-/// `fandhe_ai_tensor_core::ShapeError::ElementCountOverflow`
-/// （`tensor-core::Tensor::zeros`／`ones`／`full` が既に同じ用途で
-/// 使う確立済みの非データ unit variant）を再利用し、新規 `AutodiffError`
-/// variant は追加しない（`AutodiffError` は facade が再エクスポート
-/// する `#[non_exhaustive]` 公開型のため、新規 variant の追加は公開面
-/// 変更としてユーザー承認が必要になる。`nn::init::alloc_failed` の doc
-/// を参照）。
+/// `qr` 経路の `Mat::try_zeros`／`Mat::try_from_tensor`／`Mat::try_to_tensor`／`try_vec_zeroed`／
+/// `qr` 自身は、確保失敗の報告に `invalid(msg)`（`msg.into()` で `String` を確保する）を使えない。
+/// 実メモリ枯渇の直後にエラーを組み立てる処理自体が確保失敗（`handle_alloc_error` 経由の abort）を
+/// 招き、「確保失敗は `Err` で伝播する」契約（本ファイル上部のコメント参照）を破るためである。
+/// `fandhe_ai_tensor_core::ShapeError::ElementCountOverflow`（`Tensor::zeros`／`ones`／`full` が
+/// 同じ用途で使う非データ unit variant）を再利用し、新規 `AutodiffError` variant は追加しない
+/// （`#[non_exhaustive]` の公開型で facade が再エクスポートするため、追加は公開面変更として
+/// ユーザー承認が必要。`nn::init::alloc_failed` の doc 参照）。
 ///
-/// 本モジュールの `qr` 以外の関数（`inv`／`solve`／`cholesky`／`svd`／
-/// `qr_vjp` 等）は非フォールブルな `Mat::zeros`／`Mat::from_tensor`／
-/// `Mat::to_tensor` を使い続ける契約のままであり、それらの `invalid(..)`
-/// 呼び出し（特異・非正定値・非収束等、確保と無関係な数値的失敗）は
-/// 対象外（`qr` 専用のナローな適用）。
+/// `qr` 以外の関数（`inv`／`solve`／`cholesky`／`svd`／`qr_vjp` 等）は非フォールブルな
+/// `Mat::zeros`／`Mat::from_tensor`／`Mat::to_tensor` を使い続け、それらの `invalid(..)`
+/// （特異・非正定値・非収束等、確保と無関係な数値的失敗）は対象外（`qr` 専用）。
 fn alloc_failed() -> AutodiffError {
     AutodiffError::Shape(ShapeError::ElementCountOverflow)
 }
@@ -376,8 +351,7 @@ fn lu_solve_mat(lu: &LuDecomp, b: &Mat) -> Mat {
 
 /// `A^{-1}`（`A X = I` を解く）。VJP（[`inv_vjp`]）は forward が返す
 /// `out_value`（`f32` 丸め済み記録値）を再利用せず、`a` から改めて
-/// `f64` で計算し直す（[`inv_vjp`] doc 参照。codex-review 指摘・
-/// 2026-09-13 是正。以前の本コメントは逆の記述だった）。
+/// `f64` で計算し直す（[`inv_vjp`] doc 参照）。
 pub(crate) fn inv(a: &Tensor<f32>) -> Result<Tensor<f32>, AutodiffError> {
     let mat = Mat::from_tensor(a);
     let n = mat.rows;
@@ -410,8 +384,7 @@ pub(crate) fn solve(a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, Aut
 /// `f64::to_bits`／`from_bits` によるビットフィールド抽出・再構成のみで
 /// 構成し `unsafe` を使わない（IEEE 754 binary64 の指数・仮数フィールド
 /// は安全に読み書きできる。非正規化数〈subnormal〉は `2^64` を掛けて
-/// 正規化してから指数を補正する）。[`lu_diag_product`] が使う
-/// （codex-review 指摘 PRRT_kwDOTuUCJc6hxiys の是正）。
+/// 正規化してから指数を補正する）。[`lu_diag_product`] が使う。
 fn frexp(x: f64) -> (f64, i32) {
     if x == 0.0 || !x.is_finite() {
         return (x, 0);
@@ -450,8 +423,8 @@ fn ldexp(m: f64, e: i32) -> f64 {
 /// スケールが混在する対角（例 `diag([1e30; 11], [1e-30; 11])`。真の
 /// 行列式は約 `1.0`）で中間積が `f64` の表現範囲を超えて `Inf` になり、
 /// 続く小スケール要素と乗算しても `Inf` のまま戻らない——本来有限な
-/// 行列式・[`det_vjp`] の勾配が `Inf`／`NaN` になってしまう
-/// （codex-review 指摘 PRRT_kwDOTuUCJc6hxiys）。log-abs 方式（`ln` の
+/// 行列式・[`det_vjp`] の勾配が `Inf`／`NaN` になってしまう。
+/// log-abs 方式（`ln` の
 /// 和を経由する方式）は不要な丸め誤差を追加するため採用せず、各対角
 /// 要素を `m·2^e`（`0.5<=|m|<1`）へ分解し、仮数の積を毎回正規化しつつ
 /// 指数を整数で加算する方式を採る。最終合成（`ldexp`）が `f64` の
@@ -524,7 +497,7 @@ pub(crate) fn inv_and_det_f64(a: &Tensor<f32>) -> Option<(Vec<f64>, f64)> {
 /// [`solve_vjp`] は戻り値を `f32` へ downcast せず `dA = -dB Xᵀ` の
 /// 計算にそのまま使い、両方の勾配を計算し終えてから 1 回だけ
 /// downcast する（`det_vjp`／`fro` ノルム VJP と同じ内部精度契約
-/// 〈`.claude/rules/coding-rust.md`〉。codex-review 指摘: `dB` を
+/// 〈`.claude/rules/coding-rust.md`〉。`dB` を
 /// 先に `f32` へ downcast すると、極端なスケール〈`A=[[1e-20]]`・
 /// `B=[[1e-30]]`・`upstream=1e20`〉で `dB≈1e40` が `f32::INFINITY` に
 /// 丸められ、本来有限の `dA≈-1e30` も `-Inf` へ伝播してしまう）。
@@ -587,8 +560,7 @@ pub(crate) fn cholesky(a: &Tensor<f32>) -> Result<Tensor<f32>, AutodiffError> {
 /// と出力変換（`Mat::try_to_tensor`）は全て `try_reserve_exact` 経由の
 /// フォールブル確保へ統一し、単発の probe-then-drop 検査〈予約後すぐ
 /// 解放するだけで実際の同時確保を検証しない〉では防げなかった
-/// allocation panic／abort 経路を閉じる（codex-review 指摘。
-/// PR #2239）。**オーバーコミット環境での確保成功までは保証しない**
+/// allocation panic／abort 経路を閉じる。**オーバーコミット環境での確保成功までは保証しない**
 /// （`try_reserve_exact` はカーネルが `mmap` を成功で返せば成功と
 /// 判定するため、実メモリ不足時の OOM killer 発火までは防げない。
 /// `docs/facade-nn-init-exposure-decision.md` §6 参照）。
@@ -607,9 +579,8 @@ pub(crate) fn qr(a: &Tensor<f32>) -> Result<(Tensor<f32>, Tensor<f32>), Autodiff
     // `Q`（= `H_0 H_1 ... H_{k-1}`）は `m×m` の単位行列を明示構築せず、
     // 正規化済み反射ベクトル `v`（列インデックス付き）のみを蓄積し、
     // reduced 形（`[m,k]`）を後段で逆順適用により直接構築する
-    // （O(mk) メモリ。以前は `Mat::identity(m)` により `m×m` の `f64`
-    // 行列を確保しており、`[100000,1]` のような縦長入力でメモリ枯渇を
-    // 招いていた——`m×m` だけで約 80 GB。codex-review 指摘。
+    // （O(mk) メモリ。`m×m` の `f64` 行列を確保すると `[100000,1]` のような
+    // 縦長入力で約 80 GB になりメモリ枯渇を招く。
     // `docs/autodiff-linalg-design.md` §3.4「QR」）。
     let mut r = mat;
     let mut reflectors: Vec<(usize, Vec<f64>)> = Vec::new();
@@ -726,12 +697,11 @@ pub(crate) fn qr(a: &Tensor<f32>) -> Result<(Tensor<f32>, Tensor<f32>), Autodiff
 /// 総バイト数が `isize::MAX` を超えると capacity overflow で panic
 /// するため、`try_reserve_exact` で確保可否を検証してから `resize`
 /// する。`nn::init::try_alloc` と同じ手法。`qr` の Householder ベクトル
-/// `x`／`v` の一時確保をこの経由へ統一した。codex-review 指摘
-/// 〈イシュー #2140・PR #2239〉）。
+/// `x`／`v` の一時確保はこの経由に統一する。
 fn try_vec_zeroed(len: usize) -> Result<Vec<f64>, AutodiffError> {
     let mut v: Vec<f64> = Vec::new();
     // `try_zeros` 等と同じ理由で `alloc_failed`（非アロケーション）を
-    // 使う（codex-review 指摘・PR #2239）。
+    // 使う。
     v.try_reserve_exact(len).map_err(|_| alloc_failed())?;
     v.resize(len, 0.0);
     Ok(v)
@@ -744,9 +714,8 @@ fn try_vec_zeroed(len: usize) -> Result<Vec<f64>, AutodiffError> {
 /// ベクトルの符号を「最大絶対値成分（同値は最小添字）が正」に
 /// 正規化する（設計文書 §3.5 の SVD 符号規約。`svd` の Gram–Schmidt
 /// 直交補完で生成する `σ == 0` 側の列にもこの規約を適用するために
-/// 独立関数化した——補完前の符号正規化ループの後に上書きするため、
-/// 適用しないと補完列だけ規約に従わない不変量違反になっていた
-/// （codex-review 指摘）。
+/// 独立関数化した（補完は符号正規化ループの後に上書きするため、
+/// 適用しないと補完列だけ規約に従わない不変量違反になる）。
 fn normalize_max_abs_sign(v: &mut [f64]) {
     let mut max_abs = 0.0;
     let mut max_idx = 0usize;
@@ -796,8 +765,7 @@ fn jacobi_svd_tall(a: &Mat) -> Result<(Mat, Vec<f64>, Mat), AutodiffError> {
                 // 判定できる。絶対下限があると `JACOBI_EPS*JACOBI_EPS = 1e-28` という
                 // 入力スケール非依存の閾値が生じ、列ノルムが
                 // 約 1e-15 スケールの小さい入力で非直交な列を誤って
-                // 収束扱いし、誤った特異値・特異ベクトルを返していた
-                // （codex-review 指摘）。
+                // 収束扱いし、誤った特異値・特異ベクトルを返してしまう。
                 if gamma.abs() <= JACOBI_EPS * (alpha * beta).sqrt() {
                     continue;
                 }
@@ -892,12 +860,11 @@ pub(crate) fn svd(a: &Tensor<f32>) -> Result<SvdOutput, AutodiffError> {
     // （`min(m,n) == 1`）では列ペア走査（`q in (p+1)..n`）自体が
     // 一度も実行されないため非有限入力を拒否できず NaN が
     // 素通りしうる（`docs/autodiff-linalg-design.md` の「非有限入力
-    // は演算ごとに異なり一様ではない」記述どおり。codex-review
-    // 指摘）。いずれの場合も `partial_cmp(...).unwrap()`
+    // は演算ごとに異なり一様ではない」記述どおり）。いずれの場合も `partial_cmp(...).unwrap()`
     // （unwrap 禁止。`.claude/rules/security.md`「本番経路の panic
     // 禁止」）を避け `total_cmp`（IEEE 754-2008 totalOrder。NaN も
-    // 全順序に含め panic しない）で防御的に比較する（codex-review
-    // 指摘。`crates/backend-cpu/src/linalg.rs::svd` と同型の対応）。
+    // 全順序に含め panic しない）で防御的に比較する
+    // （`crates/backend-cpu/src/linalg.rs::svd` と同型）。
     let mut order: Vec<usize> = (0..k).collect();
     order.sort_by(|&i, &j| sigmas[j].total_cmp(&sigmas[i]));
 
@@ -922,9 +889,8 @@ pub(crate) fn svd(a: &Tensor<f32>) -> Result<SvdOutput, AutodiffError> {
     // Gram–Schmidt 補完ループ（`U` 側・`V` 側）で両方を独立に
     // 直交補完し、どちらの分岐でも公開 `SvdFactors` の列直交契約
     // （設計文書 §3.5）を保証する（`A=[[0,0]]` のような横長・全ゼロ
-    // 特異値ケースで `Vh` の行が非単位ノルムのまま残っていた
-    // codex-review 指摘の修正。`crates/backend-cpu/src/linalg.rs::svd`
-    // と同型の対応）。
+    // 特異値ケースでも `Vh` の行が単位ノルムになる。
+    // `crates/backend-cpu/src/linalg.rs::svd` と同型）。
     for (j, &sigma) in s_sorted.iter().enumerate() {
         let col = v_sorted.col(j);
         let mut max_abs = 0.0;
@@ -945,19 +911,15 @@ pub(crate) fn svd(a: &Tensor<f32>) -> Result<SvdOutput, AutodiffError> {
             }
         }
 
-        // `U` 列を自身の実測ノルムで単位長へ正規化する。以前は
-        // `U = A V / σ` で再導出していたが、`m >= n` 分岐の `U`
-        // （`jacobi_svd_tall` の作業行列列。列ノルム = σ）と
-        // `m < n` 分岐の `U`（`jacobi_svd_tall` の回転行列 `v` 由来。
-        // 既に単位長）とで意味が異なるにも関わらず両分岐へ同一の
-        // 行列積 `A V` を適用していたため、rank 落ち・悪条件の
-        // `A` では桁落ちが増幅され再構成した列が非直交になっていた
-        // （例 `A=[[1,3],[2,6],[5,15]]` のような rank-1 行列。
-        // codex-review 指摘）。列は `jacobi_svd_tall` の回転／作業行列
-        // 演算のみで既に（ほぼ）直交に保たれているため、追加の行列積
-        // を経由せず自身のノルムで割るだけで両分岐とも安定して単位長
-        // 化できる（`m >= n` 分岐は実測ノルムが `σ` に一致し従来と
-        // 同じ結果、`m < n` 分岐は実測ノルムが既に 1 のため実質 no-op）。
+        // `U` 列を自身の実測ノルムで単位長へ正規化する。`U = A V / σ` で
+        // 再導出しない理由: `m >= n` 分岐の `U`（`jacobi_svd_tall` の作業行列列。
+        // 列ノルム = σ）と `m < n` 分岐の `U`（回転行列 `v` 由来。既に単位長）は
+        // 意味が異なり、同一の行列積 `A V` を両分岐へ適用すると rank 落ち・悪条件の
+        // `A`（例 `A=[[1,3],[2,6],[5,15]]` のような rank-1 行列）で桁落ちが
+        // 増幅され列が非直交になる。列は `jacobi_svd_tall` の回転／作業行列演算のみで
+        // 既に（ほぼ）直交に保たれているため、自身のノルムで割るだけで両分岐とも
+        // 安定して単位長化できる（`m >= n` 分岐は実測ノルムが `σ` に一致し、
+        // `m < n` 分岐は実測ノルムが既に 1 のため実質 no-op）。
         if sigma > 0.0 {
             let col_norm: f64 = u_sorted.col(j).iter().map(|v| v * v).sum::<f64>().sqrt();
             if col_norm > 0.0 {
@@ -1075,8 +1037,8 @@ pub(crate) fn matrix_norm_one(a: &Tensor<f32>) -> Tensor<f32> {
         // `sum` が `NaN` のとき `sum > max_sum` は常に偽（IEEE 754 の
         // 順序付き比較は NaN を含む比較を全て偽にする）ため、`NaN` を
         // 含む列が最大値の更新へ一切寄与せず、無視されたかのように
-        // `max_sum` が有限値のまま返ってしまう（codex-review 指摘。
-        // 数値異常が正常値 `0` へ変換され隠れる）。列走査とは独立に
+        // `max_sum` が有限値のまま返ってしまう（数値異常が正常値 `0` へ
+        // 変換され隠れる）。列走査とは独立に
         // `NaN` の有無を検出し、1 つでもあれば最終結果を `NaN` へ
         // 伝播させる。
         if sum.is_nan() {
@@ -1100,7 +1062,7 @@ pub(crate) fn matrix_norm_inf(a: &Tensor<f32>) -> Tensor<f32> {
             sum += mat.get(r, c).abs();
         }
         // `matrix_norm_one` と同じ理由（NaN 比較は常に偽）で NaN の
-        // 有無を独立に検出し最終結果へ伝播する（codex-review 指摘）。
+        // 有無を独立に検出し最終結果へ伝播する。
         if sum.is_nan() {
             has_nan = true;
         }
@@ -1159,7 +1121,7 @@ pub(crate) fn matrix_norm(
 /// 極端に小さいスケール（例 `A=[[1e-39]]`）では `X=A^{-1}` が
 /// `f32::INFINITY` へ丸められ、本来有限な勾配（`X` の要素が `1/A` に
 /// 比例して小さいスケールの `upstream` と相殺し得る）が `Inf`／`NaN`
-/// になってしまう（codex-review 指摘。[`det_vjp`] が forward の丸め
+/// になってしまう（[`det_vjp`] が forward の丸め
 /// 済み記録値を再利用しないのと同じ理由）。forward が成功済み（`A`
 /// が非特異）である前提のため、ここで `lu_decompose` が失敗するのは
 /// forward 側の契約違反のみ。
@@ -1188,11 +1150,11 @@ pub(crate) fn inv_vjp(a: &Tensor<f32>, g: &Tensor<f32>) -> Result<Tensor<f32>, A
 /// 両入力）から `f64` の `LuDecomp` で改めて計算する（[`inv_vjp`] と
 /// 同じ理由。例 `A=[[1e-10]]`・`B=[[1e30]]`・`upstream=[[1e-20]]` では
 /// forward の `f32` 記録値 `X` が `f32::INFINITY` に丸められ、本来
-/// 有限な `dA≈-1e30` が `-Inf` になっていた。codex-review 指摘）。
+/// 有限な `dA≈-1e30` が `-Inf` になる）。
 /// `dB` を `f32` へ downcast する前の `f64` 中間値
 /// （[`solve_transposed_mat`]）を `dA` の計算にも使い、両方の勾配を
-/// 計算し終えてから 1 回だけ `f32` へ downcast する（別の codex-review
-/// 指摘の是正。理由は [`solve_transposed_mat`] のコメント参照）。
+/// 計算し終えてから 1 回だけ `f32` へ downcast する
+/// （理由は [`solve_transposed_mat`] のコメント参照）。
 pub(crate) fn solve_vjp(
     a: &Tensor<f32>,
     b: &Tensor<f32>,
@@ -1219,29 +1181,21 @@ pub(crate) fn solve_vjp(
     Ok((da.to_tensor(), db_mat.to_tensor()))
 }
 
-/// `Op::Det` の VJP: `dA = g · det(A) · A^{-T}`。`det(A) == 0`（特異）の
-/// 場合は `lu_decompose` が `None` を返すため fail-closed に伝播する
-/// （設計文書 §3.4「`Det` は … fail-closed」）。
+/// `Op::Det` の VJP: `dA = g · det(A) · A^{-T}`。`det(A) == 0`（特異）の場合は `lu_decompose` が
+/// `None` を返すため fail-closed に伝播する（設計文書 §3.4「`Det` は … fail-closed」）。
 ///
-/// forward の `det()` が返す `f32` 記録値（`out_value`）は受け取らず、
-/// ここで `a` から改めて `f64` の `LuDecomp` を作り、行列式・逆行列の
-/// 両方をその 1 回の分解から導出する（`inv(a)` を呼ぶと別途 LU 分解が
-/// 走るため二重計算にもなる）。forward の記録値は出力テンソルの契約
-/// 上 `f32` へ downcast 済みのため、`|det(A)|` が `f32` の表現範囲
-/// （約 3.4e38）を超える入力（例 `diag(1e20, 1e20)` は `det = 1e40`）
-/// では forward 出力自体は `f32::INFINITY` になるが、勾配
-/// `dA = g · det(A) · A^{-T}` は `A^{-T}` の要素が `det(A)` に反比例
-/// して小さくなるため有限になりうる。forward の丸め済み `f32` 値を
-/// 乗算に使うと、その時点で無限大が伝播し正しい有限勾配が
-/// `Inf`／`NaN` になってしまう（codex-review 指摘）。`f64` のまま
-/// `det(A) · A^{-T}` を計算し、最後に 1 回だけ `f32` へ downcast する
-/// ことでこれを避ける（`.claude/rules/coding-rust.md` の内部精度契約）。
+/// forward の `det()` が返す `f32` 記録値（`out_value`）は受け取らず、`a` から改めて `f64` の
+/// `LuDecomp` を作り、行列式・逆行列の両方をその 1 回の分解から導出する。forward の記録値は
+/// `f32` へ downcast 済みで、`|det(A)|` が `f32` の表現範囲（約 3.4e38）を超える入力
+/// （例 `diag(1e20, 1e20)` は `det = 1e40`）では forward 出力は `f32::INFINITY` になるが、勾配は
+/// `A^{-T}` の要素が `det(A)` に反比例して小さくなるため有限になりうる。丸め済み `f32` 値を
+/// 乗算に使うと無限大が伝播して有限勾配が `Inf`／`NaN` になるため、`f64` のまま
+/// `det(A) · A^{-T}` を計算し最後に 1 回だけ `f32` へ downcast する
+/// （`.claude/rules/coding-rust.md` の内部精度契約）。
 ///
-/// `det(A)` 自体の中間値も、単純な `f64` 逐次積ではスケールが極端に
-/// 混在する対角（例 `diag([1e30; 11], [1e-30; 11])`。真の行列式は
-/// 約 `1.0`）で中間オーバーフローし `Inf`／`NaN` 勾配を生んでいた
-/// （codex-review 指摘 PRRT_kwDOTuUCJc6hxiys）。[`det`] と同じ
-/// [`lu_diag_product`]（仮数・指数分離）で計算し直す。
+/// `det(A)` の中間値は、`f64` 逐次積だとスケールが極端に混在する対角
+/// （例 `diag([1e30; 11], [1e-30; 11])`。真の行列式は約 `1.0`）で中間オーバーフローするため、
+/// [`det`] と同じ [`lu_diag_product`]（仮数・指数分離）で計算する。
 pub(crate) fn det_vjp(a: &Tensor<f32>, g_scalar: f32) -> Result<Tensor<f32>, AutodiffError> {
     let mat = Mat::from_tensor(a);
     let n = mat.rows;
@@ -1440,19 +1394,18 @@ pub(crate) fn svd_vjp(
     //       = dU diag(S)^{-1} Vᵀ − U (Uᵀ dU diag(S)^{-1}) Vᵀ
     // `U Uᵀ`（`m×m`）・`V Vᵀ`（`n×n`）を明示構築すると reduced SVD
     // （`k = min(m,n)` 列限定）の縮退次元 `m`／`n` が非常に大きい入力
-    // （例 `[100000,1]`）でメモリを枯渇させる（`m×m` だけで約 80 GB。
-    // codex-review 指摘）。積の結合順序を変え、常に `k×k` 以下の
+    // （例 `[100000,1]`）でメモリを枯渇させる（`m×m` だけで約 80 GB）。
+    // 積の結合順序を変え、常に `k×k` 以下の
     // 中間行列のみを経由するよう書き換える（数式としては同値。
     // `(I_m − U Uᵀ) X = X − U (Uᵀ X)` は行列積の結合則そのもの）。
     //
     // `1/σ_j`（`σ_j == 0` は 0）を事前計算して `i`/`j` 二重ループの
     // 内側添字アクセスを配列直接インデクスから外す
     // （clippy::needless_range_loop 回避。`term2`／`term3` で共通
-    // 利用する）。forward `svd` の `σ ≈ 0` 判定（PR #1668 是正）と
+    // 利用する）。forward `svd` の `σ ≈ 0` 判定と
     // 同じく厳密ゼロ比較とし、固定絶対閾値 `1e-12` を用いない——
     // 閾値があると `1e-13` 等の数値的に小さいが非ゼロな特異値の列が
-    // 逆数 0 として扱われ、対応する勾配寄与が黙って消える長方形
-    // 行列のケースがあった（codex-review 指摘）。
+    // 逆数 0 として扱われ、対応する勾配寄与が黙って消える。
     let inv_s_vals: Vec<f64> = s_vals
         .iter()
         .map(|&sv| if sv != 0.0 { 1.0 / sv } else { 0.0 })
@@ -1461,9 +1414,8 @@ pub(crate) fn svd_vjp(
     // `term2`／`term3` がゼロ寄与になることが `du_mat`／`dv_mat` の
     // `Mat::zeros` 初期化から自明なため、`m×n` の中間行列（`du_sinv_
     // vht`・`u_ut_du_sinv_vht` 等）を確保せず計算そのものを省略する
-    // （codex-review 指摘: `svd().s.sum()` のように `du`／`dvh` が存在
-    // しない場合も従来は実行されており、軽量な forward に続く
-    // backward が不要な `O(mn)` 確保を重ねていた）。
+    // （`svd().s.sum()` のように `du`／`dvh` が存在しない場合に、軽量な
+    // forward に続く backward が不要な `O(mn)` 確保を重ねないため）。
     let term2 = if du.is_some() {
         let mut du_sinv = Mat::zeros(m, k);
         for i in 0..m {
@@ -1537,8 +1489,8 @@ pub(crate) fn matrix_norm_vjp(
         // 返す——`One`／`Inf` の `best_col`／`best_row` 初期値 `0` や
         // `Spectral` の `svd` が返す `k=0` 特異ベクトルへの
         // `mat.get(r, 0)`／`get(0, c)` が、空バッファ（`data.len() ==
-        // 0`）を踏み抜いて panic するのを避ける（codex-review 指摘。
-        // `.claude/rules/security.md`「本番経路の panic 禁止」）。
+        // 0`）を踏み抜いて panic するのを避ける
+        // （`.claude/rules/security.md`「本番経路の panic 禁止」）。
         return Ok(Mat::zeros(mat.rows, mat.cols).to_tensor());
     }
     match ord {
@@ -1550,8 +1502,8 @@ pub(crate) fn matrix_norm_vjp(
             // 記録するため、要素スケールが大きい入力（例 `3e38`）では
             // `norm` が `f32::MAX`（約 `3.4e38`）を超えて `f32::INFINITY`
             // に丸まる。`scale = g / norm` にその `Inf` を使うと勾配が
-            // 本来有限な値であるにもかかわらず `0` になり異常が隠れる
-            // （codex-review 指摘）。`f64` のまま二乗和・平方根を計算し
+            // 本来有限な値であるにもかかわらず `0` になり異常が隠れる。
+            // `f64` のまま二乗和・平方根を計算し
             // 最後に 1 回だけ downcast することでこれを避ける
             // （`.claude/rules/coding-rust.md` の内部精度契約）。
             let sum_sq: f64 = mat.data.iter().map(|v| v * v).sum();
@@ -1564,7 +1516,7 @@ pub(crate) fn matrix_norm_vjp(
                 // 維持しているのと対称に、backward も NaN を明示的に
                 // 伝播する（`norm > 0.0` は NaN に対して常に偽になる
                 // ため、この分岐を用意しないと NaN が黙って 0 として
-                // 扱われ数値異常が隠れる。codex-review 指摘）。
+                // 扱われ数値異常が隠れる）。
                 for v in da.data.iter_mut() {
                     *v = f64::NAN;
                 }
@@ -1589,8 +1541,8 @@ pub(crate) fn matrix_norm_vjp(
                 let sum: f64 = mat.col(c).iter().map(|v| v.abs()).sum();
                 // forward（`matrix_norm_one`）と同じ理由（NaN 比較は
                 // 常に偽）で、NaN を含む列が「最大列」選択から無条件に
-                // 除外され、有限な勾配が返ってしまう（codex-review
-                // 指摘）。列走査とは独立に NaN の有無を検出し、1 つでも
+                // 除外され、有限な勾配が返ってしまう。
+                // 列走査とは独立に NaN の有無を検出し、1 つでも
                 // あれば勾配全体へ NaN を伝播する。
                 if sum.is_nan() {
                     has_nan = true;
@@ -1612,7 +1564,7 @@ pub(crate) fn matrix_norm_vjp(
                 // `sign(0) == 0`（数学的な符号関数の慣例。`v > 0.0` /
                 // `v < 0.0` の二分岐だけだと `v == 0.0` にも `+1` の
                 // 符号が割り当たり、設計文書 §3.4 の `g·sign(A)` から
-                // 乖離する（codex-review 指摘）。
+                // 乖離する。
                 let sign = if v > 0.0 {
                     1.0
                 } else if v < 0.0 {
@@ -1635,7 +1587,7 @@ pub(crate) fn matrix_norm_vjp(
                     sum += mat.get(r, c).abs();
                 }
                 // `MatrixNormOrd::One` と同じ理由で NaN の有無を独立に
-                // 検出し勾配全体へ伝播する（codex-review 指摘）。
+                // 検出し勾配全体へ伝播する。
                 if sum.is_nan() {
                     has_nan = true;
                 }
@@ -1654,7 +1606,7 @@ pub(crate) fn matrix_norm_vjp(
             for c in 0..mat.cols {
                 let v = mat.get(best_row, c);
                 // `MatrixNormOrd::One` と同じ理由で `sign(0) == 0` を
-                // 明示する（codex-review 指摘）。
+                // 明示する。
                 let sign = if v > 0.0 {
                     1.0
                 } else if v < 0.0 {
@@ -1842,8 +1794,8 @@ pub(crate) fn eigh(a: &Tensor<f32>) -> Result<(Tensor<f32>, Tensor<f32>), Autodi
 /// 独立変数とみなした場合の勾配だが、forward（[`eigh_jacobi`]）は
 /// 入力の**下三角のみ**を読み、上三角は無視する契約。そのため対称行列
 /// のまま返すと上三角へ誤った非ゼロ勾配が漏れ、下三角の非対角勾配は
-/// 本来（下三角だけを独立変数とする有限差分）の半分になる（PR #2268
-/// codex-review 指摘）。上三角（対角除く）をゼロ化し、下三角の非対角
+/// 本来（下三角だけを独立変数とする有限差分）の半分になる。
+/// 上三角（対角除く）をゼロ化し、下三角の非対角
 /// 成分は対称行列の (i,j)・(j,i) 両方の寄与を合算する（`copyltu` 系の
 /// 逆演算。[`cholesky_vjp`] とは異なり対称化ではなく片側集約する）。
 pub(crate) fn eigh_vjp(
@@ -1868,7 +1820,7 @@ pub(crate) fn eigh_vjp(
         // 勾配合流経路では、寄与が無いノードにも形状だけ揃えたゼロ勾配
         // が渡ることがある）。全要素が厳密ゼロなら `skew/e` 項も厳密
         // ゼロで縮退判定・除算とも不要なため、縮退検査自体をスキップし
-        // 誤って `InvalidArgument` にしない（PR #2268 codex-review 指摘）。
+        // 誤って `InvalidArgument` にしない。
         let gv_all_zero = dense_vec(gv).iter().all(|&x| x == 0.0);
         if !gv_all_zero {
             let max_abs_lambda = lambda.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
@@ -2055,7 +2007,7 @@ pub(crate) fn singular_values_and_pinv_f64(
 pub(crate) fn pinv(a: &Tensor<f32>, rcond: Option<f32>) -> Result<Tensor<f32>, AutodiffError> {
     let shape = a.shape();
     let (m, n) = (shape[0], shape[1]);
-    // `rcond` 検証（PR #2268 codex-review〈P2〉指摘の是正）: 空行列
+    // `rcond` 検証: 空行列
     // （`m==0`／`n==0`）の早期 return を `resolve_rcond` より前に置くと、
     // `Some(NaN)` や負値等の不正な `rcond` が空行列入力では検証を
     // 素通りしてしまう。他の非空行列と同じく必ず先に検証する。
@@ -2066,72 +2018,42 @@ pub(crate) fn pinv(a: &Tensor<f32>, rcond: Option<f32>) -> Result<Tensor<f32>, A
     Ok(pinv_mat_f64(a, rcond)?.to_tensor())
 }
 
-/// [`pinv_vjp`] 専用: `svd_vjp`（`Op::SvdU`／`Op::SvdS`／`Op::SvdVh` 用の
-/// 汎用 VJP。Townsend 2016）と同じ式を、打ち切り SVD（有効ランク
-/// `rank`。[`truncated_svd_rank`]）向けに適用する。`du`／`dv`
-/// （`[m,k]`／`[n,k]`。`k = min(m,n)`）・`ds`（長さ `k`）は
-/// `rank` 未満の列のみ非零、`rank` 以上は厳密 `0.0` である契約
-/// （[`pinv_vjp`] が構築する）。
+/// [`pinv_vjp`] 専用: `svd_vjp`（`Op::SvdU`／`Op::SvdS`／`Op::SvdVh` 用の汎用 VJP。
+/// Townsend 2016）と同じ式を、打ち切り SVD（有効ランク `rank`。[`truncated_svd_rank`]）向けに
+/// 適用する。`du`／`dv`（`[m,k]`／`[n,k]`。`k = min(m,n)`）・`ds`（長さ `k`）は `rank` 未満の列のみ
+/// 非零、`rank` 以上は厳密 `0.0` である契約（[`pinv_vjp`] が構築する）。
 ///
-/// **`svd_vjp` の全域無条件近接／重複判定と異なる設計判断（PR #2268
-/// codex-review〈P1〉指摘の是正。`docs/autodiff-linalg-ops-decision.md`
-/// §2.2 参照）**: `svd_vjp` は `k` 個の特異値ペア全てで
-/// `|σ_j²−σ_i²| < 1e-9` を無条件に `InvalidArgument` とする（`Op::SvdU`
-/// 等の汎用 VJP としては正しい——upstream がどの列を使うか一般には
-/// 分からないため）。一方ここでは `du`／`dv` の `rank` 以上の列が
-/// 契約上厳密 `0.0` であるため、`i >= rank && j >= rank`（打ち切りで
-/// 捨てた特異値どうしのペア）の寄与は `(Uᵀ du)[i,j]`／`(Vᵀ dv)[i,j]`
-/// が両方厳密 `0.0` になることで定義上厳密 `0.0` になる。このペアの
-/// 近接／重複判定をスキップしないと、階数落ち行列（複数のゼロ特異値を
-/// 持つのがありふれたケース）の `pinv`／`lstsq` 勾配が、寄与ゼロが
-/// 保証された箇所の縮退だけを理由に無条件で失敗する（`svd_vjp` を
-/// そのまま `pinv_vjp` へ流用しなかった §2.2 の理由と同根の問題）。
-/// `svd_vjp` 自体（`Op::SvdU` 等の汎用契約）は変更しない。
+/// **`svd_vjp` との違い（`docs/autodiff-linalg-ops-decision.md` §2.2）**: `svd_vjp` は `k` 個の
+/// 特異値ペア全てで `|σ_j²−σ_i²| < 1e-9` を無条件に `InvalidArgument` とする（汎用 VJP では
+/// upstream がどの列を使うか分からないため）。ここでは `du`／`dv` の `rank` 以上の列が厳密 `0.0`
+/// なので、`i >= rank && j >= rank`（捨てた特異値どうし）のペアの寄与は定義上厳密 `0.0` であり、
+/// このペアの近接／重複判定をスキップする（しないと階数落ち行列の `pinv`／`lstsq` 勾配が、
+/// 寄与ゼロが保証された縮退だけで失敗する）。`svd_vjp` 自体は変更しない。
 ///
-/// **閾値は絶対値ではなく `σ_i²+σ_j²` に対する相対値（PR #2268
-/// codex-review〈P1〉指摘の是正。2026-09-25）**: `svd_vjp` の絶対閾値
-/// （`|σ_j²−σ_i²| < 1e-9`）をそのまま流用すると、スケールの小さい
-/// フルランク行列（例 `σ=[2e-6, 1e-6]`）で `σ_j²−σ_i²` 自体がスケール
-/// の二乗で小さくなり、実際には縮退していない特異値ペアまで
-/// `InvalidArgument` として誤って拒否してしまう。`pinv_vjp` はこの
-/// 関数専用の新規 API（PR #2268 で導入）で `svd_vjp` の上流互換を
-/// 引き継ぐ必要がないため、判定式を `|σ_j²−σ_i²| < 1e-9・(σ_i²+σ_j²)`
-/// （分母 `1/(σ_j²−σ_i²)` の相対誤差スケールに合わせた無次元の閾値）
-/// へ変更した。
-/// [`pinv_vjp`] の「打ち切りで非零特異値を捨てていない」専用高速路
-/// （2026-09-25 追加是正・PR #2268 codex-review〈P1〉指摘: 「重複する
-/// 非零特異値で `pinv`／`lstsq` の逆伝播が失敗する」）。`rank` 以上の
-/// 切り捨て特異値が全て厳密 `0.0`（`A_r == A` が exact に成立し、`P`
-/// が「打ち切り後の低ランク近似」ではなく `A` 自身の真の Moore–
-/// Penrose 擬似逆行列である場合。`rank == k`〈打ち切りなし〉を含む）
-/// に限り、[`svd_vjp_rank_limited_f64`] を経由せず Golub–Pereyra の
-/// 閉形式勾配式（`docs/autodiff-linalg-ops-decision.md` §2.5 に引用の
-/// PyTorch `pinv_backward` 相当。`A`・`P` を直接使う式で個々の
-/// `U`／`V` 列を区別しないため、特異値の重複・近接（`svd_vjp_rank_
-/// limited_f64` の分母縮退。例 `A=I₂` は `σ=[1,1]` で無条件に失敗
-/// していた）に一切依存しない）を適用する:
+/// **閾値は `σ_i²+σ_j²` に対する相対値**: 判定式は `|σ_j²−σ_i²| < 1e-9・(σ_i²+σ_j²)`
+/// （分母 `1/(σ_j²−σ_i²)` の相対誤差スケールに合わせた無次元の閾値）。絶対閾値だと
+/// スケールの小さいフルランク行列（例 `σ=[2e-6, 1e-6]`）の縮退していないペアまで拒否する。
+/// `pinv_vjp` 専用の API のため `svd_vjp` の絶対閾値との互換は不要。
+///
+/// [`pinv_vjp`] の「打ち切りで非零特異値を捨てていない」専用高速路: `rank` 以上の切り捨て特異値が
+/// 全て厳密 `0.0`（`A_r == A`。`rank == k` を含む）に限り、[`svd_vjp_rank_limited_f64`] を経由せず
+/// Golub–Pereyra の閉形式勾配式（`docs/autodiff-linalg-ops-decision.md` §2.5 の PyTorch
+/// `pinv_backward` 相当）を適用する。この式は `A`・`P` を直接使い個々の `U`／`V` 列を区別しない
+/// ため、特異値の重複・近接（例 `A=I₂` は `σ=[1,1]`）に依存せず、`P` 自身は `A` の滑らかな関数で
+/// あり続けるため打ち切りで非零特異値を捨てていない限り常に正しい:
 ///
 /// `gA = −Pᵀ G Pᵀ + (I_m − A P) Gᵀ P Pᵀ + Pᵀ P Gᵀ (I_n − P A)`
 ///
-/// `A_r == A` の下では `A P = U_r U_rᵀ`・`P A = V_r V_rᵀ`（`U_rᵀU_r
-/// = V_rᵀV_r = I_rank`）が厳密に成立するため、`(I−AP)X` 型の射影を
-/// `X − U_r(U_rᵀX)` へ、`X(I−V_rV_rᵀ)` を `X − (XV_r)V_rᵀ` へ書き
-/// 換え、`Pᵀ P = U_r・diag(1/σ_i)²・U_rᵀ`・`P Pᵀ = V_r・diag(1/σ_i)²・
-/// V_rᵀ` の因子形のまま評価する——`svd_vjp` の term2／term3
-/// （`X−U(UᵀX)` 型）と同じ結合順序を踏襲し、`rank ≤ min(m,n)` に
-/// 比例する中間行列のみを経由する（`m×m`／`n×n` を一切実体化しない。
-/// `pinv_vjp_tall_matrix_does_not_allocate_full_m_by_m_intermediate`
-/// 回帰テストが縦長入力〈`[100000,1]`〉でこの契約を検査する）。
-/// degenerate 特異値（`A=I₂` 等）でも `P` 自身は `A` の滑らかな関数
-/// であり続けるため、この式は打ち切りで非零特異値を捨てていない限り
-/// 常に正しい。**打ち切りで非零特異値を捨てた場合**（`rank < k` かつ
-/// `s[rank..k]` に非零が残る。例 `A=diag(2,1)`・`rcond=0.75`）は
-/// `P` が `A` 自身の真の擬似逆行列ではなくなるためこの式は使えず、
-/// [`svd_vjp_rank_limited_f64`] 経由の従来路（打ち切り境界より内側の
-/// 縮退特異値ペアは引き続き `InvalidArgument`）を維持する——「特異値が
-/// 縮退しつつ、かつ非零特異値が打ち切られる」の二重発生ケースの解消は
-/// `docs/autodiff-linalg-ops-decision.md` §8 へスコープ外として申し
-/// 送る。
+/// `A_r == A` の下では `A P = U_r U_rᵀ`・`P A = V_r V_rᵀ`（`U_rᵀU_r = V_rᵀV_r = I_rank`）が
+/// 厳密に成立するため、射影を `X − U_r(U_rᵀX)`・`X − (XV_r)V_rᵀ` に書き換え、
+/// `Pᵀ P = U_r・diag(1/σ_i)²・U_rᵀ`・`P Pᵀ = V_r・diag(1/σ_i)²・V_rᵀ` の因子形で評価する
+/// （`svd_vjp` の term2／term3 と同じ結合順序）。中間行列は `rank ≤ min(m,n)` に比例するものだけで
+/// `m×m`／`n×n` を実体化しない（`pinv_vjp_tall_matrix_does_not_allocate_full_m_by_m_intermediate`
+/// が縦長入力〈`[100000,1]`〉で検査する）。**打ち切りで非零特異値を捨てた場合**（`rank < k` かつ
+/// `s[rank..k]` に非零が残る。例 `A=diag(2,1)`・`rcond=0.75`）は `P` が `A` 自身の真の擬似逆行列
+/// ではなくこの式は使えず、[`svd_vjp_rank_limited_f64`] 経由（打ち切り境界より内側の縮退特異値
+/// ペアは `InvalidArgument`）を維持する。「縮退かつ非零特異値が打ち切られる」二重発生ケースは
+/// `docs/autodiff-linalg-ops-decision.md` §8 でスコープ外（未対応）。
 fn pinv_vjp_direct_f64(u_mat: &Mat, s64: &[f64], vh_mat: &Mat, rank: usize, g: &Mat) -> Mat {
     let m = u_mat.rows;
     let n = vh_mat.cols;
@@ -2248,13 +2170,12 @@ fn svd_vjp_rank_limited_f64(
             // 絶対閾値 `1e-9` で行う（近接／重複を `σ_j²−σ_i²` の絶対値
             // だけで見る設計。`svd_vjp` doc 参照）。ここではそれを
             // そのまま流用せず、`σ_i²+σ_j²` に対する**相対**閾値へ
-            // 変える（PR #2268 codex-review〈P1〉指摘の是正）:
+            // 変える:
             // `pinv`／`lstsq` はスケールの小さいフルランク行列
             // （例 `σ=[2e-6, 1e-6]`）でも呼ばれ、絶対閾値のままだと
             // `σ_j²−σ_i²` 自体がスケールの二乗で小さくなり、縮退が
             // 無いのに `InvalidArgument` を誤って返してしまう
-            // （新規導入 API のため `svd_vjp` と違い上流互換の懸念がない。
-            // `svd_vjp` 本体〈汎用契約〉は変更しない）。
+            // （`svd_vjp` 本体〈汎用契約〉は変更しない）。
             let scale = (s[i] * s[i] + s[j] * s[j]).max(f64::MIN_POSITIVE);
             if denom.abs() < 1e-9 * scale {
                 return Err(invalid(
@@ -2292,7 +2213,6 @@ fn svd_vjp_rank_limited_f64(
     // (I_n − V Vᵀ) は `svd_vjp`（`Op::SvdU` 等）と同じ結合順序
     // （`X − U(UᵀX)` 型）で `[m,m]`／`[n,n]` を実体化せず `k×k` 以下の
     // 中間行列のみを経由する（`svd_vjp` term2／term3 のコメント参照。
-    // PR #2268 codex-review〈P1〉指摘の回帰テスト
     // `pinv_vjp_tall_matrix_does_not_allocate_full_m_by_m_intermediate`
     // が縦長入力〈`[100000,1]`〉でこの契約を検査する）。
     let inv_s: Vec<f64> = s
@@ -2335,38 +2255,22 @@ fn svd_vjp_rank_limited_f64(
     Ok(da)
 }
 
-/// `Op::Pinv` の VJP（`docs/autodiff-linalg-ops-decision.md` §2.5・§4
-/// 「pinv」。2026-09-25 是正・PR #2268 codex-review〈P1〉指摘）:
-/// `P = A⁺`（`rcond` 打ち切り後の有効ランク `rank`）を `U・S・Vh`
-/// （[`svd`] の reduced SVD）の `rank` 個の特異値三つ組のみへ依存する
-/// 関数として扱い、`P` のコタンジェント `G` を SVD 三つ組
-/// `(du, ds, dv)`（`rank` 以上の列は厳密 `0.0`）へ変換したうえで
-/// [`svd_vjp_rank_limited_f64`]（Townsend 2016 の一般式）を適用する。
+/// `Op::Pinv` の VJP（`docs/autodiff-linalg-ops-decision.md` §2.5・§4「pinv」）:
+/// `P = A⁺`（`rcond` 打ち切り後の有効ランク `rank`）を `U・S・Vh`（[`svd`] の reduced SVD）の
+/// `rank` 個の特異値三つ組のみへ依存する関数として扱い、`P` のコタンジェント `G` を SVD 三つ組
+/// `(du, ds, dv)`（`rank` 以上の列は厳密 `0.0`）へ変換して [`svd_vjp_rank_limited_f64`]
+/// （Townsend 2016 の一般式）を適用する。Golub–Pereyra の pinv_backward 式を `P` へそのまま
+/// 適用しないのは、その式が Moore–Penrose の 4 条件を真の `A` で満たす前提のためである。
+/// 打ち切りで非零特異値を捨てると（例 `A=diag(2,1)`・`rcond=0.75` は `σ=1` を捨てる）`P` は
+/// 低ランク近似 `A_r = U_r S_r Vᵀ_r` の `A⁺` になり前提が崩れる。SVD 三つ組の摂動式は
+/// 打ち切りの有無に関わらず正しい（[`svd_vjp_rank_limited_f64`] の doc 参照）。
 ///
-/// **例外（2026-09-25 追加是正・PR #2268 codex-review〈P1〉指摘）**:
-/// 打ち切りで非零特異値を 1 つも捨てていない場合（`s[rank..k]` が
-/// 全て厳密 `0.0`。`rank == k`〈打ち切りなし〉を含む）は、代わりに
-/// [`pinv_vjp_direct_f64`] の Golub–Pereyra 閉形式を使う——このとき
-/// `P` は `A` 自身の真の擬似逆行列であり、[`svd_vjp_rank_limited_f64`]
-/// が要求する「特異値の非重複」を経由せずに済む（`A=I₂` 等の重複
-/// 特異値でも `pinv`／`lstsq` の勾配が定義される反例の是正。
-/// [`pinv_vjp_direct_f64`] の doc 参照）。
-///
-/// **以前の実装（Golub–Pereyra の pinv_backward 式をそのまま `P` へ
-/// 適用する方式）が誤りだった理由**: その式は `A A⁺ A = A` 等の
-/// Moore–Penrose の 4 条件が「真の A」に対して成立することを前提に
-/// 導出されている。`rcond` 打ち切りで非零の特異値を捨てた場合
-/// （`rank < min(m,n)` かつ捨てた特異値が非零。例 `A=diag(2,1)`・
-/// `rcond=0.75` は `σ=1` を捨てる）、`P` は真の `A⁺` ではなく
-/// 「打ち切り後の低ランク近似 `A_r = U_r S_r Vᵀ_r` の `A⁺`」になり、
-/// 上記の前提が崩れて式全体が有限差分と乖離する（`A` が正方かつ
-/// 特異値が全て残る場合は `A_r = A` となり偶然一致するため、フル
-/// ランクの回帰テストだけでは検出できなかった）。SVD 三つ組の摂動式
-/// （`P` が依存する `U_r`／`S_r`／`V_r` の微分を直接求める）は打ち切り
-/// の有無に関わらず常に正しい——[`svd_vjp_rank_limited_f64`] の doc
-/// 参照。非零特異値を捨てていない場合は上記「例外」のとおり
-/// [`pinv_vjp_direct_f64`] を優先するため、この一般経路は「打ち切りで
-/// 非零特異値を実際に捨てた」場合にのみ使われる。
+/// **例外**: 打ち切りで非零特異値を 1 つも捨てていない場合（`s[rank..k]` が全て厳密 `0.0`。
+/// `rank == k`〈打ち切りなし〉を含む）は [`pinv_vjp_direct_f64`] の Golub–Pereyra 閉形式を使う。
+/// このとき `P` は `A` 自身の真の擬似逆行列で、[`svd_vjp_rank_limited_f64`] が要求する
+/// 「特異値の非重複」を経由せず、`A=I₂` 等の重複特異値でも勾配が定義される
+/// （[`pinv_vjp_direct_f64`] の doc 参照）。したがって一般経路は打ち切りで非零特異値を
+/// 実際に捨てた場合にのみ使われる。
 ///
 /// `L = ⟨G, P⟩ = Σ_{i<rank} (1/σ_i)・⟨V[:,i], (G U)[:,i]⟩` から
 /// `dL/dU[:,i] = (1/σ_i)・(Gᵀ V)[:,i]`・`dL/dV[:,i] = (1/σ_i)・(G U)[:,i]`・
@@ -2379,8 +2283,8 @@ pub(crate) fn pinv_vjp(
 ) -> Result<Tensor<f32>, AutodiffError> {
     let shape = a.shape();
     let (m, n) = (shape[0], shape[1]);
-    // `pinv`／`matrix_rank`／`lstsq` と同じ理由（PR #2268 codex-review
-    // 〈P2〉指摘）で、空行列の早期 return より前に `rcond` を検証する。
+    // `pinv`／`matrix_rank`／`lstsq` と同じ理由で、
+    // 空行列の早期 return より前に `rcond` を検証する。
     let rcond = resolve_rcond(rcond, m, n)?;
     if m == 0 || n == 0 {
         return Ok(build_tensor(vec![0.0; m * n], &[m, n]));
@@ -2438,7 +2342,7 @@ pub(crate) fn matrix_rank(
 ) -> Result<Tensor<f32>, AutodiffError> {
     let shape = a.shape();
     let (m, n) = (shape[0], shape[1]);
-    // `pinv` と同じ理由（PR #2268 codex-review〈P2〉指摘）で、空行列の
+    // `pinv` と同じ理由で、空行列の
     // 早期 return より前に `rcond` を検証する。
     let rcond = resolve_rcond(rcond, m, n)?;
     if m == 0 || n == 0 {
@@ -2466,13 +2370,13 @@ pub(crate) fn lstsq(
     // fits_f32` で確保前に出力形状 `[n, k_cols]` を検査するが、本関数
     // （`eval::linalg::lstsq`）は BackendOps 経由等でも直接呼ばれうる
     // ため、`m==0` 早期リターンの `n * k_cols` 乗算自体が検査なしに
-    // overflow しうる（巨大 `n`・`k_cols` の空入力。PR #2268
-    // codex-review〈Bugbot〉指摘）。ここで独立に検査する。
+    // overflow しうる（巨大 `n`・`k_cols` の空入力）。
+    // ここで独立に検査する。
     checked_bytes_for::<f32>(&[n, k_cols]).map_err(|_| {
         invalid("eval::linalg::lstsq: 出力形状 [n, k_cols] の要素数が確保上限を超える")
     })?;
-    // `pinv`／`matrix_rank` と同じ理由（PR #2268 codex-review〈P2〉指摘）
-    // で、空行列の早期 return より前に `rcond` を検証する。
+    // `pinv`／`matrix_rank` と同じ理由で、
+    // 空行列の早期 return より前に `rcond` を検証する。
     let rcond = resolve_rcond(rcond, m, n)?;
     if m == 0 || n == 0 {
         return Ok(build_tensor(vec![0.0; n * k_cols], &[n, k_cols]));
@@ -2524,8 +2428,8 @@ pub(crate) fn lstsq_vjp(
     let (m, n) = (ashape[0], ashape[1]);
     let bshape = b.shape();
     let k_cols = bshape[1];
-    // `pinv`／`matrix_rank`／`lstsq` と同じ理由（PR #2268 codex-review
-    // 〈P2〉指摘）で、空行列の早期 return より前に `rcond` を検証する。
+    // `pinv`／`matrix_rank`／`lstsq` と同じ理由で、
+    // 空行列の早期 return より前に `rcond` を検証する。
     let rcond_resolved = resolve_rcond(rcond, m, n)?;
     if m == 0 || n == 0 {
         return Ok((
@@ -2640,12 +2544,11 @@ mod tests {
         approx_eq(&d, &build_tensor(vec![1.0], &[]), 1e-6);
     }
 
-    /// codex-review 指摘 PRRT_kwDOTuUCJc6hxiys の回帰:
     /// `diag([1e30; 11], [1e-30; 11])` の真の行列式は約 `1.0` だが、
     /// LU 対角積の単純な `f64` 逐次積では 11 個の `1e30` を掛けた時点で
     /// `f64` の表現範囲（約 `1.8e308`）を超えて `Inf` になり、続く
-    /// `1e-30` を掛けても `Inf` のまま戻らなかった。`lu_diag_product`
-    /// （仮数・指数分離方式）へ切替後は中間オーバーフローを避け、
+    /// `1e-30` を掛けても `Inf` のまま戻らない。`lu_diag_product`
+    /// （仮数・指数分離方式）は中間オーバーフローを避け、
     /// 有限な値（約 `1.0`）を返すことを検証する。
     #[test]
     fn det_extreme_scale_diag_does_not_overflow() {
@@ -2657,9 +2560,8 @@ mod tests {
         assert!((v - 1.0).abs() < 1e-2, "det should be approx 1.0: {v}");
     }
 
-    /// 上記の対角順序を逆にした回帰（codex-review 指摘: 順序を逆に
-    /// すると単純な逐次積では `0.0` になっていた）。順序に依らず
-    /// 約 `1.0` を返すことを検証する。
+    /// 上記の対角順序を逆にした場合（単純な逐次積では `0.0` になる）。
+    /// 順序に依らず約 `1.0` を返すことを検証する。
     #[test]
     fn det_extreme_scale_diag_reversed_order_does_not_underflow() {
         let mut values = vec![1e-30f32; 11];
@@ -2721,8 +2623,7 @@ mod tests {
         assert!(r_data[3] >= 0.0);
     }
 
-    /// codex-review 指摘の回帰（イシュー #2140・PR #2239 再指摘）: `qr` を
-    /// 非 contiguous な入力（`transpose` 直後の view。`.contiguous()` を
+    /// `qr` を非 contiguous な入力（`transpose` 直後の view。`.contiguous()` を
     /// 呼ばずそのまま渡す）で呼んでも、`Mat::try_from_tensor` が strides
     /// 経由で正しい要素を読み取り、`.contiguous()` を経由した場合と
     /// 数値的に同一の結果を返すことを固定する。`var.rs::Var::qr` は
@@ -2758,7 +2659,7 @@ mod tests {
         approx_eq(&reconstructed, &transposed_view.contiguous(), 1e-4);
     }
 
-    /// codex-review 指摘の回帰（イシュー #2140・PR #2239）: `qr` 内部の
+    /// `qr` 内部の
     /// `f64` 作業領域確保（`Mat::try_zeros`）は `try_reserve_exact` 経由
     /// のフォールブルであり、要素数積が `usize` に収まっても
     /// `rows * cols * size_of::<f64>()` が `isize::MAX` を超える shape
@@ -2777,8 +2678,7 @@ mod tests {
         let cols = 1usize << 20;
         let err = Mat::try_zeros(rows, cols).unwrap_err();
         // 確保失敗は非アロケーションな `AutodiffError::Shape(ShapeError::
-        // ElementCountOverflow)` を返す（`alloc_failed` の doc 参照。
-        // codex-review 指摘・PR #2239）。
+        // ElementCountOverflow)` を返す（`alloc_failed` の doc 参照）。
         assert!(matches!(
             err,
             AutodiffError::Shape(ShapeError::ElementCountOverflow)
@@ -2800,12 +2700,10 @@ mod tests {
         ));
     }
 
-    /// codex-review 指摘の回帰: `qr` は以前 `Mat::identity(m)`（`m×m` の
-    /// `f64` 行列）を明示構築しており、`[100000,1]` のような縦長入力
-    /// （データ自体は約 400 KB）でも中間 `Q` だけで約 80 GB を要求し
-    /// メモリ枯渇を招いた。O(mk) メモリの反射ベクトル蓄積方式へ是正
-    /// 済みで、この形状でも数秒以内に完了することを確認する
-    /// （`docs/autodiff-linalg-design.md` §3.4「QR」）。
+    /// `qr` は `m×m` の単位行列を明示構築すると `[100000,1]` のような縦長入力
+    /// （データ自体は約 400 KB）でも中間 `Q` だけで約 80 GB を要求する。
+    /// O(mk) メモリの反射ベクトル蓄積方式のため、この形状でも数秒以内に
+    /// 完了することを確認する（`docs/autodiff-linalg-design.md` §3.4「QR」）。
     #[test]
     fn qr_tall_matrix_does_not_allocate_full_m_by_m_intermediate() {
         let m = 100_000usize;
@@ -2836,13 +2734,11 @@ mod tests {
         }
     }
 
-    /// PR #2268 codex-review〈P1〉指摘の回帰: `pinv_vjp` は以前 `A P`
-    /// （`[m,m]`）・`P A`（`[n,n]`）を陽な行列として構築しており、
-    /// `A: [100000,1]` のような縦長入力（データ自体は約 400 KB）でも
-    /// `A P`・`I_m` だけで数十 GB 規模の確保を試みてメモリ枯渇を
-    /// 招いた。低ランク SVD 分解経由（[`pinv_svd_low_rank_f64`]）へ
-    /// 是正済みで、この形状でも数秒以内に完了し、出力が全要素有限で
-    /// あることを確認する。
+    /// `pinv_vjp` は `A P`（`[m,m]`）・`P A`（`[n,n]`）を陽な行列として
+    /// 構築すると、`A: [100000,1]` のような縦長入力（データ自体は約 400 KB）でも
+    /// `A P`・`I_m` だけで数十 GB 規模の確保を要する。低ランク SVD 分解経由
+    /// （[`pinv_svd_low_rank_f64`]）のため、この形状でも数秒以内に完了し、
+    /// 出力が全要素有限であることを確認する。
     #[test]
     fn pinv_vjp_tall_matrix_does_not_allocate_full_m_by_m_intermediate() {
         let m = 100_000usize;
@@ -2895,13 +2791,12 @@ mod tests {
         approx_eq(&reconstructed, &a, 1e-3);
     }
 
-    /// codex-review 指摘の回帰: Jacobi の収束判定に絶対下限
-    /// `.max(EPS)` があると `JACOBI_EPS² = 1e-28` という入力スケール
-    /// 非依存の閾値が生じ、列ノルムが約 1e-15 スケールの入力
-    /// （`A = 1e-15 * [[1,1],[0,1]]`）で非直交な列を誤って収束扱いし、
-    /// 誤った特異値（`[1.414e-15, 1e-15]`）を返していた。相対収束判定
-    /// へ是正後は正しい特異値（黄金比由来の
-    /// `[1.618...e-15, 0.618...e-15]`）を返す。
+    /// Jacobi の収束判定に絶対下限 `.max(EPS)` があると
+    /// `JACOBI_EPS² = 1e-28` という入力スケール非依存の閾値が生じ、
+    /// 列ノルムが約 1e-15 スケールの入力（`A = 1e-15 * [[1,1],[0,1]]`）で
+    /// 非直交な列を誤って収束扱いし、誤った特異値（`[1.414e-15, 1e-15]`）を返す。
+    /// 相対収束判定のため正しい特異値（黄金比由来の
+    /// `[1.618...e-15, 0.618...e-15]`）を返すことを確認する。
     #[test]
     fn svd_tiny_scale_singular_values_are_accurate() {
         let scale = 1e-15f32;
@@ -2924,11 +2819,10 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘の回帰: 零特異値の `V` 列を Gram–Schmidt で
-    /// 直交補完した後にも「最大絶対値成分が正」という符号規約（設計
-    /// 文書 §3.5）が保たれることを確認する。`A=[[2,1],[0,0]]` は
-    /// 第二特異値が厳密 0 で、補完前に一度符号正規化した `V` 列を
-    /// 補完ループが無条件に上書きすると規約が崩れていた。
+    /// 零特異値の `V` 列を Gram–Schmidt で直交補完した後にも
+    /// 「最大絶対値成分が正」という符号規約（設計文書 §3.5）が保たれる
+    /// ことを確認する。`A=[[2,1],[0,0]]` は第二特異値が厳密 0 で、
+    /// 補完ループが符号正規化済みの `V` 列を無条件に上書きすると規約が崩れる。
     #[test]
     fn svd_zero_sigma_gram_schmidt_column_respects_sign_convention() {
         let a = build_tensor(vec![2.0, 1.0, 0.0, 0.0], &[2, 2]);
@@ -2972,12 +2866,10 @@ mod tests {
     }
 
     /// `σ` が固定閾値 `1e-12` 未満でも非ゼロならゼロ特異値として扱わず、
-    /// 独立基底で上書きしないことを確認する（codex-review 指摘。修正前は
-    /// `A=[[-1e-13]]` で `U`/`Vh` の符号・再構成が誤っていた——σ<=1e-12
-    /// の非ゼロ特異値が固定絶対閾値でゼロ扱いされ Gram–Schmidt 補完の
-    /// 独立基底へ置き換わり `U Σ Vᵀ = A` を満たさなくなる不具合。設計
-    /// §3.5「σ==0 の列のみ補完」契約に合わせ、判定を厳密ゼロ比較へ変更
-    /// した回帰）。
+    /// 独立基底で上書きしないことを確認する（`A=[[-1e-13]]` で、σ<=1e-12 の
+    /// 非ゼロ特異値が固定絶対閾値でゼロ扱いされると Gram–Schmidt 補完の
+    /// 独立基底へ置き換わり `U Σ Vᵀ = A` を満たさなくなる。設計
+    /// §3.5「σ==0 の列のみ補完」契約に合わせ判定は厳密ゼロ比較）。
     #[test]
     fn svd_tiny_nonzero_singular_value_reconstructs_input() {
         let a = build_tensor(vec![-1e-13], &[1, 1]);
@@ -3011,10 +2903,9 @@ mod tests {
         approx_eq(&matrix_norm_inf(&a), &build_tensor(vec![7.0], &[]), 1e-5);
     }
 
-    /// codex-review 指摘の回帰: `sum > max_sum` は NaN に対して常に偽
-    /// （IEEE 754 の順序付き比較）のため、NaN を含む唯一の列・行が
-    /// 最大値の更新へ一切寄与せず `[[NaN]]` のノルムが正常な `0` として
-    /// 返ってしまっていた。
+    /// `sum > max_sum` は NaN に対して常に偽（IEEE 754 の順序付き比較）の
+    /// ため、NaN を含む唯一の列・行が最大値の更新へ寄与せず `[[NaN]]` の
+    /// ノルムが正常な `0` として返りうる。NaN が伝播することを確認する。
     #[test]
     fn matrix_norm_one_and_inf_propagate_nan() {
         let a = build_tensor(vec![f32::NAN], &[1, 1]);
@@ -3158,7 +3049,7 @@ mod tests {
     }
 
     /// `dB` を早期に `f32` へ downcast すると overflow して有限な `dA`
-    /// まで `-Inf` になっていた不具合の回帰（codex-review 指摘）。
+    /// まで `-Inf` になる。
     /// `A=[[1e-20]]`・`X=solve(A,B)`・`upstream=1e20` では
     /// `dB = A^{-T} g ≈ 1e40`（`f32::INFINITY`）だが、`dA = -dB Xᵀ` は
     /// `X ≈ 1e-10` オーダーのため有限（`≈ -1e30`）であるべき。
@@ -3180,13 +3071,12 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘の回帰: `solve_vjp` が forward の `f32` に丸めた
-    /// `X`（`Op::Inv`／`Op::Solve` の記録値）を再利用していた場合、
-    /// `A=[[1e-10]]`・`B=[[1e30]]` では `X = A^{-1} B = 1e40` が forward
-    /// 時点で `f32::INFINITY` に丸められ、`upstream=[[1e-20]]` に対する
-    /// `dA = -dB Xᵀ`（本来 `dB≈1e-10`・`dA≈-1e30` で両方有限）が `-Inf`
-    /// になっていた。`b` から `f64` で `X` を再計算する修正後は
-    /// `dA` が有限のまま。
+    /// `solve_vjp` が forward の `f32` に丸めた `X`（`Op::Inv`／`Op::Solve` の
+    /// 記録値）を再利用すると、`A=[[1e-10]]`・`B=[[1e30]]` では
+    /// `X = A^{-1} B = 1e40` が forward 時点で `f32::INFINITY` に丸められ、
+    /// `upstream=[[1e-20]]` に対する `dA = -dB Xᵀ`（本来 `dB≈1e-10`・
+    /// `dA≈-1e30` で両方有限）が `-Inf` になる。`b` から `f64` で `X` を
+    /// 再計算するため `dA` が有限のままであることを確認する。
     #[test]
     fn solve_vjp_da_stays_finite_when_x_would_overflow_f32() {
         let a = build_tensor(vec![1e-10], &[1, 1]);
@@ -3206,12 +3096,11 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘の回帰（[`solve_vjp_da_stays_finite_when_x_would_
-    /// overflow_f32`] の `inv_vjp` 版）: `A=[[1e-39]]`（f32 劣正規化数の
-    /// 表現域内）では `X = A^{-1} = 1e39` が forward 時点で `f32::
-    /// INFINITY` に丸められ、`upstream=[[1e-40]]` に対する
-    /// `dA = -(X g X)`（本来 `≈ -1e38` で有限）が `-Inf` になっていた。
-    /// `a` から `f64` で `X` を再計算する修正後は `dA` が有限のまま。
+    /// [`solve_vjp_da_stays_finite_when_x_would_overflow_f32`] の `inv_vjp` 版:
+    /// `A=[[1e-39]]`（f32 劣正規化数の表現域内）では `X = A^{-1} = 1e39` が
+    /// forward 時点で `f32::INFINITY` に丸められ、`upstream=[[1e-40]]` に対する
+    /// `dA = -(X g X)`（本来 `≈ -1e38` で有限）が `-Inf` になりうる。
+    /// `a` から `f64` で `X` を再計算するため `dA` が有限のままであることを確認する。
     #[test]
     fn inv_vjp_stays_finite_when_x_would_overflow_f32() {
         let a = build_tensor(vec![1e-39], &[1, 1]);
@@ -3241,10 +3130,9 @@ mod tests {
 
     #[test]
     fn det_vjp_large_scale_input_is_finite() {
-        // 診断済み P2: forward `det()` の `f32` 記録値をそのまま乗算に
+        // forward `det()` の `f32` 記録値をそのまま乗算に
         // 使うと `diag(1e20, 1e20)`（`det = 1e40`）で `f32::INFINITY`
-        // が伝播し `dA` が `Inf`／`NaN` になっていた（codex-review
-        // 指摘）。`det_vjp` は `a` から `f64` で改めて分解するため、
+        // が伝播し `dA` が `Inf`／`NaN` になる。`det_vjp` は `a` から `f64` で改めて分解するため、
         // `A^{-T}` の要素（約 `1e-20`）との積で有限勾配になることを
         // 検証する。
         let a = build_tensor(vec![1e20, 0.0, 0.0, 1e20], &[2, 2]);
@@ -3257,11 +3145,10 @@ mod tests {
         }
     }
 
-    /// codex-review 指摘 PRRT_kwDOTuUCJc6hxiys の回帰: `det_vjp` 内部の
-    /// LU 対角積も `det` と同じ中間オーバーフローの影響を受け、
-    /// `diag([1e30; 11], [1e-30; 11])`（真の行列式は約 `1.0`）で本来
-    /// 有限な勾配が `Inf`／`NaN`／全ゼロになっていた。`det` と共有する
-    /// `lu_diag_product`（仮数・指数分離方式）へ切替後は、対角行列
+    /// `det_vjp` 内部の LU 対角積も `det` と同じ中間オーバーフローの影響を
+    /// 受けうる。`diag([1e30; 11], [1e-30; 11])`（真の行列式は約 `1.0`）で
+    /// 本来有限な勾配が `Inf`／`NaN`／全ゼロになりうるが、`det` と共有する
+    /// `lu_diag_product`（仮数・指数分離方式）により、対角行列
     /// `dA = diag(det(A)/d_i)`（非対角は 0）がすべて有限であることを
     /// 検証する。
     #[test]
@@ -3359,11 +3246,10 @@ mod tests {
         assert_grad_close("matrix_norm one", &da, &numeric);
     }
 
-    /// codex-review 指摘の回帰: 符号判定が `v >= 0.0` のみだと、ゼロ
-    /// 要素にも `+1` の符号（＝upstream と同じ勾配）が割り当たり、
-    /// 設計文書 §3.4 の `g·sign(A)`（`sign(0) == 0`）から乖離する。
-    /// `A=[[1],[0]]` の One ノルム勾配は `[[1],[0]]` であるべき
-    /// （旧実装は `[[1],[1]]` を返していた）。
+    /// 符号判定が `v >= 0.0` のみだと、ゼロ要素にも `+1` の符号
+    /// （＝upstream と同じ勾配）が割り当たり、設計文書 §3.4 の
+    /// `g·sign(A)`（`sign(0) == 0`）から乖離する。
+    /// `A=[[1],[0]]` の One ノルム勾配は `[[1],[0]]` であるべき。
     #[test]
     fn matrix_norm_one_vjp_zero_element_has_zero_gradient() {
         let a = build_tensor(vec![1.0, 0.0], &[2, 1]);
@@ -3408,10 +3294,10 @@ mod tests {
         assert_grad_close("matrix_norm spectral", &da, &numeric);
     }
 
-    /// codex-review 指摘の回帰: `Fro` の逆伝播は `norm > 0.0`
-    /// （NaN に対して常に偽）で「ゼロノルム」分岐へ落ち、forward
-    /// （`[[NaN,1]]` は `matrix_norm_fro` が正しく NaN を返す）が
-    /// 維持する数値異常を逆伝播で消して全勾配 0 にしていた。
+    /// `Fro` の逆伝播は `norm > 0.0`（NaN に対して常に偽）だと
+    /// 「ゼロノルム」分岐へ落ち、forward（`[[NaN,1]]` は `matrix_norm_fro` が
+    /// 正しく NaN を返す）が維持する数値異常を逆伝播で消して全勾配 0 に
+    /// してしまう。NaN が伝播することを確認する。
     #[test]
     fn matrix_norm_fro_vjp_propagates_nan() {
         let a = build_tensor(vec![f32::NAN, 1.0], &[1, 2]);
@@ -3438,8 +3324,8 @@ mod tests {
     }
 
     /// rank-1（縦長・列が正確に比例）行列で `U` の全列が直交すること
-    /// （単位ノルム・列内積が 0 に近いこと）を確認する（codex-review
-    /// 指摘の回帰。`crates/backend-cpu/src/linalg.rs` と同型のテスト）。
+    /// （単位ノルム・列内積が 0 に近いこと）を確認する
+    /// （`crates/backend-cpu/src/linalg.rs` と同型のテスト）。
     /// `U` 列を自身の実測ノルムで単位長へ正規化する（`U = A V / σ` の
     /// 行列積再導出を経由しない）ため、σ が厳密ゼロになるか丸め残差
     /// として残るかに関わらず列直交性が成立する。
