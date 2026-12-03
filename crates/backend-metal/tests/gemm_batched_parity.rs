@@ -1,38 +1,23 @@
-//! `MetalBackendOps::gemm_batched`／`gemm_batched_fp32_strict` の受け入れ
-//! 基準対応テスト（イシュー #1717・親 #1600・#1715 の Metal 版）。
+//! `MetalBackendOps::gemm_batched`／`gemm_batched_fp32_strict` の受け入れ基準対応テスト
+//! （`crates/backend-cpu/tests/gemm_batched_parity.rs` の Metal 版）。Metal 固有の契約
+//! （split-K 実行時トグル非干渉・run-to-run 決定性・NT/TN 転置 view 入力）も検証する。
 //!
-//! `crates/backend-cpu/tests/gemm_batched_parity.rs`（#1715）と同型の
-//! 構成に加え、Metal 固有の契約（split-K 実行時トグル非干渉・
-//! run-to-run 決定性・NT/TN 転置 view 入力）を検証する:
-//!
-//! 1. 各バッチの結果が `matmul_reference_fma`（スカラー `mul_add`
-//!    参照実装）と REQ-2 統一複合判定（`assert_parity`）を満たすこと
-//!    （Metal は分類不能形状〈`normalize_batched_operand` 後は常に
-//!    NN〉のため classic strided カーネル `gemm_tiled_bias_act` を経由
-//!    し、per-batch `dispatch_auto`〈`gemm_simdgroup_tiled`〉とは
-//!    bit 同一を主張しない。`gemm_strided_nt_tn`〈#1215〉と同じ契約）。
+//! 1. 各バッチの結果が `matmul_reference_fma` と REQ-2 統一複合判定（`assert_parity`）を満たすこと。
+//!    分類不能形状（`normalize_batched_operand` 後は常に NN）は classic strided カーネル
+//!    `gemm_tiled_bias_act` を経由し、per-batch `dispatch_auto` とは bit 同一を主張しない
+//!    （`gemm_strided_nt_tn` と同じ契約）。
 //! 2. rank 2 同士は `gemm` への直接委譲で bit 同一になること。
-//! 3. lhs／rhs バッチ次元 1（NumPy 互換ブロードキャスト）を正しく
-//!    処理すること。
+//! 3. lhs／rhs バッチ次元 1（NumPy 互換ブロードキャスト）を正しく処理すること。
 //! 4. shape 不整合が `BackendError::ShapeMismatch` を返すこと。
-//! 5. `batch_len == 0`／`m == 0`／`n == 0`／`k == 0` の退化形状を
-//!    正しく処理すること（GPU 起動なし）。
+//! 5. `batch_len == 0`／`m == 0`／`n == 0`／`k == 0` の退化形状を GPU 起動なしで処理すること。
 //! 6. run-to-run 決定性（同入力 2 回で bit 完全一致）。
-//! 7. `gemm_batched_fp32_strict` が `gemm_batched` と bit 同一になる
-//!    こと（Metal は TF32 の概念を持たない）。
-//! 8. split-K 実行時トグル（`crate::split_k_runtime`）の on/off で
-//!    出力が変わらないこと（本経路は `dispatch_auto` を経由しない
-//!    ため split-K に非到達）。
-//! 9. VJP と同型の転置 view 入力（`transpose(1, 2)` 後の rank 3 view）
-//!    でも正しく正規化されて結果が一致すること。
+//! 7. `gemm_batched_fp32_strict` が `gemm_batched` と bit 同一になること（Metal は TF32 の概念を持たない）。
+//! 8. split-K 実行時トグル（`crate::split_k_runtime`）の on/off で出力が変わらないこと
+//!    （本経路は `dispatch_auto` を経由しないため split-K に非到達）。
+//! 9. VJP と同型の転置 view 入力（`transpose(1, 2)` 後の rank 3 view）でも正規化されて結果が一致すること。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（GitHub
-//! ホステッド・ubuntu-latest）では `#![cfg(target_os = "macos")]` により
-//! コンパイル対象外になり、`#[ignore]` により通常の `cargo test` からも
-//! 除外される。実機実行は本エージェント実行環境に Apple Silicon 実機が
-//! ないため未実施のまま Mac セッションへ申し送る。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する（`#![cfg(target_os = "macos")]`・`#[ignore]`）。
 //!
-//! 実機実行（Apple Silicon 必須）:
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release --test gemm_batched_parity -- --ignored --nocapture
 //! ```

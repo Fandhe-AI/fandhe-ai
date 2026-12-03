@@ -132,7 +132,7 @@ impl MetalSort {
         // `ops.rs::sort`／`topk` は `sort_out_shape`／`topk_out_shape`
         // で `out_len <= dim_size` を事前検証済みだが、本メソッドは
         // `pub` で crate 内から直接到達しうるためここでも独立に検証
-        // する（PR #1844 codex-review P0 是正）。`out_len > dim_size`
+        // する。`out_len > dim_size`
         // を確保・乗算前に拒否しないと、`sort_finalize_f32`
         // （`shaders/sort.metal`）が `keys[line * padded + o]`
         // （`o < out_len`）で `padded` 境界を超えて読み出しうる

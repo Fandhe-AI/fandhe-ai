@@ -1,19 +1,18 @@
-//! イシュー #605: elementwise 5 演算・`gemm_bias_act` epilogue 融合カーネル
-//! の CPU-Metal 数値一致検証（CUDA 側 `backend-cuda::tests::
-//! gemm_bias_act_parity`〈#599〉の Metal 対応版）。
+//! elementwise 5 演算・`gemm_bias_act` epilogue 融合カーネルの CPU-Metal 数値一致検証
+//! （CUDA 側 `backend-cuda::tests::gemm_bias_act_parity` の Metal 対応版）。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する
-//! （`gemm_naive_parity.rs`・`backend_ops_real_device.rs` と同方針。
-//! `#![cfg(target_os = "macos")]` により Linux CI ではコンパイル対象外に
-//! なり、`#[ignore]` により通常の `cargo test` からも除外される）。
+//! - macOS 実機（Apple Silicon）でのみコンパイル・実行する（`gemm_naive_parity.rs`・
+//!   `backend_ops_real_device.rs` と同方針。`#![cfg(target_os = "macos")]`・`#[ignore]`）。
+//! - 判定式・許容誤差は再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照とする
+//!   （`.claude/rules/coding-rust.md`）。CUDA との数値一致は、両実機を同時に持つ環境が無いため、
+//!   同一 CPU 参照・同一複合判定による推移的な担保とする。
+//! - `BIAS_ACT_FUSED_LAUNCH_COUNT`（融合カーネル起動回数の可観測点）は `pub(crate)` で本ファイルから
+//!   参照できない（`#[doc(hidden)] pub` を避ける方針。`crate::gemm::MetalGemm::pipeline_for_tile` の doc）。
+//!   「フォールバック非経由」の確認は `crates/backend-metal/src/gemm.rs` の `#[cfg(test)]` 内
+//!   `run_tiled_bias_act_f32_increments_fused_launch_counter`（macOS 実機・`#[ignore]`）に委ね、
+//!   本ファイルは数値一致と経路選択（fused／フォールバック）の結果 shape・値だけを検証する。
 //!
-//! 判定式・許容誤差は再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照とする
-//! （`.claude/rules/coding-rust.md`）。CUDA との数値一致は #604 softmax の
-//! 先例に従い CPU 参照経由の推移的な担保とする（両実機を同時に持つ検証
-//! 環境が存在しないため。両バックエンドとも同一 CPU 参照・同一複合判定で
-//! 検証済み）。
-//!
-//! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
+//! Linux CI での型検査:
 //!
 //! ```sh
 //! cargo check -p fandhe-ai-backend-metal --tests --target aarch64-apple-darwin
@@ -24,16 +23,6 @@
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release --test gemm_bias_act_parity -- --ignored --nocapture
 //! ```
-//!
-//! `BIAS_ACT_FUSED_LAUNCH_COUNT`（融合カーネル起動回数の可観測点）は
-//! `pub(crate)` のためクレート境界外の本ファイルからは参照できない
-//! （`crate::gemm::MetalGemm::pipeline_for_tile` ドキュメンテーション
-//! コメントが記録する codex-review 是正〈`#[doc(hidden)] pub` を避け
-//! `pub(crate)` を維持する〉方針に従う）。「フォールバック非経由」の確認は
-//! `crates/backend-metal/src/gemm.rs` の `#[cfg(test)]` 内クレート内テスト
-//! （`run_tiled_bias_act_f32_increments_fused_launch_counter`。macOS 実機
-//! ・`#[ignore]`）に委ね、本ファイルは数値一致・経路選択（fused／
-//! フォールバック）の結果 shape・値のみを検証する。
 
 #![cfg(target_os = "macos")]
 
@@ -51,11 +40,9 @@ use fandhe_ai_tensor_core::{Activation, BackendOps, Tensor};
 /// CPU-Metal の `gemm_bias_act` 複合判定（REQ-2）と、Metal 上での融合 vs
 /// 非融合合成（`gemm`→`add`→act）の数値一致（`shaders/gemm.metal::
 /// gemm_tiled_bias_act` ドキュメンテーションコメント「数値契約」参照）を
-/// 検証する。融合 vs 合成は原則 REQ-2 厳密ゼロ fail 判定だが、合成腕が
-/// split-K 2 パス経路へ到達する形状（`SPLIT_K_DISPATCH_AUTO_PRODUCTION_
-/// ENABLED = true`。2026-09-11・#1516）に限り、`common::splitk_parity_
-/// baseline::FUSED_VS_COMPOSED_BASELINES` に記録済みの実機ベースライン
-/// 非後退方式（#1511 承認方式の適用）で判定する。
+/// 検証する。融合 vs 合成は原則 REQ-2 厳密ゼロ fail 判定だが、合成腕が split-K 2 パス経路へ到達する形状
+/// （`SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED = true`）に限り、
+/// `common::splitk_parity_baseline::FUSED_VS_COMPOSED_BASELINES` に記録済みの実機ベースライン非後退方式で判定する。
 fn assert_gemm_bias_act_parity(
     seed_a: u64,
     seed_b: u64,
@@ -313,9 +300,7 @@ fn gemm_bias_act_rejects_incompatible_bias_shape_like_cpu() {
 /// 経路）かつ `m`／`n`／`k` のいずれかがゼロの CPU-Metal 一致
 /// （`gemm_bias_act_broadcast_fallback_matches_cpu` の非ゼロ形状に対し、
 /// ゼロ次元専用の回帰。`self.gemm`〈`ZeroDimension` を拒否〉ではなく
-/// CPU／CUDA と同じゼロ初期化結果を返す契約になったことを確認する。
-/// Cursor Bugbot 指摘。PR #717 レビュースレッド
-/// `discussion_r3795178880`）。
+/// CPU／CUDA と同じゼロ初期化結果を返す契約を確認する）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn gemm_bias_act_broadcast_fallback_zero_dim_matches_cpu() {

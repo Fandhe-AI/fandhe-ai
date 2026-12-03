@@ -1,34 +1,22 @@
-//! Metal `TypedOps<half::bf16>`（`crate::typed_bf16`。イシュー #1706）の
-//! 数値一致回帰テスト。CUDA 側 `backend-cuda/tests/typed_ops_bf16_parity.rs`
-//! （#1704）の Metal 対応版。
+//! Metal `TypedOps<half::bf16>`（`crate::typed_bf16`）の数値一致回帰テスト。CUDA 側
+//! `backend-cuda/tests/typed_ops_bf16_parity.rs` の Metal 対応版。
 //!
-//! `docs/backend-dtype-dispatch-design.md` §6 の判定契約（f16／bf16 出力は
-//! 参照値側も出力 dtype と同じ丸めを経てから比較する）を踏まえ、以下の
-//! 二層構成で検証する:
+//! `docs/backend-dtype-dispatch-design.md` §6 の判定契約（f16／bf16 出力は参照値側も出力 dtype と同じ丸めを
+//! 経てから比較する）に従い、二層で検証する。
 //!
-//! - **層 1（同一バックエンド内の構造的不変条件・bit 完全一致）**:
-//!   `TypedOps::<bf16>::op(x) == bf16::from_f32(BackendOps::op_f32(f32(x)))`
-//!   を `gemm`（`gemm_fp32_strict` と比較）／`add`／`mul`／`relu`／`exp`／
-//!   `tanh` の 6 演算について検証する。`sum` はイシュー #1896 で
-//!   `reduce::MetalReduce` へ結線済みのため層 1 で検証する。`max` は
-//!   Metal f32 `BackendOps` が GPU カーネル未実装で常に `Unsupported`
-//!   を返すため（`typed_bf16.rs` モジュール doc「`max` は
-//!   `Unsupported` をそのまま伝播する」参照）、bit 一致検証の対象外と
-//!   し別テストで `Unsupported` 伝播のみを確認する
-//! - **層 2（CPU `BackendOps` を bf16 丸めした値とのクロスバックエンド
-//!   判定）**: 丸め境界またぎによる誤判定を避けるため、入力を bf16 で
-//!   正確に表現できる小整数・小 K（累算順序に依存しない）に限定する
-//!   （`gemm`／`add`／`mul`／`relu`）。`exp`／`tanh` はこの技法が使えない
-//!   ため層 2 の対象外とし層 1 で検証する
+//! - 層 1（同一バックエンド内の構造的不変条件・bit 完全一致）:
+//!   `TypedOps::<bf16>::op(x) == bf16::from_f32(BackendOps::op_f32(f32(x)))` を `gemm`（`gemm_fp32_strict` と
+//!   比較）／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`（`reduce::MetalReduce`）で検証する。`max` は Metal f32
+//!   `BackendOps` が GPU カーネル未実装で常に `Unsupported` を返す（`typed_bf16.rs` モジュール doc）ため、
+//!   別テストで `Unsupported` 伝播だけを確認する。
+//! - 層 2（CPU `BackendOps` を bf16 丸めした値とのクロスバックエンド判定）: 丸め境界またぎによる誤判定を
+//!   避けるため、入力を bf16 で正確に表現できる小整数・小 K（累算順序に依存しない）に限定する
+//!   （`gemm`／`add`／`mul`／`relu`）。`exp`／`tanh` はこの技法が使えないため層 1 で検証する。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する
-//! （`scalar_op_parity.rs`〈#1707/#1708〉・`linear_forward_device_parity.rs`
-//! と同方針。`#![cfg(target_os = "macos")]` により Linux CI ではコンパイル
-//! 対象外になり、`#[ignore]` により通常の `cargo test` からも除外される。
-//! Metal は Linux で `MetalBackendOps` が存在しないため CUDA 側のような
-//! 環境適応スモークテストは持てない）。
+//! macOS 実機でのみコンパイル・実行する（`scalar_op_parity.rs` と同方針。`#![cfg(target_os = "macos")]`・`#[ignore]`）。
+//! Linux には `MetalBackendOps` が存在しないため CUDA 側のような環境適応スモークは持てない。
 //!
-//! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
+//! Linux CI での型検査:
 //!
 //! ```sh
 //! cargo check -p fandhe-ai-backend-metal --tests --target aarch64-apple-darwin

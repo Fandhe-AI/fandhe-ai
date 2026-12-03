@@ -264,8 +264,7 @@ fn batch_norm_train_extreme_values_stay_finite() {
     // これより大きい値〈例 `2e20`〉では内部 `f64` 計算自体は正しく
     // 有限のまま完了する一方、最終 narrow が正当に `+inf` を返す
     // ため本テストの意図〈NaN／中間 overflow の不在確認〉に合わない。
-    // codex-review 指摘参照）。2e20 級は #4031 の
-    // `batch_norm_train_2e20_scale_...` で別に検証する（§9.8）。
+    // 2e20 級は #4031 の `batch_norm_train_2e20_scale_...` で別に検証する（§9.8）。
     let x = vec![
         1e18f32, -1e18f32, 1e-4, -1e-4, 3.0, -1.0, 0.5, -0.5, // batch 0
         5e17f32, -5e17f32, 2e-4, -2e-4, 1.0, -2.0, 0.3, -0.3, // batch 1

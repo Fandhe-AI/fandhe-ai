@@ -1,53 +1,27 @@
-//! TASK-2.2c（#55）: CPU-Metal ペアの数値一致回帰テストスイート。
+//! TASK-2.2c: CPU-Metal ペアの数値一致回帰テストスイート。
 //!
-//! REQ-2 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の
-//! CPU-Metal ペア分を固定する。前提条件は 2 点:
+//! REQ-2 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の CPU-Metal ペア分を固定する。
+//! 前提は 2 点:
 //!
-//! - (a) FMA 契約統一: CPU 参照は `fandhe_ai_backend_cpu::parity::matmul_reference_fma`
-//!   （`f32::mul_add`）。GPU 側は Metal `simdgroup` 系命令の既定 FMA 契約。
-//! - (b) Metal は `mathFloatingPointFunctions=Precise` 明示
-//!   （`crate::pipeline::compile_options` で設定・`pipeline.rs` 内
-//!   `#[cfg(test)]` で契約テスト化。本ファイルは実機での複合判定 PASS を
-//!   固定する）。
+//! - (a) FMA 契約統一: CPU 参照は `fandhe_ai_backend_cpu::parity::matmul_reference_fma`（`f32::mul_add`）、
+//!   GPU 側は Metal `simdgroup` 系命令の既定 FMA 契約。
+//! - (b) Metal は `mathFloatingPointFunctions=Precise` を明示する（`crate::pipeline::compile_options`・
+//!   `pipeline.rs` の `#[cfg(test)]` で契約テスト化。本ファイルは実機での複合判定 PASS を固定する）。
 //!
-//! PoC-v2-5 では (a) 未適用条件で K=4096 ストレスケース
-//! （512×512×4096）の CPU-Metal ペアが fail_cells=7/262144 で未達となり、
-//! `mul_add` 差し替えで fail_cells=0 に解消することを確認実験で実測済み
-//! （`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/`）。(a) 適用後の
-//! 再測定は「TASK-2.2 で確認すること」と spec に明記されており
-//! （`docs/spec/04-requirements.md` REQ-2 受け入れ基準）、本ファイルの
-//! `k4096_stress_poc_v2_5` ケースがその再測定に対応する。
+//! `k4096_stress_poc_v2_5` は K=4096 ストレスケース（512×512×4096）で、PoC-v2-5
+//! （`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/`。(a) 未適用で fail_cells=7/262144、`mul_add` 差し替えで
+//! fail_cells=0）の適用後再測定に対応する（`docs/spec/04-requirements.md` REQ-2 受け入れ基準が TASK-2.2 での確認を要求）。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（self-hosted・
-//! Linux）では `#![cfg(target_os = "macos")]` によりコンパイル対象外に
-//! なり、`#[ignore]` により通常の `cargo test` からも除外される
-//! （実機依存テストの分離。`.claude/rules/coding-rust.md`。
-//! `tests/gemm_naive_parity.rs`〈#39〉と同じ方針）。実行するには macOS
-//! 実機で以下を叩く（K=4096 ストレスケースは debug では遅いため release
-//! を推奨）:
+//! - 実行: macOS 実機（Apple Silicon）でのみコンパイル・実行する（`#![cfg(target_os = "macos")]`・`#[ignore]`。
+//!   `.claude/rules/coding-rust.md`）。K=4096 は release 推奨。手順・テスト一覧の正本は
+//!   `docs/backend-metal-real-device-testing.md`。
+//! - 判定: `fandhe_ai_backend_cpu::parity::{compare, assert_parity}`（閾値の独自定義・緩和は禁止。
+//!   `.claude/rules/security.md`）。入力生成は `bench_harness::rng::Xorshift64Star`（決定的シード）。
+//! - `tests/gemm_naive_parity.rs`（naive GEMM の受け入れ条件検証）とは別目的で、境界形状ケースは異なる形状を選ぶ。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release -- --ignored --nocapture
 //! ```
-//!
-//! CPU 参照は `fandhe_ai_backend_cpu::parity::matmul_reference_fma`（FMA 契約の
-//! 唯一の参照点）、判定は `fandhe_ai_backend_cpu::parity::{compare, assert_parity}`
-//! （REQ-2 統一複合判定の唯一の実体。閾値の独自定義・緩和は禁止。
-//! `.claude/rules/security.md`）を使う。入力生成は
-//! `bench_harness::rng::Xorshift64Star`（決定的シード）。
-//!
-//! 実行手順・テスト一覧の正本は `docs/backend-metal-real-device-testing.md`
-//! （TASK-1.8e・#42）を参照する。
-//!
-//! **`tests/gemm_naive_parity.rs`（#39）との関係**: #54（CPU-CUDA ペア・
-//! PR #243）は `backend-cuda` 側の重複判定式を含む旧テストを削除し
-//! `cpu_cuda_parity.rs` へ移管したが、本ファイルは `gemm_naive_parity.rs`
-//! を削除・移管しない。同ファイルは既に唯一の判定ユーティリティ
-//! （`fandhe_ai_backend_cpu::parity`）へ一本化済みで重複判定式を含まず、かつ
-//! 「naive GEMM（#39）の受け入れ条件検証」という別目的を持つため
-//! （本ファイルは TASK-2.2c の数値一致回帰テストという別目的）、削除する
-//! 理由がない。境界形状ケースは意図的に `gemm_naive_parity.rs` とは
-//! 異なる形状を選び、直接の重複を避けている。
 
 #![cfg(target_os = "macos")]
 

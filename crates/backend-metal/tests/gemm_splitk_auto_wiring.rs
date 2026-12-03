@@ -1,38 +1,19 @@
-//! `MetalGemm::dispatch_auto`（本番 NN 経路の自動入口）への split-K
-//! 本番結線（イシュー #1516）の実機受け入れテスト。
+//! `MetalGemm::dispatch_auto`（本番 NN 経路の自動入口）への split-K 本番結線の実機受け入れテスト。
 //!
-//! # 位置づけ（`gemm_splitk_auto_entry_parity.rs` との違い）
+//! - 位置づけ: `gemm_splitk_auto_entry_parity.rs` は split-K 専用のゲート付き明示入口
+//!   `MetalGemm::dispatch_split_k_strided_prepared` の正しさを検証する。本ファイルはその 1 段上、
+//!   `MetalBackendOps::gemm` が呼ぶ本番入口 `MetalGemm::dispatch_auto` が `tile::should_split_k`／
+//!   `tile::select_route_for_device` の判定に基づき正しく分岐するか（`MetalGemm::split_k_auto_enabled` と
+//!   実行時トグル `crate::split_k_runtime::split_k_enabled()`）を検証する。
+//! - 本番既定は `true`（`docs/backend-metal-splitk-decision.md` §5。性能面の ADOPT 判定が M4 Max 実機 5 run で
+//!   確定）。`MetalGemm::new()` 自体が split-K 分岐を有効化した状態で構築されるため、
+//!   `MetalGemm::new_with_split_k_auto` で `true`／`false` を明示したインスタンスとの bit 一致・経路選択を
+//!   検証する（`gemm_fine_barrier_bit_match.rs` 等の A/B 自己検証と同型）。
+//! - macOS 実機（Apple Silicon）でのみコンパイル・実行する（`#![cfg(target_os = "macos")]`・`#[ignore]`）。
+//!   実際に split-K 経路へ到達したかをフォールバックによる自明合格なしに検証する診断入口
+//!   `MetalGemm::dispatch_auto_with_route`（`internal-diagnostics` feature 限定）を呼ぶため
+//!   `required-features` を要求する（`Cargo.toml`）。
 //!
-//! `gemm_splitk_auto_entry_parity.rs`（イシュー #1513）は
-//! `MetalGemm::dispatch_split_k_strided_prepared`（split-K 専用の
-//! ゲート付き明示入口）自体の正しさを検証する。本ファイルは、その 1 段
-//! 上——`MetalBackendOps::gemm` が実際に呼ぶ本番 NN 入口
-//! `MetalGemm::dispatch_auto` が `tile::should_split_k`／
-//! `tile::select_route_for_device` の判定結果に基づき正しく分岐するか
-//! （`MetalGemm::split_k_auto_enabled` インスタンスフィールド・実行時
-//! トグル `crate::split_k_runtime::split_k_enabled()`）を検証する。
-//!
-//! **2026-09-11・イシュー #1516 で本番既定は `true`**（`docs/backend-
-//! metal-splitk-decision.md` §5「本番結線（#1516）」参照: 性能面の正式
-//! ADOPT 判定〈イシュー #1515 §10.4〉が M4 Max 実機 5 run で確定した
-//! ことを受けた切替。#1547 でコンパイル時定数ゲートを撤去し
-//! per-instance フィールドの固定値＋実行時トグルへ一本化した）。
-//! よって `MetalGemm::new()`（本番既定コンストラクタ）
-//! 自体が split-K 分岐を有効化した状態で構築される。本テストは
-//! `MetalGemm::new_with_split_k_auto` で明示的に `true`／`false` を
-//! 指定したインスタンスとの bit 一致・経路選択を検証する
-//! （`gemm_fine_barrier_bit_match.rs` 等の A/B 自己検証テストと同型の
-//! 設計）。
-//!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。CI（GitHub
-//! ホステッド・ubuntu-latest）では `#![cfg(target_os = "macos")]` により
-//! コンパイル対象外になり、`#[ignore]` により通常の `cargo test` からも
-//! 除外される。`internal-diagnostics` feature 限定の `MetalGemm::
-//! dispatch_auto_with_route`（実際に split-K 経路まで到達したかを
-//! フォールバックによる自明合格なしに検証するための診断入口）を直接
-//! 呼ぶため `required-features` を要求する（`Cargo.toml` 参照）。
-//!
-//! 実機実行（Apple Silicon 必須）:
 //! ```sh
 //! cargo test -p fandhe-ai-backend-metal --release --features internal-diagnostics --test gemm_splitk_auto_wiring -- --ignored --nocapture
 //! ```
@@ -122,8 +103,7 @@ const TARGET_SHAPES: &[(usize, usize, usize)] = &[
     (128, 128, 2064),
 ];
 
-/// AC-1: split-K 結線ゲートが既定 `true`（イシュー #1516・2026-09-11
-/// 切替）であることを、`MetalGemm::new()`（本番コンストラクタ）と
+/// AC-1: split-K 結線ゲートが既定 `true` であることを、`MetalGemm::new()`（本番コンストラクタ）と
 /// `MetalGemm::new_with_split_k_auto(&ctx, true)`（明示 opt-in）が、
 /// 対象形状・非対象形状の区別なく常に bit 同一の出力を返すことで
 /// 直接検証する。ゲートの「既定値」が実際に `true` であることの機構的な

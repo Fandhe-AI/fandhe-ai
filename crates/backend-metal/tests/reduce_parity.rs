@@ -1,23 +1,15 @@
-//! イシュー #1895: `crate::reduce::MetalReduce`（f32 `sum` reduction。
-//! 全要素・単一軸）の CPU-Metal 数値一致検証。
+//! `crate::reduce::MetalReduce`（f32 `sum` reduction。全要素・単一軸）の CPU-Metal 数値一致検証。
 //!
-//! `MetalBackendOps::sum` への結線はイシュー #1896 で完了済み。本
-//! ファイルは結線後も起動 API 直叩き（`MetalReduce::run_sum_all_f32`／
-//! `run_sum_axis_f32`）の検証として維持する（`dispatch_boundary.rs` と
-//! 同じ「起動 API 直接構築」方針）。`BackendOps` 経由（0 サイズ契約・
-//! 検査順序込み）の検証は `tests/backend_ops_real_device.rs::
-//! backend_ops_sum_matches_cpu_bit_exact` が担う。
+//! `MetalBackendOps::sum` への結線後も、起動 API 直叩き（`MetalReduce::run_sum_all_f32`／`run_sum_axis_f32`）の
+//! 検証として維持する（`dispatch_boundary.rs` と同じ「起動 API 直接構築」方針）。`BackendOps` 経由
+//! （0 サイズ契約・検査順序込み）は `tests/backend_ops_real_device.rs::backend_ops_sum_matches_cpu_bit_exact` が担う。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する
-//! （`scan_parity.rs` と同方針。`#![cfg(target_os = "macos")]` により
-//! Linux CI ではコンパイル対象外・`#[ignore]` により通常の `cargo test`
-//! からも除外される）。
+//! - 契約は bit 完全一致: `fandhe_ai_backend_cpu::reduction::sum` と同一の演算順序を binary64
+//!   ソフトウェアエミュレーションで逐語再現する（`shaders/reduce.metal`／`crate::reduce_model` doc 参照）。
+//! - macOS 実機（Apple Silicon）でのみコンパイル・実行する（`scan_parity.rs` と同方針。
+//!   `#![cfg(target_os = "macos")]`・`#[ignore]`）。
 //!
-//! **契約は bit 完全一致**（`fandhe_ai_backend_cpu::reduction::sum` と
-//! 同一の演算順序を binary64 ソフトウェアエミュレーションで逐語再現。
-//! `shaders/reduce.metal`／`crate::reduce_model` doc 参照）。
-//!
-//! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
+//! Linux CI での型検査:
 //!
 //! ```sh
 //! cargo check -p fandhe-ai-backend-metal --tests --target aarch64-apple-darwin

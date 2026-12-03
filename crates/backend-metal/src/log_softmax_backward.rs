@@ -1,25 +1,15 @@
-//! `log_softmax` backward（`dx = g − exp(y)·Σ_dim(g)`。イシュー
-//! #1952・親 #1947）の起動 API（実行時コンパイル・パイプライン保持・
-//! 実行）。
+//! `log_softmax` backward（`dx = g − exp(y)·Σ_dim(g)`）の起動 API（実行時コンパイル・パイプライン保持・実行）。
 //!
-//! `crate::reduce::MetalReduce` と同じ構成方針を踏襲する:
-//! [`MetalLogSoftmaxBackward::new`] が `shaders/log_softmax_backward.
-//! metal`（`log_softmax_bwd_lane_sum`／`log_softmax_bwd_apply_f32`）を
-//! 実行時コンパイルしてパイプラインを保持し、
-//! [`MetalLogSoftmaxBackward::run_f32`] へホスト側スライスを渡すだけで
+//! `crate::reduce::MetalReduce` と同じ構成方針: [`MetalLogSoftmaxBackward::new`] が
+//! `shaders/log_softmax_backward.metal`（`log_softmax_bwd_lane_sum`／`log_softmax_bwd_apply_f32`）を実行時
+//! コンパイルしてパイプラインを保持し、[`MetalLogSoftmaxBackward::run_f32`] へホスト側スライスを渡すだけで
 //! バッファ確保・ディスパッチ・readback を内部で完結できる。
 //!
-//! **数値契約**（`Σ_dim(g)` の縮約・`exp(y)` との乗算・`g` からの
-//! 減算を binary64 ソフトウェアエミュレーションで計算し、`exp` の丸め
-//! 差を除いてホスト参照実装 `fandhe_ai_autodiff::grad::
-//! log_softmax_vjp_along` と bit 完全一致する契約）は `shaders/
-//! log_softmax_backward.metal` 冒頭コメントおよび `crate::
-//! log_softmax_backward_model` doc が正。
-//!
-//! **結線について**: 本モジュールは `MetalBackendOps::
-//! log_softmax_backward`（`ops.rs`）から `context_cache::
-//! cached_log_softmax_backward` 経由で呼ばれる（`Op::LogSoftmax` の
-//! VJP が到達する）。
+//! - 数値契約: `Σ_dim(g)` の縮約・`exp(y)` との乗算・`g` からの減算を binary64 ソフトウェアエミュレーションで
+//!   計算し、`exp` の丸め差を除いてホスト参照実装 `fandhe_ai_autodiff::grad::log_softmax_vjp_along` と bit 完全一致する。
+//!   正は `shaders/log_softmax_backward.metal` 冒頭コメントと `crate::log_softmax_backward_model` doc。
+//! - 結線: `MetalBackendOps::log_softmax_backward`（`ops.rs`）から `context_cache::cached_log_softmax_backward`
+//!   経由で呼ばれる（`Op::LogSoftmax` の VJP が到達する）。
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};

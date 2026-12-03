@@ -1,27 +1,16 @@
-//! イシュー #1596: LayerNorm 順伝播カーネル（MSL）の文字列証跡テスト。
-//! `tests/rmsnorm_softmax_source_evidence.rs` と同方針: `include_str!`
-//! によるビルド時文字列埋め込みへの contains 検査のみで完結するため、
-//! Metal 実機・`cfg(target_os = "macos")` を必要とせず Linux CI
-//! （GitHub ホステッド）上でも green になる。
+//! LayerNorm 順伝播カーネル（MSL）の文字列証跡テスト。`tests/rmsnorm_softmax_source_evidence.rs` と同方針で、
+//! `include_str!` による contains 検査だけで完結するため Metal 実機・`cfg(target_os = "macos")` を必要とせず
+//! Linux CI でも green になる。
 //!
-//! `.claude/rules/coding-rust.md`「REQ-8: 性能下限・最適化の達成を理由に
-//! 手動境界チェックを省略しない」の機械検証と、
-//! `crates/backend-metal/src/shaders/layer_norm.metal` 冒頭コメントが
-//! 明記するアルゴリズム契約（1 threadgroup = 1 simdgroup 固定・
-//! `simd_shuffle_xor` 5 段 butterfly・`threadgroup_barrier` 非使用・
+//! `.claude/rules/coding-rust.md`「REQ-8: 性能下限・最適化の達成を理由に手動境界チェックを省略しない」の
+//! 機械検証と、`crates/backend-metal/src/shaders/layer_norm.metal` 冒頭が明記するアルゴリズム契約
+//! （1 threadgroup = 1 simdgroup 固定・`simd_shuffle_xor` 5 段 butterfly・`threadgroup_barrier` 非使用・
 //! `ulong row_base` によるオーバーフロー安全な添字）のロックを兼ねる。
 //!
-//! **PR #1671 codex-review 指摘（P1 2 件）を受けた全面書き換え**:
-//! 当初実装（行の 2 の冪スケール `row_scale` によるリスケール総和 +
-//! Neumaier 補償和 + scale/ssq 分散）は「行スケール除算での微小値消失」
-//! 「正規化係数の丸め誤差が affine の相殺で増幅される」という 2 系統の
-//! 反例で数値契約を満たせないことが判明し、IEEE 754 binary64 の
-//! ソフトウェアエミュレーション（`ln_f64_*` 系関数。`crates/backend-metal/
-//! src/soft_f64.rs` がホスト側逐語モデル）経由の設計へ全面的に置き換えた
-//! （`layer_norm.metal` 冒頭コメント「数値方式」参照）。旧設計固有の
-//! 文字列（`row_scale`・`ln_kahan_add`・`ln_ssq_add`・
-//! `LN_EPS_ELEM_SAFE_SHIFT`・`LN_FLT_MIN_NORMAL` 等）を検査していた
-//! テストは新設計の実際の構造に合わせて全面的に書き換えた。
+//! 数値方式は IEEE 754 binary64 のソフトウェアエミュレーション（`ln_f64_*` 系関数。ホスト側逐語モデルは
+//! `crates/backend-metal/src/soft_f64.rs`。`layer_norm.metal` 冒頭「数値方式」参照）で、検査はその構造に
+//! 合わせている。行の 2 の冪スケールによるリスケール総和・Neumaier 補償和は、行スケール除算での微小値消失と
+//! 正規化係数の丸め誤差の増幅で数値契約を満たせない。
 
 /// `crates/backend-metal/src/shaders/layer_norm.metal` のソース全文。
 const LAYER_NORM_METAL_SOURCE: &str = include_str!("../src/shaders/layer_norm.metal");
@@ -80,12 +69,9 @@ fn mean_and_variance_reductions_shuffle_both_halves_of_soft_f64_accumulator() {
     }
 }
 
-/// 平均・分散パスがそれぞれ `ln_f64_widen`（`f32→f64`）で行要素を
-/// 昇格したうえで `ln_f64_add`（soft-f64 加算）で蓄積し、`hidden` の
-/// soft-f64 逆数（`ln_f64_recip_newton`）を乗じて確定することをロック
-/// する（codex-review 指摘の回帰防止: `row_scale` によるリスケール総和
-/// への逆戻りを検出する。`layer_norm.metal` 冒頭コメント「数値方式」
-/// 参照）。
+/// 平均・分散パスがそれぞれ `ln_f64_widen`（`f32→f64`）で行要素を昇格したうえで `ln_f64_add`（soft-f64 加算）で
+/// 蓄積し、`hidden` の soft-f64 逆数（`ln_f64_recip_newton`）を乗じて確定することをロックする
+/// （`row_scale` によるリスケール総和への逆戻りを検出する。`layer_norm.metal` 冒頭「数値方式」参照）。
 #[test]
 fn mean_and_variance_passes_use_soft_f64_widen_add_and_div() {
     assert!(
@@ -102,11 +88,9 @@ fn mean_and_variance_passes_use_soft_f64_widen_add_and_div() {
             .contains("ulong hidden_f64 = ln_f64_widen(as_type<uint>((float)hidden));"),
         "hidden の soft-f64 表現（ln_f64_widen）が見つかりません"
     );
-    // PR #1671 codex-review・Cursor Bugbot 指摘への是正（イシュー
-    // #1596）: `mean`／`var` は Newton 近似逆数との積
-    // （`ln_f64_mul(sum, ln_f64_recip_newton(hidden))`）ではなく、
-    // 正しく丸めた除算（`ln_f64_div`）で確定する。一様行等の割り切れる
-    // ケースで Newton 近似特有の 1 ULP 誤差が悪化するのを防ぐため。
+    // `mean`／`var` は Newton 近似逆数との積（`ln_f64_mul(sum, ln_f64_recip_newton(hidden))`）ではなく、
+    // 正しく丸めた除算（`ln_f64_div`）で確定する。一様行等の割り切れるケースで Newton 近似特有の
+    // 1 ULP 誤差が悪化するのを防ぐため。
     assert!(
         LAYER_NORM_METAL_SOURCE.contains("ulong mean = ln_f64_div(lane_sum, hidden_f64);"),
         "平均が soft-f64 正しく丸めた除算（ln_f64_div(lane_sum, hidden_f64)）で確定していません"
@@ -138,10 +122,8 @@ fn does_not_use_threadgroup_barrier() {
     );
 }
 
-/// soft-f64 の特殊値伝播（NaN・0*inf）が `ln_f64_add`／`ln_f64_mul` に
-/// 明示的に存在することをロックする（`rmsnorm.metal`／旧設計の
-/// `isnan`／`isinf` 契約と同じ意図を soft-f64 版で引き継ぐ。codex-review
-/// 指摘・PR #1120 の教訓の延長）。
+/// soft-f64 の特殊値伝播（NaN・0*inf）が `ln_f64_add`／`ln_f64_mul` に明示的に存在することをロックする
+/// （`rmsnorm.metal` の `isnan`／`isinf` 契約と同じ意図を soft-f64 版で引き継ぐ）。
 #[test]
 fn soft_f64_add_and_mul_explicitly_handle_nan_and_zero_times_inf() {
     assert!(
@@ -191,10 +173,8 @@ fn kernel_declares_four_buffer_arguments_in_expected_order() {
     );
 }
 
-/// `eps` が `row_scale` 由来の擬似要素トリック（旧設計）を経由せず、
-/// `ln_f64_widen` で直接 soft-f64 へ昇格されることをロックする
-/// （codex-review 指摘の回帰防止: `eps` 側スケールを `f32` の表現範囲に
-/// 押し込める旧トリックへの逆戻りを検出する）。
+/// `eps` が `row_scale` 由来の擬似要素トリックを経由せず、`ln_f64_widen` で直接 soft-f64 へ昇格されることを
+/// ロックする（`eps` 側スケールを `f32` の表現範囲に押し込めるトリックへの逆戻りを検出する）。
 #[test]
 fn eps_is_widened_directly_to_soft_f64() {
     assert!(
@@ -207,19 +187,13 @@ fn eps_is_widened_directly_to_soft_f64() {
     );
 }
 
-/// パス 3（書き出し）の affine（`x̂·w+b`）が、GPU の subnormal
-/// flush-to-zero 対策として `xhat`／`weight`／`bias` すべてを soft-f64 へ
-/// widen し直し、積は `ln_f64_mul`（厳密・丸め無し）・和は
-/// **round-to-odd 丸め加算 `ln_f64_add_ro`**（通常の最近接偶数丸め
-/// `ln_f64_add` ではない）で計算してから 1 回だけ `f32` へ narrow する
-/// ことをロックする。回帰防止対象は 2 系統: PR #1671 codex-review 反例
-/// その 1〈`xhat` 自体が `f32` subnormal になる行で平坦な `float` の
-/// `fma()` が GPU 実機の入力側 flush-to-zero に晒される〉、および反例
-/// その 2〈積と加数の指数が大きく乖離する行で通常の最近接偶数丸め
-/// `ln_f64_add` を使うと `f64`→`f32` の二重丸めがハードウェア FMA
-/// 〈`f32::mul_add`〉と食い違う〉。`layer_norm.metal` 冒頭コメント
-/// 「FMA 契約」・パス 3 コメント「affine を round-to-odd で計算する
-/// 理由」参照。
+/// パス 3（書き出し）の affine（`x̂·w+b`）が、GPU の subnormal flush-to-zero 対策として `xhat`／`weight`／`bias`
+/// すべてを soft-f64 へ widen し直し、積は `ln_f64_mul`（厳密・丸め無し）・和は round-to-odd 丸め加算
+/// `ln_f64_add_ro`（通常の最近接偶数丸め `ln_f64_add` ではない）で計算してから 1 回だけ `f32` へ narrow することを
+/// ロックする。防ぐ失敗は 2 系統: `xhat` 自体が `f32` subnormal になる行で平坦な `float` の `fma()` が実機の
+/// 入力側 flush-to-zero に晒される場合と、積と加数の指数が大きく乖離する行で `ln_f64_add` を使うと `f64`→`f32` の
+/// 二重丸めがハードウェア FMA（`f32::mul_add`）と食い違う場合。`layer_norm.metal` 冒頭「FMA 契約」・
+/// パス 3 コメント「affine を round-to-odd で計算する理由」参照。
 #[test]
 fn pass3_computes_affine_via_round_to_odd_soft_f64_fma() {
     assert!(

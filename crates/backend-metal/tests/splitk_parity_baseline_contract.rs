@@ -1,30 +1,17 @@
-//! Metal f32 split-K 経路の parity 非後退契約（`common::splitk_parity_
-//! baseline`。イシュー #1512）の Linux 実行可能な型検査・falsification
-//! テスト。
+//! Metal f32 split-K 経路の parity 非後退契約（`common::splitk_parity_baseline`）の、Linux 実行可能な型検査・
+//! falsification テスト。
 //!
-//! `tests/gemm_splitk_parity.rs`（判定の実利用側）は `#![cfg(target_os =
-//! "macos")]` かつ `required-features = ["internal-diagnostics"]` のため
-//! Linux CI（GitHub ホステッド・ubuntu-latest）ではコンパイルすら
-//! されず、`common::splitk_parity_baseline` モジュール自体の型検査
-//! カバレッジがゼロだった（イシュー #1512 の実装計画で確認した事実）。
-//! 本ファイルは macOS cfg・`required-features` のいずれも持たず、通常の
-//! `cargo test -p fandhe-ai-backend-metal` で実行されることで、
-//! - (a) `BASELINES` が承認済み 11 形状ちょうどであり、各行の実測値
-//!   （`docs/backend-metal-splitk-parity-judgment-decision.md` §7 の表・
-//!   2026-09-10 ユーザー承認）から機械的に転記した ceiling と一致する
-//!   こと（黙った改竄・緩和の検出。`crates/backend-cuda/tests/
-//!   parity_nonregression.rs::baseline_fixture_is_self_consistent` と
-//!   同方針）
-//! - (b) `find_baseline` が承認済み 11 形状すべてで `Some` を返し、
-//!   未登録形状では `None` を返すこと
-//! - (c) `assert_no_split_k_parity_regression` が `CUDA` 側
-//!   `parity_nonregression.rs` と同型の 5 種 falsification
-//!   （total 不一致・fail_count／mean_abs_diff／max_abs_diff／
-//!   max_rel_err の後退）でそれぞれ確実に panic すること（「常に pass
-//!   する」壊れ方の防止）
-//! - (d) ceiling ちょうど以下の合成 report は pass すること（正例。
-//!   境界値そのものを後退と誤検出しないことの確認）
-//!   を検証する。`BASELINES` の数値自体は一切変更しない。
+//! 判定の実利用側 `tests/gemm_splitk_parity.rs` は `#![cfg(target_os = "macos")]` かつ
+//! `required-features = ["internal-diagnostics"]` で Linux CI ではコンパイルされず、`common` モジュールの
+//! 型検査カバレッジがゼロになる。本ファイルはどちらも持たず通常の `cargo test -p fandhe-ai-backend-metal`
+//! で次を検証する（`BASELINES` の数値自体は変更しない）。
+//! - (a) `BASELINES` が承認済み 11 形状ちょうどで、各行が `docs/backend-metal-splitk-parity-judgment-decision.md`
+//!   §7 の表の実測値から機械的に転記した ceiling と一致すること（黙った改竄・緩和の検出。
+//!   `crates/backend-cuda/tests/parity_nonregression.rs::baseline_fixture_is_self_consistent` と同方針）。
+//! - (b) `find_baseline` が承認済み 11 形状すべてで `Some`、未登録形状で `None` を返すこと。
+//! - (c) `assert_no_split_k_parity_regression` が CUDA 側と同型の 5 種 falsification（total 不一致・
+//!   fail_count／mean_abs_diff／max_abs_diff／max_rel_err の後退）でそれぞれ panic すること（「常に pass する」壊れ方の防止）。
+//! - (d) ceiling ちょうど以下の合成 report は pass すること（境界値を後退と誤検出しない）。
 
 mod common;
 
@@ -34,7 +21,7 @@ use common::splitk_parity_baseline::{
 use fandhe_ai_backend_cpu::parity::{CompareReport, compare};
 
 /// 承認記録（`docs/backend-metal-splitk-parity-judgment-decision.md` §7
-/// の表・2026-09-10 ユーザー承認）からの転記。`(m, n, k, total,
+/// の表・ユーザー承認済み）からの転記。`(m, n, k, total,
 /// fail_count, mean_abs_diff_ceiling, max_abs_diff_ceiling,
 /// max_rel_err_ceiling)`。`BASELINES` と全一致することを (a) で検査する
 /// （`BASELINES` 側の改竄・緩和を fail-closed に検出する独立の転記元）。
