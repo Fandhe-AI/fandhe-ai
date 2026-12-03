@@ -1,29 +1,24 @@
 //! INT8 `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` の GB10 実機プローブ
-//! （イシュー #2608。格上げ条件 (b) の INT8 側。`docs/int8-quant-grade-up-verification-plan.md` §3・§5）。
+//! （格上げ条件 (b) の INT8 側。`docs/int8-quant-grade-up-verification-plan.md` §3・§5）。
 //!
-//! # 役割と責務境界
-//!
-//! #2122 の sm_121 ISA プローブは INT8 MMA を `policy=accept_only`（受理段 S1〜S3 のみ）で
-//! 記録済みである。本ファイルは欠けている実行段（S4 起動・S5 同期・S6 bit 一致）と
-//! 単一命令ループの TOPS を、`ProbeSpec` を新規に組み立てて #2122 の共有ハーネス
-//! （`sm121_isa_probe_common`）へ渡すことで記録する。#2122 の登録済み成果物
-//! （`registry.rs`・`RULE.txt`・`aggregate.py`）は凍結のまま触らない。
-//!
-//! 判定規則・パラメータの正は `docs/perf/logs/int8-mma-probe-2608/RULE.txt`（実測前に固定）。
-//! 本ファイルは量子化カーネルではなくテスト専用のプローブであり、本番経路
-//! （`crates/*/src`）へは何も入れない。正本 spec の除外事項ゲートを迂回しない。
+//! sm_121 ISA プローブ（#2122）は INT8 MMA を `policy=accept_only`（受理段 S1〜S3 のみ）で
+//! 記録している。本ファイルは欠けている実行段（S4 起動・S5 同期・S6 bit 一致）と単一命令
+//! ループの TOPS を、`ProbeSpec` を新規に組み立てて共有ハーネス（`sm121_isa_probe_common`）へ
+//! 渡して記録する。#2122 の登録済み成果物（`registry.rs`・`RULE.txt`・`aggregate.py`）は
+//! 凍結のまま触らない。判定規則・パラメータの正は `docs/perf/logs/int8-mma-probe-2608/RULE.txt`。
+//! テスト専用のプローブで、本番経路（`crates/*/src`）へは何も入れない。
 //!
 //! # 新規 `unsafe` を持たない理由
 //!
-//! 起動の `unsafe`（SAFETY コメント付き）は共有ハーネス `runner.rs` に 1 箇所だけあり、
-//! 本ファイルは `common::runner::run_pipeline`（`Launch::Plain`）を呼ぶだけである。
-//! カーネルは全ロード・ストアを `LD`／`ST` マクロで境界チェックする（REQ-8）。
+//! 起動の `unsafe`（SAFETY コメント付き）は共有ハーネス `runner.rs` の 1 箇所だけで、本ファイルは
+//! `common::runner::run_pipeline`（`Launch::Plain`）を呼ぶだけ。カーネルは全ロード・ストアを
+//! `LD`／`ST` マクロで境界チェックする（REQ-8）。
 //!
 //! # A03
 //!
-//! カーネルソースは `&'static str` の定数のみ。環境変数 `INT8_PROBE_ID`／
-//! `INT8_PROBE_TARGET` は固定表・`TARGETS` ホワイトリストと照合するだけで、ソースや
-//! NVRTC オプションへ連結しない（未知の値は panic）。
+//! カーネルソースは `&'static str` の定数のみ。環境変数 `INT8_PROBE_ID`／`INT8_PROBE_TARGET` は
+//! 固定表・`TARGETS` ホワイトリストと照合するだけで、ソースや NVRTC オプションへ連結しない
+//! （未知の値は panic）。
 //!
 //! 実行例: `INT8_PROBE_ID=int8.t1.ones INT8_PROBE_TARGET=compute_121 timeout 120
 //! cargo test -p fandhe-ai-backend-cuda --all-features --release --test
@@ -443,7 +438,7 @@ fn int8_mma_probe_exec_selected() {
     let (virt, real) = stage_archs(&probe, target);
     let mut cells = 1u64;
     let mut mismatches = 0u64;
-    // 終了判定は fail-closed（codex P2）: ctl と全段が Ok で、かつ S6 が実施されたときだけ成立。
+    // 終了判定は fail-closed: ctl と全段が Ok で、かつ S6 が実施されたときだけ成立。
     let mut failures = u64::from(!ctl.is_ok());
     let mut s6_ok = false;
     run_pipeline(device.as_ref(), &probe, target, &mut |cell: Cell| {

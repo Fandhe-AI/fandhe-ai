@@ -1,25 +1,19 @@
-//! イシュー #1949: `log_softmax` backward カーネル（1 warp = 1 行・
-//! `Σ_dim(g)` は lane 0 のみが添字昇順で逐次和する方式〈`double`
-//! アキュムレータ〉で縮約し、ホスト参照実装と完全同順にする。PR #1994
-//! codex-review 指摘を受けた是正で、当初採用していた `__shfl_xor_sync`
-//! butterfly reduction は撤回済み）の CPU-CUDA 数値一致検証。
+//! `log_softmax` backward カーネル（1 warp = 1 行。`Σ_dim(g)` は lane 0 のみが添字昇順で
+//! `double` アキュムレータへ逐次和し、ホスト参照実装と完全同順にする）の CPU-CUDA 数値
+//! 一致検証。
 //!
-//! `softmax_parity.rs`（#594・#1594）と同じ構成方針を踏襲する:
-//! 環境適応スモーク（属性なし。通常 CI で実行し、CUDA 非搭載環境では
-//! `CudaError::DriverUnavailable`／`NvrtcUnavailable`
-//! （`BackendOps` 経由は `BackendError::CudaUnavailable`）を確認して
-//! panic しないことのみ検証）と、実機必須の形状網羅（`#[ignore]`。
-//! DGX Spark GB10 等）を分離する。判定式・許容誤差は再定義せず
+//! `softmax_parity.rs` と同じ構成方針: 環境適応スモーク（属性なし。通常 CI で実行し、CUDA
+//! 非搭載環境では `CudaError::DriverUnavailable`／`NvrtcUnavailable`〈`BackendOps` 経由は
+//! `BackendError::CudaUnavailable`〉を確認して panic しないことのみ検証）と、実機必須の
+//! 形状網羅（`#[ignore]`。DGX Spark GB10 等）を分離する。判定式・許容誤差は再定義せず
 //! `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 統一複合判定。
-//! `crates/tensor-core/src/backend_ops.rs::BackendOps::
-//! log_softmax_backward` doc の「bit 完全一致は要求しない」契約どおり）
-//! を唯一の参照とする（`.claude/rules/coding-rust.md`）。
+//! `BackendOps::log_softmax_backward` doc の「bit 完全一致は要求しない」契約。
+//! `.claude/rules/coding-rust.md`）を唯一の参照とする。
 //!
-//! CPU 参照実装は本ファイル内のテスト専用関数（`dx = g − exp(y)·Σ_dim(g)`。
-//! `Σ_dim` は `dim` 添字昇順の `f64` 逐次和。`grad::log_softmax_vjp_along`
-//! と同じ式・同じ結合順序）である。
+//! CPU 参照実装は本ファイル内のテスト専用関数（`dx = g − exp(y)·Σ_dim(g)`。`Σ_dim` は
+//! `dim` 添字昇順の `f64` 逐次和。`grad::log_softmax_vjp_along` と同じ式・同じ結合順序）。
 //!
-//! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
+//! 実行コマンド（CUDA 実機。`#[ignore]` テストのみ）:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --test log_softmax_backward_parity -- --ignored --nocapture
@@ -127,14 +121,11 @@ fn log_softmax_backward_matches_cpu_across_shapes() {
     }
 }
 
-/// PR #1994 codex-review 指摘の具体的反例（`logits=[0,0,0,0]`・
-/// `g=[1e20,-1e20,1,0]`）に対する実機回帰テスト。是正前の
-/// `__shfl_xor_sync` butterfly reduction では大きさの近い符号違いの値
-/// （`1e20` と `-1e20`）が相殺した後の `+1` を桁落ちで失い
-/// `Σ_dim(g)=0`（正しくは `1`）となって `dx[2]` が `1.0`（正しくは
-/// `0.75`）になっていた。是正後の lane 0 逐次和（`kernels_log_softmax_
-/// backward.rs`）はホストと完全同順のため `cpu_log_softmax_backward_
-/// reference`（本ファイル内。`grad::log_softmax_vjp_along` と同じ式・
+/// 大きさの近い符号違いの上流勾配（`logits=[0,0,0,0]`・`g=[1e20,-1e20,1,0]`）が相殺した後の
+/// `+1` を桁落ちで失わないことの実機回帰テスト（`Σ_dim(g)` は `1`、`dx[2]` は `0.75`）。
+/// lane 0 の逐次和（`kernels_log_softmax_backward.rs`）はホストと完全同順のため
+/// `cpu_log_softmax_backward_reference`（本ファイル内。`grad::log_softmax_vjp_along` と
+/// 同じ式・同じ結合順序）と一致する。
 /// 同じ結合順序）と一致する。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
@@ -155,7 +146,7 @@ fn log_softmax_backward_cancelling_upstream_grad_matches_cpu() {
         .expect("CudaLogSoftmaxBackward::run_log_softmax_backward_f32 must succeed on CUDA-equipped test runner");
     let cpu_out = cpu_log_softmax_backward_reference(&y_data, &g_data, 1, 4);
 
-    // dx[2] は 0.75 に一致すべき（是正前は 1.0 になっていた反例）。
+    // dx[2] は 0.75 に一致すべき（相殺で `+1` を失うと 1.0 になる）。
     assert!(
         (gpu_out[2] - 0.75).abs() < 1e-3,
         "dx[2] は 0.75 に一致すべき（butterfly reduction 是正前は 1.0 \

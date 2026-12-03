@@ -50,7 +50,7 @@ fn contiguous_slice(t: &Tensor<f32>) -> Vec<f32> {
     t.contiguous().as_slice().unwrap().to_vec()
 }
 
-/// byte 単位の完全一致判定用（PR #1841 codex-review 指摘対応）。
+/// byte 単位の完全一致判定用。
 /// `assert_eq!(Vec<f32>, ...)` は `f32` の `PartialEq` を経由するため
 /// `+0.0` と `-0.0` を同一視してしまい、文書で謳う bit 完全一致
 /// （`docs/perf/logs/cuda-gemm-batched-1716/README.md`「数値契約」）を
@@ -66,9 +66,8 @@ fn bits_vec(v: &[f32]) -> Vec<u32> {
 /// 中間軸）・rank 4・退化形状〈k==0／m==0〉）を、bit 同一テスト
 /// （`gemm_batched_fp32_strict_matches_default_per_batch_composition_bit_exact_on_real_device`）
 /// と CPU 参照実装 parity テスト（`gemm_batched_matches_cpu_reference_on_real_device`）
-/// の両方から共有する（PR #1841 codex-review 指摘: 両テストの形状
-/// セットが乖離していると N=K=1024 のような別カーネル選択経路に
-/// 到達する形状で CPU 参照実装との数値誤差を検出できない）。
+/// の両方から共有する（形状セットが乖離すると、N=K=1024 のような別カーネル
+/// 選択経路に到達する形状で CPU 参照実装との数値誤差を検出できない）。
 ///
 /// `seed_offset` はテストごとに異なる乱数系列を使うための基準値
 /// （各ケースは `seed_offset + 2*index`／`seed_offset + 2*index + 1`
@@ -201,9 +200,7 @@ fn gemm_batched_fp32_strict_matches_default_per_batch_composition_bit_exact_on_r
 /// 上記と同じ形状セット（`nine_shape_cases`。事前登録した全 9 形状。
 /// N=K=1024 の別カーネル選択経路〈128×64 スロット到達条件〉を含む）
 /// で CPU 参照実装との REQ-2 統一複合判定（tolerance 不変。CPU BLIS の
-/// 累積順序は CUDA と異なりうるため bit 同一は約束しない）を確認する
-/// （PR #1841 codex-review 指摘対応: 従来は 4 形状のみで N=K=1024 が
-/// 未網羅だった）。
+/// 累積順序は CUDA と異なりうるため bit 同一は約束しない）を確認する。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn gemm_batched_matches_cpu_reference_on_real_device() {

@@ -1,19 +1,13 @@
-//! デバイス上パラメータ更新（SGD in-place）の起動 API（NVRTC コンパイル・
-//! 保持・実行。イシュー #935・`docs/device-resident-update-design.md`
-//! §3.2）。
+//! デバイス上パラメータ更新（SGD in-place）の起動 API（NVRTC コンパイル・保持・実行。
+//! `docs/device-resident-update-design.md` §3.2）。
 //!
-//! `elementwise.rs::CudaElementwise` と同じ構成方針を踏襲する:
-//! `CudaSgd::new` が `CudaDevice` から 1 カーネルを NVRTC コンパイルして
-//! 保持し、以降は [`CudaSgd::run`] へ配置非依存の
-//! `crate::memory::CudaArgMut`／`CudaArg`（イシュー #1352。既定は
-//! device-only 配置の `CudaSlice<f32>`、opt-in 時は managed 配置の
-//! `UnifiedSlice<f32>`）を渡すだけで GPU 実行できる。`elementwise.rs` と
-//! 異なり、本モジュールはホスト常駐 `&[f32]` を受け取らず**デバイス上に
-//! 既に存在するバッファを直接読み書きする**（H2D／D2H を挟まない。
-//! 本イシューの主目的である「param のホスト往復排除」の実体）。
+//! `CudaSgd::new` が `CudaDevice` から 1 カーネルを NVRTC コンパイルして保持し、
+//! [`CudaSgd::run`] へ配置非依存の `crate::memory::CudaArgMut`／`CudaArg`（既定は
+//! device-only の `CudaSlice<f32>`、opt-in 時は managed の `UnifiedSlice<f32>`）を渡して
+//! GPU 実行する。`elementwise.rs::CudaElementwise` と違い、ホスト常駐 `&[f32]` ではなく
+//! デバイス上のバッファを直接読み書きする（param のホスト往復を排除する）。
 //!
-//! `ops.rs::CudaBackendOps::sgd_step_device` から
-//! `BackendOps::sgd_step_device` の実装として呼ばれる。
+//! `ops.rs::CudaBackendOps::sgd_step_device` が `BackendOps::sgd_step_device` の実装として呼ぶ。
 
 use std::sync::Arc;
 
@@ -87,33 +81,17 @@ impl CudaSgd {
 
     /// SGD 1 ステップを in-place で実行する（H2D／D2H なし）。
     ///
-    /// 非同期投入契約（イシュー #1013）: 本関数はカーネルをストリームへ
-    /// 投入するのみで完了を待たない（`synchronize()` を呼ばない）。
-    /// 呼び出し元が `param`／`grad` の内容をホストで読む場合は、
-    /// `MemoryOps::download`（`memory.rs::readback` 経由で同期する）を
-    /// 別途呼ぶ責務を負う。
-    ///
-    /// `param`／`grad` は同じ `numel` を要求する（呼び出し元
-    /// `ops.rs::CudaBackendOps::sgd_step_device` が shape 検証済みの
-    /// バッファを渡す契約）。`velocity` は `params.momentum != 0.0` の
-    /// 場合のみ `Some` を要求する（`None` の場合は `use_momentum = 0` で
-    /// 起動し、カーネル側は `velocity` を読み書きしないため、その場合は
-    /// `param` 自身をダミーとして渡す。`kernels_sgd.rs` 冒頭コメント
-    /// 「velocity 引数」参照）。
-    ///
-    /// `numel == 0` の場合はカーネル起動自体を回避する（`elementwise.rs::
-    /// CudaElementwise::run_binary` と同じ理由）。
-    ///
-    /// **配置非依存化（イシュー #1352）**: `param`／`grad`／`velocity` は
-    /// [`CudaArgMut`]／[`CudaArg`] を受け取る（`crate::placement` の
-    /// opt-in〈managed 配置〉と既定〈device-only 配置〉の両方を同一の
-    /// カーネル・同一の起動 config で扱う。配置はメモリの物理的な
-    /// 置き場所のみを変え、カーネル本体・境界チェック・起動 config は
-    /// 完全に共有するため、出力は配置に依らず bit 同一となる）。本
-    /// メソッドは `sgd` モジュールが private（`lib.rs` の `mod sgd;`）で
-    /// crate 内到達のみのため、公開 API 非破壊の対象外（唯一の呼び出し元
-    /// `ops.rs::CudaBackendOps::sgd_step_device` を本イシューで同時に
-    /// 更新する）。
+    /// - 非同期投入: カーネルをストリームへ投入するのみで完了を待たない。呼び出し元が
+    ///   `param`／`grad` をホストで読むなら `MemoryOps::download`（`memory.rs::readback`
+    ///   経由で同期）を別途呼ぶ。
+    /// - 前提: `param`／`grad` は同じ `numel`（呼び出し元 `ops.rs::CudaBackendOps::
+    ///   sgd_step_device` が shape 検証済み）。`velocity` は `params.momentum != 0.0` の
+    ///   ときだけ `Some`。`None` は `use_momentum = 0` で起動し、カーネルが `velocity` を
+    ///   読み書きしないため `param` 自身をダミーとして渡す（`kernels_sgd.rs` 冒頭）。
+    /// - `numel == 0` はカーネル起動自体を回避する。
+    /// - 配置非依存: `param`／`grad`／`velocity` は [`CudaArgMut`]／[`CudaArg`]。managed 配置
+    ///   （`crate::placement`）と device-only 配置は同一カーネル・同一起動 config で、
+    ///   出力は配置に依らず bit 同一。
     pub(crate) fn run(
         &self,
         mut param: CudaArgMut<'_>,
@@ -183,19 +161,14 @@ impl CudaSgd {
                 .arg(&use_momentum)
                 .launch(sgd_launch_config(numel as u32))?;
         }
-        // イシュー #1350: launch 成功をここで計数する（graph capture
-        // 中の launch・capture 外の通常 launch のいずれもここを通る。
-        // `graph::step_graph_stats()` の `sgd_kernel_launches` の実体。
-        // ドキュメントは `graph.rs::SGD_KERNEL_LAUNCH_COUNT` 参照）。
+        // launch 成功をここで計数する（graph capture 中・外のいずれもここを通る。
+        // `graph::step_graph_stats()` の `sgd_kernel_launches` の実体は
+        // `graph.rs::SGD_KERNEL_LAUNCH_COUNT`）。
         crate::graph::record_sgd_kernel_launch();
-        // ここでは `synchronize()` を呼ばない（イシュー #1013）。SGD は
-        // D2H を伴わない唯一の常駐経路であり、旧実装はここで毎回ホストを
-        // ブロックしていた（親 #1008 が診断した「都度同期」の主要因の
-        // 1 つ）。カーネルはストリームへ非同期投入されるのみで、完了は
-        // 次の同期点（呼び出し元が `MemoryOps::download`／`readback`
-        // ヘルパー経由でホストへ読み戻す時点、または `bench_harness::
-        // sync::CudaStreamSync::wait_idle`）で保証される（設計文書
-        // `docs/backend-cuda-async-execution-design.md` §3〜§4）。
+        // `synchronize()` は呼ばない。SGD は D2H を伴わない唯一の常駐経路で、カーネルは
+        // ストリームへ非同期投入されるのみ。完了は次の同期点（`MemoryOps::download`／
+        // `readback` 経由の読み戻し、または `bench_harness::sync::CudaStreamSync::wait_idle`）
+        // で保証される（`docs/backend-cuda-async-execution-design.md` §3〜§4）。
         Ok(())
     }
 }

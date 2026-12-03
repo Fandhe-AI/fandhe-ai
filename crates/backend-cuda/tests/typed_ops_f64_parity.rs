@@ -25,7 +25,7 @@ fn t(data: &[f64], shape: &[usize]) -> Tensor<f64> {
     Tensor::new(data.to_vec(), shape).unwrap()
 }
 
-/// bit 完全一致契約の検証専用ヘルパー（codex-review 指摘・PR #2204）。
+/// bit 完全一致契約の検証専用ヘルパー。
 ///
 /// `assert_eq!` の `f64` 比較は `PartialEq` 経由（IEEE 754 の数値比較）の
 /// ため `+0.0 == -0.0` が真になり符号付きゼロの差異を見逃す。本テストの
@@ -77,8 +77,7 @@ fn typed_f64_gemm_is_bit_identical_to_reference_fma() {
 
     for (m, n, k) in [(2usize, 2usize, 2usize), (7, 5, 11), (32, 32, 64)] {
         // 先頭要素に符号付きゼロ（-0.0）を混入し、bit 完全一致検証が
-        // 数値比較（`+0.0 == -0.0`）で符号差を見逃さないことを確認する
-        // （codex-review 指摘・PR #2204）。
+        // 数値比較（`+0.0 == -0.0`）で符号差を見逃さないことを確認する。
         let mut a: Vec<f64> = (0..(m * k)).map(|i| (i % 13) as f64 * 0.1 - 0.5).collect();
         let mut b: Vec<f64> = (0..(k * n)).map(|i| (i % 11) as f64 * 0.2 - 0.7).collect();
         a[0] = -0.0;
@@ -119,7 +118,7 @@ fn typed_f64_elementwise_and_reduction_match_cpu_reference() {
 
     // [2,3] + [3]（行方向ブロードキャスト）。先頭要素に符号付きゼロ
     // （-0.0）を混入し、bit 完全一致検証が数値比較（`+0.0 == -0.0`）
-    // で符号差を見逃さないことを確認する（codex-review 指摘・PR #2204）。
+    // で符号差を見逃さないことを確認する。
     let a = vec![-0.0f64, -0.25, 0.75, -0.5, 0.25, -0.75];
     let b = vec![0.1f64, 0.2, 0.3];
     let a_t = t(&a, &[2, 3]);

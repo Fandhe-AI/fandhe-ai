@@ -1,23 +1,20 @@
-//! イシュー #4371: `CudaBackendOps` の常駐チェーン活性化部品 4 入口
-//! （`activation_forward_device_tracked`／`..._backward_device_tracked`／`..._into_tracked` 2 本。
-//! Sigmoid・Tanh・Gelu。#4372 で Gelu を追加。Gelu の backward の `src` は前活性値）の実機 parity（`#[ignore]` 分離。CUDA 実機必須）。決定記録
-//! `docs/compat-gpu-fit-entry-decision.md` §10 の #4371 記録。
+//! `CudaBackendOps` の常駐チェーン活性化部品 4 入口（`activation_forward_device_tracked`／
+//! `..._backward_device_tracked`／`..._into_tracked` 2 本。Sigmoid・Tanh・Gelu。Gelu の
+//! backward の `src` は前活性値）の実機 parity（`#[ignore]` 分離。CUDA 実機必須）。
+//! 決定記録 `docs/compat-gpu-fit-entry-decision.md` §10 の #4371 記録。
 //!
 //! 判定:
-//! - CPU 部品（`CpuBackendOps` の同名フック。Tape 参照と式が同一）との **REQ-2 統一複合判定**
-//!   （`fandhe_ai_backend_cpu::parity::compare` の `passes()`。tolerance は変更しない）。forward は
+//! - forward: CPU 部品（`CpuBackendOps` の同名フック）との REQ-2 統一複合判定
+//!   （`fandhe_ai_backend_cpu::parity::compare` の `passes()`。tolerance は変更しない）。
 //!   CUDA の `expf`／`tanhf` とホスト libm の最終桁差があり得るため bit 一致を前提にしない
-//!   （bit 不一致の件数・最大差は `--nocapture` で出力し、決定記録へ実測として記録する）。
-//! - backward は forward の出力値 `v` を与えて `factor` を f32 で確定してから 1 回だけ掛ける契約で、
-//!   同じ入力なら CPU 部品と **bit 一致**する（`__fmul_rn`／`__fsub_rn` で FMA 縮約を防いでいる）。
-//!   forward と異なり、Sigmoid／Tanh の backward の合格条件は REQ-2 判定に加えて **bit 一致そのもの**
-//!   （`assert_bits_eq`。不一致は件数を出力したうえで失敗にする）。Gelu の backward も同じ
-//!   （RTX 3060 で 0/33000 の bit 一致を実測済み。GB10 は未実測）。判定の切り替えは構成ごとで、機材を問わない
-//!   （不一致を記録した構成は REQ-2、記録していない構成は bit 一致が既定。#4369・#4371 と同じ。
-//!   `docs/train-step-resident-parts-design.md` §4。tolerance は変えない）。
+//!   （不一致の件数・最大差は `--nocapture` で出力する）。
+//! - backward: forward の出力値 `v` から `factor` を f32 で確定して 1 回だけ掛ける契約で
+//!   （`__fmul_rn`／`__fsub_rn` で FMA 縮約を防ぐ）、CPU 部品と bit 一致そのものを合格条件に
+//!   する（`assert_bits_eq`。不一致は件数を出して失敗）。Gelu も同じ（RTX 3060 で 0/33000
+//!   を実測。GB10 は未実測）。構成ごとの判定の切り替えは
+//!   `docs/train-step-resident-parts-design.md` §4。
 //! - 確保版と `_into` 版は同じカーネルなので bit 一致。`_into` 先の既存値（NaN）は結果へ影響しない。
-//! - 非有限入力（NaN・±inf）は CPU 部品とクラス一致（NaN は NaN、inf は同値）。
-//! - `None`／`Relu` は書き込み前に `Unsupported`。
+//! - 非有限入力（NaN・±inf）は CPU 部品とクラス一致。`None`／`Relu` は書き込み前に `Unsupported`。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --test activation_device_parity -- --ignored --nocapture --test-threads=1

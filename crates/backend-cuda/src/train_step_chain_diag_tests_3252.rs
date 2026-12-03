@@ -1,34 +1,25 @@
-//! イシュー #3252: 学習 1 step 全体（forward・MSE・backward・SGD）を同期なしで積むチェーン
-//! （`DeviceParamStore::train_step_device_chain`。公開入口は #3254）が、定常状態の計測窓の中で
-//! ホスト同期・D2H・H2D・デバイス確保を起こさず、loss を読む 1 回だけが同期になることを数える
-//! GB10 実機診断テスト（`docs/compat-resident-train-step-decision.md` §12）。
+//! 学習 1 step 全体（forward・MSE・backward・SGD）を同期なしで積むチェーン
+//! （`DeviceParamStore::train_step_device_chain`）が、定常状態の計測窓でホスト同期・D2H・
+//! H2D・デバイス確保を起こさず、loss を読む 1 回だけが同期になることを数える GB10 実機
+//! 診断テスト（`docs/compat-resident-train-step-decision.md` §12）。
 //!
 //! # 配置理由
-//! 診断カウンタ（`gemm.rs` の `GemmLaunchDiagCounters`。`cfg(test)` で有効。`pub(crate)`）へ
-//! 到達する必要があるため integration test ではなく `lib.rs` の兄弟モジュールとして置く
-//! （`resident_input_diag_tests_3250` と同じ判断）。カウンタはスレッドローカルなので、
-//! 計測区間の呼び出しは同じスレッドで行う。
+//! 診断カウンタ（`gemm.rs` の `GemmLaunchDiagCounters`。`cfg(test)` の `pub(crate)`）へ
+//! 到達するため `lib.rs` の兄弟モジュールに置く（`resident_input_diag_tests_3250` と同じ）。
+//! カウンタはスレッドローカルなので、計測区間の呼び出しは同じスレッドで行う。
 //!
 //! # 計数と判定
-//! - 窓（チェーン区間）: `stream_syncs`・`d2h_calls`・`h2d_calls`・`mem_uploads`・`mem_allocs` が
-//!   すべて 0
+//! - 窓（チェーン区間）: `stream_syncs`・`d2h_calls`・`h2d_calls`・`mem_uploads`・`mem_allocs`
+//!   がすべて 0
 //! - `read_train_step_loss` の区間: `stream_syncs` と `d2h_calls` がそれぞれちょうど 1
-//! - 対照: 初回 step は確保（`mem_allocs > 0`）が起きる。`download` で同期が数えられる
+//! - 対照: 初回 step は確保（`mem_allocs > 0`）が起き、`download` で同期が数えられる
 //!   （カウンタが常に 0 を返す壊れ方をしていないことの担保）
-//! - カウンタの範囲外（cudarc の `CudaSlice::Drop` が `has_async_alloc == false` の環境で行う
-//!   同期等）はコード監査で補う（決定記録 §12）
+//! - カウンタ範囲外（cudarc の `CudaSlice::Drop` の同期等）はコード監査で補う（決定記録 §12）
 //!
-//! # イシュー #3256 の追記（公開入口と同じ呼び出し列の再現・TF32 観測）
-//! 上の B1 は `train_step_device_chain` を直接呼ぶため、facade の公開入口
-//! （`Sequential::train_step_resident`／`ResidentLoss::read`）が足す処理を通らない。facade からは
-//! 診断カウンタへ届かない（`internal-diagnostics` を facade の dev-dependency にすると
-//! `cargo test --workspace` の対象が増えるため採らない）ので、facade の `resolve_ops`・`tape_for`・
-//! `train_step_resident_with`・`ResidentLoss::read` と同じ呼び出し列（存在検証 → tape 作成 →
-//! `snapshot_resident_params` → `validate_train_step_device_chain` → チェーン、読み出しは新しい tape で
-//! `read_train_step_loss`）を本モジュールで 1 スレッド上に再現して数える。facade 固有の残りの処理
-//! （層の検査・`build_device_chain_steps`）はホスト側の純計算でデバイス呼び出しを持たないため、
-//! カウンタの範囲外としてコード監査で補う。窓の `d2h_calls` が 0 であることは、第 2 段フォールバック
-//! （D2H を伴う）に入っていないことの証拠にもなる。
+//! # 公開入口と同じ呼び出し列
+//! facade の公開入口（`Sequential::train_step_resident`／`ResidentLoss::read`）は診断カウンタへ
+//! 届かないため、同じ呼び出し列を本モジュールで 1 スレッド上に再現して数える。facade 固有の
+//! 残り（層の検査・`build_device_chain_steps`）はデバイス呼び出しを持たずコード監査で補う。
 //!
 //! 実行: `cargo test -p fandhe-ai-backend-cuda --release train_step_chain_diag_tests_3252 -- --ignored --test-threads=1`
 

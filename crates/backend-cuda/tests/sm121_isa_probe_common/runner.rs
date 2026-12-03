@@ -3,25 +3,20 @@
 //!
 //! # 設計（RULE.txt R-STAGE・R-CTL）
 //!
-//! - **S1** は仮想アーキ（`compute_*`）で NVRTC を通す。PTX テキストを出すだけで
-//!   inline PTX の中身は検証されない。**S2** は実アーキ（`sm_*`）を
-//!   `--gpu-architecture` に渡し、NVRTC 内部で ptxas をオフラインで走らせる
-//!   （Step 0 実測: NVRTC 13.0.88 は不正 opcode を ptxas のログ付きで拒否し、
-//!   正しいカーネルでは PTX も返す）。したがって cubin の取得（`nvrtcGetCUBIN`
-//!   の生 FFI）は不要で、本モジュールに `unsafe` の NVRTC 呼び出しはない。
-//! - 呼び出す NVRTC は cudarc の `compile_ptx_with_opts` を直接使う（crate の
-//!   `compile_ptx` は失敗時に include パス違いで再試行し、最後の試行のログしか
-//!   返さず、`arch` を `Box::leak` する）。`arch` は `types.rs` の `&'static`
-//!   ホワイトリストのみ（A03）。
-//! - **S3** は S1 の PTX（仮想アーキ）をドライバ JIT でロードする。S2 の成果物は
-//!   ロードしない。S2 は S1 と独立の枝（S2 の拒否は S3 を止めない。両者の
-//!   食い違いは「判定不能」として aggregate.py が扱う）。
+//! - S1 は仮想アーキ（`compute_*`）で NVRTC を通す（PTX テキストを出すだけで inline PTX の
+//!   中身は検証されない）。S2 は実アーキ（`sm_*`）を `--gpu-architecture` に渡し、NVRTC
+//!   内部で ptxas を走らせる（不正 opcode は ptxas のログ付きで拒否される）。cubin 取得の
+//!   生 FFI は不要で、本モジュールに `unsafe` の NVRTC 呼び出しはない。
+//! - NVRTC は cudarc の `compile_ptx_with_opts` を直接使う（crate の `compile_ptx` は失敗時に
+//!   最後の試行のログしか返さず `arch` を `Box::leak` する）。`arch` は `types.rs` の
+//!   `&'static` ホワイトリストのみ（A03）。
+//! - S3 は S1 の PTX をドライバ JIT でロードする（S2 の成果物はロードしない）。S2 は S1 と
+//!   独立の枝で、食い違いは aggregate.py が「判定不能」として扱う。
 //! - 前段が失敗したら後段は `not_run`、設計上不実施の段（`Policy::stage_is_na`）は
 //!   `not_applicable_by_design` を明示する。どのセルも省略しない。
-//! - 1 (probe, target) = 1 プロセス。毎回最初に対照 `ctl.copy` を同じ target で
-//!   通す（失敗なら `ctl` セルを `error` にし、aggregate.py が判定不能にする）。
-//! - 出力は段ごとに即座に `println!`（行バッファ）し、後続段でハングしても
-//!   既出の記録が残る。
+//! - 1 (probe, target) = 1 プロセス。毎回最初に対照 `ctl.copy` を同じ target で通す
+//!   （失敗なら `ctl` セルを `error` にする）。
+//! - 出力は段ごとに即座に `println!`（行バッファ）し、後続段でハングしても既出の記録が残る。
 
 use std::time::Duration;
 

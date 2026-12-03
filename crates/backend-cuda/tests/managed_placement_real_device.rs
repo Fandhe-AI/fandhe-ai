@@ -1,31 +1,22 @@
-//! イシュー #1352: `crate::placement::set_managed_placement_enabled` の
-//! opt-in で切り替わる `CudaMemory::alloc_zeroed`／`upload`／`download`
-//! （managed memory 配置）の実機必須テスト。
+//! `crate::placement::set_managed_placement_enabled` の opt-in で切り替わる
+//! `CudaMemory::alloc_zeroed`／`upload`／`download`（managed memory 配置）の実機必須テスト。
 //!
 //! 検証内容:
 //!
 //! 1. managed 配置での upload → download roundtrip が bit 完全一致する
-//!    こと（`memory_real_device.rs::upload_download_roundtrip_is_bit_
-//!    exact_on_real_hardware` の managed 版）。
-//! 2. managed 配置での `alloc_zeroed` が全 0 バッファを返すこと。
-//! 3. device-only 配置と managed 配置とで、`gemm_resident_rhs`／
-//!    `gemm_resident_lhs`／`linear_forward_device`／`sgd_step_device`
-//!    チェーンの出力が bit 完全一致すること（本イシューの核心契約:
-//!    配置はメモリの物理的な置き場所のみを変え、カーネル本体・起動
-//!    config は完全に共有するため出力は配置に依らず bit 同一となる）。
-//! 4. `mem_get_info`（`CudaDevice::context()` 経由）でリークがないことを
-//!    確認する（`memory_real_device.rs` と同型）。
-//! 5. managed ハンドルに対する `download` が、呼び出し元による明示
-//!    `synchronize()` なしの直後呼び出しでも bit 一致すること
-//!    （`memory.rs::host_readback` の同期契約の実機確認。単一ストリーム
-//!    構成下では `UnifiedSlice` 内部 event に何も記録されないため、
-//!    本関数内の明示 `stream.synchronize()` が唯一の同期点であることを
-//!    実機で裏取りする）。
+//!    （`memory_real_device.rs` の managed 版）。
+//! 2. managed 配置の `alloc_zeroed` が全 0 バッファを返す。
+//! 3. device-only 配置と managed 配置とで、`gemm_resident_rhs`／`gemm_resident_lhs`／
+//!    `linear_forward_device`／`sgd_step_device` チェーンの出力が bit 完全一致する
+//!    （核心契約: 配置は置き場所のみを変え、カーネル本体・起動 config は共有）。
+//! 4. `mem_get_info`（`CudaDevice::context()` 経由）でリークがない。
+//! 5. managed ハンドルへの `download` が、明示 `synchronize()` なしの直後呼び出しでも
+//!    bit 一致する（`memory.rs::host_readback` 内の明示 `stream.synchronize()` が唯一の
+//!    同期点であることの実機確認）。
 //!
-//! 対象外（本イシューのスコープ外。`docs/backend-cuda-managed-placement-
-//! decision.md` 参照）: fresh モードの素の `CudaBackendOps::gemm`
-//! （`CudaMemory` を経由しない）・`gemm_resident_lhs` の NT 転置分岐・
-//! 性能比較（5 回中央値）は #1353 が担当する。
+//! 対象外（`docs/backend-cuda-managed-placement-decision.md` 参照）: fresh モードの素の
+//! `CudaBackendOps::gemm`・`gemm_resident_lhs` の NT 転置分岐・性能比較（5 回中央値）は
+//! #1353 が担当する。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --all-features \

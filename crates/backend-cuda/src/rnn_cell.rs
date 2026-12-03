@@ -46,9 +46,8 @@ const RNN_BLOCK: (u32, u32, u32) = (RNN_BLOCK_DIM, 1, 1);
 /// `numel`／`hidden` 単体が `i32::MAX` に収まっていても
 /// `numel * gates`（＝ゲート配列全体の要素数。`pre.len()`／
 /// `gates.len()` と一致）が overflow すれば添字計算が範囲外アクセス
-/// を起こしうる（REQ-8 境界検査・unsafe 不変条件。イシュー #1647
-/// codex-review 指摘）。ゲート配列を持たない呼び出し（`hidden_backward`
-/// 系）は `gates = 1` を渡す。
+/// を起こしうる（REQ-8 境界検査・unsafe 不変条件）。ゲート配列を持たない
+/// 呼び出し（`hidden_backward` 系）は `gates = 1` を渡す。
 fn validate_rnn_dims(numel: usize, hidden: usize, gates: usize) -> Result<(), CudaError> {
     if hidden == 0 {
         return Err(CudaError::InvalidElementwiseShape {
@@ -463,8 +462,7 @@ mod tests {
         assert!(validate_rnn_dims(6, 2, 4).is_ok());
     }
 
-    /// P0（イシュー #1647 codex-review）: `numel`／`hidden` 単体は
-    /// `i32::MAX` に収まるが `numel * gates` が overflow する組合せを
+    /// `numel`／`hidden` 単体は `i32::MAX` に収まるが `numel * gates` が overflow する組合せを
     /// 拒否することを確認する（B=536870913, H=1, gates=4 が該当例）。
     #[test]
     fn validate_rnn_dims_rejects_gated_overflow() {

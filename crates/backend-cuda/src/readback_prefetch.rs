@@ -1,25 +1,24 @@
-//! readback 宛先の「背景事前タッチ済みバッファ」プール（イシュー #3225。#3227 で既定化）。
+//! readback 宛先の「背景事前タッチ済みバッファ」プール。
 //!
 //! # 位置づけ
 //! - 呼び出し元: `memory::ReadbackSentinel::readback_prefetched`（f32 のみ override）。
-//!   `ReadbackDest::PrefetchedPretouched`（#3227 で既定。env `FANDHE_AI_CUDA_READBACK_DEST=pretouched`
+//!   `ReadbackDest::PrefetchedPretouched`（既定。env `FANDHE_AI_CUDA_READBACK_DEST=pretouched`
 //!   で無効化。`crate::readback_policy`）が選ばれたときだけ本モジュールが動く。
 //! - 動機（`docs/perf/cuda-gemm-reuse-phase-breakdown.md` §14）: reuse モードは tape が readout の
-//!   宛先 `Vec` を保持し続けるため、毎回まだタッチしていない新規ページへ事前タッチと D2H をする。
-//!   fresh モードは宛先が毎回 free されるので glibc がタッチ済みヒープを再利用できる。
-//!   本プールは「次回の同形状の readback 用に、事前タッチ済みの `Vec<f32>` を背景スレッドで
-//!   先に用意しておく」ことで事前タッチを D2H 区間の外（後続の checksum・H2D・カーネルと重なる位置）へ逃がす。
+//!   宛先 `Vec` を保持し続け、毎回未タッチの新規ページへ事前タッチと D2H をする。本プールは
+//!   次回の同形状 readback 用に事前タッチ済み `Vec<f32>` を背景スレッドで用意し、事前タッチを
+//!   D2H 区間の外へ逃がす。
 //!
 //! # 安全性
-//! - **新規 `unsafe` なし**。worker は CUDA に一切触れず、ホストメモリの確保と事前タッチ
+//! - 新規 `unsafe` なし。worker は CUDA に触れず、ホストメモリの確保と事前タッチ
 //!   （`Vec::try_reserve_exact` + `resize`）だけを行い、`Vec<f32>`（`Send`）を受け渡す。
-//! - 保持量は `cap_bytes`（Ready と Pending の合計）・`max_entries`・1 バッファ上限で頭打ちにする。
-//!   同形状が `repeat_trigger` 回以上来たときだけ補充するため、1 回きりの形状ではメモリが増えない。
-//! - 待ちには期限があり、期限切れ・poison・worker 不在・OOM はすべて呼び出し側のインライン確保
-//!   （`PretouchedFresh` 相当）へ倒れる。OOM でプロセスは abort しない。
+//! - 保持量は `cap_bytes`（Ready と Pending の合計）・`max_entries`・1 バッファ上限で頭打ち。
+//!   同形状が `repeat_trigger` 回以上来たときだけ補充するため、1 回きりの形状でメモリは増えない。
+//! - 待ちには期限があり、期限切れ・poison・worker 不在・OOM はすべて呼び出し側のインライン
+//!   確保（`PretouchedFresh` 相当）へ倒れる。OOM でプロセスは abort しない。
 //!
 //! # 数値契約
-//! D2H が全要素を上書きするため返す `Vec` は `PretouchedFresh` と bit 同一。tolerance・REQ-2 判定は不変。
+//! D2H が全要素を上書きするため `PretouchedFresh` と bit 同一。tolerance・REQ-2 判定は不変。
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Sender, channel};

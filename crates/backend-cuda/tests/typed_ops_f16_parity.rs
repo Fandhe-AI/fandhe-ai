@@ -111,8 +111,7 @@ fn typed_f16_gemm_is_bit_identical_to_cuda_gemm_auto_run_f16() {
 /// 正確に表現できず f16 へ丸めると値がずれる）をそのまま参照計算へ渡すと、
 /// 「入力の量子化誤差」と「GEMM 演算自体の誤差」が REQ-2 複合判定に混在し、
 /// CUDA 側の演算経路（f16 → f32 昇格 → `CudaGemmAuto::run_f16` → f16 丸め）
-/// 自体の正しさを検証できなくなる（elementwise テストと同型の是正。
-/// codex-review 指摘）。
+/// 自体の正しさを検証できなくなる。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn typed_f16_gemm_matches_cpu_reference_rounded() {
@@ -180,7 +179,7 @@ fn typed_f16_elementwise_and_reduction_match_cpu_backend_ops_rounded() {
     // できない値（本テストの入力は 0.1／0.2／0.3 等 2 進小数で丸められる）
     // について「入力の丸め誤差」と「演算自体の誤差」が REQ-2 複合判定
     // に混在し、CUDA 側の演算経路（f32 昇格→f32 カーネル→f16 丸め）
-    // 自体の正しさを検証できなくなる（#1797 codex-review 指摘の是正）。
+    // 自体の正しさを検証できなくなる。
     let a32_rounded: Vec<f32> = a32.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
     let b32_rounded: Vec<f32> = b32.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
     let a32_full = Tensor::new(a32_rounded, &[2, 3]).unwrap();

@@ -1,38 +1,26 @@
-//! `pooling.rs::CudaPooling` の実機（DGX Spark GB10 等）検証（イシュー
-//! #1729）。`poison_recovery_real_device_tests.rs`（`context_cache.rs`
-//! から `#[path]` 登録）と同じ配置理由: `CudaPooling`・
-//! `crate::pooling_model::*` はいずれも非公開（`mod pooling;`／
-//! `mod pooling_model;` が private）のため `tests/`（統合テスト・
-//! クレート外部扱い）からは到達できず、本ファイルを `pooling.rs`
-//! 末尾から `#[cfg(test)] #[path] mod` として登録する。
+//! `pooling.rs::CudaPooling` の実機（DGX Spark GB10 等）検証。
 //!
-//! **`ops.rs::CudaBackendOps` への override 配線が無い**（`pooling.rs`
-//! モジュール doc 参照）ため、本ファイルは `CudaPooling` を直接構築
-//! して検証する（`fandhe_ai_backend_cuda::CudaBackendOps` 経由の
-//! `tests/*_parity.rs` 群とは異なる経路）。
+//! `CudaPooling`・`crate::pooling_model::*` は非公開（`mod pooling;`／`mod pooling_model;`）
+//! で `tests/` から到達できないため、`pooling.rs` 末尾から `#[cfg(test)] #[path] mod` として
+//! 登録する（`poison_recovery_real_device_tests.rs` と同じ配置理由）。`ops.rs::CudaBackendOps`
+//! への override 配線が無い（`pooling.rs` モジュール doc 参照）ため、`CudaPooling` を直接
+//! 構築して検証する。
 //!
-//! オラクルは [`crate::pooling_model`]（GPU カーネルの逐語ホスト
-//! モデル）で、3 演算とも **bit 完全一致**（MaxPool は値・索引とも）
-//! を受入基準とする（設計 doc §5／§7・`.claude/rules/coding-rust.md`
-//! 数値契約節）。
+//! オラクルは [`crate::pooling_model`]（GPU カーネルの逐語ホストモデル）で、3 演算とも
+//! bit 完全一致（MaxPool は値・索引とも）を受入基準とする（設計 doc §5／§7・
+//! `.claude/rules/coding-rust.md` 数値契約節）。
 //!
-//! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`--ignored` テストのみ）:
+//! 実行コマンド（CUDA 実機。`--ignored` テストのみ）:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --lib \
 //!     pooling::pooling_real_device_tests -- --ignored --nocapture
 //! ```
 //!
-//! 属性なしテスト（[`pooling_smoke_environment_adaptive`]）は通常 CI
-//! （CUDA 非搭載環境）でも実行され、`CudaDevice::new`／
-//! `CudaPooling::new`（前者は `libcuda` の dlopen、後者は NVRTC
-//! コンパイル＋`libnvrtc` の dlopen をそれぞれ要求するため、
-//! `libcuda` のみ存在し `libnvrtc` が存在しない環境では前者が
-//! `Ok` を返しつつ後者が `Err(NvrtcUnavailable)` を返す構成もあり得る。
-//! 両呼び出しをそれぞれ個別に許容する）が `CudaError`（`Driver
-//! Unavailable`／`NvrtcUnavailable` 等）を返すことのみを確認して
-//! panic しないことを検証する（`im2col_col2im_parity.rs` 冒頭コメント
-//! の「環境適応スモーク」と同じ方針）。
+//! 属性なしテスト（[`pooling_smoke_environment_adaptive`]）は通常 CI（CUDA 非搭載環境）でも
+//! 実行され、`CudaDevice::new`／`CudaPooling::new` が `CudaError`（`DriverUnavailable`／
+//! `NvrtcUnavailable` 等）を返してもよいとして panic しないことだけを確認する（`libcuda` のみ
+//! 存在し `libnvrtc` が無い環境では前者 `Ok`・後者 `Err` になりうるため個別に許容する）。
 
 use super::CudaPooling;
 use crate::device::CudaDevice;

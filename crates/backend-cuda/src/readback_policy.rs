@@ -1,28 +1,28 @@
-//! readback 宛先ポリシー（イシュー #2108）。`memory::readback`（全 D2H readback が通る唯一の
-//! 同期点）が返すホスト `Vec` を「毎回 fresh + 事前タッチ（`PretouchedFresh`）」で作るか、
-//! 「pinned（page-locked）staging を (ordinal・context)・要素数ごとに再利用して copy-out（`PinnedStagingReuse`）」
-//! で作るかを選ぶ純ロジックと、env 切替・staging プールをまとめる。
+//! readback 宛先ポリシー。`memory::readback`（全 D2H readback が通る唯一の同期点）が返す
+//! ホスト `Vec` を「毎回 fresh + 事前タッチ（`PretouchedFresh`）」で作るか、「pinned
+//! （page-locked）staging を (ordinal・context)・要素数ごとに再利用して copy-out
+//! （`PinnedStagingReuse`）」で作るかを選ぶ純ロジックと、env 切替・staging プールをまとめる。
 //!
 //! # 位置づけ
 //! - 呼び出し元: `memory::readback`（`current_dest()` で宛先方式を解決）と
-//!   `memory::ReadbackSentinel::readback_pinned_reuse`（f32 のみ `ReadbackStagingPool` を使う）。
-//! - staging バッファ実体・キャッシュ契約（世代不一致の fail-closed 破棄・cap 超過で登録しない）は
-//!   `host_staging::{HostStaging, HostStagingCache}` を流用する。pinned 確保の `unsafe` は既存の
-//!   `HostStaging::alloc` 1 箇所のみで、本モジュールは `unsafe` を持たない（新規 `unsafe` なし）。
+//!   `memory::ReadbackSentinel::readback_pinned_reuse`（f32 のみ `ReadbackStagingPool`）。
+//! - staging 実体・キャッシュ契約（世代不一致の fail-closed 破棄・cap 超過で登録しない）は
+//!   `host_staging::{HostStaging, HostStagingCache}` を流用する。pinned 確保の `unsafe` は
+//!   既存の `HostStaging::alloc` 1 箇所のみで、本モジュールは `unsafe` を持たない。
 //!
 //! # 仮説と非目標
-//! - 仮説 H-reuse: pageable 宛先への D2H（driver 内部 bounce・ページフォールト）と事前フィルを、
-//!   pinned への直接 DMA と CPU の copy-out 1 回へ置き換えれば `matmul` 区間の露出コストが減る。
-//!   #2107 の帰属判定（`docs/perf/logs/cuda-gemm-readback-attribution-2107`）が前提ゲート。
-//! - #1436 の `PretouchedReusedDest`（pageable 再利用宛先）とは別の実験（宛先が pinned）。
-//! - 真の宛先再利用（copy-out なし）・ゼロコピーは `Tensor` の `Arc<Storage{Vec<T>}>` に drop フックが
-//!   なく返却できないため対象外（tensor-core のストレージ抽象変更と新規 `unsafe` が要りユーザー承認事項）。
+//! - 仮説: pageable 宛先への D2H（driver 内部 bounce・ページフォールト）と事前フィルを、
+//!   pinned への直接 DMA と CPU の copy-out 1 回へ置き換えれば `matmul` 区間の露出コストが
+//!   減る（前提ゲート: `docs/perf/logs/cuda-gemm-readback-attribution-2107`）。
+//! - 真の宛先再利用（copy-out なし）・ゼロコピーは、`Tensor` の `Arc<Storage{Vec<T>}>` に
+//!   drop フックがなく返却できないため対象外（tensor-core のストレージ抽象変更と新規
+//!   `unsafe` が要りユーザー承認事項）。
 //!
 //! # 既定・数値契約
-//! 既定は #3227 以降 `PrefetchedPretouched`（`memory::READBACK_DEST`。#3225 の ADOPT 判定に基づく）。
-//! env `pretouched` は従来方式 `PretouchedFresh` へ戻す opt-out 値。`PinnedStagingReuse` も D2H が要素を全て
-//! 上書きしてから `to_vec()` するため出力は bit 同一で、tolerance・REQ-2 判定には影響しない。
-//! pinned-reuse の既定値化は別 PR・ユーザー承認（pinned 確保の到達範囲が全 f32 readback に広がるため）。
+//! 既定は `PrefetchedPretouched`（`memory::READBACK_DEST`）。env `pretouched` は `PretouchedFresh`
+//! へ戻す opt-out。`PinnedStagingReuse` も D2H が要素を全て上書きしてから `to_vec()` するため
+//! 出力は bit 同一で、tolerance・REQ-2 判定に影響しない。pinned-reuse の既定値化は、確保の
+//! 到達範囲が全 f32 readback に広がるため別 PR・ユーザー承認とする。
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -97,7 +97,7 @@ pub(crate) fn current_dest() -> ReadbackDest {
 
 /// staging プールのキー。ordinal に加えて `Arc<CudaContext>` の同一性（`Arc::as_ptr`）を含める
 /// （`context_cache::ContextKey` と同じ理由: 同一 ordinal でも別 `CudaContext` で確保した
-/// pinned staging を別 context の D2H へ再利用すると context 不一致になりうる。codex-review 指摘 P1）。
+/// pinned staging を別 context の D2H へ再利用すると context 不一致になりうる）。
 /// pinned staging（`PinnedHostSlice`）は確保元 `Arc<CudaContext>` を保持するため、キャッシュ保持中は
 /// アドレスが再利用されない。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -180,8 +180,8 @@ impl ReadbackStagingPool {
             Err(p) => p.into_inner(),
         };
         // 上限は ordinal 全体の合計へ適用する（同一 ordinal の別 context の保持量を差し引いた
-        // 残りをこの key の有効上限とする。codex-review 指摘 P1: key ごとに独立上限だと
-        // page-locked 総量が ordinal あたり上限を超える）。
+        // 残りをこの key の有効上限とする。key ごとに独立上限だと page-locked 総量が
+        // ordinal あたり上限を超える）。
         let ordinal_cap = self.ordinal_cap_bytes();
         let others: u64 = guard
             .iter()
