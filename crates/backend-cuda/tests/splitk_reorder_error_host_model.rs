@@ -1,38 +1,18 @@
-//! SplitK（`gemm_variant::GemmVariantKind::SplitK`）の parity 失敗が
-//! カーネルバグではなく K 方向分割縮約による累積順序の再結合誤差である
-//! ことを、GPU を使わずホスト側 Rust で固定するための決定記録テスト
-//! （イシュー #1100）。
+//! SplitK（`gemm_variant::GemmVariantKind::SplitK`）の parity 失敗がカーネルバグではなく、K 方向分割縮約による
+//! 累積順序の再結合誤差であることを、GPU を使わずホスト側 Rust で固定する決定記録テスト（イシュー #1100）。
 //!
-//! # 背景・このテストの役割
-//!
-//! `docs/perf/cuda-gemm-f32-variant-selection.md` §1a（#1031 実機実測）が
-//! GB10 実機で報告した SplitK 経路の複合判定 FAIL（m=n=128・k=8192・
-//! `num_splits=8`・seed=3・fail_count=8/16384・max_abs_diff=3.662e-4・
-//! max_rel_err=1.090e-2）を、GPU カーネルと**同一の数式モデル**（split
-//! ごとに `f32::mul_add` の K 昇順連鎖で部分和を作り、`s` 昇順の f32
-//! 加算で縮約する。`kernels_gemm_variants::SPLITK_PARTIAL_F32`／
-//! `SPLITK_REDUCE_F32` の演算順序をそのままホスト側で再現したもの）で
-//! ホスト側 CPU 上に再現する。
-//!
-//! 3 指標（fail_count・max_abs_diff・max_rel_err）が GB10 実機レポートと
-//! 一致することは、GPU カーネル自体（インデックス計算・境界チェック・
-//! 縮約順序）にバグが無く、**K 方向を複数の部分和へ分割してから縮約する
-//! という split-K の演算順序そのものが、CPU 参照実装
-//! （[`fandhe_ai_backend_cpu::matmul_reference_fma`]。K 方向を分割せず
-//! 逐次 k 昇順で `mul_add` する単一連鎖）と異なる丸め結果を生む**ことの
-//! 根拠になる。イシュー #1100 の実装計画 §2.1 はこの一致を計画セッション
-//! で確認済みであり、本テストはその根拠を CI で再現可能な形へ固定する
-//! （実機接続なしで再現できることが本テストの目的であり、GPU 資源は
-//! 一切不要）。
-//!
-//! # なぜ「精度を上げても解決しない」ことも合わせて固定するか
-//!
-//! 実装計画 §2.1 は f32 縮約→ f64 縮約 → f64 部分和+f64 縮約（ほぼ厳密値）
-//! と精度を上げても fail 数が減らないことを確認している（差分の支配項は
-//! CPU 参照実装自身の丸め誤差であり、真値ゼロ近傍〈桁落ち〉要素では
-//! 絶対誤差救済 1e-5 を超える）。これにより「partial reduction の数値
-//! 修正で parity を通す」ことが達成不能であるという撤退判断（#1100）の
-//! 根拠を、単一の f32 モデルだけでなく複数の精度モデルで裏付ける。
+//! - 役割: `docs/perf/cuda-gemm-f32-variant-selection.md` §1a が GB10 実機で報告した SplitK 経路の複合判定 FAIL
+//!   （m=n=128・k=8192・`num_splits=8`・seed=3・fail_count=8/16384・max_abs_diff=3.662e-4・max_rel_err=1.090e-2）を、
+//!   GPU カーネルと**同一の数式モデル**（split ごとに `f32::mul_add` の K 昇順連鎖で部分和を作り、`s` 昇順の f32 加算で
+//!   縮約する。`kernels_gemm_variants::SPLITK_PARTIAL_F32`／`SPLITK_REDUCE_F32` の演算順序のホスト再現）で CPU 上に再現する。
+//!   3 指標（fail_count・max_abs_diff・max_rel_err）が実機レポートと一致することは、GPU カーネル自体（インデックス計算・
+//!   境界チェック・縮約順序）にバグが無く、**K 方向を分割してから縮約する split-K の演算順序そのものが、CPU 参照実装
+//!   （[`fandhe_ai_backend_cpu::matmul_reference_fma`]。K を分割せず k 昇順で `mul_add` する単一連鎖）と異なる丸め結果を生む**
+//!   根拠になる。実機接続なしで CI 再現できることが目的で、GPU 資源は不要。
+//! - 精度を上げても解決しないことも固定する: f32 縮約 → f64 縮約 → f64 部分和+f64 縮約（ほぼ厳密値）と精度を上げても
+//!   fail 数は減らない（差分の支配項は CPU 参照実装自身の丸め誤差で、真値ゼロ近傍〈桁落ち〉要素では絶対誤差救済 1e-5 を超える）。
+//!   これにより「partial reduction の数値修正で parity を通す」ことが達成不能という撤退判断（#1100）を、
+//!   単一の f32 モデルだけでなく複数の精度モデルで裏付ける。
 
 use fandhe_ai_backend_cpu::{ABSOLUTE_RESCUE_THRESHOLD, RELATIVE_TOLERANCE, compare};
 

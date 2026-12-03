@@ -1,50 +1,23 @@
 //! CPU-CUDA ペアの数値一致回帰テスト（TASK-2.2b・#54）。
+//! REQ-2 統一複合判定「相対誤差 1e-3 未満または絶対誤差 1e-5 未満」を、`fandhe_ai_backend_cpu::parity` の共通
+//! ユーティリティ（[`fandhe_ai_backend_cpu::assert_parity`]）経由で、naive GEMM（f32）の CPU 参照実装
+//! （[`fandhe_ai_backend_cpu::matmul_reference_fma`]。FMA 契約の唯一の参照点）と CUDA naive カーネル
+//! （[`CudaGemm::run_naive_f32`]）の間で検証する。判定式・閾値定数はここで再定義せず `parity.rs` の実体を唯一の参照とする
+//! （`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容誤差を単独で緩和しない」）。
 //!
-//! REQ-2 統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」を、
-//! `fandhe_ai_backend_cpu::parity`（TASK-2.2a・#53）の共通ユーティリティ
-//! （[`fandhe_ai_backend_cpu::assert_parity`]）を通して naive GEMM（f32）の
-//! CPU 参照実装（[`fandhe_ai_backend_cpu::matmul_reference_fma`]。FMA 契約の
-//! 唯一の参照点）と CUDA naive カーネル（[`CudaGemm::run_naive_f32`]）の
-//! 間で検証する。判定式・閾値定数はここで再定義せず `parity.rs` の実体を
-//! 唯一の参照とする（`.claude/rules/coding-rust.md`
-//! 「バックエンド間数値一致テストの許容誤差を単独で緩和しない」）。
+//! `gemm_naive.rs` はローカル複製の否定形判定（`rel >= TOL && diff >= TOL`）が NaN／Inf vs 有限値で誤って合格する盲点を
+//! 持っていたため（`parity.rs` の `compare` doc 参照）、本ファイルは複製を使わず `assert_parity` に一本化する。
 //!
-//! **`gemm_naive.rs` からの移管**: `tests/gemm_naive.rs`（#33・PR #240）に
-//! 存在した数値一致テストはローカル複製の複合判定式
-//! （`rel >= TOL && diff >= TOL` という否定形）を使っており、これは
-//! NaN vs 有限値・Inf vs 有限値のケースで両辺 false となり誤って合格
-//! 判定してしまう盲点を持っていた（`parity.rs` の `compare` 関数
-//! ドキュメントコメント参照。Cursor Bugbot 指摘・PR #239 で `parity.rs`
-//! 側は修正済みだが `gemm_naive.rs` 側の複製は未修正のまま残っていた）。
-//! 本ファイルはその複製を廃し `fandhe_ai_backend_cpu::assert_parity` に一本化する
-//! （受け入れ条件: 判定ロジックの重複実装をしない。`parity.rs` の
-//! ドキュメントコメントに明記された想定）。
+//! スコープ:
+//! - 対象カーネルは naive GEMM f32 のみ。elementwise・reduction は対象外、CPU-Metal ペアは #55 のスコープ。
+//! - f16 は複合判定（1e-3/1e-5）が f32 前提で、適用は実質的な許容誤差変更（ユーザー承認必須）にあたるため対象外。
+//!   `gemm_naive.rs`／`gemm_tiled.rs` の f16 テストは「形状一致＋全要素有限」までの検証に留める。例外は WMMA f16 経路
+//!   （`tests/cpu_cuda_wmma_parity.rs`・#61）のみで、#61 の受け入れ条件が複合判定の適用を明示要求している。
+//!   複合判定を f16 全般へ拡大すべきかの検討は #186（Tensor Core 経路の数値一致閾値の実測再評価）へ委ねる。
 //!
-//! **スコープ**（イシュー #54 実装計画の「安全側の判断」節）:
-//! - 対象カーネルは naive GEMM f32 のみ。tiled GEMM の CPU-CUDA ペアは
-//!   #34（tiled 実装）マージ後に本スイートへ追加する
-//! - f16 は複合判定（1e-3/1e-5）が f32 前提であり、適用は実質的な
-//!   許容誤差変更（ユーザー承認必須）にあたるため対象外。#36 の検討
-//!   結果として f16 向け tolerance は本イシューでは導入せず、
-//!   `gemm_naive.rs`／`gemm_tiled.rs` の f16 テストは「形状一致＋全要素
-//!   有限」までの検証に強化するに留める（f16 tolerance 設計自体は
-//!   `out-of-scope-tracking.md` に従いスコープ外事項として PR 本文に記録）。
-//!   **例外**: WMMA f16 経路（`tests/cpu_cuda_wmma_parity.rs`・#61）のみ、
-//!   #61 の受け入れ条件「f16 GEMM が複合判定で参照実装と一致する」が
-//!   明示的に複合判定の適用を要求しているため対象とする。本ファイルの
-//!   対象外方針（naive f16 等、他の f16 経路）はそれ以外に適用される。
-//!   判定基準の一般化（複合判定を f16 全般へ拡大すべきか）の検討は
-//!   #186（Tensor Core 経路の数値一致閾値の実測再評価）へ委ねる
-//! - elementwise・reduction は CUDA 側カーネルが未実装のため対象外
-//!   （PoC-v2-5 の判定カバレッジ〈GEMM・elementwise・reduction〉との差異）
-//! - CPU-Metal ペアは #55 のスコープ
-//!
-//! **実機依存の分離**（`.claude/rules/coding-rust.md`）: 形状網羅・
-//! K=4096 ストレスケースは `#[ignore]` で分離する。環境適応テスト
-//! （`naive_f32_parity_smoke_env_adaptive`）のみ通常 CI（self-hosted・
-//! CUDA toolkit 非搭載）で実行され、CUDA 非搭載環境では早期 return で
-//! green になる（`tests/device_init.rs`・`tests/gemm_naive.rs` の
-//! 分岐パターンを踏襲）。
+//! 実機依存の分離（`.claude/rules/coding-rust.md`）: 形状網羅・K=4096 ストレスは `#[ignore]`、環境適応テスト
+//! （`naive_f32_parity_smoke_env_adaptive`）のみ通常 CI（self-hosted・CUDA toolkit 非搭載）で実行され、
+//! CUDA 非搭載では早期 return で green になる（`tests/device_init.rs`・`tests/gemm_naive.rs` と同じ分岐）。
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaGemm};
 

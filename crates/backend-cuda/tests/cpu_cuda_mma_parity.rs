@@ -1,31 +1,19 @@
-//! CPU-CUDA ペアの数値一致回帰テスト: f16 `mma.sync`/`ldmatrix`/`cp.async`
-//! GEMM（TASK-11.1h・#187）。
+//! CPU-CUDA ペアの数値一致回帰テスト: f16 `mma.sync`/`ldmatrix`/`cp.async` GEMM（TASK-11.1h・#187）。
 //!
-//! 受け入れ条件（#187 本文）「数値一致複合判定の通過」の本体。
-//! `cpu_cuda_wmma_parity.rs`（#61）と同じく、判定は
-//! `fandhe_ai_backend_cpu::assert_parity`（REQ-2 統一複合判定「相対誤差 1e-3 未満
-//! または 絶対誤差 1e-5 未満」の唯一の実体）に一本化し、閾値・判定式を
-//! ローカル複製しない。`cpu_cuda_wmma_parity.rs` 冒頭コメントが記す
-//! 「f16 は複合判定の適用が実質的な許容誤差変更にあたるため対象外」
-//! 方針の例外扱いは WMMA 経路に限定されており、本ファイル（mma 経路）が
-//! 適用する根拠は #187 受け入れ条件そのもの（同ファイルの整理と同型）。
+//! 受け入れ条件（#187 本文）「数値一致複合判定の通過」の本体。`cpu_cuda_wmma_parity.rs`（#61）と同じく、
+//! 判定は `fandhe_ai_backend_cpu::assert_parity`（REQ-2 統一複合判定「相対誤差 1e-3 未満または絶対誤差 1e-5 未満」の
+//! 唯一の実体）に一本化し、閾値・判定式をローカル複製しない。`cpu_cuda_wmma_parity.rs` 冒頭の
+//! 「f16 は複合判定の適用が実質的な許容誤差変更にあたるため対象外」方針の例外は WMMA 経路に限られ、
+//! 本ファイル（mma 経路）が適用する根拠は #187 受け入れ条件そのもの。
 //!
-//! # 参照実装との比較方法
-//!
-//! `cpu_cuda_wmma_parity.rs::assert_wmma_f16_parity` と同一手順:
-//! f16→f32→`fandhe_ai_backend_cpu::matmul_reference_fma`→f16 丸め→f32 の経路で
-//! 得た参照値と、カーネル出力（f16→f32）を `assert_parity` で照合する。
-//!
-//! # 実機依存の分離
-//!
-//! `cpu_cuda_wmma_parity.rs` と同じ方針: 環境適応スモークのみ通常 CI で
-//! 実行し（CUDA 非搭載・NVRTC 非搭載・cc<8.0 環境では早期 return で
-//! green）、形状網羅・K=4096 ストレスケースは `#[ignore]` で分離する。
-//! 本経路は `n`/`k` が 8 の倍数であることを要求する（`kernels_mma.rs`
-//! 冒頭コメント「整列制約」）ため、`cpu_cuda_wmma_parity.rs` の非倍数
-//! エッジ形状（17×19×23 等）はそのまま流用できない。8 の倍数の
-//! エッジ形状（40×24×72 等。ブロックタイル `MMA_BM=64`/`MMA_BN=128`
-//! 〈#494 時点〉の非倍数）で境界チェックの回帰対象とする。
+//! - 参照実装との比較: `cpu_cuda_wmma_parity.rs::assert_wmma_f16_parity` と同一手順。f16→f32→
+//!   `fandhe_ai_backend_cpu::matmul_reference_fma`→f16 丸め→f32 の参照値と、カーネル出力（f16→f32）を
+//!   `assert_parity` で照合する。
+//! - 実機依存の分離: `cpu_cuda_wmma_parity.rs` と同じく、環境適応スモークのみ通常 CI で実行し（CUDA／NVRTC
+//!   非搭載・cc<8.0 では早期 return で green）、形状網羅・K=4096 ストレスは `#[ignore]` で分離する。
+//!   本経路は `n`/`k` が 8 の倍数を要求する（`kernels_mma.rs` 冒頭「整列制約」）ため、WMMA 側の非倍数エッジ形状
+//!   （17×19×23 等）は流用できず、8 の倍数のエッジ形状（40×24×72 等。ブロックタイル `MMA_BM=64`/`MMA_BN=128` の
+//!   非倍数）で境界チェックの回帰対象とする。
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaMmaGemm};
 use half::f16;
@@ -143,22 +131,13 @@ fn mma_f16_matches_reference_across_shapes() {
     }
 }
 
-/// K 大のストレスケース（PoC-v2-5 準拠の積和蓄積検証。
-/// `cpu_cuda_wmma_parity.rs::wmma_f16_k4096_stress` と同じ形状で mma
-/// 経路の桁落ち耐性・3 ステージパイプラインの周回耐性を確認する）。
+/// K 大のストレスケース（PoC-v2-5 準拠の積和蓄積検証。`cpu_cuda_wmma_parity.rs::wmma_f16_k4096_stress` と
+/// 同じ形状で mma 経路の桁落ち耐性・3 ステージパイプラインの周回耐性を確認する）。
 ///
-/// **PR #1115（イシュー #1106）codex-review P1 指摘対応**: 本テストを
-/// `assert_mma_f16_parity`（REQ-2 統一複合判定）から
-/// `common::parity_baseline::assert_no_parity_regression`（既知不合格
-/// ベースライン許容の非後退判定）へ置換していた変更を revert した
-/// （AGENTS.md「数値契約の片側変更」・`.claude/rules/coding-rust.md`
-/// 「バックエンド間数値一致テストの許容誤差を単独で緩和しない」に
-/// 抵触するとの指摘）。f16 K=4096 ストレスに既知の tail 超過
-/// （`docs/backend-cuda-real-device-testing.md` §5.3。K 支配的な積和で
-/// REQ-2 統一複合判定をわずかに外れる要素が生じる）があること自体は
-/// 事実であり、その非後退監視は `mma_f16_k4096_stress_non_regression`
-/// （本ファイル下部）へ**別テストとして併設**する（codex-review の
-/// 提案どおり、元の受け入れ条件はここで維持したまま置き換えない）。
+/// 判定は `assert_mma_f16_parity`（REQ-2 統一複合判定）のまま置き換えない（AGENTS.md「数値契約の片側変更」・
+/// `.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容誤差を単独で緩和しない」）。
+/// 既知の tail 超過（`docs/backend-cuda-real-device-testing.md` §5.3）の非後退監視は
+/// `mma_f16_k4096_stress_non_regression`（本ファイル下部）に別テストとして併設する。
 #[test]
 #[ignore = "CUDA 実機（compute capability 8.0 以上・NVRTC 搭載）必須"]
 fn mma_f16_k4096_stress() {
@@ -168,20 +147,13 @@ fn mma_f16_k4096_stress() {
     assert_mma_f16_parity(&gemm, "K4096 stress 256x256x4096", 9999, 256, 256, 4096);
 }
 
-/// `mma_f16_k4096_stress`（256×256×4096・seed=9999）に対する**非後退
-/// 監視の併設テスト**（イシュー #1106・PR #1115 codex-review P1 指摘
-/// 対応）。
+/// `mma_f16_k4096_stress`（256×256×4096・seed=9999）に対する**非後退監視の併設テスト**。
 ///
-/// f16 K=4096 ストレスは既知の tail 超過（`docs/backend-cuda-real-device-testing.md`
-/// §5.3。K 支配的な積和で REQ-2 統一複合判定〈相対誤差 1e-3 未満または
-/// 絶対誤差 1e-5 未満〉をわずかに外れる要素が生じる）を持つため、
-/// `mma_f16_k4096_stress` 本体は `assert_parity`（green 必須。REQ-2
-/// 受け入れ条件そのもの）を維持したまま、本テストは #491 で確立した
-/// parity 非後退契約（`common::parity_baseline::assert_no_parity_regression`）
-/// で「既知の不合格分布から悪化していないか」を別観点として監視する。
-/// **`assert_parity` を置き換えるものではなく追加のゲートである**——
-/// `mma_f16_k4096_stress` が green になるまでは REQ-2 違反として扱う
-/// （本体テストの failing が本来の状態を正しく表す）。
+/// f16 K=4096 ストレスには既知の tail 超過（`docs/backend-cuda-real-device-testing.md` §5.3。K 支配的な積和で
+/// REQ-2 統一複合判定をわずかに外れる要素が出る）がある。`mma_f16_k4096_stress` 本体は `assert_parity`
+/// （green 必須）を維持し、本テストは parity 非後退契約（`common::parity_baseline::assert_no_parity_regression`）で
+/// 「既知の不合格分布から悪化していないか」を別観点として監視する。`assert_parity` を置き換えるものではなく
+/// 追加のゲートで、`mma_f16_k4096_stress` が green になるまでは REQ-2 違反として扱う。
 ///
 /// 形状・シード（256×256×4096・seed=9999）は `common/parity_baseline.rs`
 /// の `ParityPath::MmaF16` 行（GB10 実機実測で確定済み・

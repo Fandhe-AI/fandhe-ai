@@ -1,39 +1,18 @@
-//! イシュー #1353: CUDA managed memory 配置（#1352。`crate::placement`）
-//! 有無での「CPU 側ページ経由アクセスの帯域」実機計測。
-//!
-//! `#1352` の性能実測は #1353 が引き継ぐ契約（`docs/backend-cuda-managed-
-//! placement-decision.md`「実機実測」節）のうち、本ファイルは受入基準
-//! 「CPU 側ページ経由アクセスの帯域低下の有無を記録する」を担う。
-//! GB10（ホスト・GPU 物理統合メモリ）では managed 配置はホスト側 memcpy
-//! （`cuMemAllocManaged` 経由。`crate::memory::UnifiedSlice`）で
-//! upload・`host_readback`（synchronize 後の `as_slice`）で download する
-//! 一方、device-only 配置は通常の H2D/D2H DMA 転送を使う
-//! （`crate::memory` モジュール冒頭コメント「配置（managed 拡張）」）。
-//! 本ファイルはこの 2 経路を同一サイズスイープで比較し GB/s を出力する。
-//!
-//! サイズは #1146/#1149 が確認した 32→33 MiB 段差（glibc mmap しきい値・
-//! `cuMemPool` release threshold）を含む
-//! {4, 16, 32, 33, 64} MiB（f32 要素数へ換算）を使う。
-//!
+//! イシュー #1353: CUDA managed memory 配置（#1352。`crate::placement`）有無での「CPU 側ページ経由アクセスの帯域」
+//! 実機計測。#1352 の性能実測を引き継ぐ契約（`docs/backend-cuda-managed-placement-decision.md`「実機実測」節）のうち、
+//! 受入基準「CPU 側ページ経由アクセスの帯域低下の有無を記録する」を担う。
+//! GB10（ホスト・GPU 物理統合メモリ）では managed 配置はホスト側 memcpy（`crate::memory::UnifiedSlice`）で upload・
+//! `host_readback` で download し、device-only は通常の H2D/D2H DMA を使う（`crate::memory` 冒頭「配置（managed 拡張）」）。
+//! この 2 経路を {4, 16, 32, 33, 64} MiB（#1146/#1149 が確認した 32→33 MiB 段差を含む）で比較して GB/s を出す。
 //! 計測する 3 区間（各 5 run 中央値）:
 //! 1. upload（device-only: H2D DMA／managed: ホスト → `UnifiedSlice` memcpy）
-//! 2. download（device-only: D2H DMA／managed: `synchronize` + `as_slice`
-//!    による host_readback。managed は `to_vec()` でホスト `Vec` へ
-//!    コピーする分、本区間自体は managed ページを直接読む区間ではない）
-//! 3. ページ経由アクセスの実効帯域（`Tensor` の要素を単純合計して読み
-//!    飛ばしを防ぐ）。**device-only は区間 2 が返した通常ホスト `Tensor`
-//!    を読むが、managed は区間 2 とは別に `CudaMemory::
-//!    measure_managed_direct_read_seconds`（`internal-diagnostics`
-//!    feature 限定の診断専用入口）でアップロード直後の `UnifiedSlice` を
-//!    コピーせず直接読む**（codex-review 指摘の是正: 区間 2 の
-//!    `host_readback` が既にホスト `Vec` へコピー済みのため、そこから
-//!    読むだけでは managed ページへの CPU 直接アクセス帯域を計測でき
-//!    ない。`crate::memory::CudaMemory::measure_managed_direct_read_
-//!    seconds` ドキュメンテーションコメント参照）
+//! 2. download（device-only: D2H DMA／managed: `synchronize` + `as_slice` の host_readback。ホスト `Vec` へコピーするため
+//!    managed ページを直接読む区間ではない）
+//! 3. ページ経由アクセスの実効帯域（要素を単純合計して読み飛ばしを防ぐ）。**device-only は区間 2 が返したホスト `Tensor` を
+//!    読み、managed は `CudaMemory::measure_managed_direct_read_seconds`（`internal-diagnostics` 限定の診断専用入口）で
+//!    アップロード直後の `UnifiedSlice` をコピーせず直接読む**（区間 2 はコピー済みで CPU 直接アクセス帯域を測れない）
 //!
-//! 出力に先立ち各サイズで upload → download の bit 一致（`to_bits`）を
-//! 検証する（性能値のみを出力せず、数値契約〈配置に依らず bit 同一〉を
-//! 本ファイル内でも裏取りする）。
+//! 各サイズで upload → download の bit 一致（`to_bits`）を先に検証する（配置に依らず bit 同一という数値契約の裏取り）。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --all-features \
@@ -119,22 +98,15 @@ fn assert_bit_exact(actual: &Tensor<f32>, expected: &Tensor<f32>, ctx: &str) {
 }
 
 /// 1 サイズ分の upload/download/host-readback を `RUNS` 回計測し中央値
-/// GB/s を返す。呼び出し前に `PlacementFlagGuard` で配置を確定しておく
-/// こと（本関数はフラグを変更しない）。`managed` は現在の配置が managed
-/// かどうかを呼び出し元から明示的に渡す（フラグは
-/// `crate::placement::managed_placement_enabled()` で読めるが、本関数は
-/// 純粋にバッファの実配置に基づいて読み取り経路を切り替えたいため引数化
-/// する）。
+/// GB/s を返す。呼び出し前に `PlacementFlagGuard` で配置を確定しておくこと（本関数はフラグを変更しない）。
+/// `managed` は現在の配置が managed かを呼び出し元から明示的に渡す（読み取り経路を、フラグではなく
+/// バッファの実配置に基づいて切り替えるため引数化する）。
 ///
-/// 読み取り経路（区間 3・codex-review 指摘の是正）: managed 配置では
-/// `download()` が既にホスト `Vec` へコピー済みの `Tensor` を返すため、
-/// そこから読んでも managed ページへの CPU 直接アクセス帯域は測れない。
-/// managed の場合は upload 直後の `buf`（`UnifiedSlice` を保持したまま）
-/// を `CudaMemory::measure_managed_direct_read_seconds`
-/// （`internal-diagnostics` feature 限定）へ渡し、コピーなしで直接読む。
-/// device-only は従来どおり `download()` が返した通常ホスト `Tensor` を
-/// 読む（これは実際に device-only 配置が使う唯一のホスト側読み取り経路
-/// であり、コピー後の読み取りで正しい）。
+/// 読み取り経路（区間 3）: managed 配置では `download()` が既にホスト `Vec` へコピー済みの `Tensor` を返し、
+/// そこから読んでも managed ページへの CPU 直接アクセス帯域は測れない。managed の場合は upload 直後の `buf`
+/// （`UnifiedSlice` を保持したまま）を `CudaMemory::measure_managed_direct_read_seconds`
+/// （`internal-diagnostics` feature 限定）へ渡してコピーなしで直接読む。device-only は `download()` が返した通常ホスト
+/// `Tensor` を読む（device-only 配置が使う唯一のホスト側読み取り経路であり、コピー後の読み取りで正しい）。
 fn measure_one(
     mem: &CudaMemory,
     device: &CudaDevice,
@@ -154,15 +126,11 @@ fn measure_one(
             .upload(tensor)
             .expect("upload must succeed on real hardware");
         if !managed {
-            // device-only: `upload_inner` の `clone_htod` は `cuMemcpyHtoDAsync`
-            // を発行する非同期コピー（`memory.rs::readback` ドキュメンテーション
-            // コメント「唯一の同期点」参照）のため、`upload()` の呼び出し復帰は
-            // 転送完了を意味しない。managed 側は同一位置でホスト → `UnifiedSlice`
-            // の同期 memcpy（`upload_inner` 内 `copy_from_slice`）が完了してから
-            // 復帰するため、この非対称のまま両者を同じ区間として計測すると比較
-            // 範囲がずれる（未完了 H2D の残り待機時間が後続の区間 2 `download()`
-            // 側へ混入する。codex-review 指摘）。ストリーム同期をここで挟み、
-            // upload 完了までを upload_s に含める。
+            // device-only: `upload_inner` の `clone_htod` は `cuMemcpyHtoDAsync` を発行する非同期コピー
+            // （`memory.rs::readback` doc「唯一の同期点」参照）のため、`upload()` の復帰は転送完了を意味しない。
+            // managed 側は同期 memcpy（`upload_inner` 内 `copy_from_slice`）が完了してから復帰するので、
+            // このまま両者を同じ区間として計測すると比較範囲がずれる（未完了 H2D の残り待機が後続の区間 2
+            // `download()` へ混入する）。ストリーム同期をここで挟み、upload 完了までを upload_s に含める。
             device
                 .stream()
                 .synchronize()

@@ -65,13 +65,9 @@ impl Drop for PlacementFlagGuard {
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn with_host_view_matches_download_and_upload_source_bit_exact() {
-    // 既定並列度実行下では `with_host_view_matches_download_on_managed_
-    // placement`（プロセスグローバル `crate::placement` フラグを一時的に
-    // `true` へ切り替える）と並行実行されうる。本テストは `Device`
-    // 配置（`host_staging` 経由）を前提とするため、`false` 固定で
-    // 直列化する（codex-review 指摘: managed 配置テストのみがガードを
-    // 取得しており、他テストが並行して managed 配置へ切り替わりうる
-    // 競合を防ぐ）。
+    // 既定並列度実行下では `with_host_view_matches_download_on_managed_placement`（プロセスグローバル
+    // `crate::placement` フラグを一時的に `true` へ切り替える）と並行実行されうる。本テストは `Device` 配置
+    // （`host_staging` 経由）を前提とするため、`false` 固定で直列化する。
     let _guard = PlacementFlagGuard::acquire(false);
     let device =
         CudaDevice::new(0).expect("CUDA device 0 must be available on ignored test runner");
@@ -283,26 +279,17 @@ fn with_host_view_matches_download_on_managed_placement() {
     );
 }
 
-/// codex-review 指摘（イシュー #1336）の経緯: 当時の本番既定
-/// [`HostStagingKind::Pageable`] のみが `with_host_view` の通常経路を
-/// 通り、`Pinned`（page-locked・WRITECOMBINED）経路は実機テスト・A/B
-/// 比較のいずれからも到達できていなかった（現在は `Pinned` が本番既定
-/// ・イシュー #1478）。本テストは `CudaMemory::with_host_view_using_kind`
-/// （`internal-diagnostics` feature 限定の診断専用入口）を介して両種別を
-/// 明示的に選び、`download()` および互いの結果と bit 完全一致することを
-/// 確認する（`Pinned` 経路が実際に driver へ到達し、かつ両種別が同じ
-/// D2H 内容を返すことの直接検証。tolerance は使わない）。
+/// `with_host_view` の経路は種別ごとに分かれ、`Pinned`（page-locked・WRITECOMBINED。本番既定・#1478）経路は
+/// 通常の実機テスト・A/B 比較から到達できない。本テストは `CudaMemory::with_host_view_using_kind`
+/// （`internal-diagnostics` feature 限定の診断専用入口）で両種別を明示的に選び、`download()` および互いの結果と
+/// bit 完全一致することを確認する（`Pinned` 経路が実際に driver へ到達し、両種別が同じ D2H 内容を返すことの
+/// 直接検証。tolerance は使わない）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn with_host_view_using_kind_pinned_matches_pageable_and_download_bit_exact() {
-    // codex-review P2／Cursor Bugbot Medium 指摘（イシュー #1336）:
-    // 本テストのみ `PlacementFlagGuard::acquire(false)` を取得しておらず、
-    // `managed_placement_real_device_test.rs` 等の並行実行で managed
-    // 配置フラグが `true` に切り替わると `mem.upload` の配置先が
-    // `Managed` へすり替わり、本来検証したい `Device` 配置（`Pinned`／
-    // `Pageable` 経路）が空振りする恐れがあった。他の `#[test]`（本
-    // ファイル冒頭の各テスト）と同じくフラグを `false` に固定して
-    // 直列化する。
+    // `PlacementFlagGuard::acquire(false)` で managed 配置フラグを `false` に固定して直列化する。取得しないと
+    // `managed_placement_real_device_test.rs` 等との並行実行でフラグが `true` に切り替わり、`mem.upload` の配置先が
+    // `Managed` へすり替わって本来検証したい `Device` 配置（`Pinned`／`Pageable` 経路）が空振りする。
     let _guard = PlacementFlagGuard::acquire(false);
     let device =
         CudaDevice::new(0).expect("CUDA device 0 must be available on ignored test runner");

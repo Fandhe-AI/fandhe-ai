@@ -1,23 +1,16 @@
-//! イシュー #1766: `BackendOps::im2col`／`col2im`（Conv2d の im2col+GEMM
-//! 展開・畳み戻し。設計 `docs/conv-ops-design.md` §1766）の CPU-CUDA
-//! 数値一致検証。
+//! `BackendOps::im2col`／`col2im`（Conv2d の im2col+GEMM 展開・畳み戻し。設計 `docs/conv-ops-design.md` §1766。
+//! イシュー #1766）の CPU-CUDA 数値一致検証。
 //!
-//! `constant_pad_parity.rs`（#1756）・`scan_parity.rs`（#1740）と同じ
-//! 構成方針を踏襲する: 環境適応スモーク（属性なし。通常 CI で実行し、
-//! CUDA 非搭載環境では `BackendError::CudaUnavailable` を確認して
-//! panic しないことのみ検証。デバイス初期化より前に返る shape 検査
-//! 経路は GPU 有無に依らず検証する）と、実機必須の形状網羅
-//! （`#[ignore]`。DGX Spark GB10 等）を分離する。
+//! `constant_pad_parity.rs`・`scan_parity.rs` と同じ構成: 環境適応スモーク（属性なし。通常 CI で実行し、CUDA 非搭載環境では
+//! `BackendError::CudaUnavailable` を確認して panic しないことのみ検証。デバイス初期化より前に返る shape 検査経路は
+//! GPU 有無に依らず検証する）と、実機必須の形状網羅（`#[ignore]`。DGX Spark GB10 等）を分離する。
 //!
-//! **契約**: `im2col` は算術を含まない純粋なコピー演算のため
-//! **bit 完全一致**（`constant_pad_parity.rs::assert_bits_eq` と同じ
-//! 判定ヘルパーを用いる）。`col2im` は `double`（CUDA ネイティブ）
-//! アキュムレータの逐次加算・1 回 `f32` downcast で CPU 参照実装
-//! （`backend-cpu::im2col::col2im` の `f64` 逐次和・1 回 downcast）と
-//! **bit 完全一致**（`.claude/rules/coding-rust.md` 数値契約節・
-//! `scan_parity.rs` と同型の契約）。
+//! 契約: `im2col` は算術を含まない純粋なコピー演算のため **bit 完全一致**（`constant_pad_parity.rs::assert_bits_eq` と
+//! 同じ判定ヘルパー）。`col2im` は `double`（CUDA ネイティブ）アキュムレータの逐次加算・1 回 `f32` downcast で
+//! CPU 参照実装（`backend-cpu::im2col::col2im` の `f64` 逐次和・1 回 downcast）と **bit 完全一致**
+//! （`.claude/rules/coding-rust.md` 数値契約節・`scan_parity.rs` と同型）。
 //!
-//! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
+//! 実行（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --test im2col_col2im_parity -- --ignored --nocapture
@@ -51,16 +44,11 @@ fn assert_bits_eq(label: &str, actual: &[f32], expected: &[f32]) {
     }
 }
 
-/// `data` の全要素の `to_bits()` を FNV-1a 相当で fold した診断用
-/// チェックサムを `<label>.fold_bits=<hex>` 形式で 1 行出力する
-/// （`mse_backward_bench.rs::fold_bits`・
-/// `facade/tests/nn_conv_backend_parity.rs::print_fold_bits` と同一の
-/// FNV-1a fold。PR #1882 レビュー指摘: 実機ランブックの run-to-run
-/// 決定性チェック〈README「事前登録判定規則」4)〉が `bits=`／
-/// `fold_bits=` 行を `grep` で抽出して 2 回起動を `diff` する設計の
-/// ため、抽出対象の行が 1 件も無いと空の抽出結果同士が自明に一致し
-/// 起動間の変化を検出できない。本関数の呼び出しにより各ケースへ
-/// 必ず 1 行以上の抽出対象を作る）。
+/// `data` の全要素の `to_bits()` を FNV-1a 相当で fold した診断用チェックサムを `<label>.fold_bits=<hex>` 形式で
+/// 1 行出力する（`mse_backward_bench.rs::fold_bits`・`facade/tests/nn_conv_backend_parity.rs::print_fold_bits` と
+/// 同一の FNV-1a fold）。実機ランブックの run-to-run 決定性チェック（README「事前登録判定規則」4)）は
+/// `bits=`／`fold_bits=` 行を `grep` で抽出して 2 回起動を `diff` するため、抽出対象が 1 件も無いと空同士が
+/// 自明に一致して起動間の変化を検出できない。本関数で各ケースに必ず 1 行以上の抽出対象を作る。
 fn print_fold_bits(label: &str, data: &[f32]) {
     let mut acc: u64 = 0xcbf29ce484222325; // FNV-1a 相当の固定初期値（診断専用・暗号用途ではない）
     for &v in data.iter() {

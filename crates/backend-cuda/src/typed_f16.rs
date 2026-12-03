@@ -213,9 +213,7 @@ mod tests {
     /// `BackendError::ShapeMismatch` を返す（`gemm` の shape 検証と
     /// 同じ「driver 呼び出し前に事前検証」契約）。ここでは戻り値の
     /// `Result` を実際に検査し、shape 検証が構造的に効いていることを
-    /// 確認する（以前は 7 演算すべての戻り値を `_ =` で握り潰しており、
-    /// shape 検証欠落や常時エラー化を検出できなかった。#1797 codex-review
-    /// 指摘の是正）。
+    /// 確認する。
     #[test]
     fn add_mul_reject_shape_mismatch_before_touching_driver() {
         let ops = CudaBackendOps::new(0);

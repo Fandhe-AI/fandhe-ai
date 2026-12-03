@@ -1,36 +1,23 @@
-//! イシュー #1122 診断専用テスト: `CudaMmaTf32Gemm::run_tf32`（生
-//! `mma.sync`(m16n8k8) 経路。`tests/gemm_mma_tf32.rs`）・
-//! `CudaGemm::run_wmma_tf32`（staged 経路。`tests/mma_tf32_vs_wmma_tf32_staged.rs`）
-//! の両方で GB10 実機の `assert_parity`（厳密ゼロ fail）が FAIL する原因を、
-//! 「TF32 丸め誤差」と「機能欠陥（フラグメントマッピング等）」のどちらに
-//! 起因するかで切り分けるための診断テスト。
+//! 診断専用テスト（#1122）: `CudaMmaTf32Gemm::run_tf32`（生 `mma.sync`(m16n8k8) 経路。`tests/gemm_mma_tf32.rs`）と
+//! `CudaGemm::run_wmma_tf32`（staged 経路。`tests/mma_tf32_vs_wmma_tf32_staged.rs`）の両方で GB10 実機の
+//! `assert_parity`（厳密ゼロ fail）が FAIL する原因を、「TF32 丸め誤差」と「機能欠陥（フラグメントマッピング等）」の
+//! どちらに起因するかで切り分ける。
 //!
-//! **本ファイルは受け入れ判定には使わない**（`.claude/rules/coding-rust.md`
-//! 「TF32/f16 Tensor Core 経路の parity テスト判定方式」の対象外）。
-//! `#[ignore]` 実機依存の `--nocapture` 前提のダンプ出力のみを提供し、
-//! 既存の tolerance 定数・カーネル・既存テストは一切変更しない。
+//! **受け入れ判定には使わない**（`.claude/rules/coding-rust.md`「TF32/f16 Tensor Core 経路の parity テスト判定方式」の
+//! 対象外）。`#[ignore]` 実機依存で `--nocapture` 前提のダンプ出力のみを提供し、既存の tolerance 定数・カーネル・
+//! 既存テストは変更しない。
 //!
-//! ## 切り分けロジック
+//! 切り分け: 両カーネルとも入力 A/B を `wmma::__float_to_tf32`（PTX `cvt.rna.tf32.f32` 相当。仮数部下位 13 bit を
+//! round-to-nearest-away で切り捨てる）で丸めてから積和する（`kernels_mma_tf32.rs` の
+//! `CONVERT_A_STAGE_GROUP`/`CONVERT_B_STAGE_GROUP` マクロ）。そこでホスト側で A/B を同じ TF32 RNA 丸めへ事前に丸めてから
+//! CPU 参照（`matmul_reference_fma`）を計算すれば、GPU が「TF32 丸め済み入力に対し機能的に正しい積和」をしている限り、
+//! GPU 出力との差は f32 累算順序差レベル（相対誤差 1e-6 程度以下）に縮むはずである。
 //!
-//! 両カーネルとも入力 A/B を `wmma::__float_to_tf32`（PTX `cvt.rna.tf32.f32`
-//! 相当。仮数部下位 13 bit を round-to-nearest-away で切り捨てる）で丸めて
-//! から積和する（`crates/backend-cuda/src/kernels_mma_tf32.rs` の
-//! `CONVERT_A_STAGE_GROUP`/`CONVERT_B_STAGE_GROUP` マクロ参照）。
+//! - (a) に比べ (b) の乖離が大幅に小さければ「TF32 丸め由来」（既存の複合判定 tolerance が TF32 丸め誤差を吸収しきれていないだけ）。
+//! - (b) でも大きな乖離が残るなら「機能欠陥」（丸め以外の要因）。
 //!
-//! よって、ホスト側で A/B を同じ TF32 RNA 丸めへ事前に丸めてから CPU 参照
-//! （`matmul_reference_fma`）を計算すれば、GPU 側が「TF32 丸め済みの入力に
-//! 対して機能的に正しい積和をしている」場合、GPU 出力と
-//! 「TF32 丸め済み入力の CPU 参照」との差は f32 累算順序差レベル
-//! （相対誤差 1e-6 程度以下）に縮小するはずである。
-//!
-//! - (a) と比べて (b) の乖離が大幅に小さければ「TF32 丸め由来」
-//!   （既存の複合判定 tolerance が TF32 丸め誤差を吸収しきれていないだけ）
-//! - (b) でも大きな乖離が残るなら「機能欠陥」（丸め以外の要因）
-//!
-//! 加えて mma.sync 経路と staged 経路の直接比較 (d) と、fail 要素の
-//! 座標・`row%16`/`col%8` ヒストグラム（mma.sync の m16n8k8 フラグメント
-//! 境界への偏り検出用）を出力し、機能欠陥だった場合に原因箇所（フラグメント
-//! マッピング等）を絞り込む手がかりにする。
+//! 加えて mma.sync 経路と staged 経路の直接比較 (d) と、fail 要素の座標・`row%16`/`col%8` ヒストグラム
+//! （m16n8k8 フラグメント境界への偏り検出用）を出力し、機能欠陥の場合の原因箇所の手がかりにする。
 
 use fandhe_ai_backend_cpu::{CompareReport, compare, matmul_reference_fma};
 use fandhe_ai_backend_cuda::{CudaDevice, CudaGemm, CudaMmaTf32Gemm};
@@ -255,11 +242,9 @@ fn mma_tf32_triage_dump() {
     );
 }
 
-/// `TRIAGE_ROW` 機械可読プレフィックス付きで 1 行出力する
-/// （`test=<元テスト名> shape=MxNxK seed=<seed>` の後に `compare` 統計を
-/// 続ける。baseline 非後退方式〈`docs/spec/04-requirements.md` REQ-2
-/// 2026-09-02 追記〉への再割り当て提案に必要な全形状の実測値を、
-/// grep 可能な単一行フォーマットで残す）。
+/// `TRIAGE_ROW` 機械可読プレフィックス付きで 1 行出力する（`test=<元テスト名> shape=MxNxK seed=<seed>` の後に
+/// `compare` 統計を続ける。baseline 非後退方式〈`docs/spec/04-requirements.md` REQ-2 の追記〉への再割り当て
+/// 提案に必要な全形状の実測値を、grep 可能な単一行フォーマットで残す）。
 fn print_triage_row(test_name: &str, m: u32, n: u32, k: u32, seed: u64, report: &CompareReport) {
     println!(
         "TRIAGE_ROW test={test_name} shape={m}x{n}x{k} seed={seed} \
@@ -321,9 +306,8 @@ fn mma_vs_staged_report(
     compare(&c_mma, &c_staged).expect("compare: mma/staged lengths must match by construction")
 }
 
-/// baseline 非後退方式（`docs/spec/04-requirements.md` REQ-2 2026-09-02
-/// 追記）への再割り当て提案に必要な、全形状・全シードの実測値を
-/// `TRIAGE_ROW` 形式で出力する診断テスト（`assert_parity` の厳密ゼロ fail
+/// baseline 非後退方式（`docs/spec/04-requirements.md` REQ-2 の追記）への再割り当て提案に必要な、
+/// 全形状・全シードの実測値を `TRIAGE_ROW` 形式で出力する診断テスト（`assert_parity` の厳密ゼロ fail
 /// 判定は使わず、全ケースを最後まで走らせて統計のみ収集する）。
 ///
 /// 1・2 は既存の 2 テストと**形状リスト・シード規則を完全一致**させる
@@ -424,9 +408,8 @@ fn mma_tf32_triage_all_shapes() {
     // `run_tf32` は整列制約 `n % 4 == 0 && k % 4 == 0` を要求する
     // （`kernels_mma_tf32.rs`「整列制約」）ため、1×1×1 等の不整列形状は
     // 起動拒否（`InvalidShape`）となり探索対象にならない。整列を満たす
-    // 最小形状 4×4×4 から列挙する（GB10 実測: 4×4×4 でも K=4 の累算で
-    // 非ゼロ fail が残るため、mma vs CPU 参照に厳密ゼロ fail 成立形状は
-    // ない。codex-review／Bugbot 指摘対応）。
+    // 最小形状 4×4×4 から列挙する（GB10 実測: 4×4×4 でも K=4 の累算で非ゼロ fail が残るため、
+    // mma vs CPU 参照に厳密ゼロ fail 成立形状はない）。
     let minimal_shapes: &[(u32, u32, u32)] = &[(4, 4, 4), (4, 4, 8), (16, 8, 8)];
     for &(m, n, k) in minimal_shapes {
         for seed in 7001..=7005u64 {

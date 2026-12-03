@@ -1,68 +1,27 @@
-//! H2D pinned staging（[`fandhe_ai_backend_cuda::set_pinned_h2d_enabled`]。
-//! イシュー #1585・`docs/perf/cuda-h2d-pinned-staging.md` §3「Layer B
-//! （改善根拠）」）の H2D 単体マイクロ A/B ハーネス（**計測専用・本番
-//! 非変更**。`host_view_staging_readout_ab_1336.rs`〈D2H 側の対称〉と
-//! 同じ位置づけ）。
+//! H2D pinned staging（[`fandhe_ai_backend_cuda::set_pinned_h2d_enabled`]。イシュー #1585・
+//! `docs/perf/cuda-h2d-pinned-staging.md` §3「Layer B（改善根拠）」）の H2D 単体マイクロ A/B ハーネス
+//! （**計測専用・本番非変更**。`host_view_staging_readout_ab_1336.rs`〈D2H 側の対称〉と同じ位置づけ）。
 //!
-//! ## 2 腕（同一プロセス内・N ごとに固定順序）
+//! 2 腕（同一プロセス内・N ごとに固定順序）:
+//! - `pageable`: `set_pinned_h2d_enabled(false)`。`upload` が `host_staging::upload_new` の早期分岐経由で
+//!   `stream.clone_htod` をそのまま呼ぶ経路（導入前と bit 同一）。
+//! - `pinned_staged`: `set_pinned_h2d_enabled(true)`。`upload` が `H2dStagingCache` 経由の pinned ステージング
+//!   バッファ（`PinnedHostSlice`）へ同期コピーしてから `clone_htod` へ渡す経路（`crate::host_staging`「H2D 用ステージング」節）。
 //!
-//! - `pageable`: [`set_pinned_h2d_enabled`]`(false)`。`MemoryOps::upload`
-//!   が `host_staging::upload_new` の早期分岐経由で `stream.clone_htod`
-//!   をそのまま呼ぶ経路（導入前と経路・出力とも bit 同一）。
-//! - `pinned_staged`: [`set_pinned_h2d_enabled`]`(true)`。同じ
-//!   `MemoryOps::upload` が `H2dStagingCache` 経由の pinned ステージング
-//!   バッファ（`PinnedHostSlice`）へ同期コピーしてから `clone_htod` へ
-//!   渡す経路（`crate::host_staging` モジュール「H2D 用ステージング」
-//!   節）。
+//! 1 反復は「upload 発行 → `stream.synchronize()`」（同 doc §3「H2D 単体」）。`upload` は非同期投入契約
+//! （`docs/backend-cuda-async-execution-design.md` §4）なので、`CudaDevice::stream()`（`internal-diagnostics` 限定）で
+//! 明示的に `synchronize()` する。`pinned_staged` 腕の最初の 1 回（キャッシュ miss・新規 `cuMemHostAlloc`）は cold 計測として
+//! 先に切り出し（`host_view_staging_readout_ab_1336.rs::measure_with_cold` と同型）、`bench_harness::run` の warmup・計測回は
+//! hit 経路に乗せる。各腕・各 N で読み戻しの bit 同一を畳み込み値（`fold_bits`）で確認し（要素ごとの厳密比較は
+//! `pinned_h2d_real_device.rs`）、`pinned_staged` 腕では `h2d_staging_stats` で計測区間中の hit も検証する。
 //!
-//! いずれも **「upload 発行 → `stream.synchronize()`」を 1 反復**として
-//! 計測する（`docs/perf/cuda-h2d-pinned-staging.md` §3 の規則「H2D 単体
-//! （発行＋`synchronize`）」）。`MemoryOps::upload` 自体はホストを
-//! ブロックしない非同期投入契約（`docs/backend-cuda-async-execution-
-//! design.md` §4 の表「`MemoryOps::upload`」行）のため、投入だけでは
-//! デバイス側の完了を計測できない。本ハーネスは
-//! `CudaDevice::stream()`（`internal-diagnostics` feature 限定の診断
-//! 専用アクセサ）経由で明示的に `synchronize()` を呼び、投入から完了
-//! までを 1 反復の所要時間とする。
-//!
-//! ウォームアップは [`bench_harness::run`] 自身が内部で行う
-//! （`config.warmup` 回。呼び出しが返った時点で計測対象処理が完了して
-//! いることを前提とするプロトコル）。ただし `pinned_staged` 腕の
-//! **最初の 1 回**（`H2dStagingCache` の miss・新規 `cuMemHostAlloc`）は
-//! `bench_harness::run` 自身の内部ウォームアップよりも前に個別の
-//! cold 計測として切り出す（`host_view_staging_readout_ab_1336.rs::
-//! measure_with_cold` と同型）。これにより `bench_harness::run` が実行
-//! する warmup 回・計測回はすべて同一 numel の 2 回目以降の呼び出しと
-//! なり、`H2dStagingCache` の再利用（hit）経路に確実に乗る。
-//!
-//! 各腕・各 N で読み戻し結果（`mem.upload` → `mem.download`）が
-//! bit 同一であることを畳み込み値（`to_bits()` の XOR 畳み込み）で
-//! 確認する（`fold_bits`。`host_view_staging_readout_ab_1336.rs` と同じ
-//! 副次検証で、厳密な要素ごと比較は `pinned_h2d_real_device.rs` が担う）。
-//! `pinned_staged` 腕では `H2dStagingCache` の統計（`h2d_staging_stats`。
-//! `internal-diagnostics` feature 限定）から、計測区間中に hit が
-//! 発生していること（キャッシュ再利用経路に実際に乗ったこと）も検証
-//! する。
-//!
-//! ## 実機前提・実行コマンド
-//!
-//! 通常 CI（GitHub ホステッド・CUDA 実機なし）では実行されない
-//! `#[ignore]` 分離テスト。`internal-diagnostics` feature 必須
-//! （`CudaDevice::stream`／`CudaMemory::h2d_staging_stats` が同 feature
-//! 限定。`Cargo.toml` の `[[test]]` エントリ参照）。
+//! 実機前提: 通常 CI では実行されない `#[ignore]` 分離テストで、`internal-diagnostics` feature 必須。`--release`・
+//! `--test-threads=1` 必須（`set_pinned_h2d_enabled` はプロセスグローバル `AtomicBool`で、`FlagGuard` は別バイナリの同時実行を直列化しない）。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --features internal-diagnostics \
 //!     --test pinned_h2d_upload_ab_1585 -- --ignored --nocapture --test-threads=1
 //! ```
-//!
-//! `--release` 必須（他 A/B ハーネスと同じく最適化なしのビルドは
-//! 相対比較の意味を失わせる）。`--test-threads=1` 必須（`set_pinned_
-//! h2d_enabled` はプロセスグローバル `AtomicBool` のため、`cargo test`
-//! の既定並列実行下では他テストと相互干渉しうる。`FlagGuard` が
-//! テスト内での直列化・原状復帰を担うが、プロセス内の他バイナリ実行
-//! （同時に走る別 `#[ignore]` テスト）とは独立しないため直列実行を
-//! 前提とする）。
 
 use std::time::Instant;
 
@@ -212,17 +171,11 @@ fn measure_with_cold(
             .stream()
             .synchronize()
             .expect("stream.synchronize() must succeed after upload on real hardware");
-        // 戻り値を捨てると release 最適化で「発行＋synchronize」全体が
-        // 除去されうる（`host_view_staging_readout_ab_1336.rs` codex-review
-        // P1・Cursor Bugbot 指摘の再発防止。`bench_harness::run` 自身は
-        // クロージャの呼び出しのみを `black_box` で保護し、クロージャ
-        // 内部の計算過程までは保護しない契約——`protocol.rs::run` の
-        // ドキュメンテーションコメント参照）。呼び出し側の責務として
-        // `buf` を `black_box` に渡し、計測対象（デバイス確保・H2D・
-        // synchronize）を保護する。`buf` はクロージャのスコープ終了時に
-        // drop（デバイスメモリ解放）される。次反復の `upload` は新規
-        // デバイス確保を伴うため「発行（alloc+H2D）＋synchronize」という
-        // 規則どおり計測対象に含める。
+        // 戻り値を捨てると release 最適化で「発行＋synchronize」全体が除去されうる。`bench_harness::run` は
+        // クロージャの呼び出しのみを `black_box` で保護し内部の計算過程までは保護しない契約（`protocol.rs::run` doc 参照）
+        // なので、`buf` を `black_box` に渡して計測対象（デバイス確保・H2D・synchronize）を保護する。`buf` はクロージャの
+        // スコープ終了時に drop（デバイスメモリ解放）され、次反復の `upload` は新規デバイス確保を伴うため
+        // 「発行（alloc+H2D）＋synchronize」の規則どおり計測対象に含める。
         std::hint::black_box(buf);
     })
     .expect("phase measurement must satisfy TASK-8.1 protocol");

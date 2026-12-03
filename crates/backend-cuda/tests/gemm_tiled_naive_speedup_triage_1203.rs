@@ -1,45 +1,18 @@
-//! `gemm_tiled.rs::tiled_f32_outperforms_naive_at_4096` の新規 FAIL
-//! （speedup=0.235x。#1162 の GB10 実機 sweep・`--test-threads=1` 直列条件）
-//! を切り分けるための診断専用テスト群（イシュー #1203）。
+//! `gemm_tiled.rs::tiled_f32_outperforms_naive_at_4096` の FAIL（speedup=0.235x。#1162 の GB10 実機 sweep・
+//! `--test-threads=1` 直列条件）を切り分けるための診断専用テスト群（イシュー #1203）。
 //!
-//! ## 位置づけ・引き継ぎ元
-//!
-//! `docs/backend-cuda-real-device-testing.md` §5.1（2026-08-10）は同テストの
-//! FAIL を「同一バイナリ内並列実行による GPU 時間分割」と結論づけていたが、
-//! #1162 は `--test-threads=1` 直列条件で FAIL しており、その説明では今回の
-//! 事象を説明できない。`run_naive_f32`／`run_tiled_f32` は
-//! `crates/backend-cuda/src/gemm.rs::run_f32_kernel` を共有ホスト経路として
-//! 使う（差分はカーネルハンドルと `LaunchConfig` のみ）ため、4.2 倍の差の
-//! 発生源は次の 2 つに限られる:
-//!
-//! - **(a)** tiled カーネル自体（cp.async パイプライン化・#1137/#1164/#1344
-//!   の 128×64 結線）が 4096 で遅い
-//! - **(b)** 共有ホスト経路（H2D／プール確保／readback）が「64 MiB D2H
-//!   二峰性の slow モード」（`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md`
-//!   §11。M=N=K=4096・f32 は 1 行列 64 MiB で該当範囲）に tiled 側の計測
-//!   中だけ入った（環境要因）
-//!
-//! 本ファイルはこの 2 つを分離するための計測のみを行う（**結論を先取り
-//! しない**）。切り分け結果・判定は `docs/perf/cuda-gemm-tiled-naive-speedup-4096-triage.md`
-//! にまとめる。
-//!
-//! ## 対策コードを含まない・本番非変更
-//!
-//! 本ファイルは**計測・記録専用**。`crates/backend-cuda/src/**` の
-//! プロダクションコードは一切変更しない。assert は「実行成功・形状」の
-//! みに限り、性能アサーションは持たない（判定は診断出力を人間・後続
-//! セッションが読んで行う）。
-//!
-//! ## 実機前提・feature ゲート
-//!
-//! `run_tiled_f32_classic`（`internal-diagnostics` feature 限定。
-//! `gemm.rs` 参照）を使う診断 (3) を含むため、本ファイル全体を
-//! `internal-diagnostics` feature 限定にする（`Cargo.toml` の
-//! `required-features` エントリ参照。他の `*_1203` 系ファイルと同様、
-//! `cargo test --workspace`（feature 未指定）では対象外としてスキップ
-//! され、`cargo test --all-features` でのみビルド・実行される）。
-//! 通常 CI（GitHub ホステッド・CUDA 実機なし）では `#[ignore]` により
-//! 実行されない。
+//! - 位置づけ: `docs/backend-cuda-real-device-testing.md` §5.1 は同テストの FAIL を「同一バイナリ内並列実行による
+//!   GPU 時間分割」としていたが、直列条件の FAIL は説明できない。`run_naive_f32`／`run_tiled_f32` は
+//!   `crates/backend-cuda/src/gemm.rs::run_f32_kernel` を共有ホスト経路とする（差分はカーネルハンドルと `LaunchConfig`
+//!   のみ）ため、4.2 倍の差の発生源は次の 2 つに限られる。(a) tiled カーネル自体（cp.async パイプライン化・128×64 結線）が
+//!   4096 で遅い。(b) 共有ホスト経路（H2D／プール確保／readback）が「64 MiB D2H 二峰性の slow モード」
+//!   （`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` §11。M=N=K=4096・f32 は 1 行列 64 MiB で該当）に
+//!   tiled 側の計測中だけ入った（環境要因）。本ファイルは**結論を先取りせず**この 2 つを分離する計測のみを行い、
+//!   判定は `docs/perf/cuda-gemm-tiled-naive-speedup-4096-triage.md` にまとめる。
+//! - 計測・記録専用: `crates/backend-cuda/src/**` は変更せず、assert は「実行成功・形状」のみ（性能判定は診断出力を読んで行う）。
+//! - 実機前提: `run_tiled_f32_classic`（`internal-diagnostics` 限定）を使う診断 (3) を含むため、ファイル全体を同 feature
+//!   限定にする（`Cargo.toml` の `required-features`。`cargo test --all-features` でのみ実行）。通常 CI では `#[ignore]`。
+//!   `--release`・`--test-threads=1` 必須（#1162 と同じ計測条件）。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --locked \
@@ -47,8 +20,6 @@
 //!     --test gemm_tiled_naive_speedup_triage_1203 \
 //!     -- --ignored --nocapture --test-threads=1
 //! ```
-//!
-//! `--release`・`--test-threads=1` 必須（#1162 と同じ計測条件を揃える）。
 
 #![cfg(feature = "internal-diagnostics")]
 
@@ -87,13 +58,10 @@ fn eprint_samples(label: &str, samples: &[f64]) {
     );
 }
 
-/// `run_tiled_f32` は pipeline カーネルの `new` 時コンパイル失敗時
-/// （cp.async 非対応環境・sm_80 未満等）に classic 版へ fail-closed で
-/// フォールバックする（`run_tiled_f32` doc コメント）。診断 (1)・(2) は
-/// `run_tiled_f32` を「本番 pipeline 経路」の代表として naive と対比
-/// するため、この計測前に実際の分岐先を確認しないと、フォールバック
-/// 環境では意図せず classic 同士の比較になり「pipeline 対 classic」と
-/// 誤表示しうる（codex-review P2 指摘・PR #1428）。
+/// `run_tiled_f32` は pipeline カーネルの `new` 時コンパイル失敗時（cp.async 非対応環境・sm_80 未満等）に
+/// classic 版へ fail-closed でフォールバックする（`run_tiled_f32` doc）。診断 (1)・(2) は `run_tiled_f32` を
+/// 「本番 pipeline 経路」の代表として naive と対比するため、計測前に実際の分岐先を確認しないと
+/// フォールバック環境で classic 同士の比較を「pipeline 対 classic」と誤表示しうる。
 ///
 /// 分岐が `TiledF32Kernel::Pipeline` でなければ診断を中止する
 /// （`expect` で panic させ、`tiled_pipeline_available`／

@@ -1,61 +1,19 @@
 //! `wmma_f16_opt` の性能外れ値（イシュー #1123）切り分け用の診断専用テスト。
+//! `tests/dispatch_boundary.rs::large_shape_mma_pipeline_vs_wmma_tflops_record`（転送込み計測）の GB10 実機実測で、
+//! dim=4096 に転送のみ 0.263 s／0.275 s に対し wmma 合算 0.30 s・mma 合算が 1 回目 0.0185 s・2 回目 0.260 s という
+//! **二峰性**が観測された（dim=2048 は wmma_f16_opt 3.60 ms・mma_sync_f16 0.80 ms）。この外れ値が (a) カーネル本体の
+//! 性能問題か、(b) 転送・アロケーション側（`cuMemAllocAsync` プールのトリム等）に起因するプロトコル外要因かを、次で切り分ける。
 //!
-//! ## 位置づけ
+//! 1. **カーネル単体**: H2D/D2H・バッファ確保を計測外に置き、`launch_f16` + `stream.synchronize()` のみを計測ループに含める
+//!    （`CudaWmmaGemm`〈`gemm_wmma.rs`〉・`CudaMmaGemm`〈`gemm_mma.rs`〉の常駐バッファ API。同期契約は
+//!    `docs/backend-cuda-async-execution-design.md`「launch → synchronize で囲む」）。
+//! 2. **転送込み**（既存 `run_f16` と同一。比較用）と **転送のみ**（`tests/dispatch_boundary.rs::transfer_only_measurement` と
+//!    同型を連続 3 回計測して中央値を 3 つ並べる）。
 //!
-//! `tests/dispatch_boundary.rs::large_shape_mma_pipeline_vs_wmma_tflops_record`
-//! （転送込み計測。`CudaWmmaGemm::run_f16`／`CudaMmaGemm::run_f16` は毎回
-//! `clone_htod`×2・`alloc_zeros`・readback を行う）で GB10 実機実測
-//! （2026-09-03）を取ったところ、dim=2048 で wmma_f16_opt 3.60 ms・
-//! mma_sync_f16 0.80 ms（2 回とも同値で再現的）、dim=4096 では転送のみ
-//! 計測 0.263 s／0.275 s に対し wmma 合算 0.30 s・mma 合算が 1 回目
-//! 0.0185 s・2 回目 0.260 s という **二峰性** が観測された。この外れ値が
-//! (a) カーネル本体の性能問題か、(b) 転送・アロケーション側（`cudarc`
-//! の `cuMemAllocAsync` プールのトリムや unified memory のページ
-//! マッピング等）に起因するプロトコル外要因かを切り分けるため、本
-//! ファイルは以下を計測する:
-//!
-//! 1. **カーネル単体**（H2D/D2H・バッファ確保を計測外に置き、
-//!    `launch_f16` + `stream.synchronize()` のみを計測ループに含める。
-//!    `CudaWmmaGemm::upload_f16`／`alloc_output_f16`／`launch_f16`／
-//!    `download_f16`／`synchronize`〈#1013 で追加の常駐バッファ API。
-//!    `crates/backend-cuda/src/gemm_wmma.rs`〉、`CudaMmaGemm` の同名 API
-//!    〈`gemm_mma.rs`〉を使う。同期契約は `docs/
-//!    backend-cuda-async-execution-design.md`「launch → synchronize で
-//!    囲む」に従う）
-//! 2. **転送込み**（既存 `run_f16` と同一。比較用）
-//! 3. **転送のみ**（`tests/dispatch_boundary.rs::transfer_only_measurement`
-//!    と同型の実装を **連続 3 回** 計測し中央値を 3 つ並べる。二峰性が
-//!    転送・アロケーション側由来かを可視化する）
-//!
-//! wmma_f16_opt については、opt カーネルを強制する経路（`launch_f16`。
-//! opt 可用時は自動的に opt を選ぶ）に加え、基本版カーネルを強制する
-//! [`fandhe_ai_backend_cuda::CudaWmmaGemm::launch_f16_basic`]（本イシュー
-//! で追加した診断専用の最小 `pub` 入口。本番ディスパッチ〈`run_f16`／
-//! `launch_f16` の opt 優先フォールバック〉には影響しない）でも計測し、
-//! opt/basic の差を表示する。
-//!
-//! ## 診断専用であることの明記
-//!
-//! **本ファイルは実測記録・切り分け専用であり、性能下限（REQ-8）・
-//! ディスパッチ規則・カーネル選択ロジックの受け入れ判定には使わない**。
-//! 既存テスト・カーネル実装・複合判定の許容誤差はいずれも変更しない
-//! （`.claude/rules/coding-rust.md`）。
-//!
-//! `launch_f16_basic` は `internal-diagnostics` feature（既定 off）限定
-//! （PR #1132 codex-review P2 指摘対応: 診断専用ランチャーを恒久的な
-//! 公開 API として無条件公開しない。`gemm_wmma.rs::CudaWmmaGemm::
-//! launch_f16_basic` ドキュメンテーションコメント参照）のため、本テスト
-//! 自体も `Cargo.toml` の `[[test]]` セクションで `required-features =
-//! ["internal-diagnostics"]` を指定し、`cargo test --all-features`（CI の
-//! test ジョブ・`make test` が使うコマンド）でのみビルド・実行される
-//! （`tests/specialized_mma_parity.rs` と同じ契約）。
-//!
-//! ## 実機前提
-//!
-//! `tests/dispatch_boundary.rs` と同一の前提（compute capability 8.0
-//! 以降・NVRTC 搭載必須）の `#[ignore]` 分離テストであり、通常 CI
-//! （GitHub ホステッド・CUDA 実機なし）では実行されない
-//! （`.claude/rules/ci.md`「実機依存」）。
+//! 基本版を強制する診断専用入口 [`fandhe_ai_backend_cuda::CudaWmmaGemm::launch_f16_basic`]（`internal-diagnostics` 限定。
+//! 本番ディスパッチには影響しない）でも計測して opt/basic の差を表示する。実測記録・切り分け専用で、性能下限（REQ-8）・
+//! ディスパッチ規則・カーネル選択の受け入れ判定には使わない。`required-features = ["internal-diagnostics"]` の `#[ignore]`
+//! 分離テストで（cc 8.0 以降・NVRTC 搭載が前提）、通常 CI では実行されない。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --features internal-diagnostics \

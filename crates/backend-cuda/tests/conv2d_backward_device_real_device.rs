@@ -194,8 +194,8 @@ fn cases() -> Vec<Case> {
             bias: false,
             ..base("special values no bias")
         },
-        // `g` の offset が 4 の倍数でない。Pipeline になる形状は起動前に `Unsupported`（staging しない。
-        // 所有者決定 2026-11-28）、Classic のままの形状はホストと一致するため通る。
+        // `g` の offset が 4 の倍数でない。Pipeline になる形状は起動前に `Unsupported`（staging しない。所有者決定）、
+        // Classic のままの形状はホストと一致するため通る。
         Case {
             g_pre: 1,
             ..base("g misaligned 1")

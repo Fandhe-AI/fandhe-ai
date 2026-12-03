@@ -50,13 +50,10 @@ fn assert_wmma_tf32_parity(gemm: &CudaGemm, context: &str, seed: u64, m: u32, n:
 /// 環境でのみ小形状（32×32×32。WMMA ブロックタイル 1 個ぶん）で
 /// `assert_parity` による複合判定を実施する。
 ///
-/// レビュー指摘 #62 反映: `CudaGemm::new` は WMMA(TF32) カーネルのコンパイル
-/// 失敗を `Err` として早期 return せず `wmma_tf32_error` に退避する
-/// （`gemm.rs::CudaGemm::new` 参照）ため、`new` はここでは
-/// `NvrtcUnavailable` 以外で失敗しない。WMMA(TF32) 固有の失敗
-/// （`<mma.h>` 未解決・compute capability 8.0 未満）は `run_wmma_tf32` の
-/// `CudaError::WmmaUnavailable` として表面化するため、`new` 成功後に
-/// `run_wmma_tf32` 側で早期 return を判定する。
+/// `CudaGemm::new` は WMMA(TF32) カーネルのコンパイル失敗を `Err` として早期 return せず `wmma_tf32_error` に退避する
+/// （`gemm.rs::CudaGemm::new` 参照）ため、`new` はここでは `NvrtcUnavailable` 以外で失敗しない。WMMA(TF32) 固有の失敗
+/// （`<mma.h>` 未解決・compute capability 8.0 未満）は `run_wmma_tf32` の `CudaError::WmmaUnavailable` として表面化するため、
+/// `new` 成功後に `run_wmma_tf32` 側で早期 return を判定する。
 #[test]
 fn wmma_tf32_parity_smoke_env_adaptive() {
     let device = match CudaDevice::new(0) {
@@ -84,12 +81,9 @@ fn wmma_tf32_parity_smoke_env_adaptive() {
     wmma_tf32_parity_or_skip(&gemm, "smoke 32x32x32", 1, 32, 32, 32);
 }
 
-/// `assert_wmma_tf32_parity` のスモークテスト専用版。WMMA(TF32) カーネルが
-/// `CudaGemm::new` 時点でコンパイル・ロードに失敗していた場合
-/// （`CudaError::WmmaUnavailable`。`<mma.h>` 未解決・compute capability 8.0
-/// 未満の環境）は early return 相当として何もせず戻る（レビュー指摘 #62）。
-/// naive/tiled は `new` の時点で既に使用可能であることが確定しているため
-/// 巻き添えにしない。
+/// `assert_wmma_tf32_parity` のスモークテスト専用版。WMMA(TF32) カーネルが `CudaGemm::new` 時点でコンパイル・ロードに
+/// 失敗していた場合（`CudaError::WmmaUnavailable`。`<mma.h>` 未解決・compute capability 8.0 未満の環境）は
+/// early return 相当として何もせず戻る。naive/tiled は `new` の時点で使用可能と確定しているため巻き添えにしない。
 fn wmma_tf32_parity_or_skip(gemm: &CudaGemm, context: &str, seed: u64, m: u32, n: u32, k: u32) {
     let mut rng = bench_harness::rng::Xorshift64Star::new(seed);
     let a = rng.fill_vec((m as usize) * (k as usize));
@@ -112,19 +106,13 @@ fn wmma_tf32_parity_or_skip(gemm: &CudaGemm, context: &str, seed: u64, m: u32, n
     fandhe_ai_backend_cpu::assert_parity(context, &c_gpu, &c_ref);
 }
 
-/// 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須の厳密ゼロ
-/// fail 判定テスト（イシュー #1106 案 A で対象形状を縮小）。
+/// 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須の厳密ゼロ fail 判定テスト（対象形状を縮小。#1106）。
 ///
-/// GB10 実機実測（2026-09-02 の診断ダンプ `wmma_tf32_parity_diagnostic_dump_issue_1106`。
-/// 修正確定に伴い削除済み）により、`assert_parity`（厳密ゼロ fail 判定）
-/// が実際に成立するのは 1×1×1（sub-K-tile。K 方向蓄積が発生せず TF32
-/// 丸め誤差が蓄積しない）のみと判明した。他の 7 形状（32×32×32・
-/// 64×64×64・128×128×128・512×512×512・64×96×128・17×23×19・33×31×65）は
-/// `ParityBaseline::BASELINES`（`ParityPath::WmmaTf32`）へ実測値付きで
-/// 移し、[`wmma_tf32_routed_path_baselines_do_not_regress`]（本ファイル
-/// 下部。公開 API `run_wmma_tf32` 経由の非後退監視）が検査する。
-/// tolerance 定数は変更していない（ユーザー承認 2026-09-02。詳細は
-/// `docs/perf/cuda-parity-baseline.md` §10.5）。
+/// GB10 実機実測により、`assert_parity`（厳密ゼロ fail 判定）が成立するのは 1×1×1（sub-K-tile。K 方向蓄積が
+/// 発生せず TF32 丸め誤差が蓄積しない）のみだった。他の 7 形状（32×32×32・64×64×64・128×128×128・512×512×512・
+/// 64×96×128・17×23×19・33×31×65）は `ParityBaseline::BASELINES`（`ParityPath::WmmaTf32`）へ実測値付きで置き、
+/// [`wmma_tf32_routed_path_baselines_do_not_regress`]（本ファイル下部。公開 API `run_wmma_tf32` 経由の非後退監視）が検査する。
+/// tolerance 定数は変更していない（ユーザー承認済み。詳細は `docs/perf/cuda-parity-baseline.md` §10.5）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須"]
 fn wmma_tf32_matches_reference_across_shapes() {
@@ -213,9 +201,7 @@ fn wmma_tf32_routed_path_baselines_do_not_regress() {
 
 /// `k == 0`（`num_k_tiles == 0` 経路。`kernels.rs` の
 /// `(k > 0) ? (k - 1) / WMMA_TF32_K_TILE + 1 : 0` 参照）で C が全 0 になる
-/// ことを確認する。`tests/gemm_tiled.rs::tiled_f32_zero_k_returns_all_zero`
-/// の WMMA(TF32) 版（レビュー指摘 #62: tiled 版には存在するのに WMMA(TF32)
-/// 版には対応するテストが無いという指摘への対応）。
+/// `tests/gemm_tiled.rs::tiled_f32_zero_k_returns_all_zero` の WMMA(TF32) 版。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須"]
 fn wmma_tf32_zero_k_returns_all_zero() {
@@ -233,8 +219,7 @@ fn wmma_tf32_zero_k_returns_all_zero() {
 /// m==0／n==0（`backend-cpu::gemm_naive` と同じ no-op 形状）で
 /// `run_wmma_tf32` を呼んでも CUDA 起動自体が発生せず（`gemm.rs` の
 /// `run_wmma_f32_kernel` 早期 return）、空の結果を返すことを実機で確認する。
-/// `tests/gemm_tiled.rs::tiled_f32_zero_dim_shape_returns_empty_without_launch`
-/// の WMMA(TF32) 版（レビュー指摘 #62）。
+/// `tests/gemm_tiled.rs::tiled_f32_zero_dim_shape_returns_empty_without_launch` の WMMA(TF32) 版。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須"]
 fn wmma_tf32_zero_dim_shape_returns_empty_without_launch() {

@@ -1,24 +1,16 @@
-//! WMMA(TF32) opt-staged（cp.async 多段パイプライン・fragment 先読み。
-//! イシュー #500）GEMM の CPU-CUDA 数値一致回帰テスト。
+//! WMMA(TF32) opt-staged（cp.async 多段パイプライン・fragment 先読み。#500）GEMM の CPU-CUDA 数値一致回帰テスト。
 //!
-//! `tests/gemm_wmma_tf32_opt.rs`（#63）と同じ方針で、判定式・閾値は
-//! `fandhe_ai_backend_cpu::assert_parity`（統一複合判定「相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満」の唯一の実体）に一本化し、ここでローカル複製しない
+//! `tests/gemm_wmma_tf32_opt.rs`（#63）と同じ方針で、判定式・閾値は `fandhe_ai_backend_cpu::assert_parity`
+//! （統一複合判定「相対誤差 1e-3 未満または絶対誤差 1e-5 未満」の唯一の実体）に一本化し、ここでローカル複製しない
 //! （`.claude/rules/coding-rust.md`）。
 //!
-//! **公開 API との関係**: `CudaGemm::run_wmma_tf32` は staged カーネルが
-//! `CudaGemm::new` 時点でコンパイル・ロードに成功し、かつ cp.async 16
-//! バイト整列条件（`n % 4 == 0 && k % 4 == 0`）を満たす形状であれば自動的に
-//! staged 経路を選ぶ（`gemm.rs` 3 段選択方針。専用の切替 API は存在しない。
-//! REQ-11）。本ファイルは `run_wmma_tf32` を通じて staged カーネル固有の
-//! タイル境界（ブロックタイル 64、K タイル 16、cp.async ステージ 3）を
-//! 踏む整列形状（4 の倍数）を検証する。整列非対応形状（63×65×33 等）は
-//! `tests/gemm_wmma_tf32_opt.rs` が opt カーネル経由で引き続き検証する
-//! （本ファイルの対象外）。
-//!
-//! **実機依存の分離**: `tests/gemm_wmma_tf32_opt.rs` と同じ分岐パターン
-//! （環境適応スモークのみ通常 CI で実行、CUDA/NVRTC 非搭載環境では早期
-//! return で green）。
+//! - 公開 API との関係: `CudaGemm::run_wmma_tf32` は staged カーネルが `CudaGemm::new` 時点でコンパイル・ロードに成功し、
+//!   かつ cp.async 16 バイト整列条件（`n % 4 == 0 && k % 4 == 0`）を満たす形状なら自動的に staged 経路を選ぶ
+//!   （`gemm.rs` 3 段選択。専用の切替 API は無い。REQ-11）。本ファイルは staged 固有のタイル境界（ブロックタイル 64・
+//!   K タイル 16・cp.async ステージ 3）を踏む整列形状を検証し、整列非対応形状（63×65×33 等）は
+//!   `tests/gemm_wmma_tf32_opt.rs` が opt 経由で検証する。
+//! - 実機依存の分離: `tests/gemm_wmma_tf32_opt.rs` と同じ分岐パターン（環境適応スモークのみ通常 CI で実行、
+//!   CUDA/NVRTC 非搭載環境では早期 return で green）。
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaGemm};
 
@@ -91,23 +83,14 @@ fn wmma_tf32_staged_parity_smoke_env_adaptive() {
     }
 }
 
-/// 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須の厳密ゼロ
-/// fail 判定テスト（イシュー #1106 案 A で対象形状を縮小）。
+/// 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須の厳密ゼロ fail 判定テスト（対象形状を縮小。#1106）。
 ///
-/// GB10 実機実測（2026-09-02 の診断ダンプ
-/// `wmma_tf32_staged_parity_diagnostic_dump_issue_1106`。修正確定に伴い
-/// 削除済み）により、`assert_parity`（厳密ゼロ fail 判定）が実際に成立
-/// するのは 1×1×1（sub-K-tile）のみと判明した。他の 6 形状（64×64×64・
-/// 128×128×128・512×512×512・60×68×36・68×60×20・64×96×256）と旧
-/// `wmma_tf32_staged_k4096_stress`（512×512×4096・4096×4096×4096）は
-/// `ParityBaseline::BASELINES`（`ParityPath::WmmaTf32Staged`）へ実測値
-/// 付きで移し、`tests/parity_nonregression.rs::parity_baselines_do_not_regress`
-/// （`check_wmma_tf32_staged_baseline`。公開 API `run_wmma_tf32` 経由。
-/// この経路はもともと skip 対象ではないためコード変更なしで対象拡大
-/// 済み）が検査する。旧 `wmma_tf32_staged_k4096_stress` は全ケースが
-/// ここへ移管されたため削除した。tolerance 定数は変更していない
-/// （ユーザー承認 2026-09-02。詳細は `docs/perf/cuda-parity-baseline.md`
-/// §10.5）。
+/// GB10 実機実測により `assert_parity`（厳密ゼロ fail 判定）が成立するのは 1×1×1（sub-K-tile）のみだった。他の 6 形状
+/// （64×64×64・128×128×128・512×512×512・60×68×36・68×60×20・64×96×256）と K=4096 のストレス形状
+/// （512×512×4096・4096×4096×4096）は `ParityBaseline::BASELINES`（`ParityPath::WmmaTf32Staged`）へ実測値付きで置き、
+/// `tests/parity_nonregression.rs::parity_baselines_do_not_regress`（`check_wmma_tf32_staged_baseline`。公開 API
+/// `run_wmma_tf32` 経由）が検査する。tolerance 定数は変更していない（ユーザー承認済み。詳細は
+/// `docs/perf/cuda-parity-baseline.md` §10.5）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須"]
 fn wmma_tf32_staged_matches_reference_across_shapes() {
@@ -164,31 +147,17 @@ fn wmma_tf32_staged_zero_dim_shape_returns_empty_without_launch() {
     assert!(c.is_empty());
 }
 
-/// 受け入れ基準「4096 の対 PyTorch 比が 25.64% を上回る」の実測本体
-/// （公開 API 経由。staged 経路（`run_wmma_tf32`。staged カーネルが利用
-/// 可能かつ整列条件を満たす環境では自動的にこちらが選ばれる）が tiled f32
-/// を上回ることを、同一実行内で 5 回計測した中央値で確認する
-/// （`.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」）。
+/// 受け入れ基準「4096 の対 PyTorch 比が 25.64% を上回る」の実測本体（公開 API 経由）。staged 経路（`run_wmma_tf32`。
+/// staged カーネルが利用可能かつ整列条件を満たす環境では自動的に選ばれる）が tiled f32 を上回ることを、同一実行内で
+/// 5 回計測した中央値で確認する（`.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」）。
 ///
-/// **PR #678 codex-review P2 指摘対応（イシュー #500。旧名
-/// `wmma_tf32_staged_exceeds_opt_tflops_at_4096`）**: 本ファイルは独立
-/// クレート扱いのため公開 API しか呼べず、`run_wmma_tf32` は staged 選択後
-/// は opt 単体を分離計測できない。旧実装はこの制約を認識したうえで比較対象
-/// を `run_tiled_f32` へ差し替えていたにもかかわらず、関数名・doc comment
-/// が「opt を上回る」ことを主張しており、受け入れ条件と実装が乖離していた
-/// （テスト名・目的が実施内容と一致しない）。「staged が既存 opt 実装を
-/// 上回る」という本来の受け入れ条件は、private field へ直接アクセスできる
-/// ライブラリ単体テスト
-/// （`fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_staged_kernel_exceeds_opt_kernel_tflops_at_4096`。
-/// `src/gemm.rs`）へ切り出した。本テストは名称・目的を実施内容（tiled f32
-/// 比較）に揃え、公開 API から到達可能な形で「tiled f32 を上回る」ことを
-/// 検証する（イシュー #500 の受け入れ基準本体はこちら）。
+/// 本ファイルは公開 API しか呼べず、`run_wmma_tf32` は staged 選択後に opt 単体を分離計測できないため、比較対象は
+/// `run_tiled_f32` とする。「staged が既存 opt 実装を上回る」受け入れ条件（#500）は、private field に触れられる
+/// ライブラリ単体テスト（`fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_staged_kernel_exceeds_opt_kernel_tflops_at_4096`。
+/// `src/gemm.rs`）が担う。
 ///
-/// **未計測（本 PR の対象外）**: 本テストは実機（DGX Spark GB10 等）
-/// 必須のため、この PR を作成したセッションでは実行できていない。
-/// 対 PyTorch 比の実測倍率は `docs/perf/cuda-gemm-wmma-tf32-phase-b.md` の
-/// 実測結果欄（プレースホルダ）へ実機セッションで記入し、必要に応じて
-/// イシュー #502（Phase B 完了時点の f32/f16 再計測）へ引き継ぐ。
+/// 未計測: 実機（DGX Spark GB10 等）必須で、対 PyTorch 比の実測倍率は未記入。`docs/perf/cuda-gemm-wmma-tf32-phase-b.md` の
+/// 実測結果欄（プレースホルダ）へ実機セッションで記入し、必要に応じて #502（Phase B 完了時点の f32/f16 再計測）へ引き継ぐ。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等、compute capability 8.0 以降）必須。実測記録は \
             docs/perf/cuda-gemm-wmma-tf32-phase-b.md"]

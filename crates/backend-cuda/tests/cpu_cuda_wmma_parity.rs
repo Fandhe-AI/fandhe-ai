@@ -1,56 +1,22 @@
 //! CPU-CUDA ペアの数値一致回帰テスト: f16 WMMA GEMM（TASK-11.1b・#61）。
 //!
-//! 受け入れ条件（#61 本文）「f16 GEMM が複合判定で参照実装と一致する」の
-//! 本体。`cpu_cuda_parity.rs`（naive f32。#54）と同じく、判定は
-//! `fandhe_ai_backend_cpu::assert_parity`（REQ-2 統一複合判定「相対誤差 1e-3 未満
-//! または 絶対誤差 1e-5 未満」の唯一の実体）に一本化し、閾値・判定式を
-//! ローカル複製しない。
+//! 受け入れ条件（#61 本文）「f16 GEMM が複合判定で参照実装と一致する」の本体。`cpu_cuda_parity.rs`（naive f32・#54）と
+//! 同じく、判定は `fandhe_ai_backend_cpu::assert_parity`（REQ-2 統一複合判定「相対誤差 1e-3 未満または絶対誤差 1e-5 未満」の
+//! 唯一の実体）に一本化し、閾値・判定式をローカル複製しない。
 //!
-//! # f16 適用の位置づけ（`cpu_cuda_parity.rs` の f16 対象外方針との関係）
-//!
-//! `cpu_cuda_parity.rs` 冒頭コメントは「f16 は複合判定の適用が実質的な
-//! 許容誤差変更にあたるため対象外」としているが、これは naive f16 等
-//! 一般の f16 経路に対する既定方針である。本ファイル（WMMA f16）は
-//! その方針の下でユーザー承認済みとして扱われる明示的な例外であり、
-//! 根拠は #61 の受け入れ条件そのもの:
-//!
-//! > f16 GEMM が複合判定で参照実装と一致する
-//!
-//! この一文は「WMMA f16 カーネルの出力が REQ-2 統一複合判定
-//! （1e-3/1e-5）で参照実装と一致すること」をイシューの受け入れ条件として
-//! 明示的に要求しており、実装 Agent による閾値適用範囲の独自拡大では
-//! ない（`.claude/rules/delegation-impl.md`
-//! 「実装 Agent にガードレール閾値・テスト許容誤差を緩和させない」は
-//! 閾値定数そのものの変更を指し、本ファイルは閾値定数を一切変更せず
-//! `assert_parity` の判定式をそのまま利用する）。
-//!
-//! **範囲の限定**: 本例外は WMMA f16 経路（`CudaWmmaGemm::run_f16`）
-//! にのみ適用され、naive f16（`CudaGemm::run_naive_f16`）や他の f16
-//! 経路を複合判定の対象に含めるものではない。それらは引き続き
-//! `cpu_cuda_parity.rs` の対象外方針に従う。複合判定を f16 全般へ
-//! 一般化すべきかの検討は #186（Tensor Core 経路の数値一致閾値の
-//! 実測再評価）に委ねる。
-//!
-//! # 参照実装との比較方法（実装計画 3.3 節）
-//!
-//! 1. f16 入力を f32 化し `fandhe_ai_backend_cpu::matmul_reference_fma`（FMA 契約の
-//!    唯一の参照点）で参照値を計算する。
-//! 2. 参照値を f16 経由で丸める（カーネルの `__float2half` によるエピ
-//!    ローグ store と同じ量子化をホスト側でも再現し、丸め方式の差では
-//!    なく計算経路の差のみを判定対象にする）。
-//! 3. GPU 出力（f16）・丸め済み参照値（f16→f32）の双方を f32 化して
-//!    `assert_parity` へ渡す。
-//!
-//! # 実機依存の分離
-//!
-//! `cpu_cuda_parity.rs` と同じ方針: 環境適応スモークのみ通常 CI で実行し
-//! （CUDA 非搭載環境では早期 return で green）、形状網羅・cancellation
-//! を誘発しやすい非倍数エッジ形状・K=4096 ストレスケースは `#[ignore]`
-//! で分離する。スモークは cancellation の影響を受けにくい小さく偶数
-//! 倍数の形状（16×16×16。WMMA_TILE 1 個ぴったり）に限定し、実機で
-//! 複合判定を外れた場合も緩和せず #186（閾値再評価）へ引き渡す
-//! （`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの
-//! 許容誤差を単独で緩和しない」）。
+//! - f16 適用の位置づけ: `cpu_cuda_parity.rs` 冒頭は「f16 は複合判定の適用が実質的な許容誤差変更にあたるため対象外」としており、
+//!   本ファイル（WMMA f16）はユーザー承認済みの明示的な例外。根拠は #61 の受け入れ条件そのもので、実装 Agent による
+//!   閾値適用範囲の独自拡大ではない（`.claude/rules/delegation-impl.md` が禁じるのは閾値定数の変更で、本ファイルは
+//!   定数を変えず `assert_parity` の判定式をそのまま使う）。例外は WMMA f16 経路（`CudaWmmaGemm::run_f16`）だけで、
+//!   naive f16（`CudaGemm::run_naive_f16`）等は `cpu_cuda_parity.rs` の対象外方針に従う。
+//!   f16 全般へ一般化すべきかは #186（Tensor Core 経路の数値一致閾値の実測再評価）で検討する。
+//! - 参照実装との比較（実装計画 3.3 節）: (1) f16 入力を f32 化し `fandhe_ai_backend_cpu::matmul_reference_fma` で参照値を作る。
+//!   (2) 参照値を f16 経由で丸める（カーネルの `__float2half` による epilogue store と同じ量子化を再現し、計算経路の差だけを
+//!   判定対象にする）。(3) GPU 出力（f16）・丸め済み参照値（f16→f32）をともに f32 化して `assert_parity` へ渡す。
+//! - 実機依存の分離: `cpu_cuda_parity.rs` と同じく環境適応スモークのみ通常 CI で実行し（CUDA 非搭載では早期 return で green）、
+//!   形状網羅・cancellation を誘発しやすい非倍数エッジ形状・K=4096 ストレスは `#[ignore]`。スモークは cancellation の
+//!   影響を受けにくい小さく偶数倍数の形状（16×16×16。WMMA_TILE 1 個）に限り、実機で複合判定を外れても緩和せず #186 へ
+//!   引き渡す（`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容誤差を単独で緩和しない」）。
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaWmmaGemm};
 use half::f16;
@@ -165,42 +131,27 @@ fn wmma_f16_k4096_stress() {
     assert_wmma_f16_parity(&gemm, "K4096 stress 256x256x4096", 8888, 256, 256, 4096);
 }
 
-/// `wmma_f16_k4096_stress`（256×256×4096・seed=8888）に対する**非後退
-/// 監視の併設テスト**（イシュー #1106・GB10 全件洗い出し。
-/// `tests/cpu_cuda_mma_parity.rs::mma_f16_k4096_stress_non_regression`
-/// と同型のパターン）。
+/// `wmma_f16_k4096_stress`（256×256×4096・seed=8888）に対する**非後退監視の併設テスト**
+/// （`tests/cpu_cuda_mma_parity.rs::mma_f16_k4096_stress_non_regression` と同型）。
 ///
-/// f16 K=4096 ストレスは既知の tail 超過（`docs/backend-cuda-real-device-testing.md`
-/// §5.3。K 支配的な積和で REQ-2 統一複合判定〈相対誤差 1e-3 未満または
-/// 絶対誤差 1e-5 未満〉をわずかに外れる要素が生じる）を持つため、
-/// `wmma_f16_k4096_stress` 本体は `assert_parity`（green 必須。REQ-2
-/// 受け入れ条件そのもの）を維持したまま、本テストは #491 で確立した
-/// parity 非後退契約（`common::parity_baseline::assert_no_parity_regression`）
-/// で「既知の不合格分布から悪化していないか」を別観点として監視する。
-/// **`assert_parity` を置き換えるものではなく追加のゲートである**——
-/// `wmma_f16_k4096_stress` が green になるまでは REQ-2 違反として扱う
-/// （本体テストの failing が本来の状態を正しく表す。
-/// `docs/perf/cuda-parity-baseline.md` §10.4 参照）。
+/// f16 K=4096 ストレスには既知の tail 超過（`docs/backend-cuda-real-device-testing.md` §5.3。K 支配的な積和で
+/// REQ-2 統一複合判定をわずかに外れる要素が出る）がある。`wmma_f16_k4096_stress` 本体は `assert_parity`
+/// （green 必須）を維持し、本テストは parity 非後退契約（`common::parity_baseline::assert_no_parity_regression`）で
+/// 「既知の不合格分布から悪化していないか」を別観点として監視する。`assert_parity` を置き換えるものではなく
+/// 追加のゲートで、`wmma_f16_k4096_stress` が green になるまでは REQ-2 違反として扱う
+/// （`docs/perf/cuda-parity-baseline.md` §10.4）。
 ///
-/// **PR #1124 codex-review〈Cursor Bugbot Medium〉指摘対応**: 参照する
-/// baseline 行は `common::parity_baseline::ParityPath::WmmaF16`
-/// （`CudaWmmaGemm::run_f16` の「実効経路」の意味。opt カーネルが
-/// ロード済みなら自動的にそちらへルーティングされ、本テストが basic
-/// カーネル単独を強制実行しているわけではない。
-/// `ParityPath::WmmaF16` ドキュメンテーションコメント参照）。
+/// 参照する baseline 行は `common::parity_baseline::ParityPath::WmmaF16`（`CudaWmmaGemm::run_f16` の「実効経路」。
+/// opt カーネルがロード済みなら自動でそちらへルーティングされ、本テストが basic カーネル単独を強制実行するわけではない）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn wmma_f16_k4096_stress_non_regression() {
     let device = CudaDevice::new(0).expect("CUDA device must be available on ignored test runner");
     let gemm = CudaWmmaGemm::new(&device).expect("WMMA kernel compilation must succeed");
-    // codex-review P1 指摘対応（イシュー #1106 PR #1124）: run_f16 は opt
-    // カーネルのロードに失敗すると基本版へ自動フォールバックする
-    // （gemm_wmma.rs::CudaWmmaGemm::run_f16）。この baseline 行は「実効経路」
-    // （GB10 実機実測時点では opt 経路。ParityPath::WmmaF16 ドキュメンテー
-    // ションコメント参照）の記録値のため、フォールバック状態で計測すると
-    // 基本版の出力がたまたま baseline ceiling 内に収まった場合にゲートが
-    // 素通りし opt 経路の消失を検知できない（fail-closed の欠落）。
-    // wmma_f16_opt_available() で opt が実際に選択可能であることを確認する。
+    // `run_f16` は opt カーネルのロード失敗時に基本版へ自動フォールバックする（`gemm_wmma.rs::CudaWmmaGemm::run_f16`）。
+    // baseline 行は「実効経路」（GB10 実測時点では opt 経路。`ParityPath::WmmaF16` doc 参照）の記録値のため、
+    // フォールバック状態で計測すると基本版の出力がたまたま baseline ceiling 内に収まった場合にゲートが素通りし
+    // opt 経路の消失を検知できない（fail-closed の欠落）。`wmma_f16_opt_available()` で opt の選択可否を確認する。
     assert!(
         gemm.wmma_f16_opt_available(),
         "opt カーネルが利用不能なため run_f16 は基本版へフォールバックします \
