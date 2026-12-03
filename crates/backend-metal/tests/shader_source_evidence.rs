@@ -40,28 +40,22 @@ fn gemm_metal_source_uses_simdgroup_matrix_instructions() {
 }
 
 /// `gemm_simdgroup_f16` の定義域（`MM_T`/`ACC_T` の `typedef simdgroup_half8x8`
-/// 開始位置から、次に定義される `gemm_simdgroup_tiled` 開始位置まで）を
-/// 切り出す。
+/// 開始位置から、次に定義される `gemm_simdgroup_tiled` 開始位置まで）を切り出す。
 ///
-/// 開始位置を `kernel void gemm_simdgroup_f16(` ではなく直前の `typedef` 行に
-/// 取る理由: `MM_T`（A・B のタイル型）の実際の行列型 `simdgroup_half8x8` は
-/// カーネル本体内ではなくこの typedef 行にのみ現れる（本体は型エイリアス
-/// `MM_T`/`ACC_T` を使う）。`typedef` 行はこの f16 カーネル専用（f32 版
-/// `gemm_simdgroup` は typedef より前で既に完結している）であり、かつ f16
-/// カーネル本体全体を包含するため、命令実在検査・REQ-8 境界チェック検査の
-/// 両方に安全に使える。
+/// 開始位置を `kernel void gemm_simdgroup_f16(` ではなく直前の `typedef` 行に取る
+/// 理由: `MM_T` の実際の行列型 `simdgroup_half8x8` はカーネル本体ではなくこの
+/// typedef 行にのみ現れる（本体は型エイリアス `MM_T`/`ACC_T` を使う）。`typedef`
+/// 行はこの f16 カーネル専用（f32 版 `gemm_simdgroup` は typedef より前で完結）で、
+/// かつカーネル本体全体を包含するため、命令実在検査・REQ-8 境界チェック検査の
+/// 両方に使える。`ACC_T` は `simdgroup_float8x8`（f32 累算）だが、`simdgroup_half8x8`
+/// typedef 自体は開始アンカーとして維持される（本ファイル末尾
+/// `gemm_simdgroup_f16_source_uses_simdgroup_half_matrix_instructions` がこの
+/// typedef 行の存在に依存する）。
 ///
-/// なお `ACC_T`（アキュムレータ型）はイシュー #380 で `simdgroup_float8x8`
-/// （f32 累算）に変更済みだが、`simdgroup_half8x8` typedef 自体（`MM_T` の
-/// 定義）はこの範囲の開始アンカーとして変更後も維持される（本ファイル末尾
-/// `gemm_simdgroup_f16_source_uses_simdgroup_half_matrix_instructions` が
-/// この typedef 行の存在に依存する）。
-///
-/// 検索対象を `GEMM_METAL_SOURCE` 全文のままにすると、`gemm_simdgroup`
-/// （f32 版。L154〜）が同じ `simdgroup_load`/`simdgroup_multiply_accumulate`/
-/// `simdgroup_store` 命令を先に使っているため、f16 カーネル側からこれらの
-/// 命令を誤って取り除いてもテストが green のまま通過する偽陽性が生じる
-/// （PR #346 Bugbot 指摘）。
+/// 検索対象を `GEMM_METAL_SOURCE` 全文にすると、f32 版 `gemm_simdgroup` が同じ
+/// `simdgroup_load`/`simdgroup_multiply_accumulate`/`simdgroup_store` 命令を先に
+/// 使っているため、f16 カーネルから命令を誤って取り除いてもテストが green の
+/// まま通過する偽陽性になる。
 fn gemm_simdgroup_f16_kernel_body() -> &'static str {
     let kernel_start = GEMM_METAL_SOURCE
         .find("typedef simdgroup_half8x8 MM_T;")
@@ -81,8 +75,7 @@ fn gemm_simdgroup_f16_kernel_body() -> &'static str {
 /// `docs/matrix-unit-dispatch.md` の命令実在一覧表が参照する）。
 ///
 /// 検索範囲は `gemm_simdgroup_f16_kernel_body` で f16 カーネル本体に限定する
-/// （全文検索だと f32 版 `gemm_simdgroup` の同一命令に一致してしまう偽陽性を防ぐ。
-/// PR #346 Bugbot 指摘）。
+/// （全文検索だと f32 版 `gemm_simdgroup` の同一命令に一致する偽陽性になる）。
 #[test]
 fn gemm_simdgroup_f16_source_uses_simdgroup_half_matrix_instructions() {
     let kernel_body = gemm_simdgroup_f16_kernel_body();
@@ -104,16 +97,12 @@ fn gemm_simdgroup_f16_source_uses_simdgroup_half_matrix_instructions() {
 /// self-hosted）上でロックする。
 ///
 /// 背景: `gemm_simdgroup_f16` の実機パリティテスト
-/// （`crates/backend-metal/tests/gemm_simdgroup_parity.rs` 等）は Metal
-/// 実機依存のため `#[ignore]` で分離されており通常 CI では実行されない
-/// （本ファイル冒頭のとおり Linux CI では `include_str!` した文字列の
-/// 検査のみで完結する）。
-/// そのため #380 で導入した `ACC_T = simdgroup_float8x8` への変更
-/// （`MM_T`＝`simdgroup_half8x8` はロード型のまま据え置き、累算のみ f32 化）
-/// を、`typedef` 行の文字列としてここで固定しないと、将来
-/// `simdgroup_half8x8` へ差し戻す退行が発生しても通常 CI は green のまま
-/// 通過してしまい、実機 `#[ignore]` テストでのみ検出される弱い保護しか
-/// 残らない（PR #434 Bugbot 指摘 review_id 4891802188 への対応）。
+/// （`crates/backend-metal/tests/gemm_simdgroup_parity.rs` 等）は Metal 実機依存の
+/// ため `#[ignore]` で分離され、通常 CI では実行されない（本ファイル冒頭のとおり
+/// Linux CI は `include_str!` した文字列の検査のみ）。`ACC_T = simdgroup_float8x8`
+/// （`MM_T`＝`simdgroup_half8x8` はロード型のまま、累算のみ f32）を `typedef` 行の
+/// 文字列として固定しないと、`simdgroup_half8x8` へ差し戻す退行を実機
+/// `#[ignore]` テストでしか検出できなくなる。
 #[test]
 fn gemm_simdgroup_f16_source_uses_f32_accumulator_type() {
     let kernel_body = gemm_simdgroup_f16_kernel_body();
@@ -134,12 +123,10 @@ fn gemm_simdgroup_f16_source_uses_f32_accumulator_type() {
 /// 対になる検査。性能上の下限・最適化の達成を理由に境界チェックを省略
 /// しない方針 `.claude/rules/coding-rust.md` の機械検証）。
 ///
-/// カーネル本体の切り出しは `gemm_simdgroup_f16` 開始位置から EOF までではなく、
-/// 次に定義される `gemm_simdgroup_tiled` の開始位置までに限定する（
-/// `gemm_simdgroup_f16_kernel_body` を共用）。EOF までスライスすると後続
-/// カーネル内の同一境界ガード文字列にもマッチしてしまい、f16 カーネル側の
-/// 境界チェックを誤って削除しても本テストが green のまま通過する偽陽性が
-/// 生じるため（PR #346 Bugbot 指摘）。
+/// カーネル本体の切り出しは `gemm_simdgroup_f16_kernel_body` を共用し、EOF までで
+/// はなく次に定義される `gemm_simdgroup_tiled` の開始位置までに限定する。EOF まで
+/// だと後続カーネル内の同一境界ガード文字列にもマッチし、f16 カーネル側の境界
+/// チェックを誤って削除しても green のまま通過する偽陽性が生じるため。
 #[test]
 fn gemm_simdgroup_f16_source_retains_req8_boundary_guard() {
     let kernel_body = gemm_simdgroup_f16_kernel_body();
@@ -153,16 +140,12 @@ fn gemm_simdgroup_f16_source_retains_req8_boundary_guard() {
 /// 開始位置から、次に定義される `gemm_simdgroup_tiled_f16`
 /// （イシュー #796）開始位置までを切り出す。
 ///
-/// **イシュー #796 で境界の取り方を変更**: 本ファイル追加当初は
-/// `gemm_simdgroup_tiled` がファイル内最後のカーネルだったため EOF までの
-/// スライスで安全だったが、#796 で末尾に `gemm_simdgroup_tiled_f16`
-/// （f32 版と同じ蛇行走査式・`bool group_in_bounds =`・
-/// `simdgroup_float8x8 a_frag[MAX_ACC];` 相当の文言をコメントに含む）を
-/// 追加したため、EOF までのスライスのままでは以下の既存 exact-occurrence
-/// 検査（`gemm_simdgroup_tiled_source_uses_serpentine_scan_order` 等）が
-/// f16 カーネル側の記述を誤って算入し偽陽性・偽陰性を招く
-/// （`gemm_simdgroup_f16_kernel_body` が f32 版 `gemm_simdgroup` との混同を
-/// 避けるために境界を絞っているのと同じ理由。PR #346 Bugbot 指摘の系譜）。
+/// 境界を次カーネル開始位置までに絞る理由: EOF までのスライスだと、後続の
+/// `gemm_simdgroup_tiled_f16`（f32 版と同じ蛇行走査式・`bool group_in_bounds =`・
+/// `simdgroup_float8x8 a_frag[MAX_ACC];` 相当の文言をコメントに含む）の記述を
+/// `gemm_simdgroup_tiled_source_uses_serpentine_scan_order` 等の exact-occurrence
+/// 検査が算入し、偽陽性・偽陰性を招く（`gemm_simdgroup_f16_kernel_body` が f32 版
+/// `gemm_simdgroup` との混同を避けるのと同じ理由）。
 fn gemm_simdgroup_tiled_kernel_body() -> &'static str {
     let kernel_start = GEMM_METAL_SOURCE
         .find("kernel void gemm_simdgroup_tiled(")
@@ -277,27 +260,20 @@ fn gemm_simdgroup_tiled_f16_source_uses_matrix_unit_instructions() {
     }
 }
 
-/// REQ-8 の証跡（イシュー #796・協調ロードのベクトル化はイシュー #797・
-/// 境界判定式の f32/f16 共通化はイシュー #1038）: `gemm_simdgroup_tiled_f16`
-/// が手動境界チェック（ブロック原点の早期 return・協調ロードのグループ
-/// 単位 in-bounds 判定＋要素単位スカラーフォールバック・エピローグ書き
-/// 戻しの要素単位 in-bounds 判定）を維持していることをロックする
-/// （`gemm_simdgroup_tiled_source_retains_*` と同種の検査。性能上の下限・
-/// 最適化の達成を理由に境界チェックを省略しない方針
-/// `.claude/rules/coding-rust.md` の機械検証）。
+/// REQ-8 の証跡: `gemm_simdgroup_tiled_f16` が手動境界チェック（ブロック原点の
+/// 早期 return・協調ロードのグループ単位 in-bounds 判定＋要素単位スカラー
+/// フォールバック・エピローグ書き戻しの要素単位 in-bounds 判定）を維持している
+/// ことをロックする（`gemm_simdgroup_tiled_source_retains_*` と同種。性能を理由に
+/// 境界チェックを省略しない方針 `.claude/rules/coding-rust.md` の機械検証）。
 ///
-/// #1038 でブロック原点・グループ単位 in-bounds・要素単位フォールバックの
-/// 各判定式は `gemm_simdgroup_tiled`（f32）と共有する述語関数
-/// （`tiled_block_out_of_range`/`tiled_a_group_in_bounds`/
-/// `tiled_b_group_in_bounds`/`tiled_a_elem_in_bounds`/
-/// `tiled_b_elem_in_bounds`。ファイル冒頭 `Dims` 定義直後）へ抽出済みの
-/// ため、ここではブール式そのものではなく**呼び出し**（ベクトル幅引数
-/// `8` を含む）が本カーネル本体に実在することを検査する（抽出前は
-/// ブール式自体がここに現れていたため、需要が消えたのではなく検査対象の
-/// 形が変わった点に注意）。エピローグ（タイル粒度統合。#797）は f32 版の
-/// タイル原点 `continue` 構造と異なり要素単位 `continue` を経ない即時判定
-/// のため共有述語化していない（設計判断は `gemm.metal` 冒頭ヘルパ群
-/// コメント参照）。
+/// ブロック原点・グループ単位 in-bounds・要素単位フォールバックの判定式は
+/// `gemm_simdgroup_tiled`（f32）と共有する述語関数（`tiled_block_out_of_range`／
+/// `tiled_a_group_in_bounds`／`tiled_b_group_in_bounds`／`tiled_a_elem_in_bounds`／
+/// `tiled_b_elem_in_bounds`。ファイル冒頭 `Dims` 定義直後）にあるため、ここでは
+/// ブール式ではなく**呼び出し**（ベクトル幅引数 `8` を含む）が本カーネル本体に
+/// 実在することを検査する。エピローグは f32 版のタイル原点 `continue` 構造と
+/// 異なり要素単位 `continue` を経ない即時判定のため共有述語化していない
+/// （設計判断は `gemm.metal` 冒頭ヘルパ群コメント参照）。
 #[test]
 fn gemm_simdgroup_tiled_f16_source_retains_req8_boundary_guards() {
     let kernel_body = gemm_simdgroup_tiled_f16_kernel_body();
@@ -376,31 +352,21 @@ fn gemm_simdgroup_tiled_variants_share_boundary_check_helpers() {
     }
 }
 
-/// イシュー #1038 codex-review 指摘への対応
-/// （PR #1074 レビュー r3888410843）: 上記
-/// `gemm_simdgroup_tiled_variants_share_boundary_check_helpers` はヘルパの
-/// **呼び出し**（シグネチャ・定義行の存在）のみを検査しており、ヘルパ
-/// **本体**の境界条件式（例: `kk + 8 <= bk_eff`／`global_k + 8 <= dims.k`
-/// 相当）が空実装・`return true;` 等へ後退しても検出できない。
+/// 証跡: `gemm_simdgroup_tiled_variants_share_boundary_check_helpers` はヘルパの
+/// **呼び出し**だけを検査するため、ヘルパ**本体**の境界条件式
+/// （例: `kk + 8 <= bk_eff`／`global_k + 8 <= dims.k` 相当）が空実装・
+/// `return true;` 等へ後退しても検出できない。本テストは空白を正規化した
+/// **完全な `return` 式**を期待値と厳密一致で検査し、条件式の脱落だけでなく
+/// 結合演算子の弱体化（`&&` → `||`）・条件の順序入れ替えも検出する。
+/// 加えて A/B group・elem 系ヘルパ（4 個）は `&&` のみ（`||` を含まない）、
+/// block ヘルパ（1 個）は `||` のみ（`&&` を含まない）であることを固定する
+/// （`contains` の部分一致では見逃す論理演算子の入れ替えを遮断する）。
 ///
-/// さらに PR #1074 レビュー（codex-review P2）指摘: 当初の実装は各条件式を
-/// `body.contains(condition)` で個別に部分一致検査していたため、条件式
-/// 同士を結ぶ論理演算子（`&&` → `||` 等）が弱体化されても検出できなかった
-/// （例: `tiled_a_group_in_bounds` が `return cond1 || cond2 || cond3;` へ
-/// 書き換えられても、3 つの `contains` はいずれも真のまま通ってしまう）。
-/// 本テストは空白を正規化した **完全な `return` 式**を期待値と厳密一致
-/// 検査することで、条件式の脱落だけでなく結合演算子の弱体化・条件の
-/// 順序入れ替えも検出する。加えて、A/B group・elem 系ヘルパ（4 個）は
-/// `&&` のみで結合され `||` を含まないこと、block ヘルパ（1 個）は逆に
-/// `||` のみで結合され `&&` を含まないことを個別に固定し、`contains`
-/// 方式では見逃す論理演算子の入れ替えを構文レベルで遮断する。
-///
-/// 5 個のヘルパそれぞれの定義本体（シグネチャ直後の `{` から対応する `}`
-/// まで。ネストした波括弧を持たない単純な `return ...;` 一文のみのため、
-/// 最初に現れる `}` を対応する閉じ括弧として素朴に切り出せる）を個別に
-/// 抽出し、REQ-8 の境界条件式そのものがヘルパ本体に実在することを検査
-/// する（Metal 実機非依存・ホスト側で実行可能。`#[ignore]` の数値回帰
-/// テストとは独立に通常 CI で退行を検出する）。
+/// 5 個のヘルパの定義本体（シグネチャ直後の `{` から最初の `}` まで。
+/// ネストした波括弧を持たない単純な `return ...;` 一文のため素朴に切り出せる）を
+/// 個別に抽出し、REQ-8 の境界条件式がヘルパ本体に実在することを検査する
+/// （Metal 実機非依存。`#[ignore]` の数値回帰テストとは独立に通常 CI で
+/// 退行を検出する）。
 #[test]
 fn gemm_metal_boundary_helpers_retain_req8_condition_expressions() {
     /// `signature` の直後に現れる `{` から、対応する `}` までの本体
@@ -526,31 +492,22 @@ fn gemm_simdgroup_tiled_f16_source_epilogue_uses_single_barrier() {
     );
 }
 
-/// イシュー #536 の証跡（#745 でも staged 経路の残存有無を再確認）:
-/// `gemm_simdgroup_tiled` の MMA 発行ループが蛇行（serpentine）走査順
-/// （`acc_cols - 1 - ci`。奇数行 r で列を逆順に辿る）を使用している箇所を
-/// Linux CI（ubuntu-latest）上でロックする。
+/// 証跡: `gemm_simdgroup_tiled` の direct-load 経路の MMA 発行ループが蛇行
+/// （serpentine）走査順（`acc_cols - 1 - ci`。奇数行 r で列を逆順に辿る）である
+/// ことを Linux CI（ubuntu-latest）上でロックする。
 ///
-/// イシュー #745 でフラグメント（`a_frag`/`b_frag`）を kk ステップ先頭で
-/// 一括ロードしてからレジスタ常駐のまま TM×TN の外積 MMA を発行する構造へ
-/// staged 経路を再構成した結果、蛇行走査が狙っていた「tile_b 再ロード
-/// アドレスの局所性向上」という前提（b_tile を (r, ci) の内側で毎回
-/// 再ロードしていたこと）が構造的に消滅したため、staged 経路の蛇行走査は
-/// 撤去し MMA 発行順を行優先へ戻した。direct-load 経路（else 節）は
-/// フラグメント再ロードが引き続き残る構造のため #536 の蛇行走査を維持して
-/// いる。よって出現数は 1（direct-load 経路のみ）へ変わる。
+/// - staged 経路: フラグメントを kk ステップ先頭で一括ロードしてからレジスタ常駐の
+///   まま外積 MMA を発行するため、蛇行の狙い（`tile_b` 再ロードの局所性）が無く
+///   行優先。
+/// - direct-load 経路（else 節）: フラグメント再ロードが残るため蛇行を維持する。
+/// - `UNROLL_ACC_ENABLED` function constant による `if { ... } else { ... }` の両
+///   ブロックへ本ループ本体がバイト同一で複製されているため、出現数は 2
+///   （`else` 側は従来コードとバイト同一を保つ契約。本ファイル冒頭の
+///   `UNROLL_ACC_ENABLED` 宣言のコメント参照）。
 ///
-/// 走査順の並べ替えのみで `acc[r][c_]` ごとの累算オペランド列（K 方向の
-/// 順序）は不変のため、既存の数値一致テスト（tolerance 変更なし）はこの
-/// 変更と独立に green であるべきという前提のもとに追加した検査（本テスト
-/// 自体は Metal 実機を必要としない文字列検査）。
-///
-/// イシュー #1282: 条件付き loop unroll（`UNROLL_ACC_ENABLED` function
-/// constant）導入により、direct-load 経路の MMA 発行ループ本体（本蛇行
-/// 走査式を含む）が `if (UNROLL_ACC_ENABLED) { ... } else { ... }` の
-/// 両ブロックへバイト同一のまま複製されたため、出現数は 1→2 へ変わる
-/// （`else` 側は従来コードとバイト同一を保つ契約。本ファイル冒頭
-/// UNROLL_ACC_ENABLED 宣言のコメント参照）。
+/// 走査順の並べ替えは `acc[r][c_]` ごとの累算オペランド列（K 方向の順序）を
+/// 変えないため、数値一致テストとは独立。本テストは Metal 実機を必要としない
+/// 文字列検査。
 #[test]
 fn gemm_simdgroup_tiled_source_uses_serpentine_scan_order() {
     let kernel_body = gemm_simdgroup_tiled_kernel_body();
@@ -562,16 +519,14 @@ fn gemm_simdgroup_tiled_source_uses_serpentine_scan_order() {
     );
 }
 
-/// イシュー #745 の証跡: `gemm_simdgroup_tiled` の staged 経路が MLX
-/// steel `mma.h` 型の「kk ステップ先頭でフラグメント配列を一括ロードして
-/// からレジスタ常駐のまま TM×TN の外積 MMA を発行する」構造へ移植されて
-/// いることを Linux CI（ubuntu-latest）上でロックする。従来は (r, ci) の
-/// 内側ループで毎回 `b_tile` を再ロードしていたため 1 kk ステップあたり
-/// TM + TM*TN 回のロードが発生していたが、本構造では TM + TN 回まで
-/// 削減される（`docs/perf/metal-gemm-register-accumulator-ab.md` §2
-/// 診断記録参照）。フラグメントロードと MMA 発行が分離された 3 段構成
-/// （A ロード → B ロード → MMA 二重ループ）であることを検査することで、
-/// 将来ロードが再び内側ループへ巻き戻される退行を検出する。
+/// 証跡: `gemm_simdgroup_tiled` の staged 経路が MLX steel `mma.h` 型の
+/// 「kk ステップ先頭でフラグメント配列を一括ロードしてからレジスタ常駐のまま
+/// TM×TN の外積 MMA を発行する」構造であることを Linux CI（ubuntu-latest）上で
+/// ロックする。(r, ci) の内側で `b_tile` を毎回再ロードすると 1 kk ステップあたり
+/// TM + TM*TN 回のロードになるが、本構造では TM + TN 回で済む
+/// （`docs/perf/metal-gemm-register-accumulator-ab.md` §2）。
+/// A ロード → B ロード → MMA 二重ループの 3 段構成を検査し、ロードが内側ループへ
+/// 巻き戻る退行を検出する。
 #[test]
 fn gemm_simdgroup_tiled_source_uses_register_resident_fragment_arrays() {
     let kernel_body = gemm_simdgroup_tiled_kernel_body();
@@ -609,14 +564,11 @@ fn gemm_simdgroup_tiled_source_uses_register_resident_fragment_arrays() {
     );
 }
 
-// イシュー #540「gemm_simdgroup_tiled の SWIZZLE_LOG/SWIZZLE_ENABLED 証跡
-// 検査」は `crates/backend-metal/src/tile.rs` の crate 内 unit test
-// （`gemm_simdgroup_tiled_source_uses_tgid_swizzle`）へ移設した（PR #661
-// codex-review 指摘対応）。`crate::tile::SWIZZLE_LOG`/`SWIZZLE_ENABLED` を
-// `pub(crate)` へ狭めたため（実験的な内部実装詳細を公開 API に露出しない
-// 方針）、別コンパイル単位である本ファイル（`tests/` 配下の統合テスト）
-// からは参照できなくなったことによる（直上の `CANDIDATES` 巡回テストが
-// `tile.rs` 側に置かれている理由と同じ）。
+// `gemm_simdgroup_tiled` の SWIZZLE_LOG/SWIZZLE_ENABLED 証跡検査は
+// `crates/backend-metal/src/tile.rs` の unit test
+// （`gemm_simdgroup_tiled_source_uses_tgid_swizzle`）にある。
+// `crate::tile::SWIZZLE_LOG`/`SWIZZLE_ENABLED` は `pub(crate)`（内部実装詳細を公開
+// API に露出しない方針）で、別コンパイル単位の本ファイルからは参照できないため。
 
 /// イシュー #533 の証跡: `gemm_simdgroup_tiled` の staged ロード（協調
 /// ロード）経路が A/B タイルとも `float4` ベクトルロード（1 要素ずつの
@@ -1168,12 +1120,11 @@ fn gemm_simdgroup_tiled_source_uses_coop_load_flat_index_helper() {
             "gemm.metal の gemm_simdgroup_tiled 協調ロードに `{needle}`（イシュー #1298）が見つかりません"
         );
     }
-    // イシュー #1369: `gemm_simdgroup_tiled`（f32 版・本検査対象）に限定して
-    // 判定する。以前は `GEMM_METAL_SOURCE` 全文を対象にしていたが、ファイル
-    // 末尾へ追加した `gemm_simdgroup_tiled_hfrag`（`COOP_LOAD_LAYOUT`／
-    // `coop_load_flat_index` を一切参照しない no-op 契約。実装計画 §2.1）は
-    // 意図的に `uint idx = vi * 4;` を直接記述する（f16 版が `vi * 8` を
-    // 直接記述するのと同じ設計判断）ため、全文スキャンのままだと誤検知する。
+    // `gemm_simdgroup_tiled`（f32 版・本検査対象）に限定して判定する。ファイル末尾の
+    // `gemm_simdgroup_tiled_hfrag`（`COOP_LOAD_LAYOUT`／`coop_load_flat_index` を
+    // 参照しない no-op 契約。実装計画 §2.1）は意図的に `uint idx = vi * 4;` を
+    // 直接記述する（f16 版が `vi * 8` を直接記述するのと同じ設計判断）ため、
+    // 全文スキャンでは誤検知する。
     let tiled_body = gemm_simdgroup_tiled_kernel_body();
     assert_eq!(
         tiled_body.matches("uint idx = vi * 4;").count(),
@@ -1199,13 +1150,10 @@ fn gemm_simdgroup_tiled_source_uses_coop_load_flat_index_helper() {
 /// 契約の裏付け）。
 #[test]
 fn gemm_simdgroup_tiled_f16_source_does_not_reference_coop_load_constants() {
-    // イシュー #1369: `gemm_simdgroup_tiled_f16_kernel_body()`（本ファイル
-    // 冒頭のヘルパ）を使う。以前は「f16_start..EOF」を自前で切り出して
-    // いたが、`gemm_simdgroup_tiled_hfrag`（ファイル末尾へ新規追加。
-    // コメント中に `COOP_LOAD_LAYOUT` の語句を含む）を巻き込んでしまい
-    // 誤検知するため、次カーネル開始位置で区切るヘルパへ統一した
-    // （`gemm_simdgroup_tiled_f16_kernel_body` doc comment「リスク・注意」
-    // 参照）。
+    // 本ファイル冒頭のヘルパ `gemm_simdgroup_tiled_f16_kernel_body()` を使う。
+    // 末尾の `gemm_simdgroup_tiled_hfrag` はコメント中に `COOP_LOAD_LAYOUT` の語句を
+    // 含み、ファイル末尾までの切り出しでは誤検知するため、次カーネル開始位置で
+    // 区切るヘルパへ統一している（同ヘルパの doc「リスク・注意」参照）。
     let f16_body = gemm_simdgroup_tiled_f16_kernel_body();
     assert!(
         !f16_body.contains("COOP_LOAD_LAYOUT"),

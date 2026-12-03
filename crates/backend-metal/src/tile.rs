@@ -1310,16 +1310,12 @@ fn select_impl(
     }
 }
 
-/// `(m, n, k)` から [`TileConfig`] を選択する（occupancy 判定込み。後方
-/// 互換入口）。
+/// `(m, n, k)` から [`TileConfig`] を選択する（occupancy 判定込み。後方互換入口）。
 ///
-/// **公開 API 互換性（P1・codex-review 指摘・PR #1108 レビュー）**: 本関数
-/// の 4 引数シグネチャ（`gpu_core_count` を含まない）は PR #1108 以前から
-/// 存在する公開 API（`fandhe-ai-backend-metal` は crates.io 公開クレート）
-/// であり、破壊的変更を避けるため維持する。デバイス情報を受け取る版は
-/// 別名 [`select_with_occupancy_for_device`] として追加し、本関数は
-/// `gpu_core_count: None` で委譲する（＝厳密一致テーブルは経由せず既存の
-/// 形状クラス判定＋occupancy 縮退のみ。PR #1108 以前と完全一致する挙動）。
+/// **公開 API 互換性**: 4 引数シグネチャ（`gpu_core_count` を含まない）は公開 API
+/// （`fandhe-ai-backend-metal` は crates.io 公開クレート）として維持する。デバイス情報を
+/// 受け取る版は [`select_with_occupancy_for_device`]。本関数は `gpu_core_count: None` で
+/// 委譲する（厳密一致テーブルは経由せず、形状クラス判定＋occupancy 縮退のみ）。
 pub fn select_with_occupancy(
     m: usize,
     n: usize,
@@ -1329,109 +1325,80 @@ pub fn select_with_occupancy(
     select_with_occupancy_for_device(m, n, k, None, params)
 }
 
-/// threadgroup ID スウィズル（`swizzle_log` 相当。イシュー #540）の群幅を
-/// 2 のべき乗指数で表す。`4 = 1 << SWIZZLE_LOG` threadgroup を 1 群として
-/// dispatch grid 上で縦方向へ束ね、近接時刻に実行される threadgroup 群が
-/// B（列方向）の同一領域を再利用しやすくする（L2 相当キャッシュのヒット
-/// 率向上を狙う。MLX steel `swizzle_log` と同型・DeepGEMM の L2 スウィズル
-/// と同種の技法。計画「設計方針」節）。
+/// threadgroup ID スウィズル（`swizzle_log` 相当）の群幅を 2 のべき乗指数で表す。
+/// `4 = 1 << SWIZZLE_LOG` threadgroup を 1 群として dispatch grid 上で縦方向へ束ね、近接時刻に
+/// 実行される threadgroup 群が B（列方向）の同一領域を再利用しやすくする
+/// （L2 相当キャッシュのヒット率向上。MLX steel `swizzle_log` と同型）。
 ///
-/// **実験的パラメータとして固定値のみ扱う**: `TileConfig` のフィールドには
-/// しない。採否は `docs/perf/metal-gemm-tgid-swizzle-ab.md` の A/B 計測で
-/// 判断する。イシュー #1279（M4 Max 実機実測）はフェーズ 1 安定性ゲートが
-/// 4 試行・全サイズで不成立のため判定不可（undetermined）に終わり、
-/// イシュー #1280 が「不採用（および判定不可）でも機構は残す」（#795 改定版
-/// の判断基準）に従い結線対象なしと確定した。よって revert はしない
-/// （機構自体は将来の再計測に備え保持し、`false` 既定のまま維持する）。
+/// **実験的パラメータとして固定値のみ扱う**: `TileConfig` のフィールドにはしない。
+/// 採否は `docs/perf/metal-gemm-tgid-swizzle-ab.md` の A/B 計測で判断するが、実測は判定不可
+/// （undetermined）で、機構は残し `false` 既定のまま保持する。
 ///
-/// `pub(crate)` に留める（PR #661 codex-review 指摘）: `tile` モジュールは
-/// `lib.rs` で `pub mod tile;` のため公開されており、`pub` のままだと
-/// 実測結果次第で撤去されうる実験的な内部実装詳細が外部利用者の依存対象
-/// （公開 API）になってしまう。シェーダ証跡検査（`SWIZZLE_LOG` の値と
-/// `shaders/gemm.metal` 側リテラルの一致確認）はこのファイル末尾の
-/// crate 内 unit test（`gemm_simdgroup_tiled_source_uses_tgid_swizzle`）が
-/// 担う（旧 `tests/shader_source_evidence.rs` から移設。別クレート
-/// コンパイル単位からは `pub(crate)` 定数を参照できないため）。
+/// `pub(crate)` に留める理由: `tile` は `lib.rs` で `pub mod` のため、`pub` のままだと撤去されうる
+/// 実験的な内部実装詳細が外部利用者の公開 API 依存になる。シェーダ証跡検査（`SWIZZLE_LOG` の値と
+/// `shaders/gemm.metal` 側リテラルの一致確認）は別コンパイル単位の `tests/` から `pub(crate)`
+/// 定数を参照できないため、本ファイル末尾の unit test
+/// （`gemm_simdgroup_tiled_source_uses_tgid_swizzle`）が担う。
 ///
 /// `#[cfg(any(test, target_os = "macos"))]`: 唯一の非テスト呼び出し元
-/// `crate::pipeline::make_pipeline_with_constants`／`crate::gemm::
-/// encode_dispatch_tiled` は `cfg(target_os = "macos")` 限定（`lib.rs`）の
-/// ため、`target_os != "macos"` かつ非テストビルドではこの定数への到達
-/// パスが存在せず `dead_code` lint（`clippy -D warnings`）が誤検知する
-/// （`pub(crate)` 化前は `pub` だったため外部公開 API 扱いで lint 対象外
-/// だった）。本ファイルは Linux 上でも純粋関数の単体テストを回す設計
-/// （本ファイル冒頭コメント）のため `test` cfg でも到達可能にする。
+/// （`crate::pipeline::make_pipeline_with_constants`／`crate::gemm::encode_dispatch_tiled`）は
+/// macOS 限定のため、非 macOS の非テストビルドでは到達パスが無く `dead_code` lint が誤検知する。
+/// Linux 上でも単体テストを回すため `test` cfg でも到達可能にする。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const SWIZZLE_LOG: u32 = 2;
 
-/// スウィズルを本番 dispatch 経路（`crate::gemm::encode_dispatch_tiled`）と
-/// シェーダ側 tgid 変換（`shaders/gemm.metal` の `SWIZZLE_ENABLED` function
-/// constant）で実際に有効化するかどうかのゲート（PR #661 codex-review
-/// 指摘）。
+/// スウィズルを本番 dispatch 経路（`crate::gemm::encode_dispatch_tiled`）とシェーダ側
+/// tgid 変換（`shaders/gemm.metal` の `SWIZZLE_ENABLED` function constant）で実際に
+/// 有効化するかどうかのゲート。
 ///
-/// **既定は `false`（無効）**: 本イシュー（#540）は `docs/perf/
-/// metal-gemm-tgid-swizzle-ab.md` の「判断基準」を満たすまで未検証のため、
-/// 本番経路は従来の走査順（`tid_y = tgid.y`・`tid_x = tgid.x`。恒等変換）の
-/// ままにする。A/B 計測はイシュー #746 以降 `MetalGemm::new_with_swizzle`
-/// （instance フィールド方式）で base/head 双方を同一コミット上に構築して
-/// 行う（この定数自体は一時変更しない。同ファイル `MetalGemm::new_with_
-/// swizzle` doc comment 参照）。イシュー #1279（M4 Max 実機実測）はフェーズ
-/// 1 安定性ゲート不成立により判定不可（undetermined）に終わり、イシュー
-/// #1280 が結線対象なしと確定した（機構は revert せず保持。`false` 既定を
-/// 維持）。コミットした状態で `true` のまま残さない方針は不変。
+/// **既定は `false`（無効）**: A/B 計測の結果は判定不可（undetermined）で、
+/// `docs/perf/metal-gemm-tgid-swizzle-ab.md` の「判断基準」を満たさないため、
+/// 本番経路は従来の走査順（`tid_y = tgid.y`・`tid_x = tgid.x`。恒等変換）のまま。
+/// 機構は将来の再計測に備え revert せず保持する。A/B 計測は
+/// `MetalGemm::new_with_swizzle`（instance フィールド方式）で base/head 双方を同一
+/// コミット上に構築して行い、この定数自体は一時変更しない。コミットした状態で
+/// `true` のまま残さない。
 ///
 /// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の
 /// doc comment を参照（同一の dead_code 誤検知回避）。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const SWIZZLE_ENABLED: bool = false;
 
-/// simdgroup 細粒度同期（イシュー #809）を本番 dispatch 経路
-/// （`crate::gemm::MetalGemm::pipeline_for_tile`。**f32 経路のみ**）と
-/// シェーダ側 `FINE_BARRIER_ENABLED` function constant で実際に有効化する
-/// かどうかのゲート（[`SWIZZLE_ENABLED`] と同型の設計判断）。
-/// `crate::gemm::MetalGemm::pipeline_for_tile_f16`（`gemm_simdgroup_tiled_f16`）
-/// にも同じ値が伝播するが、当該カーネルは `FINE_BARRIER_ENABLED` を
-/// 参照しないため無害な no-op であり f16 経路の挙動は変化しない
-/// （`crate::gemm::MetalGemm` の `fine_barrier_enabled` フィールド
-/// ドキュメンテーションコメント参照）。
+/// simdgroup 細粒度同期を本番 dispatch 経路（`crate::gemm::MetalGemm::pipeline_for_tile`。
+/// **f32 経路のみ**）とシェーダ側 `FINE_BARRIER_ENABLED` function constant で実際に有効化
+/// するかどうかのゲート（[`SWIZZLE_ENABLED`] と同型）。
+/// `pipeline_for_tile_f16`（`gemm_simdgroup_tiled_f16`）にも同じ値が伝播するが、当該
+/// カーネルは `FINE_BARRIER_ENABLED` を参照しないため無害な no-op（`MetalGemm` の
+/// `fine_barrier_enabled` フィールドの doc 参照）。
 ///
 /// **既定は `false`（無効）**: `gemm_simdgroup_tiled` の staged 経路 kk ループへ
-/// `simdgroup_barrier(mem_flags::mem_none)` を挿入する構成の性能効果が
-/// `docs/perf/metal-gemm-fine-barrier-ab.md` の判断基準を満たすまで、本番経路
-/// はバリア非挿入のまま動作する。A/B 計測は実機セッションで
-/// `examples/gemm_fine_barrier_ab_bench.rs` を使う（この定数自体は変更せず、
-/// `MetalGemm::new_with_fine_barrier` へ明示的に `true` を渡した head
-/// インスタンスで計測する。#540 の運用方式〈#746 で `SWIZZLE_ENABLED` を
-/// instance フィールドへ格上げした判断〉を踏襲）。イシュー #1278（M4 Max
-/// 実機実測）はフェーズ 1 安定性ゲート不成立により判定不可（undetermined）
-/// に終わり、イシュー #1280 が「不採用（および判定不可）でも機構は残す」
-/// （[`SWIZZLE_ENABLED`] と同型の判断基準）に従い結線対象なしと確定した。
-/// よって revert はせず `false` 既定のまま保持する。
+/// `simdgroup_barrier(mem_flags::mem_none)` を挿入する構成は、性能効果が
+/// `docs/perf/metal-gemm-fine-barrier-ab.md` の判断基準を満たさない（実測は判定不可）ため
+/// 本番経路ではバリア非挿入。「不採用（および判定不可）でも機構は残す」
+/// （[`SWIZZLE_ENABLED`] と同型の判断基準）に従い、revert せず `false` 既定のまま保持する。
+/// A/B 計測は実機セッションで `examples/gemm_fine_barrier_ab_bench.rs` が
+/// `MetalGemm::new_with_fine_barrier` へ明示的に `true` を渡した head インスタンスで行う
+/// （この定数自体は変更しない）。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const FINE_BARRIER_ENABLED: bool = false;
 
-/// `gemm_simdgroup_tiled` のアキュムレータ系ループ（acc 初期化・staged
-/// フラグメントロード・staged/direct-load MMA 発行・エピローグストア。
-/// 計 10 箇所）へ `#pragma clang loop unroll(full)` を適用するかどうかの
-/// ゲート（イシュー #1282。E1 実験〈#1188・PR #1204〉で無条件付与を試み
-/// `acc_rows*acc_cols>=16` の候補は改善するが本番 `dispatch_auto` が選ぶ
-/// `acc<=8` 系候補は後退したため撤回した経緯を踏まえ、function constant
-/// （`UNROLL_ACC_ENABLED`。`shaders/gemm.metal` index 11）で候補ごとに
-/// 切り替えられるようにする）。
+/// `gemm_simdgroup_tiled` のアキュムレータ系ループ（acc 初期化・staged フラグメントロード・
+/// staged/direct-load MMA 発行・エピローグストア。計 10 箇所）へ
+/// `#pragma clang loop unroll(full)` を適用するかどうかのゲート。無条件付与は
+/// `acc_rows*acc_cols>=16` の候補は改善するが本番 `dispatch_auto` が選ぶ `acc<=8`
+/// 系候補は後退するため、function constant（`UNROLL_ACC_ENABLED`。
+/// `shaders/gemm.metal` index 11）で候補ごとに切り替える。
 ///
-/// [`SWIZZLE_ENABLED`]／[`FINE_BARRIER_ENABLED`] と同型のインスタンス
-/// フィールド化方式を踏襲する: 本番既定は `false`（unroll 無効）で、
-/// `crate::gemm::MetalGemm::new_with_unroll_acc` が A/B 計測用に `true` を
-/// 渡せる。実際にどの候補が unroll 版へ切り替わるかは本定数と
-/// [`TileConfig::unroll_acc_loops`]（`acc_rows*acc_cols >=
-/// UNROLL_ACC_MIN_PRODUCT`）の AND（[`unroll_acc_loops_for`]）で決まる。
+/// [`SWIZZLE_ENABLED`]／[`FINE_BARRIER_ENABLED`] と同型のインスタンスフィールド方式:
+/// 本番既定は `false`（unroll 無効）で、`crate::gemm::MetalGemm::new_with_unroll_acc` が
+/// A/B 計測用に `true` を渡せる。実際に unroll 版へ切り替わる候補は本定数と
+/// [`TileConfig::unroll_acc_loops`]（`acc_rows*acc_cols >= UNROLL_ACC_MIN_PRODUCT`）の
+/// AND（[`unroll_acc_loops_for`]）で決まる。
 ///
-/// **性能実測・本番既定の `true` への切替判断は本 sub-issue のスコープ外**
-/// （兄弟イシュー #1284 が担当。`docs/perf/metal-gemm-n4096-kernel-gap.md`
-/// §7.9）。本 sub-issue は機構の実装と bit 一致の自己検証のみを行う。
+/// 性能実測・本番既定の `true` への切替判断は未実施（追跡: #1284。
+/// `docs/perf/metal-gemm-n4096-kernel-gap.md` §7.9）。
 ///
-/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の
-/// doc comment を参照（同一の dead_code 誤検知回避）。
+/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の doc comment を参照。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const UNROLL_ACC_ENABLED: bool = false;
 
@@ -1805,30 +1772,21 @@ impl SteelArm {
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const SOURCE_SPECIALIZATION_ENABLED: bool = false;
 
-/// `gemm_simdgroup_tiled` のフラグメントロード方式候補（イシュー #1293）の
-/// うち、staged/direct-load 両経路が共有する「K 方向の一括ロード段数」
-/// 軸。`shaders/gemm.metal` の `FRAG_LOAD_KSTEPS` function constant
-/// （index 13）と 1:1 対応する。値域を型で保証することで、実行時検証・
+/// `gemm_simdgroup_tiled` のフラグメントロード方式候補のうち、staged/direct-load 両経路が
+/// 共有する「K 方向の一括ロード段数」軸。`shaders/gemm.metal` の `FRAG_LOAD_KSTEPS`
+/// function constant（index 13）と 1:1 対応する。値域を型で保証することで、実行時検証・
 /// 新しい `TileConfigError`/`MetalError` variant の追加を不要にする
-/// （`.claude/rules/coding-rust.md`「本番経路で unwrap/expect を使わない」
-/// 方針・PR #672 codex-review「`pub enum` への variant 追加は下流の
-/// 網羅的 `match` を破壊する」指摘を踏まえた設計判断）。
+/// （`.claude/rules/coding-rust.md`「本番経路で unwrap/expect を使わない」。
+/// `pub enum` への variant 追加は下流の網羅的 `match` を破壊するため避ける）。
 ///
-/// **`pub`（`SWIZZLE_ENABLED` 等の内部 `pub(crate)` 定数群とは異なる
-/// 可視性）にする理由**: [`crate::gemm::MetalGemm::new_with_frag_load`]
-/// （`Two` を実際に構築する唯一の入口）を `pub fn` にする以上、その引数型
-/// （[`FragLoadConfig`] 経由）も少なくとも同じ可視性が必要。`pub(crate)`
-/// のまま `new_with_frag_load` だけ `pub` にすると private-in-public に
-/// 抵触する。仮に `new_with_frag_load` 自体を `#[cfg(test)]` に限定
-/// すると、`Two` は crate 内のどこからも構築されない（`SWIZZLE_ENABLED`/
-/// `FINE_BARRIER_ENABLED`/`UNROLL_ACC_ENABLED` は bool のため両方の値が
-/// 型システム上つねに「構築済み」扱いになるのに対し、enum の未構築
-/// variant は dead_code 検査の対象になる）ため、他クレートから
-/// `fandhe-ai-backend-metal` を通常の依存先として lib ビルドする経路
-/// （cfg(test) が付かない）で `Two` が dead code 判定される
-/// （`.claude/rules/coding-rust.md`「`#[allow]` の安易な追加で黙らせない」
-/// 方針により `#[allow(dead_code)]` は使わない。`crate::tile::
-/// verify_m4_max` doc comment の前例と同じ判断軸）。
+/// **`pub` にする理由**（`SWIZZLE_ENABLED` 等の `pub(crate)` 定数群とは異なる可視性）:
+/// [`crate::gemm::MetalGemm::new_with_frag_load`]（`Two` を構築する唯一の入口）を
+/// `pub fn` にする以上、引数型（[`FragLoadConfig`] 経由）も同じ可視性が要る。
+/// `new_with_frag_load` を `#[cfg(test)]` に限定すると `Two` は crate 内のどこからも
+/// 構築されず（bool は両値が常に「構築済み」扱いだが、enum の未構築 variant は
+/// dead_code 検査の対象）、他クレートからの通常の依存ビルドで `Two` が dead code 判定
+/// される（`.claude/rules/coding-rust.md` により `#[allow(dead_code)]` は使わない。
+/// `crate::tile::verify_m4_max` doc の前例と同じ判断軸）。
 #[cfg(any(test, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FragLoadKSteps {
@@ -1895,11 +1853,10 @@ impl FragLoadConfig {
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const FRAG_LOAD_CONFIG: FragLoadConfig = FragLoadConfig::DEFAULT;
 
-/// 協調ロードレイアウト候補（イシュー #1298）のうち「スレッド → float4
-/// グループ」割当軸。`shaders/gemm.metal` の `COOP_LOAD_LAYOUT` function
-/// constant（index 14）と 1:1 対応する。値域を型で保証する設計は
-/// [`FragLoadKSteps`] と同じ（`pub enum TileConfigError` への variant
-/// 追加を避ける方針・PR #672 codex-review 指摘を踏まえた設計判断）。
+/// 協調ロードレイアウト候補のうち「スレッド → float4 グループ」割当軸。
+/// `shaders/gemm.metal` の `COOP_LOAD_LAYOUT` function constant（index 14）と 1:1 対応する。
+/// 値域を型で保証する設計は [`FragLoadKSteps`] と同じ（`pub enum TileConfigError` への
+/// variant 追加を避ける）。
 #[cfg(any(test, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoopLoadLayout {
@@ -2004,32 +1961,24 @@ impl CoopLoadConfig {
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const COOP_LOAD_CONFIG: CoopLoadConfig = CoopLoadConfig::DEFAULT;
 
-/// 協調ロードの threadgroup メモリ格納位置 XOR swizzle 軸（イシュー
-/// #1970）の instance ゲート。`shaders/gemm.metal` の `COOP_SMEM_SWIZZLE`
-/// （**index 17**。#1298 doc comment が「index 16 以降」と書いていた見積り
-/// は #1474 の `SPLIT_K_ENABLED` が index 16 を占有したため陳腐化しており、
-/// 本イシューが実際に使うのは 17 だと #1970 で確定した）へ渡す。
-/// `crate::gemm::MetalGemm::new_with_smem_swizzle` が受け取り、
-/// `pipeline_for_tile` 経由で `GemmGateConstants::coop_smem_swizzle` へ
-/// 畳み込まれる契約。
+/// 協調ロードの threadgroup メモリ格納位置 XOR swizzle 軸の instance ゲート。
+/// `shaders/gemm.metal` の `COOP_SMEM_SWIZZLE`（**index 17**。index 16 は split-K の
+/// `SPLIT_K_ENABLED` が占有）へ渡す。`crate::gemm::MetalGemm::new_with_smem_swizzle` が
+/// 受け取り、`pipeline_for_tile` 経由で `GemmGateConstants::coop_smem_swizzle` へ畳み込まれる。
 ///
-/// `CoopLoadConfig` へフィールドを追加せず独立した instance ゲートにした
-/// 設計判断: `CoopLoadConfig` は crates.io 公開クレート配下の `pub mod
-/// tile` にある全フィールド `pub`・非 `#[non_exhaustive]` の構造体のため、
-/// フィールド追加は構造体リテラルを破壊する公開 API 破壊的変更になる
-/// （`FragLoadConfig`／`CoopLoadConfig` が別ゲートとして独立しているのと
-/// 同型の設計）。
+/// `CoopLoadConfig` へフィールドを足さず独立した instance ゲートにした理由:
+/// `CoopLoadConfig` は crates.io 公開クレート配下の `pub mod tile` にある全フィールド
+/// `pub`・非 `#[non_exhaustive]` の構造体で、フィールド追加は構造体リテラルを破壊する
+/// 公開 API 破壊的変更になるため（`FragLoadConfig`／`CoopLoadConfig` が別ゲートなのと同型）。
 ///
-/// bit 一致の論拠（詳細は `docs/perf/metal-gemm-coop-load-candidates.md`
-/// §7）: `smem_swizzle_col` は行 8 ブロック内で鍵が一定の列チャンク単位
-/// 全単射置換であり、協調ロード（writer）とフラグメントロード（reader）
-/// が同一の写像を通るため、`simdgroup_load` が読む 8×8 ブロックの内容・
-/// MMA 発行順・K 方向累算オペランド列は一切変わらない。
+/// bit 一致の論拠（`docs/perf/metal-gemm-coop-load-candidates.md` §7）:
+/// `smem_swizzle_col` は行 8 ブロック内で鍵が一定の列チャンク単位全単射置換で、
+/// 協調ロード（writer）とフラグメントロード（reader）が同一の写像を通るため、
+/// `simdgroup_load` が読む 8×8 ブロックの内容・MMA 発行順・K 方向累算オペランド列は
+/// 変わらない。
 ///
-/// **本 sub-issue（#1970）は機構の実装と Linux 実行可能な自己検証のみを
-/// 行い、実機〈Apple Silicon〉での bit 一致実行・性能実測・`tile::select`
-/// への組み込み判断は行わない**（未実測のまま Mac セッションへ申し送り。
-/// `docs/perf/metal-gemm-n4096-kernel-gap.md` の該当節）。
+/// **未検証**: 実機（Apple Silicon）での bit 一致実行・性能実測・`tile::select` への
+/// 組み込み判断（追跡: #1970。`docs/perf/metal-gemm-n4096-kernel-gap.md` の該当節）。
 #[cfg(any(test, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SmemSwizzle {
@@ -2088,29 +2037,23 @@ pub enum TileClassMode {
 pub(crate) const TILE_CLASS_MODE: TileClassMode = TileClassMode::Legacy;
 
 /// `simdgroup_matrix::thread_elements()` 方式 BlockMMA 候補カーネル
-/// （`gemm_simdgroup_tiled_te`。イシュー #1693・親 #1586）の instance
-/// ゲート。`crate::gemm::MetalGemm::new_with_mma_frag_load` が受け取る。
+/// （`gemm_simdgroup_tiled_te`）の instance ゲート。
+/// `crate::gemm::MetalGemm::new_with_mma_frag_load` が受け取る。
 ///
-/// 本番 `gemm_simdgroup_tiled`（`simdgroup_load`/`simdgroup_store` が
-/// レーン→要素対応を隠蔽する。`docs/backend-metal-morton-mapping-decision.md`）
-/// に対し、候補カーネルは MLX steel（`mlx/backend/metal/kernels/steel/
-/// gemm/mma.h::BaseMMAFrag<T,8,8>`）・candle と同様に
-/// `simdgroup_float8x8::thread_elements()`（MSL 標準 API）でレーンごとの
-/// フラグメント要素（2 個。`thread_elements_coord` が返す `(fm, fn)`・
-/// `(fm, fn+1)`）を直接読み書きする方式を試す。`SimdgroupLoad`（本番既定）
-/// では `crate::gemm::MetalGemm::pipeline_for_tile` が `gemm_simdgroup_tiled`
-/// を選ぶため既定挙動は不変。`ThreadElements` は `crate::gemm::MetalGemm::
-/// pipeline_for_tile`（`mma_frag_load == ThreadElements` 分岐。staged
-/// 経路・`TileClass::Legacy` のみ適格とし split-K 専用キャッシュ
-/// （`pipeline_for_tile_split_k`）は経由しない）が `gemm_simdgroup_tiled_te`
-/// へ切り替える。性能実測・
-/// `tile::select`／`dispatch_auto` への組み込み判断は行わない（兄弟イシュー
-/// #1694 のスコープ。`docs/perf/metal-gemm-thread-elements-candidate.md`）。
+/// 本番 `gemm_simdgroup_tiled`（`simdgroup_load`/`simdgroup_store` がレーン→要素対応を
+/// 隠蔽する。`docs/backend-metal-morton-mapping-decision.md`）に対し、候補カーネルは
+/// MLX steel（`mlx/backend/metal/kernels/steel/gemm/mma.h::BaseMMAFrag<T,8,8>`）と同様に
+/// `simdgroup_float8x8::thread_elements()` でレーンごとのフラグメント要素（2 個。
+/// `thread_elements_coord` が返す `(fm, fn)`・`(fm, fn+1)`）を直接読み書きする。
+/// `SimdgroupLoad`（本番既定）では `crate::gemm::MetalGemm::pipeline_for_tile` が
+/// `gemm_simdgroup_tiled` を選ぶ。`ThreadElements` では同関数が `gemm_simdgroup_tiled_te`
+/// へ切り替える（staged 経路・`TileClass::Legacy` のみ適格。split-K 専用キャッシュ
+/// `pipeline_for_tile_split_k` は経由しない）。性能実測・`tile::select`／`dispatch_auto`
+/// への組み込み判断は未実施（追跡: #1694。`docs/perf/metal-gemm-thread-elements-candidate.md`）。
 ///
-/// `pub`（[`FragLoadKSteps`] doc comment と同じ理由）: `pub(crate)` のまま
-/// `#[cfg(test)]` を付けない場合、他クレートからの通常の依存ビルドで
-/// 「crate 内に呼び出し元が無い」dead_code 検査に抵触する
-/// （`new_with_mma_frag_load` と同型の設計判断）。
+/// `pub` なのは [`FragLoadKSteps`] と同じ理由: `pub(crate)` のまま `#[cfg(test)]` を
+/// 付けないと、他クレートからの通常の依存ビルドで「crate 内に呼び出し元が無い」
+/// dead_code 検査に抵触する。
 #[cfg(any(test, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MmaFragLoad {
@@ -2128,31 +2071,24 @@ pub enum MmaFragLoad {
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const MMA_FRAG_LOAD: MmaFragLoad = MmaFragLoad::SimdgroupLoad;
 
-/// `thread_elements()` 方式候補カーネル（イシュー #1693）のレーン→
-/// フラグメント座標対応の純関数モデル。MLX steel `mma.h`
-/// （`BaseMMAFrag<T,8,8>::get_coord`）と同じ式:
-/// `qid = lane/4; fm = (qid & 4) + ((lane/2) % 4); fn = (qid & 2)*2 +
-/// (lane % 2)*2;`。各レーンは 8×8 フラグメントの同一行の連続 2 要素
-/// `(fm, fn)`・`(fm, fn+1)` を担当する（`vec<T,2>` 相当。
-/// `simdgroup_float8x8::thread_elements()` は 2 要素配列を返す MSL 標準
-/// API）。
+/// `thread_elements()` 方式候補カーネルのレーン→フラグメント座標対応の純関数モデル。
+/// MLX steel `mma.h`（`BaseMMAFrag<T,8,8>::get_coord`）と同じ式:
+/// `qid = lane/4; fm = (qid & 4) + ((lane/2) % 4); fn = (qid & 2)*2 + (lane % 2)*2;`。
+/// 各レーンは 8×8 フラグメントの同一行の連続 2 要素 `(fm, fn)`・`(fm, fn+1)` を担当する
+/// （`simdgroup_float8x8::thread_elements()` は 2 要素配列を返す MSL 標準 API）。
 ///
-/// 32 レーン × 2 要素で 8×8=64 要素をちょうど 1 回ずつ被覆する全単射で
-/// あることを [`tests::thread_elements_coord_is_bijection`] が固定する
-/// （実機非依存。`gemm_simdgroup_tiled_te`（`shaders/gemm.metal`）の
-/// レーン座標式・[`crate::gemm::MetalGemm::diag_probe_thread_elements_layout`]
-/// の期待値の両方がこの式と一致することを実機 `#[ignore]` テスト
-/// （`te_layout_probe_matches_model`）が検証する契約）。
+/// 32 レーン × 2 要素で 8×8=64 要素をちょうど 1 回ずつ被覆する全単射であることを
+/// [`tests::thread_elements_coord_is_bijection`] が固定する。`gemm_simdgroup_tiled_te`
+/// （`shaders/gemm.metal`）のレーン座標式・
+/// [`crate::gemm::MetalGemm::diag_probe_thread_elements_layout`] の期待値の両方が
+/// この式と一致することは実機 `#[ignore]` テスト（`te_layout_probe_matches_model`）が検証する。
 ///
 /// `#[cfg(test)]` 限定（`MmaFragLoad`/`MMA_FRAG_LOAD` と異なり
-/// `#[cfg(any(test, target_os = "macos"))]` ではない）: 本関数は
-/// カーネル選択ロジック（`crate::gemm::MetalGemm::pipeline_for_tile`）
-/// からは一切参照されない純粋な検証用モデル（MSL カーネル側は同じ式を
-/// 独立に埋め込む。`shaders/gemm.metal::gemm_simdgroup_tiled_te` 参照）
-/// のため、macOS 非テストビルドでも参照箇所がなく dead_code 判定に
-/// 抵触する。呼び出し元は `tile::tests`（本モジュール）と
-/// `crate::gemm::tests::te_layout_probe_matches_model`（いずれも
-/// `#[cfg(test)]`）のみ。
+/// `#[cfg(any(test, target_os = "macos"))]` ではない）: カーネル選択ロジック
+/// （`crate::gemm::MetalGemm::pipeline_for_tile`）からは参照されない検証用モデル
+/// （MSL カーネル側は同じ式を独立に埋め込む）のため、macOS 非テストビルドでは
+/// 参照箇所がなく dead_code 判定に抵触する。呼び出し元は `tile::tests` と
+/// `crate::gemm::tests::te_layout_probe_matches_model` のみ。
 #[cfg(test)]
 pub(crate) fn thread_elements_coord(lane: u32) -> (u32, u32) {
     let qid = lane / 4;
@@ -2238,32 +2174,24 @@ pub(crate) struct TileClassPlan {
     pub(crate) edges: [Option<TileClassRegion>; 2],
 }
 
-/// `m`×`n`×`k`（GEMM 実効次元。`crate::pad::pad8` 済みの値を渡す契約は
-/// 呼び出し元 `crate::gemm::MetalGemm::encode_tiled_by_class` 側）と
-/// `cfg`（解決済み [`TileConfig`]）から、内部タイル／端タイル領域を導出
-/// する純関数（イシュー #1327）。
+/// `m`×`n`×`k`（GEMM 実効次元。`crate::pad::pad8` 済みの値を渡す契約は呼び出し元
+/// `crate::gemm::MetalGemm::encode_tiled_by_class` 側）と `cfg`（解決済み
+/// [`TileConfig`]）から、内部タイル／端タイル領域を導出する純関数。
 ///
-/// **分割規則**: `k % bk != 0`（K タイル端が生じ、`gemm_simdgroup_tiled`
-/// の `bk_eff` 分岐がどの K タイルにも影響する）、または M/N いずれかの
-/// 方向に整列しきれるブロックが 1 つも無い場合、内部タイル領域は存在せず
-/// （`interior = None`）、grid 全体を単一の端タイル領域として返す（現行の
-/// 1 回 dispatch と同じ構成。呼び出し元はこの場合フォールバックせず単に
-/// 1 領域のみを Edge クラスで dispatch すればよい）。それ以外は
-/// `full_m = m/bm`・`full_n = n/bn`（整列済みブロック数）を境に、内部
-/// 領域 `(0, 0, full_m, full_n)`・右ストリップ `(0, full_n, tiles_m,
-/// tiles_n-full_n)`（`tiles_n > full_n` の場合のみ）・下ストリップ
-/// `(full_m, 0, tiles_m-full_m, full_n)`（`tiles_m > full_m` の場合のみ）
-/// へ分割する。
+/// **分割規則**: `k % bk != 0`（K タイル端が生じ、`gemm_simdgroup_tiled` の `bk_eff`
+/// 分岐がどの K タイルにも影響する）、または M/N いずれかの方向に整列しきれるブロックが
+/// 1 つも無い場合、`interior = None` で grid 全体を単一の端タイル領域として返す
+/// （1 回 dispatch と同じ構成。呼び出し元は 1 領域のみを Edge クラスで dispatch する）。
+/// それ以外は `full_m = m/bm`・`full_n = n/bn`（整列済みブロック数）を境に、内部領域
+/// `(0, 0, full_m, full_n)`・右ストリップ `(0, full_n, tiles_m, tiles_n-full_n)`
+/// （`tiles_n > full_n` の場合のみ）・下ストリップ `(full_m, 0, tiles_m-full_m, full_n)`
+/// （`tiles_m > full_m` の場合のみ）へ分割する。
 ///
-/// **被覆・互いに素の論拠**: 3 領域（内部・右ストリップ・下ストリップ）は
-/// `[0, tiles_m) × [0, tiles_n)` を行優先で「左上の full_m×full_n 矩形」
-/// 「右側の残り列」「下側の残り行」の 3 分割するのと同じ構成であり、
-/// 定義域が互いに重ならず（右ストリップは列 `>= full_n`・下ストリップは
-/// 行 `>= full_m` かつ列 `< full_n` のため右ストリップと重複しない）、
-/// 合計面積 `full_m*full_n + tiles_m*(tiles_n-full_n) +
-/// (tiles_m-full_m)*full_n = tiles_m*tiles_n` が全体と一致するため過不足
-/// なく被覆する（本モジュール `#[cfg(test)]` の全候補・全形状での網羅
-/// テストで固定）。
+/// **被覆・互いに素の論拠**: 3 領域は定義域が互いに重ならず（右ストリップは列
+/// `>= full_n`・下ストリップは行 `>= full_m` かつ列 `< full_n`）、合計面積
+/// `full_m*full_n + tiles_m*(tiles_n-full_n) + (tiles_m-full_m)*full_n =
+/// tiles_m*tiles_n` が全体と一致するため過不足なく被覆する（本モジュール
+/// `#[cfg(test)]` の全候補・全形状での網羅テストで固定）。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn tile_class_plan(m: u32, n: u32, k: u32, cfg: TileConfig) -> TileClassPlan {
     let bm = cfg.bm;
@@ -2342,35 +2270,23 @@ pub(crate) fn unroll_acc_loops_for(candidate: TileConfig, unroll_acc_enabled: bo
     unroll_acc_enabled && candidate.unroll_acc_loops()
 }
 
-/// `encode_dispatch_tiled`（`crate::gemm`）が呼ぶ、スウィズル後の dispatch
-/// grid（`(grid_width, grid_height)` = `(threadgroups.width,
-/// threadgroups.height)`）を計算する純粋関数。
+/// `encode_dispatch_tiled`（`crate::gemm`）が呼ぶ、スウィズル後の dispatch grid
+/// （`(grid_width, grid_height)` = `(threadgroups.width, threadgroups.height)`）を計算する純粋関数。
 ///
-/// `tiles_n`/`tiles_m` は素朴な `div_ceil(dims.n, cfg.bn)`/
-/// `div_ceil(dims.m, cfg.bm)`（スウィズル前の threadgroup 数）。
-/// `shaders/gemm.metal` の `gemm_simdgroup_tiled` 側 tgid 変換
-/// （`tid_y = (tgid.y << SWIZZLE_LOG) + (tgid.x & (tile - 1))`・
-/// `tid_x = tgid.x >> SWIZZLE_LOG`）と 1:1 対応する契約: この関数が返す
-/// grid 全体を tgid が走査したとき、変換後の `(tid_y, tid_x)` が
-/// `0..tiles_m × 0..tiles_n` の全域を過不足なく 1 回ずつ覆う必要がある
-/// （`tiles_m` が `tile` の倍数でない場合に生じる余剰 threadgroup は
-/// カーネル側の早期 return（`row0 >= dims.m || col0 >= dims.n`。REQ-8）
-/// が無害化する。本ファイルの `swizzle_reference_remap` テストヘルパで
-/// この対応を Linux 上でも静的に検証する）。
+/// `tiles_n`/`tiles_m` はスウィズル前の threadgroup 数（`div_ceil(dims.n, cfg.bn)`/
+/// `div_ceil(dims.m, cfg.bm)`）。`shaders/gemm.metal` の `gemm_simdgroup_tiled` 側 tgid 変換
+/// （`tid_y = (tgid.y << SWIZZLE_LOG) + (tgid.x & (tile - 1))`・`tid_x = tgid.x >> SWIZZLE_LOG`）と
+/// 1:1 対応する契約: 返した grid 全体を tgid が走査したとき、変換後の `(tid_y, tid_x)` が
+/// `0..tiles_m × 0..tiles_n` の全域を過不足なく 1 回ずつ覆う必要がある（`tiles_m` が `tile` の
+/// 倍数でない場合の余剰 threadgroup はカーネル側の早期 return〈`row0 >= dims.m ||
+/// col0 >= dims.n`〉が無害化する。`swizzle_reference_remap` テストヘルパで静的に検証する）。
 ///
-/// `tiles_n`/`tiles_m` は `crate::gemm::validate_effective_dims` 通過後の
-/// 実効次元（`u32::MAX` 以下）由来のため、`tiles_n * (1 << SWIZZLE_LOG)`
-/// （最大倍率 4）は 64bit `usize` 上でオーバーフローしない
-/// （`u32::MAX * 4` は `usize` が 32bit 環境でも `u64` 相当の範囲に収まる
-/// が、念のため `saturating_mul` で防御し、万一の桁あふれはパニックではなく
-/// `usize::MAX` へ飽和させる。`checked_shl` はシフト量がビット幅以上の
-/// ときのみ `None` を返す仕様で値側の桁あふれ自体は検知できない（`<<` と
-/// 挙動が同一）ため、桁あふれを実際に検知できる乗算ベースの飽和演算を使う。
-/// 実運用では到達しない経路であることをコメントで根拠づけるに留め、
-/// 無限ループ等の未定義動作を避ける趣旨）。
+/// `tiles_n * (1 << SWIZZLE_LOG)`（最大倍率 4）は `crate::gemm::validate_effective_dims` 通過後の
+/// 実効次元由来のため実運用ではオーバーフローしないが、万一の桁あふれは panic ではなく
+/// `saturating_mul` で `usize::MAX` へ飽和させる（`checked_shl` は値側の桁あふれを検知できない
+/// ため乗算ベースの飽和演算を使う）。
 ///
-/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の
-/// doc comment を参照（同一の dead_code 誤検知回避）。
+/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の doc comment を参照。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn swizzled_grid(tiles_n: usize, tiles_m: usize) -> (usize, usize) {
     let tile = 1usize << SWIZZLE_LOG;
@@ -2379,26 +2295,20 @@ pub(crate) fn swizzled_grid(tiles_n: usize, tiles_m: usize) -> (usize, usize) {
     (grid_w, grid_h)
 }
 
-/// `crate::gemm::encode_dispatch_tiled` が使う dispatch grid を
-/// `swizzle_enabled` に応じて決定する（PR #661 codex-review 指摘対応:
-/// 未検証のスウィズルを本番経路へ無条件適用しない）。`swizzle_enabled` が
-/// `false` の間は素朴な `(tiles_n, tiles_m)` grid（スウィズル前の
-/// threadgroup 数）を返し、`shaders/gemm.metal` 側の恒等変換
-/// （`SWIZZLE_ENABLED=false` 分岐）と同期する契約。`true` の場合は
-/// [`swizzled_grid`] へ委譲する。
+/// `crate::gemm::encode_dispatch_tiled` が使う dispatch grid を `swizzle_enabled` に
+/// 応じて決定する。`false` の間は素朴な `(tiles_n, tiles_m)` grid（スウィズル前の
+/// threadgroup 数）を返し、`shaders/gemm.metal` 側の恒等変換（`SWIZZLE_ENABLED=false`
+/// 分岐）と同期する。`true` の場合は [`swizzled_grid`] へ委譲する。未検証のスウィズルを
+/// 本番経路へ無条件適用しないため。
 ///
-/// イシュー #746 で `bool` 引数へ格上げした: 従来はクレート定数
-/// [`SWIZZLE_ENABLED`] を直接読んでいたが、`crate::gemm::MetalGemm` を
-/// base（off）/head（on）の 2 インスタンスで同一プロセス内に構築し
-/// interleaved に A/B 計測する運用（`docs/perf/metal-gemm-tgid-swizzle-ab.md`）
-/// のため、呼び出し元（`encode_dispatch_tiled`）がインスタンス保持の値を
-/// 渡せるようにする。呼び出し元は `crate::pipeline::
-/// make_pipeline_with_constants` へ渡す function constant 値と**同じ**
-/// `swizzle_enabled` を渡す責務を負う（シェーダ側 tgid 変換と grid 形状の
-/// 同期契約が崩れるため）。
+/// `bool` 引数なのは、`crate::gemm::MetalGemm` を base（off）/head（on）の 2 インスタンスで
+/// 同一プロセス内に構築して interleaved に A/B 計測できるようにするため
+/// （`docs/perf/metal-gemm-tgid-swizzle-ab.md`）。呼び出し元（`encode_dispatch_tiled`）は
+/// `crate::pipeline::make_pipeline_with_constants` へ渡す function constant 値と**同じ**
+/// `swizzle_enabled` を渡す責務を負う（シェーダ側 tgid 変換と grid 形状の同期契約が
+/// 崩れるため）。
 ///
-/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の
-/// doc comment を参照（同一の dead_code 誤検知回避）。
+/// `#[cfg(any(test, target_os = "macos"))]` の理由は [`SWIZZLE_LOG`] の doc comment を参照。
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn tiled_dispatch_grid_with(
     tiles_n: usize,
@@ -2460,9 +2370,8 @@ pub(crate) fn tiled_dispatch_grid(tiles_n: usize, tiles_m: usize) -> (usize, usi
 /// 本番経路で panic しない契約（`.claude/rules/coding-rust.md`）に従い、
 /// `cfg.bm == 0` または `cfg.bn == 0`、あるいは `groups_m * groups_n` の
 /// オーバーフロー（`usize` から `u64` へ拡張した値同士の積が `u64::MAX` を
-/// 超える極端な `m`／`n`）はいずれも `None` を返す（codex-review 指摘。
-/// PR #662）。通常経路（[`TileConfig::validate`] を通過した構成）では
-/// `bm`／`bn` は常に非ゼロのため実質的には常に `Some` を返す。
+/// 超える極端な `m`／`n`）はいずれも `None` を返す。通常経路（[`TileConfig::validate`]
+/// を通過した構成）では `bm`／`bn` は常に非ゼロのため実質的には常に `Some` を返す。
 pub fn actual_groups(m: usize, n: usize, cfg: TileConfig) -> Option<u64> {
     if cfg.bm == 0 || cfg.bn == 0 {
         return None;
@@ -2545,27 +2454,18 @@ impl OccupancyParams {
 
     /// コア飽和目標 threadgroup 数（`idealGroups`）を算出する。
     ///
-    /// `gpu_core_count * min(multiplier, smem_groups_per_core(cfg))`
-    /// （MFA 経験式にコア数×係数だけでなく threadgroup memory 予算による
-    /// 同時常駐数上限を組み合わせた一般化。イシュー #541 計画「設計方針」
-    /// §3.2）。`multiplier` には [`IDEAL_GROUPS_MULTIPLIER_F32`] 等の既定
-    /// 係数、または `examples/gemm_diagnosis.rs` の `--ideal-groups-multiplier`
-    /// 相当の明示指定値を渡す。
+    /// `gpu_core_count * min(multiplier, smem_groups_per_core(cfg))`（MFA 経験式に、
+    /// threadgroup memory 予算による同時常駐数上限を組み合わせた一般化）。`multiplier`
+    /// には [`IDEAL_GROUPS_MULTIPLIER_F32`] 等の既定係数、または
+    /// `examples/gemm_diagnosis.rs` の `--ideal-groups-multiplier` 相当の明示指定値を渡す。
     ///
-    /// `gpu_core_count == 0`・`multiplier == 0`・積のオーバーフローは
-    /// `None`（fail-closed。`examples/gemm_diagnosis.rs::
-    /// parse_device_profile_override` の CLI 検証と同方針。「occupancy
-    /// 判定を無効化するフォールバック」として呼び出し側が扱う契約は
-    /// [`select_with_occupancy`] が確定済み（イシュー #542）。
-    ///
-    /// `smem_groups_per_core(cfg) == 0`（`cfg` の threadgroup memory
-    /// 使用量がデバイス上限を超える等、同時常駐不能な構成）の場合も
-    /// `effective_multiplier` が 0 になり同様に `None` を返す（codex-review
-    /// 指摘・PR #662）。ここを素通りして `Some(0)` を返すと、
-    /// [`is_underoccupied`] へ渡した際に通常 `actual > 0` のため
-    /// `actual <= 0` が false 判定となり、実行不能なタイルを
-    /// 「under-occupied ではない」と誤判定してしまう（fail-closed 契約に
-    /// 反する）。
+    /// - `gpu_core_count == 0`・`multiplier == 0`・積のオーバーフローは `None`
+    ///   （fail-closed。「occupancy 判定を無効化するフォールバック」として呼び出し側が
+    ///   扱う契約は [`select_with_occupancy`] が確定済み）。
+    /// - `smem_groups_per_core(cfg) == 0`（threadgroup memory 使用量がデバイス上限を
+    ///   超える等、同時常駐不能な構成）も `effective_multiplier` が 0 になり `None`。
+    ///   素通りして `Some(0)` を返すと、[`is_underoccupied`] で `actual <= 0` が
+    ///   false となり、実行不能なタイルを「under-occupied ではない」と誤判定する。
     pub fn ideal_groups(&self, multiplier: u32, cfg: TileConfig) -> Option<u64> {
         if self.gpu_core_count == 0 || multiplier == 0 {
             return None;
@@ -2578,50 +2478,34 @@ impl OccupancyParams {
     }
 }
 
-/// `actual`（[`actual_groups`]）が `ideal`（[`OccupancyParams::ideal_groups`]）
-/// 以下かどうかを判定する（MFA の小ブロック縮退条件相当: under-occupied
-/// なら小さいタイルへ切り替える判断材料になる）。境界一致（`actual ==
-/// ideal`）は under-occupied 側（`true`）に倒す（fail-safe: 「ちょうど
-/// 目標」を「十分」と誤認せず縮退候補に含める）。閾値運用（[`select`] への
-/// 組み込み）は [`select_with_occupancy`] が担う（イシュー #542）。
+/// `actual`（[`actual_groups`]）が `ideal`（[`OccupancyParams::ideal_groups`]）以下か
+/// を判定する（MFA の小ブロック縮退条件相当: under-occupied なら小さいタイルへ
+/// 切り替える判断材料になる）。境界一致（`actual == ideal`）は under-occupied 側
+/// （`true`）に倒す（fail-safe: 「ちょうど目標」を「十分」と誤認しない）。
+/// 閾値運用（[`select`] への組み込み）は [`select_with_occupancy`] が担う。
 pub fn is_underoccupied(actual: u64, ideal: u64) -> bool {
     actual <= ideal
 }
 
-// --- split-K 2 パス選択（イシュー #1474・親設計 `docs/backend-metal-splitk-decision.md`）---
+// --- split-K 2 パス選択（親設計 `docs/backend-metal-splitk-decision.md`）---
 //
-// `gemm_simdgroup_tiled`（`shaders/gemm.metal`）は K 方向の threadgroup
-// 分割を持たないため、K が M/N に対して支配的な形状（`docs/backend-
-// metal-splitk-decision.md` §3 の対象 9 形状）では threadgroup 数が
-// GPU コア数を大きく下回り並列度が枯渇する（同 doc §2〜§3）。本節は
-// MLX steel の split-K 選択条件（Case 1。同 doc §1 出典）を移植した純関数
-// [`should_split_k`] と、split-K 経路が使う threadgroup 構成
-// [`split_k_tile`] を提供する。
+// `gemm_simdgroup_tiled`（`shaders/gemm.metal`）は K 方向の threadgroup 分割を持たない
+// ため、K が M/N に対して支配的な形状では threadgroup 数が GPU コア数を大きく下回り
+// 並列度が枯渇する（同 doc §2〜§3）。本節は MLX steel の split-K 選択条件（Case 1。
+// 同 doc §1 出典）を移植した純関数 [`should_split_k`] と、split-K 経路が使う
+// threadgroup 構成 [`split_k_tile`] を提供する。
 //
-// **本節は選択判定のみを扱う**。実際の 2 パスディスパッチ（パス 1: K
-// 区間ごとの部分和を device スクラッチへ書く 3 次元 dispatch・パス 2:
-// 固定順序逐次縮約）は `crate::gemm::MetalGemm::dispatch_split_k*`
-// （`gemm.rs`）が担う。性能 A/B は #1475（暫定 ADOPT・3/5 run）、本番
-// 結線可否は #1476 で確定した（**結線しない**。性能判定 undetermined・
-// 数値契約未承認の 2 ブロッカー。`docs/backend-metal-splitk-decision.md`
-// §4）。ブロッカー 2（数値契約未承認）は #1511 の適用拡張承認・#1513 の
-// `SPLIT_K_NUMERIC_CONTRACT_APPROVED=true` 切替で解消済み。ブロッカー 1
-// （性能の正式 ADOPT 判定）は #1515 へ引き継がれ、#1515 §10.4 が
-// 2026-09-11 に M4 Max 実機 5 run で **ADOPT** と正式確定した
-// （`docs/perf/metal-gemm-splitk-ab.md` §10.4）。これを受け、#1516
-// （Phase 2）は `select`/`select_for_device` への本番結線コードを
-// `select_route_for_device`（下記）経由で追加し、split-K 2 パス経路を
-// `crate::gemm::MetalGemm::dispatch_auto` の本番既定経路として結線した
-// （`docs/backend-metal-splitk-decision.md` §5）。結線の有無自体を切り
-// 替えるコンパイル時定数ゲート（旧 `SPLIT_K_DISPATCH_AUTO_PRODUCTION_
-// ENABLED`）は #1547 で撤去し、`crate::split_k_runtime` の実行時トグル
-// （`AtomicBool`。既定 `true`）へ一本化した（`docs/backend-metal-
-// splitk-decision.md` §5「実行時トグル」参照）。`MetalGemm::new` が
-// 構築する通常インスタンスは `split_k_auto_enabled=true` 固定であり、
-// `MetalGemm::new_with_split_k_auto(ctx, false)` による per-instance
-// opt-out のみが classic 経路へ固定される（`crate::gemm::MetalGemm::
-// dispatch_auto` doc コメント参照）。`should_split_k`／`split_k_tile`
-// 自体の選択ロジックは変更しない。
+// **本節は選択判定のみを扱う**。2 パスディスパッチ（パス 1: K 区間ごとの部分和を
+// device スクラッチへ書く 3 次元 dispatch・パス 2: 固定順序逐次縮約）は
+// `crate::gemm::MetalGemm::dispatch_split_k*`（`gemm.rs`）が担う。
+// 性能は M4 Max 実機 5 run で ADOPT（`docs/perf/metal-gemm-splitk-ab.md` §10.4）、
+// 数値契約は承認済み（`SPLIT_K_NUMERIC_CONTRACT_APPROVED=true`）で、
+// `select_route_for_device`（下記）経由で `crate::gemm::MetalGemm::dispatch_auto` の
+// 本番既定経路に結線されている（`docs/backend-metal-splitk-decision.md` §5）。
+// 結線の有無は `crate::split_k_runtime` の実行時トグル（`AtomicBool`。既定 `true`）で
+// 切り替え、`MetalGemm::new` の通常インスタンスは `split_k_auto_enabled=true` 固定
+// （`MetalGemm::new_with_split_k_auto(ctx, false)` による per-instance opt-out のみが
+// classic 経路へ固定する）。
 
 /// [`should_split_k_with`] の判定パラメータ（MLX steel Case 1 の閾値を
 /// 実行時に差し替え可能にする。既定値は [`SplitKParams::MLX_CASE1_M4_MAX`]）。
@@ -2722,58 +2606,45 @@ pub fn split_k_tile(m: usize, n: usize) -> TileConfig {
     }
 }
 
-/// [`should_split_k_with`] を [`SplitKParams::MLX_CASE1_M4_MAX`] で呼ぶ
-/// 既定入口。`crate::gemm::MetalGemm::dispatch_split_k*`（イシュー #1474
-/// の opt-in 自動判定入口。数値契約ゲート済みで既に有効）が使う（イシュー
-/// #1474 計画 §4.2）ほか、[`select_route_for_device`]（本モジュール。
-/// #1516 で `dispatch_auto` へ結線された経路）からも呼ばれる。
-/// `dispatch_auto` 側が `select_route_for_device`（延いては本関数）を
-/// 呼ぶ実際の条件は `MetalGemm::split_k_auto_enabled &&
-/// SPLIT_K_NUMERIC_CONTRACT_APPROVED && crate::split_k_runtime::
-/// split_k_enabled()` である。`split_k_auto_enabled` は通常コンストラクタ
-/// `MetalGemm::new` が **`true` 固定**で与える（#1547 でコンパイル時
-/// 定数ゲート `SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED` を撤去し、
-/// per-instance フィールドの固定値へ一本化した）。したがって
-/// `MetalGemm::new` で構築した本番経路もこの経路から本関数を呼ぶ
-/// （`MetalGemm::new_with_split_k_auto(ctx, false)` による明示 opt-out
-/// のみが classic 経路へ固定される。実行時トグル
-/// `crate::split_k_runtime::set_split_k_enabled(false)`（既定 `true`）
-/// を使えばインスタンスを再構築せずに classic 経路へ切り替えられる。
-/// `crate::gemm::MetalGemm::dispatch_auto` doc コメント「split-K 本番
-/// 結線」節参照）。
+/// [`should_split_k_with`] を [`SplitKParams::MLX_CASE1_M4_MAX`] で呼ぶ既定入口。
+/// `crate::gemm::MetalGemm::dispatch_split_k*`（opt-in 自動判定入口）と
+/// [`select_route_for_device`]（`dispatch_auto` に結線された経路）が使う。
+/// `dispatch_auto` が本関数を呼ぶ条件は `MetalGemm::split_k_auto_enabled &&
+/// SPLIT_K_NUMERIC_CONTRACT_APPROVED && crate::split_k_runtime::split_k_enabled()`。
+/// `split_k_auto_enabled` は `MetalGemm::new` が `true` 固定で与える
+/// （`MetalGemm::new_with_split_k_auto(ctx, false)` による明示 opt-out のみが classic 経路へ
+/// 固定する。実行時トグル `crate::split_k_runtime::set_split_k_enabled(false)`
+/// 〈既定 `true`〉でもインスタンスを再構築せず classic 経路へ切り替えられる。
+/// `crate::gemm::MetalGemm::dispatch_auto` doc「split-K 本番結線」節参照）。
 pub fn should_split_k(m: usize, n: usize, k: usize) -> Option<SplitKPlan> {
     should_split_k_with(m, n, k, &SplitKParams::MLX_CASE1_M4_MAX)
 }
 
-/// split-K（K 方向 2 パス分割）を採用すべきかを判定し、採用する場合は
-/// 実行計画（[`SplitKPlan`]）を返す純関数。`m`/`n`/`k` のいずれかが `0`
-/// の場合は常に `None`（空形状は classic 経路〈既存 `select`〉に委ねる。
-/// fail-closed）。
+/// split-K（K 方向 2 パス分割）を採用すべきかを判定し、採用する場合は実行計画
+/// （[`SplitKPlan`]）を返す純関数。`m`/`n`/`k` のいずれかが `0` の場合は常に `None`
+/// （空形状は classic 経路〈既存 `select`〉に委ねる。fail-closed）。
 ///
-/// 判定手順（イシュー #1474 計画 §4.2。全て `u64`・`checked_*`／`div_ceil`
-/// で桁あふれを回避）:
-/// 1. MLX Case 1: `ceil(m/16)*ceil(n/16) <= tmn16_max && k/16 >=
-///    min_k_tiles16 && k >= max(m,n)`（K 支配的・タイル数上限内）。
-/// 2. 並列度条件（#1308）: [`split_k_tile`] での [`actual_groups`] が
-///    `max_groups` 未満（classic 経路で既に十分な並列度がある形状を
-///    除外する。これにより MLX Case 1 単体では true になる
-///    `(256,256,*)`・正方 512 以上を排除する。#1474 計画 §3「注意」）。
+/// 判定手順（全て `u64`・`checked_*`／`div_ceil` で桁あふれを回避）:
+/// 1. MLX Case 1: `ceil(m/16)*ceil(n/16) <= tmn16_max && k/16 >= min_k_tiles16 &&
+///    k >= max(m,n)`（K 支配的・タイル数上限内）。
+/// 2. 並列度条件: [`split_k_tile`] での [`actual_groups`] が `max_groups` 未満
+///    （classic 経路で既に十分な並列度がある形状を除外する。これにより MLX Case 1
+///    単体では true になる `(256,256,*)`・正方 512 以上を排除する）。
 /// 3. `partitions = clamp(next_pow2(max(1, tk16 / (ceil(m/32)*ceil(n/32)))),
 ///    min_partitions, max_partitions)`（`tk16 = k/16`）。
 /// 4. `k_tiles = ceil(k / tile.bk)`（`tile = split_k_tile(m,n)`）。
 ///    `next_pow2` が K タイル数を超える分割を作らないよう
 ///    `partitions = min(partitions, prev_pow2(k_tiles))` で丸める。
 ///    丸め後 `partitions < 2` なら `None`。
-/// 5. `k_per_partition = (k_tiles / partitions) * tile.bk`（`tile.bk` の
-///    倍数・`k_per_partition >= tile.bk`）。末尾パーティションは
-///    `k_per_partition` を超える端数（K が `partitions * k_per_partition`
-///    で割り切れない場合の残り。K の非 16 整除分を含む）を引き受ける
-///    （`crate::gemm` 側の 2 パス実装が `k_end = min(k_begin +
-///    k_per_partition, dims.k)`／最終区間は `dims.k` まで、として処理）。
-/// 6. `tile.validate(1024, u32::MAX)`（threadgroup スレッド数上限のみ
-///    検査。共有メモリ上限は呼び出し側〈`crate::gemm`〉のデバイス実測値
-///    で別途検証するため、ここでは緩い上限で機構的な妥当性のみを
-///    確認する）に失敗すれば `None`。
+/// 5. `k_per_partition = (k_tiles / partitions) * tile.bk`（`tile.bk` の倍数・
+///    `k_per_partition >= tile.bk`）。末尾パーティションは `k_per_partition` を超える
+///    端数（K が `partitions * k_per_partition` で割り切れない場合の残り。K の非 16
+///    整除分を含む）を引き受ける（`crate::gemm` 側の 2 パス実装が
+///    `k_end = min(k_begin + k_per_partition, dims.k)`／最終区間は `dims.k` まで、
+///    として処理）。
+/// 6. `tile.validate(1024, u32::MAX)`（threadgroup スレッド数上限のみ検査。共有メモリ
+///    上限は呼び出し側 `crate::gemm` のデバイス実測値で別途検証するため、ここでは
+///    緩い上限で機構的な妥当性のみを確認する）に失敗すれば `None`。
 pub fn should_split_k_with(
     m: usize,
     n: usize,
@@ -3008,11 +2879,9 @@ mod tests {
 
     #[test]
     fn shared_mem_bytes_includes_derived_pad_in_both_tile_strides_when_staged() {
-        // イシュー #538 codex-review 指摘 P1 再指摘対応（PR #673）で `pad` を
-        // `staged` からの導出値（[`TileConfig::pad`]）へ変更した。`staged:
-        // true` は常に `pad()=TGP_PAD_ELEMS=4` を両タイルの行末へ加算する:
-        // A: 64x(16+4)=64x20, B: 16x(64+4)=16x68 -> (1280+1088)*4 = 9472 バイト
-        // （旧 pad=0 時点は 8192 バイトだった）。
+        // `pad` は `staged` からの導出値（[`TileConfig::pad`]）。`staged: true` は常に
+        // `pad()=TGP_PAD_ELEMS=4` を両タイルの行末へ加算する:
+        // A: 64x(16+4)=64x20, B: 16x(64+4)=16x68 -> (1280+1088)*4 = 9472 バイト。
         let cfg = TileConfig {
             bm: 64,
             bn: 64,
@@ -3312,17 +3181,12 @@ mod tests {
 
     #[test]
     fn shared_mem_bytes_saturates_instead_of_wrapping_on_overflow() {
-        // codex-review 指摘（P0・#538 PR レビュー）: `bm`/`bn`/`bk` は任意の
-        // `u32` を受け取れる公開フィールドのため、以前の `u32` のみの演算
-        // では `bm*(bk+pad) + bk*(bn+pad)) * 4` がオーバーフローして小さな
-        // 値へ wrap し、`validate` の `ExceedsSharedMemory` 検査を迂回でき
-        // ていた。`pad` は #538 codex-review 指摘 P1 再指摘対応（PR #673）で
-        // `staged` からの導出値（[`TileConfig::pad`]。0 または
-        // `TGP_PAD_ELEMS=4` の固定値）へ変わりオーバーフロー源ではなくなった
-        // ため、本 regression test は `bk` に `u32::MAX` 近辺の値を与える
-        // ケースへ retarget する。`u32::MAX` を返し、`validate` 側の
-        // `bytes > max_shared_mem_bytes` 比較で必ず拒否されることを確認する
-        // （wrap による小さい値への回帰を防ぐ regression test）。
+        // `bm`/`bn`/`bk` は任意の `u32` を受け取れる公開フィールドのため、`u32` のみの
+        // 演算では `(bm*(bk+pad) + bk*(bn+pad)) * 4` が wrap して小さな値になり、
+        // `validate` の `ExceedsSharedMemory` 検査を迂回できてしまう。`pad` は `staged`
+        // からの導出値（[`TileConfig::pad`]。0 または `TGP_PAD_ELEMS=4`）でオーバーフロー
+        // 源ではないため、`bk` に `u32::MAX` 近辺の値を与える。`u32::MAX` へ飽和し、
+        // `validate` の `bytes > max_shared_mem_bytes` 比較で必ず拒否されることを確認する。
         let cfg = TileConfig {
             bm: 64,
             bn: 64,
@@ -3506,9 +3370,8 @@ mod tests {
 
     #[test]
     fn thread_count_saturates_instead_of_wrapping_on_overflow() {
-        // codex-review 指摘（P0・#538 PR レビュー）: `wm`/`wn` に極端に
-        // 大きい値を与えると `wm*wn*32` が `u32` でオーバーフローし wrap
-        // しうる。飽和させることで `validate` の `TooManyThreads` 検査が
+        // `wm`/`wn` に極端に大きい値を与えると `wm*wn*32` が `u32` でオーバーフローし
+        // wrap しうる。飽和させることで `validate` の `TooManyThreads` 検査が
         // 確実に働くことを確認する。
         let cfg = TileConfig {
             bm: 8,
@@ -3523,11 +3386,10 @@ mod tests {
 
     #[test]
     fn pad_is_derived_purely_from_staged() {
-        // イシュー #538 codex-review 指摘 P1 再指摘対応（PR #673）: `pad` は
-        // 構造体フィールドではなく `staged` から導出する（本ファイル冒頭
-        // [`TileConfig`] ドキュメント「破壊的変更を伴わない導入設計」節
-        // 参照）。この設計により従来どおり 6 フィールドの構造体リテラル
-        // 構築が無改変で動作し続けることを確認する。
+        // `pad` は構造体フィールドではなく `staged` から導出する（本ファイル冒頭
+        // [`TileConfig`] ドキュメント「破壊的変更を伴わない導入設計」節参照）。
+        // この設計により従来どおり 6 フィールドの構造体リテラル構築が無改変で動作し
+        // 続けることを確認する。
         let staged_cfg = TileConfig {
             bm: 32,
             bn: 32,
@@ -3597,16 +3459,12 @@ mod tests {
 
     #[test]
     fn bm_not_divisible_display_does_not_panic_on_overflowing_wm() {
-        // イシュー #538 codex-review 指摘（P1・再指摘）: `validate` は
-        // `wm.checked_mul(8)` の失敗（`wm=u32::MAX` 等）も
-        // `BmNotDivisibleByWm8` として返すが、その `Display` 実装が `wm*8`
-        // を未検査で再計算していたため、overflow-checks 有効な本番ビルド
-        // では `to_string()`（エラー表示）自体が panic していた
-        // （`.claude/rules/coding-rust.md` 「本番経路で unwrap/expect を
-        // 使わない」と同じ精神＝本番経路の panic を避ける）。本ワークスペース
-        // は `[profile.dev]` で `overflow-checks` を明示 `false` にしていない
-        // ため既定の `true` が有効で、本テストは実際に overflow-checks 有効
-        // なビルドで実行される（regression 検知が機能する前提）。
+        // `validate` は `wm.checked_mul(8)` の失敗（`wm=u32::MAX` 等）も
+        // `BmNotDivisibleByWm8` として返す。その `Display` 実装が `wm*8` を未検査で
+        // 再計算すると overflow-checks 有効な本番ビルドで `to_string()`（エラー表示）
+        // 自体が panic する（`.claude/rules/coding-rust.md` 「本番経路で
+        // unwrap/expect を使わない」と同じ精神）。本ワークスペースは `overflow-checks`
+        // が既定の `true` のため、本テストは overflow-checks 有効なビルドで実行される。
         let cfg = TileConfig {
             bm: 64,
             bn: 64,
@@ -3628,7 +3486,7 @@ mod tests {
     #[test]
     fn bn_not_divisible_display_does_not_panic_on_overflowing_wn() {
         // 上記 `bm_not_divisible_display_does_not_panic_on_overflowing_wm`
-        // と同じ理由（イシュー #538 codex-review 指摘 P1・再指摘）の `bn`/`wn` 版。
+        // と同じ理由の `bn`/`wn` 版。
         let cfg = TileConfig {
             bm: 64,
             bn: 64,
@@ -3693,9 +3551,7 @@ mod tests {
             wn: 2,
             staged: true,
         };
-        // pad() は staged=true から常に 4 を導出する（イシュー #538
-        // codex-review 指摘 P1 再指摘対応・PR #673）ため 9472 バイト
-        // （旧 pad=0 時点は 8192 バイトだった）。
+        // pad() は staged=true から常に 4 を導出するため 9472 バイト。
         assert_eq!(cfg.shared_mem_bytes(), 9472);
         let err = cfg.validate(1024, 4096).unwrap_err();
         assert!(matches!(
@@ -3710,7 +3566,7 @@ mod tests {
     #[test]
     fn validate_rejects_acc_rows_exceeding_max() {
         // bm=128, wm=1 -> acc_rows=(128/1)/8=16 > MAX_ACC=8。
-        // レビュー指摘の再現ケース（#188 PR review）:
+        // 再現ケース:
         // カーネル側 acc[MAX_ACC][MAX_ACC] への範囲外書き込みに直結する。
         let cfg = TileConfig {
             bm: 128,
@@ -3816,23 +3672,17 @@ mod tests {
 
     #[test]
     fn validate_ok_implies_vec_width_divisibility() {
-        // 不変条件テスト（イシュー #535・codex-review 指摘対応 PR #672）:
-        // `TileConfigError` に専用の VEC_WIDTH 整除検査 variant を追加する
-        // 代わりに、既存の 8 整除検査（`bk % 8 == 0`・
-        // `bn % (wn*8) == 0` かつ `wn >= 1` ⟹ `bn % 8 == 0`）が
-        // `VEC_WIDTH`（4）整除を数学的に包含することをここで固定する。
-        // `validate` が Ok を返す `staged=true` 構成は必ず `bk`/`bn` が
-        // 4 の倍数であることを bm/bn/bk/wm/wn の小さな全域で検査する。
+        // 不変条件テスト: `TileConfigError` に専用の VEC_WIDTH 整除検査 variant を
+        // 設けず、既存の 8 整除検査（`bk % 8 == 0`・`bn % (wn*8) == 0` かつ `wn >= 1`
+        // ⟹ `bn % 8 == 0`）が `VEC_WIDTH`（4）整除を数学的に包含することを固定する。
+        // `validate` が Ok を返す `staged=true` 構成は必ず `bk`/`bn` が 4 の倍数で
+        // あることを bm/bn/bk/wm/wn の小さな全域で検査する。
         //
-        // 注意（イシュー #535 review 再指摘）: この入力集合で `validate`
-        // を通る `bk` は元々すべて 8 の倍数（＝ 4 の倍数でもある）ため、
-        // 本テスト単体は「8 整除検査が 4 整除を包含する」という設計判断を
-        // 独立に保証しない（将来 `bk % 8` の検査が誤って `bk % 4` へ
-        // 弱められても、このテストは通り続けてしまう）。その退行を実際に
-        // 検知するのは直後の
-        // `validate_rejects_bk_that_is_vec_width_multiple_but_not_eight`
-        // であり、本テストは「現状の実装で Ok になる構成が包含関係と
-        // 矛盾しないこと」を固定する回帰ガードに留まる。
+        // 注意: この入力集合で `validate` を通る `bk` は元々すべて 8 の倍数のため、
+        // 本テスト単体は「8 整除検査が 4 整除を包含する」設計判断を独立に保証しない
+        // （`bk % 8` の検査が `bk % 4` へ弱められても通り続ける）。その退行を検知する
+        // のは直後の `validate_rejects_bk_that_is_vec_width_multiple_but_not_eight`
+        // で、本テストは「Ok になる構成が包含関係と矛盾しないこと」を固定する回帰ガード。
         for bm in [8u32, 16, 32, 64] {
             for bn in [8u32, 16, 32, 64] {
                 for bk in [4u32, 6, 8, 12, 16, 24, 32] {
@@ -4001,17 +3851,11 @@ mod tests {
 
     #[test]
     fn select_picks_measured_best_config_for_true_square_shapes() {
-        // イシュー #1039・2026-08-31/09-01 M4 Max 実機実測（`CANDIDATES` 全
-        // 8 候補・2 回計測いずれも同順位）: #744（2026-08-19）は `m == n
-        // == k` の 512/1024/2048/4096 の 4 点で CANDIDATES[3]（32x32）一律
-        // 選択を確定させたが、#1038〜#1040 の staged 経路変更を経て同じ
-        // 4 点を再実測した結果 CANDIDATES[3] はもはや最良候補ではなかった
-        // （size=4096: CANDIDATES[3] 8.24〜8.36 TFLOPS に対し最良候補
-        // CANDIDATES[2] 9.76〜9.91 TFLOPS。詳細値は
-        // `docs/perf/metal-gemm-tile-table.md`）。旧テスト名
-        // `select_picks_mid_square_config_for_large_true_square_shapes` は
-        // #744 是正時点の「一律 CANDIDATES[3]」前提を反映していたため
-        // リネームし期待値を更新する。
+        // M4 Max 実機実測（`CANDIDATES` 全 8 候補・2 回計測いずれも同順位）: `m == n == k`
+        // の 512/1024/2048/4096 の 4 点で CANDIDATES[3]（32x32）が最良候補では
+        // なかった（size=4096: CANDIDATES[3] 8.24〜8.36 TFLOPS に対し最良候補
+        // CANDIDATES[2] 9.76〜9.91 TFLOPS。詳細値は `docs/perf/metal-gemm-tile-table.md`）。
+        // 期待値は測定済み最良候補の厳密一致テーブルの値。
         assert_eq!(
             select_for_device(512, 512, 512, verified_m4_max_for_test()),
             CANDIDATES[5]
@@ -4032,17 +3876,13 @@ mod tests {
 
     #[test]
     fn select_exact_match_table_is_gated_by_m4_max_gpu_core_count() {
-        // P1・codex-review 指摘・PR #1108 レビュー対応の回帰テスト:
-        // イシュー #1039 の厳密一致テーブル（`exact_match_cfg`）は M4 Max
-        // （40 コア構成）実機実測のみが根拠であり、`gpu_core_count` が
-        // `Some(M4_MAX_GPU_CORE_COUNT)` と一致する場合にのみ適用される
-        // （`select_with_occupancy_for_device` 本体の「機種ゲート」節）。
-        // 一致しない
-        // コア数・取得不能（`None`）の場合は、実測点の `(m, n, k)` を
-        // 与えても本テーブルを経由せず、既存の形状クラス判定（この 4 点は
-        // いずれも `m == n == k` かつ `SQUARE_MEASURED_MAX` 以内の真の
-        // 正方立方形状のため #744 是正後の CANDIDATES[3]）へ落ちることを
-        // 固定する。
+        // 回帰テスト: 厳密一致テーブル（`exact_match_cfg`）は M4 Max（40 コア構成）
+        // 実機実測のみが根拠で、`gpu_core_count` が `Some(M4_MAX_GPU_CORE_COUNT)` と
+        // 一致する場合にのみ適用される（`select_with_occupancy_for_device` 本体の
+        // 「機種ゲート」節）。一致しないコア数・取得不能（`None`）の場合は、実測点の
+        // `(m, n, k)` を与えても本テーブルを経由せず、既存の形状クラス判定（この 4 点は
+        // いずれも `m == n == k` かつ `SQUARE_MEASURED_MAX` 以内の真の正方立方形状の
+        // ため CANDIDATES[3]）へ落ちることを固定する。
         for raw_gpu_core_count in [None, Some(24u32), Some(16), Some(60)] {
             assert_ne!(
                 raw_gpu_core_count,
@@ -4101,12 +3941,10 @@ mod tests {
 
     #[test]
     fn verify_m4_max_requires_both_gpu_core_count_and_soc_brand_to_match() {
-        // P1・codex-review 指摘・PR #1108 レビュー対応の回帰テスト:
-        // GPU コア数だけでは機種を一意に識別できない（`gpu_core_count ==
-        // 40` は M4 Max だけでなく M3 Max の 40 コア構成にも該当しうる）。
-        // `verify_m4_max` は GPU コア数と SoC ブランド文字列の両方が一致
-        // した場合にのみ `Some(M4_MAX_GPU_CORE_COUNT)` を返すことを固定
-        // する。
+        // 回帰テスト: GPU コア数だけでは機種を一意に識別できない
+        // （`gpu_core_count == 40` は M4 Max だけでなく M3 Max の 40 コア構成にも
+        // 該当しうる）。`verify_m4_max` は GPU コア数と SoC ブランド文字列の両方が
+        // 一致した場合にのみ `Some(M4_MAX_GPU_CORE_COUNT)` を返すことを固定する。
 
         // 両方一致: M4 Max 実機と判定する。
         assert_eq!(
@@ -4139,10 +3977,9 @@ mod tests {
 
     #[test]
     fn select_keeps_pre_744_behavior_for_true_square_beyond_measured_range() {
-        // P1・codex-review 指摘対応（PR #760）: `m == n` の実測は
-        // 512/1024/2048/4096 の 4 点のみ（#744）。4096 超の正方形状（実測
-        // 対象外）へ CANDIDATES[3] 一律選択を無制限に広げないことを固定する
-        // （#744 是正前の挙動 `m,n >= LARGE(512)` なら CANDIDATES[0] を維持）。
+        // `m == n` の実測は 512/1024/2048/4096 の 4 点のみ。4096 超の正方形状（実測
+        // 対象外）へ CANDIDATES[3] 一律選択を広げないことを固定する
+        // （`m,n >= LARGE(512)` なら CANDIDATES[0] を維持）。
         let cfg = select_for_device(8192, 8192, 8192, verified_m4_max_for_test());
         assert_eq!(cfg, CANDIDATES[0]);
         assert_eq!((cfg.bm, cfg.bn), (64, 64));
@@ -4150,15 +3987,13 @@ mod tests {
 
     #[test]
     fn select_keeps_pre_744_behavior_for_square_output_with_unmeasured_k() {
-        // P1・codex-review 指摘対応（PR #760）: #744 の実測は `m == n == k`
-        // の立方 GEMM（512/1024/2048/4096）のみ。`m == n` だが `k` が
-        // 異なる形状（例: (2048,2048,1536)）は依然実測範囲外のため、立方
-        // GEMM の実測結果を任意の `k` を持つ正方出力へ拡張しない
-        // （#744 是正前の挙動 `m,n >= LARGE(512)` なら CANDIDATES[0] を維持）。
-        // `(2048,2048,64)`／`(2048,2048,512)` はイシュー #1039 で実測
-        // したが 2 回計測で順位が入れ替わり厳密一致テーブルへは含めない
-        // ため（`select_keeps_pre_744_behavior_for_rank_unstable_measured_points`
-        // 参照）、本テストはそれ以外の `k`（実測対象外）で検証する。
+        // 実測は `m == n == k` の立方 GEMM（512/1024/2048/4096）のみ。`m == n` だが
+        // `k` が異なる形状（例: (2048,2048,1536)）は実測範囲外のため、立方 GEMM の
+        // 実測結果を任意の `k` の正方出力へ拡張せず、`m,n >= LARGE(512)` なら
+        // CANDIDATES[0] を維持する。`(2048,2048,64)`／`(2048,2048,512)` は 2 回計測で
+        // 順位が入れ替わり厳密一致テーブルへ含めないため（`select_keeps_pre_744_
+        // behavior_for_rank_unstable_measured_points` 参照）、本テストはそれ以外の
+        // `k` で検証する。
         let cfg = select_for_device(2048, 2048, 1536, verified_m4_max_for_test());
         assert_eq!(cfg, CANDIDATES[0]);
         assert_eq!((cfg.bm, cfg.bn), (64, 64));
@@ -4166,14 +4001,11 @@ mod tests {
 
     #[test]
     fn select_keeps_pre_744_behavior_for_rank_unstable_measured_points() {
-        // イシュー #1039・2026-08-31/09-01 M4 Max 実機実測（PR #1108
-        // codex-review・cursor[bot] 指摘対応）: `(2048,2048,64)`・
-        // `(2048,2048,512)`・`(1024,1536,1536)` は 2 回計測
-        // （run1/run2。`docs/perf/logs/metal-gemm-tile-table-1039/`）で
-        // 最良候補の順位が入れ替わった（プロセス間変動。
-        // `docs/perf/metal-gemm-tile-table.md` §3・§5「順位不安定のため
-        // 反映しない」節）ため、厳密一致テーブルへ含めない（本ファイル
-        // 冒頭コメントの「2 回一致した点のみ反映する」方針どおり）。
+        // M4 Max 実機実測: `(2048,2048,64)`・`(2048,2048,512)`・`(1024,1536,1536)` は
+        // 2 回計測（run1/run2。`docs/perf/logs/metal-gemm-tile-table-1039/`）で最良候補の
+        // 順位が入れ替わった（プロセス間変動。`docs/perf/metal-gemm-tile-table.md`
+        // §3・§5「順位不安定のため反映しない」節）ため、厳密一致テーブルへ含めない
+        // （本ファイル冒頭コメントの「2 回一致した点のみ反映する」方針）。
         // よって #744 是正前の挙動（`m,n >= LARGE(512)` なら
         // CANDIDATES[0]）のまま変わらないことを固定する回帰ガード。
         assert_eq!(
@@ -4199,14 +4031,12 @@ mod tests {
 
     #[test]
     fn select_keeps_pre_744_behavior_for_near_square_large_rectangle() {
-        // PR #760 codex-review 指摘対応: 縦長・横長いずれにも該当しないが
-        // `m != n` の準正方長方形一般に対して、実測されていない `(m, n,
-        // k)` の組へ CANDIDATES[3] 一律選択を広げる根拠はない。この帯域は
-        // 引き続き #744 是正前の挙動（`m,n >= 512` なら CANDIDATES[0]）を
-        // 既定として維持する（実測点のみイシュー #1039 の厳密一致テーブル
-        // で上書きする。下の `select_picks_measured_best_config_for_
-        // near_square_large_rectangle` 参照）。本例は `(1536, 1024, 512)`
-        // で `k` を実測点（1024）と変えて厳密一致から外している。
+        // 縦長・横長いずれにも該当しない `m != n` の準正方長方形一般は、実測されていない
+        // `(m, n, k)` の組へ CANDIDATES[3] 一律選択を広げる根拠がないため、既定として
+        // `m,n >= 512` なら CANDIDATES[0] を維持する（実測点のみ厳密一致テーブルで
+        // 上書きする。下の `select_picks_measured_best_config_for_near_square_large_rectangle`
+        // 参照）。本例は `(1536, 1024, 512)` で `k` を実測点（1024）と変えて
+        // 厳密一致から外している。
         let cfg = select_for_device(1536, 1024, 512, verified_m4_max_for_test());
         assert_eq!(cfg, CANDIDATES[0]);
         assert_eq!((cfg.bm, cfg.bn), (64, 64));
@@ -4214,16 +4044,13 @@ mod tests {
 
     #[test]
     fn select_picks_measured_best_config_for_near_square_large_rectangle() {
-        // イシュー #1039・2026-08-31/09-01 M4 Max 実機実測: 準正方長方形
+        // M4 Max 実機実測（`docs/perf/metal-gemm-tile-table.md`）: 準正方長方形
         // （`m != n`・縦横比 < 2）の `(1536,1024,1024)` は 2 回計測いずれも
-        // `CANDIDATES[1]` が最良で一致しており、CANDIDATES[0]（是正前の
-        // 安全側フォールバック値）比 約 5〜6 倍の逸失があることを確認した
-        // （CANDIDATES[0] 1.16〜1.18 TFLOPS に対し CANDIDATES[1] 6.29〜
-        // 6.35 TFLOPS。詳細値は `docs/perf/metal-gemm-tile-table.md`）。
-        // `(1024,1536,1536)` は 2 回計測で順位が入れ替わったため厳密一致
-        // テーブルへ含めない（
-        // `select_keeps_pre_744_behavior_for_rank_unstable_measured_points`
-        // 参照）。
+        // `CANDIDATES[1]` が最良で、CANDIDATES[0]（安全側フォールバック値）比
+        // 約 5〜6 倍の差がある（CANDIDATES[0] 1.16〜1.18 TFLOPS に対し
+        // CANDIDATES[1] 6.29〜6.35 TFLOPS）。`(1024,1536,1536)` は 2 回計測で順位が
+        // 入れ替わったため厳密一致テーブルへ含めない
+        // （`select_keeps_pre_744_behavior_for_rank_unstable_measured_points` 参照）。
         assert_eq!(
             select_for_device(1536, 1024, 1024, verified_m4_max_for_test()),
             CANDIDATES[1]
@@ -4294,27 +4121,16 @@ mod tests {
 
     #[test]
     fn select_with_occupancy_true_square_shapes_bypass_occupancy_shrink_via_step1() {
-        // #744 是正後、段 1（形状判定）は `m == n`（真の正方形状）に対して
-        // 常に CANDIDATES[3]（大タイル系 CANDIDATES[0..=2] に非該当）を
-        // 返すため、occupancy 縮退（段 2）の対象外となり params の値に
-        // 関わらず CANDIDATES[3] のまま確定する。旧テスト
-        // `select_with_occupancy_shrinks_512_square_under_m4_max_expected_params`・
-        // `select_with_occupancy_keeps_large_squares_from_1024_under_m4_max_expected_params`
-        // は「正方大形状 → CANDIDATES[0]」だった段 1 の挙動を前提に occupancy
-        // 縮退の有無で 512 と 1024/2048/4096 を書き分けていたが、その分岐が
-        // 撤去されたため意味を失い本テストへ統合する
-        // （occupancy 縮退の検証自体は縦長/横長形状のテストが引き続き担う）。
-        // イシュー #1039 の厳密一致テーブル（`select_with_occupancy` 冒頭）
-        // がこれら 4 点の `shape_cfg` を測定済み最良候補へ差し替える（P1・
-        // codex-review 指摘・PR #1108 レビュー対応で occupancy 判定を迂回
-        // しない構造へ変更済み）。512/1024/2048/4096 いずれも
-        // `is_large_tile_candidate`（`bm*bn` が CANDIDATES[3] 超）の対象
-        // であり、この `m4_max_expected_params()` 下では 4 点とも
-        // `is_underoccupied` が偽（over-occupied）のため実際には縮退しない
-        // （期待値は `select` 側と同一。`select_picks_measured_best_config_
-        // for_true_square_shapes` 参照。underoccupied 時に実際に縮退する
-        // ことは `select_with_occupancy_shrinks_exact_match_candidates_
-        // when_underoccupied` が別途固定する）。
+        // 段 1（形状判定）は `m == n`（真の正方形状）に対して常に CANDIDATES[3]
+        // （大タイル系 CANDIDATES[0..=2] に非該当）を返すため、occupancy 縮退（段 2）の
+        // 対象外となり params の値に関わらず CANDIDATES[3] のまま確定する。
+        // 厳密一致テーブル（`select_with_occupancy` 冒頭）が 512/1024/2048/4096 の
+        // `shape_cfg` を測定済み最良候補へ差し替えるが、いずれも `is_large_tile_candidate`
+        // （`bm*bn` が CANDIDATES[3] 超）の対象で、この `m4_max_expected_params()` 下では
+        // `is_underoccupied` が偽（over-occupied）のため縮退しない（期待値は `select` 側と
+        // 同一。`select_picks_measured_best_config_for_true_square_shapes` 参照）。
+        // under-occupied 時の縮退は `select_with_occupancy_shrinks_exact_match_
+        // candidates_when_underoccupied`、縦長/横長形状の縮退は別のテストが固定する。
         assert_eq!(
             select_with_occupancy_for_device(
                 512,
@@ -4359,27 +4175,17 @@ mod tests {
 
     #[test]
     fn select_with_occupancy_shrinks_exact_match_candidates_when_underoccupied() {
-        // P1・codex-review 指摘・PR #1108 レビュー対応の回帰テスト:
-        // 厳密一致テーブル（イシュー #1039）が返す `CANDIDATES[5]`／`[6]`
-        // （いずれも `bm=64,bn=32` で `CANDIDATES[1]`・縦長・大タイル系と
-        // 同一の threadgroup 分担面積）が、`is_large_tile_candidate` の
-        // 固定列挙（旧実装は `CANDIDATES[0..=2]` のみ）により構造上常に
-        // occupancy 縮退の対象外（867 行目相当で早期 return）になっていた
-        // 問題を固定する。`gpu_core_count` を小さくして意図的に
-        // under-occupied な状況を作り、実際に `CANDIDATES[3]`（中形状）へ
-        // 縮退することを検証する（`max_threadgroup_memory_bytes` は
-        // `m4_max_expected_params()` と同じ 32768 バイトのままにし、
-        // `smem_groups_per_core` によるキャップは変えず `gpu_core_count`
-        // のみを縮小することで `ideal_groups` を下げる）。
+        // 回帰テスト: 厳密一致テーブルが返す `CANDIDATES[5]`／`[6]`（いずれも
+        // `bm=64,bn=32` で `CANDIDATES[1]`・縦長・大タイル系と同一の threadgroup
+        // 分担面積）が、`is_large_tile_candidate` の対象になり、under-occupied 時に
+        // 実際に `CANDIDATES[3]`（中形状）へ縮退することを固定する。
+        // `gpu_core_count` だけを大きくして `ideal_groups` を引き上げ、
+        // `max_threadgroup_memory_bytes` は `m4_max_expected_params()` と同じ 32768 の
+        // まま（`smem_groups_per_core` のキャップは変えない）。
         //
-        // `is_underoccupied(actual, ideal)` は `actual <= ideal`（groups
-        // 数が目標に対して少なすぎる＝under-occupied）で縮退する契約
-        // （本ファイル [`is_underoccupied`] ドキュメント参照）。厳密一致点
-        // は `m == n` が大きく `actual_groups` 自体が大きいため、通常の
-        // `m4_max_expected_params()`（コア数 40）では over-occupied
-        // （縮退しない。上の `..._bypass_occupancy_shrink_via_step1` が
-        // 固定）。ここでは意図的にコア数を大きくし `ideal_groups` を
-        // `actual_groups` 以上へ引き上げることで under-occupied を作る。
+        // `is_underoccupied(actual, ideal)` は `actual <= ideal` で縮退する
+        // （[`is_underoccupied`] 参照）。通常のコア数 40 では厳密一致点は
+        // over-occupied で縮退しない（上の `..._bypass_occupancy_shrink_via_step1`）。
         //
         // (512,512,512) → 段 1 は `CANDIDATES[5]`（bm=64,bn=32,bk=32）。
         // actual_groups = ceil(512/64)*ceil(512/32) = 8*16 = 128。
@@ -4424,15 +4230,12 @@ mod tests {
 
     #[test]
     fn select_with_occupancy_747_confirms_absorption_by_744_correction() {
-        // イシュー #747「occupancy 選定式のサイズ帯条件分岐」の判断確定を
-        // 直接固定する回帰テスト: 2026-08-19 M4 Max 実機比較（512 で
-        // +45.6%・2048 で −5.6%・1024/4096 で ±1% 未満）が求めていた
-        // 「小サイズ帯のみ occupancy 有効化」は、#744 是正（段 1 が実測
-        // 帯域の正方立方形状に対し occupancy 縮退を経ず直接 CANDIDATES[3]
-        // を返すよう是正）により吸収された。実測帯域〈512/1024/2048/4096〉
-        // で occupancy 縮退込み（`Some(params)`）と形状のみ（`select`）が
-        // 常に同一構成を返すことを固定し、`dispatch_auto` への
-        // `select_with_occupancy` 組み込み不採用の判断根拠とする
+        // 実測帯域（512/1024/2048/4096）で、occupancy 縮退込み（`Some(params)`）と
+        // 形状のみ（`select`）が常に同一構成を返すことを固定する。2026-08-19 M4 Max
+        // 実機比較（512 で +45.6%・2048 で −5.6%・1024/4096 で ±1% 未満）が求めていた
+        // 「小サイズ帯のみ occupancy 有効化」は、段 1 が実測帯域の正方立方形状に対し
+        // 縮退を経ず直接 CANDIDATES[3] を返す是正（#744）により吸収されたため不要で、
+        // `dispatch_auto` へ `select_with_occupancy` を組み込まない判断の根拠になる
         // （docs/perf/metal-gemm-occupancy-select.md「#747 判断」節）。
         for &size in &[512usize, 1024, 2048, 4096] {
             assert_eq!(
@@ -4451,15 +4254,11 @@ mod tests {
 
     #[test]
     fn select_with_occupancy_keeps_near_square_large_rectangle_without_shrink_when_occupied() {
-        // PR #760 codex-review 指摘対応: `m != n` の準正方大形状長方形は
-        // 段 1 で CANDIDATES[0]（大タイル系）を返すため（`LARGE` 分岐の
-        // 再導入）、occupancy 縮退（段 2）が #744 是正前と同様に生きた
-        // ままであることを固定する。`k=512`（`m=1536, n=1024` の実測点
-        // `k=1024` はイシュー #1039 の厳密一致テーブルが `shape_cfg` を
-        // 測定済み最良候補 `CANDIDATES[1]` へ差し替えるため、この境界計算
-        // の検証に使えなくなった。`actual_groups`/`ideal_groups` は
-        // `m`/`n`/`shape_cfg` のみに依存し `k` に依存しないため、`k` を
-        // 変えても以下の計算は同一のまま成立する）。
+        // `m != n` の準正方大形状長方形は段 1 で CANDIDATES[0]（大タイル系）を返す
+        // （`LARGE` 分岐）ため、occupancy 縮退（段 2）が生きたままであることを固定する。
+        // `k=512` を使うのは、`k=1024` では厳密一致テーブルが `shape_cfg` を
+        // `CANDIDATES[1]` へ差し替えてこの境界計算に使えないため
+        // （`actual_groups`/`ideal_groups` は `k` に依存しない）。
         //
         // m=1536, n=1024, CANDIDATES[0]（bm=bn=64, pad=4）:
         // actual_groups = ceil(1536/64)*ceil(1024/64) = 24*16 = 384。
@@ -4887,12 +4686,10 @@ mod tests {
 
     #[test]
     fn tiled_dispatch_grid_matches_swizzle_enabled_gate() {
-        // PR #661 codex-review 指摘対応: `SWIZZLE_ENABLED` は本番既定
-        // `false` に固定されている（実機未検証のため。tile.rs 冒頭の
-        // `SWIZZLE_ENABLED` doc comment参照）。ここでは
-        // `tiled_dispatch_grid` が現在の `SWIZZLE_ENABLED` 値に応じて
-        // 正しい枝へ分岐することのみを検査する（定数値そのものの妥当性は
-        // 上記 doc comment の運用ルールが担保する）。
+        // `SWIZZLE_ENABLED` は本番既定 `false` に固定されている（実機未検証のため。
+        // `SWIZZLE_ENABLED` の doc 参照）。ここでは `tiled_dispatch_grid` が現在の
+        // `SWIZZLE_ENABLED` 値に応じて正しい枝へ分岐することのみを検査する
+        // （定数値そのものの妥当性は doc の運用ルールが担保する）。
         let (tiles_n, tiles_m) = (3usize, 9usize);
         let expected = if SWIZZLE_ENABLED {
             swizzled_grid(tiles_n, tiles_m)
@@ -4902,34 +4699,21 @@ mod tests {
         assert_eq!(tiled_dispatch_grid(tiles_n, tiles_m), expected);
     }
 
-    /// `SWIZZLE_ENABLED` の**コミット状態既定値**が `false` に固定されて
-    /// いることを恒等変換（`tid_y = tgid.y`・`tid_x = tgid.x`）でロックする
-    /// 独立テスト（PR #661 codex-review・Cursor Bugbot 指摘対応:
-    /// review_r3791409328 と同一箇所を指す独立指摘 2 件。「SWIZZLE_ENABLED
-    /// の誤有効化をテストが検出できない」）。
+    /// `SWIZZLE_ENABLED` の**コミット状態既定値**が `false` に固定されていることを
+    /// 恒等変換（`tid_y = tgid.y`・`tid_x = tgid.x`）でロックする独立テスト。
     ///
-    /// [`tiled_dispatch_grid_matches_swizzle_enabled_gate`] の `expected` は
-    /// 現在の `SWIZZLE_ENABLED` 値へ追従して分岐を選ぶため、`true` のまま
-    /// 誤ってコミットされてもあの assert 自体は通ってしまう（分岐選択の
-    /// 正しさしか検査していない）。本テストはそれとは別に、**恒等変換を
-    /// 無条件に固定値で assert する**ことで「今のビルドで
-    /// `SWIZZLE_ENABLED` が実際どちらの値でコンパイルされたか」を検出する。
+    /// [`tiled_dispatch_grid_matches_swizzle_enabled_gate`] の `expected` は現在の
+    /// `SWIZZLE_ENABLED` 値へ追従して分岐を選ぶため、`true` のまま誤ってコミット
+    /// されてもあの assert は通ってしまう（分岐選択の正しさしか検査していない）。
+    /// 本テストは恒等変換を無条件に固定値で assert し、ビルドが実際にどちらの値で
+    /// コンパイルされたかを検出する。
     ///
-    /// あえてコンパイル時 `const { assert!(...) }` にはしない
-    /// （review_r3791409328 の教訓）: イシュー #746 以前は `docs/perf/
-    /// metal-gemm-tgid-swizzle-ab.md` の A/B 計測手順が実機セッションで
-    /// `SWIZZLE_ENABLED` を一時的に `true` へ書き換えたうえで
-    /// `cargo test --release -- --ignored` を叩く運用だったため、コンパイル
-    /// 時アサーションだと一時変更のたびに crate 全体がビルド不能になり
-    /// 計測できなくなる懸念があった。#746 で `MetalGemm::new_with_swizzle`
-    /// （instance フィールド方式）へ移行済みの現在はこの定数自体を一時変更
-    /// しなくても A/B 計測できるが、実行時 assert の設計は変更していない
-    /// （`true` のまま誤コミットされた場合の検出手段として引き続き有効）。
-    /// 本テストは通常の `#[test]`（非 `#[ignore]`）のため `--ignored`
-    /// フィルタでは実行対象外となり A/B 計測時の妨げにはならない一方、
-    /// 通常 CI（`cargo test`。`SWIZZLE_ENABLED=true` のまま誤コミットされた
-    /// 状態を含む）では必ず実行され、`true` のままのコミットを実行時 panic
-    /// で確実に検出する。
+    /// あえてコンパイル時 `const { assert!(...) }` にはしない: 実行時 assert なら
+    /// `SWIZZLE_ENABLED` を一時的に `true` へ書き換えて A/B 計測しても crate 全体が
+    /// ビルド不能にならない（現在は `MetalGemm::new_with_swizzle` で定数を書き換えずに
+    /// 計測できるが、誤コミットの検出手段として実行時 assert を維持している）。
+    /// 通常の `#[test]`（非 `#[ignore]`）のため `--ignored` の A/B 計測の妨げにならず、
+    /// 通常 CI では必ず実行されて `true` のままのコミットを実行時 panic で検出する。
     #[test]
     fn tiled_dispatch_grid_is_identity_by_default() {
         let (tiles_n, tiles_m) = (3usize, 9usize);
@@ -5253,10 +5037,9 @@ mod tests {
     }
 
     /// [`TileConfig::unroll_acc_loops`] は `wm=0`／`wn=0` の未検証な構成
-    /// （`validate` を経由しない直接構築。`TileConfig` の全フィールドが
-    /// `pub` のため外部呼び出し元が構築しうる）に対し 0 除算 panic せず
-    /// `false`（unroll 非対象）を返すことを固定する（イシュー #1284・
-    /// codex-review P1 指摘。AGENTS.md「本番経路の panic 禁止」）。
+    /// （`validate` を経由しない直接構築。`TileConfig` の全フィールドが `pub` のため
+    /// 外部呼び出し元が構築しうる）に対し 0 除算 panic せず `false`（unroll 非対象）を
+    /// 返すことを固定する（AGENTS.md「本番経路の panic 禁止」）。
     #[test]
     fn unroll_acc_loops_returns_false_for_zero_wm_or_wn_without_panicking() {
         let base = TileConfig {
@@ -5310,15 +5093,11 @@ mod tests {
         }
     }
 
-    // --- shaders/gemm.metal のスウィズル証跡検査（イシュー #540・PR #661
-    // codex-review 指摘対応） ---
+    // --- shaders/gemm.metal のスウィズル証跡検査 ---
     //
-    // `SWIZZLE_LOG`/`SWIZZLE_ENABLED` は `pub(crate)`（クレート外非公開）の
-    // ため、これらを参照するシェーダ証跡検査は統合テスト（`tests/` 配下・
-    // 別コンパイル単位で公開 API しか見えない）ではなくここに置く
-    // （旧 `tests/shader_source_evidence.rs::
-    // gemm_simdgroup_tiled_source_uses_tgid_swizzle` から移設。直上の
-    // `CANDIDATES` 巡回テストと同じ理由）。
+    // `SWIZZLE_LOG`/`SWIZZLE_ENABLED` は `pub(crate)`（クレート外非公開）のため、
+    // これらを参照するシェーダ証跡検査は統合テスト（`tests/` 配下・別コンパイル単位）
+    // ではなくここに置く（直上の `CANDIDATES` 巡回テストと同じ理由）。
 
     /// `crates/backend-metal/src/shaders/gemm.metal` のソース全文。
     const GEMM_METAL_SOURCE: &str = include_str!("shaders/gemm.metal");
@@ -5335,27 +5114,22 @@ mod tests {
         &GEMM_METAL_SOURCE[kernel_start..]
     }
 
-    /// イシュー #540 の証跡: `gemm_simdgroup_tiled` 冒頭に threadgroup ID
-    /// スウィズル（`swizzle_log` 相当）の tgid 変換が実装され、シェーダ側の
-    /// `SWIZZLE_LOG` リテラルが `crate::tile::SWIZZLE_LOG` と一致している
-    /// こと、かつ本番既定では `SWIZZLE_ENABLED` function constant により
-    /// 恒等変換（`tid_y = tgid.y`・`tid_x = tgid.x`）へフォールバックする
-    /// 分岐がシェーダ側に実在することを Linux CI（ubuntu-latest）上で
-    /// ロックする。Mac 実機依存の A/B 計測（`docs/perf/
-    /// metal-gemm-tgid-swizzle-ab.md`）はイシュー #1279 で M4 Max 実機実測
-    /// 済み（判定不可〈undetermined〉）・イシュー #1280 で結線対象なしと
-    /// 確定した。#795 改定版の判断基準（「不採用（および判定不可）でも
-    /// 機構は残す」）により、本テストは撤去（revert）せず維持する
-    /// （旧 `metal-gemm-serpentine-ab.md`〈#536〉の revert 運用とは異なる
-    /// 扱いへ変更済み。`SWIZZLE_ENABLED`/`SWIZZLE_LOG` doc comment 参照）。
+    /// 証跡: `gemm_simdgroup_tiled` 冒頭に threadgroup ID スウィズル（`swizzle_log`
+    /// 相当）の tgid 変換があり、シェーダ側の `SWIZZLE_LOG` リテラルが
+    /// `crate::tile::SWIZZLE_LOG` と一致していること、かつ本番既定では
+    /// `SWIZZLE_ENABLED` function constant により恒等変換（`tid_y = tgid.y`・
+    /// `tid_x = tgid.x`）へフォールバックする分岐がシェーダ側に実在することを
+    /// Linux CI（ubuntu-latest）上でロックする。A/B 計測の結果は判定不可
+    /// （`docs/perf/metal-gemm-tgid-swizzle-ab.md`）だが、「不採用（および判定不可）
+    /// でも機構は残す」判断基準により本テストは維持する
+    /// （`SWIZZLE_ENABLED`/`SWIZZLE_LOG` の doc 参照）。
     ///
-    /// PR #661 codex-review 指摘対応: 実機未検証のまま `SWIZZLE_ENABLED`
-    /// を無条件 `true` で本番経路へ適用しないよう、シェーダ側が
-    /// `SWIZZLE_ENABLED` 分岐を持つこと自体をここでロックする
-    /// （`crate::gemm::encode_dispatch_tiled` 側の同期は本ファイルの
-    /// `tiled_dispatch_grid_matches_swizzle_enabled_gate` が Rust 側の
-    /// grid 計算の分岐を、[`swizzled_grid_covers_every_tile_exactly_once`]
-    /// が `swizzled_grid` 自体の走査網羅性を、それぞれ別途確認する）。
+    /// 実機未検証のまま `SWIZZLE_ENABLED` を無条件 `true` で本番経路へ適用しないよう、
+    /// シェーダ側の `SWIZZLE_ENABLED` 分岐の存在をここでロックする
+    /// （`crate::gemm::encode_dispatch_tiled` 側の同期は
+    /// `tiled_dispatch_grid_matches_swizzle_enabled_gate` が grid 計算の分岐を、
+    /// [`swizzled_grid_covers_every_tile_exactly_once`] が `swizzled_grid` の走査
+    /// 網羅性を、それぞれ別途確認する）。
     #[test]
     fn gemm_simdgroup_tiled_source_uses_tgid_swizzle() {
         let kernel_body = gemm_simdgroup_tiled_kernel_body();
@@ -5579,13 +5353,11 @@ mod tests {
 
     #[test]
     fn ideal_groups_is_none_when_smem_groups_per_core_is_zero() {
-        // codex-review 指摘（PR #662）: cfg の threadgroup memory 使用量が
-        // デバイス上限を超え smem_groups_per_core(cfg)==0 の場合、
-        // effective_multiplier も 0 になる。これを検証せず素通りすると
-        // `Some(0)` が返り、`is_underoccupied` へ渡した際に
-        // `actual <= 0` が通常 false となって実行不能な構成を
-        // 「under-occupied ではない」と誤判定してしまう（fail-closed
-        // 契約違反）。`None` を返すことを固定する。
+        // cfg の threadgroup memory 使用量がデバイス上限を超え
+        // smem_groups_per_core(cfg)==0 の場合、effective_multiplier も 0 になる。
+        // 素通りすると `Some(0)` が返り、`is_underoccupied` で `actual <= 0` が
+        // 通常 false となり、実行不能な構成を「under-occupied ではない」と誤判定する
+        // （fail-closed 契約違反）。`None` を返すことを固定する。
         let cfg = TileConfig {
             bm: 64,
             bn: 32,
@@ -5620,32 +5392,24 @@ mod tests {
         assert!(is_underoccupied(64, 160));
     }
 
-    // --- CANDIDATES を直接巡回する実機依存テスト（イシュー #532・PR #651 codex-review
-    // 指摘対応） ---
+    // --- CANDIDATES を直接巡回する実機依存テスト ---
     //
-    // `CANDIDATES` は `pub(crate)`（クレート外非公開。本ファイル冒頭のコメント参照）の
-    // ため、これを直接巡回するテストは統合テスト（`tests/` 配下・別コンパイル単位で
-    // 公開 API しか見えない）ではなくここに置く。`crate::gemm::MetalGemm`・
-    // `crate::context::MetalContext` は macOS 限定モジュール（`lib.rs` の
-    // `cfg(target_os = "macos")`）のため、本 mod 自体は cfg なし（Linux でも
-    // 単体テストが回る設計）だが以下 2 件のみ個別に `cfg(target_os = "macos")` を
-    // 付ける。
+    // `CANDIDATES` は `pub(crate)` のため、これを直接巡回するテストは統合テスト
+    // （`tests/` 配下・別コンパイル単位）ではなくここに置く。`crate::gemm::MetalGemm`・
+    // `crate::context::MetalContext` は macOS 限定モジュール（`lib.rs`）のため、
+    // 本 mod 自体は cfg なし（Linux でも単体テストが回る）だが、以下 2 件のみ個別に
+    // `cfg(target_os = "macos")` を付ける。
 
-    /// `CANDIDATES`（実セット。イシュー #532 で MLX classic 経路の未収録 3 構成を
-    /// 追加済み）を全て、8 の倍数の中規模形状で検証する（構成別の一致確認）。
-    /// ローカルに候補配列を複製せず実セットを直接巡回することで、本ファイル側の
-    /// 追加・変更が本テストへ自動的に反映されドリフトしない。
+    /// `CANDIDATES`（実セット）を全て、8 の倍数の中規模形状で検証する（構成別の一致確認）。
+    /// 候補配列を複製せず実セットを直接巡回するため、本ファイル側の追加・変更が自動的に
+    /// 反映されドリフトしない。
     ///
-    /// `dispatch_variant` だけを呼ぶと `MetalGemm::pipeline_for_tile` が構成
-    /// 失敗時に `fallback_chain` で `TileConfig::SINGLE_SIMDGROUP_8X8` へ
-    /// サイレントにフォールバックしても数値一致自体は通ってしまい、対象候補が
-    /// 実際にコンパイル・実行されたことを保証しない（イシュー #532・PR #651
-    /// codex-review 指摘 P2）。`MetalGemm::resolve_tile_config`（`pub(crate)`。
-    /// PR #651 codex-review 再指摘 P1 で `#[doc(hidden)] pub` から変更。本
-    /// `mod tests` はクレート境界の内側のため届く。`crate::gemm` 参照）で
-    /// 実際に採用された構成を事前取得し `cfg` と一致することを assert して
-    /// からディスパッチすることで、フォールバックが起きた場合は本テスト
-    /// 自体を失敗させる。
+    /// `dispatch_variant` だけを呼ぶと `MetalGemm::pipeline_for_tile` が構成失敗時に
+    /// `fallback_chain` で `TileConfig::SINGLE_SIMDGROUP_8X8` へサイレントに
+    /// フォールバックしても数値一致は通ってしまい、対象候補が実際にコンパイル・
+    /// 実行されたことを保証しない。そこで `MetalGemm::resolve_tile_config`
+    /// （`pub(crate)`。`crate::gemm` 参照）で採用された構成を事前取得して `cfg` と
+    /// 一致することを assert し、フォールバック時は本テスト自体を失敗させる。
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
@@ -5784,31 +5548,24 @@ mod tests {
         }
     }
 
-    /// イシュー #1038 の証跡: `CANDIDATES` を全て、8 の倍数ではあるが
-    /// `bm`/`bn`（64・32）にも `bk`（32・16）にも揃わない非タイル倍数の
-    /// 境界形状で検証する（f32 版）。`all_tile_candidates_match_cpu_
-    /// reference_medium_shape`（m=n=k=256。全候補の `bm`/`bn`/`bk` を
-    /// 割り切る「タイル倍数」形状）は境界検査（REQ-8）自体の実効性
-    /// （ブロック原点の早期 return・協調ロードのベクトルグループ
-    /// in-bounds 判定＋要素単位フォールバック）を一度も踏まない盲点が
-    /// あり、これを埋める（#1038 計画「3.3 節」）。
+    /// 証跡: `CANDIDATES` を全て、8 の倍数ではあるが `bm`/`bn`（64・32）にも
+    /// `bk`（32・16）にも揃わない非タイル倍数の境界形状で検証する（f32 版）。
+    /// `all_tile_candidates_match_cpu_reference_medium_shape`（m=n=k=256。全候補を
+    /// 割り切るタイル倍数形状）は境界検査（REQ-8。ブロック原点の早期 return・協調
+    /// ロードのベクトルグループ in-bounds 判定＋要素単位フォールバック）を踏まない。
     ///
     /// **形状の選定根拠**: `crate::gemm::MetalGemm::dispatch_variant` は
-    /// `SimdgroupTiled` へ渡す前に `crate::pad::pad8` で m/n/k を 8 の倍数
-    /// （実効次元）へ切り上げる契約のため、シェーダが見る境界は「8 の
-    /// 倍数ではあるが `bm`/`bn`/`bk` の倍数ではない」ことで踏める。
-    /// `CANDIDATES`（本ファイル上方）の `bm`/`bn` は 64・32 の 2 種、`bk`
-    /// は 32・16・8 の 3 種（`TileConfig::SINGLE_SIMDGROUP_8X8` の
-    /// bm=bn=bk=8 を除く）。m=100→pad8=104（104 mod 64=40・mod 32=8。
-    /// いずれも非 0 のため `bm=64`・`bm=32` の両方でブロック端の部分タイル
-    /// が生じる）、n=84→pad8=88（88 mod 64=24・mod 32=24。同様に両方の
-    /// `bn` で部分タイルが生じる）、k=68→pad8=72（72 mod 32=8・mod 16=8。
-    /// `bk=32`・`bk=16` の両方で K タイル末尾の端数〈`bk_eff<bk`〉が生じ、
-    /// 協調ロードのベクトルグループ境界フォールバック〈`tiled_a_elem_
-    /// in_bounds`/`tiled_b_elem_in_bounds`〉を実際に踏む）。`bk=8`
-    /// （`wm4_bk8` 候補・`SINGLE_SIMDGROUP_8X8`）は pad8 後の k が既に
-    /// 8 の倍数のため K タイル端数は生じないが、m/n 側のブロック端部分
-    /// タイルは同様に踏む。
+    /// `SimdgroupTiled` へ渡す前に `crate::pad::pad8` で m/n/k を 8 の倍数へ
+    /// 切り上げる契約のため、「8 の倍数だが `bm`/`bn`/`bk` の倍数でない」形状で
+    /// シェーダの境界を踏める。
+    /// - m=100→pad8=104（mod 64=40・mod 32=8）: `bm=64`・`bm=32` の両方でブロック端の
+    ///   部分タイルが生じる。
+    /// - n=84→pad8=88（mod 64=24・mod 32=24）: 両方の `bn` で部分タイルが生じる。
+    /// - k=68→pad8=72（mod 32=8・mod 16=8）: `bk=32`・`bk=16` の両方で K タイル末尾の
+    ///   端数（`bk_eff<bk`）が生じ、協調ロードのベクトルグループ境界フォールバック
+    ///   （`tiled_a_elem_in_bounds`/`tiled_b_elem_in_bounds`）を踏む。
+    /// - `bk=8`（`wm4_bk8` 候補・`SINGLE_SIMDGROUP_8X8`）は K タイル端数が生じないが、
+    ///   m/n 側のブロック端部分タイルは踏む。
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
@@ -5996,26 +5753,19 @@ mod tests {
         }
     }
 
-    /// デバイス上限直接検証（イシュー #532 受け入れ基準「SMEM 上限内の実機確認」）:
+    /// デバイス上限直接検証（SMEM 上限内の実機確認）:
     /// `MetalGemm::pipeline_for_tile` は候補が検証・パイプライン構築に失敗すると
     /// `fallback_chain` で単一 simdgroup へサイレントにフォールバックするため
     /// （`crate::gemm` 参照）、`dispatch_variant` の PASS だけでは各候補が実際に
     /// デバイス上限内で動いた証明にならない。
     ///
-    /// 従前は `TileConfig::validate` を SMEM のみ実デバイス値（`maxThreadgroupMemoryLength`）
-    /// で直接呼び、スレッド数上限（`maxTotalThreadsPerThreadgroup`）は
-    /// `MTLComputePipelineState` 構築前には取得できないという理由で Apple Silicon の
-    /// 一般値 1024 を仮定していた。これでは候補が一度もコンパイル・パイプライン
-    /// 構築されないため、実測ではなく仮定に基づく検証に留まり、フォールバックの穴を
-    /// 塞げていなかった（イシュー #532・PR #651 codex-review 指摘 P2/P3）。
-    ///
-    /// `MetalGemm::resolve_tile_config`（`pub(crate)`。PR #651 codex-review 再指摘 P1 で
-    /// `#[doc(hidden)] pub` から変更。本 `mod tests` はクレート境界の内側のため届く。
-    /// `crate::gemm` 参照）は実際に
-    /// `MTLComputePipelineState` を構築し、SMEM（構築前の事前検証）・スレッド数
-    /// （構築後の実測 `maxTotalThreadsPerThreadgroup`）の両方をデバイス実測値で検証
-    /// したうえで採用構成を返す。返り値が `cfg` と一致することを assert することで、
-    /// 「1024 固定仮定」に依らず両上限を実測で確認しつつフォールバックを検知する。
+    /// `MetalGemm::resolve_tile_config`（`pub(crate)`。本 `mod tests` はクレート境界の
+    /// 内側のため届く。`crate::gemm` 参照）は実際に `MTLComputePipelineState` を構築し、
+    /// SMEM（構築前の事前検証）・スレッド数（構築後の実測
+    /// `maxTotalThreadsPerThreadgroup`）の両方をデバイス実測値で検証したうえで採用構成を
+    /// 返す。返り値が `cfg` と一致することを assert することで、両上限を実測で確認しつつ
+    /// フォールバックを検知する（スレッド数上限は構築前には取得できず、固定値の仮定では
+    /// 実測にならない）。
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
@@ -6039,29 +5789,19 @@ mod tests {
         }
     }
 
-    /// 直接ロード経路（`staged=false`）構成のフォールバック検知
-    /// （codex-review 再指摘対応。イシュー #532・PR #651）。
+    /// 直接ロード経路（`staged=false`）構成のフォールバック検知。
     ///
-    /// `CANDIDATES` は `select` の自動選択対象のみで全て `staged=true`
-    /// （MLX classic 経路〈#532〉の追加 3 構成も含め本ファイル中に
-    /// `staged: false` の要素はない）ため、`all_tile_candidates_match_*`
-    /// 系（`CANDIDATES` を巡回するテスト）は `staged=false` 構成を一切
-    /// 検証しない。`tests/gemm_dynamic_tile_parity.rs` の
-    /// `direct_load_path_matches_cpu_reference` 系は `run_case` から
-    /// `resolve_tile_config` 呼び出しが外れているため（同ファイルの
-    /// `run_case` コメント参照）、直接ロード経路固有の
-    /// `TileConfig { staged: false, .. }` がサイレントに
-    /// `TileConfig::SINGLE_SIMDGROUP_8X8` へフォールバックしても
-    /// 統合テストの数値一致確認だけでは検知できない穴が残っていた
-    /// （codex-review 指摘 `BUGBOT_BUG_ID: c65127ea-56c2-4c52-95c2-604b5739cf40`）。
-    /// 本テストはその穴を埋めるクレート内検証で、`resolve_tile_config`
-    /// （`pub(crate)`）で実際に採用された構成が指定 `cfg` と一致することを
-    /// 確認する。ここで使う `cfg` の値は
-    /// `tests/gemm_dynamic_tile_parity.rs` の
-    /// `direct_load_path_matches_cpu_reference` /
-    /// `direct_load_path_matches_cpu_reference_non_multiple_of_tile` が
-    /// 使う `TileConfig`（`bm=32,bn=32,bk=16,wm=2,wn=2,staged=false`）と
-    /// 同期させること（形状のみが異なり構成自体は共通のため 1 回の検証で足りる）。
+    /// `CANDIDATES` は全て `staged=true` で、`CANDIDATES` を巡回する
+    /// `all_tile_candidates_match_*` 系は `staged=false` 構成を検証しない。
+    /// `tests/gemm_dynamic_tile_parity.rs` の `direct_load_path_matches_cpu_reference`
+    /// 系は `run_case` から `resolve_tile_config` 呼び出しが外れている（同ファイルの
+    /// `run_case` コメント参照）ため、`TileConfig { staged: false, .. }` が
+    /// `TileConfig::SINGLE_SIMDGROUP_8X8` へサイレントにフォールバックしても数値一致だけでは
+    /// 検知できない。本テストはその穴を埋めるクレート内検証で、`resolve_tile_config`
+    /// （`pub(crate)`）が採用した構成が指定 `cfg` と一致することを確認する。
+    /// `cfg` は上記統合テストが使う `TileConfig`
+    /// （`bm=32,bn=32,bk=16,wm=2,wn=2,staged=false`）と同期させること
+    /// （形状のみが異なり構成自体は共通のため 1 回の検証で足りる）。
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
@@ -6608,7 +6348,7 @@ mod tests {
     /// [`TileConfig::shared_mem_bytes_for_class`] に `TileClass::Legacy` を
     /// 渡した場合の戻り値は [`TileConfig::shared_mem_bytes_for_pad`]（`self.
     /// staged` のみを見る従来版）と完全一致する（`TileClassMode::Legacy`
-    /// 経路の非後退。codex-review／Bugbot 指摘対応・PR #1388）。
+    /// 経路の非後退）。
     #[test]
     fn shared_mem_bytes_for_class_legacy_matches_shared_mem_bytes_for_pad() {
         use crate::layout::TransposePattern;
@@ -6627,17 +6367,15 @@ mod tests {
         }
     }
 
-    /// [`TileConfig::shared_mem_bytes_for_class`] に `TileClass::Edge` を
-    /// 渡すと、`cfg.staged == false` であっても常に非 0（staged タイル領域
-    /// 分）のバイト数を返す（`shaders/gemm.metal` の `staging_active =
-    /// (TILE_CLASS == 0) ? USE_TGP_STAGING : (TILE_CLASS == 2)` と同じ実効
-    /// staged 判定。codex-review P0・Cursor Bugbot Medium 指摘の再現条件
-    /// `TileConfig { bm:16, bn:16, bk:16, wm:1, wn:1, staged:false }` を
-    /// そのまま検証する。修正前は `shared_mem_bytes_for_pad`〈`self.staged`
-    /// のみを見る〉が `0` を返し、`encode_dispatch_tiled` の `.max(16)`
-    /// 下限で 16 バイトしか確保されないまま Edge シェーダー分岐が
-    /// staged タイル領域〈2,048 バイト〉へ書き込む threadgroup メモリ
-    /// 範囲外書き込みに直結していた。PR #1388）。
+    /// [`TileConfig::shared_mem_bytes_for_class`] に `TileClass::Edge` を渡すと、
+    /// `cfg.staged == false` であっても常に非 0（staged タイル領域分）のバイト数を
+    /// 返す（`shaders/gemm.metal` の `staging_active = (TILE_CLASS == 0) ?
+    /// USE_TGP_STAGING : (TILE_CLASS == 2)` と同じ実効 staged 判定）。
+    /// `TileConfig { bm:16, bn:16, bk:16, wm:1, wn:1, staged:false }` で検証する。
+    /// 修正前は `shared_mem_bytes_for_pad`（`self.staged` のみを見る）が `0` を返し、
+    /// `encode_dispatch_tiled` の `.max(16)` 下限で 16 バイトしか確保されないまま
+    /// Edge シェーダー分岐が staged タイル領域（2,048 バイト）へ書き込む
+    /// threadgroup メモリ範囲外書き込みに直結していた。
     #[test]
     fn shared_mem_bytes_for_class_edge_forces_staged_even_when_cfg_not_staged() {
         use crate::layout::TransposePattern;
