@@ -1,34 +1,27 @@
-//! 常駐学習チェーンの活性化部品（Sigmoid・Tanh・GELU 誤差関数版）の起動 API（イシュー #4522・親 #4488。
-//! 承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-15）。
+//! 常駐学習チェーンの活性化部品（Sigmoid・Tanh・GELU 誤差関数版）の起動 API（承認記録
+//! `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-15）。
 //!
-//! # 役割と呼び出し文脈
-//! [`MetalActivationChain::new`] が forward 3 本（`activation_device_model::forward_kernel_source` の生成
-//! ソース）と backward 3 本（`activation_device_model::BACKWARD_MSL_SRC` = soft-f64 ヘルパー + `shaders/activation_chain_backward.metal`）を実行時コンパイルして
-//! パイプラインを保持する。`context_cache::cached_activation_chain` がプロセス内でキャッシュし、
-//! `ops.rs::activation_{forward,backward}_device_impl` からのみ呼ばれる。検査・計画は
-//! `activation_device_model` の純関数モデルが encode より前に済ませる。
+//! # 役割
+//! [`MetalActivationChain::new`] が forward 3 本・backward 3 本を実行時コンパイルして保持し、`ops.rs` の
+//! `activation_{forward,backward}_device_impl` からのみ呼ばれる。検査・計画は純関数モデル
+//! `activation_device_model` が encode より前に済ませる。
 //!
 //! # 待たない・失敗の登録
-//! `encode_*_tracked` は `ctx.encode` でバッチへ積むのみで `synchronize` しない。入出力バッファは
-//! `resources` へ渡して GPU 完了まで retain させ（L1）、`token` は `encode` と同一ロック区間で登録する
-//! （L3）。結線は `encoder_args::set_buffer_arg`（MT-1）と `set_u32_args`（MT-2）だけで、
-//! このファイルに `unsafe` はない。出力は呼び出し元が新規確保するため入力との別名は生じない（O6）。
+//! `encode_*_tracked` は `ctx.encode` でバッチへ積むのみで `synchronize` しない。入出力バッファは `resources`
+//! で GPU 完了まで retain させ（L1）、`token` は `encode` と同一ロック区間で登録する（L3）。結線は
+//! `set_buffer_arg`（MT-1）・`set_u32_args`（MT-2）だけで `unsafe` を含まず、出力は新規確保のため別名にならない。
 //!
 //! # 範囲の防御（#4564）
-//! backward カーネル（`shaders/activation_chain_backward.metal`）は view の範囲外で status を返さず、
-//! 範囲外のスレッドは 0 を書くだけである。範囲の防御はホスト側の
-//! `activation_device_model::plan_activation_backward`（`g_end`・`v_end` が論理長に収まる検査）だけが担う。
-//! plan を通さずにカーネルを起動する経路を作ってはならない。
+//! backward カーネルは範囲外で status を返さず 0 を書くだけで、範囲の防御は `plan_activation_backward`
+//! （`g_end`・`v_end` の論理長検査）だけが担う。plan を通さずにカーネルを起動してはならない。
 //!
 //! # 数値
-//! Tape とは bit 一致を目標にする（イシュー #4576）。Sigmoid だけは、Tape が使う macOS の `expf` が正しく
-//! 丸められない入力を持つため、Mac で実測した構成に限り REQ-2 統一複合判定で比べる（所有者決定 2026-11-28。
-//! tolerance・判定式は不変。監査記録 §23.10）。Tanh・GELU の forward は Tape
+//! Tape とは bit 一致を目標にする。Sigmoid だけは Tape の macOS `expf` が正しく丸められない入力を持つため、
+//! Mac で実測した構成に限り REQ-2 統一複合判定で比べる（tolerance・判定式は不変。監査記録 §23.10）。
+//! Tanh・GELU の forward は Tape
 //! （`MetalBackendOps` の演算）と同じ式・同じ `compile_options()`（pragma なし）。Sigmoid forward と
-//! backward 3 本は、ホスト libm の `expf`・ホストの f64 `exp`・ホストの f32 演算と最終桁がずれる原因を
-//! 避けるため、整数演算の soft-f64（`shaders/activation_chain_soft_f64.metal`。ホストモデルは
-//! `activation_soft_model`）で Tape と同じ演算列を再現する（Sigmoid forward の `exp` は正しく丸める実装。
-//! Mac 実機の結果は監査記録 §23.10）。
+//! backward 3 本は、ホストの libm・f64・f32 演算との最終桁のずれを避けるため、整数演算の soft-f64
+//! （`shaders/activation_chain_soft_f64.metal`）で Tape と同じ演算列を再現する。
 
 use fandhe_ai_tensor_core::DispatchFailureCell;
 use objc2_metal::{MTLComputeCommandEncoder, MTLSize};

@@ -1,4 +1,4 @@
-//! 行ごとの argmax の起動 API（イシュー #4376・PR #4470 レビュー指摘）。
+//! 行ごとの argmax の起動 API。
 //!
 //! `ops.rs::MetalBackendOps::argmax_rows_device_tracked` が呼ぶ。`cross_entropy.rs::MetalCrossEntropy` と
 //! 同型の encode-only 部品で、`MetalBuffer` を受けて **encode のみ（wait 0）** を行い、読み戻さない。

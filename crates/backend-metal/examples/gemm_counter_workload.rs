@@ -1,29 +1,14 @@
-//! GPU counters（`xcrun xctrace record --instrument 'Metal GPU Counters'`）
-//! 採取専用の size 固定・反復ディスパッチワークロード（イシュー #1103）。
+//! GPU counters（`xcrun xctrace record --instrument 'Metal GPU Counters'`）採取専用の
+//! size 固定・反復ディスパッチワークロード。
 //!
-//! `docs/perf/metal-gemm-bottleneck-rediagnosis.md` §5.1 は「Metal System
-//! Trace」テンプレート既定でカウンタプロファイルが無効（`counter-profile=0`）
-//! だったため GPU counters（占有率・ALU/メモリ limiter 内訳）が未計測のまま
-//! 残った。同 §5.1 はさらに、計測対象（`gemm_f32_prepared_bench`）が
-//! 512〜4096 を連続実行するため 1 トレースに複数 size の区間が混在し、
-//! `<row>` の `ref` 属性解決パーサ（未実装。同 doc §8 スコープ外）なしでは
-//! size 別に紐付けられない、とも指摘している。
+//! 複数 size を連続実行すると 1 トレースに複数 size の区間が混在し、`<row>` の `ref` 属性解決パーサ
+//! （未実装。`docs/perf/metal-gemm-bottleneck-rediagnosis.md` §8 スコープ外）が無いと size 別に紐付けられない。
+//! そこで `--size=N`（1 size）を `--iters` 回ディスパッチするだけにし、1 プロセス = 1 trace = 1 size として
+//! `--xpath` 抽出結果をそのまま size の値として扱う。
 //!
-//! 本 example はこの 2 点目を解消するための size 固定ワークロードで、
-//! `--size=N`（1 size のみ）を反復（`--iters`）ディスパッチし続けるだけの
-//! 最小構成にする。1 プロセス実行 = 1 trace = 1 size という対応にすることで、
-//! xctrace 側のトレースをまたいだ紐付けが不要になる（`--xpath` 抽出結果を
-//! そのままその size の値として扱える）。
-//!
-//! `dispatch_tiled_prepared`（`gemm_f32_prepared_bench.rs` と同一入口。
-//! バッファのアップロードはループ外で 1 回のみ・計測対象はディスパッチ
-//! のみという計測境界を踏襲）を呼ぶ。`shaders/gemm.metal`・
-//! `crates/backend-metal/src/` は変更しない（診断タスクの原則。
-//! `docs/perf/metal-gemm-bottleneck-rediagnosis.md` 冒頭コメント）。
-//!
-//! `bench_harness::MeasurementConfig` 系の統計（中央値/Q1/Q3）はここでは
-//! 出力しない（xctrace が壁時計・GPU 実行区間を別途記録するため、本
-//! ワークロード自身の役割はディスパッチを継続して発生させることに限る）。
+//! `dispatch_tiled_prepared`（`gemm_f32_prepared_bench.rs` と同一入口）を呼ぶ。アップロードはループ外で 1 回、
+//! 計測対象はディスパッチのみ。`shaders/gemm.metal`・`crates/backend-metal/src/` は変更しない。
+//! 統計は出力しない（壁時計・GPU 実行区間は xctrace が記録する）。
 //!
 //! ## 実機実行手順（macOS・Apple Silicon）
 //!
@@ -35,9 +20,7 @@
 //!   ./target/release/examples/gemm_counter_workload --size=1024 --iters=200
 //! ```
 //!
-//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_f32_prepared_bench.rs`
-//! と同一（`objc2` 系は `cfg(target_os = "macos")` 限定のため本クレートの
-//! GEMM 実装自体がコンパイル対象外になる。Linux CI のビルド検証のみ通す）。
+//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_f32_prepared_bench.rs` と同一。
 
 #[cfg(target_os = "macos")]
 mod macos_impl {

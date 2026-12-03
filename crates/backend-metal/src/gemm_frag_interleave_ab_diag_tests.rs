@@ -1,32 +1,21 @@
-//! simdgroup 交互配置候補（`FRAG_INTERLEAVE_ENABLED`・function constant index 19。
-//! 実装はイシュー #3211）の Mac mini 純カーネル A/B 計測（イシュー #3212。診断専用・
-//! 本番コード不変）。すべて Metal 実機（Apple Silicon）依存の `#[ignore]` テストで、
-//! CI では実行しない。型検査だけは `make check-cross-metal-tests` が担う。
-//!
-//! # 位置づけ
+//! simdgroup 交互配置候補（`FRAG_INTERLEAVE_ENABLED`・function constant index 19）の Mac mini 純カーネル A/B 計測
+//! （診断専用・本番コード不変）。すべて Metal 実機（Apple Silicon）依存の `#[ignore]` テストで、CI では実行しない。
+//! 型検査だけは `make check-cross-metal-tests` が担う。
 //!
 //! - 規則の正（計測前に固定）: `docs/perf/logs/metal-frag-interleave-ab-macmini-3212/RULE.txt`
 //! - 結論: `docs/perf/metal-gemm-steel-candidates.md` §10.8・§10.9
-//! - 雛形: `gemm_m64_thin_tile_ab_diag_tests.rs`（#3209。巡回計測・hash・CPU 参照 parity）と
-//!   `gemm_tile_select_macmini_diag_tests.rs`（#3181）。`gemm_reuse_phase_diag_tests` の
-//!   `pub(crate)` 面（`median_of`・`WARMUP_TRIALS`・`MEASURED_TRIALS`）へ届くため
+//! - 雛形: `gemm_m64_thin_tile_ab_diag_tests.rs`・`gemm_tile_select_macmini_diag_tests.rs`。
+//!   `gemm_reuse_phase_diag_tests` の `pub(crate)` 面（`median_of`・`WARMUP_TRIALS`・`MEASURED_TRIALS`）へ届くため
 //!   `lib.rs` のクレートルート兄弟として置く。
 //! - 呼び出し元: `docs/perf/logs/metal-frag-interleave-ab-macmini-3212/orchestrate_macmini.sh`。
-//!   出力行は同ディレクトリの `aggregate.py` の正規表現と 1 対 1 で対応する
-//!   （変更時は両方を更新する）。
 //!
 //! # 腕
+//! 2 インスタンス（ゲート OFF の `MetalGemm::new`／ON の `MetalGemm::new_with_frag_interleave(ctx, true)`）を同一
+//! プロセスで構築する。主腕（判定に使う）は `cur`（OFF）と `fi`（ON）で、どちらも `select_for_verified_device` が
+//! 返す同一構成。補助腕（記録のみ）は `tile::CANDIDATES[1..=3]` それぞれの OFF／ON（`c1_off`・`c1_on` …）。
+//! 純カーネル時間は encode だけを記録して `synchronize_with_gpu_timestamps` で取る（`diag_encode_tiled_nn`）。
 //!
-//! 2 インスタンス（ゲート OFF の `MetalGemm::new`／ゲート ON の
-//! `MetalGemm::new_with_frag_interleave(ctx, true)`）を同一プロセスで構築する。
-//! 主腕（判定に使う）: `cur`（OFF）と `fi`（ON）。どちらも
-//! `select_for_verified_device` が返す同一構成。補助腕（記録のみ）:
-//! `tile::CANDIDATES[1..=3]` それぞれの OFF／ON（`c1_off`・`c1_on` …）。
-//! 純カーネル時間は encode だけを記録して `synchronize_with_gpu_timestamps` で取る
-//! （`diag_encode_tiled_nn`）。
-//!
-//! # 出力行（`aggregate.py` と 1 対 1）
-//!
+//! # 出力行（同ディレクトリの `aggregate.py` の正規表現と 1 対 1。変更時は両方を更新する）
 //! - `DEVICE gpu_cores=<u32|none> soc="<s|none>" verified_tile_table=<s> split_k_enabled=<bool>`
 //! - `TRACE n=<N> should_split_k=<none|plan> route=<r> cur=<l> resolved_cur=<l> unroll_acc_eff=<bool> classic=<bool> active_on=<bool>`
 //! - `PARITY n=<N> arm=<cur|fi> fallback=<bool> ok=<true|false|skipped>`
@@ -35,11 +24,9 @@
 //! - `MEAS n=<N> arm=<a> kernel_gpu_median_ms=<v> q1=<v> q3=<v> encode_median_ms=<v> commit_wait_median_ms=<v> alloc_c_median_ms=<v> wall_sum_median_ms=<v>`
 //!
 //! # 前提
-//!
-//! `--test-threads=1` で実行する（`cached_context()` はプロセスワイド singleton で、
-//! 1 バッチ 1 ラベルを assert するため）。入力は決定的シードの有限値のみ
-//! （NaN・inf を含めない）。N=4096 の出力（64 MiB）は試行ごとに解放し全腕ぶんを保持
-//! しない（16 GB 機向け）。`expect` は診断テストだけで使う。
+//! `--test-threads=1` で実行する（`cached_context()` はプロセスワイド singleton で、1 バッチ 1 ラベルを assert するため）。
+//! 入力は決定的シードの有限値のみ（NaN・inf を含めない）。N=4096 の出力（64 MiB）は試行ごとに解放する（16 GB 機向け）。
+//! `expect` は診断テストだけで使う。
 
 use std::time::Instant;
 

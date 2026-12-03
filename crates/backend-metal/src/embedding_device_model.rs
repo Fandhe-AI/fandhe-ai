@@ -1,21 +1,19 @@
-//! 常駐チェーンの Embedding（`BackendOps::embedding_{forward,backward}_device_tracked` の Metal 実装。
-//! イシュー #4517・親 #4488）の検査・dispatch 計画と、カーネルの逐語ホストモデル。
+//! 常駐チェーンの Embedding（`BackendOps::embedding_{forward,backward}_device_tracked` の Metal 実装）の
+//! 検査・dispatch 計画と、カーネルの逐語ホストモデル。
 //!
 //! # 役割と呼び出し文脈
 //! `ops.rs::MetalBackendOps::embedding_{forward,backward}_device_impl`（macOS 限定）が、**最初の確保・
-//! encode より前**に [`plan_embedding_forward`]・[`plan_embedding_backward`] を呼んで全検査
-//! （A03・A04・REQ-8）を済ませる。`layer_norm_device_model` と同じ設計判断で `objc2` 系 FFI に触れない
-//! ため `cfg(target_os)` を付けず、検査と写像を Linux（CI）で単体テストできる。検査の順序とエラー型は
-//! CPU 部品（`backend-cpu::ops_train_chain_parts::embedding_{forward,backward}_device_core`）に揃える。
-//! device・ハンドル型の検査は buffer 長を得るために呼び出し側が先に行う。
+//! encode より前**に [`plan_embedding_forward`]・[`plan_embedding_backward`] を呼んで全検査（A03・A04・REQ-8）を
+//! 済ませる。`objc2` 系 FFI に触れないため `cfg(target_os)` を付けず、検査と写像を Linux（CI）で単体テストできる。
+//! 検査の順序とエラー型は CPU 部品（`backend-cpu::ops_train_chain_parts::embedding_{forward,backward}_device_core`）に
+//! 揃える。device・ハンドル型の検査は buffer 長を得るために呼び出し側が先に行う。
 //!
 //! # カーネルの逐語モデル
 //! `shaders/embedding_resident.metal` の 2 カーネルを 1 要素ぶんずつ写す純関数
-//! （[`decode_id_model`]・[`forward_model`]・[`backward_model`]）。soft-f64 は
-//! `crate::soft_f64`（MSL の `emb_f64_*` の元）を使う。単体テストで CPU 部品
-//! （`CpuBackendOps::embedding_*_device_tracked`）との bit 一致を固定する。
+//! （[`decode_id_model`]・[`forward_model`]・[`backward_model`]）。soft-f64 は `crate::soft_f64` を使い、
+//! 単体テストで CPU 部品（`CpuBackendOps::embedding_*_device_tracked`）との bit 一致を固定する。
 //!
-//! # 不正 id の契約（所有者承認 2026-11-28・監査記録 §20）
+//! # 不正 id の契約（監査記録 §20）
 //! CPU は書き込み前に `InvalidArgument` で止めるが、Metal はカーネル内の復号で値として表す。
 //! forward は該当行の全要素を NaN、backward は不正 id が 1 つでもあれば全要素を NaN にし、いずれも
 //! `status = 1` を立てる（同期完了時に `token` へ `InvalidArgument` が登録されチェーンは poison する）。

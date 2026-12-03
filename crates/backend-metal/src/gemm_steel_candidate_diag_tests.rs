@@ -1,29 +1,20 @@
-//! candle／MLX steel 解析差分由来の Metal GEMM 候補（イシュー #2110）の
-//! 自己検証（bit 一致・CPU 参照 parity）と kernel_gpu 5 run A/B 計測ハーネス。
-//! すべて Metal 実機（Apple Silicon）依存の `#[ignore]` テストで、CI では実行しない。
-//! 型検査だけは `make check-cross-metal-tests`（`cargo check --tests --target
-//! aarch64-apple-darwin`）が担う。
+//! candle／MLX steel 解析差分由来の Metal GEMM 候補の自己検証（bit 一致・CPU 参照 parity）と kernel_gpu 5 run A/B
+//! 計測ハーネス。すべて Metal 実機（Apple Silicon）依存の `#[ignore]` テストで、CI では実行しない。
+//! 型検査だけは `make check-cross-metal-tests`（`cargo check --tests --target aarch64-apple-darwin`）が担う。
 //!
 //! # 位置づけ
-//!
 //! - 候補の定義・根拠・除外表: `docs/perf/metal-gemm-steel-candidates.md`
-//!   （出典 `docs/analysis/candle-metal-01.md` §5・§6、`docs/analysis/mlx-v0.32.2-steel-gemm.md`）
 //! - 事前登録 arm 表: [`crate::tile::STEEL_ARMS`]（`base`／`T0U`／`LU`／`T0U-LU`／`T0U-LU-FB`）
-//! - 判定規則（実測前固定）: `docs/perf/logs/metal-gemm-candidate-ab-2111/RULE.txt`。
-//!   実機 5 run 計測・結線判断は #2111 のスコープで、本ファイルはその入力を出す。
-//! - 雛形: `gemm_smem_swizzle_diag_tests.rs`（#1970）。`gemm_reuse_phase_diag_tests` の
-//!   `pub(crate)` 面へ到達するため `lib.rs` のクレートルート兄弟モジュールとして配置する。
+//! - 判定規則（実測前固定）: `docs/perf/logs/metal-gemm-candidate-ab-2111/RULE.txt`。実機 5 run 計測・結線判断は
+//!   #2111 のスコープで、本ファイルはその入力を出す。
+//! - 雛形: `gemm_smem_swizzle_diag_tests.rs`。`gemm_reuse_phase_diag_tests` の `pub(crate)` 面へ到達するため
+//!   `lib.rs` のクレートルート兄弟モジュールとして配置する。
 //!
 //! # テスト構成
-//!
-//! - assert あり（前提ゲート。RULE.txt 1.）:
-//!   `unroll_load_on_off_bit_match_all_candidates`／`_dispatch_auto`／`_transposed`、
-//!   `steel_candidate_arms_match_cpu_reference`（REQ-2 `assert_parity`。tolerance は不変）
-//! - assert なし（記録のみ）: `steel_candidate_kernel_gpu_ab_production_sizes`。`kernel_gpu`
-//!   の大小・タイル形状が異なる arm 同士の bit 一致（E7 §13.4 と同じく契約外）は
-//!   `aggregate.py` が判定する。
-//!
-//! # プロダクションコード不変
+//! - assert あり（前提ゲート。RULE.txt 1.）: `unroll_load_on_off_bit_match_all_candidates`／`_dispatch_auto`／
+//!   `_transposed`、`steel_candidate_arms_match_cpu_reference`（REQ-2 `assert_parity`。tolerance は不変）
+//! - assert なし（記録のみ）: `steel_candidate_kernel_gpu_ab_production_sizes`。`kernel_gpu` の大小・タイル形状が
+//!   異なる arm 同士の bit 一致（契約外）は `aggregate.py` が判定する。
 //!
 //! 本番既定（`MetalGemm::new`・`tile::select*`・`dispatch_auto`）は無変更。
 

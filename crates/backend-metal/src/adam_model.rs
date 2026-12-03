@@ -1,32 +1,19 @@
-//! `adam`（イシュー #2070）の GPU 非依存な純関数群（shape 検証・
-//! `AdamStepKind` 分岐フラグ導出・カーネルのホストモデル）。
-//! `crate::unique_model`・`crates/backend-cuda/src/adam.rs` と同じ
-//! 「`objc2` 系 FFI に触れないため `cfg(target_os = "macos")` を付けず
-//! Linux（本実装環境・CI）でも単体テストが回る」設計判断を踏襲する。
+//! `adam` の GPU 非依存な純関数群（shape 検証・`AdamStepKind` 分岐フラグ導出・カーネルのホストモデル）。
+//! `objc2` 系 FFI に触れないため `cfg(target_os = "macos")` を付けず、Linux（CI）でも単体テストが回る
+//! （`crate::unique_model`・`crates/backend-cuda/src/adam.rs` と同じ設計）。
 //!
-//! # `Device::Metal` を扱わない理由（`gather_scatter_model`／
-//! `constant_pad_model` 等の既存 `*_model.rs` と同じ制約）
-//!
-//! `fandhe_ai_tensor_core::device::Device::Metal` variant 自体が
-//! `#[cfg(target_os = "macos")]` で条件コンパイルされているため
-//! （`device.rs` 参照）、本モジュールは Linux でもコンパイルが通る
-//! 必要上 `Device::Metal` に一切触れない。デバイス一致検査
-//! （`param.device() != Device::Metal` 等）は macOS 限定の `crate::ops`
-//! （`adam_step_device_impl`）側の責務とし、本モジュールは shape 検証・
-//! `AdamStepKind` 分岐フラグ導出・カーネル逐語ホストモデルという
-//! デバイスに依存しない部分のみを担う（`crate::sgd_step_device_impl`
-//! が同様に device 検査を自身で行い、`gather_scatter_model` 等の
-//! 検証ヘルパーは shape のみを検査する既存の役割分担と同じ）。
+//! # `Device::Metal` を扱わない理由
+//! `Device::Metal` variant 自体が `#[cfg(target_os = "macos")]` で条件コンパイルされる（`device.rs` 参照）ため、
+//! Linux でもコンパイルが通る本モジュールは `Device::Metal` に触れない。デバイス一致検査
+//! （`param.device() != Device::Metal` 等）は macOS 限定の `crate::ops`（`adam_step_device_impl`）側の責務とし、
+//! 本モジュールは shape 検証・分岐フラグ導出・ホストモデルというデバイス非依存の部分だけを担う。
 //!
 //! # ホストモデルの目的
-//!
-//! [`adam_step_host_model`] は `shaders/adam.metal::adam_step_f32` の
-//! 演算列を逐語再現する `f32` モデルである（`fma` = `f32::mul_add`、
-//! 括弧の結合順序も同一）。Linux で `CpuBackendOps::adam_step_device`
-//! と `to_bits()` 完全一致を検証することで、「カーネルに写像した演算列
-//! が CPU 参照実装と等価」であることを実機なしでロックする（実機での
-//! bit 一致主張はこのモデルと MSL ソースの対応 + 実機テストの組で担う。
-//! `docs/perf/logs/adam-device-step-metal-2070/README.md` 参照）。
+//! [`adam_step_host_model`] は `shaders/adam.metal::adam_step_f32` の演算列を逐語再現する `f32` モデルである
+//! （`fma` = `f32::mul_add`、括弧の結合順序も同一）。Linux で `CpuBackendOps::adam_step_device` と `to_bits()`
+//! 完全一致を検証し、「カーネルに写像した演算列が CPU 参照実装と等価」であることを実機なしでロックする。
+//! 実機での bit 一致主張は、このモデルと MSL ソースの対応 + 実機テストの組で担う
+//! （`docs/perf/logs/adam-device-step-metal-2070/README.md` 参照）。
 
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{AdamStepConfig, AdamStepKind, ShapeError};

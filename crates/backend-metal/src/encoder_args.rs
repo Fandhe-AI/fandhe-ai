@@ -1,25 +1,18 @@
 //! compute encoder へのバッファ・スカラー引数結線の共有ヘルパー
-//! （イシュー #3137・監査記録 `docs/gpu-linalg-kernel-launch-unsafe-audit.md`
-//! §3 の案 A）。
+//! （監査記録 `docs/gpu-linalg-kernel-launch-unsafe-audit.md` §3 の案 A）。
 //!
 //! # 役割と呼び出し文脈
+//! objc2-metal の `setBuffer_offset_atIndex`／`setBytes_length_atIndex` は `unsafe fn` である。同型のヘルパー
+//! （MT-1・MT-2）を本モジュールに集約し、`rnn_cell.rs`・`sort.rs`・`linalg_kernel.rs` 等の呼び出し元が共有する。
+//! 各呼び出し元は `ctx.dispatch_sync` 内（関数スコープでバッファ生存を保証）か `ctx.encode` 内
+//! （`resources` による retain が同じ役割を果たす。監査記録 `docs/backend-metal-resident-stage23-unsafe-audit.md`
+//! §4.3 の L1）で本ヘルパーを呼ぶ。
 //!
-//! objc2-metal の `setBuffer_offset_atIndex`／`setBytes_length_atIndex` は
-//! `unsafe fn` である。`rnn_cell.rs`・`sort.rs` に個別にあった同型の
-//! ヘルパー（MT-1・MT-2）を本モジュールへ移設し、`linalg_kernel.rs` を含む
-//! 呼び出し元が共有する。`unsafe` ブロック数の内訳は、MT-1・MT-2 の移設が
-//! 正味 0、MT-3（#4516）の `set_buffer_arg_at` が 1 ブロックの新設、同じ PR で
-//! MT-8〜MT-10 のインライン結線 3 つを MT-3 へ置き換えて −3（クレート全体で
-//! 186 → 184。監査記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §21.2）。
-//! 各呼び出し元は `ctx.dispatch_sync` 内（関数スコープでバッファ生存を保証）か
-//! `ctx.encode` 内（`resources` による retain が同じ役割を果たす。同 §4.3 の L1）で
-//! 本ヘルパーを呼ぶ。
-//!
-//! # offset 付き結線（MT-3。イシュー #4516）
-//! [`set_buffer_arg_at`] は byte offset を伴う結線の**唯一の入口**で、検査済みの [`CheckedBufferArg`]
-//! だけを受ける。検査（O1・O2・O3'・O6・O7）は純関数 `buffer_arg_model::check_buffer_args` が
-//! 最初の encode より前に済ませ、[`check_buffer_args`] がその結果から [`CheckedBufferArg`] を作る。
-//! 生の `&MtlBuffer` と byte offset を受ける版は作らない（監査 §12 条件 1）。
+//! # offset 付き結線（MT-3）
+//! [`set_buffer_arg_at`] は byte offset を伴う結線の**唯一の入口**で、検査済みの [`CheckedBufferArg`] だけを受ける。
+//! 検査（O1・O2・O3'・O6・O7）は純関数 `buffer_arg_model::check_buffer_args` が最初の encode より前に済ませ、
+//! [`check_buffer_args`] がその結果から [`CheckedBufferArg`] を作る。生の `&MtlBuffer` と byte offset を受ける版は
+//! 作らない（監査 §12 条件 1）。
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLComputeCommandEncoder;

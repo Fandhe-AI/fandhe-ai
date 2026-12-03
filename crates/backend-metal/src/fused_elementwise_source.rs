@@ -1,44 +1,29 @@
-//! GPU `run_fused` の elementwise allowlist 融合カーネル向け MSL ソース
-//! 生成（実行時コンパイル用の文字列組み立て。区分 B-1・イシュー
-//! #2085・`docs/autodiff-graph-optimization-scope-decision.md` §5。
+//! GPU `run_fused` の elementwise allowlist 融合カーネル向け MSL ソース生成（実行時コンパイル用の
+//! 文字列組み立て。`docs/autodiff-graph-optimization-scope-decision.md` §5。
 //! CUDA 側 `backend-cuda::kernels_fused_elementwise` の Metal 対応版）。
 //!
-//! `crate::scalar_op_source`（`ScalarUnaryOp`／`ScalarBinaryOp` の kind
-//! ごとの実行時ソース生成）と同型の方式で、[`fandhe_ai_tensor_core::
-//! FusedOpKind`] の列（`FusionPlan::ops()` の発生順写し）から都度
-//! ソースを組み立てる純関数（[`generate_source`]）を提供する。呼び出し元
-//! （`fused_elementwise.rs::match_elementwise_plan` が受理した
-//! `ElementwiseProgram`）は既に allowlist 検証済みの op 列のみを渡す
-//! 契約であり、本モジュール自体は検証を行わない。
+//! `crate::scalar_op_source` と同型の方式で、[`fandhe_ai_tensor_core::FusedOpKind`] の列
+//! （`FusionPlan::ops()` の発生順写し）から都度ソースを組み立てる純関数（[`generate_source`]）を提供する。
+//! 呼び出し元（`fused_elementwise.rs::match_elementwise_plan` が受理した `ElementwiseProgram`）は allowlist
+//! 検証済みの op 列だけを渡す契約で、本モジュール自体は検証を行わない。
 //!
 //! # 数値契約（REQ-2・`.claude/rules/coding-rust.md`）
-//!
-//! [`crate::pipeline::compile_source`] は必ず `MathMode::Safe` +
-//! `MathFloatingPointFunctions::Precise`（`pipeline.rs::compile_options`）
-//! を適用する（迂回禁止契約。`pipeline.rs` モジュール冒頭コメント「2
-//! 経路で確実に同一適用」）。この既定下で `+`／`*` は correctly rounded
-//! かつ**暗黙の FMA 縮約を行わない**（`scalar_op_source.rs` モジュール
-//! 冒頭「コンパイルオプションと数値契約」で `+ - * /` が correctly
-//! rounded・bit 同一と既に確立済みの契約と同一根拠であり、本モジュールは
+//! [`crate::pipeline::compile_source`] は必ず `MathMode::Safe` + `MathFloatingPointFunctions::Precise`
+//! （`pipeline.rs::compile_options`）を適用する（迂回禁止）。この既定下で `+`／`*` は correctly rounded かつ
+//! **暗黙の FMA 縮約を行わない**（`scalar_op_source.rs` の契約と同一根拠）ため、本モジュールは
 //! 新たな pragma を追加しない——**`#pragma METAL fp contract(off)` は
-//! 使わない**: リポジトリ内に既存使用例・検証済み綴りがなく〈実装計画
-//! §2.4 注記〉、`MathMode::Safe` 単独で既に `Add`／`Mul` に対して同一の
-//! 縮約遮断契約を達成している既存 kind〈`scalar_op_source.rs` の
+//! 使わない**: 検証済みの綴りがなく、`MathMode::Safe` 単独で同一の縮約遮断契約を達成している既存 kind〈`scalar_op_source.rs` の
 //! `Sub`／`Div`〉があるため、未検証の pragma を追加するより既存契約への
-//! 依拠を選ぶ。`Relu` は `elementwise.metal::ew_relu_f32` と同一の三項式
-//! （`x > 0.0f ? x : 0.0f`）、`Exp`／`Tanh` は同一の `metal::precise::exp`／
+//! 依拠を選ぶ。
+//! `Relu` は `elementwise.metal::ew_relu_f32` と同一の三項式、`Exp`／`Tanh` は同一の `metal::precise::exp`／
 //! `metal::precise::tanh` を用いる。
 //!
 //! # REQ-8（カーネル境界検査規約）
+//! `elementwise.metal` と同じ `if (idx < numel)` 手動境界チェックを維持する（性能を理由に省略しない）。
 //!
-//! `elementwise.metal` と同じ `if (idx < numel)` 手動境界チェックを
-//! 維持する（性能下限達成を理由に省略しない）。
-//!
-//! 実際の呼び出し元（`ops.rs::MetalBackendOps::
-//! run_fused_elementwise_allowlist`）は `cfg(target_os = "macos")`
-//! 限定のため、Linux 単体ビルドでは本モジュールの項目が「クレート内
-//! から到達不能」と判定され dead_code lint が誤検知する
-//! （`row_kernel.rs`・`fused_elementwise.rs` と同じ理由・同じ対処）。
+//! 呼び出し元（`ops.rs::MetalBackendOps::run_fused_elementwise_allowlist`）は `cfg(target_os = "macos")` 限定のため、
+//! Linux 単体ビルドでは本モジュールの項目が到達不能と判定され dead_code lint が誤検知する（`row_kernel.rs`・
+//! `fused_elementwise.rs` と同じ対処）。
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 

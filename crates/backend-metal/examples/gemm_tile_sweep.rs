@@ -1,37 +1,20 @@
-//! `crate::tile::CANDIDATES` の追加タイル候補（`[0]`/`[3]`/`[4]`/`[5]`/`[6]`）
-//! を `MetalGemm::dispatch_tiled_prepared`（転送非計測）で比較する再実行用
-//! example（イシュー #1036）。
+//! `crate::tile::CANDIDATES` の追加タイル候補（`[0]`/`[3]`/`[4]`/`[5]`/`[6]`）を
+//! `MetalGemm::dispatch_tiled_prepared`（転送非計測）で比較する再実行用 example。
 //!
-//! `docs/perf/metal-gemm-bottleneck-rediagnosis.md` §4.4 の追加タイル候補
-//! スイープは、当初「一時計測バイナリ（`dispatch_tiled_prepared` を直接
-//! 呼ぶ最小 example・本 PR には含めない）」で計測しソースを削除していた
-//! ため、第三者が再現できないという codex-review 指摘（PR #1096・P2）を
-//! 受けて本 example として収録する。計測対象・計測プロトコルは同 doc §4.4
-//! の生ログ（`docs/perf/logs/metal-gemm-rediagnosis-1036/step4b_extra_candidates.log`）
-//! と同一にする:
+//! 計測対象・プロトコルは `docs/perf/metal-gemm-bottleneck-rediagnosis.md` §4.4 の生ログ
+//! （`docs/perf/logs/metal-gemm-rediagnosis-1036/step4b_extra_candidates.log`）と同一。
 //!
-//! - `TileConfig` 5 種は `crate::tile::CANDIDATES`（`pub(crate)` のため本
-//!   example では値を直接複製する。`gemm_bench.rs` の候補比較セクションと
-//!   同じ手法）の index 0・3・4・5・6 と同一の値
-//! - size ∈ {1024, 2048, 4096}
-//! - `bench-harness::protocol::run`・`MeasurementConfig::default()`
-//!   （warmup 20 回・計測 20 回・中央値。TASK-8.1）
-//! - 決定的シード `SEED = 0xC0FFEE`（`gemm_bench.rs`・
-//!   `gemm_f32_prepared_bench.rs` と同一値）
+//! - `TileConfig` 5 種は `CANDIDATES`（`pub(crate)` のためここでは値を複製。`gemm_bench.rs` と同じ手法）の
+//!   index 0・3・4・5・6 と同一の値
+//! - size ∈ {1024, 2048, 4096}・`bench-harness::protocol::run`・`MeasurementConfig::default()`
+//!   （warmup 20 回・計測 20 回・中央値）・決定的シード `SEED = 0xC0FFEE`（`gemm_bench.rs` と同一値）
 //!
-//! 出力は `size=<N> candidate=<label> tflops=<中央値> resolved_matches_requested=<bool>`
-//! （生ログと同一形式）。`resolved_matches_requested` は要求した
-//! `TileConfig` が `pipeline_for_tile` のフォールバック chain を経ても
-//! そのまま採用されたか（`resolved_cfg == cfg`）を示す（`gemm_bench.rs`
-//! の `measure_tiled_prepared` と同じ検証観点）。
+//! 出力は `size=<N> candidate=<label> tflops=<中央値> resolved_matches_requested=<bool>`（生ログと同一形式）。
+//! `resolved_matches_requested` は、要求した `TileConfig` が `pipeline_for_tile` のフォールバック chain を
+//! 経てもそのまま採用されたか（`resolved_cfg == cfg`）を示す。
 //!
-//! 実行はプロセス間で GPU クロック状態が変動しうる（同 doc §3.4 の
-//! 「原因未確定のプロセス間変動」）ため、本 example の再実行値は絶対値では
-//! なく候補間の相対順位の確認用として扱う（同 doc §4.4 参照）。
-//!
-//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs`・
-//! `gemm_f32_prepared_bench.rs` と同一（self-hosted runner をベンチ実行で
-//! 占有しない・Linux CI でもビルド検証のみ通す）。
+//! プロセス間で GPU クロック状態が変動しうる（同 doc §3.4）ため、再実行値は絶対値でなく候補間の相対順位の確認用。
+//! `examples/` に置く理由・非 macOS stub の位置づけは `gemm_bench.rs` と同一。
 //!
 //! ## 実機実行手順（macOS・Apple Silicon）
 //!

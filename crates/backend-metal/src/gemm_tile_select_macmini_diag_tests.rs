@@ -1,45 +1,28 @@
-//! Mac mini の Metal GEMM タイル選択の追跡と、全 `CANDIDATES` の純カーネル時間計測
-//! （イシュー #3181。診断専用・本番コード不変）。
+//! Mac mini の Metal GEMM タイル選択の追跡と、全 `CANDIDATES` の純カーネル時間計測（診断専用・本番コード不変）。
 //! すべて Metal 実機（Apple Silicon）依存の `#[ignore]` テストで、CI では実行しない。
-//! 型検査だけは `make check-cross-metal-tests` が担う。
-//! #4166 の結線後も、表選択を追跡する本ファイルの `MetalGemm` は `new_with_steel_large_n(ctx, false)`
-//! （結線前の表経路）で作り、TRACE の select と実際の route を一致させる。
+//! 型検査だけは `make check-cross-metal-tests` が担う。表選択を追跡するため、本ファイルの `MetalGemm` は
+//! `new_with_steel_large_n(ctx, false)`（steel 結線前の表経路）で作り、TRACE の select と実際の route を一致させる。
 //!
 //! # 位置づけ
-//!
-//! - **意図的に旧入口（`verified_m4_max_gpu_core_count`／`select_for_device`／
-//!   `select_route_for_device`。M4 Max 表のみ）を使う**（#4219 の棚卸し。許可リストは
-//!   `tests/diag_tile_select_source_evidence.rs`）。理由: (a) 本ファイルの実測（#3181）は
-//!   M4Base 表（#3206）を導いた入力側で、RULE.txt は計測前に固定済み、(b) TRACE の
-//!   `select_for_device=` は API の逐語トレースで本番の実際は `executed_route=` が記録する、
-//!   (c) `aggregate.py` が `select_for_device=` と CAND の `selected=` を突合するため変えるなら
-//!   両方を同時に変える必要がある、(d) 新入口へ変えると表を作った実測を表自身で再生する循環になる。
+//! - **意図的に旧入口（`verified_m4_max_gpu_core_count`／`select_for_device`／`select_route_for_device`。
+//!   M4 Max 表のみ）を使う**（許可リストは `tests/diag_tile_select_source_evidence.rs`）。理由: (a) 本ファイルの実測は
+//!   M4Base 表を導いた入力側で、RULE.txt は計測前に固定済み、(b) TRACE の `select_for_device=` は API の逐語トレースで
+//!   本番の実際は `executed_route=` が記録する、(c) `aggregate.py` が `select_for_device=` と CAND の `selected=` を
+//!   突合するため変えるなら両方を同時に変える必要がある、(d) 新入口へ変えると表を作った実測を表自身で再生する循環になる。
 //!   本番代表の診断は他ファイル（`verified_tile_table_device` 系）が担う。
 //! - 規則の正（計測前に固定）: `docs/perf/logs/metal-tile-macmini-3181/RULE.txt`
 //! - 結論: `docs/perf/metal-gemm-tile-select-macmini.md`
-//! - 雛形: `gemm_steel_candidate_diag_tests.rs`（候補の強制実行・hash・CPU 参照 parity）・
-//!   `gemm_tile_class_diag_tests.rs`。`gemm_reuse_phase_diag_tests` の `pub(crate)` 面
-//!   （`measure_one_phase_trial`・`gen_square_ab`・`median_of`）へ到達するため
-//!   `lib.rs` のクレートルート兄弟モジュールとして置く。
-//! - 呼び出し元: `docs/perf/logs/metal-tile-macmini-3181/orchestrate_macmini.sh`。
-//!   出力行は同ディレクトリの `aggregate.py` の正規表現と 1 対 1 で対応する
-//!   （変更時は両方を更新する）。
+//! - 雛形: `gemm_steel_candidate_diag_tests.rs`・`gemm_tile_class_diag_tests.rs`。`gemm_reuse_phase_diag_tests` の
+//!   `pub(crate)` 面へ到達するため `lib.rs` のクレートルート兄弟モジュールとして置く。
+//! - 呼び出し元: `docs/perf/logs/metal-tile-macmini-3181/orchestrate_macmini.sh`（出力行は同ディレクトリの
+//!   `aggregate.py` の正規表現と 1 対 1 で対応する。変更時は両方を更新する）。
 //!
 //! # テスト構成
+//! - 記録のみ: `tile_select_trace_square_sizes`（本番 `dispatch_auto` が選ぶタイルの追跡）・
+//!   `tile_candidates_kernel_gpu_square_sizes`（全候補の計測）
+//! - assert あり（前提ゲート）: `tile_candidates_match_cpu_reference`（REQ-2 `assert_parity`。tolerance は不変）
 //!
-//! - 記録のみ: `tile_select_trace_square_sizes`（本番 `dispatch_auto` がどのタイルを
-//!   選ぶかの追跡）・`tile_candidates_kernel_gpu_square_sizes`（全候補の計測）
-//! - assert あり（前提ゲート）: `tile_candidates_match_cpu_reference`
-//!   （REQ-2 `assert_parity`。tolerance は不変）
-//!
-//! # 前提
-//!
-//! `--test-threads=1` で実行する。N=4096 の出力（64 MiB）は試行ごとに解放し、
-//! 全候補ぶんを保持しない（16 GB 機向け）。
-//!
-//! # プロダクションコード不変
-//!
-//! `tile.rs`・`gemm.rs`・`shaders/` は無変更。選択ロジックと tolerance には触れない。
+//! `--test-threads=1` で実行する。N=4096 の出力（64 MiB）は試行ごとに解放する（16 GB 機向け）。
 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;

@@ -44,8 +44,7 @@ const RNN_THREADGROUP_WIDTH: usize = 256;
 /// で計算するため（`shaders/rnn_cell.metal` 参照）、`numel`／`hidden`
 /// 単体が `u32::MAX` に収まっていても `numel * gates`（＝ゲート配列
 /// 全体の要素数）が overflow すれば添字が周回し、書込先の重複・未
-/// 書込領域の読み戻しを起こしうる（REQ-8 境界検査。イシュー #1647
-/// codex-review 指摘）。ゲート配列を持たない呼び出しは `gates = 1`
+/// 書込領域の読み戻しを起こしうる（REQ-8 境界検査）。ゲート配列を持たない呼び出しは `gates = 1`
 /// を渡す。
 fn validate_rnn_dims(numel: usize, hidden: usize, gates: usize) -> Result<(), MetalError> {
     if hidden == 0 {
@@ -402,7 +401,7 @@ mod tests {
         assert!(validate_rnn_dims(6, 2, 4).is_ok());
     }
 
-    /// P0（イシュー #1647 codex-review）: `numel`／`hidden` 単体は
+    /// `numel`／`hidden` 単体は
     /// `u32::MAX` に収まるが `numel * gates` が overflow する組合せを
     /// 拒否することを確認する（B=1073741825, H=1, gates=4 が該当例）。
     #[test]
