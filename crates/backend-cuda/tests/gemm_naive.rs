@@ -2,11 +2,8 @@
 //!
 //! CUDA 搭載・非搭載どちらの環境でも green になる設計（初期化・形状検証・
 //! エラー型の契約確認）を提供する。**数値一致回帰テスト（CPU-CUDA ペアの
-//! 複合判定）は `tests/cpu_cuda_parity.rs`（TASK-2.2b・#54）へ移管した。**
-//! 旧実装はローカル複製の判定式（`rel >= TOL && diff >= TOL` という否定形）
-//! を使っており、NaN/Inf 混入時に誤って合格判定してしまう盲点を持って
-//! いたため、`fandhe_ai_backend_cpu::assert_parity`（TASK-2.2a・#53）への一本化と
-//! 合わせて移管した（詳細は `cpu_cuda_parity.rs` 冒頭コメント参照）。
+//! 複合判定）は `tests/cpu_cuda_parity.rs` にある（判定式は
+//! `fandhe_ai_backend_cpu::assert_parity` に一本化。詳細は同ファイル冒頭）。**
 
 use fandhe_ai_backend_cuda::{CudaDevice, CudaError, CudaGemm};
 
@@ -75,8 +72,8 @@ mod validate_gemm_dims_tests {
 
 /// m==0／n==0（`backend-cpu::gemm_naive` と同じ no-op 形状）で
 /// `run_naive_f32` を呼んでも CUDA 起動そのものが発生せず（`gemm.rs` の
-/// 早期 return）、空の結果を返すことを実機で確認する（Cursor Bugbot
-/// 指摘 #240: 0 次元 grid の起動は CUDA ドライバに拒否される）。
+/// 早期 return）、空の結果を返すことを実機で確認する（0 次元 grid の起動は
+/// CUDA ドライバに拒否される）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn naive_f32_zero_dim_shape_returns_empty_without_launch() {

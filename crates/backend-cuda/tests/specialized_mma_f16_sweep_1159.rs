@@ -1,40 +1,21 @@
-//! イシュー #1159 用の実機診断テスト（GB10 sweep 証跡再現用。git 管理下）。
+//! #1159 用の実機診断テスト（GB10 sweep 証跡の再現用）。
 //!
-//! `specialized_mma_parity.rs::
-//! specialized_mma_f16_matches_default_and_reference_across_shapes` は
-//! `check_cpu_reference=true` の形状で `fandhe_ai_backend_cpu::assert_parity`
-//! （厳密ゼロ fail 判定・fail で panic）を呼ぶため、1 形状でも FAIL する
-//! とそこでテストが止まり、残りの (形状, プリセット) の組が未評価のまま
-//! 残る（#1134 で `(256,512,1024)` の `DYNAMIC_ALL` が FAIL し発覚）。
+//! `specialized_mma_parity.rs::specialized_mma_f16_matches_default_and_reference_across_shapes`
+//! は `assert_parity`（厳密ゼロ fail 判定・fail で panic）を呼ぶため、1 形状でも FAIL すると
+//! 残りの (形状, プリセット) の組が未評価のまま残る。本テストは panic しない
+//! `fandhe_ai_backend_cpu::compare` を直接使い、`specialized_mma_parity.rs` と同一の形状表・
+//! シード生成規則（`gen_ab`）・3 プリセットを全網羅する。
 //!
-//! 本テストは `assert_parity` の代わりに
-//! `fandhe_ai_backend_cpu::compare`（panic しない `Result` 版。
-//! `assert_parity` 自体は `compare` を呼んで fail 時に panic するだけの
-//! 薄いラッパーであり、`compare` を直接使えば同一の複合判定ロジックを
-//! 複製せずに「1 形状 fail してもテストを止めず全組を評価する」動作を
-//! 実現できる）を直接呼び、`specialized_mma_parity.rs` と同一の形状表・
-//! 同一のシード生成規則（`gen_ab`）・同一の 3 プリセットを全網羅する。
+//! `docs/perf/logs/specialized-mma-f16-sweep-1159/README.md` の GB10 実機 sweep 証跡（2 回実行で完全一致）は、
+//! 本テストの前身（git 管理外のまま破棄され、ソースは残っていない一時ファイル）から得た。
+//! バイト単位の再現ではないが、`specialized_mma_parity.rs` の形状表・生成規則・複合判定を
+//! 変更せず再利用しているため、同一環境（GB10・同一 tolerance 定数・同一カーネル）で
+//! 再実行すれば同一の `(形状, プリセット)` 別 fail/pass・bit 一致判定が再現される。
 //!
-//! `docs/perf/logs/specialized-mma-f16-sweep-1159/README.md` に記録した
-//! GB10 実機 sweep 証跡（2 回実行・完全一致確認済み）は、本テストの
-//! **前身**（`crates/backend-cuda/tests/specialized_mma_f16_sweep_1159.rs`
-//! として実行したが git 管理外のまま破棄され、実行ログのみが証跡として
-//! 残った一時ファイル）から得たものである。codex-review（本 PR #1181）
-//! P2 指摘「診断テストのソースがリポジトリ内に存在せず将来再現できない」
-//! を受け、前身ファイルと同名パスへ本テストを追加することで自己完結
-//! 再現可能にした。**前身ファイルのソースは保存されておらずバイト単位
-//! の再現ではない**が、`specialized_mma_parity.rs` の形状表・生成規則・
-//! 複合判定を一切変更せず再利用しているため、同一環境（GB10・同一
-//! tolerance 定数・同一カーネル）で再実行すれば同一の
-//! `(形状, プリセット)` 別 fail/pass 判定・bit 一致判定が再現される
-//! （tolerance 定数・カーネル・`specialized_mma_parity.rs` 本体・
-//! `ParityBaseline` は本テスト追加でも一切変更していない）。
-//!
-//! 受け入れ判定には使わない（`.claude/rules/coding-rust.md`「TF32/f16
-//! Tensor Core 経路の parity テスト判定方式」の対象外。
-//! `specialized_mma_f16_triage.rs`・`gemm_mma_tf32_triage.rs` と同じ
-//! 診断専用の位置づけ）。CUDA 実機（compute capability 8.0 以上・NVRTC
-//! 搭載）必須のため `#[ignore]` で分離する。
+//! 受け入れ判定には使わない（`.claude/rules/coding-rust.md`「TF32/f16 Tensor Core 経路の
+//! parity テスト判定方式」の対象外。`specialized_mma_f16_triage.rs`・
+//! `gemm_mma_tf32_triage.rs` と同じ診断専用）。CUDA 実機（compute capability 8.0 以上・
+//! NVRTC 搭載）必須のため `#[ignore]` で分離する。
 
 use fandhe_ai_backend_cpu::compare;
 use fandhe_ai_backend_cuda::{CompiledDims, CudaDevice, CudaMmaGemm, run_specialized_mma_f16};

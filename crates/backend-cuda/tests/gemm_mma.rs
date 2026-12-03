@@ -139,7 +139,7 @@ fn mma_f16_rejects_non_multiple_of_eight_shape() {
     assert!(matches!(err, CudaError::InvalidShape { .. }));
 }
 
-/// PR #255 レビュー指摘の回帰防止: `(m,n,k)=(8,7,0)` は `n=7` が
+/// 回帰防止: `(m,n,k)=(8,7,0)` は `n=7` が
 /// `validate_mma_alignment` の整列制約（8 の倍数）を満たさないが、
 /// `k==0` の no-op 形状であるため実際にはカーネルを起動せず、整列検証
 /// より前に早期 return で `Ok` を返すべき契約（`gemm_mma.rs::run_f16`
@@ -156,7 +156,7 @@ fn mma_f16_accepts_noop_shape_with_misaligned_n_when_k_is_zero() {
     assert_eq!(c, vec![half::f16::ZERO; 8 * 7]);
 }
 
-/// PR #255 レビュー指摘の回帰防止: `m` が大きすぎて
+/// 回帰防止: `m` が大きすぎて
 /// `mma_launch_config` の grid_dim.y（`m.div_ceil(MMA_BM)`）が CUDA の
 /// 65,535 上限を超える形状は、形状・整列検証は満たしていても
 /// `CudaError::InvalidShape` で明示的に拒否されるべき契約

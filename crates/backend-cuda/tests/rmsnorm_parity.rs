@@ -108,9 +108,8 @@ fn assert_rmsnorm_parity(
 /// し、それ以外（カーネルのコンパイルエラー・関数名不一致・属性取得
 /// エラー等）は `panic!` する。全 `Err` を無条件に環境不在扱いすると、
 /// CUDA/NVRTC が利用可能な CI 環境でも実際のバグが握りつぶされテストが
-/// 誤って成功してしまう（codex-review 指摘・PR #706 レビュー
-/// r3793473253。`device_init.rs`／`transpose_parity.rs` と同じ厳密な
-/// variant match パターンを踏襲する）。
+/// 誤って成功してしまう（`device_init.rs`／`transpose_parity.rs` と同じ
+/// 厳密な variant match パターン）。
 #[test]
 fn rmsnorm_parity_smoke_env_adaptive() {
     let device = match CudaDevice::new(0) {

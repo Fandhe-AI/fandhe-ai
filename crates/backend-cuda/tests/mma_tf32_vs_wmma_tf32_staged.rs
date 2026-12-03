@@ -1,45 +1,22 @@
-//! `CudaMmaTf32Gemm::run_tf32`（イシュー #801。生 `mma.sync`(m16n8k8) 経路）
-//! と `CudaGemm::run_wmma_tf32`（既存 WMMA C++ API staged 経路。イシュー
-//! #500）を、同一入力で `fandhe_ai_backend_cpu::assert_parity` により相互照合する。
+//! `CudaMmaTf32Gemm::run_tf32`（生 `mma.sync`(m16n8k8) 経路）と `CudaGemm::run_wmma_tf32`
+//! （WMMA C++ API staged 経路）を、同一入力で `fandhe_ai_backend_cpu::assert_parity` により
+//! 相互照合する。staged 側を参照値（`expected`）として扱う。
 //!
-//! 受け入れ条件 3 項（「既存 wmma_tf32 staged と同一入力で数値一致」）の
-//! 本体。staged 側を参照値として扱う（`assert_parity` の `expected` 引数）。
-//! `CudaGemm::run_wmma_tf32` は起動前整列条件（`n%4==0 && k%4==0`）を
-//! 満たす形状であれば `CudaGemm::new` 時点で staged カーネルのコンパイル・
-//! ロードに成功している限り自動的に staged 経路を選ぶため（`gemm.rs` 3
-//! 段選択方針）、本ファイルの対象形状はすべて 4 の倍数に揃える
-//! （`tests/gemm_wmma_tf32_staged.rs` と同じ整列前提）。
+//! `run_wmma_tf32` は整列条件（`n%4==0 && k%4==0`）を満たし staged カーネルのロードに成功して
+//! いれば自動的に staged 経路を選ぶ（`gemm.rs` 3 段選択方針）ため、対象形状はすべて 4 の倍数に
+//! 揃える（`tests/gemm_wmma_tf32_staged.rs` と同じ前提）。
 //!
-//! **重要（#852 実機再実測結果）**: `#[ignore]` 実機テストは #852 で DGX
-//! Spark GB10 実機（driver 580.159.03・CUDA 13.0 V13.0.88）にて実行済み。
-//! #839 時点の機能欠陥（`kernels_mma_tf32.rs::LDSM_A_FRAG` の A フラグ
-//! メント象限マッピング誤り）修正後、両経路の乖離は
-//! `mean_rel_err` オーダーで劇的に縮小した（512x512x512:
-//! `fail_count=7/262144・mean_rel_err=4.8e-6`）が僅かに FAIL が残る。
-//! この GPU-GPU 相互比較の残差は `mma_tf32` 単独の CPU 参照比較
-//! （`mean_rel_err` は 200 倍大きい）より大幅に小さいが、両経路が共有する
-//! TF32 丸め誤差成分は GPU-GPU 相互比較では相殺されうるため、この事実
-//! だけから残存 FAIL を TF32 丸め誤差では説明できないと断定する根拠には
-//! ならない。残存 FAIL の原因は TF32 丸め誤差・機能欠陥のいずれとも
-//! 未確定のままである（`docs/perf/cuda-gemm-mma-tf32-ab.md` §8.4 に
-//! 分析を記録）。
+//! 実機依存の分離: `tests/gemm_wmma_tf32_staged.rs` と同じ分岐パターン（環境適応スモークのみ
+//! 通常 CI で実行し、CUDA/NVRTC 非搭載・staged 未対応環境では早期 return で green）。
 //!
-//! **実機依存の分離**: `tests/gemm_wmma_tf32_staged.rs` と同じ分岐
-//! パターン（環境適応スモークのみ通常 CI で実行、CUDA/NVRTC 非搭載・
-//! staged カーネル未対応環境では早期 return で green）。
-//!
-//! **設計判断（イシュー #1122）**: `mma.sync` と staged WMMA は K 分割・
-//! 命令列（累算順序）が異なるため、両経路の出力は bit-identical を
-//! 期待しない契約とする（bit-identical が成立するのは同一 FMA 順序を
-//! 持つ opt/basic カーネル間のみ。#995）。GB10 実機切り分け
-//! （2026-09-03・2 回実行で全値完全一致）の結果、512×512×512・K=4096 は
-//! 非ゼロ fail（TF32 丸め由来）を確認した一方、他 7 形状（64×64×64 等。
-//! 4×4×4 は bit 一致）は GB10 実機でゼロ fail を確認できた。よって
-//! 512×512×512・K=4096 の 2 ケースのみ baseline 非後退方式
-//! （`common::parity_baseline::assert_no_parity_regression`）へ切り替え、
-//! 残り 7 形状は引き続き厳密判定（`fandhe_ai_backend_cpu::assert_parity`）
-//! を維持する（ユーザー承認 2026-09-03。実測記録は
-//! `docs/perf/cuda-parity-baseline.md` §11）。
+//! 数値契約: `mma.sync` と staged WMMA は K 分割・累算順序が異なるため bit-identical を期待しない
+//! （bit-identical が成立するのは同一 FMA 順序の opt/basic カーネル間のみ）。GB10 実機では
+//! 512×512×512・K=4096 の 2 ケースに非ゼロ fail が残るため、この 2 ケースのみ baseline 非後退
+//! 方式（`common::parity_baseline::assert_no_parity_regression`）とし、残り 7 形状は厳密判定
+//! （`assert_parity`）を維持する（実測記録は `docs/perf/cuda-parity-baseline.md` §11）。
+//! 残存 fail は 512x512x512 で `fail_count=7/262144・mean_rel_err=4.8e-6`。GPU-GPU 比較では
+//! 両経路が共有する TF32 丸め誤差が相殺されうるため、原因が TF32 丸め誤差か機能欠陥かは
+//! 未確定（分析は `docs/perf/cuda-gemm-mma-tf32-ab.md` §8.4）。
 
 mod common;
 

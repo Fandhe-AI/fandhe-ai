@@ -139,17 +139,14 @@ fn wmma_f16_opt_k4096_stress() {
 /// （`wmma_f16_k4096_stress_non_regression` ドキュメンテーションコメント
 /// と同じ設計。`docs/perf/cuda-parity-baseline.md` §10.4 参照）。
 ///
-/// **PR #1124 codex-review〈Cursor Bugbot Medium〉指摘対応**: 参照する
-/// baseline 行は `common::parity_baseline::ParityPath::WmmaF16`
-/// （「run_f16 実効経路」の意味。旧 `WmmaF16Opt` から統合。
-/// `ParityPath::WmmaF16` ドキュメンテーションコメント参照）。
+/// 参照する baseline 行は `common::parity_baseline::ParityPath::WmmaF16`
+/// （「run_f16 実効経路」の意味。`ParityPath::WmmaF16` のドキュメント参照）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn wmma_f16_opt_k4096_stress_non_regression() {
     let device = CudaDevice::new(0).expect("CUDA device must be available on ignored test runner");
     let gemm = CudaWmmaGemm::new(&device).expect("WMMA kernel compilation must succeed");
-    // codex-review P1 指摘対応（イシュー #1106 PR #1124）: run_f16 は opt
-    // カーネルのロードに失敗すると基本版へ自動フォールバックする
+    // run_f16 は opt カーネルのロードに失敗すると基本版へ自動フォールバックする
     // （gemm_wmma.rs::CudaWmmaGemm::run_f16）。この baseline 行は opt 経路
     // （GB10 実機実測）の記録値であるため、フォールバック状態で計測すると
     // 基本版の出力がたまたま baseline ceiling 内に収まった場合にゲートが

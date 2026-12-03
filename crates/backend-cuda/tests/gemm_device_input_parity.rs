@@ -1,27 +1,24 @@
-//! イシュー #3223: `CudaBackendOps::gemm_fp32_strict_into_device`（dW。bias 縮約つき）・
+//! `CudaBackendOps::gemm_fp32_strict_into_device`（dW。bias 縮約つき）・
 //! `gemm_resident_lhs_device`（d_input）および `_tracked` 版の実機 parity と race 検証。
 //! CUDA 実機（DGX Spark GB10 等）でのみ実行する（`#[ignore]`）。
 //!
 //! 参照はホスト入力版 `gemm_fp32_strict_into_with_bias_reduce_tracked`（dW）・
-//! `gemm_resident_lhs`（d_input）。両者は同じ GEMM カーネル選択
-//! （`select_tiled_f32_kernel`）・同じ転置カーネルを使うため、判定は tolerance を
-//! 使わず bit 一致（NaN はクラス一致）。tolerance・FMA 契約は変更しない。
+//! `gemm_resident_lhs`（d_input）。両者は同じ GEMM カーネル選択（`select_tiled_f32_kernel`）・
+//! 同じ転置カーネルを使うため、tolerance を使わず bit 一致で判定する（NaN はクラス一致）。tolerance・FMA 契約は変更しない。
 //!
 //! 形状は (B, in, out)。dW は m = in・k = B・n = out、d_input は p = in・q = out・r = B。
 //!
-//! # offset の 3 種（cp.async 整列。#3223 計画 §2.2）
+//! # offset の 3 種（cp.async 整列）
 //! 直接 GEMM へ渡すオペランドの view offset を 0・4 の倍数（そのまま渡す経路）・3
 //! （16 バイト境界を外れ staging でコピーする経路）で試す。
 //!
 //! # race 検証
-//! 同期を挟まずに dW／d_input を形状「小 → 大 → 小 → 大」で交互に積み（永続
-//! ワークスペースの拡張と再利用の両方を通す）、入力バッファの一部を呼び出し直後に
-//! drop し（`free_async` のストリーム順序を確認）、最後にまとめて download して各
-//! 結果をホスト版と bit 比較する。2 スレッドが同じ ordinal から並行に積む版もある
-//! （Mutex 下でのワークスペース共有）。
+//! 同期を挟まずに dW／d_input を形状「小 → 大 → 小 → 大」で交互に積み（永続ワークスペースの
+//! 拡張と再利用を通す）、入力バッファの一部を呼び出し直後に drop し（`free_async` の
+//! ストリーム順序を確認）、最後にまとめて download してホスト版と bit 比較する。2 スレッドが
+//! 同じ ordinal から並行に積む版もある（Mutex 下でのワークスペース共有）。
 //!
-//! 正式な実機記録（RULE.txt・5 run・`.rev-stamp`）は #3224。本ファイルの実機実行結果は
-//! 本 PR 時点では未実測。
+//! 正式な実機記録（RULE.txt・5 run・`.rev-stamp`）は #3224。実機実行結果は未実測。
 //!
 //! 実行: `cargo test -p fandhe-ai-backend-cuda --release --test gemm_device_input_parity -- --ignored --nocapture --test-threads=1`
 

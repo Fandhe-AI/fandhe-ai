@@ -1,33 +1,23 @@
-//! CUDA `TypedOps<half::bf16>`（`crate::typed_bf16`。イシュー #1704）の
-//! 数値一致回帰テスト。
+//! CUDA `TypedOps<half::bf16>`（`crate::typed_bf16`）の数値一致回帰テスト。
 //!
-//! `docs/backend-dtype-dispatch-design.md` §6 の判定契約（f16／bf16 出力は
-//! 参照値側も出力 dtype と同じ丸めを経てから比較する）を踏まえ、以下の
-//! 三層構成で検証する:
+//! `docs/backend-dtype-dispatch-design.md` §6 の判定契約（f16／bf16 出力は参照値側も出力
+//! dtype と同じ丸めを経てから比較する）に従い、三層で検証する:
 //!
-//! - **環境適応スモーク**（属性なし。通常 CI で実行）: `typed_ops_bf16()`
-//!   accessor が `Some` を返すこと、CUDA 非搭載環境では各演算が
-//!   `BackendError::CudaUnavailable` を panic なく返すことを確認する
-//! - **層 1（`#[ignore]`・実機）**: 同一バックエンド内の構造的不変条件
-//!   `TypedOps::<bf16>::op(x) == bf16::from_f32(BackendOps::op_f32(f32(x)))`
-//!   を `gemm`／`add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max` の 8 演算
-//!   すべてについて bit 完全一致で検証する（`gemm` のみ `gemm_fp32_strict`
-//!   と比較）。同一バックエンド内比較のため丸め境界またぎの問題がなく
-//!   `exp`／`tanh` も他演算と同様に検証できる。run-to-run 決定性
-//!   （2 回実行の bit 一致）も併せて確認する
-//! - **層 2（`#[ignore]`・実機）**: CPU `BackendOps`（f32 参照実装）を
-//!   bf16 へ丸めた値とのクロスバックエンド判定。丸め境界またぎによる
-//!   誤判定（`typed_bf16.rs` モジュール doc 参照）を避けるため、入力を
-//!   bf16 で正確に表現できる小整数・小 K（累算順序に依存しない）に
-//!   限定する。`exp`／`tanh` はこの技法（累算順序非依存な小整数入力への
-//!   限定）が使えないため層 2 の対象外とし、層 1 で検証する
-//!   （**注記**: CPU 側 `TypedOps<bf16>` はイシュー #1699・PR #1794 で
-//!   実装済み・origin/main マージ済み。参照値は本ファイル作成時点と
-//!   同様に CPU の既存 f32 `BackendOps` をホスト側で bf16 丸めして構築
-//!   しており、`TypedOps::<bf16>::op` 同士の比較への差し替えは対象外
-//!   のまま残す）
+//! - 環境適応スモーク（属性なし。通常 CI で実行）: `typed_ops_bf16()` accessor が `Some` を
+//!   返すこと、CUDA 非搭載環境では各演算が `BackendError::CudaUnavailable` を panic なく
+//!   返すこと。
+//! - 層 1（`#[ignore]`・実機）: 同一バックエンド内の不変条件
+//!   `TypedOps::<bf16>::op(x) == bf16::from_f32(BackendOps::op_f32(f32(x)))` を `gemm`／
+//!   `add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max` の 8 演算で bit 完全一致検証する
+//!   （`gemm` のみ `gemm_fp32_strict` と比較）。同一バックエンド内比較のため丸め境界またぎの問題が
+//!   なく `exp`／`tanh` も検証できる。run-to-run 決定性（2 回実行の bit 一致）も確認。
+//! - 層 2（`#[ignore]`・実機）: CPU `BackendOps`（f32 参照）を bf16 へ丸めた値とのクロス
+//!   バックエンド判定。丸め境界またぎによる誤判定（`typed_bf16.rs` モジュール doc 参照）を
+//!   避けるため、入力は bf16 で正確に表現できる小整数・小 K に限る。`exp`／`tanh` は小整数入力への
+//!   限定（累算順序非依存）が使えないため対象外（層 1 で検証）。参照値は CPU の f32 `BackendOps` をホスト側で bf16 丸めして構築しており、
+//!   CPU 側 `TypedOps<bf16>` 同士の比較への差し替えは対象外。
 //!
-//! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`#[ignore]` テストのみ）:
+//! 実行コマンド（CUDA 実機。`#[ignore]` テストのみ）:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai-backend-cuda --release --test typed_ops_bf16_parity -- --ignored --nocapture

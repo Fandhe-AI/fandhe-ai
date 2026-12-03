@@ -1,26 +1,24 @@
-//! `BackendOps::relu_backward_mask_device`（イシュー #3221・CUDA 実装）の
-//! GPU 非依存な純関数群（形状・rank・layout の検証と、カーネルの逐語ホスト
-//! モデル）。`backend-metal::relu_mask_model` と同じ設計判断で、CUDA ドライバ
-//! に触れないため Linux の CI（GPU なし）でも単体テストが回る。
+//! `BackendOps::relu_backward_mask_device`（CUDA 実装）の GPU 非依存な純関数群
+//! （形状・rank・layout の検証と、カーネルの逐語ホストモデル）。`backend-metal::
+//! relu_mask_model` と同じ設計判断で、CUDA ドライバに触れないため GPU なしの CI でも
+//! 単体テストが回る。
 //!
-//! 内部用・安定性保証なし（backend-cuda は facade の公開面に出ないサポート外の
-//! 内部クレート。`docs/compat-api-scope.md` §0）。integration test から使う
-//! ために `pub` としている。
+//! 内部用・安定性保証なし（facade の公開面に出ない内部クレート。
+//! `docs/compat-api-scope.md` §0）。integration test から使うため `pub`。
 //!
 //! # 責務境界
-//! - 本モジュール: shape／rank／layout の検証と `i32` 上限の検査
-//!   ([`plan_relu_mask`])、`kernels_elementwise::EW_RELU_MASK_SELECT_F32` の
-//!   添字計算と選択式を逐語再現するホストモデル
-//!   ([`relu_mask_select_host_model`])。
-//! - `crate::ops::CudaBackendOps::relu_backward_mask_device_impl`: device 一致
-//!   検査・view の切り出し・確保・起動。
+//! - 本モジュール: shape／rank／layout の検証と `i32` 上限の検査（[`plan_relu_mask`]）、
+//!   `kernels_elementwise::EW_RELU_MASK_SELECT_F32` の添字計算と選択式を逐語再現する
+//!   ホストモデル（[`relu_mask_select_host_model`]）。
+//! - `crate::ops::CudaBackendOps::relu_backward_mask_device_impl`: device 一致検査・view の
+//!   切り出し・確保・起動。
 //!
 //! # 意味論（設計 `docs/train-step-resident-parts-design.md` §3 行 3）
-//! `out[i] = (mask[i] > 0.0) ? g[i] : +0.0`。乗算ではなく**選択**で、`g` の
-//! NaN／inf／−0.0 は mask が真ならビットのまま通り、mask が NaN なら `+0.0`。
-//! CPU 参照は `autodiff::grad::elementwise_mul_mask(.., |v| v > 0.0)` と同一。
-//! view の起点は `CudaStorage::view` のスライスで渡すため offset は plan に
-//! 含めない（カーネルは先頭からの相対添字だけを見る）。
+//! `out[i] = (mask[i] > 0.0) ? g[i] : +0.0`。乗算ではなく選択で、`g` の NaN／inf／−0.0 は
+//! mask が真ならビットのまま通り、mask が NaN なら `+0.0`。CPU 参照は
+//! `autodiff::grad::elementwise_mul_mask(.., |v| v > 0.0)` と同一。view の起点は
+//! `CudaStorage::view` のスライスで渡すため offset は plan に含めない
+//! （カーネルは先頭からの相対添字だけを見る）。
 
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{DeviceMatrixLayout, ShapeError};

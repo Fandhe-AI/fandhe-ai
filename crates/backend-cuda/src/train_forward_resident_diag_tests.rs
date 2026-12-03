@@ -1,54 +1,28 @@
-//! CUDA train reuse の `forward_resident` 区間（`scripts/bench/framework-compare`
-//! の `bench-fandhe --task train --mode reuse --phases`）の内側を、層の種類別・
-//! batch 別に分解する診断テスト（イシュー #2116。下位層）。
+//! CUDA train reuse の `forward_resident` 区間（`bench-fandhe --task train --mode reuse
+//! --phases`）の内側を、層の種類別・batch 別に分解する診断テスト（下位層）。
 //!
-//! # 背景
-//!
-//! `docs/perf/train-step-phase-breakdown.md` §17.6（#1980・DGX Spark GB10）で
-//! cuda reuse の `forward_resident` が 155.9 µs（step_total の 49.1%）と最大の
-//! 区間になった。学習 forward は `Sequential::forward_resident` →
-//! `DeviceParamStore::linear_forward_with_activation` →
-//! `BackendOps::gemm_resident_rhs_act` を通る。CUDA は `gemm_resident_rhs_act` を
-//! override していないため trait 既定の 2 段合成（`gemm_resident_rhs` + ホスト
-//! 往復の `relu`）になり、層ごと・活性化ごと・損失ごとに H2D／確保／起動／
-//! 同期 D2H のホスト往復が発生する（`docs/perf/train-linear-epilogue-fusion.md`
-//! §4）。本ファイルはその往復を区間に分けて実測する。上位 API の固定費
-//! （register・tape ノード push・ガード）は上位層
+//! 背景: `docs/perf/train-step-phase-breakdown.md` §17.6 で `forward_resident` が最大の
+//! 区間（step_total の 49.1%）になった。CUDA は `BackendOps::gemm_resident_rhs_act` を
+//! override せず trait 既定の 2 段合成（`gemm_resident_rhs` + ホスト往復の `relu`）になり、
+//! 層ごとに H2D／確保／起動／同期 D2H の往復が出る（`docs/perf/train-linear-epilogue-fusion.md`
+//! §4）。その往復を区間に分けて実測する。上位 API の固定費は
 //! `crates/facade/tests/cuda_train_forward_resident_diag.rs` が担当する。
 //!
-//! # 配置理由（`gemm_reuse_phase_diag_tests.rs` と同じ判断）
-//!
-//! `context_cache::{cached_device, cached_gemm}`・`CudaGemm::
-//! launch_tiled_bias_act_f32_resident`・`CudaBufferHandle`（いずれも非公開）へ
-//! 到達する必要があるため、integration test ではなく `lib.rs` の兄弟
-//! モジュールとして配置する。本番コードは変更しない。
+//! 配置: 非公開の `context_cache::{cached_device, cached_gemm}`・`CudaBufferHandle` へ到達する
+//! ため `lib.rs` の兄弟モジュールに置く（`gemm_reuse_phase_diag_tests.rs` と同じ）。
 //!
 //! # arm 構成
-//!
-//! - `prod`: 本番経路そのもの（`CudaBackendOps::gemm_resident_rhs` /
-//!   `relu` / `mse_loss` を 1 回呼ぶ）。区間和の fidelity 評価の基準。
-//! - `nosync`: `gemm_resident_rhs` を本番と同じスケジュール（同期は最後の
-//!   D2H のみ）で区間に分けて計時する。区間和と `prod` の一致は本 arm だけで
-//!   評価する。
-//! - `syncsplit`: `launch_issue` の直後に明示 `synchronize` を挿入して
-//!   `kernel_wait` を別区間に分ける。本番にない同期を足すため区間和が `prod`
-//!   を上回りうる。fidelity 評価には使わない（H4 の値だけに使う）。
-//! - `whatif`（record-only）: L1 相当を `act_relu = true` の融合起動 1 回で
-//!   行う参照値。「GEMM 往復 + relu 往復」との比で削減規模を見積もる。
+//! - `prod`: 本番経路。区間和の fidelity 評価の基準。
+//! - `nosync`: 本番と同じスケジュール（同期は最後の D2H のみ）で区間に分けて計時する。
+//! - `syncsplit`: `launch_issue` 直後に明示 `synchronize` を挿入して `kernel_wait` を分ける
+//!   （区間和が `prod` を上回りうるため fidelity 評価には使わない）。
+//! - `whatif`（record-only）: L1 相当を `act_relu = true` の融合起動 1 回で行う参照値。
 //!
 //! # 判定と出力
-//!
-//! 判定規則は `docs/perf/logs/cuda-train-forward-resident-2116/RULE.txt`
-//! （実測前に固定）が正。`#[ignore]` テストは 1 行 1 セルの `DIAG_JSON` を出力
-//! し、`orchestrate.sh`／`aggregate.py` が独立 5 プロセスの出力を集計する。
-//! 分解した L1／L2 出力が本番 `gemm_resident_rhs` の出力と bit 一致すること
-//! （同一カーネル・同一入力）だけを hard assert する。時間の大小へは assert
-//! しない。実行は必ず `--test-threads=1`（同一 GPU 上のスレッド競合回避）。
-//!
-//! # 出力ハッシュ
-//!
-//! `checksum_bits` は本番出力の FNV-1a（`f32::to_bits` 列）で、5 run 間の
-//! 一致を RULE.txt の checksum 規則で要求する。
+//! 判定規則は `docs/perf/logs/cuda-train-forward-resident-2116/RULE.txt` が正。`#[ignore]`
+//! テストは 1 行 1 セルの `DIAG_JSON` を出力し、`orchestrate.sh`／`aggregate.py` が集計する。
+//! 分解した出力が本番 `gemm_resident_rhs` と bit 一致することだけを hard assert する（時間の
+//! 大小へは assert しない）。実行は `--test-threads=1`。
 
 use std::time::Instant;
 

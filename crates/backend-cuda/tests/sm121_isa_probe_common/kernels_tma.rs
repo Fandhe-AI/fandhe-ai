@@ -1,40 +1,35 @@
 //! AC3（`cp.async.bulk.tensor` の意味論。RULE.txt R-TMA-BASE／R-TMA-SEM／R-TMA-XFER）の
-//! カーネルソース。イシュー #2122 の PR-B。
-//!
-//! すべて `&'static str` のコンパイル時定数（A03）。tensor map 系のカーネルは
+//! カーネルソース。すべて `&'static str` のコンパイル時定数（A03）。tensor map 系は
 //! `(CUtensorMap tm, unsigned* out, int n, int cx, int cy, unsigned expect_tx,
-//! unsigned dump_words)`、tensor を使わない bulk コピーは PR-A と同じ
-//! `(in, n_in, out, n)` の ABI。起動は `cuLaunchKernelEx`（`runner.rs` の raw 経路。
-//! tensor map を値渡しするため）。出力は境界チェック付きの `ST` で書く（REQ-8）。
+//! unsigned dump_words)`、tensor を使わない bulk コピーは `(in, n_in, out, n)` の ABI で、
+//! `cuLaunchKernelEx`（`runner.rs` の raw 経路。tensor map を値渡しするため）で起動する。
+//! 出力は境界チェック付きの `ST` で書く（REQ-8）。
 //!
-//! 共通の出力レイアウト（ヘッダ 1 語 `[polls]`。`model_tma::HDR` と registry テストが一致を検査する）:
-//! - tensor 系 load・multicast（スロットごと）: `[polls, smem の生ダンプ…]`
-//! - bulk（`tma.bulk_*`）: `[polls, smem 64 語]`
+//! 出力レイアウト（ヘッダ 1 語 `[polls]`。`model_tma::HDR` と registry テストが一致を検査）:
+//! tensor 系 load・multicast は `[polls, smem の生ダンプ…]`、bulk は `[polls, smem 64 語]`。
 //!
-//! **tx-count の規約**: `mbarrier.arrive.expect_tx` の総量は、同じ phase で実際に届く転送量（OOB を
-//! 含む box 全体・bulk の長さ・multicast では宛先 CTA ごとの受信量）と一致させる。実際の転送量より
-//! 少なく期待すると tx-count がアンダーフローし未定義動作になるため、部分 `expect_tx`（旧
-//! `tma.oob_tx_partial`）は計測しない（撤去。RULE 10b）。待つ phase には必ず転送が来る。
+//! tx-count の規約: `mbarrier.arrive.expect_tx` の総量は、同じ phase で実際に届く転送量
+//! （OOB を含む box 全体・bulk の長さ・multicast では宛先 CTA ごとの受信量）と一致させる。
+//! 少なく期待すると tx-count がアンダーフローし未定義動作になるため、部分 `expect_tx` は
+//! 計測しない（待つ phase には必ず転送が来る）。
 //!
-//! **待ちの方針（上限到達時に転送先の smem を読まない）**: mbarrier の待ち（`tma_wait_or_hang`）は
-//! まず上限回数（`TMA_POLL_LIMIT`。実測チューニング値ではない）まで数える。上限に達して未完了なら、
-//! 転送先の smem は**読まず**、到達の事実を global（out[0] のマーカー）へ残して
-//! `__threadfence_system()` で出したうえで、上限なしの待ちに移る。完了しなければカーネルは終了せず、
-//! 外部 `timeout`（`orchestrate.sh`）がプロセスごと打ち切り、aggregate.py は `TIMEOUT`（判定不能）と
-//! して扱う（ホストはカーネルの完了を待てないため、記録上の正は外部 timeout の proc 記録）。
-//! したがって「完了を確認する前に転送先を読む」経路と「転送中に CTA が終了する」経路はない
-//! （後者は CTA 終了後の smem への書き込み＝未定義動作を避けるため）。`cp.async.bulk.wait_group 0`
-//! （`tma.store`）と `barrier.cluster`（`tma.multicast`・`clu.dsmem`）も上限を持たず、同じく外部 timeout に
-//! 頼る。ダンプ・読み戻しは待ちが完了した後にだけ行う。
+//! 待ちの方針（上限到達時に転送先の smem を読まない）: mbarrier の待ち（`tma_wait_or_hang`）は
+//! 上限回数（`TMA_POLL_LIMIT`。実測チューニング値ではない）まで数え、未完了なら転送先の smem は
+//! 読まず、到達の事実を global（out[0] のマーカー）へ残して `__threadfence_system()` で出した
+//! うえで上限なしの待ちに移る。完了しなければカーネルは終了せず、外部 `timeout`
+//! （`orchestrate.sh`）がプロセスごと打ち切り、aggregate.py は `TIMEOUT`（判定不能）とする
+//! （ホストはカーネルの完了を待てないため、記録上の正は外部 timeout の proc 記録）。
+//! よって完了前に転送先を読む経路も、転送中に CTA が終了する経路（CTA 終了後の smem への書き込み
+//! ＝未定義動作）もない。`cp.async.bulk.wait_group 0`（`tma.store`）と `barrier.cluster`
+//! （`tma.multicast`・`clu.dsmem`）も上限を持たず外部 timeout に頼る。ダンプ・読み戻しは待ちが
+//! 完了した後にだけ行う。
 //!
-//! 順序（CUTLASS の `fence_barrier_init`／`fence_view_async_shared` に相当）: smem を番兵で埋めた
-//! 後に全スレッドが `fence.proxy.async.shared::cta`（generic proxy の書き込みを async proxy へ
-//! 順序付ける）、mbarrier を init したスレッドが `fence.mbarrier_init.release.cluster`（init を
-//! async proxy・他 CTA から見えるようにする。multicast では peer の mbarrier へ complete_tx が
-//! 届くため必須）を出してから、cluster 内で `barrier.cluster` 同期する。
-//!
-//! smem は転送前に番兵（`0xFEEDFACE`）で埋め、書かれなかった語をダンプで判別できるようにする。
-//! 期待値はカーネル側に持たず、ホスト側の候補モデル（`model_tma.rs`）と突き合わせる。
+//! 順序（CUTLASS の `fence_barrier_init`／`fence_view_async_shared` に相当）: smem を番兵
+//! （`0xFEEDFACE`。書かれなかった語をダンプで判別するため）で埋めた後、全スレッドが
+//! `fence.proxy.async.shared::cta`（generic proxy の書き込みを async proxy へ順序付ける）、
+//! mbarrier を init したスレッドが `fence.mbarrier_init.release.cluster`（init を async proxy・
+//! 他 CTA から見えるようにする。multicast では peer の mbarrier へ complete_tx が届くため必須）
+//! を出してから `barrier.cluster` 同期する。期待値はカーネル側に持たず `model_tma.rs` と突き合わせる。
 
 use super::kernels_mma::pre;
 

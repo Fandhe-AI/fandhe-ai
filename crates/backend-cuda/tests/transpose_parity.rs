@@ -200,7 +200,7 @@ fn tiled_transposed_f32_matches_host_transposed_tiled_and_cpu_reference() {
 
 /// `launch_tiled_transposed_f32`（safe な公開 API）の `k == 0` 分岐が、
 /// 呼び出し元から渡された非ゼロ初期化バッファを明示的にゼロクリアする
-/// ことを検証する（codex-review 指摘 P1・PR #690 レビュー回帰）。
+/// ことを検証する。
 ///
 /// `run_tiled_transposed_f32`（上記テスト）は自前でゼロ初期化済みの
 /// バッファ（`alloc_output_f32`）を割り当てるため k==0 の欠陥を踏まない。
