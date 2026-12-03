@@ -1,36 +1,24 @@
-//! 平均二乗誤差（MSE）融合カーネルの起動 API（イシュー #1045・親イシュー
-//! #1043。CUDA 側 `backend-cuda::mse`〈同イシュー〉の Metal 対応版）。
+//! 平均二乗誤差（MSE）融合カーネルの起動 API（イシュー #1045・親イシュー #1043。
+//! CUDA 側 `backend-cuda::mse` の Metal 対応版）。
 //!
-//! `elementwise.rs::MetalElementwise`・`sgd.rs::MetalSgd` と同じ構成
-//! 方針を踏襲する: [`MetalMse::new`] が `shaders/mse.metal` を実行時
-//! コンパイルして 3 パイプラインを保持し、[`MetalMse::run_mse_loss_f32`]／
-//! [`MetalMse::run_mse_backward_f32`] へホスト側スライスを渡すだけで
-//! バッファ確保・ディスパッチ・readback を内部で完結できる。
-//! `ops.rs::MetalBackendOps::mse_loss`／`mse_loss_backward` から
-//! `BackendOps` の実装として呼ばれる。
+//! `elementwise.rs::MetalElementwise`・`sgd.rs::MetalSgd` と同じ構成: [`MetalMse::new`] が
+//! `shaders/mse.metal` を実行時コンパイルして 3 パイプラインを保持し、[`MetalMse::run_mse_loss_f32`]／
+//! [`MetalMse::run_mse_backward_f32`] がバッファ確保・ディスパッチ・readback を内部で完結する。
+//! `ops.rs::MetalBackendOps::mse_loss`／`mse_loss_backward` から呼ばれる。
 //!
-//! イシュー #1690（親 #1582）で本モジュールに残っていた 3 箇所の
-//! `ctx.dispatch_sync`（forward の `mse_partial_f32`／`mse_finalize_f32`
-//! 2 段・backward の `mse_backward_f32` 1 段）を `ctx.encode` +
-//! [`fandhe_ai_tensor_core::DispatchFailureCell`] 登録へ切り替えた
-//! （`sgd.rs::MetalSgd::run` と同型のパターン。`docs/backend-metal-
-//! command-batching-design.md` §3.7）。forward は 2 段目の間にある
-//! `partial_buf`／`out_buf` の `alloc_uninit_pooled` 確保が
-//! `zero_on_reuse=false`（＝同期を強制しない。`buffer.rs` 参照）ため、
-//! 2 encode を同一バッチへ積んでから最後に 1 回だけ
-//! `ctx.synchronize()` する形へ実際に集約できる（2 wait → 1 wait）。
-//! backward は呼び出し元 `crates/autodiff/src/grad.rs`（`Op::MseLoss`
-//! の VJP）が戻り値 `Tensor<f32>`（`dpred`）へ直後に `dense_vec(&dpred)`
-//! （ホスト即時アクセス）で `dtarget` を計算する契約のため、本関数は
-//! 関数を出る前に必ず自ら `ctx.synchronize()` する必要があり、wait 回数
-//! は 1→1 のまま変わらない（詳細は `run_mse_backward_f32_tracked` の
-//! doc コメント）。
+//! dispatch はすべて `ctx.encode` + [`fandhe_ai_tensor_core::DispatchFailureCell`] 登録
+//! （`sgd.rs::MetalSgd::run` と同型。`docs/backend-metal-command-batching-design.md` §3.7。イシュー #1690）。
+//! - forward: 2 段（`mse_partial_f32`／`mse_finalize_f32`）の間の `partial_buf`／`out_buf` の
+//!   `alloc_uninit_pooled` 確保が `zero_on_reuse=false`（同期を強制しない。`buffer.rs`）ため、
+//!   2 encode を同一バッチへ積んで最後に 1 回だけ `ctx.synchronize()` する（2 wait → 1 wait）。
+//! - backward: 呼び出し元 `crates/autodiff/src/grad.rs`（`Op::MseLoss` の VJP）が戻り値 `dpred` を
+//!   直後にホストで即時参照する契約のため、関数を出る前に必ず自ら `ctx.synchronize()` する
+//!   ため wait 回数は 1→1 のまま（`run_mse_backward_f32_tracked` の doc 参照）。
 //!
-//! イシュー #3219: デバイス入出力版（`ops.rs::MetalBackendOps::mse_loss_device*`／
-//! `mse_loss_backward_device*`）向けに、`MetalBuffer` を受けて **encode のみ（wait 0）**
-//! を行う `encode_mse_*_tracked` を追加した。ホスト入出力版 `run_mse_*_tracked` も
-//! この encode 本体を共有する（同一カーネル・同一 dispatch 形状のため bit 一致が
-//! コード共有で担保される。設計 `docs/train-step-resident-parts-design.md` §4）。
+//! デバイス入出力版（`ops.rs::MetalBackendOps::mse_loss_device*`／`mse_loss_backward_device*`。
+//! イシュー #3219）は `MetalBuffer` を受けて encode のみ（wait 0）を行う `encode_mse_*_tracked` を
+//! 使い、ホスト入出力版 `run_mse_*_tracked` もこの encode 本体を共有する（同一カーネル・同一 dispatch
+//! 形状のため bit 一致がコード共有で担保される。設計 `docs/train-step-resident-parts-design.md` §4）。
 
 use fandhe_ai_tensor_core::DispatchFailureCell;
 use objc2::runtime::ProtocolObject;

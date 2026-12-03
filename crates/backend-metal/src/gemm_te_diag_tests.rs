@@ -1,120 +1,29 @@
-//! `thread_elements()` 方式 BlockMMA 候補（イシュー #1693。
-//! `gemm_simdgroup_tiled_te`／`tile::MmaFragLoad::ThreadElements`）の
-//! 純カーネル専有時間（GPU タイムスタンプ。`kernel_gpu`。イシュー
-//! #1276）を本番選択構成（`tile::select_for_verified_device`）と M4 Max 実機で
-//! A/B 比較する診断テスト（イシュー #1694）。
+//! `thread_elements()` 方式 BlockMMA 候補（イシュー #1693。`gemm_simdgroup_tiled_te`／
+//! `tile::MmaFragLoad::ThreadElements`）の純カーネル専有時間（GPU タイムスタンプの `kernel_gpu`）を
+//! 本番選択構成（`tile::select_for_verified_device`）と M4 Max 実機で A/B 比較する診断テスト（イシュー #1694）。
 //!
-//! # 位置づけ・前提ゲート
+//! 前提ゲート: `docs/perf/metal-gemm-thread-elements-candidate.md` §4 の R0（probe）→ R1（parity）→
+//! R2（非 staged 拒否）→ R3（本番との bit 一致）を先に通す。R0/R1 が FAIL なら性能 A/B は実施しない（緩和・再試行での救済なし）。
 //!
-//! `docs/perf/metal-gemm-thread-elements-candidate.md` §4「実機記入欄」
-//! が定義する R0（probe）→ R1（parity・正しさ）→ R2（非 staged 拒否）→
-//! R3（本番との bit 一致）を Mac セッションが先に通してから、本ファイル
-//! の A/B（性能）を実行する契約（イシュー #1694 issue コメントの事前
-//! 登録判定規則 1 を参照）。R0/R1 が FAIL の場合は性能 A/B を実施しない
-//! （緩和・再試行での救済なし）。
+//! 両 arm は独立インスタンス（E2 spec_source と同型）: カーネル関数名は `MetalGemm` が保持する
+//! `mma_frag_load`（`new_with_mma_frag_load` でのみ指定可）で切り替わり、単一インスタンスで
+//! `TileConfig` を切り替える `run_ab_pair_kernels` は使えない。base は `MetalGemm::new(&ctx)`
+//! （`SimdgroupLoad`。本番既定）、head は `new_with_mma_frag_load(&ctx, MmaFragLoad::ThreadElements)`。
 //!
-//! # 両 arm は独立インスタンス（E2 spec_source と同型。E7/E8/hfrag の
-//! 単一インスタンス切替とは異なる）
+//! false-green 防止（出力が bit 同一になりうるため出力比較では経路切替を証明できない）。fail-closed に assert する:
+//! - `base.mma_frag_load() == SimdgroupLoad`・`head.mma_frag_load() == ThreadElements`
+//! - `cfg.staged`（非 staged は `pipeline_for_tile` が拒否するため前提を事前検証する）
+//! - 毎 trial `base_sample.resolved_cfg == cfg` かつ `head_sample.resolved_cfg == cfg`
 //!
-//! `gemm_bk32_diag_tests::run_ab_pair_kernels`（E7/E8/hfrag が使う交互
-//! 測定ヘルパ）は単一 `MetalGemm` インスタンス上で `TileConfig`／
-//! `DiagKernel` を呼び出しごとに切り替える設計だが、本候補は
-//! `MetalGemm` インスタンス自身が保持する `mma_frag_load` フィールド
-//! （`MetalGemm::new_with_mma_frag_load` でのみ指定可能）でカーネル
-//! 関数名を切り替える（`pipeline_for_tile` 自身が
-//! `self.mma_frag_load` を見る設計。`docs/perf/metal-gemm-thread-
-//! elements-candidate.md` §2 参照）。したがって本ファイルは
-//! `gemm_spec_source_diag_tests.rs`（base/head 2 個の `MetalGemm`
-//! インスタンスを独立に構築する型）と同じ構成を踏襲する。
+//! 正しさ: trial 0 の head 出力を `matmul_reference_fma` と `assert_parity`（REQ-2 統一複合判定。相対誤差 1e-3 未満または絶対誤差 1e-5 未満）で検証する
+//! （`tests/gemm_te_parity.rs` は N=2048 までのため N=4096 は新規カバレッジ。CPU 参照実装〈逐次 3 重ループ〉は 4096³ で数十秒〜分単位かかりうる）。
+//! base／head の checksum（f64 逐次和）と `bit_identical`（要素ごとの `to_bits()` 比較）は `println!` し、完全一致の判定は集計側
+//! （`docs/perf/logs/metal-gemm-thread-elements-ab-1694/aggregate.py`）に委ねる（性能データを残すため abort しない）。
 //!
-//! - base: `MetalGemm::new(&ctx)`（`MmaFragLoad::SimdgroupLoad`。本番
-//!   既定）。
-//! - head: `MetalGemm::new_with_mma_frag_load(&ctx,
-//!   MmaFragLoad::ThreadElements)`。
-//!
-//! `diag_encode_tiled_nn`（f32 版・既存の計測境界専用入口）は
-//! `pipeline_for_tile` を経由するため、`ThreadElements` インスタンス
-//! でもそのまま使える（新規 `DiagKernel` variant・`gemm.rs`／`tile.rs`／
-//! `shaders/gemm.metal` の変更は不要）。
-//!
-//! # false-green 防止（出力が bit 同一になりうるため出力比較だけでは
-//! 経路切替を証明できない）
-//!
-//! 以下を fail-closed な `assert!` として検証する:
-//!
-//! 1. `base.mma_frag_load() == SimdgroupLoad`・
-//!    `head.mma_frag_load() == ThreadElements`（`#[cfg(test)]
-//!    pub(crate)` アクセサ。#1693 が「#1694 の実機 A/B が使う」と
-//!    明記した面）。
-//! 2. `cfg.staged`（te ガードは非 staged 候補を `pipeline_for_tile` が
-//!    fail-closed に拒否するため、非 staged 構成が選ばれた場合に
-//!    head 側だけ panic して初めて気づくのではなく、本テスト側で
-//!    事前に構成の前提を検証する）。
-//! 3. 毎 trial `base_sample.resolved_cfg == cfg` かつ
-//!    `head_sample.resolved_cfg == cfg`
-//!    （`measure_one_phase_trial_with` は自身では `resolved_cfg` を
-//!    assert しないため、本ファイル側でフォールバック非経由を検証
-//!    する。`gemm_bk32_diag_tests::run_ab_pair_kernels` と同じ判断）。
-//!
-//! # 正しさ・checksum
-//!
-//! trial 0 の head 出力を `matmul_reference_fma`（CPU 参照）と
-//! `assert_parity`（REQ-2 統一複合判定。相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満）で fail-closed 検証する（E8 と同型。
-//! `tests/gemm_te_parity.rs` は N=2048 までのため、本テストの
-//! N=4096 は新規カバレッジ。CPU 参照実装〈逐次 3 重ループ〉は
-//! 4096³ で数十秒〜分単位かかりうる — README 参照）。
-//!
-//! trial 0 の base／head 出力の checksum（f64 逐次和）と
-//! `bit_identical=<bool>`（要素ごと `to_bits()` 比較）を `println!`
-//! する。checksum 完全一致は本テスト内では abort させず、集計側
-//! （`docs/perf/logs/metal-gemm-thread-elements-ab-1694/aggregate.py`）
-//! の事前登録規則として適用する（性能データを残すため。
-//! `gemm_bk32_diag_tests::run_ab_pair_kernels` は複合判定 FAIL で
-//! abort するが、本ファイルは bit 一致という厳格な検査を集計側の
-//! 規則に委ねる設計判断）。
-//!
-//! # 配置理由（既存診断テスト群と同じ判断）
-//!
-//! `gemm::MetalGemm::{new, new_with_mma_frag_load, mma_frag_load}`
-//! （`new_with_mma_frag_load`／`mma_frag_load` はいずれも #1693 で
-//! 追加。前者は `pub`、後者は `#[cfg(test)] pub(crate)`）・
-//! `gemm_reuse_phase_diag_tests::{measure_one_phase_trial,
-//! WARMUP_TRIALS, MEASURED_TRIALS, gen_square_ab, median_of}`・
-//! `tile::select_for_verified_device` へ到達するため、integration test では
-//! なく `lib.rs` の兄弟モジュールとして配置する。`objc2` 系 FFI 型に
-//! 触れるため `cfg(all(test, target_os = "macos"))` を付ける。
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! `measure_one_phase_trial` は `ctx.synchronize_with_gpu_
-//! timestamps()` でプロセスワイドの完了バッチ数を検証するため、GPU
-//! 上での複数テストスレッド競合を避ける必要がある（既存診断テスト群
-//! と同じ理由）。
-//!
-//! # メモリ使用量
-//!
-//! ホスト側キープアライブ（`Vec<Vec<f32>>`）は N=4096・2 arm 同時保持で
-//! (20 warmup + 20 測定) × 4096² × 4 bytes × 2 arm ≈ 5.4 GiB（統合
-//! メモリ上。本機 64 GiB のため truncate 不要。E7/E8/hfrag と同じ
-//! 見積り）。N ごとのループスコープで両 arm の `keep_alive` を drop
-//! してから次の N へ進むことでピークを 1 N 分に抑える。
-//!
-//! # gating しない方針（既存診断テスト群と同じ理由）
-//!
-//! 実行が成功すること（例外なく完了すること）のみを検証条件とし、
-//! `kernel_gpu` の大小関係への `assert!` は行わない（有効性判断は
-//! `docs/perf/metal-gemm-thread-elements-candidate.md` §7 で人間が
-//! 行う。環境揺らぎによる flaky 化防止）。フォールバック非経由・
-//! 正しさ（REQ-2）は上記のとおり fail-closed に検証する。
-//!
-//! # プロダクションコード不変
-//!
-//! 本ファイルは `tile.rs`／`gemm.rs`／`shaders/gemm.metal` への変更を
-//! 一切含まない（診断テスト追加のみ）。`tile::select`／
-//! `dispatch_auto` への組み込み可否は本ファイルの実測結果を受けて
-//! 別途ユーザー承認のうえ判断する（`docs/perf/metal-gemm-thread-
-//! elements-candidate.md` §5〜§7 参照）。
+//! - `lib.rs` の兄弟モジュールに置くのは `pub(crate)` 項目へ到達するため。実行は必ず `--test-threads=1`。
+//! - メモリ: N=4096・2 arm 同時保持で約 5.4 GiB。N ごとのスコープで `keep_alive` を drop する。
+//! - gating しない: `kernel_gpu` の大小への `assert!` は行わない（有効性判断は上記 §7 で人間が行う）。
+//! - プロダクションコード（`tile.rs`／`gemm.rs`／`shaders/gemm.metal`）は変更しない。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;
@@ -279,17 +188,11 @@ fn te_kernel_gpu_ab_vs_production_select() {
             q_head.q1 * 1e3,
             q_head.q3 * 1e3
         );
-        // 機械判定用の比は丸めずに記録する（codex-review 指摘・イシュー
-        // #1694 PR レビュー是正）。`{ratio:.6}` のように小数 6 桁へ丸めて
-        // しまうと、実際の比が 1.0000004 のような境界値でも「1.000000」
-        // へ丸められ、`aggregate.py::judge_size` の `r <= 1.00` 判定が
-        // 本来 REJECT／undetermined となるべき計測を ADOPT-as-opt-in-
-        // candidate と誤判定しうる（`docs/perf/logs/
-        // metal-gemm-thread-elements-ab-1694/aggregate.py` §7.1 の事前
-        // 登録判定規則を保持するため）。表示用の丸めは集計表描画時
-        // （`aggregate.py` の `.4f` 整形）にのみ行い、ここでは Rust の
-        // `f64` デフォルト `Display`（最短の往復可能表現）で全精度を
-        // 出力する。
+        // 機械判定用の比は丸めずに記録する。小数 6 桁へ丸めると 1.0000004 のような境界値が
+        // 「1.000000」になり、`aggregate.py::judge_size` の `r <= 1.00` 判定
+        // （`docs/perf/logs/metal-gemm-thread-elements-ab-1694/aggregate.py` §7.1）が
+        // REJECT／undetermined を ADOPT と誤判定しうる。表示用の丸めは集計表の描画時だけに行い、
+        // ここでは `f64` のデフォルト `Display`（最短の往復可能表現）で全精度を出力する。
         let ratio = q_head.median / q_base.median;
         println!(
             "N={n} head_over_base_kernel_gpu={ratio} base_checksum={checksum_base:e} \

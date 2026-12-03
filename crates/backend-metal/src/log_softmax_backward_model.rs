@@ -1,52 +1,28 @@
-//! `shaders/log_softmax_backward.metal`（`log_softmax` backward の
-//! Metal カーネル。イシュー #1952・親 #1947）のホスト側逐語モデル。
+//! `shaders/log_softmax_backward.metal`（`log_softmax` backward の Metal カーネル。イシュー #1952・
+//! 親 #1947）のホスト側逐語モデル。
 //!
-//! `crate::reduce_model`・`crate::scan_model` と同じ設計判断:
-//! `crate::soft_f64` の binary64 ソフトウェアエミュレーション
-//! （[`crate::soft_f64::widen_f32_bits`]／[`crate::soft_f64::
-//! add_f64_bits`]／[`crate::soft_f64::sub_f64_bits`]／[`crate::
-//! soft_f64::mul_f64_bits`]／[`crate::soft_f64::narrow_f64_bits`]）を
-//! `log_softmax_backward.metal::lsb_f64_*` と同じ演算列で呼び出す
-//! ことで、GPU 側カーネルが正しい binary64 逐次演算列を実行することを
-//! Mac 実機に到達できない環境（本実装環境。Linux・CI）でも機械的に
-//! 裏付ける（`objc2` 系 FFI に触れないため `cfg(target_os = "macos")`
-//! を付けない）。
+//! `crate::reduce_model`・`crate::scan_model` と同じ設計判断: `crate::soft_f64` の binary64
+//! ソフトウェアエミュレーション（[`crate::soft_f64::widen_f32_bits`]／[`crate::soft_f64::add_f64_bits`]／
+//! [`crate::soft_f64::sub_f64_bits`]／[`crate::soft_f64::mul_f64_bits`]／[`crate::soft_f64::narrow_f64_bits`]）を
+//! `log_softmax_backward.metal::lsb_f64_*` と同じ演算列で呼び、Mac 実機のない環境（Linux・CI）でも
+//! GPU 側の演算列を機械的に裏付ける（FFI に触れないため `cfg(target_os = "macos")` を付けない）。
 //!
-//! # 数式・演算順序（ホスト参照実装 `fandhe_ai_autodiff::grad::
-//! log_softmax_vjp_along` との対応）
+//! # 数式・演算順序（`fandhe_ai_autodiff::grad::log_softmax_vjp_along` との対応）
 //!
-//! `dx = g − exp(y)·Σ_dim(g)`。ホスト参照実装は次の演算列で計算する
-//! （`crates/autodiff/src/grad.rs::log_softmax_vjp_along` doc 参照）:
+//! `dx = g − exp(y)·Σ_dim(g)`。ホスト参照実装（`crates/autodiff/src/grad.rs`）の演算列:
+//! 1. `Σ_dim(g)`: `dim` 軸を `0.0f64` から index 昇順に `f32→f64` ウィデン → `f64` 加算で逐次和する。
+//! 2. 各要素で `e = y[idx].exp()`（`f32` 精度で計算後に `f64` へウィデン）・`term = e_f64 * sum_f64`（1 回の丸め）・
+//!    `d = g[idx]_f64 - term`（1 回の丸め）を計算し、最後に 1 回だけ `d as f32` へ downcast する。
 //!
-//! 1. `Σ_dim(g)`: `dim` 軸を `0.0f64` から index 昇順に **`f32→f64`
-//!    ウィデン → `f64` 加算**で逐次和する（`f32` のまま加算しない）。
-//! 2. 各要素について `e = y[idx].exp()`（**`f32` 精度**で計算してから
-//!    `f64` へウィデン）・`term = e_f64 * sum_f64`（`f64` 乗算・1 回の
-//!    丸め）・`d = g[idx]_f64 - term`（`f64` 減算・1 回の丸め）を計算し、
-//!    最後に 1 回だけ `d as f32` で `f32` へ downcast する。
+//! bit 一致を主張する範囲は (1) の縮約と (2) の `f64` 連鎖（ウィデン → 乗算 → 減算 → narrow）のみ。
+//! `exp(y)` 自体の丸めは Metal `precise::exp` とホスト `f32::exp` で一致が保証されないため主張せず、
+//! 実機の最終出力は REQ-2 統一複合判定で検証する。bit 完全一致は [`lane_sum_bits`]（縮約のみ）と
+//! [`apply_bits`]（`exp` の bit 表現を入力にした `f64` 連鎖のみ）の単位でのみ主張する
+//! （`docs/backend-metal-reduce-sum-design.md` 追補節）。Rust は `a - b*c` を FMA へ縮約しない（`f64::mul_add` を明示的に呼ばない限り別命令）ため、
+//! [`apply_bits`] の乗算 → 減算 2 段はホスト参照実装と同一の丸め契約になる。
 //!
-//! **bit 一致を主張する範囲**は (1) の縮約と (2) の `f64` 連鎖
-//! （ウィデン → 乗算 → 減算 → narrow）のみであり、**`exp(y)` 自体の
-//! 丸めは bit 一致を主張しない**（Metal `precise::exp` とホスト
-//! `f32::exp` の丸めは規格上一致が保証されない）。よって実機の最終
-//! 出力（`exp` の丸め差を含む）は REQ-2 統一複合判定（相対誤差 1e-3
-//! 未満 または 絶対誤差 1e-5 未満）で検証し、bit 完全一致は
-//! [`lane_sum_bits`]（縮約のみ）と [`apply_bits`]（`exp` の bit 表現を
-//! 入力として与えたときの `f64` 連鎖のみ）の 2 関数単位でのみ主張する
-//! （`docs/backend-metal-reduce-sum-design.md` 追補節参照）。
-//!
-//! Rust は `a - b*c` を FMA へ縮約しない（`f64::mul_add` を明示的に
-//! 呼ばない限り乗算と加減算は別命令になる。`rustc` の既定動作）ため、
-//! [`apply_bits`] の「乗算 → 減算」2 段はホスト参照実装の
-//! `(y[idx].exp() as f64) * sum_acc` → `g[idx] as f64 - (..)` という
-//! 2 段の演算と同一の丸め契約になる。
-//!
-//! # 結線について
-//!
-//! 本モジュールは [`crate::log_softmax_backward::
-//! MetalLogSoftmaxBackward`] の正しさを裏付けるホスト側参照実装・
-//! [`plan_log_softmax_backward`]（`ops.rs::MetalBackendOps::
-//! log_softmax_backward` が起動前に呼ぶ事前検証ヘルパー）を提供する。
+//! 結線: `crate::log_softmax_backward::MetalLogSoftmaxBackward` の正しさを裏付けるホスト側参照実装と、
+//! `ops.rs::MetalBackendOps::log_softmax_backward` が起動前に呼ぶ事前検証 [`plan_log_softmax_backward`] を提供する。
 
 use crate::reduce_model::{self, ReduceAxisPlan, ReducePrepareError};
 use crate::soft_f64::{add_f64_bits, mul_f64_bits, narrow_f64_bits, sub_f64_bits, widen_f32_bits};

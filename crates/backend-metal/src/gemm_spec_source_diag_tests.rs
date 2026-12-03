@@ -1,71 +1,27 @@
-//! E2 特殊化版（`crate::spec_source`／`MetalGemm::
-//! new_with_source_specialization`。イシュー #1288 で試作・bit 一致を
-//! 自己検証済み）の `MTLComputePipelineState` 反射値・N=1024/2048/4096
-//! 純カーネル時間（GPU タイムスタンプ）を base（function constant 経路。
-//! `source_specialized=false`）/head（ソーステキスト特殊化経路。
-//! `source_specialized=true`）で before/after 比較する診断テスト
-//! （イシュー #1289）。
+//! E2 特殊化版（`crate::spec_source`／`MetalGemm::new_with_source_specialization`。イシュー #1288）
+//! の `MTLComputePipelineState` 反射値と N=1024/2048/4096 純カーネル時間（GPU タイムスタンプ）を、
+//! base（function constant 経路。`source_specialized=false`）/head（ソーステキスト特殊化経路。
+//! `source_specialized=true`）で before/after 比較する診断テスト（イシュー #1289）。
+//! 入口は 2 点（`docs/perf/metal-gemm-n4096-kernel-gap.md` §8.3）:
 //!
-//! `docs/perf/metal-gemm-n4096-kernel-gap.md` §8.3「#1289 への引き継ぎ」
-//! の指示に従い、以下 2 点を本ファイルの入口とする:
+//! 1. [`spec_source_reflection_dump_all_candidates`][]: `tile::CANDIDATES` 全 11 候補 × base/head × NN で
+//!    `MetalGemm::diag_tile_pipeline_reflection` を呼び、`maxTotalThreadsPerThreadgroup`／
+//!    `threadExecutionWidth`／`staticThreadgroupMemoryLength` を取得する（ディスパッチを伴わず秒未満）。
+//! 2. [`spec_source_kernel_gpu_ab_production_sizes`][]: N=1024/2048/4096 で base/head の `MetalGemm` へ
+//!    `gemm_reuse_phase_diag_tests::measure_one_phase_trial` を trial ごとに interleaved
+//!    （偶数反復 base→head、奇数反復 head→base）で呼び、`kernel_gpu_secs` の中央値と
+//!    `head_over_base_kernel_gpu` 比を出力する。20 warmup が head 側の MSL 再コンパイルを吸収する。
 //!
-//! 1. [`spec_source_reflection_dump_all_candidates`][]: `tile::CANDIDATES`
-//!    全 11 候補 × base/head × NN で `MetalGemm::
-//!    diag_tile_pipeline_reflection`（`gemm.rs`。`#[cfg(test)]
-//!    pub(crate)`。本イシューで新設）を呼び、`maxTotalThreadsPerThreadgroup`／
-//!    `threadExecutionWidth`／`staticThreadgroupMemoryLength` を取得する。
-//!    ディスパッチを伴わないため秒未満で完了する（§2 の H1 仮説検証と
-//!    同じプロトコル）。
-//! 2. [`spec_source_kernel_gpu_ab_production_sizes`][]: N=1024/2048/4096 で
-//!    base/head の `MetalGemm` インスタンスへ `gemm_reuse_phase_diag_
-//!    tests::measure_one_phase_trial`（`pub(crate)`。本イシューで
-//!    再利用可能にした）を trial ごとに interleaved（偶数反復
-//!    base→head、奇数反復 head→base）で呼び、`kernel_gpu_secs`
-//!    （イシュー #1276 の GPU タイムスタンプ変種）の中央値・
-//!    `head_over_base_kernel_gpu` 比を出力する。20 warmup が head 側の
-//!    候補ごと MSL 再コンパイル（初回のみ）を吸収する（`docs/perf/
-//!    metal-bench-noise-protocol.md` §2 と同じ order-bias 相殺の
-//!    考え方）。
-//!
-//! # 配置理由（`gemm_reuse_phase_diag_tests.rs` と同じ判断）
-//!
-//! `gemm::MetalGemm::{new_with_source_specialization,
-//! diag_tile_pipeline_reflection}`（いずれも本イシュー・#1288 で追加した
-//! `#[cfg(test)]` 面）・`gemm_reuse_phase_diag_tests::{measure_one_phase_
-//! trial, PhaseSample, WARMUP_TRIALS, MEASURED_TRIALS, gen_square_ab,
-//! median_of}`（本イシューで `pub(crate)` 化）へ到達するため、
-//! integration test ではなく `lib.rs` の兄弟モジュールとして配置する。
-//!
-//! # 実行時は必ず `--test-threads=1`
-//!
-//! 同一プロセス内に base/head 2 つの `MetalGemm`（独立キャッシュ）を
-//! 構築するが、いずれも `MetalContext::new()`（`cached_context()` では
-//! ない専用コンテキスト）を使うため `context_cache` の singleton とは
-//! 競合しない。ただし GPU 上での複数テストスレッド競合を避けるため
-//! `gemm_reuse_phase_diag_tests.rs` と同じ理由で `--test-threads=1` を
-//! 前提とする。
-//!
-//! # gating しない方針（`gemm_reuse_phase_diag_tests.rs` と同じ理由）
-//!
-//! 両テストとも実行が成功すること（例外なく完了すること）のみを検証
-//! 条件とし、反射値・カーネル時間比の大小関係への `assert!` は行わない
-//! （E2 の有効性判断はドキュメント側〈`docs/perf/metal-gemm-n4096-
-//! kernel-gap.md` §9〉で人間が行う。環境揺らぎによる flaky 化防止）。
-//! `resolved_cfg == requested_cfg`（フォールバック非経由）・
-//! `source_specialized_cache_len`/`function_constant_cache_len` による
-//! 経路切り替えの証跡のみを assert する（`gemm.rs::mod tests` の
-//! `source_specialized_route_populates_only_spec_cache` と同じ判断根拠:
-//! 反射値・カーネル時間が「実際にどちらの経路の値か」を出力一致とは
-//! 独立に保証するため）。
-//!
-//! # プロダクションコード不変
-//!
-//! `gemm.rs` への変更は新規 `#[cfg(test)] pub(crate)` アクセサ
-//! （`diag_tile_pipeline_reflection`）の追加のみ（既存 `pipeline_
-//! for_tile`／`dispatch_auto`／`dispatch_variant` は無変更）。
-//! `tile::SOURCE_SPECIALIZATION_ENABLED` は `false` のまま（本ファイルは
-//! 明示的な `source_specialized` 引数を渡す `new_with_source_
-//! specialization` 経由でのみ head 経路へアクセスする）。
+//! - `lib.rs` の兄弟モジュールに置くのは `pub(crate)`／`#[cfg(test)]` 項目へ到達するため。
+//! - 実行は必ず `--test-threads=1`（base/head は専用 `MetalContext` を使い singleton と競合しないが、
+//!   GPU 上でのテストスレッド競合を避ける）。
+//! - gating しない: 反射値・時間比の大小への `assert!` は行わない（有効性判断は
+//!   `docs/perf/metal-gemm-n4096-kernel-gap.md` §9 で人間が行う。flaky 防止）。
+//!   `resolved_cfg == requested_cfg` と `source_specialized_cache_len`／`function_constant_cache_len`
+//!   による経路切り替えの証跡のみ assert する（値が実際にどちらの経路かを出力一致と独立に保証するため）。
+//! - `gemm.rs` への変更は新規 `#[cfg(test)] pub(crate)` アクセサ `diag_tile_pipeline_reflection` の追加のみ（既存の
+//!   `pipeline_for_tile`／`dispatch_auto`／`dispatch_variant` は無変更）。`tile::SOURCE_SPECIALIZATION_ENABLED` は `false` のまま。head 経路へは明示引数つきの
+//!   `new_with_source_specialization` 経由でのみ到達する。
 
 use crate::context::MetalContext;
 use crate::gemm::MetalGemm;
@@ -283,16 +239,10 @@ fn spec_source_kernel_gpu_ab_production_sizes() {
                     measure_one_phase_trial(&ctx, &base_gemm, &a, &b, n, cfg, &mut base_keep_alive);
                 (b_s, h_s)
             };
-            // codex-review 指摘（イシュー #1289 PR #1379）: 要求構成
-            // `cfg` と実際にディスパッチされた構成（`pipeline_for_tile`
-            // フォールバック解決後）が base/head 双方で一致することを
-            // サンプル追加前に毎反復検証する。`gemm_reuse_phase_diag_
-            // tests` の `fallback_occurred` 記録（#1189 指摘対応）は
-            // フォールバックを許容したうえで注記するだけだが、本テスト
-            // は base/head の「同一構成での」性能比較が前提のため、
-            // 片側だけフォールバックした反復を性能比較として集計する
-            // と E2 特殊化の有効性判断を誤らせる。よって記録ではなく
-            // fail-closed な assert とする。
+            // 要求構成 `cfg` と実際にディスパッチされた構成（`pipeline_for_tile` の
+            // フォールバック解決後）が base/head 双方で一致することをサンプル追加前に
+            // 毎反復検証する。片側だけフォールバックした反復を同一構成の性能比較に
+            // 集計すると E2 の有効性判断を誤らせるため、記録ではなく fail-closed な assert とする。
             assert_eq!(
                 base_sample.resolved_cfg, cfg,
                 "N={n} trial={i}: base 側で pipeline_for_tile フォールバックが発生した(requested={cfg:?}, resolved={:?})。性能比較の前提が崩れるため中断する",

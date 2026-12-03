@@ -2,37 +2,27 @@
 //! の Metal 実装。イシュー #4518・親 #4488）が積む dispatch 列を、GPU に触れずに決める純関数モデル。
 //!
 //! # 役割と呼び出し文脈
-//! `ops.rs::MetalBackendOps::multihead_attention_forward_device_impl`（macOS 限定）が、最初の確保・
-//! encode より前に [`plan_mha_forward_device`] を呼んで全検査（A03・A04）を済ませ、返った
-//! [`MhaForwardPlan`] の `proj_call`／`qk_call`／`av_call` を `gemm.rs::
-//! encode_strided_bias_act_prepared_with_c_offset` へ順に渡す。`conv_forward_model`・
-//! `max_pool_device_model` と同じ設計判断で `objc2` 系 FFI に触れないため `cfg(target_os)` を付けず、
-//! offset・layout の写像と範囲検査を Linux（CI）で検証できる。
+//! `ops.rs::MetalBackendOps::multihead_attention_forward_device_impl`（macOS 限定）が最初の確保・
+//! encode より前に [`plan_mha_forward_device`] で全検査（A03・A04）を済ませ、返った [`MhaForwardPlan`] の
+//! `proj_call`／`qk_call`／`av_call` を `gemm.rs::encode_strided_bias_act_prepared_with_c_offset` へ順に渡す。
+//! FFI に触れないため `cfg(target_os)` を付けず、offset・layout の写像と範囲検査を Linux（CI）で検証できる。
 //!
 //! # 構成（承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-11・MT-16・MT-18）
-//! 数値の基準は Tape 経路 `autodiff::nn::attention::MultiheadAttentionVars::forward`
-//! （`project` → `split_heads` → `sdpa_compose` → head 結合 → `project`）。
-//! 1. q・k・v 射影: `[B*L, E] @ [E, E]` の NN GEMM。bias は GEMM の epilogue（`v += bias[col]`）。
-//!    Tape の `matmul` → `add` と同じ単一の f32 加算で、`gemm.metal` 冒頭の数値契約が非融合との
-//!    bit 一致を明記している
-//! 2. q へスカラー `1/sqrt(Dh)` を乗算（`shaders/mha.metal::mha_scale_f32`。要素ごとの演算なので
-//!    head 分割と可換）
-//! 3. head 分割はコピーしない（MT-18 の (ii)）。`(b, h)` ごとの GEMM が、`[B, L, E]` のバッファを
-//!    要素 offset `b*L*E + h*Dh`・`ld = E` の strided view として直接読む。`kᵀ` は同じ view を
-//!    `transposed = true` で読む
-//! 4. scores = q_scaled @ kᵀ（`(b, h)` ごと。出力は `[B*H, L, L]` の連続領域）
-//! 5. 最終軸 softmax（既存カーネルを流用。MT-11）
-//! 6. attn = weights @ v（`(b, h)` ごと。出力は `[B*H, L, Dh]`）
-//! 7. head 結合 `[B, H, L, Dh]` → `[B, L, H, Dh]`（`shaders/mha.metal::mha_permute_0213_f32`。
-//!    GEMM の C には ld が無く strided GEMM では表せないため新設。MT-18 の (i)）
-//! 8. out 射影（1 と同じ）
+//! 数値の基準は Tape 経路 `autodiff::nn::attention::MultiheadAttentionVars::forward`:
+//! 1. q・k・v 射影: `[B*L, E] @ [E, E]` の NN GEMM。bias は epilogue（`v += bias[col]`）で、Tape の
+//!    `matmul` → `add` と同じ単一の f32 加算（`gemm.metal` 冒頭の数値契約）。q へ `1/sqrt(Dh)` を乗算
+//!    （`shaders/mha.metal::mha_scale_f32`。head 分割と可換）
+//! 2. head 分割はコピーしない（MT-18 の (ii)）。`(b, h)` ごとの GEMM が `[B, L, E]` を要素 offset
+//!    `b*L*E + h*Dh`・`ld = E` の strided view として読む。`kᵀ` は `transposed = true` で読む
+//! 3. scores = q_scaled @ kᵀ（`(b, h)` ごと。出力 `[B*H, L, L]`）→ 最終軸 softmax（既存カーネル。MT-11）
+//! 4. attn = weights @ v（出力 `[B*H, L, Dh]`）→ head 結合 `[B, H, L, Dh]` → `[B, L, H, Dh]`
+//!    （`mha_permute_0213_f32`。GEMM の C に ld が無く strided GEMM で表せないため。MT-18 の (i)）→ out 射影
 //!
 //! # bit 一致の静的な根拠（実機は未検証）
 //! `gemm_tiled_bias_act` は転置フラグと `lda`／`ldb` で添字を変えるだけで、k の累積は TILE 順の
-//! `acc = fma(tile_a, tile_b, acc)`。範囲外のタイル要素は両オペランドとも 0 で、`acc` は +0 から
-//! 始まるので結果に効かない。したがって strided view の読みは、Tape の `normalize_batched_operand`
-//! （ホストでの contiguous 化）後の NN と各出力要素で同じ積和列になる（単体テストのホスト模型
-//! `tiled_gemm_model`（テスト専用）が突き合わせる）。これは写像の検証であり GPU の挙動の検証ではない。
+//! `acc = fma(tile_a, tile_b, acc)`。範囲外のタイル要素は両オペランド 0 で、`acc` は +0 から始まるので結果に効かないため、
+//! strided view の読みは Tape の contiguous 化後の NN と各出力要素で同じ積和列になる
+//! （ホスト模型 `tiled_gemm_model`（テスト専用）が突き合わせる）。写像の検証であり GPU の挙動の検証ではない。
 //!
 //! # 範囲
 //! 新規 `unsafe` は持たない。

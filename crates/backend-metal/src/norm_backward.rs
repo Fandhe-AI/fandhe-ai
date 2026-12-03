@@ -1,26 +1,18 @@
-//! RMSNorm／LayerNorm backward カーネルの起動 API（イシュー #1953・親
-//! #1947。`layer_norm.rs`〈#1596〉・CUDA 側 `norm_backward.rs`〈#1950〉と
-//! 同じ構成方針を踏襲する）。
+//! RMSNorm／LayerNorm backward カーネルの起動 API（イシュー #1953・親 #1947。`layer_norm.rs`・
+//! CUDA 側 `norm_backward.rs` と同じ構成方針）。
 //!
-//! [`MetalNormBackward::new`] が `shaders/norm_backward.metal`（4 カーネル:
-//! `rmsnorm_bwd_dx_f32`／`rmsnorm_bwd_dw_f32`／`layer_norm_bwd_dx_f32`／
-//! `layer_norm_bwd_dwdb_f32`）を実行時コンパイルしてパイプラインを保持し、
-//! [`MetalNormBackward::run_rmsnorm_backward_f32`]／[`MetalNormBackward::
-//! run_layer_norm_backward_f32`] へホスト側スライスを渡すだけでバッファ
-//! 確保・ディスパッチ・readback を内部で完結できる。
-//!
-//! `ops.rs::MetalBackendOps::rmsnorm_backward`／`layer_norm_backward`
-//! （`BackendOps` の独立エントリ）から直接呼ばれる。forward カーネル
-//! （`rmsnorm.metal`／`layer_norm.metal`）・tape 記録は一切変更しない
-//! （recompute-in-backward 方式。`shaders/norm_backward.metal` 冒頭
-//! コメント参照）。
+//! [`MetalNormBackward::new`] が `shaders/norm_backward.metal`（4 カーネル: `rmsnorm_bwd_dx_f32`／
+//! `rmsnorm_bwd_dw_f32`／`layer_norm_bwd_dx_f32`／`layer_norm_bwd_dwdb_f32`）を実行時コンパイルして
+//! パイプラインを保持し、[`MetalNormBackward::run_rmsnorm_backward_f32`]／
+//! [`MetalNormBackward::run_layer_norm_backward_f32`] がバッファ確保・ディスパッチ・readback を
+//! 内部で完結する。`ops.rs::MetalBackendOps::rmsnorm_backward`／`layer_norm_backward` から呼ばれる。
+//! forward カーネル・tape 記録は変更しない（recompute-in-backward 方式。`shaders/norm_backward.metal` 冒頭参照）。
 //!
 //! # 数値契約
 //!
-//! `dx`／`dw`／`db` いずれも CPU ホスト参照実装（`fandhe_ai_autodiff::
-//! grad::rmsnorm_vjp_rows`／`layer_norm_vjp_rows`）と REQ-2 統一複合
-//! 判定で一致させる（bit 完全一致は主張しない。`shaders/norm_backward.metal`
-//! 冒頭コメント「数値契約」参照）。
+//! `dx`／`dw`／`db` は CPU ホスト参照実装（`fandhe_ai_autodiff::grad::rmsnorm_vjp_rows`／
+//! `layer_norm_vjp_rows`）と REQ-2 統一複合判定で一致させる（bit 完全一致は主張しない。
+//! `shaders/norm_backward.metal` 冒頭「数値契約」参照）。
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLSize};
@@ -55,14 +47,10 @@ const NORM_BACKWARD_DX_THREADGROUP_WIDTH: usize = 32;
 const NORM_BACKWARD_REDUCE_TG: usize = 64;
 
 // `hidden` の `(float)hidden` 厳密表現上限（`2^24`）は
-// `crate::norm_backward_model::NORM_BACKWARD_MAX_HIDDEN_EXACT_F32`
-// （ホスト側逐語モデル。Linux 実行可能な単体テスト対象）で定義し
-// 本ファイルはそれを `use` する（`layer_norm.rs::
-// LAYER_NORM_MAX_HIDDEN_EXACT_F32` と同じ理由・同じ値だが二重定義は
-// しない）。本ファイルのカーネルも `nb_f64_widen(as_type<uint>
-// ((float)hidden))` で `hidden` を `f32` 経由で widen するため
-// 同じ境界検査が必要（PR #2001 codex-review P2 指摘: ホストモデルが
-// 同じ上限検査を欠いていたため導入。GPU 起動側の振る舞いは不変）。
+// `crate::norm_backward_model::NORM_BACKWARD_MAX_HIDDEN_EXACT_F32`（Linux で単体テストできる
+// ホスト側逐語モデル）で定義し、本ファイルはそれを `use` する（`layer_norm.rs` の同名定数と
+// 同じ理由・同じ値で二重定義しない）。本ファイルのカーネルも `nb_f64_widen(as_type<uint>
+// ((float)hidden))` で `hidden` を `f32` 経由で widen するため、同じ境界検査が必要。
 
 fn map_validation_error(err: RowKernelValidationError) -> MetalError {
     MetalError::InvalidRowKernelShape {

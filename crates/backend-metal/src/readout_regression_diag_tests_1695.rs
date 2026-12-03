@@ -1,104 +1,29 @@
-//! Metal 版 readout legacy 後退の 4 腕診断ハーネス（イシュー #1695。
-//! CUDA 側 `crates/backend-cuda/src/readout_regression_diag_tests_1436.rs`
-//! （イシュー #1436）と同型の構成を Metal へ移植する。腕の定義・純関数
-//! ヘルパは `crate::readout_regression_diag_arms` を参照）。
+//! Metal 版 readout legacy 後退の 4 腕診断ハーネス（イシュー #1695。CUDA 側
+//! `backend-cuda::readout_regression_diag_tests_1436` と同型）。腕の定義・純関数ヘルパは
+//! `crate::readout_regression_diag_arms`（[`crate::readout_regression_diag_arms::ReadoutArm`]）を参照。
 //!
-//! # 背景
+//! bench-fandhe の Metal `--readout borrowed`（`Var::host_view()` 借用）が `--readout legacy`
+//! （`to_tensor()` + `.to_vec()`）に対し N=1024 fresh/reuse で 1.21／1.11 倍後退した
+//! （`docs/perf/metal-gemm-candle-gate-remeasurement.md` §17）。後退は `matmul` 区間に閉じ checksum は
+//! 同一だが機構は未特定で、本ファイルは機構を切り分ける診断ハーネス。実機実測・機構記録は #1696 が担う
+//! （本ファイルは実機なしでコンパイルできることのみ担保する）。
 //!
-//! `#1520`（`docs/perf/metal-gemm-candle-gate-remeasurement.md` §17）で、
-//! bench-fandhe の Metal `--readout borrowed`（`Var::host_view()` 借用）
-//! が `--readout legacy`（`to_tensor()` + `.to_vec()`）に対し N=1024
-//! fresh/reuse で 1.21／1.11 倍後退し REJECT（legacy フォールバック維持）
-//! となった。`#1574` の低レイヤー診断（`docs/perf/lowlayer-diagnosis-
-//! 2026-09-12.md` §5）で、その後退は `matmul` 区間（GPU 待ち＋ホストへの
-//! 読み出し）に閉じており `host_copy` は 0 ms、checksum は同一と局所化
-//! されたが、**機構は未特定**のまま残っている。本ファイルはその機構を
-//! 切り分けるための 4 腕診断ハーネスであり、実機実測・機構記録は
-//! 兄弟イシュー #1696 が担う（本ファイルは実機なしでもコンパイル
-//! できることのみを担保する）。
+//! # 読み出しの実体
 //!
-//! # `bench-fandhe`／本番 `dispatch_auto` の読み出し実体と本ファイルの
-//! 対応
+//! - 本番 reuse: `Var::matmul` → `MetalBackendOps::gemm` → `dispatch_auto` → `alloc_uninit_pooled(C)` → encode → `synchronize` → `read_to_vec()` → `Tensor::new`
+//! - legacy: `to_tensor()`（`Arc` 複製）→ `.to_vec()` で 2 本目確保 → 反復末尾で free
+//! - borrowed（`bench-fandhe` on 腕。#1438 で既定経路）: `host_view()`（`Arc` 複製のみ。追加確保・free なし）。
+//!   legacy との唯一の実質差は、`read_to_vec` が返す 1 本目を 2 本目へ複製して free するか、そのまま keep-alive するか
+//! - `readback` 区間は `read_to_vec`（`PretouchedReusedDest` 腕では `read_into_slice`）。UMA のため明示転送ではなく `contents()` からの memcpy。`host_read` は腕別の読み出し・確保・copy-out
 //!
-//! | 項目 | 実体 |
-//! | --- | --- |
-//! | 本番 reuse の `matmul` 区間 | `Var::matmul` → `MetalBackendOps::gemm`（`ops.rs`）→ `MetalGemm::dispatch_auto` → `alloc_uninit_pooled(C)` → encode → `synchronize`（commit + `waitUntilCompleted`）→ `read_to_vec()` → `Tensor::new` |
-//! | legacy readout（`bench-fandhe` off 腕） | `to_tensor()`（`Arc` 複製）→ `.to_vec()` で 2 本目確保 → 反復末尾で free |
-//! | borrowed readout（`bench-fandhe` on 腕。#1438 で既定経路） | `host_view()`（`Arc` 複製のみ）。追加確保・free なし |
-//! | 両者の唯一の実質差 | `read_to_vec` が返す 1 本目を「2 本目へ複製して free するか」「そのまま keep-alive するか」 |
-//! | 「D2H」に相当する区間 | UMA のため明示転送は存在せず、`read_to_vec`（`contents()` からの memcpy）が相当する（本ファイルでは `readback` と呼ぶ。`gemm_reuse_phase_diag_tests.rs` の区間定義と同じ） |
+//! # 方針
 //!
-//! # 配置理由（`gemm_reuse_phase_diag_tests.rs` と同じ判断）
-//!
-//! `context_cache::{cached_context, cached_gemm}`（`pub(crate)`）・
-//! `MetalGemm::diag_encode_tiled_nn`（`#[cfg(test)] pub(crate)`）・
-//! `MetalBuffer::read_into_slice`（`#[cfg(test)] pub(crate)`。本イシューで
-//! `buffer.rs` に追加）へ到達するため、integration test ではなく
-//! `lib.rs` の兄弟モジュールとして配置する。本ファイルは**診断専用**で
-//! あり、`ops.rs`／`gemm.rs`（`dispatch_auto` 系）／`memory.rs` 等の本番
-//! 経路は一切変更しない。
-//!
-//! # 4 腕の定義
-//!
-//! [`crate::readout_regression_diag_arms::ReadoutArm`] 参照。CUDA 版の
-//! 5 腕目 `PretouchedFreshDest`（CUDA 本番の是正 `ReadbackDest::
-//! PretouchedFresh`〈#1437〉に対応する腕）は、Metal 側に対応する本番
-//! 機構が存在しないため本イシューでは移植しない（意図的なスコープ
-//! 判断）。
-//!
-//! # `readback`／`host_read` 区間定義
-//!
-//! - `readback`: `MetalBuffer::read_to_vec()`（または `PretouchedReusedDest`
-//!   腕では `read_into_slice`）。CUDA の `d2h` に相当するが、UMA のため
-//!   明示転送ではなく `contents()` からの memcpy である点が異なる
-//! - `host_read`: 腕別の読み出し・追加確保・copy-out（CUDA の
-//!   `host_read` と同一の位置づけ）
-//!
-//! # gating しない方針（`gemm_reuse_phase_diag_tests.rs`／CUDA 側
-//! `readout_regression_diag_tests_1436.rs` と同じ理由）
-//!
-//! 本ファイルの `#[test]` は実行が成功すること（各腕が例外なく完了し
-//! 有限・非ゼロの出力を返すこと）のみを検証条件とし、腕間の大小関係・
-//! 絶対値への `assert!` は行わない（環境揺らぎによる flaky 化防止）。
-//! 数値は `println!` に残し、実機実測記録（イシュー #1696 が担う
-//! `docs/perf/` への転記）の一次情報とする。腕間の checksum 一致
-//! （同一入力・同一カーネルなら同一出力になるはずという sanity）のみ
-//! `assert!` する。この sanity は REQ-2 の複合判定とは無関係。
-//!
-//! # 機構仮説は中立表現に留める
-//!
-//! `crate::readout_regression_diag_arms` モジュール冒頭コメント参照。
-//! CUDA 側の glibc 固有機構説明（`M_MMAP_THRESHOLD` 動的適応）を Metal
-//! （macOS・libmalloc）へそのまま当てはめず、機構の確認・記録は実機実測
-//! （イシュー #1696）へ委ねる。
-//!
-//! # 実行時は必ず `--test-threads=1`（同一 GPU 上の競合を避ける。
-//! `gemm_reuse_phase_diag_tests.rs` と同じ理由）
-//!
-//! # プロセス分離実行
-//!
-//! `*_all_arms`／`*_n{1024,2048,4096}` は 4 腕を同一プロセス内で順に
-//! 実行するため、アロケータの動的な閾値適応・`keep_alive` の一括解放が
-//! 後続の腕へ状態として引き継がれうる（CUDA 側 #1442 レビュー指摘と同じ
-//! 懸念）。腕間の独立性を保証した比較が必要な場合はファイル末尾の
-//! 単一腕専用テスト（`readout_regression_diag_n{1024,2048,4096}_
-//! {legacy_to_vec,borrowed_keep_alive,borrowed_with_dummy_alloc_free,
-//! pretouched_reused_dest}`）を使う。単一テスト名で `cargo test` を
-//! filter すると新規プロセスを起動するため、これらを個別に呼べば
-//! 腕ごとに独立したプロセス状態で計測できる。
-//!
-//! # メモリ使用量
-//!
-//! keep-alive は N=4096・1 腕あたり (20 warmup + 20 測定) ×
-//! 4096² × 4 bytes ≈ 2.7 GiB（統合メモリ上。`gemm_reuse_phase_diag_
-//! tests.rs`・CUDA 側 #1436 と同じオーダー）。腕ごとに次の腕へ進む前に
-//! `keep_alive` を drop する。
-//!
-//! # プロダクションコード不変
-//!
-//! `gemm.rs`／`ops.rs`（`dispatch_auto` 系）／`memory.rs`／`context.rs`／
-//! `pool.rs` への変更はない。`buffer.rs` への変更は新規 `#[cfg(test)]`
-//! 限定ヘルパ `read_into_slice` の追加のみに限定する。
+//! - 診断専用で本番経路は変更しない。CUDA 版の 5 腕目 `PretouchedFreshDest` は Metal に対応機構が無く移植しない。
+//! - gating しない: 各腕が完了し有限・非ゼロの出力を返すことのみ検証し、腕間の大小は `assert!` しない
+//!   （flaky 防止）。腕間 checksum 一致（sanity）のみ `assert!` する。機構仮説は中立表現に留める
+//!   （CUDA 側の glibc 固有説明を macOS・libmalloc へ当てはめない）。
+//! - 実行は必ず `--test-threads=1`。`*_all_arms` 等は 4 腕を同一プロセスで順に実行しアロケータの状態が引き継がれうるため、
+//!   独立性が必要なら末尾の単一腕専用テスト（`readout_regression_diag_n{1024,2048,4096}_{legacy_to_vec,borrowed_keep_alive,borrowed_with_dummy_alloc_free,pretouched_reused_dest}`）を個別に呼ぶ（単一テスト名で filter すると新規プロセスで起動する。N=4096・1 腕で約 2.7 GiB。腕ごとに `keep_alive` を drop）。
 
 use std::time::Instant;
 
@@ -251,12 +176,9 @@ fn run_size_arm(n: usize, arm: ReadoutArm) {
     let a_buf = MetalBuffer::new_with_data(&ctx, &a).expect("A upload must succeed");
     let b_buf = MetalBuffer::new_with_data(&ctx, &b).expect("B upload must succeed");
 
-    // 腕間・プロセス分離実行間で共通に使う参照 checksum（CUDA 側 #1442
-    // レビュー指摘対応と同じ判断）。計測ループ（warmup／測定とも）に
-    // 含めない独立実行で 1 回だけ求める。`reference_out` はこの関数の
-    // 末尾まで drop しない（先行 free が「free が一切ない」対照条件
-    // 〈`BorrowedKeepAlive`〉を汚染しないようにするため。CUDA 側と同じ
-    // 理由）。
+    // 腕間・プロセス分離実行間で共通に使う参照 checksum。計測ループ（warmup／測定とも）に含めない
+    // 独立実行で 1 回だけ求める。`reference_out` は関数末尾まで drop しない（先行 free が「free が
+    // 一切ない」対照条件〈`BorrowedKeepAlive`〉を汚染しないようにするため）。
     let (reference_checksum, reference_out) = {
         let c_buf = MetalBuffer::alloc_uninit_pooled(&ctx, numel)
             .expect("pooled output buffer allocation must succeed (reference run)");

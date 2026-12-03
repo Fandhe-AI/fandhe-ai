@@ -1,28 +1,13 @@
-//! Metal GEMM 4 段（naive/tiled/simdgroup/dynamic-tile）性能実測バイナリ
-//! （TASK-1.8c・#40 の naive/tiled/simdgroup 計測に、TASK-1.8f・#188 の
-//! 動的タイル選択計測を追加した）。
+//! Metal GEMM 4 段（naive/tiled/simdgroup/dynamic-tile）性能実測バイナリ。
 //!
-//! 受け入れ条件「simdgroup 版が naive 比で PoC-v2-4 相当の性能を示す」
-//! （PoC-v2-4 実測: Apple M4 Max・size=4096 で naive 1.271 → tiled 2.123 →
-//! simdgroup 3.134 TFLOPS、simdgroup/naive ≒ ×2.47）に加え、TASK-1.8f の
-//! 受け入れ条件「動的タイル選択（`dispatch_auto`）が simdgroup 版比で
-//! 性能向上を示す実測記録」の実測手段を兼ねる。計測コアは
-//! `bench-harness::protocol::run`（warmup 20 回以上・計測 20 回以上・
-//! 中央値/Q1/Q3。TASK-8.1）を使い、`.claude/rules/coding-rust.md`
-//! 「ベンチは 5 回計測の中央値を採用」を満たす（`crates/backend-cpu/examples/gemm_bench.rs`
-//! と同じ計測コアを再利用する判断）。
+//! 受け入れ条件「simdgroup 版が naive 比で PoC-v2-4 相当」（M4 Max・size=4096 で naive 1.271 →
+//! tiled 2.123 → simdgroup 3.134 TFLOPS）と「`dispatch_auto` が simdgroup 版比で性能向上」の
+//! 実測手段を兼ねる。計測コアは `bench-harness::protocol::run`（warmup・計測各 20 回以上・
+//! 中央値/Q1/Q3）で、`crates/backend-cpu/examples/gemm_bench.rs` と共通。
 //!
-//! `examples/` に置くのは、`dev-dependencies`（`bench-harness`）を利用
-//! しつつ、通常の `cargo test`／CI では実行されず、ビルド検証
-//! （`cargo build --workspace --all-targets`）のみが CI で走るようにする
-//! ためである（self-hosted runner をベンチ実行で占有しない。`ci.md`）。
-//!
-//! **ターゲット名注記**（イシュー #1919）: `Cargo.toml` の `[[example]]`
-//! で本ファイルの出力ターゲット名を `metal_gemm_bench` に指定している
-//! （ファイル名 `gemm_bench.rs` とは異なる）。`crates/backend-cpu`・
-//! `crates/facade` にも同名の `examples/gemm_bench.rs` があり、
-//! 素の `gemm_bench` のままでは出力先（`target/debug/examples/gemm_bench`）
-//! が衝突するため。
+//! `examples/` に置くのは、`cargo test`／CI では実行せずビルド検証だけ走らせるため。
+//! `Cargo.toml` の `[[example]]` で出力名を `metal_gemm_bench` にしている
+//! （`backend-cpu`・`facade` の同名 `gemm_bench.rs` と出力先が衝突するため）。
 //!
 //! ## 実機実行手順（macOS・Apple Silicon）
 //!
@@ -30,15 +15,10 @@
 //! cargo run -p fandhe-ai-backend-metal --example metal_gemm_bench --release
 //! ```
 //!
-//! size=256/512/1024/2048/4096（正方）で naive/tiled/simdgroup/
-//! dynamic-tile-auto を計測して auto/simdgroup・simdgroup/naive 比を出力し、
-//! 続けて縦長・横長の非正方形状（`crate::tile::select` の分岐実測）、
-//! 最後に候補構成（`GemmVariant::SimdgroupTiled`）ごとの明示比較を出力
-//! する。実測値は `docs/perf/metal-gemm-dynamic-tile.md` の記録テンプレへ
-//! 転記する（イシュー #188 計画「実機実測」節）。非 macOS 環境（本実装
-//! 環境を含む）では `main` が説明を表示するだけの stub になり、
-//! `cargo build`／`cargo clippy --all-targets` はビルド対象として通る
-//! （Linux CI でもコンパイル検証できるようにするため）。
+//! size=256/512/1024/2048/4096（正方）→ 非正方形状（`crate::tile::select` の分岐）→
+//! 候補構成（`GemmVariant::SimdgroupTiled`）ごとの明示比較の順に出力する。実測値は
+//! `docs/perf/metal-gemm-dynamic-tile.md` へ転記する。非 macOS では `main` が説明を
+//! 表示するだけの stub になる。
 
 #[cfg(target_os = "macos")]
 mod macos_impl {
@@ -351,49 +331,24 @@ mod macos_impl {
             }
         }
 
-        // occupancy 判定組み込み比較（イシュー #542。受け入れ条件 2:
-        // 「size ∈ {512, 1024, 2048, 4096} で現行 select() 比の劣化がない
-        // ことを実測確認する」）。**イシュー #747 でこの帯域は #744 是正へ
-        // 吸収されたと判断済み**（`dispatch_auto` への `select_with_occupancy`
-        // 組み込みは不採用確定。`docs/perf/metal-gemm-occupancy-select.md`
-        // 「#747 判断」節）。本セクションは吸収判断の実測記録・回帰確認用
-        // として維持する。
+        // occupancy 判定組み込み比較（受け入れ条件: size ∈ {512, 1024, 2048, 4096} で
+        // 現行 select() 比の劣化がないことの実測確認）。`dispatch_auto` への
+        // `select_with_occupancy` 組み込みは不採用（`docs/perf/metal-gemm-occupancy-select.md`）。
+        // 本セクションは回帰確認用に維持する。
         //
-        // 「旧」: `tile::select`（形状のみの判定。occupancy 縮退なし）が
-        // 選ぶ構成を `SimdgroupTiled` へ明示指定してディスパッチする
-        // （`dispatch_auto` の現行本番挙動と同一）。
-        // 「新」: `tile::select_with_occupancy`（`ctx.occupancy_params()`
-        // 経由の occupancy 縮退込み判定）が選ぶ構成を同じく `SimdgroupTiled`
-        // へ明示指定してディスパッチする（`dispatch_auto` 経由ではなく
-        // 直接 `select_with_occupancy` の結果を計測する。GPU コア数取得
-        // 不能時は `tile::select` と同一構成へ fail-safe フォールバックする）。
-        // #744 是正後は実測帯域〈512/1024/2048/4096〉で旧・新が常に同一
-        // 構成〈32x32 staged〉を選ぶため、本比較は主に計測ノイズの確認・
-        // 将来の再逆転検知（`docs/perf/metal-tile-select-correction.md`
-        // 「再逆転時の再計測手順」節）に資する。
-        //
-        // 選択された `TileConfig`（`bm`/`bn`）も出力し、`docs/perf/
-        // metal-gemm-occupancy-select.md` の記録テンプレへ転記できるように
-        // する。
+        // 旧: `tile::select`（形状のみの判定）が選ぶ構成を `SimdgroupTiled` へ明示指定して計測する
+        //     （`dispatch_auto` の現行本番挙動と同一）。
+        // 新: `tile::select_with_occupancy`（occupancy 縮退込み）が選ぶ構成を同様に計測する
+        //     （GPU コア数取得不能時は `tile::select` と同一構成へフォールバックする）。
+        // 実測帯域では旧・新が同一構成（32x32 staged）を選ぶため、計測ノイズの確認と
+        // 将来の再逆転検知（`docs/perf/metal-tile-select-correction.md`）に資する。
+        // 選択された `TileConfig`（`bm`/`bn`）も出力し、記録テンプレへ転記できるようにする。
         println!("--- occupancy 判定組み込み比較（旧: select / 新: select_with_occupancy）---");
-        // ラウンド交互方式（codex-review 指摘・PR #684）: 旧→新の固定順で
-        // 全 warmup・計測を終えてから他方を計測すると、GPU の DVFS・温度
-        // 上昇によるクロックスロットリングが計測順序に系統的に乗り、
-        // `new_over_old` 比が測定順序に左右されてしまう（受け入れ条件
-        // 「select() 比の性能非劣化」の判定を汚染しうる）。これを避ける
-        // ため、ROUNDS 回の独立ラウンドに分割し、ラウンドごとに旧→新／
-        // 新→旧の順序を反転させながら交互計測する。旧・新それぞれの
-        // ラウンド計測値（各ラウンドは `bench_run` 内部で warmup・計測とも
-        // `MeasurementConfig` の下限を満たした上での中央値）をさらに束ね、
-        // その中央値を最終値として `new_over_old` を求める。
-        //
-        // ROUNDS は偶数固定とする（codex-review・Cursor Bugbot 指摘・PR
-        // #684 追加レビュー）: 奇数だと「偶数ラウンドは旧→新・奇数ラウンド
-        // は新→旧」の反転規則の下で旧先頭ラウンドが 1 回多くなり
-        // （ROUNDS=5 なら旧先頭 3 回・新先頭 2 回）、old-first バイアスを
-        // 完全には相殺できず `new_over_old` を系統的に過小評価しうる。
-        // 偶数化により旧先頭・新先頭が同数（ROUNDS=6 で 3 対 3）になり、
-        // 順序バイアスをラウンド間で厳密に相殺する。
+        // ラウンド交互方式: 旧→新の固定順で全計測すると GPU の DVFS・温度上昇による
+        // スロットリングが順序に乗り `new_over_old` を汚染する。ROUNDS 回の独立ラウンドに
+        // 分け、ラウンドごとに旧→新／新→旧を反転して交互計測し、各ラウンドの中央値を
+        // さらに束ねた中央値で `new_over_old` を求める。
+        // ROUNDS は偶数固定: 奇数だと旧先頭が 1 回多くなり、old-first バイアスを相殺しきれない。
         const ROUNDS: usize = 6;
         for size in [512usize, 1024, 2048, 4096] {
             let config = MeasurementConfig::default();
