@@ -1,49 +1,24 @@
-//! split-K 2 パス GEMM（イシュー #1474）の**自動判定入口**
-//! （[`fandhe_ai_backend_metal::MetalGemm::dispatch_split_k_strided_prepared`]）
-//! 自体の受け入れテスト。
+//! split-K 2 パス GEMM（イシュー #1474）の自動判定入口
+//! （[`fandhe_ai_backend_metal::MetalGemm::dispatch_split_k_strided_prepared`]）自体の受け入れテスト。
 //!
-//! # 位置づけ（`tests/gemm_splitk_parity.rs` との違い）
+//! 位置づけ: `tests/gemm_splitk_parity.rs`（AC-2）は `should_split_k` の計画を `_with_plan`
+//! （ゲート対象外・`internal-diagnostics` feature 限定）へ渡して split-K 経路自体の正しさを検証する。
+//! 本ファイルは `SPLIT_K_NUMERIC_CONTRACT_APPROVED`（`true`。イシュー #1513）でゲートされた公開入口
+//! （既定ビルドで `pub`・`required-features` なし）を直接呼び、次を確認する。
 //!
-//! `tests/gemm_splitk_parity.rs`（AC-2）は `should_split_k` の算出した
-//! 計画を `_with_plan`（`SPLIT_K_NUMERIC_CONTRACT_APPROVED` ゲートの対象外・
-//! `internal-diagnostics` feature 限定）へ直接渡し、split-K 経路自体の
-//! 正しさ（実測ベースライン非後退契約）を検証する。本ファイルは
-//! **ゲート付き公開入口** `dispatch_split_k_strided_prepared`（既定ビルドで
-//! `pub`・`required-features` なし）を直接呼び、イシュー #1513 で
-//! `SPLIT_K_NUMERIC_CONTRACT_APPROVED` を `true` へ切り替えた結果として、
+//! - (positive) `should_split_k` が `Some` を返す承認済み 11 形状（`common::splitk_parity_baseline::BASELINES`）
+//!   × NN/NT/TN/TT で、公開入口が [`SplitKRoute::Split`] を返し、出力が `assert_no_split_k_parity_regression`
+//!   （実測ベースライン非後退契約。tolerance 定数は変更しない）を満たす
+//! - (negative・事前条件は満たす) `should_split_k` が `None` かつ `strided_tiled_eligibility`（イシュー #1899）を
+//!   満たす形状では `SplitKRoute::Classic { reason: SplitKFallbackReason::NotEligible }` を返し、
+//!   `NumericContractPendingApproval` では決してない
+//! - (negative・事前条件違反) 事前条件（m/n/k が 8 の倍数等）に違反する形状（例: `(64, 64, 63)`）では、
+//!   `should_split_k` の判定に関わらず型付き `Err(`[`fandhe_ai_backend_metal::MetalError::StridedTiledIneligible`]`)`
+//!   を返し `SplitKRoute::Classic` へは分類しない（契約 (A)。`docs/backend-metal-splitk-decision.md` §5）
 //!
-//! - (positive) `crate::tile::should_split_k` が `Some` を返す承認済み
-//!   11 形状（`common::splitk_parity_baseline::BASELINES`）× NN/NT/TN/TT
-//!   で、公開入口が実際に [`SplitKRoute::Split`] を返し、かつその出力が
-//!   `assert_no_split_k_parity_regression`（実測ベースライン非後退契約。
-//!   tolerance 定数は変更しない）を満たすこと
-//! - (negative・事前条件は満たす) `should_split_k` が `None` を返し、
-//!   かつ `strided_tiled_eligibility`（事前条件ゲート。イシュー #1899）
-//!   は満たす形状では、公開入口が
-//!   `SplitKRoute::Classic { reason: SplitKFallbackReason::NotEligible }`
-//!   を返し、**`NumericContractPendingApproval` では決してない**こと
-//!   （ゲート解除自体の直接検証。`NumericContractPendingApproval` は
-//!   後方互換のため enum には残っているが本テスト時点ではもう返らない）
-//! - (negative・事前条件違反) `strided_tiled_eligibility` の事前条件
-//!   （m/n/k が 8 の倍数等）**に違反する**形状（例: `(64, 64, 63)`）では、
-//!   `should_split_k` の判定結果に関わらず公開入口が型付き
-//!   `Err(`[`fandhe_ai_backend_metal::MetalError::StridedTiledIneligible`]`)`
-//!   を返し `SplitKRoute::Classic` へは分類しないこと（契約 (A)。イシュー
-//!   #1899・2026-09-16 ユーザー承認。`docs/backend-metal-splitk-decision.md`
-//!   §5「自動判定入口の事前条件契約（#1899）」参照）
-//!
-//! を確認する。`dispatch_auto`／`crate::tile::select_for_device` への
-//! 本番結線はイシュー #1513 のスコープ外（#1516 へ引き継ぎ）であり、
-//! `crate::ops::MetalBackendOps::gemm` は本テストが呼ぶ入口を経由しない
-//! （`crates/backend-metal/src/ops.rs` に `dispatch_split_k_strided_prepared`
-//! の呼び出しがないことを実装計画時点で `grep` 確認済み）。
-//!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する。`#[ignore]` に
-//! より通常の `cargo test` からは除外される（`tests/gemm_splitk_parity.rs`
-//! と同じ方針）。`required-features` は指定しない
-//! （`dispatch_split_k_strided_prepared` 自体は既定ビルドで `pub`。これにより
-//! `cargo check -p fandhe-ai-backend-metal --tests --target aarch64-apple-darwin`
-//! の型検査対象に含まれる）。
+//! `dispatch_auto`／`select_for_device` への本番結線は対象外で、`MetalBackendOps::gemm` は本テストの入口を経由しない。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行し、`#[ignore]` で通常の `cargo test` から除外する
+//! （`tests/gemm_splitk_parity.rs` と同じ方針）。
 //!
 //! 実機実行（Apple Silicon 必須）:
 //! ```sh
@@ -122,26 +97,13 @@ const TARGET_SHAPES: &[(usize, usize, usize)] = &[
 /// そのまま引き継ぐ）。
 const NON_ELIGIBLE_PRECONDITION_OK_SHAPES: &[(usize, usize, usize)] = &[(512, 512, 512)];
 
-/// `should_split_k` が `None` を返す**が**、
-/// `strided_tiled_eligibility` の事前条件（m/n/k が 8 の倍数）には
-/// **違反する**形状（イシュー #1899・#1513 (b)）。
-///
-/// 2026-09-16 の M4 Max 実測（#1904。
-/// `docs/perf/logs/metal-gemm-splitk-auto-entry-1513/auto_entry.log`）で、
-/// `(64, 64, 63)`（k=63 が 8 の倍数でない）が
-/// `Ok(SplitKRoute::Classic { reason: NotEligible })` を期待する旧
-/// `NON_ELIGIBLE_SHAPES` fixture に含まれていたため FAIL
-/// （実際には `Err(MetalError::StridedTiledIneligible)` を返す）した。
-/// 契約 (A)（イシュー #1899 コメント・2026-09-16 ユーザー承認）は
-/// 「事前条件違反は `should_split_k` の判定結果に関わらず型付き `Err`
-/// のまま維持し、`SplitKRoute::Classic` へは分類しない」と確定した
-/// ため、この fixture は
-/// `auto_entry_rejects_precondition_violating_shapes_with_typed_err`
-/// （別テスト）の対象とし、`SplitKRoute::Classic { NotEligible }` を
-/// 期待する対象からは外す（`crates/backend-metal/src/tile.rs::
-/// should_split_k_rejects_k_below_max_m_n` が `should_split_k` 自体は
-/// `None` を返すことを Linux で別途確認済み。ここでは
-/// `strided_tiled_eligibility` 側の事前条件違反を検証する）。
+/// `should_split_k` が `None` を返す**が**、`strided_tiled_eligibility` の事前条件（m/n/k が 8 の倍数）
+/// には違反する形状（イシュー #1899・#1513 (b)）。契約 (A)（イシュー #1899）は「事前条件違反は
+/// `should_split_k` の判定結果に関わらず型付き `Err` のまま維持し、`SplitKRoute::Classic` へは分類しない」
+/// ため、`(64, 64, 63)`（k=63）は `Ok(Classic { NotEligible })` を期待する対象ではなく、
+/// `auto_entry_rejects_precondition_violating_shapes_with_typed_err`（別テスト）の対象とする
+/// （`should_split_k` 自体が `None` を返すことは `crates/backend-metal/src/tile.rs::
+/// should_split_k_rejects_k_below_max_m_n` が Linux で確認済み）。
 const PRECONDITION_VIOLATING_SHAPES: &[(usize, usize, usize)] = &[(64, 64, 63)];
 
 /// (positive) 承認済み 11 形状 × NN/NT/TN/TT で、公開入口
@@ -331,27 +293,15 @@ fn auto_entry_falls_back_to_classic_not_eligible_for_non_split_k_shapes() {
     }
 }
 
-/// (negative) `strided_tiled_eligibility` の事前条件（m/n/k が 8 の倍数
-/// 等）に**違反する**形状（[`PRECONDITION_VIOLATING_SHAPES`]。例:
-/// `(64, 64, 63)`）では、`should_split_k` の判定結果に関わらず公開入口
-/// が型付き `Err(MetalError::StridedTiledIneligible)` を返し、
-/// [`SplitKRoute::Classic`] へは分類しないこと（契約 (A)。イシュー
-/// #1899・2026-09-16 ユーザー承認）。
+/// (negative) `strided_tiled_eligibility` の事前条件（m/n/k が 8 の倍数等）に違反する形状
+/// （[`PRECONDITION_VIOLATING_SHAPES`]。例: `(64, 64, 63)`）では、`should_split_k` の判定結果に関わらず
+/// 公開入口が型付き `Err(MetalError::StridedTiledIneligible)` を返し、[`SplitKRoute::Classic`] へは
+/// 分類しないこと（契約 (A)。イシュー #1899）。
 ///
-/// 2026-09-16 の M4 Max 実測（#1904。
-/// `docs/perf/logs/metal-gemm-splitk-auto-entry-1513/auto_entry.log`）で、
-/// `(64, 64, 63)` を旧 `NON_ELIGIBLE_SHAPES`（`Ok(Classic{NotEligible})`
-/// を期待）に含めていたため FAIL していた事象の是正: `(64, 64, 63)` を
-/// 本テスト専用の [`PRECONDITION_VIOLATING_SHAPES`] へ切り出し、
-/// `Err` を返すことそのものを期待値とする。
-///
-/// また、事前条件検査は encode より前に完結する
-/// （`dispatch_split_k_strided_prepared` 内の両分岐が
-/// `strided_tiled_eligibility(...)?` を encode 呼び出しより先に評価する
-/// ため）契約を、`c_buf`（`MetalBuffer::new_zeroed` で確保したゼロ埋め
-/// バッファ）が `Err` 後も全要素ゼロのまま変化しないことで直接確認する
-/// （`Err` を返した呼び出しが出力バッファへ一切書き込まないという
-/// fail-closed 契約の裏付け。`.claude/rules/security.md` A03）。
+/// 事前条件検査は encode より前に完結する（`dispatch_split_k_strided_prepared` 内の両分岐が
+/// `strided_tiled_eligibility(...)?` を encode より先に評価する）契約を、`c_buf`（ゼロ埋め）が
+/// `Err` 後も全要素ゼロのまま変化しないことで直接確認する（`Err` を返した呼び出しが出力バッファへ
+/// 一切書き込まない fail-closed 契約の裏付け。`.claude/rules/security.md` A03）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn auto_entry_rejects_precondition_violating_shapes_with_typed_err() {

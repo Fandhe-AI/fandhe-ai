@@ -1,33 +1,22 @@
-//! イシュー #1707/#1708/#1709/#1713: `BackendOps::scalar_unary`／
-//! `scalar_binary`（`Sqrt`／`Sub`／`Div`／`Pow`・`Neg`／`Abs`／`Log`／
-//! `Log2`／`Log10`／`Sin`／`Cos`／`Tan`・比較演算 6 種〈`Gt`／`Ge`／
-//! `Lt`／`Le`／`Eq`／`Ne`〉／`Clamp`・`Gelu`／`GeluTanh`／`Softplus`）の
-//! CPU-Metal 数値一致検証（CUDA 側 `backend-cuda::tests::
-//! scalar_op_parity`〈#1700/#1701/#1702/#1713〉の Metal 対応版）。
+//! イシュー #1707/#1708/#1709/#1713: `BackendOps::scalar_unary`／`scalar_binary`（`Sqrt`／`Sub`／`Div`／
+//! `Pow`・`Neg`／`Abs`／`Log`／`Log2`／`Log10`／`Sin`／`Cos`／`Tan`・比較演算 6 種〈`Gt`／`Ge`／`Lt`／`Le`／
+//! `Eq`／`Ne`〉／`Clamp`・`Gelu`／`GeluTanh`／`Softplus`）の CPU-Metal 数値一致検証
+//! （CUDA 側 `backend-cuda::tests::scalar_op_parity` の Metal 対応版）。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する
-//! （`where_masked_fill_parity.rs`〈#1637〉と同方針。`#![cfg(target_os =
-//! "macos")]` により Linux CI ではコンパイル対象外になり、`#[ignore]`
-//! により通常の `cargo test` からも除外される。Metal は Linux で
-//! `MetalBackendOps` が存在しないため CUDA 側のような環境適応スモーク
-//! テストは持てない）。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する（`where_masked_fill_parity.rs` と同方針。
+//! `#![cfg(target_os = "macos")]` で Linux CI ではコンパイル対象外、`#[ignore]` で通常の `cargo test`
+//! からも除外。Linux には `MetalBackendOps` が存在しないため CUDA 側のような環境適応スモークテストは持てない）。
 //!
-//! 判定式・許容誤差は再定義せず `fandhe_ai_backend_cpu::parity` を唯一の
-//! 参照とする（`.claude/rules/coding-rust.md`）。`Sqrt`／`Sub`／`Div`・
-//! `Neg`／`Abs` は `metal::precise::sqrt`／`+ - * /`／符号ビット演算が
-//! correctly rounded（または算術を含まない選択）であることにより IEEE
-//! 754 丸めとなりホスト `f32` 演算と bit 同一になる想定（`crate::
-//! scalar_op_source` モジュール doc「コンパイルオプションと数値契約」
-//! 参照）のため、`assert_parity`（REQ-2 複合判定）に加え bit 同一
-//! （より強い検証。`NaN` はクラス一致）も併記する。比較演算 6 種・
-//! `Clamp`（イシュー #1709）も算術を含まない純粋な比較・選択のため
-//! 同様に bit 同一で検証する。`Pow`・超越関数系（`Log`／`Log2`／
-//! `Log10`／`Sin`／`Cos`／`Tan`。`metal::precise::` の ulp 誤差が
-//! ホスト側 libm と一致する保証がない）は `assert_parity` のみで検証
-//! する（既存 `exp`／`tanh` と同じ扱い）。`Gelu`／`GeluTanh`（自作
-//! `scalar_erf_f32`／`metal::precise::tanh`）・`Softplus`（自作
-//! `scalar_log1p_f32`／`metal::precise::exp`）も超越関数のため
-//! `assert_parity` のみで検証する（イシュー #1713）。
+//! 判定式・許容誤差は再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照とする
+//! （`.claude/rules/coding-rust.md`）。
+//! - `Sqrt`／`Sub`／`Div`・`Neg`／`Abs`・比較演算 6 種・`Clamp`: `metal::precise::sqrt`／`+ - * /`／
+//!   符号ビット演算が correctly rounded（または算術を含まない選択）でホスト `f32` と bit 同一になる想定
+//!   （`crate::scalar_op_source` のモジュール doc「コンパイルオプションと数値契約」）のため、
+//!   `assert_parity`（REQ-2 複合判定）に加え bit 同一（`NaN` はクラス一致）も併記する。
+//! - `Pow`・超越関数系（`Log`／`Log2`／`Log10`／`Sin`／`Cos`／`Tan`・`Gelu`／`GeluTanh`／`Softplus`）:
+//!   `metal::precise::` の ulp 誤差がホスト libm と一致する保証がないため `assert_parity` のみで検証する。
+//!   `Gelu`／`GeluTanh`（自作 `scalar_erf_f32`／`metal::precise::tanh`）・`Softplus`（自作 `scalar_log1p_f32`／
+//!   `metal::precise::exp`）も超越関数のため同じ（イシュー #1713）。
 //!
 //! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
 //!

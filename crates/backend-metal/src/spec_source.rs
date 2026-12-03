@@ -1,26 +1,15 @@
-//! `gemm_simdgroup_tiled` のソーステキスト特殊化経路（イシュー #1288。
-//! E2 試作）。
+//! `gemm_simdgroup_tiled` のソーステキスト特殊化経路（イシュー #1288。E2 試作）。
 //!
-//! `crate::pipeline` の function constant 経路（`MTLFunctionConstantValues`
-//! 経由でコンパイル済みライブラリを構成別に「特殊化」する。#188/#538/
-//! #540/#809/#1138/#1282）に対し、本モジュールは候補（[`crate::tile::
-//! TileConfig`]）ごとに厳密なアキュムレータ配列サイズ（`ACC_ROWS_CAP`/
-//! `ACC_COLS_CAP`）を `#define` でリテラル埋め込みしたソーステキストを
-//! 生成し、`crate::pipeline::compile_source` で**候補ごとに再コンパイル**
-//! する opt-in 経路の入口を提供する。`docs/perf/
-//! metal-gemm-n4096-kernel-gap.md` §2（H1 レジスタ圧仮説）が残した未実施
-//! 候補（E2: function constant 特殊化後もコンパイラが厳密サイズでレジスタ
-//! 割付を最適化しない可能性）を検証するための機構であり、性能実測・
-//! 本番結線判断は行わない（`crate::tile::SOURCE_SPECIALIZATION_ENABLED`
-//! 〈既定 `false`〉。性能実測はイシュー #1289 で REJECT・`tile::select`
-//! 組み込み判断はイシュー #1304 で組み込み対象なしと確定済み）。
+//! `crate::pipeline` の function constant 経路に対し、本モジュールは候補（[`crate::tile::TileConfig`]）
+//! ごとに厳密なアキュムレータ配列サイズ（`ACC_ROWS_CAP`/`ACC_COLS_CAP`）を `#define` で埋め込んだ
+//! ソーステキストを生成し、`crate::pipeline::compile_source` で候補ごとに再コンパイルする opt-in 経路の
+//! 入口を提供する。`docs/perf/metal-gemm-n4096-kernel-gap.md` §2（H1 レジスタ圧仮説）の検証機構であり、
+//! 性能実測・本番結線判断は行わない（`crate::tile::SOURCE_SPECIALIZATION_ENABLED` は既定 `false`。
+//! 実測はイシュー #1289 で REJECT、組み込み判断はイシュー #1304 で対象なしと確定済み）。
 //!
-//! `objc2` 系 FFI に一切触れない純粋な文字列生成ロジックのみで構成する
-//! ため、`crate::pad`/`crate::tile`/`crate::layout` と同じ設計判断で
-//! `cfg(any(test, target_os = "macos"))` を付け、Linux（本実装環境・CI）
-//! でも `cargo test -p fandhe-ai-backend-metal` で生成結果を単体テスト
-//! できるようにしてある（`crate::tile::TileConfig::acc_rows`/`acc_cols`
-//! と同一の cfg 条件。dead_code 誤検知回避も同じ理由）。
+//! FFI に触れない純粋な文字列生成のため、`crate::pad`/`crate::tile`/`crate::layout` と同じ設計判断で
+//! `cfg(any(test, target_os = "macos"))` を付け、Linux CI でも生成結果を単体テストできる
+//! （`crate::tile::TileConfig::acc_rows`/`acc_cols` と同一の cfg 条件。dead_code 誤検知回避も同じ）。
 
 use crate::layout::TransposePattern;
 use crate::tile::TileConfig;
@@ -73,11 +62,8 @@ pub(crate) struct SpecializationParams {
     /// `GEMM_SPEC_FRAG_LOAD_KSTEPS`（イシュー #1293。値は 1 または 2）。
     /// `crate::pipeline::GemmGateConstants::frag_load_ksteps` と同じ意味。
     pub(crate) frag_load_ksteps: u32,
-    /// `GEMM_SPEC_TGP_PAD`（イシュー #1298）。従来は [`new`](Self::new) 内で
-    /// `cfg.pad()` を直接埋め込んでいたが、`crate::pipeline::
-    /// GemmGateConstants::tgp_pad_elems` と同じ「呼び出し元が実効値を渡す」
-    /// 設計へ揃えた。[`new`](Self::new) は既定値として `cfg.pad()` を渡す
-    /// （挙動は無変更）。
+    /// `GEMM_SPEC_TGP_PAD`（イシュー #1298）。`crate::pipeline::GemmGateConstants::tgp_pad_elems`
+    /// と同じく呼び出し元が実効値を渡す。[`new`](Self::new) は既定値として `cfg.pad()` を渡す。
     pub(crate) tgp_pad_elems: u32,
     /// `GEMM_SPEC_COOP_LOAD_LAYOUT`（イシュー #1298）。
     /// `crate::pipeline::GemmGateConstants::coop_load_layout` と同じ意味。

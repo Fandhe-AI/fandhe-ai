@@ -1,28 +1,20 @@
 //! TASK-1.9d（#47）: Metal 実機での `BackendOps` 経由数値一致検証。
 //!
-//! `cpu_metal_parity.rs`（TASK-2.2c・#55）は `MetalGemm::dispatch` を直接
-//! 呼び出す形で CPU-Metal ペアの数値一致を検証しているが、本ファイルは
-//! 抽象層 `fandhe_ai_tensor_core::backend_ops::MetalBackendOps`（TASK-1.9c・#46）が
-//! 内部で使う `MetalGemm::dispatch_auto`（動的タイル選択。TASK-1.8c・#40）
-//! を経由した場合にも同じ複合判定（REQ-2）が成立することを固定する。
-//! 判定式・許容誤差は再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照とする
+//! `cpu_metal_parity.rs` は `MetalGemm::dispatch` を直接呼んで CPU-Metal の数値一致を検証する。
+//! 本ファイルは抽象層 `fandhe_ai_tensor_core::backend_ops::MetalBackendOps` が使う
+//! `MetalGemm::dispatch_auto`（動的タイル選択）を経由しても同じ複合判定（REQ-2）が成立することを
+//! 固定する。判定式・許容誤差は再定義せず `fandhe_ai_backend_cpu::parity` を唯一の参照とする
 //! （`.claude/rules/coding-rust.md`）。
 //!
-//! `cpu_metal_parity.rs`（基準形状 512^3・K=4096 ストレス）とは異なる形状を
-//! 選び、`tile.rs::select` の動的タイル選択境界（`SMALL=64`。`crate::tile`
-//! 参照）近傍を 1〜2 ケース含める。`LARGE=512` 境界はイシュー #744 是正で
-//! **真の正方立方形状（`m == n == k`）に限り、かつ実測範囲内（`m <= 4096`）
-//! でのみ**撤去済み（この範囲の `m == n == k` は `CANDIDATES[3]` を返す）。
-//! `m != n` の準正方長方形、`m == n` でも `k != m`（K 未実測の正方出力。
-//! 例: (2048,2048,64)）、および `m == n == k` でも 4096 超（実測対象外）の
-//! 場合は `select_with_occupancy` が引き続き `m >= LARGE && n >= LARGE` で
-//! 境界前後の候補を切り替える（#744 是正前と同一挙動。PR #760 codex-review
-//! 指摘対応で本コメントを実装へ整合。詳細は
-//! `docs/perf/metal-tile-select-correction.md`）。
+//! `cpu_metal_parity.rs`（512^3・K=4096）とは異なる形状を選び、`tile.rs::select` の動的タイル選択境界
+//! （`SMALL=64`。`crate::tile` 参照）近傍を 1〜2 ケース含める。`LARGE=512` 境界は、真の正方立方形状
+//! （`m == n == k`）かつ実測範囲内（`m <= 4096`）に限って撤去済み（`CANDIDATES[3]` を返す）。
+//! `m != n`・`k != m`（例: (2048,2048,64)）・4096 超の `m == n == k` では `select_with_occupancy` が
+//! `m >= LARGE && n >= LARGE` で境界前後の候補を切り替える
+//! （詳細は `docs/perf/metal-tile-select-correction.md`）。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する
-//! （`cpu_metal_parity.rs` と同方針。`#![cfg(target_os = "macos")]` により
-//! Linux self-hosted CI ではコンパイル対象外になり、`#[ignore]` により
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する（`cpu_metal_parity.rs` と同方針。
+//! `#![cfg(target_os = "macos")]` により Linux self-hosted CI ではコンパイル対象外、`#[ignore]` により
 //! 通常の `cargo test` からも除外される）。
 //!
 //! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
@@ -312,16 +304,12 @@ fn backend_ops_sum_matches_cpu_bit_exact() {
 
     // 0 サイズ契約: 巨大な非零軸を含む 0 サイズ shape が ShapeMismatch
     // にならず CPU と同じ結果になること（`checked_numel` より前に
-    // 0 サイズ早期リターンを行う検査順序の直接検証。`ops.rs::sum`
-    // doc「検査順序」参照）。
+    // 0 サイズ早期リターンを行う検査順序の直接検証（`ops.rs::sum` doc「検査順序」参照）。
     //
-    // `dim=Some(1)`（縮約軸自体が 0 サイズ）は out_shape=[huge, huge]
-    // となり出力要素数積が `2^80` で `usize` に収まらないため、CPU・
-    // Metal いずれも `ElementCountOverflow`（`ShapeMismatch`）を返す
-    // のが正当な挙動であり「成功」は期待できない（PR #1926
-    // codex-review P2・Cursor Bugbot 指摘）。成功検証には縮約軸を
-    // 0 サイズ軸以外（`Some(0)`／`Some(2)`）にした場合を使い、
-    // `Some(1)` は拒否検証として分離する。
+    // `dim=Some(1)`（縮約軸自体が 0 サイズ）は out_shape=[huge, huge] となり出力要素数積が
+    // `2^80` で `usize` に収まらないため、CPU・Metal とも `ElementCountOverflow`
+    // （`ShapeMismatch`）を返すのが正当で「成功」は期待できない。成功検証には縮約軸を 0 サイズ軸以外
+    // （`Some(0)`／`Some(2)`）にした場合を使い、`Some(1)` は拒否検証として分離する。
     {
         let huge = 1usize << 40;
         let a = Tensor::<f32>::new(Vec::new(), &[huge, 0, huge]).expect("huge zero-sized tensor");

@@ -1,77 +1,28 @@
 //! `TypedOps<half::f16>` の Metal 実装（イシュー #1705・親 #1651・
 //! `docs/backend-dtype-dispatch-design.md` §4.2「最小集合 8 演算」）。
 //!
-//! # `gemm`: 既存 `dispatch_f16_auto_unverified`（動的タイル選択）への内部結線
+//! # `gemm`: `dispatch_f16_auto_unverified`（動的タイル選択）への内部結線
 //!
-//! `crate::gemm::MetalGemm::dispatch_f16_auto_unverified`（`tile::
-//! select_for_device` によるタイル構成の動的選択 →
-//! `dispatch_f16_tiled_unverified`。`_unverified` suffix・
-//! `#[doc(hidden)]` は #798 以来の「精度未検証カーネルを検証済み
-//! production 入口へ直接結線しない」安全境界。イシュー #1651 の
-//! 承認事項 §7-4 は本イシューでは未承認のため suffix・属性とも維持する）
-//! は、REQ-2 統一複合判定の検証を担う `tests/gemm_f16_auto_parity.rs`
-//! （`#[ignore]`。#799 実機セッションで M4 Max 実機 8/8 PASS 記録済み。
-//! `docs/perf/metal-f16-vs-mps-f16.md:378`）を持ちながら、本イシュー
-//! 以前は `facade`／`ops::MetalBackendOps`（f32 `BackendOps::gemm`）／
-//! `dispatch_auto`（真の production 自動経路）のいずれからも到達
-//! 不能だった（`lib.rs` モジュール doc「#798」節参照）。
-//!
-//! 本ファイルの `gemm` は `context_cache::cached_context`／
-//! `cached_gemm`（プロセス内キャッシュ。イシュー #930）経由で
-//! `MetalGemm` を取得し `dispatch_f16_auto_unverified` へそのまま
-//! 委譲する薄いパススルーであり、`tile::select_for_device` のタイル
-//! 選択ロジック自体は一切複製しない。**`Tensor<f16>` という型でのみ
-//! 到達する経路**（`TypedOps<f16>::gemm` を呼ぶには `Tensor<f16>` を
-//! 構築する必要がある。REQ-11 整合）であり、`f32` 側
-//! `BackendOps::gemm`（`ops::MetalBackendOps::gemm`。
-//! `dispatch_auto`／`dispatch_strided_bias_act_prepared` 経由）から
-//! `dispatch_f16_auto_unverified` へ暗黙に迂回する経路は存在しない
-//! （fail-closed。`.claude/rules/security.md` A08。「未検証カーネルを
-//! 検証済み production 入口へ直接結線しない」既存の安全境界とは
-//! 別次元の話であり矛盾しない）。`f32` への暗黙フォールバックも
-//! しない。
+//! `MetalGemm::dispatch_f16_auto_unverified`（`tile::select_for_device` による動的選択）は `tests/gemm_f16_auto_parity.rs`
+//! （`#[ignore]`。M4 Max 実機 8/8 PASS）を持つが、`_unverified` suffix・`#[doc(hidden)]` は「精度未検証カーネルを検証済み
+//! production 入口へ直接結線しない」安全境界で、イシュー #1651 の承認事項 §7-4 が未承認のため維持する。本ファイルの
+//! `gemm` は `cached_context`／`cached_gemm` 経由で `MetalGemm` を取得して委譲する薄いパススルーで、タイル選択は複製しない。
+//! 到達できるのは `Tensor<f16>` 型の `TypedOps<f16>::gemm` だけで、f32 側 `BackendOps::gemm` からの暗黙の迂回や
+//! `f32` への暗黙フォールバックは存在しない（fail-closed。`.claude/rules/security.md` A08）。
 //!
 //! # 残り 7 演算: f32 昇格 → 既存 Metal `BackendOps` カーネル → 1 回丸め
 //!
-//! `add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max` は
-//! `crates/backend-cpu/src/typed_f16.rs`（#1698）・
-//! `crates/backend-cuda/src/typed_f16.rs`（#1703）と同じ合成方式を
-//! 採る:
-//!
-//! 1. **昇格**: 入力 `Tensor<f16>` を [`Tensor::host_slice`]（contiguous
-//!    なら借用・非 contiguous な view はここで 1 回だけ実体化）で
-//!    読み出し `f16::to_f32` で `Tensor<f32>` を構築する
-//! 2. **演算**: 既存 `<MetalBackendOps as BackendOps>::{add, mul, relu,
-//!    exp, tanh, sum, max}` へそのまま委譲する
-//!    （`elementwise::MetalElementwise` の f32 カーネル本体・
-//!    ブロードキャスト規則・エラー変換をすべて継承する）
-//! 3. **丸め**: 出力 `Tensor<f32>` を `f16::from_f32`（IEEE 754 最近接
-//!    偶数丸め）で `Tensor<f16>` へ 1 回だけ丸める
-//!
-//! この構成により、各メソッドは構造的に
-//! `f16::from_f32(BackendOps::op(upcast(x)))`（要素ごと bit 一致）
-//! という不変条件を満たす。`elementwise.rs`／`gemm.rs`（関数本体）の
-//! f32 実装は本ファイル追加によって一切変更されない。
-//!
-//! # `sum`／`max` は結線済み（#1896・#3475）
-//!
-//! `ops::MetalBackendOps::sum`（イシュー #1896）・`max`（イシュー
-//! #3475）は `reduce::MetalReduce` へ結線済みで、範囲外 `dim`（デバイス
-//! 非接触で `ShapeMismatch`）を除き実際にデバイスへ到達し、f32 結果を
-//! `f16::from_f32` で 1 回丸めた値を返す。本ファイルは委譲先の実装
-//! 差し替えを変更なしで自動的に反映する設計どおり。ホスト側で
-//! reduction を計算する silent fallback は持たない（レイヤリング上、
-//! ホストフォールバックは `autodiff` 側の責務）。
+//! `add`／`mul`／`relu`／`exp`／`tanh`／`sum`／`max` は `backend-cpu::typed_f16`（#1698）・`backend-cuda::typed_f16`（#1703）
+//! と同じ合成方式: [`Tensor::host_slice`] で読み出して `f16::to_f32` で昇格 → 既存 `<MetalBackendOps as BackendOps>`
+//! の演算へ委譲（f32 カーネル・ブロードキャスト規則・エラー変換を継承）→ `f16::from_f32`（最近接偶数丸め）で 1 回だけ丸める。
+//! 各メソッドは構造的に `f16::from_f32(BackendOps::op(upcast(x)))` を満たす。`sum`／`max` は `reduce::MetalReduce`
+//! 結線済みで、範囲外 `dim`（デバイス非接触で `ShapeMismatch`）を除き実際にデバイスへ到達し、ホスト側 silent fallback は持たない。
 //!
 //! # スコープ外
 //!
-//! Metal `half` 専用 elementwise／reduction カーネル（H2D 転送量削減の
-//! 性能最適化）・f16 NT/TN strided 入口（非 contiguous view の性能
-//! 最適化）・`_unverified`／`#[doc(hidden)]` の解除（§7-4 の別途承認
-//! 事項）・bf16（#1706）・`Var`／`Tape`／VJP・facade 公開面への昇格・
-//! `MemoryOps`／`DeviceBuffer<f16>` 常駐経路（段階 B）は対象外
-//! （`docs/backend-dtype-dispatch-design.md` §7〜§8・親 #1651 の
-//! 後続イシュー分担）。
+//! Metal `half` 専用 elementwise／reduction カーネル・f16 NT/TN strided 入口（いずれも性能最適化）・`_unverified`／
+//! `#[doc(hidden)]` の解除（§7-4 の別途承認事項）・bf16（#1706）・`Var`／`Tape`／VJP・facade 公開面への昇格・
+//! `MemoryOps`／`DeviceBuffer<f16>` 常駐経路（段階 B）は対象外（`docs/backend-dtype-dispatch-design.md` §7〜§8）。
 
 use half::f16;
 

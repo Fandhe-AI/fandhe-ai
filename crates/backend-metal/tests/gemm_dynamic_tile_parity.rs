@@ -29,32 +29,19 @@ use fandhe_ai_backend_metal::{
     GemmVariant, MetalBuffer, MetalContext, MetalError, MetalGemm, TileConfig,
 };
 
-/// `variant`（[`GemmVariant::SimdgroupTiled`]）・`(seed_a, seed_b, m, n, k)`
-/// の 1 ケースを実行し、CPU 参照実装との複合判定 PASS を確認する。
+/// `variant`（[`GemmVariant::SimdgroupTiled`]）・`(seed_a, seed_b, m, n, k)` の 1 ケースを実行し、
+/// CPU 参照実装との複合判定 PASS を確認する。
 ///
-/// `dispatch_variant` だけを呼ぶと `MetalGemm::pipeline_for_tile` が構成の
-/// 検証・コンパイル・パイプライン上限確認のいずれかに失敗した場合
-/// `crate::tile::fallback_chain` で `TileConfig::SINGLE_SIMDGROUP_8X8` へ
-/// サイレントにフォールバックしても数値一致自体は通ってしまい、`cfg` が
-/// 実際に採用されたことを保証しない（イシュー #532・PR #651 codex-review
-/// 指摘 P2）。この「実際に採用された構成の検証」（`MetalGemm::
-/// resolve_tile_config` を用いる）は、統合テスト（本ファイル。クレート境界
-/// の外）から内部実装（パイプライン構築・フォールバック）が公開 API として
-/// 露出してしまう問題（PR #651 codex-review 再指摘 P1）を避けるため、
-/// `backend_metal` クレート内部の `crate::tile` モジュール
-/// `#[cfg(test)] mod tests`（クレート内テスト。`resolve_tile_config` は
-/// `pub(crate)`）へ集約済み
-/// （`all_tile_candidates_match_cpu_reference_medium_shape` 等）。本関数は
-/// 数値一致（CPU 参照実装との複合判定）の確認に限定する。
+/// `dispatch_variant` だけでは、`MetalGemm::pipeline_for_tile` が失敗して `crate::tile::fallback_chain`
+/// で `TileConfig::SINGLE_SIMDGROUP_8X8` へサイレントにフォールバックしても数値一致は通り、`cfg` が実際に
+/// 採用されたことを保証しない。「実際に採用された構成の検証」（`MetalGemm::resolve_tile_config`）は
+/// `pub(crate)` のため、公開 API を増やさないよう `crate::tile` の `#[cfg(test)] mod tests`
+/// （`all_tile_candidates_match_cpu_reference_medium_shape` 等）に集約している。本関数は数値一致に限定する。
 ///
-/// `crate::tile::CANDIDATES` を巡回する上記クレート内テストは全構成が
-/// `staged=true` のため、本ファイルが使う `staged=false`（直接ロード経路）
-/// の構成はその巡回対象に含まれない。この構成のフォールバック検知は
-/// `crate::tile` の `direct_load_path_config_resolves_without_fallback`
-/// （クレート内テスト）が別途担う（codex-review 再指摘対応。イシュー
-/// #532・PR #651。`BUGBOT_BUG_ID: c65127ea-56c2-4c52-95c2-604b5739cf40`）。
-/// 下記 `direct_load_path_*` 系のテストが使う `TileConfig` を変更する場合は
-/// 同テストの `cfg` も同期させること。
+/// 上記クレート内テストが巡回する `crate::tile::CANDIDATES` は全て `staged=true` のため、本ファイルの
+/// `staged=false`（直接ロード経路）の構成は含まれない。そのフォールバック検知は `crate::tile` の
+/// `direct_load_path_config_resolves_without_fallback` が担う。下記 `direct_load_path_*` 系のテストが使う
+/// `TileConfig` を変更する場合は同テストの `cfg` も同期させること。
 fn run_case(cfg: TileConfig, seed_a: u64, seed_b: u64, m: usize, n: usize, k: usize) {
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
@@ -79,12 +66,10 @@ fn run_case(cfg: TileConfig, seed_a: u64, seed_b: u64, m: usize, n: usize, k: us
     );
 }
 
-// `crate::tile::CANDIDATES` を全て、8 の倍数の中規模形状で検証するテスト
-// （構成別の一致確認）は、`CANDIDATES` がクレート内部表現のため `pub(crate)`
-// であり（codex-review 指摘・PR #651）、本統合テスト（クレート外）からは
-// 参照できなくなったため、`crates/backend-metal/src/tile.rs` の
-// `#[cfg(test)] mod tests`（`all_tile_candidates_match_cpu_reference_medium_shape`）
-// へ移設済み。
+// `crate::tile::CANDIDATES` を全て 8 の倍数の中規模形状で検証するテスト（構成別の一致確認）は、
+// `CANDIDATES` が `pub(crate)` で本統合テスト（クレート外）から参照できないため、
+// `crates/backend-metal/src/tile.rs` の `#[cfg(test)] mod tests`
+// （`all_tile_candidates_match_cpu_reference_medium_shape`）にある。
 
 /// 直接ロード経路（`staged=false`）を明示指定し、協調ロード経路と別に
 /// 検証する（計画「設計方針」節: 両経路を実装し実測で選択するため、
@@ -103,13 +88,11 @@ fn direct_load_path_matches_cpu_reference() {
     run_case(cfg, 30, 31, 256, 256, 256);
 }
 
-/// 直接ロード経路（`staged=false`）かつ `dims.m`/`dims.n`（8 の倍数へ
-/// pad8 済みの実効次元）が `BM`/`BN` を割り切らない境界形状。
-/// `shaders/gemm.metal` の `gemm_simdgroup_tiled` 直接ロード経路が
-/// `a_row < dims.m`・`b_col < dims.n` の境界チェックなしに
-/// `simdgroup_load` すると範囲外読み出しになるケース（レビュー指摘。
-/// #188 PR review。`m=n=k=256`・`bm=bn=32` の組で境界に到達しない
-/// `direct_load_path_matches_cpu_reference` の見落としを補う）。
+/// 直接ロード経路（`staged=false`）かつ `dims.m`/`dims.n`（8 の倍数へ pad8 済みの実効次元）が
+/// `BM`/`BN` を割り切らない境界形状。`shaders/gemm.metal` の `gemm_simdgroup_tiled` 直接ロード経路が
+/// `a_row < dims.m`・`b_col < dims.n` の境界チェックなしに `simdgroup_load` すると範囲外読み出しに
+/// なるケース（`m=n=k=256`・`bm=bn=32` では境界に到達しない `direct_load_path_matches_cpu_reference`
+/// を補う）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn direct_load_path_matches_cpu_reference_non_multiple_of_tile() {
@@ -269,14 +252,9 @@ fn wm1_wn2_candidate_matches_cpu_reference_non_multiple_of_tile() {
     run_case(cfg, 66, 67, 100, 130, 70);
 }
 
-// デバイス上限直接検証（イシュー #532 受け入れ基準「SMEM 上限内の実機
-// 確認」）は `crate::tile::CANDIDATES` を直接参照する必要があるが、
-// `CANDIDATES` はクレート内部表現のため `pub(crate)` であり
-// （codex-review 指摘・PR #651）、本統合テスト（クレート外）からは
-// 参照できなくなったため、`crates/backend-metal/src/tile.rs` の
-// `#[cfg(test)] mod tests`
-// （`all_tile_candidates_validate_under_actual_device_shared_memory_limit`）
-// へ移設済み。
+// デバイス上限直接検証（イシュー #532「SMEM 上限内の実機確認」）は `pub(crate)` の
+// `crate::tile::CANDIDATES` を参照する必要があるため、`crates/backend-metal/src/tile.rs` の
+// `#[cfg(test)] mod tests`（`all_tile_candidates_validate_under_actual_device_shared_memory_limit`）にある。
 
 // --- イシュー #572（Phase F-2）: f32 §4 準拠 prepared 入口 ---
 //
@@ -336,12 +314,11 @@ fn dispatch_tiled_prepared_matches_dispatch_variant() {
     );
 }
 
-/// `dispatch_tiled_prepared`（`MetalGemm::dispatch_tiled_prepared`）の
-/// 入力検証（`validate_prepared_inputs_f32`。イシュー #572）が、8 の倍数
-/// 違反・バッファ長不一致をエンコード前に fail-closed で拒否することを
-/// 確認する（f16 版 `f16_dispatch_prepared_rejects_undersized_and_
-/// misaligned_inputs`〈`tests/cpu_metal_f16_parity.rs`〉と同型の検証。
-/// PR #346 codex-review P1-1 指摘と同水準）。
+/// `dispatch_tiled_prepared`（`MetalGemm::dispatch_tiled_prepared`）の入力検証
+/// （`validate_prepared_inputs_f32`。イシュー #572）が、8 の倍数違反・バッファ長不一致を
+/// エンコード前に fail-closed で拒否することを確認する（f16 版
+/// `f16_dispatch_prepared_rejects_undersized_and_misaligned_inputs`〈`tests/cpu_metal_f16_parity.rs`〉
+/// と同型の検証）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn dispatch_tiled_prepared_rejects_undersized_and_misaligned_inputs() {

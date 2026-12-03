@@ -1,20 +1,15 @@
-//! イシュー #1778: `BackendOps::gather`／`scatter`（`torch.gather`／
-//! `torch.scatter`／`torch.scatter_add` 相当）の CPU-Metal 数値一致検証
-//! （CUDA 側 #1777 の Metal 対応版）。
+//! イシュー #1778: `BackendOps::gather`／`scatter`（`torch.gather`／`torch.scatter`／
+//! `torch.scatter_add` 相当）の CPU-Metal 数値一致検証（CUDA 側 #1777 の Metal 対応版）。
 //!
-//! macOS 実機（Apple Silicon）でのみコンパイル・実行する
-//! （`tests/where_masked_fill_parity.rs` と同方針。`#![cfg(target_os =
-//! "macos")]` により Linux CI ではコンパイル対象外になり、`#[ignore]`
-//! により通常の `cargo test` からも除外される）。
+//! macOS 実機（Apple Silicon）でのみコンパイル・実行する（`tests/where_masked_fill_parity.rs` と
+//! 同方針。`#![cfg(target_os = "macos")]` で Linux CI ではコンパイル対象外、`#[ignore]` で通常の
+//! `cargo test` から除外される）。
 //!
-//! gather・scatter(Overwrite) は丸めを伴わないため CPU-Metal 間で
-//! **bit 完全一致**を検証する。scatter(Add) は soft-f64 経路（本ファイル
-//! 冒頭の設計に基づく `.claude/rules/coding-rust.md`「勾配の長軸縮約」節
-//! と同じ精度規律）のためやはり bit 完全一致（NaN のみクラス一致）を
-//! 検証する（`fandhe_ai_backend_metal::soft_f64::f32_bits_match`）。
-//! Tape レベルの VJP 経路（`gather` の `d_input` が `scatter(Add)` 経由・
-//! `scatter` の `d_src` が `gather` 経由）も CPU テープと bit 一致する
-//! ことを確認する。
+//! gather・scatter(Overwrite) は丸めを伴わないため bit 完全一致を検証する。scatter(Add) は soft-f64
+//! 経路（`.claude/rules/coding-rust.md`「勾配の長軸縮約」節と同じ精度規律）のため同じく bit 完全一致
+//! （NaN のみクラス一致。`fandhe_ai_backend_metal::soft_f64::f32_bits_match`）を検証する。
+//! Tape レベルの VJP 経路（`gather` の `d_input` が `scatter(Add)` 経由・`scatter` の `d_src` が
+//! `gather` 経由）も CPU テープと bit 一致することを確認する。
 //!
 //! Linux CI での型検査（実機なしでもコンパイル可能性を担保）:
 //!
@@ -300,13 +295,9 @@ fn gather_backward_matches_cpu_tape() {
     }
 }
 
-/// イシュー #1799（codex-review・Cursor Bugbot 指摘）の回帰テスト:
-/// `MetalGatherScatter::run_gather_f32`／`run_scatter_f32` は `pub` で
-/// `ops.rs` を経由せず直接呼べるため、`ops.rs` 側の検査（`gather_out_shape`
-/// ／`scatter_out_shape`・`validate_shapes_fit_u32`・`validate_index_range`）
-/// を迂回した不正な入力（rank 不一致・`dim` 範囲外）を本関数自身が独立に
-/// 拒否することを確認する（P0: shape 不一致による GPU バッファ範囲外
-/// アクセス防止）。
+/// イシュー #1799 の回帰テスト: `run_gather_f32`／`run_scatter_f32` は `pub` で `ops.rs` を経由せず
+/// 直接呼べるため、`ops.rs` 側の検査を迂回した不正な入力（rank 不一致・`dim` 範囲外）を本関数自身が
+/// 独立に拒否する（shape 不一致による GPU バッファ範囲外アクセスの防止）。
 #[test]
 #[ignore = "Apple Silicon 実機（Metal）が必要"]
 fn gather_scatter_direct_call_rejects_rank_mismatch_and_bad_dim() {
@@ -380,12 +371,9 @@ fn gather_direct_call_rejects_non_dim_axis_mismatch() {
     );
 }
 
-/// イシュー #1799（codex-review P0 指摘・「スライス長」検証）の回帰
-/// テスト: `index_shape` の要素数積（`numel`）と実際の `index` スライス
-/// 長が食い違う直接呼び出しを拒否することを確認する（一致していれば
-/// `MetalIndexBuffer` が渡されたスライス実長でバッファを確保する一方
-/// カーネルは `numel` から導出した添字で読むため、実長の方が短い場合
-/// GPU 側バッファ範囲外読み出しになりうる）。
+/// イシュー #1799 の回帰テスト（「スライス長」検証）: `index_shape` の要素数積（`numel`）と実際の
+/// `index` スライス長が食い違う直接呼び出しを拒否する（バッファは渡されたスライスの実長で確保される
+/// 一方、カーネルは `numel` から導出した添字で読むため、実長が短いと GPU 側で範囲外読み出しになる）。
 #[test]
 #[ignore = "Apple Silicon 実機（Metal）が必要"]
 fn gather_scatter_direct_call_rejects_slice_length_mismatch() {
@@ -453,12 +441,9 @@ fn gather_scatter_direct_call_rejects_slice_length_mismatch() {
     );
 }
 
-/// イシュー #1799（Cursor Bugbot Medium／codex-review P2 指摘）の回帰
-/// テスト: `input` が非空でも `index`／`src`（`index_shape` の要素数積が
-/// 0）が空の scatter は、`MetalIndexBuffer`／`MetalBuffer` の 0 バイト
-/// 確保拒否（`ZeroLengthAllocation`）に落ちず、CPU 参照実装・ホスト
-/// モデル（`gather_scatter_model::scatter_model`）と同じ `input` の
-/// 完全なパススルーを返すことを確認する。
+/// イシュー #1799 の回帰テスト: `input` が非空でも `index`／`src`（`index_shape` の要素数積が 0）が
+/// 空の scatter は、`ZeroLengthAllocation`（0 バイト確保拒否）に落ちず、CPU 参照実装・ホストモデル
+/// （`gather_scatter_model::scatter_model`）と同じ `input` の完全なパススルーを返す。
 #[test]
 #[ignore = "Apple Silicon 実機（Metal）が必要"]
 fn gather_scatter_direct_call_empty_index_scatter_passes_through_input() {
