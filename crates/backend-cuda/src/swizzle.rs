@@ -206,9 +206,13 @@ pub const SWIZZLE_APPLY_MIN_SQUARE_DIM: u32 = 4096;
 ///
 /// 呼び出し元が `mma_launch_config` と同一の `div_ceil` で `num_m_blocks`/`num_n_blocks` を導出する限り
 /// （責務は呼び出し元。`gemm_mma.rs::should_launch_swizzle_kernel` が保証する）、総タイル数・軸別ブロック数
-/// の条件は正方形条件と `m >= 4096` から常に成立し冗長になる。それでも残すのは、承認記録がこれらを根拠と
-/// しているため、将来正方形条件だけを緩和する変更が承認済みの下限を静かに割り込むのを防ぐ多層防御である
-/// （整合は `should_apply_swizzle_axis_and_tile_thresholds_stay_consistent` が機械検証する）。
+/// の条件は正方形条件と `m >= SWIZZLE_APPLY_MIN_SQUARE_DIM`（4096）から常に成立し冗長になる
+/// （`div_ceil` の単調性から `num_m_blocks`/`num_n_blocks` は各軸の下限以上になり、両下限の積で総タイル数も
+/// 閾値 2048 以上になる。導出済みブロック数での含意は `should_apply_swizzle_min_square_dim_implies_axis_and_tile_guards`
+/// が検証し、述語としての一般性は `should_apply_swizzle_boundary_at_threshold` が意図的に非対応の組で検査する）。
+/// それでも残すのは、承認記録がこれらを根拠としているため、将来正方形条件だけを緩和する変更が承認済みの下限を
+/// 静かに割り込むのを防ぐ多層防御である（整合は `should_apply_swizzle_axis_and_tile_thresholds_stay_consistent`
+/// が機械検証する）。
 ///
 /// 呼び出し元: `gemm_mma.rs::CudaMmaGemm::launch_f16` と
 /// `gemm.rs::CudaGemm::should_launch_wmma_tf32_staged_swizzle`（TF32 opt-staged 経路。ブロックタイルは

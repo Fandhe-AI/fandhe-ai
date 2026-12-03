@@ -394,7 +394,8 @@ pub static BASELINES: &[ParityBaseline] = &[
     },
     // wmma_tf32_opt: 512x512x512。記録元 `tensor_core_real_device.rs::tensor_core_parity_record` の TF32
     // 部分は事前に `wmma_tf32_opt_available()` を assert してから `gemm.run_wmma_tf32(...)` を計測
-    // している（seed=0x7A0）。staged カーネルが整列形状で `run_wmma_tf32` の最優先になったため、
+    // している（seed=0x7A0）。記録時点（staged カーネル追加前）は opt 可用性さえ確認すれば
+    // `run_wmma_tf32` が実際に opt 経路を通ったが、以降は整列形状で staged が最優先になったため、
     // この記録値の非後退検査は公開 API 経由では行わず、
     // `fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_opt_kernel_parity_does_not_regress`（`src/gemm.rs`）が
     // private field 経由で opt カーネルを直接強制実行して検査する

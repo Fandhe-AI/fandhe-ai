@@ -1,7 +1,7 @@
 //! イシュー #1042: `crate::precision::set_tf32_gemm_enabled` の opt-in で切り替わる `CudaBackendOps::gemm`
 //! （f32 の素の GEMM）の複合判定検証。カーネル本体（`CudaGemm::run_wmma_tf32`）の誤差分布は
-//! `gemm_wmma_tf32.rs` 等が検証済みのため重複させず、「`ops.rs::CudaBackendOps::gemm` の opt-in フラグ配線」
-//! という到達経路のみを検証する（`gemm_bias_act_parity.rs` と同じ構成方針）。
+//! `gemm_wmma_tf32.rs`・`gemm_wmma_tf32_opt.rs`・`mma_tf32_vs_wmma_tf32_staged.rs`（既存）が検証済みのため
+//! 重複させず、「`ops.rs::CudaBackendOps::gemm` の opt-in フラグ配線」という到達経路のみを検証する（`gemm_bias_act_parity.rs` と同じ構成方針）。
 //!
 //! 1. opt-in OFF（既定）時の `gemm` 出力が opt-in 導入前と bit-exact に一致すること（既定 OFF の非後退契約）。
 //!    tolerance 許容比較では固定できないため CUDA 内で完結する `==` で検証する
@@ -13,7 +13,11 @@
 //!    **bit-exact** に一致すること。配線だけを tolerance・ベースラインに依存せず判定する補助テストで、
 //!    3 の受け入れ条件を代替しない。
 //!
-//! `Tf32x3` モード（3×TF32 split-single 法）にも 1・3・4 と同型のテストを本ファイル末尾に置く（2 相当は不要）。
+//! `Tf32x3` モード（3×TF32 split-single 法）にも 1・3・4 と同型のテスト
+//! （`gemm_tf32x3_optin_off_matches_default_fp32_path_env_adaptive`・
+//! `gemm_tf32x3_optin_on_matches_cpu_across_shapes`・`gemm_tf32x3_optin_on_wiring_matches_run_tf32x3`）を
+//! 本ファイル末尾に置く（2 相当の CPU 参照実装との複合判定 smoke は、1・3・4 の Tf32x3 版で必要な検証が
+//! 尽くされるため追加しない）。
 //! `common::parity_baseline` の tolerance 定数 pin を借用し、判定式・許容誤差は再定義しない
 //! （`.claude/rules/coding-rust.md`）。
 //!
