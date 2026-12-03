@@ -1,40 +1,20 @@
-//! TF32 `mma.sync`(m16n8k8)/`ldmatrix`/`cp.async` GEMM の起動 API
-//! （イシュー #801）。
+//! TF32 `mma.sync`(m16n8k8)/`ldmatrix`/`cp.async` GEMM の起動 API。
 //!
-//! `CudaMmaTf32Gemm` は `kernels_mma_tf32::mma_tf32_source()` を NVRTC
-//! コンパイル・保持し、以降はホスト側スライスを渡すだけで GPU 実行できる
-//! 境界を担う（`gemm_mma.rs::CudaMmaGemm` と同じ責務分割・同じ API 形状。
-//! `kernels_mma_tf32.rs` 冒頭コメント「位置づけ・非結線」参照）。
+//! `CudaMmaTf32Gemm` は `kernels_mma_tf32::mma_tf32_source()` を NVRTC コンパイル・保持し、
+//! ホスト側スライスを渡すだけで GPU 実行できる境界を担う（`gemm_mma.rs::CudaMmaGemm` と同じ
+//! 責務分割・API 形状。`kernels_mma_tf32.rs` 冒頭コメント「位置づけ・非結線」参照）。
 //!
-//! ホスト側形状検証は `gemm.rs::validate_gemm_dims`（`pub(crate)`）を
-//! そのまま再利用し判定ロジックを複製しない。加えて本経路固有の
-//! `cp.async` 16 バイト（f32 4 要素）整列制約・グリッド上限・K タイル
-//! 添字オーバーフロー上限を追加で検証する。
+//! ホスト側形状検証は `gemm.rs::validate_gemm_dims`（`pub(crate)`）を再利用して判定ロジックを
+//! 複製せず、本経路固有の `cp.async` 16 バイト（f32 4 要素）整列制約・グリッド上限・K タイル
+//! 添字オーバーフロー上限を追加で検証する。compute capability ゲートも
+//! `gemm_mma.rs::check_min_compute_capability`（`pub(crate)`）を再利用し、f16 mma.sync 経路
+//! （cc>=8.0）と同じ `cp.async`/`ldmatrix` 下限の真実源を共有する。
 //!
-//! compute capability ゲートは `gemm_mma.rs::check_min_compute_capability`
-//! （`pub(crate)`）を再利用する（f16 mma.sync 経路〈cc>=8.0〉と同一の
-//! `cp.async`/`ldmatrix` 命令セットが要求する下限のため、ゲート自体を
-//! 独立定義せず単一の真実源を共有する）。
-//!
-//! **#839 で凍結判断済み**: #838 の DGX Spark GB10 実機実測で数値一致
-//! 6 本中 4 本 FAIL（`m=16 n=8 k=8` で `fail_count=128/128`。TF32 精度差
-//! では説明不能な機能欠陥の疑い）となったため、#839 は本経路を不採用
-//! （凍結）と確定した。
-//!
-//! **#852 で原因調査・修正済み・ただし凍結は継続**: 原因は
-//! `kernels_mma_tf32.rs::LDSM_A_FRAG` の A フラグメント ldmatrix 象限
-//! マッピングの PTX ISA 誤読（機能欠陥）であり、修正後の実機再実測で
-//! `m=16 n=8 k=8` の FAIL 件数は 128/128 → 12/128・`mean_rel_err` は
-//! 0.97 → 8.9e-4 まで縮小した（主要な機能欠陥は解消。詳細は
-//! `docs/perf/cuda-gemm-mma-tf32-ab.md` §8）。**しかし数値一致 6 本
-//! 全 pass には至っておらず**、残存 FAIL の原因は TF32 丸め誤差・
-//! 機能欠陥のいずれとも確定していない（GPU-GPU 相互一致テストの誤差が
-//! CPU 参照比較より小さいことは、両経路が共有する TF32 丸め誤差成分の
-//! 相殺でも説明でき、TF32 丸め誤差説を反証する論拠にはならない。詳細は
-//! `docs/perf/cuda-gemm-mma-tf32-ab.md` §8.4）。再評価条件 (b)（数値一致
-//! 6 本 pass）は未充足のため凍結は継続する。凍結解除の判断・性能
-//! 再評価は #835 系の後続に委ねる。再評価条件全体は
-//! `docs/perf/cuda-gemm-mma-tf32-ab.md` §5.1 参照。
+//! **本経路は凍結中**: DGX Spark GB10 実機で数値一致 6 本中 4 本 FAIL となり不採用と確定した。
+//! 原因（`kernels_mma_tf32.rs::LDSM_A_FRAG` の ldmatrix 象限マッピングの PTX ISA 誤読）を
+//! 修正して FAIL は 128/128 → 12/128 に縮小したが、6 本全 pass には至らず残存 FAIL の原因
+//! （TF32 丸め誤差か機能欠陥か）は未確定のため凍結は継続する（詳細は
+//! `docs/perf/cuda-gemm-mma-tf32-ab.md` §5.1・§8）。凍結解除の判断・性能再評価は #835 系の後続。
 
 use std::sync::Arc;
 
@@ -68,8 +48,7 @@ pub(crate) const MMA_TF32_BLOCK_DIM: (u32, u32, u32) =
 pub struct CudaMmaTf32Gemm {
     stream: Arc<CudaStream>,
     /// capture 排他（`with_driver_call`）に使うデバイス ordinal
-    /// （codex-review P0 指摘対応・PR #1390 再々修正。`gemm.rs::
-    /// CudaGemm::ordinal` と同じ役割）。
+    /// （`gemm.rs::CudaGemm::ordinal` と同じ役割）。
     ordinal: usize,
     mma_tf32: CudaFunction,
 }
@@ -102,11 +81,9 @@ impl CudaMmaTf32Gemm {
         })
     }
 
-    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・
-    /// カーネル起動・D2H readback）を CUDA Graph capture 排他へ参加
-    /// させる（codex-review P0 指摘対応・PR #1390 再々修正。実体は
-    /// `context_cache::with_driver_call` へ委譲。`gemm.rs::CudaGemm::
-    /// with_driver_call` doc コメント参照）。
+    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・カーネル起動・D2H readback）を
+    /// CUDA Graph capture 排他へ参加させる（実体は `context_cache::with_driver_call` へ委譲。
+    /// `gemm.rs::CudaGemm::with_driver_call` doc コメント参照）。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,
@@ -116,25 +93,14 @@ impl CudaMmaTf32Gemm {
 
     /// A・B（f32）を渡すだけで GPU 実行し C（f32）を得る一括 API。
     ///
-    /// 検証順序（`gemm_mma.rs::CudaMmaGemm::run_f16` と同一設計）:
-    /// `validate_gemm_dims`（i32 積ガード含む）を常に先行させる → no-op
-    /// 形状（`m==0 || n==0 || k==0`）の早期 return → 本経路固有の
-    /// `validate_mma_tf32_alignment`／`validate_mma_tf32_grid_bounds`／
-    /// `validate_mma_tf32_k_bound`。整列検証・上限検証を no-op 判定より
-    /// 後に置く理由も同一（実際にはカーネルを起動しない形状まで誤って
-    /// 拒否しないため）。
+    /// 検証順序（`gemm_mma.rs::CudaMmaGemm::run_f16` と同一設計）: `validate_gemm_dims`
+    /// （i32 積ガード含む）を常に先行 → no-op 形状（`m==0 || n==0 || k==0`）の早期 return →
+    /// 本経路固有の `validate_mma_tf32_alignment`／`_grid_bounds`／`_k_bound`。整列・上限検証を
+    /// no-op 判定より後に置くのは、起動しない形状まで誤って拒否しないため。
     ///
-    /// **ゼロ次元形状の契約**（#853 で明文化。他バックエンドの同契約と
-    /// 整合）: `m==0 || n==0` はカーネル起動なしで `Ok(空 Vec)` を返す。
-    /// `k==0` はカーネル起動なしで `Ok(vec![0.0; m*n])`（GEMM 契約: K
-    /// ループが空なら結果はゼロ行列）を返す。いずれの場合も
-    /// `validate_gemm_dims` が先行するため、no-op 形状でも
-    /// `a.len()==m*k`・`b.len()==k*n` の厳密一致（0 要素を含む）が必要
-    /// — 呼び出し側が空スライスを渡してよいのは対応する次元が実際に 0
-    /// のときだけであり、例えば `k==0` の no-op でも `n>0` なら `b` は
-    /// `k*n==0` 要素、`m>0` なら `a` は `m*k==0` 要素という具合に、他の
-    /// 次元の値に関わらず「その次元の積」で決まる長さを満たす必要が
-    /// ある（`tests/gemm_mma_tf32.rs::
+    /// ゼロ次元形状の契約: `m==0 || n==0` は起動なしで `Ok(空 Vec)`、`k==0` は起動なしで
+    /// `Ok(vec![0.0; m*n])`。`validate_gemm_dims` が先行するため no-op 形状でも
+    /// `a.len()==m*k`・`b.len()==k*n` の厳密一致が必要（`tests/gemm_mma_tf32.rs::
     /// mma_tf32_zero_dim_shape_returns_empty_without_launch` 参照）。
     pub fn run_tf32(
         &self,
@@ -168,10 +134,8 @@ impl CudaMmaTf32Gemm {
     /// カーネル実行を分離する。`gemm_mma.rs::CudaMmaGemm::upload_f16` と
     /// 同じ理由）。
     ///
-    /// 戻り値は生の `CudaSlice<f32>` ではなく [`GuardedSlice<f32>`]
-    /// （codex-review P0 指摘対応・PR #1390 再々修正。理由は
-    /// `gemm.rs::CudaGemm::upload_f32` ドキュメンテーションコメント
-    /// 参照）。
+    /// 戻り値は生の `CudaSlice<f32>` ではなく [`GuardedSlice<f32>`]（理由は
+    /// `gemm.rs::CudaGemm::upload_f32` ドキュメンテーションコメント参照）。
     pub fn upload_f32(
         &self,
         a: &[f32],
@@ -199,37 +163,20 @@ impl CudaMmaTf32Gemm {
         })
     }
 
-    /// デバイス常駐済みの A/B/C バッファに対してカーネルをストリームへ
-    /// 非同期投入する（H2D/D2H を含まない「GPU 実行のみ」の区間）。
+    /// デバイス常駐済みの A/B/C バッファに対してカーネルをストリームへ非同期投入する
+    /// （H2D/D2H を含まない「GPU 実行のみ」の区間）。
     ///
-    /// 非同期投入契約（イシュー #1013）: 本関数は完了を待たない。完了
-    /// 保証は呼び出し元の次の同期点（`download_f32` 等）に委ねる。
+    /// 非同期投入契約: 本関数は完了を待たない。完了保証は呼び出し元の次の同期点
+    /// （`download_f32` 等）に委ねる。
     ///
-    /// safe な公開 API であるため、呼び出し元の事前検証に依存せず本関数
-    /// 自身が `run_tf32` と同じ形状検証（`validate_gemm_dims`・
-    /// `validate_mma_tf32_alignment`・`validate_mma_tf32_grid_bounds`・
-    /// `validate_mma_tf32_k_bound`）およびデバイスバッファ長検証
-    /// （`a_dev`/`b_dev`/`c_dev`）を行う（`gemm_mma.rs::CudaMmaGemm::
-    /// launch_f16` ドキュメンテーションコメント「PR #349 codex-review
-    /// 指摘 P0」と同一方針）。
+    /// safe な公開 API のため、呼び出し元の事前検証に依存せず `run_tf32` と同じ形状検証
+    /// （`validate_gemm_dims`・`validate_mma_tf32_alignment`・`validate_mma_tf32_grid_bounds`・
+    /// `validate_mma_tf32_k_bound`）とデバイスバッファ長検証（`a_dev`/`b_dev`/`c_dev`）を行う。
     ///
-    /// no-op 形状（`m == 0 || n == 0 || k == 0`）は `run_tf32` と同じ
-    /// 契約で処理する（PR #823 codex-review P1 是正）: `run_tf32` は
-    /// no-op 判定をカーネル起動前に済ませ `launch_tf32` を呼ばずに
-    /// return するため、`run_tf32` 経由では本関数までゼロ形状が到達
-    /// しない。しかし本関数は「本経路固有の 3 検証（整列・グリッド・K
-    /// 上限）が no-op 判定より後に来る」ことを保証する唯一の場所ではなく、
-    /// `run_tf32` を経由しない直接呼び出し（テスト・ベンチマーク。構造体
-    /// ドキュメンテーションコメント「本番結線なし」参照）にも safe な
-    /// 公開 API として同一契約を守る必要がある。`m == 0 || n == 0` は
-    /// `mma_tf32_launch_config` がゼロの grid 次元（`div_ceil(0, BM/BN)
-    /// == 0`）を生成し空グリッド起動（no-op）になるため検証・起動を
-    /// 経ずに成功として早期 return する。`k == 0` は m,n > 0 のまま
-    /// カーネルを起動すると K ループが一度も走らず `c_dev` の既存内容
-    /// （呼び出し元がゼロ初期化していない場合は未定義）を GEMM の結果
-    /// （ゼロ行列）へ更新しないため、`memset_zeros` で明示的にゼロ化
-    /// してから return する（`run_tf32` の `vec![0.0f32; ...]` 一括
-    /// API 版と同じ契約をデバイス常駐バッファ版で再現する）。
+    /// no-op 形状（`m == 0 || n == 0 || k == 0`）は、直接呼び出しにも `run_tf32` と同じ契約を守る:
+    /// - `m == 0 || n == 0`: 空グリッド起動になるため検証・起動を経ずに成功として早期 return する。
+    /// - `k == 0`: K ループが走らず `c_dev` の既存内容が更新されないため、`memset_zeros` で
+    ///   明示的にゼロ化してから return する（GEMM の結果はゼロ行列）。
     pub fn launch_tf32(
         &self,
         a_dev: &GuardedSlice<f32>,
@@ -239,12 +186,9 @@ impl CudaMmaTf32Gemm {
         n: u32,
         k: u32,
     ) -> Result<(), CudaError> {
-        // codex-review P0 指摘対応（PR #1390 再々修正）: `Self::
-        // with_driver_call` で `launch_mma_tf32_family`（共有起動本体）
-        // 呼び出しを capture 排他へ参加させる。`GuardedSlice::as_raw`／
-        // `as_raw_mut`（crate 内部限定）は `memory.rs::GuardedSlice`
-        // ドキュメンテーションコメント「公開アクセス面」参照
-        // （codex-review P0 再指摘対応・PR #1390 再々々修正）。
+        // `Self::with_driver_call` で `launch_mma_tf32_family`（共有起動本体）呼び出しを capture
+        // 排他へ参加させる。`GuardedSlice::as_raw`／`as_raw_mut`（crate 内部限定）は
+        // `memory.rs::GuardedSlice` ドキュメンテーションコメント「公開アクセス面」参照。
         self.with_driver_call(|| {
             launch_mma_tf32_family(
                 &self.stream,
@@ -261,18 +205,14 @@ impl CudaMmaTf32Gemm {
 
     /// C をデバイス→ホストへ転送する（`run_tf32` の D2H 部分の切り出し）。
     ///
-    /// 同期点（#1013）: 常駐 `launch_tf32` は非同期投入のみで完了を待たない
-    /// ため、本関数が readback ヘルパー経由で完了を確定する。codex-review
-    /// P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call` で
-    /// capture 排他へ参加させる。
+    /// 同期点: 常駐 `launch_tf32` は非同期投入のみで完了を待たないため、本関数が readback
+    /// ヘルパー経由で完了を確定する。`Self::with_driver_call` で capture 排他へ参加させる。
     pub fn download_f32(&self, c_dev: &GuardedSlice<f32>) -> Result<Vec<f32>, CudaError> {
         self.with_driver_call(|| crate::memory::readback(&self.stream, c_dev.as_raw()))
     }
 
-    /// ストリームの完了を明示的に待つ（イシュー #1013。
-    /// `gemm.rs::CudaGemm::synchronize` と同じ理由の公開 API）。
-    /// codex-review P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call`
-    /// で capture 排他へ参加させる。
+    /// ストリームの完了を明示的に待つ（`gemm.rs::CudaGemm::synchronize` と同じ理由の公開 API）。
+    /// `Self::with_driver_call` で capture 排他へ参加させる。
     pub fn synchronize(&self) -> Result<(), CudaError> {
         self.with_driver_call(|| Ok(self.stream.synchronize()?))
     }
@@ -313,14 +253,8 @@ pub(crate) fn launch_mma_tf32_family(
         return Ok(());
     }
     if k == 0 {
-        // `memset_zeros` は非同期発行のみに留める（イシュー #1013
-        // で本関数（常駐 API）の契約を「非同期投入のみ。完了保証は
-        // 呼び出し元の次の同期点（`download_f32`／`MemoryOps::
-        // download`／明示 `synchronize`）に委ねる」へ統一した。PR #823
-        // codex-review 指摘（旧: この早期 return パスが `synchronize`
-        // を呼ばずに戻っていたレース）は、単一ストリームの FIFO 順序
-        // 保証により後続の同期点が本 `memset_zeros` を含む全ての先行
-        // 投入を合わせて待つため、契約変更後も再発しない
+        // `memset_zeros` は非同期発行のみ（本関数の契約は「非同期投入のみ。完了保証は呼び出し元の
+        // 次の同期点に委ねる」）。単一ストリームの FIFO 順序により後続の同期点が先行投入も待つ
         // （`transpose.rs` の同型分岐と同じ判断。設計文書 §3〜§4）。
         stream.memset_zeros(c_dev)?;
         return Ok(());

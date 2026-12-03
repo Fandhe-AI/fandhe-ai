@@ -1,43 +1,27 @@
-//! 最近傍リサンプリング（`torch.nn.functional.interpolate
-//! (mode='nearest')` 相当。イシュー #1757）の CUDA C カーネルソース
-//! （NVRTC 実行時コンパイル用の静的文字列）。
+//! 最近傍リサンプリング（`torch.nn.functional.interpolate(mode='nearest')` 相当。イシュー #1757）の
+//! CUDA C カーネルソース（NVRTC 実行時コンパイル用の静的文字列）。
 //!
-//! `interpolate.rs`（呼び出し元）は本モジュールの定数を
-//! `nvrtc::compile_ptx` に渡し `CudaFunction` を得る。
-//! `kernels_constant_pad.rs`（#1756 相当テンプレート）と同じ理由で
-//! ソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む（ビルド時に
-//! nvcc/CUDA ヘッダを一切要求しない。「CUDA toolkit 非搭載環境でも
-//! `cargo build --workspace` が成立する」契約を維持する。
+//! `interpolate.rs`（呼び出し元）は本モジュールの定数を `nvrtc::compile_ptx` に渡し `CudaFunction` を
+//! 得る。`kernels_constant_pad.rs` と同じ理由でソースを `nvcc` 事前コンパイルせず文字列のまま埋め込む
+//! （「CUDA toolkit 非搭載環境でも `cargo build --workspace` が成立する」契約。
 //! `.claude/rules/deps-policy.md`）。
 //!
-//! CPU 参照実装（`backend-cpu::interpolate`）と同じ意味論——出力の各
-//! 要素は対応する入力の単一要素をそのままコピーする添字演算のみで
-//! 決まる（算術を含まない）ため、数値契約は 3 バックエンド間
-//! **bit 完全一致**（`.claude/rules/coding-rust.md` 数値契約節参照）。
+//! CPU 参照実装（`backend-cpu::interpolate`）と同じ意味論で、出力の各要素は対応する入力の単一要素の
+//! コピー（算術を含まない）のため、数値契約は 3 バックエンド間 **bit 完全一致**
+//! （`.claude/rules/coding-rust.md` 数値契約節）。rank 可変の shape は、出力位置ごとの座標を
+//! 末尾軸から `%`／`/=` で剥がして即座に使うスカラー変数だけで扱い、座標配列を保持しない
+//! （rank に上限を設けない）。添字演算はすべて `long long`（`i32::MAX` 近傍のオーバーフロー回避）。
 //!
-//! `kernels_constant_pad.rs` と同じく、rank 可変の shape を固定長
-//! ローカル配列に頼らず扱うため、出力位置ごとの座標を「末尾軸から
-//! `%`／`/=` で剥がして即座に使う」一過性のスカラー変数だけで処理し、
-//! 座標配列を一切保持しない（rank に上限を設けない設計）。添字演算は
-//! すべて `long long`（イシュー #1675 の教訓と同じ理由。`i32::MAX`
-//! 近傍でのオーバーフロー回避）。
-//!
-//! [`INTERPOLATE_NEAREST_F32`]（`interpolate_nearest_f32`）: 出力位置
-//! 1 個 = 1 スレッド。`idx`（出力 flat 添字）を `out_shape`（行優先の
-//! 各軸サイズ配列。`rank` 要素）で末尾軸から剥がしながら各軸座標 `c`
-//! を得て、`a >= rank - spatial_rank`（空間軸）なら
-//! `src_c = (c * in_shape[a]) / out_shape[a]`（整数除算。ゼロ除算は
-//! ホスト側 `interpolate_out_shape` が事前拒否済み）・そうでなければ
-//! `src_c = c` として `in_strides` へ畳み込み `input` 側の読み出し
-//! 位置を得る。`src_c` は数学的に `[0, in_shape[a])` の範囲内が保証
-//! されるが、REQ-8 の縦深防御として `min(src_c, in_shape[a]-1)` を
-//! 明示的に取る。
+//! [`INTERPOLATE_NEAREST_F32`]（`interpolate_nearest_f32`）: 出力位置 1 個 = 1 スレッド。`idx` を
+//! `out_shape` で末尾軸から剥がして各軸座標 `c` を得て、空間軸（`a >= rank - spatial_rank`）なら
+//! `src_c = (c * in_shape[a]) / out_shape[a]`（整数除算。ゼロ除算はホスト側 `interpolate_out_shape` が
+//! 事前拒否済み）・そうでなければ `src_c = c` として `in_strides` へ畳み込み読み出し位置を得る。
+//! `src_c` は数学的に範囲内だが、縦深防御として `min(src_c, in_shape[a]-1)` を取る。
 //!
 //! # REQ-8（カーネル境界検査規約）
 //!
-//! `if (idx < numel)` を維持する（グリッドがちょうど割り切れない場合の
-//! 末尾ブロック対策）。ベクトル化ロード等の最適化は本イシューでは
-//! 適用しない（`.claude/rules/coding-rust.md`）。
+//! `if (idx < numel)` を維持する（グリッドが割り切れない場合の末尾ブロック対策）。ベクトル化
+//! ロード等の最適化は適用しない（`.claude/rules/coding-rust.md`）。
 
 /// 1 スレッドブロックあたりのスレッド数（`kernels_constant_pad::
 /// CONSTANT_PAD_BLOCK_DIM` と同じ値・同じ理由）。

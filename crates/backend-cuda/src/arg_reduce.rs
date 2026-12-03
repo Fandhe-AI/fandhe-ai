@@ -1,24 +1,17 @@
-//! `argmax`／`argmin`（`torch.argmax`／`torch.argmin` 相当）の CUDA
-//! 起動 API（NVRTC コンパイル・保持・実行。イシュー #1948・親イシュー
-//! #1947）。
+//! `argmax`／`argmin`（`torch.argmax`／`torch.argmin` 相当）の CUDA 起動 API
+//! （NVRTC コンパイル・保持・実行）。
 //!
-//! `reduce.rs::CudaReduce`（`sum`／`max`／`min`）とは別のハンドル
-//! （[`CudaArgReduce`]）として分離する: `CudaReduce::new` は既に 12
-//! カーネルを一括 NVRTC コンパイルしており（`init_cost_diag` 系テストの
-//! 対象）、ここへ argmax/argmin 6 カーネンルを相乗りさせると `sum`／
-//! `max`／`min` の初回呼び出しコストを後退させうるため（`scan.rs` が
-//! `reduce.rs` と別ハンドルに分離しているのと同じ理由）。
-//! `ops.rs::CudaBackendOps::argmax`／`argmin` から
-//! `context_cache::cached_arg_reduce` 経由で呼ばれる。
+//! `reduce.rs::CudaReduce` とは別ハンドル（[`CudaArgReduce`]）にする。`CudaReduce::new` は
+//! 既に 12 カーネルを一括コンパイルしており（`init_cost_diag` 系テストの対象）、argmax/argmin
+//! 6 カーネルを相乗りさせると `sum`／`max`／`min` の初回コストが増えるため（`scan.rs` も同じ理由）。
+//! `ops.rs::CudaBackendOps::argmax`／`argmin` から `context_cache::cached_arg_reduce` 経由で呼ぶ。
 //!
-//! `validate_i32_bound`／`validate_axis_layout`（`i32::MAX` 収容・
-//! `outer*axis_len*inner == a.len()` 検査）は `reduce.rs` の実装を
-//! `pub(crate)` として再利用する（複製しない）。
+//! `validate_i32_bound`／`validate_axis_layout` は `reduce.rs` の実装を `pub(crate)` で再利用する。
 //!
 //! # 走査契約・NaN 判定・全軸縮約のチャンク分割方式
 //!
-//! `kernels_arg_reduce.rs` モジュール doc が正（本ファイルはその起動
-//! パラメータ〈[`arg_all_plan`]〉のみを担う）。
+//! `kernels_arg_reduce.rs` モジュール doc が正（本ファイルはその起動パラメータ
+//! 〈[`arg_all_plan`]〉のみを担う）。
 
 use std::sync::Arc;
 
@@ -64,24 +57,15 @@ fn validate_i32_bound(value: usize, name: &str) -> Result<i32, CudaError> {
     })
 }
 
-/// `a * b`（例: 単一軸縮約の出力要素数 `total_out = outer * inner`）を
-/// 検証しつつ計算する（PR #2005 の codex／Cursor Bugbot 指摘の是正:
-/// `outer`／`inner` 個別は [`validate_i32_bound`] の上限内でも、積が
-/// `i32::MAX` を超えるケース——例 `[65536, 1, 32768]` を `dim=1` で
-/// 縮約すると `total_out = 65536 * 32768 = 2^31`——が
-/// `reduce.rs::validate_axis_layout` 経由の `InvalidReduceShape`
-/// 〈`ShapeMismatch` へ写像〉としてしか検出されず、ホスト
-/// フォールバックが効かなかった）。
+/// `a * b`（例: 単一軸縮約の出力要素数 `total_out = outer * inner`）を検証しつつ計算する。
 ///
-/// 積を `usize` として表現できない場合（`checked_mul` が `None`。
-/// 現実的なテンソル形状では到達しない真の形状不正）は
-/// [`CudaError::InvalidReduceShape`]（`reduce.rs::validate_axis_layout`
-/// の同型オーバーフロー検査と同じ variant・同じ `ops.rs::
-/// map_reduce_error` の `ShapeMismatch` 写像）を返す。積が `usize` で
-/// 表現できるがカーネル引数 `int` 型の範囲（`i32::MAX`）を超える場合
-/// （このカーネル実装の容量超過）は [`CudaError::
-/// ArgReduceSizeLimitExceeded`] を返し `Unsupported` 経由でホスト
-/// フォールバックへ委ねる。
+/// `outer`／`inner` 個別が [`validate_i32_bound`] の上限内でも積が `i32::MAX` を超えうる
+/// （例 `[65536, 1, 32768]` を `dim=1` で縮約すると `2^31`）。
+///
+/// - 積が `usize` で表現できない（`checked_mul` が `None`。真の形状不正）場合は
+///   [`CudaError::InvalidReduceShape`]（`ShapeMismatch` へ写像）。
+/// - `usize` で表現できてもカーネル引数 `int` の範囲（`i32::MAX`）を超える（容量超過）場合は
+///   [`CudaError::ArgReduceSizeLimitExceeded`]。`Unsupported` 経由でホストフォールバックへ委ねる。
 fn validate_i32_bound_product(a: usize, b: usize, name: &str) -> Result<usize, CudaError> {
     let product = a
         .checked_mul(b)
@@ -461,9 +445,7 @@ mod tests {
     use fandhe_ai_tensor_core::Tensor;
 
     // ------------------------------------------------------------------
-    // `validate_i32_bound` の分類検証（PR #2005 Cursor Bugbot 指摘の
-    // 回帰テスト。GPU 不要・巨大バッファは確保せず値そのものだけを
-    // 検証する）
+    // `validate_i32_bound` の分類検証（GPU 不要・巨大バッファは確保せず値そのものだけを検証する）
     // ------------------------------------------------------------------
 
     #[test]
@@ -484,10 +466,8 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // `validate_i32_bound_product` の分類検証（同じ codex／Cursor Bugbot
-    // 追加指摘の回帰テスト。`outer`／`inner` 個別は `i32::MAX` 以内でも
-    // 積〈単一軸縮約の出力要素数 `total_out`〉が超過するケースを
-    // `ArgReduceSizeLimitExceeded` として切り出せることを検証する）
+    // `validate_i32_bound_product` の分類検証（`outer`／`inner` 個別は `i32::MAX` 以内でも
+    // 積〈`total_out`〉が超過するケースが `ArgReduceSizeLimitExceeded` になること）
     // ------------------------------------------------------------------
 
     #[test]

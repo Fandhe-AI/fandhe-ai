@@ -27,17 +27,12 @@ use crate::nvrtc::compile_ptx;
 
 /// WMMA f16 経路が要求する compute capability の下限（major）。
 ///
-/// 設計メモ（`docs/cuda-tensor-core-design.md` 7 節）が記す「WMMA f16 経路は
-/// compute capability 7.0 以降で有効化可能」を実装した契約を、
-/// `fandhe_ai_tensor_core::dispatch::CUDA_WMMA_MIN_CC`（ディスパッチ規則側の正本
-/// 定数。`docs/dispatch-rules-design.md` §3.2「閾値定数は 1 箇所に集約
-/// する」）の major 値からそのまま導出する。#68 レビュー指摘: 本クレート
-/// 側で独立した定数を持つと #69（TASK-11.2c・閾値実測再確定）で片方のみ
-/// 更新した際に判定不整合が生じうるため、値を複製せず参照する形へ変更
-/// した。`CudaWmmaGemm::new` はこの下限を NVRTC コンパイル前に検査し、
-/// 満たさない場合は `CudaError::TensorCoreUnsupported` を返す
-/// （フォールバック判断自体は TASK-11.2／#66 のディスパッチ規則側の
-/// 責務）。
+/// 設計メモ（`docs/cuda-tensor-core-design.md` 7 節）の「compute capability 7.0 以降で有効化可能」
+/// を、`fandhe_ai_tensor_core::dispatch::CUDA_WMMA_MIN_CC`（ディスパッチ規則側の正本定数。
+/// `docs/dispatch-rules-design.md` §3.2）の major 値からそのまま導出する。本クレート側で独立した
+/// 定数を持つと閾値更新時に判定不整合が生じうるため、値を複製せず参照する。`CudaWmmaGemm::new` は
+/// この下限を NVRTC コンパイル前に検査し、満たさない場合は `CudaError::TensorCoreUnsupported` を
+/// 返す（フォールバック判断自体はディスパッチ規則側の責務）。
 const MIN_COMPUTE_CAPABILITY_MAJOR: i32 = fandhe_ai_tensor_core::dispatch::CUDA_WMMA_MIN_CC.0;
 
 /// `kernels_wmma::WMMA_TILE` に 1:1 対応するブロック次元。
@@ -63,26 +58,19 @@ const WMMA_OPT_BLOCK_DIM: (u32, u32, u32) = (kernels_wmma_opt::WMMA_F16_OPT_THRE
 pub struct CudaWmmaGemm {
     stream: Arc<CudaStream>,
     /// capture 排他（`with_driver_call`）に使うデバイス ordinal
-    /// （codex-review P0 指摘対応・PR #1390 再々修正。`gemm.rs::
-    /// CudaGemm::ordinal` と同じ役割）。
+    /// （`gemm.rs::CudaGemm::ordinal` と同じ役割）。
     ordinal: usize,
     wmma_f16: CudaFunction,
-    /// TASK-11.1d（#63）で追加。共有メモリ・タイル最適化版 f16 WMMA
-    /// カーネル（`kernels_wmma_opt::wmma_f16_opt_source()`）のコンパイル済みハンドル。
-    /// `gemm.rs::CudaGemm::wmma_tf32_opt` と同じ理由（コンパイル失敗しうる
-    /// 環境が `wmma_f16`〈基本版〉より広い）で `Option` にし、失敗を
-    /// `new` の早期 return に合流させない。`run_f16` はこちらが `Some` なら
-    /// 優先的に使い、`None` なら `wmma_f16`（基本版）へ自動フォールバック
-    /// する。
+    /// 共有メモリ・タイル最適化版 f16 WMMA カーネル（`kernels_wmma_opt::wmma_f16_opt_source()`）の
+    /// コンパイル済みハンドル。`gemm.rs::CudaGemm::wmma_tf32_opt` と同じ理由（コンパイル失敗しうる
+    /// 環境が `wmma_f16`〈基本版〉より広い）で `Option` にし、失敗を `new` の早期 return に合流させない。
+    /// `run_f16` は `Some` なら優先的に使い、`None` なら `wmma_f16`（基本版）へ自動フォールバックする。
     wmma_f16_opt: Option<CudaFunction>,
-    /// TASK-11.1e（#64）で追加。`wmma_f16_opt` のコンパイル・ロードが
-    /// 失敗した場合の理由を退避する（`gemm.rs::CudaGemm::wmma_tf32_opt_error`
-    /// と同じ設計判断。PR #256 レビュー指摘「opt 経路の可用性を断定せず
-    /// 計測すると基本版へのサイレントフォールバックで green になりうる」
-    /// を f16 側にも適用し、実機実測テスト
-    /// （`tests/tensor_core_real_device.rs`）が「どのカーネル変種を
-    /// 測ったか」を記録できるようにする）。opt カーネルが利用可能な場合は
-    /// `None`。
+    /// `wmma_f16_opt` のコンパイル・ロードが失敗した場合の理由を退避する
+    /// （`gemm.rs::CudaGemm::wmma_tf32_opt_error` と同じ設計判断。opt 経路の可用性を断定せず
+    /// 計測するとサイレントフォールバックで green になりうるため、実機実測テスト
+    /// （`tests/tensor_core_real_device.rs`）が「どのカーネル変種を測ったか」を記録できるようにする）。
+    /// opt カーネルが利用可能な場合は `None`。
     wmma_f16_opt_error: Option<String>,
 }
 
@@ -119,12 +107,10 @@ impl CudaWmmaGemm {
             .load_module(ptx)?
             .load_function("gemm_wmma_f16")?;
 
-        // TASK-11.1d（#63）: `kernels_wmma_opt::wmma_f16_opt_source()` の不変条件
-        // （ブロックタイルが warp タイルの倍数・スレッド数が warp 数×32 に
-        // 一致・warp タイルが fragment 辺の 2 倍・パディング行幅が half の
-        // `ldm` 制約〈8 の倍数〉を満たす）をコンパイル時 const アサーション
-        // で機械検査する（`gemm.rs::CudaGemm::new` の TF32 opt 側と同じ方針。
-        // レビュー指摘 #62 の踏襲）。
+        // `kernels_wmma_opt::wmma_f16_opt_source()` の不変条件（ブロックタイルが warp タイルの倍数・
+        // スレッド数が warp 数×32 に一致・warp タイルが fragment 辺の 2 倍・パディング行幅が half の
+        // `ldm` 制約〈8 の倍数〉を満たす）をコンパイル時 const アサーションで機械検査する
+        // （`gemm.rs::CudaGemm::new` の TF32 opt 側と同じ方針）。
         const _: () = assert!(
             kernels_wmma_opt::WMMA_F16_OPT_BLOCK_M
                 .is_multiple_of(kernels_wmma_opt::WMMA_F16_OPT_WARP_TILE)
@@ -152,15 +138,11 @@ impl CudaWmmaGemm {
         // は `new` の早期 return に合流させない（`Self::wmma_f16_opt`
         // フィールドのドキュメンテーションコメント参照）。失敗理由は
         // `wmma_f16_opt_error` へ退避し、`wmma_f16_opt_unavailable_reason`
-        // 経由でテストから参照できるようにする（`gemm.rs::CudaGemm::new`
-        // の TF32 opt 側と同じ分岐構造）。**一方、`load_module`/
-        // `load_function` 経由の sticky な `CudaError::Driver` のみは
-        // フォールバック対象外**であり `Self::new` 自体の `Err` として
-        // 呼び出し元（`gemm_auto.rs::CudaGemmAuto::new`）へ伝播する
-        // （codex-review P0 指摘・PR #1797。基本版 `wmma_f16` の構築
-        // 失敗〈上の `?` 経由〉と同じ扱いへ揃え、opt 版だけ sticky
-        // エラーを吸収して `with_driver_call` が観測できないまま
-        // 先へ進む抜け道を塞ぐ）。
+        // 経由でテストから参照できるようにする（`gemm.rs::CudaGemm::new` の TF32 opt 側と同じ
+        // 分岐構造）。**一方、`load_module`/`load_function` 経由の sticky な `CudaError::Driver`
+        // のみはフォールバック対象外**であり `Self::new` 自体の `Err` として呼び出し元
+        // （`gemm_auto.rs::CudaGemmAuto::new`）へ伝播する（基本版 `wmma_f16` の構築失敗と同じ扱い。
+        // opt 版だけ sticky エラーを吸収して `with_driver_call` が観測できないまま進む抜け道を塞ぐ）。
         let (wmma_f16_opt, wmma_f16_opt_error) = match compile_wmma_f16_opt(device, arch) {
             Ok(func) => (Some(func), None),
             Err(CudaError::Driver(e)) if context_cache::is_sticky_driver_error(&e) => {
@@ -178,11 +160,9 @@ impl CudaWmmaGemm {
         })
     }
 
-    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・
-    /// カーネル起動・D2H readback）を CUDA Graph capture 排他へ参加
-    /// させる（codex-review P0 指摘対応・PR #1390 再々修正。実体は
-    /// `context_cache::with_driver_call` へ委譲。`gemm.rs::CudaGemm::
-    /// with_driver_call` doc コメント参照）。
+    /// `Self` の公開 driver 呼び出し系メソッド（H2D 転送・確保・カーネル起動・D2H readback）を
+    /// CUDA Graph capture 排他へ参加させる（実体は `context_cache::with_driver_call` へ委譲。
+    /// `gemm.rs::CudaGemm::with_driver_call` doc コメント参照）。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,
@@ -211,27 +191,19 @@ impl CudaWmmaGemm {
         self.wmma_f16_opt_error.as_deref()
     }
 
-    /// f16 WMMA GEMM を実行する。C = A @ B（`m x k` @ `k x n`）。入出力は
-    /// `half::f16`、GPU 内部アキュムレートは f32
-    /// （`kernels_wmma::WMMA_F16` 参照。数値契約は `CudaGemm::run_naive_f16`
-    /// と同一。`kernels_wmma.rs` 冒頭ドキュメントコメント「数値契約」参照）。
+    /// f16 WMMA GEMM を実行する。C = A @ B（`m x k` @ `k x n`）。入出力は `half::f16`、
+    /// GPU 内部アキュムレートは f32（数値契約は `CudaGemm::run_naive_f16` と同一。
+    /// `kernels_wmma.rs` 冒頭ドキュメンテーションコメント「数値契約」参照）。
     ///
-    /// ホスト側形状検証（`validate_gemm_dims`）を naive／tiled 経路と
-    /// 共有する（`gemm.rs` 参照）。グリッド次元は `kernels_wmma::WMMA_TILE`
-    /// 単位の `div_ceil` で構築し、末尾タイルの余剰はカーネル内 REQ-8
-    /// 境界チェック（`kernels_wmma.rs` 参照）に委ねる。
+    /// ホスト側形状検証（`validate_gemm_dims`）は naive／tiled 経路と共有する。グリッド次元は
+    /// `kernels_wmma::WMMA_TILE` 単位の `div_ceil` で構築し、末尾タイルの余剰はカーネル内 REQ-8
+    /// 境界チェックに委ねる。`gemm.rs::launch_config`（1 スレッド = C の 1 要素の起動モデル）は
+    /// 1 ブロック = 1 warp = `WMMA_TILE x WMMA_TILE` 要素の WMMA には使えないため再利用しない。
     ///
-    /// `gemm.rs::launch_config` は 1 スレッド = C の 1 要素という naive／
-    /// tiled の起動モデル前提であり、1 ブロック = 1 warp = `WMMA_TILE x
-    /// WMMA_TILE` 要素という WMMA の起動モデルとは異なるため再利用しない
-    /// （本関数専用のグリッド計算を用いる）。
-    ///
-    /// **TASK-11.1d（#63）フォールバック方針**: 共有メモリ・タイル最適化版
-    /// （`Self::wmma_f16_opt`）が `new` 時点でコンパイル・ロードに成功
-    /// していれば、そちらを優先的に使用する。`None` の場合は基本版
-    /// （`Self::wmma_f16`）へ自動フォールバックし、公開シグネチャ・
-    /// 呼び出し側の挙動は変えない（`gemm.rs::CudaGemm::run_wmma_tf32` と
-    /// 同じ設計判断）。
+    /// **フォールバック方針**: 共有メモリ・タイル最適化版（`Self::wmma_f16_opt`）が `new` 時点で
+    /// コンパイル・ロードに成功していればそちらを優先し、`None` なら基本版（`Self::wmma_f16`）へ
+    /// 自動フォールバックする。公開シグネチャ・呼び出し側の挙動は変わらない
+    /// （`gemm.rs::CudaGemm::run_wmma_tf32` と同じ設計判断）。
     pub fn run_f16(
         &self,
         a: &[f16],
@@ -244,8 +216,7 @@ impl CudaWmmaGemm {
 
         // gemm.rs::run_f32_kernel/run_f16_kernel と同一の根拠（該当コメント
         // 参照）: m==0/n==0 はカーネル起動自体を回避する no-op 形状。
-        // 0 次元 grid の起動は CUDA ドライバが拒否するため（Cursor Bugbot
-        // 指摘 #240 と同種の防御）。
+        // 0 次元 grid の起動は CUDA ドライバが拒否するため。
         if m == 0 || n == 0 {
             return Ok(Vec::new());
         }
@@ -275,10 +246,8 @@ impl CudaWmmaGemm {
     /// 呼ぶ契約）。
     #[allow(clippy::too_many_arguments)]
     ///
-    /// codex-review P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call`
-    /// で本体（H2D・確保・起動・readback）全体を capture 排他へ参加
-    /// させる（`gemm.rs::CudaGemm::run_f32_kernel` と同じ「1 回の呼び出し
-    /// にまとめて包む」方式）。
+    /// `Self::with_driver_call` で本体（H2D・確保・起動・readback）全体を capture 排他へ参加
+    /// させる（`gemm.rs::CudaGemm::run_f32_kernel` と同じ「1 回の呼び出しにまとめて包む」方式）。
     fn launch_f16_kernel(
         &self,
         func: &CudaFunction,
@@ -327,17 +296,13 @@ impl CudaWmmaGemm {
         })
     }
 
-    /// A・B（f16）をホスト→デバイスへ転送する（`run_f16` の H2D 部分の
-    /// 切り出し。`gemm_mma.rs::CudaMmaGemm::upload_f16` ・
-    /// `gemm.rs::CudaGemm::upload_f32` と同じ理由でベンチマークが転送と
-    /// カーネル実行を分離できるよう公開する。PR #349 codex-review 指摘
-    /// P1 対応。`gemm.rs::upload_f32` ドキュメンテーションコメント
-    /// 「PyTorch 参照計測」参照）。
+    /// A・B（f16）をホスト→デバイスへ転送する（`run_f16` の H2D 部分の切り出し。
+    /// `gemm_mma.rs::CudaMmaGemm::upload_f16`・`gemm.rs::CudaGemm::upload_f32` と同じ理由で、
+    /// ベンチマークが転送とカーネル実行を分離できるよう公開する。`gemm.rs::upload_f32`
+    /// ドキュメンテーションコメント「PyTorch 参照計測」参照）。
     ///
-    /// 戻り値は生の `CudaSlice<f16>` ではなく [`GuardedSlice<f16>`]
-    /// （codex-review P0 指摘対応・PR #1390 再々修正。理由は
-    /// `gemm.rs::CudaGemm::upload_f32` ドキュメンテーションコメント
-    /// 参照）。
+    /// 戻り値は生の `CudaSlice<f16>` ではなく [`GuardedSlice<f16>`]（理由は
+    /// `gemm.rs::CudaGemm::upload_f32` ドキュメンテーションコメント参照）。
     pub fn upload_f16(
         &self,
         a: &[f16],
@@ -373,15 +338,12 @@ impl CudaWmmaGemm {
     /// する（`run_f16` と同一の選択ロジック `self.wmma_f16_opt.is_some()`
     /// を用いる）。
     ///
-    /// safe な公開 API であるため、呼び出し元の事前検証（`run_f16` と同じ
-    /// `validate_gemm_dims`）に依存せず、本関数自身がホスト側形状検証
-    /// および `a_dev`/`b_dev`/`c_dev` のデバイスバッファ長検証を行う
-    /// （PR #349 codex-review 指摘 P0。`gemm.rs::launch_tiled_f32` の
-    /// ドキュメンテーションコメント参照。`run_f16` の m==0/n==0/k==0
-    /// 早期 return はここでは適用しない — 呼び出し元がゼロ次元を渡した
-    /// 場合は 0 要素グリッド起動を CUDA ドライバが拒否する形でエラーに
-    /// なるが、`validate_gemm_dims` は m/n/k=0 を有効な形状として許容する
-    /// ため、この経路の安全性はカーネル起動自体の失敗に委ねられる）。
+    /// safe な公開 API であるため、呼び出し元の事前検証（`run_f16` と同じ `validate_gemm_dims`）
+    /// に依存せず、本関数自身がホスト側形状検証および `a_dev`/`b_dev`/`c_dev` のデバイスバッファ長
+    /// 検証を行う（`gemm.rs::launch_tiled_f32` のドキュメンテーションコメント参照）。`run_f16` の
+    /// m==0/n==0/k==0 早期 return はここでは適用しない。ゼロ次元は 0 要素グリッド起動を CUDA
+    /// ドライバが拒否してエラーになる（`validate_gemm_dims` は m/n/k=0 を許容するため、この経路の
+    /// 安全性はカーネル起動自体の失敗に委ねられる）。
     pub fn launch_f16(
         &self,
         a_dev: &GuardedSlice<f16>,
@@ -400,10 +362,7 @@ impl CudaWmmaGemm {
         };
         let (m_i, n_i, k_i) = (m as i32, n as i32, k as i32);
 
-        // codex-review P0 指摘対応（PR #1390 再々修正）: `Self::
-        // with_driver_call` で capture 排他へ参加させる（従来はこの
-        // 起動そのものが排他区間へ一切参加していなかった。「未解決
-        // スレッド一覧」記載の P0 指摘の核心）。
+        // `Self::with_driver_call` で capture 排他へ参加させる（起動そのものを排他区間へ含める）。
         //
         // SAFETY: launch_f16_kernel と同一の根拠。カーネル引数は上記で
         // 検証済みの m/n/k と 1:1 対応し、カーネル内の手動境界チェック
@@ -436,11 +395,10 @@ impl CudaWmmaGemm {
     /// の opt 優先フォールバック〉には影響しない）。
     ///
     /// **`internal-diagnostics` feature（既定 off）でのみコンパイルされる**
-    /// （`gemm.rs::CudaGemm::new_with_tf32_staged_swizzle` 等と同じ feature
-    /// ゲート方針。`Cargo.toml` の `[features]` 参照。PR #1132 codex-review
-    /// P2 指摘対応: 診断専用ランチャーを恒久的な公開 API として無条件公開
-    /// しない）。`tests/wmma_f16_opt_perf_triage.rs`（`Cargo.toml` の
-    /// `required-features` で同 feature を要求）専用の入口。
+    /// （`gemm.rs::CudaGemm::new_with_tf32_staged_swizzle` 等と同じ feature ゲート方針。
+    /// `Cargo.toml` の `[features]` 参照）。診断専用ランチャーを恒久的な公開 API として無条件公開
+    /// しない。`tests/wmma_f16_opt_perf_triage.rs`（`Cargo.toml` の `required-features` で
+    /// 同 feature を要求）専用の入口。
     #[cfg(feature = "internal-diagnostics")]
     pub fn launch_f16_basic(
         &self,
@@ -457,8 +415,7 @@ impl CudaWmmaGemm {
         let cfg = wmma_launch_config(m, n);
         let (m_i, n_i, k_i) = (m as i32, n as i32, k as i32);
 
-        // codex-review P0 指摘対応（PR #1390 再々修正）: `Self::launch_f16`
-        // と同じ理由で `Self::with_driver_call` へ参加させる。
+        // `Self::launch_f16` と同じ理由で `Self::with_driver_call` へ参加させる。
         //
         // SAFETY: launch_f16 と同一の根拠（基本版カーネル
         // `Self::wmma_f16` を固定で使う点のみが異なる）。
@@ -483,18 +440,14 @@ impl CudaWmmaGemm {
     /// C（f16）をデバイス→ホストへ転送する（[`Self::upload_f16`] と同じ
     /// 理由で公開する）。
     ///
-    /// 同期点（#1013）: 常駐 `launch_f16` は非同期投入のみで完了を待たない
-    /// ため、本関数が readback ヘルパー経由で完了を確定する。codex-review
-    /// P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call` で
-    /// capture 排他へ参加させる。
+    /// 同期点: 常駐 `launch_f16` は非同期投入のみで完了を待たないため、本関数が readback
+    /// ヘルパー経由で完了を確定する。`Self::with_driver_call` で capture 排他へ参加させる。
     pub fn download_f16(&self, c_dev: &GuardedSlice<f16>) -> Result<Vec<f16>, CudaError> {
         self.with_driver_call(|| crate::memory::readback(&self.stream, c_dev.as_raw()))
     }
 
-    /// ストリームの完了を明示的に待つ（イシュー #1013。
-    /// `gemm.rs::CudaGemm::synchronize` と同じ理由の公開 API）。
-    /// codex-review P0 指摘対応（PR #1390 再々修正）: `Self::with_driver_call`
-    /// で capture 排他へ参加させる。
+    /// ストリームの完了を明示的に待つ（`gemm.rs::CudaGemm::synchronize` と同じ理由の公開 API）。
+    /// `Self::with_driver_call` で capture 排他へ参加させる。
     pub fn synchronize(&self) -> Result<(), CudaError> {
         self.with_driver_call(|| Ok(self.stream.synchronize()?))
     }
