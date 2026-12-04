@@ -11,9 +11,9 @@
 //! 毎 step 同じ optimizer インスタンスへ `step()` を呼ぶ運用になる。
 //!
 //! [`Sgd`]/[`SgdConfig`]（momentum・dampening・weight decay・nesterov 対応。
-//! PyTorch `torch.optim.SGD` 準拠）が第 1 分割。AdamW（#194）・gradient clipping／
-//! LR スケジューラ（#195）は本モジュール配下への後続分割。共通 `Optimizer` trait の
-//! 導入は AdamW 実装時に必要性を判断する（過剰な抽象化を避ける）。
+//! PyTorch `torch.optim.SGD` 準拠）を置く。AdamW（#194）・gradient clipping／
+//! LR スケジューラ（#195）は本モジュールではなく `crate::nn::optim` にある。共通 `Optimizer` trait は
+//! 定義しない（過剰な抽象化を避ける）。
 
 mod device_store;
 pub mod resident_input;

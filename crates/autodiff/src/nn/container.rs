@@ -6,8 +6,9 @@
 //!
 //! # 配置（REQ-9・facade は薄いラッパーに徹する）
 //!
-//! `fandhe_ai::facade` は `Module` trait を公開していない（`docs/compat-api-scope.md` §0）ため、
-//! `Box<dyn Module>` を受ける汎用コンテナは facade からは構築できない。そこで本コンテナは
+//! 本モジュールが扱う `Module`（`Tape` を取る autodiff 側の trait）は `fandhe_ai::facade` から
+//! 再エクスポートしていない（facade には `Tape` を出さない別の `nn::Module` がある）。そのため
+//! autodiff 側の `Box<dyn Module>` を受ける汎用コンテナは facade からは構築できない。そこで本コンテナは
 //! 内部クレート `fandhe_ai_autodiff::nn` に置き、
 //! [`fandhe_ai_facade::compat::sequential::Sequential`]（レイヤー種別を Linear／活性化関数の
 //! 閉集合〈`docs/compat-api-scope.md` §1〉に限定したビルダー）は本モジュールの [`Sequential`] を
