@@ -1,17 +1,16 @@
-//! facade 側コンテナ `nn::ModuleList`／`nn::Sequential`（イシュー #2396・親 #2338）と
-//! `nn::ModuleDict`／`nn::summary`（イシュー #2402。autodiff #2134 の鏡写し）。
+//! facade 側コンテナ `nn::ModuleList`／`nn::Sequential`／`nn::ModuleDict` と `nn::summary`。
 //!
 //! 役割: facade 利用者が [`crate::nn::Module`] を実装した独自層を、facade だけの依存で
 //! 「積んで forward し、state_dict を取る」ための PyTorch `nn.ModuleList`／`nn.Sequential`
-//! 相当の薄いコンテナである（#2338 承認事項 3。`docs/facade-nn-module-exposure-decision.md`
+//! 相当の薄いコンテナである（`docs/facade-nn-module-exposure-decision.md`
 //! §6・§10・§14）。保持するのは `Box<dyn crate::nn::Module>` で、公開シグネチャに
 //! `fandhe_ai_autodiff` の型は出ない（REQ-12）。
 //!
 //! 意味論は `crates/autodiff/src/nn/container.rs` の同名コンテナと一致させる
 //! （`forward` の fail-closed、`"{index}.{name}"` 命名、`set_parameter` の接頭辞振り分けと
-//! 未知キーの `Err`、`set_training`／`training` の伝播、`children` の `"{index}"` 命名。#2401）。`state_dict`／`load_state_dict` は
-//! autodiff 側と同じく override せず、[`crate::nn::Module`] の既定実装（two-pass 検証・
-//! キー昇順適用・逆順ロールバック）に任せる。凍結 API（#2400）は `set_requires_grad` の
+//! 未知キーの `Err`、`set_training`／`training` の伝播、`children` の `"{index}"` 命名）。
+//! `state_dict`／`load_state_dict` は autodiff 側と同じく override せず、
+//! [`crate::nn::Module`] の既定実装（two-pass 検証・キー昇順適用・逆順ロールバック）に任せる。凍結 API は `set_requires_grad` の
 //! 子への伝播と失敗時ロールバック（`0..=index` を逆順）、`requires_grad` の集約
 //! （パラメータを持つ子の `any`。該当なしは `true`）を autodiff 側と一致させる。
 //! ロールバックは子孫を葉（`children` が空の層）単位で復元する（公開の

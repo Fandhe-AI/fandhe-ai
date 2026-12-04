@@ -22,9 +22,9 @@
 //! `cpu_maxpool_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! MaxPool2d の常駐部品は CUDA と Metal、Conv2d の常駐部品は CUDA と Metal で実装済み。
-//! 部品が揃った CUDA・Metal は、`mod cuda`・`mod metal` の `#[ignore]` テストがチェーン全体を
-//! 同一デバイスの Tape と BitExact で比べる（実機は CUDA が #4509、Metal が #4520。
+//! MaxPool2d・Conv2d の常駐部品は CUDA と Metal で実装済み。`mod cuda`・`mod metal` の
+//! `#[ignore]` テストがチェーン全体を同一デバイスの Tape と BitExact で
+//! 比べる（実機は CUDA が #4509、Metal が #4520。
 //! **いずれも本ファイルでの実行結果はまだ記録していない**）。ROCm の常駐部品は未実装。
 //! MaxPool2d の 2 部品はバックエンドへ直接呼んで `Ok` と出力 shape を確かめる。
 

@@ -4,9 +4,9 @@
 //! **本ファイルは `fandhe_ai` と `bench_harness::rng` 以外を import しない**
 //! （`fandhe_ai_autodiff`／`fandhe_ai_tensor_core` を一切 import しない契約。
 //! `crates/facade/tests/compat_sequential_train.rs` は内部クレート
-//! `fandhe_ai_autodiff::optim`／`fandhe_ai_autodiff::nn::optim` を直接 import して
-//! いるのに対し、本ファイルは「facade のみへの依存で学習ループが書ける」
-//! ことを import 文そのもので裏付ける。レビュー・CI では
+//! `fandhe_ai_autodiff::optim`／`fandhe_ai_autodiff::nn::optim` を直接 import するが、
+//! 本ファイルは「facade のみへの依存で学習ループが書ける」ことを import 文で裏付ける。
+//! レビュー・CI では
 //! `grep -n "fandhe_ai_autodiff\|fandhe_ai_tensor_core" tests/optim_train_loop.rs`
 //! がヒット 0 件であることを確認する）。
 //!

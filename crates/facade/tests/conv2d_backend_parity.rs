@@ -12,13 +12,12 @@
 //!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の経路を CPU tape
 //!   と `assert_parity`（REQ-2 複合判定。GEMM 由来の差を許容）で比較
 //!   する。CUDA・Metal とも
-//!   `im2col`／`col2im` を override 済み（bit 完全一致契約は不変）だが
-//!   `conv2d` 自身は override しないため「GPU im2col → GPU GEMM →
-//!   GPU add」の段階的合成のうち GEMM 段のみが CPU 参照実装と
-//!   異なりうる。im2col／col2im 自体は算術を含まないコピー・`f64`
-//!   相当の逐次加算（Metal は binary64 ソフトウェアエミュレーション）
-//!   のいずれも bit 完全一致契約のため、差分の発生源は両バックエンド
-//!   とも GEMM 段のみである点は変わらない（設計 doc §7「GPU parity は
+//!   `im2col`／`col2im` を override 済みだが `conv2d` 自身は override
+//!   しないため「GPU im2col → GPU GEMM → GPU add」の段階的合成のうち
+//!   GEMM 段のみが CPU 参照実装と異なりうる。im2col／col2im 自体は
+//!   算術を含まないコピー・`f64` 相当の逐次加算（Metal は binary64 ソフトウェア
+//!   エミュレーション）のいずれも bit 完全一致契約のため、差分の発生源は
+//!   両バックエンドとも GEMM 段のみ（設計 doc §7「GPU parity は
 //!   REQ-2 複合判定・im2col／col2im 単体は bit 一致の 2 層構成」）。
 //!   実機未実測のまま出荷し記入欄を残す。
 

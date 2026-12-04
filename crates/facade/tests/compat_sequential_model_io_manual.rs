@@ -8,7 +8,7 @@
 //! スタック・transformer encoder（内部 residual）・embedding+
 //! attention の各構成で bit 完全一致することを先行して固定する
 //! （`interop_safetensors_roundtrip.rs` と同じ流儀。EMA
-//! `compat_sequential_ema_manual.rs`〈#2307〉と同じ位置づけ）。
+//! `compat_sequential_ema_manual.rs` と同じ位置づけ）。
 //!
 //! 受入基準の「skip connection を含む複雑な構成」は、
 //! `compat::Sequential` が任意の分岐を表現できないため（層は

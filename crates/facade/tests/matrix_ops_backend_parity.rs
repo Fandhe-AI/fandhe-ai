@@ -14,23 +14,18 @@
 //! VJP 経路を持つため代表検証で代替できず、両方向を全レイヤーで明示的に検証する。
 //!
 //! **diagonal の境界値・範囲外の走査**: `tril`／`triu`／`diag`（両方向）は `Op` 経路が同じでも
-//! diagonal 値によってマスク・パディング・抽出の境界位置が変わるため、`tril_triu_diagonals`／
-//! `diag_1d_diagonals`（下記）が生成する diagonal 集合を非正方形状（行 < 列・行 > 列）を含む
-//! 複数形状で全 forward／backward テストで走査する（走査対象の分岐は各 helper 関数の doc を参照。
-//! ループは既存の各テスト関数内に置く）。
+//! diagonal 値でマスク・パディング・抽出の境界位置が変わる。`tril_triu_diagonals`／
+//! `diag_1d_diagonals` が生成する集合を、非正方形状（行 < 列・行 > 列）を含む複数形状で全
+//! forward／backward テストが走査する（分岐は各 helper の doc 参照。ループは各テスト関数内）。
 //!
-//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と
-//!   `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
-//!   - コピー系（`tril`／`triu`／`diag` 両方向。diagonal 境界値走査）
-//!     forward bit 完全一致:
-//!     `cpu_copy_ops_forward_bit_matches_naive_reference`
-//!     （`outer` の bit 完全一致もここで検証）
-//!   - `tril`（0 埋め位置）の `NaN`／`inf` payload 保存確認:
+//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
+//!   - コピー系（`tril`／`triu`／`diag` 両方向。diagonal 境界値走査）forward bit 完全一致
+//!     （`outer` もここ）: `cpu_copy_ops_forward_bit_matches_naive_reference`
+//!   - `tril`（0 埋め位置）の `NaN`／`inf` payload 保存:
 //!     `cpu_forward_masked_positions_are_zero_and_nan_bits_preserved`
 //!   - 縮約系（`trace`／`dot`）forward（REQ-2 統一複合判定）:
 //!     `cpu_reduce_ops_forward_matches_naive_reference_within_tolerance`
-//!   - bit 完全一致 backward（`tril`／`triu`／`diag` 両方向〈いずれも
-//!     diagonal 境界値走査〉／`trace`／`dot`）:
+//!   - bit 完全一致 backward（`tril`／`triu`／`diag` 両方向〈diagonal 境界値走査〉／`trace`／`dot`）:
 //!     `cpu_bit_exact_backward_matches_naive_reference`
 //!   - `outer` backward（REQ-2 統一複合判定）:
 //!     `cpu_outer_backward_matches_naive_reference_within_tolerance`
@@ -96,36 +91,25 @@ const TRIL_TRIU_SHAPES: [(usize, usize); 3] = [(3, 3), (3, 5), (5, 3)];
 /// 境界入力）。
 const DIAG_1D_LENGTHS: [usize; 2] = [3, 1];
 
-/// `tril`／`triu`／`diag`（2-D→1-D）が形状 `[m, n]` に対して走査する
-/// diagonal 集合を生成する。`tril` のマスク条件は
-/// `j - i > k`、`triu` のマスク条件は `j - i < k`（いずれも真＝ゼロ化
-/// 対象）で、含む値の意味は次のとおり:
+/// `tril`／`triu`／`diag`（2-D→1-D）が形状 `[m, n]` に対して走査する diagonal 集合を生成する。
+/// マスク条件は `tril` が `j - i > k`、`triu` が `j - i < k`（真＝ゼロ化対象）。含む値は次のとおり。
 ///
-/// - `n - 1`／`n`／`n + 1`: `tril` の早期リターン境界（`diagonal >=
-///   n - 1` で `build_tril_triu_mask` を経由せず `x` をそのまま返す。
-///   `crates/autodiff/src/matrix_ops.rs::tril` 参照）。`triu` 側では
-///   この範囲は逆にマスク経路を通り全要素がゼロ化される領域
-///   （`k >= n` で mask が全 true）。
-/// - `n - 2`: `tril` がマスク経路を通る最後の値（早期リターン境界の
-///   直前。右上角 1 要素のみゼロ化される）。
-/// - `-(m - 1)`／`-m`／`-m - 1`: `triu` の早期リターン境界
-///   （`diagonal <= -(m - 1)` で `x` をそのまま返す）。`tril` 側では
-///   この範囲はマスク経路を通り全要素がゼロ化される領域（`k <= -m`
-///   で mask が全 true）。
-/// - `-(m - 1) + 1`: `triu` がマスク経路を通る最後の値（早期リターン
-///   境界の直前。左下角 1 要素のみゼロ化される）。
+/// - `n - 1`／`n`／`n + 1`: `tril` の早期リターン境界（`diagonal >= n - 1` で
+///   `build_tril_triu_mask` を経由せず `x` をそのまま返す。`crates/autodiff/src/matrix_ops.rs::tril`
+///   参照）。`triu` 側ではマスク経路を通り全要素がゼロ化される領域（`k >= n` で mask が全 true）。
+/// - `n - 2`: `tril` がマスク経路を通る最後の値（右上角 1 要素のみゼロ化）。
+/// - `-(m - 1)`／`-m`／`-m - 1`: `triu` の早期リターン境界（`diagonal <= -(m - 1)` で `x` をそのまま
+///   返す）。`tril` 側ではマスク経路を通り全要素がゼロ化される領域（`k <= -m` で mask が全 true）。
+/// - `-(m - 1) + 1`: `triu` がマスク経路を通る最後の値（左下角 1 要素のみゼロ化）。
 /// - `-2`／`-1`／`0`／`1`／`2`: 対角を跨ぐ一般的な内部値。
 ///
-/// `diag`（2-D→1-D）にも同じ集合を流用する: `k = n - 1` または
-/// `k = -(m - 1)` は抽出長 `L = 1`（境界）、`k >= n` または
-/// `k <= -m` は `L = 0`（範囲外。`narrow(0, 0, 0)` → `gather` →
+/// `diag`（2-D→1-D）にも同じ集合を流用する。`k = n - 1` または `k = -(m - 1)` は抽出長 `L = 1`
+/// （境界）、`k >= n` または `k <= -m` は `L = 0`（範囲外。`narrow(0, 0, 0)` → `gather` →
 /// `squeeze` で空テンソルへ収束し、エラーにはならない。
 /// `crates/autodiff/src/matrix_ops.rs::diag_2d_to_1d` 参照）。
 ///
-/// **「マスク全 false（＝全要素を残す）」は `build_tril_triu_mask` の
-/// マスク経路自体には現れないことに注意**: `tril`／`triu`ともにこの
-/// 条件は早期リターン分岐の条件と一致し、マスクを構築する前に `x` が
-/// そのまま返るため（早期リターンが優先的に成立する）。
+/// **「マスク全 false（＝全要素を残す）」は `build_tril_triu_mask` のマスク経路自体には現れない**:
+/// `tril`／`triu` ともにこの条件は早期リターン分岐の条件と一致し、マスク構築前に `x` が返るため。
 fn tril_triu_diagonals(m: usize, n: usize) -> Vec<isize> {
     let m = m as isize;
     let n = n as isize;

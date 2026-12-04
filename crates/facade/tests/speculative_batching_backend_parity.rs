@@ -51,8 +51,8 @@
 //! `BatchedAttnLm`（B 対応: `[b, l, V]`・位置は `valid_len(r)`）で `step_batched` を同じ `schedule()`
 //! により回し、device 側と参照側の記録を呼び出し数・b・行ごとの `valid_len`・ids・shape まで構造ごと
 //! 突き合わせ、logits は REQ-2 統一複合判定で比べる（`check_scheduler_batched`）。同じバックエンドの
-//! 単独 `generate` との Greedy 一致（§6.3）も確かめる。対象外: TopK／Temperature のバックエンド横断、
-//! B > 1 の speculative。facade 側の CPU 結合テストは `speculative_batching_step_batched_facade.rs`。
+//! 単独 `generate` との Greedy 一致（§6.3）も確かめる。facade 側の CPU 結合テストは
+//! `speculative_batching_step_batched_facade.rs`。
 
 use fandhe_ai_autodiff::generate::scheduler::{BatchScheduler, SchedulerLimits};
 use fandhe_ai_autodiff::generate::speculative::{SpeculativeConfig, generate_speculative};

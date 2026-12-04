@@ -80,11 +80,8 @@
 //!    ファイルには無効）を生の flag 値で付与する。それ以外の OS・
 //!    アーキテクチャは同等の no-follow 実装を持たない、または値の出典を
 //!    確認していないため、**fail-closed でオープン自体を拒否**する
-//!    （`ErrorKind::Unsupported` を返し `ModelError::Io` へ丸める）。
-//!    Windows では `load` は常に失敗し（`ModelError::Io`）、`available_models` は
-//!    各バージョンの存在確認に `resolve_model_file(..).is_ok()` を使うため、
-//!    失敗を伝播せず対象バージョンを一覧から除外する（結果的に常に空の一覧を返す。
-//!    エラーにはならない）。
+//!    （`ErrorKind::Unsupported` を返し `ModelError::Io` へ丸める）。Windows での
+//!    `load`／`available_models` の挙動は「Windows 対応状況」節を参照。
 //! 4. 開いたハンドルの `fstat`（[`std::fs::File::metadata`]）で
 //!    `is_file()` を再確認したうえで、Unix では手順 1 で取得した
 //!    `symlink_metadata` の `(dev, ino)` と一致することを検証する
@@ -101,19 +98,15 @@
 //!    サイズ検証なしに丸ごと `Vec` へ確保するとメモリ枯渇を招く。
 //!    AGENTS.md「外部フォーマットのパース検証（P0）」長さ事前検証要件。値の
 //!    導出根拠は `MAX_MODEL_FILE_BYTES` のドキュメントを参照。
-//!    `crate::fs_guard` の crate 内限定 const のため intra-doc link にはせずコードスパンで
-//!    参照する〈rustdoc は非公開項目のリンク先を解決できず
-//!    `--no-deps` ビルドで `broken_intra_doc_links` になるため〉）。
+//!    crate 内限定 const のため intra-doc link にしない）。
 //! 6. 以降は同じ [`std::fs::File`] ハンドルからバイト列を読み取る
-//!    （パスを使って再度 open し直すと手順 3〜4 で閉じた TOCTOU 窓が
-//!    復活するため、ハンドルの使い回しは必須）。手順 5 の fstat 後に
-//!    ファイルが差し替え・追記されて増大する TOCTOU にも備え、
-//!    `load` 側は `std::io::Read::take` で `MAX_MODEL_FILE_BYTES + 1`
-//!    バイトを上限に読み取り、実際に読めたバイト数が
-//!    `MAX_MODEL_FILE_BYTES` を超えていれば同じく
-//!    `ModelError::TooLarge` で拒否する（許容量ちょうどで打ち切る
-//!    と超過を検出できないため `+ 1` バイト分だけ多く読む）。読み
-//!    取ったバイト列は
+//!    （パスで open し直すと手順 3〜4 で閉じた TOCTOU 窓が復活するため、
+//!    ハンドルの使い回しは必須）。手順 5 の fstat 後の追記・差し替えによる
+//!    増大にも備え、`load` 側は `std::io::Read::take` で
+//!    `MAX_MODEL_FILE_BYTES + 1` バイトを上限に読み取り、実際に読めた
+//!    バイト数が `MAX_MODEL_FILE_BYTES` を超えていれば同じく
+//!    `ModelError::TooLarge` で拒否する（ちょうどで打ち切ると超過を
+//!    検出できないため `+ 1`）。読み取ったバイト列は
 //!    [`load_safetensors_f32_from_bytes`](crate::interop::safetensors::load_safetensors_f32_from_bytes)
 //!    へ渡す。
 //!
@@ -129,8 +122,9 @@
 //! [`crate::model::ModelRegistry::load`]・
 //! [`crate::model::ModelRegistry::available_models`] が経由する `resolve_model_file`
 //! の葉オープン（`open_leaf_no_follow`）は Linux／macOS 限定実装のため、
-//! Windows では常に失敗する（`load` は必ず `Err`、`available_models`
-//! は常に空の一覧を返す。上記「非信頼入力の扱い」節・
+//! Windows では常に失敗する（`load` は必ず `Err`、`available_models` は
+//! `resolve_model_file(..).is_ok()` で各バージョンを除外し、エラーにせず
+//! 常に空の一覧を返す。上記「非信頼入力の扱い」節・
 //! `open_leaf_no_follow` のドキュメント参照）。安全な Windows 実装
 //! （`file_index`／`volume_serial_number` によるハンドル識別子照合を含む）の
 //! 追加はスコープ外として別イシューで追跡する（詳細は
@@ -473,7 +467,7 @@ fn proc_fd_path(dir: &File) -> PathBuf {
 /// `/proc/self/fd` が使えるか（ディレクトリとして開けるか）を確認する。
 /// `save` がルートを作る前に呼び、`/proc` 未マウントの環境では副作用（ルート・
 /// 親ディレクトリの作成）なしで `Err` を返すための fail-closed 前提検査
-/// （設計記録 §16.9。codex-review 指摘・PR #3377 P2）。
+/// （設計記録 §16.9）。
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -568,7 +562,7 @@ fn enforce_size_limit(name: &str, version: &str, len: u64, max: u64) -> Result<(
 /// サイズ等の診断情報は失われるが、`ErrorKind::OutOfMemory` だけで
 /// 失敗理由は呼び出し元に伝わり、確保失敗の報告で再確保しないことを
 /// 優先する。autodiff 側の `nn::init::alloc_failed()`／
-/// `eval::linalg::alloc_failed()`（PR #2239）と同じ類型（#2250）。
+/// `eval::linalg::alloc_failed()` と同じ類型。
 fn reserve_read_buffer(capacity_hint: usize) -> Result<Vec<u8>, ModelError> {
     let mut bytes = Vec::new();
     bytes
@@ -579,7 +573,7 @@ fn reserve_read_buffer(capacity_hint: usize) -> Result<Vec<u8>, ModelError> {
 
 /// 公開前検証（設計 §5 方式 (ii)。#3126）: 取得済み一時ファイルが妥当な safetensors
 /// （ヘッダ長・ヘッダ JSON・オフセット連続性・shape×dtype 長・全体長の一致）であることを
-/// 確認する。dtype は限定しない（F16／BF16 の正当なファイルを拒否しない。`load` は従来どおり
+/// 確認する。dtype は限定しない（F16／BF16 の正当なファイルを拒否しない。`load` は
 /// F32 のみ）。HTML エラーページや破損内容が既存の正常なモデルを置き換えるのを防ぐ（A08）。
 /// ファイルサイズは取得時に上限（`MAX_MODEL_FILE_BYTES`）で制限済みで、メモリはファイル全量
 /// 1 回分のみ（F32 テンソルの確保は行わない）。
@@ -600,7 +594,7 @@ fn verify_safetensors_before_commit(file: &File) -> Result<(), ModelError> {
 
 /// ダウンロード経路の FS エラーを型付きエラーへ割り当てる（#3126）。`StorageFull`／
 /// `QuotaExceeded` は [`ModelError::StorageFull`]、`PermissionDenied` は
-/// [`ModelError::PermissionDenied`]、それ以外は従来どおり [`ModelError::Io`]。適用範囲は
+/// [`ModelError::PermissionDenied`]、それ以外は [`ModelError::Io`]。適用範囲は
 /// ダウンロード経路のみで、`save`／`load` の挙動は変えない。
 #[cfg(unix)]
 fn map_fs_error(e: std::io::Error) -> ModelError {
@@ -624,8 +618,7 @@ fn default_cache_dir_from(home: Option<OsString>) -> Option<PathBuf> {
 /// `PathBuf::from("")` はカレントディレクトリ相対の空パスになり、
 /// [`default_cache_dir_from`] が `.fandhe-ai/models`
 /// というカレントディレクトリ相対のキャッシュルートを構築してしまう
-/// ため。本来は [`ModelError::CacheDirUnavailable`] になるべき
-/// （Cursor Bugbot 指摘・PR #2226）。
+/// ため。本来は [`ModelError::CacheDirUnavailable`] になるべき。
 fn non_empty_os_string(value: Option<OsString>) -> Option<OsString> {
     value.filter(|v| !v.is_empty())
 }
@@ -637,12 +630,11 @@ fn non_empty_os_string(value: Option<OsString>) -> Option<OsString> {
 /// Windows 分岐をテストできるようにするため）。
 ///
 /// Windows は `USERPROFILE` を優先する（公開ドキュメント規定の既定
-/// ルート `$USERPROFILE/.fandhe-ai/models` と一致させる。codex-review
-/// 指摘・PR #2226。`HOME` は両 OS で設定されうるため単純な `HOME`
-/// 優先だと Windows で乖離する）。それ以外の OS は `HOME` を優先する。
+/// ルート `$USERPROFILE/.fandhe-ai/models` と一致させる。`HOME` は
+/// 両 OS で設定されうるため単純な `HOME` 優先だと Windows で乖離する）。それ以外の OS は `HOME` を優先する。
 ///
 /// 空文字列の値は [`non_empty_os_string`] で「未設定」に正規化した
-/// うえで優先順位判定する（Cursor Bugbot 指摘・PR #2226。呼び出し元
+/// うえで優先順位判定する（呼び出し元
 /// [`ModelRegistry::new`] 側でフィルタせず本関数側で行うのは、判定
 /// ロジックと正規化を分離すると将来どちらかだけが更新され再発しうる
 /// ため）。例えば `HOME=""`・`USERPROFILE="/x"` の非 Windows では
@@ -705,7 +697,7 @@ impl ModelRegistry {
     /// `<cache_dir>/<name>/<version>/model.safetensors` をシンボリック
     /// リンク経由のキャッシュルート脱出・TOCTOU・非通常ファイルの
     /// 受理を許さずに解決し、開いた [`File`] ハンドルを返す（OWASP
-    /// A03。codex-review 指摘・PR #2226。手順の詳細はモジュール doc
+    /// A03。手順の詳細はモジュール doc
     /// 「非信頼入力の扱い」節を参照）。`load`・
     /// [`available_models`](Self::available_models) の両方が同一の
     /// この関数を経由するため、列挙結果は必ず `load` が受理するパス
@@ -760,7 +752,7 @@ impl ModelRegistry {
         // 葉ファイル: シンボリックリンク拒否＋**通常ファイルであることを
         // 明示要求**（`!is_dir()` ではなく `is_file()`。FIFO・Unix
         // ソケット・デバイスファイル等は通常ファイルではないため拒否
-        // される。codex-review 指摘・PR #2226）。`leaf_meta` は手順 4
+        // される）。`leaf_meta` は手順 4
         // の識別子一致検査で使うため保持する。
         let leaf_meta = match std::fs::symlink_metadata(&leaf) {
             Ok(m) => m,
@@ -819,7 +811,7 @@ impl ModelRegistry {
         }
 
         // ファイルサイズ上限検査（モジュール doc「非信頼入力の扱い」節
-        // 手順 5。メモリ枯渇対策・codex-review 指摘・PR #2226・P0）。
+        // 手順 5。メモリ枯渇対策）。
         // 開いたハンドルの fstat 実測値で判定するため、手順 1〜4 の
         // 検査対象と同一の実体（TOCTOU 対策で確認済み）のサイズを見る。
         // ここを通過しても手順 6（`load` 側の `take` 二段構え）が
@@ -1107,7 +1099,7 @@ impl ModelRegistry {
         std::fs::create_dir_all(&self.root).map_err(ModelError::Io)?;
         // ディレクトリ fd を 1 段ずつ固定し、以後の一時ファイル作成・`rename` は
         // `/proc/self/fd/<fd>` 配下だけで行う（パス文字列の再解決をしない。
-        // codex-review 指摘・PR #3377 P0。差し替えられても書き込みはルート外へ出ない）。
+        // 差し替えられても書き込みはルート外へ出ない）。
         let root_dir = open_root_dir(&self.root).map_err(ModelError::Io)?;
         let name_fd = open_dir_component(&root_dir, name).map_err(ModelError::Io)?;
         let version_fd = open_dir_component(&name_fd, version).map_err(ModelError::Io)?;
@@ -1464,8 +1456,7 @@ mod tests {
                 assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
                 // `io::Error::other` はペイロードを `Some(..)` で
                 // 保持する（Custom 表現）。ここが `None` であることが
-                // 「ヒープ確保なしで構築した」Simple 表現である証拠
-                // （旧実装〈`io::Error::other`〉との弁別）。
+                // 「ヒープ確保なしで構築した」Simple 表現である証拠。
                 assert!(e.get_ref().is_none());
             }
             other => panic!("ModelError::Io を期待したが {other:?} だった"),
@@ -1592,8 +1583,8 @@ mod tests {
 
     #[test]
     fn non_empty_os_string_filters_empty_value() {
-        // 空文字列は「未設定」として扱う（Cursor Bugbot 指摘・PR #2226。
-        // `HOME=""` をそのまま受理すると `PathBuf::from("")` がカレント
+        // 空文字列は「未設定」として扱う。
+        // （`HOME=""` をそのまま受理すると `PathBuf::from("")` がカレント
         // ディレクトリ相対のキャッシュルートを構築してしまう）。
         assert_eq!(non_empty_os_string(Some(OsString::from(""))), None);
     }
@@ -1613,7 +1604,7 @@ mod tests {
     fn select_home_var_none_when_both_empty_strings() {
         // 空文字列の HOME／USERPROFILE を有効値扱いすると
         // `default_cache_dir_from` が cwd 相対パスを構築してしまう
-        // 回帰の直接検証（Cursor Bugbot 指摘・PR #2226）。フィルタは
+        // 回帰の直接検証。フィルタは
         // `select_home_var` 内部で行われるため、ここで直接呼び出して
         // 検証する（`ModelRegistry::new` の内部ロジックを再現するの
         // ではなく、実際に呼ばれる関数そのものを検証する）。
@@ -1690,8 +1681,8 @@ mod tests {
 
     /// `resolve_model_file_with_limit`（モジュール doc「非信頼入力の
     /// 扱い」節手順 5・fstat 時点の上限検査）が実ファイル経由で上限
-    /// 超過を fail-closed に拒否することを検証する（PR #2226
-    /// codex-review P0 是正。`enforce_size_limit_rejects_over_bound` は
+    /// 超過を fail-closed に拒否することを検証する
+    /// （`enforce_size_limit_rejects_over_bound` は
     /// 純関数の境界値のみを検証するため、実際の fstat 経路が同じ判定
     /// へ到達することは別途要検証）。`max` を引数化しているため、
     /// `MAX_MODEL_FILE_BYTES`〈1 GiB〉相当の実ファイルを用意せずに
@@ -2083,8 +2074,8 @@ mod tests {
     }
 
     /// 検査後（一時ファイル書き込み後・`rename` 前）に `<version>` を退避して
-    /// シンボリックリンクへ差し替えても、ルート外へ書かれないこと（codex-review
-    /// 指摘・PR #3377 P0。ディレクトリ fd 固定の回帰テスト）。
+    /// シンボリックリンクへ差し替えても、ルート外へ書かれないこと
+    /// （ディレクトリ fd 固定の回帰テスト）。
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")

@@ -1,11 +1,10 @@
-//! Functional API（多入力・多出力グラフ。Keras Functional API 相当）の実装と公開型（イシュー #2665・親 #2663・
-//! ルート #2499 Phase 4。公開は #2679）。
+//! Functional API（多入力・多出力グラフ。Keras Functional API 相当）の実装と公開型。
 //!
 //! **層ノードからなる DAG の構築**（[`FunctionalBuilder`]）と**挿入順（= トポロジカル順）の
 //! forward**（[`FunctionalModel`]）を提供する。設計の正は `docs/facade-functional-api-decision.md`
 //! （§3 グラフ構築・§4 forward・§10 公開形・§11 配置・§12 OWASP 観点・§16〜§18 学習・保存・公開）。
 //!
-//! # 公開範囲（イシュー #2679）
+//! # 公開範囲
 //!
 //! 承認（ルート #2499 のコメント issuecomment-6033824965。同記録 §10・§13）に従い、
 //! `fandhe_ai::compat` から [`FunctionalBuilder`]・[`FunctionalModel`]・[`Node`] と保存・復元の入口
@@ -16,9 +15,9 @@
 //! `lib.rs::FunctionalApiHoldDoctestGuard`（未承認経路のプローブ）が固定する。
 //!
 //! 公開メソッドは `FunctionalBuilder::{new, input, apply, concatenate, add, multiply, average,
-//! max_pool{1,2,3}d_with_indices, max_unpool{1,2,3}d, build}`（MaxPool 索引・MaxUnpool は #3036。
+//! max_pool{1,2,3}d_with_indices, max_unpool{1,2,3}d, build}`（MaxPool 索引・MaxUnpool は
 //! `Sequential` には載せず本ビルダー限定。`docs/compat-sequential-3d-fold-lrn-layers-decision.md` §6。
-//! 保存・復元は #3037 で対応済み。manifest の op 6 種を追加、`format_version` 1 据え置き）、
+//! 保存・復元は対応済みで、manifest の op は 6 種、`format_version` は 1 のまま）、
 //! `FunctionalModel::{forward, predict, set_training, train, eval, training, named_parameters, state_dict,
 //! load_state_dict, trainable_parameters, apply_parameters, compile, fit, evaluate}`。doc から非公開項目
 //! （`FunctionalVars`・`bind`）へ intra-doc link は張らない（`rustdoc::private_intra_doc_links` を避けるため）。
