@@ -1,37 +1,29 @@
-//! 受け入れ条件「activation checkpointing 有効時、forward+backward の
-//! 純増分ピークメモリが非 checkpoint より小さい」（イシュー #1624・
-//! `docs/autodiff-checkpoint-design.md` §6 (c)）を
-//! `bench_harness::alloc_tracker::TrackingAllocator`（`#[global_allocator]`
-//! フック）で機械的に実測する統合テスト。`view_zero_alloc.rs` と同じ
-//! `harness = false` プロセス分離方式（`crates/autodiff/Cargo.toml`
-//! `[[test]] name = "checkpoint_peak_memory"`）を採用する理由も同一
-//! （`TrackingAllocator` はプロセス全体で共有される静的カウンタを持ち、
-//! libtest 既定の並列ディスパッチ下では他テストの確保・解放が計測区間へ
-//! 混入する）。
+//! 受け入れ条件「activation checkpointing 有効時、forward+backward の純増分ピークメモリが
+//! 非 checkpoint より小さい」（イシュー #1624・`docs/autodiff-checkpoint-design.md` §6 (c)）を
+//! `bench_harness::alloc_tracker::TrackingAllocator`（`#[global_allocator]` フック）で機械的に
+//! 実測する統合テスト。`view_zero_alloc.rs` と同じ `harness = false` プロセス分離方式
+//! （`crates/autodiff/Cargo.toml` `[[test]] name = "checkpoint_peak_memory"`）を採る。
+//! `TrackingAllocator` はプロセス全体で共有される静的カウンタを持ち、libtest 既定の並列
+//! ディスパッチ下では他テストの確保・解放が計測区間へ混入するため。
 //!
 //! ## 実測方針
 //!
-//! `K` 個の checkpoint 区間を連鎖させる（各区間: `matmul → sigmoid →
-//! matmul → sigmoid`。1 区間あたり 3 個の中間ノード〈1 回目の
-//! matmul・1 回目の sigmoid・2 回目の matmul〉と 1 個の区間出力
-//! ノード〈2 回目の sigmoid〉を持つ）。
+//! `K` 個の checkpoint 区間を連鎖させる（各区間: `matmul → sigmoid → matmul → sigmoid`。
+//! 1 区間あたり 3 個の中間ノード〈1 回目の matmul・1 回目の sigmoid・2 回目の matmul〉と
+//! 1 個の区間出力ノード〈2 回目の sigmoid〉を持つ）。
 //!
-//! - **checkpoint なし**: forward が進むにつれ全区間の中間ノード
-//!   （`3 * K` 個）と区間出力（`K` 個）がすべて `TapeNode::value` に
-//!   残り続ける（`Tape::reset()`／`drop` まで解放されない）。
-//! - **checkpoint あり**: 各区間の中間ノード（3 個）は区間終了直後に
-//!   解放される（`Tape::checkpoint` → `release_checkpoint_region`）。
-//!   区間出力（次区間の入力になるため解放不可）は変わらず `K` 個
-//!   残るが、中間ノード分（`3 * K` 個）のピークは避けられる。
+//! - **checkpoint なし**: forward が進むにつれ全区間の中間ノード（`3 * K` 個）と区間出力
+//!   （`K` 個）がすべて `TapeNode::value` に残り続ける（`Tape::reset()`／`drop` まで解放されない）。
+//! - **checkpoint あり**: 各区間の中間ノード（3 個）は区間終了直後に解放される
+//!   （`Tape::checkpoint` → `release_checkpoint_region`）。区間出力（次区間の入力になるため
+//!   解放不可）は変わらず `K` 個残るが、中間ノード分（`3 * K` 個）のピークは避けられる。
 //!
-//! よって `peak_checkpoint < peak_plain` を機械的に検証する。
-//! **`Gradients` が全ノード分の `Vec<Option<Tensor<f32>>>` を保持する
-//! ため、削減できるのは中間ノードの forward 値のみ（勾配・区間出力の
-//! forward 値は checkpoint 有無に関わらず残る）**——期待削減幅は
-//! おおよそ「中間ノード数 `3 * K` 個分の活性化サイズ」であり、全 K
-//! 区間分の活性化がまるごと消えるわけではない旨をログにも明記する
-//! （`docs/autodiff-checkpoint-design.md` §8 のスコープ外事項「`Gradients`
-//! からの非葉勾配の早期解放」参照）。
+//! よって `peak_checkpoint < peak_plain` を機械的に検証する。**`Gradients` が全ノード分の
+//! `Vec<Option<Tensor<f32>>>` を保持するため、削減できるのは中間ノードの forward 値のみ
+//! （勾配・区間出力の forward 値は checkpoint 有無に関わらず残る）**。期待削減幅はおおよそ
+//! 「中間ノード数 `3 * K` 個分の活性化サイズ」であり、全 K 区間分の活性化がまるごと消える
+//! わけではない旨をログにも明記する（`docs/autodiff-checkpoint-design.md` §8 のスコープ外事項
+//! 「`Gradients` からの非葉勾配の早期解放」参照）。
 
 mod common;
 
@@ -165,29 +157,19 @@ fn check_checkpoint_reduces_peak_memory() {
     );
 }
 
-/// review 指摘（イシュー #1624 Review。`docs/autodiff-checkpoint-design.md`
-/// §3.1 点 4 の契約検証）: checkpoint 区間の `lo`（区間内で最初に push
-/// されたノード）が loss への勾配経路上にない（使い捨ての中間値）場合
-/// でも、backward の再解放（`Tape::release_checkpoints_ending_at`）が
-/// 正しく発火することを実測する。
+/// 契約検証（`docs/autodiff-checkpoint-design.md` §3.1 点 4）: checkpoint 区間の `lo`
+/// （区間内で最初に push されたノード）が loss への勾配経路上にない（使い捨ての中間値）場合でも、
+/// backward の再解放（`Tape::release_checkpoints_ending_at`）が正しく発火することを実測する。
 ///
-/// `region_compute_with_dead_end` は各区間に `h.matmul(&w_dead)`
-/// （出力を使わない使い捨て演算）を追加する。`dead_lead=true` では
-/// これが区間の `lo` に対応するノードとなり、`backward_impl` の逆走査
-/// でこのノードの `grads[id]` は決して `Some` にならない（どこからも
-/// upstream 勾配を受け取らない）。修正前は
-/// `let Some(upstream) = ... else { continue };` が
-/// `release_checkpoints_ending_at(id)` の呼び出し（ループ末尾）を
-/// 素通りするため、この区間は backward 側の再解放が一度も走らず、
-/// 再計算でキャッシュされた中間値が `Tape::reset()` まで生き残る
-/// （ピークメモリ削減がこの区間分だけ機能しない）。
+/// `region_compute_with_dead_end` は各区間に `h.matmul(&w_dead)`（出力を使わない使い捨て演算）を
+/// 追加する。`dead_lead=true` ではこれが区間の `lo` に対応するノードとなり、`backward_impl` の
+/// 逆走査でこのノードの `grads[id]` は決して `Some` にならない。`let Some(upstream) = ... else
+/// { continue };` がループ末尾の `release_checkpoints_ending_at(id)` を素通りすると、その区間は
+/// 再解放が走らず、再計算でキャッシュされた中間値が `Tape::reset()` まで生き残る。
 ///
-/// 判定方法: 「使い捨て演算が区間の先頭（`lo`）に来る」構成と
-/// 「使い捨て演算を区間の非 `lo` 位置に置く」構成で同じ区間数・同じ
-/// 演算数の chain を組み、両者のピークメモリを比較する。`lo` が
-/// 勾配経路上にあるかどうかで解放の可否が変わらない（修正後は常に
-/// 解放される）ことを確認する——両者の差が小さいことをもって、`lo`
-/// が非到達ノードであっても再解放が機能していると判定する。
+/// 判定方法: 「使い捨て演算が区間の先頭（`lo`）に来る」構成と「非 `lo` 位置に置く」構成で
+/// 同じ区間数・同じ演算数の chain を組み、両者のピークメモリを比較する。両者の差が小さいことを
+/// もって、`lo` が非到達ノードであっても再解放が機能していると判定する。
 fn dead_end_matmul<'t>(h: &Var<'t>, w_dead: &Var<'t>) -> Var<'t> {
     // 出力を一切使わない使い捨て演算。テープへ実際にノードを push する
     // ため（`h.matmul` は `Op::MatMul` を記録する）コンパイラ最適化で

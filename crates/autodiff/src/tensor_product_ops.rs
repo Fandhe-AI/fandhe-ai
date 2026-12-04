@@ -1,14 +1,13 @@
 //! `kron`・`tensordot`（`tensordot_axes`）・`cdist`・`cross` の 4 演算
-//! （イシュー #2640・親 #2625「Phase 4」・ルート #2499）。
+//! （イシュー #2640）。
 //!
 //! **新規 `Op`・`BackendOps` メソッド・VJP はゼロ**: いずれも既存の
 //! `Var::permute`（`Op::Permute`）・`Var::reshape`（`Op::Reshape`）・`Var::contiguous`
 //! （`Op::Contiguous`。`pub(crate)`）・`Var::unsqueeze`・`Var::mul`／`Var::sub`
 //! （broadcast 付き）・`Var::matmul`・[`crate::reduce_ops::norm_p`]・
-//! [`crate::rearrange_ops::roll`] の合成だけで構成する（#2639 の `shape_view_ops`・
-//! #2143 の `rearrange_ops`・#2144 の `matrix_ops` と同じ方式）。公開済みクレート
-//! `fandhe-ai-tensor-core` の trait 面を無用に広げないため `crates/tensor-core`・
-//! `crates/backend-*` は変更しない。
+//! [`crate::rearrange_ops::roll`] の合成だけで構成する（`shape_view_ops`・`rearrange_ops`・
+//! `matrix_ops` と同じ方式）。公開済みクレート `fandhe-ai-tensor-core` の trait 面を無用に
+//! 広げないため `crates/tensor-core`・`crates/backend-*` は変更しない。
 //!
 //! **合成表**
 //! - `kron`: rank を揃え（短い方の先頭へ 1 を補う）、`a` を `[a0,1,a1,1,…]`・`b` を
@@ -37,17 +36,11 @@
 //!   バックエンドとも実カーネルを持つため、実機では GPU が走る（#2639 の `rot90` と
 //!   同じ）。
 //!
-//! **公開形（未承認・保留）**: facade（`fandhe_ai`）への公開形は未承認で、承認依頼は
-//! #2677・公開自体は承認後の #2678。推奨案は `docs/autodiff-tensor-product-ops-decision.md`
-//! §7（推奨案の記録であり承認記録ではない）。保留中は `TensorProductOpsHoldDoctestGuard`
-//! （`crates/facade/src/lib.rs`）と `crates/facade/tests/api_surface.rs` の否定ガードが
-//! facade への漏出を拒否する。
-//!
-//! **数値契約**: `kron` の forward は乗算 1 回で 3 バックエンド間 bit 一致する。
-//! `tensordot` は `Var::matmul` と同一の FMA 契約（CUDA TF32 opt-in の挙動も同じ）で、
-//! 新しい丸め経路を作らない。`cdist` は `norm_p` の `f64` アキュムレータ契約を継承する。
-//! `cross` は乗算 2 回・減算 1 回のみで縮約を持たない。PyTorch との比較は REQ-2 の統一
-//! 複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で行い、tolerance は変更しない。
+//! **数値契約**: `kron` の forward は乗算 1 回で 3 バックエンド間 bit 一致する。`tensordot` は
+//! `Var::matmul` と同一の FMA 契約（CUDA TF32 opt-in の挙動も同じ）で、新しい丸め経路を作らない。
+//! `cdist` は `norm_p` の `f64` アキュムレータ契約を継承する。`cross` は乗算 2 回・減算 1 回のみで
+//! 縮約を持たない。PyTorch との比較は REQ-2 の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差
+//! 1e-5 未満）で行い、tolerance は変更しない。
 //!
 //! **PyTorch 2.14.0 との差分（実測は `tests/fixtures/tensor-product-pytorch-reference/`）**:
 //! - 軸は非負の `usize` のみ。
@@ -63,9 +56,9 @@
 //! 事前検査し、`broadcast_to` 由来で実体のない巨大 shape による capacity overflow
 //! panic を防ぐ。
 //!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{kron,tensordot,tensordot_axes,cdist,cross}`。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! **公開状況**: `Var::{kron,tensordot,tensordot_axes,cdist,cross}` は公開済み
+//! （推奨案の記録は `docs/autodiff-tensor-product-ops-decision.md` §7、承認形は
+//! `docs/compat-api-scope.md` §5.1）。本モジュール自体は facade から再エクスポートしない。
 
 use fandhe_ai_tensor_core::{ShapeError, broadcast_shape};
 

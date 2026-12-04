@@ -1,28 +1,21 @@
-//! 複数軸・`keepdim` 対応の縮約（`Var::sum_dims`／`max_dims`／
-//! `mean_dims`。イシュー #1719・親 #1601「Phase 2（Tier 1）」）が
-//! 使う、軸検証と「複数軸を 1 軸へ併合してから単一軸縮約へ委譲する」
-//! 計画の純関数部（`Var` を一切操作しない。`crate::einsum` の
-//! 「検証と Var 操作の分離」規律と同じ）。
+//! 複数軸・`keepdim` 対応の縮約（`Var::sum_dims`／`max_dims`／`mean_dims`。イシュー #1719）が
+//! 使う、軸検証と「複数軸を 1 軸へ併合してから単一軸縮約へ委譲する」計画の純関数部
+//! （`Var` を一切操作しない。`crate::einsum` の「検証と Var 操作の分離」規律と同じ）。
 //!
 //! **併合方式を選ぶ理由（逐次〈軸ごと〉縮約にしない理由）**:
-//! - `f64` アキュムレータ（`backend-cpu::reduction::axis_reduce_sum`）
-//!   による蓄積が軸をまたいで 1 パス・丸め 1 回に閉じる
-//!   （`.claude/rules/coding-rust.md` の長軸縮約契約と整合）。
-//! - `max_dims` の同値タイが縮約対象全要素を 1 回の `max_vjp` 呼び出し
-//!   で見るため、`grad.rs::max_vjp` の「先勝ち決定的」規約
-//!   （イシュー #1718 で維持することが確定済み。`docs/autodiff-
-//!   amax-grad-distribution-decision.md`）が軸をまたいでもそのまま
-//!   成立する。タイの順序は「kept 軸（元の順序）→ reduced 軸（昇順）」
+//! - `f64` アキュムレータ（`backend-cpu::reduction::axis_reduce_sum`）による蓄積が軸をまたいで
+//!   1 パス・丸め 1 回に閉じる（`.claude/rules/coding-rust.md` の長軸縮約契約と整合）。
+//! - `max_dims` の同値タイが縮約対象全要素を 1 回の `max_vjp` 呼び出しで見るため、
+//!   `grad.rs::max_vjp` の「先勝ち決定的」規約（`docs/autodiff-amax-grad-distribution-decision.md`）
+//!   が軸をまたいでもそのまま成立する。タイの順序は「kept 軸（元の順序）→ reduced 軸（昇順）」
 //!   の併合順で最初に現れる要素。
 //!
-//! **実現方式**: 縮約対象軸が 1 個・全軸のいずれかなら、既存
-//! `Var::sum(Option<usize>)`／`max(Option<usize>)` の単一軸／全軸経路へ
-//! そのまま委譲する（`sum_dims(&[d], false)` が `sum(Some(d))` と
-//! **bit 同一**になる契約はこの直接委譲で自動的に満たされる）。
-//! それ以外（複数軸・非全軸）は `Var::permute`（kept 軸 → reduced 軸の
-//! 順）→ `Var::contiguous`（非 contiguous のときのみ実体化コピー。
-//! 既に contiguous な並びなら no-op）→ `Var::reshape`（reduced 軸を
-//! 1 軸へ併合）で 1 軸縮約へ帰着させる。
+//! **実現方式**: 縮約対象軸が 1 個・全軸のいずれかなら、既存 `Var::sum(Option<usize>)`／
+//! `max(Option<usize>)` の単一軸／全軸経路へそのまま委譲する（`sum_dims(&[d], false)` が
+//! `sum(Some(d))` と **bit 同一**になる契約はこの直接委譲で自動的に満たされる）。
+//! それ以外（複数軸・非全軸）は `Var::permute`（kept 軸 → reduced 軸の順）→ `Var::contiguous`
+//! （非 contiguous のときのみ実体化コピー。既に contiguous な並びなら no-op）→ `Var::reshape`
+//! （reduced 軸を 1 軸へ併合）で 1 軸縮約へ帰着させる。
 
 use std::collections::HashSet;
 

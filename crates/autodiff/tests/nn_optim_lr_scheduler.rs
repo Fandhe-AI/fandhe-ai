@@ -531,7 +531,7 @@ fn one_cycle_lr_rejects_invalid_arguments() {
 
 #[test]
 fn one_cycle_lr_rejects_configs_whose_derived_lr_is_not_f32_representable() {
-    // codex-review 指摘: `initial_lr`／`min_lr` は `f64` では有限でも
+    // `initial_lr`／`min_lr` は `f64` では有限でも
     // `f32` へ変換した時点で overflow（`infinity`）・underflow
     // （`0.0`）しうる。構築時点で検出し fail-closed に拒否する
     // （`OneCycleLr::new` doc「導出値の `f32` 表現可能性」検証節）。
@@ -568,7 +568,7 @@ fn one_cycle_lr_rejects_configs_whose_derived_lr_is_not_f32_representable() {
 
 #[test]
 fn one_cycle_lr_returns_exact_min_lr_at_and_beyond_final_step_despite_cancellation() {
-    // codex-review 指摘: 線形補間の終端（`p==1.0`）で
+    // 線形補間の終端（`p==1.0`）で
     // `(end_lr-start_lr)*p+start_lr` を経由すると、`start_lr` と
     // `end_lr` の大きさが極端に異なる設定（`final_div_factor` が
     // 非常に大きい）では減算時に `end_lr` が丸め落ち、結果が
@@ -624,24 +624,20 @@ fn one_cycle_lr_is_object_safe_and_reachable_via_dyn_lr_scheduler() {
 
 #[test]
 fn one_cycle_lr_cos_interior_point_stays_positive_despite_magnitude_mismatch() {
-    // codex-review 指摘（PR #1858）: `max_lr=1.0`・`total_steps=
-    // 1_000_000_000`・`div_factor=1e20`（他は既定値）では
-    // `initial_lr≈1e-20`・`min_lr≈1e-24` はともに正の `f32` として
-    // 表現可能（構築は成功する）が、区間内部（端点ではない）の
-    // `lr_at(1)` で旧コサイン補間式
-    // `end_lr + (start_lr-end_lr)/2*(cos_p+1)` を評価すると、
-    // `start_lr - end_lr` の減算で `start_lr`（1e-20）が `end_lr`
-    // （1.0）の桁に完全に埋もれて丸め落ちし、本来 `initial_lr` に
-    // 近い正の値を返すべきところが `0.0` になっていた
-    // （`Sgd::new` は非正の学習率を拒否するため、この `0.0` は
-    // 呼び出し側で fail-closed に拒否されてしまう）。
-    // 端点直接返却（`p<=0.0`/`p>=1.0`）だけでは区間内部を保護
-    // できないため、桁落ち耐性のある `sin²`／`cos²` 重み付き和へ
-    // 補間式を変更した（`lr_at` 実装コメント参照）。本テストは
-    // その是正を固定する。
+    // `max_lr=1.0`・`total_steps=1_000_000_000`・`div_factor=1e20`（他は既定値）では
+    // `initial_lr≈1e-20`・`min_lr≈1e-24` はともに正の `f32` として表現可能
+    // （構築は成功する）が、区間内部（端点ではない）の `lr_at(1)` で素朴な
+    // コサイン補間式 `end_lr + (start_lr-end_lr)/2*(cos_p+1)` を評価すると、
+    // `start_lr - end_lr` の減算で `start_lr`（1e-20）が `end_lr`（1.0）の桁に
+    // 完全に埋もれて丸め落ちし、本来 `initial_lr` に近い正の値を返すべきところが
+    // `0.0` になる（`Sgd::new` は非正の学習率を拒否するため、この `0.0` は
+    // 呼び出し側で fail-closed に拒否されてしまう）。端点直接返却
+    // （`p<=0.0`/`p>=1.0`）だけでは区間内部を保護できないため、桁落ち耐性のある
+    // `sin²`／`cos²` 重み付き和の補間式を使う（`lr_at` 実装コメント参照）。
+    // 本テストはそれを固定する。
     let mut cfg = OneCycleLrConfig::new(1.0, 1_000_000_000);
     cfg.div_factor = 1e20;
-    // `anneal_strategy` は既定 `Cos`（codex 指摘の再現に必須）。
+    // `anneal_strategy` は既定 `Cos`（再現に必須）。
     let sched = OneCycleLr::new(cfg).unwrap();
 
     let lr_at_1 = sched.lr_at(1);
@@ -652,8 +648,8 @@ fn one_cycle_lr_cos_interior_point_stays_positive_despite_magnitude_mismatch() {
     );
 
     // `Sgd::new` の非正学習率拒否契約（`crates/autodiff/src/optim/
-    // sgd.rs`）を実際に満たすことも固定する（codex 指摘の再現条件
-    // 「得られた学習率を `Sgd::new` に渡すと拒否される」の解消確認）。
+    // sgd.rs`）を実際に満たすことも固定する（得られた学習率を `Sgd::new` に
+    // 渡しても拒否されないことの確認）。
     let sgd_cfg = fandhe_ai_autodiff::optim::SgdConfig::new(lr_at_1);
     assert!(
         fandhe_ai_autodiff::optim::Sgd::new(sgd_cfg).is_ok(),

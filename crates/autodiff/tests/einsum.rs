@@ -500,8 +500,7 @@ fn rejects_three_or_more_operands() {
 #[test]
 fn accepts_batch_axis_contraction() {
     // batch 添字（b）を伴う縮約は rank>=3 matmul〈#1715〉への分解で
-    // 受理する（イシュー #2517。従来は #2149 の facade 公開承認待ちで
-    // 拒否していた）。値は Var::matmul と一致する。
+    // 受理する。値は Var::matmul と一致する。
     let tape = Tape::new_with_ops(common::naive_ops());
     let a = tape.var(&t((0..24).map(|x| x as f32).collect(), &[2, 3, 4]));
     let b = tape.var(&t((0..40).map(|x| x as f32).collect(), &[2, 4, 5]));

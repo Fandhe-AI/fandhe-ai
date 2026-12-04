@@ -278,9 +278,8 @@ fn prod_any_all_empty_reduction_rejects_product_overflow_without_panicking() {
     }
 }
 
-// --- `logsumexp`／`norm_p` の非空縮約における確保前バイト数上限検査
-// （codex-review P1 是正 2・イシュー #2147・PR #2263）: 空縮約
-// （`n == 0`）の境界検査（上記）とは別に、`n != 0` でも入力が小さな
+// --- `logsumexp`／`norm_p` の非空縮約における確保前バイト数上限検査:
+// 空縮約（`n == 0`）の境界検査（上記）とは別に、`n != 0` でも入力が小さな
 // ストレージを巨大な shape へ broadcast した view であれば
 // `materialize_one`（`gather_elements`／`dense_vec` による入力実体化）
 // や `eval::logsumexp_along`／`vector_norm_p_along`（`out_shape` の
@@ -331,12 +330,10 @@ fn logsumexp_norm_p_full_reduce_rejects_huge_broadcast_input_without_panicking()
     ));
 }
 
-// --- `prod`／`any`／`all` の非空縮約における確保前バイト数上限検査
-// （codex-review P1 是正 3・イシュー #2147・PR #2263）: 前 2 検査
-// （空縮約向け・`logsumexp`／`norm_p` の非空縮約向け）は棚卸しの範囲が
-// 狭く、`prod`／`any`／`all` は空縮約分岐でしか `checked_bytes_for` を
-// 呼んでいなかった。非空縮約で `x` が小さなストレージを巨大な shape へ
-// broadcast した view の場合、`prod` は `contiguous()`／`cumprod` が、
+// --- `prod`／`any`／`all` の非空縮約における確保前バイト数上限検査:
+// 空縮約向け・`logsumexp`／`norm_p` の非空縮約向けの検査とは別に、`prod`／`any`／`all` が
+// 空縮約分岐でしか `checked_bytes_for` を呼ばないと、非空縮約で `x` が小さなストレージを
+// 巨大な shape へ broadcast した view の場合、`prod` は `contiguous()`／`cumprod` が、
 // `any`／`all` は `x.ne(&zero)` が、入力 shape 相応の `Vec` を無検査に
 // 確保して panic しうる回帰。`reduce_ops::ensure_alloc_fits_f32`
 // （全 5 入口が冒頭で呼ぶ共有ヘルパ）が dispatch 前に拒否することを
@@ -381,12 +378,9 @@ fn prod_any_all_full_reduce_rejects_huge_broadcast_input_without_panicking() {
 }
 
 // --- `norm_p` の `p ∈ {1.0, 2.0}` 委譲バイパスにおける確保前バイト数
-// 上限検査（codex-review P1 是正 3・イシュー #2147・PR #2263）:
-// 対応前は `p == 1.0`／`p == 2.0` の委譲判定（`Var::norm_l1`／
-// `norm_l2` への委譲）が確保前検査より前にあり、新設 API の検査を
-// 迂回して既存経路（本 PR の差分外）へそのまま渡っていた。是正後は
-// 委譲判定より前に `ensure_alloc_fits_f32` を呼ぶため、委譲前に拒否
-// されることを検証する。
+// 上限検査: `p == 1.0`／`p == 2.0` の委譲判定（`Var::norm_l1`／
+// `norm_l2` への委譲）より前に `ensure_alloc_fits_f32` を呼ぶことで、
+// 新設 API の検査を迂回せず委譲前に拒否されることを検証する。
 
 #[test]
 fn norm_p_one_and_two_reject_huge_broadcast_before_delegating() {
@@ -412,12 +406,10 @@ fn norm_p_one_and_two_reject_huge_broadcast_before_delegating() {
     }
 }
 
-// --- 空縮約の計算グラフ接続（codex-review P2 是正・イシュー #2147・
-// PR #2263）: 対応前は `push_leaf` で `x` から独立した定数葉を返して
-// おり、backward で `x` への経路が失われていた（`Gradients::get` が
-// 「loss から未到達」を意味する `Ok(None)` を返す）。是正後は
-// `empty_reduce_identity`（`x.sum(dim)` 経由の合成）で `x` への経路を
-// 保つため、`Gradients::get(&x)` が形状相応（要素数 0）の勾配テンソル
+// --- 空縮約の計算グラフ接続: 空縮約が `x` から独立した定数葉（`push_leaf`）を
+// 返すと、backward で `x` への経路が失われる（`Gradients::get` が「loss から未到達」を
+// 意味する `Ok(None)` を返す）。`empty_reduce_identity`（`x.sum(dim)` 経由の合成）で
+// `x` への経路を保つため、`Gradients::get(&x)` が形状相応（要素数 0）の勾配テンソル
 // を返す（`Ok(Some(_))`）ことを検証する。
 
 #[test]

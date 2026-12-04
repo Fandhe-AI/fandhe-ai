@@ -94,9 +94,9 @@ impl BackendOps for RecordingFusedOps {
                             .into(),
                     ));
                 }
-                // `fandhe_ai_tensor_core::FusedOpKind` は `#[non_exhaustive]`（codex-review
-                // PR #648 P1 是正）のため、別クレートである本テストからの match
-                // は将来の未知 variant に備え `_` 分岐が必須。
+                // `fandhe_ai_tensor_core::FusedOpKind` は `#[non_exhaustive]` のため、
+                // 別クレートである本テストからの match は将来の未知 variant に備え
+                // `_` 分岐が必須。
                 _ => {
                     return Err(BackendError::Unsupported(
                         "run_fused test fixture: unknown FusedOpKind variant \
@@ -430,13 +430,13 @@ fn fan_out_at_limit_boundary_does_not_panic() {
 
 #[test]
 fn balanced_fan_in_add_never_exceeds_chain_limit() {
-    // codex-review PR #406 の P1 是正の回帰テスト（fan-in 反例）:
+    // fan-in 反例の回帰テスト:
     // それぞれ独立に 3 ノードの未実体化枝を構築し、両方を 1 回の
-    // `add` で合流させる。旧実装（`effective_depth`。入力の最大値 + 1）
-    // では合流後の段数が 4（<MAX_FUSED_CHAIN_LEN）のままと誤判定され、
+    // `add` で合流させる。入力の最大値 + 1 で段数を数えると
+    // 合流後が 4（<MAX_FUSED_CHAIN_LEN）のままと誤判定され、
     // `build_lazy_plan` が実際には 7 ノード（3 + 3 + 1）を単一の
-    // `FusionPlan` に収容してしまい `MAX_FUSED_CHAIN_LEN`（= 6）契約を
-    // 破っていた。`Tape::pre_materialize_for_binary_merge`
+    // `FusionPlan` に収容して `MAX_FUSED_CHAIN_LEN`（= 6）契約を破る。
+    // `Tape::pre_materialize_for_binary_merge`
     // （`crates/autodiff/src/tape.rs`）による事前実体化後は、
     // `RecordingFusedOps` が記録する **すべての** `run_fused` 呼び出しの
     // interior 数が `MAX_FUSED_CHAIN_LEN` 以下に収まる。

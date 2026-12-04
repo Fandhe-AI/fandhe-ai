@@ -1,64 +1,48 @@
 //! AMP（自動混合精度。`crate::nn::optim::amp`）を [`DeviceParamStore`] の
-//! 常駐 step へ結線する（イシュー #2181・`docs/device-resident-update-
-//! design.md` 追補）。
+//! 常駐 step へ結線する（イシュー #2181・`docs/device-resident-update-design.md` 追補）。
 //!
-//! `device_store` モジュールの子モジュールとして定義する（`device_store.rs`
-//! 冒頭の `mod amp;` 参照）。子モジュールは親モジュールで定義された
-//! private フィールド・private fn（[`super::DeviceParamStore::pending`]・
-//! [`super::DeviceParamStore::pending_for`] 等）へアクセスできる——Rust の
-//! 可視性は「定義モジュールとその子孫モジュール」単位で決まるため
-//! （`.claude/rules/code-comment-style.md` の「非自明な前提」に対応）。
+//! `device_store` モジュールの子モジュールとして定義する（`device_store.rs` 冒頭の `mod amp;`
+//! 参照）。親モジュールの private フィールド・private fn（[`super::DeviceParamStore::pending`]・
+//! [`super::DeviceParamStore::pending_for`] 等）へアクセスできるのは、Rust の可視性が
+//! 「定義モジュールとその子孫モジュール」単位で決まるため。
 //!
 //! # 設計方針: 既存 `step`／`step_adam`／`step_adamw` の演算列を一切変えない
 //!
-//! AMP は「scale 済み loss を backward → 勾配を unscale → 非有限なら
-//! skip、そうでなければ optimizer step」という**既存 optimizer の外側**の
-//! 前処理・後処理であり、`step()`／`step_adam_impl()` 自体（CUDA Graph
-//! capture 分岐・`pending_backup` 復元・`poisoned` 遷移を含む複雑な
-//! 状態機械）を変更・複製する必要はない。本モジュールは
-//! [`DeviceParamStore::param_grads_to_host`]（既存公開 API。イシュー
-//! #1479）でスケール済み勾配をホストへ実体化し、
-//! [`crate::nn::optim::amp::unscale_grads`] で unscale・非有限検出した
-//! うえで、その結果を [`crate::backward::Gradients::synthetic`]
-//! （`pub(crate)`。本イシューで新設）を使い通常の `Tape::backward` が
-//! 返す形と同じ `Gradients` へ包み直し、**既存の `step`／`step_adam`／
-//! `step_adamw` へそのまま渡す**。これにより:
+//! AMP は「scale 済み loss を backward → 勾配を unscale → 非有限なら skip、そうでなければ
+//! optimizer step」という**既存 optimizer の外側**の前処理・後処理であり、`step()`／
+//! `step_adam_impl()` 自体（CUDA Graph capture 分岐・`pending_backup` 復元・`poisoned` 遷移を含む
+//! 複雑な状態機械）を変更・複製する必要はない。本モジュールは
+//! [`DeviceParamStore::param_grads_to_host`] でスケール済み勾配をホストへ実体化し、
+//! [`crate::nn::optim::amp::unscale_grads`] で unscale・非有限検出したうえで、結果を
+//! [`crate::backward::Gradients::synthetic`]（`pub(crate)`）で通常の `Tape::backward` が返す形と
+//! 同じ `Gradients` へ包み直し、**既存の `step`／`step_adam`／`step_adamw` へそのまま渡す**。
+//! これにより:
 //!
-//! - 更新フェーズ（flat grad アップロード・カーネル起動・CUDA Graph
-//!   capture・`poisoned` 遷移・`step_count`／`sgd_used`／`adam_state` の
-//!   確定）は既存コードを 1 バイトも変更せずに再利用でき、bit 完全一致
-//!   （AC4）が構造的に保証される
-//! - 合成 `Gradients` の `resident_fingerprint` は常に `None` にする
-//!   （`Gradients::synthetic` doc 参照）ため、既存の
-//!   `resident_filled_slots` 判定は常に「resident 経由なし」を返し、
-//!   `any_resident == false`（単一連結バッファの新規アップロード）
-//!   経路が強制される。これは実装計画 §4.1 の「AMP では
-//!   `any_resident` を forced false にする」契約そのもの——AMP は
-//!   unscale のためにどのみち一度ホストへ実体化するので、resident
-//!   直接書き込み経路（デバイス上のまま素通り）を再利用する意味がない
+//! - 更新フェーズ（flat grad アップロード・カーネル起動・CUDA Graph capture・`poisoned` 遷移・
+//!   `step_count`／`sgd_used`／`adam_state` の確定）は既存コードを変更せずに再利用でき、
+//!   bit 完全一致（AC4）が構造的に保証される
+//! - 合成 `Gradients` の `resident_fingerprint` は常に `None` にする（`Gradients::synthetic` doc
+//!   参照）ため、`resident_filled_slots` 判定は常に「resident 経由なし」を返し、
+//!   `any_resident == false`（単一連結バッファの新規アップロード）経路が強制される。AMP は
+//!   unscale のためにどのみち一度ホストへ実体化するので、resident 直接書き込み経路を再利用する
+//!   意味がない（実装計画 §4.1）
 //!
 //! # skip 時の状態遷移契約
 //!
-//! 非有限を検出した場合、`step`／`step_adam`／`step_adamw` を**一切
-//! 呼ばない**（カーネル起動 0 回）。[`super::DeviceParamStore::
-//! abandon_pending_forward`] で forward 登録（`pending`）のみを消費し、
-//! `step_count`／`sgd_used`／`velocity`／`adam_state`／`adam_m`／`adam_v`
-//! は変更しない（Adam の bias correction が `t` に依存するため、skip
-//! した step は `t` を進めてはならない）。`velocity`／`adam_m`／`adam_v`
-//! の遅延確保も既存 `step`／`step_adam_impl` 内部でしか行われないため、
-//! skip 時はどのバッファも確保しない（advisor レビュー指摘: skip は
-//! alloc してはならない）。
+//! 非有限を検出した場合、`step`／`step_adam`／`step_adamw` を**一切呼ばない**（カーネル起動 0 回）。
+//! [`super::DeviceParamStore::abandon_pending_forward`] で forward 登録（`pending`）のみを消費し、
+//! `step_count`／`sgd_used`／`velocity`／`adam_state`／`adam_m`／`adam_v` は変更しない
+//! （Adam の bias correction が `t` に依存するため、skip した step は `t` を進めてはならない）。
+//! `velocity`／`adam_m`／`adam_v` の遅延確保も既存 `step`／`step_adam_impl` 内部でしか行われない
+//! ため、skip 時はどのバッファも確保しない。
 //!
 //! # 勾配の鮮度（`resident_filled_slots`）への影響（A08）
 //!
-//! `resident_filled_slots` の鮮度判定は `grads.resident_fingerprint()`
-//! と `self.backward_serial`／`pending.generation` の**その場の突合**で
-//! 決まり、`step()` 呼び出しが状態を消費してフラグを立てる方式ではない
-//! （`resident_filled_slots` doc 参照）。そのため AMP で skip した後の
-//! 次回 backward・`param_grads_to_host`／`step*` 呼び出しは、新しい
-//! `grads`（新しい `backward_serial`）と新しい `pending` を使って毎回
-//! 再判定されるため、skip によって鮮度判定が stale になることはない
-//! （追加のフラグクリアは不要。単体テスト
+//! `resident_filled_slots` の鮮度判定は `grads.resident_fingerprint()` と
+//! `self.backward_serial`／`pending.generation` の**その場の突合**で決まり、`step()` 呼び出しが
+//! 状態を消費してフラグを立てる方式ではない（`resident_filled_slots` doc 参照）。そのため skip 後の
+//! 次回 backward・`param_grads_to_host`／`step*` 呼び出しは新しい `grads`・新しい `pending` で
+//! 毎回再判定され、鮮度判定が stale になることはない（追加のフラグクリアは不要。単体テスト
 //! `amp_skip_then_next_backward_step_still_fresh` で固定する）。
 
 use fandhe_ai_tensor_core::Tensor;
@@ -75,26 +59,21 @@ use super::DeviceParamStore;
 
 impl DeviceParamStore {
     /// [`super::DeviceParamStore::step`]（SGD）の AMP 版。1 step の使い方:
-    /// `scaler.scale_loss(&loss)` → `tape.backward`／`DeviceParamStore::
-    /// backward` → 本メソッド（内部で unscale・非有限検出・
-    /// `scaler.update` まで完結する）。
+    /// `scaler.scale_loss(&loss)` → `tape.backward`／`DeviceParamStore::backward` → 本メソッド
+    /// （内部で unscale・非有限検出・`scaler.update` まで完結する）。
     ///
-    /// 戻り値 `Ok(true)` はこの step が非有限勾配により **skip** された
-    /// ことを示す（`crate::nn::optim::amp::UnscaleResult::
-    /// should_skip_step` と同じ極性）。skip 時はどのパラメータも
-    /// 更新されず、forward 登録（`pending`）のみが消費される（モジュール
-    /// doc「skip 時の状態遷移契約」参照）。
-    ///
-    /// CUDA／Metal はデバイス側 unscale カーネルを持たないため、
-    /// `param_grads_to_host` によるホスト計算フォールバック（D2H →
-    /// ホスト unscale → 必要なら H2D）を経由する（実装計画 §4.1
-    /// 「新規の `BackendOps` を追加しない理由」）。性能目標は置かない。
+    /// - 戻り値: `Ok(true)` はこの step が非有限勾配により **skip** されたことを示す
+    ///   （`crate::nn::optim::amp::UnscaleResult::should_skip_step` と同じ極性）。skip 時は
+    ///   どのパラメータも更新されず、forward 登録（`pending`）のみが消費される
+    ///   （モジュール doc「skip 時の状態遷移契約」参照）。
+    /// - CUDA／Metal: デバイス側 unscale カーネルを持たないため、`param_grads_to_host` による
+    ///   ホスト計算フォールバック（D2H → ホスト unscale → 必要なら H2D）を経由する。
+    ///   性能目標は置かない。
     ///
     /// # Errors
     ///
-    /// 勾配読み出し・unscale・`step()` 本体・`scaler.update` のいずれかが
-    /// 失敗した場合（`AutodiffError::Backend` でラップされた
-    /// [`fandhe_ai_tensor_core::device::BackendError`] を含む）。
+    /// 勾配読み出し・unscale・`step()` 本体・`scaler.update` のいずれかが失敗した場合
+    /// （`AutodiffError::Backend` でラップされた [`fandhe_ai_tensor_core::device::BackendError`] を含む）。
     ///
     /// **facade 利用者への注意（イシュー #4354）**: 引数の `Tape` は内部クレートの型（`fandhe_ai_autodiff::Tape`）で、公開の `fandhe_ai::Tape`（REQ-12 の newtype）とは別の型であり、facade の型を渡すとコンパイルエラー（E0308）になる。facade からは `fandhe_ai::Tape::step_device_param_store_amp` を使う。対応表は [`DeviceParamStore`] の型 doc を参照。
     pub fn step_amp(

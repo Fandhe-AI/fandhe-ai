@@ -794,7 +794,7 @@ fn loss_class_mandatory_vectors_three_stages() {
     ));
     // CEWO Mean: 重み和 W = 2e-40（非正規化数）は非ゼロ有限だが `1/W` が f32 で overflow する。
     // 損失 `1e-10 * L^2` では `g/W` が約 1e30 で段検査を通るため、係数 `1/W` の検査がないと
-    // 二階勾配が非有限になる（codex P1）。受理は不可、拒否後の child は空。
+    // 二階勾配が非有限になる。受理は不可、拒否後の child は空。
     assert!(!try_case(
         "cewo Mean 重み和の逆数 overflow",
         |tape, z| {
@@ -1147,7 +1147,7 @@ fn triplet_cancellation_in_f32_reconstruction_is_rejected() {
     );
 }
 
-/// Triplet の大きな p で norm=2^(1/p) が f32 で 1 に潰れ、二階の曲率が解析値から外れる入力は拒否する（Codex P1）。
+/// Triplet の大きな p で norm=2^(1/p) が f32 で 1 に潰れ、二階の曲率が解析値から外れる入力は拒否する。
 #[test]
 fn triplet_huge_p_norm_collapse_is_rejected() {
     fn build<'t>(_: &'t Tape, z: &Var<'t>) -> BuildResult<'t> {
@@ -1243,7 +1243,7 @@ fn triplet_p_between_1_and_2_tiny_component_is_rejected() {
 }
 
 /// Triplet の f32 丸め後に最大成分が 1 を僅かに下回り、巨大な p で `|u|^p` が 0 に潰れる入力は拒否する
-/// （norm=0 の Div で二階が NaN になるのを防ぐ。Codex P1）。
+/// （norm=0 の Div で二階が NaN になるのを防ぐ）。
 #[test]
 fn triplet_large_p_f32_rounding_underflow_is_rejected() {
     fn build<'t>(_: &'t Tape, z: &Var<'t>) -> BuildResult<'t> {
@@ -1267,7 +1267,7 @@ fn triplet_large_p_f32_rounding_underflow_is_rejected() {
 
 /// Triplet の累乗和 `ssum` が f64 では有限でも f32 の `PowScalar` で overflow する入力
 /// （差分の f32 再構成と逆スケールの積が 1 を僅かに超え、p=1e9 で `|u|^p` が約 1e51）は、
-/// 逆伝播の 0×inf による NaN を避けるため型付きエラーで拒否する（Codex P1）。
+/// 逆伝播の 0×inf による NaN を避けるため型付きエラーで拒否する。
 #[test]
 fn triplet_large_p_f32_pow_overflow_is_rejected() {
     fn build<'t>(_: &'t Tape, z: &Var<'t>) -> BuildResult<'t> {
@@ -1397,7 +1397,7 @@ fn scaled<'t>(tape: &'t Tape, l: Var<'t>, scale: f32) -> BuildResult<'t> {
     l.mul(&tape.var_no_grad(&Tensor::scalar(scale)))?.sum(None)
 }
 
-/// PR #3947 の Codex P1: x1=[1]、x2=[1]、y=[1]、Sum の Cosine に 1e10 を掛けると、f32 構造は
+/// x1=[1]、x2=[1]、y=[1]、Sum の Cosine に 1e10 を掛けると、f32 構造は
 /// `m' = a'² + ε'` の ε' を丸めで失い二階が 0 になる（真値は `3·1e10·ε/(1+ε)^3 ≈ 0.03`）。相殺の
 /// 総括判定で拒否され、係数 1 では受理されて閉形式の参照（ε = 1e-12）と一致する。
 #[test]
@@ -1600,7 +1600,7 @@ fn multilabel_soft_sigma_near_target_g_path_is_rejected_or_exact() {
     }
 }
 
-/// PR #3947 の Codex P1（2 回目の underflow の類型）: 一般の p で、差分 `a − p = [1e10, 1e10, 1e-40]` の
+/// 2 回目の underflow の類型: 一般の p で、差分 `a − p = [1e10, 1e10, 1e-40]` の
 /// 第 3 成分は f32 の `v·(1/mx)` で 0 へ underflow し、p = 2.1 ではその成分の曲率
 /// `(p−1)/N·q^(p−2)·(1 − q^p)` が構造上 0 になる（1e14 倍で参照は約 0.0765）。f32 で再現した中間値から
 /// 組んだ二階と参照の差で拒否され、受理される係数では閉形式の参照と REQ-2 で一致する。
@@ -1659,7 +1659,7 @@ fn triplet_scaled_component_underflow_is_rejected_or_exact() {
     );
 }
 
-/// Bugbot（PR #3947）の指摘: p=2 の Triplet の構造 `u/norm'` は、符号を f32 で再構成した差分
+/// p=2 の Triplet の構造 `u/norm'` は、符号を f32 で再構成した差分
 /// `fl(fl(x − y) + eps)·fl(1/mx)` から取る。ホストの f64 の差分 `(x − y) + eps` と符号が反転する入力が
 /// あると、ホストの符号を共有した V_str では検出できない。ここでは次を確かめる。
 /// 1. 反転は起きない: 丸め `fl` は単調で、`eps` は f32 で表せるので、`(x − y) + eps > 0` なら
