@@ -47,7 +47,8 @@ fn truncation_bounds_output_for_large_tensor_via_facade() {
 fn truncation_bounds_output_when_no_single_axis_exceeds_edge_items_via_facade() {
     // 各軸長 2・rank 20（numel = 2^20 = 1,048,576）は、どの軸も
     // `2 * FMT_EDGE_ITEMS` を超えず軸ごとの打ち切りが発動しない。
-    // `tensor-core::tensor_fmt` のグローバル予算が出力を抑えることを facade 経由で確認する。
+    // `tensor-core::tensor_fmt` のグローバル予算が出力を抑えること（予算がないと出力が 5MB 超・
+    // 打ち切りマーカーなしに膨張する）を facade 経由で確認する。
     let t: Tensor<f32> = Tensor::zeros(&[2; 20]).unwrap();
     let s = format!("{}", t);
     assert!(s.contains("..."), "{s}");
