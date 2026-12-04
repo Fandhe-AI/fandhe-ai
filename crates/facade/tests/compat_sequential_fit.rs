@@ -336,16 +336,13 @@ fn fit_rejects_zero_epochs() {
 
 #[test]
 fn fit_rejects_huge_epochs_without_panicking() {
-    // codex-review 指摘（PR #1877・イシュー #1761）: `FitConfig::new(usize::MAX, ..)`
-    // のような巨大な `epochs` を渡すと、`History.loss` 用の
-    // `Vec::with_capacity` が capacity overflow で panic していた
+    // `FitConfig::new(usize::MAX, ..)` のような巨大な `epochs` を渡しても、`History.loss` 用の
+    // `Vec::with_capacity` で capacity overflow の panic を起こさない
     // （本番経路の panic 禁止。`.claude/rules/security.md` A03 の精神）。
-    // `try_reserve_exact` への切替後は panic せず型付きエラーを返し、
-    // 呼び出し元の復元経路（compile 済み状態の維持）も機能することを
-    // 確認する。イシュー #2249 で確保失敗の報告経路を非アロケーション化
-    // したため、返る variant は `InvalidArgument(String)` から
-    // `Shape(ShapeError::ElementCountOverflow)` へ変わった（公開面の
-    // 挙動変更。PR 本文参照）。
+    // `try_reserve_exact` により panic せず型付きエラーを返し、確保失敗の報告経路は
+    // 非アロケーション化しているため、返る variant は
+    // `Shape(ShapeError::ElementCountOverflow)`（`InvalidArgument(String)` ではない）。
+    // 呼び出し元の復元経路（compile 済み状態の維持）も機能することを確認する。
     let (x, y) = gen_regression_data(SEED_DATA);
     let mut model = build_model();
     model

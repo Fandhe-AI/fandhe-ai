@@ -1,5 +1,5 @@
 //! HF（PyTorch）レイアウトの safetensors ↔ `compat::Sequential`
-//! state_dict 変換（`convert.rs`。イシュー #2080・親 #2059）の契約
+//! state_dict 変換（`convert.rs`）の契約
 //! テスト。`fandhe_ai`（facade）・`std` のみを import する
 //! （`interop_safetensors_roundtrip.rs`・`interop_onnx_import.rs` と
 //! 同じ流儀。facade が唯一のサポートされる公開 API 面。
@@ -208,7 +208,7 @@ fn in_proj_shape_mismatch_is_typed_error() {
 /// `extra_allowlist` 判定を経由せず `{idx}.` グループへ入る）を通る。
 /// 既知の 12 キーを消費した後、`sub` に本キーが未消費で残っていれば
 /// 無言 drop されず `UnexpectedKey` で拒否される（REQ-7「無言 skip
-/// 禁止」。コードレビュー指摘の回帰テスト）。
+/// 禁止」）。
 #[test]
 fn unexpected_prefixed_key_within_layer_is_rejected_not_dropped() {
     let (mut pt, _model) = synthetic_pytorch_checkpoint();
@@ -229,9 +229,8 @@ fn unexpected_prefixed_key_within_layer_is_rejected_not_dropped() {
 /// `in_proj_weight` が rank-1（例 shape `[24]`）等、`shape()[1]` の
 /// index が範囲外になる不正 shape の場合でも `from_pytorch_layout` は
 /// panic せず型付き `Err` を返す（`.claude/rules/security.md` A03
-/// 「境界検査を省略しない」。コードレビュー指摘の回帰テスト:
-/// 修正前は `embed_dim = in_proj_weight.shape()[1]` が shape 検証より
-/// 先に実行され `index out of bounds` で panic していた）。
+/// 「境界検査を省略しない」。`embed_dim = in_proj_weight.shape()[1]` を
+/// shape 検証より前に実行すると `index out of bounds` で panic する）。
 #[test]
 fn in_proj_rank1_weight_is_typed_error_not_panic() {
     let (mut pt, _model) = synthetic_pytorch_checkpoint();
@@ -300,8 +299,7 @@ fn unsupported_dtype_is_typed_error() {
 /// 数値 index 正規化（`split_index_prefix`）で `"1.weight"` と
 /// `"01.weight"` が同じ `(1, "weight")` へ衝突するケースは、無言で
 /// 一方を上書きせず `DuplicateNormalizedKey` で拒否される（REQ-7
-/// 「無言 skip 禁止」・`.claude/rules/security.md` A03/A08。PR #2224
-/// codex-review 指摘の回帰テスト）。
+/// 「無言 skip 禁止」・`.claude/rules/security.md` A03/A08）。
 #[test]
 fn duplicate_normalized_index_prefix_is_rejected_not_silently_overwritten() {
     let mut pt = HashMap::new();
@@ -348,8 +346,7 @@ fn duplicate_normalized_index_prefix_is_rejected_in_group_by_index_too() {
 
 /// 非信頼な外部 shape 由来の `embed_dim` が巨大な場合、`3 * embed_dim`
 /// の検証前乗算がオーバーフローしても panic・wrap せず `ShapeOverflow`
-/// で拒否される（`.claude/rules/security.md` A03。PR #2224 codex-review
-/// 指摘の回帰テスト）。
+/// で拒否される（`.claude/rules/security.md` A03）。
 #[test]
 fn split_in_proj_huge_embed_dim_is_typed_error_not_overflow() {
     // `e > usize::MAX / 3` を満たす値。shape 検査より前に

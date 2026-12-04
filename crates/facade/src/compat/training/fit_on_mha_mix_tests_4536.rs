@@ -1,17 +1,17 @@
-//! イシュー #4536: `fit_on` の E1 が、MHA と Linear・LayerNorm・Embedding・Flatten の混在モデルを CPU で受理する
-//! ことの結合テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md` §17 の #4536 の節。#4495 の受け入れ条件
-//! 「embedding→MHA→linear 系の `fit_on` 結合テスト」の未達分）。
+//! `fit_on` の E1 が、MHA と Linear・LayerNorm・Embedding・Flatten の混在モデルを CPU で受理する
+//! ことの結合テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md` §17 の #4536 の節。
+//! 「embedding→MHA→linear 系の `fit_on` 結合テスト」）。
 //!
 //! # 構成
 //! - (a) 受理する構成で、`fit_on(Device::Cpu)` がホストの CPU `fit` と同じシード・同じデータで、`History`・
 //!   実際の学習バッチ列・最終パラメータを REQ-2 統一複合判定（`composite_close_f32`。tolerance は変えない）で
 //!   満たす。shuffle なし・あり・端数バッチ・`drop_last` を含む。`Embedding → MHA → Flatten(1, 2) → Linear` が
 //!   受け入れ形（ホストの `Linear` は rank 3 を拒否するため、Flatten で行へ畳む）。
-//! - (b) 拒否: ROCm・Metal は層フラグ false のまま（CUDA は #4510 で解放）、Flatten を含むモデルへの検証データは E1 が store 生成前に
-//!   `Unsupported`（eval チェーンは MHA と Flatten の混在を受けない）、MHA 列の CE・Adam も `Unsupported`で、
-//!   いずれもパラメータは bit 不変。
+//! - (b) 拒否: ROCm・Metal は層フラグ false のまま（CUDA は解放済み）、Flatten を含むモデルへの検証データは E1 が
+//!   store 生成前に `Unsupported`（eval チェーンは MHA と Flatten の混在を受けない）、MHA 列の CE・Adam も
+//!   `Unsupported` で、いずれもパラメータは bit 不変。
 //!
-//! # 同一デバイスの Tape 参照（#4600）
+//! # 同一デバイスの Tape 参照
 //! `tape_reference_with_validation_and_callbacks_cases` が、validation つき（Flatten なしの Embedding→MHA→LayerNorm
 //! だけ。Flatten を含むモデルは E1 が検証データを拒否する）の `val_loss`・検証 logits と、全 4 構成の `predict`・
 //! callback（`EarlyStopping(restore_best_weights)`・`ModelCheckpoint`）の保存・復元重みを同一デバイスの Tape 参照と

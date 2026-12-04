@@ -1,10 +1,9 @@
 //! `compat::Sequential::add_max_pool2d`／`add_max_pool1d`／
 //! `add_avg_pool2d`／`add_avg_pool1d`／`add_adaptive_avg_pool2d`／
-//! `add_adaptive_avg_pool1d`（イシュー #1957・親 #1618。2026-09-17
-//! ユーザー承認〈選択肢 A・6 メソッド一括追加〉）の facade 公開面を
+//! `add_adaptive_avg_pool1d` の facade 公開面を
 //! 検証する統合テスト。
 //!
-//! - 受入条件（issue 本文）: `Sequential` 経由（`predict`）の出力が
+//! - 受入条件: `Sequential` 経由（`predict`）の出力が
 //!   `Var::max_pool2d` 等の直接呼び出しと **bit 完全一致**（6 型とも）。
 //! - `predict`（tape 不要経路）と `forward`（`fandhe_ai::tape()` 上）が
 //!   bit 完全一致（6 型とも）。
@@ -23,8 +22,7 @@
 //! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない
 //! （`fandhe_ai::tape()` 既定 CPU 経由）。CUDA／Metal 実機での facade
 //! parity は未実測のまま Mac／GB10 セッションへ申し送り（既存 Pooling
-//! カーネル自体の parity は #1902／#1903 で実測済み。本 issue は新規
-//! カーネルを追加しない）。
+//! カーネル自体の parity は #1902／#1903 で実測済み。新規カーネルは追加しない）。
 
 use fandhe_ai::compat::Sequential;
 use fandhe_ai::optim::{Sgd, SgdConfig};

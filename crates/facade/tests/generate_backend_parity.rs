@@ -1,7 +1,7 @@
-//! `fandhe_ai_autodiff::generate`（イシュー #2191）の facade 横断 parity
+//! `fandhe_ai_autodiff::generate` の facade 横断 parity
 //! テスト（`kv_cache_backend_parity.rs` と同型）。
 //!
-//! facade は #2575 で `fandhe_ai::inference::{generate, GenerateConfig, ..}` を純再エクスポート
+//! facade は `fandhe_ai::inference::{generate, GenerateConfig, ..}` を純再エクスポート
 //! として公開済み（`docs/facade-generate-decision.md` §17。公開経路の単体テストは
 //! `generate_facade.rs`）。本テストは `Tape::new_with_ops` でバックエンドを選ぶ必要があり、
 //! facade には `BackendOps` 注入経路が無い（REQ-12）ため、引き続き内部クレート
@@ -13,8 +13,8 @@
 //!   `NaiveOps`（`Tape::new()`）を使うモデルとで、同一 prompt・同一
 //!   `GenerateConfig`（Greedy・TopK）の生成 token 列が一致することを
 //!   検証する。token 列一致だけでは同じ token が選ばれつつ logits が
-//!   REQ-2 の統一複合判定から外れるケースを見逃すため（codex-review
-//!   指摘・PR #2324）、`generate()` が実際に辿った token 列を
+//!   REQ-2 の統一複合判定から外れるケースを見逃すため、
+//!   `generate()` が実際に辿った token 列を
 //!   `replay_capturing_logits` で再生し、各 `forward_step` の logits も
 //!   `assert_parity` で突合する。
 //! - `#[ignore]`: Metal／CUDA バックエンドを使うモデルと CPU の生成
@@ -185,7 +185,7 @@ fn greedy_argmax(row: &[f32]) -> usize {
 /// （host `Vec<f32>`。shape `[1, l_new, V]` をそのままフラット化した
 /// もの）を token 列とあわせて返す。
 ///
-/// codex-review 指摘（PR #2324・イシュー #2191）: 既存のバックエンド
+/// 既存のバックエンド
 /// 横断比較（`metal_backend_ops_matches_cpu_backend_ops_for_greedy_
 /// generation`・`cuda_backend_ops_matches_cpu_backend_ops_for_greedy_
 /// generation`）は最終 token 列のみを突合しており、同じ token が
@@ -237,7 +237,7 @@ fn run_greedy_capturing_logits<M: AutoregressiveModel>(
 /// 再生するため `SamplingStrategy::TopK`／`Temperature` の乱数選択
 /// ロジック（`sample_step`・`Generator::multinomial` 等はいずれも
 /// `pub(crate)`／内部実装のためテストクレートから直接再現できない）を
-/// 再実装せずに済む。codex-review 指摘（PR #2324・イシュー #2191）:
+/// 再実装せずに済む。また、
 /// CPU 間比較（`cpu_backend_ops_matches_naive_ops_for_greedy_
 /// generation`／`..._top_k_generation_with_same_seed`）が最終 token 列
 /// のみを突合しており、同じ token が選ばれても logits が REQ-2 の
@@ -288,8 +288,8 @@ fn cpu_backend_ops_matches_naive_ops_for_greedy_generation() {
         "CpuBackendOps と NaiveOps で generate() の token 列が一致しない"
     );
 
-    // token 列一致だけでは logits 自体の乖離を見逃すため（codex-review
-    // 指摘・PR #2324）、generate() が辿った token 列を再生して各
+    // token 列一致だけでは logits 自体の乖離を見逃すため、
+    // generate() が辿った token 列を再生して各
     // forward_step の logits を REQ-2 の統一複合判定（`assert_parity`）
     // で突合する。
     let cpu_logits = replay_capturing_logits(&cpu_model, &prompt, &cpu_ids);
@@ -323,8 +323,8 @@ fn cpu_backend_ops_matches_naive_ops_for_top_k_generation_with_same_seed() {
          token 列が一致しない"
     );
 
-    // token 列一致だけでは logits 自体の乖離を見逃すため（codex-review
-    // 指摘・PR #2324）、generate() が辿った token 列を再生して各
+    // token 列一致だけでは logits 自体の乖離を見逃すため、
+    // generate() が辿った token 列を再生して各
     // forward_step の logits を REQ-2 の統一複合判定（`assert_parity`）
     // で突合する。
     let cpu_logits = replay_capturing_logits(&cpu_model, &prompt, &cpu_ids);
@@ -361,8 +361,8 @@ fn metal_backend_ops_matches_cpu_backend_ops_for_greedy_generation() {
         "Metal と CPU で generate() の token 列が一致しない"
     );
 
-    // token 列一致だけでは logits 自体の乖離を見逃すため（codex-review
-    // 指摘・PR #2324）、各 forward_step の logits を REQ-2 の統一複合
+    // token 列一致だけでは logits 自体の乖離を見逃すため、
+    // 各 forward_step の logits を REQ-2 の統一複合
     // 判定（`assert_parity`）で突合する。
     let (metal_ids, metal_logits) = run_greedy_capturing_logits(&metal_model, &prompt, max_length);
     let (cpu_ids, cpu_logits) = run_greedy_capturing_logits(&cpu_model, &prompt, max_length);
@@ -395,8 +395,8 @@ fn cuda_backend_ops_matches_cpu_backend_ops_for_greedy_generation() {
         "CUDA と CPU で generate() の token 列が一致しない"
     );
 
-    // token 列一致だけでは logits 自体の乖離を見逃すため（codex-review
-    // 指摘・PR #2324）、各 forward_step の logits を REQ-2 の統一複合
+    // token 列一致だけでは logits 自体の乖離を見逃すため、
+    // 各 forward_step の logits を REQ-2 の統一複合
     // 判定（`assert_parity`）で突合する。
     let (cuda_ids, cuda_logits) = run_greedy_capturing_logits(&cuda_model, &prompt, max_length);
     let (cpu_ids, cpu_logits) = run_greedy_capturing_logits(&cpu_model, &prompt, max_length);

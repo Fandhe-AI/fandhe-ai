@@ -1,5 +1,5 @@
-//! facade `fandhe_ai::inference::BatchScheduler::step_batched`（テンソル単位バッチ。#3106）が、各要求の
-//! 出力を単独 `generate`（B = 1）と一致させることの結合テスト（イシュー #3107・親 #3103。設計記録
+//! facade `fandhe_ai::inference::BatchScheduler::step_batched`（テンソル単位バッチ）が、各要求の
+//! 出力を単独 `generate`（B = 1）と一致させることの結合テスト（設計記録
 //! `docs/facade-speculative-decoding-batching-design.md` §6.3・§21.8・§28）。
 //!
 //! 承認の根拠は D-A の範囲（§21.1）に限り、本ファイルは新しい承認を主張しない。tolerance

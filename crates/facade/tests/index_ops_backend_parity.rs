@@ -1,7 +1,6 @@
-//! `where_cond`／`masked_fill`（イシュー #1637）・`narrow`（#1598／
-//! #1680 で実装済みだが 3 バックエンド parity テストが `crates/facade/
-//! tests/` に存在しなかった分の受入補完）・`one_hot`（**非微分演算**。
-//! イシュー #1755）の facade 到達経路（既存 `Var` 再エクスポート経由。
+//! `where_cond`／`masked_fill`・`narrow`（3 バックエンド parity テストの
+//! 受入補完）・`one_hot`（**非微分演算**）の facade 到達経路
+//! （既存 `Var` 再エクスポート経由。
 //! 新規 `pub use`／`pub fn` は追加していない）の受け入れ条件対応テスト
 //! （`shape_ops_backend_parity.rs`・`softmax_backend_parity.rs` と同型）。
 //!

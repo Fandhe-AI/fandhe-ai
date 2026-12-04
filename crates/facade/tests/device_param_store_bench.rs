@@ -1,4 +1,4 @@
-//! イシュー #936 受け入れ条件 2（ベンチ非後退確認）: 旧経路
+//! 受け入れ条件 2（ベンチ非後退確認）: 旧経路
 //! （`Sgd::step` + `Sequential::apply_parameters`。毎 step `Linear::bind`
 //! が `weight`／`bias` をホストからバックエンドへ再アップロードする）と
 //! 新経路（`Sequential::init_device_param_store` + 毎 step
@@ -13,7 +13,7 @@
 //! 中央値」）。非後退の判定は `docs/perf/device-resident-update-bench.md`
 //! への実測記録で人間が行う。
 //!
-//! **転送モデルの前提（PR #954 申し送り。設計文書 §3.3）**: 新経路が削減
+//! **転送モデルの前提（設計文書 §3.3）**: 新経路が削減
 //! するのは「param の毎 step 再アップロード」のみであり、
 //! `register_resident_leaves` は毎 step D2H download を行い、GEMM は内部で
 //! H2D upload を行う。よって新経路が旧経路より必ず高速であるとは限らない
@@ -24,19 +24,18 @@
 //! `bind` の再アップロードを含む）を主計測とし、参考として更新フェーズ
 //! 単体（旧: `Sgd::step` + `apply_parameters`、新:
 //! `step_device_param_store`）も計測し (b)（毎 step 再アップロードの
-//! 削減効果）の要因分離を観察できるようにする。#931 系のタイムアップ
+//! 削減効果）の要因分離を観察できるようにする。タイムアップ
 //! 初期化コスト (a) はどちらの経路も同一の `tape_for` 呼び出しコストを
 //! 払うため、本ベンチは (a) の差ではなく (b) の差を主眼に置く（設計文書
 //! §7「#936 への引き渡し事項」）。
 //!
-//! **#1023 追補**: `DeviceParamStore` の内部実装をパラメータ横断の単一
-//! 連結バッファへ再構成し、更新フェーズ（grad upload・
-//! `sgd_step_device_tracked` 起動）をパラメータ数に依らず 1 回／step へ
-//! バッチ化した（`crates/autodiff/src/optim/device_store.rs` モジュール
-//! 冒頭コメント参照）。本ベンチは呼び出し側 API（`init_device_param_store`／
-//! `forward_resident`／`step_device_param_store`）を変更なしで計測する
-//! ため、変更後の理論的なディスパッチ回数（更新フェーズ: 2N → 2）を
-//! 自動的に反映する。Metal 実機・DGX Spark GB10 実機での再計測は
+//! **更新フェーズのバッチ化**: `DeviceParamStore` はパラメータ横断の単一
+//! 連結バッファを持ち、更新フェーズ（grad upload・`sgd_step_device_tracked` 起動）
+//! はパラメータ数に依らず 1 回／step である
+//! （`crates/autodiff/src/optim/device_store.rs` モジュール冒頭コメント参照）。
+//! 本ベンチは呼び出し側 API（`init_device_param_store`／`forward_resident`／
+//! `step_device_param_store`）を変更なしで計測するため、このディスパッチ回数
+//! （更新フェーズ: 2N → 2）が自動的に反映される。Metal 実機・DGX Spark GB10 実機での再計測は
 //! `docs/perf/device-resident-update-bench.md` §6 追補を参照。
 
 use std::time::Instant;
@@ -98,7 +97,7 @@ fn run_legacy_path(device: Device, steps: usize) -> (f64, f64) {
         let t_step = Instant::now();
         // `t_update` は `sgd.step` 直前に確定するが、経過時間の加算は
         // `model.apply_parameters` の後で行う。update フェーズの定義
-        // （本ファイル冒頭コメント・#955 レビュー指摘）は「`Sgd::step` +
+        // （本ファイル冒頭コメント）は「`Sgd::step` +
         // `apply_parameters`」であり、resident 側の `step_device_param_store`
         // （更新処理全体を計測）と対称な区間にするため。
         let (updated, t_update) = {

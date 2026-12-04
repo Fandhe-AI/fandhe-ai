@@ -1,15 +1,12 @@
-//! イシュー #294（feat(compat): Sequential の学習 API〈optimizer 接続〉
-//! 対応）の受け入れ条件 2「optimizer（`fandhe_ai_autodiff::optim::Sgd`・
-//! `fandhe_ai_autodiff::nn::optim::AdamW`）と組み合わせた学習ループの動作を確認
-//! するテスト」を公開 API（`fandhe_ai::compat`）経由で検証する統合テスト
-//! （TASK-9.2a・#95 で `fandhe_ai_autodiff::compat` に実装。TASK-9.4・#411 で
-//! `fandhe_ai::compat` へ移設）。
+//! `Sequential` の学習 API（optimizer 接続）の受け入れ条件 2「optimizer
+//! （`fandhe_ai_autodiff::optim::Sgd`・`fandhe_ai_autodiff::nn::optim::AdamW`）と
+//! 組み合わせた学習ループの動作を確認するテスト」を公開 API
+//! （`fandhe_ai::compat`）経由で検証する統合テスト。
 //!
 //! `crates/autodiff/tests/nn_train_convergence.rs` は `nn::Linear` を
-//! 直接使う手動学習ループ（optimizer 未実装〈#192 着手前〉当時のテスト
-//! ローカル SGD 代替）を固定するのに対し、本ファイルは
-//! **`compat::Sequential::bind` が返す `SequentialVars` 経由の学習
-//! ループ**と、実装済みの `fandhe_ai_autodiff::optim::Sgd`/`fandhe_ai_autodiff::nn::optim::
+//! 直接使う手動学習ループ（テストローカルの SGD 代替）を固定するのに対し、
+//! 本ファイルは **`compat::Sequential::bind` が返す `SequentialVars` 経由の学習
+//! ループ**と、`fandhe_ai_autodiff::optim::Sgd`/`fandhe_ai_autodiff::nn::optim::
 //! AdamW` を接続する点が異なる。
 //!
 //! **決定的シード**: 重み初期化（`Sequential::add_linear` の `seed`
@@ -22,15 +19,10 @@
 //! 新規の許容誤差は設けない。手動ループとのパリティ確認はビット一致
 //! （tolerance 不使用。`coding-rust.md`「許容誤差を単独で緩和しない」）。
 //!
-//! **TASK-9.4 での構成変更**: 旧 `fandhe_ai_autodiff::compat` 版は `tests/common`
-//! （`autodiff` クレート非公開 API を再実装した naive `BackendOps`
-//! フィクスチャ）で `Tape` を構築していたが、`facade` から `autodiff` の
-//! 統合テスト専用フィクスチャは到達できないため、`fandhe_ai::tape()`
-//! （composition root・既定 CPU・`CpuBackendOps`・融合有効）へ差し替えた。
-//! 本ファイルの各テストは「手動ループ」と「Sequential 経由ループ」の
-//! **同一 ops 同士**のビット一致比較（parity ではなく完全一致）が主眼
-//! であり、どちらの ops 実装を使っても両者が同一である限り判定の意味は
-//! 変わらない。
+//! **Tape**: `fandhe_ai::tape()`（composition root・既定 CPU・`CpuBackendOps`・
+//! 融合有効）で構築する。各テストは「手動ループ」と「Sequential 経由ループ」の
+//! **同一 ops 同士**のビット一致比較（parity ではなく完全一致）が主眼であり、
+//! どちらの ops 実装を使っても両者が同一である限り判定の意味は変わらない。
 //!
 //! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない。
 

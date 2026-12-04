@@ -3,10 +3,7 @@
 //! `compat::Sequential::add_*` だけを組み合わせた薄いラッパー `Mlp`（全結合分類器）と
 //! `LeNet`（Conv2d 2 層 + Dense 2 層の CNN）に加え、残差加算を手組みする `ResNet`
 //! （CIFAR 版 `6n+2`）・`ResNetBlock` と、エンコーダだけの分類器 `TransformerClassifier`
-//! （構成値 `TransformerClassifierConfig`）を公開する。実体は `examples/models/` の利用者コード
-//! （イシュー #2201・#2202）で、イシュー #2974（`Mlp`／`LeNet`。親 #2541・Phase 11-1）と
-//! #2975（`ResNet` 系。Phase 11-2）で本モジュールへ移した。承認の根拠はイシュー #2499 の
-//! 所有者コメント（issuecomment-6097478475）と `docs/reference-models-decision.md` §11。
+//! （構成値 `TransformerClassifierConfig`）を公開する。承認の根拠は `docs/reference-models-decision.md` §11。
 //!
 //! # 公開する型
 //!
