@@ -1,10 +1,10 @@
-//! ローカルモデルレジストリ公開面（イシュー #2087・親 #2082）。
+//! ローカルモデルレジストリ公開面。
 //!
 //! 利用者がホームディレクトリ配下に手動配置したプリトレイン重みを、
 //! 名前・バージョンで一元管理し同期ロードする入口 `ModelRegistry` を
 //! 提供する。数値経路（`Op`／`BackendOps`／VJP／カーネル）には一切
 //! 触れず、ホスト側のパス管理と既存の
-//! [`crate::interop::safetensors::load_safetensors_f32`]（#2019）への
+//! [`crate::interop::safetensors::load_safetensors_f32`] への
 //! 委譲のみで完結する（REQ-12「任意 `BackendOps` 注入の公開 API を
 //! 設けない」と矛盾しない）。
 //!
@@ -30,22 +30,20 @@
 //!                                    `load`／`available_models` は参照しない
 //! ```
 //!
-//! 配置は利用者（または将来のダウンロード側。#2088 リモート取得。本
-//! イシューのスコープ外）が行うか、[`crate::model::ModelRegistry::save`]（#3119。
-//! `docs/facade-model-registry-decision.md` §16）で書き込む。`save` 以外の
+//! 配置は利用者が行うか、[`crate::model::ModelRegistry::save`]
+//! （`docs/facade-model-registry-decision.md` §16）で書き込む。`save` 以外の
 //! メソッド（`new`・`load`・`available_models` 等）はディレクトリの
 //! 作成・削除を一切行わない読み取り専用で、`save` も削除は自分の一時
 //! ファイルに限り、作成するのはルートと `<name>`・`<version>` だけである。
 //!
-//! # `load` の戻り値型（受入条件からの逸脱・承認事項）
+//! # `load` の戻り値型
 //!
-//! イシュー受入条件の字面は `load` の戻り値要素型を単一 `Tensor` とする
-//! が、本実装は [`std::collections::HashMap<String, crate::Tensor<f32>>`]
-//! （state dict）を返す。safetensors ファイルは複数テンソルを保持し、
-//! 消費先の [`crate::compat::Sequential::load_state_dict`] も map を
-//! 取るため、単一 `Tensor` 化には恣意的な規則（どのキーを選ぶか）が
-//! 必要になる。詳細・代替案（`load_tensor(name, version, key)` の追加）
-//! は `docs/facade-model-registry-decision.md` を参照。
+//! 受入条件の字面は `load` の戻り値要素型を単一 `Tensor` とするが、本実装は
+//! [`std::collections::HashMap<String, crate::Tensor<f32>>`]（state dict）を返す。
+//! safetensors ファイルは複数テンソルを保持し、消費先の
+//! [`crate::compat::Sequential::load_state_dict`] も map を取るため、単一 `Tensor` 化には
+//! 恣意的な規則（どのキーを選ぶか）が必要になる。詳細・代替案（`load_tensor(name, version, key)`
+//! の追加）は `docs/facade-model-registry-decision.md` を参照。
 //!
 //! # 非信頼入力の扱い（OWASP A01／A03。`.claude/rules/security.md`）
 //!
@@ -59,17 +57,13 @@
 //!
 //! 文字集合検証だけでは、レジストリ配下に事前配置されたシンボリック
 //! リンク経由のキャッシュルート脱出（`<root>/<name>`・`<version>`・
-//! `model.safetensors` のいずれかがリンクである場合）を防げない
-//! （codex-review 指摘・PR #2226）。`load`・`available_models` は
-//! ともに内部の `resolve_model_file` を経由し、次の多層防御で
-//! シンボリックリンク経由の脱出・検査後の差し替え（TOCTOU）・非通常
-//! ファイル（FIFO・ソケット・デバイス等）の受理・上限なしのメモリ
-//! 確保（手順 5〜6）をすべて防ぐ（同じく
-//! codex-review 指摘・PR #2226。当初案は「検査後の open までの TOCTOU
-//! は当時の許容依存区分に無い `libc` 直接依存が要るため対象外」としていた
-//! が、`libc` クレートを追加せずとも `std::os::unix::fs::OpenOptionsExt`
-//! （`custom_flags`）で `O_NOFOLLOW`／`O_NONBLOCK` の生値を渡せるため、
-//! この判断は撤回し下記の対策へ差し替えた）:
+//! `model.safetensors` のいずれかがリンクである場合）を防げない。
+//! `load`・`available_models` はともに内部の `resolve_model_file` を経由し、
+//! 次の多層防御でシンボリックリンク経由の脱出・検査後の差し替え（TOCTOU）・
+//! 非通常ファイル（FIFO・ソケット・デバイス等）の受理・上限なしのメモリ
+//! 確保（手順 5〜6）をすべて防ぐ。`libc` クレートは使わず
+//! `std::os::unix::fs::OpenOptionsExt`（`custom_flags`）で `O_NOFOLLOW`／
+//! `O_NONBLOCK` の生値を渡す:
 //!
 //! 1. `name`・`version`・葉ファイルの各段を [`std::fs::symlink_metadata`]
 //!    （リンクを辿らない）で検査し、シンボリックリンクを拒否する。葉は
@@ -84,35 +78,28 @@
 //!    シンボリックリンク追跡をカーネルレベルで拒否）と `O_NONBLOCK`
 //!    （FIFO への差し替えで `open` が無期限ブロックするのを防ぐ。通常
 //!    ファイルには無効）を生の flag 値で付与する。それ以外の OS・
-//!    アーキテクチャ（Windows・上記以外の Linux アーキ等）は同等の
-//!    no-follow 実装を持たない、または値の出典を確認していないため、
-//!    安全性を仮定せず **fail-closed でオープン自体を拒否**する
-//!    （`ErrorKind::Unsupported` を返し `ModelError::Io` へ
-//!    丸める）。キャッシュディレクトリ解決（`USERPROFILE`）自体は
-//!    Windows でも動作するが、`resolve_model_file` を経由する `load`
-//!    は常に失敗し（`ModelError::Io`）、`available_models` は各
-//!    バージョンの存在確認に `resolve_model_file(..).is_ok()` を使う
-//!    ため、失敗を伝播せず対象バージョンを一覧から除外する（結果的に
-//!    Windows では常に空の一覧を返す。エラーにはならない）。
+//!    アーキテクチャは同等の no-follow 実装を持たない、または値の出典を
+//!    確認していないため、**fail-closed でオープン自体を拒否**する
+//!    （`ErrorKind::Unsupported` を返し `ModelError::Io` へ丸める）。
+//!    Windows では `load` は常に失敗し（`ModelError::Io`）、`available_models` は
+//!    各バージョンの存在確認に `resolve_model_file(..).is_ok()` を使うため、
+//!    失敗を伝播せず対象バージョンを一覧から除外する（結果的に常に空の一覧を返す。
+//!    エラーにはならない）。
 //! 4. 開いたハンドルの `fstat`（[`std::fs::File::metadata`]）で
 //!    `is_file()` を再確認したうえで、Unix では手順 1 で取得した
 //!    `symlink_metadata` の `(dev, ino)` と一致することを検証する
 //!    （「検査と open のハンドル一体化」）。手順 1〜3 の間に
 //!    `name`／`version`／葉のいずれかを別ファイルへ差し替えられても、
-//!    差し替え後に実際に開かれたファイルの実体識別子（デバイス番号＋
-//!    inode 番号）は検査時点のものと一致しないため、この不一致で
-//!    確実に検出できる（パスの再解決ではなく実体の同一性で判定するため、
-//!    中間ディレクトリの差し替えも同じ仕組みで捕捉する）。
+//!    実際に開かれたファイルの実体識別子（デバイス番号＋inode 番号）は
+//!    検査時点のものと一致しないため確実に検出できる（パスの再解決ではなく
+//!    実体の同一性で判定するため、中間ディレクトリの差し替えも同じ仕組みで
+//!    捕捉する）。
 //! 5. 開いたハンドルの `fstat` で取得済みのファイルサイズ
-//!    （`std::fs::Metadata::len`）を `MAX_MODEL_FILE_BYTES` と比較し、
+//!    （`std::fs::Metadata::len`）を `MAX_MODEL_FILE_BYTES`（1 GiB）と比較し、
 //!    上回る場合は読み取りに入る前に `ModelError::TooLarge` で拒否する
 //!    （`model.safetensors` は非信頼な外部フォーマット入力であり、
 //!    サイズ検証なしに丸ごと `Vec` へ確保するとメモリ枯渇を招く。
-//!    codex-review 指摘・PR #2226・P0。AGENTS.md「外部フォーマットの
-//!    パース検証（P0）」長さ事前検証要件。当初 8 GiB としていたが、
-//!    一般的な実行環境（GitHub ホステッド runner の既定 7 GiB RAM 等）
-//!    では単一ファイルの 8 GiB 確保自体が実質的な OOM 防止にならない
-//!    という codex-review 再指摘を受け 1 GiB へ引き下げた。値の
+//!    AGENTS.md「外部フォーマットのパース検証（P0）」長さ事前検証要件。値の
 //!    導出根拠は `MAX_MODEL_FILE_BYTES` のドキュメントを参照。
 //!    `crate::fs_guard` の crate 内限定 const のため intra-doc link にはせずコードスパンで
 //!    参照する〈rustdoc は非公開項目のリンク先を解決できず
@@ -137,8 +124,6 @@
 //!
 //! # Windows 対応状況
 //!
-//! 公開ドキュメントとの整合（codex-review 指摘・PR #2226・P1）。
-//!
 //! [`crate::model::ModelRegistry::new`] のキャッシュルート解決
 //! （`$USERPROFILE` 優先）自体は Windows でも動作するが、
 //! [`crate::model::ModelRegistry::load`]・
@@ -147,20 +132,19 @@
 //! Windows では常に失敗する（`load` は必ず `Err`、`available_models`
 //! は常に空の一覧を返す。上記「非信頼入力の扱い」節・
 //! `open_leaf_no_follow` のドキュメント参照）。安全な Windows 実装
-//! （`file_index`／
-//! `volume_serial_number` によるハンドル識別子照合を含む）の追加は
-//! スコープ外として別イシューで追跡する（詳細は
+//! （`file_index`／`volume_serial_number` によるハンドル識別子照合を含む）の
+//! 追加はスコープ外として別イシューで追跡する（詳細は
 //! `docs/facade-model-registry-decision.md`）。
 //!
 //! facade 自体は x86_64-pc-windows-msvc でビルドでき、CI の Windows クロス
-//! clippy で継続検査している（#2390・#2391）。ただし `ModelRegistry::load`／
+//! clippy で継続検査している。ただし `ModelRegistry::load`／
 //! `available_models` は上記のとおり `Unsupported` の fail-closed のままで、
 //! Windows 実機での動作は未検証（#2393）。
 //!
 //! # 対象外
 //!
-//! HF hub 固有の解決（汎用 HTTPS 取得は [`crate::model::ModelRegistry::download`]。#3125）、
-//! `docs/model-distribution-design.md` の作成（親 #2082 の成果物）、version 記法の解釈
+//! HF hub 固有の解決（汎用 HTTPS 取得は [`crate::model::ModelRegistry::download`]）、
+//! `docs/model-distribution-design.md` の作成、version 記法の解釈
 //! （semver・hash 等）・最新版解決、`compat::Sequential` への直結
 //! ラッパー（`Sequential::from_registry` 等）、非 F32 dtype、改竄検知、
 //! Windows 向け安全な no-follow オープン実装。
@@ -914,7 +898,7 @@ impl ModelRegistry {
     }
 
     /// `tensors`（state dict）を `<cache_dir>/<name>/<version>/model.safetensors`
-    /// へ保存する（[`load`](Self::load) の書き込み側の対。イシュー #3119・
+    /// へ保存する（[`load`](Self::load) の書き込み側の対。
     /// `docs/facade-model-registry-decision.md` §16）。既存ファイルは原子的に
     /// 置き換える（上書きフラグは持たない）。
     ///
@@ -1181,7 +1165,7 @@ impl ModelRegistry {
     }
 
     /// HTTPS URL から safetensors を取得し、`<cache_dir>/<name>/<version>/model.safetensors`
-    /// へ原子的に置く（`torch.hub.load_state_dict_from_url`／Keras `get_file` 相当。#3125）。
+    /// へ原子的に置く（`torch.hub.load_state_dict_from_url`／Keras `get_file` 相当）。
     /// pin 無しの [`Self::download_with`] への委譲。
     ///
     /// # 保証範囲
@@ -1191,9 +1175,9 @@ impl ModelRegistry {
     /// しない。真正性が必要なら pin を指定すること。公開前に
     /// safetensors の構造（ヘッダ長・JSON・オフセット整合）を検証し、不正な内容は
     /// [`ModelError::Load`] で拒否して既存ファイルを変更しない（検証は dtype に依存しない
-    /// レイアウト検証で、F16／BF16 の正当なファイルも公開できる。`load` は従来どおり F32 のみ）。
+    /// レイアウト検証で、F16／BF16 の正当なファイルも公開できる。`load` は F32 のみ）。
     ///
-    /// # キャッシュ（#3126）
+    /// # キャッシュ
     ///
     /// 取得に成功すると `<name>/<version>/download.json`（`url`・`etag`・`content_length`・
     /// `sha256`・`fetched_at`）を `model.safetensors` の後に置く。同じ URL の再取得で

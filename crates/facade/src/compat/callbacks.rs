@@ -1,5 +1,5 @@
 //! callbacks（`EarlyStopping`／`ModelCheckpoint`／LR scheduler 連携。
-//! イシュー #1763・親 #1618。`docs/compat-callbacks-design.md`）。
+//! `docs/compat-callbacks-design.md`）。
 //!
 //! [`Sequential::fit_with_callbacks`]（`training.rs`）へ `&mut [Callback]`
 //! として渡す、epoch 境界のホスト側制御ロジックのみを提供する——
@@ -15,22 +15,15 @@
 //! `validation` 引数が `None` の `fit_with_callbacks` 呼び出しでは
 //! 使えず `AutodiffError::InvalidArgument` になる）を指す。
 //!
-//! 改善判定は [`MonitorMode::Min`]／[`MonitorMode::Max`] と
-//! （[`EarlyStopping`] のみ）`min_delta` に応じて行う——
-//! `fandhe_ai_autodiff::nn::optim::reduce_lr_on_plateau::ReduceLrOnPlateau::
-//! is_better` と同型の比較式（`value < best - min_delta`／
-//! `value > best + min_delta`）を使う。`f32` の順序比較演算子は NaN に
-//! 対して必ず `false` を返す言語仕様のため、**NaN はこの比較式を
-//! 素通りするだけで「決して改善として扱われない」契約が自然に成立
-//! する**（明示的な `is_nan()` 分岐を追加していない）。`best` は
-//! 内部で `Option<f32>`（未観測は `None`）として保持し、比較のたびに
-//! `best.unwrap_or(mode.initial_best())`（`Min` なら `+INF`・`Max` なら
-//! `-INF`）を実効の比較対象にする——`mode()` ビルダーが `new()` の
-//! 後・観測前に呼ばれても常に正しい初期値になる（先に固定値へ書き込む
-//! 方式だと呼び出し順序に依存してしまう）。この結果、初回観測が NaN の
-//! 場合でも `NaN < +INF` は `false` となり NaN が `best` になることは
-//! ない（NaN が続く限り非改善カウンタが増加し続け、いずれ `patience`
-//! で停止する）。
+//! 改善判定は [`MonitorMode::Min`]／[`MonitorMode::Max`] と（[`EarlyStopping`] のみ）
+//! `min_delta` に応じ、`fandhe_ai_autodiff::nn::optim::reduce_lr_on_plateau::ReduceLrOnPlateau::
+//! is_better` と同型の比較式（`value < best - min_delta`／`value > best + min_delta`）を使う。
+//! `f32` の順序比較は NaN に対して必ず `false` のため、NaN は決して改善として扱われない
+//! （明示的な `is_nan()` 分岐は無い）。`best` は `Option<f32>`（未観測は `None`）で保持し、
+//! 比較のたびに `best.unwrap_or(mode.initial_best())`（`Min` は `+INF`・`Max` は `-INF`）を
+//! 比較対象にするため、`mode()` ビルダーを `new()` の後・観測前のどこで呼んでも初期値が
+//! 正しい。初回観測が NaN でも NaN が `best` になることはなく、NaN が続く限り非改善カウンタが
+//! 増え、いずれ `patience` で停止する。
 //!
 //! # epoch 番号の数え方（callback ごとに異なる。誤認防止のため明記）
 //!
@@ -48,7 +41,7 @@
 //!   が観測した epoch 末呼び出しの通算回数**を指す（`fit(2 epochs)`
 //!   を 2 回呼べば 4 回分進む）。[`ModelCheckpoint::best_epoch`] は
 //!   この通算番号を返す。
-//! - [`CsvLogger`]・[`JsonLogger`]・[`LambdaCallback`]（イシュー #2571）は
+//! - [`CsvLogger`]・[`JsonLogger`]・[`LambdaCallback`] は
 //!   fit をまたぐ状態を持たず、epoch 番号は常に fit ローカル（0 始まり）。
 //!
 //! 両者の定義は独立であり、`History` の添字（常に fit 呼び出し
@@ -56,18 +49,14 @@
 //!
 //! # LR 同期のタイミング（[`LrSchedule`]）
 //!
-//! optimizer への学習率書き込みは **epoch 開始時のみ**行う（`kind` が
-//! `PerEpoch` なら `scheduler.lr_at(next_epoch)`、`Plateau` なら
-//! `sched.current_lr()`）。epoch 末の [`LrSchedule::advance`] は
-//! （`Plateau` の場合）`ReduceLrOnPlateau::step` を呼び内部 `lr` を
-//! 進めるだけで、optimizer への書き戻しはその時点では行わない——
-//! 次回の epoch 開始同期（`current_lr()` で読み出す）が必ず直後に
-//! 続くため、epoch 末での即時書き戻しは冗長（2 回の fit 呼び出しを
-//! またぐ場合でも、`sched` 自身の内部状態が呼び出しをまたいで
-//! 継続するため次の fit 呼び出しの epoch 開始同期で正しい値が反映
-//! される）。
+//! optimizer への学習率書き込みは **epoch 開始時のみ**行う（`kind` が `PerEpoch` なら
+//! `scheduler.lr_at(next_epoch)`、`Plateau` なら `sched.current_lr()`）。epoch 末の
+//! [`LrSchedule::advance`] は（`Plateau` の場合）`ReduceLrOnPlateau::step` を呼び内部 `lr` を
+//! 進めるだけで、optimizer へは書き戻さない。次回の epoch 開始同期（`current_lr()`）が直後に
+//! 続くため即時書き戻しは冗長で、fit 呼び出しをまたいでも `sched` の内部状態が継続するので
+//! 次の epoch 開始同期で正しい値が反映される。
 //!
-//! # ロガーと Lambda（イシュー #2571）
+//! # ロガーと Lambda
 //!
 //! [`CsvLogger`]／[`JsonLogger`] は epoch 末に学習経過をファイルへ書き
 //! （形式・append・原子性は各型の doc）、[`LambdaCallback`] は epoch 末に
@@ -87,7 +76,7 @@
 //! 単位**スケジューリング（epoch 単位のみ対応）は対象外
 //! （`docs/compat-callbacks-design.md` §8 参照）。
 //!
-//! # `ModelCheckpoint` のファイル保存（イシュー #2073）
+//! # `ModelCheckpoint` のファイル保存
 //!
 //! [`ModelCheckpoint::to_file`] でパスを指定すると、in-memory
 //! スナップショット（[`ModelCheckpoint::observe`]）を更新した epoch
@@ -101,31 +90,26 @@
 //! 委譲するため、途中クラッシュでも正規パスには完全なファイルか
 //! 元のファイルのいずれかのみが存在する。**永続化に成功した場合に
 //! 限り** in-memory スナップショット（`best`／`best_epoch`／`state`）
-//! を前進させる——保存に失敗した場合は改善前の値へロールバックし、
+//! を前進させる。保存に失敗した場合は改善前の値へロールバックし、
 //! その epoch の更新はコミットしない（[`ModelCheckpoint::observe`]
-//! 節参照）。ロールバックしない設計だと、`save_best_only(true)` 下で
-//! 一時的な保存失敗（権限不足・ディスク障害等）が解消した後も、
-//! 以後の監視値が失敗した best を上回らない限り再保存が試行され
-//! なくなってしまう。[`Sequential::fit_with_callbacks`] 側は保存
+//! 節参照）。ロールバックしないと、`save_best_only(true)` 下で一時的な
+//! 保存失敗が解消した後も、監視値が失敗した best を上回らない限り再保存が
+//! 試行されない。[`Sequential::fit_with_callbacks`] 側は保存
 //! 失敗を `AutodiffError::InvalidArgument` として fit 全体を打ち切る
 //! （`training.rs` の `'epochs_block` 契約に従い、打ち切り後も
 //! [`EarlyStopping::restore_best_weights`] の復元・モード復元・
 //! `compiled` 書き戻しは通常どおり実行される）。次回以降の
-//! `fit_with_callbacks` 呼び出し（`ModelCheckpoint` は fit 呼び出しを
-//! またいで状態を継続する）で同一または改善した監視値が観測されれば、
-//! ロールバック済みの `best` を基準に改善判定が再び成立し、再保存が
-//! 試行される。
+//! `fit_with_callbacks` 呼び出しで同一または改善した監視値が観測されれば、
+//! ロールバック済みの `best` を基準に再保存が試行される。
 //!
-//! `to_file` を指定しない場合の挙動は変更しない（既定 `None` で
-//! ファイル I/O は一切発生しない）。`ModelCheckpoint::restore_best_weights`
-//! 相当のビルダー・safetensors metadata（best 値・epoch）の埋め込みは
-//! 本イシューのスコープ外のまま切り出し候補として残す
-//! （`docs/compat-callbacks-design.md` §8）。復元フローは
+//! `to_file` を指定しない場合（既定 `None`）はファイル I/O が一切発生しない。
+//! `ModelCheckpoint::restore_best_weights` 相当のビルダー・safetensors metadata
+//! （best 値・epoch）の埋め込みは未対応の切り出し候補（`docs/compat-callbacks-design.md` §8）。復元フローは
 //! [`EarlyStopping::restore_best_weights`] との併用、または
 //! [`crate::interop::safetensors::load_safetensors_f32`] →
 //! [`Sequential::load_state_dict`] を呼び出し側が組み合わせて行う。
 //!
-//! # EMA（重みの指数移動平均。イシュー #2560・親 #2558。決定記録
+//! # EMA（重みの指数移動平均。決定記録
 //! `docs/autodiff-ema-decision.md` §10・§13）
 //!
 //! [`Callback::Ema`]（[`EmaCallback`]）は [`crate::optim::ExponentialMovingAverage`]
@@ -139,7 +123,7 @@
 //!   成功・失敗・打ち切りのいずれの経路でも生の重みへ復帰してから抜ける。したがって
 //!   `EarlyStopping::restore_best_weights` が fit 終了時に書き戻すのは EMA 重みの
 //!   snapshot になる。`Monitor::Loss` の `ModelCheckpoint`／`EarlyStopping` との併用も受理する
-//!   （イシュー #2844・決定記録 §15）: 判定値は生の重みで計算した訓練損失、保存・復元する重みは
+//!   （決定記録 §15）: 判定値は生の重みで計算した訓練損失、保存・復元する重みは
 //!   EMA 重みで、両者は対応しない。EMA 重みでの評価値で判定するには `Monitor::ValLoss`／
 //!   `Monitor::ValMetric` を使う。
 //! - **fit 終了時**: モデルの重みを自動上書きしない。呼び出し元が
@@ -149,22 +133,22 @@
 //!   名前集合の不一致は `InvalidArgument`、shape の不一致は `AutodiffError::Shape`（いずれも shadow 不変）。
 //! - **拒否（`InvalidArgument`。fit 開始前）**: `Callback::Ema` の複数指定・
 //!   `Optimizer::Lbfgs`・カスタム train_step フック（`fit_with_train_step`）。
-//! - **AMP との併用（イシュー #3831。決定記録 §17）**: `compile_with_amp` と併用でき、
+//! - **AMP との併用（決定記録 §17）**: `compile_with_amp` と併用でき、
 //!   AMP が非有限勾配で skip した step では shadow と `num_updates` を更新しない
 //!   （`num_updates` は実際に適用した step の数）。
-//! - **減衰率のウォームアップ（イシュー #3833。決定記録 §18・§20）**: [`EmaCallback::with_warmup`] で
+//! - **減衰率のウォームアップ（決定記録 §18・§20）**: [`EmaCallback::with_warmup`] で
 //!   opt-in（既定 OFF）。ON のとき実効 decay は `min(decay, ((1 + n) as f64 / (10 + n) as f64) as f32)`。
 //!   n はそれまでに適用した step の数（更新前の `num_updates`）で、fit をまたいで続く。AMP の
 //!   skip や累積の端数では n が進まない。OFF の経路は従来と bit 同一。
 //! - **対象外**: `BatchNorm` の running buffer・デバイス常駐経路
 //!   （`fit` 経路は構造上到達しない。手動で併用すると shadow が stale 化する）・SWA。
 //!
-//! # SWA（確率的重み平均。イシュー #3058・親 #3057。決定記録 `docs/autodiff-swa-decision.md` §16・§17）
+//! # SWA（確率的重み平均。決定記録 `docs/autodiff-swa-decision.md` §16・§17）
 //!
 //! [`Callback::Swa`]（[`SwaCallback`]）は [`crate::optim::AveragedModel`] を `fit_with_callbacks`
 //! へ結線する opt-in の callback。epoch 末（validation・epoch 末 callbacks より前）に生の重みで
 //! 等重み平均を更新し、fit が `Ok` で終わったとき平均化重みでモデルを上書きする（上書き前の
-//! 重みは [`SwaCallback::raw_state_dict`] に退避）。`epochs_seen >= swa_start` の epoch は epoch 開始時に `SwaLr`（#3059）の学習率を書く。
+//! 重みは [`SwaCallback::raw_state_dict`] に退避）。`epochs_seen >= swa_start` の epoch は epoch 開始時に `SwaLr` の学習率を書く。
 //! 併用拒否（fit 開始前に `InvalidArgument`）: `Callback::Swa` の複数指定・`Optimizer::Lbfgs`・
 //! カスタム train_step フック・`compile_with_amp`・`Callback::Ema` 併用・
 //! `EarlyStopping::restore_best_weights(true)`・`set_lr` 非対応 optimizer（RmsProp／Adagrad／Lamb）・
@@ -172,7 +156,7 @@
 //! 詳細は [`SwaCallback`] の doc を参照。
 //!
 //! 公開面は `api_surface.rs` の正ガード（`facade_exposes_ema_only_in_approved_shape`・
-//! `ema_types_are_reachable_via_facade_only`。イシュー #2561）で固定している。
+//! `ema_types_are_reachable_via_facade_only`）で固定している。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -887,7 +871,7 @@ impl std::fmt::Debug for LrSchedule {
 }
 
 /// 各 epoch の学習経過を CSV 1 行として書くロガー（Keras `CSVLogger`
-/// 相当。イシュー #2571・`docs/compat-callbacks-loggers-decision.md`）。
+/// 相当。`docs/compat-callbacks-loggers-decision.md`）。
 ///
 /// [`Callback::CsvLogger`] として [`Sequential::fit_with_callbacks`]／
 /// [`Sequential::fit_with_metrics`] へ渡す。学習の演算列・[`History`] には
@@ -1098,8 +1082,7 @@ impl std::fmt::Debug for CsvLogger {
 }
 
 /// 各 epoch の学習経過を JSON 配列として書くロガー（Keras の JSON 出力
-/// 系 callback 相当。イシュー #2571・`docs/compat-callbacks-loggers-
-/// decision.md`）。
+/// 系 callback 相当。`docs/compat-callbacks-loggers-decision.md`）。
 ///
 /// [`Callback::JsonLogger`] として fit へ渡す。キー・列集合・`epoch`／`lr`
 /// の意味は [`CsvLogger`] と同じ（`{"epoch":0,"loss":1.5,"lr":0.1}` の
@@ -1556,7 +1539,7 @@ type FitSnapshot = (
 );
 
 /// 確率的重み平均（SWA）を `fit_with_callbacks` へ結線する callback（[`Callback::Swa`]。
-/// イシュー #3058・親 #3057。決定記録 `docs/autodiff-swa-decision.md` §16・§17 が正）。
+/// 決定記録 `docs/autodiff-swa-decision.md` §16・§17 が正）。
 ///
 /// `training.rs`（`run_fit`）から、fit 開始時の初期化・退避復元（`begin_fit`）・epoch 末の
 /// 平均更新（`update_after_epoch`）・fit 正常終了時の平均化重み適用（`finish_fit`）で呼ばれる。
@@ -1572,7 +1555,7 @@ type FitSnapshot = (
 ///   書き戻して継続し、利用者が重みを変えていれば退避を破棄して現在の重みから継続する。
 /// - **対象外**: `BatchNorm` の running 統計は平均化されない（`update_bn` 相当は未対応）。
 ///
-/// # 学習率アニール・拒否条件（イシュー #3059。決定記録 §16.2・§16.4・§18）
+/// # 学習率アニール・拒否条件（決定記録 §16.2・§16.4・§18）
 ///
 /// - `epochs_seen >= swa_start` の epoch の開始時（`LrSchedule` の同期後）に、`SwaLr` の閉形式の
 ///   学習率を optimizer へ書く。基準 lr は区間に入った最初の epoch 開始時の `optimizer.lr()`。
