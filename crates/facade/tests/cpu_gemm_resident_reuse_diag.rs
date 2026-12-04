@@ -1,11 +1,10 @@
-//! イシュー #3646（`docs/perf/cpu-gemm-reuse-fresh-inversion.md` §9）: GB10 の CPU GEMM で
-//! 常駐入力経路の reuse が fresh より遅い原因の帰属用フェーズ分解診断。
+//! `docs/perf/cpu-gemm-reuse-fresh-inversion.md` §9: GB10 の CPU GEMM で常駐入力経路の reuse が
+//! fresh より遅い原因の帰属用フェーズ分解診断。
 //!
-//! 背景: #3272 で bench-fandhe の `gemm --mode reuse` を常駐入力経路
-//! （`Tape::upload_resident` → `matmul_resident`）へ切り替えたところ、GB10 の CPU gemm
-//! だけ reuse が同 round の fresh より遅くなった。#3187 の診断（`cpu_gemm_reuse_fresh_diag.rs`。
-//! ホスト入力・Tape 経路）の構造を写し、常駐経路の窓にだけ入る 3 処理（`download` の
-//! 追加確保＋単一スレッド memcpy・`gemm_device` 出力の窓内解放・入力の寿命）を腕で分離する。
+//! 背景: bench-fandhe の `gemm --mode reuse` は常駐入力経路（`Tape::upload_resident` →
+//! `matmul_resident`）で、GB10 の CPU gemm だけ reuse が同 round の fresh より遅い。
+//! `cpu_gemm_reuse_fresh_diag.rs`（ホスト入力・Tape 経路）の構造を写し、常駐経路の窓にだけ入る
+//! 3 処理（`download` の追加確保＋単一スレッド memcpy・`gemm_device` 出力の窓内解放・入力の寿命）を腕で分離する。
 //!
 //! - `resident_public` は facade 公開経路（bench `measure_gemm_reuse_resident` の窓の写し）。
 //!   `resident_split` は同じ処理列を内部 API（`MemoryOps::download` 等）で区間に分けて計時する

@@ -1,29 +1,21 @@
-//! `fandhe_ai_autodiff::linalg_ops`（イシュー #2150。モジュール自体は
-//! facade 非再エクスポートで `Var` の委譲メソッドとしてのみ公開〈#2515〉。
-//! `crates/autodiff/src/linalg_ops.rs` モジュール doc 参照）
-//! のバックエンド間 parity テスト（`reduce_ops_backend_parity.rs` と
-//! 同型）。
+//! `fandhe_ai_autodiff::linalg_ops`（モジュール自体は facade 非再エクスポートで `Var` の委譲メソッドとしてのみ
+//! 公開。`crates/autodiff/src/linalg_ops.rs` モジュール doc 参照）のバックエンド間 parity テスト
+//! （`reduce_ops_backend_parity.rs` と同型）。
 //!
 //! `linalg_ops` モジュールは facade から再エクスポートされないため、本テストは
-//! `fandhe_ai_autodiff::linalg_ops::*` を直接 use する（`Var` の委譲メソッドは
-//! 同一経路）。
+//! `fandhe_ai_autodiff::linalg_ops::*` を直接 use する（`Var` の委譲メソッドは同一経路）。
 //!
-//! 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と
-//! `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
-//! `eigh`・`slogdet`・`pinv`・`matrix_rank`・`lstsq` の forward・
-//! backward を REQ-2 統一複合判定（`matrix_rank`／`slogdet` の符号は
-//! bit 一致）で検証する。CPU 本番経路の特異入力での
+//! 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
+//! `eigh`・`slogdet`・`pinv`・`matrix_rank`・`lstsq` の forward・backward を REQ-2 統一複合判定
+//! （`matrix_rank`／`slogdet` の符号は bit 一致）で検証する。CPU 本番経路の特異入力での
 //! `AutodiffError::InvalidArgument` も確認する。
 //!
-//! `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os = "macos")`
-//! 限定〉／`tape_for(Device::Cuda(0))` で同じ経路を CPU tape と比較）:
-//! 実機（DGX Spark GB10／Apple Silicon）への到達手段が本エージェント
-//! 実行環境にないため未実施のまま Mac／GB10 セッションへ申し送る
-//! （`docs/perf/logs/linalg-ops-2150/README.md`）。CUDA／Metal はいずれも
-//! `linalg_*` の GPU カーネルを持たないため（`BackendOps` 既定
-//! `Unsupported`）、この比較は「ホストへのフォールバック経路が CPU
-//! tape と同じ結果になること」を確認する（GPU カーネル自体の parity
-//! ではない）。
+//! `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉／`tape_for(Device::Cuda(0))` で
+//! 同じ経路を CPU tape と比較）: 実機（DGX Spark GB10／Apple Silicon）への到達手段がないため未実施のまま
+//! Mac／GB10 セッションへ申し送る（`docs/perf/logs/linalg-ops-2150/README.md`）。CUDA／Metal はいずれも
+//! `linalg_*` の GPU カーネルを持たないため（`BackendOps` 既定 `Unsupported`）、この比較は
+//! 「ホストへのフォールバック経路が CPU tape と同じ結果になること」を確認する（GPU カーネル自体の
+//! parity ではない）。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::AutodiffError;

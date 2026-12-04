@@ -1,40 +1,27 @@
-//! イシュー #2179（親 #2131「PyTorch／TF 置き換えの API 網羅」）の
-//! `fandhe_ai_autodiff::nn::ExponentialMovingAverage` の facade 公開（#2560 で
-//! `fandhe_ai::optim::ExponentialMovingAverage`・`Callback::Ema` として公開済み。
-//! 公開経路のテストは `compat_sequential_fit_ema.rs`）以前の、内部型を直接使う
-//! 手動ループでの受け入れ条件 R5（MNIST 規模での EMA なし／ありの accuracy 定性確認）の
-//! 部分的な裏付け。
+//! `fandhe_ai_autodiff::nn::ExponentialMovingAverage` を内部型のまま直接使う手動ループでの受け入れ条件 R5
+//! （MNIST 規模での EMA なし／ありの accuracy 定性確認）の部分的な裏付け。facade 公開
+//! （`fandhe_ai::optim::ExponentialMovingAverage`・`Callback::Ema`）は公開済みで、公開経路のテストは
+//! `compat_sequential_fit_ema.rs`。
 //!
-//! **本ファイルは `fandhe_ai_autodiff::nn::ExponentialMovingAverage`／
-//! `Reduction` を直接 import する契約ファイル**であり
-//! （`compat_sequential_lbfgs_manual.rs` と同型の位置づけ）、facade
+//! **本ファイルは `fandhe_ai_autodiff::nn::ExponentialMovingAverage`／`Reduction` を直接 import する
+//! 契約ファイル**であり（`compat_sequential_lbfgs_manual.rs` と同型の位置づけ）、facade
 //! 再エクスポートのみを使う契約のテストファイルへ混入させない。
-//! モデル構築・学習ループ本体（`add_linear`／`add_relu`／`bind`／
-//! `forward`／`trainable_parameters`／`trainable_grads`／
-//! `apply_parameters`／`predict`）・optimizer（`fandhe_ai::optim::
-//! AdamW`）はすべて公開 compat API を使う。`compat::Sequential` は
-//! [`fandhe_ai_autodiff::nn::Module`] trait を実装しないため
-//! `ExponentialMovingAverage::from_module`／`apply`／`restore`（
-//! `&mut dyn Module` を要する）は使えない。代わりに公開済みの
-//! `named_parameters()`／`state_dict()`／`load_state_dict()` と
-//! [`fandhe_ai_autodiff::nn::ExponentialMovingAverage::from_named`]／
-//! `update_named`／`shadow_state_dict` を結線する（
-//! `docs/autodiff-ema-decision.md` §2「facade 結線」節）。
-//! facade 経由の `fit` 統合は別ファイル `compat_sequential_fit_ema.rs`
-//! （#2560）が担う。本ファイルは内部型を直接 import する契約ファイルのまま維持する。
+//! モデル構築・学習ループ本体（`add_linear`／`add_relu`／`bind`／`forward`／`trainable_parameters`／
+//! `trainable_grads`／`apply_parameters`／`predict`）・optimizer（`fandhe_ai::optim::AdamW`）は
+//! すべて公開 compat API を使う。`compat::Sequential` は [`fandhe_ai_autodiff::nn::Module`] trait を
+//! 実装しないため `ExponentialMovingAverage::from_module`／`apply`／`restore`（`&mut dyn Module` を要する）
+//! は使えない。代わりに公開済みの `named_parameters()`／`state_dict()`／`load_state_dict()` と
+//! [`fandhe_ai_autodiff::nn::ExponentialMovingAverage::from_named`]／`update_named`／`shadow_state_dict`
+//! を結線する（`docs/autodiff-ema-decision.md` §2「facade 結線」節）。
 //!
-//! **数値判定の規律**: AC R5 は「定性的」（厳密な accuracy 改善の
-//! アサートはしない。flaky 化を避ける）。両 accuracy（EMA なし／あり）
-//! がチャンスレベル（10 クラス分類で 0.1）を明確に上回ること・
-//! 退避／復帰後のパラメータが bit 完全一致すること・EMA 評価
-//! （shadow への一時差し替え）が学習状態を変化させないことのみを
-//! アサートする。実測 accuracy は `eprintln!` で出力し
+//! **数値判定の規律**: AC R5 は「定性的」（厳密な accuracy 改善のアサートはしない。flaky 化を避ける）。
+//! 両 accuracy（EMA なし／あり）がチャンスレベル（10 クラス分類で 0.1）を明確に上回ること・
+//! 退避／復帰後のパラメータが bit 完全一致すること・EMA 評価（shadow への一時差し替え）が学習状態を
+//! 変化させないことのみをアサートする。実測 accuracy は `eprintln!` で出力し
 //! `docs/autodiff-ema-decision.md` §6 へ転記する
-//! （`cargo test -p fandhe-ai --test compat_sequential_ema_manual --
-//! --nocapture` で確認）。
+//! （`cargo test -p fandhe-ai --test compat_sequential_ema_manual -- --nocapture` で確認）。
 //!
-//! 実機（CUDA／Metal）非依存・ホスト計算のみのため `#[ignore]` 分離は
-//! 行わない。
+//! 実機（CUDA／Metal）非依存・ホスト計算のみのため `#[ignore]` 分離は行わない。
 
 use fandhe_ai::compat::Sequential;
 use fandhe_ai::optim::{AdamW, AdamWConfig};

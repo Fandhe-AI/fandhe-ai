@@ -1,13 +1,11 @@
-//! イシュー #4496: 常駐チェーンの残差（skip 接続）ノード `ResidentChainNode::Residual` を、**同一デバイス上の
-//! 独立した参照経路**と突き合わせる facade 側テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md` §17 の
-//! #4496 の節）。
+//! 常駐チェーンの残差（skip 接続）ノード `ResidentChainNode::Residual` を、**同一デバイス上の独立した
+//! 参照経路**と突き合わせる facade 側テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md` §17）。
 //!
 //! # 役割
 //! 内部入口 `optim::resident_train_chain::train_step_device_chain_nodes_with_loss`（ノード列版）を `cfg(test)`
 //! から直接呼ぶ。`Sequential` の公開入口（`init_device_param_store`・`contains_resident_unsupported_layer`）は
-//! 変えない（残差は `Sequential` に層がなく、`fit_on` へは #4498 以降）。store は `DeviceParamStore::new` を
-//! 直接呼んで作る（2 つの store には同じ初期パラメータを入れる）。構成は #4491
-//! （`train_step_chain_seq_tests_4491`）と同じ。
+//! 変えない（残差は `Sequential` に層がなく、`fit_on` へは #4498 以降）。store は `DeviceParamStore::new` を直接呼んで作る
+//! （2 つの store には同じ初期パラメータを入れる）。
 //!
 //! # 参照経路（チェーンの部品を一切共有しない）
 //! 非推奨の `register_resident_leaves` → Tape 側の演算で層ごとに組む。Linear は `[rows, d]` へ `reshape` して

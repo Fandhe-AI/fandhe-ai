@@ -1,16 +1,15 @@
-//! イシュー #4499: `fit_on` の E1 が Mean（系列軸の平均 `Mean(1, false)`）を含む MHA 系列の構成（ハンズオン形
+//! `fit_on` の E1 が Mean（系列軸の平均 `Mean(1, false)`）を含む MHA 系列の構成（ハンズオン形
 //! Embedding → TransformerEncoder → Mean → Linear を含む）を CPU で受理することの結合テスト
-//! （決定記録 `docs/compat-gpu-fit-entry-decision.md` §9 段階 3・§17 の #4499 の節）。
+//! （決定記録 `docs/compat-gpu-fit-entry-decision.md` §9 段階 3・§17）。
 //!
 //! # 構成
 //! - (a) bit 比較: ホストの CPU `fit`（同一デバイス・同一シード・同一データの独立した Tape 経路）と、
 //!   `fit_on(Device::Cpu)` の `History.loss`・`lr`・最終パラメータが `to_bits()` 完全一致（NaN はクラス一致）。
-//!   対象は TEL→Mean→Linear・MHA→Mean→Linear・TEL→Mean（末尾）・TEL→Mean→LayerNorm→Linear に加え、
-//!   #4498 の PR #4585 から持ち越した P2（TEL 単独・TEL→Flatten→Linear を公開の `fit_on` 経由で bit 比較する）。
-//!   `TRAIN_STEP_LOSS_LOG` は `fit_on` 側にしか記録されないので step ごとの loss は比べない。実際の学習バッチ列が
-//!   そろわない（他テストの RNG 消費）ときは撮り直す（最大 8 回）。
+//!   対象は TEL→Mean→Linear・MHA→Mean→Linear・TEL→Mean（末尾）・TEL→Mean→LayerNorm→Linear・TEL 単独・
+//!   TEL→Flatten→Linear（公開の `fit_on` 経由）。`TRAIN_STEP_LOSS_LOG` は `fit_on` 側にしか記録されないので
+//!   step ごとの loss は比べない。実際の学習バッチ列がそろわない（他テストの RNG 消費）ときは撮り直す（最大 8 回）。
 //! - (b) ハンズオン構成: skip 元より前に Embedding のパラメータがあるため TEL 内の残差合流の結合順が Tape と違い、
-//!   bit 一致しない（`backend-cpu/tests/transformer_encoder_train_chain_parity.rs` の実測。#4497 と同じ）。
+//!   bit 一致しない（`backend-cpu/tests/transformer_encoder_train_chain_parity.rs` の実測）。
 //!   ホストの `fit` と REQ-2 統一複合判定（tolerance は変えない）で比べる。shuffle あり・なし・端数バッチ・`drop_last`。
 //! - (c) 拒否（store 生成前・パラメータは bit 不変）: 検証データ・`validation_split`・CrossEntropy・Adam・AdamW・
 //!   momentum != 0 の SGD・`Mean(dim = 2)`・`keepdim = true`・MHA を含まない列の Mean・Mean → TEL・

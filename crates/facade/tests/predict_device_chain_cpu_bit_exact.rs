@@ -1,33 +1,24 @@
-//! `DeviceParamStore::predict_device_chain`（イシュー #1688・親 #1581／
-//! #1580・`docs/inference-chain-single-sync-design.md`）の CPU 上での
+//! `DeviceParamStore::predict_device_chain`（`docs/inference-chain-single-sync-design.md`）の CPU 上での
 //! bit 完全一致回帰。
 //!
-//! `Sequential::predict_resident` は本イシューにより、`self.layers` が
-//! `Linear`（＋`ReLU` 融合）のみで構成できる場合、内部を単一同期チェーン
-//! （`build_device_chain_steps` → `predict_device_chain`）へ優先的に
-//! 差し替える（バックエンドが対応しない場合は現行経路
-//! `forward_from_flat_leaves` へ全体フォールバックする。決定 7）。
+//! `Sequential::predict_resident` は、`self.layers` が `Linear`（＋`ReLU` 融合）のみで構成できる場合、
+//! 内部を単一同期チェーン（`build_device_chain_steps` → `predict_device_chain`）へ優先的に差し替える
+//! （バックエンドが対応しない場合は現行経路 `forward_from_flat_leaves` へ全体フォールバックする。決定 7）。
 //!
-//! CPU バックエンドは `BackendOps::linear_forward_device`（本番カーネル。
-//! `crates/backend-cpu/src/ops.rs`）を実装済みのため、`predict_resident`
-//! は常に chain 経路を通る。本テストはその chain 経路の出力が、
-//! `Sequential::forward_resident`（`linear_forward_with_activation` を
-//! 層ごとに呼ぶ旧経路）の出力と **bit 完全一致**することを確認する
-//! （decision 6「新チェーン出力 ≡ 現行 `predict_resident` 出力の bit
-//! 同一」）。あわせて `predict_resident` を連続 2 回呼び出し、run-to-run
-//! bit 同一（decision 6 の 1 点目）も確認する。
+//! CPU バックエンドは `BackendOps::linear_forward_device`（本番カーネル。`crates/backend-cpu/src/ops.rs`）を
+//! 実装済みのため、`predict_resident` は常に chain 経路を通る。本テストはその chain 経路の出力が、
+//! `Sequential::forward_resident`（`linear_forward_with_activation` を層ごとに呼ぶ経路）の出力と
+//! **bit 完全一致**することを確認する（decision 6「新チェーン出力 ≡ 現行 `predict_resident` 出力の bit 同一」）。
+//! あわせて `predict_resident` を連続 2 回呼び出し、run-to-run bit 同一（decision 6 の 1 点目）も確認する。
 //!
-//! モデル A（`Linear→ReLU→Linear`）は chain の `ReLU` 融合経路を、
-//! モデル B（`Linear→Linear`。層間に活性化なし）は `Activation::None`
-//! のまま 2 層を辿る非融合の複数層経路をそれぞれ検証する。
+//! モデル A（`Linear→ReLU→Linear`）は chain の `ReLU` 融合経路を、モデル B（`Linear→Linear`。層間に
+//! 活性化なし）は `Activation::None` のまま 2 層を辿る非融合の複数層経路をそれぞれ検証する。
 //!
-//! **`bias: None` 分岐について**: `Sequential::add_linear`（唯一の公開
-//! 層追加 API）は常に `bias=true` の `Linear` を積む（PyTorch
-//! `nn.Linear` の既定 `bias=True` に揃える設計。`Sequential::add_linear`
-//! doc 参照）ため、bias なし層は公開 API からは構成できない。
-//! `build_device_chain_steps` の `bias: None` 分岐は `crates/facade/src/
-//! compat/sequential.rs` 内の同一クレート単体テスト（`Sequential { layers:
-//! vec![Box::new(Linear::new(.., false, ..)), ..] }` で直接構築可能）で
+//! **`bias: None` 分岐について**: `Sequential::add_linear`（唯一の公開層追加 API）は常に `bias=true` の
+//! `Linear` を積む（PyTorch `nn.Linear` の既定 `bias=True` に揃える設計。`Sequential::add_linear` doc 参照）
+//! ため、bias なし層は公開 API からは構成できない。`build_device_chain_steps` の `bias: None` 分岐は
+//! `crates/facade/src/compat/sequential.rs` 内の同一クレート単体テスト
+//! （`Sequential { layers: vec![Box::new(Linear::new(.., false, ..)), ..] }` で直接構築可能）で
 //! 別途カバーする対象とする。
 
 use fandhe_ai::compat::Sequential;

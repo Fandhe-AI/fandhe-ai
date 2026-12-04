@@ -1,26 +1,19 @@
-//! `nn::ConvTranspose1d`／`nn::Upsample`／`nn::ZeroPad2d`／
-//! `nn::Identity`／`nn::Unflatten`（イシュー #2159・親 #2131）の
-//! バックエンド間 parity（REQ-2）対応テスト。`conv_transpose2d_
-//! backend_parity.rs`・`activation_ops_backend_parity.rs` と同型。
-//! facade は本 5 層の型を再エクスポートしていない（`ConvTranspose1d`／
-//! `Unflatten` の `add_*`／`Var` メソッドのみ #2521 で公開済み。
-//! `docs/autodiff-spatial-layers-decision.md` §6・
-//! `SpatialLayersHoldDoctestGuard`）ため、`fandhe_ai_autodiff::nn::*`
-//! を直接 `use` する（dev-dependencies に既に含まれている）。
+//! `nn::ConvTranspose1d`／`nn::Upsample`／`nn::ZeroPad2d`／`nn::Identity`／`nn::Unflatten` の
+//! バックエンド間 parity（REQ-2）対応テスト。`conv_transpose2d_backend_parity.rs`・
+//! `activation_ops_backend_parity.rs` と同型。
+//! facade は本 5 層の型を再エクスポートしていない（`ConvTranspose1d`／`Unflatten` の `add_*`／`Var` メソッドのみ
+//! 公開済み。`docs/autodiff-spatial-layers-decision.md` §6・`SpatialLayersHoldDoctestGuard`）ため、
+//! `fandhe_ai_autodiff::nn::*` を直接 `use` する（dev-dependencies に既に含まれている）。
 //!
-//! - 属性なし: `CpuBackendOps`（`ConvTranspose1d` は `.bind()` が
-//!   `&fandhe_ai_autodiff::Tape` を要求するため [`raw_tape_for`] 経由。
-//!   それ以外は `fandhe_ai::tape()` 経由）と `fandhe_ai_autodiff::
-//!   Tape::new()`（`NaiveOps`）で forward・backward を突き合わせる。
-//!   - **bit 完全一致で判定**: `ZeroPad2d`・`Identity`・`Unflatten`・
-//!     `Upsample(Nearest／NearestExact)`（いずれも算術を含まない純粋
-//!     なコピーまたは view）。
-//!   - **REQ-2 統一複合判定で判定**: `ConvTranspose1d`（`gemm_batched`
-//!     を経由するため）・`Upsample(Bilinear)`。
-//! - `#[ignore]`: `cuda_*`（`Device::Cuda(0)`）・`metal_*`（`cfg(
-//!   target_os = "macos")`・`Device::Metal`）で同じ検証を CPU と対称
-//!   に置く。実機未実測のまま出荷し `docs/perf/logs/spatial-layers-
-//!   2159/README.md` へ申し送る。
+//! - 属性なし: `CpuBackendOps`（`ConvTranspose1d` は `.bind()` が `&fandhe_ai_autodiff::Tape` を要求するため
+//!   [`raw_tape_for`] 経由。それ以外は `fandhe_ai::tape()` 経由）と `fandhe_ai_autodiff::Tape::new()`
+//!   （`NaiveOps`）で forward・backward を突き合わせる。
+//!   - **bit 完全一致で判定**: `ZeroPad2d`・`Identity`・`Unflatten`・`Upsample(Nearest／NearestExact)`
+//!     （いずれも算術を含まない純粋なコピーまたは view）。
+//!   - **REQ-2 統一複合判定で判定**: `ConvTranspose1d`（`gemm_batched` を経由するため）・
+//!     `Upsample(Bilinear)`。
+//! - `#[ignore]`: `cuda_*`（`Device::Cuda(0)`）・`metal_*`（`cfg(target_os = "macos")`・`Device::Metal`）で
+//!   同じ検証を CPU と対称に置く。実機未実測の申し送りは `docs/perf/logs/spatial-layers-2159/README.md`。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;

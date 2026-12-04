@@ -1,11 +1,11 @@
-//! `fandhe_ai_autodiff::elementwise_loss_ops`（イシュー #2652。facade 非公開のため本テストは
-//! `fandhe_ai_autodiff::elementwise_loss_ops::*` を直接 use する。facade の dev 依存に
-//! `fandhe-ai-autodiff` が既に含まれている。`crates/autodiff/src/elementwise_loss_ops.rs` モジュール doc 参照）の
+//! `fandhe_ai_autodiff::elementwise_loss_ops`（facade 非公開のため本テストは
+//! `fandhe_ai_autodiff::elementwise_loss_ops::*` を直接 use する。facade の dev 依存に `fandhe-ai-autodiff` が
+//! 既に含まれている。`crates/autodiff/src/elementwise_loss_ops.rs` モジュール doc 参照）の
 //! バックエンド間 parity テスト（`softmin_threshold_ops_backend_parity.rs` と同型）。
 //!
 //! 本ファイルの契約は pos_weight 付き BCEWithLogits・HingeEmbedding・SoftMargin・GaussianNLL の各演算 ×
 //! {forward, backward} × {CPU vs NaiveOps, CUDA vs CPU, Metal vs CPU} の各セルを埋めることであり、各テストは
-//! 全演算を網羅する（代表 1 演算での省略をしない。#2146 の教訓）。
+//! 全演算を網羅する（代表 1 演算での省略をしない）。
 //!
 //! **判定方式の割り当て**（モジュール doc「数値契約」参照）:
 //! - bit 完全一致: 新規 Op 4 種。ホスト参照実装（`eval::elementwise_loss`）へ常にフォールバックし、
@@ -18,8 +18,8 @@
 //!     `cpu_req2_backward_matches_naive_reference_within_tolerance`
 //! - `#[ignore]`（`tape_for(Device::Cuda(0))`／`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉
 //!   で同じ経路を CPU tape と比較）: 上記 4 種を `cuda_*`／`metal_*` の接頭辞で対称に置く（計 8 件）。
-//!   新規 GPU カーネルは無く、ホスト経路の bit 一致確認である。実機への到達手段が本エージェント実行環境に
-//!   ないため未実施のまま申し送る（`docs/perf/logs/elementwise-loss-ops-2652/README.md`）。
+//!   新規 GPU カーネルは無く、ホスト経路の bit 一致確認である。実機への到達手段がないため未実施のまま
+//!   申し送る（`docs/perf/logs/elementwise-loss-ops-2652/README.md`）。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Reduction;

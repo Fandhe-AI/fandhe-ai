@@ -1,28 +1,21 @@
-//! `fandhe_ai_autodiff::extremum_ops`（イシュー #2154・`Var` 委譲メソッドとしてのみ公開。
-//! モジュール自体は facade 非再エクスポート。`crates/autodiff/src/extremum_ops.rs` モジュール doc 参照）
-//! のバックエンド間 parity テスト（`reduce_ops_backend_parity.rs` と
-//! 同型）。
+//! `fandhe_ai_autodiff::extremum_ops`（`Var` 委譲メソッドとしてのみ公開。モジュール自体は facade
+//! 非再エクスポート。`crates/autodiff/src/extremum_ops.rs` モジュール doc 参照）のバックエンド間 parity
+//! テスト（`reduce_ops_backend_parity.rs` と同型）。
 //!
-//! `extremum_ops` は facade から再エクスポートされないため、本テストは
-//! `fandhe_ai_autodiff::extremum_ops::*` を直接 use する（facade の dev
-//! 依存に `fandhe-ai-autodiff` が既に含まれている）。
+//! `extremum_ops` は facade から再エクスポートされないため、本テストは `fandhe_ai_autodiff::extremum_ops::*` を
+//! 直接 use する（facade の dev 依存に `fandhe-ai-autodiff` が既に含まれている）。
 //!
-//! `amax`／`amin` の forward は `Var::max`／`min` と bit 同一（選択演算
-//! であり縮約順序に依存しない）ため、forward・backward いずれも
-//! **bit 完全一致**を第一の判定とする（`reduce_ops_backend_parity.rs`
-//! の `any`／`all` と同じ扱い。`prod`／`logsumexp`／`norm_p` の REQ-2
-//! 統一複合判定は本ファイルでは使わない）。
+//! `amax`／`amin` の forward は `Var::max`／`min` と bit 同一（選択演算であり縮約順序に依存しない）ため、
+//! forward・backward いずれも **bit 完全一致**を第一の判定とする（`reduce_ops_backend_parity.rs` の
+//! `any`／`all` と同じ扱い。`prod`／`logsumexp`／`norm_p` の REQ-2 統一複合判定は本ファイルでは使わない）。
 //!
-//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と
-//!   `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
+//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
 //!   forward・backward の bit 完全一致テストを 1 対ずつ。
-//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os =
-//!   "macos")` 限定〉／`tape_for(Device::Cuda(0))` で同じ経路を CPU
-//!   tape と比較）: 対称に置く（計 4 件）。
+//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉／`tape_for(Device::Cuda(0))` で
+//!   同じ経路を CPU tape と比較）: 対称に置く（計 4 件）。
 //!
-//!   実機（DGX Spark GB10／Apple Silicon）への到達手段が本エージェント
-//!   実行環境にないため未実施のまま Mac／GB10 セッションへ申し送る
-//!   （`docs/perf/logs/amax-amin-2154/README.md`）。
+//!   実機（DGX Spark GB10／Apple Silicon）への到達手段がないため未実施のまま Mac／GB10 セッションへ
+//!   申し送る（`docs/perf/logs/amax-amin-2154/README.md`）。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::AutodiffError;

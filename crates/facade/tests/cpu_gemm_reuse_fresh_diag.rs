@@ -1,22 +1,19 @@
-//! イシュー #3187（`docs/perf/cpu-gemm-reuse-fresh-inversion.md`）: GB10 の
-//! CPU GEMM で reuse が fresh より遅い逆転の帰属用フェーズ分解診断。
+//! `docs/perf/cpu-gemm-reuse-fresh-inversion.md`: GB10 の CPU GEMM で reuse が fresh より遅い逆転の
+//! 帰属用フェーズ分解診断。
 //!
-//! 背景: `docs/perf/cpu-gemm-candle-gate-remeasurement.md` §16.2 は「host_copy・
-//! checksum の比率が高い」とするだけで reuse と fresh の差の原因を特定して
-//! いない。本ファイルは bench-fandhe の `run_gemm`（fresh）・`run_gemm_reuse`
-//! （reuse）と同じ呼び出し列を facade の外側から写し、区間別に計時する。
+//! 背景: `docs/perf/cpu-gemm-candle-gate-remeasurement.md` §16.2 は「host_copy・checksum の比率が高い」と
+//! するだけで reuse と fresh の差の原因を特定していない。本ファイルは bench-fandhe の `run_gemm`（fresh）・
+//! `run_gemm_reuse`（reuse）と同じ呼び出し列を facade の外側から写し、区間別に計時する。
 //! 因果を切り分けるため「fresh のまま Tape を保持する腕（結果蓄積の再現）」
-//! 「backend の `gemm` を直接呼び結果を捨てる／保持する腕」「host arena
-//! （#2104）ON の腕」を加える。
+//! 「backend の `gemm` を直接呼び結果を捨てる／保持する腕」「host arena ON の腕」を加える。
 //!
-//! - `Var::matmul` は eager（`materialize_fallible` → `matmul_forward` →
-//!   `push_eager`）で、`matmul` 区間にカーネル時間が入る。`host_copy` 区間は
-//!   CPU の既定 readout（`host_view` の借用）で、legacy 腕のみ
+//! - `Var::matmul` は eager（`materialize_fallible` → `matmul_forward` → `push_eager`）で、`matmul` 区間に
+//!   カーネル時間が入る。`host_copy` 区間は CPU の既定 readout（`host_view` の借用）で、legacy 腕のみ
 //!   `to_tensor().contiguous().as_slice().to_vec()`
 //! - 入力は bench-common と同じ `SEED_A = 0xA11CE`・`SEED_B = 0xB0B`
 //!   （framework-compare は独立 workspace で path 依存できないため値を複製）
-//! - テスト 1（CI 実行）は全腕の出力が公開経路と bit 一致することを hard
-//!   assert する。テスト 2（`#[ignore]`・実機用）は record-only で、判定規則は
+//! - テスト 1（CI 実行）は全腕の出力が公開経路と bit 一致することを hard assert する。
+//!   テスト 2（`#[ignore]`・実機用）は record-only で、判定規則は
 //!   `docs/perf/logs/cpu-gemm-reuse-fresh-3187/RULE.txt`（実測前に固定）に従い
 //!   `orchestrate.sh`／`aggregate.py` が独立 5 プロセスの出力を集計する
 //!

@@ -1,7 +1,7 @@
-//! イシュー #3149（親 #3143）: DGX Spark GB10 で**同一 GPU（`Device::Cuda(0)`）を共有する 2 OS プロセス**が
-//! ホスト経由の ring all-reduce で行う分散学習を実測する実機テストと、CI で配線を先に確かめる CPU 自己検査。
+//! DGX Spark GB10 で**同一 GPU（`Device::Cuda(0)`）を共有する 2 OS プロセス**がホスト経由の ring all-reduce で
+//! 行う分散学習を実測する実機テストと、CI で配線を先に確かめる CPU 自己検査。
 //!
-//! 位置づけ: #3148（`distributed_cpu_multiprocess.rs`）は CPU・loopback・複数プロセスの正しさを CI で確認済み。
+//! 位置づけ: `distributed_cpu_multiprocess.rs` は CPU・loopback・複数プロセスの正しさを CI で確認する。
 //! 本テストは同じ構成の CUDA 版で、各プロセスが自分の CUDA コンテキストを持ち、勾配を D2H → ホスト TCP
 //! all-reduce → H2D で平均する経路（`docs/facade-distributed-host-collective-decision.md` §15）を通す。
 //! 手元の CUDA 実機は GB10（GPU 1 基）だけなので複数 GPU の DDP は検証できず、同一 GPU の 2 プロセスで代替する。
@@ -16,10 +16,10 @@
 //! 事前登録は `docs/perf/logs/ddp-host-collective-gb10-3149/RULE.txt`）。fail があっても全行を出力してから
 //! 最後に 1 回だけ panic し、tolerance・baseline・本体コード・公開面・依存は変更しない。
 //!
-//! プロセス構成は #3148 と同形（親 = ランク 0、子 = ランク 1。子は `current_exe()` を `--exact` で再実行し、
-//! 結果はファイルで返す）。環境変数の接頭辞は #3148 と混線しないよう `FANDHE_DDP_DEV_TEST_` とする。
-//! 子のエントリは `#[ignore]` を付けず、合図の環境変数が無ければ no-op（親が `--ignored` 付きでも子は動く）。
-//! 実行手順・記入欄は `docs/perf/logs/ddp-host-collective-gb10-3149/README.md`。
+//! プロセス構成は `distributed_cpu_multiprocess.rs` と同形（親 = ランク 0、子 = ランク 1。子は `current_exe()` を
+//! `--exact` で再実行し、結果はファイルで返す）。環境変数の接頭辞は同テストと混線しないよう
+//! `FANDHE_DDP_DEV_TEST_` とする。子のエントリは `#[ignore]` を付けず、合図の環境変数が無ければ no-op
+//! （親が `--ignored` 付きでも子は動く）。実行手順・記入欄は `docs/perf/logs/ddp-host-collective-gb10-3149/README.md`。
 
 mod common;
 

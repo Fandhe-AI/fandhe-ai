@@ -1,29 +1,22 @@
-//! `fandhe_ai_autodiff::topk_unique_ops`（イシュー #2153。モジュール自体は
-//! facade へ再エクスポートせず、`Var` の 1 行委譲メソッドとしてのみ公開済み
-//! 〈#2519〉。`crates/autodiff/src/topk_unique_ops.rs` モジュール doc 参照）の
+//! `fandhe_ai_autodiff::topk_unique_ops`（モジュール自体は facade へ再エクスポートせず、`Var` の 1 行委譲
+//! メソッドとしてのみ公開済み。`crates/autodiff/src/topk_unique_ops.rs` モジュール doc 参照）の
 //! バックエンド間 parity テスト（`reduce_ops_backend_parity.rs` と同型）。
 //!
-//! 本テストは自由関数 `fandhe_ai_autodiff::topk_unique_ops::*` を直接 use する
-//! （委譲メソッドと同一経路。facade 経由の利用例は `topk_unique_ops_facade.rs`）。
+//! 本テストは自由関数 `fandhe_ai_autodiff::topk_unique_ops::*` を直接 use する（委譲メソッドと同一経路。
+//! facade 経由の利用例は `topk_unique_ops_facade.rs`）。
 //!
-//! 選択演算（丸めなし）のため REQ-2 複合判定ではなく **bit 完全一致**
-//! で突合する（tolerance を持ち込まない。`fandhe_ai_tensor_core::
-//! BackendOps::unique_ext`／`topk` doc の数値契約）。
+//! 選択演算（丸めなし）のため REQ-2 複合判定ではなく **bit 完全一致**で突合する
+//! （tolerance を持ち込まない。`fandhe_ai_tensor_core::BackendOps::unique_ext`／`topk` doc の数値契約）。
 //!
-//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と
-//!   `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
+//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
 //!   `topk_with_options`（`sorted=false`・負 dim）の forward・backward、
-//!   `unique_with_options`（`dim` 有無 × `inverse`／`counts`）、
-//!   `unique_consecutive` の forward。
-//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os =
-//!   "macos")` 限定〉／`tape_for(Device::Cuda(0))` で同じ経路を CPU
-//!   tape と比較。CUDA／Metal は `BackendOps::unique_ext` を override
-//!   しないため既定 `Unsupported` からホストフォールバック経由で CPU
-//!   側と同じ計算結果になる契約）。
+//!   `unique_with_options`（`dim` 有無 × `inverse`／`counts`）、`unique_consecutive` の forward。
+//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉／`tape_for(Device::Cuda(0))` で
+//!   同じ経路を CPU tape と比較。CUDA／Metal は `BackendOps::unique_ext` を override しないため既定
+//!   `Unsupported` からホストフォールバック経由で CPU 側と同じ計算結果になる契約）。
 //!
-//!   実機（DGX Spark GB10／Apple Silicon）への到達手段が本エージェント
-//!   実行環境にないため未実施のまま Mac／GB10 セッションへ申し送る
-//!   （`docs/perf/logs/topk-unique-2153/README.md`）。
+//!   実機（DGX Spark GB10／Apple Silicon）への到達手段がないため未実施のまま Mac／GB10 セッションへ
+//!   申し送る（`docs/perf/logs/topk-unique-2153/README.md`）。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

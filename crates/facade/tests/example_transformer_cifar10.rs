@@ -1,4 +1,4 @@
-//! `TransformerClassifier`（参照モデル。イシュー #2202・親 #2190。公開は #2975）の統合テスト。
+//! `TransformerClassifier`（参照モデル）の統合テスト。
 //!
 //! `crates/facade/examples/models/{transformer,reference_module,
 //! synthetic_cifar}.rs` を `#[path]` で直接取り込み、`example_resnet_
@@ -115,9 +115,7 @@ fn transformer_rejects_seq_len_times_embed_dim_overflow() {
     // `TransformerClassifierConfig` の各フィールドは pub のため、`cifar10` を
     // 経由しない直接構築でも `seq_len * embed_dim`
     // （位置符号テンソルの要素数）のオーバーフローを `TransformerClassifier::new`
-    // が検出する必要がある（Codex レビュー指摘・イシュー #2202
-    // PR #2325。`ResNet::new` の `width * 2`／`width * 4` と同型の
-    // 横展開）。
+    // が検出する必要がある（`ResNet::new` の `width * 2`／`width * 4` と同型）。
     let mut config = TransformerClassifierConfig::cifar10(16, 2, 1, NUM_CLASSES).unwrap();
     config.embed_dim = usize::MAX / 4;
     config.num_heads = 1;
@@ -131,8 +129,7 @@ fn transformer_rejects_seq_len_times_embed_dim_overflow() {
 fn transformer_config_cifar10_rejects_embed_dim_doubling_overflow() {
     // `embed_dim * 2`（`dim_feedforward`／`mlp_hidden`）が usize を
     // オーバーフローする embed_dim を渡すと `cifar10` 自体が
-    // `InvalidArgument` を返す（Codex レビュー指摘・イシュー #2202
-    // PR #2325）。
+    // `InvalidArgument` を返す。
     assert!(TransformerClassifierConfig::cifar10(usize::MAX, 1, 1, NUM_CLASSES).is_err());
 }
 
@@ -194,8 +191,7 @@ fn transformer_forward_rejects_wrong_input_shape() {
 
 #[test]
 fn transformer_train_step_forces_train_mode() {
-    // `resnet_train_step_forces_train_mode` と同じ観点（Codex レビュー
-    // 指摘・イシュー #2202 PR #2325）。`TransformerEncoderLayer` 自体は
+    // `resnet_train_step_forces_train_mode` と同じ観点。`TransformerEncoderLayer` 自体は
     // mode 依存層を持たないが、`ReferenceModule` の呼び出し規律を
     // モデル間で統一する契約として検証する。
     let config = TransformerClassifierConfig::cifar10(16, 2, 1, NUM_CLASSES).unwrap();
@@ -242,7 +238,7 @@ fn transformer_synthetic_cifar10_ten_epochs_reaches_50_percent_accuracy() {
     let sample_batch = sub_tensor_f32(&x_train, 0, BATCH_SIZE).unwrap();
     // `predict_in_eval` で呼び出し前のモードを保存・復元する
     // （`resnet_synthetic_cifar10_ten_epochs_reaches_50_percent_accuracy`
-    // と同じ方針。Codex レビュー指摘・イシュー #2202 PR #2325）。
+    // と同じ方針）。
     let sample_pred = predict_in_eval(&mut model, &sample_batch).unwrap();
     assert_eq!(sample_pred.shape(), &[BATCH_SIZE, NUM_CLASSES]);
 

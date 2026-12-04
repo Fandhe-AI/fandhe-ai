@@ -1,31 +1,24 @@
-//! `fandhe_ai::set_cuda_onnx_gpu_execution_enabled`／
-//! `fandhe_ai::set_metal_onnx_gpu_execution_enabled`（イシュー #2077）の
-//! 実機 parity テスト。`.claude/rules/coding-rust.md`「実機（DGX Spark
-//! GB10・Metal 実機）依存テストは `#[ignore]` で分離」に従う。
+//! `fandhe_ai::set_cuda_onnx_gpu_execution_enabled`／`fandhe_ai::set_metal_onnx_gpu_execution_enabled` の
+//! 実機 parity テスト。`.claude/rules/coding-rust.md`「実機（DGX Spark GB10・Metal 実機）依存テストは
+//! `#[ignore]` で分離」に従う。
 //!
-//! `tests/interop_onnx_gpu_execution_optin.rs` の非 `#[ignore]` テスト
-//! （fail-closed／bit 不変の固定）とは異なり、本ファイルは
-//! 「GPU 実行（ON）とホスト実行（OFF）が REQ-2 複合判定で一致する」
-//! （契約 (c)）を実機で確認する。
+//! `tests/interop_onnx_gpu_execution_optin.rs` の非 `#[ignore]` テスト（fail-closed／bit 不変の固定）とは異なり、
+//! 本ファイルは「GPU 実行（ON）とホスト実行（OFF）が REQ-2 複合判定で一致する」（契約 (c)）を実機で確認する。
 //!
 //! 実行例:
 //! `cargo test -p fandhe-ai --release --test interop_onnx_gpu_execution_parity -- --ignored --nocapture`
 //!
-//! 未実測分の申し送りは `docs/perf/logs/onnx-gpu-execution-2077/README.md`
-//! を参照。
+//! 未実測分の申し送りは `docs/perf/logs/onnx-gpu-execution-2077/README.md` を参照。
 //!
-//! **フラグ排他制御（codex-review 指摘・PR #2222）**: `CUDA_ONNX_GPU_EXEC`／
-//! `METAL_ONNX_GPU_EXEC` はいずれもプロセスグローバル（`OnnxModel::run`
-//! は CUDA フラグを優先分岐するため `crates/facade/src/interop/onnx.rs`
-//! 参照）で、両テストが同一プロセス内で並列実行されると CUDA 側の
-//! ON 設定が Metal 側の parity 検証に割り込み、CUDA 優先分岐へ入って
-//! 誤判定・失敗しうる（`#[ignore]` は実行のみをスキップしテスト関数
-//! 自体は登録されるため、`--ignored` 一括実行時は既定でスレッド並列に
-//! 実行される）。`tests/interop_onnx_gpu_execution_optin.rs::
-//! CudaOnnxGpuExecGuard`・`tests/cuda_tf32_gemm_optin.rs::Tf32FlagGuard`
-//! と同型の RAII ガードで両フラグをまとめて直列化・原状復帰する
-//! （CUDA・Metal 双方の実機テストが同一ロックを取得するため、片方の
-//! プラットフォームでしか実行されない環境でも安全）。
+//! **フラグ排他制御**: `CUDA_ONNX_GPU_EXEC`／`METAL_ONNX_GPU_EXEC` はいずれもプロセスグローバル
+//! （`OnnxModel::run` は CUDA フラグを優先分岐するため `crates/facade/src/interop/onnx.rs` 参照）で、
+//! 両テストが同一プロセス内で並列実行されると CUDA 側の ON 設定が Metal 側の parity 検証に割り込み、
+//! CUDA 優先分岐へ入って誤判定・失敗しうる（`#[ignore]` は実行のみをスキップしテスト関数自体は
+//! 登録されるため、`--ignored` 一括実行時は既定でスレッド並列に実行される）。
+//! `tests/interop_onnx_gpu_execution_optin.rs::CudaOnnxGpuExecGuard`・
+//! `tests/cuda_tf32_gemm_optin.rs::Tf32FlagGuard` と同型の RAII ガードで両フラグをまとめて直列化・原状復帰する
+//! （CUDA・Metal 双方の実機テストが同一ロックを取得するため、片方のプラットフォームでしか実行されない
+//! 環境でも安全）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;

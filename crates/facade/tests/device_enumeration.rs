@@ -1,4 +1,4 @@
-//! `fandhe_ai::available_devices`（イシュー #1614）の契約テスト
+//! `fandhe_ai::available_devices` の契約テスト
 //! （`docs/facade-device-transfer-enumeration-design.md` §5「テスト」
 //! (B) 節）。
 //!
@@ -51,7 +51,7 @@ fn available_devices_is_deterministic_across_calls() {
 /// backend-cuda/src/device.rs::enumerate`）、GPU 0 の初期化にのみ失敗
 /// し GPU 1 が利用可能な環境では `[1]` のように非連続・非 0 始まりの
 /// 列挙が正当な結果になりうる。よって「0 から昇順で連続する」という
-/// 連続性の期待は誤りであり（codex-review 指摘。PR #1864）、ここでは
+/// 連続性の期待は誤りであり、ここでは
 /// `enumerate_all`／`enumerate` の実装契約が保証する「ordinal の
 /// 昇順・重複なし」のみを検証する。
 #[test]
@@ -118,7 +118,7 @@ fn non_macos_build_never_yields_metal_variant() {
     }
 }
 // ---------------------------------------------------------------------------
-// イシュー #3853: ROCm（`Device::Rocm(0)`）の結線。ROCm 非搭載の CI でも通る
+// ROCm（`Device::Rocm(0)`）の結線。ROCm 非搭載の CI でも通る
 // 環境適応型（provider の判定と突き合わせる）。
 // ---------------------------------------------------------------------------
 
@@ -156,7 +156,7 @@ fn tape_for_rocm_is_device_unavailable_without_hip() {
     assert!(fandhe_ai::memory_pool_stats(Device::Rocm(0)).is_err());
 }
 
-/// 範囲外 ordinal は無条件に `DeviceUnavailable`（承認 #3771 の点 4）。
+/// 範囲外 ordinal は無条件に `DeviceUnavailable`。
 #[test]
 fn tape_for_rocm_out_of_range_ordinal_is_err() {
     for d in [Device::Rocm(1), Device::Rocm(usize::MAX)] {

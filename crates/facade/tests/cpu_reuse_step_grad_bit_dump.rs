@@ -1,31 +1,23 @@
-//! イシュー #1577 受け入れ確認: CPU reuse 学習（`Op::LinearResident`・
-//! `act == Relu`）の loss・各 step の重み勾配（`Tape::param_grads_to_host`）・
-//! パラメータの bit 表現を標準出力へ出力する診断用テスト。
+//! CPU reuse 学習（`Op::LinearResident`・`act == Relu`）の loss・各 step の重み勾配
+//! （`Tape::param_grads_to_host`）・パラメータの bit 表現を標準出力へ出力する診断用テスト。
 //!
-//! `crates/facade/tests/metal_reuse_step_grad_bit_dump.rs`（同型テストの
-//! Metal 版・#1555 で新設）を `Device::Cpu`（`cfg(target_os = "macos")`
-//! 制約なし。CPU バックエンドは全 OS で利用可能）へ移植した CPU 版。
-//! 目的は、`crates/autodiff/src/grad.rs::elementwise_mul_mask`（reuse
-//! backward の ReLU マスク適用）を非連続 transpose view に stride 対応
-//! させたイシュー #1577 の変更が、`Tape::param_grads_to_host` の戻り値・
-//! loss・パラメータのいずれにも影響しない（bit 同一）ことを、
-//! **本ファイルを origin/main と本ブランチの両方へコピーして実行**した
-//! バイナリ出力の diff で機械的に確認すること。
+//! `crates/facade/tests/metal_reuse_step_grad_bit_dump.rs`（同型テストの Metal 版）を `Device::Cpu`
+//! （`cfg(target_os = "macos")` 制約なし。CPU バックエンドは全 OS で利用可能）へ移植した CPU 版。
+//! 目的は、`crates/autodiff/src/grad.rs::elementwise_mul_mask`（reuse backward の ReLU マスク適用）の
+//! 非連続 transpose view への stride 対応が、`Tape::param_grads_to_host` の戻り値・loss・パラメータの
+//! いずれにも影響しない（bit 同一）ことを、**本ファイルを origin/main と本ブランチの両方へコピーして
+//! 実行**したバイナリ出力の diff で機械的に確認すること。
 //!
-//! **`resident_grads_to_host`（strict 版）は比較対象に含めない**: CPU
-//! バックエンドは resident staging（`gemm_fp32_strict_into`）へは
-//! 到達せず常に `grads.get(...)` フォールバック経由になる
-//! （`device_param_store_backend_parity.rs::assert_grad_readout_contract`
-//! の `StrictBiasExpectation::HostRouted`〈イシュー #1898 で `resident_
-//! capable: bool` から改名〉相当の挙動）。本テストが検証したい
-//! のは「`param_grads_to_host`（統合版。resident 未充填 slot は
-//! `grads.get(...)` へフォールバックする設計のため常に `Ok` を返す）の
-//! 戻り値が変更前後で bit 同一」という事実であり、strict 版の成否
+//! **`resident_grads_to_host`（strict 版）は比較対象に含めない**: CPU バックエンドは resident staging
+//! （`gemm_fp32_strict_into`）へは到達せず常に `grads.get(...)` フォールバック経由になる
+//! （`device_param_store_backend_parity.rs::assert_grad_readout_contract` の
+//! `StrictBiasExpectation::HostRouted` 相当の挙動）。本テストが検証したいのは
+//! 「`param_grads_to_host`（統合版。resident 未充填 slot は `grads.get(...)` へフォールバックする設計の
+//! ため常に `Ok` を返す）の戻り値が変更前後で bit 同一」という事実であり、strict 版の成否
 //! （`Some`/`None`/`Unsupported` のいずれか）には依存させない。
 //!
-//! 実行コマンド（`#[ignore]` とするのは before/after ツリー間 diff 専用の
-//! ためで、CPU 自体は実機不要。`--release` は速度のためで数値契約には
-//! 影響しない）:
+//! 実行コマンド（`#[ignore]` とするのは before/after ツリー間 diff 専用のためで、CPU 自体は実機不要。
+//! `--release` は速度のためで数値契約には影響しない）:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai --release --test cpu_reuse_step_grad_bit_dump \

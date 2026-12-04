@@ -1,12 +1,9 @@
 //! `Var` の損失委譲メソッド 8 本の facade 利用テスト。
 //!
-//! - #2677 の 3 本（`hinge_embedding_loss`・`soft_margin_loss`・`multilabel_margin_loss`。ルート #2499 の
-//!   2026-10-07 承認コメント `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1 行 19・20）
-//! - #2854 の 5 本（`bce_with_logits_loss_with`・`gaussian_nll_loss`・`multi_margin_loss`・
-//!   `multilabel_soft_margin_loss`・`sigmoid_focal_loss`。2026-10-08 承認コメント
-//!   `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`・
-//!   `docs/facade-nn-loss-structs-exposure-decision.md` §11）。オプション型は
-//!   `fandhe_ai::nn::loss` の 1 経路。
+//! - 3 本（`hinge_embedding_loss`・`soft_margin_loss`・`multilabel_margin_loss`。`docs/compat-api-scope.md` §5.1 行 19・20）
+//! - 5 本（`bce_with_logits_loss_with`・`gaussian_nll_loss`・`multi_margin_loss`・
+//!   `multilabel_soft_margin_loss`・`sigmoid_focal_loss`。`docs/facade-nn-loss-structs-exposure-decision.md` §11）。
+//!   オプション型は `fandhe_ai::nn::loss` の 1 経路。
 //!
 //! 利用者が見る面は `fandhe_ai` だけ（`Reduction` は `fandhe_ai::nn::loss::Reduction` の 1 経路）。
 //! 委譲メソッドの forward 値と backward（勾配）が、内部クレートの自由関数
@@ -192,7 +189,7 @@ fn invalid_arguments_are_typed_errors() {
     let bad_t = Tensor::new(vec![0i32, 1, 2, 9, 0, 0, 0, 0], &[2, 4]).expect("tensor");
     assert!(m.multilabel_margin_loss(&bad_t, Reduction::Mean).is_err());
 }
-// ---- #2854: オプション型を取る損失 5 本 ----
+// ---- オプション型を取る損失 5 本 ----
 
 /// 複数の追跡対象 `Var` を持つ損失用。`(forward 出力, 各入力の勾配)` を返す。
 fn run_multi<'t>(
@@ -363,7 +360,7 @@ fn sigmoid_focal_loss_matches_free_function_bit_for_bit() {
     }
 }
 
-/// 手計算で決まる値（#2854 の 5 本が実際に損失を計算していることの確認。許容誤差は既存テストと同じ書き方）。
+/// 手計算で決まる値（オプション型を取る 5 本が実際に損失を計算していることの確認。許容誤差は既存テストと同じ書き方）。
 #[test]
 fn closed_form_values_for_option_losses() {
     let tape = fandhe_ai::tape();

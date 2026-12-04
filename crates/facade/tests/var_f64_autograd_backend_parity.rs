@@ -1,36 +1,26 @@
-//! `fandhe_ai_autodiff::f64_autograd`（イシュー #2195・親 #2142）の
-//! バックエンド別 parity テスト（`nn_module_freeze_backend_parity.rs`・
-//! `no_grad_detach_backend_parity.rs` と同型）。
+//! `fandhe_ai_autodiff::f64_autograd` のバックエンド別 parity テスト
+//! （`nn_module_freeze_backend_parity.rs`・`no_grad_detach_backend_parity.rs` と同型）。
 //!
-//! **facade 公開面（#2599 での更新）**: `f64_autograd` は facade へ
-//! 再エクスポートされないが、#2599 で facade newtype（`fandhe_ai::TapeF64`
-//! 等）が承認形 D-2 で公開された（`docs/autodiff-var-dtype-multiplexing-
-//! design.md` §4.1・§10.1。facade 経由の利用テストは
-//! `f64_autograd_facade.rs`）。本テストは任意の `BackendOps` を注入するため内部
-//! クレート `fandhe_ai_autodiff::f64_autograd`・具体バックエンドクレート
-//! （`fandhe_ai_backend_cpu`／`fandhe_ai_backend_cuda`／
-//! `fandhe_ai_backend_metal`）を facade の依存経由で直接使う
-//! （`RawTape` 構成は `nn_module_freeze_backend_parity.rs` と同じ）ため、
-//! facade の公開面（`api_surface.rs` の否定ガード）には影響しない。
+//! **facade 公開面**: `f64_autograd` は facade へ再エクスポートされないが、facade newtype
+//! （`fandhe_ai::TapeF64` 等）が承認形 D-2 で公開された（`docs/autodiff-var-dtype-multiplexing-design.md`
+//! §4.1・§10.1。facade 経由の利用テストは `f64_autograd_facade.rs`）。本テストは任意の `BackendOps` を注入するため
+//! 内部クレート `fandhe_ai_autodiff::f64_autograd`・具体バックエンドクレート（`fandhe_ai_backend_cpu`／
+//! `fandhe_ai_backend_cuda`／`fandhe_ai_backend_metal`）を facade の依存経由で直接使う
+//! （`RawTape` 構成は `nn_module_freeze_backend_parity.rs` と同じ）ため、facade の公開面
+//! （`api_surface.rs` の否定ガード）には影響しない。
 //!
-//! - 属性なし（CPU）: `RawTape::new_with_ops(Box::new(CpuBackendOps::
-//!   new()))`（`typed_ops_f64` がネイティブ実装を返す。#1697）上の
-//!   `add`／`mul`（ネイティブ経路）・`div`／`pow`（常にホスト経路）の
-//!   forward・勾配が、`RawTape::new()`（`NaiveOps`。`typed_ops_f64` は
-//!   既定 `None`。全演算ホスト経路）と **bit 完全一致**することを
-//!   確認する。`add`／`mul` は算術結合順序が異なる別実装（CPU ネイティブ
-//!   vs ホスト参照）のため一般には bit 一致が保証されないが、本テストの
-//!   固定 shape（ブロードキャストなし・小要素数）では両実装とも同一の
-//!   単純な逐次加算／乗算に帰着するため bit 完全一致する
-//!   （`.claude/rules/coding-rust.md` の複合判定〈相対誤差／絶対誤差〉は
-//!   本テストの対象外——本テストは「ネイティブ経路とホスト経路の bit
-//!   一致」という、それより厳しい契約を検証する）。
-//! - `#[ignore]`: `CudaBackendOps::new(0)`（`typed_ops_f64` がネイティブ
-//!   実装を返す。#2060）／`MetalBackendOps::new()`（`cfg(target_os =
-//!   "macos")` 限定。`typed_ops_f64` は MSL `double` 非対応のため常に
-//!   `None`）の同経路。実機実測は本エージェント実行環境に到達手段が
-//!   無いため未実施のまま（`docs/autodiff-var-dtype-multiplexing-
-//!   design.md` §13 へ申し送り）。
+//! - 属性なし（CPU）: `RawTape::new_with_ops(Box::new(CpuBackendOps::new()))`（`typed_ops_f64` がネイティブ
+//!   実装を返す）上の `add`／`mul`（ネイティブ経路）・`div`／`pow`（常にホスト経路）の forward・勾配が、
+//!   `RawTape::new()`（`NaiveOps`。`typed_ops_f64` は既定 `None`。全演算ホスト経路）と **bit 完全一致**することを
+//!   確認する。`add`／`mul` は算術結合順序が異なる別実装（CPU ネイティブ vs ホスト参照）のため一般には
+//!   bit 一致が保証されないが、本テストの固定 shape（ブロードキャストなし・小要素数）では両実装とも同一の
+//!   単純な逐次加算／乗算に帰着するため bit 完全一致する（`.claude/rules/coding-rust.md` の複合判定
+//!   〈相対誤差／絶対誤差〉は本テストの対象外——本テストは「ネイティブ経路とホスト経路の bit 一致」という、
+//!   それより厳しい契約を検証する）。
+//! - `#[ignore]`: `CudaBackendOps::new(0)`（`typed_ops_f64` がネイティブ実装を返す）／
+//!   `MetalBackendOps::new()`（`cfg(target_os = "macos")` 限定。`typed_ops_f64` は MSL `double` 非対応のため
+//!   常に `None`）の同経路。実機実測は到達手段が無いため未実施のまま
+//!   （`docs/autodiff-var-dtype-multiplexing-design.md` §13 へ申し送り）。
 
 use fandhe_ai_autodiff::Tape as RawTape;
 use fandhe_ai_autodiff::f64_autograd::TapeF64;

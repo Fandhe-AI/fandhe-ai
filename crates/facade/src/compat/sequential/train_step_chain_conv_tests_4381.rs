@@ -1,6 +1,5 @@
-//! イシュー #4381: 常駐チェーンの Conv2d 学習（forward・backward〈dX・dW・db〉・SGD 更新）を、**同一デバイス
-//! （CPU）上の独立した参照経路**と bit 比較する facade 側テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md`
-//! §9・§17 の #4381 の節。承認記録〈#4361 の所有者承認〉の決定 2・3）。
+//! 常駐チェーンの Conv2d 学習（forward・backward〈dX・dW・db〉・SGD 更新）を、**同一デバイス（CPU）上の
+//! 独立した参照経路**と bit 比較する facade 側テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
 //!
 //! # 役割
 //! 内部入口 `optim::resident_train_chain::train_step_device_chain_nodes_with_loss`（ノード列版）を
@@ -13,7 +12,7 @@
 //! `Var::mse_loss`）→ `backward_device_param_store` → `step_device_param_store`（SGD）。Conv2d の backward は
 //! Tape の `Op::Conv2d` VJP（`grad::vjp`）で、チェーンの部品〈`conv2d_backward_*_device_tracked`〉は使わない。
 //!
-//! # 判定（承認記録 決定 2）
+//! # 判定
 //! 既定は bit 一致（NaN のみクラス一致）。判定は緩めない。bit 一致しない構成が出たら、その構成だけ
 //! REQ-2 統一複合判定（`Cmp::BitOrComposite`。定数は不変）へ切り替え、理由を決定記録に実測として書く。
 //! REQ-2 でも外れる構成が出たら止めて所有者へ戻す。

@@ -1,9 +1,8 @@
-//! `compat::Sequential::add_group_norm`／`add_instance_norm`（イシュー #2525・親 #2520・
-//! ルート #2499 の 2026-10-04 一括承認。`docs/norm-ops-design.md` §11）の facade 公開面を
+//! `compat::Sequential::add_group_norm`／`add_instance_norm`（`docs/norm-ops-design.md` §11）の facade 公開面を
 //! CPU で検証する統合テスト。
 //!
 //! 2 層は学習可能パラメータ（affine）を持たない無状態層で、内部実装（`nn::GroupNorm`／
-//! `nn::InstanceNorm`。#2066）の薄い委譲である。本ファイルは次を facade 公開 API だけで固定する。
+//! `nn::InstanceNorm`）の薄い委譲である。本ファイルは次を facade 公開 API だけで固定する。
 //!
 //! - 構築検査（`groups == 0`・非有限／負の `eps`）と forward 時の遅延検査（チャネル非整除・rank）
 //! - 数値: `Var::reshape → layer_norm → reshape` の手組みと bit 一致・`InstanceNorm == GroupNorm(C)`

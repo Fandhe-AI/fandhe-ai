@@ -1,40 +1,27 @@
-//! イシュー #1349 受け入れ条件 (a) の**機械比較版**（codex-review P2
-//! 指摘対応。`cuda_graph_step_bit_identity.rs` から分離。PR #1390）:
-//! `eager_baseline`／`graph_capture`（`cuda_graph_step_bit_identity.rs`）
-//! は出力を印字するのみで自動比較しない（目視・スクリプト任せ）ため、
-//! 2 GPU 搭載機では本テスト単独で「損失・最終パラメータが bit 同一」を
+//! `cuda_graph_step_bit_identity.rs` の受け入れ条件 (a) の**機械比較版**:
+//! `eager_baseline`／`graph_capture`（`cuda_graph_step_bit_identity.rs`）は出力を印字するのみで自動比較しない
+//! （目視・スクリプト任せ）ため、2 GPU 搭載機では本テスト単独で「損失・最終パラメータが bit 同一」を
 //! `assert_eq!` により機械検証する。
 //!
-//! **`cuda_graph_step_bit_identity.rs` から別ファイル（＝別テスト
-//! バイナリ・別プロセス）へ分離した理由**: 本テストは「ordinal 0 の
-//! eager baseline は opt-in OFF のまま初期化する」という前提を持つが、
-//! 同じファイルにあった `graph_capture`／
-//! `graph_capture_completes_training_loop_without_error` は opt-in を
-//! ON のまま・またはプロセスワイドに変更する前提を持つ。3 関数とも
-//! 名前に `graph_capture` を含むため、`cargo test graph_capture` の
-//! ような部分一致フィルタで同一プロセス・並行スレッドに選ばれると、
-//! 本テストの「opt-in OFF で開始する」前提が他スレッドの操作で崩れうる
-//! （分離元・共有ヘルパー `cuda_graph_step_common/mod.rs` 冒頭コメント
-//! 参照）。ファイルを分ければ `cargo test` のフィルタ挙動に関わらず
-//! 構造的に同一プロセスへ混在しない。
+//! **`cuda_graph_step_bit_identity.rs` と別ファイル（＝別テストバイナリ・別プロセス）である理由**:
+//! 本テストは「ordinal 0 の eager baseline は opt-in OFF のまま初期化する」という前提を持つが、
+//! `graph_capture`／`graph_capture_completes_training_loop_without_error` は opt-in を ON のまま・または
+//! プロセスワイドに変更する前提を持つ。3 関数とも名前に `graph_capture` を含むため、`cargo test graph_capture`
+//! のような部分一致フィルタで同一プロセス・並行スレッドに選ばれると、本テストの前提が他スレッドの操作で崩れうる
+//! （共有ヘルパー `cuda_graph_step_common/mod.rs` 冒頭コメント参照）。ファイルを分ければフィルタ挙動に
+//! 関わらず構造的に同一プロセスへ混在しない。
 //!
-//! **前提**: opt-in はプロセス内最初の CUDA デバイス初期化より前に固定
-//! される必要がある（`fandhe_ai::set_cuda_graph_step_enabled` doc・
-//! `cuda_graph_step_bit_identity.rs` 冒頭コメント参照）ため、同一
-//! プロセス内で両経路を機械比較するには異なる ordinal が要る:
-//! ordinal 0 で opt-in OFF（eager）を先に完走させたあと opt-in を
-//! ON にし、ordinal 1（この時点で初めて初期化される）で capture
-//! 経路を走らせる。
+//! **前提**: opt-in はプロセス内最初の CUDA デバイス初期化より前に固定される必要がある
+//! （`fandhe_ai::set_cuda_graph_step_enabled` doc・`cuda_graph_step_bit_identity.rs` 冒頭コメント参照）ため、
+//! 同一プロセス内で両経路を機械比較するには異なる ordinal が要る: ordinal 0 で opt-in OFF（eager）を先に
+//! 完走させたあと opt-in を ON にし、ordinal 1（この時点で初めて初期化される）で capture 経路を走らせる。
 //!
-//! **単一 GPU 環境（DGX Spark GB10 等）では成立しない**（`CudaDevice::
-//! device_count()` が 2 未満なら早期 return する。単一 GPU 環境の
-//! 受け入れ検証は既存の 2 プロセス比較
-//! （`eager_baseline`／`graph_capture`。`cuda_graph_step_bit_identity.rs`）
-//! に委ねる）。
+//! **単一 GPU 環境（DGX Spark GB10 等）では成立しない**（`CudaDevice::device_count()` が 2 未満なら
+//! 早期 return する。単一 GPU 環境の受け入れ検証は既存の 2 プロセス比較
+//! （`eager_baseline`／`graph_capture`。`cuda_graph_step_bit_identity.rs`）に委ねる）。
 //!
-//! 実行コマンド（2 GPU 搭載機。`--exact` は他ファイルとの一貫性のため
-//! 付けるが、本テストは元々単一ファイルにつき単一テストのため部分
-//! 一致による衝突リスクはない）:
+//! 実行コマンド（2 GPU 搭載機。`--exact` は他ファイルとの一貫性のため付けるが、本テストは単一ファイルにつき
+//! 単一テストのため部分一致による衝突リスクはない）:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai --release --test cuda_graph_step_two_gpu_bit_identity \

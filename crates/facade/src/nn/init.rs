@@ -3,10 +3,7 @@
 //! （`crate::nn::rnn`・`crate::data`・`crate::optim` と同型。facade 独自の
 //! 型・関数は持ち込まない）。
 //!
-//! イシュー #2504（親 #2500・ルート #2499 の一括承認〈2026-10-04〉。
-//! `docs/compat-api-scope.md` §5 経路 2。決定記録は
-//! `docs/facade-nn-init-exposure-decision.md`）。autodiff 側の実装は
-//! イシュー #2140。
+//! 設計は `docs/facade-nn-init-exposure-decision.md`（`docs/compat-api-scope.md` §5 経路 2）。
 //!
 //! # 公開する 13 名
 //!
@@ -21,7 +18,7 @@
 //! [`crate::AutodiffError`] は facade ルートで再エクスポート済みで、内部型は
 //! 露出しない。
 //!
-//! **注意（イシュー #2593）**: 本モジュールの `normal`（`nn.init.normal_`
+//! **注意**: 本モジュールの `normal`（`nn.init.normal_`
 //! 相当。引数順 `shape, mean, std`）は、crate ルートの `fandhe_ai::normal`
 //! （`torch.normal` 相当の乱数分布。引数順 `mean, std, shape`）とは別機能
 //! である。両方を glob import して裸の `normal` を使うと曖昧になるため、

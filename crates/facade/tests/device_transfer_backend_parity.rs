@@ -1,5 +1,4 @@
-//! `fandhe_ai::Tape::transfer`（`Var::to_tape` の facade 到達経路。
-//! イシュー #1614）のバックエンド横断テスト（`cast_backend_parity.rs`
+//! `fandhe_ai::Tape::transfer`（`Var::to_tape` の facade 到達経路）のバックエンド横断テスト（`cast_backend_parity.rs`
 //! と同型。`docs/facade-device-transfer-enumeration-design.md` §5
 //! 「テスト」(C) 節）。
 //!
@@ -62,15 +61,14 @@ fn transfer_from_naive_tape_to_facade_cpu_tape_is_bit_exact() {
 /// `lazy` な elementwise 連鎖（`add` の結果）を転送対象にして、
 /// `to_tape` が転送前に実体化することも併せて確認する。
 ///
-/// **是正（codex-review 指摘。PR #1864）**: 当初実装は期待値を
-/// `sum.to_tensor()` で取得していたが、これは `sum`（`Var` は
+/// 期待値を `sum.to_tensor()` で取ってはならない。`sum`（`Var` は
 /// `fandhe_ai_autodiff::Var` の再エクスポート）の内部 `OnceCell` を
 /// 呼び出し時点で確定させてしまい（`materialize_non_fallible` は
 /// `OnceCell::get_or_init` で結果をキャッシュする）、後続の
 /// `to_tape`（層 1・`materialize_fallible` 経由）は未実体化ノードを
-/// 実体化する経路を通らずキャッシュ済み値を読むだけになる
-/// （`crates/autodiff/tests/device_transfer.rs` の A5 是正と同型の
-/// 問題）。ここでは期待値を `sum` に触れず入力データから独立に計算し、
+/// 実体化する経路を通らずキャッシュ済み値を読むだけになるため
+/// （`crates/autodiff/tests/device_transfer.rs` の A5 と同型）。
+/// 期待値は `sum` に触れず入力データから独立に計算し、
 /// `sum`（未実体化のまま）を直接 `to_tape` へ渡す。
 #[test]
 fn transfer_from_facade_cpu_tape_to_naive_tape_materializes_and_is_bit_exact() {

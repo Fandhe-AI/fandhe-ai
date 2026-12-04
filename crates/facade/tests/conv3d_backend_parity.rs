@@ -1,33 +1,24 @@
-//! `fandhe_ai_autodiff::conv3d_ops::conv3d`（イシュー #2158。facade は
-//! `Var::conv3d` 経由でのみ到達でき、モジュール自体は再エクスポート
-//! しない〈イシュー #2524〉。`crates/autodiff/src/conv3d_ops.rs`
-//! モジュール doc 参照）のバックエンド間 parity テスト（`conv2d_backend_parity.rs`
-//! の空間 3 軸一般化）。
+//! `fandhe_ai_autodiff::conv3d_ops::conv3d`（facade は `Var::conv3d` 経由でのみ到達でき、モジュール自体は
+//! 再エクスポートしない。`crates/autodiff/src/conv3d_ops.rs` モジュール doc 参照）のバックエンド間 parity
+//! テスト（`conv2d_backend_parity.rs` の空間 3 軸一般化）。
 //!
 //! `conv3d_ops` は facade から再エクスポートされないため（`Var::conv3d` は同関数への委譲）、本テストは
-//! `fandhe_ai_autodiff::conv3d_ops::conv3d` を直接 use する（facade の
-//! dev 依存に `fandhe-ai-autodiff` が既に含まれている）。
+//! `fandhe_ai_autodiff::conv3d_ops::conv3d` を直接 use する（facade の dev 依存に `fandhe-ai-autodiff` が
+//! 既に含まれている）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`。`im2col3d`／
-//!   `col2im3d` override 実装）と `fandhe_ai_autodiff::Tape::new()`
-//!   （`NaiveOps`。ホスト `eval::im2col3d`／`col2im3d` フォールバック
-//!   経路）で forward／backward を bit 同一で突き合わせる（im2col3d／
-//!   col2im3d 自体は算術を含まないコピー・`f64` 逐次加算のいずれも
-//!   bit 完全一致契約。`docs/conv-ops-design.md` §16）。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`。`im2col3d`／`col2im3d` override 実装）と
+//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。ホスト `eval::im2col3d`／`col2im3d` フォールバック経路）で
+//!   forward／backward を bit 同一で突き合わせる（im2col3d／col2im3d 自体は算術を含まないコピー・`f64` 逐次加算の
+//!   いずれも bit 完全一致契約。`docs/conv-ops-design.md` §16）。
 //! - kD=1・D=1 の Conv3d が reshape 経由の Conv2d と bit 一致すること
-//!   （`crates/autodiff/tests/conv3d.rs::
-//!   kernel_depth_one_matches_conv2d_via_reshape` の facade 到達経路
-//!   （CPU バックエンド）版）。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の経路を CPU tape
-//!   と `assert_parity`（REQ-2 複合判定。GEMM 由来の差を許容）で比較
-//!   する。CUDA／Metal とも `conv3d`／`im2col3d`／`col2im3d` を
-//!   override しないため（既定 `Unsupported` のまま。設計 doc §16
-//!   §2.3）、GPU 経路は `Op::Conv3d` の VJP 段が
-//!   `im2col3d_with_fallback`（ホスト実装へフォールバック）→
-//!   `ops.gemm_batched_fp32_strict`（GPU GEMM）の合成になる。実機未
-//!   実測のまま出荷し記入欄を残す（`docs/perf/logs/conv3d-2158/
-//!   README.md`）。
+//!   （`crates/autodiff/tests/conv3d.rs::kernel_depth_one_matches_conv2d_via_reshape` の facade 到達経路
+//!   〈CPU バックエンド〉版）。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／`tape_for(Device::Cuda(0))` の
+//!   経路を CPU tape と `assert_parity`（REQ-2 複合判定。GEMM 由来の差を許容）で比較する。CUDA／Metal とも
+//!   `conv3d`／`im2col3d`／`col2im3d` を override しないため（既定 `Unsupported` のまま。設計 doc §16 §2.3）、
+//!   GPU 経路は `Op::Conv3d` の VJP 段が `im2col3d_with_fallback`（ホスト実装へフォールバック）→
+//!   `ops.gemm_batched_fp32_strict`（GPU GEMM）の合成になる。実機未実測の記入欄は
+//!   `docs/perf/logs/conv3d-2158/README.md`。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;

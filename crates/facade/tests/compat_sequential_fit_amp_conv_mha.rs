@@ -1,39 +1,27 @@
-//! `compat::Sequential::compile_with_amp` の Conv2d・MultiheadAttention
-//! 拡張（イシュー #2071）の facade レベル統合テスト。
+//! `compat::Sequential::compile_with_amp` の Conv2d・MultiheadAttention 拡張の facade レベル統合テスト。
 //!
-//! `compat_sequential_fit_amp.rs`（Linear 限定・#1961）は `SequentialVars::
-//! linears()`（`pub`）経由で手動ループを組み立て `fit` と bit 完全一致
-//! させているが、`SequentialVars` は `conv2ds()`／`mhas()` アクセサを
-//! 公開していない（facade 新規公開面を追加しないという本イシューの
-//! 承認事項。実装計画 §9）。そのため本ファイルは `mnist_amp_low_
-//! precision_parity.rs`（AC-b）と同型の **REQ-2 統一複合判定**方式
-//! （`fandhe_ai_backend_cpu::parity::compare`）を採用する: `compile()`
-//! （f32）と `compile_with_amp()`（低精度 forward・backward は常に
-//! f32）で同一シナリオを学習し、loss 系列が統一複合判定内で一致する
-//! ことを確認する。
+//! `compat_sequential_fit_amp.rs`（Linear 限定）は `SequentialVars::linears()`（`pub`）経由で手動ループを
+//! 組み立て `fit` と bit 完全一致させているが、`SequentialVars` は `conv2ds()`／`mhas()` アクセサを
+//! 公開していない（facade 新規公開面を追加しない。実装計画 §9）。そのため本ファイルは
+//! `mnist_amp_low_precision_parity.rs`（AC-b）と同型の **REQ-2 統一複合判定**方式
+//! （`fandhe_ai_backend_cpu::parity::compare`）を採用する: `compile()`（f32）と `compile_with_amp()`
+//! （低精度 forward・backward は常に f32）で同一シナリオを学習し、loss 系列が統一複合判定内で
+//! 一致することを確認する。
 //!
-//! **事前登録判定規則**（結果を見る前に固定。`mnist_amp_low_precision_
-//! parity.rs` と同じ精神。FAIL しても本ファイルのシナリオ・判定式・
-//! tolerance は変更しない）:
-//! - Conv2d シナリオ: `Conv2d(1→2, k=[2,2], stride=[1,1])` →`ReLU`→
-//!   `Flatten`→`Linear(D_HIDDEN→D_OUT)`、入力 `[B,1,4,4]`。
-//! - MHA シナリオ: `MultiheadAttention(E=4, H=2)`→`Flatten`→
-//!   `Linear(L*E→D_OUT)`、入力 `[B,L,E]`。
-//! - 両シナリオとも `Sgd(lr=0.05)`・`Loss::Mse`・`FitConfig::new(10,
-//!   BATCH)`（shuffle なし・同一バッチ 10 step）・CPU（`fandhe_ai::
-//!   tape`）。
-//! - 判定: `History.loss`（10 点）を f32 系列 vs AMP 系列で `compare`
-//!   （統一複合判定）にかけ `fail_count == 0`・両系列とも全点有限を
-//!   assert する。主判定 = F16、副判定 = Bf16。
-//! - `compile()`（AMP なし）が本イシュー前後で bit 同一であることは、
-//!   `run_f32` を 2 回呼び出し結果が完全一致することで代用確認する
-//!   （決定的 CPU 経路のため、AMP 配線の有無に関わらず f32 経路は
-//!   `low_precision = None` 分岐のみを通り不変のはず。`compat_
-//!   sequential_fit_amp.rs::fit_without_amp_is_unchanged_by_amp_wiring`
-//!   と同じ契約をこのモデル構成でも再確認する）。
+//! **事前登録判定規則**（結果を見る前に固定。FAIL しても本ファイルのシナリオ・判定式・tolerance は変更しない）:
+//! - Conv2d シナリオ: `Conv2d(1→2, k=[2,2], stride=[1,1])` →`ReLU`→`Flatten`→`Linear(D_HIDDEN→D_OUT)`、
+//!   入力 `[B,1,4,4]`。
+//! - MHA シナリオ: `MultiheadAttention(E=4, H=2)`→`Flatten`→`Linear(L*E→D_OUT)`、入力 `[B,L,E]`。
+//! - 両シナリオとも `Sgd(lr=0.05)`・`Loss::Mse`・`FitConfig::new(10, BATCH)`（shuffle なし・同一バッチ 10 step）・
+//!   CPU（`fandhe_ai::tape`）。
+//! - 判定: `History.loss`（10 点）を f32 系列 vs AMP 系列で `compare`（統一複合判定）にかけ
+//!   `fail_count == 0`・両系列とも全点有限を assert する。主判定 = F16、副判定 = Bf16。
+//! - `compile()`（AMP なし）が bit 同一であることは、`run_f32` を 2 回呼び出し結果が完全一致することで
+//!   代用確認する（決定的 CPU 経路のため f32 経路は `low_precision = None` 分岐のみを通り不変のはず。
+//!   `compat_sequential_fit_amp.rs::fit_without_amp_is_unchanged_by_amp_wiring` と同じ契約を
+//!   このモデル構成でも再確認する）。
 //!
-//! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない（`fit` は
-//! 常に CPU `tape()` 固定）。
+//! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない（`fit` は常に CPU `tape()` 固定）。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Tensor;
