@@ -10,7 +10,11 @@
 //! (c) `src/optim.rs` は昇格元公開面（`fandhe_ai_autodiff::optim`／`fandhe_ai_autodiff::nn::optim`）と
 //! 1 対 1 で対応し、facade 独自の型・関数を持ち込まない純再エクスポートであることを固定する
 //! （`optim_module_reexports_exactly_expected_surface`／`optim_module_is_pure_reexport`）。
-//! 期待集合は AMP（`GradScaler` 系）・Adam・RMSprop・Adagrad・LAMB・ReduceLrOnPlateau を含む。
+//! 期待集合は AMP（`GradScaler`／`GradScalerConfig`／`UnscaleResult`／`scale_loss`／`scale_grads`／
+//! `unscale_grads`／`has_non_finite`。実体は `fandhe_ai_autodiff::nn::optim::amp` モジュールだが再エクスポートは
+//! `nn::optim` 経由）・Adam（coupled L2 weight decay。`Adam`／`AdamConfig`）・RMSprop（`RmsProp`／`RmsPropConfig`）・
+//! Adagrad（`Adagrad`／`AdagradConfig`）・LAMB（`Lamb`／`LambConfig`）・ReduceLrOnPlateau（`ReduceLrOnPlateau`／
+//! `ReduceLrOnPlateauConfig`／`PlateauMode`／`ThresholdMode`）を含む。
 //!
 //! **A03 インジェクション対策**: `crates/facade/`（`Cargo.toml`・`src/`）以外は走査しない固定パスのみを
 //! 対象とし、外部入力を受け取らない（`.claude/rules/security.md`）。
@@ -25,7 +29,9 @@
 //! 保留 doctest の 4 テスト（`hooks_hold_doctest_globs_all_pub_modules`・
 //! `hooks_hold_doctest_probe_body_matches_fixed_contract`・
 //! `workspace_declares_hook_registration_fns_only_on_autodiff_tape_and_facade_delegation`・
-//! `autodiff_declares_no_register_hook_fn`）は承認形外の配置を拒否する。
+//! `autodiff_declares_no_register_hook_fn`）は `VarHooksHoldDoctestGuard`（`VarBoolOpsHoldDoctestGuard` 系と同型の
+//! 正のプローブ 1 ブロック方式＋workspace 全体のソース走査＋`crates/autodiff/src/` 限定の `register_hook`
+//! allowlist 化ガード）による保留固定で、承認形外の配置を拒否する。
 //! 定義元インベントリは `autodiff/src/tape.rs` と `facade/src/lib.rs` の委譲 2 件（`docs/autodiff-forward-backward-hooks-design.md` §18）。
 //!
 //! 否定ガード・保留 doctest ガードを正ガードへ反転する手順と共通ヘルパー
@@ -331,7 +337,7 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// **契約（過検出しうる形。fail-closed）**: 別モジュール・関数内の `use fandhe_ai_autodiff::Tape;` は
 /// 同一ファイル全体の名前として扱うため、別スコープの無修飾 `Tape`・`self::Tape`・`super::Tape` を
 /// 検出する。直前がちょうど `crate::` の `Tape` はクレートルートの公開 newtype に一意に決まるため除外する。
-/// 承認: 縮小方針は所有者承認済み。契約整理の持ち越しは #4356 の本文に記載。
+/// 承認: PR #4438 の縮小方針の所有者承認（2026-11-23）。#4356 の契約整理は同 issue 本文に記載の持ち越し。
 fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
     const RAW: &str = "fandhe_ai_autodiff::Tape";
     // コメント・文字列の中身は空白に置き換わる（行数は保たれる）。以降は `//` の切り出しを要さない。
@@ -11080,7 +11086,8 @@ fn stateful_attention_from_config_signature_is_pinned() {
 /// `static_assertions::assert_not_impl_any!` と同じ原理の曖昧性トリックを依存なしで手書きする。
 /// `AmbiguousIfImpl<()>` に加え、対象トレイトを実装している場合に限り別の型パラメータ（`Invalid`）にも
 /// 実装されるブランケット実装を用意すると、実装時だけ `<$ty as AmbiguousIfImpl<_>>::probe` の推論が曖昧に
-/// なり（E0283 系）、テストバイナリのコンパイルが失敗する。文字列走査の heuristics は使わない。
+/// なり（E0283 系）、テストバイナリのコンパイルが失敗する。トレイト実装は再エクスポートのような新しい識別子を
+/// 導入せず名前走査では検出できないため、文字列走査の heuristics は使わない。
 ///
 /// # 既知の限界
 /// 判定は rustc のトレイト解決に依るため、無効な `cfg`（例 `target_os = "macos"` 限定）の下の演算子 impl は
@@ -53499,7 +53506,7 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
 /// - 上記は生識別子（`r#fandhe_ai_autodiff`・`r#optim`）と、`self::`・`crate::`・`super::`・`::` で
 ///   始まる形でも同じく検出する（判定の前に生識別子を正規化する）
 ///
-/// 検出しない（対象外。検出機構は足さない。所有者承認済み）:
+/// 検出しない（対象外。検出機構は足さない。所有者承認 2026-11-23・#4363/PR #4440）:
 /// - グループ内の `self`（`optim::{self}`・`optim::{self as o}`）
 /// - `optim` 以外の親モジュールの glob・別名を経由した再公開（`use ... as o; pub use o::*;`）
 /// - マクロ展開・`#[path]`・`pub mod` 内部の再公開

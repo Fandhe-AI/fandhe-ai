@@ -52,7 +52,7 @@
 //! optimizer への学習率書き込みは **epoch 開始時のみ**行う（`kind` が `PerEpoch` なら
 //! `scheduler.lr_at(next_epoch)`、`Plateau` なら `sched.current_lr()`）。epoch 末の
 //! [`LrSchedule::advance`] は（`Plateau` の場合）`ReduceLrOnPlateau::step` を呼び内部 `lr` を
-//! 進めるだけで、optimizer へは書き戻さない。次回の epoch 開始同期（`current_lr()`）が直後に
+//! 進めるだけで、optimizer へは書き戻さない。次回の epoch 開始同期（`current_lr()`）が必ず直後に
 //! 続くため即時書き戻しは冗長で、fit 呼び出しをまたいでも `sched` の内部状態が継続するので
 //! 次の epoch 開始同期で正しい値が反映される。
 //!
