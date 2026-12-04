@@ -58,11 +58,13 @@
 //! - `manifest.json` は `create_new` の一時ファイルへ書いて `rename` する。
 //!   この `rename` が唯一のコミット点で、途中で失敗しても既存の manifest は無傷。
 //! - **既存ファイルは読まず、削除もしない**。再保存すると旧世代の
-//!   `model.*.safetensors` が孤立ファイルとして残る。
-//! - 並行する save／load は非サポート。電源断耐性（fsync）は保証しない。
-//!   手動掃除の手順を含め、利用者向けの契約は [`save_model`] の doc に書く。
+//!   `model.*.safetensors` が孤立ファイルとして残る。manifest が指していない
+//!   `model.*.safetensors` は手動で削除してよい。
+//! - 並行する save／load は非サポート。電源断耐性（fsync）は保証しない
+//!   （手動掃除の手順を含め、利用者向けの契約は [`save_model`] の doc に書く）。
 //! - Windows（非 unix）では `save_model`・`load_model` とも `ErrorKind::Unsupported` で
-//!   fail-closed にする（`save_model` は `dir` への副作用より前に判定する。決定記録 §12.4）。
+//!   fail-closed にする（`save_model` は `dir` への副作用より前に判定する）。
+//!   理由と緩和条件は決定記録 §12.4。
 //! - `load_model` の対応範囲（Linux x86_64／aarch64・macOS）は unix 全体より狭い。
 //!   それ以外の unix では `save_model` が成功しても `load_model` は拒否される。
 //!
