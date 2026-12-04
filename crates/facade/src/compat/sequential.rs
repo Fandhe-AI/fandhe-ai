@@ -1,42 +1,30 @@
-//! Keras `Sequential` 慣習のレイヤー積み上げビルダー（TASK-9.2a・
-//! #95。TASK-9.4・#411 で `fandhe_ai_autodiff::compat` から本クレートへ移設）。
-//! 数値ロジックは一切持たず、`fandhe_ai_autodiff::nn::Module` 実装
-//! （`Linear`・`Relu`・`Sigmoid`・`Tanh`・`Silu`・`Hardswish`・
-//! `LeakyRelu`・`Elu`〈イシュー #1714〉・`Dropout`〈イシュー #1603〉）を
-//! メソッドチェーンで積み上げ、`forward`/`predict` で
-//! `nn::Module::forward` へ委譲するだけの薄いビルダー（REQ-9）。対象
-//! レイヤーは `docs/compat-api-scope.md` §1 の範囲拡張手続き（同 §5）を
-//! 経て追加された集合限定（Linear・ReLU/Sigmoid/Tanh・Silu/Hardswish/
-//! LeakyRelu/Elu/Dropout・Conv2d/Conv1d〈#1770〉・LayerNorm/RmsNorm/
-//! BatchNorm1d/BatchNorm2d/BatchNorm3d/Embedding/MultiheadAttention〈#1760〉・
-//! MaxPool2d/MaxPool1d/AvgPool2d/AvgPool1d/AdaptiveAvgPool2d/
-//! AdaptiveAvgPool1d〈#1957〉・AdaptiveAvgPool3d/AdaptiveMaxPool3d〈#3824〉・FractionalMaxPool2d/FractionalMaxPool3d〈#3827〉・
-//! AdaptiveMaxPool2d/AdaptiveMaxPool1d/
-//! GlobalPool〈#2527〉・Mean〈#4406。任意 1 軸の平均。`add_mean`〉・Dropout2d/AlphaDropout/EmbeddingBag〈#2528〉・
-//! Mish/Hardtanh/Relu6/Glu/PRelu〈#2529〉・Softmax/LogSoftmax・
-//! GELU（誤差関数版・tanh 近似版）/Softplus・Flatten〈#2065 で
-//! `add_softmax`／`add_log_softmax`／`add_gelu`／`add_gelu_tanh`／
-//! `add_softplus`／`add_flatten` として追加済み〉）。dropout 系（`Dropout`・`Dropout2d`・`AlphaDropout`〈#2528〉）は
-//! 本クレート内実装で
-//! 唯一 `set_training`／`training`（イシュー #1758）を実際に保持する
-//! 層のため、`Sequential::set_training` の伝播がここで初めて実挙動差
-//! を生む（`nn::Dropout` モジュール doc 参照）。
+//! Keras `Sequential` 慣習のレイヤー積み上げビルダー。数値ロジックは持たず、
+//! `fandhe_ai_autodiff::nn::Module` 実装をメソッドチェーンで積み上げ、`forward`/`predict` で
+//! `nn::Module::forward` へ委譲するだけの薄いビルダー（REQ-9）。対象レイヤーは
+//! `docs/compat-api-scope.md` §1 の範囲拡張手続き（同 §5）を経て追加された集合に限る:
+//! Linear・ReLU/Sigmoid/Tanh・Silu/Hardswish/LeakyRelu/Elu/Dropout・Conv2d/Conv1d・
+//! LayerNorm/RmsNorm/BatchNorm1d/BatchNorm2d/BatchNorm3d/Embedding/MultiheadAttention・
+//! MaxPool2d/MaxPool1d/AvgPool2d/AvgPool1d/AdaptiveAvgPool2d/AdaptiveAvgPool1d・
+//! AdaptiveAvgPool3d/AdaptiveMaxPool3d・FractionalMaxPool2d/FractionalMaxPool3d・
+//! AdaptiveMaxPool2d/AdaptiveMaxPool1d/GlobalPool・Mean（任意 1 軸の平均。`add_mean`）・
+//! Dropout2d/AlphaDropout/EmbeddingBag・Mish/Hardtanh/Relu6/Glu/PRelu・Softmax/LogSoftmax・
+//! GELU（誤差関数版・tanh 近似版）/Softplus・Flatten（`add_softmax`／`add_log_softmax`／
+//! `add_gelu`／`add_gelu_tanh`／`add_softplus`／`add_flatten`）。dropout 系（`Dropout`・
+//! `Dropout2d`・`AlphaDropout`）は本クレート内実装で唯一 `set_training`／`training` を実際に保持する
+//! 層のため、`Sequential::set_training` の伝播がここで初めて実挙動差を生む
+//! （`nn::Dropout` モジュール doc 参照）。
 //!
-//! **学習（勾配取得・パラメータ更新。#294 で対応済み）**: [`Sequential::bind`]
-//! が返す [`SequentialVars`] を経由して `LinearVars`（勾配取得の入口。
-//! `Tape::backward` 後に `Gradients::get(&vars.weight)` する経路）へ
-//! アクセスできる。[`Sequential::trainable_parameters`]/
-//! [`Sequential::apply_parameters`] と組み合わせ、[`crate::optim::Sgd`]・
-//! [`crate::optim::AdamW`]／[`crate::optim::Adam`]（`fandhe_ai::optim`。
-//! facade 公開面。イシュー #961・#1742）
-//! の位置対応契約にそのまま渡せる。`facade` が唯一のサポートされる公開
-//! API 面であり（`docs/compat-api-scope.md` §0）、利用者は内部クレート
-//! `fandhe_ai_autodiff` へ直接依存する必要はない。適用順序契約
-//! （`backward → clip → optimizer step`）の正は [`crate::optim`]
-//! モジュール doc とする（イシュー #963）。AMP（[`crate::optim::GradScaler`]）
-//! 使用時の順序（`scale_loss → backward → unscale → 非有限なら skip →
-//! clip → step → update`）も同じく [`crate::optim`] モジュール doc「適用
-//! 順序契約」節を正とする（イシュー #1722）。
+//! **学習（勾配取得・パラメータ更新）**: [`Sequential::bind`] が返す [`SequentialVars`] を
+//! 経由して `LinearVars`（勾配取得の入口。`Tape::backward` 後に
+//! `Gradients::get(&vars.weight)` する経路）へアクセスできる。
+//! [`Sequential::trainable_parameters`]/[`Sequential::apply_parameters`] と組み合わせ、
+//! [`crate::optim::Sgd`]・[`crate::optim::AdamW`]／[`crate::optim::Adam`]
+//! （`fandhe_ai::optim`。facade 公開面）の位置対応契約にそのまま渡せる。`facade` が唯一の
+//! サポートされる公開 API 面であり（`docs/compat-api-scope.md` §0）、利用者は内部クレート
+//! `fandhe_ai_autodiff` へ直接依存する必要はない。適用順序契約（`backward → clip → optimizer step`）の
+//! 正は [`crate::optim`] モジュール doc とする。AMP（[`crate::optim::GradScaler`]）使用時の順序
+//! （`scale_loss → backward → unscale → 非有限なら skip → clip → step → update`）も同じく
+//! [`crate::optim`] モジュール doc「適用順序契約」節を正とする。
 //!
 //! ```
 //! use fandhe_ai::Tensor;
@@ -79,25 +67,17 @@
 //! # }
 //! ```
 //!
-//! **`predict` の既定結線（TASK-9.4・#411）**: `predict` は本クレートの
-//! composition root（[`crate::tape`]。既定 CPU・`CpuBackendOps`・融合
-//! 有効）で `Tape` を構築して forward する。旧 `fandhe_ai_autodiff::compat` 版が
-//! 依存していた naive 参照実装（`fandhe_ai_autodiff::default_ops::naive_ops()`。
-//! クレート非公開）は facade から到達できないため、この結線先の変更に
-//! 伴い旧 `predict_with_ops`（任意 `BackendOps` 注入経路）は公開面から
-//! 撤去した（REQ-12「任意 `BackendOps` 実装を注入できる公開 API を
-//! 設けない」・`crates/facade/tests/api_surface.rs` の機械検査と整合。
-//! `compat/mod.rs` モジュール doc 参照）。ops を明示的に選びたい内部用途
-//! は [`Sequential::forward`]（[`crate::Tape`] を受け取るだけで
-//! `BackendOps` は受け取らない）へ、呼び出し元が任意に構築した `Tape` を
-//! 渡せば足りる。
+//! **`predict` の既定結線**: `predict` は本クレートの composition root（[`crate::tape`]。既定 CPU・
+//! `CpuBackendOps`・融合有効）で `Tape` を構築して forward する。任意 `BackendOps` を注入できる
+//! 公開 API は設けない（REQ-12・`crates/facade/tests/api_surface.rs` の機械検査と整合。
+//! `compat/mod.rs` モジュール doc 参照）。ops を明示的に選びたい内部用途は [`Sequential::forward`]
+//! （[`crate::Tape`] を受け取るだけで `BackendOps` は受け取らない）へ、呼び出し元が任意に構築した
+//! `Tape` を渡せば足りる。
 //!
-//! **公開シグネチャの型（codex-review PR #424 P1 是正）**: `forward`／
-//! `bind`／`predict` 等は `fandhe_ai_autodiff::Tape` を直接引数に取らず、本クレート
-//! 所有の newtype [`crate::Tape`] を取る（`crate::lib.rs` モジュール doc
-//! 「`Tape`（composition root が構築する値）の扱い」参照）。`Var`・
-//! `Gradients`・`AutodiffError`・`LinearVars`・`Tensor` は `crate::`
-//! 経由（facade の正式な再エクスポート）で参照する。
+//! **公開シグネチャの型**: `forward`／`bind`／`predict` 等は `fandhe_ai_autodiff::Tape` を直接
+//! 引数に取らず、本クレート所有の newtype [`crate::Tape`] を取る（`crate::lib.rs` モジュール doc
+//! 「`Tape`（composition root が構築する値）の扱い」参照）。`Var`・`Gradients`・`AutodiffError`・
+//! `LinearVars`・`Tensor` は `crate::` 経由（facade の正式な再エクスポート）で参照する。
 
 use std::collections::HashMap;
 
@@ -283,24 +263,18 @@ mod train_step_chain_ce_metal_tests_4365;
 /// 保持するため、種類の異なる層（`Linear` と活性化関数）を同じ列で
 /// 扱える。
 ///
-/// **イシュー #1759（親 #1617）での再構成**: 層の保持・走査・
-/// train／eval モード・`named_parameters` の汎用ロジックは
-/// `fandhe_ai_autodiff::nn::Sequential`（`NnSequential`。ネスト可能な
-/// 汎用コンテナ。`docs/compat-api-scope.md` §1.2）へ移設し、本
-/// `Sequential`（compat 層）はそれを `inner` として保持する薄い
-/// ラッパーに徹する（REQ-9）。公開シグネチャ・数値挙動は不変
-/// （`docs/compat-api-scope.md` §1 の対象レイヤー集合限定は変わらない）。
+/// 層の保持・走査・train／eval モード・`named_parameters` の汎用ロジックは
+/// `fandhe_ai_autodiff::nn::Sequential`（`NnSequential`。ネスト可能な汎用コンテナ。
+/// `docs/compat-api-scope.md` §1.2）が持ち、本 `Sequential`（compat 層）はそれを `inner` として
+/// 保持する薄いラッパーに徹する（REQ-9）。対象レイヤー集合は `docs/compat-api-scope.md` §1 の限定のまま。
 ///
-/// **ネストの制限**: [`Sequential::bind`]／[`Sequential::
-/// trainable_parameters`]／[`Sequential::apply_parameters`]・デバイス
-/// 常駐経路（[`Sequential::init_device_param_store`] 等）は最上位の
-/// `as_linear()` のみを見る学習契約であり、この制限は本再構成でも
-/// 変わらない（`fandhe_ai_autodiff::nn::container` モジュール doc
+/// **ネストの制限**: [`Sequential::bind`]／[`Sequential::trainable_parameters`]／
+/// [`Sequential::apply_parameters`]・デバイス常駐経路（[`Sequential::init_device_param_store`] 等）は
+/// 最上位の `as_linear()` のみを見る学習契約（`fandhe_ai_autodiff::nn::container` モジュール doc
 /// 「ネストの限界」参照）。`add_module` で `compat::Sequential` を入れ子にできる
-/// （イシュー #3815。facade `nn::Module` 実装による）が、入れ子のパラメータは
-/// `fit`／`bind` が fail-closed で拒否する。
+/// （facade `nn::Module` 実装による）が、入れ子のパラメータは `fit`／`bind` が fail-closed で拒否する。
 ///
-/// **独自層（`add_module`。イシュー #2398）と学習契約**: [`Sequential::add_module`] で積んだ
+/// **独自層（`add_module`）と学習契約**: [`Sequential::add_module`] で積んだ
 /// facade `nn::Module` 実装が学習可能パラメータを持つ場合、`bind` はその層を追跡しない。
 /// 学習されないまま成功する状態を作らないため、`fit` 系・`SequentialVars::forward`／
 /// `trainable_grads`・デバイス常駐経路は型付き `Err` で拒否する（`bind` と
@@ -897,7 +871,7 @@ impl Sequential {
     /// 作成済みの `Linear`／`Conv1d`／`Conv2d`／`Conv3d`／`ConvTranspose1d`／`ConvTranspose2d`／
     /// `ConvTranspose3d` 層（`layer_index` 番目。活性化層を含む全層の位置）の重みを
     /// weight_norm（`w = g · v / ‖v‖`。PyTorch `torch.nn.utils.weight_norm` 相当）へ再パラメータ化する
-    /// （イシュー #3048。決定記録 `docs/facade-weight-reparam-wiring-decision.md` §5 D-A (a)）。
+    /// （決定記録 `docs/facade-weight-reparam-wiring-decision.md` §5 D-A (a)）。
     ///
     /// 本体は `fandhe_ai_autodiff::nn::Linear::parametrize_weight_norm` への薄い委譲（REQ-9）。
     /// `dim` は `None`／`Some(0)`（in 軸ごと）／`Some(1)`（out 軸ごと。PyTorch の `dim=0` 相当）。
@@ -911,7 +885,7 @@ impl Sequential {
     /// - 非対応（型付きエラーで拒否）: デバイス常駐経路（`init_device_param_store` 等は
     ///   `BackendError::Unsupported`）・低精度（AMP）forward・ONNX export。`predict` は tape 経路で有効重みを
     ///   再構成して動作する。
-    /// - `save_model`／`load_model` に対応する（イシュー #3050。manifest kind は基底 7 種 × weight_norm／
+    /// - `save_model`／`load_model` に対応する（manifest kind は基底 7 種 × weight_norm／
     ///   spectral_norm の 14 種。spectral_norm の `u`／`v` は buffer として保存し bit のまま復元する）。
     ///
     /// ```
@@ -937,7 +911,7 @@ impl Sequential {
     /// # }
     /// ```
     ///
-    /// Conv 系 6 層（イシュー #3049）も同じ呼び出しで対象になる。`dim` は層種に依らず利用者指定
+    /// Conv 系 6 層も同じ呼び出しで対象になる。`dim` は層種に依らず利用者指定
     /// （`None`／`Some(d)`、`d < weight の rank`。範囲外は型付きエラー）。ConvTranspose の weight は
     /// `[in, out/groups, k...]` のため、出力チャネル単位にしたい場合は `Some(1)`（PyTorch 既定の `dim=0`
     /// は入力チャネル軸）。
@@ -2467,9 +2441,7 @@ impl Sequential {
         Ok(self)
     }
 
-    /// 2 次元 MaxPool 層を追加する（`nn::MaxPool2d`。イシュー #1957・
-    /// 親 #1618。2026-09-17 ユーザー承認〈選択肢 A・6 メソッド一括
-    /// 追加〉）。`ceil_mode=false` 固定（`MaxPool2d::new` doc 参照）。
+    /// 2 次元 MaxPool 層を追加する（`nn::MaxPool2d`）。`ceil_mode=false` 固定（`MaxPool2d::new` doc 参照）。
     /// `stride` を省略（`None`）すると `kernel_size` と同じ値になる
     /// （PyTorch `nn.MaxPool2d` の既定と同じ）。入力は `NCHW`（rank 4）。
     /// 無状態層のため学習可能パラメータを持たない（`named_parameters`
@@ -3325,9 +3297,9 @@ impl Sequential {
     }
 
     /// facade 独自の [`crate::nn::Module`] 実装（利用者が facade だけに依存して書いた独自層）を
-    /// 末尾へ積む（イシュー #2398。#2338 承認事項 4・2026-09-29 ユーザー承認の唯一の公開入口。
+    /// 末尾へ積む（承認済みの唯一の公開入口。
     /// `docs/facade-nn-module-exposure-decision.md` §9 の「`add_module` はスコープ外」を上書きする）。
-    /// 内部では crate 内専用アダプタ `FacadeModuleAdapter`（#2397）で autodiff 側 `Module` へ包む。
+    /// 内部では crate 内専用アダプタ `FacadeModuleAdapter` で autodiff 側 `Module` へ包む。
     ///
     /// - 推論: アダプタは `supports_forward_host() == false` のため [`Sequential::predict`] は
     ///   tape 経路で動く。`forward`／`state_dict`／`load_state_dict` も動き、`state_dict` の
@@ -3356,51 +3328,37 @@ impl Sequential {
     /// `Tape::backward` までグラフ記録がつながる（推論だけでなく
     /// grad check 等の用途にも使える）。
     ///
-    /// **イシュー #1759 での再構成**: Linear→ReLU 融合先読み走査
-    /// （旧イシュー #1044・`docs/kernel-fusion.md` §2.2「学習経路への
-    /// 結線」）を含む本体は `fandhe_ai_autodiff::nn::Sequential::forward`
-    /// へ移設済み。`nn::Module::forward` と同じく `tape.0`（`pub(crate)`
-    /// フィールド）経由で内部の生 `Tape` を渡すだけの薄い委譲（本ファイル
-    /// 冒頭 doc「公開シグネチャの型」参照）。
+    /// Linear→ReLU 融合先読み走査（`docs/kernel-fusion.md` §2.2）を含む本体は
+    /// `fandhe_ai_autodiff::nn::Sequential::forward` にある。`nn::Module::forward` と同じく
+    /// `tape.0`（`pub(crate)` フィールド）経由で内部の生 `Tape` を渡すだけの薄い委譲
+    /// （本ファイル冒頭 doc「公開シグネチャの型」参照）。
     pub fn forward<'t>(&self, tape: &'t Tape, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         self.inner.forward(&tape.0, input)
     }
 
-    /// 推論の入口（受け入れ条件「Sequential でのモデル構築・推論が
-    /// 動作する」を満たす API）。内部で [`crate::tape`]（本クレートの
-    /// composition root。既定 CPU・`CpuBackendOps`・融合有効）で 1
-    /// ステップ分の `Tape` を生成し `forward` を呼んだ後 `to_tensor()`
-    /// で追跡を外した `Tensor<f32>` を返す（`Tape` はこの呼び出しの
-    /// スコープ内で破棄される。`fandhe_ai_autodiff::nn::linear` の「`Tape` は
-    /// ステップごとに生成・破棄される前提」と同じ運用）。
+    /// 推論の入口。内部で [`crate::tape`]（本クレートの composition root。既定 CPU・
+    /// `CpuBackendOps`・融合有効）で 1 ステップ分の `Tape` を生成し `forward` を呼んだ後
+    /// `to_tensor()` で追跡を外した `Tensor<f32>` を返す（`Tape` はこの呼び出しのスコープ内で破棄される。
+    /// `fandhe_ai_autodiff::nn::linear` の「`Tape` はステップごとに生成・破棄される前提」と同じ運用）。
+    /// 任意 `BackendOps` を注入する経路は公開しない（モジュール doc 参照）。
     ///
-    /// **TASK-9.4（#411）**: 旧 `fandhe_ai_autodiff::compat` 版が持っていた
-    /// `predict_with_ops`（任意 `BackendOps` 注入経路）は本移設で公開面
-    /// から撤去した（モジュール doc 参照）。
-    ///
-    /// **イシュー #1028（`docs/inference-forward-fixed-cost-design.md`
-    /// §3.1「段階 A」）**: 内部実装は tape 不要経路
-    /// （`predict_tape_free`。非公開の内部メソッドのためリンクなし）
-    /// を優先し、層構成が `Module::forward_host` 未対応
-    /// （`BackendError::Unsupported`）の場合のみ旧経路
-    /// （`predict_via_tape`。同じく非公開。`Tape::var` の葉
-    /// クローン・ノード記録を伴う）へ fail-closed にフォールバックする。
-    /// `add_*` で積める層（範囲は `docs/compat-api-scope.md` §1 の拡張手続きを
-    /// 経て Linear・活性化から Conv・正規化・Attention・プーリング等へ拡張済み）は、
+    /// **tape 不要経路の優先**（`docs/inference-forward-fixed-cost-design.md` §3.1「段階 A」）:
+    /// 内部実装は tape 不要経路（`predict_tape_free`。非公開の内部メソッドのためリンクなし）を優先し、
+    /// 層構成が `Module::forward_host` 未対応（`BackendError::Unsupported`）の場合のみ旧経路
+    /// （`predict_via_tape`。同じく非公開。`Tape::var` の葉クローン・ノード記録を伴う）へ
+    /// fail-closed にフォールバックする。`add_*` で積める層（範囲は `docs/compat-api-scope.md` §1 の
+    /// 拡張手続きを経て Linear・活性化から Conv・正規化・Attention・プーリング等へ拡張済み）は、
     /// `Module::forward_host` を実装している層であれば tape 不要経路を通る。
-    /// 未対応の層を含む構成だけがフォールバックへ到達しうる。公開シグネチャ・戻り値・数値結果は変更しない
-    /// （新旧経路の bit 完全一致は `sequential_predict_tape_free_matches_via_tape_bit_exact`
+    /// 未対応の層を含む構成だけがフォールバックへ到達しうる。公開シグネチャ・戻り値・数値結果は
+    /// 経路によらず同じ（両経路の bit 完全一致は `sequential_predict_tape_free_matches_via_tape_bit_exact`
     /// で検証）。
     ///
-    /// **train／eval モードの扱い（イシュー #1603・#1758）**: 本メソッド
-    /// は層の `training` フラグ（既定 `true`）を尊重する——
-    /// [`Sequential::add_dropout`] を含むモデルに対し `eval()` を呼ばず
-    /// に `predict` すると、PyTorch `model(x)` が `model.training` に
-    /// 従うのと同じく `Dropout` はマスクを適用する。決定的な推論結果が
-    /// 必要な場合は呼び出し側が先に [`Sequential::eval`] を呼ぶこと
-    /// （`predict` 自体が暗黙に推論モードへ切り替えることはない。
-    /// `nn::Dropout` モジュール doc「train／eval と `predict`／
-    /// `forward_host` の整合」参照）。
+    /// **train／eval モードの扱い**: 本メソッドは層の `training` フラグ（既定 `true`）を尊重する。
+    /// [`Sequential::add_dropout`] を含むモデルに対し `eval()` を呼ばずに `predict` すると、
+    /// PyTorch `model(x)` が `model.training` に従うのと同じく `Dropout` はマスクを適用する。
+    /// 決定的な推論結果が必要な場合は呼び出し側が先に [`Sequential::eval`] を呼ぶこと
+    /// （`predict` 自体が暗黙に推論モードへ切り替えることはない。`nn::Dropout` モジュール doc
+    /// 「train／eval と `predict`／`forward_host` の整合」参照）。
     pub fn predict(&self, input: &Tensor<f32>) -> Result<Tensor<f32>, AutodiffError> {
         self.predict_recorded(input, &mut NoopPhaseRecorder)
     }
@@ -3430,24 +3388,15 @@ impl Sequential {
         // ほかは OFF で挙動不変（#4165）。学習経路は対象外。`predict`・`predict_batches` はここを通る。rayon
         // ワーカー上の GEMM はスコープを継がず既定の jpw になる＝安全側）。
         let _infer_scope = fandhe_ai_backend_cpu::enter_inference_scope();
-        // イシュー #1760・Cursor Bugbot 指摘是正: tape 不要経路
-        // （`predict_tape_free`）は層を先頭から順に `forward_host`
-        // していくため、`Embedding`／`MultiheadAttention`（`forward_host`
-        // 未実装で常に `Unsupported`）が途中に含まれると、それより
-        // 手前の層（`Dropout` の RNG 消費・`BatchNorm` の running
-        // stats 更新等、`forward_host` が副作用を伴う層）が実行された
-        // *後* に `Unsupported` へ到達し、下の旧経路
-        // フォールバック（`predict_via_tape`）が全層を最初から
-        // 再実行してしまう。これは同じ副作用（RNG 消費・running
-        // stats 更新）を 1 回の `predict` 呼び出しで二重に発生させる。
-        //
-        // 対策: 実際に層を 1 つも実行する前に、全層が
-        // `Module::supports_forward_host()` を満たすかを事前判定する。
-        // 1 層でも `false`（現状 `Embedding`・`MultiheadAttention` の
-        // み）なら、tape 不要経路を**一切実行せず**最初から旧経路
-        // （副作用も含め 1 回のみ実行される）を使う。全層が `true`
-        // の場合の挙動・数値結果は本是正の前後で変わらない
-        // （`Module::supports_forward_host` の trait doc も参照）。
+        // tape 不要経路（`predict_tape_free`）は層を先頭から順に `forward_host` していくため、
+        // `Embedding`／`MultiheadAttention`（`forward_host` 未実装で常に `Unsupported`）が途中に
+        // あると、手前の層（`Dropout` の RNG 消費・`BatchNorm` の running stats 更新等、
+        // `forward_host` が副作用を伴う層）が実行された*後*に `Unsupported` へ到達し、下の旧経路
+        // フォールバック（`predict_via_tape`）が全層を再実行して副作用が二重に発生する。
+        // そこで層を 1 つも実行する前に、全層が `Module::supports_forward_host()` を満たすかを
+        // 事前判定し、1 層でも `false`（現状 `Embedding`・`MultiheadAttention` のみ）なら tape 不要経路を
+        // 一切実行せず最初から旧経路（副作用は 1 回のみ）を使う（`Module::supports_forward_host` の
+        // trait doc も参照）。
         if !self
             .inner
             .layers()
@@ -3506,34 +3455,27 @@ impl Sequential {
         })
     }
 
-    /// [`Self::predict_tape_free`] の本体（イシュー #1218・`docs/perf/
-    /// cpu-infer-predict-profile.md`）。`Sequential::forward`／
-    /// `SequentialVars::forward`（学習 forward）と同じ「`Linear` 層に
+    /// [`Self::predict_tape_free`] の本体（`docs/perf/cpu-infer-predict-profile.md`）。
+    /// `Sequential::forward`／`SequentialVars::forward`（学習 forward）と同じ「`Linear` 層に
     /// 出会うたび次層が `ReLU` かを先読みし、続く場合のみ
     /// `Linear::forward_host_with_activation(.., Activation::Relu)`
-    /// （`ops.gemm_bias_act` 1 回・`nn/linear.rs`）へ結線して `ReLU` 層
-    /// 自体をスキップする」方式を tape 不要経路へ適用する。
+    /// （`ops.gemm_bias_act` 1 回・`nn/linear.rs`）へ結線して `ReLU` 層自体をスキップする」
+    /// 方式を tape 不要経路へ適用する。
     ///
-    /// **CPU 固定経路に限定する理由**: `Linear::forward_host_with_activation`
-    /// の doc が明記するとおり、この融合は `ops.gemm_bias_act` の融合
-    /// オーバーライドが非融合合成と bit 完全一致するバックエンドでのみ
-    /// 安全（CPU は `crates/backend-cpu/tests/gemm_epilogue_parity.rs` で
-    /// 確認済み）。本メソッドは `ops: &dyn BackendOps` を受け取るが、
-    /// [`Self::predict_tape_free`] からは常に `CpuBackendOps` のみが渡る
-    /// （呼び出し元がテスト以外で任意の `ops` を注入する経路は公開して
+    /// **CPU 固定経路に限定する理由**: `Linear::forward_host_with_activation` の doc が明記する
+    /// とおり、この融合は `ops.gemm_bias_act` の融合オーバーライドが非融合合成と bit 完全一致する
+    /// バックエンドでのみ安全（CPU は `crates/backend-cpu/tests/gemm_epilogue_parity.rs` で確認済み）。
+    /// 本メソッドは `ops: &dyn BackendOps` を受け取るが、[`Self::predict_tape_free`] からは常に
+    /// `CpuBackendOps` のみが渡る（呼び出し元がテスト以外で任意の `ops` を注入する経路は公開して
     /// いない）ため、この前提は保たれる。
     ///
-    /// **末尾 `Linear` の bias のみ融合を行わない理由**: `ReLU` が続かない
-    /// `Linear`（末尾層等）・`Sigmoid`／`Tanh` へ続く `Linear` は、
-    /// `Sequential::forward` の #1044 レビュー限定（#1079・
-    /// PRRT_kwDOTuUCJc6dgIt-）と同じ理由で従来どおり `forward_host`
-    /// （非融合）へ委譲する（融合対象を `Linear` → `ReLU` に限定）。
+    /// **融合対象を `Linear` → `ReLU` に限定する理由**: `ReLU` が続かない `Linear`（末尾層等）・
+    /// `Sigmoid`／`Tanh` へ続く `Linear` は `Sequential::forward` と同じ理由で `forward_host`
+    /// （非融合）へ委譲する。
     ///
-    /// 1 層でも `Unsupported` を返した場合は途中結果を捨てて
-    /// `Unsupported` をそのまま伝播し、[`Self::predict`] が旧経路へ
-    /// 全体フォールバックする（部分的にホストフォールバックしない。
-    /// `predict_tape_free` 移設前の docstring と同じ「黙示のフォール
-    /// バックをしない」設計を維持する）。
+    /// 1 層でも `Unsupported` を返した場合は途中結果を捨てて `Unsupported` をそのまま伝播し、
+    /// [`Self::predict`] が旧経路へ全体フォールバックする（部分的にホストフォールバックしない。
+    /// 黙示のフォールバックをしない設計）。
     fn predict_tape_free_with_ops(
         &self,
         ops: &dyn BackendOps,
@@ -3561,9 +3503,9 @@ impl Sequential {
     }
 
     /// `DataLoader` を全バッチ反復して `predict` と同じ推論を行い、バッチごとの
-    /// 出力を順に `Vec` へ蓄積して返す（イシュー #2192・#2582・親 #2131・
-    /// #2581。決定記録 `docs/facade-predict-batches-phase-metrics-decision.md`
-    /// §8.4 (a) の確定形）。呼び出しスレッドの累計 phase 計測値へ内訳（データ
+    /// 出力を順に `Vec` へ蓄積して返す（決定記録
+    /// `docs/facade-predict-batches-phase-metrics-decision.md` §8.4 (a)）。
+    /// 呼び出しスレッドの累計 phase 計測値へ内訳（データ
     /// ロード・tape 構築・forward・デバイス転送）が加算され、
     /// [`crate::inference::get_phase_metrics`] で読める。
     ///
@@ -3676,8 +3618,7 @@ impl Sequential {
         // data::DataLoader::iter`）。設計記録 §2.1 は `DataLoad` フェーズ
         // の計測範囲を「`DataLoader::iter`／`Batches::next` の呼び出し」
         // と定義しているため、`iter()` 自体の呼び出しも計測区間へ含める
-        // （codex-review 指摘・PR #2322。以前は `iter()` を計測開始前に
-        // 呼んでおり、この構築コストが phase 集計から漏れていた）。
+        // （構築コストを phase 集計から漏らさない）。
         let mut iter = rec.record(InferencePhase::DataLoad, || loader.iter());
         loop {
             let next = rec.record(InferencePhase::DataLoad, || iter.next());
@@ -3689,7 +3630,7 @@ impl Sequential {
             // サンプル数は入力バッチの先頭軸（バッチ軸）から求める。
             // 出力の先頭軸は層構成（leading axis を変える層・rank-0
             // 出力を返す層等）に依存し、実際に消費した入力行数と食い
-            // 違いうるため使わない（codex-review 指摘・PR #2322）。
+            // 違いうるため使わない。
             let samples = input.shape().first().copied().unwrap_or(1) as u64;
             let output = self.predict_recorded(input, rec)?;
             rec.record_batch(samples);
@@ -3995,8 +3936,7 @@ impl Sequential {
     }
 
     /// `batch_first=false`（`[Len, B, E]` 系列先頭形式）の MultiheadAttention 層を持つ場合、
-    /// 学習・評価経路（`fit*`／`evaluate`）を `InvalidArgument` で拒否する（イシュー #2530・
-    /// PR #2724 レビュー指摘）。`fit`／`evaluate` は `TensorDataset`／`DataLoader` で第 0 軸を
+    /// 学習・評価経路（`fit*`／`evaluate`）を `InvalidArgument` で拒否する。`fit`／`evaluate` は `TensorDataset`／`DataLoader` で第 0 軸を
     /// サンプル軸として分割・シャッフルするため、系列先頭形式では系列が切断され
     /// 教師データのバッチ軸と不整合になる。系列先頭形式対応の fit が入るまで fail-closed。
     pub(super) fn reject_seq_first_layer_for_fit(&self, ctx: &str) -> Result<(), AutodiffError> {
@@ -4234,34 +4174,22 @@ impl Sequential {
     }
 
     /// optimizer（[`crate::optim::Sgd::step`]／[`crate::optim::AdamW::step`]／
-    /// [`crate::optim::Adam::step`]）
-    /// が返した更新後テンソル列を
-    /// [`Sequential::trainable_parameters`] と同じ順序契約で各 `Linear`
-    /// 層へ書き戻す。内部で `Linear::from_parameters`（`fandhe_ai_autodiff::nn::linear`）
-    /// により層を再構築するため、compat 層自身は新パラメータ単体の内部
-    /// 整合性検証ロジックを重複実装しない（REQ-9「薄いラッパーに徹する」）。
-    /// ただし**置換前の層 shape との一致検証**（次段落）は
-    /// `Linear::from_parameters` の責務範囲外（層の存在を知らない）なので、
-    /// `apply_parameters` 自身の契約として本メソッドが担う（#426）。
+    /// [`crate::optim::Adam::step`]）が返した更新後テンソル列を
+    /// [`Sequential::trainable_parameters`] と同じ順序契約で各 `Linear` 層へ書き戻す。
+    /// 内部で `Linear::from_parameters`（`fandhe_ai_autodiff::nn::linear`）により層を再構築するため、
+    /// compat 層自身は新パラメータ単体の内部整合性検証を重複実装しない（REQ-9「薄いラッパーに徹する」）。
+    /// ただし**置換前の層 shape との一致検証**は `Linear::from_parameters` の責務範囲外
+    /// （層の存在を知らない）なので、本メソッドが担う。
     ///
-    /// **置換前 shape との完全一致検証（#426。codex-review PR #420 P2 是正）**:
-    /// 1 パス目で `Linear::from_parameters` を呼ぶ前に、各層の新
-    /// `weight.shape()` が置換前の `weight.shape()` と完全一致することを
-    /// 検査する（不一致なら層序数・expected/actual を含む
-    /// `AutodiffError::InvalidArgument`）。bias 側の置換前一致は独立検査
-    /// せず、`Linear::from_parameters` の bias 検証（`bias.shape() ==
-    /// [weight.shape()[1]]`）に委譲する: weight が置換前と完全一致した
-    /// 状態でこの bias 検証が通れば、bias の out_features 側も自動的に
-    /// 置換前と一致するため（REQ-9「薄いラッパーに徹する」。独立実装は
-    /// しない）。
-    ///
-    /// **層間整合は本検証に内包される**: 層 i の out_features と層 i+1 の
-    /// in_features の整合は「置換前モデルが満たしていた水準」を shape 非
-    /// 変更の更新が破り得ないことにより、置換前 shape との一致検証へ
-    /// 帰着する。したがって隣接層比較を独立実装しない。**この検証により
-    /// `apply_parameters` は shape を変えない optimizer 更新専用の契約と
-    /// なる**: 層幅を変える意図的な「リサイズ」用途は本メソッドのサポート
-    /// 対象外（そのような用途が必要になった場合は別 API として設計する）。
+    /// **置換前 shape との完全一致検証**: 1 パス目で `Linear::from_parameters` を呼ぶ前に、各層の新
+    /// `weight.shape()` が置換前の `weight.shape()` と完全一致することを検査する（不一致なら層序数・
+    /// expected/actual を含む `AutodiffError::InvalidArgument`）。bias 側は独立検査せず、
+    /// `Linear::from_parameters` の bias 検証（`bias.shape() == [weight.shape()[1]]`）に委譲する
+    /// （weight が置換前と完全一致した状態でこの検証が通れば、bias の out_features 側も置換前と一致するため）。
+    /// 層間整合（層 i の out_features と層 i+1 の in_features）も、shape を変えない更新が置換前の水準を
+    /// 破り得ないためこの検証に帰着し、隣接層比較は独立実装しない。**この検証により `apply_parameters` は
+    /// shape を変えない optimizer 更新専用の契約となる**: 層幅を変える「リサイズ」用途は対象外
+    /// （必要なら別 API として設計する）。
     ///
     /// # エラー
     /// - `updated` の要素数が `trainable_parameters()` の件数と不一致
@@ -4269,24 +4197,19 @@ impl Sequential {
     ///   崩れたまま一部の層だけ更新して黙って続行しない。`.claude/rules/
     ///   security.md` A03）
     /// - 新しい `weight` の shape が置換前の同一層の `weight` の shape と
-    ///   不一致 → `AutodiffError::InvalidArgument`（#426。上記参照）
+    ///   不一致 → `AutodiffError::InvalidArgument`（上記参照）
     /// - 個々のテンソルが `Linear::from_parameters` の内部整合性検証に
     ///   反する（例: bias の shape が対応する weight の out_features と
     ///   食い違う）→ `Linear::from_parameters` 由来の `AutodiffError::Shape`
     ///
     /// **アトミック性（two-pass）**: `updated` は 1 パス目で全層分を検証込みで
-    /// `Linear::from_parameters` に通し、実際の代入（`self.layers` への
-    /// 書き戻し）は全件の検証が成功した後の 2 パス目でまとめて行う。層ごとに
-    /// 検証と代入を同時に行うと、途中の層（例: 2 層目）で shape 不整合エラーが
-    /// 起きた際に、既に代入済みの前段の層は新パラメータのまま・未処理の後続層は
-    /// 旧パラメータのままという不整合な混在状態がモデルに残ってしまう
-    /// （呼び出し側は `Err` を受け取るにもかかわらず一部だけ更新されて
-    /// 見える。fail-closed 違反。`.claude/rules/security.md` A03。
-    /// review 指摘 #294）。two-pass にすることで、エラー時は呼び出し前の
-    /// 状態を完全に維持する。#426 の shape 検証も同じ 1 パス目（代入前）に
-    /// 置くため、この不変条件は変わらない。
+    /// `Linear::from_parameters` に通し、実際の代入（`self.layers` への書き戻し）は全件の検証が成功した後の
+    /// 2 パス目でまとめて行う。層ごとに検証と代入を同時に行うと、途中の層で shape 不整合エラーが起きた際に
+    /// 前段は新パラメータのまま・後続層は旧パラメータのままという混在状態が残り、呼び出し側は `Err` を
+    /// 受け取るのに一部だけ更新されて見える（fail-closed 違反。`.claude/rules/security.md` A03）。
+    /// two-pass にすることでエラー時は呼び出し前の状態を完全に維持する。shape 検証も 1 パス目（代入前）に置く。
     ///
-    /// **独自層（`add_module`。#2398）の例外**: 独自層の `Module::set_parameter` は
+    /// **独自層（`add_module`）の例外**: 独自層の `Module::set_parameter` は
     /// 任意実装で、1 パス目の検証後にも失敗し得る。その場合は適用済みの層を snapshot
     /// から書き戻して元エラーを返す（通常はモデル不変）。ただし書き戻し
     /// （`set_parameter`）自体が失敗した場合は不変を保証できないため、
@@ -4294,9 +4217,9 @@ impl Sequential {
     /// 「部分更新が残り得る」旨を明示）を返す。この場合、呼び出し側はモデルを
     /// 破棄または再構築すること。
     pub fn apply_parameters(&mut self, updated: Vec<Tensor<f32>>) -> Result<(), AutodiffError> {
-        /// 検証（#426。置換前 shape との完全一致）と `updated` からの
+        /// 検証（置換前 shape との完全一致）と `updated` からの
         /// weight／bias 取り出しを層種別（`Linear`／`Conv2d`／`Conv1d`）
-        /// 間で共通化するヘルパー（イシュー #1770）。
+        /// 間で共通化するヘルパー。
         fn take_weight_bias(
             updated: &mut impl Iterator<Item = Tensor<f32>>,
             layer_index: usize,
@@ -4523,24 +4446,21 @@ impl Sequential {
         Ok(())
     }
 
-    /// デバイス上パラメータ更新（イシュー #935・
-    /// `docs/device-resident-update-design.md`）の入口: `tape` のバック
-    /// エンドへ全 `Linear` 層の `weight`／`bias` を [`Sequential::
-    /// trainable_parameters`] と同一の順序契約（層順に weight → bias。
-    /// `Some` の場合のみ）で 1 回だけアップロードし [`DeviceParamStore`]
-    /// を構築する。
+    /// デバイス上パラメータ更新（`docs/device-resident-update-design.md`）の入口: `tape` の
+    /// バックエンドへ全 `Linear` 層の `weight`／`bias` を [`Sequential::trainable_parameters`] と
+    /// 同一の順序契約（層順に weight → bias。`Some` の場合のみ）で 1 回だけアップロードし
+    /// [`DeviceParamStore`] を構築する。
     ///
-    /// 返る `DeviceParamStore` は `tape` とは独立した寿命を持つ（`Tape`
-    /// はステップごとに使い捨てる運用のため。`fandhe_ai_autodiff::tape`
-    /// モジュール doc「学習ループでの運用」参照）。以後の学習ステップは
-    /// 新しい `tape`（`crate::tape_for` 等で構築）を [`Sequential::
-    /// forward_resident`]／[`Tape::step_device_param_store`] へ渡しつつ、
+    /// 返る `DeviceParamStore` は `tape` とは独立した寿命を持つ（`Tape` はステップごとに使い捨てる
+    /// 運用のため。`fandhe_ai_autodiff::tape` モジュール doc「学習ループでの運用」参照）。
+    /// 以後の学習ステップは新しい `tape`（`crate::tape_for` 等で構築）を
+    /// [`Sequential::forward_resident`]／[`Tape::step_device_param_store`] へ渡しつつ、
     /// 同じ `DeviceParamStore` インスタンスを使い回す。
     ///
     /// スロットごとの lr／weight_decay（層別学習率）が要る場合は
     /// [`Sequential::init_device_param_store_with_param_groups`] を使う。
     ///
-    /// # facade だけで常駐更新を回す例（イシュー #4354・`docs/facade-handson-usability-decision.md` §10）
+    /// # facade だけで常駐更新を回す例（`docs/facade-handson-usability-decision.md` §10）
     ///
     /// [`DeviceParamStore`] は autodiff 側の型の再エクスポートで、その inherent メソッド
     /// （`step_adam`・`sync_to_host` など）が取る `&Tape` は内部クレートの型であり、公開の
@@ -4552,8 +4472,7 @@ impl Sequential {
     /// `weight_decay = 0`）。Adam の 1 ステップ目は `w - lr·g / (|g| + eps)`、つまりほぼ
     /// `w - lr·sign(g)` になる。2 組目の入力は勾配 `dL/dw = x` の符号が反転するよう選び、更新後の値が
     /// 入力に依存することを示す。同期が固定テンソル・空の `Vec` を返す実装や、step が何もしない委譲は、
-    /// 個数・更新前・更新後・2 組目のいずれかの assert で落ちる。比較幅 `1e-6` はこの例の許容であり、
-    /// REQ-2 の tolerance ではない。
+    /// 個数・更新前・更新後・2 組目のいずれかの assert で落ちる。比較幅 `1e-6` はこの例の許容であり、REQ-2 の tolerance ではない。
     ///
     /// ```
     /// use fandhe_ai::compat::Sequential;
@@ -4605,17 +4524,12 @@ impl Sequential {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn init_device_param_store(&self, tape: &Tape) -> Result<DeviceParamStore, BackendError> {
-        // イシュー #1770: `forward_from_flat_leaves`／`build_device_
-        // chain_steps` は `Linear` 層（`as_linear()`）のみを消費する
-        // 走査のため、`trainable_parameters()` が Conv 層の weight／
-        // bias を含むようになった今、Conv 層を含むモデルを黙って
-        // 通すと後段の forward（`Self::forward_resident`／
-        // `Self::predict_resident`）で「leaves の要件超過」エラーへ
-        // 迂遠に到達してしまう（`forward_from_flat_leaves` 末尾の
-        // fail-closed 検査。メソッド doc 参照）。ここで入口を明示的に
-        // 塞ぎ、原因が分かるメッセージで即座に拒否する（`.claude/rules/
-        // security.md` A04「安全でない設計」: 黙示フォールバックを
-        // 作らない）。
+        // `forward_from_flat_leaves`／`build_device_chain_steps` は `Linear` 層（`as_linear()`）のみを
+        // 消費する走査で、`trainable_parameters()` は Conv 層の weight／bias も含む。Conv 層を含む
+        // モデルを黙って通すと後段の forward（`Self::forward_resident`／`Self::predict_resident`）で
+        // 「leaves の要件超過」エラーへ迂遠に到達する（`forward_from_flat_leaves` 末尾の fail-closed
+        // 検査。メソッド doc 参照）。ここで入口を塞ぎ、原因が分かるメッセージで即座に拒否する
+        // （`.claude/rules/security.md` A04「安全でない設計」: 黙示フォールバックを作らない）。
         if self.contains_resident_unsupported_layer() {
             return Err(resident_unsupported_layer_error(
                 "Sequential::init_device_param_store",
@@ -4626,10 +4540,10 @@ impl Sequential {
         DeviceParamStore::new(&tape.0, &params)
     }
 
-    /// [`Self::init_device_param_store`] の param groups 版（イシュー #3838・設計
-    /// `docs/autodiff-param-groups-decision.md` §19。承認: #3769 の所有者回答）。スロットごとの
-    /// 学習率・weight decay を持つ [`DeviceParamStore`] を構築し、層別学習率をデバイス常駐の
-    /// 更新（[`Tape::step_device_param_store`] 系）で使えるようにする。内部入口
+    /// [`Self::init_device_param_store`] の param groups 版（設計
+    /// `docs/autodiff-param-groups-decision.md` §19）。スロットごとの学習率・weight decay を持つ
+    /// [`DeviceParamStore`] を構築し、層別学習率をデバイス常駐の更新
+    /// （[`Tape::step_device_param_store`] 系）で使えるようにする。内部入口
     /// `optim::resident_param_groups::device_param_store_with_slot_groups` への薄い委譲で、
     /// その前にモデル構成の検査だけを行う。
     ///
@@ -4700,38 +4614,28 @@ impl Sequential {
         )
     }
 
-    /// デバイス常駐パラメータでの学習用 forward（イシュー #935・
-    /// #1022 でパラメータの毎 step D2H を排除）。
+    /// デバイス常駐パラメータでの学習用 forward（パラメータの毎 step D2H を排除）。
     ///
-    /// `store.register_resident_params(&tape.0)` を 1 回呼び（forward 用
-    /// 葉ノード登録。#1022 でホストへの download を撤去済み——
-    /// `DeviceParamStore::register_resident_params` のドキュメント
-    /// 参照）、返る [`ResidentLeaf`] 列から [`Sequential::forward`]
-    /// （`SequentialVars::forward`）と同一の層イテレーション（`Linear`
-    /// 層は `store.linear_forward`〈デバイス常駐 weight のまま forward〉・
-    /// 活性化層は `Module::forward` 多態 dispatch）を辿る。`mem`／`ops`
-    /// （`BackendOps`／`MemoryOps`）は一切表面に出さない（REQ-12）。
+    /// `store.register_resident_params(&tape.0)` を 1 回呼び（forward 用葉ノード登録。
+    /// ホストへの download はしない。`DeviceParamStore::register_resident_params` の doc 参照）、
+    /// 返る [`ResidentLeaf`] 列から [`Sequential::forward`]（`SequentialVars::forward`）と同一の
+    /// 層イテレーション（`Linear` 層は `store.linear_forward`〈デバイス常駐 weight のまま forward〉・
+    /// 活性化層は `Module::forward` 多態 dispatch）を辿る。`mem`／`ops`（`BackendOps`／`MemoryOps`）は
+    /// 一切表面に出さない（REQ-12）。
     ///
-    /// 呼び出し元は本メソッドの戻り値（`loss` 計算に使う `Var`）から
-    /// `tape.backward_device_param_store(...)`（素の `tape.backward` は
-    /// `Op::LinearResident` を含むグラフに対し型付きエラーを返す。
-    /// `DeviceParamStore::backward` doc 参照）→
-    /// `tape.step_device_param_store(&mut store, &grads, &config)` と
-    /// 繋げる（`crates/facade/tests/device_param_store_train.rs` に
-    /// 実例がある）。
+    /// 呼び出し元は戻り値（`loss` 計算に使う `Var`）から `tape.backward_device_param_store(...)`
+    /// （素の `tape.backward` は `Op::LinearResident` を含むグラフに対し型付きエラーを返す。
+    /// `DeviceParamStore::backward` doc 参照）→ `tape.step_device_param_store(&mut store, &grads, &config)` と
+    /// 繋げる（実例は `crates/facade/tests/device_param_store_train.rs`）。
     ///
-    /// **forward 失敗時の pending ロールバック（codex-review PR #954 P2
-    /// 是正）**: `register_resident_params` で `store` を pending 状態へ
-    /// 遷移させた後、`forward_from_flat_leaves`（層数不一致・バックエンド
-    /// 演算エラー等）が失敗した場合、そのまま `Err` を返すと `store` は
-    /// pending のまま残り、次回呼び出しの `register_resident_params` が
-    /// `BackendError::PendingForwardUnconsumed` で拒否される
-    /// （`DeviceParamStore` モジュール doc「状態機械」参照）。呼び出し元は
-    /// forward の失敗を理由に `store` を破棄する義務を負わないため、公開
-    /// ラッパーである本メソッド内で `store.abandon_pending_forward()` に
-    /// より pending をロールバックしてから元のエラーを返す
-    /// （`register_resident_params` 自体が失敗した場合は pending 状態へ
-    /// 遷移していないため、`?` でそのまま伝播してよい）。
+    /// **forward 失敗時の pending ロールバック**: `register_resident_params` で `store` を pending 状態へ
+    /// 遷移させた後に `forward_from_flat_leaves`（層数不一致・バックエンド演算エラー等）が失敗し、
+    /// そのまま `Err` を返すと `store` は pending のまま残り、次回呼び出しの
+    /// `register_resident_params` が `BackendError::PendingForwardUnconsumed` で拒否される
+    /// （`DeviceParamStore` モジュール doc「状態機械」参照）。呼び出し元に `store` 破棄の義務を
+    /// 負わせないため、本メソッド内で `store.abandon_pending_forward()` により pending を
+    /// ロールバックしてから元のエラーを返す（`register_resident_params` 自体が失敗した場合は
+    /// pending 状態へ遷移していないため、`?` でそのまま伝播してよい）。
     pub fn forward_resident<'t>(
         &self,
         tape: &'t Tape,
@@ -4759,37 +4663,26 @@ impl Sequential {
         }
     }
 
-    /// デバイス常駐パラメータでの推論（イシュー #935・#1022 でパラメータの
-    /// download を撤去）。`store.device()` へ結線した新規 [`Tape`]
-    /// （`crate::tape_for`）を内部で構築し、`store.
-    /// snapshot_resident_params`（読み取り専用版。`pending` 状態を
-    /// 変化させない。#1022 で download を撤去済み）で得た [`ResidentLeaf`]
-    /// 列から forward する。`Tape` はこの呼び出しのスコープ内で破棄される
-    /// （`Sequential::predict` と同じ運用。`fandhe_ai_autodiff::nn::linear`
-    /// 「`Tape` はステップごとに生成・破棄される前提」参照）。
+    /// デバイス常駐パラメータでの推論。`store.device()` へ結線した新規 [`Tape`]
+    /// （`crate::tape_for`）を内部で構築し、`store.snapshot_resident_params`
+    /// （読み取り専用版。`pending` 状態を変化させない）で得た [`ResidentLeaf`] 列から
+    /// forward する。`Tape` は呼び出しのスコープ内で破棄される（`Sequential::predict` と同じ運用）。
     ///
-    /// **単一同期チェーン優先（イシュー #1688・親 #1581／#1580・
-    /// `docs/inference-chain-single-sync-design.md`）**: `self.layers`
-    /// が `Linear`（＋`ReLU` 融合）のみで構成できる場合、`build_device_
-    /// chain_steps` で構築した `steps` を `DeviceParamStore::
-    /// predict_device_chain`（入力側 `upload` 1 回・出力側 `download`
-    /// 1 回にチェーン全体の同期点を集約する経路）へ渡す。バックエンドが
-    /// 対応しない場合（`BackendError::Unsupported`）は下記の現行経路
-    /// （`forward_from_flat_leaves`。層ごとに `linear_forward_with_
-    /// activation` の戻り値〈ホスト `Tensor`〉を経由するため層境界ごとに
-    /// 同期点が生じる）へ全体フォールバックする（設計文書決定 7。部分的
-    /// にチェーンを進めた結果は使わない）。`Sigmoid`／`Tanh` 混在・
-    /// `leaves` 過不足（不正な `DeviceParamStore` を渡した等）の場合も
-    /// `build_device_chain_steps` が `None` を返し同様にフォールバック
-    /// する。
+    /// **単一同期チェーン優先**（`docs/inference-chain-single-sync-design.md`）: `self.layers` が
+    /// `Linear`（＋`ReLU` 融合）のみで構成できる場合、`build_device_chain_steps` で構築した
+    /// `steps` を `DeviceParamStore::predict_device_chain`（入力側 `upload` 1 回・出力側
+    /// `download` 1 回にチェーン全体の同期点を集約する経路）へ渡す。バックエンドが対応しない場合
+    /// （`BackendError::Unsupported`）は現行経路（`forward_from_flat_leaves`。層ごとに
+    /// `linear_forward_with_activation` の戻り値〈ホスト `Tensor`〉を経由するため層境界ごとに
+    /// 同期点が生じる）へ全体フォールバックする（設計文書決定 7。部分的にチェーンを進めた
+    /// 結果は使わない）。`Sigmoid`／`Tanh` 混在・`leaves` 過不足（不正な `DeviceParamStore` を
+    /// 渡した等）の場合も `build_device_chain_steps` が `None` を返し同様にフォールバックする。
     ///
-    /// **chain 経路と現行経路の bit 同一契約について**: 両経路は異なる
-    /// カーネル入口（`BackendOps::linear_forward_device_tracked` vs
-    /// `gemm_resident_rhs_act`）を経由するため、`predict` との parity は
-    /// 「`forward_from_flat_leaves` を共有する」という構造的保証ではなく、
-    /// 各バックエンドの `linear_forward_device ≡ gemm_resident_rhs_act`
-    /// 数値契約（CPU: 融合・非融合の推移的一致。`docs/perf/linear-
-    /// forward-device-gpu.md`）に依存する。
+    /// **chain 経路と現行経路の bit 同一契約**: 両経路は異なるカーネル入口
+    /// （`BackendOps::linear_forward_device_tracked` vs `gemm_resident_rhs_act`）を経由するため、
+    /// `predict` との parity は構造的保証ではなく、各バックエンドの
+    /// `linear_forward_device ≡ gemm_resident_rhs_act` 数値契約（CPU: 融合・非融合の推移的一致。
+    /// `docs/perf/linear-forward-device-gpu.md`）に依存する。
     pub fn predict_resident(
         &self,
         store: &DeviceParamStore,
@@ -4866,7 +4759,7 @@ impl Sequential {
     }
 
     /// 学習 1 step（forward・MSE（mean）・backward・SGD）を、常駐入力 `x`・`y` から**同期なし**で
-    /// デバイスへ積み、loss ハンドルを返す（イシュー #3254 P5。公開形の決定は
+    /// デバイスへ積み、loss ハンドルを返す（公開形の決定は
     /// `docs/compat-resident-train-step-decision.md` §4・§5）。同期は [`ResidentLoss::read`] の
     /// 1 回だけ（読まなければ起きない）。
     ///
@@ -5081,13 +4974,9 @@ impl Sequential {
     /// predict_resident`] の両方から呼ばれる（層イテレーションの二重実装
     /// を避ける。設計文書 §3.3c）。
     ///
-    /// **#1022 による変更**: 旧実装は `Var` 列から [`LinearVars`] を
-    /// 組み立てて `LinearVars::forward`（ホスト常駐 weight 前提の
-    /// `matmul`／`add`）を呼んでいた。`register_resident_params`／
-    /// `snapshot_resident_params` の戻り型が不透明な `ResidentLeaf`
-    /// （ホスト値を持たない）へ変わったため、`Linear` 層は
-    /// `store.linear_forward`（デバイス常駐のまま `BackendOps::
-    /// gemm_resident_rhs` へ委譲）を呼ぶ形へ置き換える。
+    /// `register_resident_params`／`snapshot_resident_params` の戻り型は不透明な `ResidentLeaf`
+    /// （ホスト値を持たない）のため、`Linear` 層は `store.linear_forward`
+    /// （デバイス常駐のまま `BackendOps::gemm_resident_rhs` へ委譲）を呼ぶ。
     fn forward_from_flat_leaves<'t>(
         &self,
         tape: &'t fandhe_ai_autodiff::Tape,
@@ -5254,25 +5143,17 @@ impl<'m, 't> SequentialVars<'m, 't> {
         self.forward_with_precision(tape, input, None)
     }
 
-    /// [`Self::forward`] の内部実装。`low_precision` が `Some(dtype)` の
-    /// とき、`Linear`（epilogue 融合有無を問わず）・`Conv2d`・
-    /// `MultiheadAttention` 層を、それぞれ `linear_forward_low_precision`
-    /// （イシュー #1960）・`conv2d_forward_low_precision`・
-    /// `multihead_attention_forward_low_precision`（いずれもイシュー
-    /// #2071。f32 master weight・backward は常に f32）へ切り替える
-    /// （イシュー #1961・#2071・`docs/autodiff-low-precision-linear-
-    /// design.md` §7「facade 統合（#1961）」・§8「Conv2d・
-    /// MultiheadAttention 拡張（#2071）」）。それ以外の層（活性化・
-    /// `Conv1d`／`LayerNorm`／`TransformerEncoderLayer`／`TransformerDecoderLayer` 等）は
-    /// `low_precision` の値に関わらず常に f32 のまま——各低精度自由関数
-    /// 自体が対応する層 1 種の forward 計算のみを対象とする opt-in
-    /// 経路であり、他層への拡張は本イシューのスコープ外（`docs/
-    /// autodiff-low-precision-linear-design.md` §8「スコープ外」）。
-    /// `low_precision = None` のときは本メソッドが行う分岐は
-    /// `fuse_relu` の判定を含め [`Self::forward`] 移設前の実装と完全に
-    /// 同一の演算列・戻り値になる（bit 同一契約。`compat::Sequential::
-    /// compile_with_amp` 未使用時の既存 `Sequential::forward`／`fit`
-    /// 経路を壊さないための唯一の要件）。
+    /// [`Self::forward`] の内部実装。`low_precision` が `Some(dtype)` のとき、
+    /// `Linear`（epilogue 融合有無を問わず）・`Conv2d`・`MultiheadAttention` 層を
+    /// `linear_forward_low_precision`・`conv2d_forward_low_precision`・
+    /// `multihead_attention_forward_low_precision`（f32 master weight・backward は常に f32）へ
+    /// 切り替える（`docs/autodiff-low-precision-linear-design.md` §7・§8）。
+    /// それ以外の層（活性化・`Conv1d`／`LayerNorm`／`TransformerEncoderLayer`／
+    /// `TransformerDecoderLayer` 等）は `low_precision` の値に関わらず常に f32 のまま——各低精度自由関数
+    /// 自体が対応する層 1 種の forward 計算のみを対象とする opt-in 経路であり、
+    /// 他層への拡張はスコープ外（同 §8「スコープ外」）。
+    /// `low_precision = None` のときは `fuse_relu` の判定を含め演算列・戻り値が [`Self::forward`] 移設前の
+    /// 実装と完全に同一（bit 同一契約。`compat::Sequential::compile_with_amp` 未使用時の `forward`／`fit` を壊さないための要件）。
     pub(super) fn forward_with_precision(
         &self,
         tape: &'t Tape,
@@ -5282,34 +5163,18 @@ impl<'m, 't> SequentialVars<'m, 't> {
         self.model
             .reject_untracked_parametric_layer("SequentialVars::forward")?;
         let mut current = *input;
-        // `self.linears` は `model.layers` から `Linear` 層のみを同じ順序で
-        // 抽出したもの（`Sequential::bind` 参照）のため、`Linear` 層に
-        // 出会うたびにイテレータから 1 件ずつ消費すれば `model.layers`
-        // 側の走査順と対応が取れる。添字アクセス（`self.linears[i]`）では
-        // なくイテレータの `next()` を使う理由: 両者の対応は `bind`/
-        // `forward` が同じ `as_linear().is_some()` 述語で層を数えている
-        // ことに依存する不変条件であり、この不変条件自体は `self.model`
-        // が `bind` 時点の `&'m Sequential` を保持し続ける（借用が生きた
-        // ままの `SequentialVars` からは `model.layers` を書き換えられない）
-        // ため現状は構造的に破れない。したがってこの `ok_or_else` 分岐は
-        // 現状のコード構成では到達しない防御コードである。将来この関数・
-        // `bind` のいずれかを書き換えて上記の対応関係が崩れた場合に、
-        // 添字アクセスが本番経路で panic するのを避け fail-closed
-        // （`InvalidArgument`）にするための保険として残す
-        // （`.claude/rules/coding-rust.md` 本番経路 panic 禁止方針）。
-        // イシュー #1044（`docs/kernel-fusion.md` §2.2「学習経路への
-        // 結線」）: `Sequential::forward`（推論・非学習経路）と同じ
-        // 「次層が `ReLU` かを先読みして `Linear` 層へ結線する」方式。
-        // `self.linears` の消費は従来どおりイテレータ（`linears.next()`）
-        // に任せる（`Linear` 層に出会うたびに 1 件ずつ。ReLU をスキップ
-        // しても `linears` 自体には ReLU 分の要素がないため対応関係は
-        // 崩れない）。インデックス走査へ変えたのは `self.model.layers`
-        // 側で「次層」を覗く必要があるため。**`ReLU` が実際に続く場合
-        // のみ**融合する（レビュー指摘 #1079・PRRT_kwDOTuUCJc6dgIt-。
-        // `Sequential::forward` と同じ理由で `Linear` 単体・`Linear` →
-        // `Sigmoid`／`Tanh` は `LinearVars::forward`〈非融合〉のまま。
-        // `docs/inference-forward-fixed-cost-design.md` §3.1 の
-        // bit-exactness 契約を学習側でも壊さない）。
+        // `self.linears` は `model.layers` の `Linear` 層だけを同じ順序で抜いたもの
+        // （`Sequential::bind` 参照）。`bind`/`forward` が同じ `as_linear().is_some()`
+        // 述語で層を数える不変条件に依存し、`Linear` に出会うたび `linears.next()` で
+        // 1 件ずつ消費する。`self.model` は `bind` 時点の `&Sequential` を保持するため
+        // `model.layers` は書き換えられず、この対応は構造的に破れない。`ok_or_else` 分岐は
+        // 現状到達しない防御コードで、将来対応が崩れても panic せず fail-closed
+        // （`InvalidArgument`）にするために残す（`.claude/rules/coding-rust.md` 本番経路 panic 禁止方針）。
+        // 次層が `ReLU` のときだけ `Linear` へ融合する（`docs/kernel-fusion.md` §2.2。
+        // `Sequential::forward` と同じ先読み）。`Linear` 単体・`Linear` → `Sigmoid`／`Tanh` は
+        // 非融合の `LinearVars::forward` のままで、`docs/inference-forward-fixed-cost-design.md`
+        // §3.1 の bit-exactness 契約を学習側でも保つ。走査を添字にしたのは次層を覗くため
+        // （`ReLU` を飛ばしても `linears` 側に ReLU 分の要素は無く対応は崩れない）。
         let mut linears = self.linears.iter();
         let mut linear_gs = self.linear_gs.iter();
         let mut conv2ds = self.conv2ds.iter();
@@ -7199,14 +7064,10 @@ mod tests {
 
     #[test]
     fn sequential_forward_fuses_linear_relu_into_single_gemm_bias_act_launch() {
-        // 受け入れ条件 1（イシュー #1044。レビュー指摘 #1079・
-        // PRRT_kwDOTuUCJc6dgIt- で融合対象を `Linear` → `ReLU` に限定する
-        // よう修正）: `Linear` → `ReLU` の層あたりカーネル起動数が 1
-        // （`gemm_bias_act`）になり、別ノードの `relu` が発生しないことを
-        // 機械検証する。`ReLU` が続かない 2 個目の `Linear` は
-        // bit-exactness 契約（`docs/inference-forward-fixed-cost-design.md`
-        // §3.1）を守るため従来どおり非融合合成（`gemm` → `add`）のまま
-        // であることも合わせて検証する。
+        // `Linear` → `ReLU` の層あたりカーネル起動数が 1（`gemm_bias_act`）になり、別ノードの
+        // `relu` が発生しないことを機械検証する。`ReLU` が続かない 2 個目の `Linear` は
+        // bit-exactness 契約（`docs/inference-forward-fixed-cost-design.md` §3.1）を守るため
+        // 非融合合成（`gemm` → `add`）のままであることも合わせて検証する。
         let model = Sequential::new()
             .add_linear(4, 8, SEED1)
             .unwrap()
