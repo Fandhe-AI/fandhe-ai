@@ -32,7 +32,8 @@
 //! `fit`／`evaluate` は引数検査（未 compile・入力／目標件数・`epochs`・`accumulate_steps`・
 //! `add_module` のパラメータ持ち層・`batch_first=false` の MHA）をモード変更・データ構築より前に行い、
 //! どの経路でも `compiled` を書き戻し、モードを呼び出し前へ復元する（`training()` は導出値のため
-//! ブロック間でモードが混在していた場合は一方へ揃う）。
+//! ブロック間でモードが混在していた場合は一方へ揃う）。呼び出し元: `fit_tests.rs`・
+//! `model_io::functional_io` の往復テスト。
 
 use fandhe_ai_tensor_core::Element;
 use fandhe_ai_tensor_core::data::{

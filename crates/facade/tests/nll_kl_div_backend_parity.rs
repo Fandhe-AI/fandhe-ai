@@ -29,7 +29,7 @@
 //! **facade 未再エクスポートの既存ギャップ**: `Reduction` は
 //! `fandhe_ai::` から到達不能（MSE／CrossEntropy／BCE 共通の既存
 //! ギャップ・`docs/compat-api-scope.md` 参照）。`bce_backend_parity.rs`
-//! と同じく `fandhe_ai_autodiff::Reduction` を import する。
+//! と同じく `fandhe_ai_autodiff::Reduction` を import する（ここでは是正しない）。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;
