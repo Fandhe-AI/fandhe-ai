@@ -21,6 +21,7 @@
 
 use fandhe_ai_tensor_core::Tensor;
 
+use super::auto_pad::{AutoPad, auto_pad_axis};
 use super::error::OpError;
 use super::{MAX_UNTRUSTED_OUTPUT_ELEMENTS, output_elements_within_bound};
 
@@ -54,8 +55,8 @@ pub struct PoolAttrs {
     /// 単一出力（`values`）のみを返すため計算結果には影響しないが、値の
     /// 妥当性は検証する（未知の列挙値を無言で無視しない。OWASP A03）。
     pub storage_order: i64,
-    /// `auto_pad`。[`super::conv::ConvAttrs::auto_pad`] と同じ受理条件
-    /// （空文字列または `"NOTSET"` のみ）。
+    /// `auto_pad`。[`super::conv::ConvAttrs::auto_pad`] と同じ受理条件・規則
+    /// （`NOTSET`・空文字列・`VALID`・`SAME_UPPER`・`SAME_LOWER`。`NOTSET` 以外では `pads` 併用不可）。
     pub auto_pad: String,
 }
 
@@ -408,14 +409,9 @@ fn validate_and_lift(
     ),
     OpError,
 > {
-    if !attrs.auto_pad.is_empty() && attrs.auto_pad != "NOTSET" {
-        return Err(OpError::InvalidPoolAttribute {
-            reason: format!(
-                "{op}: `auto_pad` は \"NOTSET\"（または省略）のみ対応する（実際 \"{}\"）",
-                attrs.auto_pad
-            ),
-        });
-    }
+    let auto_pad = AutoPad::parse(&attrs.auto_pad).map_err(|m| OpError::InvalidPoolAttribute {
+        reason: format!("{op}: {m}"),
+    })?;
     let rank = x.rank();
     let is_1d = match rank {
         4 => false,
@@ -445,7 +441,37 @@ fn validate_and_lift(
             ),
         });
     }
-    let (pad_begins, pad_ends) = parse_pool_pads(op, &attrs.pads, spatial_rank)?;
+    let (pad_begins, pad_ends) = if auto_pad.is_auto() {
+        if !attrs.pads.is_empty() {
+            return Err(OpError::InvalidPoolAttribute {
+                reason: format!(
+                    "{op}: `auto_pad` が \"NOTSET\" 以外のとき `pads` は併用できない（`pads` の長さ {}）",
+                    attrs.pads.len()
+                ),
+            });
+        }
+        let mut begins = Vec::with_capacity(spatial_rank);
+        let mut ends = Vec::with_capacity(spatial_rank);
+        for axis in 0..spatial_rank {
+            let in_len = x.shape()[2 + axis];
+            let (kernel_len, stride, dilation) = (kernel[axis], strides[axis], dilations[axis]);
+            let (b, e) =
+                auto_pad_axis(auto_pad, in_len, kernel_len, stride, dilation).ok_or_else(|| {
+                    OpError::InvalidPoolAttribute {
+                        reason: format!(
+                            "{op}: `auto_pad` の補完パディングを計算できない（入力長 {in_len}・\
+                         kernel {kernel_len}・stride {stride}・dilation {dilation}。\
+                         入力長 0・stride 0・オーバーフローのいずれか）"
+                        ),
+                    }
+                })?;
+            begins.push(b);
+            ends.push(e);
+        }
+        (begins, ends)
+    } else {
+        parse_pool_pads(op, &attrs.pads, spatial_rank)?
+    };
     let _ceil_mode = parse_bool_flag(op, "ceil_mode", attrs.ceil_mode)?;
     let _storage_order = parse_bool_flag(op, "storage_order", attrs.storage_order)?;
 
@@ -488,8 +514,8 @@ fn validate_and_lift(
     Ok((x4, kh, kw, sh, sw, dh, dw, ph_b, ph_e, pw_b, pw_e, is_1d))
 }
 
-/// `MaxPool(X)` を計算する。検証順序: `auto_pad` → `X` の rank（3 または 4）→
-/// `kernel_shape`（必須）／`strides`／`dilations`／`pads` の属性検査 →
+/// `MaxPool(X)` を計算する。検証順序: `auto_pad`（値の解釈）→ `X` の rank（3 または 4）→
+/// `kernel_shape`（必須）／`strides`／`dilations`／`pads`（`auto_pad` 補完を含む）の属性検査 →
 /// `ceil_mode`／`storage_order` の `{0,1}` 検査 → 出力長計算（`pool_out_axis_len`）→
 /// 空間出力規模の上限検査（`ensure_pool_out_bound`。DoS 対策）→ 空窓検査
 /// （`axis_windows_nonempty`）→ 直接ループでの計算。1 つでも失敗すれば以降の計算を行わない
@@ -1160,16 +1186,198 @@ mod tests {
         assert!(matches!(err, OpError::InvalidPoolAttribute { .. }));
     }
 
+    fn auto_attrs(kernel: Vec<i64>, mode: &str) -> PoolAttrs {
+        PoolAttrs {
+            kernel_shape: kernel,
+            auto_pad: mode.to_string(),
+            ..PoolAttrs::default()
+        }
+    }
+
+    fn flat(y: &Tensor<f32>) -> Vec<f32> {
+        y.contiguous().as_slice().unwrap().to_vec()
+    }
+
     #[test]
-    fn same_upper_auto_pad_rejected() {
+    fn unknown_auto_pad_value_rejected_without_fallback() {
+        let x = Tensor::<f32>::zeros(&[1, 1, 4, 4]).unwrap();
+        for bad in ["SAME", "same_upper", "FULL"] {
+            for run in [max_pool, average_pool] {
+                let err = run(&x, &auto_attrs(vec![2, 2], bad)).unwrap_err();
+                let OpError::InvalidPoolAttribute { reason } = err else {
+                    panic!("InvalidPoolAttribute を期待した");
+                };
+                assert!(reason.contains(&format!("\"{bad}\"")), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_pad_with_explicit_pads_rejected() {
+        let x = Tensor::<f32>::zeros(&[1, 1, 4, 4]).unwrap();
+        for mode in ["VALID", "SAME_UPPER", "SAME_LOWER"] {
+            let attrs = PoolAttrs {
+                pads: vec![0, 0, 0, 0],
+                ..auto_attrs(vec![2, 2], mode)
+            };
+            assert!(matches!(
+                max_pool(&x, &attrs).unwrap_err(),
+                OpError::InvalidPoolAttribute { .. }
+            ));
+            assert!(matches!(
+                average_pool(&x, &attrs).unwrap_err(),
+                OpError::InvalidPoolAttribute { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn same_with_zero_stride_rejected() {
         let x = Tensor::<f32>::zeros(&[1, 1, 4, 4]).unwrap();
         let attrs = PoolAttrs {
-            kernel_shape: vec![2, 2],
-            auto_pad: "SAME_UPPER".to_string(),
-            ..PoolAttrs::default()
+            strides: vec![0, 1],
+            ..auto_attrs(vec![2, 2], "SAME_UPPER")
         };
-        let err = max_pool(&x, &attrs).unwrap_err();
-        assert!(matches!(err, OpError::InvalidPoolAttribute { .. }));
+        assert!(matches!(
+            max_pool(&x, &attrs).unwrap_err(),
+            OpError::InvalidPoolAttribute { .. }
+        ));
+    }
+
+    #[test]
+    fn max_pool_same_1d_remainder_direction() {
+        // in=5・k=2・s=1: total=1。UPPER は末尾、LOWER は先頭がパディング。
+        let x = Tensor::<f32>::new(vec![1.0, 2.0, 3.0, 4.0, 5.0], &[1, 1, 5]).unwrap();
+        let up = max_pool(&x, &auto_attrs(vec![2], "SAME_UPPER")).unwrap();
+        assert_eq!(up.shape(), &[1, 1, 5]);
+        assert_eq!(flat(&up), vec![2.0, 3.0, 4.0, 5.0, 5.0]);
+        let lo = max_pool(&x, &auto_attrs(vec![2], "SAME_LOWER")).unwrap();
+        assert_eq!(flat(&lo), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        // in=5・k=3・s=2: out=3・total=2（対称）。
+        let strided = PoolAttrs {
+            strides: vec![2],
+            ..auto_attrs(vec![3], "SAME_UPPER")
+        };
+        let y = max_pool(&x, &strided).unwrap();
+        assert_eq!(y.shape(), &[1, 1, 3]);
+        assert_eq!(flat(&y), vec![2.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn max_pool_valid_has_no_padding() {
+        let x = Tensor::<f32>::new(vec![1.0, 2.0, 3.0, 4.0, 5.0], &[1, 1, 5]).unwrap();
+        let y = max_pool(&x, &auto_attrs(vec![2], "VALID")).unwrap();
+        assert_eq!(y.shape(), &[1, 1, 4]);
+        assert_eq!(flat(&y), vec![2.0, 3.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn average_pool_same_respects_count_include_pad() {
+        let x = Tensor::<f32>::new(vec![1.0, 2.0, 3.0, 4.0], &[1, 1, 4]).unwrap();
+        // k=3・s=1: total=2（対称）。
+        let sym = |cip| PoolAttrs {
+            count_include_pad: cip,
+            ..auto_attrs(vec![3], "SAME_UPPER")
+        };
+        let excl = average_pool(&x, &sym(0)).unwrap();
+        assert_eq!(flat(&excl), vec![1.5, 2.0, 3.0, 3.5]);
+        let incl = average_pool(&x, &sym(1)).unwrap();
+        assert_eq!(flat(&incl), vec![1.0, 2.0, 3.0, 7.0 / 3.0]);
+        // k=2・s=1: total=1（UPPER は末尾、LOWER は先頭）。
+        let odd = |mode: &str, cip| PoolAttrs {
+            count_include_pad: cip,
+            ..auto_attrs(vec![2], mode)
+        };
+        assert_eq!(
+            flat(&average_pool(&x, &odd("SAME_UPPER", 0)).unwrap()),
+            vec![1.5, 2.5, 3.5, 4.0]
+        );
+        assert_eq!(
+            flat(&average_pool(&x, &odd("SAME_UPPER", 1)).unwrap()),
+            vec![1.5, 2.5, 3.5, 2.0]
+        );
+        assert_eq!(
+            flat(&average_pool(&x, &odd("SAME_LOWER", 0)).unwrap()),
+            vec![1.0, 1.5, 2.5, 3.5]
+        );
+    }
+
+    /// 独立の oracle: 期待パディングを i64 の式で別に求め、明示 `pads`（`NOTSET`）の同じ
+    /// プールと一致することを調べる。出力長は `ceil(in / stride)`。
+    fn expected_pads(upper: bool, n: i64, k: i64, s: i64, d: i64) -> (i64, i64) {
+        let eff = d * (k - 1) + 1;
+        let out = (n + s - 1) / s;
+        let total = ((out - 1) * s + eff - n).max(0);
+        let (small, large) = (total / 2, total - total / 2);
+        if upper {
+            (small, large)
+        } else {
+            (large, small)
+        }
+    }
+
+    #[test]
+    fn same_matches_explicit_pads_over_a_parameter_grid() {
+        let mut checked = 0;
+        for &(h, w) in &[(5usize, 6usize), (6, 5), (7, 7), (4, 9)] {
+            let x = Tensor::<f32>::new(
+                (0..2 * h * w)
+                    .map(|v| ((v * 7 + 3) % 13) as f32 - 6.0)
+                    .collect(),
+                &[1, 2, h, w],
+            )
+            .unwrap();
+            for &(kh, kw) in &[(1usize, 1usize), (2, 3), (3, 2), (3, 3)] {
+                for &(sh, sw) in &[(1usize, 1usize), (2, 1), (2, 2), (3, 2)] {
+                    for &(dh, dw) in &[(1usize, 1usize), (2, 1), (2, 2)] {
+                        for ceil_mode in [0i64, 1] {
+                            for upper in [true, false] {
+                                let mode = if upper { "SAME_UPPER" } else { "SAME_LOWER" };
+                                let (hb, he) =
+                                    expected_pads(upper, h as i64, kh as i64, sh as i64, dh as i64);
+                                let (wb, we) =
+                                    expected_pads(upper, w as i64, kw as i64, sw as i64, dw as i64);
+                                let base = PoolAttrs {
+                                    kernel_shape: vec![kh as i64, kw as i64],
+                                    strides: vec![sh as i64, sw as i64],
+                                    dilations: vec![dh as i64, dw as i64],
+                                    ceil_mode,
+                                    count_include_pad: 1,
+                                    ..PoolAttrs::default()
+                                };
+                                let auto = PoolAttrs {
+                                    auto_pad: mode.to_string(),
+                                    ..base.clone()
+                                };
+                                let explicit = PoolAttrs {
+                                    pads: vec![hb, wb, he, we],
+                                    ..base.clone()
+                                };
+                                let got = max_pool(&x, &auto).unwrap();
+                                let want = max_pool(&x, &explicit).unwrap();
+                                let ctx = format!(
+                                    "{mode} h={h} w={w} k=({kh},{kw}) s=({sh},{sw}) d=({dh},{dw}) ceil={ceil_mode}"
+                                );
+                                assert_eq!(
+                                    got.shape(),
+                                    &[1, 2, h.div_ceil(sh), w.div_ceil(sw)],
+                                    "{ctx}"
+                                );
+                                assert_eq!(got.shape(), want.shape(), "{ctx}");
+                                assert_eq!(flat(&got), flat(&want), "{ctx}");
+                                if dh == 1 && dw == 1 {
+                                    let got = average_pool(&x, &auto).unwrap();
+                                    let want = average_pool(&x, &explicit).unwrap();
+                                    assert_eq!(flat(&got), flat(&want), "avg {ctx}");
+                                }
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 4 * 4 * 3 * 2 * 2);
     }
 
     #[test]

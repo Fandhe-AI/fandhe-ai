@@ -138,7 +138,7 @@ pub enum OpError {
     IntegerDivisionFailed { op: &'static str },
 
     /// `Conv`（イシュー #2076・`conv.rs`）の属性が ONNX 仕様上・本クレートの
-    /// 対応範囲上不正だった（`auto_pad` が `NOTSET` 以外・`pads` の長さ不一致
+    /// 対応範囲上不正だった（`auto_pad` が列挙値以外または `NOTSET` 以外と `pads` の併用・`pads` の長さ不一致
     /// または非対称・`kernel_shape` が重み shape と不一致・`strides`／
     /// `dilations` の長さ不一致・`group` が `i64` 範囲外または 0 等）。属性は
     /// 外部モデル由来の入力のため計算前に検証する（OWASP A03。
@@ -157,7 +157,7 @@ pub enum OpError {
     /// ONNX 仕様上・本クレートの対応範囲上不正だった（`kernel_shape`
     /// 欠落・長さ不一致・0 以下の要素・`pads` の長さ不一致・
     /// `ceil_mode`／`count_include_pad`／`storage_order` が `{0,1}` 外・
-    /// `auto_pad` が `NOTSET` 以外・`AveragePool` の非単位 `dilations`・
+    /// `auto_pad` が列挙値以外または `NOTSET` 以外と `pads` の併用・`AveragePool` の非単位 `dilations`・
     /// 出力長計算のオーバーフロー・空窓等）。属性は外部モデル由来の
     /// 入力のため計算前に検証する（OWASP A03。`.claude/rules/
     /// security.md`）。`reason` に具体的な検証失敗理由を含める。

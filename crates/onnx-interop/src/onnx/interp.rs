@@ -2422,6 +2422,69 @@ mod tests {
         }
     }
 
+    /// `auto_pad` を `mode` にし、`pads` を宣言しない 2x2 カーネル（全 1）の `Conv` ノード。
+    fn conv_node_with_auto_pad(mode: &str) -> NodeProto {
+        let mut n = conv_node_with_attrs(vec![
+            build_attr_ints_typed("kernel_shape", vec![2, 2]),
+            build_attr_string_typed("auto_pad", mode),
+        ]);
+        n.attribute.retain(|a| a.name != "pads");
+        n
+    }
+
+    fn conv_2x2_ones_feeds() -> StdHashMap<String, Value> {
+        let mut feeds = conv_feeds();
+        feeds.insert(
+            "w".to_string(),
+            Value::F32(Tensor::<f32>::new(vec![1.0; 4], &[1, 1, 2, 2]).unwrap()),
+        );
+        feeds
+    }
+
+    #[test]
+    fn compute_conv_applies_same_upper_and_lower_auto_pad() {
+        // X=[[1,2],[3,4]]・k=2・s=1 -> 各軸 total=1。UPPER は末尾、LOWER は先頭へ 0 を足す。
+        let cases = [
+            ("SAME_UPPER", [10.0, 6.0, 7.0, 4.0]),
+            ("SAME_LOWER", [1.0, 3.0, 4.0, 10.0]),
+        ];
+        for (mode, want) in cases {
+            let n = conv_node_with_auto_pad(mode);
+            match compute_conv(&conv_2x2_ones_feeds(), &n).unwrap() {
+                Value::F32(t) => {
+                    assert_eq!(t.shape(), &[1, 1, 2, 2], "{mode}");
+                    assert_eq!(t.as_slice().unwrap(), &want, "{mode}");
+                }
+                _ => panic!("Value::F32 を期待"),
+            }
+        }
+    }
+
+    #[test]
+    fn compute_conv_valid_auto_pad_has_no_padding() {
+        let n = conv_node_with_auto_pad("VALID");
+        match compute_conv(&conv_2x2_ones_feeds(), &n).unwrap() {
+            Value::F32(t) => {
+                assert_eq!(t.shape(), &[1, 1, 1, 1]);
+                assert_eq!(t.as_slice().unwrap(), &[10.0]);
+            }
+            _ => panic!("Value::F32 を期待"),
+        }
+    }
+
+    #[test]
+    fn compute_conv_rejects_auto_pad_combined_with_declared_pads() {
+        // `pads` を宣言したまま `auto_pad` を NOTSET 以外にしたノードは仕様上不正。
+        let n = conv_node_with_attrs(vec![
+            build_attr_ints_typed("kernel_shape", vec![2, 2]),
+            build_attr_string_typed("auto_pad", "SAME_UPPER"),
+        ]);
+        assert!(matches!(
+            compute_conv(&conv_2x2_ones_feeds(), &n).unwrap_err(),
+            InterpError::Op(OpError::InvalidConvAttribute { .. })
+        ));
+    }
+
     #[test]
     fn compute_conv_rejects_four_inputs() {
         // 4 個目以降の入力を無言で無視せず fail-closed に拒否する。
