@@ -153,8 +153,7 @@ fn lenet_synthetic_mnist_one_epoch_loss_halves() {
 }
 
 // ---------------------------------------------------------------------
-// codex-review 指摘（イシュー #2201 PR #2320）: pytorch_param_map の
-// 整合検査（mlp.rs 側と同じ観点。LeNet には dropout 引数がないため
+// pytorch_param_map の整合検査（mlp.rs 側と同じ観点。LeNet には dropout 引数がないため
 // 検証観点は sequential_mut() 経由の不整合検出のみ）。
 // ---------------------------------------------------------------------
 

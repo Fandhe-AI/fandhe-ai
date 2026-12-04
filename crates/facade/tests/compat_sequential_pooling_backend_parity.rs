@@ -8,7 +8,7 @@
 //! `compat_sequential_pooling.rs` が Linux 実行可能な形で既に担う。
 //! 本ファイルは新規カーネルを一切追加していない構成（MaxPool／
 //! AvgPool／AdaptiveAvgPool の各バックエンドカーネルは #1729（CUDA）・
-//! #1730（Metal）で実装済み・2026-09-16 実機実測済み〈#1902／#1903〉。
+//! #1730（Metal）で実装済み・実機実測済み〈#1902／#1903〉。
 //! `docs/compat-api-scope.md` §1.2「Pooling」行参照）を前提に、
 //! `compat::Sequential` 経由で組んだモデルの forward が CPU と
 //! `assert_parity`（REQ-2 統一複合判定）で一致することのみを確認する。
