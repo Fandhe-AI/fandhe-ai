@@ -1,42 +1,27 @@
 #!/bin/bash
-# イシュー #1477: Metal 借用ビュー readout（legacy フォールバック）の
-# legacy/borrowed override（`--readout`）を同一バイナリで run 単位に
-# interleave 計測する。
+# イシュー #1477: Metal 借用ビュー readout（legacy フォールバック）の legacy/borrowed override
+# （`--readout`）を同一バイナリで run 単位に interleave 計測する
+# （before → after の連続実行では負荷変動と切替効果を分離できないため。
+# `docs/perf/metal-gemm-candle-gate-remeasurement.md` §13.5）。
+# 設計は `run_ab_managed_cuda.sh`（同一バイナリのフラグ切替専用 A/B）に、`run_ab_gemm_metal.sh` の
+# run 単位順序反転（奇数 run: legacy→borrowed・偶数 run: borrowed→legacy）・fail-closed の
+# 一時ファイル→原子的 mv・`pmset -g therm`／`uptime` 記録・専有ゲート（load average）を合成したもの。
 #
-# `docs/perf/metal-gemm-candle-gate-remeasurement.md` §13.5 の教訓（before
-# → after の連続実行では負荷変動と切替効果を分離できない）を踏まえ、
-# `run_ab_managed_cuda.sh`（同一バイナリのフラグ切替専用 A/B）の設計を
-# 引き継ぎつつ、`run_ab_gemm_metal.sh` の run 単位順序反転（奇数 run:
-# legacy→borrowed・偶数 run: borrowed→legacy）・fail-closed の一時ファイル
-# →原子的 mv・`pmset -g therm`／`uptime` 記録・専有ゲート（load average）
-# を合成したもの。
+# `--readout` override（`bench-fandhe` 側）は `readout_uses_borrowed_view` の device 文字列 1 個の
+# runtime 分岐のみで、`Var::host_view` 等は crates.io 公開版 `fandhe-ai =0.15.0` に収録済み。
+# `AB_PATCH_FACADE_PATH` は HEAD ソースでの計測のため必須とする。registry pin 限定の before 腕は無い
+# （両腕は同一バイナリの `--readout` 値切替であり、2 バイナリ比較ではない）。
 #
-# `--readout` override（`bench-fandhe` 側実装）は `Var::host_view` 等
-# （#1335。crates.io 公開版 `fandhe-ai =0.15.0`〈v0.15.0 ピン更新。#1487 の
-# `=0.8.0` 時点から既に収録済み〉に収録済み）自体は要求せず
-# （`readout_uses_borrowed_view` の device
-# 文字列 1 個の runtime 分岐のみ）、`AB_PATCH_FACADE_PATH` は本スクリプト
-# の主目的（HEAD ソースでの計測）のため必須とする（`run_ab_gemm_metal.sh`
-# の after 腕と同型。registry pin 限定の before 腕は本スクリプトには無い
-# — 両腕〈legacy／borrowed〉は同一バイナリの `--readout` 値切替であり、
-# 「結線前後」の 2 バイナリ比較ではないため）。
+# `AB_LOAD_GATE_MODE=record_only`（既定は `exclusive`）は専有ゲートを待たず load average を記録するのみで
+# 計測を開始する opt-out。判定規則（§15.1）の閾値・対象セルは変わらない。
 #
-# 呼び出し例（M4 Max 実機。ユーザー承認・別セッション。低負荷時間帯に
-# `uptime` を確認してから実行する）:
+# 呼び出し例（M4 Max 実機。低負荷時間帯に `uptime` を確認してから実行する）:
 #   AB_PATCH_FACADE_PATH="$(cd ../../../crates/facade && pwd)" \
 #     bash run_ab_readout_metal.sh head-<short sha>-1477
 #
-# 出力は「失敗を捏造しない」方針（security.md A08）: 全 run 成功時のみ
-# 一時ファイルを正規パスへ原子的に反映する。1 件でも失敗すれば正規パスは
-# 変更せず、不完全な結果は `.failed-<UTC>` へ退避する。
-#
-# イシュー #1520（ルート #1519）: 1 回目の試行（専有ゲート必須）は
-# 最大試行回数以内にゲートが成立せず未計測のまま undetermined で終わった
-# （`docs/perf/logs/metal-gemm-readout-interleave-1477/`）。ルート #1519 の
-# ユーザー指示「Metal は一旦現在の環境で測れる値で大丈夫」を受け、
-# `AB_LOAD_GATE_MODE=record_only`（既定は `exclusive` のまま不変）を
-# 追加した。record_only は専有ゲートを待たず load average を記録するのみ
-# で計測を開始する opt-out。判定規則（§15.1）の閾値・対象セルは変更しない。
+# 出力は「失敗を捏造しない」方針（security.md A08）: 全 run 成功時のみ一時ファイルを
+# 正規パスへ原子的に反映する。1 件でも失敗すれば正規パスは変更せず、不完全な結果は
+# `.failed-<UTC>` へ退避する。
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -155,10 +140,9 @@ if [[ "$AB_LOAD_GATE_MODE" != "exclusive" && "$AB_LOAD_GATE_MODE" != "record_onl
 fi
 
 # `AB_LOAD_GATE_MAX_LOAD1`（環境変数から利用者が上書き可能な専有ゲート
-# 閾値）が有限の正数であることを事前検証する（codex-review 指摘・PR
-# #1493 スレッド 2: 未検証のまま awk の数値コンテキストへ渡すと不正値
+# 閾値）が有限の正数であることを事前検証する（未検証のまま awk の数値コンテキストへ渡すと不正値
 # 〈空文字・非数値・負数〉が暗黙に 0 または文字列比較として扱われ、
-# `l1 < t` が常に真になり load1=14.64 のような高負荷でも専有ゲートが
+# `l1 < t` が常に真になり高負荷でも専有ゲートが
 # 誤って通過しうる。`load1_is_valid` は 0 を許容するため使い回さず、
 # 閾値専用に厳密な正数〈> 0〉検証を行う）。不正値では即座に fail-closed
 # で終了する（再試行ループへは入らない）。
@@ -170,8 +154,7 @@ fi
 load1_now() {
   # `uptime` の失敗（コマンド自体の異常終了）／出力形式の不一致は
   # 空文字を返す（呼び出し側 `wait_for_exclusive_gate` が非数値・空文字
-  # を「取得失敗」として fail-closed に扱う契約。codex-review 指摘・
-  # PR #1493 P1: 空文字を awk の数値コンテキストへそのまま渡すと 0 扱い
+  # を「取得失敗」として fail-closed に扱う契約。空文字を awk の数値コンテキストへそのまま渡すと 0 扱い
   # されて閾値未満と誤判定され、専有ゲートが誤通過しうる）。
   local raw parsed
   if ! raw="$(uptime 2>/dev/null)"; then
@@ -185,8 +168,8 @@ load1_now() {
   printf '%s' "$parsed"
 }
 
-# `load1_now` が返した文字列が非負の有限数値であることを検証する
-# （codex-review 指摘・PR #1493 P1）。`awk` の数値コンテキストは非数値
+# `load1_now` が返した文字列が非負の有限数値であることを検証する。
+# `awk` の数値コンテキストは非数値
 # 文字列を暗黙に 0 として扱うため、専有ゲートの比較へ渡す前に本関数で
 # 明示的に弾く。
 load1_is_valid() {
@@ -256,8 +239,7 @@ record_only_gate_note() {
   l1="$(load1_now)"
   : > "$gate_log"
   # `wait_for_exclusive_gate` と同じく `load1_is_valid` で数値妥当性を
-  # 検証してから記録する（codex-review 指摘・PR #1493 P1 と同型の懸念:
-  # `uptime` の出力形式が想定外の場合 `load1_now` が非数値をそのまま
+  # 検証してから記録する（`uptime` の出力形式が想定外の場合 `load1_now` が非数値をそのまま
   # 返しうるため、無検証でログへ書くと後続の集計・判定を誤誘導しうる）。
   if ! load1_is_valid "$l1"; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) mode=record_only load1_invalid=${l1:-<empty>}（専有ゲート要件なし。イシュー #1520・ルート #1519）" | tee -a "$gate_log"

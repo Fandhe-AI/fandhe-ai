@@ -1,78 +1,43 @@
 #!/bin/bash
-# イシュー #1545: Metal split-K opt-in 経路の runtime トグル
+# Metal split-K opt-in 経路の runtime トグル
 # （`fandhe_ai::set_metal_split_k_gemm_enabled`/`metal_split_k_gemm_enabled`。
-# `#[cfg(target_os = "macos")]`。crates.io 公開版 `fandhe-ai =0.8.0` には
-# 未収録だったが `=0.15.0`（v0.15.0 ピン更新）で収録済み。feature 分岐は
-# 既定 OFF のまま維持しているため `bench-fandhe` の `metal-split-k-toggle`
-# feature〈既定無効〉経由のビルド限定。API 自体は registry 版で到達
-# 可能だが、本スクリプトは HEAD ソース計測を主目的とするため
-# `AB_PATCH_FACADE_PATH`〈path patch〉を必須とし、未設定なら後述の検証で
-# fail-closed に exit 1 する）を、同一バイナリで run 単位に interleave
-# 計測する。
-#
-# **旧方式からの変更点（#1517 当時 → 本イシュー #1545 で置換）**: #1517
-# 時点では `SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED` 定数（`crates/
-# backend-metal/src/tile.rs`）の `false`/`true` を切り替えた 2 つの
-# worktree（`AB_BEFORE_FACADE_PATH`/`AB_AFTER_FACADE_PATH`）を別々に
-# ビルドして比較する方式だった（結線前後の実体がコンパイル時定数
-# そのものだったため）。#1544 で当該定数が既定 `true` へ切り替わり
-# split-K が本番経路として既定有効化された現在は、facade 公開 API
-# （`set_metal_split_k_gemm_enabled`）による runtime on/off 切替が
-# 可能になったため、`run_ab_readout_metal.sh`（`--readout legacy|
-# borrowed` の同一バイナリ run 単位 interleave）と同型の**単一 facade
-# path・単一バイナリ・`--metal-split-k on|off` の runtime 切替**方式へ
-# 置換する（`docs/perf/metal-gemm-splitk-two-pass.md` §5.9 以降・
+# `#[cfg(target_os = "macos")]`）を、同一バイナリで run 単位に interleave 計測する。
+# `bench-fandhe` の `metal-split-k-toggle` feature（既定無効）経由のビルド限定。
+# HEAD ソース計測が目的のため `AB_PATCH_FACADE_PATH`（path patch）を必須とし、
+# 未設定なら fail-closed に exit 1 する。
+# 単一 facade path・単一バイナリ・`--metal-split-k on|off` の runtime 切替方式
+# （`run_ab_readout_metal.sh` と同型。`docs/perf/metal-gemm-splitk-two-pass.md` §5.9 以降・
 # `docs/backend-metal-splitk-decision.md` §5 参照）。
 #
-# 差分ガード（旧方式の「before==after で計測対象なし」再発防止・
-# `docs/perf/train-step-phase-breakdown.md` §5.11 の教訓を踏襲）は、
-# 2 バイナリ比較ではなくなったため以下の点へ置き換える:
-#   1. `AB_PATCH_FACADE_PATH/../backend-metal/src/{split_k_runtime,gemm,
-#      tile}.rs` に対する 4 点の静的検証（PR #1553 codex-review P0 是正で
-#      4a/4b/4c/4d へ拡張。旧版〈#1545 導入時点〉は実行時トグルの初期値
-#      宣言行のみを検証しており、本番コンストラクタ側の有効化状態を
-#      検証していなかったため、コンパイル時ゲートが無効化されたまま
-#      実行時トグル初期値だけ `true` の worktree を誤検出できなかった）:
-#      1a. `split_k_runtime.rs` の既定値定数宣言
-#          `pub(crate) const SPLIT_K_DEFAULT_ENABLED: bool = true;` の存在
-#      1b. 実行時トグル初期値式がその定数を参照していること
-#          （`AtomicBool::new(SPLIT_K_DEFAULT_ENABLED)`）
-#      1c. `gemm.rs` 内で本番コンストラクタ 7 箇所すべてが
-#          `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED,` を参照して
-#          いること（本番コンストラクタが有効化状態で構築されることの
-#          直接検証）
-#      1d. `tile.rs` に旧コンパイル時ゲート
-#          `SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED: bool = false;` の
-#          宣言行が残っていないこと（#1547 以前の状態・誤指定の検出）
-#      （`--metal-split-k off` が「本番経路が元々 off だから off に見える」
-#      だけの無意味な比較にならないことの確認。詳細は本スクリプト中盤の
-#      「差分ガード其の 1」コメント参照）。
-#   2. ビルド後、`--metal-split-k off` のドライラン 1 回（極小サイズの
-#      gemm 1 回）が MEASURE_ERROR にならないこと（`metal-split-k-toggle`
-#      feature が実際に有効化されていることの確認）。
+# 差分ガード（`--metal-split-k off` が「本番経路が元々 off だから off に見える」だけの無意味な比較に
+# ならないことの確認）。`AB_PATCH_FACADE_PATH/../backend-metal/src/{split_k_runtime,gemm,tile}.rs` を静的検証する:
+#   1a. `split_k_runtime.rs` に `pub(crate) const SPLIT_K_DEFAULT_ENABLED: bool = true;`
+#   1b. 実行時トグル初期値式がその定数を参照（`AtomicBool::new(SPLIT_K_DEFAULT_ENABLED)`）
+#   1c. `gemm.rs` の本番コンストラクタ 7 箇所（`MetalGemm::new`／`new_with_unroll_acc`／`new_with_frag_load`／
+#       `new_with_coop_load`／`new_with_tile_class`／`new_with_source_specialization`／`new_with_fine_barrier`）が
+#       `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED,` をちょうど 7 箇所参照（`///` 行は誤検出しない）
+#   1d. `tile.rs` に旧コンパイル時ゲート `SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED: bool = false;` の宣言行が無い
+# さらにビルド後、`--metal-split-k off` のドライラン 1 回（極小サイズの gemm 1 回）が MEASURE_ERROR に
+# ならないこと（`metal-split-k-toggle` feature が有効なことの確認）。
 #
-# gemm 8 セル（N=512/1024/2048/4096 × fresh/reuse）に加え、train 2 セル
-# （`--task train` × fresh/reuse。`docs/perf/metal-gemm-splitk-framework-
-# compare-1517.md` §2 の帰属表参照）を計測する。gemm と train は
-# `compare_gemm_ab.py --task <t>` の task 別 fail-closed 検証（他タスク
-# の行を警告つきで除外し 1 件でもあれば判定不能にする。`load_rows`
-# docstring）と整合させるため、タスク別の JSONL（`-gemm.jsonl`／
-# `-train.jsonl`）へ出力を分離する（#1517 PR #1531 是正を踏襲）。
-# `--phases`（train のみ・診断用・各腕 1 回）はさらに別ファイルへ出力し、
-# 5 回計測の「ちょうど 5 件」契約を汚さない。
+# 計測は gemm 8 セル（N=512/1024/2048/4096 × fresh/reuse）と train 2 セル（`--task train` ×
+# fresh/reuse。`docs/perf/metal-gemm-splitk-framework-compare-1517.md` §2 の帰属表参照）。
+# `compare_gemm_ab.py --task <t>` の task 別 fail-closed 検証（`load_rows` docstring）に
+# 合わせ、タスク別の JSONL（`-gemm.jsonl`／`-train.jsonl`）へ分離する。
+# `--phases`（train のみ・診断用・各腕 1 回）は別ファイルへ出し、5 回計測の
+# 「ちょうど 5 件」契約を汚さない。
 #
-# 専有ゲートは要求しない（record_only。ルート #1509 運用方針。
-# `run_ab_readout_metal.sh` の `AB_LOAD_GATE_MODE=record_only` と同型の
-# 「待機なし・load average を記録するのみ」を既定にする）。
-# `uptime`／`pmset -g therm` を各 run の前後で記録し負荷推移を残す。
+# 専有ゲートは要求しない（record_only。`run_ab_readout_metal.sh` の
+# `AB_LOAD_GATE_MODE=record_only` と同型で待機せず load average を記録するのみ）。
+# `uptime`／`pmset -g therm` を各 run の前後で記録する。
 #
 # 呼び出し例（M4 Max 実機。Mac セッション）:
 #   AB_PATCH_FACADE_PATH="$(cd ../../../crates/facade && pwd)" \
 #     bash run_ab_splitk_metal.sh splitk-toggle-1545
 #
-# 出力は「失敗を捏造しない」方針（security.md A08）: 全 run 成功時のみ
-# 一時ファイルを正規パスへ原子的に反映する。1 件でも失敗すれば正規パスは
-# 変更せず、不完全な結果は `.failed-<UTC>` へ退避する。
+# 出力は「失敗を捏造しない」方針（security.md A08）: 全 run 成功時のみ一時ファイルを
+# 正規パスへ原子的に反映する。1 件でも失敗すれば正規パスは変更せず、不完全な結果は
+# `.failed-<UTC>` へ退避する。
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -119,36 +84,9 @@ if ! grep -qE '^\s*name\s*=\s*"fandhe-ai"\s*$' "$AB_PATCH_FACADE_PATH/Cargo.toml
 fi
 PATCH_CONFIG="patch.crates-io.fandhe-ai.path=\"${AB_PATCH_FACADE_PATH}\""
 
-# 差分ガード其の 1（上記コメント参照）: PR #1553 codex-review P0 指摘への
-# 是正。旧ガードは実行時トグル `SPLIT_K_RUNTIME_ENABLED` の初期値式しか
-# 検証しておらず、本番コンストラクタ（`crate::gemm::MetalGemm::new` 系）
-# が `new_with_gates` へ渡す per-instance `split_k_auto_enabled` の
-# 有効化状態を検証していなかった。このため「コンパイル時ゲートは
-# `false`・実行時トグル初期値のみ `true`」という worktree を
-# `AB_PATCH_FACADE_PATH` に指定した場合、旧ガードは通過してしまい
-# on/off 双方が classic 経路のまま計測される事故を防げなかった
-# （#1547 で単一定数 `split_k_runtime::SPLIT_K_DEFAULT_ENABLED` へ
-# 一本化した経緯は `crates/backend-metal/src/split_k_runtime.rs` 冒頭
-# 「既定値の単一情報源」節・`docs/backend-metal-splitk-decision.md` §5
-# 参照）。本ガードは次の 4 点をすべて機械検証する:
-#   1a. `split_k_runtime.rs` の既定値定数宣言
-#       `pub(crate) const SPLIT_K_DEFAULT_ENABLED: bool = true;` が存在する
-#   1b. 実行時トグルの初期値式がその定数を参照している
-#       （`AtomicBool::new(SPLIT_K_DEFAULT_ENABLED)`）
-#   1c. `gemm.rs` 内で本番コンストラクタが `new_with_gates` へ渡す
-#       `split_k_auto_enabled` の既定値として
-#       `crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED,`（末尾カンマで
-#       引数位置に固定。doc comment の `///` 行はこの形では始まらない
-#       ため誤検出しない）が**ちょうど 7 箇所**参照されている（`gemm.rs`
-#       の `MetalGemm::new`／`new_with_unroll_acc`／`new_with_frag_load`／
-#       `new_with_coop_load`／`new_with_tile_class`／
-#       `new_with_source_specialization`／`new_with_fine_barrier` の
-#       7 コンストラクタに対応）
-#   1d. 旧コンパイル時ゲート `SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED`
-#       を `false` で宣言する行が `tile.rs` に存在しない（#1547 以前の
-#       worktree を誤って指定した場合の検出。#1547 で当該定数自体を
-#       撤去済みのため、通常は宣言行そのものが存在しない）
-# `grep -F` は固定文字列一致（正規表現メタ文字のエスケープ不要）。
+# 差分ガード其の 1: 実行時トグルの初期値だけでなく本番コンストラクタ側の
+# 有効化状態も検証する（on/off 双方が classic 経路のまま計測される事故の防止）。
+# 検証は上記ヘッダの 1a〜1d。`grep -F` は固定文字列一致。
 BACKEND_METAL_SRC="$(cd "$AB_PATCH_FACADE_PATH/../backend-metal/src" 2>/dev/null && pwd)"
 if [[ -z "$BACKEND_METAL_SRC" ]]; then
   echo "error: backend-metal/src not found relative to AB_PATCH_FACADE_PATH ($AB_PATCH_FACADE_PATH)" >&2
@@ -171,8 +109,7 @@ if [[ ! -f "$TILE_RS" ]]; then
 fi
 
 # 1a. 既定値定数宣言が true であること。コメント内に残された旧宣言文で
-#     素通りしないよう、行頭アンカー付きのコード行として完全一致で検証する
-#     （PR #1553 codex-review P0 指摘）。
+#     素通りしないよう、行頭アンカー付きのコード行として完全一致で検証する。
 DEFAULT_CONST_LINE="$(grep -E '^pub\(crate\) const SPLIT_K_DEFAULT_ENABLED: bool = true;$' "$RUNTIME_RS" || true)"
 if [[ -z "$DEFAULT_CONST_LINE" ]]; then
   echo "error: 'pub(crate) const SPLIT_K_DEFAULT_ENABLED: bool = true;' を $RUNTIME_RS から特定できなかった（既定値が true ではないか宣言形式が変更された可能性。fail-closed。issue #1545/#1547）" >&2
@@ -181,8 +118,7 @@ fi
 
 # 1b. 実行時トグル初期値式が同定数を参照していること。doc comment 内の
 #     同文（`//! ... AtomicBool::new(SPLIT_K_DEFAULT_ENABLED)`）に一致して
-#     素通りしないよう、行頭の `static` 宣言と初期値式を 1 行で一体検証する
-#     （PR #1553 codex-review 指摘）。
+#     素通りしないよう、行頭の `static` 宣言と初期値式を 1 行で一体検証する。
 RUNTIME_INIT_LINE="$(grep -E '^static SPLIT_K_RUNTIME_ENABLED: AtomicBool = AtomicBool::new\(SPLIT_K_DEFAULT_ENABLED\);$' "$RUNTIME_RS" || true)"
 if [[ -z "$RUNTIME_INIT_LINE" ]]; then
   echo "error: 実行時トグルの static 宣言 'static SPLIT_K_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(SPLIT_K_DEFAULT_ENABLED);' を $RUNTIME_RS から特定できなかった（初期値がリテラルへ差し戻された、または SPLIT_K_DEFAULT_ENABLED を参照していない可能性。doc comment 内の言及は検証対象外。fail-closed。issue #1545/#1547）" >&2
@@ -191,8 +127,7 @@ fi
 
 # 1c. 本番コンストラクタ 7 箇所すべてが単一定数を参照していること。
 #     コメントアウトされた引数（`// crate::...`）を数えないよう、行頭（空白
-#     のみ許容）から始まるコード行としての参照だけを数える
-#     （PR #1553 codex-review P0 指摘）。
+#     のみ許容）から始まるコード行としての参照だけを数える。
 EXPECTED_CTOR_REFS=7
 CTOR_REF_COUNT="$(grep -cE '^[[:space:]]*crate::split_k_runtime::SPLIT_K_DEFAULT_ENABLED,' "$GEMM_RS" || true)"
 if [[ "$CTOR_REF_COUNT" -ne "$EXPECTED_CTOR_REFS" ]]; then
@@ -351,8 +286,7 @@ restore_lock_trap() {
 }
 trap restore_lock_trap EXIT
 
-# `build_bench_fandhe`（旧 `run_ab_splitk_metal.sh`〈#1517〉と同一方式。
-# codex-review 指摘・PR #1546）: `target/release/bench-fandhe` を直接
+# `build_bench_fandhe`: `target/release/bench-fandhe` を直接
 # 決め打ちで参照すると、`CARGO_TARGET_DIR`／`.cargo/config.toml` の
 # `build.target-dir`（Cargo が対象トリプルごとのサブディレクトリへ成果物
 # を出す設定）が指定された環境では実際のビルド成果物とは異なる場所を

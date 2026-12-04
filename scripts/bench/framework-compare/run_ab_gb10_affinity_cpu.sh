@@ -27,7 +27,7 @@ source ./bench_fandhe_lock_restore.sh
 LABEL=${1:-}
 # RULE.txt は「5 round 中央値・5/5 round 一貫性」を事前登録しており、
 # compare_gemm_ab.py も各セルちょうど 5 件を要求する。round 数は 5 固定とし、
-# AB_ROUNDS で 5 以外が指定された場合は fail-closed で拒否する（PR #2448 codex P1 指摘）。
+# AB_ROUNDS で 5 以外が指定された場合は fail-closed で拒否する。
 ROUNDS=5
 if [[ -n "${AB_ROUNDS:-}" && "${AB_ROUNDS}" != "5" ]]; then
   echo "error: AB_ROUNDS must be 5 (RULE.txt の事前登録は 5 round 固定。got: ${AB_ROUNDS})" >&2
@@ -107,7 +107,7 @@ if [[ "$AFTER_GATE" != "true" ]]; then
 fi
 
 # A/B 両 checkout が「同一コミット・after は定数 1 行のみ差分」であることをビルド前に
-# 検証する（fail-closed。PR #2448 codex 指摘）。別コミット・他変更を含む checkout での
+# 検証する（fail-closed）。別コミット・他変更を含む checkout での
 # 計測を防ぐ。
 verify_no_untracked_build_inputs() { # verify_no_untracked_build_inputs <arm> <root>
   local arm=$1 root=$2 untracked ignored_hits
@@ -160,7 +160,7 @@ verify_same_commit_and_diff() {
   # 未追跡・gitignore 済みのビルド影響ファイル（`.cargo/config.toml`・
   # `rust-toolchain*`・追加 `.rs`／`Cargo.*`／`build.rs` 等）は tracked diff で検出できず、
   # 「同一コミットで定数 1 行のみ差」の事前宣言を破るため、両 checkout で検出して停止する
-  # （fail-closed。PR #2448 codex P1 指摘）。
+  # （fail-closed）。
   verify_no_untracked_build_inputs "before" "$before_root"
   verify_no_untracked_build_inputs "after" "$after_root"
   names="$(git -C "$after_root" diff --name-only HEAD)"
@@ -305,7 +305,7 @@ BIN_AFTER="$OUT/bench-fandhe-2117-after-${LABEL}"
 
 # セル（arm × task × mode）の JSONL 行数を数える。読み取り不能は空文字（呼び出し側が
 # 不足扱いにする）。round 対応（各 round で各セル +1 行）の検証と、比較前の
-# 5 件検証で共用する（PR #2448 codex P1 指摘）。
+# 5 件検証で共用する。
 # gemm は size ごとに別セルのため、第 4 引数 size を指定した場合はその size に限って数える
 # （省略時は size を問わない。train／infer は単一形状）。
 count_cell_rows() { # count_cell_rows <arm> <task> <mode> [size] -> 行数 | (空)
@@ -354,7 +354,7 @@ run_pair() { # run_pair <round> <task> <mode> [size]
 LOAD_GATE=${AB_LOAD_GATE:-1.0}
 # RULE.txt が正式系列の条件とする閾値は 1.0 固定。AB_LOAD_GATE で緩和した系列は
 # 「通過」と記録せず、適用閾値とともに参考系列（reference）としてログへ明記する
-# （PR #2016 codex-review 指摘。事前登録規則とログの通過判定を一致させる）。
+# （事前登録規則とログの通過判定を一致させる）。
 RULE_LOAD_GATE=1.0
 if [[ ! "$LOAD_GATE" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   echo "error: AB_LOAD_GATE must be numeric (got: $LOAD_GATE)" >&2
@@ -365,8 +365,7 @@ if [[ "$(awk -v a="$LOAD_GATE" -v r="$RULE_LOAD_GATE" 'BEGIN{print (a==r)?1:0}')
   GATE_SERIES=reference
 fi
 # report-only（機構発火を assert しない疎通確認）は閾値が 1.0 でも正式系列にしない。
-# RULE.txt: 機構発火の確認を経ない系列は正式判定の対象外。series は smoke に固定する
-# （PR #2464 codex P1 指摘）。
+# RULE.txt: 機構発火の確認を経ない系列は正式判定の対象外。series は smoke に固定する。
 if [[ "$PRECHECK" == report-only ]]; then
   GATE_SERIES=smoke
 fi
@@ -425,11 +424,10 @@ for run_i in $(seq 1 "$ROUNDS"); do
 done
 
 # 比較レポート・エラーログの名前にも LABEL を含め、別 LABEL の再実行が前系列の
-# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持。
-# PR #2016 codex-review 指摘）
+# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持）
 # 比較前に全セル（arm × task × mode）がちょうど ROUNDS 件であることを検証する。
 # 不足・過剰があれば当該 task は判定不能として比較へ進まず非ゼロ終了する
-# （少標本の中央値で非後退判定が出るのを防ぐ。PR #2448 codex P1 指摘）。
+# （少標本の中央値で非後退判定が出るのを防ぐ）。
 for task in gemm train infer; do
   CELLS_OK=1
   for arm in before after; do
@@ -460,7 +458,7 @@ for task in gemm train infer; do
   # ADOPT／REJECT に数えず停止）。compare_gemm_ab.py --require-checksum-exact は性能後退と
   # checksum 不一致を同じ終了コード 3 で返し区別できないため、比較の前に JSONL から
   # セル（mode × size）ごとに before・after 全行の checksum が数値かつ完全一致であることを
-  # 確認し、不一致・欠損・検査不能なら比較へ進まず FAIL として停止する（fail-closed。PR #2451 codex P1 指摘）。
+  # 確認し、不一致・欠損・検査不能なら比較へ進まず FAIL として停止する（fail-closed）。
   CK_BAD="$(jq -rs '
       [.[] | select(.device == $dev)]
       | group_by([(.mode // "fresh"), (.size // "NA" | tostring)])
@@ -488,8 +486,8 @@ for task in gemm train infer; do
   # （evaluate_cell の status != ok・欠測セル・per-run 比の算出不能はいずれも 3 に畳まれる）。
   # checksum は上で独立確認済み。3 を無条件に REJECT 相当の正常判定として扱うと RULE.txt が
   # 区別する undetermined を REJECT と誤認するため、比較レポートのセル別状態を検査し、
-  # 「判定不能」行があれば性能判定とは独立に undetermined として記録し非ゼロ終了へ伝播する
-  # （PR #2464 codex P1 指摘）。2 = 入力不正・空データ、それ以外（python 起動失敗等）は
+  # 「判定不能」行があれば性能判定とは独立に undetermined として記録し非ゼロ終了へ伝播する。
+  # 2 = 入力不正・空データ、それ以外（python 起動失敗等）は
   # 比較処理自体の失敗であり、判定結果と区別して非ゼロ終了へ伝播する。
   echo "compare task=$task exit=$COMPARE_EXIT" | tee -a "$OUT/compare-exit-2117-${DEVICE}-${LABEL}.log"
   case "$COMPARE_EXIT" in

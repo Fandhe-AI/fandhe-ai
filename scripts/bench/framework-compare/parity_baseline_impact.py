@@ -528,31 +528,21 @@ def classify(
     """`bound` に対する 1 行の 3 クラス分類。
 
     `threshold` は既存救済（既存複合判定）の絶対誤差閾値。省略時は正本
-    `crates/tensor-core/src/tolerance.rs::ABSOLUTE_RESCUE_THRESHOLD` から
-    読み取った値（`get_absolute_rescue_threshold()`）を使う。値を直書き
-    すると正本が変更された際に無断で乖離するため（codex-review 指摘・
-    PR #1421 P1）、呼び出し側でのハードコードは避けること。
+    `crates/tensor-core/src/tolerance.rs::ABSOLUTE_RESCUE_THRESHOLD` から読み取った値
+    （`get_absolute_rescue_threshold()`）を使う。正本の変更と無断で乖離するため、
+    呼び出し側でハードコードしない。
 
-    - `bound < threshold`（厳密不等号）: 既存救済（`diff < threshold`）に
-      完全に包含されるため `fail_count` は厳密に不変（no-op）。
-      `bound == threshold` は境界の要素（`d == threshold`）が候補側でのみ
-      救済されうるため no-op に含めない。この no-op 判定は `ceiling` の
-      有無に関わらず確定できるため、`ceiling is None` の判定より**先に**
-      行う（codex-review 指摘・PR #1421 P2-2: 旧実装は `ceiling is None`
-      を先に判定していたため、ceiling 未実測かつ no-op の行
-      〈`WmmaTf32Opt 512x512x512 seed=0x7A0` 等〉が誤って「分類不能」に
-      なっていた）
+    - `bound < threshold`（厳密不等号）: 既存救済（`diff < threshold`）に完全に包含されるため
+      `fail_count` は厳密に不変（no-op）。`bound == threshold` は境界の要素（`d == threshold`）が
+      候補側でのみ救済されうるため no-op に含めない。この判定は `ceiling` の有無に関わらず
+      確定できるため、`ceiling is None` の判定より**先に**行う
     - `ceiling is None`: この行は `baseline_max_abs_diff_ceiling` が未実測
       （`BASELINES` 中 1 行のみ）ため全救済判定ができない
-    - `ceiling <= bound`: ceiling は「表示桁の最終桁 +1」で切り上げた保守的
-      な値のため、これを下回るなら行内の全要素が候補で救済される。
-      ただし `bound_is_upper=True`（`--scale-mode upper-bound` 由来。`M=1`
-      という入力規模の事前上界で計算した `bound`）の場合、`bound` 自体が
-      実際の閾値を過大評価しているため「全救済」を確定できない
-      （codex-review 指摘・PR #1421 P2-1）。この場合は「部分／未確定」へ
-      落とす。no-op 判定は `bound` が過大評価であっても真の bound
-      （<= 表示 bound）がさらに小さいだけなので `bound < threshold` から
-      `真の bound < threshold` が導け、引き続き安全に確定できる
+    - `ceiling <= bound`: ceiling は「表示桁の最終桁 +1」で切り上げた保守的な値のため、これを
+      下回るなら行内の全要素が候補で救済される。ただし `bound_is_upper=True`
+      （`--scale-mode upper-bound` 由来。`M=1` という入力規模の事前上界で計算した `bound`）では
+      `bound` が実際の閾値を過大評価しているため「全救済」を確定できず「部分／未確定」へ落とす。
+      no-op 判定は真の bound（<= 表示 bound）がさらに小さいだけなので引き続き安全に確定できる
     - それ以外: 行内の一部要素のみ救済されるか、確定できない
       （要素単位ダンプが `BASELINES` には存在しないため）
     """

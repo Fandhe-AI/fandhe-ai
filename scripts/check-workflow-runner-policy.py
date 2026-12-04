@@ -1,57 +1,35 @@
 #!/usr/bin/env python3
-# self-hosted runner 逆戻り防止の fail-closed 契約検査の本体（イシュー #472・PR #626）。
+# self-hosted runner 逆戻り防止の fail-closed 契約検査の本体（イシュー #472）。
 #
 # 呼び出し元: scripts/check-workflow-runner-policy.sh（ci.yml の runner-policy ジョブと
 # Makefile の runner-policy ターゲットが共用する薄い wrapper）。直接起動は想定しない。
 #
-# grep/パターン照合ではなく実 YAML パーサー方式を採る理由:
-# PR #626 の codex-review で、テキスト照合ベースの旧実装は YAML 表記トリックで迂回可能
-# （エスケープ済みキー `"runs-on"`・複数行 double-quoted キー・フローマッピング内キー・
-# 明示キー `?`・引用文字列内 `#` によるコメント切り捨て誤動作・行末の緩い値一致）と
-# P0/P1 指摘された。デコード後の構造に対してキー名・値を比較すれば、これらの表記揺れは
-# 全てパーサーが正規化するため、パターン増築なしに構造的に遮断できる。
+# grep/パターン照合ではなく実 YAML パーサー方式を採る理由: テキスト照合は YAML 表記トリック
+# （エスケープ済みキー・複数行 double-quoted キー・フローマッピング内キー・明示キー `?`・引用文字列内 `#`
+# 等）で迂回できる。デコード後の構造で比較すれば表記揺れはパーサーが正規化する
+# （トリックの fixture: scripts/testdata/workflow-runner-trick-*.yml）。
+# パーサーは標準ライブラリのみの自前実装（依存の追加はユーザー承認必須: .claude/rules/deps-policy.md）。
+# 「許容形に一致しなければ違反」をパーサー自体にも適用し、対応外の構文（アンカー・エイリアス・タグ・
+# tab インデント・複合キー・複数ドキュメント区切り `---` 等）は例外を送出して違反側へ倒す。
 #
-# パーサー実装を PyYAML ではなく Python 標準ライブラリのみの自前実装にした理由（#472
-# 再開時の追加指摘）: 当初 PyYAML 採用で実装したが、その後の codex-review で
-# 「runner-policy ジョブ・Makefile が PyYAML を必須とするのにバージョン固定・導入
-# ステップ・docs/license-matrix.md 更新・ユーザー承認の記録がない」と P1 指摘された。
-# 依存の追加・更新はユーザー承認必須（.claude/rules/deps-policy.md・CLAUDE.md
-# Conventions）だが、本検査は自律運転（ユーザー承認待ち不可）の中断作業を引き継ぐ形で
-# 完成させる必要があり、承認を得られない以上は新規依存を前提にできない。そのため
-# 「許容形リストに一致しなければ違反」という fail-closed 方針をパーサー自体にも適用し、
-# 対応できない構文（アンカー・エイリアス・タグ・tab インデント・複合キー・複数
-# ドキュメント区切り `---` 等）は例外を送出して違反側へ倒す設計にすることで、
-# 依存を増やさずに PR #626 で指摘された表記トリック（下記 scripts/testdata/
-# workflow-runner-trick-*.yml fixture）を構造的に遮断する。GitHub Actions workflow の
-# YAML はブロックマッピング・ブロックシーケンス・フローマッピング／シーケンス・
-# 単一／二重引用スカラー・ブロックスカラー（`|`／`>`）・明示キー（`?`）の範囲に収まる
-# ため、この範囲に閉じたパーサーで実用上十分と判断した（本ファイル冒頭コメントの
-# 対応範囲を参照）。
-#
-# 検査方針（fail-closed。許可リスト方式ではなく「許容形リストに一致しなければ違反」）:
-#   1. 禁止トークン検査: デコード後の全スカラー文字列（キー・値とも）に `self-hosted` が
-#      現れたら違反とする（コメントはパース時点で消えるため、コメント内の言及は
-#      自然に検査対象外になる）
+# 検査方針（fail-closed）:
+#   1. 禁止トークン検査: デコード後の全スカラー文字列（キー・値とも）に `self-hosted` が現れたら違反
+#      （コメントはパース時点で消えるため検査対象外）
 #   2. 許容形検査: キー名が runner 宣言（runs-on / runner-label / runner /
-#      post-feedback-runner / post-feedback-runner-label。前後空白を除去して照合）である
-#      全マッピングエントリを再帰走査で収集し、値が ALLOWED_RUNNER_VALUES（標準 GitHub
-#      ホステッドランナーの安定ラベルの明示 allowlist。下記定数コメント参照）のいずれかとの
-#      完全一致でなければ違反とする（larger runner 名・式展開 `${{ ... }}`・配列・
-#      group 指定・null はすべて違反側）
-#   3. 構造の fail-closed: YAML パース失敗・ドキュメントがマッピングでない・対象
-#      ディレクトリ不在・対象ファイル 0 件は、スキップせず全て失敗として扱う
-#      （検査の空振りで green にならない設計）
+#      post-feedback-runner / post-feedback-runner-label。前後空白を除去して照合）である全
+#      マッピングエントリを再帰走査で収集し、値が ALLOWED_RUNNER_VALUES（標準 GitHub ホステッド
+#      ランナーの安定ラベルの allowlist。下記定数コメント参照）のいずれかと完全一致でなければ違反
+#      （larger runner 名・式展開 `${{ ... }}`・配列・group 指定・null はすべて違反側）
+#   3. 構造の fail-closed: YAML パース失敗・ドキュメントがマッピングでない・対象ディレクトリ不在・
+#      対象ファイル 0 件は、スキップせず全て失敗として扱う（検査の空振りで green にならない）
 #
-# 例外の扱い（.claude/rules/ci.md「ai-review」節）: ai-review wrapper（旧 codex-review。
-# `.github/workflows/ai-review.yml`）の `review` ジョブは `runner` を非指定とし
-# reusable workflow の既定値 `codex`（self-hosted な codex 専用 runner）へ委譲する
-# 設計のため、本リポ側ファイルに runner 宣言が現れず本検査の対象外となる（ファイル名の
-# 除外ハードコードは持たない）。将来 `codex` 等のラベルを明示する場合は、本スクリプトの
-# 許容形の意図的な拡張（レビュー必須）を要する。実機（CUDA/Metal）ジョブの将来的な
-# 例外追加（ci.md「実機依存」節）も同様。
+# 例外（.claude/rules/ci.md「ai-review」節）: ai-review wrapper（`.github/workflows/ai-review.yml`）の
+# `review` ジョブは `runner` を非指定とし reusable workflow の既定値 `codex`（self-hosted な codex 専用
+# runner）へ委譲するため、本リポ側に runner 宣言が現れず本検査の対象外となる（ファイル名の除外
+# ハードコードは持たない）。`codex` 等のラベルを明示する場合や実機（CUDA/Metal）ジョブの例外追加
+# （ci.md「実機依存」節）は、許容形の意図的な拡張（レビュー必須）を要する。
 #
-# 終了コード: 0 = 適合、1 = 違反検出、2 = 使用方法・実行環境の異常（いずれも非 0 で
-# CI は fail する）。
+# 終了コード: 0 = 適合、1 = 違反検出、2 = 使用方法・実行環境の異常（いずれも非 0 で CI は fail する）。
 import sys
 from pathlib import Path
 
@@ -841,9 +819,8 @@ def load_all(text):
 # 許容形: runner 宣言の値はこの集合のいずれかとの完全一致のみ許す（fail-closed 既定）。
 # 標準 GitHub ホステッドランナーの安定ラベルのみを固定集合として明示列挙する
 # （.claude/rules/ci.md「runner」節が許可する「`runs-on: ubuntu-latest` 等の標準スペック」
-# の機械化。PR #626 の codex-review P1 指摘: 旧実装は `ubuntu-latest` 単独の完全一致に
-# 限定しており、ci.md が許可する他の標準ホステッドランナー〈例: macOS 標準ランナーを
-# 使う Metal 関連ジョブの将来追加〉まで一律に違反として遮断していた）。
+# の機械化。`ubuntu-latest` 単独に限ると、ci.md が許可する他の標準ホステッドランナー
+# 〈例: macOS 標準ランナーを使う Metal 関連ジョブの将来追加〉まで違反になる）。
 # ここに列挙しないラベルは全て違反側に倒す: `self-hosted`・larger runner
 # （`ubuntu-latest-8-cores`・`macos-latest-xlarge` 等。前方一致でも不許可）・
 # runner group 指定・式展開 `${{ ... }}`・配列でのラベル合成・arm 系
@@ -857,8 +834,7 @@ ALLOWED_RUNNER_VALUES = frozenset({
 })
 # runner 宣言と見なすキー名（runs-on に加え、reusable workflow への runner 指定入力
 # 経由の逆戻りも検知対象とする）。rust-base-ci / pages-deploy 等は runner-label、
-# ai-review（旧 codex-review。`runner` / `post-feedback-runner` へ改名、イシュー #326→
-# ai-review 移行）は runner / post-feedback-runner を使う。旧 ai-review 入力名
+# ai-review は runner / post-feedback-runner を使う。旧 ai-review 入力名
 # post-feedback-runner-label は本リポの現行ワークフローでは使わないが、fail-closed
 # の趣旨（許容形リストに一致しなければ違反）に沿い検知対象から外さず残す。
 RUNNER_KEYS = {

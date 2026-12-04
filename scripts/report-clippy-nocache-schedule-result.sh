@@ -1,29 +1,20 @@
 #!/usr/bin/env bash
 #
-# キャッシュなしフルビルド clippy（scripts/report-clippy-nocache-schedule-result.sh を
-# 呼び出す .github/workflows/clippy-nocache-schedule.yml）の schedule 定期実行結果を
-# GitHub Issue へ可視化する単一ソース（イシュー #918）。
+# キャッシュなしフルビルド clippy（本スクリプトを呼び出す
+# .github/workflows/clippy-nocache-schedule.yml）の schedule 定期実行結果を GitHub Issue へ
+# 可視化する単一ソース（イシュー #918）。
 #
 # 背景（.claude/rules/ci.md・.claude/rules/security.md A08/A09）:
-#   main の push CI（rust-base-ci reusable workflow の clippy ジョブ）はキャッシュ命中時に
-#   検査対象が実質的に狭まり、toolchain 更新（clippy 1.98 の新 lint 等）起因の違反が
-#   main 上で潜伏したまま検出されない「キャッシュ偽陰性」が起こりうる（#912 の対応漏れが
-#   キャッシュミスした PR ブランチ #913/#914 で初めて顕在化した実績）。本スクリプトは
-#   キャッシュなしフルビルド clippy の schedule 実行結果を受け取り、失敗時のみ追跡用
-#   Issue への起票・追記、復旧時のクローズを行う「純粋な可視化」であり、clippy の
-#   検査コマンド・lint 設定そのものには一切関与しない（迂回経路にはならない。
-#   security.md A08）。
+#   main の push CI（rust-base-ci reusable workflow の clippy ジョブ）はキャッシュ命中時に検査対象が
+#   実質的に狭まり、toolchain 更新起因の違反が main 上で潜伏したまま検出されない
+#   「キャッシュ偽陰性」が起こりうる。本スクリプトは schedule 実行結果を受け取り、失敗時のみ
+#   追跡用 Issue への起票・追記、復旧時のクローズを行う「純粋な可視化」で、clippy の検査コマンド・
+#   lint 設定には関与しない（迂回経路にならない。security.md A08）。
+#   scripts/report-guardrail-schedule-result.sh と同型の専用スクリプトで、guardrail 側は固定タイトル・
+#   本文・self-test が密結合のため汎用化せず分けている（out-of-scope-tracking.md）。
 #
-#   scripts/report-guardrail-schedule-result.sh（TASK-6.1b・イシュー #148）と同型の
-#   専用スクリプトとして新設した。既存スクリプトは固定タイトル・本文が guardrail 固有で
-#   self-test も密結合のため、汎用化改修は guardrail 側 workflow への変更混入・迂回
-#   リスクがあり避けた（out-of-scope-tracking.md。共通化リファクタは別イシューの検討
-#   対象として PR で言及するに留める）。
-#
-# 呼び出し元:
-#   - .github/workflows/clippy-nocache-schedule.yml の report ジョブ
-#     （schedule/workflow_dispatch 実行後、常に呼ばれる。needs 経由の clippy ジョブ結果を
-#     RESULT env で受け取る）
+# 呼び出し元: .github/workflows/clippy-nocache-schedule.yml の report ジョブ
+#   （schedule/workflow_dispatch 実行後に常に呼ばれ、needs 経由の clippy ジョブ結果を RESULT env で渡す）
 #
 # サブコマンド:
 #   report      環境変数 RESULT・RUN_URL・GH_TOKEN・GH_REPO を読み、固定タイトルの
@@ -52,8 +43,7 @@ usage() {
 # result.sh と同一方針）。gh issue list --limit は指定件数まで自動でページングして
 # 取得する（gh CLI 実装）ため、既定値依存の暗黙的な打ち切りを避ける目的で、本リポの
 # 想定運用規模を大きく超える 1000 件を明示指定し「先頭 N 件のみ検査して見落とす」
-# リスクを実質的に排除する（コードレビュー指摘 #940。以前の 200 件固定では想定超過時に
-# 既存 Issue を見落とし重複起票しうる余地があったための引き上げ）。
+# リスクを実質的に排除する。
 #
 # gh 側は number/title の TSV 化のみを `--jq`（gh CLI 内蔵の Go 実装。外部 jq 非依存）
 # で行い、タイトル完全一致・複数一致 fail-closed の判定は bash 側に残す
@@ -315,8 +305,8 @@ self_test_duplicate_issue_fail_closed() {
 # EVENT_NAME != schedule（workflow_dispatch 等）では、失敗・成功いずれの RESULT でも
 # gh issue list/create/comment/close が一切呼ばれない（find_open_issue 自体を呼ばない
 # ため gh コマンドが 1 度も起動されない）こと、かつ RESULT に応じた exit code
-# （失敗→非 0／成功→0）だけは維持されることを検証する（コードレビュー指摘 #940 の
-# P1: 手動実行が main の定期検証 Issue を誤更新することを防ぐ本体）。
+# （失敗→非 0／成功→0）だけは維持されることを検証する
+# （手動実行が main の定期検証 Issue を誤更新することを防ぐ）。
 self_test_workflow_dispatch_no_issue_mutation() {
   local failed=0
 

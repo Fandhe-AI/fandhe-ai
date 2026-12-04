@@ -1,37 +1,27 @@
 #!/bin/bash
-# イシュー #1306: Metal GEMM の framework-compare 実践規模計測を
-# before（正式系列。`fandhe-ai` 承認ピン〈現行 `=0.15.0`。v0.15.0 ピン更新〉の
-# registry 解決）/ after（参考系列 HEAD。`crates/facade` への path
-# patch）の 2 バイナリで交互起動し、N=512/1024/2048/4096 × fresh/reuse
-# を 5 回ずつ計測する。
+# イシュー #1306: Metal GEMM の framework-compare 実践規模計測。before（正式系列。`fandhe-ai`
+# 承認ピン〈現行 `=0.15.0`〉の registry 解決）/ after（参考系列 HEAD。`crates/facade` への
+# path patch）の 2 バイナリで交互起動し、N=512/1024/2048/4096 × fresh/reuse を 5 回ずつ計測する。
 #
-# 「結線前後」の呼称について（`docs/perf/metal-gemm-n4096-kernel-gap.md`
-# §19.1 に詳細）: 依存 #1304（E2〜E4 の候補組み込み判断）は
-# `tile::CANDIDATES`／`tile::select`／`select_for_device` を一切変更して
-# いない（本番既定は不変）ため、本スクリプトは字義通りの「結線前後」の
-# コード差分を計測するものではなく、承認ピン → HEAD の Metal 側変更群
-# （E2〜E8 の function constant・候補追加等）が本番既定経路の性能を
-# 後退させていないかを確認する承認ピン ↔ HEAD 非後退確認である。
+# 本スクリプトは字義通りの「結線前後」のコード差分ではなく、承認ピン → HEAD の Metal 側変更群が
+# 本番既定経路の性能を後退させていないかを確認する承認ピン ↔ HEAD 非後退確認である
+# （`tile::CANDIDATES`／`tile::select`／`select_for_device` は不変。
+# `docs/perf/metal-gemm-n4096-kernel-gap.md` §19.1 参照）。
 #
-# 呼び出し例（M4 Max 実機。ユーザー承認・別セッション。低負荷時間帯に
-# `uptime` を確認してから実行する）:
+# 呼び出し例（M4 Max 実機。低負荷時間帯に `uptime` を確認してから実行する）:
 #   AB_PATCH_FACADE_PATH="$(cd ../../../crates/facade && pwd)" \
 #     bash run_ab_gemm_metal.sh head-<short sha>
 #
-# 設計は `run_ab_managed_cuda.sh`（同一バイナリ off/on を run 単位で交互
-# 起動・`Cargo.lock` backup/restore trap）と `run_gemm_gate.sh`（Metal の
-# `pmset -g therm`／`uptime` 記録・fail-closed の一時ファイル→原子的 mv・
-# バイナリ sha256／依存解決元の manifest 記録）を、before/after 2 バイナリ
-# 方式（`compare_ab.py` の 2 ファイル比較と同型）へ合成したもの。
-# `compare_gemm_gate.py`（対 candle）・`compare_managed_ab.py`（同一
-# バイナリのフラグ切替）はいずれも本用途（同一 fandhe-ai バージョンを
-# 名乗る 2 ビルドの比較）には流用できない（`compare_ab.py` は
-# `framework_version` 一致を fail-closed 拒否するため）ので、専用の
-# `compare_gemm_ab.py` を別途用意する。
+# 設計は `run_ab_managed_cuda.sh`（run 単位の交互起動・`Cargo.lock` backup/restore trap）と
+# `run_gemm_gate.sh`（`pmset -g therm`／`uptime` 記録・一時ファイル→原子的 mv・バイナリ sha256／
+# 依存解決元の manifest 記録）を、before/after 2 バイナリ方式（`compare_ab.py` と同型）へ合成したもの。
+# `compare_gemm_gate.py`（対 candle）・`compare_managed_ab.py`（同一バイナリのフラグ切替）は
+# 同一 fandhe-ai バージョンを名乗る 2 ビルドの比較に流用できない（`compare_ab.py` は
+# `framework_version` 一致を fail-closed 拒否する）ので、専用の `compare_gemm_ab.py` を使う。
 #
-# 出力は「失敗を捏造しない」方針（security.md A08）: 全 run 成功時のみ
-# 一時ファイルを正規パスへ原子的に反映する。1 件でも失敗すれば正規パスは
-# 変更せず、不完全な結果は `.failed-<UTC>` へ退避する。
+# 出力は「失敗を捏造しない」方針（security.md A08）: 全 run 成功時のみ一時ファイルを
+# 正規パスへ原子的に反映する。1 件でも失敗すれば正規パスは変更せず、不完全な結果は
+# `.failed-<UTC>` へ退避する。
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -90,7 +80,7 @@ if [[ ! "$AB_ROUNDS" =~ ^[0-9]+$ || "$AB_ROUNDS" -lt 1 ]]; then
 fi
 
 # `jq` は成果物パスを `cargo build --message-format=json` から正確に
-# 特定するために必須（codex-review P2 指摘。下記 build_bench_fandhe）。
+# 特定するために必須（下記 build_bench_fandhe）。
 # 未導入なら fail-closed で早期終了する。
 if ! command -v jq >/dev/null 2>&1; then
   echo "error: jq is required (used to parse 'cargo build --message-format=json' artifact paths)" >&2
@@ -100,8 +90,7 @@ fi
 SIZES=(512 1024 2048 4096)
 MODES=(fresh reuse)
 
-# before 側の保存先も LABEL でスコープする（codex-review P2 指摘。
-# LABEL 非依存だと別 label で次の A/B を実行した際に過去の before が
+# before 側の保存先も LABEL でスコープする（LABEL 非依存だと別 label で次の A/B を実行した際に過去の before が
 # 上書きされ、当該 label の交互計測ペア〈before/after〉を再現できなく
 # なる。before バイナリ自体は常に registry pin `fandhe-ai =${BEFORE_PIN}`
 # だが、「どの label 実行で計測した before データか」を追跡できることが
@@ -151,7 +140,7 @@ fandhe_ai_source_desc() {
 # `Cargo.lock` を退避し、異常終了含め終了時に必ず復元する（trap。
 # `[patch]` は CLI 引数のみで与え Cargo.lock／.cargo/config.toml は変更
 # しない契約。deps-policy.md 第 9 区分）。
-# codex-review P2 指摘: cp の終了状態を確認しないと、一時領域の容量
+# cp の終了状態を確認しないと、一時領域の容量
 #不足等で退避が不完全なまま終了時に Cargo.lock へ上書きしうる。退避
 # 成功（sha256 一致で内容確認まで行う）を確認できた場合にのみ計測を
 # 開始し、復元に失敗した場合はバックアップを削除せず残してエラー通知
@@ -174,7 +163,7 @@ restore_lock() {
   fi
   rm -f "$LOCK_BACKUP"
 }
-# codex-review P2 指摘: `restore_lock` は EXIT trap から実行されるため、
+# `restore_lock` は EXIT trap から実行されるため、
 # 単に `trap restore_lock EXIT` のままだと `return 1` はトラップハンドラ
 # 内で完結し、スクリプト全体の終了コードには反映されない（trap の終了
 # コードはスクリプト自体の終了コードを上書きしない）。計測（run 群）が
@@ -194,8 +183,8 @@ restore_lock_trap() {
 }
 trap restore_lock_trap EXIT
 
-# cargo の実際の成果物パスを `--message-format=json` から特定する
-# （codex-review P2 指摘）: `--target-dir target` を明示していても、
+# cargo の実際の成果物パスを `--message-format=json` から特定する:
+# `--target-dir target` を明示していても、
 # `CARGO_BUILD_TARGET` 環境変数や `.cargo/config.toml` の `build.target`
 # 設定が有効な環境では実際の出力先が `target/<triple>/release/` へ
 # 変わり、本スクリプトが固定コピー元と仮定していた
@@ -240,10 +229,10 @@ if [[ "$BEFORE_SOURCE" != "registry" ]]; then
   echo "  承認済みピン fandhe-ai =${BEFORE_PIN}（registry）以外での before 確定はできない（fail-closed）。" >&2
   exit 1
 fi
-# `cp` の終了状態を確認する（codex-review P2 指摘）: 失敗を無視すると
+# `cp` の終了状態を確認する: 失敗を無視すると
 # 前回実行の古い bench-fandhe-ab-before が残ったまま計測が進み、
 # 「新しいバイナリの hash」として誤って記録・報告されうる。
-# コピー先ディレクトリを明示的に作る（Cursor Bugbot 指摘）:
+# コピー先ディレクトリを明示的に作る:
 # `build_bench_fandhe` は `--message-format=json` の成果物パスを直接
 # 使うため `CARGO_BUILD_TARGET` 環境変数や `.cargo/config.toml` の
 # `build.target` が有効な環境でも実ビルドは成功するが、本スクリプトの
@@ -285,8 +274,7 @@ JSON
 # manifest は計測開始前に確定させず一時ファイルへ書く。
 # 全 run 成功後に原子的に正規パスへ反映する。同一 label 再実行時に
 # 計測前上書きした正規 manifest が計測失敗後も残存し、旧成功結果へ
-# 新しいバイナリ hash・コミット情報が誤って紐付く問題を解消する
-#〈codex-review P2 指摘〉）。
+# 新しいバイナリ hash・コミット情報が誤って紐付くのを防ぐ。
 echo "== manifest（一時ファイル）記録: $MANIFEST_TMP =="
 cat "$MANIFEST_TMP"
 
@@ -341,7 +329,7 @@ echo "== metal status (after loop) =="
 pmset -g therm 2>&1 || true
 uptime 2>&1 || true
 
-# `mv` の終了状態を確認する（codex-review P2 指摘）: 無視すると、
+# `mv` の終了状態を確認する: 無視すると、
 # 一時ファイル→正規パスの反映が一部失敗しても「done」と誤報告されたり
 # （新旧結果混在の温床）、失敗時の診断データ退避が欠落したまま
 # 気づかれなかったりしうる。
@@ -354,7 +342,7 @@ mv_checked() { # mv_checked <src> <dst>
 }
 
 if [[ "$ANY_FAILED" -eq 0 ]]; then
-  # 個別の mv 失敗による計測世代混在の防止（codex-review P2 指摘）:
+  # 個別の mv 失敗による計測世代混在の防止:
   # before/after/skip/manifest の 4 ファイルを個別に mv すると、途中で
   # 1 件だけ失敗した場合に「一部は新世代・残りは旧世代」のまま正規パス
   # に残り、`compare_gemm_ab.py` はこれを検出しないため誤った比較に
@@ -408,7 +396,7 @@ if [[ "$ANY_FAILED" -eq 0 ]]; then
 
   if [[ "$MV_FAILED" -ne 0 ]]; then
     echo "error: $MV_FAILED 件の mv が失敗した。計測世代の混在を防ぐため、成功した反映分を反映前の状態へ巻き戻す（fail-closed。新旧結果混在を防ぐため成功と報告しない）。" >&2
-    # codex-review P0 指摘・Cursor Bugbot 指摘: この巻き戻し自体
+    # この巻き戻し自体
     # （`.prev-backup` → 正規パスへの mv）が失敗した場合に、それを
     # 気付かせないまま後続のクリーンアップで `AB_BACKUPS` を無条件削除
     # すると、このロールバックが本来防ぐはずだった「新旧結果混在」ケース
@@ -461,7 +449,7 @@ else
   mv_checked "$MANIFEST_TMP" "results/raw/manifest-m4max-gemm-ab-${LABEL}.failed-${FAIL_TS}.json"
   # 正規 $MANIFEST は計測前に一切書き換えないため（一時ファイルのみ更新）、
   # 同一 label 再実行が失敗しても直前の成功結果に紐づく正規 manifest は
-  # 保持されたまま残る（codex-review P2 指摘の解消）。
+  # 保持されたまま残る。
   if [[ "$MV_FAILED" -ne 0 ]]; then
     echo "error: $MV_FAILED 件の失敗結果退避 mv も失敗した（診断用データが一部欠落している可能性がある）。" >&2
   fi

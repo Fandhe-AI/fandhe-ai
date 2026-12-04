@@ -31,7 +31,7 @@ source ./bench_fandhe_lock_restore.sh
 LABEL=${1:-}
 # RULE.txt は「5 round 中央値・5/5 round 一貫性」を事前登録しており、
 # compare_gemm_ab.py も各セルちょうど 5 件を要求する。round 数は 5 固定とし、
-# AB_ROUNDS で 5 以外が指定された場合は fail-closed で拒否する（PR #2448 codex P1 指摘）。
+# AB_ROUNDS で 5 以外が指定された場合は fail-closed で拒否する。
 ROUNDS=5
 if [[ -n "${AB_ROUNDS:-}" && "${AB_ROUNDS}" != "5" ]]; then
   echo "error: AB_ROUNDS must be 5 (RULE.txt の事前登録は 5 round 固定。got: ${AB_ROUNDS})" >&2
@@ -298,7 +298,7 @@ for line in open(sys.argv[1]):
         o = json.loads(line)
     except ValueError:
         continue
-    # cargo の非 JSON 行・オブジェクト以外は読み飛ばす（AttributeError で落ちない。PR #3501 codex P2）
+    # cargo の非 JSON 行・オブジェクト以外は読み飛ばす（AttributeError で落ちない）
     if not isinstance(o, dict):
         continue
     t = o.get("target")
@@ -346,11 +346,11 @@ BIN_AFTER="$OUT/bench-fandhe-3613-${GATE}-after-${LABEL}"
 
 # セル（arm × task × mode）の JSONL 行数を数える。読み取り不能は空文字（呼び出し側が
 # 不足扱いにする）。round 対応（各 round で各セル +1 行）の検証と、比較前の
-# 5 件検証で共用する（PR #2448 codex P1 指摘）。
+# 5 件検証で共用する。
 # gemm は size ごとに別セルのため、第 4 引数 size を指定した場合はその size に限って数える
 # （省略時は size を問わない。train／infer は単一形状）。
 # 行がオブジェクトでない・size が bool を除く int でない・mode が str でない場合は python が
-# 非ゼロ終了し空文字を返す（呼び出し側が不足＝判定不能として扱う。PR #3501 codex P2）。
+# 非ゼロ終了し空文字を返す（呼び出し側が不足＝判定不能として扱う）。
 count_cell_rows() { # count_cell_rows <arm> <task> <mode> [size] -> 行数 | (空)
   local f="$OUT/results-${1}-${LABEL}-${DEVICE}-${2}.jsonl" sz="${4:-}"
   [[ -f "$f" ]] || return 0
@@ -426,7 +426,7 @@ DEFAULT_LOAD_GATE=8.0
 LOAD_GATE=${AB_LOAD_GATE:-$DEFAULT_LOAD_GATE}
 # RULE.txt が正式系列の条件とする閾値は 3.0 固定。AB_LOAD_GATE で緩和した系列は
 # 「通過」と記録せず、適用閾値とともに参考系列（reference）としてログへ明記する
-# （PR #2016 codex-review 指摘。事前登録規則とログの通過判定を一致させる）。
+# （事前登録規則とログの通過判定を一致させる）。
 RULE_LOAD_GATE=$DEFAULT_LOAD_GATE
 if [[ ! "$LOAD_GATE" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   echo "error: AB_LOAD_GATE must be numeric (got: $LOAD_GATE)" >&2
@@ -485,7 +485,7 @@ fi
 : >"$TORCH_OUT"
 # PyTorch は記録専用（RULE.txt §7「判定には使わない」）。PyTorch の計測失敗は SME/NEON 本体の
 # ANY_FAILED・$SKIP・終了コードへ伝えず、専用カウンタ TORCH_FAILED と専用ログ $TORCH_FAIL_LOG にだけ
-# 記録する（PR #3501 codex P2。PyTorch だけの失敗で P-RUNAB が不成立になり総合判定が undetermined へ
+# 記録する（PyTorch だけの失敗で P-RUNAB が不成立になり総合判定が undetermined へ
 # 落ちるのを防ぐ）。行形式は `torch round=<r> task=<task> size=<n> : <stderr 末尾>` で、最後に
 # `torch_failed_total=<n>` を 1 行だけ書く。aggregate.py がこのログを厳格に読み、PyTorch 欠損の注記へ回す。
 TORCH_FAILED=0
@@ -527,11 +527,10 @@ for run_i in $(seq 1 "$ROUNDS"); do
 done
 
 # 比較レポート・エラーログの名前にも LABEL を含め、別 LABEL の再実行が前系列の
-# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持。
-# PR #2016 codex-review 指摘）
+# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持）
 # 比較前に全セル（arm × task × mode）がちょうど ROUNDS 件であることを検証する。
 # 不足・過剰があれば当該 task は判定不能として比較へ進まず非ゼロ終了する
-# （少標本の中央値で非後退判定が出るのを防ぐ。PR #2448 codex P1 指摘）。
+# （少標本の中央値で非後退判定が出るのを防ぐ）。
 for task in gemm train infer; do
   CELLS_OK=1
   for arm in ${ARMS}; do
@@ -562,10 +561,10 @@ for task in gemm train infer; do
   # ADOPT／REJECT に数えず停止）。compare_gemm_ab.py --require-checksum-exact は性能後退と
   # checksum 不一致を同じ終了コード 3 で返し区別できないため、比較の前に JSONL から
   # セル（mode × size）ごとに before・after 全行の checksum が数値かつ完全一致であることを
-  # 確認し、不一致・欠損・検査不能なら比較へ進まず FAIL として停止する（fail-closed。PR #2451 codex P1 指摘）。
+  # 確認し、不一致・欠損・検査不能なら比較へ進まず FAIL として停止する（fail-closed）。
   # 行がオブジェクトでない・識別フィールド（device／mode は str、size は bool を除く int）の型が
   # 不正・checksum が非有限の行は「入力構造不正」を出して exit 2 とし、AttributeError／TypeError
-  # の素の例外で落とさない（下の分岐で checksum 不一致〈FAIL〉とは区別し判定不能として停止する。PR #3501 codex P2）。
+  # の素の例外で落とさない（下の分岐で checksum 不一致〈FAIL〉とは区別し判定不能として停止する）。
   CK_BAD="$(python3 -c '
 import json, math, sys
 dev = sys.argv[1]
@@ -632,8 +631,8 @@ print(", ".join(bad))
     # （evaluate_cell の status != ok・欠測セル・per-run 比の算出不能はいずれも 3 に畳まれる）。
     # checksum は上で独立確認済み。3 を無条件に REJECT 相当の正常判定として扱うと RULE.txt が
     # 区別する undetermined を REJECT と誤認するため、比較レポートのセル別状態を検査し、
-    # 「判定不能」行があれば性能判定とは独立に undetermined として記録し非ゼロ終了へ伝播する
-    # （PR #2464 codex P1 指摘）。2 = 入力不正・空データ、それ以外（python 起動失敗等）は
+    # 「判定不能」行があれば性能判定とは独立に undetermined として記録し非ゼロ終了へ伝播する。
+    # 2 = 入力不正・空データ、それ以外（python 起動失敗等）は
     # 比較処理自体の失敗であり、判定結果と区別して非ゼロ終了へ伝播する。
     echo "compare pair=${PAIR_NAME} task=$task exit=$COMPARE_EXIT" | tee -a "$OUT/compare-exit-3613-${GATE}-${DEVICE}-${LABEL}.log"
     case "$COMPARE_EXIT" in
