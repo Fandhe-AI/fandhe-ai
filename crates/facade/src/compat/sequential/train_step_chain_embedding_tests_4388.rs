@@ -23,7 +23,7 @@
 //! # 範囲外
 //! CUDA（#4506）・Metal（#4517）の実機テストは `#[ignore]` の `mod cuda`・`mod metal`。ROCm は未実装
 //! （既定の `Unsupported`。決定記録 §14）。`fit_on` は CUDA・Metal とも Embedding を受理し、ROCm では
-//! 拒否する（本ファイルの末尾のテスト）。Adam／AdamW の optimizer 入口は
+//! 拒否する（`fit_on_precheck_tests_4375`・本ファイルの末尾のテスト）。Adam／AdamW の optimizer 入口は
 //! `api_surface` が参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。

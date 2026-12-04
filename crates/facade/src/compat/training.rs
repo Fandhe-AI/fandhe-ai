@@ -280,7 +280,8 @@ pub enum Optimizer {
     /// 意味的に合わないため）・カスタム学習 step フック（フックは `&Sequential`〈不変参照〉しか受け取らないため、
     /// trial パラメータを書き込む closure を内部で駆動できない）。`Callback::LrSchedule` は [`Lbfgs::set_lr`] へ
     /// 委譲できるため対応する。空でない param groups との併用は [`Sequential::compile_with_param_groups`] が
-    /// compile 時に拒否する。optimizer 状態の保存・復元は `compat::model_io` が履歴ペアを含めて扱う。
+    /// compile 時に拒否する。`Lbfgs` は `OptimizerStateDict` を実装せず、状態の保存・復元は
+    /// `compat::model_io` が履歴ペアを含めて扱う。
     ///
     /// **line search**: `LbfgsConfig::line_search` に `LbfgsLineSearch::StrongWolfe` を指定できる
     /// （既定は固定ステップの `LbfgsLineSearch::None`。`Lbfgs`／`LbfgsLineSearch` は `crate::optim` から
