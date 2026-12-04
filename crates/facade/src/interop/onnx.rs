@@ -6,7 +6,7 @@
 //! `Var` ではない。勾配は取れない）。学習（autograd）は [`OnnxModel::bind_autograd`]
 //! （[`OnnxAutogradGraph`]。`docs/onnx-autograd-decision.md` §8）を使う。
 //!
-//! **既定はホスト CPU 実行のみ**（`BackendOps`／`Device` 非経由）。[`crate::set_cuda_onnx_gpu_execution_enabled`]／
+//! **既定はホスト CPU 実行のみ**（`BackendOps`／`Device` 非経由・bit 完全に不変）。[`crate::set_cuda_onnx_gpu_execution_enabled`]／
 //! `crate::set_metal_onnx_gpu_execution_enabled`〈macOS 限定 cfg のため非 macOS ビルドでは存在せずリンク化しない〉
 //! の opt-in（既定 OFF）が有効な場合のみ、[`OnnxModel::run`] は `BackendOps` 経由の device 実行
 //! （op 単位。`Unsupported`／`ShapeMismatch` はホストへフォールバック・それ以外のエラーは fail-closed）を試みる
@@ -311,7 +311,7 @@ impl OnnxModel {
     /// [`OnnxModel::output_names`] で取得できる。
     ///
     /// 推論専用（戻り値は [`crate::Tensor`] であり `Var` ではない。学習は
-    /// [`OnnxModel::bind_autograd`] を使う）。**既定はホスト CPU 実行のみ**（`BackendOps`／`Device` 非経由）。
+    /// [`OnnxModel::bind_autograd`] を使う）。**既定はホスト CPU 実行のみ**（`BackendOps`／`Device` 非経由・bit 完全に不変）。
     /// [`crate::set_cuda_onnx_gpu_execution_enabled`]／
     /// `crate::set_metal_onnx_gpu_execution_enabled`（macOS 限定 cfg のため非 macOS ビルドでは存在せずリンク化しない）
     /// の opt-in が有効な場合のみ `BackendOps` 経由の device 実行を試みる
@@ -427,7 +427,7 @@ impl OnnxModel {
     }
 }
 
-/// [`OnnxModel::to_bytes`]／[`OnnxModel::to_path`] の export オプション
+/// [`OnnxModel::to_bytes`]／[`OnnxModel::to_path`] の export オプション。
 /// 内部クレートの `ExportOptions`
 /// （`producer_name`／`graph_name`／`opset_domain` を持つ）を承認済み 2
 /// フィールドのみへ縮小した自己完結型（薄いラッパー原則）。
@@ -466,7 +466,7 @@ impl OnnxExportOptions {
     }
 }
 
-/// [`OnnxModel::from_path_with_limits`] の external data 読み込み予算
+/// [`OnnxModel::from_path_with_limits`] の external data 読み込み予算。
 /// 内部クレートの `ExternalDataOptions` を facade へ
 /// 出さないための自己完結型（薄いラッパー原則・REQ-12。型名に内部型名を
 /// 含めないのは `api_surface.rs` の内部型名検査との整合のため）。
@@ -743,7 +743,7 @@ fn map_graph_error(e: GraphError) -> OnnxError {
         // （`OnnxError::Io` は `std::fs::read` の I/O 失敗も同じ理由で
         // メッセージ以外のコンテキストを持たない設計であり整合する）。
         // OS 由来の失敗は `raw_os_error` から `from_raw_os_error` で復元し、
-        // 利用者が `raw_os_error()` で OS コードを取得できるようにする
+        // 利用者が `raw_os_error()` で OS コードを取得できるようにする。
         // std には kind と OS コードを同時に持たせる
         // コンストラクタがないが、`from_raw_os_error` の kind は std が
         // コードから導出し、元の OS 由来 `io::Error` の `kind()` も同じ

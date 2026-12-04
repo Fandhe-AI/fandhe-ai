@@ -361,6 +361,19 @@ fn measure_train_reuse_step_counters(encode_only: bool) -> (usize, usize, usize)
 ///   `d_input` の GEMM は `BackendOps::gemm`（内部 `ctx.synchronize()` → `download`）経由のままで
 ///   resident 化の対象外（同期境界は層ごとに残る）。MSE forward（`run_mse_loss_f32`）の 2 段リダクションは
 ///   待たずに積み、最後に 1 回だけ `ctx.synchronize()` する。
+/// - **#1690 追記**: MSE forward（`MseLoss::forward` → `MetalBackendOps::mse_loss` → `run_mse_loss_f32`。
+///   `mse_partial_f32`／`mse_finalize_f32` の 2 段リダクション）は 1 step の計測窓に含まれる。旧実装は 2 段それぞれが
+///   `dispatch_sync`（encode + synchronize）で cb・wait を 2 個閉じたが、現行は同じ 2 回の `encode`
+///   （`encode_delta` への寄与は不変）を 1 回の `synchronize()` でまとめるため 1 個へ減り（直前に未 flush の dispatch が
+///   溜まっていても合流するだけで、削減量は常に厳密に 1）、カウンタは 11 / 8 / 8 から 11 / 7 / 7 になる。
+///   2 段目の `alloc_uninit_pooled` は `zero_on_reuse=false` で同期を強制しない。backward 側の `run_mse_backward_f32` も
+///   encode-only 化したが、呼び出し元 `crates/autodiff/src/grad.rs`（`Op::MseLoss` の VJP）が戻り値へ直後に
+///   ホスト即時アクセスする契約のため関数内で自ら `ctx.synchronize()` し、wait は 1→1 のまま削減に寄与しない。
+/// - **#1566 追記（是正版）**: bias 勾配の encode-only 折り込みで bias 用 `upload_into`（L1・L2 各 1 回、計 2 回）自体が
+///   発生しなくなるが、d_weight を d_input の同期点より前へ移した時点（#1563）で既に完全な no-op
+///   （`committed` が空・cb・wait の寄与ゼロ）だったため、11 / 8 / 8 は不変（encode 総数も新規の `ctx.encode` を
+///   増やさないため不変）。L1・L2 とも `layout::classify_2d` の判定は対称（NT）で、「L1 だけ `upload_into` を要する」と
+///   した初版の記述は根拠のない誤りだった。
 ///
 /// これらは上記設計文書から導いた机上の値で、Mac 実機での実測確認は未実施。実測で不一致なら、
 /// 本テストのアサーション値・本コメントを実測値に合わせて更新する（事前登録規則の事後緩和ではなく、
