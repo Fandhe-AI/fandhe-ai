@@ -131,8 +131,8 @@ fn numeric_grad(target_tensor: &Tensor<f32>, perturb: impl Fn(Tensor<f32>) -> f3
 
 // =====================================================================
 // フィクスチャ（B=2, D=3, H=4。決定 12 の数式を候補 A〈合成参照実装〉
-// として直接組み立てる。GRU の `1 − z` は `Var::sub` 未実装〈#1593〉の
-// ため定数葉 `ones`／`neg_ones` で `ones + z*neg_ones` として表現する）。
+// として直接組み立てる。GRU の `1 − z` は `Var::sub` を使わず、定数葉
+// `ones`／`neg_ones` で `ones + z*neg_ones` として表現する）。
 // =====================================================================
 
 const B: usize = 2;
@@ -402,7 +402,7 @@ fn lstm_fixture_data() -> LstmFixtureData {
 }
 
 /// LSTM の候補 A 合成参照実装（決定 5 (ii)・12）。`Var::narrow`
-/// （#1599）が未実装のため、ゲートごとに事前列分割済みの重み・bias
+/// を使わず、ゲートごとに事前列分割済みの重み・bias
 /// （各ゲート用に切り出した `Var`）を受け取る変則版とする。決定 12 の
 /// ごとの独立 GEMM 4 本で合成する（決定 5 (ii)）。
 #[allow(clippy::too_many_arguments)]
@@ -436,8 +436,8 @@ fn lstm_composite_forward_vars<'t>(
 
 /// `[D or H, 4*HID]` の重みを 4 個の `[D or H, HID]` 列ブロックへ分割し、
 /// それぞれをテープへ葉登録する（決定 5 (ii) の候補 A 合成参照実装が
-/// 必要とする「ゲートごとに独立 GEMM」表現。`Var::narrow` 未実装
-/// 〈#1599〉のためホスト側 `Tensor::narrow` で事前分割する）。
+/// 必要とする「ゲートごとに独立 GEMM」表現。`Var::narrow` を使わず
+/// ホスト側 `Tensor::narrow` で事前分割する）。
 fn split_gate_columns<'t>(tape: &'t Tape, full: &Tensor<f32>, gates: usize) -> Vec<Var<'t>> {
     let rows = full.shape()[0];
     let total_cols = full.shape()[1];
@@ -678,8 +678,8 @@ fn gru_fixture_data() -> GruFixtureData {
 }
 
 /// GRU の候補 A 合成参照実装（決定 12。`n = tanh(pre_i_n + r*(h*W_hn +
-/// b_hn))`・`h_t = (1-z)*n + z*h_prev`）。`1 - z` は `Var::sub`〈#1593〉
-/// 未実装のため定数葉 `ones`／`neg_ones`（`z` と同 shape）で表現する
+/// b_hn))`・`h_t = (1-z)*n + z*h_prev`）。`1 - z` は `Var::sub` を使わず
+/// 定数葉 `ones`／`neg_ones`（`z` と同 shape）で表現する
 /// （`ones + z*neg_ones`）。
 #[allow(clippy::too_many_arguments)]
 fn gru_composite_forward_vars<'t>(

@@ -2,9 +2,9 @@
 //!
 //! 各構造体はフィールドを持たないユニット構造体で、`forward` は対応する `Var`
 //! （`crate::var`）の演算メソッドを呼ぶだけの薄いラッパーに徹する（REQ-9「互換 API 層は
-//! 自作コアの上の薄いラッパーに徹する」）。本イシュー時点では共通 `Module` trait は未定義のため、各構造体は
-//! 個別に `forward(&self, input: &Var<'t>) -> Var<'t>` を公開し、`compat::Sequential` が
-//! レイヤーの並びの一要素として呼ぶ想定。
+//! 自作コアの上の薄いラッパーに徹する」）。各構造体は
+//! 個別に `forward(&self, input: &Var<'t>) -> Var<'t>` を公開し、`nn/module.rs` の共通 `Module` trait
+//! 実装がそれを包む（`compat::Sequential` はレイヤーの並びの一要素として `Module` 経由で呼ぶ）。
 //!
 //! - [`Softmax`]／[`LogSoftmax`]: 既存の行カーネル（`BackendOps::softmax`／`log_softmax`）へ接続する。
 //!   `CrossEntropyLoss` は log-softmax → NLL を 1 個の融合オペ（`tape::Op::CrossEntropyLoss`）で実装し、

@@ -3,8 +3,9 @@
 //! **facade 公開状況**: `Var::max_pool3d`／`Var::avg_pool3d`（本モジュールの自由関数への 1 行委譲）は
 //! 公開済み（`docs/autodiff-pool3d-ops-decision.md` §12.1。委譲本体は `crates/facade/tests/api_surface.rs` の
 //! `var_phase4_ops_methods_are_thin_delegations` が固定）。モジュール自体は再エクスポートしない。
-//! facade の `Sequential::add_*` は未公開で保留継続であり、`crates/facade/src/lib.rs` の
-//! `Pool3dOpsHoldDoctestGuard` と `api_surface.rs` の否定ガードが機械的に固定する。
+//! `Sequential::add_max_pool3d`／`add_avg_pool3d` も公開済み（`docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3）。
+//! 未公開と決めた名前は `crates/facade/src/lib.rs` の `Pool3dOpsHoldDoctestGuard` と `api_surface.rs` の
+//! 否定ガードが機械的に固定する。
 //!
 //! **PyTorch 相当**: [`max_pool3d`] は `F.max_pool3d(x, k, s, p, d, ceil_mode=False, return_indices=True)`
 //! （値 `Var` と索引 `Tensor<i32>`）、[`avg_pool3d`] は `F.avg_pool3d(x, k, s, p, ceil_mode=False,

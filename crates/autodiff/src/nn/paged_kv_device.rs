@@ -13,7 +13,8 @@
 //! - 追記・attention の実体は `BackendOps::paged_kv_append_tracked`／
 //!   `paged_attention_forward_tracked`（CPU・CUDA・Metal。`tensor-core`）。本型は
 //!   `ops` を持たず、毎回 `&Tape` を受けて `tape.ops()` を使う（`DeviceParamStore` と同型）
-//! - Tape 入口（`StatefulAttention::forward_paged` 等）と facade 公開は #3112。ここでは
+//! - Tape 入口は `StatefulAttention::forward_paged` 等、facade 公開は `fandhe_ai::nn::kv_cache`
+//!   （`Tape::new_paged_kv_cache`・`Tape::paged_attention_forward`）。本型は
 //!   `Tensor`（非追跡）を受けるので `requires_grad` な `Var` は構造的に受けない
 //!
 //! # 同期点（1 ステップに 1 回）
@@ -64,7 +65,8 @@ use crate::tape::Tape;
 /// 1 層ぶんのデバイス常駐ページ化 KV キャッシュ（K-3）。多層は `Vec<PagedKvCache>`。
 ///
 /// `Clone` は実装しない（デバイスバッファの複製は明示的な設計判断が要るため。
-/// K-1 のスナップショット退避に相当する用途は #3112 で扱う）。
+/// K-1 のスナップショット退避に相当する複製は提供しない。論理状態〔ブロック表〕だけを
+/// crate 内の `snapshot_table` で退避する）。
 #[derive(Debug)]
 pub struct PagedKvCache {
     device: Device,

@@ -3,8 +3,10 @@
 //! **facade 公開状況**: `Var::local_response_norm`（本関数への 1 行委譲メソッド）は facade へ公開済み
 //! （モジュール自体は再エクスポートしない。公開形は `docs/autodiff-lrn-weight-reparam-decision.md` §12.1）。
 //! 層 struct `nn::LocalResponseNorm` と `Sequential::add_local_response_norm` も公開済み。
-//! `add_weight_norm`／`add_spectral_norm` は保留で、`crates/facade/src/lib.rs` の
-//! `LrnWeightReparamHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の否定ガードが固定する。
+//! weight_norm／spectral_norm の層への結線は `Sequential::parametrize_weight_norm`／`parametrize_spectral_norm`
+//! で公開済みで、`add_weight_norm`／`add_spectral_norm` という名前は採用していない。未公開と決めた名前は
+//! `crates/facade/src/lib.rs` の `LrnWeightReparamHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の
+//! 否定ガードが固定する。
 //!
 //! **経路**: ① パラメータ（`size >= 1`・`alpha`／`beta`／`k` 有限）・rank・確保サイズの検査（実体化・
 //! tape 操作より前。エラー時に孤児ノードを残さない）→ ② 入力の実体化 → ③ `BackendOps::lrn_forward`

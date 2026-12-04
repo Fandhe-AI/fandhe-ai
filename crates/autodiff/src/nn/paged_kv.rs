@@ -360,14 +360,14 @@ impl BlockTable {
 
 /// 1 層ぶんの CPU 参照ページ化 KV キャッシュ（K-3。設計 §2）。
 ///
-/// デバイス版 `PagedKvCache`（#3111）の期待値を作るホスト実装。名前を
-/// `…Reference` にして、デバイス版の名前は #3111／#3112 に残している。
+/// デバイス版 `PagedKvCache`（`paged_kv_device`）の期待値を作るホスト実装。名前を
+/// `…Reference` にして、デバイス版の名前 `PagedKvCache` と区別している。
 /// `Clone` は全ページをコピーする（O(S)）。K-1 の案 (i)（スナップショット
 /// 退避）と同じ使い方ができる。
 ///
-/// 巻き戻し [`PagedKvCacheReference::rewind_to`] の facade への公開形は
-/// #3112 が決める。`KvCache` の巻き戻しは #3095／#3096 の決定どおり非公開の
-/// `kv_rewind` のままで、本型はそれに干渉しない。
+/// 本型は巻き戻し [`PagedKvCacheReference::rewind_to`] を含め facade へ公開しない
+/// （`fandhe_ai::nn::kv_cache` のモジュール doc「公開しないもの」）。`KvCache` の巻き戻しは
+/// 非公開の `kv_rewind` のままで、本型はそれに干渉しない。
 #[derive(Debug, Clone)]
 pub struct PagedKvCacheReference {
     config: PagedKvCacheConfig,

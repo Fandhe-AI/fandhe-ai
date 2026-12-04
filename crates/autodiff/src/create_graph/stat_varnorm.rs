@@ -36,8 +36,10 @@
 //!
 //! # 拒否条件（fail-closed。保証範囲は §27.3 と同じ書き方）
 //!
-//! - **入口**（[`validate_stat_varnorm`]。子テープへ書く前）: `Var`／`Std`／`L2`／`PNorm` の入力に
-//!   `±inf` がある（NaN は伝播させるので通す。#3767 の承認）。`L1` は `±inf` も NaN も受理する
+//! - **入口**（[`validate_stat_varnorm`]。子テープへ書く前）: `Var`／`Std`／`L2`／`PNorm`／`MatrixNorm`
+//!   の入力に `±inf` がある（NaN は伝播させるので通す。#3767 の承認）。`Var`／`Std` は
+//!   `n <= correction`（自由度不足）も拒否する。`MatrixNorm` は ord が `Fro`／`One`／`Inf`／`Nuc`／
+//!   `Spectral` 以外なら拒否する。`L1` は `±inf` も NaN も受理する
 //!   （構造が 3 分岐の `where_cond` で `inf` に触れず、NaN は 1 階と同じく符号 0 になる）。
 //!   未知の `VectorNormOrd` は拒否する。`Var` は `x_i − x_0` が f32 で有限であることと
 //!   `n·max|x_i − x_0| < 2^125`（`Mean` の f32 部分和）を要求する。なお `pnorm_vjp` の
