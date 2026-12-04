@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
 """Mac mini の PyTorch MPS の MLP train 1 step を区間に分けて測る診断（イシュー #4154）。
 
+## 位置づけ
+
 M-MTL-TRN（Mac mini・train Metal・相手は PyTorch MPS）の窓は、`docs/perf/logs/lowlayer-diagnosis-2026-09-12/bench_py.py`
 の `Torch.train_step` を 1 step ずつ計った中央値である。この窓には「host が op ごとに MPS を呼んで GPU へ仕事を出す時間」
 「GPU の実行と完了待ち」「`loss.item()` の同期と Python 側の固定費」が全部入っている。本スクリプトは窓を区間に分ける。
-fandhe 側の内訳（`docs/compat-resident-train-step-decision.md` §17.6）と同じ定義で比べるため、時計が揃う wall の
+fandhe 側の内訳（`docs/compat-resident-train-step-decision.md` §17.6・#3612）と同じ定義で比べるため、時計が揃う wall の
 3 区間（発行 I・待ち S・残差 R）を主軸とし、MPS イベントの GPU span は補助（別の時計）として分離して記録する。
 **bench_py.py・相手側ベンチ・判定規則・fandhe 本体は変えない**。bench_py.py は `--bench-py` で受け取り、RULE.txt に固定した
 sha256 と一致したものだけを importlib で読み、`mlp_init`／`Torch`／`LR`／`TRAIN_STEPS`／`TRAIN_WARMUP` を再利用する。
 
-呼び出し元: Mac mini の venv-torch 上で `docs/perf/logs/diag-0140-m-mtl-trn-4154/run_round.sh` が env → measure（split・event・floor）
-を起動し、同ディレクトリの `aggregate_4154.py` が厳格パースして判定する。CI で動くのは torch／numpy 不要の部分だけ
-（`torch_mps_train_diag_test.py`・`--self-test`）。実機（MPS）経路は Linux で検証できない。
+## 呼び出し元
 
-サブコマンド:
+- Mac mini の venv-torch 上で `docs/perf/logs/diag-0140-m-mtl-trn-4154/run_round.sh` が env → measure（split・event・floor）を起動する。
+- 結果は `docs/perf/logs/diag-0140-m-mtl-trn-4154/aggregate_4154.py` が厳格パースして判定する。
+- CI で動くのは torch／numpy 不要の部分だけ（`torch_mps_train_diag_test.py`・`--self-test`）。実機（MPS）経路は Linux で検証できない。
+
+## サブコマンド
+
   env     --bench-py PATH --out F.json
   measure --bench-py PATH --arm split|event|floor --run K --out F.jsonl
   --self-test
 
-腕の分離（摂動を混ぜない）:
+## 腕の分離（摂動を混ぜない）
+
 - `split`: step 本体（forward・`autograd.grad`・SGD 更新）を出し終えた時刻 t1 と、`torch.mps.synchronize()` が返った時刻 t2 を
   wall で取る。I = t1 - t0、S = t2 - t1。`loss.item()` は計時の外（窓の `.item()` は同期後なので読み出しだけ）。
 - `event`: step の前後で `torch.mps.Event(enable_timing=True)` を record し GPU の span を取る。区間の終端は `e1.record()` の
@@ -33,7 +39,9 @@ sha256 と一致したものだけを importlib で読み、`mlp_init`／`Torch`
 - `floor`: 何も積まない同期と、1 要素 add + `.item()` の往復（同期の固定費の下限）。往復の `.item()` は直前に出した add
   （その時点で積まれている唯一の作業）の結果を待つので、待ちが区間内の GPU 作業をすべて覆う。
 
-安全面: 外部コマンドは起動しない。パス・シンボルは引数や環境変数から組み立てない。出力ファイルが既にあれば上書きせず停止する。
+## 安全面
+
+外部コマンドは起動しない。パス・シンボルは引数や環境変数から組み立てない。出力ファイルが既にあれば上書きせず停止する。
 """
 import argparse
 import hashlib
@@ -460,7 +468,7 @@ def self_test_loops():
     per = ["record", "forward", "sgd", "record", "synchronize", "item", "elapsed_time"]
     assert ft.q.log == per * 3, ft.q.log
     assert len(spans) == 2 and len(walls) == 2 and last == 0.5 and all(abs(v - 2e-4) < 1e-15 for v in spans)
-    # e1 の後を loss.item() で待つ実装は、このモックで未完了読みとして止まる。
+    # 旧実装（e1 の後を loss.item() で待つ）はこのモックで未完了読みとして止まる（回帰の確認）。
     ft = _FakeTorch()
     e0, e1 = ft.mps.Event(enable_timing=True), ft.mps.Event(enable_timing=True)
     e0.record()

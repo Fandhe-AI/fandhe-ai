@@ -1,11 +1,11 @@
 # shellcheck shell=sh
-# Mac mini（<metal-node>）の各計測プロセスを他ジョブの前提ゲートで前後から挟む関数群（source 専用）。
+# イシュー #4160: Mac mini（<metal-node>）の各計測プロセスを他ジョブの前提ゲートで前後から挟む関数群（source 専用）。
 # 役割: orchestrate_macmini.sh（docs/perf/logs/metal-steel-large-n-ab-macmini-4160/）と
 #   run_ab_steel_large_n_gemm_metal.sh から source され、計測プロセスの前に「他ジョブが CLEAN かつ load1 < 閾値」を
 #   同じループで待ち、後に他ジョブの有無を 1 回確かめる。判定そのものは docs/perf/logs/macmini-foreign-job-gate/foreign_job_gate.py
-#   （本スクリプトは変えず呼ぶだけ。FOREIGN_GATE にその絶対パスを渡す）。hw-lock を取らない他ジョブが
-#   計測と重なると load1 では検出できないため、各 round を前提ゲートで前後から挟む。ゲートは厳しくする方向にだけ変える。
-#   load1 の閾値・待ちの上限（30 秒間隔×60 回＝30 分）は呼び出し元のまま。
+#   （本スクリプトは変えず呼ぶだけ。FOREIGN_GATE にその絶対パスを渡す）。経緯: 2026-11-10 に hw-lock を取らない他ジョブが
+#   計測と重なり load1 では検出できなかった（#4151・#4153・#4154。所有者指示「各 round を他ジョブの前提ゲートで前後から挟む。
+#   ゲートは厳しくする方向にだけ変える」）。load1 の閾値・待ちの上限（30 秒間隔×60 回＝30 分）は呼び出し元の既存のまま。
 # 記録の文法: 呼び出し元の load ゲートのログ（`<label> gate=<status> ...`。aggregate.py が読む）に乗せる。通過は従来と同じ
 #   `gate=pass` の 1 行のまま、通過以外だけ `gate=timeout|invalid|unavailable` に `reason=...` を足す。終了後の FOREIGN は同じ label の
 #   `gate=invalid reason=foreign-after` を足す。部分系列で続ける経路は作らない（記録して続けるのは既存の GATE-TIMEOUT／GATE-INVALID と同じ。
