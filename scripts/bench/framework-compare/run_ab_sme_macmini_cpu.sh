@@ -10,7 +10,6 @@
 # それぞれ `[patch.crates-io.fandhe-ai]` path patch した 2 本の `bench-fandhe` を 5 round・round 単位で
 # 起動順を反転して交互実行し、同じ round の中で PyTorch（bench_py.py）も測る。
 # セルは gemm N=512/1024/2048 と train／infer（size=64）の fresh/reuse（10 セル）。
-# after 腕は計測専用 checkout で、main の定数は変更しない。
 # 機構発火（SME が実際に動くこと）の前提確認は orchestrate_macmini.sh の P-R0／P-TREE が担う。
 # macOS 標準の bash 3.2 で動くこと（変数は ${VAR} 形式・mapfile／連想配列を使わない・jq に依存しない）。
 # 判定規則（実測前に固定）: `docs/perf/logs/sme-macmini-3176/RULE.txt`。
