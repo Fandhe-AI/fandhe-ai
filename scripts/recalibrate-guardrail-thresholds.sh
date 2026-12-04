@@ -6,7 +6,7 @@
 #
 # 呼び出し元: 人間・runtime-builder が手動で実行する（CI・Makefile には組み込まない。
 # defect-injected な change.patch を実際に適用してビルド・テストする経路のため、通常 CI ジョブに
-# 混入させない。ci.md・coding-rust.md の「実機依存分離」と同じ精神）。
+# 混入させない。ci.md・coding-rust.md の「実機依存分離」）。
 #
 # 再実測の対象範囲（悉皆ではない。docs/guardrail-threshold-recalibration.md「再実測の対象範囲」節・
 # docs/guardrail-recalibration/v2-measured-signals.json「not_remeasured」節に理由を記録済み）:
@@ -30,9 +30,9 @@
 #   bash scripts/recalibrate-guardrail-thresholds.sh
 #
 # 出力: $WORKDIR のパスと各シグナルの実測値を標準出力に表示する。記録は呼び出し側が
-# docs/guardrail-recalibration/v2-measured-signals.json へ手動で反映する（JSON を自動生成
-# せず、出力を無検証でコミットしない。security.md A08「取り込み判断の根拠を追跡可能にする」
-# と同じ理由で、人間の目視確認を経てから記録する）。
+# docs/guardrail-recalibration/v2-measured-signals.json へ手動で反映する（JSON は自動生成せず、
+# 出力を無検証でコミットしない。security.md A08「取り込み判断の根拠を追跡可能にする」と同じ理由で、
+# 人間の目視確認を経てから記録する）。
 
 set -euo pipefail
 

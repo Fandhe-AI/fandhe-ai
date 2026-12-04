@@ -3,9 +3,8 @@
 # self-hosted runner の逆戻り防止を fail-closed で検査する呼び出し面（イシュー #472）。
 # `.github/workflows/` の全ジョブは runs-on: ubuntu-latest が前提
 # （.claude/rules/ci.md「runner（GitHub ホステッド既定）」節）で、self-hosted の再導入を
-# 機械的に検知する。既存の契約検査パターン（scripts/check-forbidden-deps.sh: 単一ソースの
-# スクリプト + scripts/testdata/ fixture + self-test サブコマンド + ci.yml ジョブと Makefile
-# の共用）に従う。
+# 機械的に検知する。契約検査パターン（scripts/check-forbidden-deps.sh と同じ: 単一ソースの
+# スクリプト + scripts/testdata/ fixture + self-test + ci.yml ジョブと Makefile の共用）に従う。
 #
 # 検査本体は scripts/check-workflow-runner-policy.py（python3 標準ライブラリのみ・自前 YAML
 # サブセットパーサー）。grep/パターン照合ではなく実 YAML パーサーを採るのは、テキスト照合では

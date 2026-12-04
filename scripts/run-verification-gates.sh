@@ -3,14 +3,14 @@
 # AI 自律メンテナンス検証ゲート（`docs/spec/04-requirements.md` の「検証済み AI 自律
 # メンテナンス検証ゲート」節〈前提条件節〉、REQ-1 非機能要件「CI/CD への統合」節
 # 「REQ-3〜REQ-6 のガードレール（build/test/clippy/bench）は CI 上で自動実行可能な構成と
-# すること」）を実行する単一ソース（TASK-6.1c・docs/spec/05-tasks.md、イシュー #199）。
+# すること」）を実行する単一ソース（TASK-6.1c・docs/spec/05-tasks.md）。
 # 節見出しを一次の参照点とする（行番号は spec 更新で変動しうる）。
 #
 # 4 ゲートの定義（spec 準拠）:
 #   1. build  : `cargo build`（型検査）
 #   2. test   : `cargo test --release`（回帰テスト・数値精度検証）
 #   3. clippy : `cargo clippy --all-targets -- -D warnings`（静的解析）
-#   4. bench  : 性能回帰検出相当（v2 では計測系を bench-harness へ付け替え済み。
+#   4. bench  : 性能回帰検出相当（計測系は bench-harness。
 #               REQ-3 注記・docs/guardrail-self-repair-cli.md 1.4 節）
 #
 # 既存 test ジョブ（ci.yml。`cargo test --workspace --all-features`・debug ビルド）とは

@@ -4,10 +4,10 @@
 # （TASK-1.7d・docs/spec/05-tasks.md、イシュー #35）。
 #
 # 背景: backend-cuda は cudarc の dynamic-loading feature による無条件依存＋動的ロード方式
-# （PoC-v2-3・PoC-v2-5）を採用しており、「CUDA toolkit 非搭載環境でもビルドは成立し、
-# 実行時のみ toolkit を要求する」契約である（crates/backend-cuda/src/lib.rs 冒頭コメント）。
-# この契約は runner に toolkit が導入されると暗黙に検証されなくなるため、本スクリプトで
-# 「非搭載であること自体」を機械検査し、CI の build-no-cuda-toolkit ジョブで assert する。
+# を採用しており、「CUDA toolkit 非搭載環境でもビルドは成立し、実行時のみ toolkit を要求する」
+# 契約である（crates/backend-cuda/src/lib.rs 冒頭コメント）。runner に toolkit が導入されると
+# この契約が暗黙に検証されなくなるため、「非搭載であること自体」を機械検査し、CI の
+# build-no-cuda-toolkit ジョブで assert する。
 #
 # 呼び出し元:
 #   - .github/workflows/ci.yml の build-no-cuda-toolkit ジョブ（self-test → assert の順で呼ぶ）
