@@ -1,7 +1,7 @@
 //! facade `fandhe_ai::inference::generate_speculative` のサンプリング版（`TopK`／`Temperature`）の
 //! 決定的シード結合テスト。判定契約の正は設計記録 `docs/facade-speculative-decoding-batching-design.md`
-//! §20.5（C1〜C6）・§20.6（分布検定は契約外）・§25.2（RNG 消費順）。autodiff 側のユニットテストと
-//! `crates/autodiff/tests/nn_generate_speculative.rs`（C2）が持つ契約を、本ファイルは
+//! §20.5（C1〜C6）・§20.6（分布検定は契約外）・§25.2（RNG 消費順）。autodiff 側のユニットテストが C1・C3〜C6 を、
+//! `crates/autodiff/tests/nn_generate_speculative.rs` が C2 を済ませており、本ファイルは同じ契約を
 //! **facade の公開面だけ**（`fandhe_ai::…`）で固定する。内部クレートは import しない。
 //!
 //! # 判定方式（新しい数値判定を作らない）

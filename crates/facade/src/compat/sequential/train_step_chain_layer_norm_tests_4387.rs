@@ -23,9 +23,9 @@
 //!
 //! # 範囲外
 //! CUDA・Metal の実機比較は本ファイルの `cuda`・`metal` モジュール（`#[ignore]`）。ROCm は未実装
-//! （既定の `Unsupported`。決定記録 §14）。`fit_on` の E1 は LayerNorm を CPU だけで受理し、CUDA・Metal は
-//! 解除済み（`fit_on_precheck_tests_4375`・`training/fit_on_seq_layers_tests_4495`）。P5 の公開入口
-//! （`init_device_param_store`）の拒否は不変。Adam／AdamW の optimizer 入口は
+//! （既定の `Unsupported`。決定記録 §14）。`fit_on` の E1 は LayerNorm を CPU だけで受理する
+//! （`fit_on_precheck_tests_4375`・`training/fit_on_seq_layers_tests_4495`）。CUDA の `fit_on` 解放は済み
+//! （`fit_on_precheck_tests_4375`）、Metal も解除済み。P5 の公開入口（`init_device_param_store`）の拒否は不変。Adam／AdamW の optimizer 入口は
 //! `api_surface` が参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
