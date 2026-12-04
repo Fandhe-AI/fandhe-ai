@@ -1,40 +1,28 @@
-//! `fandhe_ai_autodiff::indexing_ops`（イシュー #2148。モジュール自体は facade から
-//! 再エクスポートされず、`Var::advanced_indexing`／`index_put`／`index_put_` の
-//! 1 行委譲メソッドとしてのみ facade 公開済み〈#2518〉。
-//! `crates/autodiff/src/indexing_ops.rs` モジュール doc 参照）
-//! のバックエンド間 parity テスト（`reduce_ops_backend_parity.rs` と
-//! 同型）。
+//! `fandhe_ai_autodiff::indexing_ops`（モジュール自体は facade から再エクスポートされず、
+//! `Var::advanced_indexing`／`index_put`／`index_put_` の 1 行委譲メソッドとしてのみ facade 公開済み。
+//! `crates/autodiff/src/indexing_ops.rs` モジュール doc 参照）のバックエンド間 parity テスト
+//! （`reduce_ops_backend_parity.rs` と同型）。
 //!
-//! 委譲メソッドは同じ経路を通るが、本テストは `fandhe_ai_autodiff::indexing_ops::*`
-//! を直接 use する（facade の dev
-//! 依存に `fandhe-ai-autodiff` が既に含まれている）。
+//! 委譲メソッドは同じ経路を通るが、本テストは `fandhe_ai_autodiff::indexing_ops::*` を直接 use する
+//! （facade の dev 依存に `fandhe-ai-autodiff` が既に含まれている）。
 //!
-//! 網羅表（`matrix_ops_backend_parity.rs` の教訓: 代表 1 演算で他を
-//! 代替しない）:
+//! 網羅表（代表 1 演算で他を代替しない）:
 //! - `advanced_indexing` forward（コピーのみのため bit 完全一致）:
 //!   `cpu_advanced_indexing_forward_bit_matches_naive_reference`
-//! - `index_put`（`accumulate: false`）forward（コピーのみのため bit
-//!   完全一致。重複添字を含む）:
+//! - `index_put`（`accumulate: false`）forward（コピーのみのため bit 完全一致。重複添字を含む）:
 //!   `cpu_index_put_overwrite_forward_bit_matches_naive_reference`
-//! - `index_put`（`accumulate: true`）forward（`ScatterReduce::Add` の
-//!   `f64` 決定的集約契約）:
+//! - `index_put`（`accumulate: true`）forward（`ScatterReduce::Add` の `f64` 決定的集約契約）:
 //!   `cpu_index_put_accumulate_forward_matches_naive_reference`
-//! - 3 演算の backward（重複添字あり・なし × R 空・非空）:
-//!   `cpu_indexing_backward_matches_naive_reference`
-//! - `NaN`／`inf` の payload が [`advanced_indexing`] のコピー経路で
-//!   保たれること: `cpu_advanced_indexing_preserves_nan_payload`
-//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os =
-//!   "macos")` 限定〉／`tape_for(Device::Cuda(0))` で同じ経路を CPU
-//!   tape と比較）: 上記と対称に `cuda_*`／`metal_*` という接頭辞で置く。
-//!   forward（`advanced_indexing`／`index_put` 両 `accumulate`）に加え、
-//!   backward（`Op::Gather`／`Op::Scatter` の VJP。重複添字による
-//!   `scatter_add` を含む）も `*_indexing_backward_matches_cpu_reference`
-//!   として同じ接頭辞で置く（codex-review 指摘・PR #2267。forward の
-//!   みでは新しい合成経路が使う VJP が実機で比較されない）。
+//! - 3 演算の backward（重複添字あり・なし × R 空・非空）: `cpu_indexing_backward_matches_naive_reference`
+//! - `NaN`／`inf` の payload が [`advanced_indexing`] のコピー経路で保たれること:
+//!   `cpu_advanced_indexing_preserves_nan_payload`
+//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉／`tape_for(Device::Cuda(0))` で
+//!   同じ経路を CPU tape と比較）: 上記と対称に `cuda_*`／`metal_*` という接頭辞で置く。forward
+//!   （`advanced_indexing`／`index_put` 両 `accumulate`）に加え、backward（`Op::Gather`／`Op::Scatter` の VJP。
+//!   重複添字による `scatter_add` を含む）も `*_indexing_backward_matches_cpu_reference` として置く
+//!   （forward のみでは新しい合成経路が使う VJP が実機で比較されないため）。
 //!
-//!   実機（DGX Spark GB10／Apple Silicon）への到達手段が本エージェント
-//!   実行環境にないため未実施のまま Mac／GB10 セッションへ申し送る
-//!   （`docs/perf/logs/indexing-inplace-2148/README.md`）。
+//!   実機（DGX Spark GB10／Apple Silicon）では未実施で、`docs/perf/logs/indexing-inplace-2148/README.md` へ申し送る。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

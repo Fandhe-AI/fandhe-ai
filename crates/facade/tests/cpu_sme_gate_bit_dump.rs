@@ -1,54 +1,34 @@
-//! イシュー #2049: `SME_PRODUCTION_ENABLED`（`crates/backend-cpu/src/
-//! gemm_blis/mod.rs`。既定 `true`〈#3231 で一度 `true`、#3232 の GB10 REJECT で `false` へ戻し、#4156 ADOPT・#4165 で再度 `true`。GB10 は SME 非搭載で NEON のまま〉。aarch64 SME `fmopa` マイクロ
-//! カーネルを `GemmDriverVariant::TwoDDynamic` へ形状条件付きで結線
-//! するかどうかの単一 const ゲート。`TWO_D_DYNAMIC_PRODUCTION_ENABLED`・
-//! `thread_limit::BIG_CORE_LIMIT_ENABLED` と同型のロールバック機構
-//! （同ファイル doc comment 参照）で、採否記録は
-//! `docs/perf/cpu-gemm-sme-fmopa-microkernel.md`）の on/off で CPU 側
-//! 出力が bit 完全一致することを、2 ツリー（ON = main、OFF = 定数 1 行を `false` にしたツリー。
-//! `docs/perf/logs/sme-default-on-3231/off-arm.patch` は #4165 以降の main には当たらない）で本ファイルを実行し
-//! 標準出力を diff することで確認する診断用テスト。
+//! `SME_PRODUCTION_ENABLED`（`crates/backend-cpu/src/gemm_blis/mod.rs`。aarch64 SME `fmopa` マイクロ
+//! カーネルを `GemmDriverVariant::TwoDDynamic` へ形状条件付きで結線するかどうかの単一 const ゲート。
+//! 既定 `true`。GB10 は SME 非搭載で NEON のまま）の on/off で CPU 側出力が bit 完全一致することを、
+//! 2 ツリー（ON = main、OFF = 定数 1 行を `false` にしたツリー。`docs/perf/logs/sme-default-on-3231/off-arm.patch`
+//! は現在の main には当たらない）で本ファイルを実行し標準出力を diff して確認する診断用テスト。
+//! `TWO_D_DYNAMIC_PRODUCTION_ENABLED`・`thread_limit::BIG_CORE_LIMIT_ENABLED` と同型のロールバック機構
+//! （同ファイル doc comment 参照）で、採否記録は `docs/perf/cpu-gemm-sme-fmopa-microkernel.md`。
 //!
-//! `RAYON_NUM_THREADS`（未設定・1・2・4・8）を変えた実行でも出力 bit が同一
-//! であることの確認手順は `docs/perf/logs/sme-default-on-3231/README.md`。
+//! `RAYON_NUM_THREADS`（未設定・1・2・4・8）を変えた実行でも出力 bit が同一であることの確認手順は
+//! `docs/perf/logs/sme-default-on-3231/README.md`。
 //!
-//! **本ファイル単体では `SME_PRODUCTION_ENABLED` を切り替えない**
-//! （常に checkout 済みのツリーの値のまま実行される）。GB10 実機での
-//! before/after 2 ツリー比較手順は
-//! `docs/perf/logs/cpu-gemm-sme-fmopa-1587/gb10/run_bitdump.sh` を
-//! 参照。
+//! **本ファイル単体では `SME_PRODUCTION_ENABLED` を切り替えない**（常に checkout 済みのツリーの値のまま
+//! 実行される）。GB10 実機での before/after 2 ツリー比較手順は
+//! `docs/perf/logs/cpu-gemm-sme-fmopa-1587/gb10/run_bitdump.sh` を参照。
 //!
-//! # 対象ラベル（`docs/perf/cpu-gemm-sme-fmopa-microkernel.md` §5.4.2
-//! 「正誤（PR #2016 レビュー指摘による再分類）」の層別 GEMM 形状表を
-//! 根拠に選定。`sme_shape_eligible(m_total, n, k)` は `m_total >= 256
-//! && n >= 256 && k >= 64`）:
+//! # 対象ラベル（`docs/perf/cpu-gemm-sme-fmopa-microkernel.md` §5.4.2 の層別 GEMM 形状表に基づく。
+//! `sme_shape_eligible(m_total, n, k)` は `m_total >= 256 && n >= 256 && k >= 64`）:
 //!
-//! - **`gemm512`／`gemm1024`／`gemm2048`**（到達形状。gemm cpu タスクの
-//!   正方形状 `m=n=k`）: [`fandhe_ai::tape_for`]`(Device::Cpu)` 上の
-//!   `Var::matmul`（NN・rank 2）で `CpuBackendOps::gemm` →
-//!   `gemm_blis_parallel_with_transpose` → `dispatch_two_d_dynamic` へ
-//!   到達する。512/1024/2048 はいずれも `m=n=k` が `SME_MIN_M/N=256`・
-//!   `SME_MIN_K=64` を上回るため 3 形状とも SME 到達（§5.4.2 表の
-//!   `min>=512 かつ k>=512` は R4 採用候補 2 組いずれにも含まれる）。
-//! - **`train.step<s>.{loss,grad<p>,param<p>}`**（到達形状。train
-//!   size=64 の reuse 経路）: MLP 784→256（ReLU）→10・バッチ 64 を
-//!   `DeviceParamStore`（`Sequential::forward_resident`）で 3 step
-//!   学習する。L1 の d_weight GEMM（TN・`fill_resident_weight_grad` →
-//!   `gemm_fp32_strict_into` → `gemm_blis_parallel_tn` →
-//!   `dispatch_two_d_dynamic`）は `(m, n, k) = (784, 256, 64)` で
-//!   `sme_shape_eligible` を満たす（§5.4.2 表「L1 d_weight」行）。
-//!   L1 forward・L2 forward／d_weight／d_input はいずれも非到達
-//!   （同表の他行）だが、`param_grads_to_host`／
-//!   `sync_device_param_store_to_host` の戻り値は全パラメータ・全勾配
-//!   を含むため、本テストは到達・非到達の両方の演算結果を跨いだ
-//!   bit 一致を一括で検証する。
-//! - **`infer`**（非到達対照。同表「infer forward」行）: 同じ MLP 形状
-//!   （バッチ 64）を `fandhe_ai::compat::Sequential::predict`
-//!   （tape 不要経路。`CpuBackendOps` 固定・`Linear`→`ReLU` の
-//!   `gemm_bias_act` 融合を含む）で 1 回推論する。forward の `m`
-//!   （バッチ数 64）が `SME_MIN_M=256` を下回るため、ゲートの値に
-//!   関わらず常に非 SME 経路（既存 `NeonKernel`）が選ばれる想定の
-//!   非到達対照。
+//! - **`gemm512`／`gemm1024`／`gemm2048`**（到達形状。正方形状 `m=n=k`）: [`fandhe_ai::tape_for`]`(Device::Cpu)`
+//!   上の `Var::matmul`（NN・rank 2）で `CpuBackendOps::gemm` → `gemm_blis_parallel_with_transpose` →
+//!   `dispatch_two_d_dynamic` へ到達する。3 形状とも `SME_MIN_M/N=256`・`SME_MIN_K=64` を上回る。
+//! - **`train.step<s>.{loss,grad<p>,param<p>}`**（到達形状。train size=64 の reuse 経路）: MLP 784→256（ReLU）→10・
+//!   バッチ 64 を `DeviceParamStore`（`Sequential::forward_resident`）で 3 step 学習する。L1 の d_weight GEMM
+//!   （TN・`fill_resident_weight_grad` → `gemm_fp32_strict_into` → `gemm_blis_parallel_tn` →
+//!   `dispatch_two_d_dynamic`）は `(m, n, k) = (784, 256, 64)` で `sme_shape_eligible` を満たす。L1 forward・
+//!   L2 forward／d_weight／d_input は非到達だが、`param_grads_to_host`／`sync_device_param_store_to_host` は
+//!   全パラメータ・全勾配を含むため、到達・非到達の両方を跨いだ bit 一致を一括で検証する。
+//! - **`infer`**（非到達対照）: 同じ MLP 形状（バッチ 64）を `fandhe_ai::compat::Sequential::predict`
+//!   （tape 不要経路。`CpuBackendOps` 固定・`Linear`→`ReLU` の `gemm_bias_act` 融合を含む）で 1 回推論する。
+//!   forward の `m`（バッチ数 64）が `SME_MIN_M=256` を下回るため、ゲートの値に関わらず常に非 SME 経路
+//!   （既存 `NeonKernel`）が選ばれる想定。
 //!
 //! 出力行形式は `out[<label>][<i>].bits=0x........`（1 要素 1 行。
 //! `{:#010x}` = "0x" + 0 パディング 8 桁の小文字 16 進）。
@@ -62,8 +42,7 @@
 //!   -- --ignored --nocapture --exact dump_cpu_sme_gate_bits
 //! ```
 //!
-//! # 期待行数の内訳（`EXPECTED_TOTAL_LINES` としてテスト内で算出・
-//! 自己検証する）
+//! # 期待行数の内訳（`EXPECTED_TOTAL_LINES` としてテスト内で算出・自己検証する）
 //!
 //! - `gemm512`: 512 * 512 = 262,144
 //! - `gemm1024`: 1024 * 1024 = 1,048,576

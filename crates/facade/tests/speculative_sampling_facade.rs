@@ -1,8 +1,7 @@
 //! facade `fandhe_ai::inference::generate_speculative` のサンプリング版（`TopK`／`Temperature`）の
-//! 決定的シード結合テスト（イシュー #3102・親 #3099）。判定契約の正は設計記録
-//! `docs/facade-speculative-decoding-batching-design.md` §20.5（C1〜C6）・§20.6（分布検定は契約外）・
-//! §25.2（RNG 消費順）。#3101 が autodiff 側のユニットテストで C1・C3〜C6 を、
-//! `crates/autodiff/tests/nn_generate_speculative.rs` で C2 を済ませており、本ファイルは同じ契約を
+//! 決定的シード結合テスト。判定契約の正は設計記録 `docs/facade-speculative-decoding-batching-design.md`
+//! §20.5（C1〜C6）・§20.6（分布検定は契約外）・§25.2（RNG 消費順）。autodiff 側のユニットテストが C1・C3〜C6 を、
+//! `crates/autodiff/tests/nn_generate_speculative.rs` が C2 を済ませており、本ファイルは同じ契約を
 //! **facade の公開面だけ**（`fandhe_ai::…`）で固定する。内部クレートは import しない。
 //!
 //! # 判定方式（新しい数値判定を作らない）
@@ -22,8 +21,7 @@
 //! # 隔離
 //!
 //! C2（グローバル RNG 非消費）はプロセス共有の RNG を観測するため、別テストバイナリに置き、
-//! かつファイル内の全テストが `GLOBAL_RNG_LOCK` を取って直列化する
-//! （`compat_sequential_dropout_embedding_bag.rs` の教訓と同型）。
+//! かつファイル内の全テストが `GLOBAL_RNG_LOCK` を取って直列化する。
 //!
 //! 乱数は独立した `Generator`（xorshift64*。非暗号）で、生成 token をセキュリティ用途に使わない（OWASP A02）。
 //! CPU のみで動き、外部通信・実機・ファイル入出力は無い。実機（CUDA／Metal）の logits 突合は

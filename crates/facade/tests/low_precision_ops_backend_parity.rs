@@ -1,39 +1,31 @@
-//! `fandhe_ai_autodiff::low_precision_ops`（イシュー #2628。facade 非公開の
-//! ため `fandhe_ai_autodiff::low_precision_ops::*` を直接 use する。
-//! `crates/autodiff/src/low_precision_ops.rs` モジュール doc 参照）の
-//! バックエンド parity テスト（`docs/autodiff-low-precision-op-extension-
-//! decision.md` §3.5 の P1・P6）。
+//! `fandhe_ai_autodiff::low_precision_ops`（facade 非公開のため `fandhe_ai_autodiff::low_precision_ops::*` を
+//! 直接 use する。`crates/autodiff/src/low_precision_ops.rs` モジュール doc 参照）のバックエンド parity テスト
+//! （`docs/autodiff-low-precision-op-extension-decision.md` §3.5 の P1・P6）。
 //!
 //! 属性なし（実 CPU `fandhe_ai::tape()`）:
-//! - **P1**: 6 Op × {F16, Bf16} の forward が、実 `CpuBackendOps` の f32 演算で
-//!   組んだ丸めオラクル `round(f32_op(round(x)))` と bit 一致する
-//!   （`TypedOps<f16/bf16>` の CPU 実装は「f32 昇格 → f32 カーネル → 1 回丸め」）。
-//! - **非有限出力**: f16 の表現範囲超過は符号付き `inf`、NaN 入力は NaN へ
-//!   伝播する（`compare` へは渡さない別テスト。`inf` は符号一致・NaN は
-//!   クラス一致で突合）。
+//! - **P1**: 6 Op × {F16, Bf16} の forward が、実 `CpuBackendOps` の f32 演算で組んだ丸めオラクル
+//!   `round(f32_op(round(x)))` と bit 一致する（`TypedOps<f16/bf16>` の CPU 実装は
+//!   「f32 昇格 → f32 カーネル → 1 回丸め」）。
+//! - **非有限出力**: f16 の表現範囲超過は符号付き `inf`、NaN 入力は NaN へ伝播する（`compare` へは渡さない
+//!   別テスト。`inf` は符号一致・NaN はクラス一致で突合）。
 //!
-//! `#[ignore]`（P6。`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉／
-//! `tape_for(Device::Cuda(0))` と CPU tape の同一 dtype・有限出力の突合）:
-//! 実機（DGX Spark GB10／Apple Silicon）へ到達できない環境では未実測のまま
-//! `docs/perf/logs/low-precision-ops-2628/README.md` へ申し送る。**P6 の不一致は
-//! 「判定不能」にせず通常の parity 失敗として扱う**（P4 の第三者比較対象と
-//! 異なり同一 dtype 同士・自実装同士の比較のため。tolerance は不変）。
+//! `#[ignore]`（P6。`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉／`tape_for(Device::Cuda(0))` と
+//! CPU tape の同一 dtype・有限出力の突合）: 実機（DGX Spark GB10／Apple Silicon）へ到達できない環境では
+//! 未実測のまま `docs/perf/logs/low-precision-ops-2628/README.md` へ申し送る。**P6 の不一致は「判定不能」に
+//! せず通常の parity 失敗として扱う**（同一 dtype 同士・自実装同士の比較のため。tolerance は不変）。
 //!
-//! `#[ignore]` の大形状診断（#2994。`cuda_low_precision_matmul_large_shape_report`）:
-//! f16 の大形状 matmul が CUDA の Tensor Core 経路（`mma.sync`）に乗る形状を
-//! CPU と突き合わせ、形状ごとの 4 指標と ulp 分布を記録する。**記録専用**で
-//! 統一複合判定の fail 数は assert しない（tolerance 緩和ではない。扱いの提案は
-//! README に書く）。
+//! `#[ignore]` の大形状診断（`cuda_low_precision_matmul_large_shape_report`）: f16 の大形状 matmul が CUDA の
+//! Tensor Core 経路（`mma.sync`）に乗る形状を CPU と突き合わせ、形状ごとの 4 指標と ulp 分布を記録する。
+//! **記録専用**で統一複合判定の fail 数は assert しない（tolerance 緩和ではない。扱いの提案は README に書く）。
 //!
-//! `#[ignore]` の非後退ゲート（#3617。`cuda_low_precision_matmul_f16_nonzero_fail_shapes_do_not_regress`）:
-//! 上記の診断は記録専用のため、f16 が `f16:Mma` 経路に乗り統一複合判定で fail≠0 となる
-//! 3 形状（512³・1024³・256×256×1024）は後退しても検出できない。この 3 形状だけを
-//! `crates/backend-cuda/tests/common/parity_baseline.rs` の
-//! `ParityPath::FacadeLowPrecisionMatmulF16` 行（baseline 非後退方式。判定は
-//! `assert_no_parity_regression` をそのまま使い複製しない）で検査する。
-//! 厳密ゼロ fail が成立する 5 形状・bf16・tolerance 定数は不変。
-//! 構造テスト `facade_f16_low_precision_baselines_cover_exactly_the_approved_shapes`
-//! は GPU 不要で CI でも走り、fixture の形状集合が承認範囲と一致することを固定する。
+//! `#[ignore]` の非後退ゲート（`cuda_low_precision_matmul_f16_nonzero_fail_shapes_do_not_regress`）:
+//! 診断は記録専用のため、f16 が `f16:Mma` 経路に乗り統一複合判定で fail≠0 となる 3 形状
+//! （512³・1024³・256×256×1024）は後退しても検出できない。この 3 形状だけを
+//! `crates/backend-cuda/tests/common/parity_baseline.rs` の `ParityPath::FacadeLowPrecisionMatmulF16` 行
+//! （baseline 非後退方式。判定は `assert_no_parity_regression` をそのまま使い複製しない）で検査する。
+//! 厳密ゼロ fail が成立する 5 形状・bf16・tolerance 定数は不変。構造テスト
+//! `facade_f16_low_precision_baselines_cover_exactly_the_approved_shapes` は GPU 不要で CI でも走り、
+//! fixture の形状集合が承認範囲と一致することを固定する。
 
 // 共有 fixture をクレート外から取り込む（`crates/backend-cuda/src/gemm.rs` の
 // 同型の `#[path]` 取り込みが前例。判定ロジックを facade 側へ複製しないため）。

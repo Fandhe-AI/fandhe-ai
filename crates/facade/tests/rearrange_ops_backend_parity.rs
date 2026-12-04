@@ -1,52 +1,36 @@
-//! `fandhe_ai_autodiff::rearrange_ops`（イシュー #2143。`Var::flip` 等の
-//! facade 公開は #2511。`crates/autodiff/src/rearrange_ops.rs` モジュール
-//! doc 参照）のバックエンド間 parity テスト（`bool_ops_backend_parity.rs`・
+//! `fandhe_ai_autodiff::rearrange_ops`（`Var::flip` 等として facade 公開。`crates/autodiff/src/rearrange_ops.rs`
+//! モジュール doc 参照）のバックエンド間 parity テスト（`bool_ops_backend_parity.rs`・
 //! `unique_backend_parity.rs` と同型）。
 //!
-//! `rearrange_ops` モジュール自体は facade から再エクスポートされない
-//! （`Var` の委譲メソッドとしてのみ公開）ため、本テストは自由関数
-//! `fandhe_ai_autodiff::rearrange_ops::*` を直接 use する（facade の dev
-//! 依存に `fandhe-ai-autodiff` が既に含まれている。委譲メソッドは同一経路）。
+//! `rearrange_ops` モジュール自体は facade から再エクスポートされない（`Var` の委譲メソッドとしてのみ公開）ため、
+//! 本テストは自由関数 `fandhe_ai_autodiff::rearrange_ops::*` を直接 use する（facade の dev 依存に
+//! `fandhe-ai-autodiff` が既に含まれている。委譲メソッドは同一経路）。
 //!
-//! 本ファイルの契約は `repeat`／`tile`／`flip`／`roll` の 4 演算 ×
-//! {forward, backward} × {CPU vs NaiveOps, CUDA vs CPU, Metal vs CPU}
-//! の全セルを埋めることであり、以下の関数名は網羅表と一対一対応する
-//! （イシュー #2143 レビュー指摘・PR #2256 codex-review 2 巡の指摘は
-//! いずれも「関数名・doc が謳う対象と実際に実行する演算がずれている」
-//! 類型のため、以後の変更ではこの一対一対応を崩さないこと）。
+//! 本ファイルの契約は `repeat`／`tile`／`flip`／`roll` の 4 演算 × {forward, backward} ×
+//! {CPU vs NaiveOps, CUDA vs CPU, Metal vs CPU} の全セルを埋めることであり、以下の関数名は網羅表と
+//! 一対一対応する。関数名・doc が謳う対象と実際に実行する演算をずらさないこと。
 //!
-//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と
-//!   `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
+//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
 //!   - forward 全 4 種 bit 完全一致: `cpu_forward_matches_naive_reference`
-//!   - forward `NaN` payload 保存 全 4 種:
-//!     `cpu_forward_preserves_nan_bits`
-//!   - `flip`／`roll` backward bit 完全一致（各入力要素への寄与が
-//!     常に 1 つのため）: `cpu_flip_roll_backward_bit_matches_naive_
-//!     reference`
-//!   - `repeat`／`tile` backward（scatter-add。`fandhe_ai_backend_cpu::
-//!     parity::assert_parity` による REQ-2 統一複合判定）:
-//!     `cpu_repeat_tile_backward_matches_naive_reference_within_
-//!     tolerance`
-//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os =
-//!   "macos")` 限定〉／`tape_for(Device::Cuda(0))` で同じ経路を CPU
-//!   tape と比較）:
-//!   - forward 全 4 種 bit 完全一致:
-//!     `metal_forward_matches_cpu_reference`／
+//!   - forward `NaN` payload 保存 全 4 種: `cpu_forward_preserves_nan_bits`
+//!   - `flip`／`roll` backward bit 完全一致（各入力要素への寄与が常に 1 つのため）:
+//!     `cpu_flip_roll_backward_bit_matches_naive_reference`
+//!   - `repeat`／`tile` backward（scatter-add。`fandhe_ai_backend_cpu::parity::assert_parity` による
+//!     REQ-2 統一複合判定）: `cpu_repeat_tile_backward_matches_naive_reference_within_tolerance`
+//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉／`tape_for(Device::Cuda(0))` で
+//!   同じ経路を CPU tape と比較）:
+//!   - forward 全 4 種 bit 完全一致: `metal_forward_matches_cpu_reference`／
 //!     `cuda_forward_matches_cpu_reference`
 //!   - `flip`／`roll` backward bit 完全一致（CPU 側の同型カバレッジは
 //!     `cpu_flip_roll_backward_bit_matches_naive_reference`）:
-//!     `metal_flip_roll_backward_matches_cpu_reference`／
-//!     `cuda_flip_roll_backward_matches_cpu_reference`
-//!   - `repeat`／`tile` backward（scatter-add 合算順序が GPU 側で自明
-//!     でないため `assert_parity` 比較。README の「期待結果」節と対応。
-//!     CPU 側の同型カバレッジは `cpu_repeat_tile_backward_matches_
-//!     naive_reference_within_tolerance`）:
-//!     `metal_repeat_tile_backward_matches_cpu_reference`／
-//!     `cuda_repeat_tile_backward_matches_cpu_reference`
+//!     `metal_flip_roll_backward_matches_cpu_reference`／`cuda_flip_roll_backward_matches_cpu_reference`
+//!   - `repeat`／`tile` backward（scatter-add 合算順序が GPU 側で自明でないため `assert_parity` 比較。
+//!     README の「期待結果」節と対応。CPU 側の同型カバレッジは
+//!     `cpu_repeat_tile_backward_matches_naive_reference_within_tolerance`）:
+//!     `metal_repeat_tile_backward_matches_cpu_reference`／`cuda_repeat_tile_backward_matches_cpu_reference`
 //!
-//!   実機（DGX Spark GB10／Apple Silicon）への到達手段が本エージェント
-//!   実行環境にないため未実施のまま Mac／GB10 セッションへ申し送る
-//!   （`docs/perf/logs/shape-repeat-tile-flip-roll-2143/README.md`）。
+//!   実機（DGX Spark GB10／Apple Silicon）では未実施で、
+//!   `docs/perf/logs/shape-repeat-tile-flip-roll-2143/README.md` へ申し送る。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

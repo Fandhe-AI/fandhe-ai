@@ -1,45 +1,23 @@
-//! `Var::conv1d`（`Var::conv2d` の reshape 併合。イシュー #1765・設計
-//! `docs/conv-ops-design.md` §2／§8）の facade 到達経路（既存 `Var`
-//! 再エクスポート経由。新規 `pub use`／`pub fn` は追加していない）の
+//! `Var::conv1d`（`Var::conv2d` の reshape 併合。設計 `docs/conv-ops-design.md` §2／§8）の facade 到達経路
+//! （既存 `Var` 再エクスポート経由。新規 `pub use`／`pub fn` は追加していない）の
 //! 受け入れ条件対応テスト（`conv2d_backend_parity.rs` と同型）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と
-//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`）で forward／
-//!   backward を bit 同一で突き合わせる（`conv1d` 自体は
-//!   `contiguous`／`reshape`／`conv2d` への委譲のみで新規カーネルを
-//!   持たないため、`conv2d` 側の im2col／col2im・GEMM の bit 完全
-//!   一致契約がそのまま伝播する）。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` を CPU tape と
-//!   `assert_parity`（REQ-2 複合判定。GEMM 由来の差を許容）で比較する。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`）で
+//!   forward／backward を bit 同一で突き合わせる（`conv1d` 自体は `contiguous`／`reshape`／`conv2d` への
+//!   委譲のみで新規カーネルを持たないため、`conv2d` 側の im2col／col2im・GEMM の bit 完全一致契約が
+//!   そのまま伝播する）。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／`tape_for(Device::Cuda(0))` を
+//!   CPU tape と `assert_parity`（REQ-2 複合判定。GEMM 由来の差を許容）で比較する。
 //!   実機未実測のまま出荷し記入欄を残す。
 //!
-//! **CUDA（イシュー #1767「Conv1d を Conv2d の特化として実装する」）**:
-//! CUDA は #1766 で `BackendOps::im2col`／`col2im` を override 済み
-//! （bit 完全一致契約）で、`conv1d` 自身は #1765 の reshape 併合
-//! （新規 `Op`／`BackendOps`／カーネルなし）のため、CUDA 経路も
-//! `conv2d_backend_parity.rs` と同じく「CUDA im2col（bit 一致）→
-//! CUDA GEMM（REQ-2 複合判定）→ CUDA add → CUDA col2im（bit 一致）」
-//! の合成としてそのまま到達する（本ファイル追記時点でコード変更は
-//! テストのみ・facade 新規公開面なし）。`cuda_conv1d_matches_manual_
-//! reshape_conv2d_bit_exact` は「特化」契約——同一 CUDA tape 上で
-//! `conv1d` と手動 reshape の `conv2d` が同一カーネル・同一形状を
-//! 通るため forward／backward とも bit 完全一致する——を実機で固定
-//! する（`crates/autodiff/tests/conv1d.rs::matches_manual_reshape_
-//! conv2d_bit_exact` の CUDA 版）。
-//!
-//! **Metal（イシュー #1769「Conv1d を Conv2d の特化として実装する」）**:
-//! Metal は #1768 で `BackendOps::im2col`／`col2im` を override 済み
-//! （bit 完全一致契約）で、`conv1d` 自身は #1765 の reshape 併合
-//! （新規 `Op`／`BackendOps`／カーネルなし）のため、Metal 経路も
-//! `conv2d_backend_parity.rs::metal_conv2d_backward_matches_cpu` と
-//! 同じく「Metal im2col（bit 一致）→ Metal GEMM（REQ-2 複合判定）→
-//! add → Metal col2im（bit 一致）」の合成としてそのまま到達する
-//! （本イシュー追記時点でコード変更はテストのみ・facade 新規公開面
-//! なし）。`metal_conv1d_matches_manual_reshape_conv2d_bit_exact` は
-//! CUDA 版と同じ「特化」契約を Metal 実機で固定する。実機（Apple
-//! Silicon）実測は本イシューでは未実施のまま
-//! `docs/perf/logs/metal-conv1d-1769/` へ申し送る。
+//! CUDA・Metal は `BackendOps::im2col`／`col2im` を override 済み（bit 完全一致契約）で、`conv1d` 自身は
+//! reshape 併合（新規 `Op`／`BackendOps`／カーネルなし）のため、`conv2d_backend_parity.rs` と同じく
+//! 「im2col（bit 一致）→ GEMM（REQ-2 複合判定）→ add → col2im（bit 一致）」の合成としてそのまま到達する。
+//! `cuda_conv1d_matches_manual_reshape_conv2d_bit_exact`・`metal_conv1d_matches_manual_reshape_conv2d_bit_exact`
+//! は「特化」契約——同一 tape 上で `conv1d` と手動 reshape の `conv2d` が同一カーネル・同一形状を通るため
+//! forward／backward とも bit 完全一致する——を実機で固定する
+//! （`crates/autodiff/tests/conv1d.rs::matches_manual_reshape_conv2d_bit_exact` の CUDA・Metal 版）。
+//! Metal 実機（Apple Silicon）の実測は未実施で、`docs/perf/logs/metal-conv1d-1769/` へ申し送る。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;

@@ -1,38 +1,33 @@
-//! イシュー #4382: 常駐チェーンの Conv2d（forward・backward〈dX・dW・db〉・SGD 更新）を、**同一デバイス上の
-//! 独立した参照経路（Tape）**と網羅的に比べる facade 側テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md`
-//! §10・§13・§17 の #4382 の節。承認記録〈#4361 の所有者承認〉の判断 2・3）。
+//! 常駐チェーンの Conv2d（forward・backward〈dX・dW・db〉・SGD 更新）を、**同一デバイス上の
+//! 独立した参照経路（Tape）**と網羅的に比べる facade 側テスト（決定記録
+//! `docs/compat-gpu-fit-entry-decision.md` §10・§13・§17 の #4382 の節）。
 //!
 //! # 役割と範囲
-//! - #4380（forward）・#4381（backward・SGD 更新）は代表構成だけを CPU で bit 比較した。本ファイルは
-//!   その残りを埋める: depthwise・中間 groups・1x1・非対称 kernel・stride > kernel・padding ≥ kernel − 1・
-//!   非対称 padding・層ごとの bias 混在・ReLU 全遮断・N の大きい構成・相殺列・非正方入力・特殊値
-//!   （NaN・±inf・±0・非正規化数）。
-//! - 入口は #4381 と同じ（学習は `train_step_device_chain_nodes_with_loss`）。forward の入口呼び出しは #4380 のファイルの
-//!   `chain_forward` に置く（`api_surface` の許可リストを変えないため）。
-//!   学習の比較は #4381 の `compare_on` を共有し、forward の比較だけ本ファイルに置く。
+//! - 代表構成（#4380・#4381）に加え、depthwise・中間 groups・1x1・非対称 kernel・stride > kernel・
+//!   padding ≥ kernel − 1・非対称 padding・層ごとの bias 混在・ReLU 全遮断・N の大きい構成・相殺列・
+//!   非正方入力・特殊値（NaN・±inf・±0・非正規化数）を比べる。
+//! - 学習の入口は `train_step_device_chain_nodes_with_loss`。forward の入口呼び出しは #4380 のファイルの
+//!   `chain_forward` に置く（`api_surface` の許可リストを変えないため）。学習の比較は #4381 の
+//!   `compare_on` を共有し、forward の比較だけ本ファイルに置く。
 //!
-//! # 参照経路（チェーンの部品を一切共有しない）
-//! 非推奨の `register_resident_leaves` → Tape の `Var::conv2d`・`relu`・`mse_loss` →
-//! `backward_device_param_store` → `step_device_param_store`。比較先は同一デバイスの Tape に限り、別の
-//! oracle や新しい tolerance は置かない。
-//!
-//! # 判定（承認記録 判断 2）
-//! CPU はすべて `Cmp::BitExact`（NaN のみクラス一致）。**bit 不一致が出ても `BitOrComposite` へ切り替えない**
-//! （止めて所有者へ戻す）。tolerance・REQ-2 の判定式・baseline は変えない。
-//!
-//! # 空振り防止
-//! `check` は NaN 同士を一致とみなすため、特殊値のケースは `Stats::finite`（両側とも有限だった要素数）の
-//! 下限を assert する。比較そのものの感度は `*_is_sensitive_*` で確かめる。
+//! # 参照経路・判定
+//! - 参照は非推奨の `register_resident_leaves` → Tape の `Var::conv2d`・`relu`・`mse_loss` →
+//!   `backward_device_param_store` → `step_device_param_store`。チェーンの部品を一切共有せず、
+//!   比較先は同一デバイスの Tape に限る（別の oracle・新しい tolerance は置かない）。
+//! - CPU はすべて `Cmp::BitExact`（NaN のみクラス一致）。**bit 不一致が出ても `BitOrComposite` へ
+//!   切り替えず**止めて所有者へ戻す。tolerance・REQ-2 の判定式・baseline は変えない。
+//! - `check` は NaN 同士を一致とみなすため、特殊値のケースは `Stats::finite`（両側とも有限だった要素数）の
+//!   下限を assert する。比較そのものの感度は `*_is_sensitive_*` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! CUDA の Conv2d forward（#4502）・backward（dW・db・dX。#4503）と Metal の Conv2d forward（#4513）・
-//! backward（#4514）は実装済みで、**forward の同一デバイス比較**（`cuda_conv_chain_forward_matches_tape_bitwise`・
+//! CUDA の Conv2d forward・backward（dW・db・dX）と Metal の Conv2d forward・backward は実装済みで、
+//! **forward の同一デバイス比較**（`cuda_conv_chain_forward_matches_tape_bitwise`・
 //! `metal_conv_chain_forward_matches_tape_bitwise`）と、**学習の同一デバイス比較**
 //! （`cuda_conv_chain_training_matches_tape_bitwise`・`metal_conv_chain_training_matches_tape_bitwise`）を
 //! CPU と同じケース表で行う（実機・`#[ignore]`）。**Metal 実機での実行結果はまだない**（#4520 で測る）。
 //! **CUDA は GB10 での実行結果がまだない**（#4509 で測る）。ROCm の Conv2d 常駐部品は未実装。部品を実装したら、
-//! 対応するテストを Tape 参照との比較へ置き換える。bit 不一致が出た構成を `BitOrComposite` へ切り替えるかどうかは、実機で測った
-//! うえで所有者（CUDA は #4509）が判断し、本ファイルでは切り替えない。
+//! 対応するテストを Tape 参照との比較へ置き換える。bit 不一致が出た構成を `BitOrComposite` へ切り替えるかどうかは、
+//! 実機で測ったうえで所有者（CUDA は #4509）が判断し、本ファイルでは切り替えない。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 
