@@ -1,41 +1,29 @@
-//! Keras 風 `compile()`／`fit()`／`evaluate()` 最小版（イシュー #1761・
-//! 親 #1618・`docs/compat-api-scope.md` §1.2「Keras 風 `Sequential` の層
-//! 追加と `compile()`／`fit()`／`evaluate()`／callbacks の最小版」行）。
+//! Keras 風 `compile()`／`fit()`／`evaluate()` 最小版
+//! （`docs/compat-api-scope.md` §1.2「Keras 風 `Sequential` の層追加と `compile()`／`fit()`／
+//! `evaluate()`／callbacks の最小版」行）。
 //!
-//! `Sequential::bind → forward → loss → backward → trainable_grads →
-//! optimizer.step → apply_parameters` という定型（`sequential.rs`
-//! モジュール doc の doctest・`tests/compat_sequential_train.rs`）を
-//! `compile`／`fit`／`evaluate` の 3 メソッドへ畳み込む。**新規
-//! `Op`／`BackendOps` メソッド／VJP／カーネルは一切追加しない**——
-//! 既存公開 API（`Sequential::bind` 等・[`crate::optim`] の
-//! optimizer・[`crate::data::DataLoader`]・`Var::mse_loss`／
-//! `cross_entropy_loss`）の合成のみで実装する（REQ-9「薄いラッパーに
-//! 徹する」）。
+//! `Sequential::bind → forward → loss → backward → trainable_grads → optimizer.step →
+//! apply_parameters` という定型（`sequential.rs` モジュール doc の doctest・
+//! `tests/compat_sequential_train.rs`）を `compile`／`fit`／`evaluate` の 3 メソッドへ畳み込む。
+//! **新規 `Op`／`BackendOps` メソッド／VJP／カーネルは一切追加しない**。既存公開 API
+//! （`Sequential::bind` 等・[`crate::optim`] の optimizer・[`crate::data::DataLoader`]・
+//! `Var::mse_loss`／`cross_entropy_loss`）の合成のみで実装する（REQ-9「薄いラッパーに徹する」）。
 //!
-//! callbacks（`EarlyStopping`／`ModelCheckpoint`／LR スケジューラ連携）・
-//! `validation_data` は [`Sequential::fit_with_callbacks`]（イシュー
-//! #1763・親 #1618・`super::callbacks`）で実装済み。[`Sequential::fit`]
-//! は引き続き既存契約のまま（`fit_with_callbacks(x, y, config, None,
-//! &mut [])` への委譲）。分類 metrics（accuracy・precision・recall・
-//! F1・confusion matrix）は [`Sequential::fit_with_metrics`]（イシュー
-//! #2072・親 #2059・`super::metrics`）で実装済み。`DataLoader` を直接
-//! 受ける `fit` 入口は対象外のまま（`docs/compat-callbacks-design.md`
-//! §8 参照）。
+//! callbacks（`EarlyStopping`／`ModelCheckpoint`／LR スケジューラ連携）・`validation_data` は
+//! [`Sequential::fit_with_callbacks`]（`super::callbacks`）で実装済み。[`Sequential::fit`] は
+//! `fit_with_callbacks(x, y, config, None, &mut [])` への委譲。分類 metrics（accuracy・precision・
+//! recall・F1・confusion matrix）は [`Sequential::fit_with_metrics`]（`super::metrics`）で実装済み。
+//! `DataLoader` を直接受ける `fit` 入口は対象外のまま（`docs/compat-callbacks-design.md` §8 参照）。
 //!
-//! `PrefetchDataLoader` で学習バッチを先読みする入口 [`Sequential::fit_with_prefetch`]
-//! （イシュー #2605・親 #2603）は [`Sequential::fit_with_metrics`] と bit 一致する
-//! 追加入口で、他の入口との合成は提供しない。
+//! `PrefetchDataLoader` で学習バッチを先読みする入口 [`Sequential::fit_with_prefetch`] は
+//! [`Sequential::fit_with_metrics`] と bit 一致する追加入口で、他の入口との合成は提供しない。
 //!
-//! **カスタム学習 step フック（イシュー #2184・親 #2131・#2568）について**:
-//! [`Sequential::run_fit`] の既定バッチ処理を丸ごと差し替える内部
-//! フック（`CustomStepHook`）を、公開入口
-//! [`Sequential::fit_with_train_step`]（Keras `Model.train_step()` 相当。
-//! 公開型は [`TrainStepFn`]／[`TrainStepOptimizer`]／[`TrainStepOutput`]）
-//! として facade へ公開済み（`docs/compat-train-step-hook-decision.md`
-//! §8.1 の確定形）。既存 3 入口（[`Sequential::fit`]／
-//! [`Sequential::fit_with_callbacks`]／[`Sequential::fit_with_metrics`]）は
-//! いずれもフック `None` で `Sequential::run_fit` へ委譲するため挙動は
-//! 変わらない。
+//! **カスタム学習 step フック**: [`Sequential::run_fit`] の既定バッチ処理を丸ごと差し替える内部フック
+//! （`CustomStepHook`）を、公開入口 [`Sequential::fit_with_train_step`]（Keras `Model.train_step()` 相当。
+//! 公開型は [`TrainStepFn`]／[`TrainStepOptimizer`]／[`TrainStepOutput`]）として facade へ公開済み
+//! （`docs/compat-train-step-hook-decision.md` §8.1 の確定形）。既存 3 入口（[`Sequential::fit`]／
+//! [`Sequential::fit_with_callbacks`]／[`Sequential::fit_with_metrics`]）はいずれもフック `None` で
+//! `Sequential::run_fit` へ委譲するため挙動は変わらない。
 
 use super::progress::{StderrLineWriter, emit_epoch_line, format_epoch_line};
 
@@ -278,36 +266,25 @@ pub enum Optimizer {
     /// LAMB（layer-wise adaptive、イシュー #1744・親 #1610）。LR
     /// スケジューラ非対応（本 enum doc 参照）。
     Lamb(LambConfig),
-    /// L-BFGS（closure・strong Wolfe line search。イシュー #2197・親
-    /// #2172。2026-09-27 所有者承認〈#2172 コメント〉で本 variant・
-    /// `LbfgsConfig` の facade 再エクスポート・`compile()`/`fit()` 統合を
-    /// 実装した）。
+    /// L-BFGS（closure・strong Wolfe line search）。
     ///
-    /// 他 6 者と異なり、`fandhe_ai_autodiff::nn::optim::Lbfgs` は
-    /// 「パラメータ列 → `(損失, 勾配列)`」を返す closure を内部で複数回
-    /// 評価する形（1 step あたり勾配評価 1 回を前提とする既存 optimizer
-    /// とは API 形状が異なる。`lbfgs.rs` モジュール doc 参照）。
-    /// `Sequential::run_fit`（内部専用。facade 公開 API ではない）は
-    /// この variant のみ既定バッチ処理（`forward → backward →
-    /// optimizer.step`）を迂回し、専用ヘルパー `lbfgs_batch_step` へ
-    /// 分岐する（本ファイル「L-BFGS（closure 駆動 optimizer）」節参照）。
+    /// 他 6 者と異なり、`fandhe_ai_autodiff::nn::optim::Lbfgs` は「パラメータ列 → `(損失, 勾配列)`」を返す
+    /// closure を内部で複数回評価する形（1 step あたり勾配評価 1 回を前提とする既存 optimizer とは
+    /// API 形状が異なる。`lbfgs.rs` モジュール doc 参照）。`Sequential::run_fit`（内部専用。facade 公開 API ではない）は
+    /// この variant のみ既定バッチ処理（`forward → backward → optimizer.step`）を迂回し、専用ヘルパー
+    /// `lbfgs_batch_step` へ分岐する（本ファイル「L-BFGS（closure 駆動 optimizer）」節参照）。
     ///
     /// **非対応の組み合わせ（いずれも fail-closed に `InvalidArgument`）**:
-    /// [`Sequential::compile_with_amp`]（AMP。損失スケーリングが closure
-    /// 複数回評価と両立しないため）・`FitConfig` の `accumulate_steps >
-    /// 1`（勾配累積のウィンドウ処理が closure ベースの outer step と
-    /// 意味的に合わないため）・カスタム学習 step フック（フックは
-    /// `&Sequential`〈不変参照〉しか受け取らないため、trial パラメータを
-    /// 書き込む closure を内部で駆動できない）。`Callback::LrSchedule`
-    /// は [`Lbfgs::set_lr`] へ委譲できるため対応する。`OptimizerStateDict`
-    /// （#2304）・param groups（#2173）は facade 側がいずれも別途保留中
-    /// のため、本 variant 固有の追加対応は不要（保留解除時に横断対応
-    /// する）。
+    /// [`Sequential::compile_with_amp`]（AMP。損失スケーリングが closure 複数回評価と両立しないため）・
+    /// `FitConfig` の `accumulate_steps > 1`（勾配累積のウィンドウ処理が closure ベースの outer step と
+    /// 意味的に合わないため）・カスタム学習 step フック（フックは `&Sequential`〈不変参照〉しか受け取らないため、
+    /// trial パラメータを書き込む closure を内部で駆動できない）。`Callback::LrSchedule` は [`Lbfgs::set_lr`] へ
+    /// 委譲できるため対応する。`OptimizerStateDict`（#2304）・param groups（#2173）は facade 側がいずれも
+    /// 別途保留中のため、本 variant 固有の追加対応は不要（保留解除時に横断対応する）。
     ///
-    /// **line search**: `Lbfgs`／`LbfgsLineSearch` は #2502 で facade
-    /// （`crate::optim`）から公開済みのため、`LbfgsConfig::line_search` に
-    /// `LbfgsLineSearch::StrongWolfe` を指定できる（既定は固定ステップの
-    /// `LbfgsLineSearch::None`。`crate::optim` モジュール doc「L-BFGS」節）。
+    /// **line search**: `LbfgsConfig::line_search` に `LbfgsLineSearch::StrongWolfe` を指定できる
+    /// （既定は固定ステップの `LbfgsLineSearch::None`。`Lbfgs`／`LbfgsLineSearch` は `crate::optim` から
+    /// 公開済み。`crate::optim` モジュール doc「L-BFGS」節）。
     Lbfgs(LbfgsConfig),
     /// Adadelta（Zeiler 2012。`torch.optim.Adadelta` 相当。イシュー #3839・
     /// 設計 #3757。承認 #3769）。`LrSchedule`・param groups・AMP・EMA/SWA と
@@ -365,20 +342,18 @@ pub enum Verbosity {
     Epoch,
 }
 
-/// `fit()` の構成（Keras `fit(epochs=, batch_size=, shuffle=)` の
-/// サブセット）。
+/// `fit()` の構成（Keras `fit(epochs=, batch_size=, shuffle=)` のサブセット）。
 ///
-/// **`shuffle` の既定値（`false`）について**: Keras `fit` の既定
-/// `shuffle=True` とは異なり、[`fandhe_ai_tensor_core::data::
-/// DataLoaderConfig::new`] と同じ「既定でサンプル順序のシャッフルにグローバル RNG
-/// を消費しない」側へ揃えた（Dropout など学習時に乱数を使う層は別で、`shuffle = false`
-/// でも消費する）（`docs/compat-fit-evaluate-design.md` 参照）。Keras
-/// 相当にしたい呼び出し元は [`Self::shuffle`]`(true)` を明示する。
+/// **`shuffle` の既定値（`false`）について**: Keras `fit` の既定 `shuffle=True` とは異なり、
+/// [`fandhe_ai_tensor_core::data::DataLoaderConfig::new`] と同じ「既定でサンプル順序のシャッフルに
+/// グローバル RNG を消費しない」側へ揃えた（Dropout など学習時に乱数を使う層は別で、`shuffle = false`
+/// でも消費する）（`docs/compat-fit-evaluate-design.md` 参照）。Keras 相当にしたい呼び出し元は
+/// [`Self::shuffle`]`(true)` を明示する。
 ///
 /// # 既定値（`FitConfig::default()`）
 ///
-/// イシュー #4352（承認 #4350。`docs/facade-handson-usability-decision.md` §4）。
-/// `FitConfig::default() == FitConfig::new(1, 32)` で、各項目は次のとおり。
+/// `FitConfig::default() == FitConfig::new(1, 32)`（`docs/facade-handson-usability-decision.md` §4）で、
+/// 各項目は次のとおり。
 ///
 /// - `epochs = 1`
 /// - `batch_size = 32`（Keras `fit` の既定に揃えた）
@@ -386,11 +361,10 @@ pub enum Verbosity {
 /// - `drop_last = false`
 /// - `accumulate_steps = 1`
 /// - `validation_split` は未指定（自動分割なし）
-///
-/// フィールドは非公開のため、構造体更新構文（`FitConfig { shuffle: true, ..Default::default() }`）
-/// は下流クレートからは書けない。ビルダーの連鎖で組み立てる。
-///
 /// - `verbose = Verbosity::Silent`（進捗を表示しない。[`FitConfig::verbose`]）
+///
+/// フィールドは非公開のため、構造体更新構文（`FitConfig { shuffle: true, ..Default::default() }`）は
+/// 下流クレートからは書けない。ビルダーの連鎖で組み立てる。
 ///
 /// ```
 /// use fandhe_ai::compat::FitConfig;
@@ -541,26 +515,20 @@ impl FitConfig {
         self
     }
 
-    /// 勾配累積のウィンドウ幅を `n` にする（PyTorch の gradient
-    /// accumulation〈`.grad +=`〉相当。イシュー #2508 で公開。#2180 の
-    /// 実装を `docs/compat-grad-accumulation-decision.md` §5 の承認形で
-    /// 公開した追加 API）。
+    /// 勾配累積のウィンドウ幅を `n` にする（PyTorch の gradient accumulation〈`.grad +=`〉相当。
+    /// 形は `docs/compat-grad-accumulation-decision.md` §5）。
     ///
-    /// `n` 回の backward ごとに 1 回だけ `optimizer.step` を呼ぶ。epoch 末の
-    /// 端数ウィンドウ（`n` に満たないマイクロステップ）も flush する。
-    /// 正規化〈`N` で割る処理〉は行わないため、大バッチ相当にしたい場合は
-    /// 呼び出し元が学習率を `1/N` にする（等価になるのは SGD〈momentum
-    /// なし〉で各ウィンドウのサイズがそろう場合に限る。決定記録 §3）。
+    /// `n` 回の backward ごとに 1 回だけ `optimizer.step` を呼ぶ。epoch 末の端数ウィンドウ
+    /// （`n` に満たないマイクロステップ）も flush する。正規化〈`N` で割る処理〉は行わないため、
+    /// 大バッチ相当にしたい場合は呼び出し元が学習率を `1/N` にする（等価になるのは SGD〈momentum なし〉で
+    /// 各ウィンドウのサイズがそろう場合に限る。決定記録 §3）。
     ///
-    /// 既定は `1` で、既存の `fit` と bit 完全一致する。`n > 1` では optimizer へ渡す
-    /// 累積勾配（累積境界・epoch 末の端数 flush）に NaN／±inf があると、重みなしの `fit`
-    /// 系でも更新前に `InvalidArgument` を返す（f32 加算の overflow がパラメータや
-    /// optimizer 状態を黙って汚染するのを防ぐ。イシュー #2855）。`n == 0` はここでは
-    /// 検査せず（[`Self::new`] の `epochs == 0` と同じ方針）、
-    /// [`Sequential::fit`] 呼び出し時に `AutodiffError::InvalidArgument` を
-    /// 返す。`n > 1` は AMP（`compile_with_amp`）・`Optimizer::Lbfgs`・
-    /// カスタム step フックとの併用を fail-closed で
-    /// `InvalidArgument` として拒否する。
+    /// 既定は `1` で、既存の `fit` と bit 完全一致する。`n > 1` では optimizer へ渡す累積勾配
+    /// （累積境界・epoch 末の端数 flush）に NaN／±inf があると、重みなしの `fit` 系でも更新前に
+    /// `InvalidArgument` を返す（f32 加算の overflow がパラメータや optimizer 状態を黙って汚染するのを防ぐ）。
+    /// `n == 0` はここでは検査せず（[`Self::new`] の `epochs == 0` と同じ方針）、[`Sequential::fit`] 呼び出し時に
+    /// `AutodiffError::InvalidArgument` を返す。`n > 1` は AMP（`compile_with_amp`）・`Optimizer::Lbfgs`・
+    /// カスタム step フックとの併用を fail-closed で `InvalidArgument` として拒否する。
     ///
     /// ```
     /// use fandhe_ai::compat::FitConfig;
@@ -749,21 +717,18 @@ mod fit_config_default_tests {
 }
 
 /// [`Sequential::fit_with_weights`] へ渡すクラス別・サンプル別の損失重み
-/// （Keras `fit(class_weight=, sample_weight=)` 相当。イシュー #2564。
-/// `docs/compat-fit-sample-weighting-decision.md` §11.1）。
+/// （Keras `fit(class_weight=, sample_weight=)` 相当。`docs/compat-fit-sample-weighting-decision.md` §11.1）。
 ///
-/// [`FitConfig`] は `Copy + Eq` を公開契約にしているため、`HashMap` や借用
-/// スライスを持つ重みは別型として切り出した（`fandhe-ai =0.10.0` の公開 API を
-/// 壊さない）。フィールドは非公開で、[`Self::new`]・[`Self::class_weight`]・
-/// [`Self::sample_weight`] で組み立てる。`FitWeights::default()` と
-/// `FitWeights::new()` は等しく、重みなしを表す。
+/// [`FitConfig`] は `Copy + Eq` を公開契約にしているため、`HashMap` や借用スライスを持つ重みは
+/// 別型として切り出した（`fandhe-ai =0.10.0` の公開 API を壊さない）。フィールドは非公開で、
+/// [`Self::new`]・[`Self::class_weight`]・[`Self::sample_weight`] で組み立てる。
+/// `FitWeights::default()` と `FitWeights::new()` は等しく、重みなしを表す。
 ///
 /// # 意味論
 ///
-/// サンプル `i` の重みは `w_i = sample_weight[i] × class_weight.get(y_i)
-/// .unwrap_or(1.0)`、バッチ損失は `Σ w_i·l_i / N_batch`（Keras 流。`Σw` での
-/// 正規化ではない）。`History::loss` は重み付き値で、`val_loss`／`val_metrics`
-/// は重みなし（[`Sequential::evaluate`] と bit 一致。Keras 3 の `val_*` が
+/// サンプル `i` の重みは `w_i = sample_weight[i] × class_weight.get(y_i).unwrap_or(1.0)`、
+/// バッチ損失は `Σ w_i·l_i / N_batch`（Keras 流。`Σw` での正規化ではない）。`History::loss` は重み付き値で、
+/// `val_loss`／`val_metrics` は重みなし（[`Sequential::evaluate`] と bit 一致。Keras 3 の `val_*` が
 /// `sample_weight` を使う挙動とは異なる）。
 ///
 /// # 有効な組み合わせ（式が定義されていないものは fail-closed）
@@ -773,9 +738,8 @@ mod fit_config_default_tests {
 /// | `class_weight` | [`Loss::CrossEntropy`]（`i32` target）のみ |
 /// | `sample_weight` | [`Loss::CrossEntropy`]・[`Loss::Mse`] |
 ///
-/// 上記以外の損失と、非既定の重み × [`Optimizer::Lbfgs`] は
-/// `AutodiffError::InvalidArgument` で拒否する。勾配累積・AMP との併用は
-/// 有効（重み付き損失を使うだけ）。
+/// 上記以外の損失と、非既定の重み × [`Optimizer::Lbfgs`] は `AutodiffError::InvalidArgument` で拒否する。
+/// 勾配累積・AMP との併用は有効（重み付き損失を使うだけ）。
 ///
 /// ```
 /// use fandhe_ai::compat::FitWeights;
@@ -823,58 +787,47 @@ impl<'a> FitWeights<'a> {
     }
 }
 
-/// `fit()`／`fit_with_callbacks()` の戻り値（Keras `History.history`
-/// 相当。`["loss", "val_loss", "lr"]` の 3 キーに対応する 3 フィールドに、`val_metrics`
-/// と `stopped_epoch`（#4353）を加えた 5 フィールド）。
+/// `fit()`／`fit_with_callbacks()` の戻り値（Keras `History.history` 相当。
+/// `["loss", "val_loss", "lr"]` の 3 キーに対応する 3 フィールドに、`val_metrics` と
+/// `stopped_epoch` を加えた 5 フィールド）。
 ///
-/// `loss[i]` は epoch `i`（0-indexed）の学習損失を、各バッチの
-/// サンプル数で重み付けした平均（`Σ(batch_loss * batch_n) / Σ batch_n`。
-/// `f64` で集計し最後に 1 回 `f32` へ downcast）として記録する。
+/// `loss[i]` は epoch `i`（0-indexed）の学習損失を、各バッチのサンプル数で重み付けした平均
+/// （`Σ(batch_loss * batch_n) / Σ batch_n`。`f64` で集計し最後に 1 回 `f32` へ downcast）として記録する。
 ///
-/// `val_loss[i]`（イシュー #1763）は実効的な検証データがある場合のみ
-/// epoch `i` 末の検証損失
-/// （[`Sequential::evaluate`] と同じサンプル数重み付き平均集計方式）で
-/// 埋まる。検証データは、明示の `validation` 引数（`fit_with_callbacks`・
-/// `fit_with_metrics`・`fit_with_weights`・`fit_with_train_step` 等の
-/// 各 `fit` 入口で共通）が `Some` の場合、または `config` の実効的な
-/// [`FitConfig::validation_split`] が末尾を検証データに割り当てた場合に
-/// 得られる。どちらも無い場合（[`Sequential::fit`] を含む）は空のまま
-/// （`Vec::new()`）。なお `metrics` を引数に取る入口（[`Sequential::fit_with_metrics`]・
-/// `fit_with_weights`・`fit_with_train_step`・`fit_with_prefetch`）では、`metrics` が
-/// 非空で検証データも無い場合は空で返らず `AutodiffError::InvalidArgument` で失敗する
-/// （指標は検証データ上で定義されるため）。[`Sequential::fit`]・`fit_with_callbacks` は
-/// 内部へ常に空の `metrics` を渡すので、この条件では失敗しない。
+/// `val_loss[i]` は実効的な検証データがある場合のみ epoch `i` 末の検証損失
+/// （[`Sequential::evaluate`] と同じサンプル数重み付き平均集計方式）で埋まる。検証データは、
+/// 明示の `validation` 引数（`fit_with_callbacks`・`fit_with_metrics`・`fit_with_weights`・
+/// `fit_with_train_step` 等の各 `fit` 入口で共通）が `Some` の場合、または `config` の実効的な
+/// [`FitConfig::validation_split`] が末尾を検証データに割り当てた場合に得られる。どちらも無い場合
+/// （[`Sequential::fit`] を含む）は空のまま（`Vec::new()`）。なお `metrics` を引数に取る入口
+/// （[`Sequential::fit_with_metrics`]・`fit_with_weights`・`fit_with_train_step`・`fit_with_prefetch`）では、
+/// `metrics` が非空で検証データも無い場合は空で返らず `AutodiffError::InvalidArgument` で失敗する
+/// （指標は検証データ上で定義されるため）。[`Sequential::fit`]・`fit_with_callbacks` は内部へ常に空の
+/// `metrics` を渡すので、この条件では失敗しない。
 ///
-/// `lr[i]`（イシュー #1763）は epoch `i` の**全バッチが実際に使った**
-/// optimizer の学習率（`callbacks` の有無に関わらず常に記録する。
-/// [`super::callbacks::LrSchedule`] が存在しない場合は `compile()` 時に
-/// 設定した学習率が epoch を通じて一定のまま記録される）。
+/// `lr[i]` は epoch `i` の**全バッチが実際に使った** optimizer の学習率（`callbacks` の有無に関わらず
+/// 常に記録する。[`super::callbacks::LrSchedule`] が存在しない場合は `compile()` 時に設定した学習率が
+/// epoch を通じて一定のまま記録される）。
 ///
-/// `val_metrics[i]`（イシュー #2072）は、`val_loss` を記録する場合（実効的な
-/// 検証データがある）に加えて、各 `fit` 入口の `metrics` 引数（共通処理へ渡る）
-/// が非空のときのみ epoch `i` 末の検証 metrics（[`MetricsResult`]。`val_loss`
-/// と同じ validation バッチ列から算出）で埋まる。正常終了時に次のいずれかなら
-/// 空のまま（`Vec::new()`）で、2 条件（metrics の要求・検証データの有無）は
-/// 独立に効く（`metrics` を指定できる入口では、`metrics` 非空かつ検証データ無しは
-/// エラーであり空では返らない）:
-/// - `metrics` が空（[`Sequential::fit`]／`fit_with_callbacks` は内部へ空の
-///   `metrics` を渡すため、`validation_split` で `val_loss` が記録されても
-///   `val_metrics` は空。`fit_with_metrics`・`fit_with_weights`・
-///   `fit_with_train_step` は渡された `metrics` に従う）
+/// `val_metrics[i]` は、`val_loss` を記録する場合（実効的な検証データがある）に加えて、各 `fit` 入口の
+/// `metrics` 引数が非空のときのみ epoch `i` 末の検証 metrics（[`MetricsResult`]。`val_loss` と同じ
+/// validation バッチ列から算出）で埋まる。正常終了時に次のいずれかなら空のまま（`Vec::new()`）で、
+/// 2 条件（metrics の要求・検証データの有無）は独立に効く（`metrics` を指定できる入口では、
+/// `metrics` 非空かつ検証データ無しはエラーであり空では返らない）:
+/// - `metrics` が空（[`Sequential::fit`]／`fit_with_callbacks` は内部へ空の `metrics` を渡すため、
+///   `validation_split` で `val_loss` が記録されても `val_metrics` は空。`fit_with_metrics`・
+///   `fit_with_weights`・`fit_with_train_step` は渡された `metrics` に従う）
 /// - 検証データが無い（`metrics` も空の場合に限る）
 ///
-/// いずれの `Vec` も `i` は `fit_with_callbacks` 呼び出し内のローカル
-/// epoch 番号（0-indexed。`super::callbacks` モジュール doc「epoch
-/// 番号の数え方」節が定義する callback 側の通算 epoch 番号とは別物）。
+/// いずれの `Vec` も `i` は `fit_with_callbacks` 呼び出し内のローカル epoch 番号（0-indexed。
+/// `super::callbacks` モジュール doc「epoch 番号の数え方」節が定義する callback 側の通算 epoch 番号とは別物）。
 ///
-/// `stopped_epoch`（イシュー #4353）は [`super::callbacks::EarlyStopping`] が
-/// 学習を打ち切った fit ローカル epoch 番号（0 始まり）で、完走した場合は
-/// `None`。最終 epoch で止まった場合も `Some(epochs - 1)` になる（`loss.len()`
-/// からは区別できない）。値は epoch 末の全 callback を処理し終えた後に確定する
-/// ため、callback に渡される `&History` では `None` のまま。`Ok(History)` を
-/// 返すときだけ記録され（`Err` では `History` を返さない）、callback を受けない
-/// 入口（[`Sequential::fit`]・`FunctionalModel::fit`）は常に `None`。
-/// `==` の比較には停止 epoch も含まれる。
+/// `stopped_epoch` は [`super::callbacks::EarlyStopping`] が学習を打ち切った fit ローカル epoch 番号
+/// （0 始まり）で、完走した場合は `None`。最終 epoch で止まった場合も `Some(epochs - 1)` になる
+/// （`loss.len()` からは区別できない）。値は epoch 末の全 callback を処理し終えた後に確定するため、
+/// callback に渡される `&History` では `None` のまま。`Ok(History)` を返すときだけ記録され
+/// （`Err` では `History` を返さない）、callback を受けない入口（[`Sequential::fit`]・
+/// `FunctionalModel::fit`）は常に `None`。`==` の比較には停止 epoch も含まれる。
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct History {
@@ -2133,32 +2086,23 @@ impl TrainStepOutput {
 /// [`CustomStepHook`] の戻り値（`clippy::type_complexity` 回避。損失と任意の更新後パラメータ）。
 type CustomStepOutcome = Result<(f32, Option<Vec<Tensor<f32>>>), AutodiffError>;
 
-/// カスタム学習 step フック（イシュー #2184・親 #2131。Keras
-/// `Model.train_step()` 相当）。[`Sequential::run_fit`] の既定バッチ
-/// 処理（`bind → forward → T::loss_for → backward → trainable_grads →
-/// optimizer.step → apply_parameters`）を、このフックの呼び出しへ
-/// 丸ごと差し替える。
+/// カスタム学習 step フック（Keras `Model.train_step()` 相当）。[`Sequential::run_fit`] の既定バッチ処理
+/// （`bind → forward → T::loss_for → backward → trainable_grads → optimizer.step → apply_parameters`）を、
+/// このフックの呼び出しへ丸ごと差し替える。
 ///
-/// 本エイリアス自体は `pub` にしない crate 内部専用の型で、公開入口
-/// [`Sequential::fit_with_train_step`]（イシュー #2568）が公開型
-/// （[`TrainStepFn`]／[`TrainStepOptimizer`]／[`TrainStepOutput`]）を
-/// 本型へ写す shim クロージャ経由で委譲する
-/// （`docs/compat-train-step-hook-decision.md` §8.1）。
+/// 本エイリアス自体は `pub` にしない crate 内部専用の型で、公開入口 [`Sequential::fit_with_train_step`] が
+/// 公開型（[`TrainStepFn`]／[`TrainStepOptimizer`]／[`TrainStepOutput`]）を本型へ写す shim クロージャ経由で
+/// 委譲する（`docs/compat-train-step-hook-decision.md` §8.1）。
 ///
-/// 引数は `(&Sequential, x_batch, y_batch, &mut OptimizerState)`。
-/// `&Sequential`（`&mut` ではない）にしているのは、フック内から
-/// `compile`／`fit`／`set_training` を再入呼び出しする事故を型で防ぐ
-/// ため——`&Sequential` からは `apply_parameters`（`&mut self` 必須）を
-/// 呼べないため、パラメータ更新は戻り値の `Option<Vec<Tensor<f32>>>`
-/// 経由で [`Sequential::run_fit`] 側が行う（`Some` で反映・`None` で
-/// スキップ。AMP の非有限勾配スキップと同じ意味論）。戻り値タプルの
-/// 第 1 要素はそのバッチの損失スカラーで、既存経路と同じ
-/// サンプル数重み付き平均集計（`weighted_sum += loss as f64 * n_batch
-/// as f64`）へそのまま合流する。
+/// 引数は `(&Sequential, x_batch, y_batch, &mut OptimizerState)`。`&Sequential`（`&mut` ではない）にして
+/// いるのは、フック内から `compile`／`fit`／`set_training` を再入呼び出しする事故を型で防ぐため。
+/// `&Sequential` からは `apply_parameters`（`&mut self` 必須）を呼べないため、パラメータ更新は戻り値の
+/// `Option<Vec<Tensor<f32>>>` 経由で [`Sequential::run_fit`] 側が行う（`Some` で反映・`None` でスキップ。
+/// AMP の非有限勾配スキップと同じ意味論）。戻り値タプルの第 1 要素はそのバッチの損失スカラーで、
+/// 既存経路と同じサンプル数重み付き平均集計（`weighted_sum += loss as f64 * n_batch as f64`）へ合流する。
 ///
-/// `FnMut`（`Fn` ではない）にしているのは、状態を持つ自作 optimizer や
-/// 呼び出し回数の計測など、呼び出しごとに内部状態を変える利用を許す
-/// ため。
+/// `FnMut`（`Fn` ではない）にしているのは、状態を持つ自作 optimizer や呼び出し回数の計測など、
+/// 呼び出しごとに内部状態を変える利用を許すため。
 type CustomStepHook<'h, T> = dyn FnMut(
         &Sequential,
         &Tensor<f32>,
@@ -2168,27 +2112,21 @@ type CustomStepHook<'h, T> = dyn FnMut(
     ) -> CustomStepOutcome
     + 'h;
 
-/// 勾配累積（イシュー #2180）: `acc`（累積中の勾配。位置は
-/// [`Sequential::trainable_grads`] と同じ順序契約）へ `grads`（このマイクロ
-/// バッチの勾配）を要素ごとに f32 で逐次加算する（`acc[i] += grads[i]`。
-/// PyTorch `.grad +=` と同じ意味論——[`crate::Tape::backward_accumulate`]
-/// が使う `vjp_elementwise_add`〈f32 の `a + b`〉と同じ数値形式。
-/// `docs/autodiff-retain-graph-accumulate-decision.md`）。正規化（`N` で
-/// 割る処理）は行わない。
+/// 勾配累積: `acc`（累積中の勾配。位置は [`Sequential::trainable_grads`] と同じ順序契約）へ
+/// `grads`（このマイクロバッチの勾配）を要素ごとに f32 で逐次加算する（`acc[i] += grads[i]`。
+/// PyTorch `.grad +=` と同じ意味論で、[`crate::Tape::backward_accumulate`] が使う
+/// `vjp_elementwise_add`〈f32 の `a + b`〉と同じ数値形式。
+/// `docs/autodiff-retain-graph-accumulate-decision.md`）。正規化（`N` で割る処理）は行わない。
 ///
-/// `.claude/rules/coding-rust.md` の「勾配の長軸縮約は `f64` アキュムレータ」
-/// 原則は、カーネル内の行方向縮約（dw・bias・rstd 等、1 要素あたり多数の
-/// 項を畳み込む縮約）が対象であり、本関数は縮約済みの勾配テンソルを
-/// 高々 `accumulate_steps` 回（実用上小さい回数）だけ足すだけのホスト側
-/// 加算のため対象外——新たな `f64` アキュムレータ契約は導入しない。
+/// `.claude/rules/coding-rust.md` の「勾配の長軸縮約は `f64` アキュムレータ」原則は、カーネル内の
+/// 行方向縮約（dw・bias・rstd 等、1 要素あたり多数の項を畳み込む縮約）が対象であり、本関数は
+/// 縮約済みの勾配テンソルを高々 `accumulate_steps` 回だけ足すホスト側加算のため対象外
+/// （新たな `f64` アキュムレータ契約は導入しない）。
 ///
-/// 新しい `Vec` を組み立て終えてから `*acc` へ書き戻す（原子的。途中で
-/// shape 不一致等により失敗しても `acc` は変更前のまま残る）。累積
-/// バッファ・加算結果バッファの確保（`try_reserve_exact`）が失敗した
-/// 場合は非アロケーションな `AutodiffError::Shape(ShapeError::
-/// ElementCountOverflow)`（`super::alloc_failed`。イシュー #2249）を
-/// 返す。長さ不一致・shape 不一致（内部不変条件違反）は引き続き
-/// `InvalidArgument` を使う。
+/// 新しい `Vec` を組み立て終えてから `*acc` へ書き戻す（原子的。途中で shape 不一致等により失敗しても
+/// `acc` は変更前のまま残る）。累積バッファ・加算結果バッファの確保（`try_reserve_exact`）が失敗した
+/// 場合は非アロケーションな `AutodiffError::Shape(ShapeError::ElementCountOverflow)`
+/// （`super::alloc_failed`）を返す。長さ不一致・shape 不一致（内部不変条件違反）は `InvalidArgument`。
 fn accumulate_grads_into(
     acc: &mut Vec<Tensor<f32>>,
     grads: &[&Tensor<f32>],
@@ -2262,31 +2200,25 @@ fn ensure_finite_grads<'a>(
     Ok(())
 }
 
-/// L-BFGS（イシュー #2172・親 #2131。2026-09-27 所有者承認）: 1 バッチ
-/// あたりの outer step を 1 回実行する（[`Sequential::run_fit`] の
+/// L-BFGS: 1 バッチあたりの outer step を 1 回実行する（[`Sequential::run_fit`] の
 /// `OptimizerState::Lbfgs` 分岐から呼ばれる）。
 ///
 /// 手順（`docs/autodiff-lbfgs-decision.md` §9・`crates/facade/tests/
-/// compat_sequential_lbfgs_manual.rs::lbfgs_step_with_closure` と同じ
-/// fail-closed 復元契約）:
+/// compat_sequential_lbfgs_manual.rs::lbfgs_step_with_closure` と同じ fail-closed 復元契約）:
 ///
 /// 1. [`Sequential::trainable_parameters`] を snapshot として保持する。
-/// 2. `lbfgs.try_step_closure` へ snapshot と closure を渡す。closure は
-///    呼ばれるたびに `model.apply_parameters(trial)`（trial パラメータの
-///    書き込み）→ `bind` → `forward_with_precision`（AMP 非対応のため
-///    低精度 dtype は常に `None`）→ `T::loss_for` → `tape.backward` →
-///    `trainable_grads` の owned clone、を行い `(損失, 勾配列)` を返す
-///    （既存の非 L-BFGS 経路と同じ演算列。`nn::Dropout`／`BatchNorm` の
-///    RNG・running stats は closure 評価のたびに更新される——PyTorch と
-///    同じ意味論であり拒否しない。`compat::training::Optimizer::Lbfgs`
-///    doc「Dropout／BatchNorm」相当の注記）。
-/// 3. `Ok(updated)`: `model.apply_parameters(updated)` を行い、
-///    `lbfgs.last_loss()`（その step の**初回評価**損失。PyTorch
-///    `orig_loss` 相当）を返す。
-/// 4. `Err(e)`: closure が既に trial パラメータを書き込んでいる可能性が
-///    あるため、必ず `model.apply_parameters(snapshot)` で復元してから
-///    `e` を返す（trainable params のみ復元——running stats は他
-///    optimizer の失敗経路と同じく復元しない）。
+/// 2. `lbfgs.try_step_closure` へ snapshot と closure を渡す。closure は呼ばれるたびに
+///    `model.apply_parameters(trial)`（trial パラメータの書き込み）→ `bind` →
+///    `forward_with_precision`（AMP 非対応のため低精度 dtype は常に `None`）→ `T::loss_for` →
+///    `tape.backward` → `trainable_grads` の owned clone、を行い `(損失, 勾配列)` を返す
+///    （既存の非 L-BFGS 経路と同じ演算列。`nn::Dropout`／`BatchNorm` の RNG・running stats は
+///    closure 評価のたびに更新される。PyTorch と同じ意味論であり拒否しない。
+///    `compat::training::Optimizer::Lbfgs` doc「Dropout／BatchNorm」相当の注記）。
+/// 3. `Ok(updated)`: `model.apply_parameters(updated)` を行い、`lbfgs.last_loss()`
+///    （その step の**初回評価**損失。PyTorch `orig_loss` 相当）を返す。
+/// 4. `Err(e)`: closure が既に trial パラメータを書き込んでいる可能性があるため、必ず
+///    `model.apply_parameters(snapshot)` で復元してから `e` を返す（trainable params のみ復元。
+///    running stats は他 optimizer の失敗経路と同じく復元しない）。
 fn lbfgs_batch_step<T: FitTarget>(
     model: &mut Sequential,
     lbfgs: &mut Lbfgs,
@@ -2359,72 +2291,62 @@ impl Sequential {
         Ok(())
     }
 
-    /// [`Self::compile`] の param groups 版（イシュー #2553・親 #2499。層別の
-    /// 学習率・weight decay。PyTorch の `param_groups` 相当。形は決定記録
-    /// `docs/autodiff-param-groups-decision.md` §9.2・§9.3、承認はルート #2499 の
-    /// コメント〈issuecomment-6033824965〉）。
+    /// [`Self::compile`] の param groups 版（層別の学習率・weight decay。PyTorch の `param_groups` 相当。
+    /// 形は決定記録 `docs/autodiff-param-groups-decision.md` §9.2・§9.3）。
     ///
-    /// `param_groups` を [`Self::fit`] 系の全 optimizer step へ適用する。groups が
-    /// 空（`&[]`）なら [`Self::compile`] と同じ経路を通り bit 一致する。
+    /// `param_groups` を [`Self::fit`] 系の全 optimizer step へ適用する。groups が空（`&[]`）なら
+    /// [`Self::compile`] と同じ経路を通り bit 一致する。
     ///
     /// # スロット添字
     ///
-    /// [`crate::optim::ParamGroup`] の `params` は、step に渡る
-    /// [`Self::trainable_parameters`] の位置（スロット添字）。これは
-    /// [`Self::named_parameters`] の列挙位置と同じ（層順・層内は weight → bias）。
-    /// どのグループにも属さないスロットは optimizer の config（`lr`・
-    /// `weight_decay`）を使う。
+    /// [`crate::optim::ParamGroup`] の `params` は、step に渡る [`Self::trainable_parameters`] の位置
+    /// （スロット添字）。これは [`Self::named_parameters`] の列挙位置と同じ（層順・層内は weight → bias）。
+    /// どのグループにも属さないスロットは optimizer の config（`lr`・`weight_decay`）を使う。
     ///
     /// # 検証の時点
     ///
-    /// compile 後に層を足せるため、compile 時は groups の中身を検証しない。
-    /// [`Self::fit`] 系の入口で範囲外の添字（スロット数以上）を拒否し、step 時に
-    /// 空 `params`・重複・非有限・負値を optimizer 状態を変える前に拒否する。
+    /// compile 後に層を足せるため、compile 時は groups の中身を検証しない。[`Self::fit`] 系の入口で
+    /// 範囲外の添字（スロット数以上）を拒否し、step 時に空 `params`・重複・非有限・負値を
+    /// optimizer 状態を変える前に拒否する。
     ///
     /// 公開面（本メソッドが `impl Sequential` 内に 1 件だけ存在すること）は
     /// `crates/facade/tests/api_surface.rs` の
-    /// `facade_param_groups_public_surface_matches_approved_contract`（#2554）が固定している。
+    /// `facade_param_groups_public_surface_matches_approved_contract` が固定している。
     ///
     /// # 学習率スケジュールとの関係
     ///
     /// `Callback::LrSchedule`（[`Self::fit_with_callbacks`] 系。決定記録
     /// `docs/autodiff-param-groups-decision.md` §15）は、全 group 共通の倍率として働く。
     /// epoch 開始時の group の有効 lr は `group.lr × (現在の optimizer lr ／ base_lr)`
-    /// （f64 で計算し最後に 1 回だけ f32 へ downcast）。`base_lr` は compile 時の
-    /// optimizer config の lr。
+    /// （f64 で計算し最後に 1 回だけ f32 へ downcast）。`base_lr` は compile 時の optimizer config の lr。
     ///
     /// - `weight_decay` には倍率を掛けない。`lr = 0` の group は 0 のまま（凍結を保つ）。
-    /// - `base_lr` が 0 または非有限のとき、groups とスケジュールの併用は fit 入口で
-    ///   `InvalidArgument`（スケジュールなしなら従来どおり動く）。
-    /// - `History::lr` は従来どおり同期後の optimizer の lr で、group の lr は
-    ///   `group.lr × history.lr[e] ／ base_lr` で導ける。
+    /// - `base_lr` が 0 または非有限のとき、groups とスケジュールの併用は fit 入口で `InvalidArgument`
+    ///   （スケジュールなしなら動く）。
+    /// - `History::lr` は同期後の optimizer の lr で、group の lr は `group.lr × history.lr[e] ／ base_lr` で導ける。
     /// - スケジュールつき fit の後の素の [`Self::fit`] でも倍率は持ち越される
     ///   （グループ外スロットが現在の optimizer lr を使うのと同じ）。
-    /// - 加法項を持つスケジュール（`eta_min > 0` の Cosine・CyclicLr・OneCycleLr・
-    ///   Plateau の下限など）が PyTorch の group ごとの評価と一致するかは**未確認**。
-    /// - AMP 版（[`Self::compile_with_amp_and_param_groups`]）では引き続き拒否する。
-    /// - `Lbfgs`・`Callback::Swa`・`set_lr` を持たない 3 種（`RmsProp`／`Adagrad`／
-    ///   `Lamb`）の扱いは不変。
+    /// - 加法項を持つスケジュール（`eta_min > 0` の Cosine・CyclicLr・OneCycleLr・Plateau の下限など）が
+    ///   PyTorch の group ごとの評価と一致するかは**未確認**。
+    /// - AMP 版（[`Self::compile_with_amp_and_param_groups`]）では拒否する。
+    /// - `Lbfgs`・`Callback::Swa`・`set_lr` を持たない 3 種（`RmsProp`／`Adagrad`／`Lamb`）の扱いは不変。
     ///
     /// # 制約
     ///
     /// - `Optimizer::Lbfgs` と空でない groups は併用できない。
-    /// - AMP と併用するときは [`Self::compile_with_amp_and_param_groups`] を使う
-    ///   （本メソッドは AMP なし）。
-    /// - groups が空でないときの `Callback::LrSchedule` は共通倍率で受理する
-    ///   （次節「学習率スケジュールとの関係」）。`History::lr` の意味は従来どおり
-    ///   optimizer の config の学習率。
+    /// - AMP と併用するときは [`Self::compile_with_amp_and_param_groups`] を使う（本メソッドは AMP なし）。
+    /// - groups が空でないときの `Callback::LrSchedule` は共通倍率で受理する（「学習率スケジュールとの関係」節）。
+    ///   `History::lr` の意味は optimizer の config の学習率。
     /// - groups が空でない compile 状態も `save_model`／`load_model` で保存・復元される
     ///   （形式は決定記録 §18。manifest の `compiled.param_groups`、`format_version` は据え置き）。
     ///   ただし `Callback::LrSchedule` で lr が compile 時から変わった後の保存は
-    ///   `ModelIoError::UnsupportedModel`（groups は絶対値で保存され、読込後に倍率が 1 へ
-    ///   戻って学習率が黙って変わるため。§18.12）。groups 付きファイルは 0.13.0 以前の
-    ///   リーダーでは読めない（fail-closed。`docs/migration/0.14.0.md`）。
-    /// - [`Self::fit_with_train_step`] のフック内 `opt.step` には epoch 開始時の
-    ///   有効 groups（学習率スケジュールの倍率を反映）が適用される（スロット添字は
-    ///   `step` に渡した `params` の位置）。
-    /// - 再 compile は groups も置き換える。下流が同名メソッドを自前 trait で
-    ///   `Sequential` に実装していると、この inherent メソッドが優先される。
+    ///   `ModelIoError::UnsupportedModel`（groups は絶対値で保存され、読込後に倍率が 1 へ戻って
+    ///   学習率が黙って変わるため。§18.12）。groups 付きファイルは 0.13.0 以前のリーダーでは読めない
+    ///   （fail-closed。`docs/migration/0.14.0.md`）。
+    /// - [`Self::fit_with_train_step`] のフック内 `opt.step` には epoch 開始時の有効 groups
+    ///   （学習率スケジュールの倍率を反映）が適用される（スロット添字は `step` に渡した `params` の位置）。
+    /// - 再 compile は groups も置き換える。下流が同名メソッドを自前 trait で `Sequential` に実装していると、
+    ///   この inherent メソッドが優先される。
     ///
     /// # Errors
     ///
@@ -2605,48 +2527,36 @@ impl Sequential {
         Ok(())
     }
 
-    /// [`Self::compile`] の AMP（自動混合精度）版（イシュー #1961・親
-    /// #1958）。`optimizer`／`loss` は [`Self::compile`] と同じ意味だが、
-    /// 追加で `amp`（[`AmpConfig`]）を渡すことで [`Self::fit`]／
+    /// [`Self::compile`] の AMP（自動混合精度）版。`optimizer`／`loss` は [`Self::compile`] と
+    /// 同じ意味だが、追加で `amp`（[`AmpConfig`]）を渡すことで [`Self::fit`]／
     /// [`Self::fit_with_callbacks`] の 1 step が次の演算列になる
-    /// （`crate::optim` モジュール doc「AMP（GradScaler）を使う場合」
-    /// 節・`docs/autodiff-low-precision-linear-design.md` §7 参照）:
+    /// （`crate::optim` モジュール doc「AMP（GradScaler）を使う場合」節・
+    /// `docs/autodiff-low-precision-linear-design.md` §7 参照）:
     ///
-    /// 1. `Linear`・`Conv2d`・`MultiheadAttention` 層 forward を
-    ///    `amp.compute_dtype`（f32 master weight・backward は常に f32）
-    ///    で計算する（イシュー #2071 で `Conv2d`／`MultiheadAttention`
-    ///    へ拡張済み。それ以外の層〈`Conv1d`／`LayerNorm`／
-    ///    `TransformerEncoderLayer` 等〉は f32 のまま。`crate::compat::
-    ///    SequentialVars::forward_with_precision` doc 参照）
-    /// 2. **scale 前**の素の loss を `History::loss` へ記録する（非有限
-    ///    でも overflow を可視化するためそのまま記録する）
+    /// 1. `Linear`・`Conv2d`・`MultiheadAttention` 層の forward を `amp.compute_dtype`
+    ///    （f32 master weight・backward は常に f32）で計算する。それ以外の層
+    ///    〈`Conv1d`／`LayerNorm`／`TransformerEncoderLayer` 等〉は f32 のまま
+    ///    （`crate::compat::SequentialVars::forward_with_precision` doc 参照）
+    /// 2. **scale 前**の素の loss を `History::loss` へ記録する（非有限でも overflow を可視化するため
+    ///    そのまま記録する）
     /// 3. `scale_loss → backward → unscale`（非有限検出込み）
-    /// 4. `should_skip_step()` が `true` ならこの step の
-    ///    `optimizer.step`／`apply_parameters` を**両方**スキップする
-    ///    （`optimizer` の `step_count` も進めない）
-    /// 5. `false` なら unscale 済み勾配で `optimizer.step` →
-    ///    `apply_parameters`
+    /// 4. `should_skip_step()` が `true` ならこの step の `optimizer.step`／`apply_parameters` を
+    ///    **両方**スキップする（`optimizer` の `step_count` も進めない）
+    /// 5. `false` なら unscale 済み勾配で `optimizer.step` → `apply_parameters`
     /// 6. 最後に必ず `scaler.update(found_non_finite)`
     ///
     /// [`Self::evaluate`]・`validation_data`（[`Self::fit_with_callbacks`]）・
-    /// [`Self::predict`][crate::compat::Sequential::predict] は f32 の
-    /// ままで AMP の対象外（2h 粒度のスコープ外。実装計画 §8）。
+    /// [`Self::predict`][crate::compat::Sequential::predict] は f32 のままで AMP の対象外（2h 粒度のスコープ外。実装計画 §8）。
     ///
-    /// 再度 [`Self::compile`]／[`Self::compile_with_amp`]／
-    /// [`Self::compile_with_amp_and_param_groups`] を呼ぶと
-    /// optimizer 状態と同様に AMP 状態（`GradScaler` のスケール値・
-    /// backoff 履歴）も破棄される（`Self::compile` doc の再 compile
-    /// 契約と同じ）。
+    /// 再度 [`Self::compile`]／[`Self::compile_with_amp`]／[`Self::compile_with_amp_and_param_groups`] を
+    /// 呼ぶと optimizer 状態と同様に AMP 状態（`GradScaler` のスケール値・backoff 履歴）も破棄される
+    /// （`Self::compile` doc の再 compile 契約と同じ）。
     ///
     /// # Errors
     ///
-    /// `optimizer`（`OptimizerState::new`）または `amp.grad_scaler`
-    /// （[`GradScaler::new`]）の検証に失敗した場合 `InvalidArgument`
-    /// （fail-closed。いずれかが失敗した場合 `self.compiled` は
-    /// 変更しない——[`Self::compile`] と同じ construct-before-assign
-    /// 〈`?` が構造体リテラル内で先に評価されるため代入前に return
-    /// する〉により、本メソッドも「全構築成功後にのみ代入する」規約
-    /// で揃えている）。
+    /// `optimizer`（`OptimizerState::new`）または `amp.grad_scaler`（[`GradScaler::new`]）の検証に
+    /// 失敗した場合 `InvalidArgument`（fail-closed。いずれかが失敗した場合 `self.compiled` は変更しない。
+    /// [`Self::compile`] と同じ construct-before-assign で、全構築成功後にのみ代入する）。
     pub fn compile_with_amp(
         &mut self,
         optimizer: Optimizer,
@@ -2691,10 +2601,9 @@ impl Sequential {
         Ok(())
     }
 
-    /// [`Self::compile_with_amp`] と param groups の併用版（イシュー #3832・設計
-    /// #3752。形は `docs/autodiff-param-groups-decision.md` §14、承認は #3769 の
-    /// 所有者の回答コメント〈issuecomment-6554564758〉）。層別の学習率・weight
-    /// decay を AMP の 1 step（scale → backward → unscale → step）へ適用する。
+    /// [`Self::compile_with_amp`] と param groups の併用版（形は
+    /// `docs/autodiff-param-groups-decision.md` §14）。層別の学習率・weight decay を
+    /// AMP の 1 step（scale → backward → unscale → step）へ適用する。
     ///
     /// groups が空（`&[]`）なら [`Self::compile_with_amp`] と bit 一致する。
     ///
@@ -2712,18 +2621,17 @@ impl Sequential {
     ///
     /// # 検証の時点
     ///
-    /// compile 時は groups の中身を検証しない。[`Self::fit`] 系の入口で範囲外の
-    /// 添字を拒否し、step 時に空 `params`・重複・非有限・負値を拒否する。skip した
-    /// step では `step_dispatch` を呼ばないため、groups の中身の不正は最初の skip
-    /// しない step で `Err` になる（その前の `scaler.update(true)` は残る）。
+    /// compile 時は groups の中身を検証しない。[`Self::fit`] 系の入口で範囲外の添字を拒否し、
+    /// step 時に空 `params`・重複・非有限・負値を拒否する。skip した step では `step_dispatch` を
+    /// 呼ばないため、groups の中身の不正は最初の skip しない step で `Err` になる
+    /// （その前の `scaler.update(true)` は残る）。
     ///
     /// # 制約
     ///
-    /// - `Optimizer::Lbfgs` は groups の空・非空にかかわらず拒否する（#2172）。
-    /// - `Callback::LrSchedule` は AMP 入口では拒否を維持する（決定記録 §14.10 点 4・
-    ///   §15.10 点 6。非 AMP の [`Self::compile_with_param_groups`] は #3834 で共通倍率として受理）。
-    /// - `save_model`・`accumulate_steps > 1`・[`Self::fit_with_train_step`]・
-    ///   `Callback::Swa` は従来どおり拒否される。
+    /// - `Optimizer::Lbfgs` は groups の空・非空にかかわらず拒否する。
+    /// - `Callback::LrSchedule` は AMP 入口では拒否する（決定記録 §14.10 点 4・§15.10 点 6）。
+    ///   非 AMP の [`Self::compile_with_param_groups`] は共通倍率として受理する。
+    /// - `save_model`・`accumulate_steps > 1`・[`Self::fit_with_train_step`]・`Callback::Swa` は拒否される。
     /// - 再 compile は AMP 状態と groups の両方を置き換える。
     ///
     /// # Errors
@@ -2831,44 +2739,37 @@ impl Sequential {
     /// `x`（`[N, ...]`）・`y`（`[N, ...]`）を `config.epochs` 回学習する
     /// （Keras `model.fit(x, y, epochs=, batch_size=)` 相当）。
     ///
-    /// [`Self::fit_with_callbacks`]（`validation=None`・`callbacks=&mut
-    /// []`）への薄い委譲——`fit_with_callbacks_empty_matches_fit_bit_
-    /// exact` が両者の演算列・戻り値の完全一致を検証する。callbacks／
-    /// `validation_data`／LR スケジューラ連携（イシュー #1763）が
-    /// 必要な場合は [`Self::fit_with_callbacks`] を直接使う。
+    /// [`Self::fit_with_callbacks`]（`validation=None`・`callbacks=&mut []`）への薄い委譲で、
+    /// `fit_with_callbacks_empty_matches_fit_bit_exact` が両者の演算列・戻り値の完全一致を検証する。
+    /// callbacks／`validation_data`／LR スケジューラ連携が必要な場合は [`Self::fit_with_callbacks`] を直接使う。
     ///
-    /// 1 バッチあたりの演算列・train／eval モードの扱い・エラー契約は
-    /// [`Self::fit_with_callbacks`] doc を参照（本メソッドはそのうち
-    /// `validation`／`callbacks` を使わないサブセット）。ただし `config` に
-    /// [`FitConfig::validation_split`] があり、有効な分割が成立する場合（学習側・検証側の両方に
-    /// 1 件以上）は、`fit` でも末尾の分割で検証し `History::val_loss` を積む。
-    /// ただし `fit` は空の `metrics` を内部へ渡すため、分割が有効でも
-    /// `History::val_metrics` は空のまま（値を得るには [`Self::fit_with_metrics`]）。
+    /// 1 バッチあたりの演算列・train／eval モードの扱い・エラー契約は [`Self::fit_with_callbacks`] doc を参照
+    /// （本メソッドはそのうち `validation`／`callbacks` を使わないサブセット）。ただし `config` に
+    /// [`FitConfig::validation_split`] があり、有効な分割が成立する場合（学習側・検証側の両方に 1 件以上）は、
+    /// `fit` でも末尾の分割で検証し `History::val_loss` を積む。`fit` は空の `metrics` を内部へ渡すため、
+    /// 分割が有効でも `History::val_metrics` は空のまま（値を得るには [`Self::fit_with_metrics`]）。
     ///
     /// # 乱数（shuffle と `manual_seed`）
     ///
-    /// - 既定（[`FitConfig::new`]）は `shuffle = false` で、サンプル順序のシャッフルでは
-    ///   グローバル RNG を消費しない（Dropout などの層は学習モードで別途消費する。下記参照）。
-    /// - [`FitConfig::shuffle`]`(true)` のとき、各 epoch の開始時に、[`crate::manual_seed`] で
-    ///   初期化されるグローバル RNG から、サンプル添字の順列を 1 回引き、バッチに分割する。
-    ///   `fit` の前に `fandhe_ai::manual_seed(seed)` を呼べば、同じ消費順であるかぎり
-    ///   **再現されるのはシャッフル順とグローバル RNG の乱数列**である。
-    ///   `History` と最終パラメータの一致までは保証しない。それには、同じデータ・同じモデル構築・
-    ///   同じ呼び出し列に加えて、層などの計算が決定的であること（`Sequential::add_module` の
-    ///   利用者定義層が独自の乱数源・非決定的な計算を使う場合は変わりうる）が必要になる。
+    /// - 既定（[`FitConfig::new`]）は `shuffle = false` で、サンプル順序のシャッフルではグローバル RNG を
+    ///   消費しない（Dropout などの層は学習モードで別途消費する。下記参照）。
+    /// - [`FitConfig::shuffle`]`(true)` のとき、各 epoch の開始時に、[`crate::manual_seed`] で初期化される
+    ///   グローバル RNG からサンプル添字の順列を 1 回引き、バッチに分割する。`fit` の前に
+    ///   `fandhe_ai::manual_seed(seed)` を呼べば、同じ消費順であるかぎり**再現されるのはシャッフル順と
+    ///   グローバル RNG の乱数列**である。`History` と最終パラメータの一致までは保証しない。それには、
+    ///   同じデータ・同じモデル構築・同じ呼び出し列に加えて、層などの計算が決定的であること
+    ///   （`Sequential::add_module` の利用者定義層が独自の乱数源・非決定的な計算を使う場合は変わりうる）が必要になる。
     /// - グローバル RNG はプロセス全体で共有されるため、「`manual_seed` から `fit` の終了までの間に、
-    ///   他スレッドが RNG を消費・再シードしない」ことも前提になる（介入があるとシャッフル順が
-    ///   変わる。契約は `docs/rng-global-contract-design.md`）。並列実行するテストでは
-    ///   RNG を使う処理を直列化すること。
+    ///   他スレッドが RNG を消費・再シードしない」ことも前提になる（介入があるとシャッフル順が変わる。
+    ///   契約は `docs/rng-global-contract-design.md`）。並列実行するテストでは RNG を使う処理を直列化すること。
     /// - Dropout など、学習時に同じグローバル RNG を使う層があれば、その消費も同じ列に入る。
     /// - `add_linear(.., seed)` 等の個別 seed による初期化は `manual_seed` と独立している。
     /// - `validation_split` の分割はシャッフル前に行い、末尾を検証側にするため乱数に依らない。
     ///   検証用のサンプル順序は shuffle せず、順序の決定ではグローバル RNG を消費しない。
-    ///   ただしこれは層の forward による乱数消費とは別の話で、
-    ///   [`Sequential::add_fractional_max_pool2d`]／[`Sequential::add_fractional_max_pool3d`] の層は
-    ///   eval モードでも forward ごとにグローバル RNG から標本を引く。これらを含むモデルでは、
-    ///   検証フェーズの forward（`validation`／`validation_split`）でも RNG の状態が進み、
-    ///   後続 epoch のシャッフル順序や再現性に影響しうる。
+    ///   ただしこれは層の forward による乱数消費とは別で、[`Sequential::add_fractional_max_pool2d`]／
+    ///   [`Sequential::add_fractional_max_pool3d`] の層は eval モードでも forward ごとにグローバル RNG から
+    ///   標本を引く。これらを含むモデルでは、検証フェーズの forward（`validation`／`validation_split`）でも
+    ///   RNG の状態が進み、後続 epoch のシャッフル順序や再現性に影響しうる。
     /// - RNG は再現性のための決定的な乱数で、暗号用途には使えない。
     ///
     /// ```
@@ -2914,179 +2815,127 @@ impl Sequential {
         )
     }
 
-    /// [`Self::fit`] の拡張版（イシュー #1763・親 #1618）:
-    /// `validation`（検証データ。`Some((x_val, y_val))`）・
-    /// `callbacks`（[`super::callbacks::Callback`] の可変スライス）を
-    /// 追加で受け取る。`validation=None`・`callbacks=&mut []` のとき
-    /// [`Self::fit`] と完全に同一の演算列・戻り値になる。
+    /// [`Self::fit`] の拡張版。`validation`（検証データ。`Some((x_val, y_val))`）・
+    /// `callbacks`（[`super::callbacks::Callback`] の可変スライス）を追加で受け取る。
+    /// `validation=None`・`callbacks=&mut []` のとき [`Self::fit`] と完全に同一の演算列・戻り値になる。
     ///
     /// # 1 epoch の処理順序
     ///
-    /// 1. **epoch 開始 LR 同期**: `callbacks` 中の
-    ///    [`super::callbacks::Callback::LrSchedule`] それぞれについて
-    ///    `lr_for_epoch_begin()`（`callbacks` モジュール doc
-    ///    「LR 同期のタイミング」節）を読み `compiled.optimizer.set_lr`
-    ///    へ書き込む（複数存在する場合は `callbacks` の並び順で最後の
-    ///    ものが勝つ）。この時点の optimizer の学習率を
-    ///    `history.lr` へ記録する（`LrSchedule` が 1 つもない場合も
-    ///    常に記録する。既存学習率が epoch を通じて一定のまま
-    ///    記録される）。
-    /// 2. [`Self::fit`] と同一のバッチループ（`bind → forward →
-    ///    T::loss_for → backward → trainable_grads → optimizer.step →
-    ///    apply_parameters`）を回し `history.loss` へ記録する。
-    /// 3. 検証データ（`validation` が `Some`、または `config` の実効的な
-    ///    [`FitConfig::validation_split`] による末尾の分割）があれば
-    ///    eval モードへ一時的に切り替えて
-    ///    [`Self::evaluate`] と同じ演算列（`run_evaluate`。
-    ///    `config.batch_size` を使う）で評価し `history.val_loss` へ
-    ///    記録する。
-    /// 4. **epoch 末 callbacks**: `callbacks` を**スライス順**で処理
-    ///    する（いずれかが学習打ち切りを要求しても、当該 epoch の他の
-    ///    callback は必ず処理してから打ち切る）。
-    ///    - [`super::callbacks::Callback::ModelCheckpoint`][]: 監視値と
-    ///      `self` から `observe`（スナップショット更新）する（GPU の `fit_on` 系では、ホストの
-    ///      `state_dict()` ではなく常駐 store の現在の重みから取る。
-    ///      [`Self::fit_on`] の「現在の状態（段階的導入）」参照）。
-    ///      [`super::callbacks::ModelCheckpoint::to_file`] でパスを
-    ///      指定していれば、スナップショット更新時に safetensors
-    ///      ファイルへも書き出す（イシュー #2073。失敗した場合は
-    ///      下記「エラー」節参照）。
-    ///    - [`super::callbacks::Callback::LrSchedule`]: `advance` して
-    ///      内部状態（`Plateau` なら `ReduceLrOnPlateau::step`）を
-    ///      進める（optimizer への書き戻しは次 epoch 開始時のみ。
-    ///      「LR 同期のタイミング」節参照）。
-    ///    - [`super::callbacks::Callback::EarlyStopping`]: `observe` し、
-    ///      学習打ち切りを要求されたら（同一 epoch の他 callback 処理
-    ///      後に）ループを抜ける。止めた epoch は戻り値の
-    ///      [`History::stopped_epoch`] で読める（#4353）。
-    ///    - [`super::callbacks::Callback::CsvLogger`]・
-    ///      [`super::callbacks::Callback::JsonLogger`]（イシュー #2571）:
-    ///      その epoch の 1 行／1 要素を書く。ファイルの準備（truncate／
-    ///      ヘッダ・既存ファイルの検証）は fit の開始時（引数検査の後・
-    ///      モード変更の前）に行い、失敗は `InvalidArgument`。停止要求が
-    ///      あった epoch でも書く。
-    ///    - [`super::callbacks::Callback::Lambda`]（イシュー #2571）:
-    ///      fit ローカル epoch 番号と `&History` を渡してクロージャを
-    ///      呼ぶ。`Err` はそのまま返して fit を打ち切る（下記「エラー」節）。
+    /// 1. **epoch 開始 LR 同期**: `callbacks` 中の [`super::callbacks::Callback::LrSchedule`] それぞれについて
+    ///    `lr_for_epoch_begin()`（`callbacks` モジュール doc「LR 同期のタイミング」節）を読み
+    ///    `compiled.optimizer.set_lr` へ書き込む（複数あれば `callbacks` の並び順で最後のものが勝つ）。
+    ///    この時点の optimizer の学習率を `history.lr` へ記録する（`LrSchedule` が無くても常に記録する）。
+    /// 2. [`Self::fit`] と同一のバッチループ（`bind → forward → T::loss_for → backward →
+    ///    trainable_grads → optimizer.step → apply_parameters`）を回し `history.loss` へ記録する。
+    /// 3. 検証データ（`validation` が `Some`、または `config` の実効的な [`FitConfig::validation_split`]
+    ///    による末尾の分割）があれば、eval モードへ一時的に切り替えて [`Self::evaluate`] と同じ演算列
+    ///    （`run_evaluate`。`config.batch_size` を使う）で評価し `history.val_loss` へ記録する。
+    /// 4. **epoch 末 callbacks**: `callbacks` を**スライス順**で処理する（いずれかが学習打ち切りを
+    ///    要求しても、当該 epoch の他の callback は必ず処理してから打ち切る）。
+    ///    - [`super::callbacks::Callback::ModelCheckpoint`][]: 監視値と `self` から `observe`
+    ///      （スナップショット更新）する（GPU の `fit_on` 系では、ホストの `state_dict()` ではなく
+    ///      常駐 store の現在の重みから取る。[`Self::fit_on`] の「現在の状態（段階的導入）」参照）。
+    ///      [`super::callbacks::ModelCheckpoint::to_file`] でパスを指定していれば、スナップショット更新時に
+    ///      safetensors ファイルへも書き出す（失敗は下記「エラー」節）。
+    ///    - [`super::callbacks::Callback::LrSchedule`]: `advance` して内部状態（`Plateau` なら
+    ///      `ReduceLrOnPlateau::step`）を進める（optimizer への書き戻しは次 epoch 開始時のみ）。
+    ///    - [`super::callbacks::Callback::EarlyStopping`]: `observe` し、学習打ち切りを要求されたら
+    ///      （同一 epoch の他 callback 処理後に）ループを抜ける。止めた epoch は戻り値の
+    ///      [`History::stopped_epoch`] で読める。
+    ///    - [`super::callbacks::Callback::CsvLogger`]・[`super::callbacks::Callback::JsonLogger`]:
+    ///      その epoch の 1 行／1 要素を書く。ファイルの準備（truncate／ヘッダ・既存ファイルの検証）は
+    ///      fit の開始時（引数検査の後・モード変更の前）に行い、失敗は `InvalidArgument`。
+    ///      停止要求があった epoch でも書く。
+    ///    - [`super::callbacks::Callback::Lambda`]: fit ローカル epoch 番号と `&History` を渡して
+    ///      クロージャを呼ぶ。`Err` はそのまま返して fit を打ち切る（下記「エラー」節）。
     ///
     /// # fit 呼び出しをまたぐ状態の扱い
     ///
-    /// - [`super::callbacks::Callback::EarlyStopping`][]: 本メソッド
-    ///   呼び出しのたびに内部状態（`best`／`wait`／`stopped_epoch` 等）
-    ///   を**リセット**する（Keras `on_train_begin` と同じ。前回の
-    ///   呼び出しで停止済みの `EarlyStopping` を再利用しても即座には
-    ///   停止しない）。
-    /// - [`super::callbacks::Callback::ModelCheckpoint`]・
-    ///   [`super::callbacks::Callback::LrSchedule`]: 内部状態は
-    ///   **継続**する（optimizer 状態が `fit` 呼び出しをまたいで継続
-    ///   する既存契約——`fit(1)+fit(1) == fit(2)`——と整合する）。
-    /// - [`super::callbacks::Callback::CsvLogger`]・
-    ///   [`super::callbacks::Callback::JsonLogger`]・
-    ///   [`super::callbacks::Callback::Lambda`]（イシュー #2571）:
-    ///   epoch 番号は常に fit ローカル。ロガーのファイルは呼び出しごとに
-    ///   開き直し（`append(false)` なら truncate）、終了時に閉じる。
+    /// - [`super::callbacks::Callback::EarlyStopping`][]: 呼び出しのたびに内部状態（`best`／`wait`／
+    ///   `stopped_epoch` 等）を**リセット**する（Keras `on_train_begin` と同じ。前回停止済みの
+    ///   `EarlyStopping` を再利用しても即座には停止しない）。
+    /// - [`super::callbacks::Callback::ModelCheckpoint`]・[`super::callbacks::Callback::LrSchedule`]:
+    ///   内部状態は**継続**する（optimizer 状態が呼び出しをまたいで継続する契約
+    ///   `fit(1)+fit(1) == fit(2)` と整合する）。
+    /// - [`super::callbacks::Callback::CsvLogger`]・[`super::callbacks::Callback::JsonLogger`]・
+    ///   [`super::callbacks::Callback::Lambda`]: epoch 番号は常に fit ローカル。ロガーのファイルは
+    ///   呼び出しごとに開き直し（`append(false)` なら truncate）、終了時に閉じる。
     ///
     /// # `restore_best_weights`
     ///
-    /// `callbacks` 中に `restore_best_weights(true)` の
-    /// [`super::callbacks::Callback::EarlyStopping`] があり、かつ
-    /// best スナップショットが記録されていれば、本メソッドが返る
-    /// 直前に [`Self::load_state_dict`] でそこへ復元する（Keras 3 の
-    /// `restore_best_weights=True` と同じ意味論）。**この復元は
-    /// 学習打ち切り・完走・下記「エラー」節のエラーによる早期終了
-    /// （`Err` を返す経路）のいずれでも必ず行われる**——PR #1883
-    /// レビュー指摘の是正（イシュー #1763）: `EarlyStopping` が既に
-    /// 保持していたベストスナップショットが、epoch 途中のエラーに
-    /// よって黙って失われることはない。複数の `EarlyStopping` が
-    /// 該当する場合は `callbacks` の並び順で最後のものが勝つ。
+    /// `callbacks` 中に `restore_best_weights(true)` の [`super::callbacks::Callback::EarlyStopping`] があり、
+    /// かつ best スナップショットが記録されていれば、本メソッドが返る直前に [`Self::load_state_dict`] で
+    /// そこへ復元する（Keras 3 の `restore_best_weights=True` と同じ意味論）。**この復元は学習打ち切り・
+    /// 完走・下記「エラー」節のエラーによる早期終了（`Err` を返す経路）のいずれでも必ず行われる**
+    /// （`EarlyStopping` が保持していたベストスナップショットが epoch 途中のエラーで黙って失われることはない）。
+    /// 複数の `EarlyStopping` が該当する場合は `callbacks` の並び順で最後のものが勝つ。
     ///
-    /// # EMA（イシュー #2560）
+    /// # EMA
     ///
-    /// `callbacks` に [`super::callbacks::Callback::Ema`] があると、optimizer の更新を
-    /// `apply_parameters` した直後（`accumulate_steps > 1` では実際に step した時のみ）に
-    /// shadow を更新し、epoch 末の validation と callbacks は shadow へ差し替えた重みの下で
-    /// 実行して全経路で生の重みへ復帰する。fit 終了時にモデルの重みは上書きしない
-    /// （[`super::callbacks::EmaCallback::shadow_state_dict`] を呼び出し側が適用する）。
-    /// `Callback::Ema` の複数指定・`Optimizer::Lbfgs`・カスタム
-    /// train_step フックとの併用は `InvalidArgument`（決定記録
-    /// `docs/autodiff-ema-decision.md` §10.2・§13）。`compile_with_amp` とは併用でき、
-    /// AMP が非有限勾配で skip した step では shadow と `num_updates` を更新しない
-    /// （`num_updates` は実際に適用した step の数）。validation と epoch 末の差し替えは
-    /// skip の有無に関係なく実行する（決定記録 §17・イシュー #3831）。
+    /// `callbacks` に [`super::callbacks::Callback::Ema`] があると、optimizer の更新を `apply_parameters` した直後
+    /// （`accumulate_steps > 1` では実際に step した時のみ）に shadow を更新し、epoch 末の validation と
+    /// callbacks は shadow へ差し替えた重みの下で実行して全経路で生の重みへ復帰する。fit 終了時にモデルの重みは
+    /// 上書きしない（[`super::callbacks::EmaCallback::shadow_state_dict`] を呼び出し側が適用する）。
+    /// `Callback::Ema` の複数指定・`Optimizer::Lbfgs`・カスタム train_step フックとの併用は `InvalidArgument`
+    /// （決定記録 `docs/autodiff-ema-decision.md` §10.2・§13）。`compile_with_amp` とは併用でき、
+    /// AMP が非有限勾配で skip した step では shadow と `num_updates` を更新しない（`num_updates` は実際に
+    /// 適用した step の数）。validation と epoch 末の差し替えは skip の有無に関係なく実行する（決定記録 §17）。
     ///
-    /// `Monitor::Loss` を監視する `ModelCheckpoint`／`EarlyStopping` を `Callback::Ema` と併用すると、改善判定にはその epoch の訓練損失
-    /// （各バッチ時点の生の重みで計算した値。EMA 重みで計算した値ではない）を使い、保存・`restore_best_weights` で戻す重みは EMA 重みになる。
-    /// 判定値と保存重みは対応しない。EMA 重みで評価した値で判定したい場合は `Monitor::ValLoss`／`Monitor::ValMetric` を使う（決定記録 §15。イシュー #2844）。
+    /// `Monitor::Loss` を監視する `ModelCheckpoint`／`EarlyStopping` を `Callback::Ema` と併用すると、改善判定には
+    /// その epoch の訓練損失（各バッチ時点の生の重みで計算した値。EMA 重みで計算した値ではない）を使い、
+    /// 保存・`restore_best_weights` で戻す重みは EMA 重みになる。判定値と保存重みは対応しない。
+    /// EMA 重みで評価した値で判定したい場合は `Monitor::ValLoss`／`Monitor::ValMetric` を使う（決定記録 §15）。
     ///
-    /// # SWA（イシュー #3058）
+    /// # SWA
     ///
-    /// `callbacks` に [`super::callbacks::Callback::Swa`] があると、epoch 末（validation・
-    /// epoch 末 callbacks より前。それらは生の重みで実行する）に `epochs_seen >= swa_start` の
-    /// epoch で等重み平均を更新し、fit が `Ok` で終わったとき（学習打ち切りを含む）モデルの重みを
-    /// 平均化重みで上書きする。上書き直前の生の重み（`restore_best_weights` の書き戻し後）は
-    /// [`super::callbacks::SwaCallback::raw_state_dict`] から取り出せる。`Err` 終了では上書きしない。
+    /// `callbacks` に [`super::callbacks::Callback::Swa`] があると、epoch 末（validation・epoch 末 callbacks より前。
+    /// それらは生の重みで実行する）に `epochs_seen >= swa_start` の epoch で等重み平均を更新し、fit が `Ok` で
+    /// 終わったとき（学習打ち切りを含む）モデルの重みを平均化重みで上書きする。上書き直前の生の重み
+    /// （`restore_best_weights` の書き戻し後）は [`super::callbacks::SwaCallback::raw_state_dict`] から取り出せる。
+    /// `Err` 終了では上書きしない。
     ///
-    /// ## SWA の学習率と拒否条件（イシュー #3059）
+    /// ## SWA の学習率と拒否条件
     ///
-    /// `epochs_seen >= swa_start` の epoch は、epoch 開始時（`LrSchedule` の同期後）に `SwaLr` の
-    /// 学習率を optimizer へ書き `history.lr` に記録する（`LrSchedule` と併用した場合は SWA 区間で
-    /// SWA が優先し、`LrSchedule` の内部カウンタは進む）。次は fit 開始前に
-    /// [`AutodiffError::InvalidArgument`] で拒否し、モデル・compile 状態・callback は変えない:
-    /// `Callback::Swa` の複数指定・`Optimizer::Lbfgs`・`fit_with_train_step`・`compile_with_amp`・
-    /// `Callback::Ema` との併用・`EarlyStopping::restore_best_weights(true)` との併用・
-    /// `set_lr` 非対応 optimizer（RmsProp／Adagrad／Lamb）・param groups 設定時。
-    /// 基準 lr が 0 以下になった場合は fit 中に `InvalidArgument`（決定記録 §16・§17・§18）。
+    /// `epochs_seen >= swa_start` の epoch は、epoch 開始時（`LrSchedule` の同期後）に `SwaLr` の学習率を
+    /// optimizer へ書き `history.lr` に記録する（`LrSchedule` と併用した場合は SWA 区間で SWA が優先し、
+    /// `LrSchedule` の内部カウンタは進む）。次は fit 開始前に [`AutodiffError::InvalidArgument`] で拒否し、
+    /// モデル・compile 状態・callback は変えない: `Callback::Swa` の複数指定・`Optimizer::Lbfgs`・
+    /// `fit_with_train_step`・`compile_with_amp`・`Callback::Ema` との併用・
+    /// `EarlyStopping::restore_best_weights(true)` との併用・`set_lr` 非対応 optimizer（RmsProp／Adagrad／Lamb）・
+    /// param groups 設定時。基準 lr が 0 以下になった場合は fit 中に `InvalidArgument`（決定記録 §16・§17・§18）。
     ///
     /// # エラー
     ///
     /// [`Self::fit`] の既存エラー契約に加え:
-    /// - `config.epochs` が巨大で `History`（`loss`／`val_loss`／`lr`／
-    ///   `val_metrics`）や勾配累積バッファの確保に失敗した場合（イシュー
-    ///   #2249）→ 非アロケーションな `AutodiffError::Shape(ShapeError::
-    ///   ElementCountOverflow)`（`super::alloc_failed`。以前の
-    ///   `InvalidArgument(String)` から変更）。train／eval モードの
-    ///   復元・`compiled` の書き戻しは他のエラーと同様に行われる
-    /// - `config.accumulate_steps > 1` で、optimizer へ渡す累積勾配（累積境界・
-    ///   epoch 末の端数 flush）に NaN／±inf が含まれる場合（f32 加算の overflow。
-    ///   イシュー #2855）→ 更新前に `InvalidArgument`。拒否した更新は適用されず、
-    ///   モード復元・`compiled` の書き戻しは他のエラーと同様に行われる
-    /// - `CsvLogger`／`JsonLogger` のファイル準備（開始時）・書き込み
-    ///   （epoch 末）の失敗、および append 時の既存ファイルの不整合
-    ///   → `InvalidArgument`。`LambdaCallback` が返した `Err` はそのまま
-    ///   返る。いずれも `restore_best_weights` の復元・モード復元・
-    ///   `compiled` の書き戻しは通常どおり行われる（開始時の失敗は
-    ///   学習前のため `compiled` の書き戻しのみ）
-    /// - `callbacks` のいずれかが `monitor == Monitor::ValLoss`
-    ///   （[`super::callbacks::EarlyStopping`]／
-    ///   [`super::callbacks::ModelCheckpoint`] の既定・
-    ///   [`super::callbacks::LrSchedule::plateau`] の既定）で
-    ///   検証データ（明示の `validation` も実効的な `validation_split` も）が無い
-    ///   場合 → `InvalidArgument`
+    /// - `config.epochs` が巨大で `History`（`loss`／`val_loss`／`lr`／`val_metrics`）や勾配累積バッファの
+    ///   確保に失敗した場合 → 非アロケーションな `AutodiffError::Shape(ShapeError::ElementCountOverflow)`
+    ///   （`super::alloc_failed`）。train／eval モードの復元・`compiled` の書き戻しは他のエラーと同様に行われる
+    /// - `config.accumulate_steps > 1` で、optimizer へ渡す累積勾配（累積境界・epoch 末の端数 flush）に
+    ///   NaN／±inf が含まれる場合（f32 加算の overflow）→ 更新前に `InvalidArgument`。拒否した更新は
+    ///   適用されず、モード復元・`compiled` の書き戻しは他のエラーと同様に行われる
+    /// - `CsvLogger`／`JsonLogger` のファイル準備（開始時）・書き込み（epoch 末）の失敗、および append 時の
+    ///   既存ファイルの不整合 → `InvalidArgument`。`LambdaCallback` が返した `Err` はそのまま返る。
+    ///   いずれも `restore_best_weights` の復元・モード復元・`compiled` の書き戻しは通常どおり行われる
+    ///   （開始時の失敗は学習前のため `compiled` の書き戻しのみ）
+    /// - `callbacks` のいずれかが `monitor == Monitor::ValLoss`（[`super::callbacks::EarlyStopping`]／
+    ///   [`super::callbacks::ModelCheckpoint`] の既定・[`super::callbacks::LrSchedule::plateau`] の既定）で
+    ///   検証データ（明示の `validation` も実効的な `validation_split` も）が無い場合 → `InvalidArgument`
     ///   （train／eval モード変更前に検査するため復元は不要）
-    /// - compile 済み optimizer が `RmsProp`／`Adagrad`／`Lamb`
-    ///   （イシュー #2170。いずれも `set_lr` 非対応）で `callbacks` に
-    ///   [`super::callbacks::Callback::LrSchedule`] を含む場合 →
-    ///   `InvalidArgument`（train／eval モード変更前に検査するため
-    ///   復元は不要。[`Optimizer`] enum doc 参照）
-    /// - param groups が空でなく `Callback::LrSchedule` を含む場合（#3834）:
-    ///   compile 時の optimizer の lr が 0 または非有限、または AMP 入口
-    ///   （[`Self::compile_with_amp_and_param_groups`]）で compile 済みの場合 →
-    ///   `InvalidArgument`（モード変更前）。epoch 開始時の group の有効 lr が
-    ///   非有限になった場合も、その epoch の step 前に `InvalidArgument`
-    /// - `LrSchedule::advance`／`optimizer.set_lr` が失敗した場合
-    ///   （例: ユーザー定義 `LrScheduler` が非有限値を返した）→
-    ///   `restore_best_weights` を（該当すれば）適用したうえで、
-    ///   その時点のエラーをそのまま返す（[`Self::fit`] と同じ
-    ///   fail-closed 契約: compile 済み状態は維持したまま返す）
-    /// - `ModelCheckpoint::to_file` 指定時にファイル保存が失敗した
-    ///   場合（イシュー #2073）→ `InvalidArgument`。in-memory
-    ///   スナップショット（`best`／`best_epoch`／`state`）は永続化に
-    ///   成功した場合のみ前進させる契約のため、保存失敗した epoch の
-    ///   更新はコミットされず改善前の値のまま据え置かれる
-    ///   （`ModelCheckpoint::observe` 節参照。一時的な保存失敗が
-    ///   解消した次回以降の `fit_with_callbacks` 呼び出しで再試行
-    ///   できる）。上記と同じく `restore_best_weights` を（該当すれば）
-    ///   適用したうえで返す
+    /// - compile 済み optimizer が `RmsProp`／`Adagrad`／`Lamb`（いずれも `set_lr` 非対応）で `callbacks` に
+    ///   [`super::callbacks::Callback::LrSchedule`] を含む場合 → `InvalidArgument`
+    ///   （モード変更前に検査するため復元は不要。[`Optimizer`] enum doc 参照）
+    /// - param groups が空でなく `Callback::LrSchedule` を含む場合: compile 時の optimizer の lr が 0 または
+    ///   非有限、または AMP 入口（[`Self::compile_with_amp_and_param_groups`]）で compile 済みの場合 →
+    ///   `InvalidArgument`（モード変更前）。epoch 開始時の group の有効 lr が非有限になった場合も、
+    ///   その epoch の step 前に `InvalidArgument`
+    /// - `LrSchedule::advance`／`optimizer.set_lr` が失敗した場合（例: ユーザー定義 `LrScheduler` が非有限値を
+    ///   返した）→ `restore_best_weights` を（該当すれば）適用したうえで、その時点のエラーをそのまま返す
+    ///   （[`Self::fit`] と同じ fail-closed 契約: compile 済み状態は維持したまま返す）
+    /// - `ModelCheckpoint::to_file` 指定時にファイル保存が失敗した場合 → `InvalidArgument`。in-memory
+    ///   スナップショット（`best`／`best_epoch`／`state`）は永続化に成功した場合のみ前進させる契約のため、
+    ///   保存失敗した epoch の更新はコミットされず改善前の値のまま据え置かれる
+    ///   （`ModelCheckpoint::observe` 節参照。一時的な保存失敗が解消した次回以降の呼び出しで再試行できる）。
+    ///   上記と同じく `restore_best_weights` を（該当すれば）適用したうえで返す
     pub fn fit_with_callbacks<T: FitTarget>(
         &mut self,
         x: &Tensor<f32>,
@@ -3109,29 +2958,22 @@ impl Sequential {
         )
     }
 
-    /// [`Self::fit_with_callbacks`] の拡張版（イシュー #2072・親
-    /// #2059）: `metrics`（[`super::metrics::Metrics`] の集合）を追加で
+    /// [`Self::fit_with_callbacks`] の拡張版。`metrics`（[`super::metrics::Metrics`] の集合）を追加で
     /// 受け取り、検証データ（`validation` が `Some`、または `config` の実効的な
     /// [`FitConfig::validation_split`] による分割）がある場合のみ epoch 末に
-    /// [`super::metrics::MetricsResult`] を計算して
-    /// [`History::val_metrics`] へ積む。`metrics = &[]` のとき
-    /// [`Self::fit_with_callbacks`] と完全に同一の演算列・戻り値になる
-    /// （`fit_with_metrics_empty_matches_fit_with_callbacks_bit_exact`
-    /// で検証）。
+    /// [`super::metrics::MetricsResult`] を計算して [`History::val_metrics`] へ積む。
+    /// `metrics = &[]` のとき [`Self::fit_with_callbacks`] と完全に同一の演算列・戻り値になる
+    /// （`fit_with_metrics_empty_matches_fit_with_callbacks_bit_exact` で検証）。
     ///
-    /// metrics 計算は validation フェーズ（[`Self::evaluate`] と同じ
-    /// eval モード）でのみ行うため、学習の演算列（`bind → forward →
-    /// T::loss_for → backward → trainable_grads → optimizer.step →
-    /// apply_parameters`）・`history.loss`／`lr` は
+    /// metrics 計算は validation フェーズ（[`Self::evaluate`] と同じ eval モード）でのみ行うため、
+    /// 学習の演算列（`bind → forward → T::loss_for → backward → trainable_grads →
+    /// optimizer.step → apply_parameters`）・`history.loss`／`lr` は
     /// [`Self::fit_with_callbacks`] と bit 完全一致する。
     ///
-    /// [`super::callbacks::Callback::ModelCheckpoint`]／
-    /// [`super::callbacks::Callback::EarlyStopping`]／
-    /// [`super::callbacks::Callback::LrSchedule`] は
-    /// [`super::callbacks::Monitor::ValMetric`] で metrics を監視
-    /// できる（`MonitorMode` の既定は `Min` のまま——accuracy 等を
-    /// 監視する場合は呼び出し側が `.mode(MonitorMode::Max)` を明示する
-    /// 必要がある。自動推定はしない）。
+    /// [`super::callbacks::Callback::ModelCheckpoint`]／[`super::callbacks::Callback::EarlyStopping`]／
+    /// [`super::callbacks::Callback::LrSchedule`] は [`super::callbacks::Monitor::ValMetric`] で
+    /// metrics を監視できる（`MonitorMode` の既定は `Min` のまま。accuracy 等を監視する場合は
+    /// 呼び出し側が `.mode(MonitorMode::Max)` を明示する必要がある。自動推定はしない）。
     ///
     /// # `validation_split` との併用
     ///
@@ -3222,21 +3064,18 @@ impl Sequential {
     }
 
     /// `PrefetchDataLoader`（バックグラウンド worker によるバッチ先読み）で学習バッチを
-    /// 供給する [`Self::fit_with_metrics`]（イシュー #2605・親 #2603・ルート #2499。
-    /// 公開形は `docs/tensor-core-data-prefetch-decision.md` §4 の推奨案）。
+    /// 供給する [`Self::fit_with_metrics`]（公開形は `docs/tensor-core-data-prefetch-decision.md` §4 の推奨案）。
     ///
     /// 引数は [`Self::fit_with_metrics`] の並びに `prefetch`（[`crate::data::PrefetchConfig`]。
-    /// 値渡し）を `config` の直後へ加えたものだけで、新しい設定型・[`FitConfig`] への
-    /// フィールド追加はない。**意味論契約**: 任意の `(num_workers, prefetch_depth)` で
-    /// [`Self::fit_with_metrics`] と bit 一致する（`History`・最終パラメータ・epoch 後の
-    /// グローバル RNG 状態）。適用は学習ローダーのみで、validation／`evaluate` の
-    /// ローダーは従来どおり。
+    /// 値渡し）を `config` の直後へ加えたものだけで、新しい設定型・[`FitConfig`] へのフィールド追加はない。
+    /// **意味論契約**: 任意の `(num_workers, prefetch_depth)` で [`Self::fit_with_metrics`] と bit 一致する
+    /// （`History`・最終パラメータ・epoch 後のグローバル RNG 状態）。適用は学習ローダーのみで、
+    /// validation／`evaluate` のローダーは通常のまま。
     ///
-    /// [`Self::fit_with_train_step`]・[`Self::fit_with_weights`] とは併用できない
-    /// （合成入口は提供しない）。エラーは既存の `AutodiffError::InvalidArgument` へ
-    /// 写す（worker の起動失敗・panic を含む。失敗後もモデルの train／eval モードと
-    /// `compile` 状態は復元される）。epoch ごとに最大 `num_workers` 本のスレッドを
-    /// 生成・破棄する。
+    /// [`Self::fit_with_train_step`]・[`Self::fit_with_weights`] とは併用できない（合成入口は提供しない）。
+    /// エラーは既存の `AutodiffError::InvalidArgument` へ写す（worker の起動失敗・panic を含む。
+    /// 失敗後もモデルの train／eval モードと `compile` 状態は復元される）。
+    /// epoch ごとに最大 `num_workers` 本のスレッドを生成・破棄する。
     ///
     /// **性能改善は保証しない**: 計測では worker 化による純粋な高速化は確認できていない
     /// （`docs/perf/logs/data-loader-prefetch-2183/README.md`）。
@@ -3293,53 +3132,43 @@ impl Sequential {
         )
     }
 
-    /// カスタム学習 step フック付きの `fit`（イシュー #2568・親 #2499。
-    /// Keras `Model.train_step()` 相当）。既定のバッチ処理（`bind →
-    /// forward → loss → backward → trainable_grads → optimizer.step →
-    /// apply_parameters`）を `train_step` の呼び出しへ丸ごと差し替える。
-    /// epoch ループ・バッチ分割・callbacks・validation・metrics・
-    /// `History` 集計は [`Self::fit_with_metrics`] と共通
-    /// （`docs/compat-train-step-hook-decision.md` §8.1）。
+    /// カスタム学習 step フック付きの `fit`（Keras `Model.train_step()` 相当）。
+    /// 既定のバッチ処理（`bind → forward → loss → backward → trainable_grads →
+    /// optimizer.step → apply_parameters`）を `train_step` の呼び出しへ丸ごと差し替える。
+    /// epoch ループ・バッチ分割・callbacks・validation・metrics・`History` 集計は
+    /// [`Self::fit_with_metrics`] と共通（`docs/compat-train-step-hook-decision.md` §8.1）。
     ///
-    /// フックは `(&Sequential, x_batch, y_batch, &mut TrainStepOptimizer)`
-    /// を受け取り、[`TrainStepOutput`] を返す。`Some(updated)`（
-    /// [`TrainStepOutput::with_updated`]）は `apply_parameters` の個数・
-    /// shape 検査を経て適用され、`None`（[`TrainStepOutput::new`] のみ）
-    /// なら更新をスキップする。損失はサンプル数で重み付けした平均として
-    /// `History.loss` に記録される。
+    /// フックは `(&Sequential, x_batch, y_batch, &mut TrainStepOptimizer)` を受け取り、
+    /// [`TrainStepOutput`] を返す。`Some(updated)`（[`TrainStepOutput::with_updated`]）は
+    /// `apply_parameters` の個数・shape 検査を経て適用され、`None`（[`TrainStepOutput::new`] のみ）
+    /// なら更新をスキップする。損失はサンプル数で重み付けした平均として `History.loss` に記録される。
     ///
     /// # 意味論
     ///
-    /// - フック実行中は `is_compiled()` が `false` になる（内部で compiled
-    ///   状態を一時的に取り出すため）。
+    /// - フック実行中は `is_compiled()` が `false` になる（内部で compiled 状態を一時的に取り出すため）。
     /// - train モードは fit 開始時に `true` にし、終了時に必ず元へ戻す。
-    /// - `lr` は epoch 開始時に `LrSchedule` callback が同期した値で、
-    ///   [`TrainStepOptimizer::lr`] から読める。
+    /// - `lr` は epoch 開始時に `LrSchedule` callback が同期した値で、[`TrainStepOptimizer::lr`] から読める。
     /// - validation は `compile` 時の [`Loss`] で評価される。
-    /// - フックが `Err` を返した場合は fit が `Err` になり、compiled 状態と
-    ///   モードは維持される。
+    /// - フックが `Err` を返した場合は fit が `Err` になり、compiled 状態とモードは維持される。
     ///
     /// # Panics
     ///
-    /// フックが panic した場合は捕捉しない。モデルは未 compile 状態に落ち
-    /// （compiled を取り出した後のため）、以後の `fit` 系は
-    /// `InvalidArgument` を返す。
+    /// フックが panic した場合は捕捉しない。モデルは未 compile 状態に落ち（compiled を取り出した後のため）、
+    /// 以後の `fit` 系は `InvalidArgument` を返す。
     ///
     /// # エラー
     ///
-    /// [`Self::fit_with_metrics`] の既存エラー契約に加え、次はいずれも
-    /// `InvalidArgument`:
+    /// [`Self::fit_with_metrics`] の既存エラー契約に加え、次はいずれも `InvalidArgument`:
     /// - 未 compile
     /// - AMP（`compile_with_amp`）との併用
     /// - `accumulate_steps > 1`
-    /// - `Optimizer::Lbfgs`（closure 駆動のためフックの `step` 経路と
-    ///   併用できない）
+    /// - `Optimizer::Lbfgs`（closure 駆動のためフックの `step` 経路と併用できない）
     ///
-    /// # param groups との関係（イシュー #2553）
+    /// # param groups との関係
     ///
-    /// [`Self::compile_with_param_groups`] で groups を設定していると、フック内
-    /// `opt.step` に epoch 開始時の有効 groups（学習率スケジュールの倍率を反映。#3834）が適用される。スロット添字は `step` に
-    /// 渡した `params` の位置。
+    /// [`Self::compile_with_param_groups`] で groups を設定していると、フック内 `opt.step` に
+    /// epoch 開始時の有効 groups（学習率スケジュールの倍率を反映）が適用される。
+    /// スロット添字は `step` に渡した `params` の位置。
     ///
     /// # 例
     ///
@@ -3418,8 +3247,8 @@ impl Sequential {
     }
 
     /// クラス別・サンプル別の損失重みと [`FitConfig::validation_split`] に対応した
-    /// `fit`（Keras `fit(class_weight=, sample_weight=)` 相当。イシュー #2564・
-    /// 親 #2562。公開形は `docs/compat-fit-sample-weighting-decision.md` §11.1）。
+    /// `fit`（Keras `fit(class_weight=, sample_weight=)` 相当。公開形は
+    /// `docs/compat-fit-sample-weighting-decision.md` §11.1）。
     ///
     /// [`Self::fit_with_metrics`] と同じ引数に `weights`（[`FitWeights`]）を加えた入口で、
     /// 同じ非公開経路（`fit_with_callbacks_named`）へ委譲する。`weights` が
@@ -3430,8 +3259,7 @@ impl Sequential {
     /// （`w_i = sample_weight[i] × class_weight.get(y_i).unwrap_or(1.0)`）にする。
     /// `History::loss` は重み付き値、`val_loss`／`val_metrics` は重みなし
     /// （[`Self::evaluate`] と bit 一致）。勾配累積・AMP とは併用できる。
-    /// 新規 `Op`／カーネルは追加せず、既存 `Var` 演算の合成のみのため CPU／CUDA／Metal
-    /// のいずれのバックエンドでも動く。
+    /// 既存 `Var` 演算の合成のみのため CPU／CUDA／Metal のいずれでも動く。
     ///
     /// # エラー（いずれも `InvalidArgument`。モード変更・パラメータ更新の前に拒否する）
     ///
@@ -3445,12 +3273,12 @@ impl Sequential {
     /// - `validation_split` が非有限・負・`1` 以上・学習側／検証側が 0 件になる値、
     ///   明示 `validation` との併用（[`FitConfig::validation_split`]）
     ///
-    /// # 非有限値の拒否（イシュー #2564・レビュー指摘 #2823）
+    /// # 非有限値の拒否
     ///
     /// 非既定の重みでは、optimizer へ渡す前に (1) 重み付き損失、(2) 各マイクロバッチの勾配、
     /// (3) 累積境界・epoch 末の端数 flush で実際に渡す累積勾配（f32 加算の overflow を含む）を
     /// 検査し、NaN／±inf があれば `InvalidArgument` を返す。(3) は既定の重みでも
-    /// `accumulate_steps > 1` なら適用される（イシュー #2855）。拒否した更新は適用されず、
+    /// `accumulate_steps > 1` なら適用される。拒否した更新は適用されず、
     /// パラメータ・optimizer 状態は拒否時点の直前の状態のまま（それまでに成功した step は
     /// 既存 `fit` 系と同じく巻き戻さない）。train／eval モードは呼び出し前へ復元する。
     ///
@@ -3503,13 +3331,13 @@ impl Sequential {
     }
 
     /// GPU（または CPU）の常駐 store 上で学習する `fit` の専用入口
-    /// （イシュー #4375。決定記録 `docs/compat-gpu-fit-entry-decision.md` §4。案 B）。
+    /// （決定記録 `docs/compat-gpu-fit-entry-decision.md` §4。案 B）。
     ///
     /// [`Self::fit`] と同じ引数に `device` を足した形で、明示の検証データ・callbacks・metrics を引数に取らない
     /// [`Self::fit_on_with_callbacks`] と同じ経路を通る。[`FitConfig::validation_split`] で
-    /// 学習データ末尾を自動分割した場合は検証データが生成され、`History.val_loss` に記録される。`Device::Cpu` も受け付けるが、CPU の
-    /// [`Self::fit`] へは委譲しない（常駐 store の経路を CPU で動かす）。事前に
-    /// [`Self::compile`] を呼ぶこと。
+    /// 学習データ末尾を自動分割した場合は検証データが生成され、`History.val_loss` に記録される。
+    /// `Device::Cpu` も受け付けるが、CPU の [`Self::fit`] へは委譲しない（常駐 store の経路を CPU で動かす）。
+    /// 事前に [`Self::compile`] を呼ぶこと。
     ///
     /// # 現在の状態（段階的導入）
     ///
@@ -3567,8 +3395,7 @@ impl Sequential {
     ///   `Callback::Ema`／`Callback::Swa`・空モデル・学習中に p > 0 の
     ///   Dropout 系・`gelu_tanh`）は `AutodiffError::Backend(BackendError::Unsupported(_))`。
     ///   静的に分かる未対応は最初の 1 件で止めず、1 つの `Unsupported` に層の添字つきで**まとめて列挙**し、
-    ///   `site/guides/gpu-training.md` の「対応範囲」節を案内する（#4639）。
-    ///   p = 0 の Dropout 系は恒等写像として通る。
+    ///   `site/guides/gpu-training.md` の「対応範囲」節を案内する。p = 0 の Dropout 系は恒等写像として通る。
     /// - `FitConfig::validation_split` は既存 `fit_with_callbacks` と同じ分割（シャッフル前に末尾を
     ///   検証側へ）で使える。不正値（非有限・負・`1` 以上・分割後に学習側／検証側が 0 件になる値）と、
     ///   非ゼロの有効な分割率と明示 validation の併用は E1 より前に `InvalidArgument`
@@ -5597,36 +5424,24 @@ mod lbfgs_fit_failure_tests {
         })
     }
 
-    /// `docs/autodiff-lbfgs-decision.md` §8「`run_fit` のバッチ処理」節が
-    /// 予定する復元契約: L-BFGS の 1 outer step 内で closure を 2 回以上
-    /// 評価した後（＝ 1 回目の評価は成功し、内部反復の固定ステップ更新後
-    /// の 2 回目以降の評価で失敗する）に `Lbfgs::try_step_closure` が
-    /// `Err` を返した場合、`lbfgs_batch_step` は
-    /// （1）`fit` 呼び出しが `Err` を返す・
-    /// （2）`Sequential::trainable_parameters()` が `fit` 呼び出し前
-    ///    （この step 開始前と同じ。1 epoch・フルバッチのため両者は
-    ///    一致する）と bit 完全一致で復元される・
-    /// （3）`Sequential::is_compiled()` が維持される・
-    /// （4）同じモデルで再度 `fit`／`evaluate` が呼び出し可能である
-    /// ことを満たす。
+    /// `docs/autodiff-lbfgs-decision.md` §8「`run_fit` のバッチ処理」節の復元契約。
+    /// L-BFGS の 1 outer step 内で closure を 2 回以上評価した後（1 回目は成功し、
+    /// 内部反復の固定ステップ更新後の 2 回目以降で失敗する）に
+    /// `Lbfgs::try_step_closure` が `Err` を返したとき、`lbfgs_batch_step` は次を満たす。
+    /// - （1）`fit` 呼び出しが `Err` を返す
+    /// - （2）`Sequential::trainable_parameters()` が `fit` 呼び出し前と bit 完全一致で復元される
+    ///   （1 epoch・フルバッチのため step 開始前と一致する）
+    /// - （3）`Sequential::is_compiled()` が維持される
+    /// - （4）同じモデルで再度 `fit`／`evaluate` が呼び出し可能である
     ///
-    /// **決定的な失敗誘発の仕組み**: `LbfgsConfig::line_search`
-    /// （既定 `LbfgsLineSearch::None`。固定ステップ）でも、固定ステップの
-    /// 反復は「`x += t·d` 更新直後の反復末尾で closure を再評価し次反復の
-    /// `loss`／`flat_grad` を得る」契約（`lbfgs.rs` モジュール doc）を
-    /// 持つため `max_iter >= 2` で closure が複数回呼ばれる。極端に大きい
-    /// `lr`（`1e30`）を与えると、1 回目の評価（元のパラメータ・有限）で
-    /// 得た勾配方向へ 1 回目のステップを踏んだ時点でパラメータが桁違いに
-    /// 巨大化する（それ自体はまだ有限）。この巨大パラメータで forward
-    /// した 2 回目の closure 評価は、MSE loss の二乗項が `f32::MAX`
-    /// （約 3.4e38）を超えて `inf` になる（`(1e30)^2 = 1e60`）ため
-    /// 非有限となり、`Lbfgs` 内部の closure 戻り値検証（`lbfgs.rs`
-    /// モジュール doc「closure 戻り値の検証」節）が `InvalidArgument` を
-    /// 返す。パラメータ自体（`x += t·d` 直後の値）は有限のままのため、
-    /// `Lbfgs::try_step_closure` はこの巨大パラメータで closure を実際に
-    /// 呼び出す（`lbfgs_batch_step` の closure が
-    /// `model.apply_parameters(trial)` を実行してから forward する）ため、
-    /// 「trial 書き込み後の失敗」という復元経路を確実に踏む。
+    /// **決定的な失敗誘発**: `LbfgsConfig::line_search`（既定 `LbfgsLineSearch::None`。固定ステップ）でも、
+    /// 固定ステップの反復は「`x += t·d` 更新直後の反復末尾で closure を再評価し次反復の `loss`／`flat_grad` を得る」契約（`lbfgs.rs`
+    /// モジュール doc）により `max_iter >= 2` で closure が複数回呼ばれる。極端に大きい `lr`（`1e30`）で
+    /// 1 回目のステップを踏むとパラメータが桁違いに巨大化する（それ自体はまだ有限）。この巨大パラメータで
+    /// forward した 2 回目の評価は MSE の二乗項が `f32::MAX`（約 3.4e38）を超えて `inf` になり
+    /// （`(1e30)^2 = 1e60`）、`Lbfgs` の closure 戻り値検証（`lbfgs.rs` モジュール doc「closure
+    /// 戻り値の検証」節）が `InvalidArgument` を返す。closure は `model.apply_parameters(trial)` を
+    /// 実行してから forward するため、「trial 書き込み後の失敗」という復元経路を確実に踏む。
     #[test]
     fn lbfgs_fit_restores_params_and_keeps_compiled_after_multi_eval_failure() {
         let (x, y) = gen_regression_data(0x1BF6_D474);
