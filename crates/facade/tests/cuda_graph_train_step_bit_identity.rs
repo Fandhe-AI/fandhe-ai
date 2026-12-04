@@ -1,4 +1,4 @@
-//! イシュー #3260: 学習 step 全体の Graph capture（opt-in・既定 OFF。環境変数
+//! 学習 step 全体の Graph capture（opt-in・既定 OFF。環境変数
 //! `FANDHE_AI_CUDA_GRAPH_TRAIN`）を、facade の公開入口 `Sequential::train_step_resident` 経由で
 //! 実行したときの loss・更新後パラメータの bit 一致を検証する CUDA 実機テスト
 //! （GB10 等。`#[ignore]`。決定記録 `docs/backend-cuda-graph-step-capture-design.md` §8）。
@@ -11,7 +11,7 @@
 //!   （黙って非 capture に落ちても bit 一致は合格してしまうため必須）
 //! - `dump_bits_for_two_process_diff`: 環境変数を設定しない Legacy stream のプロセスと、
 //!   `FANDHE_AI_CUDA_GRAPH_TRAIN=1` のプロセスで同じ列を標準出力へ出す。`BITS` 行を `diff` で
-//!   完全一致させる（stream 種別が違う 2 つの構成の突合。#1350・#1480 と同じ方式）
+//!   完全一致させる（stream 種別が違う 2 つの構成の突合）
 //!
 //! # 実行方法
 //! stream 種別は ordinal ごとに sticky なので、各テストは `--exact` で単独・単スレッド実行する。

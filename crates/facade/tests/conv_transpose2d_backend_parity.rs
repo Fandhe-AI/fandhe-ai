@@ -1,24 +1,20 @@
-//! `Var::conv_transpose2d`（col2im＋GEMM。イシュー #2067・設計
-//! `docs/conv-ops-design.md` §15）の facade 到達経路（既存 `Var`
-//! 再エクスポート経由。新規 `pub use`／`pub fn` は追加していない）の
-//! 受け入れ条件対応テスト（`conv2d_backend_parity.rs` と同型）。
+//! `Var::conv_transpose2d`（col2im＋GEMM。設計 `docs/conv-ops-design.md` §15）の
+//! facade 到達経路（既存 `Var` 再エクスポート経由。新規 `pub use`／`pub fn` は
+//! 追加していない）の受け入れ条件対応テスト（`conv2d_backend_parity.rs` と同型）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`。`im2col`／`col2im`
-//!   override 実装）と `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。
-//!   ホスト `eval::im2col`／`col2im` フォールバック経路）で forward／
-//!   backward を bit 同一で突き合わせる。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`。`im2col`／`col2im` override 実装）と
+//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。ホスト `eval::im2col`／`col2im`
+//!   フォールバック経路）で forward／backward を bit 同一で突き合わせる。
 //! - 同じく属性なし: 「実装計画」§0 で確認した CPU 側の bit 同一契約
-//!   （`CpuBackendOps::gemm_batched` override は既定合成実装と bit
-//!   同一・`gemm_fp32_strict` は override されず既定 `self.gemm` に
-//!   委譲）に基づき、`CpuBackendOps` 上で `conv_transpose2d` forward
-//!   と `Op::Conv2d` VJP の d_input・`Op::ConvTranspose2d` VJP の
-//!   d_input と `conv2d` forward が bit 一致することを固定する
+//!   （`CpuBackendOps::gemm_batched` override は既定合成実装と bit 同一・
+//!   `gemm_fp32_strict` は override されず既定 `self.gemm` に委譲）に基づき、
+//!   `CpuBackendOps` 上で `conv_transpose2d` forward と `Op::Conv2d` VJP の d_input・
+//!   `Op::ConvTranspose2d` VJP の d_input と `conv2d` forward が bit 一致することを固定する
 //!   （`grad.rs` unit test の CPU 版）。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の経路を CPU tape
-//!   と `assert_parity`（REQ-2 複合判定）で比較する。実機未実測のまま
-//!   出荷し記入欄を残す（`docs/perf/logs/conv-transpose2d-2067/
-//!   README.md`）。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／
+//!   `tape_for(Device::Cuda(0))` の経路を CPU tape と `assert_parity`（REQ-2 複合判定）で
+//!   比較する。実機未実測のまま出荷し記入欄を残す
+//!   （`docs/perf/logs/conv-transpose2d-2067/README.md`）。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;

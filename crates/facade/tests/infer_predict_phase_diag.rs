@@ -1,31 +1,24 @@
-//! イシュー #1218（`docs/perf/cpu-infer-predict-profile.md`）: CPU 推論
-//! `Sequential::predict` 経路のフェーズ分解 record-only 診断ベンチ
-//! （`infer_fixed_cost_bench.rs`・`device_param_store_bench.rs` と同じ
-//! 方針。hard assert しない。`.claude/rules/coding-rust.md`「ベンチは
-//! 5 回計測の中央値」）。
+//! `docs/perf/cpu-infer-predict-profile.md`: CPU 推論 `Sequential::predict` 経路の
+//! フェーズ分解 record-only 診断ベンチ（`infer_fixed_cost_bench.rs`・
+//! `device_param_store_bench.rs` と同じ方針。hard assert しない。
+//! `.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」）。
 //!
-//! `--task infer --phases`（`bench-fandhe`）はハーネス制約
-//! （`MEASURE_ERROR`）で predict 内部の内訳を取れない
-//! （`docs/perf/train-step-phase-breakdown.md` §15.5）ため、本ベンチは
-//! `fandhe_ai_backend_cpu::CpuBackendOps` を直接呼び、`Sequential::
-//! predict`（イシュー #1218 で `Linear`→`ReLU` を `gemm_bias_act` へ
-//! 結線済み）を構成する各フェーズ（1 個目の `Linear`→`ReLU` の融合
-//! カーネル・2 個目の `Linear` の非融合合成〈`gemm`→`add`〉）と全体を
-//! 個別に計測し、どのフェーズが `predict` 全体に対して支配的かを
-//! 記録する。
+//! `--task infer --phases`（`bench-fandhe`）はハーネス制約（`MEASURE_ERROR`）で predict
+//! 内部の内訳を取れない（`docs/perf/train-step-phase-breakdown.md` §15.5）ため、本ベンチは
+//! `fandhe_ai_backend_cpu::CpuBackendOps` を直接呼び、`Sequential::predict`
+//! （`Linear`→`ReLU` は `gemm_bias_act` へ結線済み）を構成する各フェーズ
+//! （1 個目の `Linear`→`ReLU` の融合カーネル・2 個目の `Linear` の非融合合成〈`gemm`→`add`〉）と
+//! 全体を個別に計測し、どのフェーズが `predict` 全体に対して支配的かを記録する。
 //!
-//! **形状**: `infer_fixed_cost_bench.rs` と同じ framework-compare 推論
-//! プロトコル（batch 64・784→256→ReLU→10）。
+//! **形状**: `infer_fixed_cost_bench.rs` と同じ framework-compare 推論プロトコル
+//! （batch 64・784→256→ReLU→10）。
 //!
 //! **検証する仮説**（`docs/perf/cpu-infer-predict-profile.md` 参照）:
-//! - (i) `CpuBackendOps::new()` は ZST（`crates/backend-cpu/src/ops.rs`）
-//!   のため計測に現れないはず（本ベンチはループ内で毎回 `new()` する
-//!   構成と 1 回だけ構築する構成を両方計測して比較する）
-//! - (ii) 融合 `gemm_bias_act`（L1）と非融合合成（L2 の `gemm`→`add`）の
-//!   相対コスト
+//! - (i) `CpuBackendOps::new()` は ZST（`crates/backend-cpu/src/ops.rs`）のため計測に
+//!   現れないはず（ループ内で毎回 `new()` する構成と 1 回だけ構築する構成を両方計測して比較する）
+//! - (ii) 融合 `gemm_bias_act`（L1）と非融合合成（L2 の `gemm`→`add`）の相対コスト
 //! - (iii) `predict` 全体 ≈ L1 フェーズ + L2 フェーズの和に近いか
-//!   （乖離が大きい場合、層間の中間 `Tensor` 割当等の固定費が別途
-//!   支配的である可能性を示す）
+//!   （乖離が大きい場合、層間の中間 `Tensor` 割当等の固定費が別途支配的である可能性を示す）
 
 use std::time::Instant;
 

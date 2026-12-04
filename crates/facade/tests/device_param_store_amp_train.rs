@@ -1,32 +1,25 @@
-//! イシュー #2181（AMP の `DeviceParamStore` 常駐更新への結線）の受け入れ
-//! 条件検証。
+//! AMP の `DeviceParamStore` 常駐更新への結線の受け入れ条件検証。
 //!
-//! `crates/facade/tests/device_param_store_adam_train.rs`（Adam／AdamW の
-//! 常駐 step）と同じ `Sequential::forward_resident`／`Tape::
-//! backward_device_param_store` ループを使うが、AMP（`Tape::
-//! step_device_param_store_amp`／`_adam_amp`／`_adamw_amp`）固有の 2 点を
-//! 検証する:
+//! `crates/facade/tests/device_param_store_adam_train.rs`（Adam／AdamW の常駐 step）と
+//! 同じ `Sequential::forward_resident`／`Tape::backward_device_param_store` ループを使うが、
+//! AMP（`Tape::step_device_param_store_amp`／`_adam_amp`／`_adamw_amp`）固有の 2 点を検証する:
 //!
 //! 1. **非 skip 経路が既存 optimizer 演算列と bit 完全一致すること**:
 //!    `GradScalerConfig { init_scale: 1.0, growth_interval: u64::MAX, .. }`
-//!    （scale が学習全体を通じて厳密に `1.0` のまま——`growth_interval`
-//!    を極大にして growth を起こさせない）で AMP 経路を回し、同一の
-//!    初期値・同一シードで並走させた非 AMP 経路（`step_device_param_store`
-//!    等）と per-step で bit 完全一致することを確認する。`Var::mul` に
-//!    よる `scale = 1.0` 倍・`unscale_grads` による `/ 1.0` 除算はいずれも
-//!    `f32` の丸めを生じない厳密な恒等写像のため、この比較は
-//!    `step_amp`／`step_adam_amp`／`step_adamw_amp` のラッパー自体が
-//!    既存 `step`／`step_adam`／`step_adamw` の演算列を一切変えずに
-//!    委譲していることの直接証拠になる（`crates/autodiff/src/optim/
-//!    device_store/amp.rs` モジュール doc「設計方針」参照）。
+//!    （scale が学習全体を通じて厳密に `1.0` のまま——`growth_interval` を極大にして
+//!    growth を起こさせない）で AMP 経路を回し、同一の初期値・同一シードで並走させた
+//!    非 AMP 経路（`step_device_param_store` 等）と per-step で bit 完全一致することを確認する。
+//!    `Var::mul` による `scale = 1.0` 倍・`unscale_grads` による `/ 1.0` 除算はいずれも
+//!    `f32` の丸めを生じない厳密な恒等写像のため、この比較は `step_amp`／`step_adam_amp`／
+//!    `step_adamw_amp` のラッパー自体が既存 `step`／`step_adam`／`step_adamw` の演算列を
+//!    一切変えずに委譲していることの直接証拠になる
+//!    （`crates/autodiff/src/optim/device_store/amp.rs` モジュール doc「設計方針」参照）。
 //! 2. **skip 経路がパラメータ・optimizer 状態を一切進めないこと**:
-//!    巨大な target で scale 後の勾配を非有限にし、`step_device_param_
-//!    store_amp` が `Ok(true)`（skip）を返すこと・パラメータが不変な
-//!    こと・`GradScaler` が backoff することを検証する。
+//!    巨大な target で scale 後の勾配を非有限にし、`step_device_param_store_amp` が
+//!    `Ok(true)`（skip）を返すこと・パラメータが不変なこと・`GradScaler` が backoff することを検証する。
 //!
-//! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない
-//! （`fandhe_ai::tape()` 既定 CPU 経由）。CUDA／Metal 実機での AMP 結線の
-//! 申し送りは `docs/perf/logs/device-param-store-amp-2181/README.md`。
+//! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない（`fandhe_ai::tape()` 既定 CPU 経由）。
+//! CUDA／Metal 実機での AMP 結線の申し送りは `docs/perf/logs/device-param-store-amp-2181/README.md`。
 
 use fandhe_ai::compat::Sequential;
 use fandhe_ai::optim::{AdamConfig, AdamWConfig, GradScaler, GradScalerConfig, SgdConfig};

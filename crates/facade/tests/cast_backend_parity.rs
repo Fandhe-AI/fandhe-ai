@@ -1,27 +1,20 @@
-//! `Var::cast`／`Tape::var_from`（イシュー #1750）の facade 到達経路
-//! （既存 `Var` 再エクスポート経由。新規 `pub use`／`pub fn` は
-//! `Tape::var_from` の 1 メソッドのみ追加。`docs/tensor-core-cast-
-//! design.md` 参照）の受け入れ条件対応テスト（`unique_backend_
-//! parity.rs` と同型）。
+//! `Var::cast`／`Tape::var_from` の facade 到達経路（既存 `Var` 再エクスポート経由。
+//! 新規 `pub use`／`pub fn` は `Tape::var_from` の 1 メソッドのみ追加。
+//! `docs/tensor-core-cast-design.md` 参照）の受け入れ条件対応テスト
+//! （`unique_backend_parity.rs` と同型）。
 //!
-//! cast は算術を含まない変換のため bit 完全一致契約（非 NaN。NaN の
-//! みクラス一致）——`crates/tensor-core/src/cast.rs` モジュール doc
-//! 「数値契約」参照。
+//! cast は算術を含まない変換のため bit 完全一致契約（非 NaN。NaN のみクラス一致）
+//! ——`crates/tensor-core/src/cast.rs` モジュール doc「数値契約」参照。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と
-//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。`cast_ops` accessor
-//!   既定 `None`）で 8 方向の cast 出力を突き合わせる。CPU 実装
-//!   （`crates/backend-cpu/src/cast.rs`）・NaiveOps のフォールバック
-//!   （accessor `None`）は両方とも `tensor_core::cast` の同一ホスト
-//!   参照実装へ帰着するため bit 完全一致するはず。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の同経路を CPU tape
-//!   と比較する。イシュー #1751 で CUDA（8 方向）・Metal（6 方向。
-//!   f64 2 方向は MSL `double` 非対応のため既定 `Unsupported` の
-//!   ままホスト参照実装へフォールバックする契約自体は `#1750` から
-//!   不変）のカーネルを実装済み。実機（DGX Spark GB10／Apple
-//!   Silicon）での実測は本エージェント実行環境に到達手段がないため
-//!   未実施のまま Mac／GB10 セッションへ申し送る。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と `fandhe_ai_autodiff::Tape::new()`
+//!   （`NaiveOps`。`cast_ops` accessor 既定 `None`）で 8 方向の cast 出力を突き合わせる。
+//!   CPU 実装（`crates/backend-cpu/src/cast.rs`）・NaiveOps のフォールバックは両方とも
+//!   `tensor_core::cast` の同一ホスト参照実装へ帰着するため bit 完全一致するはず。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／
+//!   `tape_for(Device::Cuda(0))` の同経路を CPU tape と比較する。CUDA（8 方向）・
+//!   Metal（6 方向。f64 2 方向は MSL `double` 非対応のため既定 `Unsupported` のまま
+//!   ホスト参照実装へフォールバックする）のカーネルは実装済み。実機（DGX Spark GB10／
+//!   Apple Silicon）での実測は到達手段がなく未実施のまま Mac／GB10 セッションへ申し送る。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

@@ -1,5 +1,4 @@
-//! マルチワーカー prefetch（`PrefetchConfig`／`PrefetchDataLoader`。
-//! イシュー #2183・親 #2131）の統合テスト。
+//! マルチワーカー prefetch（`PrefetchConfig`／`PrefetchDataLoader`）の統合テスト。
 //!
 //! `PrefetchDataLoader`／`PrefetchConfig`／`PrefetchBatches` は #2506
 //! （ルート #2499 の承認。`crates/facade/tests/api_surface.rs::
@@ -118,19 +117,12 @@ fn prefetch_data_loader_matches_facade_data_loader_bit_identical() {
 /// ——`docs/tensor-core-data-prefetch-decision.md` §4 のとおり
 /// `compat::training::run_fit` への結線は #2603 の担当で対象外）。
 ///
-/// # 検証する経路（レビュー指摘・イシュー #2183 コメント対応）
+/// # 検証する経路
 ///
-/// 以前は par 側が `RandomSampler::next_batch` で得た添字列だけを
-/// `train_with_indices`（逐次 `Dataset::batch` 呼び出し）へ渡しており、
-/// `PrefetchDataLoader` が実際に配分・reorder したバッチを学習ステップ
-/// へ使っていなかった（「添字列が一致する」ことしか検証できておらず、
-/// worker 経由のバッチ組み立てを学習ループに結線した場合の bit 一致は
-/// 未検証だった）。本テストは `PrefetchDataLoader::new((ds_x, ds_y),
-/// sampler, config)`（[`Dataset`] のタプル実装。モジュール冒頭
-/// 「決定性の契約」節）を直接学習ループへ結線し、`PrefetchBatches`
-/// が yield する `(x_batch, y_batch)` をそのまま forward/backward に
-/// 使うことで、実際に prefetch を使った学習の最終パラメータ一致を
-/// 検証する。
+/// `PrefetchDataLoader::new((ds_x, ds_y), sampler, config)`（[`Dataset`] のタプル実装。
+/// モジュール冒頭「決定性の契約」節）を直接学習ループへ結線し、`PrefetchBatches` が
+/// yield する `(x_batch, y_batch)` をそのまま forward/backward に使う。添字列の一致では
+/// 検証できない、worker 経由のバッチ組み立てを使った学習の最終パラメータ一致を検証するため。
 #[test]
 fn prefetch_training_loop_matches_sequential_bit_identical_final_params() {
     let _guard = test_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -217,7 +209,7 @@ fn prefetch_training_loop_matches_sequential_bit_identical_final_params() {
 
     // prefetch 版: `PrefetchDataLoader((ds_x, ds_y), RandomSampler,
     // workers=4)` が worker 経由で分配・組み立て・reorder したバッチを
-    // そのまま学習ステップへ使う（レビュー指摘対応。上記ドキュメント
+    // そのまま学習ステップへ使う（上記ドキュメント
     // コメント「検証する経路」参照）。
     fandhe_ai::manual_seed(SEED);
     let (par_losses, par_final) = {

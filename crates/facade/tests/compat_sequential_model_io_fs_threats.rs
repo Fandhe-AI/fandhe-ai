@@ -1,5 +1,5 @@
 //! `fandhe_ai::compat::{save_model, load_model}` のファイルシステム脅威（symlink・非通常
-//! ファイル・差し替え・削除しない契約・中断）の統合テスト（イシュー #2376・親 #2362）。
+//! ファイル・差し替え・削除しない契約・中断）の統合テスト。
 //!
 //! 出典: `docs/compat-model-io-decision.md` §6 後半・§12.3・§13.3（脅威棚卸し表）・§13.6。
 //! 公開 API と `std` のみで検証する（名前生成の衝突注入は `src/compat/model_io/fs_threat_tests.rs`、
@@ -9,7 +9,7 @@
 
 // 各テストの cfg は `crate::fs_guard::open_leaf_no_follow`（`src/fs_guard.rs`）の実対応範囲
 // （Linux x86_64/aarch64・macOS）に合わせる。他の Unix では常に `Unsupported` となり拒否処理を
-// 通らず、再保存後の復元検証も失敗するため（Codex P2 指摘）。非対応環境ではヘルパが未使用になる。
+// 通らず、再保存後の復元検証も失敗するため。非対応環境ではヘルパが未使用になる。
 #![cfg_attr(
     not(any(
         all(

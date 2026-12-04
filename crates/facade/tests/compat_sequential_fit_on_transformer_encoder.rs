@@ -1,12 +1,10 @@
-//! `transformer_encoder` を含むモデルの `Sequential::fit_on`（GPU 学習入口）の結合テスト
-//! （イシュー #4391・親 #4386 で拒否を固定し、#4498 で CPU の E1 を Mean を含まない構成について、#4499 で
-//! Mean を含む構成について解除した）。
+//! `transformer_encoder` を含むモデルの `Sequential::fit_on`（GPU 学習入口）の結合テスト。
 //! 正は `docs/compat-gpu-fit-entry-decision.md` §9・§10・§13 判断 9・§17。公開 API のみを使う。
 //!
-//! # 適用した分岐（#4499 後）
+//! # 分岐
 //! - **CPU・TEL（Mean あり・なし）**（M1 ハンズオン形・M2・M2'）: `fit_on`（MSE・SGD・検証データなし）が通り、
 //!   パラメータが更新される。MHA 列の CrossEntropy（#4537）・Adam 系・検証データは E1 が `Unsupported` で拒否する
-//!   （パラメータは bit 不変）。ハンズオンは分類器の形だが、CE での学習は本 issue では開かない。CPU の `fit` との
+//!   （パラメータは bit 不変）。ハンズオンは分類器の形だが、CE での学習は開かない。CPU の `fit` との
 //!   比較・バッチ列の一致は `compat/training/fit_on_{transformer_encoder_tests_4498,mean_tests_4499}.rs`
 //!   （lib 内テスト）が担う。
 //! - **CUDA・Metal**: `DeviceFitCaps::transformer_encoder`・`mean` が false のまま E1 が拒否する（実機は未実測。
@@ -15,7 +13,7 @@
 //! - CI で実行: `Device::Cpu` での受理（M1・M2・M2'）・拒否（CE・Adam・検証データ）
 //! - `#[ignore]`: CUDA・Metal 実機での拒否（実機は未実測）。ROCm は `memory_ops()` が `None` で
 //!   モデル判定の前に別の理由で止まり本件の証明にならないため置かない。
-//!   CUDA 版は `fandhe_ai::available_devices()` に `Device::Cuda(0)` が無ければスキップする（#4650）。
+//!   CUDA 版は `fandhe_ai::available_devices()` に `Device::Cuda(0)` が無ければスキップする。
 //!
 //! 実機: `cargo test -p fandhe-ai --test compat_sequential_fit_on_transformer_encoder -- --ignored --test-threads=1`
 
@@ -341,7 +339,7 @@ fn fit_on_cpu_trains_transformer_encoder_without_mean() {
 /// CUDA 機材の不在だけを理由文で返す（`fit_on_parity_tests_4378.rs::device_unavailable` と同じ 3 条件）。
 /// 不在とみなすのは (1) `DriverUnavailable`（libcuda を読み込めない）、(2) `CUDA_ERROR_NO_DEVICE`、
 /// (3) デバイス 0 件の 3 つだけ。それ以外の列挙・初期化エラーは機材があるのに壊れた回帰なので panic で失敗にする
-/// （`available_devices()` は初期化障害も空列挙へ畳むためスキップ判定に使わない。#4650 レビュー指摘）。
+/// （`available_devices()` は初期化障害も空列挙へ畳むためスキップ判定に使わない）。
 fn cuda_absent_reason() -> Option<String> {
     match fandhe_ai_backend_cuda::CudaDevice::device_count() {
         Err(e @ fandhe_ai_backend_cuda::CudaError::DriverUnavailable { .. }) => {

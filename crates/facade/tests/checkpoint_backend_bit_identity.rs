@@ -1,26 +1,20 @@
-//! activation checkpointing（イシュー #1624・`docs/
-//! autodiff-checkpoint-design.md`）の GPU バックエンド実機検証。
+//! activation checkpointing（`docs/autodiff-checkpoint-design.md`）の GPU バックエンド実機検証。
 //!
-//! `Var::checkpoint_from`（`crates/autodiff/src/var.rs`。facade へは
-//! 既存の `Var` 再エクスポート経由でのみ到達し、facade `Tape` newtype
-//! への新規 `pub fn` は追加しない。承認事項として設計 doc に記載済み）が
-//! `crates/autodiff/tests/checkpoint.rs` で確認済みの「checkpoint 有無で
-//! 勾配が bit 同一」という契約を、CPU 参照実装ではなく実バックエンド
-//! （Metal の `BackendOps::gemm`／`eval::sigmoid`）に対しても成立させる
-//! ことを実機で検証する。`recompute_fallible`（`tape.rs`）は forward
-//! 計算時と同じ `ops.gemm`／`ops.sum`／`ops.max`／`eval::sigmoid` 呼び出し
-//! を再現するため、理論上はどのバックエンドでも bit 同一になるはず
-//! （`docs/autodiff-checkpoint-design.md` §3.4「forward と bit 同一で
-//! ある理由」）——本テストはこの理論を Metal 実機で直接確認する。
+//! `Var::checkpoint_from`（`crates/autodiff/src/var.rs`。facade へは既存の `Var`
+//! 再エクスポート経由でのみ到達し、facade `Tape` newtype への新規 `pub fn` は
+//! 追加しない。承認事項として設計 doc に記載済み）が
+//! `crates/autodiff/tests/checkpoint.rs` で確認済みの「checkpoint 有無で勾配が bit 同一」
+//! という契約を、実バックエンド（Metal の `BackendOps::gemm`／`eval::sigmoid`）に
+//! 対しても成立させることを実機で検証する。`recompute_fallible`（`tape.rs`）は forward
+//! 計算時と同じ `ops.gemm`／`ops.sum`／`ops.max`／`eval::sigmoid` 呼び出しを再現するため、
+//! 理論上はどのバックエンドでも bit 同一になるはず（設計 doc §3.4）。本テストはこれを Metal 実機で直接確認する。
 //!
-//! **実機ゲーティング**: `cfg(target_os = "macos")` は非 macOS の CI
-//! での対象除外にしかならず実機の有無までは保証しないため
-//! （`.claude/rules/ci.md`「実機依存」節）、`#[ignore]` で通常 CI から
-//! 分離する（`device_param_store_metal_mixed_shape_grad.rs` と同型）。
+//! **実機ゲーティング**: `cfg(target_os = "macos")` は非 macOS の CI での対象除外にしか
+//! ならず実機の有無までは保証しないため（`.claude/rules/ci.md`「実機依存」節）、
+//! `#[ignore]` で通常 CI から分離する（`device_param_store_metal_mixed_shape_grad.rs` と同型）。
 //!
-//! **CUDA は本エージェント実行環境に実機到達手段がないため未実測**
-//! （本ファイルには含めず、設計 doc の「実装記録」節に明記する。
-//! `docs/autodiff-checkpoint-design.md` §8 スコープ外事項参照）。
+//! **CUDA は実機到達手段がなく未実測**（本ファイルには含めず、設計 doc の「実装記録」節に
+//! 明記する。設計 doc §8 スコープ外事項参照）。
 //!
 //! 実行コマンド（Apple Silicon 実機）:
 //!

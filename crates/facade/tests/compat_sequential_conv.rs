@@ -1,5 +1,4 @@
-//! `compat::Sequential::add_conv2d`／`add_conv1d`（イシュー #1770・親
-//! #1645）の facade 公開面を検証する統合テスト。
+//! `compat::Sequential::add_conv2d`／`add_conv1d` の facade 公開面を検証する統合テスト。
 //!
 //! - `predict`（tape 不要経路）と `forward`（`fandhe_ai::tape()` 上）が
 //!   bit 完全一致。
@@ -244,10 +243,8 @@ fn state_dict_round_trip_with_conv2d() {
     let state = model.state_dict();
 
     // model2 は SEED2（model の SEED1 とは異なる）で構築するため、
-    // load_state_dict 前は初期重みが model と異なる。load_state_dict が
-    // no-op でも偶然 predict が一致してしまう（codex-review／Cursor
-    // Bugbot 指摘: 同一 seed だと state_dict の中身に関わらず一致する
-    // ため復元の効果を検証できていなかった）ことのない構成にする。
+    // load_state_dict 前は初期重みが model と異なる。同一 seed だと state_dict の
+    // 中身に関わらず predict が一致し復元の効果を検証できないため、seed を分ける。
     let mut model2 = Sequential::new()
         .add_conv2d(2, 4, [3, 3], [1, 1], [1, 1], [1, 1], 1, SEED2)
         .unwrap()

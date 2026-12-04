@@ -1,11 +1,9 @@
-//! 二階微分（`create_graph`）の GPU parity テスト
-//! （`crates/facade/tests/create_graph_gpu_parity.rs`）が baseline 方式で
-//! 判定するケースの記録を置く場所。**値は 1 行も入れていない空の置き場**。
+//! 二階微分（`create_graph`）の GPU parity テスト（`crates/facade/tests/create_graph_gpu_parity.rs`）が
+//! baseline 方式で判定するケースの記録を置く場所。**値は 1 行も入れていない空の置き場**。
 //!
-//! 役割: 判定方式が `Judge::Baseline` のケース（結合順序が単一の連続 K
-//! ループと異なる経路を含む族）に対し、実機実測値に基づく非後退天井を引く。
-//! 呼び出し元は `create_graph_gpu_parity.rs` の `judge`。形は
-//! `crates/backend-cuda/tests/common/parity_baseline.rs::ParityBaseline` に倣う
+//! 役割: 判定方式が `Judge::Baseline` のケース（結合順序が単一の連続 K ループと異なる経路を含む族）に
+//! 対し、実機実測値に基づく非後退天井を引く。呼び出し元は `create_graph_gpu_parity.rs` の `judge`。
+//! 形は `crates/backend-cuda/tests/common/parity_baseline.rs::ParityBaseline` に倣う
 //! （`fail_count`・総要素数一致・`mean_abs_diff`／`max_abs_diff`／`max_rel_err`
 //! ceiling の fail-closed 非後退検査）。
 //!
@@ -18,12 +16,11 @@
 //! - `RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD` はここで持たない
 //!   （正本は `crates/tensor-core/src/tolerance.rs`）
 //!
-//! デバイス軸（イシュー #3777）: 行は `(case, device)` の組で引く。CUDA の行を
-//! Metal へ流用する穴を塞ぐため。Metal の行は「S3（split-K 非発火）を守れない
-//! 族」に限り、`crates/backend-metal/tests/common/splitk_parity_baseline.rs::
-//! SplitKParityBaseline` と同じ非後退検査（`fail_count`・総要素数の一致・3 つの
-//! ceiling）で判定する。GEMM 単体の split-K baseline を合成した二階の出力へ流用
-//! しない（§48.5）。
+//! デバイス軸: 行は `(case, device)` の組で引く（CUDA の行を Metal へ流用する穴を塞ぐため）。
+//! Metal の行は「S3（split-K 非発火）を守れない族」に限り、
+//! `crates/backend-metal/tests/common/splitk_parity_baseline.rs::SplitKParityBaseline` と
+//! 同じ非後退検査（`fail_count`・総要素数の一致・3 つの ceiling）で判定する。
+//! GEMM 単体の split-K baseline を合成した二階の出力へ流用しない（§48.5）。
 
 /// baseline 行が対象とする実機デバイス。ラベルだけなので cfg は付けない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

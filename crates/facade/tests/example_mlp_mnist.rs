@@ -1,4 +1,4 @@
-//! `Mlp`（参照モデル定義。イシュー #2201・親 #2190）の統合テスト。
+//! `Mlp`（参照モデル定義）の統合テスト。
 //!
 //! `fandhe_ai::models::Mlp`（#2974 で公開）を使い、PyTorch 対応表は
 //! `crates/facade/examples/models/mlp.rs` を `#[path]` で直接取り込んで検証する。
@@ -185,8 +185,7 @@ fn mlp_synthetic_mnist_one_epoch_loss_halves() {
 }
 
 // ---------------------------------------------------------------------
-// codex-review 指摘（イシュー #2201 PR #2320）: dropout 検証・
-// pytorch_param_map の整合検査。
+// dropout 検証・pytorch_param_map の整合検査。
 // ---------------------------------------------------------------------
 
 #[test]

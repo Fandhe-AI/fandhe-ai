@@ -1,30 +1,24 @@
-//! `fandhe_ai_autodiff::bool_ops`（イシュー #2141・内部入口。比較 6 種・
-//! `masked_select` は `Var` 委譲、logical 3 種は facade 直下の委譲関数として
-//! 公開済みだが、本テストは内部入口を直接検証する。
+//! `fandhe_ai_autodiff::bool_ops`（内部入口。比較 6 種・`masked_select` は `Var` 委譲、
+//! logical 3 種は facade 直下の委譲関数として公開済みだが、本テストは内部入口を直接検証する。
 //! `crates/autodiff/src/bool_ops.rs` モジュール doc 参照）の
-//! バックエンド間 parity テスト（`cast_backend_parity.rs`／
-//! `unique_backend_parity.rs` と同型）。
+//! バックエンド間 parity テスト（`cast_backend_parity.rs`／`unique_backend_parity.rs` と同型）。
 //!
 //! `bool_ops` モジュールは facade から再エクスポートされないため、本テストは
-//! `fandhe_ai_autodiff::bool_ops::*` を直接 use する（facade の dev
-//! 依存に `fandhe-ai-autodiff` が既に含まれている。`cast_backend_
-//! parity.rs` と同じ経路）。
+//! `fandhe_ai_autodiff::bool_ops::*` を直接 use する（facade の dev 依存に
+//! `fandhe-ai-autodiff` が既に含まれている。`cast_backend_parity.rs` と同じ経路）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と
-//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。バックエンド実装
-//!   `None` の場合は常にホスト参照実装へフォールバックする）で、比較
-//!   6 種・logical の合成・`masked_select` の出力を突き合わせる。
-//!   比較 6 種は `scalar_binary_with_fallback`（既存比較カーネル
-//!   再利用）→ `cast_from_f32_with_fallback::<bool>`（既存 cast カーネル
-//!   再利用）の合成のため、両カーネルが既に bit 完全一致契約
-//!   （`docs/tensor-core-cast-design.md`）を持つ。判定は bit 完全一致
-//!   （bool は値一致、f32 は `to_bits()` 一致。NaN はクラス一致——
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と `fandhe_ai_autodiff::Tape::new()`
+//!   （`NaiveOps`。バックエンド実装 `None` の場合は常にホスト参照実装へフォールバックする）で、
+//!   比較 6 種・logical の合成・`masked_select` の出力を突き合わせる。比較 6 種は
+//!   `scalar_binary_with_fallback`（既存比較カーネル再利用）→
+//!   `cast_from_f32_with_fallback::<bool>`（既存 cast カーネル再利用）の合成のため、
+//!   両カーネルが既に bit 完全一致契約（`docs/tensor-core-cast-design.md`）を持つ。
+//!   判定は bit 完全一致（bool は値一致、f32 は `to_bits()` 一致。NaN はクラス一致——
 //!   `cast_backend_parity.rs` と同じ扱い）。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` で同じ経路を CPU
-//!   tape と比較する。実機（DGX Spark GB10／Apple Silicon）への到達
-//!   手段が本エージェント実行環境にないため未実施のまま Mac／GB10
-//!   セッションへ申し送る（`docs/perf/logs/bool-ops-2141/README.md`）。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／
+//!   `tape_for(Device::Cuda(0))` で同じ経路を CPU tape と比較する。実機（DGX Spark
+//!   GB10／Apple Silicon）への到達手段がなく未実施のまま Mac／GB10 セッションへ
+//!   申し送る（`docs/perf/logs/bool-ops-2141/README.md`）。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

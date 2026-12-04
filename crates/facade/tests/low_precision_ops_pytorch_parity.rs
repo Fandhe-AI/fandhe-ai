@@ -1,16 +1,15 @@
-//! `fandhe_ai_autodiff::low_precision_ops`（イシュー #2628。MatMul と
-//! elementwise 5 演算の opt-in 低精度 forward。facade 非公開のため
-//! `fandhe_ai_autodiff::low_precision_ops::*` を直接 use する）の PyTorch
-//! 参照値突合テスト（`docs/autodiff-low-precision-op-extension-decision.md`
+//! `fandhe_ai_autodiff::low_precision_ops`（MatMul と elementwise 5 演算の opt-in 低精度
+//! forward。facade 非公開のため `fandhe_ai_autodiff::low_precision_ops::*` を直接 use する）の
+//! PyTorch 参照値突合テスト（`docs/autodiff-low-precision-op-extension-decision.md`
 //! §3.5 の P4・P5）。
 //!
 //! 参照値は実 PyTorch 2.14.0 の実行値 fixture
 //! （`crates/autodiff/tests/fixtures/low-precision-ops-pytorch-reference/
-//! low_precision_ops_reference.json`。生成条件は同ディレクトリの
-//! `README.md`）。CI は Python／PyTorch に依存せずコミット済み JSON のみを読む。
+//! low_precision_ops_reference.json`。生成条件は同ディレクトリの `README.md`）。
+//! CI は Python／PyTorch に依存せずコミット済み JSON のみを読む。
 //!
-//! - **P4（forward）**: `fandhe_ai::tape()`（実 `CpuBackendOps`）上の低精度
-//!   forward を PyTorch の `op(x.to(dtype), ..).float()` と REQ-2 統一複合判定
+//! - **P4（forward）**: `fandhe_ai::tape()`（実 `CpuBackendOps`）上の低精度 forward を
+//!   PyTorch の `op(x.to(dtype), ..).float()` と REQ-2 統一複合判定
 //!   （`fandhe_ai_backend_cpu::parity::compare`）で突合する。F16 が主判定・
 //!   Bf16 が副判定。tolerance 定数は新設・変更しない。
 //! - **P5（勾配）**: `MatMul`／`Add`／`Mul`／`Relu` の入力勾配を PyTorch の

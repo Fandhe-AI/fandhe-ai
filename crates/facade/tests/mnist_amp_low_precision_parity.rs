@@ -1,41 +1,33 @@
-//! AC-b（イシュー #1961・親 #1958。実装計画 §5.3）: MNIST 規模（784→
-//! 256(ReLU)→10・batch 64）の学習で、低精度 AMP（`compile_with_amp`）の
-//! loss 系列が f32（`compile`）の loss 系列と REQ-2 統一複合判定
-//! （`fandhe_ai_backend_cpu::parity::compare`。定数・判定式は既存のまま）
+//! AC-b（実装計画 §5.3）: MNIST 規模（784→256(ReLU)→10・batch 64）の学習で、
+//! 低精度 AMP（`compile_with_amp`）の loss 系列が f32（`compile`）の loss 系列と
+//! REQ-2 統一複合判定（`fandhe_ai_backend_cpu::parity::compare`。定数・判定式は既存のまま）
 //! 内であることを検証する事前登録判定。
 //!
-//! **事前登録判定規則**（結果を見る前に固定。`.claude/rules/out-of-
-//! scope-tracking.md`・`coding-rust.md`「バックエンド間数値一致テストの
-//! 許容誤差を単独で緩和しない」の精神に倣い、FAIL しても本ファイルの
-//! シナリオ・判定式・tolerance は変更しない）:
+//! **事前登録判定規則**（結果を見る前に固定。`.claude/rules/out-of-scope-tracking.md`・
+//! `coding-rust.md`「バックエンド間数値一致テストの許容誤差を単独で緩和しない」の精神に倣い、FAIL しても本ファイルのシナリオ・判定式・tolerance は変更しない）:
 //!
-//! - シナリオ: モデル 784→256(ReLU)→10（`SEED_L1=0x1111_1111`・
-//!   `SEED_L2=0x2222_2222`）、データ `x=[64,784]`（`Xorshift64Star
-//!   (0xDA7A_0001)`）・`y=[64,10]`（`0xDA7A_0002`）、`Sgd(lr=0.01)`、
-//!   `Loss::Mse`、`FitConfig::new(20, 64)`（shuffle なし・同一バッチ
-//!   20 step）、`GradScalerConfig::default()`、CPU（`fandhe_ai::tape`）。
-//! - 判定: `History.loss`（20 点）全点を f32 系列 vs AMP 系列で
-//!   `compare`（統一複合判定）にかけ、`fail_count == 0`・両系列とも
-//!   全点有限・`loss[19] < loss[0]` を assert する。
+//! - シナリオ: モデル 784→256(ReLU)→10（`SEED_L1=0x1111_1111`・`SEED_L2=0x2222_2222`）、
+//!   データ `x=[64,784]`（`Xorshift64Star(0xDA7A_0001)`）・`y=[64,10]`（`0xDA7A_0002`）、
+//!   `Sgd(lr=0.01)`、`Loss::Mse`、`FitConfig::new(20, 64)`（shuffle なし・同一バッチ 20 step）、
+//!   `GradScalerConfig::default()`、CPU（`fandhe_ai::tape`）。
+//! - 判定: `History.loss`（20 点）全点を f32 系列 vs AMP 系列で `compare`（統一複合判定）に
+//!   かけ、`fail_count == 0`・両系列とも全点有限・`loss[19] < loss[0]` を assert する。
 //! - 主判定 = F16（[`amp_f16_matches_f32_within_req2_composite_tolerance`]）。
 //!   副判定 = Bf16（[`amp_bf16_matches_f32_within_req2_composite_tolerance`]）。
-//! - backward は AMP 有無に関わらず常に f32 のため（`linear_forward_
-//!   low_precision` doc「backward は常に f32」節）、GradScaler 結線
-//!   自体の正しさは `compat_sequential_fit_amp.rs` の手動ループ bit
-//!   一致テストが独立に証明する。したがって本テストが FAIL する場合、
-//!   原因は低精度 forward の丸め（f16: 仮数 10bit／bf16: 仮数 7bit・
-//!   784 項内積の丸めと 20 step の軌道差）に帰属するものとして記録
-//!   する（この帰属自体は本ファイルの assert では検証しない・実測は
+//! - backward は AMP 有無に関わらず常に f32 のため（`linear_forward_low_precision` doc
+//!   「backward は常に f32」節）、GradScaler 結線自体の正しさは
+//!   `compat_sequential_fit_amp.rs` の手動ループ bit 一致テストが独立に証明する。
+//!   したがって本テストが FAIL する場合、原因は低精度 forward の丸め（f16: 仮数 10bit／
+//!   bf16: 仮数 7bit・784 項内積の丸めと 20 step の軌道差）に帰属するものとして記録する
+//!   （この帰属自体は assert では検証しない・実測は
 //!   `docs/autodiff-low-precision-linear-design.md` §7 へ記録する）。
 //!
-//! `fandhe_ai` のみでは `fandhe_ai_backend_cpu::parity::compare`
-//! （REQ-2 統一複合判定の実体）へ到達できないため、本ファイルは
-//! `fandhe_ai_backend_cpu`／`fandhe_ai_autodiff`／`fandhe_ai_tensor_core`
+//! `fandhe_ai` のみでは `fandhe_ai_backend_cpu::parity::compare`（REQ-2 統一複合判定の実体）へ
+//! 到達できないため、`fandhe_ai_backend_cpu`／`fandhe_ai_autodiff`／`fandhe_ai_tensor_core`
 //! を直接 import する（実装計画 §3 の「内部クレート import 可」区分）。
 //!
-//! CPU 決定的のため 1 回の実行で確定する（5 run 中央値は実機性能実測
-//! 向けの規則であり本判定には該当しない）。fit は CPU `tape()` 固定の
-//! ため実機（CUDA／Metal）は対象外。
+//! CPU 決定的のため 1 回の実行で確定する（5 run 中央値は実機性能実測向けの規則であり
+//! 本判定には該当しない）。fit は CPU `tape()` 固定のため実機（CUDA／Metal）は対象外。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Tensor;

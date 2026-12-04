@@ -1,26 +1,19 @@
-//! facade 経由 CPU matmul の bit 完全一致回帰（イシュー #1299）。
+//! facade 経由 CPU matmul の bit 完全一致回帰。
 //!
-//! `crates/backend-cpu/tests/gemm_output_alloc_bit_exact.rs` は
-//! `CpuBackendOps::gemm` 単体を検証するのに対し、本ファイルは
-//! `fandhe_ai::tape()`（公開 API の唯一の入口。`crates/facade/src/
-//! lib.rs::tape`）→ `Var::matmul`（`crates/autodiff/src/var.rs`）→
-//! `CpuBackendOps::gemm`（`crates/backend-cpu/src/ops.rs::zeroed_output`
-//! 経由の出力確保）という **facade 経由の end-to-end** 経路が、出力
-//! バッファ確保方式変更（イシュー #1299）の前後で bit 完全一致すること
-//! を確認する。「変更前」は `fandhe_ai_backend_cpu::gemm_blis_parallel`
-//! （カーネル本体・#1299 で不変）を `vec![0.0f32; m*n]` 出力へ直接呼んだ
-//! 結果として再現する。
+//! `crates/backend-cpu/tests/gemm_output_alloc_bit_exact.rs` は `CpuBackendOps::gemm`
+//! 単体を検証するのに対し、本ファイルは `fandhe_ai::tape()`（公開 API の唯一の入口。
+//! `crates/facade/src/lib.rs::tape`）→ `Var::matmul`（`crates/autodiff/src/var.rs`）→
+//! `CpuBackendOps::gemm`（`crates/backend-cpu/src/ops.rs::zeroed_output` 経由の出力確保）という
+//! **facade 経由の end-to-end** 経路が、出力バッファ確保方式の変更前後で bit 完全一致する
+//! ことを確認する。「変更前」は `fandhe_ai_backend_cpu::gemm_blis_parallel`
+//! （カーネル本体）を `vec![0.0f32; m*n]` 出力へ直接呼んだ結果として再現する。
 //!
-//! **本番既定は `GEMM_OUTPUT_PARALLEL_ZERO_MIN_ELEMS = usize::MAX`（並列
-//! 分岐は常に無効）**。M4 Max スモーク実測（#1299・`docs/perf/
-//! cpu-matmul-fixed-cost-impl.md`）で N=2048 の後退を確認した後、#1301
-//! の両実機実測 → PR #1448 差し戻し → #1481 の独立再計測（§20.7）で
-//! verdict=REJECT 確定 → #1482 で確定既定、という経緯を経ている。
-//! したがって本ファイルの `a_var.matmul(&b_var)` 呼び出しは（形状に
-//! 依らず）常に逐次分岐を通る。並列分岐自体の bit 一致は
+//! **本番既定は `GEMM_OUTPUT_PARALLEL_ZERO_MIN_ELEMS = usize::MAX`（並列分岐は常に無効）**。
+//! 実測（`docs/perf/cpu-matmul-fixed-cost-impl.md`。独立再計測は §20.7）で N=2048 が後退し
+//! verdict=REJECT となったため。したがって本ファイルの `a_var.matmul(&b_var)` 呼び出しは
+//! （形状に依らず）常に逐次分岐を通る。並列分岐自体の bit 一致は
 //! `crates/backend-cpu/src/ops.rs::zeroed_output_tests::
-//! parallel_branch_output_matches_sequential_branch_through_kernel` が
-//! 別途固定する。
+//! parallel_branch_output_matches_sequential_branch_through_kernel` が別途固定する。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_backend_cpu::gemm_blis_parallel;

@@ -1,25 +1,20 @@
-//! 既定構築（`fandhe_ai::tape()`）経由の融合有効化＋REQ-2 複合判定（受入
-//! 基準 3）。
+//! 既定構築（`fandhe_ai::tape()`）経由の融合有効化＋REQ-2 複合判定（受入基準 3）。
 //!
 //! `fandhe_ai::tape()` は `fandhe_ai_backend_cpu::CpuBackendOps`（`run_fused` を
-//! `run_fused_elementwise` へオーバーライド済み＝融合有効。
-//! `crates/backend-cpu/src/ops.rs`）を結線する唯一の入口である
-//! （`crates/facade/src/lib.rs::tape`）。本テストは
+//! `run_fused_elementwise` へオーバーライド済み＝融合有効。`crates/backend-cpu/src/ops.rs`）を
+//! 結線する唯一の入口である（`crates/facade/src/lib.rs::tape`）。本テストは
 //!
-//! 1. `fandhe_ai::tape()` 上で 5 段の elementwise 連鎖（`add`→`mul`→`relu`→
-//!    `exp`→`tanh`。`docs/fusion-graph-design.md` の融合対象パターン）を
-//!    実行し、無引数 `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`・融合を経ない
-//!    per-op 逐次実装。`crates/autodiff/src/tape.rs::Tape::new`）による
-//!    同一連鎖の参照値と REQ-2 統一複合判定
+//! 1. `fandhe_ai::tape()` 上で 5 段の elementwise 連鎖（`add`→`mul`→`relu`→`exp`→`tanh`。
+//!    `docs/fusion-graph-design.md` の融合対象パターン）を実行し、無引数
+//!    `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`・融合を経ない per-op 逐次実装。
+//!    `crates/autodiff/src/tape.rs::Tape::new`）による同一連鎖の参照値と REQ-2 統一複合判定
 //!    （`fandhe_ai_backend_cpu::parity::assert_parity`。相対誤差 1e-3 未満 または
-//!    絶対誤差 1e-5 未満）で比較する。**許容誤差は `parity.rs` の既存
-//!    定数をそのまま使い、新規の緩和・独自閾値を導入しない**（変更は
-//!    ユーザー承認必須。`.claude/rules/coding-rust.md`）。
-//! 2. facade が結線する `CpuBackendOps::run_fused` が、代表的な
-//!    `FusionPlan`（同じ 5 段連鎖を表す `FusedOpKind` 列）に対し `Ok`
-//!    （`Unsupported` ではない）を返すことを直接観測し、融合が実際に
-//!    有効であることを確認する（`crates/autodiff/tests/
-//!    fusion_backend_integration.rs` のプラン構築手法を流用）。
+//!    絶対誤差 1e-5 未満）で比較する。**許容誤差は `parity.rs` の既存定数をそのまま使い、
+//!    新規の緩和・独自閾値を導入しない**（変更はユーザー承認必須。`.claude/rules/coding-rust.md`）。
+//! 2. facade が結線する `CpuBackendOps::run_fused` が、代表的な `FusionPlan`
+//!    （同じ 5 段連鎖を表す `FusedOpKind` 列）に対し `Ok`（`Unsupported` ではない）を返すことを
+//!    直接観測し、融合が実際に有効であることを確認する
+//!    （`crates/autodiff/tests/fusion_backend_integration.rs` のプラン構築手法を流用）。
 
 use fandhe_ai_autodiff::{Tape, Var};
 use fandhe_ai_backend_cpu::CpuBackendOps;
@@ -28,12 +23,10 @@ use fandhe_ai_tensor_core::{BackendOps, DType, FusedOpKind, FusionPlan, Tensor};
 
 /// `fandhe_ai::Tape`（newtype）・`fandhe_ai_autodiff::Tape`（生の型）のいずれからも
 /// `var()` を呼べるようにする、本テストファイル専用のローカル trait
-/// （codex-review PR #424 P1 是正で `fandhe_ai::tape()` の戻り値型が
-/// `fandhe_ai_autodiff::Tape` から `fandhe_ai::Tape` newtype へ変わったことに伴う
-/// 対応。本 trait は facade の公開契約ではなく、単に「融合経路
-/// （`fandhe_ai::tape()`）と非融合参照実装（`fandhe_ai_autodiff::Tape::new()`）の
-/// 両方に同じ `run_chain_on` を適用したい」というテストの都合のみで
-/// 導入する）。
+/// （`fandhe_ai::tape()` の戻り値型は `fandhe_ai::Tape` newtype。本 trait は
+/// facade の公開契約ではなく、単に「融合経路（`fandhe_ai::tape()`）と非融合参照実装
+/// （`fandhe_ai_autodiff::Tape::new()`）の両方に同じ `run_chain_on` を適用したい」
+/// というテストの都合のみで導入する）。
 trait VarSource {
     fn make_var(&self, tensor: &Tensor<f32>) -> Var<'_>;
 }

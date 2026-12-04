@@ -1,11 +1,11 @@
-//! イシュー #3693（`docs/perf/cpu-gemm-reuse-fresh-inversion.md` §15）: `matmul_resident` の末尾を
-//! `download` から `download_owned` に変えたあと Mac mini の `resident_public` N=256 に残った後退（T2）が、
-//! matmul 区間の内側のどこから来るかを切り分けるための細分化診断。
+//! `docs/perf/cpu-gemm-reuse-fresh-inversion.md` §15: `matmul_resident` の末尾が `download_owned`
+//! であることで Mac mini の `resident_public` N=256 に残る後退（T2）が、matmul 区間の内側のどこから
+//! 来るかを切り分けるための細分化診断。
 //!
-//! 役割: `cpu_gemm_resident_reuse_diag.rs`（#3646・#3679 の計測器。変更しない）は matmul 区間を
-//! これ以上分けられない。本ファイルは after の処理列（`gemm_device` → `download_owned`）と
-//! before の処理列（`gemm_device` → `download` → 出力の drop）を内部 API（`MemoryOps`）で写した
-//! 診断腕を足し、同一プロセス内で区間ごとの差を取れるようにする。
+//! 役割: `cpu_gemm_resident_reuse_diag.rs`（計測器。変更しない）は matmul 区間をこれ以上分けられない。
+//! 本ファイルは after の処理列（`gemm_device` → `download_owned`）と before の処理列
+//! （`gemm_device` → `download` → 出力の drop）を内部 API（`MemoryOps`）で写した診断腕を足し、
+//! 同一プロセス内で区間ごとの差を取れるようにする。
 //!
 //! - `resident_public`: 公開経路。木（`resident_input.rs` の 1 行の差）に従って経路が変わる唯一の診断腕
 //! - `mirror_owned` / `mirror_copy`: 内部 API による処理列の写し。**木に依らない**
@@ -16,7 +16,7 @@
 //! `orchestrate.sh`／`split_judge.py` が独立プロセスの出力を集計する。写しは公開経路の dyn ディスパッチと
 //! 入力検証を通らないため、RULE の健全性 B（写しが T2 を再現するか）で確かめる。
 //! テスト側から `CpuBufferHandle` は見えないので、`take_data`・prepack 破棄・抜け殻の drop は
-//! `download_owned` の 1 区間に合算される（分けるには本番側に計時点が要り、本 Issue の制約と合わない）。
+//! `download_owned` の 1 区間に合算される（分けるには本番側に計時点が要るが、本番コードは変更しない）。
 //!
 //! 入力は bench-common と同じ `SEED_A = 0xA11CE`・`SEED_B = 0xB0B`（独立 workspace のため値を複製）。
 //! 本番コード・tolerance・baseline は変更しない。新しい `unsafe` は使わない。

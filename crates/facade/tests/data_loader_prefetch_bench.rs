@@ -1,21 +1,16 @@
-//! DataLoader マルチワーカー prefetch（イシュー #2183・親 #2131）の
-//! 性能 A/B（R3〜R5）。
+//! DataLoader マルチワーカー prefetch の性能 A/B（R3〜R5）。
 //!
-//! **事前登録した判定規則**（`docs/perf/logs/data-loader-prefetch-2183/
-//! README.md` に計測前にコミット済み。`.claude/rules/coding-rust.md`
-//! 「ベンチは 5 回計測の中央値」）:
+//! **事前登録した判定規則**（`docs/perf/logs/data-loader-prefetch-2183/README.md` に
+//! 計測前にコミット済み。`.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」）:
 //!
 //! 1. 5 run の中央値（[`bench_harness::median_q1_q3`]）を使う。
-//! 2. checksum（yield された全バッチ・W2 の最終パラメータについて
-//!    `to_bits` を fold した値）が A/B 間・5 run 間ですべて完全一致する
-//!    こと（**hard assert**。マルチワーカー化で決定性契約〈R2〉が崩れて
-//!    いないことの直接的な検証を兼ねる）。
-//! 3. `ratio = B の中央値 / A の中央値 <= 1.00` を非後退条件とするが、
-//!    本 Linux 開発機（共有機）は専有ゲートではないため **record_only**
-//!    とし、性能比は hard assert しない（`docs/perf/logs/optimizer-
-//!    device-step-2175/README.md` 等と同じ record_only 方針）。
-//! 4. 改善量の上限（ステップ時間に占める取得時間の割合）は事前に約束
-//!    せず、計測値をそのまま記録する。
+//! 2. checksum（yield された全バッチ・W2 の最終パラメータについて `to_bits` を fold した値）が
+//!    A/B 間・5 run 間ですべて完全一致すること（**hard assert**。マルチワーカー化で
+//!    決定性契約〈R2〉が崩れていないことの直接的な検証を兼ねる）。
+//! 3. `ratio = B の中央値 / A の中央値 <= 1.00` を非後退条件とするが、本 Linux 開発機
+//!    （共有機）は専有ゲートではないため **record_only** とし、性能比は hard assert しない
+//!    （`docs/perf/logs/optimizer-device-step-2175/README.md` 等と同じ record_only 方針）。
+//! 4. 改善量の上限（ステップ時間に占める取得時間の割合）は事前に約束せず、計測値をそのまま記録する。
 //!
 //! 実行: `cargo test -p fandhe-ai --release --test
 //! data_loader_prefetch_bench -- --ignored --nocapture`
@@ -209,9 +204,8 @@ fn w2_build_model() -> Sequential {
 /// `Batch = (A::Batch, B::Batch)` 実装。`crates/tensor-core/src/
 /// data.rs`）。これにより `Dataset::batch`（特徴量・ラベルの実バッチ
 /// 構築）自体が worker スレッド側で実行され、次バッチの取得と学習
-/// ステップ（消費側）が重ね合わさる（レビュー指摘・イシュー #2183
-/// コメント。添字だけを worker 側で複製し実バッチ構築を consumer 側の
-/// 逐次実行に残す旧構成では prefetch の効果を測定できていなかった）。
+/// ステップ（消費側）が重ね合わさる（実バッチ構築を consumer 側に残すと
+/// prefetch の効果を測定できないため）。
 fn run_w2_training(num_workers: usize) -> (f64, u64) {
     fandhe_ai::manual_seed(W2_SEED);
     let (x_data, y_data) = w2_gen_dataset();

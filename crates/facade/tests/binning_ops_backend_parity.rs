@@ -1,6 +1,6 @@
-//! `fandhe_ai_autodiff::binning_ops`（イシュー #2638・`histc`／`bincount`／
-//! `searchsorted`／`bucketize`。facade 非公開のため `fandhe_ai_autodiff::binning_ops::*` を
-//! 直接 use する。`crates/autodiff/src/binning_ops.rs` モジュール doc 参照）の
+//! `fandhe_ai_autodiff::binning_ops`（`histc`／`bincount`／`searchsorted`／`bucketize`。
+//! facade 非公開のため `fandhe_ai_autodiff::binning_ops::*` を直接 use する。
+//! `crates/autodiff/src/binning_ops.rs` モジュール doc 参照）の
 //! バックエンド間 parity テスト（`stat_reduce_ops_backend_parity.rs` と同型）。
 //!
 //! 属性なし（`CpuBackendOps::binning_*` を結線した tape と `Tape::new()`〈`NaiveOps`＝既定
@@ -13,15 +13,13 @@
 //! `bincount` 系は `&fandhe_ai_autodiff::Tape` を要する（整数入力に `Var` の受け手がなく
 //! `BackendOps` へ到達する `tape` を明示引数にしているため）が、facade の `Tape` newtype からは
 //! 取り出せない。そのため `fandhe_ai::tape()` と同じ結線
-//! （`Tape::new_with_ops(Box::new(CpuBackendOps::new()))`。先例
-//! `cpu_predict_resident_fixedcost_diag.rs`）で自前の tape を作って全演算に使う。
+//! （`Tape::new_with_ops(Box::new(CpuBackendOps::new()))`）で自前の tape を作って全演算に使う。
 //!
 //! `#[ignore]`（CUDA／Metal〈`cfg(target_os = "macos")` 限定〉の `BackendOps` を結線した tape
-//! を CPU tape と比較）: 実機への到達手段が本エージェント実行環境にないため未実施のまま
-//! GB10／Mac セッションへ申し送る（`docs/perf/logs/binning-ops-2638/README.md`）。CUDA／Metal は
-//! いずれも本 4 演算の GPU カーネルを持たないため（既定 `Unsupported`）、この比較は「ホストへの
-//! フォールバック経路が CPU tape と同じ結果になること」を確認するものであり、GPU カーネル自体の
-//! parity ではない。
+//! を CPU tape と比較）: 実機がなく未実施のまま GB10／Mac セッションへ申し送る
+//! （`docs/perf/logs/binning-ops-2638/README.md`）。CUDA／Metal はいずれも本 4 演算の GPU
+//! カーネルを持たないため（既定 `Unsupported`）、この比較はホストへのフォールバック経路が
+//! CPU tape と同じ結果になることの確認であり、GPU カーネル自体の parity ではない。
 
 use fandhe_ai_autodiff::Tape;
 use fandhe_ai_autodiff::binning_ops::{

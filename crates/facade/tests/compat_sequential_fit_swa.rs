@@ -1,11 +1,10 @@
-//! SWA の `fit_with_callbacks` 結線（イシュー #3058・親 #3057。決定記録
-//! `docs/autodiff-swa-decision.md` §16・§17）の統合テスト。`fandhe_ai` の公開パスのみを
+//! SWA の `fit_with_callbacks` 結線（決定記録 `docs/autodiff-swa-decision.md` §16・§17）の統合テスト。`fandhe_ai` の公開パスのみを
 //! import し、内部クレートは直接 import しない。
 //!
 //! 判定は bit 完全一致を基本とし、許容誤差定数は追加・変更しない（f64 平均との補助比較のみ
 //! 統一複合判定「相対 1e-3 未満 または 絶対 1e-5 未満」を既存規約どおり使う）。
 //! 実機（CUDA／Metal）非依存のホスト計算のみのため `#[ignore]` 分離は行わない。
-//! 学習率アニールと拒否条件（#3059）は `compat_sequential_fit_swa_lr.rs` で扱う。
+//! 学習率アニールと拒否条件は `compat_sequential_fit_swa_lr.rs` で扱う。
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -186,7 +185,7 @@ fn err_path_does_not_overwrite() {
     assert!(s.raw_state_dict().is_none());
 }
 
-// 4b. 成功 fit の後の継続 fit が Err で終わっても、平均化重みと退避が保たれる（Bugbot 指摘）。
+// 4b. 成功 fit の後の継続 fit が Err で終わっても、平均化重みと退避が保たれる。
 #[test]
 fn continuation_err_keeps_averaged_weights_and_raw_backup() {
     let (x, y) = gen_data();
@@ -213,7 +212,7 @@ fn continuation_err_keeps_averaged_weights_and_raw_backup() {
 }
 
 // 4c. 継続 fit の epoch 末 Lambda が Err でも、失敗 fit が進めた平均は適用されず
-// 前回成功時の平均化重み・n_averaged・退避が保たれる（Codex P1・§16.3）。
+// 前回成功時の平均化重み・n_averaged・退避が保たれる（§16.3）。
 #[test]
 fn continuation_lambda_err_does_not_apply_updated_average() {
     let (x, y) = gen_data();

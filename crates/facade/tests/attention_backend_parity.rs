@@ -1,24 +1,20 @@
-//! `Var::scaled_dot_product_attention`（イシュー #1639）の facade 到達
-//! 経路（既存 `Var` 再エクスポート経由。新規 `pub use`／`pub fn` は
-//! 追加していない）の受け入れ条件対応テスト（`einsum_backend_parity.rs`
-//! と同型）。
+//! `Var::scaled_dot_product_attention` の facade 到達経路（既存 `Var`
+//! 再エクスポート経由。新規 `pub use`／`pub fn` は追加していない）の
+//! 受け入れ条件対応テスト（`einsum_backend_parity.rs` と同型）。
 //!
-//! `crate::attention` は新規カーネルを追加せず既存の `matmul`／
-//! `transpose`／`mul`／`masked_fill`／`softmax` への分解として実装して
-//! いるため、ここでは「該当バックエンドすべてに実装」を分解によって
-//! 自動的に充足していることを確認する。
+//! `crate::attention` は新規カーネルを持たず既存の `matmul`／`transpose`／`mul`／
+//! `masked_fill`／`softmax` への分解として実装しているため、ここでは「該当バックエンド
+//! すべてに実装」を分解によって自動的に充足していることを確認する。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`。CPU の
-//!   `gemm_batched`／`masked_fill`／`softmax` 行カーネル経由）と
-//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。ホスト参照実装）で
-//!   forward・backward（dq/dk/dv）を REQ-2 統一複合判定で突き合わせる。
-//!   `is_causal` ありのケースも含む（CPU softmax カーネルが `-inf`
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`。CPU の `gemm_batched`／
+//!   `masked_fill`／`softmax` 行カーネル経由）と `fandhe_ai_autodiff::Tape::new()`
+//!   （`NaiveOps`。ホスト参照実装）で forward・backward（dq/dk/dv）を REQ-2 統一複合判定で
+//!   突き合わせる。`is_causal` ありのケースも含む（CPU softmax カーネルが `-inf`
 //!   入力を受ける経路を Linux CI で通す）。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` を CPU tape と
-//!   `assert_parity` で比較する（GEMM カーネルが異なるため bit 同一は
-//!   主張しない）。本エージェント実行環境に実機がないため未実測の
-//!   まま Mac／GB10 セッションへ申し送る。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／
+//!   `tape_for(Device::Cuda(0))` を CPU tape と `assert_parity` で比較する
+//!   （GEMM カーネルが異なるため bit 同一は主張しない）。実機がなく未実測のまま
+//!   Mac／GB10 セッションへ申し送る。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;

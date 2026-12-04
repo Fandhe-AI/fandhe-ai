@@ -1,9 +1,8 @@
 //! `fandhe_ai::interop::onnx::OnnxModel`（facade）経由の `Conv`（1D）・
 //! `MaxPool`／`AveragePool` import が、内部クレート直接呼び出し
-//! （`fandhe_ai_onnx_interop::onnx::interp::run`）と bit 一致すること
-//! （イシュー #2199・親 #2185）、および `MaxPool`／`AveragePool` が
-//! import 専用オペで export 未対応（`OnnxError::UnsupportedOp`）である
-//! ことを確認する。
+//! （`fandhe_ai_onnx_interop::onnx::interp::run`）と bit 一致すること、および
+//! `MaxPool`／`AveragePool` が import 専用オペで export 未対応
+//! （`OnnxError::UnsupportedOp`）であることを確認する。
 //!
 //! `interop_onnx_internal_parity.rs` と同様、facade ラッパーが内部
 //! クレートへ委譲するだけの薄い層であることを直接検証するため、本
@@ -243,10 +242,8 @@ fn max_pool_import_succeeds_but_export_is_unsupported() {
     }
 }
 
-// --- 公開 API 経由の Conv->MaxPool 2 ノードグラフ（codex-review 指摘。PR #2314
-//     レビュー）: 本ファイルの既存テストは Conv・MaxPool を別々の単一ノード
-//     モデルでしか確認しておらず、Conv の出力を Pool へ渡す結線を公開 API
-//     （`OnnxModel::from_bytes`／`run`）経由で固定化するテストが無かった。
+// --- 公開 API 経由の Conv->MaxPool 2 ノードグラフ: Conv の出力を Pool へ渡す結線を
+//     公開 API（`OnnxModel::from_bytes`／`run`）経由で固定する。
 //     期待値は facade 内部の decode 経路ではなく `fandhe_ai_autodiff::nn::
 //     Conv2d`／`MaxPool2d::forward_host`（独立実装）の連結結果と突合する ---
 

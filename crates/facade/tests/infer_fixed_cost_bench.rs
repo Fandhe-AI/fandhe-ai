@@ -1,31 +1,26 @@
-//! イシュー #1028 受け入れ条件 1（改善前後の中央値記録）: 推論 forward の
-//! 固定費削減を計測する record-only ベンチ（`device_param_store_bench.rs`
-//! と同じ方針。hard assert しない。`.claude/rules/coding-rust.md`
-//! 「ベンチは 5 回計測の中央値」）。
+//! 受け入れ条件 1（改善前後の中央値記録）: 推論 forward の固定費削減を計測する
+//! record-only ベンチ（`device_param_store_bench.rs` と同じ方針。hard assert しない。
+//! `.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」）。
 //!
-//! **旧経路（本ベンチにおける参照点）**: `Sequential::predict` が本
-//! イシュー以前に使っていた実装と同一（`tape.var(input)` → `Sequential::
-//! forward` → `to_tensor()`。`compat/sequential.rs::predict_via_tape` の
-//! 内部実装と同じ組み立てだが、`predict_via_tape` はクレート内
-//! `pub(crate)` 未満のプライベートメソッドのため、ここでは公開 API
-//! （[`fandhe_ai::tape`]・[`Sequential::forward`]）で同じ組み立てを
-//! 再現する）。層ごとに `Linear::bind` が `weight`／`bias` を
-//! `Tape::var`（内部で `tensor.clone()`）としてテープへ登録し直す
-//! （`nn/linear.rs`）ため、forward 1 回あたり全パラメータのホスト
-//! クローンとノード記録のアロケーションを払う。
+//! **参照経路**: `tape.var(input)` → `Sequential::forward` → `to_tensor()`
+//! （`compat/sequential.rs::predict_via_tape` の内部実装と同じ組み立て。
+//! `predict_via_tape` はプライベートメソッドのため、ここでは公開 API
+//! （[`fandhe_ai::tape`]・[`Sequential::forward`]）で同じ組み立てを再現する）。
+//! 層ごとに `Linear::bind` が `weight`／`bias` を `Tape::var`（内部で `tensor.clone()`）
+//! としてテープへ登録し直す（`nn/linear.rs`）ため、forward 1 回あたり全パラメータの
+//! ホストクローンとノード記録のアロケーションを払う。
 //!
-//! **新経路**: [`Sequential::predict`]（イシュー #1028 で内部実装を
-//! tape 不要経路へ差し替え済み。`compat/sequential.rs::predict_tape_free`。
-//! 公開シグネチャ・戻り値・数値結果は不変）。`Tape`／`Var` を構築せず
-//! `Module::forward_host` を直接呼ぶため、パラメータクローン・ノード
-//! 記録のアロケーションがない。
+//! **対象経路**: [`Sequential::predict`]（内部実装は
+//! `compat/sequential.rs::predict_tape_free`）。`Tape`／`Var` を構築せず
+//! `Module::forward_host` を直接呼ぶため、パラメータクローン・ノード記録の
+//! アロケーションがない。公開シグネチャ・戻り値・数値結果は参照経路と同じ。
 //!
 //! **形状**: `docs/inference-forward-fixed-cost-design.md` §1 が引用する
 //! framework-compare の推論プロトコル（batch 64・784→256→ReLU→10・
 //! warmup 20・iters 20・中央値）に合わせる。
 //!
 //! CPU は常時利用可能なため通常テストとして実行する（CUDA/Metal は
-//! 別イシュー〈#1028 out-of-scope〉で実機セッションが追加する）。
+//! 実機セッションで別途追加する。#1028 の out-of-scope）。
 
 use std::time::Instant;
 

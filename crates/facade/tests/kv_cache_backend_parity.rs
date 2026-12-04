@@ -1,5 +1,5 @@
 //! KV キャッシュ付き attention（`MultiheadAttentionVars::
-//! forward_with_cache`・イシュー #2084・親 #2059）の facade 横断 parity
+//! forward_with_cache`）の facade 横断 parity
 //! テスト（`mha_backend_parity.rs` と同型）。
 //!
 //! facade は #2579 で `fandhe_ai::nn::kv_cache`・`Tape::stateful_attention_forward` を
@@ -253,10 +253,7 @@ fn cpu_prefill_then_decode_matches_full_recompute_on_cpu_backend() {
 // --- 実機横断（`#[ignore]`。Metal／CUDA。decode 列を CPU と突合）------
 
 /// 実機 decode 列の突合対象一式（cache 内部状態だけでなく、QK/mask/
-/// softmax/V/出力射影を経た attention 最終出力まで含める。旧実装は
-/// `cache.k()` のみを比較しており、出力射影〈`out_proj`〉を含む
-/// attention 本体の実機数値一致を検証していなかった〈codex-review
-/// P2・PR #2240〉）。
+/// softmax/V/出力射影〈`out_proj`〉を経た attention 最終出力まで含める）。
 struct DecodeSequenceResult {
     /// 各 decode ステップの attention 最終出力（`out_proj` 通過後）を
     /// `[B, TOTAL_LEN, E]` へ手動連結したもの（`cpu_prefill_then_decode_

@@ -1,6 +1,5 @@
 //! `fandhe_ai::interop::onnx::OnnxModel` 経由の `GlobalAveragePool`／
-//! `BatchNormalization`／`Flatten` import・実行を検証する（イシュー
-//! #2200・親 #2185。export 側の対称化はイシュー #2187・親 #2186）。
+//! `BatchNormalization`／`Flatten` import・実行を検証する。
 //!
 //! **本ファイルは `interop_onnx_internal_parity.rs` と同じく意図的に
 //! `fandhe_ai` と `fandhe_ai_onnx_interop` の両方を import する**（合成
@@ -15,10 +14,9 @@
 //! 2. `compat::Sequential`（`add_adaptive_avg_pool2d([1,1])`．
 //!    `add_flatten(1,3)`）の `predict` が、GAP → Flatten の ONNX モデルを
 //!    `OnnxModel` 経由で実行した結果と bit 一致すること
-//! 3. **往復（イシュー #2187 で非対称性テストから書き換え）**: `from_bytes`
-//!    → `to_bytes` → `from_bytes` → `run` の結果が、元モデルの `run` 結果と
-//!    bit 一致すること（export allowlist が import と対称〈26 op〉に
-//!    なったため）。`to_bytes` を 2 回呼んだバイト列が同一であること
+//! 3. **往復**: `from_bytes` → `to_bytes` → `from_bytes` → `run` の結果が、元モデルの
+//!    `run` 結果と bit 一致すること（export allowlist が import と対称〈26 op〉であるため）。
+//!    `to_bytes` を 2 回呼んだバイト列が同一であること
 //!    （決定性。`export.rs` モジュール冒頭コメントの契約）も確認する
 
 use std::collections::HashMap;

@@ -1,27 +1,21 @@
-//! `Var::bce_loss`／`bce_with_logits_loss`（イシュー #1737。親イシュー
-//! #1609「損失関数の拡張」）の facade 到達経路（既存 `Var` 再エクス
-//! ポート経由。`crates/facade/src/lib.rs` への新規 `pub use`／`pub fn`
-//! は追加していない ── `docs/compat-api-scope.md` §5 範囲拡張手続きの
-//! 対象外）の受け入れ条件対応テスト。`activation_gelu_softplus_
-//! backend_parity.rs`（#1713）と同型の構成を踏襲する。
+//! `Var::bce_loss`／`bce_with_logits_loss` の facade 到達経路（既存 `Var`
+//! 再エクスポート経由。`crates/facade/src/lib.rs` への新規 `pub use`／`pub fn`
+//! は追加していない ── `docs/compat-api-scope.md` §5 範囲拡張手続きの対象外）の
+//! 受け入れ条件対応テスト。`activation_gelu_softplus_backend_parity.rs` と同型。
 //!
-//! `BackendOps::bce_loss`／`bce_loss_backward`（CPU／CUDA／Metal）・
-//! `Op::BceLoss`・`grad::vjp` は本イシュー内で実装済みのため、本
-//! ファイルは facade の `fandhe_ai::tape()`／`tape_for(Device::..)` から
-//! 各バックエンドの融合カーネルへ実際に到達できることのみを検証する
-//! （新規カーネル実装は含まない）。
+//! `BackendOps::bce_loss`／`bce_loss_backward`（CPU／CUDA／Metal）・`Op::BceLoss`・
+//! `grad::vjp` は実装済みのため、本ファイルは facade の `fandhe_ai::tape()`／
+//! `tape_for(Device::..)` から各バックエンドの融合カーネルへ実際に到達できることのみを
+//! 検証する（新規カーネル実装は含まない）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps::bce_loss`。融合
-//!   カーネル）と `fandhe_ai_autodiff::Tape::new()`（`NaiveOps` →
-//!   `eval::bce_loss` フォールバック）で forward／backward を突き合わ
-//!   せる。CPU 融合カーネルは決定的固定チャンク累積・ホスト参照実装は
-//!   単純逐次累積と丸め手順が異なるため（`mse_loss_fusion.rs` と同じ
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps::bce_loss`。融合カーネル）と
+//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps` → `eval::bce_loss` フォールバック）で
+//!   forward／backward を突き合わせる。CPU 融合カーネルは決定的固定チャンク累積・
+//!   ホスト参照実装は単純逐次累積と丸め手順が異なるため（`mse_loss_fusion.rs` と同じ
 //!   非主張）、REQ-2 複合判定（`assert_parity`）で検証する。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の forward／backward
-//!   を CPU tape と REQ-2 複合判定で突き合わせる。本エージェント実行
-//!   環境に実機への到達手段がないため未実測のまま Mac／GB10 セッション
-//!   へ申し送る。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／
+//!   `tape_for(Device::Cuda(0))` の forward／backward を CPU tape と REQ-2 複合判定で
+//!   突き合わせる。実機への到達手段がなく未実測のまま Mac／GB10 セッションへ申し送る。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;
