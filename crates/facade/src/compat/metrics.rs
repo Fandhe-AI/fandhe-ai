@@ -10,8 +10,9 @@
 //! # バックエンド非依存性
 //!
 //! 入力は予測クラス・正解クラスの整数添字のみで、算術はホスト側 `f64`（最後に
-//! 1 回だけ `f32` へ downcast）。metrics 算術自体は CPU／CUDA／Metal で bit 同一に
-//! なる契約（`.claude/rules/coding-rust.md` REQ-2 の複合判定ではなく `assert_eq!`
+//! 1 回だけ `f32` へ downcast）。バックエンド依存性は forward 出力（`logits`。
+//! `Var::argmax` の入力）のみに閉じるため、metrics 算術自体は CPU／CUDA／Metal で
+//! bit 同一になる契約（`.claude/rules/coding-rust.md` REQ-2 の複合判定ではなく `assert_eq!`
 //! 契約。`crates/facade/tests/compat_sequential_metrics_backend_parity.rs` 参照）。
 //!
 //! # 平均方式（macro 平均。マイクロ／重み付き平均は対象外）
