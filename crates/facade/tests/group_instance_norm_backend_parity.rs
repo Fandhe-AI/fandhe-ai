@@ -1,27 +1,20 @@
-//! `nn::GroupNorm`／`InstanceNorm`（イシュー #2066・親 #2058）の facade
-//! 横断 parity テスト（`norm_backend_parity.rs`・`mha_backend_parity.rs`
-//! と同型）。
+//! `nn::GroupNorm`／`InstanceNorm`（#2066）の facade 横断 parity テスト
+//! （`norm_backend_parity.rs`・`mha_backend_parity.rs` と同型）。
 //!
-//! GroupNorm／InstanceNorm は `docs/compat-api-scope.md` の Tier 1／
-//! Tier 2 列挙に個別の行を持たず、facade 公開面（`compat::
-//! Sequential::add_group_norm`／`add_instance_norm`）はイシュー #2525 で
-//! 公開済み（facade 経由の parity は `compat_sequential_group_instance_norm_backend_parity.rs`）。
-//! 本テストは facade の `Sequential` を経由せず
-//! `fandhe_ai_autodiff::nn::{GroupNorm, InstanceNorm}` を直接呼ぶ
-//! （`mha_backend_parity.rs` が `MultiheadAttentionVars::new` を直接
-//! 呼ぶのと同型。`fandhe_ai::Tape`〈facade newtype〉と
-//! `fandhe_ai_autodiff::Tape`〈生の型〉を横断する `VarSource` trait は
-//! 共有）。
+//! GroupNorm／InstanceNorm は `docs/compat-api-scope.md` の Tier 1／Tier 2 列挙に
+//! 個別の行を持たず、facade 公開面（`compat::Sequential::add_group_norm`／
+//! `add_instance_norm`）はイシュー #2525 で公開済み（facade 経由の parity は
+//! `compat_sequential_group_instance_norm_backend_parity.rs`）。
+//! 本テストは `Sequential` を経由せず `fandhe_ai_autodiff::nn::{GroupNorm, InstanceNorm}`
+//! を直接呼ぶ（`fandhe_ai::Tape`〈facade newtype〉と `fandhe_ai_autodiff::Tape`〈生の型〉
+//! を横断する `VarSource` trait は共有）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`。`BackendOps::
-//!   layer_norm` を実機カーネルでオーバーライド済み）上の
-//!   `GroupNorm::forward`／`InstanceNorm::forward` forward・backward
-//!   を、無引数 `fandhe_ai_autodiff::Tape::new()`（`NaiveOps` →
-//!   `eval::layer_norm_rows` へフォールバックする経路）と REQ-2 統一
-//!   複合判定で突き合わせる。
-//! - `#[ignore]`: `fandhe_ai::tape_for(Device::Metal)`／
-//!   `tape_for(Device::Cuda(0))` 上の同経路を CPU tape と突き合わせる
-//!   （実機必須）。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`。`BackendOps::layer_norm` を実機
+//!   カーネルでオーバーライド済み）上の `GroupNorm::forward`／`InstanceNorm::forward`
+//!   の forward・backward を、無引数 `fandhe_ai_autodiff::Tape::new()`（`NaiveOps` →
+//!   `eval::layer_norm_rows` へフォールバック）と REQ-2 統一複合判定で突き合わせる。
+//! - `#[ignore]`: `fandhe_ai::tape_for(Device::Metal)`／`tape_for(Device::Cuda(0))`
+//!   上の同経路を CPU tape と突き合わせる（実機必須）。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

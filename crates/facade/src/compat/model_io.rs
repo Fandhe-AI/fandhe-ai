@@ -1,5 +1,5 @@
 //! `compat::Sequential` の層構成ごとのディレクトリ保存・復元
-//! （[`save_model`]・[`load_model`]・[`ModelIoError`]。イシュー #2369・親 #2362）。
+//! （[`save_model`]・[`load_model`]・[`ModelIoError`]）。
 //!
 //! 役割: `dir/manifest.json`（層構成・キー・shape・参照する safetensors 名を持つ
 //! 手書き JSON）と `dir/model.<gen>.safetensors`（F32 の重み。`interop::safetensors`
@@ -7,20 +7,20 @@
 //! 形式・意味論・脅威モデルの正本は `docs/compat-model-io-decision.md`
 //! （§4 形式・§5 意味論・§12 世代コミット方式・§13 ファイル I/O 脅威）。
 //!
-//! # 本バージョンで対応する範囲
+//! # 対応する範囲
 //!
 //! 層が `add_*` 85 種（`add_linear`・活性化・`add_softmax`
-//! 系・`add_flatten`・`add_dropout`・conv・正規化・embedding・MHA・TE・pooling。イシュー #2370）
+//! 系・`add_flatten`・`add_dropout`・conv・正規化・embedding・MHA・TE・pooling）
 //! だけの場合に限る。`kind` は文字列の allowlist、`params` は kind ごとの固定スキーマ
 //! （決定記録 §4）で、`add_*` の引数（`seed` を除く）を記録し load が同じ `add_*` を呼んで再構築する。
 //! `compile`／`compile_with_amp` 済みのモデルは、loss 種別・optimizer 種別と現在の config・
 //! optimizer 内部状態（safetensors の `optimizer.` 接頭辞）・AMP の GradScaler 状態を
 //! manifest の `compiled` 節（`compiled` サブモジュール）へ記録し、bit 一致で復元する
-//! （対象は `Sgd`・`AdamW`・`Adam`・`RmsProp`・`Adagrad`・`Lamb`〈イシュー #2372〉と、AMP を伴わない
-//! `Lbfgs`〈イシュー #2373。履歴ペア数は固定上限 `MAX_LBFGS_HISTORY` で保存・復元の両側を挟む〉）。
+//! （対象は `Sgd`・`AdamW`・`Adam`・`RmsProp`・`Adagrad`・`Lamb` と、AMP を伴わない
+//! `Lbfgs`。履歴ペア数は固定上限 `MAX_LBFGS_HISTORY` で保存・復元の両側を挟む）。
 //! `optimizer_state_keys` は配列長上限（`MAX_ARRAY_LEN`）に数えられるため、パラメータ数の
 //! 多いモデルは `save_model` が書き込み前に `TooLarge` で拒否する。
-//! param groups（`compile_with_param_groups` 系。#3835）は `compiled.param_groups` の任意キーで往復する
+//! param groups（`compile_with_param_groups` 系）は `compiled.param_groups` の任意キーで往復する
 //! （groups が空ならキーなし・`format_version` 据え置き。`LrSchedule` で lr が変わった後の保存は
 //! `UnsupportedModel`。形式は `docs/autodiff-param-groups-decision.md` §18）。
 //! 次は `save_model` が [`ModelIoError::UnsupportedModel`]／[`ModelIoError::TooLarge`] で拒否し、
@@ -33,7 +33,7 @@
 //!   （save 側で load と同じ厳格パーサによる読み戻しを事前に行う）
 //!
 //! BatchNorm1d／2d の running stats（buffer）は `{i}.running_mean`／`{i}.running_var` として
-//! 同じ safetensors へ保存し、manifest の `buffer_keys` に記録する（#2371）。load は
+//! 同じ safetensors へ保存し、manifest の `buffer_keys` に記録する。load は
 //! `buffer_keys`・safetensors のキー集合・shape を完全一致で照合し、BN を
 //! `BatchNorm*::from_parameters` で組み直す。`training` フラグも復元する。
 //! 旧形式（`format_version` 1。BN を含むのに `buffer_keys: []`）の保存データに限り初期
@@ -44,13 +44,13 @@
 //!
 //! `parametrize_weight_norm`／`parametrize_spectral_norm` で再パラメータ化した Linear・Conv 6 種は、14 種の
 //! kind（`{linear,conv1d,conv2d,conv3d,conv_transpose1d,conv_transpose2d,conv_transpose3d}_{weight_norm,spectral_norm}`。
-//! イシュー #3050。決定記録 `docs/facade-weight-reparam-wiring-decision.md` §7・§18）で保存・復元する。
+//! 決定記録 `docs/facade-weight-reparam-wiring-decision.md` §7・§18）で保存・復元する。
 //! `params` は基底層の固定キーに weight_norm は `dim`、spectral_norm は `spectral`（`"<n>:<eps>"`。
 //! `n` は 1〜4096）を足した集合で、load は基底を `add_*` で組み直して同じ `parametrize_*` を再適用する。
 //! spectral_norm の `u`／`v` は buffer（`{i}.parametrizations.weight.0._u`／`._v`）として保存し、再正規化せず
 //! bit のまま復元する。旧形式（`format_version` 1）の manifest に再パラメータ化層が含まれていれば拒否する。
 //!
-//! manifest v1 のキー集合は先に確定済みで、拡張しても形式バージョンは上げない。
+//! manifest v1 のキー集合は確定済みで、拡張しても形式バージョンは上げない。
 //!
 //! # 書き込みの契約（世代コミット）
 //!
@@ -238,11 +238,9 @@ impl std::error::Error for ModelIoError {
 
 /// `Sequential` を `dir` へ保存する（`dir/manifest.json`＋`dir/model.<gen>.safetensors`）。
 ///
-/// 対応範囲・世代コミット方式はモジュール doc を参照。
-/// BatchNorm の running stats（buffer）も別キーで保存する。`num_batches_tracked` は保存
-/// しない（forward の数値には影響しない。load 後は 0 から再開する）。
-/// 検証（未対応の層・層モードの不一致・上限超過等）は `dir` を作る前にすべて終えるため、
-/// `UnsupportedModel`／`TooLarge` で失敗したときに `dir` には何も残らない。
+/// 対応範囲・世代コミット方式・BatchNorm の buffer・`num_batches_tracked` を保存しない点は
+/// モジュール doc を参照。検証（未対応の層・層モードの不一致・上限超過等）は `dir` を作る前に
+/// すべて終えるため、`UnsupportedModel`／`TooLarge` で失敗したときに `dir` には何も残らない。
 ///
 /// # 旧世代ファイルと手動掃除
 ///
@@ -273,10 +271,9 @@ impl std::error::Error for ModelIoError {
 /// コミット順序（safetensors → manifest の `rename`）だけで、プロセスの異常終了で既存の
 /// manifest が壊れることはない（決定記録 §12.3 手順 9）。
 ///
-/// 保存後に呼び出し元がファイルやディレクトリを同期しても、電源断時のコミット順序
-/// （safetensors の永続化 → manifest の `rename`）は保証できない（書き込みと `rename` の
-/// 間で同期せず、同期用のハンドルも返さないため）。耐久性が必要な用途には、この順序で同期を
-/// 行う保存経路が別途必要であり、本関数は対象外である。
+/// 保存後に呼び出し元が同期しても、電源断時のコミット順序（safetensors の永続化 →
+/// manifest の `rename`）は保証できない（書き込みと `rename` の間で同期せず、同期用の
+/// ハンドルも返さないため）。耐久性が必要な用途は本関数の対象外である。
 ///
 /// # プラットフォーム
 ///
