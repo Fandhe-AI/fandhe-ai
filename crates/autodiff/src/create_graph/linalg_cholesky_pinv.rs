@@ -1,18 +1,17 @@
-//! `Cholesky`・`Pinv`・`Lstsq` の `create_graph` 対応（イシュー #3805・親 #3734・決定記録
+//! `Cholesky`・`Pinv`・`Lstsq` の `create_graph` 対応（決定記録
 //! `docs/autodiff-higher-order-grad-decision.md` §43・§65）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `build_cgrads`（1 階 VJP の子テープ記録）から
-//! 呼ばれる。再生（`replay_op`）は親側が公開メソッド（`cholesky`・`pinv`・`lstsq`）への自己再生で
-//! 行うため、forward の検証を迂回しない。構造に積む Op はすべて `supports_create_graph() == true`
-//! な Op（`Transpose`・`Contiguous`・`MatMul`・`Where`・`Mul`・`Add`・`Sub`・`Neg`・`Solve`、それに
-//! 自己再生の `Cholesky`・`Pinv`）に限り、閉包性（子テープ上の勾配をさらに
-//! `backward_create_graph` で微分できること。§21.1(4)）を保つ。`Pinv` を `Lstsq` より先に有効化する
-//! のは、`Lstsq` の構造が子テープへ `Pinv` ノードを積むため。
+//! 親モジュール [`super`] の `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。再生
+//! （`replay_op`）は親側が公開メソッド（`cholesky`・`pinv`・`lstsq`）への自己再生で行うため、
+//! forward の検証を迂回しない。構造に積む Op は `supports_create_graph() == true` な Op
+//! （`Transpose`・`Contiguous`・`MatMul`・`Where`・`Mul`・`Add`・`Sub`・`Neg`・`Solve`、自己再生の
+//! `Cholesky`・`Pinv`）に限り、閉包性（§21.1(4)）を保つ。`Lstsq` の構造が子テープへ `Pinv`
+//! ノードを積むため、`Pinv` を `Lstsq` より先に有効化する。
 //!
 //! **方式（V3 + f32 構造）**: 値は 1 階 VJP と同じホスト関数（`eval::linalg::cholesky_vjp`・
-//! `lstsq_vjp`・`pinv_vjp`）の結果で、`Op::Contiguous` ノード（恒等 VJP）として `push_eager` する
-//! （[`super::push_v3`]）。ゆえに `cg.grad` は CPU で 1 階と bit 一致する。構造（二階微分を流す
-//! f32 の `Var` 演算の連鎖）は値に影響せず、二階と孫テープにだけ効く。
+//! `lstsq_vjp`・`pinv_vjp`）の結果で、`Op::Contiguous` ノード（恒等 VJP）として `push_eager`
+//! する（[`super::push_v3`]）。ゆえに `cg.grad` は CPU で 1 階と bit 一致する。構造（f32 の `Var`
+//! 演算の連鎖）は値に影響せず、二階と孫テープにだけ効く。
 //! - `Cholesky`: `Φ = tril(Lᵀ g) ⊙ W`（`W` は対角 0.5・他 1。上三角は `where_cond` で 0 にする。
 //!   0 定数との `Mul` は `inf·0 = NaN` を生むため使わない）、`Y = solve(Lᵀ, Φ)`、
 //!   `S = solve(Lᵀ, Yᵀ)ᵀ`、`dA = 0.5 (S + Sᵀ)`（`L` は `Cholesky` ノード自身の写し）。
@@ -20,7 +19,7 @@
 //!   縦長（`m > n`。`PA ≡ I_n` なので第 3 項は落ちる）は `gA = (M − A (P M)) − Pᵀ (G Pᵀ)`、
 //!   `M = Gᵀ (P Pᵀ)`。横長（`m < n`。`AP ≡ I_m` で第 2 項が落ちる）は
 //!   `gA = (M − (M P) A) − (Pᵀ G) Pᵀ`、`M = (Pᵀ P) Gᵀ`。正方は `gA = −Pᵀ G Pᵀ`。
-//!   **長辺側の `m×m`（`n×n`）を実体化しない結合順**（縦長 `[100000,1]` で 10^10 要素の確保を避ける）。
+//!   長辺側の `m×m`（`n×n`）を実体化しない結合順（縦長 `[100000,1]` で 10^10 要素の確保を避ける）。
 //! - `Lstsq`: 子テープへ新しく `P = pinv(A)` を積み、`gB = Pᵀ gX`、`gA` は `G = gX Bᵀ` の `Pinv` 構造。
 //!
 //! **総括的な適用判定**（[`guard_cholesky`]・[`guard_pinv`]・[`guard_lstsq`]。`linalg_fft` の

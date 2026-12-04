@@ -1,43 +1,41 @@
-//! `LstmCell`・`LstmHidden` の `create_graph` 対応（イシュー #3796・親 #3719 系・
-//! 決定記録 `docs/autodiff-higher-order-grad-decision.md` §37・§61）。
+//! `LstmCell`・`LstmHidden` の `create_graph` 対応（決定記録
+//! `docs/autodiff-higher-order-grad-decision.md` §37・§61）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `validate_ancestors`（入口検査）・
-//! `replay_op`（forward 再生）・`build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。
-//! facade の `hvp`・`jvp`・`jacfwd`・`jvp_create_graph`・`backward_create_graph` が
-//! LSTM を含むモデルを拒否しないための前提となる（facade の公開 LSTM API は
-//! 必ず fused Op の `LstmCell`→`LstmHidden` を積む）。兄弟の
-//! [`super::rnn_gru_cell`]（RNN・GRU。#3795）と同じ方式で、共通ヘルパー
-//! （`guard_overflow`・`ones_like`）はそちらを再利用する。
+//! 親モジュール [`super`] の `validate_ancestors`（入口検査）・`replay_op`（forward 再生）・
+//! `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。facade の `hvp`・`jvp`・`jacfwd`・
+//! `jvp_create_graph`・`backward_create_graph` が LSTM を含むモデルを拒否しないための前提となる
+//! （facade の公開 LSTM API は必ず fused Op の `LstmCell`→`LstmHidden` を積む）。兄弟の
+//! [`super::rnn_gru_cell`] と同じ方式で、共通ヘルパー（`guard_overflow`・`ones_like`）は
+//! そちらを再利用する。
 //!
-//! **方式**（1 階 `grad.rs` の `Op::LstmCell`／`Op::LstmHidden` 腕と同じオペランド順・
-//! 同じ掛ける順で組む。決定記録 §37.10 の案 (a)・自己再生）:
-//! - **V1**: 1 階 VJP の式を子テープ上の `Var` 演算（`mul`・`sub`・`sigmoid`・`tanh`・
-//!   `narrow`・`cat`・`matmul_fp32_strict`・`transpose`）の合成として記録する。GEMM は
-//!   forward の `gemm_bias_act` と同じく常に FP32 厳密。
+//! **方式**（1 階 `grad.rs` の `Op::LstmCell`／`Op::LstmHidden` 腕と同じオペランド順・同じ掛ける順
+//! で組む。§37.10 の案 (a)・自己再生）:
+//! - **V1**: 1 階 VJP の式を子テープ上の `Var` 演算（`mul`・`sub`・`sigmoid`・`tanh`・`narrow`・
+//!   `cat`・`matmul_fp32_strict`・`transpose`）の合成として記録する。GEMM は forward の
+//!   `gemm_bias_act` と同じく常に FP32 厳密。
 //! - **V3（bias のみ）**: `db_ih`・`db_hh` は 1 階 `affine_vjp` と同じ f64 縮約ホスト関数を
 //!   [`super::reduce_bias_grad_var`] 経由で使う（`.claude/rules/coding-rust.md`）。
-//! - payload（`gates_ifg`・`gate_o`）は x・h_prev・W の関数であり定数として使うと二階が
-//!   落ちるため、子テープ上で `pre = x·W_ih + h·W_hh (+bias)` からゲートを作り直す。
-//! - **部分幅**: 1 階 `affine_vjp` は LSTM では W の列を部分幅で扱う（`LstmCell` は
-//!   `i,f,g` の 3H 列、`LstmHidden` は `o` の H 列）。ここでは `d_pre` を全幅へゼロ埋めして
-//!   全幅 W と掛ける形を取らず、W を `narrow` した部分幅と掛ける（W の他列に非有限値が
-//!   あると `0 × inf = NaN` になり、1 階が触れない列で値が食い違うため）。dW・db だけを
-//!   `cat` でゼロ埋めして全幅へ戻す（`Pad` は §37.11 の再確認対象なので使わない）。
-//! - **push 順序契約**: 子テープでも `LstmCell` の写しは `(h, c)` を続けて積むため、
-//!   `LstmHidden` の写しは `c_m.id + 1` に存在する。その位置の Op と shape を再生時に検査する。
+//! - payload（`gates_ifg`・`gate_o`）は x・h_prev・W の関数で、定数として使うと二階が落ちるため、
+//!   子テープ上で `pre = x·W_ih + h·W_hh (+bias)` からゲートを作り直す。
+//! - **部分幅**: 1 階 `affine_vjp` は W の列を部分幅で扱う（`LstmCell` は `i,f,g` の 3H 列、
+//!   `LstmHidden` は `o` の H 列）。`d_pre` を全幅へゼロ埋めして全幅 W と掛けると W の他列の非有限値で
+//!   `0 × inf = NaN` になり、1 階が触れない列で値が食い違うため、W を `narrow` した部分幅と掛ける。
+//!   dW・db だけを `cat` でゼロ埋めして全幅へ戻す（`Pad` は §37.11 の再確認対象なので使わない）。
+//! - **push 順序契約**: 子テープでも `LstmCell` の写しは `(h, c)` を続けて積むため、`LstmHidden`
+//!   の写しは `c_m.id + 1` に存在する。その位置の Op と shape を再生時に検査する。
 //!
-//! **閉包性**: 子テープへ積む Op は `supports_create_graph() == true` な Op
-//! （`MatMul`・`Transpose`・`Narrow`・`Concat`・`Add`・`Sub`・`Mul`・`Sigmoid`・`Tanh`・
-//! `Sum`・定数 `Leaf`、および写しの `LstmCell`・`LstmHidden` 自身）に限る。
+//! **閉包性**: 子テープへ積む Op は `supports_create_graph() == true` な Op（`MatMul`・
+//! `Transpose`・`Narrow`・`Concat`・`Add`・`Sub`・`Mul`・`Sigmoid`・`Tanh`・`Sum`・定数 `Leaf`、
+//! および写しの `LstmCell`・`LstmHidden` 自身）に限る。
 //!
-//! **数値契約**: forward の FMA（`c = f.mul_add(c_prev, i·g)`）は `c` の写しが同じ
-//! カーネルで再生されるため作り直さない。cgrad の値は 1 階と REQ-2 統一複合判定で一致する
-//! （bit 一致は主張しない。`first_order()` 側は素の `Tape::backward` と bit 同一）。
+//! **数値契約**: forward の FMA（`c = f.mul_add(c_prev, i·g)`）は `c` の写しが同じカーネルで
+//! 再生されるため作り直さない。cgrad の値は 1 階と REQ-2 統一複合判定で一致する（bit 一致は
+//! 主張しない。`first_order()` 側は素の `Tape::backward` と bit 同一）。
 //! tolerance・baseline は変えない。
 //!
-//! **型付きの拒否**: `LstmHidden.cell` が `LstmCell` でない、`w_ih` の列数が `4H` でない、
-//! 二階の中間積が overflow しうる入力は、子テープへ書く前（または呼び出し側の rollback で
-//! 子テープが空へ戻る位置）で `AutodiffError::Backward` にする。
+//! **型付きの拒否**: `LstmHidden.cell` が `LstmCell` でない、`w_ih` の列数が `4H` でない、二階の
+//! 中間積が overflow しうる入力は、子テープへ書く前（または呼び出し側の rollback で子テープが
+//! 空へ戻る位置）で `AutodiffError::Backward` にする。
 
 use super::rnn_gru_cell::{guard_overflow, ones_like};
 use super::{accumulate, get_mirror, reduce_bias_grad_var};

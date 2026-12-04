@@ -1,28 +1,23 @@
 //! forward hook（Module ラッパー `ForwardHooked` と観察 ctx `ForwardHookCtx`）。
 //!
-//! 役割: 層（[`Module`]）の forward 完了後に、観察専用の hook を 1 回呼ぶ
-//! 透過ラッパーを提供する（イシュー #2586・PyTorch `register_forward_hook`
-//! 相当の Module 単位版。`Var` 単位の forward hook は不採用。設計記録
-//! `docs/autodiff-forward-backward-hooks-design.md` §5.3・§14.2・§14.4 P6）。
-//! backward 側の hook は `Tape::register_backward_hook`（`crate::hooks`）が担い、
-//! 本ファイルは forward 側のみを持つ。
+//! 役割: 層（[`Module`]）の forward 完了後に、観察専用の hook を 1 回呼ぶ透過ラッパーを提供する
+//! （PyTorch `register_forward_hook` 相当の Module 単位版。`Var` 単位の forward hook は不採用。
+//! 設計記録 `docs/autodiff-forward-backward-hooks-design.md` §5.3・§14.2・§14.4 P6）。backward 側の
+//! hook は `Tape::register_backward_hook`（`crate::hooks`）が担い、本ファイルは forward 側のみ。
 //!
 //! # 契約
 //!
-//! - hook は `Fn(&ForwardHookCtx<'_>) -> Result<(), AutodiffError> + Send + Sync + 'static`
-//!   の観察専用。ctx は入出力 shape（構築時保持値・実体化しない）と
-//!   `output_value()`（出力値の複製。lazy 出力の場合はここで初めて実体化される
-//!   observer effect があり、値を読まない hook は出力・勾配に bit 一致の影響を
-//!   与えない。§6）だけを公開し、`Var` も入力値も露出しない。
-//! - ctx の構築子は `pub(crate)`（P5′: facade ラッパーが autodiff の単一実装を
-//!   再利用する前提で、hook 呼び出しと ctx 構築を autodiff 内に閉じる）。
-//! - **融合ヒント（`as_*`・`as_relu`・`as_gelu`・`as_softmax`・`is_pooling`）は
-//!   委譲しない**（§5.3 の精密化。実装記録 §17 参照）。`Sequential::forward`
-//!   （`container.rs`）は `as_linear`／`as_relu` を見て層の `forward` を呼ばず
-//!   融合経路へ直結するため、委譲すると包んだ層の hook が無音で不発になる。
-//!   既定値（`None`／`false`）のままにして常に [`Module::forward`] 経由で実行し、
-//!   hook が必ず発火することを優先する（先例: facade `FacadeModuleAdapter` も
-//!   `as_*` を委譲しない）。
+//! - hook は `Fn(&ForwardHookCtx<'_>) -> Result<(), AutodiffError> + Send + Sync + 'static` の
+//!   観察専用。ctx は入出力 shape（構築時保持値・実体化しない）と `output_value()`（出力値の複製。
+//!   lazy 出力の場合はここで初めて実体化される observer effect があり、値を読まない hook は出力・
+//!   勾配に bit 一致の影響を与えない。§6）だけを公開し、`Var` も入力値も露出しない。
+//! - ctx の構築子は `pub(crate)`（P5′: facade ラッパーが autodiff の単一実装を再利用する前提で、
+//!   hook 呼び出しと ctx 構築を autodiff 内に閉じる）。
+//! - **融合ヒント（`as_*`・`as_relu`・`as_gelu`・`as_softmax`・`is_pooling`）は委譲しない**
+//!   （§5.3・実装記録 §17）。`Sequential::forward`（`container.rs`）は `as_linear`／`as_relu` を
+//!   見て層の `forward` を呼ばず融合経路へ直結するため、委譲すると包んだ層の hook が無音で
+//!   不発になる。既定値（`None`／`false`）のままにして常に [`Module::forward`] 経由で実行し、
+//!   hook が必ず発火することを優先する（facade `FacadeModuleAdapter` も `as_*` を委譲しない）。
 //! - パラメータ・状態・子の列挙は inner へ透過委譲する（名前に接頭辞を付けない）。
 
 use std::collections::HashMap;

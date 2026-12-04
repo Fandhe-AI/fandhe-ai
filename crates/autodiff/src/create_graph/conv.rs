@@ -1,31 +1,25 @@
-//! 2D 畳み込み族（`Conv2d`・`ConvTranspose2d`・`Unfold`・`Fold`）の
-//! `create_graph` 対応（イシュー #3080・決定記録
-//! `docs/autodiff-higher-order-grad-decision.md` §21・§23）。
+//! 2D 畳み込み族（`Conv2d`・`ConvTranspose2d`・`Unfold`・`Fold`）の `create_graph` 対応
+//! （決定記録 `docs/autodiff-higher-order-grad-decision.md` §21・§23）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `replay_op`（forward 再生）と
-//! `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。本モジュールは
-//! 「子テープへ積む Op を、すべて `supports_create_graph() == true` な
-//! 構造 Op（`Narrow`・`Reshape`・`Permute`・`Contiguous`・`Concat`・rank 2
-//! `MatMul`・`Unfold`・`Fold`・`Sum`）に限る」ことで閉包性（子テープ上の
-//! 勾配をさらに `backward_create_graph` で微分できること。§21.1(4)）を保つ。
+//! 親モジュール [`super`] の `replay_op`（forward 再生）と `build_cgrads`（1 階 VJP の子テープ
+//! 記録）から呼ばれる。子テープへ積む Op は `supports_create_graph() == true` な構造 Op
+//! （`Narrow`・`Reshape`・`Permute`・`Contiguous`・`Concat`・rank 2 `MatMul`・`Unfold`・`Fold`・
+//! `Sum`）に限り、閉包性（子テープ上の勾配を `backward_create_graph` で再微分できること。
+//! §21.1(4)）を保つ。
 //!
 //! **方式**（1 階 `grad.rs` の `Op::Conv2d`／`Op::ConvTranspose2d` VJP と同じ式）:
-//! - d_input は **V1**: `unfold`／`fold`（groups = 1 の `Var` 演算。K 軸
-//!   `(c, kh, kw)` の並びは groups 付き im2col の平坦化と一致する）と
-//!   groups ごとの rank 2 `Var::matmul_fp32_strict` の合成。
-//!   `Var::conv2d` を使わないのは forward が非 strict の `gemm_batched`
-//!   を通り、backprop の FP32 厳密契約（CUDA TF32 opt-in 下でも不変）を
-//!   破るため。
-//! - d_weight は **V3**: 構造（二階微分経路）は上記合成で積み、ノードの**前方値**は
-//!   1 階 VJP と同じホスト関数（`grad::conv2d_dw_from_col`／
-//!   `conv_transpose2d_dw_from_col`）が返す値を専用 Op `Op::ConvWeightGradHost`
-//!   として `push_eager` する。孫テープへの再生でも同じホスト関数で値を再計算する
-//!   ため、N·P 方向の長軸縮約の `f64` アキュムレータ契約（`.claude/rules/
-//!   coding-rust.md`）が何段目でも維持される。VJP は恒等で構造側のみへ渡す。
-//! - d_bias は **V3**: `eval::reduce_bias_grad_rows`（[`reduce_bias_grad_var`] が
-//!   `Op::Sum` タグで登録）。入力・重みが空でも上流 `g` が非空なら計算する。
-//! - `output_padding`／`output_size` は `Op` に保持せず、再生対象ノード自身の
-//!   shape から導出する（`Op::ConvTranspose2d` doc の方針を踏襲）。
+//! - d_input は **V1**: `unfold`／`fold`（groups = 1 の `Var` 演算。K 軸 `(c, kh, kw)` の並びは
+//!   groups 付き im2col の平坦化と一致する）と groups ごとの rank 2 `Var::matmul_fp32_strict`
+//!   の合成。`Var::conv2d` は forward が非 strict の `gemm_batched` を通り、backprop の FP32
+//!   厳密契約（CUDA TF32 opt-in 下でも不変）を破るため使わない。
+//! - d_weight は **V3**: 構造（二階微分経路）は上記合成で積み、ノードの**前方値**は 1 階 VJP と
+//!   同じホスト関数（`grad::conv2d_dw_from_col`／`conv_transpose2d_dw_from_col`）の値を専用 Op
+//!   `Op::ConvWeightGradHost` として `push_eager` する。孫テープへの再生でも同じホスト関数で
+//!   再計算するため、N·P 方向の長軸縮約の `f64` アキュムレータ契約
+//!   （`.claude/rules/coding-rust.md`）が何段目でも維持される。VJP は恒等で構造側のみへ渡す。
+//! - d_bias は **V3**: `eval::reduce_bias_grad_rows`（[`reduce_bias_grad_var`] が `Op::Sum`
+//!   タグで登録）。入力・重みが空でも上流 `g` が非空なら計算する。
+//! - `output_padding`／`output_size` は `Op` に保持せず、再生対象ノード自身の shape から導出する。
 
 use fandhe_ai_tensor_core::{Conv2dParams, ScalarDType, Tensor, im2col_out_shape};
 

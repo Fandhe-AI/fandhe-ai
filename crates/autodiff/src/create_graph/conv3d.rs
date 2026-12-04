@@ -1,36 +1,34 @@
 //! 3D 畳み込み族（`Conv3d`・`ConvTranspose3d` と内部 Op `Unfold3d`・`Fold3d`・
-//! `ConvWeightGradHost3d`）の `create_graph` 対応（イシュー #3797・決定記録
-//! `docs/autodiff-higher-order-grad-decision.md` §38・§59）。[`super::conv`]（2D 版。§21・§23）の
-//! 空間 3 軸一般化で、方式・式・fail-closed の方針は 2D 版と同一。
+//! `ConvWeightGradHost3d`）の `create_graph` 対応（決定記録
+//! `docs/autodiff-higher-order-grad-decision.md` §38・§59）。[`super::conv`]（2D 版）の空間 3 軸
+//! 一般化で、方式・式・fail-closed の方針は 2D 版と同一。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `replay_op`（forward 再生）と `build_cgrads`
-//! （1 階 VJP の子テープ記録）から呼ばれる。子テープへ積む Op は、すべて
-//! `supports_create_graph() == true` な構造 Op（`Narrow`・`Reshape`・`Permute`・`Contiguous`・
-//! `Concat`・rank 2 `MatMul`・`Unfold3d`・`Fold3d`・`Sum`・`ConvWeightGradHost3d`）に限り、閉包性
-//! （子テープ上の勾配をさらに `backward_create_graph` で微分できること。§21.1(4)）を保つ。
+//! 親モジュール [`super`] の `replay_op`（forward 再生）と `build_cgrads`（1 階 VJP の子テープ
+//! 記録）から呼ばれる。子テープへ積む Op は `supports_create_graph() == true` な構造 Op
+//! （`Narrow`・`Reshape`・`Permute`・`Contiguous`・`Concat`・rank 2 `MatMul`・`Unfold3d`・
+//! `Fold3d`・`Sum`・`ConvWeightGradHost3d`）に限り、閉包性（§21.1(4)）を保つ。
 //!
 //! **方式**（1 階 `grad.rs` の `Op::Conv3d`／`Op::ConvTranspose3d` VJP と同じ式）:
-//! - d_input は **V1**: `unfold3d`／`fold3d`（groups = 1 の im2col3d／col2im3d。K 軸 `(c, kd, kh, kw)`
-//!   の並びは groups 付き im2col3d の平坦化と一致する）と groups ごとの rank 2
-//!   `Var::matmul_fp32_strict` の合成。`Var::conv3d` を合成に使わないのは、forward が非 strict の
-//!   `gemm_batched` と `ops.conv3d` フックを通り、backprop の FP32 厳密契約（CUDA TF32 opt-in 下でも
-//!   不変）を破るため（再生〔`replay_conv3d`〕だけは親の forward と同じ経路が必要なので使う）。
-//! - d_weight は **V3**: 構造（二階微分経路）は上記合成で積み、ノードの前方値は 1 階 VJP と同じ
-//!   ホスト関数（`grad::conv3d_dw_from_col`／`conv_transpose3d_dw_from_col`）が返す値を
-//!   `Op::ConvWeightGradHost3d` として `push_eager` する。孫テープでの再生でも同じ関数で値を再計算する
-//!   ため、N·P 方向の長軸縮約の `f64` アキュムレータ契約（`.claude/rules/coding-rust.md`）が何段目でも
-//!   維持される。VJP は恒等で構造側のみへ渡す。
-//! - d_bias は **V3**: `eval::reduce_bias_grad_rows`（[`reduce_bias_grad_var`] が `Op::Sum` タグで登録）。
-//!   入力・重みが空でも上流 `g` が非空なら計算する。
+//! - d_input は **V1**: `unfold3d`／`fold3d`（groups = 1。K 軸 `(c, kd, kh, kw)` の並びは
+//!   groups 付き im2col3d の平坦化と一致する）と groups ごとの rank 2
+//!   `Var::matmul_fp32_strict` の合成。`Var::conv3d` は forward が非 strict の `gemm_batched` と
+//!   `ops.conv3d` フックを通り、backprop の FP32 厳密契約を破るため合成には使わない（再生
+//!   〔`replay_conv3d`〕だけは親の forward と同じ経路が要るので使う）。
+//! - d_weight は **V3**: 構造は上記合成で積み、前方値は 1 階 VJP と同じホスト関数
+//!   （`grad::conv3d_dw_from_col`／`conv_transpose3d_dw_from_col`）の値を
+//!   `Op::ConvWeightGradHost3d` として `push_eager` する。孫テープでも同じ関数で再計算し、
+//!   N·P 方向の長軸縮約の `f64` アキュムレータ契約（`.claude/rules/coding-rust.md`）を保つ。
+//! - d_bias は **V3**: `eval::reduce_bias_grad_rows`（[`reduce_bias_grad_var`] が `Op::Sum` タグで
+//!   登録）。入力・重みが空でも上流 `g` が非空なら計算する。
 //! - `output_padding`／`output_size` は `Op` に保持せず、再生対象ノード自身の shape から導出する。
 //!
-//! **GPU 経路**: `im2col3d`／`col2im3d` は CUDA・Metal・ROCm で override されておらずホストへ
-//! フォールバックする（GEMM のみデバイス。§38.12）。GPU 実機 parity は Phase 10（#3857・#3859）で測る。
+//! **GPU 経路**: `im2col3d`／`col2im3d` は CUDA・Metal・ROCm で override されずホストへ
+//! フォールバックする（GEMM のみデバイス。§38.12）。GPU 実機 parity は #3857・#3859 で測る。
 //!
-//! **メモリ量の見積り**（上限は設けない。#3767 で承認。§38.12）: 入力 1 本の展開サイズを
-//! `C_x = 4·N·Cin·kD·kH·kW·P` バイト（`P` は出力の空間要素数）とすると、子テープは約 4〜5·C_x、
-//! d_weight の値の再計算で一時的に +1·C_x、孫テープではさらに加算される。巨大入力の確保前には
-//! 要素数・確保長を `checked_mul` で検査し、桁あふれは型付きエラーで拒否する。
+//! **メモリ量**（上限は設けない。§38.12）: 入力 1 本の展開サイズ `C_x = 4·N·Cin·kD·kH·kW·P`
+//! バイト（`P` は出力の空間要素数）に対し、子テープは約 4〜5·C_x、d_weight の再計算で一時的に
+//! +1·C_x、孫テープでさらに加算される。確保前に要素数・確保長を `checked_mul` で検査し、
+//! 桁あふれは型付きエラーで拒否する。
 
 use fandhe_ai_tensor_core::{Conv3dParams, Tensor, im2col3d_out_shape};
 

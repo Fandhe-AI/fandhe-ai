@@ -1,44 +1,21 @@
-//! `Tape::new()`／`Tape::default()`（無引数 `ops` 版）が使う naive CPU
-//! 参照実装（TASK-12.1d 追補・#164 codex-review 第 19 波以降の P1
-//! 是正）。
+//! `Tape::new()`／`Tape::default()`（無引数 `ops` 版）が使う naive CPU 参照実装。
 //!
-//! **TASK-9.4（#411）での位置づけ変更**: compat 層（旧
-//! `fandhe_ai_autodiff::compat::Sequential::predict`）は `fandhe_ai::compat` へ移設
-//! されたのに伴い、`predict` の既定結線先を本モジュール（`NaiveOps`・
-//! 融合を経ない逐次参照実装）から [`fandhe_ai::tape`]（composition root・
-//! `CpuBackendOps`・融合有効）へ変更した（`crates/facade/src/compat/
-//! sequential.rs` 参照）。本モジュールは `Tape::new()`／`Tape::default()`
-//! （無引数構築の compat 経路。`autodiff` クレート単体でも「デフォルト
-//! 値で動く」ことを保証する）の実装としてのみ残る。
+//! `Tape::new(ops: Box<dyn BackendOps + Send>)` は必須所有値化されたため（`docs/public-api-design.md`
+//! §4.1「破壊的変更」節）、無引数 `Tape::new()`／`impl Default for Tape` は本モジュールの
+//! `NaiveOps` を結線する compat 入口として残す（`crates/autodiff/src/tape.rs` 参照。ops 必須版は
+//! `Tape::new_with_ops`）。`autodiff` は `tests/architecture_boundaries.rs` により具体
+//! バックエンドクレート（`backend-cpu`／`backend-cuda`／`backend-metal`）への依存を禁止されているため、
+//! `eval.rs`（クレート非公開の naive 参照実装。forward 値計算と数式を共有し、
+//! `test_support::TestOps` と同一の委譲先）へそのまま委譲する `BackendOps` 実装を、
+//! `#[cfg(test)]` 限定ではなく本番ビルドに含める。`autodiff` クレート単体でも「デフォルト値で動く」
+//! ことを保証するための経路で、`Sequential::predict` の既定結線先は本モジュールではない
+//! （[`fandhe_ai::tape`]＝`CpuBackendOps`・融合有効。`crates/facade/src/compat/sequential.rs` 参照）。
 //!
-//! **背景**: TASK-12.1d は `Tape::new(ops: Box<dyn BackendOps + Send>)`
-//! を必須所有値化し、無引数 `Tape::new()`／`impl Default for Tape`／
-//! 無引数 `Sequential::predict(&Tensor)` を削除する破壊的変更を行った
-//! （`docs/public-api-design.md` §4.1「破壊的変更」節）。`autodiff` は
-//! `tests/architecture_boundaries.rs` により具体バックエンドクレート
-//! （`backend-cpu`／`backend-cuda`／`backend-metal`）への依存を機械検査で
-//! 禁止されているため、この破壊自体は正当（同節「移行手順」参照）。
-//!
-//! しかし codex-review はこの破壊を無引数 API の完全撤去と読み、
-//! 互換 API を別名で残すことを要求した（PR #403 第 19〜21 波）。本
-//! モジュールはその要求に応える最小限の compat 経路である: `eval.rs`
-//! （クレート非公開の naive 参照実装。forward 値計算と数式を共有し、
-//! `test_support::TestOps` と同一の委譲先）へそのまま委譲する
-//! `BackendOps` 実装を、`#[cfg(test)]` 限定ではなく本番ビルドに含める
-//! 形で追加する。第 22 波の P1 是正で ops 必須版は `Tape::new_with_ops`
-//! へ改名し、`Tape::new()` を出荷済みシグネチャどおりの無引数 compat
-//! 入口として復元した（`crates/autodiff/src/tape.rs` 参照）。
-//!
-//! **性能特性**: 本実装は融合実行（`FusionPlan::from_ops` 等）を経ない
-//! 逐次 naive 実装であり、`backend-cpu` の最適化カーネル（`rayon` 並列・
-//! BLIS ブロッキング等）と同等の性能を持たない。`Tape::default()`は
-//! 「デフォルト値でも動く」ことを保証する `autodiff` 単体の compat
-//! 経路に徹し、性能が必要な呼び出し元は引き続き `Tape::new_with_ops(ops)`
-//! へ最適化済み `BackendOps`（`facade` composition root が結線する
-//! `backend-cpu`／`backend-cuda`／`backend-metal` 等）を明示的に渡すか、
-//! `facade` の compat 公開面（`fandhe_ai::compat::Sequential::predict`）を
-//! 使う（既定で `fandhe_ai::tape()`＝`CpuBackendOps` へ結線済み。
-//! `docs/public-api-design.md` §4.1「承認済み内容と結線の実装場所」）。
+//! **性能特性**: 融合実行（`FusionPlan::from_ops` 等）を経ない逐次 naive 実装で、`backend-cpu` の
+//! 最適化カーネル（`rayon` 並列・BLIS ブロッキング等）と同等の性能を持たない。性能が必要な
+//! 呼び出し元は `Tape::new_with_ops(ops)` へ最適化済み `BackendOps` を明示的に渡すか、`facade` の
+//! compat 公開面（`fandhe_ai::compat::Sequential::predict`。`docs/public-api-design.md` §4.1
+//! 「承認済み内容と結線の実装場所」）を使う。
 
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Device, Tensor, broadcast_shape, gemm_out_shape,
@@ -55,21 +32,13 @@ impl BackendOps for NaiveOps {
         Device::Cpu
     }
 
-    // `gemm`/`add`/`mul` は `eval.rs` の naive 実装（呼び出し元が shape を
-    // 事前検証済みという契約。`eval.rs` モジュール冒頭コメント参照）へ
-    // 委譲する。`Var::matmul`/`add`/`mul`（`var.rs`）経由の呼び出しでは
-    // グラフ構築時点で `matmul_out_shape`/`broadcast_shape` 済みのため
-    // 実害はないが、`BackendOps` trait 自体は shape 不一致で
-    // `ShapeMismatch` を返す契約（`backend_ops.rs`）であり、
-    // `CpuBackendOps`（`backend-cpu`）もこれを満たす。`NaiveOps` を trait
-    // 経由で直接呼ぶ将来の呼び出し元とも contract を揃えるため、ここでも
-    // 同じ検証を行ってから委譲する（codex-review 第 19〜21 波の P1 是正の
-    // 副次確認として advisor 指摘・2026-08-08 追記）。`gemm` 自体は
-    // 2 次元カーネル入口のため `gemm_out_shape`（2 次元厳密版）で検証
-    // する（イシュー #1715。rank≥3 のバッチ入力は `BackendOps::
-    // gemm_batched` の既定合成実装がバッチをほどいて 2 次元ずつ本メソッド
-    // を呼ぶため、`NaiveOps` は自動的にバッチ対応になる＝facade parity
-    // の参照側として機能する）。
+    // `gemm`/`add`/`mul` は `eval.rs` の naive 実装（呼び出し元が shape を事前検証済みという契約）へ
+    // 委譲する。`Var` 経由ではグラフ構築時に検証済みだが、`BackendOps` trait は shape 不一致で
+    // `ShapeMismatch` を返す契約（`backend_ops.rs`。`CpuBackendOps` も同じ）なので、trait 経由で
+    // 直接呼ぶ呼び出し元とも揃えるため同じ検証を行ってから委譲する。`gemm` は 2 次元カーネル入口
+    // のため `gemm_out_shape`（2 次元厳密版）で検証する。rank≥3 のバッチ入力は
+    // `BackendOps::gemm_batched` の既定合成実装がバッチをほどいて 2 次元ずつ本メソッドを呼ぶため、
+    // `NaiveOps` は自動的にバッチ対応になる（facade parity の参照側）。
     fn gemm(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
         gemm_out_shape(a.shape(), b.shape()).map_err(BackendError::ShapeMismatch)?;
         Ok(crate::eval::matmul(a, b))

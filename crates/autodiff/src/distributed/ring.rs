@@ -1,17 +1,17 @@
-//! ring all-reduce（reduce-scatter → all-gather）。ホスト上の `f32` スライスが対象（イシュー #3145）。
+//! ring all-reduce（reduce-scatter → all-gather）。ホスト上の `f32` スライスが対象。
 //!
 //! 役割: `rendezvous` が確立した [`RingLinks`] の上で、全ランクの勾配（平坦化バッファ）を合計または
-//! 平均し、全ランクに bit 単位で同じ結果を返す。呼び出し元は `step` モジュール（#3146。
-//! `DeviceParamStore` への結線）と後続の #3147（facade 公開）。本モジュールは autodiff の内部 API で、
-//! サポートする公開面は facade のみ。
+//! 平均し、全ランクに bit 単位で同じ結果を返す。呼び出し元は `step` モジュール（`DeviceParamStore`
+//! への結線）と facade（#3147）。本モジュールは autodiff の内部 API で、サポートする公開面は
+//! facade のみ。
 //! 根拠: `docs/facade-distributed-host-collective-decision.md` §4（加算順序）・§5（失敗時の poisoned）・
-//! §6（数値契約）・§7（受信検証）・§14（本イシューでの追補）。spec: `docs/spec/04-requirements.md` `:386-393`。
+//! §6（数値契約）・§7（受信検証）・§14。spec: `docs/spec/04-requirements.md` `:386-393`。
 //!
 //! # 加算順序（決定論）
 //!
 //! チャンク `c` はランク `c, c+1, …, c+W-1 (mod W)` の順に左結合で加算する（記録 §4。チャンクごとに
 //! 回転した固定順）。ランク数・要素数・入力が同じなら run 間で bit 一致する。[`reference_all_reduce`]
-//! が同じ順序の逐次加算で、テストと #3148 の基準になる。
+//! が同じ順序の逐次加算で、テストの基準になる。
 //!
 //! # デッドロック回避と失敗時の挙動
 //!

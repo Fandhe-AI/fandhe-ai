@@ -1,20 +1,14 @@
-//! `amax`・`amin`（イシュー #2154・親 #2131「Phase 5」）の均等分配
-//! VJP 実装。決定 doc `docs/autodiff-amax-grad-distribution-decision.md`
-//! §5「確定方針」が定める 3 点をそのまま実装する: (1) 既存
-//! `Var::max`／`min`／`max_dims`（先勝ち決定的方式。イシュー #1718 で
-//! 出荷済み挙動として維持を確定）とは別の `Op`（`crate::tape::Op::
-//! Amax`／`Op::Amin`。クレート非公開のためリンクにはしない）を新設し、
-//! (2) 別 VJP ヘルパー（`crate::grad` 内 `extremum_even_split_vjp`。
-//! 同じく非公開。タイに `g / k` を均等分配）を実装し、(3) 演算が
-//! `g / k` の除算のみで加算縮約を経由しないため
-//! `.claude/rules/coding-rust.md` の f64 長軸縮約契約は対象外とする。
+//! `amax`・`amin` の均等分配 VJP 実装。決定 doc `docs/autodiff-amax-grad-distribution-decision.md`
+//! §5「確定方針」が定める 3 点をそのまま実装する: (1) 既存 `Var::max`／`min`／`max_dims`
+//! （先勝ち決定的方式）とは別の `Op`（`crate::tape::Op::Amax`／`Op::Amin`。クレート非公開の
+//! ためリンクにはしない）を持ち、(2) 別 VJP ヘルパー（`crate::grad` 内 `extremum_even_split_vjp`。
+//! 非公開。タイに `g / k` を均等分配）を使い、(3) 演算が `g / k` の除算のみで加算縮約を経由しない
+//! ため `.claude/rules/coding-rust.md` の f64 長軸縮約契約は対象外とする。
 //!
-//! **公開形（イシュー #2514 で承認済み・公開済み）**: `Var` は facade
-//! （`fandhe_ai` クレート）から直接再エクスポートされるため、承認形は
-//! `Var::amax`／`amin` の 1 行委譲メソッド（`var.rs`）のみで、本モジュール
-//! 自体は facade から再エクスポートしない（ルート #2499 の一括承認。
-//! `docs/autodiff-amax-grad-distribution-decision.md` §9）。すり替えは
-//! facade の正ガード（`api_surface.rs::var_extremum_ops_methods_are_thin_delegations`
+//! **公開形**: `Var` は facade（`fandhe_ai` クレート）から直接再エクスポートされるため、
+//! 公開形は `Var::amax`／`amin` の 1 行委譲メソッド（`var.rs`）のみで、本モジュール自体は
+//! facade から再エクスポートしない（`docs/autodiff-amax-grad-distribution-decision.md` §9）。
+//! すり替えは facade の正ガード（`api_surface.rs::var_extremum_ops_methods_are_thin_delegations`
 //! 等）が拒否する。
 //!
 //! **PyTorch 相当・数値契約**:
@@ -24,30 +18,21 @@
 //! | [`amax`] | `torch.amax(dim)` | `Var::max` と bit 同一 | 均等分配 `g/k` |
 //! | [`amin`] | `torch.amin(dim)` | `Var::min` と bit 同一 | 均等分配 `g/k` |
 //!
-//! `k` は forward 記録値 `out_value` と IEEE 754 の `==` で一致する
-//! 要素数（縮約軸上の整数カウント、丸めなし）。一致した各位置に
-//! `g / (k as f32)` を置き、それ以外は 0 とする。`k == 0`（`amax` の
-//! NaN 伝播 forward で `out_value` が `NaN` になった場合等）は全ゼロ
-//! とする——先勝ち方式（`Var::max`／`min`）の契約違反時と同じ安全側の
-//! 扱い（決定 doc §5・§6）。forward は既存の `max`／`min` の経路
-//! （`self.tape.ops().max`／`crate::grad::min_with_fallback`）を
-//! そのまま使うため `BackendOps` は拡張しない——forward 値は
-//! `Var::max`／`Var::min` と bit 同一。
+//! `k` は forward 記録値 `out_value` と IEEE 754 の `==` で一致する要素数（縮約軸上の整数
+//! カウント、丸めなし）。一致した各位置に `g / (k as f32)` を置き、それ以外は 0 とする。
+//! `k == 0`（`amax` の NaN 伝播 forward で `out_value` が `NaN` になった場合等）は全ゼロとする
+//! （先勝ち方式の契約違反時と同じ安全側の扱い。決定 doc §5・§6）。forward は既存の `max`／`min`
+//! の経路（`self.tape.ops().max`／`crate::grad::min_with_fallback`）をそのまま使うため
+//! `BackendOps` は拡張しない。
 //!
-//! **NaN の非対称性（決定 doc §6・対象外）**: `amax` の forward は
-//! `Op::Max`（NaN 伝播）経由のため NaN を含む lane の出力は NaN・勾配は
-//! 全ゼロ、`amin` は `Op::Min`（NaN 非伝播）経由のため NaN 以外の値を
-//! 返す。既存 `max`／`min` の性質をそのまま引き継ぐ非対称性であり、
-//! 本イシューでは是正しない。
+//! **NaN の非対称性（決定 doc §6・対象外）**: `amax` の forward は `Op::Max`（NaN 伝播）経由のため
+//! NaN を含む lane の出力は NaN・勾配は全ゼロ、`amin` は `Op::Min`（NaN 非伝播）経由のため NaN
+//! 以外の値を返す。既存 `max`／`min` の性質をそのまま引き継ぐ。
 //!
-//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**:
-//! `checked_bytes_for::<f32>`（`crate::bool_ops`）による確保前のバイト
-//! 数上限検査を、`reduce_ops.rs` の統一契約（モジュール doc「確保前の
-//! バイト数上限検査は全公開入口の冒頭で一律に行う契約」）と同じ規律で
-//! 適用する: [`amax`]・[`amin`] の両入口は、`dim` 範囲外検査
-//! （`reduce_out_shape`）の直後・かつ実体化（`materialize_fallible`）
-//! より前に、入力 shape・`out_shape` の両方を検査する。本番経路で
-//! `unwrap()`／`expect()` は使わない。
+//! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: [`amax`]・[`amin`] の両入口は、`dim`
+//! 範囲外検査（`reduce_out_shape`）の直後・実体化（`materialize_fallible`）より前に、入力 shape・
+//! `out_shape` の両方を `checked_bytes_for::<f32>`（`crate::bool_ops`）で確保前のバイト数上限検査
+//! する（`reduce_ops.rs` の統一契約と同じ規律）。本番経路で `unwrap()`／`expect()` は使わない。
 
 use fandhe_ai_tensor_core::reduce_out_shape;
 

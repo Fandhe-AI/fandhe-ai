@@ -1,4 +1,4 @@
-//! `gradcheck`（有限差分との勾配突合。イシュー #2671・親 #2668。契約の正は
+//! `gradcheck`（有限差分との勾配突合。契約の正は
 //! `docs/autodiff-jacobian-hessian-gradcheck-decision.md` §3.4）。
 //!
 //! 解析ヤコビアン（既存 [`crate::jacobian_ops::jacobian`] = `Tape::backward` の要素ごとの
@@ -20,12 +20,10 @@
 //! **テープの扱い**: 評価ごとに `make_tape` で新しいテープを作る（`Tape::reset` は葉
 //! プレフィックスを保持するため再利用しない）。利用者の既存テープには触れない。
 //!
-//! **公開状況（イシュー #2847）**: facade へは `Tape::gradcheck` と `GradcheckOptions`／`GradcheckReport`
-//! だけを公開した（決定記録 `docs/autodiff-jacobian-hessian-gradcheck-decision.md` §11・§12。
-//! 承認は #2499 の issuecomment-6052732061）。本モジュール自体と裸の自由関数 `gradcheck` は
-//! 内部クレートの面に留め、facade へは出さない。facade の `Tape::gradcheck` は `make_tape` で
-//! `tape_for(device)` を呼ぶため、テープ生成が失敗しうる（`make_tape` が `Result` を返す理由）。
-//! 以前の「公開形は未承認（保留）」の記述（#2677・#2678 時点）は #2847 で解消済み。
+//! **公開状況**: facade へは `Tape::gradcheck` と `GradcheckOptions`／`GradcheckReport` だけを
+//! 公開する（決定記録 §11・§12）。本モジュール自体と裸の自由関数 `gradcheck` は内部クレートの面に
+//! 留め、facade へは出さない。facade の `Tape::gradcheck` は `make_tape` で `tape_for(device)` を
+//! 呼ぶため、テープ生成が失敗しうる（`make_tape` が `Result` を返す理由）。
 
 use crate::error::AutodiffError;
 use crate::jacobian_ops::jacobian;
