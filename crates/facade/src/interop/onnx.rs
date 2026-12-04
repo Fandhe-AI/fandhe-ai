@@ -1,154 +1,99 @@
-//! ONNX import ラッパー（イシュー #2017・`docs/facade-onnx-import-
-//! exposure-decision.md` §4 案 B の実装）。
+//! ONNX import ラッパー（`docs/facade-onnx-import-exposure-decision.md` §4 案 B）。
 //!
-//! `fandhe_ai_onnx_interop`（内部クレート。crates.io 公開名
-//! `fandhe-ai-onnx-interop`）の `onnx::proto::decode_model` →
-//! `onnx::graph::build_graph` → `onnx::interp::run`／`run_with_ops` を
-//! 1 つの薄い型 [`OnnxModel`] に束ねる。[`OnnxModel::run`] は**推論専用**
-//! （入出力は [`crate::Tensor`] であり `Var` ではない。勾配は取れない）。
-//! 学習（autograd）は別の入口 [`OnnxModel::bind_autograd`]
-//! （[`OnnxAutogradGraph`]。イシュー #3842・`docs/onnx-autograd-decision.md`
-//! §8）を使う。
+//! `fandhe_ai_onnx_interop`（内部クレート。crates.io 公開名 `fandhe-ai-onnx-interop`）の
+//! `onnx::proto::decode_model` → `onnx::graph::build_graph` → `onnx::interp::run`／`run_with_ops` を
+//! 1 つの薄い型 [`OnnxModel`] に束ねる。[`OnnxModel::run`] は**推論専用**（入出力は [`crate::Tensor`] であり
+//! `Var` ではない。勾配は取れない）。学習（autograd）は [`OnnxModel::bind_autograd`]
+//! （[`OnnxAutogradGraph`]。`docs/onnx-autograd-decision.md` §8）を使う。
 //!
-//! **既定はホスト CPU 実行のみ**（`BackendOps`／`Device` 非経由。
-//! イシュー #2077 導入前と bit 完全に不変）。[`crate::
-//! set_cuda_onnx_gpu_execution_enabled`]／`crate::
-//! set_metal_onnx_gpu_execution_enabled`〈macOS 限定 cfg のため非 macOS
-//! ビルドでは存在せずリンク化しない〉の opt-in（既定 OFF）が有効な
-//! 場合のみ、[`OnnxModel::run`] は `BackendOps` 経由の device 実行
-//! （op 単位。`Unsupported`／`ShapeMismatch` はホストへフォールバック・
-//! それ以外のエラーは fail-closed）を試みる（詳細は [`OnnxModel::run`]
-//! のドキュメンテーションコメント・`docs/onnx-gpu-execution-decision.md`
-//! を参照）。
+//! **既定はホスト CPU 実行のみ**（`BackendOps`／`Device` 非経由）。[`crate::set_cuda_onnx_gpu_execution_enabled`]／
+//! `crate::set_metal_onnx_gpu_execution_enabled`〈macOS 限定 cfg のため非 macOS ビルドでは存在せずリンク化しない〉
+//! の opt-in（既定 OFF）が有効な場合のみ、[`OnnxModel::run`] は `BackendOps` 経由の device 実行
+//! （op 単位。`Unsupported`／`ShapeMismatch` はホストへフォールバック・それ以外のエラーは fail-closed）を試みる
+//! （詳細は [`OnnxModel::run`] の doc と `docs/onnx-gpu-execution-decision.md`）。
 //!
-//! 数値契約は REQ-7 判定式（`abs_err/(|ref|+1e-6) <= 1e-3`。
-//! `crates/onnx-interop/tests/onnx_poc_v2_6_match.rs` 系と同一）であり、
-//! `.claude/rules/coding-rust.md` の REQ-2 統一複合判定（バックエンド間
-//! 数値一致）とは別指標である（両者を混同しない）。
+//! 数値契約は REQ-7 判定式（`abs_err/(|ref|+1e-6) <= 1e-3`。`crates/onnx-interop/tests/onnx_poc_v2_6_match.rs` 系と同一）。
+//! `.claude/rules/coding-rust.md` の REQ-2 統一複合判定（バックエンド間数値一致）とは別指標で、混同しない。
 //!
-//! import 対応 op は 28 種（`fandhe_ai_onnx_interop::onnx::interp` 冒頭
-//! コメント参照。イシュー #2200 で `GlobalAveragePool`／
-//! `BatchNormalization`／`Flatten`、イシュー #2199 で `MaxPool`／
-//! `AveragePool` を追加・`Conv` に 1D 対応を追加した）。export allowlist は
-//! イシュー #2187 で 26 種へ拡大した（下記「ONNX export」節参照）が、
-//! `MaxPool`／`AveragePool` の 2 op は import 専用のため export 非対応の
-//! まま残る（import・export 非対称）。未対応 `op_type` は無言 skip せず
-//! [`OnnxError::UnsupportedOp`]
-//! で fail-closed に拒否する（no-silent-skip 契約。`.claude/rules/
-//! security.md` A03）。`run` の `feeds` は、同名 initializer のないグラフ入力が必須で、
-//! initializer と同名の feed は任意（渡すとその `run` の間だけ値を置き換える。
-//! モデルの `ir_version` やグラフ入力としての宣言の有無には依らない）。
-//! `GraphProto.sparse_initializer` が
-//! 非空の場合も同じ契約に従い [`OnnxError::SparseInitializerNotSupported`]
-//! で拒否する（sparse テンソルは非対応。イシュー #2079）。
+//! import 対応 op は 36 種（`fandhe_ai_onnx_interop::onnx::interp` 冒頭コメント参照）。export allowlist は 26 種で、
+//! `MaxPool`／`AveragePool` は import 専用のため export 非対応（import・export 非対称。下記「ONNX export」節）。
+//! 未対応 `op_type` は無言 skip せず [`OnnxError::UnsupportedOp`] で fail-closed に拒否する
+//! （no-silent-skip 契約。`.claude/rules/security.md` A03）。
+//! `run` の `feeds` は、同名 initializer のないグラフ入力が必須で、initializer と同名の feed は任意
+//! （渡すとその `run` の間だけ値を置き換える。モデルの `ir_version` やグラフ入力としての宣言の有無には依らない）。
+//! `GraphProto.sparse_initializer` が非空の場合も同じ契約に従い [`OnnxError::SparseInitializerNotSupported`]
+//! で拒否する（sparse テンソルは非対応）。
 //!
-//! [`OnnxValue::F16`] は `half::f16` を素通しする。facade は `half` を
-//! 再エクスポートしないため、`half::f16` を名指しして扱うには利用者側が
-//! `half` クレートへ直接依存する必要がある（`TypedOps<half::f16>` と同じ
-//! 扱い。`docs/backend-dtype-dispatch-design.md` §16 の同種注記参照）。
+//! [`OnnxValue::F16`] は `half::f16` を素通しする。facade は `half` を再エクスポートしないため、
+//! `half::f16` を名指しして扱うには利用者側が `half` クレートへ直接依存する必要がある
+//! （`TypedOps<half::f16>` と同じ扱い。`docs/backend-dtype-dispatch-design.md` §16 の同種注記参照）。
 //!
-//! ## ONNX export（イシュー #2018）
+//! ## ONNX export
 //!
-//! [`OnnxModel::to_bytes`]／[`OnnxModel::to_path`] は import 済みモデルの
-//! roundtrip export ラッパーである（`docs/facade-onnx-export-exposure-
-//! decision.md` §4 案 B。承認事項は同 doc §10・#2018 承認コメント）。
-//! `fandhe_ai_onnx_interop::onnx::export::build_model_proto`（allowlist
-//! による fail-closed 検査込み）→ `onnx::export::try_encode_model`
-//! （`onnx::proto::encode_model` と同一バイト列の失敗可能確保版。PR #2348
-//! codex P0 是正）への薄い委譲のみで、以下を doc として明記する:
+//! [`OnnxModel::to_bytes`]／[`OnnxModel::to_path`] は import 済みモデルの roundtrip export ラッパー
+//! （`docs/facade-onnx-export-exposure-decision.md` §4 案 B・承認事項は同 doc §10）。
+//! `fandhe_ai_onnx_interop::onnx::export::build_model_proto`（allowlist による fail-closed 検査込み）→
+//! `onnx::export::try_encode_model`（`onnx::proto::encode_model` と同一バイト列の失敗可能確保版）への薄い委譲のみ。
 //!
-//! - `value_info` は常に空。本クレート内 roundtrip は bit 同一で保証する
-//!   が、`onnx.checker` 等の外部ツールでの厳密な妥当性検証は保証しない
-//!   （`export.rs` モジュール冒頭コメント）
-//! - [`OnnxExportOptions`] の既定値（`ir_version=8`／`opset_version=17`）
-//!   が書き出される。**import 時に元モデルの `opset_import`／
-//!   `ir_version`／`producer_name`／グラフ名は [`fandhe_ai_onnx_interop::
-//!   onnx::graph::Graph`] に保持されない**ため、export 結果は options の
-//!   値（と内部固定の producer／graph 名）になる。元モデルの opset と
-//!   合わせる責任は利用者側にある
-//! - tensor は常に `raw_data`（リトルエンディアン）のみで書き出す。
-//!   initializer は名前順で決定的に出力する（同一モデルの `to_bytes` は
-//!   何度呼んでも同一バイト列）
-//! - ホスト CPU 実行のみ・`BackendOps`／`Device` 非経由。`to_bytes`／
-//!   `to_path` で export できるのは import 済みモデル（`OnnxModel`）の
-//!   みで、学習済み `Sequential`／`nn` から直接 `OnnxModel` を構築する
-//!   経路は [`OnnxModel::from_sequential`]（次節・#2037）を使う
-//! - export allowlist（26 op・既定 domain。イシュー #2187 で
-//!   `GlobalAveragePool`／`BatchNormalization`／`Flatten` を追加し
-//!   #2200 導入時点の import 対応 26 op と対称化した）外のノードを含む
-//!   モデルは `from_bytes` では構築できても **export 時に**
-//!   [`OnnxError::UnsupportedOp`] により fail-closed に拒否する
-//!   （無言 skip しない。イシュー #2200・#2187）。import 対応はその後
-//!   イシュー #2186 で `Clip`／`Tanh`／`Gelu`／`Where`／`Expand`／
-//!   `ReduceMean`／`Pad`／`Resize` の 8 op、イシュー #2199 で
-//!   `MaxPool`／`AveragePool` の 2 op を追加し 36 op へ拡大したが、
-//!   `interp` のディスパッチ表への追加のみで本 export allowlist は
-//!   未拡張のまま（26 op）。この 10 op を含むモデルは import はできても
-//!   export では [`OnnxError::UnsupportedOp`] になる非対称が残る
-//!   （追跡: 別イシューでの export 側拡張が必要。out-of-scope-tracking.md
-//!   に従いユーザー承認を得たうえで Issue 化する）
+//! - `value_info` は常に空。本クレート内 roundtrip は bit 同一で保証するが、`onnx.checker` 等の外部ツールでの
+//!   厳密な妥当性検証は保証しない（`export.rs` モジュール冒頭コメント）
+//! - [`OnnxExportOptions`] の既定値（`ir_version=8`／`opset_version=17`）が書き出される。**import 時に元モデルの
+//!   `opset_import`／`ir_version`／`producer_name`／グラフ名は [`fandhe_ai_onnx_interop::onnx::graph::Graph`] に
+//!   保持されない**ため、export 結果は options の値（と内部固定の producer／graph 名）になる。
+//!   元モデルの opset と合わせる責任は利用者側にある
+//! - tensor は常に `raw_data`（リトルエンディアン）のみで書き出す。initializer は名前順で決定的に出力する
+//!   （同一モデルの `to_bytes` は何度呼んでも同一バイト列）
+//! - ホスト CPU 実行のみ・`BackendOps`／`Device` 非経由。export できるのは import 済みモデルのみで、
+//!   学習済み `Sequential`／`nn` から直接 `OnnxModel` を構築する経路は [`OnnxModel::from_sequential`]（次節）を使う
+//! - export allowlist（26 op・既定 domain）外のノードを含むモデルは `from_bytes` では構築できても
+//!   **export 時に** [`OnnxError::UnsupportedOp`] で fail-closed に拒否する（無言 skip しない）。
+//!   import 対応 36 op のうち `Clip`／`Tanh`／`Gelu`／`Where`／`Expand`／`ReduceMean`／`Pad`／`Resize`／
+//!   `MaxPool`／`AveragePool` の 10 op は `interp` のディスパッチ表にだけあり allowlist 外のため、
+//!   import はできても export では [`OnnxError::UnsupportedOp`] になる
+//!   （追跡: 別イシューでの export 側拡張が必要。out-of-scope-tracking.md に従いユーザー承認を得たうえで Issue 化する）
 //!
-//! ## `Sequential` からの export（イシュー #2037・親 #2034）
+//! ## `Sequential` からの export
 //!
-//! [`OnnxModel::from_sequential`] は学習済み [`crate::compat::Sequential`]
-//! から直接 [`OnnxModel`] を構築する（`torch.onnx.export` 相当の
-//! ユーザーストーリー。`docs/facade-onnx-export-exposure-decision.md`
-//! §17）。`fandhe_ai_onnx_interop::onnx::export_nn::graph_from_layers`
-//! （#2036）への 1 段委譲のみで、構築した [`Graph`] を encode／decode
-//! による正規化を挟まず直接 [`OnnxModel`] が保持する。以下を doc として
-//! 明記する:
+//! [`OnnxModel::from_sequential`] は学習済み [`crate::compat::Sequential`] から直接 [`OnnxModel`] を構築する
+//! （`torch.onnx.export` 相当。`docs/facade-onnx-export-exposure-decision.md` §17）。
+//! `fandhe_ai_onnx_interop::onnx::export_nn::graph_from_layers` への 1 段委譲のみで、構築した [`Graph`] を
+//! encode／decode による正規化を挟まず直接 [`OnnxModel`] が保持する。
 //!
-//! - **対応層は `Linear`／`ReLU`／`Sigmoid`／`Softmax`／`LayerNorm`／
-//!   `GELU`（erf 版）／`Conv2d`／`Permute`／`Transpose` の 9 種**（`Transpose` は
-//!   先行層〈`Linear`=2・`Conv2d`=4・`add_permute`=順列長〉から入力ランクが確定する場合のみ。
-//!   確定しなければ `UnsupportedLayer`。イシュー #4404）。イシュー #2076・親 #2034 で
-//!   `Linear`／`ReLU` の 2 種から拡大。`Sigmoid` はイシュー #3844 で追加し、
-//!   数値契約 (α)〈`docs/facade-onnx-export-exposure-decision.md` §19〉に
-//!   従い bit 一致は主張せず複合判定で一致する。Tanh・GeluTanh・LogSoftmax・
-//!   Conv1d 等は引き続き非対応）。1 つでも非対応層を含む場合は `Graph`
-//!   を一切構築せず [`OnnxError::UnsupportedLayer`] で fail-closed に
-//!   拒否する（部分的に構築されたモデルを返さない）
-//! - graph input 名は常に `"input"`・output 名は常に `"output"`
-//!   （最終層の出力。[`OnnxModel::input_names`]／[`OnnxModel::output_names`]
-//!   でも取得できる）。initializer 名は `{i}.weight`／`{i}.bias`
+//! - **対応層は `Linear`／`ReLU`／`Sigmoid`／`Softmax`／`LayerNorm`／`GELU`（erf 版）／`Conv2d`／`Permute`／
+//!   `Transpose` の 9 種**（`Transpose` は先行層〈`Linear`=2・`Conv2d`=4・`add_permute`=順列長〉から入力ランクが
+//!   確定する場合のみ。確定しなければ `UnsupportedLayer`）。Tanh・GeluTanh・LogSoftmax・Conv1d 等は非対応。
+//!   1 つでも非対応層を含む場合は `Graph` を一切構築せず [`OnnxError::UnsupportedLayer`] で fail-closed に拒否する
+//!   （部分的に構築されたモデルを返さない）
+//! - graph input 名は常に `"input"`・output 名は常に `"output"`（最終層の出力。[`OnnxModel::input_names`]／
+//!   [`OnnxModel::output_names`] でも取得できる）。initializer 名は `{i}.weight`／`{i}.bias`
 //!   （`i` は層の位置。`Sequential::state_dict` と同じ命名規約）
-//! - 空の `Sequential`（層 0 個）は [`OnnxError::InvalidModel`] で拒否
-//!   される（`ExportError::EmptyModel` の写像）
-//! - `value_info` は常に空（前節と同じ制約）
-//! - ホスト CPU 実行のみ・`BackendOps`／`Device` 非経由（学習済み
-//!   パラメータの値をそのままコピーするのみで算術を行わない）
-//! - 数値契約: `Linear`／`ReLU`／`Permute`／`Transpose` のみのモデルは、
-//!   `from_sequential(&m).to_bytes(opts)` → `from_bytes` → `run` の出力が、
-//!   ReLU 入力に NaN が現れず ReLU 入力に厳密な `±0.0` が現れない限り
-//!   `m.predict(&x)` と bit 完全一致する（`Permute`／`Transpose` 単体は純粋な
-//!   データ移動でビットを保つ。`Permute → ReLU` のように GEMM を含まない構成でも
-//!   ReLU に渡る NaN は CPU では 0・ONNX では伝播するため条件は変わらない。`export_nn` モジュール doc
-//!   「bit 一致契約の前提」参照）。Softmax・LayerNorm・GELU・
-//!   Conv2d を含むモデルは結合順序・実装経路が異なるため REQ-2 統一
-//!   複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で検証する
+//! - 空の `Sequential`（層 0 個）は [`OnnxError::InvalidModel`] で拒否される（`ExportError::EmptyModel` の写像）
+//! - `value_info` は常に空（前節と同じ制約）。ホスト CPU 実行のみ・`BackendOps`／`Device` 非経由
+//!   （学習済みパラメータの値をそのままコピーするのみで算術を行わない）
+//! - 数値契約: `Linear`／`ReLU`／`Permute`／`Transpose` のみのモデルは、`from_sequential(&m).to_bytes(opts)` →
+//!   `from_bytes` → `run` の出力が、ReLU 入力に NaN が現れず ReLU 入力に厳密な `±0.0` が現れない限り
+//!   `m.predict(&x)` と bit 完全一致する（`Permute`／`Transpose` 単体は純粋なデータ移動でビットを保つ。
+//!   `Permute → ReLU` のように GEMM を含まない構成でも ReLU に渡る NaN は CPU では 0・ONNX では伝播するため
+//!   条件は変わらない。`export_nn` モジュール doc「bit 一致契約の前提」参照）。`Sigmoid` は bit 一致を主張せず
+//!   複合判定で一致する（数値契約 (α)・`docs/facade-onnx-export-exposure-decision.md` §19）。
+//!   Softmax・LayerNorm・GELU・Conv2d を含むモデルは結合順序・実装経路が異なるため REQ-2 統一複合判定
+//!   （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で検証する
 //!   （`crates/facade/tests/interop_onnx_export_layers_parity.rs`）
 //!
 //! ## 非信頼入力の扱い
 //!
-//! ONNX は非信頼な外部フォーマットである。本ラッパーは検証を迂回・複製
-//! せず、`fandhe_ai_onnx_interop::onnx::graph::build_graph` の既存検査
-//! （dims 非負・要素数 overflow 拒否・データ長／バイト長一致・名前
-//! 重複／SSA／トポロジカル順検証）と `onnx::interp::run` の
-//! no-silent-skip 契約をそのまま通す（迂回・複製しない）。`from_path` は
-//! パスを `std::fs::read` へそのまま渡すのみでシェル展開・パス連結は
-//! 行わない（external data 解決の基点ディレクトリ〈`base_dir`〉も `path`
-//! の親ディレクトリをそのまま使うのみで、こちらもシェル展開・パス連結は
-//! 行わない。external data 自体の非信頼入力検証は `onnx::external_data`
-//! の 2 パス設計〈`docs/onnx-external-data-decision.md`〉に迂回・複製せず
-//! 委譲する）。入力総バイト数・要素数の明示上限は導入していない
-//! （`build_graph` の長さ整合検査がバイト長を初期入力長で抑える。値の
-//! 決定にユーザー承認が要るため本 issue のスコープ外。
-//! `docs/facade-onnx-import-exposure-decision.md` §6.3 参照）。`from_bytes`
-//! は `onnx::proto::decode_model` の bounded 事前走査（イシュー #2079
-//! codex-review 是正。`proto.rs` モジュール冒頭コメント「メモリ増幅対策」
-//! 節）による `sparse_initializer` の早期 fail-closed 拒否を
-//! `map_decode_error`（非公開関数）でそのまま [`OnnxError::SparseInitializerNotSupported`]
-//! へ写像する（`build_graph` 側の同名エラーと同じ payload）。
+//! ONNX は非信頼な外部フォーマットである。本ラッパーは検証を迂回・複製せず、
+//! `fandhe_ai_onnx_interop::onnx::graph::build_graph` の既存検査（dims 非負・要素数 overflow 拒否・
+//! データ長／バイト長一致・名前重複／SSA／トポロジカル順検証）と `onnx::interp::run` の no-silent-skip 契約を
+//! そのまま通す。`from_path` はパスを `std::fs::read` へそのまま渡すのみでシェル展開・パス連結は行わない
+//! （external data 解決の基点ディレクトリ〈`base_dir`〉も `path` の親ディレクトリをそのまま使うのみ。
+//! external data 自体の非信頼入力検証は `onnx::external_data` の 2 パス設計
+//! 〈`docs/onnx-external-data-decision.md`〉に委譲する）。
+//! 入力総バイト数・要素数の明示上限は導入していない（`build_graph` の長さ整合検査がバイト長を初期入力長で抑える。
+//! 値の決定にユーザー承認が要るためスコープ外。`docs/facade-onnx-import-exposure-decision.md` §6.3 参照）。
+//! `from_bytes` は `onnx::proto::decode_model` の bounded 事前走査（`proto.rs` モジュール冒頭コメント
+//! 「メモリ増幅対策」節）による `sparse_initializer` の早期 fail-closed 拒否を、`map_decode_error`（非公開関数）で
+//! そのまま [`OnnxError::SparseInitializerNotSupported`] へ写像する（`build_graph` 側の同名エラーと同じ payload）。
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -179,7 +124,7 @@ use crate::compat::Sequential;
 use crate::{AutodiffError, Tape, Var};
 
 /// [`set_cuda_onnx_gpu_execution_enabled`]（`crate::lib` の薄い公開
-/// ラッパー経由）が読み書きする opt-in 状態（イシュー #2077）。既定
+/// ラッパー経由）が読み書きする opt-in 状態。既定
 /// `false`（ホスト CPU 実行のみ・bit 不変）。プロセスワイドの
 /// `AtomicBool`（`SeqCst`）で、既存の `set_cuda_tf32_gemm_enabled` 等と
 /// 同型（`crate::lib` の opt-in 群コメント参照）。`pub(crate)` のため
@@ -253,59 +198,41 @@ impl OnnxModel {
         Ok(Self { graph })
     }
 
-    /// ファイルパスから `.onnx` モデルを読み込む（`std::fs::read` →
-    /// protobuf デコード → [`fandhe_ai_onnx_interop::onnx::external_data::
-    /// build_graph_with_external_data`]。パスをシェル展開・連結せず
-    /// そのまま渡す）。
+    /// ファイルパスから `.onnx` モデルを読み込む（`std::fs::read` → protobuf デコード →
+    /// [`fandhe_ai_onnx_interop::onnx::external_data::build_graph_with_external_data`]。
+    /// パスをシェル展開・連結せずそのまま渡す）。
     ///
-    /// **external data 対応**（イシュー #2347・2026-09-28 ユーザー承認）:
-    /// [`OnnxModel::from_bytes`] と異なり、`data_location = EXTERNAL` の
-    /// initializer／Constant 属性テンソル（PyTorch の既定 exporter
-    /// `torch.onnx.export(..., dynamo=True)` が出力する companion
-    /// `.onnx.data` ファイル参照）を解決して読み込める。解決の基点
-    /// ディレクトリ（`base_dir`）は `path` の親ディレクトリ（`path` が
-    /// カレントディレクトリ相対の単純なファイル名で親コンポーネントを
-    /// 持たない場合は `.`）とし、既定の読み込み予算（合計サイズ上限
-    /// 64 GiB・distinct ファイル数上限 4096。[`OnnxExternalDataLimits::default`]）
-    /// を使う。予算を変更する場合は [`OnnxModel::from_path_with_limits`]
-    /// （イシュー #2360）を使う。
-    /// external data を持たないモデルは従来どおり読み込める（`.onnx`
-    /// 本体のみのモデルは [`OnnxModel::from_bytes`] と同じグラフ構築
-    /// 経路〈`onnx::graph::build_graph`〉へ委譲される。`build_graph_
-    /// with_external_data` は external テンソルが 0 件の場合
-    /// `resolve_external_data` が早期 `Ok(())` を返すため `raw_data` の
-    /// 書き換えを一切行わない）。
+    /// **external data 対応**: [`OnnxModel::from_bytes`] と異なり、`data_location = EXTERNAL` の
+    /// initializer／Constant 属性テンソル（PyTorch の既定 exporter `torch.onnx.export(..., dynamo=True)` が出力する
+    /// companion `.onnx.data` ファイル参照）を解決して読み込める。解決の基点ディレクトリ（`base_dir`）は
+    /// `path` の親ディレクトリ（`path` がカレントディレクトリ相対の単純なファイル名で親コンポーネントを
+    /// 持たない場合は `.`）とし、既定の読み込み予算（合計サイズ上限 64 GiB・distinct ファイル数上限 4096。
+    /// [`OnnxExternalDataLimits::default`]）を使う。予算を変更する場合は [`OnnxModel::from_path_with_limits`] を使う。
+    /// external data を持たないモデルは [`OnnxModel::from_bytes`] と同じグラフ構築経路
+    /// 〈`onnx::graph::build_graph`〉で読み込める（external テンソルが 0 件なら `resolve_external_data` が
+    /// 早期 `Ok(())` を返し `raw_data` を書き換えない）。
     ///
-    /// **メモリ**（PR #2348 codex P0 是正）: external data の読み込み
-    /// バッファ・復号先はすべて失敗可能確保であり、確保に失敗した場合は
-    /// プロセスを終了させず [`OnnxError::Io`]（`ErrorKind::OutOfMemory`）
-    /// を返す。合計サイズ上限（64 GiB）は読み込む raw バイト列の予算で、
-    /// 読み込み中のピークは最大でおよそ「上限 ＋ 最大テンソル 1 個分」
-    /// （`docs/onnx-external-data-decision.md` 4.3 節）。本関数は既定
-    /// 予算固定であり、利用可能メモリがそれより小さい環境で予算を下げる
-    /// 場合は [`OnnxModel::from_path_with_limits`] を使う（イシュー
-    /// #2360）。Linux の
-    /// overcommit 設定等により、確保自体は成功した後のページ実コミット時に
-    /// OS がプロセスを終了させる可能性は残る。
+    /// **メモリ**: external data の読み込みバッファ・復号先はすべて失敗可能確保であり、確保に失敗した場合は
+    /// プロセスを終了させず [`OnnxError::Io`]（`ErrorKind::OutOfMemory`）を返す。合計サイズ上限（64 GiB）は
+    /// 読み込む raw バイト列の予算で、読み込み中のピークは最大でおよそ「上限 ＋ 最大テンソル 1 個分」
+    /// （`docs/onnx-external-data-decision.md` 4.3 節）。本関数は既定予算固定であり、利用可能メモリがそれより
+    /// 小さい環境で予算を下げる場合は [`OnnxModel::from_path_with_limits`] を使う。Linux の overcommit 設定等により、
+    /// 確保自体は成功した後のページ実コミット時に OS がプロセスを終了させる可能性は残る。
     ///
-    /// [`OnnxModel::from_bytes`] は external data を非対応のまま
-    /// fail-closed に拒否する（`GraphError::RawDataByteLenMismatch`。
-    /// 挙動不変。`onnx::external_data` モジュール冒頭コメント「不変条件」
-    /// 節・回帰テスト参照）。
+    /// [`OnnxModel::from_bytes`] は external data を非対応のまま fail-closed に拒否する
+    /// （`GraphError::RawDataByteLenMismatch`。`onnx::external_data` モジュール冒頭コメント「不変条件」節参照）。
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, OnnxError> {
         Self::from_path_with_limits(path, &OnnxExternalDataLimits::default())
     }
 
     /// [`OnnxModel::from_path`] と同じ読み込みを、external data の読み込み
-    /// 予算（合計バイト上限・distinct ファイル数上限）を指定して行う
-    /// （イシュー #2360）。低メモリ環境で既定の 64 GiB を下げるための
-    /// facade 単独の入口。
+    /// 予算（合計バイト上限・distinct ファイル数上限）を指定して行う。
+    /// 低メモリ環境で既定の 64 GiB を下げるための facade 単独の入口。
     ///
     /// 予算の検査は確保より前（計画段階）に行われ、超過したモデルは
     /// 確保・読み込みに進まず [`OnnxError::InvalidModel`] で拒否される
     /// （合計バイト超過・ファイル数超過とも。写像は `from_path` と同じ）。
-    /// 確保に失敗した場合は従来どおり [`OnnxError::Io`]
-    /// （`ErrorKind::OutOfMemory`）。external data を持たないモデルでは
+    /// 確保に失敗した場合は [`OnnxError::Io`]（`ErrorKind::OutOfMemory`）。external data を持たないモデルでは
     /// `limits` は結果に影響しない。`limits` の値は検証せずそのまま内部へ
     /// 渡す（上げる指定も素通し。上げるとピークメモリが増える）。
     pub fn from_path_with_limits(
@@ -327,27 +254,20 @@ impl OnnxModel {
         Ok(Self { graph })
     }
 
-    /// 学習済み [`crate::compat::Sequential`] から [`OnnxModel`] を構築
-    /// する（イシュー #2037。モジュール doc「`Sequential` からの
-    /// export」節参照）。
+    /// 学習済み [`crate::compat::Sequential`] から [`OnnxModel`] を構築する
+    /// （モジュール doc「`Sequential` からの export」節参照）。
     ///
-    /// `fandhe_ai_onnx_interop::onnx::export_nn::graph_from_layers` への
-    /// 1 段委譲のみ（薄いラッパー原則）。対応層は `Linear`／`ReLU`／
-    /// `Sigmoid`／`Softmax`／`LayerNorm`／`GELU`（erf 版）／`Conv2d`／`Permute`／
-    /// `Transpose` の 9 種（`Transpose` は入力ランクが先行層から確定する場合のみ。確定しなければ
-    /// `UnsupportedLayer`。イシュー #4404）。`Sigmoid` はイシュー #3844 で追加し、数値契約 (α)
-    /// 〈`docs/facade-onnx-export-exposure-decision.md` §19〉に従い bit
-    /// 一致は主張しない（イシュー #2076・親 #2034 で `Linear`／`ReLU` の 2 種から拡大した経緯がある）。`Linear`／`ReLU`／`Permute`／`Transpose` のみのモデルは、
-    /// ReLU 入力に NaN・厳密な `±0.0` が現れない限り `predict` と bit 完全一致する
-    /// （軸入れ替え単体はビットを保つが、`Permute → ReLU` では ReLU に渡る NaN が
+    /// `fandhe_ai_onnx_interop::onnx::export_nn::graph_from_layers` への 1 段委譲のみ。対応層は `Linear`／`ReLU`／
+    /// `Sigmoid`／`Softmax`／`LayerNorm`／`GELU`（erf 版）／`Conv2d`／`Permute`／`Transpose` の 9 種
+    /// （`Transpose` は入力ランクが先行層から確定する場合のみ。確定しなければ `UnsupportedLayer`）。
+    /// `Sigmoid` は数値契約 (α)〈`docs/facade-onnx-export-exposure-decision.md` §19〉に従い bit 一致は主張しない。
+    /// `Linear`／`ReLU`／`Permute`／`Transpose` のみのモデルは、ReLU 入力に NaN・厳密な `±0.0` が現れない限り
+    /// `predict` と bit 完全一致する（軸入れ替え単体はビットを保つが、`Permute → ReLU` では ReLU に渡る NaN が
     /// CPU では 0・ONNX では伝播する。`export_nn` モジュール doc「bit 一致契約の前提」参照）。
-    /// それ以外を含むモデルは REQ-2 統一複合判定〈相対誤差
-    /// 1e-3 未満 または 絶対誤差 1e-5 未満〉で検証する）。それ以外の層（Tanh・
-    /// GeluTanh・LogSoftmax・
-    /// Conv1d 等）を 1 つでも含む場合は [`Graph`] を一切構築せず
-    /// [`OnnxError::UnsupportedLayer`] を返す（全層事前検証・
-    /// fail-closed。`security.md` A08）。空の `Sequential` は
-    /// [`OnnxError::InvalidModel`] で拒否される。
+    /// それ以外を含むモデルは REQ-2 統一複合判定〈相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満〉で検証する。
+    /// それ以外の層（Tanh・GeluTanh・LogSoftmax・Conv1d 等）を 1 つでも含む場合は [`Graph`] を一切構築せず
+    /// [`OnnxError::UnsupportedLayer`] を返す（全層事前検証・fail-closed。`security.md` A08）。
+    /// 空の `Sequential` は [`OnnxError::InvalidModel`] で拒否される。
     ///
     /// ```
     /// use std::collections::HashMap;
@@ -391,27 +311,20 @@ impl OnnxModel {
     /// [`OnnxModel::output_names`] で取得できる。
     ///
     /// 推論専用（戻り値は [`crate::Tensor`] であり `Var` ではない。学習は
-    /// [`OnnxModel::bind_autograd`] を使う）。**既定はホスト CPU 実行のみ**（`BackendOps`／
-    /// `Device` 非経由。導入前と bit 完全に不変）。
+    /// [`OnnxModel::bind_autograd`] を使う）。**既定はホスト CPU 実行のみ**（`BackendOps`／`Device` 非経由）。
     /// [`crate::set_cuda_onnx_gpu_execution_enabled`]／
-    /// `crate::set_metal_onnx_gpu_execution_enabled`（macOS 限定 cfg のため非
-    /// macOS ビルドでは存在せずリンク化しない。イシュー #2077）
+    /// `crate::set_metal_onnx_gpu_execution_enabled`（macOS 限定 cfg のため非 macOS ビルドでは存在せずリンク化しない）
     /// の opt-in が有効な場合のみ `BackendOps` 経由の device 実行を試みる
     /// （評価順は CUDA → Metal 固定。両方 ON なら CUDA 優先）。対象 op
-    /// （`fandhe_ai_onnx_interop::onnx::interp_device` モジュール冒頭
-    /// コメント参照）の f32 経路のみ device へ到達し、`Unsupported`／
-    /// `ShapeMismatch` はホストへフォールバックする。device・driver 不在
+    /// （`fandhe_ai_onnx_interop::onnx::interp_device` モジュール冒頭コメント参照）の f32 経路のみ
+    /// device へ到達し、`Unsupported`／`ShapeMismatch` はホストへフォールバックする。device・driver 不在
     /// や範囲外 ordinal（CUDA ordinal は 0 固定）はこの `run` 呼び出し
     /// 自体を [`OnnxError::Execution`] として fail-closed に拒否する
-    /// （ホストへの黙示フォールバックはしない。OWASP A08。`docs/
-    /// onnx-gpu-execution-decision.md` §3.4）。
+    /// （ホストへの黙示フォールバックはしない。OWASP A08。`docs/onnx-gpu-execution-decision.md` §3.4）。
     ///
-    /// **メモリ**（PR #2348 codex P0 是正）: 実行ごとに initializer を
-    /// 実行時値へ複製する処理と `Constant` 属性テンソルの復号は失敗可能
-    /// 確保であり、確保に失敗した場合はプロセスを終了させず
-    /// [`OnnxError::Io`]（`ErrorKind::OutOfMemory`）を返す（external data
-    /// 由来の巨大なテンソルを持つモデル向け。演算カーネルの出力確保は
-    /// 対象外）。
+    /// **メモリ**: 実行ごとに initializer を実行時値へ複製する処理と `Constant` 属性テンソルの復号は
+    /// 失敗可能確保であり、確保に失敗した場合はプロセスを終了させず [`OnnxError::Io`]（`ErrorKind::OutOfMemory`）を
+    /// 返す（external data 由来の巨大なテンソルを持つモデル向け。演算カーネルの出力確保は対象外）。
     pub fn run(
         &self,
         feeds: HashMap<String, OnnxValue>,
@@ -440,8 +353,7 @@ impl OnnxModel {
     }
 
     /// [`OnnxModel::run`] に**必ず渡す必要がある** feed 名を、グラフ入力の
-    /// 宣言順で返す（イシュー #4355・決定記録 `docs/facade-handson-usability-
-    /// decision.md` §11）。
+    /// 宣言順で返す（決定記録 `docs/facade-handson-usability-decision.md` §11）。
     ///
     /// 返すのは `run` が必須とする入力だけ（initializer と同名のグラフ入力は
     /// `run` が上書き可能な任意 feed として扱うため含めない。`ir_version` には
@@ -476,7 +388,7 @@ impl OnnxModel {
         self.graph.required_inputs().collect()
     }
 
-    /// グラフ出力名を宣言順で返す（イシュー #4355）。[`OnnxModel::run`] の
+    /// グラフ出力名を宣言順で返す。[`OnnxModel::run`] の
     /// 戻り値のキー集合と一致する。[`OnnxModel::from_sequential`] のモデル
     /// では `["output"]`。shape／dtype は返さない。呼ばれたときだけ `Vec` を
     /// 確保する。
@@ -485,8 +397,7 @@ impl OnnxModel {
     }
 
     /// 保持しているグラフを `.onnx`（protobuf）バイト列へ書き出す
-    /// （イシュー #2018。roundtrip export 限定。モジュール doc「ONNX
-    /// export」節参照）。
+    /// （roundtrip export 限定。モジュール doc「ONNX export」節参照）。
     ///
     /// `fandhe_ai_onnx_interop::onnx::export::build_model_proto`（allowlist
     /// による fail-closed 検査を含む）→ `export::try_encode_model`
@@ -495,7 +406,7 @@ impl OnnxModel {
     /// 返す（無言 skip しない）。external data 由来の巨大なテンソルを含む
     /// モデル（[`OnnxModel::from_path`]）でバイト列の確保に失敗した場合は
     /// プロセスを終了させず [`OnnxError::Io`]（`ErrorKind::OutOfMemory`）を
-    /// 返す（PR #2348 codex P0 是正）。
+    /// 返す。
     pub fn to_bytes(&self, options: &OnnxExportOptions) -> Result<Vec<u8>, OnnxError> {
         let model =
             build_model_proto(&self.graph, &options.to_internal()).map_err(map_export_error)?;
@@ -517,7 +428,7 @@ impl OnnxModel {
 }
 
 /// [`OnnxModel::to_bytes`]／[`OnnxModel::to_path`] の export オプション
-/// （イシュー #2018・承認事項 1）。内部クレートの `ExportOptions`
+/// 内部クレートの `ExportOptions`
 /// （`producer_name`／`graph_name`／`opset_domain` を持つ）を承認済み 2
 /// フィールドのみへ縮小した自己完結型（薄いラッパー原則）。
 ///
@@ -556,7 +467,7 @@ impl OnnxExportOptions {
 }
 
 /// [`OnnxModel::from_path_with_limits`] の external data 読み込み予算
-/// （イシュー #2360）。内部クレートの `ExternalDataOptions` を facade へ
+/// 内部クレートの `ExternalDataOptions` を facade へ
 /// 出さないための自己完結型（薄いラッパー原則・REQ-12。型名に内部型名を
 /// 含めないのは `api_surface.rs` の内部型名検査との整合のため）。
 ///
@@ -655,7 +566,7 @@ fn interp_value_to_onnx(v: InterpValue) -> OnnxValue {
 pub enum OnnxError {
     /// ファイル I/O 失敗（[`OnnxModel::from_path`] でのモデル本体読み込み
     /// 失敗・external data 解決中の companion `.onnx.data` ファイルの
-    /// 欠落／権限エラー等〈`ExternalDataError::Io`。イシュー #2347〉、
+    /// 欠落／権限エラー等〈`ExternalDataError::Io`〉、
     /// external data の読み込みバッファ・復号先のメモリ確保失敗
     /// 〈`ExternalDataError::AllocationFailed`。`ErrorKind::OutOfMemory`〉、
     /// [`OnnxModel::run`] での initializer の実行時値・`Constant` 属性
@@ -669,7 +580,7 @@ pub enum OnnxError {
     ///
     /// external data 由来の OS 起因の失敗では `raw_os_error()` が OS の
     /// エラーコード（unix は errno、Windows は Win32 エラーコード）を返し、
-    /// 共有違反とアクセス拒否のような原因を区別できる（イシュー #2488）。
+    /// 共有違反とアクセス拒否のような原因を区別できる。
     /// OS コードを持たない合成エラー（読み込み不足の `UnexpectedEof`・確保
     /// 失敗の `OutOfMemory` 等）では `None`。
     Io(std::io::Error),
@@ -683,7 +594,7 @@ pub enum OnnxError {
     UnsupportedDataType { tensor_name: String, data_type: i32 },
     /// `GraphProto.sparse_initializer` が非空（`GraphError::
     /// SparseInitializerNotSupported`）。sparse テンソルは非対応のため
-    /// fail-closed に拒否する（イシュー #2079）。
+    /// fail-closed に拒否する。
     SparseInitializerNotSupported { tensor_name: String, count: usize },
     /// 未対応の `op_type`（`InterpError::UnsupportedOp`。import 実行時）、
     /// または export 時の allowlist 外 op（`ExportError::UnsupportedOp`。
@@ -714,7 +625,7 @@ pub enum OnnxError {
     Execution { message: String },
     /// [`OnnxModel::bind_autograd`] 経路で、勾配追跡を実装していない op
     /// （`docs/onnx-autograd-decision.md` §8.10 の 22 op）へ到達した
-    /// （イシュー #3842。fail-closed）。
+    /// （fail-closed）。
     UnsupportedInAutograd { node: String, op_type: String },
     /// [`OnnxAutogradOptions::with_trainable`] の名前が F32 initializer に
     /// 存在しない（typo・非 F32 名。fine-tuning が無言で何も更新しない
@@ -793,7 +704,7 @@ impl std::error::Error for OnnxError {
 }
 
 /// `DecodeModelError` → `OnnxError` 写像（`decode_model` のエラー経路。
-/// イシュー #2079 codex-review 是正）。`sparse_initializer` の bounded
+/// `sparse_initializer` の bounded
 /// 事前走査による早期拒否（[`DecodeModelError::SparseInitializerNotSupported`]）
 /// を `map_graph_error` の同名分岐と同じ payload で `OnnxError::
 /// SparseInitializerNotSupported` へ写像することで、拒否が
@@ -827,14 +738,13 @@ fn map_graph_error(e: GraphError) -> OnnxError {
         // （companion `.onnx.data` ファイルの欠落・権限エラー等）は、
         // 利用者が型で判別できるよう既存の `OnnxError::Io`（`std::fs::read`
         // 失敗と同じ variant。新規 variant は追加しない）へ写像する
-        // （レビュー対応。以前は他の `ExternalDataError` 同様
-        // `InvalidModel` へ畳み込まれ I/O 失敗と判別できなかった）。
+        // （`InvalidModel` へ畳むと I/O 失敗と判別できないため）。
         // `tensor_name` は `std::io::Error` に保持できないため落ちる
         // （`OnnxError::Io` は `std::fs::read` の I/O 失敗も同じ理由で
         // メッセージ以外のコンテキストを持たない設計であり整合する）。
         // OS 由来の失敗は `raw_os_error` から `from_raw_os_error` で復元し、
         // 利用者が `raw_os_error()` で OS コードを取得できるようにする
-        // （イシュー #2488）。std には kind と OS コードを同時に持たせる
+        // std には kind と OS コードを同時に持たせる
         // コンストラクタがないが、`from_raw_os_error` の kind は std が
         // コードから導出し、元の OS 由来 `io::Error` の `kind()` も同じ
         // コードから導出されるため、同一プラットフォームでは kind は一致する。
@@ -845,8 +755,7 @@ fn map_graph_error(e: GraphError) -> OnnxError {
             Some(code) => std::io::Error::from_raw_os_error(code),
             None => std::io::Error::from(kind),
         }),
-        // external data の読み込みバッファ・復号先の確保失敗（PR #2348
-        // codex P0 是正で abort から型付きエラーへ変更）は、既存の
+        // external data の読み込みバッファ・復号先の確保失敗は、既存の
         // `OnnxError::Io`（`ErrorKind::OutOfMemory`）へ写像する（新規
         // variant は追加しない）。同じ `from_path` 内の `std::fs::read` が
         // `.onnx` 本体の確保失敗を std の `try_reserve` 規約どおり
@@ -874,8 +783,7 @@ fn map_interp_error(e: InterpError) -> OnnxError {
         // InvalidModel）を適用する。
         InterpError::Graph(graph_err) => map_graph_error(graph_err),
         // 実行時値（initializer の複製・`Constant` 属性テンソルの復号）の
-        // 確保失敗（PR #2348 codex P0 是正で abort から型付きエラーへ変更）
-        // は、読み込み時の確保失敗（`map_graph_error` の
+        // 確保失敗は、読み込み時の確保失敗（`map_graph_error` の
         // `ExternalDataError::AllocationFailed` 分岐）と同じ既存の
         // `OnnxError::Io(ErrorKind::OutOfMemory)` へ写像する（新規 variant
         // なし）。`Execution { message }` へ畳み込むと利用者が資源不足を
@@ -891,7 +799,7 @@ fn map_interp_error(e: InterpError) -> OnnxError {
 
 /// `ExportError` → `OnnxError` 写像（`OnnxModel::to_bytes`／`to_path`・
 /// `OnnxModel::from_sequential` の export 時エラー経路）。承認済みの
-/// 新規 variant は `UnsupportedLayer`（イシュー #2037・承認事項 4）の
+/// 新規 variant は `UnsupportedLayer` の
 /// 1 件のみ——`EmptyModel`／`InvalidLayerParameter`／
 /// `DuplicateTensorName`（`from_sequential` 経由でのみ到達しうる）は
 /// 既存 fallback（`InvalidModel { message }`）へ写像し、承認済み公開面
@@ -915,7 +823,7 @@ fn map_export_error(e: ExportError) -> OnnxError {
             index,
             layer_kind: layer_kind.to_string(),
         },
-        // export 用バイト列の確保失敗（PR #2348 codex P0 是正）は、読み込み・
+        // export 用バイト列の確保失敗は、読み込み・
         // 実行時の確保失敗と同じ既存の `OnnxError::Io(OutOfMemory)` へ写像する
         // （新規 variant なし。`InvalidModel` へ畳み込むと資源不足を「モデル
         // 不正」と誤分類するため採らない）。
@@ -928,7 +836,7 @@ fn map_export_error(e: ExportError) -> OnnxError {
     }
 }
 
-// ================= autograd（学習）公開面（イシュー #3842） =================
+// ================= autograd（学習）公開面 =================
 
 impl OnnxModel {
     /// ONNX グラフを `tape` 上へ束縛し、学習可能な [`OnnxAutogradGraph`] を返す
@@ -1134,8 +1042,7 @@ mod map_graph_error_tests {
         }
     }
 
-    /// 実行時値の確保失敗（`InterpError::AllocationFailed`。PR #2348 codex P0
-    /// 是正）は読み込み時と同じ `Io(OutOfMemory)` へ写像される。
+    /// 実行時値の確保失敗（`InterpError::AllocationFailed`）は読み込み時と同じ `Io(OutOfMemory)` へ写像される。
     #[test]
     fn interp_allocation_failed_maps_to_io_out_of_memory() {
         assert_out_of_memory(map_interp_error(InterpError::AllocationFailed {
@@ -1154,7 +1061,7 @@ mod map_graph_error_tests {
         }));
     }
 
-    /// distinct ファイル数上限超過（イシュー #2360）は既存の catch-all で
+    /// distinct ファイル数上限超過は既存の catch-all で
     /// `InvalidModel` へ写像される（新 variant なし）。
     #[test]
     fn too_many_external_files_maps_to_invalid_model() {
@@ -1167,7 +1074,7 @@ mod map_graph_error_tests {
         }
     }
 
-    /// 確保失敗（PR #2348 codex P0 是正）は `InvalidModel` ではなく
+    /// 確保失敗は `InvalidModel` ではなく
     /// `Io(ErrorKind::OutOfMemory)` へ写像される（`std::fs::read` の確保
     /// 失敗と同じ判別方法を利用者へ提供する）。
     #[test]
@@ -1199,7 +1106,7 @@ mod map_graph_error_tests {
     }
 
     /// OS 由来の `ExternalDataError::Io` は OS コードと kind を保持して
-    /// `OnnxError::Io` へ写る（イシュー #2488）。
+    /// `OnnxError::Io` へ写る。
     #[test]
     fn external_io_error_keeps_raw_os_error() {
         // 環境のファイル有無に依存しないよう、OS エラーコードを直接用意する
@@ -1220,7 +1127,7 @@ mod map_graph_error_tests {
         }
     }
 
-    /// それ以外の external data エラーは従来どおり `InvalidModel`。
+    /// それ以外の external data エラーは `InvalidModel`。
     #[test]
     fn other_external_errors_map_to_invalid_model() {
         let e = map_graph_error(GraphError::ExternalData(
