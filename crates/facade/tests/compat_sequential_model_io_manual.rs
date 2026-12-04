@@ -27,11 +27,9 @@
 //! `predict` を呼ぶ**前**に必ず [`Sequential::eval`] を呼ぶ
 //! （BatchNorm は `RefCell` 内部可変性で running stats を保持し、
 //! train モードの forward は `&self` のままそれを更新するため。
-//! `crates/autodiff/src/nn/batch_norm.rs` 参照）。承認後の
-//! `save_model` は train 後の running stats も別キーで保存する（#2371 で
-//! 実装済み。同 decision doc §4・§5。検証は
-//! `compat_sequential_model_io_batch_norm.rs`）が、本ファイルはその前段の
-//! 「初期値のままの roundtrip」のみを検証する。
+//! `crates/autodiff/src/nn/batch_norm.rs` 参照）。`save_model` は train 後の running stats も別キーで保存する
+//! （同 decision doc §4・§5。検証は `compat_sequential_model_io_batch_norm.rs`）が、本ファイルは
+//! その前段の「初期値のままの roundtrip」のみを検証する。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::compat::Sequential;
@@ -46,7 +44,7 @@ use fandhe_ai::{AutodiffError, Tensor};
 /// 名前はプロセス ID・生成時刻（ナノ秒）・プロセス内カウンタ・テスト名
 /// を組み合わせた一意名とし、`create_dir`（`create_dir_all` と異なり
 /// 既存パスには `AlreadyExists` で失敗する）で新規作成できたパスだけを
-/// 保持する。事前の `remove_dir_all` は行わない（codex-review 指摘。
+/// 保持する。事前の `remove_dir_all` は行わない（
 /// PID だけの予測可能な固定名だと、前回異常終了の残骸削除のつもりで
 /// 無関係な既存ディレクトリ・ファイルを削除しうるため）。
 struct TempDirGuard {

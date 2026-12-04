@@ -1,5 +1,5 @@
-//! `fandhe_ai_autodiff::scalar_unary_ops`（イシュー #2145。`Var::floor` 等の
-//! facade 公開は #2512。`crates/autodiff/src/scalar_unary_ops.rs` モジュール
+//! `fandhe_ai_autodiff::scalar_unary_ops`（`Var::floor` 等は facade へ公開済み。
+//! `crates/autodiff/src/scalar_unary_ops.rs` モジュール
 //! doc 参照）のバックエンド間 parity テスト（`rearrange_ops_backend_parity.rs`
 //! と同型）。
 //!
@@ -30,7 +30,7 @@
 //!     `metal_backward_matches_cpu_reference`／
 //!     `cuda_backward_matches_cpu_reference`
 //!
-//!   実機（DGX Spark GB10／Apple Silicon）への到達手段が本エージェント
+//!   実機（DGX Spark GB10／Apple Silicon）への到達手段が
 //!   実行環境にないため未実施のまま Mac／GB10 セッションへ申し送る
 //!   （`docs/perf/logs/scalar-unary-ops-2145/README.md`）。
 

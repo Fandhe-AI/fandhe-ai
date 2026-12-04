@@ -1,38 +1,27 @@
-//! `compile()`/`fit()` への L-BFGS 統合（イシュー #2172。2026-09-27
-//! 所有者承認）の受け入れテスト。`fandhe_ai` のみを import する
-//! **facade-only 契約**（`compat_sequential_lbfgs_manual.rs` とは対照的に
-//! `fandhe_ai_autodiff` へ直接依存しない）。
+//! `compile()`/`fit()` への L-BFGS 統合の受け入れテスト。`fandhe_ai` のみを import する
+//! **facade-only 契約**（`compat_sequential_lbfgs_manual.rs` とは対照的に `fandhe_ai_autodiff` へ直接依存しない）。
 //!
-//! **line search**: #2502 で `LbfgsLineSearch` が facade 公開済みのため、
-//! 学習曲線の比較は既定の固定ステップ（`LbfgsLineSearch::None`）で、
-//! strong Wolfe 指定の `compile`/`fit` は縮小データの別テストで検証する。
+//! **line search**: `LbfgsLineSearch` が facade 公開済みのため、学習曲線の比較は既定の固定ステップ
+//! （`LbfgsLineSearch::None`）で、strong Wolfe 指定の `compile`/`fit` は縮小データの別テストで検証する。
 //! 内部 import の手動ループ契約は `compat_sequential_lbfgs_manual.rs`。
 //!
-//! **受け入れ条件（親 #2172 コメント「残る受入条件」）**: fit（MNIST
-//! 規模を模した合成回帰）での learning curve が SGD 相当同等以上の
-//! 改善を示すことを検証する。`D_IN=784`（MNIST の実寸）・`D_OUT=10`
-//! （MNIST のクラス数と同一）で次元を実寸に合わせ、CI 実行時間
-//! （debug ビルドで数十秒以内目安。`.claude/rules/ci.md`
-//! `test-timeout-minutes: 20`）を考慮してサンプル数・隠れ層次元・
-//! epoch 数・`max_iter` を縮小する（`N=32`・`D_HIDDEN=16`・
-//! `EPOCHS=3`・`max_iter=20`。実測所要時間は本ファイル冒頭コメント
-//! 末尾および `docs/autodiff-lbfgs-decision.md` §9 参照）。
+//! **受け入れ条件**: fit（MNIST 規模を模した合成回帰）での learning curve が SGD 相当同等以上の
+//! 改善を示すことを検証する。`D_IN=784`（MNIST の実寸）・`D_OUT=10`（MNIST のクラス数と同一）で次元を
+//! 実寸に合わせ、CI 実行時間（debug ビルドで数十秒以内目安。`.claude/rules/ci.md`
+//! `test-timeout-minutes: 20`）を考慮してサンプル数・隠れ層次元・epoch 数・`max_iter` を縮小する
+//! （`N=32`・`D_HIDDEN=16`・`EPOCHS=3`・`max_iter=20`。実測所要時間は `docs/autodiff-lbfgs-decision.md` §9 参照）。
 //!
-//! **決定的シード**: 重み初期化（`add_linear` の `seed` 引数）・データ
-//! 生成（`bench_harness::rng::Xorshift64Star`）は固定シードで駆動する
-//! （`.claude/rules/coding-rust.md`「学習系回帰テストには決定的シード
-//! 設定ユーティリティを使う」）。両 optimizer は同一シードから独立に
-//! 構築した同一初期重みのモデルで学習するため、初期条件は完全に揃う。
+//! **決定的シード**: 重み初期化（`add_linear` の `seed` 引数）・データ生成
+//! （`bench_harness::rng::Xorshift64Star`）は固定シードで駆動する
+//! （`.claude/rules/coding-rust.md`「学習系回帰テストには決定的シード設定ユーティリティを使う」）。
+//! 両 optimizer は同一シードから独立に構築した同一初期重みのモデルで学習するため、初期条件は完全に揃う。
 //!
-//! **バッチサイズ（フルバッチ）**: `Lbfgs::try_step_closure` は 1 回の
-//! `step`（= facade の 1 マイクロバッチ）内で `max_iter` 回までの内部
-//! 反復を行う outer step 型の optimizer であり（`compat::training::
-//! Optimizer::Lbfgs` doc 参照）、PyTorch の一般的な運用（フルバッチ・
-//! `max_iter` を大きく取り `step` を epoch ごとに 1 回呼ぶ）に倣い
+//! **バッチサイズ（フルバッチ）**: `Lbfgs::try_step_closure` は 1 回の `step`（= facade の 1 マイクロバッチ）内で
+//! `max_iter` 回までの内部反復を行う outer step 型の optimizer であり（`compat::training::Optimizer::Lbfgs` doc 参照）、
+//! PyTorch の一般的な運用（フルバッチ・`max_iter` を大きく取り `step` を epoch ごとに 1 回呼ぶ）に倣い
 //! `batch_size = N`（1 epoch = 1 outer step）で検証する。
 //!
-//! 実機（CUDA/Metal）非依存・ホスト計算のみのため `#[ignore]` 分離は
-//! 行わない。
+//! 実機（CUDA/Metal）非依存・ホスト計算のみのため `#[ignore]` 分離は行わない。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Tensor;

@@ -1,5 +1,4 @@
-//! `fandhe_ai_autodiff::fft_ops`（イシュー #2631・#2632・#2633・`rfft`／`irfft`／`fft`／`ifft`／
-//! `stft`／`istft`。facade
+//! `fandhe_ai_autodiff::fft_ops`（`rfft`／`irfft`／`fft`／`ifft`／`stft`／`istft`。facade
 //! 非公開のため `fandhe_ai_autodiff::fft_ops::*` を直接 use する。
 //! `crates/autodiff/src/fft_ops.rs` モジュール doc 参照）のバックエンド間
 //! parity テスト（`linalg_ops_backend_parity.rs` と同型）。
@@ -14,7 +13,7 @@
 //!
 //! `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉／
 //! `tape_for(Device::Cuda(0))` で同じ経路を CPU tape と比較）: 実機（DGX Spark
-//! GB10／Apple Silicon）への到達手段が本エージェント実行環境にないため未実施
+//! GB10／Apple Silicon）への到達手段が実行環境にないため未実施
 //! のまま Mac／GB10 セッションへ申し送る
 //! （`docs/perf/logs/fft-rfft-irfft-2631/README.md`）。CUDA／Metal はいずれも
 //! FFT の GPU カーネルを持たないため（`BackendOps` 既定 `Unsupported`）、この

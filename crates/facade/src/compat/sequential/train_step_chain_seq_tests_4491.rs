@@ -1,13 +1,13 @@
 //! イシュー #4491: 常駐チェーンの系列入力（ids `[batch, seq]` の先頭 Embedding・先頭 LayerNorm の rank 3 入力
 //! `[batch, seq, d]`）を、**同一デバイス上の独立した参照経路**と突き合わせる facade 側テスト
-//! （決定記録 `docs/compat-gpu-fit-entry-decision.md` §17 の #4491 の節）。
+//! （決定記録 `docs/compat-gpu-fit-entry-decision.md` §17）。
 //!
 //! # 役割
 //! 内部入口 `optim::resident_train_chain::train_step_device_chain_nodes_with_loss`（ノード列版）と
 //! `upload_embedding_ids_seq` を `cfg(test)` から直接呼ぶ。`Sequential::init_device_param_store` は
-//! Embedding を含むモデルを拒否するので（`contains_resident_unsupported_layer`）、store は
+//! Embedding を含むモデルを拒否する（`contains_resident_unsupported_layer`）ので、store は
 //! `DeviceParamStore::new` を直接呼んで作る（2 つの store には同じ初期パラメータを入れる）。
-//! 構成は #4388（`train_step_chain_embedding_tests_4388`）と同じ。
+//! 構成は `train_step_chain_embedding_tests_4388` と同じ。
 //!
 //! # 参照経路（チェーンの部品を一切共有しない）
 //! 非推奨の `register_resident_leaves` → Tape 側の演算で層ごとに組む。Embedding は `Var::embedding`
@@ -22,9 +22,8 @@
 //!
 //! # 範囲外
 //! ROCm の Embedding・LayerNorm 部品は未実装（既定の `Unsupported`。決定記録 §14）なので `#[ignore]` の実機テストも
-//! 置かない。Embedding 部品は CUDA が #4506、Metal が #4517 で実装済みで、実機比較は
-//! `train_step_chain_embedding_tests_4388` の `cuda`・`metal` モジュールが担う（系列入力は #4491 の CPU のみ）。CUDA の LayerNorm 部品は #4505、Metal は #4516 で実装済みで、実機比較は
-//! `train_step_chain_layer_norm_tests_4387` の `cuda`・`metal` モジュールが担う。`fit_on` は Embedding を引き続き `Unsupported` で拒否する。
+//! 置かない。Embedding・LayerNorm 部品は CUDA・Metal で実装済みで、実機比較は `train_step_chain_embedding_tests_4388`・`train_step_chain_layer_norm_tests_4387`
+//! の `cuda`・`metal` モジュールが担う（系列入力は CPU のみ）。`fit_on` は Embedding を引き続き `Unsupported` で拒否する。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
 

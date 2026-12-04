@@ -1,6 +1,5 @@
 //! `fandhe_ai::interop::onnx::OnnxModel::from_path` の ONNX external data
-//! （外部 `.onnx.data` ファイル）対応の facade 単独到達性テスト
-//! （イシュー #2347・2026-09-28 ユーザー承認）。
+//! （外部 `.onnx.data` ファイル）対応の facade 単独到達性テスト。
 //!
 //! `OnnxModel::from_bytes` は external data を非対応のまま fail-closed に
 //! 拒否する契約（`fandhe_ai_onnx_interop::onnx::external_data` モジュール
@@ -8,31 +7,23 @@
 //! `OnnxModel::from_path` は PyTorch dynamo exporter の生出力
 //! （`.onnx` + companion `.onnx.data`。再 inline 化していない）を読み込み・
 //! 実行できることを、`crates/onnx-interop/tests/fixtures/
-//! pytorch-onnx-external-data/`（イシュー #2347 で追加した fixture。
-//! `crates/onnx-interop/tests/onnx_interp_pytorch_cnn_fixture.rs` の
-//! `external_data_fixture_*` 系と同一 fixture・同一判定式）に対して確認
-//! する。
+//! pytorch-onnx-external-data/`（`crates/onnx-interop/tests/onnx_interp_pytorch_cnn_fixture.rs` の
+//! `external_data_fixture_*` 系と同一 fixture・同一判定式）に対して確認する。
 //!
 //! fixture は本クレート外を `CARGO_MANIFEST_DIR` 相対で直接参照する
 //! （`tests/interop_onnx_import.rs` と同じ方針）。判定式は REQ-7 事前固定
 //! 基準 `abs_err / (|ref| + 1e-6) <= 1e-3`（REQ-2 バックエンド間数値一致
 //! OR 複合判定とは別指標）。
 //!
-//! **プラットフォーム前提（イシュー #2349 で訂正・#2390／#2391 で更新）**:
-//! `onnx-interop` の external data 実解決（封じ込めオープン）は unix・
-//! Windows の両方で成功する（`fandhe_ai_onnx_interop::onnx::external_data`
-//! モジュール doc 参照）。facade（本クレート `fandhe-ai`）も #2390
-//! （backend-cuda の非 unix NVRTC ディスクキャッシュ無効化）以降は
-//! Windows でビルドでき、CI の Windows クロス clippy（`--lib --tests`）で
-//! 型検査している（#2391）。解決成功を前提とする
-//! [`from_path_resolves_external_data_and_matches_manifest_reference`]
-//! は `cfg(any(unix, windows))` で有効にし、`cfg(not(any(unix, windows)))`
-//! 版（`InvalidModel` で拒否されることの契約）は unix・Windows 以外の
-//! 環境向けに残す。Windows 上での実行確認は Windows 実機検証（#2393）
-//! の範囲であり、Linux CI では型検査のみ。
-//! `from_bytes` は external data 経由をそもそも通らないため
-//! [`from_bytes_still_rejects_external_data_fixture`] は OS 非依存のまま
-//! 全プラットフォームで実行する。
+//! **プラットフォーム前提**: `onnx-interop` の external data 実解決（封じ込めオープン）は unix・
+//! Windows の両方で成功する（`fandhe_ai_onnx_interop::onnx::external_data` モジュール doc 参照）。
+//! facade（本クレート `fandhe-ai`）も Windows でビルドでき、CI の Windows クロス clippy
+//! （`--lib --tests`）で型検査している。解決成功を前提とする
+//! [`from_path_resolves_external_data_and_matches_manifest_reference`] は `cfg(any(unix, windows))` で
+//! 有効にし、`cfg(not(any(unix, windows)))` 版（`InvalidModel` で拒否されることの契約）は
+//! unix・Windows 以外の環境向けに残す。Windows 上での実行確認は Windows 実機検証（#2393）の範囲であり、
+//! Linux CI では型検査のみ。`from_bytes` は external data 経由をそもそも通らないため
+//! [`from_bytes_still_rejects_external_data_fixture`] は OS 非依存のまま全プラットフォームで実行する。
 
 use std::path::PathBuf;
 
@@ -175,11 +166,9 @@ fn from_bytes_still_rejects_external_data_fixture() {
 }
 
 /// [`from_path_resolves_external_data_and_matches_manifest_reference`]
-/// の非 unix 契約版（Cursor Bugbot 指摘・PRRT_kwDOTuUCJc6mrW… 対応。
-/// 2026-09-28 イシュー #2349 で訂正）。facade は #2390 以降 Windows で
-/// ビルドできるため（ファイル冒頭コメント参照）、本テストが実際に走るのは
-/// unix・Windows 以外でビルドできる環境（現状存在しない）に限られる。その環境で
-/// external data の実解決手段を持たない場合、companion `.onnx.data` が
+/// の非 unix 契約版。facade は Windows でビルドできるため（ファイル冒頭コメント参照）、
+/// 本テストが実際に走るのは unix・Windows 以外でビルドできる環境（現状存在しない）に限られる。
+/// その環境で external data の実解決手段を持たない場合、companion `.onnx.data` が
 /// 実在する fixture であっても `from_path` は常に
 /// `OnnxError::InvalidModel`（`ExternalDataError::
 /// UnsupportedPlatformForSecureResolve` 由来。`map_graph_error` の

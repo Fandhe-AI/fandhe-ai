@@ -1,11 +1,10 @@
 //! イシュー #3671（`docs/perf/cpu-gemm-reuse-fresh-inversion.md` §10）: GB10 の CPU GEMM で
 //! N=256〜2048 の bench reuse 窓が #3646 診断 `resident_public` より遅い原因の切り分け診断。
 //!
-//! 背景: #3646 の専有正式系列で N=4096 の逆転は `download` に帰属できたが、N=256〜2048 は
-//! ブリッジ（bench の `--phases` matmul 区間 vs 診断）が 1.63〜2.04 倍で fail した。コード読解では
-//! 窓の中身は同じで、差は窓の外（bench は反復ごとに `verify_strict` で参照 N² と出力 N² を全要素比較）と
-//! プロセス構成（常駐データ・参照 GEMM の前処理・腕の交互実行）にある。本ファイルは
-//! #3646 の `resident_public`（窓の中は不変）へ bench 由来の要因を 1 つずつ「足す」腕を置く。
+//! 背景: N=256〜2048 は bench の `--phases` matmul 区間と診断のブリッジが 1.63〜2.04 倍で fail した。
+//! コード読解では窓の中身は同じで、差は窓の外（bench は反復ごとに `verify_strict` で参照 N² と出力 N² を全要素比較）と
+//! プロセス構成（常駐データ・参照 GEMM の前処理・腕の交互実行）にある。本ファイルは `resident_public`
+//! （窓の中は不変）へ bench 由来の要因を 1 つずつ「足す」腕を置く。
 //!
 //! - `rp_verify_touch`: 窓の外で N² の参照 Vec と出力を全要素比較（`verify_strict` のメモリ
 //!   アクセスパターンの写し。bench-common へは path 依存できないため**アクセスパターンだけの複製**で、

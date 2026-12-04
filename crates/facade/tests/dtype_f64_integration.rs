@@ -1,31 +1,20 @@
-//! `fandhe_ai_autodiff::f64_autograd`（イシュー #2196・親 #2142）の
-//! `matmul`・`sum`・`max` を facade 経由で到達できることを確認する
-//! テスト（`var_f64_autograd_backend_parity.rs`〈イシュー #2195〉と同型。
-//! 本ファイルは #2195 で導入済みの add／mul／div／pow 経路には触れず、
-//! #2196 で追加した 4 演算に限定する）。
+//! `fandhe_ai_autodiff::f64_autograd` の `matmul`・`sum`・`max` を facade 経由で到達できることを確認する
+//! テスト（`var_f64_autograd_backend_parity.rs` と同型。add／mul／div／pow 経路には触れず、
+//! `matmul`・`sum`・`mean`・`max` の 4 演算に限定する）。
 //!
-//! **facade 公開面（#2599 での更新）**: 本ファイルの作成時（#2196）は
-//! `f64_autograd`（`TapeF64`／`VarF64`）は facade から到達できなかったが、
-//! #2599 で facade newtype（`fandhe_ai::TapeF64` 等。再エクスポートではない）が
-//! 承認形 D-2 で公開された（`docs/autodiff-var-dtype-multiplexing-design.md`
-//! §4.1・§10.1）。facade 経由の利用テストは `f64_autograd_facade.rs`。
-//! 本ファイルは `typed_ops_f64()` accessor と内部 `TapeF64` の bit 一致を
+//! **facade 公開面**: `f64_autograd`（`TapeF64`／`VarF64`）は facade newtype
+//! （`fandhe_ai::TapeF64` 等。再エクスポートではない）が承認形 D-2 で公開された
+//! （`docs/autodiff-var-dtype-multiplexing-design.md` §4.1・§10.1）。facade 経由の利用テストは
+//! `f64_autograd_facade.rs`。本ファイルは `typed_ops_f64()` accessor と内部 `TapeF64` の bit 一致を
 //! 検証するため、任意の `BackendOps` を注入できる内部クレートを直接使い続ける。
-//! 「facade 到達」とは、既存の公開 accessor
-//! `fandhe_ai::tape()` → `Tape::typed_ops_f64()`（`TypedOps<f64>` の
-//! capability accessor。#2195 で追加済み・本イシューで変更しない）
-//! 経由で f64 の `gemm`／`sum`／`max` を計算できることを指す。
-//! `facade::Tape` は内部フィールドが `pub(crate)` の newtype のため、
-//! そこから `TapeF64` を構築することはできない——本テストは facade
-//! accessor が返す `&dyn TypedOps<f64>` を直接使う経路（①）と、
-//! `fandhe_ai_autodiff::f64_autograd::TapeF64`（内部クレート・
-//! `fandhe_ai_backend_cpu::CpuBackendOps` を facade の依存経由で直接
-//! 使う。`var_f64_autograd_backend_parity.rs` と同じ構成）を使う経路
-//! （②）の両方が bit 完全一致することで、facade accessor が
-//! `TapeF64`／`VarF64` の内部 dispatch（`native_or_host_gemm` 等）と
-//! 同一のネイティブ実装へ到達していることを検証する。`facade` の
-//! `src`／公開面は変更しないため、`api_surface.rs` は無改変で green の
-//! はずである。
+//! 「facade 到達」とは、既存の公開 accessor `fandhe_ai::tape()` → `Tape::typed_ops_f64()`
+//! （`TypedOps<f64>` の capability accessor）経由で f64 の `gemm`／`sum`／`max` を計算できることを指す。
+//! `facade::Tape` は内部フィールドが `pub(crate)` の newtype のため、そこから `TapeF64` を構築することは
+//! できない——本テストは facade accessor が返す `&dyn TypedOps<f64>` を直接使う経路（①）と、
+//! `fandhe_ai_autodiff::f64_autograd::TapeF64`（内部クレート・`fandhe_ai_backend_cpu::CpuBackendOps` を
+//! facade の依存経由で直接使う。`var_f64_autograd_backend_parity.rs` と同じ構成）を使う経路（②）の両方が
+//! bit 完全一致することで、facade accessor が `TapeF64`／`VarF64` の内部 dispatch
+//! （`native_or_host_gemm` 等）と同一のネイティブ実装へ到達していることを検証する。
 
 use fandhe_ai_autodiff::Tape as RawTape;
 use fandhe_ai_autodiff::f64_autograd::TapeF64;
@@ -75,7 +64,7 @@ fn facade_typed_ops_f64_accessor_is_some_on_cpu_and_computes_gemm_sum_max() {
 /// （②。`CpuBackendOps` を直接結線）の forward 値と bit 完全一致する
 /// ことを確認する。
 ///
-/// **入力データの選定（codex-review 指摘への対応）**: 整数値（`1.0`〜
+/// **入力データの選定**: 整数値（`1.0`〜
 /// `6.0` 等）は `f64` 上で加算が結合則どおり厳密に成立し、どの累積順序
 /// （逐次 fold・chunk 分割・並列化等）でも同一ビット列になるため、①②
 /// 両経路が偶然同じ結果になっただけでも合格してしまい dispatch の
@@ -129,13 +118,13 @@ fn facade_typed_ops_f64_matches_tape_f64_native_forward() {
 
 /// CPU ネイティブ（`CpuBackendOps`）対ホスト（`NaiveOps`）の複合
 /// backward が bit 完全一致することを確認する（`var_f64_autograd_
-/// backend_parity.rs` の add/mul/div/pow 版と対になる #2196 版）。
+/// backend_parity.rs` の add/mul/div/pow 版と対になる matmul/sum/mean/max 版）。
 /// 全軸 `sum` を含む経路はモジュール doc「bit 一致の境界」（CHUNK=4096
 /// 以下）に従い、固定入力の要素数を 4096 以下に保つ。
 ///
 /// 入力データは整数値ではなく非結合的な丸めが発生する小数値を使う
-/// （`facade_typed_ops_f64_matches_tape_f64_native_forward` と同じ
-/// codex-review 指摘への対応。理由は同関数の doc コメントを参照）。
+/// （`facade_typed_ops_f64_matches_tape_f64_native_forward` と同じ理由。
+/// 同関数の doc コメントを参照）。
 #[test]
 fn cpu_native_matmul_sum_mean_max_backward_matches_host_reference() {
     let native_tape = RawTape::new_with_ops(Box::new(CpuBackendOps::new()));

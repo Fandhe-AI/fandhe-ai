@@ -1,11 +1,11 @@
 //! イシュー #2115: 推論チェーンの CUDA Graph capture（
-//! `FANDHE_AI_CUDA_GRAPH_INFER`。#4167 以降は既定 ON・`0` で OFF）の bit 同一検証（R2）用の
+//! `FANDHE_AI_CUDA_GRAPH_INFER`。既定 ON・`0` で OFF）の bit 同一検証（R2）用の
 //! 生値ダンプ。`predict_device_chain_cuda_bit_identity.rs` の
 //! `predict_resident_bit_dump_cuda`（batch 64 固定）を、判定セルの batch
 //! （64／1024／4096。`bench-fandhe --infer-batch`）へ広げたもの。
 //!
 //! **必ず `--exact` で 1 テストずつ、OFF（`FANDHE_AI_CUDA_GRAPH_INFER=0`。
-//! #4167 以降は未設定が ON になるため明示が必要）と ON
+//! 未設定が ON になるため明示が必要）と ON
 //! （`FANDHE_AI_CUDA_GRAPH_INFER=1`。未設定でも ON）の 2 プロセスで実行する**。切替は
 //! 最初の CUDA デバイス初期化前に環境変数で決まり（created stream は
 //! ordinal ごとに sticky）、同一プロセス内では切り替えられないため。
@@ -61,13 +61,9 @@ const D_OUT: usize = 10;
 // `scripts/bench/framework-compare/bench-common/src/lib.rs::{SEED_X,
 // SEED_L1, SEED_L2}` と同一の値（cross-workspace 依存を避けリテラルで
 // 複製。bench-common は独立 workspace のため facade からは参照不可）。
-// 以前はこのテスト独自のシード（`SEED_INPUT = 0xC0FFEE`・`SEED_L1 =
-// 0x5EED_0001`・`SEED_L2 = 0x5EED_0002`）を使っており、R1/R2 が実際に
-// `bench-fandhe --task infer` が計測する入力・重みと異なるデータに対する
-// bit 一致検証になっていた（codex-review 指摘）。bench-fandhe の
-// `mlp_data`／`build_model` と同一シードへ揃えることで、R1（単一ツリー
-// bit 一致）・R2（cross-tree bit diff）が性能計測対象の出力そのものの
-// bit 同一の裏付けになるようにする。
+// bench-fandhe の `mlp_data`／`build_model` と同一シードへ揃えることで、
+// R1（単一ツリー bit 一致）・R2（cross-tree bit diff）が
+// `bench-fandhe --task infer` の計測対象の出力そのものの bit 同一の裏付けになる。
 const SEED_X: u64 = 0xDA7A_0001;
 const SEED_L1: u64 = 0x1111_1111;
 const SEED_L2: u64 = 0x2222_2222;
@@ -77,8 +73,8 @@ const SEED_L2: u64 = 0x2222_2222;
 ///
 /// **注意**: `bench_harness::rng::Xorshift64Star`（本クレートの
 /// `bench-harness` 依存）とはシフト定数・`[0, 1)` から `f32` への写像が
-/// 異なる別実装であり、同一シードでも異なる系列を生成する（Bugbot 指摘。
-/// `bench-harness` 側は `<<13`/`>>7`/`<<17` シフト・`[-1, 1)` 写像、
+/// 異なる別実装であり、同一シードでも異なる系列を生成する
+/// （`bench-harness` 側は `<<13`/`>>7`/`<<17` シフト・`[-1, 1)` 写像、
 /// `bench-common` 側は `>>12`/`<<25`/`>>27` シフト・`fill_vec` で
 /// `next_f32() - 0.5` による `[-0.5, 0.5)` 写像）。`bench-fandhe --task
 /// infer` の `mlp_data` が生成する入力テンソルと bit 完全に同一の値を

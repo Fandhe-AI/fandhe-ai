@@ -3,22 +3,20 @@
 //! `Sequential::train_step_resident`・`ResidentLoss::read`（P5・P6）の facade 側テスト。
 //!
 //! # 役割
-//! #3251 では生の autodiff `Tape` を渡す `#[cfg(test)]` 補助でチェーンを検証していた。#3254 で
-//! 公開入口へ移したため、本モジュールのテストは公開入口越しにチェーンを Tape 経路と突き合わせ、
-//! 範囲外構成の型付きエラー・第 2 段フォールバック（`Unsupported` 注入）も固定する。
+//! 公開入口越しにチェーンを Tape 経路と突き合わせ、範囲外構成の型付きエラー・第 2 段フォールバック
+//! （`Unsupported` 注入）も固定する。
 //!
 //! # テスト
-//! - CPU（CI で実行。イシュー #3253）: CPU バックエンドの部品が入り、チェーンが Tape 経路と
-//!   loss 列・全パラメータで bit 一致すること（step 2 以降は `_into` の再利用経路）。範囲外の構成
-//!   （Sigmoid／Tanh・最終層 ReLU・空バッチ・別 store の入力）は型付きエラーで止まり store を
-//!   変えないこと。CI の debug ビルドの負荷のため、784 幅は 1 構成に絞り残りは中サイズで確かめる
+//! - CPU（CI で実行）: CPU バックエンドの部品が入り、チェーンが Tape 経路と loss 列・全パラメータで
+//!   bit 一致すること（step 2 以降は `_into` の再利用経路）。範囲外の構成（Sigmoid／Tanh・最終層 ReLU・
+//!   空バッチ・別 store の入力）は型付きエラーで止まり store を変えないこと。CI の debug ビルドの負荷のため、
+//!   784 幅は 1 構成に絞り残りは中サイズで確かめる
 //! - Metal（`#[ignore]`・実機）: loss と更新後パラメータが Tape 経路と bit 一致すること
-//!   （momentum 0／>0・2 層／3 層）、1 step の `waitUntilCompleted` が loss を読む 1 回だけ
-//!   であること。受け入れ記録は `docs/perf/logs/train-step-chain-metal-3251/`（Mac mini）
-//! - CUDA（`#[ignore]`・GB10 実機。イシュー #3252）: 同じ Tape 経路との bit 一致（`_into` 版の
-//!   部品で再利用バッファへ書く経路を含む。step 数 4 で 2 step 目以降が再利用経路）。同期・確保・
-//!   H2D の回数は backend-cuda の診断テスト（`train_step_chain_diag_tests_3252`）が数える。
-//!   受け入れ記録は `docs/perf/logs/train-step-chain-cuda-3252/`
+//!   （momentum 0／>0・2 層／3 層）、1 step の `waitUntilCompleted` が loss を読む 1 回だけであること。
+//!   受け入れ記録は `docs/perf/logs/train-step-chain-metal-3251/`（Mac mini）
+//! - CUDA（`#[ignore]`・GB10 実機）: 同じ Tape 経路との bit 一致（`_into` 版の部品で再利用バッファへ書く
+//!   経路を含む。step 数 4 で 2 step 目以降が再利用経路）。同期・確保・H2D の回数は backend-cuda の
+//!   診断テスト（`train_step_chain_diag_tests_3252`）が数える。受け入れ記録は `docs/perf/logs/train-step-chain-cuda-3252/`
 
 use super::*;
 use fandhe_ai_autodiff::optim::SgdConfig;

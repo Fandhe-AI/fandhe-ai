@@ -1,18 +1,13 @@
 //! `compat::Sequential` の train／eval モード（[`Sequential::set_training`]／
 //! [`Sequential::train`]／[`Sequential::eval`]／[`Sequential::training`]）・
-//! `named_parameters`（イシュー #1758）の公開 API 契約テストを、
-//! `fandhe_ai`（facade）経由でのみ検証する。
+//! `named_parameters` の公開 API 契約テストを、`fandhe_ai`（facade）経由でのみ検証する。
 //!
-//! #1758 時点では本ファイルの検証はモード切替が数値経路に一切影響
-//! しないことの固定（Linear・活性化関数はいずれもモード非依存）
-//! だった。イシュー #1603 で [`Sequential::add_dropout`] が追加され、
-//! `Dropout` が本クレート内実装で唯一 `training` フラグを実際に
-//! 保持する層になったため、末尾に `add_dropout` 固有のモード契約
-//! テスト（eval は恒等・train は決定的・`dyn Module` 経由の伝播が
-//! `bind().forward()` にも及ぶ・`p` 範囲外は `Err`）を追加した。
-//! それ以外の検証は CPU 上の bit 完全一致に限定する（新規 `Op`／
-//! `BackendOps`／GPU カーネルは追加していないため）。CUDA／Metal への
-//! 申し送りは不要（数値経路に一切触れないため）。
+//! モード切替が数値経路に一切影響しないこと（Linear・活性化関数はいずれもモード非依存）を固定する。
+//! [`Sequential::add_dropout`] の `Dropout` は本クレート内実装で唯一 `training` フラグを実際に保持する層
+//! のため、末尾に `add_dropout` 固有のモード契約テスト（eval は恒等・train は決定的・`dyn Module` 経由の
+//! 伝播が `bind().forward()` にも及ぶ・`p` 範囲外は `Err`）を置く。
+//! それ以外の検証は CPU 上の bit 完全一致に限定する（`Op`／`BackendOps`／GPU カーネルは追加しないため）。
+//! CUDA／Metal への申し送りは不要（数値経路に一切触れないため）。
 
 use std::sync::Mutex;
 
@@ -133,7 +128,7 @@ fn backward_gradients_unaffected_by_training_mode() {
     }
 }
 
-// --- `add_dropout`（イシュー #1603）のモード契約 -------------------------
+// --- `add_dropout` のモード契約 -------------------------
 
 /// グローバル RNG 状態を書き換えるテストを直列化する
 /// （`crates/facade/tests/rng_tensor_generation.rs` と同型）。
@@ -255,20 +250,19 @@ fn add_dropout_rejects_out_of_range_p() {
     }
 }
 
-// --- イシュー #1760・Cursor Bugbot 指摘是正: predict の tape 不要経路
-//     フォールバックが副作用を二重発生させないことの回帰テスト ---
+// --- predict の tape 不要経路フォールバックが副作用を二重発生させないことの回帰テスト ---
 
 /// `predict` の tape 不要経路（`predict_tape_free`）が
 /// `MultiheadAttention`（`forward_host` 未実装で常に `Unsupported`）に
 /// 到達する前に `Dropout`（RNG を消費する副作用付き層）を実行して
-/// しまうと、`Unsupported` を受けて全層を旧経路（`predict_via_tape`）
+/// しまうと、`Unsupported` を受けて全層を `predict_via_tape` 経路
 /// で再実行する際に `Dropout` の RNG 消費が二重に発生し、同一 seed
 /// から `predict` を 1 回呼んだ結果が「`Dropout` を 1 回だけ適用した
-/// 場合」の期待値と食い違ってしまう（是正前は本テストが失敗する）。
+/// 場合」の期待値と食い違ってしまう（二重適用が起きると本テストが失敗する）。
 ///
 /// [`Module::supports_forward_host`] による事前判定
 /// （`compat::Sequential::predict` 冒頭）で、`MultiheadAttention` を
-/// 含むモデルは tape 不要経路を一切実行せず最初から旧経路のみを使う
+/// 含むモデルは tape 不要経路を一切実行せず最初から `predict_via_tape` 経路のみを使う
 /// ことにより、RNG は 1 回しか消費されない。
 #[test]
 fn predict_fallback_to_via_tape_does_not_double_apply_dropout_side_effects() {

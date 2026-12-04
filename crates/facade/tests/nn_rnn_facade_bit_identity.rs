@@ -1,4 +1,4 @@
-//! `fandhe_ai::nn::rnn`（`Rnn`／`Lstm`／`Gru`。イシュー #1955）の facade
+//! `fandhe_ai::nn::rnn`（`Rnn`／`Lstm`／`Gru`）の facade
 //! 到達経路（[`fandhe_ai::Tape::rnn_forward_seq`]／`lstm_forward_seq`／
 //! `gru_forward_seq`）が、内部クレート `fandhe_ai_autodiff::nn` の
 //! 直接呼び出しと CPU で forward・backward とも bit 一致することを
@@ -23,7 +23,7 @@
 //!
 //! CUDA／Metal 実機 parity（受入基準 3）は末尾の `#[ignore]` テスト
 //! （REQ-2 統一複合判定。tolerance 定数は新設・変更しない）で行う。
-//! 本実装エージェント実行環境には GB10／Apple Silicon 実機への到達
+//! 実行環境には GB10／Apple Silicon 実機への到達
 //! 手段がなく未実測のまま申し送る
 //! （`docs/perf/logs/facade-nn-rnn-1955/README.md`）。
 
@@ -413,8 +413,7 @@ fn gru_forward_seq_facade_matches_reference_bit_exact() {
 
 /// bias なし（`bias=false`）ケース: `bias_ih`／`bias_hh` が `None` の
 /// まま forward・backward とも bit 一致することを確認する
-/// （`weight_ih`／`weight_hh` の勾配比較を含む。codex-review 指摘対応:
-/// 当初 forward の `h_n` 比較のみで backward を呼んでいなかった）。
+/// （`weight_ih`／`weight_hh` の勾配比較を含む）。
 #[test]
 fn rnn_forward_seq_no_bias_facade_matches_reference_bit_exact() {
     // `bias=false` は各 `forward_backward` 内で固定していないため、

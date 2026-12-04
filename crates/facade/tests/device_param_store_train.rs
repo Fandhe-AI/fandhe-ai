@@ -1,5 +1,4 @@
-//! イシュー #935（feat(autodiff): デバイス上パラメータ更新の実装）の
-//! 受け入れ条件を `fandhe_ai::compat::Sequential` 経由の公開 API で検証
+//! デバイス上パラメータ更新の受け入れ条件を `fandhe_ai::compat::Sequential` 経由の公開 API で検証
 //! する統合テスト。
 //!
 //! `crates/facade/tests/compat_sequential_train.rs`（既存の
@@ -92,7 +91,7 @@ fn train_with_device_param_store(steps: usize, lr: f32) -> (Vec<f32>, Vec<Tensor
         log.push(scalar(&loss.to_tensor()));
 
         // `Op::LinearResident` を含むグラフのため素の `tape.backward` は
-        // 型付きエラーで拒否される（イシュー #1022）。
+        // 型付きエラーで拒否される。
         // `tape.backward_device_param_store` を使う。
         let grads = tape.backward_device_param_store(&loss, &store).unwrap();
         tape.step_device_param_store(&mut store, &grads, &config)
@@ -100,7 +99,7 @@ fn train_with_device_param_store(steps: usize, lr: f32) -> (Vec<f32>, Vec<Tensor
     }
 
     // 明示同期点（最終ステップ後に 1 回だけホストへダウンロードする。
-    // 本イシューが排除する対象は「毎ステップの再アップロード」であり、
+    // デバイス常駐更新が排除する対象は「毎ステップの再アップロード」であり、
     // ステップごとの download はこのテストの検証目的〈loss ログ〉には
     // 不要なため、ループ内では行わない）。
     let final_tape = fandhe_ai::tape();
@@ -286,7 +285,7 @@ fn device_resident_matches_host_sgd_across_100_steps_final_value_only() {
 /// デバイス側パラメータを実際に読んでいる保証にならない（初期化直後は
 /// デバイス側とホスト側が同一値のため、`predict` 側の実装だけを
 /// 呼んでいても偶然一致しうる）ため、学習ループを経由させてから
-/// 突合する（レビュー指摘対応）。
+/// 突合する。
 #[test]
 fn predict_resident_matches_predict_after_training() {
     const STEPS: usize = 20;
@@ -332,7 +331,7 @@ fn predict_resident_matches_predict_after_training() {
 }
 
 /// `forward_resident` が forward 失敗時に `pending` をロールバックする
-/// ことを検証する（codex-review PR #954 P2 是正）。`register_resident_params`
+/// ことを検証する。`register_resident_params`
 /// で pending 状態へ遷移した後、入力 shape 不整合で
 /// `forward_from_flat_vars` を失敗させ、その直後に呼んだ 2 回目の
 /// `forward_resident`（正しい入力）が `PendingForwardUnconsumed` ではなく

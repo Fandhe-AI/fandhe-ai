@@ -1,15 +1,14 @@
-//! `compat::Sequential::add_upsample`／`add_zero_pad2d`／`add_identity`（イシュー #2522・
-//! ルート #2499 の 2026-10-04 一括承認。`docs/autodiff-spatial-layers-decision.md` §6）の
+//! `compat::Sequential::add_upsample`／`add_zero_pad2d`／`add_identity`（`docs/autodiff-spatial-layers-decision.md` §6）の
 //! facade 公開面を CPU で検証する統合テスト。
 //!
 //! 3 層は学習可能パラメータを持たない無状態層で、内部実装（`nn::Upsample`／`nn::ZeroPad2d`／
-//! `nn::Identity`。#2159）の薄い委譲である。本ファイルは次を facade 公開 API だけで固定する。
+//! `nn::Identity`）の薄い委譲である。本ファイルは次を facade 公開 API だけで固定する。
 //!
 //! - 構築検査（`add_upsample` の空 `size` 拒否）と forward 時の遅延検査（`Shape`）
 //! - 数値: `ZeroPad2d` の 0 埋め・`Identity` の恒等・`Upsample(Nearest)` の添字式
 //! - `predict`（host 経路）と `forward`（外部 `Tape` 経路）の bit 完全一致（混在モデル）
 //! - 学習経路（`bind`／`trainable_parameters`／`trainable_grads`／`apply_parameters`／`fit`）
-//! - 常駐経路（対応扱い。既存の常駐非対応層との混在は従来どおり `Unsupported`）
+//! - 常駐経路（対応扱い。既存の常駐非対応層との混在は `Unsupported`）
 //! - `save_model`／`load_model` の往復 bit 一致
 //!
 //! 実機 parity は `compat_sequential_spatial_layers_backend_parity.rs`（`#[ignore]`）。
@@ -255,7 +254,7 @@ fn stateless_layers_are_supported_on_resident_path() {
 
 #[test]
 fn resident_path_still_rejects_mixed_model_with_conv() {
-    // 常駐非対応の Conv2d を混ぜたモデルは従来どおり拒否される（新層で判定が緩んでいない）。
+    // 常駐非対応の Conv2d を混ぜたモデルは従来どおり拒否される（判定が緩んでいない）。
     let model = mixed_model();
     let tape = fandhe_ai::tape();
     let err = model.init_device_param_store(&tape).unwrap_err();
@@ -450,7 +449,7 @@ fn add_upsample_scale_factor_passes_train_and_resident_paths() {
         dense(&resident.predict(&rx).unwrap())
     );
 
-    // Conv2d と混ぜた常駐は従来どおり拒否される。
+    // Conv2d と混ぜた常駐は拒否される。
     let mixed = Sequential::new()
         .add_conv2d(1, 2, [3, 3], [1, 1], [1, 1], [1, 1], 1, 11)
         .unwrap()

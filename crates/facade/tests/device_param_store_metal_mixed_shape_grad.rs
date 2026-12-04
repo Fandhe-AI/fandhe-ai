@@ -1,37 +1,25 @@
-//! Metal `gemm_fp32_strict_into` の NN フォールバック（イシュー #1555・
-//! PR #1556 の codex-review 指摘是正）の facade 統合回帰テスト。
+//! Metal `gemm_fp32_strict_into` の NN フォールバックの facade 統合回帰テスト。
 //!
-//! `crates/backend-metal/src/ops.rs::MetalBackendOps::gemm_fp32_strict_into`
-//! doc「`Unsupported` を返さない理由」が挙げる実例（`Linear(1, 8)` →
-//! `ReLU` → `Linear(8, 4)`。前段の d_weight は `x_t` の strides が
-//! `[1, 1]` になり NN 扱いで分類不能、後段は NT/TN で対応）そのものを
-//! 再現する。旧実装（NN を `Unsupported` で返す）では、backward が
-//! 後段（NT/TN・resident 成功）→ 前段（NN・`Unsupported`）の順で処理
-//! されるため、前段の `Unsupported` が `DeviceParamStore::
-//! resident_grad_capability` をストア全体で `Some(false)` へ倒し、
-//! 既に resident へ直接書き込まれた後段の重み勾配（`Gradients` には
-//! 載らない契約。`grad::vjp` doc 参照）が `param_grads_to_host` から
-//! 一切読めず `MissingGradient` で失敗していた
+//! `crates/backend-metal/src/ops.rs::MetalBackendOps::gemm_fp32_strict_into` doc「`Unsupported` を返さない
+//! 理由」が挙げる実例（`Linear(1, 8)` → `ReLU` → `Linear(8, 4)`。前段の d_weight は `x_t` の strides が
+//! `[1, 1]` になり NN 扱いで分類不能、後段は NT/TN で対応）そのものを再現する。NN を `Unsupported` で返すと、
+//! backward が後段（NT/TN・resident 成功）→ 前段（NN・`Unsupported`）の順で処理されるため、前段の
+//! `Unsupported` が `DeviceParamStore::resident_grad_capability` をストア全体で `Some(false)` へ倒し、
+//! 既に resident へ直接書き込まれた後段の重み勾配（`Gradients` には載らない契約。`grad::vjp` doc 参照）が
+//! `param_grads_to_host` から一切読めず `MissingGradient` で失敗する
 //! （`crates/autodiff/src/optim/device_store.rs::param_grads_to_host`）。
 //!
-//! `crates/facade/tests/device_param_store_backend_parity.rs` と同型の
-//! 構成（`tape_for` composition root・decisive gate は統一複合判定）だが、
-//! 対応形状（後段 NT/TN）と非対応形状（前段 NN 縮退）が同一 backward に
+//! `crates/facade/tests/device_param_store_backend_parity.rs` と同型の構成（`tape_for` composition root・
+//! decisive gate は統一複合判定）だが、対応形状（後段 NT/TN）と非対応形状（前段 NN 縮退）が同一 backward に
 //! 混在するケースに絞った回帰テストである点が異なる。
 //!
-//! **イシュー #1898 追従**: その後イシュー #1566（PR #1659。Metal
-//! `gemm_fp32_strict_into_with_bias_reduce_tracked` オーバーライドの
-//! 追加）により、前段（NN フォールバック）・後段（NT/TN）のいずれの
-//! 経路でも bias 縮約が resident staging へ書かれるようになった。本
-//! ファイルの bias slot 期待（旧: `None`）はこの変更に追従できておらず
-//! `device_param_store_backend_parity.rs::grad_readout_contract_on_metal`
-//! と同じ原因（`98c3c67e`）で古いままだったため、全 4 slot（weight・
-//! bias とも）が `Some` である期待へ更新する。
+//! 前段（NN フォールバック）・後段（NT/TN）のいずれの経路でも、Metal
+//! `gemm_fp32_strict_into_with_bias_reduce_tracked` オーバーライドにより bias 縮約が resident staging へ
+//! 書かれるため、期待は全 4 slot（weight・bias とも）が `Some`（`device_param_store_backend_parity.rs::
+//! grad_readout_contract_on_metal` と同じ）。
 //!
-//! **実機ゲーティング**: `cfg(target_os = "macos")` は非 macOS の CI での
-//! コンパイル対象除外にしかならず実機の有無までは保証しないため
-//! （`.claude/rules/ci.md`「実機依存」節）、`#[ignore]` で通常 CI から
-//! 分離する。
+//! **実機ゲーティング**: `cfg(target_os = "macos")` は非 macOS の CI でのコンパイル対象除外にしかならず
+//! 実機の有無までは保証しないため（`.claude/rules/ci.md`「実機依存」節）、`#[ignore]` で通常 CI から分離する。
 //!
 //! 実行コマンド（Apple Silicon 実機）:
 //!
@@ -63,8 +51,8 @@ fn tensor(data: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
 
 /// 統一複合判定（`.claude/rules/coding-rust.md`）。判定式・誤差計算は
 /// `fandhe_ai_backend_cpu::parity::assert_parity`（`compat_sequential.rs`・
-/// `fusion_default_parity.rs` と同型の利用）へ委譲する（codex-review
-/// 指摘・PR #1556: 独自の許容誤差・判定式定義を持たず共通実装を使う）。
+/// `fusion_default_parity.rs` と同型の利用）へ委譲する（独自の許容誤差・
+/// 判定式定義を持たず共通実装を使う）。
 fn assert_tensors_match(actual: &Tensor<f32>, expected: &Tensor<f32>, ctx: &str) {
     assert_eq!(actual.shape(), expected.shape(), "{ctx}: shape mismatch");
     let a = actual.contiguous();
@@ -82,7 +70,7 @@ fn gen_regression_data(seed: u64) -> (Tensor<f32>, Tensor<f32>) {
 }
 
 /// `Linear(1, 8)` → `ReLU` → `Linear(8, 4)`。前段の in_features=1 が
-/// `x_t` を strides=[1, 1] の NN 縮退へ追い込む codex 指摘の実例。
+/// `x_t` を strides=[1, 1] の NN 縮退へ追い込む実例。
 fn build_model() -> Sequential {
     Sequential::new()
         .add_linear(D_IN, D_HIDDEN, SEED_L1)
@@ -111,7 +99,7 @@ fn param_grads_to_host_succeeds_when_backward_mixes_supported_and_fallback_shape
     // `pending`（`DeviceParamStore` 1 backward ぶんの登録）は `step()`
     // で消費するまで再登録を拒否する（`BackendError::
     // PendingForwardUnconsumed`）ため、本テストは単発の forward→backward
-    // で codex 指摘の縮退を再現する（`assert_grad_readout_contract` と
+    // で縮退を再現する（`assert_grad_readout_contract` と
     // 同型の単発構成）。
     let tape = fandhe_ai::tape_for(device).unwrap();
     let x = tape.var(&x_data);
@@ -120,14 +108,13 @@ fn param_grads_to_host_succeeds_when_backward_mixes_supported_and_fallback_shape
     let loss = MseLoss::new(Reduction::Mean).forward(&pred, &y).unwrap();
     let grads = tape.backward_device_param_store(&loss, &store).unwrap();
 
-    // AC: `resident_grads_to_host` が `Unsupported`（旧実装のバグ挙動）
-    // ではなく `Ok` を返し、両層の weight slot（build_model の層順で
-    // index 0・2）が `Some`（resident 経由で充填済み）であること。
+    // AC: `resident_grads_to_host` が `Unsupported` ではなく `Ok` を返し、
+    // 両層の weight slot（build_model の層順で index 0・2）が `Some`（resident 経由で充填済み）であること。
     //
-    // **イシュー #1898 で更新**: bias slot（index 1・3）も `Some`
+    // bias slot（index 1・3）も `Some`
     // （前段 NN 縮退・後段 NT/TN のいずれの経路でも
     // `gemm_fp32_strict_into_with_bias_reduce_tracked` が bias 縮約を
-    // resident staging へ書く。イシュー #1566・PR #1659。
+    // resident staging へ書く。
     // `crates/backend-metal/src/ops.rs::MetalBackendOps::gemm_fp32_
     // strict_into_with_bias_reduce_tracked` doc「NN/TT・分類不能形状」
     // 分岐参照: フォールバック経路も `bias` が `Some` なら
@@ -141,7 +128,7 @@ fn param_grads_to_host_succeeds_when_backward_mixes_supported_and_fallback_shape
         );
     }
 
-    // 追加検証（イシュー #1898）: strict 版の bias slot が統合版
+    // 追加検証: strict 版の bias slot が統合版
     // `param_grads_to_host` の同 index と bit 完全一致すること（同じ
     // staging バッファからの download のはず）。
     let unified_preview = tape.param_grads_to_host(&store, &grads).unwrap();
@@ -167,7 +154,7 @@ fn param_grads_to_host_succeeds_when_backward_mixes_supported_and_fallback_shape
         );
     }
 
-    // AC（codex-review 指摘の本体）: `param_grads_to_host` が
+    // AC: `param_grads_to_host` が
     // `MissingGradient` を起こさず全 4 パラメータの勾配を返す。
     let device_grads = tape.param_grads_to_host(&store, &grads).unwrap();
     assert_eq!(device_grads.len(), 4);

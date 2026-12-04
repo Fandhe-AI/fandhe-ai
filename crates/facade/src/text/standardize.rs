@@ -1,7 +1,7 @@
 //! 文字列の標準化（小文字化・句読点除去）の内部実装。
 //!
 //! 役割: 語彙 lookup 型テキスト変換の前段として、入力文字列を ASCII の範囲で
-//! 正規化する。呼び出し元は n-gram（#2899）・adapt（#2901）・transform（#2902）。
+//! 正規化する。呼び出し元は n-gram・adapt・transform。
 //! 定義の正は `docs/facade-text-vectorization-design.md` §3。
 //!
 //! - 小文字化は `str::to_ascii_lowercase` 相当（ASCII 大文字のみ。非 ASCII は不変）
@@ -9,7 +9,7 @@
 //! - `LowerAndStripPunctuation` は小文字化 → 句読点除去の順で適用する
 //!
 //! 論点 3 のうち ASCII 部分は承認済み（`docs/facade-text-vectorization-design.md`
-//! §16.7）。Unicode 小文字化は #3089 で opt-in の `UnicodeLower` として追加した
+//! §16.7）。Unicode 小文字化は opt-in の `UnicodeLower` として提供する
 //! （設計記録 §18。既定と既存 4 値は不変）。
 //!
 //! 上限検査（`TextLimits`）は呼び出し側が入口で先に行う。ASCII 系 4 値は出力が

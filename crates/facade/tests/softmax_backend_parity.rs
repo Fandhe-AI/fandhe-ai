@@ -1,4 +1,4 @@
-//! softmax／log_softmax（イシュー #1594）の facade 到達経路（既存
+//! softmax／log_softmax の facade 到達経路（既存
 //! `Var` 再エクスポート経由）の受け入れ条件対応テスト。
 //!
 //! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`。`BackendOps::
@@ -174,7 +174,7 @@ fn cuda_softmax_forward_matches_cpu() {
     );
 }
 
-// --- log_softmax backward の Metal 専用カーネル（イシュー #1952） ---
+// --- log_softmax backward の Metal 専用カーネル ---
 //
 // `log_softmax_forward_on` は macOS 限定・CUDA 実機限定テストの両方から
 // 呼ばれるため、macOS 限定にはできない（`cuda_log_softmax_forward_matches_cpu`
@@ -187,13 +187,11 @@ fn log_softmax_forward_on(device: Device) -> Tensor<f32> {
         .to_tensor()
 }
 
-/// `Var::log_softmax` forward が Metal で CPU と一致することの非後退
-/// 確認（`cuda_log_softmax_forward_matches_cpu` と対称）。イシュー
-/// #2155 で `MetalBackendOps::log_softmax` が GPU カーネル
-/// （`MetalSoftmax::run_log_softmax_f32`）でオーバーライドされたため、
-/// 本テストは以前とは異なり実際に GPU カーネル経路を通る（#2155
-/// 以前はホスト参照実装〈`eval::log_softmax_along`〉へのフォール
-/// バック経由だった）。
+/// `Var::log_softmax` forward が Metal で CPU と一致することの確認
+/// （`cuda_log_softmax_forward_matches_cpu` と対称）。`MetalBackendOps::log_softmax` は
+/// GPU カーネル（`MetalSoftmax::run_log_softmax_f32`）でオーバーライドされているため、
+/// 本テストは実際に GPU カーネル経路を通る（ホスト参照実装〈`eval::log_softmax_along`〉
+/// のフォールバック経由ではない）。
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
@@ -208,12 +206,10 @@ fn metal_log_softmax_forward_matches_cpu() {
     );
 }
 
-/// `Var::log_softmax` forward が CUDA で CPU と一致することの非後退
-/// 確認。イシュー #2155 で `CudaBackendOps::log_softmax` が GPU
-/// カーネル（`CudaSoftmax::run_log_softmax_f32`）でオーバーライド
-/// されたため、本テストは以前とは異なり実際に GPU カーネル経路を
-/// 通る（#2155 以前はホスト参照実装〈`eval::log_softmax_along`〉への
-/// フォールバック経由だった）。
+/// `Var::log_softmax` forward が CUDA で CPU と一致することの確認。
+/// `CudaBackendOps::log_softmax` は GPU カーネル（`CudaSoftmax::run_log_softmax_f32`）で
+/// オーバーライドされているため、本テストは実際に GPU カーネル経路を通る
+/// （ホスト参照実装〈`eval::log_softmax_along`〉へのフォールバック経由ではない）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須"]
 fn cuda_log_softmax_forward_matches_cpu() {
@@ -228,7 +224,7 @@ fn cuda_log_softmax_forward_matches_cpu() {
 }
 
 /// `matmul → log_softmax → mse_loss` backward（`d_weight`）を Metal
-/// （`BackendOps::log_softmax_backward` 専用カーネル。イシュー #1952）
+/// （`BackendOps::log_softmax_backward` 専用カーネル）
 /// と CPU（既定 `Unsupported` によるホスト VJP フォールバック）で
 /// 突き合わせる（`cuda_log_softmax_backward_matches_cpu` と対称の
 /// グラフ構成。Metal カーネルは `exp(y)` 自体の丸めを bit 一致対象と
@@ -268,7 +264,7 @@ fn metal_log_softmax_backward_matches_cpu() {
 }
 
 /// `matmul → log_softmax → mse_loss` backward（`d_weight`）を CUDA
-/// （`BackendOps::log_softmax_backward` 専用カーネル。イシュー #1949）
+/// （`BackendOps::log_softmax_backward` 専用カーネル）
 /// と CPU（既定 `Unsupported` によるホスト VJP フォールバック）で
 /// 突き合わせる（`cpu_softmax_backward_matches_naive_reference` と同型
 /// のグラフ構成を device 横断へ拡張）。

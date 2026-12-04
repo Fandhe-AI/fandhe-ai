@@ -1,5 +1,4 @@
-//! `compat::Sequential::add_permute`／`add_transpose`（イシュー #4403・親 #4402・設計 #4400・
-//! 承認 #4401。`docs/compat-permute-mean-pool-fit-verbose-decision.md` §10）の facade 公開面を
+//! `compat::Sequential::add_permute`／`add_transpose`（`docs/compat-permute-mean-pool-fit-verbose-decision.md` §10）の facade 公開面を
 //! CPU で検証する統合テスト。内部実装（`nn::Permute`／`nn::Transpose`）は
 //! `Var::permute`／`Var::transpose` への薄い委譲で、出力は view（層内で `contiguous()` しない）。
 //!
@@ -9,9 +8,9 @@
 //! - 実際に非 contiguous な出力を直後の `add_flatten` へ渡すと両経路で同じ `NonContiguousReshape`
 //!   （長さ 1 の軸は stride が無視され連続のままなので、その場合は成功する）
 //! - 常駐経路: `predict_resident` は通り、`predict_resident_input`／`train_step_resident` は `Unsupported`
-//! - 保存（イシュー #4404）: kind `permute`／`transpose` の `save_model`→`load_model` 往復（bit 一致）・
+//! - 保存: kind `permute`／`transpose` の `save_model`→`load_model` 往復（bit 一致）・
 //!   9 軸の拒否・v1 manifest の受理・非信頼 manifest の拒否・Functional 往復
-//! - ONNX export（イシュー #4404）: ランク 2・3・4 の往復と、ランク不確定・矛盾構成の
+//! - ONNX export: ランク 2・3・4 の往復と、ランク不確定・矛盾構成の
 //!   `UnsupportedLayer` 拒否
 
 use std::collections::HashMap;
@@ -404,7 +403,7 @@ fn saved_manifest(model: &Sequential, label: &str) -> (TempDirGuard, String) {
     (guard, text)
 }
 
-/// #4404: permute／transpose を含むモデルは `save_model`→`load_model` で往復し、`predict` が bit 一致する。
+/// permute／transpose を含むモデルは `save_model`→`load_model` で往復し、`predict` が bit 一致する。
 #[test]
 #[cfg(unix)]
 fn save_model_round_trips_permute_and_transpose_bit_exact() {
@@ -465,7 +464,7 @@ fn save_model_round_trips_permute_and_transpose_bit_exact() {
     );
 }
 
-/// #4404: 9 軸の permute は保存できず（`UnsupportedModel`）、保存先も作らない。
+/// 9 軸の permute は保存できず（`UnsupportedModel`）、保存先も作らない。
 #[test]
 #[cfg(unix)]
 fn save_model_rejects_nine_axis_permute_without_creating_target() {
@@ -480,7 +479,7 @@ fn save_model_rejects_nine_axis_permute_without_creating_target() {
     assert!(!dir.exists());
 }
 
-/// #4404 R5: buffer を持たない kind は v1 manifest でも受理する。
+/// R5: buffer を持たない kind は v1 manifest でも受理する。
 #[test]
 #[cfg(unix)]
 fn v1_manifest_with_permute_and_transpose_is_accepted() {
@@ -503,7 +502,7 @@ fn v1_manifest_with_permute_and_transpose_is_accepted() {
     );
 }
 
-/// #4404: 非信頼 manifest。固定スキーマ違反は `Manifest`、順列・次元の意味違反は `Autodiff`。
+/// 非信頼 manifest。固定スキーマ違反は `Manifest`、順列・次元の意味違反は `Autodiff`。
 #[test]
 #[cfg(unix)]
 fn tampered_permute_transpose_manifests_are_rejected_with_typed_errors() {
@@ -549,7 +548,7 @@ fn tampered_permute_transpose_manifests_are_rejected_with_typed_errors() {
     ));
 }
 
-/// #4404 R10: Functional の保存でも permute を含むブロックが往復する。
+/// R10: Functional の保存でも permute を含むブロックが往復する。
 #[test]
 #[cfg(unix)]
 fn functional_model_with_permute_round_trips() {
@@ -587,7 +586,7 @@ fn onnx_roundtrip(model: &Sequential, x: &Tensor<f32>) -> Tensor<f32> {
     }
 }
 
-/// #4404: ランクが確定する構成は ONNX `Transpose` で往復し、純粋なデータ移動なので bit 一致する。
+/// ランクが確定する構成は ONNX `Transpose` で往復し、純粋なデータ移動なので bit 一致する。
 #[test]
 fn onnx_export_round_trips_permute_and_transpose_bit_exact() {
     let cases: Vec<(&str, Sequential, Tensor<f32>)> = vec![
@@ -632,7 +631,7 @@ fn onnx_export_round_trips_permute_and_transpose_bit_exact() {
     }
 }
 
-/// #4404（PR レビュー指摘）: `add_permute`／`add_transpose` の export が ONNX `Transpose` ノードへ
+/// `add_permute`／`add_transpose` の export が ONNX `Transpose` ノードへ
 /// `perm` 属性を必ず書くこと（属性省略は ONNX で全軸反転を意味し、順列が変わる）を、書き出した
 /// バイト列の復号結果で直接検証する。ソース表記（`perm: None` 等）に依存しない振る舞いの検査で、
 /// `api_surface.rs` の軸入れ替えガードの文字列検査を置き換える。
@@ -669,7 +668,7 @@ fn onnx_export_writes_explicit_perm_attribute() {
     assert_eq!(perm_attrs(&t), vec![vec![0, 3, 1, 2], vec![0, 1, 3, 2]]);
 }
 
-/// #4404: Conv2d（ランク 4 を確定）→ transpose。Conv2d を含むので REQ-2 統一複合判定で比べる。
+/// Conv2d（ランク 4 を確定）→ transpose。Conv2d を含むので REQ-2 統一複合判定で比べる。
 #[test]
 fn onnx_export_conv2d_then_transpose_matches_predict_within_req2() {
     let model = Sequential::new()
@@ -690,7 +689,7 @@ fn onnx_export_conv2d_then_transpose_matches_predict_within_req2() {
     );
 }
 
-/// #4404: ランクが確定しない・矛盾する構成は推測せず `UnsupportedLayer`（拒否した層の index と名前を報告）。
+/// ランクが確定しない・矛盾する構成は推測せず `UnsupportedLayer`（拒否した層の index と名前を報告）。
 #[test]
 fn onnx_export_rejects_rank_unknown_or_inconsistent_layers() {
     let conv = |m: Sequential| {

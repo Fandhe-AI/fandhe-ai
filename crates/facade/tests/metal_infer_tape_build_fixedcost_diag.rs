@@ -24,13 +24,12 @@
 //! - `MetalContext` singleton のカウンタを共有するため、`METAL_SINGLETON_LOCK` でファイル内の
 //!   テストを直列化する（`infer_device_chain_metal.rs` と同型）
 //!
-//! イシュー #3618（G7 再測定）: Apple Silicon の `Instant` は 1 tick が約 41.7 ns（24 MHz）で、
-//! 1 µs 未満の 4 セル（[`BATCHED_CELLS`]）は中央値が 0 になり `aggregate.py` の正値検査が
-//! 全体を止めた。この 4 セルに限り、1 サンプルを「[`TIMING_BATCH_K`] 回を 1 つの `Instant`
-//! 窓でまとめて計り K で割った値」にする（量子化 41.7/K ns）。従来の 1 回計時の値は
-//! `single_shot_*` として同じ JSON 行に残す。まとめ計時は `add_counters` の**後**（カウンタ窓・
-//! `iter_total`・`tape_build` 窓の外）で実行し、カウンタを K 倍にしない。`EXPECTED_N = 80`・
-//! 集計器・判定閾値は不変。`timer_resolution_probe` は `Instant` の分解能の実測用（record-only）。
+//! 計時の分解能: Apple Silicon の `Instant` は 1 tick が約 41.7 ns（24 MHz）で、1 µs 未満の 4 セル
+//! （[`BATCHED_CELLS`]）は 1 回計時だと中央値が 0 になり `aggregate.py` の正値検査が全体を止める。
+//! この 4 セルに限り、1 サンプルを「[`TIMING_BATCH_K`] 回を 1 つの `Instant` 窓でまとめて計り K で割った値」
+//! にする（量子化 41.7/K ns）。1 回計時の値は `single_shot_*` として同じ JSON 行に残す。まとめ計時は
+//! `add_counters` の**後**（カウンタ窓・`iter_total`・`tape_build` 窓の外）で実行し、カウンタを K 倍にしない。
+//! `EXPECTED_N = 80`・集計器・判定閾値は不変。`timer_resolution_probe` は `Instant` の分解能の実測用（record-only）。
 //!
 //! 本番コード・tolerance・baseline は変更しない。
 #![cfg(target_os = "macos")]

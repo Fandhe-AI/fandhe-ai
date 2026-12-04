@@ -1,14 +1,14 @@
-//! `Sequential::predict_resident` の単一同期チェーン化（イシュー #1580・
-//! 設計 `docs/inference-chain-single-sync-design.md`）の facade 統合
+//! `Sequential::predict_resident` の単一同期チェーン化（設計
+//! `docs/inference-chain-single-sync-design.md`）の facade 統合
 //! テスト。`crates/backend-metal/tests/linear_forward_device_parity.rs`
 //! と同じ構成方針（`cfg(target_os = "macos")` + 理由付き `#[ignore]`）。
 //!
-//! **公開 API のみで「旧経路」を手動再現する理由**: `Sequential::
-//! forward_from_flat_leaves`（旧 per-op 経路の本体）は private メソッド
+//! **公開 API のみで per-op 経路を手動再現する理由**: `Sequential::
+//! forward_from_flat_leaves`（per-op 経路の本体）は private メソッド
 //! のため facade クレート外の本ファイルからは呼べない。代わりに
 //! `DeviceParamStore::linear_forward_with_activation`（`fandhe_ai_autodiff`
 //! の公開 API。`fandhe_ai::DeviceParamStore` として facade が再エクスポート
-//! 済み）を手動連鎖させ、`Sequential::predict_resident`（新経路。単一
+//! 済み）を手動連鎖させ、`Sequential::predict_resident`（単一
 //! 同期チェーン優先＋フォールバック）と突き合わせる。
 //!
 //! `linear_forward_with_activation` は `&fandhe_ai_autodiff::Tape`（生の
@@ -61,7 +61,7 @@ fn bits_vec(t: &Tensor<f32>) -> Vec<u32> {
 /// `predict_resident_device_chain_dispatch_counters_metal`（テスト (c)）は
 /// `before`/`after` 2 回のスナップショット差分を厳密なディスパッチ回数
 /// として検証するため、その計測区間中に他テスト（(a)/(b)/(d)）由来の
-/// Metal dispatch が割り込むと誤検出・flaky 化する（codex-review 指摘）。
+/// Metal dispatch が割り込むと誤検出・flaky 化する。
 /// 本ファイル内の全テストが Metal 実行区間の前後でこのロックを取得する
 /// ことで、同一プロセス内では常に直列実行され、この割り込みを構造的に
 /// 排除する（`--test-threads=1` の運用依存にしない）。

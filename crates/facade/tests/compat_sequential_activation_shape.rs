@@ -1,7 +1,6 @@
-//! `compat::Sequential::add_softmax`／`add_log_softmax`／`add_gelu`／
-//! `add_gelu_tanh`／`add_softplus`／`add_flatten`（イシュー #2065・親
-//! #2059）の facade 公開面を検証する統合テスト（`compat_sequential_
-//! layers.rs` と同型。CPU のみで Linux 実行可能）。
+//! `compat::Sequential::add_softmax`／`add_log_softmax`／`add_gelu`／`add_gelu_tanh`／`add_softplus`／
+//! `add_flatten` の facade 公開面を検証する統合テスト（`compat_sequential_layers.rs` と同型。
+//! CPU のみで Linux 実行可能）。
 //!
 //! - `add_softplus` の無効引数拒否。
 //! - 遅延検査: `Softmax::new`／`Flatten::new` 自体は infallible だが、
@@ -13,7 +12,7 @@
 //! - `bind().forward` + `Tape::backward` で入力勾配が伝播する。
 //! - 無状態層の確認: `trainable_parameters()`／`named_parameters()` が
 //!   `Linear` 分のみを返す。
-//! - 常駐経路の実地検証: 新規 6 種を含むモデルでも
+//! - 常駐経路の実地検証: これら 6 種を含むモデルでも
 //!   `init_device_param_store`／`predict_resident` が成功し `predict`
 //!   と bit 完全一致する（Conv／Norm／Embedding／Attention／Pooling と
 //!   異なり、これら 6 層は `contains_resident_unsupported_layer` の

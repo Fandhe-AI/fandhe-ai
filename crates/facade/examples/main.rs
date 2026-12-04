@@ -93,8 +93,7 @@ fn check_ac4(name: &str, history: &[f32], test_acc: f32) -> Result<(), Box<dyn s
         .into());
     }
     // `test_acc < 0.5` は NaN に対し false と評価され AC4 判定を誤って
-    // 通過させるため、下限比較の前に有限性を検査する
-    // （イシュー #2202 PR #2325 レビュー指摘）。
+    // 通過させるため、下限比較の前に有限性を検査する。
     if !test_acc.is_finite() {
         return Err(format!("{name}: held-out 精度が非有限（実測: {test_acc}）").into());
     }
@@ -139,8 +138,7 @@ fn run_resnet() -> Result<(), Box<dyn std::error::Error>> {
     // 既定値 true）に直接呼ぶと、BatchNorm が train モードの forward
     // を実行し running stats を汚染してしまう。`predict_in_eval` で
     // 一時的に eval へ切り替え、呼び出し前のモード（ここでは既定の
-    // train）へ復元してから `fit_epochs` を開始する（Codex レビュー
-    // 指摘・イシュー #2202 PR #2325）。
+    // train）へ復元してから `fit_epochs` を開始する。
     let sample_batch = sub_tensor_f32(&x_train, 0, BATCH_SIZE)?;
     let sample_pred = predict_in_eval(&mut model, &sample_batch)?;
     println!(
@@ -216,8 +214,7 @@ fn run_transformer() -> Result<(), Box<dyn std::error::Error>> {
     // 学習前の predict 出力 shape を確認しておく（推論経路の疎通確認）。
     // `ResNet` と同じ理由で `predict_in_eval` を使う（`Transformer`
     // 自体は mode 依存層を持たないが、`ReferenceModule` の呼び出し
-    // 規律をモデル間で統一する。Codex レビュー指摘・イシュー #2202
-    // PR #2325）。
+    // 規律をモデル間で統一する）。
     let sample_batch = sub_tensor_f32(&x_train, 0, BATCH_SIZE)?;
     let sample_pred = predict_in_eval(&mut model, &sample_batch)?;
     println!(
@@ -267,8 +264,7 @@ enum Mode {
 /// ファイル I/O も行わないが、allowlist 外の入力・余分な引数は usage
 /// を返す fail-closed 方針を踏襲する）。第 2 引数以降が存在する場合
 /// （`main resnet unexpected` 等）も拒否する（`resnet|transformer|all`
-/// のみを受け付ける契約と、実装が第 1 引数しか見ていなかった不一致を
-/// 解消する。Codex レビュー指摘・イシュー #2202 PR #2325）。
+/// のみを受け付ける契約）。
 /// 引数無しは `all` 相当（既定モード）として受理する。
 fn parse_mode(args: &[String]) -> Result<Mode, String> {
     if args.is_empty() {
@@ -333,7 +329,6 @@ mod tests {
     fn parse_mode_rejects_extra_arguments() {
         // `main resnet unexpected` のように allowlist に一致する第 1
         // 引数があっても、第 2 引数以降が存在すれば拒否する
-        // （Codex レビュー指摘・イシュー #2202 PR #2325）。
         assert!(parse_mode(&["resnet".to_string(), "unexpected".to_string()]).is_err());
     }
 
