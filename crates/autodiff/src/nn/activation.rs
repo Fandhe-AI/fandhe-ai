@@ -16,7 +16,8 @@
 //!   到達できる（`Var` 委譲メソッドは facade 公開済み。5 層は `compat::Sequential::add_*` として公開済み・
 //!   層型自体は非再エクスポート。`crate::activation_ops` モジュール doc 参照）。
 //! - [`Selu`]／[`Celu`]／[`Softsign`]／[`Hardsigmoid`]／[`LogSigmoid`]: `crate::activation_scalar_ops` の
-//!   自由関数への薄いラッパー。層型は facade 非公開で、公開は承認依頼 #2677 の承認後に #2679 が担当する。
+//!   自由関数への薄いラッパー。5 層は `compat::Sequential::add_*` として公開済み（#2679）で、
+//!   層型自体は facade から再エクスポートしない。
 
 use crate::error::AutodiffError;
 use crate::tape::Tape;

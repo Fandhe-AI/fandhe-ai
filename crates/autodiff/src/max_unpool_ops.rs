@@ -3,8 +3,10 @@
 //! **facade 公開状況**: `Var::max_unpool1d/2d/3d`（本モジュールの自由関数への 1 行委譲）は公開済み
 //! （`docs/autodiff-conv-transpose3d-max-unpool-decision.md` §12.1。索引は `Var::max_pool1d/2d/3d` が返す
 //! `Tensor<i32>` をそのまま渡せる）。モジュール自体は再エクスポートしない。層 struct `nn::MaxUnpool{1,2,3}d` は
-//! `Module` 非実装の固有メソッド型（`Sequential::add_max_unpool*` は設けない）。facade 側（`FunctionalBuilder`）は
-//! 未公開で、`crates/facade/src/lib.rs` の `ConvTranspose3dMaxUnpoolHoldDoctestGuard` と
+//! `Module` 非実装の固有メソッド型（`Sequential::add_max_unpool*` は設けない）。facade 側の
+//! `compat::FunctionalBuilder::max_unpool{1,2,3}d` は公開済み（#3036）。非公開のままなのは
+//! `Sequential::add_max_unpool*` と `Tape`／`Tensor<f32>` 上の同名メソッドで、
+//! `crates/facade/src/lib.rs` の `ConvTranspose3dMaxUnpoolHoldDoctestGuard` と
 //! `crates/facade/tests/api_surface.rs` の否定ガードが機械的に固定する。
 //!
 //! **PyTorch 相当**: `F.max_unpool{1,2,3}d(input, indices, kernel_size, stride, padding, output_size)`。
