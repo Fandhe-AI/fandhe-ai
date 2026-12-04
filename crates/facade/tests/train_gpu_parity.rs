@@ -1,5 +1,4 @@
-//! NN 層・最適化・ONNX の学習の実機 parity テストの登録表と実機テスト入口
-//! （イシュー #3778。親 #3772）。
+//! NN 層・最適化・ONNX の学習の実機 parity テストの登録表と実機テスト入口。
 //!
 //! **役割**: 比較・記録の部品は `tests/common/train_gpu_parity.rs` にあり、本ファイルは
 //! 登録表 `CASES`（族ごとの測定ケース）と、族ごとに 1 本ずつの `#[ignore]` 実機テスト、
@@ -15,8 +14,8 @@
 //! - `onnx`: ONNX の学習（#3864・#3865。facade 公開形 `OnnxModel::bind_autograd`
 //!   〈#3842〉につないだ。11 op はホスト実行のため route は H）
 //!
-//! `nn`・`optim` の行は #4026 で登録した（それまでは登録 0 件で undetermined になり、
-//! 実機テストが構造上 pass できなかった）。実機の parity は #3860〜#3863 で未実測。
+//! `nn`・`optim` の行は登録済み（登録 0 件だと undetermined になり、実機テストが構造上 pass
+//! できない）。実機の parity は #3860〜#3863 で未実測。
 //! nn 族は「forward → MSE → backward → ホスト SGD 1 step → 更新後の loss」の学習ステップ、
 //! optim 族は param groups 付き常駐更新とホスト参照（`ParamGroupStep`）の比較。
 //! 実機テストの名前は固定で、Phase 10 の issue と RULE.txt が参照する。ROCm は対象外

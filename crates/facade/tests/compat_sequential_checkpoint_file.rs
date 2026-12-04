@@ -320,8 +320,7 @@ fn to_file_save_failure_propagates_as_invalid_argument_and_restores_mode() {
 
 // =====================================================================
 // 5b. 一時的な保存失敗は best／best_epoch／state をロールバックし、
-//     次回 fit_with_callbacks 呼び出しで再試行できる（イシュー #2073
-//     codex-review 指摘: 保存失敗後も best を前進させたままだと
+//     次回 fit_with_callbacks 呼び出しで再試行できる（保存失敗後も best を前進させたままだと
 //     save_best_only(true) 下で以後その値を上回らない限り再保存が
 //     試行されない）
 // =====================================================================

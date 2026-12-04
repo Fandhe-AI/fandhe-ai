@@ -1,4 +1,4 @@
-//! `fandhe_ai_autodiff::loss_ops`（イシュー #2166・facade 非公開の
+//! `fandhe_ai_autodiff::loss_ops`（facade 非公開の
 //! 内部入口。`crates/autodiff/src/loss_ops.rs` モジュール doc 参照）の
 //! バックエンド間 parity テスト（`conv3d_backend_parity.rs` と同型の
 //! 構成）。
@@ -21,15 +21,10 @@
 //!   期待できるが、主張は REQ-2 判定に留める（実機未実測のため
 //!   `docs/perf/logs/loss-ops-2166/README.md` へ申し送る）。
 //!
-//! イシュー #2167（親 #2131）で距離ベースの損失 3 種
-//! （`cosine_embedding_loss`・`margin_ranking_loss`・
-//! `triplet_margin_loss`）と `poisson_nll_loss` の parity テストを
-//! 追加した（L1・CE と同じ構成。実機未実測分は
-//! `docs/perf/logs/loss-ops-2167/README.md` へ申し送る）。
-//!
-//! イシュー #2168（親 #2131）で `ctc_loss` の parity テストを追加した
-//! （L1・CE と同じ構成。実機未実測分は
-//! `docs/perf/logs/ctc-loss-2168/README.md` へ申し送る）。
+//! 距離ベースの損失 3 種（`cosine_embedding_loss`・`margin_ranking_loss`・
+//! `triplet_margin_loss`）・`poisson_nll_loss`・`ctc_loss` の parity テストも
+//! L1・CE と同じ構成。実機未実測分は `docs/perf/logs/loss-ops-2167/README.md`・
+//! `docs/perf/logs/ctc-loss-2168/README.md` へ申し送る。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

@@ -1,5 +1,5 @@
-//! イシュー #2106（`docs/perf/cpu-reuse-device-update.md`）: CPU reuse 学習の
-//! `device_update` フェーズ内訳切り分け用の診断。
+//! CPU reuse 学習の `device_update` フェーズ内訳切り分け用の診断
+//! （`docs/perf/cpu-reuse-device-update.md`）。
 //!
 //! `docs/perf/train-step-phase-breakdown.md` §17.6.2 は、DGX Spark GB10 の
 //! CPU reuse 学習で `device_update` が 277.5 µs（step_total の 25.7%）を
@@ -7,20 +7,20 @@
 //! 上で行う fresh 側 `host_sgd` の約 4 倍）。本ファイルはその内訳を、本番
 //! コードへ計装を入れずに facade の公開 API だけで分解する。
 //!
-//! # 計測対象の経路（イシュー本文の `optim/sgd.rs` ではない点に注意）
+//! # 計測対象の経路
 //!
 //! bench-fandhe `measure_train_reuse_phases` の `PHASE_DEVICE_UPDATE` 区間は
 //! `Tape::step_device_param_store`（facade の薄い委譲）
 //! → `DeviceParamStore::step`（`crates/autodiff/src/optim/device_store.rs`）
 //! → `CpuBackendOps::sgd_step_device`（`crates/backend-cpu/src/ops.rs`）
 //! であり、ホスト `Sgd::step` は通らない。`step` の内容は prologue（検査・
-//! `Vec` 構築）／alloc（`flat_grad` の `with_capacity`。#3194 以降 resident
+//! `Vec` 構築）／alloc（`flat_grad` の `with_capacity`。resident
 //! 分岐では確保しない。standalone の `alloc` 腕は生の `with_capacity` を
 //! 測る写しで本番経路ではないため残す）／stage（CPU は bias
 //! 勾配が host 経由のため `upload_into`）／`sgd_step_device`（添字ループ 1 回。
 //! compute と apply は融合）。
 //!
-//! # sub-phase とイシュー呼称の対応
+//! # sub-phase の対応
 //!
 //! - alloc → `alloc`（と補助の `stage`）
 //! - sgd_compute → `sgd_kernel`（融合）／`sgd_compute_split`（非融合の写し）

@@ -1,9 +1,9 @@
-//! イシュー #4384: 常駐チェーンの `Conv2d → MaxPool2d` 学習（forward・backward・SGD 更新）を、**同一デバイス
+//! 常駐チェーンの `Conv2d → MaxPool2d` 学習（forward・backward・SGD 更新）を、**同一デバイス
 //! （CPU）上の独立した参照経路（Tape）**と bit 比較する facade 側テスト（決定記録
-//! `docs/compat-gpu-fit-entry-decision.md` §9・§17 の #4384 の節。承認記録〈#4361 の所有者承認〉の決定 2・3）。
+//! `docs/compat-gpu-fit-entry-decision.md` §9・§17 の #4384 の節。承認記録の決定 2・3）。
 //!
 //! # 役割
-//! #4381 と同じ内部入口 `train_step_device_chain_nodes_with_loss`（ノード列版）を `cfg(test)` から直接呼ぶ
+//! 内部入口 `train_step_device_chain_nodes_with_loss`（ノード列版）を `cfg(test)` から直接呼ぶ
 //! （`Sequential::init_device_param_store` は Conv2d・MaxPool2d を含むモデルを E1 で拒否するため、store は
 //! `DeviceParamStore::new` を直接作る。2 つの store には同じ初期パラメータを入れる）。
 //!
@@ -22,9 +22,9 @@
 //! `cpu_maxpool_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! MaxPool2d の常駐部品は CUDA（#4504）と Metal（#4515）、Conv2d の常駐部品は CUDA（forward #4502・backward #4503）と
-//! Metal（forward #4513・backward #4514）で実装済み。部品が揃った CUDA・Metal は、`mod cuda`・`mod metal` の
-//! `#[ignore]` テストがチェーン全体を同一デバイスの Tape と BitExact で比べる（実機は CUDA が #4509、Metal が #4520。
+//! MaxPool2d の常駐部品は CUDA と Metal、Conv2d の常駐部品は CUDA と Metal で実装済み。
+//! 部品が揃った CUDA・Metal は、`mod cuda`・`mod metal` の `#[ignore]` テストがチェーン全体を
+//! 同一デバイスの Tape と BitExact で比べる（実機は CUDA が #4509、Metal が #4520。
 //! **いずれも本ファイルでの実行結果はまだ記録していない**）。ROCm の常駐部品は未実装。
 //! MaxPool2d の 2 部品はバックエンドへ直接呼んで `Ok` と出力 shape を確かめる。
 

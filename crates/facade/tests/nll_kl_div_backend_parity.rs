@@ -1,13 +1,13 @@
-//! `Var::nll_loss`／`kl_div_loss`／`kl_div_loss_with_log_target`（イシュー
-//! #1738。親イシュー #1609「損失関数の拡張」）の facade 到達経路（既存
+//! `Var::nll_loss`／`kl_div_loss`／`kl_div_loss_with_log_target` の
+//! facade 到達経路（既存
 //! `Var` 再エクスポート経由。`crates/facade/src/lib.rs` への新規
 //! `pub use`／`pub fn` は追加していない ── `docs/compat-api-scope.md`
 //! §5 範囲拡張手続きの対象外）の受け入れ条件対応テスト。
-//! `bce_backend_parity.rs`（イシュー #1737）と同型の構成を踏襲する。
+//! `bce_backend_parity.rs` と同型の構成を踏襲する。
 //!
 //! `BackendOps::nll_loss`／`nll_loss_backward`・`kl_div_loss`／
 //! `kl_div_loss_backward`（CPU）・`Op::NllLoss`／`Op::KlDivLoss`・
-//! `grad::vjp` は本イシュー内で実装済みのため、本ファイルは facade の
+//! `grad::vjp` は実装済みのため、本ファイルは facade の
 //! `fandhe_ai::tape()`／`tape_for(Device::..)` から各バックエンドの
 //! 融合カーネルへ実際に到達できることのみを検証する（新規カーネル
 //! 実装は含まない）。
@@ -21,16 +21,15 @@
 //!   （`assert_parity`）で検証する。
 //! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
 //!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の forward・backward
-//!   （`nll_loss_backward`／`kl_div_loss_backward` の GPU 結線を含む。
-//!   PR #1850 codex-review P2 是正）を CPU tape と REQ-2 複合判定で
+//!   （`nll_loss_backward`／`kl_div_loss_backward` の GPU 結線を含む）を
+//!   CPU tape と REQ-2 複合判定で
 //!   突き合わせる。本エージェント実行環境に実機への到達手段がないため
 //!   未実測のまま Mac／GB10 セッションへ申し送る。
 //!
 //! **facade 未再エクスポートの既存ギャップ**: `Reduction` は
 //! `fandhe_ai::` から到達不能（MSE／CrossEntropy／BCE 共通の既存
 //! ギャップ・`docs/compat-api-scope.md` 参照）。`bce_backend_parity.rs`
-//! と同じく `fandhe_ai_autodiff::Reduction` を import する（本 issue
-//! では是正しない）。
+//! と同じく `fandhe_ai_autodiff::Reduction` を import する（ここでは是正しない）。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;
@@ -293,8 +292,8 @@ fn metal_nll_loss_matches_cpu() {
 /// `BackendOps::nll_loss_backward`（Metal。`crate::nll::MetalNll::
 /// run_nll_backward_f32`）が facade 経由で実際に到達すること・
 /// `dInput` が CPU 融合カーネルと REQ-2 複合判定で一致することを
-/// 検証する（PR #1850 codex-review P2 是正: forward のみでは今回
-/// 追加した GPU backward 結線〈`BackendOps`・`autodiff::grad::vjp`〉を
+/// 検証する（forward のみでは GPU backward 結線
+/// 〈`BackendOps`・`autodiff::grad::vjp`〉を
 /// 検証できない。`metal_nll_loss_matches_cpu` と同型の構成）。
 #[cfg(target_os = "macos")]
 #[test]
@@ -364,7 +363,7 @@ fn cuda_kl_div_loss_matches_cpu() {
 /// `dInput`（カーネル由来）・`dTarget`（`grad::vjp` がホスト側で計算。
 /// `cpu_kl_div_loss_backward_matches_naive_reference` と同じ非対称
 /// 構造）の双方が CPU 融合カーネルと REQ-2 複合判定で一致することを
-/// 検証する（PR #1850 codex-review P2 是正。`cuda_kl_div_loss_matches_
+/// 検証する（`cuda_kl_div_loss_matches_
 /// cpu` と同型の構成）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
@@ -407,7 +406,7 @@ fn cuda_kl_div_loss_backward_matches_cpu() {
 /// `BackendOps::nll_loss_backward`（CUDA。`crate::nll::CudaNll::
 /// run_nll_backward_f32`）が facade 経由で実際に到達すること・
 /// `dInput` が CPU 融合カーネルと REQ-2 複合判定で一致することを
-/// 検証する（PR #1850 codex-review P2 是正。`metal_nll_loss_backward_
+/// 検証する（`metal_nll_loss_backward_
 /// matches_cpu` の CUDA 版）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）依存。CI では実行しない"]
@@ -446,7 +445,7 @@ fn cuda_nll_loss_backward_matches_cpu() {
 /// MetalKlDiv::run_kl_div_backward_f32`）が facade 経由で実際に到達
 /// すること・`dInput`（カーネル由来）・`dTarget`（`grad::vjp` が
 /// ホスト側で計算）の双方が CPU 融合カーネルと REQ-2 複合判定で一致
-/// することを検証する（PR #1850 codex-review P2 是正。
+/// することを検証する（
 /// `cuda_kl_div_loss_backward_matches_cpu` の Metal 版）。
 #[cfg(target_os = "macos")]
 #[test]

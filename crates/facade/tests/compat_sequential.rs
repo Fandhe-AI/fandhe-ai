@@ -1,33 +1,29 @@
-//! 受け入れ条件「Sequential でのモデル構築・推論が動作する」
-//! （TASK-9.2a・イシュー #95。TASK-9.4・#411 で `fandhe_ai_autodiff::compat` から
-//! `fandhe_ai::compat` へ移設）を公開 API（`fandhe_ai::compat`）経由で検証する
+//! 受け入れ条件「Sequential でのモデル構築・推論が動作する」を公開 API
+//! （`fandhe_ai::compat`）経由で検証する
 //! 統合テスト。ユニットテスト（`src/compat/sequential.rs`・
 //! `src/compat/array.rs` 内）はクレート内部の中間状態を扱うのに対し、
 //! 本ファイルは crate 外部から見える公開 API のみを使う点が異なる。
 //!
 //! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない。
 //!
-//! **TASK-9.4 での構成変更**: 旧 `fandhe_ai_autodiff::compat` 版は無引数版
-//! `predict`／`predict_with_ops`（naive ops 明示指定）の同値性、および
-//! `Tape::default()` の独立した確認を含んでいた。`predict_with_ops` は
-//! 本移設で公開面から撤去した（`src/compat/sequential.rs` モジュール doc
+//! `predict_with_ops` は公開面から撤去した（`src/compat/sequential.rs` モジュール doc
 //! 参照）ため、`predict_default_matches_predict_with_ops_naive` は
 //! 「`predict`（既定 CPU・融合経路）と `fandhe_ai::tape()` 上の手動 `forward`
 //! のビット一致」＋「既定 CPU 経路と naive 参照実装（`fandhe_ai_autodiff::Tape::new()`）
 //! との REQ-2 複合判定（`fandhe_ai_backend_cpu::parity::assert_parity`）」の 2 段
-//! 判定に再構成し、意図（既定 `predict` が期待どおりの経路へ委譲して
-//! いることの確認）を保った。`Tape::default()` 単体の確認
+//! 判定で、既定 `predict` が期待どおりの経路へ委譲していることを確認する。
+//! `Tape::default()` 単体の確認
 //! （`tape_default_records_and_evaluates_ops`）は compat 非依存のため
-//! `crates/autodiff/tests/tape_recording.rs` に残置している。
+//! `crates/autodiff/tests/tape_recording.rs` に置く。
 //!
-//! **`fandhe_ai::Tape`（newtype）と `fandhe_ai_autodiff::Tape`（生の型）の使い分け
-//! （codex-review PR #424 P1 是正）**: `fandhe_ai::compat::Sequential::
-//! forward`／`bind` は公開シグネチャに `fandhe_ai::Tape` を取る（`src/lib.rs`
-//! モジュール doc「`Tape`（composition root が構築する値）の扱い」参照）。
-//! 本ファイルは「naive 参照実装」（融合を経ない per-op 逐次実装との
-//! REQ-2 複合判定）を構築するために `fandhe_ai_autodiff::nn::Linear`／
-//! `fandhe_ai_autodiff::nn::activation` を直接呼ぶ手動 forward を使う箇所があり、
-//! そこでは `fandhe_ai_autodiff::Tape::new_with_ops(Box::new(CpuBackendOps::new()))`
+//! **`fandhe_ai::Tape`（newtype）と `fandhe_ai_autodiff::Tape`（生の型）の使い分け**:
+//! `fandhe_ai::compat::Sequential::forward`／`bind` は公開シグネチャに
+//! `fandhe_ai::Tape` を取る（`src/lib.rs` モジュール doc「`Tape`（composition
+//! root が構築する値）の扱い」参照）。本ファイルは「naive 参照実装」（融合を経ない
+//! per-op 逐次実装との REQ-2 複合判定）を構築するために
+//! `fandhe_ai_autodiff::nn::Linear`／`fandhe_ai_autodiff::nn::activation` を直接呼ぶ
+//! 手動 forward を使う箇所があり、そこでは
+//! `fandhe_ai_autodiff::Tape::new_with_ops(Box::new(CpuBackendOps::new()))`
 //! （`fandhe_ai::tape()` と同じ ops 構成を明示的に組み立てたもの。テスト
 //! フィクスチャのみで許容される内部 API 直接利用。`Sequential::forward`
 //! 自体には渡さない）を使う。

@@ -1,45 +1,31 @@
-//! `tape_for(Device::Cuda(_))` プロセス内キャッシュの実機ベンチ（イシュー
-//! #929・受け入れ条件 1）。
+//! `tape_for(Device::Cuda(_))` プロセス内キャッシュの実機ベンチ（受け入れ条件 1）。
 //!
-//! `crates/backend-cuda/src/context_cache.rs` の導入により、
-//! `CudaBackendOps`（[`fandhe_ai::tape_for`] が結線する `BackendOps`
-//! 実装）の各演算メソッドは `CudaDevice`／`CudaGemm` 等をプロセス内
-//! キャッシュから取得するようになった。本ベンチは「同一プロセス内で
-//! 2 回目以降の `tape_for(Device::Cuda(0))` + 最小 GEMM 1 回」が、
-//! プロセス最初の呼び出し（cold: `CudaContext` 生成 + NVRTC カーネル
-//! コンパイルを含む）より高速であることを記録する。
+//! `CudaBackendOps`（[`fandhe_ai::tape_for`] が結線する `BackendOps` 実装）の各演算メソッドは、
+//! `crates/backend-cuda/src/context_cache.rs` により `CudaDevice`／`CudaGemm` 等を
+//! プロセス内キャッシュから取得する。本ベンチは「同一プロセス内で 2 回目以降の
+//! `tape_for(Device::Cuda(0))` + 最小 GEMM 1 回」が、プロセス最初の呼び出し
+//! （cold: `CudaContext` 生成 + NVRTC カーネルコンパイルを含む）より高速であることを記録する。
 //!
-//! `crates/backend-cuda/src/jit_cache_bench_tests.rs`（Phase C-12・
-//! イシュー #534）と同じ「実機必須・5 回計測中央値・タイミング値は
-//! record only（hard assert しない）」方針を踏襲する（GPU クロック
-//! 挙動・他プロセス競合等の環境揺らぎを hard assert に持ち込むと
-//! flaky 化するため。`.claude/rules/coding-rust.md`「ベンチは 5 回計測
-//! の中央値」）。ただし本ベンチが計測する対象はカーネル起動そのもの
-//! ではなく「`tape_for` からの一連の結線 + 初回演算呼び出し」という
-//! より粗い区間であるため、`backend-cuda` の `jit_cache_bench_tests.rs`
-//! （NVRTC コンパイル・モジュールロードを直接計測）とは計測レイヤが
-//! 異なる点に注意する。
+//! `crates/backend-cuda/src/jit_cache_bench_tests.rs` と同じ「実機必須・5 回計測中央値・
+//! タイミング値は record only（hard assert しない）」方針（GPU クロック挙動・他プロセス競合等の
+//! 環境揺らぎで flaky 化するため。`.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」）。
+//! ただし本ベンチの計測区間は「`tape_for` からの一連の結線 + 初回演算呼び出し」で、
+//! `jit_cache_bench_tests.rs`（NVRTC コンパイル・モジュールロードを直接計測）より粗い。
 //!
 //! # なぜ facade（本クレート）に置くか
 //!
-//! 受け入れ条件 1 が検証対象とするのは `tape_for(Device::Cuda(_))` の
-//! 呼び出しコストそのもの（composition root の結線 + `CudaBackendOps`
-//! 経由のキャッシュ効果）であり、`backend-cuda` 単体の API
-//! （`CudaDevice::new`／`CudaGemm::new` の直接呼び出し）ではない。
-//! よって `tests/tape_construction.rs` と同じ facade 側 integration
-//! test として置く。
+//! 受け入れ条件 1 が検証するのは `tape_for(Device::Cuda(_))` の呼び出しコストそのもの
+//! （composition root の結線 + `CudaBackendOps` 経由のキャッシュ効果）で、`backend-cuda` 単体の
+//! API（`CudaDevice::new`／`CudaGemm::new` の直接呼び出し）ではない。
+//! よって `tests/tape_construction.rs` と同じ facade 側 integration test として置く。
 //!
 //! # 「cold」をプロセス内で 1 回しか観測できないことについて
 //!
-//! プロセス内キャッシュは `static + OnceLock` によるプロセスワイド
-//! シングルトンであるため、同一テストバイナリ内で「cold」状態を
-//! 複数回再現することはできない（2 回目以降は必ずキャッシュヒットに
-//! なる）。そのため cold は 1 回だけ計測し、warm はその後の
-//! `WARM_TRIALS` 回（5 回計測中央値方針）を計測する非対称な設計とする
-//! （`measure_cold_warm_trial`〈`jit_cache_bench_tests.rs`〉が trial ごとに
-//! 独立した一時ディレクトリで「毎回コールドスタート」を作れるのとは
-//! 前提が異なる: 本ベンチが計測するプロセス内キャッシュはプロセス単位の
-//! 状態であり、trial 単位でリセットする手段を持たない）。
+//! プロセス内キャッシュは `static + OnceLock` のプロセスワイドシングルトンで、同一テストバイナリ内で
+//! cold を再現できない（2 回目以降は必ずキャッシュヒット）。そのため cold は 1 回だけ、warm は
+//! その後の `WARM_TRIALS` 回（5 回計測中央値方針）を計測する。`measure_cold_warm_trial`
+//! 〈`jit_cache_bench_tests.rs`〉が trial ごとに独立した一時ディレクトリで cold を作れるのとは
+//! 前提が異なり、プロセス内キャッシュを trial 単位でリセットする手段はない。
 
 use std::time::Instant;
 
@@ -65,21 +51,13 @@ fn sample_tensor() -> Tensor<f32> {
 /// うち facade 公開 API から到達できる最小の呼び出しであり、
 /// `context_cache::cached_gemm`（`ops::CudaBackendOps::gemm`）を通す。
 ///
-/// `product`（非スカラー）をそのまま `backward` の loss に渡す理由
-/// （Cursor Bugbot 指摘。イシュー #929 PR #946）: 当時 `product.sum(None)`
-/// は `BackendOps::sum` を直接呼ぶが、`CudaBackendOps::sum`
-/// （`backend-cuda/src/ops.rs`）が汎用 reduction カーネル未実装のため
-/// 常に `BackendError::Unsupported` を返し、cold/warm いずれの試行も
-/// `sum(None)` の時点で必ず panic していた（`sum`／`max` はイシュー
-/// #1584 で実装済みとなり、この panic は現在は起きない）。`Tape::
-/// backward` は非スカラー loss に対し「全要素 1 のシードで逆伝播する」
+/// `product`（非スカラー）をそのまま `backward` の loss に渡す理由:
+/// `Tape::backward` は非スカラー loss に対し「全要素 1 のシードで逆伝播する」
 /// （`sum(loss).backward()` と数学的に等価な暗黙の総和射影。
-/// `backward.rs`「非スカラー loss のセマンティクス」参照）契約を持つ
-/// ため、`sum` の実装状況に関わらず `product` を直接 loss として渡せば
-/// 計測対象（`tape_for` の結線 + `matmul` 経由の `cached_gemm` +
-/// `backward`）を `sum` 呼び出し込みで肥大化させずに済む。過去の
-/// 回避理由が解消された現在も、計測対象を GEMM 経路に絞る目的で
-/// この構成を維持する。
+/// `backward.rs`「非スカラー loss のセマンティクス」参照）契約を持つため、
+/// `product` を直接 loss として渡せば計測対象（`tape_for` の結線 + `matmul` 経由の
+/// `cached_gemm` + `backward`）を `sum` 呼び出し込みで肥大化させずに済む。
+/// 計測対象を GEMM 経路に絞る目的でこの構成を維持する。
 fn measure_tape_for_cuda_matmul() -> f64 {
     let t = Instant::now();
     let tape = fandhe_ai::tape_for(Device::Cuda(0))
@@ -104,21 +82,14 @@ fn measure_tape_for_cuda_matmul() -> f64 {
 #[test]
 #[ignore = "CUDA 実機必須。イシュー #929 受け入れ条件 1（cold/warm 初期化コスト比較）"]
 fn tape_for_cuda_second_call_avoids_reinitialization_cost() {
-    // `CudaDevice::device_count()`（static。ドライバへの device count
-    // 問い合わせのみで `CudaContext` を構築しない軽量プローブ）を使う
-    // 理由（Cursor Bugbot 指摘。イシュー #929 PR #946）: 旧実装は
-    // `CudaDeviceProvider::new().is_available()`（`DeviceProvider`
-    // トレイト実装。`device.rs` 参照）を呼んでいたが、これは
-    // `enumerate()` → `probe()` → `context_cache::cached_device(ordinal)`
-    // を経由するため、このガード呼び出し自体が cold サンプル計測より前に
-    // プロセス全体のデバイスキャッシュを温めてしまい、本ベンチが計測
-    // すると主張する `CudaContext::new`（受け入れ条件 1 のコスト本体）が
-    // cold パスから漏れ落ちる欠陥があった。`device_count()` はデバイス
-    // キャッシュに触れない（コンテキストを構築しない）ため、ガードが
-    // 計測対象へ副作用を与えない。「選択可能デバイスが 1 台以上ある」の
-    // 確認は `count > 0` で行う（`is_available()` トレイト実装の
-    // `enumerate` 経由チェックより弱いが、`probe` 成功まで確認しない分
-    // だけキャッシュを汚染しない）。
+    // ガードに `CudaDevice::device_count()`（static。ドライバへの device count
+    // 問い合わせのみで `CudaContext` を構築しない軽量プローブ）を使う理由:
+    // `DeviceProvider::is_available()`（`enumerate()` → `probe()` →
+    // `context_cache::cached_device(ordinal)` を経由。`device.rs` 参照）だと、
+    // ガード呼び出し自体が cold 計測より前にプロセス全体のデバイスキャッシュを
+    // 温め、`CudaContext::new`（受け入れ条件 1 のコスト本体）が cold パスから
+    // 漏れる。`count > 0` で「選択可能デバイスが 1 台以上ある」を確認する
+    // （`probe` 成功までは確認しない分だけキャッシュを汚染しない）。
     let device_count = CudaDevice::device_count().unwrap_or(0);
     assert!(
         device_count > 0,

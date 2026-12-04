@@ -1,5 +1,5 @@
-//! `nn::MultiheadAttention` のオプション（イシュー #2163・親 #2131。
-//! `batch_first`・`kdim`/`vdim`・`key_padding_mask`）の facade 横断
+//! `nn::MultiheadAttention` のオプション（`batch_first`・`kdim`/`vdim`・
+//! `key_padding_mask`）の facade 横断
 //! parity テスト（`mha_backend_parity.rs` と同型）。
 //!
 //! `MultiheadAttentionVars::new_with_config`（`crates/autodiff/src/nn/
@@ -16,8 +16,7 @@
 //!   では未実測——`docs/perf/logs/mha-options-2163/README.md` へ申し
 //!   送る）。各ケースは `print_fold_bits` で `fold_bits=` 行を 1 件
 //!   出力する（同 README の事前登録判定規則「run-to-run 決定性」が
-//!   2 回起動間の `fold_bits=` 行比較を要求するため。レビュー指摘・
-//!   イシュー #2163・PR #2279）。
+//!   2 回起動間の `fold_bits=` 行比較を要求するため）。
 //!
 //! 既存 `mha_backend_parity.rs`・`kv_cache_backend_parity.rs`・
 //! `checkpoint_backend_bit_identity.rs` 等は無修正で green を維持する
@@ -192,11 +191,10 @@ fn cpu_forward_matches_naive_reference_key_padding_mask_with_causal() {
 
 /// `data` の全要素の `to_bits()` を FNV-1a 相当で fold した診断用
 /// チェックサムを `<label>.fold_bits=<hex>` 形式で 1 行出力する
-/// （`nn_conv_backend_parity.rs::print_fold_bits` と同一実装。レビュー
-/// 指摘・イシュー #2163・PR #2279: `docs/perf/logs/mha-options-2163/
+/// （`nn_conv_backend_parity.rs::print_fold_bits` と同一実装。
+/// `docs/perf/logs/mha-options-2163/
 /// README.md` の事前登録判定規則「run-to-run 決定性」は `fold_bits=`
-/// 行を 2 起動間で突合する設計のため、実機テスト側にその出力が無いと
-/// 判定手順が実行不能になっていた。実機ランブックはこの行を `grep` で
+/// 行を 2 起動間で突合する設計のため、実機テスト側にその出力が必要。実機ランブックはこの行を `grep` で
 /// 抽出し 2 回起動の出力を `diff` して run-to-run bit 同一を確認する）。
 fn print_fold_bits(label: &str, data: &[f32]) {
     let mut acc: u64 = 0xcbf29ce484222325; // FNV-1a 相当の固定初期値（診断専用・暗号用途ではない）

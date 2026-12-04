@@ -1,4 +1,4 @@
-//! イシュー #4377: `Sequential::fit_on` 系の callbacks（`ModelCheckpoint`・`restore_best_weights = true` の
+//! `Sequential::fit_on` 系の callbacks（`ModelCheckpoint`・`restore_best_weights = true` の
 //! `EarlyStopping` を含む）・スナップショットの転送・検証の評価経路（Sigmoid・Tanh・GELU）のテスト。
 //! 正は `docs/compat-gpu-fit-entry-decision.md` §4・§9・§12・§17。
 //!
@@ -312,7 +312,7 @@ fn callbacks_match_the_cpu_fit_in_discrete_results_and_saved_weights() {
     };
     // 1 回目は 1 epoch だけ回す: 持ち越す最良値が「学習前の重みでの loss」になり、2 回目（EarlyStopping が
     // 復元した 1 回目の重みから始まる）の最初の epoch で確実に改善する（1 回目を長くすると、2 回目の開始点
-    // は復元済みの epoch 0 の重みで、持ち越した最良値より悪くなりうる。PR #4471 Bugbot 指摘）。
+    // は復元済みの epoch 0 の重みで、持ち越した最良値より悪くなりうる）。
     let cfg = |call: usize| FitConfig::new(if call == 0 { 1 } else { 6 }, 4);
     let mut first_len = 0usize;
     let mut host = compiled(mlp(2), sgd(), Loss::Mse);

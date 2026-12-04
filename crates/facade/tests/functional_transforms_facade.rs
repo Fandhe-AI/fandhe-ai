@@ -1,4 +1,4 @@
-//! facade `Tape::vjp`・`Tape::hvp`・`Tape::vmap`（イシュー #2931。決定記録
+//! facade `Tape::vjp`・`Tape::hvp`・`Tape::vmap`（決定記録
 //! `docs/autodiff-functional-transforms-design.md` §23）の結合テスト。
 //!
 //! 属性なし（CI で実行）: facade 経由の結果が内部実装（`fandhe_ai_autodiff::functional_ops::*` に
@@ -10,15 +10,15 @@
 //! `#[ignore]`（CUDA／Metal 実機の facade 経由 3 変換）: 実機への到達手段が本エージェント実行環境に
 //! ないため未実測のまま GB10／Mac セッションへ申し送る
 //! （`docs/perf/logs/functional-transforms-facade-2931/README.md`）。内部 API 層の実機 parity は
-//! `functional_ops_backend_parity.rs`（#2881）が担当し、本ファイルは facade 層を担当する。
+//! `functional_ops_backend_parity.rs` が担当し、本ファイルは facade 層を担当する。
 //!
-//! `Tape::vmap_grad`（#3072・§32）の結合テスト（#3073）も本ファイルが担当する。参照は `vmap` 系を
+//! `Tape::vmap_grad`（§32）の結合テストも本ファイルが担当する。参照は `vmap` 系を
 //! 経由しない明示ループ（スライスごとに新しいテープで `backward`）で、判定は `assert_parity` のみ
 //! （tolerance は足さず変えない）。実機は `docs/perf/logs/functional-transforms-vmap-grad-3073/README.md`
 //! へ申し送る。`DeviceMismatch`・結果要素数オーバーフロー・子テープの世代は facade から観測できず未検証
 //! （§32.9・§32.10 と同じ）。
 //!
-//! 拡張 Op を通す `Tape::hvp`（#3087・`docs/autodiff-higher-order-grad-decision.md` §32）の結合テストも
+//! 拡張 Op を通す `Tape::hvp`（`docs/autodiff-higher-order-grad-decision.md` §32）の結合テストも
 //! 本ファイル末尾が担当する。参照は `hvp` を経由しない素の `backward` の方向中央差分（REQ-2 判定）、
 //! 拒否の基準は恒久対象外の `Tape::custom`。実機は #3168・#3169 へ申し送る。
 

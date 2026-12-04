@@ -1,11 +1,11 @@
 //! facade `fandhe_ai::inference` 経由の speculative decoding（`generate_speculative`）と連続バッチング
-//! スケジューラ（`BatchScheduler`）の結合テスト（イシュー #2934・親 #2932。設計記録
+//! スケジューラ（`BatchScheduler`）の結合テスト（設計記録
 //! `docs/facade-speculative-decoding-batching-design.md` §6・§17・§18）。
 //!
 //! 公開 API（`generate_speculative`・`SpeculativeConfig`・`BatchScheduler`・`RequestId`・`SchedulerLimits`）は
 //! すべて `fandhe_ai::inference::…` のパスで呼ぶ。承認根拠はリポジトリ所有者本人の承認コメント
-//! issuecomment-6067263650 の項 1。KV キャッシュを進めるモデルは、イシュー #3097（親 #3094）以降は
-//! facade の公開面だけで組む: `Tape::stateful_attention_forward_with_cache`（#3096）で
+//! issuecomment-6067263650 の項 1。KV キャッシュを進めるモデルは
+//! facade の公開面だけで組む: `Tape::stateful_attention_forward_with_cache` で
 //! `forward_step` の `caches[i]` を進める形にする（`num_kv_layers()` は層数。設計記録 §19.6）。
 //! 本ファイルは内部クレート（autodiff）を一切 import しない（完了の検証シグナル）。
 //! 数値一致の判定ヘルパー（REQ-2 定数・`assert_parity`）だけは `fandhe_ai_backend_cpu::parity` を

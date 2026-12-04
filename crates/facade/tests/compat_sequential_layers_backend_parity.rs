@@ -1,24 +1,21 @@
 //! `compat::Sequential::add_layer_norm`／`add_rms_norm`／
 //! `add_batch_norm1d`／`add_batch_norm2d`／`add_embedding`／
-//! `add_multihead_attention`（イシュー #1760・親 #1618）・
-//! `add_transformer_encoder`（イシュー #2068・親 #2059）・
-//! `add_transformer_decoder_layer`（イシュー #2532・親 #2531）の CUDA／Metal
+//! `add_multihead_attention`・`add_transformer_encoder`・
+//! `add_transformer_decoder_layer` の CUDA／Metal
 //! parity テスト（`nn_conv_backend_parity.rs` と同型）。
 //!
 //! CPU 側の正しさ検証（`predict`／`forward` bit 完全一致・手動合成との
 //! 比較・学習ループ・`apply_parameters`）は `compat_sequential_layers.rs`
-//! が Linux 実行可能な形で既に担う。本ファイルは新規カーネルを一切
-//! 追加していない構成（LayerNorm／RmsNorm／BatchNorm／Embedding／
-//! MultiheadAttention の各バックエンドカーネルは既存 issue で実装
-//! 済み。`TransformerEncoderLayer` はそれらの合成のみで新規 `Op` を
+//! が Linux 実行可能な形で担う。本ファイルは新規カーネルを追加していない
+//! 構成（LayerNorm／RmsNorm／BatchNorm／Embedding／
+//! MultiheadAttention の各バックエンドカーネルは実装済み。
+//! `TransformerEncoderLayer` はそれらの合成のみで新規 `Op` を
 //! 追加しない。`docs/compat-api-scope.md` §1.2 該当行参照）を前提に、
 //! `compat::Sequential` 経由で組んだモデルの forward が CPU と
 //! `assert_parity`（REQ-2 統一複合判定）で一致することのみを確認する。
 //!
-//! 実機実測は本エージェントの実行環境に CUDA／Metal 実機への到達
-//! 手段がないため未実施のまま Mac／GB10 セッションへ申し送る
-//! （`docs/compat-api-scope.md` §1.2「#1760」「#2068」追記・PR 本文に
-//! 明記）。
+//! CUDA／Metal 実機での実測は未実施で、Mac／GB10 セッションへ申し送る
+//! （`docs/compat-api-scope.md` §1.2「#1760」「#2068」追記）。
 
 use fandhe_ai::compat::Sequential;
 use fandhe_ai::{Device, Tensor};

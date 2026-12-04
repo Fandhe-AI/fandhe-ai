@@ -1,9 +1,9 @@
-//! イシュー #4385: 常駐チェーンの `Conv2d → MaxPool2d → Flatten → Linear` 混在列の学習（forward・backward・
+//! 常駐チェーンの `Conv2d → MaxPool2d → Flatten → Linear` 混在列の学習（forward・backward・
 //! SGD 更新）を、**同一デバイス（CPU）上の独立した参照経路（Tape）**と bit 比較する facade 側テスト（決定記録
-//! `docs/compat-gpu-fit-entry-decision.md` §9・§17 の #4385 の節。承認記録〈#4361 の所有者承認〉の決定 2・3）。
+//! `docs/compat-gpu-fit-entry-decision.md` §9・§17 の #4385 の節。承認記録の決定 2・3）。
 //!
 //! # 役割
-//! #4381・#4384 と同じ内部入口 `train_step_device_chain_nodes_with_loss`（ノード列版）を `cfg(test)` から直接呼ぶ
+//! 内部入口 `train_step_device_chain_nodes_with_loss`（ノード列版）を `cfg(test)` から直接呼ぶ
 //! （`Sequential::init_device_param_store` は Conv2d を含むモデルを E1 で拒否するため、store は
 //! `DeviceParamStore::new` を直接作る。2 つの store には同じ初期パラメータを入れる）。
 //!
@@ -15,8 +15,8 @@
 //! # 判定（承認記録 決定 2）
 //! すべて `Cmp::BitExact`（NaN のみクラス一致）。参照経路は CPU 上の Tape 経路そのものなので、受け入れ条件の
 //! 「CPU 参照実装との数値一致」と決定 2 の「同一デバイスの独立した参照経路との bit 一致」は同じ比較である。
-//! bit 一致は REQ-2 統一複合判定（相対 1e-3 未満 または 絶対 1e-5 未満）より強い条件なので、bit 一致すれば
-//! REQ-2 も満たす。tolerance 定数・判定式・baseline は変えない。bit 不一致が出ても `BitOrComposite` へは黙って
+//! bit 一致は REQ-2 統一複合判定（相対 1e-3 未満 または 絶対 1e-5 未満）より強い条件なので、REQ-2 も満たす。
+//! tolerance 定数・判定式・baseline は変えない。bit 不一致が出ても `BitOrComposite` へは黙って
 //! 切り替えず、切り替えが要る場合だけ決定記録に実測として書く。
 //!
 //! # 空振り防止
@@ -24,10 +24,10 @@
 //! `cpu_flatten_comparison_is_sensitive_to_a_single_element_change` で確かめる。
 //!
 //! # GPU（`#[ignore]`）
-//! ROCm の Conv2d 常駐部品は未実装。CUDA は Conv2d forward（#4502）・backward（#4503）・MaxPool2d（#4504）・Flatten・
-//! Linear・Mse・SGD が、Metal は Conv2d forward・backward（#4513・#4514）・MaxPool2d（#4515）・Flatten・Linear・Mse・SGD が
-//! 揃い、チェーンは拒否されないため、`mod cuda`・`mod metal` の `#[ignore]` テストが同一デバイスの Tape と BitExact で
-//! 比べる（実機は CUDA が #4509、Metal が #4520。**いずれも実行結果はまだない**。判定は実測の前に緩めない）。
+//! ROCm の Conv2d 常駐部品は未実装。CUDA は Conv2d forward・backward・MaxPool2d・Flatten・Linear・Mse・SGD が、
+//! Metal は Conv2d forward・backward・MaxPool2d・Flatten・Linear・Mse・SGD が揃い、チェーンは拒否されないため、
+//! `mod cuda`・`mod metal` の `#[ignore]` テストが同一デバイスの Tape と BitExact で比べる
+//! （実機は CUDA が #4509、Metal が #4520。**いずれも実行結果はまだない**。判定は実測の前に緩めない）。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（#4381 と同じ理由）。
 

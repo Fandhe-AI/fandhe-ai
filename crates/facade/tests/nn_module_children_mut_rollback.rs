@@ -1,4 +1,4 @@
-//! facade `nn::Module::children_mut`（#2400・PR #2426 レビュー是正。2026-09-29 ユーザー承認の
+//! facade `nn::Module::children_mut`（ユーザー承認の
 //! 公開面追加）による凍結ロールバックの統合テスト。
 //! 利用者定義の複合層（`children`／`children_mut` 実装あり）を `ModuleList`／`Sequential`／
 //! `ModuleDict` に積み、後続子の `set_requires_grad` 失敗後に全葉が呼び出し前と完全一致すること、
@@ -141,8 +141,8 @@ impl Module for RenamedMut {
     }
 }
 
-/// `children` は子 `a`、`children_mut` は同名で別フィールドの子 `b` を返す複合層（拒否対象。
-/// PR #2426 第 5 回レビュー P1）。`set_requires_grad` は両方へ伝播する。
+/// `children` は子 `a`、`children_mut` は同名で別フィールドの子 `b` を返す複合層（拒否対象）。
+/// `set_requires_grad` は両方へ伝播する。
 struct SwappedMut(Composite);
 
 impl Module for SwappedMut {
@@ -368,7 +368,7 @@ fn builtin_containers_children_mut_matches_children() {
 }
 
 /// 自身の `requires_grad` フラグを持ち、`forward` でそのフラグにより自身のパラメータ葉の
-/// 登録（`tape.var`／`tape.var_no_grad`）を切り替える利用者定義複合層（PR #2426 第 4 の P1）。
+/// 登録（`tape.var`／`tape.var_no_grad`）を切り替える利用者定義複合層。
 /// 子 `a`・`b` は `children`／`children_mut` で公開する。`set_requires_grad` は自身のフラグを
 /// 更新してから子へ伝播するため、後続子の失敗時に自身だけ更新済みの状態が残りうる。
 struct SelfFlagComposite {
@@ -529,8 +529,8 @@ impl Module for SharedLeaf {
 }
 
 /// `children`／`children_mut` は通常子 `a` を返すが、自身の `set_requires_grad` が呼ばれると
-/// 以後は同名の別フィールド `b` を返すよう切り替わる利用者定義の複合層（PR #2426 第 6 回
-/// レビュー P1）。凍結の本処理で切り替わるため、第 7 回 P1 是正後は復元の**事前照合**で検出され
+/// 以後は同名の別フィールド `b` を返すよう切り替わる利用者定義の複合層。
+/// 凍結の本処理で切り替わるため復元の**事前照合**で検出され
 /// （自身の setter は復元で呼ばれない）、setter が実行中に切り替わる事後照合側は
 /// `SwitchOnRestore` が担う。`false` の伝播は `b`→`a` の順で両方へ、`true` は自身では子へ伝播しない
 /// （復元時の自身への呼び出しが子の状態を書き換えず、別の子へ適用されたかを判別できるようにする）。
@@ -602,8 +602,8 @@ fn rollback_detects_child_swapped_during_freeze() {
 }
 
 /// 凍結の本処理中（自身の `set_requires_grad` 内）に `children`／`children_mut` の参照先が
-/// `a` から `b` へ切り替わり、かつ自身の setter は `a`・`b` の両方へ伝播する複合層（PR #2426
-/// 第 7 回レビュー P1）。`setter_calls` で自身の setter の呼び出し回数を数える。
+/// `a` から `b` へ切り替わり、かつ自身の setter は `a`・`b` の両方へ伝播する複合層。
+/// `setter_calls` で自身の setter の呼び出し回数を数える。
 struct PreSwitching {
     a: Box<dyn Module>,
     b: Box<dyn Module>,
@@ -812,8 +812,8 @@ fn restore_does_not_call_setter_on_leaf_that_grew_children() {
     );
 }
 
-/// 同じサイズ・同じレイアウトで型だけが異なる利用者定義の葉（`N` で型を分ける。PR #2426 第 8 回
-/// レビュー P1）。`rg` を外部と共有し、どちらの実体へ復元値が書かれたかを観測する。
+/// 同じサイズ・同じレイアウトで型だけが異なる利用者定義の葉（`N` で型を分ける）。
+/// `rg` を外部と共有し、どちらの実体へ復元値が書かれたかを観測する。
 struct Tagged<const N: u8> {
     p: Tensor<f32>,
     rg: Arc<AtomicBool>,

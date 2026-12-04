@@ -1,22 +1,22 @@
-//! イシュー #4373: 常駐チェーンの末尾活性化（ReLU・Sigmoid・Tanh）を、同一デバイスの Tape 参照
+//! 常駐チェーンの末尾活性化（ReLU・Sigmoid・Tanh）を、同一デバイスの Tape 参照
 //! （`forward_resident` → 損失 → `backward_device_param_store` → `step_device_param_store*`）と
 //! 突き合わせる facade 側テスト（`train_step_chain_activation_tests_4371` と同型）。
 //!
 //! # 役割
 //! 内部入口 `optim::resident_train_chain` を `cfg(test)` から直接呼ぶ。`build_device_chain_steps` は
 //! predict 系と共用で末尾の `Linear + ReLU` を `act = Relu` の step として出すが、公開入口
-//! `train_step_resident` は末尾活性化を従来どおり拒否する（決定記録 §5・§14。末尾 ReLU は公開の事前検証の
-//! 層ループ、末尾 Sigmoid／Tanh は `build_device_chain_steps` が拒否する）。ここでは leaves と明示した `Activation` 列（末尾が非 `None`）から `ChainStep` を直接組む
-//! （`fit_on` の層判別・結線は #4375／#4376 の担当）。
+//! `train_step_resident` は末尾活性化を拒否する（決定記録 §5・§14。末尾 ReLU は公開の事前検証の
+//! 層ループ、末尾 Sigmoid／Tanh は `build_device_chain_steps` が拒否する）。ここでは leaves と明示した
+//! `Activation` 列（末尾が非 `None`）から `ChainStep` を直接組む（`fit_on` の層判別・結線は #4375／#4376 の担当）。
 //!
-//! # 判定（決定記録 §13 判断 2・§17 の #4373）
+//! # 判定（決定記録 §13 判断 2・§17）
 //! - CPU（CI で実行）: step ごとの loss と全パラメータの bit 一致（NaN のみクラス一致）。
 //! - CUDA（`#[ignore]`・実機）: 未実測の構成は `Cmp::BitExact` を既定とし、実機で bit 不一致を記録した
 //!   構成だけ「bit 一致、または不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」
 //!   （`Cmp::BitOrComposite`。判定式・定数は不変）へ切り替える。bit 不一致数・最大差は標準出力へ出す。
-//! - Metal（`#[ignore]`・実機）: 末尾 ReLU・Sigmoid・Tanh を Tape 参照と突き合わせる（#4522 で部品を実装）。
+//! - Metal（`#[ignore]`・実機）: 末尾 ReLU・Sigmoid・Tanh を Tape 参照と突き合わせる。
 //!   既定は bit 一致で、Mac で bit 不一致を実測して記録した（機材, 構成）だけ REQ-2（#4371 の
-//!   `METAL_REQ2_MEASURED`・`Cmp::Tally`。#4576・所有者決定 2026-11-28。判定式・tolerance は不変）。
+//!   `METAL_REQ2_MEASURED`・`Cmp::Tally`。判定式・tolerance は不変）。
 //!
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §17 の #4373 の節。
 
@@ -578,8 +578,8 @@ mod metal {
     use super::super::train_step_chain_activation_tests_4371::Verdicts;
     use super::*;
 
-    /// 末尾 ReLU は Metal に ReLU 部品があるため Tape 参照と比べる。判定は構成ごと（#4576・所有者決定
-    /// 2026-11-28。実測して記録した（機材, 構成）だけ REQ-2、ほかは bit 一致。tolerance・判定式は不変）。
+    /// 末尾 ReLU は Metal に ReLU 部品があるため Tape 参照と比べる。判定は構成ごと
+    /// （実測して記録した（機材, 構成）だけ REQ-2、ほかは bit 一致。tolerance・判定式は不変）。
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_final_relu_matches_tape_path() {

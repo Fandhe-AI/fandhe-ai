@@ -1,11 +1,10 @@
-//! Functional モデルの学習（`bind`・パラメータ収集・`compile`・`fit`・`evaluate`。イシュー #2667・
-//! 親 #2663・ルート #2499 Phase 4）。
+//! Functional モデルの学習（`bind`・パラメータ収集・`compile`・`fit`・`evaluate`）。
 //!
-//! 役割: `compat::functional`（グラフ構築と forward。#2665・#2666）に、`compat::Sequential` の
+//! 役割: `compat::functional`（グラフ構築と forward）に、`compat::Sequential` の
 //! Keras 風学習（`compile`／`fit`／`evaluate`）と同じ演算列を多入力・多出力グラフへ載せる。設計の正は
-//! `docs/facade-functional-api-decision.md` §7（学習）・§18（#2667 実装記録）。イシュー #2679 で
+//! `docs/facade-functional-api-decision.md` §7（学習）・§18（実装記録）。
 //! `FunctionalModel::{trainable_parameters, apply_parameters, compile, fit, evaluate}` を公開した
-//! （承認はルート #2499 のコメント。§10・§13）。`bind`（`FunctionalVars` を返す）は**非公開のまま**
+//! （§10・§13）。`bind`（`FunctionalVars` を返す）は**非公開のまま**
 //! （`pub(crate)`。`fit`／`evaluate` の内部が使う）。
 //!
 //! # 再利用と新設
@@ -21,7 +20,7 @@
 //! - 多出力の損失は各出力へ `T::loss_for` を適用し、出力の指定順に `Var::add` で左畳み込む
 //!   （Keras の単一 loss 指定時の既定。出力 1 件なら加算しない）。
 //!
-//! # 第 1 段で受け付けないもの（fail-closed）
+//! # 受け付けないもの（fail-closed）
 //!
 //! `Optimizer::Lbfgs`（closure 駆動で `&mut` モデルへの trial 書き込みと失敗時復元の別経路が要る）・
 //! `accumulate_steps != 1`・AMP・callbacks・validation・metrics・`train_step` フック・常駐経路は入口を
