@@ -331,59 +331,38 @@ def _matching_rows(rows, framework, mode, size, device="cuda"):
 
 
 def _parity_check(r, size, framework):
-    """1 行の要素単位検証結果（イシュー #970・#1247・#1250）を検証する。
+    """1 行の要素単位検証結果（イシュー #970）を検証する。
 
-    戻り値: `(ok, reason, info)`。`reason` は `ok=False` のときのみ非
-    None（診断のため fail_count/total/max_abs/max_rel/bound/rescued を
-    含む）。`info` は常に dict で `contract`（"scaled_abs"／"legacy"／
-    None）・`bound`・`rescued` を持つ（render・diagnostics 表示用。値が
-    取得できない場合は None）。
+    戻り値: `(ok, reason, info)`。`reason` は `ok=False` のときのみ非 None
+    （診断のため fail_count/total/max_abs/max_rel/bound/rescued を含む）。`info` は常に dict で
+    `contract`（"scaled_abs"／"legacy"／None）・`bound`・`rescued` を持つ
+    （render・diagnostics 表示用。値が取得できない場合は None）。
 
-    イシュー #1241 でユーザー承認された契約（`docs/candle-parity-tolerance-
-    contract-decision.md` §8）: 要素単位判定へスケール付き絶対誤差の第 3
-    救済項（候補 A-1・`c=0.5`）を OR 追加する。本ツールは判定式そのものを
-    再計算せず（drift 防止。`docs/spec/` の判定式が単一真実源）、
-    `bench-common::parity`（イシュー #1247）が出力する 2 つの追加診断
-    フィールドを検証するのみ:
+    契約（`docs/candle-parity-tolerance-contract-decision.md` §8）: 要素単位判定へスケール付き
+    絶対誤差の第 3 救済項（候補 A-1・`c=0.5`）を OR 追加する。本ツールは判定式そのものを再計算せず
+    （drift 防止。`docs/spec/` の判定式が単一真実源）、`bench-common::parity` が出力する
+    2 つの追加診断フィールドを検証するのみ:
       - `parity_scaled_abs_bound`: 救済項の上限値（`c・u・K・S_A・S_B`）。
-        入力に非有限値を検出したセンチネルは JSON `null`（`parity.rs:336-
-        340`）。
-      - `parity_scaled_abs_rescued`: 救済で pass に転じた要素数
-        （`!legacy_pass ∧ diff <= bound` の個数）。
+        入力に非有限値を検出したセンチネルは JSON `null`（`parity.rs:336-340`）。
+      - `parity_scaled_abs_rescued`: 救済で pass に転じた要素数（`!legacy_pass ∧ diff <= bound` の個数）。
 
-    キー集合ポリシー（drift 検出。`bench-common::Record::to_json_line` は
-    parity フィールドを 1 ブロックで emit するため新旧混在は本来生じない
-    が、外部 JSONL の改変・古い形式の混入に備え fail-closed で扱う）:
+    キー集合ポリシー（drift 検出。外部 JSONL の改変・古い形式の混入に備え fail-closed）:
       - 6 キー全存在 → 新契約検証（下記）。
-      - 新 2 キーがともに欠損（旧形式の 4 キーのみ）→ レガシー契約（第 3
-        項なし）として既存 4 キー検証のみで判定する。この経路で得られる
-        `fail_count == 0` は新契約より**厳しい**判定（救済なし）で得られた
-        ものなので、新契約でも 0 fail のままであり fail-open にならない。
+      - 新 2 キーがともに欠損（旧形式の 4 キーのみ）→ レガシー契約（第 3 項なし）として既存 4 キー
+        検証のみで判定する。この経路の `fail_count == 0` は新契約より**厳しい**判定（救済なし）で
+        得られたものなので、新契約でも 0 fail のままであり fail-open にならない。
       - 新 2 キーの一方のみ存在（部分欠損）→ 判定不能（破損 JSONL）。
 
-    framework 別ルール（本イシューの中核。#1241 承認スコープ (b-2)「比較
-    対象側限定」を consumer 側でも fail-closed に固定する）:
-      - `framework == "fandhe-ai"` で `rescued > 0` → 判定不能。
-        `bench-fandhe` は全経路で `verify_strict`（第 3 項無効。
-        `bench-common/src/parity.rs:744`）を使うため構造的に `rescued`
-        は常に 0 のはずであり、0 でなければ計装の前提が崩れている。
-      - `framework == "candle"` は `rescued > 0` を許容する（承認済み
-        契約の目的そのもの）。
-      - `fail_count > 0` は framework を問わず判定不能（(b-1)「比較対象
-        側 fail は判定不能」を維持。救済後もなお fail する要素がある）。
+    framework 別ルール（#1241 承認スコープ (b-2)「比較対象側限定」を consumer 側でも fail-closed に固定）:
+      - `framework == "fandhe-ai"` で `rescued > 0` → 判定不能。`bench-fandhe` は全経路で
+        `verify_strict`（第 3 項無効。`bench-common/src/parity.rs:744`）を使うため構造的に `rescued`
+        は常に 0 のはずで、0 でなければ計装の前提が崩れている。
+      - `framework == "candle"` は `rescued > 0` を許容する（承認済み契約の目的そのもの）。
+      - `fail_count > 0` は framework を問わず判定不能（(b-1)「比較対象側 fail は判定不能」を維持）。
 
-    比較対象の精度クラス（イシュー #1987・承認出典 #1989）: burn cuda
-    行の `parity_scaled_abs_bound` は `bench-common::parity::PrecisionClass::
-    Tf32`（単位丸め `u=2^-11`）で計算されうる（fandhe-ai 行は
-    `verify_strict` のため構造的に到達しない・candle 行は引き続き
-    `PrecisionClass::F32`〈`u=2^-24`〉のまま）。本関数は判定式そのものを
-    再計算しないため（上記「本ツールは判定式そのものを再計算せず」参照）、
-    `bound` の絶対値がどの精度クラス由来かによらず本関数の検証ロジック
-    （整合検査・`fail_count`／`rescued` の値域検査）は不変。ただし burn
-    行は `--tf32`（`_matching_rows` の `framework` 完全一致検査）により
-    そもそも本ゲートの比較対象（fandhe-ai／candle）には一致せず、
-    `framework=="fandhe-ai" and rescued>0` 判定不能規則は tf32 の有無に
-    関わらず不変。
+    精度クラス: burn cuda 行の `bound` は `PrecisionClass::Tf32`（`u=2^-11`）、candle 行は
+    `PrecisionClass::F32`（`u=2^-24`）で計算されうるが、本関数は判定式を再計算しないため検証ロジックは
+    精度クラスによらず不変（burn 行は `_matching_rows` の `framework` 完全一致検査により比較対象に一致しない）。
     """
     info = {"contract": None, "bound": None, "rescued": None}
     keys = (

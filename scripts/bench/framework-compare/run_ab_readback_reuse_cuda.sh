@@ -2,17 +2,15 @@
 # イシュー #2108: CUDA readback 宛先ポリシー（`FANDHE_AI_CUDA_READBACK_DEST`。
 # `crates/backend-cuda/src/readback_policy.rs`。既定 OFF）の pretouched（before・env 未設定）／
 # pinned-reuse（after）を同一バイナリで run 単位に interleave 計測する A/B。
-# `run_ab_readback_metal.sh`（Metal 版 #2112）の検証・専有ゲート・原子的出力・Cargo.lock 退避の型を踏襲する。
+# 検証・専有ゲート・原子的出力・Cargo.lock 退避は `run_ab_readback_metal.sh` と同型。
 #
 # 判定規則は実測前に固定した `docs/perf/logs/cuda-gemm-readback-reuse-2108/RULE.txt` が正
 # （本スクリプトは計測と compare_gemm_ab.py の実行のみ。ADOPT／結線判断は RULE.txt と別 PR）。
-# 判定セルは gemm cuda reuse N=1024/2048/4096。fresh は参考行としても計測しない（計測量抑制）。
-#
-# #3190: `AB_READBACK_SIZES=n256` で N=256 のみを測る（既定 `default` は不変。補遺 RULE は
+# 判定セルは gemm cuda reuse N=1024/2048/4096。fresh は参考行としても計測しない。
+# `AB_READBACK_SIZES=n256` で N=256 のみを測る（既定 `default` は不変。補遺 RULE は
 # `docs/perf/logs/optin-ab-gb10-3190/RULE.txt` §9）。
-#
-# 順序制約（RULE.txt）: #2107 の `orchestrate.sh gb10` は本 PR より前のコミットで先に実行済みである
-# こと。本スクリプトは HEAD（本 PR 以降）の facade で実行する。
+# 順序制約（RULE.txt）: #2107 の `orchestrate.sh gb10` を先に実行済みであること。
+# 本スクリプトは HEAD の facade で実行する。
 #
 # 呼び出し例（GB10 実機。実機セッション）:
 #   AB_PATCH_FACADE_PATH="$(cd ../../../crates/facade && pwd)" \
@@ -60,7 +58,7 @@ if ! grep -qE '^\s*name\s*=\s*"fandhe-ai"\s*$' "$AB_PATCH_FACADE_PATH/Cargo.toml
 fi
 PATCH_CONFIG="patch.crates-io.fandhe-ai.path=\"${AB_PATCH_FACADE_PATH}\""
 
-# Metal 版（#2112）由来の codex-review 指摘（PR #2456 P1）: 計測対象 facade は「本スクリプトを含む
+# 計測対象 facade は「本スクリプトを含む
 # PR head の同一リポジトリの crates/facade」でなければならない（RULE.txt・AGENTS.md の
 # 同一バイナリ・同一 HEAD 契約）。別所に checkout した facade が通ると、HEAD 計測として
 # 公開される結果の出所が崩れる。パス（正規化後）と HEAD sha の双方を計測前に fail-closed で照合する。
@@ -78,7 +76,7 @@ if [[ "$EXPECTED_FACADE_PATH" == "unknown" || "$ACTUAL_FACADE_PATH" != "$EXPECTE
   exit 1
 fi
 
-# codex-review 指摘（PR #2463 P1）: HEAD sha とパスの照合だけでは作業ツリー・index の未コミット変更
+# HEAD sha とパスの照合だけでは作業ツリー・index の未コミット変更
 # （crates/facade 等）を検出できず、別コードの計測結果が HEAD の結果として manifest に記録される。
 # 計測前に tracked ファイルの作業ツリー・index が HEAD と一致し、計測対象コード（crates/・Cargo.*）に
 # 未追跡ファイルも無いことを確認し、差異があれば fail-closed で停止する（submodule は対象外）。
@@ -93,7 +91,7 @@ if [[ -n "$(git -C "$REPO_ROOT" ls-files --others --exclude-standard -- crates C
   exit 1
 fi
 
-# Metal 版（#2112）由来の codex-review 指摘（PR #2456）: RULE.txt は 5 round 固定で、
+# RULE.txt は 5 round 固定で、
 # 後段 compare_gemm_ab.py も各セル 5 件を要求する。5 以外は判定不能な出力を
 # 生むため、計測開始前に fail-closed で拒否する（環境変数での上書きも 5 のみ許可）。
 AB_ROUNDS=${AB_ROUNDS:-5}
@@ -132,7 +130,7 @@ OUT_AFTER="results/raw/results-dgx-readback-reuse-ab-${LABEL}-after.jsonl"
 SKIP="results/raw/skipped-dgx-readback-reuse-ab-${LABEL}.log"
 MANIFEST="results/raw/manifest-dgx-readback-reuse-ab-${LABEL}.json"
 UNDETERMINED="results/raw/readback-reuse-ab-${LABEL}.undetermined.txt"
-# codex-review 指摘（PR #2463 P1）: 判定レポートの衝突は計測・公開後ではなく計測前に検出する
+# 判定レポートの衝突は計測・公開後ではなく計測前に検出する
 # （公開後に停止すると判定レポートを作れない結果だけが残る）。下の一括検査に含める。
 REPORT="results/raw/compare-readback-reuse-ab-${LABEL}.md"
 if [[ -L results || -L results/raw ]]; then
@@ -148,7 +146,7 @@ MANIFEST_TMP="${MANIFEST}.tmp"
 GATE_LOG="results/raw/gate-readback-reuse-ab-${LABEL}.log"
 UPTIME_SAMPLER_LOG="results/raw/uptime-readback-reuse-ab-${LABEL}.log"
 
-# Metal 版（#2112）由来の codex-review 指摘（PR #2456 P0）: 全出力（正規パス・一時ファイル・
+# 全出力（正規パス・一時ファイル・
 # 各ログ・undetermined マーカー）は既存パス・シンボリックリンク（dangling 含む）を
 # 拒否し、排他作成（noclobber = O_EXCL）でのみ作る。`: >` は既存リンクをたどって
 # リンク先を切り詰めうるため使わない。上書き禁止・run 差し替え禁止（RULE.txt）。
@@ -229,10 +227,9 @@ if [[ "$AB_LOAD_GATE_MODE" != "exclusive" && "$AB_LOAD_GATE_MODE" != "record_onl
 fi
 
 # `AB_LOAD_GATE_MAX_LOAD1`（環境変数から利用者が上書き可能な専有ゲート
-# 閾値）が有限の正数であることを事前検証する（codex-review 指摘・PR
-# #1493 スレッド 2: 未検証のまま awk の数値コンテキストへ渡すと不正値
+# 閾値）が有限の正数であることを事前検証する（未検証のまま awk の数値コンテキストへ渡すと不正値
 # 〈空文字・非数値・負数〉が暗黙に 0 または文字列比較として扱われ、
-# `l1 < t` が常に真になり load1=14.64 のような高負荷でも専有ゲートが
+# `l1 < t` が常に真になり高負荷でも専有ゲートが
 # 誤って通過しうる。`load1_is_valid` は 0 を許容するため使い回さず、
 # 閾値専用に厳密な正数〈> 0〉検証を行う）。不正値では即座に fail-closed
 # で終了する（再試行ループへは入らない）。
@@ -241,7 +238,7 @@ if ! awk -v t="$AB_LOAD_GATE_MAX_LOAD1" 'BEGIN{exit !(t ~ /^[0-9]+(\.[0-9]+)?$/ 
   exit 1
 fi
 
-# Metal 版（#2112）由来の codex-review 指摘（PR #2456）: RULE.txt の正式系列は
+# RULE.txt の正式系列は
 # 「load1 < 1.0 かつ GPU 使用率 0% を 3 サンプル連続」で固定されている。exclusive（正式系列）で
 # 閾値を環境変数から変えると判定前提が崩れるため、1.0 以外は fail-closed で拒否する。
 # 別閾値で試す場合は record_only（非正式系列＝ADOPT 不可・undetermined）を使い、
@@ -252,7 +249,7 @@ if [[ "$AB_LOAD_GATE_MODE" == "exclusive" ]] \
   exit 1
 fi
 
-# codex-review 指摘（PR #2463）: RULE.txt の正式系列は試行条件（最大 10 試行・初回待機 60 秒
+# RULE.txt の正式系列は試行条件（最大 10 試行・初回待機 60 秒
 # ×1.5 倍）も事前固定である。環境変数で試行回数・待機を変えると事前固定を超えて待てるため、
 # exclusive では固定値以外を fail-closed で拒否する。別値は record_only（非正式）で使う
 # （record_only は待機・リトライ自体を行わないため値は参考記録のみ）。
@@ -265,8 +262,7 @@ fi
 load1_now() {
   # `uptime` の失敗（コマンド自体の異常終了）／出力形式の不一致は
   # 空文字を返す（呼び出し側 `wait_for_exclusive_gate` が非数値・空文字
-  # を「取得失敗」として fail-closed に扱う契約。codex-review 指摘・
-  # PR #1493 P1: 空文字を awk の数値コンテキストへそのまま渡すと 0 扱い
+  # を「取得失敗」として fail-closed に扱う契約。空文字を awk の数値コンテキストへそのまま渡すと 0 扱い
   # されて閾値未満と誤判定され、専有ゲートが誤通過しうる）。
   local raw parsed
   if ! raw="$(uptime 2>/dev/null)"; then
@@ -280,8 +276,8 @@ load1_now() {
   printf '%s' "$parsed"
 }
 
-# `load1_now` が返した文字列が非負の有限数値であることを検証する
-# （codex-review 指摘・PR #1493 P1）。`awk` の数値コンテキストは非数値
+# `load1_now` が返した文字列が非負の有限数値であることを検証する。
+# `awk` の数値コンテキストは非数値
 # 文字列を暗黙に 0 として扱うため、専有ゲートの比較へ渡す前に本関数で
 # 明示的に弾く。
 # GPU 使用率（%）を返す。取得失敗・非数値は空文字（呼び出し側が fail-closed に扱う）。
@@ -358,8 +354,7 @@ record_only_gate_note() {
   l1="$(load1_now)"
   create_excl "$gate_log" || return 1
   # `wait_for_exclusive_gate` と同じく `load1_is_valid` で数値妥当性を
-  # 検証してから記録する（codex-review 指摘・PR #1493 P1 と同型の懸念:
-  # `uptime` の出力形式が想定外の場合 `load1_now` が非数値をそのまま
+  # 検証してから記録する（`uptime` の出力形式が想定外の場合 `load1_now` が非数値をそのまま
   # 返しうるため、無検証でログへ書くと後続の集計・判定を誤誘導しうる）。
   if ! load1_is_valid "$l1"; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) mode=record_only load1_invalid=${l1:-<empty>}（専有ゲート要件なし。イシュー #1520・ルート #1519）" | tee -a "$gate_log"
@@ -421,7 +416,7 @@ discard_pre_measure_gate_log() {
 }
 
 # stderr の退避先は mktemp（排他作成・推測不能名）。固定名のリダイレクトは
-# 既存リンクをたどるため使わない（PR #2456 P0 と同型）。
+# 既存リンクをたどるため使わない。
 BUILD_ERR="$(mktemp)"
 RUN_ERR="$(mktemp)"
 echo "== build bench-fandhe (HEAD path patch) =="
@@ -441,7 +436,7 @@ if [[ "$SOURCE_DESC" != "path:${AB_PATCH_FACADE_PATH}" ]]; then
   exit 1
 fi
 
-# Metal 版（#2112）由来の codex-review／Bugbot 指摘（PR #2456）: 結果一時ファイルは
+# 結果一時ファイルは
 # 入力検証・専有ゲート・ビルド・解決元検証がすべて通った後（計測開始直前）に
 # 排他作成する。検証・ビルド失敗で残骸を残し同一 LABEL の再試行が
 # reject_existing で塞がれるのを防ぐ。
@@ -454,7 +449,7 @@ BIN_SHA="$(sha256_of target/release/bench-fandhe)"
 BIN_SOURCE_REL="path:crates/facade"
 echo "bench-fandhe sha256: $BIN_SHA (source: $BIN_SOURCE_REL)"
 
-# manifest の書き込み失敗・内容不備は計測前に fail-closed で停止する（PR #2456 P1）。
+# manifest の書き込み失敗・内容不備は計測前に fail-closed で停止する。
 # この時点で排他作成済みの一時ファイルと専有ゲートログは、計測が走っていないため掃除する
 # （同一 LABEL の再試行を塞がない）。
 abort_before_measure() { # abort_before_measure <理由>
@@ -515,7 +510,7 @@ run() { # run <arm: before|after> <size>
   fi
   if [[ "$rc" -ne 0 ]]; then
     # 生 stderr は絶対パス・内部ホスト名を含みうるため公開する失敗記録へは書かない（RULE.txt
-    # 「生成物に含めない」。codex-review 指摘 PR #2463）。定型のエラー分類（終了コードのみ）を
+    # 「生成物に含めない」）。定型のエラー分類（終了コードのみ）を
     # 記録し、詳細は端末（非永続）へだけ出す。
     tail -20 "$RUN_ERR" >&2 || true
     echo "gemm cuda size=${size} arm=$arm : bench-fandhe failed (exit_code=${rc})" >> "$SKIP_TMP"
@@ -584,8 +579,8 @@ uptime 2>&1 || true
 # 一時ファイルを最終パスへ排他的に公開する。`ln`（ハードリンク）は宛先が
 # 既存（dangling シンボリックリンク含む）なら EEXIST で失敗するため、計測中に
 # 作られた同一 label の結果や既存の退避先を上書きしない（`mv -f` は無条件に
-# 置換するため使わない。PR #2456 P0）。
-# PR #2456 P1: 4 ファイルは「全部公開できたときだけ」成立させる。途中の ln 失敗時は
+# 置換するため使わない）。
+# 4 ファイルは「全部公開できたときだけ」成立させる。途中の ln 失敗時は
 # この実行が作成した正規パスだけを巻き戻し（既存ファイルは触らない）、結果は *.tmp に残す。
 # 成功時のみ全 ln 完了後に一時ファイルを削除する。manifest は最後に公開し完了印とする。
 publish_set() { # publish_set <src1> <dst1> [<src2> <dst2> ...]

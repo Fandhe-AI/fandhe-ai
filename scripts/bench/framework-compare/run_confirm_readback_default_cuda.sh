@@ -1,5 +1,5 @@
 #!/bin/bash
-# イシュー #3227: CUDA readback 宛先の既定反転（PR #3552。`READBACK_DEST` = PrefetchedPretouched）の
+# イシュー #3227: CUDA readback 宛先の既定反転（`READBACK_DEST` = PrefetchedPretouched）の
 # 確認計測（record_only・判定なし）。同一バイナリを 2 腕で run 単位に interleave 計測する。
 #   before 腕 = `FANDHE_AI_CUDA_READBACK_DEST=pretouched`（旧既定 PretouchedFresh = opt-out）
 #   after  腕 = env 未設定（新既定 PrefetchedPretouched）
@@ -57,10 +57,9 @@ if ! grep -qE '^\s*name\s*=\s*"fandhe-ai"\s*$' "$AB_PATCH_FACADE_PATH/Cargo.toml
 fi
 PATCH_CONFIG="patch.crates-io.fandhe-ai.path=\"${AB_PATCH_FACADE_PATH}\""
 
-# Metal 版（#2112）由来の codex-review 指摘（PR #2456 P1）: 計測対象 facade は「本スクリプトを含む
-# PR head の同一リポジトリの crates/facade」でなければならない（RULE.txt・AGENTS.md の
-# 同一バイナリ・同一 HEAD 契約）。別所に checkout した facade が通ると、HEAD 計測として
-# 公開される結果の出所が崩れる。パス（正規化後）と HEAD sha の双方を計測前に fail-closed で照合する。
+# 計測対象 facade は「本スクリプトを含む PR head の同一リポジトリの crates/facade」でなければならない
+# （RULE.txt・AGENTS.md の同一バイナリ・同一 HEAD 契約）。別所の checkout が通ると HEAD 計測として
+# 公開される結果の出所が崩れるため、パス（正規化後）と HEAD sha の双方を計測前に fail-closed で照合する。
 SCRIPT_REPO_HEAD_SHA="$(git -C "$SCRIPT_DIR/../../.." rev-parse HEAD 2>/dev/null || echo unknown)"
 FACADE_HEAD_SHA="$(git -C "$AB_PATCH_FACADE_PATH" rev-parse HEAD 2>/dev/null || echo unknown)"
 EXPECTED_FACADE_PATH="$(cd "$SCRIPT_DIR/../../../crates/facade" 2>/dev/null && pwd -P || echo unknown)"
@@ -75,8 +74,8 @@ if [[ "$EXPECTED_FACADE_PATH" == "unknown" || "$ACTUAL_FACADE_PATH" != "$EXPECTE
   exit 1
 fi
 
-# codex-review 指摘（PR #2463 P1）: HEAD sha とパスの照合だけでは作業ツリー・index の未コミット変更
-# （crates/facade 等）を検出できず、別コードの計測結果が HEAD の結果として manifest に記録される。
+# HEAD sha とパスの照合だけでは作業ツリー・index の未コミット変更（crates/facade 等）を検出できず、
+# 別コードの計測結果が HEAD の結果として manifest に記録される。
 # 計測前に tracked ファイルの作業ツリー・index が HEAD と一致し、計測対象コード（crates/・Cargo.*）に
 # 未追跡ファイルも無いことを確認し、差異があれば fail-closed で停止する（submodule は対象外）。
 REPO_ROOT="$SCRIPT_DIR/../../.."
@@ -90,8 +89,7 @@ if [[ -n "$(git -C "$REPO_ROOT" ls-files --others --exclude-standard -- crates C
   exit 1
 fi
 
-# Metal 版（#2112）由来の codex-review 指摘（PR #2456）: RULE.txt は 5 round 固定で、
-# 後段 compare_gemm_ab.py も各セル 5 件を要求する。5 以外は判定不能な出力を
+# RULE.txt は 5 round 固定で、後段 compare_gemm_ab.py も各セル 5 件を要求する。5 以外は判定不能な出力を
 # 生むため、計測開始前に fail-closed で拒否する（環境変数での上書きも 5 のみ許可）。
 AB_ROUNDS=${AB_ROUNDS:-5}
 if [[ "$AB_ROUNDS" != "5" ]]; then
@@ -115,7 +113,7 @@ OUT_AFTER="results/raw/results-dgx-readback-default-confirm-${LABEL}-after.jsonl
 SKIP="results/raw/skipped-dgx-readback-default-confirm-${LABEL}.log"
 MANIFEST="results/raw/manifest-dgx-readback-default-confirm-${LABEL}.json"
 UNDETERMINED="results/raw/readback-default-confirm-${LABEL}.undetermined.txt"
-# codex-review 指摘（PR #2463 P1）: 判定レポートの衝突は計測・公開後ではなく計測前に検出する
+# 判定レポートの衝突は計測・公開後ではなく計測前に検出する
 # （公開後に停止すると判定レポートを作れない結果だけが残る）。下の一括検査に含める。
 REPORT="results/raw/compare-readback-default-confirm-${LABEL}.md"
 if [[ -L results || -L results/raw ]]; then
@@ -131,8 +129,7 @@ MANIFEST_TMP="${MANIFEST}.tmp"
 GATE_LOG="results/raw/gate-readback-default-confirm-${LABEL}.log"
 UPTIME_SAMPLER_LOG="results/raw/uptime-readback-default-confirm-${LABEL}.log"
 
-# Metal 版（#2112）由来の codex-review 指摘（PR #2456 P0）: 全出力（正規パス・一時ファイル・
-# 各ログ・undetermined マーカー）は既存パス・シンボリックリンク（dangling 含む）を
+# 全出力（正規パス・一時ファイル・各ログ・undetermined マーカー）は既存パス・シンボリックリンク（dangling 含む）を
 # 拒否し、排他作成（noclobber = O_EXCL）でのみ作る。`: >` は既存リンクをたどって
 # リンク先を切り詰めうるため使わない。上書き禁止・run 差し替え禁止（RULE.txt）。
 reject_existing() { # reject_existing <path>
@@ -212,11 +209,9 @@ if [[ "$AB_LOAD_GATE_MODE" != "exclusive" && "$AB_LOAD_GATE_MODE" != "record_onl
 fi
 
 # `AB_LOAD_GATE_MAX_LOAD1`（環境変数から利用者が上書き可能な専有ゲート
-# 閾値）が有限の正数であることを事前検証する（codex-review 指摘・PR
-# #1493 スレッド 2: 未検証のまま awk の数値コンテキストへ渡すと不正値
+# 閾値）が有限の正数であることを事前検証する（未検証のまま awk の数値コンテキストへ渡すと不正値
 # 〈空文字・非数値・負数〉が暗黙に 0 または文字列比較として扱われ、
-# `l1 < t` が常に真になり load1=14.64 のような高負荷でも専有ゲートが
-# 誤って通過しうる。`load1_is_valid` は 0 を許容するため使い回さず、
+# `l1 < t` が常に真になり高負荷でも専有ゲートが誤って通過しうる。`load1_is_valid` は 0 を許容するため使い回さず、
 # 閾値専用に厳密な正数〈> 0〉検証を行う）。不正値では即座に fail-closed
 # で終了する（再試行ループへは入らない）。
 if ! awk -v t="$AB_LOAD_GATE_MAX_LOAD1" 'BEGIN{exit !(t ~ /^[0-9]+(\.[0-9]+)?$/ && t + 0 > 0)}'; then
@@ -224,7 +219,7 @@ if ! awk -v t="$AB_LOAD_GATE_MAX_LOAD1" 'BEGIN{exit !(t ~ /^[0-9]+(\.[0-9]+)?$/ 
   exit 1
 fi
 
-# Metal 版（#2112）由来の codex-review 指摘（PR #2456）: RULE.txt の正式系列は
+# RULE.txt の正式系列は
 # 「load1 < 1.0 かつ GPU 使用率 0% を 3 サンプル連続」で固定されている。exclusive（正式系列）で
 # 閾値を環境変数から変えると判定前提が崩れるため、1.0 以外は fail-closed で拒否する。
 # 別閾値で試す場合は record_only（非正式系列＝ADOPT 不可・undetermined）を使い、
@@ -235,7 +230,7 @@ if [[ "$AB_LOAD_GATE_MODE" == "exclusive" ]] \
   exit 1
 fi
 
-# codex-review 指摘（PR #2463）: RULE.txt の正式系列は試行条件（最大 10 試行・初回待機 60 秒
+# RULE.txt の正式系列は試行条件（最大 10 試行・初回待機 60 秒
 # ×1.5 倍）も事前固定である。環境変数で試行回数・待機を変えると事前固定を超えて待てるため、
 # exclusive では固定値以外を fail-closed で拒否する。別値は record_only（非正式）で使う
 # （record_only は待機・リトライ自体を行わないため値は参考記録のみ）。
@@ -248,8 +243,7 @@ fi
 load1_now() {
   # `uptime` の失敗（コマンド自体の異常終了）／出力形式の不一致は
   # 空文字を返す（呼び出し側 `wait_for_exclusive_gate` が非数値・空文字
-  # を「取得失敗」として fail-closed に扱う契約。codex-review 指摘・
-  # PR #1493 P1: 空文字を awk の数値コンテキストへそのまま渡すと 0 扱い
+  # を「取得失敗」として fail-closed に扱う契約。空文字を awk の数値コンテキストへそのまま渡すと 0 扱い
   # されて閾値未満と誤判定され、専有ゲートが誤通過しうる）。
   local raw parsed
   if ! raw="$(uptime 2>/dev/null)"; then
@@ -263,8 +257,8 @@ load1_now() {
   printf '%s' "$parsed"
 }
 
-# `load1_now` が返した文字列が非負の有限数値であることを検証する
-# （codex-review 指摘・PR #1493 P1）。`awk` の数値コンテキストは非数値
+# `load1_now` が返した文字列が非負の有限数値であることを検証する。
+# `awk` の数値コンテキストは非数値
 # 文字列を暗黙に 0 として扱うため、専有ゲートの比較へ渡す前に本関数で
 # 明示的に弾く。
 # GPU 使用率（%）を返す。取得失敗・非数値は空文字（呼び出し側が fail-closed に扱う）。
@@ -341,8 +335,7 @@ record_only_gate_note() {
   l1="$(load1_now)"
   create_excl "$gate_log" || return 1
   # `wait_for_exclusive_gate` と同じく `load1_is_valid` で数値妥当性を
-  # 検証してから記録する（codex-review 指摘・PR #1493 P1 と同型の懸念:
-  # `uptime` の出力形式が想定外の場合 `load1_now` が非数値をそのまま
+  # 検証してから記録する（`uptime` の出力形式が想定外の場合 `load1_now` が非数値をそのまま
   # 返しうるため、無検証でログへ書くと後続の集計・判定を誤誘導しうる）。
   if ! load1_is_valid "$l1"; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) mode=record_only load1_invalid=${l1:-<empty>}（専有ゲート要件なし。イシュー #1520・ルート #1519）" | tee -a "$gate_log"
@@ -424,7 +417,7 @@ if [[ "$SOURCE_DESC" != "path:${AB_PATCH_FACADE_PATH}" ]]; then
   exit 1
 fi
 
-# Metal 版（#2112）由来の codex-review／Bugbot 指摘（PR #2456）: 結果一時ファイルは
+# 結果一時ファイルは
 # 入力検証・専有ゲート・ビルド・解決元検証がすべて通った後（計測開始直前）に
 # 排他作成する。検証・ビルド失敗で残骸を残し同一 LABEL の再試行が
 # reject_existing で塞がれるのを防ぐ。
@@ -615,7 +608,7 @@ if [[ "$ANY_FAILED" -eq 0 ]]; then
   echo "done. results in $OUT_BEFORE / $OUT_AFTER ; manifest in $MANIFEST"
   # 確認計測（判定なし）: 5 run 中央値の ratio・run 内比・checksum を summarize_readback_confirm.py で
   # 表にするだけ（compare_gemm_ab.py は gemm・train・infer 混在 JSONL と N=256／512 を含む集合を
-  # 扱えないため使わない。2026-10-24 の初回実測で判明）。性能の判定語は出力・記録に使わない。
+  # 扱えないため使わない）。性能の判定語は出力・記録に使わない。
   {
     python3 -I summarize_readback_confirm.py "$OUT_BEFORE" "$OUT_AFTER"
   } | write_excl "$REPORT"

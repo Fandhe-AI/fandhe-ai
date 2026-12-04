@@ -29,10 +29,8 @@ if [[ -z "$LABEL" || ! "$LABEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
   exit 1
 fi
 
-# イシュー #1438 P0 是正（codex-review 指摘 PRRT_kwDOTuUCJc6gH59Q）に加え
-# PR #1452 codex-review P1 是正（PRRT_kwDOTuUCJc6gIbMM）: `run_all.sh` と
-# 同じ理由で `GEMM_GATE_PATCH_FACADE_PATH`（任意。`crates/facade` への
-# path patch）を導入した。承認ピン `fandhe-ai =0.15.0`（v0.15.0）への更新後
+# `run_all.sh` と同じ理由で `GEMM_GATE_PATCH_FACADE_PATH`（任意。`crates/facade` への
+# path patch）を受け付ける。承認ピン `fandhe-ai =0.15.0`（v0.15.0）への更新後
 # も参考系列（HEAD ソース）計測用として維持し、未指定時は registry 解決
 # （承認ピン）のまま通常ビルドする。
 
@@ -52,8 +50,7 @@ mkdir -p results/raw
 : > "$OUT"
 : > "$SKIP"
 
-# PR #1452 codex-review P2 指摘（PRRT_kwDOTuUCJc6gKI3z）: `run_all.sh` と
-# 同じ理由で、`GEMM_GATE_PATCH_FACADE_PATH` 指定時は path patch 付きで
+# `run_all.sh` と同じ理由で、`GEMM_GATE_PATCH_FACADE_PATH` 指定時は path patch 付きで
 # `cargo build` するため、`bench_fandhe_lock_restore.sh`（#1487 で
 # `bench_fandhe_pin_guard.sh` から分離）共有のバックアップ・復元 EXIT
 # trap（`run_ab_gemm_metal.sh` と同一設計）で workspace の `Cargo.lock`
@@ -109,8 +106,7 @@ run bench-fandhe train cuda 64 reuse --phases
 echo "done. results in $OUT ; failures (if any) in $SKIP"
 
 # fail-closed（AGENTS.md）: fresh/reuse や --phases の一部が失敗した不完全な
-# 計測を、呼び出し元（実行者・CI 相当）が成功と誤判定しないよう非 0 終了する
-# （github-actions[bot] レビュー指摘。PR #1088）。
+# 計測を、呼び出し元（実行者・CI 相当）が成功と誤判定しないよう非 0 終了する。
 if [[ "$ANY_FAILED" -gt 0 ]]; then
   echo "FAILED: $ANY_FAILED run(s) failed; see $SKIP" >&2
   exit 1

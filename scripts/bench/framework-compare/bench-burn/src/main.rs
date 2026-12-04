@@ -89,7 +89,7 @@ fn precision_class(device: &str) -> PrecisionClass {
 
 fn run_gemm<B: Backend>(cli: &Cli, dev: &B::Device) -> Result<(), Box<dyn std::error::Error>> {
     let n = cli.size;
-    // イシュー #970 codex-review 指摘（PR #978・P1）: `n * n`（要素数）を
+    // `n * n`（要素数）を
     // 入力ベクタ生成前に `gemm_element_count` で検証する（`--size` は
     // 未検証な CLI 入力であり、無検証の乗算は debug で panic・release では
     // wrap した長さで確保・使用してしまう）。
@@ -107,7 +107,7 @@ fn run_gemm<B: Backend>(cli: &Cli, dev: &B::Device) -> Result<(), Box<dyn std::e
     let mut cs = 0.0;
     let mut parity: Option<ParityStats> = None;
 
-    // イシュー #965 codex-review 指摘: cs は毎反復上書きされるため、ループ後に
+    // cs は毎反復上書きされるため、ループ後に
     // 最後の値だけを検査すると途中反復が縮退（全ゼロ/非有限）していても
     // 最終反復が正常なら見逃す。壊れた計算の実行時間を性能値として記録しない
     // 契約（`.claude/rules/security.md` A08）を反復単位で満たすため、
@@ -159,7 +159,7 @@ fn run_gemm<B: Backend>(cli: &Cli, dev: &B::Device) -> Result<(), Box<dyn std::e
         mode: "fresh",
         init_s: None,
         parity,
-        // codex-review 指摘（PR #1091・P1）: burn 0.21 の CUDA バックエンドは
+        // burn 0.21 の CUDA バックエンドは
         // 常時 TF32（`validate_unsupported_flags` のコメント・
         // `burn-cuda-tf32.md` 参照）で FP32 厳密経路を持たないため、
         // device が cuda の行は `tf32: true` として記録する（CPU/Metal は
@@ -280,7 +280,7 @@ fn run_train<B: AutodiffBackend>(
         mode: "fresh",
         init_s: None,
         parity: None,
-        // codex-review 指摘（PR #1091・P1）: burn 0.21 の CUDA バックエンドは
+        // burn 0.21 の CUDA バックエンドは
         // 常時 TF32（`validate_unsupported_flags` のコメント・
         // `burn-cuda-tf32.md` 参照）で FP32 厳密経路を持たないため、
         // device が cuda の行は `tf32: true` として記録する（CPU/Metal は
@@ -334,7 +334,7 @@ fn run_infer<B: Backend>(cli: &Cli, dev: &B::Device) -> Result<(), Box<dyn std::
         mode: "fresh",
         init_s: None,
         parity: None,
-        // codex-review 指摘（PR #1091・P1）: burn 0.21 の CUDA バックエンドは
+        // burn 0.21 の CUDA バックエンドは
         // 常時 TF32（`validate_unsupported_flags` のコメント・
         // `burn-cuda-tf32.md` 参照）で FP32 厳密経路を持たないため、
         // device が cuda の行は `tf32: true` として記録する（CPU/Metal は
@@ -442,8 +442,7 @@ fn validate_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn std::error::Error
     // runtime トグル）も fandhe-ai 固有の opt-in API
     // （`set_metal_split_k_gemm_enabled`）を指す概念であり、burn には
     // 対応する公開 API が存在しない。`--managed`／`--graph` と同型の
-    // allowlist 方式で常に拒否する（codex-review 指摘・PR #1546:
-    // 共通パーサーがこのフラグを受理しても、burn 側で拒否しなければ
+    // allowlist 方式で常に拒否する（共通パーサーがこのフラグを受理しても、burn 側で拒否しなければ
     // フラグを無視したまま通常計測してしまう）。
     if cli.metal_split_k.is_some() {
         return Err(
@@ -593,7 +592,7 @@ mod tests {
         assert!(validate_unsupported_flags(&base_cli(false)).is_ok());
     }
 
-    /// イシュー #1545（codex-review 指摘・PR #1546）: `--metal-split-k`
+    /// `--metal-split-k`
     /// は fandhe-ai 固有の opt-in であり burn には対応する公開 API が
     /// 存在しないため、`--graph` と同様に常に MEASURE_ERROR で拒否
     /// されることを確認する。

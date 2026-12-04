@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # イシュー #3226: eager matmul 結果の自動解放（`crates/autodiff/src/eager_release.rs`）の A/B。
-# reuse が fresh より遅い逆転（#3187 で原因確定）を是正する機構の before（既定 OFF）/ after
-# （`EAGER_MATMUL_RELEASE_DEFAULT_ENABLED` 1 行を true にした計測専用 checkout）を、
+# before（既定 OFF）/ after（`EAGER_MATMUL_RELEASE_DEFAULT_ENABLED` 1 行を true にした計測専用 checkout）を、
 # 事前登録規則（`docs/perf/logs/cpu-gemm-reuse-release-3226/RULE.txt`）どおりに 5 round 測る。
-# GB10 と Mac mini の両機体で共用し、`AB_PROFILE=gb10|macmini` でセル構成を切り替える
-# （thread-policy A/B〈#3178〉・gb10 affinity A/B〈#2117〉の派生。PyTorch の腕は RULE に無いため外した）。
+# GB10 と Mac mini で共用し、`AB_PROFILE=gb10|macmini` でセル構成を切り替える。
 #   gb10    : gemm N=256/512/1024/2048/4096 と train／infer（size=64）の fresh/reuse（14 セル。
 #             N=4096 は非処置のガードセル）。load1 < 1.0。compare は `--sizes affinity`
 #   macmini : gemm N=256/512/1024/2048 と train／infer の fresh/reuse（12 セル）。load1 < 3.0。
@@ -13,17 +11,14 @@
 # macOS 標準の bash 3.2 で動くこと（変数は ${VAR} 形式・mapfile／連想配列を使わない・jq に依存しない）。
 # 実行手順: `docs/perf/logs/cpu-gemm-reuse-release-3226/README.md`。
 #
-# イシュー #4158（サイズゲート付き eager release の GB10 A/B）: `AB_ISSUE=4158` で RULE・ファイル名
-# 接頭辞・セル構成を切り替える（既定 3226 の動作は不変）。4158 は gb10 限定で、診断経路
-# （`--diag-legacy-tape-reuse`。eager release の機構が届く旧条件）のセルを足し、round ごとに
-# GPU compute プロセス 0 件（`nvidia-smi --query-compute-apps`）を専有ゲートに加える。
+# `AB_ISSUE=4158`（サイズゲート付き eager release の GB10 A/B）: RULE・ファイル名接頭辞・セル構成を
+# 切り替える（既定 3226 の動作は不変）。gb10 限定。診断経路（`--diag-legacy-tape-reuse`）のセルを足し、
+# round ごとに GPU compute プロセス 0 件（`nvidia-smi --query-compute-apps`）を専有ゲートに加える。
 # 手順: `docs/perf/logs/cpu-gemm-reuse-release-sizegate-4158/README.md`。
-#
-# イシュー #4159（同じサイズゲートの Mac mini 非後退 A/B）: `AB_ISSUE=4159` は macmini 限定で、
-# 4158 と同じ腕（before=main／after=同一コミットで `EAGER_MATMUL_RELEASE_DEFAULT_ENABLED` 1 行のみ true）
-# に診断経路セルを足す。N=4096 は Mac mini のプロファイルに無い（32 MiB 超は after でも解放されず
-# 構造上 A/A のため）。nvidia-smi の専有ゲートは適用しない（Mac mini に無い）。
-# 判定は judge の `--rule-set 4159`（終了コード 0=NONREGRESS 1=REGRESS 2=undetermined）。
+# `AB_ISSUE=4159`（同じサイズゲートの Mac mini 非後退 A/B）: macmini 限定。4158 と同じ腕に診断経路セルを足す。
+# N=4096 は Mac mini のプロファイルに無い（32 MiB 超は after でも解放されず構造上 A/A のため）。
+# nvidia-smi の専有ゲートは適用しない（Mac mini に無い）。判定は judge の `--rule-set 4159`
+# （終了コード 0=NONREGRESS 1=REGRESS 2=undetermined）。
 # 手順: `docs/perf/logs/cpu-gemm-reuse-release-sizegate-macmini-4159/README.md`。
 #
 # 呼び出し例（専有ゲートは機体ごとの規則閾値）:
@@ -180,7 +175,7 @@ fi
 
 
 # A/B 両 checkout が「同一コミット・after は定数 1 行のみ差分」であることをビルド前に
-# 検証する（fail-closed。PR #2448 codex 指摘）。別コミット・他変更を含む checkout での
+# 検証する（fail-closed）。別コミット・他変更を含む checkout での
 # 計測を防ぐ。
 verify_no_untracked_build_inputs() { # verify_no_untracked_build_inputs <arm> <root>
   local arm=$1 root=$2 untracked ignored_hits
@@ -233,7 +228,7 @@ verify_same_commit_and_diff() {
   # 未追跡・gitignore 済みのビルド影響ファイル（`.cargo/config.toml`・
   # `rust-toolchain*`・追加 `.rs`／`Cargo.*`／`build.rs` 等）は tracked diff で検出できず、
   # 「同一コミットで定数 1 行のみ差」の事前宣言を破るため、両 checkout で検出して停止する
-  # （fail-closed。PR #2448 codex P1 指摘）。
+  # （fail-closed）。
   verify_no_untracked_build_inputs "before" "$before_root"
   verify_no_untracked_build_inputs "after" "$after_root"
   names="$(git -C "$after_root" diff --name-only HEAD)"
@@ -434,7 +429,7 @@ BIN_AFTER="$OUT/bench-fandhe-${TAG}-after-${LABEL}"
 
 # セル（arm × task × mode）の JSONL 行数を数える。読み取り不能は空文字（呼び出し側が
 # 不足扱いにする）。round 対応（各 round で各セル +1 行）の検証と、比較前の
-# 5 件検証で共用する（PR #2448 codex P1 指摘）。
+# 5 件検証で共用する。
 # gemm は size ごとに別セルのため、第 4 引数 size を指定した場合はその size に限って数える
 # （省略時は size を問わない。train／infer は単一形状）。
 count_cell_rows() { # count_cell_rows <arm> <task> <mode> [size] -> 行数 | (空)
@@ -494,7 +489,7 @@ run_pair() { # run_pair <round> <task> <mode> [size]
 LOAD_GATE=${AB_LOAD_GATE:-${RULE_LOAD_GATE}}
 # RULE.txt が正式系列の条件とする閾値は 3.0 固定。AB_LOAD_GATE で緩和した系列は
 # 「通過」と記録せず、適用閾値とともに参考系列（reference）としてログへ明記する
-# （PR #2016 codex-review 指摘。事前登録規則とログの通過判定を一致させる）。
+# （事前登録規則とログの通過判定を一致させる）。
 if [[ ! "$LOAD_GATE" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   echo "error: AB_LOAD_GATE must be numeric (got: $LOAD_GATE)" >&2
   exit 1
@@ -504,8 +499,7 @@ if [[ "$(awk -v a="$LOAD_GATE" -v r="$RULE_LOAD_GATE" 'BEGIN{print (a==r)?1:0}')
   GATE_SERIES=reference
 fi
 # report-only（機構発火を assert しない疎通確認）は閾値が 3.0 でも正式系列にしない。
-# RULE.txt: 機構発火の確認を経ない系列は正式判定の対象外。series は smoke に固定する
-# （PR #2464 codex P1 指摘）。
+# RULE.txt: 機構発火の確認を経ない系列は正式判定の対象外。series は smoke に固定する。
 if [[ "$PRECHECK" == report-only ]]; then
   GATE_SERIES=smoke
 fi
@@ -594,11 +588,10 @@ done
 
 
 # 比較レポート・エラーログの名前にも LABEL を含め、別 LABEL の再実行が前系列の
-# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持。
-# PR #2016 codex-review 指摘）
+# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持）
 # 比較前に全セル（arm × task × mode）がちょうど ROUNDS 件であることを検証する。
 # 不足・過剰があれば当該 task は判定不能として比較へ進まず非ゼロ終了する
-# （少標本の中央値で非後退判定が出るのを防ぐ。PR #2448 codex P1 指摘）。
+# （少標本の中央値で非後退判定が出るのを防ぐ）。
 for task in $TASK_FILES; do
   CELLS_OK=1
   rtask="${task%diag}"
@@ -632,7 +625,7 @@ for task in $TASK_FILES; do
   # ADOPT／REJECT に数えず停止）。compare_gemm_ab.py --require-checksum-exact は性能後退と
   # checksum 不一致を同じ終了コード 3 で返し区別できないため、比較の前に JSONL から
   # セル（mode × size）ごとに before・after 全行の checksum が数値かつ完全一致であることを
-  # 確認し、不一致・欠損・検査不能なら比較へ進まず FAIL として停止する（fail-closed。PR #2451 codex P1 指摘）。
+  # 確認し、不一致・欠損・検査不能なら比較へ進まず FAIL として停止する（fail-closed）。
   CK_BAD="$(python3 -c '
 import json, sys
 dev = sys.argv[1]
@@ -687,8 +680,8 @@ print("mismatch:" + ", ".join(mismatch))
   # （evaluate_cell の status != ok・欠測セル・per-run 比の算出不能はいずれも 3 に畳まれる）。
   # checksum は上で独立確認済み。3 を無条件に REJECT 相当の正常判定として扱うと RULE.txt が
   # 区別する undetermined を REJECT と誤認するため、比較レポートのセル別状態を検査し、
-  # 「判定不能」行があれば性能判定とは独立に undetermined として記録し非ゼロ終了へ伝播する
-  # （PR #2464 codex P1 指摘）。2 = 入力不正・空データ、それ以外（python 起動失敗等）は
+  # 「判定不能」行があれば性能判定とは独立に undetermined として記録し非ゼロ終了へ伝播する。
+  # 2 = 入力不正・空データ、それ以外（python 起動失敗等）は
   # 比較処理自体の失敗であり、判定結果と区別して非ゼロ終了へ伝播する。
   echo "compare task=$task exit=$COMPARE_EXIT" | tee -a "$OUT/compare-exit-${TAG}-${DEVICE}-${LABEL}.log"
   case "$COMPARE_EXIT" in

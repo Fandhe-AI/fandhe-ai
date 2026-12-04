@@ -1,42 +1,29 @@
 #!/usr/bin/env bash
-# イシュー #1590: CUDA GEMM VJP 専用 NT／TN 転置入口（#1214。マージ
-# コミット `ab0b77d0`）の train fresh／reuse A/B。
+# イシュー #1590: CUDA GEMM VJP 専用 NT／TN 転置入口（#1214。マージコミット `ab0b77d0`）の
+# train fresh／reuse A/B。
 #
-# 既存の `run_ab_resident_grad_cuda.sh`／`run_ab_infer_chain_cuda.sh` は
-# 「単一チェックアウト（本ブランチ HEAD）の bench-fandhe ハーネスへ
-# `crates/facade` だけを before／after 2 本 path patch する」方式だが、
-# 本イシューは HEAD のハーネスが #1214 マージ直前の facade（旧 API 集合）
-# ではビルド不能（後発 API 呼び出しを含むため）なので採用しない。
-# 代わりに **before／after それぞれ独立に丸ごと展開したツリー**
-# （`git archive 82058501` 相当／`git archive ab0b77d0` 相当。#1214
-# マージ直前の main／マージコミット自身）を受け取り、各ツリー**自身の**
-# `scripts/bench/framework-compare/` 配下で `cargo build` を実行する
-# （ハーネスと facade が常に同一ツリー由来＝バージョン不整合が起きない）。
-# その上で `crates/facade` への `[patch.crates-io.fandhe-ai]` path patch
-# （同一ツリー内の facade を指す。CLI `--config` のみ・非コミット）を使い、
-# ツリー内の `bench-fandhe`（registry 版 `fandhe-ai =0.6.0` 依存）を
-# ツリー内 facade ソースへ差し替えてビルドする（既存 run_ab_*.sh と同じ
-# 目的の patch だが、対象が「本リポジトリ」ではなく「各アームのツリー」
-# である点が異なる）。
+# `run_ab_resident_grad_cuda.sh`／`run_ab_infer_chain_cuda.sh` の「単一チェックアウトの bench-fandhe
+# ハーネスへ `crates/facade` だけを 2 本 path patch する」方式は、HEAD のハーネスが #1214 直前の
+# facade（旧 API 集合）ではビルド不能（後発 API 呼び出しを含む）のため使えない。代わりに
+# **before／after それぞれ独立に丸ごと展開したツリー**（`git archive 82058501`＝#1214 マージ直前の main／
+# `git archive ab0b77d0`＝マージコミット）を受け取り、各ツリー**自身の**
+# `scripts/bench/framework-compare/` 配下で `cargo build` する（ハーネスと facade が同一ツリー由来）。
+# 同一ツリー内の facade を指す `[patch.crates-io.fandhe-ai]` path patch（CLI `--config` のみ・非コミット）で
+# ツリー内 `bench-fandhe`（registry 版 `fandhe-ai =0.6.0` 依存）をツリー内 facade ソースへ差し替える。
 #
-# 本スクリプト自身（このファイル・`compare_gemm_ab.py` 等）は **この
-# リポジトリ（呼び出し元ツリー）の framework-compare を一切 cargo で
-# ビルド・実行しない**（`cd "$(dirname "$0")"` はしない。build_arm は
-# 各アームのツリーへ `cd` してから cargo を実行し、その場でも同様に
-# `[patch]` は CLI 引数のみで manifest／lock へは書かない）。これにより
-# 本リポジトリの `scripts/bench/framework-compare/Cargo.lock`（承認済み
-# ピン。deps-policy.md 第 9 区分）は本スクリプトの実行では一切書き換わら
-# ず、`check_framework_compare` の fail-closed 契約検査を迂回しない。
-# `compare_gemm_ab.py` による判定のみ、このリポジトリ（呼び出し元）の
-# コピーを使う（JSONL の読み取りのみで cargo を要さないため安全）。
+# 本スクリプト自身は呼び出し元リポジトリの framework-compare を cargo でビルド・実行しない
+# （`cd "$(dirname "$0")"` はしない。build_arm は各アームのツリーへ `cd` してから cargo を実行し、
+# `[patch]` は CLI 引数のみで manifest／lock へ書かない）。このため呼び出し元の
+# `scripts/bench/framework-compare/Cargo.lock`（承認済みピン。deps-policy.md 第 9 区分）は書き換わらず、
+# `check_framework_compare` の fail-closed 契約検査を迂回しない。
+# `compare_gemm_ab.py` による判定のみ呼び出し元のコピーを使う（JSONL の読み取りのみで cargo 不要）。
 #
-# 呼び出し例（GB10 実機。ユーザー承認・別セッション）:
+# 呼び出し例（GB10 実機）:
 #   AB_BEFORE_TREE=/home/<user>/work/rust-ai-library-1590-before \
 #   AB_AFTER_TREE=/home/<user>/work/rust-ai-library-1590-after \
 #     bash scripts/bench/framework-compare/run_ab_vjp_transposed_cuda.sh 1590
 #
-# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ
-# 記録・非 0 終了。security.md A08）。
+# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ記録・非 0 終了。security.md A08）。
 set -u
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -86,7 +73,7 @@ validate_tree() {
 }
 validate_tree AB_BEFORE_TREE "${AB_BEFORE_TREE:-}"
 validate_tree AB_AFTER_TREE "${AB_AFTER_TREE:-}"
-# Cursor Bugbot 指摘（イシュー #1590 PR #1812）: 末尾スラッシュを含む絶対パスを
+# 末尾スラッシュを含む絶対パスを
 # そのまま使うと、後段の `cargo tree` ハードゲート（`${tree}/crates/facade`
 # パターン）が二重スラッシュを要求してしまい、`fandhe-ai` が実際には正しく
 # 解決できているのに不一致で誤って中断しうる。ここで正規化しておく。
@@ -99,7 +86,7 @@ SKIP="$OUT/skipped-dgx-vjp-transposed-ab-${LABEL}.log"
 : > "$SKIP"
 ANY_FAILED=0
 
-# codex-review 指摘（イシュー #1590 PR #1812）: 同一 LABEL で再実行した
+# 同一 LABEL で再実行した
 # 場合、上記 JSONL（`results-*-${LABEL}-*.jsonl`）は毎回初期化される一方、
 # 最終判定レポート `compare-train-${LABEL}-{fresh,reuse}.md` は末尾の
 # `compare_gemm_ab.py` 呼び出し成功時にしか書き換わらない。そのため
@@ -152,7 +139,7 @@ build_arm() { # build_arm <arm> <tree>
   # #1166 事故対応と同型のハードゲート: `cargo tree` で `fandhe-ai` が
   # このツリー自身の path-patched facade へ実際に解決されていることを
   # 確認する（別ツリーの facade を誤って参照していないことの検証）。
-  # codex-review／Bugbot 指摘（イシュー #1590 PR #1812）: `$tree` は
+  # `$tree` は
   # 未信頼な絶対パス（正規表現メタ文字・末尾スラッシュを含みうる）の
   # ため、そのまま `grep -E` パターンへ埋め込まず ERE メタ文字を
   # エスケープしてリテラル一致させる（誤って不一致になり、正しく解決
@@ -183,7 +170,7 @@ cat "$OUT"/tree-*-"${LABEL}".txt
 BIN_BEFORE="$OUT/bench-fandhe-before-${LABEL}"
 BIN_AFTER="$OUT/bench-fandhe-after-${LABEL}"
 
-# codex-review 指摘（イシュー #1590 PR #1812）: 両腕のリリースビルド
+# 両腕のリリースビルド
 # （上記 `build_arm` 2 回）は数分規模の CPU 負荷を伴い、`orchestrate.sh`
 # が計測開始「前」に確認した専有ゲート（1 分 load average < 1.0 かつ
 # `utilization.gpu == 0 %`）の前提を、計測ループ開始時点では保証しない
