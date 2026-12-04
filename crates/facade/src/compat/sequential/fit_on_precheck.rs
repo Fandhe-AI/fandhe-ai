@@ -5,11 +5,12 @@
 //! - 層の許可リスト判定: 段階 1 の表（Linear と ReLU・Sigmoid・Tanh・GELU）以外を
 //!   `BackendError::Unsupported` で拒否し、通る場合は Linear ごとの結線計画
 //!   （[`FitOnLayerPlan`]）を返す。`LayerSpec` を `_` 腕なしの網羅 match で分類するため、
-//!   新しい層を足すとここがコンパイルエラーになる（`contains_resident_unsupported_layer`
-//!   は拒否リスト方式で素通りがあるため、多層防御の併用にとどめる）。
+//!   新しい層を足すとここがコンパイルエラーになり、判定の更新が強制される（許可リスト方式。
+//!   `contains_resident_unsupported_layer` は拒否リスト方式で素通りがあるため、多層防御の
+//!   併用にとどめる）。
 //! - 常駐チェーンの静的検証（[`FitOnLayerPlan::check_chain_static`]）: `plan_train_chain` が
 //!   データを見ずに `Unsupported` にする条件（末尾以外に活性化がない中間 Linear・最終出力幅 0）を、
-//!   autodiff の同じ述語（`check_chain_static_layout`）で判定する。
+//!   autodiff の同じ述語（`check_chain_static_layout`）で判定する。述語が 1 か所のため両者は食い違わない。
 //! - eval 経路（検証データ）の静的判定: `build_device_chain_steps` 相当の条件を store なしで判定する。
 //!   E1 は恒等層（p = 0 の Dropout 系）を除いた計画を検査するため `Linear → Dropout(0)` を通すが、
 //!   既存ビルダーは元の層列を見て `None` を返す。計画は GPU の検証（`fit_on_evaluate`）が
