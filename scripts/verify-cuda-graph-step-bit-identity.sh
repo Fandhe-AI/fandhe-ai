@@ -19,9 +19,7 @@
 # 検証する。不一致があれば非ゼロ終了・diff を表示する（fail-closed。CI では実行しない — 実機
 # 〈CUDA〉必須のため通常 CI ジョブの対象外。.claude/rules/ci.md「実機依存」節）。
 #
-# 実行方法（DGX Spark GB10 等 CUDA 実機。docs/real-hardware-verification-env.md の手順に従う。
-# 事前に cargo test --release --no-run でビルド済みにしておくとテスト自体の初回コンパイル待ちを
-# 避けられるが必須ではない）:
+# 実行方法（DGX Spark GB10 等 CUDA 実機。docs/real-hardware-verification-env.md の手順に従う）:
 #
 #   scripts/verify-cuda-graph-step-bit-identity.sh
 #

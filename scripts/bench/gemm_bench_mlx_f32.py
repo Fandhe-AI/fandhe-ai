@@ -9,17 +9,15 @@
 `time.perf_counter()` 中央値）・同一出力形式に揃える
 （`docs/perf/oss-gemm-comparison-baseline.md` 参照）。
 
-## 2 つの計測境界（MLX のユニファイドメモリ特性に関する注記）
+## 2 つの計測境界
 
-MLX はユニファイドメモリ上で動作し、明示的な H2D/D2H コピー API を持たない
-（配置・移動は遅延評価グラフの評価時に処理系が決める）。そのため 2 境界は
-物理コピーの有無ではなく、計測プロトコル上の「同じ操作の反復回数」で近似する:
+MLX はユニファイドメモリ上で動作し、明示的な H2D/D2H コピー API を持たない。
+そのため 2 境界は物理コピーの有無ではなく、計測プロトコル上の反復回数で近似する:
 
 - **デバイス内（prepared 相当）**: `mx.array` 変換をループ外で 1 回だけ行い、
   ループ内は `mx.matmul` + `mx.eval`（完了待ち）のみを計測する。
-- **転送込み（dispatch_auto 相当）**: ループ内で毎回 NumPy 配列から
-  `mx.array(...)` を作り直し、結果を `np.array(c)`（暗黙の同期が走る）で
-  ホスト側へ読み戻すまでを 1 回の計測区間に含める。
+- **転送込み（dispatch_auto 相当）**: ループ内で毎回 `mx.array(...)` を作り直し、
+  `np.array(c)`（暗黙の同期）でホストへ読み戻すまでを 1 回の計測区間に含める。
 
 いずれも MLX 内部のメモリ移動を含みうるため、Rust 側 Metal 実装との対比は
 注記付き参考値として扱う（`docs/perf/oss-gemm-comparison-baseline.md` の計測境界節）。
@@ -27,16 +25,14 @@ MLX はユニファイドメモリ上で動作し、明示的な H2D/D2H コピ�
 ### デバイス内境界の残存非対称性（出力確保コスト）
 
 `measure_device_resident` の `mx.matmul(a, b)` は呼び出しのたびに新しい出力
-配列を生成する（MLX の配列は immutable で、`out=` 相当の API が無く、
-`mx.compile` の donation による再利用は実機未検証のため採用しない）。一方
-`gemm_f32_prepared_bench.rs` は `c_buf` をループ外で 1 回だけ確保する。
-MLX 側にだけ出力確保コストが含まれ、自作実装を相対的に有利に見せうるため、
-直接比較には使わず参考値として扱う（`docs/perf/oss-gemm-comparison-baseline.md`
-§3 の当該行）。
+配列を生成する（MLX の配列は immutable で、`out=` 相当の API が無く、`mx.compile` の donation による再利用は
+実機未検証のため採用しない）。一方 `gemm_f32_prepared_bench.rs` は `c_buf` を
+ループ外で 1 回だけ確保する。MLX 側にだけ出力確保コストが含まれ自作実装を
+相対的に有利に見せうるため、直接比較には使わず参考値とする
+（`docs/perf/oss-gemm-comparison-baseline.md` §3 の当該行）。
 
-本リポジトリの依存ポリシー（`.claude/rules/deps-policy.md`）は MLX を
-許容依存 8 区分に含めない。本スクリプトは `Cargo.toml`／`Cargo.lock` に
-影響しない実機側の一時的な計測手段である（`gemm_bench_torch_mps_f32.py` と同じ位置づけ）。
+依存ポリシー（`.claude/rules/deps-policy.md`）は MLX を許容依存 8 区分に含めない。
+本スクリプトは `Cargo.toml`／`Cargo.lock` に影響しない実機側の一時的な計測手段である。
 
 ## 実行前準備（macOS・Apple Silicon 実機）
 

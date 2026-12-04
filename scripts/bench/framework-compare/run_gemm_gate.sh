@@ -21,7 +21,7 @@
 #     bash run_gemm_gate_metal.sh head-<short sha>
 #
 # バイナリ同一性検証: 引数なし `cargo tree` が Cargo.lock を registry 解決へ暗黙に再ロックし、
-# 後続の計測が意図せず registry 版 binary で走る事故があった
+# 後続の計測が意図せず registry 版 binary で走り得る
 # （`docs/perf/logs/cuda-gemm-candle-gate-1142/env_info.txt`「参考系列ビルドの事故と対処」節）。
 # ラベルだけでは系列を機械的に識別できないため、次の 2 点で対処する:
 #   1. `GEMM_GATE_PATCH_FACADE_PATH` 指定時は、参考系列のビルド（`--config

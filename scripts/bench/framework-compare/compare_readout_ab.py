@@ -6,8 +6,7 @@
 行が run 単位（奇数 run: legacy→borrowed・偶数 run: borrowed→legacy）に交互
 配置で混在する。本ツールはこれを `(task, device, size, mode)` セルごとに
 legacy/borrowed へ分離し、5 回計測中央値の比・checksum 一致（複合判定 +
-完全一致の両方）を報告する。`compare_managed_ab.py` と同型で、判定対象を
-`readout` フィールドへ差し替えたもの。
+完全一致の両方）を報告する。判定対象は `readout` フィールド（`compare_managed_ab.py` と同型）。
 
 対象は device=metal・N ∈ {1024, 2048, 4096}（`docs/perf/
 metal-gemm-candle-gate-remeasurement.md` §11/§14 のゲート判定形状）・
@@ -24,10 +23,9 @@ fail-closed 方針（security.md A08）:
 - checksum が複合判定（`checksum_contract.checksums_match`）を外れれば
   「判定不能」。加えて完全一致（`==`）列を別途表示する
 
-ADOPT／REJECT／undetermined の判定規則（閾値の既定は 1.00 —
-`compare_gemm_ab.py` 既定の 1.05 ではなく、`docs/perf/metal-gemm-candle-
-gate-remeasurement.md` §13.5 が「#1438 判定木 (a) 全 N で after/before <= 1.00」
-の再計測と位置づけていることを継承する）:
+ADOPT／REJECT／undetermined の判定規則（閾値の既定は 1.00。`docs/perf/
+metal-gemm-candle-gate-remeasurement.md` §13.5 の「#1438 判定木 (a) 全 N で
+after/before <= 1.00」に従い、`compare_gemm_ab.py` 既定の 1.05 ではない）:
 - 全 6 セルで `ratio <= threshold` かつ checksum 完全一致・parity 0 fail
   （`parity_fail_count` が全行で `0`。欠損は fail 扱い）
   → ADOPT（`readout_uses_borrowed_view` の Metal 分岐を除去し借用ビュー
