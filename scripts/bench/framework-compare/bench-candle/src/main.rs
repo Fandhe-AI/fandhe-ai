@@ -47,20 +47,12 @@ fn checksum2(t: &Tensor) -> Result<f64, Box<dyn std::error::Error>> {
 }
 
 /// Host-materialize a 2D tensor and return the row-major `Vec<Vec<f32>>`
-/// (forces sync). `run_gemm`（イシュー #970）は checksum に加え要素単位の
-/// 参照比較（`GemmReference::verify`）が必要なため、`checksum2` とは別に
-/// 生の行データを返す readout を用意する（`checksum2` は `run_infer` が
-/// 引き続き使うためシグネチャを変更しない）。
+/// (forces sync). `run_gemm` は checksum に加え要素単位の参照比較
+/// （`GemmReference::verify`）が必要なため、`checksum2`（`run_infer` が使う）とは別に
+/// 生の行データを返す。
 ///
-/// イシュー #970 codex-review 指摘（PR #978）: 以前はここで
-/// `rows.into_iter().flatten().collect::<Vec<f32>>()` により行データを
-/// フラット化していたが、`to_vec2` が既に返す `Vec<Vec<f32>>` に加えて
-/// 新規に O(n^2) の Vec を確保・コピーする分だけ、計測窓内（`elapsed`
-/// 取得前）のコストが従来の `checksum2`（`to_vec2` の結果を
-/// `flat_map`/`iter` で走査するのみ・追加確保なし）より増えてしまう。
-/// フラット化（`GemmReference::verify` が要求する `&[f32]`）は `elapsed`
-/// 取得後に行う（呼び出し元 `run_gemm` 参照）ことで、計測窓内のコストを
-/// `checksum2` と同一に保つ。
+/// フラット化（`verify` が要求する `&[f32]`）は `elapsed` 取得後に呼び出し元が行い、
+/// 計測窓内のコストを `checksum2` と同一に保つ。
 fn readout2(t: &Tensor) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
     Ok(t.to_vec2::<f32>()?)
 }
@@ -98,43 +90,34 @@ fn run_gemm(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    // イシュー #970 codex-review 指摘（PR #978・P1）: `n * n`（要素数）を
-    // 入力ベクタ生成前に `gemm_element_count` で検証する（`--size` は
-    // 未検証な CLI 入力であり、無検証の乗算は debug で panic・release では
-    // wrap した長さで確保・使用してしまう）。
+    // `n * n` は入力生成前に `gemm_element_count` で検証する（`--size` は未検証な CLI 入力で、
+    // 無検証の乗算は debug で panic・release では wrap した長さで確保してしまう）。
     let len = gemm_element_count(n)?;
     let a_host = Xorshift64Star::new(SEED_A).fill_vec(len);
     let b_host = Xorshift64Star::new(SEED_B).fill_vec(len);
-    // イシュー #970: 参照 GEMM は `Tensor::from_vec` が host Vec を消費する
-    // 前に、その clone から計算する（本体の FMA 契約と同じ参照。計測窓の
-    // 外・warmup 前に 1 回だけ）。
+    // 参照 GEMM は `Tensor::from_vec` が host Vec を消費する前に、その clone から
+    // 計算する（本体の FMA 契約と同じ参照。計測窓の外・warmup 前に 1 回だけ）。
     let reference = GemmReference::compute(n, &a_host, &b_host)?;
     let a = Tensor::from_vec(a_host, (n, n), &dev)?;
     let b = Tensor::from_vec(b_host, (n, n), &dev)?;
     let mut checksum = 0.0;
     let mut parity: Option<ParityStats> = None;
 
-    // イシュー #965 codex-review 指摘: checksum は毎反復上書きされるため、
-    // ループ後に最後の値だけを検査すると途中反復の縮退を見逃す。
-    // burn 側の縮退 checksum 遮断（bench-burn/src/main.rs）と対称に、
-    // candle 側でも将来同種の不具合が出た場合に壊れた計算の実行時間を
-    // 性能値として記録しないよう、checksum 計算直後・warmup を含む
-    // 全反復で検査する。
+    // checksum は毎反復上書きされるため、最後の値だけでは途中反復の縮退を見逃す。
+    // 壊れた計算の実行時間を性能値にしないよう、warmup を含む全反復で検査する
+    // （burn 側 bench-burn/src/main.rs と対称）。
     let one = |sync_checksum: &mut f64,
                parity: &mut Option<ParityStats>|
      -> Result<Duration, Box<dyn std::error::Error>> {
         let start = Instant::now();
         let c = a.matmul(&b)?;
-        // sync: materialize result on host and read elements（従来どおり
-        // 計測窓内）。checksum は `checksum2` と同じく `rows` を走査するのみ
-        // で、新規の平坦化 Vec は確保しない（PR #978 codex-review 指摘）。
+        // sync: materialize result on host and read elements（計測窓内）。
+        // checksum は `rows` を走査するのみで、新規の平坦化 Vec は確保しない。
         let rows = readout2(&c)?;
         *sync_checksum = rows.iter().flat_map(|r| r.iter()).map(|&x| x as f64).sum();
         let elapsed = start.elapsed();
         validate_gemm_checksum(*sync_checksum)?;
-        // イシュー #970: 要素単位検証は計測窓の外で行う（O(n^2)。GEMM 自体
-        // の O(n^3) に対する比較コストの混入を避けるため）。行データの平坦化
-        // （`GemmReference::verify` が要求する `&[f32]`）もここで行う。
+        // 要素単位検証（O(n^2)）と行データの平坦化は計測窓の外で行う。
         let out: Vec<f32> = rows.into_iter().flatten().collect();
         let stats = reference.verify(&out)?;
         *parity = Some(match parity.take() {
@@ -224,42 +207,22 @@ fn run_gemm(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// イシュー #1103: `docs/perf/metal-gemm-bottleneck-rediagnosis.md` §7.1 が
-/// 未確定のまま残した「candle 側の転送分離測定」を埋めるタスク。
+/// Metal 限定: 転送込み・転送除外の 2 境界を同一プロセスで測る
+/// （`docs/perf/metal-gemm-bottleneck-rediagnosis.md` §7.1・§4.1・§4.3）。
 ///
-/// fandhe 側（`crates/backend-metal/examples/gemm_bench.rs`）は
-/// `dispatch_auto`（転送込み: 毎反復ホスト→デバイスアップロード＋カーネル
-/// 実行＋readback）と `dispatch_tiled_prepared`（転送除外: バッファを
-/// ループ外で 1 回だけアップロードし、計測対象をディスパッチ〈エンコード＋
-/// コマンドバッファ完了待ち〉のみに絞る）の 2 境界を同一プロセス内で比較
-/// している（同 doc §4.1・§4.3）。本関数はこの 2 境界を candle 側でも
-/// 同一プロセス内で再現し、`gemm_transfer_incl`（転送込み）・
-/// `gemm_transfer_excl`（転送除外）という 2 つの `task` 名の `Record` を
-/// 1 回のプロセス実行で出力する（`run_gemm` の既存 `task: "gemm"` は
-/// 変更しない。既存の候補比較・summarize.py・candle 比ゲート〈#1082〉は
-/// 新 task 名を扱わないため影響しない）。
+/// `task` 名 `gemm_transfer_incl`・`gemm_transfer_excl` の `Record` を 1 回の実行で出力する。
+/// 既存の `task: "gemm"`・summarize.py・candle 比ゲートはこの task 名を扱わない。
 ///
-/// - **転送込み境界**: 計測クロージャ内で `Tensor::from_slice`（A・B の
-///   毎反復アップロード。`&[f32]` 参照を渡すのみでホスト側 clone を
-///   発生させない。fandhe 側 `dispatch_auto`/`dispatch_variant` も
-///   `&[f32]` 参照のみを受け取るため、ここで `Tensor::from_vec` +
-///   事前 `clone()` を使うと candle 側だけに余分な host メモリコピーが
-///   計測窓へ混入し比較の対称性が崩れる。イシュー #1103 Review 指摘）
-///   → `matmul` → `to_vec2` readback を行う。checksum 集計は readback
-///   完了後（計測窓外）で行い、転送除外境界側の計測方針と揃える。
-///   fandhe `dispatch_auto` と同じ境界。
-/// - **転送除外境界**: A・B はループ外で 1 回だけデバイス転送する。
-///   計測クロージャ内は `matmul` と `Device::synchronize()`（candle 0.11
-///   の公開 API。`~/.cargo/registry/.../candle-core-0.11.0/src/device.rs:511`）
-///   のみを計測し、readback は計測窓の外で 1 回行う（fandhe
-///   `dispatch_tiled_prepared` が readback を計測対象に含めないのと同じ
-///   境界）。checksum 検証（縮退遮断・`validate_gemm_checksum`）は両境界
-///   とも実施するが、除外境界側は計測窓外の readback 結果に対して行う。
+/// - **転送込み境界**（fandhe `dispatch_auto` と同じ）: 計測クロージャ内で `Tensor::from_slice`
+///   （A・B を毎反復アップロード）→ `matmul` → `to_vec2` readback。`from_vec` + `clone()` は
+///   candle 側だけに host コピーが混入し対称性が崩れるため使わない。checksum 集計は readback 後（計測窓外）。
+/// - **転送除外境界**（fandhe `dispatch_tiled_prepared` と同じ）: A・B はループ外で 1 回だけ転送し、
+///   計測は `matmul` と `Device::synchronize()` のみ。readback は計測窓外で 1 回行う。
+///   checksum 検証（縮退遮断・`validate_gemm_checksum`）は両境界で実施し、除外境界側は計測窓外の
+///   readback 結果に対して行う。
 ///
 /// `--mode`/`--phases`/`--tf32` は `dispatch` の既存 fail-fast 分岐
-/// （`--mode reuse` 拒否・`--phases` 拒否・`--tf32` は gemm×cuda 限定）を
-/// そのまま適用する（本タスクは metal 限定の追加検証のため、それらの
-/// 分岐を独自に緩めない）。
+/// （`--mode reuse` 拒否・`--phases` 拒否・`--tf32` は gemm×cuda 限定）をそのまま適用する。
 fn run_gemm_transfer_split(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     if cli.device != "metal" {
         return Err(format!(
@@ -287,24 +250,15 @@ fn run_gemm_transfer_split(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
                    parity: &mut Option<ParityStats>|
          -> Result<Duration, Box<dyn std::error::Error>> {
             let start = Instant::now();
-            // 毎反復ホスト→デバイス転送（fandhe dispatch_auto のアップロード
-            // 込み境界と同一）。`Tensor::from_slice` は `&[f32]` 参照を
-            // 受け取り device へアップロードする（`Tensor::from_vec` と違い
-            // Vec を消費しないため呼び出し側の事前 `clone()` が不要）。
-            // fandhe 側の `dispatch_auto`/`dispatch_variant` も `&[f32]`
-            // 参照を受け取るのみでホスト側 clone を発生させないため、ここで
-            // `from_vec(...clone())` を使うと candle 側だけに余分な host
-            // メモリコピー（A・B 計 128MB @ N=4096）が計測窓内に混入し
-            // 比較の対称性が崩れる（イシュー #1103 Review 指摘）。
+            // 毎反復ホスト→デバイス転送。`from_slice` は `&[f32]` を受け取り事前 `clone()` が
+            // 不要。`from_vec(...clone())` は candle 側だけに host コピー（A・B 計 128MB @ N=4096）
+            // が計測窓内へ混入し、fandhe 側（`&[f32]` を受けるのみ）との対称性が崩れる。
             let a = Tensor::from_slice(&a_host, (n, n), &dev)?;
             let b = Tensor::from_slice(&b_host, (n, n), &dev)?;
             let c = a.matmul(&b)?;
             let rows = readout2(&c)?;
-            // checksum 集計（O(n²) の `sum()`）は fandhe 側の計測境界
-            // （アップロード＋カーネル実行＋readback のみ）に対応物がない
-            // ホスト側後処理のため、readback 完了時点で `elapsed` を確定し
-            // 集計は計測窓の外で行う（転送除外境界の checksum 計測方針との
-            // 対称性も合わせて確保する。イシュー #1103 Review 指摘）。
+            // checksum 集計（O(n²) の `sum()`）は fandhe 側の計測境界に対応物がない
+            // ため、readback 完了時点で `elapsed` を確定し集計は計測窓の外で行う。
             let elapsed = start.elapsed();
             *sync_checksum = rows.iter().flat_map(|r| r.iter()).map(|&x| x as f64).sum();
             validate_gemm_checksum(*sync_checksum)?;
@@ -653,8 +607,7 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     // runtime トグル）も fandhe-ai 固有の opt-in API
     // （`set_metal_split_k_gemm_enabled`）を指す概念であり、candle には
     // 対応する公開 API が存在しない。`--managed`／`--graph` と同型の
-    // allowlist 方式で常に拒否する（codex-review 指摘・PR #1546:
-    // 共通パーサーがこのフラグを受理しても、candle 側で拒否しなければ
+    // allowlist 方式で常に拒否する（共通パーサーが受理しても、candle 側で拒否しないと
     // フラグを無視したまま通常計測してしまう）。
     if cli.metal_split_k.is_some() {
         return Err(
@@ -793,8 +746,7 @@ mod tests {
         assert!(cli.graph.is_none());
     }
 
-    /// イシュー #1545（codex-review 指摘・PR #1546）: `--metal-split-k`
-    /// は fandhe-ai 固有の opt-in であり candle には対応する公開 API が
+    /// `--metal-split-k` は fandhe-ai 固有の opt-in であり candle には対応する公開 API が
     /// 存在しないため、`--graph` と同様に常に MEASURE_ERROR で拒否
     /// されることを確認する。
     #[test]
