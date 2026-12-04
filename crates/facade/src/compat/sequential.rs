@@ -3346,8 +3346,7 @@ impl Sequential {
     /// 内部実装は tape 不要経路（`predict_tape_free`。非公開の内部メソッドのためリンクなし）を優先し、
     /// 層構成が `Module::forward_host` 未対応（`BackendError::Unsupported`）の場合のみ旧経路
     /// （`predict_via_tape`。同じく非公開。`Tape::var` の葉クローン・ノード記録を伴う）へ
-    /// fail-closed にフォールバックする。`add_*` で積める層（範囲は `docs/compat-api-scope.md` §1 の
-    /// 拡張手続きを経て Linear・活性化から Conv・正規化・Attention・プーリング等へ拡張済み）は、
+    /// fail-closed にフォールバックする。`add_*` で積める層（範囲は `docs/compat-api-scope.md` §1）は、
     /// `Module::forward_host` を実装している層であれば tape 不要経路を通る。
     /// 未対応の層を含む構成だけがフォールバックへ到達しうる。公開シグネチャ・戻り値・数値結果は
     /// 経路によらず同じ（両経路の bit 完全一致は `sequential_predict_tape_free_matches_via_tape_bit_exact`
@@ -4207,7 +4206,7 @@ impl Sequential {
     /// 2 パス目でまとめて行う。層ごとに検証と代入を同時に行うと、途中の層で shape 不整合エラーが起きた際に
     /// 前段は新パラメータのまま・後続層は旧パラメータのままという混在状態が残り、呼び出し側は `Err` を
     /// 受け取るのに一部だけ更新されて見える（fail-closed 違反。`.claude/rules/security.md` A03）。
-    /// two-pass にすることでエラー時は呼び出し前の状態を完全に維持する。shape 検証も 1 パス目（代入前）に置く。
+    /// two-pass にすることでエラー時は呼び出し前の状態を完全に維持する。
     ///
     /// **独自層（`add_module`）の例外**: 独自層の `Module::set_parameter` は
     /// 任意実装で、1 パス目の検証後にも失敗し得る。その場合は適用済みの層を snapshot

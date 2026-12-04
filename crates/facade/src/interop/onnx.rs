@@ -19,8 +19,6 @@
 //! `MaxPool`／`AveragePool` は import 専用のため export 非対応（import・export 非対称。下記「ONNX export」節）。
 //! 未対応 `op_type` は無言 skip せず [`OnnxError::UnsupportedOp`] で fail-closed に拒否する
 //! （no-silent-skip 契約。`.claude/rules/security.md` A03）。
-//! `run` の `feeds` は、同名 initializer のないグラフ入力が必須で、initializer と同名の feed は任意
-//! （渡すとその `run` の間だけ値を置き換える。モデルの `ir_version` やグラフ入力としての宣言の有無には依らない）。
 //! `GraphProto.sparse_initializer` が非空の場合も同じ契約に従い [`OnnxError::SparseInitializerNotSupported`]
 //! で拒否する（sparse テンソルは非対応）。
 //!
