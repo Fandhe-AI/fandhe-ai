@@ -1,63 +1,36 @@
 //! OSS 直接比較ハーネス（イシュー #755）の CPU 比較バイナリ。
 //!
-//! GEMM 第 2 次最適化ツリー（#735。Phase 4 親 #754）の各最適化完了時に、
-//! 本体の CPU 最適経路（`fandhe_ai_backend_cpu::gemm_blis_parallel`。BLIS 5-loop +
-//! rayon 並列）を、workspace 外部の OSS 実装（matrixmultiply・gemm crate）と
-//! 同一プロトコル（`bench_harness::protocol::run`。warmup 20 回・計測 20 回・
-//! 中央値/Q1/Q3）で計測し、機械可読な JSON Lines として出力する。
+//! 本体の CPU 最適経路（`fandhe_ai_backend_cpu::gemm_blis_parallel`。BLIS 5-loop + rayon 並列）を、
+//! workspace 外部の OSS 実装（matrixmultiply・gemm crate）と同一プロトコル
+//! （`bench_harness::protocol::run`。warmup 20 回・計測 20 回・中央値/Q1/Q3）で計測し、
+//! JSON Lines で出力する。
 //!
-//! 本パッケージはリポジトリ内・本体 workspace 外の独立 Cargo プロジェクトである
-//! （`Cargo.toml` の `[workspace]` 空テーブル）。matrixmultiply・gemm crate は
-//! 許容依存第 9 区分（ベンチ比較対象。`.claude/rules/deps-policy.md`）として
-//! 2026-08-20 に条件付きユーザー承認済み（独立 workspace・`=x.y.z` 完全固定・
-//! 専用 `deny.toml` 監査・`check-forbidden-deps.sh` 走査・本体 workspace 非混入が
-//! 必須条件。設計判断の詳細は `docs/oss-comparison-harness-decision.md`）。
+//! 本パッケージは本体 workspace 外の独立 Cargo プロジェクト（`Cargo.toml` の `[workspace]` 空テーブル）。
+//! matrixmultiply・gemm crate は許容依存第 9 区分（`.claude/rules/deps-policy.md`）で、
+//! 独立 workspace・`=x.y.z` 完全固定・専用 `deny.toml` 監査・`check-forbidden-deps.sh` 走査・
+//! 本体 workspace 非混入が条件（`docs/oss-comparison-harness-decision.md`）。
 //!
 //! ## 計測境界
 //!
-//! 3 実装とも「デバイス内」（ホスト側で確保済みの `Vec<f32>` を直接読み書きする、
-//! GPU 計測でいう prepared 境界に相当。CPU のためホスト⇔デバイス転送区間はそもそも
-//! 存在しない）で計測する。詳細な境界定義・Metal 側（MLX・PyTorch MPS）の対応する
-//! 2 境界の定義は `docs/perf/oss-gemm-comparison-baseline.md` を参照。
+//! 3 実装とも「デバイス内」（ホスト側の `Vec<f32>` を直接読み書き。GPU 計測の prepared 境界に相当し、
+//! 転送区間は存在しない）で計測する。境界定義は `docs/perf/oss-gemm-comparison-baseline.md`。
 //!
-//! ## 出力突合（既定で fail-closed。レビュー指摘対応・イシュー #755）
+//! ## 出力突合（既定で fail-closed）
 //!
-//! 自作実装（`gemm_blis_parallel`）の出力 C を基準に、matrixmultiply・gemm crate の
-//! 出力 C を統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。
-//! `.claude/rules/coding-rust.md`）で照合する。縮約順序・FMA 契約が実装間で
-//! 異なるため bit 一致は要求しない。**この許容誤差の値自体は変更しない**
-//! （coding-rust.md「バックエンド間数値一致テストの許容誤差を単独で緩和しない」の
-//! 保護対象。本ハーネスは CPU/CUDA/Metal 自作バックエンド間比較ではなく OSS
-//! 実装との比較のため同ルールの直接の適用対象ではないが、許容誤差の数値自体は
-//! 予防的に据え置く）。
+//! `gemm_blis_parallel` の出力 C を基準に、matrixmultiply・gemm crate の出力 C を統一複合判定
+//! （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。`.claude/rules/coding-rust.md`）で照合する。
+//! 縮約順序・FMA 契約が異なるため bit 一致は要求せず、**許容誤差の値自体は変更しない**。
+//! 複合判定を超える不一致は常にエラーで、全サイズの計測完了後に `had_mismatch` を検査し
+//! 1 件でもあれば非 0 終了する（`output_match`／`mismatch_detail` と JSON Lines は全サイズぶん先に出力）。
+//! K が大きいサイズ（1024〜4096）では縮約順序差により実装バグなしに不一致が起こりうる
+//! （`docs/oss-comparison-harness-decision.md`「出力突合とその限界」）が、fail-open にはせず、
+//! `--sizes` で絞る・`mismatch_detail` を確認する運用に委ねる。
 //!
-//! 複合判定を超える不一致は常にエラーとし、既定で非 0 終了する（旧
-//! `--strict-compare` opt-in 方式は fail-open であり P1/P2 レビュー指摘対応として
-//! 撤回した。性能値の正しさを検証しない既定挙動は許容しない）。全サイズの
-//! 計測完了後に `had_mismatch` を検査し、不一致が 1 件でもあれば非 0 終了する
-//! （各レコードの `output_match`／`mismatch_detail` フィールドへの記録・JSON Lines
-//! 出力自体は全サイズぶん先に完了させるため、性能値そのものは exit code に
-//! かかわらず後段で参照できる）。
+//! ## スレッド構成
 //!
-//! `docs/oss-comparison-harness-decision.md`「出力突合とその限界」節に実測記録の
-//! とおり、K が大きいサイズ（1024〜4096）では OSS 実装間の縮約順序差に由来する
-//! 丸め誤差の蓄積により、複合判定をわずかに超える不一致が実装バグなしに発生しうる
-//! ことが分かっている。これは実装バグではないが、複合判定の許容誤差自体を緩和
-//! すべき理由にもならない（coding-rust.md）。当該既知の不一致を理由に fail-open を
-//! 既定にはせず、大サイズでの非 0 終了は「性能値と併せて既知の限界を確認する」
-//! 運用（`--sizes` で対象を絞る、`mismatch_detail` を確認したうえで許容する等）に
-//! 委ねる。
-//!
-//! ## スレッド構成（比較の公平性軸）
-//!
-//! `gemm_blis_parallel` は rayon 並列（既定スレッド数）、gemm crate は
-//! `Parallelism::Rayon(0)`（既定スレッド数・rayon 共有スレッドプール）を明示指定する。
-//! matrixmultiply は `threading` feature を有効化していないため常に単一スレッドで
-//! 動作する（crates.io の既定 feature 構成。多くの利用者が採用する構成をそのまま
-//! 比較対象とするための意図的な選択であり、単一スレッド版との比較であることを
-//! 出力の `impl_threads` フィールドと `docs/perf/oss-gemm-comparison-baseline.md` の
-//! 計測境界節に明記する）。各実装が実際に使ったスレッド数を JSON Lines の
-//! `impl_threads` フィールドに記録し、再計測キャンペーン間の比較可能性を保つ。
+//! `gemm_blis_parallel` は rayon 並列（既定スレッド数）、gemm crate は `Parallelism::Rayon(0)`。
+//! matrixmultiply は `threading` feature を有効化せず常に単一スレッド（crates.io 既定の構成を
+//! 比較対象とする意図的な選択）。実際のスレッド数は JSON Lines の `impl_threads` に記録する。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{Measurement, MeasurementConfig};
@@ -82,25 +55,15 @@ const ABS_TOL: f32 = 1e-5;
 /// `--sizes 512,1024` 形式でカンマ区切りの正整数列を受理する。パース失敗・
 /// 0 以下の値・**`--sizes` はあるのに値トークンが続かない場合**（末尾に
 /// `--sizes` だけが置かれた等）は、いずれも即座にエラーメッセージを表示して
-/// 非 0 終了する（fail-closed。シェル展開・eval は一切使わない）。
+/// 非 0 終了する（fail-closed。シェル展開・eval は一切使わない）。値トークンが無い場合を
+/// 既定サイズへフォールバックすると、値の書き忘れで黙って既定サイズが走るため。
 ///
-/// レビュー指摘対応（イシュー #755）: 従来実装は `--sizes` の直後の値の
-/// 有無を `Option` の `and_then` で素通しし、値が取れなければ「`--sizes`
-/// 自体が未指定」の場合と区別せずに [`DEFAULT_SIZES`] へフォールバックして
-/// いた。これは呼び出し側が明示的にサイズを指定しようとして誤って値を
-/// 書き忘れた場合に、黙って既定サイズで実行してしまう fail-open な挙動
-/// だったため、「フラグ不在」と「フラグはあるが値なし」を明示的に区別し、
-/// 後者はエラー終了させる。
-///
-/// 各 `size` について `size * size` 要素の `Vec<f32>`（`main` の `a`/`b`/`c_*`
-/// 系バッファ）を確保するため、`size * size` がバイト換算（`* 4`）を含め
-/// `usize` の範囲に収まることを [`checked_mul`](usize::checked_mul) で明示検証する
-/// （レビュー指摘対応。イシュー #755）。オーバーフローする巨大値は、
-/// `unsafe` ブロック（`matrixmultiply::sgemm`・`gemm::gemm` 呼び出し）が
-/// 前提とする「`size*size` 要素の連続確保」という SAFETY コメントの前提が
-/// 実際のアロケーションで破綻しうる（`Vec` 確保自体は容量超過で panic するため
-/// 未定義動作には至らないが、意図しない巨大確保・panic による異常終了を
-/// 事前に型付きエラーで防ぐ。fail-closed）。
+/// 各 `size` の `size * size` 要素の `Vec<f32>`（`main` の `a`/`b`/`c_*` 系バッファ）について、
+/// バイト換算（`* 4`）を含め `usize` に収まることを `checked_mul` で検証する
+/// （[`validate_size_no_overflow`]）。オーバーフローする巨大値は、`unsafe` ブロック
+/// （`matrixmultiply::sgemm`・`gemm::gemm`）が前提とする「`size*size` 要素の連続確保」が
+/// 破綻しうる（`Vec` 確保自体は容量超過で panic するため未定義動作には至らないが、
+/// 巨大確保・panic を事前にエラーで防ぐ）。
 fn parse_sizes() -> Vec<usize> {
     let args: Vec<String> = std::env::args().collect();
     let flag_pos = args.iter().position(|a| a == "--sizes");
@@ -112,7 +75,7 @@ fn parse_sizes() -> Vec<usize> {
 
     let Some(raw) = args.get(idx + 1) else {
         // `--sizes` は指定されたが値トークンが続かない: 既定へフォールバック
-        // せず fail-closed でエラー終了する（レビュー指摘対応。イシュー #755）。
+        // せず fail-closed でエラー終了する。
         eprintln!("error: --sizes に値が指定されていない（例: --sizes 512,1024）");
         std::process::exit(2);
     };
@@ -142,7 +105,7 @@ fn parse_sizes() -> Vec<usize> {
     sizes
 }
 
-/// 1 サイズあたりに許容する総確保バイト数の上限（レビュー指摘対応。イシュー #755）。
+/// 1 バッファあたりに許容する確保バイト数の上限。
 ///
 /// `main` は 1 サイズにつき 6 バッファ（`a`・`b`・`c_ref`・`c_mm`・`c_gemm`・`c_buf`）を
 /// 同時に確保する。`usize` オーバーフローを検証するだけでは `--sizes` に大きいが
@@ -155,7 +118,7 @@ const MAX_BUFFER_BYTES: usize = 8192 * 8192 * std::mem::size_of::<f32>();
 /// `size` から確保する `size * size` 要素の `Vec<f32>`（4 バイト要素）が
 /// `usize` 範囲でオーバーフローせず、かつ [`MAX_BUFFER_BYTES`] の上限に
 /// 収まることを検証する（OWASP A03: 外部入力 `--sizes` から無制限メモリ確保・
-/// OOM を引き起こせないようにする。レビュー指摘対応。イシュー #755）。
+/// OOM を引き起こせないようにする）。
 ///
 /// `main` の各行列バッファ（`a`・`b`・`c_ref`・`c_mm`・`c_gemm`・`c_buf`）は
 /// すべて `size * size` 要素で確保するため、要素数計算（`size * size`）と
@@ -199,25 +162,14 @@ fn git_commit_short() -> String {
 /// 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で 2 つの C 行列を照合する。
 /// 不一致要素があれば、最初に見つかった不一致の情報を含むメッセージを返す。
 ///
-/// 判定式は `crates/backend-cpu/src/parity.rs::compare` と同方針に揃える
-/// （レビュー指摘対応。イシュー #755）:
+/// 判定式は `crates/backend-cpu/src/parity.rs::compare` と同方針に揃える。
 ///
-/// - 合格条件を肯定形（`pass = rel < REL_TOL || abs < ABS_TOL`）で先に判定し、
-///   その否定を fail とする。旧実装は否定形（`rel >= REL_TOL && abs >= ABS_TOL`
-///   を fail とする）を直接書いており、`reference`/`candidate` に NaN・Inf が
-///   混入すると `rel`/`abs` も NaN になり、IEEE 754 上 `>=` 比較は NaN を含むと
-///   常に false になるため両辺 false（fail 条件不成立）＝誤って「合格」と
-///   判定してしまう欠陥があった（parity.rs 同コメント・Cursor Bugbot 指摘・
-///   PR #239 で判明した既知のバグパターン）。肯定形の `pass` 判定なら `rel < TOL`
-///   は NaN で必ず false になり `pass` も false（＝ fail）に倒れるため
-///   fail-closed になる
-/// - 相対誤差の分母（scale）を `reference` のみでなく
-///   `max(|reference|, |candidate|, 1e-12)` とする（parity.rs と同一）。
-///   `reference` が 0 近傍のとき分母を `reference` 単独に頼ると、`candidate`
-///   側の実際のスケールを無視した過大な相対誤差になりうる。`abs_diff` が
-///   `ABS_TOL` 未満なら（0 近傍の絶対誤差救済）相対誤差の値によらず合格になる
-///   点は従来どおり（このため実質的な挙動差は「NaN/Inf を fail-closed で
-///   検出できるようになった」点が主）
+/// - 合格条件を肯定形（`pass = rel < REL_TOL || abs < ABS_TOL`）で判定し、その否定を fail とする。
+///   NaN・Inf が混入すると `rel`/`abs` も NaN になり、否定形（`>=` 比較）は両辺 false で
+///   誤って合格してしまうが、肯定形なら `rel < TOL` が NaN で false になり fail へ倒れる
+///   （fail-closed）。
+/// - 相対誤差の分母（scale）は `max(|reference|, |candidate|, 1e-12)`（parity.rs と同一）。
+///   `abs_diff` が `ABS_TOL` 未満なら相対誤差によらず合格（0 近傍の絶対誤差救済）。
 fn compare_outputs(reference: &[f32], candidate: &[f32], label: &str) -> Result<(), String> {
     if reference.len() != candidate.len() {
         return Err(format!(
@@ -319,8 +271,7 @@ fn chrono_like_utc_date() -> String {
 /// （`.claude/rules/coding-rust.md`「コード品質」節）に従い、`main` は
 /// `Result` を返して型付きエラーを呼び出し元（プロセス終了処理）へ伝播する。
 /// `bench_harness::run`・`fandhe_ai_backend_cpu::gemm_blis_parallel` はいずれも
-/// `std::error::Error` 実装済みのエラー型を返すため `Box<dyn Error>` に集約する
-/// （レビュー指摘対応。イシュー #755）。
+/// `std::error::Error` 実装済みのエラー型を返すため `Box<dyn Error>` に集約する。
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sizes = parse_sizes();
     let commit = git_commit_short();
@@ -436,13 +387,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `bench_harness::run` の `ProtocolViolation` は `config`
         // （`MeasurementConfig::default()`。warmup=20・iters=20 で下限を満たす）が
         // 固定のため実運用上発生しない想定だが、`.expect()` 禁止方針
-        // （coding-rust.md）に従い `?` で型付きに伝播する（レビュー指摘対応。
-        // イシュー #755）。
+        // （coding-rust.md）に従い `?` で型付きに伝播する。
         // `bench_harness::run` の計測クロージャは `FnMut()`（戻り値 `()`）の
         // ため `?` を直接使えない。計測クロージャ内で panic
         // （`.expect()`／`unreachable!` 等）を起こすと本番 CLI 経路（本
         // ハーネスの主目的である既定引数での再計測実行）に panic が漏れる
-        // ため（レビュー指摘対応。イシュー #755）、エラーはループ外の
+        // ため、エラーはループ外の
         // `Option` に捕捉するのみに留め、`bench_harness::run` 呼び出し後に
         // `?` で型付きに伝播する。
         let mut ref_gemm_err = None;
@@ -551,7 +501,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if had_mismatch {
-        // 既定で fail-closed（レビュー指摘対応。イシュー #755）: 出力不一致を
+        // 既定で fail-closed: 出力不一致を
         // 検出したら、全サイズの JSON Lines 出力を終えたうえで必ず非 0 終了する。
         // 性能値そのものは標準出力に既に出力済みのため、`mismatch_detail` を
         // 確認したうえで利用側が判断できる。
@@ -570,7 +520,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     //! `main` が `matrixmultiply::sgemm`／`gemm::gemm` へ渡す row-major stride が
     //! `A * B`（`B * A` ではない）を計算する契約であることを、非対称（非可換）な
-    //! 小サイズ行列で機械的に証明する回帰テスト（レビュー指摘対応。イシュー #755）。
+    //! 小サイズ行列で機械的に証明する回帰テスト。
     //!
     //! `A * B != B * A` となるよう対角優位でない非対称値を用いる。3x3 の naive
     //! row-major 三重ループで基準値を計算し、それぞれの unsafe 呼び出しの結果と

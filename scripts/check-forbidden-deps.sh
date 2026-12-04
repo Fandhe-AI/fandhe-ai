@@ -9,57 +9,40 @@
 #
 # サブコマンド:
 #   lock <path>  Cargo.lock の `name = "<crate>"` 行を検査する（Cargo.toml 未追加時は
-#                呼び出し側で存在チェックしてからこのスクリプトを呼ぶ想定）
-#   lock-all     本リポジトリが持つ検査対象の全 Cargo.lock（本体 workspace ルート・
-#                scripts/bench/oss-gemm-compare/ の OSS 直接比較ハーネス〈許容依存
-#                第 9 区分。.claude/rules/deps-policy.md〉）をまとめて検査する。
-#                scripts/bench/framework-compare/（第 9 区分の適用範囲拡張。
-#                フレームワーク横並びベンチ）の Cargo.lock は、比較対象という性質上
-#                依存禁止リストのクレート（candle-*・burn-*・cubecl・ndarray・tch 等）を
-#                意図的に含むため、禁止リストの grep 検査（check_lock）ではなく
-#                **専用の fail-closed 契約検査**（check_framework_compare）を適用する:
-#                (1) Cargo.lock の存在（不在はエラー）、(2) 同ディレクトリの Cargo.toml が
-#                独自の [workspace] を宣言していること（本体 workspace への構造的
-#                非混入）、(3) 承認済み比較対象のピン（burn 0.21.0・candle-core 0.11.0・
-#                fandhe-ai 0.15.0。deps-policy.md 第 9 区分の承認バージョン）が
-#                Cargo.lock に存在すること（承認外バージョンへのドリフトを検出。
-#                加えて各エントリが `source = "registry+https://github.com/rust-lang/
-#                crates.io-index"` を伴うこと＝path/git 依存への差し替えで source/
-#                checksum 行が消える・書き換わるケースを fail-closed に検出する。
-#                イシュー #982）、(3b) `zip` の版集合が承認済み集合（0.6.6・7.2.0・8.6.0。
-#                RUSTSEC-2026-0367〜0369・0429 の ignore の前提）と完全一致し全エントリが
-#                registry 取得元であること、(4) 各メンバー crate の [dependencies] が承認済み
-#                allowlist（比較対象の =x.y.z 完全固定 + bench-common の path 依存）の
-#                範囲内であること（`tch` 等 allowlist 外の直接依存追加・ドット付きキー
-#                宣言・完全固定でないバージョン指定に加え、`@=` 付き承認済みエントリが
-#                `path`/`git`/`registry`/`rev`/`branch`/`tag`/`package` キーで非
-#                registry 取得元へ差し替えられていることを検出。`deny.toml` の
-#                `allow-wildcard-paths = true`（bench-common 用）は path 依存自体を
-#                止めないため、この manifest 層検査が承認済み比較対象の取得元を守る
-#                唯一の防御となる。イシュー #982）、(5) 各 Cargo.toml のセクション
-#                ヘッダが allowlist の範囲内であること（[dev-dependencies]・
-#                [build-dependencies]・[target.'cfg'.dependencies]・
-#                [dependencies.<crate>] 等の代替依存宣言経路を遮断）、
-#                (6) workspace members 宣言が期待値と完全一致すること、
-#                (7) ディレクトリ配下の Cargo.toml ファイル集合が契約と一致すること
-#                （未登録 member crate の追加を遮断）。
-#                承認済みピン以外への変更・検査の緩和はユーザー承認必須
-#                （deps-policy.md）。本体 workspace への混入は引き続きルート
-#                Cargo.lock・cargo tree 検査で fail-closed に検出される。
-#                対象パスの列挙をこの 1 箇所に集約し、呼び出し側（ci.yml・Makefile）で
-#                個別パスをハードコードしない（「CI と同一判定をローカル再現」を
-#                二重管理なしで満たすため）。ルート Cargo.lock は workspace 骨格
-#                構築前の不在を許容し notice でスキップするが、ハーネスの Cargo.lock は
-#                第 9 区分有効化後は常時存在すべきものとして fail-closed（不在はエラー）
-#                とする
-#   tree         `cargo tree` 出力を検査する（cargo 必須。呼び出し側で Cargo.toml の
-#                有無を判定してから呼ぶ想定。--target all で cfg(target_os = "macos")
-#                限定の Metal 系依存も検査範囲に含める）
+#                呼び出し側で存在チェックしてから呼ぶ想定）
+#   lock-all     検査対象の全 Cargo.lock をまとめて検査する。対象パスの列挙はここ 1 箇所に集約し、
+#                呼び出し側（ci.yml・Makefile）にハードコードしない。
+#                - 本体 workspace ルートと scripts/bench/oss-gemm-compare/（許容依存第 9 区分。
+#                  .claude/rules/deps-policy.md）: 禁止リストの grep 検査（check_lock）。
+#                  ルート Cargo.lock は workspace 骨格構築前の不在を notice でスキップし、
+#                  ハーネスの Cargo.lock は不在をエラーとする。
+#                - scripts/bench/framework-compare/: 比較対象として禁止リストのクレート
+#                  （candle-*・burn-*・cubecl・ndarray・tch 等）を意図的に含むため、grep ではなく
+#                  専用の fail-closed 契約検査（check_framework_compare）を適用する:
+#                  (1) Cargo.lock の存在、(2) 同ディレクトリの Cargo.toml が独自の [workspace] を
+#                  宣言（本体 workspace への非混入）、(3) 承認済みピン（burn 0.21.0・
+#                  candle-core 0.11.0・fandhe-ai 0.15.0）が Cargo.lock に存在し、各エントリが
+#                  `source = "registry+https://github.com/rust-lang/crates.io-index"` を伴う
+#                  （path/git 依存への差し替えで source/checksum 行が消える・変わるのを検出）、
+#                  (3b) `zip` の版集合が承認済み集合（0.6.6・7.2.0・8.6.0。RUSTSEC-2026-0367〜0369・
+#                  0429 の ignore の前提）と完全一致し全エントリが registry 取得元、
+#                  (4) 各メンバー crate の [dependencies] が allowlist（比較対象の =x.y.z 完全固定 +
+#                  bench-common の path 依存）の範囲内（allowlist 外の直接依存・ドット付きキー宣言・
+#                  完全固定でない指定・`@=` 付きエントリの `path`/`git`/`registry`/`rev`/`branch`/
+#                  `tag`/`package` による非 registry 化を検出。`deny.toml` の
+#                  `allow-wildcard-paths = true` は path 依存を止めないため、この manifest 層検査が
+#                  比較対象の取得元を守る唯一の防御）、(5) 各 Cargo.toml のセクションヘッダが
+#                  allowlist 内（[dev-dependencies]・[build-dependencies]・
+#                  [target.'cfg'.dependencies]・[dependencies.<crate>] 等の代替宣言を遮断）、
+#                  (6) workspace members 宣言が期待値と完全一致、(7) ディレクトリ配下の
+#                  Cargo.toml 集合が契約と一致（未登録 member の追加を遮断）。
+#                承認済みピン以外への変更・検査の緩和はユーザー承認必須（deps-policy.md）。
+#   tree         `cargo tree` 出力を検査する（cargo 必須。呼び出し側で Cargo.toml の有無を
+#                判定してから呼ぶ想定。--target all で cfg(target_os = "macos") 限定の
+#                Metal 系依存も対象にする）
 #   self-test    scripts/testdata/ の固定 fixture に対しネガティブ・ポジティブ判定を行い、
-#                本スクリプトの検査ロジック自体の退行（パターン破損等）を検出する
-#                （受け入れ条件「禁止クレート混入時に fail-closed で失敗する」の機械検証）。
-#                lock-all は check_lock を再利用する薄いラッパーのため、検査ロジック
-#                自体は本 self-test の対象で足り、専用 fixture は追加しない
+#                本スクリプトの検査ロジック自体の退行を検出する。lock-all は check_lock を
+#                再利用する薄いラッパーのため専用 fixture は無い
 #
 # 禁止クレート名の候補はここ 1 箇所だけに定義し、lock / tree / self-test の全パターンを
 # 導出する（計画どおり「正規表現はスクリプト内 1 箇所に定義し共用する」を満たす）。
@@ -73,7 +56,7 @@ FORBIDDEN_CRATES_ALT='burn|burn-[a-z0-9-]+|cubecl|cubecl-[a-z0-9-]+|candle|candl
 
 # framework-compare の承認済み比較対象（`@=` 付き allowlist エントリ）が
 # crates.io registry 以外から取得されていることを示す TOML キーの候補
-# （check_manifest_deps_text が使う。イシュー #982）。`path`/`git` は取得元の
+# （check_manifest_deps_text が使う）。`path`/`git` は取得元の
 # 直接指定、`registry` は代替レジストリ指定、`rev`/`branch`/`tag` は git 依存の
 # 付随キー（`git` を伴わず単独で現れても取得元差し替えの兆候として扱う）、
 # `package` は rename（`fandhe-ai = { package = "...", path = "..." }` 等）による
@@ -186,23 +169,16 @@ check_lock_all() {
 # `source = "registry+https://github.com/rust-lang/crates.io-index"` が
 # **同一の [[package]] エントリ内に揃って**存在することを検査する（テキスト入力版。
 # self-test から固定文字列で直接検証できるよう、ファイル I/O と分離する）。
-# source 行の必須化はイシュー #982: path 依存は [[package]] エントリから
-# source/checksum 行そのものが消え、git 依存は `source = "git+…"` になるため、
-# version 一致だけでは非 registry 取得元への差し替えを検出できない
-# （check_manifest_deps_text の非 registry 取得元検出と対をなす Cargo.lock 層の防御）。
-# エントリ単位での判定が必須な理由（イシュー #982 レビュー指摘・PR #991
-# codex-review / Cursor Bugbot 双方が独立検出）: 旧実装は `grep -A3` で crate 名に
-# 一致する全 [[package]] ブロックの断片を 1 つの文字列へ連結したうえで、
-# version・source を別々に（`grep -qF` 2 回で）検査していた。このため
-# 「承認バージョンのエントリが path/git 依存（source 行なし）」かつ
-# 「同名クレートの別バージョンのエントリが registry 依存」という Cargo.lock が
-# 現れると、version 条件は前者のブロックで、source 条件は後者のブロックで
-# それぞれ成立してしまい、承認バージョン自体が非 registry 取得元へ差し替えられた
-# ケースを検出できない fail-open だった（本リポの Cargo.lock に実際に
-# candle-core 0.10.2 / 0.11.0 のような同名複数バージョンが併存することを
-# Cursor Bugbot が指摘）。Cargo.lock の [[package]] エントリは空行区切りの
-# パラグラフのため、awk の paragraph mode（RS=""）でエントリ単位に分割し、
-# name・version・source の 3 条件を同一エントリ内でのみ判定する。
+# source 行の必須化の理由: path 依存は [[package]] エントリから source/checksum 行そのものが
+# 消え、git 依存は `source = "git+…"` になるため、version 一致だけでは非 registry 取得元への
+# 差し替えを検出できない（check_manifest_deps_text の非 registry 取得元検出と対をなす
+# Cargo.lock 層の防御）。
+# 判定はエントリ単位で行う: crate 名に一致する全ブロックを連結して version と source を別々に
+# 検査すると、「承認バージョンのエントリが path/git 依存（source 行なし）」かつ「同名の別
+# バージョンが registry 依存」という Cargo.lock（candle-core 0.10.2 / 0.11.0 のような同名複数
+# バージョンの併存）で、承認バージョン自体の差し替えを見逃す。そこで空行区切りの [[package]] を
+# awk の paragraph mode（RS=""）でエントリ単位に分割し、name・version・source の 3 条件を
+# 同一エントリ内でのみ判定する。
 check_lock_pin_text() {
   local label="$1"
   local text="$2"
@@ -292,7 +268,7 @@ check_lock_name_versions_text() {
 # 指定を fail-closed に検出する。`@=` 付きエントリ（＝承認済み比較対象。registry
 # 取得・完全固定必須の意味）は、`fandhe-ai = { version = "=0.15.0", path = "…" }` の
 # ように完全固定文字列を保ったまま取得元だけを path/git 等へ差し替える迂回も
-# 検出する（イシュー #982。ORIGIN_KEY_ALT 参照）。
+# 検出する（ORIGIN_KEY_ALT 参照）。
 check_manifest_deps_text() {
   local label="$1"
   local text="$2"
@@ -338,7 +314,7 @@ check_manifest_deps_text() {
             echo "::error::${label} の直接依存 ${name} が承認済みの完全固定 ${entry_version} で宣言されていません（.claude/rules/deps-policy.md 第 9 区分）: ${line}" >&2
             failed=1
           fi
-          # 非 registry 取得元の検出（イシュー #982）: (a) ドット付きキー
+          # 非 registry 取得元の検出: (a) ドット付きキー
           # （`fandhe-ai.path = "…"` 形式）は raw_key のサフィックスが取得元キー
           # 集合に含まれるかで判定する。(b) インライン table
           # （`fandhe-ai = { version = "=…", path = "…" }` 形式）は行内の
@@ -603,8 +579,8 @@ self_test() {
   # check_lock_pin_text（framework-compare の承認済みピン検査）も同じ固定入力方式で
   # 直接検証する（新設の検査経路の退行取りこぼし防止。ファイル fixture は増やさず
   # インライン文字列で足りる）。source 行は crates.io registry 形式を含める
-  # （イシュー #982 で source 必須化したため、承認済みバージョン fixture が
-  # source 不在で誤って fail しないようにする）。
+  # （source 必須のため、承認済みバージョン fixture が source 不在で誤って fail
+  # しないようにする）。
   local pin_ok_text='[[package]]
 name = "burn"
 version = "0.21.0"
@@ -628,7 +604,7 @@ checksum = "deadbeef"'
     echo "self-test OK: pin drift fixture は fail する"
   fi
 
-  # check_lock_pin_text の非 registry 取得元検出（イシュー #982）: path 依存化で
+  # check_lock_pin_text の非 registry 取得元検出: path 依存化で
   # source/checksum 行そのものが消えるケースと、git 依存で source = "git+…" に
   # 書き換わるケースの双方を fail-closed に検出すること。
   local pin_path_dep_text='[[package]]
@@ -654,8 +630,7 @@ source = "git+https://github.com/tracel-ai/burn?rev=deadbeef#deadbeef"'
     echo "self-test OK: pin git-dep fixture は fail する"
   fi
 
-  # check_lock_pin_text のエントリ横断 fail-open 回帰検出（イシュー #982・PR #991
-  # codex-review / Cursor Bugbot 指摘）: 承認バージョンのエントリが path 依存
+  # check_lock_pin_text のエントリ横断 fail-open 回帰検出: 承認バージョンのエントリが path 依存
   # （source 行なし）で、かつ同名クレートの別バージョンのエントリが registry
   # 依存という Cargo.lock（[[package]] は空行区切り）を与えたとき、version 条件と
   # source 条件をエントリ横断でそれぞれ満たしてしまい誤って pass する退行を防ぐ。
@@ -880,7 +855,7 @@ tch = { version = "=0.22.0" }'
     echo "self-test OK: manifest indented-dep fixture は fail する"
   fi
 
-  # check_manifest_deps_text の非 registry 取得元検出（イシュー #982）: `@=` 付き
+  # check_manifest_deps_text の非 registry 取得元検出: `@=` 付き
   # 承認済みエントリが完全固定バージョン文字列を保ったまま path/git 依存へ差し替え
   # られる、現行検査（バージョン文字列一致のみ）がすり抜けていた形そのもの。
   local manifest_inline_path_dep_text='[dependencies]

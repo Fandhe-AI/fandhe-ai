@@ -1,42 +1,29 @@
 //! GEMM 結果の要素単位検証（イシュー #970）。
 //!
-//! 従来の全要素和 checksum（`crate::validate_gemm_checksum`・
-//! `summarize.py` の checksum 相互突合。イシュー #965）は「縮退（全ゼロ／
-//! 非有限）」と「他フレームワークとの粗い一致」しか検出できず、和が偶然
-//! 一致する破損（要素の入れ替わり・正負誤差の相殺）を見逃す。本モジュール
-//! は本体の数値一致契約（`crates/backend-cpu/src/parity.rs` の複合判定
-//! 「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」）と同じ式・同じ閾値
-//! （既存 2 条件は本体と bit 単位で不変）を使い、GEMM 結果を要素単位で
-//! 参照実装と突合する。加えて、本モジュール限定（ハーネス限定）の承認済み
-//! 第 3 救済項（スケール付き絶対誤差。[`ScaledAbsTolerance`]・
-//! [`PARITY_SCALED_ABS_COEFF`]）を OR 追加できる。本体
-//! `compare`／`assert_parity`／`ParityBaseline` の判定式にはこの項は
-//! 存在せず、あくまで candle/Burn 側参照 GEMM のキャンセレーション由来の
-//! 丸め誤差フロアを許容するためのハーネス側運用（イシュー #1241 承認記録
-//! コメント・`docs/candle-parity-tolerance-contract-decision.md` §8）。
+//! 全要素和 checksum（`crate::validate_gemm_checksum`・`summarize.py` の相互突合）は縮退と
+//! 粗い一致しか検出できず、和が偶然一致する破損（要素の入れ替わり・正負誤差の相殺）を見逃す。
+//! 本モジュールは本体の数値一致契約（`crates/backend-cpu/src/parity.rs` の複合判定
+//! 「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」。既存 2 条件は本体と bit 単位で不変）と
+//! 同じ式・閾値で GEMM 結果を参照実装と要素単位で突合する。加えて、ハーネス限定の承認済み
+//! 第 3 救済項（スケール付き絶対誤差。[`ScaledAbsTolerance`]・[`PARITY_SCALED_ABS_COEFF`]）を
+//! OR 追加できる。本体 `compare`／`assert_parity`／`ParityBaseline` にこの項は存在しない
+//! （参照 GEMM のキャンセレーション由来の丸め誤差フロアを許容するハーネス側運用。
+//! 承認記録: イシュー #1241・`docs/candle-parity-tolerance-contract-decision.md` §8）。
 //!
 //! # 参照実装の選択
 //!
-//! fandhe-ai 0.3.0（crates.io 公開版）の facade は parity API を公開して
-//! おらず、candle/Burn を参照にするとバイナリ間で結果を受け渡す仕組みが
-//! 別途必要になる。本モジュールは本体 `backend-cpu::parity::matmul_reference_fma`
-//! と同じ FMA 契約（f32 `mul_add`・逐次 k 昇順）を持つ参照 GEMM
-//! （[`GemmReference`]）を自前実装することで、各バイナリが自己完結で
-//! 突合できるようにする。この契約は CPU 参照 vs GPU の K=4096 ストレス
-//! ケースで fail 0 を確認済み（`cpu_cuda_parity.rs::naive_f32_k4096_stress_poc_v2_5`）
-//! であり、同じ契約を使うことで本ツールの閾値の意味を本体と揃える
-//! （f64 累積参照は「真値との差」という別の指標になり契約と整合しない
-//! ため不採用。`scripts/bench/framework-compare/README.md` 参照）。
+//! fandhe-ai 0.3.0（crates.io 公開版）の facade は parity API を公開しておらず、candle/Burn を
+//! 参照にするとバイナリ間で結果を受け渡す仕組みが別途必要になる。そこで本体
+//! `backend-cpu::parity::matmul_reference_fma` と同じ FMA 契約（f32 `mul_add`・逐次 k 昇順）の
+//! 参照 GEMM（[`GemmReference`]）を自前実装する。f64 累積参照は「真値との差」という別の指標に
+//! なり契約と整合しないため不採用（`scripts/bench/framework-compare/README.md` 参照）。
 //!
 //! # 呼び出し元
 //!
-//! `bench-fandhe`/`bench-candle`/`bench-burn` の `run_gemm`（gemm タスクの
-//! みが対象。train/infer は fandhe-ai の重み初期化が candle/Burn と異なる
-//! 設計のため比較不能で対象外）が、計測窓（`Instant::now()` 〜
-//! `elapsed()`）の外で毎反復 [`GemmReference::verify`] を呼び、反復間の
-//! worst-case を [`ParityStats::worst`] で集約して `Record::parity` に
-//! 記録する。`summarize.py` はこれを読み、閾値超過を「無効」として
-//! fail-closed に報告する。
+//! `bench-fandhe`/`bench-candle`/`bench-burn` の `run_gemm`（gemm タスクのみ。train/infer は
+//! 重み初期化が異なり比較不能）が、計測窓の外で毎反復 [`GemmReference::verify`] を呼び、
+//! 反復間の worst-case を [`ParityStats::worst`] で集約して `Record::parity` に記録する。
+//! `summarize.py` はこれを読み、閾値超過を「無効」として fail-closed に報告する。
 
 use crate::BenchError;
 
@@ -45,10 +32,9 @@ use crate::BenchError;
 /// **正は `crates/tensor-core/src/tolerance.rs::RELATIVE_TOLERANCE`**
 /// （`backend-cpu::parity` は再エクスポート）。本
 /// ワークスペースは独立 workspace（`.claude/rules/deps-policy.md` 第 9
-/// 区分）のため本体クレートへ path 依存できず、値をここへ再定義する
-/// 以外の選択肢がない。乖離は `tests::parity_tolerances_match_backend_cpu_contract`
-/// が本体ソースを読んで機械照合し fail-closed に検出する（イシュー #970
-/// codex-review 指摘・PR #978 P1）。
+/// 区分）のため本体クレートへ path 依存できず、値をここへ再定義する。
+/// 乖離は `tests::parity_tolerances_match_backend_cpu_contract` が本体ソースを読んで
+/// 機械照合し fail-closed に検出する。
 ///
 /// **変更はユーザー承認必須**（`.claude/rules/coding-rust.md`
 /// 「バックエンド間数値一致テストの許容誤差を単独で緩和しない」・
@@ -68,16 +54,13 @@ pub const PARITY_ABS_TOL: f64 = 1e-5;
 /// **本項目は framework-compare ハーネス限定の承認済み契約**であり、本体
 /// `crates/backend-cpu/src/parity.rs::compare`・
 /// `crates/backend-cuda/tests/common/parity_baseline.rs::ParityBaseline` の
-/// 判定式には対応する項が**設計上存在しない**（イシュー #1241 承認記録
-/// コメント〈2026-09-08〉・`docs/candle-parity-tolerance-contract-decision.md`
-/// §8。スコープ 3「ハーネス限定」の承認内容）。ハーネスの
-/// [`GemmReference::verify`] が candle/Burn の cuBLAS/oneDNN 系参照 GEMM を
-/// N=2048 で比較する際、キャンセレーションにより最終値が縮小し
-/// [`PARITY_REL_TOL`]／[`PARITY_ABS_TOL`] の両方を割る 2 要素が決定的に
-/// 発生する（`docs/perf/cuda-gemm-candle-gate-remeasurement.md` §5.3・§11・
-/// `docs/perf/logs/cuda-gemm-candle-parity-1184/`）ため、比較対象側の
-/// 丸め誤差フロアを許容する第 3 項を OR 追加する。fandhe-ai 側 GEMM は
-/// 本項の救済なしに 0 fail のままであることをテストで固定する
+/// 判定式には対応する項が**設計上存在しない**（承認: イシュー #1241・
+/// `docs/candle-parity-tolerance-contract-decision.md` §8 のスコープ 3「ハーネス限定」）。
+/// [`GemmReference::verify`] が candle/Burn の cuBLAS/oneDNN 系参照 GEMM を N=2048 で比較する際、
+/// キャンセレーションで最終値が縮小し [`PARITY_REL_TOL`]／[`PARITY_ABS_TOL`] の両方を割る
+/// 2 要素が決定的に発生する（`docs/perf/cuda-gemm-candle-gate-remeasurement.md` §5.3・§11）ため、
+/// 比較対象側の丸め誤差フロアを許容する第 3 項を OR 追加する。fandhe-ai 側 GEMM は本項の
+/// 救済なしに 0 fail のままであることをテストで固定する
 /// （`bench-fandhe::tests::gemm_cpu_parity_zero_fail_without_scaled_rescue`）。
 ///
 /// **変更はユーザー承認必須**（[`PARITY_REL_TOL`] と同じ方針。
@@ -92,27 +75,20 @@ pub const F32_UNIT_ROUNDOFF: f64 = 1.0 / 16_777_216.0;
 
 /// TF32 Tensor Core（仮数部 10 bit）の unit roundoff（`2^-11`）。
 ///
-/// **イシュー #1987（承認出典: イシュー #1989・2026-09-18 承認記録コメント・
-/// `docs/candle-parity-precision-class-decision.md` §8）で導入した第 2 の
-/// 精度クラス**。burn 0.21 の CUDA バックエンドは常時 TF32
-/// （`bench-burn::validate_unsupported_flags` のコメント参照）で計算する
-/// ため、[`F32_UNIT_ROUNDOFF`]（`2^-24`）を前提とした第 3 救済項では
-/// burn cuda 行の丸め誤差フロア（#1984 の実測突合で中央値 4.0e-4〜1.6e-3）を
-/// 説明できない。#1984 の真値突合（`docs/perf/logs/parity-burn-tf32-truth-1984/`）
-/// は `u = 2^-11` を用いた線形 K 形 bound で burn cuda の fail 要素が
-/// 母集団全数救済されることを確認済み。
+/// 第 2 の精度クラス（承認: イシュー #1989・`docs/candle-parity-precision-class-decision.md` §8）。
+/// burn 0.21 の CUDA バックエンドは常時 TF32（`bench-burn::validate_unsupported_flags` の
+/// コメント参照）で計算するため、[`F32_UNIT_ROUNDOFF`]（`2^-24`）前提の第 3 救済項では
+/// burn cuda 行の丸め誤差フロアを説明できない。`u = 2^-11` の線形 K 形 bound で fail 要素が
+/// 母集団全数救済されることを確認済み（`docs/perf/logs/parity-burn-tf32-truth-1984/`）。
 ///
-/// [`PrecisionClass::Tf32`] が本定数を [`ScaledAbsTolerance::bound`] へ
-/// 供給する。**適用スコープは burn cuda 行に限定**（`bench-burn::main::
-/// precision_class`）し、candle・PyTorch・fandhe-ai（`verify_strict` 経路）
-/// は引き続き [`F32_UNIT_ROUNDOFF`]（`PrecisionClass::F32`）のまま不変。
+/// [`PrecisionClass::Tf32`] が本定数を [`ScaledAbsTolerance::bound`] へ供給する。
+/// **適用スコープは burn cuda 行に限定**（`bench-burn::main::precision_class`）し、candle・
+/// PyTorch・fandhe-ai（`verify_strict` 経路）は [`F32_UNIT_ROUNDOFF`]（`PrecisionClass::F32`）のまま。
 ///
-/// 本定数は spec `docs/spec/04-requirements.md` REQ-2 (b-2) の
-/// `u = 2^-24` 逐語固定へ抵触するため、(b) 形式の spec 提案
-/// （Fandhe-AI/fandhe-ai-spec#70。本 PR 時点で未マージ）が前提。
-/// spec マージ前の実装は #1247／#1250（spec#64 提案中に先行実装した前例）
-/// と同型。**変更はユーザー承認必須**（[`PARITY_SCALED_ABS_COEFF`] と同じ
-/// 方針。`.claude/rules/coding-rust.md`・`.claude/rules/security.md` A08）。
+/// spec `docs/spec/04-requirements.md` REQ-2 (b-2) の `u = 2^-24` 逐語固定に抵触するため、
+/// (b) 形式の spec 提案（Fandhe-AI/fandhe-ai-spec#70）が前提。
+/// **変更はユーザー承認必須**（[`PARITY_SCALED_ABS_COEFF`] と同じ方針。
+/// `.claude/rules/coding-rust.md`・`.claude/rules/security.md` A08）。
 pub const TF32_UNIT_ROUNDOFF: f64 = 1.0 / 2048.0;
 
 /// 比較対象（candle／burn／PyTorch）側が採用した数値精度のクラス
@@ -498,31 +474,21 @@ pub struct DumpOutcome {
     pub truncated: bool,
 }
 
-/// fail 要素の index・reference・実測値を `sink` へ書き出す（イシュー
-/// #1183）。[`GemmReference::verify`] が複合判定 fail 時にのみ第 2 パスと
-/// して呼ぶ（`compare_elementwise` の判定結果・集計は変更しない。本関数は
-/// 診断出力の追加のみを担う）。
+/// fail 要素の index・reference・実測値を `sink` へ書き出す。
+/// [`GemmReference::verify`] が複合判定 fail 時にのみ第 2 パスとして呼ぶ
+/// （`compare_elementwise` の判定結果・集計は変更しない。診断出力だけを担う）。
 ///
-/// 出力は 1 fail 要素につき 1 行（`PARITY_DUMP ...`）+ 呼び出し末尾の
-/// サマリ行（`PARITY_DUMP_SUMMARY ...`）。f32 の bit パターン
-/// （`ref_bits`/`actual_bits`）を併記するのは、10 進表記だけでは
-/// `docs/perf/cuda-gemm-candle-gate-remeasurement.md` §5.3 の「0 近傍の
-/// 丸め誤差」仮説を検証するのに不足するため。
+/// 出力は 1 fail 要素につき 1 行（`PARITY_DUMP ...`）+ 末尾のサマリ行（`PARITY_DUMP_SUMMARY ...`）。
+/// f32 の bit パターン（`ref_bits`/`actual_bits`）を併記するのは、10 進表記だけでは
+/// `docs/perf/cuda-gemm-candle-gate-remeasurement.md` §5.3 の「0 近傍の丸め誤差」仮説を
+/// 検証できないため。
 ///
-/// `n` は正方行列の一辺長（`row = idx / n`・`col = idx % n`）。長さ不一致は
-/// [`compare_elementwise`] と同じ `BenchError::ParityLengthMismatch` を返す。
-/// 書き込み失敗は `unwrap`/`expect` せず `BenchError::Io` へ変換する
-/// （coding-rust.md「本番経路で panic させない」）。
-///
-/// `n == 0` は `BenchError::InvalidShape` として拒否する。本関数は `pub` で
-/// あり、呼び出し元が現状 [`GemmReference::compute`] 経由の `n >= 1` 保証
-/// 済み値に限られるとしても、`pub` 関数の契約としてその保証は成立しない
-/// ため、`n == 0` かつ fail 要素を含む非空入力で `idx / n` が panic するの
-/// を防ぐ（AGENTS.md「本番経路の panic 禁止」。イシュー #1183 PR #1196
-/// codex-review 指摘・P1）。あわせて `actual.len() == n*n` も検証し、
-/// row/col 診断値の健全性（`idx` が `n×n` 平面に収まること）を保証する
-/// （[`gemm_element_count`] と同じ `checked_mul` 経路。`n*n` が
-/// `usize::MAX` を超える場合は `BenchError::SizeOverflow` を返す）。
+/// - 前提: `n` は正方行列の一辺長（`row = idx / n`・`col = idx % n`）。
+/// - エラー: `n == 0` は `BenchError::InvalidShape`（`pub` 関数の契約として `idx / n` の
+///   panic を防ぐ）。長さ不一致、または `actual.len() != n*n`（row/col を `n×n` 平面に収めるため）は
+///   `BenchError::ParityLengthMismatch`。`n*n` が `usize::MAX` を超えると
+///   `BenchError::SizeOverflow`（[`gemm_element_count`] と同じ `checked_mul` 経路）。
+///   書き込み失敗は panic せず `BenchError::Io`。
 pub fn dump_parity_failures(
     actual: &[f32],
     reference: &[f32],
@@ -602,17 +568,10 @@ pub fn dump_parity_failures(
 /// `--size` 由来の未検証な `n` から GEMM 入力・参照値の要素数（= `n*n`）を
 /// 検証して返す。
 ///
-/// イシュー #970 codex-review 指摘（PR #978・P1）: [`GemmReference::compute`]
-/// 側にのみ `checked_mul` 検証を置いても、3 つの呼び出し元
-/// （`bench-burn`/`bench-candle`/`bench-fandhe`）はいずれもその呼び出しより
-/// **先に** 未検証の `n` で `n * n`（`fill_vec` へ渡す要素数）を評価していた
-/// ため、debug ビルドではその時点で乗算オーバーフロー panic、release
-/// ビルドでも wrap した長さでベクタを確保・使用してしまい
-/// `GemmReference::compute` の検証まで到達できなかった（本番経路で panic
-/// させない契約違反。`.claude/rules/coding-rust.md`）。本関数を入力ベクタ
-/// 生成の**前**に呼び、検証済みの要素数を `fill_vec` と
-/// [`GemmReference::compute`]（後者は本関数を内部で呼び直すだけで二重に
-/// `checked_mul` しない）の双方で共有することで、検証漏れの経路を作らない。
+/// 呼び出し元（`bench-burn`/`bench-candle`/`bench-fandhe`）は入力ベクタ生成の**前**に
+/// 本関数を呼び、検証済みの要素数を `fill_vec` と [`GemmReference::compute`] で共有する
+/// （未検証の `n * n` は debug で overflow panic・release で wrap した長さで確保してしまう。
+/// 本番経路で panic させない契約。`.claude/rules/coding-rust.md`）。
 pub fn gemm_element_count(n: usize) -> Result<usize, BenchError> {
     n.checked_mul(n).ok_or(BenchError::SizeOverflow { n })
 }
@@ -625,11 +584,10 @@ pub fn gemm_element_count(n: usize) -> Result<usize, BenchError> {
 /// （`tests::compute_is_bit_identical_to_sequential_k_ascending` で固定）。
 pub struct GemmReference {
     c: Vec<f32>,
-    /// 正方行列の一辺長（[`dump_parity_failures`] の `row`/`col` 復元に使う。
-    /// イシュー #1183）。
+    /// 正方行列の一辺長（[`dump_parity_failures`] の `row`/`col` 復元に使う）。
     n: usize,
     /// [`ParityDumpConfig::from_env`] を [`compute`](Self::compute) 内で 1 回
-    /// だけ読んだ結果。`None` なら [`verify`](Self::verify) は従来どおり
+    /// だけ読んだ結果。`None` なら [`verify`](Self::verify) は
     /// `compare_elementwise` のみを呼び、ダンプ処理へは一切入らない
     /// （環境変数未設定時の出力・判定・終了コード不変を構造的に保証する）。
     dump: Option<ParityDumpConfig>,
@@ -649,8 +607,7 @@ impl GemmReference {
     /// させない。`.claude/rules/coding-rust.md`）。
     ///
     /// [`PARITY_DUMP_ENV`] を warmup 反復の前にここで 1 回だけ読み、不正な
-    /// 値は起動直後に型付きエラーとして返す（20 反復後ではなく fail-fast。
-    /// イシュー #1183）。
+    /// 値は起動直後に型付きエラーとして返す（20 反復後ではなく fail-fast）。
     pub fn compute(n: usize, a: &[f32], b: &[f32]) -> Result<Self, BenchError> {
         let dump = ParityDumpConfig::from_env()?;
         if n == 0 {
@@ -662,8 +619,7 @@ impl GemmReference {
         // [`gemm_element_count`] を既に呼んでいるため、ここでの再検証は
         // 同じ検証を重複させるだけだが、`GemmReference::compute` 単体でも
         // 契約が閉じるよう同じ検証済み経路（`checked_mul`）を通す
-        // （coding-rust.md「本番経路で panic させない」。イシュー #970
-        // codex-review 指摘・P1）。
+        // （coding-rust.md「本番経路で panic させない」）。
         let expected = gemm_element_count(n)?;
         if a.len() != expected {
             return Err(BenchError::ParityLengthMismatch {
@@ -697,7 +653,7 @@ impl GemmReference {
         // `expected` 以下に収まりオーバーフローしない。
         //
         // `std::thread::Scope::spawn` は OS のスレッド生成に失敗すると
-        // panic する（イシュー #970 codex-review 指摘・P1）。並列度分の
+        // panic する。並列度分の
         // スレッドを無条件生成すると、プロセス・スレッド数上限や一時的
         // リソース不足でベンチ CLI 全体が panic しうるため、
         // `std::thread::Builder::spawn_scoped` で `io::Result` として
@@ -806,9 +762,8 @@ impl GemmReference {
     /// [`compare_elementwise`] の薄い便宜メソッド（呼び出し側が参照値を
     /// 都度 `as_slice()` する必要をなくす）。fail 要素があり
     /// [`ParityDumpConfig`] が有効化されている場合のみ、判定結果・戻り値を
-    /// 変えずに stderr へ第 2 パスのダンプを行う（イシュー #1183。
-    /// `dump == None`〈環境変数未設定〉のときは本メソッドは
-    /// `compare_elementwise` を呼ぶだけで従来と完全に同じ挙動になる）。
+    /// 変えずに stderr へ第 2 パスのダンプを行う
+    /// （`dump == None`〈環境変数未設定〉のときは `compare_elementwise` を呼ぶだけ）。
     pub fn verify(&self, out: &[f32]) -> Result<ParityStats, BenchError> {
         let mut stderr = std::io::stderr();
         self.verify_with_sink(out, &mut stderr)
@@ -823,8 +778,7 @@ impl GemmReference {
     /// fandhe-ai 自身の出力を `self.tol` 込みで検証すると、既存複合判定
     /// （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）に違反する自社側
     /// 回帰が `scaled_abs_bound` 以下に収まる限り `fail_count=0` として
-    /// 救済されてしまい、`compare_gemm_gate.py`／`summarize.py` が見逃す
-    /// （イシュー #1247 PR #1443 codex-review 指摘・P1）。`GemmReference::verify`
+    /// 救済されてしまい、`compare_gemm_gate.py`／`summarize.py` が見逃す。`GemmReference::verify`
     /// は `bench-fandhe`/`bench-candle`/`bench-burn` の 3 バイナリで共有
     /// される汎用経路のため、救済適用の可否はメソッド単位で明示的に選び、
     /// `bench-fandhe::run_gemm` は必ずこちらを呼ぶ（`self.tol` を経由
@@ -850,7 +804,7 @@ impl GemmReference {
     /// [`verify_strict`](Self::verify_strict) の共通実装。`tol` を呼び出し側
     /// から明示的に受け取ることで、救済（[`ScaledAbsTolerance`]）の
     /// 適用有無をメソッド選択の時点で固定する（`self.tol` への暗黙依存を
-    /// 断つ。イシュー #1247 PR #1443 codex-review 指摘・P1）。
+    /// 断つ）。
     fn verify_with_sink_and_tol(
         &self,
         out: &[f32],
@@ -862,8 +816,7 @@ impl GemmReference {
         // `+ 1` は overflow-checks 有効ビルドで本番経路 panic になりうる
         // ため（本体規約「本番経路で panic させない」。`.claude/rules/coding-rust.md`）、
         // `saturating_add` で飽和させる。診断ラベルが `usize::MAX` に
-        // 貼り付いても判定結果（`stats`）には一切影響しない
-        // （codex-review 指摘・イシュー #1183 PR #1196 P1）。
+        // 貼り付いても判定結果（`stats`）には一切影響しない。
         let call_index = self.verify_calls.get().saturating_add(1);
         self.verify_calls.set(call_index);
 
@@ -944,8 +897,7 @@ mod tests {
         ));
     }
 
-    /// イシュー #970 codex-review 指摘（P1）の回帰テスト: `--size` 由来の
-    /// 未検証な `n` に対し `n * n` が `usize` をオーバーフローする場合、
+    /// 回帰テスト: `--size` 由来の未検証な `n` に対し `n * n` が `usize` をオーバーフローする場合、
     /// panic（debug ビルドの overflow-checks・release ビルドの
     /// `chunks_mut(0)`）ではなく型付きエラーを返すことを確認する。
     #[test]
@@ -957,8 +909,7 @@ mod tests {
         ));
     }
 
-    /// イシュー #970 codex-review 指摘（PR #978・P1）の回帰テスト:
-    /// [`gemm_element_count`] は呼び出し元（3 バイナリの `run_gemm`/
+    /// 回帰テスト: [`gemm_element_count`] は呼び出し元（3 バイナリの `run_gemm`/
     /// `gemm_inputs`）が入力ベクタ生成前に呼ぶ共通関数。巨大な `n` に対し
     /// panic せず `SizeOverflow` を返すことを、`GemmReference::compute` と
     /// 独立に確認する（入力ベクタ生成前の検証経路が抜け落ちていないかの
@@ -1493,8 +1444,7 @@ mod tests {
 
     #[test]
     fn dump_parity_failures_truncates_at_limit() {
-        // n*n = 9 要素（3x3）。`actual.len() == n*n` 検証（イシュー #1183
-        // PR #1196 codex-review 指摘・P1）と整合させるため、要素数を n=3 の
+        // n*n = 9 要素（3x3）。`actual.len() == n*n` 検証と整合させるため、要素数を n=3 の
         // 正方行列として揃える。
         let reference = vec![1.0f32; 9];
         let mut actual = reference.clone();
@@ -1554,7 +1504,7 @@ mod tests {
         assert!(text.contains("abs=inf") || text.contains("abs=NaN"));
     }
 
-    /// イシュー #1183 PR #1196 codex-review 指摘（P1）の回帰確認: `pub` 関数
+    /// 回帰確認: `pub` 関数
     /// である `dump_parity_failures` は `n == 0` かつ fail 要素を含む
     /// 非空入力を渡されても `idx / n` で panic せず、型付きエラー
     /// `BenchError::InvalidShape` を返す。
@@ -1696,8 +1646,7 @@ mod tests {
     /// の値を独立 workspace の制約下で再定義したもの（両定数のドキュメント
     /// コメント参照）。本体側だけが変更されるとここが静かに乖離し、ベンチの
     /// 合否判定・レポート表示（`summarize.py` の `CHECKSUM_*`/`PARITY_*`
-    /// 経由）が本体の承認済み契約と食い違う（イシュー #970 codex-review
-    /// 指摘・PR #978 P1）。単一の正へ集約できない（deps-policy.md 第 9
+    /// 経由）が本体の承認済み契約と食い違う。単一の正へ集約できない（deps-policy.md 第 9
     /// 区分により本体クレートへ path 依存できない）ため、代わりに本体
     /// ソースを直接読んで数値を機械照合し、乖離を fail-closed（パース失敗
     /// も含め test failure）で検知する。
