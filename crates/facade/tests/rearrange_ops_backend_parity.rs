@@ -101,8 +101,7 @@ fn cpu_forward_matches_naive_reference() {
 /// `NaN` payload を含む forward（`flip`／`roll`／`repeat`／`tile` の
 /// 全 4 種）も CPU・NaiveOps 間で bit 一致すること（コピー演算のため
 /// payload も保存される契約。`bool_ops_backend_parity.rs`・
-/// `masked_select_preserves_nan_bits` と同種の確認。当初は `flip` のみ
-/// だった網羅不足をイシュー #2143 レビュー指摘の類型分析で発見し是正）。
+/// `masked_select_preserves_nan_bits` と同種の確認）。
 #[test]
 fn cpu_forward_preserves_nan_bits() {
     let data = f32_fixture_1d();
@@ -131,9 +130,7 @@ fn cpu_forward_preserves_nan_bits() {
 
 /// `flip`／`roll` の backward は各入力要素への寄与が常に 1 つのため
 /// bit 完全一致する（CPU と NaiveOps の突き合わせ）。両演算を同一
-/// テストで検証する（イシュー #2143 レビュー指摘対応・PR #2256
-/// codex-review 指摘: 関数名・doc が `flip`／`roll` 両方を謳いながら
-/// `roll` backward を実行していなかった）。
+/// テストで検証する。
 #[test]
 fn cpu_flip_roll_backward_bit_matches_naive_reference() {
     let data = f32_fixture_2x3();
@@ -180,7 +177,7 @@ fn cpu_flip_roll_backward_bit_matches_naive_reference() {
 /// （scatter-add）。CPU と NaiveOps はいずれもホスト参照実装
 /// （`.claude/rules/coding-rust.md` REQ-2 統一複合判定）で比較する。
 /// `tile` も `repeat` と同じ scatter-add 構造のため同一テストで
-/// 突き合わせる（イシュー #2143 レビュー指摘: 実機側 `#[ignore]`
+/// 突き合わせる（実機側 `#[ignore]`
 /// テスト（`cuda_repeat_tile_backward_matches_cpu_reference`／
 /// `metal_repeat_tile_backward_matches_cpu_reference`）と対称の
 /// カバレッジを CPU 側にも持たせる）。
@@ -244,9 +241,7 @@ fn cpu_repeat_tile_backward_matches_naive_reference_within_tolerance() {
 // ---------------------------------------------------------------------
 
 /// forward（`flip`／`roll`／`repeat`／`tile` の全 4 種）が CPU と Metal
-/// 実機で bit 完全一致することを確認する（イシュー #2143 レビュー指摘・
-/// PR #2256 codex-review 指摘: 従来は `flip` のみで `roll`／`repeat`／
-/// `tile` の実機 forward 経路が未検証だった）。
+/// 実機で bit 完全一致することを確認する。
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Metal 実機が必要。docs/perf/logs/shape-repeat-tile-flip-roll-2143/README.md 参照"]
@@ -277,8 +272,8 @@ fn metal_forward_matches_cpu_reference() {
 }
 
 /// forward（`flip`／`roll`／`repeat`／`tile` の全 4 種）が CPU と CUDA
-/// 実機（DGX Spark GB10）で bit 完全一致することを確認する（イシュー
-/// #2143 レビュー指摘・PR #2256 codex-review 指摘。上記 Metal 版と対称）。
+/// 実機（DGX Spark GB10）で bit 完全一致することを確認する（
+/// 上記 Metal 版と対称）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10）が必要。docs/perf/logs/shape-repeat-tile-flip-roll-2143/README.md 参照"]
 fn cuda_forward_matches_cpu_reference() {
@@ -309,10 +304,7 @@ fn cuda_forward_matches_cpu_reference() {
 
 /// `flip`／`roll` backward（scatter-add だが各入力要素への寄与が常に
 /// 1 つのため bit 完全一致する契約。モジュール doc 参照）の CPU／Metal
-/// 実機比較（イシュー #2143 レビュー指摘・PR #2256 codex-review 指摘:
-/// `roll` backward の実機比較テストが欠けていた。さらに 2 巡目の
-/// codex-review 指摘で `flip` backward の実機比較テストも欠けている
-/// ことが判明したため、CPU 側同様に両演算を同一テストで検証する）。
+/// 実機比較（CPU 側同様に両演算を同一テストで検証する）。
 /// CPU 側の同型カバレッジは
 /// `cpu_flip_roll_backward_bit_matches_naive_reference`。
 #[cfg(target_os = "macos")]
@@ -360,8 +352,7 @@ fn metal_flip_roll_backward_matches_cpu_reference() {
 }
 
 /// `flip`／`roll` backward の CPU／CUDA 実機（DGX Spark GB10）比較。上記
-/// Metal 版と対称（イシュー #2143 レビュー指摘・PR #2256 codex-review
-/// 指摘。2 巡目の指摘で `flip` backward が追加された経緯も同じ）。
+/// Metal 版と対称。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10）が必要。docs/perf/logs/shape-repeat-tile-flip-roll-2143/README.md 参照"]
 fn cuda_flip_roll_backward_matches_cpu_reference() {
@@ -408,9 +399,7 @@ fn cuda_flip_roll_backward_matches_cpu_reference() {
 /// `repeat`／`tile` backward（scatter-add）の CPU／実機比較。README
 /// 「期待結果」節が明記する「GPU の scatter 加算順序次第では厳密な bit
 /// 一致にならない可能性があるため REQ-2 統一複合判定で比較する」を
-/// 実測する手段（イシュー #2143 レビュー指摘: 従来の `#[ignore]` テスト
-/// は `flip` の forward のみで repeat／tile backward の実機カバレッジが
-/// 存在しなかった）。CPU 側の同型カバレッジは
+/// 実測する手段。CPU 側の同型カバレッジは
 /// `cpu_repeat_tile_backward_matches_naive_reference_within_tolerance`。
 #[cfg(target_os = "macos")]
 #[test]
