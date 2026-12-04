@@ -431,7 +431,8 @@ fn conv_2d(
             auto_pad_axis(auto_pad, in_len, k, s, d).ok_or_else(|| OpError::InvalidConvAttribute {
                 reason: format!(
                     "Conv: `auto_pad` の補完パディングを計算できない（入力長 {in_len}・\
-                         kernel {k}・stride {s}・dilation {d}。stride 0 かオーバーフロー）"
+                         kernel {k}・stride {s}・dilation {d}。\
+                         入力長 0・stride 0・オーバーフローのいずれか）"
                 ),
             })
         };
