@@ -3407,6 +3407,11 @@ impl Sequential {
     ///   分割の解決（`resolve_validation_split`）が E1 より前に行数不一致を `InvalidArgument` として返す
     ///   （分割なしでは E1 の後）。
     ///
+    /// # `ModelCheckpoint` の注記
+    ///
+    /// `Err` のとき、`ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより新しい
+    /// 重みを含みうる。分けたい場合は呼び出しごとに新しい `ModelCheckpoint`・保存先を用意する。
+    ///
     /// # Examples
     ///
     /// ```
@@ -5430,7 +5435,7 @@ mod lbfgs_fit_failure_tests {
     /// - （4）同じモデルで再度 `fit`／`evaluate` が呼び出し可能である
     ///
     /// **決定的な失敗誘発**: `LbfgsConfig::line_search`（既定 `LbfgsLineSearch::None`。固定ステップ）でも、
-    /// 反復末尾で closure を再評価して次反復の `loss`／`flat_grad` を得る契約（`lbfgs.rs`
+    /// 固定ステップの反復は「`x += t·d` 更新直後の反復末尾で closure を再評価し次反復の `loss`／`flat_grad` を得る」契約（`lbfgs.rs`
     /// モジュール doc）により `max_iter >= 2` で closure が複数回呼ばれる。極端に大きい `lr`（`1e30`）で
     /// 1 回目のステップを踏むとパラメータが桁違いに巨大化する（それ自体はまだ有限）。この巨大パラメータで
     /// forward した 2 回目の評価は MSE の二乗項が `f32::MAX`（約 3.4e38）を超えて `inf` になり
