@@ -9,7 +9,7 @@
 //! - `LowerAndStripPunctuation` は小文字化 → 句読点除去の順で適用する
 //!
 //! 論点 3 のうち ASCII 部分は承認済み（`docs/facade-text-vectorization-design.md`
-//! §16.7）。Unicode 小文字化は opt-in の `UnicodeLower`
+//! §16.7）。Unicode 小文字化は opt-in の `UnicodeLower` として提供する
 //! （設計記録 §18。既定と既存 4 値は不変）。
 //!
 //! 上限検査（`TextLimits`）は呼び出し側が入口で先に行う。ASCII 系 4 値は出力が

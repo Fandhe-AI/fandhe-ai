@@ -22,7 +22,7 @@
 //!
 //! # 範囲外
 //! ROCm の Embedding・LayerNorm 部品は未実装（既定の `Unsupported`。決定記録 §14）なので `#[ignore]` の実機テストも
-//! 置かない。CUDA・Metal の実機比較は `train_step_chain_embedding_tests_4388`・`train_step_chain_layer_norm_tests_4387`
+//! 置かない。Embedding・LayerNorm 部品は CUDA・Metal で実装済みで、実機比較は `train_step_chain_embedding_tests_4388`・`train_step_chain_layer_norm_tests_4387`
 //! の `cuda`・`metal` モジュールが担う（系列入力は CPU のみ）。`fit_on` は Embedding を引き続き `Unsupported` で拒否する。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
