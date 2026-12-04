@@ -1,13 +1,13 @@
-//! 短時間フーリエ変換 `Stft`／`Istft` の `create_graph` 対応（イシュー #3804・親 #3733・決定記録
+//! 短時間フーリエ変換 `Stft`／`Istft` の `create_graph` 対応（決定記録
 //! `docs/autodiff-higher-order-grad-decision.md` §42・§63）。
 //!
 //! 親モジュール [`super`]（`create_graph.rs`）の `replay_op`（forward 再生）・`build_cgrads`
 //! （1 階 VJP の子テープ記録）・`validate_ancestors`（入口の事前拒否）から呼ばれる。
 //!
-//! **方式（随伴 Op の対。§42.2 案 A）**: `Stft`・`Istft` は入力に対して実線形で、1 階 VJP の
-//! ホスト関数（`fft::stft_vjp_host`・`fft::istft_vjp_host`）が `Sᵀ`・`Iᵀ` そのものである。
-//! overlap-add を `Var` 演算で組むと O(T) 個のノードが要るため、随伴を内部 Op の対
-//! `Op::StftAdjoint`（`Sᵀ g`）・`Op::IstftAdjoint`（`Iᵀ g`）として 1 ノードで積む。
+//! **方式（随伴 Op の対。§42.2 案 A）**: `Stft`・`Istft` は入力に対して実線形で、1 階 VJP のホスト関数
+//! （`fft::stft_vjp_host`・`fft::istft_vjp_host`）が `Sᵀ`・`Iᵀ` そのものである。overlap-add を `Var` 演算で
+//! 組むと O(T) 個のノードが要るため、随伴を内部 Op の対 `Op::StftAdjoint`（`Sᵀ g`）・`Op::IstftAdjoint`
+//! （`Iᵀ g`）として 1 ノードで積む。
 //! - `Stft` の cgrad: `dx = StftAdjoint(g)`。`StftAdjoint` の cgrad: `dg = Stft(up)`。
 //! - `Istft` の cgrad: `dX = IstftAdjoint(g)`。`IstftAdjoint` の cgrad: `dg = Istft(up)`。
 //!
@@ -17,11 +17,10 @@
 //! 全バックエンドでホストへのフォールバック）。
 //!
 //! **数値契約**: 新しい数値判定（適用判定・S1）は置かない（§42.14 点 3）。`cg.grad` は 1 階と REQ-2
-//! 統一複合判定で一致し、窓は非追跡（窓への勾配は流れない）。`StftPadMode` の未知 variant は
-//! 検査せず、ホスト関数の対応範囲に従う（点 4）。保証外は三階以上・真の値が f32 を超える場合。
-//!
-//! **メモリ見積もり**: 追加ノードは 1 Op あたり 1 個（信号またはスペクトルと同サイズの f32 テンソル
-//! 1 本）で、窓は `n_fft` 要素のクローン。確保サイズは `stft_layout`／`istft_layout` が検査する。
+//! 統一複合判定で一致し、窓は非追跡（窓への勾配は流れない）。`StftPadMode` の未知 variant は検査せず、
+//! ホスト関数の対応範囲に従う（点 4）。保証外は三階以上・真の値が f32 を超える場合。
+//! 追加ノードは 1 Op あたり 1 個（信号またはスペクトルと同サイズの f32 テンソル 1 本）で、窓は `n_fft`
+//! 要素のクローン。確保サイズは `stft_layout`／`istft_layout` が検査する。
 
 use fandhe_ai_tensor_core::Tensor;
 use fandhe_ai_tensor_core::fft::{self, IstftParams, StftParams};

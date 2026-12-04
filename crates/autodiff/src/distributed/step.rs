@@ -1,13 +1,13 @@
-//! 勾配平均を optimizer ステップへ結線する分散ステップの公開入口（イシュー #3146）。
+//! 勾配平均を optimizer ステップへ結線する分散ステップの公開入口。
 //!
-//! 役割: 各ランクが自分のバッチで backward した後、勾配を `RingCommunicator` で全ランク平均し
-//! （`DeviceParamStore::mean_reduce_grads`。`optim/device_store/distributed.rs`）、平均勾配で既存の
-//! `DeviceParamStore::step`／`step_adam`／`step_adamw` を呼ぶ。順序は
-//! backward → `param_grads_to_host`（登録順）→ 平坦化 → all-reduce（平均）→ 分割 → optimizer ステップ。
+//! 役割: backward 後に勾配を `RingCommunicator` で全ランク平均し（`DeviceParamStore::mean_reduce_grads`。
+//! `optim/device_store/distributed.rs`）、平均勾配で既存の `DeviceParamStore::step`／`step_adam`／
+//! `step_adamw` を呼ぶ。順序は backward → `param_grads_to_host`（登録順）→ 平坦化 → all-reduce（平均）
+//! → 分割 → optimizer ステップ。
 //!
-//! なぜフリー関数か: facade は `DeviceParamStore` を再エクスポートしているため、inherent method に
-//! `&mut RingCommunicator` を取らせると内部型が facade の公開面へ漏れる。本モジュールは facade が
-//! 再エクスポートしないので公開面は変わらない。facade への公開は #3147、CPU 複数プロセス検証は #3148。
+//! フリー関数にする理由: facade は `DeviceParamStore` を再エクスポートしているため、inherent method に
+//! `&mut RingCommunicator` を取らせると内部型が facade の公開面へ漏れる。本モジュールは再エクスポート
+//! しないので公開面は変わらない。facade への公開は #3147。
 //!
 //! # 呼び出し契約
 //!

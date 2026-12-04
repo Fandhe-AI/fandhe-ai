@@ -1,11 +1,10 @@
 //! DDP 初期形の勾配平均を [`DeviceParamStore`] の既存 `step*` へ結線する内部ヘルパ
-//! （イシュー #3146。設計の正本は `docs/facade-distributed-host-collective-decision.md` §6・§14・§15）。
+//! （設計の正本は `docs/facade-distributed-host-collective-decision.md` §6・§14・§15）。
 //!
 //! `device_store` の子モジュール（`device_store.rs` の `mod distributed;`）。private フィールド
-//! （`layout`・`total_numel`・`pending`）に触るためここに置く。公開入口は
-//! [`crate::distributed::step`] のフリー関数で、本ヘルパはそこからだけ呼ばれる（facade は
-//! `DeviceParamStore` を再エクスポートしているため、inherent method にすると `RingCommunicator` が
-//! facade の公開面へ漏れる。公開は #3147）。
+//! （`layout`・`total_numel`・`pending`）に触るためここに置く。公開入口は [`crate::distributed::step`] の
+//! フリー関数で、本ヘルパはそこからだけ呼ばれる（facade は `DeviceParamStore` を再エクスポートしているため、inherent method にすると
+//! `RingCommunicator` が facade の公開面へ漏れる。公開は #3147）。
 //!
 //! # 設計方針: AMP 結線（`amp.rs`）と同じ形
 //!

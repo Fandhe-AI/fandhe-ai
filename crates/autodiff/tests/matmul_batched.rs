@@ -1,5 +1,5 @@
-//! `Var::matmul` のバッチ次元対応（イシュー #1715。親 #1600。spec REQ-9
-//! 2026-09-12 追記 Tier 1「バッチ行列積」）の受け入れ条件対応テスト。
+//! `Var::matmul` のバッチ次元対応（spec REQ-9 Tier 1
+//! 「バッチ行列積」）の受け入れ条件対応テスト。
 //!
 //! - rank≥3 の `Var::matmul` forward が per-batch 2 次元 `matmul`（バッチ
 //!   をほどいて個別に呼んだもの）と bit 完全一致すること。
@@ -183,8 +183,7 @@ fn matmul_batched_backward_matches_numeric_grad_equal_batch() {
 }
 
 /// 空の勾配（`m == 0`／`n == 0`）を巨大なバッチ軸から縮約する backward
-/// が、`axis_len` 回の空ループへ入らず直ちに返る（PR #1810 codex-review
-/// P2 是正の回帰テスト）。`a = [1, 0, 1]`・`b = [B, 1, 0]`（B = 2^40）は
+/// が、`axis_len` 回の空ループへ入らず直ちに返る。`a = [1, 0, 1]`・`b = [B, 1, 0]`（B = 2^40）は
 /// 入力・出力・勾配のいずれも実データを持たずに構成できる。
 #[test]
 fn matmul_batched_backward_with_empty_grad_and_huge_batch_returns_immediately() {
@@ -206,8 +205,7 @@ fn matmul_batched_backward_with_empty_grad_and_huge_batch_returns_immediately() 
 }
 
 /// 空の勾配から復元する縮約先（`target_shape`）が確保不能な巨大形状
-/// でも panic せず型付きエラーを返す（PR #1810 codex-review P1 是正の
-/// 回帰テスト）。1 要素を `[1, H, 1]`（H = isize::MAX / 4 + 1）へ
+/// でも panic せず型付きエラーを返す。1 要素を `[1, H, 1]`（H = isize::MAX / 4 + 1）へ
 /// broadcast した `a` と空の `b = [0, 1, 1]` では forward 出力と
 /// `da_full = [0, H, 1]` は空テンソルとして成立するが、縮約先 `[1, H, 1]`
 /// は H 個の f32 でバイトサイズが `isize::MAX` を超える。

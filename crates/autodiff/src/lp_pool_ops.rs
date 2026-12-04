@@ -1,22 +1,22 @@
 //! `lp_pool1d`／`lp_pool2d`／`lp_pool3d`（PyTorch `F.lp_pool1d`／`lp_pool2d`／`lp_pool3d`、
-//! `nn.LPPool1d`／`LPPool2d`／`LPPool3d` 相当）の自由関数（イシュー #3825・親 #3768。設計記録
+//! `nn.LPPool1d`／`LPPool2d`／`LPPool3d` 相当）の自由関数（設計記録
 //! `docs/autodiff-pool3d-ops-decision.md` §19）。
 //!
 //! **新規 `Op`・`BackendOps`・カーネル・`unsafe`・依存はゼロ**。既存の `Var::pow_scalar`・
-//! `Var::avg_pool{1,2,3}d`・`Var::sign`・`Var::abs`・`Var::relu`・`Var::mul` の合成のみで、CPU・CUDA・
-//! Metal の全バックエンドに既存経路で到達する。呼び出し元は `Var::{lp_pool1d, lp_pool2d, lp_pool3d}`
-//! （1 行委譲）と `nn::{LpPool1d, LpPool2d, LpPool3d}` 層。本モジュールは facade から再エクスポートしない。
+//! `Var::avg_pool{1,2,3}d`・`Var::sign`・`Var::abs`・`Var::relu`・`Var::mul` の合成のみで、CPU・CUDA・Metal の全バックエンドに
+//! 既存経路で到達する。呼び出し元は `Var::{lp_pool1d, lp_pool2d, lp_pool3d}`（1 行委譲）と
+//! `nn::{LpPool1d, LpPool2d, LpPool3d}` 層。本モジュールは facade から再エクスポートしない。
 //!
-//! **式**（PyTorch `F.lp_pool*d` と同じ演算順）: `s = avg_pool(x^p)`、`z = sign(s) * relu(|s|)`、
-//! `y = (z * K)^(1/p)`（`K = Π kernel_size`）。窓和は `avg_pool` の契約（`f64` 蓄積・`K` で割って 1 回だけ
-//! `f32` へ戻す）に従い、`×K` と `pow(1/p)` は `f32` で行う（`mul_add` は使わず FMA 契約は不変）。
-//! `padding = 0` のため divisor は常に `K` で、`count_include_pad` は結果に影響しない。
+//! **式**（PyTorch と同じ演算順）: `s = avg_pool(x^p)`、`z = sign(s) * relu(|s|)`、`y = (z * K)^(1/p)`
+//! （`K = Π kernel_size`）。窓和は `avg_pool` の契約（`f64` 蓄積・`K` で割って 1 回だけ `f32` へ戻す）に
+//! 従い、`×K` と `pow(1/p)` は `f32` で行う（`mul_add` は使わず FMA 契約は不変）。`padding = 0` のため
+//! divisor は常に `K` で、`count_include_pad` は結果に影響しない。
 //!
 //! **NaN・勾配**: 負の入力と非整数 `p` では `x^p` が NaN になり出力も NaN。全零窓の勾配は `Op::Relu` の
 //! VJP が要素選択のため 0（NaN にならない）。`0 < p < 1` かつ窓内に 0 がある場合は `x^p` の勾配が
 //! 非有限になりうる（PyTorch も同様）。
 //!
-//! **`create_graph` 非対応**: `Sign` が replay できないため、二階微分は型付きエラーになる（#3768 Q3 (a)）。
+//! **`create_graph` 非対応**: `Sign` が replay できないため、二階微分は型付きエラーになる。
 //!
 //! **境界検査（REQ-8・`.claude/rules/security.md` A03）**: `norm_type` は有限かつ `> 0`、`ceil_mode=true` は
 //! 拒否、rank・`kernel_size`・出力 shape を検査し、`K = Π kernel_size` は `checked_mul` で計算して

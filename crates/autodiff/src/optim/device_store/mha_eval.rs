@@ -1,18 +1,18 @@
-//! 常駐チェーンの MultiheadAttention forward（検証・読み取り専用。イシュー #4389。決定記録
+//! 常駐チェーンの MultiheadAttention forward（検証・読み取り専用。決定記録
 //! `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
 //!
 //! # 役割と呼び出し文脈
 //! `conv_eval::evaluate_device_chain_layers` が `ResidentChainLayer::MultiheadAttention` を含む層列を
 //! 受け取ったとき、静的検査（[`plan_mha_chain`]）と実行（[`run_mha_chain`]）をここへ委ねる。
-//! 部品は `BackendOps::multihead_attention_forward_device_tracked`（CPU・CUDA〈#4507〉・Metal〈#4518〉が実装。ROCm は
+//! 部品は `BackendOps::multihead_attention_forward_device_tracked`（CPU・CUDA・Metal が実装。ROCm は
 //! 既定の `Unsupported`）。入出力はデバイスバッファのまま、ホストへ実体化しない。
 //!
-//! # 範囲（本 issue の線引き）
+//! # 範囲
 //! - 対応するのは forward と損失（MSE・mean）だけ。self-attention・`batch_first = true`・マスクなし・
 //!   非 causal・kdim = vdim = E。MHA だけの列を担当する。dense（Linear・LayerNorm・Embedding）との混在は
-//!   `dense_seq_eval`（#4492）、Conv2d/MaxPool2d/Flatten との混在は `Unsupported`。
+//!   `dense_seq_eval`、Conv2d/MaxPool2d/Flatten との混在は `Unsupported`。
 //! - 学習（backward・SGD 更新）は別経路: ノード列版の内部入口 `train_step_device_chain_nodes_with_loss` が
-//!   `ResidentChainNode::MultiheadAttention` を受け、`train_chain/mha_train.rs` が担う（#4390）。
+//!   `ResidentChainNode::MultiheadAttention` を受け、`train_chain/mha_train.rs` が担う。
 //!   公開の `train_step_device_chain`（`ChainStep` のタプル）は Linear 専用のまま MHA に届かない。
 //!
 //! # 失敗の境界（A08）
