@@ -1,8 +1,6 @@
-//! `Var::nll_loss`／`kl_div_loss`／`kl_div_loss_with_log_target` の
-//! facade 到達経路（既存
-//! `Var` 再エクスポート経由。`crates/facade/src/lib.rs` への新規
-//! `pub use`／`pub fn` は追加していない ── `docs/compat-api-scope.md`
-//! §5 範囲拡張手続きの対象外）の受け入れ条件対応テスト。
+//! `Var::nll_loss`／`kl_div_loss`／`kl_div_loss_with_log_target` の facade 到達経路（既存 `Var`
+//! 再エクスポート経由。`crates/facade/src/lib.rs` への新規 `pub use`／`pub fn` は追加していない ──
+//! `docs/compat-api-scope.md` §5 範囲拡張手続きの対象外）の受け入れ条件対応テスト。
 //! `bce_backend_parity.rs` と同型の構成を踏襲する。
 //!
 //! `BackendOps::nll_loss`／`nll_loss_backward`・`kl_div_loss`／

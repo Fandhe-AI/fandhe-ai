@@ -3,9 +3,8 @@
 //! 役割: 利用者がメモリ上で渡した語彙から lookup 表を作り、トークン文字列を
 //! `i32` の id へ引く。id 0 はパディング（トークン `""`）、id 1 は OOV
 //! （トークン `"[UNK]"`）、利用者の語彙は id 2 から入力順に振る。呼び出し元は
-//! 後続の adapt（#2901。頻度順に並べた語彙を `from_tokens` へ渡す）と
-//! transform（#2902。分割後のトークンを `lookup` で id 化する）。設計の正は
-//! `docs/facade-text-vectorization-design.md` §3・§6・§8・§13。
+//! adapt（頻度順の語彙を `from_tokens` へ渡す）と transform（分割後のトークンを
+//! `lookup` で id 化する）。設計の正は `docs/facade-text-vectorization-design.md` §3・§6・§8・§13。
 //!
 //! 設計上の要点:
 //! - 構築は件数（予約 2 件込み）→ 要素ごとのバイト長・空・予約・重複の順に検査し、

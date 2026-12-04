@@ -1069,8 +1069,8 @@ type FitBatch<T> =
 
 /// [`Sequential::run_fit`] が使うバッチ供給源の 3 形態（サンプル別重みなし／あり／
 /// prefetch 付き重みなし）。成分数が異なる型を 1 つのバッチ反復へ正規化し、
-/// 重みなしの経路は従来の 2 成分ローダのまま保つ（イシュー #2564）。
-/// `Prefetch` は `fit_with_prefetch`（イシュー #2605・親 #2603）専用で、
+/// 重みなしの経路は 2 成分ローダのまま保つ。
+/// `Prefetch` は `fit_with_prefetch` 専用で、
 /// `PrefetchDataLoader` が同一 seed・同一バッチ列を worker で先読みする
 /// （`docs/tensor-core-data-prefetch-decision.md` §4）。
 enum FitLoader<T: Element> {
@@ -1793,9 +1793,9 @@ pub(super) struct Compiled {
     /// ここに保持する（`optimizer` と同じ理由）。
     pub(super) amp: Option<AmpState>,
     /// [`Sequential::compile_with_param_groups`] で渡された param groups
-    /// （イシュー #2553。既定は空 = 従来の `compile()` 経路）。step 時の検証
+    /// （既定は空 = 通常の `compile()` 経路）。step 時の検証
     /// （`resolve_slot_hparams`）が使うため compile 時には中身を検証しない。
-    /// `save_model`／`load_model` で保存・復元される（#3835。決定記録 §18）。
+    /// `save_model`／`load_model` で保存・復元される（決定記録 §18）。
     pub(super) param_groups: Vec<ParamGroup>,
     /// compile 時点の optimizer config の lr の控え（イシュー #3834・決定記録
     /// §15.0／§15.3）。`Callback::LrSchedule` と param groups の併用時に、
@@ -1820,7 +1820,7 @@ pub(super) struct CompiledSnapshot {
     pub(super) optimizer_state: HashMap<String, Tensor<f32>>,
     pub(super) lbfgs_history_len: Option<usize>,
     pub(super) amp: Option<AmpSnapshot>,
-    /// [`Sequential::compile_with_param_groups`] 系の param groups（#3835。空 = 従来経路）。
+    /// [`Sequential::compile_with_param_groups`] 系の param groups（空 = 通常の `compile()` 経路）。
     /// manifest の `compiled.param_groups`（CSR 形。決定記録 §18）へ往復する。
     pub(super) param_groups: Vec<ParamGroup>,
     /// 保存時点の [`Compiled::base_lr`]（#3835）。manifest には書かず、`LrSchedule` で lr が
@@ -2021,7 +2021,7 @@ pub type TrainStepFn<'h, T> = dyn FnMut(
 /// （`docs/compat-train-step-hook-decision.md` §8.1）。
 pub struct TrainStepOptimizer<'a> {
     state: &'a mut OptimizerState,
-    /// epoch 開始時の有効 param groups（#2553。#3834 で学習率スケジュールの倍率を反映。空なら従来どおり `step`）。
+    /// epoch 開始時の有効 param groups（学習率スケジュールの倍率を反映。空なら通常の `step`）。
     groups: &'a [ParamGroup],
 }
 
@@ -3342,11 +3342,11 @@ impl Sequential {
     ///
     /// # 現在の状態（段階的導入）
     ///
-    /// 学習ループ本体（epoch ループ・shuffle・バッチ転送・`History`・終了時のホストへの書き戻し）は
-    /// #4376 で入った。段階 1 の構成は常駐 store 上のチェーンで学習し、`Err` のときは呼び出し前の
+    /// 学習ループ本体は epoch ループ・shuffle・バッチ転送・`History`・終了時のホストへの書き戻しを行う。
+    /// 段階 1 の構成は常駐 store 上のチェーンで学習し、`Err` のときは呼び出し前の
     /// モデル重み・optimizer の状態・学習率が残る（暗黙に CPU の [`Self::fit`] へ落とさない）。
     /// callbacks（`LrSchedule`・`EarlyStopping`〈`restore_best_weights = true` を含む〉・`ModelCheckpoint`・
-    /// `CsvLogger`・`JsonLogger`・`Lambda`）は #4377 で使えるようになった。`ModelCheckpoint` と最良 epoch の
+    /// `CsvLogger`・`JsonLogger`・`Lambda`）が使える。`ModelCheckpoint` と最良 epoch の
     /// 重みの復元が使うスナップショットは、ホストの `state_dict()`（終了時まで学習前の重みのまま）ではなく
     /// **常駐 store の現在の重み**から取る（連結バッファ 1 本の取得は、epoch ごとに、
     /// 取得が要る callback が 1 つ以上あるときに 1 回だけ行い、同じ epoch の callback 間で共有する。
@@ -3364,7 +3364,7 @@ impl Sequential {
     /// **段階 3（#4495。`Device::Cpu`・#4510 から `Device::Cuda`・#4521 から `Device::Metal`）**: `LayerNorm`・
     /// `Embedding`・`MultiheadAttention`（`batch_first = true`）を含むモデルも学習・検証できる（CUDA・Metal は
     /// SGD〈momentum = 0〉だけで、Adam・AdamW、`TransformerEncoder`、`Mean` は `Unsupported` のまま。CPU の `TransformerEncoder`・`Mean` は下記のとおり所定の構成に対応する。
-    /// Metal は Tanh が `Unsupported`（Sigmoid・GELU は #4606 で対応）、LayerNorm の `hidden` は 2^24 まで。ROCm は `Unsupported`）。
+    /// Metal は Tanh が `Unsupported`（Sigmoid・GELU は対応）、LayerNorm の `hidden` は 2^24 まで。ROCm は `Unsupported`）。
     /// 受理する構成は、Embedding は先頭にだけ置き（x は ids の f32 整数値で rank 1 か 2）、LayerNorm・Linear が
     /// 続く列（Linear の直後に活性化 1 つ。LayerNorm の直後には置けない）か、先頭が LayerNorm の列、
     /// MultiheadAttention だけの列（x・y は rank 3）、MultiheadAttention と Linear・LayerNorm・Embedding・
@@ -4373,10 +4373,8 @@ impl Sequential {
     /// `compiled: &mut Compiled` を独立した借用として受け取ることで、
     /// `self.bind(&tape)`〈`&self`〉と `compiled.optimizer.step`〈`&mut
     /// compiled`〉を同時に生かせる）。`method`（呼び出し元の公開
-    /// メソッド名。イシュー #1763 PR #1883 レビュー指摘の是正）・
-    /// `metrics`（イシュー #2072）を追加したことで引数が 9 個になり、
-    /// `custom_step`（イシュー #2184。[`CustomStepHook`] doc 参照）で
-    /// 10 個になり、`progress`（進捗行の出力先。イシュー #4408）で 11 個になった。呼び出し元は [`Self::fit_with_callbacks_named_to`]
+    /// メソッド名）・`metrics`・`custom_step`（[`CustomStepHook`] doc 参照）・
+    /// `progress`（進捗行の出力先）を含め引数は 11 個。呼び出し元は [`Self::fit_with_callbacks_named_to`]
     /// の 1 箇所のみのため、引数の構造体化は現状維持とする
     /// （`docs/compat-train-step-hook-decision.md` §6）。
     #[allow(clippy::too_many_arguments)]
@@ -4492,17 +4490,12 @@ impl Sequential {
         };
 
         // 本体は `'epochs_block` ラベル付きブロックへ包み、`?` による
-        // 早期 return を `break 'epochs_block Err(..)` に置き換える
-        // （イシュー #1763 PR #1883 レビュー指摘: 従来はここで直接
-        // `return Err(..)`／`?` していたため、epoch 途中のエラー
-        // （`LrSchedule::advance` の失敗・バリデーション失敗・
-        // `count == 0` 等）が下記「fit 終了時」の `restore_best_weights`
-        // を素通りしてしまい、`EarlyStopping` が既に保持していたベスト
-        // 重みスナップショットが失われたまま次回 `fit_with_callbacks`
-        // 呼び出しで `reset_for_fit` により消えていた）。この block 式
-        // により、正常完走・`break 'epochs`（patience 打ち切り）・
-        // エラーのいずれの経路でも必ずブロック直後の
-        // `restore_best_weights` 処理へ到達する。
+        // 早期 return を `break 'epochs_block Err(..)` に置き換える。
+        // epoch 途中のエラー（`LrSchedule::advance` の失敗・バリデーション失敗・
+        // `count == 0` 等）でも、EarlyStopping が保持するベスト重みが次回
+        // `fit_with_callbacks` の `reset_for_fit` で失われないよう、正常完走・
+        // `break 'epochs`（patience 打ち切り）・エラーのいずれの経路でも必ず
+        // ブロック直後の `restore_best_weights` 処理へ到達する。
         let mut targets_checked = false;
         // 進捗表示（イシュー #4408）の列集合は fit 開始時に 1 回だけ求める。
         // `Silent` では確保も `Instant::now()` も行わない。
@@ -5351,9 +5344,8 @@ impl Sequential {
 }
 
 /// `Sequential::run_fit` の `OptimizerState::Lbfgs` 分岐（`lbfgs_batch_step`）
-/// の失敗時復元契約を固定する単体テスト（codex-review 指摘・PR #2319:
-/// closure を 1 回以上評価した後に失敗する経路の復元・`compiled` 状態
-/// 維持・再度 fit/evaluate 可能であることが未検証だった）。
+/// の失敗時復元契約を固定する単体テスト（closure を 1 回以上評価した後に
+/// 失敗する経路の復元・`compiled` 状態維持・再度 fit/evaluate 可能であること）。
 ///
 /// `lbfgs_batch_step` は crate 内部専用の非公開関数（`pub` にできない
 /// 契約はない——単に facade 公開面に含めない設計。`compat::training::

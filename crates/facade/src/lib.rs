@@ -329,15 +329,12 @@ pub use fandhe_ai_tensor_core::RngError;
 // `rand`／`randint` の `Generator` 版は無い（`docs/rng-distributions-generator-decision.md`
 // §5.1）。
 pub use fandhe_ai_tensor_core::Generator;
-// `ShapeError`（イシュー #1725）: `randn`／`rand`（本 PR で新設したトップ
-// レベル `pub fn`）の戻り値型（形状不正を表す）。`Tensor::zeros` 等の
-// 既存メソッドも同型を返すが、それらは既存の再エクスポート型
-// （`Tensor`）のメソッドであるのに対し `randn`／`rand` は本 PR 新設の
-// トップレベル関数であり、facade が「唯一のサポートされる公開 API 面」
-// である方針（CLAUDE.md）に照らし `RngError` と同様に 1 行の
-// `pub use` で再エクスポートする（codex-review 指摘対応。上記
-// `RngError` コメントと同じ理由で `api_surface.rs` の走査にも抵触
-// しない）。
+// `ShapeError`: トップレベル `pub fn` の `randn`／`rand` の戻り値型（形状不正を表す）。
+// `Tensor::zeros` 等の既存メソッドも同型を返すが、それらは既存の再エクスポート型
+// （`Tensor`）のメソッドであるのに対し `randn`／`rand` はトップレベル関数であり、
+// facade が「唯一のサポートされる公開 API 面」である方針（CLAUDE.md）に照らし
+// `RngError` と同様に 1 行の `pub use` で再エクスポートする（上記 `RngError`
+// コメントと同じ理由で `api_surface.rs` の走査にも抵触しない）。
 pub use fandhe_ai_tensor_core::ShapeError;
 // `CreationError`（イシュー #1726）: `arange`／`linspace`（本ファイルで
 // 新設したトップレベル `pub fn`）の戻り値型（`step` 不正・非有限値を
@@ -433,7 +430,7 @@ pub use fandhe_ai_tensor_core::{Scalar, ScalarDType, TypedOps};
 use fandhe_ai_tensor_core::{bf16, f16};
 
 /// composition root（[`tape`]／[`tape_for`]）が構築する `Tape` の
-/// newtype ラッパー（codex-review PR #424 P1 是正）。
+/// newtype ラッパー。
 ///
 /// `fandhe_ai_autodiff::Tape` をそのまま公開すると `Tape::new_with_ops(ops)`
 /// （任意 `BackendOps` 注入経路）が facade の型として到達可能になり

@@ -1,12 +1,10 @@
 //! callbacks（`EarlyStopping`／`ModelCheckpoint`／LR scheduler 連携。
 //! `docs/compat-callbacks-design.md`）。
 //!
-//! [`Sequential::fit_with_callbacks`]（`training.rs`）へ `&mut [Callback]`
-//! として渡す、epoch 境界のホスト側制御ロジックのみを提供する——
-//! **新規 `Op`／`BackendOps`／`Var` メソッド／VJP／カーネルは一切
-//! 追加しない**（`docs/compat-fit-evaluate-design.md` と同じ REQ-9
-//! 「互換 API 層は自作コアの上の薄いラッパーに徹する」方針の継承。
-//! テンソル演算ではなくホスト側の状態機械のみで構成される）。
+//! [`Sequential::fit_with_callbacks`]（`training.rs`）へ `&mut [Callback]` として渡す、epoch 境界の
+//! ホスト側制御ロジックのみを提供する——**新規 `Op`／`BackendOps`／`Var` メソッド／VJP／カーネルは
+//! 一切追加しない**（`docs/compat-fit-evaluate-design.md` と同じ REQ-9「互換 API 層は自作コアの上の
+//! 薄いラッパーに徹する」方針の継承。テンソル演算ではなくホスト側の状態機械のみで構成される）。
 //!
 //! # 監視値（[`Monitor`]）と改善判定
 //!
@@ -80,11 +78,8 @@
 //!
 //! [`ModelCheckpoint::to_file`] でパスを指定すると、in-memory
 //! スナップショット（[`ModelCheckpoint::observe`]）を更新した epoch
-//! ごとに safetensors ファイルへも書き出す（safetensors save 自体は
-//! #2019 で facade 公開済み〈[`crate::interop::safetensors`]〉。
-//! [`crate::interop::safetensors::save_safetensors_f32`] への薄い
-//! 結線のみを追加する。REQ-9「互換 API 層は自作コアの上の薄い
-//! ラッパーに徹する」）。親ディレクトリが存在しなければ
+//! ごとに safetensors ファイルへも書き出す（[`crate::interop::safetensors::save_safetensors_f32`]
+//! への薄い結線のみ。REQ-9「互換 API 層は自作コアの上の薄いラッパーに徹する」）。親ディレクトリが存在しなければ
 //! `std::fs::create_dir_all` で作成し、書き出し自体は
 //! `save_safetensors_f32` の一時ファイル + `rename`（POSIX atomic）に
 //! 委譲するため、途中クラッシュでも正規パスには完全なファイルか
@@ -897,12 +892,10 @@ impl std::fmt::Debug for LrSchedule {
 /// を書く。`append(true)` では追記し、ファイルが存在しないか空のときだけ
 /// ヘッダを書く。既存ファイルが空でない場合は先頭行を上限付きで読み、
 /// 今回の列集合のヘッダと完全一致することを検証する（不一致・読み込み
-/// 失敗は fit を開始せず `Err`。`compiled` は書き戻される）。既存ファイルの
-/// 末尾が改行で終わっていない場合（前回 fit の中断）は、改行を 1 つ補って
-/// から追記する。追記方式の
-/// ため一時ファイル＋`rename` の原子性は使えず、epoch ごとに 1 行を書いて
-/// 次へ進む（途中でクラッシュしても完了した epoch の行は残る）。親
-/// ディレクトリが無ければ作成する。I/O 失敗は
+/// 失敗は fit を開始せず `Err`。`compiled` は書き戻される）。既存ファイルの末尾が改行で
+/// 終わっていない場合（前回 fit の中断）は、改行を 1 つ補ってから追記する。追記方式のため
+/// 一時ファイル＋`rename` の原子性は使えず、epoch ごとに 1 行を書いて次へ進む（途中でクラッシュ
+/// しても完了した epoch の行は残る）。親ディレクトリが無ければ作成する。I/O 失敗は
 /// [`AutodiffError::InvalidArgument`] に写像して fit を打ち切る。
 ///
 /// # Examples
