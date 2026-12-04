@@ -3994,7 +3994,8 @@ pub fn cuda_pinned_h2d_enabled() -> bool {
 /// 「実行時トグル」を参照。
 ///
 /// split-K 到達形状（K 支配的な非正方形状。`tile::should_split_k`）では
-/// classic 経路と bit 一致しない（`docs/backend-metal-splitk-parity-judgment-decision.md` §7）。数値一致
+/// classic 経路と bit 一致しない（実測 baseline 非後退方式による受け入れ。
+/// `docs/backend-metal-splitk-parity-judgment-decision.md` §7）。数値一致
 /// 許容誤差そのものは変更しない。適用範囲は `dispatch_auto` を経由する
 /// `MetalBackendOps::gemm` 系のみ（`gemm_bias_act` 融合カーネルは元々
 /// classic 経路のみのため対象外）。
@@ -7453,11 +7454,13 @@ struct Pool3dOpsHoldDoctestGuard;
 /// 公開済みのため衝突を避けてプローブに置かない: `Var::conv_transpose3d`／`Var::max_unpool1d/2d/3d`
 /// （`docs/autodiff-conv-transpose3d-max-unpool-decision.md` §12.1・`docs/compat-api-scope.md` §5.1）と
 /// `compat::Sequential::add_conv_transpose3d`（`docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3）。
+/// §12.2 の設計判断 3 件（`MaxUnpool` の索引受け渡し・`output_padding < stride` 拒否・`C = 0` 受理）は現行挙動のまま公開した。
 /// 引き続き拒否する未承認経路: モジュール `conv_transpose3d_ops`／`max_unpool_ops`／`conv_transpose3d`／`max_unpool`、
 /// 型 `ConvTranspose3d`／`MaxUnpool1d/2d/3d`／`MaxUnpoolLayout`、`Tape`・`Tensor<f32>` 上の同名メソッド、
 /// `compat::Sequential::add_max_unpool1d/2d/3d`（MaxUnpool は入力が値と索引の 2 つで `Module::forward` の単入力に載らないため
 /// `Sequential` へ層化しない。決定記録 §6 案 A）。MaxUnpool の公開は
 /// `compat::FunctionalBuilder::{max_pool{1,2,3}d_with_indices, max_unpool{1,2,3}d}` で行い、プローブの受け手に含まれないため衝突しない。
+/// その保存・復元は Functional manifest の op 追加で対応済み（`format_version` 1 据え置き）。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
@@ -9122,7 +9125,7 @@ struct GradcheckAnomalyHoldDoctestGuard;
 /// 未承認経路を facade 公開面から締め出す保留ガード（`GradcheckAnomalyHoldDoctestGuard` と同型の
 /// 正のプローブ 1 ブロック方式）。
 ///
-/// 承認済みの公開（`docs/autodiff-functional-transforms-design.md`）:
+/// 承認済みの公開（`docs/autodiff-functional-transforms-design.md`。`Tape` 側は §23.4・§27.1・§28・§30・§31・§32、`TapeF64` 側は §36・§40）:
 /// - `Tape` の inherent メソッド `vjp`・`hvp`・`vmap`・`jvp`・`jacfwd`・`jvp_multi`・`jvp_create_graph` と
 ///   関連関数 `vmap_grad`（計 8 名）。正ガードは `api_surface.rs::
 ///   facade_tape_functional_transforms_are_approved_thin_delegations`。
