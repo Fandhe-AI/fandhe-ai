@@ -339,7 +339,7 @@ fn model_error_is_std_error_with_source() {
 
 // ============================================================================
 // シンボリックリンク経由のキャッシュルート脱出対策
-// （codex-review 指摘・PR #2226。OWASP A03。`crates/facade/src/model.rs`
+// （OWASP A03。`crates/facade/src/model.rs`
 // モジュール doc「非信頼入力の扱い」節・`resolve_model_file` 参照）
 // ============================================================================
 
@@ -512,7 +512,7 @@ fn load_succeeds_when_root_itself_is_a_symlink() {
 
 // ============================================================================
 // 葉が通常ファイルでない場合の拒否・検査後の差し替え（TOCTOU）対策
-// （codex-review 指摘・PR #2226。`resolve_model_file` 参照）
+// （`resolve_model_file` 参照）
 // ============================================================================
 
 /// Unix ソケットを葉に置くテスト専用の短パス・キャッシュルート（RAII）。
@@ -589,7 +589,7 @@ impl Drop for ShortSocketRoot {
 /// 葉ファイル（`model.safetensors`）が Unix ドメインソケットの場合、
 /// `load` は `is_dir() == false` だけでは通過してしまう非通常ファイル
 /// を拒否し `NotFound` を返す（`must_be_dir == false` は
-/// `is_file() == true` を明示要求する。codex-review 指摘・PR #2226。
+/// `is_file() == true` を明示要求する。
 /// FIFO と異なりソケットは `std` のみで `mkfifo` 相当なしに再現できる
 /// ため `UnixListener::bind` を使う）。
 #[cfg(unix)]

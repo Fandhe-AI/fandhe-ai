@@ -15,11 +15,10 @@
 //! 子への伝播と失敗時ロールバック（`0..=index` を逆順）、`requires_grad` の集約
 //! （パラメータを持つ子の `any`。該当なしは `true`）を autodiff 側と一致させる。
 //! ロールバックは子孫を葉（`children` が空の層）単位で復元する（公開の
-//! `Module::children`／`children_mut` 経由のため、利用者定義の複合層も対象。PR #2426
-//! レビュー指摘・2026-09-29 ユーザー承認）。
+//! `Module::children`／`children_mut` 経由のため、利用者定義の複合層も対象）。
 //!
-//! 子の照合と検出範囲（PR #2426 第 7・8 回レビュー P1。`Module` 参照から真の同一性は利用者の
-//! 協力なしに得られないため、検出できる範囲を次のとおり定義する）:
+//! 子の照合と検出範囲（`Module` 参照から真の同一性は利用者の協力なしに得られないため、
+//! 検出できる範囲を次のとおり定義する）:
 //! - (a) `children`／`children_mut` は `set_requires_grad` の間、同じ子を返し続けることが
 //!   実装側の契約である。
 //! - (b) ライブラリは、件数・名前・型（`Module::type_name`）・データアドレス・`size_of_val` で
@@ -58,7 +57,7 @@ pub(crate) enum RequiresGradSnapshot {
         /// 取得時点の子の照合キー（名前・型・データアドレス・サイズ）と葉単位スナップショット。
         /// 復元時は自身の setter より前に照合し、キーで検出できる不一致の位置へは復元せず
         /// （不一致なら自身の setter も呼ばない）部分適用エラーにする。同じ型・同じ位置の
-        /// 置き換えは検出できず位置単位で復元する（PR #2426 第 6〜8 回レビュー P1）。
+        /// 置き換えは検出できず位置単位で復元する。
         children: Vec<(ChildIdentity, RequiresGradSnapshot)>,
     },
 }
@@ -163,9 +162,9 @@ fn child_matches(expected: &ChildIdentity, name: &str, child: &dyn Module) -> bo
 /// 葉は `requires_grad()` の一致で早期 `Ok` にせず必ず `set_requires_grad` を呼ぶ（getter が
 /// 既定 `true` のままの外部実装対策）が、呼ぶ**前に** `children()` が空のままであることを
 /// 確かめる。子を持つようになっていれば setter を呼ばず（未知の子へ伝播させない）、部分適用を
-/// 明示した `InvalidArgument` を返す（PR #2426 第 7 回レビュー P1）。
+/// 明示した `InvalidArgument` を返す。
 ///
-/// 入れ子は次の順で復元する（同第 7 回 P1 是正）。
+/// 入れ子は次の順で復元する。
 /// 1. **setter より前に照合する**: `children_mut` の結果を取得時の照合キー（名前・型・
 ///    アドレス・`size_of_val`）と件数を含めて照合し、照合用の参照は照合後に drop する。
 ///    1 つでも不一致なら自身への `set_requires_grad(own)` は**呼ばない**（自身の setter が
@@ -176,7 +175,7 @@ fn child_matches(expected: &ChildIdentity, name: &str, child: &dyn Module) -> bo
 /// 3. 自身の未復元・キーが食い違う子の未復元・各失敗は集約し、部分適用を明示した
 ///    `InvalidArgument` を返す。`Ok` は偽装しない。
 ///
-/// 検出範囲と限界（第 8 回 P1 で意味論として定義）:
+/// 検出範囲と限界:
 /// - キーで検出できるのは件数・名前・型・アドレス・サイズの食い違いだけ。**同じ型・同じ
 ///   格納位置での値の置き換え（同じアドレスでの再確保を含む）は検出できず、位置単位で復元
 ///   する**（そのスロットを凍結前の値へ戻す。正当な意味論）。
@@ -1141,7 +1140,7 @@ mod tests {
         f
     }
 
-    /// PR #2426 P1: 内側が「凍結済み＋追跡中」の混在でも、外側の後続子が失敗したとき
+    /// 内側が「凍結済み＋追跡中」の混在でも、外側の後続子が失敗したとき
     /// 各葉が呼び出し前と完全一致する（ModuleList ネスト）。
     #[test]
     fn nested_module_list_mixed_state_restored_per_leaf_on_failure() {
@@ -1234,7 +1233,7 @@ mod tests {
         list_of(vec![Box::new(fz(false)), Box::new(inner)])
     }
 
-    /// PR #2426 P1（アダプタ境界）: 混在状態の facade コンテナをアダプタで包んで autodiff の
+    /// アダプタ境界: 混在状態の facade コンテナをアダプタで包んで autodiff の
     /// `ModuleList` に積み、後続の子が失敗しても全葉が呼び出し前と完全一致する。
     #[test]
     fn adapter_in_autodiff_module_list_restores_mixed_facade_container_per_leaf() {
@@ -1281,7 +1280,7 @@ mod tests {
         assert_eq!(adapter_leaf_states(outer.get_mut("m").expect("m")), before);
     }
 
-    /// 自身の `requires_grad` フラグも持つ利用者定義の複合層（PR #2426 第 4 の P1）。
+    /// 自身の `requires_grad` フラグも持つ利用者定義の複合層。
     /// `own` は外部から観測するため共有セルで保持する。
     struct SelfFlagComp {
         own: Rc<std::cell::Cell<bool>>,
@@ -1315,7 +1314,7 @@ mod tests {
         }
     }
 
-    /// PR #2426 第 4 の P1（アダプタ境界）: 自身のフラグを持つ複合層をアダプタで包んで autodiff の
+    /// アダプタ境界: 自身のフラグを持つ複合層をアダプタで包んで autodiff の
     /// `ModuleList` に積み、後続の子が失敗しても自身のフラグと全葉が呼び出し前へ戻る。
     #[test]
     fn adapter_restores_composite_own_flag_after_later_failure() {
@@ -1365,7 +1364,7 @@ mod tests {
         }
     }
 
-    /// 利用者定義の複合層（`children`／`children_mut` 実装あり。PR #2426 第 3 の P1）。
+    /// 利用者定義の複合層（`children`／`children_mut` 実装あり）。
     struct Comp {
         a: Fz,
         b: Fz,
@@ -1427,7 +1426,7 @@ mod tests {
         }
     }
 
-    /// PR #2426 第 3 の P1: 混在状態の利用者定義複合層を autodiff `ModuleList` へアダプタ経由で
+    /// 混在状態の利用者定義複合層を autodiff `ModuleList` へアダプタ経由で
     /// 積み、後続の失敗後も全葉が呼び出し前と完全一致する。
     #[test]
     fn adapter_in_autodiff_module_list_restores_user_composite_per_leaf() {
@@ -1458,7 +1457,7 @@ mod tests {
     }
 
     /// 凍結処理中に `children_mut` の参照先が別の子へ切り替わる複合層をアダプタ経由で autodiff
-    /// `ModuleList` に積んだ経路（PR #2426 第 6 回レビュー P1）。部分適用を示す `Err` が返り、
+    /// `ModuleList` に積んだ経路。部分適用を示す `Err` が返り、
     /// 元エラーも含まれ、別の子 `b` へスナップショットの値は適用されない。
     #[test]
     fn adapter_in_autodiff_module_list_detects_child_swapped_during_freeze() {
@@ -1549,7 +1548,7 @@ mod tests {
     }
 
     /// 凍結の本処理で参照先が切り替わり、自身の setter が両方の子へ伝播する複合層をアダプタ経由で
-    /// autodiff `ModuleList` に積んだ経路（PR #2426 第 7 回レビュー P1）。復元は自身の setter を
+    /// autodiff `ModuleList` に積んだ経路。復元は自身の setter を
     /// 呼ばず（呼び出し回数 1 のまま）部分適用の `Err` を返し、新しい子 `b` を復元値で書き換えない。
     #[test]
     fn adapter_in_autodiff_module_list_skips_own_setter_when_child_swapped() {
@@ -1642,7 +1641,7 @@ mod tests {
     }
 
     /// 同名で別の子を `children_mut` から返す複合層をアダプタ経由で積むと、状態変更前に
-    /// `InvalidArgument` で拒否され全葉が不変（PR #2426 第 5 回レビュー P1。autodiff `ModuleList`）。
+    /// `InvalidArgument` で拒否され全葉が不変（autodiff `ModuleList`）。
     #[test]
     fn adapter_in_autodiff_module_list_rejects_swapped_children_mut_before_mutation() {
         struct Swapped(Comp);

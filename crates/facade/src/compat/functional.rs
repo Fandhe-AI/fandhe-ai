@@ -1,10 +1,9 @@
 //! Functional API（多入力・多出力グラフ。Keras Functional API 相当）の実装と公開型（イシュー #2665・親 #2663・
 //! ルート #2499 Phase 4。公開は #2679）。
 //!
-//! Keras Functional API 相当を facade に段階導入した第 2 段で、**層ノードからなる DAG の構築**
-//! （[`FunctionalBuilder`]）と**挿入順（= トポロジカル順）の forward**（[`FunctionalModel`]）を提供する。
-//! 設計の正は `docs/facade-functional-api-decision.md`（§3 グラフ構築・§4 forward・§10 公開形・§11 配置・
-//! §12 OWASP 観点・§16〜§18 学習・保存・公開の実装記録）。
+//! **層ノードからなる DAG の構築**（[`FunctionalBuilder`]）と**挿入順（= トポロジカル順）の
+//! forward**（[`FunctionalModel`]）を提供する。設計の正は `docs/facade-functional-api-decision.md`
+//! （§3 グラフ構築・§4 forward・§10 公開形・§11 配置・§12 OWASP 観点・§16〜§18 学習・保存・公開）。
 //!
 //! # 公開範囲（イシュー #2679）
 //!
@@ -24,23 +23,22 @@
 //! load_state_dict, trainable_parameters, apply_parameters, compile, fit, evaluate}`。doc から非公開項目
 //! （`FunctionalVars`・`bind`）へ intra-doc link は張らない（`rustdoc::private_intra_doc_links` を避けるため）。
 //!
-//! # 層ノードの単位と第 1 段の範囲
+//! # 層ノードの単位
 //!
 //! ノードの単位は `compat::Sequential` ブロック（所有渡し）。層語彙・保存・学習・`add_module`
-//! を再利用でき、層語彙を二重に持たない（REQ-9「薄いラッパー」）。本段が扱うのは
+//! を再利用でき、層語彙を二重に持たない（REQ-9「薄いラッパー」）。扱うのは
 //! 入力ノード・ブロックノード・fan-out（1 ノードを複数ブロックが消費）・多入力・多出力・
-//! 結合ノード（Concatenate／Add／Multiply／Average。イシュー #2666）まで。結合ノードは
+//! 結合ノード（Concatenate／Add／Multiply／Average）。結合ノードは
 //! [`FunctionalBuilder::concatenate`]・`add`・`multiply`・`average` で追加し、数値は
 //! `fandhe_ai_autodiff::merge_ops`（既存 `Var` 演算の合成）へ委譲する。結合ノードは層を
 //! 持たないため通し番号キーに影響しない。学習（`trainable_parameters`／`apply_parameters`／
-//! `compile`／`fit`／`evaluate`。イシュー #2667）は子モジュール `train`、保存・復元
+//! `compile`／`fit`／`evaluate`）は子モジュール `train`、保存・復元
 //! （`save_functional_model`／`load_functional_model`）は `model_io::functional_io` が担う
-//! （設計記録 §18）。ノード種別は
-//! 内部 enum とし入力添字を複数持てる形にしてある。shape の構築時推論は行わず（層側に推論 API
-//! が無い）、不整合は forward 時に既存 `Var` 演算の型付きエラーで検出する。
+//! （設計記録 §18）。shape の構築時推論は行わず（層側に推論 API が無い）、不整合は forward 時に
+//! 既存 `Var` 演算の型付きエラーで検出する。
 //!
 //! 数値は既存 `Var` 演算（`Sequential::forward`）の合成のみで、新規 `Op`・`BackendOps`
-//! メソッド・VJP を追加しない。GPU は `crate::tape_for` で構築した tape 上でそのまま到達できる。
+//! メソッド・VJP を持たない。GPU は `crate::tape_for` で構築した tape 上でそのまま到達できる。
 //! エラーはすべて `AutodiffError`（意味論エラーは `InvalidArgument`）で、本番経路に
 //! `unwrap`／`expect`／添字 panic を置かない。`build`／`forward` は反復のみで再帰しない。
 

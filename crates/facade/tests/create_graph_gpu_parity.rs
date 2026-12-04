@@ -6,9 +6,8 @@
 //! ・`#[ignore]`）で、Phase 10 が `<metal-node>` で測る。
 //!
 //! 置き場が facade の理由: `crates/autodiff` は GPU バックエンドへ届かず、facade は
-//! 全バックエンドを合成する公開経路で、既存の `create_graph_facade.rs`
-//! （#3168・#3169 で実測済み）と同じ実行経路になるため（§48.4）。既存テスト・
-//! そのログは変えない。
+//! 全バックエンドを合成する公開経路で、`create_graph_facade.rs` と同じ実行経路に
+//! なるため（§48.4）。既存テスト・そのログは変えない。
 //!
 //! 測る量（§48.4）: Q1 `first_order()` が同デバイスの素の `backward` と bit 一致、
 //! Q2 子テープ上の `cg.grad`、Q3 二階 `H v`（ゼロでないことも assert）、
@@ -22,8 +21,8 @@
 //! S3（§48.4）: Metal の `gemm_fp32_strict` は `gemm` に委譲され split-K を通りうる。
 //! 各族は [`SplitKShapes`] で子テープ構造内の MatMul 形状を宣言し、macOS では
 //! `Judge::Strict` のケースは `should_split_k` が `None` であることを厳密に検査する。
-//! `Judge::Baseline` のケースは非発火検査を課さず、宣言の形式検査だけを行う。Strict で
-//! 発火する形状は主表から外す（論点 8＝スコープ外）。結合順序の異なる経路が避けられない族だけが
+//! `Judge::Baseline` のケースは宣言の形式検査だけを行う。Strict で発火する形状は
+//! 主表から外す（論点 8＝スコープ外）。結合順序の異なる経路が避けられない族だけが
 //! `Judge::Baseline` の Metal 行（`BaselineDevice::Metal`）に回る。Linux では
 //! Metal の行が cfg で外れ、宣言の形式検査だけが CI で走る。
 //!

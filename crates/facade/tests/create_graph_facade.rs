@@ -2,29 +2,27 @@
 //! （イシュー #2545。公開形は `docs/autodiff-higher-order-grad-decision.md`
 //! §17.2、承認根拠はルート #2499 の一括承認）の公開経路テスト。
 //!
-//! 内部クレートを一切 import せず facade の公開 API だけで Hessian・HVP を
-//! 組む（利用者視点の到達性確認）。計算ロジックの網羅検証は
-//! `crates/autodiff/tests/create_graph.rs` が担い、本ファイルは facade 経由
-//! でも同じ契約（1 階 bit 同一・fail-closed 拒否・エラー variant）が
-//! 保たれることを固定する。
+//! 内部クレートを import せず facade の公開 API だけで Hessian・HVP を組む
+//! （利用者視点の到達性確認）。網羅検証は `crates/autodiff/tests/create_graph.rs`
+//! が担い、本ファイルは facade 経由でも同じ契約（1 階 bit 同一・fail-closed
+//! 拒否・エラー variant）が保たれることを固定する。
 //!
 //! 判定方式: 数値比較は REQ-2 統一複合判定（相対誤差 1e-3 未満 または
 //! 絶対誤差 1e-5 未満。`req2_close`）。tolerance は新設・緩和しない。
 //! 有限差分は `create_graph` を経由しない独立経路（素の `Tape::backward`
-//! の中央差分）として使う。
+//! の中央差分）として使う。GPU 実機テストは `#[ignore]`（CI 非実行）。
+//! 手順は `docs/perf/logs/create-graph-facade-2545/README.md`。
 //!
-//! GPU 実機テストは `#[ignore]`（CI 非実行）。手順は
-//! `docs/perf/logs/create-graph-facade-2545/README.md`。
-//!
-//! イシュー #3087（親 #3075。決定記録 `docs/autodiff-higher-order-grad-decision.md` §32）:
-//! #3077〜#3086 で `create_graph` 対象へ広げた Op 族の代表（正規化・Conv2d・Gelu・損失・索引累積・
-//! Pad／MaskedFill・プーリング・線形代数／FFT）が facade の公開経路でも二階まで通ることを固定する。
-//! x について線形な Op は `sum(op(x))` だと Hessian が恒等的にゼロで二階の再生が壊れても通るため、
-//! 必ず非線形な包み（tanh／要素積）を入れ、固定方向の `H v` がゼロでないことも assert する。
-//! 拒否の基準 Op は恒久対象外の `Tape::custom`（§21.2 A 区分）。`LogSumExp`（#3792）・`Max`（#3789）は
-//! 対象化済みのため基準にしない。GPU 実機（LayerNorm・Conv2d・MaxPool2d）は
-//! `#[ignore]` で、実測は #3168・#3169 へ申し送る
-//! （`docs/perf/logs/create-graph-extended-ops-3087/README.md`）。
+//! イシュー #3087（決定記録 `docs/autodiff-higher-order-grad-decision.md` §32）:
+//! `create_graph` 対象の Op 族の代表（正規化・Conv2d・Gelu・損失・索引累積・
+//! Pad／MaskedFill・プーリング・線形代数／FFT）が facade の公開経路でも二階まで
+//! 通ることを固定する。
+//! x について線形な Op は `sum(op(x))` だと Hessian が恒等的にゼロで二階の再生が
+//! 壊れても通るため、必ず非線形な包み（tanh／要素積）を入れ、固定方向の `H v` が
+//! ゼロでないことも assert する。拒否の基準 Op は恒久対象外の `Tape::custom`
+//! （§21.2 A 区分）。`LogSumExp`・`Max` は対象化済みのため基準にしない。
+//! GPU 実機（LayerNorm・Conv2d・MaxPool2d）は `#[ignore]` で、実測は #3168・#3169 へ
+//! 申し送る（`docs/perf/logs/create-graph-extended-ops-3087/README.md`）。
 
 use std::sync::Arc;
 

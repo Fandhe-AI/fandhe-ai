@@ -5,18 +5,18 @@
 //! - 層の許可リスト判定: 段階 1 の表（Linear と ReLU・Sigmoid・Tanh・GELU）以外を
 //!   `BackendError::Unsupported` で拒否し、通る場合は Linear ごとの結線計画
 //!   （[`FitOnLayerPlan`]）を返す。`LayerSpec` を `_` 腕なしの網羅 match で分類するため、
-//!   新しい層を足すとここがコンパイルエラーになり、判定の更新が強制される（許可リスト方式。
-//!   `contains_resident_unsupported_layer` は拒否リスト方式で素通りがあるため、多層防御の
-//!   併用にとどめる）。
-//! - 常駐チェーンの静的検証（[`FitOnLayerPlan::check_chain_static`]）: チェーンの `plan_train_chain` が
+//!   新しい層を足すとここがコンパイルエラーになる（`contains_resident_unsupported_layer`
+//!   は拒否リスト方式で素通りがあるため、多層防御の併用にとどめる）。
+//! - 常駐チェーンの静的検証（[`FitOnLayerPlan::check_chain_static`]）: `plan_train_chain` が
 //!   データを見ずに `Unsupported` にする条件（末尾以外に活性化がない中間 Linear・最終出力幅 0）を、
-//!   autodiff の同じ述語（`check_chain_static_layout`）で判定する。述語が 1 か所のため両者は食い違わない。
-//! - eval 経路（検証データ）の静的判定: `build_device_chain_steps` に相当する条件を store なしで
-//!   判定する。ただし E1 は恒等層（p = 0 の Dropout 系）を除いた計画を検査するため
-//!   `Linear → Dropout(0)` を通すのに対し、既存ビルダーは元の層列を見て `None` を返すという差がある。
-//!   その計画は GPU の検証（`fit_on_evaluate`）が `chain_steps` として使う（#4377 で結線済み）。
-//! - 段階 2（CNN。#4494）: Conv2d・MaxPool2d・Flatten を含む計画は CNN 経路（[`FitOnRoute::Conv`]）になり、
-//!   CPU・CUDA・Metal が通る（[`DeviceFitCaps::cnn_layers`]。CUDA は #4510、Metal は #4521 で解除。CNN・ノード経路の Adam は CPU だけ）。静的規則は `Sequential::fit_on_conv_nodes`、store の生成は
+//!   autodiff の同じ述語（`check_chain_static_layout`）で判定する。
+//! - eval 経路（検証データ）の静的判定: `build_device_chain_steps` 相当の条件を store なしで判定する。
+//!   E1 は恒等層（p = 0 の Dropout 系）を除いた計画を検査するため `Linear → Dropout(0)` を通すが、
+//!   既存ビルダーは元の層列を見て `None` を返す。計画は GPU の検証（`fit_on_evaluate`）が
+//!   `chain_steps` として使う。
+//! - 段階 2（CNN。#4494）: Conv2d・MaxPool2d・Flatten を含む計画は CNN 経路（[`FitOnRoute::Conv`]）
+//!   になり、CPU・CUDA・Metal が通る（[`DeviceFitCaps::cnn_layers`]。CNN・ノード経路の Adam は CPU だけ）。
+//!   静的規則は `Sequential::fit_on_conv_nodes`、store の生成は
 //!   `init_fit_on_param_store`（P5 の公開入口は変えない）。
 //! - デバイス能力（`MemoryOps`）の判定。
 //!
@@ -56,8 +56,7 @@ pub(in crate::compat) struct FitOnLayerPlan {
     /// Linear 経路（段階 1。Linear と直後の活性化だけ）の結線計画。ノード経路・CNN 経路のときは空。
     pub(in crate::compat) steps: Vec<FitOnLinearStep>,
     /// ノード経路（LayerNorm・Embedding・MHA を 1 つ以上含むモデル。イシュー #4495）の計画。
-    /// `Some` のとき `steps` は空で、学習・検証・要約・幅の判定はこちらを使う。Linear だけのモデルは
-    /// 従来どおり `None`（挙動を変えない）。
+    /// `Some` のとき `steps` は空で、学習・検証・要約・幅の判定はこちらを使う。Linear だけのモデルは `None`。
     pub(in crate::compat) nodes: Option<Vec<FitOnNode>>,
     /// ホスト forward が形状検査をする層（Linear と、p = 0 でも rank 4 を要求する Dropout2d）を
     /// 元の層順に並べたもの。`run_fit_on` が「ホストの `fit` と同じ形状エラー」を同じバッチ位置で返す
@@ -139,7 +138,7 @@ impl FitOnLayerPlan {
     /// （学習チェーンが許す集合と同じ。Sigmoid・Tanh・GELU は eval チェーンが `Linear(None)` →
     /// 活性化部品の 2 段で実行する。#4377。デバイスごとの可否は E1 の `check_device_activations` が先に判定する）。学習側と同じく
     /// 恒等層を外した列で判定する（決定記録 §9。`predict_chain_layout_is_buildable` は元の層列を
-    /// 見るため p = 0 の Dropout を含むモデルを誤って拒否する。P1 指摘の是正）。
+    /// 見るため p = 0 の Dropout を含むモデルを誤って拒否する）。
     pub(in crate::compat) fn eval_chain_is_buildable(&self) -> bool {
         // ノード経路（#4495）は、学習側の静的検証（`validate_nodes`）を通った計画だけがここへ来る。
         // 検証の eval 入口（`evaluate_device_chain_layers`）はその範囲を含む（一致テストで固定）。
@@ -841,7 +840,7 @@ pub(in crate::compat) struct DeviceFitCaps {
     /// 黙って開かないための専用フラグで、他のフラグから導出しない。
     pub(in crate::compat) resident_tanh: bool,
     /// 常駐チェーンの LayerNorm ノード（forward・backward 部品）を実装するか（イシュー #4495。
-    /// 所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階的に解除する。CUDA は #4510、Metal は #4521 で解除済み）。
+    /// 所有者決定: CPU → CUDA → Metal の順に段階的に解除し、CUDA・Metal は解除済み）。
     pub(in crate::compat) layer_norm: bool,
     /// 常駐チェーンの Embedding ノードを実装するか。
     pub(in crate::compat) embedding: bool,
@@ -1700,14 +1699,14 @@ impl Sequential {
             )
         });
         // Mean（#4499）はノード経路（MHA 列）の中だけで受ける。ノード層を含まないモデル（Linear・Conv だけ）では
-        // 従来どおり Pooling 扱いの拒否（層種名つき）にする。
+        // Pooling 扱いの拒否（層種名つき）にする。
         if !has_node_layer
             && let Some((i, _)) = kept.iter().find(|(_, c)| matches!(c, Class::Mean(..)))
         {
             return Err(unsupported(mean_reject_msg(ctx, *i, &self.specs[*i])));
         }
         // Flatten だけでは CNN 経路にしない: ノード層（MHA 列。#4536）と同居する Flatten はノード経路で扱い、
-        // Conv2d・MaxPool2d を含むときだけ CNN 経路にする。ノード層も Conv・Pool もない Flatten は従来どおり
+        // Conv2d・MaxPool2d を含むときだけ CNN 経路にする。ノード層も Conv・Pool もない Flatten は
         // CNN 経路の規則（`fit_on_conv_nodes`）が拒否する。
         let is_conv_route = kept.iter().any(|(_, c)| match c {
             Class::Conv2d(_) | Class::MaxPool2d(_) => true,
