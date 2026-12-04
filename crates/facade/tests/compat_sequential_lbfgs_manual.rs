@@ -1,30 +1,24 @@
-//! イシュー #2198（親 #2172「LBFGS」・ルート #2131）配下、公開 API の
-//! `compat::Sequential`（`bind`／`forward`／`trainable_parameters`／
+//! 公開 API の `compat::Sequential`（`bind`／`forward`／`trainable_parameters`／
 //! `trainable_grads`／`apply_parameters`）と `fandhe_ai_autodiff::nn::
 //! optim::{Lbfgs, LbfgsConfig, LbfgsLineSearch}`（**内部 import**）で
 //! 組んだ手動 closure ループの検証。
 //!
-//! **位置づけ（#2502 での変化）**: `Lbfgs`・`LbfgsLineSearch` は #2502
-//! （ルート #2499 本文「承認範囲」節の一括承認）で facade（`fandhe_ai::optim`）から
+//! **位置づけ**: `Lbfgs`・`LbfgsLineSearch` は facade（`fandhe_ai::optim`）から
 //! 公開済みで、facade だけで同じ手動ループを書ける（到達性は
 //! `api_surface.rs::lbfgs_types_are_reachable_via_facade_only`）。本ファイルは
-//! 履歴上の契約として**引き続き `fandhe_ai_autodiff::nn::optim::Lbfgs` を
-//! 直接 import する内部 import 契約ファイル**であり（`compat_sequential_optim_ext.rs` と同型の
-//! 位置づけ）、facade 再エクスポートのみを使う契約のテストファイルへ
-//! 混入させない。`compile()`／`fit()` 統合（`LbfgsConfig` のみを使う
-//! facade-only 契約）は別ファイル `compat_sequential_fit_lbfgs.rs` へ
-//! 実装した。両ファイルの関係: 本ファイルは strong Wolfe line search
-//! を使う手動ループの受け入れ裏付けを、
+//! **`fandhe_ai_autodiff::nn::optim::Lbfgs` を直接 import する内部 import 契約
+//! ファイル**であり（`compat_sequential_optim_ext.rs` と同型）、facade 再エクスポート
+//! のみを使う契約のテストファイルへ混入させない。`compile()`／`fit()` 統合
+//! （`LbfgsConfig` のみを使う facade-only 契約）は `compat_sequential_fit_lbfgs.rs`。
+//! 本ファイルは strong Wolfe line search を使う手動ループの受け入れ裏付けを、
 //! `compat_sequential_fit_lbfgs.rs` は facade `compile()`/`fit()` 経由の
 //! 固定ステップ（既定 `LbfgsLineSearch::None`）の学習曲線検証を担う。
 //!
 //! **数値判定の規律**: 収束判定は既存様式（最終 loss が初期 loss から
 //! 十分減少すること）を踏襲し、新規の許容誤差は設けない
-//! （`optim_lbfgs_closure.rs`・`crates/autodiff/tests/
-//! nn_train_convergence.rs` と同型）。PyTorch との数値一致は #2197 の
-//! fixture parity（`crates/autodiff/tests/nn_optim_lbfgs.rs::
-//! lbfgs_matches_pytorch_reference`）が既に担保済みであり、本ファイルで
-//! Python/PyTorch を実行することはない。
+//! （`optim_lbfgs_closure.rs`・`crates/autodiff/tests/nn_train_convergence.rs` と同型）。
+//! PyTorch との数値一致は fixture parity（`crates/autodiff/tests/nn_optim_lbfgs.rs::
+//! lbfgs_matches_pytorch_reference`）が担保しており、本ファイルで Python/PyTorch は実行しない。
 //!
 //! 実機（CUDA/Metal）非依存・ホスト計算のみのため `#[ignore]` 分離は
 //! 行わない。
@@ -81,8 +75,7 @@ fn build_model(d_in: usize, d_hidden: usize, d_out: usize) -> Sequential {
 /// `last_loss` を `orig_loss` にのみ設定する）。そのため収束判定で
 /// 「最後の outer step 後」の loss を見たい場合は、最後の
 /// `apply_parameters` 後に本関数で改めて評価しなければ、最後の step
-/// 内での改善（または悪化）を見逃す（codex-review 指摘・PR #2300
-/// discussion）。
+/// 内での改善（または悪化）を見逃す。
 fn eval_loss(model: &Sequential, x_data: &Tensor<f32>, y_data: &Tensor<f32>) -> f32 {
     let tape = fandhe_ai::tape();
     let bound = model.bind(&tape);
@@ -112,9 +105,8 @@ fn gen_regression_data(
 ///
 /// `eval` を差し替えることで、通常経路（[`lbfgs_step_on_sequential`]）と
 /// 障害注入経路（closure の 2 回目以降の評価でのみ失敗させるテスト）の
-/// 両方が**同一の復元経路**を通る（codex-review 指摘・PR #2300
-/// discussion: テスト内で復元ロジックを個別実装すると、本ヘルパーの
-/// `Err` 経路が復元を忘れても検出できないため、ヘルパー経由に統一する）。
+/// 両方が**同一の復元経路**を通る（テスト内で復元ロジックを個別実装すると、
+/// 本ヘルパーの `Err` 経路が復元を忘れても検出できないため、ヘルパー経由に統一する）。
 fn lbfgs_step_with_closure(
     model: &mut Sequential,
     opt: &mut Lbfgs,
@@ -320,32 +312,25 @@ fn lbfgs_on_sequential_nan_input_fails_closed_and_restores_params() {
 }
 
 /// [`lbfgs_on_sequential_nan_input_fails_closed_and_restores_params`] は
-/// NaN を含む入力を最初から使うため、closure の**1 回目の評価**（trial ==
-/// 呼び出し時点の `params` そのもの。line search 開始前の初回評価）で
-/// 失敗する（`Lbfgs::try_step_closure` は初回評価直後に
-/// `validate_closure_output` で非有限値を検査するため。
-/// `crates/autodiff/src/nn/optim/lbfgs.rs` の該当箇所 doc 参照）。
-/// この経路では `model.apply_parameters(trial)` は呼ばれるが `trial` が
-/// snapshot と bit 完全一致のため、復元検証が「実質何も変えていない
-/// 状態への書き戻し」に留まり、line search が試行ステップ幅で
-/// パラメータを実際に動かした**後**に失敗した場合の復元経路
-/// （`docs/autodiff-lbfgs-decision.md` §8.3 の fail-closed 復元契約が
-/// 本来カバーする対象）を検証できていない（codex-review 指摘・PR #2300
-/// discussion）。
+/// NaN 入力を最初から使うため、closure の**1 回目の評価**（trial ==
+/// 呼び出し時点の `params` そのもの）で失敗する（`Lbfgs::try_step_closure` は
+/// 初回評価直後に `validate_closure_output` で非有限値を検査する。
+/// `crates/autodiff/src/nn/optim/lbfgs.rs` の該当箇所 doc 参照）。この経路は
+/// `trial` が snapshot と bit 一致のため、line search が試行ステップ幅で
+/// パラメータを動かした**後**に失敗した場合の復元経路
+/// （`docs/autodiff-lbfgs-decision.md` §8.3 の fail-closed 復元契約の対象）を
+/// 検証できない。
 ///
-/// 本テストは strong Wolfe line search が**2 回目以降**に呼び出す
-/// closure 内でのみ NaN を混入させる（呼び出し回数を数え、1 回目は
-/// 有限の loss／勾配を返して line search を先へ進ませる）。これにより
-/// 2 回目の呼び出し時点で `trial`（探索方向 `d` とステップ幅 `t` で
-/// 更新済みの試行パラメータ）が 1 回目の snapshot から**実際に乖離して
-/// いる**ことを確認できる。
+/// 本テストは strong Wolfe line search が**2 回目以降**に呼ぶ closure 内でのみ
+/// NaN を混入させる（1 回目は有限の loss／勾配を返す）。これにより 2 回目の
+/// 時点で `trial`（探索方向 `d` とステップ幅 `t` で更新済み）が snapshot から
+/// **実際に乖離している**ことを確認できる。
 ///
-/// snapshot 取得・試行 params の書き込み・`Err` 時の snapshot 復元は
-/// [`lbfgs_step_with_closure`]（[`lbfgs_step_on_sequential`] と同じ共通
-/// ヘルパー）に委ねる。本テストが検証したいのは「`lbfgs_step_on_sequential`
-/// の `Err` 経路が実際に復元を行うこと」であり、テスト内で復元ロジックを
-/// 個別実装すると、ヘルパー側の復元漏れをすり抜けてしまう（codex-review
-/// 指摘・PR #2300 discussion）。
+/// snapshot 取得・試行 params の書き込み・`Err` 時の復元は
+/// [`lbfgs_step_with_closure`]（[`lbfgs_step_on_sequential`] と同じ共通ヘルパー）に
+/// 委ねる。検証したいのは「`lbfgs_step_on_sequential` の `Err` 経路が実際に復元を
+/// 行うこと」であり、テスト内で復元ロジックを個別実装するとヘルパー側の復元漏れを
+/// すり抜ける。
 #[test]
 fn lbfgs_on_sequential_restores_params_after_trial_write_then_failure() {
     const D_IN: usize = 8;

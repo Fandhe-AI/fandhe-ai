@@ -3,11 +3,9 @@
 //! エクスポートモジュール**（`crate::data`・`crate::optim` と同型。
 //! facade 独自の型・関数は持ち込まない）。
 //!
-//! イシュー #1955（承認: 2026-09-17 ユーザー承認コメント「選択肢
-//! C」）。承認スコープは「`compat::Sequential` への `add_rnn`／
-//! `add_lstm`／`add_gru` は追加しない・`fandhe_ai::nn::rnn` として
-//! 素の再エクスポートで公開する」（`docs/compat-api-scope.md` §5
-//! 経路 2）。
+//! `compat::Sequential` への `add_rnn`／`add_lstm`／`add_gru` は設けず、
+//! `fandhe_ai::nn::rnn` として素の再エクスポートで公開する
+//! （`docs/compat-api-scope.md` §5 経路 2）。
 //!
 //! # `Sequential::add_*` を設けない理由
 //!
@@ -43,12 +41,11 @@
 //! # 再エクスポート対象を 14 型に限定する理由
 //!
 //! `forward_seq` の呼び出し・戻り値の利用に必要な型（単層の本体 3 型・
-//! 戻り値型 2 型・`params` フィールド型 3 型）に加え、イシュー #2535
-//! （親 #2534・ルート #2499 の一括承認。`docs/autodiff-rnn-stacked-
-//! config-decision.md` §8・§9）で多層・双方向・層間 dropout 版の
-//! `RnnConfig`（構築オプション）・`StackedRnn`／`StackedLstm`／
-//! `StackedGru`（本体 3 型）・`StackedRnnSeqOutput`／
-//! `StackedLstmSeqOutput`（戻り値型 2 型）の計 6 型を追加した。
+//! 戻り値型 2 型・`params` フィールド型 3 型）に加え、多層・双方向・層間
+//! dropout 版の `RnnConfig`（構築オプション）・`StackedRnn`／`StackedLstm`／
+//! `StackedGru`（本体 3 型）・`StackedRnnSeqOutput`／`StackedLstmSeqOutput`
+//! （戻り値型 2 型）の計 6 型を含む（`docs/autodiff-rnn-stacked-
+//! config-decision.md` §8・§9）。
 //! 多層版の入口は [`crate::Tape::stacked_rnn_forward_seq`]／
 //! [`crate::Tape::stacked_lstm_forward_seq`]／
 //! [`crate::Tape::stacked_gru_forward_seq`]。以下は意図して対象外とする:
@@ -70,18 +67,18 @@
 //! `dropout > 0` の場合 facade 経由の forward は常に学習モードとなる。
 //! 推論用途では `dropout = 0.0` で構築する。
 //!
-//! # 可変長系列（packed sequence。イシュー #2679・親 #2625）
+//! # 可変長系列（packed sequence）
 //!
 //! `torch.nn.utils.rnn` 相当の [`crate::nn::rnn::PackedSequence`]・出力型 4 種
 //! （[`crate::nn::rnn::PackedRnnSeqOutput`]・[`crate::nn::rnn::PackedLstmSeqOutput`]・
 //! [`crate::nn::rnn::StackedPackedRnnSeqOutput`]・[`crate::nn::rnn::StackedPackedLstmSeqOutput`]）と
 //! 自由関数 8 本（`pack_padded_sequence`・`pad_packed_sequence`・`rnn_forward_packed`・
 //! `gru_forward_packed`・`lstm_forward_packed`・`stacked_rnn_forward_packed`・
-//! `stacked_gru_forward_packed`・`stacked_lstm_forward_packed`）を、承認（ルート #2499 の
-//! コメント。`docs/autodiff-packed-sequence-decision.md` §7）に従い純再エクスポートする。
+//! `stacked_gru_forward_packed`・`stacked_lstm_forward_packed`）を、
+//! `docs/autodiff-packed-sequence-decision.md` §7 に従い純再エクスポートする。
 //! 自由関数は生の `Tape` を取らず（tape は入力 `Var` から得る）、`Tape` 委譲メソッドは不要。
 //! `Var`／`Tape` への委譲メソッド・`Rnn::forward_packed`・`Sequential::add_*` は追加しない
-//! （承認形にないため。`PackedSequenceHoldDoctestGuard` が未承認経路を固定する）。
+//! （`PackedSequenceHoldDoctestGuard` が未公開の経路を固定する）。
 //! `PackedSequence::new` は型の一部（検証付きコンストラクタ）として到達可能になる。
 //!
 //! ```
@@ -119,7 +116,7 @@
 //! assert!(grads.get(&out.params.weight_ih).unwrap().is_some());
 //! ```
 //!
-//! 2 層・双方向の `StackedLstm`（イシュー #2535）:
+//! 2 層・双方向の `StackedLstm`:
 //!
 //! ```
 //! use fandhe_ai::nn::rnn::{RnnConfig, StackedLstm};

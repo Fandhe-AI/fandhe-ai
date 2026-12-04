@@ -1,26 +1,22 @@
-//! examples 限定の共通 trait `ReferenceModule`／`Trainable`（イシュー
-//! #2202・親 #2190。AC3「各層が `nn::Module` trait を実装すること」の
-//! 代替実装）。
+//! examples 限定の共通 trait `ReferenceModule`／`Trainable`（`nn::Module` の代替）。
 //!
-//! `facade` の `nn::Module` は #2338 で公開済み（`docs/facade-nn-module-
+//! `facade` の `nn::Module` は公開済み（`docs/facade-nn-module-
 //! exposure-decision.md` §22）。ただし `forward` が `TapeRef<'t>` を取り、
 //! 部品の `compat::Sequential::forward(&Tape, ..)` を呼べないため、現行の公開面では
 //! 本 trait を facade `nn::Module` へ委譲で移行できない
 //! （`docs/reference-models-decision.md` §10.8 (d)）。examples から
 //! 内部の `fandhe_ai_autodiff::nn::Module` を impl することもしない
-//! （公開パス限定の方針）。本ファイルはその代わりに、PyTorch
-//! `nn.Module` に似せた examples 限定の利用者コードとして
-//! `ReferenceModule` trait を定義し、`resnet.rs`／`transformer.rs` が
-//! 公開型 `fandhe_ai::models::{ResNet, TransformerClassifier}`（#2975 で公開）へ
-//! examples 側で実装する。
+//! （公開パス限定の方針）。そのため PyTorch `nn.Module` に似せた
+//! examples 限定の `ReferenceModule` trait を定義し、`resnet.rs`／
+//! `transformer.rs` が公開型 `fandhe_ai::models::{ResNet, TransformerClassifier}`
+//! へ examples 側で実装する。
 //!
 //! `resnet.rs`・`transformer.rs`・`crates/facade/examples/main.rs`・
 //! `crates/facade/tests/example_resnet_cifar10.rs`・
 //! `crates/facade/tests/example_transformer_cifar10.rs` の 5 箇所から
-//! `#[path]` で直接取り込まれる単独完結ファイル（`mlp.rs`／`lenet.rs`
-//! と同じ方針）。取り込み側は `use super::reference_module::...;` で
-//! 参照する（`docs/reference-models-decision.md` #2202 節「取り込み
-//! 方」参照）。
+//! `#[path]` で直接取り込まれる単独完結ファイル。取り込み側は
+//! `use super::reference_module::...;` で参照する
+//! （`docs/reference-models-decision.md` #2202 節「取り込み方」参照）。
 
 use fandhe_ai::optim::Adam;
 use fandhe_ai::{AutodiffError, Tape, Tensor, Var};
@@ -58,8 +54,7 @@ pub trait ReferenceModule {
     /// `compat::Sequential::training()` を読むだけで代表値になる。
     /// `set_training` 以外に内部の `training` フラグを直接変更する
     /// 経路が無いことが前提。[`predict_in_eval`]／[`accuracy`] が
-    /// 一時的な eval 切替の前後でモードを保存・復元するために使う
-    /// （Codex レビュー指摘・イシュー #2202 PR #2325）。
+    /// 一時的な eval 切替の前後でモードを保存・復元するために使う。
     fn is_training(&self) -> bool;
 }
 
@@ -86,8 +81,7 @@ pub trait Trainable: ReferenceModule {
 /// のみを [`Var::gather`] で選択する（one-hot との要素積で非正解
 /// クラスを消す方式は、`log_softmax` が非正解クラスに返す `-inf` と
 /// one-hot の `0` の積が `0 * -inf = NaN` になり、正解クラスの loss
-/// が有限でも合計が NaN 汚染されうるため採らない。イシュー #2202
-/// PR #2325 レビュー指摘）。`weight_var` は `1/N` の `[N, 1]`
+/// が有限でも合計が NaN 汚染されうるため採らない）。`weight_var` は `1/N` の `[N, 1]`
 /// 定数（`tape.var` で tape に載せるだけの非学習対象。
 /// `Trainable::train_step` はモデル内部パラメータだけを
 /// `trainable_grads` で抽出するため、この定数への勾配は無視される）
@@ -148,8 +142,7 @@ pub fn cross_entropy_mean<'t>(
     // logits の shape が [n, num_classes] であることを事前検証する
     // （検証しないと、列数の異なる logits でも in-range な target_idx
     // なら gather がそのまま通り、誤った列から loss を計算した結果が
-    // 静かに成立してしまう。Codex レビュー指摘・イシュー #2202
-    // PR #2325）。
+    // 静かに成立してしまう）。
     let logits_shape = logits.to_tensor().shape().to_vec();
     if logits_shape != [n, num_classes] {
         return Err(AutodiffError::InvalidArgument(format!(
@@ -181,7 +174,7 @@ pub fn scalar_of(t: &Tensor<f32>) -> Result<f32, AutodiffError> {
 /// 報告用）。バッチごとの mean loss にバッチ長を掛けて標本合計へ戻し、最後に標本数で
 /// 割る。呼び出し前の training モードを保存し、成功・失敗いずれの経路でも復元する
 /// （`accuracy` と同じ方針）。公開面の `train_step` は損失ヘルパーを持たないため、本関数が
-/// examples 側の `cross_entropy_mean`／`scalar_of` の消費者になる（#2975）。
+/// examples 側の `cross_entropy_mean`／`scalar_of` の消費者になる。
 pub fn heldout_loss<M: ReferenceModule>(
     model: &mut M,
     x: &Tensor<f32>,
@@ -250,7 +243,7 @@ fn heldout_loss_in_eval<M: ReferenceModule>(
 /// `true`）に shape 確認目的で呼ぶと、`BatchNorm` が train モードの
 /// forward を実行し running stats を汚染してしまう。この関数はその
 /// 呼び出しパターンを置き換える、呼び出し側の規律に頼らない安全な
-/// 代替（Codex レビュー指摘・イシュー #2202 PR #2325）。
+/// 代替。
 pub fn predict_in_eval<M: ReferenceModule>(
     model: &mut M,
     x: &Tensor<f32>,
@@ -283,10 +276,9 @@ pub fn sub_tensor_f32(
     // `start + len` を `checked_add` で検査する。素の `+` は
     // `start`・`len` が両方巨大な値のとき usize をオーバーフローし、
     // debug では panic・release ではラップアラウンドして本来の境界
-    // 検査（`> n`）を素通りしてしまう（Codex レビュー指摘・イシュー
-    // #2202 PR #2325。`sub_tensor_f32`／`sub_tensor_i32` は直接呼び出し
-    // 可能な `pub fn` のため、呼び出し元が `fit_epochs`／`accuracy` の
-    // 内部ループに限らない前提で検証する）。
+    // 検査（`> n`）を素通りしてしまう（`sub_tensor_f32`／`sub_tensor_i32` は
+    // 直接呼び出し可能な `pub fn` のため、呼び出し元を内部ループに限らない
+    // 前提で検証する）。
     let end_idx = start.checked_add(len).ok_or_else(|| {
         AutodiffError::InvalidArgument(format!(
             "sub_tensor_f32: start（{start}）と len（{len}）の和が usize の範囲を超える"
@@ -321,16 +313,14 @@ pub fn sub_tensor_i32(
     // ドキュメント上の契約（「常に rank 1」）に合わせ rank を厳密に
     // 検査する。`is_empty()`（rank >= 1 の検査）のままだと rank 2 以上
     // の y でも通ってしまい、後段の `flat[start..start+len]` が誤った
-    // 要素をスライスして返す（Codex レビュー指摘・イシュー #2202
-    // PR #2325）。
+    // 要素をスライスして返す。
     if y_shape.len() != 1 {
         return Err(AutodiffError::InvalidArgument(format!(
             "sub_tensor_i32: y の rank は 1 である必要がある（実際: {y_shape:?}）"
         )));
     }
     let n = y_shape[0];
-    // `sub_tensor_f32` と同じ理由で `checked_add` を使う（Codex レビュー
-    // 指摘・イシュー #2202 PR #2325）。
+    // `sub_tensor_f32` と同じ理由で `checked_add` を使う。
     let end_idx = start.checked_add(len).ok_or_else(|| {
         AutodiffError::InvalidArgument(format!(
             "sub_tensor_i32: start（{start}）と len（{len}）の和が usize の範囲を超える"
@@ -393,8 +383,7 @@ pub fn fit_epochs<M: Trainable>(
         // バッチサイズ `len` を掛けて標本合計へ戻し、epoch 終端でまとめて
         // 処理標本数 `n` で割ることで epoch loss を標本平均にする
         // （batch_size が n を割り切らない場合、最終バッチが小さいと
-        // バッチ数単純平均では過大評価になるため。Codex レビュー指摘・
-        // イシュー #2202 PR #2325）。
+        // バッチ数単純平均では過大評価になるため）。
         let mut total = 0.0f32;
         let mut start = 0;
         while start < n {
@@ -412,8 +401,7 @@ pub fn fit_epochs<M: Trainable>(
 
 /// eval モードで `x`／`y` 全件に対する正解率を計算する。呼び出し前の
 /// training モードを保存し、成功・失敗いずれの経路でも復元する
-/// （`predict_in_eval` と同じ方針。Codex レビュー指摘・イシュー #2202
-/// PR #2325）。
+/// （`predict_in_eval` と同じ方針）。
 pub fn accuracy<M: ReferenceModule>(
     model: &mut M,
     x: &Tensor<f32>,
@@ -445,8 +433,7 @@ pub fn accuracy<M: ReferenceModule>(
     }
     // `fit_epochs` と同様、評価ループの前にラベルの shape を検証する
     // （検証しないと、ラベルが x より多い場合に末尾を無視したまま
-    // 正解率を返し、対応関係のずれを検出できない。Codex レビュー
-    // 指摘・イシュー #2202 PR #2325）。
+    // 正解率を返し、対応関係のずれを検出できない）。
     if y.shape() != [n] {
         return Err(AutodiffError::InvalidArgument(format!(
             "accuracy: x の先頭軸長 {n} と y の shape {:?} が一致しない",
@@ -470,8 +457,7 @@ pub fn accuracy<M: ReferenceModule>(
     // eval モードで評価する。呼び出し前のモードを保存し、成功・失敗
     // いずれの経路でも復元する（`accuracy_in_eval` へ `?` で
     // 早期リターンさせず、戻り値を `result` に受けてから復元する
-    // ことで、エラー経路を含め必ず復元させる。Codex レビュー指摘・
-    // イシュー #2202 PR #2325。`predict_in_eval` と同じ方針）。
+    // ことで、エラー経路を含め必ず復元させる。`predict_in_eval` と同じ方針）。
     let original_training = model.is_training();
     model.set_training(false);
     let result = accuracy_in_eval(model, x, y, n, batch_size, num_classes);
@@ -504,9 +490,7 @@ fn accuracy_in_eval<M: ReferenceModule>(
         // 要素数だけを見ると、rank・各軸長が異なる shape でも積が同じ
         // なら通ってしまう（例: [len*num_classes] や [num_classes, len]
         // でも要素数は一致する）。shape そのものを `[len, num_classes]`
-        // と完全一致検証する（Codex レビュー指摘・イシュー #2202
-        // PR #2325。`cross_entropy_mean` の logits shape 検証と同じ
-        // 方針）。
+        // と完全一致検証する（`cross_entropy_mean` の logits shape 検証と同じ方針）。
         let out_shape = out.shape().to_vec();
         if out_shape != [len, num_classes] {
             return Err(AutodiffError::InvalidArgument(format!(

@@ -1,25 +1,19 @@
-//! `fit()` の分類 metrics 対応（accuracy・precision・recall・F1・
-//! confusion matrix。イシュー #2072・親 #2059）。
+//! `fit()` の分類 metrics 対応（accuracy・precision・recall・F1・confusion matrix）。
 //!
-//! [`super::training::Sequential::fit_with_metrics`] が validation
-//! バッチごとの予測クラス（[`crate::Var::argmax`]。非微分・非追跡）と
-//! 正解クラス添字（`Tensor<i32>`）を [`ConfusionAccumulator`] へ集計し、
-//! epoch 末に [`MetricsResult`] へ確定して
-//! [`super::training::History::val_metrics`] へ積む（REQ-9「互換 API
-//! 層は自作コアの上の薄いラッパーに徹する」——新規 `Op`／`BackendOps`／
-//! VJP／カーネルは一切追加しない。集計はホスト側の整数カウント＋`f64`
-//! 導出のみ）。
+//! [`super::training::Sequential::fit_with_metrics`] が validation バッチごとの
+//! 予測クラス（[`crate::Var::argmax`]。非微分・非追跡）と正解クラス添字
+//! （`Tensor<i32>`）を [`ConfusionAccumulator`] へ集計し、epoch 末に
+//! [`MetricsResult`] へ確定して [`super::training::History::val_metrics`] へ積む。
+//! 新規 `Op`／`BackendOps`／VJP／カーネルは持たず、集計はホスト側の整数カウント
+//! ＋`f64` 導出のみ（REQ-9「互換 API 層は薄いラッパー」）。
 //!
-//! # バックエンド非依存性（受入基準 F）
+//! # バックエンド非依存性
 //!
-//! [`MetricsResult::compute`]・[`ConfusionAccumulator`] が扱う入力は
-//! 予測クラス・正解クラスという整数添字のみであり、算術はホスト側
-//! `f64`（最後に 1 回だけ `f32` へ downcast）で行う。バックエンド依存性は
-//! forward 出力（`logits`。`Var::argmax` の入力）のみに閉じるため、
-//! metrics 算術自体は CPU／CUDA／Metal で bit 同一になる契約
-//! （`.claude/rules/coding-rust.md` REQ-2 の複合判定ではなく
-//! `assert_eq!` 契約。`crates/facade/tests/
-//! compat_sequential_metrics_backend_parity.rs` 参照）。
+//! 入力は予測クラス・正解クラスの整数添字のみで、算術はホスト側 `f64`（最後に
+//! 1 回だけ `f32` へ downcast）。バックエンド依存性は forward 出力（`logits`。
+//! `Var::argmax` の入力）のみに閉じるため、metrics 算術自体は CPU／CUDA／Metal で
+//! bit 同一になる契約（`.claude/rules/coding-rust.md` REQ-2 の複合判定ではなく `assert_eq!`
+//! 契約。`crates/facade/tests/compat_sequential_metrics_backend_parity.rs` 参照）。
 //!
 //! # 平均方式（macro 平均。マイクロ／重み付き平均は対象外）
 //!
@@ -32,7 +26,7 @@
 use crate::{AutodiffError, Tensor};
 
 /// `fit_with_metrics`／[`MetricsResult::compute`] が計算する指標の種別
-/// （Keras `fit(metrics=[...])` 相当。イシュー #2072）。
+/// （Keras `fit(metrics=[...])` 相当）。
 ///
 /// `#[non_exhaustive]`: [`super::callbacks::Monitor`] が `Copy, Eq` を
 /// 導出するための直接の型パラメータであり、後続の指標追加
@@ -58,7 +52,7 @@ pub enum Metrics {
 }
 
 /// [`MetricsResult::compute`]／`fit_with_metrics` の validation 集計
-/// 結果（1 epoch 分。イシュー #2072）。
+/// 結果（1 epoch 分）。
 ///
 /// `#[non_exhaustive]`: 後続フィールド追加時に既存の struct 更新構文
 /// 未使用の呼び出し元を壊さない（`History` と同じ方針）。要求した

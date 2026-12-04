@@ -1,22 +1,21 @@
-//! イシュー #4371: 常駐チェーンの中間層 Sigmoid・Tanh を、同一デバイスの Tape 参照
+//! 常駐チェーンの中間層 Sigmoid・Tanh を、同一デバイスの Tape 参照
 //! （`forward_resident` → 損失 → `backward_device_param_store` → `step_device_param_store`）と
 //! 突き合わせる facade 側テスト（`train_step_chain_ce_tests_4363` と同型）。
 //!
 //! # 役割
 //! 内部入口 `optim::resident_train_chain` を `cfg(test)` から直接呼ぶ。`build_device_chain_steps`
 //! は公開入口 `train_step_resident` の範囲（ReLU のみ）を守るため Sigmoid／Tanh を拒否するので、
-//! ここでは leaves と明示した `Activation` 列から `ChainStep` を直接組む（`fit_on` の層判別・結線は
-//! #4375／#4376 の担当）。
+//! ここでは leaves と明示した `Activation` 列から `ChainStep` を直接組む。
 //!
 //! # 判定
 //! - CPU（CI で実行）: step ごとの loss と全パラメータの bit 一致（NaN のみクラス一致）。
 //! - CUDA（`#[ignore]`・実機）: 未実測の構成は `Cmp::BitExact` を既定とし、実機で bit 不一致を記録した
 //!   構成だけ「bit 一致、または不一致要素がすべて REQ-2 統一複合判定 `composite_close_f32` に合格」
-//!   （`Cmp::BitOrComposite`。判定式・定数は不変）へ切り替える（#4369 の方針）。bit 不一致数・最大差は
+//!   （`Cmp::BitOrComposite`。判定式・定数は不変）へ切り替える。bit 不一致数・最大差は
 //!   標準出力へ出す。実測は RTX 3060（sm_86）で、GB10 は未実測。
-//! - Metal（`#[ignore]`・実機）: 部品は #4522 で実装済み。Tape 参照と突き合わせ、既定は bit 一致。Mac で
+//! - Metal（`#[ignore]`・実機）: Tape 参照と突き合わせ、既定は bit 一致。Mac で
 //!   bit 不一致を実測して記録した（機材, 構成）だけ REQ-2 統一複合判定（全量合格が必須。`METAL_REQ2_MEASURED`・
-//!   `Cmp::Tally`）へ切り替える（#4576・所有者決定 2026-11-28。判定式・tolerance は不変）。
+//!   `Cmp::Tally`）へ切り替える（判定式・tolerance は不変）。
 //!
 //! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4371）。
 
@@ -48,7 +47,7 @@ pub(super) enum Cmp {
     /// CUDA 実機テスト（`cfg(all(unix, not(target_os = "macos")))`）と Metal 実機テスト（`cfg(target_os = "macos")`）の両方が構築する（#4387 の metal モジュール）。非 unix では未構築で dead_code になるため `cfg(unix)` で外す。
     #[cfg(unix)]
     BitOrComposite,
-    /// 落とさずに集計だけする（Metal 実機。#4576・所有者決定 2026-11-28）。bit 不一致・最大誤差・REQ-2 外れを
+    /// 落とさずに集計だけする（Metal 実機）。bit 不一致・最大誤差・REQ-2 外れを
     /// `Stats::req2`（`Req2Tally`。非有限は不合格で、同じ NaN も合格にしない）へ溜め、合否は呼び出し側が
     /// 構成ごとの判定（[`judge_for_metal_key`]）で全構成の集計を出力し終えてから決める。
     #[cfg(target_os = "macos")]
@@ -137,7 +136,7 @@ pub(super) fn check(actual: &[u32], expected: &[u32], what: &str, cmp: Cmp, stat
 /// （#4365 と同じ）。判定式・tolerance・baseline は変えない（REQ-2 統一複合判定の `composite_close_f32`）。
 /// 登録は Mac mini（Apple M4）の実測で bit 不一致を確かめた 21 構成だけ。内訳は活性化の 14 構成（Sigmoid 由来の
 /// MSE 3・CE 11。うち CE は Tanh・GELU・混在・切替を含む。§23.10）と、Embedding チェーン（#4388・#4517）の CE 7 構成
-/// （MSE と不一致 0 の CE 3 構成は bit 一致のまま。#4520・所有者決定 2026-11-29。§20.9）。REQ-2 は全量合格が必須。
+/// （MSE と不一致 0 の CE 3 構成は bit 一致のまま。§20.9）。REQ-2 は全量合格が必須。
 /// 実測値は `docs/backend-metal-resident-stage23-unsafe-audit.md` §23.10・§20.9。
 pub(super) const METAL_REQ2_MEASURED: &[(&str, &str)] = &[
     ("metal:Apple M4", "4371:sigmoid_plain:ce"),
@@ -375,7 +374,7 @@ use Activation::{Relu, Sigmoid, Tanh};
 
 /// 同じバッチ・層幅のまま活性化列だけを step ごとに切り替える（ReLU→Sigmoid→Tanh→ReLU→…）。永続バッファを
 /// 引き継ぐ経路（前活性値のスロット含む）が古い値を読まず、新しい store で同じ step を行った Tape 参照と
-/// bit 一致する（PR #4454 Codex P1）。
+/// bit 一致する。
 #[test]
 fn cpu_switching_activation_sequence_matches_tape_path_bit_exact() {
     let seqs: Vec<Vec<Activation>> = vec![
@@ -528,7 +527,7 @@ fn cpu_activation_chain_trains_and_loss_decreases() {
     }
 }
 
-/// 公開入口 `train_step_resident` は従来どおり Sigmoid／Tanh を拒否する（範囲は広げない）。
+/// 公開入口 `train_step_resident` は Sigmoid／Tanh を拒否する（範囲は ReLU のみ）。
 /// `build_device_chain_steps` の `None` だけでなく、有効な常駐入力・ターゲットで実際に入口を呼び、
 /// `Unsupported` が返ってパラメータが bit 単位で不変であることまで確認する。
 #[test]
@@ -714,7 +713,7 @@ mod metal {
     use super::*;
 
     /// Metal の活性化部品（#4522。`activation_forward_device_tracked`／`activation_backward_device_tracked`）の
-    /// 実機検証。判定は構成ごとに決める（#4576・所有者決定 2026-11-28）。実測して記録した（機材, 構成）
+    /// 実機検証。判定は構成ごとに決める。実測して記録した（機材, 構成）
     /// （[`METAL_REQ2_MEASURED`]。Sigmoid と CE の構成）だけ REQ-2 統一複合判定（`composite_close_f32`。
     /// 全量合格が必須）、それ以外は bit 一致（Tanh・GELU・ReLU は bit 一致のまま）。tolerance・判定式は不変。
     /// 原因は、Tape が macOS の `expf`（正しく丸められない入力が約 0.05% ある）を使い常駐チェーンは正しく

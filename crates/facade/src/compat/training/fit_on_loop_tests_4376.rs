@@ -756,8 +756,8 @@ fn run_pair(c: &Case) -> PairOutcome {
     let (dev, dev_batches, probes, _) = run(true, epochs);
     // 両経路が `manual_seed(seed)` から**実際に処理した学習バッチ列**（x の bit 列）が一致したときだけ
     // 比較する。`global_rng_test_lock` を取らない他テストがグローバル RNG を消費すると順列がずれうる。
-    // 実行後の RNG 位置の一致ではバッチ順の一致を保証できないため、バッチ列そのものを突き合わせる
-    // （PR #4470 レビュー指摘）。食い違えば比較の対象外とし（呼び出し側が最大 8 回まで撮り直す）、
+    // 実行後の RNG 位置の一致ではバッチ順の一致を保証できないため、バッチ列そのものを突き合わせる。
+    // 食い違えば比較の対象外とし（呼び出し側が最大 8 回まで撮り直す）、
     // 一致した比較は結果をそのまま判定する（数値の回帰を再試行で隠さない）。
     if host_batches != dev_batches {
         return PairOutcome::Interfered;
@@ -971,7 +971,7 @@ fn validation_download_shapes(c: &Counts) -> Vec<Vec<Vec<usize>>> {
 
 /// 分類 metrics の検証 1 バッチで取得するのは loss スカラー（`[]`）と予測クラス（`[N]`）だけで、
 /// logits `[N, C]` 全体ではない。クラス数 C を変えても取得テンソルの形状が変わらない（転送量が C に
-/// 比例しない。決定記録 §12 の方式 (a2)・PR #4470 レビュー指摘）。
+/// 比例しない。決定記録 §12 の方式 (a2)）。
 #[test]
 fn validation_downloads_loss_and_classes_only_independent_of_the_class_count() {
     let adam = Optimizer::Adam(AdamConfig::default());

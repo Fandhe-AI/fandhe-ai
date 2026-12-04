@@ -1,5 +1,4 @@
-//! `nn::Conv2d`／`nn::Conv1d`（イシュー #1770・親 #1645）を積んだ
-//! `compat::Sequential` の 3 バックエンド parity テスト
+//! `nn::Conv2d`／`nn::Conv1d` を積んだ `compat::Sequential` の 3 バックエンド parity テスト
 //! （`conv2d_backend_parity.rs`／`conv1d_backend_parity.rs` と同型）。
 //!
 //! - 属性なし（CPU）: `fandhe_ai::tape()`（`CpuBackendOps`）上で
@@ -10,38 +9,26 @@
 //! - `#[ignore]`: CUDA（`tape_for(Device::Cuda(0))`）・Metal
 //!   （`tape_for(Device::Metal)`。`cfg(target_os = "macos")` 限定）の
 //!   forward／backward（入力勾配・weight／bias 勾配）を CPU と
-//!   `assert_parity`（REQ-2 複合判定）で比較する。
+//!   `assert_parity`（REQ-2 複合判定）で比較する。実機実測の受け皿は
+//!   `docs/perf/logs/conv-realdevice-1771/`:
+//!   - `{cuda,metal}_sequential_conv2d_backward_matches_cpu`: nn 層の backward の比較。
+//!   - `{cuda,metal}_sequential_conv1d_{forward,backward}_matches_cpu`: `add_conv1d` 版
+//!     （`compat::Sequential` 経由の 1d）。
+//!   - `{cuda,metal}_sequential_conv1d_matches_manual_reshape_conv2d_bit_exact`:
+//!     `conv1d_backend_parity.rs::conv1d_matches_manual_reshape_conv2d_on` の nn 層版。
+//!     同一 GPU tape 上で `add_conv1d` と `add_conv2d`（`[1,k]`・`[0,p]`・`[1,d]`）の
+//!     モデルへ同一重みを注入し、forward・勾配とも bit 完全一致を確認する
+//!     （`conv1d` は reshape 併合のみで新規カーネルを持たないため成立する）。
+//!   - `{cuda,metal}_sequential_conv2d_sgd_steps_record_only`:
+//!     `compat_sequential_conv.rs::train_loop_with_sgd_reduces_loss` と同じ形状・SGD 設定で
+//!     5 step を GPU／CPU 双方で回し、各 step の loss・最終パラメータを比較する
+//!     （**record-only**。GEMM 由来の差が step をまたいで累積しうるため ADOPT／REJECT の
+//!     判定対象にしない。`docs/conv-ops-design.md` §7・§15）。
 //!
-//! **イシュー #1771 で追加**（実機実測の正式な受け皿。
-//! `docs/perf/logs/conv-realdevice-1771/`）:
-//! - `{cuda,metal}_sequential_conv2d_backward_matches_cpu`: nn 層
-//!   （`compat::Sequential(add_conv2d)`）の backward（weight／bias／
-//!   入力勾配）を CPU と REQ-2 複合判定で比較する（forward のみだった
-//!   既存 `{cuda,metal}_sequential_conv2d_matches_cpu` の backward 版）。
-//! - `{cuda,metal}_sequential_conv1d_{forward,backward}_matches_cpu`:
-//!   `add_conv1d` 版（`conv1d_backend_parity.rs` は `Var::conv1d` 直叩き
-//!   のみだったため、nn 層〈`compat::Sequential`〉経由の 1d 版を補う）。
-//! - `{cuda,metal}_sequential_conv1d_matches_manual_reshape_conv2d_
-//!   bit_exact`: `conv1d_backend_parity.rs::conv1d_matches_manual_
-//!   reshape_conv2d_on` の nn 層版。同一 GPU tape 上で `add_conv1d`
-//!   モデルと `add_conv2d`（`[1,k]`・`[0,p]`・`[1,d]`）モデルへ同一
-//!   重みを注入し、forward・勾配とも bit 完全一致することを確認する
-//!   （「特化」契約。`conv1d` は reshape 併合のみで新規カーネルを
-//!   持たないため機構的に成立する）。
-//! - `{cuda,metal}_sequential_conv2d_sgd_steps_record_only`:
-//!   `compat_sequential_conv.rs::train_loop_with_sgd_reduces_loss` と
-//!   同じ形状・SGD 設定で 5 step を GPU／CPU 双方で回し、各 step の
-//!   loss・最終パラメータを比較する（**record-only**。GEMM 由来の差が
-//!   step をまたいで累積しうるため ADOPT／REJECT の判定対象にしない。
-//!   `docs/conv-ops-design.md` §7・§15「#1771」参照）。
-//!
-//! **bit 行出力**（run-to-run 決定性の機械検査対象。
-//! `docs/perf/logs/conv-realdevice-1771/README.md` 参照）: 上記の
-//! 各 GPU 出力・勾配について `print_fold_bits` が
-//! `<test>[<label>].fold_bits=<hex>` 形式で 1 行出力する
-//! （`mse_backward_bench.rs::fold_bits` と同一の FNV-1a fold）。実機
-//! ランブックはこの行を `grep` で抽出し 2 回起動の出力を `diff` して
-//! run-to-run bit 同一を確認する。
+//! **bit 行出力**（run-to-run 決定性の機械検査対象。`docs/perf/logs/conv-realdevice-1771/README.md`
+//! 参照）: 各 GPU 出力・勾配について `print_fold_bits` が `<test>[<label>].fold_bits=<hex>`
+//! 形式で 1 行出力する（`mse_backward_bench.rs::fold_bits` と同一の FNV-1a fold）。
+//! ランブックはこの行を `grep` で抽出し 2 回起動の出力を `diff` して bit 同一を確認する。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;
@@ -97,8 +84,7 @@ fn print_fold_bits(label: &str, t: &Tensor<f32>) {
     println!("{label}.fold_bits={acc:#018x}");
 }
 
-/// **record-only** 用の REQ-2 複合判定ラッパー（イシュー #1771・
-/// PR #1882 レビュー指摘）。`{cuda,metal}_sequential_conv2d_sgd_steps_
+/// **record-only** 用の REQ-2 複合判定ラッパー。`{cuda,metal}_sequential_conv2d_sgd_steps_
 /// record_only`（README「事前登録判定規則」5)。ADOPT／REJECT の
 /// 判定対象にしない）は `assert_parity` で panic させると、5 step
 /// 分の loss・パラメータのうち途中で fail した時点以降の
@@ -766,7 +752,7 @@ fn cuda_sequential_conv2d_sgd_steps_record_only() {
         // record-only（README「事前登録判定規則」5)）: ADOPT／REJECT の
         // 判定対象にしないため `assert_parity` ではなく `record_parity`
         // で判定結果のみ記録する（panic させると以降の `fold_bits` 行が
-        // 欠落する。PR #1882 レビュー指摘）。
+        // 欠落する）。
         record_parity(
             &format!("final_param[{i}]（record-only）: CUDA vs CPU"),
             &dense(c),
@@ -801,7 +787,7 @@ fn metal_sequential_conv2d_sgd_steps_record_only() {
         // record-only（README「事前登録判定規則」5)）: ADOPT／REJECT の
         // 判定対象にしないため `assert_parity` ではなく `record_parity`
         // で判定結果のみ記録する（panic させると以降の `fold_bits` 行が
-        // 欠落する。PR #1882 レビュー指摘）。
+        // 欠落する）。
         record_parity(
             &format!("final_param[{i}]（record-only）: Metal vs CPU"),
             &dense(m),

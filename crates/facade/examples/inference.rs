@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 同一計算であることを完全一致で示す）。
     //
     // shape が一致しない場合、後続の `zip` は短い側までしか比較せず
-    // 不一致を握り潰してしまう（イシュー #875 レビュー指摘）ため、
+    // 不一致を握り潰してしまうため、
     // 値比較の前に shape 自体の一致を検査して不一致なら Err で失敗
     // させる。
     if predicted.shape() != output.shape() {
@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("predict() と forward() の出力はビット一致: {bit_exact}");
     // 出力ビット不一致は数値退行を意味するため、表示だけで成功終了
     // させず Err を返す（`cargo run` の終了コードで退行を検出できる
-    // ようにする。イシュー #875 レビュー指摘）。
+    // ようにする）。
     if !bit_exact {
         return Err("predict() と forward() の出力がビット一致しない（数値退行の可能性）".into());
     }

@@ -1,13 +1,13 @@
-//! speculative decoding（`generate_speculative`。#2886）と連続バッチング
-//! スケジューラ（`BatchScheduler`。#2888）の、CUDA／Metal 実機と CPU の
-//! parity テスト（イシュー #2890。設計記録
+//! speculative decoding（`generate_speculative`）と連続バッチング
+//! スケジューラ（`BatchScheduler`）の、CUDA／Metal 実機と CPU の
+//! parity テスト（設計記録
 //! `docs/facade-speculative-decoding-batching-design.md` §6.1・§6.3・§6.4・§11 行 10）。
 //!
-//! 両機能は #2934 で facade `fandhe_ai::inference` へ純再エクスポート済み
+//! 両機能は facade `fandhe_ai::inference` へ純再エクスポート済み
 //! （結合テストは `speculative_batching_facade.rs`）。ただし facade には `BackendOps` を注入する
 //! 経路が無い（REQ-12）ため、`generate_backend_parity.rs`・`kv_cache_backend_parity.rs` と同じ位置づけで
 //! facade のテストコードから内部クレート `fandhe_ai_autodiff` を直接使う。
-//! CPU 上の一致は #2887（speculative）・#2889（scheduler）が autodiff 側で済ませている。
+//! CPU 上の一致（speculative・scheduler）は autodiff 側のテストが担う。
 //!
 //! - 属性なし: `CpuBackendOps` と `Tape::new()`（NaiveOps）を同じハーネスで突合する。
 //!   ハーネスを CI で動かし、腐敗と dead_code を防ぐ。
@@ -27,8 +27,8 @@
 //!
 //! 全行で `top1 - top2` が REQ-2 定数から導いた下限を超える入力（`assert_margin`）では、
 //! デバイス側の token 列も CPU 側と一致する。H1 は契約ではなく仮説であり、破れた場合は
-//! 判定を緩めず事実を記録して設計 §10 論点 2 として承認依頼に戻す。`SKIP_C` は #2887 と
-//! 同値の固定フィクスチャ定数で、結果を見て調整しない。
+//! 判定を緩めず事実を記録して設計 §10 論点 2 として承認依頼に戻す。`SKIP_C` は autodiff 側の
+//! speculative テストと同値の固定フィクスチャ定数で、結果を見て調整しない。
 //!
 //! # 対象外
 //!
@@ -36,7 +36,7 @@
 //! CDF 境界で logits の微差により反転しうる。設計 §6.2）、B > 1、`num_kv_layers() == 0` の
 //! speculative（論点 3）、内部状態保持型モデル（論点 8）、facade 公開。
 //!
-//! # サンプリング版 speculative（#3102。設計 §20.7）
+//! # サンプリング版 speculative（設計 §20.7）
 //!
 //! サンプリング版は token 列の一致を契約にも仮説（H1）にもしない。推奨方式に従い、参照側で
 //! `generate_speculative` を実行して `forward_step` ごとの入力 id 列を記録し、比較側バックエンドの
@@ -46,7 +46,7 @@
 //! `docs/perf/logs/speculative-sampling-3102/README.md`。
 //! `Generator` は非暗号の xorshift64* で、生成 token をセキュリティ用途に使わない（OWASP A02 の注記）。
 //!
-//! # #3107 追記（`step_batched` のバッチ経路）
+//! # `step_batched` のバッチ経路
 //!
 //! `BatchedAttnLm`（B 対応: `[b, l, V]`・位置は `valid_len(r)`）で `step_batched` を同じ `schedule()`
 //! により回し、device 側と参照側の記録を呼び出し数・b・行ごとの `valid_len`・ids・shape まで構造ごと

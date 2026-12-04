@@ -1,4 +1,4 @@
-//! `fandhe_ai_autodiff::reduce_ops`（イシュー #2147・`Var` 委譲メソッドとしてのみ公開。
+//! `fandhe_ai_autodiff::reduce_ops`（`Var` 委譲メソッドとしてのみ公開。
 //! モジュール自体は facade 非再エクスポート。`crates/autodiff/src/reduce_ops.rs` モジュール doc 参照）
 //! のバックエンド間 parity テスト（`matrix_ops_backend_parity.rs` と
 //! 同型）。
@@ -276,8 +276,8 @@ fn cpu_prod_logsumexp_norm_p_backward_matches_naive_reference_within_tolerance()
 }
 
 /// `vector_norm_p` の全縮約（`dim=None`）フィクスチャ（CHUNK〈`crates/
-/// backend-cpu/src/reduction.rs::CHUNK` = 4096〉境界をまたぐ要素数。
-/// PR #2263 codex-review P2 指摘）。`sin` ベースで符号・桁（`1e-3`〜
+/// backend-cpu/src/reduction.rs::CHUNK` = 4096〉境界をまたぐ要素数）。
+/// `sin` ベースで符号・桁（`1e-3`〜
 /// `1e3`）が混在する決定的な非一様データ。
 fn chunk_boundary_reduce_fixture() -> Tensor<f32> {
     let n = 3 * 4096 + 17;
@@ -290,28 +290,18 @@ fn chunk_boundary_reduce_fixture() -> Tensor<f32> {
     Tensor::new(data, &[n]).expect("test fixture: shape 一致")
 }
 
-/// `logsumexp` の全縮約（`dim=None`）フィクスチャ（CHUNK 境界をまたぐ
-/// 要素数。PR #2263 codex-review P2 指摘）。
+/// `logsumexp` の全縮約（`dim=None`）フィクスチャ（CHUNK 境界をまたぐ要素数）。
 ///
-/// **なぜ `base = -ln(n)` を中心に置くか**: チャンク単位の並列結合
-/// （修正前の `par_chunks(CHUNK)` 方式）と単一逐次 `f64` fold（eval・
-/// 修正後の `logsumexp_slice`）の丸め誤差は、`Σ exp(x_i - shift)`
-/// （`acc`）に対する**相対**誤差としては常に数 `f64` ulp 程度
-/// （概ね `n・f64::EPSILON` のオーダー）に収まる。最終出力
-/// `y = ln(acc) + shift` の**絶対**誤差もこの相対誤差と同オーダー
-/// （`d(ln acc)/d(acc) = 1/acc` のため）だが、`shift`（通常は入力の
-/// 最大値、桁が大きい）がそのまま `y` に足し込まれるため、`shift` が
-/// 大きいと `y` の f32 ulp（`|y|` に比例）が上記絶対誤差を大きく
-/// 上回ってしまい bit 差が現れない。そこで全要素を
-/// `x_i ≈ -ln(n)`（微小な非一様ノイズ付き）に揃えると
-/// `Σ exp(x_i - shift) ≈ n・exp(-ln(n)) = 1`（`shift ≈ -ln(n)` も
-/// 微小）となり、`y ≈ ln(1) + (-ln(n)) ≈ 0` 近傍に潰れる。`y` 自体が
-/// ゼロに近づくほど f32 ulp（`|y|・2^-23`）も縮小し、チャンク結合差
-/// （絶対値では `n` に依らずほぼ一定）が相対的に効きやすくなる。
-/// 振幅・周波数パラメータ（`AMP`／`FREQ`）は上記構成のもとで実際に
-/// 修正前コード（`par_chunks(CHUNK)` 方式）と bit が分かれることを
-/// スクラッチ実装で確認した具体値（本ファイル冒頭 doc の実測記録に
-/// 対応。`docs/autodiff-reduce-ops-decision.md` §2.4 参照）。
+/// **なぜ `base = -ln(n)` を中心に置くか**: チャンク単位の並列結合と単一逐次 `f64` fold
+/// （eval・`logsumexp_slice`）の丸め誤差は、`acc = Σ exp(x_i - shift)` に対する相対誤差として
+/// は常に数 `f64` ulp 程度（概ね `n・f64::EPSILON`）で、`y = ln(acc) + shift` の絶対誤差も
+/// 同オーダーになる。一方 `shift`（通常は入力の最大値で桁が大きい）が `y` にそのまま足される
+/// ため、`shift` が大きいと `y` の f32 ulp（`|y|` に比例）が絶対誤差を大きく上回り bit 差が
+/// 現れない。そこで全要素を `x_i ≈ -ln(n)`（微小な非一様ノイズ付き）に揃えると
+/// `acc ≈ 1`・`y ≈ 0` 近傍に潰れ、f32 ulp（`|y|・2^-23`）も縮小して、`n` に依らずほぼ一定の
+/// チャンク結合差が相対的に効きやすくなる。`AMP`／`FREQ` は、この構成で実際に
+/// 修正前コード（`par_chunks(CHUNK)` 方式）と bit が分かれることをスクラッチ実装で確認した具体値
+/// （`docs/autodiff-reduce-ops-decision.md` §2.4 参照）。
 fn chunk_boundary_logsumexp_fixture() -> Tensor<f32> {
     const AMP: f32 = 0.0010180001;
     const FREQ: f32 = 0.019340001;
@@ -329,23 +319,18 @@ fn chunk_boundary_logsumexp_fixture() -> Tensor<f32> {
 /// `logsumexp`／`vector_norm_p` の全縮約 forward が、CHUNK（4096）
 /// 境界をまたぐ要素数でも CPU（`fandhe_ai::tape()`）と NaiveOps
 /// （`fandhe_ai_autodiff::Tape::new()`）で **bit 完全一致**することを
-/// 確認する回帰テスト（PR #2263 codex-review P2 指摘）。
+/// 確認する回帰テスト。
 ///
-/// 修正前の `backend-cpu::reduction::logsumexp_slice`／
-/// `vector_norm_p_slice` は `sum_slice` 等と同じ「CHUNK 単位でチャンク
-/// 内を逐次累積 → チャンク結果を rayon 経由で並列結合」方式を使って
-/// おり、`autodiff::eval::logsumexp_along`／`vector_norm_p_along`
-/// （`dim=None` を単一 lane・単一逐次 `f64` fold として計算する）とは
-/// 結合順序が異なるため、要素数が CHUNK を超えると丸め結果が食い違い
-/// うる（`docs/autodiff-reduce-ops-decision.md` §2.4「bit 一致」契約
-/// 違反）。`crates/backend-cpu/src/reduction.rs` の
-/// `logsumexp_slice`／`vector_norm_p_slice` を eval と同一の単一逐次
-/// `f64` fold へ揃えたことで解消した（当該関数 doc 参照）。
+/// `backend-cpu::reduction::logsumexp_slice`／`vector_norm_p_slice` は、
+/// `autodiff::eval::logsumexp_along`／`vector_norm_p_along`（`dim=None` を単一 lane・
+/// 単一逐次 `f64` fold として計算する）と同一の単一逐次 `f64` fold で計算する。
+/// チャンク単位の並列結合では結合順序が変わり、要素数が CHUNK を超えると丸め結果が
+/// 食い違いうる（`docs/autodiff-reduce-ops-decision.md` §2.4「bit 一致」契約違反）。
 ///
 /// **`logsumexp` は `chunk_boundary_logsumexp_fixture`（`y ≈ 0`
 /// 近傍に潰す構成）で実際に修正前コードとの bit 不一致を確認済み**
-/// （同フィクスチャ doc 参照）。`vector_norm_p`（`mx・acc^(1/p)` の
-/// 乗算形）は `n = 3・CHUNK + 17` 規模では相対誤差が f32 の丸め粒度に
+/// （同フィクスチャ doc 参照）。`vector_norm_p`（`mx・acc^(1/p)` の乗算形）は
+/// `n = 3・CHUNK + 17` 規模では相対誤差が f32 の丸め粒度に
 /// 届かず（同オーダー計算で概算 `n・f64::EPSILON ≈ 1.4e-12` に対し
 /// 必要な相対差は `2^-23 ≈ 1.2e-7`、約 5 桁不足）、修正前コードでも
 /// 自然には bit 不一致を再現できなかった。`vector_norm_p` 側の本テストは
@@ -806,8 +791,7 @@ fn cuda_prod_logsumexp_norm_p_backward_matches_cpu_reference() {
     );
 }
 
-// --- 確保前のバイト数上限検査（codex-review P1 是正 3・イシュー
-// #2147・PR #2263）の facade 経路（`fandhe_ai::tape()`。
+// --- 確保前のバイト数上限検査の facade 経路（`fandhe_ai::tape()`。
 // `CpuBackendOps`）代表テスト。`crates/autodiff/tests/reduction_parity
 // .rs` は NaiveOps 単体の検査を担うため（本ファイル冒頭 doc の分担
 // 記述）、本テストは CPU 実バックエンド（`BackendOps::logsumexp`／
@@ -815,7 +799,7 @@ fn cuda_prod_logsumexp_norm_p_backward_matches_cpu_reference() {
 // `reduce_ops::ensure_alloc_fits_f32` の確保前検査が dispatch より前で
 // 効き、`backend-cpu::reduction` 側の実体化に到達する前に拒否される
 // ことを確認する（`norm_p` の `p == 2.0` 委譲バイパス経路を代表に選ぶ:
-// 委譲判定の迂回が本 PR 是正の中心的な指摘のため）。
+// 委譲判定の迂回を突く経路のため）。
 
 #[test]
 fn cpu_norm_p_two_rejects_huge_broadcast_before_delegating() {
