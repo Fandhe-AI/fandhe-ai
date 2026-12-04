@@ -1,71 +1,32 @@
-//! 公開面の機械検査（受入基準 2。REQ-12「任意 `BackendOps` 実装を注入
-//! できる公開 API を設けない」）。
+//! 公開面の機械検査（受入基準 2。REQ-12「任意 `BackendOps` 実装を注入できる公開 API を設けない」）。
 //!
-//! `crates/autodiff/tests/architecture_boundaries.rs` と同型のソース
-//! 走査による回帰ガード: `crates/facade/src/` の全 `.rs` を対象に、
-//! (a) `pub use` で `Tape`／`BackendOps`／`new_with_ops` を再エクスポート
-//! していないこと、(b) `pub fn` のシグネチャが `BackendOps` を引数として
-//! 直接受け取っていないことを固定する。利用者向け公開面が [`Device`]
-//! 識別子のみに限定される（`fandhe_ai::tape()`／`fandhe_ai::tape_for(Device)`）
-//! ことの構造的裏付け。**`visit_rs_files` は `src/` 配下を再帰走査する
-//! ため、TASK-9.4（#411）で追加した `src/compat/`（`compat::array`／
-//! `compat::Sequential`。旧 `fandhe_ai_autodiff::compat` からの移設）も自動的に
-//! 走査対象へ含まれる**（旧 `compat::Sequential::predict_with_ops` は
-//! `BackendOps` を直接引数に取っていたため、移設後の `fandhe_ai::compat`
-//! がこれを公開していないことも本テストが機械的に固定する）。
+//! `crates/autodiff/tests/architecture_boundaries.rs` と同型のソース走査による回帰ガード。
+//! `crates/facade/src/` の全 `.rs`（`visit_rs_files` が `src/compat/` を含め再帰走査する）を対象に、
+//! (a) `pub use` で `Tape`／`BackendOps`／`new_with_ops` を再エクスポートしていないこと、
+//! (b) `pub fn` のシグネチャが `BackendOps` を引数として直接受け取っていないこと、を固定する。
+//! 利用者向け公開面が [`Device`] 識別子のみに限定される（`fandhe_ai::tape()`／`fandhe_ai::tape_for(Device)`）
+//! ことの構造的裏付け。
 //!
-//! (c) `src/optim.rs`（イシュー #961）は昇格元公開面
-//! （`fandhe_ai_autodiff::optim`／`fandhe_ai_autodiff::nn::optim`）と 1 対 1 で
-//! 対応し、facade 独自の型・関数を持ち込まない純再エクスポートである
-//! ことを固定する（`optim_module_reexports_exactly_expected_surface`／
-//! `optim_module_is_pure_reexport`）。イシュー #1722 で AMP（`GradScaler`／
-//! `GradScalerConfig`／`UnscaleResult`／`scale_loss`／`scale_grads`／
-//! `unscale_grads`／`has_non_finite`。実体は `fandhe_ai_autodiff::nn::optim::amp`
-//! モジュールだが再エクスポートは `nn::optim` 経由）を期待集合へ追加した。
-//! イシュー #1742 で Adam（coupled L2 weight decay。`Adam`／`AdamConfig`。
-//! 実体は `fandhe_ai_autodiff::nn::optim::adam` モジュール）を期待集合へ
-//! 追加した。イシュー #1743（親 #1610）で RMSprop（`RmsProp`／
-//! `RmsPropConfig`）・Adagrad（`Adagrad`／`AdagradConfig`）を期待集合へ
-//! 追加した。イシュー #1744 で LAMB（`Lamb`／`LambConfig`。実体は
-//! `fandhe_ai_autodiff::nn::optim::lamb` モジュール）を期待集合へ追加した。
-//! イシュー #1746（親 #1611）で ReduceLrOnPlateau
-//! （`ReduceLrOnPlateau`／`ReduceLrOnPlateauConfig`／`PlateauMode`／
-//! `ThresholdMode`。実体は `fandhe_ai_autodiff::nn::optim::
-//! reduce_lr_on_plateau` モジュール）を期待集合へ追加した。
+//! (c) `src/optim.rs` は昇格元公開面（`fandhe_ai_autodiff::optim`／`fandhe_ai_autodiff::nn::optim`）と
+//! 1 対 1 で対応し、facade 独自の型・関数を持ち込まない純再エクスポートであることを固定する
+//! （`optim_module_reexports_exactly_expected_surface`／`optim_module_is_pure_reexport`）。
+//! 期待集合は AMP（`GradScaler` 系）・Adam・RMSprop・Adagrad・LAMB・ReduceLrOnPlateau を含む。
 //!
-//! **A03 インジェクション対策の一環**でもある: `crates/facade/`
-//! （`Cargo.toml`・`src/`）以外は走査しない固定パスのみを対象とし、
-//! 外部入力を受け取らない（`.claude/rules/security.md`）。
+//! **A03 インジェクション対策**: `crates/facade/`（`Cargo.toml`・`src/`）以外は走査しない固定パスのみを
+//! 対象とし、外部入力を受け取らない（`.claude/rules/security.md`）。
 //!
-//! `var_does_not_implement_arithmetic_operator_traits_while_2136_on_hold`
-//! は上記のソース走査型ガードとは別方式（型レベルの正のプローブ）で、
-//! `Var`（`crate::var.rs`。facade からは `fandhe_ai::Var` として `lib.rs:184`
-//! で再エクスポート済み）が `Add`／`Sub`／`Mul`／`Div`／`Neg` 等の演算子
-//! トレイトを実装していないことを固定する（イシュー #2136 は承認待ちで
-//! 保留。詳細は `docs/autodiff-var-operator-overload-design.md` §14）。
+//! `var_does_not_implement_arithmetic_operator_traits_while_2136_on_hold` は走査型とは別方式（型レベルの
+//! 正のプローブ）で、`Var` が `Add`／`Sub`／`Mul`／`Div`／`Neg` 等の演算子トレイトを実装しないことを固定する
+//! （#2136 は承認待ちで保留。`docs/autodiff-var-operator-overload-design.md` §14）。
 //!
-//! `hooks_hold_doctest_globs_all_pub_modules`・`hooks_hold_doctest_probe_
-//! body_matches_fixed_contract`・`workspace_declares_hook_registration_fns_
-//! only_on_autodiff_tape_and_facade_delegation`・`autodiff_declares_no_register_hook_fn` の 4 テストは
-//! `VarHooksHoldDoctestGuard`（`VarBoolOpsHoldDoctestGuard` 系と同型の
-//! 正のプローブ 1 ブロック方式＋workspace 全体のソース走査＋
-//! `crates/autodiff/src/` 限定の `register_hook` allowlist 化ガード）で、
-//! forward・backward hooks（イシュー #2139。親 #2138・#2131）の facade
-//! 公開保留を固定する。#2139 は設計 doc §11 の承認事項 5 項目がそろう
-//! まで着手不可という設計判断（`docs/autodiff-forward-backward-hooks-
-//! design.md` §13）のため、当初は本体実装（`crates/autodiff/**`）自体を
-//! 含まない保留固定 PR だった（4 層構成の内訳は同 doc §13.3。
-//! `docs/compat-api-scope.md` §5 に同期する）。承認（ルート #2499・
-//! 2026-10-07）後、イシュー #2586 で autodiff 本体（`Tape::
-//! register_backward_hook`・`remove_hook`）を実装し、workspace 全体の
-//! 定義元インベントリは「0 件」から「`autodiff/src/tape.rs` のみ」へ縮小した
-//! （同 doc §17）。#2587 で facade 公開を行い、保留 doctest を部分反転した
-//! （承認形外の配置の拒否は維持）。承認形の正ガードは
-//! `facade_tape_hook_methods_are_thin_delegations`・
-//! `facade_reexports_hook_items_only_in_approved_shape`・
-//! `hooks_declare_only_approved_items`・`nn_forward_hook_rs_public_items_match_expected_set`・
-//! `hooks_are_reachable_via_facade_only` で、定義元インベントリは
-//! `autodiff/src/tape.rs` と `facade/src/lib.rs` の委譲 2 件（同 doc §18）。
+//! forward・backward hooks の公開面は、承認形の正ガード（`facade_tape_hook_methods_are_thin_delegations`・
+//! `facade_reexports_hook_items_only_in_approved_shape`・`hooks_declare_only_approved_items`・
+//! `nn_forward_hook_rs_public_items_match_expected_set`・`hooks_are_reachable_via_facade_only`）が固定する。
+//! 保留 doctest の 4 テスト（`hooks_hold_doctest_globs_all_pub_modules`・
+//! `hooks_hold_doctest_probe_body_matches_fixed_contract`・
+//! `workspace_declares_hook_registration_fns_only_on_autodiff_tape_and_facade_delegation`・
+//! `autodiff_declares_no_register_hook_fn`）は承認形外の配置を拒否する。
+//! 定義元インベントリは `autodiff/src/tape.rs` と `facade/src/lib.rs` の委譲 2 件（`docs/autodiff-forward-backward-hooks-design.md` §18）。
 //!
 //! 否定ガード・保留 doctest ガードを正ガードへ反転する手順と共通ヘルパー
 //! （宣言の固定・再エクスポートの固定・自己テスト試験台・doctest 実在検査）は
@@ -344,9 +305,9 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// `src`（1 ファイル分のソース）から、行頭が `pub fn ` または `pub type ` で始まる宣言の
 /// シグネチャ（その行から、丸括弧・角括弧の深さ 0 の最初の `{` または `;` まで。複数行可）に、
 /// 内部クレートの `fandhe_ai_autodiff::Tape` が現れる箇所を `(行番号, シグネチャ抜粋)` で返す
-/// （イシュー #4354 受入基準 3。範囲は論点 9: facade 自身が定義する公開シグネチャ）。
-/// 既存の `compat_public_functions_do_not_accept_raw_autodiff_tape_argument` は 1 行完結の
-/// `pub fn` しか見ないため、改行された引数を見逃す。本関数はそれを複数行へ広げる。
+/// （範囲は論点 9: facade 自身が定義する公開シグネチャ）。
+/// `compat_public_functions_do_not_accept_raw_autodiff_tape_argument` は 1 行完結の `pub fn` しか
+/// 見ないため、本関数で改行された引数まで広げる。
 ///
 /// **契約（検出する形）**: 行頭（インデント可）の `pub fn`／`pub type` のシグネチャ内の、
 /// (a) パス直書きの `fandhe_ai_autodiff::Tape`、(b) 同一ファイルに直接書かれた
@@ -355,13 +316,13 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// （別名なしは `Tape`、別名ありは `X`）。いずれも前後が識別子の続きでないものに限る
 /// （`TapeF64`・`other_fandhe_ai_autodiff::Tape` は対象外）。走査の前に既存の
 /// `strip_comments_and_literals` で行コメント・ブロックコメント・文字列（raw string 含む）を
-/// 空白へ置き換えるため、それらの中の例は無視する（#4356）。
+/// 空白へ置き換えるため、それらの中の例は無視する。
 ///
 /// **契約（検出しない形。レビューで担保する）**: 再インポート・モジュール別名・
 /// cfg で分かれた宣言の整合・マクロ生成・マクロ内のソース・関数内のローカル項目・
 /// `pub trait` のメソッド宣言・`pub unsafe fn`・`pub const fn`・`pub async fn` など `pub fn` 以外の
 /// 前置修飾子付き宣言・再エクスポート型の autodiff 側メソッド（論点 9 の既知の制限）。
-/// さらに次はレビューで担保する（#4356。検出機構は増やさない）:
+/// さらに次はレビューで担保する（検出機構は増やさない）:
 /// - `fandhe_ai_autodiff::Tape` のパス・`use fandhe_ai_autodiff::Tape;` の途中に空白・改行を含む形。
 ///   rustfmt が 1 行・空白なしへ直すため、`cargo fmt --check` を通ったソースには現れない。
 /// - const ジェネリック実引数などシグネチャ中の（丸括弧・角括弧の外の）波括弧（`Marker<{ 1 }, ..>`）。シグネチャは
@@ -370,7 +331,7 @@ fn device_param_store_tape_delegations_are_reachable_via_facade_paths() {
 /// **契約（過検出しうる形。fail-closed）**: 別モジュール・関数内の `use fandhe_ai_autodiff::Tape;` は
 /// 同一ファイル全体の名前として扱うため、別スコープの無修飾 `Tape`・`self::Tape`・`super::Tape` を
 /// 検出する。直前がちょうど `crate::` の `Tape` はクレートルートの公開 newtype に一意に決まるため除外する。
-/// 承認: PR #4438 の縮小方針の所有者承認（2026-11-23）。#4356 の契約整理は同 issue 本文に記載の持ち越し。
+/// 承認: 縮小方針は所有者承認済み。契約整理の持ち越しは #4356 の本文に記載。
 fn raw_autodiff_tape_in_pub_signatures(src: &str) -> Vec<(usize, String)> {
     const RAW: &str = "fandhe_ai_autodiff::Tape";
     // コメント・文字列の中身は空白に置き換わる（行数は保たれる）。以降は `//` の切り出しを要さない。
@@ -1783,48 +1744,29 @@ fn facade_does_not_expose_rng_internal_types() {
     );
 }
 
-/// facade（crates.io 公開クレート `fandhe-ai`）が
-/// `onnx-interop`（公開名 `fandhe-ai-onnx-interop`）へ**承認済み依存形状
-/// でのみ**依存していることを固定する（イシュー #2017）。
+/// facade（crates.io 公開クレート `fandhe-ai`）が `onnx-interop`（公開名 `fandhe-ai-onnx-interop`）へ
+/// **承認済み依存形状でのみ**依存していることを固定する（#2017）。
 ///
-/// ONNX import（`OnnxModel`／`OnnxValue`／`OnnxError`。`src/interop/
-/// onnx.rs`）は #2017 で公開済みのため、facade は onnx-interop への通常
-/// 依存を正式に持つ。**本テストは「依存の有無」ではなく「承認された
-/// 依存の形状（path・version 併記・取得元）から逸脱していないか」を
-/// 検査する正のガード**（旧テスト `facade_does_not_depend_on_
-/// unpublished_onnx_interop`——依存そのものを禁止する負のガードだった
-/// ——を #2017 で本テストへ差し替えた。`docs/facade-onnx-import-exposure-
-/// decision.md` §6.1 で予告済みの差し替え。safetensors save／load は
-/// #2019 で facade 公開済み（`docs/facade-safetensors-exposure-
-/// decision.md` §11）。ONNX export は依然として別途ユーザー承認が必要な
-/// 段階 0 のまま（`docs/facade-onnx-export-exposure-decision.md`）。
+/// ONNX import（`OnnxModel`／`OnnxValue`／`OnnxError`。`src/interop/onnx.rs`）は公開済みのため、facade は
+/// onnx-interop への通常依存を持つ。本テストは「依存の有無」ではなく「承認された依存の形状（path・version 併記・
+/// 取得元）から逸脱していないか」を検査する正のガード（`docs/facade-onnx-import-exposure-decision.md` §6.1）。
 ///
-/// `docs/crates-io-publishing-order.md` §6 は「公開クレートの
-/// `[dependencies]` に facade ラッパー未承認のクレートが現れない」ことを
-/// 実測確認済みの前提としているが、CI は `cargo publish --dry-run` を
-/// 実行しないため、誰かが依存の取得元を `git = ...` へ差し替えたり
-/// version 併記を外したりしても通常の `cargo build`／`cargo test` は
-/// 成功してしまい、意図しない公開面の拡張・取得元差し替えが気付かれ
-/// にくい。本テストはこの盲点を CI 時点の検出へ前倒しする（ホスト
-/// クレート `Cargo.toml` のみを対象とする固定パス走査で、外部入力を
+/// CI は `cargo publish --dry-run` を実行しないため、依存の取得元を `git = ...` へ差し替えたり version 併記を
+/// 外したりしても通常の `cargo build`／`cargo test` は成功してしまう（`docs/crates-io-publishing-order.md` §6）。
+/// この盲点を CI 時点の検出へ前倒しする（ホストクレート `Cargo.toml` のみを対象とする固定パス走査で、外部入力を
 /// 受け取らない。`.claude/rules/security.md` A08）。
 ///
 /// 承認済み依存形状の要件（すべて fail-closed）:
-/// 1. `fandhe-ai-onnx-interop` は**素の `[dependencies]`**（コメント除去後
-///    `[dependencies]` に完全一致するセクション）に**丁度 1 回**だけ現れる。
-///    `[build-dependencies]`・`[target.'cfg(...)'.dependencies]`・
-///    `[dependencies.<name>]` テーブル形式・別名（`onnx-interop`・
-///    `fandhe-ai-interop`）・`package = "..."` によるリネーム迂回は
-///    すべて違反。
-/// 2. 依存行の値に `path = "../onnx-interop"` と、他の公開 path 依存
-///    （`fandhe-ai-tensor-core`。基準値として先に走査する）と**同一の**
-///    `version = "=x.y.z"` を含む（バンプ時のドリフト検出）。
-/// 3. 依存行の値に `git`／`registry`／`branch`／`rev`／`tag`／`optional`／
-///    `features` キーを含まない（取得元差し替え・feature フラグなし cfg
-///    方針〈coding-rust.md〉との整合）。
+/// 1. `fandhe-ai-onnx-interop` は**素の `[dependencies]`**（コメント除去後 `[dependencies]` に完全一致する
+///    セクション）に**丁度 1 回**だけ現れる。`[build-dependencies]`・`[target.'cfg(...)'.dependencies]`・
+///    `[dependencies.<name>]` テーブル形式・別名（`onnx-interop`・`fandhe-ai-interop`）・`package = "..."` による
+///    リネーム迂回はすべて違反。
+/// 2. 依存行の値に `path = "../onnx-interop"` と、他の公開 path 依存（`fandhe-ai-tensor-core`。基準値として
+///    先に走査する）と**同一の** `version = "=x.y.z"` を含む（バンプ時のドリフト検出）。
+/// 3. 依存行の値に `git`／`registry`／`branch`／`rev`／`tag`／`optional`／`features` キーを含まない
+///    （取得元差し替え・feature フラグなし cfg 方針〈coding-rust.md〉との整合）。
 ///
-/// `[dev-dependencies]` は対象外（`bench-harness` 等の既存
-/// dev-dependency と同じ扱い。`cargo publish` を壊さない）。
+/// `[dev-dependencies]` は対象外（`cargo publish` を壊さない）。
 const ONNX_INTEROP_DEPENDENCY_KEY: &str = "fandhe-ai-onnx-interop";
 const ONNX_INTEROP_ALT_NAMES: [&str; 2] = ["onnx-interop", "fandhe-ai-interop"];
 const APPROVED_PLAIN_DEPENDENCIES_SECTION: &str = "[dependencies]";
@@ -2533,41 +2475,24 @@ fn enclosing_top_level_impl_header(cleaned: &[char], pos: usize) -> Option<Strin
     }
 }
 
-/// `src/interop/onnx.rs` に承認範囲外の公開アイテム（`pub struct`／
-/// `pub enum`／`pub fn`／`pub trait`／`pub type`／`pub const`／
-/// `pub static`／`pub mod`）が存在しないかを走査する。承認範囲は
-/// `interop::onnx::{OnnxModel, OnnxValue, OnnxError, OnnxExportOptions}`
-/// と `OnnxModel::{from_bytes, from_path, run, to_bytes, to_path,
-/// from_sequential, from_path_with_limits}` と `OnnxExternalDataLimits` の
-/// ほか autograd 承認形（#3842）を含む `ALLOWED_PUB_ITEMS` 20 件と、`OnnxModel` の
-/// inherent impl 直下に限る `input_names`／`output_names`（#4355）の計 22 件のみ
-/// （イシュー #2017・#2018・#2037・#2360・#3842・#4355）。
+/// `src/interop/onnx.rs` に承認範囲外の公開アイテム（`pub struct`／`pub enum`／`pub fn`／`pub trait`／
+/// `pub type`／`pub const`／`pub static`／`pub mod`）が存在しないかを走査する。承認範囲は
+/// `interop::onnx::{OnnxModel, OnnxValue, OnnxError, OnnxExportOptions}` と
+/// `OnnxModel::{from_bytes, from_path, run, to_bytes, to_path, from_sequential, from_path_with_limits}` と
+/// `OnnxExternalDataLimits` のほか autograd 承認形（#3842）を含む `ALLOWED_PUB_ITEMS` 20 件と、
+/// `OnnxModel` の inherent impl 直下に限る `input_names`／`output_names`（#4355）の計 22 件のみ。
 ///
-/// `interop_module_exposes_only_approved_onnx_surface` の従来実装は
-/// 期待する 6 文字列が「存在すること」の contains 検査のみで、
-/// `OnnxModel::to_bytes` のような承認外の追加公開メソッドが増えても
-/// 検出できなかった（codex-review 指摘 P2・#2024）。本関数は逆方向
-/// （ファイル中の全 `pub` 宣言を列挙し、承認リストの外側にあるものを
-/// 検出する）で拒否側のガードを担う。`pub(crate)`／`pub(super)` 等の
-/// 限定可視性は crate 外へ公開されないため対象外。
-///
-/// `pub use`（再エクスポート）も走査対象に含める（codex-review 指摘
-/// P2・#2024 2 回目レビュー。`onnx.rs` の承認範囲は 6 件の型定義のみで
-/// 再エクスポートは 1 件も承認していないため、`kind == "use"` を
-/// `ALLOWED_PUB_ITEMS` に一致し得ない種別として扱うだけで
-/// `pub use fandhe_ai_onnx_interop::...` のような追加を機構的に拒否
-/// できる）。`async`／`unsafe`／`extern` 修飾子付き宣言
-/// （`pub async fn`／`pub unsafe fn` 等）も `pub` 直後の識別子を種別と
-/// 誤認せず読み飛ばしたうえで種別を判定する（Cursor Bugbot Low 指摘・
-/// #2024。`scan_forbidden_pub_items` の同種修飾子スキップと同じ方針）。
-///
-/// `pub fn` については、パラメータ列・戻り値型を含む完全なシグネチャ
-/// （`fn` から本体開始 `{` または宣言終端 `;` まで）を抽出し、
-/// `FORBIDDEN_INTERNAL_TYPE_SUBSTRINGS` のいずれかを含んでいないかも
-/// 検査する。旧実装（`interop_module_exposes_only_approved_onnx_surface`
-/// 内の行単位 `pub` 行検査）は複数行にまたがる戻り値型宣言で内部型
-/// （`ModelProto` 等）の露出を見逃していた（codex-review 指摘 P2・
-/// #2024。本関数へ統合し単一の走査でシグネチャ全体を検査する）。
+/// - 方式: ファイル中の全 `pub` 宣言を列挙し、承認リストの外側にあるものを検出する拒否側のガード
+///   （期待文字列の存在を見る contains 検査では承認外の追加公開メソッドを検出できない）。
+///   `pub(crate)`／`pub(super)` 等の限定可視性は crate 外へ公開されないため対象外。
+/// - `pub use`（再エクスポート）も対象。`onnx.rs` は再エクスポートを 1 件も承認していないため、
+///   `kind == "use"` を `ALLOWED_PUB_ITEMS` に一致し得ない種別として扱い、`pub use fandhe_ai_onnx_interop::...`
+///   のような追加を機構的に拒否する。
+/// - `async`／`unsafe`／`extern` 修飾子付き宣言（`pub async fn`／`pub unsafe fn` 等）は、修飾子を読み飛ばしてから
+///   種別を判定する（`scan_forbidden_pub_items` と同じ方針）。
+/// - `pub fn` は、パラメータ列・戻り値型を含む完全なシグネチャ（`fn` から本体開始 `{` または宣言終端 `;` まで）が
+///   `FORBIDDEN_INTERNAL_TYPE_SUBSTRINGS` のいずれかを含まないかも検査する（複数行にまたがる戻り値型の
+///   内部型〈`ModelProto` 等〉の露出を見逃さない）。
 fn scan_unapproved_onnx_pub_items(original: &str) -> Vec<String> {
     const ALLOWED_PUB_ITEMS: [(&str, &str); 20] = [
         ("struct", "OnnxModel"),
@@ -8275,39 +8200,24 @@ fn skip_mod_declaration_body(tokens: &[String], after_name_idx: usize) -> usize 
     }
 }
 
-/// 渡されたトークン列（コメント・文字列除去済み・単一モジュールスコープ
-/// 相当）の**直下**にある `pub mod <name>;`／`pub mod <name> { ... }` を
-/// 収集する（[`collect_public_module_paths_recursive`] の下請け）。
+/// 渡されたトークン列（コメント・文字列除去済み・単一モジュールスコープ相当）の**直下**にある
+/// `pub mod <name>;`／`pub mod <name> { ... }` を収集する（[`collect_public_module_paths_recursive`] の下請け）。
 ///
-/// - `pub(crate) mod`／`pub(super) mod`／`pub(self) mod`／`pub(in ...) mod`
-///   は `pub` トークンの直後が `mod` ではなく `(` になるため一致しない
-///   （`declares_pub_fn` と同型の判別）。
-/// - 非 `pub` な `mod name { ... }`（private。`#[cfg(...)]` が付いていても
-///   同様）はブレース対応だけ取って中身を丸ごと読み飛ばし、内部の宣言は
-///   一切収集しない（外部から到達不能なため。合成入力テスト
-///   `collect_public_module_paths_recursive_ignores_private_mod_subtree`
-///   参照）。
-/// - **モデル化できない `pub mod` 形は黙って除外せず fail-closed に
-///   panic する**（codex P2 指摘・PR #2212 その 2: `#[path]` 属性付き
-///   `pub mod` を「非公開扱いで除外」する旧実装は、そこから公開された
-///   拡張が glob import 走査から静かに落ちる盲点だった）。対象は次の
-///   3 種:
-///   1. 属性ブロック（複数スタックも走査。`cfg_attr(.., path = ..)` の
-///      ような間接形も含む）に `path` 識別子が現れ、属性列の直後が
-///      `pub mod` であるもの（属性値の文字列リテラルは呼び出し元の
-///      `strip_comments_and_literals` で既に空白化されており実際の
-///      解決先ファイルを本関数だけでは特定できないため）。
-///   2. 属性ブロックに `cfg`／`cfg_attr` 識別子が現れ、属性列の直後が
-///      `pub mod` であるもの（cfg 条件次第で公開面がビルド構成ごとに
-///      変わり、単一のビルド構成しか見ない本走査では機械的に判定
-///      できないため）。**私有な `mod`（`pub` を伴わない）に付いた
-///      `cfg` は対象外**（内部が最初から到達不能であることは cfg の
-///      有無に関わらず変わらない）。
-///   3. `pub mod <name>` の直後が `;`／`{` のいずれでもないもの
-///      （raw identifier `pub mod r#ext;`・ジェネリクス構文の混入等。
-///      識別子として認識できない場合も同様）。
-/// - `fn`／`impl`／`struct` 等、mod 以外のブレース構造は対応する `}` まで
-///   丸ごと読み飛ばす（内部の `mod` 宣言は外部から到達不能）。
+/// - `pub(crate) mod`／`pub(super) mod`／`pub(self) mod`／`pub(in ...) mod` は `pub` の直後が `(` のため
+///   一致しない（`declares_pub_fn` と同型の判別）。
+/// - 非 `pub` な `mod name { ... }`（`#[cfg(...)]` 付きも同様）はブレース対応だけ取って中身を読み飛ばし、
+///   内部の宣言を収集しない（外部から到達不能。`collect_public_module_paths_recursive_ignores_private_mod_subtree`）。
+/// - **モデル化できない `pub mod` 形は黙って除外せず fail-closed に panic する**（除外すると、そこから公開された
+///   拡張が glob import 走査から静かに落ちる）。対象は次の 3 種:
+///   1. 属性ブロック（複数スタック・`cfg_attr(.., path = ..)` の間接形を含む）に `path` 識別子があり、直後が
+///      `pub mod` のもの（属性値の文字列は事前に空白化されており、解決先ファイルを特定できない）。
+///   2. 属性ブロックに `cfg`／`cfg_attr` 識別子があり、直後が `pub mod` のもの（公開面がビルド構成ごとに
+///      変わり、単一構成しか見ない本走査では判定できない）。**私有な `mod`（`pub` なし）に付いた `cfg` は対象外**
+///      （内部が到達不能であることは cfg の有無で変わらない）。
+///   3. `pub mod <name>` の直後が `;`／`{` のいずれでもないもの（raw identifier `pub mod r#ext;`・
+///      ジェネリクス構文の混入等、識別子として認識できない場合を含む）。
+/// - `fn`／`impl`／`struct` 等、mod 以外のブレース構造は対応する `}` まで丸ごと読み飛ばす
+///   （内部の `mod` 宣言は外部から到達不能）。
 fn scan_top_level_pub_mods(tokens: &[String]) -> Vec<(String, Option<Vec<String>>)> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -9796,31 +9706,20 @@ fn workspace_declares_custom_fn_only_on_tape_and_facade_delegation() {
     );
 }
 
-/// `content`（facade src の 1 ファイル）を走査し、本ファイルのソース
-/// 走査ガード群がモデル化できない構造（[`facade_source_uses_only_
-/// modelable_structures`] 専用）を全て列挙する。違反時は個別のオフェンス
-/// 文字列を返す（空なら違反なし）。検出対象:
-/// - `#[..]`／`#![..]` 内の `path` 識別子（`#[path]`。走査ロジックが
-///   実ファイルを特定できない構造）
-/// - `#[cfg(...)]`／`#[cfg_attr(...)]` が付いた `pub use`／`pub mod`
-///   （複数属性スタックも許容。cfg 条件次第で公開面がビルド構成ごとに
-///   変わり、単一のビルド構成しか見ない本走査では機械的に判定できない）
-/// - `include!`（`include_str!`／`include_bytes!` は対象外。ファイル
-///   内容を静的にインライン展開し、ソース走査が見ているテキストと
-///   実際にコンパイルされる内容が乖離しうる）
-/// - `macro_rules!` 定義（マクロ展開後の実際のアイテムをソース走査が
-///   静的に把握できない）
-/// - `extern crate`（2018 edition 以降では通常不要な明示的クレート
-///   参照で、想定外の別名 import 経路になりうる）
-/// - raw identifier（`r#ident`。`declares_fn_named` 等は raw identifier
-///   を正規化して検出するが、本走査対象の構造検査自体は raw identifier
-///   の使用そのものを許さない契約とする——facade src には raw
-///   identifier を要する識別子〈予約語衝突〉が存在しないため）
-/// - `pub use ...::*`（glob 再エクスポート。再エクスポートされる識別子
-///   集合が静的に列挙できなくなる）
-/// - `pub use` の葉が `self`（`pub use foo::{self, bar};` 等。モジュール
-///   自体を別名で再エクスポートする形で、[`collect_pub_use_leaves`] の
-///   葉 allowlist 検査の対象外になってしまう）
+/// `content`（facade src の 1 ファイル）を走査し、本ファイルのソース走査ガード群がモデル化できない構造
+/// （[`facade_source_uses_only_modelable_structures`] 専用）を全て列挙する。違反時は個別のオフェンス文字列を
+/// 返す（空なら違反なし）。検出対象:
+/// - `#[..]`／`#![..]` 内の `path` 識別子（`#[path]`。実ファイルを特定できない）
+/// - `#[cfg(...)]`／`#[cfg_attr(...)]` が付いた `pub use`／`pub mod`（複数属性スタックも含む。公開面が
+///   ビルド構成ごとに変わり、単一構成しか見ない本走査では判定できない）
+/// - `include!`（`include_str!`／`include_bytes!` は対象外。走査が見るテキストと実際の内容が乖離しうる）
+/// - `macro_rules!` 定義（展開後のアイテムを静的に把握できない）
+/// - `extern crate`（想定外の別名 import 経路になりうる）
+/// - raw identifier（`r#ident`。`declares_fn_named` 等は正規化して検出するが、本検査は使用自体を許さない。
+///   facade src に予約語衝突の識別子が無いため）
+/// - `pub use ...::*`（glob 再エクスポート。識別子集合を静的に列挙できない）
+/// - `pub use` の葉が `self`（`pub use foo::{self, bar};` 等。[`collect_pub_use_leaves`] の葉 allowlist
+///   検査の対象外になる）
 fn scan_facade_unmodelable_structures(content: &str) -> Vec<String> {
     let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
     let tokens = tokenize_including_punctuation(&cleaned);
@@ -11166,57 +11065,30 @@ fn stateful_attention_from_config_signature_is_pinned() {
         StatefulAttention::from_config;
 }
 
-/// `fandhe_ai::Var`（`Var<'t>`・借用 `&Var<'t>`）が算術演算子トレイト
-/// （`Add`／`Sub`／`Mul`／`Div`／各 `*Assign`／`Neg`）を実装していない
-/// ことを固定する（イシュー #2136。実装計画 §3.2）。**`Var op Var`／
-/// `Var op &Var`／`Var op f32`／`Var op f64` に加え、逆向き（スカラー
-/// 左辺）の `f32 op Var`／`f64 op Var`（PR #2247 codex-review 指摘 1）
-/// と、スカラー右辺・借用レシーバの複合代入 `Var: *Assign<f32/f64>`・
-/// `&Var: *Assign<...>`（同指摘 2）も同じ否定ガード方式で固定する**。
+/// `fandhe_ai::Var`（`Var<'t>`・借用 `&Var<'t>`）が算術演算子トレイト（`Add`／`Sub`／`Mul`／`Div`／
+/// 各 `*Assign`／`Neg`）を実装していないことを固定する（#2136）。
+///
+/// 対象: `Var op Var`／`Var op &Var`／`Var op f32`／`Var op f64`、スカラー左辺の `f32 op Var`／`f64 op Var`、
+/// スカラー右辺・借用レシーバの複合代入 `Var: *Assign<f32/f64>`・`&Var: *Assign<...>`。
 ///
 /// # 背景
+/// `docs/compat-api-scope.md` §5 は経路 2 の承認が得られるまで #2136（実装）を着手不可と定める。
+/// `Var` へ trait impl を足すと `pub use fandhe_ai_autodiff::{..., Var, ...}` 経由で facade の公開面が
+/// 自動的に広がる（autodiff だけに入れて facade に出さない形は作れない）ため、未実装を fail-closed に固定する。
 ///
-/// イシュー #2136（`Var` 演算子オーバーロード実装）・設計元の #2135・
-/// 親 #2131・設計 PR #2237 のいずれにも、リポジトリ所有者による明示
-/// 承認コメントが確認できない（bot（`github-actions`／codex）の自動
-/// レビューのみ）。`docs/compat-api-scope.md` §5 は「§5 経路 2 の承認が
-/// 得られるまで #2136（実装）は着手不可」と定めており、`Var` に
-/// トレイト impl を追加すると `crates/facade/src/lib.rs:184` の
-/// `pub use fandhe_ai_autodiff::{..., Var, ...}` を通じて facade の
-/// 公開面が自動的に拡大するため（「autodiff にだけ入れて facade には
-/// 出さない」は構造上できない）、本 PR では `crates/autodiff/src/**`・
-/// `crates/facade/src/**` を変更せず、本テストで現状（未実装）を
-/// fail-closed に固定する。
-///
-/// # ガード方式（#2133 の `NnModuleHoldDoctestGuard`〈#2396 で削除済み〉とは別方式）
-///
-/// #2133 のガードはソースの `pub use` 行に現れる「名前」の衝突を
-/// 検出する方式だが、トレイト実装は再エクスポートのような新しい
-/// 識別子を導入しないため同じ方式では検出できない。代わりに
-/// `static_assertions::assert_not_impl_any!` と同じ原理の曖昧性
-/// トリック（依存追加を避け手書き）を用いる: 対象の型パラメータ
-/// （`()`）へブランケット実装した `AmbiguousIfImpl<()>` に加え、
-/// 「対象トレイトを実装している場合に限り」別の型パラメータ
-/// （`Invalid`）へも実装されるブランケット実装を用意すると、対象の
-/// トレイトが実際に実装されている場合にのみ `<$ty as
-/// AmbiguousIfImpl<_>>::probe` の型パラメータ推論が曖昧になり
-/// （E0283 系）、このテストバイナリのコンパイル自体が失敗する
-/// （fail-closed）。文字列走査の heuristics（`.claude/rules/
-/// out-of-scope-tracking.md` 系の過去指摘往復を招いた方式）は使わない。
+/// # ガード方式
+/// `static_assertions::assert_not_impl_any!` と同じ原理の曖昧性トリックを依存なしで手書きする。
+/// `AmbiguousIfImpl<()>` に加え、対象トレイトを実装している場合に限り別の型パラメータ（`Invalid`）にも
+/// 実装されるブランケット実装を用意すると、実装時だけ `<$ty as AmbiguousIfImpl<_>>::probe` の推論が曖昧に
+/// なり（E0283 系）、テストバイナリのコンパイルが失敗する。文字列走査の heuristics は使わない。
 ///
 /// # 既知の限界
+/// 判定は rustc のトレイト解決に依るため、無効な `cfg`（例 `target_os = "macos"` 限定）の下の演算子 impl は
+/// Linux CI では検出できない。コア型の算術演算子 impl を OS 限定にする正当な理由はないため許容する。
 ///
-/// 判定は rustc のコンパイル時トレイト解決に依るため、無効な `cfg`
-/// （例 `target_os = "macos"` 限定）の下に置かれた演算子 impl は
-/// Linux CI では検出できない。コア型の算術演算子 impl を OS 限定に
-/// する正当な理由はないため許容する。
-///
-/// # 承認取得後の撤去方針
-///
-/// #2136 の承認取得後、演算子オーバーロードを実装する際は、実装対象
-/// の型・トレイトの組に対応する `assert_not_impl!` 行を本テストから
-/// 削除すること（`crates/autodiff/tests/operator_overload.rs`
-/// （新規）の bit 一致テストへ置き換える）。
+/// # 承認取得後
+/// 演算子オーバーロードを実装するときは、実装した型・トレイトの組に対応する `assert_not_impl!` 行を
+/// 本テストから削除し、`crates/autodiff/tests/operator_overload.rs`（新規）の bit 一致テストへ置き換える。
 #[test]
 fn var_does_not_implement_arithmetic_operator_traits_while_2136_on_hold() {
     // このテスト関数のスコープに閉じたヘルパー。他テストの名前空間を
@@ -21178,27 +21050,19 @@ fn lbfgs_types_are_reachable_via_facade_only() {
     assert!(r.is_ok());
 }
 
-/// facade src 全体（`crates/facade/src/**`）を走査し、`enum Optimizer`
-/// 定義（`compat::Optimizer`。`OptimizerState` 等の同名接頭辞を持つ別
-/// enum とは区別する）の直接の variant 名の中に `Lbfgs`（大文字小文字を
-/// 無視した表記揺れ含む。`LBFGS`／`LBfgs` 等）が存在するかを検出する。
-/// `enum` `Optimizer` `{` の完全一致でトークン列を探索し、対応する `}`
-/// までの間で中括弧の深さを追跡する。variant 名は深さ 1 に入った直後
-/// （開き `{` の直後）と、深さ 1 での `,` の直後にのみ現れる識別子と
-/// してのみ収集するため、variant の payload 型（`Lbfgs(LbfgsConfig)` の
-/// `LbfgsConfig` 等）は対象に含まれない。doc コメント（`strip_comments_
-/// and_literals` で事前に除去済み）に加え、variant 直前の属性
-/// （`#[deprecated]` 等。`#` トークンから対応する `]` までを読み飛ばす。
-/// 属性の読み飛ばし中は variant 開始位置の判定を維持したままにするため、
-/// 属性付き variant（`#[deprecated]\nLbfgs(LbfgsConfig)` 等）も variant
-/// 名として正しく判定できる。イシュー #2198 の Codex レビュー指摘: 旧実装は
-/// `,` 直後の最初のトークンを無条件で variant 名扱いしていたため、属性の
-/// 先頭 `#` を variant 名候補として消費してしまい、続く実際の variant 名
-/// （`Lbfgs`）を検出できなかった）も読み飛ばして対象に含めない。
-/// `enum Optimizer` が 1 件も見つからない場合は検査対象を見失ったことと
-/// して扱い、呼び出し元が fail-closed で panic する（戻り値 `None`）。
-/// 2026-09-27 承認後は本走査を [`compat_optimizer_enum_has_lbfgs_variant`]
-/// が**正**のガード（variant がちょうど 1 個存在すること）へ転用する。
+/// facade src 全体（`crates/facade/src/**`）を走査し、`enum Optimizer` 定義（`compat::Optimizer`。
+/// `OptimizerState` 等の同名接頭辞の別 enum とは区別する）の直接の variant 名に `Lbfgs`
+/// （`LBFGS`／`LBfgs` 等の大文字小文字の揺れを含む）が存在するかを検出する。
+///
+/// - 探索: `enum` `Optimizer` `{` の完全一致でトークン列を探し、対応する `}` までの中括弧の深さを追跡する。
+/// - 収集: 深さ 1 に入った直後と、深さ 1 の `,` の直後に現れる識別子だけを variant 名とする
+///   （payload 型 `Lbfgs(LbfgsConfig)` の `LbfgsConfig` は含まない）。
+/// - 除外: doc コメント（事前除去済み）と、variant 直前の属性（`#[deprecated]` 等。`#` から対応する `]` まで
+///   読み飛ばす）。属性付き variant の名前（`#[deprecated]\nLbfgs(LbfgsConfig)` の `Lbfgs`）も判定できる。
+/// - 戻り値: `enum Optimizer` が 1 件も見つからなければ `None`（検査対象を見失ったとして呼び出し元が
+///   fail-closed で panic する）。
+///
+/// 本走査は [`compat_optimizer_enum_has_lbfgs_variant`] が**正**のガード（variant がちょうど 1 個存在すること）に使う。
 fn scan_optimizer_enum_variants_for_lbfgs(content: &str) -> Option<Vec<String>> {
     let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
     let tokens = tokenize_including_punctuation(&cleaned);
@@ -25728,37 +25592,20 @@ fn model_io_contract_violations(files: &[(String, String)]) -> Vec<String> {
     violations
 }
 
-/// `impl Sequential { .. }`／`impl <Trait> for Sequential { .. }`
-/// ブロック内に限定して `fn save`／`fn load` 宣言を検出する
-/// （`docs/compat-model-io-decision.md` §2 の代替公開 API 案
-/// `Sequential::save(&self, dir)`／`Sequential::load(dir)` を facade が
-/// 追加したことを検出する。PR #2317 review 指摘）。`save`／`load` は
-/// ワークスペース内に無関係な既存宣言（例:
-/// `crates/facade/src/model.rs::ModelRegistry::load`）があるため、
-/// グローバルな `fn` 名走査（[`count_fn_declarations_by_name`] を素朴に
-/// 適用する形）では誤検出する。`impl` ヘッダ（`impl` から本体開始 `{`
-/// の直前まで）のトークン列に識別子 `Sequential` を含む場合に限り、
-/// その impl 本体（対応する閉じ `}` まで深さカウントで走査）だけを
-/// 対象に `fn save`／`fn load` を数える。
+/// `impl Sequential { .. }`／`impl <Trait> for Sequential { .. }` ブロック内に限定して
+/// `fn save`／`fn load` 宣言を検出する（代替公開 API 案 `Sequential::save(&self, dir)`／
+/// `Sequential::load(dir)`〈`docs/compat-model-io-decision.md` §2〉の追加を検出する）。
 ///
-/// 本関数自体は呼び出し元が渡した走査対象（文字列 `content`）にのみ
-/// 依存し `Sequential` 型の一意性を前提にしない。呼び出し元
-/// （[`facade_model_io_public_surface_matches_approved_contract`]）が
-/// `crates/facade/src/**` に限定して呼ぶのは型の一意性ゆえではなく
-/// **依存方向**が理由: 本イシューが対象とする公開型
-/// `fandhe_ai::compat::Sequential`（facade クレート `fandhe-ai` で定義）
-/// を名指しできるのは facade に依存するクレートだけだが、facade を
-/// 依存する workspace クレートは存在しない（`crates/*/Cargo.toml` に
-/// package 名 `fandhe-ai` への依存宣言なし）ため、facade 外のクレートは
-/// そもそも `impl ... for Sequential` の `Sequential` としてこの公開型を
-/// 参照できない。ワークスペース内には識別子 `Sequential` を持つ別の
-/// 内部専用型（`crates/autodiff/src/compat/sequential.rs`・
-/// `crates/autodiff/src/nn/container.rs`。facade から非再エクスポート）
-/// も存在するが、これらは本イシューの対象型ではないため、facade 限定の
-/// 走査で公開面の保留固定としては十分。ワークスペース全体（他クレートの
-/// 同名内部型を含む）を横断する定義元インベントリは別テスト
-/// [`workspace_declares_sequential_alt_save_load_fn_names_only_in_allowed_locations`]
-/// が本関数を再利用して担う。
+/// - 方式: `impl` ヘッダ（`impl` から本体開始 `{` の直前まで）のトークン列に識別子 `Sequential` を含む場合だけ、
+///   その impl 本体（対応する閉じ `}` まで深さカウント）の `fn save`／`fn load` を数える。
+///   `ModelRegistry::load` 等の無関係な宣言をグローバルな `fn` 名走査では誤検出するため。
+/// - 走査範囲: 呼び出し元の渡す `content` にのみ依存し、`Sequential` 型の一意性を前提にしない。
+///   [`facade_model_io_public_surface_matches_approved_contract`] が `crates/facade/src/**` に限るのは
+///   依存方向が理由で、facade に依存する workspace クレートが無く（`crates/*/Cargo.toml` に package 名
+///   `fandhe-ai` への依存なし）、facade 外から公開型 `fandhe_ai::compat::Sequential` を `impl` に書けないため。
+/// - 別の内部専用型（`crates/autodiff/src/compat/sequential.rs`・`crates/autodiff/src/nn/container.rs`。
+///   facade から非再エクスポート）を含む全体のインベントリは
+///   [`workspace_declares_sequential_alt_save_load_fn_names_only_in_allowed_locations`] が本関数を再利用して担う。
 fn scan_sequential_alt_save_load_impls(content: &str) -> Vec<String> {
     const ALT_FN_NAMES: [&str; 2] = ["save", "load"];
     let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
@@ -26066,40 +25913,23 @@ fn workspace_declares_model_io_fn_names_only_in_allowed_locations() {
     );
 }
 
-/// [`workspace_declares_model_io_fn_names_only_in_allowed_locations`]
-/// （`save_model`／`load_model` の定義元インベントリ）を、
-/// `docs/compat-model-io-decision.md` §2 の代替公開 API 案
-/// `Sequential::save(&self, dir)`／`Sequential::load(dir)` にも横展開した
-/// 第 3 層。[`facade_model_io_public_surface_matches_approved_contract`]（第 2 層）は
-/// `crates/facade/src/**` に走査対象を限定しているため（`Sequential` は
-/// facade でのみ公開され、facade を依存する workspace クレートが存在しない
-/// ため facade 外から `impl ... for Sequential` を書けない。PR #2317
-/// review 再確認時の指摘: 「`Sequential` 型はこのワークスペースで facade
-/// にのみ定義される」という以前の理由づけは誤りで、実際には
-/// `crates/autodiff/src/compat/sequential.rs`・
-/// `crates/autodiff/src/nn/container.rs` にも同名の別型 `Sequential` が
-/// 存在する。ただしこれらは facade から再エクスポートされない内部専用型
-/// であり本イシューの対象外の型のため、第 2 層の走査範囲限定自体は妥当。
-/// 正しい制約は「型の一意性」ではなく「依存方向」: workspace 内のどの
-/// クレートも `fandhe-ai`（facade）package に依存していないため、facade
-/// 外のクレートは facade の `compat::Sequential` を名指しできず、
-/// `impl ... for` 節にも書けない）、facade の走査だけでは「承認前に
-/// 本番実装がどこか別クレートへ迂回的に紛れ込んでいないか」という
-/// ワークスペース全体の定義元インベントリという第 3 層の役割を満たさない。
-/// 本テストは [`scan_sequential_alt_save_load_impls`]
-/// （`Sequential` を含む `impl` ヘッダ配下に限定した `fn save`／`fn load`
-/// 宣言の検出。ワークスペース内の無関係な `save`／`load`〈例:
-/// `ModelRegistry::load`〉を誤検出しない）を `crates/*/src/` 全体へ適用し、
-/// 期待集合（空集合）との完全一致を固定する。
+/// [`workspace_declares_model_io_fn_names_only_in_allowed_locations`]（`save_model`／`load_model` の
+/// 定義元インベントリ）を、代替公開 API 案 `Sequential::save(&self, dir)`／`Sequential::load(dir)`
+/// （`docs/compat-model-io-decision.md` §2）にも広げた第 3 層。
 ///
-/// **期待集合**（着手前確認の再 grep で判明。2026-09-27）: ワークスペース内
-/// に識別子 `Sequential` を含む `impl` ブロックは facade（本イシュー対象の
-/// `compat::Sequential`）に加え、autodiff 内部専用の 2 型
-/// （`crates/autodiff/src/compat/sequential.rs::Sequential`・
-/// `crates/autodiff/src/nn/container.rs::Sequential`）にも存在するが、
-/// いずれにも `fn save`／`fn load` 宣言はなく空集合。#2369（親 #2362）では
-/// 承認されたのが自由関数 `save_model`／`load_model` だけで、代替案の inherent メソッドは
-/// 承認範囲外のため、空集合の固定を維持する（差し替えない）。
+/// - 役割: [`facade_model_io_public_surface_matches_approved_contract`]（第 2 層）は
+///   `crates/facade/src/**` に走査を限るため、承認前の本番実装が別クレートへ紛れ込む迂回を
+///   ワークスペース全体で検出する。
+/// - 第 2 層が facade 限定で足りる理由: どのクレートも `fandhe-ai`（facade）に依存せず、facade 外から
+///   `impl ... for Sequential` を書けない（`crates/autodiff/src/compat/sequential.rs`・
+///   `crates/autodiff/src/nn/container.rs` に同名の別型があるが、facade から再エクスポートされない）。
+/// - 検出: [`scan_sequential_alt_save_load_impls`]（`Sequential` を含む `impl` ヘッダ配下の
+///   `fn save`／`fn load` 宣言だけ。`ModelRegistry::load` 等の無関係な `save`／`load` は誤検出しない）を
+///   `crates/*/src/` 全体へ適用し、期待集合との完全一致を固定する。
+///
+/// **期待集合**: 空集合。`Sequential` を含む `impl` は facade と autodiff 内部専用の 2 型にあるが、
+/// いずれにも `fn save`／`fn load` 宣言はない。#2369 で承認されたのは自由関数 `save_model`／`load_model`
+/// だけで、代替案の inherent メソッドは承認範囲外のため、空集合の固定を維持する。
 #[test]
 fn workspace_declares_sequential_alt_save_load_fn_names_only_in_allowed_locations() {
     let crates_dir = workspace_crates_dir();
@@ -41726,24 +41556,17 @@ fn functional_transforms_fn_inventory_counts_f64_substitutions() {
 /// workspace 全体（`crates/*/src/`）を再帰走査し、[`FUNCTIONAL_TRANSFORMS_FN_NAMES`] の `fn` 宣言が
 /// 許可された置き場所だけに存在することを固定する。
 ///
-/// - `autodiff/src/functional_ops.rs::vjp`: #2874 の内部実装（facade からは再エクスポートしない）。
-/// - `autodiff/src/grad.rs::vjp`: 既存の Op ごとの VJP ディスパッチャ（`pub(crate)`。facade からは到達不能）。
-///
-/// - `autodiff/src/functional_ops.rs::hvp`: #2875 の内部実装（同上）。
-///
-/// - `autodiff/src/functional_ops.rs::vmap`: #2876 の内部実装（同上）。
-///
-/// - `facade/src/lib.rs::{vjp, hvp, vmap, jvp, jacfwd}`: #2931・#2956 で公開した `Tape` の承認形の薄い委譲
-///   （各 1 件。承認形は `facade_tape_functional_transforms_are_approved_thin_delegations` が固定する）。
-///
-/// - `autodiff/src/functional_ops.rs::jvp`・`::jacfwd`・`::jvp_multi`・`::jvp_create_graph`（#3063・#3068）・`::vmap_grad`（#3072・#3071 の子テープ版内部実装）: #2940 の double-VJP 内部実装（#2956 で `pub fn` 化。
-///   facade 以外へは再エクスポートしない）。
-///
-/// - `autodiff/src/f64_autograd/functional_ops.rs::jvp`・`::jacfwd`（#3787）・`::jvp_multi`・`::jvp_create_graph`
-///   （#3788）: f64 の double-VJP 内部実装（`impl TapeF64` 直下。各 1 件）。f64 側の `vjp`／`hvp`／`vmap`／
+/// - `autodiff/src/functional_ops.rs::{vjp, hvp, vmap}`: 内部実装（facade からは再エクスポートしない）。
+/// - `autodiff/src/grad.rs::vjp`: Op ごとの VJP ディスパッチャ（`pub(crate)`。facade からは到達不能）。
+/// - `autodiff/src/functional_ops.rs::{jvp, jacfwd, jvp_multi, jvp_create_graph, vmap_grad}`:
+///   double-VJP の内部実装（`pub fn`。facade 以外へは再エクスポートしない）。
+/// - `autodiff/src/f64_autograd/functional_ops.rs::{jvp, jacfwd, jvp_multi, jvp_create_graph}`:
+///   f64 の double-VJP 内部実装（`impl TapeF64` 直下。各 1 件）。f64 側の `vjp`／`hvp`／`vmap`／
 ///   `vmap_grad` は未承認のため足されたら違反として検出される。
-/// - `facade/src/lib.rs::{jvp, jacfwd, jvp_multi, jvp_create_graph}`: #2956・#3063・#3068 の `Tape`（f32）1 件と
-///   #3788 の `TapeF64`（f64）1 件で計 2 件ずつ（f64 側の承認形は `check_facade_tape_f64_functional_transforms_shape`）。
+/// - `facade/src/lib.rs::{vjp, hvp, vmap, jvp, jacfwd}`: `Tape` の承認形の薄い委譲（各 1 件。承認形は
+///   `facade_tape_functional_transforms_are_approved_thin_delegations` が固定する）。
+/// - `facade/src/lib.rs::{jvp, jacfwd, jvp_multi, jvp_create_graph}`: `Tape`（f32）1 件と `TapeF64`（f64）
+///   1 件で計 2 件ずつ（f64 側の承認形は `check_facade_tape_f64_functional_transforms_shape`）。
 ///
 /// 以後の実装を足すときは期待集合へ 1 行ずつ追記する。
 #[test]
@@ -53668,24 +53491,24 @@ fn reexported_mentions<'a>(tokens: &[String], mentions: &[&'a str]) -> Vec<&'a s
 /// 検出する（いずれも `pub`／`pub(...)` の `use` 文のトークン列上）:
 /// - `optim::*`・`optim::{*}`（`optim` 直下の glob）
 /// - グループ内の位置を問わない `optim` 直下の glob（`optim::{Sgd as ChainSgd, *}`）と、
-///   パス接頭辞のない入れ子（`optim::{Sgd, {*}}`・`{optim::{Sgd, *}}`・`{Tape, {optim}}`）（#4449）
+///   パス接頭辞のない入れ子（`optim::{Sgd, {*}}`・`{optim::{Sgd, *}}`・`{Tape, {optim}}`）
 /// - `optim` モジュール名そのものの再公開（`...::optim;`・`...::optim as x;`・グループ内の
 ///   `{optim, ..}`）
 /// - crate ルートの glob（`fandhe_ai_autodiff::*`）
 /// - crate 自体の再公開（`pub use fandhe_ai_autodiff;`・`... as autodiff;`・`{fandhe_ai_autodiff, ..}`）
 /// - 上記は生識別子（`r#fandhe_ai_autodiff`・`r#optim`）と、`self::`・`crate::`・`super::`・`::` で
-///   始まる形でも同じく検出する（#4449。判定の前に生識別子を正規化する）
+///   始まる形でも同じく検出する（判定の前に生識別子を正規化する）
 ///
-/// 検出しない（対象外。検出機構は足さない。所有者承認 2026-11-23・#4363/PR #4440）:
+/// 検出しない（対象外。検出機構は足さない。所有者承認済み）:
 /// - グループ内の `self`（`optim::{self}`・`optim::{self as o}`）
 /// - `optim` 以外の親モジュールの glob・別名を経由した再公開（`use ... as o; pub use o::*;`）
 /// - マクロ展開・`#[path]`・`pub mod` 内部の再公開
 ///
-/// #4449 で判定を直した形（承認済みの対象外ではない。`nn::optim` は別モジュールのため誤検出の解消）:
+/// 検出しない形（対象外ではなく、`nn::optim` は別モジュールのため誤検出としない）:
 /// - `nn::{optim}`・`nn::{optim as nn_optim}`・`nn::{optim::{Adam, *}}`・`nn::r#optim::*`
 /// - `optim` の下位モジュールの glob（`optim::{Sgd, sub::*}`・`optim::{sub::{*}}`）
 ///
-/// # 判定の仕組み（#4449。後退させないための下限）
+/// # 判定の仕組み（後退させないための下限）
 /// 最終判定は「従来のトークン隣接走査（[`legacy_optim_parent_hits`]）OR use ツリーの葉の展開
 /// （[`collect_use_leaf_paths`]）」とする。従来走査のヒットを取り消せるのは、文がきれいに
 /// 解析でき、use ツリーの判定が偽で、かつ全ヒットが「直前のセグメントが `nn` の `optim`」の
@@ -54028,18 +53851,18 @@ fn use_tree_exposes_autodiff_leaf(body: &str, names: &[&str]) -> bool {
 /// **検出しない形（範囲外。#4399 の所有者判断。検出範囲を保証するものではなく、決定記録の
 /// 規範〈層型を再エクスポートしない〉の網羅的な機械検査でもない）**:
 /// - 別名の公開型エイリアス（`pub type SeriesMean = fandhe_ai_autodiff::nn::Mean;`。宣言は
-///   `type` の直後の名前だけを見て、右辺は見ない。67eHaj）
-/// - `pub extern crate fandhe_ai_autodiff [as ad];`（`pub use` でも型宣言でもないため。67o9_2）
+///   `type` の直後の名前だけを見て、右辺は見ない）
+/// - `pub extern crate fandhe_ai_autodiff [as ad];`（`pub use` でも型宣言でもないため）
 /// - 非公開の `use` を経由した別名チェーン（`use ...::Mean as M; pub use self::M as X;` は
 ///   `pub use` 文に `Mean` が現れないため検出しない）
-/// - 別ファイルの別名をたどる再エクスポート（走査は 1 ファイルごと。67Yt5s）
+/// - 別ファイルの別名をたどる再エクスポート（走査は 1 ファイルごと）
 /// - 内部クレートかどうかを見ない同名型の区別（`Mean` の識別子照合のみ）
 ///
 /// **既知の過検出（所有者の判断で受容。直さない）**:
 /// - `stringify!(pub use ...::Mean)` などマクロ引数内の `pub use`（`;` 区切りの文字列照合の
-///   ため宣言位置を区別しない。67eHaf・67o9_s）
+///   ため宣言位置を区別しない）
 /// - `Mean` を含まない無関係なサブモジュールの glob（`pub use fandhe_ai_autodiff::nn::init::*;`・
-///   `pub use crate::nn::loss::*;`。祖先に `nn`／`fandhe_ai_autodiff` があれば違反。67o9_-）
+///   `pub use crate::nn::loss::*;`。祖先に `nn`／`fandhe_ai_autodiff` があれば違反）
 /// - 列挙型 variant の公開（`pub use ...::loss::Reduction::Mean;`。識別子 `Mean` を含むため。
 ///   非公開の `use ...::Reduction::Mean as X;` は `pub use` ではないため検出しない）
 fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
@@ -54485,15 +54308,15 @@ fn axis_swap_branch_reaches_layers(
 /// ⑤`trait`／`struct`／`enum`／`type`／`union` による層型名の宣言（可視性を問わない）、
 /// ⑥`pub mod permute`。
 ///
-/// **検出しない形（範囲外。#4399 の所有者判断）**: 別ファイルの別名をたどる再エクスポート
-/// （67Yt5s）、`pub extern crate fandhe_ai_autodiff [as ad];`（67o9_2）、右辺に層型名が直接現れない
+/// **検出しない形（範囲外。#4399 の所有者判断）**: 別ファイルの別名をたどる再エクスポート、
+/// `pub extern crate fandhe_ai_autodiff [as ad];`、右辺に層型名が直接現れない
 /// 別名の連鎖（`pub type B = A;`）、マクロが生成する宣言、内部クレートを経由しない同名型の区別。
 /// `nn::loss::*`・`nn::init::*`・`optim::*` のような層型へ届かない子モジュールの glob は許容する。
 ///
 /// **既知の過検出（所有者の判断で受容。直さない）**: トークン走査のため、`stringify!(pub use
-/// ...::Permute)` などマクロ引数内の `pub use`・宣言も検出する（67eHaf・67o9_s と同型）。
+/// ...::Permute)` などマクロ引数内の `pub use`・宣言も検出する。
 /// `use fandhe_ai_autodiff::nn::*;` の glob の末尾から `nn` を別名として取り込むため、同じ
-/// ファイルの `pub use crate::nn::*;` も違反になる（67Yt53）。列挙型 variant の別名
+/// ファイルの `pub use crate::nn::*;` も違反になる。列挙型 variant の別名
 /// （`use Foo::Permute as P;`）も検出する。
 fn scan_axis_swap_layer_reexports_and_declarations(content: &str) -> Vec<String> {
     let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
