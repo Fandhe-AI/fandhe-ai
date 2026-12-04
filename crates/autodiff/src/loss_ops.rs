@@ -880,7 +880,7 @@ pub fn ctc_loss<'t>(
 
     // targets の形式・長さ検査（⑥）は shape／numel のみで行い、値の
     // 複製（`eval::dense_vec_i32`）はまだ行わない（REQ-8・A03。確保前
-    // 検証を全データ複製より先に終える。PR #2292 codex-review 是正）。
+    // 検証を全データ複製より先に終える）。
     let targets_shape = targets.shape();
     let s_for_padded = match targets_shape.len() {
         2 => {

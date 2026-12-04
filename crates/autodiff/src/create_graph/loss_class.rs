@@ -900,7 +900,7 @@ fn cewo_cancel_check(
         return Ok(());
     }
     // f64 の参照と、構造の f32 の Softmax（`eval::softmax_along` と同じ `exp(x − max)` の逐次和と除算）の再現は
-    // 同じ総称関数 [`cewo_fwd`] で組む（#4093。従来は同じ式を 2 回書いていた）。小さな確率は f32 で 0 や
+    // 同じ総称関数 [`cewo_fwd`] で組む。小さな確率は f32 で 0 や
     // 非正規数へ underflow し、その曲率が消える。
     let ref64 = cewo_fwd::<f64>(&row32);
     let (e, total) = (ref64.e, ref64.total);
@@ -2107,7 +2107,7 @@ fn cosine_cancel_check(
     let coeff = rounding_coeff(d);
     let (sb, gs, rho) = scales;
     // f64 の参照値と、構造の f32 の中間値の再現（子テープの `x·const(1/s)`・`Sum(x'²) + const(ε/s²)`・`Sqrt`・
-    // `Mul`・`Div`）。どちらも同じ総称関数 [`cos_fwd`] で組む（#4090。従来は同じ式を 2 回書いていた）。
+    // `Mul`・`Div`）。どちらも同じ総称関数 [`cos_fwd`] で組む。
     let ref64 = cos_fwd::<f64>(a32, b32, inv, eps);
     let CosFwd {
         ap,
@@ -2347,7 +2347,7 @@ fn pair_info(
                 ));
             }
             // 上限側: f64 で有限でも、子テープの f32 `PowScalar`（`|u|^p` とその微分係数 `p·|u|^(p-1)`）と
-            // 和 `ssum` が f32 範囲を超えると inf になり、逆伝播で 0×inf の NaN になる（Codex P1）。
+            // 和 `ssum` が f32 範囲を超えると inf になり、逆伝播で 0×inf の NaN になる。
             // 各項・和・微分係数を `stage` で検査する（設計 §40.12 の中間値・二階逆伝播の総括判定）。
             stage(ssum)?;
             for &u in &us {
@@ -2357,7 +2357,7 @@ fn pair_info(
             let norm = ssum.powf(1.0 / p);
             // 子テープの `norm` は f32 で丸められる。`(|u|/norm)^(p-1)` は norm の相対誤差を (p-1) 倍に
             // 増幅するため、大きな p で norm が 1 へ潰れる（例 p=1e8, d=2 で 2^(1/p)→1）入力は
-            // 二階の曲率が解析値から外れる。f32 再現値との相対差 × (p-1) を検査して拒否する（Codex P1）。
+            // 二階の曲率が解析値から外れる。f32 再現値との相対差 × (p-1) を検査して拒否する。
             let norm32 = f64::from((ssum as f32).powf((1.0 / p) as f32));
             if p > 1.0 && (p - 1.0) * (norm32 - norm).abs() / norm > 2f64.powi(-10) {
                 return Err(invalid(

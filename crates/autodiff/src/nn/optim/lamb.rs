@@ -210,7 +210,7 @@ impl Lamb {
         // 検証フェーズ（状態変更なし。`self.states` の遅延初期化も
         // 行わない）: `grad.shape() == param.shape()` はスロット数・
         // 既存状態を一切参照せず判定できるため先に全ペアを検証する
-        // （`Adam::step` と同じ理由。codex-review 指摘対応の並び順）。
+        // （`Adam::step` と同じ理由）。
         for (param, grad) in params_and_grads.iter() {
             if grad.shape() != param.shape() {
                 return Err(AutodiffError::Shape(ShapeError::ShapeMismatch {
@@ -283,7 +283,7 @@ impl Lamb {
                 let prev_v = existing.map(|s| s.v[i]).unwrap_or(0.0);
                 let m = f32::mul_add(self.config.beta1, prev_m, (1.0 - self.config.beta1) * g);
                 let v = f32::mul_add(self.config.beta2, prev_v, (1.0 - self.config.beta2) * g * g);
-                // codex-review 指摘（PR #1856）: `g` 自体は有限でも
+                // `g` 自体は有限でも
                 // `g*g` が f32 の表現域を超えて `v` が非有限（Inf）に
                 // なりうる（例: `g=1e30` → `g*g=1e60` は overflow）。
                 // 後続の `denom`／`s`／`t` の計算で偶然 `t=0` になり
@@ -364,15 +364,12 @@ impl Lamb {
 
         // コミットフェーズ: ここで初めて状態を変更する。計算フェーズが
         // 全スロットで成功した場合のみ到達する。
-        // イシュー #2174 PR #2304 codex-review P1 是正: `load_state_dict` は
+        // `load_state_dict` は
         // `step_count` の値域を検査せず、`step()` の到達可能な全域（`0..=
         // u64::MAX`）をそのまま受理する（overflow 判定は本 `checked_add` に
         // 一元化。`state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を
         // `self.states` の遅延初期化より前に確定させ、Err 時に状態（`self.
-        // states`・`step_count`）が一切変化しないアトミック性を保証する
-        // （従来は states 初期化が先に実行され、初回 step かつ step_count が
-        // u64::MAX のときに空スロットが書き込まれたまま Err を返す部分更新が
-        // 起きていた）。
+        // states`・`step_count`）が一切変化しないアトミック性を保証する。
         let next_step_count = self.step_count.checked_add(1).ok_or_else(|| {
             AutodiffError::InvalidArgument(
                 "Lamb::step: step_count overflow: too many step() calls (or a restored step_count too \
@@ -599,7 +596,7 @@ mod tests {
         assert_eq!(opt.step_count(), 0);
     }
 
-    /// codex-review 指摘（PR #1856）の回帰テスト: 勾配自体は有限
+    /// 回帰テスト: 勾配自体は有限
     /// （`g=1e30`）でも `v = beta2*prev_v + (1-beta2)*g*g` の `g*g`
     /// が f32 の表現域を超えて非有限（Inf）になりうる。この非有限な
     /// `v` は `denom = sqrt(v)/... + eps` を経て `s = step_size*m/denom`
@@ -645,8 +642,7 @@ mod tests {
         );
     }
 
-    /// codex-review（P2）・Cursor Bugbot 指摘（PR #1852）と同型の回帰
-    /// テスト: 形状エラー・非有限 norm エラーいずれで `step()` が
+    /// 回帰テスト: 形状エラー・非有限 norm エラーいずれで `step()` が
     /// 失敗しても `self.states` が未変更（初回呼び出しなら空のまま）
     /// であることを、失敗した呼び出しとは異なる shape の param で
     /// 再試行して間接的に確認する（`nn_optim_adam.rs::

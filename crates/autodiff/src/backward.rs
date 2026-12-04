@@ -282,8 +282,7 @@ impl Tape {
         // 契約違反時に「エラーを返さず loss 自身の値を誤って seed に使う」
         // フォールバックは値中立でない（`eval.rs` の値中立フォールバック方針に
         // 反する）。将来の `tensor-core` 実装変更で到達可能になった場合に備え、
-        // `debug_assert!` + 暗黙の誤った値ではなく `Err` を返す安全側の実装とする
-        // （#18 レビュー指摘）。
+        // `debug_assert!` + 暗黙の誤った値ではなく `Err` を返す安全側の実装とする。
         let seed = Tensor::full(&loss_shape, 1.0f32).map_err(|err| {
             AutodiffError::Backward(format!(
                 "loss 自身の shape でのシードテンソル構築に失敗した（契約違反）: {err}"

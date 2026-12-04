@@ -52,8 +52,7 @@ pub(crate) fn checked_axis_len_as_i32(n: usize) -> Result<(), AutodiffError> {
         .map_err(|_| AutodiffError::Shape(ShapeError::ElementCountOverflow))
 }
 
-/// 添字ベクタ 1 本あたりに許容する確保バイト数の実用上限（codex-review
-/// 指摘・PR #2256。`scripts/bench/oss-gemm-compare/src/main.rs::
+/// 添字ベクタ 1 本あたりに許容する確保バイト数の実用上限（`scripts/bench/oss-gemm-compare/src/main.rs::
 /// MAX_BUFFER_BYTES`〈コミット 6c653324〉と同じ考え方の踏襲——本クレート
 /// 内・tensor-core 側にも「実用上確保不能なサイズを拒否する」既存の
 /// 汎用定数はなく〈`checked_numel_for`／`bool_ops::checked_bytes_for`
@@ -192,7 +191,7 @@ pub fn roll<'t>(x: &Var<'t>, shifts: &[isize], dims: &[usize]) -> Result<Var<'t>
 ///
 /// 軸ごとの最終要素数 `axis_total = n * r`（および全軸積
 /// `total_out_elems`）をどの軸も確保する前に `checked_mul` で確定させ
-/// てから分岐する（PR #2256 codex-review／cursor-review 指摘。詳細は
+/// てから分岐する（詳細は
 /// 実装内コメント）: 全軸積が 0（いずれかの軸で `r == 0` または
 /// `n == 0`）なら最終出力は空テンソルであり、他の軸の `r` が大きくても
 /// 実際に巨大な添字ベクタは確保せず [`Var::reshape`] で最終 shape へ
@@ -224,8 +223,7 @@ pub fn repeat<'t>(x: &Var<'t>, repeats: &[usize]) -> Result<Var<'t>, AutodiffErr
     // `axis_total = n_d * r_d` と、全軸を通した最終出力の総要素数
     // `total_out_elems` を `checked_mul` で確定させる。この時点では
     // まだ `MAX_INDEX_ALLOC_BYTES`（実用上の確保上限）を検査しない
-    // （codex-review 指摘・PR #2256「ゼロ係数より先の大きな軸が空
-    // テンソル契約をエラーに変える」）——ある軸の `r` が大きくても
+    // ——ある軸の `r` が大きくても
     // 他の軸に `r == 0`（または `n == 0`）があれば最終出力は空テンソル
     // になり、その軸へ実際に `n*r` 長の添字ベクタを確保する必要はない
     // ため、全軸積が確定するまで上限判定を保留する。`cur.shape()` は
@@ -249,9 +247,7 @@ pub fn repeat<'t>(x: &Var<'t>, repeats: &[usize]) -> Result<Var<'t>, AutodiffErr
     if total_out_elems == 0 {
         // 最終出力が空テンソルになるケース（`axis_totals` のいずれかが
         // 0）。他の軸の `r` がどれだけ大きくても、実際に `n*r` 長の
-        // 添字ベクタを確保する必要はない（cursor(Medium)「Zero axis
-        // bypasses allocation guard」・codex(P2)「ゼロ係数より先の大きな
-        // 軸が空テンソル契約をエラーに変える」・PR #2256）。最初に見つ
+        // 添字ベクタを確保する必要はない。最初に見つ
         // かった `axis_total == 0` の軸だけ空添字（長さ 0）で
         // `index_select` し実体を空にしてから、`Var::reshape` で最終
         // shape（`axis_totals`）へ一括変換する。`Tensor::is_contiguous`
@@ -265,8 +261,7 @@ pub fn repeat<'t>(x: &Var<'t>, repeats: &[usize]) -> Result<Var<'t>, AutodiffErr
         // 例外経路は存在しない）。よってこの `position` は必ず `Some`
         // を返すが、内部不変条件の変更がここへ影響しても本番経路の
         // panic に漏れないよう `.expect()` ではなく型付きエラーへ変換
-        // する（codex-review 指摘・P1・PR #2256「ゼロ軸探索に .expect()
-        // を使用しており panic 禁止規約違反」）。
+        // する。
         let z = axis_totals
             .iter()
             .position(|&t| t == 0)
@@ -620,10 +615,8 @@ mod tests {
         assert_eq!(out.to_tensor().shape(), &[0]);
     }
 
-    // --- ゼロ軸が後続にあるため最終出力が空テンソルになるケース
-    // （cursor(Medium)「Zero axis bypasses allocation guard」・
-    // codex(P2)「ゼロ係数より先の大きな軸が空テンソル契約をエラーに
-    // 変える」・PR #2256）。先頭軸の `r` は `MAX_INDEX_ALLOC_BYTES`
+    // --- ゼロ軸が後続にあるため最終出力が空テンソルになるケース。
+    // 先頭軸の `r` は `MAX_INDEX_ALLOC_BYTES`
     // （1 GiB）換算の添字ベクタを要求する規模だが、後続軸に `r == 0`
     // があるため最終出力は空テンソルであり、`Ok` で成功し実際には
     // 巨大な確保を行わないことを検証する（`n == 1` ケース）。
@@ -839,8 +832,8 @@ mod tests {
         ));
     }
 
-    // --- エラー系: 実用上確保不能なサイズ（`MAX_INDEX_ALLOC_BYTES`。
-    // codex-review 指摘・PR #2256）。isize::MAX には収まる（overflow
+    // --- エラー系: 実用上確保不能なサイズ（`MAX_INDEX_ALLOC_BYTES`）。
+    // isize::MAX には収まる（overflow
     // しない）が実運用では確保不能な規模を、accept 側の実確保を伴わず
     // 確保前に拒否できることを検証する。accept 側（上限未満での成功）
     // は数百 MB 規模の確保を CI で走らせることになるため意図的に
@@ -851,8 +844,7 @@ mod tests {
         let tape = Tape::new();
         // shape [1] に repeats=[1_000_000_000] は 4GB（i32 換算）の
         // 添字ベクタになり、`usize` 積としては overflow しないため
-        // `isize::MAX` 検査のみでは通過してしまっていた（codex-review
-        // 指摘の再現ケースそのもの）。
+        // `isize::MAX` 検査のみでは通過してしまっていた。
         let x = tape.var(&t(vec![1.0], &[1]));
         let err = repeat(&x, &[1_000_000_000])
             .expect_err("実用上確保不能な repeats は確保前に拒否されるはず");
@@ -886,7 +878,7 @@ mod tests {
     fn flip_on_broadcast_view_rejects_practically_unallocatable_size() {
         let tape = Tape::new();
         // `broadcast_to` は stride-0 view のため、実体を伴わずに軸長を
-        // 巨大化できる（レビュー指摘の一般化: `repeat`／`tile` の
+        // 巨大化できる（`repeat`／`tile` の
         // `repeats` に限らず `flip`／`roll` も同じ `checked_index_
         // alloc_len` を通るため同じ上限で拒否される）。
         let x = tape.var(&t(vec![1.0], &[1]));

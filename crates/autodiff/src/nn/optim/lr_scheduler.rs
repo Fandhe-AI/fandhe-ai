@@ -195,8 +195,7 @@ impl LrScheduler for CosineAnnealingLr {
         // `t_max=1_000_000_000` 付近で学習率が下限 `eta_min` へ早期
         // 収束する）。`(phase / 2.0).cos().powi(2)` は該当の減算を
         // 経由しないためこの桁落ちを避ける（`OneCycleAnneal::Cosine`
-        // の `half_theta.cos().powi(2)` と同型の対策。指摘: PR #2301
-        // codex-review）。
+        // の `half_theta.cos().powi(2)` と同型の対策）。
         let base_lr = self.base_lr as f64;
         let eta_min = self.eta_min as f64;
         let phase = std::f64::consts::PI * (step as f64) / (self.t_max as f64);
@@ -475,7 +474,7 @@ impl OneCycleLr {
         // `lr_at` が最終的に返す `f32` へ変換した時点で overflow
         // （`max_lr` が極端に大きく `div_factor` が極端に小さい等）
         // して `infinity` になったり、underflow して `0.0` に丸め
-        // られたりしうる（codex-review 指摘）。ここで `f32` 表現
+        // られたりしうる。ここで `f32` 表現
         // 可能性を検証し、表現不能な設定は構築時点で fail-closed に
         // 拒否する（`step` ごとに `infinity`／`0.0` を返す壊れた
         // `lr_at` を後から観測させない）。
@@ -574,7 +573,7 @@ impl LrScheduler for OneCycleLr {
                 // `span > 0.0`（ゼロ除算にならない）。
                 let p = (step - start_step) / span;
                 // 区間の両端（`p<=0.0`／`p>=1.0`）では補間式を経由せず
-                // `start_lr`／`end_lr` を直接返す（codex-review 指摘）。
+                // `start_lr`／`end_lr` を直接返す。
                 // `(end_lr-start_lr)*p+start_lr` 等の補間式は、
                 // `start_lr`／`end_lr` の大きさが極端に異なる設定
                 // （`final_div_factor` が非常に大きい等）では `end_lr`
@@ -593,7 +592,7 @@ impl LrScheduler for OneCycleLr {
                 }
                 let value = match self.anneal_strategy {
                     OneCycleAnneal::Cos => {
-                        // codex-review 指摘: `end_lr + (start_lr-end_lr)/2
+                        // `end_lr + (start_lr-end_lr)/2
                         // *(cos_p+1)` は `start_lr`／`end_lr` の大きさが
                         // 極端に異なる設定（例: `div_factor=1e20`）では
                         // `start_lr - end_lr` の減算段階で小さい方が
@@ -806,8 +805,7 @@ impl LrScheduler for CosineAnnealingWarmRestarts {
         //
         // 半角公式 `cos²(phase/2)` を使う理由は `CosineAnnealingLr::
         // lr_at` のコメントと同じ（`1.0 + phase.cos()` の桁落ち回避。
-        // `t_i` が大きい周期ほど顕在化しうる。指摘: PR #2301
-        // codex-review）。
+        // `t_i` が大きい周期ほど顕在化しうる）。
         let phase = std::f64::consts::PI * (t_cur as f64) / (t_i as f64);
         let cos_sq_half = (phase / 2.0).cos().powi(2);
         (eta_min + (base_lr - eta_min) * cos_sq_half) as f32

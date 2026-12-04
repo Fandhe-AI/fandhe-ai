@@ -194,8 +194,7 @@ impl RmsProp {
         // 場合に `self.states` が非空のまま残ると、以降の呼び出しが
         // 「初回 step 前」ではなく「失敗した初回 step で確定した
         // （誤った）shape の 2 回目以降」として扱われ、shape を正しく
-        // 修正した再試行まで誤って拒否されてしまう（codex-review 指摘:
-        // 初回 step が形状検証より前に状態を確定させる契約違反）。
+        // 修正した再試行まで誤って拒否されてしまう（初回 step が形状検証より前に状態を確定させる契約違反）。
         if self.states.is_empty() {
             for (param, grad) in params_and_grads {
                 if grad.shape() != param.shape() {
@@ -232,15 +231,12 @@ impl RmsProp {
             }
         }
 
-        // イシュー #2174 PR #2304 codex-review P1 是正: `load_state_dict` は
+        // `load_state_dict` は
         // `step_count` の値域を検査せず、`step()` の到達可能な全域（`0..=
         // u64::MAX`）をそのまま受理する（overflow 判定は本 `checked_add` に
         // 一元化。`state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を
         // `self.states` の遅延初期化より前に確定させ、Err 時に状態（`self.
-        // states`・`step_count`）が一切変化しないアトミック性を保証する
-        // （従来は states 初期化が先に実行され、初回 step かつ step_count が
-        // u64::MAX のときに空スロットが書き込まれたまま Err を返す部分更新が
-        // 起きていた）。
+        // states`・`step_count`）が一切変化しないアトミック性を保証する。
         let next_step_count = self.step_count.checked_add(1).ok_or_else(|| {
             AutodiffError::InvalidArgument(
                 "RmsProp::step: step_count overflow: too many step() calls (or a restored step_count too \
@@ -312,7 +308,7 @@ impl RmsProp {
                     // `end - start` の大きな桁落ちを `weight` 倍してから
                     // `start` へ加算する経路になり、`start`（旧
                     // `grad_avg`）の桁が大きい場合に有効桁が失われる
-                    // （codex-review 指摘: `centered=true`・`alpha=0`
+                    // （`centered=true`・`alpha=0`
                     // 付近で勾配が急変する境界ケース）。`1 - weight`
                     // は `alpha` そのものなので `weight_.abs()` の分岐で
                     // 十分（`one_minus_alpha` は `alpha` の検証済み
@@ -536,7 +532,7 @@ mod tests {
         assert!(matches!(result, Err(AutodiffError::Shape(_))));
     }
 
-    /// Bugbot 指摘（`AdamW`）と同型の回帰テスト: 形状エラーで `step`
+    /// 回帰テスト: 形状エラーで `step`
     /// が失敗した場合、`step_count`／`square_avg`／`grad_avg`／
     /// `momentum_buffer` のいずれも部分更新されず呼び出し前の状態の
     /// まま残ることを確認する。
@@ -674,7 +670,7 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘の回帰テスト: 初回 `step()` が shape 不一致で
+    /// 回帰テスト: 初回 `step()` が shape 不一致で
     /// 失敗しても `self.states` が確定してはならない。失敗した最初の
     /// 呼び出しとは異なる shape（別スロット数）で改めて呼び出した
     /// 場合でも「本当の初回 step」として成功しなければならない
@@ -711,7 +707,7 @@ mod tests {
     }
 
     /// centered RMSprop の `lerp` 展開式が `weight`（`1-alpha`）の
-    /// 絶対値で分岐することの回帰テスト（codex-review 指摘）。
+    /// 絶対値で分岐することの回帰テスト。
     /// `alpha` を 0 に近づける（`weight = 1-alpha` が 1 に近い）と、
     /// 始点基準の展開式のみを常用する実装では `grad_avg` の桁が大きい
     /// 状態から勾配が急変した際に桁落ちする。ここでは `grad_avg` を
@@ -753,7 +749,7 @@ mod tests {
         // 定義された private フィールドであり、この `tests` モジュール
         // はその子モジュールのため直接参照できる。内部状態を有限性の
         // 間接確認に留めず直接読み、`grad_avg` が数学的な厳密解 `1.0`
-        // に一致することを確認する（codex-review 指摘: 旧来の有限性
+        // に一致することを確認する（有限性
         // のみの回帰テストでは、始点基準の展開式のみへ戻す回帰を
         // 検出できない）。
         //

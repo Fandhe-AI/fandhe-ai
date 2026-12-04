@@ -58,7 +58,7 @@ use crate::var::Var;
 /// 由来の stride-0 view で `m`／`n` が実体を伴わず巨大になりうるため。
 /// `rearrange_ops::flip_on_broadcast_view_...` と同じ脅威モデル）。
 ///
-/// # 早期リターン（要素数 0。codex-review 指摘・イシュー #2144）
+/// # 早期リターン（要素数 0）
 ///
 /// `total == m * n == 0` は `checked_index_alloc_len` の確保前サイズ
 /// 検査（バイト数上限）を無条件に通過するが、`m`・`n` の一方が 0 でも
@@ -116,7 +116,7 @@ fn diagonal_as_i64(diagonal: isize) -> i64 {
 /// `diagonal >= n - 1`（`n` は列数）のときは全要素が下三角に含まれる
 /// ため `x` をそのまま返す（`rearrange_ops::flip` の `dims.is_empty()`
 /// と同型）。`m == 0` または `n == 0`（要素数 0）のときも同様に早期
-/// リターンする（`triu` と対称。イシュー #2144 codex-review 是正）。
+/// リターンする（`triu` と対称）。
 pub fn tril<'t>(x: &Var<'t>, diagonal: isize) -> Result<Var<'t>, AutodiffError> {
     let shape = x.shape();
     let rank = shape.len();
@@ -131,12 +131,10 @@ pub fn tril<'t>(x: &Var<'t>, diagonal: isize) -> Result<Var<'t>, AutodiffError> 
     let k = diagonal_as_i64(diagonal);
     // `j - i > k` が常に偽 ⟺ 最大値 `(n-1) - 0` が `k` 以下。`m == 0` も
     // 全要素が空で自明に「下三角のみ」を満たすため合わせて早期
-    // リターンする（`triu` の `m == 0` 分岐と対称。旧実装は `n` のみを
-    // 検査しており `m == 0` かつ `n` が巨大な場合に無駄な
-    // `masked_fill` ノードを積んでいた）。`n as i64` の生キャストは
+    // リターンする（`triu` の `m == 0` 分岐と対称）。`n as i64` の生キャストは
     // `n > i64::MAX`（`broadcast_to` の stride-0 view でしか到達しない
     // 域）でビット列の符号付き再解釈により静かに誤った値へ丸まる
-    // （codex-review 指摘・イシュー #2144。`i64::try_from` で変換不能
+    // （`i64::try_from` で変換不能
     // なら早期リターンの可否を判定できないため素通りさせ、
     // `build_tril_triu_mask` 側の総要素数 0 検査・確保前サイズ検査に
     // fail-closed で委ねる——`diagonal_as_i64` が `isize → i64` の無損失
@@ -156,8 +154,7 @@ pub fn tril<'t>(x: &Var<'t>, diagonal: isize) -> Result<Var<'t>, AutodiffError> 
 ///
 /// `diagonal <= -(m - 1)`（`m` は行数）のときは全要素が上三角に含まれ
 /// るため `x` をそのまま返す。`m == 0` または `n == 0`（要素数 0）の
-/// ときも同様に早期リターンする（`tril` と対称。イシュー #2144
-/// codex-review 是正）。
+/// ときも同様に早期リターンする（`tril` と対称）。
 pub fn triu<'t>(x: &Var<'t>, diagonal: isize) -> Result<Var<'t>, AutodiffError> {
     let shape = x.shape();
     let rank = shape.len();
@@ -172,11 +169,9 @@ pub fn triu<'t>(x: &Var<'t>, diagonal: isize) -> Result<Var<'t>, AutodiffError> 
     let k = diagonal_as_i64(diagonal);
     // `j - i < k` が常に偽 ⟺ 最小値 `0 - (m-1)` が `k` 以上。`n == 0` も
     // 全要素が空で自明に「上三角のみ」を満たすため合わせて早期
-    // リターンする（`tril` の `n == 0` 分岐と対称。旧実装は `m` のみを
-    // 検査しており `n == 0` かつ `m` が巨大な場合に無駄な
-    // `masked_fill` ノードを積んでいた）。`m as i64` の生キャストが
+    // リターンする（`tril` の `n == 0` 分岐と対称）。`m as i64` の生キャストが
     // `m > i64::MAX` で符号付き再解釈により静かに誤った値へ丸まる問題
-    // （codex-review 指摘・イシュー #2144）は `tril` と同じ理由で
+    // は `tril` と同じ理由で
     // `i64::try_from` に置き換え、変換不能時は `build_tril_triu_mask`
     // 側の総要素数 0 検査・確保前サイズ検査へ fail-closed で委ねる。
     if m == 0 || n == 0 || i64::try_from(m).is_ok_and(|m64| -(m64 - 1) >= k) {
@@ -226,8 +221,7 @@ fn diag_1d_to_2d<'t>(
     if k_abs == 0 {
         return Ok(diag_square);
     }
-    // `N = n + k_abs` の確保前サイズ検査（codex-review 指摘と同型・
-    // イシュー #2144。イシュー #2264 で `Var::pad` 自身も確保前に
+    // `N = n + k_abs` の確保前サイズ検査（イシュー #2264 で `Var::pad` 自身も確保前に
     // 同じ `checked_index_alloc_len` 検査を持つようになったため、
     // 本検査は二重化して冗長だが安全側として残す）: `n` は既に
     // `checked_axis_len_as_i32` で `i32` 範囲に収まることを確認済み
@@ -982,8 +976,7 @@ mod tests {
         ));
     }
 
-    // --- エラー系: 要素数 0・軸長巨大（codex-review P0 指摘・イシュー
-    //     #2144。`build_tril_triu_mask` の総要素数 0 早期リターン）---
+    // --- エラー系: 要素数 0・軸長巨大（`build_tril_triu_mask` の総要素数 0 早期リターン）---
 
     #[test]
     fn build_tril_triu_mask_zero_total_huge_m_does_not_hang() {
@@ -1010,7 +1003,7 @@ mod tests {
     #[test]
     fn triu_on_broadcast_huge_rows_zero_cols_does_not_hang_and_pushes_no_node() {
         // `triu` は修正後 `n == 0` を早期リターンの第一分岐で直接検査する
-        // ため（`tril` と対称化。codex-review 指摘・イシュー #2144）、
+        // ため（`tril` と対称化）、
         // `m = usize::MAX`・`n = 0` の組み合わせは `build_tril_triu_mask`
         // へ到達せず新規ノードも積まない。
         let tape = Tape::new();
@@ -1056,10 +1049,9 @@ mod tests {
         assert_eq!(out.to_tensor().shape(), &[0, 1]);
     }
 
-    // --- diag: 1-D -> 2-D の `pad` 確保前サイズ検査（codex-review
-    //     指摘と同型。`diagonal` は shape 由来ではなくユーザー直接指定
+    // --- diag: 1-D -> 2-D の `pad` 確保前サイズ検査（`diagonal` は shape 由来ではなくユーザー直接指定
     //     のため既存の軸長検査（`checked_axis_len_as_i32(n)`）が守らない
-    //     経路。イシュー #2144）---
+    //     経路）---
 
     #[test]
     fn diag_1d_to_2d_huge_diagonal_on_empty_input_is_rejected_before_alloc() {

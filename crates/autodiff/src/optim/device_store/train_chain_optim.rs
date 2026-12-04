@@ -151,7 +151,7 @@ pub fn train_step_device_chain_nodes_with_optimizer<'t>(
 
 /// 常駐チェーンの検証（読み取り専用）: forward → **デバイス上の損失（mean）** →
 /// loss スカラー（と `want_classes` のときだけ**デバイス上で求めた予測クラス `[m]`**）を 1 回の
-/// `download_many`（待ち 1）で取り出す（イシュー #4376。PR #4470 レビュー指摘。決定記録
+/// `download_many`（待ち 1）で取り出す（イシュー #4376。決定記録
 /// `docs/compat-gpu-fit-entry-decision.md` §9「実行時の検証に Tape を使わない」・§12「検証 1 バッチ」の
 /// 転送上限）。logits `[m, C]` 全体の D2H と Tape 経由のホスト argmax・ホスト損失を避けるための入口で、
 /// 転送は loss スカラー（と metrics があるときの `[m]` のクラス添字）だけ。予測クラスは
@@ -244,7 +244,7 @@ pub(super) fn evaluate_device_chain_loss_inner<'t>(
     check_eval_handles(store, tape, x, y)?;
     // CrossEntropy の目標ハンドルは forward の発行前に学習側と同じ検査（検証済みハンドルか・クラス数が
     // 最終層の出力幅に一致するか）に通す。通さないと、同じ store の生の f32 入力や幅違いのハンドルが損失
-    // 部品へ届き、CUDA では不正な添字が NaN の損失になりうる（PR #4470 レビュー指摘）。
+    // 部品へ届き、CUDA では不正な添字が NaN の損失になりうる。
     if matches!(loss, ResidentChainLoss::CrossEntropyMean) {
         store.check_eval_class_targets(x, y, steps)?;
     }

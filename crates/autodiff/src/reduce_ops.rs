@@ -432,8 +432,7 @@ mod tests {
 
     #[test]
     fn prod_dim_none_accepts_non_contiguous_input() {
-        // `transpose` は非 contiguous な stride view を返す（イシュー
-        // #2147 codex-review 指摘: `dim: None` 分岐が `reshape` 前の
+        // `transpose` は非 contiguous な stride view を返す（`dim: None` 分岐が `reshape` 前の
         // `contiguous()` を欠き `ShapeError::NonContiguousReshape` で
         // 落ちていた）。転置後の `prod(None)` が全要素積を返せることを
         // 検証する。
@@ -516,7 +515,7 @@ mod tests {
 
     #[test]
     fn logsumexp_with_pos_inf_gradient_distributes_to_inf_elements() {
-        // codex-review 指摘（イシュー #2147）: `+inf` を含む
+        // `+inf` を含む
         // `logsumexp` の勾配が `inf - inf = NaN` になっていた。修正後は
         // `+inf` 要素へ上流勾配を均等分配し、有限要素は 0 になる。
         let tape = Tape::new();
@@ -757,7 +756,7 @@ mod tests {
 
     #[test]
     fn norm_p_with_inf_gradient_distributes_to_inf_elements() {
-        // codex-review 指摘（イシュー #2147）: `±inf` を含む p-norm の
+        // `±inf` を含む p-norm の
         // VJP が `inf / inf = NaN` になっていた。修正後は `±inf` 要素へ
         // 符号付きで上流勾配を均等分配し、有限要素は 0 になる。
         let tape = Tape::new();
@@ -771,7 +770,6 @@ mod tests {
 
     #[test]
     fn norm_p_small_p_overflow_does_not_zero_finite_gradient() {
-        // Cursor Bugbot（Medium）・Codex（P2）指摘（イシュー #2147）:
         // `pnorm_vjp` が `norm.is_infinite()` を「入力に ±inf を含む」
         // 判定にそのまま使っていたため、`±inf` を一切含まない有限入力
         // でも `p` が極小・有効要素数（ここでは同値の複数要素）が多いと
