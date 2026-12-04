@@ -4,11 +4,10 @@
 #
 # 目的: target キャッシュのキーはソースを含まず（toolchain 版数 + Cargo.lock）、保存は
 # キー未保存時の 1 回だけのため、メンバー crate の成果物（統合テスト・example バイナリ、
-# メンバーの rlib/rmeta、incremental、rustdoc 出力）は次の run では必ず古く再ビルドされ
-# キャッシュ価値が無い。統合テストが約 760 ファイルあり、`cargo test --workspace` が
-# テストバイナリごとに依存グラフ全体を静的リンクするため、build-no-cuda-toolkit の target
-# キャッシュは約 9.8GB（圧縮後）に達し、リポジトリのキャッシュ上限を単独で使い切って他の
-# キャッシュを毎回追い出していた。依存 crate（crates.io 側）の成果物だけを残す。
+# メンバーの rlib/rmeta、incremental、rustdoc 出力）は次の run では必ず古く、キャッシュ価値が
+# 無い。統合テストが約 760 ファイルあり `cargo test --workspace` がテストバイナリごとに依存
+# グラフ全体を静的リンクするため、残すと build-no-cuda-toolkit の target キャッシュが約 9.8GB
+# （圧縮後）に達しリポジトリのキャッシュ上限を使い切る。依存 crate（crates.io 側）の成果物だけを残す。
 #
 # 判定方法（名前の一致ではなくハッシュで判定する）。プロファイル（target[/<triple>]/
 # {debug,release}）ごとに、cargo の build-dir 構造を次の 2 通りから判定する。
@@ -23,8 +22,8 @@
 #      メンバーのものを削除し、その hex を集める。新構造: `build/<package>/` のうち package 名が
 #      メンバーのものを配下の hex ディレクトリごと削除する（依存 crate の `build/<package>/` は残す）
 #   3. 旧構造の `deps/` は `<target 名>-<hex>[.拡張子…]` のうち hex が 2. の集合に含まれるものだけを
-#      削除する。target 名で判定すると、統合テスト名と crates.io 依存の crate 名が同じ
-#      場合（例: テスト `cast` と依存 `cast`）に依存側の成果物まで消してしまうため。新構造は
+#      削除する。target 名で判定すると、統合テスト名と crates.io 依存の crate 名が同じ場合
+#      （例: テスト `cast` と依存 `cast`）に依存側の成果物まで消してしまうため。新構造は
 #      成果物が package ディレクトリ配下にあるため package 名だけで判定でき、この問題は無い
 #   4. プロファイル直下の通常ファイル（ルートユニット＝メンバーの uplift 成果物と .d）と
 #      `examples/`・`incremental/` を削除する。依存 crate の成果物は uplift されない
@@ -33,8 +32,8 @@
 # どちらの構造でもない（想定外の構造）プロファイル、またはメンバーのユニットが 1 件も見つから
 # ないプロファイルは、黙って空振りせず `::warning::` を出す（cargo のレイアウト変更の検知）。
 # メンバーと同名の crates.io 依存が Cargo.lock にある場合は 2. が依存側を巻き込むため、
-# fail-closed で中止する。削除前後のサイズとプロファイル別内訳を出力する（キャッシュ
-# サイズの計測用。`.claude/rules/github-actions.md`「キャッシュ方針」節）。
+# fail-closed で中止する。削除前後のサイズとプロファイル別内訳を出力する（キャッシュサイズの
+# 計測用。`.claude/rules/github-actions.md`「キャッシュ方針」節）。
 # Fandhe-AI/actions の rust-base-ci（clippy / test ジョブの保存前 prune）と目的は同じ。
 #
 # 呼び出し規約: cargo を実行する最後のステップの後・`actions/cache/save` の前に置く。

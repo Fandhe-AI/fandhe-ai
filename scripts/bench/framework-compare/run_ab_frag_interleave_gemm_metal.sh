@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # イシュー #3212: simdgroup 交互配置候補のゲート（`crates/backend-metal/src/tile.rs` の
-# `FRAG_INTERLEAVE_ENABLED`。main は false。実装は #3211）の framework-compare gemm Metal セル A/B
-# （Mac mini 用）。`run_ab_m64_thin_tile_metal.sh`（#3209）の派生で、ラベル allowlist・
-# `validate_facade_path`・同一コミット＋定数 1 行差分の検証・未追跡ビルド入力の検出・
-# `bench_fandhe_lock_restore.sh`・`ab_round_cooldown.sh`・ROUNDS=5 固定・before／after バイナリの
-# sha256 不一致チェックは継承する。
+# `FRAG_INTERLEAVE_ENABLED`。main は false）の framework-compare gemm Metal セル A/B
+# （Mac mini 用）。ラベル allowlist・`validate_facade_path`・同一コミット＋定数 1 行差分の
+# 検証・未追跡ビルド入力の検出・`bench_fandhe_lock_restore.sh`・`ab_round_cooldown.sh`・
+# ROUNDS=5 固定・before／after バイナリの sha256 不一致チェックは
+# `run_ab_m64_thin_tile_metal.sh` と共通。
 #
 # before = main の `crates/facade`、after = 同一コミットで上記定数だけを `true` にした計測専用
 # checkout の `crates/facade` を、それぞれ `[patch.crates-io.fandhe-ai]` path patch した 2 本の

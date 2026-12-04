@@ -1,53 +1,34 @@
 #!/usr/bin/env python3
-"""イシュー #1306: Metal GEMM の before（正式系列。承認ピン〈現行
-`fandhe-ai =0.15.0`。v0.15.0 ピン更新〉）/after（参考系列 HEAD。`crates/facade` への
-path patch）2 バイナリ A/B 比較。
+"""Metal GEMM の before（承認ピン `fandhe-ai =0.15.0`）/after（HEAD。`crates/facade` への path patch）2 バイナリ A/B 比較。
 
 `run_ab_gemm_metal.sh` が出力する 2 本の JSONL（`bench-fandhe --task gemm
---device metal` を N=512/1024/2048/4096 × fresh/reuse × 5 回起動した結果）
-を読み、`(size, mode)` セルごとに before/after の `median_s` を集約して
-Markdown 表を出力する。
+--device metal` を N=512/1024/2048/4096 × fresh/reuse × 5 回起動）を読み、
+`(size, mode)` セルごとに before/after の `median_s` を集約して Markdown 表を出す。
 
-`--device`（既定 `metal`。後方互換）で `metal`／`cpu` を選択できる
-（イシュー #1364）。`cpu` はセル集合が `{512,1024,2048}×{fresh,reuse}`
-（`compare_gemm_gate.py --device cpu` と同じ N 集合。N=4096 は CPU GEMM
-ゲート計測の対象外）。同一バイナリ（承認ピンの facade path patch を固定
-し、環境変数 `RAYON_NUM_THREADS` の有無のみを切替える）の on/off 比較
-にも本ツールを流用する（#1364「既定スレッド数限定」A/B）。
-判定ロジック（threshold・checksum 複合判定・parity fail-closed）は
-device に関わらず不変。
+- `--device`（既定 `metal`）は `metal`／`cpu`。`cpu` のセル集合は
+  `{512,1024,2048}×{fresh,reuse}`（`compare_gemm_gate.py --device cpu` と同じ N 集合。
+  N=4096 は CPU GEMM ゲート計測の対象外）。同一バイナリで `RAYON_NUM_THREADS` の
+  有無だけを切り替える on/off 比較にも使う（#1364）。判定ロジック（threshold・
+  checksum 複合判定・parity fail-closed）は device に関わらず同じ。
+- `--task train`（既定 `gemm`）は `bench-fandhe --task train` の単一形状
+  （`size=BATCH=64`）2 セルが対象（`run_ab_splitk_metal.sh` の JSONL。#1517）。
+- `--task infer` は単一形状（`size=BATCH=64`）の `fresh`／`reuse` 2 セルが対象
+  （`run_ab_infer_chain_cuda.sh` の JSONL。#1689）。セル集合・`--phases` 対応は
+  `train` と同じ（`_VALID_SIZES_TRAIN`・`task_phases` 命名規約を task 名で共用）。
 
-`compare_ab.py` は `framework_version` が before/after で同一だと fail-closed
-拒否する（同一バージョンの A/B は意味を持たないという前提）ため、before/after
-とも承認ピンのバージョン文字列を名乗る本用途（before=registry・after=HEAD
-path patch。バージョン文字列は変わらない）には流用できない。`compare_managed_ab.py`
-は同一バイナリのフラグ（`managed`）切替専用で、2 本の異なるバイナリを別ファイル
-として比較する構造を持たない。本ツールは両者の fail-closed 方針を踏襲しつつ、
-2 ファイル入力・`(size, mode)` セルキー（device=metal・task=gemm 固定）に
-特化する。
-
-`--task train`（既定 `gemm`。イシュー #1517）指定時は `bench-fandhe
---task train` が emit する単一形状（`size=BATCH=64`）の 2 セルを対象に
-する（split-K 結線前後 A/B の train セル判定用。`run_ab_splitk_metal.sh`
-が出力する JSONL を読む）。
-
-`--task infer`（イシュー #1689）指定時は `bench-fandhe --task infer` が
-emit する単一形状（`size=BATCH=64`）の `fresh`／`reuse` 2 セルを対象に
-する（CUDA 推論 forward チェーン単一同期化〈#1579／#1688〉の A/B 判定
-用。`run_ab_infer_chain_cuda.sh` が出力する JSONL を読む）。セル集合・
-`--phases` 対応は `train` と同じ扱い（`_VALID_SIZES_TRAIN`・
-`task_phases` 命名規約を task 名でパラメタ化して共用する）。
+`compare_ab.py` は `framework_version` が before/after で同一だと拒否し、
+`compare_managed_ab.py` は同一バイナリのフラグ切替専用のため、before/after とも
+承認ピンのバージョン名を名乗る 2 ファイル入力には流用できない。本ツールは両者の
+fail-closed 方針を踏襲し、2 ファイル入力・`(size, mode)` セルキーに特化する。
 
 fail-closed 方針（security.md A08。`compare_managed_ab.py` と同方針）:
-- `framework != "fandhe-ai"`・`task != <--task の指定値>`・
-  `device != "metal"`・`tf32:true`・`managed:true` の行は判定不能行と
-  して除外する
+- `framework != "fandhe-ai"`・`task != <--task の指定値>`・`device != "metal"`・
+  `tf32:true`・`managed:true` の行は判定不能行として除外する
 - 各セル before/after とも「ちょうど 5 件」でなければ「判定不能」
 - `warmup`/`iters`/`version` が before/after で不一致なら「判定不能」
-- checksum が複合判定（`checksum_contract.checksums_match`）を外れれば
-  「判定不能」。本番カーネル・選択結果は不変のため bit 完全一致が期待値
-  であり、完全一致（`==`）列を別途表示して複合判定 pass のみとの契約破れ
-  を区別する
+- checksum が複合判定（`checksum_contract.checksums_match`）を外れれば「判定不能」。
+  本番カーネル・選択結果は不変で bit 完全一致が期待値のため、完全一致（`==`）列も
+  別表示し、複合判定 pass のみとの契約破れを区別する
 """
 
 import argparse
@@ -233,26 +214,19 @@ DEFAULT_THRESHOLD = 1.05
 
 
 def _valid_cell_identity(obj, device, size_set=None, task=DEFAULT_TASK):
-    """`_cell_key` がグループ化に使う `task`/`device`/`size`/`mode` の型・
-    値域を検証する（`compare_managed_ab.py::_valid_cell_identity` と同方針。
-    未検証のまま集約すると、これらのフィールドを欠いた行が単一の偽セルへ
-    迂回して集約され、比較対象が不明なまま "ok" 判定になりうる）。
+    """`_cell_key` がグループ化に使う `task`/`device`/`size`/`mode` の型・値域を検証する。
 
-    `device`（`metal`／`cpu`／`cuda`）でセル集合の N を切り替える
-    （イシュー #1364・#1337）。`size_set` 省略時は `_VALID_SIZES_BY_DEVICE
-    [device]`（既定の `--sizes full`）を使う。`mode` フィールド自体の妥当性
-    （`_VALID_MODES` 内か）はここで検証するが、`--modes` による絞り込み
-    （例: `reuse` のみ）は呼び出し側（`load_rows`）が別途「無視して集約
-    しない」形で扱う（不正行としては扱わない。#1337）。
+    未検証だと、これらを欠いた行が単一の偽セルへ集約され、比較対象が不明なまま
+    "ok" 判定になりうる（`compare_managed_ab.py::_valid_cell_identity` と同方針）。
 
-    `task`（既定 `"gemm"`・後方互換）で行の `task` フィールド自体の期待値を
-    切り替える（イシュー #1517「`--task train`」）。行が求める `task`
-    以外（例: `--task train` 実行時に紛れ込んだ `task:"gemm"` 行や
-    `bench-fandhe --phases` が emit する `task:"train_phases"` 行）は不正
-    として除外する——`bench-fandhe` は `--phases` 実行時に `task:"train"`
-    行を emit しない契約（`main.rs` 実測確認済み）のため実運用では混在
-    しないが、本関数は入力の型・値域を機械的に検証する層であり前提を
-    信用せず fail-closed に拒否する。
+    - `device`（`metal`／`cpu`／`cuda`）でセル集合の N を切り替える。`size_set`
+      省略時は `_VALID_SIZES_BY_DEVICE[device]`（既定の `--sizes full`）（#1364・#1337）
+    - `mode` は `_VALID_MODES` 内かをここで検証する。`--modes` による絞り込み
+      （例: `reuse` のみ）は呼び出し側 `load_rows` が不正行にせず無視する（#1337）
+    - `task`（既定 `"gemm"`）は行の `task` の期待値。これ以外（`--task train` 実行時の
+      `task:"gemm"` 行や `--phases` の `task:"train_phases"` 行）は不正として
+      fail-closed に除外する。`bench-fandhe` は `--phases` 時に `task:"train"` 行を
+      emit しない契約だが、本関数は入力を機械的に検証する層で前提を信用しない（#1517）
     """
     row_task = obj.get("task")
     if not isinstance(row_task, str) or row_task != task:
@@ -605,8 +579,7 @@ def _all_expected_cells(device=DEFAULT_DEVICE, size_set=None, modes=None):
     `render_markdown`／`main` の集計対象を `cells` に実在するキーだけに
     限定すると、before/after 双方から同一セルが欠落した場合に何も表示
     されず・`any_bad` 判定にも寄与しないまま終了コード 0 になりうる
-    （codex-review P2・Cursor Bugbot Medium 指摘。イシュー #1306 の
-    「全セル非後退」契約に反する）。欠測セルを判定不能として明示する
+    （イシュー #1306 の「全セル非後退」契約に反する）。欠測セルを判定不能として明示する
     ため、実データに依らずこの固定集合を走査の基準にする。
 
     `size_set`／`modes`（イシュー #1337「`--sizes`／`--modes`」）は
@@ -667,18 +640,12 @@ def render_markdown(
 
     列は `columns` リストへ 1 列 1 要素で積んでから
     `"| " + " | ".join(columns) + " |"` で組み立てる（header・sep・各データ
-    行のすべてで同一の組み立て方をする）。以前は文字列スライス
-    （`header[:-2]` 等）と行末への直接連結（`f"...{tail}"`／
-    `f"...{per_run_tail}"`）で `--per-run` 列を継ぎ足しており、
-    区切り行のスライスが `---` の 1 文字を余分に削って列数がずれ、
-    データ行は基本列の末尾 `|` と追加列の先頭 `|` が連結されて `||` の
-    空列が生じていた（codex-review P2・Cursor Bugbot Low Severity
-    指摘。イシュー #1517 PR #1531）。列リスト方式は header・sep・
-    データ行の列数を機械的に一致させるため、この種のずれが再発しない。
-    非 `--per-run`（既定）出力は本リファクタ前とバイト同一。
+    行のすべてで同一の組み立て方をする）。文字列スライス（`header[:-2]` 等）や
+    行末への直接連結で `--per-run` 列を継ぎ足すと、区切り行の列数がずれたり
+    データ行に `||` の空列が生じたりするため、列リスト方式で header・sep・
+    データ行の列数を機械的に一致させる。
 
-    `require_checksum_exact`（既定 `False`。イシュー #1560 codex-review
-    [P2] 指摘）: `True` の場合、`checksum_exact_match` が `False` の
+    `require_checksum_exact`（既定 `False`。イシュー #1560）: `True` の場合、`checksum_exact_match` が `False` の
     セルは複合判定が非後退でも「判定」列を後退相当として表示し、
     `main` の終了コード判定（`--require-checksum-exact` 指定時の
     `any_bad`）と Markdown レポートの結論を一致させる。

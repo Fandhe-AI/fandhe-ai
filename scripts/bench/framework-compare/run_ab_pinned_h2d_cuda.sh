@@ -1,40 +1,31 @@
 #!/bin/bash
-# イシュー #1585: CUDA H2D 側 pinned staging（`--pinned-h2d`）有無の GB10
-# 実践規模 A/B 計測。`run_ab_managed_cuda.sh`（#1353。同一バイナリ・単一
-# facade path patch・off/on 交互起動方式）をテンプレートに、
-# `run_ab_vjp_transposed_cuda.sh`（#1590）の専有ゲート（`AB_LOAD_GATE_MODE`。
-# 既定 gated・`record_only` で opt-out 可能）を追加し、末尾で
-# `compare_pinned_h2d_ab.py` による判定まで自動実行する。
+# イシュー #1585: CUDA H2D 側 pinned staging（`--pinned-h2d`）有無の GB10 実践規模 A/B 計測。
+# `run_ab_managed_cuda.sh`（同一バイナリ・単一 facade path patch・off/on 交互起動方式）に、
+# `run_ab_vjp_transposed_cuda.sh` の専有ゲート（`AB_LOAD_GATE_MODE`。既定 gated・
+# `record_only` で opt-out 可能）を加え、末尾で `compare_pinned_h2d_ab.py` による判定まで
+# 自動実行する。
 #
-# `bench-fandhe` は既定ビルド（`pinned-h2d-toggle` feature 無効）では
-# `--pinned-h2d` を常に MEASURE_ERROR で拒否する（`bench-fandhe/src/
-# main.rs` dispatch 参照）。`set_cuda_pinned_h2d_enabled`/
-# `cuda_pinned_h2d_enabled` API は crates.io 公開版 `fandhe-ai =0.8.0`
-# には未収録だったが `=0.15.0`（v0.15.0 ピン更新）で収録済みのため
-# registry 解決のままでも到達可能になったが、feature 分岐自体は既定 OFF
-# のまま維持する（挙動変更は本イシューのスコープ外）ため、本スクリプトは
-# 引き続き `pinned-h2d-toggle` feature を有効化して計測する。
-# `AB_PATCH_FACADE_PATH`（未リリースの HEAD `crates/facade` への path
-# patch。deps-policy.md 第 9 区分は registry 取得元のみを許容するため、
-# この patch は本スクリプトの CLI 引数としてのみ与え、
-# `scripts/bench/framework-compare/Cargo.toml`／`.cargo/config.toml` へは
-# コミットしない）は**本スクリプトでは必須**（未設定なら下記の検証で
-# fail-closed に exit 1）。API 自体は registry 版 `=0.15.0` で到達可能
-# だが、本スクリプトは HEAD ソース計測を主目的とするため path patch を
-# 要求する（「API が registry で使える」ことと「本 A/B スクリプトが
-# path patch を要求する」ことは別の事項）。
+# `bench-fandhe` は既定ビルド（`pinned-h2d-toggle` feature 無効）では `--pinned-h2d` を常に
+# MEASURE_ERROR で拒否する（`bench-fandhe/src/main.rs` dispatch 参照）。
+# `set_cuda_pinned_h2d_enabled`/`cuda_pinned_h2d_enabled` API は公開版 `fandhe-ai =0.15.0`
+# に収録済みで registry 解決のままでも到達できるが、feature 分岐は既定 OFF のまま維持するため、
+# 本スクリプトは `pinned-h2d-toggle` feature を有効化して計測する。
+# `AB_PATCH_FACADE_PATH`（未リリースの HEAD `crates/facade` への path patch。deps-policy.md
+# 第 9 区分は registry 取得元のみを許容するため、CLI 引数としてのみ与え、
+# `scripts/bench/framework-compare/Cargo.toml`／`.cargo/config.toml` へはコミットしない）は
+# **本スクリプトでは必須**（未設定なら下記の検証で fail-closed に exit 1）。HEAD ソース計測が
+# 主目的のため、registry 版で API が使えても path patch を要求する。
 #
-# 判定対象（イシュー #1585・`docs/perf/cuda-h2d-pinned-staging.md` §3
-# 「Layer A（非後退ゲート）」）: gemm N∈{1024,2048,4096}×{fresh,reuse}・
-# train 64×{fresh,reuse}・副次 infer 64 reuse。5 回計測中央値の比
-# `ratio=on/off<=1.00`・checksum 完全一致。
+# 判定対象（`docs/perf/cuda-h2d-pinned-staging.md` §3「Layer A（非後退ゲート）」）:
+# gemm N∈{1024,2048,4096}×{fresh,reuse}・train 64×{fresh,reuse}・副次 infer 64 reuse。
+# 5 回計測中央値の比 `ratio=on/off<=1.00`・checksum 完全一致。
 #
 # 呼び出し例（GB10 実機。ユーザー承認・別セッション）:
 #   AB_PATCH_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1585/crates/facade \
 #     bash run_ab_pinned_h2d_cuda.sh head-abc1234
 #
-# 出力は run_ab_managed_cuda.sh と同じ「失敗を捏造しない」方針
-# （skipped ログへ記録。security.md A08）。
+# 出力は run_ab_managed_cuda.sh と同じ「失敗を捏造しない」方針（skipped ログへ記録。
+# security.md A08）。
 set -u
 cd "$(dirname "$0")"
 
@@ -74,14 +65,10 @@ if ! grep -qE '^\s*name\s*=\s*"fandhe-ai"\s*$' "$AB_PATCH_FACADE_PATH/Cargo.toml
 fi
 PATCH_CONFIG="patch.crates-io.fandhe-ai.path=\"${AB_PATCH_FACADE_PATH}\""
 
-# codex-review 指摘（イシュー #1590 PR #1812）と同型の是正: 判定レポート
-# （`compare-pinned-h2d-${LABEL}-{gemm,train,infer}.{md,err}`）はスクリプト
-# 末尾の `compare_pinned_h2d_ab.py` 呼び出し成功時にしか書き換わらない。
-# そのためビルド失敗・専有ゲート未成立（`exit 0`）・計測失敗（`ANY_FAILED`
-# による `exit 1`）等、判定に到達せず打ち切った場合、「今回は未完了の
-# 計測」であるにもかかわらず過去に成功した回のレポートが成果物として
-# 残ってしまう。計測開始時点でこれらのレポートを削除し、未完了時に古い
-# レポートが誤って現在の結果として残らないようにする。
+# 判定レポート（`compare-pinned-h2d-${LABEL}-{gemm,train,infer}.{md,err}`）はスクリプト末尾の
+# `compare_pinned_h2d_ab.py` 呼び出し成功時にしか書き換わらない。ビルド失敗・専有ゲート未成立
+# （`exit 0`）・計測失敗（`ANY_FAILED` による `exit 1`）等で判定に到達せず打ち切ると、過去に
+# 成功した回のレポートが今回の結果として残ってしまうため、計測開始時点で削除する。
 rm -f "compare-pinned-h2d-${LABEL}-"{gemm,train,infer}.{md,err}
 
 OUT_GEMM="results/raw/results-dgx-pinned-h2d-ab-${LABEL}-gemm.jsonl"

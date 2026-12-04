@@ -5,12 +5,9 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
-# イシュー #1438 P0 是正（codex-review 指摘 PRRT_kwDOTuUCJc6gH59Q）に加え
-# PR #1452 codex-review P1 是正（PRRT_kwDOTuUCJc6gIbMM）で導入した
-# `GEMM_GATE_PATCH_FACADE_PATH`（任意。`crates/facade` への path patch）は
-# 承認ピン `fandhe-ai =0.15.0`（v0.15.0）への更新後も参考系列（HEAD ソース）
-# 計測用として維持する。指定時のみ `--config patch.crates-io.fandhe-ai.
-# path=...` でビルドする（deps-policy.md 第 9 区分の承認済みピン固定は
+# `GEMM_GATE_PATCH_FACADE_PATH`（任意。`crates/facade` への path patch）は承認ピン
+# `fandhe-ai =0.15.0` 下でも参考系列（HEAD ソース）計測用に使える。指定時のみ
+# `--config patch.crates-io.fandhe-ai.path=...` でビルドする（deps-policy.md 第 9 区分の承認済みピン固定は
 # Cargo.lock へ永続化しない invocation 限定の `--config` のため壊さない）。
 # 未指定時は registry 解決（承認ピン）のまま通常ビルドする。
 
@@ -32,12 +29,10 @@ mkdir -p results/raw
 : > "$OUT"
 : > "$SKIP"
 
-# PR #1452 codex-review P2 指摘（PRRT_kwDOTuUCJc6gKI3z）: `GEMM_GATE_
-# PATCH_FACADE_PATH` 指定時、invocation-only のはずの patch 解決過程で本
+# `GEMM_GATE_PATCH_FACADE_PATH` 指定時、invocation-only のはずの patch 解決過程で本
 # workspace の `Cargo.lock`（承認済みピン固定）が書き換わったまま残る。
 # `bench_fandhe_lock_restore.sh` 共有のバックアップ・復元 EXIT trap
-# （`run_ab_gemm_metal.sh` と同一設計。#1487 で `bench_fandhe_pin_guard.sh`
-# から分離）で必ず元へ戻す（未指定時も無害）。
+# （`run_ab_gemm_metal.sh` と同一設計）で必ず元へ戻す（未指定時も無害）。
 source ./bench_fandhe_lock_restore.sh
 bench_fandhe_setup_lock_restore_trap
 
@@ -84,7 +79,7 @@ done
 # train タスクのみ対応。(a') と同じ理由で bench-candle / bench-burn はループに
 # 含めない: reuse モードは必ず MEASURE_ERROR で fail-fast する仕様のため、対象外の
 # 2 バイナリまで含めると既知の対象外失敗が skipped.log の実際の計測失敗と混在し
-# 判別しづらくなる。codex-review 指摘 #944 discussion_r3877595038 と同じ理由）
+# 判別しづらくなる）
 for dev in cpu metal; do
   run bench-fandhe train "$dev" 64 reuse
 done

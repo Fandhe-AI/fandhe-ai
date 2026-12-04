@@ -1,29 +1,25 @@
 #!/usr/bin/env python3
 """`compare_gemm_ab.py` の単体テスト（イシュー #1306）。
 
-`compare_managed_ab_test.py`・`compare_ab_test.py` と同じ方式（ファイルパス
-指定 import・tempfile への合成 JSONL 書き出し）。CI（`ci.yml` の
-`deps-forbidden` ジョブ）は
+`compare_managed_ab_test.py` と同じ方式（ファイルパス指定 import・tempfile への
+合成 JSONL）。CI（`ci.yml` の `deps-forbidden` ジョブ）が
 `python3 -m unittest scripts/bench/framework-compare/compare_gemm_ab_test.py`
-で本ファイルを実行する。
+で実行する。
 
 検証観点:
-- 正常系: 8 セル（size×mode）とも非後退（ratio<=threshold・checksum 完全
-  一致）。
-- 後退セル（ratio>threshold）は「後退」判定。
-- 件数不足（5 件未満／超過）は判定不能。
-- checksum 複合判定 pass だが完全一致でない場合は「複合判定 ok」表示・
-  非後退セルでも `checksum_exact_match` は False として区別される。
-- checksum が複合判定を外れる場合は判定不能。
-- 不正行（`framework` 不一致・`tf32:true`・`managed:true`・`task`/
-  `device`/`size`/`mode` 不正）は理由付きで警告しスキップし、main() は
-  終了コード 2（入力不能）を返す。
-- 終了コード: 全セル非後退なら 0、後退または判定不能ありなら 3、入力自体
-  が不能なら 2。
-- `--require-checksum-exact`（既定 off・イシュー #1560）: 未指定時は
-  `checksum_composite_match` のみで判定する既存契約を維持し、指定時は
-  `checksum_exact_match` が False のセルも非後退から除外し終了コードへ
-  反映する。
+- 正常系: 8 セル（size×mode）とも非後退（ratio<=threshold・checksum 完全一致）。
+  後退セル（ratio>threshold）は「後退」判定
+- 件数不足（5 件未満／超過）は判定不能
+- checksum 複合判定 pass だが完全一致でない場合は「複合判定 ok」表示で、非後退
+  セルでも `checksum_exact_match` は False として区別される。複合判定を外れれば
+  判定不能
+- 不正行（`framework` 不一致・`tf32:true`・`managed:true`・`task`/`device`/
+  `size`/`mode` 不正）は理由付きで警告してスキップし、main() は終了コード 2
+- 終了コード: 全セル非後退なら 0、後退または判定不能ありなら 3、入力自体が
+  不能なら 2
+- `--require-checksum-exact`（既定 off・#1560）: 未指定時は
+  `checksum_composite_match` のみで判定し、指定時は `checksum_exact_match` が
+  False のセルも非後退から除外して終了コードへ反映する
 """
 
 import importlib.util
@@ -287,7 +283,7 @@ class MainTest(unittest.TestCase):
     def test_require_checksum_exact_flag_off_by_default_composite_only(self):
         # 既定（フラグ未指定）では checksum_composite_match のみで判定し、
         # checksum_exact_match が False でも threshold 内なら非後退のまま
-        # 終了コード 0（後方互換。イシュー #1560 codex-review [P1] 指摘）。
+        # 終了コード 0（後方互換。イシュー #1560）。
         before, after = _all_cells_rows(0.002, 0.0019)
         for r in after:
             if r["size"] == 4096 and r["mode"] == "reuse":
@@ -308,7 +304,7 @@ class MainTest(unittest.TestCase):
     def test_require_checksum_exact_flag_on_rejects_non_exact_match(self):
         # `--require-checksum-exact` 指定時は checksum_composite_match が
         # 通っていても checksum_exact_match が False なら終了コード 3
-        # （非後退相当としない。イシュー #1560 codex-review [P1] 指摘）。
+        # （非後退相当としない。イシュー #1560）。
         before, after = _all_cells_rows(0.002, 0.0019)
         for r in after:
             if r["size"] == 4096 and r["mode"] == "reuse":
@@ -329,12 +325,10 @@ class MainTest(unittest.TestCase):
             os.unlink(after_path)
 
     def test_require_checksum_exact_flag_on_markdown_matches_exit_code(self):
-        # イシュー #1560 codex-review [P2] 指摘: `--require-checksum-exact`
-        # 指定時、終了コードは checksum_exact_match=False を後退相当として
-        # 反映するが、render_markdown にはこの条件が渡らずレポート側は
-        # 「非後退」のままで結論が食い違っていた。render_markdown へ
-        # `require_checksum_exact` を渡すことで、Markdown 表の「判定」列も
-        # 終了コードと同じ結論（後退相当）を示すことを確認する。
+        # `--require-checksum-exact` 指定時、終了コードは checksum_exact_match=False を
+        # 後退相当として反映する。render_markdown へ `require_checksum_exact` を渡し、
+        # Markdown 表の「判定」列も終了コードと同じ結論（後退相当）を示すことを確認する
+        # （イシュー #1560）。
         before, after = _all_cells_rows(0.002, 0.0019)
         for r in after:
             if r["size"] == 4096 and r["mode"] == "reuse":
@@ -413,7 +407,7 @@ class MainTest(unittest.TestCase):
 
     def test_missing_cell_is_undeterminable_and_exit_three(self):
         # 8 セル中 1 セル（4096/reuse）を before/after 双方から欠落させる
-        # （codex-review P2・Cursor Bugbot Medium 指摘。イシュー #1306）。
+        # （イシュー #1306）。
         before, after = _all_cells_rows(0.002, 0.0019)
         before = [r for r in before if not (r["size"] == 4096 and r["mode"] == "reuse")]
         after = [r for r in after if not (r["size"] == 4096 and r["mode"] == "reuse")]
@@ -871,7 +865,7 @@ class GateCudaAndModesTest(unittest.TestCase):
 
     def test_default_gemm_output_is_byte_unchanged(self):
         """イシュー #1517: `--task` 追加後も既定（`--task` 省略・gemm）の
-        出力が旧実装とバイト単位で不変であることを固定する（実装計画
+        出力がバイト単位で不変であることを固定する（実装計画
         §6「既定 gemm 出力バイト不変」）。
         """
         before, after = _all_cells_rows(0.002, 0.0019)
@@ -1163,7 +1157,7 @@ class TaskInferTest(unittest.TestCase):
         """イシュー #1689 の事前登録規則（reuse セルの checksum 完全一致
         必須）を機械的に担保する `--require-checksum-exact` の挙動を
         `--task infer` でも確認する（`--task train` 側の同名テストと同型。
-        イシュー #1560 codex-review [P1] 指摘の再検証）。"""
+        イシュー #1560）。"""
         before, after = _all_infer_cells_rows(0.010, 0.0099)
         # reuse セルの after 側 checksum のみ複合判定は通るが完全一致
         # しない値へ差し替える（複合判定の許容誤差内でずらす）。
@@ -1460,13 +1454,10 @@ class PerRunTest(unittest.TestCase):
             self.assertAlmostEqual(r, 1.1, places=6)
 
     def test_per_run_table_column_count_matches_header_for_all_row_kinds(self):
-        """codex-review P2・Cursor Bugbot Low Severity 指摘（イシュー #1517
-        PR #1531）の再発防止: `--per-run` 出力のヘッダー・区切り行・
+        """`--per-run` 出力のヘッダー・区切り行・
         すべてのデータ行（欠測セル／`ratios is None` セル／通常セル）が
         同一列数（パイプ `|` の出現数が同一）であることを機械的に検証
-        する。以前は文字列スライス（`header[:-2]`／行末直接連結）に
-        よって区切り行が 1 列少なく・データ行が重複パイプで 1 列多く
-        描画され GitHub Markdown として壊れていた。
+        する（区切り行の列不足・データ行の重複パイプは GitHub Markdown として壊れる）。
         """
         # 欠測セル（rows が空）・通常セル（ratios あり）の双方を含む
         # 入力: fresh のみ用意し reuse セルを欠測させる。

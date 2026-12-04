@@ -33,7 +33,7 @@ import re
 import sys
 
 # 数値一致契約（tolerance 定数・checksums_match）は checksum_contract.py を
-# 単一真実源として参照する（codex-review P1 指摘・PR #1088: 分散定義の禁止）。
+# 単一真実源として参照する（分散定義の禁止）。
 # sys.path に依存しないファイルパス指定 import（テストと同じ方式）。
 _CONTRACT_SPEC = importlib.util.spec_from_file_location(
     "checksum_contract",
@@ -61,12 +61,12 @@ TRAIN_SIZE = 64
 
 _PHASE_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 
-# `version`（framework_version）の許容文字集合（codex-review P0 指摘・PR #1088:
+# `version`（framework_version）の許容文字集合。
 # 未検証の version を Markdown 表へそのまま連結すると `|` や改行を含む外部
 # 入力で列・行を追加できてしまう。A03 の「外部フォーマットのパース検証」に
 # 従い、crate バージョン文字列として想定される英数字・`.`・`-`・`+`・`_`
 # のみを許容し、それ以外（`|`・改行・バッククォート等の Markdown 制御文字を
-# 含む）は schema 不正として warning 化する）。
+# 含む）は schema 不正として warning 化する。
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
 
@@ -133,8 +133,8 @@ def _train_row_schema_error(r):
     mode = r.get("mode", "fresh")
     if mode not in ("fresh", "reuse"):
         return f"mode が fresh/reuse のいずれでもない（{mode!r}）"
-    # device／size は比較対象（cuda・TRAIN_SIZE）を決める必須フィールド
-    # （codex-review P0 指摘・PR #1088）。値の一致検証（device=="cuda"・
+    # device／size は比較対象（cuda・TRAIN_SIZE）を決める必須フィールド。
+    # 値の一致検証（device=="cuda"・
     # size==TRAIN_SIZE）自体は `_train_records` が既に担い、他 device・
     # 他 size の正当な行（例: device="cpu" の別ベンチ行）を黙って除外する
     # 設計を保つ（compare_ab_test.py
@@ -598,8 +598,8 @@ def main(argv=None):
     parser.add_argument("--out", help="出力先ファイル（省略時は標準出力）")
     args = parser.parse_args(argv)
 
-    # render() より前に入力パス自体を検証する（codex-review P0 指摘・
-    # PR #1088: 詳細は _path_markdown_error の docstring）。不正なパスは
+    # render() より前に入力パス自体を検証する
+    # （詳細は _path_markdown_error の docstring）。不正なパスは
     # レポートを一切生成せず非 0 終了する（fail-closed）。
     for label, path in (("before", args.before), ("after", args.after)):
         err = _path_markdown_error(path)
@@ -618,8 +618,8 @@ def main(argv=None):
     # 確定表示する」ことを許さない。入力全体を判定不能扱いとし非 0 終了させる。
     #
     # この判定は render() 呼び出しより前に確定させ、`results` の各 mode の
-    # status を undeterminable へ上書きしてから表を描画する（Cursor Bugbot
-    # 指摘・PR #1088: has_invalid_lines の判定を render() 後に行うと、
+    # status を undeterminable へ上書きしてから表を描画する
+    # （has_invalid_lines の判定を render() 後に行うと、
     # Markdown 表の「判定」列には不正行検出前に確定した中央値・比率つきの
     # "ok" がそのまま残ってしまい、Phase D がその表をそのまま perf record
     # へコピーする経路で「判定不能」の情報が失われる fail-open になる）。

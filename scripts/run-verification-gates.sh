@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 #
 # AI 自律メンテナンス検証ゲート（`docs/spec/04-requirements.md` の「検証済み AI 自律
-# メンテナンス検証ゲート」節〈前提条件節、2026-08-07 時点 L34〉、REQ-1 非機能要件
-# 「CI/CD への統合」節「REQ-3〜REQ-6 のガードレール（build/test/clippy/bench）は CI 上で
-# 自動実行可能な構成とすること」〈2026-08-07 時点 L292〉）を実行する単一ソース
-# （TASK-6.1c・docs/spec/05-tasks.md、イシュー #199）。行番号は spec 更新で変動しうるため
-# 節見出しを一次の参照点とする。
+# メンテナンス検証ゲート」節〈前提条件節〉、REQ-1 非機能要件「CI/CD への統合」節
+# 「REQ-3〜REQ-6 のガードレール（build/test/clippy/bench）は CI 上で自動実行可能な構成と
+# すること」）を実行する単一ソース（TASK-6.1c・docs/spec/05-tasks.md、イシュー #199）。
+# 節見出しを一次の参照点とする（行番号は spec 更新で変動しうる）。
 #
 # 4 ゲートの定義（spec 準拠）:
 #   1. build  : `cargo build`（型検査）
@@ -15,22 +14,22 @@
 #               REQ-3 注記・docs/guardrail-self-repair-cli.md 1.4 節）
 #
 # 既存 test ジョブ（ci.yml。`cargo test --workspace --all-features`・debug ビルド）とは
-# 責務が異なる点に注意する: 本スクリプトの test サブコマンドは spec のゲート定義どおり
-# `--release` を使う（回帰テスト・数値精度検証。debug ビルドでは大規模ストレスケースの
-# 実行時間が過大になるテストが既に release 実行を前提としている。coding-rust.md）。
+# 責務が異なる: 本スクリプトの test サブコマンドは spec のゲート定義どおり `--release` を
+# 使う（回帰テスト・数値精度検証。大規模ストレスケースは debug ビルドだと実行時間が過大に
+# なり、既に release 実行を前提としている。coding-rust.md）。
 #
 # bench ゲートは `crates/backend-cpu/examples/gemm_bench.rs`（bench-harness 計測プロトコル・
 # 決定的シード 0xC0FFEE・warmup/iters 20/20。TASK-8.1）を実ワークロードとして使う。CPU
-# バックエンドのみが対象で CUDA/Metal の bench example は実機必須のため対象外とする
-# （Linux CI runner〈GitHub ホステッド〉で実行可能な範囲に限定）。`guardrail check` 自身が 4 ゲートを
-# 起動して baseline 比較・劣化率閾値判定を行う結線（#103 残スコープ・TASK-8.2）は本スクリプト
-# の範囲外であり、本スクリプトは「CI ジョブとして実行可能にする」導線に留める。
+# バックエンドのみが対象で、CUDA/Metal の bench example は実機必須のため対象外（Linux CI
+# runner〈GitHub ホステッド〉で実行可能な範囲に限定）。`guardrail check` 自身が 4 ゲートを
+# 起動して baseline 比較・劣化率閾値判定を行う結線（#103 残スコープ・TASK-8.2）は範囲外で、
+# 本スクリプトは「CI ジョブとして実行可能にする」導線に留める。
 #
 # 呼び出し元:
 #   - .github/workflows/ci.yml の verification-gates ジョブ（self-test → build → test →
-#     clippy の順で呼ぶ。PR/push 契機。実行時間の都合上 bench は含めない）
+#     clippy の順。PR/push 契機。実行時間の都合上 bench は含めない）
 #   - .github/workflows/verification-gate-bench.yml（schedule／workflow_dispatch 契機で
-#     bench サブコマンドのみを呼ぶ。#148〈TASK-6.1b〉の schedule 定期実行と衝突しないよう
+#     bench サブコマンドのみ。#148〈TASK-6.1b〉の schedule 定期実行と衝突しないよう
 #     独立 workflow ファイルに隔離している）
 #   - Makefile の verification-gates／verification-gate-bench ターゲット（CI と同一判定を
 #     ローカル再現）

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
 # ROCm「非搭載」であることを fail-closed で検査する単一ソース（イシュー #3154）。
+# `scripts/check-cuda-toolkit-absent.sh` と同型。
 #
 # 背景: backend-rocm は libloading による動的ロード（ビルド時リンクなし）を採用しており、
 # 「ROCm 非搭載環境でもビルド・テストが成立する」契約である
 # （docs/backend-rocm-hip-ffi-decision.md §1・§4）。runner に ROCm が導入されると
-# この契約の検証が暗黙に消えるため、本スクリプトで非搭載自体を機械検査する。
-# scripts/check-cuda-toolkit-absent.sh と同型（同一方針）。
+# この契約の検証が暗黙に消えるため、非搭載自体を機械検査する。
 #
 # 呼び出し元:
 #   - .github/workflows/ci.yml の build-no-cuda-toolkit ジョブ（self-test → assert）

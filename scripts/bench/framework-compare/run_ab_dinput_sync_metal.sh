@@ -1,32 +1,27 @@
 #!/usr/bin/env bash
-# イシュー #1563: Metal `Op::LinearResident` VJP の d_weight（encode-
-# only）を d_input（`gemm_resident_lhs`。同期点を持つ）より前へ移し、
-# 同じ層の d_weight コマンドを d_input の同期点へ合流させた変更
-# （層内合流。`docs/backend-metal-command-batching-design.md` §7.4）の
-# framework-compare train A/B。
+# イシュー #1563: Metal `Op::LinearResident` VJP の d_weight（encode-only）を d_input
+# （`gemm_resident_lhs`。同期点を持つ）より前へ移し、同じ層の d_weight コマンドを d_input の
+# 同期点へ合流させる変更（層内合流。`docs/backend-metal-command-batching-design.md` §7.4）
+# の framework-compare train A/B。
 #
-# before = 本ブランチのベース（origin/main。#1563 適用前）、after = 本
-# ブランチ（`crates/*/src` は評価対象コミットと同一）を、それぞれ別
-# ツリーへ展開した `crates/facade` への `[patch.crates-io.fandhe-ai]`
-# path patch で 2 本の `bench-fandhe` バイナリとしてビルドし、5 round・
-# run 単位で起動順を反転しながら交互実行する（CUDA 版 #1560
-# `run_ab_resident_grad_cuda.sh` の Metal 移植。nvidia-smi → pmset -g
-# therm、`--device cuda` → `--device metal` に置換）。
+# before = 本ブランチのベース（origin/main。#1563 適用前）、after = 本ブランチ（`crates/*/src` は評価対象コミットと同一）を、
+# それぞれ別ツリーへ展開した `crates/facade` への `[patch.crates-io.fandhe-ai]` path patch で
+# 2 本の `bench-fandhe` バイナリとしてビルドし、5 round・run 単位で起動順を反転しながら
+# 交互実行する（`run_ab_resident_grad_cuda.sh` の Metal 版。nvidia-smi → pmset -g therm、
+# `--device cuda` → `--device metal`）。
 #
 # `[patch]` は本スクリプトの CLI 引数（`--config`）としてのみ与え、
-# `scripts/bench/framework-compare/Cargo.toml`／`Cargo.lock`／
-# `.cargo/config.toml` へはコミットしない（deps-policy.md 第 9 区分は
-# registry 取得元のみを許容するため）。`Cargo.lock` は
-# `bench_fandhe_lock_restore.sh` の共有ヘルパーで退避・EXIT trap 復元する。
+# `scripts/bench/framework-compare/Cargo.toml`／`Cargo.lock`／`.cargo/config.toml` へは
+# コミットしない（deps-policy.md 第 9 区分は registry 取得元のみを許容するため）。
+# `Cargo.lock` は `bench_fandhe_lock_restore.sh` の共有ヘルパーで退避・EXIT trap 復元する。
 #
 # 呼び出し例（M4 Max 実機。ユーザー承認・別セッション）:
 #   AB_BEFORE_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1563-before/crates/facade \
 #   AB_AFTER_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1563-after/crates/facade \
 #     bash run_ab_dinput_sync_metal.sh 1563
 #
-# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ
-# 記録・非 0 終了。security.md A08）。専有ゲートは設けず record_only
-# 運用（イシュー #1519 系のユーザー指示に従う）。
+# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ記録・非 0 終了。
+# security.md A08）。専有ゲートは設けず record_only 運用（#1519 系のユーザー指示）。
 set -u
 cd "$(dirname "$0")"
 # shellcheck source=./bench_fandhe_lock_restore.sh
@@ -78,8 +73,7 @@ ANY_FAILED=0
 # `run_train` の出力先（bench-common が `OpenOptions::append(true)` で
 # 書き込む）を実行開始時に必ず空へ初期化する。append 方式のため、
 # 中断後の再実行や同一ラベルでの再実行があると過去の計測行が残存し、
-# `compare_gemm_ab.py` の「各セルちょうど 5 件」検証が判定不能になる
-# （`run_ab_resident_grad_cuda.sh` と同型の codex-review 指摘対応）。
+# `compare_gemm_ab.py` の「各セルちょうど 5 件」検証が判定不能になる。
 for _reset_arm in before after; do
   for _reset_suffix in train phases; do
     : > "$OUT/results-${_reset_arm}-${LABEL}-${_reset_suffix}.jsonl"
@@ -172,15 +166,14 @@ pmset -g therm >"$OUT/pmset_therm_after-${LABEL}.txt" 2>&1 || true
 
 # 事前登録した受け入れ契約は reuse のみを必須判定とする（train reuse の
 # `step_total` が主ゲート。fresh は対照／参考。`--modes reuse` を明示し、
-# fresh 参考行が必須判定へ混入するのを防ぐ。#1560 と同型）。この呼び出し
+# fresh 参考行が必須判定へ混入するのを防ぐ）。この呼び出し
 # の終了コード（0=非後退・2=判定不能・3=後退）を保存し、非 0 終了を
 # `ANY_FAILED` へ反映してスクリプト全体の終了コードへ伝播させる。
 # `--require-checksum-exact` を明示指定する: 事前登録規則は reuse セルの
 # checksum 完全一致（`checksum_exact_match`）を必須としているが、
 # `compare_gemm_ab.py` は複合誤差判定（`checksum_composite_match`）のみを
 # 終了コードへ反映する既定契約のため、これを付けない限り checksum 不一致
-# でも性能比が threshold 内なら成功扱いになってしまう（#1560 と同型の
-# codex-review [P1] 指摘対応）。`--phases`（nargs=2）の直後に
+# でも性能比が threshold 内なら成功扱いになってしまう。`--phases`（nargs=2）の直後に
 # `--require-checksum-exact` を置くと argparse が誤消費するため、フラグ系
 # を先に並べ `--phases` を最後（ファイル引数の直前）に置く。
 python3 compare_gemm_ab.py --device metal --task train --threshold 1.00 --per-run --modes reuse \

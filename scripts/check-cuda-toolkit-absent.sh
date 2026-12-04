@@ -25,21 +25,16 @@
 # サブコマンド:
 #   probe      非搭載なら exit 0・搭載なら exit 1（メッセージなし。Makefile のスキップ分岐用）
 #   assert     搭載を検出したら検出内容を明示して exit 1（CI 用 fail-closed）
-#   self-test  検査ロジック自体の退行検出。偽 nvcc・偽 ldconfig をスタブ注入し「搭載」判定に
-#              なること／全注入変数を「存在しない」値に固定し「非搭載」判定になることを検証する
-#              （実環境の toolkit 有無に依存しないヘルメティックな self-test）。加えて、
-#              先頭行でマッチしつつパイプバッファ（既定 64KiB）超の出力を続ける偽 ldconfig
-#              スタブでも「搭載」判定になることを検証し、grep -q とパイプ経由読み取りの
-#              組み合わせによる pipefail 誤検知（Bugbot 指摘・PR #249 / イシュー #35）の
-#              再発を防ぐ。さらに CUDA_ROOT_GLOBS のディレクトリスキャン検出と
-#              CUDA_HOME・CUDA_PATH 環境変数検出のそれぞれについても陽性系（実在ディレクトリ
-#              を指す場合に「搭載」判定になること）を検証し、この 2 分岐が他分岐の無効化のみで
-#              素通りしないようにする（Bugbot 指摘・PR #249 / イシュー #35）。加えて、
-#              ldconfig 出力が libcudart.so のみを含み libnvrtc.so を含まないケースでも
-#              単独で「搭載」判定になることを検証し、libcudart.so 検出分岐（detect_toolkit
-#              内の 4 検出カテゴリの 1 つ）が libnvrtc.so 分岐の陽性のみに隠れて未検証のまま
-#              退行しないようにする（Bugbot 指摘・PR #249 / イシュー #35、review comment
-#              3728427431）
+#   self-test  検査ロジック自体の退行検出（実環境の toolkit 有無に依存しないヘルメティックな検証）:
+#              - 偽 nvcc・偽 ldconfig をスタブ注入すると「搭載」判定、全注入変数を「存在しない」値に
+#                固定すると「非搭載」判定になる
+#              - 先頭行でマッチしつつパイプバッファ（既定 64KiB）超の出力を続ける偽 ldconfig でも
+#                「搭載」判定になる（grep -q とパイプ経由読み取りの組み合わせによる pipefail 誤検知の防止）
+#              - CUDA_ROOT_GLOBS のディレクトリスキャン検出と CUDA_HOME・CUDA_PATH 環境変数検出は、
+#                それぞれ陽性系（実在ディレクトリを指すと「搭載」判定）を単独で検証し、他分岐の無効化のみで
+#                素通りしないようにする
+#              - ldconfig 出力が libcudart.so のみで libnvrtc.so を含まない場合も単独で「搭載」判定に
+#                なる（detect_toolkit の 4 検出カテゴリの 1 つが libnvrtc.so 分岐の陽性に隠れない）
 #
 # 環境変数（self-test 用の注入ポイント。通常運用では既定値のまま使う）:
 #   NVCC_BIN         nvcc コマンド名／パス（既定: nvcc）
@@ -154,9 +149,7 @@ self_test() {
   fi
 
   # (b2) libcudart.so のみを出力する偽 ldconfig スタブを注入 → 「搭載」判定になること
-  # （libnvrtc.so は含めず、libcudart.so 検出分岐単独の陽性を検証する。この分岐は
-  # (b) の libnvrtc.so 陽性の裏で一度も単独検証されていなかった。Bugbot 指摘・
-  # PR #249 / イシュー #35、review comment 3728427431）
+  # （libnvrtc.so は含めず、libcudart.so 検出分岐単独の陽性を検証する）
   local fake_ldconfig_cudart="${tmpdir}/ldconfig-cudart"
   printf '#!/bin/sh\necho "\tlibcudart.so.12 (libc6,x86-64) => /fake/libcudart.so.12"\n' >"${fake_ldconfig_cudart}"
   chmod +x "${fake_ldconfig_cudart}"
@@ -181,8 +174,7 @@ self_test() {
   # 超える大量の埋め草行を出力する偽 ldconfig スタブを注入 → 「搭載」判定になること。
   # `echo ... | grep -q` のような形（本スクリプトでは here-string 化済み）は
   # grep が先頭でマッチして即終了し、埋め草行を書き切る前に上流が SIGPIPE で
-  # 打ち切られると pipefail 下で誤って「非搭載」判定になりうる退行を検出する
-  # （Bugbot 指摘・PR #249 / イシュー #35）。
+  # 打ち切られると pipefail 下で誤って「非搭載」判定になりうる退行を検出する。
   local fake_ldconfig_large="${tmpdir}/ldconfig-large"
   {
     printf '#!/bin/sh\n'
@@ -207,7 +199,7 @@ self_test() {
 
   # (e) 実在する一時ディレクトリを CUDA_ROOT_GLOBS に注入 → 「搭載」判定になること
   # （nvcc・ldconfig・CUDA_HOME・CUDA_PATH は全て「存在しない」値に固定し、この分岐単独の
-  # 検出を検証する。Bugbot 指摘・PR #249 / イシュー #35）
+  # 検出を検証する）
   local fake_cuda_root="${tmpdir}/cuda-root"
   mkdir -p "${fake_cuda_root}"
   if (NVCC_BIN="/nonexistent-nvcc" LDCONFIG_BIN="/nonexistent-ldconfig" CUDA_ROOT_GLOBS="${fake_cuda_root}" \
@@ -220,7 +212,7 @@ self_test() {
 
   # (f) 実在する一時ディレクトリを CUDA_HOME・CUDA_PATH に注入 → 「搭載」判定になること
   # （nvcc・ldconfig・CUDA_ROOT_GLOBS は全て「存在しない」値に固定し、この分岐単独の
-  # 検出を検証する。Bugbot 指摘・PR #249 / イシュー #35）
+  # 検出を検証する）
   local fake_cuda_home="${tmpdir}/cuda-home"
   mkdir -p "${fake_cuda_home}"
   if (NVCC_BIN="/nonexistent-nvcc" LDCONFIG_BIN="/nonexistent-ldconfig" CUDA_ROOT_GLOBS="/nonexistent-cuda-root-*" \

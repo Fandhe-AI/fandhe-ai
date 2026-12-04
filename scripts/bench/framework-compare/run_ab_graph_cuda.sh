@@ -1,32 +1,28 @@
 #!/bin/bash
-# イシュー #1350: 学習 step の CUDA Graph capture 経路（#1349・`--graph`）
-# 有無の GB10 実践規模 A/B 計測。3 状態（off/stream-only/on）を同一
-# バイナリで交互起動する（`run_ab_managed_cuda.sh` の 2 状態版を拡張）。
+# イシュー #1350: 学習 step の CUDA Graph capture 経路（`--graph`）有無の GB10 実践規模
+# A/B 計測。3 状態（off/stream-only/on）を同一バイナリで交互起動する
+# （`run_ab_managed_cuda.sh` の 2 状態版を拡張）。
 #
-# `bench-fandhe` は既定ビルド（`graph-step` feature 無効）では `--graph`
-# を常に MEASURE_ERROR で拒否する。`cuda_graph_step_mode`/
-# `cuda_graph_step_stats` API は crates.io 公開版 `fandhe-ai =0.15.0`
-# （v0.15.0 ピン更新。#1487 の `=0.8.0` 時点から既に収録済み）に
-# 収録済みだが、feature 分岐自体は挙動不変のまま
-# 維持されている（`bench-fandhe/src/main.rs` dispatch 参照）。本スクリプトは
-# `graph-step` feature を有効化し、かつ `AB_PATCH_FACADE_PATH`（未リリース
-# の HEAD `crates/facade` への path patch。deps-policy.md 第 9 区分は
-# registry 取得元のみを許容するため、この patch は本スクリプトの CLI
-# 引数としてのみ与え、`scripts/bench/framework-compare/Cargo.toml`／
-# `.cargo/config.toml` へはコミットしない）を要求する。
+# `bench-fandhe` は既定ビルド（`graph-step` feature 無効）では `--graph` を常に
+# MEASURE_ERROR で拒否する。`cuda_graph_step_mode`/`cuda_graph_step_stats` API は
+# 公開版 `fandhe-ai =0.15.0` に収録済みで、feature 分岐は挙動不変（`bench-fandhe/src/main.rs`
+# dispatch 参照）。本スクリプトは `graph-step` feature を有効化し、かつ
+# `AB_PATCH_FACADE_PATH`（未リリースの HEAD `crates/facade` への path patch）を要求する。
+# deps-policy.md 第 9 区分は registry 取得元のみを許容するため、この patch は CLI 引数
+# としてのみ与え、`scripts/bench/framework-compare/Cargo.toml`／`.cargo/config.toml` へは
+# コミットしない。
 #
-# `stream-only` 状態は API setter からは選べない（`fandhe_ai_backend_
-# cuda::graph` モジュール冒頭コメントの契約: setter を呼ぶと環境変数が
-# 以後無視される）ため、`bench-fandhe` プロセス起動前に
-# `FANDHE_AI_CUDA_GRAPH_STEP=stream-only` を export する（`off`/`on` の
-# 起動では未設定のまま）。
+# `stream-only` 状態は API setter からは選べない（`fandhe_ai_backend_cuda::graph`
+# モジュール冒頭コメントの契約: setter を呼ぶと環境変数が以後無視される）ため、
+# `bench-fandhe` 起動前に `FANDHE_AI_CUDA_GRAPH_STEP=stream-only` を export する
+# （`off`/`on` の起動では未設定のまま）。
 #
 # 呼び出し例（GB10 実機。ユーザー承認・別セッション）:
 #   AB_PATCH_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1350/crates/facade \
 #     bash run_ab_graph_cuda.sh head-abc1234
 #
-# 出力は run_ab_managed_cuda.sh と同じ「失敗を捏造しない」方針
-# （skipped ログへ記録。security.md A08）。
+# 出力は run_ab_managed_cuda.sh と同じ「失敗を捏造しない」方針（skipped ログへ記録。
+# security.md A08）。
 set -u
 cd "$(dirname "$0")"
 

@@ -9,23 +9,18 @@
 #   - 2 層目（REQ-5）: `expected_verdict_after_exclusions` による除外リスト適用後・
 #     本番相当経路の検証。CLI ではなく回帰テスト側が担う。
 # テスト実体（TASK-4.2b/4.3a/5.3a/5.3b/5.4a/5.4b。イシュー #110/#115/#126/#127/#129/#130）
-# は既にマージ済みであり、本スクリプトはそれらを「push/PR 契機の CI ジョブ」として
-# 一括実行する導線を新設する（テストの追加ではない）。
+# を、本スクリプトが push/PR 契機の CI ジョブとして一括実行する。
 #
 # 呼び出し元:
-#   - .github/workflows/ci.yml の guardrail-regression ジョブ（self-test → layer1 → layer2
-#     の順で呼ぶ）
+#   - .github/workflows/ci.yml の guardrail-regression ジョブ（self-test → layer1 → layer2 の順）
 #   - Makefile の guardrail-regression ターゲット（CI と同一判定をローカル再現）
-#   - #148（TASK-6.1b・schedule 定期実行）が再利用する想定の単一ソース（本イシューでは
-#     schedule 自体は追加しない）
+#   - .github/workflows/guardrail-regression-schedule.yml（schedule 定期実行。TASK-6.1b・#148）
 #
 # サブコマンド:
 #   self-test  2 層検証を構成するテストファイル・fixture の存在を fail-closed 検証する
 #              （テストの無言削除・リネームによる検証の空洞化を検知。cargo 不要）
-#   layer1     `cargo test -p guardrail --locked` で 1 層目（REQ-4・判定器単体）のテストを
-#              実行する
-#   layer2     `cargo test -p guardrail --locked` で 2 層目（REQ-5・除外適用後）のテストを
-#              実行する
+#   layer1     `cargo test -p guardrail --locked` で 1 層目（REQ-4・判定器単体）のテストを実行する
+#   layer2     `cargo test -p guardrail --locked` で 2 層目（REQ-5・除外適用後）のテストを実行する
 #   all        self-test → layer1 → layer2 を直列実行する
 #
 # スコープ外（out-of-scope-tracking.md に従いイシュー #146 へ記録）:
@@ -106,7 +101,7 @@ cmd_layer1() {
   echo "1 層目（REQ-4・判定器単体）: guardrail eval の見逃し率 0%・誤検知率 30% 以下を検証"
   # --test 引数は LAYER1_TESTS（単一ソース）から生成する。ハードコードすると
   # LAYER1_TESTS への追加が実行対象に反映されず、self-test は green のまま
-  # 新規テストが未実行になる（Bugbot 指摘・#147）。
+  # 新規テストが未実行になる。
   local test_args=()
   for name in "${LAYER1_TESTS[@]}"; do
     test_args+=(--test "${name}")

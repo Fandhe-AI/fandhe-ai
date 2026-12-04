@@ -1,32 +1,28 @@
 #!/usr/bin/env bash
-# イシュー #1560: CUDA resident weight 勾配経路（#1559 実装。
-# `BackendOps::gemm_fp32_strict_into`／`_tracked` の CUDA オーバーライド
-# による `DeviceParamStore::step` 内 weight 勾配 upload_into 排除）の
-# framework-compare train A/B。
+# イシュー #1560: CUDA resident weight 勾配経路（`BackendOps::gemm_fp32_strict_into`／
+# `_tracked` の CUDA オーバーライドによる `DeviceParamStore::step` 内 weight 勾配
+# upload_into 排除）の framework-compare train A/B。
 #
-# before = #1559 マージ直前の main（`gemm_fp32_strict_into` の CUDA
-# 実装なし・既定 `Unsupported` フォールバック経由）、after = 本ブランチ
-# （`crates/*/src` は評価対象コミットと同一）を、それぞれ別ツリーへ展開
-# した `crates/facade` への `[patch.crates-io.fandhe-ai]` path patch で
-# 2 本の `bench-fandhe` バイナリとしてビルドし、5 round・run 単位で
-# 起動順を反転しながら交互実行する（Metal 版 #1555
-# `docs/perf/logs/train-resident-grad-metal-1555/ab/run_ab_1555.sh` の
-# CUDA 移植。pmset/uptime → nvidia-smi/uptime、`--device metal` →
-# `--device cuda` に置換）。
+# before = #1559 マージ直前の main（`gemm_fp32_strict_into` の CUDA 実装なし・既定
+# `Unsupported` フォールバック経由）、after = 本ブランチ（`crates/*/src` は評価対象コミット
+# と同一）を、それぞれ別ツリーへ展開した `crates/facade` への
+# `[patch.crates-io.fandhe-ai]` path patch で 2 本の `bench-fandhe` バイナリとして
+# ビルドし、5 round・run 単位で起動順を反転しながら交互実行する
+# （Metal 版 `docs/perf/logs/train-resident-grad-metal-1555/ab/run_ab_1555.sh` の CUDA 版。
+# pmset/uptime → nvidia-smi/uptime、`--device metal` → `--device cuda`）。
 #
 # `[patch]` は本スクリプトの CLI 引数（`--config`）としてのみ与え、
-# `scripts/bench/framework-compare/Cargo.toml`／`Cargo.lock`／
-# `.cargo/config.toml` へはコミットしない（deps-policy.md 第 9 区分は
-# registry 取得元のみを許容するため）。`Cargo.lock` は
-# `bench_fandhe_lock_restore.sh` の共有ヘルパーで退避・EXIT trap 復元する。
+# `scripts/bench/framework-compare/Cargo.toml`／`Cargo.lock`／`.cargo/config.toml` へは
+# コミットしない（deps-policy.md 第 9 区分は registry 取得元のみを許容するため）。
+# `Cargo.lock` は `bench_fandhe_lock_restore.sh` の共有ヘルパーで退避・EXIT trap 復元する。
 #
 # 呼び出し例（GB10 実機。ユーザー承認・別セッション）:
 #   AB_BEFORE_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1560-before/crates/facade \
 #   AB_AFTER_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1560-after/crates/facade \
 #     bash run_ab_resident_grad_cuda.sh 1560
 #
-# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ
-# 記録・非 0 終了。security.md A08）。
+# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ記録・非 0 終了。
+# security.md A08）。
 set -u
 cd "$(dirname "$0")"
 # shellcheck source=./bench_fandhe_lock_restore.sh
@@ -78,8 +74,7 @@ ANY_FAILED=0
 # `run_train` の出力先（bench-common が `OpenOptions::append(true)` で
 # 書き込む）を実行開始時に必ず空へ初期化する。append 方式のため、
 # 中断後の再実行や同一ラベルでの再実行があると過去の計測行が残存し、
-# `compare_gemm_ab.py` の「各セルちょうど 5 件」検証が判定不能になる
-# （codex-review [P2] / Cursor Bugbot 指摘）。
+# `compare_gemm_ab.py` の「各セルちょうど 5 件」検証が判定不能になる。
 for _reset_arm in before after; do
   for _reset_suffix in train phases; do
     : > "$OUT/results-${_reset_arm}-${LABEL}-${_reset_suffix}.jsonl"
@@ -172,25 +167,19 @@ done
 echo "phases: $(uptime)" | tee -a "$OUT/uptime-${LABEL}.log"
 nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits >"$OUT/nvidia-smi-after-${LABEL}.txt" 2>&1 || true
 
-# 事前登録した受け入れ契約は reuse のみを必須判定とする（cuda の
-# ゲート出力は reuse 想定・fresh は対照/参考。`--modes reuse` を
-# 明示し、fresh 参考行が必須判定へ混入するのを防ぐ。codex-review
-# [P2] 指摘）。この呼び出しの終了コード（0=非後退・2=判定不能・
-# 3=後退）を保存し、非 0 終了を `ANY_FAILED` へ反映してスクリプト
-# 全体の終了コードへ伝播させる（codex-review [P1] 指摘: 計測プロセス
-# 自体が成功していても、必須の A/B 判定失敗を検出できなければならない）。
-# `--require-checksum-exact` を明示指定する: 事前登録規則は reuse セルの
-# checksum 完全一致（`checksum_exact_match`）を必須としているが、
-# `compare_gemm_ab.py` は複合誤差判定（`checksum_composite_match`）のみを
-# 終了コードへ反映する既定契約のため、これを付けない限り
-# checksum 不一致でも性能比が threshold 内なら成功扱いになってしまう
-# （codex-review [P1] 指摘。PR #1655）。フラグは opt-in のため既存呼び出し
-# （複合判定のみで足りる用途）の契約は変えない。`--phases`（nargs=2）の
-# 直後に `--require-checksum-exact` を置くと、argparse がこれを
-# `--phases` の 2 個目の値として消費しようとして
-# `argument --phases: expected 2 arguments` で失敗し reuse 側の判定
-# 自体が実行されない（Cursor Bugbot High 指摘。PR #1655）。フラグ系を
-# 先に並べ `--phases` を最後（ファイル引数の直前）に置くことで解消する。
+# 事前登録した受け入れ契約は reuse のみを必須判定とする（cuda のゲート出力は reuse 想定・
+# fresh は対照/参考）。`--modes reuse` を明示し、fresh 参考行が必須判定へ混入するのを防ぐ。
+# この呼び出しの終了コード（0=非後退・2=判定不能・3=後退）を保存し、非 0 終了を
+# `ANY_FAILED` へ反映してスクリプト全体の終了コードへ伝播させる（計測プロセス自体が
+# 成功していても、必須の A/B 判定失敗を検出できなければならない）。
+# `--require-checksum-exact` を明示指定する: 事前登録規則は reuse セルの checksum 完全一致
+# （`checksum_exact_match`）を必須とするが、`compare_gemm_ab.py` は既定では複合誤差判定
+# （`checksum_composite_match`）のみを終了コードへ反映するため、付けないと checksum 不一致でも
+# 性能比が threshold 内なら成功扱いになる。フラグは opt-in で、複合判定のみで足りる用途の
+# 契約は変えない。`--phases`（nargs=2）の直後に `--require-checksum-exact` を置くと、
+# argparse が `--phases` の 2 個目の値として消費しようとして
+# `argument --phases: expected 2 arguments` で失敗し reuse 側の判定自体が実行されないため、
+# フラグ系を先に並べ `--phases` を最後（ファイル引数の直前）に置く。
 python3 compare_gemm_ab.py --device cuda --task train --threshold 1.00 --per-run --modes reuse \
   --require-checksum-exact --phases \
   "$OUT/results-before-${LABEL}-phases.jsonl" "$OUT/results-after-${LABEL}-phases.jsonl" \

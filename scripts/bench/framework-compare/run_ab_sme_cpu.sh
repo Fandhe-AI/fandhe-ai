@@ -62,7 +62,7 @@ AFTER_FACADE="$AB_AFTER_FACADE_PATH"
 # （N=512/1024/2048）は `compare_gemm_ab.py --device cpu` の入力契約と
 # 一致させてあり、metal（512/1024/2048/4096）・cuda（1024/2048/4096）
 # では 4096 セルが必ず欠落して非後退判定が成立しないため、cpu 以外は
-# fail-closed で拒否する（PR #2016 codex-review 指摘）。
+# fail-closed で拒否する。
 DEVICE=${AB_DEVICE:-cpu}
 case "$DEVICE" in
   cpu) ;;
@@ -172,7 +172,7 @@ run_pair() { # run_pair <round> <task> <mode> [size]
 LOAD_GATE=${AB_LOAD_GATE:-8.0}
 # RULE.txt が正式系列の条件とする閾値は 8.0 固定。AB_LOAD_GATE で緩和した系列は
 # 「通過」と記録せず、適用閾値とともに参考系列（reference）としてログへ明記する
-# （PR #2016 codex-review 指摘。事前登録規則とログの通過判定を一致させる）。
+# （事前登録規則とログの通過判定を一致させる）。
 RULE_LOAD_GATE=8.0
 if [[ ! "$LOAD_GATE" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   echo "error: AB_LOAD_GATE must be numeric (got: $LOAD_GATE)" >&2
@@ -229,8 +229,7 @@ for run_i in $(seq 1 "$ROUNDS"); do
 done
 
 # 比較レポート・エラーログの名前にも LABEL を含め、別 LABEL の再実行が前系列の
-# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持。
-# PR #2016 codex-review 指摘）
+# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持）
 for task in gemm train infer; do
   python3 compare_gemm_ab.py --device "$DEVICE" --task "$task" --threshold 1.00 --per-run \
     --require-checksum-exact \

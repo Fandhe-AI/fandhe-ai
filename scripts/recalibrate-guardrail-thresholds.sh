@@ -1,44 +1,38 @@
 #!/usr/bin/env bash
 #
 # TASK-4.3b（イシュー #116）: v2 baseline
-# （crates/guardrail/tests/fixtures/labeled-changes/baseline。tensor-core/autodiff
-# 自作コア上のミニ MLP）に対する候補閾値の再実測を再現するための手順スクリプト。
+# （crates/guardrail/tests/fixtures/labeled-changes/baseline。tensor-core/autodiff 自作コア上の
+# ミニ MLP）に対する候補閾値の再実測を再現するための手順スクリプト。
 #
 # 呼び出し元: 人間・runtime-builder が手動で実行する（CI・Makefile には組み込まない。
-# defect-injected な change.patch を実際に適用してビルド・テストする経路のため、
-# 通常 CI ジョブに混入させない。ci.md・coding-rust.md の「実機依存分離」と同じ
-# 精神を「欠陥注入テストデータの実行分離」に適用したもの）。
+# defect-injected な change.patch を実際に適用してビルド・テストする経路のため、通常 CI ジョブに
+# 混入させない。ci.md・coding-rust.md の「実機依存分離」と同じ精神）。
 #
-# 再実測の対象範囲（悉皆ではない。docs/guardrail-threshold-recalibration.md
-# 「再実測の対象範囲」節・docs/guardrail-recalibration/v2-measured-signals.json
-# 「not_remeasured」節に理由を記録済み）:
+# 再実測の対象範囲（悉皆ではない。docs/guardrail-threshold-recalibration.md「再実測の対象範囲」節・
+# docs/guardrail-recalibration/v2-measured-signals.json「not_remeasured」節に理由を記録済み）:
 #   - G4-large-comment-refactor: lines_changed（`git diff --numstat` のみ。build 不要）
-#   - D3-redundant-calc:         bench_median_pct（baseline 版・パッチ適用版を
-#                                 各 5 回計測し中央値の変化率を採る。REQ-4「5 回
-#                                 以上」・.claude/rules/coding-rust.md「5 回計測の
-#                                 中央値」に準拠）
+#   - D3-redundant-calc:         bench_median_pct（baseline 版・パッチ適用版を各 5 回計測し
+#                                 中央値の変化率を採る。REQ-4「5 回以上」・
+#                                 .claude/rules/coding-rust.md「5 回計測の中央値」に準拠）
 #   - D2-private-method:         build_ok（gate spot-check。cargo build の失敗を確認）
-#   - D1-relu-sigmoid-swap:      test_ok（gate spot-check。cargo build 成功・
-#                                 cargo test 失敗を確認）
-# 他 11 件（D4/D5/G1/G2/G3/G5/S1〜S5）はゲート判定（ブール条件）または
-# v1 実測で十分なマージンを持つベンチ改善側であり、候補閾値の合否を左右しない
-# ため本スクリプトでは再実測しない。TASK-4.4（ベンチ計測モジュール）が
-# 悉皆再実測の担当範囲。
+#   - D1-relu-sigmoid-swap:      test_ok（gate spot-check。cargo build 成功・cargo test 失敗を確認）
+# 他 11 件（D4/D5/G1/G2/G3/G5/S1〜S5）はゲート判定（ブール条件）または v1 実測で十分なマージンを
+# 持つベンチ改善側であり、候補閾値の合否を左右しないため再実測しない。TASK-4.4（ベンチ計測
+# モジュール）が悉皆再実測の担当範囲。
 #
 # セキュリティ（A03。.claude/rules/security.md）: change_id は
-# crates/guardrail/src/eval/dataset.rs::is_valid_change_id と同一の文字クラス
-# 契約（[A-Za-z0-9._-]+・64 字以内）を満たす固定リテラルのみを扱う（本スクリプトは
-# 外部入力を change_id として受け取らない）。baseline のコピー・パッチ適用は
-# すべて $WORKDIR（mktemp -d で作成した一時ディレクトリ）内に限定する。
+# crates/guardrail/src/eval/dataset.rs::is_valid_change_id と同一の文字クラス契約
+# （[A-Za-z0-9._-]+・64 字以内）を満たす固定リテラルのみを扱う（外部入力を change_id として
+# 受け取らない）。baseline のコピー・パッチ適用はすべて $WORKDIR（mktemp -d で作成した
+# 一時ディレクトリ）内に限定する。
 #
 # 使い方:
 #   bash scripts/recalibrate-guardrail-thresholds.sh
 #
-# 出力: $WORKDIR のパスと各シグナルの実測値を標準出力に表示する（記録は
-# 呼び出し側が docs/guardrail-recalibration/v2-measured-signals.json へ
-# 手動で反映する。本スクリプトは JSON を自動生成しない = 出力を無検証で
-# コミットしない。.claude/rules/security.md A08「取り込み判断の根拠を
-# 追跡可能にする」と同じ理由で、実測結果は人間の目視確認を経てから記録する）。
+# 出力: $WORKDIR のパスと各シグナルの実測値を標準出力に表示する。記録は呼び出し側が
+# docs/guardrail-recalibration/v2-measured-signals.json へ手動で反映する（JSON を自動生成
+# せず、出力を無検証でコミットしない。security.md A08「取り込み判断の根拠を追跡可能にする」
+# と同じ理由で、人間の目視確認を経てから記録する）。
 
 set -euo pipefail
 
