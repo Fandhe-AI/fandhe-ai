@@ -1,26 +1,20 @@
-//! 受け入れ条件「NLLLoss／KLDivLoss の forward／backward が数値微分と
-//! 一致する」を直接検証する統合テスト（イシュー #1738。親イシュー
-//! #1609「損失関数の拡張」。`nn_bce_loss.rs`〈イシュー #1737〉と同型
-//! 構成）。
+//! 受け入れ条件「NLLLoss／KLDivLoss の forward／backward が数値微分と一致する」を直接検証する
+//! 統合テスト（`nn_bce_loss.rs` と同型構成）。
 //!
-//! - forward: 解析値突合（手計算 `f64` 定数。`docs/compat-api-scope.md`
-//!   §1.2 の数式を用いる。torch 等はリポ・CI へ持ち込まない）。
-//! - `matmul → log_softmax → nll_loss` と `matmul → cross_entropy_loss`
-//!   の loss・`x.grad` が REQ-2 複合判定（相対誤差 1e-3 未満 または
-//!   絶対誤差 1e-5 未満）で一致することを `Tape::backward` を通した
-//!   実際の連鎖律で確認する（計画 §3「動作確認の錨」）。
-//! - backward: `matmul → log_softmax → nll_loss`・`matmul → kl_div_loss`
-//!   の合成関数に対し `Tape::backward` の解析勾配を中央差分（数値微分）
-//!   と突合する（`nn_bce_loss.rs` と同じ許容誤差 `H=1e-3`・相対 1e-2
-//!   または絶対 1e-3・`τ=1e-4`。新設・緩和はしない）。KLDiv は `target`
-//!   側勾配（`t > 0` の点のみ。`0` を跨ぐ摂動は forward の `l=0` 分岐へ
-//!   入り解析的に不連続なため対象外）も数値微分で検証する。
-//! - `nn::loss::NllLoss`／`KlDivLoss` が `Var` 直接呼び出しと同一の
-//!   値・勾配を返す（薄いラッパー性）。
-//! - エラー経路（`class_dim` 範囲外・targets shape 不一致・targets
-//!   範囲外・shape 不一致・クロステープ）。
-//! - `target == 0` 要素の寄与が 0・空入力で損失 0.0 になることの直接
-//!   検証。
+//! - forward: 解析値突合（手計算 `f64` 定数。`docs/compat-api-scope.md` §1.2 の数式を用いる。
+//!   torch 等はリポ・CI へ持ち込まない）。
+//! - `matmul → log_softmax → nll_loss` と `matmul → cross_entropy_loss` の loss・`x.grad` が
+//!   REQ-2 複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で一致することを
+//!   `Tape::backward` を通した実際の連鎖律で確認する。
+//! - backward: `matmul → log_softmax → nll_loss`・`matmul → kl_div_loss` の合成関数に対し
+//!   `Tape::backward` の解析勾配を中央差分（数値微分）と突合する（`nn_bce_loss.rs` と同じ許容誤差
+//!   `H=1e-3`・相対 1e-2 または絶対 1e-3・`τ=1e-4`。新設・緩和はしない）。KLDiv は `target` 側勾配
+//!   （`t > 0` の点のみ。`0` を跨ぐ摂動は forward の `l=0` 分岐へ入り解析的に不連続なため対象外）も
+//!   数値微分で検証する。
+//! - `nn::loss::NllLoss`／`KlDivLoss` が `Var` 直接呼び出しと同一の値・勾配を返す（薄いラッパー性）。
+//! - エラー経路（`class_dim` 範囲外・targets shape 不一致・targets 範囲外・shape 不一致・
+//!   クロステープ）。
+//! - `target == 0` 要素の寄与が 0・空入力で損失 0.0 になることの直接検証。
 
 mod common;
 

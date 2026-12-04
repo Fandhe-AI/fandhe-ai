@@ -309,7 +309,7 @@ fn adaptive_max_pool1d_new_rejects_output_size_zero() {
     assert!(AdaptiveMaxPool1d::new(0).is_err());
 }
 
-// PR #2280 レビュー指摘（codex-review・P2）: `L` が `i32::MAX` を
+// `L` が `i32::MAX` を
 // 超える入力は要素数ゼロ（`N=0`）でも `adaptive_pool2d_out_shape` の
 // 形状検査（rank・空間軸ゼロ・output_size>=1）だけでは弾けない
 // （`h=1・w=L` は非ゼロのため）。索引用 `l <= i32::MAX` は
@@ -335,11 +335,9 @@ fn adaptive_max_pool1d_rejects_index_overflow_before_reshape() {
 }
 
 /// `forward_host`（host 経路）が `forward`（tape 経路）と同じ
-/// `H·W <= i32::MAX` 索引範囲検査を行うことの回帰テスト
-/// （codex-review・Cursor Bugbot 指摘・イシュー #2160・PR #2280）。
+/// `H·W <= i32::MAX` 索引範囲検査を行うことの回帰テスト。
 /// 空バッチ（`N=0`）かつ空間次元が `i32::MAX` 超という極端形状で、
-/// 両経路とも `IndexRangeOverflow` を返し契約が一致することを検証する
-/// （修正前は host 経路のみ成功していた）。
+/// 両経路とも `IndexRangeOverflow` を返し契約が一致することを検証する。
 #[test]
 fn adaptive_max_pool2d_forward_host_rejects_index_overflow() {
     let huge_hw = i32::MAX as usize + 1;

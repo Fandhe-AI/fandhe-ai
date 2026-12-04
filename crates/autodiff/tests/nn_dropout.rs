@@ -66,8 +66,8 @@ fn dropout_vjp_matches_mask_multiplication_bit_exact() {
 }
 
 /// `Op::Dropout` の VJP（`grad.rs`）を実際に通す解析解検証
-/// （codex-review 指摘: 上記テストは `x.mul(&mask_var)` の勾配しか
-/// 検証しておらず `Op::Dropout` 自体の VJP を通っていなかった）。
+/// （上記テストは `x.mul(&mask_var)` の勾配しか検証せず `Op::Dropout`
+/// 自体の VJP を通らないため、こちらで通す）。
 /// 固定 seed から `Var::dropout` が内部で使うのと同じマスク元列を
 /// `expected_mask`（forward 契約テストと同じヘルパー）で再現し、
 /// keep／drop が混在する実マスク（p=0.4・6 要素）に対して

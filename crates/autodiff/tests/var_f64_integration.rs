@@ -335,7 +335,7 @@ fn matmul_sum_max_dispatch_to_native_typed_ops_f64_when_available() {
     // 取り戻せなくても、共有カウンタ経由で `native_or_host_reduce` が
     // 実際に `typed_ops_f64()` 側の実装まで到達したかを検証できる
     // （forward 値の一致だけでは host フォールバックとの区別が付かない
-    // 固定入力のケースを判別する。codex-review 指摘）。
+    // 固定入力のケースを判別する）。
     let gemm_calls = Arc::new(AtomicUsize::new(0));
     let sum_calls = Arc::new(AtomicUsize::new(0));
     let max_calls = Arc::new(AtomicUsize::new(0));
@@ -625,8 +625,7 @@ fn matmul_no_grad_operand_contribution_is_discarded() {
 }
 
 // ---------------------------------------------------------------------
-// 空 shape の部分積 overflow 非 panic（codex-review／Cursor Bugbot 指摘
-// 是正。PR #2255）
+// 空 shape の部分積 overflow 非 panic
 // ---------------------------------------------------------------------
 
 /// `sum(Some(axis))` は、縮約対象軸より前に 0 次元を挟む巨大 shape
@@ -635,8 +634,8 @@ fn matmul_no_grad_operand_contribution_is_discarded() {
 /// `.claude/rules/coding-rust.md`）。`out_shape = [0, usize::MAX,
 /// usize::MAX]` は全体積 0 で `checked_bytes_for_f64` を通過するが、
 /// 縮約軸より後ろの部分列 `[usize::MAX, usize::MAX]` の素の
-/// `.iter().product()` は単独で overflow するため、以前は debug build
-/// で overflow panic していた（`host_sum_f64` 内 `inner` 計算）。
+/// `.iter().product()` は単独で overflow するため、素の積は debug build
+/// で overflow panic する（`host_sum_f64` 内 `inner` 計算）。
 #[test]
 fn sum_with_leading_zero_dim_does_not_panic_on_inner_product_overflow() {
     let tape = Tape::new_with_ops(common::naive_ops());

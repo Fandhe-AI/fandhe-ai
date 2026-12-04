@@ -350,13 +350,13 @@ fn unique_dim_out_of_range_is_rejected() {
     ));
 }
 
-/// PR #2270 codex-review P0 是正の回帰テスト（`eval::unique_ext`
+/// 回帰テスト（`eval::unique_ext`
 /// フォールバック経路。`common::naive_ops()` は `unique_ext` に
 /// `Unsupported` を返すため必ずこの経路を通る）: `d` 自身は非 0 長軸
 /// だが他軸が 0 長（`shape = [大軸長, 0]` 型・`slice_len == 0`）の
 /// 場合、全スライスが等しく空であるため「1 群」に畳み込まれ、
 /// `axis_len` に比例した行配列を構築せず `inverse`／`counts` が
-/// 必要量だけ生成されることを確認する（codex 指摘）。
+/// 必要量だけ生成されることを確認する。
 #[test]
 fn unique_ext_dim_nonzero_axis_with_other_zero_axis_collapses_to_one_group() {
     let axis_len = 100_000usize;
@@ -380,13 +380,12 @@ fn unique_ext_dim_nonzero_axis_with_other_zero_axis_collapses_to_one_group() {
     );
 }
 
-/// PR #2270 codex-review Medium 是正の回帰テスト（`eval::unique_ext`
+/// 回帰テスト（`eval::unique_ext`
 /// フォールバック経路）: `shape` の先頭が 0 長軸で、他軸が
 /// `row_major_strides` の suffix 積で `usize` を溢れさせるほど巨大
 /// （`[0, usize::MAX, 2]` 型。総積は 0 だが `usize::MAX * 2` の部分積は
 /// overflow する）でも、`d` を 0 長軸自身に取れば早期 return で
-/// strides 計算自体を回避でき panic しないことを確認する（Cursor
-/// Bugbot 指摘）。
+/// strides 計算自体を回避でき panic しないことを確認する。
 #[test]
 fn unique_ext_dim_leading_zero_axis_with_overflow_prone_suffix_does_not_panic() {
     let tape = Tape::new_with_ops(common::naive_ops());
@@ -404,8 +403,7 @@ fn unique_ext_dim_leading_zero_axis_with_overflow_prone_suffix_does_not_panic() 
     assert_eq!(dense_vec_i32(out.counts.as_ref().unwrap()), Vec::new());
 }
 
-/// codex-review P2 是正の回帰テスト（PR #2270・イシュー #2153）:
-/// `docs/autodiff-topk-unique-ops-decision.md` §3 の「`rank == 0`
+/// 回帰テスト: `docs/autodiff-topk-unique-ops-decision.md` §3 の「`rank == 0`
 /// （0-d）入力の `topk`／`unique` 拡張はすべて拒否する」契約に従い、
 /// `unique_with_options`（`dim=None`・追加出力なしの既存 `Var::unique`
 /// 委譲分岐を含む）が 0-d 入力を `ShapeError::RankMismatch` で拒否する
@@ -440,8 +438,7 @@ fn unique_with_options_rejects_rank_zero_input() {
     ));
 }
 
-/// codex-review P2 是正の回帰テスト（PR #2270・イシュー #2153）:
-/// `unique_consecutive` も同じ 0-d 拒否契約に従うことを確認する
+/// 回帰テスト: `unique_consecutive` も同じ 0-d 拒否契約に従うことを確認する
 /// （`dim=None` 経路は `normalize_dim` を経由しないため独立に検査が
 /// 必要——`unique_with_options_rejects_rank_zero_input` と対の
 /// テスト）。

@@ -1,9 +1,8 @@
 //! Rprop（Riedmiller & Braun, 1993。`torch.optim.Rprop` 相当）。
 //!
-//! `torch.optim.Rprop` の単一テンソル実装（`_single_tensor_rprop`）と同一
-//! 系列を再現する（イシュー #2655・親 #2654。参照値は
-//! `tests/fixtures/rprop-pytorch-reference/rprop_reference.json`。実
-//! PyTorch 2.14.0+cpu 実行値。README 参照）。演算順:
+//! `torch.optim.Rprop` の単一テンソル実装（`_single_tensor_rprop`）と同一系列を再現する
+//! （参照値は `tests/fixtures/rprop-pytorch-reference/rprop_reference.json`。実 PyTorch
+//! 2.14.0+cpu 実行値。README 参照）。演算順:
 //!
 //! ```text
 //! prod      = grad * prev                  # f32 の積（アンダーフローで 0 になりうる）
@@ -15,23 +14,19 @@
 //! prev      = grad                         # ゼロ化後の grad
 //! ```
 //!
-//! **`f32::signum` を使わない理由**: torch の `sign` は `(0 < x) - (x < 0)`
-//! で `±0.0` と NaN を 0 にする（PyTorch 2.14.0 実測。fixture の `edge`
-//! ブロック）。`f32::signum` は `+0.0` に 1.0・NaN に NaN を返すため、ゼロ
-//! 勾配で更新が走る・NaN が伝播する誤実装になる。したがって NaN 勾配の要素
-//! は当 step では更新されず `prev` に NaN が残り、次 step の積が NaN →
-//! `sign` が 0 → `factor = 1` として再開する（PyTorch 準拠。黙って握り
-//! つぶすのではなく本 doc で契約化する）。
+//! **`f32::signum` を使わない理由**: torch の `sign` は `(0 < x) - (x < 0)` で `±0.0` と NaN を 0 に
+//! する（PyTorch 2.14.0 実測。fixture の `edge` ブロック）。`f32::signum` は `+0.0` に 1.0・NaN に
+//! NaN を返すため、ゼロ勾配で更新が走る・NaN が伝播する誤実装になる。したがって NaN 勾配の要素は
+//! 当 step では更新されず `prev` に NaN が残り、次 step の積が NaN → `sign` が 0 → `factor = 1` と
+//! して再開する（PyTorch 準拠）。
 //!
-//! `step_size` はスロットごとに初回 `step()` 時点の `lr` で全要素初期化
-//! される。以後 `lr` は更新値に影響しない（[`Rprop::set_lr`] の doc 参照）。
+//! `step_size` はスロットごとに初回 `step()` 時点の `lr` で全要素初期化される。以後 `lr` は更新値に
+//! 影響しない（[`Rprop::set_lr`] の doc 参照）。
 //!
-//! `nn/optim/mod.rs` の doc が示す通り `step()` は `(param, grad)` の参照列を
-//! 受け取り更新後 `Tensor<f32>` の列を返す。`Tape`／`Var`／`BackendOps` に
-//! 一切依存しない値型・純関数であり、新規 `Op`／`BackendOps` メソッド／VJP
-//! は追加していない（カーネルなし）。`adamax.rs` を鏡写しにした別実装で、
-//! 内部ループは他 optimizer と共通化しない。`ParamGroupStep`／
-//! `OptimizerStateDict` は未実装（決定記録 §10）。
+//! `nn/optim/mod.rs` の doc が示す通り `step()` は `(param, grad)` の参照列を受け取り更新後
+//! `Tensor<f32>` の列を返す。`Tape`／`Var`／`BackendOps` に一切依存しない値型・純関数で、新規
+//! `Op`／`BackendOps` メソッド／VJP はない。内部ループは他 optimizer と共通化しない。
+//! `ParamGroupStep`／`OptimizerStateDict` は未実装（決定記録 §10）。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 

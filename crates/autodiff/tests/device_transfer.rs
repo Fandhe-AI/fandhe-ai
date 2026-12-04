@@ -188,18 +188,12 @@ fn to_tape_preserves_requires_grad_false() {
 /// A5: lazy elementwise 連鎖（`add`→`mul` 等）を `to_tape` すると
 /// 転送前に実体化され、転送後の値は期待値と bit 一致する。
 ///
-/// **是正（codex-review 指摘。PR #1864）**: 当初実装は期待値を
-/// `chain.to_tensor()`（層 2・`materialize_non_fallible`）で取得して
-/// いたが、これは呼び出し時点で `chain` の `OnceCell` を確定的に
-/// 埋めてしまう（`materialize_non_fallible` は `OnceCell::get_or_init`
-/// で結果をキャッシュする）。そのため後続の `to_tape`（層 1・
-/// `materialize_fallible` 経由）は「まだ実体化されていない未実体化
-/// ノードを `build_lazy_plan` から直接実体化する経路」を通らず、
-/// 単に `nodes[id.0].value.get()` で既存のキャッシュ済み値を読むだけ
-/// になり、本テストが検証したかった「未実体化ノードの転送」経路が
-/// 一度も exercise されていなかった。ここでは期待値を `chain` に触れ
-/// ずに入力データから独立に計算し、`chain`（未実体化のまま）を直接
-/// `to_tape` へ渡すことで、この経路を実際に通す。
+/// 期待値を `chain.to_tensor()`（層 2・`materialize_non_fallible`）で取ると、呼び出し時点で `chain`
+/// の `OnceCell` を確定的に埋めてしまう（`OnceCell::get_or_init` で結果をキャッシュする）。すると
+/// 後続の `to_tape`（層 1・`materialize_fallible` 経由）は「未実体化ノードを `build_lazy_plan` から
+/// 直接実体化する経路」を通らず、キャッシュ済み値を読むだけになる。そのため期待値は `chain` に触れ
+/// ずに入力データから独立に計算し、`chain`（未実体化のまま）を直接 `to_tape` へ渡して、この経路を
+/// 実際に通す。
 #[test]
 fn to_tape_materializes_lazy_elementwise_chain_before_transfer() {
     let source = Tape::new_with_ops(common::naive_ops());
@@ -364,8 +358,7 @@ fn to_tape_on_poisoned_checkpoint_node_returns_err() {
 
     // `to_tape` は層 1（`materialize_fallible`）経由で `out` を実体化
     // しようとするが、`m` の再計算（2 回目の gemm）が失敗するため
-    // `Err` を返す（Cell 経由の Cursor Bugbot 指摘対応で `Cell` 型は
-    // ここでは不要だが、テスト自体が checkpoint 解放済みノードの
+    // `Err` を返す（テスト自体が checkpoint 解放済みノードの
     // 「一度も成功していない」状態を再現していることを示すため
     // `gemm_calls` を直接検証する）。
     let call_snapshot: Cell<usize> = Cell::new(gemm_calls.load(Ordering::SeqCst));

@@ -1007,7 +1007,7 @@ fn svd_eigh_neighbouring_unsupported_op_stays_fail_closed() {
         assert!(child.is_empty(), "{which}: 拒否後は child が空");
     }
 }
-/// 回帰（PR #3967 Codex P1）: 近接した特異値 `diag(1.400001, 1.4)` で、F の分母 `σj² − σi²` を f32 の
+/// 回帰: 近接した特異値 `diag(1.400001, 1.4)` で、F の分母 `σj² − σi²` を f32 の
 /// 二乗差で作ると桁落ちして二階が約 1.6% ずれた。分母を `(σj − σi)(σj + σi)` で作る安定構成にし、
 /// 受理された場合は f64 の 2x2 閉形式（差分）と REQ-2 で一致、拒否（fail-closed）でも合格とする。
 /// `SvdU`・`SvdVh` の両経路を通す。tolerance は変えない。

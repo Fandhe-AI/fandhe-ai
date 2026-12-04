@@ -1,33 +1,25 @@
-//! 受け入れ条件「view 系ノード（reshape / transpose）の forward・
-//! backward でバッファ確保が 0 であること」を
-//! `bench_harness::alloc_tracker::TrackingAllocator`（`#[global_allocator]`
-//! フック）で機械的に実測する統合テスト（イシュー #1047・親 #1043
-//! 「カーネル融合・autodiff 実行モデルの強化」）。
+//! 受け入れ条件「view 系ノード（reshape / transpose）の forward・backward でバッファ確保が 0 で
+//! あること」を `bench_harness::alloc_tracker::TrackingAllocator`（`#[global_allocator]` フック）で
+//! 機械的に実測する統合テスト。
 //!
 //! ## なぜ `harness = false` か
 //!
-//! `TrackingAllocator` はプロセス全体で共有される静的カウンタ
-//! （`CURRENT_BYTES`／`PEAK_BYTES`）を持つ。libtest の既定ハーネスは
-//! 各 `#[test]` をワーカースレッドへ並列ディスパッチするため、他の
-//! テストの確保・解放が計測区間へ混入しうる（`crates/bench-harness/src/
-//! alloc_tracker.rs` モジュール冒頭「テストでの計測検証（プロセス
-//! 分離）」節・`crates/bench-harness/tests/alloc_tracker_serial.rs` と
-//! 同じ対処方針）。本ファイルは `harness = false`（`Cargo.toml` の
-//! `[[test]] name = "view_zero_alloc"`）とし、`fn main()` が各検査関数を
-//! スレッドを生成せず順番に呼ぶ。
+//! `TrackingAllocator` はプロセス全体で共有される静的カウンタ（`CURRENT_BYTES`／`PEAK_BYTES`）を
+//! 持つ。libtest の既定ハーネスは各 `#[test]` をワーカースレッドへ並列ディスパッチするため、他の
+//! テストの確保・解放が計測区間へ混入しうる（`crates/bench-harness/src/alloc_tracker.rs` モジュール
+//! 冒頭「テストでの計測検証（プロセス分離）」節・`crates/bench-harness/tests/alloc_tracker_serial.rs`
+//! と同じ対処方針）。本ファイルは `harness = false`（`Cargo.toml` の
+//! `[[test]] name = "view_zero_alloc"`）とし、`fn main()` が各検査関数をスレッドを生成せず順番に
+//! 呼ぶ。
 //!
 //! ## 実測方針
 //!
-//! `reshape`/`transpose`（`Tape::push_view`・`tape::resolve_view`）は
-//! 既存 `Arc<Storage>` を共有する zero-copy view であり、新しい
-//! テンソルバッファを一切確保しない設計（`docs/
-//! autodiff-view-recompute-decision.md` 参照）。この契約を「入力バッファ
-//! （数 MiB 級）に対して純増分ピークが無視できるほど小さい」という
-//! 定量的な閾値で検証する。閾値は絶対サイズではなく入力バッファに対する
-//! 比率（1/1000）で表現し、`TapeNode` の `Vec` 成長等の無視できる雑音
-//! （数百バイト〜数 KiB オーダー、入力バッファのサイズに依存しない）を
-//! 吸収しつつ「もし view がバッファ全体をコピーしていたら確実に検出
-//! できる」だけの分離度を持たせる。
+//! `reshape`/`transpose`（`Tape::push_view`・`tape::resolve_view`）は既存 `Arc<Storage>` を共有する
+//! zero-copy view で、新しいテンソルバッファを一切確保しない設計（`docs/autodiff-view-recompute-decision.md`
+//! 参照）。この契約を「入力バッファ（数 MiB 級）に対して純増分ピークが無視できるほど小さい」という
+//! 定量的な閾値で検証する。閾値は絶対サイズではなく入力バッファに対する比率（1/1000）で表現し、
+//! `TapeNode` の `Vec` 成長等の無視できる雑音（数百バイト〜数 KiB オーダー）を吸収しつつ、view が
+//! バッファ全体をコピーしていれば確実に検出できる分離度を持たせる。
 
 mod common;
 

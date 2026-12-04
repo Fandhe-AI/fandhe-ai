@@ -1,24 +1,21 @@
-//! `fandhe_ai_autodiff::generate::scheduler`（連続バッチング。イシュー #2888）の
-//! 統合テスト（イシュー #2889）。設計の正は
+//! `fandhe_ai_autodiff::generate::scheduler`（連続バッチング）の統合テスト。設計の正は
 //! `docs/facade-speculative-decoding-batching-design.md` §6.3・§7・§8.3。
 //!
 //! # 固定する 3 点
 //!
-//! 1. 要求 A・B を交互・途中参加・同一シード・スロット再利用で進めても、各要求の
-//!    出力が同じ要求を単独 `generate` した結果と token 列・shape で完全一致する
-//!    （§6.3: 第 1 段階は要求ごとに B = 1 で forward するため完全一致を要求できる）。
-//!    KV キャッシュ付きモデルと状態なしモデルの両方で検査する
-//! 2. 途中（prefill／decode）で失敗した要求は当該要求だけが切り離され、他要求の出力は
-//!    不変（§7）
+//! 1. 要求 A・B を交互・途中参加・同一シード・スロット再利用で進めても、各要求の出力が同じ要求を
+//!    単独 `generate` した結果と token 列・shape で完全一致する（§6.3: 第 1 段階は要求ごとに B = 1 で
+//!    forward するため完全一致を要求できる）。KV キャッシュ付きモデルと状態なしモデルの両方で検査する
+//! 2. 途中（prefill／decode）で失敗した要求は当該要求だけが切り離され、他要求の出力は不変（§7）
 //! 3. `scheduler.rs` が thread／mpsc／tokio／async／net／fs／rayon に依存しない（§8.3）
 //!
 //! # 対象外
 //!
-//! - モデル内部に状態を保持する型（`RefCell<..>` 等）は契約上対象外（§8.1）のため、
-//!   成功・失敗のどちらとしても固定しない
+//! - モデル内部に状態を保持する型（`RefCell<..>` 等）は契約上対象外（§8.1）のため、成功・失敗の
+//!   どちらとしても固定しない
 //! - CUDA／Metal 実機 parity は #2890 の担当
-//! - サンプリングの `Generator` は非暗号の xorshift64* であり、生成 token を
-//!   セキュリティ用途に使わない（OWASP A02。scheduler.rs と同じ注記）
+//! - サンプリングの `Generator` は非暗号の xorshift64* であり、生成 token をセキュリティ用途に使わない
+//!   （OWASP A02。scheduler.rs と同じ注記）
 
 use fandhe_ai_autodiff::generate::scheduler::{BatchScheduler, RequestId, SchedulerLimits};
 use fandhe_ai_autodiff::generate::{

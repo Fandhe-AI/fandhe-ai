@@ -1,27 +1,26 @@
 //! 常駐入力ハンドル [`ResidentInput`] と、それを受ける行列積 [`matmul_resident`]
-//! （イシュー #3250 P1・P4。公開形の決定は `docs/compat-resident-train-step-decision.md` §4）。
+//! （公開形の決定は `docs/compat-resident-train-step-decision.md` §4）。
 //!
 //! # 役割
-//! 推論（`Sequential::predict_resident`）と行列積（`Var::matmul`）はホストの `Tensor` しか
-//! 受けず、呼ぶたびに入力の H2D が計測窓に入る。本モジュールは入力を **窓の外で 1 回だけ**
-//! デバイスへ置く不透明ハンドルを提供し、窓の中を「演算＋出力の D2H 1 回」に絞る。
-//! 消えるのは H2D だけで、D2H と同期の 1 回は残る（CPU は出力が 256 KiB を超えるときだけ
-//! 出力 `Vec` を `Tensor` へ移し D2H 相当のコピーも消える。#3672・#3694）。
+//! 推論（`Sequential::predict_resident`）と行列積（`Var::matmul`）はホストの `Tensor` しか受けず、
+//! 呼ぶたびに入力の H2D が計測窓に入る。本モジュールは入力を **窓の外で 1 回だけ** デバイスへ置く
+//! 不透明ハンドルを提供し、窓の中を「演算＋出力の D2H 1 回」に絞る。消えるのは H2D だけで、D2H と
+//! 同期の 1 回は残る（CPU は出力が 256 KiB を超えるときだけ出力 `Vec` を `Tensor` へ移し D2H 相当の
+//! コピーも消える）。
 //!
 //! # 呼び出し元・境界
 //! - 作成: `DeviceParamStore::upload_resident_input`（`device_store.rs`）。facade の
 //!   `Tape::upload_resident` が薄く委譲する
-//! - 推論: `DeviceParamStore::predict_device_chain_resident`（チェーン本体は
-//!   ホスト入力版と共有）。facade の `Sequential::predict_resident_input` が呼ぶ
+//! - 推論: `DeviceParamStore::predict_device_chain_resident`（チェーン本体はホスト入力版と共有）。
+//!   facade の `Sequential::predict_resident_input` が呼ぶ
 //! - 行列積: 本モジュールの [`matmul_resident`]。facade の `Tape::matmul_resident` が呼ぶ
-//! - 生の autodiff `Tape` は facade から到達できないため、本モジュールの関数は facade が
-//!   内部で `&Tape` を渡して使う前例（`DeviceParamStore::predict_device_chain`）に倣う
+//! - 生の autodiff `Tape` は facade から到達できないため、本モジュールの関数は facade が内部で
+//!   `&Tape` を渡して使う前例（`DeviceParamStore::predict_device_chain`）に倣う
 //!
 //! # 寿命・束縛・スレッド
-//! - ハンドルは作成時の store（`store_id`）とデバイスに束縛される。推論は store を検査し、
-//!   行列積は device と世代だけを検査する（store を取らないため）
-//! - 古い世代（CUDA の `invalidate` 後）のバッファはバックエンドの入口が
-//!   `StaleDeviceGeneration` で拒否する
+//! - ハンドルは作成時の store（`store_id`）とデバイスに束縛される。推論は store を検査し、行列積は
+//!   device と世代だけを検査する（store を取らないため）
+//! - 古い世代（CUDA の `invalidate` 後）のバッファはバックエンドの入口が `StaleDeviceGeneration` で拒否する
 //! - `DeviceBuffer` が `Send` でないため、ハンドルは自動で `!Send`（`unsafe impl Send` は足さない）
 //!
 //! # エラー

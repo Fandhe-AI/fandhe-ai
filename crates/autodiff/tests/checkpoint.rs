@@ -562,10 +562,8 @@ fn checkpoint_region_containing_ineligible_op_does_not_error() {
     assert_bit_identical(&dx_plain, &dx_ckpt);
 }
 
-// --- (12) 固定長の小区間を多数連鎖させた backward の完走（codex-review
-//     P2 是正・イシュー #1624 PR #1681 レビュー: `release_checkpoints_
-//     ending_at` の O(N*K) 線形走査を lo キーの索引へ置き換えた回帰
-//     テスト。時間計測はせず完走と結果一致のみを確認する） ---
+// --- (12) 固定長の小区間を多数連鎖させた backward の完走（`release_checkpoints_
+//     ending_at` の lo キー索引の回帰テスト。時間計測はせず完走と結果一致のみを確認する） ---
 
 /// 固定長の小区間（`matmul → sigmoid`）を多数連鎖させ、10 区間おきに
 /// 入れ子区間を挟んだ backward が完走し、checkpoint 無しの同一計算・

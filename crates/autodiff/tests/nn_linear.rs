@@ -1,27 +1,18 @@
-//! 受け入れ条件「Linear の forward／backward が期待値と一致する」を
-//! 直接検証する統合テスト（TASK-9.1a・イシュー #91）。
+//! 受け入れ条件「Linear の forward／backward が期待値と一致する」を直接検証する統合テスト。
 //!
 //! - forward: 小型固定行列で手計算期待値と突合（bias 有無の両方）。
-//! - backward: `Linear::forward` → `sum` → `Tape::backward` の解析勾配を
-//!   f64 中央差分（`tests/backward.rs` の確立パターンと同じ
-//!   `H`/`TAU`/`REL_TOL`/`ABS_TOL`。新規の許容誤差緩和はしない）と突合。
-//!   weight・bias・input の 3 系統。bias 勾配が batch 軸縮約
-//!   （`grad.rs` の `reduce_to_shape`）で `[out_features]` に落ちることを
-//!   ここで確認する。
-//! - 初期化: 同一シード → 同一重み、異なるシード → 異なる重み、
-//!   値域 `|w| <= 1/√in_features`（`nn/init.rs` の単体テストと役割が
-//!   重複しない、公開 API（`Linear::new`）経由の検証）。
-//! - エラー経路: `in_features` 不一致の入力・bias 長不一致・rank 不正・
-//!   `in_features == 0` で、型付きエラー（返る variant まで固定）が
-//!   返る（panic しない）ことと、`out_features == 0` は両コンストラクタ
-//!   経路とも受理する非対称性が意図的であることを確認する
-//!   （review 指摘 #91: Low「エラー variant を固定できていない」
-//!   「`out_features == 0` の境界が非対称」への対応）。
-//! - シード導出: 連番シードで複数層を構築しても層 i の bias と
-//!   層 i+1 の weight が相関しないことを確認する
-//!   （review 指摘 #91: Medium「シードストリーム衝突」への対応。
-//!   `nn/init.rs::derive_seed` の単体テストと役割が重複しない、
-//!   公開 API（`Linear::new`）経由の統合検証）。
+//! - backward: `Linear::forward` → `sum` → `Tape::backward` の解析勾配を f64 中央差分
+//!   （`tests/backward.rs` の確立パターンと同じ `H`/`TAU`/`REL_TOL`/`ABS_TOL`。新規の許容誤差
+//!   緩和はしない）と突合。weight・bias・input の 3 系統。bias 勾配が batch 軸縮約
+//!   （`grad.rs` の `reduce_to_shape`）で `[out_features]` に落ちることをここで確認する。
+//! - 初期化: 同一シード → 同一重み、異なるシード → 異なる重み、値域 `|w| <= 1/√in_features`
+//!   （`nn/init.rs` の単体テストと役割が重複しない、公開 API（`Linear::new`）経由の検証）。
+//! - エラー経路: `in_features` 不一致の入力・bias 長不一致・rank 不正・`in_features == 0` で、
+//!   型付きエラー（返る variant まで固定）が返る（panic しない）ことと、`out_features == 0` は
+//!   両コンストラクタ経路とも受理する非対称性が意図的であることを確認する。
+//! - シード導出: 連番シードで複数層を構築しても層 i の bias と層 i+1 の weight が相関しない
+//!   ことを確認する（`nn/init.rs::derive_seed` の単体テストと役割が重複しない、公開 API
+//!   （`Linear::new`）経由の統合検証）。
 
 mod common;
 

@@ -1,59 +1,39 @@
-//! `floor`・`ceil`・`round`・`sign`・`reciprocal`・`rsqrt`・`erf`・
-//! `pow_scalar` の 8 種要素演算（イシュー #2145・親 #2131「Tier 1」の
-//! 補完）。
+//! `floor`・`ceil`・`round`・`sign`・`reciprocal`・`rsqrt`・`erf`・`pow_scalar` の 8 種要素演算。
 //!
-//! **新規 `Op` はゼロ（受け入れ条件）**: いずれも既存の `Op::ScalarUnary`
-//! （`tensor_core::ScalarUnaryOp` の `Floor`／`Ceil`／`Round`／`Sign`／
-//! `Reciprocal`／`Rsqrt`／`Erf`／`PowScalar` variant への dispatch。
-//! `PowScalar` はイシュー #1634 で既に定義済みで、本モジュールは入口
-//! 関数 `pow_scalar` を追加するのみ）への薄い委譲のみで構成する。
-//! `crate::var::Var::scalar_unary`（`pub(crate)`）が forward の実体化・
-//! バックエンド dispatch（既定 `Unsupported` → ホスト参照実装
-//! フォールバック）・tape 記録を担う共通経路であり、本モジュールは
-//! それぞれの `ScalarUnaryOp` variant を選ぶだけの自由関数を並べる。
+//! **新規 `Op` はゼロ**: いずれも既存の `Op::ScalarUnary`（`tensor_core::ScalarUnaryOp` の `Floor`／
+//! `Ceil`／`Round`／`Sign`／`Reciprocal`／`Rsqrt`／`Erf`／`PowScalar` variant への dispatch）への薄い
+//! 委譲のみで構成する。`crate::var::Var::scalar_unary`（`pub(crate)`）が forward の実体化・
+//! バックエンド dispatch（既定 `Unsupported` → ホスト参照実装フォールバック）・tape 記録を担う
+//! 共通経路で、本モジュールは各 `ScalarUnaryOp` variant を選ぶだけの自由関数を並べる。
 //!
-//! **公開形（イシュー #2512 で承認済み・公開済み）**: facade への公開は
-//! `Var::floor`／`ceil`／`round`／`sign`／`reciprocal`／`rsqrt`／`erf`／
-//! `pow_scalar` の薄い委譲メソッド（本モジュールの自由関数へ 1 行委譲）
-//! としてのみ行い、本モジュール自体は facade から再エクスポートしない
-//! （ルート #2499 の一括承認。`crates/autodiff/src/rearrange_ops.rs` と同型。
-//! 委譲本体の固定は facade の `var_scalar_unary_ops_methods_are_thin_
-//! delegations` が担う。`docs/autodiff-scalar-unary-ops-decision.md` §9）。
+//! **公開形**: facade への公開は `Var::floor`／`ceil`／`round`／`sign`／`reciprocal`／`rsqrt`／
+//! `erf`／`pow_scalar` の薄い委譲メソッド（本モジュールの自由関数へ 1 行委譲）としてのみ行い、
+//! 本モジュール自体は facade から再エクスポートしない（`crates/autodiff/src/rearrange_ops.rs` と
+//! 同型。委譲本体の固定は facade の `var_scalar_unary_ops_methods_are_thin_delegations` が担う。
+//! `docs/autodiff-scalar-unary-ops-decision.md` §9）。
 //!
-//! **数値規約（`docs/autodiff-scalar-unary-ops-decision.md` §3 が正。
-//! forward 数式の単一情報源は `tensor_core::scalar_op::ScalarUnaryOp::
-//! apply`）**:
-//! - `floor`／`ceil`／`sign` は IEEE のまま伝播し、`round` は偶数丸め
-//!   （`f32::round_ties_even`。PyTorch `torch.round` と同じタイブレーク
-//!   規則）。いずれも区分定数のため勾配は恒等的に `0`
-//!   （`ScalarUnaryOp::is_piecewise_constant`）。`autodiff::grad` 側の
-//!   `Op::ScalarUnary` VJP 分岐は upstream の `inf`／`NaN` による
-//!   `0 * inf = NaN` 汚染を避けるため、乗算を経由せずゼロテンソルを
-//!   直接生成する（`ScalarBinaryOp::is_comparison` と同型。PR #1823
-//!   の教訓・`eval/scalar.rs` モジュール doc §4）。
-//! - `sign` は `x > 0 → 1`／`x < 0 → -1`／`±0` を含むそれ以外 → `0`
-//!   （`f32::signum` は `±0` に対し `±1` を返すため使わない）。`NaN`
-//!   入力は `NaN` を返す。
-//! - `reciprocal`（`1/x`）・`rsqrt`（`1/sqrt(x)`）は定義域外・`0`
-//!   入力でも IEEE のまま（`inf`／`NaN`）panic しない。
-//! - `erf` は `Gelu`（誤差関数版）と同じ `f64` 精度の自作近似
-//!   （Abramowitz–Stegun 7.1.26。`erf_f64`）を `f64` で計算してから
-//!   `f32` へ 1 回だけ downcast する。
-//! - `pow_scalar`（`x.powf(exponent)`）は `exponent == 0.0` で勾配が
-//!   常に `0` にマスクされる（イシュー #1634／#1686 是正済み）。
+//! **数値規約（`docs/autodiff-scalar-unary-ops-decision.md` §3 が正。forward 数式の単一情報源は
+//! `tensor_core::scalar_op::ScalarUnaryOp::apply`）**:
+//! - `floor`／`ceil`／`sign` は IEEE のまま伝播し、`round` は偶数丸め（`f32::round_ties_even`。
+//!   PyTorch `torch.round` と同じタイブレーク規則）。いずれも区分定数のため勾配は恒等的に `0`
+//!   （`ScalarUnaryOp::is_piecewise_constant`）。`autodiff::grad` 側の `Op::ScalarUnary` VJP 分岐は
+//!   upstream の `inf`／`NaN` による `0 * inf = NaN` 汚染を避けるため、乗算を経由せずゼロテンソルを
+//!   直接生成する（`ScalarBinaryOp::is_comparison` と同型。`eval/scalar.rs` モジュール doc §4）。
+//! - `sign` は `x > 0 → 1`／`x < 0 → -1`／`±0` を含むそれ以外 → `0`（`f32::signum` は `±0` に対し
+//!   `±1` を返すため使わない）。`NaN` 入力は `NaN` を返す。
+//! - `reciprocal`（`1/x`）・`rsqrt`（`1/sqrt(x)`）は定義域外・`0` 入力でも IEEE のまま（`inf`／`NaN`）
+//!   panic しない。
+//! - `erf` は `Gelu`（誤差関数版）と同じ `f64` 精度の自作近似（Abramowitz–Stegun 7.1.26。`erf_f64`）を
+//!   `f64` で計算してから `f32` へ 1 回だけ downcast する。
+//! - `pow_scalar`（`x.powf(exponent)`）は `exponent == 0.0` で勾配が常に `0` にマスクされる。
 //!
-//! **CUDA／Metal**: 専用カーネルはスコープ外で、`ScalarUnaryOp` の
-//! `unary_kernel_source` が新 7 kind に対し明示的に `None` を返し
-//! （`crates/backend-cuda/src/kernels_scalar_op.rs`・`crates/
-//! backend-metal/src/scalar_op_source.rs`）、既定の `Unsupported` から
-//! ホスト参照実装（`autodiff::eval::scalar::unary`）へフォールバック
-//! する。
+//! **CUDA／Metal**: 専用カーネルはスコープ外で、`ScalarUnaryOp` の `unary_kernel_source` が新 7 kind
+//! に対し明示的に `None` を返し（`crates/backend-cuda/src/kernels_scalar_op.rs`・
+//! `crates/backend-metal/src/scalar_op_source.rs`）、既定の `Unsupported` からホスト参照実装
+//! （`autodiff::eval::scalar::unary`）へフォールバックする。
 //!
-//! **`create_graph`（二階微分）は非対応**: `crate::create_graph::
-//! scalar_unary_replayable` は新 7 kind に触れておらず（末尾
-//! ワイルドカードで `false`）、`PowScalar` のみ既に replayable。
-//! 二階微分対応は別イシューのスコープ（本モジュール doc「スコープ外」
-//! 参照）。
+//! **`create_graph`（二階微分）**: `crate::create_graph::scalar_unary_replayable` が `true` を返すのは
+//! 本モジュールの 8 種のうち `PowScalar` と `Erf` のみで、`Floor`／`Ceil`／`Round`／`Sign`／`Reciprocal`／`Rsqrt` は対象外。
 
 use crate::error::AutodiffError;
 use crate::var::Var;

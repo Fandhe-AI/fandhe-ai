@@ -1,32 +1,23 @@
-//! `fandhe_ai_autodiff::einsum_batch::einsum_batched`（イシュー #2149・
-//! 親 #2131）の end-to-end 統合テスト。`tests/einsum.rs`（イシュー
-//! #1620）と同じブルートフォース n 次元参照実装・REQ-2 統一複合判定
-//! ヘルパー・中央差分ヘルパー・許容誤差定数を独立に持つ（`autodiff`
-//! クレートの各テストバイナリは別プロセスでコンパイルされ、`tests/
-//! einsum.rs` 側の非公開ヘルパーを直接 import できないため。新しい
-//! 許容誤差は導入しない方針で同一定数を複製する
+//! `fandhe_ai_autodiff::einsum_batch::einsum_batched` の end-to-end 統合テスト。`tests/einsum.rs` と
+//! 同じブルートフォース n 次元参照実装・REQ-2 統一複合判定ヘルパー・中央差分ヘルパー・許容誤差定数を
+//! 独立に持つ（`autodiff` クレートの各テストバイナリは別プロセスでコンパイルされ、`tests/einsum.rs`
+//! 側の非公開ヘルパーを直接 import できないため。新しい許容誤差は導入しない方針で同一定数を複製する。
 //! `.claude/rules/coding-rust.md`）。
 //!
-//! - forward の突合: `bij,bjk->bik`（単一 batch 添字）・
-//!   `abij,abjk->abik`（複数 batch 添字）・`ibj,bjk->bik`（batch 軸が
-//!   先頭にない・非恒等 permute 経由）・`bij,bjk->kbi`（出力の並べ替え）・
-//!   `bi,bi->b`（left／right 空）・`bijk,bjkl->bil`（多軸 contract）・
-//!   `bijx,bjk->bik`（presum を併用）。
-//! - `bij,bjk->bik` が rank-3 `Var::matmul` 直接呼び出しと forward・
-//!   backward とも bit 同一であること（恒等 permute・shape 不変
-//!   reshape のスキップにより `MatMul` ノード 1 個に帰着する契約。
+//! - forward の突合: `bij,bjk->bik`（単一 batch 添字）・`abij,abjk->abik`（複数 batch 添字）・
+//!   `ibj,bjk->bik`（batch 軸が先頭にない・非恒等 permute 経由）・`bij,bjk->kbi`（出力の並べ替え）・
+//!   `bi,bi->b`（left／right 空）・`bijk,bjkl->bil`（多軸 contract）・`bijx,bjk->bik`（presum を併用）。
+//! - `bij,bjk->bik` が rank-3 `Var::matmul` 直接呼び出しと forward・backward とも bit 同一であること
+//!   （恒等 permute・shape 不変 reshape のスキップにより `MatMul` ノード 1 個に帰着する契約。
 //!   `crate::einsum::einsum_matmul_path` doc 参照）。
 //! - 中央差分との勾配突合（`bij,bjk->bik`・`ibj,bjk->bik` の 2 系）。
-//! - `Tape::checkpoint` 区間内の batch einsum の勾配が checkpoint
-//!   なしと bit 同一であること。
-//! - 境界: contract 次元サイズ 0（K=0）・batch 次元サイズ 0・
-//!   batch 添字の次元サイズ不一致（`InvalidArgument`）。いずれも
-//!   panic しないことを確認する。
-//! - `Var::einsum`（facade 公開入口）が同じ spec を受理し、
-//!   `einsum_batched`・`Var::matmul` と bit 同一であること（#2517）。
-//! - `Tape::backward_create_graph` 下で batch einsum を使うと型付き
-//!   エラー（`AutodiffError::Backward`）になること（panic しないこと
-//!   の確認。`crate::create_graph::validate_ancestors` が rank≥3
+//! - `Tape::checkpoint` 区間内の batch einsum の勾配が checkpoint なしと bit 同一であること。
+//! - 境界: contract 次元サイズ 0（K=0）・batch 次元サイズ 0・batch 添字の次元サイズ不一致
+//!   （`InvalidArgument`）。いずれも panic しないことを確認する。
+//! - `Var::einsum`（facade 公開入口）が同じ spec を受理し、`einsum_batched`・`Var::matmul` と bit
+//!   同一であること。
+//! - `Tape::backward_create_graph` 下で batch einsum を使うと型付きエラー（`AutodiffError::Backward`）
+//!   になること（panic しないことの確認。`crate::create_graph::validate_ancestors` が rank≥3
 //!   `MatMul` を拒否する既存契約）。
 
 mod common;
