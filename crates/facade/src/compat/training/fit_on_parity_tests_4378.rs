@@ -51,7 +51,7 @@
 //!   長い学習は合否に使わず、離散結果を含めすべて観測として記録する（§13 判断 4）。
 //! - すべての比較は量ごとに `FIT_ON_PARITY ...` の 1 行を出力する（実機実測 #4392・#4394・#4395 で集計する）。
 //!
-//! # イシュー #4393 の追記（MLP の合否基準の事前登録）
+//! # MLP の合否基準の事前登録
 //! - 各 `FIT_ON_PARITY` 行に `class=ii|iii|pre`（浮動小数点値・離散結果・前提。[`quantity_class`]）を出す。
 //!   合否のゲートは変えない。合否基準は `docs/perf/logs/gpu-fit-parity-4392/RULE-mlp-4393.txt`。
 //! - 実機テストは冒頭で既定設定（`FANDHE_AI_CUDA_GRAPH_TRAIN` 未設定・`Fp32Strict`）を fail-closed で確かめる。
