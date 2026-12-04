@@ -115,7 +115,7 @@ class LoadRowsTest(unittest.TestCase):
             os.unlink(path)
 
     def test_missing_framework_is_skipped_with_warning(self):
-        # イシュー #1353（PR #1397 codex-review 指摘）: `framework` が
+        # `framework` が
         # 欠損・不一致の行は「同一実装のみを比較する」契約から外れるため
         # 判定不能として拒否する。
         r = _rec(False, 0.001)
@@ -142,7 +142,7 @@ class LoadRowsTest(unittest.TestCase):
             os.unlink(path)
 
     def test_tf32_true_row_is_skipped_with_warning(self):
-        # イシュー #1353（PR #1397 codex-review 指摘）: `tf32:true` は
+        # `tf32:true` は
         # 数値モードの違いであり配置フラグ（`managed`）の違いとは別軸の
         # ため、混入すると A/B 比較契約が崩れる。
         r = _rec(False, 0.001)
@@ -236,7 +236,6 @@ class LoadRowsTest(unittest.TestCase):
             os.unlink(path)
 
     def test_rows_missing_identity_fields_are_skipped_with_warning(self):
-        # イシュー #1353（github-actions レビュー指摘・2 巡目）:
         # `task`/`device`/`size` を削除した行は `_cell_key` が
         # `(None, None, None, "fresh", None)` へ迂回して集約されうる。
         # `load_rows` 単体でこれらの行を除外できることを検証する。
@@ -264,7 +263,7 @@ class LoadRowsTest(unittest.TestCase):
             os.unlink(path)
 
     def test_array_typed_task_is_skipped_without_crashing(self):
-        # イシュー #1353（github-actions レビュー指摘・3 巡目）: `task` が
+        # `task` が
         # JSON 配列（Python では非 hashable な list）の場合、型確認なしに
         # `frozenset` への `not in` 判定を行うと `TypeError` でクラッシュ
         # する。ここでは正常に「不正行としてスキップ」される（クラッシュ
@@ -383,9 +382,9 @@ class EvaluateCellTest(unittest.TestCase):
         self.assertIn("warmup", result["reason"])
 
     def test_undeterminable_when_warmup_missing_from_all_rows_both_sides(self):
-        # codex-review 指摘: `warmup`/`iters`/`version` が off/on 双方の
+        # `warmup`/`iters`/`version` が off/on 双方の
         # 全行で欠損すると `{r.get(field) for r in rows}` は双方
-        # `{None}` になり、旧実装は「一致」として素通りしていた。
+        # `{None}` になり「一致」と誤判定されうるため、判定不能として拒否する。
         off_rows = [_rec(False, 0.001) for _ in range(5)]
         on_rows = [_rec(True, 0.0009) for _ in range(5)]
         for r in off_rows + on_rows:
@@ -396,8 +395,7 @@ class EvaluateCellTest(unittest.TestCase):
         self.assertIn("欠損", result["reason"])
 
     def test_undeterminable_when_on_median_is_negative(self):
-        # codex-review 指摘: 旧実装は off_median_s の正数性のみを検査して
-        # おり on 側の負数を弾けなかった。
+        # off_median_s だけでなく on 側の負数も弾く。
         off_rows = [_rec(False, 0.001) for _ in range(5)]
         on_rows = [_rec(True, -0.0009) for _ in range(5)]
         result = compare_managed_ab.evaluate_cell(off_rows, on_rows)
@@ -414,9 +412,9 @@ class EvaluateCellTest(unittest.TestCase):
         self.assertIn("有限正数", result["reason"])
 
     def test_undeterminable_when_warmup_is_negative(self):
-        # イシュー #1353（github-actions レビュー指摘）: off/on 双方で
-        # 揃ってさえいれば `warmup=-1` のような不正値でも旧実装は「一致」
-        # として素通りしていた。型・値域検証を明示的に要求する。
+        # off/on 双方で
+        # 揃ってさえいれば `warmup=-1` のような不正値でも「一致」
+        # と誤判定されうる。型・値域検証を明示的に要求する。
         off_rows = [_rec(False, 0.001) for _ in range(5)]
         on_rows = [_rec(True, 0.0009) for _ in range(5)]
         for r in off_rows + on_rows:
@@ -445,7 +443,7 @@ class EvaluateCellTest(unittest.TestCase):
         self.assertIn("version", result["reason"])
 
     def test_undeterminable_when_bool_mixed_with_equal_int_before_set(self):
-        # イシュー #1353（github-actions レビュー指摘・2 巡目）: `bool` は
+        # `bool` は
         # Python では `int` のサブクラスで `True == 1`／`hash(True) ==
         # hash(1)` が成立するため、型検証より先に `set` 化すると
         # `iters=[1, True, 1, 1, 1]` のような入力で `True` が同値の `1` に
@@ -474,7 +472,7 @@ class EvaluateCellTest(unittest.TestCase):
         self.assertIn("warmup", result["reason"])
 
     def test_undeterminable_when_checksum_is_bool(self):
-        # イシュー #1353（github-actions レビュー指摘）: `checksum=True`
+        # `checksum=True`
         # は `int` として `1` と等価になるため、明示的な型検証が無いと
         # 参照値が `1` の行と「完全一致」に誤判定されうる。
         off_rows = [_rec(False, 0.001, checksum=1) for _ in range(5)]
@@ -484,11 +482,10 @@ class EvaluateCellTest(unittest.TestCase):
         self.assertIn("checksum", result["reason"])
 
     def test_undeterminable_when_iters_is_array_without_crashing(self):
-        # イシュー #1353（github-actions レビュー指摘・3 巡目）: 旧実装は
-        # `_valid_field_value` が不正と判定した生値を `set` 内包表記へ
-        # 集めていたため、list（非 hashable）が混ざると「判定不能として
-        # 拒否する」より先に `TypeError` でクラッシュしていた。ここでは
-        # 例外を送出せず正常に判定不能を返すことを検証する。
+        # `_valid_field_value` が不正と判定した生値を `set` 内包表記へ集めると、
+        # list（非 hashable）が混ざったとき「判定不能として拒否する」より先に
+        # `TypeError` でクラッシュする。ここでは例外を送出せず正常に判定不能を
+        # 返すことを検証する。
         off_rows = [_rec(False, 0.001) for _ in range(5)]
         on_rows = [_rec(True, 0.0009) for _ in range(5)]
         off_rows[0]["iters"] = [1, 2, 3]
@@ -506,7 +503,7 @@ class EvaluateCellTest(unittest.TestCase):
 
 
 class RenderMarkdownAdoptVerdictTest(unittest.TestCase):
-    """codex-review 指摘: ADOPT 候補判定は時間比だけでなく checksum 完全
+    """ADOPT 候補判定は時間比だけでなく checksum 完全
     一致も要求するべき（docs の採用条件「checksum 完全一致」との整合）。
     """
 
@@ -559,10 +556,9 @@ class MainTest(unittest.TestCase):
             os.unlink(path)
 
     def test_main_returns_nonzero_when_identity_fields_are_stripped(self):
-        # イシュー #1353（github-actions レビュー指摘・2 巡目）: 正常な
-        # off/on 各 5 件から `task`/`device`/`size` を削除しても、以前は
+        # 正常な off/on 各 5 件から `task`/`device`/`size` を削除すると、
         # `_cell_key` が `(None, None, None, "fresh", None)` として集約され
-        # 判定 "ok"・終了コード 0 になっていた。`load_rows` の識別フィールド
+        # 判定 "ok"・終了コード 0 になりうる。`load_rows` の識別フィールド
         # 検証で全行がスキップされ「行がない」判定不能となることを確認する。
         rows = [_rec(False, 0.001 + i * 1e-6) for i in range(5)] + [
             _rec(True, 0.0009 + i * 1e-6) for i in range(5)

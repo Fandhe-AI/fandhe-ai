@@ -4,8 +4,8 @@
 # 役割: 計測（ビルド 2 つ・事前確認・ゲート・16 ラウンド・記録）だけを担う。判定は judge_diag_4299.py、
 #   ロックの取得・収録（マスク・漏れ検査・SHA256SUMS）は docs/perf/logs/diag-4299-cudatrn-stream/collect.sh が行う。
 # 規則の正本: docs/perf/logs/diag-4299-cudatrn-stream/RULE.txt（計測より前に固定する。事後に緩めない）。
-# 派生元（いずれも変えない。#4168 の道具は RULE で sha256 固定済み）:
-#   run_ab_prepost_0150_4168.sh（path patch・cargo tree の事前確認・Cargo.lock の退避と復元・GB10 のゲート・環境変数の拒否）、
+# 流用元（変えない。#4168 の道具は RULE で sha256 固定済み）: run_ab_prepost_0150_4168.sh（path patch・
+#   cargo tree の事前確認・Cargo.lock の退避と復元・GB10 のゲート・環境変数の拒否）、
 #   docs/perf/logs/prepost-0150-4168/orchestrate.sh（起動役の作法）。
 # 腕（同じ BASE〈RULE の BASE SHA〉の同じ bench-fandhe ソース。ビルドは 2 つだけ）:
 #   A = before のバイナリ（registry の fandhe-ai =0.14.0・--locked）。環境変数なし

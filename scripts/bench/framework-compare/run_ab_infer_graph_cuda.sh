@@ -1,28 +1,25 @@
 #!/usr/bin/env bash
 # イシュー #2115: CUDA 推論 forward チェーンの CUDA Graph capture opt-in
-# （`FANDHE_AI_CUDA_GRAPH_INFER`・既定 OFF）の framework-compare infer A/B。
-# 判定規則は実測前に固定した `docs/perf/logs/cuda-infer-chain-graphcapture-2115/
-# RULE.txt`（事後に緩めない）、記録は `docs/perf/infer-chain-graphcapture-cuda-ab.md`。
+# （`FANDHE_AI_CUDA_GRAPH_INFER`・既定 OFF）の framework-compare infer A/B。判定規則は
+# 実測前に固定した `docs/perf/logs/cuda-infer-chain-graphcapture-2115/RULE.txt`（事後に
+# 緩めない）、記録は `docs/perf/infer-chain-graphcapture-cuda-ab.md`。
 #
-# 同一バイナリ・環境変数トグル方式（`run_ab_graph_cuda.sh` と同型）: before 腕は
-# 環境変数を**未設定**、after 腕は `FANDHE_AI_CUDA_GRAPH_INFER=1` で起動する
-# （opt-in は最初の CUDA デバイス初期化前に決まるため、腕ごとに別プロセス）。
-# セルは infer × {fresh, reuse} × batch {64, 1024, 4096}
-# （`bench-fandhe --infer-batch`）。5 round・プロセス独立起動・round ごとに
-# 起動順を反転する。fresh セルは推論チェーンへ到達しない（`model.forward`
-# 経路）ため、fresh は「created stream 化のみ」の効果を見る対照で、RULE.txt
-# に事前帰属を記載済み。
+# 同一バイナリ・環境変数トグル方式（`run_ab_graph_cuda.sh` と同型）: before 腕は環境変数を
+# **未設定**、after 腕は `FANDHE_AI_CUDA_GRAPH_INFER=1` で起動する（opt-in は最初の CUDA
+# デバイス初期化前に決まるため、腕ごとに別プロセス）。セルは infer × {fresh, reuse} ×
+# batch {64, 1024, 4096}（`bench-fandhe --infer-batch`）。5 round・プロセス独立起動・round
+# ごとに起動順を反転する。fresh セルは推論チェーンへ到達しない（`model.forward` 経路）ため
+# 「created stream 化のみ」の効果を見る対照で、RULE.txt に事前帰属を記載済み。
 #
-# `AB_PATCH_FACADE_PATH`（本機構を含む HEAD の `crates/facade` への絶対パス）は
-# 必須。`[patch]` は `--config` の CLI 引数としてのみ与え、`Cargo.toml`／
-# `Cargo.lock`／`.cargo/config.toml` へはコミットしない（deps-policy.md 第 9 区分。
-# `Cargo.lock` は `bench_fandhe_lock_restore.sh` で退避・EXIT trap 復元）。
+# `AB_PATCH_FACADE_PATH`（本機構を含む HEAD の `crates/facade` への絶対パス）は必須。
+# `[patch]` は `--config` の CLI 引数としてのみ与え、`Cargo.toml`／`Cargo.lock`／
+# `.cargo/config.toml` へはコミットしない（deps-policy.md 第 9 区分。`Cargo.lock` は
+# `bench_fandhe_lock_restore.sh` で退避・EXIT trap 復元）。
 #
-# 専有ゲート（RULE.txt）: load1 < 1.0 かつ `nvidia-smi` の utilization.gpu が
-# 0% の状態が 30 秒間隔の 3 サンプル連続で成立すること。最大 20 サンプルで
-# 不成立なら undetermined を 1 回記録して終了する（再試行ループなし）。
-# `AB_LOAD_GATE_MODE=record_only` はユーザーの明示指示があるときだけ使う
-# （ゲート不成立でも計測は進めるが、判定は undetermined 扱いになる）。
+# 専有ゲート（RULE.txt）: load1 < 1.0 かつ `nvidia-smi` の utilization.gpu が 0% の状態が
+# 30 秒間隔の 3 サンプル連続で成立すること。最大 20 サンプルで不成立なら undetermined を
+# 1 回記録して終了する（再試行ループなし）。`AB_LOAD_GATE_MODE=record_only` はユーザーの
+# 明示指示があるときだけ使う（ゲート不成立でも計測は進めるが、判定は undetermined 扱い）。
 #
 # 呼び出し例（GB10 実機。ユーザー承認・別セッション。<user> は各自の値）:
 #   AB_PATCH_FACADE_PATH=/home/<user>/work/rust-ai-library-run-2115/crates/facade \

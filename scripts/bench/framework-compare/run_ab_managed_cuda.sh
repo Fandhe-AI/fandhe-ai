@@ -1,27 +1,21 @@
 #!/bin/bash
-# イシュー #1353: CUDA managed memory 配置（#1352。`--managed`）有無の
-# GB10 実践規模 A/B 計測。
+# イシュー #1353: CUDA managed memory 配置（`--managed`）有無の GB10 実践規模 A/B 計測。
 #
-# `bench-fandhe` は既定ビルド（`managed-placement` feature 無効）では
-# `--managed` を常に MEASURE_ERROR で拒否する。
-# `set_cuda_managed_memory_enabled` API は crates.io 公開版
-# `fandhe-ai =0.15.0`（v0.15.0 ピン更新。#1487 の `=0.8.0` 時点から既に
-# 収録済み）に収録済みだが、feature 分岐
-# 自体は挙動不変のまま維持されている（`bench-fandhe/src/main.rs`
-# dispatch 参照）。
-# 本スクリプトは `managed-placement` feature を有効化し、かつ
-# `AB_PATCH_FACADE_PATH`（未リリースの HEAD `crates/facade` への path
-# patch。deps-policy.md 第 9 区分は registry 取得元のみを許容するため、
-# この patch は本スクリプトの CLI 引数としてのみ与え、
-# `scripts/bench/framework-compare/Cargo.toml`／`.cargo/config.toml` へは
-# コミットしない）を要求する。
+# `bench-fandhe` は既定ビルド（`managed-placement` feature 無効）では `--managed` を常に
+# MEASURE_ERROR で拒否する。`set_cuda_managed_memory_enabled` API は公開版
+# `fandhe-ai =0.15.0` に収録済みで、feature 分岐は挙動不変（`bench-fandhe/src/main.rs`
+# dispatch 参照）。本スクリプトは `managed-placement` feature を有効化し、かつ
+# `AB_PATCH_FACADE_PATH`（未リリースの HEAD `crates/facade` への path patch）を要求する。
+# deps-policy.md 第 9 区分は registry 取得元のみを許容するため、この patch は CLI 引数
+# としてのみ与え、`scripts/bench/framework-compare/Cargo.toml`／`.cargo/config.toml` へは
+# コミットしない。
 #
 # 呼び出し例（GB10 実機。ユーザー承認・別セッション）:
 #   AB_PATCH_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1353/crates/facade \
 #     bash run_ab_managed_cuda.sh head-abc1234
 #
-# 出力は run_ab_train_cuda.sh と同じ「失敗を捏造しない」方針
-# （skipped ログへ記録。security.md A08）。
+# 出力は run_ab_train_cuda.sh と同じ「失敗を捏造しない」方針（skipped ログへ記録。
+# security.md A08）。
 set -u
 cd "$(dirname "$0")"
 

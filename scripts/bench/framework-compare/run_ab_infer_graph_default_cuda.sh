@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # イシュー #4163: CUDA Graph（推論チェーン capture。#2115）を既定にした場合の影響を GB10 で A/B する。
 # GB10（aarch64・CUDA）専用ランナー。規則の正本: docs/perf/logs/cuda-infer-graph-default-ab-4163/RULE.v3.txt
-# （RULE.txt〈v1・N=5〉・RULE.v2.txt〈v2・N=3〉は固定済みの記録として残すが、本ランナーは読まない。#4163 所有者判断 2026-11-11 コメント 6798581780・2026-11-13 #4167 コメント 6855769755）
+# （RULE.txt〈v1・N=5〉・RULE.v2.txt〈v2・N=3〉は固定済みの記録で、本ランナーは読まない）
 # （計測前に単独コミットで固定。本スクリプトは sha256 を env_info へ記録し、aggregate_4163.py が現 RULE と突合する）。
 #
 # 1 ツリー・1 ビルド・1 バイナリ: bench-fandhe は runner ツリーの `crates/facade` への

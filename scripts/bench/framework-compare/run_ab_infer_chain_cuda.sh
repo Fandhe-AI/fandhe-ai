@@ -1,31 +1,26 @@
 #!/usr/bin/env bash
-# イシュー #1689: CUDA 推論 forward チェーン単一同期化（#1579 設計・#1688
-# 実装。`DeviceParamStore::predict_device_chain`・facade
-# `Sequential::predict_resident` の chain 経路優先化）の framework-compare
-# infer A/B。
+# イシュー #1689: CUDA 推論 forward チェーン単一同期化（`DeviceParamStore::predict_device_chain`・
+# facade `Sequential::predict_resident` の chain 経路優先化）の framework-compare infer A/B。
 #
-# before = #1788（#1688 実装 PR）マージ直前の main（`edb85c43`。
-# `predict_resident` は `forward_from_flat_leaves` 経由＝層境界ごとに
-# upload/download する従来経路）、after = 本ブランチ（`crates/*/src` は
-# 評価対象コミットと同一。単一同期チェーン経由）を、それぞれ別ツリーへ
-# 展開した `crates/facade` への `[patch.crates-io.fandhe-ai]` path patch
-# で 2 本の `bench-fandhe` バイナリとしてビルドし、5 round・run 単位で
-# 起動順を反転しながら交互実行する（CUDA resident 勾配 A/B
-# `run_ab_resident_grad_cuda.sh`〈#1560〉の `--task infer` 移植）。
+# before = #1788 マージ直前の main（`edb85c43`。`predict_resident` は
+# `forward_from_flat_leaves` 経由＝層境界ごとに upload/download）、after = 本ブランチ
+# （`crates/*/src` は評価対象コミットと同一。単一同期チェーン経由）を、それぞれ別ツリーへ
+# 展開した `crates/facade` への `[patch.crates-io.fandhe-ai]` path patch で 2 本の
+# `bench-fandhe` バイナリとしてビルドし、5 round・run 単位で起動順を反転しながら交互実行する
+# （`run_ab_resident_grad_cuda.sh` の `--task infer` 版）。
 #
 # `[patch]` は本スクリプトの CLI 引数（`--config`）としてのみ与え、
-# `scripts/bench/framework-compare/Cargo.toml`／`Cargo.lock`／
-# `.cargo/config.toml` へはコミットしない（deps-policy.md 第 9 区分は
-# registry 取得元のみを許容するため）。`Cargo.lock` は
-# `bench_fandhe_lock_restore.sh` の共有ヘルパーで退避・EXIT trap 復元する。
+# `scripts/bench/framework-compare/Cargo.toml`／`Cargo.lock`／`.cargo/config.toml` へは
+# コミットしない（deps-policy.md 第 9 区分は registry 取得元のみを許容するため）。
+# `Cargo.lock` は `bench_fandhe_lock_restore.sh` の共有ヘルパーで退避・EXIT trap 復元する。
 #
 # 呼び出し例（GB10 実機。ユーザー承認・別セッション）:
 #   AB_BEFORE_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1689-before/crates/facade \
 #   AB_AFTER_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1689-after/crates/facade \
 #     bash run_ab_infer_chain_cuda.sh 1689
 #
-# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ
-# 記録・非 0 終了。security.md A08）。
+# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ記録・非 0 終了。
+# security.md A08）。
 set -u
 cd "$(dirname "$0")"
 # shellcheck source=./bench_fandhe_lock_restore.sh
@@ -77,8 +72,7 @@ ANY_FAILED=0
 # `run_infer` の出力先（bench-common が `OpenOptions::append(true)` で
 # 書き込む）を実行開始時に必ず空へ初期化する。append 方式のため、
 # 中断後の再実行や同一ラベルでの再実行があると過去の計測行が残存し、
-# `compare_gemm_ab.py` の「各セルちょうど 5 件」検証が判定不能になる
-# （#1560 と同じ理由・codex-review [P2] 指摘の踏襲）。
+# `compare_gemm_ab.py` の「各セルちょうど 5 件」検証が判定不能になる（#1560 と同じ理由）。
 for _reset_arm in before after; do
   for _reset_suffix in infer phases; do
     : > "$OUT/results-${_reset_arm}-${LABEL}-${_reset_suffix}.jsonl"

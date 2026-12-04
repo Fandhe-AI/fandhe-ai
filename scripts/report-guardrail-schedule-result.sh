@@ -4,18 +4,17 @@
 # GitHub Issue へ可視化する単一ソース（TASK-6.1b・docs/spec/05-tasks.md、イシュー #148）。
 #
 # 背景（.claude/rules/ci.md・.claude/rules/security.md A08/A09）:
-#   schedule 実行は push/PR ゲートと違い人の目に触れないため、失敗を放置すると
-#   判定器の正誤継続確認（TASK-6.1）が機能しなくなる。本スクリプトは 2 層検証の
-#   合否結果を受け取り、失敗時のみ追跡用 Issue への起票・追記、復旧時のクローズを行う
-#   「純粋な可視化」であり、ガードレール 3 分岐判定そのもの・除外リスト・許容誤差には
-#   一切関与しない（迂回経路にはならない。security.md A08）。
+#   schedule 実行は push/PR ゲートと違い人の目に触れないため、失敗を放置すると判定器の正誤
+#   継続確認（TASK-6.1）が機能しなくなる。2 層検証の合否結果を受け取り、失敗時のみ追跡用
+#   Issue への起票・追記、復旧時のクローズを行う「純粋な可視化」であり、ガードレール 3 分岐
+#   判定そのもの・除外リスト・許容誤差には一切関与しない（迂回経路にならない。security.md A08）。
 #
 # 呼び出し元:
 #   - .github/workflows/guardrail-regression-schedule.yml の report ジョブ
 #     （schedule/workflow_dispatch 実行後、常に呼ばれる。needs 経由の 2 層検証結果を
 #     RESULT env で受け取る）
-#   - .github/workflows/ci.yml の guardrail-regression ジョブ（self-test のみ。
-#     報告ロジック自体の退行を push/PR 契機で常時検知するため。TASK-6.1a との連携）
+#   - .github/workflows/ci.yml の guardrail-regression ジョブ（self-test のみ。報告ロジック
+#     自体の退行を push/PR 契機で常時検知するため。TASK-6.1a との連携）
 #
 # サブコマンド:
 #   report      環境変数 RESULT・RUN_URL・GH_TOKEN・GH_REPO を読み、固定タイトルの

@@ -359,7 +359,7 @@ def _escape_md_cell(text: str) -> str:
     候補名（例: `CandidateA4.name` の `"A-4 (K*u*sum|ab|)"`）は英語表記の
     数式表現として `|`（絶対値記号）を含みうる。エスケープせず表セルへ
     埋め込むと `|` が列区切りとして解釈され、後続列（bound・fail 数）が
-    ずれて壊れた表になる（イシュー #1237 codex-review 指摘・P2）。
+    ずれて壊れた表になる。
     """
     return text.replace("|", "\\|")
 
@@ -596,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
     # 上書きされたまま正常終了してしまう（CUDA・CPU の入力に誤って同じ
     # ラベルを付けた場合、一方の要素と fail 数が報告から静かに消える）。
     # 引数解析の直後、実データ処理に入る前に重複を検出して fail-closed
-    # で拒否する（イシュー #1237 codex-review 指摘・P2）。
+    # で拒否する。
     seen_labels: dict[str, str] = {}
     dup_labels: set[str] = set()
     for label, path in args.dump:
@@ -627,9 +627,7 @@ def main(argv: list[str] | None = None) -> int:
                 # 同一 idx の再登場（複数 call にわたる重複）。値が食い違う場合は
                 # 「call 間で bit 完全一致」という決定性の前提が崩れているため
                 # 先勝ちで黙って破棄せず fail-closed で検出する（parity_dump_truth.py
-                # main の重複 idx 不一致検出〈イシュー #1197 codex-review 指摘・P0〉と
-                # 同じ防御をこの呼び出し経路にも適用する。イシュー #1237 codex-review
-                # 指摘・P0）。
+                # main の重複 idx 不一致検出と同じ防御をこの呼び出し経路にも適用する）。
                 prev = unique_by_idx[r.idx]
                 if (
                     r.row != prev.row

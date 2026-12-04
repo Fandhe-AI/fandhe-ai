@@ -102,9 +102,8 @@ class EvaluateSizeTest(unittest.TestCase):
         self.assertIn("件数が", result["reason"])
 
     def test_excess_records_is_undeterminable(self):
-        # codex-review P1 指摘（PR #1166）: 6 件以上ある場合に無条件で末尾
-        # 5 件を採用すると、不利な run の後に有利な run を追記するだけで
-        # 判定対象を差し替えられてしまう。件数の完全一致検証で過不足いずれも
+        # 6 件以上ある場合に無条件で末尾 5 件を採用すると、不利な run の後に有利な run を
+        # 追記するだけで判定対象を差し替えられてしまう。件数の完全一致検証で過不足いずれも
         # 判定不能に倒すことを確認する。
         rows = [_row("fandhe-ai", 1024, "reuse", 0.010) for _ in range(6)] + [
             _row("candle", 1024, "fresh", 0.020) for _ in range(5)
@@ -512,7 +511,7 @@ class PrecisionClassTest(unittest.TestCase):
 
 class LoadRowsTfz32Test(unittest.TestCase):
     def test_non_bool_tf32_row_is_skipped_with_warning(self):
-        # codex-review P0 指摘（PR #1166）: `tf32` が bool 以外（`1`・
+        # `tf32` が bool 以外（`1`・
         # `"true"` 等）だと `r.get("tf32", False) is True` が常に False を
         # 返すため、そのまま通すと不正形式入力で FP32 ゲートへ混入できて
         # しまう。`load_rows` の時点で行ごと除外し警告することを確認する。
@@ -601,12 +600,10 @@ class MainCliTest(unittest.TestCase):
             os.unlink(path)
 
     def test_main_fails_closed_when_input_has_invalid_lines(self):
-        # codex-review P0 指摘（PR #1166）: `load_rows` が破損 JSON・非
-        # object・不正な `tf32` 型の行を warnings として除外するのみで、
-        # `main` はそれを標準エラーへ表示するだけで終了コードを失敗に
-        # 変えなかった。全 size に正常な 5 行が揃っていれば、同じ入力
-        # ファイルに不正行が混在していても exit code 0（達成扱い）に
-        # なり得ていた fail-open な欠陥を再発防止する回帰テスト。
+        # `load_rows` は破損 JSON・非 object・不正な `tf32` 型の行を warnings として除外し、
+        # `main` はそれを標準エラーへ表示したうえで終了コードを失敗にする。全 size に正常な
+        # 5 行が揃っていても、同じ入力ファイルに不正行が混在していれば exit code 0
+        # （達成扱い）にならない（fail-open の防止）ことを確認する回帰テスト。
         rows = []
         for size in compare_gemm_gate._SIZES_BY_DEVICE["cuda"]:
             rows += [_row("fandhe-ai", size, "reuse", 0.010) for _ in range(5)]

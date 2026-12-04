@@ -3,9 +3,8 @@
 # 役割: 計測（ビルド・ゲート・5 ラウンド・記録）だけを担う。判定は judge_prepost_0150_4168.py が行う。
 # 規則の正本: docs/perf/logs/prepost-0150-4168/RULE.txt（RULE.template.txt を実体化して計測前に単独コミットする。
 #   sha256 を env_info へ記録し、判定器が現 RULE と突合する。`<要記入` が残っていれば本スクリプトは拒否する）。
-# 派生元: run_ab_bench_fandhe_symmetry.sh（#3266。凍結。セル構成・期待行数・ゲート・ラウンド手順）、
-#   run_ab_sme_default_on_4156_cpu.sh（path patch 腕のビルド作法）、bench_fandhe_lock_restore.sh（Cargo.lock の退避・復元）、
-#   docs/perf/logs/framework-compare-0.14.0-remeasure/scripts/dgx-run-0140.sh（GB10 の compute プロセス 0 の専有確認）。
+# 流用元: Cargo.lock の退避・復元は bench_fandhe_lock_restore.sh、GB10 の compute プロセス 0 の専有確認は
+#   docs/perf/logs/framework-compare-0.14.0-remeasure/scripts/dgx-run-0140.sh と同じ手順。
 # 腕（両腕とも同じ BASE ツリーの同じ bench-fandhe ソース。差はライブラリだけ）:
 #   before = registry の fandhe-ai =0.14.0（path patch なし・--locked）
 #   after  = `--config patch.crates-io.fandhe-ai.path="<BASE>/crates/facade"`（BASE の main HEAD ソース）
@@ -441,7 +440,7 @@ compute_apps_zero() { # <記録先>
 gate_wait() { # <round>
   local waited=0 l ok rc
   if [[ "$PROFILE" == "macmini" ]]; then
-    # load1 < 閾値と他ジョブ CLEAN を同じループで待つ（30 秒間隔・最大 30 分）。gate.log の文法: 通過は従来の `gate=pass` 行 + `foreign-before=clean` 行。
+    # load1 < 閾値と他ジョブ CLEAN を同じループで待つ（30 秒間隔・最大 30 分）。gate.log の文法: 通過は `gate=pass` 行 + `foreign-before=clean` 行。
     # 打ち切りは GATE-TIMEOUT、ゲートの失敗は GATE-INVALID（どちらも判定器が系列を採らない）。
     fg_wait_before "r$1" "$RULE_LOAD_GATE"
     case "$FG_STATUS" in

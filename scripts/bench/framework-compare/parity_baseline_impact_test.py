@@ -2,27 +2,25 @@
 """`parity_baseline_impact.py` の stdlib unittest（イシュー #1238）。
 
 `parity_tolerance_candidates_test.py`（#1237）と同じ方針（ファイルパス指定
-import・GPU 不要・合成 fixture のみで完結・stdlib のみ）。CI（`ci.yml` の
-`deps-forbidden` ジョブ）は
+import・GPU 不要・合成 fixture のみ・stdlib のみ）。CI（`ci.yml` の
+`deps-forbidden` ジョブ）が
 `python3 -m unittest scripts/bench/framework-compare/parity_baseline_impact_test.py`
-で本ファイルを実行する。実ファイル
-（`crates/backend-cuda/tests/common/parity_baseline.rs`）に対する正式計算は
-CI では行わない（`--scale-mode exact` は約 1.2 億要素の生成を伴うため。
-README 参照）。
+で実行する。実ファイル（`crates/backend-cuda/tests/common/parity_baseline.rs`）
+に対する正式計算は CI では行わない（`--scale-mode exact` は約 1.2 億要素を
+生成するため。README 参照）。
 
 検証観点:
 - `Xorshift64Star` の Python 移植が Rust 実装と同一の数列を生成する
   （固定値照合。出典コマンドは `XorshiftPortTest` docstring 参照）
-- `bits_extreme_scan` の凸性に基づく O(1) 追跡が、全要素を保持する素朴な
-  実装と一致する（境界値・ランダム系列の両方で照合）
-- `parse_baselines` が合成 `ParityBaseline { ... }` テキストを正しくパース
-  し、行数不一致・欠損フィールド・`total != m*n`・`fail_count > total` を
-  fail-closed（`BaselineParseError`）で検出する
+- `bits_extreme_scan` の凸性に基づく O(1) 追跡が、全要素を保持する素朴な実装と
+  一致する（境界値・ランダム系列の両方）
+- `parse_baselines` が合成 `ParityBaseline { ... }` テキストをパースし、行数不一致・
+  欠損フィールド・`total != m*n`・`fail_count > total` を fail-closed
+  （`BaselineParseError`）で検出する
 - `classify` の 3 クラス分類が境界値（`bound == 1e-5`・`ceiling == bound`・
   `ceiling is None`）で仕様どおりに動作する
-- 実ファイルへのスモークパース（`crates/` が存在する開発環境限定。存在し
-  ない場合は明示的に `skipTest`——skip は「テストなし」ではなく「実行環境
-  制約」であることをメッセージで明示する）
+- 実ファイルへのスモークパース（`crates/` がある開発環境限定。無ければ `skipTest`。
+  skip は「実行環境制約」でありテストなしではないことをメッセージで明示する）
 """
 
 from __future__ import annotations
@@ -249,8 +247,7 @@ class ClassifyTest(unittest.TestCase):
     """`threshold` は既定 `None` だと `classify()` 内部で
     `get_absolute_rescue_threshold()`（正本 `crates/tensor-core/src/
     tolerance.rs` を実ファイル読み取り）へフォールバックし、本テストが前提と
-    する fixture-only 環境（実ファイル非依存）が崩れる（codex-review
-    指摘・PR #1421）。本クラスの全ケースは実測済みの正本値（1e-5。
+    する fixture-only 環境（実ファイル非依存）が崩れる。本クラスの全ケースは実測済みの正本値（1e-5。
     `AbsoluteRescueThresholdTest.test_matches_backend_cpu_contract` で
     別途機械照合済み）を `threshold=` として明示し、実ファイル読み取りに
     依存しない。
@@ -268,11 +265,9 @@ class ClassifyTest(unittest.TestCase):
         )
 
     def test_ceiling_none_but_noop_is_still_noop(self):
-        # codex-review 指摘・PR #1421 P2-2: `ceiling is None` の判定は
-        # no-op 判定より後に行う。bound が既存救済閾値未満なら ceiling の
-        # 有無に関わらず no-op が確定する（実データでは
-        # `WmmaTf32Opt 512x512x512 seed=0x7A0` がこのケースに該当し、旧
-        # 実装では誤って「分類不能」になっていた）。
+        # `ceiling is None` の判定は no-op 判定より後に行う。bound が既存救済閾値未満なら
+        # ceiling の有無に関わらず no-op が確定する（実データでは
+        # `WmmaTf32Opt 512x512x512 seed=0x7A0` がこのケースに該当する）。
         self.assertEqual(
             pbi.classify(1e-6, None, threshold=self._THRESHOLD), pbi.NO_OP
         )
@@ -303,7 +298,7 @@ class ClassifyTest(unittest.TestCase):
         )
 
     def test_bound_is_upper_downgrades_full_rescue_to_partial(self):
-        # codex-review 指摘・PR #1421 P2-1: `--scale-mode upper-bound`
+        # `--scale-mode upper-bound`
         # （M=1 の事前上界）由来の `bound` は実際の閾値を過大評価するため、
         # `ceiling <= bound` が成立しても「全救済」を確定できない。
         self.assertEqual(
@@ -334,8 +329,7 @@ class ClassifyTest(unittest.TestCase):
 
 
 class AbsoluteRescueThresholdTest(unittest.TestCase):
-    """`ABSOLUTE_RESCUE_THRESHOLD` の抽出（codex-review 指摘・PR #1421
-    P1）が正本 `crates/tensor-core/src/tolerance.rs` の値（backend-cpu は再エクスポート）と一致することを
+    """`ABSOLUTE_RESCUE_THRESHOLD` の抽出が正本 `crates/tensor-core/src/tolerance.rs` の値（backend-cpu は再エクスポート）と一致することを
     機械照合する。`summarize_test.py::ToleranceDriftTests` と同趣旨。
     """
 
@@ -537,18 +531,13 @@ class ParseBaselinesTest(unittest.TestCase):
                 pbi.parse_baselines(path)
 
     def test_newline_style_block_start_is_detected(self):
-        """codex-review 指摘（PR #1421 P2 再指摘）の回帰テスト。
-
-        `ParityBaseline` と `{` の間に改行を挟む合法な書式
+        """`ParityBaseline` と `{` の間に改行を挟む合法な書式
         （`ParityBaseline\\n    {`）でもブロック開始が正しく検出され、
         通常書式のエントリと合算した行数（2 件）が両方パースされること
-        を確認する。旧実装（`ParityBaseline \\{` の単一スペース固定）
-        ではこの書式のブロックが `_BLOCK_START_RE.findall` から脱落し、
-        `_FIELD_RE`（`path:` 以降のみに依存し block header 書式非依存）
-        側は正しく 2 件抽出するため件数不一致となり fail-closed で
-        中断していた（＝本来検出すべき欠陥が誤って「検出できていた」
-        側の回帰確認）。今回の修正後は両者の件数が一致し 2 件とも
-        正しくパースされることを検証する。
+        を確認する。`ParityBaseline \\{` の単一スペース固定だとこの書式のブロックが
+        `_BLOCK_START_RE.findall` から脱落し、`_FIELD_RE`（`path:` 以降のみに依存し
+        block header 書式非依存）側の件数と食い違って fail-closed で中断する。両者の件数が
+        一致し 2 件とも正しくパースされることを検証する。
         """
         import tempfile
 

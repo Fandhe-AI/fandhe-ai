@@ -106,8 +106,7 @@ def parse_dump_lines(
     渡す単一要素リスト。generator のため戻り値で直接返せない）へ加算する。
     ダンプ全体が有効行と不正行の混在でも、不正行が 1 件でもあれば呼び出し元
     （`main`）が非 0 終了させるための検出手段であり、本関数自体は打ち切らず
-    引き続き有効行を yield する（イシュー #1197 codex-review 指摘: 破損ダンプを
-    無視して正常終了することの防止）。
+    引き続き有効行を yield する（破損ダンプを無視して正常終了することの防止）。
     """
     for lineno, raw in enumerate(lines, start=1):
         line = raw.rstrip("\n")
@@ -140,10 +139,9 @@ def parse_dump_lines(
                 error_count[0] += 1
             continue
 
-        # 数値フィールドの取り込み（イシュー #1197 codex-review 指摘・P0:
-        # 破損・改変ダンプは bit パターン・テキスト表現・abs/rel のいずれかが
-        # 単独で壊れているだけのことがあるため、各表現を突合してから使う。
-        # A03: 外部入力は使用前に検証する）。
+        # 数値フィールドの取り込み: 破損・改変ダンプは bit パターン・テキスト表現・
+        # abs/rel のいずれかが単独で壊れているだけのことがあるため、各表現を突合してから使う。
+        # A03: 外部入力は使用前に検証する。
         ref_bits = int(m.group("ref_bits"), 16)
         actual_bits = int(m.group("actual_bits"), 16)
         ref_bits_f32 = struct.unpack("<f", struct.pack("<I", ref_bits))[0]
@@ -260,7 +258,7 @@ def extract_rows_exact(seed: int, n: int, target_rows: set[int]) -> dict[int, li
     フル行列を `fill_vec_exact(n * n)` で Fraction 化すると、fail 要素の解析対象
     は通常 2 個程度の (row, col) だけにもかかわらず n=2048 で約 839 万・許容上限
     n=8192 では約 1.34 億の重量級 `Fraction` オブジェクトを同時保持することになり
-    実行不能になる（イシュー #1197 レビュー指摘）。行はストレージ上連続
+    実行不能になる。行はストレージ上連続
     （`a[row*n : row*n+n]`）なので、必要な行の直前までは `next_u64()` で xorshift
     状態のみ進めて（`Fraction` 構築を省略）、必要な行の n 要素だけ厳密化する。
     複数行が対象でも 1 パスで済むよう最大行の直後まで走査する。
@@ -381,9 +379,9 @@ def _positive_int(value: str) -> int:
     """`--max-rows` の argparse type: 1 以上の整数のみ許可する。
 
     0 や負数を許すと `unique_by_idx` へ何も採用されないまま（下段の空判定を
-    素通りしなければ）解析結果が空でも成功扱いになりうる（イシュー #1197
-    codex-review 指摘。A03: 外部入力を検証してから使う）。argparse の型
-    バリデータとして例外を投げることで CLI 起動直後に fail-closed で拒否する。
+    素通りしなければ）解析結果が空でも成功扱いになりうる（A03: 外部入力を検証してから
+    使う）。argparse の型バリデータとして例外を投げることで CLI 起動直後に fail-closed で
+    拒否する。
     """
     try:
         parsed = int(value)
@@ -420,10 +418,9 @@ def main(argv: list[str] | None = None) -> int:
     # 処理してユニーク idx 集合を抽出する（値は決定的想定なので最初の
     # 出現を代表値として使う。`PARITY_DUMP_SUMMARY` 側の call 数・
     # fail_count は呼び出し元が別途突合する）。行数を先に --max-rows で
-    # 切り詰めると、出現順が遅いユニーク idx を取りこぼす（イシュー
-    # #1197 レビュー指摘。README 記載の `--n 2048` だけのコマンドで
-    # 同梱の `truth-2048.txt`〈全 80 行・ユニーク idx 2 件〉を再現できな
-    # くなっていた）。--max-rows はユニーク idx 件数の上限としてのみ、
+    # 切り詰めると、出現順が遅いユニーク idx を取りこぼす（README 記載の
+    # `--n 2048` だけのコマンドで同梱の `truth-2048.txt`〈全 80 行・ユニーク idx 2 件〉を
+    # 再現できなくなる）。--max-rows はユニーク idx 件数の上限としてのみ、
     # 重複排除後に適用する。
     line_count = 0
     malformed_count = [0]
@@ -433,8 +430,8 @@ def main(argv: list[str] | None = None) -> int:
         if r.idx in unique_by_idx:
             # 同一 idx の再登場（複数 call にわたる重複）。値が食い違う場合は
             # 「40 call すべて bit 完全一致」という決定性の前提が崩れているため
-            # 黙って破棄せず fail-closed で検出する（イシュー #1197 codex-review
-            # 指摘・P0: 反復途中で結果が変化した破損・非決定的ダンプの検出）。
+            # 黙って破棄せず fail-closed で検出する（反復途中で結果が変化した
+            # 破損・非決定的ダンプの検出）。
             prev = unique_by_idx[r.idx]
             if (
                 r.row != prev.row
@@ -464,8 +461,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not unique_by_idx:
         # --max-rows は _positive_int で 1 以上に制限済みだが、念のため
-        # 解析対象が空になるケース全般を fail-closed で拒否する（イシュー
-        # #1197 codex-review 指摘）。
+        # 解析対象が空になるケース全般を fail-closed で拒否する。
         print("ERROR: 解析対象のユニーク fail idx が 0 件（--max-rows 指定を確認）", file=sys.stderr)
         return 2
     print(
@@ -475,8 +471,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # A・B は必要な行・列だけを厳密有理数として抽出する（フルマトリクスを
     # Fraction で保持すると n=2048 で約 839 万オブジェクト・許容上限
-    # n=8192 では約 1.34 億オブジェクトとなり実行不能になるため。イシュー
-    # #1197 レビュー指摘）。RNG は逐次生成のみ可能なため走査は避けられ
+    # n=8192 では約 1.34 億オブジェクトとなり実行不能になるため）。RNG は逐次生成のみ可能なため走査は避けられ
     # ないが、不要な位置は `next_u64()` で状態のみ進めて Fraction 化を
     # 省略する（`extract_rows_exact`/`extract_cols_exact`）。
     needed_rows = {r.row for r in unique_by_idx.values()}
@@ -493,9 +488,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # 真値突合の不一致件数（fma_bit_match 不一致・自己整合チェック不一致）。
     # `malformed_count` と同様、1 件でも検出したら最終的に非 0 終了させる
-    # （記録のみで成功扱いにしない。イシュー #1197 codex-review 指摘・P0:
-    # 改変・破損した外部ダンプからも成功扱いの解析結果を生成できてしまう
-    # 問題〈AGENTS.md「外部フォーマットのパース検証（P0、A03）」〉への対応）。
+    # （記録のみで成功扱いにしない。改変・破損した外部ダンプから成功扱いの解析結果を
+    # 生成させないため〈AGENTS.md「外部フォーマットのパース検証（P0、A03）」〉）。
     mismatch_count = 0
 
     for idx in sorted(unique_by_idx):
@@ -558,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         # 数値フィールドの有限性/相互整合性不一致）または真値突合の不一致
         # （fma_bit_match・自己整合チェック）が 1 件でもあれば、解析結果は
         # 診断目的でそのまま出力しつつ、成功扱いにはしない（A03: 破損・改変
-        # 入力を無視して成功扱いにしない。イシュー #1197 codex-review 指摘）。
+        # 入力を無視して成功扱いにしない。
         print(
             f"ERROR: 不正な PARITY_DUMP 行 {malformed_count[0]} 件・真値突合の不一致 "
             f"{mismatch_count} 件を検出した（詳細は上記 WARN/ERROR を参照）。"

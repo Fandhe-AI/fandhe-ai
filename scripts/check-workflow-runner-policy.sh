@@ -1,28 +1,23 @@
 #!/usr/bin/env bash
 #
 # self-hosted runner の逆戻り防止を fail-closed で検査する呼び出し面（イシュー #472）。
-# #457 Phase 2（#465〜#469）で .github/workflows/ の全ジョブが runs-on: ubuntu-latest へ
-# 移行完了した（.claude/rules/ci.md「runner（GitHub ホステッド既定）」節）が、以後
-# self-hosted を再導入しても機械的に検知する仕組みがなかったため追加した契約検査。
-# 本リポの既存契約検査パターン（scripts/check-forbidden-deps.sh: 単一ソースのスクリプト +
-# scripts/testdata/ fixture + self-test サブコマンド + ci.yml ジョブと Makefile の共用）に
-# 従う。
+# `.github/workflows/` の全ジョブは runs-on: ubuntu-latest が前提
+# （.claude/rules/ci.md「runner（GitHub ホステッド既定）」節）で、self-hosted の再導入を
+# 機械的に検知する。既存の契約検査パターン（scripts/check-forbidden-deps.sh: 単一ソースの
+# スクリプト + scripts/testdata/ fixture + self-test サブコマンド + ci.yml ジョブと Makefile
+# の共用）に従う。
 #
-# 検査本体は scripts/check-workflow-runner-policy.py（python3 標準ライブラリのみ。
-# 追加依存なしの自前 YAML サブセットパーサー方式）に分離してある。
-# grep/パターン照合ではなく実 YAML パーサー方式を採るのは、PR #626 の codex-review で
-# テキスト照合ベースの旧実装が YAML 表記トリック（エスケープ済みキー `"runs-on"`・
-# 複数行 double-quoted キー・フローマッピング内キー・明示キー `?`・引用文字列内 `#` に
-# よるコメント切り捨て誤動作等）で迂回可能と P0/P1 指摘されたため。デコード後の構造に
-# 対して検査すれば表記揺れはパーサーが正規化し、パターン増築なしに構造的に遮断できる。
-# PyYAML 等の外部依存は使わない（イシュー #472 再開時の追加指摘。依存の追加はユーザー
-# 承認必須〈deps-policy.md〉であり、バージョン固定・導入ステップ・license-matrix 更新を
-# 伴わない「ubuntu-latest 標準搭載」前提は fail-closed の趣旨に反する。詳細・対応範囲は
-# .py 冒頭のパーサー方針コメントを参照）。
+# 検査本体は scripts/check-workflow-runner-policy.py（python3 標準ライブラリのみ・自前 YAML
+# サブセットパーサー）。grep/パターン照合ではなく実 YAML パーサーを採るのは、テキスト照合では
+# YAML 表記トリック（エスケープ済みキー `"runs-on"`・複数行 double-quoted キー・フローマッピング
+# 内キー・明示キー `?`・引用文字列内 `#` によるコメント切り捨て誤動作等）で迂回できるため。
+# デコード後の構造を検査すれば表記揺れはパーサーが正規化し、構造的に遮断できる。
+# PyYAML 等の外部依存は使わない（依存の追加はユーザー承認必須〈deps-policy.md〉であり、
+# 「ubuntu-latest 標準搭載」前提は fail-closed の趣旨に反する）。
 # 検査方針（許容形リスト = 標準 GitHub ホステッドランナーの安定ラベルの明示 allowlist
-# 〈ALLOWED_RUNNER_VALUES。`-latest` ラベルとバージョン固定ラベルの固定集合〉との
-# 完全一致・runs-on / runner-label / runner / post-feedback-runner /
-# post-feedback-runner-label を対象・ai-review の例外の扱い）の詳細は .py 冒頭を参照。
+# 〈ALLOWED_RUNNER_VALUES。`-latest` ラベルとバージョン固定ラベルの固定集合〉との完全一致・
+# runs-on / runner-label / runner / post-feedback-runner / post-feedback-runner-label を対象・
+# ai-review の例外の扱い）の詳細は .py 冒頭を参照。
 #
 # 呼び出し元:
 #   - .github/workflows/ci.yml の runner-policy ジョブ（self-test → check の順で呼ぶ）
@@ -31,13 +26,11 @@
 # サブコマンド:
 #   check      .github/workflows/ 配下の *.yml・*.yaml を対象に runner 宣言を検査する
 #   self-test  scripts/testdata/ の固定 fixture に対しポジティブ（clean は pass）・
-#              ネガティブ（違反・トリック fixture は fail）判定を行い、検査ロジック
-#              自体の退行を検出する（受け入れ条件「self-hosted 再導入で CI が fail
-#              する」の機械検証）
+#              ネガティブ（違反・トリック fixture は fail）判定を行い、検査ロジック自体の
+#              退行を検出する（受け入れ条件「self-hosted 再導入で CI が fail する」の機械検証）
 #
 # fail-closed の前提: python3 が利用不可の場合は検査をスキップせず失敗させる
-# （GitHub ホステッドランナー〈ubuntu-latest〉には標準搭載。外部パッケージの導入は
-# 一切不要）。
+# （GitHub ホステッドランナー〈ubuntu-latest〉には標準搭載。外部パッケージの導入は一切不要）。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,10 +67,9 @@ self_test() {
     "${testdata}/workflow-runner-clean.yml"
   )
   # ネガティブ fixture: いずれも fail すること。素直な違反（forbidden）・許容形外
-  # （unknown: larger runner・ブロックシーケンス・式展開）に加え、PR #626 の
-  # codex-review が P0/P1 指摘した YAML 表記トリック迂回（trick-*。キー重複による
-  # 禁止宣言の後勝ち上書き〈trick-duplicate-*〉を含む）と YAML パース不能
-  # （invalid: fail-closed の検証）を含む。
+  # （unknown: larger runner・ブロックシーケンス・式展開）に加え、YAML 表記トリックによる
+  # 迂回（trick-*。キー重複による禁止宣言の後勝ち上書き〈trick-duplicate-*〉を含む）と
+  # YAML パース不能（invalid: fail-closed の検証）を含む。
   local violation_fixtures=(
     "${testdata}/workflow-runner-forbidden.yml"
     "${testdata}/workflow-runner-unknown.yml"

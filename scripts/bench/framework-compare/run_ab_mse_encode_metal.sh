@@ -1,37 +1,32 @@
 #!/usr/bin/env bash
-# イシュー #1691: Metal `mse_loss_backward`（forward `run_mse_loss_f32`
-# 含む。実装は #1690・PR #1785）の encode-only 化——`ctx.dispatch_sync`
-# 3 箇所（forward 2 段リダクション・backward 1 段）を `ctx.encode` +
-# `DispatchFailureCell` 登録へ切替え——の framework-compare train A/B。
+# イシュー #1691: Metal `mse_loss_backward`（forward `run_mse_loss_f32` 含む）の
+# encode-only 化——`ctx.dispatch_sync` 3 箇所（forward 2 段リダクション・backward 1 段）を
+# `ctx.encode` + `DispatchFailureCell` 登録へ切替え——の framework-compare train A/B。
 #
-# 本 issue が主張する削減は forward の 2 wait → 1 wait のみ（1 step 全体
-# カウンタ 11/8/8 → 11/7/7）。backward 側は呼び出し元の即時ホスト
-# アクセス契約により wait 1→1 で不変（`docs/perf/metal-mse-backward-
-# encode-only-ab.md` §1・`docs/backend-metal-command-batching-design.md`
-# §7.5 参照。d_input／bias 側〈#1561〜#1566〉の同期境界とは独立で二重
-# 主張しない）。
+# 主張する削減は forward の 2 wait → 1 wait のみ（1 step 全体カウンタ 11/8/8 → 11/7/7）。
+# backward 側は呼び出し元の即時ホストアクセス契約により wait 1→1 で不変
+# （`docs/perf/metal-mse-backward-encode-only-ab.md` §1・
+# `docs/backend-metal-command-batching-design.md` §7.5 参照。d_input／bias 側
+# 〈#1561〜#1566〉の同期境界とは独立で二重主張しない）。
 #
-# before = 本ブランチのベース（`84490ad1`。#1690 適用前）、after = 本
-# ブランチ（`crates/*/src` は評価対象コミットと同一）を、それぞれ別
-# ツリーへ展開した `crates/facade` への `[patch.crates-io.fandhe-ai]`
-# path patch で 2 本の `bench-fandhe` バイナリとしてビルドし、5 round・
-# run 単位で起動順を反転しながら交互実行する（#1563
-# `run_ab_dinput_sync_metal.sh` の派生。判定対象・呼び出し方は同一）。
+# before = 本ブランチのベース（`84490ad1`）、after = 本ブランチ（`crates/*/src` は評価対象
+# コミットと同一）を、それぞれ別ツリーへ展開した `crates/facade` への
+# `[patch.crates-io.fandhe-ai]` path patch で 2 本の `bench-fandhe` バイナリとして
+# ビルドし、5 round・run 単位で起動順を反転しながら交互実行する
+# （`run_ab_dinput_sync_metal.sh` と判定対象・呼び出し方は同一）。
 #
 # `[patch]` は本スクリプトの CLI 引数（`--config`）としてのみ与え、
-# `scripts/bench/framework-compare/Cargo.toml`／`Cargo.lock`／
-# `.cargo/config.toml` へはコミットしない（deps-policy.md 第 9 区分は
-# registry 取得元のみを許容するため）。`Cargo.lock` は
-# `bench_fandhe_lock_restore.sh` の共有ヘルパーで退避・EXIT trap 復元する。
+# `scripts/bench/framework-compare/Cargo.toml`／`Cargo.lock`／`.cargo/config.toml` へは
+# コミットしない（deps-policy.md 第 9 区分は registry 取得元のみを許容するため）。
+# `Cargo.lock` は `bench_fandhe_lock_restore.sh` の共有ヘルパーで退避・EXIT trap 復元する。
 #
 # 呼び出し例（M4 Max 実機。ユーザー承認・別セッション）:
 #   AB_BEFORE_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1691-before/crates/facade \
 #   AB_AFTER_FACADE_PATH=/home/<user>/work/rust-ai-library-run-1691-after/crates/facade \
 #     bash run_ab_mse_encode_metal.sh 1691
 #
-# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ
-# 記録・非 0 終了。security.md A08）。専有ゲートは設けず record_only
-# 運用（イシュー #1519 系のユーザー指示に従う）。
+# 出力は他の run_ab_*.sh と同じ「失敗を捏造しない」方針（skipped ログへ記録・非 0 終了。
+# security.md A08）。専有ゲートは設けず record_only 運用（#1519 系のユーザー指示）。
 set -u
 cd "$(dirname "$0")"
 # shellcheck source=./bench_fandhe_lock_restore.sh
@@ -83,8 +78,7 @@ ANY_FAILED=0
 # `run_train` の出力先（bench-common が `OpenOptions::append(true)` で
 # 書き込む）を実行開始時に必ず空へ初期化する。append 方式のため、
 # 中断後の再実行や同一ラベルでの再実行があると過去の計測行が残存し、
-# `compare_gemm_ab.py` の「各セルちょうど 5 件」検証が判定不能になる
-# （`run_ab_resident_grad_cuda.sh` と同型の codex-review 指摘対応）。
+# `compare_gemm_ab.py` の「各セルちょうど 5 件」検証が判定不能になる。
 for _reset_arm in before after; do
   for _reset_suffix in train phases; do
     : > "$OUT/results-${_reset_arm}-${LABEL}-${_reset_suffix}.jsonl"
@@ -184,8 +178,7 @@ pmset -g therm >"$OUT/pmset_therm_after-${LABEL}.txt" 2>&1 || true
 # checksum 完全一致（`checksum_exact_match`）を必須としているが、
 # `compare_gemm_ab.py` は複合誤差判定（`checksum_composite_match`）のみを
 # 終了コードへ反映する既定契約のため、これを付けない限り checksum 不一致
-# でも性能比が threshold 内なら成功扱いになってしまう（#1560 と同型の
-# codex-review [P1] 指摘対応）。`--phases`（nargs=2）の直後に
+# でも性能比が threshold 内なら成功扱いになってしまう。`--phases`（nargs=2）の直後に
 # `--require-checksum-exact` を置くと argparse が誤消費するため、フラグ系
 # を先に並べ `--phases` を最後（ファイル引数の直前）に置く。
 python3 compare_gemm_ab.py --device metal --task train --threshold 1.00 --per-run --modes reuse \

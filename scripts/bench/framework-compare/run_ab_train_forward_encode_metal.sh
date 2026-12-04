@@ -29,7 +29,7 @@ source ./ab_round_cooldown.sh
 LABEL=${1:-}
 # RULE.txt は「5 round 中央値・5/5 round 一貫性」を事前登録しており、
 # compare_gemm_ab.py も各セルちょうど 5 件を要求する。round 数は 5 固定とし、
-# AB_ROUNDS で 5 以外が指定された場合は fail-closed で拒否する（PR #2448 codex P1 指摘）。
+# AB_ROUNDS で 5 以外が指定された場合は fail-closed で拒否する。
 ROUNDS=5
 if [[ -n "${AB_ROUNDS:-}" && "${AB_ROUNDS}" != "5" ]]; then
   echo "error: AB_ROUNDS must be 5 (RULE.txt の事前登録は 5 round 固定。got: ${AB_ROUNDS})" >&2
@@ -83,7 +83,7 @@ if [[ "$BEFORE_FLAG_DEFAULT" != "false" || "$AFTER_FLAG_DEFAULT" != "true" ]]; t
 fi
 
 # A/B 両 checkout が「同一コミット・after は定数 1 行のみ差分」であることをビルド前に
-# 検証する（fail-closed。PR #2448 codex 指摘）。別コミット・他変更を含む checkout での
+# 検証する（fail-closed）。別コミット・他変更を含む checkout での
 # 計測を防ぐ。
 verify_no_untracked_build_inputs() { # verify_no_untracked_build_inputs <arm> <root>
   local arm=$1 root=$2 untracked ignored_hits
@@ -136,7 +136,7 @@ verify_same_commit_and_diff() {
   # 未追跡・gitignore 済みのビルド影響ファイル（`.cargo/config.toml`・
   # `rust-toolchain*`・追加 `.rs`／`Cargo.*`／`build.rs` 等）は tracked diff で検出できず、
   # 「同一コミットで定数 1 行のみ差」の事前宣言を破るため、両 checkout で検出して停止する
-  # （fail-closed。PR #2448 codex P1 指摘）。
+  # （fail-closed）。
   verify_no_untracked_build_inputs "before" "$before_root"
   verify_no_untracked_build_inputs "after" "$after_root"
   names="$(git -C "$after_root" diff --name-only HEAD)"
@@ -171,7 +171,7 @@ mkdir -p "$OUT"
 SKIP="$OUT/skipped-2113-${DEVICE}-${LABEL}.log"
 ANY_FAILED=0
 # infer は RULE.txt で record_only（判定に使わない）。計測不備は記録するが train 判定の
-# 成否（ANY_FAILED）とは分離し、INFER_ISSUES へ計上する（PR #2457 codex P2 指摘）。
+# 成否（ANY_FAILED）とは分離し、INFER_ISSUES へ計上する。
 INFER_ISSUES=0
 record_failure() { # record_failure <task>
   if [[ "$1" == "infer" ]]; then
@@ -250,7 +250,7 @@ BIN_AFTER="$OUT/bench-fandhe-2113-after-${LABEL}"
 
 # セル（arm × task × mode）の JSONL 行数を数える。読み取り不能は空文字（呼び出し側が
 # 不足扱いにする）。round 対応（各 round で各セル +1 行）の検証と、比較前の
-# 5 件検証で共用する（PR #2448 codex P1 指摘）。
+# 5 件検証で共用する。
 count_cell_rows() { # count_cell_rows <arm> <task> <mode> -> 行数 | (空)
   local f="$OUT/results-${1}-${LABEL}-${DEVICE}-${2}.jsonl"
   [[ -f "$f" ]] || return 0
@@ -295,7 +295,7 @@ run_pair() { # run_pair <round> <task> <mode> [size]
 LOAD_GATE=${AB_LOAD_GATE:-8.0}
 # RULE.txt が正式系列の条件とする閾値は 8.0 固定。AB_LOAD_GATE で緩和した系列は
 # 「通過」と記録せず、適用閾値とともに参考系列（reference）としてログへ明記する
-# （PR #2016 codex-review 指摘。事前登録規則とログの通過判定を一致させる）。
+# （事前登録規則とログの通過判定を一致させる）。
 RULE_LOAD_GATE=8.0
 if [[ ! "$LOAD_GATE" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   echo "error: AB_LOAD_GATE must be numeric (got: $LOAD_GATE)" >&2
@@ -349,11 +349,10 @@ for run_i in $(seq 1 "$ROUNDS"); do
 done
 
 # 比較レポート・エラーログの名前にも LABEL を含め、別 LABEL の再実行が前系列の
-# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持。
-# PR #2016 codex-review 指摘）
+# レポートを上書きしないようにする（JSONL・終了コードログと同じ系列別保持）
 # 比較前に全セル（arm × task × mode）がちょうど ROUNDS 件であることを検証する。
 # 不足・過剰があれば当該 task は判定不能として比較へ進まず非ゼロ終了する
-# （少標本の中央値で非後退判定が出るのを防ぐ。PR #2448 codex P1 指摘）。
+# （少標本の中央値で非後退判定が出るのを防ぐ）。
 for task in train infer; do
   CELLS_OK=1
   for arm in before after; do
@@ -380,7 +379,7 @@ for task in train infer; do
   # （python 起動失敗等）は比較処理自体の失敗。RULE.txt「checksum 不一致は FAIL として停止」
   # に従い、train の 3 は checksum 非完全一致・判定不能を検出したら非ゼロ終了へ伝播する
   # （純粋な速度後退は判定結果として記録のみ）。infer は record_only のため常に記録のみ
-  # で train 判定へ影響させない（PR #2457 codex P1/P2 指摘）。
+  # で train 判定へ影響させない。
   echo "compare task=$task exit=$COMPARE_EXIT" | tee -a "$OUT/compare-exit-2113-${DEVICE}-${LABEL}.log"
   case "$COMPARE_EXIT" in
     0) ;;

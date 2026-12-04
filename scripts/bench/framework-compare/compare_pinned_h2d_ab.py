@@ -1,36 +1,31 @@
 #!/usr/bin/env python3
-"""イシュー #1585: CUDA H2D 側 pinned staging（`--pinned-h2d`）有無の A/B 集計。
+"""CUDA H2D 側 pinned staging（`--pinned-h2d`）有無の A/B 集計（イシュー #1585）。
 
-`compare_managed_ab.py`（イシュー #1353。CUDA managed memory 配置 A/B）を
-基に、対象フラグを `--pinned-h2d`（`fandhe_ai::set_cuda_pinned_h2d_enabled`。
-`docs/perf/cuda-h2d-pinned-staging.md`）へ差し替えたもの。
+`compare_managed_ab.py` の対象フラグを `--pinned-h2d`
+（`fandhe_ai::set_cuda_pinned_h2d_enabled`。`docs/perf/cuda-h2d-pinned-staging.md`）
+へ差し替えたもの。
 
 `run_ab_pinned_h2d_cuda.sh` が出力する 1 本の JSONL には、`pinned_h2d`
 フィールド（`bench-common::Record.pinned_h2d`。キー欠損／`false` = off・
-`true` = on）で off/on 行が交互に混在する。本ツールはこれを
-`(task, device, size, mode)` セルごとに off/on へ分離し、5 回計測中央値の
-比・checksum 一致（複合判定 + 完全一致の両方）を報告する。
+`true` = on）で off/on 行が交互に混在する。これを `(task, device, size, mode)`
+セルごとに分離し、5 回計測中央値の比・checksum 一致（複合判定 + 完全一致の両方）
+を報告する。
 
-`compare_ab.py` は `framework_version` が before/after で同一であることを
-fail-closed で拒否する（同一バージョンの A/B は before/after 比較として
-意味を持たないという前提）ため、同一バイナリ・同一 `fandhe-ai` バージョンで
-フラグのみを変える本用途には流用できない（`.claude/rules/deps-policy.md`
-「同一バイナリ・off/on を run 単位で交互起動」の設計）。
+`compare_ab.py` は `framework_version` が before/after で同一だと拒否するため、
+同一バイナリ・同一 `fandhe-ai` バージョンでフラグのみ変える本用途には流用できない
+（`.claude/rules/deps-policy.md`「同一バイナリ・off/on を run 単位で交互起動」）。
 
-fail-closed 方針（security.md A08。`compare_gemm_gate.py`／
-`compare_managed_ab.py` と同方針）:
-- `framework != "fandhe-ai"` の行、`tf32:true` の行は判定不能行として除外
-  する（本ツールは「同一実装・同一バイナリで配置フラグのみを変える」
-  A/B 比較契約に限定されるため）
-- `managed`／`device_checksum`／`graph`／`readout`／`metal_split_k` の
-  いずれかが混入した行も、別軸のフラグ違いを H2D pinned staging 配置の
-  違いと取り違えないため除外する
+fail-closed 方針（security.md A08。`compare_gemm_gate.py`／`compare_managed_ab.py`
+と同方針）:
+- `framework != "fandhe-ai"` の行、`tf32:true` の行は判定不能行として除外する
+  （「同一実装・同一バイナリで配置フラグのみを変える」A/B 契約に限定するため）
+- `managed`／`device_checksum`／`graph`／`readout`／`metal_split_k` のいずれかが
+  混入した行も、別軸のフラグ違いを pinned staging 配置の違いと取り違えないため除外する
 - 各セル off/on とも「ちょうど 5 件」でなければ「判定不能」
 - `warmup`/`iters`/`version` が off/on で不一致なら「判定不能」
-- checksum が複合判定（`checksum_contract.checksums_match`）を外れれば
-  「判定不能」。加えて完全一致（`==`）列を別途表示する（#1585 の核心契約
-  「配置に依らず bit 同一」の裏取りのため、複合判定 pass だけでは契約破れ
-  を隠してしまう）
+- checksum が複合判定（`checksum_contract.checksums_match`）を外れれば「判定不能」。
+  加えて完全一致（`==`）列を別表示する（#1585「配置に依らず bit 同一」の裏取り。
+  複合判定 pass だけでは契約破れを隠す）
 """
 
 import importlib.util
@@ -51,8 +46,7 @@ def _import_from_path(name, filename):
 
 checksum_contract = _import_from_path("checksum_contract", "checksum_contract.py")
 
-# `_cell_key` がグループ化に使う識別フィールドの許容値（イシュー #1585・
-# github-actions レビュー指摘）。`run_ab_pinned_h2d_cuda.sh` が起動する
+# `_cell_key` がグループ化に使う識別フィールドの許容値。`run_ab_pinned_h2d_cuda.sh` が起動する
 # `bench-fandhe` の task（`--phases` 指定時は `<task>_phases`）・device
 # （`summarize.py::DEVICE_ORDER` と同じ許容集合。本ツールは CUDA pinned_h2d
 # 配置専用のため `cuda` のみだが、将来の拡張余地を残し他デバイスも許容する）・
@@ -65,28 +59,18 @@ _VALID_MODES = frozenset({"fresh", "reuse"})
 
 
 def _valid_cell_identity(obj):
-    """`_cell_key` がグループ化キーへ使う `task`/`device`/`size`/`mode`/
-    `phase` の型・値域を検証する（イシュー #1585・github-actions レビュー
-    指摘）。
+    """`_cell_key` がグループ化キーに使う `task`/`device`/`size`/`mode`/`phase` の型・値域を検証する。
 
-    これらを検証せずに読み込むと、正常な off/on 各 5 件からこれらの
-    フィールドを削除した行でも `_cell_key` が `(None, None, None,
-    "fresh", None)` のような単一セルへ迂回して集約され、比較対象が
-    実際には不明であるにもかかわらず判定 "ok" となりうる（fail-open の
-    おそれ。`pinned_h2d` フィールド自体の型検証だけでは防げない）。
+    未検証だと、これらのフィールドを削除した行でも `_cell_key` が
+    `(None, None, None, "fresh", None)` のような単一セルへ集約され、比較対象が
+    不明なまま判定 "ok" となりうる（fail-open。`pinned_h2d` 自体の型検証では防げない）。
 
-    `task`/`device`/`mode` は `frozenset` への `in`/`not in` 判定の前に
-    必ず `isinstance(..., str)` で型を確認する（codex-review 指摘・
-    イシュー #1585 3 巡目）。JSON の配列・オブジェクト（Python では
-    list/dict）は非 hashable なため、型確認なしに `not in _VALID_TASKS`
-    等の集合メンバーシップ判定へ直接渡すと、`False` を返す前に
-    `TypeError` を送出してクラッシュする（`load_rows` は「不正な行は
-    理由付きでスキップする」契約〈A08〉のため、判定不能な行が
-    プロセス全体を落とすのは fail-open ではなく可用性の欠陥だが、
-    いずれにせよここで通常の「不正行スキップ」経路へ倒す必要がある）。
-    `phase` も `_cell_key` のグループ化キーに含まれるため同様に検証する
-    （list/dict のまま `cells.setdefault(key, ...)` の辞書キーに使われると
-    `split_off_on` 側で同種の `TypeError` を招く）。
+    `task`/`device`/`mode` は `frozenset` への `in` 判定の前に必ず
+    `isinstance(..., str)` で確認する。JSON の配列・オブジェクト（list/dict）は
+    非 hashable で、直接渡すと `TypeError` で落ちるため、通常の「不正行スキップ」
+    経路（`load_rows` の契約〈A08〉）へ倒す。`phase` も `_cell_key` のキーに
+    含まれるため同様に検証する（list/dict のままだと `split_off_on` で同種の
+    `TypeError` を招く）。
     """
     task = obj.get("task")
     if not isinstance(task, str) or task not in _VALID_TASKS:
@@ -112,10 +96,9 @@ def load_rows(path):
     `pinned_h2d` フィールドの型検証は summarize.py/compare_gemm_gate.py と同じ
     fail-closed 方針（bool 以外はスキップ）。`task`/`device`/`size`/`mode`
     （`_cell_key` が使う識別フィールド）も `_valid_cell_identity` で検証する
-    （イシュー #1585・github-actions レビュー指摘。詳細は同関数 docstring）。
+    （詳細は同関数 docstring）。
 
-    加えて `framework`/`tf32` を検証する（`compare_managed_ab.py`
-    〈イシュー #1353・PR #1397 codex-review 指摘〉と同方針）。本ツールは
+    加えて `framework`/`tf32` を検証する（`compare_managed_ab.py` と同方針）。本ツールは
     「同一実装（`fandhe-ai`）の同一バイナリで `--pinned-h2d` 配置フラグ
     のみを変える」A/B 比較契約（モジュール docstring）に限定される。
     この検証を欠くと、`framework` が全行で欠損した記録
@@ -280,8 +263,7 @@ def split_off_on(rows):
 
 
 def _valid_field_value(field, v):
-    """`warmup`／`iters`／`version` 1 値の型・値域を検証する（イシュー
-    #1585・github-actions レビュー指摘）。
+    """`warmup`／`iters`／`version` 1 値の型・値域を検証する。
 
     `bool` は Python では `int` のサブクラス（`True == 1`）のため、
     `isinstance(v, int)` だけでは `warmup=True` のような型混入を弾けない。
@@ -327,7 +309,7 @@ def evaluate_cell(off_rows, on_rows):
             ),
         }
     for field in ("warmup", "iters", "version"):
-        # イシュー #1585（github-actions レビュー指摘・2 巡目）: `bool` は
+        # `bool` は
         # Python では `int` のサブクラスで `True == 1`／`hash(True) ==
         # hash(1)` が成立するため、型検証より先に `set` 化すると
         # `iters=[1, True, 1, 1, 1]` のような入力で `True` が同値の `1` に
@@ -338,21 +320,21 @@ def evaluate_cell(off_rows, on_rows):
         off_raw = [r.get(field) for r in off_rows]
         on_raw = [r.get(field) for r in on_rows]
         # 全行欠損（`r.get(field)` が None）でも生値リストの一致判定は
-        # 通ってしまう（codex-review 指摘）。欠損・不正値を明示的に
+        # 通ってしまう。欠損・不正値を明示的に
         # 判定不能として拒否する。
         if None in off_raw or None in on_raw:
             return {
                 "status": "undeterminable",
                 "reason": f"'{field}' が off または on の行に欠損している",
             }
-        # イシュー #1585（github-actions レビュー指摘）: 型・値域を検証する。
+        # 型・値域を検証する。
         # 欠損チェック（上）と一致チェック（下）だけでは
         # `warmup=-1`／`iters=0`／`version=""` のような不正値でも off/on
         # 双方で揃ってさえいれば「一致」として素通りしてしまう（fail-open
         # のおそれ）。生値リストの各要素に対して明示的に妥当性を検証する。
         #
         # `invalid_values` は `set` ではなく `list` として構築する
-        # （codex-review 指摘・イシュー #1585 3 巡目）: 外部 JSONL の
+        # 外部 JSONL の
         # `warmup`/`iters`/`version` は任意の JSON 値になりうり、配列・
         # オブジェクト（Python の list/dict）は非 hashable。`_valid_field_value`
         # がそれらを「不正」と正しく判定しても、判定結果を `set` 内包表記へ
@@ -388,8 +370,8 @@ def evaluate_cell(off_rows, on_rows):
                 ),
             }
 
-    # 計測時間の有限性・正数性を off/on 両方について検証する（codex-review
-    # 指摘: off 側のみ検査していると on 側の負数・Infinity/NaN を弾けない）。
+    # 計測時間の有限性・正数性を off/on 両方について検証する
+    # （off 側のみ検査していると on 側の負数・Infinity/NaN を弾けない）。
     for label, group_rows in (("off", off_rows), ("on", on_rows)):
         for r in group_rows:
             v = r.get("median_s")
@@ -411,7 +393,7 @@ def evaluate_cell(off_rows, on_rows):
 
     off_checksums = [r.get("checksum") for r in off_rows]
     on_checksums = [r.get("checksum") for r in on_rows]
-    # イシュー #1585（github-actions レビュー指摘）: `bool` は `int` の
+    # `bool` は `int` の
     # サブクラス（`True == 1`）のため、`checksum` に `bool` が混入すると
     # `checksums_match`／`==` が数値として扱ってしまい「完全一致」と
     # 誤判定されうる。欠損（`None`）に加え非数値・`bool` も明示的に拒否
@@ -485,7 +467,7 @@ def render_markdown(cells):
             else ("複合判定 ok" if result["checksum_composite_match"] else "不一致")
         )
         # ADOPT 候補の判定は時間比だけでなく checksum 完全一致も要求する
-        # （codex-review 指摘: docs の採用条件「checksum 完全一致」との整合。
+        # （docs の採用条件「checksum 完全一致」との整合。
         # 複合判定 ok に留まる僅差〈例 off=1.0/on=1.000001〉を ADOPT 候補と
         # 表示してしまうと、採用条件を満たしていないのに満たしたかのように
         # 読める）。
