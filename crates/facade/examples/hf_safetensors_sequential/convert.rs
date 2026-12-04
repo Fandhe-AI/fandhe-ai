@@ -4,32 +4,28 @@
 //!
 //! ## 呼び出し文脈
 //!
-//! `main.rs`（本 example 本体。合成チェックポイントの生成に
-//! [`to_pytorch_layout`] を使い、ロード側の復元に [`from_pytorch_layout`]
-//! を使う）と `crates/facade/tests/interop_safetensors_hf_layout.rs`
-//! （`#[path]` で本ファイルを直接取り込む統合テスト）の 2 箇所から
-//! 使われる、本ディレクトリの変換ロジック一次ソースである。
+//! `main.rs`（合成チェックポイントの生成に [`to_pytorch_layout`]、ロード側の
+//! 復元に [`from_pytorch_layout`] を使う）と
+//! `crates/facade/tests/interop_safetensors_hf_layout.rs`（`#[path]` で本
+//! ファイルを取り込む統合テスト）の 2 箇所から使う、変換ロジックの一次ソース。
 //!
 //! ## 対象アーキテクチャ（スコープ限定）
 //!
 //! `compat::Sequential::new().add_embedding(..).add_transformer_encoder(..)`
-//! の 2 層構成**限定**。他のレイヤー種別（`Linear` 単体・`Conv2d` 等）や
-//! 他アーキテクチャ（GPT-2 `Conv1D` の逆規約・HF BERT の
+//! の 2 層構成**限定**。他のレイヤー種別（`Linear` 単体・`Conv2d` 等）や他
+//! アーキテクチャ（GPT-2 `Conv1D` の逆規約・HF BERT の
 //! `attention.self.query.*` 形式等）は対象外（`docs/
-//! huggingface-safetensors-interop-guide.md` §2「前提と非目標」参照）。
-//! 全 HF アーキテクチャへの一般化は本イシューのスコープ外。
+//! huggingface-safetensors-interop-guide.md` §2）。全 HF アーキテクチャへの
+//! 一般化は本イシュー（#2080）のスコープ外。
 //!
 //! ## REQ-7 契約（`.claude/rules/deps-policy.md`・
 //! `crates/onnx-interop/src/st_load.rs` モジュール doc と同型）
 //!
-//! 1. **暗黙アダプタなし**: レイアウトの差（転置・pack/split）は本
-//!    モジュールが明示的に行う操作としてのみ存在し、`load_safetensors_f32`
-//!    自体は一切変換しない（`fandhe_ai::interop::safetensors` はそのまま
-//!    使う）。
-//! 2. **無言 skip 禁止**: 変換規則にも `extra_allowlist` にも無い
-//!    キーは [`ConvertError::UnexpectedKey`] で拒否する（
-//!    [`from_pytorch_layout`]）。欠落キーは [`ConvertError::MissingKey`]
-//!    で拒否する。
+//! 1. **暗黙アダプタなし**: レイアウトの差（転置・pack/split）は本モジュールが
+//!    明示的に行う。`load_safetensors_f32` 自体は一切変換しない。
+//! 2. **無言 skip 禁止**: 変換規則にも `extra_allowlist` にも無いキーは
+//!    [`ConvertError::UnexpectedKey`]（[`from_pytorch_layout`]）、欠落キーは
+//!    [`ConvertError::MissingKey`] で拒否する。
 //! 3. **shape 検証を分割・転置より先に行う**（index panic を起こさない。
 //!    `.claude/rules/security.md` A03）。
 
@@ -137,7 +133,7 @@ fn check_shape(tensor: &Tensor<f32>, expected: &[usize], key: &str) -> Result<()
 
 /// `tensor` の rank（次元数）が `expected_rank` と一致することを検査
 /// する。`shape()[i]` による index アクセスより必ず先に呼ぶ
-/// （codex-review 指摘 P0・PR #2224。rank 不足の入力〈例えば 0 次元
+/// （rank 不足の入力〈例えば 0 次元
 /// scalar〉に対する index out of bounds panic を防ぐ。
 /// `.claude/rules/security.md` A03「外部フォーマットは長さ・shape を
 /// 操作前に検証する」）。
@@ -225,8 +221,8 @@ fn pack_in_proj(
         check_shape(t, &[e], key)?;
     }
 
-    // `split_in_proj`（逆方向変換）と対称の checked arithmetic
-    // （codex-review 指摘 P2・PR #2224）。上記 `check_shape` で
+    // `split_in_proj`（逆方向変換）と対称の checked arithmetic。
+    // 上記 `check_shape` で
     // 各射影が `[e, e]`／`[e]` と確認済みとはいえ、`3 * e * e`・
     // `3 * e` という shape 由来の容量計算自体は独立した乗算であり、
     // 通常の `*` は debug build で panic・release build で wrap する。
@@ -389,7 +385,7 @@ pub fn to_pytorch_layout(
                 let v_w = take(&sub, "self_attn.v_proj.weight")?;
                 let v_b = take(&sub, "self_attn.v_proj.bias")?;
                 // `shape()[0]` の index アクセスより先に rank を検査する
-                // （codex-review 指摘 P2・PR #2224。`q_w` が rank 不足
+                // （`q_w` が rank 不足
                 // 〈例えば scalar〉の場合の index out of bounds panic を
                 // 防ぐ。`from_pytorch_layout` 側の rank 検査と対称の
                 // fail-closed 方針）。
@@ -442,7 +438,7 @@ pub fn to_pytorch_layout(
                     known_keys.insert(rest);
                 }
 
-                // REQ-7「無言 skip 禁止」（codex-review 指摘 P2・PR #2224）:
+                // REQ-7「無言 skip 禁止」:
                 // `detect_layer_kind` は代表キー（`self_attn.q_proj.weight`
                 // の有無）のみで層種別を判定するため、上記の既知キー集合
                 // 以外に `sub` が余剰キーを持っていても `take()` は無視
@@ -529,7 +525,7 @@ pub fn from_pytorch_layout(
             LayerKind::Embedding => {
                 let w = take(&sub, "weight")?;
                 // 転置は行わないが、非信頼な外部 shape を無検査で
-                // そのまま流用しない（codex-review 指摘 P0・PR #2224）。
+                // そのまま流用しない。
                 // `compat::Sequential::add_embedding` が要求する
                 // `Embedding.weight` は `[vocab, embed_dim]` の rank 2。
                 check_rank(w, 2, "weight")?;
@@ -566,8 +562,8 @@ pub fn from_pytorch_layout(
                 out.insert(format!("{idx}.self_attn.v_proj.weight"), v_w);
                 out.insert(format!("{idx}.self_attn.v_proj.bias"), v_b);
 
-                // 以下、shape 検証を転置より必ず先に行う（codex-review
-                // 指摘 P0・PR #2224。`.claude/rules/security.md` A03・
+                // 以下、shape 検証を転置より必ず先に行う
+                // （`.claude/rules/security.md` A03・
                 // 本モジュール doc §「REQ-7 契約」3.）。`self_attn.
                 // out_proj.*`・`norm{1,2}.*` は `embed_dim`（`split_in_proj`
                 // が既に検証済みの値）と一致することを、`linear{1,2}.*`
@@ -689,38 +685,23 @@ fn group_by_index(
 }
 
 /// 予測不能な一時ディレクトリを排他生成する RAII ガード
-/// （codex-review 指摘 P0・PR #2224。`.claude/rules/security.md` A03
-/// 「パストラバーサル・symlink 脱出禁止」）。
+/// （`.claude/rules/security.md` A03「パストラバーサル・symlink 脱出禁止」）。
 ///
-/// `main.rs`（example 本体）と
-/// `crates/facade/tests/interop_safetensors_hf_layout.rs`（統合テスト）
-/// の双方から使われる、一時ディレクトリ生成ロジックの一次ソースである
-/// （`convert.rs` は既に両者から `#[path]` で取り込まれているため、
-/// 同型の一時ディレクトリ生成コードを二重実装しない）。
+/// `main.rs` と `crates/facade/tests/interop_safetensors_hf_layout.rs`
+/// の双方から使う、一時ディレクトリ生成の一次ソース（`convert.rs` は両者から `#[path]` で
+/// 取り込まれるため、同型の生成コードを二重実装しない）。
 ///
-/// PID のみを埋め込んだ固定名（例: `fandhe-ai-hf-safetensors-example-
-/// <pid>`）を共有一時ディレクトリ（`/tmp` 等・マルチユーザー環境では
-/// 他ユーザーも書き込み可能）上に構築すると、攻撃者がプロセス起動前に
-/// そのパスへ symlink を先置きした場合 `create_dir_all` がそれを辿って
-/// 追従してしまい、後続の `save_safetensors_f32` が symlink の指す先
-/// （任意の場所）へ書き込む——固定名の `model.safetensors` と合わせて、
-/// 任意ファイル上書きにつながる経路になる。
-///
-/// 本実装は次の 2 点で対処する:
-/// 1. **予測不能化**: PID に加えて `RandomState`（libstd 標準の
-///    HashDoS 対策用ランダムシード。生成のたびに OS エントロピー由来の
-///    新しい鍵を持つ）から得た 128 bit をディレクトリ名に埋め込み、
-///    攻撃者が事前に symlink を仕込めるパスを実質的に無くす（追加
-///    依存なしで乱数を得るための標準的な手法。`.claude/rules/
-///    deps-policy.md` によりランダム生成専用クレートの新規追加は
-///    ユーザー承認が必要なため採らない）。
-/// 2. **排他生成**: `std::fs::create_dir`（`mkdir(2)`。symlink を辿らず、
-///    対象パスに既存のファイル・symlink があれば追従せず
-///    `AlreadyExists` で失敗する。TOCTOU の窓を作らない）で作成し、
-///    名前衝突（`AlreadyExists`）時のみ新しい乱数で限られた回数まで
-///    再試行、それ以外のエラーは呼び出し元へ伝播する（無言 drop
-///    禁止）。`Drop` でディレクトリごと削除するため、呼び出し元が
-///    途中で `?` により早期リターンしてもリークしない。
+/// PID のみの固定名を共有一時ディレクトリ（`/tmp` 等）に作ると、攻撃者が
+/// 先置きした symlink を `create_dir_all` が辿り、後続の
+/// `save_safetensors_f32` が任意の場所へ書き込む経路になる。対処は次の 2 点。
+/// 1. **予測不能化**: PID に加えて `RandomState`（生成のたびに OS エントロピー
+///    由来の新しい鍵を持つ）から得た 128 bit をディレクトリ名に埋め込む。
+///    乱数専用クレートは `.claude/rules/deps-policy.md` により採らない。
+/// 2. **排他生成**: `std::fs::create_dir`（`mkdir(2)`。symlink を辿らず、既存の
+///    ファイル・symlink があれば `AlreadyExists` で失敗する。TOCTOU の窓を作らない）で作成する。
+///    `AlreadyExists` 時のみ新しい乱数で限られた回数まで再試行し、
+///    それ以外のエラーは呼び出し元へ伝播する（無言 drop 禁止）。
+///    `Drop` でディレクトリごと削除するため、早期 `?` でもリークしない。
 pub struct TempDirGuard {
     path: std::path::PathBuf,
 }

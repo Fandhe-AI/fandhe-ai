@@ -12,17 +12,17 @@
 //! - 同一デバイスの Tape 参照（`step_device_param_store_adam`／`_adamw`）とは **bit 一致**を
 //!   まず求める（NaN のみクラス一致）。外れた場合は入力や許容誤差を選び直さず、統一複合判定へ
 //!   切り替えた結果を記録し、それも外れたら実装を止めて所有者へ戻す。
-//! - **例外（CE × Adam／AdamW の実機テストだけ。所有者承認 2026-11-24・決定記録 §13 追加の決定 11。
-//!   イシュー #4367）**: 合否は**全 step の loss と勾配**の REQ-2 統一複合判定（[`Judge::LossGrad`]。
-//!   式・定数・非有限は fail は `Judge::Req2` と同じ）で決め、**更新後のパラメータは合否に使わず**
+//! - **例外（CE × Adam／AdamW の実機テストだけ。決定記録 §13 追加の決定 11。イシュー #4367）**:
+//!   合否は**全 step の loss と勾配**の REQ-2 統一複合判定（[`Judge::LossGrad`]。式・定数・
+//!   非有限は fail は `Judge::Req2` と同じ）で決め、**更新後のパラメータは合否に使わず**
 //!   観測として全件を集計して出力する（bit 不一致件数・最大の絶対誤差・相対誤差・REQ-2 外れ件数）。
 //!   MSE × Adam／AdamW は `Judge::Bits` のまま、SGD × CE も変えない（`Judge::LossGrad` は
 //!   MSE の比較関数と SGD を受け付けない）。
 //! - **LossGrad の比較の定義**: 各 step で、チェーン側は `read_train_chain_grads`（optimizer 段が
 //!   読んだ勾配ワークスペースそのもの）、Tape 側は `param_grads_to_host`（`step_device_param_store_adam`
 //!   系へ渡す `Gradients` と同じもの）で、**その step で各経路が実際に更新に使った勾配**を読んで比べる。
-//!   2 step 目以降は両経路のパラメータが既に少し違うため、勾配の差には前 step までのパラメータ差が
-//!   含まれる（step ごとのパラメータ同期はしない。step 数・構成・入力・lr も選び直さない）。
+//!   2 step 目以降は前 step までのパラメータ差を含む（step ごとのパラメータ同期はしない。
+//!   step 数・構成・入力・lr も選び直さない）。
 //! - ホスト `optim::Adam`／`AdamW` による学習との比較は REQ-2 統一複合判定
 //!   （`composite_close_f32`。tolerance は変更しない）。
 //! - 比較関数は `Device` を引数に取る。CUDA／Metal／ROCm の実機比較は #4369 がこの関数を
@@ -71,7 +71,7 @@ pub(super) enum Judge {
 
 /// 実機の MSE × Adam／AdamW の判定（bit 一致のまま。変更しない）。
 pub(super) const MSE_ADAM_DEVICE_JUDGE: Judge = Judge::Bits;
-/// 実機の CE × Adam／AdamW の判定（所有者承認 2026-11-24。loss と勾配の REQ-2、パラメータは観測）。
+/// 実機の CE × Adam／AdamW の判定（loss と勾配の REQ-2、パラメータは観測）。
 pub(super) const CE_ADAM_DEVICE_JUDGE: Judge = Judge::LossGrad;
 
 /// `Judge::Req2` の集計（比較した要素数・bit 不一致数・最大誤差・判定外れの最初の例）。
@@ -767,8 +767,8 @@ pub(super) fn carry_over_adam_bit_exact(device: Device, decoupled: bool) {
 }
 
 /// 持ち越し比較の損失（各 step）と全パラメータを 1 つの `Req2Tally` へ積む。最初の不一致で止めず全要素を集計し、
-/// 合否は呼び出し側が `finish`（出力してから判定）で決める。要素列（損失列・各パラメータ）の長さの不一致は従来どおり即失敗にする。
-/// パラメータ数の不一致も即失敗にする（以前は `zip` で短い方に合わせ、余分なテンソルを比較していなかった）。
+/// 合否は呼び出し側が `finish`（出力してから判定）で決める。要素列（損失列・各パラメータ）の長さの不一致は即失敗にする。
+/// パラメータ数の不一致も即失敗にする。
 fn tally_carry_over(
     loss_carry: &[f32],
     loss_cont: &[f32],
@@ -1482,7 +1482,7 @@ fn import_rejects_wrong_key_sets_before_decoding_without_echoing_keys() {
         ResidentChainOptimizer,
     );
     let mut cases: Vec<Case> = Vec::new();
-    // num_slots == 0 + 余剰キー多数（旧: 5 + 2L 個まで通る穴）。
+    // num_slots == 0 + 余剰キー多数。
     let mut zero = base.clone();
     zero.retain(|k, _| !k.starts_with("state."));
     zero.insert("num_slots.u64_u16x4".to_string(), encode_u16x4(0));
@@ -1848,7 +1848,7 @@ fn loss_grad_tally_judges_loss_and_grad_but_only_observes_params() {
     assert_eq!((t.loss.bit_mismatch, t.grad.bit_mismatch), (1, 1));
 }
 
-/// 緩和は CE × Adam／AdamW の `LossGrad` に閉じる: `Bits`／`Req2` はパラメータの差で従来どおり落ち、
+/// 緩和は CE × Adam／AdamW の `LossGrad` に閉じる: `Bits`／`Req2` はパラメータの差で落ち、
 /// 実機の判定定数は MSE が `Bits`・CE × Adam が `LossGrad`、`LossGrad` は MSE の比較関数・SGD・
 /// `Req2Tally::finish` に渡せない。
 #[test]
@@ -2022,13 +2022,13 @@ fn per_epoch_lr(decoupled: bool) -> Vec<ResidentChainOptimizer> {
 }
 
 /// 実機共通の CE × Adam／AdamW 本体（CUDA・Metal の両方が呼ぶ）。判定は `CE_ADAM_DEVICE_JUDGE`
-/// （`Judge::LossGrad`。所有者承認 2026-11-24・決定記録 §13 追加の決定 11）: **全 step の loss と勾配**の
+/// （`Judge::LossGrad`。決定記録 §13 追加の決定 11）: **全 step の loss と勾配**の
 /// REQ-2 統一複合判定で合否を決め、更新後のパラメータは合否に使わず観測（bit 不一致件数・最大の絶対誤差・
 /// 相対誤差・REQ-2 外れ件数）として全構成ぶん出力する。比べる勾配は各経路が同じ step で実際に更新に使った
 /// もので、2 step 目以降は前 step までのパラメータ差を含む（同期しない）。構成・入力・許容誤差は選び直さない。
 /// 条件（決定 11 の 5）: loss・勾配のどちらかが REQ-2 を外れたら止めて所有者へ戻す。Metal は #4445 の実測が
 /// 更新後のパラメータ込みの旧判定のため、loss と勾配だけの全構成の実測は本変更の実行で初めて得る。
-/// CUDA は RTX 3060 で実測済み（2026-11-25。GB10 は未実測）。構成は決定記録 #4369 節の 3 層（784-128-64-10）と epoch ごとの学習率変更を含む。
+/// CUDA は RTX 3060 で実測済み（GB10 は未実測）。構成は決定記録 #4369 節の 3 層（784-128-64-10）と epoch ごとの学習率変更を含む。
 #[cfg(any(unix, target_os = "macos"))]
 fn device_adam_ce_suite(device: Device) {
     let mut cases: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
