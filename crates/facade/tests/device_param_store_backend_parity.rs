@@ -344,7 +344,7 @@ fn assert_grad_readout_contract(device: Device, bias_expectation: StrictBiasExpe
 
 /// Metal 実機での AC-R2 契約検証（`assert_grad_readout_contract` 参照）。
 ///
-/// Metal は resident 経路（weight slot は resident 経由で `Some`）で、
+/// Metal は `gemm_fp32_strict_into` の実装により resident 経路（weight slot は resident 経由で `Some`）で、
 /// `gemm_fp32_strict_into_with_bias_reduce_tracked` のオーバーライドにより bias slot
 /// （index 1・3）も resident 経由で `Some` を返す。本テストは
 /// `bias_expectation = StrictBiasExpectation::Resident` で、strict 版

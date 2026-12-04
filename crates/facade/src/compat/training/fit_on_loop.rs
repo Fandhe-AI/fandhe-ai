@@ -25,7 +25,7 @@
 //!   学習 step と同じ損失部品。Tape 経路は使わない・§9）、loss スカラーを読み出す。metrics があるときは logits `[N, C]` を
 //!   ホストへ転送せず、`argmax_rows_device_tracked`（`BackendOps::argmax` の `dim = Some(1)` と同じ
 //!   タイブレーク）で予測クラス `[N]`（`f32` の添字）をデバイス上で求め、loss と同じ `download_many` で取る
-//!   （転送量は C に比例しない。決定記録 §12 の (a2)・m = 2）。ホストへ戻す際に有限・整数・範囲内を検査して `i32` にし、
+//!   （転送量は C に比例しない）。metrics の方式は決定記録 §12 の (a2)（loss と予測クラスの別取得。m = 2）。ホストへ戻す際に有限・整数・範囲内を検査して `i32` にし、
 //!   混同行列のカウントは `u64` のままホストが持つため f32 の丸めを通さない
 //! - **callbacks**: `LrSchedule`・`CsvLogger`・`JsonLogger`・`Lambda`・`EarlyStopping`・`ModelCheckpoint` は
 //!   `run_fit` と同じ順・同じ回数で処理する（`Ema`・`Swa` は E1 が拒否する）。重みのスナップショットを要する

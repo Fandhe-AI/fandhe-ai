@@ -288,8 +288,9 @@ fn collect_named_modules<'a>(
 ///   手前層の副作用〈Dropout の RNG 消費・BatchNorm の running stats 更新〉が tape 経路
 ///   再実行と二重化する）、`forward_host` は `InvalidArgument` を返す。
 ///   `BackendError::Unsupported` は「フォールバックの合図」で `predict_recorded` が捕捉して
-///   再実行するため使わない（直接呼び出しやネスト経由でも黙ってフォールバックさせない。
-///   security.md A04。前例は `ModuleList::forward_host`）。
+///   再実行するため使わない（前例は `ModuleList::forward_host`。`Embedding` は `Unsupported` と
+///   `supports_forward_host() == false` の組だが、本アダプタは直接呼び出しやネスト経由でも黙って
+///   フォールバックさせない方針を優先する。security.md A04）。
 pub(crate) struct FacadeModuleAdapter<P>(pub(crate) P);
 
 impl<P> AutodiffModule for FacadeModuleAdapter<P>

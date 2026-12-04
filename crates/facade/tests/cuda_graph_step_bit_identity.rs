@@ -52,7 +52,8 @@
 //! 両者の標準出力（loss 列・各 step の入力勾配・各 step の重み勾配・各 step 完了直後のパラメータ・
 //! 最終パラメータのビット表現）を比較し、完全一致することを確認する。
 //!
-//! **単一 GPU 環境での自動比較**: `scripts/verify-cuda-graph-step-bit-identity.sh`
+//! **単一 GPU 環境での自動比較**: 上記 2 コマンドの手動実行と目視比較では検出漏れのリスクがあるため、
+//! `scripts/verify-cuda-graph-step-bit-identity.sh`
 //! （CUDA 実機限定・通常 CI では実行しない）が両プロセスを順に実行し
 //! `step[...].loss.bits`／`step[...].param[...][...].bits`／`final.param[...][...].bits` の
 //! 全行を機械的に diff する。不一致があれば非ゼロ終了する（fail-closed）。2 GPU 搭載機での
