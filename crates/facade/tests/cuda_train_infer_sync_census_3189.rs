@@ -1,10 +1,10 @@
 //! イシュー #3189（`docs/perf/train-step-phase-breakdown.md` §19）: GB10 の CUDA で train／infer の
-//! stream 同期回数・launch 回数を数えるための「計数用ドライバ」。
+//! stream 同期回数・launch 回数を数えるための「計数用ドライバ」。本ファイル自体は回数を数えない。
 //!
-//! 本ファイル自体は回数を数えない。`nsys profile --trace=cuda` の下で 1 プロセス 1 窓（`CENSUS_WINDOW`）
-//! × 1 step 数（`CENSUS_STEPS`）を実行し、`orchestrate_gb10.sh` が `nsys stats` の CUDA API 集計から
-//! 回数を取る。1 step あたりの回数は K=20 と K=120 の差分法（`(count(K=120) - count(K=20)) / 100`。
-//! 初期化・初回コンパイル・確保の分を差分で消す。`docs/perf/logs/cuda-train-infer-gb10-3189/RULE.txt` 規則 1・2）。
+//! `nsys profile --trace=cuda` の下で 1 プロセス 1 窓（`CENSUS_WINDOW`）× 1 step 数（`CENSUS_STEPS`）を
+//! 実行し、`orchestrate_gb10.sh` が `nsys stats` の CUDA API 集計から回数を取る。1 step あたりの回数は
+//! K=20 と K=120 の差分法（`(count(K=120) - count(K=20)) / 100`。初期化・初回コンパイル・確保の分を
+//! 差分で消す。`docs/perf/logs/cuda-train-infer-gb10-3189/RULE.txt` 規則 1・2）。
 //!
 //! # 窓
 //!

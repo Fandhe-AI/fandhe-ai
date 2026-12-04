@@ -1,27 +1,19 @@
-//! 低精度 forward（`Linear` 層限定・#1960）と `GradScaler`（AMP・#1721）
-//! を `compat::Sequential::compile_with_amp`（イシュー #1961・親 #1958）
-//! で統合した学習ループの**例**（CI 実行可能なサンプル兼テスト。
-//! `crates/autodiff/src/create_graph.rs` 系の HVP 例〈#2003〉と同じ
-//! 「例としてのテスト」慣行に従う）。
+//! 低精度 forward（`Linear` 層限定・#1960）と `GradScaler`（AMP・#1721）を
+//! `compat::Sequential::compile_with_amp`（イシュー #1961）で統合した学習ループの**例**
+//! （CI 実行可能なサンプル兼テスト）。
 //!
-//! **本ファイルは `fandhe_ai` と `bench_harness::rng` 以外を import
-//! しない**（`crates/facade/tests/optim_amp_train_loop.rs` と同型の
-//! 契約。レビュー・CI では `grep -n
-//! "fandhe_ai_autodiff\|fandhe_ai_tensor_core"
-//! tests/optim_amp_low_precision_fit.rs` がヒット 0 件であることを
-//! 確認する）——`compile_with_amp` の低精度 dtype 指定は facade
-//! ローカルの [`fandhe_ai::compat::AmpDType`] のみで完結するため、
-//! `fandhe_ai_tensor_core::ScalarDType` を呼び出し側が直接扱う必要は
-//! ない。
+//! **本ファイルは `fandhe_ai` と `bench_harness::rng` 以外を import しない**
+//! （`crates/facade/tests/optim_amp_train_loop.rs` と同型の契約。レビュー・CI では
+//! `grep -n "fandhe_ai_autodiff\|fandhe_ai_tensor_core" tests/optim_amp_low_precision_fit.rs` が
+//! ヒット 0 件であることを確認する）。低精度 dtype 指定は facade ローカルの
+//! [`fandhe_ai::compat::AmpDType`] のみで完結し、`fandhe_ai_tensor_core::ScalarDType` を呼び出し側が
+//! 直接扱う必要はない。
 //!
-//! 適用順序契約（forward の低精度化 → scale_loss → backward → unscale
-//! → skip 判定 → optimizer step → update）の正は `compile_with_amp` doc
-//! （`crates/facade/src/compat/training.rs`）を参照。bit 一致検証・
-//! skip／backoff 経路の検証は `compat_sequential_fit_amp.rs` を参照
-//! （本ファイルは「使い方の例」として最終 loss の収束のみを見る）。
+//! 適用順序契約（forward の低精度化 → scale_loss → backward → unscale → skip 判定 → optimizer step →
+//! update）の正は `compile_with_amp` doc（`crates/facade/src/compat/training.rs`）を参照。bit 一致検証・
+//! skip／backoff 経路の検証は `compat_sequential_fit_amp.rs` を参照（本ファイルは最終 loss の収束のみ）。
 //!
-//! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない（`fit` は
-//! 常に CPU `tape()` 固定）。
+//! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない（`fit` は常に CPU `tape()` 固定）。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Tensor;

@@ -2,7 +2,7 @@
 //!
 //! `docs/int8-quant-grade-up-verification-plan.md` §4 の条件 (c) は Transformer 複合ワークロードの
 //! 対 PyTorch 比（量子化効果を測る分母）を要求する。Metal には `baseline_spec()` 同一定義の
-//! 専用実行経路がなく、所有者判断（#2995・2026-10-11）で「facade `TransformerEncoderLayer`
+//! 専用実行経路がなく、所有者判断（#2995）で「facade `TransformerEncoderLayer`
 //! （`Sequential::add_transformer_encoder`）による代替」（案 ii）に決まった。本ファイルは
 //! その経路を `bench_harness::run` の計測プロトコル（warmup 20／iters 20）で測る。
 //!

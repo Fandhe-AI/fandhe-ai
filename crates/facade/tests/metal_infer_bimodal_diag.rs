@@ -2,9 +2,9 @@
 //! （784→256→ReLU→10・batch 64・`Sequential::predict_resident`）に見られる 1 反復時間の
 //! 二峰性を、**1 反復 1 行**の時系列で記録する record-only 診断。
 //!
-//! `metal_infer_tape_build_fixedcost_diag.rs`（#2114）はセル単位の集計値しか出さないため、
-//! 高い側のモードがどの区間・どのカウンタと同時に現れるかを分けられない。本ファイルは
-//! 同じ区間分解を反復ごとに出力し、モード検出・帰属は `aggregate.py`（事前登録規則
+//! `metal_infer_tape_build_fixedcost_diag.rs`（#2114）はセル単位の集計値しか出さないため、高い側の
+//! モードがどの区間・カウンタと同時に現れるかを分けられない。本ファイルは同じ区間分解を反復ごとに
+//! 出力し、モード検出・帰属は `aggregate.py`（事前登録規則
 //! `docs/perf/logs/metal-infer-bimodal-macmini-3183/RULE.txt`）が行う。
 //!
 //! - 腕 R（`metal_infer_bimodal_arm_r`）: `predict_resident` → bench-fandhe と同じ legacy 読み出し

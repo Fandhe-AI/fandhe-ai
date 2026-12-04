@@ -1,24 +1,17 @@
-//! イシュー #2155 の事前登録 A/B マイクロベンチ（`#[ignore]`。実機実測
-//! 専用）。
+//! イシュー #2155 の事前登録 A/B マイクロベンチ（`#[ignore]`。実機実測専用）。
 //!
-//! `docs/perf/logs/gpu-min-log-softmax-2155/README.md`「事前登録判定
-//! 規則」の (3)（5 run 中央値・非後退 ratio<=1.00）・(2)（GPU 経路の
-//! 5 run 間 checksum 完全一致）を計測する。公開 API（`fandhe_ai::
-//! tape_for`・`Var::min`・`Var::log_softmax`）のみを使い、base の
-//! commit（イシュー #2155 適用前。GPU カーネル未結線でホスト
-//! フォールバック経由）へ同じファイルを持ち込めば A/B が取れる設計
-//! （`elementwise_vjp_bench.rs` と同じ「公開 API 経由の forward
-//! 単体計測」方針。backward は対象外——`min`／`log_softmax` forward
-//! の GPU カーネル化がスコープのため）。
+//! `docs/perf/logs/gpu-min-log-softmax-2155/README.md`「事前登録判定規則」の (3)（5 run 中央値・
+//! 非後退 ratio<=1.00）・(2)（GPU 経路の 5 run 間 checksum 完全一致）を計測する。公開 API
+//! （`fandhe_ai::tape_for`・`Var::min`・`Var::log_softmax`）のみを使い、同じファイルを base の
+//! commit（イシュー #2155 適用前。GPU カーネル未結線でホストフォールバック経由）へ持ち込めば A/B が取れる設計
+//! （`elementwise_vjp_bench.rs` と同じ forward 単体計測の方針。backward は対象外——`min`／`log_softmax`
+//! forward の GPU カーネル化がスコープのため）。
 //!
-//! `FANDHE_BENCH_DEVICE` 環境変数（`cpu`〈既定〉／`metal`／`cuda`）で
-//! 対象デバイスを切り替える（`elementwise_vjp_bench.rs` と同じ方式）。
-//! 出力は before/after で diff 可能な固定形式
-//! （`bench[<case>].median_s=`・`bench[<case>].checksum=`）とする。
+//! `FANDHE_BENCH_DEVICE` 環境変数（`cpu`〈既定〉／`metal`／`cuda`）で対象デバイスを切り替える。
+//! 出力は before/after で diff 可能な固定形式（`bench[<case>].median_s=`・`bench[<case>].checksum=`）。
 //!
-//! 固定形状（事前登録）: `min` は `[4096, 4096]` の `dim=None`／
-//! `dim=0`／`dim=1`、`log_softmax` は `[4096, 4096]` の `dim=1` と
-//! `[256, 32768]` の `dim=1`（CUDA 2 パス・Metal 2 パス経路を強制）。
+//! 固定形状（事前登録）: `min` は `[4096, 4096]` の `dim=None`／`dim=0`／`dim=1`、`log_softmax` は
+//! `[4096, 4096]` の `dim=1` と `[256, 32768]` の `dim=1`（CUDA 2 パス・Metal 2 パス経路を強制）。
 
 use bench_harness::median_q1_q3;
 use bench_harness::rng::Xorshift64Star;

@@ -177,15 +177,10 @@ fn facade_tape_reaches_cpu_backend_ops_linalg_inv_directly() {
     assert!(ops.linalg_inv(&a).is_ok());
 }
 
-/// codex-review 指摘の回帰（`Var::unify_backend_error`）: `fandhe_ai::
-/// tape()`（`CpuBackendOps::linalg_cholesky` 本番経路）が返す数値
-/// エラー（非正定値）が、公開ドキュメントどおり
-/// `AutodiffError::InvalidArgument(_)` として観測できることを確認する。
-/// 以前は逆方向（フォールバック側を `Backend(InvalidArgument)` へ
-/// 包む）へ統一していたため、本番経路のみ `AutodiffError::
-/// Backend(BackendError::InvalidArgument(_))` になり、呼び出し元が
-/// ドキュメント記載の variant を照合しても本番経路の失敗を捕捉
-/// できなかった。
+/// `Var::unify_backend_error` の回帰: `fandhe_ai::tape()`
+/// （`CpuBackendOps::linalg_cholesky` 本番経路）が返す数値エラー（非正定値）が、
+/// 公開ドキュメントどおり `AutodiffError::InvalidArgument(_)` として観測できる
+/// （`AutodiffError::Backend(BackendError::InvalidArgument(_))` に包まれない）ことを確認する。
 #[test]
 fn cholesky_non_positive_definite_is_invalid_argument_on_cpu_production_path() {
     // `[[-1]]` は対角が負のため非正定値（`CpuBackendOps::linalg_cholesky`
