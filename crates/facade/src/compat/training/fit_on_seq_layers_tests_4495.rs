@@ -1306,7 +1306,7 @@ fn only_ln_4() -> Sequential {
 pub(super) fn a_with_validation_matches_tape_reference() {
     // CE は CPU では bit 一致のまま。CPU 以外（Metal・CUDA）は bit 一致または REQ-2 統一複合判定（`a_matches_tape_reference` と同じ）。
     // 根拠: 承認記録 #4361 issuecomment-7088709078 の決定 2、実測は M4 で `val_loss 0.94240046 / 0.9424005`
-    // （2026-11-29 所有者承認。RULE-cnn-transformer-4523 §6）。離散結果（バッチ列・件数）は完全一致のまま。
+    // （所有者承認。RULE-cnn-transformer-4523 §6）。離散結果（バッチ列・件数）は完全一致のまま。
     a_with_validation_matches_tape_reference_with(ce_req2_allowed(dev()));
 }
 
@@ -1488,11 +1488,10 @@ fn d_fit_on_matches_the_same_device_tape_reference() {
 /// 最大絶対誤差 5.820766091346741e-11（REQ-2 内）。loss・step_loss・val_loss・val_logits・predict・予測クラスは
 /// bit 一致。3 回測って 3 回とも同じ。`C-gelu-tape` は bit 一致。
 ///
-/// 所有者承認: 2026-11-30。記録 <https://github.com/Fandhe-AI/fandhe-ai/issues/4606#issuecomment-7267755361>、
-/// チャットでの選択の原文「C-sigmoid を登録 (推奨)」。
+/// 所有者承認の記録: <https://github.com/Fandhe-AI/fandhe-ai/issues/4606#issuecomment-7267755361>。
 ///
 /// 登録しないもの: `C-gelu-tape` と、4378 の Dense 経路 `act_*` の MSE 2 構成（いずれも bit 一致）。
-/// CE（`A-*-tape`）は本表ではなく従来どおり `CE_REQ2_MEASURED_KEYS` で判定する。
+/// CE（`A-*-tape`）は本表ではなく `CE_REQ2_MEASURED_KEYS` で判定する。
 const REQ2_MEASURED_4606_NODE_MSE: &[(&str, &str)] = &[("metal:Apple M4", "C-sigmoid-tape")];
 
 /// 登録表 `table` に（機材キー, ラベル）が完全一致で載っているか（純関数。CPU の CI で固定する）。

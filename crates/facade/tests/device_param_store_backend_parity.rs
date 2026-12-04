@@ -1,7 +1,5 @@
-//! イシュー #936（デバイス常駐更新の parity テストとベンチ非後退確認）の
-//! 受け入れ条件 1（parity テスト追加）を、`crates/facade/tests/
-//! device_param_store_train.rs` の CPU tape 限定テストでは検証できない
-//! 実バックエンド（Metal／CUDA）横断で満たす統合テスト。
+//! デバイス常駐更新の parity テスト。`crates/facade/tests/device_param_store_train.rs` の
+//! CPU tape 限定テストでは検証できない実バックエンド（Metal／CUDA）横断の統合テスト。
 //!
 //! `fandhe_ai::tape_for(Device::Metal)`／`tape_for(Device::Cuda(0))`
 //! （composition root。`crates/facade/src/lib.rs::tape_for`）経由で
@@ -10,10 +8,9 @@
 //! （`fandhe_ai_autodiff::optim::Sgd::step` + `Sequential::
 //! apply_parameters`）の最終パラメータと突合する。
 //!
-//! **判定方式**: 設計文書 `docs/device-resident-update-design.md` §5.3・
-//! §7「#936 への引き渡し事項」が定める「決定的シードで 100 step 程度学習
-//! し、最終パラメータのみを統一複合判定（相対誤差 1e-3 未満 または
-//! 絶対誤差 1e-5 未満。`.claude/rules/coding-rust.md`）で比較する」方式
+//! **判定方式**: 設計文書 `docs/device-resident-update-design.md` §5.3・§7 が定める
+//! 「決定的シードで 100 step 程度学習し、最終パラメータのみを統一複合判定（相対誤差
+//! 1e-3 未満 または 絶対誤差 1e-5 未満。`.claude/rules/coding-rust.md`）で比較する」方式
 //! （中間ステップごとの判定は必須としない）。
 //!
 //! **実機ゲーティング**: `cfg(target_os = "macos")` は非 macOS の CI での
@@ -180,24 +177,22 @@ fn device_resident_matches_host_sgd_on_cuda_across_100_steps() {
 }
 
 /// strict 版 `resident_grads_to_host` が bias slot に何を返すかを
-/// バックエンド別に表す（イシュー #1898）。
+/// バックエンド別に表す。
 ///
 /// `gemm_fp32_strict_into_with_bias_reduce_tracked`（`BackendOps` の
-/// trait 既定実装は bias を無視し常に `Ok(false)` を返す）を Metal
-/// のみがオーバーライドし、NT/TN（encode-only カーネル）・NN/TT
-/// フォールバック（ホスト縮約 → `upload_into`）のいずれの経路でも
-/// bias 縮約を resident staging へ書く（イシュー #1566・PR #1659。
-/// `crates/backend-metal/src/ops.rs::MetalBackendOps::gemm_fp32_
-/// strict_into_with_bias_reduce_tracked` doc 参照）。CUDA も #3204 以降は
-/// オーバーライドし、NT/TN ではデバイス上で縮約する（それ以外はホスト縮約
-/// ＋ `upload_into`）。CPU はオーバーライドしないため、bias 縮約は常に
+/// trait 既定実装は bias を無視し常に `Ok(false)` を返す）を Metal・CUDA が
+/// オーバーライドする。Metal は NT/TN（encode-only カーネル）・NN/TT
+/// フォールバック（ホスト縮約 → `upload_into`）のいずれの経路でも bias 縮約を
+/// resident staging へ書く（`crates/backend-metal/src/ops.rs::MetalBackendOps::gemm_fp32_
+/// strict_into_with_bias_reduce_tracked` doc 参照）。CUDA は NT/TN ではデバイス上で縮約する
+/// （それ以外はホスト縮約＋ `upload_into`）。CPU はオーバーライドしないため、bias 縮約は常に
 /// 通常の `Gradients` 経由（`DeviceParamStore::fill_resident_weight_
 /// grad` の `!outcome.bias_filled` 分岐）に留まる。
 #[derive(Clone, Copy)]
 enum StrictBiasExpectation {
     /// CPU: bias slot は resident 経由で充填されないため `None`。
     HostRouted,
-    /// Metal（#1566 以降）・CUDA（#3204 以降）: bias slot も resident
+    /// Metal・CUDA: bias slot も resident
     /// 経由で充填されるため
     /// `Some`。`grad_readout_contract_on_metal`
     /// （`#[cfg(target_os = "macos")]`）のみが構築するため、非 macOS
@@ -208,34 +203,28 @@ enum StrictBiasExpectation {
     Resident,
 }
 
-/// イシュー #1479 の AC-R2（バックエンド差異）を実機で確認する共通
-/// ヘルパ: `device` で 1 step だけ forward・backward し、
+/// AC-R2（バックエンド差異）を実機で確認する共通ヘルパ: `device` で 1 step だけ forward・backward し、
 /// `bias_expectation`（[`StrictBiasExpectation`]）に応じて strict 版
 /// （`resident_grads_to_host`）の bias slot 期待挙動を切り替える。
 ///
 /// weight slot（`build_model` の層順・層内 weight → bias の順序契約。
-/// `Sequential::init_device_param_store` doc 参照）は CPU・Metal
-/// 〈#1555〉・CUDA〈#1559〉のいずれも `gemm_fp32_strict_into` を実装済み
-/// のため resident 経路に到達し常に `Some`。bias slot のみバックエンド
-/// によって異なる（`StrictBiasExpectation` doc 参照）。
+/// `Sequential::init_device_param_store` doc 参照）は CPU・Metal・CUDA のいずれも
+/// `gemm_fp32_strict_into` を実装済みのため resident 経路に到達し常に `Some`。
+/// bias slot のみバックエンドによって異なる（`StrictBiasExpectation` doc 参照）。
 ///
-/// **`resident_grad_capability` が `Some(false)`（`Unsupported`）となる
-/// 分岐**: 本ヘルパの呼び出し元（CPU・Metal・CUDA）はいずれも resident
-/// 経路に到達するためこの分岐は再現しない。同分岐の回帰カバレッジは
-/// `crates/autodiff/src/optim/device_store.rs` の単体テスト
+/// `resident_grad_capability` が `Some(false)`（`Unsupported`）となる分岐は、呼び出し元
+/// （CPU・Metal・CUDA）がいずれも resident 経路に到達するため再現しない。同分岐の回帰
+/// カバレッジは `crates/autodiff/src/optim/device_store.rs` の単体テスト
 /// `resident_grads_to_host_is_unsupported_on_backend_without_gemm_into`
-/// （`MockDeviceOps::new()`。`gemm_fp32_strict_into` 未実装のモック）に
-/// 残る。
+/// （`MockDeviceOps::new()`。`gemm_fp32_strict_into` 未実装のモック）にある。
 ///
 /// unified 版（`param_grads_to_host`）はいずれの場合も全パラメータの
 /// 勾配を `Ok` で返し、host-only 参照実装（`Sgd::step` が使うのと同じ
 /// `bound.trainable_grads`）と統一複合判定で一致することを検証する
 /// （backend 間でカーネルが異なりうるため bit 一致ではなく複合判定）。
 ///
-/// `docs/perf/train-resident-grad-device-update.md` §4「追補: #1479」・
-/// イシュー本文の受入基準 AC-R4 に対応。本エージェント実行環境には
-/// CUDA・Metal 実機がないため、実機再実測は未実施のまま引き継ぐ
-/// （未実測は下記個別テストの doc に明記）。
+/// `docs/perf/train-resident-grad-device-update.md` §4 の AC-R4 に対応。実機再実測は
+/// 未実施（未実測は下記個別テストの doc に明記）。
 fn assert_grad_readout_contract(device: Device, bias_expectation: StrictBiasExpectation) {
     let model = build_model();
     let (x_data, y_data) = gen_regression_data(SEED_DATA);
@@ -277,8 +266,7 @@ fn assert_grad_readout_contract(device: Device, bias_expectation: StrictBiasExpe
 
     // strict 版の bias slot が `Some` の場合（Metal）、統合版
     // `param_grads_to_host` の同 index と bit 完全一致することを確認
-    // する（同じ staging バッファからの download のはず。イシュー
-    // #1898）。ホスト参照実装との比較は下記のとおり統一複合判定の
+    // する（同じ staging バッファからの download のはず）。ホスト参照実装との比較は下記のとおり統一複合判定の
     // ままで、ここでは strict 版と統合版の内部整合のみを bit 単位で
     // 検証する。
     if matches!(bias_expectation, StrictBiasExpectation::Resident) {
@@ -356,30 +344,15 @@ fn assert_grad_readout_contract(device: Device, bias_expectation: StrictBiasExpe
 
 /// Metal 実機での AC-R2 契約検証（`assert_grad_readout_contract` 参照）。
 ///
-/// イシュー #1479 実装セッションでは本エージェント実行環境に Metal 実機が
-/// なかったため未実測のまま引き継がれていたが、イシュー #1555（Metal
-/// `gemm_fp32_strict_into` の実装）で Metal は resident 経路（weight
-/// slot は resident 経由で `Some`）へ移った時点で M4 Max 実機実測 pass
-/// 済みだった。
-///
-/// **イシュー #1898 で是正（本テスト自体の期待を更新）**: その後イシュー
-/// #1566（PR #1659。Metal `gemm_fp32_strict_into_with_bias_reduce_
-/// tracked` オーバーライドの追加）により、Metal は bias slot（index
-/// 1・3）も resident 経由で `Some` を返すようになった。本テストは
-/// 従来「Metal も CPU・CUDA と同じく bias slot は `None`」という古い
-/// 期待のまま据え置かれていたため、#1566 マージ後の main
-/// （`e851e91a..565300e4`）で「param 1（bias）の resident 充填状態が
-/// 期待と異なる」で FAIL していた（原因コミット `98c3c67e`）。
-/// `assert_grad_readout_contract` の `bias_expectation` 引数を
-/// `StrictBiasExpectation::Resident` へ更新し、strict 版
-/// `resident_grads_to_host` が weight slot（index 0・2）・bias slot
-/// （index 1・3）とも `Some` で返すこと（`gemm_fp32_strict_into_
-/// with_bias_reduce_tracked` は NT/TN・NN/TT フォールバックいずれも
-/// bias 縮約を resident staging へ書く）・その値が統合版
-/// `param_grads_to_host` の同 index と bit 完全一致すること・統合版が
-/// 返す全パラメータ勾配がホスト参照実装と統一複合判定内で一致すること
-/// を検証する（M4 Max 実機実測は未実施のまま Mac セッションへ申し送り。
-/// `docs/perf/logs/grad-readout-contract-1898/` 参照）。
+/// Metal は `gemm_fp32_strict_into` の実装により resident 経路（weight slot は resident 経由で `Some`）で、
+/// `gemm_fp32_strict_into_with_bias_reduce_tracked` のオーバーライドにより bias slot
+/// （index 1・3）も resident 経由で `Some` を返す。本テストは
+/// `bias_expectation = StrictBiasExpectation::Resident` で、strict 版
+/// `resident_grads_to_host` が weight slot（index 0・2）・bias slot（index 1・3）とも
+/// `Some` で返すこと（NT/TN・NN/TT フォールバックいずれも bias 縮約を resident staging へ書く）・
+/// その値が統合版 `param_grads_to_host` の同 index と bit 完全一致すること・統合版が返す
+/// 全パラメータ勾配がホスト参照実装と統一複合判定内で一致することを検証する
+/// （M4 Max 実機実測は未実施。`docs/perf/logs/grad-readout-contract-1898/` 参照）。
 ///
 /// ```sh
 /// cargo test -p fandhe-ai --test device_param_store_backend_parity -- --ignored --nocapture
@@ -393,23 +366,15 @@ fn grad_readout_contract_on_metal() {
 
 /// CUDA 実機での AC-R2 契約検証（`assert_grad_readout_contract` 参照）。
 ///
-/// イシュー #1479 実装セッションでは本エージェント実行環境に CUDA 実機が
-/// なかったため未実測のまま引き継がれていたが、イシュー #1480 の GB10
-/// 実機実測（2026-09-09）で pass 済みだった（`docs/perf/logs/
-/// cuda-graph-step-grad-1480/grad_readout_contract_on_cuda.log`）。その後
-/// イシュー #1559 で CUDA が `gemm_fp32_strict_into` を実装したことにより
-/// `resident_grad_capability` が `Some(true)` へ確定し、weight slot は
-/// resident 経由で `Some` を返す側へ移行した（`crates/backend-cuda/src/
-/// ops.rs::CudaBackendOps::gemm_fp32_strict_into` doc 参照）。
+/// weight slot は `gemm_fp32_strict_into` の実装により `resident_grad_capability` が
+/// `Some(true)` で、resident 経由で `Some` を返す（`crates/backend-cuda/src/ops.rs::
+/// CudaBackendOps::gemm_fp32_strict_into` doc 参照）。GB10 実機実測（2026-09-09）で pass
+/// 済み（`docs/perf/logs/cuda-graph-step-grad-1480/grad_readout_contract_on_cuda.log`）。
 ///
-/// **CUDA は bias slot も resident 経由で `Some`（イシュー #3204 で変更）**:
-/// イシュー #1898 の時点では CUDA は
-/// `gemm_fp32_strict_into_with_bias_reduce_tracked` をオーバーライドせず
-/// bias slot は `None`（`HostRouted`）だった。#3204 で CUDA もオーバーライド
-/// したため、期待を Metal と同じ `Resident` へ是正した（NT/TN はデバイス上で
-/// 縮約、それ以外はホスト縮約＋`upload_into`。いずれも `Ok(true)`）。本
-/// エージェント実行環境には CUDA 実機がないため、この契約下での実機再実測は
-/// 未実施のまま引き継ぐ（GB10 での実行は未検証）。
+/// **CUDA は bias slot も resident 経由で `Some`**: CUDA が
+/// `gemm_fp32_strict_into_with_bias_reduce_tracked` をオーバーライドするため、期待は Metal
+/// と同じ `Resident`（NT/TN はデバイス上で縮約、それ以外はホスト縮約＋`upload_into`。
+/// いずれも `Ok(true)`）。この契約下での実機再実測は未実施（GB10 での実行は未検証）。
 ///
 /// ```sh
 /// cargo test -p fandhe-ai --test device_param_store_backend_parity -- --ignored --nocapture
@@ -422,8 +387,8 @@ fn grad_readout_contract_on_cuda() {
 
 /// CPU（実機不要）: strict 版の bias slot は resident 経由で充填されず `None`
 /// （`gemm_fp32_strict_into_with_bias_reduce_tracked` を CPU は
-/// オーバーライドしない。`StrictBiasExpectation::HostRouted`）。CUDA が #3204 で
-/// `Resident` へ移ったあと `HostRouted` を構築する唯一のテストで、CI で回る。
+/// オーバーライドしない。`StrictBiasExpectation::HostRouted`）。`HostRouted` を構築する
+/// 唯一のテストで、CI で回る。
 #[test]
 fn grad_readout_contract_on_cpu() {
     assert_grad_readout_contract(Device::Cpu, StrictBiasExpectation::HostRouted);

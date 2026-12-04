@@ -1,5 +1,5 @@
 //! callbacks（`EarlyStopping`／`ModelCheckpoint`／LR scheduler 連携）・
-//! `validation_data`（イシュー #1763・親 #1618）の統合テスト。
+//! `validation_data` の統合テスト。
 //! `compat_sequential_fit.rs` と同じ方針で `fandhe_ai` のみを import
 //! し、比較対象の手動ループも facade 経由の既存メソッドだけで組み立てる
 //! （`fit_with_callbacks` が手動ループと**同一の演算列**であることを
@@ -727,11 +727,9 @@ fn fit_with_callbacks_alongside_shuffle_is_reproducible_under_manual_seed() {
 // =====================================================================
 // 16. EarlyStopping: `restore_best_weights` は epoch 途中のコール
 //     バックエラー（`fit_with_callbacks` の `Err` 早期 return）を
-//     またいでも適用される（イシュー #1763 PR #1883 レビュー指摘の
-//     回帰テスト。従来は `LrSchedule::advance` 等のエラーが
-//     `run_fit` 末尾の `restore_best_weights` を素通りしていたため、
-//     `EarlyStopping` が保持していた best スナップショットが失われて
-//     いた）
+//     またいでも適用される（`LrSchedule::advance` 等のエラーで
+//     `run_fit` 末尾の `restore_best_weights` を素通りして
+//     `EarlyStopping` の best スナップショットが失われないことの回帰テスト）
 // =====================================================================
 
 /// epoch 3 開始時の LR 同期でのみ `NaN` を返す（`step == 3`）。

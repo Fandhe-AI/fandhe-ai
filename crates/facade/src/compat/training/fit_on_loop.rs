@@ -1,16 +1,14 @@
-//! `Sequential::fit_on` 系の GPU 学習ループ本体（イシュー #4376。決定記録
-//! `docs/compat-gpu-fit-entry-decision.md` §4・§6・§9・§12。親 #4357）。
+//! `Sequential::fit_on` 系の GPU 学習ループ本体（決定記録
+//! `docs/compat-gpu-fit-entry-decision.md` §4・§6・§9・§12）。
 //!
 //! # 役割
 //! E1（`fit_on_precheck`）を通ったモデルを、常駐 store 上のチェーン
 //! （`optim::resident_train_chain`。facade は再エクスポートしない内部入口）で epoch ループとして回す。
 //! `run_fit`（CPU の Tape 経路）と同じ学習のバッチ分割・端数バッチ・shuffle（`manual_seed` のグローバル
 //! RNG の消費順）・`History` の集計式を使い、実行時に Tape 経路・CPU へ落ちない（書き込み前の
-//! `Unsupported` もそのまま返す）。
-//!
-//! # 呼び出し元
-//! `training.rs` の `fit_with_callbacks_named_path_to`（E1 → `EarlyStopping` のリセット → ロガーの
-//! `begin_fit` → `set_training(true)` の後に [`Sequential::run_fit_on`] を呼ぶ。`FitPath::Device` のとき）。
+//! `Unsupported` もそのまま返す）。呼び出し元は `training.rs` の
+//! `fit_with_callbacks_named_path_to`（`FitPath::Device` のとき、E1 → `EarlyStopping` のリセット →
+//! ロガーの `begin_fit` → `set_training(true)` の後に [`Sequential::run_fit_on`] を呼ぶ）。
 //!
 //! # 契約の要点
 //! - **E2（`Err` のとき呼び出し前の状態が残る）**: ホストのモデルと optimizer の状態は終了時の書き戻しまで
@@ -24,20 +22,20 @@
 //!   検証 1 バッチは H2D 2（x・y）・待ち 1。D2H は metrics なしで 1（loss スカラー `[]` のみ）、metrics ありで 2
 //!   （loss スカラーと、デバイス行 argmax の予測クラス `[N]`。1 回の `download_many` にまとめるため待ちは 1）
 //! - **検証の損失・metrics**: 検証の forward と損失（mean）はデバイス上で行い（`evaluate_device_chain_loss`。
-//!   学習 step と同じ損失部品。Tape 経路は使わない・§9）、loss スカラーを読み出す。metrics があるときは
-//!   logits `[N, C]` をホストへ転送せず、`argmax_rows_device_tracked`（`BackendOps::argmax` の
-//!   `dim = Some(1)` と同じタイブレーク）で予測クラス `[N]`（`f32` の添字）をデバイス上で求め、loss と同じ
-//!   `download_many` で取る（転送量は C に比例しない）。metrics の方式は決定記録 §12 の (a2)
-//!   （loss と予測クラスの別取得。m = 2）。ホストへ戻す際に有限・整数・範囲内を検査して `i32` にし、
+//!   学習 step と同じ損失部品。Tape 経路は使わない・§9）、loss スカラーを読み出す。metrics があるときは logits `[N, C]` を
+//!   ホストへ転送せず、`argmax_rows_device_tracked`（`BackendOps::argmax` の `dim = Some(1)` と同じ
+//!   タイブレーク）で予測クラス `[N]`（`f32` の添字）をデバイス上で求め、loss と同じ `download_many` で取る
+//!   （転送量は C に比例しない）。metrics の方式は決定記録 §12 の (a2)（loss と予測クラスの別取得。m = 2）。ホストへ戻す際に有限・整数・範囲内を検査して `i32` にし、
 //!   混同行列のカウントは `u64` のままホストが持つため f32 の丸めを通さない
 //! - **callbacks**: `LrSchedule`・`CsvLogger`・`JsonLogger`・`Lambda`・`EarlyStopping`・`ModelCheckpoint` は
 //!   `run_fit` と同じ順・同じ回数で処理する（`Ema`・`Swa` は E1 が拒否する）。重みのスナップショットを要する
-//!   `ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping`（#4377）は、ホストの `state_dict()`
+//!   `ModelCheckpoint`・`restore_best_weights = true` の `EarlyStopping` は、ホストの `state_dict()`
 //!   （終了時まで学習前の重み）ではなく、常駐 store の現在の重みを epoch 末に取り出す
-//!   （[`Sequential::snapshot_state_dict`]。連結 params バッファ 1 本の取得で D2H 1・待ち 1。同じ epoch では
-//!   最初に要した callback が 1 回だけ取得し後続と共有する。取得に失敗しうる epoch も c_e に数える）。取得条件の判定 → 取得 → 保存 → 確定の順で、
-//!   失敗は `Err` として伝播し最良値を確定しない。`restore_best_weights` の復元は正常終了時の書き戻しの後に
-//!   だけ行い（`Err` では適用しない。E2）、optimizer の状態と学習率は最終 epoch のまま
+//!   （[`Sequential::snapshot_state_dict`]。連結 params バッファ 1 本の取得で D2H 1・待ち 1。同じ epoch では最初に要した callback が
+//!   1 回だけ取得し後続と共有する。取得に失敗しうる epoch も c_e に数える）。取得条件の判定 → 取得 →
+//!   保存 → 確定の順で、失敗は `Err` として伝播し最良値を確定しない。`restore_best_weights` の復元は
+//!   正常終了時の書き戻しの後にだけ行い（`Err` では適用しない。E2）、optimizer の状態と学習率は
+//!   最終 epoch のまま
 
 use super::*;
 use crate::compat::callbacks::CheckpointObserveError;
@@ -100,8 +98,8 @@ thread_local! {
 thread_local! {
     /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 学習バッチの x を、`Some` のあいだ
     /// 実際に処理された順に記録する。CPU の `fit`（`training.rs` のバッチループ）と `fit_on` が同じ
-    /// shuffle 順で走ったことを、グローバル RNG の消費位置の一致ではなく**実際のバッチ列**で確かめる
-    /// （PR #4470 レビュー指摘）。`None` のときは何もしない。
+    /// shuffle 順で走ったことを、グローバル RNG の消費位置の一致ではなく**実際のバッチ列**で確かめる。
+    /// `None` のときは何もしない。
     pub(in crate::compat) static TRAIN_BATCH_LOG: std::cell::RefCell<Option<Vec<Vec<u32>>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1120,7 +1118,7 @@ impl Sequential {
         })?;
         // 事前検証（層の検査・チェーン計画の構築）は `run_chain` の入口が行う（本番の
         // `train_step_device_chain_with_optimizer` は書き込み前に同じ検証を必ず通す）。facade 側で
-        // 先に同じ検証を呼ぶと毎バッチ 2 回走るため集約した（PR #4470 レビュー指摘）。差し替え用ランナーも
+        // 先に同じ検証を呼ぶと毎バッチ 2 回走るため集約している。差し替え用ランナーも
         // [`FitOnChainRunner`] の契約どおり同じ事前検証を通すこと。
         // 書き込み前の `Unsupported` もそのまま返す（Tape 経路・CPU へ落とさない。§6・§9）。
         let handle = run_chain(store, &tape.0, &x_res, &y_res, &steps, opt, chain_loss)?;

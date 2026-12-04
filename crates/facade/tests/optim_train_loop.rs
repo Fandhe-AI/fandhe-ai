@@ -1,6 +1,5 @@
-//! `fandhe_ai::optim`（イシュー #961・親 #960）のみを optimizer 面として
-//! 使う学習ループ統合テスト（受入基準 3「利用者が `fandhe_ai::optim` から
-//! optimizer 一式を使えること」の構造的裏付け）。
+//! `fandhe_ai::optim` のみを optimizer 面として使う学習ループ統合テスト
+//! （「利用者が `fandhe_ai::optim` から optimizer 一式を使えること」の構造的裏付け）。
 //!
 //! **本ファイルは `fandhe_ai` と `bench_harness::rng` 以外を import しない**
 //! （`fandhe_ai_autodiff`／`fandhe_ai_tensor_core` を一切 import しない契約。
@@ -15,8 +14,7 @@
 //! `backward → clip → optimizer step`（`fandhe_ai::optim` モジュール doc
 //! 「適用順序契約」節「AMP を使わない場合」を参照。本ファイルは AMP
 //! 非使用の既存経路（無変更で動作する契約）を固定する。AMP 使用時の
-//! 順序は `crates/facade/tests/optim_amp_train_loop.rs`（イシュー #1722）
-//! を参照）。
+//! 順序は `crates/facade/tests/optim_amp_train_loop.rs` を参照）。
 //!
 //! **決定的シード**: モデル・データ・シードは
 //! `crates/facade/tests/compat_sequential_train.rs` と同一

@@ -1,33 +1,23 @@
-//! `fandhe_ai_autodiff::matrix_ops`（イシュー #2144。facade 公開は `Var` の
-//! 委譲メソッドとしてのみ〈#2513〉で、モジュール自体は再エクスポートしない。
-//! `crates/autodiff/src/matrix_ops.rs` モジュール doc 参照） のバックエンド間 parity テスト
-//! （`rearrange_ops_backend_parity.rs` と同型）。
+//! `fandhe_ai_autodiff::matrix_ops`（facade 公開は `Var` の委譲メソッドとしてのみで、
+//! モジュール自体は再エクスポートしない。`crates/autodiff/src/matrix_ops.rs` モジュール doc 参照）
+//! のバックエンド間 parity テスト（`rearrange_ops_backend_parity.rs` と同型）。
 //!
 //! `matrix_ops` は facade から再エクスポートされないため、本テストは
-//! `fandhe_ai_autodiff::matrix_ops::*` を直接 use する（facade の dev
-//! 依存に `fandhe-ai-autodiff` が既に含まれている）。
+//! `fandhe_ai_autodiff::matrix_ops::*` を直接 use する（facade の dev 依存に
+//! `fandhe-ai-autodiff` が含まれている）。
 //!
-//! 本ファイルの契約は `tril`／`triu`／`diag`（1-D→2-D・2-D→1-D の
-//! 両方向を別セルとして扱う）／`trace`／`outer`／`dot` の各演算 ×
-//! {forward, backward} × {CPU vs NaiveOps, CUDA vs CPU, Metal vs CPU}
-//! の各セルを埋めることであり、以下の関数名は網羅表と一対一対応する
-//! （`rearrange_ops_backend_parity.rs` の教訓: 関数名・doc が謳う対象
-//! と実際に実行する演算がずれていた codex-review 指摘の再発防止。
-//! 本ファイル自身も一度「`diag` は 2-D→1-D のみ・backward は `trace`
-//! のみを代表とする」という縮小網羅で codex-review 指摘を受けており
-//! 〈イシュー #2144〉、`diag` の 1-D→2-D 経路（`broadcast_to`／
-//! `masked_fill`／`pad` の合成）は 2-D→1-D 経路（`narrow`／`gather`／
-//! `squeeze` の合成）と別の VJP 経路を持つため代表検証で代替できない
-//! ——両方向を全レイヤーで明示的に検証する）。
+//! 契約は `tril`／`triu`／`diag`（1-D→2-D・2-D→1-D の両方向を別セルとして扱う）／`trace`／
+//! `outer`／`dot` の各演算 × {forward, backward} × {CPU vs NaiveOps, CUDA vs CPU,
+//! Metal vs CPU} の各セルを埋めることで、以下の関数名は網羅表と一対一対応する。関数名・doc が
+//! 謳う対象と実際に実行する演算をずらさない。`diag` の 1-D→2-D 経路（`broadcast_to`／
+//! `masked_fill`／`pad` の合成）は 2-D→1-D 経路（`narrow`／`gather`／`squeeze` の合成）と別の
+//! VJP 経路を持つため代表検証で代替できず、両方向を全レイヤーで明示的に検証する。
 //!
-//! **diagonal の境界値・範囲外の走査（PR #2257 のフォローアップ・イシュー
-//! #2144。ユーザー承認 2026-09-25）**: `tril`／`triu`／`diag`（両方向）
-//! は `Op` 経路が同じでも diagonal 値によってマスク・パディング・
-//! 抽出の境界位置が変わるため、`tril_triu_diagonals`／
-//! `diag_1d_diagonals`（下記）が生成する diagonal 集合を非正方形状
-//! （行 < 列・行 > 列）を含む複数形状で全 forward／backward テストで
-//! 走査する。走査対象の分岐は各 helper 関数の doc を参照。ループは
-//! 既存の各テスト関数内に置き、新規 `#[test]` 関数は追加していない。
+//! **diagonal の境界値・範囲外の走査**: `tril`／`triu`／`diag`（両方向）は `Op` 経路が同じでも
+//! diagonal 値によってマスク・パディング・抽出の境界位置が変わるため、`tril_triu_diagonals`／
+//! `diag_1d_diagonals`（下記）が生成する diagonal 集合を非正方形状（行 < 列・行 > 列）を含む
+//! 複数形状で全 forward／backward テストで走査する（走査対象の分岐は各 helper 関数の doc を参照。
+//! ループは既存の各テスト関数内に置く）。
 //!
 //! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と
 //!   `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
@@ -54,8 +44,7 @@
 //!   省略」はしない）に加え `outer` backward を `cuda_*`／`metal_*`
 //!   という接頭辞で対称に置く（計 8 件）。
 //!
-//!   実機（DGX Spark GB10／Apple Silicon）への到達手段が本エージェント
-//!   実行環境にないため未実施のまま Mac／GB10 セッションへ申し送る
+//!   実機（DGX Spark GB10／Apple Silicon）での実行は未実施
 //!   （`docs/perf/logs/shape-matrix-ops-2144/README.md`）。
 
 use fandhe_ai::Device;
@@ -80,8 +69,7 @@ impl VarSource for fandhe_ai_autodiff::Tape {
 }
 
 /// 形状 `[m, n]`・昇順シーケンス `1.0, 2.0, …` の `Tensor` を生成する
-/// （`tril`／`triu`／`diag`〈2-D→1-D〉の非正方形状セル向け。イシュー
-/// #2144 diagonal 境界是正・PR #2257 のフォローアップ）。
+/// （`tril`／`triu`／`diag`〈2-D→1-D〉の非正方形状セル向け）。
 fn f32_fixture(m: usize, n: usize) -> Tensor<f32> {
     let numel = m * n;
     let data: Vec<f32> = (0..numel).map(|i| (i as f32) + 1.0).collect();
@@ -101,8 +89,7 @@ fn f32_bits(t: &Tensor<f32>) -> Vec<u32> {
 }
 
 /// `tril`／`triu`／`diag`（2-D→1-D）を走査する形状の集合（正方形・
-/// 非正方形状〈行 < 列〉・非正方形状〈行 > 列〉。イシュー #2144
-/// diagonal 境界是正・PR #2257 のフォローアップ。ユーザー承認 2026-09-25）。
+/// 非正方形状〈行 < 列〉・非正方形状〈行 > 列〉）。
 const TRIL_TRIU_SHAPES: [(usize, usize); 3] = [(3, 3), (3, 5), (5, 3)];
 
 /// `diag`（1-D→2-D）を走査する入力ベクタ長の集合（通常長・長さ 1 の
@@ -110,8 +97,7 @@ const TRIL_TRIU_SHAPES: [(usize, usize); 3] = [(3, 3), (3, 5), (5, 3)];
 const DIAG_1D_LENGTHS: [usize; 2] = [3, 1];
 
 /// `tril`／`triu`／`diag`（2-D→1-D）が形状 `[m, n]` に対して走査する
-/// diagonal 集合を生成する（イシュー #2144・PR #2257 のフォローアップ・diagonal 境界
-/// 是正。ユーザー承認 2026-09-25）。`tril` のマスク条件は
+/// diagonal 集合を生成する。`tril` のマスク条件は
 /// `j - i > k`、`triu` のマスク条件は `j - i < k`（いずれも真＝ゼロ化
 /// 対象）で、含む値の意味は次のとおり:
 ///
@@ -163,8 +149,7 @@ fn tril_triu_diagonals(m: usize, n: usize) -> Vec<isize> {
     diagonals
 }
 
-/// `diag`（1-D→2-D）が長さ `n` の入力に対して走査する diagonal 集合
-/// （イシュー #2144・PR #2257 のフォローアップ・diagonal 境界是正）。`diag_1d_to_2d` は
+/// `diag`（1-D→2-D）が長さ `n` の入力に対して走査する diagonal 集合。`diag_1d_to_2d` は
 /// `tril`／`triu` のような早期リターン分岐を持たず、`N = n + |k|` へ
 /// `pad` するだけのため境界というより pad 幅のバリエーションを走査
 /// する: `k == 0`（pad しない分岐）・`k > 0`（`pad` 引数が行
@@ -950,8 +935,7 @@ fn cuda_reduce_ops_forward_matches_cpu_reference() {
 /// `gather`、1-D→2-D は `broadcast_to`／`masked_fill`／`pad`）を持つ
 /// ため、`trace`（内部で `diag(x, 0)`〈2-D→1-D 経路〉を経由）1 演算の
 /// bit 一致だけでは 1-D→2-D 経路・`tril`／`triu`（`masked_fill` 単体
-/// 経路）・`dot`（`mul` の VJP）を代表できない（イシュー #2144
-/// codex-review 指摘。各演算を個別に検証する）。
+/// 経路）・`dot`（`mul` の VJP）を代表できない（各演算を個別に検証する）。
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Metal 実機が必要。docs/perf/logs/shape-matrix-ops-2144/README.md 参照"]

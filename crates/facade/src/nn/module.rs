@@ -1,26 +1,23 @@
-//! facade 独自の `nn::Module` trait（イシュー #2395・親 #2338）。
+//! facade 独自の `nn::Module` trait。
 //!
 //! 役割: facade 利用者が `Var` 演算を自由に組み合わせた独自層を、facade だけの依存で
 //! 定義するための土台である（`fandhe_ai_autodiff::nn::Module::forward` は生の
 //! `fandhe_ai_autodiff::Tape` を引数に取るため facade 利用者は名指しできない。
-//! `docs/facade-nn-module-exposure-decision.md` §1.3）。#2338 承認事項 1（案 B）・
-//! 2（required `forward` ＋ defaulted 6 件。#2400 で凍結 API 3 件・#2401 で introspection 4 件・#2400 の葉単位ロールバック用に `children_mut` を追加し 14 件）・4（`forward` 第 1 引数は
-//! [`crate::TapeRef`]）に従う。
+//! `docs/facade-nn-module-exposure-decision.md` §1.3）。required `forward` ＋ defaulted
+//! 14 件で、`forward` 第 1 引数は [`crate::TapeRef`]。
 //!
 //! REQ-12: 生の `Tape`・`BackendOps`・内部層型（`as_*`・`forward_host`・
 //! `is_pooling` 等の内部フック）は一切載せない。open trait（sealed にしない）で
 //! `dyn Module` が成り立つ。後方互換規則: defaulted メソッドの追加は非破壊、
 //! required メソッドの追加は破壊的変更である。
 //!
-//! `named_parameters`／`set_parameter`／`state_dict`／`load_state_dict`／
-//! `set_training`／`training`／`children`／`named_modules`／`parameter_count`／`type_name`
-//! （後ろ 4 件は #2134 の鏡写し。イシュー #2401）と、凍結 API の `set_requires_grad`／`freeze`／
-//! `requires_grad`（#2137 の鏡写し。#2400）の意味論・命名契約・fail-closed 検証は
+//! `named_parameters`／`set_parameter`／`state_dict`／`load_state_dict`／`set_training`／
+//! `training`／`children`／`named_modules`／`parameter_count`／`type_name`、凍結 API の
+//! `set_requires_grad`／`freeze`／`requires_grad` の意味論・命名契約・fail-closed 検証は
 //! `crates/autodiff/src/nn/module.rs` の同名メソッドと同一である。
 //! `load_state_dict` は autodiff 側の単一実装を crate 内アダプタ（`FacadeModuleAdapter`。
-//! autodiff コンテナへ積む橋渡しを兼ねる。#2397）経由で再利用し、
-//! two-pass 検証・キー昇順適用・逆順ロールバックの一致を構造的に保証する
-//! （コピーによるドリフトを避ける）。
+//! autodiff コンテナへ積む橋渡しを兼ねる）経由で再利用し、two-pass 検証・キー昇順適用・
+//! 逆順ロールバックの一致を構造的に保証する（コピーによるドリフトを避ける）。
 
 use std::collections::{HashMap, HashSet};
 
@@ -97,8 +94,7 @@ pub trait Module {
         true
     }
 
-    /// 層単位の `requires_grad` 凍結（PyTorch `module.requires_grad_(bool)` 相当。
-    /// #2137 の鏡写し・#2400）。
+    /// 層単位の `requires_grad` 凍結（PyTorch `module.requires_grad_(bool)` 相当）。
     ///
     /// 実装者契約: パラメータを持つ層は `requires_grad: bool` を自層に保持し、`forward`
     /// 内でパラメータ葉を `if self.requires_grad { tape.var(&p) } else { tape.var_no_grad(&p) }`
@@ -200,16 +196,15 @@ pub trait Module {
         std::any::type_name::<Self>()
     }
 
-    /// [`Self::children`] の可変版（同じ「名前, 参照」列を同じ順序・同じ名前で返す。
-    /// #2400・PR #2426 レビュー是正。2026-09-29 ユーザー承認済みの公開面追加）。
+    /// [`Self::children`] の可変版（同じ「名前, 参照」列を同じ順序・同じ名前で返す）。
     ///
     /// 用途: 凍結（[`Self::set_requires_grad`]）が失敗したとき、コンテナが子孫を**葉単位**
     /// （葉 = [`Self::children`] が空の層）で呼び出し前の状態へ戻すための可変アクセス。
     /// 子を持つ利用者定義の複合層は `children` と対で必ず実装すること（`children` と同じ子への
     /// 参照を同じ順・同じ名前で返し、名前が同じでも別の子オブジェクトを返してはならない）。
     ///
-    /// 契約と検出範囲（PR #2426 第 6〜8 回レビュー P1 是正。ライブラリは `Module` 参照から真の
-    /// 同一性を得られないため、検出できる範囲を次のとおり定義する）:
+    /// 契約と検出範囲（ライブラリは `Module` 参照から真の同一性を得られないため、検出できる
+    /// 範囲を次のとおり定義する）:
     /// - (a) 実装側の契約: [`Self::children`]／本メソッドは [`Self::set_requires_grad`] の間、
     ///   同じ子を返し続けること。
     /// - (b) ライブラリは、件数・名前・型（[`Self::type_name`]）・データアドレス・サイズで検出
@@ -268,40 +263,34 @@ fn collect_named_modules<'a>(
 }
 
 /// facade の [`Module`] を autodiff 側 `Module` として扱う crate 内専用アダプタ
-/// （イシュー #2397・親 #2338 承認事項 4「借用ハンドル型による橋渡し」。
-/// `docs/facade-nn-module-exposure-decision.md` §6・§10・§14）。
+/// （`docs/facade-nn-module-exposure-decision.md` §6・§10・§14）。
 ///
 /// 役割は 2 つ。`P = &mut M`（`M: Module + ?Sized`）では facade `Module::load_state_dict`
 /// 既定実装が autodiff 側の単一実装を再利用するための内部ブリッジ、`P = Box<dyn Module>`
 /// では autodiff コンテナ（`Box<dyn fandhe_ai_autodiff::nn::Module>`。`'static` 必須）へ
 /// facade 層を積むアダプタ（公開入口は #2398 で `compat::Sequential` に足す。それまで
 /// `nn/mod.rs` からは再エクスポートせず、compat からは到達しない）。
+/// `pub(crate)` で公開面（REQ-12）には出ない。`unsafe` は使わず、autodiff の `&Tape` は
+/// `TapeRef::from_autodiff` の安全な借用変換で facade 層へ渡す。
 ///
-/// `pub(crate)` で公開面（REQ-12）には出ない。`unsafe` は使わず、autodiff の
-/// `&Tape` は `TapeRef::from_autodiff` の安全な借用変換で facade 層へ渡す。
-///
-/// 委譲: `forward`・`named_parameters`・`set_parameter`・`set_training`・`training`・
-/// `set_requires_grad`・`requires_grad`（#2400）・葉単位の凍結スナップショット
-/// `requires_grad_snapshot`／`restore_requires_grad_snapshot`（autodiff コンテナの
-/// ロールバックで内側の複合層の混在状態を `children`／`children_mut` 経由で葉単位に保つ。PR #2426 P1）。`freeze` は autodiff 既定が
-/// `set_requires_grad(false)` を経由するため委譲せず（facade 層が独自に `freeze` を
-/// override していても本アダプタ経由では迂回される）、
-/// `state_dict`／`load_state_dict` は autodiff 既定のまま（委譲済みの
-/// `named_parameters`／`set_parameter` の上で動く。facade 層が独自に
-/// `load_state_dict` を override していても本アダプタ経由では迂回される。
-/// `ModuleList` が子を扱うのと同じ意味論）。`as_*`／`is_pooling` は既定（`None`／`false`）。
-/// `type_name` も委譲する（autodiff 側の表示に利用者の層の型名を出すため。#2401）。
-/// `children` は委譲しない（facade の `&dyn Module` を借用のまま autodiff の
-/// `&dyn Module` へ変換できず、autodiff の `named_modules` はアダプタ内へ降りない）。
-///
-/// ホスト推論経路は非対応: `supports_forward_host` を `false` へ override し
-/// （autodiff 既定は `true`。既定のままだと `compat::Sequential::predict` の事前判定を
-/// 通過し、途中層の `Err` で手前層の副作用〈Dropout の RNG 消費・BatchNorm の running
-/// stats 更新〉が tape 経路再実行と二重化する）、`forward_host` は
-/// `InvalidArgument` を返す（`BackendError::Unsupported` は「フォールバックの合図」で
-/// `predict_recorded` が捕捉して再実行するため使わない。前例は `ModuleList::forward_host`。
-/// `Embedding` は `Unsupported` と `supports_forward_host() == false` の組だが、本アダプタは
-/// 直接呼び出しやネスト経由でも黙ってフォールバックさせない方針を優先する。security.md A04）。
+/// - 委譲する: `forward`・`named_parameters`・`set_parameter`・`set_training`・`training`・
+///   `set_requires_grad`・`requires_grad`・`type_name`（autodiff 側の表示に利用者の層の型名を出す）、
+///   葉単位の凍結スナップショット `requires_grad_snapshot`／`restore_requires_grad_snapshot`
+///   （`children`／`children_mut` 経由。ロールバックで内側の複合層の混在状態を葉単位に保つ）。
+/// - 委譲しない: `freeze`（autodiff 既定が `set_requires_grad(false)` を経由する）、
+///   `state_dict`／`load_state_dict`（autodiff 既定のまま。委譲済みの `named_parameters`／
+///   `set_parameter` の上で動く）。facade 層が独自に override していても本アダプタ経由では
+///   迂回される（`ModuleList` が子を扱うのと同じ意味論）。`as_*`／`is_pooling` は既定
+///   （`None`／`false`）。`children` も委譲しない（facade の `&dyn Module` を借用のまま
+///   autodiff の `&dyn Module` へ変換できず、autodiff の `named_modules` はアダプタ内へ降りない）。
+/// - ホスト推論は非対応: `supports_forward_host` を `false` へ override し（autodiff 既定は
+///   `true`。既定のままだと `compat::Sequential::predict` の事前判定を通過し、途中層の `Err` で
+///   手前層の副作用〈Dropout の RNG 消費・BatchNorm の running stats 更新〉が tape 経路
+///   再実行と二重化する）、`forward_host` は `InvalidArgument` を返す。
+///   `BackendError::Unsupported` は「フォールバックの合図」で `predict_recorded` が捕捉して
+///   再実行するため使わない（前例は `ModuleList::forward_host`。`Embedding` は `Unsupported` と
+///   `supports_forward_host() == false` の組だが、本アダプタは直接呼び出しやネスト経由でも黙って
+///   フォールバックさせない方針を優先する。security.md A04）。
 pub(crate) struct FacadeModuleAdapter<P>(pub(crate) P);
 
 impl<P> AutodiffModule for FacadeModuleAdapter<P>

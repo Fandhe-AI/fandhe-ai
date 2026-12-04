@@ -1,48 +1,33 @@
-//! イシュー #1349（親 #1348・ルート #1341 → #1269）受け入れ条件 (a):
-//! 「学習 step を CUDA Graph capture 経路（opt-in ON）と非 capture 経路
-//! （opt-in OFF）で実行し、10 step の損失・勾配・パラメータが bit 同一
-//! であること」を facade 公開 API 経由で検証する実機テスト。
+//! 学習 step を CUDA Graph capture 経路（opt-in ON）と非 capture 経路（opt-in OFF）で実行し、
+//! 10 step の損失・勾配・パラメータが bit 同一であることを facade 公開 API 経由で検証する
+//! 実機テスト。
 //!
-//! `crates/facade/tests/device_param_store_train.rs`（CPU・
-//! `fandhe_ai::tape()`）と同じ学習ループ構成を `fandhe_ai::tape_for(
-//! Device::Cuda(0))` へ差し替えたもの（共有ヘルパーは
-//! `tests/cuda_graph_step_common/mod.rs`）。capture できるのは update
-//! 区間（`sgd_step_device_tracked`）のみであり forward／backward は対象外
-//! （`docs/backend-cuda-graph-step-capture-design.md` §1・§3.2）ため、
-//! bit 同一性は「同じ update カーネル・同じポインタへ同じ引数で
-//! launch される」という構成上の保証（同 doc §4.5）の直接検証となる。
+//! `crates/facade/tests/device_param_store_train.rs`（CPU・`fandhe_ai::tape()`）と同じ学習ループ
+//! 構成を `fandhe_ai::tape_for(Device::Cuda(0))` へ差し替えたもの（共有ヘルパーは
+//! `tests/cuda_graph_step_common/mod.rs`）。capture できるのは update 区間
+//! （`sgd_step_device_tracked`）のみで forward／backward は対象外
+//! （`docs/backend-cuda-graph-step-capture-design.md` §1・§3.2）のため、bit 同一性は
+//! 「同じ update カーネル・同じポインタへ同じ引数で launch される」という構成上の保証
+//! （同 doc §4.5）の直接検証となる。
 //!
-//! 2 GPU 構成の機械比較テスト（`graph_capture_matches_eager_baseline_
-//! bit_identical_across_two_gpus`）は**別ファイル**
-//! （`tests/cuda_graph_step_two_gpu_bit_identity.rs`）に分離している
-//! （codex-review P2 指摘対応・PR #1390。理由は分離先ファイル・
+//! 2 GPU 構成の機械比較テスト（`graph_capture_matches_eager_baseline_bit_identical_across_two_gpus`）は
+//! **別ファイル**（`tests/cuda_graph_step_two_gpu_bit_identity.rs`）にある（理由は分離先ファイル・
 //! `cuda_graph_step_common/mod.rs` 冒頭コメント参照）。
 //!
-//! **opt-in はプロセス内で最初の CUDA デバイス初期化より前に設定する
-//! 必要がある**（`fandhe_ai::set_cuda_graph_step_enabled` doc 参照）ため、
-//! 本ファイルは 2 プロセス構成にはせず、**先に非 capture 経路（opt-in
-//! OFF）を完走させ、その後で capture 経路（opt-in ON）用に別 ordinal
-//! を使う**——ただし DGX Spark GB10 等の単一 GPU 構成では ordinal 1 が
-//! 存在しないため、この構成では成立しない。そのため実運用は「本ファイル
-//! を 2 回、環境変数 `FANDHE_AI_CUDA_GRAPH_STEP` の有無で切り替えて
-//! それぞれ 1 プロセスとして実行し、出力 JSON を突合する」形を取る
-//! （`--nocapture` で loss ログを標準出力へ出す）。
+//! **opt-in はプロセス内で最初の CUDA デバイス初期化より前に設定する必要がある**
+//! （`fandhe_ai::set_cuda_graph_step_enabled` doc 参照）。単一 GPU 構成（DGX Spark GB10 等）では
+//! 別 ordinal を使う構成が成立しないため、実運用は「本ファイルを 2 回、環境変数
+//! `FANDHE_AI_CUDA_GRAPH_STEP` の有無で切り替えてそれぞれ 1 プロセスとして実行し、出力 JSON を
+//! 突合する」形を取る（`--nocapture` で loss ログを標準出力へ出す）。
 //!
-//! **各テストは必ず `--exact` を付けて単独実行すること（codex-review
-//! P2 指摘対応・PR #1390）**: `eager_baseline`・`graph_capture`・
-//! `graph_capture_completes_training_loop_without_error` の 3 関数名は
-//! いずれも文字列 `graph_capture` を含むため、`--exact` なしの部分一致
-//! フィルタ（旧稿の `-- --ignored --nocapture graph_capture` 等）は
-//! 複数関数を同一プロセス・並行スレッドで選んでしまう。各テストは
-//! プロセスワイドな opt-in フラグ（`fandhe_ai::
-//! set_cuda_graph_step_enabled`）と「最初のデバイス初期化より前に
-//! 固定される」前提を持つため、複数が並行実行されると
-//! （a）ある関数が観測する opt-in の値が他スレッドの変更で不定になる、
-//! （b）「最初のデバイス初期化」がどのテストの呼び出しで発生するか
-//! 実行順序に依存する、という形で検証契約が崩れる（フィルタの部分
-//! 一致によりテストランナー自身が複数関数を選んでしまう構造的な問題
-//! であり、`--test-threads=1` だけでは実行順序が非決定的なままのため
-//! 解決しない）。
+//! **各テストは必ず `--exact` を付けて単独実行すること**: `eager_baseline`・`graph_capture`・
+//! `graph_capture_completes_training_loop_without_error` の 3 関数名はいずれも文字列
+//! `graph_capture` を含むため、`--exact` なしの部分一致フィルタは複数関数を同一プロセス・
+//! 並行スレッドで選んでしまう。各テストはプロセスワイドな opt-in フラグ
+//! （`fandhe_ai::set_cuda_graph_step_enabled`）と「最初のデバイス初期化より前に固定される」
+//! 前提を持つため、並行実行されると（a）ある関数が観測する opt-in の値が不定になる、
+//! （b）「最初のデバイス初期化」がどのテストで発生するか実行順序に依存する、という形で
+//! 検証契約が崩れる（`--test-threads=1` だけでは実行順序が非決定的なまま）。
 //!
 //! 実行コマンド（DGX Spark GB10 等 CUDA 実機。`docs/real-hardware-
 //! verification-env.md` の手順に従う）:
@@ -64,20 +49,15 @@
 //!   -- --ignored --nocapture --exact graph_capture_completes_training_loop_without_error
 //! ```
 //!
-//! 両者の標準出力（loss 列・各 step の入力勾配・各 step の重み勾配
-//! （イシュー #1480）・各 step 完了直後のパラメータ・最終パラメータの
-//! ビット表現）を比較し、完全一致することを確認する。
+//! 両者の標準出力（loss 列・各 step の入力勾配・各 step の重み勾配・各 step 完了直後のパラメータ・
+//! 最終パラメータのビット表現）を比較し、完全一致することを確認する。
 //!
-//! **単一 GPU 環境での自動比較（codex-review P2 指摘対応・PR #1390
-//! 再修正）**: 上記 2 コマンドを手動で実行し目視・手動 diff するのは
-//! 本ファイル自体（2 プロセス構成の制約は変わらない）では検出漏れの
-//! リスクがあるため、`scripts/verify-cuda-graph-step-bit-identity.sh`
+//! **単一 GPU 環境での自動比較**: 上記 2 コマンドの手動実行と目視比較では検出漏れのリスクがあるため、
+//! `scripts/verify-cuda-graph-step-bit-identity.sh`
 //! （CUDA 実機限定・通常 CI では実行しない）が両プロセスを順に実行し
-//! `step[...].loss.bits`／`step[...].param[...][...].bits`／
-//! `final.param[...][...].bits` の全行を機械的に diff する。不一致が
-//! あれば非ゼロ終了する（fail-closed）。2 GPU 搭載機での機械比較は
-//! 別途 `cuda_graph_step_two_gpu_bit_identity.rs`（`assert_eq!` に
-//! よる同一プロセス内比較）が担う。
+//! `step[...].loss.bits`／`step[...].param[...][...].bits`／`final.param[...][...].bits` の
+//! 全行を機械的に diff する。不一致があれば非ゼロ終了する（fail-closed）。2 GPU 搭載機での
+//! 機械比較は `cuda_graph_step_two_gpu_bit_identity.rs`（`assert_eq!` による同一プロセス内比較）が担う。
 
 #[path = "cuda_graph_step_common/mod.rs"]
 mod cuda_graph_step_common;
@@ -143,15 +123,11 @@ fn graph_capture() {
 /// 委ねる。本テストは「opt-in ON の状態で学習ループが最後まで通る」
 /// という弱い受け入れ条件のみを 1 プロセスで検証する）。
 ///
-/// **opt-in を明示的に OFF へ戻す処理は行わない（codex-review P2
-/// 指摘対応・PR #1390 是正）**: 旧稿は末尾で
-/// `set_cuda_graph_step_enabled(false)` を呼んでいたが、これは
-/// プロセスワイドなグローバル状態を書き換える操作であり、他テストが
-/// 同一プロセス・並行スレッドで選ばれた場合（フィルタの部分一致。
-/// ファイル冒頭コメント参照）に競合を引き起こす副作用がある一方、
-/// 本ファイルは各テストを `--exact` で単独実行する契約（同コメント
-/// 参照）のため、プロセス終了時に暗黙に破棄される opt-in フラグを
-/// 明示的にリセットする必要自体がない。
+/// **opt-in を明示的に OFF へ戻す処理は行わない**: `set_cuda_graph_step_enabled(false)` は
+/// プロセスワイドなグローバル状態を書き換えるため、他テストが同一プロセス・並行スレッドで
+/// 選ばれた場合（フィルタの部分一致。ファイル冒頭コメント参照）に競合を起こす。本ファイルは
+/// 各テストを `--exact` で単独実行する契約のため、プロセス終了時に破棄される opt-in フラグを
+/// リセットする必要自体がない。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10 等）必須。単独プロセスで --exact 単独実行すること（opt-in をプロセスワイドに変更するため）"]
 fn graph_capture_completes_training_loop_without_error() {

@@ -740,25 +740,21 @@ fn from_sequential_to_bytes_initializers_match_state_dict_bit_exact() {
     }
 }
 
-/// A6（イシュー #2347・2026-09-28 `from_path` の external data 対応化に
-/// 伴い改訂）: `data_location = EXTERNAL` を持つ initializer のバイト列を
-/// facade の `OnnxModel::from_bytes` へそのまま渡した場合、external data
-/// 対応（`onnx::external_data`。`from_bytes` からは経由しない）を経由
-/// しないため従来どおり `OnnxError::InvalidModel`（`RawDataByteLenMismatch`
-/// 系）で拒否されることを固定する（`onnx::graph::decode_tensor` は
-/// `data_location`／`external_data` を一切参照しないという不変条件の
-/// facade 経由での確認。`crates/onnx-interop/tests/onnx_external_data.rs::
+/// A6: `data_location = EXTERNAL` を持つ initializer のバイト列を facade の
+/// `OnnxModel::from_bytes` へそのまま渡した場合、external data 対応
+/// （`onnx::external_data`。`from_bytes` からは経由しない）を経由しないため
+/// `OnnxError::InvalidModel`（`RawDataByteLenMismatch` 系）で拒否されることを固定する
+/// （`onnx::graph::decode_tensor` は `data_location`／`external_data` を一切参照しない
+/// という不変条件の facade 経由での確認。`crates/onnx-interop/tests/onnx_external_data.rs::
 /// bytes_entry_point_still_rejects_external_data_model` の facade 版）。
 ///
-/// `OnnxModel::from_path` は 2026-09-28 のユーザー承認で external data
-/// 対応へ拡張済み（`docs/facade-onnx-import-exposure-decision.md` §6.3）
-/// のため、本テストの `from_path` 側は「companion `.onnx.data` が実在
-/// しない場合は解決を試みたうえで I/O エラーとして拒否される」ことを
-/// 確認する（`RawDataByteLenMismatch` とは異なるエラー種別になる点が
-/// `from_bytes` との挙動差）。`from_path` が実際に external data を解決
-/// できることの正例は `tests/interop_onnx_external_data.rs::
-/// from_path_resolves_external_data_and_matches_manifest_reference` を
-/// 参照。
+/// `OnnxModel::from_path` は external data に対応しているため
+/// （`docs/facade-onnx-import-exposure-decision.md` §6.3）、本テストの `from_path` 側は
+/// 「companion `.onnx.data` が実在しない場合は解決を試みたうえで I/O エラーとして拒否される」
+/// ことを確認する（`RawDataByteLenMismatch` とは異なるエラー種別になる点が `from_bytes`
+/// との挙動差）。`from_path` が実際に external data を解決できることの正例は
+/// `tests/interop_onnx_external_data.rs::
+/// from_path_resolves_external_data_and_matches_manifest_reference` を参照。
 ///
 /// **`cfg(any(unix, windows))` 限定**: `from_path` の external data 解決は
 /// unix・Windows とも onnx-interop が封じ込めオープンを試みるため、
@@ -814,8 +810,7 @@ fn facade_from_bytes_rejects_external_data_model_from_path_attempts_resolution()
     // 挙動差そのものが本テストの確認対象）。`ExternalDataError::Io` は
     // `map_graph_error` が `OnnxError::Io`（既存 variant。新規 variant は
     // 追加しない）へ写像するため、利用者が `OnnxError::InvalidModel`
-    // ではなく型で I/O 失敗を判別できることも固定する（レビュー対応。
-    // イシュー #2347）。
+    // ではなく型で I/O 失敗を判別できることも固定する。
     let err = OnnxModel::from_path(&onnx_path).expect_err("companion ファイル不在で拒否されるはず");
     assert!(
         matches!(&err, OnnxError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound),
@@ -828,12 +823,10 @@ fn facade_from_bytes_rejects_external_data_model_from_path_attempts_resolution()
     );
 }
 
-/// 上記テストの unix・Windows 以外向け契約版（Cursor Bugbot 指摘・
-/// PRRT_kwDOTuUCJc6mrW… 対応。2026-09-28 イシュー #2349 で訂正）。
+/// 上記テストの unix・Windows 以外向け契約版。
 /// `onnx::external_data::resolve_and_open` 自体は unix・Windows の両方で
-/// 封じ込めオープンに対応済みだが、facade（本クレート）も #2390
-/// 以降は Windows でビルドできるため、本テストは unix・Windows 以外の
-/// 環境向けの契約として残す。cfg を
+/// 封じ込めオープンに対応済みで、facade（本クレート）も Windows でビルドできるため、
+/// 本テストは unix・Windows 以外の環境向けの契約として残す。cfg を
 /// `not(any(unix, windows))` に限定するのは、facade が将来 Windows で
 /// ビルドできるようになった場合に、この「非対応」契約テストが
 /// `from_path` の実際の成功と矛盾する側で固定されるのを防ぐため。本
