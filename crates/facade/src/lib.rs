@@ -1,9 +1,8 @@
-//! composition root（TASK-9.3・イシュー #410・spec 確定は
-//! fandhe-ai-spec#52／spec PR #53。`docs/spec/05-tasks.md:315`）。
+//! composition root（`docs/spec/05-tasks.md:315`）。
 //!
-//! `facade` は 2 つの責務を担う（spec 確定内容）。
+//! `facade` は次の責務を担う。
 //!
-//! 1. **composition root（本クレート・本イシューで実装）**: [`Device`]
+//! 1. **composition root（本クレート）**: [`Device`]
 //!    識別子を受け取り、対応する具体 `BackendOps` 実装
 //!    （`fandhe_ai_backend_cpu::CpuBackendOps`／`fandhe_ai_backend_cuda::CudaBackendOps`／
 //!    `fandhe_ai_backend_metal::MetalBackendOps`）を構築して `fandhe_ai_autodiff::Tape` へ
@@ -13,54 +12,49 @@
 //!    §3.4「`autodiff` は具体クレートへの依存を一切持たない」）を、
 //!    上位でここに一本化する。
 //! 2. **compat 公開面**（[`compat::array`]／[`compat::Sequential`]）:
-//!    TASK-9.4（イシュー #411）で `fandhe_ai_autodiff::compat` から本クレートへ
-//!    移設し実装済み。サポート境界の明文化（`facade` が唯一のサポート
-//!    対象公開 API 面であり `tensor-core`／`autodiff`／`backend-*` は
-//!    内部クレート）は `docs/compat-api-scope.md` を参照。
+//!    サポート境界（`facade` が唯一のサポート対象公開 API 面であり
+//!    `tensor-core`／`autodiff`／`backend-*` は内部クレート）は
+//!    `docs/compat-api-scope.md` を参照。
 //!
-//! 3. **optim 公開面**（[`optim`]。イシュー #961・親 #960。Adam〈coupled
-//!    L2 weight decay〉は #1742・RMSprop／Adagrad は #1743・親 #1610・
-//!    LAMB は #1744）: SGD・AdamW・Adam・RMSprop・Adagrad・LAMB・
-//!    gradient clipping・LR スケジューラを `fandhe_ai::optim` の単一入口へ再エクスポートする。
-//!    値型・純関数のみのため REQ-12 と矛盾しない（詳細は [`optim`]
-//!    モジュール doc）。
+//! 3. **optim 公開面**（[`optim`]）: SGD・AdamW・Adam（coupled L2 weight decay）・RMSprop・
+//!    Adagrad・LAMB・gradient clipping・LR スケジューラを `fandhe_ai::optim` の単一入口へ再エクスポートする。
+//!    値型・純関数のみのため REQ-12 と矛盾しない（詳細は [`optim`] モジュール doc）。
 //!
-//! 4. **data 公開面**（[`data`]。イシュー #1615・親 #1602）: map-style
+//! 4. **data 公開面**（[`data`]）: map-style
 //!    データセット（`Dataset`／`TensorDataset`）とミニバッチ供給
 //!    （`DataLoader`／`DataLoaderConfig`）を `fandhe_ai::data` の単一
 //!    入口へ再エクスポートする。ホスト側だけで完結し `Op`／
 //!    `BackendOps`／VJP を経由しないため REQ-12 と矛盾しない（詳細は
 //!    [`data`] モジュール doc）。
 //!
-//! 5. **nn 公開面**（[`nn::rnn`]。イシュー #1955）: RNN／LSTM／GRU の
+//! 5. **nn 公開面**（[`nn::rnn`]）: RNN／LSTM／GRU の
 //!    Sequence レベル API（`Rnn`／`Lstm`／`Gru`。実体は
-//!    `fandhe_ai_autodiff::nn`。#1647）を `fandhe_ai::nn::rnn` の単一
+//!    `fandhe_ai_autodiff::nn`）を `fandhe_ai::nn::rnn` の単一
 //!    入口へ純再エクスポートする。`forward_seq` が生 `Tape` を引数に
-//!    取るため facade 利用者からは直接呼べず、`impl Tape` に追加した
+//!    取るため facade 利用者からは直接呼べず、`impl Tape` の
 //!    `rnn_forward_seq`／`lstm_forward_seq`／`gru_forward_seq`（`&self.0`
 //!    を渡すだけの薄い委譲。`step_device_param_store` 等と同型）が
-//!    入口となる。イシュー #2535 で多層・双方向・層間 dropout 版
+//!    入口となる。多層・双方向・層間 dropout 版
 //!    （`RnnConfig`・`StackedRnn`／`StackedLstm`／`StackedGru`・戻り値型 2 型）
-//!    も同モジュールへ再エクスポートし、`stacked_rnn_forward_seq`／
-//!    `stacked_lstm_forward_seq`／`stacked_gru_forward_seq` を追加した。
+//!    も同モジュールへ再エクスポートし、入口は `stacked_rnn_forward_seq`／
+//!    `stacked_lstm_forward_seq`／`stacked_gru_forward_seq`。
 //!    値型の再エクスポート＋薄い委譲のみで任意
 //!    `BackendOps` 注入経路を新設しないため REQ-12 と矛盾しない
 //!    （詳細は [`nn::rnn`] モジュール doc）。同じく `nn` 配下に、PyTorch
 //!    `torch.nn.init.*` 相当の初期化関数 9 個と補助 4 名を [`nn::init`] へ
-//!    純再エクスポートする（イシュー #2504。グローバル RNG に従う）。
+//!    純再エクスポートする（グローバル RNG に従う）。
 //!    さらに KV キャッシュ付き attention（`KvCache`・`StatefulAttention`・
 //!    `MultiheadAttentionConfig`）を [`nn::kv_cache`] へ純再エクスポートし、
-//!    入口として `Tape::stateful_attention_forward`（薄い委譲）を追加した
-//!    （イシュー #2579。`docs/kv-cache-design.md` §11.4）。#3096 で外部キャッシュ版
-//!    `Tape::stateful_attention_forward_with_cache` も追加した
+//!    入口は `Tape::stateful_attention_forward`（薄い委譲。`docs/kv-cache-design.md` §11.4）、
+//!    外部キャッシュ版 `Tape::stateful_attention_forward_with_cache`
 //!    （`docs/facade-speculative-decoding-batching-design.md` §19）。
-//!    #3112 でデバイス常駐ページ化キャッシュ（K-3。`PagedKvCache`・`PagedKvCacheConfig`）と
-//!    入口 `Tape::new_paged_kv_cache`／`Tape::paged_attention_forward` も追加した
+//!    デバイス常駐ページ化キャッシュ（`PagedKvCache`・`PagedKvCacheConfig`）の
+//!    入口は `Tape::new_paged_kv_cache`／`Tape::paged_attention_forward`
 //!    （`docs/device-resident-kv-paged-attention-design.md` §6・§13）。
-//!    損失構造体 14 種と引数型 10 種（`Reduction`・各オプション型 9 種。うち 5 種は #2854）は
-//!    [`nn::loss`] へ純再エクスポートする（イシュー #2602・#2854。`docs/facade-nn-loss-structs-exposure-decision.md`）。
+//!    損失構造体 14 種と引数型 10 種（`Reduction`・各オプション型 9 種）は
+//!    [`nn::loss`] へ純再エクスポートする（`docs/facade-nn-loss-structs-exposure-decision.md`）。
 //!
-//! 6. **model 公開面**（[`model`]。イシュー #2087・親 #2082）:
+//! 6. **model 公開面**（[`model`]）:
 //!    ホームディレクトリ配下のキャッシュディレクトリを基盤とする
 //!    ローカル限定モデルレジストリ [`model::ModelRegistry`] を提供
 //!    する。ホスト側のパス管理と [`interop::safetensors`] への委譲
@@ -68,7 +62,7 @@
 //!    矛盾しない（詳細は [`model`] モジュール doc・`docs/facade-
 //!    model-registry-decision.md` 参照）。
 //!
-//! 7. **text 公開面**（[`text`]。イシュー #2937・親 #2935）:
+//! 7. **text 公開面**（[`text`]）:
 //!    語彙 lookup 型のテキスト変換 [`text::TextVectorization`]
 //!    （Keras `TextVectorization` 相当。文字列バッチを `[B, L]` の
 //!    `Tensor<i32>` へ変換する）。ホスト側の処理のみで完結し
@@ -76,7 +70,7 @@
 //!    （標準化・分割は ASCII 限定。詳細は [`text`] モジュール doc・
 //!    `docs/facade-text-vectorization-design.md` §16 参照）。
 //!
-//! 8. **distributed 公開面**（[`distributed`]。イシュー #3147・親 #3143）:
+//! 8. **distributed 公開面**（[`distributed`]）:
 //!    DDP 初期形（std のみの TCP によるホスト側 ring all-reduce）の設定
 //!    [`distributed::DistributedConfig`]・集合の確立・分散ステップ
 //!    （`step_sgd`／`step_adam`／`step_adamw`）。内部型は公開せず、認証・暗号化は無い
@@ -94,26 +88,24 @@
 //! 矛盾するため）。この制約は `tests/api_surface.rs` がソース走査で
 //! 機械的に固定する。
 //!
-//! **`Tape`（composition root が構築する値）の扱い（codex-review PR #424
-//! P1 是正）**: [`tape`]・[`tape_for`] の戻り値は `fandhe_ai_autodiff::Tape` を
-//! そのまま返すのではなく、本クレート所有の newtype [`Tape`] でラップする。
+//! **`Tape`（composition root が構築する値）の扱い**: [`tape`]・[`tape_for`] の戻り値は
+//! `fandhe_ai_autodiff::Tape` をそのまま返すのではなく、本クレート所有の newtype [`Tape`] でラップする。
 //! `fandhe_ai_autodiff::Tape` を素通しすると `Tape::new_with_ops` という
 //! `BackendOps` 注入経路が facade 型として到達可能になり REQ-12 と矛盾する
 //! ため、[`Tape`] は [`Tape::var`]／[`Tape::backward`] の 2 メソッドのみを
 //! 再委譲する（構築は [`tape`]／[`tape_for`] 経由のみで、`fandhe_ai_autodiff::Tape`
 //! の任意構築経路は到達不能なまま）。[`compat::Sequential::forward`]／
-//! [`compat::Sequential::bind`] もこの [`Tape`] 型を引数に取る（旧実装は
-//! `fandhe_ai_autodiff::Tape` を直に引数へ取っており、内部クレートの型が facade の
-//! 公開シグネチャへ直接露出していた。codex-review 指摘）。
+//! [`compat::Sequential::bind`] もこの [`Tape`] 型を引数に取り、内部クレートの型を
+//! facade の公開シグネチャへ直接露出させない。
 //!
-//! [`TapeRef`]（#2394。[`nn::Module::forward`] の第 1 引数）は `var`／`var_from`／`var_no_grad` のみを持つ借用ハンドルで、
+//! [`TapeRef`]（[`nn::Module::forward`] の第 1 引数）は `var`／`var_from`／`var_no_grad` のみを持つ借用ハンドルで、
 //! [`Tape`] の公開メソッドは変えない。crate 外の入口は `From<&Tape>` のみ。
 //!
-//! [`TapeF64`]／[`VarF64`]／[`GradientsF64`]（#2599）は f64 専用の独立自動微分グラフで、
+//! [`TapeF64`]／[`VarF64`]／[`GradientsF64`] は f64 専用の独立自動微分グラフで、
 //! 3 型とも本クレート所有の newtype（`docs/autodiff-var-dtype-multiplexing-design.md`
 //! §4.1・§10.1 の推奨案 D-2）。構築は [`TapeF64::new`]（facade [`Tape`] の借用）のみ。
 //! 高階微分の入口 [`TapeF64::backward_create_graph`] と結果型 [`CreateGraphResultF64`]
-//! （#3786。f32 の [`Tape::backward_create_graph`]／[`CreateGraphResult`] の f64 版）も
+//! （f32 の [`Tape::backward_create_graph`]／[`CreateGraphResult`] の f64 版）も
 //! 同じ newtype 方式で公開する（`docs/autodiff-functional-transforms-design.md` §35・§38）。
 //!
 //! **`Var`／`Gradients`／`AutodiffError`／`LinearVars`（`autodiff` 由来）・
@@ -125,14 +117,12 @@
 //!
 //! # `Device::Cuda(_)`／`Device::Metal` の構築規則
 //!
-//! spec は本規則を「TASK-9.3 実装時にユーザー承認を得て確定」とする
-//! 未決事項として残しているため、以下の最小・自明な規則を採用した
-//! （イシュー #410 実装計画 §2-2。PR 本文でユーザー確認を仰ぐ）。
+//! spec は本規則を未決事項として残しているため、以下の最小・自明な規則を採用する。
 //!
 //! - `Device::Cpu` → `CpuBackendOps::new()`（常に利用可能なため検証不要）。
 //! - `Device::Cuda(ordinal)` → `CudaDeviceProvider::select` で存在検証
 //!   （driver 不在・範囲外 ordinal は [`BackendError`] を返す fail-fast）
-//!   したうえで `CudaBackendOps::new(ordinal)` を構築する。イシュー #929:
+//!   したうえで `CudaBackendOps::new(ordinal)` を構築する。
 //!   `CudaBackendOps` の各演算メソッドは `backend-cuda` 側のプロセス内
 //!   キャッシュ（`crate::context_cache`。`ordinal` キー）を経由するため、
 //!   同一プロセス内で 2 回目以降に `tape_for(Device::Cuda(_))` を呼んでも
@@ -142,12 +132,12 @@
 //! - `Device::Metal`（`cfg(target_os = "macos")`）→ `MetalDeviceProvider::select`
 //!   で検証したうえで `MetalBackendOps::new()` を構築する。
 //! - `Device::Rocm(0)` → `RocmDeviceProvider::select`（HIP・HIPRTC・gfx942 の
-//!   code object のロードを検証。条件付き・実験的。イシュー #3853）したうえで
+//!   code object のロードを検証。条件付き・実験的）したうえで
 //!   `RocmBackendOps::new(target)` を構築する。`Rocm(n >= 1)`・HIP 不在は
 //!   `DeviceUnavailable`（panic しない）。
 //!
 //! 既定デバイスの自動選択（GPU フォールバック等）・デバイス列挙の集約入口
-//! （`Device::available()` 相当の facade 結線）は本イシューのスコープ外
+//! （`Device::available()` 相当の facade 結線）は本クレートのスコープ外
 //! （`docs/public-api-design.md` §4.1 の未決事項を尊重。
 //! out-of-scope-tracking.md 対象）。
 
@@ -259,24 +249,22 @@ pub mod distributed;
 // （`Tape::new_with_ops` という BackendOps 注入経路が到達可能になるため。
 // REQ-12）。`Var`／`Gradients`／`AutodiffError`／`LinearVars`・`Tensor` は
 // 迂回経路を持たない値型・エラー型のため facade の正式な公開契約として
-// 再エクスポートする（codex-review PR #424 P1 是正）。
+// 再エクスポートする。
 // `tests/api_surface.rs::facade_does_not_reexport_tape_or_backend_ops` は
 // `pub use` を行単位（`trimmed.starts_with("pub use")`）で走査するため、
 // 複数行に折り返す `pub use fandhe_ai_autodiff::{ ... };` ブロックは
 // 開き括弧の行しか検査対象に入らず、ブロック内部に `Tape` が紛れ込んでも
-// 検出できない（レビュー指摘対応）。1 文 1 行を維持する。
+// 検出できない。1 文 1 行を維持する。
 //
 // `SgdConfig` はここ（クレート root）と `crate::optim::SgdConfig`
-// （イシュー #961）の 2 経路から再エクスポートされるが、いずれも
+// の 2 経路から再エクスポートされるが、いずれも
 // `fandhe_ai_autodiff::optim::SgdConfig` を指す同一型である（再エクスポート
 // 経路が 2 つあるだけで型は 1 つ。`Tape::step_device_param_store` の
-// 引数型として本経路が既に使われているため、`optim` モジュール新設に
-// 伴いこちら側を除去・付け替えることはしない）。
+// 引数型として本経路が既に使われているため、こちらは除去・付け替えない）。
 //
 // `DeviceParamStore`／`Tape::step_device_param_store`（デバイス常駐更新
-// 経路）は REQ-9 の 2026-08-29 追記（正本 spec
-// `docs/spec/04-requirements.md:213`。実装リポ #984／#986）で `tape()`系・
-// `compat`／`optim` と並ぶ確定入口となった（`docs/compat-api-scope.md` §0）。
+// 経路）は `tape()`系・`compat`／`optim` と並ぶ確定入口（REQ-9。正本 spec
+// `docs/spec/04-requirements.md:213`。`docs/compat-api-scope.md` §0）。
 pub use fandhe_ai_autodiff::optim::{DeviceParamStore, ResidentLeaf, SgdConfig};
 // `Tape::step_device_param_store_adam`／`_adamw`（イシュー #1959）の
 // 引数型として使う。`AdamConfig`／`AdamWConfig` 自体は `crate::optim`
@@ -896,7 +884,7 @@ impl Tape {
         source.to_tape(&self.0)
     }
 
-    /// 子テープ方式の高階微分（`create_graph`）入口（イシュー #2545・
+    /// 子テープ方式の高階微分（`create_graph`）入口（
     /// `fandhe_ai_autodiff::Tape::backward_create_graph` への薄い委譲。
     /// 公開形は `docs/autodiff-higher-order-grad-decision.md` §17.2）。
     ///
@@ -915,10 +903,10 @@ impl Tape {
     /// 拒否時は `child` へ何も書き込まない。
     ///
     /// 対象 Op の正本は `fandhe_ai_autodiff` の `Op::supports_create_graph` の網羅 match と決定記録
-    /// `docs/autodiff-higher-order-grad-decision.md` §21.2・§22〜§31（#3077〜#3086 で正規化・畳み込み 2D・Gelu・損失・
+    /// `docs/autodiff-higher-order-grad-decision.md` §21.2・§22〜§31（正規化・畳み込み 2D・Gelu・損失・
     /// 索引累積・Pad・プーリング・線形代数／FFT の一部へ拡大）。選択縮約の `kthvalue`・`median`・`quantile` は
-    /// §34（#3790）、`max`／`min`／`amax`／`amin` は §34（#3789）、統計縮約の `var`・`std`・`norm_l1`・
-    /// `norm_l2`・`norm_p` は §33・§52（#3791）、`logsumexp`／`nansum`／`nanmean` は §33・§51（#3792）、損失の `kl_div_loss`・`poisson_nll_loss`・`gaussian_nll_loss` は §39・§53（#3798）、損失の `bce_loss`・`bce_with_logits_loss`（`_with`）・`soft_margin_loss`・`sigmoid_focal_loss`・`margin_ranking_loss`・`hinge_embedding_loss` は §39・§54（#3799）、損失の `cross_entropy_loss_with`・`multi_margin_loss`・`multilabel_margin_loss`・`multilabel_soft_margin_loss`・`cosine_embedding_loss`・`triplet_margin_loss` は §40・§55（#3800）、構造変換の `dropout`（`dropout2d`・`alpha_dropout` を含む）・`interpolate`・`max_unpool1d`/`max_unpool2d`/`max_unpool3d` は §35・§56（#3793）、正規化・再パラメータの `local_response_norm`・`weight_norm`・`spectral_norm` は §36・§57（#3794）で対象になった。 RNN セルの `rnn_forward_seq`・`gru_forward_seq`（`RnnCell`・`GruCell`）は §37・§58（#3795）で対象になった。 LSTM の `lstm_forward_seq`（`LstmCell`・`LstmHidden`）は §37・§61（#3796）で対象になった。 3D 畳み込みの `conv3d`・`conv_transpose3d` は §38・§59（#3797）で対象になった。 索引付き更新の `scatter_reduce`（`Sum`・`Mean`・`Amax`・`Amin`）は §41・§62（#3802）で対象になった。 短時間フーリエ変換の `stft`・`istft` は §42・§63（#3804）で対象になった。 累積の `cumprod`・`logcumsumexp` は §41・§64（#3803）で対象になった。 線形代数の `cholesky`・`pinv`・`lstsq`（`pinv`・`lstsq` は打ち切りなし `rank == min(m,n)` の入力に限る）は §43・§65（#3805）で対象になった。 行列ノルムの `matrix_norm`（`Fro`・`One`・`Inf`。`Nuc`・`Spectral` は §75・§76〈#3991〉で対象になった。縮退・σ == 0・空行列・±inf は拒否）・`slogdet` の `sign`・`matrix_rank` は §43・§66（#3806）で対象になった。 分解の `qr`（`m ≥ n` かつフルランクの入力に限る。横長・rank 落ち・空行列は拒否）は §44・§67（#3807）で対象になった。 分解の `svd`・`eigh`（特異値・固有値の縮退と σ == 0・空行列は拒否。`svd` の横長は受理）は §44・§68（#3808）で対象になった。 正規化の `layer_norm`・`batch_norm`（train）で f32 の差・部分和が overflow する入力（例 `[3e38, -3e38]`）は S0 前スケーリングにより §45・§69（#3809）で受理へ広がった（非有限要素・`eps=0` の定数行・構造段の判定による拒否は残る）。 線形代数の `det` で行列式が f32 を超えるが勾配が有限な入力（例 `diag(1e20, 1e20)`）は行別スケールにより §46・§70（#3810）で受理へ広がった（`inv`・`solve`・`slogdet` の `logabsdet` は対象外として恒久化。孫テープ再生も有限に受理）。 `embedding` の `padding_idx: Some(p)` は二階でも行 `p` を定数として扱い（Hessian の行と列 `p` が 0。PyTorch の double backward と同じ）、§47・§71（#3811）で意味論を承認形にした。
+    /// §34、`max`／`min`／`amax`／`amin` は §34、統計縮約の `var`・`std`・`norm_l1`・
+    /// `norm_l2`・`norm_p` は §33・§52、`logsumexp`／`nansum`／`nanmean` は §33・§51、損失の `kl_div_loss`・`poisson_nll_loss`・`gaussian_nll_loss` は §39・§53、損失の `bce_loss`・`bce_with_logits_loss`（`_with`）・`soft_margin_loss`・`sigmoid_focal_loss`・`margin_ranking_loss`・`hinge_embedding_loss` は §39・§54、損失の `cross_entropy_loss_with`・`multi_margin_loss`・`multilabel_margin_loss`・`multilabel_soft_margin_loss`・`cosine_embedding_loss`・`triplet_margin_loss` は §40・§55、構造変換の `dropout`（`dropout2d`・`alpha_dropout` を含む）・`interpolate`・`max_unpool1d`/`max_unpool2d`/`max_unpool3d` は §35・§56、正規化・再パラメータの `local_response_norm`・`weight_norm`・`spectral_norm` は §36・§57で対象になった。 RNN セルの `rnn_forward_seq`・`gru_forward_seq`（`RnnCell`・`GruCell`）は §37・§58で対象になった。 LSTM の `lstm_forward_seq`（`LstmCell`・`LstmHidden`）は §37・§61で対象になった。 3D 畳み込みの `conv3d`・`conv_transpose3d` は §38・§59で対象になった。 索引付き更新の `scatter_reduce`（`Sum`・`Mean`・`Amax`・`Amin`）は §41・§62で対象になった。 短時間フーリエ変換の `stft`・`istft` は §42・§63で対象になった。 累積の `cumprod`・`logcumsumexp` は §41・§64で対象になった。 線形代数の `cholesky`・`pinv`・`lstsq`（`pinv`・`lstsq` は打ち切りなし `rank == min(m,n)` の入力に限る）は §43・§65で対象になった。 行列ノルムの `matrix_norm`（`Fro`・`One`・`Inf`。`Nuc`・`Spectral` は §75・§76 で対象になった。縮退・σ == 0・空行列・±inf は拒否）・`slogdet` の `sign`・`matrix_rank` は §43・§66で対象になった。 分解の `qr`（`m ≥ n` かつフルランクの入力に限る。横長・rank 落ち・空行列は拒否）は §44・§67で対象になった。 分解の `svd`・`eigh`（特異値・固有値の縮退と σ == 0・空行列は拒否。`svd` の横長は受理）は §44・§68で対象になった。 正規化の `layer_norm`・`batch_norm`（train）で f32 の差・部分和が overflow する入力（例 `[3e38, -3e38]`）は S0 前スケーリングにより §45・§69で受理へ広がった（非有限要素・`eps=0` の定数行・構造段の判定による拒否は残る）。 線形代数の `det` で行列式が f32 を超えるが勾配が有限な入力（例 `diag(1e20, 1e20)`）は行別スケールにより §46・§70で受理へ広がった（`inv`・`solve`・`slogdet` の `logabsdet` は対象外として恒久化。孫テープ再生も有限に受理）。 `embedding` の `padding_idx: Some(p)` は二階でも行 `p` を定数として扱い（Hessian の行と列 `p` が 0。PyTorch の double backward と同じ）、§47・§71で意味論を承認形にした。
     /// `Tape::custom` のユーザー定義関数は恒久的に対象外。
     ///
     /// ```
@@ -943,7 +931,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 選択縮約（`max`・`min`・`amax`・`amin`。#3789）も二階へ進める。次は `max(x)^2` の例で、
+    /// 選択縮約（`max`・`min`・`amax`・`amin`）も二階へ進める。次は `max(x)^2` の例で、
     /// 最大要素（添字 1）の対角だけが `2` になる。
     ///
     /// ```
@@ -965,7 +953,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 統計縮約（`var`・`std`・`norm_l1`・`norm_l2`・`norm_p`。#3791）も二階へ進める。次は
+    /// 統計縮約（`var`・`std`・`norm_l1`・`norm_l2`・`norm_p`）も二階へ進める。次は
     /// `x.var(None, 1) = (a - b)^2 / 2` の例で、1 階勾配 `[a - b, b - a]` の第 0 成分を
     /// 微分すると `[1, -1]` になる。
     ///
@@ -987,7 +975,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 統計縮約（`logsumexp`・`nansum`・`nanmean`。#3792）も二階へ進める。次は `logsumexp(x)` の例で、
+    /// 統計縮約（`logsumexp`・`nansum`・`nanmean`）も二階へ進める。次は `logsumexp(x)` の例で、
     /// 1 階勾配は `softmax(x)`、その第 0 成分の勾配（Hessian の第 0 行）は `s0·(1 − s0)`, `−s0·s1`, `−s0·s2`。
     ///
     /// ```
@@ -1011,7 +999,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 損失の二値・マージン系（`bce_loss`・`bce_with_logits_loss`・`sigmoid_focal_loss` ほか 6 損失。#3799）も
+    /// 損失の二値・マージン系（`bce_loss`・`bce_with_logits_loss`・`sigmoid_focal_loss` ほか 6 損失）も
     /// 二階へ進める。次は `bce_with_logits_loss`（`Reduction::Sum`）の例で、損失 `Σ [(1 − t)·x + softplus(−x)]` の
     /// Hessian は `diag(σ(x)(1 − σ(x)))` なので、固定方向 `v` との積 `H v` は `σ(x)(1 − σ(x)) ⊙ v`。
     ///
@@ -1040,7 +1028,7 @@ impl Tape {
     /// ```
     ///
     /// 損失のクラス軸系（`cross_entropy_loss_with`・`multi_margin_loss`・`multilabel_margin_loss`・
-    /// `multilabel_soft_margin_loss`・`cosine_embedding_loss`・`triplet_margin_loss`。#3800）も二階へ進める。
+    /// `multilabel_soft_margin_loss`・`cosine_embedding_loss`・`triplet_margin_loss`）も二階へ進める。
     /// 次は label smoothing 付きの `cross_entropy_loss_with`（`Reduction::Sum`）の例で、損失の勾配は
     /// `(1 − ε)(softmax(x) − onehot) + (ε/C)(C·softmax(x) − 1)` なので、`softmax` のヤコビアン
     /// `diag(y) − y yᵀ` に `(1 − ε) + ε = 1` が掛かる。固定方向 `v` との積 `H v` は `y ⊙ v − y (y·v)`。
@@ -1074,7 +1062,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 構造変換の `dropout`（`dropout2d`・`alpha_dropout` を含む）・`interpolate`・`max_unpool1d/2d/3d`（#3793）も
+    /// 構造変換の `dropout`（`dropout2d`・`alpha_dropout` を含む）・`interpolate`・`max_unpool1d/2d/3d`も
     /// 二階へ進める。どれも入力について線形なので、素の `sum` の Hessian は 0 で、二階は下流の非線形から流れる。
     /// 次は `interpolate`（`Nearest` の 2 倍アップサンプル）の例で、損失 `Σ y²` の Hessian の対角は
     /// `2 ×（その入力が複製される回数）` = 4。`dropout` は写しが記録済みのマスクを固定して再生し、
@@ -1102,7 +1090,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// RNN セル（`rnn_forward_seq`・`gru_forward_seq`。`RnnCell`・`GruCell`。#3795）も二階へ進める。
+    /// RNN セル（`rnn_forward_seq`・`gru_forward_seq`。`RnnCell`・`GruCell`）も二階へ進める。
     /// 公開 API の `x` は定数の `Tensor` なので、微分できる入力は初期の隠れ状態 `h0`（`Some(&h0)` で渡す）と
     /// 重み（`Rnn`／`Gru` 内部）である。次は損失 `Σ h_n²` について、`h0` の Hessian の 1 行を
     /// 独立な 1 階勾配の中央差分（`create_graph` を通らない経路）と突き合わせる例。`gru_forward_seq` では
@@ -1163,7 +1151,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// LSTM（`lstm_forward_seq`。`LstmCell`・`LstmHidden`。#3796）も二階へ進める。微分できる入力は
+    /// LSTM（`lstm_forward_seq`。`LstmCell`・`LstmHidden`）も二階へ進める。微分できる入力は
     /// 初期の隠れ状態 `h0` と初期のセル状態 `c0`（いずれも `Some(&..)` で渡す）と重みである。
     /// 次は損失 `Σ h_n² + Σ c_n²` について、`h0` の Hessian の 1 行を独立な 1 階勾配の
     /// 中央差分（`create_graph` を通らない経路）と突き合わせる例。
@@ -1208,7 +1196,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 損失の回帰系（`kl_div_loss`・`poisson_nll_loss`・`gaussian_nll_loss`。#3798）も二階へ進める。
+    /// 損失の回帰系（`kl_div_loss`・`poisson_nll_loss`・`gaussian_nll_loss`）も二階へ進める。
     /// 次は `poisson_nll_loss`（既定の `log_input = true`・`Reduction::Sum`）の例で、損失 `Σ (exp(x) − t·x)` の
     /// Hessian は `diag(exp(x))` なので、固定方向 `v` との積 `H v` は `exp(x) ⊙ v`。
     ///
@@ -1235,7 +1223,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 正規化・再パラメータ（`local_response_norm`・`weight_norm`・`spectral_norm`。#3794）も二階へ進める。
+    /// 正規化・再パラメータ（`local_response_norm`・`weight_norm`・`spectral_norm`）も二階へ進める。
     /// 次は `weight_norm`（`w = g·v/‖v‖`、`dim = None`）の `w[0]` を損失にした例で、`∂loss/∂g = v0/‖v‖` を
     /// `v` で微分した混合二階項は `[v1², −v0·v1] / ‖v‖³`（`v = [3, 4]` で `[0.128, −0.096]`）。
     /// `spectral_norm` は power iteration の `u`・`v` を定数として扱い、状態を進めない。
@@ -1260,7 +1248,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 3D 畳み込み（`conv3d`・`conv_transpose3d`。#3797）も二階へ進める。次は 1×1×1 カーネルの `conv3d` の例で、
+    /// 3D 畳み込み（`conv3d`・`conv_transpose3d`）も二階へ進める。次は 1×1×1 カーネルの `conv3d` の例で、
     /// 損失 `Σ (w·x)²` について `∂²/∂x² = 2w²` なので、固定方向 `v` との積 `H v` は `2w² ⊙ v`。
     /// 3D 畳み込みの d_input は `unfold3d`／`fold3d` と rank 2 の strict matmul の合成で、`d_weight`・`d_bias` は
     /// 1 階と同じホスト関数の値ノードなので、二階へ進んでも長軸縮約は `f64` アキュムレータのまま。
@@ -1288,7 +1276,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 累積の `cumprod`・`logcumsumexp`（#3803）も二階へ進める。次は `cumprod` の例で、損失
+    /// 累積の `cumprod`・`logcumsumexp`も二階へ進める。次は `cumprod` の例で、損失
     /// `Σ cumprod(x) = x0 + x0·x1` について Hessian は `[[0, 1], [1, 0]]` なので、固定方向
     /// `v = [1, -2]` との積 `H v` は `[-2, 1]`。`cumprod` は除算を使わない scan 構造で二階へ進むため、
     /// 入力に零が含まれていても厳密である。`logcumsumexp` は同じ形で `child.backward` まで通る
@@ -1323,7 +1311,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// `scatter_reduce`（`Sum`・`Mean`・`Amax`・`Amin`。#3802。`Prod` は #3977。決定記録 §62・§74）も二階へ進める。
+    /// `scatter_reduce`（`Sum`・`Mean`・`Amax`・`Amin`・`Prod`。決定記録 §62・§74）も二階へ進める。
     /// 次は `Mean`（`include_self = true`）の例で、位置 0 の出力は `(x0 + s0 + s1) / 3`、触れられていない位置は
     /// `x` を素通しする。損失 `Σ y²` について `H v = [2/9·v0, 2·v1, 2·v2]`。
     ///
@@ -1351,7 +1339,7 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// 短時間フーリエ変換（`stft`・`istft`。#3804）も二階へ進める。随伴 Op の対で閉じるため追加ノードは
+    /// 短時間フーリエ変換（`stft`・`istft`）も二階へ進める。随伴 Op の対で閉じるため追加ノードは
     /// 1 個で、1 階は素の `backward` と bit 一致する（GPU でも `stft`／`istft` の forward はホスト計算）。
     /// 次は矩形窓・`hop = n_fft`・`onesided = false` の `stft` の例で、Parseval より損失 `Σ|STFT(x)|²` は
     /// `n_fft · Σ x²`（`n_fft = 4`）なので `∂²/∂x² = 8 I`、固定方向 `v` との積は `H v = 8 v`。
@@ -1382,7 +1370,7 @@ impl Tape {
     /// # Ok(())
     /// # }
     /// ```
-    /// 線形代数の `cholesky`・`pinv`・`lstsq`（#3805）も二階へ進める。`pinv`・`lstsq` は打ち切りなし
+    /// 線形代数の `cholesky`・`pinv`・`lstsq`も二階へ進める。`pinv`・`lstsq` は打ち切りなし
     /// （`rank == min(m,n)`）で `rcond` の閾値付近でない入力に限り、打ち切りあり・rank 落ちは
     /// `Err(AutodiffError::Backward(_))` で拒否される（`child` は空のまま）。次は 1×1 の `A = [[4]]` の例で、
     /// `cholesky`（`L = √A`）は 1 階 `1/(2√A) = 0.25`・2 階 `-1/(4A^{3/2}) = -1/32`、
@@ -1409,7 +1397,7 @@ impl Tape {
     /// # Ok(())
     /// # }
     /// ```
-    /// 行列ノルムの `matrix_norm`（`Fro`・`One`・`Inf`・`Nuc`・`Spectral`。#3991・決定記録 §76）・`slogdet` の `sign`・`matrix_rank`（#3806）も二階へ進める。
+    /// 行列ノルムの `matrix_norm`（`Fro`・`One`・`Inf`・`Nuc`・`Spectral`。決定記録 §76）・`slogdet` の `sign`・`matrix_rank`も二階へ進める。
     /// 縮退・σ == 0・空行列・入力の ±inf（`Nuc`・`Spectral` は特異値の縮退・σ == 0 を含む）は `Err(AutodiffError::Backward(_))` で拒否される
     /// （`child` は空のまま）。`sign`・`matrix_rank` は区分定数で 1 階がゼロ、`matrix_rank` は特異値が
     /// `rcond` の閾値付近の入力を拒否する。次は 1×1 の `A = [[a]]`（`a = -3`）の例で、
@@ -1442,7 +1430,7 @@ impl Tape {
     /// # Ok(())
     /// # }
     /// ```
-    /// 分解の `qr`（#3807）も `m ≥ n` かつフルランクの入力なら二階へ進める。横長（`m < n`）・rank 落ち・
+    /// 分解の `qr`も `m ≥ n` かつフルランクの入力なら二階へ進める。横長（`m < n`）・rank 落ち・
     /// 空行列は `Err(AutodiffError::Backward(_))` で拒否される（`child` は空のまま）。次は 2×1 の
     /// `A = [[3], [4]]` の例で、`R.sum()` = `‖A‖` の 1 階は `(0.6, 0.8)`、`(g1 + g2)` の 2 階は
     /// `(0.032, -0.024)`。横長の `[1, 2]` は拒否される。
@@ -1478,7 +1466,7 @@ impl Tape {
     /// # Ok(())
     /// # }
     /// ```
-    /// 分解の `svd`・`eigh`（#3808）は特異値・固有値が縮退しない（σ == 0 でもない）入力なら二階へ進める。
+    /// 分解の `svd`・`eigh`は特異値・固有値が縮退しない（σ == 0 でもない）入力なら二階へ進める。
     /// 縮退・σ == 0・空行列は `Err(AutodiffError::Backward(_))` で拒否される（`child` は空のまま）。
     /// 固有値だけの損失でも縮退は拒否される（1 階の `backward` は固有値だけなら縮退でも通る）。次は
     /// 下三角 `[[2, ·], [1, 3]]`（対称化すると `[[2, 1], [1, 3]]`）の `eigh` で `Σ λᵢ²` を損失にする例で、
@@ -1518,7 +1506,7 @@ impl Tape {
     /// # Ok(())
     /// # }
     /// ```
-    /// 正規化の `layer_norm`（#3809）は f32 の差・部分和が overflow する幅広の行（例 `[3e38, -3e38]`）も
+    /// 正規化の `layer_norm`は f32 の差・部分和が overflow する幅広の行（例 `[3e38, -3e38]`）も
     /// S0 前スケーリングで二階へ進める。非有限要素・`eps=0` の定数行は拒否される（`child` は空のまま）。
     ///
     /// ```
@@ -1549,7 +1537,7 @@ impl Tape {
     /// # Ok(())
     /// # }
     /// ```
-    /// 線形代数の `det`（#3810）は行列式が f32 を超えるが勾配と二階が有限な行列（例 `diag(1e20, 1e20)`）も
+    /// 線形代数の `det`は行列式が f32 を超えるが勾配と二階が有限な行列（例 `diag(1e20, 1e20)`）も
     /// 行別スケールで二階へ進める。`inv` は対象外として恒久化しており、真の値が f32 を超える入力
     /// （例 `[[1e-39]]`）は拒否される（`child` は空のまま）。
     ///
@@ -1580,7 +1568,7 @@ impl Tape {
     /// # Ok(())
     /// # }
     /// ```
-    /// `embedding` の `padding_idx: Some(p)`（#3811）は二階でも行 `p` を定数として扱う。1 階勾配の行 `p` が 0 であるのに
+    /// `embedding` の `padding_idx: Some(p)`は二階でも行 `p` を定数として扱う。1 階勾配の行 `p` が 0 であるのに
     /// 加え、二階（`child.backward`）の行 `p` も 0 になる（Hessian の行と列 `p` が 0。PyTorch の double backward と同じ）。
     ///
     /// ```
@@ -1605,16 +1593,16 @@ impl Tape {
     /// # }
     /// ```
     ///
-    /// **対象外として残る範囲（イシュー #3812・決定記録 §72）**: 次は型付きエラー
+    /// **対象外として残る範囲（決定記録 §72）**: 次は型付きエラー
     /// （`AutodiffError::Backward`）で拒否され、`child` は空のまま。
     ///
     /// - 恒久: `ctc_loss`（承認による恒久）、`Tape::custom`・デバイス常駐／融合の内部 Op・`one_hot` 経由の
     ///   再生不能な Op、`inv`・`solve`・`slogdet` の overflow 入力、`pinv`／`lstsq` の打ち切り、QR の横長、
     ///   SVD・`eigh` の縮退、`layer_norm`／`batch_norm` の非有限要素、`±inf` 入力（NaN は伝播）。
-    /// - `scatter_reduce` の `Prod`（#3977・決定記録 §74）は二階へ進めるが、触れられた位置の寄与（`src` と
+    /// - `scatter_reduce` の `Prod`（決定記録 §74）は二階へ進めるが、触れられた位置の寄与（`src` と
     ///   `include_self` の自己寄与）の NaN、隣接スロットの積が overflow する寄与列、underflow で二階が参照から外れる
     ///   寄与列、過大な上流勾配、計算量の予算超過は拒否する（入力の拒否範囲）。
-    /// - `matrix_norm` の `Nuc`・`Spectral`（#3991・決定記録 §76）は二階へ進めるが、特異値の縮退・σ == 0・空行列・過大な上流勾配は拒否する（SVD の拒否範囲と同じ）。
+    /// - `matrix_norm` の `Nuc`・`Spectral`（決定記録 §76）は二階へ進めるが、特異値の縮退・σ == 0・空行列・過大な上流勾配は拒否する（SVD の拒否範囲と同じ）。
     /// - 承認済み（#3768 Q9 (a)）・create_graph は別設計待ち（現状は拒否。恒久ではない）: `cosine_similarity`・
     ///   `pairwise_distance`（イシュー #3821・決定記録 §73）。
     /// - 本ツリー外の既存の拒否: `selu`／`celu`／`softsign`／`hardsigmoid`／`log_sigmoid`／`atan2`。
@@ -1720,11 +1708,9 @@ impl Tape {
     /// `create_graph` 対応 Op の範囲で、非対応・非空の子などは
     /// [`AutodiffError::Backward`] 等の既存エラー variant で拒否される。
     ///
-    /// 対象 Op の正本は `fandhe_ai_autodiff` の `Op::supports_create_graph` の網羅 match と決定記録
-    /// `docs/autodiff-higher-order-grad-decision.md` §21.2・§22〜§31（#3077〜#3086 で正規化・畳み込み 2D・Gelu・損失・
-    /// 索引累積・Pad・プーリング・線形代数／FFT の一部へ拡大）。選択縮約の `kthvalue`・`median`・`quantile` は
-    /// §34（#3790）、`max`／`min`／`amax`／`amin` は §34（#3789）、統計縮約の `logsumexp`／`nansum`／`nanmean` は
-    /// §33・§51（#3792）、損失の `kl_div_loss`・`poisson_nll_loss`・`gaussian_nll_loss` は §39・§53（#3798）、損失の `bce_loss`・`bce_with_logits_loss`（`_with`）・`soft_margin_loss`・`sigmoid_focal_loss`・`margin_ranking_loss`・`hinge_embedding_loss` は §39・§54（#3799）、損失の `cross_entropy_loss_with`・`multi_margin_loss`・`multilabel_margin_loss`・`multilabel_soft_margin_loss`・`cosine_embedding_loss`・`triplet_margin_loss` は §40・§55（#3800）、構造変換の `dropout`（`dropout2d`・`alpha_dropout` を含む）・`interpolate`・`max_unpool1d`/`max_unpool2d`/`max_unpool3d` は §35・§56（#3793）、正規化・再パラメータの `local_response_norm`・`weight_norm`・`spectral_norm` は §36・§57（#3794）で対象になった。 RNN セルの `rnn_forward_seq`・`gru_forward_seq`（`RnnCell`・`GruCell`）は §37・§58（#3795）で対象になった。 LSTM の `lstm_forward_seq`（`LstmCell`・`LstmHidden`）は §37・§61（#3796）で対象になった。 3D 畳み込みの `conv3d`・`conv_transpose3d` は §38・§59（#3797）で対象になった。 索引付き更新の `scatter_reduce`（`Sum`・`Mean`・`Amax`・`Amin`）は §41・§62（#3802）で対象になった。 短時間フーリエ変換の `stft`・`istft` は §42・§63（#3804）で対象になった。 累積の `cumprod`・`logcumsumexp` は §41・§64（#3803）で対象になった。 線形代数の `cholesky`・`pinv`・`lstsq`（`pinv`・`lstsq` は打ち切りなし `rank == min(m,n)` の入力に限る）は §43・§65（#3805）で対象になった。 行列ノルムの `matrix_norm`（`Fro`・`One`・`Inf`。`Nuc`・`Spectral` は §75・§76〈#3991〉で対象になった。縮退・σ == 0・空行列・±inf は拒否）・`slogdet` の `sign`・`matrix_rank` は §43・§66（#3806）で対象になった。 分解の `qr`（`m ≥ n` かつフルランクの入力に限る。横長・rank 落ち・空行列は拒否）は §44・§67（#3807）で対象になった。 分解の `svd`・`eigh`（特異値・固有値の縮退と σ == 0・空行列は拒否。`svd` の横長は受理）は §44・§68（#3808）で対象になった。 正規化の `layer_norm`・`batch_norm`（train）で f32 の差・部分和が overflow する入力（例 `[3e38, -3e38]`）は S0 前スケーリングにより §45・§69（#3809）で受理へ広がった（非有限要素・`eps=0` の定数行・構造段の判定による拒否は残る）。 線形代数の `det` で行列式が f32 を超えるが勾配が有限な入力（例 `diag(1e20, 1e20)`）は行別スケールにより §46・§70（#3810）で受理へ広がった（`inv`・`solve`・`slogdet` の `logabsdet` は対象外として恒久化。孫テープ再生も有限に受理）。 `embedding` の `padding_idx: Some(p)` は二階でも行 `p` を定数として扱い（Hessian の行と列 `p` が 0。PyTorch の double backward と同じ）、§47・§71（#3811）で意味論を承認形にした。
+    /// 対象 Op は [`Tape::backward_create_graph`] と同じ（正本は `fandhe_ai_autodiff` の
+    /// `Op::supports_create_graph` の網羅 match と決定記録 `docs/autodiff-higher-order-grad-decision.md`。
+    /// 条件付きで受理する Op と拒否範囲は [`Tape::backward_create_graph`] の doc 参照）。
     /// `Tape::custom` のユーザー定義関数は恒久的に対象外。
     ///
     /// ```
@@ -1749,7 +1735,7 @@ impl Tape {
         fandhe_ai_autodiff::jacobian_ops::hessian(&self.0, loss, input, &child.0)
     }
 
-    /// ベクトル・ヤコビ積 `cotangentᵀ · ∂output/∂input`（`torch.func.vjp` 相当。イシュー #2931・
+    /// ベクトル・ヤコビ積 `cotangentᵀ · ∂output/∂input`（`torch.func.vjp` 相当。
     /// 設計記録 `docs/autodiff-functional-transforms-design.md` §23。内部実装
     /// `fandhe_ai_autodiff::functional_ops` の `vjp` への薄い委譲）。
     ///
@@ -1800,7 +1786,7 @@ impl Tape {
     }
 
     /// ヘッセ・ベクトル積 `∂²loss/∂input² · vector`（reverse-over-reverse。`torch.func.hvp` 相当。
-    /// イシュー #2931・設計記録 §23。内部実装 `fandhe_ai_autodiff::functional_ops` の `hvp` への
+    /// 設計記録 §23。内部実装 `fandhe_ai_autodiff::functional_ops` の `hvp` への
     /// 薄い委譲）。
     ///
     /// `child` は [`tape`]／[`tape_for`] で作った**空**の別 `Tape`（[`Tape::hessian`] と同じ契約）。
@@ -1827,11 +1813,9 @@ impl Tape {
     /// 数値は REQ-2 の統一複合判定で、1 階 VJP との bit 同一は契約にしない。経路上の Op は
     /// `create_graph` 対応（`supports_create_graph()` が真）のものに限る。f32 の `Tape` のみ
     /// （`VarF64`・低精度 forward は対象外）。
-    /// 対象 Op の正本は `fandhe_ai_autodiff` の `Op::supports_create_graph` の網羅 match と決定記録
-    /// `docs/autodiff-higher-order-grad-decision.md` §21.2・§22〜§31（#3077〜#3086 で正規化・畳み込み 2D・Gelu・損失・
-    /// 索引累積・Pad・プーリング・線形代数／FFT の一部へ拡大）。選択縮約の `kthvalue`・`median`・`quantile` は
-    /// §34（#3790）、`max`／`min`／`amax`／`amin` は §34（#3789）、統計縮約の `logsumexp`／`nansum`／`nanmean` は
-    /// §33・§51（#3792）、損失の `kl_div_loss`・`poisson_nll_loss`・`gaussian_nll_loss` は §39・§53（#3798）、損失の `bce_loss`・`bce_with_logits_loss`（`_with`）・`soft_margin_loss`・`sigmoid_focal_loss`・`margin_ranking_loss`・`hinge_embedding_loss` は §39・§54（#3799）、損失の `cross_entropy_loss_with`・`multi_margin_loss`・`multilabel_margin_loss`・`multilabel_soft_margin_loss`・`cosine_embedding_loss`・`triplet_margin_loss` は §40・§55（#3800）、構造変換の `dropout`（`dropout2d`・`alpha_dropout` を含む）・`interpolate`・`max_unpool1d`/`max_unpool2d`/`max_unpool3d` は §35・§56（#3793）、正規化・再パラメータの `local_response_norm`・`weight_norm`・`spectral_norm` は §36・§57（#3794）で対象になった。 RNN セルの `rnn_forward_seq`・`gru_forward_seq`（`RnnCell`・`GruCell`）は §37・§58（#3795）で対象になった。 LSTM の `lstm_forward_seq`（`LstmCell`・`LstmHidden`）は §37・§61（#3796）で対象になった。 3D 畳み込みの `conv3d`・`conv_transpose3d` は §38・§59（#3797）で対象になった。 索引付き更新の `scatter_reduce`（`Sum`・`Mean`・`Amax`・`Amin`）は §41・§62（#3802）で対象になった。 短時間フーリエ変換の `stft`・`istft` は §42・§63（#3804）で対象になった。 累積の `cumprod`・`logcumsumexp` は §41・§64（#3803）で対象になった。 線形代数の `cholesky`・`pinv`・`lstsq`（`pinv`・`lstsq` は打ち切りなし `rank == min(m,n)` の入力に限る）は §43・§65（#3805）で対象になった。 行列ノルムの `matrix_norm`（`Fro`・`One`・`Inf`。`Nuc`・`Spectral` は §75・§76〈#3991〉で対象になった。縮退・σ == 0・空行列・±inf は拒否）・`slogdet` の `sign`・`matrix_rank` は §43・§66（#3806）で対象になった。 分解の `qr`（`m ≥ n` かつフルランクの入力に限る。横長・rank 落ち・空行列は拒否）は §44・§67（#3807）で対象になった。 分解の `svd`・`eigh`（特異値・固有値の縮退と σ == 0・空行列は拒否。`svd` の横長は受理）は §44・§68（#3808）で対象になった。 正規化の `layer_norm`・`batch_norm`（train）で f32 の差・部分和が overflow する入力（例 `[3e38, -3e38]`）は S0 前スケーリングにより §45・§69（#3809）で受理へ広がった（非有限要素・`eps=0` の定数行・構造段の判定による拒否は残る）。 線形代数の `det` で行列式が f32 を超えるが勾配が有限な入力（例 `diag(1e20, 1e20)`）は行別スケールにより §46・§70（#3810）で受理へ広がった（`inv`・`solve`・`slogdet` の `logabsdet` は対象外として恒久化。孫テープ再生も有限に受理）。 `embedding` の `padding_idx: Some(p)` は二階でも行 `p` を定数として扱い（Hessian の行と列 `p` が 0。PyTorch の double backward と同じ）、§47・§71（#3811）で意味論を承認形にした。
+    /// 対象 Op は [`Tape::backward_create_graph`] と同じ（正本は `fandhe_ai_autodiff` の
+    /// `Op::supports_create_graph` の網羅 match と決定記録 `docs/autodiff-higher-order-grad-decision.md`。
+    /// 条件付きで受理する Op と拒否範囲は [`Tape::backward_create_graph`] の doc 参照）。
     /// `Tape::custom` のユーザー定義関数は恒久的に対象外。
     ///
     /// ```
@@ -1858,7 +1842,7 @@ impl Tape {
         fandhe_ai_autodiff::functional_ops::hvp(&self.0, loss, input, vector, &child.0)
     }
 
-    /// ヤコビアン・ベクトル積 `J·v`（double-VJP 法。`torch.func.jvp` 相当の値。イシュー #2956・
+    /// ヤコビアン・ベクトル積 `J·v`（double-VJP 法。`torch.func.jvp` 相当の値。
     /// 設計記録 §27・§28。内部実装 `fandhe_ai_autodiff::functional_ops` の `jvp` への薄い委譲）。
     ///
     /// `J = ∂output/∂input`。結果は `output` と同じ shape の非微分のホスト値。`tangent` は `input` と
@@ -1891,11 +1875,9 @@ impl Tape {
     /// f32 の `Tape` 用（f64 は [`TapeF64::jvp`]、f16 は対象外）、入力は単一（複数入力は [`Tape::jvp_multi`]）、結果は非微分のホスト値。数値は REQ-2 の
     /// 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）で一致し、`jacobian` や 1 階 VJP との
     /// bit 同一は契約にしない。計算量は親 backward 1 回＋子 backward 1 回。
-    /// 対象 Op の正本は `fandhe_ai_autodiff` の `Op::supports_create_graph` の網羅 match と決定記録
-    /// `docs/autodiff-higher-order-grad-decision.md` §21.2・§22〜§31（#3077〜#3086 で正規化・畳み込み 2D・Gelu・損失・
-    /// 索引累積・Pad・プーリング・線形代数／FFT の一部へ拡大）。選択縮約の `kthvalue`・`median`・`quantile` は
-    /// §34（#3790）、`max`／`min`／`amax`／`amin` は §34（#3789）、統計縮約の `logsumexp`／`nansum`／`nanmean` は
-    /// §33・§51（#3792）、損失の `kl_div_loss`・`poisson_nll_loss`・`gaussian_nll_loss` は §39・§53（#3798）、損失の `bce_loss`・`bce_with_logits_loss`（`_with`）・`soft_margin_loss`・`sigmoid_focal_loss`・`margin_ranking_loss`・`hinge_embedding_loss` は §39・§54（#3799）、損失の `cross_entropy_loss_with`・`multi_margin_loss`・`multilabel_margin_loss`・`multilabel_soft_margin_loss`・`cosine_embedding_loss`・`triplet_margin_loss` は §40・§55（#3800）、構造変換の `dropout`（`dropout2d`・`alpha_dropout` を含む）・`interpolate`・`max_unpool1d`/`max_unpool2d`/`max_unpool3d` は §35・§56（#3793）、正規化・再パラメータの `local_response_norm`・`weight_norm`・`spectral_norm` は §36・§57（#3794）で対象になった。 RNN セルの `rnn_forward_seq`・`gru_forward_seq`（`RnnCell`・`GruCell`）は §37・§58（#3795）で対象になった。 LSTM の `lstm_forward_seq`（`LstmCell`・`LstmHidden`）は §37・§61（#3796）で対象になった。 3D 畳み込みの `conv3d`・`conv_transpose3d` は §38・§59（#3797）で対象になった。 索引付き更新の `scatter_reduce`（`Sum`・`Mean`・`Amax`・`Amin`）は §41・§62（#3802）で対象になった。 短時間フーリエ変換の `stft`・`istft` は §42・§63（#3804）で対象になった。 累積の `cumprod`・`logcumsumexp` は §41・§64（#3803）で対象になった。 線形代数の `cholesky`・`pinv`・`lstsq`（`pinv`・`lstsq` は打ち切りなし `rank == min(m,n)` の入力に限る）は §43・§65（#3805）で対象になった。 行列ノルムの `matrix_norm`（`Fro`・`One`・`Inf`。`Nuc`・`Spectral` は §75・§76〈#3991〉で対象になった。縮退・σ == 0・空行列・±inf は拒否）・`slogdet` の `sign`・`matrix_rank` は §43・§66（#3806）で対象になった。 分解の `qr`（`m ≥ n` かつフルランクの入力に限る。横長・rank 落ち・空行列は拒否）は §44・§67（#3807）で対象になった。 分解の `svd`・`eigh`（特異値・固有値の縮退と σ == 0・空行列は拒否。`svd` の横長は受理）は §44・§68（#3808）で対象になった。 正規化の `layer_norm`・`batch_norm`（train）で f32 の差・部分和が overflow する入力（例 `[3e38, -3e38]`）は S0 前スケーリングにより §45・§69（#3809）で受理へ広がった（非有限要素・`eps=0` の定数行・構造段の判定による拒否は残る）。 線形代数の `det` で行列式が f32 を超えるが勾配が有限な入力（例 `diag(1e20, 1e20)`）は行別スケールにより §46・§70（#3810）で受理へ広がった（`inv`・`solve`・`slogdet` の `logabsdet` は対象外として恒久化。孫テープ再生も有限に受理）。 `embedding` の `padding_idx: Some(p)` は二階でも行 `p` を定数として扱い（Hessian の行と列 `p` が 0。PyTorch の double backward と同じ）、§47・§71（#3811）で意味論を承認形にした。
+    /// 対象 Op は [`Tape::backward_create_graph`] と同じ（正本は `fandhe_ai_autodiff` の
+    /// `Op::supports_create_graph` の網羅 match と決定記録 `docs/autodiff-higher-order-grad-decision.md`。
+    /// 条件付きで受理する Op と拒否範囲は [`Tape::backward_create_graph`] の doc 参照）。
     /// `Tape::custom` のユーザー定義関数は恒久的に対象外。
     ///
     /// ```
@@ -1969,9 +1951,9 @@ impl Tape {
     }
 
     /// 複数入力のヤコビアン・ベクトル積 `J·v = Σ_i J_i·v_i`（`J_i = ∂output/∂inputs[i]`。
-    /// `torch.func.jvp` に複数の primals／tangents を渡す形に相当。イシュー #3063・設計記録 §30。
-    /// 内部実装 `fandhe_ai_autodiff::functional_ops` の `jvp_multi` への薄い委譲。[`Tape::jvp`] の追加のみの
-    /// 拡張で、既存 `jvp` のシグネチャ・挙動は変えない）。
+    /// `torch.func.jvp` に複数の primals／tangents を渡す形に相当。設計記録 §30。
+    /// 内部実装 `fandhe_ai_autodiff::functional_ops` の `jvp_multi` への薄い委譲。
+    /// [`Tape::jvp`] とは別の入口で、`jvp` のシグネチャ・挙動は変えない）。
     ///
     /// 結果の shape は `output.shape()`。`inputs` と `tangents` は同じ長さで、`tangents[i]` は `inputs[i]` と
     /// 同じ shape（ブロードキャスト不可）。`child` は空の子テープで呼び出しごとに作り直す。
@@ -1993,11 +1975,9 @@ impl Tape {
     /// 経路上の Op は `Op::supports_create_graph()` が真のものに限る。f32 の `Tape` のみ、結果は非微分の
     /// ホスト値。数値は REQ-2 統一複合判定で `jacobian` 由来の `Σ J_i·v_i` と一致する（bit 同一は契約にしない）。
     /// 計算量は入力数に依らず親 backward 1 回＋子 backward 1 回。
-    /// 対象 Op の正本は `fandhe_ai_autodiff` の `Op::supports_create_graph` の網羅 match と決定記録
-    /// `docs/autodiff-higher-order-grad-decision.md` §21.2・§22〜§31（#3077〜#3086 で正規化・畳み込み 2D・Gelu・損失・
-    /// 索引累積・Pad・プーリング・線形代数／FFT の一部へ拡大）。選択縮約の `kthvalue`・`median`・`quantile` は
-    /// §34（#3790）、`max`／`min`／`amax`／`amin` は §34（#3789）、統計縮約の `logsumexp`／`nansum`／`nanmean` は
-    /// §33・§51（#3792）、損失の `kl_div_loss`・`poisson_nll_loss`・`gaussian_nll_loss` は §39・§53（#3798）、損失の `bce_loss`・`bce_with_logits_loss`（`_with`）・`soft_margin_loss`・`sigmoid_focal_loss`・`margin_ranking_loss`・`hinge_embedding_loss` は §39・§54（#3799）、損失の `cross_entropy_loss_with`・`multi_margin_loss`・`multilabel_margin_loss`・`multilabel_soft_margin_loss`・`cosine_embedding_loss`・`triplet_margin_loss` は §40・§55（#3800）、構造変換の `dropout`（`dropout2d`・`alpha_dropout` を含む）・`interpolate`・`max_unpool1d`/`max_unpool2d`/`max_unpool3d` は §35・§56（#3793）、正規化・再パラメータの `local_response_norm`・`weight_norm`・`spectral_norm` は §36・§57（#3794）で対象になった。 RNN セルの `rnn_forward_seq`・`gru_forward_seq`（`RnnCell`・`GruCell`）は §37・§58（#3795）で対象になった。 LSTM の `lstm_forward_seq`（`LstmCell`・`LstmHidden`）は §37・§61（#3796）で対象になった。 3D 畳み込みの `conv3d`・`conv_transpose3d` は §38・§59（#3797）で対象になった。 索引付き更新の `scatter_reduce`（`Sum`・`Mean`・`Amax`・`Amin`）は §41・§62（#3802）で対象になった。 短時間フーリエ変換の `stft`・`istft` は §42・§63（#3804）で対象になった。 累積の `cumprod`・`logcumsumexp` は §41・§64（#3803）で対象になった。 線形代数の `cholesky`・`pinv`・`lstsq`（`pinv`・`lstsq` は打ち切りなし `rank == min(m,n)` の入力に限る）は §43・§65（#3805）で対象になった。 行列ノルムの `matrix_norm`（`Fro`・`One`・`Inf`。`Nuc`・`Spectral` は §75・§76〈#3991〉で対象になった。縮退・σ == 0・空行列・±inf は拒否）・`slogdet` の `sign`・`matrix_rank` は §43・§66（#3806）で対象になった。 分解の `qr`（`m ≥ n` かつフルランクの入力に限る。横長・rank 落ち・空行列は拒否）は §44・§67（#3807）で対象になった。 分解の `svd`・`eigh`（特異値・固有値の縮退と σ == 0・空行列は拒否。`svd` の横長は受理）は §44・§68（#3808）で対象になった。 正規化の `layer_norm`・`batch_norm`（train）で f32 の差・部分和が overflow する入力（例 `[3e38, -3e38]`）は S0 前スケーリングにより §45・§69（#3809）で受理へ広がった（非有限要素・`eps=0` の定数行・構造段の判定による拒否は残る）。 線形代数の `det` で行列式が f32 を超えるが勾配が有限な入力（例 `diag(1e20, 1e20)`）は行別スケールにより §46・§70（#3810）で受理へ広がった（`inv`・`solve`・`slogdet` の `logabsdet` は対象外として恒久化。孫テープ再生も有限に受理）。 `embedding` の `padding_idx: Some(p)` は二階でも行 `p` を定数として扱い（Hessian の行と列 `p` が 0。PyTorch の double backward と同じ）、§47・§71（#3811）で意味論を承認形にした。
+    /// 対象 Op は [`Tape::backward_create_graph`] と同じ（正本は `fandhe_ai_autodiff` の
+    /// `Op::supports_create_graph` の網羅 match と決定記録 `docs/autodiff-higher-order-grad-decision.md`。
+    /// 条件付きで受理する Op と拒否範囲は [`Tape::backward_create_graph`] の doc 参照）。
     /// `Tape::custom` のユーザー定義関数は恒久的に対象外。
     ///
     /// ```
@@ -2038,9 +2018,9 @@ impl Tape {
     }
 
     /// 微分可能なヤコビアン・ベクトル積 `J·v`（`torch.func.jvp` を `create_graph=True` で使う形に相当。
-    /// イシュー #3068・設計記録 `docs/autodiff-functional-transforms-design.md` §31。内部実装
-    /// `fandhe_ai_autodiff::functional_ops::jvp_create_graph` への薄い委譲で、追加のみ。
-    /// 既存の [`Tape::jvp`]（非微分のホスト値）は変えない）。
+    /// 設計記録 `docs/autodiff-functional-transforms-design.md` §31。内部実装
+    /// `fandhe_ai_autodiff::functional_ops::jvp_create_graph` への薄い委譲。
+    /// 既存の [`Tape::jvp`]（非微分のホスト値）とは別の入口）。
     ///
     /// `child`（中間）と `grandchild`（結果を置く）は呼び出し側が用意する空の `Tape` で、どちらも
     /// `self` と別のもの、かつ互いに別でなければならない。結果の [`JvpCreateGraphResult::output`] は
@@ -2078,11 +2058,9 @@ impl Tape {
     /// 経路上の Op は `Op::supports_create_graph()` が真のものに限る。f32 の `Tape`・単一入力のみ。
     /// `output()` の値は REQ-2 統一複合判定の範囲で [`Tape::jvp`] と一致し、bit 同一は契約にしない。
     /// 計算量は親 backward 1 回＋子 backward 1 回＋孫テープへの記録 1 回。
-    /// 対象 Op の正本は `fandhe_ai_autodiff` の `Op::supports_create_graph` の網羅 match と決定記録
-    /// `docs/autodiff-higher-order-grad-decision.md` §21.2・§22〜§31（#3077〜#3086 で正規化・畳み込み 2D・Gelu・損失・
-    /// 索引累積・Pad・プーリング・線形代数／FFT の一部へ拡大）。選択縮約の `kthvalue`・`median`・`quantile` は
-    /// §34（#3790）、`max`／`min`／`amax`／`amin` は §34（#3789）、統計縮約の `logsumexp`／`nansum`／`nanmean` は
-    /// §33・§51（#3792）、損失の `kl_div_loss`・`poisson_nll_loss`・`gaussian_nll_loss` は §39・§53（#3798）、損失の `bce_loss`・`bce_with_logits_loss`（`_with`）・`soft_margin_loss`・`sigmoid_focal_loss`・`margin_ranking_loss`・`hinge_embedding_loss` は §39・§54（#3799）、損失の `cross_entropy_loss_with`・`multi_margin_loss`・`multilabel_margin_loss`・`multilabel_soft_margin_loss`・`cosine_embedding_loss`・`triplet_margin_loss` は §40・§55（#3800）、構造変換の `dropout`（`dropout2d`・`alpha_dropout` を含む）・`interpolate`・`max_unpool1d`/`max_unpool2d`/`max_unpool3d` は §35・§56（#3793）、正規化・再パラメータの `local_response_norm`・`weight_norm`・`spectral_norm` は §36・§57（#3794）で対象になった。 RNN セルの `rnn_forward_seq`・`gru_forward_seq`（`RnnCell`・`GruCell`）は §37・§58（#3795）で対象になった。 LSTM の `lstm_forward_seq`（`LstmCell`・`LstmHidden`）は §37・§61（#3796）で対象になった。 3D 畳み込みの `conv3d`・`conv_transpose3d` は §38・§59（#3797）で対象になった。 索引付き更新の `scatter_reduce`（`Sum`・`Mean`・`Amax`・`Amin`）は §41・§62（#3802）で対象になった。 短時間フーリエ変換の `stft`・`istft` は §42・§63（#3804）で対象になった。 累積の `cumprod`・`logcumsumexp` は §41・§64（#3803）で対象になった。 線形代数の `cholesky`・`pinv`・`lstsq`（`pinv`・`lstsq` は打ち切りなし `rank == min(m,n)` の入力に限る）は §43・§65（#3805）で対象になった。 行列ノルムの `matrix_norm`（`Fro`・`One`・`Inf`。`Nuc`・`Spectral` は §75・§76〈#3991〉で対象になった。縮退・σ == 0・空行列・±inf は拒否）・`slogdet` の `sign`・`matrix_rank` は §43・§66（#3806）で対象になった。 分解の `qr`（`m ≥ n` かつフルランクの入力に限る。横長・rank 落ち・空行列は拒否）は §44・§67（#3807）で対象になった。 分解の `svd`・`eigh`（特異値・固有値の縮退と σ == 0・空行列は拒否。`svd` の横長は受理）は §44・§68（#3808）で対象になった。 正規化の `layer_norm`・`batch_norm`（train）で f32 の差・部分和が overflow する入力（例 `[3e38, -3e38]`）は S0 前スケーリングにより §45・§69（#3809）で受理へ広がった（非有限要素・`eps=0` の定数行・構造段の判定による拒否は残る）。 線形代数の `det` で行列式が f32 を超えるが勾配が有限な入力（例 `diag(1e20, 1e20)`）は行別スケールにより §46・§70（#3810）で受理へ広がった（`inv`・`solve`・`slogdet` の `logabsdet` は対象外として恒久化。孫テープ再生も有限に受理）。 `embedding` の `padding_idx: Some(p)` は二階でも行 `p` を定数として扱い（Hessian の行と列 `p` が 0。PyTorch の double backward と同じ）、§47・§71（#3811）で意味論を承認形にした。
+    /// 対象 Op は [`Tape::backward_create_graph`] と同じ（正本は `fandhe_ai_autodiff` の
+    /// `Op::supports_create_graph` の網羅 match と決定記録 `docs/autodiff-higher-order-grad-decision.md`。
+    /// 条件付きで受理する Op と拒否範囲は [`Tape::backward_create_graph`] の doc 参照）。
     /// `Tape::custom` のユーザー定義関数は恒久的に対象外。
     ///
     /// ```
@@ -2130,7 +2108,7 @@ impl Tape {
     }
 
     /// バッチ軸 `in_dim` に沿って `f` を各スライスへ適用し、結果を dim 0 に積む（`torch.func.vmap`
-    /// 相当のループ版。イシュー #2931・設計記録 §23。内部実装 `fandhe_ai_autodiff::functional_ops` の
+    /// 相当のループ版。設計記録 §23。内部実装 `fandhe_ai_autodiff::functional_ops` の
     /// `vmap` への薄い委譲）。
     ///
     /// 単一入力・`FnMut`。`out_dim` は無く、出力のバッチ軸は dim 0 固定。戻り値は同じテープ上の
@@ -2150,7 +2128,7 @@ impl Tape {
     ///
     /// バッチなし実行との bit 一致は契約にしない（REQ-2 の統一複合判定）。本関数のクロージャ内で
     /// 勾配を取る合成は契約外。サンプルごとの勾配は子テープで勾配を取る [`Tape::vmap_grad`]
-    /// （イシュー #3072・設計記録 §32）を使う。複数入力は無い。f32 の `Tape` のみ
+    /// （設計記録 §32）を使う。複数入力は無い。f32 の `Tape` のみ
     /// （`VarF64`・低精度 forward は対象外）。
     ///
     /// ```
@@ -2178,9 +2156,9 @@ impl Tape {
         fandhe_ai_autodiff::functional_ops::vmap(&self.0, input, in_dim, f)
     }
 
-    /// サンプルごとの勾配（`torch.func` の `vmap(grad(f))` 相当のループ版。イシュー #3072・設計記録
+    /// サンプルごとの勾配（`torch.func` の `vmap(grad(f))` 相当のループ版。設計記録
     /// `docs/autodiff-functional-transforms-design.md` §32）。内部
-    /// `fandhe_ai_autodiff::functional_ops::vmap_grad` への薄い委譲で、公開面は追加のみ（所有者判断 D-A）。
+    /// `fandhe_ai_autodiff::functional_ops::vmap_grad` への薄い委譲。
     ///
     /// `input` を `in_dim` 軸で `B` 個のスライスに分け、サンプルごとに `f` が返す 1 要素の損失 `loss_i` の
     /// `∂loss_i/∂slice_i` を dim 0 に積んだ非微分の `Tensor<f32>`（shape は `[B] ++ slice_shape`、
@@ -2317,9 +2295,8 @@ impl Tape {
         )
     }
 
-    /// [`fandhe_ai_autodiff::Tape::custom`] への委譲入口（イシュー #2549。
-    /// ルート #2499 の一括承認・`docs/autodiff-custom-function-decision.md`
-    /// §16.1 (b)(c)(d)）。
+    /// [`fandhe_ai_autodiff::Tape::custom`] への委譲入口
+    /// （`docs/autodiff-custom-function-decision.md` §16.1 (b)(c)(d)）。
     ///
     /// 利用者実装の [`CustomFunction`]（host の `Tensor<f32>` だけを受け渡す
     /// forward／backward 対）を 1 ノードとして Tape へ記録し、出力 [`Var`]
@@ -2394,9 +2371,8 @@ impl Tape {
         self.0.custom(func, inputs)
     }
 
-    /// [`fandhe_ai_autodiff::Tape::register_backward_hook`] への委譲入口（イシュー #2587・
-    /// 親 #2584。ルート #2499 のコメントによる #2584 の §14 推奨案の承認・
-    /// `docs/autodiff-forward-backward-hooks-design.md` §14.4 P2・§18）。
+    /// [`fandhe_ai_autodiff::Tape::register_backward_hook`] への委譲入口
+    /// （`docs/autodiff-forward-backward-hooks-design.md` §14.4 P2・§18）。
     ///
     /// `var` の勾配が確定した時点で呼ばれる観察専用の backward hook（PyTorch
     /// `Tensor.register_hook` の観察専用版）を登録し、解除用の不透明ハンドル
@@ -3219,10 +3195,7 @@ pub fn tape_for(device: Device) -> Result<Tape, BackendError> {
 }
 
 /// 実行時に利用可能な [`Device`] を列挙する（`docs/public-api-design.md`
-/// §4.1 `Device::available()` の集約入口。イシュー #1614。TASK-1.9a
-/// （#44。`tensor-core::device` モジュール doc）が「集約入口をどの層で
-/// 結線するかは後続イシューへ引き継ぐ」としていた未決事項をここで解消
-/// する）。
+/// §4.1 `Device::available()` の集約入口）。
 ///
 /// `tensor-core::device::enumerate_all`（`&[&dyn DeviceProvider]` を
 /// 横断して列挙する下位ヘルパー。`tensor-core` は 3 バックエンドを
@@ -3237,8 +3210,7 @@ pub fn tape_for(device: Device) -> Result<Tape, BackendError> {
 /// （ordinal 昇順。CUDA driver 不在なら 0 件）→ `Device::Metal`
 /// （`cfg(target_os = "macos")` 限定。デバイス検出 0 件なら含まれない）
 /// → `Device::Rocm(0)` の順で、同一プロセス内の複数回呼び出しでも決定的。
-/// `Device::Rocm(0)` は 0.14.0 で追加（#3851、承認 #3771）、facade 結線は #3853。
-/// HIP・HIPRTC・gfx942 の code object のロードがそろうときだけ 1 件含まれる
+/// `Device::Rocm(0)` は HIP・HIPRTC・gfx942 の code object のロードがそろうときだけ 1 件含まれる
 /// （条件付き・実験的。`docs/backend-rocm-device-exposure-decision.md`）。
 ///
 /// ```
@@ -3677,8 +3649,7 @@ pub fn cuda_tf32_gemm_enabled() -> bool {
 }
 
 /// 学習 step の update 区間（`BackendOps::sgd_step_device_tracked`）を
-/// CUDA Graph で capture・再利用する経路を opt-in で有効化・無効化する
-/// （イシュー #1349。親 #1348・ルート #1341 → #1269）。
+/// CUDA Graph で capture・再利用する経路を opt-in で有効化・無効化する。
 ///
 /// `fandhe_ai_backend_cuda::graph::set_step_graph_enabled` への薄い委譲
 /// （composition root。`docs/compat-api-scope.md` §0 の確定公開面）。
@@ -3886,8 +3857,8 @@ pub fn metal_gpu_linalg_enabled() -> bool {
 pub use fandhe_ai_backend_cuda::precision::CudaGemmPrecision;
 
 /// CUDA GEMM（`fandhe_ai::tape().var(a).matmul(b)` 等が最終的に到達する
-/// `CudaBackendOps::gemm`）の精度モードを設定する（イシュー #1355。
-/// [`set_cuda_tf32_gemm_enabled`] の 3 モード拡張版・同型の composition
+/// `CudaBackendOps::gemm`）の精度モードを設定する
+/// （[`set_cuda_tf32_gemm_enabled`] の 3 モード拡張版・同型の composition
 /// root 委譲）。
 ///
 /// `fandhe_ai_backend_cuda::precision::set_gemm_precision` への薄い委譲。
@@ -3921,8 +3892,7 @@ pub fn cuda_gemm_precision() -> CudaGemmPrecision {
 }
 
 /// CUDA `DeviceBuffer` の確保配置（`alloc_zeroed`／`upload`）を managed
-/// memory（`cuMemAllocManaged`）へ opt-in で切り替える（イシュー #1352。
-/// 親 #1351「GB10 物理統合メモリ向けゼロコピー割当の試作・実測」）。
+/// memory（`cuMemAllocManaged`）へ opt-in で切り替える。
 ///
 /// `fandhe_ai_backend_cuda::placement::set_managed_placement_enabled` への
 /// 薄い委譲（[`set_cuda_tf32_gemm_enabled`] と同型の composition root。
@@ -3932,7 +3902,7 @@ pub fn cuda_gemm_precision() -> CudaGemmPrecision {
 /// 配置へ切り替わる（`Device` 単位ではない。`fandhe_ai_backend_cuda::
 /// placement` モジュール冒頭コメントの契約参照）。
 ///
-/// **本イシュー時点のスコープ**（`docs/backend-cuda-managed-placement-
+/// **対応範囲**（`docs/backend-cuda-managed-placement-
 /// decision.md` 参照）: `MemoryOps::alloc_zeroed`／`upload`／`download`
 /// と、これらを経由する GEMM／SGD 常駐経路
 /// （`gemm_resident_rhs`／`gemm_resident_lhs`（NT 転置分岐を除く）／
@@ -3940,7 +3910,7 @@ pub fn cuda_gemm_precision() -> CudaGemmPrecision {
 /// 済み。fresh モードの素の `CudaBackendOps::gemm`（`run_tiled_f32` 系。
 /// `CudaMemory` を経由せず `clone_htod`／`alloc_zeros` を直接呼ぶ）・
 /// `gemm_resident_lhs` の NT 転置分岐・その他の演算（elementwise・
-/// rmsnorm・softmax 等）は本イシューでは managed 化していない
+/// rmsnorm・softmax 等）は managed 化していない
 /// （既定 device-only のまま変更なし。opt-in 時にこれらの経路を通ると
 /// 従来どおり device-only 配置で動作する。managed 化の可否は #1353 の
 /// 実測結果を踏まえ後続で判断する）。
@@ -3955,8 +3925,7 @@ pub fn cuda_gemm_precision() -> CudaGemmPrecision {
 /// バッファを読み書きするカーネル本体・起動 config は device-only／
 /// managed の両配置で完全に共有するため、出力は配置に依らず bit
 /// 同一となる（`fandhe_ai_backend_cuda::memory` モジュール冒頭コメント
-/// 「配置（managed 拡張）」参照）。既定（無効）時の経路・出力は本
-/// イシュー導入前と完全に不変。
+/// 「配置（managed 拡張）」参照）。既定（無効）時の経路・出力は完全に不変。
 pub fn set_cuda_managed_memory_enabled(enabled: bool) {
     fandhe_ai_backend_cuda::placement::set_managed_placement_enabled(enabled);
 }
@@ -3969,20 +3938,17 @@ pub fn cuda_managed_memory_enabled() -> bool {
 
 /// CUDA H2D（ホスト→デバイス転送）を、pageable ホストメモリからの直接
 /// 転送ではなく pinned（page-locked）ステージングバッファ経由で発行する
-/// opt-in スイッチ（イシュー #1585。低レイヤー診断
-/// `docs/perf/lowlayer-diagnosis-2026-09-12.md` §7 表 B-3 行で起票された
-/// 候補）。
+/// opt-in スイッチ。
 ///
 /// `fandhe_ai_backend_cuda::{set_pinned_h2d_enabled}` への薄い委譲
 /// （[`set_cuda_managed_memory_enabled`] と同型の composition root。
 /// `docs/compat-api-scope.md` §0 の確定公開面）。**既定は無効**（pageable
-/// ホストメモリからの `clone_htod`／`memcpy_htod` 直接発行。導入前と
-/// 経路・出力は bit 同一）。有効化すると以降の全スレッド・全
+/// ホストメモリからの `clone_htod`／`memcpy_htod` 直接発行）。有効化すると以降の全スレッド・全
 /// `CudaMemory`／`CudaGemm` インスタンスの H2D 発行（`upload`／
 /// `upload_into`・`Var::matmul` 等が最終的に到達する各 GEMM `run_*`
 /// 系）がプロセスワイドに pinned staging 経由へ切り替わる。
 ///
-/// **本イシュー時点のスコープ**（`docs/perf/cuda-h2d-pinned-staging.md`
+/// **対応範囲**（`docs/perf/cuda-h2d-pinned-staging.md`
 /// 参照）: f32 経路（`MemoryOps::upload`／`upload_into`・fresh／resident
 /// GEMM の各 `run_*`／`launch_*` 系）のみ対応。TF32 Tensor Core 経路
 /// （`run_wmma_tf32` が到達する `run_wmma_f32_kernel`／
@@ -3997,8 +3963,7 @@ pub fn cuda_managed_memory_enabled() -> bool {
 /// 数値契約: pinned バッファへ同期コピーしてから DMA を発行するだけで
 /// 転送対象の内容自体は変わらないため、出力は経路に依らず bit 同一
 /// （`fandhe_ai_backend_cuda::host_staging` モジュール「H2D 用
-/// ステージング」節）。既定（無効）時の経路・出力は本イシュー導入前と
-/// 完全に不変。
+/// ステージング」節）。既定（無効）時の経路・出力は完全に不変。
 pub fn set_cuda_pinned_h2d_enabled(enabled: bool) {
     fandhe_ai_backend_cuda::set_pinned_h2d_enabled(enabled);
 }
@@ -4010,17 +3975,15 @@ pub fn cuda_pinned_h2d_enabled() -> bool {
 }
 
 /// Metal GEMM（`fandhe_ai::tape().var(a).matmul(b)` 等が最終的に到達する
-/// `MetalBackendOps::gemm`）の split-K 2 パス経路（イシュー #1516 で
-/// 本番結線・#1544 で既定有効化）を実行時に無効化する opt-out スイッチ
-/// （イシュー #1545）。
+/// `MetalBackendOps::gemm`）の split-K 2 パス経路を実行時に無効化する opt-out スイッチ。
 ///
 /// `fandhe_ai_backend_metal::split_k_runtime::set_split_k_enabled` への
 /// 薄い委譲（[`set_cuda_tf32_gemm_enabled`] と同型の composition root。
 /// `docs/compat-api-scope.md` §0 の確定公開面）。**既定は有効
 /// （`true`）**——コンパイル時ゲート（`SPLIT_K_DISPATCH_AUTO_PRODUCTION_
 /// ENABLED`）・インスタンス単位ゲート（`MetalGemm::split_k_auto_enabled`）
-/// に続く 3 段目のゲートであり、本関数を呼ばない限り #1544 で確定した
-/// 本番既定挙動は完全に不変。`false` にすると、以降の全スレッドの
+/// に続く 3 段目のゲートであり、本関数を呼ばない限り既定の本番挙動は完全に不変。
+/// `false` にすると、以降の全スレッドの
 /// `dispatch_auto`（`MetalBackendOps::gemm` が通る本番 NN 入口）が
 /// split-K 到達形状も含めて常に classic 経路へ固定され、結線前
 /// （`fandhe-ai =0.8.0` 相当）と bit 同一の出力を返す（fail-closed に
@@ -4093,15 +4056,15 @@ pub fn metal_onnx_gpu_execution_enabled() -> bool {
 }
 
 /// `Var`／`Sequential` の `custom`／`add_custom` と `Tape::add_custom`
-/// （ユーザー定義 forward／backward 抽象の合成入口。イシュー #2064
-/// §12.5）が facade の公開面から到達不能であることを、
+/// （ユーザー定義 forward／backward 抽象の合成入口。
+/// `docs/autodiff-custom-function-decision.md` §12.5）が facade の公開面から到達不能であることを、
 /// `crates/autodiff/tests/architecture_boundaries.rs`・`crates/facade/
 /// tests/api_surface.rs` のソース文字列走査（heuristics）とは独立に、
 /// **コンパイラそのもの**で固定するための非公開足場
 /// （`docs/autodiff-custom-function-decision.md` 「否定ガードの多層防御」
 /// 節参照）。
 ///
-/// # 方針転換の経緯（2026-09。PR #2212 codex-review 指摘）
+/// # 正のプローブ方式を採る理由
 ///
 /// 旧実装は `custom`／`add_custom` を実際に呼び出す 3 本の
 /// ```` ```compile_fail,E0599 ```` doctest ブロックだった。しかし
@@ -4253,19 +4216,18 @@ pub fn metal_onnx_gpu_execution_enabled() -> bool {
 #[allow(dead_code)]
 struct VarCustomHoldDoctestGuard;
 
-/// イシュー #2141（親 #2131）の facade 公開保留を固定する doctest 足場。
-/// #2510（ルート #2499 一括承認）で比較 6 種（`gt_bool`／`ge_bool`／
+/// bool 演算の facade 公開保留を固定する doctest 足場。
+/// 比較 6 種（`gt_bool`／`ge_bool`／
 /// `lt_bool`／`le_bool`／`eq_bool`／`ne_bool`）と `masked_select` の 7 件は
 /// `Var` の委譲メソッドとして公開済みのため、本ガードが固定するのは
 /// 次の「承認形外」の配置に絞られる:
 ///
 /// - logical 3 種（`logical_and`／`logical_or`／`logical_not`）の `Var`
-///   への配置（承認形は crate 直下の委譲自由関数のみ。#2596 で公開済み）
+///   への配置（承認形は crate 直下の委譲自由関数のみ。公開済み）
 /// - 10 関数の `Tensor<bool>`／`Tensor<f32>`／`Tape` 上への配置
 /// - `bool_ops` モジュールの再エクスポート・別名 `pub use`
 ///
-/// `VarCustomHoldDoctestGuard`／`NnModuleHoldDoctestGuard`（#2396 で削除
-/// 済み）と同型の「正のプローブ 1 ブロック方式」を採る: facade の全
+/// `VarCustomHoldDoctestGuard` と同型の「正のプローブ 1 ブロック方式」を採る: facade の全
 /// `pub mod` を glob import したスコープに、本ブロック内でのみ定義した
 /// ローカルの自由関数群（`__fandhe_bool_hold_probe::bool_ops::*`）と
 /// トレイト（`__FandheBoolHoldProbe`）を導入し、実際に使う関数を書く。
@@ -4276,15 +4238,9 @@ struct VarCustomHoldDoctestGuard;
 /// コンパイルが失敗する。`Var` 用トレイト impl の 7 件分は inherent に
 /// 隠れて呼ばれないが、トレイトが 10 メソッドを要求するため残す。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// bool_ops_hold_doctest_globs_all_pub_modules`・`bool_ops_hold_
-/// doctest_probe_body_matches_fixed_contract`・`facade_declares_logical_
-/// fns_only_as_approved_root_delegations`・`workspace_declares_bool_ops_
-/// fn_names_in_approved_places_only`）との多層防御の位置づけは
-/// `docs/autodiff-bool-ops-exposure-decision.md` §6「承認事項」・§6.1
-/// を参照。
+/// ソース走査ガード（`api_surface.rs` の `bool_ops_hold_doctest_globs_all_pub_modules`・`bool_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_declares_logical_fns_only_as_approved_root_delegations`・`workspace_declares_bool_ops_fn_names_in_approved_places_only`）との多層防御の位置づけは `docs/autodiff-bool-ops-exposure-decision.md` §6「承認事項」・§6.1を参照。
 ///
-/// 残置の根拠（#2596。決定記録 §6.2 (d)）: logical 3 種は #2596 で
+/// 残置の根拠（決定記録 §6.2 (d)）: logical 3 種は
 /// `fandhe_ai::logical_*`（crate 直下の 1 式委譲 `pub fn`）として公開済み
 /// だが、本ガードは承認形外（`Var`／`Tensor`／`Tape` 上の配置と
 /// `bool_ops` モジュールの再エクスポート）を拒む役割で残す。プローブ本体
@@ -4446,12 +4402,11 @@ struct VarCustomHoldDoctestGuard;
 #[allow(dead_code)]
 struct VarBoolOpsHoldDoctestGuard;
 
-/// イシュー #2139（親 #2138・#2131）の facade 公開保留を固定していた doctest
-/// 足場。#2587 で承認形（`Tape::{register_backward_hook, remove_hook}` の薄い委譲・
+/// forward／backward フックの facade 公開保留を固定する doctest 足場。承認形
+/// （`Tape::{register_backward_hook, remove_hook}` の薄い委譲・
 /// `HookHandle`／`nn::ForwardHooked`／`nn::ForwardHookCtx` の公開。
-/// `docs/autodiff-forward-backward-hooks-design.md` §14.4・§18）を公開したため
-/// **部分反転**した（`VarBoolOpsHoldDoctestGuard`・`VarActivationOpsHoldDoctestGuard` と
-/// 同型。名称は据え置く）。承認形の正ガードは `crates/facade/tests/api_surface.rs` の
+/// `docs/autodiff-forward-backward-hooks-design.md` §14.4・§18）は公開済みで、
+/// 承認形の正ガードは `crates/facade/tests/api_surface.rs` の
 /// `facade_tape_hook_methods_are_thin_delegations`・
 /// `facade_reexports_hook_items_only_in_approved_shape`・
 /// `hooks_are_reachable_via_facade_only` ほかが担う。本ガードは承認形**外**の配置を
@@ -4461,8 +4416,7 @@ struct VarBoolOpsHoldDoctestGuard;
 /// 本ブロック内でのみ定義したモジュール（`__fandhe_hooks_hold_probe::hooks`）を導入し、
 /// 実際に経路として解決させる。facade が `hooks` モジュールを公開すると（P4。承認形は
 /// `pub mod hooks` を設けない）名前解決が曖昧になり（E0659）コンパイルが失敗する。
-/// 型名（`HookHandle`／`ForwardHooked`／`ForwardHookCtx`）の衝突プローブは、承認形として
-/// 公開済みのため撤去した。
+/// 型名（`HookHandle`／`ForwardHooked`／`ForwardHookCtx`）は承認形として公開済みのため衝突プローブを置かない。
 ///
 /// (b) メソッド名の衝突プローブ（`VarBoolOpsHoldDoctestGuard` 方式）。
 /// `register_forward_hook`／`register_backward_hook`／`register_hook`／
@@ -4472,7 +4426,7 @@ struct VarBoolOpsHoldDoctestGuard;
 /// メソッド呼び出し形の両方で呼ぶ。inherent メソッドはトレイトメソッドより優先して
 /// 解決されるため、同名の inherent メソッドが追加されると、引数の数や型の不一致で
 /// コンパイルが失敗する。承認形で `Tape` に載った `register_backward_hook`・
-/// `remove_hook` の呼び出しは `__probe_tape` から外した（トレイト実装は 5 件のまま）。
+/// `remove_hook` の呼び出しは `__probe_tape` に置かない（トレイト実装は 5 件のまま）。
 /// `Var`・`compat::Sequential` への 5 メソッド、`Tape` への `register_forward_hook`・
 /// `register_hook`・`remove_backward_hook`（P8。承認形外）は引き続き拒否する。
 ///
@@ -4483,10 +4437,7 @@ struct VarBoolOpsHoldDoctestGuard;
 /// api_surface.rs::workspace_declares_hook_registration_fns_only_on_autodiff_tape_and_facade_delegation`
 /// （workspace 全体のソース走査）が捕捉する分担とする。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// hooks_hold_doctest_globs_all_pub_modules`・`hooks_hold_doctest_probe_
-/// body_matches_fixed_contract`）との多層防御の位置づけ・承認の経緯は
-/// `docs/autodiff-forward-backward-hooks-design.md` §13・§18 を参照。
+/// ソース走査ガード（`api_surface.rs` の `hooks_hold_doctest_globs_all_pub_modules`・`hooks_hold_doctest_probe_body_matches_fixed_contract`）との多層防御の位置づけは `docs/autodiff-forward-backward-hooks-design.md` §13・§18 を参照。
 ///
 /// 撤去条件: P8 の承認外メソッド（`register_forward_hook`・`register_hook`・
 /// `remove_backward_hook`、`Var`／`compat::Sequential` への hook 登録メソッド）や
@@ -4600,15 +4551,15 @@ struct VarBoolOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct VarHooksHoldDoctestGuard;
 
-/// イシュー #2146（親 #2131）の facade 公開のうち、承認形外の配置を引き続き
-/// 固定する doctest 足場（#2516 で `Var` 委譲メソッド 5 件を公開したため部分反転。
-/// `VarBoolOpsHoldDoctestGuard` と同じ #2510 型の部分反転）。承認形は
-/// `Var::{mish, hardtanh, relu6, prelu, glu}` の 1 行委譲のみで、その正ガードは
+/// 活性化 5 種（`mish`・`hardtanh`・`relu6`・`prelu`・`glu`）の facade 公開のうち、承認形外の配置を引き続き
+/// 固定する doctest 足場。承認形は
+/// `Var::{mish, hardtanh, relu6, prelu, glu}` の 1 行委譲と
+/// `compat::Sequential::{add_mish, add_hardtanh, add_relu6, add_glu, add_prelu}` で、その正ガードは
 /// `crates/facade/tests/api_surface.rs::var_activation_ops_methods_are_thin_delegations`・
-/// `var_activation_ops_are_reachable_via_facade_only` が担う。本ガードは 2 種類の
-/// 衝突プローブを併用する（`VarHooksHoldDoctestGuard` と同じ理由）:
+/// `var_activation_ops_are_reachable_via_facade_only`・
+/// `compat_sequential_activation_layers_add_methods_have_approved_signatures` が担う。
 ///
-/// (a) 承認形外の配置の衝突プローブ。facade の全 `pub mod` を glob import した
+/// 承認形外の配置の衝突プローブ。facade の全 `pub mod` を glob import した
 /// スコープに、本ブロック内でのみ定義したローカルの自由関数群
 /// （`__fandhe_activation_hold_probe::activation_ops::{mish, hardtanh,
 /// relu6, prelu, glu}`）とトレイト（`__FandheActivationHoldProbe`）を
@@ -4618,26 +4569,13 @@ struct VarHooksHoldDoctestGuard;
 /// 不一致（inherent メソッドがトレイトメソッドより優先解決されるため）で
 /// コンパイルが失敗する。`Var` への実装と `__probe_var` は、`Var` に inherent
 /// メソッドが載ったことで引数なし呼び出しが inherent 側へ解決され型エラーに
-/// なるため削除した。
+/// なるため置かない。`Sequential::add_*` 用の衝突プローブも同じ理由で置かない。
 ///
-/// (b) `compat::Sequential::add_*` 5 種は #2529 で承認形（`add_mish`・
-/// `add_hardtanh`・`add_relu6`・`add_glu`・`add_prelu`）として公開済みのため、
-/// 衝突プローブ（`__FandheActivationAddProbe`）は撤去した。承認形の正ガードは
-/// `crates/facade/tests/api_surface.rs::
-/// compat_sequential_activation_layers_add_methods_have_approved_signatures` が担う。
-///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// activation_ops_hold_doctest_globs_all_pub_modules`・
-/// `activation_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_activation_ops`・
-/// `workspace_declares_activation_ops_fn_names_only_in_approved_locations`）
-/// との多層防御の位置づけは `docs/autodiff-activation-ops-decision.md` §6
-/// 「承認事項」を参照。
+/// ソース走査ガード（`api_surface.rs` の `activation_ops_hold_doctest_globs_all_pub_modules`・`activation_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_activation_ops`・`workspace_declares_activation_ops_fn_names_only_in_approved_locations`）との多層防御の位置づけは `docs/autodiff-activation-ops-decision.md` §6「承認事項」を参照。
 ///
 /// 撤去条件: `activation_ops` モジュールの再エクスポート・`Tensor<f32>`／`Tape` 上への
 /// 配置が承認されたら、本 doctest 自体を削除する（ソース走査側の対応する否定ガードと
-/// 同時に外す）。`compat::Sequential::add_*` の部分は #2529 で正ガードへ反転済み
-/// （#2528 の `DropoutEmbeddingBagHoldDoctestGuard` 縮小と同じ部分反転）。
+/// 同時に外す）。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -4724,12 +4662,10 @@ struct VarHooksHoldDoctestGuard;
 #[allow(dead_code)]
 struct VarActivationOpsHoldDoctestGuard;
 
-/// イシュー #2156（親 #2131）の RNG 分布・`Generator` の facade 公開を
-/// 巡る doctest 足場。自由関数 `bernoulli`／`multinomial`／`normal` と
-/// `Generator` は**イシュー #2593 で承認形（crate ルートの委譲 `pub fn`
-/// 3 件と `pub use fandhe_ai_tensor_core::Generator;` 1 行。承認の根拠は
-/// ルート #2499 のコメント）として公開済み**のため、旧保留版にあった
-/// ローカル定義との glob 衝突プローブと入れ子スコープは撤去した。
+/// RNG 分布・`Generator` の facade 公開を巡る doctest 足場。自由関数 `bernoulli`／`multinomial`／`normal` と
+/// `Generator` は**承認形（crate ルートの委譲 `pub fn`
+/// 3 件と `pub use fandhe_ai_tensor_core::Generator;` 1 行）として公開済み**のため、
+/// ローカル定義との glob 衝突プローブと入れ子スコープは置かない。
 /// 本ガードは、`Var`／`Tensor<f32>` に同名の inherent メソッド
 /// （`bernoulli`／`multinomial`／`normal`）が追加されること（承認外。
 /// `docs/rng-distributions-generator-decision.md` §5.1.3 P4）だけを検出する
@@ -4740,13 +4676,7 @@ struct VarActivationOpsHoldDoctestGuard;
 /// 失敗する。メソッド／パス構文のため、ルートの `normal` と
 /// `nn::init::normal` を両方 glob しても曖昧にならない。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// rng_distributions_hold_doctest_globs_all_pub_modules`・`rng_
-/// distributions_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_declares_rng_distributions_only_as_approved_root_delegations`・
-/// `workspace_declares_rng_distribution_names_only_in_allowed_locations`）
-/// との多層防御の位置づけ・承認の経緯は
-/// `docs/rng-distributions-generator-decision.md` §5 を参照。
+/// ソース走査ガード（`api_surface.rs` の `rng_distributions_hold_doctest_globs_all_pub_modules`・`rng_distributions_hold_doctest_probe_body_matches_fixed_contract`・`facade_declares_rng_distributions_only_as_approved_root_delegations`・`workspace_declares_rng_distribution_names_only_in_allowed_locations`）との多層防御の位置づけは `docs/rng-distributions-generator-decision.md` §5 を参照。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -4807,48 +4737,29 @@ struct VarActivationOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct RngDistributionsHoldDoctestGuard;
 
-/// イシュー #2159（親 #2131。設計正本 `docs/autodiff-spatial-layers-
-/// decision.md` §6 承認事項 1）の facade 公開保留を固定する doctest
-/// 足場。`KvCacheHoldDoctestGuard`（#2084。#2579 で削除済み）と同型の「正のプローブ 1
-/// ブロック方式」を採る。**イシュー #2522 で `add_upsample`／
-/// `add_zero_pad2d`／`add_identity` の 3 メソッドは承認・公開済み**のため
-/// メソッド／自由関数プローブから外した（型名 `Upsample`／`ZeroPad2d`／
-/// `Identity` の再エクスポートは未承認のため型名プローブは維持する。
-/// 公開済み 3 メソッドは `api_surface.rs::compat_sequential_exposes_
-/// spatial_layer_add_methods_issue_2522` が正ガードで固定する）。残る保留は
-/// `ConvTranspose1d`／`Unflatten` 系と 5 型名。facade の全 `pub mod` を
+/// 空間層（`ConvTranspose1d`・`Upsample`・`ZeroPad2d`・`Identity`・`Unflatten`）の facade 公開保留を固定する doctest
+/// 足場（設計正本 `docs/autodiff-spatial-layers-decision.md` §6 承認事項 1。`KvCacheHoldDoctestGuard` と同型の「正のプローブ 1
+/// ブロック方式」）。5 層すべての `add_*`／`Var` メソッド
+/// （`add_conv_transpose1d`／`add_unflatten`／`add_upsample`／`add_zero_pad2d`／
+/// `add_identity`・`Var::conv_transpose1d`／`Var::unflatten`）は承認形として公開済みのため、
+/// trait 経由のメソッドプローブ（`__FandheSpatialAddProbe`・`__FandheSpatialVarProbe`）は置かない（承認形だけを許す正ガードは
+/// `api_surface.rs` の `*_spatial_*` テスト群・`compat_sequential_exposes_
+/// spatial_layer_add_methods_issue_2522`）。型の再エクスポート・自由関数での公開は未承認のまま
+/// 残るため、型名の衝突プローブと自由関数のプローブを維持する。facade の全 `pub mod` を
 /// glob import したスコープに、本ブロック内でのみ定義したローカル
 /// `__fandhe_spatial_hold_probe::{ConvTranspose1d, Upsample, ZeroPad2d,
 /// Identity, Unflatten, add_conv_transpose1d, add_unflatten}` を導入し、実際に使う
 /// 関数を書く。facade がどの経路（単一行・複数行・ネストした group で
 /// の `pub use`・別名エクスポート・facade 独自の `struct`／`type`
-/// 宣言・`compat::Sequential`／`Var` への inherent メソッド追加）でこれら
+/// 宣言）でこれら
 /// の名前を公開しても、ローカル定義との glob 衝突（型名の場合。E0659
-/// 等）または呼び出しシグネチャの不一致（`compat::Sequential`／`Var`
-/// への inherent メソッドはトレイトメソッドより優先解決されるため、
-/// 本プローブの trait 経由呼び出しが型・引数不一致でコンパイル失敗
-/// する）でエラーコードに依存せずコンパイルが失敗する。
+/// 等）でエラーコードに依存せずコンパイルが失敗する。
 ///
-/// **イシュー #2521・#2522 での更新**: 5 層すべての `add_*`／`Var` メソッド
-/// （`add_conv_transpose1d`／`add_unflatten`／`add_upsample`／`add_zero_pad2d`／
-/// `add_identity`・`Var::conv_transpose1d`／`Var::unflatten`）は承認形として
-/// 公開済みのため、trait 経由プローブ（`__FandheSpatialAddProbe`・
-/// `__FandheSpatialVarProbe`）は本ブロックから外した（承認形だけを許す正ガードは
-/// `api_surface.rs` の `*_spatial_*` テスト群）。型名の衝突プローブと自由関数の
-/// プローブは、型の再エクスポート・自由関数での公開が未承認のまま残るため維持する。
-///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// spatial_layers_hold_doctest_globs_all_pub_modules`・`spatial_
-/// layers_hold_doctest_probe_body_matches_fixed_contract`）との
-/// 多層防御の位置づけ・承認未取得の経緯は
-/// `docs/autodiff-spatial-layers-decision.md` §6「承認事項」節を参照。
-///
-/// **イシュー #3814**: `add_upsample_scale_factor`（案 A の別名メソッド）を承認形で公開した。
+/// `add_upsample_scale_factor`（案 A の別名メソッド）は承認形で公開済み。
 /// `UpsampleSize` 型は再エクスポートしないため、型名 `UpsampleSize` の衝突プローブで
 /// 出していないことを固定する。
 ///
-/// 型の再エクスポート・自由関数での公開は引き続き未承認のため、型名・自由関数の
-/// 衝突プローブのみを本 doctest に残す。
+/// ソース走査ガード（`api_surface.rs` の `spatial_layers_hold_doctest_globs_all_pub_modules`・`spatial_layers_hold_doctest_probe_body_matches_fixed_contract`）との多層防御の位置づけは `docs/autodiff-spatial-layers-decision.md` §6「承認事項」節を参照。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -4906,12 +4817,10 @@ struct RngDistributionsHoldDoctestGuard;
 #[allow(dead_code)]
 struct SpatialLayersHoldDoctestGuard;
 
-/// イシュー #2158（親 #2131）の facade 公開保留を固定する doctest 足場。
-/// イシュー #2524（ルート #2499 の一括承認）で `Var::conv3d`（委譲メソッド）と
-/// `compat::Sequential::add_conv3d` の 2 形を公開したため、本ガードは
-/// **承認済みの 2 形のプローブだけを外して縮小**し、承認外の形への衝突
-/// プローブを残している（#2716 の `SpatialLayersHoldDoctestGuard` と同じ判断）。
-/// `VarActivationOpsHoldDoctestGuard`（イシュー #2146）と同型の「正の
+/// `conv3d` の facade 公開保留を固定する doctest 足場。
+/// `Var::conv3d`（委譲メソッド）と `compat::Sequential::add_conv3d` の 2 形は公開済みのため、
+/// 本ガードは承認外の形への衝突プローブだけを置く（`SpatialLayersHoldDoctestGuard` と同じ判断）。
+/// `VarActivationOpsHoldDoctestGuard` と同型の「正の
 /// プローブ 1 ブロック方式」を採り、2 種類の衝突プローブを併用する:
 ///
 /// (a) 自由関数の衝突プローブ（`conv3d_ops::conv3d`。`VarActivationOps
@@ -4928,24 +4837,15 @@ struct SpatialLayersHoldDoctestGuard;
 /// の `__FandheActivationHoldProbe` と同方式）。`Tensor::conv3d`／
 /// `Tape::conv3d` の inherent メソッドが追加されれば、トレイトメソッドより
 /// 優先解決されるため戻り値型が `__FandheConv3dMarker` ではなくなり型エラー
-/// になる（`Var::conv3d` は承認済みのためプローブから外した）。
+/// になる（`Var::conv3d` は承認済みのためプローブに置かない）。
 ///
-/// 撤去した項目（イシュー #2524 で承認・公開済み。以降の正ガードは
-/// `api_surface.rs` の `add_conv3d_signature_matches_approved_contract` 等が担う）:
-/// `Var` への `__FandheConv3dHoldProbe` impl と `__probe_var`、
-/// `__FandheConv3dAddProbe` トレイトと `__probe_sequential_add`。
-///
+/// 公開済みの 2 形の正ガードは `api_surface.rs` の `add_conv3d_signature_matches_approved_contract` 等が担う。
 /// facade の `nn` は `pub mod rnn;` にのみ固定済み
 /// （`nn_mod_declares_only_rnn_submodule`）のため、`Conv3d` 型自体の
 /// glob 衝突プローブは不要（`nn::Conv3d` を追加しても `nn` モジュール
 /// 自体の公開面〈`pub mod rnn;` のみ〉には現れない）。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// conv3d_hold_doctest_globs_all_pub_modules`・`conv3d_hold_doctest_
-/// probe_body_matches_fixed_contract`・`facade_declares_conv3d_names_only_
-/// in_approved_form`・`workspace_declares_conv3d_fn_names_only_in_
-/// allowed_locations`）との多層防御の位置づけは `docs/conv-ops-
-/// design.md` §16.7 を参照。
+/// ソース走査ガード（`api_surface.rs` の `conv3d_hold_doctest_globs_all_pub_modules`・`conv3d_hold_doctest_probe_body_matches_fixed_contract`・`facade_declares_conv3d_names_only_in_approved_form`・`workspace_declares_conv3d_fn_names_only_in_allowed_locations`）との多層防御の位置づけは `docs/conv-ops-design.md` §16.7 を参照。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -5012,18 +4912,13 @@ struct SpatialLayersHoldDoctestGuard;
 #[allow(dead_code)]
 struct VarConv3dHoldDoctestGuard;
 
-/// イシュー #2160（親 #2131）の facade 公開保留のうち、イシュー #2527
-/// （親 #2520・ルート #2499 の一括承認）の後も残る分を固定する doctest
-/// 足場。`VarConv3dHoldDoctestGuard`（#2524 の縮小形）と同型の「正のプローブ
+/// 適応最大プーリング・グローバルプーリングの facade 公開保留のうち、承認後も残る分を固定する doctest
+/// 足場。`VarConv3dHoldDoctestGuard` と同型の「正のプローブ
 /// 1 ブロック方式」を採る。
 ///
-/// イシュー #2527 で公開済みの `Var::adaptive_max_pool2d`／
-/// `adaptive_max_pool1d`・`compat::Sequential::add_adaptive_max_pool2d`／
-/// `add_adaptive_max_pool1d`／`add_global_pool` のプローブ（inherent メソッド
-/// 追加を trait 経由呼び出しの不一致で検出していた
-/// `__FandheAdaptiveMaxPoolAddProbe` と `__probe_var`／
-/// `__probe_sequential_add`）は撤去した。これらの承認形（定義元集合・1 行
-/// 委譲本体・シグネチャ・実値）は `crates/facade/tests/api_surface.rs` の
+/// `Var::adaptive_max_pool2d`／`adaptive_max_pool1d`・`compat::Sequential::add_adaptive_max_pool2d`／
+/// `add_adaptive_max_pool1d`／`add_global_pool` は公開済みのため、これらのプローブは置かない。
+/// 承認形（定義元集合・1 行委譲本体・シグネチャ・実値）は `crates/facade/tests/api_surface.rs` の
 /// 正ガード群（`workspace_declares_adaptive_max_global_pool_facade_fn_names_
 /// only_in_approved_locations` ほか）が固定する。
 ///
@@ -5039,7 +4934,7 @@ struct VarConv3dHoldDoctestGuard;
 ///
 /// ソース走査ガード（`api_surface.rs::adaptive_max_global_pool_hold_doctest_
 /// globs_all_pub_modules`・`adaptive_max_global_pool_hold_doctest_probe_body_
-/// matches_fixed_contract`）との多層防御の位置づけ・承認の経緯は
+/// matches_fixed_contract`）との多層防御の位置づけは
 /// `docs/autodiff-adaptive-max-global-pool-decision.md` §6・§8 を参照。
 ///
 /// `Tensor<f32>`／`Tape` への追加が承認される日が来たら、本モジュール・本
@@ -5103,11 +4998,9 @@ struct VarConv3dHoldDoctestGuard;
 #[allow(dead_code)]
 struct AdaptiveMaxGlobalPoolHoldDoctestGuard;
 
-/// イシュー #2161（親 #2131。設計正本 `docs/autodiff-dropout-embedding-
-/// bag-decision.md` §6 承認事項）の facade 公開保留のうち、イシュー #2528
-/// （親 #2520・ルート #2499 の一括承認）の後も残る分を固定する doctest
-/// 足場。`PixelShuffleHoldDoctestGuard`（#2526 の縮小形）と同型の「正の
-/// プローブ 1 ブロック方式」を採る: facade の全 `pub mod` を glob
+/// `Dropout2d`・`AlphaDropout`・`EmbeddingBag` の facade 公開保留のうち、承認後も残る分を固定する doctest
+/// 足場（設計正本 `docs/autodiff-dropout-embedding-bag-decision.md` §6 承認事項。`PixelShuffleHoldDoctestGuard` と
+/// 同型の「正のプローブ 1 ブロック方式」）。facade の全 `pub mod` を glob
 /// import したスコープに、本ブロック内でのみ定義したローカル
 /// `__fandhe_dropout_embedding_bag_hold_probe::{Dropout2d, AlphaDropout,
 /// EmbeddingBag, EmbeddingBagVars, add_dropout2d, add_alpha_dropout,
@@ -5116,23 +5009,15 @@ struct AdaptiveMaxGlobalPoolHoldDoctestGuard;
 /// 自由関数での公開）でこれらの名前を公開しても、ローカル定義との glob
 /// 衝突でエラーコードに依存せずコンパイルが失敗する。
 ///
-/// イシュー #2528 で公開済みの `compat::Sequential::add_dropout2d`／
-/// `add_alpha_dropout`／`add_embedding_bag`・`Var::dropout2d`／
-/// `alpha_dropout`／`embedding_bag`・ルートの `EmbeddingBagMode` 再エクスポート
-/// のプローブ（inherent メソッド追加を trait 経由呼び出しの不一致で検出して
-/// いた `__FandheDropoutEmbeddingBagAddProbe`／`__FandheDropoutEmbeddingBagVarProbe`
-/// と `seq.*`／`v.*` の呼び出し・`EmbeddingBagMode` の型プローブ）は撤去した。
-/// これらの承認形（定義元集合・1 行委譲本体・シグネチャ・再エクスポート形・
+/// `compat::Sequential::add_dropout2d`／`add_alpha_dropout`／`add_embedding_bag`・`Var::dropout2d`／
+/// `alpha_dropout`／`embedding_bag`・ルートの `EmbeddingBagMode` 再エクスポートは公開済みのため、
+/// これらのプローブは置かない。承認形（定義元集合・1 行委譲本体・シグネチャ・再エクスポート形・
 /// 実値）は `crates/facade/tests/api_surface.rs` の正ガード群
 /// （`workspace_declares_dropout_embedding_bag_facade_fn_names_only_in_
 /// approved_locations` ほか）が固定する。層型の再エクスポートと自由関数での
 /// 公開は未承認のため、本プローブで引き続き禁止する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// dropout_embedding_bag_hold_doctest_globs_all_pub_modules`・
-/// `dropout_embedding_bag_hold_doctest_probe_body_matches_fixed_
-/// contract`）との多層防御の位置づけ・承認の経緯は
-/// `docs/autodiff-dropout-embedding-bag-decision.md` §6・§8 を参照。
+/// ソース走査ガード（`api_surface.rs` の `dropout_embedding_bag_hold_doctest_globs_all_pub_modules`・`dropout_embedding_bag_hold_doctest_probe_body_matches_fixed_contract`）との多層防御の位置づけは `docs/autodiff-dropout-embedding-bag-decision.md` §6・§8 を参照。
 ///
 /// 層型の再エクスポート・自由関数公開が承認される日が来たら、本モジュール・
 /// 本 doctest 自体を削除する（対応する固定文言も同時に正ガードへ置き換える）。
@@ -5193,14 +5078,12 @@ struct AdaptiveMaxGlobalPoolHoldDoctestGuard;
 #[allow(dead_code)]
 struct DropoutEmbeddingBagHoldDoctestGuard;
 
-/// イシュー #2164（親 #2131。設計正本 `docs/autodiff-rnn-stacked-config-
-/// decision.md` §8）の facade 公開保留のうち、イシュー #2535（親 #2534・
-/// ルート #2499 の一括承認）の後も残る分を固定する doctest 足場
-/// （`PixelShuffleHoldDoctestGuard` の #2526 縮小形と同型）。
+/// `RnnConfig` 付きコンストラクタ追加の facade 公開保留を固定する doctest 足場
+/// （設計正本 `docs/autodiff-rnn-stacked-config-decision.md` §8。`PixelShuffleHoldDoctestGuard` と同型）。
 ///
-/// #2535 で公開済みのもの（`RnnConfig`・`Stacked*` 6 型の再エクスポートと
+/// 公開済みのもの（`RnnConfig`・`Stacked*` 6 型の再エクスポートと
 /// `Tape::{stacked_rnn_forward_seq, stacked_lstm_forward_seq,
-/// stacked_gru_forward_seq}`）の保留プローブは撤去した。承認形は
+/// stacked_gru_forward_seq}`）の保留プローブは置かない。承認形は
 /// `crates/facade/tests/api_surface.rs` の正ガード
 /// （`nn_rnn_module_reexports_exactly_expected_surface`・
 /// `nn_rnn_stacked_types_are_reachable_via_facade_only`・
@@ -5279,9 +5162,8 @@ struct DropoutEmbeddingBagHoldDoctestGuard;
 #[allow(dead_code)]
 struct RnnConfigHoldDoctestGuard;
 
-/// イシュー #2162（親 #2131）の facade 公開保留のうち、イシュー #2526
-/// （親 #2520・ルート #2499 の一括承認）の後も残る分を固定する doctest
-/// 足場。`SpatialLayersHoldDoctestGuard`（#2521 の縮小形）と同型の「正の
+/// `PixelShuffle`／`PixelUnshuffle` の facade 公開保留のうち、承認後も残る分を固定する doctest
+/// 足場。`SpatialLayersHoldDoctestGuard` と同型の「正の
 /// プローブ 1 ブロック方式」を採る: facade の全 `pub mod` を glob
 /// import したスコープに、本ブロック内でのみ定義したローカル
 /// `__fandhe_pixel_shuffle_hold_probe::{PixelShuffle, PixelUnshuffle,
@@ -5290,20 +5172,14 @@ struct RnnConfigHoldDoctestGuard;
 /// `struct`／`type` 宣言・自由関数での公開）でこれらの名前を公開しても、
 /// ローカル定義との glob 衝突でエラーコードに依存せずコンパイルが失敗する。
 ///
-/// イシュー #2526 で公開済みの `compat::Sequential::add_pixel_shuffle`／
-/// `add_pixel_unshuffle`・`Var::pixel_shuffle`／`pixel_unshuffle` のプローブ
-/// （inherent メソッド追加を trait 経由呼び出しの不一致で検出していた
-/// `__FandhePixelShuffleAddProbe`／`__FandhePixelShuffleVarProbe` と
-/// `seq.*`／`v.*` の呼び出し）は撤去した。これらの承認形（定義元集合・
+/// `compat::Sequential::add_pixel_shuffle`／`add_pixel_unshuffle`・`Var::pixel_shuffle`／
+/// `pixel_unshuffle` は公開済みのため、これらのプローブは置かない。承認形（定義元集合・
 /// 1 行委譲本体・シグネチャ・実値）は `crates/facade/tests/api_surface.rs`
 /// の正ガード群（`workspace_declares_pixel_shuffle_facade_fn_names_only_in_
 /// approved_locations` ほか）が固定する。型の再エクスポートと自由関数での
 /// 公開は未承認のため、本プローブで引き続き禁止する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// pixel_shuffle_hold_doctest_globs_all_pub_modules`・`pixel_shuffle_
-/// hold_doctest_probe_body_matches_fixed_contract`）との多層防御の位置
-/// づけ・承認の経緯は `docs/autodiff-pixel-shuffle-decision.md` §6 を参照。
+/// ソース走査ガード（`api_surface.rs` の `pixel_shuffle_hold_doctest_globs_all_pub_modules`・`pixel_shuffle_hold_doctest_probe_body_matches_fixed_contract`）との多層防御の位置づけは `docs/autodiff-pixel-shuffle-decision.md` §6 を参照。
 ///
 /// 型の再エクスポート・自由関数公開が承認される日が来たら、本モジュール・
 /// 本 doctest 自体を削除する（対応する固定文言も同時に正ガードへ置き換える）。
@@ -5356,28 +5232,16 @@ struct RnnConfigHoldDoctestGuard;
 #[allow(dead_code)]
 struct PixelShuffleHoldDoctestGuard;
 
-/// イシュー #2166（親 #2131）の facade 公開保留を固定する doctest 足場。
-/// イシュー #2167（親 #2131）で、距離ベースの損失 3 種
-/// （`cosine_embedding_loss`・`margin_ranking_loss`・
-/// `triplet_margin_loss`）と `poisson_nll_loss` を同じ保留対象へ追加
-/// した。イシュー #2168（親 #2131）で `ctc_loss`（CTC 損失）を追加した
-/// （7 関数名。`crate::loss_ops` モジュール doc「facade 非公開
-/// （意図的）」と同じ判断枠組み）。
-/// `VarReduceOpsHoldDoctestGuard`（イシュー #2147。#2514 で削除済み）と同型の「正の
-/// プローブ 1 ブロック方式」を採る: facade の全 `pub mod` を glob
-/// import したスコープに、本ブロック内でのみ定義したローカルの自由
-/// 関数群（`__fandhe_loss_hold_probe::loss_ops::{l1_loss,
+/// 損失 7 関数（`l1_loss`・`cross_entropy_loss_with`・`cosine_embedding_loss`・`margin_ranking_loss`・
+/// `triplet_margin_loss`・`poisson_nll_loss`・`ctc_loss`）の facade 公開保留を固定する doctest 足場
+/// （`crate::loss_ops` モジュール doc「facade 非公開（意図的）」と同じ判断枠組み）。
+/// 「正のプローブ 1 ブロック方式」を採る: facade の全 `pub mod` を glob import したスコープに、
+/// 本ブロック内でのみ定義したローカルの自由関数群（`__fandhe_loss_hold_probe::loss_ops::{l1_loss,
 /// cross_entropy_loss_with, cosine_embedding_loss, margin_ranking_loss,
-/// triplet_margin_loss, poisson_nll_loss, ctc_loss}`）とトレイト
-/// （`__FandheLossHoldProbe`）を導入し、実際に使う関数を書く。facade が
-/// どの経路（`pub use fandhe_ai_autodiff::loss_ops;` のようなモジュール
-/// 再エクスポート・`Var` への inherent メソッド追加・別名 `pub use`）で
-/// `loss_ops` という名前や 7 個の関数名を公開しても、ローカル定義との
-/// glob 衝突（モジュール名の場合）または呼び出しシグネチャの不一致
-/// （inherent メソッドがトレイトメソッドより優先解決されるため、引数
-/// なしの `x.cosine_embedding_loss()` 呼び出しが実際の inherent メソッド
-/// 〈引数数不一致〉に解決されて型・引数数エラーになる）で
-/// コンパイルが失敗する。
+/// triplet_margin_loss, poisson_nll_loss, ctc_loss}`）とトレイト（`__FandheLossHoldProbe`）を置く。
+/// facade が `loss_ops` という名前や 7 個の関数名を（モジュール再エクスポート・`Var` への inherent
+/// メソッド追加・別名 `pub use` のどの経路でも）公開すると、ローカル定義との glob 衝突または
+/// 呼び出しシグネチャの不一致（inherent メソッドがトレイトメソッドより優先解決される）でコンパイルが失敗する。
 ///
 /// ソース走査ガード（`crates/facade/tests/api_surface.rs::
 /// loss_ops_hold_doctest_globs_all_pub_modules`・`loss_ops_hold_
@@ -5386,35 +5250,15 @@ struct PixelShuffleHoldDoctestGuard;
 /// fn_names_only_in_approved_locations`）との多層防御の位置づけは
 /// `docs/autodiff-loss-ops-decision.md` §5「承認事項」を参照。
 ///
-/// **#2538 での部分反転**（ルート #2499 一括承認。`VarActivationOpsHoldDoctestGuard`
-/// の #2516 型）: `Var::l1_loss`・`Var::cross_entropy_loss_with` は委譲メソッド
-/// として facade 公開済みのため、`__probe_var` から該当 4 行だけを削除した
+/// 7 関数すべてが `Var` の委譲メソッドとして公開済み
 /// （正ガードは `api_surface.rs::var_loss_ops_methods_are_thin_delegations`・
-/// `var_loss_ops_are_reachable_via_facade_var`）。`loss_ops` モジュール・
-/// `Tensor`／`Tape` 上の同名メソッド・残り 5 名の `Var` への公開は引き続き拒否する。
-///
-/// **#2539 での追加の部分反転**（同一の一括承認）: `Var::cosine_embedding_loss`・
-/// `Var::margin_ranking_loss`・`Var::triplet_margin_loss`・`Var::poisson_nll_loss`
-/// も委譲メソッドとして公開済みのため、`__probe_var` から該当 8 行を削除した
-/// （正ガードは `var_loss_ops_methods_are_thin_delegations` 6 件化・
-/// `var_distance_poisson_loss_ops_are_reachable_via_facade_var`）。`__probe_var` には
-/// `ctc_loss` の 2 行のみが残っていた。
-///
-/// **#2540 での反転**（同一の一括承認）: `Var::ctc_loss` を委譲メソッドとして公開した
-/// ため、`__probe_var` と `Var` 向けトレイト impl を撤去した（正ガードは
-/// `var_loss_ops_methods_are_thin_delegations` 7 件化・`var_ctc_loss_is_reachable_via_facade_var`）。
-///
-/// **#2602 での追加の反転**（親 #2600・ルート #2499 の一括承認。決定記録
-/// `docs/facade-nn-loss-structs-exposure-decision.md` §4・§6）: `Reduction` と
-/// オプション型 4 種（`CrossEntropyOptions`・`TripletMarginOptions`・`PoissonNllOptions`・
-/// `CtcLossOptions`）は、損失構造体 14 種とともに `nn::loss` 経由**のみ**で公開済み
-/// （crate ルート・`nn` 直下・`loss_ops` 経由では出さない）。
-///
-/// 撤去条件: `Var` 側の撤去は #2540 で完了。`Tensor`／`Tape` 上の同名メソッドと
-/// `loss_ops` モジュール再エクスポートの拒否は維持する（解除には別途承認が必要）。
-///
-/// **#2854 での追記**: オプション型 5 つ（`BceWithLogitsOptions`・`GaussianNllOptions`・`MultiMarginOptions`・
-/// `MultiLabelSoftMarginOptions`・`SigmoidFocalLossOptions`）も同じ `nn::loss` の 1 経路で公開済み（上は #2602 時点の記録）。
+/// `var_loss_ops_are_reachable_via_facade_var`・`var_distance_poisson_loss_ops_are_reachable_via_facade_var`・
+/// `var_ctc_loss_is_reachable_via_facade_var`）のため、`Var` 向けトレイト impl は置かない。
+/// `Reduction` とオプション型 9 種（`CrossEntropyOptions`・`TripletMarginOptions`・`PoissonNllOptions`・
+/// `CtcLossOptions`・`BceWithLogitsOptions`・`GaussianNllOptions`・`MultiMarginOptions`・
+/// `MultiLabelSoftMarginOptions`・`SigmoidFocalLossOptions`）は、損失構造体 14 種とともに `nn::loss` 経由**のみ**で公開済み
+/// （crate ルート・`nn` 直下・`loss_ops` 経由では出さない。決定記録 `docs/facade-nn-loss-structs-exposure-decision.md` §4・§6）。
+/// `Tensor`／`Tape` 上の同名メソッドと `loss_ops` モジュール再エクスポートの拒否は維持する（解除には別途承認が必要）。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -5523,22 +5367,21 @@ struct PixelShuffleHoldDoctestGuard;
 #[allow(dead_code)]
 struct LossOpsHoldDoctestGuard;
 
-/// イシュー #2179（親 #2131「PyTorch／TF 置き換えの API 網羅」）で導入し、#2560 の公開後は
-/// **禁止経路専用**として維持する doctest 足場（`TrainStepHoldDoctestGuard`〈#2569〉と同じ扱い。
+/// EMA 公開の**禁止経路専用**の doctest 足場（`TrainStepHoldDoctestGuard` と同じ扱い。
 /// 構造体名は `*HoldDoctestGuard` の統一と固定文言ドリフト検査の対象名を保つため変えない。
 /// 判断は `docs/autodiff-ema-decision.md` §14.3）。
 ///
-/// 承認形は #2560 で公開済み: `optim::ExponentialMovingAverage`（facade 独自ラッパー）と
+/// 承認形は公開済み: `optim::ExponentialMovingAverage`（facade 独自ラッパー）と
 /// `compat::EmaCallback`／`Callback::Ema`（`fit_with_callbacks` への結線）。
 /// 本足場が固定するのは**残る禁止経路**、すなわち `compat::FitConfig`（`fit(use_ema=true)` 相当）・
 /// `compat::Sequential`（EMA 適用・復元）への `use_ema`／`ema_decay` inherent メソッド追加
-/// （決定記録 §10.2 (d) で不採用）だけである。`VarCustomHoldDoctestGuard`〈#2064〉と同じ
+/// （決定記録 §10.2 (d) で不採用）だけである。`VarCustomHoldDoctestGuard` と同じ
 /// マーカー型トレイト方式で、ローカル `__FandheEmaHoldProbe` トレイトを両型へ実装し、
 /// メソッド形・型パス形の両方で呼び出す。facade がどちらかの型へ同名の inherent メソッドを
 /// 追加すると、優先解決される inherent メソッドの戻り値の型がプローブの期待型と一致せず
 /// 型不一致でコンパイルが失敗する。
 ///
-/// ソース走査の正ガード（#2561 で反転済み。`crates/facade/tests/api_surface.rs::
+/// ソース走査の正ガード（`crates/facade/tests/api_surface.rs::
 /// facade_exposes_ema_only_in_approved_shape`・
 /// `facade_exposes_ema_only_in_approved_shape_detects_each_category`・
 /// `ema_types_are_reachable_via_facade_only`・
@@ -5614,14 +5457,11 @@ struct LossOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct EmaHoldDoctestGuard;
 
-/// イシュー #2658（親 #2657）で導入し、イシュー #2679 で承認形の公開
+/// SWA の保留ガード（`EmaHoldDoctestGuard` と同型の「正のプローブ 1 ブロック方式」）。承認形
 /// （`optim::AveragedModel`＝facade 独自ラッパー、`optim::{SwaLr, SwaAnneal}`＝素の
-/// 再エクスポート。`docs/autodiff-swa-decision.md` §7）へ部分反転した SWA の保留
-/// ガード（`EmaHoldDoctestGuard` と同型の「正のプローブ 1 ブロック方式」）。
+/// 再エクスポート。`docs/autodiff-swa-decision.md` §7）は公開済みのため、型名の glob 衝突プローブは置かない。
 ///
-/// 型名の glob 衝突プローブは承認形の公開に伴い削除した。残すのは、#3769 の所有者回答
-/// （2026-11-01、<https://github.com/Fandhe-AI/fandhe-ai/issues/3769#issuecomment-6554564758>）で
-/// **対象外に確定した禁止経路**である `compat::FitConfig`／`compat::Sequential` への inherent メソッド追加
+/// 残すのは、**対象外に確定した禁止経路**である `compat::FitConfig`／`compat::Sequential` への inherent メソッド追加
 /// （`fit` への SWA 結線）専用のプローブだけである: ローカル `__FandheSwaHoldProbe`
 /// （`use_swa`／`swa_start`／`swa_lr`）を両型へ実装し、UFCS 形とメソッド呼び出し形の
 /// 両方で呼ぶ。同名の inherent メソッドが生えると戻り値型の不一致で失敗する。
@@ -5633,19 +5473,15 @@ struct EmaHoldDoctestGuard;
 /// （列挙名のみ。マクロ生成・別名経由までは保証しない）は
 /// `docs/autodiff-swa-decision.md` §9 を参照。
 ///
-/// イシュー #3058 で `Callback::Swa(SwaCallback)` として結線が公開されたが（決定記録 §16・§17）、
+/// `Callback::Swa(SwaCallback)` として結線が公開されているが（決定記録 §16・§17）、
 /// `FitConfig`／`Sequential` へは SWA 用メソッドを足さない契約（§16）は不変のため、プローブは維持する
 /// （`SwaCallback` の accessor `swa_start`／`swa_lr` は別型の inherent メソッドで衝突しない）。
+/// `Callback::Swa(SwaCallback)` の形の正ガード（`api_surface.rs` の
+/// `callback_swa_variant_*`・`compat_callback_swa_variant_has_exact_approved_shape`・
+/// `fit_config_declares_no_swa_fields`）も揃っている。
 /// 本構造体は**禁止経路専用の恒久ガード**として維持する（`EmaHoldDoctestGuard`・`LossOpsHoldDoctestGuard` と
 /// 同じ扱い。構造体名は固定文言のドリフト検査が参照するため変えない。判断の出典は
-/// `docs/autodiff-swa-decision.md` §20・§21）。
-///
-/// イシュー #3060 で `Callback::Swa(SwaCallback)` の形の正ガード（`api_surface.rs` の
-/// `callback_swa_variant_*`・`compat_callback_swa_variant_has_exact_approved_shape`・
-/// `fit_config_declares_no_swa_fields`）が揃い、SWA の保留は解消した。本構造体は
-/// `EmaHoldDoctestGuard` と同じく禁止経路（`FitConfig`／`Sequential` への SWA 用メソッド追加）
-/// 専用のプローブとして残す。公開した名前に当たるプローブは #2679 で削除済みで、#3060 で外すものは無い
-/// （決定記録 §19）。
+/// `docs/autodiff-swa-decision.md` §19・§20・§21）。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -5724,14 +5560,12 @@ struct EmaHoldDoctestGuard;
 #[allow(dead_code)]
 struct SwaHoldDoctestGuard;
 
-/// イシュー #2177（親 #2131）の fit 重み付け公開の**残る禁止経路**を固定する
-/// doctest 足場（#2564 で承認形を公開済み）。承認形は `compat::FitWeights`・
+/// fit 重み付け公開の**残る禁止経路**を固定する doctest 足場。承認形は `compat::FitWeights`・
 /// inherent `FitConfig::validation_split`・`FitWeights::{new, class_weight,
 /// sample_weight}`・inherent `Sequential::fit_with_weights` で、
-/// `docs/compat-fit-sample-weighting-decision.md` §11.1 の確定形（ルート #2499 の
-/// 承認コメント）に限る。旧版が持っていたローカル `FitWeights` 型プローブと
-/// `FitConfig::validation_split`／`Sequential::fit_with_weights` の UFCS 行は、
-/// 実在する inherent に解決され本 doctest 自体が壊れるため撤去した（§11.6）。
+/// `docs/compat-fit-sample-weighting-decision.md` §11.1 の確定形に限る。これらは実在する inherent に
+/// 解決され本 doctest 自体が壊れるため、ローカル `FitWeights` 型プローブと
+/// `FitConfig::validation_split`／`Sequential::fit_with_weights` の UFCS 行は置かない（§11.6）。
 ///
 /// 「正のプローブ 1 ブロック方式」で、facade の全 `pub mod` を glob import
 /// したスコープに `__FandheFitWeightHoldProbe` トレイトを導入し、承認形に
@@ -5746,13 +5580,13 @@ struct SwaHoldDoctestGuard;
 /// ソース走査ガード（`crates/facade/tests/api_surface.rs::
 /// fit_weighting_hold_doctest_globs_all_pub_modules`・
 /// `fit_weighting_hold_doctest_probe_body_matches_fixed_contract`・
-/// `fit_config_keeps_copy_eq_for_0_9_0_compat`）に加え、#2565 で承認形を固定する
+/// `fit_config_keeps_copy_eq_for_0_9_0_compat`）に加え、承認形を固定する
 /// 正ガード（`facade_fit_weighting_public_surface_matches_approved_contract`〈承認した
 /// 形が承認した場所に所有型の `impl` ごとちょうど 1 件ずつあること〉・
 /// `facade_fit_weights_shape_matches_approved_contract`〈`FitWeights` の形状〉・
 /// `workspace_declares_fit_weighting_fn_names_only_in_approved_location`〈workspace
 /// インベントリ〉・`fit_weighting_items_are_reachable_via_facade_only`〈facade 単独
-/// import での到達性〉）へ反転済み。本 doctest は残る禁止経路専用で、多層防御の
+/// import での到達性〉）がある。本 doctest は残る禁止経路専用で、多層防御の
 /// 位置づけは同 doc §7・§11.6・§15 を参照。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
@@ -5847,20 +5681,19 @@ struct SwaHoldDoctestGuard;
 #[allow(dead_code)]
 struct FitWeightingHoldDoctestGuard;
 
-/// イシュー #2184（親 #2131）・#2568 の train_step フック公開形を固定する
-/// doctest 足場。承認形（`TrainStepFn`／`TrainStepOptimizer`／
+/// train_step フックの公開形を固定する doctest 足場。承認形（`TrainStepFn`／`TrainStepOptimizer`／
 /// `TrainStepOutput` の 3 型と inherent `Sequential::fit_with_train_step`）
-/// は #2568 で公開済みのため、本プローブは**残る禁止経路**だけを固定する:
+/// は公開済みのため、本プローブは**残る禁止経路**だけを固定する:
 /// `FitConfig::train_step_fn`（フックを設定へ持たせる形。`FitConfig` は
 /// `Copy + Eq` を維持するため不可）・`FitConfig::fit_with_train_step`・
 /// `Sequential::train_step_fn`（承認形にない名前）。
-/// `FitWeightingHoldDoctestGuard`（#2177）と同型の「正のプローブ 1 ブロック
+/// `FitWeightingHoldDoctestGuard` と同型の「正のプローブ 1 ブロック
 /// 方式」で、facade の全 `pub mod` を glob import したスコープに、これらの
 /// 名前を持つトレイト（`__FandheTrainStepHoldProbe`）を導入して UFCS で
 /// 呼ぶ。facade が inherent メソッドとして公開すると trait 経由呼び出しが
 /// 型・引数不一致でコンパイル失敗する（inherent が優先解決されるため）。
 ///
-/// ソース走査の正ガード（#2569 で反転済み。`crates/facade/tests/api_surface.rs::
+/// ソース走査の正ガード（`crates/facade/tests/api_surface.rs::
 /// facade_train_step_public_surface_matches_approved_contract`・
 /// `facade_train_step_optimizer_and_output_shapes_match_approved_contract`・
 /// `workspace_declares_train_step_fn_names_only_in_approved_location`・
@@ -5931,13 +5764,11 @@ struct FitWeightingHoldDoctestGuard;
 #[allow(dead_code)]
 struct TrainStepHoldDoctestGuard;
 
-/// イシュー #2189（親 #2131）で導入し、イシュー #2590（親 #2588）で**代替案専用へ縮小**
-/// した facade 公開保留の doctest 足場。
-/// `ModelIoHoldDoctestGuard`（#2369 で縮小）と同型の「正のプローブ 1
-/// ブロック方式」を採る。自由関数 4 件と `NpyError` は #2590 で
+/// `Tensor<f32>` への npy／npz 入出力の inherent メソッド追加を検出する、facade 公開保留の doctest 足場（代替案専用）。
+/// `ModelIoHoldDoctestGuard` と同型の「正のプローブ 1 ブロック方式」を採る。自由関数 4 件と `NpyError` は
 /// `fandhe_ai::interop::npy` として公開済み（承認形は
 /// `docs/tensor-core-npy-npz-io-decision.md` §10.4）のため、自由関数・
-/// モジュール名・型名の glob 衝突プローブは成立しなくなり削除した。
+/// モジュール名・型名の glob 衝突プローブは置かない。
 /// 残すのは承認範囲外の代替案（`Tensor<f32>` への inherent メソッド追加）
 /// を検出する足場のみ: 本ブロック内でのみ定義したトレイト
 /// `__FandheNpyIoHoldProbe` を `fandhe_ai::Tensor<f32>` に実装し、
@@ -5947,14 +5778,9 @@ struct TrainStepHoldDoctestGuard;
 /// コンパイルが失敗する。`Tensor` に inherent メソッドを追加しないのは
 /// facade が `pub use fandhe_ai_tensor_core::{..., Tensor, ...};` で `Tensor`
 /// を再エクスポートしているため、追加がそれだけで公開面を広げてしまうから
-/// （#2156 の前例。`docs/rng-distributions-generator-decision.md:28`）。
+/// （`docs/rng-distributions-generator-decision.md:28`）。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// npy_io_hold_doctest_globs_all_pub_modules`・`npy_io_hold_doctest_
-/// probe_body_matches_fixed_contract`・`facade_reexports_npy_io_only_from_
-/// interop_npy`・`workspace_declares_npy_io_names_only_in_allowed_
-/// locations`）との多層防御の位置づけは
-/// `docs/tensor-core-npy-npz-io-decision.md` §12 を参照。
+/// ソース走査ガード（`api_surface.rs` の `npy_io_hold_doctest_globs_all_pub_modules`・`npy_io_hold_doctest_probe_body_matches_fixed_contract`・`facade_reexports_npy_io_only_from_interop_npy`・`workspace_declares_npy_io_names_only_in_allowed_locations`）との多層防御の位置づけは `docs/tensor-core-npy-npz-io-decision.md` §12 を参照。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -6006,44 +5832,31 @@ struct TrainStepHoldDoctestGuard;
 #[allow(dead_code)]
 struct NpyIoHoldDoctestGuard;
 
-/// イシュー #2188（親 #2131「PyTorch／TF 置き換えの API 網羅（対応表の
-/// 行内深掘り）」）で導入し、イシュー #2369（親 #2362）で**代替案専用へ縮小**
-/// した facade 公開保留の doctest 足場。
-/// `TrainStepHoldDoctestGuard`（#2184）と同型の「正のプローブ 1 ブロック
-/// 方式」を採る: facade の全 `pub mod` を glob import したスコープに、
-/// 本ブロック内でのみ定義した、`fandhe_ai::compat::Sequential` への inherent
-/// メソッドを装うトレイト（`__FandheModelIoHoldProbe`）を導入し、実際に使う
-/// 呼び出しを書く。facade が `Sequential` へ inherent メソッド
-/// （`save`／`load`／`save_model`／`load_model`）を追加すると、inherent メソッドが
+/// `Sequential` の inherent メソッド `save`／`load`／`save_model`／`load_model` の
+/// facade 公開を保留する doctest 足場（代替案専用）。
+/// `TrainStepHoldDoctestGuard` と同型の「正のプローブ 1 ブロック方式」を採る: facade の全 `pub mod` を
+/// glob import したスコープに、本ブロック内でのみ定義した、`fandhe_ai::compat::Sequential` への inherent
+/// メソッドを装うトレイト（`__FandheModelIoHoldProbe`）を導入し、実際に使う呼び出しを書く。
+/// facade が `Sequential` へ同名の inherent メソッドを追加すると、inherent メソッドが
 /// トレイトメソッドより優先解決されるため、本プローブの trait 経由呼び出しが
 /// 型・引数不一致でエラーコードに依存せずコンパイル失敗する。
 ///
 /// `docs/compat-model-io-decision.md` §2 は代替公開 API 案として
 /// `Sequential::save(&self, dir)`／`Sequential::load(dir)`（`_model`
 /// 接尾辞なしの inherent メソッド）も併記しているため、本トレイトは
-/// `save_model`／`load_model` に加えて `save`／`load` も
-/// `__FandheModelIoHoldProbe` のメソッドとして持つ（PR #2317 review
-/// 指摘: 旧版は `_model` 接尾辞ありの 2 名だけを検出しており、代替名
-/// `Sequential::save`／`Sequential::load` を facade が追加しても本
-/// プローブ・`api_surface.rs` のソース走査のいずれも検出できなかった）。
+/// `save_model`／`load_model` に加えて `save`／`load` も `__FandheModelIoHoldProbe` のメソッドとして持つ。
 ///
-/// **#2369 で自由関数 `compat::save_model`／`compat::load_model` と
-/// `compat::ModelIoError` は公開済み**（親 #2362 でユーザー承認済みの主案。
-/// 承認事項 1）。そのため、旧版が持っていたローカル定義（`model_io` モジュール・
-/// 自由関数・エラー型のプローブ）は glob 衝突で本 doctest 自体を壊すため撤去し、
-/// 正の確認は `api_surface.rs` の正ガード
-/// （`model_io_items_are_reachable_via_facade` 等）へ移した。**残る保留**は
+/// 自由関数 `compat::save_model`／`compat::load_model` と `compat::ModelIoError` は公開済み（主案）。
+/// そのためローカル定義（`model_io` モジュール・自由関数・エラー型のプローブ）は glob 衝突で
+/// 本 doctest 自体を壊すため置かず、正の確認は `api_surface.rs` の正ガード
+/// （`model_io_items_are_reachable_via_facade` 等）が担う。**残る保留**は
 /// 代替案の inherent メソッド `Sequential::save`／`Sequential::load`（および
 /// 同じく承認外の `Sequential::save_model`／`Sequential::load_model`）で、
 /// 本 doctest と `api_surface.rs` の `Sequential` 内 `fn save`／`fn load`
 /// 走査・workspace インベントリ（0 件固定）が固定する
 /// （`docs/compat-model-io-decision.md` §7・§10）。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// model_io_hold_doctest_globs_all_pub_modules`・
-/// `model_io_hold_doctest_probe_body_matches_fixed_contract`・
-/// `workspace_declares_sequential_alt_save_load_fn_names_only_in_allowed_locations`）
-/// との多層防御の位置づけは同 doc §7 を参照。
+/// ソース走査ガード（`api_surface.rs` の `model_io_hold_doctest_globs_all_pub_modules`・`model_io_hold_doctest_probe_body_matches_fixed_contract`・`workspace_declares_sequential_alt_save_load_fn_names_only_in_allowed_locations`）との多層防御の位置づけは同 doc §7 を参照。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -6107,8 +5920,8 @@ struct NpyIoHoldDoctestGuard;
 #[allow(dead_code)]
 struct ModelIoHoldDoctestGuard;
 
-/// FFT（`rfft`／`irfft`／`fft`／`ifft`／`stft`／`istft`。イシュー #2631〜#2633・親 #2630・ルート #2499 Phase 4）の
-/// 未承認経路を固定する doctest 足場（承認形は #2678 で公開済み）。`VarActivationOpsHoldDoctestGuard` と
+/// FFT（`rfft`／`irfft`／`fft`／`ifft`／`stft`／`istft`）の
+/// 未承認経路を固定する doctest 足場（承認形は公開済み）。`VarActivationOpsHoldDoctestGuard` と
 /// 同型の「正のプローブ 1 ブロック方式」を採る。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `fft_ops`・`fft`）と、
@@ -6116,21 +5929,17 @@ struct ModelIoHoldDoctestGuard;
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{rfft,irfft,fft,ifft,stft,istft}` と `FftNorm`・`StftPadMode`・`StftOptions`・`IstftOptions` の再エクスポートは承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロック、型 `FftNorm`・`StftOptions`・`IstftOptions`・`StftPadMode` のローカル定義（ルート再エクスポートと glob 衝突するため）を外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{rfft,irfft,fft,ifft,stft,istft}` と `FftNorm`・`StftPadMode`・`StftOptions`・`IstftOptions` の再エクスポートは承認形どおり公開済みのため、
+/// 該当する UFCS 行・受け手 `Var` の `impl` ブロック・これら 4 型のローカル定義は置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
+/// `Tape::gradcheck`（関連関数）と型 `GradcheckOptions`・`GradcheckReport`（ルート再エクスポート）も承認形どおり公開済みのため、
+/// 型 2 つのローカル定義・`__probe_types`・`Tape::gradcheck` の UFCS 行は置かない（決定記録 §11.5・§12）。
 /// 引き続き拒否する未承認経路: モジュール `fft_ops`・`fft`・残した受け手（`Tape`）上の、公開していない名前の同名メソッド。
-/// **#2847 での部分反転**（ルート #2499 の `issuecomment-6052732061`・決定記録 §11.5・§12）: `Tape::gradcheck`（関連関数）と型 `GradcheckOptions`・`GradcheckReport`（ルート再エクスポート）を承認形どおり公開したため、
-/// 型 2 つのローカル定義・`__probe_types`・`Tape::gradcheck` の UFCS 行を外した。モジュール名・裸の自由関数・`Var`／`Tensor<f32>` 上の同名メソッドの保留は維持する（`Tape` の `impl` ブロックは #2678 の先例どおり残す）。
+/// モジュール名・裸の自由関数・`Var`／`Tensor<f32>` 上の同名メソッドの保留も維持する。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// fft_ops_hold_doctest_globs_all_pub_modules`・
-/// `fft_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_fft_ops`・
-/// `workspace_declares_fft_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御の位置づけは同決定記録 §9 を参照。
+/// ソース走査ガード（`api_surface.rs` の `fft_ops_hold_doctest_globs_all_pub_modules`・`fft_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_fft_ops`・`workspace_declares_fft_ops_fn_names_only_in_allowed_locations`）との多層防御の位置づけは同決定記録 §9 を参照。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -6228,8 +6037,7 @@ struct ModelIoHoldDoctestGuard;
 struct FftOpsHoldDoctestGuard;
 
 /// 逆三角関数・双曲線関数（`atan`・`asin`・`acos`・`atan2`・`sinh`・`cosh`・
-/// `asinh`・`acosh`・`atanh`。イシュー #2634・親 #2625・ルート #2499
-/// Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード（`FftOpsHoldDoctestGuard`
+/// `asinh`・`acosh`・`atanh`）のうち未承認の経路を facade 公開面から締め出す保留ガード（`FftOpsHoldDoctestGuard`
 /// と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `trig_ops`）と、
@@ -6237,19 +6045,13 @@ struct FftOpsHoldDoctestGuard;
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{atan,asin,acos,sinh,cosh,asinh,acosh,atanh,atan2}` は承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロックを外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{atan,asin,acos,sinh,cosh,asinh,acosh,atanh,atan2}` は承認形どおり公開済みのため、該当する UFCS 行と受け手 `Var` の `impl` ブロックは置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `trig_ops`・残した受け手（`Tape`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// trig_ops_hold_doctest_globs_all_pub_modules`・
-/// `trig_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_trig_ops`・
-/// `workspace_declares_trig_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `trig_ops_hold_doctest_globs_all_pub_modules`・`trig_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_trig_ops`・`workspace_declares_trig_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -6363,8 +6165,7 @@ struct FftOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct TrigOpsHoldDoctestGuard;
 
-/// 非有限値の判定・置換（`isnan`・`isinf`・`isfinite`・`nan_to_num`。イシュー #2635・
-/// 親 #2625・ルート #2499 Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード
+/// 非有限値の判定・置換（`isnan`・`isinf`・`isfinite`・`nan_to_num`）のうち未承認の経路を facade 公開面から締め出す保留ガード
 /// （`TrigOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `nonfinite_ops`）と、
@@ -6372,19 +6173,13 @@ struct TrigOpsHoldDoctestGuard;
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{isnan,isinf,isfinite,nan_to_num}` は承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロックを外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{isnan,isinf,isfinite,nan_to_num}` は承認形どおり公開済みのため、該当する UFCS 行と受け手 `Var` の `impl` ブロックは置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `nonfinite_ops`・残した受け手（`Tape`・`Tensor<f32>`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// nonfinite_ops_hold_doctest_globs_all_pub_modules`・
-/// `nonfinite_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_nonfinite_ops`・
-/// `workspace_declares_nonfinite_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `nonfinite_ops_hold_doctest_globs_all_pub_modules`・`nonfinite_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_nonfinite_ops`・`workspace_declares_nonfinite_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -6506,8 +6301,7 @@ struct TrigOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct NonfiniteOpsHoldDoctestGuard;
 
-/// 累積最大・最小・累積 logsumexp（`cummax`・`cummin`・`logcumsumexp`。イシュー
-/// #2636・親 #2625・ルート #2499 Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード
+/// 累積最大・最小・累積 logsumexp（`cummax`・`cummin`・`logcumsumexp`）のうち未承認の経路を facade 公開面から締め出す保留ガード
 /// （`NonfiniteOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `cumulative_ops`・`cumulative`）と、
@@ -6515,19 +6309,13 @@ struct NonfiniteOpsHoldDoctestGuard;
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{cummax,cummin,logcumsumexp}` は承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロックを外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{cummax,cummin,logcumsumexp}` は承認形どおり公開済みのため、該当する UFCS 行と受け手 `Var` の `impl` ブロックは置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `cumulative_ops`・`cumulative`・残した受け手（`Tape`・`Tensor<f32>`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// cumulative_ops_hold_doctest_globs_all_pub_modules`・
-/// `cumulative_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_cumulative_ops`・
-/// `workspace_declares_cumulative_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `cumulative_ops_hold_doctest_globs_all_pub_modules`・`cumulative_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_cumulative_ops`・`workspace_declares_cumulative_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -6622,27 +6410,21 @@ struct NonfiniteOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct CumulativeOpsHoldDoctestGuard;
 
-/// 順序統計・NaN 無視縮約（`median`・`kthvalue`・`quantile`・`nanmean`・`nansum`。
-/// イシュー #2637・親 #2625・ルート #2499 Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード（`CumulativeOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// 順序統計・NaN 無視縮約（`median`・`kthvalue`・`quantile`・`nanmean`・`nansum`）のうち未承認の経路を facade 公開面から締め出す保留ガード（`CumulativeOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `stat_reduce_ops`・`stat_reduce`、型 `StatReduceError`）と、
 /// 同名メソッドを持つプローブ用トレイト（受け手: `Tape`・`Tensor<f32>`）を置き、修飾なしの関数呼び出しと修飾付き（UFCS）のメソッド呼び出しの両方を行う。
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{median,median_with_indices,kthvalue,quantile,nanmean,nansum}` と `QuantileInterpolation` の再エクスポートは承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロック、型 `QuantileInterpolation` のローカル定義（ルート再エクスポートと glob 衝突するため）を外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{median,median_with_indices,kthvalue,quantile,nanmean,nansum}` と `QuantileInterpolation` の再エクスポートは承認形どおり公開済みのため、
+/// 該当する UFCS 行・受け手 `Var` の `impl` ブロック・型 `QuantileInterpolation` のローカル定義は置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `stat_reduce_ops`・`stat_reduce`、型 `StatReduceError`・残した受け手（`Tape`・`Tensor<f32>`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// stat_reduce_ops_hold_doctest_globs_all_pub_modules`・
-/// `stat_reduce_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_stat_reduce_ops`・
-/// `workspace_declares_stat_reduce_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `stat_reduce_ops_hold_doctest_globs_all_pub_modules`・`stat_reduce_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_stat_reduce_ops`・`workspace_declares_stat_reduce_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -6771,27 +6553,20 @@ struct CumulativeOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct StatReduceOpsHoldDoctestGuard;
 
-/// ヒストグラム・二分探索系（`histc`・`bincount`・`searchsorted`・`bucketize`。
-/// イシュー #2638・親 #2625・ルート #2499 Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード（`StatReduceOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// ヒストグラム・二分探索系（`histc`・`bincount`・`searchsorted`・`bucketize`）のうち未承認の経路を facade 公開面から締め出す保留ガード（`StatReduceOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `binning_ops`・`binning`、型 `BinningError`）と、
 /// 同名メソッドを持つプローブ用トレイト（受け手: `Tape`・`Tensor<f32>`・`Tensor<i32>`・`Var`）を置き、修飾なしの関数呼び出しと修飾付き（UFCS）のメソッド呼び出しの両方を行う。
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{histc,searchsorted,bucketize}` と `Tape::{bincount,bincount_weighted}` は承認形どおり公開済みのため、
-/// 該当する UFCS 行を外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{histc,searchsorted,bucketize}` と `Tape::{bincount,bincount_weighted}` は承認形どおり公開済みのため、
+/// 該当する UFCS 行は置かない（置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `binning_ops`・`binning`、型 `BinningError`・残した受け手（`Tape`・`Tensor<f32>`・`Tensor<i32>`・`Var`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// binning_ops_hold_doctest_globs_all_pub_modules`・
-/// `binning_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_binning_ops`・
-/// `workspace_declares_binning_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `binning_ops_hold_doctest_globs_all_pub_modules`・`binning_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_binning_ops`・`workspace_declares_binning_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -6953,10 +6728,8 @@ struct BinningOpsHoldDoctestGuard;
 
 /// `Var`／`Tape` の低精度 forward 入口（`matmul_low_precision`・
 /// `add_low_precision`・`mul_low_precision`・`relu_low_precision`・
-/// `exp_low_precision`・`tanh_low_precision`。イシュー #2628・親 #2626・
-/// ルート #2499 Phase 4）のうち `Var` 以外の別入口を facade 公開面から締め出す**禁止経路専用の恒久ガード**
-/// （`FftOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。#2628 で導入し、
-/// 別入口は #3766 の所有者回答（案 X「対象外」。<https://github.com/Fandhe-AI/fandhe-ai/issues/3766#issuecomment-6554563674>・2026-11-01）で対象外に確定したため、禁止経路専用として維持する
+/// `exp_low_precision`・`tanh_low_precision`）のうち `Var` 以外の別入口を facade 公開面から締め出す**禁止経路専用の恒久ガード**
+/// （`FftOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。別入口は対象外に確定したため禁止経路専用として維持する
 /// （`LossOpsHoldDoctestGuard` と同じ扱い。構造体名は `*HoldDoctestGuard` の統一と固定文言ドリフト検査の対象名を保つため変えない。
 /// 判断の出典は `docs/autodiff-low-precision-op-extension-decision.md` §8・§9）。
 ///
@@ -6965,19 +6738,13 @@ struct BinningOpsHoldDoctestGuard;
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{matmul,add,mul,relu,exp,tanh}_low_precision`（`matmul_low_precision` は既存メソッドの `pub` 化）は承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロックを外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
-/// 拒否する対象外経路（#3766）: モジュール `low_precision_ops`、クレートルート直下の裸の自由関数 `matmul_low_precision`・`add_low_precision`・`mul_low_precision`・`relu_low_precision`・`exp_low_precision`・`tanh_low_precision`・残した受け手（`Tape`）上の、公開していない名前の同名メソッド。
+/// `Var::{matmul,add,mul,relu,exp,tanh}_low_precision` は承認形どおり公開済みのため、該当する UFCS 行と
+/// 受け手 `Var` の `impl` ブロックは置かない（置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
+/// 拒否する対象外経路: モジュール `low_precision_ops`、クレートルート直下の裸の自由関数 `matmul_low_precision`・`add_low_precision`・`mul_low_precision`・`relu_low_precision`・`exp_low_precision`・`tanh_low_precision`・残した受け手（`Tape`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// var_low_precision_ops_hold_doctest_globs_all_pub_modules`・
-/// `var_low_precision_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_low_precision_ops`・
-/// `workspace_declares_low_precision_ops_fn_names_only_in_allowed_locations`）
-/// との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `var_low_precision_ops_hold_doctest_globs_all_pub_modules`・`var_low_precision_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_low_precision_ops`・`workspace_declares_low_precision_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -7082,27 +6849,21 @@ struct BinningOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct VarLowPrecisionOpsHoldDoctestGuard;
 
-/// 形状演算 6 種（`unbind`・`movedim`・`swapaxes`・`tensor_split`・`meshgrid`・`rot90`。
-/// イシュー #2639・親 #2625・ルート #2499 Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード（`StatReduceOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// 形状演算 6 種（`unbind`・`movedim`・`swapaxes`・`tensor_split`・`meshgrid`・`rot90`）のうち未承認の経路を facade 公開面から締め出す保留ガード（`StatReduceOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `shape_view_ops`）と、
 /// 同名メソッドを持つプローブ用トレイト（受け手: `Tape`・`Tensor<f32>`）を置き、修飾なしの関数呼び出しと修飾付き（UFCS）のメソッド呼び出しの両方を行う。
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{unbind,tensor_split,tensor_split_indices,movedim,swapaxes,rot90,meshgrid}` と `MeshgridIndexing` の再エクスポートは承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロック、型 `MeshgridIndexing` のローカル定義（ルート再エクスポートと glob 衝突するため）を外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{unbind,tensor_split,tensor_split_indices,movedim,swapaxes,rot90,meshgrid}` と `MeshgridIndexing` の再エクスポートは承認形どおり公開済みのため、
+/// 該当する UFCS 行・受け手 `Var` の `impl` ブロック・型 `MeshgridIndexing` のローカル定義は置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `shape_view_ops`・残した受け手（`Tape`・`Tensor<f32>`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// shape_view_ops_hold_doctest_globs_all_pub_modules`・
-/// `shape_view_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_shape_view_ops`・
-/// `workspace_declares_shape_view_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `shape_view_ops_hold_doctest_globs_all_pub_modules`・`shape_view_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_shape_view_ops`・`workspace_declares_shape_view_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -7237,27 +6998,21 @@ struct VarLowPrecisionOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct ShapeViewOpsHoldDoctestGuard;
 
-/// 索引付き更新 4 種（`scatter_reduce`・`index_add`・`index_copy`・`masked_scatter`。
-/// イシュー #2641・親 #2625・ルート #2499 Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード（`ShapeViewOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// 索引付き更新 4 種（`scatter_reduce`・`index_add`・`index_copy`・`masked_scatter`）のうち未承認の経路を facade 公開面から締め出す保留ガード（`ShapeViewOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `indexed_update_ops`・`indexed_update`）と、
 /// 同名メソッドを持つプローブ用トレイト（受け手: `Tape`・`Tensor<f32>`）を置き、修飾なしの関数呼び出しと修飾付き（UFCS）のメソッド呼び出しの両方を行う。
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{scatter_reduce,index_add,index_copy,masked_scatter}` と `ScatterReduceMode` の再エクスポートは承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロック、型 `ScatterReduceMode` のローカル定義（ルート再エクスポートと glob 衝突するため）を外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{scatter_reduce,index_add,index_copy,masked_scatter}` と `ScatterReduceMode` の再エクスポートは承認形どおり公開済みのため、
+/// 該当する UFCS 行・受け手 `Var` の `impl` ブロック・型 `ScatterReduceMode` のローカル定義は置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `indexed_update_ops`・`indexed_update`・残した受け手（`Tape`・`Tensor<f32>`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// indexed_update_ops_hold_doctest_globs_all_pub_modules`・
-/// `indexed_update_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_indexed_update_ops`・
-/// `workspace_declares_indexed_update_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `indexed_update_ops_hold_doctest_globs_all_pub_modules`・`indexed_update_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_indexed_update_ops`・`workspace_declares_indexed_update_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -7363,27 +7118,20 @@ struct ShapeViewOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct IndexedUpdateOpsHoldDoctestGuard;
 
-/// テンソル積・距離・外積 4 演算（`kron`・`tensordot`〈`tensordot_axes`〉・`cdist`・`cross`。
-/// イシュー #2640・親 #2625・ルート #2499 Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード（`ShapeViewOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// テンソル積・距離・外積 4 演算（`kron`・`tensordot`〈`tensordot_axes`〉・`cdist`・`cross`）のうち未承認の経路を facade 公開面から締め出す保留ガード（`ShapeViewOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `tensor_product_ops`）と、
 /// 同名メソッドを持つプローブ用トレイト（受け手: `Tape`・`Tensor<f32>`）を置き、修飾なしの関数呼び出しと修飾付き（UFCS）のメソッド呼び出しの両方を行う。
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{kron,tensordot,tensordot_axes,cdist,cross}` は承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロックを外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{kron,tensordot,tensordot_axes,cdist,cross}` は承認形どおり公開済みのため、該当する UFCS 行と
+/// 受け手 `Var` の `impl` ブロックは置かない（置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `tensor_product_ops`・残した受け手（`Tape`・`Tensor<f32>`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// tensor_product_ops_hold_doctest_globs_all_pub_modules`・
-/// `tensor_product_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_tensor_product_ops`・
-/// `workspace_declares_tensor_product_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `tensor_product_ops_hold_doctest_globs_all_pub_modules`・`tensor_product_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_tensor_product_ops`・`workspace_declares_tensor_product_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -7496,27 +7244,20 @@ struct IndexedUpdateOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct TensorProductOpsHoldDoctestGuard;
 
-/// `pad` の非定数モード（`pad_with_mode`・`PadMode`。reflect／replicate／circular。
-/// イシュー #2642・親 #2625・ルート #2499 Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード（`IndexedUpdateOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// `pad` の非定数モード（`pad_with_mode`・`PadMode`。reflect／replicate／circular）のうち未承認の経路を facade 公開面から締め出す保留ガード（`IndexedUpdateOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `pad_ops`・`pad_modes`、型 `PadModeError`）と、
 /// 同名メソッドを持つプローブ用トレイト（受け手: `Tape`・`Tensor<f32>`）を置き、修飾なしの関数呼び出しと修飾付き（UFCS）のメソッド呼び出しの両方を行う。
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::pad_with_mode` と `PadMode` の再エクスポートは承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロック、型 `PadMode` のローカル定義（ルート再エクスポートと glob 衝突するため）を外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::pad_with_mode` と `PadMode` の再エクスポートは承認形どおり公開済みのため、該当する UFCS 行・受け手 `Var` の `impl` ブロック・
+/// 型 `PadMode` のローカル定義は置かない（置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `pad_ops`・`pad_modes`、型 `PadModeError`・残した受け手（`Tape`・`Tensor<f32>`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// pad_modes_hold_doctest_globs_all_pub_modules`・
-/// `pad_modes_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_pad_modes`・
-/// `workspace_declares_pad_modes_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `pad_modes_hold_doctest_globs_all_pub_modules`・`pad_modes_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_pad_modes`・`workspace_declares_pad_modes_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -7590,35 +7331,27 @@ struct TensorProductOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct PadModesHoldDoctestGuard;
 
-/// 3D プーリング（`max_pool3d`・`avg_pool3d`。イシュー #2643・親 #2625・ルート #2499
-/// Phase 4）のうち未承認の経路を facade 公開面から締め出す保留ガード（`PadModesHoldDoctestGuard` と同型の
-/// 正のプローブ 1 ブロック方式）。
+/// 3D プーリング（`max_pool3d`・`avg_pool3d`）のうち未承認の経路を facade 公開面から締め出す保留ガード
+/// （`PadModesHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、ローカル
 /// モジュール `pool3d_ops`／`pool3d`・型 `Pool3dParams`／`MaxPool3d`／`AvgPool3d`・メソッド
-/// `max_pool3d`／`avg_pool3d`（`Tape`／`Tensor<f32>`。`Var` は #2850 で、`compat::Sequential::add_*` は #3028 で外した）を持つプローブ用トレイトを
+/// `max_pool3d`／`avg_pool3d`（`Tape`／`Tensor<f32>`）を持つプローブ用トレイトを
 /// 置き、修飾なしの関数呼び出しと修飾付きメソッド呼び出しの両方を行う。facade が同名の
 /// モジュール・型・関数を glob 可能な位置へ公開するか、これらの型へ同名の inherent
 /// メソッドを公開すると、名前解決の曖昧性または呼び出しシグネチャの不一致で
 /// エラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポート
 /// されるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2850 での部分反転**（承認根拠 `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`・
-/// 公開形は `docs/autodiff-pool3d-ops-decision.md` §12.1・`docs/compat-api-scope.md` §5.1。`PadModesHoldDoctestGuard` の #2678 部分反転と同型）:
-/// `Var::max_pool3d`／`Var::avg_pool3d` は記録 §12.1 の形で公開済みのため、受け手 `Var` の `impl` ブロックと該当する UFCS 行を外した
-/// （残すと公開した inherent メソッドとの衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは `Tape`・`Tensor<f32>` 上の同名メソッド分のプローブとして維持する。
+/// 公開済みのため衝突を避けてプローブに置かない: `Var::max_pool3d`／`Var::avg_pool3d`
+/// （`docs/autodiff-pool3d-ops-decision.md` §12.1・`docs/compat-api-scope.md` §5.1）と
+/// `compat::Sequential::add_max_pool3d`／`add_avg_pool3d`（`docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3）。
 /// 引き続き拒否する未承認経路: モジュール `pool3d_ops`・`pool3d`、型 `Pool3dParams`／`MaxPool3d`／`AvgPool3d`、
 /// `Tape`・`Tensor<f32>` 上の `max_pool3d`／`avg_pool3d`。
-/// **#3028 での部分反転**: `compat::Sequential::add_max_pool3d`／`add_avg_pool3d` は決定記録 `docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3 の形で公開済みのため、受け手 `Sequential` の `impl` ブロックと UFCS 行を外した（残すと inherent メソッドとの衝突でコンパイルが失敗する）。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// pool3d_ops_hold_doctest_globs_all_pub_modules`・
-/// `pool3d_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_pool3d_ops`・
-/// `workspace_declares_pool3d_ops_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `pool3d_ops_hold_doctest_globs_all_pub_modules`・`pool3d_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_pool3d_ops`・`workspace_declares_pool3d_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -7705,43 +7438,33 @@ struct PadModesHoldDoctestGuard;
 #[allow(dead_code)]
 struct Pool3dOpsHoldDoctestGuard;
 
-/// 3D 転置畳み込みと MaxUnpool（`conv_transpose3d`・`max_unpool1d`・`max_unpool2d`・`max_unpool3d`。
-/// イシュー #2644・親 #2625・ルート #2499 Phase 4）を facade 公開面から締め出す保留ガード
-/// （`Pool3dOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// 3D 転置畳み込みと MaxUnpool（`conv_transpose3d`・`max_unpool1d`・`max_unpool2d`・`max_unpool3d`）を
+/// facade 公開面から締め出す保留ガード（`Pool3dOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、ローカルモジュール
 /// `conv_transpose3d_ops`／`max_unpool_ops`／`conv_transpose3d`／`max_unpool`・型
 /// `ConvTranspose3d`／`MaxUnpool1d`／`MaxUnpool2d`／`MaxUnpool3d`／`MaxUnpoolLayout`・メソッド
-/// `conv_transpose3d`／`max_unpool1d`／`max_unpool2d`／`max_unpool3d`（`Tape`／
-/// `Tensor<f32>`。`Var` は #2850 で、`compat::Sequential::add_conv_transpose3d` は #3032 で外した）と `add_max_unpool1d`／`add_max_unpool2d`／
-/// `add_max_unpool3d`（`compat::Sequential`）を持つプローブ用トレイトを置き、修飾なしの関数
-/// 呼び出しと修飾付きメソッド呼び出しの両方を行う。facade が同名のモジュール・型・関数を glob
+/// `conv_transpose3d`／`max_unpool1d`／`max_unpool2d`／`max_unpool3d`（`Tape`／`Tensor<f32>`）と
+/// `add_max_unpool1d`／`add_max_unpool2d`／`add_max_unpool3d`（`compat::Sequential`）を持つプローブ用トレイトを置き、
+/// 修飾なしの関数呼び出しと修飾付きメソッド呼び出しの両方を行う。facade が同名のモジュール・型・関数を glob
 /// 可能な位置へ公開するか、これらの型へ同名の inherent メソッドを公開すると、名前解決の曖昧性
 /// または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は
 /// facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2850 での部分反転**（承認根拠 `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`・
-/// 公開形は `docs/autodiff-conv-transpose3d-max-unpool-decision.md` §12.1・`docs/compat-api-scope.md` §5.1。`PadModesHoldDoctestGuard` の #2678 部分反転と同型）:
-/// `Var::conv_transpose3d`／`Var::max_unpool1d/2d/3d` は記録 §12.1 の形で公開済みのため、受け手 `Var` の `impl` ブロックと該当する UFCS 行を外した
-/// （残すと公開した inherent メソッドとの衝突でコンパイルが失敗する）。§12.2 の設計判断 3 件（`MaxUnpool` の索引受け渡し・`output_padding < stride` 拒否・`C = 0` 受理）は現行挙動のまま公開した。
-/// 残した受け手の `impl` ブロックは `Tape`・`Tensor<f32>` 上の同名メソッド分のプローブとして維持する。
+/// 公開済みのため衝突を避けてプローブに置かない: `Var::conv_transpose3d`／`Var::max_unpool1d/2d/3d`
+/// （`docs/autodiff-conv-transpose3d-max-unpool-decision.md` §12.1・`docs/compat-api-scope.md` §5.1）と
+/// `compat::Sequential::add_conv_transpose3d`（`docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3）。
+/// §12.2 の設計判断 3 件（`MaxUnpool` の索引受け渡し・`output_padding < stride` 拒否・`C = 0` 受理）は現行挙動のまま公開した。
 /// 引き続き拒否する未承認経路: モジュール `conv_transpose3d_ops`／`max_unpool_ops`／`conv_transpose3d`／`max_unpool`、
 /// 型 `ConvTranspose3d`／`MaxUnpool1d/2d/3d`／`MaxUnpoolLayout`、`Tape`・`Tensor<f32>` 上の同名メソッド、
-/// `compat::Sequential::add_max_unpool1d/2d/3d`（#3036 で「公開しない経路」として確定。MaxUnpool は入力が値と索引の 2 つで
-/// `Module::forward` の単入力に載らないため `Sequential` へ層化しない。決定記録 §6 案 A）。
-/// **#3036 の整理**: MaxUnpool の公開は `compat::FunctionalBuilder::{max_pool{1,2,3}d_with_indices, max_unpool{1,2,3}d}` で行った。
-/// これらは本ガードのプローブの受け手（`Sequential`／`Tape`／`Tensor<f32>`・型名・モジュール名）に含まれないためコンパイル衝突せず、
-/// 反転すべきプローブは無い（プローブ本文は不変）。保存・復元は #3037 で対応済み（Functional manifest の op 追加。`format_version` 1 据え置き）。
-/// **#3032 での部分反転**: `compat::Sequential::add_conv_transpose3d` は決定記録 `docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3 の形で公開済みのため、受け手 `Sequential` の `impl` ブロック内の同名メソッドと UFCS 行を外した（残すと inherent メソッドとの衝突でコンパイルが失敗する）。`add_max_unpool*`・`Tape`／`Tensor<f32>` 上の同名メソッド・モジュール・型名の否定は維持する。
+/// `compat::Sequential::add_max_unpool1d/2d/3d`（MaxUnpool は入力が値と索引の 2 つで `Module::forward` の単入力に載らないため
+/// `Sequential` へ層化しない。決定記録 §6 案 A）。MaxUnpool の公開は
+/// `compat::FunctionalBuilder::{max_pool{1,2,3}d_with_indices, max_unpool{1,2,3}d}` で行い、プローブの受け手に含まれないため衝突しない。
+/// その保存・復元は Functional manifest の op 追加で対応済み（`format_version` 1 据え置き）。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// conv_transpose3d_max_unpool_hold_doctest_globs_all_pub_modules`・
-/// `conv_transpose3d_max_unpool_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_conv_transpose3d_max_unpool`・
-/// `workspace_declares_conv_transpose3d_max_unpool_fn_names_only_in_allowed_locations`）との
-/// 多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `conv_transpose3d_max_unpool_hold_doctest_globs_all_pub_modules`・`conv_transpose3d_max_unpool_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_conv_transpose3d_max_unpool`・`workspace_declares_conv_transpose3d_max_unpool_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -7880,34 +7603,26 @@ struct Pool3dOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct ConvTranspose3dMaxUnpoolHoldDoctestGuard;
 
-/// Fold と Unfold（`fold`・`unfold`。`F.fold`／`F.unfold`・`nn.Fold`／`nn.Unfold` 相当。イシュー #2645・
-/// 親 #2625・ルート #2499 Phase 4）のうち、未承認の経路を facade 公開面から締め出す保留ガード
+/// Fold と Unfold（`fold`・`unfold`。`F.fold`／`F.unfold`・`nn.Fold`／`nn.Unfold` 相当）のうち、
+/// 未承認の経路を facade 公開面から締め出す保留ガード
 /// （`ConvTranspose3dMaxUnpoolHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
-/// **#2851 での部分反転**: `Var::fold`／`Var::unfold` の委譲メソッドは、ルート #2499 の
-/// <https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061> の承認に基づき
-/// `docs/autodiff-fold-unfold-decision.md` §12.1 の形で公開した（`docs/compat-api-scope.md` §5.1）。
-/// そのため `Var` へのトレイト impl と UFCS 呼び出しは本プローブから外した（inherent メソッドと
-/// シグネチャが衝突するため）。公開済み側の正ガードは
+/// 公開済み: `Var::fold`／`Var::unfold` の委譲メソッド（`docs/autodiff-fold-unfold-decision.md` §12.1・
+/// `docs/compat-api-scope.md` §5.1）と `compat::Sequential::add_fold`／`add_unfold`
+/// （`docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3）。inherent メソッドとシグネチャが衝突するため、
+/// `Var`・`Sequential` 向けのトレイト impl と UFCS 呼び出しはプローブに置かない。公開済み側の正ガードは
 /// `crates/facade/tests/api_surface.rs`（`workspace_declares_fold_unfold_fn_names_only_in_allowed_locations`・
-/// `PHASE4_VAR_EXPECTED_BODIES`）が担う。
+/// `PHASE4_VAR_EXPECTED_BODIES`・`add_fold_unfold_signatures_match_approved_contract` 等）が担う。
 ///
 /// 引き続き拒否する未承認経路は、ローカルモジュール `fold_ops`／`fold`・型 `Fold`／`Unfold`・
-/// `Tape`／`Tensor<f32>` 上の同名メソッドである。
-/// **#3040 での部分反転**: `compat::Sequential::add_fold`／`add_unfold` は `docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3 の
-/// 承認形で公開したため、`Sequential` 向けのトレイト impl と UFCS 呼び出しは本プローブから外した（inherent メソッドと衝突するため）。
-/// 公開済み側の正ガードは `crates/facade/tests/api_surface.rs::add_fold_unfold_signatures_match_approved_contract` 等が担う。
-///
-/// 下の doctest は全 `pub mod` を glob import したスコープへこれらのプローブを置き、facade が同名のモジュール・型・関数を
+/// `Tape`／`Tensor<f32>` 上の同名メソッドである。下の doctest は全 `pub mod` を glob import したスコープへ
+/// これらのプローブを置き、facade が同名のモジュール・型・関数を
 /// glob 可能な位置へ公開するか、これらの型へ同名の inherent メソッドを公開すると、名前解決の曖昧性または
 /// 呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、
 /// `tensor-core` 側への同名メソッド追加も検出する）。検出範囲はこれらの名前・型に限り、マクロ生成や別名経由の
 /// メソッドまでは保証しない。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::fold_unfold_hold_doctest_globs_all_pub_modules`・
-/// `fold_unfold_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_fold_unfold`・
-/// `workspace_declares_fold_unfold_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `fold_unfold_hold_doctest_globs_all_pub_modules`・`fold_unfold_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_fold_unfold`・`workspace_declares_fold_unfold_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -7994,45 +7709,29 @@ struct ConvTranspose3dMaxUnpoolHoldDoctestGuard;
 struct FoldUnfoldHoldDoctestGuard;
 
 /// LocalResponseNorm と重み再パラメータ化（`local_response_norm`・`weight_norm`・`norm_except_dim`・
-/// `spectral_norm`。`F.local_response_norm`・`torch._weight_norm`・`parametrizations.spectral_norm` 相当。
-/// イシュー #2646・親 #2625・ルート #2499 Phase 4）のうち、未承認の経路を facade 公開面から締め出す保留ガード
-/// （`FoldUnfoldHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// `spectral_norm`。`F.local_response_norm`・`torch._weight_norm`・`parametrizations.spectral_norm` 相当）のうち、
+/// 未承認の経路を facade 公開面から締め出す保留ガード（`FoldUnfoldHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
-/// **#2851 での部分反転**: `Var::local_response_norm`／`Var::weight_norm`／`Var::spectral_norm` の委譲メソッドと
-/// `SpectralNormState` のクレートルート再エクスポートは、ルート #2499 の
-/// <https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061> の承認に基づき
-/// `docs/autodiff-lrn-weight-reparam-decision.md` §12.1・§12.2 の形で公開した（`docs/compat-api-scope.md` §5.1）。
-/// そのため下の `Var` 向け UFCS 呼び出し 3 行と、プローブモジュール内のローカル型 `SpectralNormState`
-/// （ルート再エクスポートと glob 衝突して E0659 になるため）を外した。`Var` へのトレイト impl は
-/// `norm_except_dim`（非公開のまま保留）のプローブのため残す。公開済み側の正ガードは
-/// `crates/facade/tests/api_surface.rs`（`facade_reexports_spectral_norm_state_only_in_approved_shape`・
-/// `workspace_declares_lrn_weight_reparam_fn_names_only_in_allowed_locations`・`PHASE4_VAR_EXPECTED_BODIES`）が担う。
+/// 公開済み（`docs/autodiff-lrn-weight-reparam-decision.md` §12.1・§12.2・`docs/compat-api-scope.md` §5.1）:
+/// `Var::local_response_norm`／`Var::weight_norm`／`Var::spectral_norm` の委譲メソッドと `SpectralNormState` の
+/// クレートルート再エクスポート。`compat::Sequential::add_local_response_norm`
+/// （`docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3）と `compat::Sequential::parametrize_weight_norm`／
+/// `parametrize_spectral_norm`。これらは inherent メソッドやルート再エクスポートと衝突するため、プローブに置かない
+/// （`Var` 向けトレイト impl は非公開のままの `norm_except_dim` のプローブとして残す。未採用名 `add_weight_norm`／
+/// `add_spectral_norm` の復活は `api_surface.rs` の workspace インベントリが検出する）。
+/// 公開済み側の正ガードは `crates/facade/tests/api_surface.rs`（`facade_reexports_spectral_norm_state_only_in_approved_shape`・
+/// `workspace_declares_lrn_weight_reparam_fn_names_only_in_allowed_locations`・`PHASE4_VAR_EXPECTED_BODIES`・
+/// `add_local_response_norm_signature_matches_approved_contract` 等）が担う。
 ///
 /// 引き続き拒否する未承認経路は、ローカルモジュール `lrn_ops`／`weight_reparam_ops`／`lrn`／`weight_reparam`・
 /// 型 `LocalResponseNorm`／`WeightNorm`／`SpectralNorm`・`Var::norm_except_dim` と `Tape`／`Tensor<f32>` 上の
-/// 同名メソッドである（層化・結線は #3050 までに `compat::Sequential::parametrize_weight_norm`／
-/// `parametrize_spectral_norm` として公開済みのため、未採用名 `add_weight_norm`／`add_spectral_norm` の
-/// プローブは外した。復活は `api_surface.rs` の workspace インベントリが検出する）。
-/// **#3044 での部分反転**: `compat::Sequential::add_local_response_norm` は
-/// `docs/compat-sequential-3d-fold-lrn-layers-decision.md` §3 の承認形で公開したため、`Sequential` 向けのトレイト impl と
-/// UFCS 呼び出しから同名だけを外した（inherent メソッドと衝突するため）。
-/// **#3050 での反転**: `Sequential` 向けのトレイト・impl・UFCS 呼び出し（`add_weight_norm`／`add_spectral_norm`）を
-/// 外した（公開名は `parametrize_*` に確定し、`add_*` 名は採用されなかったため。`save_model`／`load_model` 対応も同時に追加）。
-/// 残る保留は決定記録 `docs/autodiff-lrn-weight-reparam-decision.md` で非公開と確定した名前
-/// （`norm_except_dim`・`Tape`／`Tensor<f32>` 上の同名メソッド・モジュール・型）である。
-/// 公開済み側の正ガードは `crates/facade/tests/api_surface.rs::add_local_response_norm_signature_matches_approved_contract`
-/// 等が担う。
-///
-/// 下の doctest は全 `pub mod` を glob import したスコープへこれらのプローブを置き、
+/// 同名メソッドである。下の doctest は全 `pub mod` を glob import したスコープへこれらのプローブを置き、
 /// facade が同名のモジュール・型・関数を glob 可能な位置へ公開するか、これらの型へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する
 /// （`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 /// 検出範囲はこれらの名前・型に限り、マクロ生成や別名経由のメソッドまでは保証しない。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::lrn_weight_reparam_hold_doctest_globs_all_pub_modules`・
-/// `lrn_weight_reparam_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_lrn_weight_reparam`・
-/// `workspace_declares_lrn_weight_reparam_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `lrn_weight_reparam_hold_doctest_globs_all_pub_modules`・`lrn_weight_reparam_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_lrn_weight_reparam`・`workspace_declares_lrn_weight_reparam_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -8165,10 +7864,9 @@ struct LrnWeightReparamHoldDoctestGuard;
 
 /// 可変長系列の pack／unpack（`pack_padded_sequence`・`pad_packed_sequence`・`PackedSequence`）と RNN 系の
 /// packed 実行（`rnn_forward_packed`・`gru_forward_packed`・`lstm_forward_packed`・`stacked_*_forward_packed`。
-/// `torch.nn.utils.rnn` 相当。イシュー #2647・親 #2625・ルート #2499 Phase 4）の保留ガード。イシュー #2679 で
+/// `torch.nn.utils.rnn` 相当）の保留ガード（`LrnWeightReparamHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 /// 承認形（`fandhe_ai::nn::rnn` への型 5・自由関数 8 の純再エクスポート。`docs/autodiff-packed-sequence-decision.md`
-/// §7）を公開したため、型名・自由関数名の衝突プローブは削除した（`LrnWeightReparamHoldDoctestGuard` と同型の
-/// 正のプローブ 1 ブロック方式）。
+/// §7）は公開済みのため、型名・自由関数名の衝突プローブは置かない。
 ///
 /// 残すのは**未承認の経路**だけである。下の doctest は全 `pub mod` を glob import したスコープへ、ローカルモジュール
 /// `packed_sequence`（facade が同名の公開モジュールを持たないこと）と、プローブ用トレイトのメソッド
@@ -8179,11 +7877,7 @@ struct LrnWeightReparamHoldDoctestGuard;
 /// 呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する。検出範囲は列挙したこれらの名前・型に限り、
 /// マクロ生成や別名経由のメソッドまでは保証しない。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::packed_sequence_hold_doctest_globs_all_pub_modules`・
-/// `packed_sequence_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_packed_sequence`・
-/// `facade_exposes_packed_sequence_only_in_approved_shape`・
-/// `workspace_declares_packed_sequence_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `packed_sequence_hold_doctest_globs_all_pub_modules`・`packed_sequence_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_packed_sequence`・`facade_exposes_packed_sequence_only_in_approved_shape`・`workspace_declares_packed_sequence_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// 未承認経路（`Var`／`Tape` 委譲メソッド等）が承認される日が来たら、本構造体・本 doctest 自体を削除する。
 ///
@@ -8363,7 +8057,7 @@ struct LrnWeightReparamHoldDoctestGuard;
 struct PackedSequenceHoldDoctestGuard;
 
 /// SELU・CELU・Softsign・Hardsigmoid・LogSigmoid（`selu`・`celu`・`softsign`・
-/// `hardsigmoid`・`log_sigmoid`。イシュー #2649・親 #2648）の未承認経路の facade 公開保留ガード
+/// `hardsigmoid`・`log_sigmoid`）の未承認経路の facade 公開保留ガード
 /// （`PackedSequenceHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `activation_scalar_ops`、型 `Selu`・`Celu`・`Softsign`・`Hardsigmoid`・`LogSigmoid`、クレートルート直下の裸の自由関数 `selu`・`celu`・`softsign`・`hardsigmoid`・`log_sigmoid`）と、
@@ -8371,18 +8065,13 @@ struct PackedSequenceHoldDoctestGuard;
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{selu,celu,softsign,hardsigmoid,log_sigmoid}` は承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Var` の `impl` ブロックを外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{selu,celu,softsign,hardsigmoid,log_sigmoid}` は承認形どおり公開済みのため、該当する UFCS 行と
+/// 受け手 `Var` の `impl` ブロックは置かない（置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `activation_scalar_ops`、型 `Selu`・`Celu`・`Softsign`・`Hardsigmoid`・`LogSigmoid`、クレートルート直下の裸の自由関数 `selu`・`celu`・`softsign`・`hardsigmoid`・`log_sigmoid`・残した受け手（`Tape`・`Tensor<f32>`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// activation_scalar_ops_hold_doctest_globs_all_pub_modules`・
-/// `activation_scalar_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_activation_scalar_ops`・
-/// `workspace_declares_activation_scalar_ops_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `activation_scalar_ops_hold_doctest_globs_all_pub_modules`・`activation_scalar_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_activation_scalar_ops`・`workspace_declares_activation_scalar_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -8509,26 +8198,21 @@ struct PackedSequenceHoldDoctestGuard;
 struct ActivationScalarOpsHoldDoctestGuard;
 
 /// 活性化 4 種（`softmin`・`tanhshrink`・`threshold`・`rrelu`／`rrelu_with_noise` と層 `Softmin`・`Tanhshrink`・
-/// `Threshold`・`RRelu`。`F.softmin`／`F.tanhshrink`／`F.threshold`／`F.rrelu` 相当。イシュー #2650・親 #2648・
-/// Phase 親 #2625）の未承認経路の facade 公開保留ガード（`PackedSequenceHoldDoctestGuard` と同型の正のプローブ 1
-/// ブロック方式）。
+/// `Threshold`・`RRelu`。`F.softmin`／`F.tanhshrink`／`F.threshold`／`F.rrelu` 相当）の
+/// 未承認経路の facade 公開保留ガード（`PackedSequenceHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `softmin_threshold_ops`・`softmin_threshold`、型 `Softmin`・`Tanhshrink`・`RRelu`・`Threshold`）と、
 /// 同名メソッドを持つプローブ用トレイト（受け手: `Tape`・`Tensor<f32>`・`Var`）を置き、修飾なしの関数呼び出しと修飾付き（UFCS）のメソッド呼び出しの両方を行う。
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Var::{softmin,tanhshrink,threshold,rrelu}` は承認形どおり公開済みのため、
-/// 該当する UFCS 行を外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Var::{softmin,tanhshrink,threshold,rrelu}` は承認形どおり公開済みのため、該当する UFCS 行は置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `softmin_threshold_ops`・`softmin_threshold`、型 `Softmin`・`Tanhshrink`・`RRelu`・`Threshold`・`Var` 上の `rrelu_with_noise`（公開しない）・残した受け手（`Tape`・`Tensor<f32>`・`Var`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::softmin_threshold_ops_hold_doctest_globs_all_pub_modules`・
-/// `softmin_threshold_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_softmin_threshold_ops`・
-/// `workspace_declares_softmin_threshold_ops_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `softmin_threshold_ops_hold_doctest_globs_all_pub_modules`・`softmin_threshold_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_softmin_threshold_ops`・`workspace_declares_softmin_threshold_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -8673,7 +8357,7 @@ struct ActivationScalarOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct SoftminThresholdOpsHoldDoctestGuard;
 
-/// pos_weight 付き BCEWithLogits・HingeEmbedding・SoftMargin・GaussianNLL（イシュー #2652・親 #2651）を
+/// pos_weight 付き BCEWithLogits・HingeEmbedding・SoftMargin・GaussianNLL の承認外の経路を
 /// facade 公開面から締め出す保留ガード（`SoftminThresholdOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、ローカルモジュール `elementwise_loss_ops` と、
@@ -8682,25 +8366,18 @@ struct SoftminThresholdOpsHoldDoctestGuard;
 /// 修飾付きメソッド呼び出しの両方を行う。facade が同名のモジュールを glob 可能な位置へ公開するか、`Tape`／
 /// `Tensor<f32>` へ同名の inherent メソッドを公開すると、名前解決の曖昧性または呼び出しシグネチャの不一致で
 /// エラーコードに依存せずコンパイルが失敗する。検出範囲は列挙したこれらの名前・型に限り、マクロ生成や
-/// 別名経由のメソッドまでは保証しない。
+/// 別名経由のメソッドまでは保証しない。実装は内部クレートに閉じている（`fandhe_ai_autodiff::elementwise_loss_ops`）。
 ///
-/// 実装は内部クレートに閉じている（`fandhe_ai_autodiff::elementwise_loss_ops`）。
-///
-/// **#2677・#2854 での反転**（ルート #2499 の承認。#2677 は `issuecomment-6033824965`、#2854 は
-/// `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`。形の正は
-/// `docs/facade-nn-loss-structs-exposure-decision.md` §11・`docs/compat-api-scope.md` §5.1）:
-/// `Var::hinge_embedding_loss`・`Var::soft_margin_loss`（#2677）と `Var::bce_with_logits_loss_with`・
-/// `Var::gaussian_nll_loss`、オプション型 `BceWithLogitsOptions`・`GaussianNllOptions`（#2854。型は
-/// `fandhe_ai::nn::loss` 経由のみ）は承認形どおり公開済みのため、`Var` 側のプローブと型のプローブを外した
-/// （公開済みの型・メソッドと同名のローカル宣言を残すと glob の曖昧性やシグネチャ不一致で本 doctest が
-/// 壊れるため）。残す保留対象は、モジュール `elementwise_loss_ops` の再エクスポート拒否と、承認していない受け手
+/// `Var::hinge_embedding_loss`・`Var::soft_margin_loss`・`Var::bce_with_logits_loss_with`・
+/// `Var::gaussian_nll_loss`、オプション型 `BceWithLogitsOptions`・`GaussianNllOptions`（型は
+/// `fandhe_ai::nn::loss` 経由のみ）は承認形どおり公開済みのため、`Var` 側のプローブと型のプローブは置かない
+/// （公開済みの型・メソッドと同名のローカル宣言を置くと glob の曖昧性やシグネチャ不一致で本 doctest が
+/// 壊れる。形の正は `docs/facade-nn-loss-structs-exposure-decision.md` §11・`docs/compat-api-scope.md` §5.1）。
+/// 保留対象は、モジュール `elementwise_loss_ops` の再エクスポート拒否と、承認していない受け手
 /// （`Tape`／`Tensor<f32>`）への同名メソッドの配置拒否の 2 点だけである。公開済み側の正ガード（薄い委譲・
 /// 到達性・オプション型の経路）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::elementwise_loss_ops_hold_doctest_globs_all_pub_modules`・
-/// `elementwise_loss_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_elementwise_loss_ops`・
-/// `workspace_declares_elementwise_loss_ops_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `elementwise_loss_ops_hold_doctest_globs_all_pub_modules`・`elementwise_loss_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_elementwise_loss_ops`・`workspace_declares_elementwise_loss_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// モジュール再エクスポートと `Tape`／`Tensor` 上の同名メソッドの承認を得た日が来たら、本構造体・本 doctest
 /// 自体を削除する（ソース走査側の対応する否定ガードも同時に正ガードへ置き換える）。
@@ -8804,7 +8481,7 @@ struct SoftminThresholdOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct ElementwiseLossOpsHoldDoctestGuard;
 
-/// MultiMargin・MultiLabelMargin・MultiLabelSoftMargin・sigmoid focal loss（イシュー #2653・親 #2651）を
+/// MultiMargin・MultiLabelMargin・MultiLabelSoftMargin・sigmoid focal loss の承認外の経路を
 /// facade 公開面から締め出す保留ガード（`SoftminThresholdOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、ローカルモジュール `margin_focal_loss_ops` と、
@@ -8813,25 +8490,18 @@ struct ElementwiseLossOpsHoldDoctestGuard;
 /// 関数呼び出しと修飾付きメソッド呼び出しの両方を行う。facade が同名のモジュールを glob 可能な位置へ公開するか、
 /// `Tape`／`Tensor<f32>` へ同名の inherent メソッドを公開すると、名前解決の曖昧性または呼び出しシグネチャの
 /// 不一致でエラーコードに依存せずコンパイルが失敗する。検出範囲は列挙したこれらの名前・型に限り、マクロ生成や
-/// 別名経由のメソッドまでは保証しない。
+/// 別名経由のメソッドまでは保証しない。実装は内部クレートに閉じている（`fandhe_ai_autodiff::margin_focal_loss_ops`）。
 ///
-/// 実装は内部クレートに閉じている（`fandhe_ai_autodiff::margin_focal_loss_ops`）。
-///
-/// **#2677・#2854 での反転**（ルート #2499 の承認。#2677 は `issuecomment-6033824965`、#2854 は
-/// `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`。形の正は
-/// `docs/facade-nn-loss-structs-exposure-decision.md` §11・`docs/compat-api-scope.md` §5.1）:
-/// `Var::multilabel_margin_loss`（#2677）と `Var::multi_margin_loss`・`Var::multilabel_soft_margin_loss`・
+/// `Var::multilabel_margin_loss`・`Var::multi_margin_loss`・`Var::multilabel_soft_margin_loss`・
 /// `Var::sigmoid_focal_loss`、オプション型 `MultiMarginOptions`・`MultiLabelSoftMarginOptions`・
-/// `SigmoidFocalLossOptions`（#2854。型は `fandhe_ai::nn::loss` 経由のみ）は承認形どおり公開済みのため、
-/// `Var` 側のプローブと型のプローブを外した（公開済みの型・メソッドと同名のローカル宣言を残すと glob の
-/// 曖昧性やシグネチャ不一致で本 doctest が壊れるため）。残す保留対象は、モジュール `margin_focal_loss_ops` の
+/// `SigmoidFocalLossOptions`（型は `fandhe_ai::nn::loss` 経由のみ）は承認形どおり公開済みのため、
+/// `Var` 側のプローブと型のプローブは置かない（公開済みの型・メソッドと同名のローカル宣言を置くと glob の
+/// 曖昧性やシグネチャ不一致で本 doctest が壊れる。形の正は `docs/facade-nn-loss-structs-exposure-decision.md` §11・
+/// `docs/compat-api-scope.md` §5.1）。保留対象は、モジュール `margin_focal_loss_ops` の
 /// 再エクスポート拒否と、承認していない受け手（`Tape`／`Tensor<f32>`）への同名メソッドの配置拒否の 2 点だけである。
 /// 公開済み側の正ガード（薄い委譲・到達性・オプション型の経路）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::margin_focal_loss_ops_hold_doctest_globs_all_pub_modules`・
-/// `margin_focal_loss_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_margin_focal_loss_ops`・
-/// `workspace_declares_margin_focal_loss_ops_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `margin_focal_loss_ops_hold_doctest_globs_all_pub_modules`・`margin_focal_loss_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_margin_focal_loss_ops`・`workspace_declares_margin_focal_loss_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// モジュール再エクスポートと `Tape`／`Tensor` 上の同名メソッドの承認を得た日が来たら、本構造体・本 doctest
 /// 自体を削除する（ソース走査側の対応する否定ガードも同時に正ガードへ置き換える）。
@@ -8936,13 +8606,12 @@ struct ElementwiseLossOpsHoldDoctestGuard;
 struct MarginFocalLossOpsHoldDoctestGuard;
 
 /// Functional API（多入力・多出力グラフ。`FunctionalBuilder`・`FunctionalModel`・`Node`・
-/// `FunctionalVars`（学習用の `bind` 結果。#2667）・`save_functional_model`・`load_functional_model`。
-/// イシュー #2665・#2667・親 #2663・ルート #2499 Phase 4）の保留ガード
+/// `FunctionalVars`（学習用の `bind` 結果）・`save_functional_model`・`load_functional_model`）の保留ガード
 /// （`PackedSequenceHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
-/// イシュー #2679 で承認形（`fandhe_ai::compat` への `FunctionalBuilder`・`FunctionalModel`・`Node`・
+/// 承認形（`fandhe_ai::compat` への `FunctionalBuilder`・`FunctionalModel`・`Node`・
 /// `save_functional_model`・`load_functional_model` の公開。`docs/facade-functional-api-decision.md` §10・§13・
-/// §16〜§18。承認はルート #2499 のコメント）を公開したため、これら 5 名の衝突プローブは削除した。残すのは
+/// §16〜§18）は公開済みのため、これら 5 名の衝突プローブは置かない。残すのは
 /// **未承認の経路**だけである: 学習用の束縛結果型 `FunctionalVars`（§13 項 11 で非公開と承認）・モジュール
 /// `functional` の公開・`compat::Sequential` 上のメソッド `apply`／`call`（`Sequential` を Functional ノードとして
 /// 呼ぶ形は承認されていない）。
@@ -8958,11 +8627,7 @@ struct MarginFocalLossOpsHoldDoctestGuard;
 /// 限った契約で、将来の正当な追加（PyTorch `Module.apply` 相当等）と衝突した場合は本ガードを意識的に
 /// 更新すること。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// functional_api_hold_doctest_globs_all_pub_modules`・
-/// `functional_api_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_exposes_functional_api_only_in_approved_shape`・
-/// `workspace_declares_functional_model_io_fn_names_only_in_allowed_location`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `functional_api_hold_doctest_globs_all_pub_modules`・`functional_api_hold_doctest_probe_body_matches_fixed_contract`・`facade_exposes_functional_api_only_in_approved_shape`・`workspace_declares_functional_model_io_fn_names_only_in_allowed_location`）との多層防御。
 ///
 /// 未承認経路が承認される日が来たら、本構造体・本 doctest 自体を削除する。
 ///
@@ -9029,8 +8694,8 @@ struct MarginFocalLossOpsHoldDoctestGuard;
 struct FunctionalApiHoldDoctestGuard;
 
 /// Functional API の結合 4 演算（`merge_concatenate`・`merge_add`・`merge_multiply`・
-/// `merge_average`。イシュー #2666・親 #2663・ルート #2499 Phase 4）を facade 公開面から
-/// 締め出す保留ガード（`TensorProductOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// `merge_average`）を facade 公開面から締め出す保留ガード
+/// （`TensorProductOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、ローカルモジュール `merge_ops`・
 /// 裸の自由関数 4 名・`Var`／`Tape`／`Tensor<f32>` 向けの 7 メソッド（`merge_*` 4 名と
@@ -9042,21 +8707,15 @@ struct FunctionalApiHoldDoctestGuard;
 /// エラーコードに依存せずコンパイルが失敗する。
 ///
 /// **検出範囲の限定**: 列挙した名前と型に限る。`add` は既存の承認済み公開 API（`Var::add`）と
-/// 同名のため対象外（結合の公開形は `FunctionalBuilder::add` として #2679 で型と同時に公開した）。
-/// マクロ生成・別名経由の公開までは保証しない。
+/// 同名のため対象外（結合の公開形は `FunctionalBuilder::add`）。マクロ生成・別名経由の公開までは保証しない。
 ///
-/// 実装は内部クレートと facade 内部に閉じている（`fandhe_ai_autodiff::merge_ops`・
-/// `compat/functional.rs`。新規 `Op`・`BackendOps` メソッドはない）。**#2679 で承認形
-/// （`FunctionalBuilder::{concatenate, add, multiply, average}` を型と同時に公開。`docs/facade-functional-api-decision.md`
-/// §17。承認はルート #2499 のコメント）を公開した。本ガードが固定するのは、承認形に含まれない経路**
+/// 実装は内部クレートと facade 内部に閉じている（`fandhe_ai_autodiff::merge_ops`・`compat/functional.rs`。
+/// 新規 `Op`・`BackendOps` メソッドはない）。承認形は `FunctionalBuilder::{concatenate, add, multiply, average}`
+/// を型と同時に公開すること（`docs/facade-functional-api-decision.md` §17）。本ガードが固定するのは、承認形に含まれない経路
 /// （`merge_ops` モジュール・自由関数の公開、`Var`／`Tape`／`Tensor<f32>` への結合メソッド、
 /// `Sequential::add_concatenate` 等）の締め出しである。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// merge_ops_hold_doctest_globs_all_pub_modules`・
-/// `merge_ops_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_merge_ops`・
-/// `workspace_declares_merge_ops_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `merge_ops_hold_doctest_globs_all_pub_modules`・`merge_ops_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_merge_ops`・`workspace_declares_merge_ops_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// 承認を得た日が来たら、本構造体・本 doctest 自体を削除する（ソース走査側の対応する否定ガードも
 /// 同時に正ガードへ置き換える）。
@@ -9255,25 +8914,20 @@ struct FunctionalApiHoldDoctestGuard;
 #[allow(dead_code)]
 struct MergeOpsHoldDoctestGuard;
 
-/// `jacobian`・`hessian`（イシュー #2670・親 #2668。`fandhe_ai_autodiff::jacobian_ops`）のうち未承認の経路を facade 公開面から締め出す保留ガード（`MergeOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
+/// `jacobian`・`hessian`（`fandhe_ai_autodiff::jacobian_ops`）のうち未承認の経路を facade 公開面から締め出す保留ガード（`MergeOpsHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
 /// 下の doctest は全 `pub mod` を glob import したスコープへ、未承認経路に対応するローカル定義（モジュール `jacobian_ops`、クレートルート直下の裸の自由関数 `jacobian`・`hessian`）と、
 /// 同名メソッドを持つプローブ用トレイト（受け手: `Tensor<f32>`・`Var`）を置き、修飾なしの関数呼び出しと修飾付き（UFCS）のメソッド呼び出しの両方を行う。
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Tape::{jacobian,hessian}` は承認形どおり公開済みのため、
-/// 該当する UFCS 行と、受け手 `Tape` の `impl` ブロックを外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Tape::{jacobian,hessian}` は承認形どおり公開済みのため、該当する UFCS 行と受け手 `Tape` の `impl` ブロックは置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `jacobian_ops`、クレートルート直下の裸の自由関数 `jacobian`・`hessian`・残した受け手（`Tensor<f32>`・`Var`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// jacobian_hessian_hold_doctest_globs_all_pub_modules`・
-/// `jacobian_hessian_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_jacobian_hessian`・
-/// `workspace_declares_jacobian_hessian_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `jacobian_hessian_hold_doctest_globs_all_pub_modules`・`jacobian_hessian_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_jacobian_hessian`・`workspace_declares_jacobian_hessian_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -9356,7 +9010,7 @@ struct MergeOpsHoldDoctestGuard;
 #[allow(dead_code)]
 struct JacobianHessianHoldDoctestGuard;
 
-/// `gradcheck`・`backward_detect_anomaly`（イシュー #2671・親 #2668。`fandhe_ai_autodiff::gradcheck`／
+/// `gradcheck`・`backward_detect_anomaly`（`fandhe_ai_autodiff::gradcheck`／
 /// `fandhe_ai_autodiff::anomaly`）のうち未承認の経路を facade 公開面から締め出す保留ガード
 /// （`JacobianHessianHoldDoctestGuard` と同型の正のプローブ 1 ブロック方式）。
 ///
@@ -9365,18 +9019,13 @@ struct JacobianHessianHoldDoctestGuard;
 /// facade が同名のモジュール・関数・型を glob 可能な位置へ公開するか、上の受け手へ同名の inherent メソッドを公開すると、
 /// 名前解決の曖昧性または呼び出しシグネチャの不一致でエラーコードに依存せずコンパイルが失敗する（`Tensor` は facade から再エクスポートされるため、`tensor-core` 側への同名メソッド追加も検出する）。
 ///
-/// **#2678 での部分反転**（ルート #2499 の一括承認 `issuecomment-6033824965`・`docs/compat-api-scope.md` §5.1。
-/// `VarActivationOpsHoldDoctestGuard` の #2516 部分反転と同型）: `Tape::backward_detect_anomaly` は承認形どおり公開済みのため、
-/// 該当する UFCS 行を外した（残すと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する）。残した受け手の `impl` ブロックは、同じトレイトの別メソッド分のプローブとして維持する。
+/// `Tape::backward_detect_anomaly` は承認形どおり公開済みのため、該当する UFCS 行は置かない
+/// （置くと公開した inherent メソッドや再エクスポート型との衝突でコンパイルが失敗する。`docs/compat-api-scope.md` §5.1）。
 /// 引き続き拒否する未承認経路: モジュール `gradcheck`・`anomaly`、クレートルート直下の裸の自由関数 `gradcheck`・`backward_detect_anomaly`（公開しない）・`Var`／`Tensor<f32>` 上の同名メソッド・残した受け手（`Tape`・`Tensor<f32>`・`Var`）上の、公開していない名前の同名メソッド。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// gradcheck_anomaly_hold_doctest_globs_all_pub_modules`・
-/// `gradcheck_anomaly_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_gradcheck_anomaly`・
-/// `workspace_declares_gradcheck_anomaly_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `gradcheck_anomaly_hold_doctest_globs_all_pub_modules`・`gradcheck_anomaly_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_gradcheck_anomaly`・`workspace_declares_gradcheck_anomaly_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
@@ -9472,46 +9121,19 @@ struct JacobianHessianHoldDoctestGuard;
 #[allow(dead_code)]
 struct GradcheckAnomalyHoldDoctestGuard;
 
-/// `vjp`・`hvp`・`vmap`（イシュー #2874・親 #2841。内部実装 `fandhe_ai_autodiff::functional_ops`）の
+/// `vjp`・`hvp`・`vmap`（内部実装 `fandhe_ai_autodiff::functional_ops`）の
 /// 未承認経路を facade 公開面から締め出す保留ガード（`GradcheckAnomalyHoldDoctestGuard` と同型の
-/// 正のプローブ 1 ブロック方式。#2678／#2847 と同じ部分反転の文体）。
+/// 正のプローブ 1 ブロック方式）。
 ///
-/// **部分反転（イシュー #2931）**: 公開形はルート #2499 のリポジトリ所有者コメント
-/// （`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6067263650`）の項 1 で承認され、
-/// `Tape` の inherent メソッド `vjp`・`hvp`・`vmap` の 3 名だけを公開した（決定記録
-/// `docs/autodiff-functional-transforms-design.md` §23.4）。このため `Tape` 受け手のプローブ
-/// （`impl ... for fandhe_ai::Tape` と `fandhe_ai::Tape::vjp/hvp/vmap(tape)` の UFCS 3 行）は外した
-/// （inherent メソッドと名前が衝突して UFCS の解決が変わるため、impl ブロックごと外している）。
-/// 公開した 3 名の正ガードは `crates/facade/tests/api_surface.rs::
-/// facade_tape_functional_transforms_are_approved_thin_delegations` が担う。
+/// 承認済みの公開（`docs/autodiff-functional-transforms-design.md`。`Tape` 側は §23.4・§27.1・§28・§30・§31・§32、`TapeF64` 側は §36・§40）:
+/// - `Tape` の inherent メソッド `vjp`・`hvp`・`vmap`・`jvp`・`jacfwd`・`jvp_multi`・`jvp_create_graph` と
+///   関連関数 `vmap_grad`（計 8 名）。正ガードは `api_surface.rs::
+///   facade_tape_functional_transforms_are_approved_thin_delegations`。
+/// - `TapeF64` の `jvp`・`jacfwd`・`jvp_multi`・`jvp_create_graph`（結果型 `JvpCreateGraphResultF64`）。
 ///
-/// **部分反転（イシュー #2956）**: 同コメントの項 1（`issuecomment-6079384681`）に基づき `Tape` の
-/// inherent メソッド `jvp`・`jacfwd` の 2 名を追加で公開した（設計記録 §27.1・§28）。このため `Tape`
-/// 受け手のプローブ用トレイトと impl・UFCS 2 行を外した（#2931 と同じ理由）。正ガードは上と同じ
-/// `facade_tape_functional_transforms_are_approved_thin_delegations`（承認形 5 名）が担う。
-///
-/// **追加の承認公開（イシュー #3063）**: 所有者判断 D-A（2026-10-11）に基づき `Tape` の inherent メソッド
-/// `jvp_multi` を追加で公開した（設計記録 §30。承認形は計 6 名）。`Tape` 受け手のプローブは足さない
-/// （承認形と衝突するため）。一方、裸の自由関数・`Var<'t>`・`Tensor<f32>` 上の `jvp_multi` は未承認の
-/// 受け手として本 doctest のプローブに新規に加えた。
-///
-/// **追加の承認公開（イシュー #3068）**: 同じ所有者判断 D-A に基づき `Tape` の inherent メソッド
-/// `jvp_create_graph`（微分可能な jvp。設計記録 §31。承認形は計 7 名）を追加で公開した。保留ガードに
-/// 反転対象はなく、`Tape` 受け手のプローブは足さない（承認形と衝突するため）。一方、裸の自由関数・
-/// `Var<'t>`・`Tensor<f32>` 上の `jvp_create_graph` は未承認の受け手として本 doctest のプローブに新規に加えた。
-///
-/// **追加の承認公開（イシュー #3072）**: 同じ所有者判断 D-A に基づき `Tape` の関連関数 `vmap_grad`
-/// （サンプルごとの勾配。設計記録 §32。承認形は計 8 名）を追加で公開した。保留ガードに反転対象はなく、
-/// `Tape` 受け手のプローブは足さない（承認形と衝突するため。`&self` を持たない関連関数である点も同じ）。
-/// 一方、裸の自由関数・`Var<'t>`・`Tensor<f32>` 上の `vmap_grad` は未承認の受け手として本 doctest の
-/// プローブに新規に加えた。
-///
-/// **追加の承認公開（イシュー #3788）**: `TapeF64` の `jvp`・`jacfwd`・`jvp_multi`・`jvp_create_graph`
-/// （結果型 `JvpCreateGraphResultF64`）を公開した（承認: #3766 の所有者回答
-/// <https://github.com/Fandhe-AI/fandhe-ai/issues/3766#issuecomment-6554563674>。設計記録 §36・§40）。
-/// 保留ガードに反転対象はなく、`TapeF64` 受け手のプローブには `jvp` 等 4 名を入れない（承認形と衝突するため）。
-/// 一方 `TapeF64` 上の `vjp`・`hvp`・`vmap`・`vmap_grad` と、`VarF64<'g, 't>` 上の 8 名すべては未承認の
-/// 受け手として本 doctest のプローブに新規に加えた（`TapeF64` 用は別トレイト）。
+/// 承認形と名前が衝突するため、プローブに `Tape` 受け手と `TapeF64` 上の承認済み 4 名は入れない。
+/// 未承認の受け手としてプローブに入れるのは、`Var<'t>`・`Tensor<f32>` 上の 8 名、`TapeF64` 上の
+/// `vjp`・`hvp`・`vmap`・`vmap_grad`（別トレイト）、`VarF64<'g, 't>` 上の 8 名すべて。
 ///
 /// 引き続き拒否する未承認経路: モジュール `functional_ops` の公開、クレートルート直下の裸の自由関数
 /// `vjp`・`hvp`・`vmap`・`jvp`・`jacfwd`・`jvp_multi`・`jvp_create_graph`・`vmap_grad`、および `Var<'t>`・`Tensor<f32>` 上の同名メソッド。下の doctest は全 `pub mod` を glob import
@@ -9521,11 +9143,7 @@ struct GradcheckAnomalyHoldDoctestGuard;
 /// 不一致でエラーコードに依存せずコンパイルが失敗する。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 ///
-/// ソース走査ガード（`crates/facade/tests/api_surface.rs::
-/// functional_transforms_hold_doctest_globs_all_pub_modules`・
-/// `functional_transforms_hold_doctest_probe_body_matches_fixed_contract`・
-/// `facade_does_not_reexport_or_declare_functional_transforms`・
-/// `workspace_declares_functional_transforms_fn_names_only_in_allowed_locations`）との多層防御として働く。
+/// ソース走査ガード（`api_surface.rs` の `functional_transforms_hold_doctest_globs_all_pub_modules`・`functional_transforms_hold_doctest_probe_body_matches_fixed_contract`・`facade_does_not_reexport_or_declare_functional_transforms`・`workspace_declares_functional_transforms_fn_names_only_in_allowed_locations`）との多層防御。
 ///
 /// # 正のプローブ: 全 `pub mod` glob import 済みのスコープでコンパイル
 /// できること
