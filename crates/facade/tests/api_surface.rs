@@ -24,7 +24,7 @@
 //! （#2136 は承認待ちで保留。`docs/autodiff-var-operator-overload-design.md` §14）。
 //!
 //! forward・backward hooks の公開面は、承認形の正ガード（`facade_tape_hook_methods_are_thin_delegations`・
-//! `facade_reexports_hook_items_only_in_approved_shape`・`hooks_declare_only_approved_items`・
+//! `facade_reexports_hook_items_only_in_approved_shape`・`workspace_declares_hook_structs_only_in_approved_locations`・
 //! `nn_forward_hook_rs_public_items_match_expected_set`・`hooks_are_reachable_via_facade_only`）が固定する。
 //! 保留 doctest の 4 テスト（`hooks_hold_doctest_globs_all_pub_modules`・
 //! `hooks_hold_doctest_probe_body_matches_fixed_contract`・
@@ -5230,9 +5230,8 @@ fn fit_types_are_reachable_via_facade_only() {
     let _optimizer_adagrad = Optimizer::Adagrad(fandhe_ai::optim::AdagradConfig::default());
     let _optimizer_lamb = Optimizer::Lamb(fandhe_ai::optim::LambConfig::default());
     // イシュー #2172（2026-09-27 承認）: Lbfgs variant・`LbfgsConfig` の
-    // facade 経由到達性を固定する（`Lbfgs`／`LbfgsLineSearch` 自体は
-    // 承認範囲外のため facade 未再エクスポートのまま。`optim.rs` 冒頭
-    // コメント「L-BFGS」節参照）。
+    // facade 経由到達性を固定する（`Lbfgs`／`LbfgsLineSearch` も `fandhe_ai::optim` から
+    // 公開済み。`optim.rs` 冒頭コメント「L-BFGS」節参照）。
     let _optimizer_lbfgs = Optimizer::Lbfgs(fandhe_ai::optim::LbfgsConfig::default());
     // イシュー #3839（設計 #3757・承認 #3769）: Adadelta／Adamax variant の到達性。
     let _optimizer_adadelta = Optimizer::Adadelta(fandhe_ai::optim::AdadeltaConfig::default());
@@ -6583,21 +6582,12 @@ fn nn_rnn_module_is_pure_reexport() {
     );
 }
 
-/// `src/nn/mod.rs` の公開宣言が `pub mod rnn;` の 1 件のみであること
-/// を固定する（将来の無断拡大を fail-closed に検出する）。**#2133 の
-/// 保留（`docs/facade-nn-module-exposure-decision.md` §12）も本テストが
-/// 担う**: `nn::container` 等の `pub mod` 新設はこの完全一致検査に
-/// より fail する。#2395 の `nn::Module` は非公開 `mod module;` と
-/// `pub use module::Module;` で公開したため期待集合は不変
-/// （`pub use` 経路は `facade_does_not_reexport_nn_module_or_containers`
-/// が固定する）。**#2140 の保留
-/// （`docs/facade-nn-init-exposure-decision.md` §3・§4）も本テストが
-/// 担う**: `nn::init` の facade 公開（条件付き手順 §4）で想定する
-/// `pub mod init;` 追加はこの完全一致検査により現時点では fail する。
-/// 承認後に実装する際は期待集合（`["init", "rnn"]` 等）へ更新する。
-/// #2579 で `pub mod kv_cache;`（KV キャッシュの純再エクスポート。
-/// `docs/kv-cache-design.md` §11.4 P1）を、#2602 で `pub mod loss;`（損失構造体の純再エクスポート。
-/// `docs/facade-nn-loss-structs-exposure-decision.md` §4）を期待集合へ追加した。
+/// `src/nn/mod.rs` の `pub mod` 宣言が `init`・`kv_cache`・`loss`・`rnn` の 4 件と完全一致することを
+/// 固定する（将来の無断拡大を fail-closed に検出する）。`nn::container` 等の `pub mod` 新設は
+/// この完全一致検査により fail する（`docs/facade-nn-module-exposure-decision.md` §12）。
+/// `nn::Module` は非公開 `mod module;` と `pub use module::Module;` で公開し、`pub use` 経路は
+/// `facade_does_not_reexport_nn_module_or_containers` が固定する。`kv_cache` は
+/// `docs/kv-cache-design.md` §11.4 P1、`loss` は `docs/facade-nn-loss-structs-exposure-decision.md` §4 が公開形の正。
 #[test]
 fn nn_mod_declares_only_approved_submodules() {
     let path = nn_mod_rs_path();

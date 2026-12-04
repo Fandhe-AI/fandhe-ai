@@ -23,7 +23,7 @@
 //! # 範囲外
 //! ROCm の Embedding・LayerNorm 部品は未実装（既定の `Unsupported`。決定記録 §14）なので `#[ignore]` の実機テストも
 //! 置かない。Embedding・LayerNorm 部品は CUDA・Metal で実装済みで、実機比較は `train_step_chain_embedding_tests_4388`・`train_step_chain_layer_norm_tests_4387`
-//! の `cuda`・`metal` モジュールが担う（系列入力は CPU のみ）。`fit_on` は Embedding を引き続き `Unsupported` で拒否する。
+//! の `cuda`・`metal` モジュールが担う（系列入力は CPU のみ）。`fit_on` の E1 は Embedding を CPU・CUDA・Metal で受理する。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
 
@@ -696,7 +696,7 @@ fn rejected_inputs_do_not_change_params_or_poison() {
 }
 
 /// P5 の公開入口の判定は変わらない: Embedding を含むモデルは引き続き `init_device_param_store` で
-/// `Unsupported`。`fit_on` の E1 は #4495 で CPU に限り受理する。
+/// `Unsupported`。`fit_on` の E1 は CPU で受理する（CUDA・Metal は `train_step_chain_embedding_tests_4388` が固定）。
 #[test]
 fn p5_entry_still_rejects_embedding_but_fit_on_plan_accepts_it_on_cpu() {
     let f = fixture(emb(9, 5, None), &[Lin(4, Nn)]);

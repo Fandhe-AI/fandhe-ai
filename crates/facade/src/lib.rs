@@ -4840,10 +4840,9 @@ struct SpatialLayersHoldDoctestGuard;
 /// になる（`Var::conv3d` は承認済みのためプローブに置かない）。
 ///
 /// 公開済みの 2 形の正ガードは `api_surface.rs` の `add_conv3d_signature_matches_approved_contract` 等が担う。
-/// facade の `nn` は `pub mod rnn;` にのみ固定済み
-/// （`nn_mod_declares_only_rnn_submodule`）のため、`Conv3d` 型自体の
-/// glob 衝突プローブは不要（`nn::Conv3d` を追加しても `nn` モジュール
-/// 自体の公開面〈`pub mod rnn;` のみ〉には現れない）。
+/// facade の `nn` が宣言する `pub mod` は `init`・`kv_cache`・`loss`・`rnn` の 4 件に固定済み
+/// （`nn_mod_declares_only_approved_submodules`）のため、`Conv3d` 型自体の
+/// glob 衝突プローブは不要。
 ///
 /// ソース走査ガード（`api_surface.rs` の `conv3d_hold_doctest_globs_all_pub_modules`・`conv3d_hold_doctest_probe_body_matches_fixed_contract`・`facade_declares_conv3d_names_only_in_approved_form`・`workspace_declares_conv3d_fn_names_only_in_allowed_locations`）との多層防御の位置づけは `docs/conv-ops-design.md` §16.7 を参照。
 ///
@@ -4929,8 +4928,8 @@ struct VarConv3dHoldDoctestGuard;
 /// 禁止する。層型（`AdaptiveMaxPool2d`／`AdaptiveMaxPool1d`／`GlobalPool`）の
 /// facade 再エクスポートは未承認で、`api_surface.rs` の
 /// `facade_reexports_global_pool_mode_only_in_approved_shape` が固定する
-/// （facade の `nn` は `pub mod rnn;` にのみ固定済みのため glob 衝突プローブは
-/// 不要。`GlobalPoolMode` だけがルート再エクスポートの承認対象）。
+/// （facade の `nn` が宣言する `pub mod` は 4 件に固定済み〈`nn_mod_declares_only_approved_submodules`〉の
+/// ため glob 衝突プローブは不要。`GlobalPoolMode` だけがルート再エクスポートの承認対象）。
 ///
 /// ソース走査ガード（`api_surface.rs::adaptive_max_global_pool_hold_doctest_
 /// globs_all_pub_modules`・`adaptive_max_global_pool_hold_doctest_probe_body_
@@ -5935,7 +5934,7 @@ struct ModelIoHoldDoctestGuard;
 /// `Tape::gradcheck`（関連関数）と型 `GradcheckOptions`・`GradcheckReport`（ルート再エクスポート）も承認形どおり公開済みのため、
 /// 型 2 つのローカル定義・`__probe_types`・`Tape::gradcheck` の UFCS 行は置かない（決定記録 §11.5・§12）。
 /// 引き続き拒否する未承認経路: モジュール `fft_ops`・`fft`・残した受け手（`Tape`）上の、公開していない名前の同名メソッド。
-/// モジュール名・裸の自由関数・`Var`／`Tensor<f32>` 上の同名メソッドの保留も維持する。
+/// `gradcheck` のモジュール名・裸の自由関数・`Var`／`Tensor<f32>` 上の同名メソッドの保留は `GradcheckAnomalyHoldDoctestGuard` が固定する。
 /// **検出範囲の限定**: 列挙した名前・型・受け手に限り、マクロ生成や別名経由の公開までは保証しない。
 /// 公開済み側の正ガード（薄い委譲・シグネチャ・到達性）は `crates/facade/tests/api_surface.rs` が固定する。
 ///

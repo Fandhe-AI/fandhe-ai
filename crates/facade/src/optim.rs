@@ -19,8 +19,7 @@
 //! [`crate::optim::StepLr`] と同じく `fandhe_ai_autodiff::nn::optim`
 //! （実体は `nn::optim::lr_scheduler` モジュール）から素の再エクスポート
 //! で公開する。いずれも [`crate::optim::LrScheduler::lr_at`] のみを持つ
-//! stateless な純関数であり、状態保持型の `ReduceLROnPlateau` は対象外
-//! （兄弟イシュー #1746 が担当）。
+//! stateless な純関数である（状態保持型の `ReduceLrOnPlateau` は下の「ReduceLrOnPlateau」節）。
 //!
 //! **OneCycleLr（PyTorch `OneCycleLR` 相当）**:
 //! [`crate::optim::OneCycleLr`]／[`crate::optim::OneCycleLrConfig`]／
@@ -30,8 +29,7 @@
 //! `lr_at` 自体は参照のみの stateless 純関数として実装されており（`nn::
 //! optim::lr_scheduler::OneCycleLr` doc 参照）、他のスケジューラと同じ
 //! [`crate::optim::LrScheduler`] trait を実装する。momentum cycling
-//! （`cycle_momentum` 等）は対象外。状態保持型で残る対象外は
-//! `ReduceLROnPlateau`（兄弟イシュー #1746）のみ。
+//! （`cycle_momentum` 等）は対象外。
 //!
 //! **LR スケジューラ拡張 5 種**:
 //! [`crate::optim::MultiStepLr`]／[`crate::optim::CosineAnnealingWarmRestarts`]／

@@ -26,10 +26,8 @@
 //!   突き合わせる。本エージェント実行環境に実機への到達手段がないため
 //!   未実測のまま Mac／GB10 セッションへ申し送る。
 //!
-//! **facade 未再エクスポートの既存ギャップ**: `Reduction` は
-//! `fandhe_ai::` から到達不能（MSE／CrossEntropy／BCE 共通の既存
-//! ギャップ・`docs/compat-api-scope.md` 参照）。`bce_backend_parity.rs`
-//! と同じく `fandhe_ai_autodiff::Reduction` を import する（ここでは是正しない）。
+//! `Reduction` は facade では `fandhe_ai::nn::loss::Reduction` で到達できるが、本テストは
+//! `bce_backend_parity.rs` と同じく `fandhe_ai_autodiff::Reduction` を import する。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;

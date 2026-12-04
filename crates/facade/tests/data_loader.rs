@@ -2,10 +2,9 @@
 //! 統合テスト。
 //!
 //! `fandhe_ai::optim`（`optim_train_loop.rs`）と同じく回帰学習ループは
-//! **`fandhe_ai` のみを import する**（分類スモークテストのみ、
-//! `Reduction` が facade 未再エクスポート〈既存ギャップ。
-//! `nll_kl_div_backend_parity.rs` 冒頭コメント参照〉のため
-//! `fandhe_ai_autodiff::Reduction` を直接 import する）。
+//! **`fandhe_ai` のみを import する**（分類スモークテストのみ
+//! `fandhe_ai_autodiff::Reduction` を直接 import する。facade では
+//! `fandhe_ai::nn::loss::Reduction` でも到達できる）。
 //!
 //! グローバル RNG（`manual_seed`）を消費するシャッフルテストを含むため、
 //! ファイル局所 `Mutex` で直列化する（`rng_tensor_generation.rs` と同型）。

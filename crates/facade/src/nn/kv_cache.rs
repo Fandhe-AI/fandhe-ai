@@ -3,7 +3,7 @@
 //! モジュール**（`crate::nn::rnn` と同型。facade 独自の型・関数は持ち込まない）。
 //!
 //! 公開形の正は `docs/kv-cache-design.md` §11.4（P1〜P4）。再エクスポートするのは
-//! `KvCache`・`StatefulAttention`・`MultiheadAttentionConfig` の 3 名のみ。
+//! `KvCache`・`StatefulAttention`・`MultiheadAttentionConfig`・`PagedKvCache`・`PagedKvCacheConfig` の 5 名のみ。
 //!
 //! # `Sequential::add_*` を設けない理由
 //!
