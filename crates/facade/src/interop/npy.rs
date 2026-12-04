@@ -1,8 +1,7 @@
-//! NumPy 互換 `.npy`／`.npz` 読み書きの公開面（イシュー #2590・親 #2588・
-//! ルート #2499 Phase 3。承認形は `docs/tensor-core-npy-npz-io-decision.md`
+//! NumPy 互換 `.npy`／`.npz` 読み書きの公開面（承認形は `docs/tensor-core-npy-npz-io-decision.md`
 //! §10.4 の P1〜P7）。
 //!
-//! `fandhe_ai_tensor_core::io`（内部クレート。実装は #2189）が提供する
+//! `fandhe_ai_tensor_core::io`（内部クレート）が提供する
 //! `Tensor<f32>` 向けのパス版 npy／npz 読み書きを、ロジックを一切複製せず
 //! `fandhe_ai::interop::npy` として **純再エクスポート**する
 //! （`interop::safetensors` と同型。facade 側に型・関数・`impl` を定義しない）。

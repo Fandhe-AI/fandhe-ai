@@ -1,26 +1,24 @@
 //! イシュー #4372: 常駐チェーンの中間層 GELU（誤差関数版）を、同一デバイスの Tape 参照と突き合わせる
 //! facade 側テスト（`train_step_chain_activation_tests_4371` と同型。比較ヘルパーはそちらを再利用する）。
+//! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10。
 //!
 //! # 役割
 //! 内部入口 `optim::resident_train_chain` を `cfg(test)` から直接呼ぶ。公開入口 `train_step_resident`
 //! の範囲（ReLU のみ）は変えない。`fit_on` の層判別と結線は #4375／#4376 の担当。
 //!
-//! # `gelu_tanh` は含めない（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9 の #4372 の決定）
-//! チェーンの種別選択子（`Activation`）に tanh 近似版は無く、構造上表現できない。本ファイルは
-//! 現行の公開入口が `add_gelu_tanh` を含むモデルを `Unsupported` で拒否しパラメータを変えないこと、
-//! および層判別に使う `Module::as_gelu` が `Gelu` でだけ true になること（`GeluTanh` を GELU と
-//! 取り違えない前提）を固定する。
+//! # `gelu_tanh` は含めない（決定記録 §9）
+//! チェーンの種別選択子（`Activation`）に tanh 近似版は無く、構造上表現できない。現行の公開入口が
+//! `add_gelu_tanh` を含むモデルを `Unsupported` で拒否しパラメータを変えないことと、層判別に使う
+//! `Module::as_gelu` が `Gelu` でだけ true になること（`GeluTanh` を GELU と取り違えない前提）を固定する。
 //!
 //! # 判定
 //! - CPU（CI で実行）: step ごとの loss と全パラメータの bit 一致（NaN のみクラス一致）。
 //! - CUDA（`#[ignore]`・実機）: `Cmp::BitExact` を既定とし、実機で bit 不一致を記録した構成だけ
 //!   `Cmp::BitOrComposite`（bit 一致、または不一致要素がすべて REQ-2 統一複合判定に合格。判定式・定数は不変）
-//!   へ切り替える（#4369 の方針）。実測は RTX 3060（sm_86）で、GB10 は未実測。
-//! - Metal（`#[ignore]`・実機）: 部品は #4522 で実装済み。Tape 参照と突き合わせ、既定は bit 一致。Mac で
-//!   bit 不一致を実測して記録した（機材, 構成）だけ REQ-2 統一複合判定（全量合格が必須。#4371 の
-//!   `METAL_REQ2_MEASURED`・`Cmp::Tally`）へ切り替える（#4576・所有者決定 2026-11-28。判定式・tolerance は不変）。
-//!
-//! 成否の記録は `docs/compat-gpu-fit-entry-decision.md` §10（#4372）。
+//!   へ切り替える。実測は RTX 3060（sm_86）で、GB10 は未実測。
+//! - Metal（`#[ignore]`・実機）: Tape 参照と突き合わせ、既定は bit 一致。Mac で bit 不一致を実測して記録した
+//!   （機材, 構成）だけ REQ-2 統一複合判定（全量合格が必須。#4371 の `METAL_REQ2_MEASURED`・`Cmp::Tally`）へ
+//!   切り替える（判定式・tolerance は不変）。
 
 #[cfg(target_os = "macos")]
 use super::train_step_chain_activation_tests_4371::Verdicts;
@@ -307,8 +305,7 @@ mod cuda {
 mod metal {
     use super::*;
 
-    /// Metal の GELU 部品（#4522）を Tape 参照と突き合わせる。判定は構成ごとに決める（#4576・所有者決定
-    /// 2026-11-28）。実測して記録した（機材, 構成）だけ REQ-2 統一複合判定（全量合格が必須）、GELU 自体は
+    /// Metal の GELU 部品を Tape 参照と突き合わせる。判定は構成ごとに決める。実測して記録した（機材, 構成）だけ REQ-2 統一複合判定（全量合格が必須）、GELU 自体は
     /// bit 一致のまま。REQ-2 にした構成は、CE の部品（`exp`／`log`。#4365）または Sigmoid（Tape が macOS の
     /// `expf` を使う）が原因で、GELU の差ではない。tolerance・判定式は不変。
     const CMP: Cmp = Cmp::Tally;

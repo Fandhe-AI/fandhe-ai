@@ -1,31 +1,20 @@
-//! バッチ行列積（`Var::matmul` の rank≥2・バッチ次元 NumPy 互換
-//! ブロードキャスト対応。イシュー #1715。親 #1600。spec REQ-9
-//! 2026-09-12 追記 Tier 1「バッチ行列積」）の facade 到達経路（既存
-//! `Var` 再エクスポート経由。新規 `pub use`／`pub fn` は追加していない）
-//! の受け入れ条件対応テスト（`shape_ops_backend_parity.rs` と同型）。
+//! バッチ行列積（`Var::matmul` の rank≥2・バッチ次元 NumPy 互換ブロードキャスト対応）の facade 到達経路
+//! （既存 `Var` 再エクスポート経由。新規 `pub use`／`pub fn` は追加していない）の受け入れ条件対応テスト
+//! （`shape_ops_backend_parity.rs` と同型。spec REQ-9 Tier 1「バッチ行列積」）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps::gemm_batched`
-//!   オーバーライド経由）と `fandhe_ai_autodiff::Tape::new()`
-//!   （`NaiveOps`。`BackendOps::gemm_batched` の既定合成実装経由）で
-//!   rank≥3 `matmul` の forward／backward を REQ-2 統一複合判定で
-//!   突き合わせる。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の同経路を CPU tape
-//!   と `assert_parity` で比較する。CUDA は #1716 で
-//!   `CudaBackendOps::gemm_batched`／`gemm_batched_fp32_strict`
-//!   専用オーバーライド（デバイス常駐バッチループ経路
-//!   `CudaGemm::run_tiled_f32_batched`）を実装済み（forward・backward
-//!   （rank≥3 `matmul_vjp` が呼ぶ `gemm_batched_fp32_strict` 経由）
-//!   とも本ファイルの `#[ignore]` テストで検証する。数値契約・追加の
-//!   形状網羅は `crates/backend-cuda/tests/gemm_batched_parity.rs`
-//!   を参照）。Metal も #1717 で
-//!   `MetalBackendOps::gemm_batched`／`gemm_batched_fp32_strict`
-//!   専用オーバーライド（encode-only バッチループ・1 回同期）が
-//!   入ったため、forward に加え backward（VJP の転置 view 入力経由）
-//!   も検証する。CUDA・Metal いずれも GEMM カーネルが per-batch 経路
-//!   と異なるため bit 同一は主張しない（REQ-2 統一複合判定）。
-//!   実機実測は本エージェント実行環境に CUDA／Apple Silicon 実機が
-//!   ないため未実施のまま該当セッションへ申し送る。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps::gemm_batched` オーバーライド経由）と
+//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。`BackendOps::gemm_batched` の既定合成実装経由）で
+//!   rank≥3 `matmul` の forward／backward を REQ-2 統一複合判定で突き合わせる。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／`tape_for(Device::Cuda(0))`
+//!   の同経路を CPU tape と `assert_parity` で比較する。CUDA は
+//!   `CudaBackendOps::gemm_batched`／`gemm_batched_fp32_strict` 専用オーバーライド
+//!   （デバイス常駐バッチループ経路 `CudaGemm::run_tiled_f32_batched`）を使い、forward・backward
+//!   （rank≥3 `matmul_vjp` が呼ぶ `gemm_batched_fp32_strict` 経由）とも本ファイルの `#[ignore]` テストで
+//!   検証する。数値契約・追加の形状網羅は `crates/backend-cuda/tests/gemm_batched_parity.rs` を参照。
+//!   Metal も `MetalBackendOps::gemm_batched`／`gemm_batched_fp32_strict` 専用オーバーライド
+//!   （encode-only バッチループ・1 回同期）を使うため、forward に加え backward（VJP の転置 view 入力経由）
+//!   も検証する。CUDA・Metal いずれも GEMM カーネルが per-batch 経路と異なるため bit 同一は主張しない
+//!   （REQ-2 統一複合判定）。実機実測は CUDA／Apple Silicon 実機のない環境では未実施のため、該当セッションへ申し送る。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;

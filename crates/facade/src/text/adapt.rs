@@ -3,8 +3,8 @@
 //! 役割: 標準化（`standardize`）→ 分割（`split`）→ n-gram（`ngram`）の結果を
 //! 数え、「頻度の降順、同頻度はバイト列の辞書順（昇順）」で並べた語彙を
 //! `Vocabulary::from_tokens` へ渡して作る（設計記録
-//! `docs/facade-text-vectorization-design.md` §3）。呼び出し元は後続の transform
-//! （#2902）と、公開の `TextVectorization::adapt`（`vectorization`。設計記録 §16.4）。構築経路は `from_tokens` の
+//! `docs/facade-text-vectorization-design.md` §3）。呼び出し元は transform
+//! と、公開の `TextVectorization::adapt`（`vectorization`。設計記録 §16.4）。構築経路は `from_tokens` の
 //! 1 本に保ち、検査を飛ばすコンストラクタは作らない。
 //!
 //! 決定性: 集計は `HashMap` だが、反復順には依存せず全体をソートして並びを確定する。

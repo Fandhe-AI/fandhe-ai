@@ -126,8 +126,8 @@ fn resident_grads_to_host_weight_matches_matmul_reference_fma() {
 /// `bound.trainable_grads`）と一致することを検証する（2 層モデル。
 /// `device_param_store_train.rs::build_model` と同型）。
 ///
-/// **weight slot・bias slot とも bit 完全一致**（2026-09-12 ユーザー
-/// 承認 A・PR #1659 最終形）: `SequentialVars::forward`（host_model
+/// **weight slot・bias slot とも bit 完全一致**:
+/// `SequentialVars::forward`（host_model
 /// 側）は次層が `ReLU` の場合のみ `Op::LinearAct` へ融合し、出力層
 /// （次層なし）は非融合の `LinearVars::forward`（`Var::add` =
 /// `Op::Add`）を使う。一方 `forward_resident`（device_model 側）は常に
@@ -196,7 +196,7 @@ fn param_grads_to_host_matches_host_only_path_two_layer() {
             // `LinearVars::forward`（`Op::Add` の VJP）、device_model 側は
             // 常に `Op::LinearResident` を経由するが、両者の bias 縮約は
             // いずれも `grad::reduce_bias_grad`（`f64` 逐次和。`Op::Add`
-            // への横展開は PR #1659）に統一されており、Metal の resident
+            // へも横展開済み）に統一されており、Metal の resident
             // 経路（`gemm_bias_grad_reduce_f32`。binary64 加算の 64bit
             // 整数エミュレーション）もホストと bit 完全一致する契約の
             // ため、weight と同じく bit 完全一致で検証する（`+0.0`／

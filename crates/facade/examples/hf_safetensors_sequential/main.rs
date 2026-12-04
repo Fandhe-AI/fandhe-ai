@@ -1,19 +1,13 @@
-//! HF（PyTorch）レイアウトの safetensors から `compat::Sequential` を
-//! 復元する example（イシュー #2080・親 #2059）。
+//! HF（PyTorch）レイアウトの safetensors から `compat::Sequential` を復元する example。
 //!
-//! `docs/huggingface-safetensors-interop-guide.md` の一次ソース
-//! （`inference.rs` ↔ `site/examples/inference.md` と同じ慣習。
-//! `.claude/rules/code-comment-style.md`）。ガイドのコード片は本ファイル
-//! からの抜粋であり、doc 自身のコードブロックはコンパイル検査の対象
-//! ではない——本 example の実行成功
-//! （`cargo run -p fandhe-ai --example hf_safetensors_sequential`）が
-//! ガイドの受け入れ条件を担保する。
+//! `docs/huggingface-safetensors-interop-guide.md` の一次ソース（`inference.rs` ↔
+//! `site/examples/inference.md` と同じ慣習。`.claude/rules/code-comment-style.md`）。ガイドのコード片は
+//! 本ファイルからの抜粋であり、doc 自身のコードブロックはコンパイル検査の対象ではない——本 example の
+//! 実行成功（`cargo run -p fandhe-ai --example hf_safetensors_sequential`）がガイドの受け入れ条件を担保する。
 //!
-//! オフライン・決定的（ネットワーク接続なし・`manual_seed` 固定）。
-//! 実 HF ハブからのダウンロードは行わない——PyTorch が保存する
-//! `nn.TransformerEncoderLayer` 形式の safetensors を、fandhe
-//! `Sequential`（`Embedding → TransformerEncoderLayer`）から**合成**
-//! してから読み戻す（`convert.rs` の役割）。
+//! オフライン・決定的（ネットワーク接続なし・`manual_seed` 固定）。実 HF ハブからのダウンロードは行わない——
+//! PyTorch が保存する `nn.TransformerEncoderLayer` 形式の safetensors を、fandhe
+//! `Sequential`（`Embedding → TransformerEncoderLayer`）から**合成**してから読み戻す（`convert.rs` の役割）。
 //!
 //! 実行する 3 経路:
 //! 1. `load_safetensors_f32(path)` によるロード＋`require_keys` 全件検査

@@ -1,5 +1,4 @@
-//! `Var::conv2d`（im2col＋GEMM。イシュー #1764・設計 `docs/conv-ops-
-//! design.md`）の facade 到達経路（既存 `Var` 再エクスポート経由。
+//! `Var::conv2d`（im2col＋GEMM。設計 `docs/conv-ops-design.md`）の facade 到達経路（既存 `Var` 再エクスポート経由。
 //! 新規 `pub use`／`pub fn` は追加していない）の受け入れ条件対応
 //! テスト（`constant_pad_backend_parity.rs` と同型）。
 //!
@@ -12,7 +11,7 @@
 //! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
 //!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の経路を CPU tape
 //!   と `assert_parity`（REQ-2 複合判定。GEMM 由来の差を許容）で比較
-//!   する。CUDA（イシュー #1766）・Metal（イシュー #1768）とも
+//!   する。CUDA・Metal とも
 //!   `im2col`／`col2im` を override 済み（bit 完全一致契約は不変）だが
 //!   `conv2d` 自身は override しないため「GPU im2col → GPU GEMM →
 //!   GPU add」の段階的合成のうち GEMM 段のみが CPU 参照実装と
@@ -84,8 +83,7 @@ fn contiguous_slice(t: &Tensor<f32>) -> Vec<f32> {
 /// `data` の全要素の `to_bits()` を FNV-1a 相当で fold した診断用
 /// チェックサムを `<label>.fold_bits=<hex>` 形式で 1 行出力する
 /// （`nn_conv_backend_parity.rs::print_fold_bits`・
-/// `mse_backward_bench.rs::fold_bits` と同一の FNV-1a fold。PR #1882
-/// レビュー指摘: 実機ランブックの run-to-run 決定性チェック
+/// `mse_backward_bench.rs::fold_bits` と同一の FNV-1a fold。実機ランブックの run-to-run 決定性チェック
 /// 〈`docs/perf/logs/conv-realdevice-1771/README.md` 事前登録判定
 /// 規則 4)〉が `bits=`／`fold_bits=` 行を `grep` で抽出して 2 回起動
 /// を `diff` する設計のため、抽出対象の行が 1 件も無いと空の抽出

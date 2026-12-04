@@ -1,4 +1,4 @@
-//! `fandhe_ai::optim`（AMP。イシュー #1625・#1721・本イシュー #1722）
+//! `fandhe_ai::optim`（AMP）
 //! のみを損失スケーリング面として使う学習ループ統合テスト。
 //!
 //! **本ファイルは `fandhe_ai` と `bench_harness::rng` 以外を import しない**

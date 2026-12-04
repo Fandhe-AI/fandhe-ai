@@ -1,8 +1,8 @@
-//! facade 版 forward hook ラッパー `ForwardHooked`（イシュー #2587・親 #2584）。
+//! facade 版 forward hook ラッパー `ForwardHooked`。
 //!
 //! 役割: facade 独自の [`crate::nn::Module`] 実装を包み、`forward` 完了直後に
 //! 観察専用 hook（PyTorch `register_forward_hook` 相当）を 1 回呼ぶ。autodiff 側
-//! `nn::ForwardHooked`（#2586）は autodiff `Module` 専用で、facade 利用者の層は
+//! `nn::ForwardHooked` は autodiff `Module` 専用で、facade 利用者の層は
 //! 生の `fandhe_ai_autodiff::Tape` を名指せず直接は包めないため、本型が橋渡しをする
 //! （`docs/autodiff-forward-backward-hooks-design.md` §14.4 P5／P5′・§18）。
 //!

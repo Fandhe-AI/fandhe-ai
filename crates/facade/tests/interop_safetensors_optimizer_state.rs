@@ -1,15 +1,12 @@
-//! optimizer state_dict（イシュー #2174・親 #2131）と facade の
-//! safetensors 入出力（[`fandhe_ai::interop::safetensors`]）を組み合わせた
-//! 統合テスト。
+//! optimizer state_dict と facade の safetensors 入出力（[`fandhe_ai::interop::safetensors`]）を
+//! 組み合わせた統合テスト。
 //!
-//! `OptimizerStateDict` は #2556 で `fandhe_ai::optim` へ公開済み
-//! （facade だけを import する版は `optim_state_dict_facade.rs`。本ファイルは
-//! 公開前から内部クレートの型を直接 import する構成のまま残している）。
+//! `OptimizerStateDict` は `fandhe_ai::optim` へ公開済み（facade だけを import する版は
+//! `optim_state_dict_facade.rs`。本ファイルは内部クレートの型を直接 import する構成）。
 //! `state_dict()` が返す `HashMap<String, Tensor<f32>>` 自体は facade の
 //! safetensors 入出力（純再エクスポート）へそのまま渡せる
 //! （`interop_safetensors_roundtrip.rs`・`compat_sequential_train.rs`
-//! と同じく、内部の 9 optimizer 型は `fandhe_ai_autodiff` から直接
-//! import する）。
+//! と同じく、内部の 9 optimizer 型は `fandhe_ai_autodiff` から直接 import する）。
 //!
 //! 1. 9 optimizer 全種で、`state_dict() → save_safetensors_f32_to_bytes
 //!    → load_safetensors_f32_from_bytes` の往復が全キー bit 完全一致
@@ -20,21 +17,19 @@
 //!    apply_parameters`。`compat_sequential_train.rs` と同一パターン）
 //!    を用いた「checkpoint からの再開軌跡が中断しない学習と一致する」
 //!    ことを、safetensors ファイル往復（`save_safetensors_f32`／
-//!    `load_safetensors_f32`。一時ファイル経由）で固定する（イシュー
-//!    #2174 受け入れ基準 4）。9 optimizer 全種の Sequential 結線は
+//!    `load_safetensors_f32`。一時ファイル経由）で固定する。
+//!    9 optimizer 全種の Sequential 結線は
 //!    `nn_optim_state_dict.rs::roundtrip_bit_exact_and_continues_
 //!    training_identically`（optimizer 直接操作・tensor 単位）が
 //!    すでに固定しているため、本ファイルでは safetensors ファイル
 //!    往復という別レイヤの契約に絞って代表 1 種で固定する（範囲の
-//!    判断は `docs/autodiff-optimizer-state-dict-decision.md` §6
-//!    参照）。
+//!    判断は `docs/autodiff-optimizer-state-dict-decision.md` §6 参照）。
 //!
 //! `Sequential::fit` 自体の再開は facade API の追加（承認事項。
 //! `docs/autodiff-optimizer-state-dict-decision.md` §5）が必要なため
 //! 対象外とする。`fit` と手動ループが同一であることは既存の
 //! `compat_sequential_train.rs::
-//! sequential_training_loop_matches_manual_loop_bit_exact` を根拠に
-//! 橋渡しする。
+//! sequential_training_loop_matches_manual_loop_bit_exact` を根拠に橋渡しする。
 //!
 //! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない。
 
