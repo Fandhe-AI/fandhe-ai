@@ -79,8 +79,8 @@ fn contiguous_slice(t: &Tensor<f32>) -> Vec<f32> {
 
 /// `data` の全要素の `to_bits()` を FNV-1a 相当で fold した診断用
 /// チェックサムを `<label>.fold_bits=<hex>` 形式で 1 行出力する
-/// （`conv2d_backend_parity.rs::print_fold_bits` と同型。PR #1882
-/// レビュー指摘: 実機ランブックの run-to-run 決定性チェック
+/// （`conv2d_backend_parity.rs::print_fold_bits` と同型。
+/// 実機ランブックの run-to-run 決定性チェック
 /// 〈`docs/perf/logs/conv-realdevice-1771/README.md` 事前登録判定
 /// 規則 4)〉が `bits=`／`fold_bits=` 行を `grep` で抽出して 2 回起動
 /// を `diff` する設計のため、抽出対象の行が 1 件も無いと空の抽出

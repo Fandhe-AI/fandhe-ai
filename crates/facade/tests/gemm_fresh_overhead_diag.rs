@@ -135,7 +135,7 @@ fn measure_p2_keep_alive(
     // を使う。P2 が計測したいのは「Tape drop によるホストバッファ解放の
     // 抑止」単独の効果であり、checksum 経路（to_vec() コピーの有無）を
     // P0 と揃えないと高速化要因が「C 保持」由来か「to_vec() コピー除去」
-    // 由来か切り分けられない（PR #973 レビュー指摘）。C の保持は
+    // 由来か切り分けられない。C の保持は
     // `c.to_tensor()`（`Arc<Storage>` の安価な clone）を別途
     // `keep_alive` へ退避することで行う（checksum 計算自体には使わない）。
     let checksum = checksum_var(&c);

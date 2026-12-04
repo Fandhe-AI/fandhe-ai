@@ -98,7 +98,7 @@ fn graph_capture_matches_eager_baseline_bit_identical_across_two_gpus() {
         );
     }
 
-    // codex-review P2 指摘対応（PR #1390 是正）: loss・パラメータ
+    // loss・パラメータ
     // だけでなく各 step の入力勾配（d(loss)/d(x)）も bit 同一性を検証
     // する（`train_on_cuda` doc コメント「各 step の入力勾配
     // d(loss)/d(x) を比較対象に加える理由」参照）。
@@ -171,7 +171,7 @@ fn graph_capture_matches_eager_baseline_bit_identical_across_two_gpus() {
         }
     }
 
-    // codex-review P2 指摘対応（PR #1390 再々修正）: 最終パラメータの
+    // 最終パラメータの
     // みならず、各 step 完了直後のパラメータも bit 同一性を検証する
     // （`train_on_cuda` doc コメント「各 step のパラメータをホストへ
     // 同期する理由」参照。最終値だけでは検出できない中間 step の

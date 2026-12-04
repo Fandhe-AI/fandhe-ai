@@ -454,7 +454,7 @@ class _Parser:
         重複キーを後勝ち（`result[key] = value` の素朴な上書き）で格納すると、
         同一マッピングに `runs-on: self-hosted` と `runs-on: ubuntu-latest` を
         この順で書くだけで禁止宣言が消え、検査が許容値しか見ない fail-open に
-        なる（PR #626 codex-review P0 指摘）。GitHub Actions 側がどちらの値を
+        なる。GitHub Actions 側がどちらの値を
         採用するかに依存せず、重複そのものを YamlSubsetError で違反側へ倒す。
         引用・エスケープ表記のキー（`"runs-on"` 等）は parse_key_token の時点で
         同一文字列へデコード済みのため、ここでの照合は walk の RUNNER_KEYS 照合と
@@ -649,8 +649,7 @@ class _Parser:
         ブロックシーケンス仕様）。旧実装は `-` 単独行を無条件に null item と
         みなし `parse_optional_nested_block` を呼ばずに return していたため、
         `-` 単独行の直後にインデントされたマッピングが続く正当な workflow
-        YAML を誤って fail-closed で拒否していた（Cursor Bugbot 指摘
-        876ad41b-460f-4686-8abc-0706148f93e4・PR #626）。`skip_inline_spaces`
+        YAML を誤って fail-closed で拒否していた。`skip_inline_spaces`
         は空白が無くても no-op のため、両ケースを同一分岐に統合して対称に
         扱う。
         """
@@ -758,8 +757,8 @@ class _Parser:
         おり、`_looks_like_mapping_key`（`- key: value` 圧縮記法の判別で既に
         使っている「次に `:` + 空白/改行/EOF が続くか」の先読み）を経由しない
         ため、この形のスカラー値が `parse_mapping_entry_into` 内で `':' が
-        見つかりません` として fail-closed 誤検知していた（cursor[bot] 指摘
-        review 4936370341・PR #626。`- ` 圧縮記法側は既に同じ先読みで判別済み
+        見つかりません` として fail-closed 誤検知していた
+        （`- ` 圧縮記法側は既に同じ先読みで判別済み
         だったため非対称だった）。`parse_inline_node` と同じ先読みロジックを
         ここでも使い、マッピングかスカラーかを事前に判別することで対称にする。
         """

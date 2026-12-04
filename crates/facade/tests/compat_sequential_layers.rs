@@ -375,7 +375,7 @@ fn transformer_encoder_predict_matches_forward_bit_exact() {
 
 #[test]
 fn transformer_encoder_bind_trainable_vars_and_grads_count_matches_trainable_parameters() {
-    // レビュー指摘の回帰ガード: `SequentialVars::trainable_vars`／
+    // 回帰ガード: `SequentialVars::trainable_vars`／
     // `trainable_grads` が `self.encoders`（`TransformerEncoderLayer`）
     // を収集していないと `bound.trainable_vars().len()` が 0 になり、
     // `trainable_parameters()`（`named_parameters` への汎用委譲。16

@@ -2769,7 +2769,7 @@ fn svd_degenerate_is_rejected_via_facade() {
     assert_create_graph_rejected("svd", &tape, &child, &loss);
 }
 
-// --- 重み勾配用の内部 Op（`ConvWeightGradHost`／`ConvWeightGradHost3d`）の孫テープ再生（イシュー #3812・Codex 指摘） ---
+// --- 重み勾配用の内部 Op（`ConvWeightGradHost`／`ConvWeightGradHost3d`）の孫テープ再生（イシュー #3812） ---
 //
 // 重みを `var_no_grad` で作る既存の `conv2d_create_graph_via_facade` 等は入力 `x` の勾配しか見ず、
 // 重み勾配用の内部 Op は通らない。ここでは重みも追跡対象にし、親→子（`cg.grad(&w)` が重み勾配 Op の出力）

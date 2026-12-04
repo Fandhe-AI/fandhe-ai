@@ -1474,7 +1474,7 @@ impl EmaCallback {
         }
         // 初期化済み（fit をまたぐ継続）: 最初の step で `update_named` が不一致を検出して
         // 拒否済みモデルに重み・optimizer 状態の変更を残さないよう、更新を伴わない
-        // 名前集合・shape の照合を fit 開始時に行う（codex 指摘・#2821）。
+        // 名前集合・shape の照合を fit 開始時に行う。
         if let Some(ema) = self.ema.as_ref() {
             let named = model.named_parameters();
             let expected = ema.shadow_parameters().len();
@@ -1925,7 +1925,7 @@ mod tests {
         ));
     }
 
-    // 不正な基準 lr（NaN・0・負値）は Err になり、基準 lr を保存せず、修正後の再呼び出しは新しい基準で成功する（#3059 Bugbot）。
+    // 不正な基準 lr（NaN・0・負値）は Err になり、基準 lr を保存せず、修正後の再呼び出しは新しい基準で成功する。
     #[test]
     fn swa_invalid_base_lr_is_not_stored() {
         let mut model = Sequential::new().add_linear(2, 1, 1).expect("test fixture");
