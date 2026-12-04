@@ -4,8 +4,7 @@
 `docs/perf/logs/dinput-skip-ab-3247/RULE.txt` の [判定] を機械的に適用する。
 `run_ab_dinput_skip_train.sh` が機体ごとに出す生ログ群（before/after の JSONL・digest ログ・
 負荷ゲートログ・env_info）を読み、セルごとに ADOPT / REJECT / undetermined を返す。
-手書きの判定表を作らないための単一ソース。寛容パース禁止（欠損・不正・件数不足は
-例外ではなく undetermined/REJECT へ明示的に落とす。握りつぶさない）。
+寛容パース禁止（欠損・不正・件数不足は例外ではなく undetermined/REJECT へ明示的に落とす）。
 
 セル: device ごとに reuse = 処置セル、fresh = ガードセル（LinearAct 経路。コード不変の対照）。
 各セルの before/after は各ちょうど 5 run。ratio = median(after)/median(before)、

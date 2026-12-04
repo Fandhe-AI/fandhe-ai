@@ -1,26 +1,23 @@
-"""PyTorch MPS f32 GEMM 計測スクリプト（#547・Phase D 完了時点再計測）。
+"""PyTorch MPS f32 GEMM 計測スクリプト。
 
 `crates/backend-metal/examples/gemm_bench.rs`（`MetalGemm::dispatch_auto`。
 1 ディスパッチごとに A・B アップロードと C readback を含む「転送込み」境界。
 `docs/perf/gemm-optimization-baseline.md` §2 系列 (b)）と同一実機・同一形状
 （M=N=K=512/1024/2048/4096）・同一決定的シード（`0xC0FFEE`）で計測し、
-実測値は `docs/perf/metal-gemm-dynamic-tile.md`「Phase D 完了時点再計測
-（#547）」節へ転記する運用とする。
+実測値は `docs/perf/metal-gemm-dynamic-tile.md` へ転記する運用とする。
 
-`scripts/bench/gemm_bench_torch_mps_f16.py`（#156・TASK-8.3b）の f32 版。
+`scripts/bench/gemm_bench_torch_mps_f16.py` の f32 版。
 プロトコル（warmup 20 回・計測 20 回・`time.perf_counter()` 中央値・
 `torch.mps.synchronize()` 同期）はそのまま踏襲する。**f32 側は
 `dispatch_auto` が転送込み境界のため、`docs/performance-targets.md` §4 の
 同期方式契約（ホスト転送を伴わない完了待ち）を単独では満たさない。よって
 本スクリプトによる対 MPS f32 比は計測境界差の注記付き参考値とし、REQ-8 の
 分母・分子には使わない**（`docs/perf/gemm-optimization-baseline.md` §2
-「基準系列の決定」参照。§4 準拠の f32 prepared 入口整備・確定計測は
-Phase F の #572 のスコープ）。
+「基準系列の決定」参照。§4 準拠の f32 prepared 入口整備・確定計測は #572）。
 
 本リポジトリの依存ポリシー（`.claude/rules/deps-policy.md`）は PyTorch を
-許容依存 8 区分に含めない。本スクリプトはリポジトリの `Cargo.toml`／
-`Cargo.lock` に影響しない実機側の一時的な計測手段であり、`workspace` の
-依存追加ではない（`gemm_bench_torch_mps_f16.py` と同じ位置づけ）。
+許容依存 8 区分に含めない。本スクリプトは `Cargo.toml`／`Cargo.lock` に
+影響しない実機側の一時的な計測手段である（`gemm_bench_torch_mps_f16.py` と同じ位置づけ）。
 
 ## 実行前準備（macOS・Apple Silicon 実機）
 

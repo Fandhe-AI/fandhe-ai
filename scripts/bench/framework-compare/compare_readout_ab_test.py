@@ -57,10 +57,9 @@ def _rec(
         "warmup": 20,
         "iters": 20,
         "mode": mode,
-        # イシュー #1477 P1（PR #1493 codex-review 指摘）: `evaluate_cell`
-        # が parity を見ない問題の回帰テスト用に既定 0 fail を付与する
-        # （`bench-fandhe` が emit する `parity_fail_count` フラットキーと
-        # 同型。`parity_fail_count=None` で意図的にキー省略できる）。
+        # parity の回帰テスト用に既定 0 fail を付与する（`bench-fandhe` が emit する
+        # `parity_fail_count` フラットキーと同型。`parity_fail_count=None` で
+        # 意図的にキー省略できる）。
         "parity_fail_count": parity_fail_count,
     }
     if parity_fail_count is None:
@@ -208,8 +207,7 @@ class LoadRowsTest(unittest.TestCase):
             os.unlink(path)
 
     def test_size_set_filters_out_of_gate_sizes_without_warning(self):
-        """cursor (Bugbot) 指摘（PR #1493 未解決スレッド 2）の回帰確認:
-        `--sizes` によるサブセット選別で対象外になった行は、型・値域上は
+        """`--sizes` によるサブセット選別で対象外になった行は、型・値域上は
         妥当な正当行であるため warning を出さずに静かに除外されなければ
         ならない（warning は `main()` の exit 3 fail-closed 方針に直結し、
         要求したサブセット計測そのものが不正入力扱いされてはいけない）。
@@ -312,9 +310,8 @@ class OverallVerdictTest(unittest.TestCase):
         self.assertTrue(verdict.startswith("undetermined"))
 
     def test_entirely_absent_required_cell_yields_undetermined_not_adopt(self):
-        """codex-review 指摘（PR #1493 P1）: 必須 6 セルのうち 1 セルが
-        丸ごと欠測（対応する行が 1 件も無い）場合でも、存在する 5 セルが
-        全て非後退なら ADOPT になってしまっていた問題の回帰テスト。
+        """必須 6 セルのうち 1 セルが丸ごと欠測（対応する行が 1 件も無い）
+        場合は、存在する 5 セルが全て非後退でも ADOPT にならない。
         """
         rows = _gate_rows(ratio=0.8)
         # size=4096, mode=reuse セルの行を丸ごと除去する（`_five_cell`
@@ -335,10 +332,8 @@ class OverallVerdictTest(unittest.TestCase):
         )
 
     def test_parity_fail_count_positive_yields_reject_even_if_faster(self):
-        """codex-review 指摘（PR #1493 P1／Cursor Bugbot Medium）:
-        `evaluate_cell` は checksum・所要時間のみを見て parity を検証
-        しないため、`parity_fail_count` が正の行があっても ADOPT に
-        なりうる問題の回帰テスト。
+        """`parity_fail_count` が正の行があれば、所要時間・checksum が
+        良好でも REJECT になる。
         """
         rows = _gate_rows(ratio=0.8)
         rows = [
@@ -361,10 +356,8 @@ class OverallVerdictTest(unittest.TestCase):
         )
 
     def test_parity_fail_count_negative_yields_reject(self):
-        """codex-review 指摘（PR #1493 スレッド 2）: `parity_fail_count` が
-        負整数（例 `-1`）の行は `> 0` 判定のみでは素通りし「全行で parity
-        0 fail」契約に反して ADOPT になりうる。`!= 0` 判定で負整数も
-        fail 扱いになることの回帰テスト。
+        """`parity_fail_count` が負整数（例 `-1`）の行も、`!= 0` 判定で
+        「全行で parity 0 fail」契約に反する fail 扱いになる。
         """
         rows = _gate_rows(ratio=0.8)
         rows = [
@@ -445,10 +438,9 @@ class MainTest(unittest.TestCase):
             os.unlink(path)
 
     def test_main_returns_nonzero_and_undetermined_on_missing_required_cell(self):
-        """codex-review 指摘（PR #1493 P1）: 6 セル中 1 セル（例: 1024/
-        reuse のみ）が丸ごと欠測していても `main()` が ADOPT・終了コード
-        0 を返してはならない回帰テスト（`--sizes gate` 既定・入力に
-        size=4096, mode=reuse セルの行を含めない）。
+        """6 セル中 1 セルが丸ごと欠測していても `main()` が ADOPT・終了コード
+        0 を返さない（`--sizes gate` 既定・入力に size=4096, mode=reuse
+        セルの行を含めない）。
         """
         rows = _gate_rows(ratio=0.8)
         rows = [

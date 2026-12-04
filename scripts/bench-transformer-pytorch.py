@@ -1,42 +1,29 @@
 #!/usr/bin/env python3
-"""TASK-8.3a（イシュー #155）: Transformer 複合ワークロード PyTorch 側ベースライン計測。
+"""Transformer 複合ワークロードの PyTorch 側ベースライン計測。
 
 `crates/bench-harness/tests/transformer_workload.rs`（Rust 側・自作コア経路）と
 同一形状・同一計測プロトコルで計測し、対 PyTorch 比の算出根拠を得る
 （`docs/perf/transformer-workload-measurement.md` 参照）。
 
-## 形状（PoC-8 定義。PoC-5 流用）
+## 形状
 
 d_model=512, n_heads=8, d_ff=2048, batch=8, seq_len=128, num_layers=1,
 activation=gelu, norm_first=False（post-norm）, layer_norm_eps=1e-5
 
-## PoC-5 先例からの変更点
+## 計測プロトコル
 
-`docs/spec/03-poc/poc-5-performance/code/pytorch/transformer_block_bench_torch.py`
-（読み取り参照のみ。`docs/spec/` は編集しない）を土台に、TASK-8.1 計測プロトコル
-（warmup 20 回以上・計測 20 回以上・中央値／Q1・Q3 記録・決定的シード・
-device 対応の完了待ち同期）へ合わせて新規作成した:
+- warmup/reps は 20 回以上（既定 20/20）、中央値と Q1・Q3 を記録する
+- `torch.manual_seed` で決定的にシードを固定する
+- `dropout=0.0`（Rust 側 forward に dropout 相当の処理が無いため計測経路を揃える）
+- device は `cpu`/`cuda`/`mps` から選び、device ごとに完了待ち同期する
+- 出力は JSON（`bench_harness::BenchReport` と同形の median_secs/q1_secs/q3_secs）
 
-- warmup/reps を PoC-5 の 10/10 から 20/20 以上（既定 20/20）へ引き上げ
-- `torch.manual_seed` による決定的シード固定を追加（PoC-5 は `torch.randn` に
-  シード指定なし。bench-harness 側の `Xorshift64Star` 決定的シードとの整合方針に合わせる）
-- `dropout=0.1` を `0.0` に変更（`nn.Module.eval()` で無効化はされるが、Rust 側
-  forward 実装に dropout 相当の処理が存在しないため計測経路を完全に一致させる）
-- device を `cpu`/`cuda`/`mps` から選択可能にし、device ごとの完了待ち同期
-  （`torch.cuda.synchronize()`／`torch.mps.synchronize()`）を追加
-- 出力を `docs/perf/cuda-tensor-core-measurement.md` 系の実測記録と揃うよう
-  JSON（`bench_harness::BenchReport` と同形の median_secs/q1_secs/q3_secs）に変更
+## 使用バージョン・セキュリティ
 
-## 使用バージョン
-
-PyTorch 2.13.0（`docs/spec/04-requirements.md` REQ-8 表と同一バージョンを明記する）。
-本スクリプトはリポジトリの Cargo 依存には一切影響しない（計測専用の一時 Python
-環境で実行する想定。`deps-policy.md` の対象外。venv・wheel はコミットしない）。
-
-## セキュリティ（OWASP A03）
-
-外部入力は `argparse` の限定的な引数（device・warmup・iters・出力パス）のみを
-受け取り、シェル展開・`eval`・`os.system` を一切使わない。
+PyTorch 2.13.0（`docs/spec/04-requirements.md` REQ-8 表と同一）。Cargo 依存には
+影響しない（計測専用の一時 Python 環境で実行する。venv・wheel はコミットしない）。
+外部入力は `argparse` の引数（device・warmup・iters・出力パス）のみで、
+シェル展開・`eval`・`os.system` を使わない（OWASP A03）。
 """
 
 from __future__ import annotations
@@ -59,22 +46,12 @@ SEED = 155_083  # Rust 側（bench-harness の SEED 定数）とイシュー番�
 
 
 def median_q1_q3(samples: list[float]) -> tuple[float, float, float]:
-    """`bench_harness::stats::median_q1_q3`（`crates/bench-harness/src/stats.rs`）と
-    同じ分位点定義。
+    """`bench_harness::stats::median_q1_q3`（`crates/bench-harness/src/stats.rs`）と同じ分位点定義。
 
     ソート後、`idx = round(p * (n - 1))`（`p = 0.5/0.25/0.75`）番目の要素をそのまま
-    採用する（線形補間なし・区間の中央値の平均でもない）。PR #345 レビュー
-    （Bugbot 指摘）で、以前の実装（下半分・上半分それぞれの中央値を平均する
-    median-of-halves 方式）が `bench_harness::stats::median_q1_q3` の実際の定義と
-    一致していないと判明したため修正した。`round` は Python 標準の
-    round-half-to-even ではなく Rust `f64::round`（round-half-away-from-zero）と
-    同じ丸めが必要である。`p * (n - 1)` がちょうど `.5` に当たる（タイになる）
-    ケースは珍しくない: 例えば `p=0.5` かつ `n` が偶数のとき `n-1` は奇数となり
-    `(n-1)/2` は必ず `.5` タイになる（本ベンチマークの `n=20` もこのケース。
-    `idx=9.5` で `round-half-to-even` なら 10、`round-half-away-from-zero` でも
-    10 のため今回のサンプルでは両者が偶然一致するが、`n=10` 等では 4 対 5 に
-    分岐する）。境界ケースを取りこぼさないよう `math.floor(x + 0.5)` で明示的に
-    round-half-away-from-zero を実装する。
+    採用する（線形補間なし）。`round` は Rust `f64::round`（round-half-away-from-zero）と
+    同じ丸めが必要で、Python 標準の round-half-to-even は `n=10` 等で 4 と 5 に分岐する。
+    そのため `math.floor(x + 0.5)` で明示的に実装する。
     """
     import math
 

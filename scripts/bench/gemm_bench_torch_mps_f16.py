@@ -1,4 +1,4 @@
-"""PyTorch MPS f16 GEMM ベースライン計測スクリプト（TASK-8.3b・#156）。
+"""PyTorch MPS f16 GEMM ベースライン計測スクリプト。
 
 REQ-8 性能下限表「Metal f16 対 PyTorch MPS f16」の分母（同一実機上で
 PyTorch とのみ比較する方針。REQ-8 v2）を計測する。
@@ -9,10 +9,8 @@ PyTorch とのみ比較する方針。REQ-8 v2）を計測する。
 計測し、実測値は `docs/perf/metal-f16-vs-mps-f16.md` へ転記する運用とする。
 
 本リポジトリの依存ポリシー（`.claude/rules/deps-policy.md`）は PyTorch を
-許容依存 8 区分に含めない。本スクリプトはリポジトリの `Cargo.toml`／
-`Cargo.lock` に影響しない実機側の一時的な計測手段であり、`workspace` の
-依存追加ではない（PoC-v2-4 の `code/pytorch/gemm_bench_torch_mps.py` と
-同じ位置づけ。実装計画 §3.6 の判断）。
+許容依存 8 区分に含めない。本スクリプトは `Cargo.toml`／`Cargo.lock` に
+影響しない実機側の一時的な計測手段である。
 
 ## 実行前準備（macOS・Apple Silicon 実機）
 
@@ -77,7 +75,7 @@ def measure(device: torch.device, size: int) -> float:
     `c_buf` をループ外で確保しディスパッチと完了待ちのみを計測するため、
     PyTorch 側で `torch.matmul(a, b)` の戻り値生成（毎回の新規テンソル
     割り当て）を計測に含めると同一同期境界の契約が崩れ、Metal/PyTorch 比が
-    不当に高く出て REQ-8 の下限決定を誤らせる（#346 codex-review 指摘）。
+    不当に高く出て REQ-8 の下限決定を誤らせる。
     `torch.matmul` ではなく 2 次元専用の `torch.mm` を使う理由: 本スクリプトの
     入力 `a`／`b` は常に正方 2 次元行列であり、`torch.matmul` の `out=` は
     次元・ブロードキャストの組み合わせによって MPS backend 側の `out=`

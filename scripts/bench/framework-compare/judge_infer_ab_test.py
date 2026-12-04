@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`judge_infer_ab.py` の単体テスト（イシュー #1580）。
+"""`judge_infer_ab.py` の単体テスト。
 
 `compare_readout_ab_test.py` と同じ方式（ファイルパス指定 import・
 tempfile への合成 JSONL 書き出し）。CI（`ci.yml` の `deps-forbidden`
@@ -16,11 +16,10 @@ tempfile への合成 JSONL 書き出し）。CI（`ci.yml` の `deps-forbidden`
 - `mode=fresh`（対照）の後退は終了コードへ影響しない。
 - `framework != "fandhe-ai"`／`device != "metal"`／`task != "infer"` の行は
   判定対象から除外する。
-- 空行以外の JSON 解析失敗（破損した計測行）、またはデコードには
-  成功したがトップレベルが JSON object でない行（`null`／`[]`／数値等）
-  が 1 件でも混在すれば、正常な行が `--rounds` 件残っていても判定全体が
-  undetermined・終了コード 2 になる（空行のみは従来どおり読み飛ばして
-  許容する）。
+- 空行以外の JSON 解析失敗、またはデコードには成功したがトップレベルが
+  JSON object でない行（`null`／`[]`／数値等）が 1 件でも混在すれば、
+  正常な行が `--rounds` 件残っていても判定全体が undetermined・終了コード 2
+  になる（空行のみは読み飛ばして許容する）。
 """
 
 import importlib.util
@@ -137,7 +136,7 @@ class JudgeInferAbTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
     def test_undetermined_when_checksum_missing_on_both_sides(self):
-        """codex-review 指摘: `checksum` が両腕とも欠落（`None`）のとき
+        """`checksum` が両腕とも欠落（`None`）のとき
         `None == None` を「完全一致」と誤判定せず、undetermined に倒す。"""
         before = [_rec("reuse", 0.010, checksum=None) for _ in range(5)]
         after = [_rec("reuse", 0.008, checksum=None) for _ in range(5)]
@@ -169,8 +168,8 @@ class JudgeInferAbTest(unittest.TestCase):
         self.assertEqual(code, 2, out)
 
     def test_undetermined_when_median_s_is_infinite(self):
-        """codex-review 指摘: `median_s` が +Infinity のとき ratio=0 に
-        より非後退が成立してしまい ADOPT へ誤って倒れるのを防ぐ。"""
+        """`median_s` が +Infinity のとき ratio=0 により非後退が成立して
+        ADOPT へ誤って倒れるのを防ぐ。"""
         before = [_rec("reuse", float("inf"), checksum=1.5) for _ in range(5)]
         after = [_rec("reuse", 0.008, checksum=1.5) for _ in range(5)]
         code, out = self._run(before, after)
@@ -184,7 +183,7 @@ class JudgeInferAbTest(unittest.TestCase):
         self.assertEqual(code, 2, out)
 
     def test_undetermined_when_checksum_is_string(self):
-        """codex-review 指摘: `checksum` が None 以外の非数値（文字列・
+        """`checksum` が None 以外の非数値（文字列・
         空配列等）でも「一致」として ADOPT に採用されてしまうのを防ぐ。"""
         before = [_rec("reuse", 0.010, checksum="1.5") for _ in range(5)]
         after = [_rec("reuse", 0.008, checksum="1.5") for _ in range(5)]
@@ -199,7 +198,7 @@ class JudgeInferAbTest(unittest.TestCase):
         self.assertEqual(code, 2, out)
 
     def test_undetermined_when_warmup_missing_on_both_sides(self):
-        """codex-review 指摘: `warmup` が両腕とも欠落（`None`）のとき
+        """`warmup` が両腕とも欠落（`None`）のとき
         `{None} == {None}` を「一致」と誤判定せず undetermined に倒す。"""
         before = [_rec("reuse", 0.010, checksum=1.5) for _ in range(5)]
         after = [_rec("reuse", 0.008, checksum=1.5) for _ in range(5)]
@@ -231,7 +230,7 @@ class JudgeInferAbTest(unittest.TestCase):
         self.assertEqual(code, 2, out)
 
     def test_undetermined_when_checksum_is_infinite_on_both_sides(self):
-        """codex-review 指摘: checksum が両腕とも `Infinity` で埋まって
+        """checksum が両腕とも `Infinity` で埋まって
         いると、数値型検査だけでは一致（`inf == inf`）とみなされ、
         時間比が閾値以下なら ADOPT へ倒れてしまう。`math.isfinite` に
         より非有限値を undetermined へ倒す。"""
@@ -256,7 +255,7 @@ class JudgeInferAbTest(unittest.TestCase):
         self.assertEqual(code, 2, out)
 
     def test_undetermined_when_checksum_is_out_of_range_literal_on_both_sides(self):
-        """codex-review 指摘: `json.loads` は `1e400` のような float の
+        """`json.loads` は `1e400` のような float の
         表現範囲を超える数値リテラルを `inf` として受理するため、この
         経路からも非有限 checksum に到達しうる。JSONL へ直接書き込んで
         `json.dumps` を経由せず `1e400` リテラルを再現する。"""
@@ -285,11 +284,9 @@ class JudgeInferAbTest(unittest.TestCase):
             self.assertIn("checksum", buf.getvalue())
 
     def test_undetermined_when_malformed_json_line_mixed_in(self):
-        """codex-review P0 指摘: 途中で切れた計測行（壊れた JSON）が
-        混在していても、正常な reuse 行が `--rounds` 件残っていれば
-        従来は黙って除外され ADOPT・終了コード 0 になり得た。壊れた行を
-        検出したら判定全体を undetermined（終了コード 2）へ倒し、行番号
-        付きの理由を報告する。"""
+        """途中で切れた計測行（壊れた JSON）が混在していれば、正常な reuse 行が
+        `--rounds` 件残っていても黙って除外せず、判定全体を undetermined
+        （終了コード 2）へ倒し、行番号付きの理由を報告する。"""
         with tempfile.TemporaryDirectory() as tdir:
             before_path = os.path.join(tdir, "before.jsonl")
             after_path = os.path.join(tdir, "after.jsonl")
@@ -332,13 +329,9 @@ class JudgeInferAbTest(unittest.TestCase):
             self.assertIn("ADOPT", buf.getvalue())
 
     def _run_with_appended_raw_line(self, raw_line):
-        """codex-review P2 指摘: JSONL の行が構文的には正しい JSON
-        （`json.loads` 自体は成功する）でも、トップレベルが `null`／
-        `[]`／数値等の非オブジェクト値だと、後続の `obj.get(...)` が
-        `AttributeError` で未捕捉のまま異常終了しうる。以下の共通
-        ヘルパーは、正常な reuse 行 5 件の末尾に `raw_line` を
-        そのまま追記した before.jsonl で `main` を実行し、
-        `(code, output)` を返す。"""
+        """正常な reuse 行 5 件の末尾に `raw_line`（`null`／`[]`／数値等の
+        非オブジェクト値など）をそのまま追記した before.jsonl で `main` を
+        実行し、`(code, output)` を返す。"""
         with tempfile.TemporaryDirectory() as tdir:
             before_path = os.path.join(tdir, "before.jsonl")
             after_path = os.path.join(tdir, "after.jsonl")

@@ -5,7 +5,7 @@
 # 入力は環境変数 BACKEND（cpu|cuda|metal。既定 cpu）・TRIALS（数値。既定 5）・
 # SIZE（peak-memory のみ数値。既定 4096）。Makefile 側は値を `export` して環境変数経由で
 # 渡す: make の $(VAR) 展開はレシピ本文へのテキスト置換であり、値に `"` や `;` 等の
-# シェル構文を含めるとコマンド注入が成立する（PR #360 codex-review P1）。本スクリプトは
+# シェル構文を含めるとコマンド注入が成立する。本スクリプトは
 # 環境変数をシェル変数として読み、許可リスト／数値のみを検証してから cargo へ二重引用符で
 # 渡す。実機限定の cuda／metal は実機でのみ使う。
 set -euo pipefail

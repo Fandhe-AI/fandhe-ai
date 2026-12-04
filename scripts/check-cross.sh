@@ -22,7 +22,7 @@ case "${1:-}" in
     cargo clippy -p fandhe-ai-backend-metal --lib --tests --locked --target aarch64-apple-darwin -- -D warnings
     ;;
   cpu-tests)
-    # イシュー #753（codex-review P2）: backend-cpu::gemm_blis::cache_params は
+    # backend-cpu::gemm_blis::cache_params は
     # #[cfg(test)] 限定で、内部の sysctl_ffi（cfg(target_os = "macos")）は Linux の通常
     # cargo test では到達しない。--tests で cfg(test) を有効にしたまま
     # aarch64-apple-darwin へクロス型検査する（criterion → alloca 回避は metal-tests と同じ）。
@@ -49,7 +49,7 @@ case "${1:-}" in
     # ターゲットでも型検査する（ci.yml の build ジョブと同一コマンド）。
     # aarch64-unknown-linux-gnu は ureq → native-tls の vendored OpenSSL が C のクロス
     # ビルド（aarch64-linux-gnu-gcc）を要し、クロス gcc 非搭載の環境では build script が
-    # 失敗するため本サブコマンドの対象外（2026-11-30 の所有者判断で現状維持・GB10 実機に委ねる。同 doc §6 に記録）。
+    # 失敗するため本サブコマンドの対象外（GB10 実機に委ねる。同 doc §6 に記録）。
     ensure_rust_target aarch64-apple-darwin
     cargo check -p fandhe-ai --lib --tests --locked --target aarch64-apple-darwin
     ;;
