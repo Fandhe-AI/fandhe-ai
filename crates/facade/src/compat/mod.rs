@@ -1,4 +1,4 @@
-//! numpy/Keras 慣習の互換 API 層（REQ-9・TASK-9.4・イシュー #411）。
+//! numpy/Keras 慣習の互換 API 層（REQ-9）。
 //!
 //! `autodiff` の自作コア（`Tape`/`Var`/`nn`）の上に薄いラッパーを被せ、
 //! Python 慣習寄りの入口を提供する。テンソル生成は [`array`]
@@ -84,7 +84,7 @@
 //!    `to_bytes` → `from_bytes` で書き出して読み直し、
 //!    [`input_names`](crate::interop::onnx::OnnxModel::input_names)／
 //!    [`output_names`](crate::interop::onnx::OnnxModel::output_names) で取った名前を使って
-//!    `run` の feed を組み、戻り値を引く（イシュー #4355）。ファイル I/O は使わない。
+//!    `run` の feed を組み、戻り値を引く。ファイル I/O は使わない。
 //!
 //! ```
 //! use std::collections::HashMap;
@@ -111,63 +111,41 @@
 //! # }
 //! ```
 //!
-//! **配置の確定履歴**: TASK-9.2a（#95）は本モジュールを `fandhe_ai_autodiff::compat`
-//! として確定していた（当時は 9 クレート構成で compat 専用クレートが
-//! 存在せず、`autodiff` 配下以外に置く選択肢がなかったため）。10 クレート
-//! 化（イシュー #52・`facade` の新設）を受け、TASK-9.3（#410）で
-//! composition root（`Device` → 具体 `BackendOps` の結線）が `facade` へ
-//! 一本化されたのに続き、TASK-9.4（本イシュー・#411）で compat 公開面も
-//! `fandhe_ai_autodiff::compat` から本モジュール（`fandhe_ai::compat`）へ移設した。
+//! **サポート境界**: `facade` が唯一のサポートされる公開 API 面であり、`tensor-core`／
+//! `autodiff`／`backend-*` は内部クレート（直接利用は非サポート）である。詳細・根拠は
+//! `docs/compat-api-scope.md` の「サポート境界」節を参照する。
 //!
-//! **サポート境界の明文化（TASK-9.4・REQ-9 の 2026-08-08 追記）**: `facade`
-//! が唯一のサポートされる公開 API 面であり、`tensor-core`／`autodiff`／
-//! `backend-*` は内部クレート（直接利用は非サポート）である。詳細・根拠は
-//! `docs/compat-api-scope.md` の「サポート境界」節を参照（`docs/spec/
-//! 04-requirements.md:209-210`・`05-tasks.md:322`）。
+//! **`predict_with_ops`（任意 `BackendOps` 注入経路）は公開面にない**（REQ-12「任意
+//! `BackendOps` 実装を注入できる公開 API を設けない」・`crates/facade/tests/api_surface.rs`
+//! の機械検査）。`Sequential::predict` は本クレートの [`crate::tape`]（既定 CPU・
+//! `CpuBackendOps`・融合有効）で `Tape` を構築して forward する。ops を明示的に選びたい
+//! 内部用途は `Sequential::forward`（`&fandhe_ai_autodiff::Tape` を受け取るだけで
+//! `BackendOps` は受け取らない）へ、呼び出し元が構築した `Tape` を渡す。
 //!
-//! **`predict_with_ops`（任意 `BackendOps` 注入経路）は本移設で公開面から
-//! 撤去した**（破壊的変更。REQ-12「任意 `BackendOps` 実装を注入できる
-//! 公開 API を設けない」・`crates/facade/tests/api_surface.rs` の機械検査と
-//! 整合させるため）。`Sequential::predict` は本クレートの [`crate::tape`]
-//! （既定 CPU・`CpuBackendOps`・融合有効）で `Tape` を構築して forward する
-//! （`docs/public-api-design.md:431`「facade 経由なら既定バックエンドが
-//! 透過的に効く」と整合）。ops を明示的に選びたい内部用途は
-//! `Sequential::forward`（`&fandhe_ai_autodiff::Tape` を受け取るだけで `BackendOps`
-//! は受け取らない）へ、呼び出し元が任意に構築した `Tape` を渡せば足りる。
+//! 互換レイヤ固有のロジックは本モジュールに隔離し、composition root
+//! （`crate::tape`/`crate::tape_for`）へ互換慣習を漏らさない（依存方向は `compat` →
+//! `crate`（composition root）／`autodiff`／`tensor_core` の一方向）。
 //!
-//! `lib.rs` クレート doc の「本クレート自体には互換レイヤ固有のロジック
-//! を持ち込まない」は、「compat 層は本モジュールに隔離し、composition
-//! root（`crate::tape`/`crate::tape_for`）へ互換慣習を漏らさない」という
-//! 境界記述として引き継ぐ（依存方向は `compat` → `crate`（composition
-//! root）／`autodiff`／`tensor_core` の一方向）。
+//! **対象範囲**（`docs/compat-api-scope.md` §1〜2）: レイヤーは `Sequential::add_*`
+//! （`sequential.rs` 冒頭・[`crate::compat::Sequential`] 参照）が対応する種類に限る
+//! （現在の集合の正は `sequential.rs` 冒頭と各 `add_*` の rustdoc）。次を提供する。
+//! - 学習: 勾配取得・パラメータ更新（`sequential.rs` 冒頭 doc・`SequentialVars` 参照）。
+//!   Keras 風（最小版）[`compile`](crate::compat::Sequential::compile)／
+//!   [`fit`](crate::compat::Sequential::fit)／
+//!   [`evaluate`](crate::compat::Sequential::evaluate)。
+//! - callbacks（[`crate::compat::EarlyStopping`]／[`crate::compat::ModelCheckpoint`]／
+//!   LR スケジューラ連携）・`validation_data`:
+//!   [`crate::compat::Sequential::fit_with_callbacks`]（`callbacks` モジュール）。
+//! - 分類 metrics（accuracy・precision・recall・F1・confusion matrix）:
+//!   [`crate::compat::Sequential::fit_with_metrics`]（`metrics` モジュール）。
+//! - 層構成ごとのディレクトリ保存・復元（[`crate::compat::save_model`]・
+//!   [`crate::compat::load_model`]・[`crate::compat::ModelIoError`]）: `add_*` の全層
+//!   （`add_module` の利用者定義層を除く）と、`compile`／`compile_with_amp` 済みの状態
+//!   （loss・optimizer 内部状態・AMP）に対応する（BatchNorm の running stats も保存・復元する
+//!   〈`num_batches_tracked` は非復元〉。旧世代ファイルの手動掃除・並行 save／load の
+//!   非サポート・fsync 非保証の契約は [`crate::compat::save_model`] の doc を参照）。
 //!
-//! **対象範囲**（`docs/compat-api-scope.md` §1〜2）: レイヤーは
-//! `Sequential::add_*`（`sequential.rs` 冒頭・[`crate::compat::
-//! Sequential`] 参照）が対応する種類に限る。当初の Linear・ReLU・
-//! Sigmoid・Tanh の 3 種限定は、`Dropout`（#1603）・Conv2d／Conv1d
-//! （#1770）・LayerNorm／RmsNorm／BatchNorm1d／BatchNorm2d／BatchNorm3d（#3820）／
-//! Embedding／MultiheadAttention（#1760・親 #1618）ほかを経て数十種へ拡張済み
-//! （現在の集合の正は `sequential.rs` 冒頭と各 `add_*` の rustdoc）。
-//! `Sequential` 経由の学習
-//! （勾配取得・パラメータ更新）は #294 で対応済み（`sequential.rs`
-//! 冒頭 doc・`SequentialVars` 参照）。Keras 風 `compile()`／`fit()`／
-//! `evaluate()` 最小版は [`crate::compat::Sequential::compile`]／
-//! [`crate::compat::Sequential::fit`]／[`crate::compat::Sequential::evaluate`]
-//! （イシュー #1761）で実装済み。callbacks
-//! （[`crate::compat::EarlyStopping`]／[`crate::compat::ModelCheckpoint`]／
-//! LR スケジューラ連携）・`validation_data` は
-//! [`crate::compat::Sequential::fit_with_callbacks`]（イシュー #1763・
-//! 親 #1618・`callbacks` モジュール）で実装済み。分類 metrics
-//! （accuracy・precision・recall・F1・confusion matrix）は
-//! [`crate::compat::Sequential::fit_with_metrics`]（イシュー #2072・
-//! 親 #2059・`metrics` モジュール）で実装済み。`DataLoader` を直接
-//! 受ける `fit` 入口は対象外のまま。層構成ごとのディレクトリ保存・復元
-//! （[`crate::compat::save_model`]・[`crate::compat::load_model`]・[`crate::compat::ModelIoError`]。イシュー #2369・親 #2362）は
-//! `add_*` の全層（`add_module` の利用者定義層を除く。イシュー #2370）と、`compile`／
-//! `compile_with_amp` 済みの状態（loss・optimizer 内部状態・AMP。#2372・#2373）に対応する
-//! （BatchNorm の running stats も保存・復元する〈`num_batches_tracked` は非復元。#2371〉。
-//! 旧世代ファイルの手動掃除・並行 save／load の非サポート・fsync 非保証の契約は
-//! [`crate::compat::save_model`] の doc を参照）。
+//! `DataLoader` を直接受ける `fit` 入口は対象外のままである。
 
 mod array;
 mod callbacks;
@@ -202,27 +180,19 @@ pub use training::{
     TrainStepOptimizer, TrainStepOutput, Verbosity,
 };
 
-/// `TryReserveError`（`Vec::try_reserve_exact` 等の確保失敗）を
-/// 非アロケーションなエラーへ写す共有ヘルパー（`training`・`metrics`
-/// から `super::alloc_failed()` で参照する）。
+/// `TryReserveError`（`Vec::try_reserve_exact` 等の確保失敗）を非アロケーションな
+/// エラーへ写す共有ヘルパー（`training`・`metrics` から `super::alloc_failed()` で参照する）。
 ///
-/// 確保失敗を検出した直後に `format!` で新しい `String` を確保して
-/// 報告すると、実メモリ枯渇時には報告経路そのものが
-/// `handle_alloc_error` 経由で abort しうる（「確保失敗は panic／abort
-/// せず `Err` で伝播する」契約を報告経路自身が破ることになる）。
-/// `AutodiffError::Shape(ShapeError::ElementCountOverflow)` は unit
-/// variant でヒープ確保を一切伴わないため、この経路の返り値として使う。
+/// 確保失敗の直後に `format!` で `String` を確保して報告すると、実メモリ枯渇時には報告経路
+/// そのものが `handle_alloc_error` 経由で abort しうる（「確保失敗は panic／abort せず `Err`
+/// で伝播する」契約を報告経路自身が破る）。`AutodiffError::Shape(ShapeError::ElementCountOverflow)`
+/// は unit variant でヒープ確保を伴わないため、この経路の返り値に使う。
+/// 意味論の出典は `fandhe_ai_autodiff::nn::init::alloc_failed`（`pub(crate)` で facade から
+/// 参照できないため同じ意味論を複製している）。
 ///
-/// 意味論・パターンの出典: `fandhe_ai_autodiff::nn::init::alloc_failed`
-/// （PR #2239・イシュー #2248）。autodiff 版は `pub(crate)` で facade
-/// からは参照できないため、同じ意味論を facade 側にも複製する
-/// （イシュー #2249）。
-///
-/// **適用範囲**: `Vec::try_reserve`／`try_reserve_exact` の失敗
-/// （`TryReserveError`）経由のみ。`checked_mul` によるオーバーフロー
-/// 検出や、長さ不一致・shape 不一致等の意味論エラーは診断メッセージを
-/// 保持する価値が上回るため対象外とし、従来どおり
-/// `AutodiffError::InvalidArgument(String)` を使い続ける。
+/// **適用範囲**: `Vec::try_reserve`／`try_reserve_exact` の失敗（`TryReserveError`）経由のみ。
+/// `checked_mul` のオーバーフロー検出や長さ・shape 不一致等の意味論エラーは診断メッセージを
+/// 保持する価値が上回るため対象外で、`AutodiffError::InvalidArgument(String)` を使う。
 fn alloc_failed() -> crate::AutodiffError {
     crate::AutodiffError::Shape(crate::ShapeError::ElementCountOverflow)
 }

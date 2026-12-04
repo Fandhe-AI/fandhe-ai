@@ -1,6 +1,5 @@
-//! safetensors save／load 公開面（イシュー #2019・
-//! `docs/facade-safetensors-exposure-decision.md` §11 案 A「素の
-//! 再エクスポート」の実装）。
+//! safetensors save／load 公開面（`docs/facade-safetensors-exposure-decision.md` §11 案 A
+//! 「素の再エクスポート」）。
 //!
 //! `fandhe_ai_onnx_interop`（内部クレート。crates.io 公開名
 //! `fandhe-ai-onnx-interop`）の `st_load`／`st_save` モジュールが提供
@@ -26,8 +25,7 @@
 //! が `st_load::`／`st_save::` 接頭辞のみを許可することで機械的に固定
 //! する）。
 //!
-//! ## REQ-7 契約（変更なし。`crates/onnx-interop/src/{st_load,st_save}.rs`
-//! モジュール doc が正）
+//! ## REQ-7 契約（`crates/onnx-interop/src/{st_load,st_save}.rs` モジュール doc が正）
 //!
 //! 1. **暗黙アダプタなし**: PyTorch `nn.Linear.weight`
 //!    （`[out_features, in_features]`）等の転置は一切行わない。呼び出し
@@ -74,7 +72,7 @@
 //! other.load_state_dict(loaded).unwrap();
 //! ```
 //!
-//! ## dtype 混在ファイルの読み書き（イシュー #3845 読込側・#3846 書出側・設計記録 §13 案 C）
+//! ## dtype 混在ファイルの読み書き（設計記録 §13 案 C）
 //!
 //! HF Hub の bf16／f16 チェックポイントや f32 重み + i64 buffer の混在ファイルは
 //! 既存の `*_f32` では [`LoadError::UnsupportedDtype`] で拒否される（不変）。
@@ -173,7 +171,7 @@
 //! other.load_state_dict(f32s).unwrap();
 //! ```
 //!
-//! ## パス引数の入口（イシュー #4351・`docs/facade-handson-usability-decision.md` §3）
+//! ## パス引数の入口（`docs/facade-handson-usability-decision.md` §3）
 //!
 //! 既存の `load_safetensors_f32`／`load_safetensors_typed`／`save_safetensors_f32`／
 //! `save_safetensors_typed` は `&Path` 固定のまま凍結している（公開済みシグネチャを変えない）。
@@ -210,17 +208,13 @@
 //!
 //! ## 対象外
 //!
-//! `compat::callbacks::ModelCheckpoint` からの薄いラッパー結線
-//! （[`crate::compat::ModelCheckpoint::to_file`]）は #2073 で実装済み。
-//! `compat::Sequential` の層構成シリアライズ（manifest.json ＋
-//! safetensors の組み合わせによる `save_model`／`load_model`）は、
-//! イシュー #2369（親 #2362）で `compat::save_model`／`compat::load_model` として
-//! 公開済み（全 50 層・BatchNorm の buffer・compile 状態まで #2373 で実装完了。
-//! 設計は `docs/compat-model-io-decision.md`。本モジュールの
-//! `save_safetensors_f32_to_bytes`／`load_safetensors_f32_from_bytes` を再利用する。
-//! 本モジュール自体への変更はなく、案 A の素の再エクスポートのみのまま）。F32 以外の
-//! dtype（U8／I8 等）・入力サイズ上限の導入・`st_load`／`st_save` 本体ロジックの
-//! 変更も対象外（F16／BF16／F64／I32／I64／BOOL の読み書きは #3845・#3846 で公開済み）。
+//! 本モジュールは素の再エクスポートのみである。`ModelCheckpoint` の結線は
+//! [`crate::compat::ModelCheckpoint::to_file`]、`compat::Sequential` の層構成シリアライズ
+//! （manifest.json ＋ safetensors）は `compat::save_model`／`compat::load_model`
+//! （設計は `docs/compat-model-io-decision.md`。本モジュールの `save_safetensors_f32_to_bytes`／
+//! `load_safetensors_f32_from_bytes` を再利用する）が担う。F32 以外の dtype（U8／I8 等）・
+//! 入力サイズ上限の導入・`st_load`／`st_save` 本体ロジックの変更も対象外
+//! （F16／BF16／F64／I32／I64／BOOL の読み書きは公開済み）。
 
 // `pub use` は 1 文 1 行を維持する（複数行折返し禁止。
 // `tests/api_surface.rs::interop_safetensors_reexports_exactly_expected_surface`

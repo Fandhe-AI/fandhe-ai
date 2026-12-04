@@ -3,59 +3,47 @@
 //! 公開面ではなく `pub(crate)` のみを持つ（`lib.rs` で素の `mod` 宣言）。
 //!
 //! 呼び出し元: `crate::model`（`ModelRegistry::resolve_model_file`／`load`）と、
-//! `compat::model_io`（#2369。読み取り側は `open_leaf_checked` で同じ手順を使い、
+//! `compat::model_io`（読み取り側は `open_leaf_checked` で同じ手順を使い、
 //! 独自の `O_NOFOLLOW` 定数を持たない）。`model.rs` の読み取り手順を本ヘルパーへ
 //! 寄せる整理は将来の課題（挙動を変えない純粋な移設として別途行う）。
 //!
 //! cfg の前提（定義元は非公開モジュール `leaf_open` の 1 組の cfg。`LEAF_OPEN_SUPPORTED` が
-//! その値を出す。#4430）: Linux の x86_64／aarch64 と macOS だけが実オープンを行い、
+//! その値を出す）: Linux の x86_64／aarch64 と macOS だけが実オープンを行い、
 //! それ以外（Windows・他の Linux アーキ等）は `ErrorKind::Unsupported` で
 //! fail-closed にする。Linux では `O_NOFOLLOW` の値がアーキ間で異なる。
-//! `libc` は #3124 で facade の `cfg(unix)` 直接依存として宣言済み（第 10 区分の
-//! 用途拡張・B-1。`.claude/rules/deps-policy.md`）だが、本モジュールは現状参照せず
-//! 生 flag 値を `mod open_flags` に埋め込んだまま。libc 定数への移行は #3125 で行う。
+//! `libc` は facade の `cfg(unix)` 直接依存として宣言済み（`.claude/rules/deps-policy.md`）
+//! だが、本モジュールは現状参照せず生 flag 値を `mod open_flags` に埋め込んだまま。
+//! libc 定数への移行は #3125 で行う。
 //!
-//! 出典: `docs/compat-model-io-decision.md` §13.2・§13.4、
-//! `docs/facade-model-registry-decision.md`、イシュー #2364。
-//! 対象外: Windows 向け no-follow 実装（別件。facade のビルド可否は #2390・#2391 で解消済み）。書き込み側（`create_new`・一時ファイルの
-//! 所有権確認削除）は `crate::fs_write` が std のみで持ち、`compat::model_io` と `model` が共有する（このモジュールには置かない）。
+//! 出典: `docs/compat-model-io-decision.md` §13.2・§13.4、`docs/facade-model-registry-decision.md`。
+//! 対象外: Windows 向け no-follow 実装（別件）。書き込み側（`create_new`・一時ファイルの
+//! 所有権確認削除）は `crate::fs_write` が std のみで持ち、`compat::model_io` と `model` が共有する
+//! （このモジュールには置かない）。
 
 use std::fs::File;
 use std::path::Path;
 
-/// `model.safetensors` を読み込む際のファイルサイズ上限（バイト数）。
-/// 1 GiB。`model.safetensors` は非信頼な外部フォーマット入力であり、
-/// 上限なしに `read_to_end` で丸ごと `Vec` へ確保するとメモリ枯渇を
-/// 招く（codex-review 指摘・PR #2226・P0）。
+/// `model.safetensors` を読み込む際のファイルサイズ上限（バイト数）。1 GiB。
+/// `model.safetensors` は非信頼な外部フォーマット入力であり、上限なしに `read_to_end` で
+/// 丸ごと `Vec` へ確保するとメモリ枯渇を招く。
 ///
-/// # 値の導出根拠（8 GiB からの引き下げ。codex-review 再指摘・P0）
+/// # 値の導出根拠
 ///
-/// 当初 8 GiB としていたが、一般的な実行環境（GitHub ホステッド
-/// runner の既定 7 GiB RAM・開発者のノート PC 等）では単一ファイル
-/// の 8 GiB 確保自体がその環境の RAM 総量に匹敵・超過し、実質的な
-/// OOM 防止になっていなかった。加えて
 /// [`crate::interop::safetensors::load_safetensors_f32_from_bytes`] は読み込んだバイト列
-/// （`Vec<u8>`。本ファイルサイズ相当）と、デコード後の
-/// `Tensor<f32>` 群（safetensors の F32 データ部とほぼ同サイズ）を
-/// `bytes` が drop されるまで同時に保持するため、ピークメモリは
-/// おおよそ**ファイルサイズの 2 倍**になる（`crate::interop::
-/// safetensors::load_safetensors_f32_from_bytes` 実装参照）。
-///
-/// 想定する最低限のホスト RAM を 4 GiB、単一モデルロードに許容する
-/// 割合をその半分（2 GiB）とし、上記ピーク倍率 2 で割った
-/// `2 GiB ÷ 2 = 1 GiB` をファイルサイズ上限とした。本レジストリが
-/// 対象とする F32 のみの `compat::Sequential` 向けローカル重み
-/// （数百 MB 級を主に想定。1 GiB 超のモデルは対象外）に対しては
-/// 引き続き十分な余裕を持ち、攻撃者が用意した巨大ファイルによる
-/// 無制限確保を防ぐ（詳細は `docs/facade-model-registry-decision.md`
-/// 参照）。将来より大きなモデルを扱う必要が生じた場合の値の見直しは
-/// 別途ユーザー承認を経る。
+/// （`Vec<u8>`。本ファイルサイズ相当）とデコード後の `Tensor<f32>` 群（F32 データ部とほぼ
+/// 同サイズ）を `bytes` が drop されるまで同時に保持するため、ピークメモリはおおよそ
+/// **ファイルサイズの 2 倍**になる。想定する最低限のホスト RAM を 4 GiB、単一モデルロードに
+/// 許容する割合をその半分（2 GiB）とし、ピーク倍率 2 で割った `2 GiB ÷ 2 = 1 GiB` を上限とした
+/// （GitHub ホステッド runner の既定 7 GiB RAM でも 8 GiB 確保は OOM 防止にならない）。
+/// 本レジストリが対象とする F32 のみの `compat::Sequential` 向けローカル重み（数百 MB 級を
+/// 主に想定。1 GiB 超のモデルは対象外）には十分な余裕を持ち、巨大ファイルによる無制限確保を
+/// 防ぐ（詳細は `docs/facade-model-registry-decision.md`）。値の見直しは別途ユーザー承認を経る。
 pub(crate) const MAX_MODEL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// `open_leaf_no_follow` が付与する生の `open(2)` flag 値（Linux
 /// （x86_64／aarch64 限定。下記 `O_NOFOLLOW` 節参照）／macOS のみ。
-/// `libc` は #3124 で `cfg(unix)` 直接依存として宣言済み（第 10 区分の用途拡張・
-/// B-1）だが、libc 定数への移行は #3125 のため、現状はカーネル UAPI ヘッダ由来の固定値を直接埋め込む。`std::os::unix::fs::OpenOptionsExt::
+/// `libc` は `cfg(unix)` 直接依存として宣言済みだが、libc 定数への移行は #3125 のため、
+/// 現状はカーネル UAPI ヘッダ由来の固定値を直接埋め込む。`std::os::unix::fs::OpenOptionsExt::
 /// custom_flags` はこの生値をそのまま `open` システムコールへ渡す）。
 #[cfg(all(
     target_os = "linux",
@@ -73,8 +61,7 @@ pub(crate) mod open_flags {
     /// aarch64 の実際の `O_NOFOLLOW`（`arch/arm64/include/uapi/asm/
     /// fcntl.h` 由来）ではなく `O_LARGEFILE`（no-op）に化けてしまい、
     /// `open_leaf_no_follow` が aarch64 Linux でシンボリックリンクを
-    /// 黙って追跡してしまう（Cursor Bugbot 指摘・PR #2226。過去に
-    /// `nvrtc.rs`・`fd_walk.rs` で修正済みの同種不具合）。
+    /// 黙って追跡してしまう。
     /// 出典（裏付け）: `libc` crate v0.2.174 の
     /// `src/unix/linux_like/linux/gnu/b64/aarch64/mod.rs` は
     /// `O_NOFOLLOW = 0x8000`（=0o100000）を、
@@ -118,9 +105,8 @@ pub(crate) mod open_flags {
 /// 付与する。
 ///
 /// それ以外の OS（Windows 等）向けの安全な no-follow 実装は未導入
-/// （codex-review 指摘・PR #2226。`facade` は `libc`（`cfg(unix)` 限定で
-/// Windows には入らない）／`windows-sys` を Windows 向けには直接依存に
-/// 持たないため、`FILE_FLAG_OPEN_REPARSE_POINT`
+/// （`facade` は `libc`（`cfg(unix)` 限定で Windows には入らない）／`windows-sys` を
+/// Windows 向けには直接依存に持たないため、`FILE_FLAG_OPEN_REPARSE_POINT`
 /// 相当の生 flag 値を安全に組み立てる手段が確立していない）。
 /// フォールバックとして無防備な `File::open` を使うと、呼び出し元の
 /// 識別子一致検査（`dev`／`ino`）が `#[cfg(unix)]` 限定で Windows では

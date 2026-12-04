@@ -1,47 +1,31 @@
-//! `Var::sum`／`Var::max`（`fandhe_ai_autodiff::var`）の forward／backward
-//! を facade 横断で検証する（イシュー #1584・親イシュー #1571）。
-//! `Var::min`／`argmax`／`argmin`（イシュー #1720）も本ファイルへ追加
-//! 済み（`argmax`／`argmin` は非微分演算のため forward 解析値の比較
-//! のみ）。CUDA は `CudaBackendOps::argmax`／`argmin` をイシュー #1948
-//! で実装済みだが、本ファイル自身の CUDA `#[ignore]` 実機比較テストは
-//! `argmax`／`argmin` を対象に含めない（低レイヤーの CPU 参照実装との
-//! 添字完全一致は `crates/backend-cuda/tests/reduce_parity.rs` が
-//! カバー済みで、本ファイルは facade `Var` 経由の forward 解析値検証
-//! に専念する）。`argmax`／`argmin` の Metal カーネル（イシュー
-//! #1951）は下記 (o) が CPU tape との添字完全一致を検証する。
+//! `Var::sum`／`Var::max`（`fandhe_ai_autodiff::var`）の forward／backward を facade 横断で検証する。
+//! `Var::min`／`argmax`／`argmin` も対象（`argmax`／`argmin` は非微分演算のため forward 解析値の
+//! 比較のみ）。本ファイルの CUDA `#[ignore]` 実機比較テストは `argmax`／`argmin` を含めない
+//! （低レイヤーの CPU 参照実装との添字完全一致は `crates/backend-cuda/tests/reduce_parity.rs` が
+//! カバーし、本ファイルは facade `Var` 経由の forward 解析値検証に専念する）。`argmax`／`argmin` の
+//! Metal カーネルは下記 (o) が CPU tape との添字完全一致を検証する。
 //!
-//! 属性なしのテストは CPU（`fandhe_ai::tape_for(Device::Cpu)`）のみを
-//! 対象とし、既知の解析値との一致を確認する（CI で常時実行）。
-//! `#[ignore]` テストは `tape_for(Device::Cuda(0))` の forward／backward
-//! を CPU tape と REQ-2 統一複合判定（[`fandhe_ai_backend_cpu::
-//! assert_parity`]）で突き合わせる（実機必須。Metal の `max` はイシュー
-//! #3475 で結線済みで、末尾の `metal_max_*` が bit 一致で検証する）。
-//!
-//! イシュー #1896 で `sum`（Metal）が `reduce::MetalReduce` へ結線
-//! されたことを受け、`sum`／`mean`／`sum_dims`（axis なしの単純縮約）
-//! を CPU tape と bit 完全一致で突き合わせる `#[cfg(target_os =
-//! "macos")]` `#[ignore]` テストを追加した（`Var::sum`／`Op::Sum` の
-//! VJP は算術を伴わないホスト側のため勾配も bit 一致する。`max`は
-//! 引き続き対象外。`conv2d_backend_parity.rs::
-//! metal_conv2d_backward_matches_cpu` と同型の cfg 構成）。
+//! 属性なしのテストは CPU（`fandhe_ai::tape_for(Device::Cpu)`）のみを対象とし、既知の解析値との
+//! 一致を確認する（CI で常時実行）。`#[ignore]` テストは `tape_for(Device::Cuda(0))` の
+//! forward／backward を CPU tape と REQ-2 統一複合判定（[`fandhe_ai_backend_cpu::
+//! assert_parity`]）で突き合わせる（実機必須。Metal の `max` は末尾の `metal_max_*` が bit 一致で
+//! 検証する）。`sum`（Metal）は `reduce::MetalReduce` へ結線されているため、`sum`／`mean`／
+//! `sum_dims`（axis なしの単純縮約）を CPU tape と bit 完全一致で突き合わせる
+//! `#[cfg(target_os = "macos")]` `#[ignore]` テストがある（`Var::sum`／`Op::Sum` の VJP は
+//! 算術を伴わないホスト側のため勾配も bit 一致する。`max` は対象外。
+//! `conv2d_backend_parity.rs::metal_conv2d_backward_matches_cpu` と同型の cfg 構成）。
 //!
 //! ```sh
 //! cargo test -p fandhe-ai --release --test reduce_backend_parity -- --ignored --nocapture
 //! ```
 //!
-//! イシュー #1719（親 #1601「Phase 2（Tier 1）」）で `Var::mean`／
-//! `sum_dims`／`max_dims`／`mean_dims`（複数軸・`keepdim` 対応の縮約）
-//! を追加した際、本ファイルへ以下を追補した:
-//! - (f) `Var::mean` が `fandhe_ai_backend_cpu::reduction::mean` と
-//!   **bit 一致**すること（forward 側の「`sum` の結果を 1 回だけ除算
-//!   する」丸め規律が合成実装〈`tape::Op::Mean`〉と参照実装の両方で
-//!   同一であることの直接確認）。
-//! - (g) `sum_dims`／`max_dims`／`mean_dims` の CPU 解析値突合
-//!   （複数軸・`keepdim`）。
-//! - (h) `#[ignore]` CUDA 実機 parity（`sum_dims`／`max_dims`／
-//!   `mean_dims`。Metal の `max` はイシュー #3475 で結線済み。`sum`（イシュー
-//!   #1896 結線済み）を用いる `sum_dims`／`mean_dims` の Metal parity
-//!   は下記 (l) が別途追加する）。
+//! 複数軸・`keepdim` 対応の縮約 `Var::mean`／`sum_dims`／`max_dims`／`mean_dims` の検証:
+//! - (f) `Var::mean` が `fandhe_ai_backend_cpu::reduction::mean` と **bit 一致**すること
+//!   （forward 側の「`sum` の結果を 1 回だけ除算する」丸め規律が合成実装〈`tape::Op::Mean`〉と
+//!   参照実装の両方で同一であることの直接確認）。
+//! - (g) `sum_dims`／`max_dims`／`mean_dims` の CPU 解析値突合（複数軸・`keepdim`）。
+//! - (h) `#[ignore]` CUDA 実機 parity（`sum_dims`／`max_dims`／`mean_dims`。`sum` を用いる
+//!   `sum_dims`／`mean_dims` の Metal parity は下記 (l)）。
 
 use fandhe_ai::{Device, Tensor, tape_for};
 
