@@ -3,13 +3,12 @@
 //! `tests/fixtures/model-zoo/` 配下のモデルを `decode → build_graph → run` の全経路で検証し、
 //! 期待値表（[`RunExpectation`]）に対して fail-closed に固定する。
 //!
-//! ## 現状の位置づけ（green parity ではない）
+//! ## 現状の位置づけ
 //!
-//! `Conv` の `auto_pad`（`NOTSET` 以外。group conv 等を含む）は未対応で、tier A（`mnist-12`）は
-//! `InterpError::Op(OpError::InvalidConvAttribute)` で `run` が止まり、end-to-end 実行できるモデルは 0 件。
-//! 本ファイルの成果は「ハーネス・被覆台帳・fail-closed な期待値表」であり、未対応属性が
-//! 実装され `run` が先へ進んだら該当エントリの [`RunExpectation`] を更新する
-//! （手順: `docs/onnx-model-zoo-parity.md` §6）。
+//! tier A の `mnist-12` は `Conv` の `auto_pad="SAME_UPPER"` を含めて `run` が通り、同梱の
+//! `output_0.pb` と REQ-7 判定で一致する（end-to-end で突合できるのは現状この 1 件）。tier B
+//! （`ONNX_INTEROP_MODEL_ZOO_DIR` 経由）の期待値は未再プローブで、実行して挙動が変わったら
+//! 該当エントリの [`RunExpectation`] を更新する（手順: `docs/onnx-model-zoo-parity.md` §6）。
 //!
 //! ## 判定式
 //!
@@ -25,31 +24,17 @@ use std::path::{Path, PathBuf};
 use fandhe_ai_onnx_interop::onnx::graph::{Graph, build_graph};
 use fandhe_ai_onnx_interop::onnx::interp::{InterpError, Value, run};
 use fandhe_ai_onnx_interop::onnx::proto::{self, TensorProto, data_type};
-use fandhe_ai_onnx_interop::ops::OpError;
 use fandhe_ai_tensor_core::Tensor;
 use prost::Message;
 
 /// `run` の期待結果（fail-closed。`Ok` を緩く `is_ok()` 等で判定しない）。
 enum RunExpectation {
     /// REQ-7 事前固定式で `output_0.pb` の参照値と全要素一致することを要求する。
-    /// HEAD 時点ではどの `ZOO_MODELS` エントリも `Conv` 未対応で到達しないため
-    /// 未構築（`dead_code` lint 対象）だが、`RunExpectation` は期待値反転手順
-    /// （`docs/onnx-model-zoo-parity.md` §6）で使う契約上の variant であり、
-    /// 削除すると sibling マージ後の反転先が無くなる。
-    #[allow(dead_code)]
     Parity,
     /// `InterpError::UnsupportedOp(op)` の `op` が完全一致することを要求する
     /// （`is_err()` のような緩い判定は行わない。catch-all variant は設けない。
     /// `docs/onnx-model-zoo-parity.md` §6）。
     UnsupportedOp(&'static str),
-    /// `InterpError::Op(OpError::InvalidConvAttribute { reason })` を要求する
-    /// 中間状態 variant（イシュー #2076 で `Conv` 自体は実装されたが
-    /// `auto_pad` 属性〈`NOTSET` 以外〉は未対応のまま）。
-    /// `docs/onnx-model-zoo-parity.md` §6「中間状態の扱い」が定める
-    /// 「`is_err()` のような緩い判定へ逃げず、当該エラーの variant／メッセージを
-    /// 完全一致で期待する新しい `RunExpectation` variant を追加する」に従い、
-    /// `reason` を固定 fixture（`mnist-12`）に対して決定的な文字列で完全一致検査する。
-    InvalidConvAttribute { reason: &'static str },
 }
 
 /// Model Zoo モデル 1 件の期待値レコード。
@@ -85,13 +70,7 @@ const ZOO_MODELS: &[ZooModel] = &[
             ("Relu", 2),
             ("Reshape", 2),
         ],
-        // `Conv` 自体はイシュー #2076 で実装済み。mnist-12 の Conv ノードは
-        // `auto_pad="SAME_UPPER"` を使うが本クレートは `NOTSET`（または省略）
-        // のみ対応するため、その属性検証で止まる（`crates/onnx-interop/src/
-        // ops/conv.rs` の `auto_pad` 検証。`docs/onnx-model-zoo-parity.md` §6）。
-        expectation: RunExpectation::InvalidConvAttribute {
-            reason: "Conv: `auto_pad` は \"NOTSET\"（または省略）のみ対応する（実際 \"SAME_UPPER\"）",
-        },
+        expectation: RunExpectation::Parity,
     },
     ZooModel {
         dir: "squeezenet1.0-12",
@@ -409,32 +388,6 @@ fn run_and_check(graph: &Graph, dir: &Path, spec: &ZooModel) {
                 }
                 other => panic!(
                     "{}: UnsupportedOp({expected_op}) を期待したが別エラー: {other}",
-                    spec.dir
-                ),
-            }
-        }
-        RunExpectation::InvalidConvAttribute {
-            reason: expected_reason,
-        } => {
-            let err = result.expect_err(&format!(
-                "{}: run が成功した（InvalidConvAttribute を期待）",
-                spec.dir
-            ));
-            match err {
-                InterpError::Op(OpError::InvalidConvAttribute {
-                    reason: actual_reason,
-                }) => {
-                    assert_eq!(
-                        actual_reason, expected_reason,
-                        "{}: InvalidConvAttribute の reason が期待と不一致（catch-all に \
-                         せず RunExpectation を更新すること。docs/onnx-model-zoo-parity.md \
-                         §6）",
-                        spec.dir
-                    );
-                }
-                other => panic!(
-                    "{}: InvalidConvAttribute（reason={expected_reason:?}）を期待したが \
-                     別エラー: {other}",
                     spec.dir
                 ),
             }

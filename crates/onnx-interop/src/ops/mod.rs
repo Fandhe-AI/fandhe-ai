@@ -18,6 +18,7 @@
 
 mod activation;
 mod arith;
+mod auto_pad;
 mod batch_norm;
 mod cast;
 mod concat;

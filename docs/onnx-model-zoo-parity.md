@@ -12,16 +12,21 @@ facade `fandhe_ai::interop::onnx::OnnxModel` は、これまで自前生成 fixt
 172-187`）の第三者 fixture による裏付けを提供する（`04-requirements.md:
 345`「対応オペ範囲の制約」の HEAD 基準の実測更新根拠も兼ねる）。
 
-**本 issue 実装時点（HEAD）の結論: 選定モデルは 1 件も end-to-end
-実行できない。** 対象モデル（`mnist-12`・`squeezenet1.0-12`・
+**本 issue 実装時点の結論（#4775 で `mnist-12` が実行可能になった。後述）:
+選定モデルは 1 件も end-to-end 実行できなかった。** 対象モデル（`mnist-12`・`squeezenet1.0-12`・
 `mobilenetv2-12`・`resnet50-v1-12`）はいずれも `Conv` で `run` が止まる
 （`Conv` 自体はイシュー #2076 で実装済み。`mnist-12` は同 issue マージ後、
 未対応の `auto_pad` 属性で止まる。tier B 3 件は #2076 反映前の再プローブ
 結果のまま未更新 — `crates/onnx-interop/tests/fixtures/model-zoo/README.md`
 参照。追跡先イシュー #2199）。よって本 issue の成果物は「ハーネス・
 コミット済み基準データ・被覆台帳・fail-closed な期待値表」であり、
-green parity（全要素一致の実測）ではない。未対応 op が実装され `run` が
+green parity（全要素一致の実測）ではなかった。未対応 op が実装され `run` が
 先へ進んだ場合の反転手順は §6 に記す。
+
+その後 #4775 で `Conv`／`MaxPool`／`AveragePool` の `auto_pad`
+（`SAME_UPPER`／`SAME_LOWER`／`VALID`）に対応し、tier A の `mnist-12` は
+`run` が通って `output_0.pb` と REQ-7 判定で一致する（`RunExpectation::Parity`）。
+tier B 3 件は未再プローブのままである。
 
 ## 1. 対象モデル
 
@@ -107,16 +112,16 @@ tolerance 自体は変更せず、必要なら spec リポへの提案（ユー�
 
 | op | 対応状況（HEAD） | 追跡先 |
 |---|---|---|
-| `Conv` | 対応済み（#2076）。1D（`[N,C,L]`）入力対応済み（#2199）。`auto_pad`〈`mnist-12` が使う `SAME_UPPER`〉・group conv・pads／strides／dilations の一部組合せは未対応 | #2199（`auto_pad` は受け入れ条件に含まれず別追跡が必要） |
-| `MaxPool` | 対応済み（#2199） | — |
-| `AveragePool` | 対応済み（#2199） | — |
+| `Conv` | 対応済み（#2076）。1D（`[N,C,L]`）入力対応済み（#2199）。`auto_pad`〈`SAME_UPPER`／`SAME_LOWER`／`VALID`〉対応済み（#4775）。group conv・pads／strides／dilations の一部組合せは未対応 | #2199 |
+| `MaxPool` | 対応済み（#2199）。`auto_pad` 対応済み（#4775） | — |
+| `AveragePool` | 対応済み（#2199）。`auto_pad` 対応済み（#4775） | — |
 | `BatchNormalization` | 対応済み（#2200）。推論時（`training_mode` 非対応）の `scale`/`B`/`mean`/`var` 全入力形のみ | #2200 |
 | `Flatten` | 対応済み（#2200） | #2200 |
 | `GlobalAveragePool` | 対応済み（#2200） | #2200 |
 | `Clip`（min/max 入力形） | 対応済み（#2186。attr 形〈opset 6〉・入力形〈opset 11+〉の両方） | tier B（mobilenetv2-12 の ReLU6 相当）は Conv 側の `auto_pad`／group conv（#2199）で先に停止するため end-to-end parity 到達は未確認 |
 | `Dropout`（推論時 identity） | 未対応 | 追跡先なし（起票候補。`docs/perf/logs/onnx-model-zoo-parity-2081/README.md` §「未対応 op の追跡」） |
 | group／depthwise conv（`Conv` の `group` 属性） | 未対応 | #2199（Phase 2 と明記されており本 issue 選定モデルの `mobilenetv2-12` に必須） |
-| `auto_pad`（`SAME_UPPER` 等） | 未対応 | 追跡先なし（起票候補。同上） |
+| `auto_pad`（`SAME_UPPER` 等） | 対応済み（#4775。`Conv`・`MaxPool`・`AveragePool`。`mnist-12` が parity）。`NOTSET` 以外と明示 `pads` の併用は仕様どおり拒否する | #4775 |
 
 ## 6. 期待値反転手順
 
@@ -177,7 +182,7 @@ CI は本リポにコミットされた `mnist-12`（tier A）のテストのみ
   なった時点で再検討）
 - `bertsquad-12`（tier C）の取得・op 棚卸し（容量都合で未実施）
 - PyTorch／ONNX Runtime を用いた三点突合（cross-check）
-- 未対応 op（`Dropout`・group conv・`auto_pad`）の新規 issue 起票
+- 未対応 op（`Dropout`・group conv）の新規 issue 起票
   （起票候補として記録するがユーザー承認後に実施する）
 - spec 変更提案（REQ-7 式が softmax 裾で Model Zoo 参照出力と合わない
   場合の扱い。発生時に (b) 形式で提案しユーザー承認後に投稿）

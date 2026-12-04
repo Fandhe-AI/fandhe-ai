@@ -8,8 +8,8 @@
 //! `[Cout, Cin/group, k]`（PyTorch `nn.Conv2d.weight`／`nn.Conv1d.weight` と同レイアウト）・
 //! `B`（省略可）: `[Cout]`。1D は `conv_1d`（private）が 1D 長の属性（`kernel_shape`／
 //! `strides`／`dilations` 長 1・`pads` 長 2 の対称のみ）を検証して 2D 経路（`conv_2d`）へ
-//! 持ち上げる。**2D 経路の検証順序・`reason` 文字列はバイト単位で不変**
-//! （`model_zoo_parity.rs`・`interop_onnx_model_zoo.rs` が `auto_pad` 等の文言を完全一致で照合）。
+//! 持ち上げる。`auto_pad` は `auto_pad.rs` の補完規則で解釈し、`SAME_*` の奇数合計で生じる
+//! 非対称パディングは `conv_2d` の直接ループが先頭側の値を使うことで扱う。
 //!
 //! 形状検査は [`fandhe_ai_tensor_core::Conv2dParams::new`] と
 //! [`fandhe_ai_tensor_core::conv2d_out_shape`] へ委譲する（二重実装しない）。
@@ -21,6 +21,7 @@
 
 use fandhe_ai_tensor_core::{Conv2dParams, ShapeError, Tensor, conv2d_out_shape};
 
+use super::auto_pad::{AutoPad, auto_pad_axis};
 use super::error::OpError;
 use super::{MAX_UNTRUSTED_OUTPUT_ELEMENTS, output_elements_within_bound};
 
@@ -72,10 +73,10 @@ fn checked_conv_out_buffer_len(
 ///
 /// `kernel_shape`／`strides`／`dilations`／`pads` は ONNX 仕様上省略可
 /// （空 `Vec` で「未指定」を表す。[`conv`] が未指定時の既定値を適用する）。
-/// `auto_pad` は本クレートが `"NOTSET"`（または欠落相当の空文字列）のみ
-/// 対応する（`SAME_UPPER`／`SAME_LOWER`／`VALID` は `docs/onnx-export-op-
-/// mapping.md` §7 に記載のとおり未対応。`.claude/rules/security.md` A03
-/// に従い黙って `NOTSET` 扱いにはせず拒否する）。
+/// `auto_pad` は `"NOTSET"`（または欠落相当の空文字列）・`"VALID"`・`"SAME_UPPER"`・
+/// `"SAME_LOWER"` を受理し、それ以外の値は黙って `NOTSET` 扱いにはせず拒否する
+/// （`.claude/rules/security.md` A03）。`NOTSET` 以外では `pads` を併用できない
+/// （ONNX 仕様。非空なら拒否する）。補完の規則は `auto_pad.rs` を参照。
 #[derive(Debug, Clone)]
 pub struct ConvAttrs {
     /// `kernel_shape`（`[kH, kW]`）。空なら重み shape から導出するため
@@ -92,8 +93,9 @@ pub struct ConvAttrs {
     pub dilations: Vec<i64>,
     /// `group`。
     pub group: i64,
-    /// `auto_pad`。空文字列または `"NOTSET"` のみ受理する。空文字列は decode 層に依存しない
-    /// Rust API の「未指定」sentinel（`Default::default()` の既定値）で、直接構築用の
+    /// `auto_pad`。`"NOTSET"`・`"VALID"`・`"SAME_UPPER"`・`"SAME_LOWER"` と、空文字列
+    /// （decode 層に依存しない Rust API の「未指定」sentinel。`NOTSET` と同義）を受理する。
+    /// 空文字列は `Default::default()` の既定値で、直接構築用の
     /// 受理条件。ONNX ワイヤ側では `interp.rs::attr_string` が「属性が存在して値が空」を
     /// 省略と同一視せず拒否し、`export_ops.rs::to_node_proto` も空なら属性を書き出さない。
     /// 属性欠落時の fallback は `"NOTSET"` のため、decode 層経由で空文字列になることはない。
@@ -241,7 +243,23 @@ fn conv_1d(
 
     let stride = parse_scalar_1d("strides", &attrs.strides, 1)?;
     let dilation = parse_scalar_1d("dilations", &attrs.dilations, 1)?;
-    let pad = parse_pads_1d(&attrs.pads)?;
+    // `auto_pad` が補完する種別なら `pads` は併用できず、2D 経路へは `pads` を空で渡す
+    // （持ち上げ後の `pads` は常に非空になるため、併用の拒否は 1D のここで行う）。
+    // 値の不正（未知の文字列）は `conv_2d` が拒否する。
+    let auto_pads = AutoPad::parse(&attrs.auto_pad).is_ok_and(AutoPad::is_auto);
+    if auto_pads && !attrs.pads.is_empty() {
+        return Err(OpError::InvalidConvAttribute {
+            reason: format!(
+                "Conv: `auto_pad` が \"NOTSET\" 以外のとき `pads` は併用できない（`pads`（1D）の長さ {}）",
+                attrs.pads.len()
+            ),
+        });
+    }
+    let pad = if auto_pads {
+        0
+    } else {
+        parse_pads_1d(&attrs.pads)?
+    };
 
     let x_shape = x.shape();
     let (n, cin, l) = (x_shape[0], x_shape[1], x_shape[2]);
@@ -267,7 +285,11 @@ fn conv_1d(
     let attrs2d = ConvAttrs {
         kernel_shape: vec![1, k_i64],
         strides: vec![1, stride_i64],
-        pads: vec![0, pad_i64, 0, pad_i64],
+        pads: if auto_pads {
+            Vec::new()
+        } else {
+            vec![0, pad_i64, 0, pad_i64]
+        },
         dilations: vec![1, dilation_i64],
         group: attrs.group,
         auto_pad: attrs.auto_pad.clone(),
@@ -335,10 +357,11 @@ fn parse_pads_1d(values: &[i64]) -> Result<usize, OpError> {
 
 /// `Conv(X, W, [B])` の 2D（`[N, Cin, H, W]`）本体。
 ///
-/// 検証順序: `auto_pad` → `X`／`W` の rank（4）→ `strides`／`dilations`／
-/// `pads` の属性検査（`parse_pair`／`parse_pads`。本モジュール内 private
-/// 関数のため intra-doc link ではなくコードスパンで参照する）→ `kernel_shape`
-/// 一致検査（指定されている場合）→ `group` の `i64 -> usize` 変換 →
+/// 検証順序: `auto_pad`（値の解釈）→ `X`／`W` の rank（4）→ `kernel_shape`
+/// 一致検査（指定されている場合）→ `strides`／`dilations` の属性検査（`parse_pair`。
+/// 本モジュール内 private 関数のため intra-doc link ではなくコードスパンで参照する）→
+/// `pads` の検査（`NOTSET` は `parse_pads`、それ以外は `pads` 併用の拒否と補完計算）→
+/// `group` の `i64 -> usize` 変換 →
 /// [`Conv2dParams::new`]（0・オーバーフロー検査）→ [`conv2d_out_shape`]
 /// （`Cin`／`Cout`／`groups` 整合・出力要素数検査）→ `B` の rank／長さ
 /// 検査 → 直接ループでの計算。1 つでも失敗すれば以降の計算を行わない
@@ -349,14 +372,9 @@ fn conv_2d(
     b: Option<&Tensor<f32>>,
     attrs: &ConvAttrs,
 ) -> Result<Tensor<f32>, OpError> {
-    if !attrs.auto_pad.is_empty() && attrs.auto_pad != "NOTSET" {
-        return Err(OpError::InvalidConvAttribute {
-            reason: format!(
-                "Conv: `auto_pad` は \"NOTSET\"（または省略）のみ対応する（実際 \"{}\"）",
-                attrs.auto_pad
-            ),
-        });
-    }
+    let auto_pad = AutoPad::parse(&attrs.auto_pad).map_err(|m| OpError::InvalidConvAttribute {
+        reason: format!("Conv: {m}"),
+    })?;
     if x.rank() != 4 {
         return Err(OpError::RankMismatch {
             op: "Conv(X)",
@@ -397,7 +415,33 @@ fn conv_2d(
 
     let strides = parse_pair("strides", &attrs.strides, [1, 1])?;
     let dilations = parse_pair("dilations", &attrs.dilations, [1, 1])?;
-    let pads = parse_pads(&attrs.pads)?;
+    let (h, w_in) = (x.shape()[2], x.shape()[3]);
+    // `pad_begin`／`pad_end` は軸ごとの先頭・末尾パディング `[H, W]`。`NOTSET` は対称のみ
+    // （`parse_pads`）、`auto_pad` 補完は `SAME_*` の奇数合計で非対称になりうる。
+    let (pad_begin, pad_end) = if auto_pad.is_auto() {
+        if !attrs.pads.is_empty() {
+            return Err(OpError::InvalidConvAttribute {
+                reason: format!(
+                    "Conv: `auto_pad` が \"NOTSET\" 以外のとき `pads` は併用できない（`pads` の長さ {}）",
+                    attrs.pads.len()
+                ),
+            });
+        }
+        let axis = |in_len: usize, k: usize, s: usize, d: usize| {
+            auto_pad_axis(auto_pad, in_len, k, s, d).ok_or_else(|| OpError::InvalidConvAttribute {
+                reason: format!(
+                    "Conv: `auto_pad` の補完パディングを計算できない（入力長 {in_len}・\
+                         kernel {k}・stride {s}・dilation {d}。stride 0 かオーバーフロー）"
+                ),
+            })
+        };
+        let (hb, he) = axis(h, kh, strides[0], dilations[0])?;
+        let (wb, we) = axis(w_in, kw, strides[1], dilations[1])?;
+        ([hb, wb], [he, we])
+    } else {
+        let pads = parse_pads(&attrs.pads)?;
+        (pads, pads)
+    };
     let group = usize::try_from(attrs.group).map_err(|_| OpError::InvalidConvAttribute {
         reason: format!(
             "Conv: `group` は 1 以上でなければならない（実際 {}）",
@@ -405,13 +449,21 @@ fn conv_2d(
         ),
     })?;
 
-    let params = Conv2dParams::new([kh, kw], strides, pads, dilations, group).map_err(|e| {
+    // `Conv2dParams` は対称パディングしか表せないため、検証用には先頭・末尾の大きい方を渡す。
+    // チャネル・groups の整合検査は空間パディングに依存しない。非対称の出力長は下で上書きする。
+    let sym_pads = [pad_begin[0].max(pad_end[0]), pad_begin[1].max(pad_end[1])];
+    let params = Conv2dParams::new([kh, kw], strides, sym_pads, dilations, group).map_err(|e| {
         OpError::ConvParamsInvalid {
             reason: e.to_string(),
         }
     })?;
 
-    let out_shape = conv2d_out_shape(x.shape(), w_shape, &params).map_err(OpError::from)?;
+    let mut out_shape = conv2d_out_shape(x.shape(), w_shape, &params).map_err(OpError::from)?;
+    if matches!(auto_pad, AutoPad::SameUpper | AutoPad::SameLower) {
+        // `SAME_*` の出力長は `ceil(in / stride)`（補完パディングの定義）。
+        out_shape[2] = h.div_ceil(strides[0]);
+        out_shape[3] = w_in.div_ceil(strides[1]);
+    }
     let (n, _cin, _h, _w) = (out_shape[0], x.shape()[1], x.shape()[2], x.shape()[3]);
     let (out_cout, hout, wout) = (out_shape[1], out_shape[2], out_shape[3]);
     debug_assert_eq!(out_cout, cout);
@@ -454,10 +506,10 @@ fn conv_2d(
         None => None,
     };
 
-    let (cin_total, h, w_in) = (x.shape()[1], x.shape()[2], x.shape()[3]);
+    let cin_total = x.shape()[1];
     let cout_g = cout / group;
     let [sh, sw] = strides;
-    let [ph, pw] = pads;
+    let [ph, pw] = pad_begin;
     let [dh, dw] = dilations;
 
     // `hout`／`wout` は `pads`（非信頼な ONNX 属性）で増幅されうるため、
@@ -786,16 +838,309 @@ mod tests {
         ));
     }
 
+    fn auto_attrs(mode: &str) -> ConvAttrs {
+        ConvAttrs {
+            auto_pad: mode.to_string(),
+            ..ConvAttrs::default()
+        }
+    }
+
+    fn row(values: &[f32]) -> Tensor<f32> {
+        Tensor::<f32>::new(values.to_vec(), &[1, 1, 1, values.len()]).unwrap()
+    }
+
+    fn values(y: &Tensor<f32>) -> Vec<f32> {
+        y.contiguous().as_slice().unwrap().to_vec()
+    }
+
     #[test]
-    fn non_notset_auto_pad_rejected() {
+    fn unknown_auto_pad_value_rejected_without_fallback() {
         let x = Tensor::<f32>::zeros(&[1, 1, 2, 2]).unwrap();
         let w = Tensor::<f32>::zeros(&[1, 1, 1, 1]).unwrap();
-        let attrs = ConvAttrs {
-            auto_pad: "SAME_UPPER".to_string(),
-            ..ConvAttrs::default()
+        for bad in ["SAME", "same_upper", "FULL"] {
+            let err = conv(&x, &w, None, &auto_attrs(bad)).unwrap_err();
+            let OpError::InvalidConvAttribute { reason } = err else {
+                panic!("InvalidConvAttribute を期待した");
+            };
+            assert!(reason.contains(&format!("\"{bad}\"")), "{reason}");
+        }
+    }
+
+    #[test]
+    fn auto_pad_with_explicit_pads_rejected_in_1d_and_2d() {
+        let w2 = Tensor::<f32>::zeros(&[1, 1, 1, 1]).unwrap();
+        let x2 = Tensor::<f32>::zeros(&[1, 1, 2, 2]).unwrap();
+        let w1 = Tensor::<f32>::zeros(&[1, 1, 1]).unwrap();
+        let x1 = Tensor::<f32>::zeros(&[1, 1, 2]).unwrap();
+        for mode in ["VALID", "SAME_UPPER", "SAME_LOWER"] {
+            let attrs2 = ConvAttrs {
+                pads: vec![0, 0, 0, 0],
+                ..auto_attrs(mode)
+            };
+            assert!(matches!(
+                conv(&x2, &w2, None, &attrs2).unwrap_err(),
+                OpError::InvalidConvAttribute { .. }
+            ));
+            let attrs1 = ConvAttrs {
+                pads: vec![0, 0],
+                ..auto_attrs(mode)
+            };
+            assert!(matches!(
+                conv(&x1, &w1, None, &attrs1).unwrap_err(),
+                OpError::InvalidConvAttribute { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn same_with_zero_stride_or_overflowing_dilation_rejected() {
+        let x = Tensor::<f32>::zeros(&[1, 1, 2, 2]).unwrap();
+        let w = Tensor::<f32>::zeros(&[1, 1, 2, 2]).unwrap();
+        let zero_stride = ConvAttrs {
+            strides: vec![0, 1],
+            ..auto_attrs("SAME_UPPER")
         };
-        let err = conv(&x, &w, None, &attrs).unwrap_err();
-        assert!(matches!(err, OpError::InvalidConvAttribute { .. }));
+        assert!(matches!(
+            conv(&x, &w, None, &zero_stride).unwrap_err(),
+            OpError::InvalidConvAttribute { .. }
+        ));
+        // 実効カーネル `3 * i64::MAX + 1` は `usize` を超える。
+        let w4 = Tensor::<f32>::zeros(&[1, 1, 1, 4]).unwrap();
+        let huge_dilation = ConvAttrs {
+            dilations: vec![1, i64::MAX],
+            ..auto_attrs("SAME_LOWER")
+        };
+        assert!(matches!(
+            conv(&x, &w4, None, &huge_dilation).unwrap_err(),
+            OpError::InvalidConvAttribute { .. }
+        ));
+    }
+
+    #[test]
+    fn same_odd_total_puts_remainder_at_end_for_upper_and_begin_for_lower() {
+        // in=4・k=2・s=1: total=1。UPPER は末尾 0 詰め、LOWER は先頭 0 詰め。
+        let x = row(&[1.0, 2.0, 3.0, 4.0]);
+        let w = row(&[1.0, 1.0]);
+        let up = conv(&x, &w, None, &auto_attrs("SAME_UPPER")).unwrap();
+        assert_eq!(up.shape(), &[1, 1, 1, 4]);
+        assert_eq!(values(&up), vec![3.0, 5.0, 7.0, 4.0]);
+        let lo = conv(&x, &w, None, &auto_attrs("SAME_LOWER")).unwrap();
+        assert_eq!(lo.shape(), &[1, 1, 1, 4]);
+        assert_eq!(values(&lo), vec![1.0, 3.0, 5.0, 7.0]);
+    }
+
+    #[test]
+    fn same_even_total_is_symmetric_for_both_modes() {
+        // in=4・k=3・s=1: total=2（(1, 1)）。
+        let x = row(&[1.0, 2.0, 3.0, 4.0]);
+        let w = row(&[1.0, 1.0, 1.0]);
+        for mode in ["SAME_UPPER", "SAME_LOWER"] {
+            let y = conv(&x, &w, None, &auto_attrs(mode)).unwrap();
+            assert_eq!(values(&y), vec![3.0, 6.0, 9.0, 7.0], "{mode}");
+        }
+    }
+
+    #[test]
+    fn same_stride_2_output_is_ceil_of_input_over_stride() {
+        // in=5・k=2・s=2: out=3・total=1。
+        let x = row(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        let w = row(&[1.0, 1.0]);
+        let attrs = |mode: &str| ConvAttrs {
+            strides: vec![1, 2],
+            ..auto_attrs(mode)
+        };
+        let up = conv(&x, &w, None, &attrs("SAME_UPPER")).unwrap();
+        assert_eq!(up.shape(), &[1, 1, 1, 3]);
+        assert_eq!(values(&up), vec![3.0, 7.0, 5.0]);
+        let lo = conv(&x, &w, None, &attrs("SAME_LOWER")).unwrap();
+        assert_eq!(values(&lo), vec![1.0, 5.0, 9.0]);
+    }
+
+    #[test]
+    fn same_dilation_uses_effective_kernel() {
+        // k=2・d=3 -> eff=4・in=5 -> total=3。UPPER は (1, 2)、LOWER は (2, 1)。
+        let x = row(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        let w = row(&[1.0, 1.0]);
+        let attrs = |mode: &str| ConvAttrs {
+            dilations: vec![1, 3],
+            ..auto_attrs(mode)
+        };
+        let up = conv(&x, &w, None, &attrs("SAME_UPPER")).unwrap();
+        assert_eq!(values(&up), vec![3.0, 5.0, 7.0, 3.0, 4.0]);
+        let lo = conv(&x, &w, None, &attrs("SAME_LOWER")).unwrap();
+        assert_eq!(values(&lo), vec![2.0, 3.0, 5.0, 7.0, 3.0]);
+        // k=2・d=2 -> eff=3・in=6 -> total=2（対称）。y[i] = p[i] + 10 * p[i + 2]。
+        let x6 = row(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let w10 = row(&[1.0, 10.0]);
+        let sym = ConvAttrs {
+            dilations: vec![1, 2],
+            ..auto_attrs("SAME_UPPER")
+        };
+        let y = conv(&x6, &w10, None, &sym).unwrap();
+        assert_eq!(values(&y), vec![20.0, 31.0, 42.0, 53.0, 64.0, 5.0]);
+    }
+
+    #[test]
+    fn valid_has_no_padding() {
+        let x = row(&[1.0, 2.0, 3.0, 4.0]);
+        let w = row(&[1.0, 1.0]);
+        let y = conv(&x, &w, None, &auto_attrs("VALID")).unwrap();
+        assert_eq!(y.shape(), &[1, 1, 1, 3]);
+        assert_eq!(values(&y), vec![3.0, 5.0, 7.0]);
+        // 入力より大きいカーネルは VALID では出力できず、パディングで救済しない。
+        let big = row(&[1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert!(conv(&x, &big, None, &auto_attrs("VALID")).is_err());
+    }
+
+    #[test]
+    fn same_2d_pads_both_axes_asymmetrically() {
+        // X: 1..9（3x3）・W: 2x2 の全 1 -> 各窓の総和。両軸で total=1。
+        let x = Tensor::<f32>::new((1..=9).map(|v| v as f32).collect(), &[1, 1, 3, 3]).unwrap();
+        let w = Tensor::<f32>::new(vec![1.0; 4], &[1, 1, 2, 2]).unwrap();
+        let up = conv(&x, &w, None, &auto_attrs("SAME_UPPER")).unwrap();
+        assert_eq!(up.shape(), &[1, 1, 3, 3]);
+        assert_eq!(
+            values(&up),
+            vec![12.0, 16.0, 9.0, 24.0, 28.0, 15.0, 15.0, 17.0, 9.0]
+        );
+        let lo = conv(&x, &w, None, &auto_attrs("SAME_LOWER")).unwrap();
+        assert_eq!(
+            values(&lo),
+            vec![1.0, 3.0, 5.0, 5.0, 12.0, 16.0, 11.0, 24.0, 28.0]
+        );
+    }
+
+    #[test]
+    fn same_1d_matches_hand_computed_values_and_shapes() {
+        let x = Tensor::<f32>::new(vec![1.0, 2.0, 3.0, 4.0], &[1, 1, 4]).unwrap();
+        let w = Tensor::<f32>::new(vec![1.0, 1.0], &[1, 1, 2]).unwrap();
+        let up = conv(&x, &w, None, &auto_attrs("SAME_UPPER")).unwrap();
+        assert_eq!(up.shape(), &[1, 1, 4]);
+        assert_eq!(values(&up), vec![3.0, 5.0, 7.0, 4.0]);
+        let lo = conv(&x, &w, None, &auto_attrs("SAME_LOWER")).unwrap();
+        assert_eq!(values(&lo), vec![1.0, 3.0, 5.0, 7.0]);
+        let valid = conv(&x, &w, None, &auto_attrs("VALID")).unwrap();
+        assert_eq!(valid.shape(), &[1, 1, 3]);
+        let strided = ConvAttrs {
+            strides: vec![2],
+            ..auto_attrs("SAME_UPPER")
+        };
+        let y = conv(&x, &w, None, &strided).unwrap();
+        // in=4・k=2・s=2: out=2・total=0。
+        assert_eq!(y.shape(), &[1, 1, 2]);
+        assert_eq!(values(&y), vec![3.0, 7.0]);
+    }
+
+    /// 独立の oracle: 期待パディングを i64 の式で別に求め、入力を明示的にゼロパディングした
+    /// 上で `NOTSET`（pads なし）の `Conv` と一致することを調べる。
+    fn expected_pads(upper: bool, n: i64, k: i64, s: i64, d: i64) -> (i64, i64) {
+        let eff = d * (k - 1) + 1;
+        let out = (n + s - 1) / s;
+        let total = ((out - 1) * s + eff - n).max(0);
+        let (small, large) = (total / 2, total - total / 2);
+        if upper {
+            (small, large)
+        } else {
+            (large, small)
+        }
+    }
+
+    fn zero_pad_2d(x: &Tensor<f32>, hb: usize, he: usize, wb: usize, we: usize) -> Tensor<f32> {
+        let s = x.shape().to_vec();
+        let (n, c, h, w) = (s[0], s[1], s[2], s[3]);
+        let (ph, pw) = (h + hb + he, w + wb + we);
+        let src = x.contiguous();
+        let src = src.as_slice().unwrap();
+        let mut out = vec![0f32; n * c * ph * pw];
+        for nc in 0..n * c {
+            for i in 0..h {
+                for j in 0..w {
+                    out[(nc * ph + i + hb) * pw + j + wb] = src[(nc * h + i) * w + j];
+                }
+            }
+        }
+        Tensor::new(out, &[n, c, ph, pw]).unwrap()
+    }
+
+    #[test]
+    fn same_matches_explicit_zero_padding_over_a_parameter_grid() {
+        let mut checked = 0;
+        for &(h, w_in) in &[(5usize, 6usize), (6, 5), (7, 7), (4, 9)] {
+            for &(kh, kw) in &[(1usize, 1usize), (2, 3), (3, 2), (3, 3)] {
+                for &(sh, sw) in &[(1usize, 1usize), (2, 1), (1, 2), (2, 2), (3, 2)] {
+                    for &(dh, dw) in &[(1usize, 1usize), (2, 1), (1, 2), (2, 2)] {
+                        for &group in &[1usize, 2] {
+                            let cin = 2;
+                            let cout = 2;
+                            let x = Tensor::<f32>::new(
+                                (0..cin * h * w_in)
+                                    .map(|v| ((v * 7 + 3) % 11) as f32 - 5.0)
+                                    .collect(),
+                                &[1, cin, h, w_in],
+                            )
+                            .unwrap();
+                            let wt = Tensor::<f32>::new(
+                                (0..cout * (cin / group) * kh * kw)
+                                    .map(|v| ((v * 5 + 1) % 7) as f32 - 3.0)
+                                    .collect(),
+                                &[cout, cin / group, kh, kw],
+                            )
+                            .unwrap();
+                            let b = Tensor::<f32>::new(vec![0.5, -1.5], &[cout]).unwrap();
+                            let strides = vec![sh as i64, sw as i64];
+                            let dilations = vec![dh as i64, dw as i64];
+                            for upper in [true, false] {
+                                let mode = if upper { "SAME_UPPER" } else { "SAME_LOWER" };
+                                let attrs = ConvAttrs {
+                                    strides: strides.clone(),
+                                    dilations: dilations.clone(),
+                                    group: group as i64,
+                                    auto_pad: mode.to_string(),
+                                    ..ConvAttrs::default()
+                                };
+                                let got = conv(&x, &wt, Some(&b), &attrs).unwrap();
+                                let (hb, he) =
+                                    expected_pads(upper, h as i64, kh as i64, sh as i64, dh as i64);
+                                let (wb, we) = expected_pads(
+                                    upper,
+                                    w_in as i64,
+                                    kw as i64,
+                                    sw as i64,
+                                    dw as i64,
+                                );
+                                let padded = zero_pad_2d(
+                                    &x,
+                                    hb as usize,
+                                    he as usize,
+                                    wb as usize,
+                                    we as usize,
+                                );
+                                let want_attrs = ConvAttrs {
+                                    strides: strides.clone(),
+                                    dilations: dilations.clone(),
+                                    group: group as i64,
+                                    ..ConvAttrs::default()
+                                };
+                                let want = conv(&padded, &wt, Some(&b), &want_attrs).unwrap();
+                                assert_eq!(
+                                    got.shape(),
+                                    &[1, cout, h.div_ceil(sh), w_in.div_ceil(sw)],
+                                    "{mode} h={h} w={w_in} k=({kh},{kw}) s=({sh},{sw}) d=({dh},{dw})"
+                                );
+                                assert_eq!(got.shape(), want.shape());
+                                assert_eq!(
+                                    values(&got),
+                                    values(&want),
+                                    "{mode} h={h} w={w_in} k=({kh},{kw}) s=({sh},{sw}) d=({dh},{dw}) g={group}"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 4 * 5 * 4 * 2 * 2);
     }
 
     #[test]
