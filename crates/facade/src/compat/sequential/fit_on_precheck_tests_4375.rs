@@ -1,4 +1,4 @@
-//! イシュー #4375: `fit_on` 系の E1（層の許可リスト・eval 経路の静的判定・`MemoryOps` 能力判定）の
+//! `fit_on` 系の E1（層の許可リスト・eval 経路の静的判定・`MemoryOps` 能力判定）の
 //! 単体テスト。副作用のない純関数を直接呼ぶ（公開入口を通す検査は `training/fit_on_tests_4375.rs`）。
 //!
 //! 判定の正は `docs/compat-gpu-fit-entry-decision.md` §4 E1・§9 段階 1・§17 項目 4。
@@ -212,13 +212,13 @@ fn eval_layout_static_check_matches_production_plan_and_builder() {
     // 本番の E1 判定（恒等層を除いた `FitOnLayerPlan::eval_chain_is_buildable`）を評価し、
     // 恒等層（p = 0 の Dropout 系）を含まない構成では既存ビルダー
     // `build_device_chain_steps(..).is_some()`（CPU store の leaves）と突き合わせる。
-    // 恒等層を含む構成と Sigmoid・Tanh・GELU を含む構成（#4377 で eval だけ広げた）は、ビルダーとの
+    // 恒等層を含む構成と Sigmoid・Tanh・GELU を含む構成は、ビルダーとの
     // 差があるため期待値を直接固定する。
     let models: Vec<(Sequential, Option<bool>)> = vec![
         (base(), None),
         (base().add_relu(), None),
         (base().add_relu().add_linear(4, 2, 2).unwrap(), None),
-        // Sigmoid・Tanh・GELU は #4377 で fit の検証（`Loss` 末尾の eval）が対応した。Logits 末尾の
+        // Sigmoid・Tanh・GELU は fit の検証（`Loss` 末尾の eval）が対応する。Logits 末尾の
         // 既存ビルダーは ReLU のままなので突き合わせず、期待値を固定する。
         (base().add_sigmoid(), Some(true)),
         (base().add_tanh(), Some(true)),
@@ -256,7 +256,7 @@ fn eval_layout_static_check_matches_production_plan_and_builder() {
         }
     }
     // Sigmoid・Tanh・GELU: 検証経路（E1 の eval 判定）は許可し、既存の予測経路
-    // （`predict_chain_layout_is_buildable`・`build_device_chain_steps`）は従来どおり拒否する。
+    // （`predict_chain_layout_is_buildable`・`build_device_chain_steps`）は拒否する。
     // 検証側の拡張が予測側へ波及したときにここで検出する。
     for m in [base().add_sigmoid(), base().add_tanh(), base().add_gelu()] {
         let plan = m.fit_on_layer_plan(CTX).expect("E1 の層判定を通る");
@@ -415,7 +415,7 @@ fn metal_caps_accept_sigmoid_gelu_and_reject_tanh_on_dense_and_node_routes() {
 
 /// 静的拒否条件の列挙（チェーンの `plan_train_chain` が、データを見ずにモデル構造だけで
 /// `Unsupported` にするもの）。E1 の `check_chain_static` が同じ述語で判定することを確かめる
-/// （PR #4469 Codex P1: `Linear → Linear`・最終出力幅 0）。
+/// （`Linear → Linear`・最終出力幅 0 を含む）。
 #[test]
 fn chain_static_check_rejects_unactivated_middle_and_zero_width_output() {
     let msg = |m: &Sequential| match m.fit_on_layer_plan(CTX).unwrap().check_chain_static(CTX) {
@@ -1026,8 +1026,8 @@ fn mean_after_attention_is_accepted_on_cpu_only() {
     }
 }
 
-/// デバイスの層フラグ（イシュー #4495。所有者決定 2026-11-27: CPU → CUDA → Metal の順に段階解除。
-/// CUDA は #4510 で LayerNorm・Embedding・MHA・CNN を解除し、TEL・Mean・ノード経路の Adam は閉じたまま）。
+/// デバイスの層フラグ（CPU → CUDA → Metal の順に段階解除。CUDA は LayerNorm・Embedding・MHA・CNN を
+/// 解除し、TEL・Mean・ノード経路の Adam は閉じたまま）。
 /// 公開入口は `resolve_ops` が CI で CUDA・Metal を落とすため、純関数を直接呼んで固定する。
 #[test]
 fn device_layer_flags_open_cuda_and_metal_for_stage23() {

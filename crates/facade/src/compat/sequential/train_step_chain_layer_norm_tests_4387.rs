@@ -1,6 +1,5 @@
-//! イシュー #4387: 常駐チェーンの LayerNorm を、**同一デバイス上の独立した参照経路**と突き合わせる
-//! facade 側テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md` §10・§17 の #4387 の節。承認記録
-//! 〈#4361 の所有者承認〉の決定 1〜3）。
+//! 常駐チェーンの LayerNorm を、**同一デバイス上の独立した参照経路**と突き合わせる facade 側テスト
+//! （決定記録 `docs/compat-gpu-fit-entry-decision.md` §10・§17 の #4387 の節）。
 //!
 //! # 役割
 //! 内部入口 `optim::resident_train_chain::train_step_device_chain_nodes_with_loss`（ノード列版）を
@@ -15,18 +14,18 @@
 //! Tape の `Op::LayerNorm`（forward は `BackendOps::layer_norm`、backward は `layer_norm_vjp_rows`）で、
 //! チェーンの部品〈`layer_norm_*_device_*`〉は使わない。
 //!
-//! # 判定（承認記録 決定 2）
-//! - 既定は bit 一致（NaN のみクラス一致）。
-//! - 対照（LayerNorm なしの MLP）で、チェーンの Linear と参照の Linear が bit 一致するかを先に確かめる。
-//! - 判定は緩めない。bit 一致しない構成が出たら、その構成だけ同一デバイスの参照との REQ-2 統一複合判定
+//! # 判定
+//! - 既定は bit 一致（NaN のみクラス一致）で、緩めない。対照（LayerNorm なしの MLP）で、チェーンの Linear と
+//!   参照の Linear が bit 一致するかを先に確かめる。
+//! - bit 一致しない構成が出たら、その構成だけ同一デバイスの参照との REQ-2 統一複合判定
 //!   （`Cmp::BitOrComposite`。定数は不変）へ切り替え、理由を決定記録 §10 に実測として書く。REQ-2 でも外れる
 //!   構成が出たら止めて所有者へ戻す。
 //!
 //! # 範囲外
-//! CUDA の LayerNorm 部品は #4505、Metal は #4516 で実装済み（本ファイルの `cuda`・`metal` モジュールが実機で
-//! 比較する。`#[ignore]`）。ROCm は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` の E1 は LayerNorm を
-//! CPU だけで受理する（#4495。`fit_on_precheck_tests_4375`・`training/fit_on_seq_layers_tests_4495`）。
-//! CUDA の `fit_on` 解放は #4510 で済み（`fit_on_precheck_tests_4375`）、Metal は #4521 で解除済み。P5 の公開入口（`init_device_param_store`）の拒否は不変。Adam／AdamW の optimizer 入口は
+//! CUDA・Metal の実機比較は本ファイルの `cuda`・`metal` モジュール（`#[ignore]`）。ROCm は未実装
+//! （既定の `Unsupported`。決定記録 §14）。`fit_on` の E1 は LayerNorm を CPU だけで受理し、CUDA・Metal は
+//! 解除済み（`fit_on_precheck_tests_4375`・`training/fit_on_seq_layers_tests_4495`）。P5 の公開入口
+//! （`init_device_param_store`）の拒否は不変。Adam／AdamW の optimizer 入口は
 //! `api_surface` が参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。

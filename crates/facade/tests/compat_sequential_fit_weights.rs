@@ -1,6 +1,5 @@
 //! `FitWeights`・`Sequential::fit_with_weights`・`FitConfig::validation_split`
-//! （イシュー #2564・親 #2562。公開形は `docs/compat-fit-sample-weighting-decision.md`
-//! §11.1）の facade 経由の統合テスト。
+//! （公開形は `docs/compat-fit-sample-weighting-decision.md` §11.1）の facade 経由の統合テスト。
 //!
 //! 検証の柱: (1) 重み既定・分割なしで既存 `fit_with_metrics` と bit 完全一致、
 //! (2) 重み付き損失が手計算式 `Σ w_i·l_i / N_batch` と一致（REQ-2 統一複合判定。
@@ -369,7 +368,7 @@ fn validation_split_is_effective_for_every_entry_and_enables_val_monitors() {
     cls_model(Loss::CrossEntropy)
         .fit_with_callbacks(&x, &y, cfg, None, &mut cbs)
         .unwrap();
-    // 0.0 / -0.0 は分割なし（val_loss は空・ValLoss 監視は従来どおり拒否）。
+    // 0.0 / -0.0 は分割なし（val_loss は空・ValLoss 監視は拒否）。
     for z in [0.0f32, -0.0] {
         let cfg0 = FitConfig::new(2, 4).validation_split(z);
         let h = cls_model(Loss::CrossEntropy).fit(&x, &y, cfg0).unwrap();
@@ -651,7 +650,7 @@ fn undefined_loss_and_optimizer_combinations_are_rejected() {
     );
 }
 // ---------------------------------------------------------------------
-// 5. レビュー指摘の回帰（#2823）
+// 5. 係数検査の回帰
 // ---------------------------------------------------------------------
 
 /// 後続バッチの不正 target は、先行バッチの更新より前に拒否される（パラメータ不変）。
@@ -795,7 +794,7 @@ fn unrepresentable_coefficient_is_rejected_before_update() {
     assert_rejected(&mut m, r, &before, "unrepresentable coef");
 }
 
-/// 後続バッチだけが表現不能な係数になる場合も、先行バッチの更新前に拒否する（レビュー指摘 #2823）。
+/// 後続バッチだけが表現不能な係数になる場合も、先行バッチの更新前に拒否する。
 #[test]
 fn unrepresentable_coefficient_in_late_batch_is_rejected_before_update() {
     let _g = test_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -874,7 +873,7 @@ fn small_weight_with_large_residual_does_not_overflow() {
 }
 
 /// shuffle なしでは各サンプルの実バッチサイズで係数を検証する（N=3・batch=2 では先頭バッチの
-/// 実サイズは 2。最小バッチサイズ 1 で一律検査すると有限な入力を誤拒否する。レビュー指摘 #2823）。
+/// 実サイズは 2。最小バッチサイズ 1 で一律検査すると有限な入力を誤拒否する）。
 #[test]
 fn no_shuffle_validates_coefficients_with_actual_batch_size() {
     let _g = test_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1002,7 +1001,7 @@ fn weighted_mse_large_equal_operands_and_scale_above_one_is_finite() {
 }
 
 /// shuffle=true の事前係数検査は最小バッチサイズ（overflow）だけでなく最大バッチサイズ
-/// （ゼロへのアンダーフロー）でも行い、更新前に拒否する（レビュー指摘 #2823）。
+/// （ゼロへのアンダーフロー）でも行い、更新前に拒否する。
 #[test]
 fn shuffle_ce_underflow_at_max_batch_size_is_rejected_before_update() {
     let _g = test_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1069,7 +1068,7 @@ fn weighted_mse_overflow_row_does_not_poison_finite_row() {
     assert!(h.loss[0].is_finite(), "loss = {}", h.loss[0]);
 }
 // ---------------------------------------------------------------------
-// 5. 勾配累積で非有限化する重み付き勾配の拒否（レビュー指摘 #2823・P1）
+// 5. 勾配累積で非有限化する重み付き勾配の拒否
 // ---------------------------------------------------------------------
 
 /// 各マイクロバッチの勾配は有限（bias ≈ ±1.5e38）だが f32 累積で ±inf になる最小構成。

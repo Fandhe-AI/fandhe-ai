@@ -3,10 +3,8 @@
 //! **純再エクスポートモジュール**（`crate::nn::init`・`crate::nn::kv_cache` と同型。
 //! facade 独自の型・関数は持ち込まない）。
 //!
-//! イシュー #2602（親 #2600・ルート #2499 の一括承認。
-//! `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6033824965`。
-//! `docs/compat-api-scope.md` §5 経路 2。決定記録は
-//! `docs/facade-nn-loss-structs-exposure-decision.md` §4）。
+//! 公開形の決定記録は `docs/facade-nn-loss-structs-exposure-decision.md` §4（適用範囲は
+//! `docs/compat-api-scope.md` §5 経路 2）。
 //!
 //! # 公開する 24 名
 //!
@@ -15,9 +13,8 @@
 //!   `CosineEmbeddingLoss`・`MarginRankingLoss`・`TripletMarginLoss`・
 //!   `PoissonNllLoss`・`CtcLoss`
 //! - 引数型 10: `Reduction`・オプション型 9 = `CrossEntropyOptions`・`TripletMarginOptions`・
-//!   `PoissonNllOptions`・`CtcLossOptions`（#2602）と、`BceWithLogitsOptions`・
-//!   `GaussianNllOptions`・`MultiMarginOptions`・`MultiLabelSoftMarginOptions`・
-//!   `SigmoidFocalLossOptions`（#2854）
+//!   `PoissonNllOptions`・`CtcLossOptions`・`BceWithLogitsOptions`・`GaussianNllOptions`・
+//!   `MultiMarginOptions`・`MultiLabelSoftMarginOptions`・`SigmoidFocalLossOptions`
 //!
 //! 引数型は構造体のコンストラクタや `Var` の公開済みメソッドが引数に取るため、
 //! 同じ経路で出さないと facade 単独では呼べない。`Reduction` とオプション型は
@@ -43,7 +40,7 @@
 //! let _ce = CrossEntropyLoss { class_dim: 1, reduction: Reduction::Mean };
 //! ```
 //!
-//! # `Var` の損失メソッド 3 本（イシュー #2677 の承認形）
+//! # `Var` の損失メソッド 3 本
 //!
 //! `Var::hinge_embedding_loss`・`Var::soft_margin_loss`・`Var::multilabel_margin_loss` は
 //! 引数の `Reduction` を本モジュールの `Reduction` で名指しする（root には出さない）。
@@ -68,7 +65,7 @@
 //! assert!((ml.to_tensor().host_slice()[0] - 0.85).abs() < 1e-6);
 //! ```
 
-//! # `Var` の損失メソッド 5 本（イシュー #2854 の承認形）
+//! # `Var` の損失メソッド 5 本
 //!
 //! `Var::bce_with_logits_loss_with`・`gaussian_nll_loss`・`multi_margin_loss`・
 //! `multilabel_soft_margin_loss`・`sigmoid_focal_loss` が取るオプション型 5 つは、本モジュールの

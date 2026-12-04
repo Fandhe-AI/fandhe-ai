@@ -1,45 +1,29 @@
-//! `fandhe_ai_autodiff::activation_ops`（イシュー #2146。facade 公開は #2516 の
-//! `Var::mish` 等の委譲メソッドで、委譲先は本入口と同一経路。
-//! `crates/autodiff/src/activation_ops.rs` モジュール doc
-//! 参照）のバックエンド間 parity テスト（`matrix_ops_backend_parity.rs`
-//! と同型）。
+//! `fandhe_ai_autodiff::activation_ops`（facade 公開は `Var::mish` 等の委譲メソッドで、委譲先は本入口と
+//! 同一経路。`crates/autodiff/src/activation_ops.rs` モジュール doc 参照）のバックエンド間 parity テスト
+//! （`matrix_ops_backend_parity.rs` と同型）。
 //!
-//! `activation_ops` モジュール自体は facade から再エクスポートされないため、本テスト
-//! は `fandhe_ai_autodiff::activation_ops::*` を直接 use する（facade
-//! の dev 依存に `fandhe-ai-autodiff` が既に含まれている）。
+//! `activation_ops` モジュール自体は facade から再エクスポートされないため、本テストは
+//! `fandhe_ai_autodiff::activation_ops::*` を直接 use する（facade の dev 依存に `fandhe-ai-autodiff` が
+//! 既に含まれている）。
 //!
-//! 本ファイルの契約は `mish`／`hardtanh`／`relu6`／`prelu`／`glu` の
-//! 各演算 × {forward, backward} × {CPU vs NaiveOps, CUDA vs CPU, Metal
-//! vs CPU} の各セルを埋めることであり、以下の関数名は網羅表と一対一
-//! 対応する（`rearrange_ops_backend_parity.rs`／`matrix_ops_backend_
-//! parity.rs` の教訓: 関数名・doc が謳う対象と実際に実行する演算が
-//! ずれる codex-review 指摘の再発防止）。
+//! 本ファイルの契約は `mish`／`hardtanh`／`relu6`／`prelu`／`glu` の各演算 × {forward, backward} ×
+//! {CPU vs NaiveOps, CUDA vs CPU, Metal vs CPU} の各セルを埋めることであり、以下の関数名は網羅表と
+//! 一対一対応する（関数名・doc が謳う対象と実際に実行する演算がずれないようにする）。
 //!
-//! **判定方式の割り当て**（`crate::activation_ops` モジュール doc
-//! 「数値契約」参照）:
-//! - bit 完全一致: `hardtanh`／`relu6`（forward・backward とも）・
-//!   `prelu`（forward・入力勾配）
-//! - REQ-2 統一複合判定: `mish`（forward・backward とも）・`glu`
-//!   （forward・backward とも）・`prelu`（`weight` 勾配）
+//! **判定方式の割り当て**（`crate::activation_ops` モジュール doc「数値契約」参照）:
+//! - bit 完全一致: `hardtanh`／`relu6`（forward・backward とも）・`prelu`（forward・入力勾配）
+//! - REQ-2 統一複合判定: `mish`（forward・backward とも）・`glu`（forward・backward とも）・
+//!   `prelu`（`weight` 勾配）
 //!
-//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と
-//!   `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
-//!   - bit 完全一致 forward（`hardtanh`／`relu6`／`prelu` 入力・出力）:
-//!     `cpu_bit_exact_forward_matches_naive_reference`
-//!   - bit 完全一致 backward（`hardtanh`／`relu6`／`prelu` 入力勾配）:
-//!     `cpu_bit_exact_backward_matches_naive_reference`
-//!   - REQ-2 forward（`mish`／`glu`）:
-//!     `cpu_req2_forward_matches_naive_reference_within_tolerance`
-//!   - REQ-2 backward（`mish`／`glu`／`prelu` の `weight` 勾配）:
-//!     `cpu_req2_backward_matches_naive_reference_within_tolerance`
-//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os =
-//!   "macos")` 限定〉／`tape_for(Device::Cuda(0))` で同じ経路を CPU
-//!   tape と比較）: 上記 forward 2 種（bit 完全一致・REQ-2）と backward
-//!   2 種を `cuda_*`／`metal_*` という接頭辞で対称に置く（計 8 件）。
-//!
-//!   実機（DGX Spark GB10／Apple Silicon）への到達手段が本エージェント
-//!   実行環境にないため未実施のまま Mac／GB10 セッションへ申し送る
-//!   （`docs/perf/logs/activation-ops-2146/README.md`）。
+//! - 属性なし（`fandhe_ai::tape()`〈`CpuBackendOps`〉と `fandhe_ai_autodiff::Tape::new()`〈`NaiveOps`〉の突き合わせ）:
+//!   - bit 完全一致 forward（`hardtanh`／`relu6`／`prelu` 入力・出力）: `cpu_bit_exact_forward_matches_naive_reference`
+//!   - bit 完全一致 backward（`hardtanh`／`relu6`／`prelu` 入力勾配）: `cpu_bit_exact_backward_matches_naive_reference`
+//!   - REQ-2 forward（`mish`／`glu`）: `cpu_req2_forward_matches_naive_reference_within_tolerance`
+//!   - REQ-2 backward（`mish`／`glu`／`prelu` の `weight` 勾配）: `cpu_req2_backward_matches_naive_reference_within_tolerance`
+//! - `#[ignore]`（`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉／`tape_for(Device::Cuda(0))` で
+//!   同じ経路を CPU tape と比較）: 上記 forward 2 種と backward 2 種を `cuda_*`／`metal_*` という接頭辞で
+//!   対称に置く（計 8 件）。実機（DGX Spark GB10／Apple Silicon）では未実施で、
+//!   `docs/perf/logs/activation-ops-2146/README.md` へ申し送る。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

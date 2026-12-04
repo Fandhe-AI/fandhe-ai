@@ -1,30 +1,20 @@
-//! Dataset／DataLoader 公開面（イシュー #1615・親 #1602。`docs/
-//! dataset-dataloader-design.md`）。
+//! Dataset／DataLoader 公開面（`docs/dataset-dataloader-design.md`）。
 //!
-//! `fandhe_ai_tensor_core::data`（`Dataset`・`TensorDataset`・
-//! `DataLoader`・`DataLoaderConfig`・`Batches`・`DataError`）と、
-//! イシュー #2182 で追加し #2505（ルート #2499 本文「承認範囲」節の一括承認。適用記録は
-//! `docs/compat-api-scope.md`、公開形は
-//! `docs/tensor-core-data-sampler-hooks-decision.md` §5）で公開した
-//! Sampler／フック系 11 名（`Sampler`・`SequentialSampler`・
-//! `RandomSampler`・`WeightedRandomSampler`・`SamplerDataLoader`・
-//! `SamplerBatches`・`HookedDataLoader`・`HookedBatches`・`TransformFn`・
-//! `CollateFn`・`default_collate`）をそのまま再エクスポートする
-//! さらにイシュー #2183 のマルチワーカー prefetch 3 名（`PrefetchConfig`・
-//! `PrefetchDataLoader`・`PrefetchBatches`）も #2506（ルート #2499 の承認。
-//! 公開形は `docs/tensor-core-data-prefetch-decision.md` §4・§8）で公開した。
-//! prefetch は `std::thread`／`mpsc` ベースで rayon は使わず、
+//! `fandhe_ai_tensor_core::data` の `Dataset`・`TensorDataset`・`DataLoader`・`DataLoaderConfig`・
+//! `Batches`・`DataError`、Sampler／フック系 11 名（`Sampler`・`SequentialSampler`・
+//! `RandomSampler`・`WeightedRandomSampler`・`SamplerDataLoader`・`SamplerBatches`・
+//! `HookedDataLoader`・`HookedBatches`・`TransformFn`・`CollateFn`・`default_collate`。適用記録は
+//! `docs/compat-api-scope.md`、公開形は `docs/tensor-core-data-sampler-hooks-decision.md` §5）、
+//! マルチワーカー prefetch 3 名（`PrefetchConfig`・`PrefetchDataLoader`・`PrefetchBatches`。公開形は
+//! `docs/tensor-core-data-prefetch-decision.md` §4・§8）を、そのまま再エクスポートする
+//! **純再エクスポートモジュール**（`crate::optim` と同型。facade 独自の型・関数は持ち込まず、
+//! 既存 `DataLoader` への統合もしない）。prefetch は `std::thread`／`mpsc` ベースで rayon は使わず、
 //! `Sequential::fit` へは結線しない。
-//! これらをそのまま再エクスポートする
-//! **純再エクスポートモジュール**（`crate::optim` と同型。facade 独自の
-//! 型・関数は持ち込まず、既存 `DataLoader` への統合もしない）。
 //!
-//! Dataset／DataLoader はホスト側だけで完結するバッチ供給ユーティリティ
-//! であり `Op`／`BackendOps`／VJP を経由しないため、`autodiff`
-//! （`fandhe_ai_autodiff`）を経由せず `fandhe_ai_tensor_core` から直接
-//! 再エクスポートする（`crate::{Device, Tensor}` 等の既存トップレベル
-//! 再エクスポートと同じ経路。`fandhe_ai::rng`／`creation` 相当のモジュール
-//! を今後追加する場合も同型になる想定）。
+//! Dataset／DataLoader はホスト側だけで完結するバッチ供給ユーティリティであり
+//! `Op`／`BackendOps`／VJP を経由しないため、`autodiff`（`fandhe_ai_autodiff`）を経由せず
+//! `fandhe_ai_tensor_core` から直接再エクスポートする（`crate::{Device, Tensor}` 等の既存
+//! トップレベル再エクスポートと同じ経路）。
 //!
 //! # 利用例
 //!

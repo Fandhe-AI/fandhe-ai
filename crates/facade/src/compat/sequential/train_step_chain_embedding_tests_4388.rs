@@ -1,6 +1,5 @@
-//! イシュー #4388: 常駐チェーンの先頭 Embedding を、**同一デバイス上の独立した参照経路**と突き合わせる
-//! facade 側テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md` §10・§17 の #4388 の節。承認記録
-//! 〈#4361 の所有者承認〉の決定 1〜3）。
+//! 常駐チェーンの先頭 Embedding を、**同一デバイス上の独立した参照経路**と突き合わせる facade 側テスト
+//! （決定記録 `docs/compat-gpu-fit-entry-decision.md` §10・§17 の #4388 の節）。
 //!
 //! # 役割
 //! 内部入口 `optim::resident_train_chain::train_step_device_chain_nodes_with_loss`（ノード列版）と
@@ -16,17 +15,16 @@
 //! Embedding の forward は Tape の gather、backward は Tape の Embedding VJP（ゼロへ scatter-add →
 //! `padding_idx` 行を 0）で、チェーンの部品〈`embedding_*_device_*`〉は使わない。
 //!
-//! # 判定（承認記録 決定 2）
-//! - 既定は bit 一致（NaN のみクラス一致）。
-//! - 判定は緩めない。bit 一致しない構成が出たら、その構成だけ同一デバイスの参照との REQ-2 統一複合判定
-//!   （`Cmp::BitOrComposite`。定数は不変）へ切り替え、理由を決定記録 §17 に実測として書く。REQ-2 でも外れる
-//!   構成が出たら止めて所有者へ戻す（本ファイルの構成はすべて bit 一致する）。
+//! # 判定
+//! 既定は bit 一致（NaN のみクラス一致）で、緩めない。bit 一致しない構成が出たら、その構成だけ同一デバイスの
+//! 参照との REQ-2 統一複合判定（`Cmp::BitOrComposite`。定数は不変）へ切り替え、理由を決定記録 §17 に実測として
+//! 書く。REQ-2 でも外れる構成が出たら止めて所有者へ戻す（本ファイルの構成はすべて bit 一致する）。
 //!
 //! # 範囲外
-//! CUDA の Embedding 部品は #4506、Metal は #4517 で実装し、`#[ignore]` の実機テスト（末尾の `mod cuda`・
-//! `mod metal`）を置く。ROCm は未実装（既定の `Unsupported`。決定記録 §14）。`fit_on` は CUDA で #4510 に解除済み、Metal では Embedding を引き続き拒否する
-//! （`fit_on_precheck_tests_4375`・本ファイルの末尾のテスト）。Adam／AdamW の optimizer 入口は `api_surface` が
-//! 参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
+//! CUDA（#4506）・Metal（#4517）の実機テストは `#[ignore]` の `mod cuda`・`mod metal`。ROCm は未実装
+//! （既定の `Unsupported`。決定記録 §14）。`fit_on` は CUDA では解除済みで、Metal では Embedding を引き続き
+//! 拒否する（`fit_on_precheck_tests_4375`・本ファイルの末尾のテスト）。Adam／AdamW の optimizer 入口は
+//! `api_surface` が参照を許す facade ファイルを固定しているため、ここでは SGD だけを使う。
 
 #![allow(deprecated)] // 参照経路は非推奨の `register_resident_leaves` を意図的に使う（上記）。
 

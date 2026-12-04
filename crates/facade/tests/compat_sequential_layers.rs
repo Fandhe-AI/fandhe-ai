@@ -1,33 +1,25 @@
-//! `compat::Sequential::add_*`（LayerNorm／RmsNorm／BatchNorm1d／
-//! BatchNorm2d／Embedding／MultiheadAttention。イシュー #1760・親
-//! #1618）の facade 公開面を検証する統合テスト（`compat_sequential_
-//! conv.rs` と同型。CPU のみで Linux 実行可能）。
+//! `compat::Sequential::add_*`（LayerNorm／RmsNorm／BatchNorm1d／BatchNorm2d／Embedding／
+//! MultiheadAttention）の facade 公開面を検証する統合テスト（`compat_sequential_conv.rs` と同型。
+//! CPU のみで Linux 実行可能）。
 //!
 //! - `add_*` の無効引数拒否（各層 1 件ずつ）。
-//! - `predict`（tape 不要経路）と `forward`（`fandhe_ai::tape()` 上）が
-//!   bit 完全一致（層ごと単体・混在モデル）。
-//! - `bind().forward` が手動合成（`Var::layer_norm`／`rms_norm`／
-//!   `batch_norm_*`／`embedding`・`MultiheadAttentionVars::new` +
-//!   `LinearVars`）と forward・勾配とも bit 完全一致。
-//! - 全種混在モデルで `trainable_parameters()` の shape 列 ==
-//!   `named_parameters()`・`bind().trainable_vars()`／
-//!   `trainable_grads()` の件数一致。
-//! - `TransformerEncoderLayer` 単体でも同様に `bind().trainable_vars()`
-//!   ／`trainable_grads()` の件数が `trainable_parameters()`（16 件）
-//!   と一致する（レビュー指摘の回帰ガード。`self.encoders` を収集し
-//!   忘れると 0 件になり黙って学習されない罠を防ぐ）。
-//! - `TransformerDecoderLayer`（#2532）も同様（26 パラメータ・`predict`／`forward` bit 一致・
-//!   encoder との混在・常駐経路 `Unsupported`）。
+//! - `predict`（tape 不要経路）と `forward`（`fandhe_ai::tape()` 上）が bit 完全一致（層ごと単体・混在モデル）。
+//! - `bind().forward` が手動合成（`Var::layer_norm`／`rms_norm`／`batch_norm_*`／`embedding`・
+//!   `MultiheadAttentionVars::new` + `LinearVars`）と forward・勾配とも bit 完全一致。
+//! - 全種混在モデルで `trainable_parameters()` の shape 列 == `named_parameters()`・
+//!   `bind().trainable_vars()`／`trainable_grads()` の件数一致。
+//! - `TransformerEncoderLayer` 単体でも `bind().trainable_vars()`／`trainable_grads()` の件数が
+//!   `trainable_parameters()`（16 件）と一致する（`self.encoders` の収集漏れで 0 件になり黙って学習されない
+//!   罠の回帰ガード）。
+//! - `TransformerDecoderLayer` も同様（26 パラメータ・`predict`／`forward` bit 一致・encoder との混在・
+//!   常駐経路 `Unsupported`）。
 //! - SGD 学習ループで loss 減少。
-//! - `apply_parameters`: shape 保存更新が `predict` に反映・
-//!   BatchNorm の running stats／`training` が in-place 更新後も保持
-//!   される（`Rebuilt` 方式〈層丸ごと再構築〉の罠を避けたことの回帰
-//!   ガード）。
-//! - BatchNorm モード: `eval()` 後の `predict` は running stats を
-//!   更新しない・train モードの `M<=1` は `InvalidArgument`。
+//! - `apply_parameters`: shape 保存更新が `predict` に反映され、BatchNorm の running stats／`training` が
+//!   in-place 更新後も保持される（`Rebuilt` 方式〈層丸ごと再構築〉の罠を避けたことの回帰ガード）。
+//! - BatchNorm モード: `eval()` 後の `predict` は running stats を更新しない・train モードの `M<=1` は
+//!   `InvalidArgument`。
 //! - Embedding の f32 id 入力の拒否（非整数・負・NaN）。
-//! - 常駐経路ガード: 新規 6 種を含むモデルで `init_device_param_store`
-//!   が `Unsupported`。
+//! - 常駐経路ガード: 上の 6 種を含むモデルで `init_device_param_store` が `Unsupported`。
 
 use fandhe_ai::compat::Sequential;
 use fandhe_ai::optim::{Sgd, SgdConfig};

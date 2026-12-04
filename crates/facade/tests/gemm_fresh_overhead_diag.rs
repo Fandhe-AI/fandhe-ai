@@ -1,58 +1,44 @@
-//! `scripts/bench/framework-compare/` の fresh／reuse GEMM プロトコル差分
-//! を facade 公開 API で再現し、N=2048 のみに現れる約 166 ms の再現性
-//! ある固定コスト（イシュー #956）の帰属をトグル変種で切り分ける実機
-//! 専用診断ベンチ。
+//! `scripts/bench/framework-compare/` の fresh／reuse GEMM プロトコル差分を facade 公開 API で再現し、
+//! N=2048 のみに現れる約 166 ms の再現性ある固定コスト（イシュー #956）の帰属をトグル変種で切り分ける
+//! 実機専用診断ベンチ。
 //!
 //! # なぜ facade（本クレート）に置くか
 //!
-//! イシュー #956 が観測した固定コストは `tape_for` からの一連の結線
-//! （composition root）+ `tape.var` + `matmul` + ホスト実体化 +
-//! `Tape` drop という facade 公開 API 経由の区間全体で発生する
-//! （`bench-fandhe/src/main.rs::run_gemm` がまさにこの経路）。
-//! `crates/backend-cuda/src/fresh_overhead_diag_tests.rs`（Phase 1-A）は
-//! `CudaGemm`／`context_cache` を直接使う下位レイヤのフェーズ分解を担い、
-//! 本ファイルは「facade 経路のどの構成要素を変えると固定コストが消える
-//! か」を切り分ける上位レイヤの診断を担う（`tape_cuda_cache_bench.rs`
-//! と同型の役割分担）。
+//! 固定コストは `tape_for` からの一連の結線（composition root）+ `tape.var` + `matmul` + ホスト実体化 +
+//! `Tape` drop という facade 公開 API 経由の区間全体で発生する（`bench-fandhe/src/main.rs::run_gemm` が
+//! この経路）。`crates/backend-cuda/src/fresh_overhead_diag_tests.rs` は `CudaGemm`／`context_cache` を
+//! 直接使う下位レイヤのフェーズ分解を担い、本ファイルは「facade 経路のどの構成要素を変えると固定コストが
+//! 消えるか」を切り分ける上位レイヤの診断を担う（`tape_cuda_cache_bench.rs` と同型の役割分担）。
 //!
-//! # 帰属の明確化（実装計画 §2.1・§2.3。詳細は `fresh_overhead_diag_
-//! tests.rs` 冒頭コメントを参照。ここでは facade 経路固有の要点のみ）
+//! # 帰属の要点（詳細は `fresh_overhead_diag_tests.rs` 冒頭コメント）
 //!
-//! `bench-fandhe/src/main.rs::run_gemm`（fresh）は 1 イテレーションごとに
-//! 新規 `tape_for` → `tape.var`×2 → `matmul` → `to_tensor().contiguous()
-//! .as_slice().to_vec()`（チェックサム。16 MiB 相当のホストコピーを
-//! 追加で発生させる）→ `Tape` drop、という順で計測区間を構成する。
-//! `Tape` drop 時、matmul の結果ノード（`TapeNode.value: OnceCell
-//! <Tensor<f32>>`。`crates/autodiff/src/tape.rs`）が保持する C の
-//! `Tensor<f32>`（N=2048 で 16 MiB の `Arc<Storage>`）はここで解放される
-//! （`run_gemm_reuse` では `Tape` を使い回すため蓄積され解放されない）。
+//! `run_gemm`（fresh）は 1 イテレーションごとに新規 `tape_for` → `tape.var`×2 → `matmul` →
+//! `to_tensor().contiguous().as_slice().to_vec()`（チェックサム。16 MiB 相当のホストコピーを追加で発生させる）
+//! → `Tape` drop の順で計測区間を構成する。`Tape` drop 時に matmul の結果ノード（`TapeNode.value`。
+//! `crates/autodiff/src/tape.rs`）が保持する C の `Tensor<f32>`（N=2048 で 16 MiB の `Arc<Storage>`）が
+//! 解放される（`run_gemm_reuse` は `Tape` を使い回すため解放されない）。
 //!
-//! # 変種（P0〜P4。実装計画 §4.1-B）
+//! # 変種（P0〜P4）
 //!
 //! - **P0 (fresh)**: `bench-fandhe::run_gemm` と同一の呼び出し列
-//! - **P1 (reuse)**: `bench-fandhe::run_gemm_reuse` と同一の呼び出し列
-//!   （P0 との checksum 一致を確認する唯一の hard assert）
-//! - **P2 (fresh + keep C alive)**: fresh だが `to_tensor()` の
-//!   `Tensor<f32>`（`Arc<Storage>` の安価な clone）をループ外の `Vec` に
-//!   保持し、`Tape` drop によるホストバッファ解放を実質的に抑止する
-//!   （H3 判別: 解放コスト自体が支配的なら P2 は P0 より速いはず）
-//! - **P3 (fresh + tape drop 計測区間外)**: fresh だが `Tape` の drop を
-//!   `Instant::elapsed()` 呼び出しの後（別の `Instant` で）行い、
-//!   「本体（matmul + 実体化）」と「drop」のコストを分離する
-//! - **P4 (fresh, checksum を as_slice 直読み)**: fresh だが checksum の
-//!   `.to_vec()`（16 MiB の追加ホストコピー）を省き `as_slice()` を直接
-//!   集計し、`to_vec()` 自体の寄与を分離する
+//! - **P1 (reuse)**: `bench-fandhe::run_gemm_reuse` と同一の呼び出し列（P0 との checksum 一致を確認する
+//!   唯一の hard assert）
+//! - **P2 (fresh + keep C alive)**: `to_tensor()` の `Tensor<f32>`（`Arc<Storage>` の安価な clone）を
+//!   ループ外の `Vec` に保持し、`Tape` drop によるホストバッファ解放を実質的に抑止する
+//!   （解放コスト自体が支配的なら P2 は P0 より速いはず）
+//! - **P3 (fresh + tape drop 計測区間外)**: `Tape` の drop を `Instant::elapsed()` の後（別の `Instant` で）
+//!   行い、「本体（matmul + 実体化）」と「drop」のコストを分離する
+//! - **P4 (fresh, checksum を as_slice 直読み)**: checksum の `.to_vec()`（16 MiB の追加ホストコピー）を省き
+//!   `as_slice()` を直接集計し、`to_vec()` 自体の寄与を分離する
 //!
-//! # 実行時は必ず `--test-threads=1`（`tape_cuda_cache_bench.rs` と同じ
-//! 理由: 同一 GPU 上での複数テストスレッド競合を避ける）
+//! # 実行時は必ず `--test-threads=1`（`tape_cuda_cache_bench.rs` と同じ理由: 同一 GPU 上での
+//! 複数テストスレッド競合を避ける）
 //!
 //! # gating しない方針
 //!
-//! タイミング値は `println!` のみで record only（`tape_cuda_cache_bench.rs`
-//! と同じ方針）。唯一の hard assert は P0/P1 の checksum 一致（数値
-//! 正しさの契約。`.claude/rules/coding-rust.md`「バックエンド間数値一致
-//! テストの許容誤差を単独で緩和しない」とは別軸だが、同じ「正しさは
-//! 緩めない」思想を踏襲する）。
+//! タイミング値は `println!` のみで record only（`tape_cuda_cache_bench.rs` と同じ方針）。唯一の hard assert は
+//! P0/P1 の checksum 一致（数値正しさの契約。`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの
+//! 許容誤差を単独で緩和しない」とは別軸だが、同じ「正しさは緩めない」思想を踏襲する）。
 
 use std::time::Instant;
 

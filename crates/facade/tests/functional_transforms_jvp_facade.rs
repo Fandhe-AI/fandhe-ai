@@ -1,5 +1,5 @@
-//! facade `Tape::jvp`・`Tape::jacfwd`（イシュー #2956。決定記録
-//! `docs/autodiff-functional-transforms-design.md` §27・§28）の CPU 結合テスト。
+//! facade `Tape::jvp`・`Tape::jacfwd`（決定記録 `docs/autodiff-functional-transforms-design.md` §27・§28）の
+//! CPU 結合テスト。
 //!
 //! 属性なし（CI で実行）: facade 経由の結果を同じ facade の `Tape::jacobian`（reverse-mode 行ごと）と
 //! 接ベクトルのホスト側積（f64 蓄積）に突き合わせる。対象 Op は `supports_create_graph()` が真の
@@ -7,7 +7,7 @@
 //! （`fandhe_ai_backend_cpu::parity::assert_parity`）を使い、tolerance は追加・変更しない。
 //! 入口検査のエラー伝播・非対象 Op／空でない子テープの拒否・追跡なし `output` の非対称（`hvp` は `Err`）も固定する。
 //!
-//! 複数入力 `Tape::jvp_multi`（イシュー #3064・決定記録 §30）も同ファイルで CPU 結合テストする。参照は入力ごとの
+//! 複数入力 `Tape::jvp_multi`（決定記録 §30）も同ファイルで CPU 結合テストする。参照は入力ごとの
 //! `Tape::jacobian` と接ベクトルの積を全入力にまたがり f64 で一括合計し最後に 1 回だけ f32 へ丸めた値
 //! （§30.2。入力ごとに f32 で足すと丸め順序が変わるため単一版の `reference_jv` は流用しない）。
 //! 固定するエラー契約: 長さ不一致・空配列・別テープ・追跡なし入力・重複指定・shape 不一致・検査順序（§30.2 ①〜⑥）、
@@ -15,18 +15,17 @@
 //! facade からノード数を観測する公開 API がないため内部テスト（`functional_ops_jvp_tests.rs` の M5）に任せる。
 //! 複数入力の実機 parity は `functional_transforms_jvp_multi_backend_parity.rs`（`#[ignore]`）が担当する。
 //!
-//! 微分可能な jvp `Tape::jvp_create_graph`／`JvpCreateGraphResult`（イシュー #3068・決定記録 §31）も同ファイルで
+//! 微分可能な jvp `Tape::jvp_create_graph`／`JvpCreateGraphResult`（決定記録 §31）も同ファイルで
 //! CPU 結合テストする。固定するもの: `y = x ⊙ x` で `output() = 2x ⊙ v` かつ `Tape::jvp` と REQ-2 で一致、孫テープの
 //! `backward` が `child_var` の写しに `2v` を返す、スカラー損失での `Tape::hvp`／`Tape::hessian`（ホスト積）との整合、
 //! `child_var` の意味論（`Ok(None)`・`TapeMismatch`・`GradientTrackingDisabled`）、入口検査 1〜4 のエラー伝播と
 //! テープ事前検査（同一テープ・空でないテープ → `Backward`）、ゼロ経路、恒久対象外の Op（`Tape::custom`）の拒否。
-//! `DeviceMismatch` は CPU だけでは作れないため未検証（内部 #3067 でも未検証。§31.9）。親テープに残るノード数は
+//! `DeviceMismatch` は CPU だけでは作れないため未検証（内部テストでも未検証。§31.9）。親テープに残るノード数は
 //! facade から観測できないため内部テスト（C6／C7）に任せる。実機 parity は #3168・#3169 の範囲。
 //!
-//! 実機（CUDA／Metal）の parity は #2942 の既存 `#[ignore]` テスト
-//! （`functional_ops_jvp_backend_parity.rs`）が担当し、本ファイルは facade 層を CPU で担当する。
-//! イシュー #3087（決定記録 `docs/autodiff-higher-order-grad-decision.md` §32）: #3077〜#3086 で `create_graph`
-//! 対象へ広げた Op の代表（softmax・layer_norm・conv2d・gelu_tanh・cumsum・pad・avg_pool2d・rfft・solve）を
+//! 実機（CUDA／Metal）の parity は既存 `#[ignore]` テスト（`functional_ops_jvp_backend_parity.rs`）が担当し、
+//! 本ファイルは facade 層を CPU で担当する。決定記録 `docs/autodiff-higher-order-grad-decision.md` §32 により
+//! `create_graph` 対象へ広げた Op の代表（softmax・layer_norm・conv2d・gelu_tanh・cumsum・pad・avg_pool2d・rfft・solve）を
 //! `jvp`／`jacfwd`／`jvp_multi` で `Tape::jacobian` と突き合わせる。拒否の基準は `max`（C 区分で将来対象になりうる）
 //! ではなく恒久対象外の `Tape::custom`（A 区分）。実機は #3168・#3169 へ申し送る。
 //! 本ファイルのテスト関数名は宣言インベントリ（`api_surface.rs`。`crates/*/src` のみ走査）の対象外。

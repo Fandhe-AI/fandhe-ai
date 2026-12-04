@@ -1,28 +1,25 @@
-//! Functional モデルのディレクトリ保存・復元（`save_functional_model`・`load_functional_model`。
-//! イシュー #2667・親 #2663・ルート #2499 Phase 4）。
+//! Functional モデルのディレクトリ保存・復元（`save_functional_model`・`load_functional_model`）。
 //!
 //! 役割: `compat::functional::FunctionalModel`（多入力・多出力グラフ）を、既存の
 //! `save_model`／`load_model`（`model_io.rs`）と同じ 2 ファイル構成
 //! （`manifest.json` + `model.<gen>.safetensors`）で往復させる。形式の設計は
-//! `docs/facade-functional-api-decision.md` §8（S1 案）・§18（#2667 実装記録）、ファイル I/O の
-//! 脅威モデルは `docs/compat-model-io-decision.md` §12・§13 が正。イシュー #2679 で入口 2 本を
-//! `fandhe_ai::compat` へ公開した（承認はルート #2499 のコメント。`compat/mod.rs` が
-//! `pub use model_io::functional_io::{..}` で公開する。モジュール自体は非公開）。
+//! `docs/facade-functional-api-decision.md` §8・§18、ファイル I/O の脅威モデルは
+//! `docs/compat-model-io-decision.md` §12・§13 が正。入口 2 本は `compat/mod.rs` が
+//! `pub use model_io::functional_io::{..}` で `fandhe_ai::compat` へ公開する（モジュール自体は非公開）。
 //!
 //! # 形式（`format = "fandhe-ai.compat.functional"`・`format_version = 1`）
 //!
 //! 最上位 object のキーは 13 個（既存 `Sequential` 形式の 10 個 + `nodes`・`inputs`・`outputs`）。
-//! `layers` は**全ブロックを通した平坦な列**（safetensors キー `{i}.{name}` の通し番号名前空間を
-//! `Sequential` 形式と同じに保つ）、`nodes` は
-//! `{index, op, inputs:[..], layer_start, layer_len, params:{..}}` の平坦配列、`inputs` は入力ノードの
-//! 添字列（`build` に渡した順。件数だけでは順序を復元できないため設計記録 §8 の「入力数」から改めた）、
-//! `outputs` は出力ノードの添字列（同順）。`params` は `concatenate` の `{"dim": n}` と、pool／unpool 6 op
-//! （`max_pool{1,2,3}d_indices`・`max_unpool{1,2,3}d`。イシュー #3037。キーは `Sequential` の `max_pool{1,2,3}d`
-//! と同流儀の平坦キーで 3D でも 12 個）だけが持ち、他は `{}`。unpool の `inputs` は `[特徴量, 索引元 pool]` の 2 件
-//! で、索引元は同次元の pool ノードでなければならない（safetensors を開く前に検証）。`format_version` は 1
-//! のまま（旧リーダーは未知 op を `UnsupportedModel` で fail-closed に拒否する）。
-//! 既存 `load_model` が拒否する（最上位キーの集合が異なるため `Manifest`）形式であり、逆も同様
-//! （形式の相互排他）。
+//! `layers` は全ブロックを通した平坦な列（safetensors キー `{i}.{name}` の通し番号名前空間は
+//! `Sequential` 形式と同じ）、`nodes` は `{index, op, inputs:[..], layer_start, layer_len, params:{..}}`
+//! の平坦配列、`inputs` は入力ノードの添字列（`build` に渡した順。件数だけでは順序を復元できないため
+//! 設計記録 §8 の「入力数」から改めた）、`outputs` は出力ノードの添字列（同順）。
+//! `params` は `concatenate` の `{"dim": n}` と、pool／unpool 6 op（`max_pool{1,2,3}d_indices`・
+//! `max_unpool{1,2,3}d`。キーは `Sequential` の `max_pool{1,2,3}d` と同流儀の平坦キーで 3D でも 12 個）
+//! だけが持ち、他は `{}`。unpool の `inputs` は `[特徴量, 索引元 pool]` の 2 件で、索引元は同次元の
+//! pool ノードでなければならない（safetensors を開く前に検証）。`format_version` は 1 のまま
+//! （旧リーダーは未知 op を `UnsupportedModel` で fail-closed に拒否する）。
+//! 既存 `load_model` が拒否する（最上位キーの集合が異なるため `Manifest`）形式であり、逆も同様。
 //!
 //! # 非信頼入力の扱い（OWASP A03／A08）
 //!

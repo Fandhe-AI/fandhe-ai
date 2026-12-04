@@ -1,5 +1,4 @@
-//! 指数移動平均（EMA）の facade 公開ラッパー（イシュー #2560・親 #2558。
-//! 決定記録 `docs/autodiff-ema-decision.md` §10.2 (a)(b)）。
+//! 指数移動平均（EMA）の facade 公開ラッパー（決定記録 `docs/autodiff-ema-decision.md` §10.2 (a)(b)）。
 //!
 //! 役割: 内部クレートの [`fandhe_ai_autodiff::nn::ExponentialMovingAverage`]
 //! （`crates/autodiff/src/nn/ema.rs`）を 1 フィールドで保持し、各メソッドを
@@ -21,9 +20,9 @@
 //! （内部実装と同一。`.claude/rules/coding-rust.md` の FMA 契約）。PyTorch
 //! `AveragedModel` の `lerp` 形とは丸めが異なるため bit 一致は主張しない。
 //! 非有限値は伝播する。減衰率ウォームアップ（[`ExponentialMovingAverage::with_warmup`]。
-//! 既定 OFF。イシュー #3833、決定記録 §18・§20）は ON のとき実効 decay を
+//! 既定 OFF。決定記録 §18・§20）は ON のとき実効 decay を
 //! `min(decay, ((1 + n) as f64 / (10 + n) as f64) as f32)`（n は更新前の `num_updates`）にする。
-//! OFF の経路は従来と bit 同一。
+//! OFF では上の更新式のまま（bit 同一）。
 //!
 //! # スコープ
 //!

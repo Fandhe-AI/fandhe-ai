@@ -1,5 +1,5 @@
 //! `save_model`／`load_model` の compile 状態（manifest の `compiled` 節と safetensors の
-//! `optimizer.` 名前空間。イシュー #2372・親 #2362）。
+//! `optimizer.` 名前空間）。
 //!
 //! 役割: `Sequential::compile`／`compile_with_amp` の状態（loss 種別・optimizer 種別と
 //! **現在の** config・optimizer 内部状態・AMP の `GradScaler` 状態）を、親モジュール
@@ -13,19 +13,19 @@
 //! キー集合・shape の照合だけを行う。値の範囲検証（`lr` の正値・`scale` の非正規化数・
 //! `growth_tracker < growth_interval` 等）は各コンストラクタへ委ね、検証の迂回経路を作らない。
 //!
-//! param groups（#3835）は任意キー `compiled.param_groups`（CSR 形。groups が空ならキーなし。
+//! param groups は任意キー `compiled.param_groups`（CSR 形。groups が空ならキーなし。
 //! `format_version` は据え置き。旧リーダーは未知キーで fail-closed。正は
 //! `docs/autodiff-param-groups-decision.md` §18）。
 //!
 //! 呼び出し元: `model_io.rs` の `prepare_save`・`render_manifest`・`verify_round_trip`・
 //! `parse_manifest`・`load_from_dir_with_limits`。
 //!
-//! `Lbfgs`（#2373）は `kind: "lbfgs"` として保存・復元する（AMP 併用は対象外）。manifest の
-//! optimizer object には `history_len`（履歴ペア件数）を追加し、`config` は `LbfgsConfig` の
-//! 全 8 フィールド（`max_eval` は `null` か整数・`line_search` は `"none"`／`"strong_wolfe"`）を持つ。
-//! 履歴件数は非信頼値のため、固定上限 `MAX_LBFGS_HISTORY`（親モジュール。65536。2026-09-29
-//! ユーザー承認）で `config.history_size` と `history_len` を挟み、load では safetensors の
-//! 実キー数と照合する（`check_lbfgs_history`。`history_len` を確保量の根拠にしない）。
+//! `Lbfgs` は `kind: "lbfgs"` として保存・復元する（AMP 併用は対象外）。optimizer object は
+//! `history_len`（履歴ペア件数）を持ち、`config` は `LbfgsConfig` の全 8 フィールド
+//! （`max_eval` は `null` か整数・`line_search` は `"none"`／`"strong_wolfe"`）を持つ。
+//! 履歴件数は非信頼値のため、固定上限 `MAX_LBFGS_HISTORY`（親モジュール。65536）で
+//! `config.history_size` と `history_len` を挟み、load では safetensors の実キー数と照合する
+//! （`check_lbfgs_history`。`history_len` を確保量の根拠にしない）。
 
 use std::collections::HashMap;
 

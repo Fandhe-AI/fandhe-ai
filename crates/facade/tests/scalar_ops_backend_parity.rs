@@ -1,35 +1,22 @@
-//! `Var::sub`／`div`／`pow`／`sqrt`（イシュー #1710・親 #1593）・
-//! `clamp`／比較演算 6 種（`gt`／`ge`／`lt`／`le`／`eq`／`ne`。イシュー
-//! #1712・親 #1593）の facade 到達経路（既存 `Var` 再エクスポート経由。
-//! 新規 `pub use`／`pub fn` は追加していない）の受け入れ条件対応テスト
-//! （`softmax_backend_parity.rs`・`index_ops_backend_parity.rs` と
-//! 同型）。
+//! `Var::sub`／`div`／`pow`／`sqrt`・`clamp`・比較演算 6 種（`gt`／`ge`／`lt`／`le`／`eq`／`ne`）の facade 到達経路
+//! （既存 `Var` 再エクスポート経由。新規 `pub use`／`pub fn` は追加していない）の受け入れ条件対応テスト
+//! （`softmax_backend_parity.rs`・`index_ops_backend_parity.rs` と同型）。
 //!
-//! いずれの演算も `Var::scalar_binary`／`scalar_unary`
-//! （`ScalarBinaryOp`／`ScalarUnaryOp`。イシュー #1634）への薄い委譲
-//! であり、forward・VJP 係数の解析値と数値微分（中央差分）の突合は
-//! `crates/autodiff/src/grad.rs` の `#[cfg(test)]` 側（`unary_numeric_
-//! grad_cases`／`binary_numeric_grad_cases` の `Sqrt`／`Sub`／`Div`／
-//! `Pow`／`Clamp`／比較 6 種の行。#1710・#1712・#1634／#1686）で既に
-//! 検証済みのため、本ファイルでは facade 到達経路（`fandhe_ai::
-//! tape()`／`tape_for(Device)`）に限定した 3 バックエンド parity のみ
-//! を担う。比較演算・`clamp` は出力が f32 の `0.0`／`1.0` または入力の
-//! 選択（算術を含まない）のためバックエンド間で bit 同一となる
-//! （`crates/backend-{cuda,metal}/tests/scalar_op_parity.rs` モジュール
-//! doc と同じ主張）。
+//! いずれの演算も `Var::scalar_binary`／`scalar_unary`（`ScalarBinaryOp`／`ScalarUnaryOp`）への薄い委譲で
+//! あり、forward・VJP 係数の解析値と数値微分（中央差分）の突合は `crates/autodiff/src/grad.rs` の
+//! `#[cfg(test)]` 側（`unary_numeric_grad_cases`／`binary_numeric_grad_cases` の `Sqrt`／`Sub`／`Div`／
+//! `Pow`／`Clamp`／比較 6 種の行）で検証済みのため、本ファイルでは facade 到達経路
+//! （`fandhe_ai::tape()`／`tape_for(Device)`）に限定した 3 バックエンド parity のみを担う。
+//! 比較演算・`clamp` は出力が f32 の `0.0`／`1.0` または入力の選択（算術を含まない）のためバックエンド間で
+//! bit 同一となる（`crates/backend-{cuda,metal}/tests/scalar_op_parity.rs` モジュール doc と同じ主張）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps::scalar_unary`／
-//!   `scalar_binary`）と `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。
-//!   既定 `Unsupported` のためホスト参照実装 `eval::scalar::unary`／
-//!   `binary` へフォールバックする経路）の forward・backward を
-//!   REQ-2 統一複合判定で突き合わせる。`Sub`／`Div`／`Sqrt`／`Clamp`／
-//!   比較 6 種は IEEE 754 丸め契約・純粋な選択演算により bit 同一
-//!   （`crates/backend-{cuda,metal}/tests/scalar_op_parity.rs` モジュール
-//!   doc と同じ主張）のため forward の bit 同一も併記する（超越関数の
-//!   `Pow` は複合判定のみ）。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の同経路を CPU tape
-//!   と比較する。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps::scalar_unary`／`scalar_binary`）と
+//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。既定 `Unsupported` のためホスト参照実装
+//!   `eval::scalar::unary`／`binary` へフォールバックする経路）の forward・backward を REQ-2 統一複合判定で
+//!   突き合わせる。`Sub`／`Div`／`Sqrt`／`Clamp`／比較 6 種は IEEE 754 丸め契約・純粋な選択演算により
+//!   bit 同一（上記と同じ主張）のため forward の bit 同一も併記する（超越関数の `Pow` は複合判定のみ）。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／`tape_for(Device::Cuda(0))` の
+//!   同経路を CPU tape と比較する。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;
