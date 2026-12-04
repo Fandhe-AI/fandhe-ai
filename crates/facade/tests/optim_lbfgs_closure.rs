@@ -5,15 +5,9 @@
 //! 要求するため `fandhe_ai::tape()`〈`fandhe_ai::Tape` newtype〉は使わない。
 //! 理由は下記 `eval` 直前のコメント参照）。
 //!
-//! **facade 公開面は本イシューでは拡張しない**（`fandhe_ai::optim` に
-//! `Lbfgs` は存在しない）。`Lbfgs` を内部クレート
-//! `fandhe_ai_autodiff` から直接 import する構成は
-//! `compat_sequential_train.rs`（`fandhe_ai_autodiff::optim::Sgd`・
-//! `fandhe_ai_autodiff::nn::optim::AdamW` を直接 import）と同型の先例
-//! である。facade（`fandhe_ai::optim`）への `Lbfgs` 公開・`compile()`
-//! の `Optimizer::Lbfgs` variant 追加は別イシュー #2198（facade 公開面
-//! 拡張はユーザー承認事項）の担当範囲であり、本ファイルはそれを
-//! 含まない。
+//! `Lbfgs` は内部クレート `fandhe_ai_autodiff` から直接 import する
+//! （`compat_sequential_train.rs` と同型）。facade 側の `fandhe_ai::optim::Lbfgs`・
+//! `compile()` の `Optimizer::Lbfgs` は `compat_sequential_fit_lbfgs.rs` などが扱う。
 //!
 //! **数値判定の規律**: 収束判定は既存様式（最終 loss が初期 loss から十分減少すること）を
 //! 踏襲し、新規の許容誤差は設けない（`crates/autodiff/tests/nn_train_convergence.rs` と同型）。

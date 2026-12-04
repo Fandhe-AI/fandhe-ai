@@ -4,7 +4,7 @@
 //! # 役割
 //! 内部入口 `optim::resident_train_chain::train_step_device_chain_nodes_with_loss`（ノード列版）を `cfg(test)`
 //! から直接呼ぶ。`Sequential` の公開入口（`init_device_param_store`・`contains_resident_unsupported_layer`）は
-//! 変えない（残差は `Sequential` に層がなく、`fit_on` へは #4498 以降）。store は `DeviceParamStore::new` を直接呼んで作る
+//! 変えない（残差は `Sequential` に単独の層がなく、`fit_on` では TransformerEncoder 層の展開でだけ使う）。store は `DeviceParamStore::new` を直接呼んで作る
 //! （2 つの store には同じ初期パラメータを入れる）。
 //!
 //! # 参照経路（チェーンの部品を一切共有しない）

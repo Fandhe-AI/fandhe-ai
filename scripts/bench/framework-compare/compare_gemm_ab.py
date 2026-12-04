@@ -22,7 +22,7 @@
 fail-closed 方針を踏襲し、2 ファイル入力・`(size, mode)` セルキーに特化する。
 
 fail-closed 方針（security.md A08。`compare_managed_ab.py` と同方針）:
-- `framework != "fandhe-ai"`・`task != <--task の指定値>`・`device != "metal"`・
+- `framework != "fandhe-ai"`・`task != <--task の指定値>`・`device != <--device の指定値>`・
   `tf32:true`・`managed:true` の行は判定不能行として除外する
 - 各セル before/after とも「ちょうど 5 件」でなければ「判定不能」
 - `warmup`/`iters`/`version` が before/after で不一致なら「判定不能」

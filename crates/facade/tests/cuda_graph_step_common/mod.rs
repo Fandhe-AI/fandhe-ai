@@ -108,12 +108,11 @@ pub type TrainOnCudaResult = (
 /// NT/TN 形状ならデバイス側で resident staging（`GradStaging`）へ直接書かれる（それ以外の
 /// 形状はホスト経路 `ops.gemm_fp32_strict` へフォールバック。
 /// `crates/backend-cuda/src/ops.rs::CudaBackendOps::gemm_fp32_strict_into` doc 参照）。
-/// strict 版は CUDA でも weight slot を `Some` で返す（bias slot も resident 経由で `Some`。
-/// `crates/facade/tests/device_param_store_backend_parity.rs::assert_grad_readout_contract` が
-/// 検証。CPU と同じ扱い）。**Metal は bias slot も resident 経由で `Some` を返す点が CPU・CUDA と
-/// 異なる**（`grad_readout_contract_on_metal`。`crates/backend-metal/src/ops.rs::MetalBackendOps::
-/// gemm_fp32_strict_into_with_bias_reduce_tracked` doc 参照）。統合版は resident 未充填 slot
-/// （CPU・CUDA の bias 等）を `grads.get(...)` で補うため、どのバックエンドでも全 slot を `Ok` で返す。
+/// strict 版は CUDA でも weight slot・bias slot とも resident 経由で `Some` を返す（Metal と同じ。
+/// CPU は bias slot が `None`。`crates/facade/tests/device_param_store_backend_parity.rs::
+/// assert_grad_readout_contract` が `grad_readout_contract_on_cuda`・`grad_readout_contract_on_metal`・
+/// `grad_readout_contract_on_cpu` で検証）。統合版は resident 未充填 slot（CPU の bias 等）を
+/// `grads.get(...)` で補うため、どのバックエンドでも全 slot を `Ok` で返す。
 ///
 /// **呼び出し窓**: `backward_device_param_store` の直後・`step_device_param_store`（`pending` を
 /// 消費する SGD 更新）の前に限る（`DeviceParamStore::param_grads_to_host` doc の契約）。外すと

@@ -268,8 +268,8 @@ fn collect_named_modules<'a>(
 /// 役割は 2 つ。`P = &mut M`（`M: Module + ?Sized`）では facade `Module::load_state_dict`
 /// 既定実装が autodiff 側の単一実装を再利用するための内部ブリッジ、`P = Box<dyn Module>`
 /// では autodiff コンテナ（`Box<dyn fandhe_ai_autodiff::nn::Module>`。`'static` 必須）へ
-/// facade 層を積むアダプタ（公開入口は #2398 で `compat::Sequential` に足す。それまで
-/// `nn/mod.rs` からは再エクスポートせず、compat からは到達しない）。
+/// facade 層を積むアダプタ（公開入口は `compat::Sequential::add_module`。`nn/mod.rs` は
+/// `pub(crate) use` で crate 内にだけ再エクスポートする）。
 /// `pub(crate)` で公開面（REQ-12）には出ない。`unsafe` は使わず、autodiff の `&Tape` は
 /// `TapeRef::from_autodiff` の安全な借用変換で facade 層へ渡す。
 ///

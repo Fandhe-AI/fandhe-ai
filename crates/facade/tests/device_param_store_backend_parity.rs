@@ -192,13 +192,9 @@ fn device_resident_matches_host_sgd_on_cuda_across_100_steps() {
 enum StrictBiasExpectation {
     /// CPU: bias slot は resident 経由で充填されないため `None`。
     HostRouted,
-    /// Metal・CUDA: bias slot も resident
-    /// 経由で充填されるため
-    /// `Some`。`grad_readout_contract_on_metal`
-    /// （`#[cfg(target_os = "macos")]`）のみが構築するため、非 macOS
-    /// ビルドでは未構築（`dead_code` lint 抑制。他バックエンド用の
-    /// `#[cfg]` ゲート付きテストと同型。`device_param_store_grad_
-    /// readout.rs::assert_var_type_is_reexported` 参照）。
+    /// Metal・CUDA: bias slot も resident 経由で充填されるため `Some`。
+    /// `grad_readout_contract_on_metal`（`#[cfg(target_os = "macos")]`）と
+    /// `grad_readout_contract_on_cuda` が構築する。
     #[allow(dead_code)]
     Resident,
 }
