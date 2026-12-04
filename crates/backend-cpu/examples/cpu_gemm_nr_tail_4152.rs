@@ -1,12 +1,12 @@
 //! イシュー #4152 計測バイナリ: 細い形状で NR タイルの端数（n mod NR）が無駄になっていないかを、
-//! n を掃引した単スレッド GEMM の時間から診断する（`docs/perf/cpu-gemm-m64-jobgrid-diagnosis.md` §3
+//! n を掃引した単スレッド GEMM の時間から診断する（MM-177 `docs/perf/cpu-gemm-m64-jobgrid-diagnosis.md` §3
 //! の「L2 の細い形状が低 GFLOPS」の原因候補の切り分け）。
 //!
 //! 役割: `docs/perf/logs/diag-0140-cpu-gemm-nr-tail-4152/run_round.sh` から 1 round に 1 回ずつ
 //! （`t1`／`native` の 2 系列）呼ばれ、標準出力の 1 行 1 計測を `raw/*.txt` に保存する。
 //! 判定式は RULE（測る前に単独コミットして固定）に置き、本バイナリは計時と bit 記録だけを担う。
-//! 計時は `cpu_jobgrid_bench` と同じ `MeasurementConfig::default()`＋`bench_harness::run` の
-//! `median_secs`。本番コード・カーネルは変更しない。
+//! 計時は `cpu_jobgrid_bench`（#3177）と同じ `MeasurementConfig::default()`＋`bench_harness::run` の
+//! `median_secs` で、n=10 の点を MM-177 §3 の値と比べられる。本番コード・カーネルは変更しない。
 //!
 //! 使い方: `cpu_gemm_nr_tail_4152 <arm-label> <t1|native> <asc|desc>`
 //! - `t1`: 公開入口 `gemm_blis_parallel{,_tn}`。`RAYON_NUM_THREADS=1` でなければ終了コード 2 で止める
@@ -16,8 +16,9 @@
 //!
 //! 出力: `arm= series= family= trans= m= n= k= isa= mr= nr= rayon_threads= median_secs= gflops= bits_hash=0x..`
 //! `bits_hash` は計時の外で、ゼロ初期化した C に 1 回だけ呼んだ結果の全要素 `f32::to_bits()` を
-//! FNV-1a 64 で畳んだ値。`isa`／`mr`／`nr` は駆動経路が選ぶ ISA のカーネル定数で、
+//! FNV-1a 64 で畳んだ値（#3614 と同方式）。`isa`／`mr`／`nr` は実際に駆動経路が選ぶ ISA のカーネル定数。
 //! aarch64 以外では NR が 12 にならないため、集計側（`aggregate_4152.py`）が `nr` 不一致として止める。
+//! kernel 腕（1 タイル単体の計時）は実装しない（区間分解能の問題。README に未実施と記す）。
 
 use bench_harness::rng::Xorshift64Star;
 use bench_harness::{MeasurementConfig, run as bench_run};
