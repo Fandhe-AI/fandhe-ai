@@ -33,39 +33,37 @@ pub enum BenchError {
     /// フレームワーク側の分岐へそのまま流さず、ここで fail-fast する。
     InvalidMode { value: String },
     /// GEMM の結果 checksum が縮退（全要素ゼロ、または非有限）していた。
-    /// イシュー #965: Burn(wgpu) Metal GEMM N>=512 が結果テンソル全ゼロを
+    /// Burn(wgpu) Metal GEMM N>=512 が結果テンソル全ゼロを
     /// 返す既知の upstream バグ（`docs/perf/burn-wgpu-metal-gemm-zero-result.md`
     /// 参照）を、壊れた計算の実行時間を性能値として記録する前に遮断する。
     DegenerateChecksum { value: f64 },
     /// [`parity::GemmReference::compute`] に `n == 0` が渡された（正方行列の
-    /// 一辺長は正でなければならない）。イシュー #970。
+    /// 一辺長は正でなければならない）。
     InvalidShape { n: usize },
     /// [`parity::GemmReference::compute`] / [`parity::compare_elementwise`]
     /// に渡された 2 つのスライスの要素数が一致しない（呼び出し誤りの早期
     /// 検出。`backend-cpu::parity::ParityError::LengthMismatch` と同じ思想）。
-    /// イシュー #970。
     ParityLengthMismatch { expected: usize, actual: usize },
     /// [`parity::GemmReference::compute`] の `n * n`（比較対象の要素数）が
     /// `usize` の範囲を超える（`--size` は CLI からの未検証入力であり
     /// `usize::parse` は上限を課さないため、巨大な値で乗算オーバーフロー
     /// になりうる。coding-rust.md「本番経路で panic させない」に従い
-    /// `checked_mul` で検証し型付きエラーにする）。イシュー #970 codex-review
-    /// 指摘（P1）。
+    /// `checked_mul` で検証し型付きエラーにする）。
     SizeOverflow { n: usize },
     /// [`parity::GemmReference::compute`] の並列化（`std::thread::scope`）で
     /// OS のスレッド生成に失敗した（`Scope::spawn` はスレッド生成失敗時に
     /// panic するため、`std::thread::Builder::spawn_scoped` で `Result` として
-    /// 受け取り型付きエラーへ変換する）。イシュー #970 codex-review 指摘（P1）。
+    /// 受け取り型付きエラーへ変換する）。
     ThreadSpawnFailed { source: std::io::Error },
-    /// [`PhaseRecord`] の `phase` 名が `[a-z0-9_]+` の allowlist を満たさない
-    /// （イシュー #1009）。`phase` はバイナリ内の定数文字列のみを渡す設計
+    /// [`PhaseRecord`] の `phase` 名が `[a-z0-9_]+` の allowlist を満たさない。
+    /// `phase` はバイナリ内の定数文字列のみを渡す設計
     /// だが、手組み JSON への文字列混入を fail-closed に遮断する
     /// （security.md A03 と同じ思想。`BenchError::InvalidMode` と同型）。
     InvalidPhaseName { value: String },
     /// `FRAMEWORK_COMPARE_PARITY_DUMP` 環境変数の値が allowlist（未設定
-    /// 相当・`"0"`・`"1"`・正の整数文字列）を満たさない。イシュー #1183
-    /// （`docs/perf/cuda-gemm-candle-gate-remeasurement.md` §5.3 で検討され
-    /// 未実施だった fail 要素ダンプ計装）。`BenchError::InvalidMode` と同型の
+    /// 相当・`"0"`・`"1"`・正の整数文字列）を満たさない（fail 要素ダンプ計装。
+    /// `docs/perf/cuda-gemm-candle-gate-remeasurement.md` §5.3）。
+    /// `BenchError::InvalidMode` と同型の
     /// fail-fast allowlist 検証（security.md A03）。
     InvalidParityDumpEnv { value: String },
 }
@@ -249,18 +247,18 @@ pub struct Record<'a> {
     /// 計測モード（"fresh" = 毎回新規デバイス/tape・"reuse" = 使い回し）。
     /// 常に emit する。既存コミット済み JSONL（本フィールド追加前）にはこの
     /// キーが無いため、読み手（summarize.py）は欠損を "fresh" として扱う
-    /// （イシュー #925。互換維持）。
+    /// （互換維持）。
     pub mode: &'a str,
     /// reuse モードのみ Some: デバイス/tape 構築から初回計測までの
     /// 初期化 1 回分の経過時間（秒）。fresh モードは常に None（emit しない）。
     pub init_s: Option<f64>,
-    /// GEMM の要素単位検証結果（イシュー #970）。`gemm` タスクのみ
+    /// GEMM の要素単位検証結果。`gemm` タスクのみ
     /// `Some`（反復間 worst-case を [`ParityStats::worst`] で集約したもの）。
     /// `train`/`infer` は fandhe-ai の重み初期化が candle/Burn と異なる
     /// 設計で比較不能なため常に `None`（emit しない。summarize.py 側は
     /// キー欠損を「旧形式（未検証）」として区別し「無効」と混同しない）。
     pub parity: Option<ParityStats>,
-    /// `--tf32`（イシュー #1042）。TF32 Tensor Core（reduced precision）
+    /// `--tf32`。TF32 Tensor Core（reduced precision）
     /// 経路で計測したかを示す。既定 `false`（FP32 厳密）。`true` のときの
     /// み JSON に `"tf32":true` を emit する（`mode`/`init_s` と異なる
     /// 「キー欠損 = false」の互換規約。`parity` と同型: 旧形式 JSONL には
@@ -272,10 +270,9 @@ pub struct Record<'a> {
     /// burn（cuda 行のみ）は本フラグと同じ判定（`bench-burn::main::
     /// precision_class`）で [`parity::PrecisionClass`] を選び、
     /// `parity_scaled_abs_bound`（第 3 救済項）の単位丸め `u` を
-    /// `TF32_UNIT_ROUNDOFF`（`2^-11`）へ切り替える（イシュー #1987・
-    /// 承認出典 #1989）。
+    /// `TF32_UNIT_ROUNDOFF`（`2^-11`）へ切り替える。
     pub tf32: bool,
-    /// `--managed`（イシュー #1353）。CUDA managed memory（`cuMemAllocManaged`
+    /// `--managed`。CUDA managed memory（`cuMemAllocManaged`
     /// 経由の `DeviceBuffer` 配置。`fandhe_ai::set_cuda_managed_memory_enabled`）
     /// 有効時に計測したかを示す。既定 `false`（device-only 配置）。`tf32` と
     /// 同型の「キー欠損 = false」後方互換規約: `true` のときのみ JSON に
@@ -284,11 +281,11 @@ pub struct Record<'a> {
     /// `true` の行を除外する（`docs/backend-cuda-managed-placement-decision.md`
     /// 参照。既定 OFF・fail-closed 方針は変更しない）。
     pub managed: bool,
-    /// `--device-checksum`（イシュー #1339）。GEMM の checksum（全要素和）
+    /// `--device-checksum`。GEMM の checksum（全要素和）
     /// をホスト D2H を経由せずバックエンド側 `f64` reduction で求める
     /// 経路（`fandhe_ai::Var::matmul_checksum`／candle 側は
     /// `sum_all().to_dtype(F64)`）で計測したかを示す。既定 `false`
-    /// （従来どおりホスト実体化 → `f64` 逐次和。`tf32`／`managed` と同型の
+    /// （ホスト実体化 → `f64` 逐次和。`tf32`／`managed` と同型の
     /// 「キー欠損 = false」後方互換規約）。`true` のときのみ JSON に
     /// `"device_checksum":true` を emit する。summarize.py・
     /// compare_gemm_gate.py・compare_ab.py・compare_gemm_ab.py・
@@ -296,9 +293,9 @@ pub struct Record<'a> {
     /// フィールドが `true` の行を除外する（正式ゲート・既存 A/B へ
     /// 混入させない。`docs/perf/device-checksum-readback-ab.md` 参照）。
     pub device_checksum: bool,
-    /// `--graph`（値付きフラグ。イシュー #1350）。CUDA Graph step
+    /// `--graph`（値付きフラグ）。CUDA Graph step
     /// capture 経路（`fandhe_ai::set_cuda_graph_step_enabled`／環境変数
-    /// `FANDHE_AI_CUDA_GRAPH_STEP`。#1349）の状態を示す。`None`（既定・
+    /// `FANDHE_AI_CUDA_GRAPH_STEP`）の状態を示す。`None`（既定・
     /// off）のときはキー自体を emit しない（`tf32`／`managed` と同型の
     /// 「キー欠損 = off」後方互換規約）。`Some("on")`／`Some("stream-only")`
     /// のときのみ `"graph":"on"`／`"graph":"stream-only"` を emit する。
@@ -308,13 +305,13 @@ pub struct Record<'a> {
     /// breakdown.md` §16 参照。既定 OFF・fail-closed 方針は変更しない）。
     pub graph: Option<&'a str>,
     /// `graph` が `Some` のときのみ `Some`（launch 固定費の診断計数。
-    /// `fandhe_ai::cuda_graph_step_stats()` の再公開。イシュー #1350）。
+    /// `fandhe_ai::cuda_graph_step_stats()` の再公開）。
     /// `compare_graph_ab.py` が 3 状態（off/stream-only/on）5 run の
     /// 計数一致検査に使う。`--graph` を渡さない（off の）計測では
     /// `graph_stats` フィールド自体を JSON へ emit しない（`graph` と
     /// 同一のキー欠損規約）。
     pub graph_stats: Option<GraphStepStatsRecord>,
-    /// `--readout <legacy|borrowed>`（イシュー #1477）。Metal 借用ビュー
+    /// `--readout <legacy|borrowed>`。Metal 借用ビュー
     /// readout の legacy フォールバック（`bench-fandhe` の
     /// `readout_uses_borrowed_view` device 既定）を run 単位で明示上書き
     /// して再計測するための override。`None`（既定・未指定）のときは
@@ -327,7 +324,7 @@ pub struct Record<'a> {
     /// （`docs/perf/metal-gemm-candle-gate-remeasurement.md` §15 参照。
     /// 既存 device 既定契約は変更しない）。
     pub readout: Option<&'a str>,
-    /// `--metal-split-k <on|off>`（値付きフラグ。イシュー #1545）。Metal
+    /// `--metal-split-k <on|off>`（値付きフラグ）。Metal
     /// GEMM split-K opt-in 経路（`fandhe_ai::set_metal_split_k_gemm_
     /// enabled`。`crates/backend-metal` の `SPLIT_K_DISPATCH_AUTO_
     /// PRODUCTION_ENABLED` 本番経路を runtime で off 固定できる facade
@@ -340,7 +337,7 @@ pub struct Record<'a> {
     /// 達成ゲート・既存 A/B 比較の除外設定は別イシューへ引き継ぐ
     /// （README「`--metal-split-k`」節参照）。
     pub metal_split_k: Option<&'a str>,
-    /// `--pinned-h2d`（値なしフラグ。イシュー #1585）。CUDA H2D 側 pinned
+    /// `--pinned-h2d`（値なしフラグ）。CUDA H2D 側 pinned
     /// staging（`fandhe_ai::set_cuda_pinned_h2d_enabled`。`crate::
     /// host_staging::H2dStagingCache`。既定 OFF）を有効化して計測した
     /// ことを示す。既定 `false`（device-only H2D。既存プロトコル不変）。
@@ -354,7 +351,7 @@ pub struct Record<'a> {
     pub pinned_h2d: bool,
 }
 
-/// [`Record::graph_stats`] の中身（POD。イシュー #1350）。
+/// [`Record::graph_stats`] の中身（POD）。
 /// `fandhe_ai::CudaGraphStepStats` の JSON 化専用の薄いコピーで、
 /// bench-common は facade 型を直接参照しない（bench-fandhe のみが
 /// `graph-step` feature 下で facade 型から本型へ詰め替える。
@@ -398,14 +395,13 @@ impl Record<'_> {
             // 非有限（INFINITY センチネル。`compare_elementwise` 参照）は JSON
             // として妥当でないため `null` にする。summarize.py 側はこれを
             // 「無効」（parity フィールドが存在するが値が不正）として扱う
-            // （キー欠損＝旧形式・未検証とは区別する。イシュー #970）。
+            // （キー欠損＝旧形式・未検証とは区別する）。
             //
             // `parity_scaled_abs_bound`／`parity_scaled_abs_rescued`
-            // はハーネス限定の第 3 救済項（[`ScaledAbsTolerance`]。
-            // イシュー #1247）の診断値を追加するのみで、既存 4 キーの
-            // 意味・書式・出現順は不変（`summarize.py`／
-            // `compare_gemm_gate.py` 側の消費〈判定不能条件の更新〉は
-            // 後続イシュー #1250 の範囲）。
+            // はハーネス限定の第 3 救済項（[`ScaledAbsTolerance`]）の
+            // 診断値で、既存 4 キーの意味・書式・出現順は不変。
+            // `summarize.py`／`compare_gemm_gate.py` 側の消費（判定不能条件の
+            // 更新）は後続の #1250 で扱う。
             s.push_str(&format!(
                 ",\"parity_total\":{},\"parity_fail_count\":{},\"parity_max_abs_err\":{},\"parity_max_rel_err\":{},\"parity_scaled_abs_bound\":{},\"parity_scaled_abs_rescued\":{}",
                 p.total,
@@ -454,7 +450,7 @@ impl Record<'_> {
         emit_line(path, &self.to_json_line())
     }
 
-    /// 診断腕（イシュー #3680）用の `to_json_line`。`diag` が `Some` のとき
+    /// 診断腕用の `to_json_line`。`diag` が `Some` のとき
     /// 行末に `"diag":"<値>"` を足す。`diag` キーを持つ行は
     /// compare_gemm_gate.py・compare_gemm_ab.py の通常判定が除外する
     /// （`readout` 等と同型の「キー有り = 診断条件」規約）。`Record` の
@@ -479,7 +475,7 @@ impl Record<'_> {
     }
 }
 
-/// `Record::emit` / `PhaseRecord::emit`（イシュー #1009）が共用する追記処理。
+/// `Record::emit` / `PhaseRecord::emit` が共用する追記処理。
 /// stdout へのエコー + `path`（JSONL）への追記を 1 箇所にまとめ、両者の
 /// I/O 経路（ディレクトリ作成・open・write）を二重管理しない。
 fn emit_line(path: &str, line: &str) -> Result<(), BenchError> {
@@ -500,7 +496,7 @@ fn emit_line(path: &str, line: &str) -> Result<(), BenchError> {
     Ok(())
 }
 
-/// phase 名の allowlist（イシュー #1009）。`bench-fandhe` の `PHASE_*` 定数
+/// phase 名の allowlist。`bench-fandhe` の `PHASE_*` 定数
 /// は `[a-z0-9_]+` のみを使う設計だが、ここで fail-closed に検証すること
 /// で手組み JSON への文字列混入経路を閉じる（security.md A03。
 /// `BenchError::InvalidMode` の allowlist 検証と同じ思想）。
@@ -518,7 +514,7 @@ fn validate_phase_name(value: &str) -> Result<(), BenchError> {
     }
 }
 
-/// `train --phases`（イシュー #1009）の 1 区間 = 1 JSON 行。`Record` を
+/// `train --phases` の 1 区間 = 1 JSON 行。`Record` を
 /// ラップし、末尾に `phase`/`phase_index` の 2 キーを追加する。`Record` の
 /// フィールド集合自体は変えない（`bench-candle`/`bench-burn` の
 /// `Record { .. }` リテラルへ影響させないため）。
@@ -552,7 +548,7 @@ impl PhaseRecord<'_> {
         emit_line(path, &line)
     }
 
-    /// [`PhaseRecord::emit`] の診断キー付き版（イシュー #3680）。`diag` が
+    /// [`PhaseRecord::emit`] の診断キー付き版。`diag` が
     /// `Some` のとき行末へ `"diag":"<値>"` を足し、通常の区間行と区別させる。
     pub fn emit_with_diag(&self, path: &str, diag: Option<&str>) -> Result<(), BenchError> {
         let mut line = self.to_json_line()?;
@@ -575,21 +571,21 @@ pub struct Cli {
     pub device: String,
     pub size: usize,
     pub out: String,
-    /// "fresh"（既定。既存プロトコルと同一）または "reuse"（イシュー #925。
-    /// デバイス/tape を使い回し、初期化コストとカーネル実行を分離計測する）。
+    /// "fresh"（既定。既存プロトコルと同一）または "reuse"
+    /// （デバイス/tape を使い回し、初期化コストとカーネル実行を分離計測する）。
     pub mode: String,
-    /// `--phases`（値なしフラグ。イシュー #1009）。1 step の合計時間ではなく
+    /// `--phases`（値なしフラグ）。1 step の合計時間ではなく
     /// 区間別の median/Q1/Q3 を出力する。既定 `false`（既存プロトコル不変）。
     /// `bench-fandhe` の `task:"train"` のみ対応（`run()` の分岐で判定）。
     pub phases: bool,
-    /// `--tf32`（値なしフラグ。イシュー #1042）。TF32 Tensor Core
+    /// `--tf32`（値なしフラグ）。TF32 Tensor Core
     /// （reduced precision）経路での計測を要求する。既定 `false`
     /// （FP32 厳密。既存プロトコル不変）。対応は `gemm` × `cuda` に限定し、
     /// フレームワークごとの受理・拒否は各バイナリの `dispatch` が判定する
     /// （`docs/cuda-tf32-optin-api-decision.md` 参照。`--phases` と同型の
     /// allowlist 方式）。
     pub tf32: bool,
-    /// `--managed`（値なしフラグ。イシュー #1353）。CUDA managed memory
+    /// `--managed`（値なしフラグ）。CUDA managed memory
     /// 配置（`fandhe_ai::set_cuda_managed_memory_enabled`）を有効化して
     /// 計測することを要求する。既定 `false`（device-only 配置。既存
     /// プロトコル不変）。対応は `bench-fandhe` × `cuda` に限定し（`bench-candle`／
@@ -598,15 +594,15 @@ pub struct Cli {
     /// 「`--managed`」節参照）が有効なビルドでのみ受理する（`--tf32` と
     /// 同型の allowlist 方式）。
     pub managed: bool,
-    /// `--device-checksum`（値なしフラグ。イシュー #1339）。GEMM checksum
+    /// `--device-checksum`（値なしフラグ）。GEMM checksum
     /// をバックエンド側 `f64` reduction で求める経路を要求する。既定
-    /// `false`（従来どおりホスト実体化 → `f64` 逐次和）。対応は `gemm`
+    /// `false`（ホスト実体化 → `f64` 逐次和）。対応は `gemm`
     /// タスク（`--phases` なし）に限定し、`bench-fandhe` は
     /// `device-checksum` feature（crates.io 公開版 fandhe-ai には未収録の
     /// `Var::matmul_checksum` API のため path patch 前提）が有効なビルド
     /// でのみ受理する（`--managed` と同型の allowlist 方式）。
     pub device_checksum: bool,
-    /// `--graph <on|stream-only>`（値付きフラグ。イシュー #1350）。CUDA
+    /// `--graph <on|stream-only>`（値付きフラグ）。CUDA
     /// Graph step capture 経路の状態を要求する。未指定＝`None`（既定
     /// `off`。既存プロトコル不変）。`on`／`stream-only` 以外の値は
     /// [`BenchError::InvalidArg`] で fail-closed 拒否する（`--mode` と
@@ -616,7 +612,7 @@ pub struct Cli {
     /// 「`--graph`」節参照）が有効なビルドでのみ受理する（`--managed`
     /// と同型の allowlist 方式）。
     pub graph: Option<String>,
-    /// `--readout <legacy|borrowed>`（値付きフラグ。イシュー #1477）。
+    /// `--readout <legacy|borrowed>`（値付きフラグ）。
     /// `bench-fandhe` の `readout_uses_borrowed_view` device 既定
     /// （CPU/CUDA 借用ビュー・Metal legacy）を run 単位で明示上書きする
     /// 再計測専用 override。未指定＝`None`（既定・device 既定契約を
@@ -626,12 +622,12 @@ pub struct Cli {
     /// `bench-burn` は本フラグを受理しない（`readout: None` 固定で
     /// 無視）。
     pub readout: Option<String>,
-    /// `--metal-split-k <on|off>`（値付きフラグ。イシュー #1545）。
+    /// `--metal-split-k <on|off>`（値付きフラグ）。
     /// `Record.metal_split_k` のドキュメントコメント参照。`bench-candle`・
     /// `bench-burn` は本フラグを受理しない（`metal_split_k: None` 固定で
     /// 無視）。
     pub metal_split_k: Option<String>,
-    /// `--pinned-h2d`（値なしフラグ。イシュー #1585）。CUDA H2D 側
+    /// `--pinned-h2d`（値なしフラグ）。CUDA H2D 側
     /// pinned staging を有効化して計測することを要求する。既定 `false`
     /// （device-only H2D。既存プロトコル不変）。対応は `bench-fandhe` ×
     /// `cuda` に限定し（`bench-candle`／`bench-burn` は常に拒否）、
@@ -643,7 +639,7 @@ pub struct Cli {
 }
 
 /// Parse the CLI arguments from `std::env::args()`. 薄いラッパーで、実体は
-/// [`parse_cli_from`]（単体テスト可能化。イシュー #1009）。
+/// [`parse_cli_from`]（単体テスト可能化）。
 pub fn parse_cli() -> Result<Cli, BenchError> {
     let args: Vec<String> = std::env::args().collect();
     parse_cli_from(&args)
@@ -674,13 +670,13 @@ pub fn parse_cli_from(args: &[String]) -> Result<Cli, BenchError> {
     if mode != "fresh" && mode != "reuse" {
         return Err(BenchError::InvalidMode { value: mode });
     }
-    // イシュー #1350: `--graph` は値付きフラグ（`--mode` と同型）。値は
+    // `--graph` は値付きフラグ（`--mode` と同型）。値は
     // `on`／`stream-only` の完全一致のみ受理し、未知の値はエラー文へ
     // エコーせず fail-closed 拒否する（security.md A03。値をエラー文へ
     // 含めるとログインジェクションの経路になりうるため、`BenchError::
     // InvalidArg` の `value` フィールドには渡すが、呼び出し元がそのまま
     // シェルへ展開しない契約は `run_ab_graph_cuda.sh` 側で別途担保する）。
-    // codex-review 指摘（PR #1425・P2）: `get("--graph")` は `--graph` が
+    // `get("--graph")` は `--graph` が
     // 引数列の末尾（後続値なし）のとき `args.get(i + 1)` が `None` を
     // 返すため、フラグ自体を渡さなかった場合と区別できず「未指定＝off」
     // として静かに通ってしまう（値の書き忘れを検知できない）。`--mode`
@@ -704,7 +700,7 @@ pub fn parse_cli_from(args: &[String]) -> Result<Cli, BenchError> {
         }
         None => None,
     };
-    // イシュー #1477: `--readout` は `--graph` と同型の値付きフラグ
+    // `--readout` は `--graph` と同型の値付きフラグ
     // （`legacy`／`borrowed` の完全一致のみ受理。未知値・値欠落は
     // fail-closed で `InvalidArg`）。同一バイナリで両腕を run 単位に
     // interleave 計測できるようにする再計測専用 override であり、
@@ -726,7 +722,7 @@ pub fn parse_cli_from(args: &[String]) -> Result<Cli, BenchError> {
         }
         None => None,
     };
-    // イシュー #1545: `--metal-split-k` は `--readout` と同型の値付き
+    // `--metal-split-k` は `--readout` と同型の値付き
     // フラグ（`on`／`off` の完全一致のみ受理。未知値・値欠落は
     // fail-closed で `InvalidArg`）。Metal GEMM split-K opt-in 経路
     // （`fandhe_ai::set_metal_split_k_gemm_enabled`）を同一バイナリで
@@ -783,9 +779,9 @@ fn fmt_f64_or_null(v: f64) -> String {
 
 /// GEMM checksum（結果テンソル全要素の総和）が縮退していないか検査する。
 ///
-/// イシュー #965: `bench-burn` の Metal（wgpu）経路が N>=512 で結果テンソル
+/// `bench-burn` の Metal（wgpu）経路は N>=512 で結果テンソル
 /// 全ゼロを返す upstream 既知バグ（tracel-ai/burn#4966 → tracel-ai/cubek#283。
-/// `docs/perf/burn-wgpu-metal-gemm-zero-result.md` 参照）を持ち込んだ。
+/// `docs/perf/burn-wgpu-metal-gemm-zero-result.md` 参照）を持つ。
 /// 入力は xorshift64* の一様乱数 [-0.5, 0.5) を `SEED_A`/`SEED_B` から
 /// 生成しており、N×N 要素の総和が厳密に 0.0 になる確率は無視できる
 /// （浮動小数点の丸めで偶然一致する余地もほぼ無い）ため、`checksum == 0.0`
@@ -925,7 +921,7 @@ mod tests {
         assert!(err.to_string().contains("gemm checksum is degenerate"));
     }
 
-    // イシュー #970: Record.parity の JSON 出力（キー欠損＝旧形式・未検証と
+    // Record.parity の JSON 出力（キー欠損＝旧形式・未検証と
     // `null`＝無効を summarize.py 側が区別できるようにするための契約）。
 
     fn sample_record_with_parity(parity: Option<ParityStats>) -> Record<'static> {
@@ -957,10 +953,10 @@ mod tests {
         assert!(line.contains("\"parity_max_rel_err\":5.678000e-7"));
     }
 
-    /// イシュー #1247: ハーネス限定の第 3 救済項（スケール付き絶対誤差。
+    /// ハーネス限定の第 3 救済項（スケール付き絶対誤差。
     /// [`ScaledAbsTolerance`]）の診断値 2 キーが JSONL へ追加のみされる
     /// こと（既存 4 キーは非破壊）を固定する。`summarize.py`／
-    /// `compare_gemm_gate.py` 側の消費は後続イシュー #1250 の範囲。
+    /// `compare_gemm_gate.py` 側の消費は後続の #1250 で扱う。
     #[test]
     fn json_line_with_parity_includes_scaled_abs_keys() {
         let stats = ParityStats {
@@ -1012,7 +1008,7 @@ mod tests {
         assert!(line.contains("\"parity_fail_count\":1"));
     }
 
-    // イシュー #1009: `--phases`（`parse_cli_from`）・`PhaseRecord` の契約。
+    // `--phases`（`parse_cli_from`）・`PhaseRecord` の契約。
 
     fn args(v: &[&str]) -> Vec<String> {
         std::iter::once("bench".to_string())
@@ -1045,7 +1041,7 @@ mod tests {
         assert_eq!(cli.mode, "reuse");
     }
 
-    // イシュー #1042: `--tf32`（`parse_cli_from`）・`Record.tf32` の契約。
+    // `--tf32`（`parse_cli_from`）・`Record.tf32` の契約。
 
     #[test]
     fn parse_cli_from_defaults_tf32_to_false() {
@@ -1069,7 +1065,7 @@ mod tests {
         assert_eq!(cli.device, "cuda");
     }
 
-    // イシュー #1353: `--managed`（`parse_cli_from`）・`Record.managed` の契約
+    // `--managed`（`parse_cli_from`）・`Record.managed` の契約
     // （`--tf32` と同型）。
 
     #[test]
@@ -1094,7 +1090,7 @@ mod tests {
         assert_eq!(cli.device, "cuda");
     }
 
-    // イシュー #1339: `--device-checksum`（`parse_cli_from`）・
+    // `--device-checksum`（`parse_cli_from`）・
     // `Record.device_checksum` の契約（`--managed` と同型）。
 
     #[test]
@@ -1118,7 +1114,7 @@ mod tests {
         assert_eq!(cli.task, "gemm");
     }
 
-    // イシュー #1350: `--graph`（`parse_cli_from`）・`Record.graph`／
+    // `--graph`（`parse_cli_from`）・`Record.graph`／
     // `Record.graph_stats` の契約（`--mode` の値付きフラグ形式＋
     // `--managed` のキー欠損規約を組み合わせた形）。
 
@@ -1155,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    // codex-review 指摘（PR #1425・P2）: `--graph` が引数列の末尾で値を
+    // `--graph` が引数列の末尾で値を
     // 伴わない（次のトークンが存在しない）場合、フラグ非指定と誤認せず
     // `InvalidArg` で fail-closed 拒否することを確認する。
     fn parse_cli_from_rejects_graph_flag_without_trailing_value() {
@@ -1224,7 +1220,7 @@ mod tests {
         assert!(r.to_json_line().contains("\"managed\":true"));
     }
 
-    /// イシュー #1339: `device_checksum`（既定 `false`）はキー欠損 = false
+    /// `device_checksum`（既定 `false`）はキー欠損 = false
     /// の後方互換規約（`tf32`／`managed` と同型）。
     #[test]
     fn json_line_without_device_checksum_omits_device_checksum_key() {
@@ -1289,7 +1285,7 @@ mod tests {
         assert!(matches!(err, BenchError::InvalidPhaseName { .. }));
     }
 
-    // イシュー #1477: `--readout`（`parse_cli_from`）・`Record.readout`
+    // `--readout`（`parse_cli_from`）・`Record.readout`
     // の契約（`--graph` と同型の値付きフラグ形式＋「キー欠損＝既定」の
     // 後方互換規約）。両腕（legacy／borrowed）を同一バイナリで
     // interleave 計測するための再計測専用 override であることを
@@ -1329,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    // `--graph` の末尾値欠落防止（PR #1425・P2）と同型: `--readout` が
+    // `--graph` の末尾値欠落防止と同型: `--readout` が
     // 引数列の末尾で値を伴わない場合、フラグ非指定と誤認せず
     // `InvalidArg` で fail-closed 拒否する。
     fn parse_cli_from_rejects_readout_flag_without_trailing_value() {
@@ -1371,7 +1367,7 @@ mod tests {
         assert!(r.to_json_line().contains("\"readout\":\"borrowed\""));
     }
 
-    // イシュー #1545: `--metal-split-k`（`parse_cli_from`）・
+    // `--metal-split-k`（`parse_cli_from`）・
     // `Record.metal_split_k` の契約（`--readout` と同型の値付きフラグ
     // 形式＋「キー欠損＝既定」の後方互換規約）。Metal GEMM split-K
     // opt-in 経路を同一バイナリで run 単位に明示切替する計測専用トグル
@@ -1411,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    // `--readout` の末尾値欠落防止（PR #1425・P2 と同型）: `--metal-split-k`
+    // `--readout` の末尾値欠落防止と同型: `--metal-split-k`
     // が引数列の末尾で値を伴わない場合、フラグ非指定と誤認せず
     // `InvalidArg` で fail-closed 拒否する。
     fn parse_cli_from_rejects_metal_split_k_flag_without_trailing_value() {
@@ -1453,7 +1449,7 @@ mod tests {
         assert!(r.to_json_line().contains("\"metal_split_k\":\"off\""));
     }
 
-    // イシュー #1585: `--pinned-h2d`（`parse_cli_from`）・
+    // `--pinned-h2d`（`parse_cli_from`）・
     // `Record.pinned_h2d` の契約（`--managed` と同型）。
 
     #[test]
