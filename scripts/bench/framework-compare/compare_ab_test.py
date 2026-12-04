@@ -179,7 +179,7 @@ class CompareModeTests(unittest.TestCase):
         self.assertIn("invalid JSON", warnings[0])
 
     def test_schema_invalid_train_row_is_skipped_with_warning(self):
-        """codex-review P0 指摘（PR #1088）: 構文上有効な JSON だが必須
+        """構文上有効な JSON だが必須
         フィールド（median_s）を欠く train レコードが、他に正常行が
         MIN_RECORDS 件以上あっても無検証に黙って除外されないことを確認する
         （`load_rows` 段階で warning 付きスキップされる）。
@@ -338,7 +338,7 @@ class CompareModeTests(unittest.TestCase):
         self.assertIn("レコード不足", result["reason"])
 
     def test_device_missing_train_row_is_skipped_with_warning(self):
-        """codex-review P0 指摘（PR #1088）: device 欠損の train 行が
+        """device 欠損の train 行が
         warning にならず `_train_records` で黙って除外され、他に正常行が
         MIN_RECORDS 件以上残れば A/B 判定が成功扱いになってしまう fail-open
         を塞ぐ（`_train_row_schema_error` の device 型検証）。"""
@@ -354,7 +354,7 @@ class CompareModeTests(unittest.TestCase):
         self.assertIn("device", warnings[0])
 
     def test_size_wrong_type_train_row_is_skipped_with_warning(self):
-        """codex-review P0 指摘（PR #1088）: size が文字列型（例:
+        """size が文字列型（例:
         `"64"`）の train 行が warning にならず `_train_records` で黙って
         除外される fail-open を塞ぐ（`_train_row_schema_error` の size
         型検証。bool は int のサブクラスのため明示的に除外する）。"""
@@ -372,7 +372,7 @@ class CompareModeTests(unittest.TestCase):
     def test_main_returns_nonzero_for_device_size_corrupted_input_even_with_enough_valid_rows(
         self,
     ):
-        """codex-review P0 指摘（PR #1088）の再現シナリオ全体: device 欠損・
+        """device 欠損・
         size 型不正の行が各 mode に混在しても、他の正常行が MIN_RECORDS 件
         以上残っているだけで A/B 判定を成功扱いにしない（fail-closed）こと
         を CLI 経由で確認する。"""
@@ -395,7 +395,7 @@ class CompareModeTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
 
     def test_version_with_pipe_char_train_row_is_skipped_with_warning(self):
-        """codex-review P0 指摘（PR #1088）: version に Markdown 制御文字
+        """version に Markdown 制御文字
         （`|`）を含む train 行が非空文字列検証だけでは通過し、Markdown 表
         へ未エスケープで連結されて列・行を追加できてしまう脆弱性を塞ぐ
         （`_train_row_schema_error` の `_VERSION_RE` allowlist 検証）。"""
@@ -498,11 +498,9 @@ class MainCliTests(unittest.TestCase):
     def test_main_table_shows_undeterminable_not_ok_when_input_has_invalid_line(
         self,
     ):
-        """Cursor Bugbot 指摘（PR #1088）: `has_invalid_lines` の判定が
-        render() の後で行われていたため、不正行を検出しても出力 Markdown
-        表の「判定」列には不正行検出前に確定した中央値・比率つきの "ok" が
-        残ってしまう fail-open の回帰防止。標準出力（Markdown 表）自体に
-        "ok" が現れず、"判定不能" が現れることを検証する。
+        """不正行を検出したとき、出力 Markdown 表の「判定」列に不正行検出前に
+        確定した中央値・比率つきの "ok" が残る fail-open を防ぐ。標準出力
+        （Markdown 表）自体に "ok" が現れず、"判定不能" が現れることを検証する。
         """
         before_path = os.path.join(self.tmpdir.name, "before.jsonl")
         after_path = os.path.join(self.tmpdir.name, "after.jsonl")
@@ -531,8 +529,7 @@ class MainCliTests(unittest.TestCase):
 
 
 class PathMarkdownValidationTests(unittest.TestCase):
-    """入力パスの Markdown インジェクション拒否（codex-review P0 指摘・
-    PR #1088: バッククォート・改行を含むパスは render() へ到達させず
+    """入力パスの Markdown インジェクション拒否（バッククォート・改行を含むパスは render() へ到達させず
     非 0 終了する fail-closed 契約）の回帰テスト。"""
 
     def setUp(self):

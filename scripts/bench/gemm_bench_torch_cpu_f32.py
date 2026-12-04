@@ -1,19 +1,16 @@
-"""PyTorch CPU f32 GEMM 計測スクリプト（イシュー #1141・
-`gemm_bench_torch_mps_f32.py` の CPU 版）。
+"""PyTorch CPU f32 GEMM 計測スクリプト（`gemm_bench_torch_mps_f32.py` の CPU 版）。
 
-CPU GEMM 再チューニング候補（`SharedBPcOuter` 等。イシュー #1041）の
-M4 Max 実機実測（`docs/perf/cpu-gemm-candle-cpu-retune.md` §5 手順 4・
-副次目標）向けに、対 PyTorch CPU 比の参考値を得るためのスクリプト。
-プロトコル（warmup 20 回・計測 20 回・`time.perf_counter()` 中央値）は
-MPS 版を踏襲するが、CPU 側は GPU のような明示的な同期呼び出し
+CPU GEMM 再チューニング候補（`SharedBPcOuter` 等）の M4 Max 実機実測
+（`docs/perf/cpu-gemm-candle-cpu-retune.md` §5 手順 4・副次目標）向けに、
+対 PyTorch CPU 比の参考値を得る。プロトコル（warmup 20 回・計測 20 回・
+`time.perf_counter()` 中央値）は MPS 版を踏襲するが、CPU 側は明示的な同期呼び出し
 （`torch.mps.synchronize()` 相当）が不要なため `torch.mm` 呼び出し自体が
 計測区間の終端となる。
 
 本リポジトリの依存ポリシー（`.claude/rules/deps-policy.md`）は PyTorch を
-許容依存 8 区分に含めない。本スクリプトはリポジトリの `Cargo.toml`／
-`Cargo.lock` に影響しない実機側の一時的な計測手段であり、`workspace` の
-依存追加ではない（`gemm_bench_torch_mps_f32.py`・`gemm_bench_torch_mps_f16.py`
-と同じ位置づけ）。
+許容依存 8 区分に含めない。本スクリプトは `Cargo.toml`／`Cargo.lock` に
+影響しない実機側の一時的な計測手段である（`gemm_bench_torch_mps_f32.py`・
+`gemm_bench_torch_mps_f16.py` と同じ位置づけ）。
 
 ## 実行前準備（macOS・Apple Silicon 実機。venv はリポジトリ管理外・
 `.gitignore` 対象）

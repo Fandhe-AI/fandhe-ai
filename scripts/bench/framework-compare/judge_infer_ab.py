@@ -52,17 +52,10 @@ import sys
 
 class MalformedJsonlError(Exception):
     """`_load_rows` が空行以外で「使えない行」を検出したときに送出する
-    例外（codex-review P0／P2 指摘対応）。2 種類の原因を扱う:
-    (1) `json.JSONDecodeError`（構文的に JSON として解析できない行。
-    途中で切れた計測行等）、(2) デコードには成功したがトップレベルが
-    JSON object でない行（`null`／`[]`／数値等。この場合 `json.loads`
-    自体は成功するため、後続で `obj.get(...)` へそのまま進むと
-    `AttributeError` で未捕捉のまま異常終了しうる）。従来は (1) のみを
-    握りつぶして当該行を黙って除外していたため、途中で切れた計測行が
-    混在していても他の正常な reuse 行が「ちょうど `--rounds` 件」残って
-    さえいれば ADOPT・終了コード 0 になり得た。使えない行は対象外の
-    計測なのか入力破損なのか判別できず、fail-closed（security.md A08）
-    の観点で「ちょうど N 件」という完全性検査をすり抜けさせてはならない
+    例外。2 種類の原因を扱う: (1) `json.JSONDecodeError`（途中で切れた計測行等）、
+    (2) デコードには成功したがトップレベルが JSON object でない行（`null`／`[]`／
+    数値等）。使えない行は対象外の計測なのか入力破損なのか判別できず、
+    「ちょうど N 件」の完全性検査をすり抜けさせてはならない（security.md A08）
     ため、行番号付きのエラーとして `main` まで伝播させ、判定全体を
     undetermined（終了コード 2）へ倒す。"""
 
@@ -84,14 +77,9 @@ def _load_rows(path):
                 obj = json.loads(stripped)
             except json.JSONDecodeError as e:
                 raise MalformedJsonlError(path, lineno, e) from e
-            # codex-review 指摘対応: JSONL の行が構文的には正しい JSON
-            # （`null`／`[]`／数値等のトップレベル非オブジェクト値）でも
-            # `json.loads` 自体は成功する。その場合に後続の `obj.get(...)`
-            # へそのまま進むと `AttributeError`（`None`／`list`／`int` は
-            # `.get` を持たない）で未捕捉のまま異常終了し、fail-closed
-            # 契約（判定全体を undetermined・終了コード 2・行番号付き
-            # 理由で報告する）を満たせない。デコード直後に dict 型を
-            # 検証し、不一致であれば同じ `MalformedJsonlError` 経路へ倒す。
+            # `null`／`[]`／数値等のトップレベル非オブジェクト値は `json.loads` に成功する
+            # が、後続の `obj.get(...)` が `AttributeError` になる。dict 型を検証し、
+            # 不一致は同じ `MalformedJsonlError` 経路へ倒す。
             if not isinstance(obj, dict):
                 raise MalformedJsonlError(
                     path, lineno, f"expected a JSON object, got {type(obj).__name__}"
@@ -115,17 +103,14 @@ def _judge_cell(before_rows, after_rows, rounds, threshold):
 
     `verdict` は "ADOPT"／"REJECT"／"undetermined" のいずれか。
 
-    fail-closed 方針（codex-review 指摘対応。security.md A08 と同方針）:
+    fail-closed 方針（security.md A08）:
     `warmup`／`iters`／`median_s`／`checksum` のいずれかが欠落・不正な型
     （bool を含む）・規定範囲外（`warmup < 0`／`iters <= 0`／`median_s`
     が非有限〈`inf`/`-inf`/`nan`〉または非正値／`checksum` が非有限
     〈`inf`/`-inf`/`nan`〉）の行が 1 件でもあれば、それだけで
-    "undetermined" とする。とくに `checksum`／`warmup`／`iters` が両腕
-    とも欠落している場合に `None == None` や `{None} == {None}` で
-    「完全一致」と誤判定しないこと、両腕とも `Infinity` 等の非有限値
-    （`json.loads` が受理する）で埋まっている場合に「一致」と誤判定
-    しないことを保証する（欠落・非有限は「一致が確認できていない」で
-    あって「一致」ではない）
+    "undetermined" とする。両腕とも欠落、または両腕とも `Infinity` 等
+    （`json.loads` が受理する）の非有限値でも「完全一致」と誤判定しない
+    （欠落・非有限は「一致が確認できていない」であって「一致」ではない）
     """
     if len(before_rows) != rounds or len(after_rows) != rounds:
         return "undetermined", {

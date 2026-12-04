@@ -180,7 +180,7 @@ class ComputeMetricsSmokeTest(unittest.TestCase):
 
 class EscapeMdCellTest(unittest.TestCase):
     """`_escape_md_cell` が Markdown テーブルの列区切り `|` を破壊しないことを
-    確認する（イシュー #1237 codex-review 指摘・P2。`CandidateA4.name` の
+    確認する（`CandidateA4.name` の
     `"A-4 (K*u*sum|ab|)"` が実例）。
     """
 
@@ -396,8 +396,7 @@ class CliFailClosedTest(unittest.TestCase):
         # 破損・非決定的ダンプ。`parse_dump_lines` 自体は個々の行として妥当
         # （書式・自己整合性は満たす）ため malformed としては検出されない。
         # `main` 側の重複 idx 突合（`parity_dump_truth.py::main` と同じ防御）
-        # が先勝ち破棄せず fail-closed で検出することを確認する（イシュー
-        # #1237 codex-review 指摘・P0）。
+        # が先勝ち破棄せず fail-closed で検出することを確認する。
         n = 8
         row, col = 1, 1
         idx = row * n + col
@@ -459,8 +458,7 @@ class CliFailClosedTest(unittest.TestCase):
         # `metrics_by_label[label] = ...` 代入で先の入力が無言で上書き
         # される（CUDA・CPU に誤って同じラベルを付けると一方の要素と
         # fail 数が報告から静かに消える）。引数解析後・実データ処理前に
-        # 重複を検出して fail-closed で拒否することを確認する（イシュー
-        # #1237 codex-review 指摘・P2）。
+        # 重複を検出して fail-closed で拒否することを確認する。
         real_path = os.path.join(HERE, "parity_dump_truth.py")
         code, _out, err = self._run(
             [

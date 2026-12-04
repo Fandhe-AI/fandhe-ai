@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""GB10 で PyTorch（cuBLAS）の `torch.mm` 純カーネル時間（FP32・TF32）と Python 側 checksum を測る診断（イシュー #3185）。
+"""GB10 で PyTorch（cuBLAS）の `torch.mm` 純カーネル時間（FP32・TF32）と Python 側 checksum を測る診断。
 
 ## 位置づけ
 
-兄弟 #3179（Mac mini 版 `opp_kernel_torch_diag.py`）と同じ診断専用ツール。`bench_py.py` の計測窓
+Mac mini 版 `opp_kernel_torch_diag.py` と同じ診断専用ツール。`bench_py.py` の計測窓
 （matmul + `.cpu().numpy()` + `checksum()`）を区間に分け、相手（PyTorch の cuBLAS SGEMM）の純カーネル時間と
 checksum の ns／要素を別々に測る。fandhe 側は HEAD の既存 `#[ignore]` 診断テスト
-（`gemm_reuse_phase_diag_select`・`gemm_small_launch_cost_diag`。Rust のコードは足さない）の出力ログを
+（`gemm_reuse_phase_diag_select`・`gemm_small_launch_cost_diag`）の出力ログを
 `parse-fandhe` で読み、時計（wall／CUDA event）ごとに比を並べる。
-**bench_py.py・相手側ベンチ・判定規則（checksum_contract.py・compare_gemm_gate.py）・#3179 のツール／規則は変えない**。
-#3179 のモジュールは importlib で読み込んで `load_bench_py`／`sample`／`ns_per_element`／`gflops`／
-`load_checksums_match`／`sha256_file` を再利用する（定数・関数を複製しない。#3179 側は拡張もしない）。
+**bench_py.py・相手側ベンチ・判定規則（checksum_contract.py・compare_gemm_gate.py）・
+`opp_kernel_torch_diag.py` は変えない**。後者は importlib で読み込み、`load_bench_py`／`sample`／
+`ns_per_element`／`gflops`／`load_checksums_match`／`sha256_file` を再利用する（複製しない）。
 
 ## 呼び出し元
 
@@ -480,7 +480,7 @@ def aggregate_rows(py_rows, fandhe_rows, reference, checksums_match):
                                "source": "Layer B launch_issue+kernel_wait"}
     for n in DIAG_SIZES:
         # L2S は kernel_wait（同期のみ）しか持たず、mm_pure（投入〜同期完了）と境界が違うため
-        # wall 比の分子にしない（未計測扱い。codex P2）。参考値だけ別キーで残す。
+        # wall 比の分子にしない（未計測扱い）。参考値だけ別キーで残す。
         per = fb[(n, "L2S", "kernel_wait")]
         fandhe[(n, "kernel_wait_only")] = {"median_s": statistics.median(per.values()),
                                            "per_run": dict(sorted(per.items())), "source": "L2S kernel_wait"}

@@ -90,11 +90,10 @@ _TRUTH_SPEC.loader.exec_module(parity_dump_truth)
 SEED_A = parity_dump_truth.SEED_A
 SEED_B = parity_dump_truth.SEED_B
 
-# 複合判定の定数は正本 `bench-common/src/parity.rs`（ハーネス側の複合判定。
-# `PARITY_REL_TOL`／`PARITY_ABS_TOL`／`PARITY_SCALED_ABS_COEFF`／`F32_UNIT_ROUNDOFF`）
-# から import 時に読み取る。値を本ファイルへ複製しない（閾値の分散定義禁止。
-# codex-review 指摘・PR #2032 P1。`parity_baseline_impact.py::_extract_f64_const`
-# と同じ抽出方式）。宣言が見つからない・数値化できない・ファイルを読めない場合は
+# 複合判定の定数は正本 `bench-common/src/parity.rs`
+# （`PARITY_REL_TOL`／`PARITY_ABS_TOL`／`PARITY_SCALED_ABS_COEFF`／`F32_UNIT_ROUNDOFF`）
+# から import 時に読み取り、値を複製しない。`parity_baseline_impact.py::_extract_f64_const`
+# と同じ抽出方式。宣言が見つからない・数値化できない・ファイルを読めない場合は
 # fail-closed に例外を送出し、古い値で「現行契約」を名乗る出力を作らない。
 _BENCH_COMMON_PARITY_PATH = os.path.join(_HERE, "bench-common", "src", "parity.rs")
 
@@ -518,8 +517,7 @@ def markdown_path_for(out_path: str) -> str:
     """JSON 出力先 `out_path`（`.json` 必須）に対する Markdown 出力先を返す。
 
     `--out result.md` のように JSON 側が `.md` だと Markdown が JSON を上書きして
-    fail_indices 等の詳細が失われるため、`.json` 以外は fail-closed に拒否する
-    （codex-review 指摘・PR #2032 P2）。
+    fail_indices 等の詳細が失われるため、`.json` 以外は fail-closed に拒否する。
     """
     root, ext = os.path.splitext(out_path)
     if ext.lower() != ".json":

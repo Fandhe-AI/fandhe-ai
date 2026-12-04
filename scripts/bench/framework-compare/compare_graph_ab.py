@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""イシュー #1350: CUDA Graph step capture（`--graph`）3 状態の A/B 集計。
+"""CUDA Graph step capture（`--graph`）3 状態の A/B 集計。
 
 `run_ab_graph_cuda.sh` が出力する 1 本の JSONL には、`graph` フィールド
 （`bench-common::Record.graph`。キー欠損 = off・`"stream-only"`・`"on"`）で
@@ -9,16 +9,12 @@ off／stream-only／on の 3 状態行が交互に混在する。本ツールは
 （複合判定 + 完全一致の両方）・launch 固定費の診断カウンタ
 （`graph_captured`/`graph_replayed`/`graph_launches`/
 `graph_sgd_kernel_launches`）の 5 run 内一致を報告する。
+採否判定基準は `docs/perf/train-step-phase-breakdown.md` §16 を参照。
 
-`compare_managed_ab.py`（off/on の 2 状態版）の 3 状態拡張。設計判断・
-事前宣言した採否判定基準は `docs/perf/train-step-phase-breakdown.md` §16
-（イシュー #1350）を参照。
-
-fail-closed 方針（security.md A08。`compare_managed_ab.py` と同方針）:
+fail-closed 方針（security.md A08）:
 - `framework != "fandhe-ai"` の行、`tf32:true`／`managed:true`／
-  `device_checksum:true` の行は判定不能行として除外する（本ツールは
-  「同一実装・同一バイナリで graph フラグのみを変える」A/B 比較契約に
-  限定されるため）
+  `device_checksum:true` の行は判定不能行として除外する（同一実装・同一
+  バイナリで graph フラグのみを変える A/B 比較契約に限定するため）
 - 各セル off/stream-only/on のうち計測された状態はいずれも「ちょうど
   5 件」でなければ「判定不能」（一部の状態のみ計測されたセル——例えば
   train fresh は off/on のみで stream-only は計測しない、gemm/infer は
@@ -27,9 +23,8 @@ fail-closed 方針（security.md A08。`compare_managed_ab.py` と同方針）:
 - `warmup`/`iters`/`version` が状態間で不一致なら「判定不能」
 - checksum が複合判定（`checksum_contract.checksums_match`）を外れれば
   「判定不能」。加えて完全一致（`==`）列を別途表示する
-- `on` 状態の launch カウンタ（`graph_captured` 等）が 5 run 内で不一致
-  なら「判定不能」（capture／replay 回数が非決定的というシグナルのため、
-  黙って中央値だけ報告しない）
+- `on` 状態の launch カウンタが 5 run 内で不一致なら「判定不能」
+  （capture／replay 回数が非決定的というシグナルのため）
 """
 
 import importlib.util
@@ -279,14 +274,12 @@ def _check_checksums(groups):
     """全状態を横断した checksum 突合。戻り値は
     `(composite_ok, exact_ok, reason_if_undeterminable)`。
 
-    codex-review 指摘（PR #1425・P1）: 以前は `checksums[0]`（先頭 1 件）
-    のみを基準にした「星型」比較（他の全要素を ref とだけ突合）だった。
     `checksum_contract.checksums_match` は許容誤差つきの比較のため
     厳密には推移的ではなく（A〜ref・B〜ref が成立しても A〜B が成立する
-    保証はない）、星型比較では non-off 状態同士（例: stream-only と on）
-    の不一致を見逃しうる。3 状態（off/stream-only/on）は最大でも 15 件
-    （5 run × 3 状態）程度のため、計算コストを気にせず全ペア突合へ
-    変更し、off/stream-only/on の全ペアで一致していることを保証する。
+    保証はない）、先頭 1 件を基準にした星型比較では non-off 状態同士
+    （例: stream-only と on）の不一致を見逃しうる。最大でも 15 件
+    （5 run × 3 状態）程度のため、全ペア突合で off/stream-only/on の
+    全ペアの一致を保証する。
     """
     all_rows = [r for rows in groups.values() for r in rows]
     checksums = [r.get("checksum") for r in all_rows]

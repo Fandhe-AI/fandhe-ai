@@ -6,17 +6,8 @@
 # する共有ヘルパー。`cargo build` はこの invocation-only patch を解決する
 # 過程でカレントディレクトリの `Cargo.lock`（本 workspace の承認済みピン
 # 固定。deps-policy.md 第 9 区分）を patch 後の依存グラフへ書き換えて
-# しまい、スクリプト終了後もその書き換えが残る（`run_ab_gemm_metal.sh`／
-# `run_ab_graph_cuda.sh`／`run_ab_managed_cuda.sh` が individually 対処
-# 済みの既知の問題と同型。PR #1452 codex-review P2 指摘
-# 〈PRRT_kwDOTuUCJc6gKI3z〉）。
-#
-# もとは `bench_fandhe_pin_guard.sh`（借用ビュー readout API のピン未収録
-# ガード。#1438 で導入）に同居していたが、承認ピンが `fandhe-ai =0.8.0`
-# （#1487）へ更新され当該ガードが不要になったのに対し、この Cargo.lock
-# 退避・復元機能は path patch を伴う計測（参考系列）が存在する限り引き
-# 続き必要であるため、#1487 で本ファイルへ分離した（関数名は変更せず
-# 逐語移設）。
+# しまい、スクリプト終了後もその書き換えが残る。そのため `Cargo.lock` を
+# 退避し、終了時に復元する trap を張る。
 #
 # 呼び出し元: run_all.sh・run_all_cuda.sh・run_ab_train_cuda.sh（いずれも
 # cargo build 実行前・cd 済みの `scripts/bench/framework-compare/`

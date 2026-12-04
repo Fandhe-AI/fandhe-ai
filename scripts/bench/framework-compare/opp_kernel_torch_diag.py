@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mac mini で PyTorch（CPU／MPS）の `torch.mm` 純カーネル時間と Python 側 checksum を測る診断（イシュー #3179）。
+"""Mac mini で PyTorch（CPU／MPS）の `torch.mm` 純カーネル時間と Python 側 checksum を測る診断。
 
 ## 位置づけ
 
@@ -17,7 +17,7 @@ importlib で読み込んで `fill_vec`／`checksum`／`quantile`／`WARMUP`／`
 - Mac mini の venv-torch 上で `docs/perf/logs/opp-kernel-macmini-3179/run-macmini.sh` が `measure` を腕×run で起動し、
   最後に `aggregate` を呼ぶ。
 - CI で動くのは torch／numpy 不要の部分だけ（`opp_kernel_torch_diag_test.py`）。
-- GB10 の cuBLAS（#3185）は `--device cuda` を足せば同じ区間定義で拡張できる（本イシューでは実装しない）。
+- GB10 の cuBLAS 版は `opp_kernel_cuda_diag.py`。
 
 ## サブコマンド
 
@@ -135,8 +135,8 @@ def sample(fn, bp, sync=None):
     for _ in range(bp.WARMUP):
         fn()
         # warmup は計時外。MPS では各反復の後に同期し、未同期の出力が
-        # キューに滞留してメモリを使い切らないようにする（PR #3488 Bugbot 指摘。
-        # mm_pure_batch10 の N=4096 で warmup 全体を同期なしにすると約 12.8GB 滞留しうる）。
+        # キューに滞留してメモリを使い切らないようにする。
+        # mm_pure_batch10 の N=4096 で warmup 全体を同期なしにすると約 12.8GB 滞留しうる。
         if sync:
             sync()
     secs = []
@@ -228,7 +228,7 @@ def cmd_measure(args):
         meas["checksum_hot"] = sample(lambda: bp.checksum(host), bp)
         # window は bench_py.py の計測区間と同じにそろえる（追加の synchronize を挟まない）。
         # MPS の `.cpu().numpy()` が暗黙に同期するため、計時内に余分な post-wait を入れると
-        # ratio_to_series_b が系統的に過大になる（PR #3488 Bugbot 指摘）。
+        # ratio_to_series_b が系統的に過大になる。
         meas["window"] = sample(lambda: bp.checksum(to_host(mm())), bp)
         cks = bp.checksum(host)
         for ph, (med, q1, q3) in meas.items():

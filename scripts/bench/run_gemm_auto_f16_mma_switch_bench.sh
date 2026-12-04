@@ -1,29 +1,22 @@
 #!/bin/bash
-# `gemm_auto_f16_mma_switch_bench`（#1156・PR #1177）の独立 5 回起動・
-# run-median 集約 wrapper（codex-review PR #1177 P1 是正。2 回目）。
+# `gemm_auto_f16_mma_switch_bench` の独立 5 回起動・run-median 集約 wrapper。
 #
 # `docs/dispatch-rules-design.md` §5.6・`.claude/rules/coding-rust.md`
 # 「ベンチは 5 回計測の中央値を採用し」が求める「5 回計測中央値」は
 # 独立した 5 回のプロセス起動それぞれの計測値を指す。バイナリ側
 # （`crates/backend-cuda/examples/gemm_auto_f16_mma_switch_bench.rs`）は
-# プロセス起動ごとに各形状 1 回だけ計測して終了する設計へ是正済みのため、
-# 独立 5 回起動・形状ごとの run-median 集計は本スクリプトが外側から担う
-# （同一プロセス内ループでは捕捉できないプロセス起動・クロック・熱条件の
-# 独立実行間ばらつきを、実際にプロセスを 5 回起動することで反映する）。
+# プロセス起動ごとに各形状 1 回だけ計測して終了するため、独立 5 回起動・
+# 形状ごとの run-median 集計は本スクリプトが外側から担う（プロセス起動・
+# クロック・熱条件の独立実行間ばらつきを反映するため）。
 #
 # 実行例（実機・DGX Spark GB10 等。CUDA 実機なし環境では各プロセスが
 # skip メッセージを出して終了する）:
 #   bash scripts/bench/run_gemm_auto_f16_mma_switch_bench.sh
 #
-# イシュー #1160 是正: `BIN` をリポジトリ標準の `target/` へ固定して
-# いたため、実機手順（`docs/real-hardware-verification-env.md` §3/§4.1）
-# が指示する `CARGO_TARGET_DIR=$HOME/work/target-fandhe-ai` 運用（複数
-# セッション・複数 worktree でビルド成果物ディレクトリを共有・分離する
-# ための外部変数）の下では `cargo build` の成果物が `CARGO_TARGET_DIR`
-# 側に置かれ、本スクリプトが探す `target/release/...` には存在せず
-# 「ビルド成果物が見つからない」で失敗していた。`cargo build` 自体は
-# 環境変数 `CARGO_TARGET_DIR` を尊重するため、`BIN` の探索先も同じ変数
-# （未設定時は cargo の既定 `target/` へフォールバック）へ揃える。
+# `BIN` の探索先は `CARGO_TARGET_DIR`（実機手順
+# `docs/real-hardware-verification-env.md` §3/§4.1 の
+# `$HOME/work/target-fandhe-ai` 運用）に揃え、未設定時は cargo の既定
+# `target/` へフォールバックする。
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 

@@ -1,32 +1,23 @@
 #!/usr/bin/env python3
 """GB10 の PyTorch CPU・CUDA の MLP 窓を区間に分けて測る診断（イシュー #4149）。
 
-## 位置づけ
-
 `docs/perf/logs/lowlayer-diagnosis-2026-09-12/bench_py.py` の PyTorch 窓には、BLAS／cuBLAS の純カーネル時間の
 ほかに torch の dispatch／autograd／Python 固定費、CUDA では launch・同期・D2H が全部入っている。
 本スクリプトは GB10 上の窓を区間に分け、各値に証拠タグ（実測／推定／未測定）を付けて記録する。
-`torch_cpu_mlp_diag.py`（#4148・Mac mini 向け）の GB10 派生で、**bench_py.py・相手側ベンチ・判定規則・fandhe 本体は変えない**。
+`torch_cpu_mlp_diag.py`（Mac mini 向け）の GB10 派生で、**bench_py.py・相手側ベンチ・判定規則・fandhe 本体は変えない**。
 判定・閾値は設けない（record_only）。fandhe 側との比較・分類は #4168・#4150 の担当でここでは行わない。
 
-## 再利用（複製しない）
+再利用（複製しない）: `torch_cpu_mlp_diag.py` の純粋なヘルパー（stats_of・sample・per_call・floors・shape_inputs・
+batch10_out・composite_close_np・accel_batch10・build_train・build_infer・MLP_SHAPES）と
+`opp_kernel_cuda_diag.py` の `event_sample` を importlib で読む。ISSUE 依存の行・env・profile の検証だけ本ファイルで
+再定義する。両ヘルパーの sha256 は env.json に記録し、RULE の PARAMS と突き合わせる（集計側）。
+bench_py.py は `--bench-py` で受け取り、RULE に固定した sha256 と一致したものだけ読む。
 
-- `torch_cpu_mlp_diag.py`（#4148）の純粋なヘルパー（stats_of・sample・per_call・floors・shape_inputs・batch10_out・
-  composite_close_np・accel_batch10・build_train・build_infer・MLP_SHAPES）を importlib で読む。
-  それらは ISSUE を持たないため 4149 でも流用できる。ISSUE 依存の行・env・profile の検証だけ本ファイルで再定義する。
-- `opp_kernel_cuda_diag.py`（#3179）の `event_sample`（CUDA event 対での計時）。
-- 両ヘルパーの sha256 は env.json に記録し、RULE の PARAMS と突き合わせる（集計側）。
-- bench_py.py は `--bench-py` で受け取り、RULE に固定した sha256 と一致したものだけ読む。
+呼び出し元: GB10 の torch 2.14.0 入り python 上で `docs/perf/logs/diag-0140-torch-gb10-mlp-4149/run_round.sh` が
+env → CPU measure → CUDA measure → profile を起動し、同ディレクトリの `aggregate_4149.py` が厳格パースして区間表にする。
+CI で動くのは torch／numpy 不要の部分だけ（`torch_gb10_mlp_diag_test.py`・`--self-test`）。
 
-## 呼び出し元
-
-- GB10 の torch 2.14.0 入り python 上で `docs/perf/logs/diag-0140-torch-gb10-mlp-4149/run_round.sh` が
-  env → CPU measure → CUDA measure → profile を順に起動する。
-- 結果は同ディレクトリの `aggregate_4149.py` が厳格パースして区間表にする。
-- CI で動くのは torch／numpy 不要の部分だけ（`torch_gb10_mlp_diag_test.py`・`--self-test`）。
-
-## サブコマンド
-
+サブコマンド:
   env     --bench-py PATH --out F.json
   measure --bench-py PATH --section SECTION --run K --out F.jsonl
   profile --bench-py PATH --section cpu_train|cpu_infer|cuda_infer --run K --steps N --out F.json
@@ -34,16 +25,12 @@
 
 SECTION は cpu_train／cpu_infer／cpu_shapes／cuda_infer／cuda_fixed／cuda_shapes。
 
-## 計時腕と profiler 腕の分離
+計時腕と profiler 腕の分離: `measure`（計時腕）は profiler・LD_PRELOAD を一切有効にしない。`profile` は別腕で、
+op 数・kernel 名と回数・CUDA API 呼び出しの種別と回数（cudaGraphLaunch の有無を含む）だけを記録し、時間値は混ぜない。
+CUPTI が使えず CUDA 活動が取れない場合は unavailable＋理由として記録し、推定値で埋めない。cuBLAS／sgemm_ の
+呼び出し回数は profiler ではなく `probe/` の観測専用 shim（計時外）で決定的に数える。
 
-`measure`（計時腕）は profiler・LD_PRELOAD を一切有効にしない。`profile` は別腕で、op 数・kernel 名と回数・CUDA API
-呼び出しの種別と回数（cudaGraphLaunch の有無を含む）だけを記録し、時間値は混ぜない。CUPTI が使えず CUDA 活動が
-取れない場合は unavailable＋理由として記録し、推定値で埋めない。cuBLAS／sgemm_ の呼び出し回数は profiler ではなく
-`probe/` の観測専用 shim（計時外）で決定的に数える。
-
-## 安全面
-
-NVPL は固定 soname（`libnvpl_blas_lp64_gomp.so.0`）・固定シンボル（`cblas_sgemm`）だけを ctypes で呼ぶ。
+安全面: NVPL は固定 soname（`libnvpl_blas_lp64_gomp.so.0`）・固定シンボル（`cblas_sgemm`）だけを ctypes で呼ぶ。
 soname・シンボルは環境変数や引数から組み立てない。ロードは `import torch` 後に `RTLD_NOLOAD` で既ロード分だけを引く。
 外部コマンドは使わない（nvidia-smi 等は run_round.sh 側が固定引数で起動する）。
 """

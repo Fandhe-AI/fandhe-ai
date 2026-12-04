@@ -1,39 +1,35 @@
 #!/usr/bin/env python3
-"""イシュー #1477: Metal 借用ビュー readout（legacy フォールバック）の
-legacy/borrowed override（`--readout`）interleave 再計測の A/B 集計。
+"""Metal 借用ビュー readout（legacy フォールバック）の legacy/borrowed override（`--readout`）A/B 集計。
 
 `run_ab_readout_metal.sh` が出力する 1 本の JSONL には、`readout` フィールド
 （`bench-common::Record.readout`。`"legacy"`／`"borrowed"`）で legacy/borrowed
 行が run 単位（奇数 run: legacy→borrowed・偶数 run: borrowed→legacy）に交互
 配置で混在する。本ツールはこれを `(task, device, size, mode)` セルごとに
 legacy/borrowed へ分離し、5 回計測中央値の比・checksum 一致（複合判定 +
-完全一致の両方）を報告する。`compare_managed_ab.py`（同一バイナリ・
-フラグ切替専用の A/B）と同型の設計で、判定対象を `readout` フィールドへ
-差し替えたもの。
+完全一致の両方）を報告する。`compare_managed_ab.py` と同型で、判定対象を
+`readout` フィールドへ差し替えたもの。
 
 対象は device=metal・N ∈ {1024, 2048, 4096}（`docs/perf/
-metal-gemm-candle-gate-remeasurement.md` §11/§14 の #1037 ゲート判定形状）・
-mode ∈ {fresh, reuse} の 6 セルに限定する（事前宣言した判定規則。
-イシュー #1477 計画 §2）。
+metal-gemm-candle-gate-remeasurement.md` §11/§14 のゲート判定形状）・
+mode ∈ {fresh, reuse} の 6 セルに限定する。
 
-fail-closed 方針（security.md A08。`compare_gemm_gate.py`/`compare_managed_
-ab.py` と同方針）:
+fail-closed 方針（security.md A08）:
 - `framework != "fandhe-ai"` の行、`device != "metal"` の行、`tf32:true`／
   `managed:true`／`device_checksum:true`／`graph` キーを持つ行は判定不能行
-  として除外する（本ツールは「同一実装・同一バイナリで readout フラグの
-  みを変える」A/B 比較契約に限定されるため）
-- `readout` キーを持たない行（override 計測ではない通常計測行）は除外する
+  として除外する（同一実装・同一バイナリで readout フラグのみを変える
+  A/B 比較契約に限定するため）
+- `readout` キーを持たない行（通常計測行）は除外する
 - 各セル legacy/borrowed とも「ちょうど 5 件」でなければ「判定不能」
 - `warmup`/`iters`/`version` が legacy/borrowed で不一致なら「判定不能」
 - checksum が複合判定（`checksum_contract.checksums_match`）を外れれば
   「判定不能」。加えて完全一致（`==`）列を別途表示する
 
-ADOPT／REJECT／undetermined の判定規則（事前宣言。閾値の既定は 1.00 —
+ADOPT／REJECT／undetermined の判定規則（閾値の既定は 1.00 —
 `compare_gemm_ab.py` 既定の 1.05 ではなく、`docs/perf/metal-gemm-candle-
 gate-remeasurement.md` §13.5 が「#1438 判定木 (a) 全 N で after/before <= 1.00」
 の再計測と位置づけていることを継承する）:
 - 全 6 セルで `ratio <= threshold` かつ checksum 完全一致・parity 0 fail
-  （`parity_fail_count` が全行で `0`。欠損は fail-closed に fail 扱い）
+  （`parity_fail_count` が全行で `0`。欠損は fail 扱い）
   → ADOPT（`readout_uses_borrowed_view` の Metal 分岐を除去し借用ビュー
   を既定化する根拠）
 - 1 セルでも `ratio > threshold` または checksum 不一致・parity fail
@@ -41,8 +37,7 @@ gate-remeasurement.md` §13.5 が「#1438 判定木 (a) 全 N で after/before <
 - 必須 6 セル（`(gemm, metal, size, mode, phase=None)`。[`required_cells`]）
   のうち 1 件でも計測行が存在しない、またはセル自体が「判定不能」
   （件数過不足・warmup/iters/version 不一致・checksum 複合判定外れ 等）
-  → undetermined としてまとめて記録する（codex-review 指摘・PR #1493
-  P1: 存在するセルのみで ADOPT を確定しない）
+  → undetermined としてまとめて記録する（存在するセルのみで ADOPT を確定しない）
 """
 
 import importlib.util
@@ -70,7 +65,7 @@ _VALID_TASKS = frozenset(
 )
 _VALID_DEVICES = frozenset({"metal"})
 _VALID_MODES = frozenset({"fresh", "reuse"})
-# イシュー #1477 判定規則 §2 の対象形状（gate 3 サイズ）。
+# 判定規則の対象形状（gate 3 サイズ）。
 GATE_SIZES = frozenset({1024, 2048, 4096})
 
 
@@ -79,18 +74,10 @@ def _valid_cell_identity(obj):
     `phase` の型・値域を検証する（`compare_managed_ab.py::_valid_cell_
     identity` と同方針）。
 
-    cursor (Bugbot) 指摘（PR #1493 未解決スレッド 2）: 以前は `size_set`
-    （`--sizes` で指定したサブセット）を本関数の妥当性検査に混ぜており、
-    「型が正しいが要求サブセット外の size を持つ行」を不正行と同列に
-    warning へ積んでいた。`run_ab_readout_metal.sh` は既定 gate 3 サイズ
-    分の行を出力するため、`--sizes` でサブセットを絞ると絞った分だけ
-    正当な行が warning を生み、`main()` の「1 件でも warning があれば
-    exit 3」という fail-closed 方針（不正入力の握り潰し防止。A08）に
-    巻き込まれて要求したサブセットのスコアリングそのものが行えなくなる
-    （型・値域として不正な行と、要求範囲外というだけの正当な行を区別
-    できていなかったのが原因）。size の型・値域検査はここに残し、
-    `--sizes` によるサブセット選別は呼び出し側（[`load_rows`]）で
-    warning を出さずに行単位でフィルタするだけの処理へ分離する。
+    size の型・値域検査だけをここで行う。`--sizes` によるサブセット選別は
+    warning を積まず、呼び出し側（[`load_rows`]）が行単位でフィルタする
+    （正当な行を warning にすると `main()` の「1 件でも warning があれば
+    exit 3」の fail-closed 方針に巻き込まれ、サブセットの集計が行えなくなる）。
     """
     task = obj.get("task")
     if not isinstance(task, str) or task not in _VALID_TASKS:
@@ -191,11 +178,8 @@ def load_rows(path, size_set=None):
                     "対象外 — skipped"
                 )
                 continue
-            # イシュー #1545: `metal_split_k`（Metal GEMM split-K opt-in
-            # 経路の runtime トグル A/B。`--metal-split-k`）行も `graph`
-            # と同方針で除外する（本ツールは readout フラグの切替効果に
-            # 分離キーを限定するため、別軸のトグルが混入した行は判定
-            # 対象にしない）。
+            # `metal_split_k`（Metal GEMM split-K の runtime トグル A/B）行も `graph` と
+            # 同方針で除外する（別軸のトグルが混入した行は判定対象にしない）。
             if "metal_split_k" in obj and not isinstance(obj["metal_split_k"], str):
                 warnings.append(
                     f"{path}:{lineno}: 不正な 'metal_split_k' フィールド型"
@@ -208,11 +192,8 @@ def load_rows(path, size_set=None):
                     "A/B の対象外 — skipped"
                 )
                 continue
-            # イシュー #1585: `pinned_h2d`（CUDA H2D 側 pinned staging
-            # opt-in 経路の runtime トグル A/B。`--pinned-h2d`）行も
-            # `metal_split_k` と同方針で除外する（本ツールは readout フラグの
-            # 切替効果に分離キーを限定するため、別軸のトグルが混入した行は
-            # 判定対象にしない）。
+            # `pinned_h2d`（CUDA H2D 側 pinned staging の runtime トグル A/B）行も
+            # `metal_split_k` と同方針で除外する。
             if "pinned_h2d" in obj and not isinstance(obj["pinned_h2d"], bool):
                 warnings.append(
                     f"{path}:{lineno}: 不正な 'pinned_h2d' フィールド型"
@@ -238,12 +219,9 @@ def load_rows(path, size_set=None):
                     f"'mode' フィールド（行: {obj!r}） — skipped"
                 )
                 continue
-            # `--sizes` によるサブセット選別（cursor Bugbot 指摘・PR #1493
-            # 未解決スレッド 2）: 型・値域としては妥当だが要求サイズ外の
-            # 行は、不正入力ではなく「対象外として除外」するだけであり
-            # warning を出さない（warning は `main()` の exit 3 fail-closed
-            # 方針〈不正入力の握り潰し防止〉に直結するため、正当な行の
-            # サブセット選別をこの経路に混ぜてはならない）。
+            # `--sizes` によるサブセット選別: 要求サイズ外の行は不正入力ではなく
+            # 対象外として除外するだけで warning を出さない（warning は `main()` の
+            # exit 3 fail-closed 方針に直結するため、この経路に混ぜない）。
             if size_set is not None and obj.get("size") not in size_set:
                 continue
             rows.append(obj)
@@ -272,13 +250,11 @@ def split_legacy_borrowed(rows):
 
 
 def required_cells(device, size_set):
-    """イシュー #1477 計画 §2・`docs/perf/metal-gemm-candle-gate-
-    remeasurement.md` §15.1 が要求する必須セル集合を返す（`task="gemm"`・
-    `device`・`size_set` の各サイズ・`mode ∈ {"fresh", "reuse"}`・
-    `phase=None` の直積。既定 `--sizes gate` では 3 サイズ × 2 モード =
-    6 セル）。`cells` にこの集合の全キーが揃っていない限り、存在する
-    セルのみで ADOPT／REJECT を確定してはならない（codex-review 指摘・
-    PR #1493 P1: 欠損セルがあっても非後退の見かけになりうるため）。
+    """`docs/perf/metal-gemm-candle-gate-remeasurement.md` §15.1 が要求する
+    必須セル集合を返す（`task="gemm"`・`device`・`size_set` の各サイズ・
+    `mode ∈ {"fresh", "reuse"}`・`phase=None` の直積。既定 `--sizes gate`
+    では 3 サイズ × 2 モード = 6 セル）。`cells` にこの集合の全キーが揃って
+    いない限り、存在するセルのみで ADOPT／REJECT を確定してはならない。
     """
     return frozenset(
         ("gemm", device, size, mode, None)
@@ -442,10 +418,9 @@ def _fmt_ms(s):
 
 def render_markdown(cells, threshold, device, size_set):
     """セルごとの判定結果を Markdown 表として整形し、総合 verdict 行を
-    末尾に付す（イシュー #1477 判定規則 §2）。必須セル（[`required_
-    cells`]）のうち計測行が 1 件も無いものは「欠損（計測なし）」行として
-    明示し、存在するセルのみで判定が確定しないようにする（codex-review
-    指摘・PR #1493 P1）。
+    末尾に付す。必須セル（[`required_cells`]）のうち計測行が 1 件も無い
+    ものは「欠損（計測なし）」行として明示し、存在するセルのみで判定が
+    確定しないようにする。
     """
     lines = []
     lines.append(
@@ -467,12 +442,8 @@ def render_markdown(cells, threshold, device, size_set):
             if result["checksum_exact_match"]
             else ("複合判定 ok" if result["checksum_composite_match"] else "不一致")
         )
-        # cursor (Bugbot) 指摘（PR #1493 未解決スレッド 1）: 本表は
-        # ratio・checksum のみで「非後退」を表示していたため、
-        # `_cell_has_parity_fail` が REJECT を返す parity fail 行があって
-        # も表上は問題なく見え、読者が総合判定（`overall_verdict`）を見ず
-        # に表だけを ADOPT シグナルと誤読しうる。行単位の判定にも parity
-        # fail を反映し、fail があれば "後退（parity fail）" と明示する。
+        # 表だけを ADOPT シグナルと誤読されないよう、行単位の判定にも parity fail を
+        # 反映し、fail があれば "後退（parity fail）" と明示する。
         cell_parity_fail = _cell_has_parity_fail(cells[key])
         if result["ratio"] <= threshold and result["checksum_exact_match"] and not cell_parity_fail:
             verdict = "非後退"
@@ -499,16 +470,15 @@ def render_markdown(cells, threshold, device, size_set):
 
 
 def overall_verdict(cells, threshold, device, size_set):
-    """イシュー #1477 判定規則 §2 の 3 択（ADOPT／REJECT／undetermined）を
+    """判定規則の 3 択（ADOPT／REJECT／undetermined）を
     機械的に確定する。
 
     - 必須セル（[`required_cells`]。`gemm`/`device`/`size_set` 各サイズ/
       `{fresh, reuse}`/`phase=None` の直積）が 1 件でも欠損 → undetermined
-      （存在するセルのみを見て非後退と誤判定しない。codex-review 指摘・
-      PR #1493 P1）
+      （存在するセルのみを見て非後退と誤判定しない）
     - いずれかの必須セルが「判定不能」→ undetermined
     - 全必須セル ok かつ全セルで `ratio <= threshold` かつ checksum 完全
-      一致・parity 0 fail（`--parity-fail-count-key` 経由。P1: parity
+      一致・parity 0 fail（`--parity-fail-count-key` 経由。parity
       未検証は ADOPT 対象外） → ADOPT
     - それ以外（1 セルでも `ratio > threshold` または checksum 不一致・
       parity fail） → REJECT
@@ -534,16 +504,13 @@ def _cell_has_parity_fail(cell):
     """1 セル（legacy/borrowed 全行）のうち、`parity_fail_count`（`Record::
     to_json_line` が emit するフラットキー。`bench-common::Record.parity`
     の `fail_count`）が 0 以外の整数または欠損している行が 1 件でもあれば
-    `True` を返す（codex-review 指摘・PR #1493 P1: `evaluate_cell` が
-    parity を一切見ないため、checksum と性能さえ一致すれば parity fail
-    が残っていても・parity が未検証〈`--device-checksum` 等で `parity`
-    キー自体が省略される場合〉でも ADOPT になりうる問題の是正。REQ-2
-    coding-rust.md「テスト・ベンチ」節の parity 0 fail 契約に倣い、欠損
-    は fail-closed に「fail あり」として扱う。`fail_count` は非負のはずの
-    件数フィールドであり負整数は不正値だが、`> 0` 判定のみでは負整数
-    （例 `-1`）を素通りさせ「全行で parity 0 fail」契約を破る〈codex-review
-    指摘・PR #1493 スレッド 2〉ため `!= 0` で判定し負整数も fail 扱いに
-    する）。
+    `True` を返す。
+
+    parity 未検証（`--device-checksum` 等で `parity` キー自体が省略される場合）
+    でも ADOPT にならないよう、欠損は fail-closed に「fail あり」とする
+    （REQ-2 coding-rust.md「テスト・ベンチ」節の parity 0 fail 契約）。
+    `fail_count` は非負のはずだが、負整数（例 `-1`）も契約を破るため
+    `!= 0` で判定して fail 扱いにする。
     """
     for label in ("legacy", "borrowed"):
         for r in cell.get(label, []):
@@ -616,10 +583,8 @@ def main(argv):
         print("判定不能: 入力ファイルに対象行がない", file=sys.stderr)
         return 3
     print(render_markdown(cells, args.threshold, args.device, size_set))
-    # イシュー #1477 判定規則 §2: 必須セル（[`required_cells`]）が 1 件
-    # でも欠損していれば「存在するセルのみで非後退」と誤判定してはいけない
-    # （codex-review 指摘・PR #1493 P1）。missing 自体を判定不能の理由に
-    # 含めたうえで、存在する必須セルの判定不能も従来どおり検出する。
+    # 必須セル（[`required_cells`]）が 1 件でも欠損していれば、存在するセルのみで
+    # 非後退と判定しない。存在する必須セルの判定不能も検出する。
     any_undeterminable = bool(
         missing_required_cells(cells, args.device, size_set)
     ) or any(

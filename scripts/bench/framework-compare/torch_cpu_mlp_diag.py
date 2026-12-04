@@ -1,40 +1,30 @@
 #!/usr/bin/env python3
 """Mac mini の PyTorch CPU の MLP 経路（train／infer）と GEMM N=256 の窓を区間に分けて測る診断（イシュー #4148）。
 
-## 位置づけ
-
 `docs/perf/logs/lowlayer-diagnosis-2026-09-12/bench_py.py` の PyTorch CPU 窓には、Accelerate（BLAS）の
 純カーネル時間のほかに torch の dispatch／autograd／Python 固定費と非 GEMM の要素演算
 （relu・bias 加算・MSE・SGD 更新・readout・checksum）が全部入っている。本スクリプトは窓を区間に分け、
-それぞれを証拠タグ（実測／推定／未測定）付きで記録する。`opp_kernel_torch_diag.py`（#3179）と同じ
-診断専用ツールで、**bench_py.py・相手側ベンチ・判定規則・fandhe 本体は変えない**。判定・閾値は設けない（record_only）。
+それぞれを証拠タグ（実測／推定／未測定）付きで記録する。`opp_kernel_torch_diag.py` と同じ診断専用ツールで、
+**bench_py.py・相手側ベンチ・判定規則・fandhe 本体は変えない**。判定・閾値は設けない（record_only）。
 bench_py.py は `--bench-py` で受け取り、RULE.txt に固定した sha256 と一致したものだけを importlib で読み、
-`fill_vec`／`checksum`／`quantile`／`WARMUP`／`ITERS`／`mlp_init`／`Torch` を再利用する（定数・関数を複製しない）。
+`fill_vec`／`checksum`／`quantile`／`WARMUP`／`ITERS`／`mlp_init`／`Torch` を再利用する（複製しない）。
 
-## 呼び出し元
+呼び出し元: Mac mini の venv-torch 上で `docs/perf/logs/diag-0140-torch-cpu-mlp-macmini-4148/run_round.sh` が
+env → measure（train・infer・gemm256・shapes）→ profile を起動し、同ディレクトリの `aggregate_4148.py` が
+厳格パースして区間表にする。CI で動くのは torch／numpy 不要の部分だけ（`torch_cpu_mlp_diag_test.py`・`--self-test`）。
 
-- Mac mini の venv-torch 上で `docs/perf/logs/diag-0140-torch-cpu-mlp-macmini-4148/run_round.sh` が
-  env → measure（train・infer・gemm256・shapes）→ profile を順に起動する。
-- 結果は `docs/perf/logs/diag-0140-torch-cpu-mlp-macmini-4148/aggregate_4148.py` が厳格パースして区間表にする。
-- CI で動くのは torch／numpy 不要の部分だけ（`torch_cpu_mlp_diag_test.py`・`--self-test`）。
-
-## サブコマンド
-
+サブコマンド:
   env     --bench-py PATH --out F.json
   measure --bench-py PATH --section train|infer|gemm256|shapes --run K --out F.jsonl
   profile --bench-py PATH --section train|infer|gemm256 --run K --steps N --out F.json
   --self-test
 
-## 計時腕と profiler 腕の分離
-
-`torch.profiler` は計測を摂動する。`measure`（計時腕）は profiler を一切有効にしない。`profile` は別腕で、
-op 在庫・step あたりの op 数・`aten::mm` が子 op を持つか（BLAS 呼び出しの直下か）だけを記録し、
+計時腕と profiler 腕の分離: `torch.profiler` は計測を摂動する。`measure`（計時腕）は profiler を一切有効にしない。
+`profile` は別腕で、op 在庫・step あたりの op 数・`aten::mm` が子 op を持つか（BLAS 呼び出しの直下か）だけを記録し、
 その時間値は「profiler 下・割合の参考」であって計時腕の値と混ぜない。
 
-## 安全面
-
-Accelerate は固定パス・固定シンボル名（`cblas_sgemm`）だけを ctypes で呼ぶ。パス・シンボルは環境変数や引数から組み立てない。
-`otool` も固定の実行名と固定の引数だけで起動する（外部入力をシェルに渡さない）。
+安全面: Accelerate は固定パス・固定シンボル名（`cblas_sgemm`）だけを ctypes で呼ぶ。パス・シンボルは環境変数や
+引数から組み立てない。`otool` も固定の実行名と固定の引数だけで起動する（外部入力をシェルに渡さない）。
 """
 import argparse
 import hashlib
@@ -49,7 +39,7 @@ import time
 from pathlib import Path
 
 ISSUE = 4148
-# RULE.txt の bench_py_sha256 と同じ値（#3179 と同一。0.11.0 以降の計測で使った bench_py.py）。
+# RULE.txt の bench_py_sha256 と同じ値（`opp_kernel_torch_diag.py` と同一）。
 BENCH_PY_SHA256 = "9fd2c08f37d66b5bb41ececab8a5b3daaa36b55609770502ed3b35ae2ce2409b"
 TORCH_VERSION_PREFIX = "2.14.0"
 # Accelerate の固定パスと固定シンボル。外部入力から組み立てない。

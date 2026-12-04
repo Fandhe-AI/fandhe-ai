@@ -15,8 +15,8 @@ case "${1:-}" in
     # ["internal-diagnostics"] でゲートされ、feature 未指定だとテストバイナリ自体が
     # ビルドされず --ignored を渡しても暗黙に「パス」扱いになる（false-green）。
     #
-    # graph_capture_real_device.rs の ON 側 2 テストは 2 回目の別呼び出しに分離する
-    # （codex-review P2・PR #1390）: internal-diagnostics 有効の間は CudaDevice::new が
+    # graph_capture_real_device.rs の ON 側 2 テストは 2 回目の別呼び出しに分離する。
+    # internal-diagnostics 有効の間は CudaDevice::new が
     # StreamKind を常に Legacy に固定するため、capturable stream 前提の 2 テストは
     # 1 回目（--all-features）では実機上で確実に失敗する。--skip で 1 回目から除外し、
     # internal-diagnostics を持たない 2 回目で実行する（--test-threads=1 を明示）。
