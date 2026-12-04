@@ -168,8 +168,7 @@ pub fn clip_grad_norm(
 ///
 /// - `clip_value` が非有限または 0 以下 → `AutodiffError::InvalidArgument`
 ///   （fail-closed。[`clip_grad_norm`] の `max_norm` 検査と同型。0 は
-///   「常に勾配をゼロへ潰す」設定であり、呼び出し側の誤り混入を早期に
-///   検出する）
+///   「常に勾配をゼロへ潰す」設定であり、呼び出し側の誤りを早期に検出する）
 /// - 勾配要素に非有限（NaN/±Inf）が含まれる →
 ///   `AutodiffError::InvalidArgument`。`±Inf.max(-c).min(c)` は `±c` へ、
 ///   `NaN.max(-c).min(c)` は `-c` へ**静かに正規化されて壊れた勾配を

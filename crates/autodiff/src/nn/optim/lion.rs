@@ -1,9 +1,8 @@
 //! Lion（Chen et al., 2023「Symbolic Discovery of Optimization Algorithms」）。
 //!
 //! 参照実装は google/automl `lion/lion_pytorch.py`（Apache-2.0）の更新則。
-//! **`torch.optim` 2.14.0 に Lion は存在しない**（イシュー #2656・親
-//! #2654 で確認）ため、参照値は同更新則を実 PyTorch 2.14.0+cpu のテンソル
-//! 演算で実行した値
+//! **`torch.optim` 2.14.0 に Lion は存在しない**ため、参照値は同更新則を実
+//! PyTorch 2.14.0+cpu のテンソル演算で実行した値
 //! （`tests/fixtures/lion-pytorch-reference/lion_reference.json`。README
 //! 参照）で、`torch.optim` の実装との突合ではない。独立性の補強として
 //! `tests/nn_optim_lion.rs` に論文の式どおりの `f64` 参照実装を置く。
@@ -30,14 +29,12 @@
 //! 以後その要素は weight decay 以外で動かなくなる。fixture の `edge`
 //! ブロックで実測固定している。
 //!
-//! `step_count` は更新式には使わない（API 対称性と overflow 検査のため
-//! 保持）。`nn/optim/mod.rs` の doc が示す通り `step()` は `(param, grad)`
-//! の参照列を受け取り更新後 `Tensor<f32>` の列を返す。`Tape`／`Var`／
-//! `BackendOps` に一切依存しない値型・純関数であり、新規 `Op`／`BackendOps`
-//! メソッド／VJP は追加していない（カーネルなし）。`rprop.rs` を鏡写しに
-//! した別実装で、内部ループは他 optimizer と共通化しない（`torch_sign` も
-//! 意図的な重複）。`ParamGroupStep`／`OptimizerStateDict` は未実装
-//! （決定記録 §10）。
+//! `step_count` は更新式には使わない（API 対称性と overflow 検査のため保持）。
+//! `step()` は `(param, grad)` の参照列を受け取り更新後 `Tensor<f32>` の列を返す
+//! （`nn/optim/mod.rs` の doc）。`Tape`／`Var`／`BackendOps` に依存しない値型・純関数で、
+//! 新規 `Op`／`BackendOps` メソッド／VJP は持たない（カーネルなし）。`rprop.rs` を鏡写しに
+//! した別実装で、内部ループは他 optimizer と共通化しない（`torch_sign` も意図的な重複）。
+//! `ParamGroupStep`／`OptimizerStateDict` は未実装（決定記録 §10）。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 

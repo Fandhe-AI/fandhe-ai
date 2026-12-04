@@ -6,20 +6,16 @@
 //! `clr = lr / (1 + (step-1) * lr_decay)` →
 //! `state_sum += grad^2` → `std = sqrt(state_sum) + eps` →
 //! `param -= clr * grad / std` の演算順）と同一系列を再現する
-//! （イシュー #1743・親 #1610「optimizer（Adam／RMSprop／Adagrad／
-//! LAMB）」。受け入れ条件の読み替えは `nn/optim/mod.rs` 冒頭 doc・
-//! `rmsprop.rs` 末尾の注記を参照）。
+//! （受け入れ条件の読み替えは `nn/optim/mod.rs` 冒頭 doc・`rmsprop.rs` 末尾の注記を参照）。
 //!
-//! `nn/optim/mod.rs` の doc が示す通り、`step()` は `(param, grad)` の
-//! 参照列を受け取り更新後 `Tensor<f32>` の列を返す。呼び出し元
-//! （学習ループ）は `Linear::from_parameters` 等で層を再構築する
-//! 既存の不変更新パターン（`tests/nn_train_convergence.rs`）にそのまま
+//! `step()` は `(param, grad)` の参照列を受け取り更新後 `Tensor<f32>` の列を返す
+//! （`nn/optim/mod.rs` の doc）。呼び出し元（学習ループ）は `Linear::from_parameters` 等で
+//! 層を再構築する既存の不変更新パターン（`tests/nn_train_convergence.rs`）にそのまま
 //! 差し込める。
 //!
-//! `adamw.rs`（[`super::AdamW`]）・`rmsprop.rs`（[`super::RmsProp`]）を
-//! 鏡写しにした別実装であり、内部ループの共通化は行わない（既存
-//! fixture テストの統一複合判定では共通化による bit ドリフトを検出
-//! できないため。イシュー #1743 実装計画 §3.2）。
+//! `adamw.rs`（[`super::AdamW`]）・`rmsprop.rs`（[`super::RmsProp`]）を鏡写しにした別実装で
+//! あり、内部ループの共通化は行わない（既存 fixture テストの統一複合判定では共通化による
+//! bit ドリフトを検出できないため）。
 
 use std::collections::HashMap;
 
@@ -196,9 +192,8 @@ impl Adagrad {
         // 場合に `self.states` が非空のまま残ると、以降の呼び出しが
         // 「初回 step 前」ではなく「失敗した初回 step で確定した
         // （誤った）shape の 2 回目以降」として扱われ、shape を正しく
-        // 修正した再試行まで誤って拒否されてしまう（codex-review 指摘:
-        // 初回 step が形状検証より前に状態を確定させる契約違反。
-        // `rmsprop.rs::RmsProp::step` と同じ是正）。
+        // 修正した再試行まで誤って拒否されてしまう
+        // （`rmsprop.rs::RmsProp::step` と同じ）。
         if self.states.is_empty() {
             for (param, grad) in params_and_grads {
                 if grad.shape() != param.shape() {
@@ -235,15 +230,11 @@ impl Adagrad {
             }
         }
 
-        // イシュー #2174 PR #2304 codex-review P1 是正: `load_state_dict` は
-        // `step_count` の値域を検査せず、`step()` の到達可能な全域（`0..=
-        // u64::MAX`）をそのまま受理する（overflow 判定は本 `checked_add` に
-        // 一元化。`state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を
-        // `self.states` の遅延初期化より前に確定させ、Err 時に状態（`self.
-        // states`・`step_count`）が一切変化しないアトミック性を保証する
-        // （従来は states 初期化が先に実行され、初回 step かつ step_count が
-        // u64::MAX のときに空スロットが書き込まれたまま Err を返す部分更新が
-        // 起きていた）。
+        // `load_state_dict` は `step_count` の値域を検査せず、`step()` の到達可能な全域
+        // （`0..=u64::MAX`）を受理する（overflow 判定は本 `checked_add` に一元化。
+        // `state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を `self.states` の
+        // 遅延初期化より前に確定させ、Err 時に状態（`self.states`・`step_count`）が
+        // 一切変化しないアトミック性を保証する。
         let next_step_count = self.step_count.checked_add(1).ok_or_else(|| {
             AutodiffError::InvalidArgument(
                 "Adagrad::step: step_count overflow: too many step() calls (or a restored step_count too \
@@ -472,9 +463,8 @@ mod tests {
         assert!(matches!(result, Err(AutodiffError::Shape(_))));
     }
 
-    /// Bugbot 指摘（`AdamW`）と同型の回帰テスト: 形状エラーで `step`
-    /// が失敗した場合、`step_count`／`state_sum` のいずれも部分更新
-    /// されず呼び出し前の状態のまま残ることを確認する。
+    /// 回帰テスト（`AdamW` と同型）: 形状エラーで `step` が失敗した場合、
+    /// `step_count`／`state_sum` のいずれも部分更新されず呼び出し前の状態のまま残ることを確認する。
     #[test]
     fn state_not_mutated_after_failed_step() {
         let mut opt = Adagrad::new(AdagradConfig::default()).unwrap();
@@ -594,11 +584,9 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘の回帰テスト（`rmsprop.rs` と同型）: 初回
-    /// `step()` が shape 不一致で失敗しても `self.states` が確定
-    /// してはならない。失敗した最初の呼び出しとは異なる shape（別
-    /// スロット数）で改めて呼び出した場合でも「本当の初回 step」
-    /// として成功しなければならない。
+    /// 回帰テスト（`rmsprop.rs` と同型）: 初回 `step()` が shape 不一致で失敗しても
+    /// `self.states` が確定してはならない。失敗した最初の呼び出しとは異なる shape（別
+    /// スロット数）で改めて呼び出した場合でも「本当の初回 step」として成功しなければならない。
     #[test]
     fn failed_first_step_does_not_poison_state_for_different_shape_retry() {
         let mut opt = Adagrad::new(AdagradConfig::default()).unwrap();

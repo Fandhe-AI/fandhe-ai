@@ -1,4 +1,4 @@
-//! デバイス常駐ページ化 KV キャッシュ `PagedKvCache`（K-3。イシュー #3111・親 #3108。
+//! デバイス常駐ページ化 KV キャッシュ `PagedKvCache`（K-3。イシュー #3111。
 //! 設計正本 `docs/device-resident-kv-paged-attention-design.md` §2・§4・§6）。
 //!
 //! # 役割と責務境界
@@ -7,10 +7,9 @@
 //! 対し、K／V をデバイスバッファ上のブロックプール（`[max_blocks, block_size, E]`）へ
 //! 置き、追記と attention をデバイスで行う **1 層ぶんの値型**。
 //!
-//! - ページテーブルと空きブロック管理は #3110 の [`super::paged_kv`] の `BlockTable`
-//!   （ホストロジック）を再利用する。デバイスへは「スロット写像」
-//!   （`block_id · block_size + pos % block_size`）と平坦化ブロックテーブル（未使用枠は
-//!   番兵 `u32::MAX`）だけを渡す
+//! - ページテーブルと空きブロック管理は [`super::paged_kv`] の `BlockTable`（ホストロジック）を
+//!   再利用する。デバイスへは「スロット写像」（`block_id · block_size + pos % block_size`）と
+//!   平坦化ブロックテーブル（未使用枠は番兵 `u32::MAX`）だけを渡す
 //! - 追記・attention の実体は `BackendOps::paged_kv_append_tracked`／
 //!   `paged_attention_forward_tracked`（CPU・CUDA・Metal。`tensor-core`）。本型は
 //!   `ops` を持たず、毎回 `&Tape` を受けて `tape.ops()` を使う（`DeviceParamStore` と同型）
@@ -43,7 +42,7 @@
 //!
 //! # 可変長
 //!
-//! `seq_lens` はバックエンド API が行ごとに受ける形だが、本型は #3110 の不変条件
+//! `seq_lens` はバックエンド API が行ごとに受ける形だが、本型は [`super::paged_kv`] の不変条件
 //! 「全行が同じ長さ」を引き継ぐ。行ごとの可変長は #3104 の結論待ち。
 //!
 //! 新規 `unsafe` なし。
@@ -800,7 +799,7 @@ mod tests {
     }
 
     /// 後段失敗時の復元: ブロック境界を越える追記後に `restore_table` すると、系列長・
-    /// 使用／空きブロック数が追記前と一致する（割り当てなし。レビュー指摘 P1）。
+    /// 使用／空きブロック数が追記前と一致する（割り当てなし）。
     #[test]
     fn snapshot_restore_undoes_boundary_crossing_append() {
         let (t, _log) = tape(Mode::Ok);

@@ -1,23 +1,16 @@
 //! 検証指標の停滞を検知して学習率を下げる状態保持型スケジューラ
-//! （PyTorch `torch.optim.lr_scheduler.ReduceLROnPlateau` 相当。
-//! イシュー #1746・親 #1611。`docs/compat-api-scope.md` §1.2 Tier 1
-//! 「scheduler（Cosine／Exponential／Plateau／OneCycle）」の Plateau 分）。
+//! （PyTorch `torch.optim.lr_scheduler.ReduceLROnPlateau` 相当。イシュー #1746。
+//! `docs/compat-api-scope.md` §1.2 Tier 1）。
 //!
 //! # `lr_scheduler` モジュールの stateless 契約に対する唯一の例外
 //!
-//! [`super::lr_scheduler`] モジュール冒頭 doc は `LrScheduler::lr_at` を
-//! 「呼び出し側で内部状態を持たず毎回同じ step を渡せば同じ値を返す
-//! stateless な純関数」として設計すると明記している。[`ReduceLrOnPlateau`]
-//! は検証指標（`step` 番号ではなく、呼び出しごとに変わる外部観測値）に
-//! 応じて `patience` カウンタ・`best` 値・`cooldown` カウンタという
-//! 内部可変状態を進める必要があり、この契約に当てはまらない。
-//!
-//! そのため本型は [`LrScheduler`] を実装しつつ、`lr_at(_step)` は
-//! **引数を無視して `current_lr()` を返すだけ**（[`super::lr_scheduler::ConstantLr`]
-//! の `_step` 無視と同型）とし、状態を進める唯一の入口は
-//! [`ReduceLrOnPlateau::step`]（検証指標を受け取る）に限定する。
-//! `&dyn LrScheduler` 経由で `lr_at` だけを呼んでも状態は変化しない
-//! （呼び出し側は `step(metric)` を明示的に呼ぶ必要がある）。
+//! [`super::lr_scheduler`] は `LrScheduler::lr_at` を stateless な純関数として設計している。
+//! [`ReduceLrOnPlateau`] は外部観測値（検証指標）に応じて `patience` カウンタ・`best` 値・
+//! `cooldown` カウンタという内部可変状態を進める必要があり、この契約に当てはまらない。
+//! そのため [`LrScheduler`] を実装しつつ `lr_at(_step)` は**引数を無視して `current_lr()` を
+//! 返すだけ**（[`super::lr_scheduler::ConstantLr`] の `_step` 無視と同型）とし、状態を進める
+//! 唯一の入口は [`ReduceLrOnPlateau::step`]（検証指標を受け取る）に限定する。
+//! `&dyn LrScheduler` 経由で `lr_at` だけを呼んでも状態は変化しない。
 //!
 //! # PyTorch との対応・意味論
 //!
@@ -42,11 +35,10 @@
 //!
 //! # fail-closed 逸脱（PyTorch との相違点）
 //!
-//! PyTorch は `metric` が NaN でも黙って「悪化」として扱い処理を継続
-//! するが、本実装は `.claude/rules/coding-rust.md`（本番経路で `unwrap`/
-//! `expect` を使わない）・`clip::clip_grad_norm` 等の既存 fail-closed
-//! 契約に合わせ、`metric` が非有限（NaN／±inf）のとき
-//! `AutodiffError::InvalidArgument` を返し状態を変更しない。
+//! PyTorch は `metric` が NaN でも黙って「悪化」として扱い処理を継続するが、本実装は
+//! `metric` が非有限（NaN／±inf）のとき `AutodiffError::InvalidArgument` を返し状態を
+//! 変更しない（本番経路で `unwrap`/`expect` を使わない `.claude/rules/coding-rust.md` と
+//! `clip::clip_grad_norm` 等の fail-closed 契約に合わせる）。
 
 use crate::error::AutodiffError;
 

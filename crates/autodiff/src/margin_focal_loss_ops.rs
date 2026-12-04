@@ -8,13 +8,6 @@
 //! | [`multilabel_soft_margin_loss`] | `F.multilabel_soft_margin_loss` |
 //! | [`sigmoid_focal_loss`] | `torchvision.ops.sigmoid_focal_loss` の式（`torch.nn.functional` に focal loss は無い） |
 //!
-//! **facade 非公開（意図的）**: `crate::loss_ops`・`crate::elementwise_loss_ops` と同じ判断
-//! 枠組み。`Var` は facade から再エクスポートされるため `Var` への inherent メソッド追加は
-//! 即座に公開面へ出る。公開形の推奨案（`Var` の委譲メソッド 4 本）は未承認（承認依頼 #2677・
-//! 公開 #2678）のため、自由関数として `Var` の外に置き到達不能にする。facade 側の保留ガード
-//! （`crates/facade/src/lib.rs::MarginFocalLossOpsHoldDoctestGuard`）が再エクスポート・
-//! 同名メソッドを拒否する。
-//!
 //! **方式**: 新規 `Op` 4 種（`Op::MultiMarginLoss` 等）とホスト参照実装
 //! （`crate::eval::margin_focal_loss`）。`BackendOps` は拡張せず常に `push_eager` する
 //! （`Op::PoissonNllLoss` と同型。CUDA／Metal の tape からも同じホスト経路で到達する）。
@@ -42,10 +35,9 @@
 //! `multilabel_margin_loss` は行あたり `O(C²)` 時間（target 数 × クラス数）だが確保量は
 //! 入力 numel と長さ `C` のマスクのみ。
 //!
-//! **公開状況（イシュー #2678・#2677）**: `multilabel_margin_loss` の公開は #2678 では保留（`Reduction` の公開経路〈#2602〉が未整備のため）だったが、
-//! #2602 のマージ後に #2677 で `Var` の 1 行委譲メソッドとして公開した。他 3 本とオプション型は #2854 で公開した（`Var` の委譲メソッド、オプション型は `nn::loss` 経由。本モジュール自体は非再エクスポートのまま）。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! **公開状況**: 4 関数とも `Var` の 1 行委譲メソッドとして公開済み（オプション型は
+//! `nn::loss` 経由。`docs/compat-api-scope.md` §5.1）。本モジュール自体は facade から
+//! 再エクスポートしない。
 
 use fandhe_ai_tensor_core::{Tensor, require_same_shape};
 
@@ -621,7 +613,7 @@ mod tests {
     }
 
     /// 空バッチ `[0, C]` は `C` が巨大でも長さ `C` の補助バッファを確保せず 0 損失になる
-    /// （`checked_bytes_for` は numel = 0 で素通りするため。Bugbot 指摘）。
+    /// （`checked_bytes_for` は numel = 0 で素通りするため）。
     #[test]
     fn empty_batch_with_huge_c_does_not_allocate_row_buffers() {
         let tp = tape();

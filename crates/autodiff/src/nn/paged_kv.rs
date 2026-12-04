@@ -1,47 +1,42 @@
-//! デバイス常駐 KV（K-3）の CPU 参照実装（イシュー #3110・親 #3108。
+//! デバイス常駐 KV（K-3）の CPU 参照実装（イシュー #3110。
 //! 設計正本 `docs/device-resident-kv-paged-attention-design.md` §2・§3・§5・§7・§8）。
 //!
 //! # 役割と責務境界
 //!
-//! K-1 の [`super::KvCache`]（ホスト `Tensor<f32>` を `Var::cat` で毎回
-//! 再確保して連結する）に対し、K-3 は K／V をブロック（ページ）単位の
-//! プールへ置き、追記で再確保しない構造にする。本モジュールはそのページ
-//! 構造を **CPU メモリ上で再現する参照実装**であり、後続のデバイス版
-//! `PagedKvCache`（CUDA・Metal。#3111）・facade 公開（#3112）・実機
-//! parity テスト（#3113）の期待値生成器を兼ねる。`BackendOps`／
-//! `MemoryOps`・`KvCache`・facade 公開面には触れない。
+//! K-1 の [`super::KvCache`]（ホスト `Tensor<f32>` を `Var::cat` で毎回再確保して連結する）に
+//! 対し、K-3 は K／V をブロック（ページ）単位のプールへ置き、追記で再確保しない構造にする。
+//! 本モジュールはそのページ構造を **CPU メモリ上で再現する参照実装**であり、デバイス版
+//! `PagedKvCache`（CUDA・Metal）の期待値生成器を兼ねる。`BackendOps`／`MemoryOps`・`KvCache`・
+//! facade 公開面には触れない。
 //!
 //! - [`PagedKvCacheConfig`]: `block_size`／`max_blocks`／`embed_dim` の検査つき設定
 //!   （デバイス版と共有できる形。設計 §6）
-//! - `BlockTable`（非公開）: ページテーブルと空きブロック管理。バックエンドに
-//!   依存しないホストロジックなので #3111 のデバイス版が再利用する
-//! - [`PagedKvCacheReference`]: 1 層ぶんのホスト参照キャッシュ
-//!   （追記・読み出し・巻き戻し）。多層は `Vec<PagedKvCacheReference>`
+//! - `BlockTable`（非公開）: ページテーブルと空きブロック管理。バックエンドに依存しない
+//!   ホストロジックなのでデバイス版が再利用する
+//! - [`PagedKvCacheReference`]: 1 層ぶんのホスト参照キャッシュ（追記・読み出し・巻き戻し）。
+//!   多層は `Vec<PagedKvCacheReference>`
 //! - [`paged_attention_reference`]: ブロックを論理順に走査する attention
 //!
 //! # レイアウト
 //!
-//! K／V プールとも `[max_blocks, block_size, E]` の行優先 `Vec<f32>`
-//! （設計 §3）。論理位置 `p` の行は `table[p / block_size]` 番ブロックの
-//! `p % block_size` 行目にあり、K-1 の `[B, S, E]` と行の並びが揃う。
+//! K／V プールとも `[max_blocks, block_size, E]` の行優先 `Vec<f32>`（設計 §3）。論理位置 `p` の
+//! 行は `table[p / block_size]` 番ブロックの `p % block_size` 行目にあり、K-1 の `[B, S, E]` と
+//! 行の並びが揃う。
 //!
 //! # 縮約順序と判定方式（設計 §3・§5）
 //!
-//! [`paged_attention_reference`] は各 query 行について key 位置を論理順に
-//! たどる**単一の連続ループ**で score・softmax・加重和を求める。したがって
-//! REQ-2 の「結合順序が単一の連続 K ループと異なるカーネル」には当たらず、
-//! K-1 との比較は統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5
-//! 未満）をそのまま適用する。flash-decoding 型の split を導入する場合は
-//! baseline 非後退方式の対象になる。FMA 契約は `f32::mul_add`
-//! （`coding-rust.md`）。score の Dh 方向累積と加重和は `mul_add` で行い、
-//! K-1（`sdpa_compose`）に合わせて query 側へ先に scale を掛ける。
+//! [`paged_attention_reference`] は各 query 行について key 位置を論理順にたどる**単一の連続
+//! ループ**で score・softmax・加重和を求める。したがって REQ-2 の「結合順序が単一の連続 K ループと
+//! 異なるカーネル」には当たらず、K-1 との比較は統一複合判定（相対誤差 1e-3 未満 または
+//! 絶対誤差 1e-5 未満）をそのまま適用する。flash-decoding 型の split を導入する場合は baseline
+//! 非後退方式の対象になる。FMA 契約は `f32::mul_add`（`coding-rust.md`）。score の Dh 方向累積と
+//! 加重和は `mul_add` で行い、K-1（`sdpa_compose`）に合わせて query 側へ先に scale を掛ける。
 //!
 //! # 安全性（OWASP A03・A04、REQ-8）
 //!
-//! 新規 `unsafe` を持たない（下の `forbid`）。確保サイズは `checked_mul` と
-//! `isize::MAX` で検査し、`try_reserve` で OOM を `Err` にする。添字アクセスは
-//! すべて `get`／`get_mut` で行い、範囲外は panic ではなく `Err`。変更操作は
-//! 先にすべて検証してから書き込み、失敗時は状態を変えない。
+//! 新規 `unsafe` を持たない（下の `forbid`）。確保サイズは `checked_mul` と `isize::MAX` で検査し、
+//! `try_reserve` で OOM を `Err` にする。添字アクセスはすべて `get`／`get_mut` で行い、範囲外は
+//! panic ではなく `Err`。変更操作は先にすべて検証してから書き込み、失敗時は状態を変えない。
 
 #![forbid(unsafe_code)]
 

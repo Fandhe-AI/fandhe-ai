@@ -7,20 +7,16 @@
 //! `RmsProp`〈`rmsprop.rs`〉は sqrt の後に eps を加算する点で異なる）→
 //! `delta = sqrt(acc_delta + eps) / std * grad` →
 //! `acc_delta = rho * acc_delta + (1-rho) * delta^2` →
-//! `param -= lr * delta` の演算順）と同一系列を再現する（イシュー
-//! #2171・親 #2131「PyTorch／TF 置き換えの API 網羅」。参照値は
+//! `param -= lr * delta` の演算順）と同一系列を再現する（参照値は
 //! `tests/fixtures/adadelta-pytorch-reference/adadelta_reference.json`。
 //! 実 PyTorch 2.14.0+cpu 実行値。README 参照）。
 //!
-//! `rmsprop.rs`（[`super::RmsProp`]）を鏡写しにした別実装であり、内部
-//! ループの共通化は行わない（既存 fixture テストの統一複合判定では
-//! 共通化による bit ドリフトを検出できないため。`rmsprop.rs` 冒頭 doc
-//! と同じ理由）。
+//! `rmsprop.rs`（[`super::RmsProp`]）を鏡写しにした別実装であり、内部ループの共通化は
+//! 行わない（既存 fixture テストの統一複合判定では共通化による bit ドリフトを検出できないため）。
 //!
-//! `nn/optim/mod.rs` の doc が示す通り、`step()` は `(param, grad)` の
-//! 参照列を受け取り更新後 `Tensor<f32>` の列を返す。`Tape`／`Var`／
-//! `BackendOps` に一切依存しない値型・純関数であり、新規 `Op`／
-//! `BackendOps` メソッド／VJP は追加していない（カーネルなし）。
+//! `step()` は `(param, grad)` の参照列を受け取り更新後 `Tensor<f32>` の列を返す
+//! （`nn/optim/mod.rs` の doc）。`Tape`／`Var`／`BackendOps` に依存しない値型・純関数で、
+//! 新規 `Op`／`BackendOps` メソッド／VJP は持たない（カーネルなし）。
 
 use std::collections::HashMap;
 
@@ -238,15 +234,11 @@ impl Adadelta {
             }
         }
 
-        // イシュー #2174 PR #2304 codex-review P1 是正: `load_state_dict` は
-        // `step_count` の値域を検査せず、`step()` の到達可能な全域（`0..=
-        // u64::MAX`）をそのまま受理する（overflow 判定は本 `checked_add` に
-        // 一元化。`state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を
-        // `self.states` の遅延初期化より前に確定させ、Err 時に状態（`self.
-        // states`・`step_count`）が一切変化しないアトミック性を保証する
-        // （従来は states 初期化が先に実行され、初回 step かつ step_count が
-        // u64::MAX のときに空スロットが書き込まれたまま Err を返す部分更新が
-        // 起きていた）。
+        // `load_state_dict` は `step_count` の値域を検査せず、`step()` の到達可能な全域
+        // （`0..=u64::MAX`）を受理する（overflow 判定は本 `checked_add` に一元化。
+        // `state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を `self.states` の
+        // 遅延初期化より前に確定させ、Err 時に状態（`self.states`・`step_count`）が
+        // 一切変化しないアトミック性を保証する。
         let next_step_count = self.step_count.checked_add(1).ok_or_else(|| {
             AutodiffError::InvalidArgument(
                 "Adadelta::step: step_count overflow: too many step() calls (or a restored step_count too \
@@ -522,9 +514,8 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘の回帰テスト（`rmsprop.rs` 先例と同型）: 初回
-    /// `step()` が shape 不一致で失敗しても `self.states` が確定して
-    /// はならない。
+    /// 回帰テスト（`rmsprop.rs` と同型）: 初回 `step()` が shape 不一致で失敗しても
+    /// `self.states` が確定してはならない。
     #[test]
     fn failed_first_step_does_not_poison_state_for_different_shape_retry() {
         let mut opt = Adadelta::new(AdadeltaConfig::default()).unwrap();

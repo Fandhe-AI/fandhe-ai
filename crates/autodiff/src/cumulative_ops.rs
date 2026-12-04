@@ -1,12 +1,4 @@
-//! `cummax`・`cummin`・`logcumsumexp` の自由関数（イシュー #2636・親 #2625
-//! 「Phase 4」・ルート #2499）。
-//!
-//! **facade 非公開（保留）**: 公開形（`Var::cummax`／`Var::cummin`／
-//! `Var::logcumsumexp` の委譲メソッド）は未承認で、承認依頼は #2677（公開自体は
-//! 承認後の #2678）。本モジュールは内部クレート限定の入口で、`Var` に inherent
-//! メソッドを足さない。保留は `crates/facade/src/lib.rs` の
-//! `CumulativeOpsHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の
-//! 否定ガードが機械的に固定する（`docs/autodiff-cumulative-ops-decision.md`）。
+//! `cummax`・`cummin`・`logcumsumexp` の自由関数（イシュー #2636）。
 //!
 //! **PyTorch 相当**:
 //!
@@ -31,12 +23,11 @@
 //! **数値契約**: `cummax`／`cummin` は比較・選択のみ（値は入力の要素と bit
 //! 一致・タイは後勝ち・NaN は伝播）。`logcumsumexp` は `f64` アキュムレータで
 //! 1 回だけ `f32` へ downcast（規則の正は `fandhe_ai_tensor_core::cumulative`）。
-//! 非有限入力は拒否せず伝播する。高階微分（`create_graph`）は `cummax`／`cummin` が #3083 で、`logcumsumexp` が #3803（決定記録 §64）で対応済み。activation
-//! checkpoint・f64 自動微分経路は対象外。
+//! 非有限入力は拒否せず伝播する。高階微分（`create_graph`）は `cummax`／`cummin` が #3083、
+//! `logcumsumexp` が #3803（決定記録 §64）で対応済み。activation checkpoint・f64 自動微分経路は対象外。
 //!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{cummax,cummin,logcumsumexp}`。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! **公開状況**: `Var::{cummax,cummin,logcumsumexp}` として公開済み（`docs/compat-api-scope.md` §5.1）。
+//! 本モジュール自体は facade から再エクスポートしない。
 
 use fandhe_ai_tensor_core::cumulative::{self, CumulativeLayout};
 use fandhe_ai_tensor_core::{BackendError, ShapeError, Tensor};

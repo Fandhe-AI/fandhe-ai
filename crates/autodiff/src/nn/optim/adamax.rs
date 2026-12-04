@@ -7,18 +7,15 @@
 //! 伝播版。`f32::max` はどちらかが NaN のとき NaN を無視するため使え
 //! ない）→ `clr = lr / (1 - beta1^step)` →
 //! `param -= clr * exp_avg / exp_inf` の演算順）と同一系列を再現する
-//! （イシュー #2171・親 #2131。参照値は
-//! `tests/fixtures/adamax-pytorch-reference/adamax_reference.json`。
+//! （参照値は `tests/fixtures/adamax-pytorch-reference/adamax_reference.json`。
 //! 実 PyTorch 2.14.0+cpu 実行値。README 参照）。
 //!
-//! `adamw.rs`（[`super::AdamW`]）を鏡写しにした別実装であり、内部
-//! ループの共通化は行わない（既存 fixture テストの統一複合判定では
-//! 共通化による bit ドリフトを検出できないため）。
+//! `adamw.rs`（[`super::AdamW`]）を鏡写しにした別実装であり、内部ループの共通化は行わない
+//! （既存 fixture テストの統一複合判定では共通化による bit ドリフトを検出できないため）。
 //!
-//! `nn/optim/mod.rs` の doc が示す通り、`step()` は `(param, grad)` の
-//! 参照列を受け取り更新後 `Tensor<f32>` の列を返す。`Tape`／`Var`／
-//! `BackendOps` に一切依存しない値型・純関数であり、新規 `Op`／
-//! `BackendOps` メソッド／VJP は追加していない（カーネルなし）。
+//! `step()` は `(param, grad)` の参照列を受け取り更新後 `Tensor<f32>` の列を返す
+//! （`nn/optim/mod.rs` の doc）。`Tape`／`Var`／`BackendOps` に依存しない値型・純関数で、
+//! 新規 `Op`／`BackendOps` メソッド／VJP は持たない（カーネルなし）。
 
 use std::collections::HashMap;
 
@@ -171,27 +168,19 @@ impl Adamax {
         self.step_with_slot_hparams(params_and_grads, &hparams)
     }
 
-    /// [`Adamax::step`] の実装本体（イシュー #2298。param groups 対応の
-    /// ため `lr`／`weight_decay` をスロット単位の [`super::SlotHparams`]
-    /// として受け取る形へ抽出した）。`hparams[i]` はスロット `i`
+    /// [`Adamax::step`] の実装本体。param groups 対応のため `lr`／`weight_decay` を
+    /// スロット単位の [`super::SlotHparams`] として受け取る。`hparams[i]` はスロット `i`
     /// （`params_and_grads[i]`）へ適用する `lr`／`weight_decay`。
     ///
-    /// **`step()` との bit 一致契約**: `hparams` の全要素が
-    /// `self.config.lr`／`self.config.weight_decay` と等しいとき（＝
-    /// [`Adamax::step`] からの呼び出し、または
-    /// [`super::ParamGroupStep::step_with_groups`] を空グループ列で
-    /// 呼んだとき）、本メソッドの出力は [`Adamax::step`] 単体の出力と
-    /// bit 完全一致する（式の形・演算順を変えていないため。`clr` の
-    /// f64 経由の計算もスロット単位のまま維持する）。
-    ///
-    /// `beta1`／`beta2`／`eps` はグループで上書きしない共有ハイパー
-    /// パラメータのまま（`param_group` モジュール冒頭 doc
-    /// 「追加しないもの」節）。
-    ///
-    /// `rmsprop.rs::RmsProp::step` と同じ 2 段構成を採る: 副作用（状態
-    /// バッファ・`step_count`／`beta1_pow_t` の更新）を一切加えない
-    /// 検証専用フェーズで全スロットの shape を確認しきってから、状態
-    /// 変更フェーズへ進む。
+    /// - bit 一致: `hparams` の全要素が `self.config.lr`／`self.config.weight_decay` と等しい
+    ///   とき（[`Adamax::step`] からの呼び出し、または [`super::ParamGroupStep::step_with_groups`]
+    ///   を空グループ列で呼んだとき）、出力は [`Adamax::step`] 単体と bit 完全一致する
+    ///   （式の形・演算順を変えていないため。`clr` の f64 経由の計算もスロット単位のまま）。
+    /// - `beta1`／`beta2`／`eps` はグループで上書きしない共有ハイパーパラメータ
+    ///   （`param_group` モジュール冒頭 doc「追加しないもの」節）。
+    /// - `rmsprop.rs::RmsProp::step` と同じ 2 段構成: 副作用（状態バッファ・`step_count`／
+    ///   `beta1_pow_t` の更新）を一切加えない検証専用フェーズで全スロットの shape を確認しきってから、
+    ///   状態変更フェーズへ進む。
     pub(crate) fn step_with_slot_hparams(
         &mut self,
         params_and_grads: &[(&Tensor<f32>, &Tensor<f32>)],
@@ -241,15 +230,11 @@ impl Adamax {
             }
         }
 
-        // イシュー #2174 PR #2304 codex-review P1 是正: `load_state_dict` は
-        // `step_count` の値域を検査せず、`step()` の到達可能な全域（`0..=
-        // u64::MAX`）をそのまま受理する（overflow 判定は本 `checked_add` に
-        // 一元化。`state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を
-        // `self.states` の遅延初期化より前に確定させ、Err 時に状態（`self.
-        // states`・`step_count`）が一切変化しないアトミック性を保証する
-        // （従来は states 初期化が先に実行され、初回 step かつ step_count が
-        // u64::MAX のときに空スロットが書き込まれたまま Err を返す部分更新が
-        // 起きていた）。
+        // `load_state_dict` は `step_count` の値域を検査せず、`step()` の到達可能な全域
+        // （`0..=u64::MAX`）を受理する（overflow 判定は本 `checked_add` に一元化。
+        // `state_dict.rs` モジュール冒頭 doc「符号化」節）。この判定を `self.states` の
+        // 遅延初期化より前に確定させ、Err 時に状態（`self.states`・`step_count`）が
+        // 一切変化しないアトミック性を保証する。
         let next_step_count = self.step_count.checked_add(1).ok_or_else(|| {
             AutodiffError::InvalidArgument(
                 "Adamax::step: step_count overflow: too many step() calls (or a restored step_count too \
