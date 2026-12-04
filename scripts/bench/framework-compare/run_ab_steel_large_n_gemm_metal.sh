@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # イシュー #4160・#4166: N≥1024 限定の steel 候補 T0U-LU-FB のゲート（`crates/backend-metal/src/tile.rs` の
 # `STEEL_LARGE_N_ENABLED`。結線前の main は false、#4166 の結線後は true）の framework-compare gemm Metal セル A/B
-# （Mac mini 用）。ラベル allowlist・`validate_facade_path`・同一コミット＋定数 1 行差分の検証・
-# 未追跡ビルド入力の検出・`bench_fandhe_lock_restore.sh`・`ab_round_cooldown.sh`・ROUNDS=5 固定・
-# before／after バイナリの sha256 不一致チェックは `run_ab_m64_thin_tile_metal.sh` と共通。
+# （Mac mini 用）。`run_ab_m64_thin_tile_metal.sh`（#3209）の派生で、ラベル allowlist・
+# `validate_facade_path`・同一コミット＋定数 1 行差分の検証・未追跡ビルド入力の検出・
+# `bench_fandhe_lock_restore.sh`・`ab_round_cooldown.sh`・ROUNDS=5 固定・before／after バイナリの
+# sha256 不一致チェックは継承する。
 #
 # 向き（環境変数 AB_DIRECTION。既定 pre-wiring。どちらも before=定数 false・after=定数 true）:
-#   pre-wiring（定数が false の main が対象）: before = clean な HEAD、after = 同一コミットに
+#   pre-wiring（従来。定数が false の main が対象）: before = clean な HEAD、after = 同一コミットに
 #     未コミットの false→true 1 行だけを足した計測専用 checkout。
-#   post-wiring（定数が true の main が対象）: before = 同一コミットに未コミットの
+#   post-wiring（結線後。定数が true の main が対象。#4166）: before = 同一コミットに未コミットの
 #     true→false 1 行だけを足した計測専用 checkout、after = clean な HEAD。
 # どちらの向きも「同じ HEAD・tile.rs の定数 1 行だけの差分・ほかに未コミット差分なし・gitignore 済みの
 # ビルド影響ファイルなし」を計測前に fail-closed で確かめる。差分を持つ側は計測専用でコミットしない。
 #
-# before／after の `crates/facade` を、それぞれ `[patch.crates-io.fandhe-ai]` path patch した 2 本の
+# 以下 `crates/facade` を、それぞれ `[patch.crates-io.fandhe-ai]` path patch した 2 本の
 # `bench-fandhe` としてビルドし、5 round・round 単位で起動順を反転しながら交互実行する。
 # セルは metal × gemm × N {256,512,1024,2048,4096} × {fresh, reuse}（10 セル）。同じ round で
 # candle（`bench-candle --task gemm --device metal`。fresh のみ。record_only）も測り、candle 比
@@ -30,7 +31,8 @@
 # 「他ジョブ CLEAN かつ load1 < 閾値」を 30 秒間隔・最大 60 回待ち、各プロセスの後に 1 回確かめる。通過以外は
 # 負荷ゲートのログへ `round<N> gate=timeout|invalid reason=... cell=...` を足し（終了後の FOREIGN は `reason=foreign-after`）、
 # `aggregate.py` が正式系列から外す（部分系列で続ける新経路は作らない）。各回の出力は `results/raw/foreign-gate/` 以下。
-# 加えて、before／after のバイナリ sha256 が同一なら定数の反転が効いていないため fail-closed で停止する。
+# 加えて、before／after のバイナリ sha256 が同一なら定数の反転が
+# 効いていないため fail-closed で停止する。
 #
 # 呼び出し例（Mac mini 上。bash 3.2 互換。変数は ${VAR} 形式。結線後は AB_DIRECTION=post-wiring を足す）:
 #   AB_DIRECTION=post-wiring FOREIGN_GATE=/abs/foreign_job_gate.py AB_BEFORE_FACADE_PATH=/abs/before/crates/facade \
@@ -230,7 +232,7 @@ if [[ -e "${SKIP}" ]]; then
   exit 1
 fi
 # 他ジョブの前提ゲートの出力先（LABEL 入り。既存は差し替え禁止で拒否）。パスの検査もここで行う。
-# 系列の記録（SKIP・JSONL）を作る前に検査し、ゲートのパスの誤りで LABEL を使い切らないようにする。
+# 系列の記録（SKIP・JSONL）を作る前に検査し、ゲートのパスの誤りで LABEL を使い切らないようにする（PR #4238 の Bugbot 指摘）。
 FG_OUT="${OUT}/foreign-gate/4160-${DEVICE}-${LABEL}"
 fg_require "${FOREIGN_GATE}" "${FG_OUT}" || exit 1
 fg_sha256 "${FOREIGN_GATE}" >"${FG_OUT}/foreign_job_gate.sha256"
