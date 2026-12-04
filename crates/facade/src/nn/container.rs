@@ -41,8 +41,7 @@ use crate::nn::Module;
 use crate::nn::module::NodeKey;
 use crate::{AutodiffError, TapeRef, Tensor, Var};
 
-/// `set_requires_grad` ロールバック用の再帰スナップショット（葉単位。イシュー #2400・
-/// PR #2426 レビュー指摘）。
+/// `set_requires_grad` ロールバック用の再帰スナップショット（葉単位。イシュー #2400）。
 ///
 /// [`Module::children`] が非空の層は子ごと（名前付き）に再帰し、葉（`children` が空）は
 /// `requires_grad()` の値 1 つを保持する。集約値 1 つで潰すと、凍結済みと追跡中を併せ持つ
@@ -422,7 +421,7 @@ impl Module for ModuleList {
     /// 適用前の値へ必ず戻し（`requires_grad()` が一致して見えても `set_requires_grad` を
     /// 呼ぶ）、復元失敗は打ち切らず集約して `Err` に含める。子孫は `children`／`children_mut`
     /// 経由で葉単位に復元するため、凍結済みと追跡中が混在する内側の複合層も
-    /// 呼び出し前と完全一致に戻る（`children_mut` 不整合な構成は変更前に `InvalidArgument`）（autodiff 側と同じ契約。PR #2426 レビュー指摘）。
+    /// 呼び出し前と完全一致に戻る（`children_mut` 不整合な構成は変更前に `InvalidArgument`）（autodiff 側と同じ契約）。
     fn set_requires_grad(&mut self, requires_grad: bool) -> Result<(), AutodiffError> {
         let children: Vec<&mut dyn Module> = self
             .modules

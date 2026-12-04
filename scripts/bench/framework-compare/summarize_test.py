@@ -1012,7 +1012,7 @@ class TrainReuseSectionTests(unittest.TestCase):
         self.assertIn("(b')", text)
         # reuse median_s=0 は無効な時間値として「無効な値」表示に倒す。
         # fresh 自体は有効なので fresh 側は「計測不正」にならない
-        # （cursor bugbot 指摘の回帰確認。上の
+        # （回帰確認。上の
         # `test_reuse_invalid_median_with_valid_fresh_still_shows_fresh_median`
         # と同じ設計）。
         self.assertIn("無効な値", text)
@@ -1242,7 +1242,7 @@ class TrainReuseSectionTests(unittest.TestCase):
         self.assertIn("train reuse", buf_err.getvalue())
 
     def test_reuse_invalid_median_with_valid_fresh_still_shows_fresh_median(self):
-        # cursor bugbot 指摘: reuse の median_s が無効でも、対応する fresh
+        # reuse の median_s が無効でも、対応する fresh
         # の計測が有効なら「fresh 中央値（参考）」列に "計測不正" で
         # 上書きせず、有効な fresh 計測値をそのまま表示する。
         rows = [

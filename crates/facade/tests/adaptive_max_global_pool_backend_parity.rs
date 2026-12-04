@@ -62,7 +62,7 @@ fn contiguous_slice_i32(t: &Tensor<i32>) -> Vec<i32> {
 }
 
 /// bit 完全一致契約の比較を `f32::to_bits()` によるビット列比較で行う
-/// （codex-review 指摘対応。`assert_eq!` による素の `f32` 比較は
+/// （`assert_eq!` による素の `f32` 比較は
 /// `+0.0`／`-0.0` を等値と扱ってしまい bit 差分を見逃すため、本ファイルが
 /// 主張する「純粋な選択演算のため bit 完全一致」契約の検証としては
 /// 不十分だった）。`PartialEq for f32` は IEEE 754 の等価規則
@@ -216,8 +216,8 @@ fn cpu_global_pool_forward_and_backward_matches_naive_reference() {
 // --- 実機横断（`#[ignore]`。Metal／CUDA） ---
 
 /// 実機横断 parity テストの突き合わせ対象一式（forward 値・索引・
-/// backward 勾配）。codex-review 指摘（P2「実機 parity で索引と勾配も
-/// 検証する」）対応: 本 PR 時点では CUDA／Metal とも専用カーネル未実装
+/// backward 勾配）。
+/// 本 PR 時点では CUDA／Metal とも専用カーネル未実装
 /// （`Unsupported` → ホストフォールバック）のため、フォールバック経路が
 /// forward 値だけでなく索引・勾配についても CPU と一致することまで
 /// 確認する。

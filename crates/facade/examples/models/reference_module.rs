@@ -504,7 +504,7 @@ fn accuracy_in_eval<M: ReferenceModule>(
         })?;
         for i in 0..len {
             let row = &flat[i * num_classes..(i + 1) * num_classes];
-            // 非有限（NaN・inf）の logits を検出する（Codex レビュー指摘。
+            // 非有限（NaN・inf）の logits を検出する。
             // `v > best_val` は NaN に対して常に false を返すため、NaN
             // 汚染された行を無検査のまま通すと best_idx が初期値 0 の
             // ままクラス 0 の予測として誤って「正解」判定されうる

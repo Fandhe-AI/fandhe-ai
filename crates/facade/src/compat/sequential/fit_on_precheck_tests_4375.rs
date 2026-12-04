@@ -1087,7 +1087,7 @@ fn device_layer_flags_open_cuda_and_metal_for_stage23() {
     assert!(lin.check_device_layers(Device::Cuda(0), CTX).is_ok());
 }
 
-/// ノード経路の件数検査（#4495 レビュー指摘）。`param_count` が `trainable_parameters()` と一致し、
+/// ノード経路の件数検査。`param_count` が `trainable_parameters()` と一致し、
 /// 計画を壊すと `init_fit_on_param_store` が件数不一致で fail-closed に拒否する。
 #[test]
 fn node_route_param_count_matches_and_mismatch_is_rejected() {
