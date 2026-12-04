@@ -2,7 +2,7 @@
 //!
 //! 役割: facade 利用者が [`crate::nn::Module`] を実装した独自層を、facade だけの依存で
 //! 「積んで forward し、state_dict を取る」ための PyTorch `nn.ModuleList`／`nn.Sequential`
-//! 相当の薄いコンテナである（`docs/facade-nn-module-exposure-decision.md`
+//! 相当の薄いコンテナである（#2338 承認事項 3。`docs/facade-nn-module-exposure-decision.md`
 //! §6・§10・§14）。保持するのは `Box<dyn crate::nn::Module>` で、公開シグネチャに
 //! `fandhe_ai_autodiff` の型は出ない（REQ-12）。
 //!

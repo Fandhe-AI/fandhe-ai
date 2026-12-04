@@ -17,7 +17,7 @@
 //! 公開メソッドは `FunctionalBuilder::{new, input, apply, concatenate, add, multiply, average,
 //! max_pool{1,2,3}d_with_indices, max_unpool{1,2,3}d, build}`（MaxPool 索引・MaxUnpool は
 //! `Sequential` には載せず本ビルダー限定。`docs/compat-sequential-3d-fold-lrn-layers-decision.md` §6。
-//! 保存・復元は対応済みで、manifest の op は 6 種、`format_version` は 1 のまま）、
+//! 保存・復元は対応済み。manifest の op 6 種を追加、`format_version` 1 据え置き）、
 //! `FunctionalModel::{forward, predict, set_training, train, eval, training, named_parameters, state_dict,
 //! load_state_dict, trainable_parameters, apply_parameters, compile, fit, evaluate}`。doc から非公開項目
 //! （`FunctionalVars`・`bind`）へ intra-doc link は張らない（`rustdoc::private_intra_doc_links` を避けるため）。

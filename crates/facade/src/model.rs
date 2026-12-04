@@ -80,8 +80,11 @@
 //!    ファイルには無効）を生の flag 値で付与する。それ以外の OS・
 //!    アーキテクチャは同等の no-follow 実装を持たない、または値の出典を
 //!    確認していないため、**fail-closed でオープン自体を拒否**する
-//!    （`ErrorKind::Unsupported` を返し `ModelError::Io` へ丸める）。Windows での
-//!    `load`／`available_models` の挙動は「Windows 対応状況」節を参照。
+//!    （`ErrorKind::Unsupported` を返し `ModelError::Io` へ丸める）。
+//!    Windows では `load` は常に失敗し（`ModelError::Io`）、`available_models` は
+//!    各バージョンの存在確認に `resolve_model_file(..).is_ok()` を使うため、
+//!    失敗を伝播せず対象バージョンを一覧から除外する（結果的に常に空の一覧を返す。
+//!    エラーにはならない）。
 //! 4. 開いたハンドルの `fstat`（[`std::fs::File::metadata`]）で
 //!    `is_file()` を再確認したうえで、Unix では手順 1 で取得した
 //!    `symlink_metadata` の `(dev, ino)` と一致することを検証する
@@ -98,15 +101,19 @@
 //!    サイズ検証なしに丸ごと `Vec` へ確保するとメモリ枯渇を招く。
 //!    AGENTS.md「外部フォーマットのパース検証（P0）」長さ事前検証要件。値の
 //!    導出根拠は `MAX_MODEL_FILE_BYTES` のドキュメントを参照。
-//!    crate 内限定 const のため intra-doc link にしない）。
+//!    `crate::fs_guard` の crate 内限定 const のため intra-doc link にはせずコードスパンで
+//!    参照する〈rustdoc は非公開項目のリンク先を解決できず
+//!    `--no-deps` ビルドで `broken_intra_doc_links` になるため〉）。
 //! 6. 以降は同じ [`std::fs::File`] ハンドルからバイト列を読み取る
-//!    （パスで open し直すと手順 3〜4 で閉じた TOCTOU 窓が復活するため、
-//!    ハンドルの使い回しは必須）。手順 5 の fstat 後の追記・差し替えによる
-//!    増大にも備え、`load` 側は `std::io::Read::take` で
-//!    `MAX_MODEL_FILE_BYTES + 1` バイトを上限に読み取り、実際に読めた
-//!    バイト数が `MAX_MODEL_FILE_BYTES` を超えていれば同じく
-//!    `ModelError::TooLarge` で拒否する（ちょうどで打ち切ると超過を
-//!    検出できないため `+ 1`）。読み取ったバイト列は
+//!    （パスを使って再度 open し直すと手順 3〜4 で閉じた TOCTOU 窓が
+//!    復活するため、ハンドルの使い回しは必須）。手順 5 の fstat 後に
+//!    ファイルが差し替え・追記されて増大する TOCTOU にも備え、
+//!    `load` 側は `std::io::Read::take` で `MAX_MODEL_FILE_BYTES + 1`
+//!    バイトを上限に読み取り、実際に読めたバイト数が
+//!    `MAX_MODEL_FILE_BYTES` を超えていれば同じく
+//!    `ModelError::TooLarge` で拒否する（許容量ちょうどで打ち切る
+//!    と超過を検出できないため `+ 1` バイト分だけ多く読む）。読み
+//!    取ったバイト列は
 //!    [`load_safetensors_f32_from_bytes`](crate::interop::safetensors::load_safetensors_f32_from_bytes)
 //!    へ渡す。
 //!
@@ -122,9 +129,8 @@
 //! [`crate::model::ModelRegistry::load`]・
 //! [`crate::model::ModelRegistry::available_models`] が経由する `resolve_model_file`
 //! の葉オープン（`open_leaf_no_follow`）は Linux／macOS 限定実装のため、
-//! Windows では常に失敗する（`load` は必ず `Err`、`available_models` は
-//! `resolve_model_file(..).is_ok()` で各バージョンを除外し、エラーにせず
-//! 常に空の一覧を返す。上記「非信頼入力の扱い」節・
+//! Windows では常に失敗する（`load` は必ず `Err`、`available_models`
+//! は常に空の一覧を返す。上記「非信頼入力の扱い」節・
 //! `open_leaf_no_follow` のドキュメント参照）。安全な Windows 実装
 //! （`file_index`／`volume_serial_number` によるハンドル識別子照合を含む）の
 //! 追加はスコープ外として別イシューで追跡する（詳細は
