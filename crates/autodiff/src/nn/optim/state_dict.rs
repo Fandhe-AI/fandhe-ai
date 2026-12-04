@@ -100,7 +100,7 @@ pub(crate) const FORMAT_VERSION: f32 = 1.0;
 pub(crate) const STEP_COUNT_KEY: &str = "step_count.u64_u16x4";
 /// スロット数（`u64`）のキー名。実在するバッファキーの最大添字から
 /// 推測するのではなく、独立した必須メタデータとして保存・照合する
-/// （P0 レビュー指摘・イシュー #2174 PR #2304: 末尾スロットの全
+/// （末尾スロットの全
 /// バッファが欠落していても検出できない問題、および巨大添字 1 件で
 /// `0..num_slots` の全走査を誘発できる問題への対応。モジュール冒頭 doc
 /// 「キー配置」節）。
@@ -243,8 +243,8 @@ pub(crate) fn validate_pow_t_range(key: &str, value: f64) -> Result<(), Autodiff
     Ok(())
 }
 
-/// `mu_product`（`NAdam` 限定）の値域検証（P0 レビュー指摘・イシュー
-/// #2174 PR #2304）。初期値は `1.0` で、以降は `step()` のたびに
+/// `mu_product`（`NAdam` 限定）の値域検証。
+/// 初期値は `1.0` で、以降は `step()` のたびに
 /// `mu ∈ [0, beta1)`（`beta1 ∈ [0,1)` の正常な config）を乗じる逐次積
 /// のため、正常な状態は必ず `[0.0, 1.0]` に収まる。範囲外（負値・
 /// `f32::MAX` 等）を無検証で受理すると、次の `step()` の bias
@@ -357,8 +357,7 @@ fn decode_state_dict_impl(
 ) -> Result<DecodedState, AutodiffError> {
     // 1. `num_slots` を独立したメタデータとして先に復号する（実在する
     //    バッファキーの最大添字からは推測しない）。欠落は他のキーの
-    //    整合性に関わらず即 `Err`（P0 レビュー指摘・イシュー #2174
-    //    PR #2304: 単一バッファ optimizer で末尾スロットの全バッファが
+    //    整合性に関わらず即 `Err`（単一バッファ optimizer で末尾スロットの全バッファが
     //    欠落しても検出できない問題への対応。モジュール冒頭 doc
     //    「`load_state_dict` の検証順」節）。
     let Some(num_slots_tensor) = state.get(NUM_SLOTS_KEY) else {
@@ -636,7 +635,7 @@ mod tests {
         assert!(validate_pow_t_range("k", 1.0).is_ok());
     }
 
-    /// P0 レビュー指摘（イシュー #2174 PR #2304）: `mu_product` は
+    /// `mu_product` は
     /// 有限性のみの検証では正常な逐次積では生じない負値・`f32::MAX`
     /// 等を受理してしまう。値域 `[0.0, 1.0]` を外れる値・非有限値を
     /// fail-closed で拒否し、正常範囲（境界含む）は受理することを
@@ -677,7 +676,7 @@ mod tests {
         assert!(decoded.slots.is_empty());
     }
 
-    /// P1 レビュー指摘（イシュー #2174 PR #2304）: `step_count ==
+    /// `step_count ==
     /// u64::MAX` は `step()` の到達可能な値（`step_count == u64::MAX -
     /// 1` からの `checked_add` が成功した結果）であり、`decode_
     /// state_dict` は fail-closed に拒否せず受理することを固定する
@@ -721,7 +720,7 @@ mod tests {
         assert_eq!(decoded_nadam.step_count, u64::MAX);
     }
 
-    /// P0 レビュー指摘（イシュー #2174 PR #2304）: `mu_product`
+    /// `mu_product`
     /// （NAdam 限定）が有限性のみでなく値域 `[0.0, 1.0]` でも検証
     /// されることを `decode_state_dict` レベルで固定する。
     #[test]
@@ -778,7 +777,7 @@ mod tests {
     #[test]
     fn decode_state_dict_rejects_num_slots_inconsistent_with_key_count() {
         // 少数キーしか無いのに `num_slots` だけ巨大な値を宣言する攻撃
-        // 入力（P0 レビュー指摘・イシュー #2174 PR #2304）。乗算自体は
+        // 入力。乗算自体は
         // オーバーフローしない大きさ（`checked_mul` 自体は成功する）
         // でも、`expected` 集合を構築する巨大ループへ入る前に拒否
         // されることを固定する。

@@ -2942,8 +2942,7 @@ impl<'t> ConvTranspose1dVars<'t> {
     /// ②`Conv2dParams::new` → ③`output_padding < stride` →
     /// ④4 次元 `conv_transpose2d_out_shape` → ⑤bias shape）を
     /// x4/w4 の reshape より前に純粋な shape 計算（形状値のみ・tape
-    /// 操作なし）として完了させ、`Err` 経路で孤児ノードを残さない
-    /// （イシュー #2159 レビュー指摘・codex／Cursor Bugbot 両方）。
+    /// 操作なし）として完了させ、`Err` 経路で孤児ノードを残さない。
     /// `Var::conv_transpose2d` 内部でも同じ検査が再実行されるが、
     /// それは reshape 後の 2 回目の検査であり本関数のここでの検査を
     /// 代替しない。

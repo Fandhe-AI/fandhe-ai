@@ -230,8 +230,7 @@ type Term = (u32, f64);
 /// [`Lin`] の thread-local の領域。全値の係数列を `coefs` 1 本へ連結して持ち（値 `id` の列は
 /// `coefs[start..start + len]`、`(start, len)` は `spans[id]`）、演算の結果は常に `coefs` の末尾へ追記する。
 ///
-/// 旧実装（#4075・§80.2）は値ごとに `Vec` を確保し、`lin_comb` の出力・`negate`／`root` の clone・`total` の
-/// 逐次併合の中間列を毎回新しく確保していた（イシュー #4077）。本構造では `coefs` の容量を seed 間・演算間で
+/// 本構造では `coefs` の容量を seed 間・演算間で
 /// 使い回し、`lin_truncate` は長さを戻すだけで容量を残す。
 /// 不変条件: 値の列は作成時に末尾へ連続して書かれ、後から書き換えない。mark 後に作った値の列は mark 時点の
 /// `coefs.len()` より後ろにあり、mark 前の値は mark 後の列を参照しない（切り詰めが安全な理由）。

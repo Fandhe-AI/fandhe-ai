@@ -87,8 +87,7 @@ impl Linear {
     /// トラクタ引数がそもそも構築不可能」という性質のため、
     /// `tensor-core::ShapeError` の既存 variant（`RankMismatch` 等）は
     /// いずれも意味的に適合せず、`AutodiffError::InvalidArgument` で
-    /// 表現する（`error.rs` の doc 参照。review 指摘 #91: 当初
-    /// `ShapeError::AxisOutOfRange` へ転用していたが撤回した）。
+    /// 表現する（`error.rs` の doc 参照）。
     pub fn new(
         in_features: usize,
         out_features: usize,

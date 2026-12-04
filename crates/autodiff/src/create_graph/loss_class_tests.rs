@@ -3075,7 +3075,7 @@ fn ce_lin_off_diagonal_scan_is_either_accept_when_forced() {
         "no_off={no_off:?} off={off:?}"
     );
 }
-/// `flag` の行（確率が f32 で underflow する行）の非対角の `Lin` 救済も `CeLinCtx::off` で止まること（レビュー指摘。
+/// `flag` の行（確率が f32 で underflow する行）の非対角の `Lin` 救済も `CeLinCtx::off` で止まること（
 /// 設計 §82.11.1 の `LIN_BUDGET`）。`off = false` では救済を呼ばず従来の見積りだけで判定するので拒否のまま、
 /// `off = true` のときだけ O(C²) の救済で受理に変わる。
 #[test]

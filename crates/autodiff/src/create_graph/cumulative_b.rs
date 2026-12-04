@@ -627,7 +627,7 @@ fn reject_coeff(what: &str) -> AutodiffError {
 
 /// 1 lane の参照係数 `c[j] = exp(out[j] - out[j+1])`（末尾 0）と `w[j] = exp(x[j] - out[j])` を、
 /// 出力 `out`（f32 の記録値も f64 の prefix も）を経由せず入力 `x` から平行移動不変な形で作る
-/// （PR #3959 の Codex P1 `PRRT_kwDOTuUCJc6yq6Hk`。§64.2「参照の独立性」）。prefix の最大値
+/// （§64.2「参照の独立性」）。prefix の最大値
 /// `m[k] = max_{i≤k} x[i]` と正規化和 `Z[k] = Σ_{i≤k} exp(x[i] - m[k])`（`[1, k+1]` に収まる）を
 /// `Z[k] = Z[k-1]·exp(m[k-1] - m[k]) + exp(x[k] - m[k])` で求め、`c[j] = Z[j]·exp(m[j] - m[j+1]) / Z[j+1]`
 /// （`Z[j+1]` の第 1 項の割合）・`w[j] = exp(x[j] - m[j]) / Z[j]` とする。指数の引数はどれも入力どうしの
@@ -1085,7 +1085,7 @@ mod tests {
         assert!(lse(&[0.0, 0.0], &[3e38, -3e38]).is_err());
     }
 
-    /// 共通オフセットの消失（Codex P1 PRRT_kwDOTuUCJc6yq6Hk）。大きな共通オフセットの上の小さな差が
+    /// 共通オフセットの消失。大きな共通オフセットの上の小さな差が
     /// f64 の prefix でも消える lane。参照の係数を `out` を経由せず作るので、係数の照合・ホストの 1 階の
     /// 照合・二階の要素の判定のどれでも単独で拒否される（3 つの検出が独立に働くことを確かめる）。
     #[test]
@@ -1103,7 +1103,7 @@ mod tests {
             let out = lse_out(x);
             // 係数の照合（第 1 軸）単独。
             assert!(lcse_stage_bounds(x, g, &out).is_err(), "係数の照合 {x:?}");
-            // ホストの 1 階は #3965 で正しくなったので照合を受理し、旧実装相当の誤った値
+            // ホストの 1 階は照合を受理し、誤った値
             // （共通オフセットで係数が 1 に潰れた値）を直接渡した場合は拒否する。
             let layout = cumulative_layout(&[n], 0).unwrap();
             let host = logcumsumexp_vjp_host(x, g, &layout).unwrap();
@@ -1311,7 +1311,7 @@ mod tests {
         }
     }
 
-    /// ホストの 1 階の照合の規則: 誤ったホスト値（`[1e30, 1e30]` の旧実装値 `[1, 1]`）は拒否、`g` の相殺で `d_x ≈ 0`・`M` の大きい良性の
+    /// ホストの 1 階の照合の規則: 誤ったホスト値（`[1e30, 1e30]` の誤値 `[1, 1]`）は拒否、`g` の相殺で `d_x ≈ 0`・`M` の大きい良性の
     /// 入力（ホストは f64 で正しい値を返す）は受理、NaN は伝播。
     #[test]
     fn host_ref_check_rules() {
@@ -1328,7 +1328,7 @@ mod tests {
             let res = host_ref_check(&lcse_vjp_ref(&r.coef.0, &r.coef.1, &r.g), &host, "t");
             assert_eq!(res.is_ok(), ok, "{x:?} {g:?}: host={host:?}");
         }
-        // 旧実装（#3965 以前）が返していた誤値 `[1, 1]` は拒否される。
+        // 誤値 `[1, 1]` は拒否される。
         {
             let r = lcse_ref_lane(&[1e30, 1e30], &[0.0, 1.0]);
             let refs = lcse_vjp_ref(&r.coef.0, &r.coef.1, &r.g);

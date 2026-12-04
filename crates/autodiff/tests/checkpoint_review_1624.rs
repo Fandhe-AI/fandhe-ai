@@ -121,10 +121,9 @@ impl BackendOps for InstrumentedOps {
     }
 }
 
-/// **P0 是正の回帰**（codex-review・Cursor Bugbot 指摘。tape.rs
+/// **回帰テスト**（tape.rs
 /// `lazy_leaf_value` → `build_lazy_plan` 経由の fail-open）。
 ///
-/// **Cursor Bugbot 指摘の是正（イシュー #1624 PR #1681 レビュー）**:
 /// 旧実装は `m = a.matmul(&b)` を checkpoint の**戻り値そのもの**
 /// （`output`）にしていたため、`release_checkpoint_region` の契約
 /// （`[lo, output)`。`output` 自身は解放しない）により `m` が一度も
@@ -190,7 +189,7 @@ fn layer1_recompute_error_propagates_instead_of_zero_fallback() {
     );
 }
 
-/// **P1 是正の回帰**（codex-review 指摘。tape.rs
+/// **回帰テスト**（tape.rs
 /// `release_checkpoints_ending_at` の `borrow_mut()` panic）。
 ///
 /// checkpoint 登録済みのテープに対し、`Var::value()` が返す `Ref` を
@@ -231,7 +230,7 @@ fn backward_with_held_value_ref_returns_typed_error_not_panic() {
     );
 }
 
-/// **P1 是正の回帰**（codex-review 指摘。共有祖先の O(2^n) 再計算）。
+/// **回帰テスト**（共有祖先の O(2^n) 再計算）。
 ///
 /// `h_{i} = h_{i-1}.matmul(&h_{i-1})`（左右入力が同一 `NodeId`）を
 /// `N` 回繰り返す chain を checkpoint 区間に収める。checkpoint は
@@ -306,8 +305,7 @@ fn checkpoint_recompute_of_shared_ancestor_is_memoized() {
     );
 }
 
-/// **P0 是正の回帰（layer 2 poison 契約。codex-review 指摘。イシュー
-/// #1624 PR #1681 レビュー）**。
+/// **回帰テスト（layer 2 poison 契約）**。
 ///
 /// 層 2（`materialize_non_fallible`。`Var::value`／`Var::to_tensor` が
 /// 使う非 fallible 境界）は checkpoint 解放済みノードの再計算が真の
@@ -469,8 +467,7 @@ fn layer2_poison_propagates_to_lazy_descendant() {
     );
 }
 
-/// **P1 是正の回帰（`recompute_value` の反復化。codex-review 指摘。
-/// イシュー #1624 PR #1681 レビュー）**。
+/// **回帰テスト（`recompute_value` の反復化）**。
 ///
 /// `sigmoid` を数万段連鎖させた区間を checkpoint に収めると、区間内の
 /// 全中間ノード（`output` 自身を除く）が解放される。旧実装の
@@ -607,8 +604,7 @@ fn eager_sigmoid_propagates_poison_from_checkpoint_freed_input() {
 }
 
 /// [`elementwise_leaves_poisoned`] を「到達可能なノードのみ走査」する
-/// よう書き換えた codex-review 是正（イシュー #1624 PR #1681 レビュー・
-/// `crates/autodiff/src/tape.rs:2700` 付近）の回帰テスト。
+/// よう書き換えた変更（`crates/autodiff/src/tape.rs:2700` 付近）の回帰テスト。
 ///
 /// checkpoint を一度も使わない `sigmoid` の N 段連鎖（`Var::sigmoid` は
 /// `push_eager` 経由の eager 演算で、各段の出力は即座に実体化される）
