@@ -35,8 +35,8 @@ fn dense_vec(t: &Tensor<f32>) -> Vec<f32> {
         .to_vec()
 }
 
-/// `dense_vec` の各要素を [`f32::to_bits`] で比較する（codex-review 指摘
-/// 対応: `assert_eq!` による `Vec<f32>` の数値比較は IEEE 754 の
+/// `dense_vec` の各要素を [`f32::to_bits`] で比較する（
+/// `assert_eq!` による `Vec<f32>` の数値比較は IEEE 754 の
 /// `+0.0 == -0.0` により符号付きゼロを区別できず、decision 6 が要求する
 /// 「bit 完全一致」の検証にならない。`to_bits` は `NaN` の payload も
 /// 区別するビット列比較のため、bit 完全一致の検証として厳密）。
@@ -125,7 +125,7 @@ fn predict_device_chain_matches_legacy_path_bit_exact_no_activation_fusion() {
 }
 
 /// `bits_vec`（`f32::to_bits`）が符号付きゼロ（`+0.0`／`-0.0`）を区別
-/// できることを確認する（codex-review 指摘対応。上記 2 系統の bit 完全
+/// できることを確認する（上記 2 系統の bit 完全
 /// 一致検証で使う `bits_vec` 自体が、`assert_eq!` の `Vec<f32>` 直接比較
 /// では `+0.0 == -0.0` により見逃していた差異を検出できることの根拠。
 /// IEEE 754 は `+0.0 == -0.0` だが、`to_bits()` はそれぞれ `0x0000_0000`
@@ -136,8 +136,7 @@ fn bits_vec_distinguishes_signed_zero() {
     let negative_zero = tensor(vec![-0.0_f32, 1.0, -2.0], &[3]);
 
     // 素朴な `==`（`assert_eq!` の `Vec<f32>` 比較と同じ意味論）では
-    // 符号付きゼロを区別できないことをまず確認する（この事実がまさに
-    // codex-review 指摘の対象だった）。
+    // 符号付きゼロを区別できないことをまず確認する。
     assert_eq!(
         dense_vec(&positive_zero),
         dense_vec(&negative_zero),

@@ -1242,7 +1242,7 @@ fn alloc_coef(len: usize) -> Result<Vec<f32>, AutodiffError> {
 fn checked_f32_coef(v: f64, what: &str) -> Result<f32, AutodiffError> {
     let c = v as f32;
     // 非ゼロの真値が f32 でゼロへアンダーフローする場合も、真のゼロ重み（損失から除外）と
-    // 区別できないため更新前に拒否する（レビュー指摘 #2823）。
+    // 区別できないため更新前に拒否する。
     if v.is_finite() && c.is_finite() && !(v != 0.0 && c == 0.0) {
         Ok(c)
     } else {
@@ -1255,12 +1255,12 @@ fn checked_f32_coef(v: f64, what: &str) -> Result<f32, AutodiffError> {
 
 /// `Loss::CrossEntropy` の係数 `w_i·cw(y_i)/N_batch` が、全サンプル・全バッチで f32 表現可能か
 /// を最初の更新前に検査する（バッチ内だけの検証では、後続バッチの表現不能な係数が先行バッチの
-/// 更新後に初めて見つかり「更新前に拒否する」契約を破るため。レビュー指摘 #2823）。
+/// 更新後に初めて見つかり「更新前に拒否する」契約を破るため）。
 /// 係数は `N_batch` に反比例して大きくなる。`shuffle = true` は所属バッチが epoch ごとに
 /// 変わるため、実際に現れうる最小の実バッチサイズ（端数バッチを含む。`drop_last` なら端数なし）
 /// で全サンプルを評価する。`shuffle = false` は所属バッチが固定なので各サンプルをその実バッチ
 /// サイズで評価し、`drop_last` で捨てられる端数バッチのサンプルは検査しない
-/// （最小バッチサイズで一律検査すると有限な入力を誤って拒否する。レビュー指摘 #2823）。
+/// （最小バッチサイズで一律検査すると有限な入力を誤って拒否する）。
 fn check_ce_coefs_for_all_batches(
     classes: &[i32],
     batch_size: usize,
@@ -1355,14 +1355,13 @@ fn weighted_mse_loss<'t>(
     let sw = sample.map(|t| t.host_slice());
     let mut coef = alloc_coef(numel)?;
     // 係数 0（重み 0 または f32 でアンダーフロー）のサンプルは損失計算から除外する
-    // （非有限の差分に 0 を掛けると `inf × 0 = NaN` になるため。レビュー指摘 #2823）。
+    // （非有限の差分に 0 を掛けると `inf × 0 = NaN` になるため）。
     let mut zero_mask = vec![false; numel];
     for i in 0..n {
         let w = sample_weight_at(sw.as_deref(), i);
         // 損失は `Σ (d·s_i)²`（`s_i = √(w_i/(N·M))`）で評価する。`d²` を先に f32 で作ると
         // 最終結果が有限でも中間が overflow し、係数 `w_i/(N·M)` を先に f32 へ落とすと
-        // 小さい正の重みが 0 に丸められるため、平方根側の係数を f64 で確定する
-        // （レビュー指摘 #2823）。
+        // 小さい正の重みが 0 に丸められるため、平方根側の係数を f64 で確定する。
         let s = checked_f32_coef((w as f64 / (n as f64 * m as f64)).sqrt(), "sample_weight")?;
         coef[i * m..(i + 1) * m].fill(s);
         if s == 0.0 {
@@ -1373,7 +1372,7 @@ fn weighted_mse_loss<'t>(
     let coef_v = tape.var_no_grad(&coef_t);
     // 有限な残差 `pred − target` を先に求めて係数を掛ける（pred・target を別々に縮めてから
     // 減算すると、大きな値同士の差で精度を失い、`s_i > 1` では積が overflow して残差 0 でも
-    // NaN になるため。レビュー指摘 #2823）。残差自体が f32 で overflow する行
+    // NaN になるため）。残差自体が f32 で overflow する行
     // （例 pred=3e38, target=-3e38）が係数非 0 の行に存在する場合に限り、両オペランドを先に
     // `s_i` で縮めてから減算する経路へ切り替える。
     let target_v = tape.var_no_grad(target);
@@ -1483,10 +1482,10 @@ fn weighted_cross_entropy_loss<'t>(
     // target の log_softmax のみを gather で選ぶ（非 target クラスへ 0 を掛けると
     // `0 × -inf` が NaN になるため、疎な係数行列との積は使わない）。
     // 係数 0 のサンプルは選択された log_softmax が非有限でも `-inf × 0 = NaN` に
-    // ならないよう、積の前に 0 へ置換して除外する（レビュー指摘 #2823）。
+    // ならないよう、積の前に 0 へ置換して除外する。
     // 係数 0 の行は logits 自体を `log_softmax` の前に有限定数 0 へ置換する。gather 後の
     // 置換だけでは `log_softmax` の VJP が未加工の forward 値（`inf` 行は NaN）を使うため、
-    // 勾配が NaN になり optimizer 経由でパラメータを汚染する（レビュー指摘 #2823）。
+    // 勾配が NaN になり optimizer 経由でパラメータを汚染する。
     // `masked_fill` の VJP は置換位置の勾配を 0 にする。
     let any_zero = zero_mask.iter().any(|&b| b);
     let mask_t = Tensor::new(zero_mask, &[n, 1]).map_err(AutodiffError::Shape)?;
@@ -2169,7 +2168,7 @@ fn accumulate_grads_into(
 /// optimizer へ渡す直前の勾配に非有限値（NaN／±inf）がないことを確認する。
 ///
 /// 呼び出し元は `run_fit` のみ。検査位置は 2 系統:
-/// (a) 重み付き fit（`fit_with_weights` の非既定重み。イシュー #2564・レビュー指摘 #2823）では
+/// (a) 重み付き fit（`fit_with_weights` の非既定重み。イシュー #2564）では
 /// 各マイクロバッチの `grad_refs`（内部層 overflow の `inf × 0`）と、累積境界・epoch 末端数
 /// flush の累積勾配の 2 段、(b) 重みなしを含む累積経路（`accumulate_steps > 1`。イシュー
 /// #2855）では累積境界・epoch 末端数 flush の累積勾配のみ（各マイクロバッチが有限でも
@@ -3784,8 +3783,8 @@ impl Sequential {
     /// `method`（呼び出し元の公開メソッド名。[`Self::fit`]／
     /// [`Self::fit_with_callbacks`]／[`Self::fit_with_metrics`] の
     /// いずれか）を渡し、エラーメッセージが実際に呼ばれた公開メソッド
-    /// 名を名乗るようにする（イシュー #1763 PR #1883 レビュー指摘の
-    /// 是正を踏襲）。`metrics` はイシュー #2072 で追加した引数——
+    /// 名を名乗るようにする。
+    /// `metrics` はイシュー #2072 で追加した引数——
     /// [`Self::fit`]／[`Self::fit_with_callbacks`] は `&[]` で委譲する
     /// ため、両者の演算列・戻り値は本引数追加の前後で変化しない。
     /// `custom_step`（イシュー #2184）は [`CustomStepHook`] doc 参照——
@@ -4814,7 +4813,7 @@ impl Sequential {
                             };
                             // 非既定の重み: ゼロ重み行を出力側でマスクしても、内部層の overflow
                             // （`inf × 0 = NaN`）が勾配へ混入しうる。optimizer.step より前に
-                            // 非有限勾配を拒否し、パラメータ汚染を防ぐ（レビュー指摘 #2823）。
+                            // 非有限勾配を拒否し、パラメータ汚染を防ぐ。
                             if weighted
                                 && let Err(e) = ensure_finite_grads(
                                     grad_refs.iter().copied(),
@@ -5237,7 +5236,7 @@ impl Sequential {
     /// [`Self::fit_with_callbacks_named`] の validation フェーズ経由
     /// なら `"fit"`／`"fit_with_callbacks"`／`"fit_with_metrics"`）を
     /// 渡し、エラーメッセージが実際に呼ばれた公開メソッド名を名乗る
-    /// ようにする（イシュー #1763 PR #1883 レビュー指摘の是正）。
+    /// ようにする。
     ///
     /// `metrics`（イシュー #2072）が空の場合、loss の演算列
     /// （`forward → T::loss_for → to_tensor().get(&[])`）は本引数追加
@@ -5525,7 +5524,7 @@ mod lbfgs_fit_failure_tests {
     }
 }
 
-/// イシュー #2530・PR #2724 レビュー指摘: `batch_first=false` の MultiheadAttention を含む
+/// `batch_first=false` の MultiheadAttention を含む
 /// モデルは、DataLoader の第 0 軸分割と不整合になるため `fit`／`evaluate` が型付きで拒否する。
 #[cfg(test)]
 mod seq_first_mha_fit_rejection_tests {

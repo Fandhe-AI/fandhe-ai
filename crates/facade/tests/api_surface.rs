@@ -59,7 +59,7 @@ fn read_to_string_or_panic(path: &Path) -> String {
 /// 契約。モジュール冒頭コメント参照）が「該当ファイルが 0 件見つかった」
 /// と「走査自体が失敗した」を区別できず、後者を前者と誤認して
 /// `found.is_empty()`／`offending.is_empty()` の判定が意図せず成立し
-/// てしまう（fail-open 化。codex-review 指摘・PR #2254）。そのため
+/// てしまう（fail-open 化）。そのため
 /// `read_dir` の Err・エントリ列挙中の Err はいずれも `panic!` で
 /// 即座に伝播し、判定対象の走査が不完全なまま成立させない。
 fn visit_rs_files(dir: &Path, f: &mut impl FnMut(&Path, &str)) {
@@ -139,7 +139,7 @@ fn facade_public_functions_do_not_accept_backend_ops_argument() {
 /// コンパイルエラーになるため、宣言的な固定として機能する。
 ///
 /// 戻り値の型注釈は `fandhe_ai::Tape`（newtype。`fandhe_ai_autodiff::Tape` ではない）
-/// である点も併せて固定する（codex-review PR #424 P1 是正: `fandhe_ai_autodiff::Tape`
+/// である点も併せて固定する（`fandhe_ai_autodiff::Tape`
 /// を facade の公開シグネチャへ直接露出させない。`src/lib.rs` モジュール
 /// doc「`Tape`（composition root が構築する値）の扱い」参照）。
 #[test]
@@ -175,7 +175,7 @@ fn tape_reexport_wires_cpu_backend_ops() {
 
 /// `crates/facade/src/compat/` の `pub fn` シグネチャが `fandhe_ai_autodiff::Tape`
 /// （生の内部クレート型）を直接引数に取っていないことを固定する
-/// （codex-review PR #424 P1 是正: 内部クレートの型を facade の公開
+/// （内部クレートの型を facade の公開
 /// シグネチャへ直接露出させない。`fandhe_ai::Tape`〈newtype〉のみを取る
 /// べきこと・`src/lib.rs` モジュール doc「`Tape`（composition root が
 /// 構築する値）の扱い」参照）。
@@ -869,7 +869,7 @@ fn optim_module_reexports_exactly_expected_surface() {
 /// `src/optim.rs` が facade 独自の型・関数を定義しない純再エクスポート
 /// モジュールであることを固定する（モジュール冒頭コメント (c)）。
 ///
-/// codex-review PR #972 P2 是正: 旧実装は行頭文字列接頭辞
+/// 旧実装は行頭文字列接頭辞
 /// （`pub fn`／`pub struct`／`pub enum`／`pub trait`／`impl `）の列挙
 /// だけを見ていたため、`pub type`／`pub const`／`pub static`／`pub mod`／
 /// `pub union`／`pub async fn`／`pub(crate) fn` 等、契約上あってはならない
@@ -1045,7 +1045,7 @@ fn strip_comments_and_literals(src: &str) -> Vec<char> {
 }
 
 /// 文字列中の行継続（バックスラッシュ + 改行）でも改行が保たれ、前処理の出力が入力と同じ行数・
-/// 文字数になること。報告行番号と検出件数の両方を固定する（#4356 のレビュー指摘）。
+/// 文字数になること。報告行番号と検出件数の両方を固定する。
 #[test]
 fn strip_comments_and_literals_keeps_newline_of_line_continuation() {
     // 2 行目は行継続（`\` + 改行）。違反は 4 行目の 1 件だけ。
@@ -1810,8 +1810,7 @@ fn extract_version_literal(value: &str) -> Option<String> {
 /// 前のキー部分だけを取り出して比較する字句解析方式を取る。単純な
 /// 部分文字列検査（`" key "` / `"key ="` 形の固定パターン照合）では、
 /// 空白を伴わない `optional=true`・タブ区切り・`"optional" = true` の
-/// ような引用符付きキーで一致せず検査を回避できてしまうため（codex-review
-/// 指摘 P1・#2024）、キー部分をトリム＋引用符除去したうえで完全一致で
+/// ような引用符付きキーで一致せず検査を回避できてしまうため、キー部分をトリム＋引用符除去したうえで完全一致で
 /// 比較する。
 fn value_contains_forbidden_key(value: &str, key: &str) -> bool {
     value.split(',').any(|segment| {
@@ -1828,10 +1827,7 @@ fn value_contains_forbidden_key(value: &str, key: &str) -> bool {
 /// かを検査する（`package` によるクレート名リネーム迂回の検出）。
 ///
 /// TOML はダブルクォート文字列（`"..."`）とシングルクォートのリテラル
-/// 文字列（`'...'`）の両方を許容する。旧実装（`value.contains(&format!("\"{name}\""))`）
-/// はダブルクォートのみを対象としていたため、`package = 'fandhe-ai-onnx-interop'`
-/// のようなシングルクォート表記で検査を回避できてしまっていた
-/// （codex-review 指摘 P1・#2024 2 回目レビュー）。`value_contains_forbidden_key`
+/// 文字列（`'...'`）の両方を許容する。`value_contains_forbidden_key`
 /// と同じキー／値の字句分割方式を用い、クォート種別に依存せず判定する。
 fn value_has_package_rename_to(value: &str, names: &[&str]) -> bool {
     value.split(',').any(|segment| {
@@ -1853,10 +1849,7 @@ fn value_has_package_rename_to(value: &str, names: &[&str]) -> bool {
 /// `facade_depends_on_onnx_interop_only_in_approved_shape` の走査ロジック
 /// 本体。実 `Cargo.toml` からの呼び出しと、パース境界（コメント付き
 /// ヘッダ行等）を固定する合成入力からの呼び出しの両方から使えるよう、
-/// ファイル読み込みと判定ロジックを分離した（#1775 PR #1821
-/// codex-review 指摘の回帰テスト
-/// `dependency_section_header_with_trailing_comment_is_recognized` 用の
-/// 構造を #2017 でも踏襲する）。戻り値は
+/// ファイル読み込みと判定ロジックを分離した。戻り値は
 /// `(offending, saw_known_dependency_line)`。
 fn scan_approved_path_dependency_shape(
     content: &str,
@@ -1901,8 +1894,7 @@ fn scan_approved_path_dependency_shape(
     for line in content.lines() {
         let trimmed = line.trim();
         // コメント除去（`#` 以降）。ヘッダ判定もコメント除去後の
-        // `code_part` に対して行う理由は #1775 PR #1821 の codex-review
-        // 指摘（コメント付きヘッダ行の見落とし）と同じ。
+        // `code_part` に対して行うのは、コメント付きヘッダ行の見落としを防ぐため。
         let code_part = trimmed
             .split_once('#')
             .map(|(a, _)| a)
@@ -1961,8 +1953,7 @@ fn scan_approved_path_dependency_shape(
         // `package = "..."` 自体が独立した `key = value` 行になり、
         // value 側に更なる `=` が現れないため `value_has_package_rename_to`
         // の分割ロジック（value を `,` 分割し各セグメントを `=` で再分割
-        // してキーを取り出す方式）では検出できずすり抜ける（codex-review
-        // 指摘 P1・#2024）。ここでは行の key 自体が `package` であり、
+        // してキーを取り出す方式）では検出できずすり抜ける。ここでは行の key 自体が `package` であり、
         // value（クォート除去後）が onnx-interop 名のいずれかと一致する
         // ケースを直接判定する。
         let top_level_package_rename = key == "package" && {
@@ -2065,7 +2056,7 @@ fn scan_backend_rocm_dependency_shape(content: &str) -> (Vec<String>, bool) {
         "../backend-rocm",
     );
     // 共通走査は dev-dependencies を除外する（onnx 側の既存契約は維持）。ROCm 側は dev にも
-    // 対象クレート（別名・package 改名を含む）を置けないよう追加で走査する（Codex P2）。
+    // 対象クレート（別名・package 改名を含む）を置けないよう追加で走査する。
     let mut in_dev = false;
     for line in content.lines() {
         let code = line.split_once('#').map(|(a, _)| a).unwrap_or(line).trim();
@@ -2151,7 +2142,7 @@ fandhe-ai-onnx-interop = { path = "../onnx-interop", version = "=0.9.0" }
     );
 }
 
-/// codex-review 指摘（#1775 PR #1821）の回帰固定: 依存セクションヘッダ行
+/// 依存セクションヘッダ行
 /// に行末コメントが付く実在パターン（`[build-dependencies] # export
 /// support` 等）でも `current_section` の切替が見落とされず、ヘッダ直後
 /// の禁止依存行がすり抜けずに検出されることを確認する。コメント除去前に
@@ -2238,9 +2229,7 @@ fandhe-ai-onnx-interop = { git = "https://example.invalid/onnx-interop", version
 
 /// `package = "..."` によるクレート名リネーム迂回がダブルクォート・
 /// シングルクォート（TOML リテラル文字列）のいずれでも検出されることを
-/// 確認する（codex-review 指摘 P1・#2024 2 回目レビューの回帰固定。旧
-/// 実装はダブルクォートのみを対象としシングルクォート表記ですり抜け
-/// 可能だった）。
+/// 確認する。
 #[test]
 fn package_rename_bypass_is_flagged_regardless_of_quote_style() {
     let double_quoted = r#"
@@ -2274,12 +2263,11 @@ alias = { package = 'fandhe-ai-onnx-interop', path = '../onnx-interop', version 
 /// テーブル形式の依存宣言下に独立行として現れる `package = "..."`
 /// （インライン table の外側。例: `[build-dependencies.alias]` セクション
 /// 配下の `package = "fandhe-ai-onnx-interop"` 行）による package
-/// リネーム迂回が検出されることを確認する（codex-review 指摘 P1・#2024
-/// の回帰固定。旧実装は `value_has_package_rename_to` がインライン
+/// リネーム迂回が検出されることを確認する。旧実装は `value_has_package_rename_to` がインライン
 /// table〈`{ package = "..." }`〉のみを対象としており、テーブル形式
 /// 配下の独立 `package = "..."` 行は value 側に `=` を含まないため
 /// キー抽出ロジックが素通りしてしまい、承認済み通常依存〈本テストの
-/// `fandhe-ai-tensor-core`〉を残したまま検出をすり抜けられた）。
+/// `fandhe-ai-tensor-core`〉を残したまま検出をすり抜けられた。
 #[test]
 fn table_form_package_rename_bypass_is_flagged() {
     let table_form_rename = r#"
@@ -2300,8 +2288,7 @@ version = "=0.9.0"
     // `fandhe-ai-onnx-interop` の素の `[dependencies]` エントリを含まない
     // ため「依存が見つからない」という無関係なオフェンスだけでも常に
     // 非空になり、テーブル形式 package リネーム検出自体が後退しても
-    // 本テストが green のまま残る空虚検査になる（Cursor Bugbot Medium
-    // 指摘・#2024。兄弟テスト
+    // 本テストが green のまま残る空虚検査になる（兄弟テスト
     // `package_rename_bypass_is_flagged_regardless_of_quote_style` と
     // 同様にメッセージへ `package` を含むオフェンスの存在を直接検査する）。
     assert!(
@@ -2734,8 +2721,7 @@ fn scan_unapproved_onnx_pub_items(original: &str) -> Vec<String> {
 }
 
 /// `scan_unapproved_onnx_pub_items` が承認範囲外の `pub fn`（例:
-/// `OnnxModel::input_infos`）を検出することを確認する（codex-review
-/// 指摘 P2・#2024 の回帰固定。`to_bytes` は #2018 で承認範囲へ追加された
+/// `OnnxModel::input_infos`）を検出することを確認する（`to_bytes` は #2018 で承認範囲へ追加された
 /// ため合成例からは差し替えている）。
 #[test]
 fn unapproved_onnx_pub_fn_is_flagged() {
@@ -2898,8 +2884,7 @@ fn onnx_io_name_methods_have_approved_signatures() {
 
 /// `scan_unapproved_onnx_pub_items` が `pub use` 再エクスポート（通常の
 /// パス形・グループ化形・先頭 `::` 形のいずれも）を承認範囲外として
-/// 検出することを確認する（codex-review 指摘 P2・#2024 の回帰固定。
-/// `onnx.rs` の承認範囲は型定義 6 件のみで再エクスポートは 0 件のため、
+/// 検出することを確認する（`onnx.rs` の承認範囲は型定義 6 件のみで再エクスポートは 0 件のため、
 /// `pub use` はいかなる形でも許容されない）。グループ化形
 /// （`pub use {a, b};`）・先頭 `::` 形（`pub use ::krate::...;`）は
 /// `use` 直後が識別子で始まらないため、名前抽出（`is_ident_start`
@@ -2953,8 +2938,7 @@ pub use ::fandhe_ai_onnx_interop::onnx::proto::encode_model;
 
 /// `scan_unapproved_onnx_pub_items` が `async`／`unsafe` 修飾子付きの
 /// `pub fn`（`pub async fn`／`pub unsafe fn`）も種別を正しく `fn` と
-/// 判定して承認リストと照合することを確認する（Cursor Bugbot Low
-/// 指摘・#2024。修飾子を種別と誤認してスキップすると、これらの宣言が
+/// 判定して承認リストと照合することを確認する（修飾子を種別と誤認してスキップすると、これらの宣言が
 /// 検査を素通りしてしまう）。
 #[test]
 fn unapproved_onnx_pub_fn_with_qualifiers_is_flagged() {
@@ -2986,8 +2970,7 @@ impl OnnxModel {
 
 /// `scan_unapproved_onnx_pub_items` が複数行にまたがる `pub fn` の
 /// 戻り値型宣言中の内部クレート型露出（`ModelProto` 等）を検出する
-/// ことを確認する（codex-review 指摘 P2・#2024 3 回目レビュー。旧
-/// 実装の行単位 `pub` 行検査は戻り値型が改行を挟むと見逃していた）。
+/// ことを確認する。
 #[test]
 fn multiline_return_type_internal_leak_is_flagged() {
     let synthetic = r#"
@@ -3231,8 +3214,7 @@ fn interop_module_exposes_only_approved_onnx_surface() {
     // （他ガード箇所での「再エクスポートは許容する」前提のため）が、
     // `src/interop/mod.rs` は `pub mod onnx;` のみを承認しており
     // 再エクスポートは 1 件も承認していない。`pub use` が別途紛れ込んで
-    // いないかをここで直接検査する（codex-review 指摘 P2・#2024
-    // 「mod.rs 側も同様に pub use が検査対象外」を解消）。
+    // いないかをここで直接検査する。
     let mod_rs_pub_use_offending: Vec<&str> = mod_rs_content
         .lines()
         .map(str::trim_start)
@@ -3324,8 +3306,7 @@ fn interop_module_exposes_only_approved_onnx_surface() {
     }
 
     // 承認範囲外の追加公開アイテム（例: `pub fn input_infos` 等）が
-    // 紛れ込んでいないことを網羅的に固定する（codex-review 指摘 P2・
-    // #2024。上記の contains 検査は期待シグネチャの存在確認のみで、
+    // 紛れ込んでいないことを網羅的に固定する（上記の contains 検査は期待シグネチャの存在確認のみで、
     // 承認外の追加 pub アイテムを拒否できていなかった）。
     let unapproved_pub_items = scan_unapproved_onnx_pub_items(&onnx_rs_content);
     assert!(
@@ -3638,8 +3619,7 @@ fn interop_safetensors_module_is_pure_reexport() {
 
 /// `interop_safetensors_reexports_exactly_expected_surface` と合成入力
 /// テスト `interop_safetensors_reexport_scanner_rejects_root_path_and_glob`
-/// が共有する実際の走査・許可判定本体（#2019 の codex-review P2 指摘を
-/// 受け #2025 で抽出）。`content` の各行を `allowed_prefixes` に対して
+/// が共有する実際の走査・許可判定本体。`content` の各行を `allowed_prefixes` に対して
 /// 判定し、承認接頭辞以外の行・解釈できない行を `offending_lines` へ、
 /// 承認接頭辞行から抽出した識別子を `found` へ積む。`pub use <prefix>A;`
 /// の単一識別子形と `pub use <prefix>{A, B};` の複数識別子形の両方を
@@ -3771,10 +3751,7 @@ fn interop_safetensors_reexports_exactly_expected_surface() {
 
 /// `interop_safetensors_reexports_exactly_expected_surface` が使う実際の
 /// 走査・許可判定本体（`scan_safetensors_reexport_lines`）へ不正入力を
-/// 直接渡し、両方とも offending として拒否されることを確認する
-/// （codex-review 指摘: 旧実装は接頭辞判定のみを検証する合成テストで
-/// glob 入力が `bad_line.contains('*')` により機械的に true 判定される
-/// ため検出可否に関係なく assert が成立してしまっていた。#2025）。
+/// 直接渡し、両方とも offending として拒否されることを確認する。
 #[test]
 fn interop_safetensors_reexport_scanner_rejects_root_path_and_glob() {
     let allowed_prefixes = [
@@ -6144,8 +6121,7 @@ fn compat_sequential_does_not_expose_custom_add_method() {
 /// ため、`trait CustomExt { fn custom(&self); }` のような可視性キー
 /// ワードを伴わない trait メソッド宣言（trait 自体が `pub` であれば
 /// 実装型を通じて外部から呼び出せる）を見逃す。本関数は `fn` トークン
-/// そのものを起点にするためこの迂回を検出できる（codex-review 指摘・
-/// PR #2212: `crates/facade/src/compat/` に `extensions` のような新設
+/// そのものを起点にするためこの迂回を検出できる（`crates/facade/src/compat/` に `extensions` のような新設
 /// モジュールを追加し、そこに `CustomExt` trait と `impl CustomExt for
 /// Var { fn custom(&self) {} }` を生やす迂回に対する多層防御）。
 fn declares_fn_named(content: &str, fn_name: &str) -> bool {
@@ -6184,8 +6160,7 @@ fn declares_fn_named_detects_trait_method_and_ignores_comments_and_strings() {
 /// facade 全ソース（`crates/facade/src/` 配下の全 `.rs`）に `fn add_custom` の宣言が
 /// 一切なく、`fn custom` の宣言が承認形の `lib.rs`（`Tape::custom`）の 1 件だけで
 /// あることを、可視性・宣言文脈（inherent impl・trait impl・trait 定義・自由関数の
-/// いずれか）を問わず固定する（codex-review 指摘・PR #2212。#2549 で `custom` 1 件を
-/// 許す形へ縮小）。`facade_tape_does_not_expose_custom_
+/// いずれか）を問わず固定する。`facade_tape_does_not_expose_custom_
 /// forwarding_method`（`lib.rs` の `pub fn custom` のみ）・
 /// `compat_sequential_does_not_expose_custom_add_method`（`src/compat/`
 /// 配下の `pub fn add_custom` のみ）はいずれも `pub fn` 形の宣言しか
@@ -6229,8 +6204,7 @@ fn facade_source_declares_no_custom_fn_in_any_context() {
 /// トークン列へ変換する（空白は読み飛ばす）。`declares_pub_fn` 専用の
 /// ユーティリティ。`(`／`<` などの区切り文字もトークンとして残すことで、
 /// `pub`・`fn`・関数名の間に改行を挟んだ有効な Rust 記法を、固定文字列
-/// 一致ではなくトークン列の連続一致で検出できるようにする（codex-review
-/// 指摘・PR #2212 その 5: `cleaned.contains("pub fn add_custom")` の
+/// 一致ではなくトークン列の連続一致で検出できるようにする（`cleaned.contains("pub fn add_custom")` の
 /// 固定文字列一致は `pub\nfn add_custom(` のような改行を挟んだ宣言を
 /// 見逃す）。`crates/autodiff/tests/architecture_boundaries.rs` の同名
 /// ユーティリティと同型（クレートをまたぐ integration test 間でヘルパー
@@ -6263,8 +6237,8 @@ fn tokenize_including_punctuation(text: &str) -> Vec<String> {
 }
 
 /// トークン列の raw identifier（`r` `#` `name`）を `name` 1 トークンへ正規化する。
-/// `pub fn r#fit_on_extra` が `fn` 直後のトークン `r` として扱われ宣言名の検査を迂回するのを塞ぐ
-/// （P2 指摘の是正）。`tokenize_including_punctuation` 自体は `r#ext` の検出に依存する既存の
+/// `pub fn r#fit_on_extra` が `fn` 直後のトークン `r` として扱われ宣言名の検査を迂回するのを塞ぐ。
+/// `tokenize_including_punctuation` 自体は `r#ext` の検出に依存する既存の
 /// 検査（モデル化できない形の拒否）があるため変えず、宣言名を読む箇所だけで適用する。
 fn normalize_raw_identifier_tokens(tokens: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(tokens.len());
@@ -6290,11 +6264,7 @@ fn normalize_raw_identifier_tokens(tokens: &[String]) -> Vec<String> {
 /// `tokens[j..]` の先頭から連続する `fn` 宣言の修飾子トークン
 /// （`unsafe`／`const`／`async`／`extern` およびその ABI 文字列リテラル。
 /// 任意順・0 個以上の繰り返し）を読み飛ばし、修飾子列の直後の index を
-/// 返す（codex-review 指摘・PR #2212 その 11）: 旧実装は `unsafe`／
-/// `const`／`async` の 3 種のみを読み飛ばしており `pub extern "C" fn
-/// custom` のような ABI 指定付き宣言を見逃していた（`extern` トークンが
-/// `fn` 直前の位置に来るため `tokens.get(j) == Some("fn")` の一致に
-/// 失敗し `declares_pub_fn` が false を返す）。`extern` は ABI 文字列
+/// 返す。`extern` は ABI 文字列
 /// リテラル（`"C"` 等）を伴う場合と伴わない場合の両方が有効な Rust
 /// 記法であるため、`extern` の直後にトークン化された文字列リテラル
 /// （`"` 開始トークンから対応する `"` 終了トークンまで）が続けばそれも
@@ -6385,8 +6355,7 @@ fn declares_pub_fn_detects_newline_separated_declaration() {
 }
 
 /// [`declares_pub_fn`] が `extern`（ABI 文字列リテラル付き・なし双方）を
-/// 挟んだ宣言も検出することを固定する回帰テスト（codex-review 指摘・
-/// PR #2212 その 11）。
+/// 挟んだ宣言も検出することを固定する回帰テスト。
 #[test]
 fn declares_pub_fn_detects_extern_qualified_declaration() {
     assert!(declares_pub_fn(
@@ -7689,7 +7658,7 @@ fn model_registry_save_usage_doctest_is_present_and_compiled() {
 
     // 自己テスト: 空入力・隠し行・ignore／no_run 指定は検出される。
     assert!(!doctest_probe_violations("t", &[], &[".save("]).is_empty());
-    // 隠し行の `# /*` と `# */` で表示行を包んだ呼び出しは通さない（P2 指摘の是正）。
+    // 隠し行の `# /*` と `# */` で表示行を包んだ呼び出しは通さない。
     let wrapped = ["```", "# /*", "registry.save(..)", "# */", "```"].map(String::from);
     assert!(!doctest_probe_violations("t", &wrapped, &[".save("]).is_empty());
     let hidden = ["```", "# registry.save(..)", "```"].map(String::from);
@@ -8391,7 +8360,7 @@ fn collect_public_module_paths_recursive(
                 // （または `<dir>/<name>/child/mod.rs`）に置かれるため、
                 // 子ディレクトリを `<dir>/<name>` へ進めてから再帰する
                 // （親の `dir` のまま再帰すると `<dir>/child.rs` を誤って
-                // 解決する。Cursor Bugbot 指摘・PR #2212）。
+                // 解決する）。
                 collect_public_module_paths_recursive(&inner_tokens, &dir.join(&name), &path, out);
             }
             None => {
@@ -8407,7 +8376,7 @@ fn collect_public_module_paths_recursive(
 /// facade の `src/lib.rs` から到達可能な全 `pub mod` パス（ネスト含む。
 /// 例: `nn::rnn`・`interop::onnx`・`interop::safetensors`）を再帰的に
 /// 収集する（[`custom_function_hold_doctest_globs_all_pub_modules`]
-/// 専用。codex-review 指摘・PR #2212: 旧実装 `declared_pub_mod_names` は
+/// 専用。旧実装 `declared_pub_mod_names` は
 /// `lib.rs` 直下の `pub mod` 宣言しか見ておらず、`nn::rnn`／
 /// `interop::onnx`／`interop::safetensors` のようなネストした公開面に
 /// 生えた合成入口〈例: `compat::extensions::CustomExt` のような trait
@@ -8426,7 +8395,7 @@ fn collect_public_module_paths(src_dir: &Path) -> std::collections::BTreeSet<Str
 /// 本体を再帰収集しつつ、private mod（`mod`／`pub(crate) mod`／
 /// `pub(super) mod`／`pub(self) mod`／`pub(in crate::a) mod`）配下の
 /// `pub mod`・fn 本体内の `pub mod` を到達不能として除外することを
-/// 固定する合成入力テスト（codex-review 指摘・PR #2212 対応の中核）。
+/// 固定する合成入力テスト。
 #[test]
 fn collect_public_module_paths_recursive_ignores_private_mod_subtree() {
     let src = r#"
@@ -8465,8 +8434,7 @@ fn collect_public_module_paths_recursive_ignores_private_mod_subtree() {
 
 /// インライン `pub mod outer { pub mod child; }` の `child` が
 /// `<dir>/outer/child.rs`（Rust 2018 規約）から解決され、その中の
-/// `pub mod` まで再帰収集されることを固定する（Cursor Bugbot 指摘・
-/// PR #2212: 親の `dir` のまま再帰すると `<dir>/child.rs` を誤って
+/// `pub mod` まで再帰収集されることを固定する（親の `dir` のまま再帰すると `<dir>/child.rs` を誤って
 /// 解決していた）。一時ディレクトリに実ファイルを置いて検証する。
 #[test]
 fn collect_public_module_paths_recursive_resolves_file_child_of_inline_mod() {
@@ -8518,10 +8486,7 @@ fn scan_top_level_pub_mods_panics(src: &str) -> bool {
 /// [`scan_top_level_pub_mods`] が、モデル化できない `pub mod` 形
 /// （`#[path]`・`cfg_attr(.., path = ..)` 経由の間接 path・`#[cfg(...)]`／
 /// `#[cfg_attr(...)]` が付いた `pub mod`・raw identifier 形）を黙って
-/// 除外せず fail-closed に panic することを固定する（codex P2 指摘・
-/// PR #2212 その 2 への対応。旧テスト `scan_top_level_pub_mods_excludes_
-/// path_attribute_mod`——`#[path]` 付き `pub mod` を「非公開扱いで
-/// 除外」される前提を固定していた——を置き換える）。負例
+/// 除外せず fail-closed に panic することを固定する。負例
 /// （`#[cfg(test)] mod tests {}`〈private mod への cfg は対象外〉・
 /// `#[allow(dead_code)] pub mod ok {}`〈cfg 系でも path でもない属性〉）
 /// は panic しないことも併せて固定する。
@@ -8632,7 +8597,7 @@ fn extract_hold_doctest_guard_doc(content: &str, struct_name: &str) -> Vec<Strin
 /// **ちょうど 1 つ**抽出し、その本文行（フェンス自体を含まない）を返す。
 /// フェンス開始行が裸の ```` ``` ```` でない場合・ブロック数が 1 で
 /// ない場合・フェンスが閉じられていない場合は fail-closed に panic する
-/// （codex-review 指摘・PR #2212: stable rustdoc は `compile_fail,EXXXX`
+/// （stable rustdoc は `compile_fail,EXXXX`
 /// のエラーコードを照合しないため、`compile_fail` への回帰・`ignore`
 /// 等での doctest 無効化を機械的に拒否する）。
 fn extract_single_bare_fenced_doctest_block(doc_lines: &[String]) -> Vec<String> {
@@ -8743,7 +8708,7 @@ fn custom_function_hold_doctest_globs_all_pub_modules() {
 /// **glob 以外の本文**（`__FandheHoldProbe` トレイト定義・`Var`／`Tape`／
 /// `compat::Sequential` への実装・`__probe_*` 関数群）が固定文言
 /// [`HOLD_PROBE_BODY`] と 1 行たりとも違わず一致することを固定する
-/// （codex-review 指摘・PR #2212: rustdoc の `# ` 隠し行・プローブの
+/// （rustdoc の `# ` 隠し行・プローブの
 /// 削除・別名へのシャドーイング等で正のプローブを骨抜きにする改変を
 /// 機械的に拒否する。glob 集合のドリフト検査だけでは本文の改変・
 /// 削除を検出できないため、両テストは互いに独立した防御層を成す）。
@@ -9082,7 +9047,7 @@ fn assert_module_surface(methods: &[(String, bool, Vec<String>)]) -> Result<(), 
         "named_modules",
         "parameter_count",
         "type_name",
-        // #2400 レビュー是正（PR #2426。2026-09-29 ユーザー承認）: `children` と対の公開
+        // #2400（2026-09-29 ユーザー承認）: `children` と対の公開
         // defaulted メソッド。凍結ロールバックが利用者定義の複合層も葉単位で復元するために使う。
         "children_mut",
     ]
@@ -9477,8 +9442,7 @@ fn compat_sequential_add_module_is_sole_approved_entry_detects_offense() {
 }
 
 /// facade（crates.io 公開クレート `fandhe-ai`）の `Cargo.toml` が
-/// `doctest = false` を持たないことを固定する（イシュー #2064 PR #2212
-/// codex-review 指摘への対応: `[lib] doctest = false` を設定されると
+/// `doctest = false` を持たないことを固定する（`[lib] doctest = false` を設定されると
 /// `VarCustomHoldDoctestGuard` の正のプローブ doctest が `cargo test`
 /// で一切実行されなくなり、本命ガードが静かに無力化される）。
 #[test]
@@ -9633,7 +9597,7 @@ fn workspace_crates_dir() -> std::path::PathBuf {
 /// `crates/autodiff/src/tape.rs`（`Tape::custom`。イシュー #1946 案 B）と
 /// `crates/facade/src/lib.rs`（facade `Tape::custom` の委譲。#2549）の各 1 件のみで
 /// あることを固定する（workspace 全体の定義元インベント
-/// リ。イシュー #2064 PR #2212 codex-review 指摘〈P2〉への対応: facade
+/// リ。facade
 /// のソース走査・`VarCustomHoldDoctestGuard` の正のプローブはいずれも
 /// 「facade から到達可能か」しか見ないため、facade の外
 /// （`onnx-interop`・`backend-*`・`tensor-core` 等）に `custom`／
@@ -9834,17 +9798,15 @@ fn scan_facade_unmodelable_structures(content: &str) -> Vec<String> {
 }
 
 /// facade src 全体が [`scan_facade_unmodelable_structures`] の違反を
-/// 一切含まないことを固定する（イシュー #2064 codex P2 指摘への対応。
-/// `facade_source_declares_no_custom_fn_in_any_context`・
+/// 一切含まないことを固定する（`facade_source_declares_no_custom_fn_in_any_context`・
 /// `workspace_declares_custom_fn_only_on_tape_and_facade_delegation` 等の否定ガードは、いずれも
 /// 「コメント・文字列リテラルを除去したソーステキストのトークン走査」
 /// という前提の上に成り立つ。この前提を崩す構造（`#[path]` による
 /// ファイル分割の隠蔽・`cfg` によるビルド構成依存の公開面・
 /// `include!`／`macro_rules!` によるテキスト非静的な展開・raw
 /// identifier・glob 再エクスポート・`self` リーフ再エクスポート）が
-/// facade src に混入すると、上記ガード群がソースを正しく読めなくなる
-/// （旧実装が `#[path]` 付き `pub mod` を「黙って除外」していたのと
-/// 同型の盲点。本テストはそれらの構造そのものの混入を未然に禁止する）。
+/// facade src に混入すると、上記ガード群がソースを正しく読めなくなる。
+/// 本テストはそれらの構造そのものの混入を未然に禁止する）。
 #[test]
 fn facade_source_uses_only_modelable_structures() {
     let src_dir = facade_crate_root().join("src");
@@ -10112,8 +10074,7 @@ const LOWERCASE_PUB_USE_LEAF_ALLOWLIST: &[&str] = &[
 /// ため対象外。`pub` トークン直後が `use` のもののみ対象）を走査し、
 /// 各文の葉（[`collect_pub_use_leaves`]。ソース側・rename 前）のうち
 /// 小文字始まりのものが [`LOWERCASE_PUB_USE_LEAF_ALLOWLIST`] と完全に
-/// 一致することを固定する（イシュー #2064 codex P2 指摘への対応の一環。
-/// 小文字始まりの葉で allowlist にないものは、`pub use fandhe_ai_
+/// 一致することを固定する（小文字始まりの葉で allowlist にないものは、`pub use fandhe_ai_
 /// autodiff::nn as ad_nn;` のような「モジュールを別名で再エクスポート
 /// する」迂回経路の兆候として fail-closed に拒否する。`pub(crate) use`
 /// は `tokens[i]=="pub" && tokens[i+1]=="use"` の完全一致でしか反応
@@ -11168,8 +11129,7 @@ fn var_does_not_implement_arithmetic_operator_traits_while_2136_on_hold() {
         DivAssign<Var<'static>>, DivAssign<&'static Var<'static>>,
     );
 
-    // 逆向き（スカラー左辺）の演算子実装（`f32 + Var` 等）。codex-review
-    // 指摘（PR #2247 スレッド 1 件目）: `Var op f32` のみでは `f32 op Var`
+    // 逆向き（スカラー左辺）の演算子実装（`f32 + Var` 等）。`Var op f32` のみでは `f32 op Var`
     // の追加を検出できないため、`f32`／`f64` を対象型とした
     // `Add`/`Sub`/`Mul`/`Div<Var<'static>>`／`<&'static Var<'static>>`
     // も同じ否定ガード方式で固定する。
@@ -11219,8 +11179,7 @@ fn var_does_not_implement_arithmetic_operator_traits_while_2136_on_hold() {
     );
 
     // スカラー右辺の複合代入（`Var: *Assign<f32/f64>`）・借用レシーバ
-    // （`&Var: *Assign<...>`）。codex-review 指摘（PR #2247 スレッド 2
-    // 件目）: 上記は `Var op= Var/&Var` のみを検査しており、スカラー
+    // （`&Var: *Assign<...>`）。上記は `Var op= Var/&Var` のみを検査しており、スカラー
     // 右辺（`v += 1.0f32` 等）と借用レシーバ経由の複合代入実装を検査
     // していなかった。`&'static Var<'static>` 側は `*Assign` が通常
     // `&mut self` を要求するため実装され得ないが、将来の変則的な実装
@@ -12445,8 +12404,7 @@ fn __probe_sequential(x: &fandhe_ai::compat::Sequential) {\n\
 /// transform フック等、正当な用途で使われうる汎用名のため。facade から
 /// 到達できないことは `VarHooksHoldDoctestGuard` の doctest が固定する）。
 ///
-/// **`register_hook` の除外は無条件ではない**（codex-review 指摘・PR #2254・
-/// discussion_r4096728116）。facade の `Tape`（`pub struct Tape(pub(crate)
+/// **`register_hook` の除外は無条件ではない**。facade の `Tape`（`pub struct Tape(pub(crate)
 /// fandhe_ai_autodiff::Tape)`）は `Deref` を持たない newtype のため、doctest
 /// 正のプローブ（[`hooks_hold_doctest_probe_body_matches_fixed_contract`]）は
 /// facade に再エクスポートされたメソッドしか検出できない。`register_hook` を
@@ -12471,7 +12429,7 @@ const HOOK_REGISTRATION_FN_NAMES: [&str; 4] = [
 /// 穴（doctest 正のプローブは facade 経由の到達可能性しか見ず、facade
 /// `Tape` newtype は autodiff `Tape` を `Deref` しないため autodiff 側の
 /// 本体実装を検出できない）を塞ぐ、`crates/autodiff/src/` 限定の否定ガード
-/// （codex-review 指摘・PR #2254・discussion_r4096728116。`docs/
+/// （`docs/
 /// autodiff-forward-backward-hooks-design.md` §13.3 の「正当な定義元だけを
 /// 明示的に allowlist 化する」対応）。`Var`／`Tape`／`nn::Sequential`（PyTorch
 /// 互換 API が実装候補として想定する型。§11 承認事項 4 の受入基準改訂で
@@ -12564,7 +12522,7 @@ fn workspace_declares_hook_registration_fns_only_on_autodiff_tape_and_facade_del
     });
     // 個別エントリの列挙エラーも `visit_rs_files`（本ファイル関数 doc
     // 参照）と同じ理由で `flatten()` により握り潰さず、fail-closed に
-    // `panic!` で伝播する（codex-review 指摘・PR #2254）。
+    // `panic!` で伝播する。
     let mut crate_dirs: Vec<std::path::PathBuf> = entries
         .map(|e| {
             e.unwrap_or_else(|err| {
@@ -14928,8 +14886,7 @@ fn facade_declares_determinism_fns_only_as_approved_root_delegations() {
         if is_root {
             // 各 `pub fn` の本体全体が、対応する内部関数への委譲 1 文だけで
             // あることを固定する（呼び出しが lib.rs のどこかにあるだけでは
-            // 別関数へ移したり独自実装へ差し替えても通るため。codex-review
-            // 指摘・PR #2699）。
+            // 別関数へ移したり独自実装へ差し替えても通るため）。
             for (fn_name, expected_body) in DETERMINISM_FN_EXPECTED_BODIES {
                 match determinism_fn_body(&tokens, fn_name) {
                     Some(body) if body == expected_body => {}
@@ -19351,7 +19308,7 @@ fn param_groups_types_are_reachable_via_facade_only() {
 /// doc コメント（`//!` または `///` の連続行）から、フェンス付きコードブロックを
 /// `(info 文字列, 本文行)` として取り出す。本文行は `(行, 表示されるか)` で、`# ` で始まる隠し行は
 /// コンパイルされるが表示されないため `false` とし、rustdoc と同じく `# ` 接頭辞を除いた実コードを
-/// 保持する。隠し行も字句解析の対象にするため（`# /*` と `# */` で表示行を包む迂回を塞ぐ。P2 指摘の是正）。
+/// 保持する。隠し行も字句解析の対象にするため（`# /*` と `# */` で表示行を包む迂回を塞ぐ）。
 fn doc_fenced_blocks(doc_lines: &[String]) -> Vec<(String, Vec<(String, bool)>)> {
     let mut blocks = Vec::new();
     let mut current: Option<(String, Vec<(String, bool)>)> = None;
@@ -19415,7 +19372,7 @@ fn doctest_probe_violations(label: &str, doc_lines: &[String], needles: &[&str])
         .iter()
         .filter(|(info, _)| info.is_empty() || info == "rust")
         .filter(|(_, body)| {
-            // コメント・文字列リテラルだけに現れる語では通さない（P2 指摘の是正）。隠し行も含めて
+            // コメント・文字列リテラルだけに現れる語では通さない。隠し行も含めて
             // 字句解析し、その結果のうち表示行だけで語を数える。行数が合わないブロックは通さない。
             let joined = body
                 .iter()
@@ -21218,8 +21175,7 @@ fn scan_optimizer_enum_variants_for_lbfgs_detects_each_category() {
         scan_optimizer_enum_variants_for_lbfgs("pub struct Unrelated;"),
         None
     );
-    // 正例: variant 自体に属性が付いている場合（イシュー #2198 Codex
-    // レビュー指摘の回帰防止）。属性の先頭 `#` を variant 名として誤検出
+    // 正例: variant 自体に属性が付いている場合。属性の先頭 `#` を variant 名として誤検出
     // せず、属性を読み飛ばした先の `Lbfgs` を正しく検出する。
     assert_eq!(
         scan_optimizer_enum_variants_for_lbfgs(
@@ -21393,7 +21349,7 @@ fn ema_surface_violations(files: &[(String, String)]) -> Vec<String> {
         let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
         let tokens = tokenize_including_punctuation(&cleaned);
         // `pub use` 文はトークン列（空白・改行・タブ・コメントの有無に依存しない）で
-        // 抽出し、承認形トークン列との完全一致で照合する（codex 指摘・#2821）。
+        // 抽出し、承認形トークン列との完全一致で照合する。
         let approved_tokens =
             tokenize_including_punctuation(EMA_APPROVED_REEXPORT_LINE.trim_end_matches(';'));
         let mut j = 0usize;
@@ -25986,8 +25942,7 @@ fn workspace_declares_sequential_alt_save_load_fn_names_only_in_allowed_location
 /// 正のプローブ方式のブロック）を横断走査し、各プローブモジュール内で
 /// `pub` 定義された名前（trait・struct・fn・enum・type・mod・const・
 /// static・use）が、その glob import 行より後ろの doctest 本文で
-/// 少なくとも 1 回**参照**されていることを検査する（イシュー #2304 の
-/// codex レビュー指摘: `OptimizerStateDictHoldDoctestGuard` の
+/// 少なくとも 1 回**参照**されていることを検査する（`OptimizerStateDictHoldDoctestGuard` の
 /// `OptimizerStateDict` トレイトが glob import されるだけで一度も
 /// 名前解決されず、facade がこの名前を再エクスポートしても glob 衝突
 /// 〈E0659〉は「その名前を実際に使ったときにだけ」発生するため検出
@@ -26023,8 +25978,7 @@ fn hold_doctest_probe_blocks_reference_every_glob_imported_item() {
     // `audits.len()` が完全一致することを検査する。フェンス解析側
     // （`scan_hold_probe_blocks_in_doc_run`／`scan_hold_probe_blocks_in_body`）
     // に将来 quad-fence 誤検出のような飲み込みバグが再発しても、
-    // 件数の不一致として機械的に検出できるようにする（Cursor Bugbot
-    // 指摘・PR #2304。下限定数 `MIN_KNOWN_PROBE_BLOCKS` だけでは
+    // 件数の不一致として機械的に検出できるようにする（下限定数 `MIN_KNOWN_PROBE_BLOCKS` だけでは
     // 「一部が飲み込まれても下限を上回る」ケースを見逃すため）。
     let independent_count = count_hold_probe_mod_declarations_in_doc_comments(&content);
     assert_eq!(
@@ -26092,7 +26046,7 @@ struct HoldProbeBlockAudit {
 /// 数える。フェンス解析（`scan_hold_probe_blocks_in_doc_run`）が
 /// quad-fence 誤検出等で一部の doctest を飲み込んでも、本関数は
 /// フェンス構造に依存しないためその影響を受けず、両者の件数比較で
-/// 飲み込みバグを検出できる（Cursor Bugbot 指摘・PR #2304）。
+/// 飲み込みバグを検出できる。
 fn count_hold_probe_mod_declarations_in_doc_comments(content: &str) -> usize {
     content
         .lines()
@@ -26146,7 +26100,7 @@ fn scan_hold_probe_blocks_in_doc_run(doc_lines: &[String]) -> Vec<HoldProbeBlock
         let trimmed = doc_lines[i].trim_end();
         // フェンス開始行の判定は「先頭の連続バッククォート数がちょうど
         // 3」の場合に限る（extract_single_bare_fenced_doctest_block と
-        // 同じ判定基準に統一。Cursor Bugbot 指摘・PR #2304）。lib.rs の
+        // 同じ判定基準に統一）。lib.rs の
         // 地の文には quad-fence 引用記法（4 連続バッククォートで
         // フェンス表記そのものをインライン引用する書き方。例:
         // ```` ```compile_fail,E0599 ```` が地の文の 1 行に現れる形）が
@@ -26298,7 +26252,7 @@ fn tokenize_identifiers(text: &str) -> std::collections::HashSet<String> {
     out
 }
 
-/// 回帰テスト（PR #2304 Bugbot 指摘）: `scan_hold_probe_blocks_in_doc_run`
+/// 回帰テスト: `scan_hold_probe_blocks_in_doc_run`
 /// が、quad-fence 引用記法（4 連続バッククォートでフェンス表記自体を
 /// インライン引用する地の文行）をフェンス開始と誤検出せず、その直後に
 /// 続く裸フェンスの hold プローブ doctest を正しく監査対象に含めること
@@ -42604,7 +42558,7 @@ fn facade_reexports_phase4_ops_types_only_in_approved_shape_detects_each_categor
         "pub use fandhe_ai_tensor_core::{PadMode, PadModeError};",
         "pub use fandhe_ai_tensor_core::stat_reduce::QuantileInterpolation;",
         "pub use fandhe_ai_autodiff::shape_view_ops::MeshgridIndexing;",
-        // 複数行・別名・行途中開始・可視性修飾付き（#2678 codex 指摘）。
+        // 複数行・別名・行途中開始・可視性修飾付き。
         "pub use fandhe_ai_tensor_core::{\n    Device,\n    FftNorm as ExtraNorm,\n};",
         "pub use fandhe_ai_tensor_core::{\n    FftNorm,\n};",
         "pub use fandhe_ai_tensor_core::\n    PadMode\n    ;",
@@ -46054,7 +46008,7 @@ fn join_header_tokens(tokens: &[String]) -> String {
 
 /// `src` の対象層ダウンキャスト呼び出しを囲む `fn` ごとに `(呼び出し数, 判定トークンの有無)` を返す。
 /// キーは `impl`・`trait`・`mod`・外側 `fn` を `::` で連ねた修飾名（例: `impl Module for Sequential::forward`）で、
-/// 別 impl の同名メソッド（`forward` 等）を混同しない（PR #3328 レビュー指摘）。同一ファイル内で修飾名まで
+/// 別 impl の同名メソッド（`forward` 等）を混同しない。同一ファイル内で修飾名まで
 /// 同じ `fn` が複数ある場合は 2 個目以降に `#<出現順>` を付ける（定義位置による区別。出現順が変われば
 /// 免除表との不一致で fail-closed に失敗する）。本体を持たない宣言（`;` 終端）は対象外。
 /// 入れ子の `fn` は最内の `fn` に帰属させる。
@@ -46377,7 +46331,7 @@ fn parametrize_downcast_scan_detects_ungated_gated_and_ignores_comments_and_defi
     // 未知のメソッド名・部分一致は無視する。
     let r = scan("fn n(l: &dyn Module) { l.as_linear_like(); l.as_linearx(); }");
     assert!(r.is_empty(), "{r:?}");
-    // 別 impl の同名メソッドは区別され、一方の判定が他方へ共有されない（PR #3328 レビュー指摘）。
+    // 別 impl の同名メソッドは区別され、一方の判定が他方へ共有されない。
     let r = scan(
         "impl A { fn forward(&self, l: &dyn Module) { l.as_linear().is_some_and(|x| x.is_parametrized()); } } \
          impl Module for B { fn forward(&self, l: &dyn Module) { l.as_linear(); } }",
@@ -53807,8 +53761,7 @@ fn workspace_declares_add_mean_only_in_facade_sequential() {
 
 /// 共通 use ツリー解析の結果から、グロブ（`*`）へ至る枝の祖先パスに `fandhe_ai_autodiff` か
 /// `nn` が含まれる場合だけ true を返す。文全体で `*` と `nn` を独立に判定すると、
-/// `pub use crate::{nn::loss::Reduction, data::*};` のように別の枝のグロブを誤検出するため
-/// （Codex P2・PR #4456）。
+/// `pub use crate::{nn::loss::Reduction, data::*};` のように別の枝のグロブを誤検出するため。
 fn use_tree_has_scoped_glob(body: &str) -> bool {
     use_tree_entries_of_stmt(body).iter().any(|e| {
         e.glob
@@ -53824,7 +53777,7 @@ fn use_tree_has_scoped_glob(body: &str) -> bool {
 /// `pub use fandhe_ai_autodiff::nn as layers;`・`{nn, ..}`・`nn::{self, ..}`・
 /// `nn::{self as layers}` のように親モジュールを再公開して `layers::Mean` へ到達する迂回を
 /// 検出するための補助。別の枝の `crate::nn as layers` は `fandhe_ai_autodiff` を経由しない
-/// ため対象外（Codex P2・Bugbot Low・PR #4456）。
+/// ため対象外。
 fn use_tree_exposes_autodiff_leaf(body: &str, names: &[&str]) -> bool {
     use_tree_entries_of_stmt(body).iter().any(|e| {
         !e.glob
@@ -53896,7 +53849,7 @@ fn scan_mean_layer_exposure(content: &str) -> Vec<String> {
         let next = tokens.get(i + 1).map(String::as_str);
         // 外部へ公開される宣言（直前が `pub`。`unsafe`／`auto` 修飾子は読み飛ばす）だけを
         // 対象にする。`pub(crate)`・`pub(super)` は直前が `)` になり、非公開宣言は `pub`
-        // が無いため、いずれも対象外（Codex P2・PR #4456）。
+        // が無いため、いずれも対象外。
         let mut k = i;
         while k > 0 && matches!(tokens[k - 1].as_str(), "unsafe" | "auto") {
             k -= 1;
@@ -55210,7 +55163,7 @@ fn facade_fit_on_surface_matches_approved_shape() {
         panic!("`fit_on` 系の公開面が承認形（#4375・決定記録 §4）と一致しない: {e}");
     }
     // facade の全ソースにある `impl Sequential` 直下の `fit_on*` 公開名は承認済みの 2 本だけ
-    // （training.rs 以外のファイルへ `fit_on_extra` を足す迂回を検出する。P2 指摘の是正）。
+    // （training.rs 以外のファイルへ `fit_on_extra` を足す迂回を検出する）。
     let mut all_fit_on: Vec<String> = Vec::new();
     visit_rs_files(&facade_crate_root().join("src"), &mut |_, content| {
         let cleaned: String = strip_comments_and_literals(content).into_iter().collect();
@@ -55327,7 +55280,7 @@ fn facade_fit_on_surface_detects_each_category() {
     // 3 本目の `fit_on_*` の追加。
     let m = format!("{src}\nimpl Sequential {{ pub fn fit_on_extra(&self) {{}} }}\n");
     assert!(check_fit_on_surface(&m).is_err());
-    // 型を修飾パスで書いた inherent impl 経由の 3 本目も検出する（P2 指摘の是正）。
+    // 型を修飾パスで書いた inherent impl 経由の 3 本目も検出する。
     let m =
         format!("{src}\nimpl crate::compat::Sequential {{ pub fn fit_on_extra(&self) {{}} }}\n");
     assert!(check_fit_on_surface(&m).is_err());
@@ -55358,7 +55311,7 @@ fn facade_fit_on_surface_detects_each_category() {
     assert!(
         fit_on_pub_fn_names_anywhere("impl S { pub(crate) async fn fit_on_x() {} }").is_empty()
     );
-    // raw identifier の追加公開メソッドも検出する（`r#` を正規化。P2 指摘の是正）。
+    // raw identifier の追加公開メソッドも検出する（`r#` を正規化）。
     assert_eq!(
         fit_on_pub_fn_names_anywhere("type S = Sequential;\nimpl S { pub fn r#fit_on_extra() {} }"),
         vec!["fit_on_extra".to_string()]

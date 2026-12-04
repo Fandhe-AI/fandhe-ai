@@ -451,8 +451,7 @@ fn cuda_index_put_forward_matches_cpu_reference() {
 }
 
 /// [`advanced_indexing`] backward（重複添字による `Op::Gather` の
-/// `scatter_add` VJP）の CPU／Metal 実機比較（REQ-2 統一複合判定。
-/// codex-review 指摘・PR #2267）。
+/// `scatter_add` VJP）の CPU／Metal 実機比較（REQ-2 統一複合判定）。
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Metal 実機が必要。docs/perf/logs/indexing-inplace-2148/README.md 参照"]
@@ -498,7 +497,7 @@ fn metal_advanced_indexing_backward_matches_cpu_reference() {
 
 /// [`advanced_indexing`] backward（重複添字による `Op::Gather` の
 /// `scatter_add` VJP）の CPU／CUDA 実機（DGX Spark GB10）比較（REQ-2
-/// 統一複合判定。codex-review 指摘・PR #2267）。
+/// 統一複合判定）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10）が必要。docs/perf/logs/indexing-inplace-2148/README.md 参照"]
 fn cuda_advanced_indexing_backward_matches_cpu_reference() {
@@ -542,8 +541,7 @@ fn cuda_advanced_indexing_backward_matches_cpu_reference() {
 }
 
 /// [`index_put`]（両 `accumulate`。重複添字を含む）backward の
-/// CPU／Metal 実機比較（`Op::Scatter` の VJP。REQ-2 統一複合判定。
-/// codex-review 指摘・PR #2267）。
+/// CPU／Metal 実機比較（`Op::Scatter` の VJP。REQ-2 統一複合判定）。
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Metal 実機が必要。docs/perf/logs/indexing-inplace-2148/README.md 参照"]
@@ -590,7 +588,7 @@ fn metal_index_put_backward_matches_cpu_reference() {
 
 /// [`index_put`]（両 `accumulate`。重複添字を含む）backward の
 /// CPU／CUDA 実機（DGX Spark GB10）比較（`Op::Scatter` の VJP。REQ-2
-/// 統一複合判定。codex-review 指摘・PR #2267）。
+/// 統一複合判定）。
 #[test]
 #[ignore = "CUDA 実機（DGX Spark GB10）が必要。docs/perf/logs/indexing-inplace-2148/README.md 参照"]
 fn cuda_index_put_backward_matches_cpu_reference() {
