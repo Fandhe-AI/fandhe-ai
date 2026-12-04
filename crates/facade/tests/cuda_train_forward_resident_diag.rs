@@ -1,9 +1,8 @@
-//! イシュー #2116（`docs/perf/cuda-train-forward-resident-diagnosis.md`）:
 //! CUDA train reuse の `forward_resident` 区間と、fresh の `param_readout`
 //! 区間の CPU 側オーバーヘッドを、facade の公開 API と autodiff の内部 API
-//! だけで分解する診断（上位層）。
+//! だけで分解する診断（上位層。`docs/perf/cuda-train-forward-resident-diagnosis.md`）。
 //!
-//! `docs/perf/train-step-phase-breakdown.md` §17.6（#1980・GB10）は、cuda reuse
+//! `docs/perf/train-step-phase-breakdown.md` §17.6（GB10）は、cuda reuse
 //! の `forward_resident` が 155.9 µs（step_total の 49.1%）で最大の区間になり、
 //! cuda fresh の `param_readout` が同一ホスト cpu fresh の約 2.2 倍あると報告して
 //! いる。本ファイルは本番コードへ計装を入れずにその内訳を取る。層ごとの

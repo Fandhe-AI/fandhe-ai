@@ -1,5 +1,5 @@
-//! イシュー #2114（`docs/perf/metal-tape-build-infer-fixedcost.md`）: Metal の `tape_build` と
-//! infer（fresh／reuse）のフェーズ分解診断。
+//! Metal の `tape_build` と infer（fresh／reuse）のフェーズ分解診断
+//! （`docs/perf/metal-tape-build-infer-fixedcost.md`）。
 //!
 //! `docs/perf/train-step-phase-breakdown.md` §17.3・§17.4 は Metal train の `tape_build` が
 //! 14.9〜15.7 µs（CPU 0.1 µs）と報告し、`docs/perf/infer-reuse-phase-breakdown.md` §10.3・§10.4 は
@@ -16,7 +16,7 @@
 //!   `DIAG_JSON ` 接頭辞の 1 行 1 JSON を出力する。判定規則は
 //!   `docs/perf/logs/metal-tape-build-infer-phase-2114/RULE.txt`（実測前に固定）、集計は
 //!   `orchestrate.sh`／`aggregate.py`
-//! - fresh の `tape_build` は計測窓の**内側**に入れる。bench-fandhe（#1217 の D4: `make_tape` は
+//! - fresh の `tape_build` は計測窓の**内側**に入れる。bench-fandhe（D4: `make_tape` は
 //!   計測窓の外）とは窓の定義が違うため、`infer-reuse-phase-breakdown.md` §10.2 の数値とは
 //!   直接比較できない
 //! - `facade::Tape` の内部は `pub(crate)` のため、reuse の分解は `fandhe_ai_autodiff::Tape::

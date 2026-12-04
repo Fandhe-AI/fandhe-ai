@@ -12,8 +12,7 @@
 //! 最上位 object のキーは 13 個（既存 `Sequential` 形式の 10 個 + `nodes`・`inputs`・`outputs`）。
 //! `layers` は全ブロックを通した平坦な列（safetensors キー `{i}.{name}` の通し番号名前空間は
 //! `Sequential` 形式と同じ）、`nodes` は `{index, op, inputs:[..], layer_start, layer_len, params:{..}}`
-//! の平坦配列、`inputs` は入力ノードの添字列（`build` に渡した順。件数だけでは順序を復元できないため
-//! 設計記録 §8 の「入力数」から改めた）、`outputs` は出力ノードの添字列（同順）。
+//! の平坦配列、`inputs` は入力ノードの添字列（`build` に渡した順。件数だけでは順序を復元できない）、`outputs` は出力ノードの添字列（同順）。
 //! `params` は `concatenate` の `{"dim": n}` と、pool／unpool 6 op（`max_pool{1,2,3}d_indices`・
 //! `max_unpool{1,2,3}d`。キーは `Sequential` の `max_pool{1,2,3}d` と同流儀の平坦キーで 3D でも 12 個）
 //! だけが持ち、他は `{}`。unpool の `inputs` は `[特徴量, 索引元 pool]` の 2 件で、索引元は同次元の

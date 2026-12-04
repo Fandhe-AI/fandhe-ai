@@ -1,5 +1,5 @@
-//! イシュー #3671（`docs/perf/cpu-gemm-reuse-fresh-inversion.md` §10）: GB10 の CPU GEMM で
-//! N=256〜2048 の bench reuse 窓が #3646 診断 `resident_public` より遅い原因の切り分け診断。
+//! `docs/perf/cpu-gemm-reuse-fresh-inversion.md` §10: GB10 の CPU GEMM で
+//! N=256〜2048 の bench reuse 窓が診断 `resident_public` より遅い原因の切り分け診断。
 //!
 //! 背景: N=256〜2048 は bench の `--phases` matmul 区間と診断のブリッジが 1.63〜2.04 倍で fail した。
 //! コード読解では窓の中身は同じで、差は窓の外（bench は反復ごとに `verify_strict` で参照 N² と出力 N² を全要素比較）と

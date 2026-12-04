@@ -3,8 +3,8 @@
 //! 役割: `compat::functional`（グラフ構築と forward）に、`compat::Sequential` の
 //! Keras 風学習（`compile`／`fit`／`evaluate`）と同じ演算列を多入力・多出力グラフへ載せる。設計の正は
 //! `docs/facade-functional-api-decision.md` §7（学習）・§18（実装記録）。
-//! `FunctionalModel::{trainable_parameters, apply_parameters, compile, fit, evaluate}` を公開した
-//! （§10・§13）。`bind`（`FunctionalVars` を返す）は**非公開のまま**
+//! `FunctionalModel::{trainable_parameters, apply_parameters, compile, fit, evaluate}` は公開
+//! （§10・§13）。`bind`（`FunctionalVars` を返す）は**非公開**
 //! （`pub(crate)`。`fit`／`evaluate` の内部が使う）。
 //!
 //! # 再利用と新設

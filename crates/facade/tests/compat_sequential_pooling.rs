@@ -22,7 +22,7 @@
 //! 実機（CUDA/Metal）非依存のため `#[ignore]` 分離は行わない
 //! （`fandhe_ai::tape()` 既定 CPU 経由）。CUDA／Metal 実機での facade
 //! parity は未実測のまま Mac／GB10 セッションへ申し送り（既存 Pooling
-//! カーネル自体の parity は #1902／#1903 で実測済み。新規カーネルは追加しない）。
+//! カーネル自体の parity は実測済み。新規カーネルは追加しない）。
 
 use fandhe_ai::compat::Sequential;
 use fandhe_ai::optim::{Sgd, SgdConfig};

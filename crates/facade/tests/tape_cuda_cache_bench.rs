@@ -16,8 +16,7 @@
 //!
 //! 受け入れ条件 1 が検証するのは `tape_for(Device::Cuda(_))` の呼び出しコストそのもの
 //! （composition root の結線 + `CudaBackendOps` 経由のキャッシュ効果）で、`backend-cuda` 単体の
-//! API（`CudaDevice::new`／`CudaGemm::new` の直接呼び出し）ではない。
-//! よって `tests/tape_construction.rs` と同じ facade 側 integration test として置く。
+//! API（`CudaDevice::new`／`CudaGemm::new` の直接呼び出し）ではない。よって `tests/tape_construction.rs` と同じ facade 側 integration test として置く。
 //!
 //! # 「cold」をプロセス内で 1 回しか観測できないことについて
 //!

@@ -8,10 +8,10 @@
 //! `api_surface.rs::lbfgs_types_are_reachable_via_facade_only`）。本ファイルは
 //! **`fandhe_ai_autodiff::nn::optim::Lbfgs` を直接 import する内部 import 契約
 //! ファイル**であり（`compat_sequential_optim_ext.rs` と同型）、facade 再エクスポート
-//! のみを使う契約のテストファイルへ混入させない。`compile()`／`fit()` 統合
-//! （`LbfgsConfig` のみを使う facade-only 契約）は `compat_sequential_fit_lbfgs.rs`。
+//! のみを使う契約のテストファイルへ混入させない。
 //! 本ファイルは strong Wolfe line search を使う手動ループの受け入れ裏付けを、
-//! `compat_sequential_fit_lbfgs.rs` は facade `compile()`/`fit()` 経由の
+//! `compat_sequential_fit_lbfgs.rs`（`LbfgsConfig` のみを使う facade-only 契約）は
+//! facade `compile()`/`fit()` 経由の
 //! 固定ステップ（既定 `LbfgsLineSearch::None`）の学習曲線検証を担う。
 //!
 //! **数値判定の規律**: 収束判定は既存様式（最終 loss が初期 loss から

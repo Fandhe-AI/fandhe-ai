@@ -1,6 +1,5 @@
 //! MNIST 形式データで `compile` → `fit` → `evaluate` → `predict` を通し、学習済みモデルを
-//! `save_model` → `load_model` で往復させて出力の bit 一致を確かめる example
-//! （イシュー #4339・#4340・#4341・親 #4338）。
+//! `save_model` → `load_model` で往復させて出力の bit 一致を確かめる example。
 //!
 //! `use` 以降（末尾の `#[cfg(test)]` 項目を除く）は、サイト原稿 `site/examples/mnist-fit.md` へ
 //! 転記するコードの一次ソース。
@@ -33,7 +32,7 @@
 //! - IDX は magic・次元・件数・長さを先に検証し、不正な入力は型付きエラー（`IdxError`）で
 //!   非 0 終了にする。ファイル長にも上限を置き、巨大なヘッダによるメモリ枯渇を防ぐ。
 //! - 学習後、モデルを保存先ディレクトリへ `save_model` し、`load_model` で復元したモデルの
-//!   `predict` 出力が保存前と bit 一致することを確認する（#4341）。最大差を表示し、
+//!   `predict` 出力が保存前と bit 一致することを確認する。最大差を表示し、
 //!   一致しなければ非 0 終了する。
 //! - 保存先は `--save-dir <DIR>` で指定し、省略時はカレントディレクトリ直下の
 //!   `mnist_mlp_model`（[`DEFAULT_SAVE_DIR`]）を使う。値の書き忘れ（`--save-dir --save-dir out` 等）で

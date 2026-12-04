@@ -1,22 +1,17 @@
 //! HF（PyTorch）レイアウトの safetensors state_dict と fandhe
-//! `compat::Sequential::state_dict` レイアウトとの相互変換ロジック
-//! （イシュー #2080・親 #2059）。
+//! `compat::Sequential::state_dict` レイアウトとの相互変換ロジック。
 //!
-//! ## 呼び出し文脈
-//!
-//! `main.rs`（合成チェックポイントの生成に [`to_pytorch_layout`]、ロード側の
-//! 復元に [`from_pytorch_layout`] を使う）と
+//! 変換ロジックの一次ソース。`main.rs`（合成チェックポイントの生成に
+//! [`to_pytorch_layout`]、ロード側の復元に [`from_pytorch_layout`]）と
 //! `crates/facade/tests/interop_safetensors_hf_layout.rs`（`#[path]` で本
-//! ファイルを取り込む統合テスト）の 2 箇所から使う、変換ロジックの一次ソース。
+//! ファイルを取り込む統合テスト）から使う。
 //!
-//! ## 対象アーキテクチャ（スコープ限定）
-//!
-//! `compat::Sequential::new().add_embedding(..).add_transformer_encoder(..)`
+//! 対象は `compat::Sequential::new().add_embedding(..).add_transformer_encoder(..)`
 //! の 2 層構成**限定**。他のレイヤー種別（`Linear` 単体・`Conv2d` 等）や他
 //! アーキテクチャ（GPT-2 `Conv1D` の逆規約・HF BERT の
 //! `attention.self.query.*` 形式等）は対象外（`docs/
 //! huggingface-safetensors-interop-guide.md` §2）。全 HF アーキテクチャへの
-//! 一般化は本イシュー（#2080）のスコープ外。
+//! 一般化はスコープ外（#2080）。
 //!
 //! ## REQ-7 契約（`.claude/rules/deps-policy.md`・
 //! `crates/onnx-interop/src/st_load.rs` モジュール doc と同型）

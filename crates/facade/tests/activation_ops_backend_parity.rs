@@ -322,9 +322,7 @@ fn metal_bit_exact_forward_matches_cpu_reference() {
 
 /// bit 完全一致 backward 3 演算（`hardtanh`／`relu6`／`prelu` 入力勾配）
 /// の CPU／Metal 実機比較。`cpu_bit_exact_backward_matches_naive_
-/// reference` と同じ 3 演算を網羅する（codex-review 指摘・イシュー
-/// #2144 の教訓「代表 1 演算での省略はしない」の横展開。イシュー
-/// #2146）。
+/// reference` と同じ 3 演算を網羅する（代表 1 演算での省略はしない）。
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Metal 実機が必要。docs/perf/logs/activation-ops-2146/README.md 参照"]
@@ -409,8 +407,7 @@ fn metal_req2_forward_matches_cpu_reference() {
 
 /// REQ-2 backward（`mish`／`glu`）・`prelu`（`weight` 勾配）の
 /// CPU／Metal 実機比較。`cpu_req2_backward_matches_naive_reference_
-/// within_tolerance` と同じ 3 セルを網羅する（codex-review 指摘・
-/// イシュー #2144 の教訓の横展開。イシュー #2146）。
+/// within_tolerance` と同じ 3 セルを網羅する。
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Metal 実機が必要。docs/perf/logs/activation-ops-2146/README.md 参照"]
