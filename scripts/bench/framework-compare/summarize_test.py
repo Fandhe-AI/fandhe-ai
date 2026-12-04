@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`summarize.py` の単体テスト（イシュー #970）。
+"""`summarize.py` の単体テスト。
 
 `unittest`（stdlib のみ、追加依存なし）で、合成 JSONL を tempfile に書き
 `summarize.py` の関数を直接呼ぶ。CI（`ci.yml` の `deps-forbidden` ジョブ、
@@ -12,7 +12,7 @@
 - `parity_fail_count > 0` の行は無効表示・GFLOP/s `-`・`--strict` で exit 2。
 - `parity_max_abs_err`/`parity_max_rel_err` が `null`（Python では `None`）の
   行も同様に無効。
-- checksum 突合（イシュー #965）との併記・`--strict` の両立。
+- checksum 突合との併記・`--strict` の両立。
 """
 
 import contextlib
@@ -77,7 +77,7 @@ def _write_jsonl(rows):
 def _train_row(
     framework="fandhe-ai", device="cpu", mode="fresh", median_s=0.01, checksum=0.08, init_s=None
 ):
-    """train タスク（(b)/(b') 節）用の合成行（イシュー #957/#958/#959）。
+    """train タスク（(b)/(b') 節）用の合成行。
 
     `_base_row` は task="gemm" 固定・`gflops` 必須のため train 行には流用
     しない（gemm と train は集計対象列が異なる。summarize.py `Record` 参照）。
@@ -108,7 +108,7 @@ def _train_phases_row(
     median_s=0.001,
     init_s=None,
 ):
-    """train_phases タスク（(b'') 節。イシュー #1009）用の合成行。
+    """train_phases タスク（(b'') 節）用の合成行。
 
     `_train_row` と異なりフィールド集合が異なる（`phase`/`phase_index`
     を持ち `gflops` を持たない。`bench_common::PhaseRecord::to_json_line`
@@ -140,8 +140,8 @@ def _train_phases_group(device="cpu", mode="fresh", init_s=None):
 
     `summarize._TRAIN_PHASES_REQUIRED_PHASES[mode]` の必須 phase 名を
     `phase_index` 0 始まりの連番で全件含める（`_train_phases_validate` の
-    必須 phase 集合・順序・件数チェック — codex-review 指摘・PR #1055 —
-    に対して「有効な group」の基準となるため、producer 側 `PHASE_*` 定数
+    必須 phase 集合・順序・件数チェックに対して「有効な group」の基準となるため、
+    producer 側 `PHASE_*` 定数
     と同じ集合を実プロダクションの一部として合成する）。`step_total` 以外
     の `median_s` は小さめの固定値とし、その和が `step_total` の
     `median_s`（0.01）以下になるよう構成する
@@ -157,7 +157,7 @@ def _train_phases_group(device="cpu", mode="fresh", init_s=None):
 
 
 def _gemm_phases_row(device, size, phase, phase_index, median_s, init_s=0.05):
-    """`gemm_phases` タスク（(a'') 節。イシュー #1182）用の合成行。
+    """`gemm_phases` タスク（(a'') 節）用の合成行。
 
     `_train_phases_row` と同型だが `size` を持ち（gemm は N 別に集計する）
     `mode` は常に "reuse"（`bench-fandhe` の producer 側が reuse のみを
@@ -206,8 +206,7 @@ def _infer_row(
     mode="fresh",
     init_s=None,
 ):
-    """infer タスク（(c)/(c') 節）用の合成行（イシュー #1051 のゲート判定用・
-    イシュー #1217 で reuse 行にも対応）。
+    """infer タスク（(c)/(c') 節）用の合成行（ゲート判定用。reuse 行にも対応）。
 
     `_train_row` と異なり `throughput_per_s` を持ち `gflops` を持たない
     （実データ形状。results/raw/*.jsonl の infer 行を参照）。`mode="reuse"`
@@ -236,7 +235,7 @@ def _infer_row(
 
 
 def _infer_phases_row(device, mode, phase, phase_index, median_s, init_s=0.0002):
-    """`infer_phases` タスク（(c'') 節。イシュー #1217）用の合成行。
+    """`infer_phases` タスク（(c'') 節）用の合成行。
 
     `_gemm_phases_row` と同型だが `mode` が `"fresh"`/`"reuse"` の双方を
     取りうる（`_GEMM_PHASES_REQUIRED_PHASES` は `"reuse"` 固定だが
@@ -288,9 +287,8 @@ class ParityStatusTests(unittest.TestCase):
         self.assertEqual(summarize.parity_status(row), "ok")
 
     def test_partial_missing_keys_is_fail_not_unverified(self):
-        # イシュー #970 PR #978 codex-review P0 指摘3: parity_fail_count
-        # のみが欠落し他 3 キー（parity_total 等）が存在する外部 JSONL は
-        # 旧形式（4 キー全欠損）ではなく部分的な破損・改変とみなし
+        # parity_fail_count のみが欠落し他 3 キー（parity_total 等）が存在する
+        # 外部 JSONL は旧形式（4 キー全欠損）ではなく部分的な破損・改変とみなし、
         # "unverified" ではなく "fail" にする（fail-open 防止）。
         row = _with_parity(_base_row())
         del row["parity_fail_count"]
@@ -333,10 +331,9 @@ class ParityStatusTests(unittest.TestCase):
         del row["parity_total"]
         self.assertEqual(summarize.parity_status(row), "fail")
 
-    # --- イシュー #970 PR #978 codex-review P0 指摘の回帰テスト ---
-    # 型が数値であっても値域・有限性を検証しない実装は、外部 JSONL の
-    # 不正な parity 値を "ok" 判定へ通してしまっていた（fail-open）。
-    # 以下は境界値ごとに fail-closed になることを確認する。
+    # --- 値域・有限性の検証の回帰テスト ---
+    # 型が数値であっても値域・有限性を検証しないと、外部 JSONL の不正な parity 値が
+    # "ok" 判定へ通る（fail-open）。以下は境界値ごとに fail-closed になることを確認する。
 
     def test_negative_fail_count_is_fail(self):
         row = _with_parity(_base_row(), fail_count=-1)
@@ -388,21 +385,18 @@ class ParityStatusTests(unittest.TestCase):
         self.assertEqual(summarize.parity_status(row), "fail")
 
     def test_boundary_fail_count_equals_zero_total_positive_is_ok(self):
-        # 値域検証を追加しても、正当な "ok" ケース（fail_count=0,
+        # 値域検証を入れても、正当な "ok" ケース（fail_count=0,
         # total>0 かつ size*size と一致）が誤って fail 化されない非後退確認。
         # size=1 の正方行列は要素数 1 のため total=1 が正しい期待値になる
-        # （size のデフォルト値 256 のままだと total=1 は期待要素数
-        # 65536 と不一致になり、期待要素数検証〈イシュー #970 PR #978
-        # codex-review P0 指摘2〉により意図的に "fail" 化される）。
+        # （size のデフォルト値 256 のままだと total=1 は期待要素数 65536 と
+        # 不一致になり、期待要素数検証により意図的に "fail" 化される）。
         row = _with_parity(_base_row(size=1), total=1, fail_count=0)
         self.assertEqual(summarize.parity_status(row), "ok")
 
     def test_total_mismatched_with_size_squared_is_fail(self):
-        # イシュー #970 PR #978 codex-review P0 指摘2: parity_total が
-        # GEMM の期待要素数（size*size）と一致しない場合、たとえ
-        # parity_total>0・parity_fail_count<=total であっても「ok」に
-        # してはならない（破損・改変 JSONL が結果の一部しか検証していない
-        # のを見逃さない）。
+        # parity_total が GEMM の期待要素数（size*size）と一致しない場合、
+        # parity_total>0・parity_fail_count<=total であっても「ok」にしてはならない
+        # （破損・改変 JSONL が結果の一部しか検証していないのを見逃さない）。
         row = _with_parity(_base_row(size=256), total=1, fail_count=0)
         self.assertEqual(summarize.parity_status(row), "fail")
 
@@ -413,8 +407,7 @@ class ParityStatusTests(unittest.TestCase):
 
     def test_non_integer_total_is_fail(self):
         # parity_total が整数値でない（例: 65536.5）場合は不正入力として
-        # fail-closed で "fail" にする（イシュー #970 PR #978 codex-review
-        # P0 指摘2: fail_count/total の整数性検証）。
+        # fail-closed で "fail" にする（fail_count/total の整数性検証）。
         row = _with_parity(_base_row(size=256), total=65536.5, fail_count=0)
         self.assertEqual(summarize.parity_status(row), "fail")
 
@@ -422,12 +415,11 @@ class ParityStatusTests(unittest.TestCase):
         row = _with_parity(_base_row(size=256), total=65536, fail_count=0.5)
         self.assertEqual(summarize.parity_status(row), "fail")
 
-    # --- イシュー #970 PR #978 codex-review P0 指摘（巨大整数）の回帰テスト ---
-    # `_is_plain_number` が `int` にも `math.isfinite()` を適用していた
-    # 実装は、桁数の大きい `int`（Python は任意精度）で `float` 変換に
-    # 失敗し `OverflowError` を送出して集計全体が例外終了していた
-    # （fail-closed 契約違反）。以下は例外を送出せず "fail" を返すことを
-    # 確認する非後退テスト。
+    # --- 巨大整数の回帰テスト ---
+    # `_is_plain_number` が `int` にも `math.isfinite()` を適用すると、桁数の大きい
+    # `int`（Python は任意精度）で `float` 変換に失敗し `OverflowError` で集計全体が
+    # 例外終了する（fail-closed 契約違反）。以下は例外を送出せず "fail" を返すことを
+    # 確認する。
 
     def test_huge_parity_total_is_fail_without_exception(self):
         row = _with_parity(_base_row(size=256), total=10**1000, fail_count=0)
@@ -454,8 +446,8 @@ class ParityStatusTests(unittest.TestCase):
 
 
 class ScaledAbsParityStatusTests(unittest.TestCase):
-    """`parity_status` の新 2 キー検証（イシュー #1250。承認済み契約
-    #1241）。新 2 キーがともに欠損の 4 キー行の挙動は `ParityStatusTests`
+    """`parity_status` の新 2 キー検証（承認済み契約 #1241）。
+    新 2 キーがともに欠損の 4 キー行の挙動は `ParityStatusTests`
     が非後退を担保するため、ここでは新契約経路のみを扱う。"""
 
     def test_both_new_keys_present_zero_rescued_is_ok(self):
@@ -515,7 +507,7 @@ class ScaledAbsParityStatusTests(unittest.TestCase):
 
 
 class SafeNumberOverflowTests(unittest.TestCase):
-    """イシュー #959 codex-review 2 巡目 P0 指摘の回帰テスト。
+    """巨大整数を含む外部 JSONL 値の回帰テスト。
 
     `_is_plain_number` は任意精度の `int`（`bool`・`NaN`・`Infinity` 以外は
     有限として許容）を通すため、`10**1000` のような外部 JSONL 由来の巨大
@@ -583,10 +575,9 @@ class GemmParityHelpersTests(unittest.TestCase):
 
 
 class LoadRowsTf32ValidationTests(unittest.TestCase):
-    """`load_rows()` の `tf32` フィールド型検証（イシュー #1042
-    codex-review P0 指摘・PR #1091）。`bool(r.get("tf32", False))` は
+    """`load_rows()` の `tf32` フィールド型検証。`bool(r.get("tf32", False))` は
     文字列 `"false"` 等の非 bool 値も真として誤って受理する fail-open
-    だったため、キー欠損（`False` 扱い）または厳密な `bool` 型のみを
+    になるため、キー欠損（`False` 扱い）または厳密な `bool` 型のみを
     許容し、それ以外は `ValueError` でロード全体を失敗させることを
     検証する。
     """
@@ -600,7 +591,7 @@ class LoadRowsTf32ValidationTests(unittest.TestCase):
         self.assertNotIn("tf32", rows[0])
 
     def test_diag_rows_are_excluded_from_load(self):
-        # イシュー #3680: `diag` キー付き行（診断腕・区間行を含む）は集計から除外。
+        # `diag` キー付き行（診断腕・区間行を含む）は集計から除外。
         rows_in = [
             _base_row(),
             dict(_base_row(), diag="verify_after_loop"),
@@ -649,7 +640,7 @@ class LoadRowsTf32ValidationTests(unittest.TestCase):
 
 
 class LoadRowsMetalSplitKValidationTests(unittest.TestCase):
-    """`load_rows()` の `metal_split_k` フィールド型検証（イシュー #1545。
+    """`load_rows()` の `metal_split_k` フィールド型検証。
     `readout`／`graph` と同型の「キー欠損 = 既定」互換規約を持つ文字列値。
     `"on"`／`"off"` 以外（不正型・不正値）は `ValueError` でロード全体を
     失敗させることを検証する。
@@ -719,11 +710,10 @@ class LoadRowsMetalSplitKValidationTests(unittest.TestCase):
 
 class SectionRenderingTests(unittest.TestCase):
     def test_gemm_row_with_unhashable_size_does_not_raise(self):
-        # イシュー #1051 codex-review 指摘の防御的スイープ（PR #1082）:
         # (a)/(a') 節の size 集合化・`sorted()` も `target_gate` と同じ
-        # `_valid_gate_size` フィルタを適用する。`main()` は `section()`
-        # と `--target` ゲートを同一実行内で呼ぶため、片方だけ防御しても
-        # 不正 size の gemm 行で全体が traceback 停止しうる。
+        # `_valid_gate_size` フィルタを適用する。`main()` は `section()` と `--target`
+        # ゲートを同一実行内で呼ぶため、片方だけ防御しても不正 size の gemm 行で
+        # 全体が traceback 停止しうる。
         rows = [dict(_with_parity(_base_row()), size=["not", "hashable"])]
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
@@ -746,9 +736,8 @@ class SectionRenderingTests(unittest.TestCase):
         self.assertIn("| - |", text)
 
     def test_tf32_section_absent_without_tf32_rows(self):
-        # イシュー #1042: `--tf32` 行が 1 件も無いファイルでは
-        # (a-tf32) 節自体を出力しない（既存ファイルとの表示差分を
-        # 作らない）。
+        # `--tf32` 行が 1 件も無いファイルでは (a-tf32) 節自体を出力しない
+        # （既存ファイルとの表示差分を作らない）。
         rows = [_with_parity(_base_row())]
         lines, *_ = summarize.section("dummy.jsonl", rows)
         self.assertNotIn("(a-tf32)", "\n".join(lines))
@@ -778,10 +767,9 @@ class SectionRenderingTests(unittest.TestCase):
         self.assertIn("無効: 要素誤差超過", text)
 
     def test_tf32_section_lists_fandhe_and_burn_side_by_side(self):
-        # イシュー #1983: bench-fandhe の `--tf32` 結線（#1042 C-2）に
-        # より、fandhe-ai の TF32 行が burn（常時 TF32・`bench-burn` は
-        # cuda gemm 行を tf32:true で記録）・candle（C-1 で既に結線
-        # 済み）と同じ N・同じ (a-tf32) 節に並ぶことを確認する。
+        # bench-fandhe の fandhe-ai の TF32 行が、burn（常時 TF32・`bench-burn` は
+        # cuda gemm 行を tf32:true で記録）・candle と同じ N・同じ (a-tf32) 節に並ぶ
+        # ことを確認する。
         rows = [
             dict(
                 _with_parity(
@@ -825,9 +813,9 @@ class SectionRenderingTests(unittest.TestCase):
         self.assertNotIn("200.0", fp32_section)
 
     def test_tf32_section_burn_rescued_row_is_ok_with_precision_note(self):
-        # イシュー #1987: burn cuda 行（fail_count=0・`PrecisionClass::Tf32`
-        # 〈u=2^-11〉で計算された bound・rescued>0）は `parity_status ==
-        # "ok"` のまま、「要素単位検証」列に精度クラスの救済注記が付く。
+        # burn cuda 行（fail_count=0・`PrecisionClass::Tf32`〈u=2^-11〉で計算された
+        # bound・rescued>0）は `parity_status == "ok"` のまま、「要素単位検証」列に
+        # 精度クラスの救済注記が付く。
         row = dict(
             _with_parity(
                 _base_row(framework="burn", device="cuda", size=256), total=256 * 256
@@ -843,11 +831,10 @@ class SectionRenderingTests(unittest.TestCase):
         self.assertIn("ok（精度クラス TF32〈u=2^-11〉救済 10538 要素）", tf32_section)
 
     def test_tf32_section_burn_legacy_shape_row_is_invalid(self):
-        # #1987 マージ前（0.9.0 正式再計測）に記録された burn cuda 行
-        # （`PrecisionClass::F32` 相当の `u=2^-24` で計算された小さい
-        # bound・救済されず fail_count>0）は引き続き「無効」表示のまま
-        # （実測 JSONL の値を転記。`docs/perf/logs/framework-compare-cuda-
-        # tf32-sweep-1983/results-cuda-0.9.0-2026-09-18.jsonl` N=256 行）。
+        # `PrecisionClass::F32` 相当の `u=2^-24` で計算された小さい bound・救済されず
+        # fail_count>0 の burn cuda 行は「無効」表示のまま（実測 JSONL の値を転記。
+        # `docs/perf/logs/framework-compare-cuda-tf32-sweep-1983/
+        # results-cuda-0.9.0-2026-09-18.jsonl` N=256 行）。
         row = dict(
             _with_parity(
                 _base_row(framework="burn", device="cuda", size=256),
@@ -869,12 +856,10 @@ class SectionRenderingTests(unittest.TestCase):
         self.assertIn("| 無効 |", tf32_section)
 
     def test_tf32_section_unverified_legacy_row_is_not_shown_as_ok(self):
-        # PR #2046 codex-review 指摘（P2）: parity 6 キーが欠損した旧形式
-        # の TF32 GEMM 行（#970 の本フィールド追加前）は
-        # `parity_status(row) == "unverified"` であり、要素単位検証を一度
-        # も受けていない。これを「ok」と表示すると実施されていない検証を
-        # 成功として表示する契約不整合になるため、「未検証（旧形式）」
-        # と明示的に区別して表示する。
+        # parity 6 キーが欠損した旧形式の TF32 GEMM 行は
+        # `parity_status(row) == "unverified"` であり、要素単位検証を一度も受けていない。
+        # 「ok」と表示すると実施されていない検証を成功として表示する契約不整合になる
+        # ため、「未検証（旧形式）」と明示的に区別して表示する。
         row = dict(
             _base_row(framework="burn", device="cuda", size=256),
             tf32=True,
@@ -888,10 +873,9 @@ class SectionRenderingTests(unittest.TestCase):
         self.assertNotIn("| ok |", tf32_section)
 
     def test_fandhe_tf32_row_rescued_is_fail(self):
-        # イシュー #1987: `tf32` の有無に関わらず fandhe-ai 側は
-        # `rescued>0` を "fail" へ倒す（承認スコープ (b-2) の consumer 側
-        # 固定。`parity_status` は既存の framework 分岐を維持するのみで
-        # 精度クラス自体には依存しない）。
+        # `tf32` の有無に関わらず fandhe-ai 側は `rescued>0` を "fail" へ倒す
+        # （承認スコープ (b-2) の consumer 側固定。`parity_status` は既存の framework
+        # 分岐を維持するのみで、精度クラス自体には依存しない）。
         row = dict(
             _with_parity(
                 _base_row(framework="fandhe-ai", device="cuda", size=256), total=256 * 256
@@ -948,9 +932,8 @@ class SectionRenderingTests(unittest.TestCase):
         self.assertIn("checksum 不一致; 要素誤差超過", text)
 
     def test_reuse_table_fail_row_marked_invalid_with_dash_gflops(self):
-        # (a') reuse 表は (a) fresh 表と別の描画コード（`fw_col`/`gflops_col`
-        # の組み立てが独立した分岐）のため、fresh 側のテストとは独立に
-        # 検証する（advisor 指摘: reuse 表の無効行描画は未検証だった）。
+        # (a') reuse 表は (a) fresh 表と別の描画コード（`fw_col`/`gflops_col` の
+        # 組み立てが独立した分岐）のため、fresh 側のテストとは独立に検証する。
         row = _with_parity(_base_row(mode="reuse"), fail_count=2)
         row["init_s"] = 0.01
         rows = [row]
@@ -977,10 +960,10 @@ class SectionRenderingTests(unittest.TestCase):
 
 
 class TrainReuseSectionTests(unittest.TestCase):
-    """(b') train reuse 節の集計（イシュー #957/#958/#959）。"""
+    """(b') train reuse 節の集計。"""
 
     def test_no_train_reuse_rows_omits_section(self):
-        # 旧 JSONL（train fresh のみ、reuse 行なし）では (b') を出力しない
+        # train fresh のみの JSONL（reuse 行なし）では (b') を出力しない
         # （互換維持。モジュール docstring 参照）。
         rows = [_train_row(mode="fresh")]
         lines, *_ = summarize.section("dummy.jsonl", rows)
@@ -1017,10 +1000,9 @@ class TrainReuseSectionTests(unittest.TestCase):
         self.assertIn("| - |", text)  # fresh/reuse 比の "-" 列
 
     def test_reuse_row_with_zero_median_does_not_raise(self):
-        # イシュー #959 codex-review P0 指摘: 外部 JSONL の reuse median_s が
-        # 0 の行で fresh/reuse 比を除算すると ZeroDivisionError で集計全体
-        # が停止していた。0 は無効データとして "計測不正" 表示に倒し、
-        # 例外を送出しないことを確認する。
+        # 外部 JSONL の reuse median_s が 0 の行で fresh/reuse 比を除算すると
+        # ZeroDivisionError で集計全体が停止する。0 は無効データとして "計測不正"
+        # 表示に倒し、例外を送出しないことを確認する。
         rows = [
             _train_row(mode="fresh", median_s=0.02, checksum=0.08054),
             _train_row(mode="reuse", median_s=0.0, checksum=0.08054, init_s=0.005),
@@ -1094,11 +1076,9 @@ class TrainReuseSectionTests(unittest.TestCase):
         self.assertEqual(mismatches_before, mismatches_after)
 
     def test_reuse_row_with_non_numeric_init_s_shows_dash_not_typeerror(self):
-        # イシュー #959 codex-review P0 指摘: init_s が文字列（"bad" 等）
-        # の場合、旧実装は `is not None` のみ検査していたため `fmt_ms`
-        # の比較演算（`s >= 1.0`）で TypeError になり集計全体が停止して
-        # いた。不正値は "-"（未計測相当）に倒し、例外を送出しないことを
-        # 確認する。
+        # init_s が文字列（"bad" 等）の場合、`fmt_ms` の比較演算（`s >= 1.0`）で
+        # TypeError になり集計全体が停止する。不正値は "-"（未計測相当）に倒し、
+        # 例外を送出しないことを確認する。
         rows = [
             _train_row(mode="fresh", median_s=0.02, checksum=0.08054),
             {
@@ -1130,8 +1110,7 @@ class TrainReuseSectionTests(unittest.TestCase):
 
     def test_reuse_row_with_invalid_q1_q3_shows_invalid_value_not_raise(self):
         # q1_s/q3_s も外部 JSONL 由来であり、bool・非有限値・文字列が
-        # 混入しても `fmt_ms` へ渡す前に検証して落ちないことを確認する
-        # （イシュー #959 codex-review P0 指摘）。
+        # 混入しても `fmt_ms` へ渡す前に検証して落ちないことを確認する。
         row = {
             **_train_row(mode="reuse", median_s=0.01, checksum=0.08054),
             "q1_s": float("nan"),
@@ -1143,11 +1122,9 @@ class TrainReuseSectionTests(unittest.TestCase):
         self.assertIn("無効な値", text)
 
     def test_reuse_row_with_bool_checksum_marked_unverifiable_not_raise(self):
-        # checksum（最終 loss）に bool が混入すると `int` のサブクラスの
-        # ため型検査だけでは通過し、`f"{x:.6f}"` 自体は成立するが数値として
-        # 無意味な突合になる。`_safe_finite_number` で弾き「突合不能
-        # （無効値）」表示に倒すことを確認する（イシュー #959 codex-review
-        # P0 指摘）。
+        # checksum（最終 loss）に bool が混入すると `int` のサブクラスのため型検査
+        # だけでは通過し、`f"{x:.6f}"` 自体は成立するが数値として無意味な突合になる。
+        # `_safe_finite_number` で弾き「突合不能（無効値）」表示に倒すことを確認する。
         rows = [
             _train_row(mode="fresh", median_s=0.02, checksum=0.08054),
             {
@@ -1170,9 +1147,8 @@ class TrainReuseSectionTests(unittest.TestCase):
         text = "\n".join(lines)
         self.assertIn("突合不能（無効値）", text)
 
-    # 以下、イシュー #959 codex-review P1 指摘の回帰テスト: `section()` の
-    # 戻り値（5-tuple 目・has_train_reuse_invalid）が表示上の「無効」判定
-    # と一致することを確認する。
+    # 以下は `section()` の戻り値（5-tuple 目・has_train_reuse_invalid）が
+    # 表示上の「無効」判定と一致することの回帰テスト。
 
     def test_section_flags_train_reuse_checksum_mismatch_as_invalid(self):
         rows = [
@@ -1212,16 +1188,15 @@ class TrainReuseSectionTests(unittest.TestCase):
         # と同じ位置づけ）。init_s は本節が計測する必須フィールドのため
         # 有効値を明示し、「fresh 欠落」のみを分離検証する（init_s 欠損の
         # 検証は下の `test_section_flags_train_reuse_missing_init_s_as_invalid`
-        # に分離。イシュー #959 codex-review 2 巡目 P0 指摘）。
+        # に分離）。
         rows = [_train_row(mode="reuse", median_s=0.01, checksum=0.08054, init_s=0.005)]
         *_, has_train_reuse_invalid, _, _, _, _ = summarize.section("dummy.jsonl", rows)
         self.assertFalse(has_train_reuse_invalid)
 
     def test_section_flags_train_reuse_missing_init_s_as_invalid(self):
-        # イシュー #959 codex-review 2 巡目 P0 指摘: reuse 行の init_s は
-        # 本節（(b')）が計測する初期化コストの主対象であり必須フィールド
-        # だが、旧実装は表示列（"-"）にのみ反映し `has_train_reuse_invalid`
-        # へ反映していなかったため `--strict` が fail-open だった。
+        # reuse 行の init_s は本節（(b')）が計測する初期化コストの主対象であり
+        # 必須フィールドのため、欠損は表示列（"-"）だけでなく
+        # `has_train_reuse_invalid` へも反映する（`--strict` の fail-open 防止）。
         rows = [_train_row(mode="reuse", median_s=0.01, checksum=0.08054, init_s=None)]
         *_, has_train_reuse_invalid, _, _, _, _ = summarize.section("dummy.jsonl", rows)
         self.assertTrue(has_train_reuse_invalid)
@@ -1232,13 +1207,11 @@ class TrainReuseSectionTests(unittest.TestCase):
         self.assertTrue(has_train_reuse_invalid)
 
     def test_section_flags_train_reuse_invalid_fresh_median_as_invalid(self):
-        # イシュー #959 codex-review 2 巡目 P0 指摘: fresh 行自体は存在する
-        # のに fresh 側 median_s（fresh/reuse 比の算出に使う値）が不正
-        # （NaN 等）な場合、表示は「計測不正」になるだけで
-        # `has_train_reuse_invalid` に反映されておらず `--strict` が
-        # fail-open だった。fresh 行が存在しない「突合不能」（上の
-        # `test_section_does_not_flag_train_reuse_row_without_fresh`）とは
-        # 区別する。
+        # fresh 行自体は存在するのに fresh 側 median_s（fresh/reuse 比の算出に使う値）
+        # が不正（NaN 等）な場合、表示の「計測不正」だけでなく
+        # `has_train_reuse_invalid` にも反映する（`--strict` の fail-open 防止）。
+        # fresh 行が存在しない「突合不能」（上の
+        # `test_section_does_not_flag_train_reuse_row_without_fresh`）とは区別する。
         rows = [
             _train_row(mode="fresh", median_s=float("nan"), checksum=0.08054),
             _train_row(mode="reuse", median_s=0.01, checksum=0.08054, init_s=0.005),
@@ -1248,8 +1221,7 @@ class TrainReuseSectionTests(unittest.TestCase):
 
     def test_main_strict_exit_code_reflects_train_reuse_missing_init_s(self):
         # `has_train_reuse_invalid` の反映が `--strict` の終了コードまで
-        # 一貫していることを固定する回帰テスト（イシュー #959 codex-review
-        # 2 巡目 P0 指摘）。
+        # 一貫していることを固定する回帰テスト。
         path = _write_jsonl(
             [
                 _with_parity(_base_row()),
@@ -1285,13 +1257,9 @@ class TrainReuseSectionTests(unittest.TestCase):
         self.assertNotIn("計測不正", b_prime_row)
 
     def test_main_strict_exit_code_reflects_train_reuse_mismatch(self):
-        # イシュー #959 codex-review P1 指摘: train reuse (b') の最終 loss
-        # 不一致は表示上「無効」判定されるにもかかわらず `section()` の
-        # 戻り値（4-tuple）に反映されておらず、`--strict` が fail-open
-        # （終了コード 0 のまま）だった。fail-closed（終了コード 2）に
-        # 修正し、本テストもその挙動を固定する（旧テスト名
-        # `test_main_strict_exit_code_unaffected_by_train_reuse_rows` は
-        # fail-open を固定していたため置き換え）。
+        # train reuse (b') の最終 loss 不一致は表示上「無効」判定されるため、
+        # `section()` の戻り値（4-tuple）にも反映し、`--strict` を fail-closed
+        # （終了コード 2）にする。
         path = _write_jsonl(
             [
                 _with_parity(_base_row()),
@@ -1319,7 +1287,7 @@ class TrainReuseSectionTests(unittest.TestCase):
         # のため有効値を明示し、「fresh 欠落」のみを分離検証する（init_s
         # 欠損側の --strict 回帰は
         # `test_main_strict_exit_code_reflects_train_reuse_missing_init_s`
-        # に分離。イシュー #959 codex-review 2 巡目 P0 指摘）。
+        # に分離）。
         path = _write_jsonl(
             [
                 _with_parity(_base_row()),
@@ -1339,10 +1307,10 @@ class TrainReuseSectionTests(unittest.TestCase):
 
 
 class TrainPhasesSectionTests(unittest.TestCase):
-    """(b'') train_phases 節の集計（イシュー #1009）。"""
+    """(b'') train_phases 節の集計。"""
 
     def test_no_train_phases_rows_omits_section(self):
-        # 旧 JSONL（train_phases 行なし）では (b'') を出力しない
+        # train_phases 行なしの JSONL では (b'') を出力しない
         # （(a')/(b') と同じ互換維持方針）。
         rows = [_train_row(mode="fresh")]
         lines, *_ = summarize.section("dummy.jsonl", rows)
@@ -1379,12 +1347,11 @@ class TrainPhasesSectionTests(unittest.TestCase):
         self.assertTrue(has_train_phases_invalid)
         self.assertIn("step_total", buf.getvalue())
 
-    # イシュー #1010: sub-100 ns 区間（`tape_build` 等）は、9 桁固定小数
-    # シリアライズ自体は ns 単位を表現できるため丸まらないが、計時クロック
-    # の分解能未満の標本では連続する `Instant::now()` が同一時刻を返し
-    # median_s/q1_s/q3_s が 0.0 と計測されることがある。
-    # `_safe_phase_time_s` は phase 行（`step_total` を除く）に限りこれを
-    # 妥当な下限として許容し、`--strict` を誤って落とさない
+    # sub-100 ns 区間（`tape_build` 等）は、9 桁固定小数シリアライズ自体は
+    # ns 単位を表現できるため丸まらないが、計時クロックの分解能未満の標本では
+    # 連続する `Instant::now()` が同一時刻を返し median_s/q1_s/q3_s が 0.0 と
+    # 計測されることがある。`_safe_phase_time_s` は phase 行（`step_total` を除く）に
+    # 限りこれを妥当な下限として許容し、`--strict` を誤って落とさない
     # （`_safe_phase_time_s` docstring 参照）。
 
     def test_phase_zero_median_is_valid_and_strict_passes(self):
@@ -1455,11 +1422,9 @@ class TrainPhasesSectionTests(unittest.TestCase):
         self.assertIsNone(summarize._safe_phase_time_s(10**1000))
 
     def test_missing_required_non_step_total_phase_is_invalid(self):
-        # codex-review 指摘（PR #1055）: `backward` 等の必須 phase 行が
-        # 欠落していても `step_total` 行さえ残っていれば修正前は有効判定
-        # されていた（`_train_phases_validate` が `step_total` の存在のみ
-        # を検証していたため）。`phase_index` を詰め直さず欠番のまま残す
-        # ことで、mode ごとの必須 phase 集合・順序チェックが単独で欠落を
+        # `backward` 等の必須 phase 行が欠落していても `step_total` 行さえ残っていれば
+        # 有効判定される、という誤りを防ぐ。`phase_index` を詰め直さず欠番のまま
+        # 残すことで、mode ごとの必須 phase 集合・順序チェックが単独で欠落を
         # 検出できることを固定する。
         rows = [r for r in _train_phases_group(mode="fresh") if r["phase"] != "backward"]
         buf = io.StringIO()
@@ -1518,7 +1483,7 @@ class TrainPhasesSectionTests(unittest.TestCase):
     def test_phase_with_markdown_injection_chars_is_invalid(self):
         # producer 契約は `[a-z0-9_]+`（`bench_common::validate_phase_name`）。
         # 非空文字列チェックのみでは改行・`|` を含む値が検証を素通りし表へ
-        # 無加工出力される（codex-review 指摘・PR #1055）。
+        # 無加工出力される。
         rows = _train_phases_group()
         rows[0] = dict(rows[0])
         rows[0]["phase"] = "tape_build|injected\n# hijacked heading"
@@ -1533,7 +1498,7 @@ class TrainPhasesSectionTests(unittest.TestCase):
     def test_unhashable_device_does_not_raise(self):
         # `device`/`mode` は外部 JSONL 由来のためグループ化キーへ使う前に
         # 型検証する。配列等の unhashable な値をそのまま辞書キーにすると
-        # `TypeError` で集計全体が例外終了する（codex-review 指摘・PR #1055）。
+        # `TypeError` で集計全体が例外終了する。
         rows = _train_phases_group()
         rows[0] = dict(rows[0])
         rows[0]["device"] = ["cpu"]
@@ -1554,9 +1519,8 @@ class TrainPhasesSectionTests(unittest.TestCase):
         self.assertIn("(b'')", "\n".join(lines))
 
     def test_duplicate_phase_name_with_distinct_index_is_invalid(self):
-        # phase_index が別々でも同じ phase 名（"step_total"）を混入させると、
-        # 修正前は最初の行だけが分母として無検証に採用されていた
-        # （codex-review 指摘・PR #1055）。
+        # phase_index が別々でも同じ phase 名（"step_total"）を混入させた場合、
+        # 最初の行だけが分母として無検証に採用されないことを確認する。
         rows = _train_phases_group()
         extra = dict(rows[-1])  # 2 つ目の "step_total"（phase_index だけ変える）
         extra["phase_index"] = max(r["phase_index"] for r in rows) + 1
@@ -1607,14 +1571,11 @@ class TrainPhasesSectionTests(unittest.TestCase):
         self.assertIn("100% を超過", "\n".join(lines))
 
     def test_managed_group_does_not_invalidate_normal_group(self):
-        # イシュー #1353（github-actions レビュー指摘・2 巡目）:
-        # `_train_phases_groups` が `managed` を区別しないと、`managed:true`
-        # の train_phases 行が正常な device-only グループと同一
-        # `(device, mode)` へ混在し、`_train_phases_validate` の
-        # `phase_index`/`phase` 名重複検査を誤って発火させ、正常な行まで
-        # 無効化されてしまう。同一 `(device="cuda", mode="fresh")` の
-        # 正常グループと managed グループを混在させても、正常グループが
-        # 無効化されないことを確認する。
+        # `_train_phases_groups` は `managed` を区別する。区別しないと `managed:true`
+        # の train_phases 行が正常な device-only グループと同一 `(device, mode)` へ混在し、
+        # `_train_phases_validate` の `phase_index`/`phase` 名重複検査が発火して
+        # 正常な行まで無効化される。同一 `(device="cuda", mode="fresh")` の正常グループと
+        # managed グループを混在させても、正常グループが無効化されないことを確認する。
         normal_group = _train_phases_group(device="cuda", mode="fresh")
         managed_group = []
         for r in _train_phases_group(device="cuda", mode="fresh"):
@@ -1679,12 +1640,12 @@ class TrainPhasesSectionTests(unittest.TestCase):
 
 
 class GemmPhasesSectionTests(unittest.TestCase):
-    """(a'') gemm_phases 節の集計（イシュー #1182）。`TrainPhasesSectionTests`
+    """(a'') gemm_phases 節の集計。`TrainPhasesSectionTests`
     と同型のテスト群。
     """
 
     def test_no_gemm_phases_rows_omits_section(self):
-        # 旧 JSONL（gemm_phases 行なし）では (a'') を出力しない
+        # gemm_phases 行なしの JSONL では (a'') を出力しない
         # （`_train_phases_group` テストと同じ互換維持方針）。
         rows = [_with_parity(_base_row())]
         lines, *_ = summarize.section("dummy.jsonl", rows)
@@ -1713,17 +1674,12 @@ class GemmPhasesSectionTests(unittest.TestCase):
         self.assertIn("初期化(init_s): 123.000 ms", text)
 
     def test_multiple_runs_same_device_mode_size_are_not_flagged_as_duplicates(self):
-        # Cursor Bugbot 指摘（イシュー #1182・PR #1195）: producer
-        # （`bench-fandhe`）は実行識別子を出力しないため、同一
-        # (device, mode, size) に対しハーネスを複数回実行した結果を
-        # そのまま 1 つの raw JSONL へ追記すると `phase_index` 列
-        # （各回とも 0 始まり）が同一グループへ混在する
+        # producer（`bench-fandhe`）は実行識別子を出力しないため、同一
+        # (device, mode, size) に対しハーネスを複数回実行した結果を 1 つの raw JSONL へ
+        # 追記すると `phase_index` 列（各回とも 0 始まり）が同一グループへ混在する
         # （実例: `results/raw/results-dgx-gemm-phases-0.6.0-extra.jsonl`）。
-        # `_gemm_phases_split_runs` による実行単位分割前は、2 回目以降の
-        # 行がすべて「phase_index が重複」＝無効データと誤判定され
-        # `--strict` が exit 2 になっていた。分割後は各実行が独立に
-        # 検証されて有効データのまま複数の run 表として表示されることを
-        # 固定する。
+        # `_gemm_phases_split_runs` が実行単位に分割し、各実行が独立に検証されて
+        # 有効データのまま複数の run 表として表示されることを固定する。
         rows = (
             _gemm_phases_group(device="cuda", size=1024)
             + _gemm_phases_group(device="cuda", size=1024)
@@ -1742,17 +1698,12 @@ class GemmPhasesSectionTests(unittest.TestCase):
             self.assertIn(f"CUDA / reuse / N=1024 / {run_label}", text)
 
     def test_malformed_duplicate_index_does_not_reconstruct_as_valid_runs(self):
-        # codex-review 指摘（P0。PR #1195）: 旧 `_gemm_phases_split_runs`
-        # は `phase_index` の再出現を無条件に run 境界とみなしていたため、
-        # 完全な run（0..4）の直後に重複した末尾 index（4）と不完全な
-        # 残り（0..3）が続く壊れた入力を、最初の正常 run と
-        # 「4,0,1,2,3」（ソート後は完全な 0..4 に見える）という
-        # 2 つの「正常な」run に誤って再構成し、両方が
-        # `_gemm_phases_validate` を通過してしまっていた（`--strict` の
-        # fail-open）。本テストは同じ壊れた入力（[0,1,2,3,4,4,0,1,2,3]）
-        # を渡し、修正後は run 分割されず 1 run のまま
-        # `phase_index` 重複としてエラーになる（fail-closed）ことを固定
-        # する。
+        # `_gemm_phases_split_runs` は `phase_index` の再出現を無条件には run 境界と
+        # みなさない。完全な run（0..4）の直後に重複した末尾 index（4）と不完全な
+        # 残り（0..3）が続く壊れた入力（[0,1,2,3,4,4,0,1,2,3]）を、2 つの
+        # 「正常な」run に再構成して両方が `_gemm_phases_validate` を通過すると
+        # `--strict` の fail-open になる。この入力は run 分割されず 1 run のまま
+        # `phase_index` 重複としてエラーになる（fail-closed）ことを固定する。
         phases = summarize._GEMM_PHASES_REQUIRED_PHASES["reuse"]
         indices = [0, 1, 2, 3, 4, 4, 0, 1, 2, 3]
         rows = [
@@ -1773,9 +1724,8 @@ class GemmPhasesSectionTests(unittest.TestCase):
         self.assertNotIn("run 2/2", text)
 
     def test_single_run_header_has_no_run_suffix(self):
-        # run が 1 件のみの場合は従来どおりヘッダーに run 番号を付けない
-        # （既存 JSONL・`test_valid_group_renders_table_in_phase_index_order`
-        # との表示互換を維持する）。
+        # run が 1 件のみの場合はヘッダーに run 番号を付けない
+        # （`test_valid_group_renders_table_in_phase_index_order` との表示互換）。
         rows = _gemm_phases_group(device="cuda", size=1024)
         lines, *_ = summarize.section("dummy.jsonl", rows)
         text = "\n".join(lines)
@@ -1808,9 +1758,8 @@ class GemmPhasesSectionTests(unittest.TestCase):
         self.assertTrue(has_gemm_phases_invalid)
 
     def test_gemm_phases_does_not_affect_gemm_section(self):
-        # イシュー #1182: `gemm_phases` 行の追加が既存 (a) GEMM 節・
-        # checksum 突合・parity 集計（`task == "gemm"` のみ読む）に一切
-        # 影響しないことを固定する。
+        # `gemm_phases` 行の存在が既存 (a) GEMM 節・checksum 突合・parity 集計
+        # （`task == "gemm"` のみ読む）に一切影響しないことを固定する。
         gemm_rows = [_with_parity(_base_row())]
         phases_rows = _gemm_phases_group(device="cpu", size=64)
         lines, has_checksum_mismatch, has_parity_failure, *_ = summarize.section(
@@ -1824,7 +1773,7 @@ class GemmPhasesSectionTests(unittest.TestCase):
 
 
 class InferReuseSectionTests(unittest.TestCase):
-    """(c') infer reuse 節の集計（イシュー #1217）。`TrainReuseSectionTests`
+    """(c') infer reuse 節の集計。`TrainReuseSectionTests`
     と同型の検証を `_reuse_row_invalid_reason` の一般化（train/infer 共通
     ロジック）に対して行う。
     """
@@ -1845,9 +1794,8 @@ class InferReuseSectionTests(unittest.TestCase):
         self.assertIn("(c')", text)
         self.assertIn("20.000 ms", text)  # init_s=0.02 の fmt_ms 表示
         self.assertIn("2.00 倍", text)  # fresh 0.001 / reuse 0.0005
-        # (c') 表の行（size 列追加後は 11 列＝"|" 12 個）を fresh 表
-        # (c. 6 列＝"|" 7 個) と区別する（codex-review P2 指摘・PR #1229:
-        # size 列を追加し異なるバッチサイズを区別できるようにした）。
+        # (c') 表の行（size 列を含む 11 列＝"|" 12 個）を fresh 表
+        # (c. 6 列＝"|" 7 個) と区別する（size 列で異なるバッチサイズを区別する）。
         c_prime_row = next(
             line for line in lines if line.startswith("| cpu |") and line.count("|") == 12
         )
@@ -1898,12 +1846,9 @@ class InferReuseSectionTests(unittest.TestCase):
         self.assertFalse(has_infer_reuse_invalid)
 
     def test_section_flags_infer_reuse_row_with_invalid_checksum_without_fresh(self):
-        # codex-review P0 指摘（PR #1229）: fresh 行が存在しない場合でも
-        # reuse 自身の checksum が非数値・NaN・Infinity 等で不正なら、
-        # fresh の有無と独立に無効判定に含めなければならない。旧実装は
-        # `if fresh:` 分岐の内側でしか checksum を検証しておらず、fresh
-        # 欠落時は checksum が不正でも `has_infer_reuse_invalid` が
-        # false のまま `--strict` を通過していた。
+        # fresh 行が存在しない場合でも、reuse 自身の checksum が非数値・NaN・Infinity 等
+        # で不正なら、fresh の有無と独立に無効判定に含めなければならない
+        # （`has_infer_reuse_invalid` が false のままだと `--strict` を通過する）。
         rows = [_infer_row(mode="reuse", checksum=float("nan"), init_s=0.02)]
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
@@ -1913,12 +1858,10 @@ class InferReuseSectionTests(unittest.TestCase):
         self.assertIn("無効: checksum が不正な値", text)
 
     def test_section_flags_duplicate_infer_reuse_rows_as_invalid(self):
-        # codex-review P0 指摘（PR #1229）: `get()` は同一キー
-        # （framework/task/device/mode）に一致する最初の 1 行だけを返す
-        # ため、正常な reuse 行の後に checksum 不一致の壊れた reuse 行が
-        # 続いても後続行は一切検証されず `--strict` が不正データを通して
-        # いた。同一キーの重複自体を無効条件に含める（`_pick_row_for_gate`
-        # の重複キー検出と同じ fail-closed 方針）。
+        # `get()` は同一キー（framework/task/device/mode）に一致する最初の 1 行だけを
+        # 返すため、正常な reuse 行の後に checksum 不一致の壊れた reuse 行が続いても
+        # 後続行は検証されず `--strict` が不正データを通す。同一キーの重複自体を
+        # 無効条件に含める（`_pick_row_for_gate` の重複キー検出と同じ fail-closed 方針）。
         rows = [
             _infer_row(mode="fresh", checksum=13.9),
             _infer_row(mode="reuse", median_s=0.0005, checksum=13.9, init_s=0.02),
@@ -1928,12 +1871,9 @@ class InferReuseSectionTests(unittest.TestCase):
         self.assertTrue(has_infer_reuse_invalid)
 
     def test_section_does_not_flag_different_size_infer_reuse_rows_as_duplicate(self):
-        # codex-review P2 指摘（PR #1229 4 巡目）: reuse_matches/
-        # fresh_matches が size を区別せずキー化していたため、同一
-        # framework/device に size=64 と size=128 の正常な計測が各 1 件
-        # あるだけで「重複キー」と誤判定され `--strict` が正常データを
-        # 不正データとして弾いてしまっていた。size ごとに独立してキー化
-        # した後は、両 size とも正常なら無効判定されないことを確認する。
+        # reuse_matches/fresh_matches は size ごとに独立してキー化する。
+        # 同一 framework/device に size=64 と size=128 の正常な計測が各 1 件あるだけで
+        # 「重複キー」と判定されないこと（両 size とも正常なら無効判定されない）を確認する。
         rows = [
             dict(_infer_row(mode="fresh", checksum=1.0), size=64),
             dict(
@@ -1969,14 +1909,11 @@ class InferReuseSectionTests(unittest.TestCase):
         self.assertTrue(has_infer_reuse_invalid)
 
     def test_managed_reuse_row_does_not_trigger_false_duplicate(self):
-        # イシュー #1353（github-actions レビュー指摘）: `--managed` A/B
-        # 計測（`run_ab_managed_cuda.sh`）が出力する JSONL には同一
-        # framework/task/device/size/mode の行が `managed:true`（on）／
-        # `managed` キー欠損（off）で交互に混在する。(c') 節の集計が
-        # managed 行を除外せず通常行と同一グループへ混ぜると、正常な
-        # 2 行（off・on）が「重複キー」と誤判定され `--strict` を
-        # 誤って失敗させる。managed:true 行を除外すれば off 単独では
-        # 重複にならないことを確認する。
+        # `--managed` A/B 計測（`run_ab_managed_cuda.sh`）が出力する JSONL には同一
+        # framework/task/device/size/mode の行が `managed:true`（on）／`managed` キー欠損
+        # （off）で交互に混在する。(c') 節の集計は managed 行を除外する。除外しないと
+        # 正常な 2 行（off・on）が「重複キー」と判定され `--strict` が誤って失敗する。
+        # managed:true 行を除外すれば off 単独では重複にならないことを確認する。
         rows = [
             dict(_infer_row(mode="fresh", checksum=1.0), size=64),
             dict(
@@ -2017,14 +1954,11 @@ class InferReuseSectionTests(unittest.TestCase):
         self.assertIn("一致", text)
 
     def test_graph_fresh_row_is_excluded_from_infer_reuse_checksum_match(self):
-        # イシュー #1350（PR #1425 fix-up・Cursor Bugbot Medium 指摘）:
-        # (c') 節の fresh 側突合（`all_reuse_for_fw`／`fresh_matches`）は
-        # managed:true 行の除外（`test_managed_fresh_row_is_excluded_
-        # from_reuse_checksum_match` 参照）はあったが `graph` キーを持つ
-        # 行の除外が抜けていた。fresh 側に graph 行（checksum 不一致）が
-        # 混在していても、reuse 側（graph なし）の突合先として誤って
-        # 選ばれない（「同一 size の fresh 行が複数」で判定不能に化けない）
-        # ことを確認する。
+        # (c') 節の fresh 側突合（`all_reuse_for_fw`／`fresh_matches`）は managed:true 行
+        # （`test_managed_fresh_row_is_excluded_from_reuse_checksum_match` 参照）と
+        # `graph` キーを持つ行を除外する。fresh 側に graph 行（checksum 不一致）が
+        # 混在していても、reuse 側（graph なし）の突合先として誤って選ばれない
+        # （「同一 size の fresh 行が複数」で判定不能に化けない）ことを確認する。
         rows = [
             dict(
                 _infer_row(mode="fresh", checksum=999.0),
@@ -2059,9 +1993,8 @@ class InferReuseSectionTests(unittest.TestCase):
         self.assertIn("(c')", text)
 
     def test_pick_row_for_gate_prefers_infer_reuse(self):
-        # `_pick_row_for_gate` は gemm/train と同様 infer でも reuse を
-        # 優先する（イシュー #1217 でモードループ自体は変更していない
-        # ため、reuse 行の存在だけで自然に優先される想定を固定する）。
+        # `_pick_row_for_gate` は gemm/train と同様 infer でも reuse を優先する
+        # （reuse 行の存在だけで自然に優先される想定を固定する）。
         rows = [
             _infer_row(mode="fresh", median_s=0.001, checksum=13.9),
             _infer_row(mode="reuse", median_s=0.0004, checksum=13.9, init_s=0.02),
@@ -2075,14 +2008,11 @@ class InferReuseSectionTests(unittest.TestCase):
         self.assertFalse(used_tf32)
 
     def test_section_flags_duplicate_infer_fresh_rows_as_invalid(self):
-        # codex-review P0 指摘（PR #1229 3 巡目）: fresh 側の取得に
-        # `get()`（最初に一致した行だけを返す）を使っていたため、同一
-        # キー（framework/task/device/mode）の fresh 行が複数存在すると
-        # 先頭の 1 行だけが reuse と突合され、残りの不一致な fresh 行が
-        # 握りつぶされていた。checksum が一致する fresh 行を先頭、不一致
-        # な fresh 行を 2 番目に置いても「一致」側へすり抜けず無効判定に
-        # なることを確認する（`_reuse_row_invalid_reason` の同種検証と
-        # 揃える）。
+        # fresh 側の取得に `get()`（最初に一致した行だけを返す）を使うと、同一キー
+        # （framework/task/device/mode）の fresh 行が複数存在するとき先頭の 1 行だけが
+        # reuse と突合され、残りの不一致な fresh 行が握りつぶされる。checksum が一致する
+        # fresh 行を先頭、不一致な fresh 行を 2 番目に置いても「一致」側へすり抜けず
+        # 無効判定になることを確認する（`_reuse_row_invalid_reason` の同種検証と揃える）。
         rows = [
             _infer_row(mode="fresh", checksum=13.9, median_s=0.001),
             _infer_row(mode="fresh", checksum=999.0, median_s=0.0011),
@@ -2092,13 +2022,10 @@ class InferReuseSectionTests(unittest.TestCase):
         self.assertTrue(has_infer_reuse_invalid)
 
     def test_target_gate_infer_reuse_invalid_checksum_without_fresh_is_undeterminable(self):
-        # codex-review P0 指摘（PR #1229 3 巡目）: `_reuse_row_invalid_
-        # reason`（`target_gate` が `_gate_row_invalid_reason` 経由で
-        # infer reuse 行の有効性判定に使う）は、fresh 行が存在しない
-        # 場合に checksum 検証前に `None`（有効）を返していたため、
-        # checksum が不正な reuse 行と正常な target（candle）行を
-        # 組み合わせると「達成」と誤判定していた。fresh 欠落時も
-        # reuse 自身の checksum を検証し判定不能へ倒すことを確認する。
+        # `_reuse_row_invalid_reason`（`target_gate` が `_gate_row_invalid_reason` 経由で
+        # infer reuse 行の有効性判定に使う）は、fresh 行が存在しない場合も reuse 自身の
+        # checksum を検証する。検証しないと、checksum が不正な reuse 行と正常な target
+        # （candle）行の組み合わせが「達成」と誤判定される。判定不能へ倒すことを確認する。
         rows = [
             _infer_row(
                 framework="fandhe-ai",
@@ -2116,7 +2043,7 @@ class InferReuseSectionTests(unittest.TestCase):
 
 
 class InferPhasesSectionTests(unittest.TestCase):
-    """(c'') infer_phases 節の集計（イシュー #1217）。`GemmPhasesSectionTests`
+    """(c'') infer_phases 節の集計。`GemmPhasesSectionTests`
     と同型の検証を `(mode, device_class)` ごとに異なる必須 phase 集合へ
     適用する。
     """
@@ -2187,12 +2114,10 @@ class InferPhasesSectionTests(unittest.TestCase):
         self.assertTrue(has_infer_phases_invalid)
 
     def test_phase_index_non_contiguous_offset_is_invalid(self):
-        # codex-review P2 指摘（PR #1229）: `phase_index` の相対順序（名前の
-        # 並び順）が `required` と一致していても、実際の値が 0 始まりの
-        # 連番（`range(len(required))`）でなければ不正とみなす。旧実装は
-        # `actual_order`（sorted(keyed) で並べた名前列）のみを見ており、
-        # phase_index に 10,11,12,... のような一律オフセットが入っていても
-        # 名前の相対順序さえ保たれていれば誤って有効判定していた。
+        # `phase_index` の相対順序（名前の並び順）が `required` と一致していても、
+        # 実際の値が 0 始まりの連番（`range(len(required))`）でなければ不正とみなす。
+        # phase_index に 10,11,12,... のような一律オフセットが入っているデータを
+        # 有効判定してはならない。
         rows = [dict(r) for r in _infer_phases_group(device="cpu", mode="fresh")]
         for r in rows:
             r["phase_index"] += 10
@@ -2203,9 +2128,8 @@ class InferPhasesSectionTests(unittest.TestCase):
         self.assertIn("0 始まり連番でない", buf.getvalue())
 
     def test_infer_phases_does_not_affect_infer_section(self):
-        # イシュー #1217: `infer_phases` 行の追加が既存 (c)/(c') 節・
-        # ゲート判定（`task == "infer"` のみ読む）に一切影響しないことを
-        # 固定する（`_gemm_phases_section` と同型の独立性テスト）。
+        # `infer_phases` 行の存在が既存 (c)/(c') 節・ゲート判定（`task == "infer"` のみ
+        # 読む）に一切影響しないことを固定する（`_gemm_phases_section` と同型の独立性テスト）。
         infer_rows = [_infer_row(mode="fresh")]
         phases_rows = _infer_phases_group(device="cpu", mode="fresh")
         lines, *_ = summarize.section("dummy.jsonl", infer_rows + phases_rows)
@@ -2255,9 +2179,8 @@ class MainStrictExitCodeTests(unittest.TestCase):
             os.unlink(path)
 
     def test_old_format_exits_nonzero_with_strict(self):
-        # 旧形式（parity キー欠損）行は要素単位検証を一度も受けていない
-        # ため、--strict では checksum 不一致・要素誤差超過と同様に
-        # 拒否対象とする（codex-review PR #978 P1 指摘。イシュー #970）。
+        # 旧形式（parity キー欠損）行は要素単位検証を一度も受けていないため、
+        # --strict では checksum 不一致・要素誤差超過と同様に拒否対象とする。
         path = _write_jsonl([_base_row()])
         try:
             code, _, err = self._run_main(path, strict=True)
@@ -2276,7 +2199,7 @@ class MainStrictExitCodeTests(unittest.TestCase):
 
 
 class TargetGateTests(unittest.TestCase):
-    """`target_gate`/`target_gate_section`（イシュー #1051）の判定規則。"""
+    """`target_gate`/`target_gate_section` の判定規則。"""
 
     def test_gemm_reuse_preferred_over_fresh_and_achieved(self):
         # fandhe-ai に reuse 行がある場合は reuse 側の中央値を使う
@@ -2298,10 +2221,9 @@ class TargetGateTests(unittest.TestCase):
         self.assertAlmostEqual(rec["ratio"], 2.0)
 
     def test_tf32_optin_row_excluded_from_gate(self):
-        # イシュー #1042: 同一 size に TF32 opt-in 行（10 倍高速。もし
-        # 誤って拾われれば ratio ≈ 10.0 になる）と FP32 行（等速）が同居
-        # する場合、`target_gate` は FP32 行のみを使う（fail-open 防止。
-        # `_pick_row_for_gate`/`get()` の tf32 除外フィルタ参照）。
+        # 同一 size に TF32 opt-in 行（10 倍高速。誤って拾われれば ratio ≈ 10.0 になる）と
+        # FP32 行（等速）が同居する場合、`target_gate` は FP32 行のみを使う
+        # （fail-open 防止。`_pick_row_for_gate`/`get()` の tf32 除外フィルタ参照）。
         rows = [
             _with_parity(_base_row(framework="fandhe-ai", mode="fresh")),
             dict(
@@ -2316,14 +2238,12 @@ class TargetGateTests(unittest.TestCase):
         self.assertAlmostEqual(rec["ratio"], 1.0)
 
     def test_tf32_only_size_excluded_from_gate_size_set(self):
-        # イシュー #1042 codex-review P2 指摘（PR #1091）:
-        # `_pick_row_for_gate` は gemm について tf32=False の行しか
-        # 選ばないため、FP32 側に存在しない size を持つ TF32 専用行が
-        # `candidate_rows`/`sizes` に混入すると、その size は両
-        # フレームワークとも「該当行なし」として undeterminable に
-        # なってしまう（size=512 は tf32=True 行しか無く、FP32 行は
-        # size=256 のみ）。修正後は size=512 が sizes 集合から除外され、
-        # gemm のゲート判定は size=256（achieved）の 1 件のみになる。
+        # `_pick_row_for_gate` は gemm について tf32=False の行しか選ばないため、
+        # FP32 側に存在しない size を持つ TF32 専用行が `candidate_rows`/`sizes` に混入
+        # すると、その size は両フレームワークとも「該当行なし」として undeterminable に
+        # なってしまう（size=512 は tf32=True 行しか無く、FP32 行は size=256 のみ）。
+        # size=512 は sizes 集合から除外され、gemm のゲート判定は size=256（achieved）の
+        # 1 件のみになる。
         rows = [
             _with_parity(_base_row(framework="fandhe-ai", size=256, mode="fresh")),
             _with_parity(_base_row(framework="candle", size=256, mode="fresh")),
@@ -2355,18 +2275,15 @@ class TargetGateTests(unittest.TestCase):
         records = summarize.target_gate(rows, "candle")
         rec = next(r for r in records if r["task"] == "infer")
         self.assertEqual(rec["status"], "unmet")
-        # イシュー #1051 codex-review 追加指摘（PR #1082）以降、infer も
-        # gemm と同じ経路で実データの size（`_infer_row` 既定 64）を
-        # 列挙するため `None` 固定ではなくなった。
+        # infer も gemm と同じ経路で実データの size（`_infer_row` 既定 64）を
+        # 列挙するため `None` 固定ではない。
         self.assertEqual(rec["size"], 64)
 
     def test_infer_reuse_gate_rejects_invalid_throughput_even_if_faster(self):
-        # codex-review P0 指摘（PR #1229 4 巡目）: `_reuse_row_invalid_
-        # reason` は throughput_per_s を検証していなかったため、時間値・
-        # checksum が正常でも throughput_per_s が不正な reuse 行を
-        # `target_gate` が「達成」と誤判定しうる。`--target` 側より
-        # median_s が明確に小さい（=「達成」条件を満たす）infer reuse 行
-        # の throughput_per_s だけを不正値にしても、undeterminable として
+        # `_reuse_row_invalid_reason` は throughput_per_s も検証する。時間値・checksum が
+        # 正常でも throughput_per_s が不正な reuse 行を `target_gate` が「達成」と判定しうる
+        # ためである。`--target` 側より median_s が明確に小さい（=「達成」条件を満たす）
+        # infer reuse 行の throughput_per_s だけを不正値にしても、undeterminable として
         # fail-closed に扱われることを確認する。
         rows = [
             dict(
@@ -2413,8 +2330,7 @@ class TargetGateTests(unittest.TestCase):
 
     def test_undeterminable_when_median_is_non_finite_number(self):
         # NaN/文字列/巨大 int が混入しても例外で落ちず判定不能に倒す
-        # （`_safe_time_s` の fail-closed 契約と同じ。イシュー #970 系の
-        # 教訓を踏襲）。
+        # （`_safe_time_s` の fail-closed 契約と同じ）。
         for bad_median in (float("nan"), "not-a-number", 10**1000, True):
             with self.subTest(bad_median=bad_median):
                 rows = [
@@ -2468,12 +2384,9 @@ class TargetGateTests(unittest.TestCase):
         self.assertIn("fandhe-ai 未計測", rec_b["reason"])
 
     def test_missing_task_for_measured_device_is_undeterminable(self):
-        # P0 回帰（イシュー #1051 codex-review 指摘）: cpu で infer は
-        # fandhe-ai/candle 双方計測済みだが、gemm/train が丸ごと未計測
-        # （実行時失敗等で 0 件）の場合、以前は devices_in がタスク単位
-        # だったため cpu×gemm/train の組そのものが列挙されず「全達成」に
-        # 混入しなかった。デバイス集合をファイル横断に変更した現在は
-        # cpu×gemm/cpu×train の組が判定不能として明示的に列挙される。
+        # cpu で infer は fandhe-ai/candle 双方計測済みだが、gemm/train が丸ごと
+        # 未計測（実行時失敗等で 0 件）の場合も、デバイス集合はファイル横断で導出するため
+        # cpu×gemm/cpu×train の組が判定不能として明示的に列挙され、「全達成」に混入しない。
         rows = [
             _infer_row(framework="fandhe-ai", device="cpu"),
             _infer_row(framework="candle", device="cpu"),
@@ -2484,21 +2397,16 @@ class TargetGateTests(unittest.TestCase):
         self.assertEqual(gemm_rec["status"], "undeterminable")
         self.assertIn("gemm 未計測", gemm_rec["reason"])
         self.assertEqual(train_rec["status"], "undeterminable")
-        # PR #1082 の修正（size 列挙を task 共通化）以降、train 行が
-        # 1 件も無い場合は「0 件」の分岐（size=None）で捕捉される
-        # （以前は sizes=[None] 固定で `_pick_row_for_gate` 経由の
-        # 「fandhe-ai 未計測」に到達していたが、実データが無いこと自体を
-        # より正確に表す理由文言になった）。
+        # train 行が 1 件も無い場合は「0 件」の分岐（size=None）で捕捉される
+        # （size 列挙を task 共通化しているため。実データが無いこと自体を表す理由文言になる）。
         self.assertIn("train 未計測", train_rec["reason"])
         self.assertIsNone(train_rec["size"])
 
     def test_devices_restricted_to_fandhe_and_target_framework(self):
-        # P1 回帰（イシュー #1051 codex-review 指摘）: burn 専用デバイス
-        # （metal）は --target candle 指定時のデバイス集合に含めない。
-        # 含めてしまうと、candle 側が計測していない metal に対して
-        # 「candle 未計測」の判定不能レコードが生成されてしまう
-        # （burn/candle いずれも計測していないだけで判定不能とすべき
-        # 対象ではない）。
+        # burn 専用デバイス（metal）は --target candle 指定時のデバイス集合に含めない。
+        # 含めると、candle 側が計測していない metal に対して「candle 未計測」の
+        # 判定不能レコードが生成されてしまう（burn/candle いずれも計測していない
+        # だけで判定不能とすべき対象ではない）。
         rows = [
             _infer_row(framework="fandhe-ai", device="cpu"),
             _infer_row(framework="candle", device="cpu"),
@@ -2509,15 +2417,10 @@ class TargetGateTests(unittest.TestCase):
         self.assertTrue(any(r["device"] == "cpu" for r in records))
 
     def test_train_multiple_sizes_are_all_evaluated_not_just_first(self):
-        # P0 回帰（PR #1082 codex-review 追加指摘）: 修正前は
-        # task != "gemm" を `sizes = [None]` 固定にしており、
-        # `get(..., size=None)` は size 条件を適用せず最初に一致した
-        # 行を返すだけだったため、train/infer に複数 size の行が
-        # 混在すると先頭の 1 行しか評価されず、他 size の未達・
-        # target 未計測が黙って無視されて全体が「全達成」側へ
-        # fail-open していた。ここでは size=64 が達成・size=128 が
-        # target 未計測（判定不能）という混在データを与え、両方が
-        # 個別レコードとして列挙されることを確認する。
+        # train/infer に複数 size の行が混在する場合、先頭の 1 行だけを評価すると他 size の
+        # 未達・target 未計測が黙って無視され「全達成」側へ fail-open する。
+        # ここでは size=64 が達成・size=128 が target 未計測（判定不能）という混在データを
+        # 与え、両方が個別レコードとして列挙されることを確認する。
         rows = [
             dict(_train_row(framework="fandhe-ai", median_s=0.0005), size=64),
             dict(_train_row(framework="candle", median_s=0.001), size=64),
@@ -2548,14 +2451,12 @@ class TargetGateTests(unittest.TestCase):
         self.assertEqual(infer_recs[128]["status"], "unmet")
 
     def test_duplicate_key_row_is_undeterminable_not_fail_open(self):
-        # P0 修正（codex-review 指摘・PR #1082）: 同一
-        # (framework, task, device, size, mode) に複数行が存在する場合、
-        # 旧実装は `get()` が返す先頭行だけを採用し残りを検証しなかった。
-        # 正常行（速い）を先に置き、未達（遅い）な fandhe-ai 行を後置する
-        # と未達を隠して「達成」判定を返してしまう fail-open があった。
-        # ここでは fandhe-ai/gemm/cpu/size=256/fresh に 2 行を与え、先頭を
-        # 速い行（達成条件を満たす）にしても「重複キー」で判定不能へ倒れ、
-        # 誤って「達成」を返さないことを確認する。
+        # 同一 (framework, task, device, size, mode) に複数行が存在する場合、`get()` が返す
+        # 先頭行だけを採用すると、正常行（速い）を先に置き未達（遅い）な fandhe-ai 行を
+        # 後置することで未達を隠して「達成」を返してしまう（fail-open）。
+        # ここでは fandhe-ai/gemm/cpu/size=256/fresh に 2 行を与え、先頭を速い行
+        # （達成条件を満たす）にしても「重複キー」で判定不能へ倒れ、誤って「達成」を
+        # 返さないことを確認する。
         rows = [
             dict(_with_parity(_base_row(framework="fandhe-ai", mode="fresh")), median_s=0.0001),
             dict(_with_parity(_base_row(framework="fandhe-ai", mode="fresh")), median_s=0.5),
@@ -2581,12 +2482,10 @@ class TargetGateTests(unittest.TestCase):
         self.assertIn("重複キー", rec["reason"])
 
     def test_invalid_size_values_do_not_raise_and_are_undeterminable(self):
-        # P0 修正（codex-review 指摘・PR #1082）: 外部 JSONL 由来の `size`
-        # を型・値域未検証のまま set 内包・`sorted()` へ渡すと、配列／
-        # オブジェクトは `unhashable type`、文字列と整数の混在は比較
-        # `TypeError` で集計全体が traceback 停止しうる。producer 契約
-        # （正の整数）に反する値は例外にせず判定不能レコードへ倒す
-        # （security.md「外部フォーマットのパース時検証（A03）」）。
+        # 外部 JSONL 由来の `size` を型・値域未検証のまま set 内包・`sorted()` へ渡すと、
+        # 配列／オブジェクトは `unhashable type`、文字列と整数の混在は比較 `TypeError` で
+        # 集計全体が traceback 停止しうる。producer 契約（正の整数）に反する値は例外に
+        # せず判定不能レコードへ倒す（security.md「外部フォーマットのパース時検証（A03）」）。
         bad_sizes = [
             ["not", "hashable"],
             {"nested": "object"},
@@ -2602,8 +2501,7 @@ class TargetGateTests(unittest.TestCase):
                     dict(_infer_row(framework="fandhe-ai"), size=bad_size),
                     _infer_row(framework="candle"),
                 ]
-                # 例外を送出せず判定不能レコードを返すことを確認する
-                # （fail-closed。旧実装は traceback で停止していた）。
+                # 例外を送出せず判定不能レコードを返すことを確認する（fail-closed）。
                 records = summarize.target_gate(rows, "candle")
                 invalid_rec = next(
                     r for r in records if r["task"] == "infer" and r["size"] is None
@@ -2620,14 +2518,12 @@ class TargetGateTests(unittest.TestCase):
                 self.assertIn("fandhe-ai 未計測", valid_rec["reason"])
 
     def test_gemm_row_with_unhashable_size_does_not_raise(self):
-        # advisor 指摘（PR #1082 2 巡目）: `target_gate` は
-        # `gemm_checksum_mismatches(rows)` を先頭で無条件に呼ぶため、
-        # 不正な size を持つ gemm 行は task フィルタで弾かれる infer 行の
-        # テストでは再現しない。`gemm_checksum_mismatches`/
-        # `gemm_checksum_unverifiable` 内の `reference.get(r["size"], ...)`
-        # は `size` が配列等の unhashable 値だと `TypeError` を送出しうる
-        # （`gemm_checksum_reference` 側の `_valid_gate_size` フィルタとは
-        # 別の dict 参照経路のため個別に防御が必要）。
+        # `target_gate` は `gemm_checksum_mismatches(rows)` を先頭で無条件に呼ぶため、
+        # 不正な size を持つ gemm 行は task フィルタで弾かれる infer 行のテストでは再現しない。
+        # `gemm_checksum_mismatches`/`gemm_checksum_unverifiable` 内の
+        # `reference.get(r["size"], ...)` は `size` が配列等の unhashable 値だと `TypeError` を
+        # 送出しうる（`gemm_checksum_reference` 側の `_valid_gate_size` フィルタとは別の
+        # dict 参照経路のため個別に防御が必要）。
         rows = [
             dict(_with_parity(_base_row(framework="fandhe-ai")), size=["x", "y"]),
             _with_parity(_base_row(framework="candle")),
@@ -2638,11 +2534,9 @@ class TargetGateTests(unittest.TestCase):
         self.assertIn("size が不正な値", invalid_rec["reason"])
 
     def test_get_function_missing_size_key_does_not_raise(self):
-        # Bugbot Medium 指摘（PR #1082 2 巡目・summarize.py L243-253）:
-        # `get()` が `r["size"]` を直接アクセスするため、`size` キー欠損の
-        # 行が framework/task/device/mode まで一致すると `KeyError` を
-        # 送出しうる。`r.get("size")` 経由での検証に切り替え、欠損行は
-        # 一致しないものとして扱う。
+        # `get()` は `r.get("size")` 経由で検証する。`r["size"]` を直接アクセスすると、
+        # `size` キー欠損の行が framework/task/device/mode まで一致した場合に `KeyError` を
+        # 送出しうる。欠損行は一致しないものとして扱う。
         bad_row = _base_row(framework="fandhe-ai")
         del bad_row["size"]
         good_row = _base_row(framework="fandhe-ai", size=256)
@@ -2651,18 +2545,17 @@ class TargetGateTests(unittest.TestCase):
         self.assertIs(r, good_row)
 
     def test_get_function_excludes_bool_size(self):
-        # `True == 1` により `size: true` の行が `size=1` のクエリで
-        # 誤選択されないことを確認する（Bugbot Medium 指摘・PR #1082
-        # 2 巡目）。
+        # `True == 1` により `size: true` の行が `size=1` のクエリで誤選択されないことを
+        # 確認する。
         bool_row = _base_row(framework="fandhe-ai", size=True)
         rows = [bool_row]
         r = summarize.get(rows, "fandhe-ai", "gemm", "cpu", 1)
         self.assertIsNone(r)
 
     def test_get_function_defaults_to_excluding_tf32_rows(self):
-        # イシュー #1042: `get()` の既定 `tf32=False` は TF32 opt-in 行を
-        # 拾わない（fail-open 防止。同一 size に FP32/TF32 双方が存在する
-        # 場合、明示指定なしの呼び出しは常に FP32 行を返す）。
+        # `get()` の既定 `tf32=False` は TF32 opt-in 行を拾わない（fail-open 防止。
+        # 同一 size に FP32/TF32 双方が存在する場合、明示指定なしの呼び出しは常に FP32 行を
+        # 返す）。
         tf32_row = dict(_base_row(framework="fandhe-ai", size=256), tf32=True)
         fp32_row = _base_row(framework="fandhe-ai", size=256)
         rows = [tf32_row, fp32_row]
@@ -2672,10 +2565,9 @@ class TargetGateTests(unittest.TestCase):
         )
 
     def test_pick_row_for_gate_missing_size_key_does_not_raise(self):
-        # Bugbot Medium 指摘（PR #1082 2 巡目・summarize.py L702-712）:
-        # `_pick_row_for_gate` の候補列挙が `r["size"]` を直接アクセス
-        # するため、size キー欠損行が framework/task/device/mode まで
-        # 一致すると `KeyError` を送出しうる。
+        # `_pick_row_for_gate` の候補列挙は `r.get("size")` 経由で検証する。直接アクセス
+        # すると、size キー欠損行が framework/task/device/mode まで一致した場合に
+        # `KeyError` を送出しうる。
         bad_row = _base_row(framework="fandhe-ai", mode="fresh")
         del bad_row["size"]
         good_row = _base_row(framework="fandhe-ai", mode="fresh", size=256)
@@ -2723,15 +2615,12 @@ class TargetGateTests(unittest.TestCase):
         self.assertEqual(rec["status"], "achieved")
 
     def test_train_reuse_bool_size_row_is_not_treated_as_size_one_match(self):
-        # Bugbot Medium 指摘（PR #1082 2 巡目・summarize.py L758-767）:
-        # `_train_reuse_row_invalid_reason` の fresh 候補列挙が
-        # `True == 1` により `size: true` の行を `size=1` の reuse 行と
-        # 誤って突合しうる。ここでは `size=True` の fresh 行（checksum
-        # 999.0・reuse とは不一致）を混入させても、正当な同一 size(1) の
-        # fresh 行が存在しない場合と同じ扱い（突合不能ではなく fresh 側
-        # 「未計測」＝有効）になり、reuse 行の実測（candle より高速）が
-        # そのまま「達成」判定に使われることを確認する（bool 行に化けた
-        # 誤った不一致検出ですり抜けさせない）。
+        # `_train_reuse_row_invalid_reason` の fresh 候補列挙は、`True == 1` により
+        # `size: true` の行を `size=1` の reuse 行と誤って突合してはならない。
+        # ここでは `size=True` の fresh 行（checksum 999.0・reuse とは不一致）を混入させても、
+        # 正当な同一 size(1) の fresh 行が存在しない場合と同じ扱い（突合不能ではなく fresh 側
+        # 「未計測」＝有効）になり、reuse 行の実測（candle より高速）がそのまま「達成」判定に
+        # 使われることを確認する。
         rows = [
             dict(
                 _train_row(
@@ -2750,15 +2639,12 @@ class TargetGateTests(unittest.TestCase):
         self.assertEqual(rec["status"], "achieved")
 
     def test_train_reuse_size_matches_same_size_fresh_row_not_other_size(self):
-        # Bugbot Medium 指摘（PR #1082）: `_train_reuse_row_invalid_reason`
-        # が fresh 行の検索に `size` を渡していなかったため、複数 size の
-        # train データが存在する場合に reuse 行が別 size の fresh 行と
-        # 誤って突合されていた。ここでは size=64/128 それぞれで
-        # reuse checksum と同一 size の fresh checksum が一致する
-        # （正当な）データを与え、両方とも達成として正しく判定される
-        # ことを確認する（size を渡さない旧実装では size=128 の reuse
-        # 行が size=64 の fresh checksum〈0.08〉と誤って突合され
-        # 不一致「無効データ」判定に落ちてしまっていた）。
+        # `_train_reuse_row_invalid_reason` は fresh 行の検索に `size` を渡す。複数 size の
+        # train データが存在する場合に reuse 行が別 size の fresh 行と突合されてはならない。
+        # ここでは size=64/128 それぞれで reuse checksum と同一 size の fresh checksum が
+        # 一致する（正当な）データを与え、両方とも達成として正しく判定されることを確認する
+        # （size=128 の reuse 行が size=64 の fresh checksum〈0.08〉と突合されると不一致の
+        # 「無効データ」判定に落ちる）。
         rows = [
             dict(
                 _train_row(framework="fandhe-ai", mode="fresh", checksum=0.08, median_s=0.01),
@@ -2790,13 +2676,11 @@ class TargetGateTests(unittest.TestCase):
         self.assertEqual(train_recs[128]["status"], "achieved")
 
     def test_train_reuse_size_mismatch_detected_against_same_size_fresh(self):
-        # 上記と対の観点: reuse checksum が「同一 size」の fresh と
-        # 不一致な場合は正しく無効判定される（別 size の fresh とたまたま
-        # 一致してすり抜けない）ことを確認する。size=64 は reuse checksum
-        # が同一 size fresh（0.08）と不一致（999.0）。size=128 の fresh
-        # checksum（0.08 と同じ値）とは偶然一致してしまう配置にしてあり、
-        # size を渡さない旧実装ならこの一致をすり抜けて「達成」と
-        # 誤判定しうる。
+        # 上記と対の観点: reuse checksum が「同一 size」の fresh と不一致な場合は正しく
+        # 無効判定される（別 size の fresh とたまたま一致してすり抜けない）ことを確認する。
+        # size=64 は reuse checksum が同一 size fresh（0.08）と不一致（999.0）。size=128 の
+        # fresh checksum（0.08 と同じ値）とは偶然一致する配置にしてあり、size を渡さない
+        # 突合ならこの一致をすり抜けて「達成」と誤判定しうる。
         rows = [
             dict(
                 _train_row(framework="fandhe-ai", mode="fresh", checksum=0.08, median_s=0.01),
@@ -2820,13 +2704,11 @@ class TargetGateTests(unittest.TestCase):
         self.assertIn("無効データ", rec["reason"])
 
     def test_train_reuse_duplicate_fresh_row_is_undeterminable_not_fail_open(self):
-        # advisor 指摘（PR #1082 3 巡目）: `_train_reuse_row_invalid_reason`
-        # の fresh 側検索が `get()`（最初に一致した行だけを返す）のままだと、
-        # 同一 size に複数 fresh 行がある場合、先頭が checksum 一致する
-        # fresh 行であれば他の不一致な fresh 行を握りつぶして「有効」判定
-        # してしまう。ここでは reuse checksum（999.0）と一致する fresh
-        # 行を先頭に、不一致な fresh 行（0.08）を 2 番目に置いても
-        # 「達成」側へすり抜けず判定不能になることを確認する。
+        # `_train_reuse_row_invalid_reason` の fresh 側検索は、同一 size に複数 fresh 行が
+        # ある場合に全件を検証する（`get()` は最初に一致した行だけを返すため、先頭が checksum
+        # 一致する fresh 行だと他の不一致な fresh 行が握りつぶされる）。reuse checksum（999.0）と
+        # 一致する fresh 行を先頭に、不一致な fresh 行（0.08）を 2 番目に置いても「達成」側へ
+        # すり抜けず判定不能になることを確認する。
         rows = [
             dict(
                 _train_row(framework="fandhe-ai", mode="fresh", checksum=999.0, median_s=0.01),
@@ -2850,15 +2732,13 @@ class TargetGateTests(unittest.TestCase):
         self.assertIn("無効データ", rec["reason"])
 
     def test_reuse_row_invalid_reason_ignores_managed_fresh_duplicate(self):
-        # イシュー #1353・codex-review 指摘: `_pick_row_for_gate` は
-        # `managed:true` 行を候補から除外するが、`_reuse_row_invalid_
-        # reason` の fresh 側突合（`fresh_matches`）はその除外を適用して
-        # いなかったため、通常 fresh・managed fresh が各 1 件ずつ存在する
-        # （managed A/B 計測で自然に生じる）通常のデータでも「同一 size
-        # の fresh 行が複数」判定に化け、本来 checksum が一致し達成する
-        # はずの reuse 行が判定不能になっていた。managed fresh 行の
-        # checksum を意図的に不一致（999.0）にしても、除外により無視され
-        # 通常 fresh（checksum 一致）とだけ突合されることを確認する。
+        # `_pick_row_for_gate` は `managed:true` 行を候補から除外し、`_reuse_row_invalid_
+        # reason` の fresh 側突合（`fresh_matches`）も同じ除外を適用する。適用しないと、
+        # 通常 fresh・managed fresh が各 1 件ずつ存在する（managed A/B 計測で自然に生じる）
+        # 通常のデータでも「同一 size の fresh 行が複数」判定になり、checksum が一致して
+        # 達成するはずの reuse 行が判定不能になる。managed fresh 行の checksum を意図的に
+        # 不一致（999.0）にしても、除外により無視され通常 fresh（checksum 一致）とだけ
+        # 突合されることを確認する。
         normal_fresh = dict(
             _train_row(framework="fandhe-ai", mode="fresh", checksum=0.08, median_s=0.01),
             size=64,
@@ -2879,19 +2759,14 @@ class TargetGateTests(unittest.TestCase):
         self.assertIsNone(reason)
 
     def test_reuse_row_invalid_reason_ignores_graph_fresh_duplicate(self):
-        # イシュー #1350（PR #1425 fix-up・Cursor Bugbot Medium 指摘）:
-        # `_pick_row_for_gate` は `graph` キーを持つ行（CUDA Graph
-        # capture A/B 計測。`compare_graph_ab.py` が別途 A/B 集計）を
-        # 候補から除外するが、`_reuse_row_invalid_reason` の fresh 側
-        # 突合（`fresh_matches`）はその除外を適用していなかったため、
-        # 正式 train fresh 行と `graph:"on"` の train fresh 行が同一
-        # size で同居すると「同一 size の fresh 行が複数」判定に化け、
-        # 本来 checksum が一致し達成するはずの reuse 行が判定不能に
-        # なっていた（managed 除外と同型の回帰。上記
-        # `test_reuse_row_invalid_reason_ignores_managed_fresh_duplicate`
-        # を graph 版へ写した固定化）。graph fresh 行の checksum を
-        # 意図的に不一致（999.0）にしても、除外により無視され通常
-        # fresh（checksum 一致）とだけ突合されることを確認する。
+        # `_pick_row_for_gate` は `graph` キーを持つ行（CUDA Graph capture A/B 計測。
+        # `compare_graph_ab.py` が別途 A/B 集計）を候補から除外し、`_reuse_row_invalid_reason` の
+        # fresh 側突合（`fresh_matches`）も同じ除外を適用する（managed 除外と同型。上記
+        # `test_reuse_row_invalid_reason_ignores_managed_fresh_duplicate` の graph 版）。
+        # 適用しないと、正式 train fresh 行と `graph:"on"` の train fresh 行が同一 size で
+        # 同居したとき「同一 size の fresh 行が複数」判定になり、達成するはずの reuse 行が
+        # 判定不能になる。graph fresh 行の checksum を意図的に不一致（999.0）にしても、
+        # 除外により無視され通常 fresh（checksum 一致）とだけ突合されることを確認する。
         normal_fresh = dict(
             _train_row(framework="fandhe-ai", mode="fresh", checksum=0.08, median_s=0.01),
             size=64,
@@ -2913,7 +2788,7 @@ class TargetGateTests(unittest.TestCase):
 
 
 class GetDevicesInManagedExclusionTests(unittest.TestCase):
-    """イシュー #1353・Cursor Bugbot 指摘: `get()`／`devices_in()` は
+    """`get()`／`devices_in()` は
     `_pick_row_for_gate` と同じ理由で `managed:true` 行を除外すべき
     （除外しないと表とゲート判定が食い違いうる）。
     """
@@ -2949,11 +2824,10 @@ class GetDevicesInManagedExclusionTests(unittest.TestCase):
         self.assertNotIn("cuda", devices)
 
     def test_devices_in_train_infer_excludes_device_with_only_managed_rows(self):
-        # イシュー #1353（Cursor Bugbot 指摘）: `_devices_in_train_infer`
-        # が managed 行を除外しないと、cuda が「計測済み」として一覧に
-        # 挙がる一方 `_get_train_infer_row`（`get()` 経由で managed 行を
-        # 除外済み）は該当なしで `None` を返し、(b)/(c) 節が
-        # 「計測不可」と誤表示する不整合が起こる。
+        # `_devices_in_train_infer` は managed 行を除外する。除外しないと、cuda が
+        # 「計測済み」として一覧に挙がる一方 `_get_train_infer_row`（`get()` 経由で managed 行を
+        # 除外済み）は該当なしで `None` を返し、(b)/(c) 節が「計測不可」と誤表示する不整合が
+        # 起こる。
         managed_row = dict(
             _train_row(framework="fandhe-ai", device="cuda", mode="fresh")
         )
@@ -2966,9 +2840,8 @@ class GetDevicesInManagedExclusionTests(unittest.TestCase):
 
 
 class GemmChecksumManagedExclusionTests(unittest.TestCase):
-    """イシュー #1353（github-actions レビュー指摘）: `managed:true` 行を
-    `gemm_checksum_reference`／`gemm_checksum_mismatches` からも除外する。
-    除外しないと `_row_key` が managed を区別しない旧実装のもとで、同一
+    """`managed:true` 行を `gemm_checksum_reference`／`gemm_checksum_mismatches`
+    からも除外する。除外しないと `_row_key` が managed を区別しない旧実装のもとで、同一
     `(framework, device, size, mode)` の managed 行の checksum 相違が
     正常な device-only 行の「不一致」判定へ誤伝播しうる（`get()`／
     `devices_in()` に既に適用済みの除外条件と揃える）。
@@ -3013,12 +2886,10 @@ class GemmChecksumManagedExclusionTests(unittest.TestCase):
         self.assertNotIn(managed_divergent, mismatched_rows)
 
     def test_unverifiable_excludes_managed_row(self):
-        # イシュー #1353（github-actions レビュー指摘・2 巡目）:
-        # `gemm_checksum_unverifiable` は `gemm_checksum_mismatches` と
-        # 同じ理由で managed 行を除外すべき。除外しないと、managed 行が
-        # 突合対象から外れている（`gemm_checksum_reference` の候補集合に
-        # 含まれない）にもかかわらず、本関数がそのまま managed 行自身を
-        # 突合不能候補として返しうる。
+        # `gemm_checksum_unverifiable` は `gemm_checksum_mismatches` と同じ理由で managed 行を
+        # 除外する。除外しないと、managed 行が突合対象から外れている（`gemm_checksum_reference`
+        # の候補集合に含まれない）にもかかわらず、本関数が managed 行自身を突合不能候補として
+        # 返しうる。
         cpu_fresh = _base_row(framework="fandhe-ai", device="cpu", size=1024, checksum=1.0)
         candle_fresh = _base_row(framework="candle", device="cpu", size=1024, checksum=1.0)
         managed_fresh = dict(
@@ -3030,15 +2901,12 @@ class GemmChecksumManagedExclusionTests(unittest.TestCase):
         self.assertNotIn(managed_fresh, unverifiable)
 
     def test_verified_total_excludes_managed_row_with_divergent_checksum(self):
-        # イシュー #1353（github-actions レビュー指摘・2 巡目）:
-        # `section()` の `verified_total`（`gemm_checksum_unverifiable` の
-        # 除外キー集合 `unverifiable_keys` に含まれない gemm 行の件数）が
-        # managed 行を除外しないと、同一 size に一致する通常行が 2 件
-        # 以上存在する場合、checksum が異なる managed 行も
-        # `unverifiable_keys` に現れず（`gemm_checksum_unverifiable` が
-        # managed 行を除外済みのため管理下候補にすらならない）、実際には
-        # 一度も checksum 突合していないにもかかわらず「相互突合できた」
-        # 件数へ誤って計上されうる（fail-open のおそれ）。
+        # `section()` の `verified_total`（`gemm_checksum_unverifiable` の除外キー集合
+        # `unverifiable_keys` に含まれない gemm 行の件数）は managed 行を除外する。
+        # 除外しないと、同一 size に一致する通常行が 2 件以上存在する場合、checksum が異なる
+        # managed 行も `unverifiable_keys` に現れず（`gemm_checksum_unverifiable` が managed 行を
+        # 除外済みのため）、一度も checksum 突合していないのに「相互突合できた」件数へ
+        # 計上されうる（fail-open のおそれ）。
         cpu_fresh = _base_row(framework="fandhe-ai", device="cpu", size=1024, checksum=1.0)
         candle_fresh = _base_row(framework="candle", device="cpu", size=1024, checksum=1.0)
         managed_divergent = dict(
@@ -3088,11 +2956,10 @@ class MainTargetExitCodeTests(unittest.TestCase):
             os.unlink(path)
 
     def test_all_achieved_exits_0(self):
-        # イシュー #1051 P0 修正（codex-review 指摘）: `target_gate` は
-        # デバイス集合をファイル全体（gemm/train/infer 横断）から導出する
-        # ため、GATE_TASKS の一部タスクが丸ごと欠落したまま「全達成」を
-        # 装うのを避ける目的で、gemm/train/infer の 3 タスク全てを
-        # fandhe-ai/candle 双方で満たす完全なフィクスチャにする。
+        # `target_gate` はデバイス集合をファイル全体（gemm/train/infer 横断）から導出する
+        # ため、GATE_TASKS の一部タスクが丸ごと欠落したまま「全達成」を装うのを避ける目的で、
+        # gemm/train/infer の 3 タスク全てを fandhe-ai/candle 双方で満たす完全な
+        # フィクスチャにする。
         path = _write_jsonl(
             [
                 _with_parity(_base_row(framework="fandhe-ai", checksum=1.0)),
@@ -3124,11 +2991,10 @@ class MainTargetExitCodeTests(unittest.TestCase):
             os.unlink(path)
 
     def test_gate_records_empty_exits_3_not_0(self):
-        # P0 回帰（イシュー #1051 codex-review 指摘）: 入力 JSONL に
-        # fandhe-ai/target いずれの行も存在しない（ここでは burn のみ）
-        # 場合、以前は gate_records_all が空のまま unmet=0・
-        # undeterminable=0 で exit 0（「全達成」の誤判定）になっていた。
-        # 計測対象が丸ごと欠落した入力は判定不能として非ゼロ終了する。
+        # 入力 JSONL に fandhe-ai/target いずれの行も存在しない（ここでは burn のみ）
+        # 場合、gate_records_all が空のまま unmet=0・undeterminable=0 で exit 0
+        # （「全達成」の誤判定）にしてはならない。計測対象が丸ごと欠落した入力は判定不能と
+        # して非ゼロ終了する。
         path = _write_jsonl([_infer_row(framework="burn", median_s=0.002)])
         try:
             code, out, err = self._run_main(path, target="candle")
@@ -3171,14 +3037,11 @@ class MainTargetExitCodeTests(unittest.TestCase):
             os.unlink(path)
 
     def test_empty_input_file_does_not_cause_fail_open_when_other_file_achieves(self):
-        # codex P0（PR #1082 2 巡目指摘）: `rows` が空の入力ファイルを
-        # 無条件に `continue` で読み飛ばすと、`--target` 指定時に複数
-        # 入力のうち 1 ファイルが空でも、他ファイルが全達成なら
-        # `gate_records_all` が非空となり判定不能に数えられず exit 0 に
-        # なる fail-open があった（計測が丸ごと欠落したファイルを
-        # 「対象外」と黙って扱ってしまう）。ここでは空ファイル 1 件 +
-        # 全達成ファイル 1 件を与え、exit 3（判定不能扱い）になることを
-        # 確認する。
+        # `rows` が空の入力ファイルを無条件に `continue` で読み飛ばすと、`--target` 指定時に
+        # 複数入力のうち 1 ファイルが空でも、他ファイルが全達成なら `gate_records_all` が
+        # 非空となり判定不能に数えられず exit 0 になる（fail-open。計測が丸ごと欠落した
+        # ファイルを「対象外」と黙って扱ってしまう）。ここでは空ファイル 1 件 + 全達成
+        # ファイル 1 件を与え、exit 3（判定不能扱い）になることを確認する。
         empty_path = _write_jsonl([])
         achieved_path = _write_jsonl(
             [
@@ -3207,12 +3070,10 @@ class MainTargetExitCodeTests(unittest.TestCase):
             os.unlink(achieved_path)
 
     def test_skip_log_entirely_failed_device_forces_undeterminable_exit_3(self):
-        # codex P0（PR #1082 3 巡目指摘）: `_gate_devices`/`target_gate` は
-        # 成功して JSONL に残った fandhe-ai/target 行だけからデバイス集合を
-        # 導出するため、あるデバイスの全実行が失敗し skipped*.log にしか
-        # 記録が残らなかった場合、そのデバイスは判定対象に一切現れず
-        # 「全達成」に混入する fail-open があった。CPU は全達成の正常
-        # データ、CUDA は skipped.log のみに記録がある（JSONL には一切
+        # `_gate_devices`/`target_gate` は成功して JSONL に残った fandhe-ai/target 行だけから
+        # デバイス集合を導出するため、あるデバイスの全実行が失敗し skipped*.log にしか記録が
+        # 残らなかった場合、そのデバイスは判定対象に現れず「全達成」に混入しうる（fail-open）。
+        # CPU は全達成の正常データ、CUDA は skipped.log のみに記録がある（JSONL には一切
         # 現れない）ケースで exit 3 になることを確認する。
         tmpdir = tempfile.mkdtemp()
         try:
@@ -3243,12 +3104,10 @@ class MainTargetExitCodeTests(unittest.TestCase):
             shutil.rmtree(tmpdir)
 
     def test_skip_log_single_size_failure_on_known_device_forces_undeterminable_exit_3(self):
-        # 上記と対の観点（codex P0・PR #1082 3 巡目指摘の 2 点目）: CPU
-        # デバイス自体は他 size で計測済み（`_gate_devices` には現れる）
-        # だが、gemm cpu size=1024 の実行だけが失敗し skipped.log にしか
-        # 記録がないケース。`sizes` は実データからのみ導出されるため、
-        # 実データに一切現れない size=1024 は黙って判定対象から漏れて
-        # いた。全達成データ（size=256）+ skipped.log の size=1024 失敗
+        # 上記と対の観点: CPU デバイス自体は他 size で計測済み（`_gate_devices` には現れる）
+        # だが、gemm cpu size=1024 の実行だけが失敗し skipped.log にしか記録がないケース。
+        # `sizes` は実データからのみ導出されるため、実データに現れない size=1024 は黙って
+        # 判定対象から漏れうる。全達成データ（size=256）+ skipped.log の size=1024 失敗
         # 記録を与え、exit 3 になることを確認する。
         tmpdir = tempfile.mkdtemp()
         try:
@@ -3307,15 +3166,12 @@ class MainTargetExitCodeTests(unittest.TestCase):
 
 
     def test_skip_log_unparseable_build_failure_forces_undeterminable_exit_3(self):
-        # advisor 指摘（PR #1082 4 巡目）: `run_all_cuda.sh` の `build()` が
-        # 書く `"$crate BUILD FAILED: ..."` は `_SKIP_LINE_RE` に一致せず
-        # framework も特定できないため、framework 判定を先に行う実装だと
-        # `bench-fandhe BUILD FAILED`（＝当該スイープで fandhe-ai データが
-        # 丸ごと生成されなかった、最も深刻なケース）が framework 不明を
-        # 理由に無条件で握りつぶされ、CPU が全達成なら exit 0 になって
-        # しまっていた。ここでは CPU 全達成データ + ビルド失敗のみの
-        # skipped-cuda.log を与え、exit 3（判定不能扱い）になることを
-        # 確認する。
+        # `run_all_cuda.sh` の `build()` が書く `"$crate BUILD FAILED: ..."` は
+        # `_SKIP_LINE_RE` に一致せず framework も特定できない。framework 判定を先に行うと
+        # `bench-fandhe BUILD FAILED`（＝当該スイープで fandhe-ai データが丸ごと生成されな
+        # かった最も深刻なケース）が framework 不明を理由に握りつぶされ、CPU が全達成なら
+        # exit 0 になってしまう。ここでは CPU 全達成データ + ビルド失敗のみの
+        # skipped-cuda.log を与え、exit 3（判定不能扱い）になることを確認する。
         tmpdir = tempfile.mkdtemp()
         try:
             path = os.path.join(tmpdir, "results.jsonl")
@@ -3342,21 +3198,17 @@ class MainTargetExitCodeTests(unittest.TestCase):
             shutil.rmtree(tmpdir)
 
     def test_skip_log_cross_environment_is_not_suppressed_by_other_file_achieving(self):
-        # codex P0・Bugbot High 指摘（PR #1082 4 巡目・同一原因）:
-        # `_inject_skip_failures_into_gate` の `existing_keys` を全入力
-        # ファイル横断の `gate_records_all` から作っていたため、環境 A の
-        # JSONL に `gemm/cpu/N=256` の達成行があると、環境 B（別ディレクトリ
-        # ・自身の JSONL には当該組が一切現れず、`skipped.log` にしか
-        # 記録が残っていない）の同じ組の失敗が `existing_keys` に紛れて
-        # 注入されなくなる（`target_gate` 自身の「ファイルをまたいだ突合は
-        # 環境混同になるため行わない」契約違反）。
+        # `_inject_skip_failures_into_gate` の `existing_keys` は全入力ファイル横断の
+        # `gate_records_all` から作ってはならない。環境 A の JSONL に `gemm/cpu/N=256` の
+        # 達成行があると、環境 B（別ディレクトリ・自身の JSONL には当該組が一切現れず、
+        # `skipped.log` にしか記録が残っていない）の同じ組の失敗が `existing_keys` に紛れて
+        # 注入されなくなる（`target_gate` 自身の「ファイルをまたいだ突合は環境混同になる
+        # ため行わない」契約違反）。
         #
-        # 環境 A: gemm/cpu/N=256・train/infer とも全達成（この
-        # `gemm/cpu/N=256` の達成行が旧実装での「毒」になる）。
-        # 環境 B: gemm/cpu/N=512・train/infer は全達成だが gemm/cpu/N=256
-        # の行自体は無く、`skipped.log` にのみ同じ組の失敗が記録されている
-        # （env A/B とも他の組が全て達成のため、この 1 件の判定不能以外に
-        # exit 3 を招く要因が無い状態にして原因を一意にする）。
+        # 環境 A: gemm/cpu/N=256・train/infer とも全達成。
+        # 環境 B: gemm/cpu/N=512・train/infer は全達成だが gemm/cpu/N=256 の行自体は無く、
+        # `skipped.log` にのみ同じ組の失敗が記録されている（env A/B とも他の組が全て達成の
+        # ため、この 1 件の判定不能以外に exit 3 を招く要因が無い状態にして原因を一意にする）。
         env_a_dir = tempfile.mkdtemp()
         env_b_dir = tempfile.mkdtemp()
         try:
@@ -3409,19 +3261,14 @@ class MainTargetExitCodeTests(unittest.TestCase):
             shutil.rmtree(env_b_dir)
 
     def test_skip_log_mode_aware_downgrades_achieved_when_used_mode_never_succeeded(self):
-        # codex-review P0 指摘その1（PR #1082 5 巡目）: `existing_keys` が
-        # `(task, device, size)` のみで skip 行の `framework`/`mode` を
-        # 無視していたため、fandhe-ai の fresh 実行が失敗して
-        # skipped.log に記録されていても、同じ組の fandhe-ai reuse 実行が
-        # 成功し（`_pick_row_for_gate` は reuse を優先）target（candle）の
-        # fresh 実行も成功していれば「達成」のまま握りつぶされ exit 0 に
-        # なっていた（train reuse は比較対象の fresh 行が存在しない場合を
-        # 有効値として扱う仕様のため、fresh 実行が実際に試みられて失敗
-        # したという証拠があっても checksum 突合不能な状態を見逃す）。
-        # ここでは fandhe-ai の fresh 行を意図的に欠落させ（＝失敗）、
-        # reuse 行のみを与え、candle の fresh 行は正常に成功させたうえで
-        # skipped.log に fandhe-ai の fresh 失敗を記録する。exit 3
-        # （判定不能）になることを確認する。
+        # `existing_keys` は `(task, device, size)` だけでなく skip 行の `framework`/`mode` も
+        # 見る。見ないと、fandhe-ai の fresh 実行が失敗して skipped.log に記録されていても、
+        # 同じ組の fandhe-ai reuse 実行が成功し（`_pick_row_for_gate` は reuse を優先）target
+        # （candle）の fresh 実行も成功していれば「達成」のまま握りつぶされ exit 0 になる
+        # （train reuse は比較対象の fresh 行が存在しない場合を有効値として扱う仕様のため）。
+        # ここでは fandhe-ai の fresh 行を意図的に欠落させ（＝失敗）、reuse 行のみを与え、
+        # candle の fresh 行は正常に成功させたうえで skipped.log に fandhe-ai の fresh 失敗を
+        # 記録する。exit 3（判定不能）になることを確認する。
         tmpdir = tempfile.mkdtemp()
         try:
             path = os.path.join(tmpdir, "results.jsonl")
@@ -3489,13 +3336,11 @@ class MainTargetExitCodeTests(unittest.TestCase):
             shutil.rmtree(tmpdir)
 
     def test_skip_log_unknown_binary_with_valid_task_device_is_not_silently_dropped(self):
-        # codex-review P0 指摘その2（PR #1082 5 巡目）: 正規表現一致で
-        # task/device が妥当でも binary 名が `_SKIP_BIN_TO_FRAMEWORK`
-        # allowlist 外だと `framework` が `None` になり、旧実装では
-        # `sf["framework"] not in (...)` 判定（`None not in (...)` は
-        # 常に真）により無条件で無視されていた（fail-open）。CPU が
-        # gemm/train/infer 全て達成のデータ + 未知 binary 名の skip 行
-        # 1 件を与え、exit 3（判定不能）になることを確認する。
+        # 正規表現一致で task/device が妥当でも binary 名が `_SKIP_BIN_TO_FRAMEWORK` allowlist
+        # 外だと `framework` が `None` になる。`sf["framework"] not in (...)` 判定
+        # （`None not in (...)` は常に真）で無条件に無視すると fail-open になる。
+        # CPU が gemm/train/infer 全て達成のデータ + 未知 binary 名の skip 行 1 件を与え、
+        # exit 3（判定不能）になることを確認する。
         tmpdir = tempfile.mkdtemp()
         try:
             path = os.path.join(tmpdir, "results.jsonl")
@@ -3523,14 +3368,12 @@ class MainTargetExitCodeTests(unittest.TestCase):
             shutil.rmtree(tmpdir)
 
     def test_skip_log_raw_content_with_pipe_and_script_tag_does_not_break_table(self):
-        # codex P0 指摘（PR #1082 6 巡目・security.md A03）: 外部プロセス
-        # stderr を含む未信頼文字列 `sf["raw"]` を無加工で `reason` に
-        # 格納すると、`target_gate_section()` が `|` 区切りの Markdown
-        # 表セル・箇条書きへそのまま埋め込むため、`|` で表構造を、
-        # `<script>` 等で出力ページの HTML/Markdown 構文を改変できる。
-        # `|` と `<script>` を含む skip 行を与えても、出力に生の `|`
-        # 区切り・`<script>` が現れず（エスケープ済みの `\|`・`&lt;`
-        # として現れる）、exit 3 になることを確認する。
+        # 外部プロセス stderr を含む未信頼文字列 `sf["raw"]` を無加工で `reason` に格納すると、
+        # `target_gate_section()` が `|` 区切りの Markdown 表セル・箇条書きへそのまま
+        # 埋め込むため、`|` で表構造を、`<script>` 等で出力ページの HTML/Markdown 構文を
+        # 改変できる（security.md A03）。`|` と `<script>` を含む skip 行を与えても、出力に生の
+        # `|` 区切り・`<script>` が現れず（エスケープ済みの `\|`・`&lt;` として現れる）、
+        # exit 3 になることを確認する。
         tmpdir = tempfile.mkdtemp()
         try:
             path = os.path.join(tmpdir, "results.jsonl")
@@ -3553,12 +3396,10 @@ class MainTargetExitCodeTests(unittest.TestCase):
             code, out, err = self._run_main(path, target="candle")
             self.assertEqual(code, 3)
             self.assertIn("判定不能", err)
-            # `## 実行時失敗（skipped*.log）` 節（生ログの informational な
-            # 一覧表示・箇条書き）も `_sanitize_skip_raw_for_display` で
-            # サニタイズ済みで出力される（イシュー #1085）。ゲート節
-            # （`## 目標達成ゲート` の `reason`）と合わせて出力全体（`out`）
-            # に対し、生の `|`・`<script>` が現れずエスケープ済み表現の
-            # みが現れることを確認する。
+            # `## 実行時失敗（skipped*.log）` 節（生ログの informational な一覧表示・箇条書き）も
+            # `_sanitize_skip_raw_for_display` でサニタイズ済みで出力される。ゲート節
+            # （`## 目標達成ゲート` の `reason`）と合わせて出力全体（`out`）に対し、生の `|`・
+            # `<script>` が現れずエスケープ済み表現のみが現れることを確認する。
             self.assertNotIn(" | <script>", out)
             self.assertNotIn("boom | <", out)
             self.assertNotIn("<script>alert(1)</script>", out)
@@ -3569,13 +3410,11 @@ class MainTargetExitCodeTests(unittest.TestCase):
             shutil.rmtree(tmpdir)
 
     def test_skip_failures_section_escapes_raw_log_content(self):
-        # イシュー #1085: `## 実行時失敗（skipped*.log）` 節は skip 行を
-        # 無加工で箇条書きへ埋め込んでおり、PR #1082 のゲート節向け
-        # サニタイズ（`_sanitize_skip_raw_for_display`）の対象外だった
-        # （security.md A03 と同種の注入経路）。`--target` 無指定
-        # （ゲート節注入と独立の経路）で本節単体のサニタイズを確認する:
-        # `<script>` の実体参照化・`|` の Markdown エスケープ・120 文字
-        # 超の切り詰め（末尾 `…`）・ログファイル名の bold 表示維持。
+        # `## 実行時失敗（skipped*.log）` 節は skip 行を箇条書きへ埋め込むため、ゲート節向けの
+        # サニタイズ（`_sanitize_skip_raw_for_display`）と同じ対象にする（security.md A03 と
+        # 同種の注入経路）。`--target` 無指定（ゲート節注入と独立の経路）で本節単体の
+        # サニタイズを確認する: `<script>` の実体参照化・`|` の Markdown エスケープ・
+        # 120 文字超の切り詰め（末尾 `…`）・ログファイル名の bold 表示維持。
         tmpdir = tempfile.mkdtemp()
         try:
             path = os.path.join(tmpdir, "results.jsonl")
@@ -3602,15 +3441,12 @@ class MainTargetExitCodeTests(unittest.TestCase):
             shutil.rmtree(tmpdir)
 
     def test_skip_log_unresolvable_size_does_not_suppress_via_unrelated_success(self):
-        # Bugbot Medium 指摘（PR #1082 6 巡目）: stale 成功判定が `get()` に
-        # `sf["size"]` を渡すが、`get()` は `size=None` を「size で絞ら
-        # ない」と解釈するため、`_parse_skip_failure` が size を解析
-        # できず `None` にした skip 失敗が、同じ framework/task/device/
-        # mode の**任意の** size の成功行によって stale 扱いされ握り
-        # つぶされていた（fail-open）。ここでは size が不正
-        # （`_valid_gate_size` が弾く負数）な skip 行と、同じ
-        # framework/task/device/mode の別 size の成功行を与え、
-        # 判定不能として exit 3 になることを確認する。
+        # stale 成功判定が `get()` に `sf["size"]` を渡すが、`get()` は `size=None` を
+        # 「size で絞らない」と解釈する。`_parse_skip_failure` が size を解析できず `None` に
+        # した skip 失敗が、同じ framework/task/device/mode の**任意の** size の成功行によって
+        # stale 扱いされ握りつぶされてはならない（fail-open）。ここでは size が不正
+        # （`_valid_gate_size` が弾く負数）な skip 行と、同じ framework/task/device/mode の
+        # 別 size の成功行を与え、判定不能として exit 3 になることを確認する。
         tmpdir = tempfile.mkdtemp()
         try:
             path = os.path.join(tmpdir, "results.jsonl")
@@ -3680,8 +3516,7 @@ class ToleranceDriftTests(unittest.TestCase):
     閾値は summarize.py・bench-common（Rust 側）双方に再定義している。
     本体側だけが変更されると静かに乖離しうるため、代わりに本体ソースを
     直接読んで数値を照合し、乖離・読み取り失敗のいずれも fail-closed
-    （test failure）で検知する（イシュー #970 codex-review 指摘・
-    PR #978 P1）。Rust 側の同趣旨テストは
+    （test failure）で検知する。Rust 側の同趣旨テストは
     `bench-common::parity::tests::parity_tolerances_match_backend_cpu_contract`。
     """
 

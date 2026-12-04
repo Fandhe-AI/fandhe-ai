@@ -6,107 +6,25 @@
 //! (`to_tensor()` + element readout) so asynchronous device execution cannot
 //! leak out of the timing window.
 //!
-//! `--mode reuse`（イシュー #925。`gemm` タスクのみ）: 上記の毎回新規 tape
-//! プロトコルは fandhe-ai の CUDA/Metal でタイル初期化コスト（CUDA コンテキ
-//! スト作成・NVRTC カーネルコンパイル等）を毎計測に含めてしまい、デバイス・
-//! グラフを使い回す candle / Burn との比較でフレームワーク間の不公平が生じる
-//! （`results/summary.md` 環境 2 の備考）。reuse モードは tape を 1 回だけ
-//! 構築し、その初期化コスト（init_s）を「カーネル実行時間」（中央値・Q1/Q3）
-//! と分離して記録することで、初期化コストとカーネル実行を切り分けて比較可能
-//! にする。
-//!
-//! `train --mode reuse`（イシュー #958）: gemm の reuse（イシュー #925）と
-//! 同じ「初期化コストとカーネル実行の分離」の考えを学習ループへ適用する。
-//! fresh の `run_train` は各 step でホスト経由 SGD（勾配を download →
-//! ホストで `p - lr*g` → `apply_parameters` で書き戻し）を行っており、
-//! candle（`Var::set`）や Burn（デバイス上更新）と非対称なプロトコルに
-//! なっている（#957 背景）。reuse は #954 で追加されたデバイス常駐パラ
-//! メータ更新 API（`fandhe_ai::DeviceParamStore`）を使い、`p - lr*g` の
-//! 更新自体をデバイス上で完結させる。
-//!
-//! 参照実装は `crates/facade/tests/device_param_store_train.rs` の
-//! `train_with_device_param_store`（`init_device_param_store` で 1 回だけ
-//! 全パラメータを H2D upload → 以後は同一 `DeviceParamStore` を使い回す）
-//! であり、本関数（`run_train_reuse`）はその構造に揃える。tape 自体は
-//! （gemm reuse と異なり）**step ごとに新規生成**する: `fandhe_ai_autodiff::
-//! Tape` はノード列クリア API を持たず学習ループはステップごとに tape を
-//! 生成・破棄する設計契約（`crates/autodiff/src/tape.rs`）であり、単一
-//! tape を 100 step 使い回すと `Tape::backward` の逆順走査コストが step
-//! 数に比例して増加し 1 step の計測時間が非定常になる。reuse で使い回す
-//! のは tape ではなく `DeviceParamStore`（デバイス常駐バッファ・デバイス
-//! を固定する側）であり、fresh/reuse の計時差は「ホスト経由 SGD vs デバ
-//! イス常駐更新」に限定される。
-//!
-//! 既知の前提（改善量の解釈範囲・codex-review PR #1104 P2 是正）: 0.5.0 の
-//! `Sequential::forward_resident` が呼ぶのは `DeviceParamStore::
-//! register_resident_params`（D2H を伴わない。#1059 で D2H を伴う旧
-//! `register_resident_leaves` から分離。`crates/autodiff/src/optim/
-//! device_store.rs` doc 参照）であり、forward 自体に毎 step の D2H は
-//! 発生しない。各 step 中の唯一のホスト同期点は `loss_readout`
-//! （`loss.to_tensor().get()`）であり、これが（1 step ずれた形で）前
-//! step の backward・デバイス上 SGD 更新の完了を保証する（ストリーム
-//! 順序保証。`docs/backend-cuda-async-execution-design.md` §3 I1/I2・
-//! 本関数下部のループ冒頭コメント参照）。reuse が排除するのは「毎 step
-//! のホスト経由 `p - lr*g` 計算 + 再アップロード（H2D）」であり、
-//! パラメータの D2H（forward 用）は 0.5.0 では構造的に発生しない。
-//!
-//! `train --phases`（イシュー #1009）: `run_train`/`run_train_reuse` が
-//! 1 step の合計時間しか記録しない点を補い、公開 API の呼び出し境界で
-//! 区間分解した median/Q1/Q3 を `task:"train_phases"` の JSONL 行として
-//! 出力する（元は `--task train` 限定だったが #1182 で `--task gemm
-//! --mode reuse` にも拡張。`--task gemm --mode fresh`／`--task infer`
-//! との組合せは引き続き MEASURE_ERROR）。区間は「公開 API のどの呼び出し
-//! に時間が乗るか」を表し、GPU 内部（カーネル／転送）の内訳ではない
-//! （`fandhe-ai` のホスト常駐 `Tensor<f32>` は CUDA/Metal で演算ごとに
-//! H2D→カーネル→D2H を行うため）。詳細な区間定義・「同期待ち」を独立
-//! 区間にできない理由は README「`train --phases`」節を参照。実装は
-//! `measure_train_phases`/`measure_train_reuse_phases`（計測本体）と
-//! `run_train_phases`/`run_train_reuse_phases`（JSONL emit）に分離する。
-//!
-//! `gemm --mode reuse --phases`（イシュー #1182）: #1142（`docs/perf/
-//! cuda-gemm-candle-gate-remeasurement.md` §4.3・§8）が「reuse の計測
-//! 境界に残る H2D／D2H／同期の固定費が candle 比を押し下げている」と
-//! **推定**したまま未確定だった内容を、`train --phases` と同じ方法論で
-//! 実測確定する。`gemm --mode reuse`（`run_gemm_reuse`）1 反復の内側
-//! （`matmul` 区間）は `readout_var`（`to_tensor()` +
-//! `contiguous().as_slice().to_vec()`）をここでは展開し、`matmul`／
-//! `to_tensor`／`host_copy`／`checksum`／`iter_total` の 5 区間として
-//! `task:"gemm_phases"` の JSONL 行に出力する（`run_gemm_reuse` 本体は
-//! 変更しない）。`matmul` 区間の内側にホスト→デバイス転送・カーネル
-//! 実行・デバイス→ホスト転送・ストリーム同期が全て閉じており、公開
-//! API ではこれ以上分離できない。内訳（H2D／カーネル専有時間／D2H の
-//! 実測分解）は `crates/backend-cuda` 側の診断テスト
-//! （`gemm_reuse_phase_diag_tests`）が別途取り、突合結果を
-//! `docs/perf/cuda-gemm-reuse-phase-breakdown.md` に記録する。詳細は
-//! README「`gemm --mode reuse --phases`」節を参照。
-//!
-//! 借用ビュー readout（全デバイス既定経路。Metal は #3265 で既定化。
-//! イシュー #1337/#1437/#1438/#3265・codex-review 指摘 PR #1452 P2）: 上記
-//! `readout_var` の展開（`to_tensor` 区間 + `host_copy` 区間）は、
-//! #1182 §6/§9 が確定した「`host_copy`（`.to_vec()` の memcpy）が
-//! `iter_total` の 25.6〜53.0%（CUDA）を占める」の対策として、`readout_var`
-//! 自体を借用ビュー（`fandhe_ai::VarHostView`／`Tensor::host_slice`。
-//! #1335・#1336）へ切り替えたものを既定経路とする（#1438 で
-//! 旧計測専用 cargo feature（#1337 導入）を撤去し常時有効化。#1436/#1437
-//! が CUDA D2H 宛先未タッチによる N=1024/2048 の後退を診断・是正し、
-//! #1438 で全 N 非後退を確認したうえで既定化した）。`to_tensor` 区間は
-//! `Var::host_view()`（contiguous なら `Arc` 複製のみ）、`host_copy` 区間
-//! は借用スライス取得（追加コピーなし・想定 ≈0）。
-//!
-//! **Metal も既定経路に含める（#3265）**: #1520 の REJECT（共有負荷下の
-//! M4 Max。`docs/perf/metal-gemm-candle-gate-remeasurement.md` §17）は
-//! 書き換えず、#3184 G5（専有 Mac mini・`readout-r2`）が §15.1 の規則で
-//! ADOPT となったため、条件を変えた再測定の結果として `device` 分岐を
-//! 除去した（同 doc §20）。`--readout legacy`（A/B 用 override）は
-//! `to_tensor()` + `.to_vec()` の legacy 経路として残す。
-//!
-//! checksum（全要素 `f64` 逐次和）・parity（`GemmReference::verify`）の
-//! 契約・計算式はいずれの分岐でも不変（呼び出し側は両型とも
-//! `Deref<Target=[f32]>` のため無変更）。該当 API は crates.io 公開版
-//! `fandhe-ai =0.15.0`（v0.15.0 ピン更新。#1487 の `=0.8.0` 時点から
-//! 既に収録済み）のため、registry 解決のまま既定ビルドが成立する
-//! （path patch は不要。旧 `bench_fandhe_pin_guard.sh` は #1487 で撤去
-//! 済み）。
+//! - `gemm --mode reuse`: tape を 1 回だけ構築し、初期化コスト（init_s）をカーネル実行時間（中央値・Q1/Q3）と
+//!   分離して記録する。毎回新規 tape だと CUDA/Metal のタイル初期化コスト（コンテキスト作成・NVRTC
+//!   コンパイル等）が毎計測に入り、デバイス・グラフを使い回す candle / Burn と不公平になるため。
+//! - `train --mode reuse`: 同じ分離を学習ループへ適用。fresh はホスト経由 SGD（download → `p - lr*g` →
+//!   `apply_parameters`）、reuse は `fandhe_ai::DeviceParamStore` でデバイス上更新する（参照実装
+//!   `crates/facade/tests/device_param_store_train.rs`）。tape は step ごとに新規生成する: ノード列
+//!   クリア API が無く、使い回すと `Tape::backward` のコストが step 数に比例して非定常になるため。
+//! - 前提: `forward_resident` は D2H を伴わない。各 step の唯一のホスト同期点 `loss_readout`
+//!   （`loss.to_tensor().get()`）が前 step の backward・更新完了を保証する
+//!   （`docs/backend-cuda-async-execution-design.md` §3 I1/I2）。reuse が排除するのは毎 step の
+//!   ホスト経由 `p - lr*g` + H2D 再アップロード。
+//! - `--phases`（`train`・`infer`・`gemm --mode reuse`）: 公開 API 呼び出し境界の区間別 median/Q1/Q3 を
+//!   `task:"train_phases"` / `"gemm_phases"` / `"infer_phases"` の JSONL 行で出力する（GPU 内部の内訳ではない）。
+//!   `gemm --mode fresh` との組合せは MEASURE_ERROR。区間定義は README の各 `--phases` 節。
+//! - 借用ビュー readout（全デバイス既定。`--readout legacy` で `to_tensor()` + `.to_vec()` へ戻せる）:
+//!   `readout_var` は `fandhe_ai::VarHostView` を返し `host_copy` の memcpy を避ける。Metal を含める
+//!   根拠は `docs/perf/metal-gemm-candle-gate-remeasurement.md` §20。checksum（全要素 `f64` 逐次和）・
+//!   parity の契約は両分岐で同じ（`Deref<Target=[f32]>`）。
+//! - 該当 API は crates.io 公開版 `fandhe-ai =0.15.0` に収録済みで、registry 解決のまま既定ビルドが成立する。
 
 use bench_common::*;
 use fandhe_ai::compat::Sequential;
@@ -116,16 +34,13 @@ use std::time::{Duration, Instant};
 const FRAMEWORK: &str = "fandhe-ai";
 const VERSION: &str = "0.15.0";
 
-/// イシュー #1350: `--graph` が渡された `--task train` 計測の record
-/// 生成時に 1 回だけ呼び、launch 固定費の診断カウンタ（`fandhe_ai::
-/// cuda_graph_step_stats()`）を `bench_common::GraphStepStatsRecord`
-/// （facade 型を直接持たない bench-common 側の薄いコピー。`Record::
-/// graph_stats` 参照）へ詰め替える。呼び出し自体は計測ループの外
-/// （各 `run_train*` 関数の末尾、`Record` 組み立て直前）でのみ行うため
-/// 計測時間には計上されない。`cli.graph` が `None`（off 計測）のときは
-/// 呼び出し元が呼ばない契約（`graph-step` feature 無効ビルドでは
-/// `fandhe_ai::cuda_graph_step_stats` 自体が存在しないため、この関数
-/// 自体を `cfg(feature = "graph-step")` の外からは呼べない）。
+/// `--graph` が渡された `--task train` 計測の record 生成時に 1 回だけ呼び、launch 固定費の
+/// 診断カウンタ（`fandhe_ai::cuda_graph_step_stats()`）を `bench_common::GraphStepStatsRecord`
+/// （facade 型を直接持たない bench-common 側の薄いコピー。`Record::graph_stats` 参照）へ
+/// 詰め替える。呼び出しは計測ループの外（各 `run_train*` の末尾、`Record` 組み立て直前）で
+/// 行うため計測時間に入らない。`cli.graph` が `None`（off 計測）のときは呼び出し元が呼ばない契約
+/// （`graph-step` feature 無効ビルドでは `fandhe_ai::cuda_graph_step_stats` 自体が無く、この関数も
+/// `cfg(feature = "graph-step")` の外からは呼べない）。
 #[cfg(feature = "graph-step")]
 fn current_graph_stats() -> GraphStepStatsRecord {
     let s = fandhe_ai::cuda_graph_step_stats();
@@ -145,10 +60,9 @@ const TRAIN_STEPS: usize = 100;
 const TRAIN_WARMUP: usize = 20;
 const LR: f32 = 0.01;
 
-// `train --phases`（イシュー #1009）の区間名。JSONL の `phase` フィールド値
-// になる（`PhaseRecord` 側で `[a-z0-9_]+` allowlist 検証される定数のみ渡す
-// ため、定数自体もその制約を満たす）。README「train --phases」節の区間定義
-// 表と対応する。
+// `train --phases` の区間名。JSONL の `phase` フィールド値になる（`PhaseRecord` 側で
+// `[a-z0-9_]+` allowlist 検証される定数のみ渡すため、定数自体もその制約を満たす）。
+// README「train --phases」節の区間定義表と対応する。
 const PHASE_TAPE_BUILD: &str = "tape_build";
 const PHASE_LEAF_REGISTER: &str = "leaf_register";
 const PHASE_FORWARD: &str = "forward";
@@ -162,34 +76,24 @@ const PHASE_DEVICE_UPDATE: &str = "device_update";
 const PHASE_TAPE_DROP: &str = "tape_drop";
 const PHASE_STEP_TOTAL: &str = "step_total";
 
-// `gemm --mode reuse --phases`（イシュー #1182）の区間定数。#1142
-// §4.3 が「candle 比を押し下げている固定費は reuse 計測境界に残る
-// H2D／D2H／同期」と推定した内容を、公開 API 呼び出し境界で分解して
-// 実測確定するための計装。`matmul` 区間の内側に H2D（A/B のアップロード）
-// ・カーネル実行・D2H（結果ダウンロード）・ストリーム同期が全て閉じて
-// おり、fandhe-ai 0.12.0 の公開 API（`Var::matmul`）ではこれ以上分離
-// できない（内訳は CUDA／Metal／CPU 各バックエンドの
-// `gemm_reuse_phase_diag_tests` が別途取る。`docs/perf/
-// cuda-gemm-reuse-phase-breakdown.md`・`docs/perf/
-// metal-gemm-reuse-phase-breakdown.md` 参照。CPU はイシュー #1290
-// で診断テストを追加し実測は #1292 へ引き継ぐ）。
+// `gemm --mode reuse --phases` の区間定数。`matmul` 区間の内側に H2D（A/B のアップロード）・
+// カーネル実行・D2H（結果ダウンロード）・ストリーム同期が全て閉じており、fandhe-ai 0.12.0 の公開 API
+// （`Var::matmul`）ではこれ以上分離できない（内訳は CUDA／Metal／CPU 各バックエンドの
+// `gemm_reuse_phase_diag_tests` が別途取る。`docs/perf/cuda-gemm-reuse-phase-breakdown.md`・
+// `docs/perf/metal-gemm-reuse-phase-breakdown.md` 参照。CPU の実測は #1292 へ引き継ぎ）。
 const PHASE_GEMM_MATMUL: &str = "matmul";
 const PHASE_GEMM_TO_TENSOR: &str = "to_tensor";
 const PHASE_GEMM_HOST_COPY: &str = "host_copy";
 const PHASE_GEMM_CHECKSUM: &str = "checksum";
 const PHASE_GEMM_ITER_TOTAL: &str = "iter_total";
 
-// `infer --phases`（イシュー #1217）の区間定数。CPU fresh（`predict`）・
-// GPU fresh（`leaf_register`/`forward`。上の `PHASE_LEAF_REGISTER`/
-// `PHASE_FORWARD` を再利用）・reuse（`predict_resident`）で公開 API 呼び
-// 出しの粒度が異なるため、それぞれ 1 回の呼び出しに対応する区間を持つ。
-// `to_tensor`/`host_copy`/`checksum`/`iter_total` は `gemm --mode reuse
-// --phases`（イシュー #1182）の `readout_var` 展開と同一の意味（`Var`/
-// `Tensor` のホスト実体化 → コピー → 総和）であり、上の `PHASE_GEMM_*`
-// 定数をそのまま再利用する（task が異なる JSONL 行に同じ文字列値が乗る
-// だけで、`phase` は task ごとの名前空間ではなく区間の意味を表す値の
-// ため問題ない）。README「`infer --mode reuse` / `infer --phases`」節
-// 参照。
+// `infer --phases` の区間定数。CPU fresh（`predict`）・GPU fresh（`leaf_register`/`forward`。
+// 上の `PHASE_LEAF_REGISTER`/`PHASE_FORWARD` を再利用）・reuse（`predict_resident`）で公開 API
+// 呼び出しの粒度が異なるため、それぞれ 1 回の呼び出しに対応する区間を持つ。
+// `to_tensor`/`host_copy`/`checksum`/`iter_total` は `gemm --mode reuse --phases` の
+// `readout_var` 展開と同一の意味（ホスト実体化 → コピー → 総和）であり、上の `PHASE_GEMM_*` を
+// 再利用する（`phase` は task ごとの名前空間ではなく区間の意味を表す値のため問題ない）。
+// README「`infer --mode reuse` / `infer --phases`」節参照。
 const PHASE_INFER_PREDICT: &str = "predict";
 const PHASE_INFER_PREDICT_RESIDENT: &str = "predict_resident";
 
@@ -205,15 +109,12 @@ fn lap_end(phases: &mut Option<PhaseSamples>, phase: &'static str, t0: Option<In
     }
 }
 
-/// `train --phases` の 1 step 分の区間計測を保持する順序付きサンプル集合
-/// （イシュー #1009）。phase の初出順が `phase_index`（README「train
-/// --phases」節・summarize.py (b'') 節の表示順と一致させる）。
-/// `measure_train_phases`/`measure_train_reuse_phases` は全 phase を
-/// `TRAIN_STEPS` 回ずつ push する構造（ループ本体が phase を毎回同じ順序で
-/// 通過する）ため、同一 phase の `durations()` は要素数 `TRAIN_STEPS`・
-/// インデックス i が「同じ step」を指す前提が成り立つ
-/// （`tests::train_phases_each_step_phase_sum_does_not_exceed_total` が
-/// この前提を固定する）。
+/// `train --phases` の 1 step 分の区間計測を保持する順序付きサンプル集合。phase の初出順が
+/// `phase_index`（README「train --phases」節・summarize.py (b'') 節の表示順と一致させる）。
+/// `measure_train_phases`/`measure_train_reuse_phases` は全 phase を `TRAIN_STEPS` 回ずつ push
+/// する構造（ループ本体が phase を毎回同じ順序で通過する）ため、同一 phase の `durations()` は
+/// 要素数 `TRAIN_STEPS`・インデックス i が「同じ step」を指す前提が成り立つ
+/// （`tests::train_phases_each_step_phase_sum_does_not_exceed_total` が固定する）。
 struct PhaseSamples {
     order: Vec<&'static str>,
     samples: std::collections::HashMap<&'static str, Vec<Duration>>,
@@ -261,23 +162,15 @@ fn make_tape(device: &str) -> Result<Tape, Box<dyn std::error::Error>> {
     }
 }
 
-/// 借用ビュー readout を使うかを決める。`readout_var`／`checksum_var`／
-/// `checksum_tensor`／`measure_gemm_reuse_phases`／`measure_infer_phases`
-/// のインライン展開すべてがこの 1 箇所を経由する。
+/// 借用ビュー readout を使うかを決める。`readout_var`／`checksum_var`／`checksum_tensor`／
+/// `measure_gemm_reuse_phases`／`measure_infer_phases` のインライン展開すべてがこの 1 箇所を経由する。
 ///
-/// #3265: Metal の legacy フォールバック（旧 §13.5 が fail-closed に倒した
-/// 分岐）は、#3184 G5（専有 Mac mini・`readout-r2`）が
-/// `docs/perf/metal-gemm-candle-gate-remeasurement.md` §15.1 の規則で
-/// ADOPT となったため除去した。#1520（§17）の REJECT は書き換えず、条件を
-/// 変えた再測定として扱う（§20）。infer の Metal 経路も同じ関数を経由する
-/// ため借用ビューになる（checksum は同じ順序の `f64` 逐次和で bit 同一）。
-///
-/// イシュー #1477 追記: `readout_override`（`--readout legacy`／
-/// `--readout borrowed`。`cli.readout.as_deref()`）を渡すと
-/// 既定（借用ビュー）を上書きする。両腕を同一バイナリ・同一 facade
-/// ソースで run 単位 interleave 計測し、負荷変動と切替効果を分離するための
-/// 再計測専用 override（`docs/perf/metal-gemm-candle-gate-remeasurement.md`
-/// §15）。`None`（`--readout` 未指定）は全デバイスで借用ビュー。
+/// - 既定: 全デバイス（Metal 含む）で借用ビュー。根拠は
+///   `docs/perf/metal-gemm-candle-gate-remeasurement.md` §15.1・§20。infer の Metal 経路も同じ関数を
+///   経由する（checksum は同じ順序の `f64` 逐次和で bit 同一）。
+/// - `readout_override`（`--readout legacy`／`--readout borrowed`。`cli.readout.as_deref()`）:
+///   既定を上書きする。両腕を同一バイナリ・同一 facade ソースで run 単位 interleave 計測し、
+///   負荷変動と切替効果を分離するための再計測専用（同 doc §15）。`None` は借用ビュー。
 fn readout_uses_borrowed_view(readout_override: Option<&str>) -> bool {
     match readout_override {
         Some("borrowed") => true,
@@ -289,25 +182,17 @@ fn readout_uses_borrowed_view(readout_override: Option<&str>) -> bool {
     }
 }
 
-/// `readout_var`（`gemm --mode reuse` の `host_copy` 区間。#1182 §6/§9）
-/// の戻り型。既定（[`readout_uses_borrowed_view`] が `true`）では
-/// `fandhe_ai::VarHostView`（`Deref<Target=[f32]>`。#1335）を返し、
-/// `contiguous()` が `Arc` 複製のみで済む形状では memcpy を伴わない借用
-/// 読み出しになる（`docs/perf/cuda-gemm-reuse-phase-breakdown.md` §6/§9
-/// の (ii) を「checksum／parity 契約を一切変えず host_copy 側のみを
-/// 実現する」形で満たす。イシュー #1337・#1438 で既定経路化）。Metal
-/// では旧 legacy 経路（`to_tensor()` + `.to_vec()`。所有 `Vec<f32>`）を
-/// 維持する（`readout_uses_borrowed_view` doc 参照）。呼び出し側
-/// （`out.iter()`・`GemmReference::verify(&out)` の deref 強制）はいずれ
-/// の分岐でも無変更で成立する。
+/// `readout_var`（`gemm --mode reuse` の `host_copy` 区間。`docs/perf/cuda-gemm-reuse-phase-
+/// breakdown.md` §6/§9）の戻り型。既定（[`readout_uses_borrowed_view`] が `true`）では
+/// `fandhe_ai::VarHostView`（`Deref<Target=[f32]>`）を返し、`contiguous()` が `Arc` 複製のみで済む
+/// 形状では memcpy を伴わない借用読み出しになる（checksum／parity 契約を変えず host_copy 側のみを
+/// 実現する）。legacy（`--readout legacy`）は `to_tensor()` + `.to_vec()`（所有 `Vec<f32>`）。
+/// 呼び出し側（`out.iter()`・`GemmReference::verify(&out)` の deref 強制）はどちらの分岐でも無変更で
+/// 成立する。
 ///
-/// `VarHostView`／`Var::host_view` は crates.io 公開版
-/// `fandhe-ai =0.15.0`（v0.15.0 ピン更新。#1487 の `=0.8.0` 時点から既に
-/// 収録済み）のため、registry 解決のまま既定ビルドが成立する（path
-/// patch は不要。旧
-/// `bench_fandhe_pin_guard.sh` は #1487 で撤去済み。#1438 で既定経路化・
-/// 旧計測専用 cargo feature〈#1337 導入〉は撤去済み。`--readout
-/// legacy` の分岐は runtime 判定のためこの制約と無関係に成立する）。
+/// `VarHostView`／`Var::host_view` は crates.io 公開版 `fandhe-ai =0.15.0` に収録済みのため、
+/// registry 解決のまま既定ビルドが成立する（path patch は不要。`--readout legacy` は runtime 判定で
+/// この制約と無関係）。
 enum HostReadout {
     Borrowed(fandhe_ai::VarHostView),
     Owned(Vec<f32>),
@@ -372,20 +257,15 @@ fn checksum_var(
 }
 
 /// Host-materialize a Var result and return the raw elements (forces sync).
-/// `run_gemm`/`run_gemm_reuse`（イシュー #970）は checksum（全要素和）に
-/// 加え要素単位の参照比較（`GemmReference::verify`）が必要なため、
-/// `checksum_var` とは別に [`HostReadout`] を返す readout を用意する
-/// （`checksum_var`/`checksum_tensor` は `run_infer` が引き続き使うため
-/// シグネチャを変更しない）。
+/// `run_gemm`/`run_gemm_reuse` は checksum（全要素和）に加え要素単位の参照比較
+/// （`GemmReference::verify`）が必要なため、`checksum_var` とは別に [`HostReadout`] を返す
+/// readout を用意する（`checksum_var`/`checksum_tensor` は `run_infer` が使う）。
 ///
-/// イシュー #1337・#1438・#3265: 既定は `Var::to_tensor()` + `.to_vec()`
-/// （旧 legacy 経路の `host_copy` memcpy）の代わりに `Var::host_view()`
-/// （`contiguous()` が `Arc` 複製のみで済む場合は memcpy を伴わない）を
-/// 返す。`--readout legacy` は [`readout_uses_borrowed_view`]（codex-review
-/// 指摘・PR #1452 P2）により legacy 経路を通る。戻り値
-/// （[`HostReadout`]）はいずれの分岐も `Deref<Target=[f32]>` のため、
-/// 呼び出し側（`run_gemm`/`run_gemm_reuse`/`measure_gemm_reuse_phases`
-/// の `out.iter()`・`reference.verify(&out)`）は無変更で成立する。
+/// 既定は `Var::host_view()`（`contiguous()` が `Arc` 複製のみで済む場合は memcpy を伴わない）。
+/// `--readout legacy` は [`readout_uses_borrowed_view`] により `Var::to_tensor()` + `.to_vec()` の
+/// legacy 経路を通る。戻り値（[`HostReadout`]）はどちらも `Deref<Target=[f32]>` のため、呼び出し側
+/// （`run_gemm`/`run_gemm_reuse`/`measure_gemm_reuse_phases` の `out.iter()`・
+/// `reference.verify(&out)`）は無変更で成立する。
 fn readout_var(
     v: &fandhe_ai::Var,
     readout_override: Option<&str>,
@@ -450,13 +330,11 @@ fn readout_tensor(
     Ok(TensorReadout::Owned(owned))
 }
 
-/// `gemm --mode reuse` が常駐入力経路（`Tape::upload_resident`／
-/// `matmul_resident`。fandhe-ai 0.12.0・#3250）を使うかを計測前に決める。
-/// 0.12.0 の CUDA `gemm_device` は `Fp32Strict` のみ対応で TF32 系は
-/// `Unsupported` になるため、`--tf32` はホスト入力・Tape 経路のまま残す
-/// （計測中に `Unsupported` で初めて気づかないよう純関数で固定する。#3272）。
-/// `--device-checksum` は常駐版の `matmul_checksum` が無く、tape にノードを
-/// 積まない従来経路（`run_gemm_reuse_device_checksum`）のまま残す。
+/// `gemm --mode reuse` が常駐入力経路（`Tape::upload_resident`／`matmul_resident`）を使うかを
+/// 計測前に決める。fandhe-ai 0.12.0 の CUDA `gemm_device` は `Fp32Strict` のみ対応で TF32 系は `Unsupported` に
+/// なるため、`--tf32` はホスト入力・Tape 経路のまま残す（計測中に `Unsupported` で初めて気づかない
+/// よう純関数で固定する）。`--device-checksum` は常駐版の `matmul_checksum` が無く、tape にノードを
+/// 積まない経路（`run_gemm_reuse_device_checksum`）のまま残す。
 fn gemm_reuse_uses_resident_input(cli: &Cli) -> bool {
     !cli.tf32 && !cli.device_checksum
 }
@@ -481,11 +359,9 @@ fn gemm_binding_store(
 }
 
 fn gemm_inputs(n: usize) -> Result<(Tensor<f32>, Tensor<f32>), Box<dyn std::error::Error>> {
-    // イシュー #970 codex-review 指摘（PR #978・P1）: `n * n`（要素数）を
-    // 入力ベクタ生成前に `gemm_element_count` で検証する（`--size` は
-    // 未検証な CLI 入力であり、無検証の乗算は debug で panic・release では
-    // wrap した長さで確保・使用してしまう）。`run_gemm`/`run_gemm_reuse`
-    // 双方がこの関数を経由するため、両経路とも生成前検証が及ぶ。
+    // `n * n`（要素数）を入力ベクタ生成前に `gemm_element_count` で検証する（`--size` は未検証な CLI
+    // 入力であり、無検証の乗算は debug で panic・release では wrap した長さで確保・使用してしまう）。
+    // `run_gemm`/`run_gemm_reuse` 双方がこの関数を経由するため、両経路とも生成前検証が及ぶ。
     let len = gemm_element_count(n)?;
     let a = Xorshift64Star::new(SEED_A).fill_vec(len);
     let b = Xorshift64Star::new(SEED_B).fill_vec(len);
@@ -495,9 +371,8 @@ fn gemm_inputs(n: usize) -> Result<(Tensor<f32>, Tensor<f32>), Box<dyn std::erro
 fn run_gemm(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let n = cli.size;
     let (a_data, b_data) = gemm_inputs(n)?;
-    // 要素単位検証（イシュー #970）の参照値。本体 `backend-cpu::parity::
-    // matmul_reference_fma` と同じ FMA 契約（f32 mul_add・逐次 k 昇順）の
-    // 参照 GEMM を計測窓の外（warmup 前）で 1 回だけ計算する。
+    // 要素単位検証の参照値。本体 `backend-cpu::parity::matmul_reference_fma` と同じ FMA 契約
+    // （f32 mul_add・逐次 k 昇順）の参照 GEMM を計測窓の外（warmup 前）で 1 回だけ計算する。
     let a_host = a_data
         .contiguous()
         .as_slice()
@@ -510,10 +385,9 @@ fn run_gemm(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         .to_vec();
     let reference = GemmReference::compute(n, &a_host, &b_host)?;
 
-    // イシュー #1339: `--device-checksum` は fresh モードでも計測窓を
-    // 「tape 構築 → 葉登録 → `matmul_checksum(ChecksumOnly)`」へ置換する
-    // （`device-checksum` feature 有効時のみ到達。`dispatch` が feature
-    // 無効ビルドでは事前に MEASURE_ERROR にする）。
+    // `--device-checksum` は fresh モードでも計測窓を「tape 構築 → 葉登録 →
+    // `matmul_checksum(ChecksumOnly)`」へ置換する（`device-checksum` feature 有効時のみ到達。
+    // `dispatch` が feature 無効ビルドでは事前に MEASURE_ERROR にする）。
     #[cfg(feature = "device-checksum")]
     if cli.device_checksum {
         return run_gemm_device_checksum(cli, &a_data, &b_data, &reference);
@@ -525,33 +399,25 @@ fn run_gemm(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let one = |sync_checksum: &mut f64,
                parity: &mut Option<ParityStats>|
      -> Result<Duration, Box<dyn std::error::Error>> {
-        // fresh tape per measurement (no accumulated graph)。計時開始は
-        // tape 構築より前に置く（イシュー #925 レビュー指摘）。「fresh は
-        // tape/デバイス初期化コスト（CUDA コンテキスト作成・NVRTC カーネル
-        // コンパイル等）を毎計測に含む」という上記モジュールコメント・reuse
-        // モードとの対比説明が実際の計測範囲と一致するようにするため。
+        // fresh tape per measurement (no accumulated graph)。計時開始は tape 構築より前に置く
+        // （「fresh は tape/デバイス初期化コスト〈CUDA コンテキスト作成・NVRTC カーネルコンパイル等〉を
+        // 毎計測に含む」という上記モジュールコメント・reuse との対比が実際の計測範囲と一致するように）。
         let start = Instant::now();
         let tape = make_tape(&cli.device)?;
         let a = tape.var(&a_data);
         let b = tape.var(&b_data);
         let c = a.matmul(&b)?;
-        // sync: materialize result on host and read elements（従来どおり
-        // 計測窓内。checksum の計算コストも従来と変えない）。
+        // sync: materialize result on host and read elements（計測窓内。checksum の計算コストも含む）。
         let out = readout_var(&c, cli.readout.as_deref())?;
         *sync_checksum = out.iter().map(|&x| x as f64).sum();
         let elapsed = start.elapsed();
-        // イシュー #965 codex-review 指摘: sync_checksum は毎反復上書きされる
-        // ため、ループ後に最後の値だけを検査すると途中反復の縮退を見逃す。
-        // burn 側の縮退 checksum 遮断（bench-burn/src/main.rs）と対称に、
-        // fandhe-ai 側でも将来同種の不具合が出た場合に壊れた計算の実行時間を
-        // 性能値として記録しないよう、checksum 計算直後・warmup を含む
-        // 全反復で検査する。
+        // sync_checksum は毎反復上書きされるため、ループ後に最後の値だけを検査すると途中反復の縮退を
+        // 見逃す。burn 側の縮退 checksum 遮断（bench-burn/src/main.rs）と対称に、壊れた計算の実行時間を
+        // 性能値として記録しないよう、checksum 計算直後・warmup を含む全反復で検査する。
         validate_gemm_checksum(*sync_checksum)?;
-        // イシュー #970: 要素単位の複合判定（O(n^2)）は計測窓の外で行う
-        // （GEMM 自体は O(n^3) だが、比較コストが計測時間へ混入するのを
-        // 避けるため elapsed 取得後に実行する）。反復間の worst-case を
-        // 保持し、途中反復の破損（要素の入れ替わり等、checksum では
-        // 見逃しうる破損）も見逃さない。
+        // 要素単位の複合判定（O(n^2)）は計測窓の外で行う（GEMM 自体は O(n^3) だが、比較コストが
+        // 計測時間へ混入しないよう elapsed 取得後に実行する）。反復間の worst-case を保持し、
+        // 途中反復の破損（要素の入れ替わり等、checksum では見逃しうる破損）も見逃さない。
         let stats = reference.verify_strict(&out)?;
         *parity = Some(match parity.take() {
             Some(prev) => prev.worst(stats),
@@ -583,15 +449,12 @@ fn run_gemm(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         mode: "fresh",
         init_s: None,
         parity,
-        // イシュー #1983: `validate_tf32_flag` が `--task gemm --device
-        // cuda` の素の GEMM に限定して受理済みのため、ここでは cli 値を
-        // そのまま反映する（`--tf32` なしなら常に `false`＝結線前と bit
-        // 同一）。
+        // `validate_tf32_flag` が `--task gemm --device cuda` の素の GEMM に限定して受理済みのため、
+        // ここでは cli 値をそのまま反映する（`--tf32` なしなら常に `false`）。
         tf32: cli.tf32,
         managed: cli.managed,
         device_checksum: cli.device_checksum,
-        // イシュー #1350: `--graph` は `--task train` 限定（dispatch の
-        // ゲート参照）のため gemm 計測では常に None。
+        // `--graph` は `--task train` 限定（dispatch のゲート参照）のため gemm 計測では常に None。
         graph: None,
         graph_stats: None,
         readout: cli.readout.as_deref(),
@@ -689,21 +552,18 @@ fn run_gemm_reuse_resident(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-/// ホスト入力・Tape 経路の gemm reuse（#3272 以降は `--tf32`／`--device-checksum`
-/// 専用。旧条件の再現はこの関数が担う）。
+/// ホスト入力・Tape 経路の gemm reuse（`--tf32`／`--device-checksum` 専用。診断フラグ
+/// `--diag-legacy-tape-reuse` による旧条件の再現もこの関数が担う）。
 ///
-/// `--mode reuse` の gemm 計測（イシュー #925）。tape/デバイスを 1 回だけ
-/// 構築し、その構築 + 葉 Var 登録 + 初回 matmul + ホスト実体化までの経過を
-/// init_s として分離記録したうえで、同一 tape 上で warmup 残り + 計測を回す。
-/// 葉 Var（A・B）は 1 回だけ登録して使い回すが、matmul の結果ノードは呼ぶ
-/// たびに tape へ蓄積される（N=2048 で約 16 MiB/回 × 40 回 ≒ 640 MiB。
-/// N=4096 でも約 2.6 GiB で対象 GPU メモリ内に収まる。README 計測プロトコル
-/// 節に明記）。
+/// `--mode reuse` の gemm 計測。tape/デバイスを 1 回だけ構築し、その構築 + 葉 Var 登録 +
+/// 初回 matmul + ホスト実体化までの経過を init_s として分離記録したうえで、同一 tape 上で
+/// warmup 残り + 計測を回す。葉 Var（A・B）は 1 回だけ登録して使い回すが、matmul の結果ノードは
+/// 呼ぶたびに tape へ蓄積される（N=2048 で約 16 MiB/回 × 40 回 ≒ 640 MiB。N=4096 でも約 2.6 GiB
+/// で対象 GPU メモリ内に収まる。README 計測プロトコル節に明記）。
 fn run_gemm_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let n = cli.size;
     let (a_data, b_data) = gemm_inputs(n)?;
-    // イシュー #970: 参照 GEMM は init_s 計測（tape/デバイス初期化コスト）
-    // を汚さないよう、init_start より前に計算する。
+    // 参照 GEMM は init_s 計測（tape/デバイス初期化コスト）を汚さないよう、init_start より前に計算する。
     let a_host = a_data
         .contiguous()
         .as_slice()
@@ -716,9 +576,8 @@ fn run_gemm_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error>
         .to_vec();
     let reference = GemmReference::compute(n, &a_host, &b_host)?;
 
-    // イシュー #1339: reuse モードも `--device-checksum` で init_s の定義を
-    // 「tape 構築 + 葉登録 + 初回 `matmul_checksum` + 8 バイト読み戻し」へ
-    // 置換する（`device-checksum` feature 有効時のみ到達）。
+    // reuse モードも `--device-checksum` で init_s の定義を「tape 構築 + 葉登録 + 初回
+    // `matmul_checksum` + 8 バイト読み戻し」へ置換する（`device-checksum` feature 有効時のみ到達）。
     #[cfg(feature = "device-checksum")]
     if cli.device_checksum {
         return run_gemm_reuse_device_checksum(cli, &a_data, &b_data, &reference);
@@ -736,13 +595,10 @@ fn run_gemm_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error>
         let out0 = readout_var(&c0, cli.readout.as_deref())?;
         let checksum: f64 = out0.iter().map(|&x| x as f64).sum();
         let init_s = init_start.elapsed().as_secs_f64();
-        // イシュー #965 codex-review 指摘: checksum は毎反復上書きされるため、
-        // ループ後に最後の値だけを検査すると途中反復の縮退を見逃す。init 計測分
-        // を含め reuse 経路（同一 tape を使い回す）でも fresh 経路と同様に
-        // checksum 計算直後・全反復で検証する。
+        // checksum は毎反復上書きされるため、ループ後に最後の値だけを検査すると途中反復の縮退を見逃す。
+        // init 計測分を含め reuse 経路でも fresh 経路と同様に checksum 計算直後・全反復で検証する。
         validate_gemm_checksum(checksum)?;
-        // イシュー #970: init 計測分の要素単位検証は init_s の外（elapsed 取得後）
-        // で行う。以後の反復と worst-case で集約する。
+        // init 計測分の要素単位検証は init_s の外（elapsed 取得後）で行う。以後の反復と worst-case で集約する。
         (checksum, init_s, reference.verify_strict(&out0)?)
     };
     // #3265: init の結果ノードも解放し、計測反復と同じ状態（葉 2 個のみ）から始める。
@@ -752,10 +608,9 @@ fn run_gemm_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error>
         release_gemm_reuse_iteration(&mut tape)?;
     }
 
-    // 残り warmup（1 回は init 計測内で消費済み）+ 計測本体。同一 tape・同一
-    // 葉（反復ごとに `tape.leaf(i)` で再取得）を使い回し、matmul のみを繰り返す。
-    // #3265: 反復の結果ノードは tape に積まれ続けるため、窓の外で `reset` する
-    // （candle が `c` を反復ごとに捨てる挙動との非対称の是正）。
+    // 残り warmup（1 回は init 計測内で消費済み）+ 計測本体。同一 tape・同一葉（反復ごとに
+    // `tape.leaf(i)` で再取得）を使い回し、matmul のみを繰り返す。反復の結果ノードは tape に積まれ
+    // 続けるため、窓の外で `reset` する（candle が `c` を反復ごとに捨てる挙動と揃える）。
     let mut one = |tape: &mut Tape| -> Result<Duration, Box<dyn std::error::Error>> {
         let elapsed = {
             // 葉の再取得は計測窓の外（`start` より前）。
@@ -799,13 +654,11 @@ fn run_gemm_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error>
         mode: "reuse",
         init_s: Some(init_s),
         parity: Some(parity),
-        // イシュー #1983: `validate_tf32_flag` が `--task gemm --device
-        // cuda`（reuse 込み）の素の GEMM に限定して受理済み。
+        // `validate_tf32_flag` が `--task gemm --device cuda`（reuse 込み）の素の GEMM に限定して受理済み。
         tf32: cli.tf32,
         managed: cli.managed,
         device_checksum: cli.device_checksum,
-        // イシュー #1350: gemm は `--graph` 対象外（dispatch のゲート
-        // 参照）。
+        // gemm は `--graph` 対象外（dispatch のゲート参照）。
         graph: None,
         graph_stats: None,
         readout: cli.readout.as_deref(),
@@ -819,16 +672,13 @@ fn run_gemm_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// `run_gemm` の `--device-checksum` 分岐（イシュー #1339。`device-checksum`
-/// feature 有効時のみコンパイルされる）。計測窓を「fresh tape 構築 → 葉
-/// 登録 → `matmul_checksum(ChecksumOnly)`」へ置換し、GPU バックエンドでは
-/// `C` のホスト download を毎反復回避する契約（`BackendOps::gemm_checksum`
-/// doc 参照。CUDA／Metal は本イシュー時点で未実装のため
-/// `BackendError::Unsupported` がそのまま伝播し MEASURE_ERROR になる）。
-/// ループ後の未計時 1 反復（`ChecksumReadout::WithOutput`）で要素単位
-/// parity（`GemmReference::verify`）と、決定的カーネルであれば成り立つ
-/// はずの「末尾 checksum と最終計時反復の checksum の bit 一致」を検証
-/// する（AC-2）。
+/// `run_gemm` の `--device-checksum` 分岐（`device-checksum` feature 有効時のみコンパイルされる）。
+/// 計測窓を「fresh tape 構築 → 葉登録 → `matmul_checksum(ChecksumOnly)`」へ置換し、GPU
+/// バックエンドでは `C` のホスト download を毎反復回避する契約（`BackendOps::gemm_checksum` doc
+/// 参照。CUDA／Metal は #1339 時点で未実装のため `BackendError::Unsupported` がそのまま伝播し MEASURE_ERROR
+/// になる）。ループ後の未計時 1 反復（`ChecksumReadout::WithOutput`）で要素単位 parity
+/// （`GemmReference::verify`）と、決定的カーネルであれば成り立つはずの「末尾 checksum と最終計時
+/// 反復の checksum の bit 一致」を検証する。
 #[cfg(feature = "device-checksum")]
 fn run_gemm_device_checksum(
     cli: &Cli,
@@ -907,10 +757,9 @@ fn run_gemm_device_checksum(
     Ok(())
 }
 
-/// `run_gemm_reuse` の `--device-checksum` 分岐（イシュー #1339。
-/// [`run_gemm_device_checksum`] の reuse 版）。`init_s` は「tape 構築 +
-/// 葉登録 + 初回 `matmul_checksum` + 8 バイト読み戻し」までの経過時間
-/// と再定義する（README「計測プロトコル」節に明記する契約差分）。
+/// `run_gemm_reuse` の `--device-checksum` 分岐（[`run_gemm_device_checksum`] の reuse 版）。
+/// `init_s` は「tape 構築 + 葉登録 + 初回 `matmul_checksum` + 8 バイト読み戻し」までの経過時間と
+/// 再定義する（README「計測プロトコル」節に明記する契約差分）。
 #[cfg(feature = "device-checksum")]
 fn run_gemm_reuse_device_checksum(
     cli: &Cli,
@@ -1008,28 +857,22 @@ struct GemmResidentRun {
     last_out_bits: Vec<u32>,
 }
 
-/// `gemm --mode reuse` の常駐入力経路（#3272。fandhe-ai 0.12.0・#3250）の
-/// 計測本体。`run_gemm_reuse`（主行）と `run_gemm_reuse_phases`（区間分解）の
-/// 両方がこの 1 関数を通るので、2 つの条件が食い違わない。
+/// `gemm --mode reuse` の常駐入力経路（fandhe-ai 0.12.0）の計測本体。`run_gemm_reuse`（主行）と
+/// `run_gemm_reuse_phases`（区間分解）の両方がこの 1 関数を通るので、2 つの条件が食い違わない。
 ///
-/// 比較相手（candle・PyTorch）は A・B を計測窓の外で 1 回だけデバイスへ置く。
-/// ここでも `upload_resident` を init で 1 回だけ呼び、窓の中は
-/// `matmul_resident`（カーネル・D2H・同期を含む。tape にノードを積まない）→
-/// readout → checksum だけにする（#3264 §7.1 (4)）。結果ノードの蓄積
-/// （#3265 の解放処理が必要だった非対称）は構造的に生じない。
+/// 比較相手（candle・PyTorch）は A・B を計測窓の外で 1 回だけデバイスへ置く。ここでも
+/// `upload_resident` を init で 1 回だけ呼び、窓の中は `matmul_resident`（カーネル・D2H・同期を含む。
+/// tape にノードを積まない）→ readout → checksum だけにする。結果ノードの蓄積は構造的に生じない。
 ///
-/// init_s: tape 構築 + 束縛用 store 作成 + A・B の upload + 初回
-/// `matmul_resident` + readout（最初の D2H が upload の完了を保証する）。
-/// 参照 GEMM は init_s を汚さないよう `init_start` より前に計算する。
-/// 窓の外で `validate_gemm_checksum` と `verify_strict` を全反復で行い、
-/// worst 集約する。常駐 API の `Unsupported` 等はホスト経路へ戻さず
-/// `MEASURE_ERROR` として返す（別条件の行が `reuse` として残るのを防ぐ）。
-///
-/// `verify_after_loop`（イシュー #3680。診断専用・既定 `false`）が `true` のとき、
-/// 反復内の `verify_strict`（参照 N² と出力 N² の全要素比較）をループの後へ移す。
-/// 窓の中（`iter_start`〜`elapsed`）は変えない。parity の検査対象は 39 反復から
-/// init と最終反復の 2 回に減り、途中の反復は checksum の bit 一致で代える
-/// （[`check_checksum_bits_stable`]）。通常 bench の parity 契約ではない。
+/// - init_s: tape 構築 + 束縛用 store 作成 + A・B の upload + 初回 `matmul_resident` + readout
+///   （最初の D2H が upload の完了を保証する）。参照 GEMM は `init_start` より前に計算する。
+/// - 窓の外で `validate_gemm_checksum` と `verify_strict` を全反復で行い、worst 集約する。
+/// - 常駐 API の `Unsupported` 等はホスト経路へ戻さず `MEASURE_ERROR` として返す
+///   （別条件の行が `reuse` として残るのを防ぐ）。
+/// - `verify_after_loop`（診断専用・既定 `false`）が `true` のとき、反復内の `verify_strict`
+///   （参照 N² と出力 N² の全要素比較）をループの後へ移す。窓の中（`iter_start`〜`elapsed`）は
+///   変えない。parity の検査対象は 39 反復から init と最終反復の 2 回に減り、途中の反復は checksum の
+///   bit 一致で代える（[`check_checksum_bits_stable`]）。通常 bench の parity 契約ではない。
 fn measure_gemm_reuse_resident(
     cli: &Cli,
     record_phases: bool,
@@ -1065,9 +908,8 @@ fn measure_gemm_reuse_resident(
     let init_checksum_bits = checksum.to_bits();
     drop(out0);
 
-    // 区間記録は診断（`--phases`）のときだけ有効にする。通常計測では
-    // 区間用の `Instant::now`／`PhaseSamples::push` を一切実行せず、
-    // 主行の median_s・GFLOP/s へ診断費用を混入させない（codex P2）。
+    // 区間記録は診断（`--phases`）のときだけ有効にする。通常計測では区間用の `Instant::now`／
+    // `PhaseSamples::push` を実行せず、主行の median_s・GFLOP/s へ診断費用を混入させない。
     let mut phases: Option<PhaseSamples> = record_phases.then(PhaseSamples::new);
     let mut durations = Vec::new();
     let mut last_out_bits = Vec::new();
@@ -1145,12 +987,10 @@ fn measure_gemm_reuse_resident(
     })
 }
 
-/// `gemm --mode reuse --phases`（イシュー #1182）の計測本体。#3272 以降は
-/// 主行（`run_gemm_reuse`）と同じ常駐入力経路（[`measure_gemm_reuse_resident`]）
-/// を区間分解する。区間名 5 つと順序は `summarize.py` の固定契約のまま、
-/// 意味だけが変わる: `matmul` = `matmul_resident`（カーネル・D2H・同期を含む）、
-/// `to_tensor` = readout の構築、`host_copy` = スライス取得（legacy は
-/// `to_vec`）、`checksum` = 全要素和。
+/// `gemm --mode reuse --phases` の計測本体。主行（`run_gemm_reuse`）と同じ常駐入力経路
+/// （[`measure_gemm_reuse_resident`]）を区間分解する。区間名 5 つと順序は `summarize.py` の固定契約:
+/// `matmul` = `matmul_resident`（カーネル・D2H・同期を含む）、`to_tensor` = readout の構築、
+/// `host_copy` = スライス取得（legacy は `to_vec`）、`checksum` = 全要素和。
 fn measure_gemm_reuse_phases(
     cli: &Cli,
 ) -> Result<(PhaseSamples, f64, f64, ParityStats), Box<dyn std::error::Error>> {
@@ -1217,7 +1057,7 @@ fn emit_gemm_phase_records(
     Ok(())
 }
 
-/// `--task gemm --mode reuse --phases`（イシュー #1182）。
+/// `--task gemm --mode reuse --phases`。
 fn run_gemm_reuse_phases(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let (phases, checksum, init_s, parity) = measure_gemm_reuse_phases(cli)?;
     emit_gemm_phase_records(cli, &phases, "reuse", checksum, Some(init_s), parity)
@@ -1232,12 +1072,11 @@ fn mlp_data() -> Result<(Tensor<f32>, Tensor<f32>), Box<dyn std::error::Error>> 
     ))
 }
 
-/// `--diag-verify-after-loop`（値なしフラグ。イシュー #3680）。診断専用で、
-/// `gemm --mode reuse` の常駐入力経路の反復内 `verify_strict` をループの後へ移す
-/// （[`measure_gemm_reuse_resident`] の `verify_after_loop`）。GB10 の N=256・512 で
-/// bench の reuse 窓が診断より遅い原因が「窓の外の検算の位置」かを切り分ける腕。
-/// `bench-common::Cli` は bench-candle／bench-burn と共有のため触らず、
-/// `--infer-batch` と同じく `std::env::args()` から読む。
+/// `--diag-verify-after-loop`（値なしフラグ）。診断専用で、`gemm --mode reuse` の常駐入力経路の
+/// 反復内 `verify_strict` をループの後へ移す（[`measure_gemm_reuse_resident`] の `verify_after_loop`）。
+/// GB10 の N=256・512 で bench の reuse 窓が診断より遅い原因が「窓の外の検算の位置」かを切り分ける腕。
+/// `bench-common::Cli` は bench-candle／bench-burn と共有のため触らず、`--infer-batch` と同じく
+/// `std::env::args()` から読む。
 fn diag_verify_after_loop_from_args(args: &[String]) -> bool {
     args.iter().any(|a| a == "--diag-verify-after-loop")
 }
@@ -1281,12 +1120,11 @@ fn check_diag_verify_after_loop(cli: &Cli, args: &[String]) -> Result<(), String
     Ok(())
 }
 
-/// `--diag-legacy-tape-reuse`（値なしフラグ。イシュー #4158）。診断専用で、
-/// `--device cpu --mode reuse` の gemm／train を #3566・#3635 より前の条件
-/// （ホスト入力・Tape 経路で結果ノードを `Tape` に溜め続ける）へ戻す。eager release
-/// （`autodiff::eager_release`）は `Var::matmul` からしか呼ばれず、現行の常駐経路では
-/// 機構が届かないため、サイズゲートの A/B にはこの腕が要る。`bench-common::Cli` は
-/// 触らず `std::env::args()` から読む。既定の経路判定関数は変えない。
+/// `--diag-legacy-tape-reuse`（値なしフラグ）。診断専用で、`--device cpu --mode reuse` の gemm／train を
+/// ホスト入力・Tape 経路で結果ノードを `Tape` に溜め続ける条件へ戻す。eager release
+/// （`autodiff::eager_release`）は `Var::matmul` からしか呼ばれず、現行の常駐経路では機構が届かない
+/// ため、サイズゲートの A/B にはこの腕が要る。`bench-common::Cli` は触らず `std::env::args()` から読む。
+/// 既定の経路判定関数は変えない。
 fn diag_legacy_tape_reuse_from_args(args: &[String]) -> bool {
     args.iter().any(|a| a == "--diag-legacy-tape-reuse")
 }
@@ -1325,13 +1163,12 @@ fn check_diag_legacy_tape_reuse(cli: &Cli, args: &[String]) -> Result<(), String
     Ok(())
 }
 
-/// `--diag-host-input-reuse`（値なしフラグ。イシュー #4163）。診断専用で、
-/// `--task infer --mode reuse --device cuda` の窓内を、常駐入力の
-/// `predict_resident_input`（スコアボード G-CUDA-INF reuse の本番経路）から
-/// ホスト入力の `Sequential::predict_resident` へ差し替える。推論チェーンの
-/// Graph capture は `ChainInput::Host` でしか発火しないため、常駐入力の本番経路では
-/// 「推論 Graph 既定化」の効果は created stream 化だけになる。capture まで含めた
-/// 効果を測る腕がこれ。`bench-common::Cli` は触らず `std::env::args()` から読む。
+/// `--diag-host-input-reuse`（値なしフラグ）。診断専用で、`--task infer --mode reuse --device cuda` の
+/// 窓内を、常駐入力の `predict_resident_input`（スコアボード G-CUDA-INF reuse の本番経路）から
+/// ホスト入力の `Sequential::predict_resident` へ差し替える。推論チェーンの Graph capture は
+/// `ChainInput::Host` でしか発火しないため、常駐入力の本番経路では「推論 Graph 既定化」の効果は
+/// created stream 化だけになる。capture まで含めた効果を測る腕がこれ。`bench-common::Cli` は触らず
+/// `std::env::args()` から読む。
 fn diag_host_input_reuse_from_args(args: &[String]) -> bool {
     args.iter().any(|a| a == "--diag-host-input-reuse")
 }
@@ -1385,10 +1222,9 @@ fn check_checksum_bits_stable(init_bits: u64, iter_bits: &[u64]) -> Result<(), S
     Ok(())
 }
 
-/// `--infer-batch` の許容値（イシュー #2115。`--task infer` 限定。
-/// 既定 [`BATCH`] = 64 は allowlist の要素で、指定なしの挙動・既存レコード
-/// は不変）。1024／4096 は「N=1024/4096」条件（CUDA 推論チェーン capture の
-/// A/B）の判定セル。allowlist 外は MEASURE_ERROR で fail-closed 拒否する
+/// `--infer-batch` の許容値（`--task infer` 限定。既定 [`BATCH`] = 64 は allowlist の要素で、
+/// 指定なしの挙動・既存レコードは不変）。1024／4096 は「N=1024/4096」条件（CUDA 推論チェーン
+/// capture の A/B）の判定セル。allowlist 外は MEASURE_ERROR で fail-closed 拒否する
 /// （security.md A03。値を自由なサイズとして流さない）。
 const INFER_BATCH_ALLOWLIST: [usize; 3] = [64, 1024, 4096];
 
@@ -1501,13 +1337,10 @@ fn run_train(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         tf32: false,
         managed: cli.managed,
         device_checksum: false,
-        // イシュー #1350: `run_train`（fresh）は毎 step ホスト側で
-        // `p - lr*g` を計算する経路で `DeviceParamStore::step`（capture
-        // 対象の update 区間）に到達しないが、`--graph` 値自体は対照
-        // 計測（design doc §9・実装計画 (c)）として記録する。
-        // `graph_stats` はプロセスワイド累積カウンタのため、この経路で
-        // 実際に capture／replay されていなければ 0 のまま記録される
-        // （実際に到達するかどうかも本計測の観測対象）。
+        // `run_train`（fresh）は毎 step ホスト側で `p - lr*g` を計算する経路で `DeviceParamStore::step`
+        // （capture 対象の update 区間）に到達しないが、`--graph` 値自体は対照計測（design doc §9）として
+        // 記録する。`graph_stats` はプロセスワイド累積カウンタのため、この経路で capture／replay
+        // されていなければ 0 のまま記録される（実際に到達するかどうかも本計測の観測対象）。
         graph: cli.graph.as_deref(),
         readout: None,
         metal_split_k: cli.metal_split_k.as_deref(),
@@ -1544,19 +1377,15 @@ struct TrainChainRun {
     synced_bits: Vec<Vec<u32>>,
 }
 
-/// `train --mode reuse` の常駐経路の計測本体（#3272。fandhe-ai 0.12.0・
-/// #3250 P2/P4/P6/P7）。比較相手は X・Y を計測窓の外で 1 回だけデバイスへ
-/// 置くので、ここでも `upload_resident` を init で 1 回だけ呼ぶ。窓の中は
-/// `train_step_resident`（forward・backward・SGD 更新を 1 入口で）と
-/// `ResidentLoss::read`（毎 step の唯一の D2H・同期点）だけで、step ごとの
-/// `make_tape`・`var`・backward・step は窓から消える（#3264 §7.1 (5)）。
+/// `train --mode reuse` の常駐経路（fandhe-ai 0.12.0）の計測本体。比較相手は X・Y を計測窓の外で 1 回だけデバイスへ
+/// 置くので、ここでも `upload_resident` を init で 1 回だけ呼ぶ。窓の中は `train_step_resident`
+/// （forward・backward・SGD 更新を 1 入口で）と `ResidentLoss::read`（毎 step の唯一の D2H・
+/// 同期点）だけで、step ごとの `make_tape`・`var`・backward・step は窓から消える。
 /// `read` が前 step までの積み残しを待つので、窓は 1 step 分に揃う。
 ///
-/// init_s: tape 作成 + `init_device_param_store` + X・Y の upload +
-/// `wait_device_param_store`（P7。D2H なしの完了待ち。旧実装は公開面に無く
-/// `sync_device_param_store_to_host` で代替していた）。終端の
-/// `sync_device_param_store_to_host`（件数・非有限の A08 検査）は窓の外で残す。
-/// 常駐 API の失敗はホスト経路へ戻さず `MEASURE_ERROR` で返す。
+/// init_s: tape 作成 + `init_device_param_store` + X・Y の upload + `wait_device_param_store`
+/// （D2H なしの完了待ち）。終端の `sync_device_param_store_to_host`（件数・非有限の A08 検査）は窓の
+/// 外で残す。常駐 API の失敗はホスト経路へ戻さず `MEASURE_ERROR` で返す。
 fn measure_train_reuse_chain(cli: &Cli) -> Result<TrainChainRun, Box<dyn std::error::Error>> {
     let model = build_model()?;
     let (x_data, y_data) = mlp_data()?;
@@ -1661,57 +1490,39 @@ fn run_train_reuse_chain(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// ホスト入力・Tape 経路の train reuse（#3272 以降は `--graph` 専用。
-/// 旧条件の再現はこの関数が担う）。
+/// ホスト入力・Tape 経路の train reuse（`--graph` 専用。診断フラグ `--diag-legacy-tape-reuse` による
+/// 旧条件の再現もこの関数が担う）。
 ///
-/// `--mode reuse` の train 計測（イシュー #958）。`DeviceParamStore` を
-/// 1 回だけ構築し（`init_s` として初期化コストを分離記録）、以後の各 step
-/// は新規 tape 上で `forward_resident` → `backward_device_param_store` →
-/// `step_device_param_store`（デバイス上 SGD 更新）を行う。ホスト経由の
-/// download/upload（fresh の `p - lr*g` 相当）はループ内で一切行わない。
-/// モジュール doc「train --mode reuse」節に設計判断の詳細を記す。
+/// `--mode reuse` の train 計測。`DeviceParamStore` を 1 回だけ構築し（`init_s` として初期化コストを
+/// 分離記録）、以後の各 step は新規 tape 上で `forward_resident` → `backward_device_param_store` →
+/// `step_device_param_store`（デバイス上 SGD 更新）を行う。ホスト経由の download/upload
+/// （fresh の `p - lr*g` 相当）はループ内で一切行わない。モジュール doc「train --mode reuse」節参照。
 ///
-/// fandhe-ai 0.5.0 から `forward_resident`（イシュー #1059）が積むグラフは
-/// `Op::LinearResident` を含み、素の `Tape::backward` はこれを解決できず
-/// 型付きエラーで拒否する。`store` の DeviceParamStore を渡す
-/// `Tape::backward_device_param_store` が必須（`docs/device-resident-
-/// update-design.md` §3.3e・`docs/compat-api-scope.md`「backward」節）。
+/// `forward_resident` が積むグラフは `Op::LinearResident` を含み、素の `Tape::backward` はこれを
+/// 解決できず型付きエラーで拒否する。`store` の DeviceParamStore を渡す
+/// `Tape::backward_device_param_store` が必須（`docs/device-resident-update-design.md` §3.3e・
+/// `docs/compat-api-scope.md`「backward」節）。
 fn run_train_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let model = build_model()?;
     let (x_data, y_data) = mlp_data()?;
 
-    // init_s: 初回 tape 構築 + 全パラメータの 1 回限りの H2D upload
-    // （`init_device_param_store`）+ その完了保証のための明示同期点まで
-    // の経過（README「train --mode reuse」節「init_s の定義」参照）。
+    // init_s: 初回 tape 構築 + 全パラメータの 1 回限りの H2D upload（`init_device_param_store`）+
+    // その完了保証のための明示同期点までの経過（README「train --mode reuse」節「init_s の定義」参照）。
     // 以後の DeviceParamStore はこのデバイス・バッファを固定して使い回す。
     //
-    // `init_device_param_store` の内部実装（`MemoryOps::upload`）は CUDA
-    // では `clone_htod` 等の非同期 H2D コピーを発行するのみで、発行元
-    // ストリーム上の完了を待たない（`DeviceParamStore::new` doc・
-    // `CudaMemory::upload_inner` 参照）。`elapsed()` を非同期発行直後に
-    // 取得すると、転送完了待ちのコストが `init_s` から漏れ、代わりに
-    // 最初の `forward_resident` 内の download 同期（暗黙のストリーム
-    // 同期点）へ計上されてしまう（codex-review PR #998 P2 指摘 1）。
+    // `init_device_param_store` は CUDA では `clone_htod` 等の非同期 H2D コピーを発行するのみで、
+    // 発行元ストリーム上の完了を待たない（`DeviceParamStore::new` doc・`CudaMemory::upload_inner`
+    // 参照）。`elapsed()` を発行直後に取ると転送完了待ちのコストが `init_s` から漏れ、最初の
+    // `forward_resident` 内の download 同期へ計上されてしまう。
     //
-    // （#3272 注記: 0.12.0 は D2H なしの完了待ち `wait_device_param_store`
-    // を公開済みで、常駐経路 `measure_train_reuse_chain` はそれを使う。この
-    // Tape 経路は旧条件の再現用に以下の定義を保つ。）
-    // 完了を保証する同期点として `sync_device_param_store_to_host` を
-    // 使うのは、`bench-fandhe` が依存できる公開 API 面（`fandhe-ai
-    // =0.4.0`。第 9 区分の適用範囲拡張・`.claude/rules/deps-policy.md`）
-    // に「ホスト転送を伴わない完了待ち」（`bench-harness::sync::
-    // SyncPoint::wait_idle` 相当）が公開されていないためであり、これは
-    // `bench-fandhe`（`fandhe-ai` crate 経由のみで実装する制約）からは
-    // 解決できないギャップである。そのため `init_s` は「純粋な H2D
-    // upload 時間」ではなく、そのアップロードを確定させる D2H 実体化
-    // （`sync_to_host` が返す `Vec<Tensor<f32>>` の構築コスト）も含む
-    // （codex-review PR #998 P2 指摘 2。ダウンロードした内容自体は計測
-    // 目的ではなく破棄する）。この扱いは `run_gemm_reuse` の `init_s`
-    // が「初回 matmul + ホスト実体化」を明示的に含めている前例（本ファイル
-    // `run_gemm_reuse` doc 参照）と整合する。公開 API 面へホスト転送を
-    // 伴わない完了待ちを追加する対応は本 PR のスコープ外（`facade` の
-    // 公開面変更・crates.io 再公開を要するため）とし、必要であれば別途
-    // 追跡する。
+    // この Tape 経路は完了を保証する同期点として `sync_device_param_store_to_host` を使う。
+    // `bench-fandhe` が依存できる公開 API 面（`fandhe-ai =0.4.0`。`.claude/rules/deps-policy.md`）に
+    // 「ホスト転送を伴わない完了待ち」が無く、`fandhe-ai` crate 経由のみで実装する制約からは解決できない
+    // ギャップだったため（常駐経路 `measure_train_reuse_chain` は D2H なしの `wait_device_param_store` を使う）。
+    // そのため `init_s` は
+    // 「純粋な H2D upload 時間」ではなく、アップロードを確定させる D2H 実体化（`sync_to_host` が返す
+    // `Vec<Tensor<f32>>` の構築コスト）も含む（ダウンロードした内容は破棄する）。`run_gemm_reuse` の
+    // `init_s` が「初回 matmul + ホスト実体化」を含める扱いと整合する。
     let init_start = Instant::now();
     let init_tape = make_tape(&cli.device)?;
     let mut store = model.init_device_param_store(&init_tape)?;
@@ -1723,33 +1534,20 @@ fn run_train_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error
     let mut durations = Vec::with_capacity(TRAIN_STEPS);
     let mut last_loss = 0.0f32;
 
-    // ループ全体の計時に関する注意（codex-review PR #998 P2 指摘 3）:
-    // `step_device_param_store`（デバイス上 SGD 更新）が CUDA で更新
-    // カーネルを非同期発行する場合、直後の `start.elapsed()` はその
-    // 更新の完了を待たない。ここで `sync_to_host` 相当の明示同期を
-    // 追加すると（init_s と同じ理由で）D2H 実体化コストが毎 step の
-    // 計測へ混入し、reuse が候補とする「ホスト転送を伴わない完了待ち」
-    // API（上記 init_s のコメント参照）が公開 API 面に無いという同じ
-    // ギャップに阻まれる。
+    // ループ全体の計時: `step_device_param_store`（デバイス上 SGD 更新）が CUDA で更新カーネルを
+    // 非同期発行する場合、直後の `start.elapsed()` はその更新の完了を待たない。ここで `sync_to_host`
+    // 相当の明示同期を追加すると D2H 実体化コストが毎 step の計測へ混入する。
     //
-    // 代わりに、この step 自身の `loss_readout`（`loss.to_tensor().get()`
-    // の D2H 実体化）を同期点として利用する（codex-review PR #1104 P2
-    // 是正: 0.5.0 の `forward_resident` は #1059 で D2H を伴わない
-    // `register_resident_params` に切り替わっており、forward 側の D2H
-    // には依存しない。モジュール doc「既知の前提」節参照）。
-    // `docs/backend-cuda-async-execution-design.md` §3 のストリーム順序
-    // 保証（I1）・同期点での完了保証（I2）により、`loss_readout` の
-    // D2H は先行する全投入済み作業（forward_i 自身に加え、ループ内で
-    // その手前に投入済みの前 step の backward_{i-1}・update_{i-1} を
-    // 含む）の完了を保証してから復帰する。よって計測窓 i は
-    // 実際には「step i-1 の更新完了待ち + forward_i + backward_i +
-    // step i の更新発行」を計測しており、定常状態では
-    // `forward + backward + update` の総和に等しい（境界がひとつずれる
-    // だけで、欠落する項はない）。ずれの影響を受けるのは先頭の計測 step
-    // （warmup 20 step 側に含まれ捨てられる）と最終 step の更新完了
-    // （ループ後の `sync_device_param_store_to_host` による終端同期が
-    // 保証する）のみであり、`median_s`/`q1_s`/`q3_s` の対象となる残り
-    // 80 step の統計には影響しない。
+    // 代わりに、この step 自身の `loss_readout`（`loss.to_tensor().get()` の D2H 実体化）を同期点として
+    // 利用する（`forward_resident` は D2H を伴わない `register_resident_params` を使うため、forward 側の
+    // D2H には依存しない。モジュール doc「前提」参照）。`docs/backend-cuda-async-execution-design.md` §3 の
+    // ストリーム順序保証（I1）・同期点での完了保証（I2）により、`loss_readout` の D2H は先行する全投入
+    // 済み作業（forward_i に加え、前 step の backward_{i-1}・update_{i-1}）の完了を保証してから復帰する。
+    // よって計測窓 i は「step i-1 の更新完了待ち + forward_i + backward_i + step i の更新発行」を
+    // 計測しており、定常状態では `forward + backward + update` の総和に等しい（境界が 1 つずれるだけで、
+    // 欠落する項はない）。ずれの影響を受けるのは先頭の計測 step（warmup 20 step 側で捨てられる）と
+    // 最終 step の更新完了（ループ後の `sync_device_param_store_to_host` による終端同期が保証する）のみで、
+    // `median_s`/`q1_s`/`q3_s` の対象となる残り 80 step の統計には影響しない。
     for _ in 0..TRAIN_STEPS {
         let start = Instant::now();
         // fresh tape per step（モジュール doc 参照: DeviceParamStore は
@@ -1824,9 +1622,8 @@ fn run_train_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error
         tf32: false,
         managed: cli.managed,
         device_checksum: false,
-        // イシュー #1350: `run_train_reuse` は `DeviceParamStore::step`
-        // （capture 対象の update 区間。`sgd_step_device_tracked`）へ
-        // 到達する主対象（実装計画 (a)(b)）。
+        // `run_train_reuse` は `DeviceParamStore::step`（capture 対象の update 区間。
+        // `sgd_step_device_tracked`）へ到達する主対象。
         graph: cli.graph.as_deref(),
         readout: None,
         metal_split_k: cli.metal_split_k.as_deref(),
@@ -1843,13 +1640,11 @@ fn run_train_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-/// `train --phases`（fresh。イシュー #1009）の計測本体。`run_train` と
-/// 同一の処理順・同一の API 呼び出し（fresh/phases 間の最終 loss 一致は
-/// `tests::train_phases_fresh_final_loss_matches_run_train` が固定する）を
-/// 公開 API 呼び出し境界で区間分解する。`bound`/`param_refs`（いずれも
-/// `model` への不変借用）は `model.apply_parameters`（`&mut self`）の前に
-/// 明示的に手放す（`run_train` の `{}` ブロックによるスコープ終端と同じ
-/// 借用構造。ここでは明示 `drop` を「テンソル解放」区間の計測点として使う）。
+/// `train --phases`（fresh）の計測本体。`run_train` と同一の処理順・同一の API 呼び出し
+/// （fresh/phases 間の最終 loss 一致は `tests::train_phases_fresh_final_loss_matches_run_train` が
+/// 固定する）を公開 API 呼び出し境界で区間分解する。`bound`/`param_refs`（いずれも `model` への
+/// 不変借用）は `model.apply_parameters`（`&mut self`）の前に明示的に手放す（`run_train` の `{}`
+/// ブロックによるスコープ終端と同じ借用構造。ここでは明示 `drop` を「テンソル解放」区間の計測点として使う）。
 fn measure_train_phases(cli: &Cli) -> Result<(PhaseSamples, f32), Box<dyn std::error::Error>> {
     let mut model = build_model()?;
     let (x_data, y_data) = mlp_data()?;
@@ -1943,12 +1738,10 @@ fn measure_train_phases(cli: &Cli) -> Result<(PhaseSamples, f32), Box<dyn std::e
     Ok((phases, last_loss))
 }
 
-/// `train --phases`（reuse。イシュー #1009）の計測本体。`run_train_reuse`
-/// と同一の処理順・同一 API 呼び出しを区間分解する（`init_s` の定義・
-/// 終端同期の検証は `run_train_reuse` と同一。モジュール doc「train
-/// --mode reuse」節参照）。`backward` ではなく
-/// `backward_device_param_store` を使う理由は `run_train_reuse` doc 参照
-/// （0.5.0 の `Op::LinearResident` 契約。イシュー #1059）。
+/// `train --phases`（reuse）の計測本体。`run_train_reuse` と同一の処理順・同一 API 呼び出しを区間分解
+/// する（`init_s` の定義・終端同期の検証は `run_train_reuse` と同一。モジュール doc「train --mode
+/// reuse」節参照）。`backward` ではなく `backward_device_param_store` を使う理由は `run_train_reuse`
+/// doc 参照（`Op::LinearResident` 契約）。
 fn measure_train_reuse_phases(
     cli: &Cli,
 ) -> Result<(PhaseSamples, f32, f64), Box<dyn std::error::Error>> {
@@ -2074,9 +1867,8 @@ fn emit_phase_records(
                 tf32: false,
                 managed: cli.managed,
                 device_checksum: false,
-                // イシュー #1350: `mode="reuse"` の `device_update` 行が
-                // 主対象（実装計画 (b)）。`fresh` は `DeviceParamStore::
-                // step` 非到達の対照として `graph` 値のみ記録する。
+                // `mode="reuse"` の `device_update` 行が主対象。`fresh` は `DeviceParamStore::step` 非到達の
+                // 対照として `graph` 値のみ記録する。
                 graph: cli.graph.as_deref(),
                 readout: None,
                 metal_split_k: cli.metal_split_k.as_deref(),
@@ -2094,13 +1886,13 @@ fn emit_phase_records(
     Ok(())
 }
 
-/// `--task train --mode fresh --phases`（イシュー #1009）。
+/// `--task train --mode fresh --phases`。
 fn run_train_phases(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let (phases, last_loss) = measure_train_phases(cli)?;
     emit_phase_records(cli, &phases, "fresh", last_loss as f64, None)
 }
 
-/// `--task train --mode reuse --phases`（イシュー #1009）。
+/// `--task train --mode reuse --phases`。
 fn run_train_reuse_phases(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let (phases, last_loss, init_s) = measure_train_reuse_phases(cli)?;
     emit_phase_records(cli, &phases, "reuse", last_loss as f64, Some(init_s))
@@ -2159,8 +1951,7 @@ fn run_infer(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         tf32: false,
         managed: cli.managed,
         device_checksum: false,
-        // イシュー #1350: infer は `--graph` 対象外（dispatch のゲート
-        // 参照。`DeviceParamStore::step` 自体を呼ばないタスク）。
+        // infer は `--graph` 対象外（dispatch のゲート参照。`DeviceParamStore::step` 自体を呼ばないタスク）。
         graph: None,
         graph_stats: None,
         readout: cli.readout.as_deref(),
@@ -2171,34 +1962,27 @@ fn run_infer(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `infer --mode reuse`（イシュー #1217）。`train --mode reuse`（イシュー
-/// #958）の「デバイス常駐パラメータで初期化コストとカーネル実行を分離
-/// する」考えを推論へ適用する。`Sequential::predict_resident`（0.6.0 で
-/// 公開済み。facade 経由の `DeviceParamStore` 常駐重み forward）を使い、
-/// `init_s` を「1 回限りの H2D upload + その完了保証の同期」として
+/// `infer --mode reuse`。`train --mode reuse` の「デバイス常駐パラメータで初期化コストとカーネル実行を
+/// 分離する」考えを推論へ適用する。`Sequential::predict_resident`（0.6.0 で公開済み。facade 経由の
+/// `DeviceParamStore` 常駐重み forward）を使い、`init_s` を「1 回限りの H2D upload + その完了保証の同期」として
 /// `run_train_reuse` と同一定義で分離記録する。
 ///
-/// `run_train_reuse` の `init_s` コメント（本ファイル該当箇所）が示す
-/// とおり、`sync_device_param_store_to_host` を使うのは「ホスト転送を
-/// 伴わない完了待ち」が公開 API 面に無いためであり、同じギャップが
-/// ここにも及ぶ（重複を避けるためコメントは反復しない）。
+/// `run_train_reuse` の `init_s` コメント（本ファイル該当箇所）が示すとおり、
+/// `sync_device_param_store_to_host` を使うのは「ホスト転送を伴わない完了待ち」が公開 API 面に無い
+/// ためであり、同じギャップがここにも及ぶ（重複を避けるためコメントは反復しない）。
 ///
-/// tape は `predict_resident` 内部で毎呼び出し生成・破棄される
-/// （`Sequential::predict_resident` doc「`Tape` はこの呼び出しのスコープ
-/// 内で破棄される」参照）ため、`run_train_reuse` と異なり reuse できる
-/// のは `DeviceParamStore` のみで warmup を init 側で消費する必要はなく、
-/// `run_infer`（fresh）と同じ `WARMUP_ITERS`/`MEASURE_ITERS` の反復数を
-/// そのまま使う。
+/// tape は `predict_resident` 内部で毎呼び出し生成・破棄される（`Sequential::predict_resident` doc
+/// 参照）ため、`run_train_reuse` と異なり reuse できるのは `DeviceParamStore` のみで、warmup を init
+/// 側で消費する必要はない。`run_infer`（fresh）と同じ `WARMUP_ITERS`/`MEASURE_ITERS` の反復数を使う。
 fn run_infer_reuse(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let model = build_model()?;
     let batch = infer_batch()?;
     let x_data = infer_input(batch)?;
 
-    // #3272: x は init で 1 回だけ upload し（比較相手が X を窓の外で置くのと
-    // 揃える。#3264 §7.1 (4)）、完了は D2H なしの `wait_device_param_store`
-    // （P7）で保証する。窓の中は `predict_resident_input` + checksum だけ。
-    // イシュー #4163: 診断腕（`--diag-host-input-reuse`）は x を常駐 upload せず、
-    // 窓内でホスト入力の `predict_resident` を呼ぶ（capture が届く経路）。
+    // x は init で 1 回だけ upload し（比較相手が X を窓の外で置くのと揃える）、完了は D2H なしの
+    // `wait_device_param_store` で保証する。窓の中は `predict_resident_input` + checksum だけ。
+    // 診断腕（`--diag-host-input-reuse`）は x を常駐 upload せず、窓内でホスト入力の
+    // `predict_resident` を呼ぶ（capture が届く経路）。
     let host_input = diag_host_input_reuse();
     let init_start = Instant::now();
     let init_tape = make_tape(&cli.device)?;
@@ -2259,8 +2043,7 @@ fn run_infer_reuse(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         tf32: false,
         managed: cli.managed,
         device_checksum: false,
-        // イシュー #1350: infer は `--graph` 対象外（上記 `run_infer`
-        // 参照）。
+        // infer は `--graph` 対象外（上記 `run_infer` 参照）。
         graph: None,
         graph_stats: None,
         readout: cli.readout.as_deref(),
@@ -2274,24 +2057,20 @@ fn run_infer_reuse(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `infer --phases`（イシュー #1217）の計測本体。`mode`（`"fresh"`／
-/// `"reuse"`）と `cli.device`（`"cpu"` か否か）の組合せで区間集合が
-/// 異なる（README「`infer --mode reuse` / `infer --phases`」節の表）:
+/// `infer --phases` の計測本体。`mode`（`"fresh"`／`"reuse"`）と `cli.device`（`"cpu"` か否か）の
+/// 組合せで区間集合が異なる（README「`infer --mode reuse` / `infer --phases`」節の表）:
 ///
 /// - fresh・cpu: `predict`／`host_copy`／`checksum`／`iter_total`
-///   （`Sequential::predict` は公開 API 上単一呼び出しでこれ以上分解
-///   できない）
-/// - fresh・metal/cuda: `leaf_register`／`forward`／`to_tensor`／
-///   `host_copy`／`checksum`／`iter_total`（`run_infer` の非 cpu 分岐と
-///   同じく `make_tape` は計測窓の外。`readout_var` 相当の展開は
+///   （`Sequential::predict` は公開 API 上単一呼び出しでこれ以上分解できない）
+/// - fresh・metal/cuda: `leaf_register`／`forward`／`to_tensor`／`host_copy`／`checksum`／`iter_total`
+///   （`run_infer` の非 cpu 分岐と同じく `make_tape` は計測窓の外。`readout_var` 相当の展開は
 ///   `measure_gemm_reuse_phases` と同型）
 /// - reuse: `predict_resident`／`host_copy`／`checksum`／`iter_total`
-///   （`predict_resident` 内部は private ヘルパー
-///   `forward_from_flat_leaves` を経由し公開 API からは分解不能。
-///   README に明記）
+///   （`predict_resident` 内部は private ヘルパー `forward_from_flat_leaves` を経由し公開 API からは
+///   分解不能。README に明記）
 ///
-/// `run_infer`/`run_infer_reuse` 本体は変更しない（AC-2 と同じ方針。
-/// `measure_gemm_reuse_phases` が `run_gemm_reuse` を変更しないのと同型）。
+/// `run_infer`/`run_infer_reuse` 本体は変更しない（`measure_gemm_reuse_phases` が `run_gemm_reuse` を
+/// 変更しないのと同型）。
 fn measure_infer_phases(
     cli: &Cli,
     mode: &str,
@@ -2321,13 +2100,10 @@ fn measure_infer_phases(
             let out = model.predict_resident_input(&store, &rx)?;
             phases.push(PHASE_INFER_PREDICT_RESIDENT, t0.elapsed());
 
-            // イシュー #1438 codex-review 指摘（PR #1452 P2）:
-            // 通常推論（`run_infer_reuse`）が既定化した借用ビュー
-            // 読み出し（[`readout_uses_borrowed_view`]）を `--phases`
-            // 診断側にも揃える。CPU/CUDA は `Tensor::host_slice()`
-            // （contiguous なら memcpy なしの `Cow::Borrowed`）・Metal は
-            // legacy 経路（`contiguous().as_slice().to_vec()`）を維持し、
-            // gemm 側の分岐判定と矛盾しないようにする。
+            // 通常推論（`run_infer_reuse`）の既定である借用ビュー読み出し（[`readout_uses_borrowed_view`]）を
+            // `--phases` 診断側にも揃える。CPU/CUDA は `Tensor::host_slice()`（contiguous なら memcpy なしの
+            // `Cow::Borrowed`）・Metal は legacy 経路（`contiguous().as_slice().to_vec()`）を維持し、gemm 側の
+            // 分岐判定と矛盾しないようにする。
             let t0 = Instant::now();
             let host_slice: std::borrow::Cow<'_, [f32]> =
                 if readout_uses_borrowed_view(cli.readout.as_deref()) {
@@ -2360,9 +2136,7 @@ fn measure_infer_phases(
             let out = model.predict(&x_data)?;
             phases.push(PHASE_INFER_PREDICT, t0.elapsed());
 
-            // イシュー #1438 codex-review 指摘（PR #1452 P2）: 上の
-            // reuse 分岐と同じく [`readout_uses_borrowed_view`] を適用
-            // する（module doc 参照）。
+            // 上の reuse 分岐と同じく [`readout_uses_borrowed_view`] を適用する（module doc 参照）。
             let t0 = Instant::now();
             let host_slice: std::borrow::Cow<'_, [f32]> =
                 if readout_uses_borrowed_view(cli.readout.as_deref()) {
@@ -2405,10 +2179,8 @@ fn measure_infer_phases(
             let t = out.to_tensor();
             phases.push(PHASE_GEMM_TO_TENSOR, t0.elapsed());
 
-            // イシュー #1438 codex-review 指摘（PR #1452 P2）: 上の 2
-            // 分岐と同じく [`readout_uses_borrowed_view`] を適用する
-            // （module doc 参照。GPU fresh 経路も `to_tensor` 後の
-            // `host_copy` 区間は同一判定を共有する）。
+            // 上の 2 分岐と同じく [`readout_uses_borrowed_view`] を適用する（module doc 参照。GPU fresh 経路も
+            // `to_tensor` 後の `host_copy` 区間は同一判定を共有する）。
             let t0 = Instant::now();
             let host_slice: std::borrow::Cow<'_, [f32]> =
                 if readout_uses_borrowed_view(cli.readout.as_deref()) {
@@ -2471,8 +2243,7 @@ fn emit_infer_phase_records(
                 tf32: false,
                 managed: cli.managed,
                 device_checksum: false,
-                // イシュー #1350: infer は `--graph` 対象外（`run_infer`
-                // 参照）。
+                // infer は `--graph` 対象外（`run_infer` 参照）。
                 graph: None,
                 graph_stats: None,
                 readout: cli.readout.as_deref(),
@@ -2487,7 +2258,7 @@ fn emit_infer_phase_records(
     Ok(())
 }
 
-/// `--task infer --phases`（fresh/reuse。イシュー #1217）。
+/// `--task infer --phases`（fresh/reuse）。
 fn run_infer_phases(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mode: &'static str = if cli.mode == "reuse" {
         "reuse"
@@ -2506,9 +2277,8 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = parse_cli()?;
-    // イシュー #2115: `--infer-batch` は `--task infer`（`--phases` なし）
-    // 限定。他タスクで黙って無視されると、別セルの行を計測したつもりに
-    // なるため fail-closed 拒否する。値の allowlist 検査は `infer_batch()`。
+    // `--infer-batch` は `--task infer`（`--phases` なし）限定。他タスクで黙って無視されると、別セルの
+    // 行を計測したつもりになるため fail-closed 拒否する。値の allowlist 検査は `infer_batch()`。
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--infer-batch") {
         if cli.task != "infer" || cli.phases {
@@ -2520,16 +2290,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         infer_batch_from_args(&args)?;
     }
-    // イシュー #3680: 診断専用フラグは受理条件を外れたら fail-closed 拒否する。
+    // 診断専用フラグは受理条件を外れたら fail-closed 拒否する。
     check_diag_verify_after_loop(&cli, &args)?;
-    // イシュー #4158: 旧条件（Tape に結果を溜める）診断フラグも同様に fail-closed。
+    // 旧条件（Tape に結果を溜める）診断フラグも同様に fail-closed。
     check_diag_legacy_tape_reuse(&cli, &args)?;
     if diag_legacy_tape_reuse_from_args(&args) {
         eprintln!(
             "DIAG: --diag-legacy-tape-reuse ON (host-input Tape path, no per-iter reset; issue #4158)"
         );
     }
-    // イシュー #4163: ホスト入力 reuse 診断腕も同様に fail-closed。
+    // ホスト入力 reuse 診断腕も同様に fail-closed。
     check_diag_host_input_reuse(&cli, &args)?;
     if diag_host_input_reuse_from_args(&args) {
         eprintln!(
@@ -2544,77 +2314,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     dispatch(&cli)
 }
 
-/// task × mode × `--phases` の分岐。reuse モードは gemm（イシュー #925
-/// §2.1・§8）・train（イシュー #958）・infer（イシュー #1217）に対応する。
-/// `--phases` は `--task train`（fresh/reuse 双方。イシュー #1009）・
-/// `--task infer`（fresh/reuse 双方。イシュー #1217）・`--task gemm --mode
-/// reuse`（イシュー #1182）に対応し、`gemm --mode fresh` との組合せのみ
-/// MEASURE_ERROR とする。`run()` から分離してあるのは `parse_cli()`
-/// （`std::env::args()` 依存）を経由せず `tests::
-/// phases_with_gemm_fresh_is_measure_error` から直接分岐を検証できる
-/// ようにするため。
+/// task × mode × `--phases` の分岐。`run()` から分離してあるのは `parse_cli()`（`std::env::args()` 依存）を
+/// 経由せず `tests::phases_with_gemm_fresh_is_measure_error` から直接分岐を検証できるようにするため。
+/// - reuse モード: gemm・train・infer に対応する。
+/// - `--phases`: `--task train`（fresh/reuse）・`--task infer`（fresh/reuse）・`--task gemm --mode reuse`
+///   に対応し、`gemm --mode fresh` との組合せのみ MEASURE_ERROR とする。
 ///
-/// **`--tf32`（イシュー #1042 C-2・#1983 で結線済み）**: CUDA GEMM の
-/// TF32 Tensor Core 経路（`fandhe_ai::set_cuda_tf32_gemm_enabled`。
-/// crates.io 公開版 `fandhe-ai =0.15.0` に無条件公開面として収録済みの
-/// ため `--managed`／`--pinned-h2d`／`--graph` と異なり追加 cargo
-/// feature は不要）を有効化して計測する。受理条件は `--task gemm
-/// --device cuda`（fresh／reuse とも）の**素の GEMM のみ**に限定する
-/// allowlist 方式（`--managed` と同型）で、以下はすべて
-/// `MEASURE_ERROR` で fail-closed 拒否する:
-/// - `task != "gemm"` または `device != "cuda"`: TF32 opt-in は
-///   `CudaBackendOps::gemm` 経路のみに効き `gemm_bias_act`／
-///   `gemm_resident_*`／学習・推論経路（train／infer）は FP32 のまま
-///   のため、許すと「`tf32:true` ラベルだが実態 FP32」という誤ラベル
-///   行を生む
-/// - `cli.phases`: `PhaseRecord` に `tf32` キーがなく FP32 行と
-///   区別不能になる
-/// - `cli.device_checksum`: `matmul_checksum` → `gemm_checksum`
-///   経路の TF32 対応は未検証のため安全側で拒否する
-/// - `cli.managed`／`cli.pinned_h2d`: `summarize.py` (a-tf32) 節の
-///   `get()` は managed／pinned を区別しないため複合条件行の混入を
-///   安全側で拒否する（解禁は別イシュー）
+/// **`--tf32`**: CUDA GEMM の TF32 Tensor Core 経路（`fandhe_ai::set_cuda_tf32_gemm_enabled`。
+/// crates.io 公開版 `fandhe-ai =0.15.0` の無条件公開面のため追加 cargo feature は不要）。受理は
+/// `--task gemm --device cuda`（fresh／reuse）の**素の GEMM のみ**（allowlist。`--managed` と同型）で、
+/// 以下は `MEASURE_ERROR` で fail-closed 拒否する:
+/// - `task != "gemm"` または `device != "cuda"`: TF32 opt-in は `CudaBackendOps::gemm` 経路のみに効き
+///   `gemm_bias_act`／`gemm_resident_*`／train／infer は FP32 のまま（許すと誤ラベル行を生む）
+/// - `cli.phases`: `PhaseRecord` に `tf32` キーがなく FP32 行と区別不能になる
+/// - `cli.device_checksum`: `matmul_checksum` → `gemm_checksum` 経路の TF32 対応は未検証のため安全側で拒否する
+/// - `cli.managed`／`cli.pinned_h2d`: `summarize.py` (a-tf32) 節の `get()` は managed／pinned を区別しない
+///   ため複合条件行の混入を安全側で拒否する（解禁は別イシュー）
 ///
-/// `--graph`（train 限定）・`--metal-split-k`（metal 限定）は
-/// task／device 条件で自動的に排他になるため個別検査は不要。受理時は
-/// `set_cuda_tf32_gemm_enabled(true)` 直後に `cuda_tf32_gemm_enabled()`
-/// を読み戻して反映を確認する（`--managed` と同一の fail-closed 確認
-/// パターン）。本分岐は `AtomicU8` の読み書きのみで CUDA デバイスを
-/// 初期化しないため、`--graph on` コメントが要求する「これより前の
-/// 分岐が CUDA デバイスを初期化しない」契約を壊さない。TF32 カーネル
-/// 使用不能環境ではライブラリ側が `KernelLaunchFailed` で fail-closed
-/// するためそのまま計測失敗（`skipped-cuda.log` 記録）になり、FP32 へ
-/// 黙示フォールバックしない。1 計測 1 プロセス設計のためフラグを
-/// 明示的に戻す必要はない（`--tf32` なしの既定行は `set_cuda_
-/// tf32_gemm_enabled`／`cuda_tf32_gemm_enabled` を一切呼ばないため
-/// bit 同一のまま）。`docs/cuda-tf32-optin-api-decision.md` 追補
-/// （イシュー #1983）参照。
+/// `--graph`（train 限定）・`--metal-split-k`（metal 限定）は task／device 条件で自動的に排他になるため個別検査は不要。
+/// 受理時は有効化直後に `cuda_tf32_gemm_enabled()` を読み戻して確認する（`--managed` と同じ fail-closed）。
+/// 本分岐は `AtomicU8` の読み書きのみで CUDA デバイスを初期化しないため、`--graph on` の「これより前の
+/// 分岐が CUDA デバイスを初期化しない」契約を壊さない。TF32 カーネル使用不能環境では `KernelLaunchFailed`
+/// で計測失敗（`skipped-cuda.log` 記録）になり、FP32 へ黙示フォールバックしない。1 計測 1 プロセス設計の
+/// ためフラグは戻さない（`--tf32` なしの既定行は `set_cuda_tf32_gemm_enabled`／`cuda_tf32_gemm_enabled` を
+/// 一切呼ばないため bit 同一のまま）。`docs/cuda-tf32-optin-api-decision.md` 追補参照。
 ///
-/// **`--managed`（イシュー #1353）**: CUDA managed memory 配置
-/// （`fandhe_ai::set_cuda_managed_memory_enabled`。#1352）を有効化して
-/// 計測する。当該 API は crates.io 公開版 `fandhe-ai =0.15.0`
-/// （v0.15.0 ピン更新。#1487 の `=0.8.0` 時点から既に収録済み）に
-/// 収録済みだが、`managed-placement` feature
-/// （既定無効）による呼び出しのコンパイル時分離は挙動不変のまま維持する
-/// （feature 有効化・撤去は #1487 のスコープ外）。`device != "cuda"` は
-/// プロセスワイドフラグが cpu 計測で無音 no-op になるのを防ぐため
-/// fail-fast する（README「`--managed`」節参照）。
-///
-/// **`--pinned-h2d`（イシュー #1585）**: CUDA H2D 側 pinned staging
-/// （`fandhe_ai::set_cuda_pinned_h2d_enabled`。`crate::host_staging::
-/// H2dStagingCache`）を有効化して計測する。当該 API は crates.io 公開版
-/// `fandhe-ai =0.8.0` には未収録だったが `fandhe-ai =0.15.0`（v0.15.0
-/// ピン更新）で収録済み。`pinned-h2d-toggle` feature は既定 OFF のまま
-/// 維持し、有効化する場合は本 feature を付けてビルドする（`--managed` と
-/// 同型の allowlist 方式）。`device != "cuda"` は同じ理由で fail-fast
-/// する（README「`--pinned-h2d`」節参照）。この分岐は `AtomicBool` の
-/// 読み書きのみで CUDA デバイスを初期化しないため、`--graph on` の
-/// コメントが要求する「これより前の分岐が CUDA デバイスを初期化しない」
-/// 契約を壊さない。
-/// `--tf32` の対象外組合せを fail-closed 拒否する純関数（イシュー
-/// #1983）。`fandhe_ai::set_cuda_tf32_gemm_enabled` を呼ばないため
-/// テストから副作用なく検証できる（`dispatch` doc comment の受理条件
-/// 一覧を参照）。
+/// **`--managed`**（`fandhe_ai::set_cuda_managed_memory_enabled`）・**`--pinned-h2d`**
+/// （`fandhe_ai::set_cuda_pinned_h2d_enabled`。`crate::host_staging::H2dStagingCache`）: API は
+/// `fandhe-ai =0.15.0` に収録済みだが、それぞれ `managed-placement`／`pinned-h2d-toggle` feature
+/// （既定無効）によるコンパイル時分離を維持する。`device != "cuda"` はプロセスワイドフラグが無音 no-op に
+/// なるのを防ぐため fail-fast する（README の各節参照）。`--pinned-h2d` 分岐は `AtomicBool` の読み書き
+/// のみで CUDA デバイスを初期化しないため、`--graph on` の前提を壊さない。
+/// `--tf32` の対象外組合せを fail-closed 拒否する純関数。`fandhe_ai::set_cuda_tf32_gemm_enabled` を
+/// 呼ばないためテストから副作用なく検証できる（上の受理条件一覧を参照）。
 fn validate_tf32_flag(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     if !cli.tf32 {
         return Ok(());
@@ -2657,11 +2389,9 @@ fn validate_tf32_flag(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     validate_tf32_flag(cli)?;
     if cli.tf32 {
-        // イシュー #1983: 検証済み（`validate_tf32_flag` が `--task gemm
-        // --device cuda` かつ `--phases`／`--device-checksum`／
-        // `--managed`／`--pinned-h2d` 非併用を確認済み）のため、ここでは
-        // 有効化のみ行う。`AtomicU8` の読み書きのみで CUDA デバイスを
-        // 初期化しない（`--graph on` の前提契約を満たす）。
+        // 検証済み（`validate_tf32_flag` が `--task gemm --device cuda` かつ `--phases`／`--device-checksum`／
+        // `--managed`／`--pinned-h2d` 非併用を確認済み）のため、ここでは有効化のみ行う。`AtomicU8` の
+        // 読み書きのみで CUDA デバイスを初期化しない（`--graph on` の前提契約を満たす）。
         fandhe_ai::set_cuda_tf32_gemm_enabled(true);
         if !fandhe_ai::cuda_tf32_gemm_enabled() {
             return Err(
@@ -2701,17 +2431,12 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    // イシュー #1585: `--pinned-h2d`（値なしフラグ）は `--device cuda`
-    // 限定の allowlist 方式（`--managed` の `--device cuda` 限定と同型）。
-    // CUDA H2D 側 pinned staging（`fandhe_ai::set_cuda_pinned_h2d_enabled`。
-    // `crate::host_staging::H2dStagingCache`）は runtime トグルを持つ
-    // facade 公開 API で、crates.io 公開版 `fandhe-ai =0.8.0` には未収録
-    // だったが `fandhe-ai =0.15.0`（v0.15.0 ピン更新）で収録済み。
-    // `pinned-h2d-toggle` feature は既定 OFF のまま維持し、有効化する
-    // 場合は本 feature を付けてビルドする。有効化・呼び出しは計測開始前
-    // （run_* を呼ぶより前）に行い、
-    // `set_cuda_pinned_h2d_enabled(true)` 直後に
-    // `cuda_pinned_h2d_enabled()` を読み戻して反映を確認する
+    // `--pinned-h2d`（値なしフラグ）は `--device cuda` 限定の allowlist 方式（`--managed` の
+    // `--device cuda` 限定と同型）。CUDA H2D 側 pinned staging（`fandhe_ai::set_cuda_pinned_h2d_enabled`。
+    // `crate::host_staging::H2dStagingCache`）は runtime トグルを持つ facade 公開 API で、crates.io 公開版
+    // `fandhe-ai =0.15.0` で収録済み。`pinned-h2d-toggle` feature は既定 OFF のまま維持し、有効化する場合は
+    // 本 feature を付けてビルドする。有効化・呼び出しは計測開始前（run_* を呼ぶより前）に行い、
+    // `set_cuda_pinned_h2d_enabled(true)` 直後に `cuda_pinned_h2d_enabled()` を読み戻して反映を確認する
     // （`--managed` と同一の fail-closed 確認パターン）。
     if cli.pinned_h2d {
         if cli.device != "cuda" {
@@ -2746,37 +2471,26 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    // イシュー #1350: `--graph <on|stream-only>` は `--device cuda` かつ
-    // `--task train` 限定（`DeviceParamStore::step` の update 区間のみが
-    // capture 対象のため。gemm／infer は `sgd_step_device_tracked` に
-    // 到達しない）。`cuda_graph_step_mode`/`cuda_graph_step_stats` API は
-    // crates.io 公開版 `fandhe-ai =0.15.0`（v0.15.0 ピン更新。#1487 の
-    // `=0.8.0` 時点から既に収録済み）に収録済みだが、`graph-step`
-    // feature（既定無効）によるコンパイル時分離は
-    // 挙動不変のまま維持する（`--managed`／`--device-checksum` と同型の
-    // allowlist 方式。feature 有効化・撤去は #1487 のスコープ外）。
+    // `--graph <on|stream-only>` は `--device cuda` かつ `--task train` 限定（`DeviceParamStore::step` の
+    // update 区間のみが capture 対象のため。gemm／infer は `sgd_step_device_tracked` に到達しない）。
+    // `cuda_graph_step_mode`/`cuda_graph_step_stats` API は crates.io 公開版 `fandhe-ai =0.15.0` に収録済みだが、
+    // `graph-step` feature（既定無効）によるコンパイル時分離は維持する（`--managed`／`--device-checksum` と
+    // 同型の allowlist 方式）。
     //
-    // **`on` と `stream-only` でゲートの形が異なる**（`fandhe_ai_backend_
-    // cuda::graph` モジュール冒頭コメントの契約）:
-    // - `on`: `fandhe_ai::set_cuda_graph_step_enabled(true)` を呼ぶ（API
-    //   明示設定は環境変数より優先される）。**この呼び出しは本関数の
-    //   これより前の分岐（`--tf32`／`--managed`／`--pinned-h2d`／
-    //   `--device-checksum`）が
-    //   いずれも CUDA デバイスを初期化しないことに依存しており、かつ
-    //   `dispatch` から呼ばれる `run_train*`（`make_tape`/`CudaDevice::
-    //   new` を呼ぶ最初の箇所）より確実に前で実行される契約を、この
-    //   関数自体がその境界であることで満たす**。
-    // - `stream-only`: API setter を呼ぶと `EXPLICIT` フラグが立ち
-    //   環境変数 `FANDHE_AI_CUDA_GRAPH_STEP` が以後無視される契約
-    //   （`graph.rs` の `step_graph_mode` 優先順位）があるため、API は
-    //   呼ばない。代わりに `cuda_graph_step_mode() ==
-    //   CudaGraphStepMode::StreamOnly` を確認し、起動側が環境変数を
-    //   export し忘れている場合は fail-closed で拒否する（「off 行が
-    //   実は stream-only のまま計測される」silent failure を防ぐ）。
-    // - `--graph` 未指定でも `cuda_graph_step_mode() != Off` なら
-    //   拒否する（環境変数が誤って漏れ「off 行」が実は on/stream-only
-    //   になる fail-open を遮断する。`run_ab_graph_cuda.sh` の交互起動
-    //   ループが環境変数を意図せず引き継ぐ事故を機械的に検出する）。
+    // **`on` と `stream-only` でゲートの形が異なる**（`fandhe_ai_backend_cuda::graph` モジュール冒頭コメントの契約）:
+    // - `on`: `fandhe_ai::set_cuda_graph_step_enabled(true)` を呼ぶ（API 明示設定は環境変数より優先される）。
+    //   **この呼び出しは、これより前の分岐（`--tf32`／`--managed`／`--pinned-h2d`／`--device-checksum`）が
+    //   いずれも CUDA デバイスを初期化しないことに依存し、`dispatch` から呼ばれる `run_train*`
+    //   （`make_tape`/`CudaDevice::new` を呼ぶ最初の箇所）より確実に前で実行される契約を、この関数自体が
+    //   その境界であることで満たす**。
+    // - `stream-only`: API setter を呼ぶと `EXPLICIT` フラグが立ち環境変数 `FANDHE_AI_CUDA_GRAPH_STEP` が
+    //   以後無視される契約（`graph.rs` の `step_graph_mode` 優先順位）があるため、API は呼ばない。
+    //   代わりに `cuda_graph_step_mode() == CudaGraphStepMode::StreamOnly` を確認し、起動側が環境変数を
+    //   export し忘れている場合は fail-closed で拒否する（「off 行が実は stream-only のまま計測される」
+    //   silent failure を防ぐ）。
+    // - `--graph` 未指定でも `cuda_graph_step_mode() != Off` なら拒否する（環境変数が漏れ「off 行」が実は
+    //   on/stream-only になる fail-open を遮断する。`run_ab_graph_cuda.sh` の交互起動ループが環境変数を
+    //   意図せず引き継ぐ事故を機械的に検出する）。
     if let Some(graph_mode) = cli.graph.as_deref() {
         if cli.device != "cuda" || cli.task != "train" {
             return Err(format!(
@@ -2834,10 +2548,8 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
     } else {
-        // イシュー #1350: 環境変数漏れの fail-open 防止（上記コメント
-        // 参照）。`graph-step` feature が無効なビルドでは
-        // `cuda_graph_step_mode` 自体を呼べないため、この検査は feature
-        // 有効時のみ行う（無効時は facade の新 API 自体が存在しない）。
+        // 環境変数漏れの fail-open 防止（上記コメント参照）。`graph-step` feature が無効なビルドでは
+        // `cuda_graph_step_mode` 自体を呼べないため、この検査は feature 有効時のみ行う。
         #[cfg(feature = "graph-step")]
         if fandhe_ai::cuda_graph_step_mode() != fandhe_ai::CudaGraphStepMode::Off {
             return Err(
@@ -2848,13 +2560,10 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    // イシュー #1339: `--device-checksum` は `--task gemm`（`--phases` なし。
-    // `run_gemm`／`run_gemm_reuse` のみが device reduction 分岐を持つ）
-    // 限定の allowlist 方式。`Var::matmul_checksum` API は crates.io
-    // 公開版 `fandhe-ai =0.15.0`（v0.15.0 ピン更新。#1487 の `=0.8.0`
-    // 時点から既に収録済み）に収録済みだが、
-    // `device-checksum` feature が無効なビルドでは常に MEASURE_ERROR
-    // とする挙動は不変のまま維持する（`--managed` と同型）。
+    // `--device-checksum` は `--task gemm`（`--phases` なし。`run_gemm`／`run_gemm_reuse` のみが device
+    // reduction 分岐を持つ）限定の allowlist 方式。`Var::matmul_checksum` API は crates.io 公開版
+    // `fandhe-ai =0.15.0` に収録済みだが、`device-checksum` feature が無効なビルドでは常に MEASURE_ERROR
+    // とする（`--managed` と同型）。
     if cli.device_checksum {
         if cli.task != "gemm" || cli.phases {
             return Err(format!(
@@ -2874,23 +2583,17 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    // イシュー #1545: `--metal-split-k <on|off>` は `--device metal`
-    // 限定の allowlist 方式（`--managed` の `--device cuda` 限定と同型）。
-    // Metal GEMM split-K opt-in 経路の本番結線（`SPLIT_K_DISPATCH_AUTO_
-    // PRODUCTION_ENABLED`）は runtime トグルを持たない facade 公開 API
-    // 未着のため、`metal-split-k-toggle` feature（既定無効）でコンパイル
-    // 時に分離する。有効化・呼び出しは計測開始前（run_* を呼ぶより前）に
-    // 行い、`set_metal_split_k_gemm_enabled` 直後に
-    // `metal_split_k_gemm_enabled()` を読み戻して反映を確認する
+    // `--metal-split-k <on|off>` は `--device metal` 限定の allowlist 方式（`--managed` の `--device cuda`
+    // 限定と同型）。Metal GEMM split-K opt-in 経路の本番結線（`SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED`）は
+    // runtime トグルを持たない facade 公開 API 未着のため、`metal-split-k-toggle` feature（既定無効）で
+    // コンパイル時に分離する。有効化・呼び出しは計測開始前（run_* を呼ぶより前）に行い、
+    // `set_metal_split_k_gemm_enabled` 直後に `metal_split_k_gemm_enabled()` を読み戻して反映を確認する
     // （`--managed` と同一の fail-closed 確認パターン）。
     //
-    // codex-review 指摘（PR #1546 P2）: facade 側 API 自体が
-    // `#[cfg(target_os = "macos")]` 限定（`crates/facade/src/lib.rs`）の
-    // ため、`metal-split-k-toggle` feature だけで呼び出しブロックを
-    // 有効化すると非 macOS（例: Linux CI・DGX Spark GB10）での
-    // feature-enabled ビルドがリンクエラーになる。`target_os` を
-    // 組み合わせた 3 分岐にし、非 macOS で feature が有効なビルドは
-    // 黙殺せず型付きエラーへ明示的に進める。
+    // facade 側 API 自体が `#[cfg(target_os = "macos")]` 限定（`crates/facade/src/lib.rs`）のため、
+    // `metal-split-k-toggle` feature だけで呼び出しブロックを有効化すると非 macOS（例: Linux CI・
+    // DGX Spark GB10）での feature-enabled ビルドがリンクエラーになる。`target_os` を組み合わせた 3 分岐に
+    // し、非 macOS で feature が有効なビルドは黙殺せず型付きエラーへ明示的に進める。
     if let Some(split_k_mode) = cli.metal_split_k.as_deref() {
         if cli.device != "metal" {
             return Err(format!(
@@ -2937,11 +2640,9 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     match (cli.task.as_str(), cli.mode.as_str(), cli.phases) {
         ("train", "fresh", true) => run_train_phases(cli),
         ("train", "reuse", true) => run_train_reuse_phases(cli),
-        // イシュー #1182: `gemm --mode reuse --phases` を追加。fresh の
-        // gemm との組合せは引き続き MEASURE_ERROR（下の catch-all）。
+        // `gemm --mode reuse --phases` に対応。fresh の gemm との組合せは MEASURE_ERROR（下の catch-all）。
         ("gemm", "reuse", true) => run_gemm_reuse_phases(cli),
-        // イシュー #1217: `infer --phases` を fresh/reuse 双方に追加
-        // （train と異なり、fresh も対応する。README「`infer --phases`」
+        // `infer --phases` は fresh/reuse 双方に対応する（train と異なり fresh も対応。README「`infer --phases`」
         // 節参照）。
         ("infer", "fresh", true) | ("infer", "reuse", true) => run_infer_phases(cli),
         (task, mode, true) => Err(format!(
@@ -2955,7 +2656,7 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         ("train", "fresh", false) => run_train(cli),
         ("train", "reuse", false) => run_train_reuse(cli),
         ("infer", "fresh", false) => run_infer(cli),
-        // イシュー #1217: `infer --mode reuse` を追加。
+        // `infer --mode reuse`。
         ("infer", "reuse", false) => run_infer_reuse(cli),
         (task, "reuse", false) => Err(format!(
             "MEASURE_ERROR: --mode reuse is not implemented for task '{task}' (gemm / train / \
@@ -2966,11 +2667,10 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// `run_train`（fresh）と `run_train_reuse`（reuse）の最終 loss（checksum）
-/// が統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。
-/// `.claude/rules/coding-rust.md`）の範囲内で一致することを検証する
-/// （受け入れ条件 5。イシュー #958）。cpu 経由・実機非依存のため `#[ignore]`
-/// は付けない。`--release` 推奨（README 参照。debug では GEMM が遅い）。
+/// `run_train`（fresh）と `run_train_reuse`（reuse）の最終 loss（checksum）が統一複合判定
+/// （相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。`.claude/rules/coding-rust.md`）の範囲内で
+/// 一致することを検証する。cpu 経由・実機非依存のため `#[ignore]` は付けない。`--release` 推奨
+/// （README 参照。debug では GEMM が遅い）。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2978,20 +2678,15 @@ mod tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    /// `fandhe_ai::set_cuda_tf32_gemm_enabled` が触れるプロセスグローバル
-    /// フラグ（`AtomicU8`。`fandhe_ai_backend_cuda::precision`）は本テスト
-    /// バイナリ内の全 `#[test]` 関数間で共有される。`cargo test`（既定の
-    /// マルチスレッド実行）へ `--include-ignored` を渡すと、`gemm_tf32_
-    /// cuda_smoke` がフラグを `true` にしている窓と、他のテスト（`--tf32`
-    /// 拒否条件検証・既定行検証・他の CUDA GEMM 実機 smoke テスト）が
-    /// 同一プロセス内で並行実行されうる。前者はフラグの読み取りに依存する
-    /// assertion が意図せず `true` を観測して flaky に失敗し、後者は
-    /// `--tf32` を渡していないにもかかわらず意図せず TF32 経路で実行され
-    /// うる。これを避けるため、フラグへ触れる／その状態に依存する全
-    /// テストが共有する排他ロック（`crates/facade/tests/cuda_tf32_gemm_
-    /// optin.rs::Tf32FlagGuard` と同型。RAII で保持し `Drop` の暗黙解放に
-    /// 任せる）を新設し、対象テストはその lock guard を保持している間だけ
-    /// 実行する（イシュー #1983 codex-review 指摘）。
+    /// `fandhe_ai::set_cuda_tf32_gemm_enabled` が触れるプロセスグローバルフラグ（`AtomicU8`。
+    /// `fandhe_ai_backend_cuda::precision`）は本テストバイナリ内の全 `#[test]` 関数間で共有される。
+    /// `cargo test`（既定のマルチスレッド実行）へ `--include-ignored` を渡すと、`gemm_tf32_cuda_smoke` が
+    /// フラグを `true` にしている窓と、他のテスト（`--tf32` 拒否条件検証・既定行検証・他の CUDA GEMM
+    /// 実機 smoke テスト）が同一プロセス内で並行実行されうる。前者はフラグの読み取りに依存する
+    /// assertion が `true` を観測して flaky に失敗し、後者は `--tf32` を渡していないのに TF32 経路で
+    /// 実行されうる。これを避けるため、フラグへ触れる／その状態に依存する全テストが共有する排他ロック
+    /// （`crates/facade/tests/cuda_tf32_gemm_optin.rs::Tf32FlagGuard` と同型。RAII で保持し `Drop` の
+    /// 暗黙解放に任せる）を置き、対象テストはその lock guard を保持している間だけ実行する。
     fn tf32_flag_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2999,20 +2694,16 @@ mod tests {
 
     /// テストが使う一時 JSONL 出力ファイルの RAII ガード（`temp_out_path` が返す）。
     ///
-    /// 役割: `run_*`／`measure_*` の出力先（`Cli::out`）となる一時ファイルを、
-    /// 一意名 + `create_new`（排他作成）で確保し、`Drop` で後始末する。
-    /// 名前は `bench-fandhe-test-{tag}-{pid}-{nanos}-{seq}.jsonl` で、予測可能な
-    /// 共有 `temp_dir` 上のパスへ `create(true).append(true)` で書き込むと、
-    /// 既存ファイルやシンボリックリンクへ追記してしまう問題（イシュー #2387・
-    /// 親 #2363。参照実装は `TempDirGuard::new`・コミット 6130760f）を避ける。
-    /// 先に空ファイルを作っても、出力側の `bench-common::emit_line`
-    /// （`create + append`）は空ファイルへ追記するだけで両立する。
+    /// 役割: `run_*`／`measure_*` の出力先（`Cli::out`）となる一時ファイルを、一意名 + `create_new`
+    /// （排他作成）で確保し、`Drop` で後始末する。名前は `bench-fandhe-test-{tag}-{pid}-{nanos}-{seq}.jsonl`。
+    /// 予測可能な共有 `temp_dir` 上のパスへ `create(true).append(true)` で書き込むと、既存ファイルや
+    /// シンボリックリンクへ追記してしまうため（参照実装は `TempDirGuard::new`）。先に空ファイルを作っても、
+    /// 出力側の `bench-common::emit_line`（`create + append`）は空ファイルへ追記するだけで両立する。
     /// `Drop` は作成に成功した自身のパスだけを削除する（事前削除はしない）。
     ///
-    /// `Deref`／`AsRef<Path>` は意図的に実装しない。`&temp_out_path(..)` の
-    /// ように一時値を直接渡すと、ガードが文末で drop されて実行前にファイルが
-    /// 消え、排他作成の保証が崩れるため、`.path()` の明示（`let` 束縛必須）を
-    /// 型エラーで強制する。
+    /// `Deref`／`AsRef<Path>` は意図的に実装しない。`&temp_out_path(..)` のように一時値を直接渡すと、
+    /// ガードが文末で drop されて実行前にファイルが消え、排他作成の保証が崩れるため、`.path()` の明示
+    /// （`let` 束縛必須）を型エラーで強制する。
     struct TempOutFile {
         path: std::path::PathBuf,
     }
@@ -3135,9 +2826,8 @@ mod tests {
         assert!(!last.contains("\"init_s\":null"), "line={last}");
     }
 
-    // イシュー #1009: `train --phases` の受け入れ条件（区間別 median/Q1/Q3
-    // を JSONL に出力する・cpu で動作する・fresh/reuse の最終 loss が
-    // run_train/run_train_reuse と一致する）を固定する回帰テスト群。
+    // `train --phases` の受け入れ条件（区間別 median/Q1/Q3 を JSONL に出力する・cpu で動作する・
+    // fresh/reuse の最終 loss が run_train/run_train_reuse と一致する）を固定する回帰テスト群。
 
     fn make_phases_cli(mode: &str, out: &std::path::Path) -> Cli {
         Cli {
@@ -3270,11 +2960,9 @@ mod tests {
 
     #[test]
     fn phases_with_gemm_fresh_is_measure_error() {
-        // `dispatch()`（`run()` の分岐本体。`parse_cli()` を経由せず直接
-        // 呼べるよう分離してある）を通して、`--phases` が `--task train`
-        // （fresh/reuse）・`--task infer`（fresh/reuse。イシュー #1217）・
-        // `--task gemm --mode reuse`（イシュー #1182）限定であり、
-        // `gemm --mode fresh` のみ引き続き拒否されることを固定する。
+        // `dispatch()`（`run()` の分岐本体。`parse_cli()` を経由せず直接呼べるよう分離してある）を通して、
+        // `--phases` が `--task train`（fresh/reuse）・`--task infer`（fresh/reuse）・
+        // `--task gemm --mode reuse` 限定であり、`gemm --mode fresh` のみ拒否されることを固定する。
         let (task, mode) = ("gemm", "fresh");
         let out = temp_out_path(&format!("phases-unsupported-{task}-{mode}"));
         let cli = Cli {
@@ -3299,11 +2987,9 @@ mod tests {
         assert!(msg.contains(task), "msg={msg}");
     }
 
-    // イシュー #1182: `gemm --mode reuse --phases` の受け入れ条件
-    // （区間別 median/Q1/Q3 を JSONL に出力する・cpu で動作する・
-    // checksum が `run_gemm_reuse` と一致する・phase 合計が iter_total を
-    // 超えない）を固定する回帰テスト群。`train --phases` の (a)〜(d) と
-    // 同型。
+    // `gemm --mode reuse --phases` の受け入れ条件（区間別 median/Q1/Q3 を JSONL に出力する・cpu で動作する・
+    // checksum が `run_gemm_reuse` と一致する・phase 合計が iter_total を超えない）を固定する回帰テスト群。
+    // `train --phases` の (a)〜(d) と同型。
 
     fn make_gemm_phases_cli(out: &std::path::Path) -> Cli {
         Cli {
@@ -3418,9 +3104,8 @@ mod tests {
         }
     }
 
-    /// イシュー #1290: `make_gemm_phases_cli`（size 64 固定）の size 可変版。
-    /// CPU gate 対象形状（README「GEMM ゲート 5 回計測」節。cpu={512,1024,2048}）
-    /// の下限に近い N=512 でのスモーク・checksum 一致検証に使う（AC-1/AC-2）。
+    /// `make_gemm_phases_cli`（size 64 固定）の size 可変版。CPU gate 対象形状（README「GEMM ゲート 5 回計測」節。
+    /// cpu={512,1024,2048}）の下限に近い N=512 でのスモーク・checksum 一致検証に使う（AC-1/AC-2）。
     fn make_gemm_phases_cli_sized(out: &std::path::Path, size: usize) -> Cli {
         Cli {
             size,
@@ -3428,11 +3113,9 @@ mod tests {
         }
     }
 
-    /// イシュー #1290 受け入れ条件 3: `gemm --mode reuse --phases` が
-    /// CPU gate 対象形状の下限（N=512）でも size=64 の既存スモーク
-    /// （`gemm_reuse_phases_emits_one_row_per_phase_in_order`）と同じ
-    /// 5 区間・スキーマで完走することを固定する。実機非依存（cpu）の
-    /// ため `#[ignore]` は付けない。
+    /// `gemm --mode reuse --phases` が CPU gate 対象形状の下限（N=512）でも size=64 の既存スモーク
+    /// （`gemm_reuse_phases_emits_one_row_per_phase_in_order`）と同じ 5 区間・スキーマで完走することを
+    /// 固定する。実機非依存（cpu）のため `#[ignore]` は付けない。
     #[test]
     fn gemm_reuse_phases_cpu_smoke_n512() {
         let out = temp_out_path("gemm-phases-cpu-smoke-n512");
@@ -3460,8 +3143,7 @@ mod tests {
         );
     }
 
-    /// イシュー #1290 受け入れ条件 3: `gemm_reuse_phases_checksum_matches_
-    /// run_gemm_reuse`（size 64）と同じ検証を N=512 でも固定する
+    /// `gemm_reuse_phases_checksum_matches_run_gemm_reuse`（size 64）と同じ検証を N=512 でも固定する
     /// （AC-2 の bit 一致契約が CPU gate 対象形状の下限でも崩れないこと）。
     #[test]
     fn gemm_reuse_phases_checksum_matches_run_gemm_reuse_n512() {
@@ -3492,11 +3174,9 @@ mod tests {
         }
     }
 
-    /// イシュー #1337・#1438: `readout_var`（[`HostReadout`] 経由・
-    /// `Var::host_view()`）の内容が「`to_tensor()` +
-    /// `contiguous().as_slice().to_vec()`」（旧 legacy 経路。テスト内に
-    /// インライン展開して保持する固定点）と bit 同一であることを固定する
-    /// 回帰テスト（cpu・実機非依存）。
+    /// `readout_var`（[`HostReadout`] 経由・`Var::host_view()`）の内容が「`to_tensor()` +
+    /// `contiguous().as_slice().to_vec()`」（legacy 経路。テスト内にインライン展開して保持する固定点）と
+    /// bit 同一であることを固定する回帰テスト（cpu・実機非依存）。
     #[test]
     fn readout_var_matches_legacy_to_vec_bit_exact() {
         let tape = make_tape("cpu").expect("test: make_tape 失敗");
@@ -3530,11 +3210,9 @@ mod tests {
         assert_eq!(via_checksum.to_bits(), legacy_checksum.to_bits());
     }
 
-    /// イシュー #1477: `--readout` override（`cli.readout.as_deref()`）が
-    /// device 既定を上書きすることを固定する回帰テスト。`Some("borrowed")`
-    /// は device が何であれ借用ビュー分岐へ倒し、`Some("legacy")` は
-    /// device が何であれ legacy 分岐へ倒す（interleave 再計測が同一
-    /// バイナリで両腕を切り替えられるための契約）。
+    /// `--readout` override（`cli.readout.as_deref()`）が device 既定を上書きすることを固定する回帰テスト。
+    /// `Some("borrowed")` は device が何であれ借用ビュー分岐へ、`Some("legacy")` は device が何であれ
+    /// legacy 分岐へ倒す（interleave 再計測が同一バイナリで両腕を切り替えられるための契約）。
     #[test]
     fn readout_uses_borrowed_view_override_forces_borrowed_regardless_of_device() {
         assert!(readout_uses_borrowed_view(Some("borrowed")));
@@ -3547,18 +3225,15 @@ mod tests {
 
     #[test]
     fn readout_uses_borrowed_view_none_override_defaults_to_borrowed() {
-        // #3265: Metal を含む全デバイスで既定は借用ビュー（device 引数は廃止）。
+        // Metal を含む全デバイスで既定は借用ビュー（device 引数は無い）。
         assert!(readout_uses_borrowed_view(None));
     }
 
-    /// codex-review 指摘（PR #1493 P1）: `--readout` override が実際の
-    /// 計測経路（`readout_uses_borrowed_view`）へ反映されるだけでなく、
-    /// `Record.readout` にも指定値が記録され JSONL の `"readout"` キーへ
-    /// emit されることを固定する回帰テスト。`run_ab_readout_metal.sh` が
-    /// `compare_readout_ab.py` で legacy／borrowed の run 単位 interleave
-    /// を識別するには、この JSONL キーが計測経路と一致していることが
-    /// 前提となる（README「借用ビュー readout」節・`docs/perf/logs/
-    /// metal-gemm-readout-interleave-1477/` 参照）。
+    /// `--readout` override が実際の計測経路（`readout_uses_borrowed_view`）へ反映されるだけでなく、
+    /// `Record.readout` にも指定値が記録され JSONL の `"readout"` キーへ emit されることを固定する回帰
+    /// テスト。`run_ab_readout_metal.sh` が `compare_readout_ab.py` で legacy／borrowed の run 単位
+    /// interleave を識別するには、この JSONL キーが計測経路と一致していることが前提となる
+    /// （README「借用ビュー readout」節・`docs/perf/logs/metal-gemm-readout-interleave-1477/` 参照）。
     #[test]
     fn run_gemm_jsonl_records_readout_override_value() {
         let out_path = temp_out_path("gemm-readout-legacy");
@@ -3609,12 +3284,10 @@ mod tests {
         );
     }
 
-    /// codex-review 指摘（PR #1452 P2）・#3265: `--readout legacy` override
-    /// が選ぶ legacy 分岐（[`HostReadout::Owned`]）が、既定（`None` =
-    /// 借用ビュー分岐 [`HostReadout::Borrowed`]）と bit 同一の値・checksum
-    /// を返すことを固定する回帰テスト（A/B tooling が使う legacy 経路を
-    /// 残した以上、その bit 一致を引き続き固定する。`Device::Metal` 実機を
-    /// 要さず両分岐を同一プロセス内で直接比較できる）。
+    /// `--readout legacy` override が選ぶ legacy 分岐（[`HostReadout::Owned`]）が、既定（`None` =
+    /// 借用ビュー分岐 [`HostReadout::Borrowed`]）と bit 同一の値・checksum を返すことを固定する回帰テスト
+    /// （A/B tooling が使う legacy 経路の bit 一致。`Device::Metal` 実機を要さず両分岐を同一プロセス内で
+    /// 直接比較できる）。
     #[test]
     fn readout_var_legacy_override_matches_borrowed_view_bit_exact() {
         assert!(readout_uses_borrowed_view(None));
@@ -3759,14 +3432,10 @@ mod tests {
         assert_eq!(run(false), run(true));
     }
 
-    /// イシュー #1337・#1335・#1438: `Var::host_view()`（`readout_var`
-    /// が内部で使う）が返す `VarHostView` の寿命契約——`Tape` の借用を
-    /// 保持しないため、生存中に同じ `Tape` へノード追加演算（`matmul`）
-    /// を呼んでも panic しない——を、`readout_var` 経由の呼び出し
-    /// パターン（`measure_gemm_reuse_phases` の反復内で `out`
-    /// （`HostReadout`）を生存させたまま次反復の `a.matmul(&b)` を呼ぶ形）
-    /// で確認する回帰点（`Var::host_view` doc の「P1 是正」参照。#1438 で
-    /// 常時実行化・旧計測専用 feature（#1337 導入）の cfg は撤去）。
+    /// `Var::host_view()`（`readout_var` が内部で使う）が返す `VarHostView` の寿命契約——`Tape` の借用を
+    /// 保持しないため、生存中に同じ `Tape` へノード追加演算（`matmul`）を呼んでも panic しない——を、
+    /// `readout_var` 経由の呼び出しパターン（`measure_gemm_reuse_phases` の反復内で `out`（`HostReadout`）を
+    /// 生存させたまま次反復の `a.matmul(&b)` を呼ぶ形）で確認する回帰点（`Var::host_view` doc 参照）。
     #[test]
     fn host_view_readout_keeps_tape_usable() {
         let tape = make_tape("cpu").expect("test: make_tape 失敗");
@@ -3777,9 +3446,8 @@ mod tests {
 
         let c1 = a.matmul(&b).expect("test: matmul(1) 失敗");
         let out1 = readout_var(&c1, None).expect("test: readout_var(1) 失敗");
-        // `out1`（`VarHostView`）を生存させたまま同じ `Tape` へ演算を
-        // 追加で呼ぶ。旧実装（`Tape` の `RefCell` 借用を持ち越す版）は
-        // ここで `borrow_mut()` の実行時 panic を起こしていた。
+        // `out1`（`VarHostView`）を生存させたまま同じ `Tape` へ演算を追加で呼ぶ。`Tape` の `RefCell` 借用を
+        // 持ち越す実装だとここで `borrow_mut()` の実行時 panic を起こす。
         let c2 = a
             .matmul(&b)
             .expect("test: matmul(2) failed while out1 alive (panic bug?)");
@@ -3792,11 +3460,9 @@ mod tests {
         );
     }
 
-    /// 実機（CUDA）依存の smoke テスト（coding-rust.md「実機依存テストは
-    /// `#[ignore]` で分離」）。`tf32_flag_test_lock()` を保持し、
-    /// `gemm_tf32_cuda_smoke` がプロセスグローバル TF32 フラグを一時的に
-    /// 有効化している窓と並行実行されて意図せず TF32 経路で走ることを
-    /// 防ぐ（codex-review 指摘。イシュー #1983）。
+    /// 実機（CUDA）依存の smoke テスト（coding-rust.md「実機依存テストは `#[ignore]` で分離」）。
+    /// `tf32_flag_test_lock()` を保持し、`gemm_tf32_cuda_smoke` がプロセスグローバル TF32 フラグを一時的に
+    /// 有効化している窓と並行実行されて意図せず TF32 経路で走ることを防ぐ。
     #[test]
     #[ignore]
     fn gemm_reuse_phases_cuda_smoke() {
@@ -3826,18 +3492,14 @@ mod tests {
         );
     }
 
-    /// 実機（CUDA）依存の smoke テスト（イシュー #1983）。`--tf32` が
-    /// `gemm × cuda`（fresh／reuse）で受理され `"tf32":true` を emit する
-    /// ことを確認する。プロセスグローバルフラグ（`AtomicU8`）を汚さない
-    /// よう、終了時に必ず `set_cuda_tf32_gemm_enabled(false)` へ戻す
-    /// （`--include-ignored` で他テストと同一プロセス実行される場合の
-    /// 漏洩防止。panic 時も Drop で復元する）。加えて `tf32_flag_test_
-    /// lock()` を関数全体で保持し、フラグを `true` にしている窓の間に
-    /// 他の CUDA 実機 smoke テスト（`gemm_reuse_phases_cuda_smoke` 等）や
-    /// フラグ状態を検証するテストが並行実行されて意図せず TF32 経路で
-    /// 走る／flaky に失敗することを防ぐ（codex-review 指摘。lock guard の
-    /// drop 順序は宣言と逆順のため、`_flag_lock` を `_guard` より先に
-    /// 宣言してフラグの原状復帰が完了した後にロックを解放する）。
+    /// 実機（CUDA）依存の smoke テスト。`--tf32` が `gemm × cuda`（fresh／reuse）で受理され
+    /// `"tf32":true` を emit することを確認する。プロセスグローバルフラグ（`AtomicU8`）を汚さないよう、
+    /// 終了時に必ず `set_cuda_tf32_gemm_enabled(false)` へ戻す（`--include-ignored` で他テストと同一
+    /// プロセス実行される場合の漏洩防止。panic 時も Drop で復元する）。加えて `tf32_flag_test_lock()` を
+    /// 関数全体で保持し、フラグを `true` にしている窓の間に他の CUDA 実機 smoke テスト
+    /// （`gemm_reuse_phases_cuda_smoke` 等）やフラグ状態を検証するテストが並行実行されて意図せず TF32 経路で
+    /// 走る／flaky に失敗することを防ぐ（lock guard の drop 順序は宣言と逆順のため、`_flag_lock` を
+    /// `_guard` より先に宣言してフラグの原状復帰が完了した後にロックを解放する）。
     #[test]
     #[ignore]
     fn gemm_tf32_cuda_smoke() {
@@ -3907,11 +3569,9 @@ mod tests {
         );
     }
 
-    // イシュー #1217: `infer --mode reuse`／`infer --phases`（fresh/reuse）
-    // の受け入れ条件を固定する回帰テスト群。`train --mode reuse`／
-    // `gemm --mode reuse --phases` と同型の検証（checksum 複合判定・
-    // JSONL フィールド・phase 順序・Σphase ≤ iter_total）を infer へ適用
-    // する。
+    // `infer --mode reuse`／`infer --phases`（fresh/reuse）の受け入れ条件を固定する回帰テスト群。
+    // `train --mode reuse`／`gemm --mode reuse --phases` と同型の検証（checksum 複合判定・JSONL
+    // フィールド・phase 順序・Σphase ≤ iter_total）を infer へ適用する。
 
     fn make_infer_phases_cli(mode: &str, out: &std::path::Path) -> Cli {
         Cli {
@@ -4135,8 +3795,7 @@ mod tests {
     #[test]
     #[ignore]
     fn infer_reuse_and_phases_cuda_smoke() {
-        // `tf32_flag_test_lock()`: `gemm_tf32_cuda_smoke` の TF32 フラグ
-        // 有効化窓との並行実行を防ぐ（codex-review 指摘。イシュー #1983）。
+        // `tf32_flag_test_lock()`: `gemm_tf32_cuda_smoke` の TF32 フラグ有効化窓との並行実行を防ぐ。
         let _flag_lock = tf32_flag_test_lock();
         let reuse_out = temp_out_path("infer-reuse-cuda-smoke");
         dispatch(&Cli {
@@ -4254,8 +3913,7 @@ mod tests {
             );
         }
     }
-    /// イシュー #1983: `validate_tf32_flag` は非破壊のため
-    /// `set_cuda_tf32_gemm_enabled` を呼ばずに検証できる（CPU 環境でも
+    /// `validate_tf32_flag` は非破壊のため `set_cuda_tf32_gemm_enabled` を呼ばずに検証できる（CPU 環境でも
     /// 実行可能）。task／device 以外の対象外組合せの拒否を検証する。
     fn tf32_test_cli(task: &str, device: &str, mode: &str) -> Cli {
         Cli {
@@ -4275,15 +3933,12 @@ mod tests {
         }
     }
 
-    /// イシュー #1983: `--tf32` は `--task gemm` 以外では
-    /// `--device cuda` であっても MEASURE_ERROR で拒否する
+    /// `--tf32` は `--task gemm` 以外では `--device cuda` であっても MEASURE_ERROR で拒否する
     /// （`gemm_bias_act`／学習経路は FP32 のままのため誤ラベル行を防ぐ）。
     #[test]
     fn tf32_flag_on_non_gemm_task_is_measure_error() {
-        // `tf32_flag_test_lock()`: `!cuda_tf32_gemm_enabled()` の
-        // assertion が `gemm_tf32_cuda_smoke` のフラグ有効化窓と並行実行
-        // されて flaky に失敗することを防ぐ（codex-review 指摘。
-        // イシュー #1983）。
+        // `tf32_flag_test_lock()`: `!cuda_tf32_gemm_enabled()` の assertion が `gemm_tf32_cuda_smoke` の
+        // フラグ有効化窓と並行実行されて flaky に失敗することを防ぐ。
         let _flag_lock = tf32_flag_test_lock();
         for task in ["train", "infer"] {
             let cli = tf32_test_cli(task, "cuda", "fresh");
@@ -4299,11 +3954,10 @@ mod tests {
         }
     }
 
-    /// イシュー #1983: `--tf32` は `--task gemm` でも `--device cuda`
-    /// 以外では MEASURE_ERROR で拒否する。
+    /// `--tf32` は `--task gemm` でも `--device cuda` 以外では MEASURE_ERROR で拒否する。
     #[test]
     fn tf32_flag_on_non_cuda_device_is_measure_error() {
-        // `tf32_flag_test_lock()`: 同上（イシュー #1983 codex-review 指摘）。
+        // `tf32_flag_test_lock()`: 同上。
         let _flag_lock = tf32_flag_test_lock();
         for device in ["cpu", "metal"] {
             let cli = tf32_test_cli("gemm", device, "fresh");
@@ -4316,11 +3970,10 @@ mod tests {
         }
     }
 
-    /// イシュー #1983: `--tf32 --phases` は `PhaseRecord` に `tf32` キーが
-    /// ないため MEASURE_ERROR で拒否する。
+    /// `--tf32 --phases` は `PhaseRecord` に `tf32` キーがないため MEASURE_ERROR で拒否する。
     #[test]
     fn tf32_flag_with_phases_is_measure_error() {
-        // `tf32_flag_test_lock()`: 同上（イシュー #1983 codex-review 指摘）。
+        // `tf32_flag_test_lock()`: 同上。
         let _flag_lock = tf32_flag_test_lock();
         let mut cli = tf32_test_cli("gemm", "cuda", "fresh");
         cli.phases = true;
@@ -4331,12 +3984,11 @@ mod tests {
         assert!(!fandhe_ai::cuda_tf32_gemm_enabled());
     }
 
-    /// イシュー #1983: `--tf32 --device-checksum` は
-    /// `matmul_checksum`／`gemm_checksum` の TF32 挙動が未検証のため
+    /// `--tf32 --device-checksum` は `matmul_checksum`／`gemm_checksum` の TF32 挙動が未検証のため
     /// 安全側で MEASURE_ERROR とする。
     #[test]
     fn tf32_flag_with_device_checksum_is_measure_error() {
-        // `tf32_flag_test_lock()`: 同上（イシュー #1983 codex-review 指摘）。
+        // `tf32_flag_test_lock()`: 同上。
         let _flag_lock = tf32_flag_test_lock();
         let mut cli = tf32_test_cli("gemm", "cuda", "fresh");
         cli.device_checksum = true;
@@ -4347,12 +3999,11 @@ mod tests {
         assert!(!fandhe_ai::cuda_tf32_gemm_enabled());
     }
 
-    /// イシュー #1983: `--tf32` と `--managed`／`--pinned-h2d` の併用は
-    /// `summarize.py` (a-tf32) 節が区別しないため安全側で
-    /// MEASURE_ERROR とする。
+    /// `--tf32` と `--managed`／`--pinned-h2d` の併用は `summarize.py` (a-tf32) 節が区別しないため
+    /// 安全側で MEASURE_ERROR とする。
     #[test]
     fn tf32_flag_with_managed_or_pinned_h2d_is_measure_error() {
-        // `tf32_flag_test_lock()`: 同上（イシュー #1983 codex-review 指摘）。
+        // `tf32_flag_test_lock()`: 同上。
         let _flag_lock = tf32_flag_test_lock();
         for (managed, pinned_h2d) in [(true, false), (false, true)] {
             let mut cli = tf32_test_cli("gemm", "cuda", "fresh");
@@ -4367,8 +4018,7 @@ mod tests {
         }
     }
 
-    /// イシュー #1983: `--task gemm --device cuda`（fresh／reuse とも）の
-    /// 素の GEMM は受理される（他フラグ非併用）。
+    /// `--task gemm --device cuda`（fresh／reuse とも）の素の GEMM は受理される（他フラグ非併用）。
     #[test]
     fn validate_tf32_flag_accepts_gemm_cuda_fresh_and_reuse() {
         for mode in ["fresh", "reuse"] {
@@ -4378,15 +4028,12 @@ mod tests {
         }
     }
 
-    /// イシュー #1983: `--tf32` なしの既定行は `set_cuda_tf32_gemm_enabled`
-    /// を一切呼ばず（構造的に `tf32` フィールドが `false` のまま JSONL へ
-    /// 出力される）、結線前と bit 同一のままであることを固定する。
+    /// `--tf32` なしの既定行は `set_cuda_tf32_gemm_enabled` を一切呼ばず（構造的に `tf32` フィールドが
+    /// `false` のまま JSONL へ出力される）、既定の挙動が変わらないことを固定する。
     #[test]
     fn run_gemm_default_row_omits_tf32_key_and_leaves_flag_off() {
-        // `tf32_flag_test_lock()`: 末尾の `!cuda_tf32_gemm_enabled()`
-        // assertion が `gemm_tf32_cuda_smoke` のフラグ有効化窓と並行実行
-        // されて flaky に失敗することを防ぐ（codex-review 指摘。
-        // イシュー #1983）。
+        // `tf32_flag_test_lock()`: 末尾の `!cuda_tf32_gemm_enabled()` assertion が `gemm_tf32_cuda_smoke` の
+        // フラグ有効化窓と並行実行されて flaky に失敗することを防ぐ。
         let _flag_lock = tf32_flag_test_lock();
         let out = temp_out_path("tf32-default-omitted");
         let cli = Cli {
@@ -4413,9 +4060,8 @@ mod tests {
         assert!(!fandhe_ai::cuda_tf32_gemm_enabled());
     }
 
-    /// イシュー #1353: `--managed` は `--device cuda` 以外では常に
-    /// MEASURE_ERROR で fail-fast する（プロセスワイドフラグが cpu 計測で
-    /// 無音 no-op になるのを防ぐため）。
+    /// `--managed` は `--device cuda` 以外では常に MEASURE_ERROR で fail-fast する（プロセスワイド
+    /// フラグが cpu 計測で無音 no-op になるのを防ぐため）。
     #[test]
     fn managed_flag_on_non_cuda_device_is_measure_error() {
         for device in ["cpu", "metal"] {
@@ -4442,15 +4088,11 @@ mod tests {
         }
     }
 
-    /// イシュー #1353: `managed-placement` feature が無効な既定ビルド
-    /// （`set_cuda_managed_memory_enabled` API は `fandhe-ai =0.15.0`
-    /// 〈v0.15.0 ピン更新。#1487 の `=0.8.0` 時点から既に収録済み〉に
-    /// 収録済みだが、feature 分岐自体は挙動不変の
-    /// まま維持する）では、`--device cuda` でも `--managed` は常に
-    /// MEASURE_ERROR で fail-fast する。本テストはこのビルド構成（既定
-    /// feature）でのみ意味を持つ（`managed-placement` feature 有効ビルド
-    /// では実際に path patch 済み facade を呼び出す経路が走るため、本
-    /// テストとは別に GB10 実機実測で検証する。README「`--managed`」節）。
+    /// `managed-placement` feature が無効な既定ビルド（`set_cuda_managed_memory_enabled` API は
+    /// `fandhe-ai =0.15.0` に収録済みだが、feature 分岐自体は維持する）では、`--device cuda` でも
+    /// `--managed` は常に MEASURE_ERROR で fail-fast する。本テストはこのビルド構成（既定 feature）でのみ
+    /// 意味を持つ（`managed-placement` feature 有効ビルドでは実際に path patch 済み facade を呼び出す経路が
+    /// 走るため、本テストとは別に GB10 実機実測で検証する。README「`--managed`」節）。
     #[test]
     #[cfg(not(feature = "managed-placement"))]
     fn managed_flag_without_feature_is_measure_error() {
@@ -4478,9 +4120,8 @@ mod tests {
         assert!(msg.contains("0.8.0"), "msg={msg}");
     }
 
-    /// イシュー #1545: `--metal-split-k` は `--device metal` 以外では
-    /// 常に MEASURE_ERROR で fail-fast する（プロセスワイドフラグが
-    /// cpu／cuda 計測で無音 no-op になるのを防ぐため。`--managed` と同型）。
+    /// `--metal-split-k` は `--device metal` 以外では常に MEASURE_ERROR で fail-fast する（プロセスワイド
+    /// フラグが cpu／cuda 計測で無音 no-op になるのを防ぐため。`--managed` と同型）。
     #[test]
     fn metal_split_k_flag_on_non_metal_device_is_measure_error() {
         for device in ["cpu", "cuda"] {
@@ -4508,16 +4149,12 @@ mod tests {
         }
     }
 
-    /// イシュー #1545: `metal-split-k-toggle` feature が無効な既定ビルド
-    /// （`fandhe_ai::set_metal_split_k_gemm_enabled` API は crates.io 公開版
-    /// `fandhe-ai =0.8.0` には未収録だったが `=0.15.0`〈v0.15.0 ピン更新〉で
-    /// 収録済み。ただし feature 分岐自体は既定 OFF のまま維持する）では、
-    /// `--device metal` でも
-    /// `--metal-split-k` は常に MEASURE_ERROR で fail-fast する。本テストは
-    /// このビルド構成（既定 feature）でのみ意味を持つ（`metal-split-k-toggle`
-    /// feature 有効ビルドでは実際に path patch 済み facade を呼び出す経路が
-    /// 走るため、本テストとは別に M4 Max 実機実測で検証する。README
-    /// 「`--metal-split-k`」節）。
+    /// `metal-split-k-toggle` feature が無効な既定ビルド（`fandhe_ai::set_metal_split_k_gemm_enabled` API は
+    /// crates.io 公開版 `fandhe-ai =0.15.0` で収録済み。ただし feature 分岐自体は既定 OFF のまま維持する）
+    /// では、`--device metal` でも `--metal-split-k` は常に MEASURE_ERROR で fail-fast する。本テストは
+    /// このビルド構成（既定 feature）でのみ意味を持つ（`metal-split-k-toggle` feature 有効ビルドでは実際に
+    /// path patch 済み facade を呼び出す経路が走るため、本テストとは別に M4 Max 実機実測で検証する。
+    /// README「`--metal-split-k`」節）。
     #[test]
     #[cfg(not(feature = "metal-split-k-toggle"))]
     fn metal_split_k_flag_without_feature_is_measure_error() {
@@ -4545,9 +4182,8 @@ mod tests {
         assert!(msg.contains("metal-split-k-toggle"), "msg={msg}");
     }
 
-    /// イシュー #1585: `--pinned-h2d` は `--device cuda` 以外では常に
-    /// MEASURE_ERROR で fail-fast する（プロセスワイドフラグが cpu／metal
-    /// 計測で無音 no-op になるのを防ぐため。`--managed` と同型）。
+    /// `--pinned-h2d` は `--device cuda` 以外では常に MEASURE_ERROR で fail-fast する（プロセスワイド
+    /// フラグが cpu／metal 計測で無音 no-op になるのを防ぐため。`--managed` と同型）。
     #[test]
     fn pinned_h2d_flag_on_non_cuda_device_is_measure_error() {
         for device in ["cpu", "metal"] {
@@ -4574,16 +4210,12 @@ mod tests {
         }
     }
 
-    /// イシュー #1585: `pinned-h2d-toggle` feature が無効な既定ビルド
-    /// （`fandhe_ai::set_cuda_pinned_h2d_enabled` API は crates.io 公開版
-    /// `fandhe-ai =0.8.0` には未収録だったが `=0.15.0`〈v0.15.0 ピン更新〉で
-    /// 収録済み。ただし feature 分岐自体は既定 OFF のまま維持する）では、
-    /// `--device cuda` でも
-    /// `--pinned-h2d` は常に MEASURE_ERROR で fail-fast する。本テストは
-    /// このビルド構成（既定 feature）でのみ意味を持つ（`pinned-h2d-toggle`
-    /// feature 有効ビルドでは実際に path patch 済み facade を呼び出す経路が
-    /// 走るため、本テストとは別に GB10 実機実測で検証する。README
-    /// 「`--pinned-h2d`」節）。
+    /// `pinned-h2d-toggle` feature が無効な既定ビルド（`fandhe_ai::set_cuda_pinned_h2d_enabled` API は
+    /// crates.io 公開版 `fandhe-ai =0.15.0` で収録済み。ただし feature 分岐自体は既定 OFF のまま維持する）
+    /// では、`--device cuda` でも `--pinned-h2d` は常に MEASURE_ERROR で fail-fast する。本テストは
+    /// このビルド構成（既定 feature）でのみ意味を持つ（`pinned-h2d-toggle` feature 有効ビルドでは実際に
+    /// path patch 済み facade を呼び出す経路が走るため、本テストとは別に GB10 実機実測で検証する。
+    /// README「`--pinned-h2d`」節）。
     #[test]
     #[cfg(not(feature = "pinned-h2d-toggle"))]
     fn pinned_h2d_flag_without_feature_is_measure_error() {
@@ -4611,10 +4243,9 @@ mod tests {
         assert!(msg.contains("pinned-h2d-toggle"), "msg={msg}");
     }
 
-    /// イシュー #1350: `--graph` は `--device cuda --task train` 以外では
-    /// 常に MEASURE_ERROR で fail-fast する（`DeviceParamStore::step` の
-    /// update 区間へ到達しない task／device の組合せで無音 no-op になる
-    /// のを防ぐ。`--managed` と同型）。
+    /// `--graph` は `--device cuda --task train` 以外では常に MEASURE_ERROR で fail-fast する
+    /// （`DeviceParamStore::step` の update 区間へ到達しない task／device の組合せで無音 no-op になるのを
+    /// 防ぐ。`--managed` と同型）。
     #[test]
     fn graph_flag_on_non_cuda_or_non_train_is_measure_error() {
         let cases = [
@@ -4648,16 +4279,11 @@ mod tests {
         }
     }
 
-    /// イシュー #1350: `graph-step` feature が無効な既定ビルド
-    /// （`cuda_graph_step_mode`/`cuda_graph_step_stats` API は
-    /// `fandhe-ai =0.15.0`〈v0.15.0 ピン更新。#1487 の `=0.8.0` 時点から
-    /// 既に収録済み〉に収録済みだが、feature
-    /// 分岐自体は挙動不変のまま維持する）では、`--device cuda --task
-    /// train` でも `--graph` は常に MEASURE_ERROR で fail-fast する。本
-    /// テストはこのビルド構成（既定 feature）でのみ意味を持つ
-    /// （`graph-step` feature 有効ビルドでは実際に path patch 済み
-    /// facade を呼び出す経路が走るため、本テストとは別に GB10 実機実測
-    /// で検証する。README「`--graph`」節）。
+    /// `graph-step` feature が無効な既定ビルド（`cuda_graph_step_mode`/`cuda_graph_step_stats` API は
+    /// `fandhe-ai =0.15.0` に収録済みだが、feature 分岐自体は維持する）では、`--device cuda --task train`
+    /// でも `--graph` は常に MEASURE_ERROR で fail-fast する。本テストはこのビルド構成（既定 feature）でのみ
+    /// 意味を持つ（`graph-step` feature 有効ビルドでは実際に path patch 済み facade を呼び出す経路が走る
+    /// ため、本テストとは別に GB10 実機実測で検証する。README「`--graph`」節）。
     #[test]
     #[cfg(not(feature = "graph-step"))]
     fn graph_flag_without_feature_is_measure_error() {
@@ -4687,9 +4313,8 @@ mod tests {
         }
     }
 
-    /// イシュー #1339: `--device-checksum` は `--task gemm`（`--phases`
-    /// なし）限定の allowlist 方式で、それ以外の task／`--phases` 併用は
-    /// 常に MEASURE_ERROR で fail-fast する。
+    /// `--device-checksum` は `--task gemm`（`--phases` なし）限定の allowlist 方式で、それ以外の task／
+    /// `--phases` 併用は常に MEASURE_ERROR で fail-fast する。
     #[test]
     fn device_checksum_flag_on_non_gemm_task_is_measure_error() {
         for task in ["train", "infer"] {
@@ -4717,8 +4342,7 @@ mod tests {
         }
     }
 
-    /// イシュー #1339: `--device-checksum --phases` の併用は常に
-    /// MEASURE_ERROR（`run_gemm`／`run_gemm_reuse` のみが対応し、
+    /// `--device-checksum --phases` の併用は常に MEASURE_ERROR（`run_gemm`／`run_gemm_reuse` のみが対応し、
     /// `gemm --mode reuse --phases` は対象外）。
     #[test]
     fn device_checksum_flag_with_phases_is_measure_error() {
@@ -4744,15 +4368,11 @@ mod tests {
         assert!(msg.contains("--device-checksum"), "msg={msg}");
     }
 
-    /// イシュー #1339: `device-checksum` feature が無効な既定ビルド
-    /// （`Var::matmul_checksum` API は `fandhe-ai =0.15.0`〈v0.15.0 ピン
-    /// 更新。#1487 の `=0.8.0` 時点から既に収録済み〉に収録済みだが、
-    /// feature 分岐自体は挙動不変のまま維持する）
-    /// では、`--task gemm` でも `--device-checksum` は常に MEASURE_ERROR
-    /// で fail-fast する。本テストはこのビルド構成（既定 feature）
-    /// でのみ意味を持つ（`device-checksum` feature 有効ビルドは本
-    /// ファイル冒頭の手動確認手順・README「`--device-checksum`」節を
-    /// 参照。CPU 経由の実測は同 feature 有効ビルドで別途確認済み）。
+    /// `device-checksum` feature が無効な既定ビルド（`Var::matmul_checksum` API は `fandhe-ai =0.15.0` に
+    /// 収録済みだが、feature 分岐自体は維持する）では、`--task gemm` でも `--device-checksum` は常に
+    /// MEASURE_ERROR で fail-fast する。本テストはこのビルド構成（既定 feature）でのみ意味を持つ
+    /// （`device-checksum` feature 有効ビルドは README「`--device-checksum`」節を参照。CPU 経由の実測は
+    /// 同 feature 有効ビルドで別途確認済み）。
     #[test]
     #[cfg(not(feature = "device-checksum"))]
     fn device_checksum_flag_without_feature_is_measure_error() {
@@ -4780,13 +4400,11 @@ mod tests {
         assert!(msg.contains("0.8.0"), "msg={msg}");
     }
 
-    /// イシュー #1339: `device-checksum` feature 有効ビルド（`--config
-    /// patch.crates-io.fandhe-ai.path=...` 併用。README「`--device-checksum`」
-    /// 節参照）でのみコンパイル・実行される cpu 経由の end-to-end 検証。
-    /// `--device-checksum` あり／なしで同一入力の checksum が一致すること
-    /// （`gemm_checksum` は `gemm` と同一カーネル・同一縮約順序の契約）を
-    /// fresh／reuse 双方で確認する。実機非依存（cpu）のため `#[ignore]` は
-    /// 付けない。
+    /// `device-checksum` feature 有効ビルド（`--config patch.crates-io.fandhe-ai.path=...` 併用。README
+    /// 「`--device-checksum`」節参照）でのみコンパイル・実行される cpu 経由の end-to-end 検証。
+    /// `--device-checksum` あり／なしで同一入力の checksum が一致すること（`gemm_checksum` は `gemm` と
+    /// 同一カーネル・同一縮約順序の契約）を fresh／reuse 双方で確認する。実機非依存（cpu）のため
+    /// `#[ignore]` は付けない。
     #[test]
     #[cfg(feature = "device-checksum")]
     fn device_checksum_matches_legacy_checksum_fresh_and_reuse() {
@@ -4817,8 +4435,7 @@ mod tests {
     #[test]
     #[ignore]
     fn train_phases_cuda_smoke() {
-        // `tf32_flag_test_lock()`: `gemm_tf32_cuda_smoke` の TF32 フラグ
-        // 有効化窓との並行実行を防ぐ（codex-review 指摘。イシュー #1983）。
+        // `tf32_flag_test_lock()`: `gemm_tf32_cuda_smoke` の TF32 フラグ有効化窓との並行実行を防ぐ。
         let _flag_lock = tf32_flag_test_lock();
         for mode in ["fresh", "reuse"] {
             let out = temp_out_path(&format!("phases-cuda-smoke-{mode}"));
@@ -4879,11 +4496,10 @@ mod tests {
             );
         }
     }
-    // --- ハーネス限定のスケール付き絶対誤差救済項（イシュー #1247）:
-    // fandhe-ai 側 GEMM は本救済項なしに 0 fail のままであることを固定
-    // し、`bench-common::parity` 側の第 3 項が本体の回帰を隠す経路を
-    // 遮断する（`docs/candle-parity-tolerance-contract-decision.md` §6
-    // 「fandhe-ai 側 0 fail 不変」の根拠を実装で固定）。 ---------------
+    // --- ハーネス限定のスケール付き絶対誤差救済項: fandhe-ai 側 GEMM は本救済項なしに 0 fail のまま
+    // であることを固定し、`bench-common::parity` 側の第 3 項が本体の回帰を隠す経路を遮断する
+    // （`docs/candle-parity-tolerance-contract-decision.md` §6「fandhe-ai 側 0 fail 不変」の根拠を実装で
+    // 固定）。 ---------------
 
     /// N ∈ {64, 256, 512, 2048} の CPU GEMM は、`GemmReference::verify`
     /// が使う `ScaledAbsTolerance`（実ベンチ入力由来）による救済に依存
@@ -4929,9 +4545,8 @@ mod tests {
         }
     }
 
-    /// `run_gemm` が emit する JSONL に新設 2 キー（イシュー #1247）が
-    /// 含まれ、fandhe-ai 側 CPU GEMM では `parity_scaled_abs_rescued:0`
-    /// のまま（救済に依存しない）であることを、実際の CLI 経路
+    /// `run_gemm` が emit する JSONL に新 2 キーが含まれ、fandhe-ai 側 CPU GEMM では
+    /// `parity_scaled_abs_rescued:0` のまま（救済に依存しない）であることを、実際の CLI 経路
     /// （`Record::to_json_line` 結線）で固定する。
     #[test]
     fn run_gemm_jsonl_contains_scaled_abs_keys_with_zero_rescue() {
@@ -4949,8 +4564,7 @@ mod tests {
         assert!(last.contains("\"parity_scaled_abs_bound\":"), "line={last}");
     }
 
-    /// イシュー #2115: `--infer-batch` の allowlist 解釈。未指定は既定 64
-    /// （既存レコード不変）・64／1024／4096 のみ受理・それ以外／値欠落／
+    /// `--infer-batch` の allowlist 解釈。未指定は既定 64・64／1024／4096 のみ受理・それ以外／値欠落／
     /// 非数値は拒否（値をエラー文へエコーしない）。
     #[test]
     fn infer_batch_from_args_allowlist() {
@@ -4995,7 +4609,7 @@ mod tests {
         assert_eq!(infer_input(1024).unwrap().shape(), &[1024, D_IN]);
     }
 
-    // ---- #3272: 常駐入力・学習ステップ入口の経路が従来経路と bit 一致すること ----
+    // ---- 常駐入力・学習ステップ入口の経路が従来経路と bit 一致すること ----
 
     /// ホスト入力・Tape 経路の gemm 1 回分（readout の bits と checksum）。
     fn gemm_tape_reference(device: &str, n: usize) -> (Vec<u32>, f64) {
