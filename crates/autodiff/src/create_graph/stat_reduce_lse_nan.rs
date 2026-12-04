@@ -1,11 +1,10 @@
 //! 統計縮約 3 Op（`LogSumExp`・`Nansum`・`Nanmean`）の `create_graph` 対応
-//! （イシュー #3792・親 #3719 系・追跡表 #3717 項目 3。設計
-//! `docs/autodiff-higher-order-grad-decision.md` §33、実装記録は §51）。
+//! （設計 `docs/autodiff-higher-order-grad-decision.md` §33、実装記録は §51）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `build_cgrads`（1 階 VJP の子テープ記録）から
-//! 呼ばれる。forward の再生（`replay_op`）は公開 `Var::logsumexp`／`nansum`／`nanmean` への
+//! 親モジュール [`super`] の `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。
+//! forward の再生（`replay_op`）は公開 `Var::logsumexp`／`nansum`／`nanmean` への
 //! 1 行委譲で足りるため親側に置く（`Nansum` と `Nanmean` は Op タグを混同しない）。
-//! `Var`／`Std`／`VectorNorm`／`PNorm` は別イシュー（#3791）の担当でここには含めない。
+//! `Var`／`Std`／`VectorNorm`／`PNorm` はここに含めない（別イシュー #3791）。
 //!
 //! **方式**（値は 1 階 `grad.rs` の VJP と同じホスト関数の結果を `push_v3` で載せる。
 //! 契約は REQ-2 のまま）:
@@ -17,16 +16,16 @@
 //!   マスクと個数は親の記録値 `x` から作る定数で、x による二階は 0。`count == 0`（全 NaN）の
 //!   レーンの個数は 1 に守る（構造は全 0 で有限・値はホスト関数の NaN で 1 階と同じ）。
 //!
-//! 子テープへ積む Op は `Reshape`・`BroadcastTo`・`Contiguous`・`Where`・`Mul`・
-//! `Div`・`Softmax`・定数 `Leaf` で、すべて `supports_create_graph() == true`（閉包性。§33.11）。
+//! 子テープへ積む Op は `Reshape`・`BroadcastTo`・`Contiguous`・`Where`・`Mul`・`Div`・`Softmax`・
+//! 定数 `Leaf` で、すべて `supports_create_graph() == true`（閉包性。§33.11）。
 //!
-//! **総括判定（§33.12 の具体化）**: 有限の `g` なら各段は `|g|`（softmax は [0,1]・マスクは 0/1・
+//! **総括判定（§33.12）**: 有限の `g` なら各段は `|g|`（softmax は [0,1]・マスクは 0/1・
 //! `1/count`・`1/inf_count` は 1 以下）で押さえられるため、`check_upstream_bound` の
 //! 「`g` は有限かつ `max|g|·max(1, axis_len)` が `STAGE_BOUND_GUARD` 未満」だけを
 //! 子テープへ書く前に課す。外れる入力は型付きエラーで拒否し、親の rollback で `child` は空に戻る。
 //!
 //! GPU: `logsumexp`／`stat_nansum`／`stat_nanmean` は CPU のみ実装で、CUDA／Metal では
-//! ホストへフォールバックする（経路区分 `H`）。実機 parity は未実測（Phase 10 の #3856・#3858）。
+//! ホストへフォールバックする（経路区分 `H`）。実機 parity は未実測（#3856・#3858）。
 
 use fandhe_ai_tensor_core::stat_reduce::{nan_reduce_vjp_host, stat_layout};
 use fandhe_ai_tensor_core::{Tensor, reduce_out_shape};

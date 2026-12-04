@@ -1,43 +1,37 @@
-//! `RnnCell`・`GruCell` の `create_graph` 対応（イシュー #3795・親 #3719 系・
-//! 決定記録 `docs/autodiff-higher-order-grad-decision.md` §37・§58）。
+//! `RnnCell`・`GruCell` の `create_graph` 対応（決定記録
+//! `docs/autodiff-higher-order-grad-decision.md` §37・§58）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `replay_op`（forward 再生）と
-//! `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。facade の `hvp`・`jvp`・
-//! `jacfwd`・`jvp_create_graph`・`backward_create_graph` が RNN／GRU を含むモデルを
-//! 拒否しないための前提となる（facade の公開 RNN API はどれも fused Op を積む）。
+//! 親モジュール [`super`] の `replay_op`（forward 再生）と `build_cgrads`（1 階 VJP の
+//! 子テープ記録）から呼ばれる。facade の `hvp`・`jvp`・`jacfwd`・`jvp_create_graph`・
+//! `backward_create_graph` が RNN／GRU を含むモデルを拒否しないための前提となる。
 //!
-//! **方式**（1 階 `grad.rs` の `Op::RnnCell`／`Op::GruCell` 腕と同じオペランド順・同じ
-//! 掛ける順で組む）:
-//! - **V1**: 1 階 VJP の式を子テープ上の `Var` 演算（`mul`・`sub`・`sigmoid`・`tanh`・
-//!   `narrow`・`cat`・`matmul_fp32_strict`・`transpose`）の合成として記録する。GEMM は
-//!   forward の `gemm_bias_act`・1 階 `affine_vjp` と同じく常に FP32 厳密
-//!   （`matmul_fp32_strict`。CUDA の TF32 opt-in が有効でも二階の記録経路で破らない）。
-//! - **V3（bias のみ）**: `db_ih`・`db_hh` は 1 階 `affine_vjp` と同じ f64 縮約ホスト関数
+//! **方式**（1 階 `grad.rs` の `Op::RnnCell`／`Op::GruCell` 腕と同じオペランド順・同じ掛ける順）:
+//! - **V1**: 1 階 VJP の式を子テープ上の `Var` 演算（`mul`・`sub`・`sigmoid`・`tanh`・`narrow`・
+//!   `cat`・`matmul_fp32_strict`・`transpose`）の合成として記録する。GEMM は forward の
+//!   `gemm_bias_act`・1 階 `affine_vjp` と同じく常に FP32 厳密（`matmul_fp32_strict`。CUDA の
+//!   TF32 opt-in が有効でも二階の記録経路で破らない）。
+//! - **V3（bias のみ）**: `db_ih`・`db_hh` は 1 階と同じ f64 縮約ホスト関数
 //!   `eval::reduce_bias_grad_rows` を [`super::reduce_bias_grad_var`] 経由で使う
 //!   （`.claude/rules/coding-rust.md` の勾配長軸縮約契約）。
 //! - `RnnCell` は自ノードの出力 `h_t` の写し（`tanh` の出力）から `1 − h²` を作る。
-//! - `GruCell` は payload（`gates_rzn`・`q`）が x・h_prev・W の関数であり定数として
-//!   使うと二階が落ちるため、子テープ上で `pre_i`・`pre_h` からゲート `r,z,n`・`q` を
-//!   作り直す（reset-after 規約。§37.10 の例外）。GRU の `affine_vjp` は 1 階でも全幅
-//!   `[B,3H]` で呼ばれるため `Pad`・列埋め込みは不要。
+//! - `GruCell` は payload（`gates_rzn`・`q`）が x・h_prev・W の関数であり定数として使うと二階が
+//!   落ちるため、子テープ上で `pre_i`・`pre_h` からゲート `r,z,n`・`q` を作り直す
+//!   （reset-after 規約。§37.10 の例外）。GRU の `affine_vjp` は 1 階でも全幅 `[B,3H]` で呼ばれる
+//!   ため `Pad`・列埋め込みは不要。
 //!
 //! **閉包性**: 子テープへ積む Op は `supports_create_graph() == true` な Op
-//! （`MatMul`・`Transpose`・`Narrow`・`Concat`・`Add`・`Sub`〈`ScalarBinary`〉・`Mul`・
-//! `Sigmoid`・`Tanh`・`Sum`）に限る。
+//! （`MatMul`・`Transpose`・`Narrow`・`Concat`・`Add`・`Sub`〈`ScalarBinary`〉・`Mul`・`Sigmoid`・
+//! `Tanh`・`Sum`）に限る。
 //!
-//! **数値契約**: GRU の再構築は forward の `mul_add` と丸めがずれうるため、`n` の値には
-//! 丸めが割れた要素を forward の FMA 値・傾き `1 − n_fwd²` の一次式へ置き換え（`1 − n²` の増幅と二階の不整合を防ぐ）、cgrad の値は
-//! 1 階と REQ-2 統一複合判定で一致する（bit 一致は主張しない。`first_order()` 側は素の
-//! `Tape::backward` と bit 同一）。tolerance・baseline は変えない。
+//! **数値契約**: GRU の再構築は forward の `mul_add` と丸めがずれうるため、丸めが割れた要素は
+//! 値 `n_fwd`・傾き `1 − n_fwd²` の一次式へ置き換える。cgrad の値は 1 階と REQ-2 統一複合判定で
+//! 一致する（bit 一致は主張しない。`first_order()` 側は素の `Tape::backward` と bit 同一）。
 //!
-//! **型付きの拒否（PR #3952 の codex 指摘。§37.12 の「違反入力には拒否を足す」に従う）**:
-//! - FMA 相殺: forward は `r.mul_add(q, pre_i_n)`、再構築は積を先に f32 へ丸める。相殺で
-//!   `tanh` 引数が REQ-2 の複合判定外へずれる入力（`n` 値が不一致）は `Err` にする。
-//! - 中間積 overflow: 二階の随伴は上流 `g` に各オペランド（x・h_prev・W・q 等）を掛けるため、
-//!   `max|g| × max(1, オペランドの最大絶対値)` が `STAGE_BOUND_GUARD`（2^125）以上なら、
-//!   真値が 0 でも `0 × inf = NaN` になりうるので `Err` にする（保守的。cotangent の
-//!   絶対値は 1 以下と仮定）。いずれも構造を積む前後で判定し、`Err` 時は呼び出し側の
-//!   ロールバックで子テープは空へ戻る。
+//! **型付きの拒否**（§37.12）:
+//! - FMA 相殺で `tanh` 引数が REQ-2 の複合判定外へずれる入力（`n` 値が不一致）は `Err`。
+//! - 中間積 overflow: `max|g| × max(1, オペランドの最大絶対値)` が `STAGE_BOUND_GUARD`（2^125）以上なら、
+//!   真値が 0 でも `0 × inf = NaN` になりうるので `Err`（保守的。cotangent の絶対値は 1 以下と仮定）。
+//!   いずれも構造を積む前後で判定し、`Err` 時は呼び出し側のロールバックで子テープは空へ戻る。
 
 use super::{accumulate, get_mirror, reduce_bias_grad_var, value_of};
 use crate::create_graph_norm::STAGE_BOUND_GUARD;
@@ -252,7 +246,7 @@ pub(super) fn gru_cell_cgrad<'c>(
     // (1) 丸めが割れる要素（`n_fwd != n_rec`）は値だけでなく微分因子も forward に合わせる。
     //     値だけ `n_fwd − n_rec` を足すと、`d_pre_n` の `1 − n²` は forward 基準でも、その `n` を
     //     子テープで微分する Tanh の逆伝播が補正前の出力（`1 − n_rec²`）を使い、二階（reset 列への
-    //     混合二階等）が forward 基準（`1 − n_fwd²`）から大きく外れる（PR #3952 codex P1・再指摘）。
+    //     混合二階等）が forward 基準（`1 − n_fwd²`）から大きく外れる。
     //     そこで割れた要素だけ、値 `n_fwd`・傾き `1 − n_fwd²` の 1 次式
     //     `n_fwd + (a − a₀)·(1 − n_fwd²)`（`a₀` は `a` の値の定数写し）へ置き換える。割れない要素は
     //     `tanh` のまま（一次式は割れた要素の 3 階以上の曲率だけを落とす。二階までは forward と整合）。

@@ -1,12 +1,10 @@
 //! `Op::IndexedScatterReduce`（`Var::scatter_reduce`）の `create_graph` 対応
-//! （イシュー #3802・親 #3719 系・追跡表 #3717 項目 4。設計
-//! `docs/autodiff-higher-order-grad-decision.md` §41.10、実装記録は §62）。
+//! （設計 `docs/autodiff-higher-order-grad-decision.md` §41.10、実装記録は §62）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `validate_ancestors`（入口検査）・
-//! `replay_op`（forward 再生）・`build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。
-//! 対象 mode は `Sum`・`Mean`・`Amax`・`Amin`（イシュー #3802・実装記録 §62）と `Prod`
-//! （イシュー #3977・実装記録 §74。区分つき scan 補助 §64 の上に載る。構造と総括判定は兄弟
-//! [`super::scatter_reduce_prod`] に置き、本モジュールの `cgrad` が Prod のとき委譲する）。
+//! 親モジュール [`super`] の `validate_ancestors`（入口検査）・`replay_op`（forward 再生）・
+//! `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。対象 mode は `Sum`・`Mean`・
+//! `Amax`・`Amin` と `Prod`（実装記録 §74。区分つき scan 補助 §64 の上に載る。構造と総括判定は
+//! 兄弟 [`super::scatter_reduce_prod`] に置き、本モジュールの `cgrad` が Prod のとき委譲する）。
 //!
 //! **方式**（値は 1 階 `grad.rs` の VJP と同じホスト関数 `scatter_reduce_vjp_host` の結果で、
 //! `push_v3` で載せる。構造は二階微分を流すためだけの線形な `Var` 合成）:
@@ -19,9 +17,8 @@
 //!   タイは均等分配の劣勾配、NaN の結果は ties = 0 で勾配 0。
 //! - 触れられていない位置の `d_input` は全 mode 共通で `g` を素通しする。
 //!
-//! 子テープへ積む Op は `Narrow`・`Gather`・`Mul`・`Where`・`Contiguous`・定数 `Leaf` で、すべて
-//! `supports_create_graph() == true`（閉包性。§21.1(4)）。`Mean` の `g / m` を f32 の `Var` 値の
-//! まま使わない理由は、寄与数が 2^24 を超えると f64 割り算の 1 階値と食い違うため（値は V3）。
+//! 子テープへ積む Op はすべて `supports_create_graph() == true`（閉包性。§21.1(4)）。`Mean` の `g / m` を
+//! f32 の `Var` 値のまま使わない理由は、寄与数が 2^24 を超えると f64 割り算の 1 階値と食い違うため（値は V3）。
 //!
 //! **総括判定**（§41.12）: 構造の各段は `|g|` 以下（定数は 0/1 か `1/n`）で押さえられるため、
 //! 上流 `g` が有限かつ `STAGE_BOUND_GUARD` 未満であることだけを、子テープへ書く前に課す。
@@ -29,7 +26,7 @@
 //! 外れる入力は型付きエラーで、親の rollback により `child` は空へ戻る。
 //!
 //! GPU: `indexed_scatter_reduce` は CPU のみ実装で CUDA／Metal ではホストへフォールバックする
-//! （経路区分 `H`）。実機 parity は未実測（Phase 10 の #3857・#3859）。
+//! （経路区分 `H`）。実機 parity は未実測（#3857）。
 
 use fandhe_ai_tensor_core::indexed_update::{
     scatter_reduce_host, scatter_reduce_layout, scatter_reduce_vjp_host,

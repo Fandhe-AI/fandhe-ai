@@ -1,44 +1,30 @@
-//! 非有限値の判定 3 種（`isnan`・`isinf`・`isfinite`）と置換 `nan_to_num`
-//! （イシュー #2635・親 #2625「Phase 4」）。
+//! 非有限値の判定 3 種（`isnan`・`isinf`・`isfinite`）と置換 `nan_to_num`。
 //!
-//! **新規 `Op` はゼロ**: forward の数式は `tensor_core::ScalarUnaryOp` の 4
-//! variant（`IsNan`／`IsInf`／`IsFinite`／`NanToNum`）が単一情報源
-//! （`ScalarUnaryOp::apply`）で、バックエンド dispatch（既定 `Unsupported`
-//! → ホスト参照実装フォールバック）は `grad::scalar_unary_with_fallback`、
-//! `nan_to_num` の tape 記録は `Var::scalar_unary`（`pub(crate)`）が担う。
+//! **新規 `Op` はゼロ**: forward の数式は `tensor_core::ScalarUnaryOp` の 4 variant
+//! （`IsNan`／`IsInf`／`IsFinite`／`NanToNum`）が単一情報源（`ScalarUnaryOp::apply`）で、
+//! バックエンド dispatch（既定 `Unsupported` → ホスト参照実装フォールバック）は
+//! `grad::scalar_unary_with_fallback`、`nan_to_num` の tape 記録は `Var::scalar_unary`
+//! （`pub(crate)`）が担う。PyTorch 2.14.0 の実行値 fixture
+//! `tests/fixtures/nonfinite-pytorch-reference/` と突合する。
 //!
-//! **PyTorch 相当**: `torch.isnan`／`torch.isinf`／`torch.isfinite`／
-//! `torch.nan_to_num`（PyTorch 2.14.0 の実行値 fixture
-//! `tests/fixtures/nonfinite-pytorch-reference/` と突合）。
-//!
-//! **判定 3 種は非微分・tape 非記録**: `bool_ops::compare_bool` と同じ
-//! 手順（確保前サイズ検査 → 層 1 実体化 → f32 マスク計算 → 既存 cast 経路で
-//! bool 化 → shape 事後検査）で厳密な `Tensor<bool>` を返し、
-//! `Tape::push_eager`／`push_lazy` は呼ばない（出力が bool で tape ノード
+//! **判定 3 種は非微分・tape 非記録**: `bool_ops::compare_bool` と同じ手順（確保前サイズ検査 →
+//! 層 1 実体化 → f32 マスク計算 → 既存 cast 経路で bool 化 → shape 事後検査）で厳密な
+//! `Tensor<bool>` を返し、`Tape::push_eager`／`push_lazy` は呼ばない（出力が bool で tape ノード
 //! 表現に乗らないため。`Var::argmax`／`bool_ops` と同型）。
 //!
-//! **`nan_to_num` は微分可能**: 有限入力位置は上流勾配をそのまま通し、
-//! 非有限入力位置（置換値が出力された位置）は 0。乗算を経由せず要素選択で
-//! 返すため上流が `inf`／`NaN` でも汚染されない（`grad.rs` の
-//! `Op::ScalarUnary` 分岐。差分は `docs/autodiff-nonfinite-ops-decision.md`
-//! §5）。引数 `None` は PyTorch 既定（`nan = 0.0`・`posinf = f32::MAX`・
-//! `neginf = f32::MIN`）へ解決する。置換値自体が非有限でも拒否せず書き込む。
+//! **`nan_to_num` は微分可能**: 有限入力位置は上流勾配をそのまま通し、非有限入力位置
+//! （置換値が出力された位置）は 0。乗算を経由せず要素選択で返すため上流が `inf`／`NaN` でも
+//! 汚染されない（`grad.rs` の `Op::ScalarUnary` 分岐。`docs/autodiff-nonfinite-ops-decision.md` §5）。
+//! 引数 `None` は PyTorch 既定（`nan = 0.0`・`posinf = f32::MAX`・`neginf = f32::MIN`）へ解決する。
+//! 置換値自体が非有限でも拒否せず書き込む。
 //!
-//! **公開形は未承認（保留）**: facade（`fandhe_ai`）へは公開しない。推奨案は
-//! `Var` の委譲メソッドで、承認依頼は #2677・公開は承認後の #2678。保留は
-//! facade の `NonfiniteOpsHoldDoctestGuard` と `tests/api_surface.rs` の
-//! 否定ガードで機械固定している（`docs/autodiff-nonfinite-ops-decision.md`
-//! §7・§9）。
+//! **公開形**: `Var::{isnan,isinf,isfinite,nan_to_num}` は facade へ公開済み
+//! （同決定記録 §7・§9）。本モジュール自体は facade から再エクスポートしない。
 //!
-//! **CUDA／Metal**: 専用カーネルはスコープ外で `unary_kernel_source` が明示
-//! `None` を返し、`Unsupported` からホスト参照実装へフォールバックする。
+//! **CUDA／Metal**: 専用カーネルはスコープ外で `unary_kernel_source` が明示 `None` を返し、
+//! `Unsupported` からホスト参照実装へフォールバックする。
 //!
-//! **対象外**: `create_graph`（高階微分）・activation checkpoint・f64
-//! 自動微分経路・GPU 専用カーネル。
-//!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{isnan,isinf,isfinite,nan_to_num}`。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
+//! **対象外**: `create_graph`（高階微分）・activation checkpoint・f64 自動微分経路・GPU 専用カーネル。
 
 use fandhe_ai_tensor_core::{BackendError, ScalarUnaryOp, ShapeError, Tensor};
 

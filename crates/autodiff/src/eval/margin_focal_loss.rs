@@ -1,5 +1,5 @@
 //! MultiMargin・MultiLabelMargin・MultiLabelSoftMargin・sigmoid focal loss の
-//! ホスト参照 forward・VJP カーネル（イシュー #2653・親 #2651）。
+//! ホスト参照 forward・VJP カーネル。
 //!
 //! 呼び出し元は `crate::margin_focal_loss_ops`（forward。値検査・shape 検査済みの
 //! 入力のみを渡す）と `crate::grad::vjp`（`Op::MultiMarginLoss` 等の分岐。`n == 0` の

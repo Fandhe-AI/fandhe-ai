@@ -1,40 +1,34 @@
 //! 損失の回帰系 3 variant（`KlDivLoss`・`PoissonNllLoss`・`GaussianNllLoss`）の
-//! `create_graph` 対応（イシュー #3798・親 #3719 系・追跡表 #3717 項目 4。設計
-//! `docs/autodiff-higher-order-grad-decision.md` §39、実装記録は §53）。
+//! `create_graph` 対応（設計 `docs/autodiff-higher-order-grad-decision.md` §39、実装記録は §53）。
 //!
-//! 親モジュール [`super`]（`create_graph.rs`）の `build_cgrads`（1 階 VJP の子テープ記録）から
-//! 呼ばれる。forward の再生（`replay_op`）は公開 `Var::kl_div_loss`／
-//! `kl_div_loss_with_log_target`／`poisson_nll_loss`／`gaussian_nll_loss` への委譲で足りるため
-//! 親側に置く（forward の検証を迂回しない）。二値・マージン系の 6 variant は #3799 の担当で
-//! ここには含めない。
+//! 親モジュール [`super`] の `build_cgrads`（1 階 VJP の子テープ記録）から呼ばれる。forward の再生
+//! （`replay_op`）は公開 `Var` メソッドへの委譲で足りるため親側に置く（forward の検証を迂回しない）。
+//! 二値・マージン系の 6 variant はここに含めない。
 //!
 //! **方式**（`scale` は `loss_scale_bcast` と同じく子テープ上の `g` を通すので、損失が根でなくても
 //! 二階が `g` へ流れる）:
 //! - `KlDivLoss`（V1 + V2。値・構造とも f32。1 階は融合カーネル `kl_div_loss_backward` 経路）:
 //!   `Probabilities` は `dinput = −(s⊙t)`・`dtarget = where(t≠0, s⊙((ln t_safe + 1) − x), 0)`、
 //!   `LogProbabilities` は `dinput = −(s⊙e^t)`・`dtarget = s⊙(e^t⊙((t−x)+1))`。
-//!   `t_safe` は `t == 0` のレーンだけ 1 に置き換えて `Log(0)` を作らない。
-//!   融合カーネルの f32 scale と bit 一致は主張せず REQ-2 の統一複合判定で比べる。
-//! - `PoissonNllLoss`（V3 + V2）: 値は 1 階のホスト関数 `poisson_nll_loss_vjp`（f64 内部）を
-//!   `push_v3` で載せる。構造は `log_input`（payload の定数）で分岐し、`full` の Stirling 項は
-//!   `t > 1` マスクの `where_cond`（V2）で選ぶ。
+//!   `t_safe` は `t == 0` のレーンだけ 1 に置き換えて `Log(0)` を作らない。融合カーネルの f32 scale と
+//!   bit 一致は主張せず REQ-2 の統一複合判定で比べる。
+//! - `PoissonNllLoss`（V3 + V2）: 値は 1 階のホスト関数 `poisson_nll_loss_vjp`（f64 内部）を `push_v3` で載せる。
+//!   構造は `log_input`（payload の定数）で分岐し、`full` の Stirling 項は `t > 1` マスクの `where_cond` で選ぶ。
 //! - `GaussianNllLoss`（V3）: 値は `gaussian_nll_loss_vjp`。構造は `c = max(var, eps)` を
 //!   `(var − const(var)) + const(c)` の素通し形で表す（値はちょうど `c`・`var` についての微分は 1）。
-//!   1 階が `var < eps` でも `dvar` を流すこと（PyTorch fixture で確定済み）と食い違わせないため
-//!   `where_cond` の clamp は使わない。
+//!   1 階が `var < eps` でも `dvar` を流すこと（PyTorch fixture で確定済み）と食い違わせないため `where_cond` の clamp は使わない。
 //!
 //! 子テープへ積む Op は `Add`・`Sub`・`Mul`・`Div`・`Neg`・`Log`・`Exp`・`Where`・`BroadcastTo`・
 //! `Contiguous`・定数 `Leaf` で、すべて `supports_create_graph() == true`（閉包性。§39.11）。
 //!
-//! **総括判定（§39.12 の具体化）**: variant ごとに構造の各段と二階逆伝播の「cotangent × 微分係数」を
-//! `f64` の三角不等式で上から押さえ、非有限または `STAGE_BOUND_GUARD`（2^125）以上の段があれば
-//! 子テープへ最初に書く前に型付きエラーで拒否する（親の rollback で `child` は空に戻る）。
-//! 入力の `±inf`・非有限の `g`・`x + eps <= 0`（Poisson 非 log）・`c == 0`（Gaussian）も拒否する。
-//! NaN のレーンは段検査から外して伝播させる（§33.14 論点 3 と同じ規則）。追跡されていない入力も
-//! 保守的に同じ検査へ含める。
+//! **総括判定（§39.12）**: variant ごとに構造の各段と二階逆伝播の「cotangent × 微分係数」を `f64` の
+//! 三角不等式で上から押さえ、非有限または `STAGE_BOUND_GUARD`（2^125）以上の段があれば子テープへ最初に
+//! 書く前に型付きエラーで拒否する（親の rollback で `child` は空に戻る）。入力の `±inf`・非有限の `g`・
+//! `x + eps <= 0`（Poisson 非 log）・`c == 0`（Gaussian）も拒否する。NaN のレーンは段検査から外して
+//! 伝播させる（§33.14 論点 3）。追跡されていない入力も同じ検査に含める。
 //!
 //! GPU: KlDiv は 1 階が融合カーネル経路（経路区分 K）、Poisson・Gaussian は 1 階がホスト関数
-//! （経路区分 H）。実機 parity は未実測（Phase 10 の #3857・#3859）。
+//! （経路区分 H）。実機 parity は未実測（#3857・#3859）。
 
 use fandhe_ai_tensor_core::{KlDivTarget, Tensor};
 

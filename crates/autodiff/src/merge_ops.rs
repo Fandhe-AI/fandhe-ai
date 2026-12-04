@@ -1,50 +1,36 @@
-//! 結合 4 演算 `merge_concatenate`・`merge_add`・`merge_multiply`・`merge_average`
-//! （イシュー #2666・親 #2663・ルート #2499「Phase 4」）。
+//! 結合 4 演算 `merge_concatenate`・`merge_add`・`merge_multiply`・`merge_average`。
 //!
-//! Keras Functional API の結合層（`Concatenate`／`Add`／`Multiply`／`Average`）に対応する
-//! 「複数の `Var` を 1 つへ合流させる」数値本体。呼び出し元は `crates/facade` の
-//! Functional グラフ（`compat::functional`。`#[cfg(test)]` 隔離の内部実装）の結合ノードで、
-//! compat 層へ数値ロジックを持ち込まない（REQ-9 の「薄いラッパー」。
-//! `docs/facade-functional-api-decision.md` §6・§11）ためここへ置く。
+//! Keras Functional API の結合層に対応する「複数の `Var` を 1 つへ合流させる」数値本体。呼び出し元は
+//! `crates/facade` の Functional グラフ（`compat::functional`）の結合ノードで、compat 層へ数値ロジックを
+//! 持ち込まない（REQ-9。`docs/facade-functional-api-decision.md` §6・§11）ためここへ置く。
 //!
-//! **新規 `Op`・`BackendOps` メソッド・VJP はゼロ**: 既存の `Var::cat`（`Op::Concat`）・
-//! `Var::add`・`Var::mul`・`Var::div` の合成だけで構成する。CUDA／Metal へは既存演算の
-//! 既定フォールバック経由で到達でき、GPU 専用カーネルは持たない。
-//!
-//! **合成表**
-//! - `merge_concatenate`: `Var::cat(inputs, dim)` 1 回。
-//! - `merge_add`: `Var::add` の index 順の左畳み込み（`((x0 + x1) + x2) + …`）。
-//! - `merge_multiply`: `Var::mul` の index 順の左畳み込み。
-//! - `merge_average`: `merge_add` の後に入力数 `n` の定数で 1 回 `Var::div`。定数は
-//!   `Tape::var_no_grad` の葉で shape は `[1; rank]`（rank 0 なら `[]`）とし、出力 rank・
-//!   shape を入力と同一に保つ。`stack` + `mean` は非 contiguous 入力を拒否するため使わない。
+//! **新規 `Op`・`BackendOps` メソッド・VJP はゼロ**: 既存の `Var::cat`・`add`・`mul`・`div` の合成
+//! だけで、GPU 専用カーネルは持たない（CUDA／Metal へは既存演算の既定フォールバック経由で到達する）。
+//! - Concatenate: `Var::cat(inputs, dim)` 1 回。Add／Multiply: index 順の左畳み込み。
+//! - Average: `merge_add` の後に入力数 `n` の定数で 1 回 `Var::div`。定数は `Tape::var_no_grad` の葉で
+//!   shape は `[1; rank]`（rank 0 なら `[]`）。`stack` + `mean` は非 contiguous 入力を拒否するため使わない。
 //!
 //! **検証順（tape へノードを積む前にすべて完了し、引数起因のエラーで孤児ノードを残さない）**
 //! 1. 入力 2 件以上（4 種共通。違反は `InvalidArgument`。メッセージは件数のみ）
 //! 2. 先頭基準の同一 tape 検査（`TapeMismatch`）
-//! 3. Add／Multiply／Average は全入力 shape の完全一致（`ShapeError::ShapeMismatch`）。
-//!    `Var::add`／`Var::mul` は broadcast を受理するため、最初の演算より前に検査して
-//!    broadcast を黙って通さない。Concatenate の shape 検査は `Var::cat` に委譲する
+//! 3. Add／Multiply／Average は全入力 shape の完全一致（`ShapeError::ShapeMismatch`。`Var::add`／`Var::mul` は
+//!    broadcast を受理するため、最初の演算より前に検査する）。Concatenate は `Var::cat` に委譲する
 //! 4. Average は `n <= 2^24`（`n as f32` が厳密に表せる範囲。違反は `InvalidArgument`）
 //!
-//! 同一 `Var` の重複（`merge_add(&[x, x])`）は数式として自然なため本層では拒否しない
-//! （結線の検証は facade のグラフビルダーの責務）。
+//! 同一 `Var` の重複（`merge_add(&[x, x])`）は本層では拒否しない（結線の検証は facade のグラフビルダーの責務）。
 //!
-//! **公開形（未承認・保留）**: facade（`fandhe_ai`）への公開形は未承認で、承認依頼は #2677・
-//! 公開自体は承認後の #2679。推奨案は `docs/facade-functional-api-decision.md` §17（推奨案の
-//! 記録であり承認記録ではない）。保留中は `MergeOpsHoldDoctestGuard`
-//! （`crates/facade/src/lib.rs`）と `crates/facade/tests/api_surface.rs` の否定ガードが
-//! facade への漏出を拒否する。
+//! **公開形は未承認（保留）**: facade（`fandhe_ai`）への公開は承認待ち（承認依頼 #2677。推奨案は
+//! `docs/facade-functional-api-decision.md` §17）。保留中は `crates/facade/src/lib.rs` の
+//! `MergeOpsHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の否定ガードが漏出を拒否する。
 //!
 //! **数値契約**: 高々数個の要素ごと演算の合成で、長軸縮約（f64 アキュムレータ契約）の対象外。
-//! FMA 契約・REQ-2 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）は不変で、
-//! PyTorch 2.14.0 の実行値 fixture（`tests/fixtures/merge-ops-pytorch-reference/`）と突合する。
+//! FMA 契約・REQ-2 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）は不変で、PyTorch 2.14.0 の
+//! 実行値 fixture（`tests/fixtures/merge-ops-pytorch-reference/`）と突合する。
 //!
-//! **PyTorch／Keras との意図した差分**: broadcast 拒否（shape 完全一致のみ）・入力 1 件拒否・
-//! 軸は非負の `usize` のみ（負の `dim` 非対応）。
+//! **PyTorch／Keras との差分**: broadcast 拒否（shape 完全一致のみ）・入力 1 件拒否・負の `dim` 非対応（軸は非負の `usize` のみ）。
 //!
-//! **境界検査（REQ-8・`.claude/rules/security.md` A03・A04）**: 本番経路に
-//! `unwrap`／`expect`／添字 panic を置かず、評価は反復のみで再帰しない。
+//! **境界検査（REQ-8・`.claude/rules/security.md` A03・A04）**: 本番経路に `unwrap`／`expect`／添字 panic を置かず、
+//! 評価は反復のみで再帰しない。
 
 use fandhe_ai_tensor_core::{ShapeError, Tensor};
 

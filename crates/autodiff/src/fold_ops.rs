@@ -1,15 +1,15 @@
 //! `unfold`／`fold` の自由関数（`F.unfold`／`F.fold`、`nn.Unfold`／`nn.Fold` 相当。空間 2 軸・バッチ
-//! 入力 `[N, C, H, W]`⇄`[N, C·kH·kW, L]` 固定。イシュー #2645・親 #2625「Phase 4」・ルート #2499）。
+//! 入力 `[N, C, H, W]`⇄`[N, C·kH·kW, L]` 固定）。
 //!
-//! 既存の `BackendOps::im2col`／`col2im`（Conv2d 用。CPU #1764・CUDA #1766・Metal #1768）を
-//! `groups = 1` で再利用するだけで、新規 `BackendOps` メソッド・新規カーネルは追加しない。
-//! K 軸は `(c, kh, kw)` row-major・L 軸は `(oh, ow)` row-major で PyTorch と同じ並び。
+//! 既存の `BackendOps::im2col`／`col2im`（Conv2d 用）を `groups = 1` で再利用するだけで、
+//! 新規 `BackendOps` メソッド・新規カーネルは追加しない。K 軸は `(c, kh, kw)` row-major・
+//! L 軸は `(oh, ow)` row-major で PyTorch と同じ並び。
 //!
-//! **facade 公開状況**: 入口の `Var::unfold`／`Var::fold`（本関数への 1 行委譲メソッド）は #2851 で facade へ
-//! 公開済み（モジュール自体は再エクスポートしない。公開形は `docs/autodiff-fold-unfold-decision.md` §12.1）。
-//! autodiff 側の層 struct `nn::Fold`／`nn::Unfold` は #3039 で追加済み（`Sequential::add_fold`／`add_unfold` は #3040 で公開済み）。残る保留は `crates/facade/src/lib.rs` の
-//! `FoldUnfoldHoldDoctestGuard` と `crates/facade/tests/api_surface.rs` の否定ガードが機械的に固定し、
-//! 公開済み側は同ファイルの正ガードが固定する。
+//! **facade 公開状況**: `Var::unfold`／`Var::fold`（本関数への 1 行委譲メソッド）は facade へ公開済み
+//! （モジュール自体は再エクスポートしない。公開形は `docs/autodiff-fold-unfold-decision.md` §12.1）。
+//! autodiff 側の層 struct `nn::Fold`／`nn::Unfold` は追加済み（`Sequential::add_fold`／`add_unfold` は公開済み）。
+//! 保留側は `crates/facade/src/lib.rs` の `FoldUnfoldHoldDoctestGuard` と
+//! `crates/facade/tests/api_surface.rs` の否定ガード、公開済み側は同ファイルの正ガードが固定する。
 //!
 //! **経路**: ① `Conv2dParams::new`（0 の kernel／stride／dilation・`2·padding` オーバーフローを拒否）→
 //! ② shape 検査（`tensor_core::fold::{unfold,fold}_out_shape`。実体化・tape 操作より前。エラー時に
@@ -19,8 +19,8 @@
 //!
 //! **数値契約**: `unfold` は純コピー（bit 一致）。`fold` は重なる窓の加算を `f64` アキュムレータで行い
 //! 1 回だけ `f32` へ downcast する（`col2im` の契約。PyTorch は f32 累積のため、重なる窓では bit 一致
-//! ではなく統一複合判定で検証する）。activation checkpoint・低精度経路は対象外。高階微分（`create_graph`）は
-//! イシュー #3080 で対応済み（`create_graph/conv.rs`・決定記録 §23）。
+//! ではなく統一複合判定で検証する）。activation checkpoint・低精度経路は対象外。高階微分
+//! （`create_graph`）は `create_graph/conv.rs`・決定記録 §23。
 //!
 //! **PyTorch との意図的な差分**: バッチなし入力（`[C,H,W]`／`[K,L]`）・`torch.Tensor.unfold`（次元方向の
 //! スライディング窓。別演算）は対象外。引数順は crate 内の `conv2d` 系（`stride, padding, dilation`）に
