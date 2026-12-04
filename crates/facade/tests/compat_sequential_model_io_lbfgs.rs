@@ -1,11 +1,11 @@
 //! `save_model`／`load_model` の `Lbfgs` compile 状態の往復の統合テスト
-//! （イシュー #2373・親 #2362。受入基準 (a)〜(c) のうち (a)・(b)）。
+//! （受入基準 (a)〜(c) のうち (a)・(b)）。
 //!
 //! 役割: facade の公開 API だけで、履歴が `history_size` 未満の状態・到達済み（追い出しを含む）の
 //! 状態のそれぞれで save → load → 続く `fit` が bit 一致すること（(a)）、`history_len` と実キー数の
 //! 不一致・固定上限（65536）の超過・非有限値・不正な config・AMP 併用の manifest が fail-closed に
 //! 拒否されること（(b)）を検証する。上限値は `MAX_LBFGS_HISTORY`（`model_io.rs`。65536。
-//! 2026-09-29 ユーザー承認済み）で、定数は非公開のためここでは 65536／65537 の実値で境界を突く。
+//! ユーザー承認済み）で、定数は非公開のためここでは 65536／65537 の実値で境界を突く。
 //!
 //! `Lbfgs` はフルバッチ（`batch_size = N`）でしか使えない（`Optimizer::Lbfgs` の doc）。
 //! `LbfgsLineSearch` は facade 未公開のため、`StrongWolfe` の往復は `compiled.rs` の単体テストが担う。

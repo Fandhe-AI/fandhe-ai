@@ -1,6 +1,5 @@
-//! `fandhe_ai_autodiff::stat_reduce_ops`（イシュー #2637・`median`／`kthvalue`／
-//! `quantile`／`nansum`／`nanmean`。facade 非公開のため
-//! `fandhe_ai_autodiff::stat_reduce_ops::*` を直接 use する。
+//! `fandhe_ai_autodiff::stat_reduce_ops`（`median`／`kthvalue`／`quantile`／`nansum`／`nanmean`。
+//! facade 非公開のため `fandhe_ai_autodiff::stat_reduce_ops::*` を直接 use する。
 //! `crates/autodiff/src/stat_reduce_ops.rs` モジュール doc 参照）のバックエンド間 parity
 //! テスト（`cumulative_ops_backend_parity.rs` と同型）。
 //!
@@ -13,12 +12,11 @@
 //! フォールバック）が結果を変えないこと」である。
 //!
 //! `#[ignore]`（`tape_for(Device::Cuda(0))`／`tape_for(Device::Metal)`〈`cfg(target_os
-//! = "macos")` 限定〉で同じ経路を CPU tape と比較）: 実機への到達手段が本エージェント
-//! 実行環境にないため未実施のまま GB10／Mac セッションへ申し送る
-//! （`docs/perf/logs/stat-reduce-ops-2637/README.md`）。CUDA／Metal はいずれも本 5 演算の
-//! GPU カーネルを持たないため（既定 `Unsupported`）、この比較は「ホストへの
-//! フォールバック経路が CPU tape と同じ結果になること」を確認するものであり、GPU
-//! カーネル自体の parity ではない。
+//! = "macos")` 限定〉で同じ経路を CPU tape と比較）: 実機への到達手段がなく未実施のまま
+//! GB10／Mac セッションへ申し送る（`docs/perf/logs/stat-reduce-ops-2637/README.md`）。
+//! CUDA／Metal はいずれも本 5 演算の GPU カーネルを持たないため（既定 `Unsupported`）、
+//! この比較は「ホストへのフォールバック経路が CPU tape と同じ結果になること」を確認するものであり、
+//! GPU カーネル自体の parity ではない。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

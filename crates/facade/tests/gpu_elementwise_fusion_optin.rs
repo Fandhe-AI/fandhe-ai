@@ -1,7 +1,6 @@
 //! `fandhe_ai::set_cuda_elementwise_fusion_enabled`／
 //! `fandhe_ai::cuda_elementwise_fusion_enabled`（および macOS 限定の Metal 版）
-//! の受入テスト（イシュー #3385。機構は #2085・公開形は #3115 の
-//! `docs/facade-graph-tier-b-optin-exposure-decision.md` §3）。
+//! の受入テスト（公開形は `docs/facade-graph-tier-b-optin-exposure-decision.md` §3）。
 //!
 //! setter/getter の往復は `AtomicBool` を触るだけで GPU driver を要さないため、
 //! CUDA 非搭載の CI でも常に実行できる。
@@ -185,7 +184,7 @@ mod metal {
         fandhe_ai::set_metal_elementwise_fusion_enabled(true);
         // 成功と「Metal デバイス不在」だけを許容する。`Unsupported`（ゲートが
         // 常に OFF の回帰）や `KernelLaunchFailed`（シェーダコンパイル失敗等）は
-        // 失敗にする（CUDA 側と同型。PR #3386 Codex 指摘）。
+        // 失敗にする（CUDA 側と同型）。
         match metal.run_fused(&plan, &[&a, &b]) {
             Ok(out) => assert_eq!(out.shape(), &[8]),
             Err(BackendError::DeviceUnavailable(_)) => {}

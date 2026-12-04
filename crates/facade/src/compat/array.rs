@@ -1,5 +1,4 @@
-//! numpy `np.array` 慣習のテンソル生成入口（TASK-9.2a・#95。
-//! TASK-9.4・#411 で `fandhe_ai_autodiff::compat` から本クレートへ移設）。
+//! numpy `np.array` 慣習のテンソル生成入口。
 //!
 //! `compat::array()` は 1-D/2-D の Rust ネイティブ構造から
 //! `fandhe_ai_tensor_core::Tensor<f32>` を組み立てるだけの薄いラッパーで、
@@ -16,8 +15,7 @@
 //! エラー型を新設しない。REQ-9「薄いラッパーに徹する」）。
 //!
 //! 公開シグネチャは `crate::{AutodiffError, Tensor}`（facade の正式な
-//! 再エクスポート）経由で参照する（codex-review PR #424 P1 是正。
-//! `crate::lib.rs` モジュール doc 参照）。
+//! 再エクスポート）経由で参照する（`crate::lib.rs` モジュール doc 参照）。
 
 use crate::{AutodiffError, Tensor};
 

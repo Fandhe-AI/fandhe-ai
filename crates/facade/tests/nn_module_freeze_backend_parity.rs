@@ -1,7 +1,6 @@
 //! 層別 `requires_grad` 凍結（`fandhe_ai_autodiff::nn::Module::freeze`／
-//! `set_requires_grad`）の facade 到達経路 parity テスト（イシュー
-//! #2137。`no_grad_detach_backend_parity.rs`／`nn_conv_backend_parity.rs`
-//! と同型）。
+//! `set_requires_grad`）の facade 到達経路 parity テスト
+//! （`no_grad_detach_backend_parity.rs`／`nn_conv_backend_parity.rs` と同型）。
 //!
 //! `requires_grad` は算術を一切伴わないテープ側メタデータ
 //! （`crates/autodiff/src/tape.rs::TapeNode::requires_grad`）のため、
@@ -13,7 +12,7 @@
 //! ものである）。
 //!
 //! **facade 公開面（意図的な非変更）**: `fandhe_ai::nn::Module` 自体は
-//! #2338 で facade へ公開済み（`docs/facade-nn-module-exposure-decision.md`
+//! facade へ公開済み（`docs/facade-nn-module-exposure-decision.md`
 //! §22）。autodiff 経路の parity を担う本
 //! テストは内部クレート `fandhe_ai_autodiff::nn`・具体バックエンド
 //! クレート（`fandhe_ai_backend_cpu`／`fandhe_ai_backend_cuda`／
@@ -24,8 +23,7 @@
 //! - 属性なし: `RawTape::new_with_ops(Box::new(CpuBackendOps::new()))`
 //!   上で CI 実行する。
 //! - `#[ignore]`: `CudaBackendOps::new(0)`／`MetalBackendOps::new()`
-//!   （`cfg(target_os = "macos")` 限定）の同経路。実機実測は本エージェ
-//!   ント実行環境に到達手段が無いため未実施（PR 本文に申し送り）。
+//!   （`cfg(target_os = "macos")` 限定）の同経路。実機実測は到達手段が無く未実施。
 
 use fandhe_ai_autodiff::Tape as RawTape;
 use fandhe_ai_autodiff::nn::{Linear, Module};

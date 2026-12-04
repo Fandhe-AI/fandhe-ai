@@ -1,33 +1,26 @@
-//! AMP 低精度 forward（イシュー #2071）の MultiheadAttention CUDA／
-//! Metal 実機 parity テスト（`mha_backend_parity.rs` と同型）。
+//! AMP 低精度 forward の MultiheadAttention CUDA／Metal 実機 parity テスト
+//! （`mha_backend_parity.rs` と同型）。
 //!
 //! `nn::multihead_attention_forward_low_precision`（`pub` 自由関数。
 //! `Var::matmul_low_precision` 自体は `pub(crate)` のため facade の
 //! 統合テストからは直接呼べない）を `tape_for(Device::Cuda(0))`／
-//! `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）で実行
-//! し、CPU（`fandhe_ai::tape()`）の同一 dtype（F16／Bf16）低精度
-//! forward と `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2
-//! 統一複合判定。既存 `typed_ops_f16_parity.rs` と同方式）で突き合わ
-//! せる。`MultiheadAttentionVars::new`（`pub`。`mha_backend_parity.rs`
-//! doc 参照）で `LinearVars`（pub フィールド）を自前構築する——facade
-//! の `Tape` は内部 `fandhe_ai_autodiff::Tape` を `pub(crate)` に
-//! 保持するのみで `MultiheadAttention::bind`（crate-internal）を
+//! `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）で実行し、
+//! CPU（`fandhe_ai::tape()`）の同一 dtype（F16／Bf16）低精度 forward と
+//! `fandhe_ai_backend_cpu::parity::assert_parity`（REQ-2 統一複合判定。
+//! 既存 `typed_ops_f16_parity.rs` と同方式）で突き合わせる。
+//! `MultiheadAttentionVars::new`（`pub`）で `LinearVars`（pub フィールド）を
+//! 自前構築する——facade の `Tape` は内部 `fandhe_ai_autodiff::Tape` を
+//! `pub(crate)` に保持するのみで `MultiheadAttention::bind`（crate-internal）を
 //! facade テストから直接呼べないため。
 //!
-//! **Conv2d 側は対象外**: `nn::conv2d_forward_low_precision` が要求
-//! する `Conv2dVars` は `pub weight`／`pub bias` に加え非公開の
-//! `stride`／`padding`／`dilation`／`groups` を持ち、`Conv2d::bind`
-//! （crate-internal。facade 非公開の `&fandhe_ai_autodiff::Tape` を
-//! 要求）以外に構築する公開経路がない（`MultiheadAttentionVars::new`
-//! のような直接構築コンストラクタが存在しない）。新規 `pub`
-//! コンストラクタの追加は本イシューのスコープ外の判断（facade／
-//! autodiff 公開面の拡張はユーザー承認事項）のため、Conv2d の実機
-//! parity は本ファイルでは対象外とし、`docs/perf/logs/
-//! amp-conv-mha-low-precision-2071/README.md` へ申し送る（out-of-
-//! scope-tracking.md に従いスコープ外追跡）。
+//! **Conv2d 側は対象外**: `nn::conv2d_forward_low_precision` が要求する `Conv2dVars` は
+//! `pub weight`／`pub bias` に加え非公開の `stride`／`padding`／`dilation`／`groups` を持ち、
+//! `Conv2d::bind`（crate-internal）以外に構築する公開経路がない。新規 `pub`
+//! コンストラクタの追加は facade／autodiff 公開面の拡張でユーザー承認事項のため、
+//! Conv2d の実機 parity は対象外として
+//! `docs/perf/logs/amp-conv-mha-low-precision-2071/README.md` へ申し送る。
 //!
-//! 実機到達手段が本セッションにないため未実測のまま出荷する。実行
-//! コマンド・判定規則・記入欄は同 README を参照。
+//! 実機到達手段がないため未実測のまま出荷する。実行コマンド・判定規則・記入欄は同 README を参照。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

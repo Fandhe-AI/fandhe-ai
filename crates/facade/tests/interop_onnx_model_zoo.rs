@@ -1,7 +1,7 @@
 //! `fandhe_ai::interop::onnx::OnnxModel` と `fandhe_ai_onnx_interop` の直接
 //! 呼び出し（`decode_model` → `build_graph` → `interp::run`）を、第三者公開
-//! モデル（ONNX Model Zoo `mnist-12`。イシュー #2081）に対して突合する
-//! テスト（`tests/interop_onnx_internal_parity.rs` の Model Zoo 版）。
+//! モデル（ONNX Model Zoo `mnist-12`）に対して突合するテスト
+//! （`tests/interop_onnx_internal_parity.rs` の Model Zoo 版）。
 //!
 //! **本ファイルは意図的に `fandhe_ai` と `fandhe_ai_onnx_interop` の両方を
 //! import する**（facade ラッパーが内部エラーを写像するだけの薄い層で

@@ -1,43 +1,27 @@
-//! `Tape`／`Var` と `fandhe_ai::optim::Sgd` で書く、PyTorch 風の手書き
-//! 学習ループの最小例（イシュー #875・#4337）。
+//! `Tape`／`Var` と `fandhe_ai::optim::Sgd` で書く、PyTorch 風の手書き学習ループの最小例。
 //!
-//! サイト原稿（`site/examples/training-loop.md`）に転記するコード例の
-//! 一次ソース（`getting_started.rs`〈#874〉と同じ理由で二重実装を避ける。
-//! `.claude/rules/code-comment-style.md`）。本 example の実行成功
-//! （`cargo run -p fandhe-ai --example training_loop`）が原稿の受け入れ
-//! 条件（コード例がコンパイル・動作確認済みであること）を担保する。
+//! サイト原稿（`site/examples/training-loop.md`）に転記するコード例の一次ソース。
+//! 本 example の実行成功（`cargo run -p fandhe-ai --example training_loop`）が
+//! 原稿の受け入れ条件（コード例がコンパイル・動作確認済みであること）を担保する。
 //! `fandhe-ai` の公開面（`fandhe_ai::*`）だけで完結するため、`fandhe-ai`
 //! だけに依存する利用者のプロジェクトへそのまま写して動く。
 //!
-//! **optimizer**: `fandhe_ai::optim::{Sgd, SgdConfig}` を使う。PyTorch の
-//! `loss.backward(); optimizer.step()` に対応するのが `tape.backward` と
-//! `Sgd::step` で、`step` は更新後パラメータを返すので
-//! `Sequential::apply_parameters` で書き戻す。`AdamW` に替える場合は、
-//! 設定型も `SgdConfig::new(LR)` から `AdamWConfig`（例: `AdamWConfig::default()`）
-//! へ差し替えて `let mut optimizer = AdamW::new(AdamWConfig::default())?;` のように設定値を渡して呼ぶ（`SgdConfig` のままでは型が合わない）。
-//! `step` の呼び出し方も異なる。`Sgd::step` は `&param_refs, &grad_refs` の 2 引数だが、
-//! `AdamW::step` は `&[(&Tensor<f32>, &Tensor<f32>)]`（param と grad の組）の 1 引数なので、
-//! `trainable_parameters` と `trainable_grads` を同じ順序で zip して組を作って渡す。
-//! ループ自体を書かずに済ませたい場合は `Sequential::compile`／
-//! `fit` を使う（実行可能な example は `examples/mnist_mlp.rs`、サイト原稿は
-//! `site/examples/mnist-fit.md`）。
+//! **optimizer**: PyTorch の `loss.backward(); optimizer.step()` に対応するのが
+//! `tape.backward` と `Sgd::step`。`step` は更新後パラメータを返すので
+//! `Sequential::apply_parameters` で書き戻す。`AdamW` に替える場合は設定型も
+//! `SgdConfig::new(LR)` から `AdamWConfig`（例: `AdamWConfig::default()`）へ差し替える。
+//! `Sgd::step` は `&param_refs, &grad_refs` の 2 引数、`AdamW::step` は
+//! `&[(&Tensor<f32>, &Tensor<f32>)]`（param と grad の組）の 1 引数なので、
+//! `trainable_parameters` と `trainable_grads` を同じ順序で zip して渡す。
+//! ループ自体を書かずに済ませるなら `Sequential::compile`／`fit`（`examples/mnist_mlp.rs`）。
 //!
-//! **決定的シード**: データ生成は `fandhe_ai::manual_seed` ＋
-//! `fandhe_ai::rand`（整数演算の xorshift64* で生成し、`next_unit_f32` は上位 24 ビットを
-//! `f32` へ変換して 2^24 で除算する。24 ビット整数と 2 のべき乗による
-//! スケーリングは `f32` で厳密に表現できるためプラットフォーム間で bit 同一）、
-//! 重み初期化は `Sequential::add_linear` の `seed` 引数で固定する
-//! （`.claude/rules/coding-rust.md`「学習系回帰テストには決定的シード設定
-//! ユーティリティを使う」）。`rand` は暗号用途の乱数ではなく、再現可能な
-//! デモ用途に限る。
+//! **決定的シード**: データ生成は `fandhe_ai::manual_seed` ＋ `fandhe_ai::rand`
+//! （xorshift64*。上位 24 ビットを `f32` へ変換して 2^24 で除算するため bit 同一）、
+//! 重み初期化は `Sequential::add_linear` の `seed` 引数で固定する。`rand` は暗号用途ではない。
 //!
-//! **借用スコープ**: `Sequential::bind` が返す `SequentialVars` は
-//! `&model`/`&tape` を借用するため、`Sequential::apply_parameters`
-//! （`&mut model`）を呼ぶ前に必ずスコープを抜けて借用を解放する
-//! （`crates/facade/tests/compat_sequential_train.rs` と同じ構成）。
-//!
-//! 本番経路で `unwrap()`/`expect()` を使わない方針（`.claude/rules/
-//! coding-rust.md`）に合わせ、`main` は `Result` を返し `?` で伝播する。
+//! **借用スコープ**: `Sequential::bind` が返す `SequentialVars` は `&model`/`&tape` を借用するため、
+//! `Sequential::apply_parameters`（`&mut model`）の前にスコープを抜けて借用を解放する。
+//! 本番経路で `unwrap()`/`expect()` を使わず、`main` は `Result` を返し `?` で伝播する。
 
 use fandhe_ai::Tensor;
 use fandhe_ai::compat::Sequential;
@@ -119,8 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 学習退行（勾配計算・パラメータ更新の不具合で loss が非有限化
     // する、または減少しなくなる）を表示するだけで見逃さないよう、
-    // 満たさない場合は Err を返して `cargo run` を失敗終了させる
-    // （イシュー #875 レビュー指摘）。
+    // 満たさない場合は Err を返して `cargo run` を失敗終了させる。
     if !final_loss.is_finite() {
         return Err(format!("final loss が有限値ではない: {final_loss}").into());
     }

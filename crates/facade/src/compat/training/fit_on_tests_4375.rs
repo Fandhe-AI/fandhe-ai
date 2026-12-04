@@ -1,11 +1,10 @@
-//! イシュー #4375: `Sequential::fit_on`／`fit_on_with_callbacks` の公開入口を通すテスト。
+//! `Sequential::fit_on`／`fit_on_with_callbacks` の公開入口を通すテスト。
 //!
 //! # 役割
 //! - E1 の拒否一覧が「型付き `Unsupported`」を返し、かつ `EarlyStopping` のリセット・ロガーの
 //!   `begin_fit`・モデルの重み・モード・`compiled` に**触れる前**に止まること（位置の証明）。
 //! - 既存の引数・組合せの検証群のエラーが E1 より先に、既存入口と同じ variant・同じ本文で返ること。
-//! - E1 を通る構成が #4376 の学習ループ（常駐チェーン）へ進み、`Ok(History)` を返すこと
-//!   （#4375 の暫定スタブの `Unsupported` は #4376 で置き換えた）。
+//! - E1 を通る構成が学習ループ（常駐チェーン）へ進み、`Ok(History)` を返すこと。
 //!
 //! 正は `docs/compat-gpu-fit-entry-decision.md` §4（E1・エラー表）・§6・§17。
 
@@ -151,7 +150,7 @@ fn rejection_cases() -> Vec<Case> {
             "optimizer",
         ));
     }
-    // チェーンの静的検証（`plan_train_chain` と同じ述語。PR #4469 Codex P1）。
+    // チェーンの静的検証（`plan_train_chain` と同じ述語）。
     v.push(case(
         "活性化のない中間 Linear",
         mse(Sequential::new()
@@ -706,8 +705,8 @@ fn e1_rejection_keeps_existing_log_and_early_stopping_but_passing_runs_begin_fit
 
 #[test]
 fn zero_p_dropout_with_validation_passes_e1_for_eval_path() {
-    // P1 指摘: Linear -> Dropout(p=0) は検証データ付きでも学習・評価の両方で恒等として通す
-    // （決定記録 §9）。#4376 で検証付きの学習が `Ok` で完了する（計画側で ChainStep を組む）。
+    // Linear -> Dropout(p=0) は検証データ付きでも学習・評価の両方で恒等として通す
+    // （決定記録 §9）。検証付きの学習が `Ok` で完了する（計画側で ChainStep を組む）。
     let x = data(6, 4, 0.1);
     let y = data(6, 2, 0.2);
     let m0 = Sequential::new()

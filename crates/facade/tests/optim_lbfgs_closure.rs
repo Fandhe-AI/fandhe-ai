@@ -1,11 +1,9 @@
-//! イシュー #2197（親 #2172「LBFGS」）の受け入れ範囲確認: facade と
-//! 同じ ops 構成（composition root・既定 CPU バックエンド
+//! 受け入れ範囲確認: facade と同じ ops 構成（composition root・既定 CPU バックエンド
 //! `fandhe_ai_backend_cpu::CpuBackendOps`）で組んだ closure を
-//! `fandhe_ai_autodiff::nn::optim::Lbfgs` に渡した学習ループが線形
-//! 回帰で収束することを確認する統合テスト（`facade` クレート配下の
-//! 統合テスト。`nn::Linear::bind` は `&fandhe_ai_autodiff::Tape` を
-//! 要求するため `fandhe_ai::tape()`〈`fandhe_ai::Tape` newtype〉は
-//! 使わない。理由は下記 `eval` 直前のコメント参照）。
+//! `fandhe_ai_autodiff::nn::optim::Lbfgs` に渡した学習ループが線形回帰で収束することを
+//! 確認する統合テスト（`nn::Linear::bind` は `&fandhe_ai_autodiff::Tape` を
+//! 要求するため `fandhe_ai::tape()`〈`fandhe_ai::Tape` newtype〉は使わない。
+//! 理由は下記 `eval` 直前のコメント参照）。
 //!
 //! **facade 公開面は本イシューでは拡張しない**（`fandhe_ai::optim` に
 //! `Lbfgs` は存在しない）。`Lbfgs` を内部クレート
@@ -17,12 +15,10 @@
 //! 拡張はユーザー承認事項）の担当範囲であり、本ファイルはそれを
 //! 含まない。
 //!
-//! **数値判定の規律**: 収束判定は既存様式（最終 loss が初期 loss から
-//! 十分減少すること）を踏襲し、新規の許容誤差は設けない
-//! （`crates/autodiff/tests/nn_train_convergence.rs` と同型）。
+//! **数値判定の規律**: 収束判定は既存様式（最終 loss が初期 loss から十分減少すること）を
+//! 踏襲し、新規の許容誤差は設けない（`crates/autodiff/tests/nn_train_convergence.rs` と同型）。
 //!
-//! 実機（CUDA/Metal）非依存・ホスト計算のみのため `#[ignore]` 分離は
-//! 行わない。
+//! 実機（CUDA/Metal）非依存・ホスト計算のみのため `#[ignore]` 分離は行わない。
 
 use fandhe_ai_autodiff::AutodiffError;
 use fandhe_ai_autodiff::nn::Linear;

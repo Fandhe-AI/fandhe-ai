@@ -1,9 +1,9 @@
-//! ONNX の学習（autograd）公開面の受入テスト（イシュー #3843・親 #3759。
-//! 設計記録は `docs/onnx-autograd-decision.md` §8.4・§8.13、承認は #3770）。
+//! ONNX の学習（autograd）公開面の受入テスト（設計記録は
+//! `docs/onnx-autograd-decision.md` §8.4・§8.13）。
 //!
 //! 利用者が facade だけで書く形で、次の 4 点を CI テストとして固定する。
-//! facade と内部 `BoundGraph` の bit 一致・エラー写像は #3842 の
-//! `interop_onnx_internal_parity.rs` が担い、本ファイルは重ねない。
+//! facade と内部 `BoundGraph` の bit 一致・エラー写像は `interop_onnx_internal_parity.rs` が
+//! 担い、本ファイルは重ねない。
 //!
 //! - 学習が進むこと（固定データ・決定的な重み・SGD。重みの更新は initializer と
 //!   同名の feed で上書きする。書き戻し API はない）
@@ -19,7 +19,7 @@
 //! `onnx_autograd_acceptance_coverage_map_matches` が機械的に検査する。
 //!
 //! 数値比較は bit 一致か型・`Option` の判定だけで、tolerance は持ち込まない。
-//! 実機（GPU）の parity は `train_gpu_parity.rs` の `onnx` 族（#3864・#3865）が担当する。
+//! 実機（GPU）の parity は `train_gpu_parity.rs` の `onnx` 族が担当する。
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;

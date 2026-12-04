@@ -1,11 +1,8 @@
-//! イシュー #1692 の事前登録マイクロベンチ（`#[ignore]`。実機実測専用）。
+//! `Var::mse_loss` の backward 単体時間の事前登録マイクロベンチ（`#[ignore]`。実機実測専用）。
 //!
-//! CUDA 側 `mse_loss_backward`（`backend-cuda::mse::CudaMse::
-//! run_mse_backward_f32`）がストリーム順序契約（`docs/backend-cuda-
-//! async-execution-design.md` §2.3・§16）に既に準拠していることをコード
-//! 読解で確認したうえで、`Var::mse_loss` の backward 単体時間を計測する
-//! 事前登録マイクロベンチ。参照実装は `elementwise_vjp_bench.rs`
-//! （イシュー #1583）と同型構成。事前登録規則（比較腕・判定規則）は
+//! CUDA 側 `mse_loss_backward`（`backend-cuda::mse::CudaMse::run_mse_backward_f32`）は
+//! ストリーム順序契約（`docs/backend-cuda-async-execution-design.md` §2.3・§16）に準拠している。
+//! 参照実装は `elementwise_vjp_bench.rs` と同型構成。事前登録規則（比較腕・判定規則）は
 //! イシュー #1692 のコメント
 //! <https://github.com/Fandhe-AI/fandhe-ai/issues/1692#issuecomment-5654656690>
 //! に固定済み（`docs/perf/cuda-mse-backward-stream-contract.md` 参照）。
@@ -13,12 +10,10 @@
 //! `FANDHE_BENCH_DEVICE` 環境変数（`cpu`〈既定〉／`metal`／`cuda`）で
 //! 対象デバイスを切り替える（既存実機ベンチと同じ方式）。出力は
 //! before/after で diff 可能な固定形式（`bench[<case>][<numel>].median_s=`・
-//! `grad[<case>][<numel>].fold_bits=`・`grad[<case>][<numel>][<i>].bits=`）
-//! とする。
+//! `grad[<case>][<numel>].fold_bits=`・`grad[<case>][<numel>][<i>].bits=`）とする。
 //!
-//! forward は `.to_tensor()` で計測前に実体化し、計測区間は
-//! `tape.backward(&loss)` のみに限定する（`mse_loss` の VJP 呼び出し時間
-//! だけを before/after 比較の対象にするため）。
+//! forward は `.to_tensor()` で計測前に実体化し、計測区間は `tape.backward(&loss)` のみに
+//! 限定する（`mse_loss` の VJP 呼び出し時間だけを before/after 比較の対象にするため）。
 
 use bench_harness::median_q1_q3;
 use bench_harness::rng::Xorshift64Star;

@@ -1,26 +1,26 @@
-//! `nn` 公開面の入口（イシュー #1955）。
+//! `nn` 公開面の入口。
 //!
-//! facade 独自の [`crate::nn::Module`]（#2395。生の `Tape` を出さず [`crate::TapeRef`] を取る
+//! facade 独自の [`crate::nn::Module`]（生の `Tape` を出さず [`crate::TapeRef`] を取る
 //! 薄い trait。非公開 `mod module` と `pub use` で公開する）と、
-//! 子モジュール [`crate::nn::init`]（`torch.nn.init.*` 相当の初期化関数群。#2504。
+//! 子モジュール [`crate::nn::init`]（`torch.nn.init.*` 相当の初期化関数群。
 //! `fandhe_ai_autodiff::nn::init` からの純再エクスポート）と [`crate::nn::rnn`]（`Rnn`／`Lstm`／`Gru` の
 //! Sequence レベル API。`fandhe_ai_autodiff::nn` からの純再エクスポート）
-//! に加え、facade 側コンテナ `ModuleList`／`Sequential`（#2396。同じく非公開
-//! `mod container` と `pub use`）と、`ModuleDict`／`summary`（#2402。autodiff #2134 の鏡写し）を提供する。それ以外の `nn` 層（`Linear`・活性化関数・正規化・
+//! に加え、facade 側コンテナ `ModuleList`／`Sequential`（同じく非公開
+//! `mod container` と `pub use`）と、`ModuleDict`／`summary`（autodiff の鏡写し）を提供する。それ以外の `nn` 層（`Linear`・活性化関数・正規化・
 //! Conv・pooling・Embedding・MultiheadAttention 等）は本モジュール
 //! ではなく `compat::Sequential::add_*`（`crate::compat::sequential`）
 //! 経由で到達する契約のまま変更しない（[`crate::nn::rnn`] モジュール
 //! doc「`Sequential::add_*` を設けない理由」参照）。
-//! 例外として [`crate::nn::kv_cache`]（#2579。`KvCache`・`StatefulAttention` の純再エクスポート）を
+//! 例外として [`crate::nn::kv_cache`]（`KvCache`・`StatefulAttention` の純再エクスポート）を
 //! 持つ。MHA 本体は引き続き `Sequential::add_*` 経由のみ。
-//! **#2602（損失構造体の承認形）**: [`crate::nn::loss`] は `fandhe_ai_autodiff::nn::loss` の損失構造体 14 種と
-//! 引数型 10 種（`Reduction`・オプション型 9 種。うち 5 種は #2854）の純再エクスポート（`docs/facade-nn-loss-structs-exposure-decision.md` §4）。
-//! **#2587（hooks の承認形）**: facade 版 [`crate::nn::ForwardHooked`]（`nn::Module` 実装を包み
+//! **損失構造体の承認形**: [`crate::nn::loss`] は `fandhe_ai_autodiff::nn::loss` の損失構造体 14 種と
+//! 引数型 10 種（`Reduction`・オプション型 9 種）の純再エクスポート（`docs/facade-nn-loss-structs-exposure-decision.md` §4）。
+//! **hooks の承認形**: facade 版 [`crate::nn::ForwardHooked`]（`nn::Module` 実装を包み
 //! `forward` 直後に観察専用 hook を 1 回呼ぶラッパー。非公開 `mod forward_hook` と `pub use`）と、その
 //! hook の引数型 [`crate::nn::ForwardHookCtx`]（autodiff からの純再エクスポート）を提供する
 //! （`docs/autodiff-forward-backward-hooks-design.md` §14.4・§18。`pub mod hooks` は設けない）。
 //!
-//! **例外（#2532・#2533。ルート #2499 の一括承認）**: `Transformer`・
+//! **例外**: `Transformer`・
 //! `TransformerDecoderLayer`・`TransformerConfig` は型として再エクスポートする
 //! （`docs/autodiff-transformer-decoder-decision.md` §承認事項の承認形）。構築と学習は
 //! `compat::Sequential::add_transformer_decoder_layer`・`add_transformer` 経由で行う。

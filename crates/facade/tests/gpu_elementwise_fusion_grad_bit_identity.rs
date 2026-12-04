@@ -1,27 +1,24 @@
-//! GPU elementwise allowlist 融合（区分 B-1・イシュー #2085）の勾配
-//! bit 完全一致検証（Linux〈CI〉で実行可能。実装計画 §5.1 (d)）。
+//! GPU elementwise allowlist 融合（区分 B-1）の勾配 bit 完全一致検証
+//! （Linux〈CI〉で実行可能。実装計画 §5.1 (d)）。
 //!
-//! 実機 CUDA／Metal デバイスを使わず、GPU 融合カーネルと**同じ発生順・
-//! 同じ演算定義**で評価するホスト逐語モデル
+//! 実機 CUDA／Metal デバイスを使わず、GPU 融合カーネルと**同じ発生順・同じ演算定義**で
+//! 評価するホスト逐語モデル
 //! （[`fandhe_ai_backend_cuda::fused_elementwise_model::eval_program_host`]。
-//! `#[doc(hidden)] pub`・デバイス非依存の純 Rust 関数）を `BackendOps::
-//! run_fused` として差し込んだ `Tape`（`fandhe_ai_autodiff::Tape::
-//! new_with_ops`）で elementwise 連鎖の forward／backward を実行し、
-//! 通常の `Tape::new()`（既定 CPU バックエンド。`backend-cpu::
-//! fused_elementwise::run_fused_elementwise` による融合実行済み）と
+//! `#[doc(hidden)] pub`・デバイス非依存の純 Rust 関数）を `BackendOps::run_fused` として
+//! 差し込んだ `Tape`（`fandhe_ai_autodiff::Tape::new_with_ops`）で elementwise 連鎖の
+//! forward／backward を実行し、通常の `Tape::new()`（既定 CPU バックエンド。
+//! `backend-cpu::fused_elementwise::run_fused_elementwise` による融合実行済み）と
 //! 出力・全勾配を `to_bits()` で完全一致比較する。
 //!
-//! **契約の位置づけ**: この bit 完全一致は「GPU 融合カーネルの forward
-//! 実体化値が変わらなければ、`Tape::backward` が読み出す VJP 入力も
-//! 変わらない」ことの検証である（backward 自体〈VJP 式〉は本 PR の対象
-//! 外のまま。`docs/fusion-graph-design.md` §3.3・決定記録 §3(3)
-//! 「backward は融合対象外」は不変。`crates/backend-cuda/src/fused_
-//! elementwise_model.rs` モジュール冒頭コメント参照）。
+//! **契約の位置づけ**: この bit 完全一致は「GPU 融合カーネルの forward 実体化値が
+//! 変わらなければ、`Tape::backward` が読み出す VJP 入力も変わらない」ことの検証である
+//! （backward 自体〈VJP 式〉は対象外のまま。`docs/fusion-graph-design.md` §3.3・
+//! 決定記録 §3(3)「backward は融合対象外」は不変。
+//! `crates/backend-cuda/src/fused_elementwise_model.rs` モジュール冒頭コメント参照）。
 //!
-//! フィクスチャの入力に `-0.0` を含めない（`eval_program_host` の
-//! `Relu` 三項式 `x > 0.0 { x } else { 0.0 }` と CPU 融合カーネル
-//! `eval_one` の `x.max(0.0)` は `-0.0` 入力でのみ符号ビットが異なり
-//! うるため。`fused_elementwise_model.rs` モジュール冒頭コメント参照）。
+//! フィクスチャの入力に `-0.0` を含めない（`eval_program_host` の `Relu` 三項式
+//! `x > 0.0 { x } else { 0.0 }` と CPU 融合カーネル `eval_one` の `x.max(0.0)` は
+//! `-0.0` 入力でのみ符号ビットが異なりうるため。同モジュール冒頭コメント参照）。
 
 use fandhe_ai_autodiff::Tape;
 use fandhe_ai_backend_cpu::CpuBackendOps;
@@ -97,7 +94,7 @@ impl BackendOps for HostModelFusedOps {
 /// と同一パターン）を構築する。fan-out（`bias` を 2 箇所で参照）を
 /// 含む。`bias`・`scale` の `Var` も呼び出し元へ返す（本体の `x` に
 /// 加え、fan-out する `bias` と乗算葉の `scale` の勾配も bit 完全
-/// 一致検証の対象にするため。codex-review 指摘・PR #2232）。
+/// 一致検証の対象にするため）。
 fn build_chain<'t>(
     tape: &'t Tape,
     x: &fandhe_ai_autodiff::Var<'t>,
@@ -169,9 +166,7 @@ fn assert_grad_bit_exact(label: &str, hm: &Tensor<f32>, cpu: &Tensor<f32>) {
 }
 
 /// 出力・全勾配（`x`・fan-out する `bias`・乗算葉の `scale`）の
-/// bit 完全一致を検証する（codex-review 指摘・PR #2232: 従来は `x` の
-/// 勾配のみを比較しており、`bias`・`scale` にだけ生じる回帰を検出
-/// できなかった）。
+/// bit 完全一致を検証する（`x` 以外にだけ生じる回帰も検出するため）。
 #[test]
 fn gradient_matches_bit_exact_between_host_model_and_cpu_fused_kernel() {
     let host_model_tape = Tape::new_with_ops(Box::new(HostModelFusedOps {

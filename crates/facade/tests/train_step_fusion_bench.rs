@@ -1,31 +1,27 @@
-//! イシュー #1044 受け入れ条件 2（改善前後の実測記録）: 学習 forward の
-//! epilogue 融合（`Linear`＋`ReLU` を `gemm_bias_act` へ結線）が
-//! forward+backward の 1 ステップ時間にもたらす効果を計測する record-only
-//! ベンチ（`infer_fixed_cost_bench.rs`・`device_param_store_bench.rs` と
-//! 同じ方針。hard assert しない。`.claude/rules/coding-rust.md`「ベンチは
-//! 5 回計測の中央値」）。
+//! 受け入れ条件 2（改善前後の実測記録）: 学習 forward の epilogue 融合
+//! （`Linear`＋`ReLU` を `gemm_bias_act` へ結線）が forward+backward の 1 ステップ時間に
+//! もたらす効果を計測する record-only ベンチ（`infer_fixed_cost_bench.rs`・
+//! `device_param_store_bench.rs` と同じ方針。hard assert しない。
+//! `.claude/rules/coding-rust.md`「ベンチは 5 回計測の中央値」）。
 //!
-//! **旧経路（本ベンチにおける参照点。#1044 適用前の演算列を手組みで
-//! 再現）**: `SequentialVars::linears()`（`Linear` 層のみを層順に抽出した
-//! `LinearVars` 列。公開 API）を使い、`LinearVars::forward`（非融合の
-//! `matmul` → `add`）→ `Var::relu()`（別ノード）→ `LinearVars::forward`
-//! と手動で合成する。`Sequential::forward`／`SequentialVars::forward` は
-//! #1044 で融合済みのため、旧経路の計測には使えない（同じ理由で
-//! `bound.forward(...)` は「新経路」側にのみ使う）。
+//! **参照経路（融合前の演算列を手組みで再現）**: `SequentialVars::linears()`
+//! （`Linear` 層のみを層順に抽出した `LinearVars` 列。公開 API）を使い、
+//! `LinearVars::forward`（非融合の `matmul` → `add`）→ `Var::relu()`（別ノード）→
+//! `LinearVars::forward` と手動で合成する。`Sequential::forward`／
+//! `SequentialVars::forward` は融合済みのため、参照経路の計測には使えない
+//! （同じ理由で `bound.forward(...)` は融合経路側にのみ使う）。
 //!
-//! **新経路**: `SequentialVars::forward`（#1044 で `Linear`→`ReLU` を
-//! 1 ノード〈`Op::LinearAct`〉・1 カーネル起動〈`gemm_bias_act`〉へ結線
-//! 済み）。
+//! **融合経路**: `SequentialVars::forward`（`Linear`→`ReLU` を 1 ノード〈`Op::LinearAct`〉・
+//! 1 カーネル起動〈`gemm_bias_act`〉へ結線済み）。
 //!
-//! **形状**: `infer_fixed_cost_bench.rs` と同じ framework-compare 推論
-//! プロトコル（batch 64・784→256→ReLU→10）を学習 forward+backward へ
-//! 転用する（`docs/inference-forward-fixed-cost-design.md` §1 参照）。
+//! **形状**: `infer_fixed_cost_bench.rs` と同じ framework-compare 推論プロトコル
+//! （batch 64・784→256→ReLU→10）を学習 forward+backward へ転用する
+//! （`docs/inference-forward-fixed-cost-design.md` §1 参照）。
 //!
-//! CPU は常時利用可能なため通常テストとして実行する（Metal／DGX Spark
-//! GB10 実機は未実施。`docs/perf/train-linear-epilogue-fusion.md` に
-//! その旨を明記する。両バックエンドは `gemm_resident_rhs_act` を
-//! オーバーライドしないため resident forward の融合効果は host 常駐
-//! forward〈本ベンチの対象〉のみに限られる。`docs/kernel-fusion.md`
+//! CPU は常時利用可能なため通常テストとして実行する（Metal／DGX Spark GB10 実機は未実施。
+//! `docs/perf/train-linear-epilogue-fusion.md` にその旨を明記する。両バックエンドは
+//! `gemm_resident_rhs_act` をオーバーライドしないため resident forward の融合効果は
+//! host 常駐 forward〈本ベンチの対象〉のみに限られる。`docs/kernel-fusion.md`
 //! §2.2.1「スコープ外」参照）。
 
 use std::time::Instant;

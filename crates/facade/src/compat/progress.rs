@@ -1,7 +1,5 @@
 //! `FitConfig::verbose(Verbosity::Epoch)` の epoch ごとの進捗 1 行の整形・出力
-//! （イシュー #4408・親 #4399。承認: #4401 コメント
-//! <https://github.com/Fandhe-AI/fandhe-ai/issues/4401#issuecomment-7080885474>。
-//! `docs/compat-permute-mean-pool-fit-verbose-decision.md` §12・§13）。
+//! （`docs/compat-permute-mean-pool-fit-verbose-decision.md` §12・§13）。
 //!
 //! 役割は「行の組み立て（純関数）」「stderr へ行単位で書く writer」「書き込み
 //! エラーを捨てる出力補助」に限る。`training.rs`（`Sequential` の fit 6 入口が
