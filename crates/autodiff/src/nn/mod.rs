@@ -44,8 +44,9 @@
 //!   [`Unfold`]／[`Fold`]・[`LocalResponseNorm`] は `Var::unfold`／`fold`・`Var::local_response_norm` への
 //!   1 行委譲の無状態層。
 //!   [`packed_sequence`] は `nn` 直下・クレートルートへ再エクスポートしない（内部パス `nn::packed_sequence::*`）。
-//! - 未公開: [`Unfold`]／[`Fold`]・[`LocalResponseNorm`] の facade の `Sequential::add_*` は後続 issue の範囲。
-//!   [`PagedKvCacheReference`] の facade 公開は #3112。
+//! - facade 公開: [`Unfold`]／[`Fold`]・[`LocalResponseNorm`] は `Sequential::add_unfold`／`add_fold`／
+//!   `add_local_response_norm` で公開済み。[`PagedKvCacheReference`]／[`paged_attention_reference`] は
+//!   facade へ公開しない（facade はデバイス常駐版 `PagedKvCache` を公開する）。
 
 mod attention;
 mod batch_norm;

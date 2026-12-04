@@ -31708,9 +31708,9 @@ fn grad_scaler_from_state_positive_probes_compile_and_glob_list_matches_lib_rs()
 // =====================================================================
 // ShapeViewOpsHoldDoctestGuard（イシュー #2639・親 #2625・ルート #2499 Phase 4）:
 // `StatReduceOpsHoldDoctestGuard`（#2637）系のテストを鏡写しにする。実装は内部クレート
-// （`fandhe_ai_autodiff::shape_view_ops`。新規 `Op`・`BackendOps` メソッドなし）に閉じ、
-// facade 公開形（`Var::unbind` 等の委譲メソッドと `MeshgridIndexing` の再エクスポート）は未承認（承認依頼は #2677。公開は承認後の
-// #2678）。
+// （`fandhe_ai_autodiff::shape_view_ops`。新規 `Op`・`BackendOps` メソッドなし）に置く。
+// facade 公開形（`Var::unbind` 等の委譲メソッドと `MeshgridIndexing` の再エクスポート）は
+// #2678 で承認形どおり公開済み。
 // =====================================================================
 
 /// `ShapeViewOpsHoldDoctestGuard` doc 内の唯一の doctest ブロックが glob import する

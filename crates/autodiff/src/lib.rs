@@ -253,7 +253,7 @@ pub mod optim;
 pub mod pad_ops;
 // 3D プーリング 2 演算（`max_pool3d`・`avg_pool3d`。イシュー #2643）。`Var` の 1 行委譲メソッドとして
 // #2850 で facade へ公開済み（モジュール自体は再エクスポートしない。autodiff 側の層 struct `nn::MaxPool3d`／
-// `AvgPool3d` は #3027 で追加済み。facade の `Sequential::add_*` は未公開で保留継続。
+// `AvgPool3d` は #3027 で追加済みで、facade の `Sequential::add_max_pool3d`／`add_avg_pool3d` は #3028 で公開済み。
 // `docs/autodiff-pool3d-ops-decision.md` §12・§13・§16）。
 pub mod pool3d_ops;
 // LPPool 3 演算（`lp_pool1d`／`lp_pool2d`／`lp_pool3d`。イシュー #3825）。`Var` の 1 行委譲メソッドとして
@@ -275,12 +275,12 @@ mod fractional_max_pool_ops;
 pub mod conv_transpose3d_ops;
 // Fold／Unfold（`fold`・`unfold`。イシュー #2645）。既存 `im2col`／`col2im` の再利用。`Var` の 1 行委譲
 // メソッドとして #2851 で facade へ公開済み（モジュール自体は再エクスポートしない。autodiff 側の層 struct
-// `nn::Fold`／`Unfold` は #3039 で追加済み・facade の `Sequential::add_*` は未公開。
+// `nn::Fold`／`Unfold` は #3039 で追加済み・facade の `Sequential::add_fold`／`add_unfold` は公開済み。
 // `docs/autodiff-fold-unfold-decision.md` §12・§13）。
 pub mod fold_ops;
 // LocalResponseNorm（`local_response_norm`。イシュー #2646）。`Var` の 1 行委譲メソッドとして #2851 で
 // facade へ公開済み（モジュール自体は再エクスポートしない。autodiff 側の層 struct
-// `nn::LocalResponseNorm` は #3043 で追加済み・`Sequential::add_local_response_norm` は #3044 で公開済み（`add_weight_norm`／`add_spectral_norm` は保留継続）。
+// `nn::LocalResponseNorm` は #3043 で追加済み・`Sequential::add_local_response_norm` は #3044 で公開済み（weight_norm／spectral_norm の結線は `parametrize_weight_norm`／`parametrize_spectral_norm` で公開済み）。
 // `docs/autodiff-lrn-weight-reparam-decision.md` §12・§13）。
 pub mod lrn_ops;
 pub mod max_unpool_ops;
@@ -340,7 +340,8 @@ mod var;
 // 重み再パラメータ化（`weight_norm`・`norm_except_dim`・`spectral_norm`・`SpectralNormState`。
 // イシュー #2646）。`weight_norm`／`spectral_norm` は `Var` の 1 行委譲メソッド、`SpectralNormState` は
 // クレートルート再エクスポート 1 行として #2851 で facade へ公開済み（モジュール自体・`norm_except_dim` は
-// 非公開のまま。層化・結線方式は保留継続。`docs/autodiff-lrn-weight-reparam-decision.md` §12・§13）。
+// 非公開のまま。層化・結線は `Sequential::parametrize_weight_norm`／`parametrize_spectral_norm` で公開済み。
+// `docs/autodiff-lrn-weight-reparam-decision.md` §12・§13）。
 pub mod weight_reparam_ops;
 
 pub use backward::Gradients;

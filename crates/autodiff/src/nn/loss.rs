@@ -2,7 +2,7 @@
 //!
 //! `nn::activation`（`nn/activation.rs`）と同じ設計方針: 各構造体は `Var`（`crate::var`）の
 //! 対応メソッドを呼ぶだけの薄いラッパーに徹し（REQ-9。`nn/mod.rs` の境界説明参照）、
-//! 共通 `Module` trait は未定義のため個別に `forward` を公開する。
+//! 損失は `pred`・`target` の 2 入力を取り、1 入力の共通 `Module` trait（`nn/module.rs`）は実装しないため、個別に `forward` を公開する。
 //!
 //! - `MseLoss`: `Var::mse_loss_with` のラッパー。
 //! - `CrossEntropyLoss`: `Var::cross_entropy_loss` のラッパー。log-softmax → NLL を個別オペ合成せず、
