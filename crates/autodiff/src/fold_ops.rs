@@ -7,7 +7,7 @@
 //!
 //! **facade 公開状況**: `Var::unfold`／`Var::fold`（本関数への 1 行委譲メソッド）は facade へ公開済み
 //! （モジュール自体は再エクスポートしない。公開形は `docs/autodiff-fold-unfold-decision.md` §12.1）。
-//! 層 struct `nn::Fold`／`nn::Unfold` と `Sequential::add_fold`／`add_unfold` も公開済み。
+//! autodiff 側の層 struct `nn::Fold`／`nn::Unfold` は追加済み（`Sequential::add_fold`／`add_unfold` は公開済み）。
 //! 保留側は `crates/facade/src/lib.rs` の `FoldUnfoldHoldDoctestGuard` と
 //! `crates/facade/tests/api_surface.rs` の否定ガード、公開済み側は同ファイルの正ガードが固定する。
 //!
