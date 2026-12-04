@@ -1,27 +1,27 @@
 //! 常駐チェーンの「LayerNorm・Embedding・MultiheadAttention と Linear の混在列」の forward（検証・読み取り
-//! 専用。イシュー #4492。決定記録 `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
+//! 専用。決定記録 `docs/compat-gpu-fit-entry-decision.md` §9・§17）。
 //!
 //! # 役割と呼び出し文脈
 //! `conv_eval::evaluate_device_chain_layers` が、LayerNorm か Embedding を含む層列、または MHA と Linear の
 //! 両方を含む層列を受け取ったとき、静的検査（[`plan_dense_seq_chain`]）と実行（[`run_dense_seq_chain`]）を
 //! ここへ委ねる。Linear だけの列は従来の `evaluate_device_chain_loss_inner`、Conv2d だけの列は `conv_eval`、
-//! MHA だけの列は `mha_eval` が担当し、本ファイルは触れない。学習側（ノード列 `ResidentChainNode`。
-//! #4388・#4387・#4491）が受理する LayerNorm／Embedding／Linear の列を、eval 側でも forward できるように
-//! する（facade の `fit_on` 検証側の判定拡張は #4495）。
+//! MHA だけの列は `mha_eval` が担当する。学習側（ノード列 `ResidentChainNode`）が受理する
+//! LayerNorm／Embedding／Linear の列を、eval 側でも forward できるようにする
+//! （facade の `fit_on` 検証側の判定拡張は #4495）。
 //!
-//! # 方式（#4491 の行空間方式の流用）
+//! # 方式
 //! 内部の表現は行空間 `[rows, d]`（`rows` は系列なら `B*L`、系列でなければ `m`）。借用している入力 `x` は
-//! `DeviceBufferView` で平坦化した shape を渡し、所有している中間出力は `reshape_in_place`（メタデータだけ。
-//! データは動かない）で付け替える。MHA の入出力だけ `[B, L, E]`。
+//! `DeviceBufferView` で平坦化した shape を渡し、所有している中間出力は `reshape_in_place` で付け替える。
+//! MHA の入出力だけ `[B, L, E]`。
 //!
-//! # 範囲（本 issue の線引き）
-//! - 部品は CPU と CUDA が実装済み（#4510 で CUDA の `fit_on` を解放。Metal は #4521、ROCm は既定の `Unsupported`）。
-//! - 損失は MSE（mean）。CrossEntropy と予測クラスは**最終出力が rank 2（系列でない列）**に限る。ホストの
-//!   `fit` は class 軸 1 の CE で、デバイスの CE 部品も `[m, C]` と `[m]` しか受けず、学習チェーン（#4491）も
-//!   「系列入力 × CE」を拒否しているため、系列列のトークン単位 CE は意味論が未定義（MHA 列の CE は #4489 で意味論が決まらず所有者判断待ち）。
+//! # 範囲
+//! - 部品は CPU と CUDA が実装済み（Metal は #4521、ROCm は既定の `Unsupported`）。
+//! - 損失は MSE（mean）。CrossEntropy と予測クラスは**最終出力が rank 2（系列でない列）**に限る。ホストの `fit` は class 軸 1 の CE で、デバイスの
+//!   CE 部品は `[m, C]` と `[m]` しか受けず、学習チェーンも「系列入力 × CE」を拒否しているため、系列列の
+//!   トークン単位 CE は意味論が未定義（MHA 列の CE は所有者判断待ち。#4489）。
 //! - Embedding は先頭にだけ置ける。Conv2d との混在は `Unsupported`。
 //! - Linear の活性化は `None`・`Relu`（融合）と `Sigmoid`・`Tanh`・`Gelu`（`Linear(None)` → 活性化部品の
-//!   2 段。既存 eval チェーンの #4377 と同じ）。それ以外は `Unsupported`。
+//!   2 段）。それ以外は `Unsupported`。
 //!
 //! # 失敗の境界（A08）
 //! 形状・rank・要素数の積・eps・head 数・bias の all-or-none・ids ハンドル・損失と目標の検査はすべて

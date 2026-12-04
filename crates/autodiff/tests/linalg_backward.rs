@@ -1,9 +1,7 @@
 //! 線形代数（inv／solve／det／qr／cholesky／svd）・matrix_norm の
-//! end-to-end 統合テスト（イシュー #1621・親イシュー #1573
-//! 「Tier 2: 線形代数」・`docs/spec/04-requirements.md` REQ-9
-//! 2026-09-12 追記）。
+//! end-to-end 統合テスト（`docs/spec/04-requirements.md` REQ-9）。
 //!
-//! `backward.rs`（TASK-1.5c・#18）と同じ「`Tape`/`Var` を経由する
+//! `backward.rs` と同じ「`Tape`/`Var` を経由する
 //! end-to-end 経路のみを対象とする」方針を踏襲する。`common::naive_ops()`
 //! （`BackendOps::linalg_*` を一切オーバーライドしない）を使うため、
 //! `Var::inv` 等は必ず `eval::linalg`（ホスト参照実装）へフォールバック
@@ -58,9 +56,8 @@ fn inv_singular_matrix_is_invalid_argument() {
     // フォールバック経路（`eval::linalg::inv`）のエラーは CPU 本番経路
     // （`BackendOps::linalg_inv`）と同じ公開ドキュメント記載の
     // `AutodiffError::InvalidArgument(_)` に統一される（`Var::inv` の
-    // `unify_backend_error`。codex-review／Cursor Bugbot 指摘: 実装
-    // 選択〈フォールバックか本番か〉で呼び出し元から見えるエラー
-    // variant が変わってはならない）。
+    // `unify_backend_error`。実装選択〈フォールバックか本番か〉で
+    // 呼び出し元から見えるエラー variant が変わってはならない）。
     assert!(matches!(result, Err(AutodiffError::InvalidArgument(_))));
 }
 
@@ -298,7 +295,7 @@ fn empty_matrix_contracts() {
 
 /// 空行列（`[2,0]`／`[0,2]`）の `matrix_norm` backward が
 /// `One`／`Inf`／`Spectral`／`Nuc` いずれでも panic しないことを確認
-/// する（codex-review 指摘。P1 #4 の修正回帰。`eval::linalg::
+/// する（回帰。`eval::linalg::
 /// matrix_norm_vjp` の `best_col`／`best_row` 初期値 `0` や `svd` の
 /// `k=0` 特異ベクトルへの添字アクセスが空バッファを踏み抜いて panic
 /// していた）。forward は `0` を返す契約（設計文書 §3.5）。

@@ -360,7 +360,7 @@ fn backward_accumulate_rejects_foreign_accumulation_target() {
     // 弾かれるケース。本テストは `loss` は `self` と一致するが
     // `into`（蓄積先 `Gradients`）だけが別テープ由来という、
     // `backward_accumulate` の第 2 検査（`into.tape_id != self.id`）
-    // を単独で踏む経路を網羅する（codex-review 指摘・イシュー #1749）。
+    // を単独で踏む経路を網羅する。
     let tape_a = Tape::new_with_ops(common::naive_ops());
     let tape_b = Tape::new_with_ops(common::naive_ops());
 

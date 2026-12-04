@@ -259,8 +259,7 @@ fn adaptive_avg_pool2d_matches_numeric_gradient_shrink_and_expand() {
         }
         assert_grad_close("adaptive_avg_pool2d(shrink) dX", &dense(dx), &numeric);
     }
-    // expand（出力サイズが入力サイズを上回り窓が重なり合う。
-    // codex-review 指摘: #1728 では shrink のみ検証されていた）
+    // expand（出力サイズが入力サイズを上回り窓が重なり合う）
     {
         let tape = Tape::new_with_ops(common::naive_ops());
         let x = t(
@@ -364,8 +363,7 @@ fn max_pool2d_overlapping_windows_backward_matches_hand_computed_scatter_add() {
 
 #[test]
 fn max_pool2d_shared_winner_backward_accumulates_scatter_add() {
-    // 重なり窓が同一入力位置を共有する場合の scatter_add 勾配加算を検証する
-    // （codex-review 指摘: #1728 では検証されていなかったケース）。
+    // 重なり窓が同一入力位置を共有する場合の scatter_add 勾配加算を検証する。
     // データ: row0=[1,10,2], row1=[3,4,5]（[1,1,2,3]）。
     // 窓(0,0)={(0,0)=1,(0,1)=10,(1,0)=3,(1,1)=4} -> max=10 @ (0,1)。
     // 窓(0,1)={(0,1)=10,(0,2)=2,(1,1)=4,(1,2)=5} -> max=10 @ (0,1)。

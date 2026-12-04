@@ -708,7 +708,7 @@ fn structural_mandatory_vectors() {
                     assert!(common::req2_close(f64::from(*a), f64::from(*b)), "{a} {b}");
                 }
             }
-            // 実測（2026-11-01, CPU naive）: 5→3 の打ち消し上流は構造判定を通る（§56.2）。
+            // 実測（CPU naive）: 5→3 の打ち消し上流は構造判定を通る（§56.2）。
             Err(e) => panic!("5→3 は構造判定を通るはず: {e:?}"),
         }
     }

@@ -1,5 +1,5 @@
 //! `atan`・`asin`・`acos`・`sinh`・`cosh`・`asinh`・`acosh`・`atanh`・
-//! `atan2` の 9 種要素演算（イシュー #2634・親 #2625「Phase 4」）。
+//! `atan2` の 9 種要素演算。
 //!
 //! **新規 `Op` はゼロ**: 既存の `Op::ScalarUnary`／`Op::ScalarBinary`
 //! （`tensor_core::ScalarUnaryOp` の 8 variant・`ScalarBinaryOp::Atan2`）
@@ -8,11 +8,8 @@
 //! フォールバック）・tape 記録は `Var::scalar_unary`／`scalar_binary`
 //! （`pub(crate)`）が担う。
 //!
-//! **公開形は未承認（保留）**: facade（`fandhe_ai`）へは公開しない。
-//! 推奨案は `Var` の委譲メソッド（本モジュールへ 1 行委譲）で、承認依頼は
-//! #2677・公開は承認後の #2678。保留は facade の `TrigOpsHoldDoctestGuard`
-//! と `tests/api_surface.rs` の否定ガードで機械固定している
-//! （`docs/autodiff-trig-ops-decision.md` §7・§9）。
+//! **公開形**: `Var::{atan,asin,acos,sinh,cosh,asinh,acosh,atanh,atan2}` は facade へ公開済み
+//! （`docs/autodiff-trig-ops-decision.md` §7・§9）。本モジュール自体は facade から再エクスポートしない。
 //!
 //! **数値規約**: forward の単一情報源は `ScalarUnaryOp::apply`／
 //! `ScalarBinaryOp::apply`。VJP 係数は `eval::scalar` で `f64` 昇格・
@@ -23,10 +20,6 @@
 //! からホスト参照実装へフォールバックする。
 //!
 //! **対象外**: `create_graph`（高階微分）・f64 自動微分経路・f16／bf16。
-//!
-//! **公開状況（イシュー #2678）**: 承認形どおり公開済み: `Var::{atan,asin,acos,sinh,cosh,asinh,acosh,atanh,atan2}`。本モジュール自体は facade から再エクスポートしない。
-//! 上の「未承認」「保留」「承認依頼は #2677」の記述は #2677 時点のもので、承認形の公開は #2678 で行った
-//! （ルート #2499 の承認コメント issuecomment-6033824965・`docs/compat-api-scope.md` §5.1）。
 
 use crate::error::AutodiffError;
 use crate::var::Var;

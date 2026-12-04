@@ -96,7 +96,7 @@ fn load_fixture() -> Fixture {
 /// ABSOLUTE_RESCUE_THRESHOLD}` と揃えた単一真実源。`autodiff` は具体
 /// バックエンドクレートへ依存しない設計制約のため直接 import できず
 /// `tests/common/mod.rs` へ集約済み）へ委譲し、本ファイルで閾値を
-/// 再定義しない（codex-review 指摘対応: 閾値の分散定義は AGENTS.md
+/// 再定義しない（閾値の分散定義は AGENTS.md
 /// 「ハードコード回避」の単一真実源維持規約違反）。
 fn assert_close(actual: f32, expected: f32, context: &str) {
     assert!(

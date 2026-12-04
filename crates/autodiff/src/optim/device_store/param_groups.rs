@@ -1,13 +1,11 @@
-//! `DeviceParamStore` の常駐更新を param groups に対応させる内部実装（イシュー
-//! #3837・設計 `docs/autodiff-param-groups-decision.md` §19。承認: #3769 の
-//! 所有者回答コメント 論点 4）。
+//! `DeviceParamStore` の常駐更新を param groups に対応させる内部実装
+//! （設計 `docs/autodiff-param-groups-decision.md` §19）。
 //!
 //! # 役割と呼び出し元
 //! - 入口 [`device_param_store_with_slot_groups`]: group 付きで store を構築する。
 //!   `optim::resident_param_groups` 経由でだけ到達できる（`DeviceParamStore` の
 //!   inherent `pub fn` を増やすと facade の型再エクスポートで公開面になるため、
-//!   `optim::resident_input` と同じく `pub mod` 側のフリー関数にする。facade の
-//!   入口 `Sequential::init_device_param_store_with_param_groups` は #3838 が持つ）。
+//!   `optim::resident_input` と同じく `pub mod` 側のフリー関数にする）。
 //! - 各 `step*`（`device_store.rs`）が、groups ありのときだけ本モジュールの
 //!   `*_group_segments` で区間テーブルを作り、`BackendOps::*_step_device_grouped`
 //!   へ 1 回の起動で渡す。groups なし（`slot_groups == None`）は既存コードの通り道を
