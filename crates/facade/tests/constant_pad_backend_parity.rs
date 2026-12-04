@@ -1,4 +1,4 @@
-//! `pad`（イシュー #1756）の facade 到達経路（既存 `Var` 再エクスポート
+//! `pad` の facade 到達経路（既存 `Var` 再エクスポート
 //! 経由。新規 `pub use`／`pub fn` は追加していない）の受け入れ条件
 //! 対応テスト（`index_ops_backend_parity.rs` と同型）。
 //!
@@ -41,8 +41,7 @@ impl VarSource for fandhe_ai_autodiff::Tape {
 /// bit 完全一致（NaN 同士はクラス一致）の判定ヘルパー。pad は算術を
 /// 含まない純粋なコピー演算のため契約は bit 完全一致だが、`assert_eq!`
 /// による f32 スライス比較では `+0.0`/`-0.0`（`==` では等価）の相違を
-/// 検出できない。`to_bits()` 比較へ統一する（codex-review 指摘。
-/// PR #1831 スレッド）。
+/// 検出できない。`to_bits()` 比較へ統一する。
 fn assert_bits_eq(label: &str, actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "{label}: 要素数が一致しない");
     for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
@@ -113,8 +112,8 @@ fn cpu_pad_forward_matches_naive_reference() {
 }
 
 /// -0.0 を入力・`value` 双方に含む pad forward の CPU と NaiveOps の
-/// parity（codex-review 指摘。`assert_eq!` の数値比較では `+0.0 ==
-/// -0.0` のため `to_bits()` 比較以前は見逃されていた）。
+/// parity（`assert_eq!` の数値比較では `+0.0 == -0.0` のため見逃されるので、
+/// `to_bits()` 比較で確認する）。
 #[test]
 fn cpu_pad_forward_matches_naive_reference_with_negative_zero() {
     let shape = [2usize, 2];
@@ -178,7 +177,7 @@ fn cpu_pad_backward_matches_naive_reference() {
     );
 }
 
-// --- 確保前拒否（イシュー #2264） ---
+// --- 確保前拒否 ---
 
 /// CPU 経路（`fandhe_ai::tape()`・`CpuBackendOps::pad` →
 /// `backend-cpu::constant_pad::pad`）で、空入力の長さ 0 の軸へ巨大な

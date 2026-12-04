@@ -1,6 +1,6 @@
-//! 合成 CIFAR-10 相当データ生成器（イシュー #2202・親 #2190）。
+//! 合成 CIFAR-10 相当データ生成器。
 //!
-//! `mlp.rs`／`lenet.rs`（イシュー #2201）と同じ理由・同じ制約で、本
+//! `mlp.rs`／`lenet.rs` と同じ理由・同じ制約で、本
 //! ファイルも**単独で完結する**（他ファイルへの `super::`／`crate::`
 //! 参照なし）。`crates/facade/examples/main.rs`（runnable example）と
 //! `crates/facade/tests/example_resnet_cifar10.rs`・
@@ -8,7 +8,7 @@
 //! 取り込みの統合テスト）から読み込まれる。
 //!
 //! **実 CIFAR-10 は同梱しない。ネットワーク取得もしない**
-//! （`example_models_common.rs`（イシュー #2201・合成 MNIST）と同じ方針。
+//! （`example_models_common.rs`（合成 MNIST）と同じ方針。
 //! 依存もネットワークアクセスも増やさない）。クラスごとに周波数・向き・
 //! チャネルバイアスが異なる正弦波縞パターンへ、サンプルごとの巡回平行
 //! 移動と一様ノイズを乗せて生成する。乱数源は呼び出し元が注入する
@@ -61,7 +61,7 @@ fn class_pattern(class: usize, c: usize, h: usize, w: usize) -> f32 {
 /// 数）を `checked_mul` で検証する（`synthetic_cifar10`・`to_row_tokens`
 /// 共用。`n` は呼び出し元が渡す公開引数のため、素の `*` は debug では
 /// panic・release では wrap-around して誤ったサイズのまま構築が進み
-/// うる。Codex レビュー指摘・イシュー #2202 PR #2325。`IMG_C`／`IMG_H`／
+/// うる。`IMG_C`／`IMG_H`／
 /// `IMG_W` はモジュール内定数〈32・32・3〉のため `IMG_C*IMG_H*IMG_W` 自体
 /// は現実的にオーバーフローしないが、`n` との積は検査する）。
 fn checked_total_elements(n: usize) -> Result<usize, AutodiffError> {
@@ -83,8 +83,7 @@ fn checked_total_elements(n: usize) -> Result<usize, AutodiffError> {
 /// 持たない）。サンプルごとに平行移動幅（`±3px`。巡回シフトで境界を
 /// 折り返す）とチャネル・画素ごとの一様ノイズ（振幅 `±0.1`）を
 /// この関数から引く。`n * IMG_C * IMG_H * IMG_W` が usize の範囲を超える
-/// 場合は `InvalidArgument` を返す（Codex レビュー指摘・イシュー #2202
-/// PR #2325）。
+/// 場合は `InvalidArgument` を返す。
 pub fn synthetic_cifar10(
     n: usize,
     next_u64: &mut impl FnMut() -> u64,
@@ -119,13 +118,11 @@ pub fn synthetic_cifar10(
 /// `Var::reshape` は非 contiguous な入力を `NonContiguousReshape` で
 /// 拒否するため（`crates/autodiff/src/var.rs`）、この並べ替えは
 /// `Var::permute` ではなく tape に入れる前にホスト側の `Vec<f32>` を
-/// 並べ替えて行う（`docs/reference-models-decision.md` #2202 節参照）。
+/// 並べ替えて行う（`docs/reference-models-decision.md` 参照）。
 ///
 /// `flat.len()` が `n * IMG_C * IMG_H * IMG_W` と一致することを実行時
-/// 検証する（従来は `debug_assert_eq!` のみで、release ビルドでは
-/// 検証されず、`flat` が短すぎれば index out of bounds で panic・
-/// 長すぎれば余剰を黙って捨てたまま構築が進んでいた。Codex レビュー
-/// 指摘・イシュー #2202 PR #2325）。
+/// 検証する（release ビルドでも検証し、`flat` が短すぎる・長すぎるときは
+/// 不一致としてエラーを返す）。
 pub fn to_row_tokens(flat: &[f32], n: usize) -> Result<Vec<f32>, AutodiffError> {
     let expected_len = checked_total_elements(n)?;
     if flat.len() != expected_len {

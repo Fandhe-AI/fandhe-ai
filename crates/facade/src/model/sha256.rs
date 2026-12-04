@@ -1,4 +1,4 @@
-//! FIPS 180-4 SHA-256 のストリーミング実装（イシュー #3125。`ModelRegistry::download` の pin 検証用）。
+//! FIPS 180-4 SHA-256 のストリーミング実装（`ModelRegistry::download` の pin 検証用）。
 //!
 //! `K`・`H0`・`rotr`・`compress` は `crates/self-repair/src/sha256.rs` から逐語移植した。
 //! self-repair は非公開クレートで facade から依存できず、`sha2` は許容依存に無い

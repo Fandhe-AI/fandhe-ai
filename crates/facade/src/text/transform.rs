@@ -20,7 +20,7 @@
 //! - `max_output_sequence_length` は設定値 `Some(L)` にだけ適用し、`None` で導いた
 //!   `L` は出力要素数の検査で抑える
 //!
-//! `Standardize::UnicodeLower` は標準化後のバイト数にも入力上限を適用する（#3089）。
+//! `Standardize::UnicodeLower` は標準化後のバイト数にも入力上限を適用する。
 //! `None` 経路は pass 1 の `token_count` で出力確保より前に `Err` になる。`Some(L)`
 //! 経路は出力バッファ（`check_output_elements` で上限済み）を確保した後の `fill_row`
 //! で標準化が走るが、標準化文字列の確保は上限合格後のみで、`Err` 時のバッファは

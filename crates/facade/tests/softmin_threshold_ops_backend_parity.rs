@@ -1,12 +1,12 @@
-//! `fandhe_ai_autodiff::softmin_threshold_ops`（イシュー #2650。facade 非公開のため本テストは
-//! `fandhe_ai_autodiff::softmin_threshold_ops::*` を直接 use する。facade の dev 依存に
-//! `fandhe-ai-autodiff` が既に含まれている。`crates/autodiff/src/softmin_threshold_ops.rs` モジュール doc 参照）の
+//! `fandhe_ai_autodiff::softmin_threshold_ops`（facade 非公開のため本テストは
+//! `fandhe_ai_autodiff::softmin_threshold_ops::*` を直接 use する。facade の dev 依存に `fandhe-ai-autodiff` が
+//! 既に含まれている。`crates/autodiff/src/softmin_threshold_ops.rs` モジュール doc 参照）の
 //! バックエンド間 parity テスト（`activation_ops_backend_parity.rs` と同型）。
 //!
 //! 本ファイルの契約は `softmin`／`tanhshrink`／`threshold`／`rrelu`（固定 noise の `rrelu_with_noise` と
 //! 推論 `rrelu(training = false)`）の各演算 × {forward, backward} × {CPU vs NaiveOps, CUDA vs CPU,
-//! Metal vs CPU} の各セルを埋めることであり、各テストは全演算を網羅する（代表 1 演算での省略をしない。
-//! #2146 の教訓）。関数名は下の網羅表と一対一に対応する。
+//! Metal vs CPU} の各セルを埋めることであり、各テストは全演算を網羅する（代表 1 演算での省略をしない）。
+//! 関数名は下の網羅表と一対一に対応する。
 //!
 //! **判定方式の割り当て**（モジュール doc「数値契約」参照）:
 //! - bit 完全一致: `threshold`・`rrelu_with_noise`（選択と IEEE 乗算 1 回のみ）・`rrelu` 推論
@@ -22,8 +22,7 @@
 //! - `#[ignore]`（`tape_for(Device::Cuda(0))`／`tape_for(Device::Metal)`〈`cfg(target_os = "macos")` 限定〉
 //!   で同じ経路を CPU tape と比較）: 上記 4 種を `cuda_*`／`metal_*` の接頭辞で対称に置く（計 8 件）。
 //!   新規 GPU カーネルは無く、既存カーネルとホストフォールバック経路の確認である。実機への到達手段が
-//!   本エージェント実行環境にないため未実施のまま申し送る
-//!   （`docs/perf/logs/softmin-threshold-ops-2650/README.md`）。
+//!   ないため未実施のまま申し送る（`docs/perf/logs/softmin-threshold-ops-2650/README.md`）。
 
 use fandhe_ai::Device;
 use fandhe_ai_autodiff::Var;

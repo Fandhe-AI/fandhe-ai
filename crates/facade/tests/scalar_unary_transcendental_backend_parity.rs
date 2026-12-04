@@ -1,24 +1,16 @@
-//! `Var::log`／`log2`／`log10`／`sin`／`cos`／`tan`／`abs`／`neg`
-//! （イシュー #1711）の facade 到達経路（既存 `Var` 再エクスポート経由。
-//! `crates/facade/src/lib.rs` への新規 `pub use`／`pub fn` は追加してい
-//! ない）の受け入れ条件対応テスト。`index_ops_backend_parity.rs`・
-//! `shape_ops_backend_parity.rs` と同型の構成を踏襲する。
+//! `Var::log`／`log2`／`log10`／`sin`／`cos`／`tan`／`abs`／`neg` の facade 到達経路（既存 `Var` 再エクスポート
+//! 経由。`crates/facade/src/lib.rs` への新規 `pub use`／`pub fn` は追加していない）の受け入れ条件対応テスト。
+//! `index_ops_backend_parity.rs`・`shape_ops_backend_parity.rs` と同型の構成。
 //!
-//! バックエンド 3 クレート（`backend-cpu`／`backend-cuda`／
-//! `backend-metal`）・`ScalarUnaryOp` enum・dispatch・CPU 参照実装・VJP
-//! は #1592／#1634／#1635／#1636／#1700〜#1709 で実装済みのため、
-//! 本ファイルは `Var` の新規 8 メソッドから既存カーネルへ到達できる
-//! ことのみを検証する（新規カーネル実装は含まない）。
+//! バックエンド 3 クレート（`backend-cpu`／`backend-cuda`／`backend-metal`）・`ScalarUnaryOp` enum・dispatch・
+//! CPU 参照実装・VJP は実装済みのため、本ファイルは `Var` の 8 メソッドから既存カーネルへ到達できることのみを
+//! 検証する（新規カーネル実装は含まない）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps::scalar_unary`）と
-//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps` → `eval::scalar::
-//!   unary` フォールバック）で forward／backward を REQ-2 統一複合
-//!   判定（`assert_parity`）で突き合わせる。`neg`／`abs` は符号ビット
-//!   演算（丸めを伴わない）のため bit 同一も併記する。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の同経路を CPU tape
-//!   と比較する。本エージェント実行環境に実機への到達手段がないため
-//!   未実測のまま Mac／GB10 セッションへ申し送る。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps::scalar_unary`）と `fandhe_ai_autodiff::Tape::new()`
+//!   （`NaiveOps` → `eval::scalar::unary` フォールバック）で forward／backward を REQ-2 統一複合判定
+//!   （`assert_parity`）で突き合わせる。`neg`／`abs` は符号ビット演算（丸めを伴わない）のため bit 同一も併記する。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／`tape_for(Device::Cuda(0))` の
+//!   同経路を CPU tape と比較する。実機への到達手段がないため未実測のまま Mac／GB10 セッションへ申し送る。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;

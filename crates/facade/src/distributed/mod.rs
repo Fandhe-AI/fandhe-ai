@@ -2,7 +2,7 @@
 //!
 //! std のみの TCP によるホスト側 ring all-reduce で、各ランクの勾配を平均してから optimizer を
 //! 更新する（`docs/facade-distributed-host-collective-decision.md` §16。実装は autodiff 内部の
-//! `distributed`。イシュー #3147・親 #3143）。承認の根拠は同記録 §11 の D-A・D-B。
+//! `distributed`）。
 //!
 //! # 公開する名前
 //!

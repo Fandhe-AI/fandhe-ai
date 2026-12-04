@@ -14,8 +14,7 @@
 //! 判定）は使わない: driver はあるが選択可能な GPU が 0 台のホストでは
 //! 弱い判定が `true` を返す一方 `fandhe_ai::tape_for` は
 //! `CudaDeviceProvider::select` 経由で `Err` を返すため、弱い判定に
-//! 依拠すると本テストの `Ok` 分岐が誤って `panic` する（PR #423 Bugbot
-//! 指摘 `385da921-0618-4dfb-8cfc-4ea9bb59411e`）。
+//! 依拠すると本テストの `Ok` 分岐が誤って `panic` する。
 
 use fandhe_ai::Device;
 use fandhe_ai_backend_cuda::CudaDeviceProvider;
@@ -64,8 +63,7 @@ fn tape_for_cpu_succeeds_and_matches_default_semantics() {
 /// 非搭載、または driver はあるが選択可能デバイスが 0 台。CI
 /// self-hosted の既定）では panic せず
 /// `Err(BackendError::CudaUnavailable(_))` を返すことを検証する（CI
-/// self-hosted runner の CUDA 有無どちらでも green。イシュー #410
-/// 実装計画 §3「tests/tape_construction.rs」）。
+/// self-hosted runner の CUDA 有無どちらでも green）。
 ///
 /// **意図的に forward 実行までは検証しない**: driver（`libcuda`）検出と
 /// NVRTC（`libnvrtc`。カーネルコンパイルに必要）搭載は独立した環境
@@ -105,7 +103,7 @@ fn tape_for_cuda_out_of_range_ordinal_returns_err() {
     );
 }
 
-/// イシュー #929: `backend-cuda` のプロセス内キャッシュ
+/// `backend-cuda` のプロセス内キャッシュ
 /// （`crate::context_cache`）はミス（driver 不在・範囲外 ordinal 等）を
 /// キャッシュしない契約であるため、`tape_for(Device::Cuda(_))` を
 /// 連続して複数回呼んでも毎回同じ型付きエラーを返し続ける（panic

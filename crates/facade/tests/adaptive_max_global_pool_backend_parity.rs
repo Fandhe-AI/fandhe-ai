@@ -1,27 +1,20 @@
-//! `nn::{AdaptiveMaxPool2d, AdaptiveMaxPool1d, GlobalPool}`（イシュー
-//! #2160）の facade 到達経路（`fandhe_ai_autodiff::nn` 経由。**内部
-//! クレート限定・facade 未公開**——`crate::adaptive_max_pool_ops`
-//! モジュール doc・`crates/facade/src/lib.rs::
-//! AdaptiveMaxGlobalPoolHoldDoctestGuard` 参照）の受け入れ条件対応
-//! テスト（`pooling_backend_parity.rs` と同型）。
+//! `nn::{AdaptiveMaxPool2d, AdaptiveMaxPool1d, GlobalPool}` の facade 到達経路（`fandhe_ai_autodiff::nn`
+//! 経由。**内部クレート限定・facade 未公開**——`crate::adaptive_max_pool_ops` モジュール doc・
+//! `crates/facade/src/lib.rs::AdaptiveMaxGlobalPoolHoldDoctestGuard` 参照）の受け入れ条件対応テスト
+//! （`pooling_backend_parity.rs` と同型）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と
-//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。`eval::*` 参照
-//!   実装へ強制フォールバック）で forward／backward を bit 完全一致で
-//!   突き合わせる（純粋な選択演算のため `assert_parity` の許容誤差
-//!   ではなく bit 一致を主張する）。`f32` 値の bit 完全一致契約は
-//!   `PartialEq for f32`（`+0.0 == -0.0` を等値と扱う IEEE 754 規則）
-//!   の `assert_eq!` ではなく `to_bits()` によるビット列比較
-//!   （`assert_bits_eq`）で検証する（codex-review 指摘対応）。索引
-//!   （`i32`）は bit 差分の懸念がないため `assert_eq!` のままとする。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の同経路を CPU
-//!   tape と比較する。本 PR 時点では CUDA／Metal とも専用カーネル
-//!   未実装（`Unsupported` → ホストフォールバック）のため CPU と
-//!   bit 完全一致する契約。forward 値に加えて索引・backward 勾配も
-//!   突き合わせる（codex-review 指摘対応。`AdaptiveMaxPool2dOnResult`／
-//!   `GlobalPoolOnResult` 参照）。未実測は `docs/perf/logs/
-//!   adaptive-max-global-pool-2160/README.md` へ申し送る。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`。
+//!   `eval::*` 参照実装へ強制フォールバック）で forward／backward を bit 完全一致で突き合わせる
+//!   （純粋な選択演算のため `assert_parity` の許容誤差ではなく bit 一致を主張する）。`f32` 値の
+//!   bit 完全一致契約は `PartialEq for f32`（`+0.0 == -0.0` を等値と扱う IEEE 754 規則）の
+//!   `assert_eq!` ではなく `to_bits()` によるビット列比較（`assert_bits_eq`）で検証する。
+//!   索引（`i32`）は bit 差分の懸念がないため `assert_eq!` のままとする。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／
+//!   `tape_for(Device::Cuda(0))` の同経路を CPU tape と比較する。CUDA／Metal とも専用カーネル
+//!   未実装（`Unsupported` → ホストフォールバック）のため CPU と bit 完全一致する契約。
+//!   forward 値に加えて索引・backward 勾配も突き合わせる（`AdaptiveMaxPool2dOnResult`／
+//!   `GlobalPoolOnResult` 参照）。未実測は `docs/perf/logs/adaptive-max-global-pool-2160/README.md`
+//!   へ申し送る。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;

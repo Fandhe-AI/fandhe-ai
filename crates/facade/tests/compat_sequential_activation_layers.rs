@@ -1,8 +1,7 @@
 //! `compat::Sequential::add_mish`／`add_hardtanh`／`add_relu6`／`add_glu`／`add_prelu`
-//! （イシュー #2529・親 #2520・ルート #2499 の 2026-10-04 一括承認。
-//! `docs/autodiff-activation-ops-decision.md` §2.1・§9）の facade 公開面を CPU で検証する統合テスト。
+//! （`docs/autodiff-activation-ops-decision.md` §2.1・§9）の facade 公開面を CPU で検証する統合テスト。
 //!
-//! 5 層は内部実装（`nn::activation::{Mish, Hardtanh, Relu6, Glu, PRelu}`。#2146）の薄い委譲で、
+//! 5 層は内部実装（`nn::activation::{Mish, Hardtanh, Relu6, Glu, PRelu}`）の薄い委譲で、
 //! 状態を持つのは `PRelu`（`weight`）だけ。facade 公開 API だけで次を固定する。
 //!
 //! - 構築検査（Hardtanh の NaN・`min >= max`、PRelu の `num_parameters == 0`）と forward 時の検査

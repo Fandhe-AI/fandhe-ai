@@ -1,26 +1,22 @@
-//! イシュー #2105（`docs/perf/cpu-predict-resident-fixedcost.md`）: CPU
-//! `Sequential::predict_resident` 固定費の切り分け用フェーズ分解診断。
+//! `docs/perf/cpu-predict-resident-fixedcost.md`: CPU `Sequential::predict_resident` 固定費の
+//! 切り分け用フェーズ分解診断。
 //!
-//! `docs/perf/infer-reuse-phase-breakdown.md` §10.6.2〜§10.6.4 は、
-//! DGX Spark GB10 の CPU で reuse（`predict_resident`）が fresh
-//! （`predict`）より遅い逆転（+18.9 µs）を報告している。既存ハーネス
-//! （bench-fandhe）では `predict_resident` が単一区間で内訳を取れない。
-//! 本ファイルは `predict_resident` の呼び出し経路
-//! （`tape_for` → `snapshot_resident_params` → `build_device_chain_steps`
-//! → `predict_device_chain`）を facade の外側から忠実に写して分解する。
+//! `docs/perf/infer-reuse-phase-breakdown.md` §10.6.2〜§10.6.4 は、DGX Spark GB10 の CPU で reuse
+//! （`predict_resident`）が fresh（`predict`）より遅い逆転（+18.9 µs）を報告している。既存ハーネス
+//! （bench-fandhe）では `predict_resident` が単一区間で内訳を取れない。本ファイルは `predict_resident` の
+//! 呼び出し経路（`tape_for` → `snapshot_resident_params` → `build_device_chain_steps` →
+//! `predict_device_chain`）を facade の外側から忠実に写して分解する。
 //!
-//! - fresh 側の分解は `infer_predict_phase_diag.rs`（#1218）、chain の
-//!   bit 一致は `predict_device_chain_cpu_bit_exact.rs`（#1688）が担う。
-//!   本ファイルはそれらの間、reuse 側の固定費帰属を担う
-//! - `facade::Tape` の内部は `pub(crate)` のため、`tape_for(Device::Cpu)`
-//!   と等価な `fandhe_ai_autodiff::Tape::new_with_ops(CpuBackendOps)` を
-//!   直接構築して写す（`resolve_ops(Device::Cpu)` と同じ構成）
-//! - テスト 1（CI 実行）は、分解した写しが公開 API と bit 一致することを
-//!   hard assert する。一致しないと区間への帰属が信用できないため
-//! - テスト 2（`#[ignore]`・実機用）は record-only。値は hard gate に
-//!   しない。判定規則は `docs/perf/logs/cpu-predict-resident-fixedcost-2105/
-//!   RULE.txt`（実測前に固定）に従い、`orchestrate.sh`／`aggregate.py` が
-//!   独立 5 プロセスの出力を集計する
+//! - fresh 側の分解は `infer_predict_phase_diag.rs`、chain の bit 一致は
+//!   `predict_device_chain_cpu_bit_exact.rs` が担う。本ファイルはそれらの間、reuse 側の固定費帰属を担う
+//! - `facade::Tape` の内部は `pub(crate)` のため、`tape_for(Device::Cpu)` と等価な
+//!   `fandhe_ai_autodiff::Tape::new_with_ops(CpuBackendOps)` を直接構築して写す
+//!   （`resolve_ops(Device::Cpu)` と同じ構成）
+//! - テスト 1（CI 実行）は、分解した写しが公開 API と bit 一致することを hard assert する。
+//!   一致しないと区間への帰属が信用できないため
+//! - テスト 2（`#[ignore]`・実機用）は record-only。値は hard gate にしない。判定規則は
+//!   `docs/perf/logs/cpu-predict-resident-fixedcost-2105/RULE.txt`（実測前に固定）に従い、
+//!   `orchestrate.sh`／`aggregate.py` が独立 5 プロセスの出力を集計する
 //!
 //! 本番コード・tolerance・baseline は変更しない。
 

@@ -1,10 +1,8 @@
-//! SWA（確率的重み平均）の重み平均器の facade 公開ラッパー（イシュー #2679・親 #2625。
-//! 決定記録 `docs/autodiff-swa-decision.md` §7）。
+//! SWA（確率的重み平均）の重み平均器の facade 公開ラッパー（決定記録 `docs/autodiff-swa-decision.md` §7）。
 //!
 //! 役割: 内部クレートの [`fandhe_ai_autodiff::nn::AveragedModel`]
 //! （`crates/autodiff/src/nn/swa.rs`）を 1 フィールドで保持し、各メソッドを同名の
-//! 内部メソッドへ 1 行で委譲する薄いラッパー（`optim_ema.rs` と同型。決定記録 §7 が
-//! 「EMA §10.2 (b) と同型」と定めている）。素の再エクスポートを採らない理由は、
+//! 内部メソッドへ 1 行で委譲する薄いラッパー（`optim_ema.rs` と同型）。素の再エクスポートを採らない理由は、
 //! 内部型の `from_module`／`update_from_module`／`apply`／`restore` が内部クレートの
 //! `nn::Module` を引数に取り、公開シグネチャへ内部 trait が露出する（REQ-12）ため。
 //! 本型のこれら 4 メソッドは facade の [`crate::nn::Module`] を受け、その

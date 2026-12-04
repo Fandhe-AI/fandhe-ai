@@ -1,31 +1,22 @@
-//! イシュー #1555 受け入れ確認: Metal reuse 学習の loss・各 step の重み
-//! 勾配（`Tape::param_grads_to_host`）・パラメータの bit 表現を標準出力へ
-//! 出力する診断用テスト。
+//! Metal reuse 学習の loss・各 step の重み勾配（`Tape::param_grads_to_host`）・パラメータの bit 表現を
+//! 標準出力へ出力する診断用テスト。
 //!
-//! `crates/facade/tests/cuda_graph_step_common/mod.rs::train_on_cuda`・
-//! `print_bit_identity_report`（CUDA 版）と `crates/facade/tests/
-//! device_param_store_backend_parity.rs`（Metal reuse ループの構成）を
-//! 踏襲した Metal 版。目的は CUDA Graph capture の bit 同一性検証とは
-//! 異なり、**結線変更前後**（本ファイルを origin/main と本ブランチの
-//! 両方へコピーして実行する）のバイナリ出力を diff で突き合わせ、
-//! イシュー #1555（Metal `gemm_fp32_strict_into` 実装・reuse 学習の
-//! weight 勾配をデバイス常駐 staging へ直接書き込む変更）が
-//! `Tape::param_grads_to_host` の戻り値・loss・パラメータのいずれにも
-//! 影響しないことを機械的に確認すること。
+//! `crates/facade/tests/cuda_graph_step_common/mod.rs::train_on_cuda`・`print_bit_identity_report`（CUDA 版）と
+//! `crates/facade/tests/device_param_store_backend_parity.rs`（Metal reuse ループの構成）を踏襲した Metal 版。
+//! 目的は CUDA Graph capture の bit 同一性検証とは異なり、**結線変更前後**（本ファイルを origin/main と
+//! 本ブランチの両方へコピーして実行する）のバイナリ出力を diff で突き合わせ、Metal `gemm_fp32_strict_into`
+//! 実装（reuse 学習の weight 勾配をデバイス常駐 staging へ直接書き込む変更）が
+//! `Tape::param_grads_to_host` の戻り値・loss・パラメータのいずれにも影響しないことを機械的に確認すること。
 //!
-//! **`resident_grads_to_host`（strict 版）は比較対象に含めない**: origin
-//! main 時点の Metal は `gemm_fp32_strict_into` 未実装のため resident
-//! staging へ到達せず常に `BackendError::Unsupported` を返す
-//! （`device_param_store_backend_parity.rs::assert_grad_readout_contract`
-//! の `StrictBiasExpectation::HostRouted`〈イシュー #1898 で `resident_
-//! capable: bool` から改名〉相当の挙動）。本テストが検証したい
-//! のは「`param_grads_to_host`（統合版。resident 未充填 slot は
-//! `grads.get(...)` へフォールバックする設計のため常に `Ok` を返す）の
-//! 戻り値が変更前後で bit 同一」という事実であり、strict 版の成否
+//! **`resident_grads_to_host`（strict 版）は比較対象に含めない**: origin/main 時点の Metal は
+//! `gemm_fp32_strict_into` 未実装のため resident staging へ到達せず常に `BackendError::Unsupported` を返す
+//! （`device_param_store_backend_parity.rs::assert_grad_readout_contract` の
+//! `StrictBiasExpectation::HostRouted` 相当の挙動）。本テストが検証したいのは
+//! 「`param_grads_to_host`（統合版。resident 未充填 slot は `grads.get(...)` へフォールバックする設計の
+//! ため常に `Ok` を返す）の戻り値が変更前後で bit 同一」という事実であり、strict 版の成否
 //! （`Some`/`None`/`Unsupported` のいずれか）には依存させない。
 //!
-//! 実行コマンド（Apple Silicon 実機。`docs/real-hardware-
-//! verification-env.md` 参照）:
+//! 実行コマンド（Apple Silicon 実機。`docs/real-hardware-verification-env.md` 参照）:
 //!
 //! ```sh
 //! cargo test -p fandhe-ai --release --test metal_reuse_step_grad_bit_dump \

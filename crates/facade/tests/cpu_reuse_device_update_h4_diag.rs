@@ -1,37 +1,36 @@
-//! イシュー #3188（再オープン分）: CPU reuse 学習の `device_update` のうち、
-//! 2106 の「H4 prologue + 残差」（head の GB10 で約 142.8 µs、T の 84%）の内訳診断。
+//! CPU reuse 学習の `device_update` のうち、`cpu_reuse_device_update_diag.rs` の「H4 prologue + 残差」
+//! （head の GB10 で約 142.8 µs、T の 84%）の内訳診断。
 //!
-//! 2106（`cpu_reuse_device_update_diag.rs`）は T と standalone の `sgd_kernel`・`stage` を
-//! 測り、残差 H4 = T - (K + S) を未分解のまま残した。本ファイルは facade の公開 API
-//! だけで、H4 を次の 2 項へ分ける（本番へ計装は入れない。2105/2106 と同じ方針）。
+//! `cpu_reuse_device_update_diag.rs` は T と standalone の `sgd_kernel`・`stage` を測り、残差
+//! H4 = T - (K + S) を未分解のまま残した。本ファイルは facade の公開 API だけで、H4 を次の 2 項へ分ける
+//! （本番へ計装は入れない）。
 //!
 //! - H4a（prologue）: `DeviceParamStore::step` の検査・小 Vec 構築・`resident_filled_slots`・
 //!   bias 勾配の `grads.get`／`clone`。
-//! - H4b（in-situ カーネルの超過分）: 学習ループ内の `sgd_step_device` が standalone より
-//!   遅い分（staging は backward の rayon ワーカーが書いた dirty line、params は forward の
-//!   ワーカーが読んだ状態になるため）。
+//! - H4b（in-situ カーネルの超過分）: 学習ループ内の `sgd_step_device` が standalone より遅い分
+//!   （staging は backward の rayon ワーカーが書いた dirty line、params は forward のワーカーが
+//!   読んだ状態になるため）。
 //!
 //! # prologue probe の根拠
 //!
-//! `step` は `sgd_used == true` かつ velocity 未確保のとき、`momentum != 0` の
-//! `SgdConfig` を受けると「momentum configuration changed mid-training」の
-//! `InvalidArgument` を返す（`crates/autodiff/src/optim/device_store.rs` の momentum 一貫性
-//! 検査）。この検査は検査群・`vars` 構築・`resident_filled_slots`・bias 勾配の
-//! `grads.get`／shape 検査／`clone` の全部を通った後で、`pending.take()`・`upload_into`・
-//! カーネルより前にある。よって「momentum 0.9 の step が Err を返すまで」の時間 P は
-//! prologue の実測になる（エラー文字列の `format!` を含むため僅かに過大）。`pending` は
-//! 消費されないので、直後に本物の step（momentum 0）を呼べる。その時間を R とする。
+//! `step` は `sgd_used == true` かつ velocity 未確保のとき、`momentum != 0` の `SgdConfig` を受けると
+//! 「momentum configuration changed mid-training」の `InvalidArgument` を返す
+//! （`crates/autodiff/src/optim/device_store.rs` の momentum 一貫性検査）。この検査は検査群・`vars` 構築・
+//! `resident_filled_slots`・bias 勾配の `grads.get`／shape 検査／`clone` の全部を通った後で、
+//! `pending.take()`・`upload_into`・カーネルより前にある。よって「momentum 0.9 の step が Err を返すまで」の
+//! 時間 P は prologue の実測になる（エラー文字列の `format!` を含むため僅かに過大）。`pending` は消費されない
+//! ので、直後に本物の step（momentum 0）を呼べる。その時間を R とする。
 //!
 //! # 構成
 //!
-//! - テスト 1（CI 実行）: probe が期待どおり Err になり params を変えないこと、probe 付き
-//!   系列と direct 系列が bit 一致することを hard assert する。崩れたら帰属は信用できない。
-//! - テスト 2（`#[ignore]`・実機用）: record-only。標準出力へ 1 行 1 区間の `DIAG_JSON`
-//!   を出す。判定規則は `docs/perf/logs/cpu-train-fixedcost-gb10-3188/reopen/RULE.txt`
-//!   （実測前に固定）で、`orchestrate_h4.sh`／`aggregate_h4.py` が集計する。
+//! - テスト 1（CI 実行）: probe が期待どおり Err になり params を変えないこと、probe 付き系列と direct 系列が
+//!   bit 一致することを hard assert する。崩れたら帰属は信用できない。
+//! - テスト 2（`#[ignore]`・実機用）: record-only。標準出力へ 1 行 1 区間の `DIAG_JSON` を出す。判定規則は
+//!   `docs/perf/logs/cpu-train-fixedcost-gb10-3188/reopen/RULE.txt`（実測前に固定）で、
+//!   `orchestrate_h4.sh`／`aggregate_h4.py` が集計する。
 //!
-//! 補助情報（判定に使わない）として Linux では `/proc/thread-self/stat` から minflt 差と
-//! 実行コア（processor 欄）の移動回数を記録する（std のみ・unsafe/libc なし）。
+//! 補助情報（判定に使わない）として Linux では `/proc/thread-self/stat` から minflt 差と実行コア（processor 欄）の
+//! 移動回数を記録する（std のみ・unsafe/libc なし）。
 //!
 //! 本番コード・tolerance・baseline は変更しない。
 

@@ -1,25 +1,16 @@
-//! facade 公開入口 `fandhe_ai::Var::einsum` の batch 添字縮約
-//! （イシュー #2149・#2517。親 #2131）の受け入れ条件対応テスト
-//! （`einsum_backend_parity.rs` と同型）。`fandhe_ai::tape()`
-//! （`CpuBackendOps`）が経由する `BackendOps::gemm_batched` の
-//! parity を検証する（`einsum` 自体は新規カーネルを追加していない
-//! ため「該当バックエンドすべてに実装」は rank≥3 `Var::matmul`
-//! （イシュー #1715）の既存 parity 契約に帰着する）。
+//! facade 公開入口 `fandhe_ai::Var::einsum` の batch 添字縮約の受け入れ条件対応テスト
+//! （`einsum_backend_parity.rs` と同型）。`fandhe_ai::tape()`（`CpuBackendOps`）が経由する
+//! `BackendOps::gemm_batched` の parity を検証する（`einsum` 自体は新規カーネルを追加していないため
+//! 「該当バックエンドすべてに実装」は rank≥3 `Var::matmul` の既存 parity 契約に帰着する）。
 //!
-//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と
-//!   `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`）で forward／backward
-//!   を REQ-2 統一複合判定で突き合わせる（`ibj,bjk->bik`。batch 軸が
-//!   先頭にない非恒等 permute 経路）。加えて `Var::einsum` が互換入口
-//!   `einsum_batched` と bit 一致して受理することを固定する
-//!   （`facade_var_einsum_accepts_batch_contraction_matching_einsum_batched`。
-//!   #2517 で旧拒否ガードから反転）。
-//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os =
-//!   "macos")` 限定）／`tape_for(Device::Cuda(0))` の同経路（公開入口
-//!   `Var::einsum` 経由）を CPU tape と `assert_parity` で比較する
-//!   （GEMM カーネルが異なるため bit 同一は主張しない。GPU 側の GEMM は
-//!   per-batch 経路と異なる結合順序を取りうるため REQ-2 統一複合判定で
-//!   判定する）。実機実測の申し送りは
-//!   `docs/perf/logs/einsum-batch-2149/README.md`。
+//! - 属性なし: `fandhe_ai::tape()`（`CpuBackendOps`）と `fandhe_ai_autodiff::Tape::new()`（`NaiveOps`）で
+//!   forward／backward を REQ-2 統一複合判定で突き合わせる（`ibj,bjk->bik`。batch 軸が先頭にない
+//!   非恒等 permute 経路）。加えて `Var::einsum` が互換入口 `einsum_batched` と bit 一致して受理することを
+//!   固定する（`facade_var_einsum_accepts_batch_contraction_matching_einsum_batched`）。
+//! - `#[ignore]`: `tape_for(Device::Metal)`（`cfg(target_os = "macos")` 限定）／`tape_for(Device::Cuda(0))` の
+//!   同経路（公開入口 `Var::einsum` 経由）を CPU tape と `assert_parity` で比較する（GEMM カーネルが
+//!   異なるため bit 同一は主張しない。GPU 側の GEMM は per-batch 経路と異なる結合順序を取りうるため
+//!   REQ-2 統一複合判定で判定する）。実機実測の申し送りは `docs/perf/logs/einsum-batch-2149/README.md`。
 
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai::Device;
