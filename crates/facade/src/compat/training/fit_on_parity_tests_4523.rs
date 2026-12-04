@@ -1,23 +1,22 @@
-//! イシュー #4523: CNN・Transformer の GPU `fit_on` parity テスト（親 #4392・決定記録
+//! CNN・Transformer の GPU `fit_on` parity テスト（決定記録
 //! `docs/compat-gpu-fit-entry-decision.md` §10・§12・§13・§17）。
 //!
 //! # 役割
-//! 段階 2・3 の GPU 解除（CUDA は #4510、Metal は #4521）の実機テストは `fit_on_cnn_tests_4494`・
-//! `fit_on_seq_layers_tests_4495`・`fit_on_mha_mix_tests_4536`・`fit_on_cuda_seq_tests_4510` に分かれ、出力の形式も
-//! 違っていた。本ファイルはそれらの独立した参照経路（A6: 4494 の `ref_run`、A7/M8: 4495 の `tape_reference`）を
-//! 呼び、#4378 と同じ `Rec`（`FIT_ON_PARITY ... class=ii|iii|pre` 行）で CNN・Transformer を 1 か所にまとめて比べる。
-//! 合否基準（事前登録）は `docs/perf/logs/gpu-fit-parity-4392/RULE-cnn-transformer-4523.txt`。実測値を持たない。
+//! `fit_on_cnn_tests_4494`・`fit_on_seq_layers_tests_4495`・`fit_on_mha_mix_tests_4536`・
+//! `fit_on_cuda_seq_tests_4510` の独立した参照経路（A6: 4494 の `ref_run`、A7/M8: 4495 の
+//! `tape_reference`）を呼び、`fit_on_parity_tests_4378` と同じ `Rec`（`FIT_ON_PARITY ... class=ii|iii|pre` 行）
+//! で CNN・Transformer を 1 か所にまとめて比べる。合否基準（事前登録）は
+//! `docs/perf/logs/gpu-fit-parity-4392/RULE-cnn-transformer-4523.txt`。実測値を持たない。
 //!
 //! # 構成
 //! - 同一デバイスの Tape 参照との比較（既定 bit 一致。`REQ2_MEASURED_4523` に載った（機材キー, 構成）だけ REQ-2）。
-//!   系列モデルは検証データつきで `val_loss`・検証 logits・step loss まで比べる（#4594 レビューの持ち越し P2。
-//!   4495 の `tape_reference` が検証を持つようになった）。
+//!   系列モデルは検証データつきで `val_loss`・検証 logits・step loss まで比べる。
 //! - ホストの CPU `fit` との比較（短い学習は REQ-2 が合否、長い学習は観測のみ。決定 4）。
 //! - 拒否の固定（TEL・Mean・CNN／ノード経路の Adam・MHA 列の CE・Flatten 計画の検証データ・Metal の Tanh）。
-//!   これらは GPU の部品がなく parity を測れない。E1 が store 生成前に `Unsupported` で拒否し、パラメータが
+//!   GPU の部品がなく parity を測れないため、E1 が store 生成前に `Unsupported` で拒否し、パラメータが
 //!   bit 不変であることだけを固定する。
 //! - Metal の転送・待ち回数の記録（記録のみ。合否にしない）。CUDA の転送記録は本ファイルの範囲外（RULE 8）で、
-//!   `crates/backend-cuda/src/fit_on_transfer_diag_tests_4601.rs`（呼び出し列の再現。#4601）が記録する。
+//!   `crates/backend-cuda/src/fit_on_transfer_diag_tests_4601.rs` が記録する。
 //!
 //! CPU 版（CI で実行）と GPU 版（`#[ignore]`）は同じ本体を対象デバイスだけ替えて回す。公開の `fit_on` と
 //! 観測用 `cfg(test)` ログだけを使い、`api_surface` が固定する内部入口名は書かない。
@@ -48,14 +47,10 @@ const RETRIES: usize = 16;
 /// 「その機材・その構成（モデル・データ・シード・callback）で bit 不一致・REQ-2 全量合格」の記録があるものだけを
 /// 人間の承認を経て足す。別機材・別構成の実測を流用しない（RULE 3）。
 ///
-/// 登録根拠: 2026-11-29 に main 0d1732afa を GB10・M4 で実測し、下の 4 組が `judge=bits` で FAIL、
-/// REQ-2 統一複合判定では外れ 0 だった。同日に所有者が登録を承認した（原文「4 組を登録して直す (推奨)」。
-/// RULE `docs/perf/logs/gpu-fit-parity-4392/RULE-cnn-transformer-4523.txt` §6・承認記録 #4361
-/// issuecomment-7088709078 の決定 2「CE が Tape と bit 一致しない場合は同一デバイスの Tape 参照と REQ-2 統一複合判定」）。
-/// 機材キーは `device_key()`（`fit_on_parity_tests_4378.rs`）の書式（ログ中の `_` 区切りは表示用）。
-/// MSE 構成は全量 bit 一致だったため登録しない。shuffle=true の CE 2 構成は、最初の測定では同じテスト関数が
-/// shuffle=false の FAIL で先に止まり未実測だった。再測定（main 666303094・2026-11-29）で GB10・M4 とも
-/// `judge=bits verdict=FAIL`（REQ-2 外れ 0）と確認し、所有者が同日チャットで追加登録を承認した（原文「4 組を追加登録 (推奨)」）。
+/// 登録根拠: 下の組は GB10・M4 の実測で `judge=bits` が FAIL、REQ-2 統一複合判定では外れ 0
+/// （RULE `docs/perf/logs/gpu-fit-parity-4392/RULE-cnn-transformer-4523.txt` §6。CE が Tape と bit 一致しない場合は
+/// 同一デバイスの Tape 参照と REQ-2 統一複合判定）。機材キーは `device_key()`（`fit_on_parity_tests_4378.rs`）の
+/// 書式（ログ中の `_` 区切りは表示用）。MSE 構成は全量 bit 一致だったため登録しない。
 ///
 /// 実測値（bit 不一致件数 / 総数・最大絶対誤差。REQ-2 外れはすべて 0）:
 /// - GB10 `cnn_ce_val_acc_shuffle=false`: step_loss 5/9・final_params 7/116・val_logits 9/45、最大絶対誤差 1.19e-7（step_loss）。

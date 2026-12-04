@@ -1,5 +1,5 @@
 //! `load_model` が改竄された manifest・safetensors を fail-closed で拒否することの統合テスト
-//! （イシュー #2375・親 #2362。決定記録 `docs/compat-model-io-decision.md` §6・§13.5）。
+//! （決定記録 `docs/compat-model-io-decision.md` §6・§13.5）。
 //!
 //! 役割: 決定記録 §6 が列挙する改竄パターンと §13.5 の「非信頼値ごとの信頼境界」の各行を、
 //! 公開 API（`save_model`／`load_model`）と `std` だけで固定する。各ケースは次の 4 点を検証する。
@@ -11,7 +11,7 @@
 //!    合格」になる偽陽性を防ぐ）
 //!
 //! `format_version: 1` は旧形式（BatchNorm を含まないモデルで受理される後方互換）のため負例に
-//! 使わない。symlink・TOCTOU・非通常ファイルは #2376 の範囲で、既存テストを参照する。
+//! 使わない。symlink・TOCTOU・非通常ファイルは `compat_sequential_model_io_fs_threats.rs` の範囲で、既存テストを参照する。
 //! 上限定数（`MAX_LAYERS` 等）は非公開のため、実値（4096／8192／16／1048576 等）で境界を突く。
 //!
 //! # 対応表 A（§6 の列挙 → テスト）
@@ -43,7 +43,7 @@
 //! | 非信頼値 | テスト |
 //! |---|---|
 //! | `dir`・コードが生成する世代 ID | N/A（信頼値。境界不要） |
-//! | dir 配下のファイル名・種別（symlink・非通常ファイル） | `compat_sequential_model_io_fs_threats.rs`・`compat_sequential_model_io.rs::load_rejects_symlinked_manifest_and_safetensors`／`load_rejects_non_regular_manifest_and_safetensors`（#2376） |
+//! | dir 配下のファイル名・種別（symlink・非通常ファイル） | `compat_sequential_model_io_fs_threats.rs`・`compat_sequential_model_io.rs::load_rejects_symlinked_manifest_and_safetensors`／`load_rejects_non_regular_manifest_and_safetensors` |
 //! | dir 配下の既存ファイルの削除 | 削除しない契約。本ファイルは全ケースで load 前後の dir 不変を検証する |
 //! | manifest のバイト列 | `manifest_size_bound_is_exact`・`malformed_manifest_bytes_are_rejected`・`json_*` |
 //! | `format`・`format_version` | `format_and_version_mismatch_is_rejected` |

@@ -1,7 +1,7 @@
 //! `cuda_graph_step_bit_identity.rs`・`cuda_graph_step_two_gpu_bit_identity.rs`
-//! （イシュー #1349）が共有する学習ループ・出力ヘルパー。
+//! が共有する学習ループ・出力ヘルパー。
 //!
-//! **分離した理由（codex-review P2 指摘対応・PR #1390）**: 2 GPU 構成の
+//! **分離した理由**: 2 GPU 構成の
 //! 機械比較テスト（`graph_capture_matches_eager_baseline_bit_identical_
 //! across_two_gpus`）は「opt-in OFF で開始する」前提を持つが、同じ
 //! バイナリ内の他テスト（`graph_capture`・
@@ -73,93 +73,57 @@ pub type TrainOnCudaResult = (
     Vec<Tensor<f32>>,
 );
 
-/// `device_param_store_train.rs::train_with_device_param_store` の CUDA
-/// 版。各 step の loss（`f32` そのまま。ビット比較は呼び出し元が
-/// `to_bits()` で行う）・各 step の入力勾配（`per_step_dinput`）・各
-/// step の重み勾配（`per_step_grads`。#1480）・各 step の完了直後に
-/// ホストへ同期したパラメータ列（`per_step_params`）・最終的にホストへ
-/// 同期したパラメータ列（`final_params`）の 5 つを返す。
+/// `device_param_store_train.rs::train_with_device_param_store` の CUDA 版。
 ///
-/// `ordinal` を引数化している理由（codex-review P2 指摘対応。イシュー
-/// #1349）: opt-in（`FANDHE_AI_CUDA_GRAPH_STEP`／
-/// `set_cuda_graph_step_enabled`）はプロセス内最初の CUDA デバイス
-/// 初期化より前に固定される必要があるため（両呼び出し元ファイルの
-/// 冒頭コメント参照）、同一プロセス内で「opt-in OFF の基準値」と
-/// 「opt-in ON の capture 経路」を機械比較するには**異なる ordinal**を
-/// 使う必要がある（`cuda_graph_step_two_gpu_bit_identity.rs` 参照）。
+/// - 戻り値: 各 step の loss（`f32` のまま。ビット比較は呼び出し元が `to_bits()` で行う）・
+///   入力勾配（`per_step_dinput`）・重み勾配（`per_step_grads`）・step 完了直後の
+///   パラメータ列（`per_step_params`）・最終パラメータ列（`final_params`）の 5 つ。
 ///
-/// **各 step のパラメータをホストへ同期する理由（codex-review P2
-/// 指摘対応・PR #1390 再々修正）**: 旧稿は最終 step 完了後のパラメータ
-/// のみを返しており、途中の step で一時的に発生し最終値には現れない
-/// ビット差異（例えば SGD 更新の中間丸め誤差が後続 step で偶然打ち消し
-/// 合う場合）を検出できなかった。`step_device_param_store` の直後に毎回
-/// `sync_device_param_store_to_host` を呼ぶことで、`STEPS` 回すべての
-/// パラメータ状態を比較対象にする。
+/// `ordinal` を引数化している理由: opt-in（`FANDHE_AI_CUDA_GRAPH_STEP`／
+/// `set_cuda_graph_step_enabled`）はプロセス内最初の CUDA デバイス初期化より前に固定される
+/// 必要があるため、同一プロセスで「opt-in OFF の基準値」と「opt-in ON の capture 経路」を
+/// 機械比較するには**異なる ordinal**を使う（`cuda_graph_step_two_gpu_bit_identity.rs` 参照）。
 ///
-/// **各 step の入力勾配 `d(loss)/d(x)` を比較対象に加える理由
-/// （codex-review P2 指摘対応・PR #1390 是正）**: `x`（学習データ。
-/// `tape.var(&x_data)`）は `Op::ResidentLeaf` ではない通常の `Var` の
-/// ため、`Gradients::get(&x)` で公開 API から直接取得できる。逆伝播は
-/// MSE backward（`CudaMse`）→ `Linear` 2 層分の d_input（`ops.
-/// gemm_resident_lhs` 経由。resident weight を用いる）→ ReLU backward
-/// を経て `x` まで届くため、本比較は「勾配計算そのもの」（elementwise・
-/// MSE・rmsnorm 融合等、本 PR で capture 排他へ新たに参加させた
-/// `CudaElementwise`／`CudaMse`／`CudaRmsNorm`／`CudaSoftmax` の起動
-/// 経路を含む）が capture 経路・非 capture 経路で bit 同一であることを
-/// 直接検証する。
+/// **各 step のパラメータをホストへ同期する理由**: 最終 step 後の値だけでは、途中の step
+/// にだけ現れるビット差異（SGD 更新の中間丸め誤差が後続 step で打ち消し合う場合等）を検出
+/// できない。`step_device_param_store` の直後に毎回 `sync_device_param_store_to_host` を呼び、
+/// `STEPS` 回すべてを比較対象にする。
 ///
-/// **重み自体の勾配を per-step で比較対象へ加える（イシュー #1480。
-/// 旧稿は「引き続き含まない」としていたが、依存イシュー #1479 が
-/// 読み出し手段を追加したため本節を全面的に書き換える）**: `weight`
-/// は `Op::ResidentLeaf`（`optim::device_store::ResidentLeaf`）であり、
-/// このハンドルは意図的に `node_id` を公開しない（`ResidentLeaf` の
-/// ドキュメンテーションコメント参照）ため、`Gradients::get()` を呼べる
-/// `Var` を外部（`facade` 利用者側）から構築する手段は依然として
-/// 存在しない。#1479 はこの制約を回避するのではなく、
-/// `DeviceParamStore` 自身が `pending`（`sync_to_host` と同じ登録順）
-/// を経由して直接読み出す新規公開 API（`facade::Tape::
-/// resident_grads_to_host`〈strict 版。resident staging 限定〉／
-/// `Tape::param_grads_to_host`〈統合版。resident 未充填 slot は
-/// `grads.get(...)` へフォールバック〉）を追加した。
+/// **各 step の入力勾配 d(loss)/d(x) を比較対象に加える理由**: `x`（`tape.var(&x_data)`）は
+/// `Op::ResidentLeaf` ではない通常の `Var` なので `Gradients::get(&x)` で取得できる。逆伝播は
+/// MSE backward（`CudaMse`）→ `Linear` 2 層分の d_input（`ops.gemm_resident_lhs` 経由）→
+/// ReLU backward を経て `x` まで届くため、elementwise・MSE・rmsnorm 融合等
+/// （`CudaElementwise`／`CudaMse`／`CudaRmsNorm`／`CudaSoftmax`）の起動経路を含む勾配計算が
+/// capture 経路・非 capture 経路で bit 同一であることを直接検証できる。
 ///
-/// **CUDA では統合版 `param_grads_to_host` を使う理由**: **イシュー
-/// #1559 で CUDA が `gemm_fp32_strict_into` を実装した**ことにより
-/// `resident_grad_capability` は CUDA でも `Some(true)` へ確定し
-/// （`crates/backend-cuda/src/ops.rs::CudaBackendOps::
-/// gemm_fp32_strict_into` doc 参照）、`Op::LinearResident` の重み勾配は
-/// NT/TN 形状であれば resident staging（`GradStaging`）へデバイス側で
-/// 直接書き込まれるようになった（それ以外の形状はホスト経路
-/// `ops.gemm_fp32_strict` へフォールバック）。strict 版
-/// `resident_grads_to_host` は CUDA でも weight slot を `Some` で返す
-/// ようになった（bias slot も #3204 以降は resident 経由で `Some`）（`crates/facade/tests/
-/// device_param_store_backend_parity.rs::assert_grad_readout_contract`
-/// が別途検証。CPU と同じ扱い）。**Metal は #1566（PR #1659）以降 bias
-/// slot も resident 経由で `Some` を返す点が CPU・CUDA と異なる**（イ
-/// シュー #1898 で `grad_readout_contract_on_metal` の期待をこの契約へ
-/// 是正済み。`crates/backend-metal/src/ops.rs::MetalBackendOps::
-/// gemm_fp32_strict_into_with_bias_reduce_tracked` doc 参照）。統合版
-/// `param_grads_to_host` は resident 未充填 slot（CPU・CUDA の bias 等）を
-/// `grads.get(...)` フォールバックで補うため、resident 充填の有無に
-/// 関わらずいずれのバックエンドでも全 slot を `Ok` で返す。
+/// **重み自体の勾配を per-step で比較対象へ加える**: `weight` は `Op::ResidentLeaf`
+/// （`optim::device_store::ResidentLeaf`）で `node_id` を公開しないため、外部から
+/// `Gradients::get()` を呼べる `Var` は作れない。代わりに `DeviceParamStore` が `pending`
+/// （`sync_to_host` と同じ登録順）経由で直接読み出す公開 API を使う。
+/// - `Tape::resident_grads_to_host`（strict 版。resident staging 限定）
+/// - `Tape::param_grads_to_host`（統合版。resident 未充填 slot は `grads.get(...)` へフォールバック）
 ///
-/// **呼び出し窓**: `backward_device_param_store`（backward 実行）の
-/// 直後・`step_device_param_store`（`pending` を消費する SGD 更新）の
-/// 前に限る（`DeviceParamStore::param_grads_to_host` doc の「呼び出し
-/// 窓」契約）。この窓を外すと `BackendError::InvalidArgument` を返す。
+/// **CUDA では統合版を使う理由**: CUDA が `gemm_fp32_strict_into` を実装したため
+/// `resident_grad_capability` は CUDA でも `Some(true)` で、`Op::LinearResident` の重み勾配は
+/// NT/TN 形状ならデバイス側で resident staging（`GradStaging`）へ直接書かれる（それ以外の
+/// 形状はホスト経路 `ops.gemm_fp32_strict` へフォールバック。
+/// `crates/backend-cuda/src/ops.rs::CudaBackendOps::gemm_fp32_strict_into` doc 参照）。
+/// strict 版は CUDA でも weight slot を `Some` で返す（bias slot も resident 経由で `Some`。
+/// `crates/facade/tests/device_param_store_backend_parity.rs::assert_grad_readout_contract` が
+/// 検証。CPU と同じ扱い）。**Metal は bias slot も resident 経由で `Some` を返す点が CPU・CUDA と
+/// 異なる**（`grad_readout_contract_on_metal`。`crates/backend-metal/src/ops.rs::MetalBackendOps::
+/// gemm_fp32_strict_into_with_bias_reduce_tracked` doc 参照）。統合版は resident 未充填 slot
+/// （CPU・CUDA の bias 等）を `grads.get(...)` で補うため、どのバックエンドでも全 slot を `Ok` で返す。
 ///
-/// **CUDA での本比較が検証する内容**: 統合版 `param_grads_to_host` は
-/// resident 経路（`GradStaging` へのデバイス直接書き込み。イシュー
-/// #1559 以降 NT/TN 形状で到達）・ホスト経路（それ以外の形状。
-/// `Gradients` への寄与書き込み）のいずれで充填された勾配であっても
-/// 同一 API で読み出すため、本比較は経路の別を問わず「backward が計算
-/// した重み勾配そのものが capture 経路・非 capture 経路で bit 同一」
-/// であることの直接検証である（`docs/device-resident-update-design.md`
-/// 追補 #1479・#1559 参照）。既存の `dinput`（d(loss)/d(x)）比較が
-/// 「backward の入力側端点」を見るのに対し、本比較は「backward の
-/// パラメータ側端点（SGD 更新の入力そのもの）」を見る点で相補的である。
-/// 上記の per-step パラメータ比較（更新後の重み）と合わせて、SGD 更新の
-/// 入力・出力の両端が capture 経路・非 capture 経路で bit 同一である
-/// ことを揃って検証する。
+/// **呼び出し窓**: `backward_device_param_store` の直後・`step_device_param_store`（`pending` を
+/// 消費する SGD 更新）の前に限る（`DeviceParamStore::param_grads_to_host` doc の契約）。外すと
+/// `BackendError::InvalidArgument` を返す。
+///
+/// **CUDA での本比較が検証する内容**: resident 経路・ホスト経路のどちらで充填された勾配も同一
+/// API で読み出すため、経路を問わず backward が計算した重み勾配そのものが capture 経路・非
+/// capture 経路で bit 同一であることを直接検証する（`docs/device-resident-update-design.md` 追補）。
+/// `dinput` 比較が backward の入力側端点を、本比較がパラメータ側端点（SGD 更新の入力）を見て
+/// 相補的であり、per-step パラメータ比較（更新後の重み）と合わせて SGD 更新の入出力両端を揃えて検証する。
 pub fn train_on_cuda(ordinal: usize, steps: usize, lr: f32) -> TrainOnCudaResult {
     let model = build_model();
     let (x_data, y_data) = gen_regression_data(SEED_DATA);
@@ -187,15 +151,10 @@ pub fn train_on_cuda(ordinal: usize, steps: usize, lr: f32) -> TrainOnCudaResult
 
         let grads = tape.backward_device_param_store(&loss, &store).unwrap();
 
-        // codex-review P2 指摘対応（PR #1390 是正）: `x` は `Op::
-        // ResidentLeaf` ではない通常の `Var` のため `Gradients::get`
-        // で d(loss)/d(x) を公開 API から直接取得できる（`train_on_cuda`
-        // doc コメント「各 step の入力勾配 d(loss)/d(x) を比較対象に
-        // 加える理由」参照）。`step_device_param_store`（SGD 更新）より
-        // 前に取得する: 逆伝播直後の勾配値そのものを記録するためで
-        // あり、SGD 更新自体は `x` に触れないため順序を入れ替えても
-        // 値は変わらないが、「勾配計算の結果」であることを本文脈で
-        // 明確にするためこの位置に置く。
+        // `x` は `Op::ResidentLeaf` ではない通常の `Var` のため `Gradients::get`
+        // で d(loss)/d(x) を取得できる（`train_on_cuda` doc コメント「各 step の
+        // 入力勾配 d(loss)/d(x) を比較対象に加える理由」参照）。逆伝播直後の勾配値を
+        // 記録するため、`step_device_param_store`（SGD 更新）より前に取得する。
         let dinput = grads
             .get(&x)
             .expect("x は同一 tape・同一 epoch 内の Var のため TapeMismatch は起きないはず")
@@ -225,8 +184,7 @@ pub fn train_on_cuda(ordinal: usize, steps: usize, lr: f32) -> TrainOnCudaResult
         tape.step_device_param_store(&mut store, &grads, &config)
             .unwrap();
 
-        // codex-review P2 指摘対応（PR #1390 再々修正）: この step の
-        // 完了直後にパラメータをホストへ同期し記録する（doc コメント
+        // この step の完了直後にパラメータをホストへ同期し記録する（doc コメント
         // 「各 step のパラメータをホストへ同期する理由」参照）。
         let step_synced = tape.sync_device_param_store_to_host(&store).unwrap();
         per_step_params.push(step_synced);
@@ -249,20 +207,12 @@ pub fn train_on_cuda(ordinal: usize, steps: usize, lr: f32) -> TrainOnCudaResult
 /// 出す（プロセス間比較のための決定的なテキスト表現。浮動小数点の
 /// 表示誤差を避けるため `{:?}`／`{}` ではなくビット表現を使う）。
 ///
-/// `per_step_params` 引数の追加（codex-review P2 指摘対応・PR #1390
-/// 再々修正）: `train_on_cuda` doc コメント「各 step のパラメータを
-/// ホストへ同期する理由」参照。最終値のみでは検出できない中間 step の
-/// ビット差異を目視比較でも追えるようにする。
-///
-/// `per_step_dinput` 引数の追加（codex-review P2 指摘対応・PR #1390
-/// 是正）: `train_on_cuda` doc コメント「各 step の入力勾配
-/// d(loss)/d(x) を比較対象に加える理由」参照。`step[{i}].dinput[{j}]`
-/// ラベルで出力する（`param` と衝突しない専用プレフィックス）。
-///
-/// `per_step_grads` 引数の追加（イシュー #1480）: `train_on_cuda` doc
-/// コメント「重み自体の勾配を per-step で比較対象へ加える」参照。
-/// `step[{step}].grad[{p}][{j}]` ラベルで出力する（`dinput`／`param`
-/// いずれとも衝突しない専用プレフィックス）。
+/// - `per_step_params`: 最終値のみでは検出できない中間 step のビット差異を目視比較でも追う
+///   （`train_on_cuda` doc コメント「各 step のパラメータをホストへ同期する理由」参照）。
+/// - `per_step_dinput`: `step[{i}].dinput[{j}]` ラベルで出力する（`param` と衝突しない
+///   専用プレフィックス。同「各 step の入力勾配 d(loss)/d(x) を比較対象に加える理由」参照）。
+/// - `per_step_grads`: `step[{step}].grad[{p}][{j}]` ラベルで出力する（`dinput`／`param`
+///   いずれとも衝突しない専用プレフィックス。同「重み自体の勾配を per-step で比較対象へ加える」参照）。
 pub fn print_bit_identity_report(
     label: &str,
     log: &[f32],

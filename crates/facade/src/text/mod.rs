@@ -16,8 +16,8 @@
 //! 正規化・書記素クラスタ分割・語彙のファイル保存／読み込み・ragged 出力・
 //! `StringLookup` 自体の出力モードは対象外。出力モード（`multi_hot`／`count`／`tf_idf`）は
 //! `TextVectorization` のメソッド（`transform_multi_hot`・`transform_count`・
-//! `transform_tf_idf`）として足した（#3092）。分割済みトークンの lookup 専用型
-//! [`StringLookup`]（順引き `lookup`・逆引き `token`/`invert`）を足した（#3093）。
+//! `transform_tf_idf`）として提供する。分割済みトークンの lookup 専用型
+//! [`StringLookup`]（順引き `lookup`・逆引き `token`/`invert`）も提供する。
 //! `num_oov_indices`・`mask_token`・`oov_token`・語彙ファイルは対象外。
 //!
 //! # 小文字化と空白分割の範囲
@@ -28,8 +28,8 @@
 //! NBSP では分割しない。非 ASCII の文字は変更されずにそのまま語彙の lookup に渡る。
 //! Unicode 版は opt-in の `Standardize::UnicodeLower`（`char::to_lowercase`。文脈非依存で
 //! 語末の `Σ` も `σ`・`İ` は `i` + U+0307 に伸びる。標準化後のバイト数にも入力上限を適用）と
-//! `Split::UnicodeWhitespace`（Unicode White_Space で分割）を選ぶ（#3089。設計記録 §18）。
-//! 既定値は変わらない。Unicode 正規化・書記素クラスタは対象外のまま。
+//! `Split::UnicodeWhitespace`（Unicode White_Space で分割）を選ぶ（設計記録 §18）。
+//! 既定値は ASCII のまま。Unicode 正規化・書記素クラスタは対象外。
 //!
 //! # id の割り当てと契約
 //!

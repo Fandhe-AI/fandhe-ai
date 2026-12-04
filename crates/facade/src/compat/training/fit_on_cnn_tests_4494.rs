@@ -59,10 +59,10 @@ pub(super) const CE_REQ2_MEASURED_KEYS: &[&str] = &[
     // #4595 の決定記録（`docs/compat-gpu-fit-entry-decision.md` §17 の #4510 の節・
     // `docs/backend-cuda-resident-stage23-launch-unsafe-audit.md` §26.4）。RTX 3060 の参考実行、最大絶対差 4.77e-7。
     "cuda:NVIDIA GeForce RTX 3060:sm_86",
-    // 2026-11-29・main 0d1732afa の実測。4494 cuda の CE は bit 不一致 389・422・476/1172（最大絶対誤差 1.19e-7）、
+    // 実測: 4494 cuda の CE は bit 不一致 389・422・476/1172（最大絶対誤差 1.19e-7）、
     // 4510 の node-chain-ce は 583/1599（2.09e-7）でいずれも pass。
     "cuda:NVIDIA GB10:sm_121",
-    // 2026-11-29 の実測。4494 metal の CE は bit 不一致 395・316・320/1172、4495 構成 A は 19・29/156、
+    // 実測: 4494 metal の CE は bit 不一致 395・316・320/1172、4495 構成 A は 19・29/156、
     // validation つきは 666303094 で pass（`docs/backend-metal-resident-stage23-unsafe-audit.md` §24）。
     "metal:Apple M4",
 ];
@@ -917,7 +917,7 @@ fn e1_rejects_unsupported_cnn_structures_before_store_creation() {
 }
 
 /// #4490: Adam・AdamW の CNN は `fit_on(Device::Cpu)` で学習でき、パラメータと optimizer 状態が書き戻され、
-/// 同じシードのホスト `fit` と REQ-2 統一複合判定で合う。幅 0 の拒否（E1）は従来どおり。
+/// 同じシードのホスト `fit` と REQ-2 統一複合判定で合う。幅 0 は E1 が拒否する。
 #[test]
 fn adam_family_cnn_trains_and_zero_width_is_rejected() {
     let x = images(N_TRAIN, 0.0);
@@ -1285,7 +1285,7 @@ mod cuda {
         state
     }
 
-    /// CE の直後に MSE を同一スレッドで始めても比較モードが bit 一致（false）であることの回帰（Bugbot 指摘）。
+    /// CE の直後に MSE を同一スレッドで始めても比較モードが bit 一致（false）であることの回帰。
     /// GPU の無い CI では機材判定が常に false になるため、比較モードを明示的に true にして漏れだけを検査する。
     #[test]
     fn composite_mode_does_not_leak_from_ce_to_mse() {
@@ -1408,7 +1408,7 @@ mod metal {
     /// 所有者の決定 2（#4361 issuecomment-7088709078。「CE が Tape 参照と bit 一致しない場合は同一デバイスの
     /// Tape 参照と REQ-2 統一複合判定で比べる。判定は緩めず、外れたら止めて所有者へ戻す」）に従い、浮動小数点値は
     /// BitOrComposite（bit 一致、または REQ-2 統一複合判定）で比べる。tolerance 定数・判定式は不変。離散結果
-    /// （バッチ列・停止 epoch・予測クラス）は従来どおり直接比べる。MSE 構成は `on_metal` のまま bit 一致。
+    /// （バッチ列・停止 epoch・予測クラス）は直接比べる。MSE 構成は `on_metal` のまま bit 一致。
     fn on_metal_ce(f: impl FnOnce()) {
         struct ResetComposite;
         impl Drop for ResetComposite {

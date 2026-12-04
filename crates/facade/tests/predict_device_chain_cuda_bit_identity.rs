@@ -1,12 +1,10 @@
-//! `DeviceParamStore::predict_device_chain`（イシュー #1688・親 #1581／
-//! #1580・#1689・`docs/inference-chain-single-sync-design.md`）の CUDA
-//! 実機上での bit 同一・数値一致回帰。
+//! `DeviceParamStore::predict_device_chain`（`docs/inference-chain-single-sync-design.md`）の
+//! CUDA 実機上での bit 同一・数値一致回帰。
 //!
 //! `crates/facade/tests/predict_device_chain_cpu_bit_exact.rs`（CPU 版・
 //! 非 ignore）の CUDA 版。CPU は `BackendOps::linear_forward_device` を
-//! 実装済みのため常に chain 経路（`predict_device_chain`）を通るのに対し、
-//! CUDA も #1688 で `linear_forward_device_tracked`（default メソッド。
-//! `docs/inference-chain-single-sync-design.md` §9）が結線済みのため
+//! 実装済みのため常に chain 経路（`predict_device_chain`）を通り、CUDA も
+//! `linear_forward_device_tracked`（default メソッド。同 §9）が結線済みのため
 //! 同様に chain 経路を通る。本ファイルは実機（DGX Spark GB10 等）必須の
 //! ため全テストを `#[ignore]` で分離する（`.claude/rules/ci.md`
 //! 「実機依存」節・`crates/backend-cuda/tests/linear_forward_device_
@@ -16,24 +14,19 @@
 //! cargo test -p fandhe-ai --release --test predict_device_chain_cuda_bit_identity -- --ignored --nocapture
 //! ```
 //!
-//! テスト構成（イシュー #1689 実装計画 §4.1）:
-//! 1. 小形状 2 種（`Linear→ReLU→Linear`・`Linear→Linear`。CPU 版と同一
-//!    構成）＋ bench 形状（batch 64・784→256→ReLU→10。`bench-fandhe`
-//!    の `build_model`／`mlp_data` と同型）で chain 経路（`predict_
-//!    resident`）と旧経路（`forward_resident`）が bit 完全一致・
+//! テスト構成:
+//! 1. 小形状 2 種（`Linear→ReLU→Linear`・`Linear→Linear`。CPU 版と同一構成）＋ bench 形状
+//!    （batch 64・784→256→ReLU→10。`bench-fandhe` の `build_model`／`mlp_data` と同型）で
+//!    chain 経路（`predict_resident`）と旧経路（`forward_resident`）が bit 完全一致・
 //!    run-to-run bit 完全一致することを確認する
 //!    （`predict_device_chain_matches_legacy_path_bit_exact_on_cuda_*`）。
-//! 2. 同モデルの CUDA 出力を CPU `Sequential::predict`（内部で default
-//!    CPU tape を構築する既存経路）と REQ-2 統一複合判定
-//!    （`fandhe_ai_backend_cpu::assert_parity` へ委譲。バックエンド間
-//!    数値一致テストの許容誤差を単独で緩和しない）で突合する
-//!    （`predict_resident_matches_cpu_reference_on_cuda`）。
-//! 3. `predict_resident_bit_dump_cuda`: bench 形状の出力を
-//!    `out[<i>].bits=<hex>` 形式で 1 要素 1 行印字する（イシュー #1689
-//!    R2〈before/after ツリー間の cross-tree bit diff〉用。
-//!    `docs/perf/logs/infer-chain-single-sync-cuda-1689/run_bitdump.sh`
-//!    から `--exact --nocapture` 単独実行される想定。期待行数は
-//!    `BATCH * D_OUT` から機械的に決まる〈本ファイルでは 64*10=640〉）。
+//! 2. 同モデルの CUDA 出力を CPU `Sequential::predict` と REQ-2 統一複合判定
+//!    （`fandhe_ai_backend_cpu::assert_parity` へ委譲。許容誤差を単独で緩和しない）で
+//!    突合する（`predict_resident_matches_cpu_reference_on_cuda`）。
+//! 3. `predict_resident_bit_dump_cuda`: bench 形状の出力を `out[<i>].bits=<hex>` 形式で
+//!    1 要素 1 行印字する（R2〈before/after ツリー間の cross-tree bit diff〉用。
+//!    `docs/perf/logs/infer-chain-single-sync-cuda-1689/run_bitdump.sh` から
+//!    `--exact --nocapture` 単独実行。期待行数は `BATCH * D_OUT` = 64*10 = 640）。
 
 use fandhe_ai::Device;
 use fandhe_ai::compat::Sequential;
@@ -152,13 +145,9 @@ const D_OUT: usize = 10;
 // `scripts/bench/framework-compare/bench-common/src/lib.rs::{SEED_X,
 // SEED_L1, SEED_L2}` と同一の値（cross-workspace 依存を避けリテラルで
 // 複製。bench-common は独立 workspace のため facade からは参照不可）。
-// 以前はこのテスト独自のシード（`SEED_INPUT = 0xC0FFEE`・`SEED_L1 =
-// 0x5EED_0001`・`SEED_L2 = 0x5EED_0002`）を使っており、R1/R2 が実際に
-// `bench-fandhe --task infer` が計測する入力・重みと異なるデータに対する
-// bit 一致検証になっていた（codex-review 指摘）。bench-fandhe の
-// `mlp_data`／`build_model` と同一シードへ揃えることで、R1（単一ツリー
+// bench-fandhe の `mlp_data`／`build_model` と同一シードへ揃えることで、R1（単一ツリー
 // bit 一致）・R2（cross-tree bit diff）が性能計測対象の出力そのものの
-// bit 同一の裏付けになるようにする。
+// bit 同一の裏付けになる。
 const SEED_X: u64 = 0xDA7A_0001;
 const SEED_L1: u64 = 0x1111_1111;
 const SEED_L2: u64 = 0x2222_2222;
@@ -168,8 +157,8 @@ const SEED_L2: u64 = 0x2222_2222;
 ///
 /// **注意**: `bench_harness::rng::Xorshift64Star`（本クレートの
 /// `bench-harness` 依存）とはシフト定数・`[0, 1)` から `f32` への写像が
-/// 異なる別実装であり、同一シードでも異なる系列を生成する（Bugbot 指摘。
-/// `bench-harness` 側は `<<13`/`>>7`/`<<17` シフト・`[-1, 1)` 写像、
+/// 異なる別実装であり、同一シードでも異なる系列を生成する
+/// （`bench-harness` 側は `<<13`/`>>7`/`<<17` シフト・`[-1, 1)` 写像、
 /// `bench-common` 側は `>>12`/`<<25`/`>>27` シフト・`fill_vec` で
 /// `next_f32() - 0.5` による `[-0.5, 0.5)` 写像）。`bench-fandhe --task
 /// infer` の `mlp_data` が生成する入力テンソルと bit 完全に同一の値を
@@ -324,12 +313,10 @@ fn bits_vec_distinguishes_signed_zero() {
 
 /// `BenchCommonXorshift64Star` が `scripts/bench/framework-compare/
 /// bench-common/src/lib.rs::Xorshift64Star` と bit 完全一致する出力を
-/// 生成することを固定値で回帰検証する（Bugbot 指摘：`bench_harness::
-/// rng::Xorshift64Star` とはシフト定数・写像が異なる別実装であるため、
-/// 複製が乖離しないことをこのテストで機械的に担保する。期待値は
-/// `bench-common` 側の `Xorshift64Star::new(SEED_X).fill_vec(5)` を
-/// 実際に実行して得た値〈2026-09-13 実測〉）。通常 CI（`#[ignore]`
-/// なし）で実行する。
+/// 生成することを固定値で回帰検証する（`bench_harness::rng::Xorshift64Star` とは
+/// シフト定数・写像が異なる別実装であるため、複製が乖離しないことを機械的に担保する。
+/// 期待値は `bench-common` 側の `Xorshift64Star::new(SEED_X).fill_vec(5)` の実行値）。
+/// 通常 CI（`#[ignore]` なし）で実行する。
 #[test]
 fn bench_common_xorshift64_star_matches_upstream_bit_exact() {
     let mut rng = BenchCommonXorshift64Star::new(SEED_X);

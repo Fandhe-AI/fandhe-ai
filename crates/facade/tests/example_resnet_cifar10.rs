@@ -129,8 +129,7 @@ fn resnet_rejects_invalid_args() {
 #[test]
 fn resnet_rejects_width_multiplication_overflow() {
     // width * 4（stage3 の出力チャネル数）が usize をオーバーフローする
-    // width を渡すと、`checked_mul` が `InvalidArgument` を返す
-    // （Codex レビュー指摘・イシュー #2202 PR #2325）。
+    // width を渡すと、`checked_mul` が `InvalidArgument` を返す。
     let huge_width = usize::MAX / 3;
     assert!(matches!(
         ResNet::new(8, huge_width, NUM_CLASSES, 1),
@@ -207,7 +206,7 @@ fn resnet_predict_shape_and_eval_determinism() {
 }
 
 /// `predict_in_eval` が BatchNorm の running stats を汚染しないことの
-/// 正のプローブ（イシュー #2202 PR #2325 レビュー指摘）。
+/// 正のプローブ。
 ///
 /// 単に「`predict_in_eval` 前後で eval 出力が一致する」だけでは、
 /// そもそも train モードの forward が running stats に影響しないなら
@@ -215,15 +214,14 @@ fn resnet_predict_shape_and_eval_determinism() {
 /// （同一 seed）モデルを用意し、
 /// 1. `baseline`: 構築直後に一度も推論を行わず eval へ切り替えてから
 ///    predict する
-/// 2. `polluted`: 修正前の bug パターン（構築直後・train モードのまま
+/// 2. `polluted`: bug パターン（構築直後・train モードのまま
 ///    `model.predict(x)` を直接呼ぶ）を再現したのち eval へ切り替えて
 ///    predict する
 /// 3. `fixed`: `predict_in_eval`（shape 確認用の想定呼び出し）を挟んだ
 ///    のち eval へ切り替えて predict する
 ///
 /// `baseline != polluted` を先に確認することで「train モードの predict
-/// が running stats を実際に書き換える」という前提（レビュー指摘の
-/// 根拠）を検証し、そのうえで `baseline == fixed` を確認することで
+/// が running stats を実際に書き換える」という前提を検証し、そのうえで `baseline == fixed` を確認することで
 /// `predict_in_eval` がその汚染を防ぐことを検証する。
 #[test]
 fn predict_in_eval_prevents_batchnorm_running_stats_pollution() {
@@ -315,12 +313,11 @@ fn to_row_tokens_rejects_length_mismatch() {
     let n = 2;
     let expected = n * IMG_C * IMG_H * IMG_W;
 
-    // 過多（release でも余剰を黙って捨てず検出する。Codex レビュー
-    // 指摘・イシュー #2202 PR #2325）。
+    // 過多（release でも余剰を黙って捨てず検出する）。
     let too_long: Vec<f32> = vec![0.0f32; expected + 1];
     assert!(to_row_tokens(&too_long, n).is_err());
 
-    // 不足（従来は index out of bounds で panic していた）。
+    // 不足（panic せず `Err` を返す）。
     let too_short: Vec<f32> = vec![0.0f32; expected - 1];
     assert!(to_row_tokens(&too_short, n).is_err());
 }
@@ -328,8 +325,7 @@ fn to_row_tokens_rejects_length_mismatch() {
 #[test]
 fn synthetic_cifar10_rejects_element_count_overflow() {
     // n * IMG_C * IMG_H * IMG_W が usize をオーバーフローする n を渡すと
-    // `InvalidArgument` を返す（Codex レビュー指摘・イシュー #2202
-    // PR #2325）。
+    // `InvalidArgument` を返す。
     let huge_n = usize::MAX / (IMG_C * IMG_H * IMG_W) + 1;
     let mut rng = SplitMix64(1);
     let mut src = || rng.next_u64();
@@ -337,9 +333,8 @@ fn synthetic_cifar10_rejects_element_count_overflow() {
 }
 
 // ---------------------------------------------------------------------
-// reference_module.rs の入力契約検証（イシュー #2202 PR #2325 レビュー
-// 指摘の横展開。`resnet.rs`・`main.rs` の取り込み元に依存しない
-// `reference_module` 単体の契約検証のため、共有ファイルの契約検証を
+// reference_module.rs の入力契約検証（`resnet.rs`・`main.rs` の取り込み元に
+// 依存しない `reference_module` 単体の契約検証のため、共有ファイルの契約検証を
 // 一箇所に集める `to_row_tokens` と同じ方針でここに置く）。
 // ---------------------------------------------------------------------
 
@@ -395,8 +390,7 @@ fn sub_tensor_f32_and_i32_reject_start_plus_len_overflow() {
     use reference_module::{sub_tensor_f32, sub_tensor_i32};
 
     // start・len がいずれも usize::MAX 近傍で、素の `+` では usize を
-    // オーバーフローして本来の境界検査（> n）を素通りしうる組合せ
-    // （Codex レビュー指摘・イシュー #2202 PR #2325）。
+    // オーバーフローして本来の境界検査（> n）を素通りしうる組合せ。
     let x = image_tensor(vec![0.0f32; 4 * IMG_C * IMG_H * IMG_W], 4);
     assert!(matches!(
         sub_tensor_f32(&x, usize::MAX - 1, 2),
@@ -413,8 +407,7 @@ fn sub_tensor_f32_and_i32_reject_start_plus_len_overflow() {
 /// `ReferenceModule::forward` が要素数は一致するが shape が異なる
 /// logits（`[1, len*num_classes]`）を返す偽モデル（`accuracy` の shape
 /// 完全一致検査を、要素数一致だけでは検出できないケースとして再現する
-/// ためのテスト専用 fixture。Codex レビュー指摘・イシュー #2202
-/// PR #2325）。`training` は実フィールドとして保持する（`accuracy` が
+/// ためのテスト専用 fixture）。`training` は実フィールドとして保持する（`accuracy` が
 /// エラー経路でも呼び出し前のモードへ正しく復元することを検証する
 /// ため。ダミーの no-op `set_training` では検証できない）。
 struct FlatLogitsModel {
@@ -465,7 +458,7 @@ fn accuracy_rejects_logits_shape_mismatch_with_matching_element_count() {
         Err(AutodiffError::InvalidArgument(_))
     ));
     // エラー経路でも accuracy 呼び出し前のモード（train）へ復元される
-    // ことを検証する（Codex レビュー指摘・イシュー #2202 PR #2325）。
+    // ことを検証する。
     assert!(
         ReferenceModule::is_training(&model),
         "accuracy のエラー経路後も呼び出し前の training モードへ復元される契約"
@@ -535,7 +528,7 @@ fn resnet_train_step_forces_train_mode() {
     // `train_step` は `Trainable`（pub trait）のメソッドとして
     // `fit_epochs` の内部ループを経由せず直接呼び出せる。eval モードの
     // モデルへ直接呼んでも、冒頭で train モードへ強制されることを
-    // 検証する（Codex レビュー指摘・イシュー #2202 PR #2325）。
+    // 検証する。
     let mut model = ResNet::new(8, 4, NUM_CLASSES, 0x1234_0006).unwrap();
     ReferenceModule::set_training(&mut model, false);
     assert!(!ReferenceModule::is_training(&model));
@@ -588,8 +581,7 @@ fn resnet_synthetic_cifar10_ten_epochs_reaches_50_percent_accuracy() {
 
     let mut model = ResNet::new(8, 4, NUM_CLASSES, 0xD00D_D00D).unwrap();
     // 学習前の predict 疎通確認（main.rs run_resnet と同じ手順。
-    // `predict_in_eval` で BatchNorm running stats の汚染を防ぐ。
-    // Codex レビュー指摘・イシュー #2202 PR #2325）。
+    // `predict_in_eval` で BatchNorm running stats の汚染を防ぐ）。
     let sample_batch = sub_tensor_f32(&x_train, 0, BATCH_SIZE).unwrap();
     let sample_pred = predict_in_eval(&mut model, &sample_batch).unwrap();
     assert_eq!(sample_pred.shape(), &[BATCH_SIZE, NUM_CLASSES]);

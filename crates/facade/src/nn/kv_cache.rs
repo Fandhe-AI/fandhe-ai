@@ -2,7 +2,6 @@
 //! `StatefulAttention`）を facade へ再エクスポートする**純再エクスポート
 //! モジュール**（`crate::nn::rnn` と同型。facade 独自の型・関数は持ち込まない）。
 //!
-//! イシュー #2579（親 #2499 のルート一括承認〈2026-10-04〉・#2577／#2579 の承認記録）。
 //! 公開形の正は `docs/kv-cache-design.md` §11.4（P1〜P4）。再エクスポートするのは
 //! `KvCache`・`StatefulAttention`・`MultiheadAttentionConfig` の 3 名のみ。
 //!
@@ -22,11 +21,11 @@
 //! （`MultiheadAttention` 型を facade が公開しないための入口）を使う。
 //!
 //! 外部の `KvCache` を進める版として [`crate::Tape::stateful_attention_forward_with_cache`]
-//! も提供する（イシュー #3096。`docs/facade-speculative-decoding-batching-design.md` §19.4）。
+//! も提供する（`docs/facade-speculative-decoding-batching-design.md` §19.4）。
 //! 内部キャッシュ版は `sa` 自身のキャッシュを進め（`&mut sa`）、外部キャッシュ版は
 //! `&sa` と `&mut KvCache` を受けて `sa` の内部キャッシュに触れない。
 //! `AutoregressiveModel::forward_step` の中で `caches[i]` を進める用途は後者を使う。
-//! `KvCache` の公開メソッド追加は `valid_len` の 1 件だけ（#3105・同 §21.5）で、
+//! `KvCache` の公開メソッド追加は `valid_len` の 1 件だけ（同 §21.5）で、
 //! 巻き戻しフックは公開しない（同 §19.9）。
 //!
 //! 公開しないもの: `MultiheadAttention`・`MultiheadAttentionVars`・`forward_with_cache`。
@@ -37,7 +36,7 @@
 //!   メソッドとして残る（`docs/kv-cache-design.md` §11.4 P2 の残課題）
 //! - self-attention 限定で、`batch_first=true`・`kdim = vdim = embed_dim` のみ対応する
 //!   （それ以外の config は `from_config` が `InvalidArgument` で拒否する）
-//! - padding 付き（可変長）キャッシュは crate 内部（#3106 の束ねる経路）だけが作る。公開面で
+//! - padding 付き（可変長）キャッシュは crate 内部だけが作る。公開面で
 //!   使えるのは `valid_len` の参照だけで、任意の mask・`Tensor` を入れる経路はない（§21.4）
 //! - 過去ステップへ勾配は流れない（キャッシュは勾配なしの葉。現ステップの射影
 //!   パラメータへは流れる）。decode ループでは `Tape` の再作成か reset を推奨する
@@ -92,7 +91,7 @@
 //! assert_eq!(other.seq_len(), 0);
 //! ```
 //!
-//! # デバイス常駐ページ化キャッシュ（K-3。イシュー #3112）
+//! # デバイス常駐ページ化キャッシュ（K-3）
 //!
 //! 入口は [`crate::Tape::new_paged_kv_cache`]（構築）と
 //! [`crate::Tape::paged_attention_forward`]（追記＋attention＋`out_proj`）。どちらも
