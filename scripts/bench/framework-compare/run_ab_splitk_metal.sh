@@ -221,8 +221,7 @@ fandhe_ai_source_desc() {
 # env_info に記録する」方針を、`gate-splitk-ab-<label>.log`／
 # `uptime-splitk-ab-<label>.log` の記録先で満たす
 # （`run_ab_readout_metal.sh` の `record_only` モードと同型。専有ゲート
-# の `exclusive` モードは本スクリプトでは実装しない — 旧 `run_ab_
-# splitk_metal.sh` も専有ゲートを要求しない前提のため、必要になれば
+# の `exclusive` モードは本スクリプトでは実装しない。必要になれば
 # `run_ab_readout_metal.sh` から `wait_for_exclusive_gate` を移植する）。
 load1_now() {
   local raw parsed
@@ -329,10 +328,9 @@ if [[ "$SOURCE_DESC" != "path:${AB_PATCH_FACADE_PATH}" ]]; then
 fi
 
 # 抽出した成果物パスを、以後の全参照（sha256・ドライラン・run_gemm／
-# run_train・`--phases`）が使う既知の固定パスへコピーする（旧 splitk
-# スクリプトの before/after コピーと同型。ビルド成果物パス自体を都度
-# jq で再取得せずに済み、計測中のバイナリ入れ替え検出〈`verify_binary`〉
-# の対象を単純化する）。
+# run_train・`--phases`）が使う既知の固定パスへコピーする（ビルド成果物
+# パス自体を都度 jq で再取得せずに済み、計測中のバイナリ入れ替え検出
+# 〈`verify_binary`〉の対象を単純化する）。
 mkdir -p target/release
 if ! cp "$BUILT_EXE" target/release/bench-fandhe-splitk-toggle; then
   echo "error: cp '$BUILT_EXE' target/release/bench-fandhe-splitk-toggle に失敗した" >&2

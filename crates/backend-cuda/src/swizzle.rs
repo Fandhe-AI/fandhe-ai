@@ -500,9 +500,7 @@ mod tests {
     fn should_apply_swizzle_rejects_shapes_with_k_below_measured_point() {
         // 具体例: M=N=4096, K=8。
         assert!(!should_apply_swizzle(4096, 4096, 64, 32, 8));
-        // 従来 (m,n,k)=(4096,4096,32) の bit 一致検証で使っていた
-        // 省メモリ用 k=32 も、K ガード追加後は未適用になる
-        // （`gemm_mma.rs` の実機 bit 一致テスト再構成と対応）。
+        // `SWIZZLE_APPLY_MIN_K` 未満の小さい K（k=32）も未適用になる。
         assert!(!should_apply_swizzle(4096, 4096, 64, 32, 32));
         // SWIZZLE_APPLY_MIN_K ちょうど 1 個未満。
         assert!(!should_apply_swizzle(
