@@ -4,6 +4,7 @@
 - report <sample.txt[.gz]>...: 匿名化済みの全スレッドのコールツリーを読み、busy 標本の構成比・
   メインスレッドの内訳・呼び出し元別の標本数を出す。パーサの自己検査として、コールツリーから
   求めた葉の標本数を `sample` 自身の「Sort by top of stack」表と突き合わせる。
+- table <sample_*.txt.gz>...: (リビジョン, device) ごとに主な指標の中央値と min–max を表で出す。
 - legacy <sample_top.txt>...: トップ・オブ・スタック表だけのファイル（#4701 の保存形）から
   busy 標本と構成比を出す。
 - 待機標本の除外規則は WAIT_EXACT・WAIT_SUBSTR（下記）。手順の正は
@@ -296,7 +297,7 @@ def report(path):
         if s <= 0:
             continue
         phase = "backward" if has_ancestor(n, "13backward_impl") else "forward"
-        via = "gemm_batched" if has_ancestor(n, "12gemm_batched") else "-"
+        via = "gemm_batched" if has_ancestor(n, "gemm_batched") else "-"
         caller = fandhe_chain(n, 1, skip=("10contiguous",))
         key = (phase, via, caller)
         groups[key] = groups.get(key, 0) + s
@@ -322,7 +323,74 @@ def report(path):
     incl("waitUntilCompleted（包含）", lambda n: "waitUntilCompleted" in n.sym)
     incl("materialize_fallible（包含・Var::max 配下）", lambda n: "materialize_fallible" in n.sym, within="3Var3max")
     incl("im2col/col2im（包含）", lambda n: "im2col" in n.sym or "col2im" in n.sym)
+    incl("memmove（包含）", lambda n: n.sym == "_platform_memmove")
     print()
+
+
+def metrics(path):
+    """table モード用の指標（割合は %）。report と同じ規則で数える。"""
+    threads, _ = parse_sample(path)
+    allleaf = {}
+    for _, root in threads:
+        for k, v in leaf_counts(root).items():
+            allleaf[k] = allleaf.get(k, 0) + v
+    total, cats, _ = busy_breakdown(allleaf)
+    m = {"busy": total}
+    for c in CATS:
+        m[f"busy:{c}"] = 100.0 * cats[c] / total if total else 0.0
+    main = next((r for h, r in threads if "com.apple.main-thread" in h), None)
+    if main is None:
+        return m
+    n = main.count
+    m["main"] = n
+    ml = leaf_counts(main)
+    m["main:wait"] = 100.0 * sum(v for k, v in ml.items() if is_wait(k[0])) / n
+    m["main:contiguous"] = 100.0 * sum(v for k, v in ml.items() if category(*k) == "contiguous") / n
+    m["main:memmove/bzero/memset"] = 100.0 * sum(
+        v for k, v in ml.items() if category(*k) == "memmove/bzero/memset") / n
+    g = {"bwd gemm_batched": 0, "bwd other": 0, "fwd gemm_batched": 0, "fwd other": 0}
+    for node in walk(main):
+        if node.parent is None or category(node.sym, node.lib) != "contiguous":
+            continue
+        sc = node.self_count()
+        if sc > 0:
+            ph = "bwd" if has_ancestor(node, "13backward_impl") else "fwd"
+            via = "gemm_batched" if has_ancestor(node, "gemm_batched") else "other"
+            g[f"{ph} {via}"] += sc
+    for k, v in g.items():
+        m[f"main:contiguous {k}"] = 100.0 * v / n
+    for label, pred in (("waitUntilCompleted", lambda x: "waitUntilCompleted" in x.sym),
+                        ("im2col/col2im", lambda x: "im2col" in x.sym or "col2im" in x.sym)):
+        m[f"main:{label}(incl)"] = 100.0 * sum(x.count for x in outermost(main, pred)) / n
+    mf = [x for x in outermost(main, lambda x: "materialize_fallible" in x.sym) if has_ancestor(x, "3Var3max")]
+    m["main:Var::max materialize(incl)"] = 100.0 * sum(x.count for x in mf) / n
+    return m
+
+
+def table(paths):
+    """ファイル名の _<回> を除いた組ごとに、指標の中央値と min–max を出す。"""
+    groups = {}
+    for p in paths:
+        key = re.sub(r"_\d+\.txt(\.gz)?$", "", p.split("/")[-1]).replace("sample_", "")
+        groups.setdefault(key, []).append(metrics(p))
+    keys = []
+    for ms in groups.values():
+        for m in ms:
+            keys += [k for k in m if k not in keys]
+    names = list(groups)
+    print("| 指標 | " + " | ".join(f"{g}（n={len(groups[g])}）" for g in names) + " |")
+    print("| --- |" + " --- |" * len(names))
+    for k in keys:
+        cells = []
+        for g in names:
+            vals = sorted(m[k] for m in groups[g] if k in m)
+            if not vals:
+                cells.append("-")
+                continue
+            med = vals[len(vals) // 2] if len(vals) % 2 else (vals[len(vals) // 2 - 1] + vals[len(vals) // 2]) / 2
+            fmt = (lambda v: f"{v:.0f}") if k in ("busy", "main") else (lambda v: f"{v:.1f}")
+            cells.append(f"{fmt(med)}（{fmt(vals[0])}–{fmt(vals[-1])}）")
+        print(f"| {k} | " + " | ".join(cells) + " |")
 
 
 def legacy(path):
@@ -344,9 +412,12 @@ def legacy(path):
 
 
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("report", "legacy"):
+    if len(argv) < 3 or argv[1] not in ("report", "legacy", "table"):
         print(__doc__, file=sys.stderr)
         return 2
+    if argv[1] == "table":
+        table(argv[2:])
+        return 0
     for p in argv[2:]:
         (report if argv[1] == "report" else legacy)(p)
     return 0
