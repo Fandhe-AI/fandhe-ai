@@ -1,0 +1,84 @@
+# recheck-da974e00-T256
+## cpu  T=256  rounds=5
+層 0: 233.6 ms（231.5–235.2）
+hard: all_finite・pad_row_zero=True loss_first=[2.2082286]
+層 A: 区間の和 234.9 ms（層 0 比 +0.5%）
+  backward（全体）                         132.1 ms   56.6%
+  順伝播 conv1d（k=3/5/7 の合計）               64.8 ms   27.8%
+  順伝播 relu＋マスク＋max（3 本）                 22.1 ms    9.5%
+  順伝播 embedding                         15.3 ms    6.6%
+  順伝播 linear / dropout / cat / loss      0.2 ms    0.1%
+  AdamW 更新                               0.2 ms    0.1%
+  データ準備・tape 作成・葉登録・勾配読み出し               0.0 ms    0.0%
+層 B（ms・順/逆）:
+  embedding         15.4    25.3
+  conv1d_k3         15.6    25.4
+  conv1d_k5         19.0    29.6
+  conv1d_k7         22.6    36.8
+  relu_mask_max      7.6     3.6
+  cat3               0.1     0.0
+  linear             0.0     0.1
+  conv1d 逆伝播の和 91.9 ms（層 0 比 39.3%）
+## metal  T=256  rounds=5
+層 0: 169.5 ms（168.5–170.3）
+hard: all_finite・pad_row_zero=True loss_first=[2.2082286]
+層 A: 区間の和 169.9 ms（層 0 比 +0.3%）
+  backward（全体）                         111.2 ms   65.6%
+  順伝播 conv1d（k=3/5/7 の合計）               39.4 ms   23.2%
+  順伝播 relu＋マスク＋max（3 本）                 14.0 ms    8.2%
+  順伝播 embedding                          4.3 ms    2.5%
+  順伝播 linear / dropout / cat / loss      0.8 ms    0.5%
+  AdamW 更新                               0.2 ms    0.1%
+  データ準備・tape 作成・葉登録・勾配読み出し               0.1 ms    0.0%
+層 B（ms・順/逆）:
+  embedding          4.2    22.4
+  conv1d_k3          8.5    18.9
+  conv1d_k5         10.9    24.4
+  conv1d_k7         13.2    29.2
+  relu_mask_max      5.1     3.8
+  cat3               0.1     0.0
+  linear             0.4     0.4
+  conv1d 逆伝播の和 72.6 ms（層 0 比 42.8%）
+
+# after-821b9ef5-T256
+## cpu  T=256  rounds=5
+層 0: 217.5 ms（206.5–220.4）
+hard: all_finite・pad_row_zero=True loss_first=[2.2082286]
+層 A: 区間の和 216.6 ms（層 0 比 -0.5%）
+  backward（全体）                         110.9 ms   51.0%
+  順伝播 conv1d（k=3/5/7 の合計）               66.4 ms   30.5%
+  順伝播 relu＋マスク＋max（3 本）                 22.7 ms   10.4%
+  順伝播 embedding                         15.9 ms    7.3%
+  順伝播 linear / dropout / cat / loss      0.2 ms    0.1%
+  AdamW 更新                               0.2 ms    0.1%
+  データ準備・tape 作成・葉登録・勾配読み出し               0.0 ms    0.0%
+層 B（ms・順/逆）:
+  embedding         15.3     0.3
+  conv1d_k3         15.6    25.6
+  conv1d_k5         19.1    29.7
+  conv1d_k7         22.6    36.9
+  relu_mask_max      7.8     4.0
+  cat3               0.1     0.0
+  linear             0.0     0.1
+  conv1d 逆伝播の和 92.2 ms（層 0 比 42.4%）
+## metal  T=256  rounds=5
+層 0: 155.1 ms（154.3–156.0）
+hard: all_finite・pad_row_zero=True loss_first=[2.2082286]
+層 A: 区間の和 155.9 ms（層 0 比 +0.5%）
+  backward（全体）                          93.0 ms   59.9%
+  順伝播 conv1d（k=3/5/7 の合計）               40.1 ms   25.8%
+  順伝播 relu＋マスク＋max（3 本）                 16.8 ms   10.8%
+  順伝播 embedding                          4.4 ms    2.8%
+  順伝播 linear / dropout / cat / loss      1.5 ms    0.9%
+  AdamW 更新                               0.2 ms    0.1%
+  データ準備・tape 作成・葉登録・勾配読み出し               0.1 ms    0.1%
+層 B（ms・順/逆）:
+  embedding          4.3     4.4
+  conv1d_k3          8.5    19.1
+  conv1d_k5         10.9    24.4
+  conv1d_k7         13.2    29.2
+  relu_mask_max      5.1     3.8
+  cat3               0.1     0.0
+  linear             0.4     0.4
+  conv1d 逆伝播の和 72.7 ms（層 0 比 46.9%）
+

@@ -1,0 +1,22 @@
+embedding 逆伝播の改善後の測り直し（イシュー #4839）の手順。計測前に固定する。
+基本の手順・規則は docs/perf/logs/train-c3-breakdown-4701/sample/PROCEDURE.txt（#4833）と RULE.txt に従い、差分だけを書く。
+
+リビジョン:
+- 改善後: 821b9ef5（origin/main。#4841 の CPU 専用経路と #4842 の Metal CSR カーネルを含む）。crates は計測ブランチと同一。
+- 確認の測り直し: da974e005（§9 の改善後。同日・同機で §9 の記録値と再現するかを見る）。
+- スクリプト（ランナー・ゲート・取得）は両方とも計測ブランチの scripts/ を使う。ソースは git archive で送り、展開先は 計測用ユーザーのホーム直下の .noindex ディレクトリ 2 つ。
+
+機体・条件: Apple M4（Mac mini）・系列長 T=256・batch 64・層 0/A/B。M4 Max は測らない。
+
+1. round ゲート（差分）: run_breakdown_train_c3_fixed_t_4833.sh を C3_ROUND_GATE=1 で起動し、各 round の前後に
+   ps_gate_c3_4833.sh を通す（gate_rounds.log）。当たれば終了コード 5 で中断し DONE を書かない。
+   これに加え、各ランナー実行・各 sample 取得の前後にも外側から ps ゲートを通す。
+2. 順序: Metal 実機テスト → 確認の測り直し（da974e005）→ 改善後（821b9ef5）→ sample（cpu, metal の順で 3 巡）。
+3. Spotlight: 展開先は .noindex。ゲートログの %CPU 上位に mds_stores・mdworker_shared が 5% 以上で残らなくなるまで待つ（上限 20 分、超えたら中断）。
+4. steps: ceil(32 s / 改善後の層 0 の step 中央値)。steps.txt に残す。窓が足りず終了コード 4 の回は取り直し、回数を記録する。
+5. 中断条件: ゲート発火・hard 条件（all_finite・pad_row_zero）不成立・loss の不一致（最初 2.2082286・層 0 の最後 2.2040832 が §9 と同値でない）・
+   Metal 実機テストの失敗・ssh 不達・Spotlight が収まらない。他ジョブは止めない・kill しない。自分が起動したプロセスだけを片付ける。
+6. 新しい経路の証拠: Metal は sample の木で逆伝播配下の scatter 待ちが消えるか減ること、embedding_backward 系のフレームが現れること。
+   CPU は embedding_backward の専用経路が現れること。
+7. 匿名化: ユーザー名・ホスト名・ホーム配下の絶対パス・内部アドレス・他ユーザー名を伏せ、grep で 0 件を確かめる。
+8. 集計: summarize_breakdown_c3_4833.py・aggregate_sample_c3_4833.py report/table（スクリプトは変えない）。

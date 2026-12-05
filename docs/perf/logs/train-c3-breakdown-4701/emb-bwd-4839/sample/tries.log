@@ -1,0 +1,6 @@
+cpu 1 try=0 rc=0
+metal 1 try=0 rc=0
+cpu 2 try=0 rc=0
+metal 2 try=0 rc=0
+cpu 3 try=0 rc=0
+metal 3 try=0 rc=0

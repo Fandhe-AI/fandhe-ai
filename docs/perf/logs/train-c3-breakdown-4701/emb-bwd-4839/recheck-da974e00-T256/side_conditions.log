@@ -1,0 +1,90 @@
+== round1 pre 15:51:10
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.2 /usr/libexec/opendirectoryd
+  1.9 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.4 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  0.9 /usr/sbin/bluetoothd
+  0.9 /usr/libexec/sharingd
+== round1 post 15:52:19
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.5 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+  0.9 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.7 /usr/sbin/bluetoothd
+  0.7 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  0.6 /usr/libexec/sharingd
+== round2 pre 15:53:19
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  4.8 /usr/sbin/cfprefsd
+  3.5 /usr/sbin/bluetoothd
+  1.9 /usr/libexec/opendirectoryd
+  1.7 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+  1.3 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+== round2 post 15:54:28
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  4.6 /usr/sbin/cfprefsd
+  3.1 /usr/sbin/bluetoothd
+  1.0 /usr/libexec/trustd
+  0.7 /usr/libexec/sharingd
+  0.7 /System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Resources/backgroundtaskmanagementd
+== round3 pre 15:55:28
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.4 /usr/libexec/opendirectoryd
+  1.4 /usr/sbin/bluetoothd
+  1.0 /usr/sbin/cfprefsd
+  1.0 /usr/libexec/runningboardd
+  1.0 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+== round3 post 15:56:37
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.8 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.7 /usr/libexec/sharingd
+  0.7 /usr/libexec/airportd
+  0.6 /usr/sbin/mDNSResponder
+  0.6 /usr/sbin/bluetoothd
+== round4 pre 15:57:38
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.0 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  1.8 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.8 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+  1.6 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  1.2 /usr/sbin/bluetoothd
+== round4 post 15:58:47
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.0 /usr/libexec/trustd
+  1.9 /System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Resources/backgroundtaskmanagementd
+  1.7 /usr/sbin/cfprefsd
+  1.4 /usr/libexec/smd
+  1.2 /usr/sbin/bluetoothd
+== round5 pre 15:59:47
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  7.8 /usr/sbin/bluetoothd
+  3.3 /usr/sbin/cfprefsd
+  1.3 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  1.2 /usr/libexec/searchpartyuseragent
+  1.1 /usr/libexec/airportd
+== round5 post 16:00:56
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  0.6 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+  0.4 /usr/libexec/sharingd
+  0.4 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.3 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  0.2 bash

@@ -1,0 +1,11 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/embedding_backward_csr_parity.rs (target/release/build/fandhe-ai-backend-metal/998479b6426055ba/out/embedding_backward_csr_parity-998479b6426055ba)
+
+running 4 tests
+test edge_shapes_and_errors_do_not_panic ... ok
+test special_values_match_cpu ... ok
+test embedding_tape_backward_matches_cpu_tape ... ok
+test duplicates_padding_and_c3_shape_match_cpu ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
