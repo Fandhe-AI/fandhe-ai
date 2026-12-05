@@ -14,7 +14,7 @@
 //! 7. `gemm_batched_fp32_strict` が `gemm_batched` と bit 同一になること（Metal は TF32 の概念を持たない）。
 //! 8. split-K 実行時トグル（`crate::split_k_runtime`）の on/off で出力が変わらないこと
 //!    （本経路は `dispatch_auto` を経由しないため split-K に非到達）。
-//! 9. VJP と同型の転置 view 入力（`transpose(1, 2)` 後の rank 3 view）でも正規化されて結果が一致すること。
+//! 9. VJP と同型の転置 view 入力（`transpose(1, 2)` 後の rank 3 view）でも結果が一致すること。
 //!
 //! macOS 実機（Apple Silicon）でのみコンパイル・実行する（`#![cfg(target_os = "macos")]`・`#[ignore]`）。
 //!
@@ -352,7 +352,7 @@ fn gemm_batched_output_unaffected_by_split_k_runtime_toggle() {
 
 /// (T10) VJP と同型の転置 view 入力（`transpose(1, 2)` 後の rank 3
 /// view。`autodiff::grad::matmul_vjp` の `transpose_last2` が渡す形状と
-/// 同型）でも `normalize_batched_operand` が正しく再パックし、CPU 参照
+/// 同型）でも view のまま GPU へ渡され（イシュー #4824）、CPU 参照
 /// 実装と一致することを確認する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
