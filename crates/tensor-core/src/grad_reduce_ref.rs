@@ -59,10 +59,14 @@ pub fn reduce_axes_to_target_f64(
     let mut cur_shape = g_shape.to_vec();
     for axis in 0..cur_shape.len() {
         if padded_target.get(axis).copied() == Some(1) && cur_shape[axis] != 1 {
-            let outer: usize = cur_shape[..axis].iter().product();
             let axis_len = cur_shape[axis];
-            let inner: usize = cur_shape[axis + 1..].iter().product();
-            let mut reduced = vec![0f64; outer * inner];
+            let prod = |s: &[usize]| s.iter().try_fold(1usize, |a, &d| a.checked_mul(d));
+            let outer = prod(&cur_shape[..axis]).ok_or(ShapeError::ElementCountOverflow)?;
+            let inner = prod(&cur_shape[axis + 1..]).ok_or(ShapeError::ElementCountOverflow)?;
+            let out_len = outer
+                .checked_mul(inner)
+                .ok_or(ShapeError::ElementCountOverflow)?;
+            let mut reduced = vec![0f64; out_len];
             for o in 0..outer {
                 for a in 0..axis_len {
                     for i in 0..inner {
@@ -121,7 +125,8 @@ pub fn bias_grad_channels_f64(
             actual: data.len(),
         });
     }
-    if n * p == 1 {
+    let rows = n.checked_mul(p).ok_or(ShapeError::ElementCountOverflow)?;
+    if rows == 1 {
         return Ok(data.to_vec());
     }
     let mut acc = vec![0f64; c];
@@ -227,6 +232,8 @@ mod tests {
     fn channels_reject_bad_input() {
         assert!(bias_grad_channels_f64(&[0.0; 3], 1, 2, 2).is_err());
         assert!(bias_grad_channels_f64(&[], usize::MAX, 2, 2).is_err());
+        assert!(bias_grad_channels_f64(&[], usize::MAX, 0, 2).is_err());
+        assert!(reduce_axes_to_target_f64(&[], &[0, usize::MAX, 2], &[1, usize::MAX, 2]).is_err());
     }
 
     #[test]
