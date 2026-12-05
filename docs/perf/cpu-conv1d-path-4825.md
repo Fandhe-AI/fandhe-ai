@@ -29,4 +29,13 @@
   - 注意: 改善後の測定は #4824・#4825・#4826 をまとめて入れた状態で、PR ごとの寄与は分離していない。
   - 受け入れ条件 3（既存の CPU 数値一致テスト）は PR #4831 の CI（Linux の `cargo test`）で通過。Mac 実機では CPU のテストを流していない。
 - `Op::Conv2d` の d_bias の `permute().contiguous()`、`Var::conv1d` の入力 `contiguous()` の重複、`Tensor::contiguous` の汎用高速化は影響が全バックエンドに及ぶため扱っていない。
-- `im2col.rs` の rayon 並列化は `determinism_inventory` の allowlist（決定性の棚卸し）が要るため入れていない。
+- `im2col.rs` の rayon 並列化は #4849 で入れた（下記「N 方向並列化の計測」）。
+
+## N 方向並列化の計測（#4849）
+
+- 実装: contiguous 経路の `im2col`／`col2im` を N 方向（`par_chunks_mut`）で並列化。各出力要素の書き手は 1 チャンクだけで、`col2im` の `(kh, kw)` row-major `f64` 逐次加算は不変。スレッド数に依らず bit 一致（`im2col.rs` の `parallel_matches_serial_bitwise`）。
+- 閾値: `N >= 2` かつ仕事量 `>= 1 << 17`（im2col は出力要素数、col2im は出力要素数 × 窓サイズ）。`elementwise.rs` の閾値（`1 << 15`）より大きくしたのは、窓サイズ倍の仕事を持つ col2im と、メモリ律速の im2col の双方で小形状の後退を避けるため。小形状の交差点の精密な掃引は行っていない（参考値）。
+- 計測（Linux 10 コア・共有機で雑音大・C3 形 N=64・Cin=64・L=256・`conv1d_cpu_path_stage_timings`・`RAYON_NUM_THREADS=1` が従来の逐次相当）:
+  - col2im: 1 スレッド 17〜37 ms → 既定 5〜23 ms（k=5 で 26 → 6〜12 ms）。
+  - im2col: 1 スレッド 10〜35 ms → 既定 3〜17 ms。
+  - 合計は GEMM の rayon と競合し run ごとの揺れが大きく、有意な比較にならなかった。
