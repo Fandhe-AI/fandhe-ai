@@ -266,6 +266,131 @@ fn gemm_into_slice(
     Ok(())
 }
 
+/// バッチ GEMM の 1 オペランドを実体化せずに指す view（batch 軸の broadcast と末尾 2 軸の転置を許す）。
+struct BatchedOperand {
+    /// 参照先 storage（view 判定に失敗したときは正規化済みの実体）。
+    tensor: Tensor<f32>,
+    /// 出力 batch 軸ごとの要素 stride（broadcast 軸は 0）。
+    batch_strides: Vec<usize>,
+    /// 末尾 2 軸が転置格納（論理 `[rows, cols]` の実体が `[cols, rows]` 行優先）。
+    transposed: bool,
+}
+
+impl BatchedOperand {
+    /// 実体化せずに指せない（一般 stride・負 stride 等）ときは `None`。
+    fn view(t: &Tensor<f32>, batch_shape: &[usize], rows: usize, cols: usize) -> Option<Self> {
+        let rank = t.rank();
+        if rank < 2 || t.shape()[rank - 2..] != [rows, cols] || rows == 0 || cols == 0 {
+            return None;
+        }
+        let tb = &t.shape()[..rank - 2];
+        if tb.len() > batch_shape.len() {
+            return None;
+        }
+        let st = t.strides();
+        if st.iter().any(|&s| s < 0) {
+            return None;
+        }
+        let (s_r, s_c) = (st[rank - 2], st[rank - 1]);
+        let transposed = if s_r == cols as isize && s_c == 1 {
+            false
+        } else if s_r == 1 && s_c == rows as isize {
+            true
+        } else {
+            return None;
+        };
+        let lead = batch_shape.len() - tb.len();
+        let mut batch_strides = vec![0usize; batch_shape.len()];
+        for (i, &d) in tb.iter().enumerate() {
+            if d == batch_shape[lead + i] {
+                batch_strides[lead + i] = if d == 1 { 0 } else { st[i] as usize };
+            } else if d != 1 {
+                return None;
+            }
+        }
+        t.as_view_slice()?;
+        Some(Self {
+            tensor: t.clone(),
+            batch_strides,
+            transposed,
+        })
+    }
+
+    /// 実体化経路（従来の `normalize_batched_operand`）。`[B, rows, cols]` 行優先になる。
+    fn materialized(
+        t: &Tensor<f32>,
+        batch_shape: &[usize],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, BackendError> {
+        GEMM_HOST_REPACK_COUNT.with(|c| c.set(c.get() + 1));
+        let tensor = fandhe_ai_tensor_core::normalize_batched_operand(t, batch_shape, rows, cols)?;
+        Ok(Self {
+            tensor,
+            batch_strides: vec![rows * cols],
+            transposed: false,
+        })
+    }
+
+    /// 平坦化 batch 添字 `i` の行列を `rows*cols` 要素のスライスで返す。範囲外は fail-safe で `None`。
+    fn matrix(&self, i: usize, batch_shape: &[usize], len: usize) -> Option<&[f32]> {
+        let data = self.tensor.as_view_slice()?;
+        let mut rem = i;
+        let mut off = 0usize;
+        if self.batch_strides.len() == 1 && batch_shape.len() != 1 {
+            off = i.checked_mul(self.batch_strides[0])?;
+        } else {
+            for (axis, &d) in batch_shape.iter().enumerate().rev() {
+                off = off.checked_add((rem % d).checked_mul(self.batch_strides[axis])?)?;
+                rem /= d;
+            }
+        }
+        data.get(off..off.checked_add(len)?)
+    }
+}
+
+/// `a`・`b`（batch 軸は出力 batch 軸へ broadcast 可）の各バッチを `out`（ゼロ初期化済み・`B*m*n`）へ書く。
+/// broadcast と転置 view は実体化せず NN／NT／TN を選ぶ。TT と一般 stride は従来どおり実体化する。
+fn gemm_batched_into(
+    a: &Tensor<f32>,
+    b: &Tensor<f32>,
+    batch_shape: &[usize],
+    (m, k, n): (usize, usize, usize),
+    out: &mut [f32],
+) -> Result<(), BackendError> {
+    let batch_len: usize = batch_shape.iter().product();
+    let mut av = match BatchedOperand::view(a, batch_shape, m, k) {
+        Some(v) => v,
+        None => BatchedOperand::materialized(a, batch_shape, m, k)?,
+    };
+    let bv = match BatchedOperand::view(b, batch_shape, k, n) {
+        Some(v) => v,
+        None => BatchedOperand::materialized(b, batch_shape, k, n)?,
+    };
+    if av.transposed && bv.transposed {
+        av = BatchedOperand::materialized(a, batch_shape, m, k)?;
+    }
+    let mn = m * n;
+    let fail = |what: &str| gemm_contiguity_fail_safe(format!("gemm_batched: {what} out of range"));
+    for i in 0..batch_len {
+        let a_i = av
+            .matrix(i, batch_shape, m * k)
+            .ok_or_else(|| fail("lhs"))?;
+        let b_i = bv
+            .matrix(i, batch_shape, k * n)
+            .ok_or_else(|| fail("rhs"))?;
+        let dst = &mut out[i * mn..(i + 1) * mn];
+        let r = match (av.transposed, bv.transposed) {
+            (false, false) => gemm_blis_parallel(a_i, b_i, dst, m, n, k),
+            (true, false) => gemm_blis_parallel_tn(a_i, b_i, dst, m, n, k),
+            (false, true) => gemm_blis_parallel_nt(a_i, b_i, dst, m, n, k),
+            (true, true) => return Err(fail("TT")),
+        };
+        r.map_err(|e| BackendError::KernelLaunchFailed(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// [`MemoryOps`] の CPU 実装（イシュー #935）。`shared_cpu_memory()`
 /// （プロセスワイド共有 `CpuMemory`）へ委譲する薄いラッパー。
 impl MemoryOps for CpuBackendOps {
@@ -837,9 +962,8 @@ impl BackendOps for CpuBackendOps {
     /// バッチ数ぶんの `Tensor` 確保・`Vec` コピーを避ける。
     ///
     /// rank 2 同士（`plan.batch_shape` が空）は [`Self::gemm`] へ直接委譲する（同一カーネル呼び出しで bit 同一）。
-    /// オペランドの正規化（broadcast・contiguous 化・`[B, rows, cols]` への reshape）は既定合成実装
-    /// （`fandhe_ai_tensor_core::backend_ops::default_gemm_batched`）と同じ規則の
-    /// [`fandhe_ai_tensor_core::normalize_batched_operand`] を再利用し、正規化ロジックを 2 重管理しない。
+    /// batch 軸の broadcast と末尾 2 軸の転置は実体化せず slice で渡す（`gemm_batched_into`）。TT と一般 stride だけ
+    /// [`fandhe_ai_tensor_core::normalize_batched_operand`] で実体化する。
     ///
     /// 出力要素数の検証は [`fandhe_ai_tensor_core::checked_gemm_batched_output_len`]
     /// （`default_gemm_batched` と共有する単一情報源）へ委譲する。要素数が `usize` に収まっても `f32` 換算の
@@ -856,13 +980,6 @@ impl BackendOps for CpuBackendOps {
         let (m, k, n) = (plan.m(), plan.k(), plan.n());
         let batch_len: usize = plan.batch_shape().iter().product();
 
-        // `mn`（バッチ 1 件あたりの要素数）はスライス幅としてループ内で直接使うため、共有ヘルパーの内部計算とは
-        // 別に checked_mul で求める（`total / batch_len` による復元は、いずれかのバッチ軸が 0 サイズで
-        // `batch_len == 0` になりうるため 0 除算パニックになる）。
-        let mn = m
-            .checked_mul(n)
-            .ok_or(ShapeError::ElementCountOverflow)
-            .map_err(BackendError::ShapeMismatch)?;
         let total = fandhe_ai_tensor_core::checked_gemm_batched_output_len(batch_len, m, n)
             .map_err(BackendError::ShapeMismatch)?;
         // 出力要素数が 0（`m == 0` または `n == 0`）なら結果は空テンソルで確定するため、バッチループへ
@@ -873,26 +990,21 @@ impl BackendOps for CpuBackendOps {
             return Tensor::new(Vec::new(), &plan.out_shape()).map_err(BackendError::ShapeMismatch);
         }
 
-        let a_norm = fandhe_ai_tensor_core::normalize_batched_operand(a, plan.batch_shape(), m, k)?;
-        let b_norm = fandhe_ai_tensor_core::normalize_batched_operand(b, plan.batch_shape(), k, n)?;
-
         let mut out = zeroed_output(total);
-
-        for i in 0..batch_len {
-            let a_i = a_norm
-                .narrow(0, i, 1)
-                .and_then(|t| t.reshape(&[m, k]))
-                .map_err(BackendError::ShapeMismatch)?;
-            let b_i = b_norm
-                .narrow(0, i, 1)
-                .and_then(|t| t.reshape(&[k, n]))
-                .map_err(BackendError::ShapeMismatch)?;
-            let dst = &mut out[i * mn..(i + 1) * mn];
-            gemm_into_slice(&a_i, &b_i, dst, m, n, k, "gemm_batched")?;
-        }
+        gemm_batched_into(a, b, plan.batch_shape(), (m, k, n), &mut out)?;
 
         let out_shape = plan.out_shape();
         Tensor::new(out, &out_shape).map_err(BackendError::ShapeMismatch)
+    }
+
+    /// CPU は `gemm_fp32_strict` と `gemm` が同一カーネルのため [`Self::gemm_batched`] と bit 同一。
+    /// 既定合成のバッチごとの `Tensor` 確保・コピーを避けるため同じ実装へ委譲する。
+    fn gemm_batched_fp32_strict(
+        &self,
+        a: &Tensor<f32>,
+        b: &Tensor<f32>,
+    ) -> Result<Tensor<f32>, BackendError> {
+        self.gemm_batched(a, b)
     }
 
     /// [`fandhe_ai_tensor_core::BackendOps::gemm_checksum`] の CPU 実装

@@ -110,6 +110,36 @@ pub fn im2col(
         "im2col: out_shape の P 軸が conv_out_len から再計算した Hout*Wout と一致しない（契約違反）"
     );
 
+    if let Some(src) = input.as_slice() {
+        let mut out = vec![0f32; out_numel];
+        let fill_row = |row: usize, dst: &mut [f32]| {
+            let k_idx = row % k_g;
+            let ng = row / k_g;
+            let (n, g) = (ng / groups, ng % groups);
+            let kw_ = k_idx % kw_k;
+            let rest = k_idx / kw_k;
+            let kh_ = rest % kh_k;
+            let c = g * cin_g + rest / kh_k;
+            let plane = (n * (cin_g * groups) + c) * h_in * w_in;
+            for oh in 0..h_out {
+                let Some(h) = im2col_input_pos(oh, sh, kh_, dh, ph).filter(|&h| h < h_in) else {
+                    continue;
+                };
+                let in_row = &src[plane + h * w_in..plane + (h + 1) * w_in];
+                let dst_row = &mut dst[oh * w_out..(oh + 1) * w_out];
+                for (ow, slot) in dst_row.iter_mut().enumerate() {
+                    if let Some(w) = im2col_input_pos(ow, sw, kw_, dw, pw).filter(|&w| w < w_in) {
+                        *slot = in_row[w];
+                    }
+                }
+            }
+        };
+        for (row, dst) in out.chunks_mut(p).enumerate() {
+            fill_row(row, dst);
+        }
+        return Tensor::new(out, out_shape);
+    }
+
     let mut out = vec![0f32; out_numel];
     for n in 0..n_batch {
         for g in 0..groups {
@@ -178,6 +208,42 @@ pub fn col2im(
         Some(p),
         "col2im: d_col の P 軸が conv_out_len から再計算した Hout*Wout と一致しない（契約違反）"
     );
+
+    if let Some(src) = d_col.as_slice() {
+        let k_g = d_col_shape[2];
+        let mut out = vec![0f32; out_numel];
+        // 1 平面（n, c）ぶん。加算順は汎用経路と同じ (kh, kw) row-major の f64 逐次加算。
+        let fill_plane = |plane: usize, dst: &mut [f32]| {
+            let (n, c) = (plane / cin, plane % cin);
+            let g = c / cin_g.max(1);
+            let c_g = c % cin_g.max(1);
+            let base = (n * groups + g) * k_g * p;
+            for h in 0..h_in {
+                for w in 0..w_in {
+                    let mut acc: f64 = 0.0;
+                    for kh_ in 0..kh_k {
+                        let Some(oh) = col2im_out_idx(h, ph, kh_, dh, sh, h_out) else {
+                            continue;
+                        };
+                        for kw_ in 0..kw_k {
+                            let Some(ow) = col2im_out_idx(w, pw, kw_, dw, sw, w_out) else {
+                                continue;
+                            };
+                            let k_idx = (c_g * kh_k + kh_) * kw_k + kw_;
+                            let v = src.get(base + k_idx * p + oh * w_out + ow).copied();
+                            acc += f64::from(v.unwrap_or(0.0));
+                        }
+                    }
+                    dst[h * w_in + w] = acc as f32;
+                }
+            }
+        };
+        let plane_len = h_in * w_in;
+        for (plane, dst) in out.chunks_mut(plane_len).enumerate() {
+            fill_plane(plane, dst);
+        }
+        return Tensor::new(out, input_shape);
+    }
 
     let mut out = vec![0f32; out_numel];
     for n in 0..n_batch {
@@ -654,5 +720,106 @@ mod tests {
         let ones = Tensor::new(vec![1.0f32; out_shape.iter().product()], &out_shape).unwrap();
         let back = col2im3d(&ones, x.shape(), &p);
         assert!(back.is_ok());
+    }
+}
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    /// `Tensor::get` だけで書いた参照（汎用ループと同じ規則）。
+    fn ref_im2col(x: &Tensor<f32>, p: &Conv2dParams, out_shape: &[usize]) -> Vec<f32> {
+        let s = x.shape();
+        let [kh, kw] = p.kernel_size();
+        let [sh, sw] = p.stride();
+        let [ph, pw] = p.padding();
+        let [dh, dw] = p.dilation();
+        let (g, k_g, pp) = (out_shape[1], out_shape[2], out_shape[3]);
+        let cin_g = s[1] / g;
+        let w_out = conv_out_len(s[3], kw, sw, pw, dw).unwrap();
+        let mut out = vec![0f32; out_shape.iter().product()];
+        for n in 0..s[0] {
+            for gi in 0..g {
+                for ki in 0..k_g {
+                    let (kw_, kh_, cg) = (ki % kw, (ki / kw) % kh, ki / kw / kh);
+                    for pi in 0..pp {
+                        let (oh, ow) = (pi / w_out, pi % w_out);
+                        let h = im2col_input_pos(oh, sh, kh_, dh, ph);
+                        let w = im2col_input_pos(ow, sw, kw_, dw, pw);
+                        if let (Some(h), Some(w)) = (h, w)
+                            && h < s[2]
+                            && w < s[3]
+                        {
+                            out[((n * g + gi) * k_g + ki) * pp + pi] =
+                                x.get(&[n, gi * cin_g + cg, h, w]).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fast_path_matches_reference_bit_exact() {
+        // (n, cin, h, w, groups, kernel, stride, padding, dilation)
+        let cases = [
+            (
+                2usize,
+                4usize,
+                1usize,
+                9usize,
+                1usize,
+                [1usize, 3],
+                [1usize, 1],
+                [0usize, 1],
+                [1usize, 1],
+            ),
+            (2, 4, 5, 6, 2, [3, 2], [2, 1], [1, 2], [1, 2]),
+            (1, 2, 3, 3, 1, [3, 3], [1, 1], [4, 4], [1, 1]),
+            (3, 6, 1, 40, 3, [1, 5], [2, 3], [0, 2], [1, 2]),
+            (4, 8, 40, 40, 2, [3, 3], [1, 1], [1, 1], [1, 1]),
+        ];
+        for (n, cin, h, w, g, k, s, pd, d) in cases {
+            let len = n * cin * h * w;
+            let data: Vec<f32> = (0..len).map(|i| (i as f32 * 0.37).sin()).collect();
+            let x = Tensor::new(data, &[n, cin, h, w]).unwrap();
+            let params = Conv2dParams::new(k, s, pd, d, g).unwrap();
+            let out_shape = fandhe_ai_tensor_core::im2col_out_shape(x.shape(), &params).unwrap();
+            let got = im2col(&x, &params, &out_shape).unwrap();
+            let want = ref_im2col(&x, &params, &out_shape);
+            assert_eq!(got.as_slice().unwrap().len(), want.len());
+            for (a, b) in got.as_slice().unwrap().iter().zip(&want) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            // col2im: 汎用経路（非 contiguous 入力）との bit 一致。
+            // [N,G,P,K] を contiguous に持ち transpose(2,3) した view を、同値の [N,G,K,P] と比べる。
+            let dcol_len: usize = out_shape.iter().product();
+            let (kg, pp) = (out_shape[2], out_shape[3]);
+            let dcol_data: Vec<f32> = (0..dcol_len).map(|i| (i as f32 * 0.11).cos()).collect();
+            let mut stored = vec![0f32; dcol_len];
+            for b in 0..out_shape[0] * out_shape[1] {
+                for ki in 0..kg {
+                    for pi in 0..pp {
+                        stored[(b * pp + pi) * kg + ki] = dcol_data[(b * kg + ki) * pp + pi];
+                    }
+                }
+            }
+            let dcol = Tensor::new(dcol_data, &out_shape).unwrap();
+            let view = Tensor::new(stored, &[out_shape[0], out_shape[1], pp, kg])
+                .unwrap()
+                .transpose(2, 3)
+                .unwrap();
+            assert!(view.as_slice().is_none() || kg == 1 || pp == 1);
+            let fast = col2im(&dcol, x.shape(), &params).unwrap();
+            let slow = col2im(&view, x.shape(), &params).unwrap();
+            for (a, b) in fast
+                .as_slice()
+                .unwrap()
+                .iter()
+                .zip(slow.as_slice().unwrap())
+            {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
     }
 }

@@ -304,3 +304,68 @@ fn gemm_batched_fp32_strict_matches_gemm_batched_bit_exact() {
     let strict = ops.gemm_batched_fp32_strict(&a, &b).unwrap();
     assert_eq!(standard.as_slice().unwrap(), strict.as_slice().unwrap());
 }
+/// 各バッチを 2 次元 `gemm`（`contiguous()` 済み）で個別計算した参照と bit 一致を確かめる。
+fn assert_batched_matches_per_batch(a: &Tensor<f32>, b: &Tensor<f32>, batch: usize, ctx: &str) {
+    let ops = CpuBackendOps::new();
+    let (m, k) = (a.shape()[a.rank() - 2], a.shape()[a.rank() - 1]);
+    let n = b.shape()[b.rank() - 1];
+    let a_full = a.contiguous();
+    let b_full = b.contiguous();
+    let a_s = a_full.as_slice().unwrap();
+    let b_s = b_full.as_slice().unwrap();
+    let mut want = Vec::new();
+    for i in 0..batch {
+        let ai = tensor(a_s[i * m * k..(i + 1) * m * k].to_vec(), &[m, k]);
+        let bi = tensor(b_s[i * k * n..(i + 1) * k * n].to_vec(), &[k, n]);
+        want.extend_from_slice(ops.gemm(&ai, &bi).unwrap().as_slice().unwrap());
+    }
+    for got in [
+        ops.gemm_batched(a, b).unwrap(),
+        ops.gemm_batched_fp32_strict(a, b).unwrap(),
+    ] {
+        let got = got.contiguous();
+        let g = got.as_slice().unwrap();
+        assert_eq!(g.len(), want.len(), "{ctx}");
+        for (x, y) in g.iter().zip(&want) {
+            assert_eq!(x.to_bits(), y.to_bits(), "{ctx}");
+        }
+    }
+}
+
+#[test]
+fn gemm_batched_conv_shaped_operands_are_bit_exact() {
+    let (n, g, m, k, p) = (3usize, 2usize, 5usize, 7usize, 11usize);
+    let w = tensor(random_matrix(1, g * m * k), &[g, m, k]);
+    let col = tensor(random_matrix(2, n * g * k * p), &[n, g, k, p]);
+    // 順伝播: 重みが batch 軸で broadcast
+    let w_b = w.broadcast_to(&[n, g, m, k]).unwrap();
+    assert_batched_matches_per_batch(&w_b, &col, n * g, "forward");
+    let ops = CpuBackendOps::new();
+    let direct = ops.gemm_batched(&w, &col).unwrap();
+    assert_eq!(direct.shape(), &[n, g, m, p]);
+    let via_b = ops.gemm_batched(&w_b, &col).unwrap();
+    assert_eq!(direct.as_slice().unwrap(), via_b.as_slice().unwrap());
+    // dW: 右辺が転置 view
+    let g4 = tensor(random_matrix(3, n * g * m * p), &[n, g, m, p]);
+    let colt = col.transpose(2, 3).unwrap();
+    assert_batched_matches_per_batch(&g4, &colt, n * g, "dw");
+    // d_col: 左辺が転置 view（batch 軸 broadcast）
+    let wt = w.transpose(1, 2).unwrap();
+    let wt_b = wt.broadcast_to(&[n, g, k, m]).unwrap();
+    assert_batched_matches_per_batch(&wt_b, &g4, n * g, "dcol");
+    let d1 = ops.gemm_batched(&wt, &g4).unwrap();
+    let d2 = ops.gemm_batched(&wt_b, &g4).unwrap();
+    assert_eq!(d1.as_slice().unwrap(), d2.as_slice().unwrap());
+    // TT（両方転置）は片側を実体化する
+    let a_t = tensor(random_matrix(4, n * g * k * m), &[n, g, k, m])
+        .transpose(2, 3)
+        .unwrap();
+    let b_t = tensor(random_matrix(6, n * g * p * k), &[n, g, p, k])
+        .transpose(2, 3)
+        .unwrap();
+    assert_batched_matches_per_batch(&a_t, &b_t, n * g, "tt");
+    // 一般 stride（narrow）は実体化経路
+    let wide = tensor(random_matrix(5, n * g * (k + 3) * p), &[n, g, k + 3, p]);
+    let narrowed = wide.narrow(2, 1, k).unwrap();
+    assert_batched_matches_per_batch(&w_b, &narrowed, n * g, "narrow");
+}
