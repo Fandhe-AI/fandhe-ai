@@ -3,7 +3,7 @@
 //!
 //! [`MetalLayerNorm::new`] が `shaders/layer_norm.metal`（単一カーネル
 //! `layer_norm_f32`。`rmsnorm.rs` の 1 パス／2 パス 2 エントリと異なり
-//! 常に device メモリ再読の「2 パス」構成——冒頭コメント参照）を
+//! 常に device メモリ再読の「3 パス」構成——冒頭コメント参照）を
 //! 実行時コンパイルしてパイプラインを保持し、[`MetalLayerNorm::
 //! run_layer_norm_f32`] へホスト側スライスを渡すだけでバッファ確保・
 //! persistent grid 導出・ディスパッチ・readback を内部で完結できる
@@ -285,7 +285,7 @@ pub(crate) struct LnBuf<'a> {
 /// persistent grid の導出（`run_layer_norm_f32` と resident 入口で共有。行は threadgroup ごとに独立
 /// なので、grid の大きさは値に影響しない）。
 fn layer_norm_grid_size(ctx: &MetalContext, rows: u32) -> u32 {
-    // 常に「2 パス」相当（threadgroup memory 不使用）のため `smem_bytes_per_group = 0`。
+    // 常に「3 パス」で threadgroup memory を使わないため `smem_bytes_per_group = 0`。
     ctx.occupancy_params().map_or_else(
         || row_kernel::derive_persistent_grid_fallback(rows),
         |p| {
