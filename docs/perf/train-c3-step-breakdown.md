@@ -12,6 +12,7 @@
 - 葉の登録・既存の勾配の取得・ホスト側の AdamW 更新の区間は、この形（`compat::Sequential` を使わない手書きループ）では合わせて 0.1% 未満。ただし重みの GPU への転送と勾配の GPU からの読み戻しは別の区間に含まれ、**転送全体の寄与は分離できていない**（§4.3）。
 - Metal の `max`（時間軸の縮約）の順伝播が約 10%（§4.1）。
 - 改善後（#4824〜#4826 の後・`da974e005`・T=256）の 1 step は CPU 235.8 ms（改善前の 0.54 倍）、Metal 171.1 ms（0.58 倍）。Metal のメインスレッドの `contiguous` は 18.0% に下がり、GPU の完了待ちが 52.8% で最大になった（§9）。
+- embedding 逆伝播の改善後（#4841・#4842・`821b9ef5`・T=256）の 1 step は CPU 217.5 ms（§9 の 0.92 倍）、Metal 155.1 ms（0.91 倍）。embedding 逆伝播は CPU 25.3→0.3 ms、Metal 22.5→4.4 ms で、step の 10% を下回った（§10）。
 
 ## 2. 環境と手順
 
@@ -164,6 +165,7 @@ step の 10% 以上を占めるもの。
 - MLX 側は再計測していない（issue の表から換算した CPU 約 28 ms・GPU 約 7 ms／step との差は M4 では確認できていない）。MLX 側の内訳は未取得。
 - 合成データ。実データの系列長分布で変わりうる。xctrace（Metal System Trace）による GPU 時間の分離は未実施。
 - 層 C は 1 回 15 秒の標本。取り直し（§5.3・§9.3）では 3 回の幅が割合で 2 ポイント以内だった。`sample` は CPU 時間ではなく標本の数なので、GPU の実行時間は分離できない。
+- §10 は round の前後にも ps ゲートを通した（round 間に 30 秒の待ちが入る）。CPU の step は round 間の幅が 6.7% で §9 より大きい。M4 Max は測っていない。
 
 ## 8. 起票した issue（親 #4700 の sub-issue）
 
@@ -245,3 +247,62 @@ Metal（メインスレッドに対する割合。括弧内の ms は割合×層
 - `gemm_batched` 経由と broadcast 加算の `contiguous` は消えた（#4830・#4829）。残る `contiguous` は逆伝播の autodiff 側と `Var::conv1d`・`embedding` の入力。
 - memmove の割合は増えたが、主に `gemm_batched` の入力を view のまま GPU へ上げる `upload_view` のコピー（メインスレッドの約 6%）。割合×step で見た量は改善前と同程度。
 - 改善後の Metal のメインスレッドは半分以上が GPU の完了待ちで、待ち時間（ms 推定）は改善前とほぼ同じ。ホスト側の並べ直しが減った分だけ step が縮んだ。残る大きい待ちは GEMM の結果の読み戻しと embedding 逆伝播の `scatter`。
+
+## 10. embedding 逆伝播の改善後の内訳（#4837・#4838 の効果測定・#4839）
+
+- 改善後: `origin/main` の `821b9ef5`（#4841 の CPU 専用経路・#4842 の Metal CSR カーネルを含む）。比較の相手は §9 の改善後（`da974e005`）。同じ機体（Mac mini・Apple M4・macOS 27.0.1）・系列長 T=256・手順（5 round・warmup 10・計測 60）。生データ・手順の差分は `docs/perf/logs/train-c3-breakdown-4701/emb-bwd-4839/`（`PROCEDURE.txt`・`after-821b9ef5-T256/`・`recheck-da974e00-T256/`・`sample/`・`tests/`）。
+- Metal の実機テスト（`embedding_backward_csr_parity`・`--ignored`）は 4 件とも pass。参考の CPU 計測器 `embedding_backward_cpu_path_perf` は旧経路 24.29 ms・新経路 0.30 ms（V=257・D=64・N=16384）。
+- hard 条件: 全 run で loss 有限・padding 行ゼロ。最初の step の loss は `2.2082286`、層 0 の最後の step の loss は `2.2040832` で、§9 と CPU・Metal・改善前後すべて一致。
+- 確認の測り直し: 同じ日に `da974e005` を同じランナーで測った（`recheck-da974e00-T256/`）。§9 の記録値と 1% 以内（CPU 233.6 vs 235.8 ms、Metal 169.5 vs 171.1 ms）で一致したため、**比較の主行は §9 の記録値**とする。
+- 他ジョブの確認: 各 round の前後（ランナーに足した `C3_ROUND_GATE=1`。既定 OFF）・各ランナー実行の前後・`sample` の各取得の前後・テストの前後に ps ゲートを通し、すべて通過した（round ゲート 10 回×2・外側 4 回・`sample` 12 回・テスト 2 回）。Spotlight（`mds_stores`・`mdworker_shared`）は計測前のゲートで %CPU 上位に現れなかった（展開先は `.noindex`）。ランナーの load1 ゲートも待ち 0 秒で通過。
+
+### 10.1 step 時間（層 0・T=256・5 round の中央値の中央値、ms）
+
+| 機体 | §9 の記録値（`da974e005`） | 同日の測り直し（`da974e005`） | 改善後（`821b9ef5`） | 改善後／§9 の記録値 |
+| --- | --- | --- | --- | --- |
+| CPU | 235.8（234.4–237.7） | 233.6（231.5–235.2） | 217.5（206.5–220.4） | 0.92 |
+| Metal | 171.1（170.2–171.8） | 169.5（168.5–170.3） | 155.1（154.3–156.0） | 0.91 |
+
+CPU の round 中央値は 206.5・210.5・217.5・217.7・220.4 ms で、§9 や測り直し（幅 1.5% 以内）より散らばる（幅 6.7%）。原因は調べていない。§9 との差は幅より大きい。
+
+### 10.2 embedding の逆伝播（層 B・30 回中央値の round 中央値。割合は層 0 の step に対する）
+
+| 項目 | CPU §9 | CPU 改善後 | Metal §9 | Metal 改善後 |
+| --- | --- | --- | --- | --- |
+| embedding 逆伝播（ms） | 25.3 | 0.3 | 22.5 | 4.4 |
+| 層 0 に対する割合 | 10.7% | 0.1% | 13.2% | 2.8% |
+| 同日の測り直し（ms） | 25.3 | — | 22.4 | — |
+| embedding 順伝播（ms） | 15.5 | 15.3 | 4.4 | 4.3 |
+| backward 全体（層 A・ms） | 132.5 | 110.9 | 112.1 | 93.0 |
+| backward 全体の割合 | 56.2% | 51.0% | 65.5% | 59.9% |
+
+- CPU の 0.3 ms は参考の計測器の新経路 0.30 ms と一致。step は 235.8→217.5 ms（−18.3 ms）で、backward 全体は −21.6 ms。
+- Metal の 4.4 ms は旧 22.5 ms の約 0.2 倍。step は 171.1→155.1 ms（−16.0 ms）で、backward 全体は −19.1 ms。
+
+### 10.3 層 C（`sample`・§9.3 と同じ方法・3 回）
+
+取得の steps は ceil(32 s ÷ 層 0 の step 中央値)で CPU 148・Metal 207（`sample/steps.txt`）。窓不足の取り直しは 0 回（`sample/tries.log`）。自己検査はすべて不一致 0 行（`sample/aggregate_report.txt`）。
+
+- CPU: 逆伝播の embedding は `scatter_with_fallback`→`BackendOps::scatter`（§9 の取得の 2 回分で 808・818 標本）から `embedding_backward_with_fallback`→`train_chain_parts::embedding_backward_host`（13・11・8 標本。メインスレッドの 0.1〜0.2%）に変わった。`scatter` のクロージャは現れない。
+- CPU の busy 構成比（`sample/aggregate_table.md`）は GEMM 約 45%（§9 は 43.9%）・要素演算約 13%・memmove 約 11%・`contiguous` 約 6%。
+- Metal（メインスレッドに対する割合。括弧内の ms は割合×層 0 の step 155.1 ms による推定）:
+
+| 項目 | §9 の改善後 | 今回 |
+| --- | --- | --- |
+| GPU の完了待ち（`waitUntilCompleted`） | 52.8%（約 90 ms） | 49.7%（49.6–50.2。約 77 ms） |
+| ├ embedding 逆伝播（旧 `scatter`／新 `embedding_backward_csr`） | 12.9%（約 22 ms） | 1.9%（約 3 ms） |
+| ├ `gemm_batched` の `download` | 21.7%（約 37 ms） | 24.5%（約 38 ms） |
+| `contiguous`（葉） | 18.0% | 19.8%（19.4–20.4） |
+
+- 新しい経路を通った証拠: Metal の完了待ちの呼び出し元に `embedding_backward_csr` が現れ、`scatter` 経由の待ちは消えた（`plan_embedding_backward_csr` のフレームも出る）。残る `gather` は順伝播の embedding。
+- 割合×step の ms 推定は §9.3 と同じく概算で、標本は 1 回 15 秒。
+
+### 10.4 step の 10% を超える区間（RULE 7・事実のみ。起票はしていない）
+
+| 区間 | CPU | Metal |
+| --- | --- | --- |
+| conv1d の逆伝播（層 B の和） | 92.2 ms（42.4%） | 72.7 ms（46.9%） |
+| conv1d の順伝播（層 A） | 66.4 ms（30.5%） | 40.1 ms（25.8%） |
+| relu＋マスク＋max の順伝播（層 A） | 22.7 ms（10.4%） | 16.8 ms（10.8%） |
+
+embedding の逆伝播は両機体とも 10% を下回った。Metal のメインスレッドの標本では、`gemm_batched` の `download` 待ち（24.5%）と `contiguous`（19.8%）が大きい。
