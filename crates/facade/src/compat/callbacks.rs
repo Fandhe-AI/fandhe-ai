@@ -678,7 +678,7 @@ thread_local! {
     /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: `EarlyStopping`・`ModelCheckpoint` の
     /// `try_observe` が**判定に実際に受け取った値**を、すべての [`Monitor`] について `Some` のあいだ呼び出し順に
     /// 記録する。CPU の `fit` と `fit_on` は同じ `observe`／`try_observe` を通るため、1 か所で両方を観測できる
-    /// （`History` を読み直す Lambda では判定に渡る値の取り違えを検出できない。PR #4473 レビュー）。
+    /// （`History` を読み直す Lambda では判定に渡る値の取り違えを検出できない）。
     /// `None` のときは何もしない。
     pub(in crate::compat) static CALLBACK_OBSERVED: std::cell::RefCell<Option<Vec<ObservedValue>>> =
         const { std::cell::RefCell::new(None) };

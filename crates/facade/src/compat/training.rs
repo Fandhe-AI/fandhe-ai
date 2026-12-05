@@ -5116,8 +5116,7 @@ impl Sequential {
         // fit 終了時: `restore_best_weights`（[`Self::fit_with_callbacks`]
         // doc「`restore_best_weights`」節）。学習打ち切り・完走・
         // エラーによる早期終了（`epoch_result` が `Err`）いずれの
-        // 経路でもここへ到達する（イシュー #1763 PR #1883 レビュー
-        // 指摘の是正）。エラー経路でも `EarlyStopping` が既に保持して
+        // 経路でもここへ到達する。エラー経路でも `EarlyStopping` が既に保持して
         // いたベストスナップショットをベストエフォートで適用してから
         // 元のエラーを返す——復元自体が失敗した場合（`load_state_dict`
         // が架構不一致等で `Err` を返す。通常は同一モデル自身の

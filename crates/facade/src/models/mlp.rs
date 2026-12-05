@@ -71,7 +71,7 @@ impl Mlp {
             ));
         }
         // `hidden_dims` が空だとループ内の `add_dropout` が一度も呼ばれず `Dropout::new`
-        // の検証を経由しないため、コンストラクタの入口で常に検証する（#2201 PR #2320）。
+        // の検証を経由しないため、コンストラクタの入口で常に検証する。
         if !dropout.is_finite() || !(0.0..=1.0).contains(&dropout) {
             return Err(AutodiffError::InvalidArgument(format!(
                 "Mlp::new: dropout must be finite and in [0, 1], got {dropout}"

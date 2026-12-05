@@ -347,8 +347,7 @@ fn onnx_export_rejects_fractional_max_pool_as_unsupported() {
     }
 }
 
-/// CUDA／Metal parity テスト（旧 `compat_sequential_fractional_max_pool_backend_parity.rs`。
-/// CI のテストバイナリ数・ディスク使用量削減のため統合）。
+/// CUDA／Metal parity テスト。
 mod backend_parity {
     use std::sync::Mutex;
 

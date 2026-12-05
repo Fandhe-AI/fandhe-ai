@@ -74,8 +74,7 @@ fn check_ac4(name: &str, history: &[f32], test_acc: f32) -> Result<(), Box<dyn s
     // （`fit_epochs` は `epochs == 0` を拒否するため通常は空にならないが、
     // `check_ac4` 単体を呼ぶ側の契約としても空データを明示的にエラー
     // にする。`unwrap_or(INFINITY)` は `last` の半分のガードにしか
-    // ならず `history[0]` の panic は防げない。イシュー #2202 PR #2325
-    // レビュー方針の横展開）。
+    // ならず `history[0]` の panic は防げない）。
     if history.is_empty() {
         return Err(format!("{name}: 学習履歴（history）が空である").into());
     }

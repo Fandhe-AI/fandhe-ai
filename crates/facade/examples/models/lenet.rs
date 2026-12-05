@@ -43,7 +43,7 @@ pub struct LeNetParamMap {
 /// PyTorch 参照定義と `lenet.num_classes()` から直接書き下ろす（`named_parameters()` からの
 /// 逆算はしない非トートロジー方針）。そのうえで `named_parameters()` と突き合わせ、
 /// キー集合・shape が完全一致することを検証する（`sequential_mut()` 経由で内部構成が
-/// 差し替えられた場合に `Err` で検出するため。#2201 PR #2320）。
+/// 差し替えられた場合に `Err` で検出するため）。
 pub fn lenet_pytorch_param_map(lenet: &LeNet) -> Result<Vec<LeNetParamMap>, AutodiffError> {
     let c = lenet.num_classes();
     let entry =

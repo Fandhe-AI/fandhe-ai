@@ -2627,7 +2627,7 @@ fn scan_unapproved_onnx_pub_items(original: &str) -> Vec<String> {
             // 0 件のため、`pub use` は再エクスポート先のパスが
             // 識別子で始まらない形（`pub use {a, b};` のグループ化・
             // `pub use ::krate::...;` の先頭 `::` 等）でも取りこぼさず
-            // 無条件にオフェンスとして記録する（advisor 指摘。下の
+            // 無条件にオフェンスとして記録する（下の
             // 識別子抽出ブロックは `use` 以降が識別子で始まる場合しか
             // 拾えず、その前提が崩れる形を素通りさせてしまうため）。
             offenses.push(format!(
@@ -2888,7 +2888,7 @@ fn onnx_io_name_methods_have_approved_signatures() {
 /// `pub use` はいかなる形でも許容されない）。グループ化形
 /// （`pub use {a, b};`）・先頭 `::` 形（`pub use ::krate::...;`）は
 /// `use` 直後が識別子で始まらないため、名前抽出（`is_ident_start`
-/// 前提）に依存する検出だと素通りしうる（advisor 指摘）。`kind == "use"`
+/// 前提）に依存する検出だと素通りしうる。`kind == "use"`
 /// を検出した時点で無条件にオフェンスを記録する fail-closed 実装に
 /// よってこれらも検出できることを併せて固定する。
 #[test]
@@ -3624,9 +3624,7 @@ fn interop_safetensors_module_is_pure_reexport() {
 /// 承認接頭辞行から抽出した識別子を `found` へ積む。`pub use <prefix>A;`
 /// の単一識別子形と `pub use <prefix>{A, B};` の複数識別子形の両方を
 /// 受理する一方、`*`（glob 再エクスポート）を含む識別子は明示的に
-/// offending として拒否する（元実装は glob をブレースなし単一識別子と
-/// 誤って受理し、後続の `assert_eq!` 頼みでしか検出できなかったため、
-/// この関数自体を合成入力テストで直接検証できるよう是正した）。
+/// offending として拒否する。
 fn is_plain_rust_ident(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
@@ -8620,7 +8618,7 @@ fn extract_single_bare_fenced_doctest_block(doc_lines: &[String]) -> Vec<String>
         // ような 4 連続バッククォート（本規約の quad-fence 引用記法。
         // 3 連続を含む文字列をインライン引用する際に使う）を使うため、
         // 先頭 3 連続だけで判定すると地の文を誤ってフェンス開始と
-        // 誤検出する（自己レビューで判明）。
+        // 誤検出する。
         let leading_backticks = trimmed
             .trim_start()
             .chars()
@@ -22996,7 +22994,7 @@ fn use_tree_entries_of_stmt(body: &str) -> Vec<UseTreeEntry> {
         } else {
             let next = parse_use_tree_entries(&toks, i, &[], &mut out);
             // 進捗ガード: 対応しない `}` 等でパーサが位置を進めない場合は 1 トークン読み飛ばす
-            // （マクロ引数・`macro_rules!` 断片由来の `pub use` 誤検出でハングしない。PR #4456）。
+            // （マクロ引数・`macro_rules!` 断片由来の `pub use` 誤検出でハングしない）。
             i = if next > i { next } else { i + 1 };
         }
     }
@@ -26256,12 +26254,7 @@ fn tokenize_identifiers(text: &str) -> std::collections::HashSet<String> {
 /// が、quad-fence 引用記法（4 連続バッククォートでフェンス表記自体を
 /// インライン引用する地の文行）をフェンス開始と誤検出せず、その直後に
 /// 続く裸フェンスの hold プローブ doctest を正しく監査対象に含めること
-/// を確認する。修正前（「先頭バッククォート数が 3 以上」で判定する旧
-/// ロジック）では、quad-fence 引用行が誤ってフェンス開始とみなされ、
-/// 直後に現れる本物の裸フェンス開始行がその誤検出フェンスの「閉じ」と
-/// して消費されてしまい、後続の裸フェンス doctest ブロック
-/// （本テストの `__fandhe_regression_hold_probe`）が丸ごと走査から
-/// 脱落する（`scan_hold_probe_blocks_in_doc_run` が 0 件しか返さない）。
+/// を確認する。
 #[test]
 fn scan_hold_probe_blocks_in_doc_run_survives_quad_fence_quotation_in_prose() {
     // `doc_lines` は `scan_hold_probe_blocks` が `///` プレフィックスを
@@ -26304,7 +26297,7 @@ fn scan_hold_probe_blocks_in_doc_run_survives_quad_fence_quotation_in_prose() {
     );
 }
 
-/// 回帰テスト（PR #2304）: 裸フェンスが閉じられないまま doc ラン終端に
+/// 回帰テスト: 裸フェンスが閉じられないまま doc ラン終端に
 /// 達した場合、`scan_hold_probe_blocks_in_doc_run` は黙って打ち切らず
 /// fail-closed に panic することを確認する。
 #[test]
@@ -54698,7 +54691,7 @@ fn axis_swap_export_violations_4404(
 
 /// 宣言検査の走査対象から除くのは autodiff の正規ファイル（`<root>/../autodiff/src/nn/module.rs`）
 /// だけで、完全なパスで指定する。`ends_with("nn/module.rs")` では facade の
-/// `src/nn/module.rs` まで除外してしまう（PR #4465 レビュー）。
+/// `src/nn/module.rs` まで除外してしまう。
 fn retain_others_except_autodiff_module_4404(others: &mut Vec<(String, String)>, root: &Path) {
     let canonical = root.join("../autodiff/src/nn/module.rs");
     others.retain(|(p, _)| Path::new(p) != canonical);

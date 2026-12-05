@@ -753,7 +753,7 @@ fn onnx_export_rejects_rank_unknown_or_inconsistent_layers() {
     }
 }
 
-/// 回帰（PR #4465 レビュー P1）: 軸入れ替え層を含まない既存層の構成は main と同じく export が成功する。
+/// 回帰: 軸入れ替え層を含まない既存層の構成は main と同じく export が成功する。
 /// `Linear → Softmax(dim=2)`・`Softmax` の `dim` はランクと照合しない。軸入れ替え層を含まない
 /// `Conv2d → Linear` のランク矛盾も拒否しない。
 #[test]
