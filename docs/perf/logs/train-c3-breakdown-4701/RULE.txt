@@ -1,0 +1,28 @@
+事前登録規則（イシュー #4701）。計測前に固定する。計測後に変更しない。
+
+目的: C3 学習 1 step の時間内訳を Mac 実機で CPU・Metal 別に測り、直す所を大きい順に決める。
+測定器: crates/facade/examples/c3_train_breakdown.rs（合成データ・公開 API のみ）。
+ランナー: scripts/bench/framework-compare/run_breakdown_train_c3_4701.sh
+
+1. 機体: sysctl machdep.cpu.brand_string が "Apple M4" に完全一致すること。元の報告（Apple M5）との機体差は
+   記録に明記し、絶対値は直接比べず内訳の構成比と順位を結論に使う。M4 Max は使わない。
+2. 系列長 T: {64,128,256,512} を CPU・層 0・steps 20・warmup 5 で試走し、CPU の step 中央値が
+   350000 us（元の試行の CPU 約 0.35 s）に対数比で最も近い T を主行とする。同値なら小さい T。
+   主行以外の T は参考。
+3. 計測: 5 round 固定。warmup 10 step・計測 60 step。round ごとに CPU と Metal を別プロセスで、
+   round の偶奇で順序を入れ替える。層 0・層 A・層 B を各 round で 1 回。
+4. 負荷ゲート: 各 round 前に load1 < 3.0 になるまで待つ（最大 1800 秒、超過なら中断し未計測と記録）。
+   前後に他ジョブの GPU 使用らしき ps を記録する。
+5. hard 条件（不成立なら結論に使わない）:
+   - 全 run で loss 有限（all_finite=true）、padding 行ゼロ（pad_row_zero=true）。
+   - CPU と Metal の loss_first が相対 1e-3 未満または絶対 1e-5 未満（同一入力・同一 dropout 乱数の最初の
+     step の目安。外れたら構成比のみ参考扱いにし、記録に明記）。
+   - Metal 実行が実際に Metal tape で動いたこと（--device metal が tape_for(Device::Metal) に成功）。
+6. 観測負荷: 層 A の sum_of_sections_us と層 0 の step_us_median の差が層 0 の 30% を超える場合、
+   層 A の割合は参考扱いとし、層 B と層 C（sample）を主根拠にする。
+7. 起票閾値: step_total（層 0 の step 中央値）の 10% 以上を占める区間・op・シンボル群を、大きい順に
+   1 件ずつ issue 化する。同じ原因は 1 件にまとめる。重みの往復は #4702 へ数値を渡す。
+8. 集計: 5 round の中央値の中央値と min-max。割合の分母は層 0。
+9. 仮説（外れても規則は変えない）: (a) CPU・Metal とも conv1d の im2col/col2im と並べ直しが大きい。
+   (b) Metal は op ごとの commit・待ちと重みの往復が大きい。(c) AdamW 更新・勾配読み出しも相当割合。
+10. tolerance・baseline・ガードレール閾値は変更しない。実測値は捏造せず、取れない項目は「未取得」と書く。
