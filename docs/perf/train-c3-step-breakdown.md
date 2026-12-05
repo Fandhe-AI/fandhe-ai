@@ -306,3 +306,11 @@ CPU の round 中央値は 206.5・210.5・217.5・217.7・220.4 ms で、§9 �
 | relu＋マスク＋max の順伝播（層 A） | 22.7 ms（10.4%） | 16.8 ms（10.8%） |
 
 embedding の逆伝播は両機体とも 10% を下回った。Metal のメインスレッドの標本では、`gemm_batched` の `download` 待ち（24.5%）と `contiguous`（19.8%）が大きい。
+
+## 11. conv の db を転置コピーせず直接縮約する（#4846）
+
+`Op::Conv2d` の VJP と常駐チェーンの `conv2d_backward_weight_device_core` で、db のために行っていた `permute([0,2,3,1]).contiguous().reshape([N·P, Cout])` を廃し、`g4`（`[N, Cout, P]` と同一配置）を `grad_reduce_ref::bias_grad_channels_f64` で直に縮約する。加算順（`(n, p)` 昇順の f64 逐次和・最後に 1 回 `f32`）は旧経路と同一で、bit 一致をテストで検証している。
+
+- 確保: 旧経路は C3 形（N=64・Cout=128・P=256）で 1 層 8 MiB の `contiguous` ＋出力、新核は出力 `128 × 4 B` と蓄積 1 KiB のみ。
+- 計測（Linux x86_64・10 コア・release・参考値）: `cargo test --release -p fandhe-ai-tensor-core --test bias_grad_channels_perf -- --ignored --nocapture`、5 回中央値。旧経路 7.099 ms → 新核 0.882 ms（縮約単体。3 層分は step あたり約 3 倍）。
+- Metal の GPU 経路（`gemm_bias_grad_reduce_f32`）は変更していない（stride 直読みには新シェーダーと実機 bit 一致の再検証が要るため）。Mac 実機での C3 step の測り直しは未検証。

@@ -8,6 +8,8 @@
 //! - `fandhe_ai_backend_cpu`: 常駐学習チェーンの Conv2d backward 部品
 //!   （`BackendOps::conv2d_backward_weight_device_tracked`）
 //!
+//! `bias_grad_channels_f64` は conv の db を `[N, C, P]` のまま直に縮約する（転置コピーなし。加算順は同一）。
+//!
 //! # 契約
 //! 関数本体は移設前と逐語で同一（数値は不変）。縮約は `.claude/rules/coding-rust.md` の f64 契約に従い、
 //! 要素を直接 `f64` へ昇格して index 順に逐次加算し、最後に 1 回だけ `f32` へ downcast する。
@@ -99,9 +101,133 @@ pub fn bias_grad_rows_f64(data: &[f32], m: usize, n: usize) -> Result<Vec<f32>, 
     Ok(acc.into_iter().map(|v| v as f32).collect())
 }
 
+/// 連続した行優先 `[n, c, p]` の `data` を、チャネル `c` ごとに `(n, p)` 昇順の `f64` 逐次和で縮約した
+/// `[c]` を返す（conv の bias 勾配）。`[n·p, c]` へ転置コピーせず直に読み、加算順・型は
+/// [`bias_grad_rows_f64`] と同一（1 回だけ `f32` へ downcast）。`n * p == 1` は直接コピーして `-0.0` を保持する。
+/// 要素数積の overflow と `data.len() != n * c * p` は [`ShapeError`] で返す（panic しない）。
+pub fn bias_grad_channels_f64(
+    data: &[f32],
+    n: usize,
+    c: usize,
+    p: usize,
+) -> Result<Vec<f32>, ShapeError> {
+    let numel = n
+        .checked_mul(c)
+        .and_then(|v| v.checked_mul(p))
+        .ok_or(ShapeError::ElementCountOverflow)?;
+    if data.len() != numel {
+        return Err(ShapeError::ElementCountMismatch {
+            expected: numel,
+            actual: data.len(),
+        });
+    }
+    if n * p == 1 {
+        return Ok(data.to_vec());
+    }
+    let mut acc = vec![0f64; c];
+    if p > 0 {
+        for ni in 0..n {
+            for (ci, a) in acc.iter_mut().enumerate() {
+                let row = &data[(ni * c + ci) * p..][..p];
+                let mut s = *a;
+                for &v in row {
+                    s += f64::from(v);
+                }
+                *a = s;
+            }
+        }
+    }
+    Ok(acc.into_iter().map(|v| v as f32).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn old_path(data: &[f32], n: usize, c: usize, p: usize) -> Vec<f32> {
+        let mut rows = vec![0f32; data.len()];
+        for ni in 0..n {
+            for ci in 0..c {
+                for pi in 0..p {
+                    rows[(ni * p + pi) * c + ci] = data[(ni * c + ci) * p + pi];
+                }
+            }
+        }
+        bias_grad_rows_f64(&rows, n * p, c).unwrap()
+    }
+
+    fn assert_bits(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            if x.is_nan() {
+                assert!(y.is_nan());
+            } else {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
+    }
+
+    fn lcg(len: usize) -> Vec<f32> {
+        let mut s = 0x1234_5678u32;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((s >> 8) as f32 / 16_777_216.0 - 0.5) * 100.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn channels_match_old_path_on_shapes() {
+        for &(n, c, p) in &[
+            (1, 4, 1),
+            (1, 4, 34),
+            (3, 5, 32),
+            (2, 8, 30),
+            (4, 3, 1),
+            (8, 16, 64),
+            (2, 4, 0),
+            (0, 4, 3),
+        ] {
+            let d = lcg(n * c * p);
+            assert_bits(
+                &bias_grad_channels_f64(&d, n, c, p).unwrap(),
+                &old_path(&d, n, c, p),
+            );
+        }
+    }
+
+    #[test]
+    fn channels_special_values() {
+        let cases: Vec<Vec<f32>> = vec![
+            vec![-0.0, -0.0, -0.0, -0.0],
+            vec![16_777_216.0, 1.0, 1.0, -16_777_216.0],
+            vec![f32::NAN, 1.0, 2.0, 3.0],
+            vec![f32::INFINITY, 1.0, f32::NEG_INFINITY, 3.0],
+            vec![f32::INFINITY, 1.0, 2.0, f32::INFINITY],
+        ];
+        for d in cases {
+            // n=2, c=2, p=1 と n=1, c=2, p=2
+            for &(n, c, p) in &[(2, 2, 1), (1, 2, 2), (2, 1, 2)] {
+                assert_bits(
+                    &bias_grad_channels_f64(&d, n, c, p).unwrap(),
+                    &old_path(&d, n, c, p),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn channels_single_row_keeps_negative_zero() {
+        let v = bias_grad_channels_f64(&[-0.0, 1.0], 1, 2, 1).unwrap();
+        assert_eq!(v[0].to_bits(), (-0.0f32).to_bits());
+    }
+
+    #[test]
+    fn channels_reject_bad_input() {
+        assert!(bias_grad_channels_f64(&[0.0; 3], 1, 2, 2).is_err());
+        assert!(bias_grad_channels_f64(&[], usize::MAX, 2, 2).is_err());
+    }
 
     #[test]
     fn bias_rows_m1_keeps_negative_zero() {

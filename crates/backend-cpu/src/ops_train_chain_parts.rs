@@ -2102,8 +2102,8 @@ fn tensor_from(data: &[f32], shape: &[usize]) -> Result<Tensor<f32>, BackendErro
 /// 常駐チェーンの Conv2d backward（dW・db）の本体（イシュー #4381）。Tape の `Op::Conv2d` VJP
 /// （`autodiff::grad::vjp`）と**同じ関数を同じ順で**呼ぶ: `im2col` → `gemm_batched_fp32_strict(g4, colᵀ)` →
 /// N 軸の `f64` 縮約（`grad_reduce_ref::reduce_axes_to_target_f64`。Tape の `reduce_batch_axes_f64` と同じ核）。
-/// db は `permute([0,2,3,1])` → `[N·P, Cout]` → `grad_reduce_ref::bias_grad_rows_f64`（Tape の
-/// `reduce_bias_grad_rows` と同じ核）。bit 一致を構造で保つ。
+/// db は `g4`（`[N, Cout, P]` と同一配置）を転置コピーせず `grad_reduce_ref::bias_grad_channels_f64` で直に縮約する
+/// （Tape の VJP と同じ核）。bit 一致を構造で保つ。
 ///
 /// # 境界検査（REQ-8・OWASP A03）
 /// shape・groups・offset の範囲（`checked_add`・重なり）・デバイスとハンドル型はすべて計算より前に、
@@ -2194,17 +2194,11 @@ pub(super) fn conv2d_backward_weight_device_core(
         )));
     }
     let db: Option<Vec<f32>> = if db_offset.is_some() {
-        let rows = gt
-            .permute(&[0, 2, 3, 1])
-            .map_err(BackendError::ShapeMismatch)?
-            .contiguous()
-            .reshape(&[n_batch * p, cout])
-            .map_err(BackendError::ShapeMismatch)?;
-        let data = rows
+        let data = g4
             .as_slice()
             .ok_or_else(|| invalid(format!("{NAME}: db rows are not contiguous")))?;
         Some(
-            fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_rows_f64(data, n_batch * p, cout)
+            fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(data, n_batch, cout, p)
                 .map_err(BackendError::ShapeMismatch)?,
         )
     } else {
