@@ -5203,6 +5203,12 @@ impl BackendOps for MetalBackendOps {
         self.conv2d_backward_input_device_impl(weight, g, input_shape, params, token)
     }
 
+    /// tape の `Op::Conv2d` VJP を常駐 backward へ回す（完了待ち 4 回 → 1 回。設計
+    /// `docs/metal-conv-backward-tape-resident-design.md` §4。実機 bit 一致は未検証）。
+    fn conv2d_backward_prefers_resident(&self) -> bool {
+        true
+    }
+
     /// [`BackendOps::max_pool2d_forward_device_tracked`] の Metal オーバーライド（イシュー #4515）。
     /// 本体は `max_pool2d_forward_device_impl`（待たない encode のみ・`token` 登録）。
     fn max_pool2d_forward_device_tracked(

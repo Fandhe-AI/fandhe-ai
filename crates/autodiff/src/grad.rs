@@ -1367,6 +1367,23 @@ pub(crate) fn vjp(
             }
             let input_val = materialize_fallible(nodes, ops, input)?;
             let weight_val = materialize_fallible(nodes, ops, weight)?;
+            // 能力のあるバックエンドは常駐 backward で完了待ちを 1 回にまとめる（未対応は従来合成へ）。
+            if let Some((d_input, d_weight, d_bias)) =
+                crate::conv_backward_resident::conv2d_backward_resident(
+                    ops,
+                    input_val,
+                    weight_val,
+                    upstream,
+                    &params,
+                    bias.is_some(),
+                )?
+            {
+                let mut contributions = vec![(input, d_input), (weight, d_weight)];
+                if let (Some(bias_id), Some(d_bias)) = (bias, d_bias) {
+                    contributions.push((bias_id, d_bias));
+                }
+                return Ok(contributions);
+            }
             let input_shape = input_val.shape().to_vec();
             let weight_shape = weight_val.shape().to_vec();
 

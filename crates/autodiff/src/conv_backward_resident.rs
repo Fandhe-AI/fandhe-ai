@@ -1,0 +1,112 @@
+//! tape の `Op::Conv2d` VJP を、常駐 backward 部品で 1 回の完了待ちにまとめる経路
+//! （設計 `docs/metal-conv-backward-tape-resident-design.md` §4 の第 1 段）。
+//!
+//! 能力ゲート（`BackendOps::conv2d_backward_prefers_resident`）が `true` のバックエンドだけが使う。
+//! encode 前に判る未対応は `Ok(None)`（従来合成へ戻す）。encode 後の失敗は黙ってホストへ落とさずエラーで返す。
+
+use fandhe_ai_tensor_core::buffer::DeviceBufferView;
+use fandhe_ai_tensor_core::{
+    BackendError, BackendOps, Conv2dParams, DispatchFailureCell, Tensor, conv2d_out_shape,
+};
+
+use crate::error::AutodiffError;
+
+/// dX・dW・db（bias 無しなら `None`）。
+pub type ConvGrads = (Tensor<f32>, Tensor<f32>, Option<Tensor<f32>>);
+
+/// 能力ゲート付きの入口。`prefers_resident` が `false` なら `Ok(None)`。
+pub(crate) fn conv2d_backward_resident(
+    ops: &dyn BackendOps,
+    input: &Tensor<f32>,
+    weight: &Tensor<f32>,
+    upstream: &Tensor<f32>,
+    params: &Conv2dParams,
+    want_bias: bool,
+) -> Result<Option<ConvGrads>, AutodiffError> {
+    if !ops.conv2d_backward_prefers_resident() {
+        return Ok(None);
+    }
+    conv2d_backward_resident_unchecked(ops, input, weight, upstream, params, want_bias)
+}
+
+/// 能力ゲートを迂回する検証入口（CPU で本体を検証するために公開。内部用）。
+///
+/// - `Ok(None)`: encode 前に判る未対応（`memory_ops` なし・rank・空・shape 不整合・先頭部品の `Unsupported`）。
+/// - `Err`: encode 後の失敗（`token` 含む）。ホストへは落とさない。
+#[doc(hidden)]
+pub fn conv2d_backward_resident_unchecked(
+    ops: &dyn BackendOps,
+    input: &Tensor<f32>,
+    weight: &Tensor<f32>,
+    upstream: &Tensor<f32>,
+    params: &Conv2dParams,
+    want_bias: bool,
+) -> Result<Option<ConvGrads>, AutodiffError> {
+    let Some(mem) = ops.memory_ops() else {
+        return Ok(None);
+    };
+    let (in_shape, w_shape, g_shape) = (input.shape(), weight.shape(), upstream.shape());
+    if in_shape.len() != 4 || w_shape.len() != 4 || g_shape.len() != 4 {
+        return Ok(None);
+    }
+    if in_shape.contains(&0) || w_shape.contains(&0) || g_shape.contains(&0) {
+        return Ok(None);
+    }
+    match conv2d_out_shape(in_shape, w_shape, params) {
+        Ok(s) if s == g_shape => {}
+        _ => return Ok(None),
+    }
+    let (w_numel, cout) = (weight.numel(), w_shape[0]);
+    let total = w_numel.checked_add(cout).ok_or_else(|| {
+        AutodiffError::InvalidArgument("conv2d resident: grad size overflow".into())
+    })?;
+
+    let be = AutodiffError::Backend;
+    let x_dev = mem.upload(input).map_err(be)?;
+    let w_dev = mem.upload(weight).map_err(be)?;
+    let g_dev = mem.upload(upstream).map_err(be)?;
+    let mut grad = mem.alloc_zeroed(&[total]).map_err(be)?;
+    let token = DispatchFailureCell::new();
+
+    let x_view = DeviceBufferView::new(&x_dev, 0, in_shape).map_err(be)?;
+    let w_view = DeviceBufferView::new(&w_dev, 0, w_shape).map_err(be)?;
+    let g_view = DeviceBufferView::new(&g_dev, 0, g_shape).map_err(be)?;
+
+    match ops.conv2d_backward_weight_device_tracked(
+        x_view,
+        g_view,
+        params,
+        &mut grad,
+        (0, want_bias.then_some(w_numel)),
+        &token,
+    ) {
+        Ok(()) => {}
+        // 何も積まれていない段階の未対応だけ従来合成へ戻す。
+        Err(BackendError::Unsupported(_)) => return Ok(None),
+        Err(e) => return Err(be(e)),
+    }
+    let dx = ops
+        .conv2d_backward_input_device_tracked(w_view, g_view, in_shape, params, &token)
+        .map_err(be)?;
+
+    let mut host = mem.download_many(&[&grad, &dx]).map_err(be)?.into_iter();
+    if let Some(e) = token.take() {
+        return Err(be(e));
+    }
+    let (Some(grad_h), Some(dx_h)) = (host.next(), host.next()) else {
+        return Err(AutodiffError::InvalidArgument(
+            "conv2d resident: download_many returned fewer tensors".into(),
+        ));
+    };
+    let grad_c = grad_h.contiguous();
+    let grad_v = grad_c.as_slice().ok_or_else(|| {
+        AutodiffError::InvalidArgument("conv2d resident: grad is not contiguous".into())
+    })?;
+    let dw = Tensor::new(grad_v[..w_numel].to_vec(), w_shape).map_err(AutodiffError::Shape)?;
+    let db = if want_bias {
+        Some(Tensor::new(grad_v[w_numel..].to_vec(), &[cout]).map_err(AutodiffError::Shape)?)
+    } else {
+        None
+    };
+    Ok(Some((dx_h, dw, db)))
+}
