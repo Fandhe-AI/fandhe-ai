@@ -31,6 +31,7 @@ use fandhe_ai_tensor_core::{
     sort_out_shape, topk_out_shape, validate_paged_attention, validate_paged_kv_append,
 };
 
+use crate::broadcast_elementwise_model::{BcastOp, plan_broadcast_binary};
 use crate::context::MetalContext;
 use crate::context_cache;
 use crate::elementwise::MetalElementwise;
@@ -210,6 +211,86 @@ std::thread_local! {
     /// と同じ可視性方針。クレート境界外テストは数値一致のみ検証する）。
     pub(crate) static GEMM_HOST_REPACK_COUNT: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+
+    /// `gemm_batched` が view 経路に乗れず、オペランドをホストで実体化した回数
+    /// （非 contiguous の並べ直し・バッチ broadcast の複製の両方。イシュー #4824）。
+    pub(crate) static GEMM_BATCHED_HOST_MATERIALIZE_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    /// 上記で実体化したバイト数（`batch_len * rows * cols * 4`。飽和加算）。
+    pub(crate) static GEMM_BATCHED_HOST_MATERIALIZE_BYTES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// `gemm_batched` の 1 オペランドを upload し、レイアウトとバッチオフセット記述を返す（イシュー #4824）。
+///
+/// `[batch.., rows, cols]` へ zero-copy で broadcast した view が `layout::batched_operand_view` で
+/// 分類でき `as_view_slice` を借用できるなら、ホストで実体化せず借用スライスを upload する。
+/// それ以外は従来どおり `normalize_batched_operand`（実体化）して NN レイアウトで渡し、
+/// 実体化した回数・バイト数を計上する。
+fn upload_batched_operand(
+    mem: &MetalMemory,
+    operand: &Tensor<f32>,
+    batch_shape: &[usize],
+    rows: usize,
+    cols: usize,
+) -> Result<
+    (
+        fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        layout::BatchedOperandView,
+    ),
+    BackendError,
+> {
+    let batch_len: usize = batch_shape.iter().product();
+    let materialized_len = batch_len
+        .checked_mul(rows)
+        .and_then(|v| v.checked_mul(cols));
+    if let Some(materialized_len) = materialized_len {
+        let mut full = Vec::with_capacity(batch_shape.len() + 2);
+        full.extend_from_slice(batch_shape);
+        full.extend([rows, cols]);
+        if let Ok(view) = operand.broadcast_to(&full)
+            && let Some(slice) = view.as_view_slice()
+            && let Some(desc) = layout::batched_operand_view(
+                view.shape(),
+                view.strides(),
+                rows,
+                cols,
+                slice.len(),
+                materialized_len,
+            )
+        {
+            let dev_buf = mem
+                .upload_view(slice, view.shape())
+                .map_err(map_metal_error)?;
+            return Ok((dev_buf, desc));
+        }
+    }
+    if !operand.is_contiguous() {
+        GEMM_HOST_REPACK_COUNT.with(|c| c.set(c.get() + 1));
+    }
+    let norm = fandhe_ai_tensor_core::normalize_batched_operand(operand, batch_shape, rows, cols)?;
+    let rank = operand.shape().len();
+    let copied = !operand.is_contiguous() || operand.shape()[..rank - 2] != *batch_shape;
+    if copied {
+        let bytes = (batch_len as u64)
+            .saturating_mul(rows as u64)
+            .saturating_mul(cols as u64)
+            .saturating_mul(4);
+        GEMM_BATCHED_HOST_MATERIALIZE_COUNT.with(|c| c.set(c.get() + 1));
+        GEMM_BATCHED_HOST_MATERIALIZE_BYTES.with(|c| c.set(c.get().saturating_add(bytes)));
+    }
+    let dev_buf = mem.upload(&norm)?;
+    let desc = layout::BatchedOperandView {
+        layout: MatrixLayout {
+            rows,
+            cols,
+            ld: cols,
+            transposed: false,
+        },
+        batch_shape: vec![batch_len],
+        batch_strides: vec![rows * cols],
+    };
+    Ok((dev_buf, desc))
 }
 
 /// GEMM オペランド 1 個をアップロードする（イシュー #1040）。
@@ -588,6 +669,36 @@ impl MetalBackendOps {
         let out = run(&ew, &ctx, a_slice, b_slice)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
         Tensor::new(out, &out_shape).map_err(BackendError::ShapeMismatch)
+    }
+
+    /// shape が異なる連続入力の `add`／`mul` を GPU 側 broadcast で処理する。
+    /// 条件（shape 差・両入力連続・計画が作れる）を満たさなければ `None` を返し、
+    /// 呼び出し側が [`Self::elementwise_binary`]（ホスト実体化）へ倒す。
+    fn elementwise_binary_bcast(
+        &self,
+        a: &Tensor<f32>,
+        b: &Tensor<f32>,
+        op: BcastOp,
+    ) -> Option<Result<Tensor<f32>, BackendError>> {
+        if a.shape() == b.shape() || !a.is_contiguous() || !b.is_contiguous() {
+            return None;
+        }
+        let plan = plan_broadcast_binary(a.shape(), b.shape())?;
+        let (a_s, b_s) = (a.as_slice()?, b.as_slice()?);
+        let run = || {
+            let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+            let ew = context_cache::cached_elementwise(&ctx)
+                .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+            let out = ew
+                .run_binary_broadcast_f32(&ctx, op, a_s, b_s, &plan)
+                .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+            let shape: Vec<usize> = plan.out_shape()[..plan.rank()]
+                .iter()
+                .map(|&d| d as usize)
+                .collect();
+            Tensor::new(out, &shape).map_err(BackendError::ShapeMismatch)
+        };
+        Some(run())
     }
 
     /// 単項 elementwise 共通のディスパッチ（`relu`／`exp`／`tanh`。
@@ -4316,16 +4427,15 @@ impl BackendOps for MetalBackendOps {
     /// [`BackendOps::gemm_batched`] の Metal オーバーライド（`docs/compat-api-scope.md` §1.2）。
     ///
     /// 既定合成実装（`default_gemm_batched`。バッチをほどいて `batch_len` 回 `self.gemm` を呼び、各回が upload・
-    /// `dispatch_auto`〈内部 `ctx.synchronize()`〉・download する）と異なり、(a) 正規化済みオペランド `a_norm`／`b_norm`
-    /// （`[B, m, k]`／`[B, k, n]` の contiguous 3 次元。[`fandhe_ai_tensor_core::normalize_batched_operand`] が
-    /// broadcast・`contiguous()` 化まで済ませる）を 1 回ずつ upload し、(b) バッチごとの GEMM を
+    /// `dispatch_auto`〈内部 `ctx.synchronize()`〉・download する）と異なり、(a) オペランド `a`／`b` を 1 回ずつ upload し、(b) バッチごとの GEMM を
     /// `gemm::MetalGemm::encode_strided_bias_act_prepared_with_c_offset`（`gemm_fp32_strict_into`・`linear_forward_device`・
     /// `gemm_resident_lhs` と同じ encode-only パターン）で 1 つのコマンドバッチへ待たずに積み、(c) 最後の `download` 1 回だけが
     /// GPU 完了を待つ。
     ///
-    /// - 経路: 各バッチ `i` は NN レイアウト（`MatrixLayout { rows: m, cols: k, ld: k, transposed: false }`／
-    ///   `{ rows: k, cols: n, ld: n, transposed: false }`）で、オフセットは `a: i*m*k`・`b: i*k*n`・`c: i*m*n`（要素単位）。
-    ///   形状は `normalize_batched_operand` が構造的に保証するためオフセット積は `usize` オーバーフローしない。
+    /// - 経路: オペランドは `broadcast_to` した zero-copy view のまま借用スライスを 1 回 upload し、バッチ `i` の
+    ///   オフセットとレイアウト（転置・`ld`）は `layout::batched_operand_view` が求める（イシュー #4824。転置・バッチ broadcast
+    ///   のホスト実体化を避ける）。分類不能・範囲超過の view は `normalize_batched_operand` で実体化する従来経路（NN）へ落ちる
+    ///   （`GEMM_BATCHED_HOST_MATERIALIZE_COUNT` で計上）。どちらも同じ `gemm_tiled_bias_act` を通り、添字だけが異なる。
     ///   起動前の範囲検査は `gemm::validate_strided_dims_impl` がバッチごとに行う（REQ-8・OWASP A03）。
     /// - 数値契約: rank 2 同士（`plan.batch_shape().is_empty()`）は [`Self::gemm`] へ委譲し bit 同一。rank≥3 は classic strided
     ///   カーネル（`gemm_tiled_bias_act`）を通るため per-batch `gemm`（`dispatch_auto`）と bit 同一は主張しない
@@ -4374,24 +4484,10 @@ impl BackendOps for MetalBackendOps {
                 .map_err(BackendError::ShapeMismatch);
         }
 
-        // ホスト側再パックが発生するか（`Self::gemm` の NN/TT・分類
-        // 不能形状と同じ計上規則。`normalize_batched_operand` は
-        // `operand` が元から `[out_batch_shape, rows, cols]` と同一
-        // shape で contiguous なら `Arc` 共有のみで実コピーを伴わない）。
-        if !a.is_contiguous() {
-            GEMM_HOST_REPACK_COUNT.with(|c| c.set(c.get() + 1));
-        }
-        if !b.is_contiguous() {
-            GEMM_HOST_REPACK_COUNT.with(|c| c.set(c.get() + 1));
-        }
-
-        let a_norm = fandhe_ai_tensor_core::normalize_batched_operand(a, plan.batch_shape(), m, k)?;
-        let b_norm = fandhe_ai_tensor_core::normalize_batched_operand(b, plan.batch_shape(), k, n)?;
-
         let ctx = context_cache::cached_context().map_err(map_metal_error)?;
         let mem = MetalMemory::from_shared(ctx.clone());
 
-        let a_dev_buf = mem.upload(&a_norm)?;
+        let (a_dev_buf, a_desc) = upload_batched_operand(&mem, a, plan.batch_shape(), m, k)?;
         let a_handle = a_dev_buf
             .downcast_handle::<MetalBufferHandle>()
             .ok_or(BackendError::DeviceMismatch)?;
@@ -4401,7 +4497,7 @@ impl BackendOps for MetalBackendOps {
             ));
         };
 
-        let b_dev_buf = mem.upload(&b_norm)?;
+        let (b_dev_buf, b_desc) = upload_batched_operand(&mem, b, plan.batch_shape(), k, n)?;
         let b_handle = b_dev_buf
             .downcast_handle::<MetalBufferHandle>()
             .ok_or(BackendError::DeviceMismatch)?;
@@ -4424,32 +4520,23 @@ impl BackendOps for MetalBackendOps {
         let gemm = context_cache::cached_gemm(&ctx)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
 
-        let a_layout = MatrixLayout {
-            rows: m,
-            cols: k,
-            ld: k,
-            transposed: false,
-        };
-        let b_layout = MatrixLayout {
-            rows: k,
-            cols: n,
-            ld: n,
-            transposed: false,
-        };
-
         // fail-closed トークン（上記 doc 参照）。本メソッド専用の
         // ローカルインスタンスで、`download` 復帰後に検査してから
         // 成功を返す。
         let token = DispatchFailureCell::new();
         for i in 0..batch_len {
+            let overflow =
+                || BackendError::KernelLaunchFailed("gemm_batched: batch offset overflow".into());
+            let a_off = a_desc.batch_offset(i).ok_or_else(overflow)?;
+            let b_off = b_desc.batch_offset(i).ok_or_else(overflow)?;
             gemm.encode_strided_bias_act_prepared_with_c_offset(
                 &ctx,
                 a_buf,
-                i * m * k,
-                a_layout,
+                a_off,
+                a_desc.layout,
                 b_buf,
-                i * k * n,
-                b_layout,
+                b_off,
+                b_desc.layout,
                 None,
                 false,
                 c_buf,
@@ -5820,10 +5907,16 @@ impl BackendOps for MetalBackendOps {
     }
 
     fn add(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        if let Some(r) = self.elementwise_binary_bcast(a, b, BcastOp::Add) {
+            return r;
+        }
         self.elementwise_binary(a, b, |ew, ctx, a_s, b_s| ew.run_add_f32(ctx, a_s, b_s))
     }
 
     fn mul(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        if let Some(r) = self.elementwise_binary_bcast(a, b, BcastOp::Mul) {
+            return r;
+        }
         self.elementwise_binary(a, b, |ew, ctx, a_s, b_s| ew.run_mul_f32(ctx, a_s, b_s))
     }
 
@@ -8941,5 +9034,69 @@ mod tests {
         assert_eq!(after.wait_until_completed, before.wait_until_completed);
         ctx.synchronize().expect("synchronize");
         assert!(!token.is_set());
+    }
+
+    // --- gemm_batched の view 経路（イシュー #4824。実機のみ） ---
+
+    fn seq(len: usize, salt: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i * 7 + 3) % 23) as f32 * 0.1 - 1.0 + salt)
+            .collect()
+    }
+
+    /// view 入力の結果が「事前に contiguous 化した入力」と bit 一致し、ホスト実体化が起きないこと。
+    fn assert_view_matches_contiguous(a: &Tensor<f32>, b: &Tensor<f32>) {
+        let ops = MetalBackendOps::new();
+        let c0 = GEMM_BATCHED_HOST_MATERIALIZE_COUNT.with(|c| c.get());
+        let r0 = GEMM_HOST_REPACK_COUNT.with(|c| c.get());
+        let got = ops.gemm_batched(a, b).expect("gemm_batched(view)");
+        assert_eq!(c0, GEMM_BATCHED_HOST_MATERIALIZE_COUNT.with(|c| c.get()));
+        assert_eq!(r0, GEMM_HOST_REPACK_COUNT.with(|c| c.get()));
+        let want = ops
+            .gemm_batched(&a.contiguous(), &b.contiguous())
+            .expect("gemm_batched(contiguous)");
+        assert_eq!(
+            got.contiguous().as_slice().unwrap(),
+            want.contiguous().as_slice().unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn gemm_batched_transposed_rhs_view_is_bit_identical_without_host_copy() {
+        // B1 型: rhs が末尾 2 軸の転置 view。
+        let (nb, m, k, n) = (3usize, 5usize, 7usize, 4usize);
+        let a = Tensor::new(seq(nb * m * k, 0.0), &[nb, m, k]).unwrap();
+        let raw = Tensor::new(seq(nb * n * k, 0.5), &[nb, n, k]).unwrap();
+        assert_view_matches_contiguous(&a, &raw.transpose(1, 2).unwrap());
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn gemm_batched_broadcast_lhs_view_is_bit_identical_without_host_copy() {
+        // F1 型: lhs `[1, m, k]` を `[nb, m, k]` へ broadcast。
+        let (nb, m, k, n) = (4usize, 5usize, 7usize, 3usize);
+        let a = Tensor::new(seq(m * k, 0.0), &[1, m, k]).unwrap();
+        let b = Tensor::new(seq(nb * k * n, 0.5), &[nb, k, n]).unwrap();
+        assert_view_matches_contiguous(&a, &b);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn gemm_batched_broadcast_transposed_lhs_view_is_bit_identical_without_host_copy() {
+        // B2 型: 転置 + broadcast した lhs。
+        let (nb, m, k, n) = (4usize, 5usize, 7usize, 3usize);
+        let raw = Tensor::new(seq(k * m, 0.0), &[1, k, m]).unwrap();
+        let b = Tensor::new(seq(nb * k * n, 0.5), &[nb, k, n]).unwrap();
+        assert_view_matches_contiguous(&raw.transpose(1, 2).unwrap(), &b);
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn gemm_batched_both_transposed_views_are_bit_identical_without_host_copy() {
+        let (nb, m, k, n) = (2usize, 5usize, 7usize, 3usize);
+        let ra = Tensor::new(seq(nb * k * m, 0.0), &[nb, k, m]).unwrap();
+        let rb = Tensor::new(seq(nb * n * k, 0.5), &[nb, n, k]).unwrap();
+        assert_view_matches_contiguous(&ra.transpose(1, 2).unwrap(), &rb.transpose(1, 2).unwrap());
     }
 }

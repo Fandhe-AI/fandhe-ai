@@ -19,6 +19,7 @@ use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};
 
 use fandhe_ai_tensor_core::{BinaryElementwiseOp, UnaryElementwiseOp};
 
+use crate::broadcast_elementwise_model::{BcastOp, BroadcastBinaryPlan};
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
 use crate::error::MetalError;
@@ -104,6 +105,9 @@ pub struct MetalElementwise {
     /// ReLU backward マスクの選択（イシュー #3218。
     /// `BackendOps::relu_backward_mask_device`）。
     relu_mask_select_f32: objc2::rc::Retained<MtlPipeline>,
+    /// broadcast 付き `add`／`mul`（`ew_{add,mul}_bcast_f32`）。
+    add_bcast_f32: objc2::rc::Retained<MtlPipeline>,
+    mul_bcast_f32: objc2::rc::Retained<MtlPipeline>,
 }
 
 impl MetalElementwise {
@@ -136,7 +140,12 @@ impl MetalElementwise {
         let relu_mask_select_f32 =
             pipeline::make_pipeline(ctx.device(), &library, "ew_relu_mask_select_f32")?;
 
+        let add_bcast_f32 = pipeline::make_pipeline(ctx.device(), &library, "ew_add_bcast_f32")?;
+        let mul_bcast_f32 = pipeline::make_pipeline(ctx.device(), &library, "ew_mul_bcast_f32")?;
+
         Ok(Self {
+            add_bcast_f32,
+            mul_bcast_f32,
             add_f32,
             mul_f32,
             relu_f32,
@@ -307,6 +316,45 @@ impl MetalElementwise {
             encode_unary_dispatch(encoder, pipeline, &a_buf, &out_buf, numel as u32, payload);
         })?;
 
+        Ok(out_buf.read_to_vec())
+    }
+
+    /// shape が異なる連続入力の `add`／`mul`。元バッファのまま上げ、GPU 側で broadcast する。
+    /// - 前提: `plan` は `plan_broadcast_binary` の戻り値
+    /// - エラー: `a`／`b` の長さが計画と不一致なら起動せず `InvalidElementwiseShape`
+    pub fn run_binary_broadcast_f32(
+        &self,
+        ctx: &MetalContext,
+        op: BcastOp,
+        a: &[f32],
+        b: &[f32],
+        plan: &BroadcastBinaryPlan,
+    ) -> Result<Vec<f32>, MetalError> {
+        if a.len() != plan.a_len() || b.len() != plan.b_len() {
+            return Err(MetalError::InvalidElementwiseShape {
+                detail: format!(
+                    "broadcast length mismatch: a_len={}, b_len={}, plan=({}, {})",
+                    a.len(),
+                    b.len(),
+                    plan.a_len(),
+                    plan.b_len()
+                ),
+            });
+        }
+        validate_elementwise_len(plan.numel())?;
+        if plan.numel() == 0 {
+            return Ok(Vec::new());
+        }
+        let pipeline = match op {
+            BcastOp::Add => &self.add_bcast_f32,
+            BcastOp::Mul => &self.mul_bcast_f32,
+        };
+        let a_buf = MetalBuffer::new_with_data(ctx, a)?;
+        let b_buf = MetalBuffer::new_with_data(ctx, b)?;
+        let out_buf = MetalBuffer::alloc_uninit_pooled(ctx, plan.numel())?;
+        ctx.dispatch_sync(|encoder| {
+            encode_broadcast_dispatch(encoder, pipeline, &a_buf, &b_buf, &out_buf, plan);
+        })?;
         Ok(out_buf.read_to_vec())
     }
 
@@ -684,6 +732,42 @@ fn encode_binary_dispatch(
     }
 
     let (threadgroups, threads_per_tg) = ew_dispatch_sizes(numel);
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
+}
+
+/// broadcast 二項カーネルのエンコード（buffer 0〜2・`numel` 3・`rank` 4・
+/// `out_shape`／`a_strides`／`b_strides` 5〜7 の各 8 要素 u32 配列）。
+fn encode_broadcast_dispatch(
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    pipeline: &MtlPipeline,
+    a_buf: &MetalBuffer,
+    b_buf: &MetalBuffer,
+    out_buf: &MetalBuffer,
+    plan: &BroadcastBinaryPlan,
+) {
+    encoder.setComputePipelineState(pipeline);
+    crate::encoder_args::set_buffer_arg(encoder, a_buf.raw(), 0);
+    crate::encoder_args::set_buffer_arg(encoder, b_buf.raw(), 1);
+    crate::encoder_args::set_buffer_arg(encoder, out_buf.raw(), 2);
+    crate::encoder_args::set_u32_arg(encoder, plan.numel() as u32, 3);
+    crate::encoder_args::set_u32_arg(encoder, plan.rank() as u32, 4);
+    for (arr, index) in [
+        (plan.out_shape(), 5usize),
+        (plan.a_strides(), 6),
+        (plan.b_strides(), 7),
+    ] {
+        // SAFETY: `setBytes_length_atIndex` は指定バイト数を即座に複製する。`arr` は
+        // 本呼び出し中生存し、長さは `[u32; 8]` のバイト数と一致する
+        // （MSL の `constant uint*` 宣言と同型）。
+        unsafe {
+            encoder.setBytes_length_atIndex(
+                std::ptr::NonNull::from(arr).cast(),
+                std::mem::size_of_val(arr),
+                index,
+            );
+        }
+    }
+    let (threadgroups, threads_per_tg) = ew_dispatch_sizes(plan.numel() as u32);
     encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
 }
 
