@@ -30,11 +30,12 @@
 //
 // # ブロードキャスト
 //
-// 本カーネルは同一長の 1 次元化済みバッファのみを扱う（ブロードキャスト
-// 非対応）。ブロードキャスト対応は呼び出し元（`ops.rs`）が
-// `Tensor::broadcast_with` → `contiguous()` で同一 shape へ実体化してから
-// 本カーネルへ渡す契約とする（CUDA 側 `kernels_elementwise.rs` と同じ
-// 「2 層構成」における役割分担）。
+// `ew_add_f32` 等は同一長の 1 次元化済みバッファのみを扱う。shape が異なる
+// 連続入力の `add`／`mul` は `ew_{add,mul}_bcast_f32` が元バッファのまま
+// broadcast stride（大きさ 1 の軸・欠けた軸は 0）で読む。添字計算は
+// `broadcast_elementwise_model.rs` のホストモデルと逐語で同一。それ以外の
+// 入力は呼び出し元（`ops.rs`）が `broadcast_with` → `contiguous()` で
+// 実体化してから同一長カーネルへ渡す。
 
 #include <metal_stdlib>
 using namespace metal;
@@ -61,6 +62,51 @@ kernel void ew_mul_f32(
     if (idx < numel) {
         out[idx] = a[idx] * b[idx];
     }
+}
+
+// broadcast 付き二項演算。`rank` は 1..=8、`shape`／`a_st`／`b_st` は先頭 `rank`
+// 要素が有効（ホスト側が検証済みの計画のみ渡し、読み出し位置は元バッファ長に収まる）。
+// 手動境界チェックは `idx < numel`（REQ-8）。
+#define EW_BCAST_BODY(OP)                                              \
+    if (idx < numel) {                                                 \
+        ulong rem = (ulong)idx;                                        \
+        ulong ai = 0, bi = 0;                                          \
+        for (uint d = rank; d > 0u; --d) {                             \
+            ulong s = (ulong)shape[d - 1u];                            \
+            ulong c = rem % s;                                         \
+            rem /= s;                                                  \
+            ai += c * (ulong)a_st[d - 1u];                             \
+            bi += c * (ulong)b_st[d - 1u];                             \
+        }                                                              \
+        out[idx] = a[ai] OP b[bi];                                     \
+    }
+
+kernel void ew_add_bcast_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& numel [[buffer(3)]],
+    constant uint& rank [[buffer(4)]],
+    constant uint* shape [[buffer(5)]],
+    constant uint* a_st [[buffer(6)]],
+    constant uint* b_st [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    EW_BCAST_BODY(+)
+}
+
+kernel void ew_mul_bcast_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& numel [[buffer(3)]],
+    constant uint& rank [[buffer(4)]],
+    constant uint* shape [[buffer(5)]],
+    constant uint* a_st [[buffer(6)]],
+    constant uint* b_st [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    EW_BCAST_BODY(*)
 }
 
 // ReLU（`max(x, 0)`）。CPU 参照実装（`backend-cpu::elementwise::relu`）と
