@@ -193,6 +193,8 @@ pub mod binning_ops;
 pub mod bool_ops;
 pub mod compat;
 pub mod conv3d_ops;
+#[doc(hidden)]
+pub mod conv_backward_resident;
 mod create_graph;
 mod create_graph_norm;
 pub mod cumulative_ops;
