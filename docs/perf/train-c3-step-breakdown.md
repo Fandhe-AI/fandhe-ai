@@ -331,3 +331,27 @@ embedding の逆伝播は両機体とも 10% を下回った。Metal のメイ�
 
 - step 全体の before/after は他ジョブの負荷で比較できなかったため未計測（after: T=256 で 391.9 ms、Linux CPU・30 step・参考）。Mac・GPU は未実測。
 - GPU（Metal・CUDA）で strided 入力を直接読むには MSL／PTX カーネルの追加と実機検証が要る。この変更の対象外。
+
+## 13. conv の dw の N 軸 f64 縮約から複製と確保を省く（#4847）
+
+`Op::Conv2d` の dw は `dw_full = [N, G, Cout_g, K_g]` を N 軸で `f64` 縮約する。旧経路は `dense_vec` による `Vec<f32>` 複製、`reduce_axes_to_target_f64` 冒頭の `f64` 全展開、軸ごとの `reduced` 確保を通っていた。
+
+- 変更: `grad_reduce_ref::reduce_leading_axis_f64` を追加し、連続バッファを直接読んで出力サイズ（`inner = G·Cout_g·K_g`）の `f64` アキュムレータへ n 昇順に加算する。最後に 1 回だけ `f32` へ downcast する。Tape（`conv2d_dw_from_col`）と backend-cpu 常駐チェーン（`conv2d_backward_weight_device_core`）が同じ核を共有する。非連続の `dw_full` は従来どおり `dense_vec` で連続化する。
+- 数値: 加算順は各出力要素で n 昇順のまま、0.0 から加算するため旧経路と bit 一致（`n == 1` は複製で `-0.0` 保持、`n >= 2` の全要素 `-0.0` は `+0.0`）。単体テストで k=3/5/7・groups 1/2/4・`-0.0`・NaN・inf を旧核と突合する。蓄積の分け方（バッチごとの GEMM → N 軸 `f64`）と許容誤差は不変。
+- 確保量（解析値。`numel = N·inner`）:
+
+| 経路 | 確保 |
+| --- | --- |
+| 旧 | 複製 `numel×4 B` + 全展開 `numel×8 B` + `reduced` `inner×8 B` + 出力 `inner×4 B` |
+| 新 | `inner×8 B` + `inner×4 B` |
+
+- 時間（Linux・参考値。`crates/tensor-core/tests/conv_dw_reduce_perf.rs`・N=64・Cout_g=128・Cin_g=64・5 回の中央値。旧は複製＋`reduce_axes_to_target_f64`）:
+
+| G, k | numel | 旧 | 新 |
+| --- | --- | --- | --- |
+| 1, 3 | 1.57M | 4.92 ms | 0.41 ms |
+| 1, 7 | 3.67M | 5.19 ms | 1.03 ms |
+| 2, 3 | 3.15M | 4.31 ms | 0.96 ms |
+
+- 並列化はしない。tensor-core・autodiff は `rayon` に依存しておらず、依存エッジの追加は承認事項のため。縮約は新核で 1 ms 前後になり、並列化の効果は小さい見込み。必要なら「出力要素方向のみ・各要素の n 昇順不変」を条件に別 issue で扱う。
+- step 全体の before/after は他ジョブの負荷で比較できなかったため未計測。Mac・GPU は未実測。Conv3d・ConvTranspose2d の dw 縮約への同型の適用は対象外。

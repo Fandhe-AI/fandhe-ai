@@ -4264,8 +4264,39 @@ pub(crate) fn conv2d_dw_from_col(
     let dw_full = ops
         .gemm_batched_fp32_strict(g4, &col_t)
         .map_err(AutodiffError::Backend)?;
-    let dw = reduce_batch_axes_f64(&dw_full, &[groups, cout_g, k_g])?;
+    let dw = reduce_dw_batch_axis_f64(&dw_full, &[groups, cout_g, k_g])?;
     dw.reshape(weight_shape).map_err(AutodiffError::Shape)
+}
+
+/// `dw_full`（`[N, ...target_shape]`）の N 軸を `f64` で縮約する。連続なら複製せず直に読み、
+/// `reduce_batch_axes_f64` と bit 一致する。shape が想定外なら `reduce_batch_axes_f64` へ委ねる。
+fn reduce_dw_batch_axis_f64(
+    dw_full: &Tensor<f32>,
+    target_shape: &[usize],
+) -> Result<Tensor<f32>, AutodiffError> {
+    let shape = dw_full.shape();
+    if dw_full.numel() == 0 || shape.len() != target_shape.len() + 1 || shape[1..] != *target_shape
+    {
+        return reduce_batch_axes_f64(dw_full, target_shape);
+    }
+    let n = shape[0];
+    let inner = target_shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d));
+    let Some(inner) = inner else {
+        return reduce_batch_axes_f64(dw_full, target_shape);
+    };
+    let owned;
+    let data: &[f32] = match dw_full.as_slice() {
+        Some(s) => s,
+        None => {
+            owned = dense_vec(dw_full);
+            &owned
+        }
+    };
+    let out = fandhe_ai_tensor_core::grad_reduce_ref::reduce_leading_axis_f64(data, n, inner)
+        .map_err(|err| AutodiffError::Backend(BackendError::ShapeMismatch(err)))?;
+    Ok(build_tensor(out, target_shape))
 }
 
 /// [`Op::ConvTranspose2d`] の d_weight を求める共有ホスト関数（イシュー
@@ -15476,5 +15507,54 @@ mod extremum_mask_tests {
         let up = t(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
         let got = embedding_backward_with_fallback(&ops, &index, &up, &[2, 2], Some(0)).unwrap();
         assert_eq!(got.host_slice().as_ref(), &[0.0, 0.0, 4.0, 6.0]);
+    }
+
+    fn assert_same_bits(a: &Tensor<f32>, b: &Tensor<f32>) {
+        assert_eq!(a.shape(), b.shape());
+        for (x, y) in a.host_slice().iter().zip(b.host_slice().iter()) {
+            if x.is_nan() {
+                assert!(y.is_nan());
+            } else {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
+    }
+
+    /// イシュー #4847: dw の N 軸縮約が旧経路（`reduce_batch_axes_f64`）と bit 一致する。
+    #[test]
+    fn conv2d_dw_from_col_matches_old_reduce() {
+        let ops = crate::default_ops::NaiveOps;
+        for &groups in &[1usize, 2] {
+            for &k in &[3usize, 5, 7] {
+                for &n in &[1usize, 2, 3] {
+                    let (cout_g, p) = (3usize, 5usize);
+                    let k_g = 2 * k;
+                    let mut gv: Vec<f32> = (0..n * groups * cout_g * p)
+                        .map(|i| ((i as f32) * 0.37).sin() * 10.0)
+                        .collect();
+                    let cv: Vec<f32> = (0..n * groups * k_g * p)
+                        .map(|i| ((i as f32) * 0.11).cos() * 7.0)
+                        .collect();
+                    if n == 3 {
+                        gv[0] = f32::NAN;
+                        gv[1] = f32::INFINITY;
+                        gv[2] = -0.0;
+                    }
+                    let g4 = t(gv, &[n, groups, cout_g, p]);
+                    let col = t(cv, &[n, groups, k_g, p]);
+                    let wshape = [groups * cout_g, k_g];
+                    let got =
+                        conv2d_dw_from_col(&ops, &g4, &col, groups, cout_g, k_g, &wshape).unwrap();
+                    let full = ops
+                        .gemm_batched_fp32_strict(&g4, &transpose_last2(&col))
+                        .unwrap();
+                    let old = reduce_batch_axes_f64(&full, &[groups, cout_g, k_g])
+                        .unwrap()
+                        .reshape(&wshape)
+                        .unwrap();
+                    assert_same_bits(&got, &old);
+                }
+            }
+        }
     }
 }

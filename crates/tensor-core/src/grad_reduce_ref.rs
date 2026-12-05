@@ -9,6 +9,7 @@
 //!   （`BackendOps::conv2d_backward_weight_device_tracked`）
 //!
 //! `bias_grad_channels_f64` は conv の db を `[N, C, P]` のまま直に縮約する（転置コピーなし。加算順は同一）。
+//! `reduce_leading_axis_f64` は conv の dw を `[N, inner]` のまま先頭軸だけ直に縮約する（`f64` 全展開・中間確保なし）。
 //!
 //! # 契約
 //! 関数本体は移設前と逐語で同一（数値は不変）。縮約は `.claude/rules/coding-rust.md` の f64 契約に従い、
@@ -145,6 +146,39 @@ pub fn bias_grad_channels_f64(
     Ok(acc.into_iter().map(|v| v as f32).collect())
 }
 
+/// 連続した行優先 `[n, inner]` の `data` を先頭軸 `n` について n 昇順の `f64` 逐次和で縮約した `[inner]` を返す
+/// （conv の dw の N 軸縮約）。`reduce_axes_to_target_f64` と bit 一致する（`f64` の 0.0 から加算し、最後に 1 回
+/// だけ `f32` へ downcast する。`n == 1` は縮約せず複製して `-0.0` を保持する）。確保は `inner` 要素の
+/// アキュムレータと出力だけ。要素数積の overflow と `data.len() != n * inner` は [`ShapeError`] で返す（panic しない）。
+pub fn reduce_leading_axis_f64(
+    data: &[f32],
+    n: usize,
+    inner: usize,
+) -> Result<Vec<f32>, ShapeError> {
+    let numel = n
+        .checked_mul(inner)
+        .ok_or(ShapeError::ElementCountOverflow)?;
+    if data.len() != numel {
+        return Err(ShapeError::ElementCountMismatch {
+            expected: numel,
+            actual: data.len(),
+        });
+    }
+    if n == 1 {
+        return Ok(data.to_vec());
+    }
+    if inner == 0 {
+        return Ok(Vec::new());
+    }
+    let mut acc = vec![0f64; inner];
+    for row in data.chunks_exact(inner) {
+        for (a, &v) in acc.iter_mut().zip(row) {
+            *a += f64::from(v);
+        }
+    }
+    Ok(acc.into_iter().map(|v| v as f32).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +260,57 @@ mod tests {
     fn channels_single_row_keeps_negative_zero() {
         let v = bias_grad_channels_f64(&[-0.0, 1.0], 1, 2, 1).unwrap();
         assert_eq!(v[0].to_bits(), (-0.0f32).to_bits());
+    }
+
+    #[test]
+    fn leading_axis_matches_old_path() {
+        for &g in &[1usize, 2, 4] {
+            for &k in &[3usize, 5, 7] {
+                for &n in &[0usize, 1, 2, 3, 8, 64] {
+                    let (cout_g, k_g) = (4usize, 2 * k);
+                    let inner = g * cout_g * k_g;
+                    let d = lcg(n * inner);
+                    let new = reduce_leading_axis_f64(&d, n, inner).unwrap();
+                    if n == 0 {
+                        assert_bits(&new, &vec![0.0; inner]);
+                    } else {
+                        let old =
+                            reduce_axes_to_target_f64(&d, &[n, g, cout_g, k_g], &[g, cout_g, k_g])
+                                .unwrap();
+                        assert_bits(&new, &old);
+                    }
+                }
+            }
+        }
+        assert!(reduce_leading_axis_f64(&[], 3, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn leading_axis_special_values() {
+        let cases: Vec<Vec<f32>> = vec![
+            vec![-0.0, -0.0, -0.0, -0.0],
+            vec![16_777_216.0, 1.0, 1.0, -16_777_216.0],
+            vec![f32::NAN, 1.0, 2.0, 3.0],
+            vec![f32::INFINITY, 1.0, f32::NEG_INFINITY, 3.0],
+            vec![f32::INFINITY, 1.0, 2.0, f32::INFINITY],
+        ];
+        for d in cases {
+            for &(n, inner) in &[(2usize, 2usize), (4, 1), (1, 4)] {
+                let new = reduce_leading_axis_f64(&d, n, inner).unwrap();
+                let old = reduce_axes_to_target_f64(&d, &[n, inner], &[inner]).unwrap();
+                assert_bits(&new, &old);
+            }
+        }
+        let v = reduce_leading_axis_f64(&[-0.0, -0.0], 2, 1).unwrap();
+        assert_eq!(v[0].to_bits(), 0.0f32.to_bits());
+        let v = reduce_leading_axis_f64(&[-0.0, 1.0], 1, 2).unwrap();
+        assert_eq!(v[0].to_bits(), (-0.0f32).to_bits());
+    }
+
+    #[test]
+    fn leading_axis_reject_bad_input() {
+        assert!(reduce_leading_axis_f64(&[0.0; 3], 2, 2).is_err());
+        assert!(reduce_leading_axis_f64(&[], usize::MAX, 2).is_err());
     }
 
     #[test]
