@@ -1777,6 +1777,17 @@ impl BackendOps for CpuBackendOps {
         train_chain_parts::residual_add_device_core(a, a_layout, b, b_layout, Some(out)).map(|_| ())
     }
 
+    /// tape の Embedding VJP の専用経路（#4837）。本体は `train_chain_parts::embedding_backward_host`。
+    fn embedding_backward(
+        &self,
+        index: &Tensor<i32>,
+        upstream: &Tensor<f32>,
+        num_embeddings: usize,
+        padding_idx: Option<usize>,
+    ) -> Result<Tensor<f32>, BackendError> {
+        train_chain_parts::embedding_backward_host(index, upstream, num_embeddings, padding_idx)
+    }
+
     /// 常駐チェーンの Embedding backward（重み勾配を `grad` の範囲へ上書き。#4388）。
     fn embedding_backward_device_tracked(
         &self,
