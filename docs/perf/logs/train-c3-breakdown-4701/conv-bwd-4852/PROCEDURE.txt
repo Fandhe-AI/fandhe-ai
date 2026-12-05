@@ -1,0 +1,25 @@
+conv1d の逆伝播を直した後の測り直し（イシュー #4852）の手順。計測前に固定する。
+基本の手順・規則は docs/perf/logs/train-c3-breakdown-4701/sample/PROCEDURE.txt（#4833）と emb-bwd-4839/PROCEDURE.txt に従い、差分だけを書く。
+
+リビジョン:
+- 改善後: dfc8c0263（origin/main 先端。#4854・#4855・#4856・#4859・#4860 をすべて含む。祖先であることを merge-base --is-ancestor で確認済み）。
+  821b9ef5 からの crates の差分は conv の逆伝播の 5 件に加え、コメントの整理などの小変更を含む（変更点は §14 に書く）。
+- 確認の測り直し: 821b9ef5（§10 の記録。同日・同機で §10 の記録値と再現するかを見る）。
+- スクリプト（ランナー・ゲート・取得）は両方とも dfc8c0263 の scripts/ を使う。ソースは tar で送り、展開先は計測用ユーザーのホーム直下の .noindex ディレクトリ 2 つ。
+
+機体・条件: Apple M4（Mac mini）・系列長 T=256・batch 64・層 0/A/B。M4 Max は測らない。
+
+1. round ゲート: C3_ROUND_GATE=1 で run_breakdown_train_c3_fixed_t_4833.sh を起動し（gate_rounds.log）、
+   各ランナー実行・各 sample 取得・各テストの前後にも外側から ps_gate_c3_4833.sh を通す（gate_outer.log）。当たれば中断する。
+2. 順序: build（計測・ゲートの前に済ませる）→ Spotlight 待ち → Metal 実機テスト → 確認の測り直し（821b9ef5）→ 改善後 → sample（cpu, metal の順で 3 巡）。
+3. Spotlight: 展開先は .noindex。mds_stores・mdworker_shared が 5% 以上で残らなくなるまで待つ（上限 20 分、超えたら中断）。
+4. steps: ceil(32 s / 改善後の層 0 の step 中央値)。steps.txt に残す。終了コード 4 の回は取り直し、tries.log に記録する。
+5. Metal 実機テスト（--ignored）: conv2d_backward_resident_real_device・conv2d_backward_device_real_device・conv2d_forward_device_real_device・im2col_col2im_parity。
+   加えて facade の conv1d_strided_input_bit_exact を通常テストとして 1 回。
+6. 中断条件: ゲート発火・hard 条件（all_finite・pad_row_zero）不成立・最初の step の loss が 2.2082286 と不一致・Metal 実機テストの失敗・ssh 不達・Spotlight が収まらない。
+   他ジョブは止めない・kill しない。自分が起動したプロセスと自分の展開先だけを片付ける。
+   層 0 の最後の step の loss（§10 では 2.2040832）が不一致でも測定は続け、事実として記録し所有者へ報告する（許容誤差は緩めない）。
+7. 新しい経路の証拠: CPU は sample の木で im2col/col2im の並列化と conv2d_dw・bias_grad の新しい核が現れ、contiguous と memmove が減ること。
+   Metal は conv_backward_resident 系のフレームが現れ、逆伝播配下の gemm_batched の download・contiguous が減ること。現れなければ「経路が通っていない」可能性として記録する。
+8. 匿名化: ユーザー名・ホスト名・ホーム配下の絶対パス・内部アドレス・他ユーザー名を伏せ、grep で 0 件を確かめる。
+9. 集計: summarize_breakdown_c3_4833.py・aggregate_sample_c3_4833.py report/table（スクリプトは変えない）。
