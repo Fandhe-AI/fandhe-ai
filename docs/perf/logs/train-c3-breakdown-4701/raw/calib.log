@@ -1,0 +1,5 @@
+T=64 cpu_step_us=159448.0 dist=0.786215
+T=128 cpu_step_us=257333.4 dist=0.307561
+T=256 cpu_step_us=428213.7 dist=0.201689
+T=512 cpu_step_us=780428.2 dist=0.80191
+chosen_T=256

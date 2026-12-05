@@ -1,0 +1,45 @@
+Sort by top of stack, same collapsed (when >= 5):
+        __workq_kernreturn  (in libsystem_kernel.dylib)        19491
+        __psynch_cvwait  (in libsystem_kernel.dylib)        3513
+        _RNvMNtCsgwvG41YUj6o_21fandhe_ai_tensor_core6tensorINtB2_6TensorfE10contiguousB4_  (in c3_train_breakdown)        2955
+        _platform_memmove  (in libsystem_platform.dylib)        1219
+        _RNvMNtCsgwvG41YUj6o_21fandhe_ai_tensor_core6tensorINtB2_6TensorfE10contiguousCslpQyVAH6Cm8_23fandhe_ai_backend_metal  (in c3_train_breakdown)        1201
+        _RNvMNtCsgwvG41YUj6o_21fandhe_ai_tensor_core6tensorINtB2_6TensorfE10contiguousCsk8EEVqwXjdA_18fandhe_ai_autodiff  (in c3_train_breakdown)        1029
+        iokit_user_client_trap  (in IOKit)        1029
+        start_wqthread  (in libsystem_pthread.dylib)        183
+        _RNvNtCsgwvG41YUj6o_21fandhe_ai_tensor_core15grad_reduce_ref25reduce_axes_to_target_f64  (in c3_train_breakdown)        81
+        _RNvMNtCsgwvG41YUj6o_21fandhe_ai_tensor_core6tensorINtB2_6TensorlE10contiguousCsk8EEVqwXjdA_18fandhe_ai_autodiff  (in c3_train_breakdown)        66
+        _RINvMNtCsgwvG41YUj6o_21fandhe_ai_tensor_core6tensorINtB3_6TensorfE15from_shape_fillNCNvNtCsk8EEVqwXjdA_18fandhe_ai_autodiff4eval12build_tensor0EB1p_  (in c3_train_breakdown)        57
+        _pthread_wqthread  (in libsystem_pthread.dylib)        43
+        _RNvNtCsk8EEVqwXjdA_18fandhe_ai_autodiff4grad24extremum_first_match_vjp  (in c3_train_breakdown)        34
+        _RNvNtCsgwvG41YUj6o_21fandhe_ai_tensor_core15grad_reduce_ref18bias_grad_rows_f64  (in c3_train_breakdown)        32
+        _RNvNtCsk8EEVqwXjdA_18fandhe_ai_autodiff4grad15reduce_to_shape  (in c3_train_breakdown)        29
+        __bzero  (in libsystem_platform.dylib)        29
+        IOGPUDeviceCheckAndLogSoftFaultCount  (in IOGPU)        18
+        _RNvXs2_NtCslpQyVAH6Cm8_23fandhe_ai_backend_metal3opsNtB5_15MetalBackendOpsNtNtCsgwvG41YUj6o_21fandhe_ai_tensor_core11backend_ops10BackendOps6gather  (in c3_train_breakdown)        18
+        _RNvNtCslpQyVAH6Cm8_23fandhe_ai_backend_metal20gather_scatter_model22validate_gather_launch  (in c3_train_breakdown)        14
+        _RNvNtCslpQyVAH6Cm8_23fandhe_ai_backend_metal20gather_scatter_model23validate_scatter_launch  (in c3_train_breakdown)        12
+        _RNvNtCsk8EEVqwXjdA_18fandhe_ai_autodiff4eval3add  (in c3_train_breakdown)        11
+        __psynch_cvbroad  (in libsystem_kernel.dylib)        11
+        _RNvMs_NtNtNtCsk8EEVqwXjdA_18fandhe_ai_autodiff2nn5optim5adamwNtB4_5AdamW22step_with_slot_hparams  (in c3_train_breakdown)        7
+        mach_msg2_trap  (in libsystem_kernel.dylib)        7
+        _RNvXs2_NtCslpQyVAH6Cm8_23fandhe_ai_backend_metal3opsNtB5_15MetalBackendOpsNtNtCsgwvG41YUj6o_21fandhe_ai_tensor_core11backend_ops10BackendOps7scatter  (in c3_train_breakdown)        6
+        _platform_memset  (in libsystem_platform.dylib)        6
+        mach_absolute_time  (in libsystem_kernel.dylib)        6
+
+Binary Images:
+       0x1028f8000 -        0x102ff02df +c3_train_breakdown (0) <2AB9DF2A-5A8B-39A1-AC42-5C2D525657ED> /Users/*/c3_train_breakdown
+       0x190c6c000 -        0x190cbb5f7  libobjc.A.dylib (973.1) <C0680DF6-9900-3C29-A071-95A031686EF8> /usr/lib/libobjc.A.dylib
+       0x190cbc000 -        0x190cc623f  libsharedcache.dylib (0) <BBF95357-BEBF-3D89-8900-2BBB14A667C5> /usr/lib/libsharedcache.dylib
+       0x190cc7000 -        0x190cedd3b  libdyld.dylib (27062) <62863BCA-DD60-3D32-A9DB-89099BA6F3D7> /usr/lib/system/libdyld.dylib
+       0x190cee000 -        0x190dad6e3  dyld (1.0.0 - 27062) <D341DDCB-7969-3A9C-8E03-0CF4751398A9> /usr/lib/dyld
+       0x190dae000 -        0x190db101f  libsystem_blocks.dylib (98.1) <6F304731-D95D-3501-B4AD-F2934F7F2446> /usr/lib/system/libsystem_blocks.dylib
+       0x190db2000 -        0x190e070df  libxpc.dylib (3298.1.1) <0791121F-B5FC-3F84-BF04-115E86D2D882> /usr/lib/system/libxpc.dylib
+       0x190e08000 -        0x190e27c13  libsystem_trace.dylib (1966.1.1) <B48A8E3E-A12A-3342-8321-428B555E965E> /usr/lib/system/libsystem_trace.dylib
+       0x190e28000 -        0x190edcf27  libcorecrypto.dylib (2109.0.22) <807AA6C9-5D8A-3CA5-B4CE-FACE5296EF6A> /usr/lib/system/libcorecrypto.dylib
+       0x190edd000 -        0x190f32c5f  libsystem_malloc.dylib (886.0.8) <2339CB57-FE5A-3154-A206-A76059C749EB> /usr/lib/system/libsystem_malloc.dylib
+       0x190f33000 -        0x190f7919f  libdispatch.dylib (1605.0.2) <022BF08F-0B3A-3225-9E65-16D1553CE90D> /usr/lib/system/libdispatch.dylib
+       0x190f7a000 -        0x190f7cd2b  libsystem_featureflags.dylib (108) <20C1CAB2-1F13-3426-8146-9CAE9FF2A33D> /usr/lib/system/libsystem_featureflags.dylib
+       0x190f7d000 -        0x190fffca3  libsystem_c.dylib (1786.0.3) <FBA7B23E-AA60-3A90-9AA4-A7A2E0AD63EE> /usr/lib/system/libsystem_c.dylib
+       0x191000000 -        0x191095033  libc++.1.dylib (2200.27) <1E9BA4AA-B5DA-3CF3-80AC-4B880049573F> /usr/lib/libc++.1.dylib
+       0x191096000 -        0x1910afeff  libc++abi.dylib (2200.27) <A21743EE-6E1C-3E74-97EA-7AF793DE4BDF> /usr/lib/libc++abi.dylib
