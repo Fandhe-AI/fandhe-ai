@@ -27,6 +27,6 @@
   - AC1（達成）: conv1d の順伝播＋逆伝播は step の 82.3% → 66.9%（基準 82.6% 未満。順伝播 119.1 → 65.6 ms、逆伝播 242.2 → 92.2 ms）。
   - AC2（達成）: 層 C の標本で `contiguous` は 14.4% → 5.5%、im2col / col2im は 12.5% → 6.1%。
   - 注意: 改善後の測定は #4824・#4825・#4826 をまとめて入れた状態で、PR ごとの寄与は分離していない。
-  - 受け入れ条件 3（既存の CPU 数値一致テスト）は §9 に無いため未取得。
+  - 受け入れ条件 3（既存の CPU 数値一致テスト）は PR #4831 の CI（Linux の `cargo test`）で通過。Mac 実機では CPU のテストを流していない。
 - `Op::Conv2d` の d_bias の `permute().contiguous()`、`Var::conv1d` の入力 `contiguous()` の重複、`Tensor::contiguous` の汎用高速化は影響が全バックエンドに及ぶため扱っていない。
 - `im2col.rs` の rayon 並列化は `determinism_inventory` の allowlist（決定性の棚卸し）が要るため入れていない。
