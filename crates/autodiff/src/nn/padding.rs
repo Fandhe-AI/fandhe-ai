@@ -160,7 +160,7 @@ mod tests {
         assert!(layer.forward(&x5).is_err());
     }
 
-    /// エラー経路（イシュー #2264 レビュー是正）: `ZeroPad2d::
+    /// エラー経路: `ZeroPad2d::
     /// forward_host`（tape 不要の推論経路。`Var::pad` を経由せず
     /// `pad_with_fallback` を直接呼ぶ）に巨大な pad 幅を渡しても、
     /// `Var::pad` 経由の `pad_huge_width_on_empty_input_is_rejected_

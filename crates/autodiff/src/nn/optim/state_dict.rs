@@ -375,8 +375,8 @@ fn decode_state_dict_impl(
 
     // 添字だけで巨大ループ・巨大メモリ確保（さらには `usize::MAX` 付近
     // での加算オーバーフロー）を誘発できないよう、`expected` 集合を
-    // 構築する前に checked 演算と入力規模の上限で弾く（P0 レビュー
-    // 指摘: 少数キーでも巨大な `num_slots` 1 件で `0..num_slots` の
+    // 構築する前に checked 演算と入力規模の上限で弾く（
+    // 少数キーでも巨大な `num_slots` 1 件で `0..num_slots` の
     // 全走査・大量の文字列生成を誘発できる問題への対応）。1 スロット
     // につき `buffer_names.len()` 本以上のキーが実際に存在しなければ
     // ならないため、`num_slots * buffer_names.len()` が実際のキー総数
@@ -459,8 +459,8 @@ fn decode_state_dict_impl(
             )));
         };
         // `step_count` は値域を検査しない（`load_state_dict` は `step()` の
-        // 到達可能な全域を受理する。モジュール冒頭 doc「符号化」節・
-        // イシュー #2174 PR #2304 P1 是正）。overflow 判定は `step()` 側の
+        // 到達可能な全域を受理する。モジュール冒頭 doc「符号化」節）。
+        // overflow 判定は `step()` 側の
         // `checked_add` に一元化されている。
         decode_u16x4_tensor(STEP_COUNT_KEY, step_count_tensor)?
     } else {

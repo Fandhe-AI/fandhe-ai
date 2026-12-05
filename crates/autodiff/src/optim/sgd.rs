@@ -90,7 +90,7 @@ impl SgdConfig {
     /// `DeviceParamStore::step` は `Sgd::new` を経由せず `SgdConfig` を
     /// 毎 step 直接適用するため、同じ検証（有限値・非負・nesterov 条件）
     /// を経ないまま NaN・不正値がデバイス側パラメータへ in-place 適用
-    /// されてしまう抜け穴があった（Review 指摘）。検証ロジックを本メソッド
+    /// されてしまう抜け穴があった。検証ロジックを本メソッド
     /// へ一本化し、両呼び出し元が同一基準を共有することでその抜け穴を
     /// 塞ぐ。
     pub fn validate(&self) -> Result<(), AutodiffError> {
@@ -303,8 +303,7 @@ impl Sgd {
         // `self.velocity.as_ref().map(|v| ... v[i] ...)` で件数検証なしに
         // 添字アクセスするため、ここでの検証は velocity の有無だけで
         // 判定し `use_momentum` の値に依存させない（添字アクセス前に
-        // 必ず件数・shape が検証された状態を保つ。Review 指摘: #193
-        // momentum PR）。
+        // 必ず件数・shape が検証された状態を保つ）。
         if let Some(velocity) = &self.velocity {
             if velocity.len() != params.len() {
                 return Err(AutodiffError::InvalidArgument(format!(
@@ -659,8 +658,7 @@ mod tests {
             .unwrap();
         // grad は要素ごとに異なる値にする: 全要素同値だと
         // param↔grad の要素対応がずれても出力が偶然一致してしまい、
-        // テストが対応関係の正しさを検証できない（Review 指摘: #193
-        // momentum PR）。
+        // テストが対応関係の正しさを検証できない。
         let g = tensor(vec![0.1, 0.2, 0.3, 0.4], &[2, 2]);
         assert!(!p.is_contiguous());
         let out = sgd.step(&[&p], &[&g]).unwrap();
@@ -680,7 +678,7 @@ mod tests {
         // param 側は contiguous のまま、grad 側のみ非 contiguous
         // （transpose view）にする。上のテストが param 側のみを非
         // contiguous にしていたため、grad 側の正規化経路は未検証
-        // だった（Review 指摘: #193 momentum PR）。
+        // だった。
         let p = tensor(vec![1.0, 2.0, 3.0, 4.0], &[2, 2]);
         let g = tensor(vec![0.1, 0.2, 0.3, 0.4], &[2, 2])
             .transpose_2d()

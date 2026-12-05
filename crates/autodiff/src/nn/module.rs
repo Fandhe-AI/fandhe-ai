@@ -93,7 +93,7 @@ pub(crate) fn strip_child_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a 
 }
 
 /// [`Module::requires_grad_snapshot`] が返す凍結状態の不透明スナップショット
-/// （PR #2426 レビュー是正。内部クレート専用で公開 API の範囲外）。
+/// （内部クレート専用で公開 API の範囲外）。
 ///
 /// 末端層は集約 bool 1 つ（`Leaf`）、`ModuleList`／`Sequential` は子ごとの再帰
 /// （`Nested`）、`ModuleDict` は挿入順の子ごとの再帰（`NestedDict`）で表す。別クレートの
@@ -217,9 +217,7 @@ pub trait Module {
         None
     }
 
-    /// [`Module::as_module_list`] と同型の明示フック（イシュー #2137
-    /// レビュー是正 PR #2234。review thread `PRRT_kwDOTuUCJc6lE8Gg`／
-    /// cursor\[bot\] `PRRT_kwDOTuUCJc6lE80z`）。`ModuleDict::
+    /// [`Module::as_module_list`] と同型の明示フック。`ModuleDict::
     /// set_requires_grad`（`nn/container.rs`）のロールバックが
     /// `ModuleList` と同じ再帰的スナップショット方式（`nn/
     /// container.rs::snapshot_requires_grad`／`restore_requires_grad`）を
@@ -713,7 +711,7 @@ pub trait Module {
     /// スナップショットを必ずこのメソッド経由で取る。公開 API の範囲外（内部クレート専用）。
     ///
     /// `&mut self` かつ `Result` なのは、別クレートのアダプタが `children`／`children_mut` の
-    /// 整合を状態変更前に検査して拒否できるようにするため（fail-closed。PR #2426 P1）。
+    /// 整合を状態変更前に検査して拒否できるようにするため（fail-closed）。
     /// 実装は状態を変更してはならない。
     #[doc(hidden)]
     fn requires_grad_snapshot(&mut self) -> Result<RequiresGradSnapshot, AutodiffError> {

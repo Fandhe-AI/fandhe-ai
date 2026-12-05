@@ -4775,7 +4775,7 @@ mod tests {
     }
 
     /// 新入口（optimizer 選択入口）の SGD 段の `Unsupported` は勾配書き込み後のため、フォールバック
-    /// 可能な `Unsupported` と区別できる `KernelLaunchFailed` へ変換する（#4368 レビュー）。既存の SGD
+    /// 可能な `Unsupported` と区別できる `KernelLaunchFailed` へ変換する。既存の SGD
     /// 入口は main と同じく `Unsupported` のまま返す。
     #[test]
     fn sgd_stage_unsupported_is_converted_only_on_the_optimizer_entry() {
@@ -7033,7 +7033,7 @@ mod tests {
         );
         // 事前検証も実行入口と同じ範囲（末尾活性化を許す）。末尾が非 `None`（FINAL_SIGMOID）の同じ
         // steps を両入口へ渡し、事前検証の成功を確認してから実行する（許可フラグが片方だけ false に
-        // 戻ると食い違いを検出できる。#4464 レビュー）。
+        // 戻ると食い違いを検出できる）。
         let fsteps: Vec<ChainStep<'_, '_>> = FINAL_SIGMOID
             .iter()
             .enumerate()
