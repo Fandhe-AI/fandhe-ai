@@ -289,14 +289,13 @@ impl CudaTranspose {
     //
     // `gemm_mma.rs::CudaMmaGemm::upload_f16`/`alloc_output_f16`/`launch_f16`
     // と同じ理由で、H2D/D2H を含まない「GPU 実行のみ」の
-    // 区間をベンチマークが計測できるよう公開する。`examples/
-    // gemm_transpose_bench.rs` は当初 `run_*`（転送込み）を計測していたが、
-    // PCIe 転送時間（数 ms オーダー）がカーネル本体の実行時間（数百 us
-    // オーダー）を支配し、naive/smem パディング/スウィズルの差がすべて
-    // 転送時間の中に埋もれて「常に比 1.00 に近い値」しか観測できない
-    // 欠陥があった。以下の `upload_f32`/`alloc_output_f32`/`launch_*_f32`/
-    // `download_f32` を使い、転送をベンチのウォームアップ外（計測区間外）
-    // へ切り出す。
+    // 区間をベンチマークが計測できるよう公開する。`run_*`（転送込み）で
+    // 計測すると PCIe 転送時間（数 ms オーダー）がカーネル本体の実行時間
+    // （数百 us オーダー）を支配し、naive/smem パディング/スウィズルの差が
+    // すべて転送時間の中に埋もれて「常に比 1.00 に近い値」しか観測できない。
+    // `examples/gemm_transpose_bench.rs` は以下の `upload_f32`/
+    // `alloc_output_f32`/`launch_*_f32`/`download_f32` を使い、転送をベンチの
+    // ウォームアップ外（計測区間外）へ切り出す。
 
     /// `src`（f32）をデバイスへ転送する。ベンチマークが計測区間外で使う
     /// ため公開する（`gemm_mma.rs::CudaMmaGemm::upload_f16` と同じ理由）。

@@ -217,10 +217,7 @@ build_bench_fandhe() { # build_bench_fandhe <out_exe_pathvar> [追加の cargo b
 
 # イシュー #1487: before 腕は常に registry 解決を意図する（本スクリプトの
 # 目的そのもの）。承認ピン `fandhe-ai =${BEFORE_PIN}` は借用ビュー
-# readout API を収録済み（#1487 でピン更新）のため、registry 解決の
-# まま通常ビルドする（旧 `bench_fandhe_pin_guard.sh` の早期停止ガードは
-# #1487 で撤去済み。after 腕は AB_PATCH_FACADE_PATH を必ず伴うため元々
-# 対象外）。
+# readout API を収録済みのため、registry 解決のまま通常ビルドする。
 echo "== build bench-fandhe (before: registry pin fandhe-ai =${BEFORE_PIN}) =="
 build_bench_fandhe BEFORE_EXE
 BEFORE_SOURCE="$(fandhe_ai_source_desc || true)"

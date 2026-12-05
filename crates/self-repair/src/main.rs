@@ -326,8 +326,8 @@ fn run_run(args: RunArgs) -> ExitCode {
     // `SelfRepairLoop::new` はゲートを値ごと（所有権を）受け取るため、ループ
     // 実行後もベンチ実測・4 シグナルを観測できるよう `Rc` 複製を先に取得して
     // おく（`--output` の `adopted_evidence` フィールド用。
-    // `tests/feature_addition_loop_completion_task_3_3c.rs`（旧 lib 直接呼び出し
-    // ハーネス）と同じ観測手段を CLI 本体側へ移した。`verify_direct_composite.rs`
+    // `tests/feature_addition_loop_completion_task_3_3c.rs` がこのフィールドを
+    // 読んで実測値を確かめる。`verify_direct_composite.rs`
     // の `evidence_sink`／`bench_measurement_sink` doc 参照）。
     let evidence_sink = verification_gate.evidence_sink();
     let bench_measurement_sink = verification_gate.bench_measurement_sink();
