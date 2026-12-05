@@ -438,6 +438,85 @@ pub fn matrix_layout_from_device_view(
     }
 }
 
+/// バッチ GEMM の 1 オペランド（`[batch.., rows, cols]` へ broadcast 済みの view）を、
+/// ホスト側で実体化せず GPU へ渡すための記述。
+///
+/// `ops.rs::MetalBackendOps::gemm_batched` が view の借用スライスを 1 回 upload し、
+/// バッチ `i` の要素オフセットを [`Self::batch_offset`] で求めて strided encode へ渡す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchedOperandView {
+    /// 末尾 2 軸の分類結果。
+    pub layout: MatrixLayout,
+    /// バッチ軸の形状（行優先で平坦化する順序）。
+    pub batch_shape: Vec<usize>,
+    /// バッチ軸ごとの要素 stride（broadcast 軸は 0）。
+    pub batch_strides: Vec<usize>,
+}
+
+impl BatchedOperandView {
+    /// 平坦バッチ番号 `flat`（行優先）の要素オフセット。overflow 時は `None`。
+    pub fn batch_offset(&self, flat: usize) -> Option<usize> {
+        let mut rem = flat;
+        let mut off = 0usize;
+        for (&dim, &stride) in self.batch_shape.iter().zip(&self.batch_strides).rev() {
+            if dim == 0 {
+                return None;
+            }
+            off = off.checked_add((rem % dim).checked_mul(stride)?)?;
+            rem /= dim;
+        }
+        (rem == 0).then_some(off)
+    }
+
+    /// 全バッチが読む最大の要素位置 + 1（`view_len` との照合用）。overflow 時は `None`。
+    fn max_extent(&self) -> Option<usize> {
+        let mut last = 0usize;
+        for (&dim, &stride) in self.batch_shape.iter().zip(&self.batch_strides) {
+            last = last.checked_add(dim.checked_sub(1)?.checked_mul(stride)?)?;
+        }
+        last.checked_add(required_span(&self.layout)?)
+    }
+}
+
+/// `[batch.., rows, cols]` の view（`shape`/`strides`）を [`BatchedOperandView`] へ分類する。
+///
+/// 次のいずれかは `None`（呼び出し元は従来の `contiguous()` 経路へ落とす）:
+/// 末尾 2 軸が `[rows, cols]` と不一致・`classify_2d` 不能・負のバッチ stride・
+/// 空次元・全バッチの到達範囲が `view_len`（upload するスライス長）を超える・
+/// `view_len` が実体化後の要素数 `materialized_len` を超える（現行よりバイト数が増える場合）。
+/// 計算はすべて checked 演算で行う（REQ-8）。
+pub fn batched_operand_view(
+    shape: &[usize],
+    strides: &[isize],
+    rows: usize,
+    cols: usize,
+    view_len: usize,
+    materialized_len: usize,
+) -> Option<BatchedOperandView> {
+    let rank = shape.len();
+    if rank < 3 || strides.len() != rank || shape[rank - 2..] != [rows, cols] {
+        return None;
+    }
+    let layout = classify_2d(&shape[rank - 2..], &strides[rank - 2..])?;
+    let batch_shape = shape[..rank - 2].to_vec();
+    if batch_shape.contains(&0) {
+        return None;
+    }
+    let mut batch_strides = Vec::with_capacity(rank - 2);
+    for &s in &strides[..rank - 2] {
+        batch_strides.push(usize::try_from(s).ok()?);
+    }
+    let view = BatchedOperandView {
+        layout,
+        batch_shape,
+        batch_strides,
+    };
+    if view_len > materialized_len || view.max_extent()? > view_len {
+        return None;
+    }
+    Some(view)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,5 +1175,66 @@ mod tests {
                 matrix_layout_from_device_view(shape, DeviceMatrixLayout::RowMajor).unwrap_err();
             assert!(matches!(err, BackendError::ShapeMismatch(_)), "{shape:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod batched_view_tests {
+    use super::*;
+
+    #[test]
+    fn transposed_tail_gives_transposed_layout_and_batch_offsets() {
+        // col_t: [N=2, G=1, P=4, K=3] strides [12, 12, 1, 4]（末尾 2 軸転置）
+        let v = batched_operand_view(&[2, 1, 4, 3], &[12, 12, 1, 4], 4, 3, 24, 24).unwrap();
+        assert!(v.layout.transposed);
+        assert_eq!(v.layout.ld, 4);
+        assert_eq!(v.batch_offset(0), Some(0));
+        assert_eq!(v.batch_offset(1), Some(12));
+        assert_eq!(v.batch_offset(2), None);
+    }
+
+    #[test]
+    fn broadcast_batch_axis_has_zero_stride() {
+        // w_mat [G=1,R,C] を [N=3,G=1,R,C] へ broadcast: stride [0,0,C,1]
+        let v = batched_operand_view(&[3, 1, 2, 5], &[0, 0, 5, 1], 2, 5, 10, 30).unwrap();
+        assert!((0..3).all(|i| v.batch_offset(i) == Some(0)));
+    }
+
+    #[test]
+    fn broadcast_middle_axis() {
+        // [B=2,1,..] -> [2,3,r=2,c=2]: strides [4,0,2,1]
+        let v = batched_operand_view(&[2, 3, 2, 2], &[4, 0, 2, 1], 2, 2, 8, 24).unwrap();
+        assert_eq!(v.batch_offset(0), Some(0));
+        assert_eq!(v.batch_offset(2), Some(0));
+        assert_eq!(v.batch_offset(3), Some(4));
+        assert_eq!(v.batch_offset(5), Some(4));
+    }
+
+    #[test]
+    fn rejects_unsupported_views() {
+        // 負 stride
+        assert!(batched_operand_view(&[2, 2, 2], &[-4, 2, 1], 2, 2, 8, 8).is_none());
+        // 末尾 2 軸の不一致
+        assert!(batched_operand_view(&[2, 2, 3], &[6, 3, 1], 2, 2, 12, 8).is_none());
+        // 空次元
+        assert!(batched_operand_view(&[0, 2, 2], &[4, 2, 1], 2, 2, 0, 0).is_none());
+        // 到達範囲が view_len 超過
+        assert!(batched_operand_view(&[2, 2, 2], &[4, 2, 1], 2, 2, 7, 8).is_none());
+        // 実体化より大きい view
+        assert!(batched_operand_view(&[2, 2, 2], &[100, 2, 1], 2, 2, 103, 8).is_none());
+        // overflow
+        assert!(
+            batched_operand_view(
+                &[usize::MAX, 2, 2],
+                &[isize::MAX, 2, 1],
+                2,
+                2,
+                8,
+                usize::MAX
+            )
+            .is_none()
+        );
+        // rank 2
+        assert!(batched_operand_view(&[2, 2], &[2, 1], 2, 2, 4, 4).is_none());
     }
 }
