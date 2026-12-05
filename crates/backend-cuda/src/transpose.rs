@@ -288,7 +288,7 @@ impl CudaTranspose {
     // --- f32: デバイス常駐 upload/launch/download 分離 API ---
     //
     // `gemm_mma.rs::CudaMmaGemm::upload_f16`/`alloc_output_f16`/`launch_f16`
-    // と同じ理由（advisor 指摘）で、H2D/D2H を含まない「GPU 実行のみ」の
+    // と同じ理由で、H2D/D2H を含まない「GPU 実行のみ」の
     // 区間をベンチマークが計測できるよう公開する。`examples/
     // gemm_transpose_bench.rs` は当初 `run_*`（転送込み）を計測していたが、
     // PCIe 転送時間（数 ms オーダー）がカーネル本体の実行時間（数百 us
@@ -614,7 +614,7 @@ impl CudaTranspose {
         }
         if k == 0 {
             // `gemm.rs::run_f32_kernel` の k==0 早期 return と同一の理由
-            // （advisor 指摘: k==0 のとき a/b は 0 要素スライスになり、
+            // （k==0 のとき a/b は 0 要素スライスになり、
             // `upload_f32` の `clone_htod` がそのまま 0 バイトのデバイス
             // バッファ確保を driver に要求する。一部環境の CUDA driver は
             // 0 バイト確保を `CUDA_ERROR_INVALID_VALUE` で拒否しうる。

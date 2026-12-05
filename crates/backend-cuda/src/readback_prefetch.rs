@@ -68,7 +68,7 @@ struct State {
     slots: HashMap<usize, Slot>,
     /// 世代番号。`release_all` で加算し、補充要求に載せた世代と完了時に突き合わせる。
     /// 解放後に完了した古い補充結果を破棄し、解放直後に Ready が再登録されて
-    /// 最大 `cap_bytes` が居座るのを防ぐ（REQ-14 の明示解放経路。PR #3540 指摘）。
+    /// 最大 `cap_bytes` が居座るのを防ぐ（REQ-14 の明示解放経路）。
     epoch: u64,
     hits: u64,
     waits: u64,
@@ -118,7 +118,7 @@ impl Prefetcher {
                 while let Ok((numel, epoch)) = rx.recv() {
                     // 確保前に世代と Pending 状態を確認し、解放済みの古い要求は確保・事前タッチせず破棄する
                     // （release_all と readback の反復でキューに溜まった古い要求が、最大 128 MiB の確保で
-                    // メモリ帯域を消費し現世代の補充を遅らせるのを防ぐ。PR #3540 指摘）。
+                    // メモリ帯域を消費し現世代の補充を遅らせるのを防ぐ）。
                     {
                         let g = lock(&worker_shared);
                         let live = g.epoch == epoch

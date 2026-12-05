@@ -303,9 +303,7 @@ mod tests {
     /// ＋葉 7 個の 13-entry プラン（`ops.len() == 13 >
     /// MAX_FUSED_SEGMENT_NODES(=12)` だが `Input` 除外後の演算ノード数
     /// は `6 <= 12`）は `FusionPlan` 構築時の制約を満たす有効なプラン
-    /// であり、`match_elementwise_plan` は受理しなければならない
-    /// （修正前は `ops.len()` を直接 `MAX_FUSED_SEGMENT_NODES` と比較
-    /// していたため誤って拒否し per-op フォールバックへ落ちていた）。
+    /// であり、`match_elementwise_plan` は受理しなければならない。
     #[test]
     fn match_elementwise_plan_accepts_wide_plan_with_many_leaves() {
         let plan = FusionPlan::from_ops(

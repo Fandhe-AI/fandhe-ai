@@ -81,7 +81,7 @@ pub struct CudaReduce {
     stream: Arc<CudaStream>,
     /// `elementwise.rs::CudaElementwise::ordinal` と同じ役割
     /// （`Self::with_driver_call` が `context_cache::with_driver_call`
-    /// を呼ぶ際のキー。イシュー #1349・PR #1390 是正の踏襲）。
+    /// を呼ぶ際のキー）。
     ordinal: usize,
     allocator: Arc<CudaAllocator>,
     sum_all_partial_f32: CudaFunction,
@@ -179,7 +179,7 @@ impl CudaReduce {
 
     /// `CudaReduce` の driver 呼び出しを CUDA Graph capture 排他へ参加
     /// させる共通ヘルパー（`mse.rs::CudaMse::with_driver_call` と同じ
-    /// 設計。PR #1390 是正の踏襲）。
+    /// 設計）。
     fn with_driver_call<T>(
         &self,
         f: impl FnOnce() -> Result<T, CudaError>,

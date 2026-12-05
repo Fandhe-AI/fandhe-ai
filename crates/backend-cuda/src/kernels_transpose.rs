@@ -242,7 +242,7 @@ pub const TILED_TRANSPOSED_SHARED_MEM_BYTES: u32 = (kernels::TILE * kernels::TIL
 /// 計算する一方、`transpose.rs::tiled_launch_config`／
 /// `validate_tiled_transposed_gemm_dims` は [`TRANSPOSE_TILE`] を使う
 /// ため、両者が独立に変更されるとブロック次元と共有メモリ確保サイズの
-/// 対応が静かに崩れる（advisor 指摘: 「TRANSPOSE_TILE と kernels::TILE
+/// 対応が静かに崩れる（「TRANSPOSE_TILE と kernels::TILE
 /// という 1 つの数値に対する 3 つの情報源」の結合を明示的に固定する）。
 const _: () = assert!(TRANSPOSE_TILE == kernels::TILE);
 
@@ -367,7 +367,7 @@ mod tests {
             );
         }
 
-        // advisor 指摘: EPILOGUE_TRANSPOSE_PAD_F32 は
+        // EPILOGUE_TRANSPOSE_PAD_F32 は
         // TILED_TRANSPOSED_SHARED_MEM_BYTES（コンパイル時 assert が検査する
         // 共有メモリ確保サイズ）の唯一の入力だが、needle テストが無いと
         // Rust 側の値を変更してもカーネル文字列側の `#define PAD` が

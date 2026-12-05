@@ -295,9 +295,8 @@ mod tests {
 
     /// イシュー #1139: GB10（sm_121）実測 SM 数 48・`TILED_F32_BM`/`BN`
     /// （#1032 以降 64。`kernels.rs` 参照）の組を直接ピン留めする。
-    /// `lib.rs::Diagnostics::tiled_f32_swizzle_group_width` が #1139 是正
-    /// 前は `kernels::TILE`（32）を単位として渡しており本組と食い違って
-    /// いたため、単位是正後の呼び出し値がこれまでの実測（32×32 単位。
+    /// `lib.rs::Diagnostics::tiled_f32_swizzle_group_width` が渡す単位
+    /// （`TILED_F32_BM`/`BN`＝64）での呼び出し値がこれまでの実測（32×32 単位。
     /// `select_swizzle_group_width_pins_example_sm_count_28_to_g8` 系）と
     /// 同じ g8 に帰着することを機械的に固定する。
     ///
@@ -442,7 +441,7 @@ mod tests {
         // かつ正方形（m=n=SWIZZLE_APPLY_MIN_SQUARE_DIM）のため適用。
         assert!(should_apply_swizzle(M, N, 64, 32, 4096));
         // 総タイル数は 2048 以上（2048 x 1）だが N 軸ブロック数 1 が
-        // SWIZZLE_APPLY_MIN_N_BLOCKS(32) 未達のため未適用（PR #784 是正）。
+        // SWIZZLE_APPLY_MIN_N_BLOCKS(32) 未達のため未適用。
         assert!(!should_apply_swizzle(M, N, 2048, 1, 4096));
         // 同様に M 方向のみ大きい非正方形状（総タイル数 4096 は閾値以上）も
         // N 軸ブロック数 1 が未達のため未適用。
@@ -456,7 +455,7 @@ mod tests {
     /// 判定のみを分離する。
     #[test]
     fn should_apply_swizzle_rejects_unverified_skewed_shapes_even_when_tile_count_is_sufficient() {
-        // 指摘に挙げられた具体例そのもの: M=32768, N=512
+        // 具体例: M=32768, N=512
         // （num_m_blocks=32768/64=512, num_n_blocks=512/128=4）。
         // 総タイル数 512*4=2048（閾値ちょうど）だが N 軸ブロック数 4 が
         // SWIZZLE_APPLY_MIN_N_BLOCKS(32) 未達のため未適用（かつ非正方形）。
@@ -499,7 +498,7 @@ mod tests {
     /// [`SWIZZLE_APPLY_MIN_K`]（=4096）ちょうど・以上のときだけ適用されることを検査する。
     #[test]
     fn should_apply_swizzle_rejects_shapes_with_k_below_measured_point() {
-        // 指摘に挙げられた具体例そのもの: M=N=4096, K=8。
+        // 具体例: M=N=4096, K=8。
         assert!(!should_apply_swizzle(4096, 4096, 64, 32, 8));
         // 従来 (m,n,k)=(4096,4096,32) の bit 一致検証で使っていた
         // 省メモリ用 k=32 も、K ガード追加後は未適用になる
@@ -568,7 +567,7 @@ mod tests {
     /// 実測承認済みの下限形状（M=N=K=4096）で `should_apply_swizzle` の
     /// ドキュメンテーションコメントが主張する「`square_ok && dim_ok` が
     /// 成立すれば `tile_count_ok`/`axis_ok` も自動的に成立する」を機械検証
-    /// する（advisor 指摘: 縮小のみであることをコメントで主張するだけでなく
+    /// する（縮小のみであることをコメントで主張するだけでなく
     /// テストで裏付ける）。`kernels_mma::MMA_BM`/`MMA_BN` 値をここへ焼き込む
     /// のは、本モジュールが `kernels_mma` に依存しない独立性を保つ既存方針
     /// （本ファイル冒頭コメント）に揃えるため（値の一致は `gemm_mma.rs` 冒頭

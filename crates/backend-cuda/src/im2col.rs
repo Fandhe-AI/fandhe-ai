@@ -1734,7 +1734,7 @@ mod tests {
     }
 
     /// カーネルがパディング後の入力より大きい形状・空間 0 は shape 導出（`im2col_out_shape`）が拒否するため、
-    /// `P == 0` は通常は到達しない。`ops.rs` の `P == 0` 早期 return は多層防御（PR #4570 指摘）。
+    /// `P == 0` は通常は到達しない。`ops.rs` の `P == 0` 早期 return は多層防御。
     #[test]
     fn derive_backward_dims_rejects_oversized_kernel_and_empty_spatial() {
         let params = Conv2dParams::new([3, 3], [1, 1], [0, 0], [1, 1], 1).unwrap();

@@ -160,7 +160,7 @@ fn cuda_gemm_new_second_construction_reuses_module_cache() {
     // へ並行 insert し、gemm1 自身が insert したエントリを 2nd 構築前に
     // evict してしまう窓を検出するため、テスト開始時点から起点を取る
     // （`evicts_before_second`〈gemm2 構築直前〉だけでは gemm1 構築中の
-    // evict を見逃す。イシュー #1107・advisor 指摘）。
+    // evict を見逃す）。
     let evicts_before = cache.evict_count();
 
     let gemm1 = match CudaGemm::new(&device) {
@@ -202,8 +202,7 @@ fn cuda_gemm_new_second_construction_reuses_module_cache() {
     // 自身のエントリを insert している最中に他テストが割り込んで evict
     // する事象は狭い窓（`evicted_during_window`）では捕捉できない。
     // GB10 実測（before=9, after=15）の再現時に狭い窓が 0 でも広い窓が
-    // 非ゼロであれば「gemm1 構築中の並行 evict」が原因と切り分けられる
-    // （イシュー #1107。advisor 指摘で追加）。
+    // 非ゼロであれば「gemm1 構築中の並行 evict」が原因と切り分けられる。
     let evicted_since_start = evicts_after_second.saturating_sub(evicts_before);
 
     // 2 回目も同一デバイス上の構築のため、TF32 WMMA 系の可用性は 1 回目

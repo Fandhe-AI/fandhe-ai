@@ -3464,7 +3464,7 @@ mod tests {
         );
     }
 
-    /// advisor 指摘（PR レビュー相当）: `load_matrix_sync` の呼び出し回数
+    /// `load_matrix_sync` の呼び出し回数
     /// と TF32 明示変換ループ（`wmma::__float_to_tf32` を呼ぶ `for` ループ）
     /// の出現回数が一致することを検査する。fragment ロード直後の変換適用は
     /// 数値契約の根幹（既存 `WMMA_TF32_F32_OPT_BODY` と同一契約）であり、

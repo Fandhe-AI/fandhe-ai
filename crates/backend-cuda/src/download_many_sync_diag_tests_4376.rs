@@ -34,7 +34,7 @@ fn download_many_waits_once_and_matches_sequential_download() {
     let many = mem.download_many(&refs).expect("download_many");
     let d = gemm_launch_diag_snapshot().since(before);
     // ホストが実際に待つのは明示のストリーム同期 1 回だけ。複製時の `event.synchronize()`（`event_syncs`）は
-    // 同期成功後の完了済み event の照会で、待ちではない。ストリームへの wait・再記録は行わない（PR #4470）。
+    // 同期成功後の完了済み event の照会で、待ちではない。ストリームへの wait・再記録は行わない。
     assert_eq!(
         d.stream_syncs, 1,
         "download_many は待ちを 1 回にまとめる: {d:?}"

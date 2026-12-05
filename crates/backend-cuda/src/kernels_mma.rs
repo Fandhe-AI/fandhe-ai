@@ -178,8 +178,8 @@ pub const MMA_B_PAD: u32 = MMA_BN + 8;
 /// `gemm_auto.rs::derive_stages_for_device` からも参照されるようになったが
 /// （デバイス実測 SMEM 予算のクランプ上限として。`gemm_auto.rs` 冒頭の
 /// コンパイル時契約検査コメント参照）、rustc 1.88 系の dead-code 解析が
-/// 誤って未使用と判定する既知の quirk（1.92 以降では解消済み。`#149` PR CI
-/// 指摘対応）への対策として `#[allow(dead_code)]` は保守的に残す（この
+/// 誤って未使用と判定する既知の quirk（1.92 以降では解消済み）
+/// への対策として `#[allow(dead_code)]` は保守的に残す（この
 /// crate 内参照追加により quirk 自体が解消したかは 1.88 系での再実測なし
 /// には確認できないため、断定しない）。
 #[allow(dead_code)]

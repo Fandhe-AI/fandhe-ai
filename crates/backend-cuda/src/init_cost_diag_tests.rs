@@ -110,7 +110,7 @@ fn measure_one_trial() -> TrialSample {
 
     // 本番と同一の単一呼び出し（`CudaGemm::new`）での (p2)+(p3) 合計実測。
     //
-    // Review #945 指摘: 本番経路（`ops.rs::CudaBackendOps::gemm`）は呼び出し
+    // 本番経路（`ops.rs::CudaBackendOps::gemm`）は呼び出し
     // ごとに新規 `CudaDevice::new` を都度構築する設計（`ops.rs`
     // `CudaBackendOps` 構造体ドキュメンテーションコメント参照）であり、直前に
     // 同一デバイス上で同じ 8 カーネルを compile_ptx／load_module 済みという
@@ -121,7 +121,7 @@ fn measure_one_trial() -> TrialSample {
     // `gemm_new_secs` を汚染しないための隔離目的）。
     //
     // ただし本ファイル冒頭「なぜドライバ側 JIT キャッシュ…単一条件で計測
-    // するか」節（Review #945 再指摘）のとおり、これはハンドルレベルの
+    // するか」節のとおり、これはハンドルレベルの
     // module 常駐を排除するのみであり、**同一プロセス・同一 device ordinal
     // が接続する CUDA primary context・driver 側 JIT キャッシュまでは隔離
     // しない**。よって `gemm_new_secs` は本番のコールドプロセス初回呼び出し

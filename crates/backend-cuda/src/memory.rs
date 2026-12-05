@@ -1602,7 +1602,7 @@ impl CudaMemory {
     /// `MemoryOps` 実装の各公開メソッド（本 impl 直後の `impl MemoryOps for
     /// CudaMemory`）が唯一の driver 呼び出し境界として使う共通ヘルパー
     /// （イシュー #1013 設計文書 §9 item 9「TOCTOU 回避のため事前検査を
-    /// 別ステップにしない」・PR #1064 の Phase C 結線）。
+    /// 別ステップにしない」）。
     ///
     /// `begin_driver_call` を演算入口で 1 回だけ呼び（`resource_generations`
     /// に、当該演算が読み書きする既存 `DeviceBuffer` の
@@ -1823,8 +1823,7 @@ impl MemoryOps for CudaMemory {
         // 同じ `BackendError::DeviceMismatch` に統一する。`CudaError` を
         // 経由すると `map_cuda_error` で実態と異なるエラー種別
         // （`DeviceAllocationFailed`）に化けてしまうため、ここで直接
-        // 判定する（3 バックエンド共通のハンドル型不一致検出。レビュー
-        // 指摘対応）。
+        // 判定する（3 バックエンド共通のハンドル型不一致検出）。
         if buffer.downcast_handle::<CudaBufferHandle>().is_none() {
             return Err(BackendError::DeviceMismatch);
         }

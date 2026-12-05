@@ -122,8 +122,7 @@ impl CompiledDims {
     /// 非選択次元の実際の値が異なっても同一カーネル（同一キャッシュ
     /// エントリ）を再利用できることが本メソッドの目的であり、
     /// [`CudaKernelDescriptor::new`] は本メソッドの戻り値を `shape` として
-    /// 保持することでこれを構造的に強制する（呼び出し元の規律に頼らない。
-    /// PR #643 レビューの教訓と同方針）。
+    /// 保持することでこれを構造的に強制する（呼び出し元の規律に頼らない）。
     pub fn cache_shape(
         &self,
         shape: fandhe_ai_tensor_core::dispatch::GemmShape,
@@ -503,8 +502,7 @@ pub struct CudaKernelCacheKey {
     /// ハッシュ縮退なしの厳密一致になる。
     ///
     /// 外部への公開 getter は設けない（`pub(crate)` に留める）:
-    /// `RenderedMmaKernel` がソース文字列を外部へ返さない設計（PR #643
-    /// P0 対応）を採っており、キー経由でソース全文が漏出する新たな公開
+    /// `RenderedMmaKernel` がソース文字列を外部へ返さない設計を採っており、キー経由でソース全文が漏出する新たな公開
     /// 経路を作らないため。
     source: String,
 }
@@ -634,7 +632,7 @@ impl CudaKernelCacheKey {
         // （`push_len_prefixed_str` のドキュメンテーションコメント参照）。
         push_len_prefixed_str(&mut buf, &self.source);
 
-        // v3（イシュー #519・cursor[bot] 指摘・PR #674）: 次元ごとの
+        // v3: 次元ごとの
         // compile-time 定数化選択。`cache_key_shape` は非選択次元を
         // sentinel `0` に正規化するため、`compiled_dims` 自体を含めない
         // と異なる選択ポリシー（例: 全次元 `0` の `DYNAMIC_ALL` shape と
@@ -4452,8 +4450,7 @@ mod tests {
         // 要素数まで変えると `canonical_bytes` はその時点で既に異なる
         // バイト列になり、区切り文字方式であれば
         // `"x" + "yz"` == `"xy" + "z"` に縮退しうる、という本テストが
-        // 否定したい境界曖昧化を実際には検証しないまま通過してしまう
-        // （advisor 指摘）。
+        // 否定したい境界曖昧化を実際には検証しないまま通過してしまう。
         let flags_x_source_yz = CudaKernelCacheKey::new(
             sample_descriptor(),
             (8, 0),
@@ -4478,16 +4475,13 @@ mod tests {
         );
     }
 
-    // 回帰テスト（イシュー #519・cursor[bot] 指摘・PR #674・High
-    // Severity）: `canonical_bytes`／`stable_hash`（ディスク永続キー側）が
-    // `compiled_dims` の選択差を検知できることを検証する。修正前は
-    // `canonical_bytes` が正規化前の生 `shape` をハッシュし
-    // `compiled_dims` を含めていなかったため、同一の生 `shape` を持ち
-    // `compiled_dims` のみが異なる（= `cache_key_shape` も異なる）2 つの
-    // descriptor が `source` 一致のみで同一 `stable_hash` を共有しえた
-    // （メモリ上キー〈`PartialEq`/`Hash` は `cache_key_shape`・
-    // `compiled_dims` 済みで正しかった〉とディスクキーの乖離。キャッシュ
-    // 汚染・誤ヒットのリスク）。
+    // 回帰テスト: `canonical_bytes`／`stable_hash`（ディスク永続キー側）が
+    // `compiled_dims` の選択差を検知できることを検証する。同一の生 `shape` を
+    // 持ち `compiled_dims` のみが異なる（= `cache_key_shape` も異なる）2 つの
+    // descriptor が `source` 一致のみで同一 `stable_hash` を共有しないことを
+    // 固定する（メモリ上キー〈`PartialEq`/`Hash` は `cache_key_shape`・
+    // `compiled_dims` 済み〉とディスクキーが乖離すると、キャッシュ
+    // 汚染・誤ヒットのリスクがある）。
     #[test]
     fn stable_hash_distinguishes_compiled_dims_with_same_raw_shape() {
         let same_raw_shape = GemmShape::new(4096, 4096, 4096);
@@ -4678,8 +4672,7 @@ mod tests {
         assert!(matches!(result, Err(CudaError::CacheDirUnavailable { .. })));
     }
 
-    // 安全側の検証: 相対パスの XDG_CACHE_HOME は拒否する（PR #659 レビュー
-    // 指摘。`XDG_CACHE_HOME=.` のようにカレントディレクトリ（呼び出し
+    // 安全側の検証: 相対パスの XDG_CACHE_HOME は拒否する（`XDG_CACHE_HOME=.` のようにカレントディレクトリ（呼び出し
     // コンテキストによってはリポジトリツリー内）を指す相対パスを未検証で
     // `Path::join` すると、override 検証を回避してキャッシュがリポジトリ
     // ツリー内へ落ちてしまうため、override と同じ fail-closed 検証を課す）。
@@ -4805,7 +4798,7 @@ mod tests {
         assert!(matches!(result, Err(CudaError::CacheDirUnavailable { .. })));
     }
 
-    // 回帰ガード（advisor 指摘）: `workspace_root` containment 検証の追加が
+    // 回帰ガード: `workspace_root` containment 検証の追加が
     // 「カレントディレクトリを境界に使う」という誤った実装に陥っていない
     // ことを確認する。`workspace_root` が解決結果と無関係な場所を指す限り、
     // XDG_CACHE_HOME／HOME フォールバックは引き続き成功しなければならない
@@ -4975,7 +4968,7 @@ mod tests {
     /// `create_dir` で作る（PID 再利用による残骸や、world-writable な
     /// `/tmp` に先置きされたディレクトリ・symlink を黙って受け入れず、
     /// `AlreadyExists` なら最大 8 回まで別名で再試行する）。
-    /// `jit_cache_bench_tests::fresh_temp_dir` と同じ方式（Review #698 対応）。
+    /// `jit_cache_bench_tests::fresh_temp_dir` と同じ方式。
     /// 戻り値は `PathBuf` のままで、呼び出し元がテスト末尾で
     /// `remove_dir_all` して片付ける（Drop ガード化は対象外）。
     #[cfg(unix)]

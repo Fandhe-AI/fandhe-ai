@@ -64,7 +64,7 @@ fn sample_key() -> CudaKernelCacheKey {
 /// `create_dir` で作る（PID 再利用による残骸や、world-writable な
 /// `/tmp` に先置きされたディレクトリ・symlink を黙って受け入れず、
 /// `AlreadyExists` なら最大 8 回まで別名で再試行する）。
-/// `jit_cache_bench_tests::fresh_temp_dir` と同じ方式（Review #698 対応）。
+/// `jit_cache_bench_tests::fresh_temp_dir` と同じ方式。
 /// 戻り値は `PathBuf` のままで、呼び出し元がテスト末尾で
 /// `remove_dir_all` して片付ける（Drop ガード化は対象外）。
 fn fresh_temp_dir(label: &str) -> PathBuf {

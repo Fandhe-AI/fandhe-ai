@@ -2330,8 +2330,7 @@ impl CudaBackendOps {
 /// `backend-cpu::ops::CpuBackendOps::gemm_bias_act` の分岐条件
 /// （`bias` が `None`、または `bias.shape()` が厳密に `[n]`
 /// の場合にのみ融合カーネルへ進む）と同一の意味論を CUDA 側にも適用する
-/// （バックエンド間で `gemm_bias_act` の経路依存の挙動差を作らない。
-/// イシュー #203 Review 指摘と同じ理由）。
+/// （バックエンド間で `gemm_bias_act` の経路依存の挙動差を作らない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GemmBiasActRoute {
     /// 融合カーネル（epilogue 内で bias 加算・activation を適用）へ進む。
@@ -6683,7 +6682,7 @@ impl BackendOps for CudaBackendOps {
 
         if m == 0 || n == 0 {
             // 早期 return でも poison 状態・世代は fail-closed に検査する
-            // （`gemm_resident_rhs` の同種分岐と同じ理由。PR #1064 追補）。
+            // （`gemm_resident_rhs` の同種分岐と同じ理由）。
             context_cache::begin_driver_call_waiting(
                 self.ordinal,
                 &resident_generations,
@@ -6753,7 +6752,7 @@ impl BackendOps for CudaBackendOps {
 
         // `device_handle_raw`（キャッシュミス時の `CudaDevice::new`）自体も
         // poison 検査・観測の対象に含める（`gemm_resident_rhs` と同じ
-        // 理由。PR #1064 追補）。
+        // 理由）。
         let device = self.with_driver_call(
             &resident_generations,
             |e| BackendError::CudaUnavailable(e.to_string()),
@@ -6778,8 +6777,7 @@ impl BackendOps for CudaBackendOps {
         let a_arg = a_full.as_arg();
 
         // キャッシュ構築（`cached_gemm`）自体の driver 呼び出しも同じ
-        // 観測対象とする（`gemm_resident_rhs` と同じ理由。PR #1064
-        // 追補）。
+        // 観測対象とする（`gemm_resident_rhs` と同じ理由）。
         let gemm = self.with_driver_call(
             &resident_generations,
             |e| BackendError::CudaUnavailable(e.to_string()),
@@ -7072,7 +7070,7 @@ impl BackendOps for CudaBackendOps {
     /// 手順は [`Self::linear_forward_device`] に揃える: デバイス一致検査 → 共通検証
     /// （`tensor-core::validate_paged_kv_append`。FFI より前）→ 世代検査対象
     /// （`k_new`・`v_new`・`k_pool`・`v_pool`）の収集 → **自明な早期 return（0 行）でも
-    /// `begin_driver_call` で poison と世代を検査**（PR #1064 の先例）→ ハンドル取り出しと
+    /// `begin_driver_call` で poison と世代を検査** → ハンドル取り出しと
     /// 長さ検査 → `with_driver_call` 内で起動。同期しない（同期点は呼び出し元の `download`）。
     /// `_tracked` 版は上書きしない（既定の委譲。同一ストリームの FIFO と ordinal 単位 poison で
     /// 表す。`docs/inference-chain-single-sync-design.md` 決定 5 と同型）。
@@ -7286,7 +7284,7 @@ impl BackendOps for CudaBackendOps {
         if numel == 0 {
             // 早期 return でも poison 状態・世代は fail-closed に検査する
             // （`linear_forward_device` の `m == 0 || n == 0` 早期
-            // return と同じ理由。PR #1064 追補）。
+            // return と同じ理由）。
             context_cache::begin_driver_call_waiting(
                 self.ordinal,
                 &resident_generations,
@@ -7738,7 +7736,7 @@ impl BackendOps for CudaBackendOps {
                     // `launch_tiled_f32_resident_nt` が返す転置中間バッファ
                     // （`PooledCudaHandle`）は `readback` 完了まで保持する
                     // 契約（同メソッドのドキュメンテーションコメント
-                    // 参照。advisor 指摘: 早期 drop はプール返却・実解放が
+                    // 参照。早期 drop はプール返却・実解放が
                     // GEMM カーネル完了前に走りうる）。`_b_std` として
                     // 束縛し、`readback` 呼び出しが終わるまで生存させる。
                     let _b_std = gemm.launch_tiled_f32_resident_nt(
@@ -8189,7 +8187,7 @@ impl BackendOps for CudaBackendOps {
         // `gather` の空出力早期リターンと同じ理由: 出力が空であれば
         // `index` の実体化（`.contiguous()`）自体が不要（`checked_shape_
         // numel` 適用前に空を確定させ、病的 shape での誤拒否・panic を
-        // 避ける。PR #1795 の教訓）。
+        // 避ける）。
         if out_shape.contains(&0) {
             return Tensor::new(Vec::new(), &out_shape).map_err(BackendError::ShapeMismatch);
         }
@@ -8258,7 +8256,7 @@ impl BackendOps for CudaBackendOps {
     /// が正。`dim` を [`reduce_out_shape`] で再検査してから
     /// `.contiguous()`（内部で `numel()` の無検査乗算を呼ぶ）より前に
     /// 要素数積のオーバーフローを検査する（`gather`／`unique` と同じ
-    /// `checked_shape_numel` 適用方針。PR #1795／#1828 の教訓と同型）。
+    /// `checked_shape_numel` 適用方針）。
     fn cumsum(&self, x: &Tensor<f32>, dim: usize) -> Result<Tensor<f32>, BackendError> {
         self.run_scan(x, dim, ScanOpKind::Sum)
     }
@@ -8431,7 +8429,7 @@ impl BackendOps for CudaBackendOps {
         // モジュール冒頭「opt-in ゲート」の契約: ゲート OFF 時は
         // `device_handle_raw` 等の driver 呼び出しに一切触れず
         // `Unsupported` を返す。CUDA 非搭載環境でも `CudaUnavailable` に
-        // ならず、本 PR 導入前と atomic load 1 回を除き bit 同一の挙動を
+        // ならず、ゲート導入前と atomic load 1 回を除き bit 同一の挙動を
         // 保つ）。
         if gpu_elementwise_fusion_enabled()
             && let Some(program) = match_elementwise_plan(plan)
@@ -8618,8 +8616,7 @@ impl BackendOps for CudaBackendOps {
         })
     }
 
-    /// 対称固有値分解（イシュー #2675。これまで CUDA ではオーバーライドが
-    /// なく trait 既定の `Unsupported` に落ちていた）。入口の流れは
+    /// 対称固有値分解（イシュー #2675）。入口の流れは
     /// [`Self::linalg_cholesky`] と同じ。空入力は `eigenvalues [0]`・
     /// `eigenvectors [0,0]`。
     fn linalg_eigh(&self, a: &Tensor<f32>) -> Result<EighFactors, BackendError> {
@@ -10379,8 +10376,6 @@ fn sgd_step_device_impl(
     }
     let use_momentum = config.momentum != 0.0;
     if let Some(v) = &velocity {
-        // デバイス不一致とテンソル shape 不一致を同一の
-        // `ShapeMismatch` に丸めていた（Review 指摘）。
         // `BackendOps::sgd_step_device` の契約（`param`/`grad` と同じ
         // く、デバイス不一致は `DeviceMismatch` を返す）に velocity
         // も揃えるため、判定を分離する。
@@ -12632,7 +12627,7 @@ mod tests {
     // #3111）の CI 実行可能な回帰テスト（実機不要）。`linear_forward_device` の
     // 同種テスト（poison／stale generation／DeviceMismatch）と同じ手法・同じ
     // 専用 ordinal 払い出し方針。自明な早期 return（0 行・batch 0）でも poison・
-    // 世代検査に参加すること（PR #1064 の先例）と、FFI より前の検証拒否を確認する。
+    // 世代検査に参加することと、FFI より前の検証拒否を確認する。
     // ---------------------------------------------------------------
 
     fn paged_layout() -> PagedKvLayout {

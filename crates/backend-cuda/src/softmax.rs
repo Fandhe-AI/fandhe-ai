@@ -621,8 +621,8 @@ mod tests {
     // 8 op 列は `tensor-core` 側の受け入れ済みテスト
     // （`plan.rs::from_ops_builds_softmax_plan_with_row_fusion_metadata`）
     // と厳密同一の並びを使う（手書きの op 列と `match_softmax_plan` の
-    // 期待値がズレていないかをこの構築経路自体が検証する。advisor
-    // 指摘: マッチャが「一度も一致しない」まま緑になる回帰を防ぐ）。
+    // 期待値がズレていないかをこの構築経路自体が検証する。
+    // マッチャが「一度も一致しない」まま緑になる回帰を防ぐ）。
 
     fn build_canonical_softmax_plan(axis: Option<usize>, output_shape: Vec<usize>) -> FusionPlan {
         let ops = vec![
