@@ -90,7 +90,7 @@ fn backend_cpu_src_dir() -> PathBuf {
 
 /// rayon 並列イテレータ・`rayon::` 直接参照のいずれかを含むファイル名
 /// （`src/` からの相対パス、`/` 区切り）の固定 allowlist。
-/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（25 件）。
+/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（26 件）。
 /// `gemm_blis/jobgrid_probe.rs` は `gemm_blis/mod.rs` で `#[cfg(test)]` ゲート済みの
 /// 診断プローブ（本番ビルドに含まれない）。`gemm_prefetch_bandwidth_diag_tests.rs` は `#[cfg(all(test,
 /// target_arch = "aarch64"))]` ゲート済みのテスト専用ファイル（`src/
@@ -110,6 +110,8 @@ const RAYON_MARKER_FILE_ALLOWLIST: &[&str] = &[
     "gemm_blis/sme_small_sched.rs",
     "gemm_prefetch_bandwidth_diag_tests.rs",
     "huber.rs",
+    // im2col.rs: N 方向分割のみ。各出力要素の書き手は 1 チャンクで col2im の加算順も不変。
+    "im2col.rs",
     "kl_div.rs",
     "layer_norm.rs",
     "lib.rs",
@@ -147,7 +149,7 @@ fn contains_generic_par_marker(text: &str) -> bool {
 /// 等の rayon 並列イテレータ命名にも fail-closed に対応する
 /// （`docs/autodiff-determinism-mode-design.md` §3.3）。`into_par_iter`（`par_` 接頭
 /// 辞パターンに当たらない）・`par_bridge`・`rayon::` は個別に維持し、
-/// allowlist（25 件。§2.1）を後退させない。
+/// allowlist（26 件。§2.1）を後退させない。
 fn contains_rayon_marker(content: &str) -> bool {
     content.contains("into_par_iter")
         || content.contains("par_bridge")

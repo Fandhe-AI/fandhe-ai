@@ -15,8 +15,20 @@
 //! - 座標計算は `usize` の通常減算だと負値でアンダーフローしうるため `checked_mul`／`checked_add`／
 //!   `checked_sub` のみを用いる（設計 doc §6.2・REQ-8）。`Tensor::get` のみを用い、`unsafe`／
 //!   `unwrap`／`expect` は使わない。
+//! - contiguous 経路は N 方向だけ rayon 並列化する（各出力要素の書き手は 1 チャンクのみで加算順も不変。
+//!   スレッド数に依らず bit 一致）。
 
 use fandhe_ai_tensor_core::{Conv2dParams, Conv3dParams, ShapeError, Tensor, conv_out_len};
+use rayon::prelude::*;
+
+/// N 方向 rayon 並列へ切り替える仕事量の下限（im2col は出力要素数・col2im は出力要素数 × 窓サイズ）。
+/// 下回る小入力は fork/join のコストが勝つため逐次で回す（計測根拠: `docs/perf/cpu-conv1d-path-4825.md`）。
+const PARALLEL_MIN_WORK: usize = 1 << 17;
+
+/// N 方向並列にするか。N=1 は分割できず、仕事量が閾値未満なら逐次が速い。
+fn use_parallel(n_batch: usize, work: usize) -> bool {
+    n_batch >= 2 && work >= PARALLEL_MIN_WORK
+}
 
 /// shape の要素数積を `checked_mul` の畳み込みで検査する
 /// （`constant_pad.rs::checked_numel` と同型。クレート内で `pub(crate)`
@@ -88,6 +100,16 @@ pub fn im2col(
     params: &Conv2dParams,
     out_shape: &[usize],
 ) -> Result<Tensor<f32>, ShapeError> {
+    im2col_impl(input, params, out_shape, None)
+}
+
+/// `parallel` が `None` なら閾値で判定し、`Some` なら強制する（テスト用）。
+fn im2col_impl(
+    input: &Tensor<f32>,
+    params: &Conv2dParams,
+    out_shape: &[usize],
+    parallel: Option<bool>,
+) -> Result<Tensor<f32>, ShapeError> {
     let out_numel = checked_numel(out_shape)?;
     if out_numel == 0 {
         return Tensor::new(Vec::new(), out_shape);
@@ -134,8 +156,19 @@ pub fn im2col(
                 }
             }
         };
-        for (row, dst) in out.chunks_mut(p).enumerate() {
-            fill_row(row, dst);
+        if parallel.unwrap_or_else(|| use_parallel(n_batch, out_numel)) {
+            let rows = groups * k_g;
+            out.par_chunks_mut(rows * p)
+                .enumerate()
+                .for_each(|(n, chunk)| {
+                    for (i, dst) in chunk.chunks_mut(p).enumerate() {
+                        fill_row(n * rows + i, dst);
+                    }
+                });
+        } else {
+            for (row, dst) in out.chunks_mut(p).enumerate() {
+                fill_row(row, dst);
+            }
         }
         return Tensor::new(out, out_shape);
     }
@@ -215,6 +248,16 @@ pub fn col2im(
     input_shape: &[usize],
     params: &Conv2dParams,
 ) -> Result<Tensor<f32>, ShapeError> {
+    col2im_impl(d_col, input_shape, params, None)
+}
+
+/// `parallel` が `None` なら閾値で判定し、`Some` なら強制する（テスト用）。
+fn col2im_impl(
+    d_col: &Tensor<f32>,
+    input_shape: &[usize],
+    params: &Conv2dParams,
+    parallel: Option<bool>,
+) -> Result<Tensor<f32>, ShapeError> {
     let out_numel = checked_numel(input_shape)?;
     if out_numel == 0 {
         return Tensor::new(Vec::new(), input_shape);
@@ -271,8 +314,19 @@ pub fn col2im(
             }
         };
         let plane_len = h_in * w_in;
-        for (plane, dst) in out.chunks_mut(plane_len).enumerate() {
-            fill_plane(plane, dst);
+        let work = out_numel.saturating_mul(kh_k.saturating_mul(kw_k));
+        if parallel.unwrap_or_else(|| use_parallel(n_batch, work)) {
+            out.par_chunks_mut(cin * plane_len)
+                .enumerate()
+                .for_each(|(n, chunk)| {
+                    for (i, dst) in chunk.chunks_mut(plane_len).enumerate() {
+                        fill_plane(n * cin + i, dst);
+                    }
+                });
+        } else {
+            for (plane, dst) in out.chunks_mut(plane_len).enumerate() {
+                fill_plane(plane, dst);
+            }
         }
         return Tensor::new(out, input_shape);
     }
@@ -483,6 +537,73 @@ mod tests {
         groups: usize,
     ) -> Conv2dParams {
         Conv2dParams::new(kernel_size, stride, padding, dilation, groups).unwrap()
+    }
+
+    fn bits(t: &Tensor<f32>) -> Vec<u32> {
+        t.as_slice().unwrap().iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn use_parallel_boundaries() {
+        assert!(!use_parallel(1, usize::MAX));
+        assert!(!use_parallel(8, PARALLEL_MIN_WORK - 1));
+        assert!(use_parallel(2, PARALLEL_MIN_WORK));
+    }
+
+    /// (n, cin, h, w, kernel, stride, padding, dilation, groups)
+    type Case = (
+        usize,
+        usize,
+        usize,
+        usize,
+        [usize; 2],
+        [usize; 2],
+        [usize; 2],
+        [usize; 2],
+        usize,
+    );
+
+    #[test]
+    fn parallel_matches_serial_bitwise() {
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let cases: &[Case] = &[
+            (1, 4, 1, 40, [1, 3], [1, 1], [0, 1], [1, 1], 1),
+            (2, 4, 1, 40, [1, 3], [1, 1], [0, 1], [1, 1], 1),
+            (3, 4, 1, 33, [1, 5], [1, 1], [0, 2], [1, 1], 2),
+            (8, 6, 1, 64, [1, 7], [1, 1], [0, 3], [1, 1], 1),
+            (4, 4, 6, 7, [3, 3], [2, 1], [1, 2], [1, 2], 2),
+            (64, 16, 1, 256, [1, 7], [1, 1], [0, 3], [1, 1], 1),
+        ];
+        for &(n, c, h, w, k, s, pad, d, g) in cases {
+            let data: Vec<f32> = (0..n * c * h * w)
+                .map(|v| ((v * 31 % 97) as f32) * 0.37 - 17.0)
+                .collect();
+            let x = Tensor::new(data, &[n, c, h, w]).unwrap();
+            let p = params(k, s, pad, d, g);
+            let out_shape = im2col_out_shape(x.shape(), &p).unwrap();
+            let serial = im2col_impl(&x, &p, &out_shape, Some(false)).unwrap();
+            let want = bits(&serial);
+            assert_eq!(want, bits(&im2col(&x, &p, &out_shape).unwrap()));
+            for pool in [&pool1, &pool4] {
+                let par = pool.install(|| im2col_impl(&x, &p, &out_shape, Some(true)).unwrap());
+                assert_eq!(want, bits(&par));
+            }
+            // col2im: im2col の出力を d_col として畳み戻す。
+            let cs = col2im_impl(&serial, x.shape(), &p, Some(false)).unwrap();
+            let cwant = bits(&cs);
+            assert_eq!(cwant, bits(&col2im(&serial, x.shape(), &p).unwrap()));
+            for pool in [&pool1, &pool4] {
+                let par = pool.install(|| col2im_impl(&serial, x.shape(), &p, Some(true)).unwrap());
+                assert_eq!(cwant, bits(&par));
+            }
+        }
     }
 
     #[test]
