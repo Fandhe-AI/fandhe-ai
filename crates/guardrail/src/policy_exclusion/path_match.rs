@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn star_does_not_cross_slash_boundary() {
-        // v1 の指摘の再現テスト: `model*.rs` の `*` は `/` を跨がない。
+        // 再現テスト: `model*.rs` の `*` は `/` を跨がない。
         let p = PathPattern::compile("**/src/model*.rs").unwrap();
         assert!(!p.matches("src/model/layer.rs"));
     }

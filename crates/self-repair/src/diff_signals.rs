@@ -1224,11 +1224,6 @@ mod tests {
     /// rename と同時に baseline に存在した `pub fn` を削除した場合、実 git リポジトリ上で
     /// `measure_diff_signals`（公開エントリポイント全体）を通しても
     /// `api_broken=true` になることを確認する。
-    ///
-    /// 修正前コード（コミット 62815cf）では本テストと同一の操作列で
-    /// `api_broken=false`（fail-closed 違反）になることを実行して確認済み
-    /// （rename 表記が `git show` のパス引数に渡され、非 0 終了が一律
-    /// 「新規ファイル」に丸められていたため）。
     #[test]
     fn measure_diff_signals_detects_pub_fn_removal_hidden_behind_rename() {
         use crate::exec::SystemCommandRunner;
