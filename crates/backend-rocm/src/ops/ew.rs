@@ -3,7 +3,7 @@
 //! 役割: `ops.rs` の `BackendOps` impl から 1 行で呼ばれ、(1) ブロードキャスト・shape 再検査・
 //! contiguous 化、(2) **HIP に触れる前に `Unsupported` を確定**（対象外の scalar kind・allowlist 外の
 //! 融合プラン。ROCm 非搭載環境で `DeviceUnavailable` を返すと autodiff の「`Unsupported` のときだけ
-//! フォールバックする」契約が壊れる。PR #1781 の教訓）、(3) engine（Hip／テストの HostModel）の分岐、
+//! フォールバックする」契約が壊れる）、(3) engine（Hip／テストの HostModel）の分岐、
 //! (4) `Tensor`／`DeviceBuffer` の組み立て、を担う。カーネル起動そのものは `elementwise.rs` の実行型。
 //!
 //! # デバイス常駐 API の到達性（要報告事項）
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn unsupported_scalar_kinds_are_unsupported_before_touching_hip() {
-        // Hip engine（非搭載）でも `DeviceUnavailable` ではなく `Unsupported` になる（PR #1781 の教訓）。
+        // Hip engine（非搭載）でも `DeviceUnavailable` ではなく `Unsupported` になる。
         for o in [ops(), RocmBackendOps::new(GfxTarget::Gfx942)] {
             let a = pos(4, &[4], 1);
             for op in [

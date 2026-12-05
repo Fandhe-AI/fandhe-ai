@@ -5,7 +5,7 @@
 //! 再検査（`ShapeMismatch`）、(2) 空出力・空入力の早期リターン、(3) **HIP に触れる前に `Unsupported` と
 //! 形状エラーを確定**（サイズ上限超過・avg の dilation ≠ 1。ROCm 非搭載環境で `DeviceUnavailable` が
 //! 先に出ると、autodiff の「`Unsupported` のときだけホスト参照実装へフォールバックする」契約が壊れる。
-//! PR #1781 の教訓・`ops/ew.rs` と同じ）、(4) engine（Hip／テストの HostModel）の分岐、(5) `Tensor`
+//! `ops/ew.rs` と同じ）、(4) engine（Hip／テストの HostModel）の分岐、(5) `Tensor`
 //! の組み立て、を担う。カーネル起動そのものは `im2col.rs`／`constant_pad.rs`／`pooling.rs` の実行型。
 //! CUDA 版 `backend-cuda::ops` の同名メソッドと同じ順序・同じエラー種別にしてある。
 //!
@@ -258,7 +258,7 @@ impl RocmBackendOps {
     }
 
     /// `BackendOps::avg_pool2d`。dilation ≠ 1 は HIP に触れる前に `Unsupported`（カーネルが dilation を
-    /// 持たない。CUDA PR #1888 と同じ）。
+    /// 持たない。CUDA と同じ）。
     pub(super) fn conv_pool_avg_pool2d(
         &self,
         input: &Tensor<f32>,

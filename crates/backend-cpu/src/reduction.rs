@@ -980,7 +980,7 @@ pub fn sum(a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, ReduceErr
             let shape = a.shape();
             // `outer*inner`（`axis_reduce` 内部の `total_out` 計算）は無検査の
             // `*` だと 0 次元を挟む shape でオーバーフローしうる（max/mean と
-            // 同じ理由。Review 指摘 #23）。呼び出し前に checked_mul で検査し、
+            // 同じ理由）。呼び出し前に checked_mul で検査し、
             // オーバーフロー時は panic ではなく型付きエラーを返す
             // （`.claude/rules/coding-rust.md`「本番経路で unwrap/expect を使わない」）。
             let outer = checked_product(&shape[..axis])?;
@@ -1268,8 +1268,7 @@ mod tests {
         // 型注釈が必要な理由: 単体テストビルドは dev-dependency の
         // `bench_harness`（→ `serde_json`）を参照するため、`serde_json` の
         // `impl PartialEq<Value> for usize` が候補に載り空スライスリテラルの
-        // 要素型を推論できない（elementwise.rs の `bench_internal` 移設で
-        // 顕在化。PR #1066）。
+        // 要素型を推論できない。
         assert_eq!(out.shape(), &[] as &[usize]);
         let expected: f32 = (0..24).map(|v| v as f32).sum();
         assert_eq!(out.get(&[]).unwrap(), expected);
@@ -1474,7 +1473,7 @@ mod tests {
 
     #[test]
     fn sum_axis_overflow_returns_error_not_panic() {
-        // Review 指摘（#23）の再現ケース: shape [1<<40, 0, 1<<40], axis=1 は
+        // 再現ケース: shape [1<<40, 0, 1<<40], axis=1 は
         // `checked_numel`（tensor-core）が 0 次元で早期に 0 を経由するため
         // `Tensor::zeros` 自体は成功するが、`outer * inner`
         // （= (1<<40) * (1<<40)）は usize 上でオーバーフローする。
@@ -1679,7 +1678,7 @@ mod tests {
         // 加算は結合則を満たさないため、単純な左から右への fold ではなく
         // 本実装と同一の「CHUNK 単位でチャンク内を逐次累積 → チャンク結果を
         // 番号順に逐次結合」という累積順序を naive 側でも再現する。
-        // `sum_slice` は `f64` アキュムレータ契約（イシュー #1675 是正）の
+        // `sum_slice` は `f64` アキュムレータ契約（イシュー #1675）の
         // ため naive 側も `f64` で累積し最後に 1 回だけ `f32` へ downcast
         // する。
         let naive: f32 = data

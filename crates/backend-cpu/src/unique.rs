@@ -114,7 +114,7 @@ pub fn unique_ext(
                 // なく `.any()` で行う（`.product()` は左から順に
                 // 素朴な乗算で畳み込むため、0 の手前に巨大な値が
                 // 複数並ぶ shape では検査対象の debug_assert 自体が
-                // overflow しうる——まさに本 P0 是正が避けたい種類の
+                // overflow しうる——まさに避けたい種類の
                 // 計算のため、検査側にも持ち込まない）。
                 debug_assert!(out_shape.contains(&0));
                 let inverse = vec![0i32; axis_len];

@@ -1593,8 +1593,7 @@ mod tests {
             &build_tensor(vec![1.0], &[]).unwrap(),
             1e-5,
         );
-        // 修正対象: `Vh` の行が単位ノルムであること（修正前は
-        // `[0.0, 0.0]` のまま残り 0 になっていた）。
+        // 修正対象: `Vh` の行が単位ノルムであること。
         let vh_data = dense_vec(&vh);
         let vh_norm: f32 = vh_data.iter().map(|v| v * v).sum::<f32>().sqrt();
         approx_eq(

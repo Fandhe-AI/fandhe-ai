@@ -68,7 +68,7 @@ impl PagedKvLayout {
 
     /// 全不変条件の（再）検査。`new` が使うほか、フィールドが `pub` で構築後に書き換え
     /// られうる（`#[non_exhaustive]` はフィールド代入を防がない）ため、共通検証関数が
-    /// 入口で必ず呼ぶ（block_size=0 等がカーネル・CPU 参照へ届かない。イシュー #3111 指摘）。
+    /// 入口で必ず呼ぶ（block_size=0 等がカーネル・CPU 参照へ届かない）。
     pub fn recheck(&self) -> Result<(), BackendError> {
         let PagedKvLayout {
             num_blocks,

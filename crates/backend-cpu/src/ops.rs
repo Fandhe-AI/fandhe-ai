@@ -91,9 +91,7 @@ impl CpuBackendOps {
 /// `Tensor::contiguous()` 実体化後もなお `as_slice()` が `None` を返す
 /// （契約上到達しないはずだが、`Tensor` 実装のバグに対する fail-safe と
 /// して型付きエラーで受ける）場合の変換ヘルパー。shape 不一致ではなく
-/// 実行時の契約違反であるため `BackendError::KernelLaunchFailed` を返す
-/// （命名を実際のエラー種別に合わせ `gemm_shape_mismatch` から改名。
-/// Review 指摘対応）。
+/// 実行時の契約違反であるため `BackendError::KernelLaunchFailed` を返す。
 fn gemm_contiguity_fail_safe(msg: impl std::fmt::Display) -> BackendError {
     BackendError::KernelLaunchFailed(msg.to_string())
 }
@@ -2123,7 +2121,7 @@ impl BackendOps for CpuBackendOps {
     /// [`im2col3d_out_shape`] で `input_shape`／`params` から期待する
     /// `d_col` 形状を導出し完全一致を検査したうえで、`input_shape`
     /// 自体のバイトサイズも `checked_alloc_numel_f32` で検査してから
-    /// `im2col::col2im3d` へ委譲する（`col2im` の PR #1862 是正〈3 段
+    /// `im2col::col2im3d` へ委譲する（`col2im` の〈3 段
     /// ゲート: rank 検査 → 期待形状との完全一致 → 確保上限検査〉を
     /// 踏襲する）。
     fn col2im3d(

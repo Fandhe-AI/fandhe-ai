@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn mirror_job_count_exceeds_target_after_alignment() {
-        // 10 スレッド・N=256・SME（16×16）は目標 20 を整列後に上回り 24 jobs（#4192 レビュー）。
+        // 10 スレッド・N=256・SME（16×16）は目標 20 を整列後に上回り 24 jobs。
         assert_eq!(mirror_job_count(256, 256, SME_MR, SME_NR, 10), 24);
         assert_eq!(mirror_job_count(256, 256, SME_MR, SME_NR, 1), 1);
     }

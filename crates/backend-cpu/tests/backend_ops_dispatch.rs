@@ -67,8 +67,8 @@ fn cpu_gemm_dispatch_handles_non_contiguous_transpose_input() {
     // `CpuBackendOps::gemm` は非 contiguous な入力を `contiguous()` で
     // 実体化してから `as_slice()` を呼ぶ経路（crates/backend-cpu/src/
     // ops.rs）を持つが、既存テストは常に新規生成した contiguous な
-    // テンソルのみを検証していたため回帰保護がなかった（Review 指摘
-    // 対応）。`transpose` で意図的に非 contiguous なビューを作り、同じ
+    // テンソルのみを検証していたため回帰保護がなかった。
+    // `transpose` で意図的に非 contiguous なビューを作り、同じ
     // ディスパッチ経由で正しい結果が得られることを確認する。
     let cpu = CpuBackendOps::new();
     let ops: Vec<&dyn BackendOps> = vec![&cpu];

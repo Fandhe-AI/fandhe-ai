@@ -236,9 +236,9 @@ fn parse_midr_partnum(raw: &str) -> Option<u64> {
 
 /// [`collect_freq_and_midr`] の戻り値型（`(周波数列, MIDR partnum 列)`）。
 /// clippy `type_complexity` 回避のためのエイリアス（意味は変えない。
-/// CI clippy ジョブが本 PR 追加時点から既に検出していた既存の指摘
-/// であり、`GB10_AFFINITY_ENABLED` 定数ゲートとは独立に常時評価される
-/// ため既定 OFF でも是正が必要）。
+/// CI clippy ジョブは
+/// `GB10_AFFINITY_ENABLED` 定数ゲートとは独立に常時評価される
+/// ため既定 OFF でも必要）。
 #[cfg(any(target_os = "linux", test))]
 type FreqMidrPairs = (Vec<(usize, u64)>, Vec<(usize, u64)>);
 

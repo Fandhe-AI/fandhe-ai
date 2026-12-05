@@ -638,7 +638,7 @@ pub(crate) mod tests {
             let (dx, _) = rmsnorm_backward(geom, &x, None, &dy, 1e-5, 1, hidden);
             let (rdx, _) = ref_rmsnorm_backward(&x, None, &dy, 1e-5, 1, hidden);
             assert_parity("rms cancel", &dx, &rdx);
-            // 修正前の wave64 経路は dx[1] が -0.0 になり参照（約 -0.00781238）と乖離した。
+            // dx[1] が 0.0（-0.0 を含む）にならないことを固定する（wave64 経路で -0.0 になると参照〈約 -0.00781238〉と乖離する）。
             assert!(dx[1] != 0.0, "{}", dx[1]);
 
             // 相殺が起きる x（定数でない）でも照合する。

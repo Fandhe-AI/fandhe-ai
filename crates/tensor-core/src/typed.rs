@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn matmul_with_rejects_kernel_output_batch_mismatch() {
         // kernel が特徴次元は正しいが batch 次元を書き換えて返した場合も
-        // 拒否する（Review 指摘: from_tensor は batch を任意長として許容
+        // 拒否する（from_tensor は batch を任意長として許容
         // するため、matmul_with 側で self.batch_size() との一致を
         // 明示検査する必要がある）。
         let x = BatchedFeatures::<f32, 3>::from_tensor(Tensor::zeros(&[2, 3]).unwrap()).unwrap();
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn add_bias_with_rejects_kernel_output_shape_mismatch() {
         // add_bias_with には happy path のみで shape 不一致の拒否テストが
-        // 無かった（Review 指摘）。特徴次元不一致を検出できることを確認する。
+        // 無かった。特徴次元不一致を検出できることを確認する。
         let x = BatchedFeatures::<f32, 3>::from_tensor(Tensor::zeros(&[2, 3]).unwrap()).unwrap();
         let b = FixedVec::<f32, 3>::from_tensor(Tensor::zeros(&[3]).unwrap()).unwrap();
         let err = x
