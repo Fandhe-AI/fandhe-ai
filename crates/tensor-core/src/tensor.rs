@@ -49,21 +49,8 @@ pub struct Tensor<T: Element> {
     strides: Vec<isize>,
 }
 
-/// shape から行優先（row-major）の strides を計算する。
-///
-/// 例: `[2, 3, 4]` → `[12, 4, 1]`。PoC-v2-1 の同名関数を `isize` 化して
-/// 移植したもの（`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/code/rust/src/tensor.rs`）。
-/// サイズ 0 の軸を含む shape（空テンソル）にも対応する。
-///
-/// オーバーフロー方針: 本関数はすべての呼び出し元
-/// （`Tensor::new`/`transpose`/`reshape`/`contiguous`）で事前に
-/// `checked_numel` が `usize` 範囲の要素数積を検証済みの shape に
-/// のみ適用されるため、通常到達しない。それでも `isize` は `usize` より
-/// 表現範囲が狭く理論上超過しうる巨大 shape（実運用ではメモリ確保が
-/// 先に失敗し到達不能）に備え、`checked_mul`（`ElementCountOverflow` を
-/// 返す）ではなく `saturating_mul`（`isize::MAX` へクランプ）を用いる。
-/// 本関数は `Result` を返さない内部ヘルパーであり、strides 計算単独の
-/// オーバーフローを呼び出し元へ伝播する経路を持たないための妥協である。
+/// 既存 view（`old_shape`/`old_strides`）を `new_shape` へコピーなしで reshape できる場合の strides を返す。
+/// 表現できない形・負 stride・strides 計算のオーバーフローは `None`（呼び出し側は実体化へ落とす）。
 fn view_strides(
     old_shape: &[usize],
     old_strides: &[isize],
@@ -106,6 +93,21 @@ fn view_strides(
     Some(new_strides)
 }
 
+/// shape から行優先（row-major）の strides を計算する。
+///
+/// 例: `[2, 3, 4]` → `[12, 4, 1]`。PoC-v2-1 の同名関数を `isize` 化して
+/// 移植したもの（`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/code/rust/src/tensor.rs`）。
+/// サイズ 0 の軸を含む shape（空テンソル）にも対応する。
+///
+/// オーバーフロー方針: 本関数はすべての呼び出し元
+/// （`Tensor::new`/`transpose`/`reshape`/`contiguous`）で事前に
+/// `checked_numel` が `usize` 範囲の要素数積を検証済みの shape に
+/// のみ適用されるため、通常到達しない。それでも `isize` は `usize` より
+/// 表現範囲が狭く理論上超過しうる巨大 shape（実運用ではメモリ確保が
+/// 先に失敗し到達不能）に備え、`checked_mul`（`ElementCountOverflow` を
+/// 返す）ではなく `saturating_mul`（`isize::MAX` へクランプ）を用いる。
+/// 本関数は `Result` を返さない内部ヘルパーであり、strides 計算単独の
+/// オーバーフローを呼び出し元へ伝播する経路を持たないための妥協である。
 fn row_major_strides(shape: &[usize]) -> Vec<isize> {
     let mut strides = vec![0isize; shape.len()];
     let mut acc: isize = 1;
