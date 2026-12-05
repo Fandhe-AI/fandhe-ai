@@ -6721,6 +6721,41 @@ impl BackendOps for MetalBackendOps {
         Tensor::new(out, &out_shape).map_err(BackendError::ShapeMismatch)
     }
 
+    /// `BackendOps::embedding_backward` の Metal 実装（#4838）。
+    /// 区間（CSR）をホストで作り、id ごとの区間だけを走査するカーネルで重み勾配 `[V, D]` を返す。
+    /// 検査は `plan_embedding_backward_csr` が確保・起動より前に行う（`Unsupported` は汎用経路へ落とされる）。
+    fn embedding_backward(
+        &self,
+        index: &Tensor<i32>,
+        upstream: &Tensor<f32>,
+        num_embeddings: usize,
+        padding_idx: Option<usize>,
+    ) -> Result<Tensor<f32>, BackendError> {
+        use crate::embedding_backward_csr_model::{CsrPlan, plan_embedding_backward_csr};
+        let idx = index.host_slice();
+        let plan = plan_embedding_backward_csr(
+            index.shape(),
+            &idx,
+            upstream.shape(),
+            num_embeddings,
+            padding_idx,
+        )?;
+        let (out, dim) = match plan {
+            CsrPlan::Zeros { vocab, dim } => (vec![0.0f32; vocab * dim], dim),
+            CsrPlan::Launch(launch) => {
+                let g = upstream.host_slice();
+                let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+                let kernel = context_cache::cached_embedding_backward_csr(&ctx)
+                    .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+                let out = kernel
+                    .run_f32(&ctx, &launch, &g)
+                    .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+                (out, launch.dim)
+            }
+        };
+        Tensor::new(out, &[num_embeddings, dim]).map_err(BackendError::ShapeMismatch)
+    }
+
     /// `BackendOps::interpolate` の Metal 実装（イシュー #1757・#1762）。
     /// [`fandhe_ai_tensor_core::interpolate_out_shape_for_mode`] で
     /// `input`／`size`／`mode` の shape を再検査してから

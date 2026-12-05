@@ -4259,7 +4259,7 @@ pub trait BackendOps {
     ///   `Unsupported` 以外のエラーで返す（REQ-8）。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`]（A08）。CPU が実装し、Metal・CUDA・ROCm は継承する。
+    /// [`BackendError::Unsupported`]（A08）。CPU・Metal が実装し、CUDA・ROCm は継承する。
     fn embedding_backward(
         &self,
         _index: &Tensor<i32>,

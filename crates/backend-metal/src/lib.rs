@@ -543,6 +543,12 @@ pub mod activation_soft_model;
 // モデル。`activation_device_model` と同じ設計判断で FFI に触れないため cfg なし（Linux CI で回る）。
 // `pub mod` も同じ前例による（backend-metal は内部クレートで、facade の公開面には出ない）。
 pub mod embedding_device_model;
+// tape の Embedding 逆伝播（`BackendOps::embedding_backward`。#4838）の検査・区間構築・逐語ホストモデル。
+// FFI に触れないため cfg なし（Linux CI で単体テストが回る）。
+pub mod embedding_backward_csr_model;
+// 同カーネルの起動 API（`embedding_backward_csr.rs`。macOS 限定。公開面は増やさない）。
+#[cfg(target_os = "macos")]
+pub(crate) mod embedding_backward_csr;
 // 同部品の起動 API（`embedding_resident.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod embedding_resident;
