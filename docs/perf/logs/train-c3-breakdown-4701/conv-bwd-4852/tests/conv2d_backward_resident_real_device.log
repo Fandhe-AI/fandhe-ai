@@ -1,0 +1,9 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/conv2d_backward_resident_real_device.rs (target/release/build/fandhe-ai-backend-metal/0f37b050bda46f60/out/conv2d_backward_resident_real_device-0f37b050bda46f60)
+
+running 2 tests
+test tape_conv2d_backward_resident_matches_composition_bitwise ... ok
+test tape_conv2d_backward_resident_special_values_match_composition ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+

@@ -1,0 +1,9 @@
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running tests/conv1d_strided_input_bit_exact.rs (target/release/build/fandhe-ai/d7bb4051033ba765/out/conv1d_strided_input_bit_exact-d7bb4051033ba765)
+
+running 2 tests
+test strided_input_pushes_no_contiguous_node ... ok
+test strided_input_matches_contiguous_input_bit_exact ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
