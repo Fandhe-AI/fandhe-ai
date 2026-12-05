@@ -41,11 +41,7 @@ fn tflops(size: usize, median_secs: f64) -> f64 {
 /// （カーネル起動＋同期）のみを計測する（`cuda_floor_bench.rs::
 /// measure_wmma_tf32`・`gemm_mma_swizzle_bench.rs::measure_mma_f16` と
 /// 同じ計測方針。base／head 双方に同一方針を適用するため
-/// apples-to-apples の比較になる）。イシュー #776: 是正前は高水準 API
-/// `run_wmma_tf32`（毎 iteration H2D×2＋`alloc_zeros`＋D2H を含む）を
-/// 計測クロージャに直接使っており、M=N=K=4096 で毎 iteration 約 192MB の
-/// デバイス確保・解放が計測値を支配し run 間で最大約 16 倍の乖離が生じて
-/// いた（本ファイル冒頭コメント参照）。`run_wmma_tf32` は 1 回だけ probe
+/// apples-to-apples の比較になる）。`run_wmma_tf32` は 1 回だけ probe
 /// 実行して可用性を確認する（`launch_wmma_tf32` の前提契約。`gemm.rs`
 /// 該当ドキュメンテーションコメント参照）。
 fn measure_wmma_tf32(gemm: &CudaGemm, size: usize, config: &MeasurementConfig) -> f64 {

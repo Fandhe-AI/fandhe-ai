@@ -173,7 +173,7 @@ fn forward_backward_update_chain_matches_cpu_reference_without_explicit_sync() {
 /// `sgd_step_device` を多数回連鎖投入した直後に `download` し、CPU
 /// 参照実装（同一系列）と一致することを確認する。
 ///
-/// **スコープの誠実な記述（advisor 指摘・#1014）**: 本バックエンドは
+/// **スコープの誠実な記述**: 本バックエンドは
 /// ordinal ごとに単一の非同期ストリームのみを持つ（設計文書 §2.1）ため、
 /// 本テストで検出できるのは「D2H が別ストリーム／null ストリームへ
 /// 誤って発行され、投入順序の外側で実行されてしまう」種類の回帰であり、

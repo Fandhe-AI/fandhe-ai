@@ -98,7 +98,7 @@ fn cpu_rmsnorm_backward_reference(
 
         // dot（dx 用）は変更しない（コーディネータ指示: dx 参照はそのまま
         // で可。dx は GB10 実機で既に pass している経路であり、GPU 側
-        // dx カーネル〈RMSNORM_BWD_DX_F32〉も本 PR で変更していない）。
+        // dx カーネル〈RMSNORM_BWD_DX_F32〉も変更していない）。
         let mut dot = 0.0f32;
         for i in 0..hidden {
             let wv = w.map_or(1.0f32, |w_slice| w_slice[i]);
@@ -567,7 +567,7 @@ fn rmsnorm_backward_dw_split_parity_smoke_env_adaptive() {
 
 /// split-K 経路の決定的再現性（受け入れ基準 4「同一入力→bit 一致」）:
 /// 同一シード・同一 `num_blocks` で 2 回実行し `to_bits` 完全一致を
-/// 確認する（advisor 指摘: 単段経路との bit 一致は主張しない——
+/// 確認する（単段経路との bit 一致は主張しない——
 /// split-K は加算順序〈結合順〉が単段と異なるため、単段と split-K の
 /// 一致は REQ-2 複合許容誤差の範囲でのみ成立する。本テストは
 /// 「同一パス・同一 `num_blocks` の 2 回実行」に限定した bit 一致のみを
@@ -702,8 +702,8 @@ fn save_bytes_reduction_is_hidden_times_smaller() {
 }
 
 /// `cpu_rmsnorm_dw_split_reference`（GPU split-K dw と同一の二段縮約順序）
-/// の CPU 専用回帰テスト（実機不要。イシュー #1102 GB10 実機再検証で
-/// 判明した dw split 経路固有の非結合性への対応の妥当性確認）。
+/// の CPU 専用回帰テスト（実機不要。
+/// dw split 経路固有の非結合性への対応の妥当性確認）。
 #[test]
 fn cpu_dw_split_reference_matches_naive_reference_when_num_blocks_is_one() {
     // `num_blocks == 1` では split-K 参照実装は単一ブロックの行順逐次

@@ -574,7 +574,7 @@ fn main() {
             // `(0, 0.0, 0.0, None)` へ丸めており、`matches_reference` 側の
             // fail-closed 丸め（Err → false）と非対称なため、万一 Err 経路を
             // 通ると mismatch_count == 0 かつ first_mismatch_index == None に
-            // なりうる（PR #842 review 指摘）。診断専用パスを panic させず
+            // なりうる。診断専用パスを panic させず
             // 部分情報のまま出力を続けるため、expect ではなく "n/a" へ
             // fallback する。
             let first_mismatch = first_mismatch_index

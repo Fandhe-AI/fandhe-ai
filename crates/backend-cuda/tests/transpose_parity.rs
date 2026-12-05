@@ -154,7 +154,7 @@ fn tiled_transposed_f32_matches_host_transposed_tiled_and_cpu_reference() {
 
     // (4, 0, 4): k==0 の早期 return 分岐（`run_tiled_transposed_f32` が
     // `upload_f32` を回避し 0 バイトデバイス確保を driver に要求しない
-    // ことの実機回帰。advisor 指摘）を経路として実際に踏む。
+    // ことの実機回帰）を経路として実際に踏む。
     for &(m, k, n) in &[
         (64usize, 64usize, 64usize),
         (33, 47, 65),

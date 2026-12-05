@@ -367,9 +367,9 @@ fn specialized_mma_f16_static_nk_reuses_across_dynamic_m() {
 /// 同一契約で `k==0` を早期 return し、C を全 0 として返すことを確認する
 /// （回帰テスト）。
 ///
-/// `n=7`（8 の倍数ではない）を選び、修正前は no-op 判定を欠いたまま
+/// `n=7`（8 の倍数ではない）を選び、no-op 判定を欠くと
 /// `validate_mma_alignment(n=7, k=0)` に到達して誤って `InvalidShape` を
-/// 返していたことを再現する（`gemm_mma.rs::tests::
+/// 返す入力を使う（`gemm_mma.rs::tests::
 /// validate_mma_alignment_rejects_misaligned_n_independent_of_noop_shape`
 /// が単体で検査する非整列拒否と、`run_f16`／本テストが検査する「no-op
 /// 早期 return がその非整列拒否より前に効く」契約は別物である点に注意）。

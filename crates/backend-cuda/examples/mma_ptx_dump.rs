@@ -207,8 +207,8 @@ fn main() {
     // NVRTC へ渡す arch は `device.arch()`（`compute_XY` 形式）をそのまま
     // 使う。本番経路（`gemm_mma.rs::CudaMmaGemm::new`）も同じ形式で
     // `compile_ptx` を呼ぶため、ここで異なる形式を渡すと本番と異なる
-    // コンパイル結果のレジスタ使用量を観測してしまう（advisor 指摘の
-    // 是正）。`sm_arch_string` は ptxas 手順出力専用（`sm_XY` 形式）。
+    // コンパイル結果のレジスタ使用量を観測してしまう。
+    // `sm_arch_string` は ptxas 手順出力専用（`sm_XY` 形式）。
     let nvrtc_arch = device.arch().to_string();
     let ptxas_arch = sm_arch_string(&device);
     let num_sms = match device.multiprocessor_count() {
@@ -266,7 +266,7 @@ fn main() {
 
     // `-o /dev/null` は toolkit バージョンによって ptxas のレジスタ割り当て
     // 完了前に打ち切られる可能性があるため使わず、スクラッチファイルへ
-    // cubin を出力させる（advisor 指摘の是正。cubin 自体は破棄してよく
+    // cubin を出力させる（cubin 自体は破棄してよく
     // `-v` の stderr ログのみが目的）。
     //
     // `base`/`swizzle` は `--out-dir`（オペレーター入力）由来で、貼り付け実行する手順文字列へ

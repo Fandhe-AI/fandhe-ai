@@ -734,8 +734,8 @@ pub static BASELINES: &[ParityBaseline] = &[
     // の唯一の呼出し（`assert_wmma_f16_opt_parity(&gemm, ctx, 8889, 256,
     // 256, 4096)`）。上記 seed=8888 行と同じ `run_f16` 実効経路を別シード
     // で計測した行（両テストとも同一の公開 API `run_f16` を呼ぶのみで、
-    // `run_f16_opt` という専用関数は存在しない。旧 `ParityPath::WmmaF16Opt`
-    // から統合。`ParityPath::WmmaF16` ドキュメンテーションコメント参照）。
+    // `run_f16_opt` という専用関数は存在しない。
+    // `ParityPath::WmmaF16` ドキュメンテーションコメント参照）。
     // 実測環境は上記行と同一。
     ParityBaseline {
         path: ParityPath::WmmaF16,

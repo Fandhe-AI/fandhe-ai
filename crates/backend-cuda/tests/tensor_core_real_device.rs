@@ -78,7 +78,7 @@ fn tensor_core_tflops_record() {
     let b_f16: Vec<f16> = rng_f16.fill_vec_f16((k as usize) * (n as usize));
 
     // カーネル単体（H2D/D2H・バッファ確保を計測区間の外に置く）計測。
-    // イシュー #1123 是正（本ファイル冒頭コメント参照）: 常駐バッファ
+    // 本ファイル冒頭コメント参照。常駐バッファ
     // API（`upload_f32`／`alloc_output_f32`／`launch_*`／`synchronize`）で
     // 「launch → synchronize」区間のみを計測する。転送バイト数差
     // （f32 4 byte/要素・f16 2 byte/要素）は転送そのものを計測区間の
@@ -147,8 +147,8 @@ fn tensor_core_tflops_record() {
             .expect("BenchReport::to_json must succeed for a validated report")
     );
 
-    // WMMA f16（opt。上記 assert で opt 経路の実行を保証済み）。イシュー
-    // #1160 是正: 本番 f16 auto 経路が mma 優先へ結線された後は、この
+    // WMMA f16（opt。上記 assert で opt 経路の実行を保証済み）。
+    // 本番 f16 auto 経路が mma 優先へ結線された後は、この
     // 計測は「参考行」（assert 対象外）へ格下げする（下記「本番 f16
     // 経路」参照）。
     let (a_f16_dev, b_f16_dev) = wmma_gemm
