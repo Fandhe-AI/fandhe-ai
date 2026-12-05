@@ -497,8 +497,8 @@ fn reduce_outer_axis_inner(shape: &[usize], dim: Option<usize>) -> (usize, usize
     }
 }
 
-/// `Op::Var`／`Op::Std` 共通の `f64` 分散計算コア（イシュー #1723
-/// レビュー是正で `var_along`／`std_along` の重複を統合）。出力要素
+/// `Op::Var`／`Op::Std` 共通の `f64` 分散計算コア。
+/// 出力要素
 /// ごとに ①`f64` で平均 ②`f64` で二乗和 の 2 パスを計算し、`f64` の
 /// まま分散を返す（`f32` へ downcast しない——呼び出し元が `var_along`
 /// のように分散をそのまま返すか、`std_along` のように `sqrt` してから
@@ -1289,7 +1289,7 @@ pub(crate) fn kl_div_elem_loss(input: f32, target: f32, kind: KlDivTarget) -> f3
         // `LogProbabilities`、および `KlDivTarget`（`#[non_exhaustive]`。
         // `tensor-core` 側で将来 variant を追加しうる）の未知 variant は
         // 同じ `LogProbabilities` 意味論へ安全側フォールバックする
-        // （`eval::bce_elem_loss`〈PR #1848・イシュー #1737〉の未知
+        // （`eval::bce_elem_loss` の未知
         // variant 処理と同型。本関数は infallible 契約のため `Result`
         // を返せない。未知 variant への到達は契約違反として
         // `debug_assert!` で検知するのみに留める。`.claude/rules/
@@ -2847,7 +2847,7 @@ pub(crate) fn interpolate_bilinear(
 }
 
 /// `interpolate_nearest`／`interpolate_bilinear` が個別に持つ「入力側
-/// 稠密化コストの事前検査」（イシュー #1834 是正）を、新規 5 モード
+/// 稠密化コストの事前検査」を、新規 5 モード
 /// （イシュー #2152）向けに共有するヘルパー。巨大な `broadcast_to`
 /// view を小さい `size` へ縮小する interpolate は、出力側のバイト
 /// サイズ検査（呼び出し元 `Var::interpolate_impl` が事前検査済み）
@@ -4987,7 +4987,7 @@ mod ctc_loss_forward_tests {
     use super::*;
 
     // `log_add_exp_f64` の境界（NaN・±inf・-inf 同士。イシュー #2168・
-    // advisor 指摘の NaN 罠回避）を固定する。
+    // NaN 罠回避）を固定する。
     #[test]
     fn log_add_exp_f64_propagates_nan() {
         assert!(log_add_exp_f64(f64::NAN, 0.0).is_nan());
@@ -5097,8 +5097,7 @@ mod cross_entropy_with_options_empty_tensor_overflow_tests {
 
     // 上記と同条件を `Mean` reduction で確認する: `W == 0` のため
     // `Mean` は §2.2 の Mean 専用契約（`Σ_s L_s / 0` は未定義なため
-    // 0.0 を返す）どおり 0.0 を返す（`Sum` とは異なる扱いになる点が
-    // 今回の修正の要点）。
+    // 0.0 を返す）どおり 0.0 を返す（`Sum` とは異なる扱いになる）。
     #[test]
     fn cross_entropy_loss_with_options_forward_mean_reduction_zero_target_weight_nonzero_other_class_weight_returns_zero_by_convention()
      {
@@ -5385,7 +5384,7 @@ mod dense_vec_ref_tests {
     use super::*;
 
     // イシュー #1026「学習ループのホスト側コピー・再構築を除去する」の
-    // 機械的な回帰検証（advisor 助言: `dense_vec_ref` は `MemoryOps`
+    // 機械的な回帰検証（`dense_vec_ref` は `MemoryOps`
     // 境界を持たないため `AllocationTracker` ではコピー回数を数えられ
     // ない。ここでは「返した `Cow` が呼び出し元の `Tensor` のバッファを
     // 直接指している（ポインタ一致）」ことを確認することで、
@@ -5826,7 +5825,7 @@ mod concat_empty_out_shape_overflow_tests {
         // `dst=2`・`in_size=2^63`・`out_size=3` は素朴な `usize` 乗算
         // （`dst * in_size = 2^64`）が overflow する組み合わせ（debug
         // ビルドでは overflow panic・release ビルドでは wrap して誤った
-        // 添字を返す）。backend-cpu クレートの `interpolate::nearest_src_coord` と同型の overflow・同型の是正。
+        // 添字を返す）。backend-cpu クレートの `interpolate::nearest_src_coord` と同型の overflow。
         let in_size = 1usize << 63;
         let src = nearest_src_coord(2, in_size, 3);
         let expected = ((2u128 * in_size as u128) / 3) as usize;

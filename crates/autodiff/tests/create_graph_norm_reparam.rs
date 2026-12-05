@@ -1262,7 +1262,7 @@ fn sq_tanh_loss<'t>(_tape: &'t Tape, x: &Var<'t>, rest: usize) -> Built<'t> {
     l.mul(&l)
 }
 
-/// 正のプローブ（#3955）: PR #3950 が拒否を避けるため入力を下げた 2 つの普通の WeightNorm
+/// 正のプローブ（#3955）: 2 つの普通の WeightNorm
 /// （g≈0.5〜1.5・幅 3〜4・上流 約 2。Hessian 対角に値の数百倍の項が打ち消し合う要素がある）が
 /// 受理され、二階が f64 参照と REQ-2 統一複合判定で一致する。tolerance は変えない。
 #[test]

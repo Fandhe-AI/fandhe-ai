@@ -983,8 +983,8 @@ mod tests {
         // `[1, 0]` を `broadcast_to(&[usize::MAX, 0])` した場合と同じ
         // `(m, n)` 組（外側ループの回数を律速するのは `m` 自体であり、
         // `n == 0`〈総要素数 0〉でも `checked_index_alloc_len` の確保前
-        // サイズ検査だけでは検出できないケース）。修正前は `for i in
-        // 0..m` が `usize::MAX` 回まわりテストがハングしていた。
+        // サイズ検査だけでは検出できないケース）。`for i in
+        // 0..m` が `usize::MAX` 回まわるとハングするため、ハングしないことを固定する。
         let mask = build_tril_triu_mask(usize::MAX, 0, |_, _| true).unwrap();
         assert_eq!(mask.shape(), &[usize::MAX, 0]);
         assert!(mask.host_slice().is_empty());
@@ -993,7 +993,7 @@ mod tests {
     #[test]
     fn build_tril_triu_mask_zero_total_huge_n_does_not_hang() {
         // 対称形（`m == 0`・`n` が巨大）。外側ループが `m == 0` 回のため
-        // 修正前から安全だったが、総要素数 0 早期リターンの一般性を示す
+        // 安全だが、総要素数 0 早期リターンの一般性を示す
         // 回帰として合わせて固定する。
         let mask = build_tril_triu_mask(0, usize::MAX, |_, _| true).unwrap();
         assert_eq!(mask.shape(), &[0, usize::MAX]);
@@ -1002,7 +1002,7 @@ mod tests {
 
     #[test]
     fn triu_on_broadcast_huge_rows_zero_cols_does_not_hang_and_pushes_no_node() {
-        // `triu` は修正後 `n == 0` を早期リターンの第一分岐で直接検査する
+        // `triu` は `n == 0` を早期リターンの第一分岐で直接検査する
         // ため（`tril` と対称化）、
         // `m = usize::MAX`・`n = 0` の組み合わせは `build_tril_triu_mask`
         // へ到達せず新規ノードも積まない。
@@ -1018,7 +1018,7 @@ mod tests {
     #[test]
     fn tril_on_broadcast_huge_rows_zero_cols_does_not_hang_and_pushes_no_node() {
         // `tril` は元から `n == 0` を早期リターンの第一分岐で直接検査
-        // するため `build_tril_triu_mask` へは到達しない。修正後の
+        // するため `build_tril_triu_mask` へは到達しない。
         // `triu` と対称なことを固定する回帰。
         let tape = Tape::new();
         let x = tape.var(&t(vec![], &[1, 0]));
@@ -1057,8 +1057,8 @@ mod tests {
     fn diag_1d_to_2d_huge_diagonal_on_empty_input_is_rejected_before_alloc() {
         let tape = Tape::new();
         let x = tape.var(&t(vec![], &[0]));
-        // N = n + k_abs = 0 + 300_000_000 → N^2 ≈ 9e16 要素。修正前は
-        // `pad` が `vec![0.0; N*N]` を確保しようとしていた（`eval::pad`
+        // N = n + k_abs = 0 + 300_000_000 → N^2 ≈ 9e16 要素。
+        // `pad` に渡すと `vec![0.0; N*N]` を確保しようとする（`eval::pad`
         // は `in_shape.contains(&0)` を確保後にしか検査しない）。
         let err = diag(&x, 300_000_000).expect_err("確保前に拒否されるはず");
         assert!(matches!(
@@ -1105,9 +1105,7 @@ mod tests {
 
     // --- diag/trace: 2-D -> 1-D の `l == 0` 分岐（`narrow(0,0,0)` →
     //     `gather(1, idx[0,1])`）が軸長巨大の側でも通ることの固定
-    //     （advisor 指摘・イシュー #2144。既存テストは `[0, 3]`・
-    //     `[2,2]+k=100` のみで `[m, 0]`／`[0, m]` を一度も通していな
-    //     かった）---
+    //     （イシュー #2144。`[m, 0]`／`[0, m]` を通す）---
 
     #[test]
     fn diag_2d_huge_rows_zero_cols_returns_empty() {

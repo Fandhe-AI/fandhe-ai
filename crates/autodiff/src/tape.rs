@@ -233,8 +233,8 @@ pub(crate) enum Op {
     /// 平均二乗誤差。`BackendOps` に対応メソッドがないため融合対象外
     /// とし常に実体化済み（`push_eager`）。`reduction` は #190
     /// （TASK-9.1c 相当・`nn::loss`）で mean/sum の両縮約に対応するため
-    /// struct variant 化した（旧 `MseLoss(NodeId, NodeId)` は mean
-    /// 固定だった）。`crate::var::Reduction` を再利用し、`grad.rs` の
+    /// struct variant 化した。
+    /// `crate::var::Reduction` を再利用し、`grad.rs` の
     /// `vjp()` が `pred`/`target` への勾配スケールを縮約種別ごとに
     /// 分岐する。
     MseLoss {
@@ -1809,8 +1809,7 @@ impl Op {
             // 追加された variant）・`Op::Narrow`（イシュー #1598 で
             // 同じく `Op::is_view()` へ追加された variant。
             // `recompute_value` が `base.narrow(..)` で再導出できる）も
-            // 同じ view 系のため同列に扱う（merge 時の非網羅 match
-            // 是正。review 指摘）。
+            // 同じ view 系のため同列に扱う。
             Op::Reshape { .. }
             | Op::Transpose { .. }
             | Op::Permute { .. }
@@ -1939,8 +1938,7 @@ impl Op {
             | Op::BatchNorm { .. } => false,
             // `Op::Where`／`Op::MaskedFill`（イシュー #1637）は `cond`／`mask`
             // テンソルを `Op` 自身が保持する eager 実体化演算で、
-            // `recompute_value` に再計算経路を持たないため解放しない
-            // （merge 時の非網羅 match 是正）。
+            // `recompute_value` に再計算経路を持たないため解放しない。
             Op::Where { .. } | Op::MaskedFill { .. } => false,
             // `Op::Dropout`（イシュー #1603）も `mask` を `Op` 自身が
             // 保持する eager 実体化演算で `recompute_value` に再計算
@@ -1956,7 +1954,7 @@ impl Op {
             // `Op::MaskedFill` と同じく `index`（`Scatter` はさらに
             // `reduce`）を `Op` 自身が保持する eager 実体化演算で、
             // `recompute_value` に再計算経路を持たないため解放しない
-            // （非網羅 match 是正で新規 variant 追加時に強制される）。
+            // （網羅 match のため新規 variant 追加時に強制される）。
             Op::Gather { .. } | Op::Scatter { .. } => false,
             // `Op::IndexedScatterReduce`（イシュー #2641）も eager 実体化で再計算経路を
             // 持たない（`Op::Scatter` と同型）。
@@ -1964,11 +1962,11 @@ impl Op {
             // `Op::Embedding`（イシュー #1604）は `Op::Gather` と同じく
             // `index`（`padding_idx` も）を `Op` 自身が保持する eager
             // 実体化演算で、`recompute_value` に再計算経路を持たない
-            // ため解放しない（非網羅 match 是正で新規 variant 追加時に
+            // ため解放しない（網羅 match のため新規 variant 追加時に
             // 強制される）。
             Op::Embedding { .. } => false,
             // `Op::Var`／`Op::VectorNorm`（イシュー #1723）・
-            // `Op::Std`（同イシュー・レビュー是正で追加）は
+            // `Op::Std`（同イシュー）は
             // `Op::ScalarUnary`／`Op::ScalarBinary` と同じく eager
             // 実体化演算だが `recompute_value` に再計算分岐を持たない
             // ため非適格（最小・安全側の判断。将来 `true` 化する場合は
@@ -1991,7 +1989,7 @@ impl Op {
             Op::Amax { .. } | Op::Amin { .. } => false,
             // `Op::Cumsum`／`Op::Cumprod`（イシュー #1731）は eager
             // 実体化演算で `recompute_value` に再計算経路を持たない
-            // ため非適格（非網羅 match 是正で新規 variant 追加時に
+            // ため非適格（網羅 match のため新規 variant 追加時に
             // 強制される。`Op::ScalarUnary`／`Op::ScalarBinary` と同型
             // の「最小・安全側の判断」）。
             Op::Cumsum { .. } | Op::Cumprod { .. } => false,
@@ -2002,7 +2000,7 @@ impl Op {
             // `Op::Interpolate`（イシュー #1757）は `Op::Gather`／
             // `Op::Pad` と同じく `size`／`mode` を `Op` 自身が保持する
             // eager 実体化演算で、`recompute_value` に再計算経路を
-            // 持たないため解放しない（非網羅 match 是正で新規 variant
+            // 持たないため解放しない（網羅 match のため新規 variant
             // 追加時に強制される）。
             Op::Interpolate { .. } => false,
             // `Op::Pad`（イシュー #1756）は `Op::Sort`／`Op::Topk` と
@@ -2045,7 +2043,7 @@ impl Op {
             // `Op::MaxPool2d`（索引）／`Op::AvgPool2d`（`params`）／
             // `Op::AdaptiveAvgPool2d`（イシュー #1728）は `Op::Conv2d`
             // と同じく eager 実体化演算で `recompute_value` に再計算
-            // 経路を持たないため解放しない（非網羅 match 是正で新規
+            // 経路を持たないため解放しない（網羅 match のため新規
             // variant 追加時に強制される）。
             Op::MaxPool2d { .. } | Op::AvgPool2d { .. } | Op::AdaptiveAvgPool2d { .. } => false,
             // `Op::AdaptiveAvgPool3d`（イシュー #3823）も eager 実体化演算で再計算経路を持たない。
@@ -4085,7 +4083,7 @@ fn poisoned_err(node: &TapeNode) -> Result<(), AutodiffError> {
 /// 「このノードをまだ調べていない」状態、`Process` は「入力側の再帰
 /// 呼び出し（＝子ノードの `Visit`）を先に済ませ、あとは自ノードの値を
 /// 組み立てるだけ」の状態を表す（古典的な反復的 post-order 走査の
-/// 2 段フレーム方式。`recompute_value` doc「P1 是正」参照）。
+/// 2 段フレーム方式。`recompute_value` doc 参照）。
 enum RecomputeFrame {
     Visit(NodeId),
     Process(NodeId),
@@ -4139,7 +4137,7 @@ fn recompute_value(
                     continue;
                 }
                 if let Some(v) = nodes[cur.0].value.get() {
-                    // **P0 是正**（doc 参照）: この `OnceCell` の中身は
+                    // doc 参照: この `OnceCell` の中身は
                     // 層 2（`materialize_non_fallible`）が
                     // `recompute_infallible` の失敗を握り潰して詰めた
                     // ゼロ埋め値かもしれない。無条件に「既に実体化済み
@@ -4252,7 +4250,7 @@ fn recompute_value(
                         // 再計算入力の rank が forward 時と食い違っても
                         // `shape()[axis]` で panic しないよう、軸検査と縮約長算出は
                         // `mean_reduced_len` で `ops.sum` より先に行い、エラーは
-                        // 型付きで伝播する（本番経路 panic 禁止。PR #4456 指摘）。
+                        // 型付きで伝播する（本番経路 panic 禁止）。
                         // forward が `n == 0` を事前拒否しているため、ここでの
                         // `n == 0` は契約違反として `mean_reduced_len` が
                         // `InvalidArgument` を返す。
@@ -4266,8 +4264,7 @@ fn recompute_value(
                         // 名 `resolve_view`（infallible）はイシュー
                         // #1624 で `recompute_value`（checkpoint 全般へ
                         // 一般化した fallible 版）へ改称されたため、
-                        // `?` で伝播するよう揃える（merge 時の呼び出し
-                        // 名不整合の是正。review 指摘）。
+                        // `?` で伝播するよう揃える。
                         let base = recompute_memo_get(memo, input.0)?;
                         base.permute(perm).unwrap_or_else(|_| {
                             debug_assert!(
@@ -4560,8 +4557,7 @@ pub(crate) fn materialize_fallible<'a>(
     id: NodeId,
 ) -> Result<&'a Tensor<f32>, AutodiffError> {
     if let Some(v) = nodes[id.0].value.get() {
-        // `poisoned_err` doc 参照（P0 是正・イシュー #1624 PR #1681
-        // レビュー）: 層 2 が過去にゼロ埋めで吸収した値を層 1 が
+        // `poisoned_err` doc 参照: 層 2 が過去にゼロ埋めで吸収した値を層 1 が
         // 「正しい実体化結果」として信頼しないための検査。
         poisoned_err(&nodes[id.0])?;
         return Ok(v);

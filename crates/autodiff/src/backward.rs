@@ -302,8 +302,8 @@ impl Tape {
             let Some(upstream) = grads[id].clone() else {
                 // 勾配未到達（loss から辿れない部分グラフ）でも、`id` が
                 // いずれかの checkpoint 区間の `lo` に一致する場合は
-                // 当該区間の再解放を行う必要がある（イシュー #1624
-                // review 指摘）。区間内で最初に push されたノード
+                // 当該区間の再解放を行う必要がある。
+                // 区間内で最初に push されたノード
                 // （`lo`）が loss への勾配経路上にない場合（区間内の
                 // 使い捨て中間値や `checkpoint_from` の介在ノードが
                 // `lo` に来るケース）でも「backward が区間を離れたら

@@ -582,8 +582,8 @@ fn eager_sigmoid_propagates_poison_from_checkpoint_freed_input() {
          失敗のシナリオである契約をテスト自身が満たしているかの自己検証"
     );
 
-    // 是正前は poison が `sig` へ伝播せず、`sum(None)` が「0.5 の一様値」
-    // を正常な計算結果として `Ok` を返してしまっていた。
+    // poison が `sig` へ伝播しないと、`sum(None)` が「0.5 の一様値」
+    // を正常な計算結果として `Ok` で返してしまう。
     let sum_result = sig.sum(None);
     assert!(
         sum_result.is_err(),
@@ -608,8 +608,8 @@ fn eager_sigmoid_propagates_poison_from_checkpoint_freed_input() {
 ///
 /// checkpoint を一度も使わない `sigmoid` の N 段連鎖（`Var::sigmoid` は
 /// `push_eager` 経由の eager 演算で、各段の出力は即座に実体化される）
-/// は、旧実装（`id` から `0` まで全 `NodeId` を線形走査）だと 1 段ごとに
-/// O(N) の検査が乗り forward 全体が O(N²) へ悪化する。是正後は各段の
+/// は、`id` から `0` まで全 `NodeId` を線形走査する実装だと 1 段ごとに
+/// O(N) の検査が乗り forward 全体が O(N²) へ悪化する。実際は各段の
 /// 入力（直前の sigmoid 出力）が既に実体化済みであるため
 /// `elementwise_leaves_poisoned` が即返しの高速経路（自身の
 /// `recompute_failed` フラグ検査のみ）を通り、1 段あたり O(1) に戻る。

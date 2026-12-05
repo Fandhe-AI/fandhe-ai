@@ -240,8 +240,8 @@ fn out_of_range_dim_and_empty_reduction_are_errors() {
     assert_eq!(all(&empty, None).unwrap().to_tensor().host_slice()[0], 1.0);
 }
 
-// --- 空縮約の境界検査（REQ-8・イシュー #2147・
-// PR #2263）: `out_shape.iter().product()` と `vec![...; numel]` を
+// --- 空縮約の境界検査（REQ-8・イシュー #2147）:
+// `out_shape.iter().product()` と `vec![...; numel]` を
 // 無検査で実行すると `[0, usize::MAX]` を `dim=Some(0)` で縮約した際に
 // capacity overflow panic しうる回帰。`checked_bytes_for::<f32>` の
 // 確保前検査が `AutodiffError::Shape(ShapeError::ElementCountOverflow)`

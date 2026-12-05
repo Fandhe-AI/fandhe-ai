@@ -181,7 +181,7 @@ fn sequential_and_module_list_freeze_propagates_to_all_children() {
         .expect("Linear は失敗しない");
     assert!(seq.layers()[0].requires_grad());
     assert!(!seq.layers()[1].requires_grad());
-    // `Sequential::requires_grad`（any。PR #2234 レビュー是正: 公開契約
+    // `Sequential::requires_grad`（any。公開契約
     // 「子が 1 つでも true なら true」どおり）は 1 つでも true なら true。
     assert!(seq.requires_grad());
 

@@ -11,8 +11,8 @@
 //!   REQ-2 判定で一致する。
 //! - 入口検査の拒否条件（非有限・overflow 域・`eps=0` の退化行）が `Err(Backward)` かつ
 //!   `child.is_empty()` を保つこと、隣接する fail-closed Op が拒否のままであることを固定する。
-//! - 構造段の上界による総括的な適用判定（決定記録 §27.3）を正のプローブで確かめる: レビューで
-//!   指摘された入力は拒否されて `child` が空になり、掃引した全ケースで「受理なら 1 階・`cg.grad`・
+//! - 構造段の上界による総括的な適用判定（決定記録 §27.3）を正のプローブで確かめる:
+//!   拒否すべき入力は拒否されて `child` が空になり、掃引した全ケースで「受理なら 1 階・`cg.grad`・
 //!   二階・孫テープ再生が有限かつ一致、拒否なら `Err(Backward)` で `child` が空」が成り立つ。
 //!
 //! 損失は `sum(norm(x) ⊙ c)`（`c` は非一様な固定定数）または `tanh` 合成を使う。affine なしの
@@ -830,7 +830,7 @@ fn row_probe(kind: Kind, x0: Vec<f32>, c: Vec<f32>, seed: Vec<f32>) -> Probe {
     }
 }
 
-/// レビューで指摘された入力そのもの（または同型の LayerNorm 版）。いずれも構造の中間値が f32 を
+/// 拒否される入力（または同型の LayerNorm 版）。いずれも構造の中間値が f32 を
 /// 超えるので拒否され、child は空へ戻る。
 fn review_examples() -> Vec<(&'static str, Probe)> {
     let alt4 = alternating(4);
@@ -1014,7 +1014,7 @@ fn sweep_every_structure_path_is_finite_or_rejected() {
     );
 }
 
-// --- 7. 拒否時の child の空性と再試行（PR #3346 三巡目指摘） --------------------------------
+// --- 7. 拒否時の child の空性と再試行 --------------------------------
 
 fn layer_hvp_with_upstream(c: Vec<f32>) -> Result<Vec<f32>, AutodiffError> {
     let shape = [1usize, 4];

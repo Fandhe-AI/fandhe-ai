@@ -796,7 +796,7 @@ fn det_cotangent_bound_includes_g_path_when_g_requires_grad() {
         &[3, 3],
     );
 }
-/// 回帰（PR #3353 指摘）: det(A) と inv(A) の経路が打ち消し合う悪条件入力は、二階が厳密に 0 の
+/// 回帰: det(A) と inv(A) の経路が打ち消し合う悪条件入力は、二階が厳密に 0 の
 /// ところ f32 で約 4e-3 残り REQ-2 の絶対誤差条件を破るため、型付きエラーで拒否する。
 #[test]
 fn det_second_order_cancellation_is_rejected() {
@@ -808,7 +808,7 @@ fn det_second_order_cancellation_is_rejected() {
     );
 }
 
-/// 回帰（PR #3353 指摘 P1）: Det の二階の相殺誤差は上流勾配に比例する。`g = 1` では許容内の
+/// 回帰: Det の二階の相殺誤差は上流勾配に比例する。`g = 1` では許容内の
 /// `[[2,0.5],[-0.3,1.5]]` も `loss = 1e10 * det(A)`（`gv = 1e10`）では厳密に 0 の
 /// `d²loss/dA00²` に約 -512 の残差が出るため、型付きエラーで拒否する。
 #[test]

@@ -705,7 +705,7 @@ fn chained_backward_and_shared_input_accumulate() {
 }
 
 /// create_graph はイシュー #3084（決定記録 §29）で対応済み。`cg.grad` が 1 階 `backward` と
-/// bit 一致する（V3: 値は同じ `pad_modes_vjp_host`）。旧 fail-closed テストの置換。
+/// bit 一致する（V3: 値は同じ `pad_modes_vjp_host`）。
 #[test]
 fn create_graph_succeeds_and_matches_first_order() {
     for mode in [PadMode::Reflect, PadMode::Replicate, PadMode::Circular] {

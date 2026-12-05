@@ -3234,9 +3234,7 @@ mod tests {
     #[test]
     fn matrix_norm_one_vjp_matches_numeric() {
         // 列和絶対値 col0=|2|+|-6|=8・col1=|-1|+|3|=4 と明確に差を
-        // 付けた入力（タイ回避。旧フィクスチャ [1,-2,-5,4] は col0=6・
-        // col1=6 で偶然タイし、numeric_grad が境界を跨いで不成立に
-        // なることが判明したため変更）。
+        // 付けた入力（タイすると numeric_grad が境界を跨いで不成立になるため回避する）。
         let a = build_tensor(vec![2.0, -1.0, -6.0, 3.0], &[2, 2]);
         let g_scalar = 0.7f32;
         let da = matrix_norm_vjp(&a, MatrixNormOrd::One, g_scalar).unwrap();

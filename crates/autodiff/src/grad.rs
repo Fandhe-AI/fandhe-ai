@@ -5194,8 +5194,8 @@ pub(crate) fn one_hot_with_fallback(
 /// `AutodiffError::Backend(BackendError::ShapeMismatch(..))`、順序の
 /// 不正（totalOrder 非減少・隣接重複なし）は
 /// `AutodiffError::InvalidArgument(..)` として区別して拒否する
-/// （両者は異なる契約違反であり同一 variant では誤解を招くため。
-/// review 指摘）。3 バックエンド実装が独立に契約を守っているかを
+/// （両者は異なる契約違反であり同一 variant では誤解を招くため）。
+/// 3 バックエンド実装が独立に契約を守っているかを
 /// 呼び出し元でも検証する二重検査方針（`.claude/rules/security.md`
 /// A08）。
 pub(crate) fn unique_with_fallback(
@@ -5241,7 +5241,7 @@ fn validate_unique_output(v: &Tensor<f32>, numel: usize) -> Result<(), AutodiffE
     // 違反のため `ShapeMismatch` のまま報告する。一方 totalOrder 順序
     // 違反（rank・len 自体は正しいのに非減少でない／隣接 `==` が
     // 混入した）は shape 不一致ではないため `ShapeMismatch` を流用
-    // すると誤解を招く（review 指摘）。`AutodiffError::InvalidArgument`
+    // すると誤解を招く。`AutodiffError::InvalidArgument`
     // （`error.rs` doc: 既存 `ShapeError` variant に意味的に適合しない
     // 契約違反の集約先）で区別して報告する。
     if v.shape().len() != 1 || v.shape()[0] > numel {
@@ -9684,8 +9684,7 @@ mod cross_entropy_with_options_vjp_empty_tensor_overflow_tests {
 
     // 上記と同条件を `Mean` reduction で確認する: `W == 0` のため
     // `Mean` は forward 側の Mean 専用契約（損失 0.0）と対で勾配も
-    // 全て 0 を返す（`Sum` とは異なる扱いになる点が今回の修正の
-    // 要点）。
+    // 全て 0 を返す（`Sum` とは異なる扱いになる）。
     #[test]
     fn cross_entropy_loss_with_options_vjp_mean_reduction_zero_target_weight_nonzero_other_class_weight_returns_zero_grad()
      {
@@ -10871,7 +10870,7 @@ mod tests {
         let dx = dense_vec(grads.get(&x).unwrap().unwrap());
         let dc = dense_vec(grads.get(&c).unwrap().unwrap());
         // `mul` 側の寄与（mask_val = 1.0）のみが残り、`gt` 側の寄与は
-        // 有限のゼロ（修正前は NaN で全体を汚染していた）。
+        // 有限のゼロ（NaN で全体を汚染しない）。
         assert!(dx[0].is_finite(), "dx が NaN 化した: {dx:?}");
         assert_eq!(dx, vec![1.0]);
         assert!(dc[0].is_finite(), "dc が NaN 化した: {dc:?}");
@@ -11174,8 +11173,7 @@ mod tests {
         // 残り `as_slice()` が成功してしまう（`Contig` 分類）ため、
         // 本テストの意図（`View` 分類・rank-2 `Contig`×`View` 専用
         // 経路のオフセット付きケース）を検証するには列方向でなければ
-        // ならない（advisor 指摘。行方向版は誤って `Contig`×`Contig`
-        // 高速経路しか検証していなかった）。
+        // ならない。
         let base = t(
             &[
                 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
@@ -11202,7 +11200,7 @@ release ビルドの `cargo test --release` でも前提崩れを検知できる
     fn mask_stride_both_operands_transposed_rank2() {
         // `g`・`mask_src` の両方が非連続 view（`View`×`View`）の
         // rank-2 ケース。rank-2 専用経路のうち「片方 `Contig`・片方
-        // `View`」の 2 分岐（advisor 指摘で追加）のどちらにも該当
+        // `View`」の 2 分岐のどちらにも該当
         // しないため、`try_elementwise_mul_mask_strided` 内の
         // 一般化した `read(idx, flat)` 経由の rank-2 経路（`MaskReadOperand::
         // read` の `View` アーム）を確実に踏む。
@@ -12073,9 +12071,9 @@ release ビルドでも検知できるよう `assert!` を使う）"
 
     // --- vjp() ディスパッチの疎通確認（#18 との継ぎ目契約） ---
     //
-    // Low 指摘: MatMul のみが vjp() 経由で疎通確認されており、他の
-    // 8 演算（Add/Mul/Relu/Exp/Tanh/Sum/Max/MseLoss）は内部ヘルパーを
-    // 直接呼ぶ形でしか検証されていなかった。各 match アームの配線
+    // MatMul 以外の 8 演算（Add/Mul/Relu/Exp/Tanh/Sum/Max/MseLoss）も
+    // vjp() 経由で疎通を確認する。
+    // 各 match アームの配線
     // （`nodes[a.0]`/`nodes[b.0]` の対応順序）を通しで検証するため、
     // 全 9 演算（Leaf を除く）を vjp() 経由でテストする。Sigmoid
     // （TASK-9.1b・#92）追加により対象は 10 演算に拡大。
@@ -14560,7 +14558,7 @@ release ビルドでも検知できるよう `assert!` を使う）"
         assert_eq!(dense_vec(&dx), vec![0.0, 2.0, 0.0, 4.0]);
     }
 
-    // --- イシュー #1734 review 指摘: `validate_unique_output` の 2
+    // --- `validate_unique_output` の 2
     // 分岐（`ShapeMismatch`／`InvalidArgument`）を直接検証する。
     // 3 バックエンドとも契約を守るため通常経路では到達しないが、
     // 事後検査自体が正しく機能することを踏まえ、バックエンド実装を

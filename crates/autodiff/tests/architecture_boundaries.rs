@@ -981,7 +981,7 @@ fn var_impl_block_bodies_with_aliases_and_kind(
                 // 2 トークンに分解する）や比較演算子由来の対応しない `>`
                 // で `angle_depth` が負に振れると、以降ずっと `angle_
                 // depth == 0` の条件を満たせなくなり、実際の本体開始
-                // `{` を永久に見失ってしまう（自己レビューで判明）。
+                // `{` を永久に見失ってしまう。
                 // `(depth - 1).max(0)` で 0 未満に飽和させることで、
                 // 対応しない `>` を無害化しつつ、正しく対応する `<...>`
                 // の深さ追跡は従来どおり機能する。
@@ -1462,8 +1462,8 @@ fn var_impl_block_bodies_detects_declaration_in_other_module_file() {
     //    （`impl<'a> Var { ... }`）と、修飾子付き宣言（`pub extern "C"
     //    fn add_custom`）の組み合わせも検出できる。実運用の
     //    `autodiff_src_does_not_declare_pub_fn_custom_on_var` と同じ
-    //    `normalize_source → tokenize` パイプラインを通す（PR #2212
-    //    追加 P1 の是正時に自己レビューで判明: ABI 文字列リテラル `"C"`
+    //    `normalize_source → tokenize` パイプラインを通す（
+    //    ABI 文字列リテラル `"C"`
     //    が正規化を経由しても `skip_fn_declaration_qualifiers` の判定と
     //    整合することを固定する）。
     let forged_with_lifetime_and_abi = "impl<'a> Var { pub extern \"C\" fn add_custom() {} }";
@@ -1490,8 +1490,8 @@ fn var_impl_block_bodies_detects_declaration_in_other_module_file() {
         "impl Other への pub fn custom を Var 向けと誤検出した: {bodies:?}"
     );
 
-    // 4) 関数本体の中にネストされた `impl Var` ブロック（PR #2212 追加
-    //    P1 の是正時に自己レビューで判明。`impl Other { fn g() { impl
+    // 4) 関数本体の中にネストされた `impl Var` ブロック（
+    //    `impl Other { fn g() { impl
     //    Var { pub fn custom(&self) {} } } }`）
     //    も見逃さない（本体を丸ごと読み飛ばすと外側 `impl Other` の
     //    走査終了と同時に内側 `impl Var` も飛ばしてしまうため、
@@ -1506,8 +1506,8 @@ fn var_impl_block_bodies_detects_declaration_in_other_module_file() {
         "関数本体にネストされた impl Var 内の pub fn custom を検出できていない: {bodies:?}"
     );
 
-    // 5) 文字列リテラル内の `}` による中括弧深さ追跡の誤り（PR #2212
-    //    追加 P1 の是正時に自己レビューで判明）: 文字列リテラルの中身を
+    // 5) 文字列リテラル内の `}` による中括弧深さ追跡の誤り:
+    //    文字列リテラルの中身を
     //    空白化せずに `var_impl_block_bodies` へ渡すと、リテラル内の
     //    `}` を実際の中括弧として誤カウントし、本体末尾の `pub fn
     //    custom` を本体の外へ追い出してしまう。[`normalize_source`]
@@ -1540,8 +1540,8 @@ fn var_impl_block_bodies_detects_declaration_in_other_module_file() {
          （回帰テストの前提が崩れている）: {bodies_without_fix:?}"
     );
 
-    // 6) char リテラル中の `"`（`'"'`）による文字列開始の誤検出
-    //    （PR #2212 追加 P1 の是正時に自己レビューで判明）: char
+    // 6) char リテラル中の `"`（`'"'`）による文字列開始の誤検出:
+    //    char
     //    リテラルを判別せず `'` を無視すると、1 つめの `'"'` を
     //    「文字列の開始」と誤認し、離れた場所にある
     //    2 つめの `'"'` までを丸ごと文字列として空白化してしまい、
@@ -1559,8 +1559,8 @@ fn var_impl_block_bodies_detects_declaration_in_other_module_file() {
          pub fn custom の検出を見逃した: {bodies:?}"
     );
 
-    // 7) char リテラル `'}'`（`'{'`）による中括弧深さ追跡の誤り
-    //    （PR #2212 追加 P1 の是正時に自己レビューで判明）: char
+    // 7) char リテラル `'}'`（`'{'`）による中括弧深さ追跡の誤り:
+    //    char
     //    リテラルの中身をそのまま素通しするとトークン化後に単独の
     //    `}` トークンとして現れ、impl 本体の
     //    終端を実際より手前で確定してしまい、本体末尾の `pub fn
@@ -2316,7 +2316,7 @@ fn normalize_source_recovers_tokens_after_escaped_quote_char_literal() {
     );
 }
 
-/// 過去に指摘されたバイパスシナリオ（ジェネリクス／where 節側の偽装トークン・
+/// バイパスシナリオ（ジェネリクス／where 節側の偽装トークン・
 /// 複数行または可視性付き alias・タブ区切りやコメント挟み込みの alias・
 /// `pub use`／`pub(crate) use` 等の可視性修飾付き alias import）を検出できる
 /// ことを固定する回帰テスト。
@@ -2642,7 +2642,7 @@ fn architecture_boundary_bypass_scenarios_are_detected() {
     );
 
     // 無条件の canonical import のみが存在する通常ケースは引き続き
-    // `Ok(true)` を返す（今回の変更による既存の正常経路への回帰が
+    // `Ok(true)` を返す（既存の正常経路への回帰が
     // ないことの確認）。
     assert_eq!(
         find_canonical_tensor_import("use fandhe_ai_tensor_core::Tensor;\n"),

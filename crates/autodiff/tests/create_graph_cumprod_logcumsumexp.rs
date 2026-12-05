@@ -6,7 +6,7 @@
 //!   入力と、最初の零より後ろの混合二階 `H[j,z]`（除算形では取りこぼす）を含む。
 //! - 孫テープ（`jvp_create_graph`）の再生が独立の方向微分と一致する。
 //! - 必須ベクトル（§41.5）は 3 段（1 階・`cg.grad`・孫テープ）で「有限」か「型付き拒否（`child` 空）」。
-//! - 総括判定の第 2 軸（二階の要素ごとの判定）: PR #3959 のレビューで指摘された入力の拒否と、同形の
+//! - 総括判定の第 2 軸（二階の要素ごとの判定）: 入力の拒否と、同形の
 //!   受理入力の正のプローブ、計算量の上限（長い lane の拒否と上限内の受理）。
 //! - 入口規則・空テンソル・隣接する未対応 Op の fail-closed。
 //!
@@ -599,7 +599,7 @@ fn cum_b_reviewed_cancellation_inputs_are_rejected() {
         Expect::Reject,
         "lcse 合算の相殺",
     );
-    // 指摘 1（P1）: Cumprod の scan の逆伝播の fan-in での相殺。H[0,1] は構造上
+    // Cumprod の scan の逆伝播の fan-in での相殺。H[0,1] は構造上
     // 1e10 + f32(-1e10 + 1) = 0、解析値 1（forward の S は別の結合順で 1 になる）。
     run_vector(
         Kind::Cumprod,
@@ -608,7 +608,7 @@ fn cum_b_reviewed_cancellation_inputs_are_rejected() {
         Expect::Reject,
         "cumprod 逆伝播の相殺",
     );
-    // 指摘 2（P1）: Logcumsumexp の係数 c・w の丸め（f32 の out から作る）。構造の H[0,0] は
+    // Logcumsumexp の係数 c・w の丸め（f32 の out から作る）。構造の H[0,0] は
     // 約 3.83e-4、解析値 0。
     run_vector(
         Kind::Logcumsumexp,
@@ -655,7 +655,7 @@ fn cum_b_reviewed_shapes_without_cancellation_are_accepted_and_match() {
 /// `[[0,-1],[-1,0]]` になり、解析値 `[[0.25,-0.25],[-0.25,0.25]]` と食い違う）。
 #[test]
 fn cum_b_common_offset_loss_inputs_are_rejected() {
-    // 指摘の入力。
+    // 共通オフセットの消失する入力。
     run_vector(
         Kind::Logcumsumexp,
         &[1e30, 1e30],
@@ -733,8 +733,7 @@ fn cum_b_shifted_lanes_are_accepted_and_shift_invariant() {
 
 /// 計算量の上限（P2）: 二階の要素ごとの判定は lane あたり `n²` に比例するので、走査量が 2^27 を
 /// 超える入力（長さ 65536 の lane）は判定へ入る前に `Err(Backward)` で拒否され `child` は空。
-/// 上限内の長い lane（512）は受理され、`cg.grad` は 1 階と bit 一致する。修正前の実装は長さ 65536 の
-/// lane を受理していた（`Cumprod` は判定が O(n log n)、`Logcumsumexp` は n² の走査の後に受理）。
+/// 上限内の長い lane（512）は受理され、`cg.grad` は 1 階と bit 一致する。
 #[test]
 fn cum_b_judge_budget_rejects_long_lane_and_accepts_within_budget() {
     for kind in [Kind::Cumprod, Kind::Logcumsumexp] {
@@ -742,8 +741,7 @@ fn cum_b_judge_budget_rejects_long_lane_and_accepts_within_budget() {
         let tape = Tape::new_with_ops(common::naive_ops());
         let child = Tape::new_with_ops(common::naive_ops());
         let x = tape.var(&t(vec![1.0; n], &[n]));
-        // 上流を小さくして第 1 軸・係数の照合を通す（修正前の実装は Logcumsumexp で n² の走査に入り、
-        // CPU の debug ビルドで約 90 秒かかって受理していた）。
+        // 上流を小さくして第 1 軸・係数の照合を通す。
         let loss = linear_loss(&tape, kind, &x, 0, &vec![1e-10; n]).unwrap();
         let err = tape
             .backward_create_graph(&loss, &child)
