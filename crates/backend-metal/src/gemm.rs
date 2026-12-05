@@ -117,13 +117,11 @@ thread_local! {
 pub(crate) const SPLIT_K_NUMERIC_CONTRACT_APPROVED: bool = true;
 
 // `MetalGemm::dispatch_auto` の split-K 本番結線（イシュー #1516）。
-// かつてはコンパイル時定数ゲート `tile::
-// SPLIT_K_DISPATCH_AUTO_PRODUCTION_ENABLED` を `crate::tile` 側に置いて
-// いたが、#1547 で撤去し per-instance フィールド
+// per-instance フィールド
 // `split_k_auto_enabled`（`Self::new` は `crate::split_k_runtime::
 // SPLIT_K_DEFAULT_ENABLED`＝`true` 固定で構築）＋ `crate::split_k_runtime`
 // の実行時トグル（`AtomicBool`。既定は同じく `SPLIT_K_DEFAULT_ENABLED`）
-// へ一本化した。既定値は `split_k_runtime::SPLIT_K_DEFAULT_ENABLED` の
+// へ一本化している。既定値は `split_k_runtime::SPLIT_K_DEFAULT_ENABLED` の
 // 単一定数へ集約し、Linux 実行可能な契約テスト
 // （`split_k_runtime.rs::tests::split_k_default_enabled_is_true`）で
 // ドリフトを検出する（`tile.rs` 冒頭「split-K 2 パス選択」節コメント・
@@ -4596,7 +4594,7 @@ fn validate_bias_act_dims(
 /// `encode_dispatch_bias_grad_reduce` は既存 `encode_dispatch_bias_act`
 /// と同じく `setBuffer:offset:atIndex:`（バイトオフセット）でバッファ
 /// 側を切り出すため、カーネル内で二重にオフセット演算をしない
-/// （advisor 指摘: params とバイトオフセットを併用すると二重適用の
+/// （params とバイトオフセットを併用すると二重適用の
 /// バグを生みやすい）。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5873,8 +5871,8 @@ mod tests {
     // --- GemmStrides / validate_strided_dims（イシュー #1040。pure・実機不要） ---
 
     /// `shaders/gemm.metal::GemmStrides`（4 × uint32）とのレイアウト一致
-    /// （`repr(C)`・16 バイト）を Linux 上で確認する（advisor 指摘:
-    /// MSL の実際のフィールドオフセットは Mac 実機コンパイルでしか検証
+    /// （`repr(C)`・16 バイト）を Linux 上で確認する
+    /// （MSL の実際のフィールドオフセットは Mac 実機コンパイルでしか検証
     /// できないため、少なくとも Rust 側の `repr(C)` サイズ・アライン
     /// メントが「4 個の連続する u32」という前提から外れていないことを
     /// 機械的に固定する）。

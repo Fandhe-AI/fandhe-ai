@@ -389,8 +389,8 @@ impl MetalElementwise {
     /// `BinaryElementwiseOp` は `#[non_exhaustive]`。未知 variant を
     /// `_ =>` で `add_f32` へフォールバックすると、将来 variant が
     /// 追加された際に「別の演算を代わりに計算して黙って成功する」
-    /// fail-open になる（advisor 指摘。イシュー #1584。CUDA 側
-    /// `elementwise.rs::function_for_binary` と同じ是正）。
+    /// fail-open になる（CUDA 側
+    /// `elementwise.rs::function_for_binary` と同じ設計）。
     fn pipeline_for_binary(&self, op: BinaryElementwiseOp) -> Result<&MtlPipeline, MetalError> {
         match op {
             BinaryElementwiseOp::Add => Ok(&self.add_f32),
@@ -436,9 +436,7 @@ impl MetalElementwise {
     ) -> Result<(), MetalError> {
         validate_elementwise_len(numel)?;
         // `a`／`b`／`out` の長さが `numel` と 1:1 対応することを明示検証
-        // する（advisor 指摘: CUDA 版 `launch_binary_resident` と同じ
-        // 是正。是正前は `numel` の u32 上限のみ検証しており、呼び出し元
-        // が渡す `MetalBuffer` の実長との整合は未検証だった）。
+        // する（CUDA 版 `launch_binary_resident` と同じ検証）。
         if a.len() != numel || b.len() != numel || out.len() != numel {
             return Err(MetalError::InvalidElementwiseShape {
                 detail: format!(
@@ -469,7 +467,6 @@ impl MetalElementwise {
         numel: usize,
     ) -> Result<(), MetalError> {
         validate_elementwise_len(numel)?;
-        // `dispatch_binary_resident` と同じ是正（advisor 指摘）。
         if a.len() != numel || out.len() != numel {
             return Err(MetalError::InvalidElementwiseShape {
                 detail: format!(

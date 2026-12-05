@@ -747,8 +747,7 @@ pub(crate) const CANDIDATES: &[TileConfig] = &[
     // 初採用。K 方向のループ刻みを既存候補の 2 倍にすることで、K=4096 等
     // 長い内積で `threadgroup_barrier` の往復回数を半減させる狙い（理論
     // 根拠。実機ベンチによる効果確認は後続スコープ）。SMEM は pad=4 込みで
-    // `(64*36+32*36)*4=13824` バイト（イシュー #538。旧 pad=0 時点の
-    // 12288 バイトから増加）で、32KiB 上限内（`TileConfig::validate` で
+    // `(64*36+32*36)*4=13824` バイトで、32KiB 上限内（`TileConfig::validate` で
     // 機械検証）。
     TileConfig {
         bm: 64,
@@ -2841,7 +2840,7 @@ mod tests {
     use super::*;
 
     /// テスト専用: [`verify_m4_max`] を経由して [`VerifiedM4MaxGpuCoreCount`]
-    /// を構築するヘルパー（P1 是正・PR #1108 レビューで opaque 型化した
+    /// を構築するヘルパー（opaque 型化した
     /// ことに伴い、テストからも生の `u32` を直接渡せなくなったため。GPU
     /// コア数・SoC ブランド文字列の両方が実測一致した体で検証する）。
     fn verified_m4_max_for_test() -> Option<VerifiedM4MaxGpuCoreCount> {
@@ -3755,7 +3754,7 @@ mod tests {
     #[test]
     fn validate_rejects_bk_that_is_vec_width_multiple_but_not_eight() {
         // `validate_ok_implies_vec_width_divisibility` がトートロジーに
-        // 陥る間隙を埋める直接的な回帰ガード（イシュー #535 review 再指摘）。
+        // 陥る間隙を埋める直接的な回帰ガード。
         // `bk` が `VEC_WIDTH`（4）の倍数だが 8 の倍数ではない値（4・12・20・
         // 28）を固定で用意し、`staged=true` かつ他フィールドは通常受理
         // される値（bm=64,bn=64,wm=2,wn=2）に揃えたうえで、`validate` が
@@ -3889,7 +3888,7 @@ mod tests {
                 Some(M4_MAX_GPU_CORE_COUNT),
                 "本テストは M4 Max 以外のコア数のみを対象とする"
             );
-            // opaque 型化（P1 是正・PR #1108 レビュー）により、未検証の
+            // opaque 型化により、未検証の
             // 生コア数を `select_for_device` へ直接渡すことはできない。
             // `verify_m4_max` を経由させると、コア数不一致（SoC ブランドの
             // 値に関わらず）により必ず `None` になることを利用し、元の
@@ -4062,7 +4061,7 @@ mod tests {
         // 上と対の回帰ガード: `m,n < LARGE(512)` の準正方長方形（縦長・横長
         // いずれにも非該当）は #744 是正前後で挙動が変わらない
         // （どちらの経路でも CANDIDATES[3]）ことを固定する。`LARGE` 分岐の
-        // 再導入（PR #760 レビュー対応）がこの帯域を誤って変えていないかの
+        // 再導入がこの帯域を誤って変えていないかの
         // 検証。
         let cfg = select_for_device(128, 192, 128, verified_m4_max_for_test());
         assert_eq!(cfg, CANDIDATES[3]);
@@ -4438,8 +4437,7 @@ mod tests {
 
     #[test]
     fn bk32_candidate_shared_mem_is_13824_bytes_within_32kib_limit() {
-        // (64,32,32,2,2,pad=4): A=64x36, B=32x36 -> (2304+1152)*4 = 13824 バイト
-        // （イシュー #538 で pad=4 導入。旧 pad=0 時点は 12288 バイトだった）。
+        // (64,32,32,2,2,pad=4): A=64x36, B=32x36 -> (2304+1152)*4 = 13824 バイト。
         // 既存最大を上回るが 32KiB（32768 バイト）以内であることを固定する
         // （イシュー #532 計画「現状分析」節の事前検証値・#538 計画
         // 「事前検証値」節で更新）。
@@ -5214,9 +5212,8 @@ mod tests {
     #[test]
     fn smem_groups_per_core_divides_max_smem_by_tile_smem_bytes() {
         // CANDIDATES[0]（64x64x16, staged）: shared_mem_bytes = 9472
-        // （イシュー #538・PR #673 で導入された行末パディング
-        // `TileConfig::pad`＝`TGP_PAD_ELEMS=4` を含む値。pad 導入前は
-        // 8192 だった）。
+        // （行末パディング
+        // `TileConfig::pad`＝`TGP_PAD_ELEMS=4` を含む値）。
         let cfg = CANDIDATES[0];
         assert_eq!(cfg.shared_mem_bytes(), 9472);
         let params = OccupancyParams {
@@ -5229,7 +5226,7 @@ mod tests {
     #[test]
     fn smem_groups_per_core_bk32_candidate_yields_two() {
         // イシュー #532 の bk=32 候補: shared_mem_bytes = 13824
-        // （#538・PR #673 のパディング込み。pad 導入前は 12288 だった）。
+        // （パディング込み）。
         let cfg = TileConfig {
             bm: 64,
             bn: 32,
@@ -5256,7 +5253,7 @@ mod tests {
             wn: 2,
             staged: true,
         };
-        // #538・PR #673 のパディング込みで 13824（pad 導入前は 12288）。
+        // パディング込みで 13824。
         assert_eq!(cfg.shared_mem_bytes(), 13824);
         let params = OccupancyParams {
             gpu_core_count: 40,
@@ -5283,10 +5280,9 @@ mod tests {
 
     #[test]
     fn ideal_groups_is_capped_by_smem_budget() {
-        // CANDIDATES[0] は shared_mem_bytes=9472（#538・PR #673 のパディング
+        // CANDIDATES[0] は shared_mem_bytes=9472（パディング
         // 込み）のため smem_groups_per_core=3 < multiplier=6 となり、
-        // 実効係数は 3 に頭打ちされる（40*3=120。pad 導入前は
-        // smem_groups_per_core=4・160 だった）。
+        // 実効係数は 3 に頭打ちされる（40*3=120）。
         let cfg = CANDIDATES[0];
         let params = OccupancyParams {
             gpu_core_count: 40,
@@ -5301,7 +5297,7 @@ mod tests {
     #[test]
     fn ideal_groups_matches_mfa_formula_when_smem_unconstrained() {
         // CANDIDATES[3]（32x32x16 中形状）: shared_mem_bytes=4864
-        // （#538・PR #673 のパディング込み。pad 導入前は 4096 だった）のため
+        // （パディング込み）のため
         // smem_groups_per_core=6 >= multiplier=6 で SMEM 制約が効かず、
         // 素の MFA 経験式（40*6=240。`docs/perf/
         // metal-gemm-bottleneck-diagnosis.md` §3 実測前提値）と一致する。
@@ -6372,10 +6368,10 @@ mod tests {
     /// 返す（`shaders/gemm.metal` の `staging_active = (TILE_CLASS == 0) ?
     /// USE_TGP_STAGING : (TILE_CLASS == 2)` と同じ実効 staged 判定）。
     /// `TileConfig { bm:16, bn:16, bk:16, wm:1, wn:1, staged:false }` で検証する。
-    /// 修正前は `shared_mem_bytes_for_pad`（`self.staged` のみを見る）が `0` を返し、
+    /// `shared_mem_bytes_for_pad`（`self.staged` のみを見る）が `0` を返すと、
     /// `encode_dispatch_tiled` の `.max(16)` 下限で 16 バイトしか確保されないまま
     /// Edge シェーダー分岐が staged タイル領域（2,048 バイト）へ書き込む
-    /// threadgroup メモリ範囲外書き込みに直結していた。
+    /// threadgroup メモリ範囲外書き込みに直結する。
     #[test]
     fn shared_mem_bytes_for_class_edge_forces_staged_even_when_cfg_not_staged() {
         use crate::layout::TransposePattern;

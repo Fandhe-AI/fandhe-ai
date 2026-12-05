@@ -693,7 +693,7 @@ mod tests {
     /// NN/NT/TN/TT の 4 パターンで、`crate::gemm` の strided 添字式
     /// （`gemm.metal::gemm_tiled_bias_act` に実装する式と同一）を
     /// このモジュール内の純粋関数として再現し、素朴な稠密参照実装との
-    /// 数値一致を検証する（advisor 指摘: Mac 実機なしでは検証できない
+    /// 数値一致を検証する（Mac 実機なしでは検証できない
     /// MSL の添字ロジックを、Linux で先に固定するための回帰テスト）。
     fn a_at(data: &[f32], layout: &MatrixLayout, row: usize, kk: usize) -> f32 {
         if layout.transposed {

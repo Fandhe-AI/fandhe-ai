@@ -148,8 +148,7 @@ fn dispatch_backend_auto_matches_reference_at_boundary_shapes() {
         // 変更しない）。`MetalGemm::dispatch_backend_auto` は選択した
         // カーネル種別を返さないため、この `expected_kernel` は参考記録
         // 用の独立計算値であり、実機が実際にこの経路を選んだことの検証
-        // ではない（本ファイル冒頭コメント参照。PR レビュー
-        // 指摘）。
+        // ではない（本ファイル冒頭コメント参照）。
         let shape = GemmShape::new(dim, dim, dim);
         let expected_kernel = select_gemm_kernel(&ctx.caps(), shape, DType::F32);
 

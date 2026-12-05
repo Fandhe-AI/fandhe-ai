@@ -385,8 +385,8 @@ mod macos_impl {
     /// フェーズ 2: `MetalGemm::new_with_swizzle` で base（`swizzle_enabled=false`）/
     /// head（`swizzle_enabled=true`）の 2 インスタンスを同一プロセス内に
     /// 構築し、[`run_ab`] で interleaved 計測する。`tile::select` が選ぶ構成を
-    /// `dispatch_tiled_prepared` へ明示指定して使う（`#744` 是正後の
-    /// `tile::select` 結果。バッファは base/head で共有し、swizzle の影響が
+    /// `dispatch_tiled_prepared` へ明示指定して使う
+    /// （`tile::select` 結果。バッファは base/head で共有し、swizzle の影響が
     /// パイプライン・grid 計算のみに閉じることを利用してアップロード
     /// コストを計測対象から除く。`gemm_bench.rs::measure_tiled_prepared`
     /// と同じ計測範囲の判断）。

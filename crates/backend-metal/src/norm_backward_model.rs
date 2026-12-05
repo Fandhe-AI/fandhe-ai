@@ -780,7 +780,7 @@ mod tests {
         assert_parity("rmsnorm dx (mean_dot rounding order)", &dx_gpu, &dx_cpu);
         assert!(dw_gpu.is_none());
         assert!(dw_cpu.is_none());
-        // 是正前の既知の誤った挙動（全要素 0.0）へ後戻りしていないこと
+        // 既知の誤った挙動（全要素 0.0）へ後戻りしていないこと
         // を明示的に確認する。
         assert!(dx_gpu.iter().all(|&v| v != 0.0));
     }

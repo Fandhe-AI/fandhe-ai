@@ -428,8 +428,7 @@ fn mse_dispatch_sizes(units: usize, threadgroup_width: usize) -> (MTLSize, MTLSi
 /// forward 1 段目のエンコード（バッファ結線 index 0〜2・`numel` index
 /// 3・`num_tg` 個の threadgroup をディスパッチ）。
 /// [`MetalMse::encode_mse_loss_f32_tracked`] が [`MetalContext::encode`]
-/// のクロージャから呼ぶ（イシュー #1690。旧 `ctx.dispatch_sync` から
-/// 切替）。
+/// のクロージャから呼ぶ。
 fn encode_partial_dispatch(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     pipeline: &MtlPipeline,

@@ -254,9 +254,8 @@ fn encode_sgd_dispatch(
     // `param_buf`／`grad_buf`／`velocity_buf` は `MetalSgd::run` が
     // `ctx.encode` の `resources` へ渡し、`Batch::in_flight` へ retain
     // されるため `ctx.synchronize()` が完了するまで生存する（イシュー
-    // #1017。旧 `ctx.dispatch_sync` 経由時は呼び出し元の関数スコープが
-    // 生存を保証していたが、`ctx.encode` は待たずに復帰するため、この
-    // retain 列が生存契約の担い手になった）。
+    // #1017。`ctx.encode` は待たずに復帰するため、この
+    // retain 列が生存契約の担い手になる）。
     unsafe {
         encoder.setBuffer_offset_atIndex(Some(param_buf.raw()), offset_bytes, 0);
         encoder.setBuffer_offset_atIndex(Some(grad_buf.raw()), offset_bytes, 1);

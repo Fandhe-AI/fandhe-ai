@@ -18,7 +18,7 @@ const LAYER_NORM_METAL_SOURCE: &str = include_str!("../src/shaders/layer_norm.me
 /// REQ-8 境界検査の一環: 行アドレス計算に `ulong`（64-bit）を使い、
 /// `rows * hidden` が `u32` の範囲を超える巨大形状でも添字計算が
 /// オーバーフローしないことをロックする
-/// （`rmsnorm.metal` と同じ対策。CUDA 側 PR #706 是正と同等）。
+/// （`rmsnorm.metal` と同じ対策）。
 #[test]
 fn row_base_uses_64bit_index_to_avoid_overflow() {
     assert!(

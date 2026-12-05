@@ -1780,7 +1780,7 @@ fn gemm_metal_source_declares_thread_elements_layout_probe_kernel() {
 }
 
 /// イシュー #1693 の証跡（AC-4 相当）: `gemm_splitk_reduce`（縮約パス 2）
-/// が引き続き `atomic` 系 API を一切参照しない（本 PR の追記〈bias 勾配
+/// が引き続き `atomic` 系 API を一切参照しない（追記〈bias 勾配
 /// 縮約カーネル・te 候補カーネル・probe カーネル〉がこの既存契約を壊して
 /// いないことを非後退確認する。`gemm_splitk_reduce_source_uses_no_atomics`
 /// と同じ検査を te 追加後の状態で再確認する）。

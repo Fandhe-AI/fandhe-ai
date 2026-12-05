@@ -214,8 +214,8 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, S
             // （最大 `Duration::MAX` ≒ 1.8e19 秒）を超える値（例:
             // `--guard-wait-secs=1e100`）を通してしまい、後段の
             // `run_env_guard` 内 `Duration::from_secs_f64` が panic する
-            // 経路になっていた（Review 指摘・AGENTS.md「本番経路の panic
-            // 禁止」。#1265）。ここで `Duration::try_from_secs_f64` により
+            // 経路になっていた（AGENTS.md「本番経路の panic
+            // 禁止」）。ここで `Duration::try_from_secs_f64` により
             // 変換可能性そのものを検証し、範囲外なら CLI 引数エラーとして
             // undetermined ではなく明示的に拒否する。
             if std::time::Duration::try_from_secs_f64(value).is_err() {
@@ -534,7 +534,7 @@ struct GpuHostRoundStats {
     /// `wall − kernel_gpu_secs`（`wall` は上記 `Measurement::samples_secs`
     /// 由来）を**サンプルごとに差を取ってから**中央値化した値
     /// （`median(wall) − median(kernel_gpu)` ではない。
-    /// `gemm_reuse_phase_diag_tests.rs`〈PR #1371 レビュー教訓〉と同じ
+    /// `gemm_reuse_phase_diag_tests.rs` と同じ
     /// 理由）。
     wall_minus_gpu_median_secs: Option<f64>,
     commit_wait_median_secs: f64,
@@ -1031,8 +1031,8 @@ mod macos_impl {
     /// `AbResult` の a/b 中央値秒数から `b_over_a_tflops`（TFLOPS 比。
     /// B が A より速ければ 1.0 超）を計算する共有ヘルパ。
     /// `result.b_over_a_ratio` は実行時間の比（レイテンシ比）であり
-    /// TFLOPS 比はその逆数になる——取り違えは #540/#746（PR #763）で
-    /// 一度発生した既知の落とし穴のため、1 箇所に集約して
+    /// TFLOPS 比はその逆数になる——取り違えは
+    /// 既知の落とし穴のため、1 箇所に集約して
     /// フェーズ間で重複実装しない（`gemm_swizzle_ab_bench.rs::
     /// head_over_base_tflops_ratio` と同じ設計判断）。
     fn b_over_a_tflops(

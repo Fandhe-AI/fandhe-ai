@@ -89,7 +89,7 @@ impl MetalMemory {
     }
 
     /// 既に `Arc` 共有されている [`MetalContext`] から `MetalMemory` を
-    /// 構築する（イシュー #935 レビュー対応）。
+    /// 構築する。
     ///
     /// `ops.rs::static_metal_memory` が `context_cache::cached_context`
     /// （`Arc<MetalContext>` を返す既存のプロセス全体シングルトン）と

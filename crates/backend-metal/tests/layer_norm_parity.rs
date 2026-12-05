@@ -179,7 +179,7 @@ fn layer_norm_extreme_eps_does_not_overflow() {
 /// に `f32` 単一値へ丸められると、`2^24` 近傍で ULP が `2` になる領域
 /// （`[16777216, 16777218]`。真の平均 `16777217` が `f32` で表現不能）で
 /// 丸め誤差が出力へ伝播し、期待値 `[-1, 1]`（`eps=1e-5` は無視できる規模）
-/// から大きく乖離する（是正前は `[0, 1.4142]` を観測）。
+/// から大きく乖離する。
 /// `crates/backend-cpu/src/layer_norm.rs` の同名テストと同じ意図。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
@@ -225,7 +225,7 @@ fn layer_norm_large_opposite_sign_pair_stays_finite() {
     assert_parity("layer_norm opposite_sign_pair", &out, &expected);
 }
 
-/// advisor が指摘した偏差自体の overflow ケース: 行の 1 要素が突出して
+/// 偏差自体の overflow ケース: 行の 1 要素が突出して
 /// 大きく（`2e38`）、残り 999 要素が反対符号の同スケール値
 /// （`-2e38`）の場合、平均は概ね `-1.996e38` となり、突出要素の偏差
 /// `dev = x - mean ≈ 3.996e38` が `f32::MAX` を超える（元スケールへ
@@ -281,8 +281,7 @@ fn layer_norm_constant_large_row_does_not_overflow() {
 /// weight=[1e10;4], bias≈-xhat*weight`（`x=1` 要素で `xhat=rstd=
 /// 1/sqrt(5)`・`bias=-4472135680`）という相殺の効く入力で、`weight`・
 /// `bias` を 1 回の融合演算（`fma(xhat, weight, bias)`）として結合
-/// することを確認する（是正前は Metal が約 `251.7` を返し、正しい値
-/// 約 `221.5` から大きく外れていた）。
+/// することを確認する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn layer_norm_weight_bias_cancellation_precision() {
@@ -425,7 +424,7 @@ fn backend_ops_layer_norm_matches_cpu_reference_across_shapes() {
 /// なるべきだが、平均を「ホストが事前丸めした `inv_n`〈`1/hidden`〉を
 /// `sum` へ乗算して doubled-float 化する」実装では `inv_n` 自身の丸め
 /// 誤差が `mean_lo` へ残存し、`eps` 由来の極小 `scale` で 1000 倍規模へ
-/// 増幅されていた（是正前は `x=[1024,1024,1024], eps=1e-5` で本来 0 の
+/// 増幅されていた（`x=[1024,1024,1024], eps=1e-5` で本来 0 の
 /// 偏差が約 `-0.00965` へ乖離するのを観測）。`hidden` 自体への厳密除算
 /// （Dekker 型 div）へ切り替えたことで、非 2 冪長の一様行でも出力が
 /// 厳密に `bias` 相当（affine なしなら 0）へ一致することを確認する。
@@ -505,7 +504,7 @@ fn layer_norm_zero_eps_degenerate_row_propagates_nan() {
 /// `xhat=0` を `weight` と `mul_add` するため `0*NaN=NaN`・`0*inf=NaN`
 /// が affine 出力へ伝播する。`eps>0 && dev==0.0` の短絡経路（FTZ 対策の
 /// ゼロ返却）が `weight` の有限性を無視して常に `bias` を返すと、この
-/// NaN 伝播契約が Metal だけ壊れる（是正前は `[0, 0]` を返していた）。
+/// NaN 伝播契約が Metal だけ壊れる。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn layer_norm_nonfinite_weight_propagates_nan_in_degenerate_row() {

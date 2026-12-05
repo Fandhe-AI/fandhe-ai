@@ -266,7 +266,7 @@ fn typed_f16_elementwise_matches_cpu_backend_ops_rounded() {
 
     // CPU 参照側は Metal 側が実際に使う値（f16 へ丸めた後の値。
     // `typed_f16::upcast_f16` が `f16::to_f32` で復元する値と同一）を
-    // 使う（CUDA 版と同じ是正。丸め境界の混在を避ける）。
+    // 使う（丸め境界の混在を避ける）。
     let a32_rounded: Vec<f32> = a32.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
     let b32_rounded: Vec<f32> = b32.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
     let a32_full = Tensor::new(a32_rounded, &[2, 3]).unwrap();

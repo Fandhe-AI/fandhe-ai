@@ -134,7 +134,7 @@ pub enum MetalError {
     /// `crate::elementwise::pipeline_for_binary`／`pipeline_for_unary` が
     /// `BinaryElementwiseOp`／`UnaryElementwiseOp`（いずれも
     /// `#[non_exhaustive]`）の未知 variant を受け取った場合に返す
-    /// （イシュー #1584。advisor 指摘: 未知 variant を `_ =>` で
+    /// （イシュー #1584。未知 variant を `_ =>` で
     /// `add_f32`／`relu_f32` へフォールバックする実装は、将来 variant が
     /// 追加された際に「別の演算を代わりに計算して黙って成功する」
     /// fail-open になる。CUDA 側 `CudaError::UnsupportedElementwiseOp` と
