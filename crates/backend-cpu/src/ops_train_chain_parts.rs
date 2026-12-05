@@ -2101,7 +2101,7 @@ fn tensor_from(data: &[f32], shape: &[usize]) -> Result<Tensor<f32>, BackendErro
 
 /// 常駐チェーンの Conv2d backward（dW・db）の本体（イシュー #4381）。Tape の `Op::Conv2d` VJP
 /// （`autodiff::grad::vjp`）と**同じ関数を同じ順で**呼ぶ: `im2col` → `gemm_batched_fp32_strict(g4, colᵀ)` →
-/// N 軸の `f64` 縮約（`grad_reduce_ref::reduce_axes_to_target_f64`。Tape の `reduce_batch_axes_f64` と同じ核）。
+/// N 軸の `f64` 縮約（`grad_reduce_ref::reduce_leading_axis_f64`。Tape の dW 縮約と同じ核）。
 /// db は `g4`（`[N, Cout, P]` と同一配置）を転置コピーせず `grad_reduce_ref::bias_grad_channels_f64` で直に縮約する
 /// （Tape の VJP と同じ核）。bit 一致を構造で保つ。
 ///
@@ -2180,12 +2180,14 @@ pub(super) fn conv2d_backward_weight_device_core(
     let dw: Vec<f32> = if dw_full.numel() == 0 {
         vec![0.0; w_numel]
     } else {
-        fandhe_ai_tensor_core::grad_reduce_ref::reduce_axes_to_target_f64(
-            dw_data,
-            dw_full.shape(),
-            &[groups, cout_g, k_g],
-        )
-        .map_err(BackendError::ShapeMismatch)?
+        let inner = groups
+            .checked_mul(cout_g)
+            .and_then(|v| v.checked_mul(k_g))
+            .ok_or(BackendError::ShapeMismatch(
+                ShapeError::ElementCountOverflow,
+            ))?;
+        fandhe_ai_tensor_core::grad_reduce_ref::reduce_leading_axis_f64(dw_data, n_batch, inner)
+            .map_err(BackendError::ShapeMismatch)?
     };
     if dw.len() != w_numel {
         return Err(invalid(format!(
