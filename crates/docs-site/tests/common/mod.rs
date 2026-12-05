@@ -9,7 +9,7 @@
 //! - `std::env::temp_dir()` は macOS では `/var/folders/...`（`/var` は
 //!   `/private/var` への symlink）を返す。`build_site` の `open_out_root_dir`
 //!   は `out` 配下の全コンポーネントを fd 相対 `O_NOFOLLOW` で辿り symlink を
-//!   拒否する（`src/build.rs`・PR #899）ため、実在する `temp_dir()` を先に
+//!   拒否する（`src/build.rs`）ため、実在する `temp_dir()` を先に
 //!   `canonicalize` してから root を作る（フィクスチャ自身の正規化であり
 //!   本番の symlink 拒否を弱めるものではない）。
 //! - 出力先 `out` は root 配下の**未作成**の子パス。作成は `build_site`／CLI の

@@ -62,7 +62,7 @@ mod supported {
         pub const O_CREAT: i32 = 0o100;
         pub const O_TRUNC: i32 = 0o1000;
         /// fork/exec で子プロセスへ fd を継承させない（`execve` 時に自動
-        /// close）。security-auditor 監査 Low 指摘対応: `openat` で得た fd
+        /// close）。`openat` で得た fd
         /// はいずれも self-repair プロセス内でのみ使う一時 fd であり、
         /// `SelfRepairLoop` が起動する `cargo build`/`test`/`clippy` 子
         /// プロセス（`verify_gates.rs`）へ意図せず継承されると fd リーク・
@@ -184,8 +184,8 @@ mod supported {
     /// モジュール冒頭 doc が説明する TOCTOU window がここには存在しない。
     fn openat_dir(parent: RawFd, name: &CString) -> io::Result<OwnedFd> {
         // `O_CLOEXEC` を付与し、この dir-fd が子プロセス（cargo build/test/clippy
-        // 等）へ継承されないようにする（security-auditor 監査 Low 指摘対応。
-        // `raw::O_CLOEXEC` doc 参照）。
+        // 等）へ継承されないようにする。
+        // `raw::O_CLOEXEC` doc 参照。
         let flags = raw::O_DIRECTORY | raw::O_NOFOLLOW | raw::O_RDONLY | raw::O_CLOEXEC;
         // SAFETY: FFI 境界（TOCTOU 排除のための openat 呼び出し。モジュール冒頭
         // doc 参照）。`parent` は呼び出し元（[`walk_to_final`]）が直前の
@@ -247,8 +247,7 @@ mod supported {
         // （`dir_parts`）である。`split_components` は末尾で空 `Vec` を明示的に
         // 拒否しているため `None` はここでは到達しないはずだが、本番経路で
         // `expect()` を使わない（coding-rust.md「本番経路で unwrap()/expect() を
-        // 使わない」）ため型付きエラーへ変換する（security-auditor 監査 Low
-        // 指摘対応）。
+        // 使わない」）ため型付きエラーへ変換する。
         let (file_part, dir_parts) = parts.split_last().ok_or_else(|| {
             io::Error::other(format!(
                 "内部不整合: split_components が空の候補パスを返しました（{}）。\

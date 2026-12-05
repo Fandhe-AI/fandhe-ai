@@ -369,7 +369,7 @@ fn byte_length_multiply_overflow_is_rejected() {
     // dims の積（要素数）自体は usize に収まるが、要素サイズ（F32=4byte）を
     // 掛けた際にオーバーフローする境界値（2^62 は usize::MAX / 4 を超える）。
     // element_count の checked_mul だけでは弾けず、バイト長計算側の checked_mul
-    // が拒否する必要があることの回帰確認（advisor 指摘: expected_bytes の乗算が
+    // が拒否する必要があることの回帰確認（expected_bytes の乗算が
     // 素の `*` だとオーバーフロー時に debug ビルドは panic、release は 0 に
     // wrap して不正なテンソルを通してしまう）。
     let t = TensorProto {
@@ -398,7 +398,7 @@ fn empty_data_with_nonzero_dims_is_rejected_not_silently_accepted() {
     // TensorProto.data_location/external_data（本クレートが意図的に未定義）を
     // 使う参照専用テンソル等がこの形で decode されうるが、無言で「空データの
     // テンソル」として通してしまうと #78 のインタープリタに矛盾した
-    // RawTensor（shape は 2 要素だが data は空）を渡すことになる（advisor 指摘）。
+    // RawTensor（shape は 2 要素だが data は空）を渡すことになる。
     // dims=[0] の真の空テンソルとは区別し、こちらは明示的に拒否する。
     let t = TensorProto {
         dims: vec![2],

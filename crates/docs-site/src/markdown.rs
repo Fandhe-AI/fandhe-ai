@@ -423,7 +423,7 @@ fn find_plain_close(chars: &[char], from: usize, target: char) -> Option<usize> 
 /// リンク URL 部分 `(...)` の閉じ括弧位置を、URL 内に現れうるネストした `(` `)`
 /// （例: `[x](javascript:alert(1))`）の深さを数えながら探索する。単純な
 /// 最初の `)` 一致（[`find_plain_close`]）だと URL 内の `)` で早期に打ち切られ、
-/// 外側の閉じ括弧が地の文として漏れ出す（レビューで判明した実装バグ）。
+/// 外側の閉じ括弧が地の文として漏れ出す。
 fn find_url_close_paren(chars: &[char], from: usize) -> Option<usize> {
     let limit = (from + MAX_INLINE_SCAN_WINDOW).min(chars.len());
     let mut depth: u32 = 0;

@@ -489,7 +489,6 @@ fn axis_swap_sequences_check_rank_consistency_over_whole_scan() {
             other => panic!("UnsupportedLayer を期待: {:?}", other.map(|_| ())),
         }
     };
-    // 指摘の 2 例。
     unsupported(
         vec![
             permute(vec![0, 1]),
