@@ -21,8 +21,12 @@
 
 変更後は別の run（15〜56 ms）でも同程度で、段ごとの桁は変わらない。
 
-## 未実施・残件
+## Mac 実機の測定結果と残件
 
-- 受け入れ条件 1・2（Apple M4 の `c3_train_breakdown --device cpu --seq-len 256` での conv1d 割合・`contiguous`／im2col の割合）は Mac mini での再計測が必要。測定器は本ブランチにない。
+- 受け入れ条件 1・2 は Mac 実機で測定済み（出典: `docs/perf/train-c3-step-breakdown.md` §9・PR #4834。Apple M4・T=256・5 round の中央値・改善後 `da974e005`）。
+  - AC1（達成）: conv1d の順伝播＋逆伝播は step の 82.3% → 66.9%（基準 82.6% 未満。順伝播 119.1 → 65.6 ms、逆伝播 242.2 → 92.2 ms）。
+  - AC2（達成）: 層 C の標本で `contiguous` は 14.4% → 5.5%、im2col / col2im は 12.5% → 6.1%。
+  - 注意: 改善後の測定は #4824・#4825・#4826 をまとめて入れた状態で、PR ごとの寄与は分離していない。
+  - 受け入れ条件 3（既存の CPU 数値一致テスト）は §9 に無いため未取得。
 - `Op::Conv2d` の d_bias の `permute().contiguous()`、`Var::conv1d` の入力 `contiguous()` の重複、`Tensor::contiguous` の汎用高速化は影響が全バックエンドに及ぶため扱っていない。
 - `im2col.rs` の rayon 並列化は `determinism_inventory` の allowlist（決定性の棚卸し）が要るため入れていない。

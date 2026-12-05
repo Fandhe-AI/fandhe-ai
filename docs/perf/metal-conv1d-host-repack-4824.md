@@ -26,12 +26,15 @@
   `tests/gemm_batched_parity.rs`（REQ-2 複合判定）。実行は `make test-ignored-metal`。
 - Linux で回る検査: `layout::batched_view_tests`・`make check-cross-metal-tests`。
 
-## 未検証（Mac 実機の再計測待ち）
+## Mac 実機の測定結果
 
-- AC1: `c3_train_breakdown --device metal --seq-len 256` で conv1d 逆伝播の step 比が 47.7% 未満。
-- AC2: 層 C の標本でメインスレッドの `Tensor::contiguous` が 50% より下がる。
-- AC3: Metal と CPU の最終損失が複合判定で一致。
-- 測定器（#4701）は本変更の時点で main にない。
+出典: `docs/perf/train-c3-step-breakdown.md` §9（PR #4834。Apple M4・T=256・5 round の中央値・改善後 `da974e005`）。
+
+- AC1（達成）: conv1d 逆伝播の step 比は 47.9% → 42.7%（基準 47.7% 未満。141.5 → 73.1 ms）。
+- AC2（達成）: メインスレッドの `Tensor::contiguous` は 49.6% → 18.0%（基準 50% から低下）。`gemm_batched` 経由の分は 28.6% → 0.0%。
+- AC3（達成）: T=256 の最初の step の loss は Metal・CPU とも `2.2082286`、層 0 の最後の step の loss も全 round で `2.2040832` で一致。
+
+注意: 改善後の測定は #4824・#4825・#4826 をまとめて入れた状態で、PR ごとの寄与は分離していない。
 
 ## 対象外・後続候補
 
