@@ -29,10 +29,10 @@ fn row_base_uses_64bit_index_to_avoid_overflow() {
 
 /// 平均（パス 1）・分散（パス 2）の 2 箇所が `simd_shuffle_xor` を用いた
 /// 5 段 butterfly（`offset` を 16u→1u へ 5 回半減させるループ）で
-/// reduction されることをロックする（soft-f64 化により `row_scale`
-/// 算出用の `maxabs` パスが不要になったため、旧設計の 3 箇所〈maxabs・
-/// 平均・分散〉から 2 箇所〈平均・分散〉へ削減済み。`layer_norm.metal`
-/// 冒頭コメント「`rmsnorm.metal` との差分」参照）。
+/// reduction されることをロックする（パス 3〈書き出し〉は縮約しない。
+/// soft-f64 は行スケールを使わないため、`row_scale` 算出用の `maxabs`
+/// 縮約も持たない。`layer_norm.metal` 冒頭コメント
+/// 「`rmsnorm.metal` との差分」参照）。
 #[test]
 fn mean_and_variance_reductions_use_five_stage_butterfly() {
     let occurrences = LAYER_NORM_METAL_SOURCE
@@ -49,7 +49,7 @@ fn mean_and_variance_reductions_use_five_stage_butterfly() {
 /// `lane_sum`／`lane_sq`）を 32bit 上位・下位へ分割して個別に
 /// `simd_shuffle_xor` することをロックする（MSL の `simd_shuffle_xor` が
 /// 64bit 値〈`ulong`〉を直接サポートするか不明瞭なため、既知に動作する
-/// `uint` 版を 2 回呼ぶ方式を採る。`layer_norm.metal` 冒頭コメント参照。
+/// `uint` 版を 2 回呼ぶ方式を採る。
 /// 上位・下位いずれかの shuffle が失われると reduction 結果が破損する）。
 #[test]
 fn mean_and_variance_reductions_shuffle_both_halves_of_soft_f64_accumulator() {
@@ -70,7 +70,7 @@ fn mean_and_variance_reductions_shuffle_both_halves_of_soft_f64_accumulator() {
 }
 
 /// 平均・分散パスがそれぞれ `ln_f64_widen`（`f32→f64`）で行要素を昇格したうえで `ln_f64_add`（soft-f64 加算）で
-/// 蓄積し、`hidden` の soft-f64 逆数（`ln_f64_recip_newton`）を乗じて確定することをロックする
+/// 蓄積し、soft-f64 の `hidden` で正しく丸めた除算（`ln_f64_div`）で確定することをロックする
 /// （`row_scale` によるリスケール総和への逆戻りを検出する。`layer_norm.metal` 冒頭「数値方式」参照）。
 #[test]
 fn mean_and_variance_passes_use_soft_f64_widen_add_and_div() {
@@ -241,8 +241,8 @@ fn ln_f64_add_ro_uses_round_to_odd_not_round_to_nearest_even() {
     );
 }
 
-/// soft-f64 の主要プリミティブ（`widen`／`add`／`add_ro`／`mul`／
-/// `narrow`／`recip_newton`／`rsqrt_newton`）がすべて定義されている
+/// soft-f64 の主要プリミティブ（`widen`／`add`／`add_ro`／`sub`／`mul`／
+/// `div`／`narrow`／`recip_newton`／`rsqrt_newton`）がすべて定義されている
 /// ことをロックする（`crates/backend-metal/src/soft_f64.rs` のホスト側
 /// 逐語モデルと 1 対 1 対応する契約。いずれかが欠落すると
 /// `layer_norm.metal` 冒頭コメント「ホスト側の逐語モデル」の前提が
