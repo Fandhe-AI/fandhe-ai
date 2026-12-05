@@ -704,7 +704,6 @@ mod tests {
             beta2: cfg.beta2,
             eps: cfg.eps,
             weight_decay: 0.0,
-            bias_correction: true,
         })
         .unwrap();
 

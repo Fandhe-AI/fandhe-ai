@@ -130,49 +130,6 @@ fn adam_device_step_matches_host_reference_per_step() {
 /// `step_device_param_store_adamw`／ホスト `AdamW::step` を使う。
 #[test]
 fn adamw_device_step_matches_host_reference_per_step() {
-    adamw_device_vs_host(true);
-}
-
-/// 補正なし（`bias_correction: false`）でもデバイス store がホストと bit 一致する。
-#[test]
-fn adamw_without_bias_correction_device_step_matches_host() {
-    adamw_device_vs_host(false);
-}
-
-/// 学習途中の `bias_correction` 変更は store を変えず拒否する。
-#[test]
-fn adamw_rejects_bias_correction_change_mid_training() {
-    let model = build_model();
-    let (x_data, y_data) = gen_regression_data(SEED_DATA);
-    let init_tape = fandhe_ai::tape();
-    let mut store = model.init_device_param_store(&init_tape).unwrap();
-    drop(init_tape);
-    let tape = fandhe_ai::tape();
-    let x = tape.var(&x_data);
-    let y = tape.var(&y_data);
-    let pred = model.forward_resident(&tape, &x, &mut store).unwrap();
-    let loss = MseLoss::new(Reduction::Mean).forward(&pred, &y).unwrap();
-    let grads = tape.backward_device_param_store(&loss, &store).unwrap();
-    let on = AdamWConfig::default();
-    tape.step_device_param_store_adamw(&mut store, &grads, &on)
-        .unwrap();
-    let off = AdamWConfig {
-        bias_correction: false,
-        ..on
-    };
-    let tape2 = fandhe_ai::tape();
-    let x2 = tape2.var(&x_data);
-    let y2 = tape2.var(&y_data);
-    let pred2 = model.forward_resident(&tape2, &x2, &mut store).unwrap();
-    let loss2 = MseLoss::new(Reduction::Mean).forward(&pred2, &y2).unwrap();
-    let grads2 = tape2.backward_device_param_store(&loss2, &store).unwrap();
-    let err = tape2
-        .step_device_param_store_adamw(&mut store, &grads2, &off)
-        .unwrap_err();
-    assert!(format!("{err}").contains("bias_correction"), "{err}");
-}
-
-fn adamw_device_vs_host(bias_correction: bool) {
     let model = build_model();
     let (x_data, y_data) = gen_regression_data(SEED_DATA);
 
@@ -188,7 +145,6 @@ fn adamw_device_vs_host(bias_correction: bool) {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.01,
-        bias_correction,
     };
     let mut host_adamw = AdamW::new(config).unwrap();
 
@@ -305,7 +261,6 @@ fn adam_then_adamw_on_same_store_is_rejected() {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.0,
-        bias_correction: true,
     };
     let tape2 = fandhe_ai::tape();
     let x2 = tape2.var(&x_data);

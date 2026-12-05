@@ -142,8 +142,6 @@ struct AdamHyperparams {
     beta2: f32,
     eps: f32,
     weight_decay: f32,
-    /// `false` で補正なし（`AdamWConfig::bias_correction`。Adam は常に `true`）。
-    bias_correction: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,7 +151,6 @@ struct AdamStoreState {
     beta2: f32,
     eps: f32,
     weight_decay: f32,
-    bias_correction: bool,
     beta1_pow_t: f64,
     beta2_pow_t: f64,
 }
@@ -3087,7 +3084,6 @@ impl DeviceParamStore {
                 beta2: config.beta2,
                 eps: config.eps,
                 weight_decay: config.weight_decay,
-                bias_correction: true,
             },
         )
     }
@@ -3112,7 +3108,6 @@ impl DeviceParamStore {
                 beta2: config.beta2,
                 eps: config.eps,
                 weight_decay: config.weight_decay,
-                bias_correction: config.bias_correction,
             },
         )
     }
@@ -3181,11 +3176,10 @@ impl DeviceParamStore {
                 || state.beta1 != hp.beta1
                 || state.beta2 != hp.beta2
                 || state.eps != hp.eps
-                || state.weight_decay != hp.weight_decay
-                || state.bias_correction != hp.bias_correction)
+                || state.weight_decay != hp.weight_decay)
         {
             return Err(BackendError::InvalidArgument(format!(
-                "{who}: kind/beta1/beta2/eps/weight_decay/bias_correction changed mid-training; reconstruct the \
+                "{who}: kind/beta1/beta2/eps/weight_decay changed mid-training; reconstruct the \
                  store to change these settings (lr may still be changed freely)"
             )));
         }
@@ -3204,18 +3198,13 @@ impl DeviceParamStore {
             beta2: hp.beta2,
             eps: hp.eps,
             weight_decay: hp.weight_decay,
-            bias_correction: hp.bias_correction,
             beta1_pow_t: 1.0,
             beta2_pow_t: 1.0,
         });
         state.beta1_pow_t *= hp.beta1 as f64;
         state.beta2_pow_t *= hp.beta2 as f64;
-        // 補正 OFF でも `beta*_pow_t` は進める（state_dict 形式を変えないため）。
-        let (bias_correction1, bias_correction2) = if hp.bias_correction {
-            (1.0 - state.beta1_pow_t, 1.0 - state.beta2_pow_t)
-        } else {
-            (1.0, 1.0)
-        };
+        let bias_correction1 = 1.0 - state.beta1_pow_t;
+        let bias_correction2 = 1.0 - state.beta2_pow_t;
         let step_config = AdamStepConfig {
             beta1: hp.beta1,
             beta2: hp.beta2,
@@ -7067,7 +7056,6 @@ mod tests {
         // 直接再現する）。
         store.step_count = 1;
         store.adam_state = Some(AdamStoreState {
-            bias_correction: true,
             kind: AdamStepKind::Coupled,
             beta1: 0.9,
             beta2: 0.999,
@@ -7123,7 +7111,6 @@ mod tests {
         // 状態を直接シミュレートする（`adam_state` は `Some` のまま・
         // `sgd_used` は SGD 成功時に `true` へ遷移する）。
         store.adam_state = Some(AdamStoreState {
-            bias_correction: true,
             kind: AdamStepKind::Coupled,
             beta1: 0.9,
             beta2: 0.999,
@@ -7424,7 +7411,6 @@ mod tests {
         let w_init = tensor(vec![1.0, 0.0, 0.0, 1.0], &[2, 2]);
         let mut store = DeviceParamStore::new(&tape, &[&w_init]).unwrap();
         store.adam_state = Some(AdamStoreState {
-            bias_correction: true,
             kind: AdamStepKind::Coupled,
             beta1: 0.9,
             beta2: 0.999,

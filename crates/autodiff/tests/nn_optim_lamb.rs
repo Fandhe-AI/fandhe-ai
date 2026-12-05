@@ -311,7 +311,6 @@ fn lamb_wd_zero_matches_scaled_adamw_step() {
         beta2: 0.999,
         eps: 1e-6,
         weight_decay: 0.0,
-        bias_correction: true,
     };
     let mut lamb = Lamb::new(cfg_lamb).unwrap();
     let mut adamw = AdamW::new(cfg_adamw).unwrap();

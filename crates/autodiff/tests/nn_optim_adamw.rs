@@ -116,7 +116,6 @@ fn adamw_matches_pytorch_reference() {
             beta2: case.hyperparams.beta2,
             eps: case.hyperparams.eps,
             weight_decay: case.hyperparams.weight_decay,
-            bias_correction: true,
         };
         let mut opt =
             AdamW::new(cfg).unwrap_or_else(|e| panic!("case {case_name}: AdamW::new 失敗: {e}"));

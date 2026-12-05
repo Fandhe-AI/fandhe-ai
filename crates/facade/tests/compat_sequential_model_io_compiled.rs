@@ -75,13 +75,6 @@ fn optimizers() -> Vec<(&'static str, Optimizer)> {
         ),
         ("adamw", Optimizer::AdamW(AdamWConfig::default())),
         (
-            "adamw_no_bias_correction",
-            Optimizer::AdamW(AdamWConfig {
-                bias_correction: false,
-                ..AdamWConfig::default()
-            }),
-        ),
-        (
             "adam",
             Optimizer::Adam(AdamConfig {
                 lr: 0.01,
@@ -409,7 +402,6 @@ fn compiled_dir(label: &str, amp: bool) -> (TempDirGuard, std::path::PathBuf) {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.01,
-        bias_correction: true,
     });
     if amp {
         m.compile_with_amp(opt, Loss::Mse, AmpConfig::new(AmpDType::F16))
@@ -470,60 +462,6 @@ fn rewrite_safetensors(
     std::fs::write(&path, &bytes).expect("write");
     let old = set_field(&text, "safetensors_bytes", &bytes.len().to_string());
     write_manifest(dir, &old);
-}
-
-#[test]
-fn bias_correction_key_is_written_only_when_false_and_validated() {
-    // 既定（true）はキーを書かない（従来 manifest とバイト一致）。
-    let (_g, dir) = compiled_dir("bc_default", false);
-    let good = read_manifest(&dir);
-    assert!(!good.contains("bias_correction"));
-
-    // false はキー付きで書かれ、往復で保たれる。
-    let guard = TempDirGuard::new("bc_off");
-    let dir_off = guard.path().join("m");
-    let mut m = build();
-    let (x, y) = data();
-    m.compile(
-        Optimizer::AdamW(AdamWConfig {
-            bias_correction: false,
-            ..AdamWConfig::default()
-        }),
-        Loss::Mse,
-    )
-    .expect("compile");
-    m.fit(&x, &y, FitConfig::new(1, 4)).expect("fit");
-    save_model(&m, &dir_off).expect("save");
-    let off = read_manifest(&dir_off);
-    assert!(off.contains("\"bias_correction\":false"));
-    let _ = load(&dir_off);
-
-    // 明示 true は受理。bool 以外は Manifest。
-    let with_true = off.replace("\"bias_correction\":false", "\"bias_correction\":true");
-    write_manifest(&dir_off, &with_true);
-    let _ = load(&dir_off);
-    for bad in ["1", "\"false\"", "null"] {
-        let t = off.replace(
-            "\"bias_correction\":false",
-            &format!("\"bias_correction\":{bad}"),
-        );
-        write_manifest(&dir_off, &t);
-        assert!(
-            matches!(load_err(&dir_off), ModelIoError::Manifest { .. }),
-            "{bad}"
-        );
-    }
-
-    // adam の config に bias_correction を足すと未知キーとして拒否。
-    let (_g2, dir2) = compiled_dir("bc_adam", false);
-    let t = read_manifest(&dir2)
-        .replace("\"kind\":\"adamw\"", "\"kind\":\"adam\"")
-        .replace(
-            "\"weight_decay\":0.01",
-            "\"weight_decay\":0.01,\"bias_correction\":false",
-        );
-    write_manifest(&dir2, &t);
-    assert!(matches!(load_err(&dir2), ModelIoError::Manifest { .. }));
 }
 
 #[test]

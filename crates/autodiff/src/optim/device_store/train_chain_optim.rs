@@ -78,7 +78,6 @@ impl ResidentChainOptimizer {
                 beta2: c.beta2,
                 eps: c.eps,
                 weight_decay: c.weight_decay,
-                bias_correction: true,
             }),
             Self::AdamW(c) => Some(AdamHyperparams {
                 kind: AdamStepKind::Decoupled,
@@ -87,7 +86,6 @@ impl ResidentChainOptimizer {
                 beta2: c.beta2,
                 eps: c.eps,
                 weight_decay: c.weight_decay,
-                bias_correction: c.bias_correction,
             }),
         }
     }
@@ -1306,7 +1304,6 @@ pub fn import_adam_state(
         beta2: hp.beta2,
         eps: hp.eps,
         weight_decay: hp.weight_decay,
-        bias_correction: hp.bias_correction,
         beta1_pow_t,
         beta2_pow_t,
     });

@@ -144,7 +144,6 @@ fn adamw_matches_host_step_with_groups_bits() {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.01,
-        bias_correction: true,
     };
     run_bit_parity(AdamW::new(cfg).unwrap(), &groups(), |t, s, g| {
         t.step_device_param_store_adamw(s, g, &cfg)

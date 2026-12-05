@@ -283,11 +283,7 @@ fn config_fields(o: &Optimizer) -> Vec<(String, String)> {
             real("beta2", c.beta2),
             real("eps", c.eps),
             real("weight_decay", c.weight_decay),
-        ]
-        .into_iter()
-        // `true`（既定）ではキーを書かず、従来 manifest とバイト一致させる。
-        .chain((!c.bias_correction).then(|| ("bias_correction".to_string(), "false".to_string())))
-        .collect(),
+        ],
         Optimizer::Adam(c) => vec![
             real("lr", c.lr),
             real("beta1", c.beta1),
@@ -451,15 +447,6 @@ fn render_param_groups(groups: &[ParamGroup]) -> String {
 
 const CONFIG_CTX: &str = "compiled.optimizer.config";
 const ADAM_LIKE_KEYS: [&str; 5] = ["lr", "beta1", "beta2", "eps", "weight_decay"];
-/// AdamW 専用（`bias_correction` を持つ manifest。`false` のときだけ書かれる）。
-const ADAMW_KEYS_WITH_BC: [&str; 6] = [
-    "lr",
-    "beta1",
-    "beta2",
-    "eps",
-    "weight_decay",
-    "bias_correction",
-];
 /// NAdam の config キー集合（イシュー #3840）。`config_fields` の描画順と一致させる。
 const NADAM_KEYS: [&str; 7] = [
     "lr",
@@ -571,26 +558,13 @@ fn parse_non_lbfgs(kind: &str, config: &Json) -> Result<Optimizer, ModelIoError>
             }))
         }
         "adamw" => {
-            // キーなし（旧 manifest・既定）は `true`。キーがあれば 6 キー完全一致で bool のみ受理。
-            let has_bc =
-                matches!(config, Json::Obj(e) if e.iter().any(|(k, _)| k == "bias_correction"));
-            let p = if has_bc {
-                Params::named(CONFIG_CTX, config, &ADAMW_KEYS_WITH_BC)?
-            } else {
-                Params::named(CONFIG_CTX, config, &ADAM_LIKE_KEYS)?
-            };
-            let bias_correction = if has_bc {
-                p.bool("bias_correction")?
-            } else {
-                true
-            };
+            let p = Params::named(CONFIG_CTX, config, &ADAM_LIKE_KEYS)?;
             Ok(Optimizer::AdamW(AdamWConfig {
                 lr: p.f32("lr")?,
                 beta1: p.f32("beta1")?,
                 beta2: p.f32("beta2")?,
                 eps: p.f32("eps")?,
                 weight_decay: p.f32("weight_decay")?,
-                bias_correction,
             }))
         }
         "adam" => {

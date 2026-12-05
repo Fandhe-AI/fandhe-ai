@@ -21,10 +21,6 @@ use crate::error::AutodiffError;
 use crate::eval::dense_vec_ref;
 
 /// `torch.optim.AdamW` と同一の既定値。
-///
-/// `bias_correction` が `true`（既定）なら torch 式の補正、`false` なら
-/// MLX の `bias_correction=False` と同じ更新式（`lr * m / (sqrt(v) + eps)`）。
-/// 後者でも m・v の更新は FMA 契約（`f32::mul_add`）のため MLX と bit 一致はしない。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdamWConfig {
     pub lr: f32,
@@ -32,7 +28,6 @@ pub struct AdamWConfig {
     pub beta2: f32,
     pub eps: f32,
     pub weight_decay: f32,
-    pub bias_correction: bool,
 }
 
 impl Default for AdamWConfig {
@@ -43,7 +38,6 @@ impl Default for AdamWConfig {
             beta2: 0.999,
             eps: 1e-8,
             weight_decay: 0.01,
-            bias_correction: true,
         }
     }
 }
@@ -63,6 +57,9 @@ struct SlotState {
 /// モーメント推定値（`SlotState`）を保持する。
 pub struct AdamW {
     config: AdamWConfig,
+    /// `false` で補正なし（MLX 既定の式）。[`AdamW::with_bias_correction`] だけが変える。
+    /// `AdamWConfig` は exhaustive な公開構造体のため、フィールドを足さず本体側に持つ。
+    bias_correction: bool,
     step_count: u64,
     // β^t の逐次積を f64 で保持する（PyTorch の Python float は f64）。
     // `beta.powi(t as i32)` の毎 step 再計算だと t が大きい場合に
@@ -117,6 +114,7 @@ impl AdamW {
         }
         Ok(AdamW {
             config,
+            bias_correction: true,
             step_count: 0,
             beta1_pow_t: 1.0,
             beta2_pow_t: 1.0,
@@ -126,6 +124,18 @@ impl AdamW {
 
     pub fn config(&self) -> &AdamWConfig {
         &self.config
+    }
+
+    /// 補正（bias correction）の有無を切り替えた AdamW を返す（ビルダー。イシュー #4703）。
+    ///
+    /// `true`（[`AdamW::new`] の既定）は torch 式の補正で、従来と bit 一致。`false` は MLX の
+    /// `bias_correction=False` と同じ更新式（`lr * m / (sqrt(v) + eps)`）。後者でも m・v の更新は
+    /// FMA 契約（`f32::mul_add`）のため MLX と bit 一致はしない。`AdamWConfig` は
+    /// 変更せず（既存の構造体リテラルを壊さない）、host 版 `AdamW` 限定の設定である。
+    /// state_dict の形式は補正の有無で変わらない。
+    pub fn with_bias_correction(mut self, bias_correction: bool) -> Self {
+        self.bias_correction = bias_correction;
+        self
     }
 
     /// 学習率のみを書き換える（LR scheduler 連携用。イシュー #1763・
@@ -276,7 +286,7 @@ impl AdamW {
         self.beta1_pow_t *= self.config.beta1 as f64;
         self.beta2_pow_t *= self.config.beta2 as f64;
         // 補正 OFF でも `beta*_pow_t` は進める（state_dict 形式を変えないため）。
-        let (bias_correction1, bias_correction2_sqrt) = if self.config.bias_correction {
+        let (bias_correction1, bias_correction2_sqrt) = if self.bias_correction {
             let bias_correction2 = 1.0 - self.beta2_pow_t;
             (1.0 - self.beta1_pow_t, (bias_correction2.sqrt()) as f32)
         } else {
@@ -627,7 +637,6 @@ mod tests {
             beta2: 0.999,
             eps: 1e-8,
             weight_decay: 0.0,
-            bias_correction: true,
         };
         let mut opt = AdamW::new(cfg).unwrap();
         let p0 = 0.5f32;
@@ -698,15 +707,11 @@ mod tests {
     // bias_correction（補正を切る設定）
     // =====================================================================
 
-    fn off() -> AdamWConfig {
-        AdamWConfig {
-            bias_correction: false,
-            ..AdamWConfig::default()
-        }
+    fn off(cfg: AdamWConfig) -> AdamW {
+        AdamW::new(cfg).unwrap().with_bias_correction(false)
     }
 
-    fn run(cfg: AdamWConfig, steps: usize) -> Vec<u32> {
-        let mut opt = AdamW::new(cfg).unwrap();
+    fn run(mut opt: AdamW, steps: usize) -> Vec<u32> {
         let mut p = t(vec![0.5, -1.0, 2.0], &[3]);
         for s in 0..steps {
             let g = t(vec![0.3 + 0.01 * s as f32, -0.2, 0.05 * s as f32], &[3]);
@@ -717,13 +722,9 @@ mod tests {
 
     #[test]
     fn default_has_bias_correction_and_explicit_true_is_identical() {
-        assert!(AdamWConfig::default().bias_correction);
-        let explicit = AdamWConfig {
-            bias_correction: true,
-            ..AdamWConfig::default()
-        };
-        assert_eq!(run(AdamWConfig::default(), 20), run(explicit, 20));
-        assert_ne!(run(AdamWConfig::default(), 1), run(off(), 1));
+        let new = || AdamW::new(AdamWConfig::default()).unwrap();
+        assert_eq!(run(new(), 20), run(new().with_bias_correction(true), 20));
+        assert_ne!(run(new(), 1), run(off(AdamWConfig::default()), 1));
     }
 
     /// MLX `Adam(bias_correction=False)` の式を独立に再実装した参照（実 MLX の実行値ではない）。
@@ -734,11 +735,10 @@ mod tests {
             let cfg = AdamWConfig {
                 lr,
                 weight_decay: wd,
-                bias_correction: false,
                 ..AdamWConfig::default()
             };
             let (b1, b2, eps) = (cfg.beta1, cfg.beta2, cfg.eps);
-            let mut opt = AdamW::new(cfg).unwrap();
+            let mut opt = off(cfg);
             let mut p = t(vec![0.5, -1.0, 2.0, 0.0], &[4]);
             let mut rp = [0.5f32, -1.0, 2.0, 0.0];
             let (mut m, mut v) = ([0.0f32; 4], [0.0f32; 4]);
@@ -768,9 +768,9 @@ mod tests {
     fn first_step_without_bias_correction_matches_closed_form() {
         let cfg = AdamWConfig {
             weight_decay: 0.0,
-            ..off()
+            ..AdamWConfig::default()
         };
-        let mut opt = AdamW::new(cfg).unwrap();
+        let mut opt = off(cfg);
         let (p0, g0) = (0.5f32, 0.3f32);
         let out = opt
             .step(&[(&t(vec![p0], &[1]), &t(vec![g0], &[1]))])
@@ -785,12 +785,12 @@ mod tests {
     fn state_dict_resume_without_bias_correction_is_bit_identical() {
         use super::super::OptimizerStateDict;
         let g = |s: usize| t(vec![0.3 + 0.01 * s as f32, -0.2], &[2]);
-        let mut a = AdamW::new(off()).unwrap();
+        let mut a = off(AdamWConfig::default());
         let mut pa = t(vec![1.0, 2.0], &[2]);
         for s in 0..3 {
             pa = a.step(&[(&pa, &g(s))]).unwrap().remove(0);
         }
-        let mut b = AdamW::new(off()).unwrap();
+        let mut b = off(AdamWConfig::default());
         b.load_state_dict(a.state_dict().unwrap()).unwrap();
         let mut pb = pa.clone();
         for s in 3..6 {

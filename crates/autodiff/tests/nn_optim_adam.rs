@@ -229,7 +229,6 @@ fn adam_wd_zero_bit_matches_adamw_wd_zero() {
             beta2: hp.beta2,
             eps: hp.eps,
             weight_decay: hp.weight_decay,
-            bias_correction: true,
         })
         .unwrap_or_else(|e| panic!("case {case_name}: AdamW::new 失敗: {e}"));
 
@@ -304,7 +303,6 @@ fn adam_coupled_l2_bit_matches_adamw_on_shifted_grads() {
         beta2: cfg_adam.beta2,
         eps: cfg_adam.eps,
         weight_decay: 0.0,
-        bias_correction: true,
     };
 
     let mut adam = Adam::new(cfg_adam).unwrap();

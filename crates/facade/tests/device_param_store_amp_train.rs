@@ -222,7 +222,6 @@ fn step_adamw_amp_scale_one_matches_non_amp_per_step_bit_exact() {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.01,
-        bias_correction: true,
     };
 
     let init_tape_amp = fandhe_ai::tape();

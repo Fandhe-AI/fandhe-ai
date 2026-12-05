@@ -123,7 +123,6 @@ fn run_adamw_parity(lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32
         beta2,
         eps,
         weight_decay,
-        bias_correction: true,
     })
     .unwrap();
     let mut host_param = Tensor::new(init, &[4]).unwrap();
