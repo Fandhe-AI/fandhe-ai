@@ -863,7 +863,7 @@ mod tests {
     /// `TransformerEncoderLayerVars::new` は `linear1.bias` の `Tape`
     /// 一致を検証すべきである（`LinearVars` は全 pub フィールドのため
     /// `bind` を経由しない別 Tape の bias を literal 構築で差し込める。
-    /// #2296。decoder 側は PR #2282 で対応済み）。
+    /// #2296）。
     #[test]
     fn new_vars_rejects_linear1_bias_on_different_tape() {
         let tape = Tape::new();

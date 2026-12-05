@@ -2452,7 +2452,7 @@ impl DeviceParamStore {
         // `Sgd::new` を経由しないため（本 `step` は毎呼び出しで `SgdConfig`
         // を直接適用する。モジュール冒頭「簡略化」節）、`Sgd::new` と
         // 同基準の検証（有限値・非負・nesterov 条件）をここで明示的に
-        // 通す（Review 指摘: 検証なしに不正な `SgdConfig` がデバイス側
+        // 通す（検証なしに不正な `SgdConfig` がデバイス側
         // パラメータへ in-place 適用されてしまう抜け穴があった）。事前
         // 検証フェーズの一部として、どのパラメータも更新する前に検査する
         // （fail-closed。`.claude/rules/security.md` A03）。
@@ -2461,7 +2461,7 @@ impl DeviceParamStore {
             .map_err(|e| BackendError::InvalidArgument(e.to_string()))?;
 
         // `pending` はこの事前検証フェーズ全体を通じて `take()` せず参照
-        // だけで検査する（Review 指摘: 全事前検証より先に `take()` すると、
+        // だけで検査する（全事前検証より先に `take()` すると、
         // 勾配欠落・shape 不一致・momentum 構成不一致・`MemoryOps` 未提供・
         // velocity 確保失敗のいずれでもパラメータ未更新のまま pending
         // 登録が失われ、`register_resident_params` からやり直す必要が
@@ -3155,7 +3155,7 @@ impl DeviceParamStore {
     /// Adam／AdamW の状態種別ガード（[`Self::step_adam_impl`]「状態種別ガード」節。
     /// 常駐チェーンと共有する。イシュー #4368）。一度でも `step()`（SGD）が成功した store
     /// （`sgd_used`）は `adam_state` の有無に関わらず拒否し、stale な `m`／`v`／`beta_pow_t` の
-    /// 再適用を防ぐ（PR #2002 レビュー是正）。RmsProp／Adagrad／LAMB 履歴も同じ理由で拒否し、
+    /// 再適用を防ぐ。RmsProp／Adagrad／LAMB 履歴も同じ理由で拒否し、
     /// `kind`／beta／eps／weight_decay の途中変更も拒否する（`lr` のみ可変）。
     fn check_adam_state_guard(&self, who: &str, hp: &AdamHyperparams) -> Result<(), BackendError> {
         if self.sgd_used {
@@ -4607,7 +4607,7 @@ mod tests {
         resident_lhs_count: Arc<AtomicUsize>,
         /// `true` の場合のみ [`BackendOps::gemm_fp32_strict_into`] を
         /// `Unsupported` の既定実装からオーバーライドし、`d_weight` を
-        /// `out` へ直接書き込む（イシュー #1212 review 指摘対応）。
+        /// `out` へ直接書き込む。
         /// `DeviceParamStore::step` の `any_resident == true` 分岐
         /// （resident 経由 weight grad + host 経由 bias grad の混在
         /// 更新）は、`resident_grad_capability` が `Some(true)` に
@@ -4779,8 +4779,8 @@ mod tests {
         }
 
         /// `gemm_fp32_strict_into` をオーバーライドし resident 経由の
-        /// weight 勾配直接書き込みを有効化したモック（イシュー #1212
-        /// review 指摘対応）。`DeviceParamStore::step` の
+        /// weight 勾配直接書き込みを有効化したモック。
+        /// `DeviceParamStore::step` の
         /// `any_resident == true` 分岐（resident weight grad + host bias
         /// grad の混在マージ）を `autodiff` クレート自身の単体テストで
         /// 実行可能にする（既存の `mod tests` は本フラグ `false` の
@@ -4962,7 +4962,7 @@ mod tests {
             Tensor::new(data, buffer.shape()).map_err(BackendError::ShapeMismatch)
         }
 
-        /// `resident_capable == true`（イシュー #1212 review 指摘対応。
+        /// `resident_capable == true`（
         /// `any_resident == true` 分岐の resident weight grad + host bias
         /// grad マージ）または `graph_capable == true`（イシュー #1349。
         /// CUDA Graph capture 対象区間の grad staging 書き込み。
@@ -5356,7 +5356,7 @@ mod tests {
         }
 
         /// `resident_capable == true` のときのみ `x_t @ g` を `out` の
-        /// `out_offset` へ直接書き込む（イシュー #1212 review 指摘対応。
+        /// `out_offset` へ直接書き込む（
         /// `ResidentResolver::fill_resident_weight_grad` から呼ばれ、
         /// `DeviceParamStore::step` の `any_resident == true` 分岐を
         /// 単体テストで到達可能にする）。`resident_capable == false`
@@ -5581,7 +5581,7 @@ mod tests {
     /// 異なる形状だが、「forward→backward→step でパラメータが変化する」
     /// という検証意図は変わらない）。
     /// `train_one_step`／`train_one_step_resident_capable_matches_host_only`
-    /// 共通の本体（イシュー #1212 review 指摘対応で `tape` 引数を抽出）。
+    /// 共通の本体。
     /// `tape` の `ops`（`MockDeviceOps::resident_capable` か否か）だけが
     /// 両テスト間の差分であり、それ以外の入力（初期値・学習率・
     /// step 回数）は完全に同一にすることで「resident 経由 weight grad +
@@ -6315,7 +6315,7 @@ mod tests {
         );
     }
 
-    /// イシュー #1566（advisor 指摘の是正確認）: **weight と bias の両方**
+    /// イシュー #1566: **weight と bias の両方**
     /// を 2 つの `linear_forward` 呼び出しで共有した場合（`Linear` を
     /// 2 回 forward する weight tying。bias も同じ `Var` を再利用する
     /// のが通例）、resident 経由の高速経路（`gemm_fp32_strict_into_
@@ -6412,11 +6412,11 @@ mod tests {
     /// （tie）の `fill_resident_weight_grad` 呼び出しによって silently
     /// に上書き・消失しないことを bit 完全一致で検証する。
     ///
-    /// 修正前は、weight の tie 分岐が無条件に
+    /// weight の tie 分岐が無条件に
     /// `fill_bias_slot_via_host_reduce` を呼び bias slot を「resident
-    /// 経由で充填済み」にしてしまうため、1 回目の寄与（このバックエンド
+    /// 経由で充填済み」にしてしまうと、1 回目の寄与（このバックエンド
     /// では bias 融合非対応のため通常の `Gradients` 経由で積まれる）が
-    /// `step()` から見えなくなっていた（`fill_bias_slot_via_host_reduce`
+    /// `step()` から見えなくなる（`fill_bias_slot_via_host_reduce`
     /// doc「呼び出し元契約」参照）。
     #[test]
     fn fill_resident_weight_grad_tie_does_not_drop_first_bias_contribution_when_bias_fusion_unsupported()
@@ -6974,10 +6974,7 @@ mod tests {
     /// Metal と同じ状況）では、`fill_resident_weight_grad` が
     /// total_numel サイズの永続 `grad_staging` バッファを一切確保しない
     /// こと（`mn` サイズの probe バッファのみで対応可否を判定し、非対応
-    /// と判明した場合は確保しない）を検証する。修正前は対応可否が
-    /// 判明する前に永続バッファを先に確保していたため、二度と使われない
-    /// 全パラメータ分のデバイスバッファがストアの生存期間中残り続けて
-    /// いた。
+    /// と判明した場合は確保しない）を検証する。
     #[test]
     fn fill_resident_weight_grad_does_not_allocate_persistent_staging_when_gemm_into_unsupported() {
         let tape = simple_tape(None); // 既定 MockDeviceOps: gemm_fp32_strict_into は Unsupported
@@ -7436,8 +7433,8 @@ mod tests {
     }
 
     /// イシュー #2175: 逆方向のガード——`step_rmsprop` 使用済みストア
-    /// への `step_adam` 呼び出しも一律拒否される（本 PR で
-    /// `step_adam_impl` に追加した対称ガード）。
+    /// への `step_adam` 呼び出しも一律拒否される（`step_adam_impl` の
+    /// 対称ガード）。
     #[test]
     fn step_adam_after_rmsprop_state_is_rejected() {
         let tape = simple_tape(None);

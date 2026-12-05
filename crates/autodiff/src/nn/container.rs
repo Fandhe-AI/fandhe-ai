@@ -303,7 +303,7 @@ impl Module for ModuleList {
             if module.parameter_count() == 0 {
                 // パラメータを持たない層（Relu 等）は「常に true」の
                 // 既定契約を持つだけで凍結状態を表さないため、集約から
-                // 除外する（直上是正記録参照）。
+                // 除外する。
                 continue;
             }
             saw_param_bearing_child = true;
@@ -845,7 +845,7 @@ impl Module for ModuleDict {
                 //
                 // 1 子のロールバックが失敗しても打ち切らず、残りの子の
                 // ロールバックは続行する（`ModuleList::set_requires_grad`
-                // と同じ是正。理由も同じ）。
+                // と同じ。理由も同じ）。
                 let mut rollback_failures: Vec<String> = Vec::new();
                 for rollback_index in (0..=index).rev() {
                     let Some((_, rollback_module)) = self.modules.get_mut(rollback_index) else {
@@ -1224,8 +1224,7 @@ mod tests {
         ));
     }
 
-    // `ModuleList::requires_grad`／`set_requires_grad`（イシュー #2137・
-    // PR #2234 レビュー是正）の単体テスト。
+    // `ModuleList::requires_grad`／`set_requires_grad` の単体テスト。
 
     /// [`Module::named_parameters`] を持つが [`Module::set_requires_grad`]
     /// をオーバーライドしない「半分だけ実装した」`Module`
@@ -1341,7 +1340,7 @@ mod tests {
     /// モジュールは `requires_grad()` が常に `true` を返すため
     /// スナップショットと常に「一致している」ように見え、実際には
     /// ロールバックが必要でも `set_requires_grad` が一度も呼ばれず
-    /// 凍結状態のまま放置されてしまう（是正前の不具合の再現）。
+    /// 凍結状態のまま放置されてしまう。
     /// `requires_grad()` の戻り値だけでは内部状態を観測できないため、
     /// `Rc<Cell<bool>>` を共有し、`set_requires_grad` が実際に呼ばれた
     /// かどうかをテスト側から独立に検証する。
@@ -1797,8 +1796,8 @@ mod tests {
         assert!(!dict.requires_grad());
 
         // `ModuleDict::set_requires_grad` 自体も挿入順に全子へ伝播する
-        // ことを確認する（`freeze()` が `InvalidArgument` を返していた
-        // 是正前の不具合が解消されたことの直接確認）。
+        // ことを確認する（`freeze()` が `InvalidArgument` を返さないことの
+        // 直接確認）。
         dict.set_requires_grad(true).unwrap();
         assert!(dict.get("l1").unwrap().requires_grad());
         assert!(dict.get("l2").unwrap().requires_grad());

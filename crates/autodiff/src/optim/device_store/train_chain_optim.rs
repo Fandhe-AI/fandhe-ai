@@ -176,7 +176,7 @@ pub fn evaluate_device_chain_loss<'t>(
 }
 
 /// [`evaluate_device_chain_loss`] と同じ検証に加え、**最終出力（logits `[m, C]`）も同じ `download_many` で
-/// 読んで返す観測専用の入口**（イシュー #4378・PR #4473 レビュー。`#[doc(hidden)]`）。fit の検証が使う
+/// 読んで返す観測専用の入口**（イシュー #4378。`#[doc(hidden)]`）。fit の検証が使う
 /// 損失・予測クラスと同じ forward の出力そのものを、テストが各 epoch・各検証バッチで比べるためのもので、
 /// 実行時の fit は呼ばない（logits 全体の D2H は決定記録 §12 の転送上限の対象外にしておく必要がある）。
 #[doc(hidden)]
@@ -1645,7 +1645,7 @@ mod tests {
             .collect()
     }
 
-    /// 指摘の例（beta1 = 1-2^-24、step_count = 2^26+1）: 本番の定数で、正しい値は受理され、
+    /// 例（beta1 = 1-2^-24、step_count = 2^26+1）: 本番の定数で、正しい値は受理され、
     /// `0.018315635613614777` は拒否される（`cur >= 2^-54` の間は厳密一致）。
     #[test]
     fn production_constants_reject_a_wrong_value_near_two_pow_26() {

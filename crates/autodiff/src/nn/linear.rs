@@ -137,7 +137,7 @@ impl Linear {
         }
         // `weight.shape()[0]`（in_features）が 0 の場合、`tensor-core::ops_shape::gemm_out_shape`
         // は `lhs[1]==rhs[0]==0` を zero-K パスとして妥当な shape 扱いで許容してしまうため、
-        // forward はエラーにならず全要素 0.0 の出力を静かに返す（review 指摘 #91）。
+        // forward はエラーにならず全要素 0.0 の出力を静かに返す。
         // `Linear::new` が同条件を `AutodiffError::InvalidArgument` で明示的に拒否しているのに
         // 対し、safetensors ロード等の外部由来パラメータ入口である `from_parameters` がこの
         // 検証を欠くと、壊れた／欠損した checkpoint（shape が `[0, N]` に縮退したもの）を

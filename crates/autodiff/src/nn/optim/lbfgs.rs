@@ -148,8 +148,7 @@ pub struct LbfgsConfig {
     /// （PyTorch は後者のみを渡す）。`line_search_steps >= max_eval`
     /// であれば PyTorch 側の項が常に支配し PyTorch と同一になる
     /// （実装計画 §2.3）。**この予算は `strong_wolfe` 内の初回評価
-    /// （PyTorch の逐語移植では無条件に 1 回発生する）も含む**（イシュー
-    /// #2197 レビュー是正・discussion_r4110471290/r4110451852）。つまり
+    /// （PyTorch の逐語移植では無条件に 1 回発生する）も含む**。つまり
     /// 1 回の `step`/`step_closure` 呼び出しにおける line search 中の
     /// closure 呼び出し総数は `min(line_search_steps, max_eval -
     /// current_evals)` を超えない。この実効値が 0 の場合は初回評価も
@@ -198,7 +197,7 @@ pub struct Lbfgs {
     /// `config.max_eval` は構築後に変更する手段がない（`set_lr` は
     /// `lr` のみ書き換える）ため、以後の呼び出しは本フィールドを
     /// 再計算なしで安全に使える（overflow 再検査・`unwrap`/`expect`
-    /// 不要。イシュー #2197 レビュー是正・discussion_r4110471294）。
+    /// 不要）。
     resolved_max_eval: usize,
     /// 初回 `try_step_closure` 呼び出しで確定するパラメータスロットの
     /// shape 列。以後の呼び出しでスロット数・shape の一致を検査する
@@ -613,7 +612,7 @@ impl Lbfgs {
                 d = r;
                 // 二段ループ（two-loop recursion）で求めた探索方向 `d` を
                 // 検査する（`al`/`be`/`h_diag` いずれかの経路経由で非有限が
-                // 混入していないことの最終確認。P2 是正の横展開）。
+                // 混入していないことの最終確認）。
                 ensure_finite_slice("Lbfgs::try_step_closure: search direction d", &d)?;
             }
 
@@ -685,8 +684,7 @@ impl Lbfgs {
                         x[k] = f32::mul_add(t, d[k], x[k]);
                     }
                     // 固定ステップ更新直後に非有限値混入を検査する
-                    // （closure 再評価の有無に関わらず。イシュー #2197
-                    // レビュー是正・discussion_r4110451838/r4110471293:
+                    // （closure 再評価の有無に関わらず。
                     // 最終反復〈`n_iter_local == max_iter`〉では closure
                     // を再評価せず `x` をそのまま返していたため、有限
                     // 入力でも overflow で `inf` な `x` を成功結果として
@@ -866,10 +864,7 @@ fn abs_max(a: &[f32]) -> f32 {
 
 /// フラット化ベクトルに非有限値（overflow 由来の `inf`／`NaN`）が
 /// 含まれないか検査する汎用ヘルパー（`.claude/rules/security.md`
-/// A03。イシュー #2197 レビュー是正・
-/// discussion_r4110451838/r4110471293・discussion_r4110528423。PR #2295
-/// レビュー是正で `ensure_finite_params` から汎用化し検査対象を
-/// 拡張: 入力 `params`・`x += t·d` 更新後の `x`・二段ループ後の探索
+/// A03。入力 `params`・`x += t·d` 更新後の `x`・二段ループ後の探索
 /// 方向 `d`・`h_diag`・初回ステップ計算の `sum_abs` 等の単一要素
 /// スカラーにも同じヘルパーを使う）。呼び出し元
 /// [`Lbfgs::try_step_closure`]・[`directional_evaluate`] はいずれも
@@ -979,8 +974,7 @@ where
 
     // `max_ls` は本関数内で行う closure 呼び出し総数の予算（呼び出し元
     // `min(line_search_steps, max_eval - current_evals)`。以下の初回
-    // 評価も含む。イシュー #2197 レビュー是正・
-    // discussion_r4110471290/r4110451852）。PyTorch の逐語移植は初回
+    // 評価も含む）。PyTorch の逐語移植は初回
     // 評価を無条件に行うが、それでは予算 0（`max_eval` 到達済み）でも
     // closure を呼んでしまい、`max_ls == 1` でも「初回 + bracket/zoom
     // ループ 1 回」の計 2 回評価してしまう。予算を超えないよう、初回
@@ -1788,7 +1782,7 @@ mod tests {
     /// `max_iter` に `usize::MAX`・`max_eval: None` を渡すと
     /// `max_iter * 5` の内部計算が overflow するため `Lbfgs::new` が
     /// `InvalidArgument` を返すこと（`checked_mul` による fail-closed
-    /// 検出。イシュー #2197 レビュー是正・discussion_r4110471294）。
+    /// 検出）。
     #[test]
     fn rejects_max_iter_overflow_when_max_eval_unset() {
         let cfg = LbfgsConfig {
@@ -1817,8 +1811,7 @@ mod tests {
 
     /// `max_eval: Some(1)` の場合、strong Wolfe line search 側の予算が
     /// 0 になり closure を追加評価しない（初回評価の 1 回のみで
-    /// 終える）こと（イシュー #2197 レビュー是正・
-    /// discussion_r4110471290/r4110451852）。
+    /// 終える）こと。
     #[test]
     fn strong_wolfe_respects_max_eval_one() {
         let cfg = LbfgsConfig {
@@ -1847,9 +1840,8 @@ mod tests {
 
     /// `LbfgsLineSearch::None`（固定ステップ）で `x += t*d` が overflow
     /// して `inf` になる場合、closure 再評価の有無に関わらず `Err` を
-    /// 返し `self` の状態（`n_iter`/`func_evals`）が変化しないこと
-    /// （イシュー #2197 レビュー是正・
-    /// discussion_r4110451838/r4110471293）。`max_iter: 1` により
+    /// 返し `self` の状態（`n_iter`/`func_evals`）が変化しないこと。
+    /// `max_iter: 1` により
     /// 最終反復（closure 再評価を省略する分岐）でのみ検出されることを
     /// 確認する。
     #[test]
@@ -1915,13 +1907,13 @@ mod tests {
         assert_eq!(opt.func_evals(), 0);
     }
 
-    /// P2 是正: `gtd = dot_f64(&flat_grad, &d)` の `f64 → f32` 丸めが
+    /// `gtd = dot_f64(&flat_grad, &d)` の `f64 → f32` 丸めが
     /// overflow して `-inf` になる場合を検出すること（lbfgs.rs:468
     /// 付近）。初回反復は `d = -flat_grad` なので
     /// `gtd = -Σ flat_grad_i²`。勾配要素を `3e19` にすると
     /// `Σ flat_grad_i² = 9e38` は `f64` としては有限だが、符号反転後
     /// `f32` へ丸めると `f32::MAX`（約 `3.4e38`）を超え `-inf` になる。
-    /// 是正前は `gtd.is_finite()` を検査しないため `NaN`/`inf` でも
+    /// `gtd` が `NaN`/`inf` のまま残ると
     /// `gtd > -tolerance_change` が `false` のまま line search へ進み
     /// うる（`NaN` の場合は比較が常に `false` になり `break` が効かない
     /// マスキング）。
@@ -1941,7 +1933,7 @@ mod tests {
     }
 
     /// `dot_f64` 単体で `f64` アキュムレータの `f32` への丸めが
-    /// overflow する場合に `Err` を返すこと（P2 是正の縮約ヘルパー
+    /// overflow する場合に `Err` を返すこと（縮約ヘルパー
     /// 本体の直接検証。private のため同一モジュール内テストから
     /// 呼び出す）。
     #[test]
@@ -1961,7 +1953,7 @@ mod tests {
         assert_eq!(dot_f64("test: a·b", &a, &b).unwrap(), 32.0);
     }
 
-    /// P2 是正の横展開: 初回ステップ幅の分母 `sum_abs =
+    /// 初回ステップ幅の分母 `sum_abs =
     /// Σ|flat_grad|` を `f32` へキャストした結果が overflow する場合を
     /// 検出すること。単一要素の勾配自体は `f32::MAX` 未満に収める
     /// 必要があるため、`f64` 縮約後の合計が `f32::MAX` を超えるよう
