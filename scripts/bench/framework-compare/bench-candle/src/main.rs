@@ -132,7 +132,7 @@ fn run_gemm(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     // で求め、毎反復の readback を「checksum のみ」（cuda/cpu は f64・
     // metal は f64 reduction 非対応〈`DType::F64` の Metal 未実装〉のため
     // f32 のまま `sum_all`）へ縮小する（`docs/perf/device-checksum-
-    // readback-ab.md` §0）。要素単位
+    // readback-ab.md`）。要素単位
     // parity は毎反復では検証せず、ループ後の未計時 1 反復
     // （`device_checksum_tail_verify`）でのみ検証する（AC-2）。
     let one_device_checksum =
