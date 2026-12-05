@@ -5035,7 +5035,7 @@ impl Sequential {
         // `DeviceParamStore` を誤って渡した等）場合、余剰要素を無視した
         // まま黙って forward が成功すると、位置対応契約（層順に
         // weight → bias）が崩れているにもかかわらず誤った推論結果を
-        // 返してしまう（Review 指摘）。`cursor` を消費し切ったことを
+        // 返してしまう。`cursor` を消費し切ったことを
         // ここで検査し、余剰があれば fail-closed に拒否する
         // （`.claude/rules/security.md` A03）。
         if cursor.next().is_some() {
@@ -6695,13 +6695,9 @@ mod tests {
 
     #[test]
     fn apply_parameters_leaves_model_unchanged_on_excess_element_count() {
-        // two-pass 化の回帰テスト（review 指摘 #294 の Medium 項目、後半）:
-        // 修正前は `if updated.next().is_some()` の超過件数チェックが
-        // 全層への代入完了「後」に走っていたため、この分岐で `Err` を
-        // 返すケースでも実際には全層が新パラメータへ更新済みという
-        // 不整合（呼び出し側はエラー扱いなのにモデルは書き換わっている）
-        // があった。two-pass では代入前に検証（超過チェックを含む）が
-        // 完了するため、この場合もモデルは元の値のまま残ることを確認する。
+        // two-pass 化の回帰テスト:
+        // two-pass では代入前に検証（`if updated.next().is_some()` の超過件数チェックを含む）が
+        // 完了するため、この分岐で `Err` を返すケースでもモデルは元の値のまま残ることを確認する。
         let mut model = Sequential::new().add_linear(2, 1, SEED1).unwrap();
         let original_params: Vec<Tensor<f32>> =
             model.trainable_parameters().into_iter().cloned().collect();
@@ -6746,7 +6742,7 @@ mod tests {
         // `apply_parameters` の has_bias == false 分岐（bias を渡さず
         // weight のみ消費する経路）を直接カバーする。`Sequential::add_linear`
         // は常に bias ありの層しか組み立てられないため（公開 API からは
-        // 到達不能。review 指摘 #294）、bias なし `Linear::new` を内部
+        // 到達不能）、bias なし `Linear::new` を内部
         // コンストラクタ（`Sequential { layers: ... }`。同一クレート内の
         // テストのみ使用可能）で直接組み込んで検証する。
         let linear = Linear::new(2, 1, false, SEED1).unwrap();
@@ -6767,7 +6763,7 @@ mod tests {
 
     #[test]
     fn apply_parameters_leaves_model_unchanged_on_mid_sequence_shape_error() {
-        // two-pass 化（review 指摘 #294 の Medium 項目）の回帰テスト:
+        // two-pass 化の回帰テスト:
         // 2 層目で shape 不整合エラーが起きても、検証は代入前に全件完了する
         // ため 1 層目（先に走査される層）はエラー前の値のまま保持される
         // （部分適用によるモデルの不整合な混在状態を防ぐ。

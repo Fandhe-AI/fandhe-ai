@@ -35,7 +35,7 @@ pub(super) const MAX_HEADER_BYTES: u64 = 4096;
 /// JSON 既存ファイルとして読み込む最大バイト数。1 epoch あたり約 200 B
 /// のため 64 MiB は数十万 epoch 分に相当し、正常な学習ログは必ず収まる。
 /// 無制限の `read_to_end` は巨大・悪性ファイルでメモリを使い尽くすため
-/// 避ける（`fs_guard.rs` 冒頭・PR #2226 の教訓）。
+/// 避ける（`fs_guard.rs` 冒頭）。
 pub(super) const MAX_JSON_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
 /// JSON パーサの入れ子深さ上限。明示スタック方式で再帰はしないが、

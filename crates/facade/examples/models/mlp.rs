@@ -46,7 +46,7 @@ pub struct MlpParamMap {
 /// shape は読み返さない（対応表の検証をトートロジーにしないため）。そのうえで
 /// `mlp.sequential().named_parameters()` と突き合わせ、キー集合・shape が完全一致することを
 /// 検証する（`sequential_mut()` 経由で内部構成が差し替えられた場合や、渡した構成値が
-/// 実モデルと食い違う場合に `Err` で検出するため。#2201 PR #2320）。
+/// 実モデルと食い違う場合に `Err` で検出するため）。
 pub fn mlp_pytorch_param_map(
     mlp: &Mlp,
     input_dim: usize,

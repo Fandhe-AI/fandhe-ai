@@ -242,7 +242,7 @@ fn predict_in_eval_prevents_batchnorm_running_stats_pollution() {
         .to_vec();
 
     let mut polluted = ResNet::new(8, 4, NUM_CLASSES, SEED).unwrap();
-    // 修正前の bug パターン: 構築直後（training の既定値 true）のまま
+    // bug パターン: 構築直後（training の既定値 true）のまま
     // 直接 predict を呼ぶ（BatchNorm が train モードの forward を実行
     // し running stats を更新する）。
     let _ = polluted.predict(&x).unwrap();

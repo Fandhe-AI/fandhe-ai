@@ -333,7 +333,7 @@ where
     /// facade 側の葉単位スナップショット（`nn::container::snapshot_requires_grad`。
     /// `children`／`children_mut` 経由）を `Opaque` に包んで返す。autodiff のコンテナが
     /// アダプタを単一の葉として集約値で保存すると、内側の複合層の混在状態が復元時に
-    /// 均一化されるため（PR #2426 P1）。件数・名前・型・アドレス・サイズで検出できる
+    /// 均一化されるため。件数・名前・型・アドレス・サイズで検出できる
     /// `children`／`children_mut` の不整合は状態変更前に `InvalidArgument` で報告する
     /// （検出範囲は [`Module::children_mut`] の (b)〜(d)）。
     fn requires_grad_snapshot(&mut self) -> Result<RequiresGradSnapshot, AutodiffError> {

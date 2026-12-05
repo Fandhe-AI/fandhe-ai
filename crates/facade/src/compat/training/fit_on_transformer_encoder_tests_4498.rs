@@ -1,7 +1,7 @@
 //! イシュー #4498: `fit_on` の E1 が TransformerEncoderLayer（Mean を含まない構成。Mean は #4499 の
 //! `fit_on_mean_tests_4499.rs`）を CPU で受理することの
 //! 結合テスト（決定記録 `docs/compat-gpu-fit-entry-decision.md` §9・§17 の #4498 の節。内部合成の 7 ノード列は
-//! #4497〈PR #4583〉の常駐チェーン側が実装済み）。
+//! #4497 の常駐チェーン側が実装済み）。
 //!
 //! # 構成
 //! - (a) 受理する構成で、`fit_on(Device::Cpu)` がホストの CPU `fit` と同じシード・同じデータで、`History`・

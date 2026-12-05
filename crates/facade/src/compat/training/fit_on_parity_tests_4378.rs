@@ -300,7 +300,7 @@ impl Rec {
     /// 離散判断の比較の**唯一の入口**。完全一致を要求するのは、bit 一致構成（`bits`。bit 一致なら判断は
     /// 必ず一致する）か、§10 (iii) の前提（両経路の監視値が REQ-2 合格で、全角点で判断が変わらない等。
     /// `premise`）が成り立つときだけ。成り立たない入力は記録に留める。ゲートの書き方をここへ集め、
-    /// 判断ごとに条件が食い違わないようにする（PR #4473 レビュー）。
+    /// 判断ごとに条件が食い違わないようにする。
     pub(super) fn judged<T: PartialEq + std::fmt::Debug>(
         &mut self,
         quantity: &str,
@@ -375,7 +375,7 @@ fn opt_lr(o: &Optimizer) -> f32 {
 }
 
 /// bit 一致が成り立たないと**この `fit_on` の構成で実測して記録された**（機材キー, 構成名）の組（GPU）。
-/// ここに無い組は bit 一致を要求する（未記録を緩めない。別デバイスの実測を流用しない。PR #4473 レビュー）。
+/// ここに無い組は bit 一致を要求する（未記録を緩めない。別デバイスの実測を流用しない）。
 /// キーは [`device_key`] の文字列（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`・`"metal:Apple M4"` 等。機材単位）。#4364・#4365・#4371・#4372 の実測は別形状
 /// （`train_step_resident` 等）のもので、設計記録 §10 に従い、この `fit_on` の構成で bit 不一致を記録してから
 /// 載せる。現在は RTX 3060（sm_86）3 構成・GB10（sm_121）3 構成・Apple M4 2 構成（決定記録 §17。CE × Adam／AdamW は `LossGrad` で別扱い）。
@@ -403,7 +403,7 @@ const REQ2_MEASURED: &[(&str, &str)] = &[
 
 /// [`REQ2_MEASURED`] のキー（機材を識別できる文字列）。CUDA は GPU のモデル名と compute capability の
 /// 両方を含む（`"cuda:NVIDIA GeForce RTX 3060:sm_86"`。実測した機材だけに登録を効かせ、同じ sm_86 の
-/// RTX 3070 等へ流用しない。PR #4473 レビュー）。名前・capability を取れないときは `"cuda:unknown"`
+/// RTX 3070 等へ流用しない）。名前・capability を取れないときは `"cuda:unknown"`
 /// （どの登録にも一致せず `Bits`）。Metal も `MTLDevice.name` を含む `"metal:<name>"`（例 `"metal:Apple M4"`。
 /// M4 Max 等の未実測機へ流用しない）。名前を取れないときは `"metal:unknown"`。
 pub(super) fn device_key(device: Device) -> String {
@@ -860,7 +860,7 @@ struct Out {
 /// 判別し、判別できないものは失敗側に倒す。検出で存在を確かめた後の `tape_for`（コンテキスト初期化）の失敗も、
 /// `CudaDeviceProvider::select` が `CudaUnavailable` へ畳む型であっても**テスト失敗**にする。Metal 等は
 /// `available_devices`（列挙で probe の失敗を除外する実装）で検出するため、Linux で確かめられない Metal の
-/// 同種の穴は未確認（機材があるのに初期化できないことを判定不能へ流さない。PR #4473 レビュー）。
+/// 同種の穴は未確認（機材があるのに初期化できないことを判定不能へ流さない）。
 /// 本番の `select` の挙動は変えず、テスト側で検出を分ける。
 pub(super) fn device_unavailable(device: Device) -> Option<String> {
     match device {
@@ -1492,7 +1492,7 @@ fn max_best_epoch(values: &[Option<f32>]) -> Option<usize> {
     at
 }
 
-/// 検証バッチごとの実際の logits・予測クラス・Accuracy の比較（§10 (iii)。PR #4473 レビュー）。
+/// 検証バッチごとの実際の logits・予測クラス・Accuracy の比較（§10 (iii)）。
 /// `a`（`fit_on`）と `b`（比較先）は、各 epoch の検証バッチを実行順に記録した列。
 /// - 件数が `epochs × バッチ数` と一致しなければ失敗（欠落を成功にしない）
 /// - logits は `mode`（Bits／Req2／Observe）で全バッチを比べる
@@ -2077,7 +2077,7 @@ fn run_cpu_fit_parity(device: Device, cases: &[Cfg], epochs: usize, observe_only
 // ---------------------------------------------------------------- 本番と同じ読み戻し構成（観測なし）
 
 /// 検証バッチの logits を観測しない（`VAL_BATCH_LOG` 無効）実行を、同じデバイスの観測あり実行と CPU の `fit` に
-/// 比べる（PR #4473 レビュー。観測ありだと logits を足した `download_many` の分岐しか通らないため、本番と同じ
+/// 比べる（観測ありだと logits を足した `download_many` の分岐しか通らないため、本番と同じ
 /// `[loss]`・`[loss, classes]` だけを読み戻す分岐も検証する）。
 /// - 観測あり実行との比較: 同じ学習・同じ読み戻しの値で、検証の戻り値（`val_loss`・metrics）と callback の
 ///   判断が bit 一致する（`Mode::Bits`。分岐が違っても検証の値は変わらない契約）。外れたら緩めず失敗にする。
@@ -2245,7 +2245,7 @@ fn cpu_fit_on_matches_cpu_fit_within_req2_composite_short_run() {
     run_cpu_fit_parity(Device::Cpu, &cases, 3, false);
 }
 
-/// 観測なし（本番と同じ読み戻し）の検証が、観測あり・CPU の `fit` と一致する（P2。PR #4473 レビュー）。
+/// 観測なし（本番と同じ読み戻し）の検証が、観測あり・CPU の `fit` と一致する。
 /// 分類構成（c・d・h。`[loss, classes]`）と非分類構成（それ以外。`[loss]`）の両方を含む。
 #[test]
 fn cpu_unobserved_readback_matches_observed_and_cpu_fit() {

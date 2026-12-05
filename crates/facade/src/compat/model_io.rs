@@ -4704,7 +4704,7 @@ fn parse_layers_and_keys(
     let legacy_empty = allow_legacy_empty_buffers && buffer_keys.is_empty();
     // 旧形式（v1）に再パラメータ化層（weight_norm／spectral_norm）は存在し得ない。許すと v1 の
     // `buffer_keys: []`（spectral の u／v が初期状態に化ける）や v2 相当の buffer を持つ改竄 manifest が
-    // 旧形式として無言で受理されるため、版を問わず拒否する（イシュー #3050。A08）。
+    // 旧形式として無言で受理されるため、版を問わず拒否する（A08）。
     if allow_legacy_empty_buffers && specs.iter().any(|s| matches!(s, LayerSpec::Reparam { .. })) {
         return Err(ModelIoError::Mismatch {
             message: "旧形式（format_version 1）の manifest に再パラメータ化層は含められません"

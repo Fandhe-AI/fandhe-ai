@@ -38,8 +38,8 @@ use fandhe_ai::{Device, DeviceParamStore, Tensor};
 use fandhe_ai_backend_metal::MetalBackendOps;
 use fandhe_ai_tensor_core::Activation;
 
-/// `Tensor<f32>` を [`f32::to_bits`] のビット列へ変換する（cursor 指摘
-/// 対応: `assert_eq!` による `&[f32]` 比較は IEEE 754 の `+0.0 == -0.0`
+/// `Tensor<f32>` を [`f32::to_bits`] のビット列へ変換する（
+/// `assert_eq!` による `&[f32]` 比較は IEEE 754 の `+0.0 == -0.0`
 /// で符号付きゼロを区別できず、`NaN` は payload 不問で「等しくない」
 /// 判定になるため、本ファイルが主張する「bit 完全一致」の検証として
 /// 不十分。`predict_device_chain_cpu_bit_exact.rs`／

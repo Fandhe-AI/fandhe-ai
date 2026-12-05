@@ -52,7 +52,7 @@ pub(super) struct Counts {
     pub(super) set_token_at_params_download: AtomicUsize,
     /// 学習中の tracked 演算（`mse_loss_device_into_tracked`）が受け取ったストアの失敗トークンの複製。
     pub(super) token_probe: Mutex<Option<DispatchFailureCell>>,
-    /// `download_many` 1 回ごとの取得テンソルの形状列（転送量が C に比例しないことの検査用。PR #4470）。
+    /// `download_many` 1 回ごとの取得テンソルの形状列（転送量が C に比例しないことの検査用）。
     pub(super) many_shapes: Mutex<Vec<Vec<Vec<usize>>>>,
     /// テスト専用の覗き穴: `argmax_rows_device_tracked` に渡った検証 logits `[N, C]`（呼び出し順）。
     /// 本番経路は logits をホストへ転送しない。ここでの読み出しは `inner` の非計数の `download` で行い、

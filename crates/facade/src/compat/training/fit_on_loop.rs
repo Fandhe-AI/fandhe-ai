@@ -194,7 +194,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     /// テスト専用（`cfg(test)` のみ。本番ビルドには存在しない）: 検証バッチごとの実際の logits と、
-    /// metrics 計算に使われた予測クラスを、`Some` のあいだ実行順に記録する（#4378。PR #4473 レビュー:
+    /// metrics 計算に使われた予測クラスを、`Some` のあいだ実行順に記録する（#4378。
     /// `val_loss`・最終 `predict` では各 epoch の分類結果を代用できないため）。CPU の `fit`
     /// （`run_evaluate_with_metrics`）と `fit_on`（`fit_on_evaluate`）の両方が同じ形式で追加する。
     pub(in crate::compat) static VAL_BATCH_LOG: std::cell::RefCell<Option<Vec<ValBatchRecord>>> =
