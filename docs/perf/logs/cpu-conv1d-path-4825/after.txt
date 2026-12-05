@@ -1,0 +1,3 @@
+k=3 im2col=2.40ms fwd_gemm=4.32ms dw_gemm=6.19ms dcol_gemm=3.98ms col2im=6.55ms total=23.44ms
+k=5 im2col=4.02ms fwd_gemm=6.70ms dw_gemm=6.94ms dcol_gemm=5.70ms col2im=10.24ms total=33.61ms
+k=7 im2col=12.94ms fwd_gemm=7.81ms dw_gemm=9.28ms dcol_gemm=7.72ms col2im=14.54ms total=52.28ms

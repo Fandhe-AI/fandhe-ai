@@ -1,0 +1,7 @@
+k=3 im2col=12.45ms fwd_gemm=80.45ms dw_gemm=116.09ms dcol_gemm=50.74ms col2im=34.44ms total=294.18ms
+k=5 im2col=18.95ms fwd_gemm=155.92ms dw_gemm=188.64ms dcol_gemm=150.38ms col2im=81.34ms total=595.21ms
+k=7 im2col=45.65ms fwd_gemm=86.93ms dw_gemm=236.37ms dcol_gemm=204.55ms col2im=109.55ms total=683.04ms
+test conv1d_cpu_path_stage_timings ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.28s
+
