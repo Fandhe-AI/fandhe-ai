@@ -2,6 +2,7 @@
 # イシュー #4833: run_breakdown_train_c3_4701.sh の系列長を固定した版（系列長の選定〈RULE 2〉だけを省く）。
 # - 用途: 改善後に RULE 2 の選ぶ T が変わったとき、改善前と同じ T で比べる。
 # - 使い方: run_breakdown_train_c3_fixed_t_4833.sh <bin> <outdir> <rev-label> <seq-len>
+# - C3_ROUND_GATE=1（既定 OFF。#4839）: 各 round の前後に ps_gate_c3_4833.sh を通し $OUT/gate_rounds.log へ残す。当たれば終了コード 5 で中断（DONE は書かない）。
 # - round・負荷ゲート・順序の入れ替え・warmup 10・計測 60 step は元のランナーと同じ。bash 3.2 互換。
 set -euo pipefail
 
@@ -42,6 +43,12 @@ wait_load() {
     waited=$((waited + 30))
   done
 }
+ROUND_GATE=${C3_ROUND_GATE:-0}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+round_gate() {
+  [[ "$ROUND_GATE" == "1" ]] || return 0
+  "$HERE/ps_gate_c3_4833.sh" "$OUT/gate_rounds.log" "$1" || { echo "ps gate fired: $1" >&2; exit 5; }
+}
 snap() {
   # head による SIGPIPE が pipefail で終了扱いにならないよう、診断出力は失敗を無視する。
   { echo "== $1 $(date -u +%T)"; pmset -g therm 2>&1 | head -5; ps -axo pcpu,comm | sort -rn | head -5; } >>"$OUT/side_conditions.log" || true
@@ -52,6 +59,7 @@ echo "fixed_T=$best" >>"$OUT/calib.log"
 r=1
 while [[ $r -le $ROUNDS ]]; do
   wait_load
+  round_gate "round$r pre"
   snap "round$r pre"
   if [[ $((r % 2)) -eq 1 ]]; then devs="cpu metal"; else devs="metal cpu"; fi
   for dev in $devs; do
@@ -60,6 +68,7 @@ while [[ $r -le $ROUNDS ]]; do
     done
   done
   snap "round$r post"
+  round_gate "round$r post"
   r=$((r + 1))
 done
 echo "done" >"$OUT/DONE"
