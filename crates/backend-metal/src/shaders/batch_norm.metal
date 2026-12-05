@@ -4,8 +4,8 @@
 //
 // 意味論: train モードは `out = (x - batch_mean(x, axis=channel)) *
 // rsqrt(batch_var(x, axis=channel) + eps) * w + b`（`has_weight == 0`
-// の場合は `w` への乗算を、`has_bias == 0` の場合は `b` への加算を
-// それぞれスキップ）。分散は biased（÷M。二パス `Σ(x-mean)^2/M` で
+// の場合は `w = 1`、`has_bias == 0` の場合は `b = 0` として計算
+// する）。分散は biased（÷M。二パス `Σ(x-mean)^2/M` で
 // 計算する。`docs/batch-norm-ops-design.md` §3.1〜§3.3）。infer
 // モードは `mean`／`var`（呼び出し元が保持する running stats）を
 // バッチから計算し直さずそのまま使う。チャネル軸は常に dim 1
@@ -17,25 +17,19 @@
 //
 // **数値方式（採用: soft-f64。イシュー題名は「Neumaier＋scale/ssq」
 // だが不採用——理由は以下）**: `.claude/rules/coding-rust.md`
-// 「正規化統計の二乗和」節は Metal の `f64` 相当実装形として
-// Neumaier 補償和 + scale/ssq 方式を挙げているが、本ファイルは
-// `layer_norm.metal`（#1596）と同じ理由からより精度の高い soft-f64
-// 方式（IEEE 754 binary64 の 64bit 整数ソフトウェアエミュレーション）
-// を採用する（同節はこの方式を禁止しているわけではなく、「`f64`
-// 相当の精度を保つ」という契約自体はむしろ本方式のほうがより強く
-// 満たす）。経緯: `layer_norm.metal` は当初 Neumaier 補償和 +
-// scale/ssq 分散を実装していたが、PR #1671 codex-review 指摘により
+// 「正規化統計の二乗和」節が Metal の `f64` 相当実装形として認める
+// Neumaier 補償和 + scale/ssq 方式と soft-f64 方式（IEEE 754 binary64
+// の 64bit 整数ソフトウェアエミュレーション）のうち、本ファイルは
+// `layer_norm.metal`（#1596）と同じく soft-f64 方式を使う。補償和方式は
 // 「行スケール除算での微小値消失」「正規化係数の丸め誤差が affine の
-// 相殺で増幅される」という 2 系統の反例で REQ-2 統一複合判定を満たせ
-// ないことが判明し、soft-f64 方式（`ln_f64_*` 系関数）へ全面置換
-// された（`layer_norm.metal` 冒頭コメント「数値方式」参照）。
+// 相殺で増幅される」という 2 系統の反例で数値契約を満たせない
+// （`layer_norm.metal` 冒頭コメント「数値方式」参照）。
 // BatchNorm の統計計算は LayerNorm と同型（`mean`／`var`／`rstd` を
 // 高精度アキュムレータで保持し `xhat` を確定した後に 1 回だけ `f32`
 // へ丸める。affine も同じ二重丸め問題を抱える）ため、同じ反例が
-// 再発しうると判断し、実装時点から soft-f64 方式を採用する
-// （`docs/backend-metal-command-batching-design.md` §10.14 の bias
-// 縮約カーネルも同じ理由で soft-f64 方式へ最終的に収束した前例が
-// ある）。
+// 起きうる（`gemm.metal::bias_f64_*` の bias 縮約カーネルも、`f32` の
+// 補償和ではホスト参照実装と一致しないため soft-f64 方式を使う。
+// `docs/backend-metal-command-batching-design.md` §10.14）。
 //
 // **soft-f64 プリミティブ（`bn_f64_*`）**: `crates/backend-metal/src/
 // soft_f64.rs` の逐語移植（`u64`→`ulong`・`u32`→`uint`・
@@ -79,8 +73,7 @@
 // 代わりにホスト側（`batch_norm.rs::run_batch_norm_train_f32`）が
 // `(m as f64).to_bits()` を計算し、上位 32bit／下位 32bit の 2 引数
 // （`m_f64_hi`／`m_f64_lo`。`constant uint&` の `setBytes` 契約に
-// 合わせた分割——`constant ulong&` の前例が本クレートに無いための
-// 保守的な選択）としてカーネルへ渡す。カーネル側は
+// 合わせた分割）としてカーネルへ渡す。カーネル側は
 // `((ulong)m_f64_hi << 32) | (ulong)m_f64_lo` で厳密に復元するため、
 // `M` の大小に関わらず丸め誤差が一切生じない。
 //
@@ -115,8 +108,9 @@ constant uint BATCH_NORM_SIMD_WIDTH = 32u;
 
 // ---- IEEE 754 binary64 のソフトウェアエミュレーション ----
 // `crates/backend-metal/src/soft_f64.rs` の逐語移植（`u64`→`ulong`・
-// `u32`→`uint`・`leading_zeros()`→`clz()`。冒頭コメント「ホスト側の
-// 逐語モデル」参照）。定数は同モジュールの `F64_*`／`F32_*` と同値。
+// `u32`→`uint`・`leading_zeros()`→`clz()`。`layer_norm.metal` 冒頭
+// コメント「ホスト側の逐語モデル」参照）。定数は同モジュールの
+// `F64_*`／`F32_*` と同値。
 // `gemm.metal::bias_f64_*` と機能重複するが、MSL は `newLibraryWithSource`
 // で個別ファイル単位にコンパイルされ翻訳単位を共有できないため、
 // `bn_f64_` 接頭辞を付けた本ファイル内で独立に定義する（意図的な
@@ -275,9 +269,9 @@ inline ulong bn_f64_add(ulong a, ulong b) {
     return sa | (exp_field << 52) | (m & BN_F64_FRAC_MASK);
 }
 
-// `f64 + f64` を **round-to-odd**（RO）で丸めた版（PR #1671 codex-review
-// 指摘・イシュー #1596 是正: affine `x̂·w+b` の二重丸め回避。冒頭コメント
-// 「FMA 契約」参照）。[`bn_f64_add`] とは丸め規則のみが異なる姉妹関数
+// `f64 + f64` を **round-to-odd**（RO）で丸めた版（affine `x̂·w+b` の
+// 二重丸め回避用。冒頭コメント「FMA 契約」参照）。[`bn_f64_add`] とは
+// 丸め規則のみが異なる姉妹関数
 // （逐語複製。共通化すると分岐が増え可読性が落ちるため意図的に複製する。
 // `soft_f64::add_f64_bits_round_to_odd` の逐語移植——数学的根拠
 // 〈Boldo–Melquiond の round-to-odd 二重丸め定理〉は同関数の doc comment
@@ -642,8 +636,7 @@ inline void bn_f64_div64_wide(ulong hi, ulong lo, ulong d, thread ulong &quotien
 // `sum * recip(hidden)`（Newton 近似逆数との積）ではなく本関数の
 // **正しく丸めた除算**で求めることで、一様行（例 `x=[1e30f32;49]`）
 // のような「割り切れる」ケースで Newton 近似特有の 1 ULP 誤差が
-// 悪化するのを防ぐ（PR #1671 codex-review・Cursor Bugbot 指摘。
-// イシュー #1596）。アルゴリズムのコメントは `soft_f64::div_f64_bits`
+// 悪化するのを防ぐ。アルゴリズムのコメントは `soft_f64::div_f64_bits`
 // を参照（本関数は逐語移植のため二重に説明しない）。
 inline ulong bn_f64_div(ulong a, ulong b) {
     ulong sa = a & BN_F64_SIGN;
@@ -794,11 +787,10 @@ inline BnReducedSeed bn_f64_extract_reduced_and_exp(ulong x_bits, bool want_sqrt
 // `f64` の逆数 `1/x` を Newton-Raphson（`y_{n+1} = y_n*(2 - x*y_n)`）で
 // 求める（`x` は本カーネルの用途上〈`hidden` 由来〉常に有限・正の値。
 // `soft_f64::recip_newton_f64_bits` の逐語移植）。**`mean`／`var` の
-// 計算では現在使わない**（PR #1671 是正: Newton 近似逆数との積は
-// 一様行で 1 ULP 誤差が悪化するため `bn_f64_div`〈正しく丸めた除算〉へ
-// 置き換えた。イシュー #1596）。ホスト側 `recip_newton_f64_bits` と
-// 1 対 1 対応する soft-f64 プリミティブとして、収束精度の回帰テスト
-// （`soft_f64::tests::recip_newton_converges_for_hidden_range`）と
+// 計算では使わない**（Newton 近似逆数との積は一様行で 1 ULP 誤差が
+// 悪化するため、`bn_f64_div`〈正しく丸めた除算〉で求める）。ホスト側
+// `recip_newton_f64_bits` と 1 対 1 対応する soft-f64 プリミティブとして、
+// 収束精度の回帰テスト（`soft_f64::tests::recip_newton_converges_for_hidden_range`）と
 // ともに残置する（他ファイルの未使用だが残置されている診断・将来用
 // 関数群と同じ方針。`context.rs::BatchGpuTimestamps` 等）。
 inline ulong bn_f64_recip_newton(ulong x) {
