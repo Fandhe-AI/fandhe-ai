@@ -1166,6 +1166,10 @@ fn optim_types_are_reachable_via_facade_only() {
     let mut adamw = fandhe_ai::optim::AdamW::new(fandhe_ai::optim::AdamWConfig::default())
         .unwrap_or_else(|e| panic!("test fixture: AdamW::new が失敗した: {e}"));
     let _ = &mut adamw;
+    // 既定は補正あり。補正を切る設定が facade の型パスから書ける。
+    let _no_bc = fandhe_ai::optim::AdamW::new(fandhe_ai::optim::AdamWConfig::default())
+        .unwrap_or_else(|e| panic!("test fixture: AdamW::new が失敗した: {e}"))
+        .with_bias_correction(false);
 
     // Adam（coupled L2 weight decay。イシュー #1742）の facade 到達性固定。
     // `AdamConfig::default().weight_decay == 0.0`（PyTorch `torch.optim.Adam`

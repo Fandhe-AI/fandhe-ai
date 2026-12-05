@@ -57,6 +57,9 @@ struct SlotState {
 /// モーメント推定値（`SlotState`）を保持する。
 pub struct AdamW {
     config: AdamWConfig,
+    /// `false` で補正なし（MLX 既定の式）。[`AdamW::with_bias_correction`] だけが変える。
+    /// `AdamWConfig` は exhaustive な公開構造体のため、フィールドを足さず本体側に持つ。
+    bias_correction: bool,
     step_count: u64,
     // β^t の逐次積を f64 で保持する（PyTorch の Python float は f64）。
     // `beta.powi(t as i32)` の毎 step 再計算だと t が大きい場合に
@@ -111,6 +114,7 @@ impl AdamW {
         }
         Ok(AdamW {
             config,
+            bias_correction: true,
             step_count: 0,
             beta1_pow_t: 1.0,
             beta2_pow_t: 1.0,
@@ -120,6 +124,18 @@ impl AdamW {
 
     pub fn config(&self) -> &AdamWConfig {
         &self.config
+    }
+
+    /// 補正（bias correction）の有無を切り替えた AdamW を返す（ビルダー。イシュー #4703）。
+    ///
+    /// `true`（[`AdamW::new`] の既定）は torch 式の補正で、従来と bit 一致。`false` は MLX の
+    /// `bias_correction=False` と同じ更新式（`lr * m / (sqrt(v) + eps)`）。後者でも m・v の更新は
+    /// FMA 契約（`f32::mul_add`）のため MLX と bit 一致はしない。`AdamWConfig` は
+    /// 変更せず（既存の構造体リテラルを壊さない）、host 版 `AdamW` 限定の設定である。
+    /// state_dict の形式は補正の有無で変わらない。
+    pub fn with_bias_correction(mut self, bias_correction: bool) -> Self {
+        self.bias_correction = bias_correction;
+        self
     }
 
     /// 学習率のみを書き換える（LR scheduler 連携用。イシュー #1763・
@@ -269,9 +285,13 @@ impl AdamW {
         self.step_count = next_step_count;
         self.beta1_pow_t *= self.config.beta1 as f64;
         self.beta2_pow_t *= self.config.beta2 as f64;
-        let bias_correction1 = 1.0 - self.beta1_pow_t;
-        let bias_correction2 = 1.0 - self.beta2_pow_t;
-        let bias_correction2_sqrt = (bias_correction2.sqrt()) as f32;
+        // 補正 OFF でも `beta*_pow_t` は進める（state_dict 形式を変えないため）。
+        let (bias_correction1, bias_correction2_sqrt) = if self.bias_correction {
+            let bias_correction2 = 1.0 - self.beta2_pow_t;
+            (1.0 - self.beta1_pow_t, (bias_correction2.sqrt()) as f32)
+        } else {
+            (1.0, 1.0)
+        };
 
         let mut out = Vec::with_capacity(params_and_grads.len());
         for ((slot, (param, grad)), hp) in self
@@ -681,5 +701,107 @@ mod tests {
         // step_count は set_lr の影響を受けない（moment/バイアス補正の
         // 状態はリセットされない）。
         assert_eq!(opt.step_count(), 1);
+    }
+
+    // =====================================================================
+    // bias_correction（補正を切る設定）
+    // =====================================================================
+
+    fn off(cfg: AdamWConfig) -> AdamW {
+        AdamW::new(cfg).unwrap().with_bias_correction(false)
+    }
+
+    fn run(mut opt: AdamW, steps: usize) -> Vec<u32> {
+        let mut p = t(vec![0.5, -1.0, 2.0], &[3]);
+        for s in 0..steps {
+            let g = t(vec![0.3 + 0.01 * s as f32, -0.2, 0.05 * s as f32], &[3]);
+            p = opt.step(&[(&p, &g)]).unwrap().remove(0);
+        }
+        (0..3).map(|i| p.get(&[i]).unwrap().to_bits()).collect()
+    }
+
+    #[test]
+    fn default_has_bias_correction_and_explicit_true_is_identical() {
+        let new = || AdamW::new(AdamWConfig::default()).unwrap();
+        assert_eq!(run(new(), 20), run(new().with_bias_correction(true), 20));
+        assert_ne!(run(new(), 1), run(off(AdamWConfig::default()), 1));
+    }
+
+    /// MLX `Adam(bias_correction=False)` の式を独立に再実装した参照（実 MLX の実行値ではない）。
+    /// m・v の FMA だけ異なるため統一複合判定で突合する。
+    #[test]
+    fn without_bias_correction_matches_mlx_formula_reimpl() {
+        for (lr, wd) in [(1e-3f32, 0.0f32), (1e-2, 0.01), (1e-3, 0.1)] {
+            let cfg = AdamWConfig {
+                lr,
+                weight_decay: wd,
+                ..AdamWConfig::default()
+            };
+            let (b1, b2, eps) = (cfg.beta1, cfg.beta2, cfg.eps);
+            let mut opt = off(cfg);
+            let mut p = t(vec![0.5, -1.0, 2.0, 0.0], &[4]);
+            let mut rp = [0.5f32, -1.0, 2.0, 0.0];
+            let (mut m, mut v) = ([0.0f32; 4], [0.0f32; 4]);
+            for s in 0..40 {
+                let g: Vec<f32> = (0..4)
+                    .map(|i| ((s * 7 + i * 3) % 11) as f32 * 0.05 - 0.25)
+                    .collect();
+                p = opt.step(&[(&p, &t(g.clone(), &[4]))]).unwrap().remove(0);
+                for i in 0..4 {
+                    rp[i] *= 1.0 - lr * wd;
+                    m[i] = b1 * m[i] + (1.0 - b1) * g[i];
+                    v[i] = b2 * v[i] + (1.0 - b2) * g[i] * g[i];
+                    rp[i] -= lr * m[i] / (v[i].sqrt() + eps);
+                    let a = p.get(&[i]).unwrap();
+                    let d = (a - rp[i]).abs();
+                    assert!(
+                        d < 1e-5 || d / rp[i].abs().max(f32::MIN_POSITIVE) < 1e-3,
+                        "lr={lr} wd={wd} step={s} i={i}: {a} vs {}",
+                        rp[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_step_without_bias_correction_matches_closed_form() {
+        let cfg = AdamWConfig {
+            weight_decay: 0.0,
+            ..AdamWConfig::default()
+        };
+        let mut opt = off(cfg);
+        let (p0, g0) = (0.5f32, 0.3f32);
+        let out = opt
+            .step(&[(&t(vec![p0], &[1]), &t(vec![g0], &[1]))])
+            .unwrap();
+        let m = (1.0 - cfg.beta1) * g0;
+        let v = (1.0 - cfg.beta2) * g0 * g0;
+        let expected = p0 - cfg.lr * m / (v.sqrt() + cfg.eps);
+        assert!((out[0].get(&[0]).unwrap() - expected).abs() < 1e-7);
+    }
+
+    #[test]
+    fn state_dict_resume_without_bias_correction_is_bit_identical() {
+        use super::super::OptimizerStateDict;
+        let g = |s: usize| t(vec![0.3 + 0.01 * s as f32, -0.2], &[2]);
+        let mut a = off(AdamWConfig::default());
+        let mut pa = t(vec![1.0, 2.0], &[2]);
+        for s in 0..3 {
+            pa = a.step(&[(&pa, &g(s))]).unwrap().remove(0);
+        }
+        let mut b = off(AdamWConfig::default());
+        b.load_state_dict(a.state_dict().unwrap()).unwrap();
+        let mut pb = pa.clone();
+        for s in 3..6 {
+            pa = a.step(&[(&pa, &g(s))]).unwrap().remove(0);
+            pb = b.step(&[(&pb, &g(s))]).unwrap().remove(0);
+        }
+        for i in 0..2 {
+            assert_eq!(
+                pa.get(&[i]).unwrap().to_bits(),
+                pb.get(&[i]).unwrap().to_bits()
+            );
+        }
     }
 }
