@@ -6370,8 +6370,10 @@ mod tests {
     /// `TileConfig { bm:16, bn:16, bk:16, wm:1, wn:1, staged:false }` で検証する。
     /// `shared_mem_bytes_for_pad`（`self.staged` のみを見る）が `0` を返すと、
     /// `encode_dispatch_tiled` の `.max(16)` 下限で 16 バイトしか確保されないまま
-    /// Edge シェーダー分岐が staged タイル領域（2,048 バイト）へ書き込む
-    /// threadgroup メモリ範囲外書き込みに直結する。
+    /// Edge シェーダー分岐が staged タイル領域（この形状では `2*16*(16+pad)*4`
+    /// バイト。本番の `staged=false` 構成は `CoopLoadConfig::pad_elems` が pad 0 を
+    /// 返すため 2,048 バイト、本テストが渡す `TGP_PAD_ELEMS`=4 なら 2,560 バイト）へ
+    /// 書き込む threadgroup メモリ範囲外書き込みに直結する。
     #[test]
     fn shared_mem_bytes_for_class_edge_forces_staged_even_when_cfg_not_staged() {
         use crate::layout::TransposePattern;

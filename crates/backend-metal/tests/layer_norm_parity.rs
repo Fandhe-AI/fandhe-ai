@@ -22,7 +22,7 @@ use fandhe_ai_backend_cpu::parity::assert_parity;
 use fandhe_ai_backend_metal::{MetalContext, MetalLayerNorm};
 use fandhe_ai_tensor_core::{BackendOps, Tensor};
 
-/// テスト専用 `f64` 参照実装（GPU の Neumaier + scale/ssq 方式・CPU の
+/// テスト専用 `f64` 参照実装（GPU の soft-f64 方式・CPU の
 /// `f64` 逐次和のいずれとも独立した実装で突き合わせることで、両実装
 /// 共通のバグを検出できるようにする）。
 fn f64_layer_norm_reference(
@@ -202,8 +202,8 @@ fn layer_norm_preserves_mean_precision_near_f32_epsilon_boundary() {
 /// のような遠い有限値どうしの単純減算は、`[2^38, -2^38]` のような入力で
 /// `f32` の表現範囲（`|x| <= f32::MAX ≈ 3.4e38`）を超え `±inf` へ
 /// overflow しうる。CPU/CUDA（`f64` 演算）は有限値を返す前提のため、
-/// Metal も有限出力を維持することを確認する（比スケール領域に留める
-/// 設計。冒頭のカーネルコメント参照）。
+/// Metal も有限出力を維持することを確認する（平均・偏差を soft-f64 で
+/// 保持する設計。`shaders/layer_norm.metal` 冒頭コメント参照）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn layer_norm_large_opposite_sign_pair_stays_finite() {
@@ -229,8 +229,8 @@ fn layer_norm_large_opposite_sign_pair_stays_finite() {
 /// 大きく（`2e38`）、残り 999 要素が反対符号の同スケール値
 /// （`-2e38`）の場合、平均は概ね `-1.996e38` となり、突出要素の偏差
 /// `dev = x - mean ≈ 3.996e38` が `f32::MAX` を超える（元スケールへ
-/// 戻すと表現不能）。比スケール領域内で完結させる設計により有限出力を
-/// 維持することを確認する。
+/// 戻すと表現不能）。偏差を soft-f64（`f64` の指数範囲）で保持する設計に
+/// より有限出力を維持することを確認する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn layer_norm_deviation_overflow_case_stays_finite() {
@@ -249,10 +249,9 @@ fn layer_norm_deviation_overflow_case_stays_finite() {
 
 /// 退化ケース: 行の全要素が同一の巨大値
 /// （`2e38`）の場合、真の分散は 0 で `rstd` は `eps` のみで決まる。
-/// `1/(scale*sqrt(...))` を単独の中間値として形成すると `eps` 疑似要素
-/// により overflow しうるため、要素ごとに `dev/scale` を計算する設計
-/// （冒頭のカーネルコメント）で有限かつ 0 に近い出力を維持することを
-/// 確認する。
+/// 平均・偏差を soft-f64 で保持するため偏差は厳密に 0 になり
+/// （`shaders/layer_norm.metal` のパス 1〜3）、有限かつ 0 に近い出力を
+/// 維持することを確認する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn layer_norm_constant_large_row_does_not_overflow() {
@@ -272,8 +271,8 @@ fn layer_norm_constant_large_row_does_not_overflow() {
     assert_parity("layer_norm constant_large_row", &out, &expected);
 }
 
-/// 再現ケース: 通常分岐（subnormal
-/// domain に入らないケース）で `weight` を `xhat`（正規化値）より先に
+/// 再現ケース: `xhat` が subnormal
+/// にならない入力で `weight` を `xhat`（正規化値）より先に
 /// 乗じると、CPU/CUDA/ホスト参照実装の `fma(xhat, weight, bias)`
 /// （`xhat*weight` を無限精度で計算してから 1 回だけ丸めて `bias` を
 /// 加える）と丸め経路が食い違い、`bias` が `xhat*weight` とほぼ相殺
@@ -421,13 +420,12 @@ fn backend_ops_layer_norm_matches_cpu_reference_across_shapes() {
 
 /// 再現ケース: 行の全
 /// 要素が同一値（非 2 冪長・`hidden=3`）の場合、真の偏差は厳密に 0 に
-/// なるべきだが、平均を「ホストが事前丸めした `inv_n`〈`1/hidden`〉を
-/// `sum` へ乗算して doubled-float 化する」実装では `inv_n` 自身の丸め
-/// 誤差が `mean_lo` へ残存し、`eps` 由来の極小 `scale` で 1000 倍規模へ
-/// 増幅されていた（`x=[1024,1024,1024], eps=1e-5` で本来 0 の
-/// 偏差が約 `-0.00965` へ乖離するのを観測）。`hidden` 自体への厳密除算
-/// （Dekker 型 div）へ切り替えたことで、非 2 冪長の一様行でも出力が
-/// 厳密に `bias` 相当（affine なしなら 0）へ一致することを確認する。
+/// なるべきだが、平均をホストが事前丸めした `inv_n`〈`1/hidden`〉と
+/// `sum` の積で求めると `inv_n` 自身の丸め誤差が偏差へ残り、`eps` が
+/// 小さいと大きな `rstd` で増幅される。シェーダは `inv_n` を使わず
+/// `hidden` 自体で正しく丸めた除算（`ln_f64_div`）を行うため、非 2 冪長の
+/// 一様行でも出力が厳密に `bias` 相当（affine なしなら 0）へ一致することを
+/// 確認する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn layer_norm_uniform_row_non_power_of_two_hidden_matches_zero_deviation() {
@@ -475,11 +473,9 @@ fn layer_norm_uniform_row_non_power_of_two_hidden_matches_zero_deviation() {
 /// 再現ケース: `eps=0`
 /// かつ行の全要素が同一値（真の分散も 0）の退化ケースでは、CPU/CUDA・
 /// ホスト参照実装が `rstd = 1/sqrt(0+0) = inf`・`xhat = 0 * inf = NaN`
-/// という NaN 伝播契約を持つ。是正前の Metal 実装は `dev == 0.0` だけで
-/// 分岐し `scale` の FTZ 対策として無条件に `0.0` を返していたため、この
-/// 退化ケースでも `[0, 0]` を返し NaN 伝播契約と食い違っていた。
-/// `eps > 0.0` を条件に加えたことで、`eps == 0` の退化ケースは自然な
-/// `dev/scale = 0/0 = NaN` へフォールバックし、CPU 参照実装
+/// という NaN 伝播契約を持つ。シェーダも偏差 0 を分岐で特別扱いせず、
+/// `ln_f64_rsqrt_newton(+0) = +inf`・`ln_f64_mul(0, inf) = NaN` で
+/// NaN を返す。CPU 参照実装
 /// （`run_layer_norm_f32_propagates_nan_for_row_with_nan_element` 相当の
 /// 契約）と一致することを確認する。
 #[test]
@@ -502,9 +498,10 @@ fn layer_norm_zero_eps_degenerate_row_propagates_nan() {
 /// 真の分散も 0 の退化ケース（行の全要素が同一値。例 `x=[1,1]`）で
 /// `weight` が非有限（`NaN`／`inf`）の場合、CPU/CUDA・ホスト参照実装は
 /// `xhat=0` を `weight` と `mul_add` するため `0*NaN=NaN`・`0*inf=NaN`
-/// が affine 出力へ伝播する。`eps>0 && dev==0.0` の短絡経路（FTZ 対策の
-/// ゼロ返却）が `weight` の有限性を無視して常に `bias` を返すと、この
-/// NaN 伝播契約が Metal だけ壊れる。
+/// が affine 出力へ伝播する。偏差 0 の行で `weight` の有限性を見ずに
+/// `bias` を返す実装では、この NaN 伝播契約が Metal だけ壊れる
+/// （シェーダは `xhat=0` でも affine を `ln_f64_mul`／`ln_f64_add_ro` で
+/// 計算し、`0*NaN`・`0*inf` は NaN になる）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn layer_norm_nonfinite_weight_propagates_nan_in_degenerate_row() {
@@ -524,11 +521,9 @@ fn layer_norm_nonfinite_weight_propagates_nan_in_degenerate_row() {
 }
 
 /// `eps > 0` かつ真の分散が 0 の退化ケース
-/// （`layer_norm_constant_large_row_does_not_overflow` と同型だが
-/// `eps>0` ゲートの正当な適用範囲——`scale` が `eps` 由来の極小疑似
-/// 要素のみに由来し FTZ で潰れうるケース——を明示的に確認する回帰）:
-/// `eps>0` なら FTZ 対策のゼロ返却が引き続き有効で有限・近ゼロ出力を
-/// 維持する。
+/// （`layer_norm_constant_large_row_does_not_overflow` と同型で値が小さい
+/// 行）: `rstd = 1/sqrt(eps)` は有限で偏差は厳密に 0 のため、`xhat=0` と
+/// なり有限・近ゼロ出力を維持する。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn layer_norm_positive_eps_degenerate_row_stays_finite_near_zero() {
@@ -550,14 +545,12 @@ fn layer_norm_positive_eps_degenerate_row_stays_finite_near_zero() {
 
 /// 再現ケース: `eps` が
 /// `x` に比べて極端に大きい行（`x=[1e-20,-1e-20]`・`eps=1e38`）では、
-/// 是正前の `row_scale`（`x` の `maxabs` のみから決定）だと `eps` 疑似
-/// 要素 `sqrt(eps)*sqrt(hidden)/row_scale` 自体が `f32` の表現範囲を
-/// 超えて `+inf` になり、`scale` が `+inf` へ潰れて実要素の寄与
-/// （`dev/scale`）がすべて厳密 0 になる（観測: `[0, 0]`）。`row_scale`
-/// を `eps` 側の要求も考慮して選び直す是正後は、`weight=[1e38,1e38]`
-/// と合わせて期待値 `[0.1, -0.1]` 近傍の有限出力を返すことを確認する
-/// （`shaders/layer_norm.metal` 冒頭コメント「`row_scale` の eps 対応
-/// 拡張」参照）。
+/// `xhat ≈ 1e-39` が `f32` の subnormal になる。平坦な `float` の `fma`
+/// へ渡すと Apple GPU が入力の subnormal を 0 へ flush しうる（実機で
+/// 出力が `[0, 0]` になる）が、シェーダは affine を soft-f64 で計算するため、
+/// `weight=[1e38,1e38]` と合わせて期待値 `[0.1, -0.1]` 近傍の有限出力を
+/// 返すことを確認する（`shaders/layer_norm.metal` パス 3 コメント「罠 1」
+/// 参照）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn layer_norm_tiny_x_huge_eps_stays_finite_and_nonzero() {
