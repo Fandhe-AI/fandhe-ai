@@ -236,7 +236,7 @@ pub fn logcumsumexp_host(x: &[f32], layout: &CumulativeLayout) -> Result<Vec<f32
 /// `lead[k] = Z[k-1]·exp(m[k-1] - m[k])`・`Z[k] = lead[k] + exp(x[k] - m[k])` で求め、
 /// `c[j] = lead[j+1] / Z[j+1]`・`w[j] = exp(x[j] - m[j]) / Z[j]` とする。指数の引数はすべて
 /// 入力どうしの差（0 以下）なので共通オフセット不変で overflow せず、係数は `[0, 1]` に収まる。
-/// 同型の式を PR #3959 の create_graph 参照 `lcse_ref_coeffs` も使うが、参照の独立性（§64.2）の
+/// 同型の式を create_graph 参照 `lcse_ref_coeffs` も使うが、参照の独立性（§64.2）の
 /// ため実装は共有しない。`f64` アキュムレータで最後に 1 回だけ `f32` へ downcast する（REQ-2・
 /// FMA 契約は不変）。非有限（NaN・±inf）を含む lane だけは従来どおり `f64` の prefix の差から
 /// 係数を作る（共通オフセットの消失は有限入力の問題で、非有限 lane の NaN／有限のクラスと
@@ -304,7 +304,7 @@ pub fn logcumsumexp_vjp_host(
     Ok(d_x)
 }
 
-/// 修正前（#3965 以前）の実装。`out` の f64 prefix の差から係数を作る。回帰テストで新方式との
+/// `out` の f64 prefix の差から係数を作る。回帰テストで新方式との
 /// NaN／inf のクラス一致と通常入力での差を実測するためだけに `cfg(test)` で残す。
 #[cfg(test)]
 fn logcumsumexp_vjp_legacy(x: &[f32], upstream: &[f32], layout: &CumulativeLayout) -> Vec<f32> {

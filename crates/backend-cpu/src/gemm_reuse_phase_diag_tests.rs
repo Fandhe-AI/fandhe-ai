@@ -142,7 +142,7 @@ fn measure_one_phase_trial(
 
     // (6) to_tensor + (7) host_copy: Layer A の legacy 経路
     // （`readout_var_matches_legacy_to_vec_bit_exact` テスト内に固定点
-    // として保持されている旧 to_tensor()+to_vec() 経路。#1438 で
+    // として保持されている旧 to_tensor()+to_vec() 経路。
     // bench-fandhe の既定経路は借用ビューへ切り替わったが、本診断
     // テストは Layer A/B 突合のため legacy 経路を意図的に再現する）と
     // 同一の 2 区間分割（`c.to_tensor()` → `.contiguous().as_slice()

@@ -300,7 +300,7 @@ fn cpu_backend_ops_gemm_bias_act_handles_non_contiguous_input() {
 /// bias が `[n]` ちょうどではない shape でも、`out_shape`（`[m, n]`）へ
 /// ブロードキャスト可能な場合は非融合パス（`gemm` → `add` → act）へ
 /// フォールバックして成功する（デフォルト実装と同一の意味論。
-/// Issue #203 Review 指摘: 融合パス専用の独自厳格検証が `[n]` ちょうど
+/// 融合パス専用の独自厳格検証が `[n]` ちょうど
 /// でない broadcast 可能 shape〈本ケースは `out_shape` と同一の `[2, 2]`〉を
 /// 無条件拒否し、デフォルト実装〈CUDA／Metal がフォールバックする経路〉
 /// と挙動が食い違っていたことの回帰防止）。
@@ -329,8 +329,8 @@ fn cpu_backend_ops_gemm_bias_act_falls_back_for_broadcastable_non_row_bias() {
     assert_eq!(fused.as_slice().unwrap(), expected.as_slice());
 }
 
-/// bias が `[1]`（スカラー相当）や `[1, n]` のような、レビューで名指しで
-/// 指摘された broadcast 可能 shape（`[n]` ちょうどではない）でも成功する
+/// bias が `[1]`（スカラー相当）や `[1, n]` のような、
+/// broadcast 可能 shape（`[n]` ちょうどではない）でも成功する
 /// ことを確認する（`m != n` の非正方 shape で `[n]` との取り違えを排除）。
 #[test]
 fn cpu_backend_ops_gemm_bias_act_falls_back_for_scalar_and_row_vector_bias() {

@@ -109,7 +109,7 @@ const MC: usize = 128;
 /// 5 回独立プロセス中央値スイープしたが、N=1024・2048 の両方で現行 KC=256 を上回る候補は無く、
 /// KC=256 を維持する（`docs/perf/cpu-gemm-candle-cpu-retune.md` §8.1）。
 const KC: usize = 256;
-/// 列方向ブロックサイズ（B のパネル幅）。本 PR 時点の唯一の適用値
+/// 列方向ブロックサイズ（B のパネル幅）。唯一の適用値
 /// （上記 NC 拡大の未有効化理由を参照）。
 const NC: usize = 512;
 
@@ -1217,7 +1217,7 @@ fn gemm_blis_ic_loop<K: Microkernel>(
                     // バックする（padding レーン mr_eff..mr, nr_eff..nr
                     // はゼロのままでよい。書き戻し時に不使用）。
                     // ir_block×jr_block のたびのヒープ確保を避けるため
-                    // 固定長スタック配列を使う（Review 指摘: M=N=K=2048
+                    // 固定長スタック配列を使う（M=N=K=2048
                     // では ir/jr ループの反復数が数十万に達し `Vec`
                     // 確保が無視できないオーバーヘッドになるため）。
                     let mut c_tile_buf = [0.0f32; MAX_TILE];
@@ -1233,7 +1233,7 @@ fn gemm_blis_ic_loop<K: Microkernel>(
                     // しているため、境界検査は構築上常に成功するはず
                     // （上記完全タイル分岐と同じ根拠）。同様に `?` で
                     // 型付きエラーとして伝播させ、`unreachable!` による
-                    // panic 変換を避ける（#691 レビュー P1 再指摘）。
+                    // panic 変換を避ける。
                     kernel.run_with_ldc(ap_slice, bp_slice, c_tile, nr, kc_len)?;
 
                     for i in 0..mr_eff {
@@ -2303,9 +2303,6 @@ fn dispatch_ic_dynamic(
 /// [`split_c_into_jobs`] が `c.chunks_mut(n)`（行分割）→ 列帯境界での
 /// `split_at_mut` 連鎖により job 間で重複しないことをコンパイル時借用
 /// 検査で保証して構築する（`unsafe` 非導入。設計 §4.2）。
-///
-/// 本番結線（#1313）により `#[cfg(test)]` を外した（旧 `#[cfg(test)]` は
-/// #1311 導入時点の本番未結線を反映していた）。
 struct TwoDJob<'c> {
     rows: Range<usize>,
     cols: Range<usize>,
@@ -3592,7 +3589,7 @@ pub(crate) enum GemmDriverVariant {
     /// を実タスク数に関わらず強制する版）。
     SharedB,
     /// B パネル共有・A はタスクごとに pc ブロックあたり 1 回だけ pack
-    /// （本 PR・イシュー #1041・[`dispatch_shared_b_pc_outer`]）。
+    /// （イシュー #1041・[`dispatch_shared_b_pc_outer`]）。
     SharedBPcOuter,
     /// B パネル共有（pc ごとに列全幅を 1 回 pack）・行パネルを
     /// `AtomicUsize` カウンタで動的配布（イシュー #1366・
@@ -4817,8 +4814,7 @@ mod tests {
             run_once(NeonKernel, &a, &b, m, n, k);
             run_once(Neon12x8Kernel, &a, &b, m, n, k);
 
-            // 各反復で計測順序を交互化し、cursor[bot] 指摘（PR #693・
-            // レビュースレッド PRRT_kwDOTuUCJc6ZnFza）が挙げた
+            // 各反復で計測順序を交互化し、
             // 「NeonKernel を常に先に計測するため後段の
             // Neon12x8Kernel がキャッシュ/TLB の温まった状態を
             // 引き継ぎ 12x8 有利に系統的偏りうる」問題を解消する。

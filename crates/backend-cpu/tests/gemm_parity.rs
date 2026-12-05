@@ -124,7 +124,7 @@ fn gemm_parallel_matches_naive_bit_exact() {
 /// bit 完全一致（許容誤差なし）をスレッド数によらず確認する（issue #21
 /// 方針コメント
 /// https://github.com/Fandhe-AI/fandhe-ai/issues/21#issuecomment-5200554933
-/// で指定されたレビュー Medium 指摘対応。`tests/reduction.rs` の
+/// で指定。`tests/reduction.rs` の
 /// `full_reduction_deterministic_across_thread_pools` と同一パターン）。
 /// 形状は NC/KC/MC いずれも複数ブロックを跨ぐ ragged panel
 /// （`gemm_blocked_matches_naive_bit_exact_multi_block` と同種の意図で

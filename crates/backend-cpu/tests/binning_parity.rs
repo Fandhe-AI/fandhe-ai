@@ -174,7 +174,7 @@ fn results_are_bit_deterministic() {
 }
 
 /// 巨大な broadcast view（形状だけ大きく実体化すれば TB 級）を渡しても、検証違反は実体化より
-/// 前に型付きエラーで返る（`contiguous` の確保で panic／abort しない。PR #2782 レビュー）。
+/// 前に型付きエラーで返る（`contiguous` の確保で panic／abort しない）。
 /// 検証が実体化の後ろに回ると本テストはプロセスごと落ちる（fail-closed の回帰固定）。
 #[test]
 fn violations_are_rejected_before_materializing_huge_views() {

@@ -20,7 +20,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// AVX-512F ロード intrinsics と `#[target_feature(enable = "avx512f")]`
-/// の双方を用いる最小スニペット。PR #337 の CI で実際に E0658 を出した
+/// の双方を用いる最小スニペット。実際に E0658 を出した
 /// 2 系統（`stdarch_x86_avx512` ライブラリ機能・`avx512_target_feature`）
 /// をそのまま踏むことで、「この rustc でこの機能が使えるか」を
 /// バージョン番号を介さず直接検査する。

@@ -6,7 +6,7 @@
 //! プールコアのロジック（バケット分離・LRU 破棄・パススルー分岐）を検証
 //! 済みだが、本テストは実バックエンド（`CpuMemory`）を通すことで、
 //! `PoolZeroFill` 実装（`crates/backend-cpu/src/memory.rs`）と
-//! `memory_stats::AllocationTracker` の計測反映（PR #359・TASK-14.1a）が
+//! `memory_stats::AllocationTracker` の計測反映（TASK-14.1a）が
 //! 実際に噛み合うことを確認する（受け入れ条件そのものの直接検証）。
 
 use fandhe_ai_backend_cpu::CpuMemory;

@@ -206,8 +206,7 @@ fn assemble_cache_value_le(buf: [u8; 8], len: usize) -> Option<usize> {
 /// （`.claude/rules/deps-policy.md`）外であり、`sysctlbyname` は macOS
 /// 実行環境に常にリンクされている libSystem の C ABI 関数のため、
 /// `objc2` 系（`cfg(target_os = "macos")` 限定の許容依存）と同様に
-/// `extern "C"` の自前宣言で足りる（#749 時点の実装〈PR #766・撤去済み〉
-/// と同方式）。
+/// `extern "C"` の自前宣言で足りる。
 #[cfg(target_os = "macos")]
 mod sysctl_ffi {
     use std::ffi::{CString, c_char, c_int, c_void};

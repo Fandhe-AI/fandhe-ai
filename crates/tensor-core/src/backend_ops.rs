@@ -167,7 +167,7 @@ pub struct AdagradStepConfig {
 }
 
 /// [`BackendOps::rmsprop_step_device`] の optional バッファ束（イシュー
-/// #2175・PR レビュー是正: `clippy::too_many_arguments` を個々の引数
+/// #2175: `clippy::too_many_arguments` を個々の引数
 /// 展開ではなく構造体化で解消する。`AdamHyperparams`〈`fandhe_ai_autodiff::
 /// optim::device_store`〉と同じ理由。`.claude/rules/coding-rust.md` の
 /// `#[allow(clippy::…)]` 非追加方針に従う）。

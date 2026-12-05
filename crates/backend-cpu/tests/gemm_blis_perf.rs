@@ -139,8 +139,7 @@ fn gemm_blis_baseline_pytorch_square_512_to_4096() {
 
         // 計測済み TFLOPS は正当性確認より先に出力する。以降の
         // `assert_eq!` が失敗して panic しても、Phase E の分母となる
-        // この形状の計測値が出力されないまま失われることはない
-        // （cursor[bot]・github-actions 指摘・PR #650）。
+        // この形状の計測値が出力されないまま失われることはない。
         println!(
             "kernel=gemm_blis_parallel size={size} median_tflops={median_tflops:.6} \
              q1_tflops={q1_tflops:.6} q3_tflops={q3_tflops:.6} median_secs={:.6}",

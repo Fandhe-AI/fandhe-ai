@@ -55,7 +55,7 @@ fn main() {
         let b = rng.fill_vec(k * n);
         let mut c = vec![0.0f32; m * n];
         let config = MeasurementConfig::default();
-        // checksum は計時クロージャの外で 1 回だけ計算する（#1575 の指摘を踏襲）。
+        // checksum は計時クロージャの外で 1 回だけ計算する。
         let measurement = bench_run(&config, || {
             let r = match (series, trans) {
                 ("serial_ref", _) => gemm_blis(&a, &b, &mut c, m, n, k),

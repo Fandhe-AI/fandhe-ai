@@ -30,7 +30,7 @@ const SEED: u64 = 0xC0FFEE;
 
 /// `/proc/loadavg` の 1 分平均値を読む（Linux 限定。読み取り失敗時は計測を
 /// 止めずに `None` を返す）。並列実行される他エージェントのビルド負荷が
-/// 計測に混入していないかを記録に残すための補助情報（advisor 指摘。
+/// 計測に混入していないかを記録に残すための補助情報（
 /// `docs/perf/cpu-gemm-rayon-tuning.md` に転記する）。
 fn loadavg_1min() -> Option<f64> {
     let content = std::fs::read_to_string("/proc/loadavg").ok()?;
@@ -84,8 +84,8 @@ fn measure(
 /// naive@2048 以上は 1 回あたり数秒〜十数秒かかり 40 回（warmup20+iters20）
 /// では数分〜十数分に達する（本環境は QEMU Virtual CPU であり PoC-v2-1
 /// 実測環境の Apple M4 Max より実測 TFLOPS が 1 桁以上小さいことが 512 での
-/// 事前計測で判明した。当初計画は 4096 のみ naive を省く想定だったが、
-/// 本環境の実測に基づき閾値を 2048 に前倒しした）。プロトコル遵守
+/// 事前計測で判明した。
+/// 本環境の実測に基づき閾値を 2048 とした）。プロトコル遵守
 /// （20/20 必須。TASK-8.1）を保ったまま実行時間を抑えるため、2048 以上では
 /// naive を計測せず blocked を単一スレッド基準（分母）として使う
 /// （PoC README「計測結果」節が「blocked は naive とほぼ同等、2048/4096

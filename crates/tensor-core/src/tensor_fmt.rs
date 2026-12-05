@@ -177,7 +177,7 @@ impl<'a, T: Element> std::fmt::Debug for DataPreview<'a, T> {
             // せず budget が枯渇しないまま非末端軸の要素数（本例では
             // 10 億）だけ `render_axis` が空の内側配列 `"[]"` を書き
             // 続ける（DoS 経路。`.claude/rules/security.md` A04
-            // 観点。コードレビュー #1754 追加修正で判明）。
+            // 観点）。
             return f.write_str("[]");
         }
         let truncate = tensor.numel() > FMT_MAX_ELEMS;
@@ -215,7 +215,7 @@ impl<'a, T: Element> std::fmt::Debug for DataPreview<'a, T> {
 /// が `is_empty()` で即座に打ち切る）であっても `shape`／`strides`
 /// フィールド自体は無条件に全要素を出力し、rank に比例して出力サイズ
 /// が増大する（例: 先頭軸 0・残り 100,000 軸長 1 の shape で約 30 万
-/// 文字。コードレビュー #1754 追加指摘・P2）。`data` フィールドの
+/// 文字）。`data` フィールドの
 /// 打ち切り判定（[`FMT_MAX_RENDER_RANK`]・グローバル予算）とは独立に
 /// 発生する経路のため、`data` と同じ軸ごとの先頭・末尾省略
 /// （[`FMT_EDGE_ITEMS`]）を要素数のみで判定して適用し、rank に依らず
@@ -260,7 +260,7 @@ impl<'a, V: std::fmt::Display> std::fmt::Debug for SlicePreview<'a, V> {
 /// 値プレビューを追加する。`{:#?}`（pretty-print）でも
 /// `f.debug_struct` 経由のため自然に整形される。`shape`／`strides`
 /// フィールドは `SlicePreview` 経由で出力し、`data` の打ち切りとは
-/// 独立に rank に依らず出力サイズを有界にする（P2 是正）。
+/// 独立に rank に依らず出力サイズを有界にする。
 ///
 /// `Element: Debug` は既存のトレイト境界（`crate::element::Element`）
 /// のみを使い、新規境界は追加しない（`Element` は unsealed 公開 trait
@@ -443,7 +443,7 @@ mod tests {
         // `shape` フィールドが既に構造情報を持つため、shape の再掲は
         // 不要）。outer 軸長が巨大（例: `shape = [1_000_000_000, 0]`）
         // な場合に非末端軸への descend 自体を発生させないための設計
-        // （コードレビュー #1754 追加修正。モジュール doc 参照）。
+        // （モジュール doc 参照）。
         let t: Tensor<f32> = Tensor::new(vec![], &[2, 0]).unwrap();
         let s = format!("{:?}", t);
         assert!(s.contains("data: []"), "{s}");
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn debug_empty_huge_rank_shape_field_is_bounded() {
-        // コードレビュー #1754 追加指摘（P2）の再現条件: 空テンソル
+        // 再現条件: 空テンソル
         // （先頭軸 0）で残り軸数が極端に大きい shape（本例では
         // 100,000 軸・rank 100,001）でも、`shape`／`strides` フィールド
         // 自体は `SlicePreview` により先頭・末尾のみへ打ち切られ、

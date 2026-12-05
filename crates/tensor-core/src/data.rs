@@ -1245,8 +1245,7 @@ where
 
         if exhausted && initial_batches.is_empty() {
             // このエポックにバッチが 0 件。worker スレッドを起動する
-            // 意味が無いため起動しない（旧 `total == 0` 早期リターンと
-            // 同じ最適化）。
+            // 意味が無いため起動しない。
             return Self {
                 dataset,
                 sampler,
