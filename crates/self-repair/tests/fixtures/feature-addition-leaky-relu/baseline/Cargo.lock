@@ -47,14 +47,14 @@ checksum = "9e5e8f6c15a24b9a3ee5efec809ccd006d3b30e8b3bb63c39af737c7f87daa1d"
 
 [[package]]
 name = "fandhe-ai-autodiff"
-version = "0.3.0"
+version = "0.16.0"
 dependencies = [
  "fandhe-ai-tensor-core",
 ]
 
 [[package]]
 name = "fandhe-ai-backend-cpu"
-version = "0.3.0"
+version = "0.16.0"
 dependencies = [
  "fandhe-ai-tensor-core",
  "half",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "fandhe-ai-tensor-core"
-version = "0.3.0"
+version = "0.16.0"
 dependencies = [
  "half",
 ]

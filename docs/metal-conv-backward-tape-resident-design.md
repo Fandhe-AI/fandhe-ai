@@ -94,6 +94,8 @@
 - ゲートとフォールバックの単体テスト: 能力なしなら `None`、`N == 0` なら `None` で、従来合成が動くこと。
 - Metal 実機（`#[ignore]`）: C3 形（conv1d の k=3/5/7）と groups > 1 で tape との bit 一致。置き場は `crates/backend-metal/tests/conv2d_backward_device_real_device.rs` の流儀に合わせる。
 
+実装状況: 第 1 段を実装済み（`crates/autodiff/src/conv_backward_resident.rs`・Linux 検証 `crates/backend-cpu/tests/conv2d_backward_resident_parity.rs`・実機 `crates/backend-metal/tests/conv2d_backward_resident_real_device.rs`。Mac 実機は未検証）。
+
 第 2 段以降（記録のみ）: Mac mini での C3 実測、効果次第の案 2 への昇格、dx 不要時の省略、GB10 実測後の CUDA 有効化。
 
 ## 5. リスク・申し送り

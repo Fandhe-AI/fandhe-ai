@@ -265,3 +265,53 @@ fn transpose_2d_rejects_non_rank_2() {
         }
     ));
 }
+
+// --- reshape_view: stride だけで表せる reshape ---
+
+#[test]
+fn reshape_view_transposed_inserts_unit_axis_without_copy() {
+    // [N, L, E] -> transpose(1, 2) -> [N, E, L]（非 contiguous）-> [N, E, 1, L]
+    let t = Tensor::<f32>::new((0..24).map(|v| v as f32).collect(), &[2, 3, 4]).unwrap();
+    let tt = t.transpose(1, 2).unwrap();
+    assert!(!tt.is_contiguous());
+    let v = tt.reshape_view(&[2, 4, 1, 3]).unwrap();
+    assert_eq!(v.shape(), &[2, 4, 1, 3]);
+    for n in 0..2 {
+        for e in 0..4 {
+            for l in 0..3 {
+                assert_eq!(v.get(&[n, e, 0, l]), tt.get(&[n, e, l]));
+            }
+        }
+    }
+    assert_eq!(v.as_view_slice(), tt.as_view_slice());
+}
+
+#[test]
+fn reshape_view_rejects_unrepresentable_shape() {
+    let t = Tensor::<f32>::new((0..6).map(|v| v as f32).collect(), &[2, 3]).unwrap();
+    let tt = t.transpose(0, 1).unwrap();
+    assert!(matches!(
+        tt.reshape_view(&[6]),
+        Err(ShapeError::NonContiguousReshape)
+    ));
+}
+
+#[test]
+fn reshape_view_contiguous_matches_reshape() {
+    let t = Tensor::<f32>::new((0..6).map(|v| v as f32).collect(), &[2, 3]).unwrap();
+    let a = t.reshape(&[3, 2]).unwrap();
+    let b = t.reshape_view(&[3, 2]).unwrap();
+    assert_eq!(a.shape(), b.shape());
+    assert_eq!(a.strides(), b.strides());
+    assert_eq!(a.as_slice(), b.as_slice());
+}
+
+#[test]
+fn reshape_view_rejects_element_count_mismatch() {
+    let t = Tensor::<f32>::new((0..6).map(|v| v as f32).collect(), &[2, 3]).unwrap();
+    let tt = t.transpose(0, 1).unwrap();
+    assert!(matches!(
+        tt.reshape_view(&[7]),
+        Err(ShapeError::ElementCountMismatch { .. })
+    ));
+}

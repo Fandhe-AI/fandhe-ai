@@ -53,3 +53,24 @@ fn conv1d_cpu_path_stage_timings() {
         );
     }
 }
+
+/// 転置 view 入力（C3 の `emb.transpose(1, 2)` と同型）を、実体化してから im2col する場合と
+/// strided のまま im2col する場合を比べる。
+#[test]
+#[ignore = "計測器。--release --ignored で手動実行"]
+fn conv1d_cpu_path_strided_input_im2col() {
+    let ops = CpuBackendOps::new();
+    let (n, cin, l) = (64usize, 64usize, 256usize);
+    let emb = filled(&[n, l, cin]);
+    let view = emb
+        .transpose(1, 2)
+        .unwrap()
+        .reshape_view(&[n, cin, 1, l])
+        .unwrap();
+    for k in [3usize, 5, 7] {
+        let params = Conv2dParams::new([1, k], [1, 1], [0, k / 2], [1, 1], 1).unwrap();
+        let t_copy = median_ms(|| drop(ops.im2col(&view.contiguous(), &params).unwrap()));
+        let t_strided = median_ms(|| drop(ops.im2col(&view, &params).unwrap()));
+        println!("k={k} contiguous+im2col={t_copy:.2}ms strided_im2col={t_strided:.2}ms");
+    }
+}

@@ -49,6 +49,50 @@ pub struct Tensor<T: Element> {
     strides: Vec<isize>,
 }
 
+/// 既存 view（`old_shape`/`old_strides`）を `new_shape` へコピーなしで reshape できる場合の strides を返す。
+/// 表現できない形・負 stride・strides 計算のオーバーフローは `None`（呼び出し側は実体化へ落とす）。
+fn view_strides(
+    old_shape: &[usize],
+    old_strides: &[isize],
+    new_shape: &[usize],
+) -> Option<Vec<isize>> {
+    // torch `computeStride` と同型。負 stride・オーバーフローは None（fail-closed）。
+    if old_strides.iter().any(|&s| s < 0) || old_shape.is_empty() {
+        return None;
+    }
+    let mut new_strides = vec![0isize; new_shape.len()];
+    let mut view_d = new_shape.len() as isize - 1;
+    let mut chunk_base = *old_strides.last()?;
+    let mut tensor_numel: isize = 1;
+    let mut view_numel: isize = 1;
+    for td in (0..old_shape.len()).rev() {
+        tensor_numel = tensor_numel.checked_mul(isize::try_from(old_shape[td]).ok()?)?;
+        let boundary = td == 0
+            || (old_shape[td - 1] != 1
+                && old_strides[td - 1] != tensor_numel.checked_mul(chunk_base)?);
+        if boundary {
+            while view_d >= 0 && (view_numel < tensor_numel || new_shape[view_d as usize] == 1) {
+                new_strides[view_d as usize] = view_numel.checked_mul(chunk_base)?;
+                view_numel =
+                    view_numel.checked_mul(isize::try_from(new_shape[view_d as usize]).ok()?)?;
+                view_d -= 1;
+            }
+            if view_numel != tensor_numel {
+                return None;
+            }
+            if td > 0 {
+                chunk_base = old_strides[td - 1];
+                tensor_numel = 1;
+                view_numel = 1;
+            }
+        }
+    }
+    if view_d != -1 {
+        return None;
+    }
+    Some(new_strides)
+}
+
 /// shape から行優先（row-major）の strides を計算する。
 ///
 /// 例: `[2, 3, 4]` → `[12, 4, 1]`。PoC-v2-1 の同名関数を `isize` 化して
@@ -531,6 +575,33 @@ impl<T: Element> Tensor<T> {
             return Err(ShapeError::NonContiguousReshape);
         }
         let strides = row_major_strides(shape);
+        Ok(Tensor {
+            storage: Arc::clone(&self.storage),
+            offset: self.offset,
+            shape: shape.to_vec(),
+            strides,
+        })
+    }
+
+    /// stride だけで表せるときに限り、コピーなしで `shape` へ reshape した view を返す
+    /// （`torch.Tensor.view` と同じ規則。`reshape` と異なり非 contiguous 入力も受ける）。
+    ///
+    /// - contiguous 入力は [`Self::reshape`] と同一の結果
+    /// - 表せない形・負 stride を含む入力は `NonContiguousReshape`
+    /// - 要素数不一致・オーバーフローは `reshape` と同じエラー
+    pub fn reshape_view(&self, shape: &[usize]) -> Result<Tensor<T>, ShapeError> {
+        let expected = checked_numel(shape)?;
+        if expected != self.numel() {
+            return Err(ShapeError::ElementCountMismatch {
+                expected,
+                actual: self.numel(),
+            });
+        }
+        if self.is_contiguous() {
+            return self.reshape(shape);
+        }
+        let strides = view_strides(&self.shape, &self.strides, shape)
+            .ok_or(ShapeError::NonContiguousReshape)?;
         Ok(Tensor {
             storage: Arc::clone(&self.storage),
             offset: self.offset,

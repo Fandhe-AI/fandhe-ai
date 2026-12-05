@@ -3614,6 +3614,15 @@ pub trait BackendOps {
         ))
     }
 
+    /// tape の `Op::Conv2d` VJP が、常駐 backward（`conv2d_backward_*_device_tracked`）で dX・dW・db を
+    /// 1 回の完了待ちにまとめてよいか。
+    ///
+    /// `*_device_tracked` を override しているだけでは選べない（CPU・CUDA も override するため）ので別に判定する。
+    /// 既定は `false`。CUDA は実機 bit 比較（#4509）まで `false` のままにする。
+    fn conv2d_backward_prefers_resident(&self) -> bool {
+        false
+    }
+
     /// 常駐チェーン向けの MaxPool2d forward（決定記録
     /// `docs/compat-gpu-fit-entry-decision.md` §17）。`input [N, C, H, W]` から値
     /// `[N, C, Hout, Wout]` だけを、ホストへ実体化せずデバイスバッファのまま返す。

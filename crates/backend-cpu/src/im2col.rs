@@ -140,6 +140,38 @@ pub fn im2col(
         return Tensor::new(out, out_shape);
     }
 
+    // 非 contiguous（転置 view 等）: storage を stride 付きで直接読む（実体化しない）。
+    // 負 stride・範囲外は `as_view_slice` が `None` を返し、下の汎用ループへ落ちる。
+    if let (Some(src), [sn, sc, sh_s, sw_s]) = (input.as_view_slice(), input.strides())
+        && [*sn, *sc, *sh_s, *sw_s].iter().all(|&v| v >= 0)
+    {
+        let (sn, sc, sh_s, sw_s) = (*sn as usize, *sc as usize, *sh_s as usize, *sw_s as usize);
+        let mut out = vec![0f32; out_numel];
+        for (row, dst) in out.chunks_mut(p).enumerate() {
+            let k_idx = row % k_g;
+            let ng = row / k_g;
+            let (n, g) = (ng / groups, ng % groups);
+            let kw_ = k_idx % kw_k;
+            let rest = k_idx / kw_k;
+            let kh_ = rest % kh_k;
+            let c = g * cin_g + rest / kh_k;
+            let plane = n * sn + c * sc;
+            for oh in 0..h_out {
+                let Some(h) = im2col_input_pos(oh, sh, kh_, dh, ph).filter(|&h| h < h_in) else {
+                    continue;
+                };
+                let row_base = plane + h * sh_s;
+                let dst_row = &mut dst[oh * w_out..(oh + 1) * w_out];
+                for (ow, slot) in dst_row.iter_mut().enumerate() {
+                    if let Some(w) = im2col_input_pos(ow, sw, kw_, dw, pw).filter(|&w| w < w_in) {
+                        *slot = src.get(row_base + w * sw_s).copied().unwrap_or(0.0);
+                    }
+                }
+            }
+        }
+        return Tensor::new(out, out_shape);
+    }
+
     let mut out = vec![0f32; out_numel];
     for n in 0..n_batch {
         for g in 0..groups {
@@ -451,6 +483,29 @@ mod tests {
         groups: usize,
     ) -> Conv2dParams {
         Conv2dParams::new(kernel_size, stride, padding, dilation, groups).unwrap()
+    }
+
+    #[test]
+    fn im2col_strided_view_matches_contiguous_bitwise() {
+        // [N, H, W, C] を permute した非 contiguous 入力（C3 の転置 view と同型）。
+        for &(n, c, h, w, groups) in &[(1usize, 4usize, 1usize, 9usize, 1usize), (2, 4, 3, 5, 2)] {
+            let data: Vec<f32> = (0..n * h * w * c).map(|v| v as f32 * 0.37 - 5.0).collect();
+            let base = Tensor::new(data, &[n, h, w, c]).unwrap();
+            let view = base.permute(&[0, 3, 1, 2]).unwrap();
+            assert!(!view.is_contiguous());
+            let dense = view.contiguous();
+            for &(k, s, pad, d) in &[(3usize, 1usize, 1usize, 1usize), (2, 2, 0, 2), (3, 2, 2, 1)] {
+                let p = params([1, k], [1, s], [0, pad], [1, d], groups);
+                let Ok(out_shape) = im2col_out_shape(view.shape(), &p) else {
+                    continue;
+                };
+                let a = im2col(&view, &p, &out_shape).unwrap().contiguous();
+                let b = im2col(&dense, &p, &out_shape).unwrap().contiguous();
+                let abits: Vec<u32> = a.as_slice().unwrap().iter().map(|v| v.to_bits()).collect();
+                let bbits: Vec<u32> = b.as_slice().unwrap().iter().map(|v| v.to_bits()).collect();
+                assert_eq!(abits, bbits);
+            }
+        }
     }
 
     #[test]

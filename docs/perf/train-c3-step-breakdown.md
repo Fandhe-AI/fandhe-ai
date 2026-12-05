@@ -314,3 +314,20 @@ embedding の逆伝播は両機体とも 10% を下回った。Metal のメイ�
 - 確保: 旧経路は C3 形（N=64・Cout=128・P=256）で 1 層 8 MiB の `contiguous` ＋出力、新核は出力 `128 × 4 B` と蓄積 1 KiB のみ。
 - 計測（Linux x86_64・10 コア・release・参考値）: `cargo test --release -p fandhe-ai-tensor-core --test bias_grad_channels_perf -- --ignored --nocapture`、5 回中央値。旧経路 7.099 ms → 新核 0.882 ms（縮約単体。3 層分は step あたり約 3 倍）。
 - Metal の GPU 経路（`gemm_bias_grad_reduce_f32`）は変更していない（stride 直読みには新シェーダーと実機 bit 一致の再検証が要るため）。Mac 実機での C3 step の測り直しは未検証。
+
+## 12. conv1d の転置 view 入力を実体化しない（#4848）
+
+`Var::conv1d` は入力が非 contiguous のとき `Op::Contiguous` を積んで実体化していた。C3 の `emb.transpose(1, 2)` は 3 層（k=3/5/7）が共有するため、1 step で同じ約 4 MiB のコピーが 3 回起きていた。
+
+- 変更: CPU の tape に限り、`Tensor::reshape_view`（stride だけで表せる形のみ受理）で `[N, C, 1, L]` の view を作り、`im2col` が strided のまま読む。GPU の tape は従来経路（`im2col` が内部で実体化するため、view を渡すと tape のキャッシュが効かず順伝播と逆伝播で 2 回コピーになる）。
+- 実体化の回数: CPU で 1 step の入力コピーが 3 回 → 0 回（`crates/facade/tests/conv1d_strided_input_bit_exact.rs` が tape のノード数で固定）。順伝播の出力と dx・dw・db は contiguous 入力と bit 一致。
+- 時間（Linux・参考値。`crates/backend-cpu/tests/conv1d_cpu_path_perf.rs`・N=64・Cin=64・L=256・5 回の中央値）:
+
+| k | 実体化＋im2col | strided の im2col |
+| --- | --- | --- |
+| 3 | 5.89 ms | 3.43 ms |
+| 5 | 8.00 ms | 5.29 ms |
+| 7 | 10.58 ms | 7.61 ms |
+
+- step 全体の before/after は他ジョブの負荷で比較できなかったため未計測（after: T=256 で 391.9 ms、Linux CPU・30 step・参考）。Mac・GPU は未実測。
+- GPU（Metal・CUDA）で strided 入力を直接読むには MSL／PTX カーネルの追加と実機検証が要る。この変更の対象外。
