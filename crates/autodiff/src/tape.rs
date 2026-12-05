@@ -4205,7 +4205,7 @@ fn recompute_value(
                 let value = match &node.op {
                     Op::Reshape { input } => {
                         let base = recompute_memo_get(memo, input.0)?;
-                        base.reshape(&node.shape)?
+                        base.reshape_view(&node.shape)?
                     }
                     Op::Transpose { input, dim0, dim1 } => {
                         let base = recompute_memo_get(memo, input.0)?;

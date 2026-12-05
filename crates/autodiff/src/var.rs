@@ -2488,6 +2488,20 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
+    /// `reshape` の view 版。入力が非 contiguous でも stride だけで表せれば受理する
+    /// （`Tensor::reshape_view`）。表せない形は `NonContiguousReshape`。孤児ノードは残さない。
+    pub(crate) fn reshape_view(&self, shape: &[usize]) -> Result<Var<'t>, AutodiffError> {
+        {
+            let nodes = self.tape.nodes.borrow();
+            let input_val = materialize_fallible(&nodes, self.tape.ops(), self.id)?;
+            input_val.reshape_view(shape)?;
+        }
+        let id = self
+            .tape
+            .push_view(Op::Reshape { input: self.id }, shape.to_vec());
+        Ok(Var::from_raw(self.tape, id))
+    }
+
     /// 2 軸の転置（view 系ノード。イシュー #1047・親 #1043）。
     /// `Tensor::transpose`（`tensor-core`）と同じく常に zero-copy
     /// （strides の入れ替えのみ）。`dim0 == dim1` は恒等 view として
@@ -3658,7 +3672,8 @@ impl<'t> Var<'t> {
     /// ④合成した 4d shape への [`fandhe_ai_tensor_core::conv2d_out_shape`]（チャンネル整合・`L = 0` 拒否・
     /// 負分子拒否。tape 非接触）→ ⑤bias shape 検査 → ⑥ここで初めて `[N, Cin, 1, L]`／
     /// `[Cout, Cin/groups, 1, k]` へ reshape して `conv2d`（`Self::contiguous` 前段で `reshape` の
-    /// 非 contiguous 拒否契約との非対称を解消）→ ⑦出力を `[N, Cout, Lout]` へ reshape。
+    /// 非 contiguous 拒否契約との非対称を解消。CPU のみ非 contiguous 入力を実体化せず view のまま渡す。
+    /// GPU の `im2col` は内部で実体化し tape キャッシュが効かなくなるため従来経路）→ ⑦出力を `[N, Cout, Lout]` へ reshape。
     ///
     /// `conv2d` 内部の再検査は fail-closed の二重検査として許容する。`conv2d` のバックエンド失敗
     /// （`Unsupported` 以外）で view ノードが残る点は他の eager 演算と同じ。CUDA／Metal の
@@ -3717,7 +3732,20 @@ impl<'t> Var<'t> {
             }
         }
 
-        let x4 = self.contiguous()?.reshape(&[n, cin, 1, l])?;
+        // CPU は im2col が strided 入力を直接読むため、非 contiguous 入力を実体化せず view のまま渡す。
+        // GPU の im2col は内部で実体化するため、tape キャッシュが効く従来経路を残す。
+        let x_is_strided = {
+            let nodes = self.tape.nodes.borrow();
+            !materialize_fallible(&nodes, self.tape.ops(), self.id)?.is_contiguous()
+        };
+        let x4 = if x_is_strided && self.tape.device() == Device::Cpu {
+            match self.reshape_view(&[n, cin, 1, l]) {
+                Ok(v) => v,
+                Err(_) => self.contiguous()?.reshape(&[n, cin, 1, l])?,
+            }
+        } else {
+            self.contiguous()?.reshape(&[n, cin, 1, l])?
+        };
         let w4 = weight.contiguous()?.reshape(&[cout, cin_g, 1, k])?;
         let out4 = x4.conv2d(&w4, bias, [1, stride], [0, padding], [1, dilation], groups)?;
         out4.reshape(&[n, cout, lout])

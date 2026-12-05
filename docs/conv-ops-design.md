@@ -787,6 +787,7 @@ CPU 分（本 doc の実装対象 `#1642` に相当する範囲。イシュー�
   した `[N, C, 1, L]` 2d の forward・`d_input`／`d_weight`／`d_bias`
   すべてが **bit 完全一致**する（設計 §12 の主要件）。tolerance・
   baseline は変更しない。
+- **非 contiguous 入力（#4848）**: CPU の tape に限り `Tensor::reshape_view` で view のまま `conv2d` へ渡し、`im2col` が strided を直接読む（実体化なし・bit 一致）。GPU の tape は `im2col` が内部で実体化するため従来の `contiguous()` 経路。
 - **テスト**: `crates/autodiff/tests/conv1d.rs`（19 件）—
   conv1d↔手動 reshape conv2d の bit 完全一致（groups・dilation・
   stride 重なり窓を含む 3 形状）・整数手計算オラクル（cross-
