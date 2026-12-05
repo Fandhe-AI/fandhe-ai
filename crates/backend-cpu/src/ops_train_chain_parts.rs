@@ -1443,10 +1443,112 @@ pub(super) fn residual_add_device_core(
     }
 }
 
-/// 常駐チェーンの Embedding backward の共有本体（イシュー #4388）。`Tape` の Embedding VJP
-/// （ゼロ `[V, D]` へ `gather_scatter::scatter(Add)`、続けて `padding_idx` 行を 0 に上書き）と同じ
-/// 算術を直接書く: `f64` アキュムレータ（初期値 0.0）へ ids の行優先順に `g` の要素を加え、最後に 1 回
-/// `f32` へ丸める。scatter の `Add` 分岐と加算順・精度が同一なので bit 一致する。`g` が `Transposed` の
+/// Embedding 重み勾配の行蓄積核（常駐チェーンと host の `embedding_backward` が共有）。
+/// `dst`（長さ `V*D`）へ、`rows` の昇順に `acc[r*D+d] += g[i,d]` を `f64`（初期値 +0.0）で加え、
+/// `padding_idx` 行を 0 にして最後に 1 回 `f32` へ丸めて書く。`scatter(Add)` ＋行の 0 上書きと
+/// 加算順・精度が同一で bit 一致する。`g` は `[m, D]`、`transposed` なら `[D, m]` 格納。
+/// 呼び出し元が `rows[i] < V`・`padding_idx < V`・`dst.len() == V*D`・`g.len() == m*D` を検査済みの契約。
+pub(super) fn accumulate_embedding_grad_rows(
+    rows: &[usize],
+    g: &[f32],
+    transposed: bool,
+    dim: usize,
+    padding_idx: Option<usize>,
+    dst: &mut [f32],
+) {
+    let m = rows.len();
+    let mut acc = vec![0.0f64; dst.len()];
+    for (i, &r) in rows.iter().enumerate() {
+        let a = &mut acc[r * dim..(r + 1) * dim];
+        if transposed {
+            for (d, x) in a.iter_mut().enumerate() {
+                *x += f64::from(g[d * m + i]);
+            }
+        } else {
+            for (x, &v) in a.iter_mut().zip(&g[i * dim..(i + 1) * dim]) {
+                *x += f64::from(v);
+            }
+        }
+    }
+    if let Some(p) = padding_idx {
+        acc[p * dim..(p + 1) * dim].fill(0.0);
+    }
+    for (o, v) in dst.iter_mut().zip(&acc) {
+        *o = *v as f32;
+    }
+}
+
+/// tape の Embedding VJP 用 host 版（[`BackendOps::embedding_backward`] の CPU 本体。#4837）。
+/// `index`（展開済み `[N, D]`）の各行が一様（D 個とも同じ id）のときだけ行蓄積核で計算し、
+/// 一様でなければ `Unsupported`（呼び出し側が汎用 scatter 経路へ落とす）。検査はすべて書き込み前。
+pub(super) fn embedding_backward_host(
+    index: &Tensor<i32>,
+    upstream: &Tensor<f32>,
+    vocab: usize,
+    padding_idx: Option<usize>,
+) -> Result<Tensor<f32>, BackendError> {
+    let shape = index.shape();
+    if shape.len() != 2 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: shape.len(),
+        }));
+    }
+    if upstream.shape() != shape {
+        return Err(shape_mismatch(upstream.shape(), shape));
+    }
+    let (n, dim) = (shape[0], shape[1]);
+    if let Some(p) = padding_idx
+        && p >= vocab
+    {
+        return Err(invalid(format!(
+            "embedding_backward: padding_idx {p} is outside [0, {vocab})"
+        )));
+    }
+    let total = vocab.checked_mul(dim).ok_or(BackendError::ShapeMismatch(
+        ShapeError::ElementCountOverflow,
+    ))?;
+    // f32 出力と f64 蓄積の双方が isize::MAX バイト以下であること（超過は確保 panic になる）。
+    let bytes_ok = total
+        .checked_mul(std::mem::size_of::<f64>())
+        .is_some_and(|b| b <= isize::MAX as usize);
+    if !bytes_ok {
+        return Err(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ));
+    }
+    let idx = index.host_slice();
+    // dim == 0 では n が任意に大きくなりうるため、行バッファは dim > 0 のときだけ確保する。
+    let mut rows = Vec::new();
+    if dim > 0 {
+        rows.reserve(n);
+        for row in idx.chunks_exact(dim) {
+            let first = row[0];
+            if first < 0 || (first as usize) >= vocab {
+                return Err(BackendError::ShapeMismatch(ShapeError::IndexOutOfRange {
+                    dim: 0,
+                    index: i64::from(first),
+                    dim_size: vocab,
+                }));
+            }
+            if row.iter().any(|&v| v != first) {
+                return Err(BackendError::Unsupported(
+                    "embedding_backward: non-uniform index row".to_string(),
+                ));
+            }
+            rows.push(first as usize);
+        }
+    }
+    let g = upstream.host_slice();
+    let mut out = vec![0.0f32; total];
+    if dim > 0 {
+        accumulate_embedding_grad_rows(&rows, &g, false, dim, padding_idx, &mut out);
+    }
+    Tensor::new(out, &[vocab, dim]).map_err(BackendError::ShapeMismatch)
+}
+
+/// 常駐チェーンの Embedding backward の共有本体（イシュー #4388）。意味論は `Tape` の Embedding VJP と同じ
+/// （算術は [`accumulate_embedding_grad_rows`]）。`g` が `Transposed` の
 /// ときは添字を読み替えるだけ（コピー・丸めなし）。`grad[offset..offset+V*D)` を上書きし、範囲の外は
 /// 触らない。検査（形・device・ids の値・offset の範囲と overflow・`padding_idx`）はすべて書き込み前。
 pub(super) fn embedding_backward_device_core(
@@ -1521,27 +1623,9 @@ pub(super) fn embedding_backward_device_core(
     check_cpu_handle(&g)?;
     let rows = decode_embedding_ids(view_slice(&ids)?, vocab, NAME)?;
     let gs = view_slice(&g)?;
-    // ここまで書き込みなし。蓄積は `f64`（index の行優先順＝scatter の `Add` と同じ加算順）。
-    let mut acc = vec![0.0f64; total];
-    for (i, &r) in rows.iter().enumerate() {
-        for d in 0..dim {
-            let v = if transposed {
-                gs[d * m + i]
-            } else {
-                gs[i * dim + d]
-            };
-            acc[r * dim + d] += f64::from(v);
-        }
-    }
-    if let Some(p) = target.padding_idx {
-        for v in &mut acc[p * dim..(p + 1) * dim] {
-            *v = 0.0;
-        }
-    }
+    // ここまで書き込みなし。
     let dst = grad_range_mut(grad, target.offset, total)?;
-    for (o, v) in dst.iter_mut().zip(&acc) {
-        *o = *v as f32;
-    }
+    accumulate_embedding_grad_rows(&rows, gs, transposed, dim, target.padding_idx, dst);
     Ok(())
 }
 

@@ -2559,33 +2559,22 @@ pub(crate) fn vjp(
             )?;
             vec![(input, d_input)]
         }
-        // `Var::embedding`（`nn::Embedding`。イシュー #1604）。
-        // `Op::Gather` と同じ「Gather の VJP は scatter_add」の原則で
-        // `weight` shape のゼロテンソルへ `upstream` を `index` の
-        // 位置へ加算し、`padding_idx` が `Some(p)` の場合のみ行 `p`
-        // をゼロで上書きする（forward は当該行の現在値をそのまま
-        // 返すが、勾配は流さないという PyTorch `nn.Embedding
-        // (padding_idx=..)` の意味論。`with_row_zeroed` 参照）。
+        // `Var::embedding`（`nn::Embedding`。イシュー #1604）。VJP は「`weight` 形のゼロへ scatter_add し、
+        // `padding_idx` 行を 0 にする」。バックエンドの専用経路を優先し、`Unsupported` のときだけ汎用経路へ
+        // 落とす（`embedding_backward_with_fallback`）。
         Op::Embedding {
             weight,
             index,
             padding_idx,
         } => {
             let weight_shape = nodes[weight.0].shape.clone();
-            let zeros = Tensor::zeros(&weight_shape).map_err(AutodiffError::Shape)?;
-            let scattered = scatter_with_fallback(
+            let d_weight = embedding_backward_with_fallback(
                 ops,
-                &zeros,
-                0,
                 &index,
                 upstream,
-                ScatterReduce::Add,
                 &weight_shape,
+                padding_idx,
             )?;
-            let d_weight = match padding_idx {
-                Some(p) => with_row_zeroed(&scattered, p, weight_shape[1])?,
-                None => scattered,
-            };
             vec![(weight, d_weight)]
         }
         // `Var::scatter`／`Var::scatter_add`。
@@ -4816,6 +4805,48 @@ pub(crate) fn scatter_with_fallback(
             Ok(v)
         }
         Err(BackendError::Unsupported(_)) => Ok(eval::scatter(input, dim, index, src, reduce)),
+        Err(other) => Err(AutodiffError::Backend(other)),
+    }
+}
+
+/// [`Op::Embedding`] の VJP 本体（#4837）。`ops.embedding_backward` を試し、`Unsupported` のときだけ
+/// `zeros` → `scatter_with_fallback` → `with_row_zeroed` の汎用経路へ落とす。それ以外のエラーは伝播し、
+/// 返った形が `weight_shape` と違えば `ShapeMismatch`。
+fn embedding_backward_with_fallback(
+    ops: &dyn BackendOps,
+    index: &Tensor<i32>,
+    upstream: &Tensor<f32>,
+    weight_shape: &[usize],
+    padding_idx: Option<usize>,
+) -> Result<Tensor<f32>, AutodiffError> {
+    match ops.embedding_backward(index, upstream, weight_shape[0], padding_idx) {
+        Ok(v) => {
+            if v.shape() != weight_shape {
+                return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
+                    ShapeError::ShapeMismatch {
+                        lhs: v.shape().to_vec(),
+                        rhs: weight_shape.to_vec(),
+                    },
+                )));
+            }
+            Ok(v)
+        }
+        Err(BackendError::Unsupported(_)) => {
+            let zeros = Tensor::zeros(weight_shape).map_err(AutodiffError::Shape)?;
+            let scattered = scatter_with_fallback(
+                ops,
+                &zeros,
+                0,
+                index,
+                upstream,
+                ScatterReduce::Add,
+                weight_shape,
+            )?;
+            match padding_idx {
+                Some(p) => with_row_zeroed(&scattered, p, weight_shape[1]),
+                None => Ok(scattered),
+            }
+        }
         Err(other) => Err(AutodiffError::Backend(other)),
     }
 }
@@ -15417,5 +15448,15 @@ mod extremum_mask_tests {
                 }
             }
         }
+    }
+
+    /// イシュー #4837: 専用経路が `Unsupported`（`NaiveOps`）のとき汎用経路へ落ち、padding 行が 0 になる。
+    #[test]
+    fn embedding_backward_falls_back_when_unsupported() {
+        let ops = crate::default_ops::NaiveOps;
+        let index = Tensor::<i32>::new(vec![1, 1, 1, 1, 0, 0], &[3, 2]).unwrap();
+        let up = t(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
+        let got = embedding_backward_with_fallback(&ops, &index, &up, &[2, 2], Some(0)).unwrap();
+        assert_eq!(got.host_slice().as_ref(), &[0.0, 0.0, 4.0, 6.0]);
     }
 }

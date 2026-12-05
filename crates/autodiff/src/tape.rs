@@ -1148,10 +1148,10 @@ pub(crate) enum Op {
     /// `ids.shape() ++ [D]` へ別途 `Var::reshape` する。`Op::Reshape` が別ノードとして記録されるため、
     /// 本 `Op` 自身は `[N, D]` の外を扱わない）。
     ///
-    /// VJP（`grad.rs`）: `d_weight = scatter_add(zeros_like(weight), 0, index, upstream)`（`Op::Gather` の VJP と
-    /// 同じ原則・`ScatterReduce::Add` の決定的集約契約）のち、`padding_idx` が `Some(p)` の場合のみ行 `p` を
-    /// ゼロで上書きする（forward が当該行の現在値を使う一方、勾配は流さないという PyTorch
-    /// `nn.Embedding(padding_idx=..)` の意味論）。
+    /// VJP（`grad.rs`）: `d_weight = scatter_add(zeros_like(weight), 0, index, upstream)`（`ScatterReduce::Add` の
+    /// 決定的集約契約）のち、`padding_idx` が `Some(p)` の場合のみ行 `p` をゼロで上書きする（PyTorch
+    /// `nn.Embedding(padding_idx=..)` の意味論）。バックエンドの `embedding_backward` を優先し、
+    /// `Unsupported` のときだけ上の汎用経路へ落とす。
     Embedding {
         weight: NodeId,
         index: Tensor<i32>,
