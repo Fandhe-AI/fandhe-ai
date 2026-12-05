@@ -161,7 +161,7 @@ SIZES=(512 1024 2048 4096)
 MODES=(fresh reuse)
 
 # タスク別 JSONL（`compare_gemm_ab.py --task <t>` の task 別 fail-closed
-# 検証と整合させるため。#1517 PR #1531 是正を踏襲）。
+# 検証と整合させるため）。
 OUT_OFF_GEMM="results/raw/results-m4max-splitk-ab-off-${LABEL}-gemm.jsonl"
 OUT_ON_GEMM="results/raw/results-m4max-splitk-ab-on-${LABEL}-gemm.jsonl"
 OUT_OFF_TRAIN="results/raw/results-m4max-splitk-ab-off-${LABEL}-train.jsonl"
@@ -436,7 +436,7 @@ trap restore_lock_and_kill_sampler_trap EXIT
 # `run_ab_splitk_metal.sh` と同型。判定規則は `docs/perf/metal-gemm-
 # splitk-framework-compare-1517.md` を踏襲）。gemm 8 セル・train 2 セルは
 # 同一 run ループ内で実行するが、出力先はタスク別ファイル
-# （`OUT_*_GEMM`／`OUT_*_TRAIN`）へ分離する（#1517 PR #1531 是正を踏襲）。
+# （`OUT_*_GEMM`／`OUT_*_TRAIN`）へ分離する。
 for run_i in $(seq 1 "$AB_ROUNDS"); do
   for size in "${SIZES[@]}"; do
     for mode in "${MODES[@]}"; do

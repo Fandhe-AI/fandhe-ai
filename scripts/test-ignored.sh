@@ -11,7 +11,7 @@ case "${1:-}" in
   cuda)
     # TASK-1.7e（イシュー #36）: backend-cuda 限定。--release 既定（M=N=K=4096 の実測や
     # CPU 参照実装の計算量が大きく debug では著しく遅い）。
-    # --all-features 必須（PR #685 是正）: specialized_mma_parity は required-features =
+    # --all-features 必須: specialized_mma_parity は required-features =
     # ["internal-diagnostics"] でゲートされ、feature 未指定だとテストバイナリ自体が
     # ビルドされず --ignored を渡しても暗黙に「パス」扱いになる（false-green）。
     #

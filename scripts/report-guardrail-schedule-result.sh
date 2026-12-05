@@ -39,14 +39,14 @@ usage() {
 # 複数一致は起票ロジックの前提が崩れているため fail-closed で異常終了する。
 #
 # --limit は gh CLI 既定の 30 件で打ち切られると、固定タイトルの追跡 Issue が
-# ページ外に出た際に「既存 Issue なし」と誤判定してしまう（review 指摘・#148）。
+# ページ外に出た際に「既存 Issue なし」と誤判定してしまう。
 # 本リポの open Issue 数は運用上 200 件を大きく超えない想定のため、十分大きい
 # 固定値で明示し、既定値依存の暗黙的な打ち切りを避ける。
 #
 # gh 側は number/title の TSV 化のみを `--jq`（gh CLI 内蔵の Go 実装。外部 jq 非依存）
 # で行い、タイトル完全一致・複数一致 fail-closed の判定は bash 側に残す
 # （runner に外部 jq が未導入でも壊れないようにするため。gh は Issue 操作で
-# 既に必須のため新規ツール依存の追加にはならない。review 指摘・#148 収束指針）。
+# 既に必須のため新規ツール依存の追加にはならない）。
 find_open_issue() {
   local tsv
   tsv=$(gh issue list --state open --limit 200 --json number,title \
@@ -251,7 +251,7 @@ self_test_branches() {
 # 分岐 5（fail-closed）: 固定タイトルに一致する open Issue が 2 件以上ある異常状態を
 # 検証する。find_open_issue 内部で異常終了するため report は必ず非 0 で終了し、
 # かつ issue create/comment/close のいずれも呼ばれてはならない（起票ロジックの
-# 前提が崩れた状態で誤った Issue 操作を実行しないことの保証。review 指摘・#148）。
+# 前提が崩れた状態で誤った Issue 操作を実行しないことの保証）。
 self_test_duplicate_issue_fail_closed() {
   local failed=0
 

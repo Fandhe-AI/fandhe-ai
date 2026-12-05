@@ -160,7 +160,7 @@ class CompareModeTests(unittest.TestCase):
         after_rows, _ = compare_ab.load_rows(after_path)
         result = compare_ab.compare_mode(before_rows, after_rows, "fresh")
         self.assertEqual(result["status"], "undeterminable")
-        # median_s=-1.0 は load_rows の schema 検証（Review 指摘・#1083）で
+        # median_s=-1.0 は load_rows の schema 検証で
         # 既に除外されるため、5 件中 1 件欠けレコード不足として判定不能になる。
         self.assertIn("レコード不足", result["reason"])
 
@@ -229,7 +229,7 @@ class CompareModeTests(unittest.TestCase):
         self.assertEqual(result["before_n"], 5)
 
     def test_rows_with_different_size_are_excluded(self):
-        """Review 指摘（#1083）: size の異なる train レコードが同一 JSONL に
+        """size の異なる train レコードが同一 JSONL に
         混在しても、`_train_records` の TRAIN_SIZE 絞り込みにより中央値算出
         が size をまたがないことを確認する（defensive gap の回帰防止）。
         """
@@ -298,8 +298,8 @@ class CompareModeTests(unittest.TestCase):
         after_rows, _ = compare_ab.load_rows(after_path)
         result = compare_ab.compare_mode(before_rows, after_rows, "fresh")
         self.assertEqual(result["status"], "undeterminable")
-        # warmup=0（正整数でない）は load_rows の schema 検証（Review
-        # 指摘・#1083）で当該 1 件が既に除外されるため、5 件中 4 件のみ残り
+        # warmup=0（正整数でない）は load_rows の schema 検証で
+        # 当該 1 件が既に除外されるため、5 件中 4 件のみ残り
         # レコード不足として判定不能になる。
         self.assertIn("レコード不足", result["reason"])
 
@@ -315,7 +315,7 @@ class CompareModeTests(unittest.TestCase):
         after_rows, _ = compare_ab.load_rows(after_path)
         result = compare_ab.compare_mode(before_rows, after_rows, "fresh")
         self.assertEqual(result["status"], "undeterminable")
-        # version="" は load_rows の schema 検証（Review 指摘・#1083）で
+        # version="" は load_rows の schema 検証で
         # 全 5 件が除外されるため、レコード不足として判定不能になる。
         self.assertIn("レコード不足", result["reason"])
 
@@ -333,7 +333,7 @@ class CompareModeTests(unittest.TestCase):
         after_rows, _ = compare_ab.load_rows(after_path)
         result = compare_ab.compare_mode(before_rows, after_rows, "fresh")
         self.assertEqual(result["status"], "undeterminable")
-        # version=None は load_rows の schema 検証（Review 指摘・#1083）で
+        # version=None は load_rows の schema 検証で
         # 全 5 件が除外されるため、レコード不足として判定不能になる。
         self.assertIn("レコード不足", result["reason"])
 
@@ -468,7 +468,7 @@ class MainCliTests(unittest.TestCase):
     def test_main_returns_nonzero_when_input_has_invalid_line_even_with_enough_valid_rows(
         self,
     ):
-        """Review 指摘（#1083）: 破損・切り詰められた外部 JSONL でも、各
+        """破損・切り詰められた外部 JSONL でも、各
         mode 5 件以上の正常行が残っていれば `main` が exit 0・性能値を返す
         fail-open の回帰防止。不正行が 1 行でもあれば、正常行が十分でも
         判定不能として非 0 終了する。

@@ -309,7 +309,7 @@ class JudgeInferAbTest(unittest.TestCase):
 
     def test_blank_lines_only_are_still_permitted(self):
         """空行のみ（データを持たない行）は従来どおり読み飛ばしてよく、
-        malformed 判定の対象にはしない（P0 是正が空行除外の既存挙動まで
+        malformed 判定の対象にはしない（空行除外の既存挙動まで
         破壊していないことの確認）。"""
         with tempfile.TemporaryDirectory() as tdir:
             before_path = os.path.join(tdir, "before.jsonl")
