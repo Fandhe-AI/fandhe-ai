@@ -2,8 +2,8 @@
 // 同じモジュール構成を踏襲する Metal 対応版）。
 //
 // 意味論: out = (x - mean(x, axis=-1)) * rsqrt(var(x, axis=-1) + eps) * w + b
-// （has_weight == 0 の場合は w への乗算を、has_bias == 0 の場合は b への
-// 加算をそれぞれスキップ）。分散は biased（÷N。`E[x^2]-mean^2` ではなく
+// （has_weight == 0 の場合は w = 1、has_bias == 0 の場合は b = 0 として
+// 計算する）。分散は biased（÷N。`E[x^2]-mean^2` ではなく
 // 二パス `Sigma(x-mean)^2/N` で計算する。`docs/norm-ops-design.md`）。
 //
 // FMA 契約: `affine`（`x̂·w+b`）は CPU 参照実装（`crates/backend-cpu/src/
@@ -16,8 +16,7 @@
 // subnormal を flush-to-zero しうるため。下記パス 3 コメント「affine
 // を round-to-odd で計算する理由」参照）。かといって「soft-f64（`f64`
 // 53bit 仮数）へ widen して `mul`＋`add` してから `narrow` で `f32` へ
-// 戻す」素朴な二段階丸めも**単一丸めの FMA と一致しない**（PR #1671
-// codex-review 指摘・イシュー #1596: `xhat=31/16`・
+// 戻す」素朴な二段階丸めも**単一丸めの FMA と一致しない**（`xhat=31/16`・
 // `weight=f32::from_bits(0x7f042108)`・`bias=-1` のような、積の指数と
 // 加数の指数が大きく乖離する入力で、`f64` への丸め〈1 回目〉が
 // `f32` の桁の決定に必要な情報を握り潰し、続く `narrow`〈2 回目〉が
@@ -44,51 +43,47 @@
 // （REQ-2 統一複合判定〈相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満〉
 // の範囲で一致させる。bit-exact 契約ではない）。
 //
-// **数値方式（soft-f64 経由の全面再設計。PR #1671 codex-review 指摘への
-// 是正・イシュー #1596）**: 当初実装（行の 2 の冪スケール `row_scale`
-// によるリスケール総和 + Neumaier 補償和 + scale/ssq 分散）は、次の
-// 2 系統の反例で数値契約を満たせないことが判明した:
+// **数値方式**: 行の 2 の冪スケールによるリスケール総和 + Neumaier
+// 補償和 + scale/ssq 分散という `f32` ベースの方式は、次の 2 系統の
+// 反例で数値契約を満たせないため採らない:
 //
-// 1. **行スケール除算での微小値消失**: `row_scale` は行の `maxabs`
-//    （または `eps` 側疑似要素）の大きい方から選ぶ 2 の冪だが、同じ行に
+// 1. **行スケール除算での微小値消失**: 行スケールを行の `maxabs`
+//    （または `eps` 側疑似要素）の大きい方から 2 の冪で選ぶと、同じ行に
 //    「巨大な値」と「小さいが非ゼロな寄与を持つ値」が混在する場合
-//    （例 `x=[1e38,-1e38,1e-4,-1e-4]`）、小さい要素の比
-//    `x_i/row_scale` が `f32` の正規化下限を割り込む subnormal になり、
-//    Apple GPU 実機の flush-to-zero（FTZ）で消える。`weight` の乗算
-//    順序を適応的に選ぶ工夫（是正前の実装）は `xhat` 自体を計算した
-//    **後**の話であり、この「`ratio` 計算の時点」での消失には無力
-//    だった。
-// 2. **正規化係数の丸め誤差が affine の相殺で増幅される**: 分散の
-//    scale/ssq 状態 `(scale, ssq, comp)` は `f64` 相当の精度を保持
-//    していたが、`norm = 1/sqrt((ssq+comp)*inv_n)` の 1 行で単一
-//    `f32` へ丸めてから `sqrt`／逆数を取っていたため、この時点で
-//    `f64` 相当の精度が失われていた。`weight` が極端に大きく `bias`
-//    がほぼ相殺する行（例 `weight=1e8, bias≈-weight*sqrt(1.5)`）では、
+//    （例 `x=[1e38,-1e38,1e-4,-1e-4]`）、小さい要素を行スケールで
+//    割った比が `f32` の正規化下限を割り込む subnormal になり、
+//    Apple GPU 実機の flush-to-zero（FTZ）で消える。
+// 2. **正規化係数の丸め誤差が affine の相殺で増幅される**: 分散を
+//    `f64` 相当の精度で保持しても、正規化係数を単一 `f32` へ丸めてから
+//    `sqrt`／逆数を取るとその時点で `f64` 相当の精度が失われる。`weight`
+//    が極端に大きく `bias` がほぼ相殺する行
+//    （例 `weight=1e8, bias≈-weight*sqrt(1.5)`）では、
 //    この 1 ULP 未満の差が `weight` 倍に増幅され CPU（`f64` で `mean`・
 //    `var`・`rstd` を保持してから 1 回だけ `f32` へ丸める）との差が
-//    数値契約を超えた。
+//    数値契約を超える。
 //
 // 両方とも根本原因は同じ: **`f32` の限られた指数範囲・仮数精度に収まる
-// よう値をリスケールする**という当初のアプローチ自体が、リスケール後の
-// 値がさらに `f32` の範囲外（微小値の消失）や精度不足（丸め誤差の
+// よう値をリスケールする**アプローチ自体が、リスケール後の値が
+// さらに `f32` の範囲外（微小値の消失）や精度不足（丸め誤差の
 // 増幅）を引き起こす二次被害を生む。この問題は「もっと工夫したリ
 // スケール」では解消せず、**`f32` の範囲・精度そのものに依存しない
-// 計算方式**が必要だった。
+// 計算方式**が必要になる。
 //
 // **採用した設計**: MSL は `double` 型非対応だが、64bit 整数
 // （`ulong`／`long`）による **IEEE 754 binary64 のソフトウェア
 // エミュレーション**（`gemm.metal::bias_f64_*`〈イシュー #1566・
 // PR #1659〉と同じ手法を本ファイル独自に拡張）で `widen`（`f32→f64`）・
-// `add`／`sub`・`mul`・Newton-Raphson 法による `recip`／`rsqrt`
-// （除算命令を使わず `mul`／`add` のみで構成）・`narrow`（`f64→f32`）を
+// `add`／`add_ro`（round-to-odd）／`sub`・`mul`・`div`（正しく丸めた
+// 除算）・Newton-Raphson 法による `recip`／`rsqrt`（種だけ `f32` の除算・
+// `sqrt` で求め、反復は `mul`／`sub` のみで構成）・`narrow`（`f64→f32`）を
 // 実装し、**CPU 参照実装と同じアルゴリズム構造**（`mean`／`var`／
 // `rstd` を `f64` 相当の精度で保持し、`xhat = (x-mean)*rstd` を確定
 // した後に 1 回だけ `f32` へ丸める）を Metal 上で再現する。`f64` は
 // `f32` の全域（正規化数・subnormal を問わず）を正規化数として表現
 // できる指数範囲を持つため（`f32` の subnormal 最小値 `2^-149` の平方
 // でも `2^-298` は `f64` の表現範囲〈最小 subnormal `2^-1074`〉に
-// 楽々収まる）、`row_scale` のようなリスケールが一切不要になり、
-// 上記 2 系統の反例はどちらも構造的に解消する（`x` の値がどれほど
+// 楽々収まる）、行スケールのようなリスケールが一切不要になり、
+// 上記 2 系統の反例はどちらも構造的に起きない（`x` の値がどれほど
 // 巨大・微小でも、二乗しても `f64` の指数範囲内に収まるため）。
 //
 // **Newton-Raphson の精度契約**: `recip`／`rsqrt` は「最近接偶数丸め」
@@ -113,22 +108,20 @@
 // （`recip`／`rsqrt`）をユニットテスト（Linux 実行可能）で網羅検証
 // する。本ファイルを変更した場合は同モジュールも追従させること。
 // `mean`／`var` は `div_f64_bits`／`ln_f64_div`（正しく丸めた除算）で
-// 求める（codex-review 指摘の再設計。PR #1671・イシュー #1596。
-// Newton 近似逆数との積 `sum * recip(hidden)` は一様行等の割り切れる
-// ケースで 1 ULP 誤差が悪化するため用いない）。
+// 求める（Newton 近似逆数との積 `sum * recip(hidden)` は一様行等の
+// 割り切れるケースで 1 ULP 誤差が悪化するため用いない）。
 //
 // **縮約精度契約との関係**（`.claude/rules/coding-rust.md`「正規化統計の
 // 二乗和」節）: 同節は Metal の `f64` 相当実装形として Neumaier 補償和 +
-// scale/ssq 方式を挙げているが、本ファイルは上記の理由からより精度の
-// 高い soft-f64 方式を採用する（同節が禁止しているわけではなく、
-// 「`f64` 相当の精度を保つ」という契約自体は本方式でも満たす。むしろ
-// 補償和方式では満たせなかった反例が本方式で解消する）。
+// scale/ssq 方式と soft-f64 方式の両方を認めており、本ファイルは上記の
+// 理由から soft-f64 方式を使う（上記 2 系統の反例で補償和方式は
+// 数値契約を満たせず、本方式ではどちらも起きない）。
 //
 // **総和の順序について**: 本カーネルは 32 レーン SIMD 並列 + butterfly
 // reduction で総和する（下記）。CPU 参照実装は行内を逐次（index 順）に
 // 加算するため、加算順序は一致しない。`f64` 相当（52bit 精度）の
 // 加算は非結合性の影響が極めて小さく（各加算ステップの丸め誤差は
-// 少なくとも `2^-52` 相対）、REQ-2 統一複合判定（相対誤差 1e-3 未満
+// 高々 `2^-52` 相対）、REQ-2 統一複合判定（相対誤差 1e-3 未満
 // または絶対誤差 1e-5 未満）の範囲内では順序差は無視できる
 // （CUDA 実装〈`kernels_layer_norm.rs`〉も `double` を使うが warp
 // butterfly reduction で加算順序が CPU と異なり、同じ前提で運用
@@ -139,9 +132,7 @@
 // **平均計算で Welford を採用しない理由**: Welford オンライン平均
 // （`mean_k = mean_{k-1} + (x_k-mean_{k-1})/k`）は各更新値を毎回
 // `f32` へ丸めるため、`f64` 相当の soft-f64 総和よりも精度が劣る
-// （当初この問題に対処するため Welford を試したが `f32` 丸め誤差が
-// 残存する経緯があった。soft-f64 化によりこの制約自体が解消したため
-// 単純な総和で十分）。
+// （soft-f64 の総和なら単純な総和で十分）。
 //
 // 1 threadgroup = 1 simdgroup（32 スレッド）固定・persistent threadgroup
 // 方式（`for (row = tg_id; row < rows; row += grid_size)`）・reduction は
@@ -150,8 +141,7 @@
 // と整合）。
 //
 // **rmsnorm.metal との差分**: 常に「3 パス」（device メモリを再読。
-// threadgroup memory 不使用。旧実装の `row_scale` 算出パスは不要に
-// なったため 4 パス→3 パスへ削減）とし、`rmsnorm_f32_onepass` に相当
+// threadgroup memory 不使用）とし、`rmsnorm_f32_onepass` に相当
 // する threadgroup memory キャッシュ経路は持たない。性能上の onepass
 // 化は後続課題として `docs/norm-ops-design.md` に記録する。
 //
@@ -326,9 +316,9 @@ inline ulong ln_f64_add(ulong a, ulong b) {
     return sa | (exp_field << 52) | (m & LN_F64_FRAC_MASK);
 }
 
-// `f64 + f64` を **round-to-odd**（RO）で丸めた版（PR #1671 codex-review
-// 指摘・イシュー #1596 是正: affine `x̂·w+b` の二重丸め回避。冒頭コメント
-// 「FMA 契約」参照）。[`ln_f64_add`] とは丸め規則のみが異なる姉妹関数
+// `f64 + f64` を **round-to-odd**（RO）で丸めた版（affine `x̂·w+b` の
+// 二重丸め回避用。冒頭コメント「FMA 契約」参照）。[`ln_f64_add`] とは
+// 丸め規則のみが異なる姉妹関数
 // （逐語複製。共通化すると分岐が増え可読性が落ちるため意図的に複製する。
 // `soft_f64::add_f64_bits_round_to_odd` の逐語移植——数学的根拠
 // 〈Boldo–Melquiond の round-to-odd 二重丸め定理〉は同関数の doc comment
@@ -693,8 +683,7 @@ inline void ln_f64_div64_wide(ulong hi, ulong lo, ulong d, thread ulong &quotien
 // `sum * recip(hidden)`（Newton 近似逆数との積）ではなく本関数の
 // **正しく丸めた除算**で求めることで、一様行（例 `x=[1e30f32;49]`）
 // のような「割り切れる」ケースで Newton 近似特有の 1 ULP 誤差が
-// 悪化するのを防ぐ（PR #1671 codex-review・Cursor Bugbot 指摘。
-// イシュー #1596）。アルゴリズムのコメントは `soft_f64::div_f64_bits`
+// 悪化するのを防ぐ。アルゴリズムのコメントは `soft_f64::div_f64_bits`
 // を参照（本関数は逐語移植のため二重に説明しない）。
 inline ulong ln_f64_div(ulong a, ulong b) {
     ulong sa = a & LN_F64_SIGN;
@@ -845,11 +834,10 @@ inline LnReducedSeed ln_f64_extract_reduced_and_exp(ulong x_bits, bool want_sqrt
 // `f64` の逆数 `1/x` を Newton-Raphson（`y_{n+1} = y_n*(2 - x*y_n)`）で
 // 求める（`x` は本カーネルの用途上〈`hidden` 由来〉常に有限・正の値。
 // `soft_f64::recip_newton_f64_bits` の逐語移植）。**`mean`／`var` の
-// 計算では現在使わない**（PR #1671 是正: Newton 近似逆数との積は
-// 一様行で 1 ULP 誤差が悪化するため `ln_f64_div`〈正しく丸めた除算〉へ
-// 置き換えた。イシュー #1596）。ホスト側 `recip_newton_f64_bits` と
-// 1 対 1 対応する soft-f64 プリミティブとして、収束精度の回帰テスト
-// （`soft_f64::tests::recip_newton_converges_for_hidden_range`）と
+// 計算では使わない**（Newton 近似逆数との積は一様行で 1 ULP 誤差が
+// 悪化するため、`ln_f64_div`〈正しく丸めた除算〉で求める）。ホスト側
+// `recip_newton_f64_bits` と 1 対 1 対応する soft-f64 プリミティブとして、
+// 収束精度の回帰テスト（`soft_f64::tests::recip_newton_converges_for_hidden_range`）と
 // ともに残置する（他ファイルの未使用だが残置されている診断・将来用
 // 関数群と同じ方針。`context.rs::BatchGpuTimestamps` 等）。
 inline ulong ln_f64_recip_newton(ulong x) {
@@ -973,8 +961,7 @@ kernel void layer_norm_f32(
         // 2 つの罠がある。
         //
         // 罠 1（平坦な `float` の `fma()` を使わない理由。GPU の
-        // subnormal flush-to-zero 対策。codex-review 指摘・PR #1671
-        // スレッド 1 件目の反例で実機実測により発覚）: `xhat`
+        // subnormal flush-to-zero 対策）: `xhat`
         // （`f32` へ丸めた直後の値）自体が `f32` の subnormal に
         // なりうる（`dev`・`rstd` の値域次第。例
         // `x=[1e38,-1e38,1e-4,-1e-4]` の小さい要素）。この `xhat` を
@@ -986,11 +973,10 @@ kernel void layer_norm_f32(
         //
         // 罠 2（soft-f64 の素朴な二段階丸め——`mul`＋`ln_f64_add`（最近接
         // 偶数丸め）で `f64` へ丸めてから `ln_f64_narrow` で `f32` へ
-        // 丸める——では単一丸めの FMA と一致しない。codex-review 指摘・
-        // PR #1671 スレッド 2 件目の反例。イシュー #1596）: 罠 1 対策
+        // 丸める——では単一丸めの FMA と一致しない）: 罠 1 対策
         // として `xhat`・`wv`・`bv` を soft-f64 へ widen し直し `mul`＋
-        // `add` で affine を計算する方針自体は正しいが、当初の実装は
-        // `add` に通常の最近接偶数丸め `ln_f64_add` を使っていた。
+        // `add` で affine を計算しても、`add` に通常の最近接偶数丸め
+        // `ln_f64_add` を使うと一致しない。
         // `xhat=31/16`・`weight=f32::from_bits(0x7f042108)`・
         // `bias=-1` のように積と加数の指数が大きく乖離する入力では、
         // `ln_f64_add` の `f64`（53bit）への丸めが `f32`（24bit）の
@@ -1002,7 +988,7 @@ kernel void layer_norm_f32(
         //
         // 対策（両方の罠を同時に回避）: `xhat`・`wv`・`bv` を soft-f64
         // へ widen し直し（subnormal を経由しても flush されない 64bit
-        // 整数演算のみで構成——罠 1 の対策は不変）、積は `ln_f64_mul`
+        // 整数演算のみで構成——罠 1 も回避する）、積は `ln_f64_mul`
         // （`f32` 同士の積は仮数 48bit 以内に収まり `f64` の 53bit 仮数へ
         // 丸め無しで厳密表現できるため、この段は丸め無しの厳密演算）、
         // 和は通常の `ln_f64_add` ではなく**round-to-odd 丸め加算
