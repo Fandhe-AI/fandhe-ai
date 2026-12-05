@@ -1508,9 +1508,20 @@ pub(super) fn embedding_backward_host(
     let total = vocab.checked_mul(dim).ok_or(BackendError::ShapeMismatch(
         ShapeError::ElementCountOverflow,
     ))?;
+    // f32 出力と f64 蓄積の双方が isize::MAX バイト以下であること（超過は確保 panic になる）。
+    let bytes_ok = total
+        .checked_mul(std::mem::size_of::<f64>())
+        .is_some_and(|b| b <= isize::MAX as usize);
+    if !bytes_ok {
+        return Err(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ));
+    }
     let idx = index.host_slice();
-    let mut rows = Vec::with_capacity(n);
+    // dim == 0 では n が任意に大きくなりうるため、行バッファは dim > 0 のときだけ確保する。
+    let mut rows = Vec::new();
     if dim > 0 {
+        rows.reserve(n);
         for row in idx.chunks_exact(dim) {
             let first = row[0];
             if first < 0 || (first as usize) >= vocab {

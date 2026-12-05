@@ -200,6 +200,25 @@ fn errors_do_not_panic() {
     ));
 }
 
+#[test]
+fn degenerate_huge_shapes_do_not_panic() {
+    let ops = CpuBackendOps::new();
+    // dim=0・n=usize::MAX の空入力でも行バッファ確保で panic しない。
+    let idx = Tensor::<i32>::new(vec![], &[usize::MAX, 0]).unwrap();
+    let g = Tensor::<f32>::new(vec![], &[usize::MAX, 0]).unwrap();
+    let out = ops.embedding_backward(&idx, &g, 4, None).unwrap();
+    assert_eq!(out.shape(), &[4, 0]);
+    // 要素数は収まるがバイト数が isize::MAX を超える形状は型付きエラー。
+    let idx = Tensor::<i32>::new(vec![], &[0, 1]).unwrap();
+    let g = Tensor::<f32>::new(vec![], &[0, 1]).unwrap();
+    assert!(matches!(
+        ops.embedding_backward(&idx, &g, usize::MAX, None),
+        Err(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow
+        ))
+    ));
+}
+
 fn tape_grad(
     tape: &Tape,
     w: &[f32],
