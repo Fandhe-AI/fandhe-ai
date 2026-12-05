@@ -330,19 +330,19 @@ impl MetalElementwise {
         b: &[f32],
         plan: &BroadcastBinaryPlan,
     ) -> Result<Vec<f32>, MetalError> {
-        if a.len() != plan.a_len || b.len() != plan.b_len {
+        if a.len() != plan.a_len() || b.len() != plan.b_len() {
             return Err(MetalError::InvalidElementwiseShape {
                 detail: format!(
                     "broadcast length mismatch: a_len={}, b_len={}, plan=({}, {})",
                     a.len(),
                     b.len(),
-                    plan.a_len,
-                    plan.b_len
+                    plan.a_len(),
+                    plan.b_len()
                 ),
             });
         }
-        validate_elementwise_len(plan.numel)?;
-        if plan.numel == 0 {
+        validate_elementwise_len(plan.numel())?;
+        if plan.numel() == 0 {
             return Ok(Vec::new());
         }
         let pipeline = match op {
@@ -351,7 +351,7 @@ impl MetalElementwise {
         };
         let a_buf = MetalBuffer::new_with_data(ctx, a)?;
         let b_buf = MetalBuffer::new_with_data(ctx, b)?;
-        let out_buf = MetalBuffer::alloc_uninit_pooled(ctx, plan.numel)?;
+        let out_buf = MetalBuffer::alloc_uninit_pooled(ctx, plan.numel())?;
         ctx.dispatch_sync(|encoder| {
             encode_broadcast_dispatch(encoder, pipeline, &a_buf, &b_buf, &out_buf, plan);
         })?;
@@ -749,12 +749,12 @@ fn encode_broadcast_dispatch(
     crate::encoder_args::set_buffer_arg(encoder, a_buf.raw(), 0);
     crate::encoder_args::set_buffer_arg(encoder, b_buf.raw(), 1);
     crate::encoder_args::set_buffer_arg(encoder, out_buf.raw(), 2);
-    crate::encoder_args::set_u32_arg(encoder, plan.numel as u32, 3);
-    crate::encoder_args::set_u32_arg(encoder, plan.rank as u32, 4);
+    crate::encoder_args::set_u32_arg(encoder, plan.numel() as u32, 3);
+    crate::encoder_args::set_u32_arg(encoder, plan.rank() as u32, 4);
     for (arr, index) in [
-        (&plan.out_shape, 5usize),
-        (&plan.a_strides, 6),
-        (&plan.b_strides, 7),
+        (plan.out_shape(), 5usize),
+        (plan.a_strides(), 6),
+        (plan.b_strides(), 7),
     ] {
         // SAFETY: `setBytes_length_atIndex` は指定バイト数を即座に複製する。`arr` は
         // 本呼び出し中生存し、長さは `[u32; 8]` のバイト数と一致する
@@ -767,7 +767,7 @@ fn encode_broadcast_dispatch(
             );
         }
     }
-    let (threadgroups, threads_per_tg) = ew_dispatch_sizes(plan.numel as u32);
+    let (threadgroups, threads_per_tg) = ew_dispatch_sizes(plan.numel() as u32);
     encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
 }
 

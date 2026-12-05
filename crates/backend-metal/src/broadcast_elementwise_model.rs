@@ -18,17 +18,54 @@ pub enum BcastOp {
 }
 
 /// 検証済みの起動パラメータ。配列は先頭 `rank` 要素のみ有効（残りは 1／0）。
+///
+/// フィールドは非公開で、[`plan_broadcast_binary`] 以外から生成・改変できない
+/// （公開フィールドだと stride を書き換えて検証をすり抜け、GPU の範囲外読み出しや
+/// ホストモデルの panic を起こせるため。REQ-8 境界検査）。不変条件: `rank` は
+/// `1..=BCAST_MAX_RANK`、`out_shape` の積が `numel`、各入力の最大参照位置は
+/// `a_len`／`b_len` 未満。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BroadcastBinaryPlan {
-    pub numel: usize,
-    pub rank: usize,
-    pub out_shape: [u32; BCAST_MAX_RANK],
+    numel: usize,
+    rank: usize,
+    out_shape: [u32; BCAST_MAX_RANK],
     /// 各入力の broadcast stride（要素単位。大きさ 1 の軸と欠けた軸は 0）。
-    pub a_strides: [u32; BCAST_MAX_RANK],
-    pub b_strides: [u32; BCAST_MAX_RANK],
+    a_strides: [u32; BCAST_MAX_RANK],
+    b_strides: [u32; BCAST_MAX_RANK],
     /// 各入力の要素数（呼び出し側が渡すスライス長の検査に使う）。
-    pub a_len: usize,
-    pub b_len: usize,
+    a_len: usize,
+    b_len: usize,
+}
+
+impl BroadcastBinaryPlan {
+    /// 出力の要素数。
+    pub fn numel(&self) -> usize {
+        self.numel
+    }
+    /// 出力の rank（`1..=BCAST_MAX_RANK`）。
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+    /// 出力 shape（先頭 `rank` 要素が有効）。
+    pub fn out_shape(&self) -> &[u32; BCAST_MAX_RANK] {
+        &self.out_shape
+    }
+    /// 入力 a の broadcast stride。
+    pub fn a_strides(&self) -> &[u32; BCAST_MAX_RANK] {
+        &self.a_strides
+    }
+    /// 入力 b の broadcast stride。
+    pub fn b_strides(&self) -> &[u32; BCAST_MAX_RANK] {
+        &self.b_strides
+    }
+    /// 入力 a の要素数。
+    pub fn a_len(&self) -> usize {
+        self.a_len
+    }
+    /// 入力 b の要素数。
+    pub fn b_len(&self) -> usize {
+        self.b_len
+    }
 }
 
 /// 右寄せした 1 入力の broadcast stride と要素数。`None` は broadcast 不能・u32 超過。
@@ -191,5 +228,31 @@ mod tests {
     fn rejects_len_mismatch() {
         let plan = plan_broadcast_binary(&[2, 3], &[3]).unwrap();
         assert!(broadcast_binary_host_model(BcastOp::Add, &[0.0; 5], &[0.0; 3], &plan).is_none());
+    }
+
+    /// 計画は `plan_broadcast_binary` からしか作れず、最大参照位置が常に入力長未満であること
+    /// （フィールド非公開化の回帰。rank 超過・ゼロ shape は計画自体を拒否する）。
+    #[test]
+    fn plan_offsets_stay_within_input_lengths() {
+        let shapes: [&[usize]; 7] = [&[2], &[1], &[3, 1], &[1, 4], &[2, 3, 4], &[4], &[0]];
+        for a in shapes {
+            for b in shapes {
+                let Some(p) = plan_broadcast_binary(a, b) else {
+                    continue;
+                };
+                assert!((1..=BCAST_MAX_RANK).contains(&p.rank()));
+                let (mut ma, mut mb) = (0u64, 0u64);
+                for d in 0..p.rank() {
+                    let ext = u64::from(p.out_shape()[d]).saturating_sub(1);
+                    ma += ext * u64::from(p.a_strides()[d]);
+                    mb += ext * u64::from(p.b_strides()[d]);
+                }
+                if p.numel() > 0 {
+                    assert!(ma < p.a_len() as u64 && mb < p.b_len() as u64);
+                }
+            }
+        }
+        assert!(plan_broadcast_binary(&[1; BCAST_MAX_RANK + 1], &[1]).is_none());
+        assert!(plan_broadcast_binary(&[], &[]).is_none());
     }
 }
