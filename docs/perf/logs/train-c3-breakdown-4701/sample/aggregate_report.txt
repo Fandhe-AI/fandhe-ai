@@ -1,0 +1,819 @@
+# sample_after_cpu_1.txt.gz
+自己検査: top-of-stack 表 94 行・不一致 0 行
+全スレッドの標本: 82489（スレッド 11）
+busy 標本（全スレッド・待機を除く）: 18127（除外した待機標本 64362）
+  gemm(cpu)                 7959  43.9%
+  contiguous                 999  5.5%
+  im2col/col2im             1145  6.3%
+  memmove/bzero/memset      2034  11.2%
+  elementwise(cpu)          2336  12.9%
+  alloc                     1507  8.3%
+  Tensor::get                  0  0.0%
+  iokit                        0  0.0%
+  other                     2147  11.8%
+  other の上位:
+       739  <&backend_cpu::reduction::axis_reduce<<f32>::max>::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_  (c3_train_breakdown)
+       186  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+       149  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+       125  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+       103  _tlv_get_addr  (libdyld.dylib)
+       101  mach_absolute_time  (libsystem_kernel.dylib)
+        91  DYLD-STUB$$memcpy  (c3_train_breakdown)
+        86  backend_cpu::gather_scatter::scatter::{closure#0}  (c3_train_breakdown)
+        79  backend_cpu::gather_scatter::scatter::{closure#1}  (c3_train_breakdown)
+        71  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        55  __rustc::__rdl_alloc_zeroed  (c3_train_breakdown)
+        45  __ulock_wake  (libsystem_kernel.dylib)
+
+メインスレッド: 7499 標本（うち待機の葉 2269・busy 5230）
+  contiguous（葉）: 999（13.3%）・うち Tensor<f32> 934（12.5%）
+  葉の上位:
+      2266   30.2%  __psynch_cvwait  (libsystem_kernel.dylib)
+      1198   16.0%  backend_cpu::elementwise::binary_elementwise  (c3_train_breakdown)
+       934   12.5%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       573    7.6%  backend_cpu::im2col::im2col  (c3_train_breakdown)
+       572    7.6%  backend_cpu::im2col::col2im  (c3_train_breakdown)
+       190    2.5%  _xzm_malloc_tc  (libsystem_malloc.dylib)
+       186    2.5%  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+       174    2.3%  _xzm_free_tc  (libsystem_malloc.dylib)
+       149    2.0%  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+       134    1.8%  _malloc_zone_calloc  (libsystem_malloc.dylib)
+       125    1.7%  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+       122    1.6%  _free  (libsystem_malloc.dylib)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+       684  backward -            autodiff::grad::vjp
+       249  forward  -            <autodiff::var::Var>::conv1d
+        65  forward  -            <autodiff::var::Var>::embedding
+         1  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 0（0.0%）
+  materialize_fallible（包含・Var::max 配下）: 617（8.2%）
+       617  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 1181（15.7%）
+       871  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       310  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 85（1.1%）
+        18  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_batch_axes_f64 ← autodiff::grad::vjp
+        17  ← autodiff::eval::dense_vec ← autodiff::grad::extremum_first_match_vjp ← autodiff::grad::vjp
+        17  ← autodiff::eval::dense_vec ← autodiff::eval::add ← autodiff::backward::accumulate
+        16  ← autodiff::eval::dense_vec ← autodiff::eval::reduce_bias_grad_rows ← autodiff::grad::vjp
+         8  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_to_shape ← autodiff::grad::vjp
+         4  ← <alloc::vec::Vec<&mut [f32]> as alloc::vec::spec_from_iter_n ← backend_cpu::gemm_blis::split_c_into_jobs ← backend_cpu::gemm_blis::dispatch_two_d_dynamic
+         3  ← <alloc::vec::Vec<&mut [f32]> as alloc::vec::spec_from_iter_n ← backend_cpu::gemm_blis::split_c_into_jobs ← backend_cpu::gemm_blis::gemm_blis_two_d_dynamic_region::<bac
+         1  ← <alloc::raw_vec::RawVecInner>::finish_grow ← <alloc::raw_vec::RawVec<backend_cpu::gemm_blis::partition::T ← backend_cpu::gemm_blis::partition::tile_grid
+
+# sample_after_cpu_2.txt.gz
+自己検査: top-of-stack 表 95 行・不一致 0 行
+全スレッドの標本: 82379（スレッド 11）
+busy 標本（全スレッド・待機を除く）: 18342（除外した待機標本 64037）
+  gemm(cpu)                 8115  44.2%
+  contiguous                1020  5.6%
+  im2col/col2im             1115  6.1%
+  memmove/bzero/memset      2076  11.3%
+  elementwise(cpu)          2450  13.4%
+  alloc                     1519  8.3%
+  Tensor::get                  0  0.0%
+  iokit                        0  0.0%
+  other                     2047  11.2%
+  other の上位:
+       722  <&backend_cpu::reduction::axis_reduce<<f32>::max>::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_  (c3_train_breakdown)
+       192  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+       116  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+       107  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+       100  _tlv_get_addr  (libdyld.dylib)
+        92  mach_absolute_time  (libsystem_kernel.dylib)
+        88  DYLD-STUB$$memcpy  (c3_train_breakdown)
+        82  backend_cpu::gather_scatter::scatter::{closure#1}  (c3_train_breakdown)
+        78  backend_cpu::gather_scatter::scatter::{closure#0}  (c3_train_breakdown)
+        76  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        39  __ulock_wake  (libsystem_kernel.dylib)
+        34  __rustc::__rdl_alloc_zeroed  (c3_train_breakdown)
+
+メインスレッド: 7489 標本（うち待機の葉 2336・busy 5153）
+  contiguous（葉）: 1020（13.6%）・うち Tensor<f32> 954（12.7%）
+  葉の上位:
+      2336   31.2%  __psynch_cvwait  (libsystem_kernel.dylib)
+      1193   15.9%  backend_cpu::elementwise::binary_elementwise  (c3_train_breakdown)
+       954   12.7%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       559    7.5%  backend_cpu::im2col::im2col  (c3_train_breakdown)
+       556    7.4%  backend_cpu::im2col::col2im  (c3_train_breakdown)
+       201    2.7%  _xzm_free_tc  (libsystem_malloc.dylib)
+       192    2.6%  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+       175    2.3%  _xzm_malloc_tc  (libsystem_malloc.dylib)
+       127    1.7%  _free  (libsystem_malloc.dylib)
+       116    1.5%  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+       113    1.5%  _malloc_zone_calloc  (libsystem_malloc.dylib)
+       107    1.4%  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+       698  backward -            autodiff::grad::vjp
+       252  forward  -            <autodiff::var::Var>::conv1d
+        66  forward  -            <autodiff::var::Var>::embedding
+         4  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 0（0.0%）
+  materialize_fallible（包含・Var::max 配下）: 611（8.2%）
+       611  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 1151（15.4%）
+       861  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       290  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 92（1.2%）
+        23  ← autodiff::eval::dense_vec ← autodiff::grad::extremum_first_match_vjp ← autodiff::grad::vjp
+        19  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_batch_axes_f64 ← autodiff::grad::vjp
+        15  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_to_shape ← autodiff::grad::vjp
+        15  ← autodiff::eval::dense_vec ← autodiff::eval::reduce_bias_grad_rows ← autodiff::grad::vjp
+        14  ← autodiff::eval::dense_vec ← autodiff::eval::add ← autodiff::backward::accumulate
+         4  ← <alloc::vec::Vec<&mut [f32]> as alloc::vec::spec_from_iter_n ← backend_cpu::gemm_blis::split_c_into_jobs ← backend_cpu::gemm_blis::dispatch_two_d_dynamic
+         2  ← <alloc::vec::Vec<&mut [f32]> as alloc::vec::spec_from_iter_n ← backend_cpu::gemm_blis::split_c_into_jobs ← backend_cpu::gemm_blis::gemm_blis_two_d_dynamic_region::<bac
+
+# sample_after_cpu_3.txt.gz
+自己検査: top-of-stack 表 92 行・不一致 0 行
+全スレッドの標本: 82544（スレッド 11）
+busy 標本（全スレッド・待機を除く）: 18381（除外した待機標本 64163）
+  gemm(cpu)                 8063  43.9%
+  contiguous                1018  5.5%
+  im2col/col2im             1126  6.1%
+  memmove/bzero/memset      2141  11.6%
+  elementwise(cpu)          2348  12.8%
+  alloc                     1549  8.4%
+  Tensor::get                  0  0.0%
+  iokit                        0  0.0%
+  other                     2136  11.6%
+  other の上位:
+       732  <&backend_cpu::reduction::axis_reduce<<f32>::max>::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_  (c3_train_breakdown)
+       196  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+       126  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+       113  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+       105  mach_absolute_time  (libsystem_kernel.dylib)
+       101  backend_cpu::gather_scatter::scatter::{closure#0}  (c3_train_breakdown)
+        98  DYLD-STUB$$memcpy  (c3_train_breakdown)
+        94  _tlv_get_addr  (libdyld.dylib)
+        82  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        59  backend_cpu::gather_scatter::scatter::{closure#1}  (c3_train_breakdown)
+        46  __ulock_wake  (libsystem_kernel.dylib)
+        33  __rustc::__rdl_alloc_zeroed  (c3_train_breakdown)
+
+メインスレッド: 7504 標本（うち待機の葉 2318・busy 5186）
+  contiguous（葉）: 1018（13.6%）・うち Tensor<f32> 948（12.6%）
+  葉の上位:
+      2316   30.9%  __psynch_cvwait  (libsystem_kernel.dylib)
+      1212   16.2%  backend_cpu::elementwise::binary_elementwise  (c3_train_breakdown)
+       948   12.6%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       565    7.5%  backend_cpu::im2col::im2col  (c3_train_breakdown)
+       561    7.5%  backend_cpu::im2col::col2im  (c3_train_breakdown)
+       199    2.7%  _xzm_free_tc  (libsystem_malloc.dylib)
+       196    2.6%  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+       162    2.2%  _xzm_malloc_tc  (libsystem_malloc.dylib)
+       133    1.8%  _malloc_zone_calloc  (libsystem_malloc.dylib)
+       126    1.7%  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+       116    1.5%  _free  (libsystem_malloc.dylib)
+       113    1.5%  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+       688  backward -            autodiff::grad::vjp
+       258  forward  -            <autodiff::var::Var>::conv1d
+        70  forward  -            <autodiff::var::Var>::embedding
+         2  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 0（0.0%）
+  materialize_fallible（包含・Var::max 配下）: 615（8.2%）
+       615  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 1155（15.4%）
+       866  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       289  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 92（1.2%）
+        23  ← autodiff::eval::dense_vec ← autodiff::grad::extremum_first_match_vjp ← autodiff::grad::vjp
+        17  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_batch_axes_f64 ← autodiff::grad::vjp
+        17  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_to_shape ← autodiff::grad::vjp
+        16  ← autodiff::eval::dense_vec ← autodiff::eval::reduce_bias_grad_rows ← autodiff::grad::vjp
+        12  ← autodiff::eval::dense_vec ← autodiff::eval::add ← autodiff::backward::accumulate
+         4  ← <alloc::vec::Vec<&mut [f32]> as alloc::vec::spec_from_iter_n ← backend_cpu::gemm_blis::split_c_into_jobs ← backend_cpu::gemm_blis::dispatch_two_d_dynamic
+         2  ← <alloc::vec::Vec<&mut [f32]> as alloc::vec::spec_from_iter_n ← backend_cpu::gemm_blis::split_c_into_jobs ← backend_cpu::gemm_blis::gemm_blis_two_d_dynamic_region::<bac
+         1  ← autodiff::grad::with_row_zeroed ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl
+
+# sample_after_metal_1.txt.gz
+自己検査: top-of-stack 表 24 行・不一致 0 行
+全スレッドの標本: 30170（スレッド 8）
+busy 標本（全スレッド・待機を除く）: 5317（除外した待機標本 24853）
+  gemm(cpu)                    0  0.0%
+  contiguous                1815  34.1%
+  im2col/col2im                0  0.0%
+  memmove/bzero/memset      2207  41.5%
+  elementwise(cpu)             0  0.0%
+  alloc                       24  0.5%
+  Tensor::get                  0  0.0%
+  iokit                      628  11.8%
+  other                      643  12.1%
+  other の上位:
+       123  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        71  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        65  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        64  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        58  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        55  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        50  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+        30  mach_msg2_trap  (libsystem_kernel.dylib)
+        19  <autodiff::nn::optim::adamw::AdamW>::step_with_slot_hparams  (c3_train_breakdown)
+        12  backend_metal::ops::MetalBackendOps::scatter  (c3_train_breakdown)
+        10  backend_metal::ops::MetalBackendOps::gather  (c3_train_breakdown)
+         8  autodiff::grad::elementwise_mul_mask::<autodiff::grad::vjp::{closure#0}>  (c3_train_breakdown)
+
+メインスレッド: 9950 標本（うち待機の葉 5268・busy 4682）
+  contiguous（葉）: 1815（18.2%）・うち Tensor<f32> 1691（17.0%）
+  葉の上位:
+      5268   52.9%  __psynch_cvwait  (libsystem_kernel.dylib)
+      2142   21.5%  _platform_memmove  (libsystem_platform.dylib)
+      1691   17.0%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       124    1.2%  <tensor_core::tensor::Tensor<i32>>::contiguous  (c3_train_breakdown)
+       123    1.2%  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        71    0.7%  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        65    0.7%  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        64    0.6%  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        61    0.6%  __bzero  (libsystem_platform.dylib)
+        58    0.6%  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        55    0.6%  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        50    0.5%  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+      1233  backward -            autodiff::grad::vjp
+       450  forward  -            <autodiff::var::Var>::conv1d
+       124  forward  -            <autodiff::var::Var>::embedding
+         8  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 5272（53.0%）
+      2163  ← <backend_metal::context::MetalContext>::synchronize ← backend_metal::memory::MetalMemory::download ← backend_metal::ops::MetalBackendOps::gemm_batched
+      1280  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_sca ← backend_metal::ops::MetalBackendOps::scatter
+       573  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_binary_b ← <backend_metal::ops::MetalBackendOps>::elementwise_binary_bc
+       493  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+       306  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu
+       240  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im
+        90  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::reduce::MetalReduce>::run_max_axis_f32 ← backend_metal::ops::MetalBackendOps::max
+        80  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_gat ← backend_metal::ops::MetalBackendOps::gather
+  materialize_fallible（包含・Var::max 配下）: 619（6.2%）
+       619  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 1240（12.5%）
+       868  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       372  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 2142（21.5%）
+       621  ← <backend_metal::memory::MetalMemory>::upload_view ← backend_metal::ops::upload_batched_operand ← backend_metal::ops::MetalBackendOps::gemm_batched
+       235  ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im ← autodiff::grad::col2im_with_fallback
+       186  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+       185  ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu ← autodiff::tape::fallback_per_op
+       184  ← <backend_metal::elementwise::MetalElementwise>::run_binary_b ← <backend_metal::ops::MetalBackendOps>::elementwise_binary_bc ← backend_metal::ops::MetalBackendOps::add
+       143  ← <backend_metal::reduce::MetalReduce>::run_max_axis_f32 ← backend_metal::ops::MetalBackendOps::max ← <autodiff::var::Var>::max
+       106  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_batch_axes_f64 ← autodiff::grad::vjp
+        87  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu
+
+# sample_after_metal_2.txt.gz
+自己検査: top-of-stack 表 23 行・不一致 0 行
+全スレッドの標本: 29907（スレッド 5）
+busy 標本（全スレッド・待機を除く）: 5370（除外した待機標本 24537）
+  gemm(cpu)                    0  0.0%
+  contiguous                1790  33.3%
+  im2col/col2im                1  0.0%
+  memmove/bzero/memset      2211  41.2%
+  elementwise(cpu)             0  0.0%
+  alloc                       22  0.4%
+  Tensor::get                  0  0.0%
+  iokit                      655  12.2%
+  other                      691  12.9%
+  other の上位:
+       127  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        80  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        78  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        68  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        68  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        56  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+        41  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        29  <autodiff::nn::optim::adamw::AdamW>::step_with_slot_hparams  (c3_train_breakdown)
+        25  mach_msg2_trap  (libsystem_kernel.dylib)
+        17  backend_metal::ops::MetalBackendOps::gather  (c3_train_breakdown)
+        10  backend_metal::ops::MetalBackendOps::scatter  (c3_train_breakdown)
+         9  autodiff::grad::elementwise_mul_mask::<autodiff::grad::vjp::{closure#0}>  (c3_train_breakdown)
+
+メインスレッド: 9969 標本（うち待機の葉 5263・busy 4706）
+  contiguous（葉）: 1790（18.0%）・うち Tensor<f32> 1670（16.8%）
+  葉の上位:
+      5263   52.8%  __psynch_cvwait  (libsystem_kernel.dylib)
+      2162   21.7%  _platform_memmove  (libsystem_platform.dylib)
+      1669   16.7%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       127    1.3%  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+       120    1.2%  <tensor_core::tensor::Tensor<i32>>::contiguous  (c3_train_breakdown)
+        80    0.8%  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        78    0.8%  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        68    0.7%  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        68    0.7%  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        56    0.6%  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+        44    0.4%  __bzero  (libsystem_platform.dylib)
+        41    0.4%  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+      1216  backward -            autodiff::grad::vjp
+       449  forward  -            <autodiff::var::Var>::conv1d
+       120  forward  -            <autodiff::var::Var>::embedding
+         4  backward -            autodiff::eval::dense_vec
+         1  forward  -            backend_metal::ops::MetalBackendOps::max
+  waitUntilCompleted（包含）: 5266（52.8%）
+      2162  ← <backend_metal::context::MetalContext>::synchronize ← backend_metal::memory::MetalMemory::download ← backend_metal::ops::MetalBackendOps::gemm_batched
+      1280  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_sca ← backend_metal::ops::MetalBackendOps::scatter
+       572  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_binary_b ← <backend_metal::ops::MetalBackendOps>::elementwise_binary_bc
+       498  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+       310  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu
+       239  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im
+        88  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::reduce::MetalReduce>::run_max_axis_f32 ← backend_metal::ops::MetalBackendOps::max
+        81  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_gat ← backend_metal::ops::MetalBackendOps::gather
+  materialize_fallible（包含・Var::max 配下）: 617（6.2%）
+       617  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 1272（12.8%）
+       887  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       385  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 2162（21.7%）
+       632  ← <backend_metal::memory::MetalMemory>::upload_view ← backend_metal::ops::upload_batched_operand ← backend_metal::ops::MetalBackendOps::gemm_batched
+       258  ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im ← autodiff::grad::col2im_with_fallback
+       190  ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu ← autodiff::tape::fallback_per_op
+       186  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+       176  ← <backend_metal::elementwise::MetalElementwise>::run_binary_b ← <backend_metal::ops::MetalBackendOps>::elementwise_binary_bc ← backend_metal::ops::MetalBackendOps::add
+       150  ← <backend_metal::reduce::MetalReduce>::run_max_axis_f32 ← backend_metal::ops::MetalBackendOps::max ← <autodiff::var::Var>::max
+        91  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_batch_axes_f64 ← autodiff::grad::vjp
+        83  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::memory::MetalMemory>::read_synchronized ← backend_metal::memory::MetalMemory::download
+
+# sample_after_metal_3.txt.gz
+自己検査: top-of-stack 表 23 行・不一致 0 行
+全スレッドの標本: 29832（スレッド 5）
+busy 標本（全スレッド・待機を除く）: 5352（除外した待機標本 24480）
+  gemm(cpu)                    0  0.0%
+  contiguous                1786  33.4%
+  im2col/col2im                0  0.0%
+  memmove/bzero/memset      2232  41.7%
+  elementwise(cpu)             0  0.0%
+  alloc                       22  0.4%
+  Tensor::get                  0  0.0%
+  iokit                      646  12.1%
+  other                      666  12.4%
+  other の上位:
+       125  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        75  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        75  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        61  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        59  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        50  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        48  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+        33  mach_msg2_trap  (libsystem_kernel.dylib)
+        20  <autodiff::nn::optim::adamw::AdamW>::step_with_slot_hparams  (c3_train_breakdown)
+        13  backend_metal::ops::MetalBackendOps::gather  (c3_train_breakdown)
+        12  backend_metal::ops::MetalBackendOps::scatter  (c3_train_breakdown)
+        11  autodiff::grad::elementwise_mul_mask::<autodiff::grad::vjp::{closure#0}>  (c3_train_breakdown)
+
+メインスレッド: 9944 標本（うち待機の葉 5242・busy 4702）
+  contiguous（葉）: 1786（18.0%）・うち Tensor<f32> 1662（16.7%）
+  葉の上位:
+      5242   52.7%  __psynch_cvwait  (libsystem_kernel.dylib)
+      2171   21.8%  _platform_memmove  (libsystem_platform.dylib)
+      1662   16.7%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       125    1.3%  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+       124    1.2%  <tensor_core::tensor::Tensor<i32>>::contiguous  (c3_train_breakdown)
+        75    0.8%  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        75    0.8%  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        61    0.6%  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        59    0.6%  __bzero  (libsystem_platform.dylib)
+        59    0.6%  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        50    0.5%  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        48    0.5%  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+      1213  backward -            autodiff::grad::vjp
+       445  forward  -            <autodiff::var::Var>::conv1d
+       124  forward  -            <autodiff::var::Var>::embedding
+         4  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 5245（52.7%）
+      2156  ← <backend_metal::context::MetalContext>::synchronize ← backend_metal::memory::MetalMemory::download ← backend_metal::ops::MetalBackendOps::gemm_batched
+      1281  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_sca ← backend_metal::ops::MetalBackendOps::scatter
+       558  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_binary_b ← <backend_metal::ops::MetalBackendOps>::elementwise_binary_bc
+       496  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+       299  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu
+       241  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im
+        88  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::reduce::MetalReduce>::run_max_axis_f32 ← backend_metal::ops::MetalBackendOps::max
+        79  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_gat ← backend_metal::ops::MetalBackendOps::gather
+  materialize_fallible（包含・Var::max 配下）: 636（6.4%）
+       636  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 1251（12.6%）
+       874  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       377  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 2171（21.8%）
+       634  ← <backend_metal::memory::MetalMemory>::upload_view ← backend_metal::ops::upload_batched_operand ← backend_metal::ops::MetalBackendOps::gemm_batched
+       240  ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im ← autodiff::grad::col2im_with_fallback
+       216  ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu ← autodiff::tape::fallback_per_op
+       188  ← <backend_metal::elementwise::MetalElementwise>::run_binary_b ← <backend_metal::ops::MetalBackendOps>::elementwise_binary_bc ← backend_metal::ops::MetalBackendOps::add
+       184  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+       134  ← <backend_metal::reduce::MetalReduce>::run_max_axis_f32 ← backend_metal::ops::MetalBackendOps::max ← <autodiff::var::Var>::max
+        99  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_batch_axes_f64 ← autodiff::grad::vjp
+        90  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::memory::MetalMemory>::read_synchronized ← backend_metal::memory::MetalMemory::download
+
+# sample_before_cpu_1.txt.gz
+自己検査: top-of-stack 表 87 行・不一致 0 行
+全スレッドの標本: 94347（スレッド 11）
+busy 標本（全スレッド・待機を除く）: 15046（除外した待機標本 79301）
+  gemm(cpu)                 4801  31.9%
+  contiguous                2232  14.8%
+  im2col/col2im             1950  13.0%
+  memmove/bzero/memset      1352  9.0%
+  elementwise(cpu)          1491  9.9%
+  alloc                     1159  7.7%
+  Tensor::get                810  5.4%
+  iokit                        0  0.0%
+  other                     1251  8.3%
+  other の上位:
+       398  <&backend_cpu::reduction::axis_reduce<<f32>::max>::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_  (c3_train_breakdown)
+        92  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+        85  _tlv_get_addr  (libdyld.dylib)
+        81  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+        67  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        56  DYLD-STUB$$memcpy  (c3_train_breakdown)
+        50  mach_absolute_time  (libsystem_kernel.dylib)
+        49  backend_cpu::gather_scatter::scatter::{closure#0}  (c3_train_breakdown)
+        48  backend_cpu::gather_scatter::scatter  (c3_train_breakdown)
+        41  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        33  __psynch_mutexdrop  (libsystem_kernel.dylib)
+        26  __rustc::__rdl_alloc_zeroed  (c3_train_breakdown)
+
+メインスレッド: 8577 標本（うち待機の葉 1508・busy 7069）
+  contiguous（葉）: 2232（26.0%）・うち Tensor<f32> 2190（25.5%）
+  葉の上位:
+      1670   19.5%  backend_cpu::im2col::im2col  (c3_train_breakdown)
+      1622   18.9%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+      1504   17.5%  __psynch_cvwait  (libsystem_kernel.dylib)
+       810    9.4%  <tensor_core::tensor::Tensor<f32>>::get  (c3_train_breakdown)
+       741    8.6%  backend_cpu::elementwise::binary_elementwise  (c3_train_breakdown)
+       568    6.6%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       280    3.3%  backend_cpu::im2col::col2im  (c3_train_breakdown)
+       199    2.3%  madvise  (libsystem_kernel.dylib)
+       137    1.6%  _xzm_free_tc  (libsystem_malloc.dylib)
+        99    1.2%  _xzm_malloc_tc  (libsystem_malloc.dylib)
+        92    1.1%  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+        85    1.0%  _free  (libsystem_malloc.dylib)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+      1223  backward gemm_batched tensor_core::backend_ops::normalize_batched_operand
+       406  backward -            autodiff::grad::vjp
+       399  forward  gemm_batched tensor_core::backend_ops::normalize_batched_operand
+       160  forward  -            <autodiff::var::Var>::conv1d
+        42  forward  -            <autodiff::var::Var>::embedding
+         2  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 0（0.0%）
+  materialize_fallible（包含・Var::max 配下）: 379（4.4%）
+       379  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 2778（32.4%）
+      1944  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       834  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 75（0.9%）
+        23  ← tensor_core::backend_ops::default_gemm_batched::<backend_cpu ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl
+        13  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_to_shape ← autodiff::grad::vjp
+        12  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_batch_axes_f64 ← autodiff::grad::vjp
+         9  ← autodiff::eval::dense_vec ← autodiff::eval::reduce_bias_grad_rows ← autodiff::grad::vjp
+         8  ← autodiff::eval::dense_vec ← autodiff::eval::add ← autodiff::backward::accumulate
+         6  ← autodiff::eval::dense_vec ← autodiff::grad::extremum_first_match_vjp ← autodiff::grad::vjp
+         2  ← <alloc::vec::Vec<&mut [f32]> as alloc::vec::spec_from_iter_n ← backend_cpu::gemm_blis::split_c_into_jobs ← backend_cpu::gemm_blis::dispatch_two_d_dynamic
+         2  ← autodiff::eval::concat ← autodiff::grad::concat_with_fallback ← <autodiff::var::Var>::cat
+
+# sample_before_cpu_2.txt.gz
+自己検査: top-of-stack 表 85 行・不一致 0 行
+全スレッドの標本: 93951（スレッド 11）
+busy 標本（全スレッド・待機を除く）: 15334（除外した待機標本 78617）
+  gemm(cpu)                 4998  32.6%
+  contiguous                2214  14.4%
+  im2col/col2im             1915  12.5%
+  memmove/bzero/memset      1376  9.0%
+  elementwise(cpu)          1473  9.6%
+  alloc                     1118  7.3%
+  Tensor::get                819  5.3%
+  iokit                        0  0.0%
+  other                     1421  9.3%
+  other の上位:
+       492  <&backend_cpu::reduction::axis_reduce<<f32>::max>::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_  (c3_train_breakdown)
+       105  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+        79  _tlv_get_addr  (libdyld.dylib)
+        73  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        70  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+        70  backend_cpu::gather_scatter::scatter::{closure#0}  (c3_train_breakdown)
+        63  mach_absolute_time  (libsystem_kernel.dylib)
+        63  DYLD-STUB$$memcpy  (c3_train_breakdown)
+        52  __psynch_mutexdrop  (libsystem_kernel.dylib)
+        46  __rustc::__rdl_alloc_zeroed  (c3_train_breakdown)
+        44  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        32  backend_cpu::gather_scatter::scatter  (c3_train_breakdown)
+
+メインスレッド: 8541 標本（うち待機の葉 1548・busy 6993）
+  contiguous（葉）: 2214（25.9%）・うち Tensor<f32> 2172（25.4%）
+  葉の上位:
+      1625   19.0%  backend_cpu::im2col::im2col  (c3_train_breakdown)
+      1614   18.9%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+      1546   18.1%  __psynch_cvwait  (libsystem_kernel.dylib)
+       819    9.6%  <tensor_core::tensor::Tensor<f32>>::get  (c3_train_breakdown)
+       717    8.4%  backend_cpu::elementwise::binary_elementwise  (c3_train_breakdown)
+       558    6.5%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       290    3.4%  backend_cpu::im2col::col2im  (c3_train_breakdown)
+       201    2.4%  madvise  (libsystem_kernel.dylib)
+       121    1.4%  _xzm_free_tc  (libsystem_malloc.dylib)
+       105    1.2%  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+        85    1.0%  _free  (libsystem_malloc.dylib)
+        83    1.0%  _xzm_malloc_tc  (libsystem_malloc.dylib)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+      1222  backward gemm_batched tensor_core::backend_ops::normalize_batched_operand
+       405  backward -            autodiff::grad::vjp
+       392  forward  gemm_batched tensor_core::backend_ops::normalize_batched_operand
+       151  forward  -            <autodiff::var::Var>::conv1d
+        42  forward  -            <autodiff::var::Var>::embedding
+         2  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 0（0.0%）
+  materialize_fallible（包含・Var::max 配下）: 367（4.3%）
+       367  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 2746（32.2%）
+      1954  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       792  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 79（0.9%）
+        28  ← tensor_core::backend_ops::default_gemm_batched::<backend_cpu ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl
+        17  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_batch_axes_f64 ← autodiff::grad::vjp
+        11  ← autodiff::eval::dense_vec ← autodiff::eval::reduce_bias_grad_rows ← autodiff::grad::vjp
+         8  ← autodiff::eval::dense_vec ← autodiff::grad::extremum_first_match_vjp ← autodiff::grad::vjp
+         8  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_to_shape ← autodiff::grad::vjp
+         6  ← autodiff::eval::dense_vec ← autodiff::eval::add ← autodiff::backward::accumulate
+         1  ← <alloc::vec::Vec<&mut [f32]> as alloc::vec::spec_from_iter_n ← backend_cpu::gemm_blis::split_c_into_jobs ← backend_cpu::gemm_blis::dispatch_two_d_dynamic
+
+# sample_before_cpu_3.txt.gz
+自己検査: top-of-stack 表 89 行・不一致 0 行
+全スレッドの標本: 93698（スレッド 11）
+busy 標本（全スレッド・待機を除く）: 15621（除外した待機標本 78077）
+  gemm(cpu)                 5175  33.1%
+  contiguous                2204  14.1%
+  im2col/col2im             1938  12.4%
+  memmove/bzero/memset      1448  9.3%
+  elementwise(cpu)          1490  9.5%
+  alloc                     1145  7.3%
+  Tensor::get                797  5.1%
+  iokit                        0  0.0%
+  other                     1424  9.1%
+  other の上位:
+       464  <&backend_cpu::reduction::axis_reduce<<f32>::max>::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_  (c3_train_breakdown)
+        94  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+        86  _tlv_get_addr  (libdyld.dylib)
+        75  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+        68  mach_absolute_time  (libsystem_kernel.dylib)
+        62  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        51  backend_cpu::gather_scatter::scatter::{closure#0}  (c3_train_breakdown)
+        49  __psynch_mutexdrop  (libsystem_kernel.dylib)
+        48  backend_cpu::gather_scatter::scatter  (c3_train_breakdown)
+        48  DYLD-STUB$$memcpy  (c3_train_breakdown)
+        43  _pthread_mutex_droplock  (libsystem_pthread.dylib)
+        41  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+
+メインスレッド: 8518 標本（うち待機の葉 1589・busy 6929）
+  contiguous（葉）: 2204（25.9%）・うち Tensor<f32> 2164（25.4%）
+  葉の上位:
+      1626   19.1%  backend_cpu::im2col::im2col  (c3_train_breakdown)
+      1603   18.8%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+      1588   18.6%  __psynch_cvwait  (libsystem_kernel.dylib)
+       797    9.4%  <tensor_core::tensor::Tensor<f32>>::get  (c3_train_breakdown)
+       704    8.3%  backend_cpu::elementwise::binary_elementwise  (c3_train_breakdown)
+       561    6.6%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       312    3.7%  backend_cpu::im2col::col2im  (c3_train_breakdown)
+       167    2.0%  madvise  (libsystem_kernel.dylib)
+       114    1.3%  _xzm_free_tc  (libsystem_malloc.dylib)
+       105    1.2%  _xzm_malloc_tc  (libsystem_malloc.dylib)
+        94    1.1%  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+        75    0.9%  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+      1218  backward gemm_batched tensor_core::backend_ops::normalize_batched_operand
+       407  backward -            autodiff::grad::vjp
+       385  forward  gemm_batched tensor_core::backend_ops::normalize_batched_operand
+       153  forward  -            <autodiff::var::Var>::conv1d
+        40  forward  -            <autodiff::var::Var>::embedding
+         1  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 0（0.0%）
+  materialize_fallible（包含・Var::max 配下）: 370（4.3%）
+       370  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 2755（32.3%）
+      1962  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       793  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 67（0.8%）
+        19  ← tensor_core::backend_ops::default_gemm_batched::<backend_cpu ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl
+        13  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_batch_axes_f64 ← autodiff::grad::vjp
+         9  ← autodiff::eval::dense_vec ← autodiff::grad::extremum_first_match_vjp ← autodiff::grad::vjp
+         9  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_to_shape ← autodiff::grad::vjp
+         8  ← autodiff::eval::dense_vec ← autodiff::eval::reduce_bias_grad_rows ← autodiff::grad::vjp
+         5  ← autodiff::eval::dense_vec ← autodiff::eval::add ← autodiff::backward::accumulate
+         3  ← <alloc::vec::Vec<&mut [f32]> as alloc::vec::spec_from_iter_n ← backend_cpu::gemm_blis::split_c_into_jobs ← backend_cpu::gemm_blis::dispatch_two_d_dynamic
+         1  ← autodiff::eval::concat ← autodiff::grad::concat_with_fallback ← <autodiff::var::Var>::cat
+
+# sample_before_metal_1.txt.gz
+自己検査: top-of-stack 表 27 行・不一致 0 行
+全スレッドの標本: 31539（スレッド 7）
+busy 標本（全スレッド・待機を除く）: 7620（除外した待機標本 23919）
+  gemm(cpu)                    0  0.0%
+  contiguous                5341  70.1%
+  im2col/col2im                1  0.0%
+  memmove/bzero/memset      1238  16.2%
+  elementwise(cpu)             0  0.0%
+  alloc                        8  0.1%
+  Tensor::get                  0  0.0%
+  iokit                      594  7.8%
+  other                      438  5.7%
+  other の上位:
+        87  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        64  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        38  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        37  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        26  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        20  backend_metal::ops::MetalBackendOps::gather  (c3_train_breakdown)
+        18  dispatch_release  (libdispatch.dylib)
+        17  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        13  backend_metal::ops::MetalBackendOps::scatter  (c3_train_breakdown)
+        13  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+        12  mach_msg2_trap  (libsystem_kernel.dylib)
+        10  autodiff::eval::add  (c3_train_breakdown)
+
+メインスレッド: 10513 標本（うち待機の葉 3516・busy 6997）
+  contiguous（葉）: 5341（50.8%）・うち Tensor<f32> 5274（50.2%）
+  葉の上位:
+      3516   33.4%  __psynch_cvwait  (libsystem_kernel.dylib)
+      3017   28.7%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+      1227   11.7%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+      1198   11.4%  _platform_memmove  (libsystem_platform.dylib)
+      1030    9.8%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+        87    0.8%  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        67    0.6%  <tensor_core::tensor::Tensor<i32>>::contiguous  (c3_train_breakdown)
+        64    0.6%  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        38    0.4%  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        37    0.4%  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        35    0.3%  __bzero  (libsystem_platform.dylib)
+        26    0.2%  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+      2283  backward gemm_batched tensor_core::backend_ops::normalize_batched_operand
+      1227  forward  -            backend_metal::ops::MetalBackendOps::add
+       749  backward -            autodiff::grad::vjp
+       734  forward  gemm_batched tensor_core::backend_ops::normalize_batched_operand
+       278  forward  -            <autodiff::var::Var>::conv1d
+        66  forward  -            <autodiff::var::Var>::embedding
+         3  backward -            autodiff::eval::dense_vec
+         1  forward  -            autodiff::eval::dense_vec_i32
+  waitUntilCompleted（包含）: 3519（33.5%）
+      1420  ← <backend_metal::context::MetalContext>::synchronize ← backend_metal::memory::MetalMemory::download ← backend_metal::ops::MetalBackendOps::gemm_batched
+       875  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_sca ← backend_metal::ops::MetalBackendOps::scatter
+       307  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+       269  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_binary ← backend_metal::ops::MetalBackendOps::add
+       255  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu
+       150  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im
+       133  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::reduce::MetalReduce>::run_max_axis_f32 ← backend_metal::ops::MetalBackendOps::max
+        45  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_gat ← backend_metal::ops::MetalBackendOps::gather
+  materialize_fallible（包含・Var::max 配下）: 859（8.2%）
+       859  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 675（6.4%）
+       510  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       165  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 1198（11.4%）
+       345  ← backend_metal::memory::MetalMemory::upload ← backend_metal::ops::MetalBackendOps::gemm_batched ← autodiff::grad::vjp
+       235  ← backend_metal::memory::MetalMemory::upload ← backend_metal::ops::MetalBackendOps::gemm_batched ← autodiff::grad::conv2d_with_fallback
+       114  ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im ← autodiff::grad::col2im_with_fallback
+       107  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::memory::MetalMemory>::read_synchronized ← backend_metal::memory::MetalMemory::download
+        94  ← <backend_metal::elementwise::MetalElementwise>::run_binary ← backend_metal::ops::MetalBackendOps::add ← autodiff::grad::conv2d_with_fallback
+        74  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+        49  ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu ← autodiff::tape::fallback_per_op
+        34  ← autodiff::eval::dense_vec ← autodiff::grad::reduce_to_shape ← autodiff::grad::vjp
+
+# sample_before_metal_2.txt.gz
+自己検査: top-of-stack 表 24 行・不一致 0 行
+全スレッドの標本: 31458（スレッド 5）
+busy 標本（全スレッド・待機を除く）: 7589（除外した待機標本 23869）
+  gemm(cpu)                    0  0.0%
+  contiguous                5147  67.8%
+  im2col/col2im                1  0.0%
+  memmove/bzero/memset      1431  18.9%
+  elementwise(cpu)             0  0.0%
+  alloc                       15  0.2%
+  Tensor::get                  0  0.0%
+  iokit                      582  7.7%
+  other                      413  5.4%
+  other の上位:
+        74  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        64  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        38  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        34  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        27  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        24  mach_msg2_trap  (libsystem_kernel.dylib)
+        20  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        16  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+        14  backend_metal::ops::MetalBackendOps::gather  (c3_train_breakdown)
+        11  backend_metal::ops::MetalBackendOps::scatter  (c3_train_breakdown)
+         9  <autodiff::nn::optim::adamw::AdamW>::step_with_slot_hparams  (c3_train_breakdown)
+         7  ???  (<unknown binary>)
+
+メインスレッド: 10486 標本（うち待機の葉 3489・busy 6997）
+  contiguous（葉）: 5147（49.1%）・うち Tensor<f32> 5078（48.4%）
+  葉の上位:
+      3489   33.3%  __psynch_cvwait  (libsystem_kernel.dylib)
+      2995   28.6%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+      1387   13.2%  _platform_memmove  (libsystem_platform.dylib)
+      1069   10.2%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+      1014    9.7%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+        74    0.7%  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        69    0.7%  <tensor_core::tensor::Tensor<i32>>::contiguous  (c3_train_breakdown)
+        64    0.6%  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        41    0.4%  __bzero  (libsystem_platform.dylib)
+        38    0.4%  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        34    0.3%  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        27    0.3%  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+      2265  backward gemm_batched tensor_core::backend_ops::normalize_batched_operand
+      1069  forward  -            backend_metal::ops::MetalBackendOps::add
+       749  backward -            autodiff::grad::vjp
+       730  forward  gemm_batched tensor_core::backend_ops::normalize_batched_operand
+       263  forward  -            <autodiff::var::Var>::conv1d
+        69  forward  -            <autodiff::var::Var>::embedding
+         2  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 3495（33.3%）
+      1420  ← <backend_metal::context::MetalContext>::synchronize ← backend_metal::memory::MetalMemory::download ← backend_metal::ops::MetalBackendOps::gemm_batched
+       861  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_sca ← backend_metal::ops::MetalBackendOps::scatter
+       301  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+       268  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_binary ← backend_metal::ops::MetalBackendOps::add
+       255  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu
+       152  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im
+       125  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::reduce::MetalReduce>::run_max_axis_f32 ← backend_metal::ops::MetalBackendOps::max
+        47  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_gat ← backend_metal::ops::MetalBackendOps::gather
+  materialize_fallible（包含・Var::max 配下）: 848（8.1%）
+       848  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 704（6.7%）
+       513  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       191  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 1387（13.2%）
+       355  ← backend_metal::memory::MetalMemory::upload ← backend_metal::ops::MetalBackendOps::gemm_batched ← autodiff::grad::vjp
+       230  ← backend_metal::memory::MetalMemory::upload ← backend_metal::ops::MetalBackendOps::gemm_batched ← autodiff::grad::conv2d_with_fallback
+       140  ← <backend_metal::elementwise::MetalElementwise>::run_binary ← backend_metal::ops::MetalBackendOps::add ← autodiff::tape::fallback_per_op
+       123  ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im ← autodiff::grad::col2im_with_fallback
+       111  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::memory::MetalMemory>::read_synchronized ← backend_metal::memory::MetalMemory::download
+       105  ← <backend_metal::elementwise::MetalElementwise>::run_binary ← backend_metal::ops::MetalBackendOps::add ← autodiff::grad::conv2d_with_fallback
+        76  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+        56  ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu ← autodiff::tape::fallback_per_op
+
+# sample_before_metal_3.txt.gz
+自己検査: top-of-stack 表 25 行・不一致 0 行
+全スレッドの標本: 31476（スレッド 5）
+busy 標本（全スレッド・待機を除く）: 7539（除外した待機標本 23937）
+  gemm(cpu)                    0  0.0%
+  contiguous                5206  69.1%
+  im2col/col2im                1  0.0%
+  memmove/bzero/memset      1312  17.4%
+  elementwise(cpu)             0  0.0%
+  alloc                       23  0.3%
+  Tensor::get                  0  0.0%
+  iokit                      558  7.4%
+  other                      439  5.8%
+  other の上位:
+        79  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        52  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        43  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        37  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        36  mach_msg2_trap  (libsystem_kernel.dylib)
+        29  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        22  backend_metal::ops::MetalBackendOps::gather  (c3_train_breakdown)
+        12  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        12  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+        11  backend_metal::ops::MetalBackendOps::scatter  (c3_train_breakdown)
+        10  ???  (<unknown binary>)
+         9  <autodiff::nn::optim::adamw::AdamW>::step_with_slot_hparams  (c3_train_breakdown)
+
+メインスレッド: 10492 標本（うち待機の葉 3514・busy 6978）
+  contiguous（葉）: 5206（49.6%）・うち Tensor<f32> 5138（49.0%）
+  葉の上位:
+      3514   33.5%  __psynch_cvwait  (libsystem_kernel.dylib)
+      2991   28.5%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+      1256   12.0%  _platform_memmove  (libsystem_platform.dylib)
+      1156   11.0%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+       991    9.4%  <tensor_core::tensor::Tensor<f32>>::contiguous  (c3_train_breakdown)
+        79    0.8%  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        68    0.6%  <tensor_core::tensor::Tensor<i32>>::contiguous  (c3_train_breakdown)
+        55    0.5%  __bzero  (libsystem_platform.dylib)
+        52    0.5%  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        43    0.4%  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        37    0.4%  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        36    0.3%  mach_msg2_trap  (libsystem_kernel.dylib)
+  contiguous（葉）の呼び出し元: 段階 / gemm_batched 経由 / 最寄りの呼び出し元
+      2250  backward gemm_batched tensor_core::backend_ops::normalize_batched_operand
+      1156  forward  -            backend_metal::ops::MetalBackendOps::add
+       749  backward -            autodiff::grad::vjp
+       741  forward  gemm_batched tensor_core::backend_ops::normalize_batched_operand
+       238  forward  -            <autodiff::var::Var>::conv1d
+        68  forward  -            <autodiff::var::Var>::embedding
+         4  backward -            autodiff::eval::dense_vec
+  waitUntilCompleted（包含）: 3515（33.5%）
+      1406  ← <backend_metal::context::MetalContext>::synchronize ← backend_metal::memory::MetalMemory::download ← backend_metal::ops::MetalBackendOps::gemm_batched
+       877  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_sca ← backend_metal::ops::MetalBackendOps::scatter
+       309  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+       276  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_binary ← backend_metal::ops::MetalBackendOps::add
+       259  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu
+       154  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im
+       132  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::reduce::MetalReduce>::run_max_axis_f32 ← backend_metal::ops::MetalBackendOps::max
+        47  ← <backend_metal::context::MetalContext>::synchronize ← <backend_metal::gather_scatter::MetalGatherScatter>::run_gat ← backend_metal::ops::MetalBackendOps::gather
+  materialize_fallible（包含・Var::max 配下）: 857（8.2%）
+       857  ← <autodiff::var::Var>::max ← c3_train_breakdown::main ← std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> 
+  im2col/col2im（包含）: 716（6.8%）
+       512  ← autodiff::grad::vjp ← <autodiff::tape::Tape>::backward_impl ← c3_train_breakdown::main
+       204  ← autodiff::grad::conv2d_with_fallback ← <autodiff::var::Var>::conv2d ← <autodiff::var::Var>::conv1d
+  memmove（包含）: 1256（12.0%）
+       349  ← backend_metal::memory::MetalMemory::upload ← backend_metal::ops::MetalBackendOps::gemm_batched ← autodiff::grad::vjp
+       218  ← backend_metal::memory::MetalMemory::upload ← backend_metal::ops::MetalBackendOps::gemm_batched ← autodiff::grad::conv2d_with_fallback
+       115  ← <backend_metal::im2col::MetalIm2col>::run_col2im_f32 ← backend_metal::ops::MetalBackendOps::col2im ← autodiff::grad::col2im_with_fallback
+       106  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::memory::MetalMemory>::read_synchronized ← backend_metal::memory::MetalMemory::download
+       104  ← <backend_metal::elementwise::MetalElementwise>::run_binary ← backend_metal::ops::MetalBackendOps::add ← autodiff::grad::conv2d_with_fallback
+        72  ← backend_metal::readback_policy::copy_to_vec ← <backend_metal::im2col::MetalIm2col>::run_im2col_f32 ← backend_metal::ops::MetalBackendOps::im2col
+        56  ← <backend_metal::elementwise::MetalElementwise>::run_unary ← backend_metal::ops::MetalBackendOps::relu ← autodiff::tape::fallback_per_op
+        35  ← <backend_metal::elementwise::MetalElementwise>::run_binary ← backend_metal::ops::MetalBackendOps::add ← autodiff::tape::fallback_per_op
+

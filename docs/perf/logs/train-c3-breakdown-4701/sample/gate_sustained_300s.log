@@ -1,0 +1,23 @@
+== sustained-check 2026-12-05T12:23:34Z load={ 1.21 1.41 2.16 } window=300s
+  596   0.5 /usr/sbin/bluetoothd
+24235   0.3 /usr/libexec/PerfPowerServices
+ 1013   0.3 /usr/libexec/sharingd
+  958   0.2 /usr/libexec/rapportd
+  828   0.2 /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+88326   0.1 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+ 1611   0.1 /Applications/Parsec.app/Contents/MacOS/parsecd
+  796   0.1 /usr/libexec/wifip2pd
+  603   0.1 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+99149   0.0 /System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService
+99140   0.0 /System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd
+99139   0.0 /System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTEncoderXPCService.xpc/Contents/MacOS/VTEncoderXPCService
+other 828 0.23% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 829 0.23% /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+other 1611 0.60% /Applications/Parsec.app/Contents/MacOS/parsecd
+other 1641 0.16% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 1645 0.12% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+other 49965 0.26% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 50001 0.05% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/MacOS/Docker Desktop
+other 50050 0.09% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper (Renderer).app/Contents/MacOS/Docker Desktop Helper (Renderer)
+other 88326 0.57% /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+gate ok

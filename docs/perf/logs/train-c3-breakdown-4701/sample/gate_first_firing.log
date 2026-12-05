@@ -1,0 +1,15 @@
+== runner-before-pre 2026-12-05T12:12:08Z load={ 1.57 2.40 3.16 }
+49965  12.6 /Applications/Docker.app/Contents/MacOS/com.docker.backend
+69352   4.3 bash
+  698   4.0 /usr/libexec/syspolicyd
+11429   3.2 /usr/libexec/trustd
+69342   2.9 sshd-session: <user> [priv]
+ 6329   1.9 /System/Library/PrivateFrameworks/XprotectFramework.framework/Versions/A/XPCServices/XprotectService.xpc/Contents/MacOS/XprotectService
+69349   1.3 /bin/bash
+  606   1.2 /usr/sbin/cfprefsd
+69356   1.0 ps
+  596   1.0 /usr/sbin/bluetoothd
+  604   0.9 /System/Library/PrivateFrameworks/TCC.framework/Support/tccd
+69357   0.8 sort
+STOP: other job
+49965 12.6 /Applications/Docker.app/Contents/MacOS/com.docker.backend

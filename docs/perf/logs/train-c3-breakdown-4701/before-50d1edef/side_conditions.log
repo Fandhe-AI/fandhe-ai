@@ -1,0 +1,90 @@
+== round1 pre 12:24:58
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.1 /usr/sbin/bluetoothd
+  1.0 /usr/libexec/sharingd
+  0.6 /usr/libexec/rapportd
+  0.5 /usr/libexec/nearbyd
+  0.4 /System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Resources/backgroundtaskmanagementd
+== round1 post 12:27:03
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.8 /usr/sbin/mDNSResponder
+  0.5 /usr/libexec/sharingd
+  0.4 /usr/libexec/configd
+  0.3 /usr/libexec/rapportd
+  0.3 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+== round2 pre 12:27:03
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.1 /usr/sbin/mDNSResponder
+  0.6 /usr/sbin/bluetoothd
+  0.6 /usr/libexec/sharingd
+  0.5 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.4 /usr/sbin/notifyd
+== round2 post 12:29:09
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  6.8 /usr/libexec/airportd
+  3.5 /usr/sbin/mDNSResponder
+  2.4 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  2.1 /usr/libexec/configd
+  1.5 /usr/libexec/sharingd
+== round3 pre 12:30:09
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  9.6 /Applications/Docker.app/Contents/MacOS/com.docker.backend
+  1.1 /usr/libexec/opendirectoryd
+  0.7 /usr/sbin/bluetoothd
+  0.7 /usr/libexec/sharingd
+  0.7 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+== round3 post 12:32:14
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  6.8 /usr/sbin/bluetoothd
+  6.0 /usr/sbin/cfprefsd
+  1.1 /usr/libexec/airportd
+  1.0 /usr/libexec/searchpartyuseragent
+  0.9 /usr/libexec/sharingd
+== round4 pre 12:32:14
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  6.8 /usr/sbin/bluetoothd
+  6.0 /usr/sbin/cfprefsd
+  1.1 /usr/libexec/airportd
+  1.0 /usr/libexec/searchpartyuseragent
+  0.9 /usr/libexec/sharingd
+== round4 post 12:34:20
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  0.9 /usr/sbin/bluetoothd
+  0.6 /usr/libexec/sharingd
+  0.5 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.4 /usr/libexec/rapportd
+  0.4 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+== round5 pre 12:35:20
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  0.7 /usr/sbin/bluetoothd
+  0.7 /usr/libexec/ContinuityCaptureAgent
+  0.7 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.6 /usr/libexec/sharingd
+  0.5 /usr/libexec/rapportd
+== round5 post 12:37:26
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.0 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.7 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  0.6 /usr/sbin/bluetoothd
+  0.6 /usr/libexec/sharingd
+  0.3 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN

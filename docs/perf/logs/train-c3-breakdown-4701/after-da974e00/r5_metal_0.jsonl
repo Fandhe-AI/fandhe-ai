@@ -1,0 +1,1 @@
+{"kind":"step","layer":"0","device":"metal","seq_len":512,"steps":60,"step_us_median":332680.1,"step_us_q1":331817.3,"step_us_q3":333174.7,"sections_us_median":{},"sum_of_sections_us":0.0,"loss_first":2.2080235,"loss_last":2.1974232,"all_finite":true,"pad_row_zero":true}

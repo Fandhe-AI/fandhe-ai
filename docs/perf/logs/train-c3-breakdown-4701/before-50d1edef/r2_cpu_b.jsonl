@@ -1,0 +1,7 @@
+{"kind":"op","device":"cpu","seq_len":256,"op":"embedding","fwd_us":15041.3,"bwd_us":24470.4}
+{"kind":"op","device":"cpu","seq_len":256,"op":"conv1d_k3","fwd_us":26681.4,"bwd_us":56609.3}
+{"kind":"op","device":"cpu","seq_len":256,"op":"conv1d_k5","fwd_us":37151.8,"bwd_us":80313.6}
+{"kind":"op","device":"cpu","seq_len":256,"op":"conv1d_k7","fwd_us":47877.5,"bwd_us":105419.2}
+{"kind":"op","device":"cpu","seq_len":256,"op":"relu_mask_max","fwd_us":7895.9,"bwd_us":3321.1}
+{"kind":"op","device":"cpu","seq_len":256,"op":"cat3","fwd_us":69.8,"bwd_us":2.1}
+{"kind":"op","device":"cpu","seq_len":256,"op":"linear","fwd_us":32.7,"bwd_us":60.2}
