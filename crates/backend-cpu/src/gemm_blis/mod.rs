@@ -179,7 +179,7 @@ pub(crate) fn should_serialize(m: usize, n: usize, k: usize) -> bool {
 /// gemv 相当（`m == 1`。単一行 × B 全体）の内積を BLIS packing・マイクロカーネルタイル経由ではなく直接計算する専用経路。
 ///
 /// - 採用根拠: `m == 1` では [`gemm_blis`] が `gemm_naive` 比最大 8.3 倍遅い（MR 単位の A パネル packing が単一行を
-///   MR 行分にゼロパディングする無駄が支配的。`docs/perf/cpu-gemm-small-shape-serial-fallback.md` §gemv_m1）。
+///   MR 行分にゼロパディングする無駄が支配的。`docs/perf/cpu-gemm-small-shape-serial-fallback.md`「判断 2」）。
 ///   rayon 行パネル分割も分割対象が 1 行のため並列化オーバーヘッドだけが乗る。
 /// - bit 完全一致: [`crate::gemm::gemm_naive`] の `i == 0` 反復と同じ p 昇順 `f32::mul_add` 連鎖で、新規カーネル・
 ///   新規累積順序を導入しないため `gemm_naive`・BLIS 経路と bit 完全一致する（`tests/gemm_blis_parity.rs`）。

@@ -537,7 +537,7 @@ pub struct MetalGemm {
     /// 既定挙動は不変。**本 sub-issue（#1970）は機構の実装と bit 一致の
     /// 自己検証のみを行い、実機〈Apple Silicon〉未実測のまま Mac
     /// セッションへ申し送り、性能実測・`tile::select` への組み込み判断は
-    /// 行わない**（`docs/perf/metal-gemm-n4096-kernel-gap.md` §該当節）。
+    /// 行わない**（`docs/perf/metal-gemm-n4096-kernel-gap.md` §11.5）。
     smem_swizzle: tile::SmemSwizzle,
     /// 協調ロード `vi` ループの固定反復数化 + full unroll 軸（イシュー #2110。
     /// `shaders/gemm.metal` の `UNROLL_LOAD_ENABLED`〈index 18〉へ畳み込まれる）。
@@ -4642,7 +4642,7 @@ fn validate_strided_dims(
 }
 
 /// [`validate_strided_dims`] の本体（イシュー #1555・
-/// `docs/train-resident-grad-device-update.md` §4 の Metal 拡張）。
+/// `docs/perf/train-resident-grad-device-update.md` §5.1 の Metal 拡張）。
 /// `c_offset` が `None` の場合は従来どおり `c_len == m * n`
 /// （厳密一致）を要求し、`Some(offset)` の場合は
 /// [`MetalGemm::encode_strided_bias_act_prepared_with_c_offset`]
@@ -6685,7 +6685,7 @@ mod tests {
     /// {tgp-k2〈`{false, Two}`〉, device-hoisted-k1〈`{true, One}`〉,
     /// device-hoisted-k2〈`{true, Two}`〉} の `dispatch_tiled_prepared`
     /// 出力が bit 単位で一致することを確認する（イシュー #1293 AC-2 T1。
-    /// `docs/perf/metal-gemm-frag-load-candidates.md` §3.1 候補表）。
+    /// `docs/perf/metal-gemm-frag-load-candidates.md` §1 候補表）。
     /// staged 候補では `device_hoisted` が no-op であることも含め検証する。
     /// `resolve_tile_config`（`#[cfg(test)]`）でフォールバック非経由
     /// （候補がサイレントに `SINGLE_SIMDGROUP_8X8` 等へ縮退していないこと）

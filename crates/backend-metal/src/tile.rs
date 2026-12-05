@@ -1817,7 +1817,7 @@ impl FragLoadKSteps {
 /// `device_hoisted`（`TileConfig.staged == false` の direct-load 経路
 /// 専用。staged 経路では no-op）と `ksteps`（staged・direct-load 双方の
 /// K 方向一括ロード段数）の組合せで、`docs/perf/
-/// metal-gemm-frag-load-candidates.md` §3.1 の 5 候補（現行 staged・
+/// metal-gemm-frag-load-candidates.md` §1 の候補表にある 5 候補（現行 staged・
 /// tgp-k2・device-legacy〈現行〉・device-hoisted-k1・device-hoisted-k2）を
 /// 表現する。`TileConfig` 自体へフィールドを追加しない設計（`TileConfig`
 /// は `pub` フィールド構造体でキャッシュキーを兼ねるため、`SWIZZLE_ENABLED`
@@ -3156,13 +3156,13 @@ mod tests {
 
     #[test]
     fn f16_tiled_candidates_excludes_exactly_candidate_10() {
-        // §2.1「f16 版 SMEM 超過の扱い」のドリフト検出テスト（イシュー
+        // §15.2「f16 版 SMEM 超過の扱い」のドリフト検出テスト（イシュー
         // #1331）: f16 非適格な候補集合が「現時点で `CANDIDATES[10]` の
         // みである」ことを両方向で固定する。将来の候補追加で非適格集合が
         // 黙って増減した場合（例: 新候補が f16 でも超過する／既存候補の
         // 定義変更で `CANDIDATES[10]` 自体が適格化する）に本テストが
         // fail するため、`docs/perf/metal-gemm-n4096-kernel-gap.md` の
-        // 実測記録・§2.1 の設計判断が黙って陳腐化しない。
+        // 実測記録・§15.2 の設計判断が黙って陳腐化しない。
         let ineligible: Vec<usize> = CANDIDATES
             .iter()
             .enumerate()

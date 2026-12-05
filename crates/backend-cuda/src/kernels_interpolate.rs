@@ -231,7 +231,7 @@ mod tests {
     }
 
     /// ブレンドは `fmaf` を使う明示 FMA（`.claude/rules/coding-rust.md`
-    /// の FMA 契約統一方針・実装計画「設計判断」§3.3）。
+    /// の FMA 契約統一方針）。
     #[test]
     fn bilinear_kernel_uses_fmaf_for_blend() {
         assert!(INTERPOLATE_BILINEAR_F32.contains("fmaf(l1x, v01, l0x * v00)"));

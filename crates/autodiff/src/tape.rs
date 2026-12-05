@@ -119,7 +119,7 @@ pub(crate) enum Op {
     /// dispatch 機構の autodiff 側入口（`crate::scalar_op` モジュール doc 参照）。**eager**（`push_eager`。
     /// `Op::Sigmoid`／`Op::Where` と同型）で登録し、遅延融合経路（`push_lazy`／`is_lazy_elementwise`）には入れない。
     /// `BackendOps::scalar_unary` は `FusionPlan` を持たず、`is_checkpoint_eligible` も `false`
-    /// （`recompute_value` 分岐を持たないため。最小・安全側の判断。`docs/scalar-op-dispatch-design.md` §3.5）。
+    /// （`recompute_value` 分岐を持たないため。最小・安全側の判断。`docs/scalar-op-dispatch-design.md` §8）。
     /// forward は `BackendOps::scalar_unary` → `Unsupported` のときのみ `eval::scalar::unary` へフォールバック
     /// （`grad.rs::scalar_unary_with_fallback`）。VJP は `eval::scalar::unary_grad_factor` が返す係数を
     /// `upstream` に乗じる（`grad.rs::vjp_scalar_unary`）。
@@ -514,7 +514,7 @@ pub(crate) enum Op {
         kind: fandhe_ai_tensor_core::KlDivTarget,
         reduction: crate::var::Reduction,
     },
-    /// デバイス常駐パラメータの葉ノード（`docs/device-resident-update-design.md` §3.3e）。`Op::Leaf` と異なり
+    /// デバイス常駐パラメータの葉ノード（`docs/device-resident-update-design.md`「追補: #1022 による resident-aware VJP の実装」）。`Op::Leaf` と異なり
     /// ホスト値を持たない（`TapeNode::value` は常に空の `OnceCell` のまま。`Tape::push_resident_leaf` 参照）。
     ///
     /// `fandhe_ai_autodiff::optim::device_store::DeviceParamStore` の `register_resident_params`／
@@ -539,7 +539,7 @@ pub(crate) enum Op {
     /// - 素の [`Tape::backward`]（resolver なし）では型付きエラー: 本 variant の VJP（`grad.rs`）は
     ///   `weight`（・`bias`）の `DeviceBuffer<f32>` を [`ResidentResolver`] 経由で取得する必要があり、素の
     ///   `backward` はこの解決手段を持たないため `AutodiffError::InvalidArgument`（「`DeviceParamStore::backward`
-    ///   を使え」を含むメッセージ）を返す（fail-closed。`docs/device-resident-update-design.md` §3.3e）。
+    ///   を使え」を含むメッセージ）を返す（fail-closed。`docs/device-resident-update-design.md`「追補: #1022 による resident-aware VJP の実装」）。
     ///   `DeviceParamStore::backward`（`optim::device_store`。自身が [`ResidentResolver`] を実装する）を使うと
     ///   正しく計算される。
     LinearResident {
@@ -1067,7 +1067,7 @@ pub(crate) enum Op {
     /// 1 回だけ実体化する（[`Op::Where`]／[`Op::MaskedFill`] と同じ「`Op` 自身が保持し以後再計算しない」方針）。
     /// 値は `keep` 位置（一様乱数 `u >= p`）で `scale = 1.0 / (1.0 - p)`、`drop` 位置で `0.0`
     /// （`p == 1.0` は `scale = inf` だが keep 位置が存在しないため出力へは現れない。
-    /// `docs/rng-global-contract-design.md` §3.2 のマスク契約）。`BackendOps::mul` に対応メソッドがあるため
+    /// `docs/rng-global-contract-design.md` §8 のマスク契約）。`BackendOps::mul` に対応メソッドがあるため
     /// 非融合対象（`push_eager` で常に実体化）。
     ///
     /// VJP（`grad.rs`）: `d_input = upstream ⊙ mask`（`Op::Mul` と同じ elementwise 積。`mask` は `input` と
@@ -1618,7 +1618,7 @@ pub(crate) enum Op {
 }
 
 /// [`Op::LinearResident`] の VJP（`grad.rs`）が `weight`／`bias` の `Op::ResidentLeaf { store_id, slot }` から
-/// 実際のデバイスバッファ範囲を引くための解決インタフェース（`docs/device-resident-update-design.md` §3.3e）。
+/// 実際のデバイスバッファ範囲を引くための解決インタフェース（`docs/device-resident-update-design.md`「追補: #1022 による resident-aware VJP の実装」）。
 ///
 /// `fandhe_ai_autodiff::optim::device_store::DeviceParamStore` が実装し、`Tape::backward_with_resident` から
 /// `grad::vjp` へスレッドする。`Tape` は `Send` を維持する必要があり（`tests/fusion_backend_integration.rs`

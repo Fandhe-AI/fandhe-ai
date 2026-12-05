@@ -101,7 +101,7 @@ fn gen_regression_data(
 /// 実行する共通ヘルパー本体。`eval` は「試行 params 書き込み済みの
 /// `model` から loss／勾配を評価する」処理のみを担い、snapshot 取得・
 /// 試行 params の書き込み・`Err` 時の snapshot 復元は本関数が一元的に
-/// 担う（fail-closed 復元契約 `docs/autodiff-lbfgs-decision.md` §8.3）。
+/// 担う（fail-closed 復元契約 `docs/autodiff-lbfgs-decision.md` §8「`run_fit` のバッチ処理」）。
 ///
 /// `eval` を差し替えることで、通常経路（[`lbfgs_step_on_sequential`]）と
 /// 障害注入経路（closure の 2 回目以降の評価でのみ失敗させるテスト）の
@@ -318,7 +318,7 @@ fn lbfgs_on_sequential_nan_input_fails_closed_and_restores_params() {
 /// `crates/autodiff/src/nn/optim/lbfgs.rs` の該当箇所 doc 参照）。この経路は
 /// `trial` が snapshot と bit 一致のため、line search が試行ステップ幅で
 /// パラメータを動かした**後**に失敗した場合の復元経路
-/// （`docs/autodiff-lbfgs-decision.md` §8.3 の fail-closed 復元契約の対象）を
+/// （`docs/autodiff-lbfgs-decision.md` §8「`run_fit` のバッチ処理」の fail-closed 復元契約の対象）を
 /// 検証できない。
 ///
 /// 本テストは strong Wolfe line search が**2 回目以降**に呼ぶ closure 内でのみ

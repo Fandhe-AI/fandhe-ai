@@ -24,7 +24,7 @@
 /// フェーズ 2（`macos_impl::phase2_fine_barrier_ab`）の 1 run 分の集計から
 /// 単一 run の参考 verdict を計算する純関数。
 ///
-/// 閾値は `docs/perf/metal-gemm-fine-barrier-ab.md` §判断基準の定数化。macOS 依存部分を持たず
+/// 閾値は `docs/perf/metal-gemm-fine-barrier-ab.md`「判断基準」節の定数化。macOS 依存部分を持たず
 /// `#[cfg(target_os = "macos")]` の外に置き、Linux CI のユニットテストでも検査する。
 /// 最終的な採否は 5 run 中央値に基づき人間が確定し、`verdict=` ログは中間証跡にとどまる。
 // 本体は macOS の `macos_impl::main` と `single_run_verdict_tests` からだけ使われる。
@@ -57,7 +57,7 @@ impl SingleRunVerdict {
 }
 
 /// 採否判断における小サイズ（256/512/1024）の許容劣化率下限
-/// （`docs/perf/metal-gemm-fine-barrier-ab.md` §判断基準の「劣化中央値
+/// （`docs/perf/metal-gemm-fine-barrier-ab.md`「判断基準」節の「劣化中央値
 /// 5% 超がない」を定数化したもの。`head_over_base` 比がこの値以上であれば
 /// 劣化許容範囲内と判定する）。
 ///

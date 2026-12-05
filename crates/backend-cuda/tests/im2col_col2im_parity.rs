@@ -1,4 +1,4 @@
-//! `BackendOps::im2col`／`col2im`（Conv2d の im2col+GEMM 展開・畳み戻し。設計 `docs/conv-ops-design.md` §1766。
+//! `BackendOps::im2col`／`col2im`（Conv2d の im2col+GEMM 展開・畳み戻し。設計 `docs/conv-ops-design.md` §15 の #1766 節。
 //! イシュー #1766）の CPU-CUDA 数値一致検証。
 //!
 //! `constant_pad_parity.rs`・`scan_parity.rs` と同じ構成: 環境適応スモーク（属性なし。通常 CI で実行し、CUDA 非搭載環境では
@@ -175,7 +175,7 @@ struct Case {
 }
 
 /// README（`docs/perf/logs/cuda-conv2d-1766/README.md`）・設計 doc
-/// （`docs/conv-ops-design.md` §1766）が明記する形状網羅の本体:
+/// （`docs/conv-ops-design.md` §15 の #1766 節）が明記する形状網羅の本体:
 /// 重なり窓・dilation・groups／depthwise・padding のみの窓・座標
 /// アンダーフロー形状を含む。
 const CASES: &[Case] = &[

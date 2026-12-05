@@ -13,7 +13,7 @@
 //! **方式**:
 //! - `Dropout`（V1+V2）: 写しは `dropout_with_mask(記録済みマスク)`。`Var::dropout` は
 //!   マスクを引き直してグローバル RNG を消費するため呼ばない（`docs/rng-global-contract-design.md`
-//!   §3.2）。cgrad は `where_cond(mask != 0, g·mask, 0)`。keep 位置は 1 階の
+//!   §8）。cgrad は `where_cond(mask != 0, g·mask, 0)`。keep 位置は 1 階の
 //!   `vjp_elementwise_mul` と同じ IEEE 乗算 1 回で bit 一致する。drop 位置は 1 階が `g·0`
 //!   （g が非有限なら NaN、負の有限値なら `-0.0`）、cgrad は `+0.0` を返す（既知の差。§56.2）。
 //! - `Interpolate` の `Nearest`・`NearestExact`（V1）: `zeros.scatter_add(index, g)`。

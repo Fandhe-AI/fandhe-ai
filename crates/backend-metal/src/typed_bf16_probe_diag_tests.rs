@@ -17,7 +17,7 @@
 //!
 //! 実測記入欄: 実機（Apple Silicon）での `#[ignore]` テストは未実測。実行コマンド・保存先は
 //! `docs/perf/logs/metal-typed-bf16-probe-1706/README.md`、結果の転記先は
-//! `docs/backend-dtype-dispatch-design.md` §13.6。
+//! `docs/backend-dtype-dispatch-design.md` §15。
 
 use objc2::rc::Retained;
 use objc2_foundation::NSString;

@@ -49,7 +49,7 @@ pub enum ParityPath {
     /// （カーネルのバグではない）。ゼロ fail が成立するのは 1x1x1（sub-K-tile）のみで、これは
     /// `wmma_tf32_opt_kernel_matches_reference_across_shapes`・`wmma_tf32_opt_kernel_k4096_stress`
     /// （いずれも `src/gemm.rs`）が `fandhe_ai_backend_cpu::assert_parity` で検査する。
-    /// tolerance 定数は変更しない（`docs/perf/cuda-parity-baseline.md` §9.11）。
+    /// tolerance 定数は変更しない（`docs/perf/cuda-parity-baseline.md` §10.4.2）。
     WmmaTf32Opt,
     /// opt-staged カーネル（cp.async 多段パイプライン・fragment 先読み。
     /// イシュー #500）単独の非後退ゲート。
@@ -470,7 +470,7 @@ pub static BASELINES: &[ParityBaseline] = &[
     //
     // 実測: DGX Spark GB10（sm_121・CUDA 13.0）、GPU アイドル（`nvidia-smi --query-gpu=utilization.gpu` 0%）
     // を確認のうえ 2 回計測し、fail_count・max_abs_diff・max_rel_err・mean_abs_diff が完全一致
-    // （`docs/perf/cuda-parity-baseline.md` §9.11）。ceiling は表示 4 桁の最終桁を +1 した天井値
+    // （`docs/perf/cuda-parity-baseline.md` §10.4.2）。ceiling は表示 4 桁の最終桁を +1 した天井値
     // （既存行と同じ表記丸め対応の規約。`ParityBaseline::baseline_mean_abs_diff_ceiling` 参照）。
     ParityBaseline {
         path: ParityPath::WmmaTf32Opt,

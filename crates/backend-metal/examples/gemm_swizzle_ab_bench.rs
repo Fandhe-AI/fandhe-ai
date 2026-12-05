@@ -28,7 +28,7 @@
 /// フェーズ 2（prepared 境界）・フェーズ 3（転送込み境界）双方の 1 run 分の集計から
 /// 単一 run の参考 verdict を計算する純関数。
 ///
-/// 閾値は `docs/perf/metal-gemm-tgid-swizzle-ab.md` §判断基準の定数化。採用の必要条件が
+/// 閾値は `docs/perf/metal-gemm-tgid-swizzle-ab.md`「判断基準」節の定数化。採用の必要条件が
 /// 両境界での size 2048/4096 の改善なので、フェーズ 2・3 **双方**の比列を受け取る。
 /// macOS 依存部分を持たず `#[cfg(target_os = "macos")]` の外に置き、Linux CI でも検査する。
 /// 最終的な採否は 5 run 中央値に基づき人間が確定し、`verdict=` ログは中間証跡にとどまる。
@@ -64,7 +64,7 @@ impl SingleRunVerdict {
 
 /// 採否判断における小〜中サイズ（256/512/1024。フェーズ 3 は 512/1024 の
 /// み対象）の許容劣化率下限（`docs/perf/metal-gemm-tgid-swizzle-ab.md`
-/// §判断基準の「小〜中形状で有意な劣化（spread 相当を超える悪化）が
+/// 「判断基準」節の「小〜中形状で有意な劣化（spread 相当を超える悪化）が
 /// ない」を、`bench_harness::ab::STABILITY_SPREAD_GATE`（0.05）から導出した
 /// 値として定数化したもの。新規閾値の導入ではない。
 /// `gemm_fine_barrier_ab_bench.rs::SMALL_SIZE_REGRESSION_TOLERANCE_RATIO`
@@ -79,7 +79,7 @@ const SMALL_SIZE_REGRESSION_TOLERANCE_RATIO: f64 = 1.0 - bench_harness::ab::STAB
 /// 1 件でも残ったか（ラウンド間ばらつきが大きく計測値を信頼できないため
 /// `Undetermined` へ倒す安全側判断）。
 ///
-/// 判断基準（`docs/perf/metal-gemm-tgid-swizzle-ab.md` §判断基準〈#795
+/// 判断基準（`docs/perf/metal-gemm-tgid-swizzle-ab.md`「判断基準」節〈#795
 /// 改定版〉）:
 /// - `large_ok`: フェーズ 2・フェーズ 3 **双方**で size 2048/4096 の
 ///   `head_over_base` が改善（>1.0）している

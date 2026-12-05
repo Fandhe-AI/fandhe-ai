@@ -6,7 +6,7 @@
 # .claude/rules/deps-policy.md）として条件付きユーザー承認済み（2026-08-20）であり、
 # 本体 workspace の依存グラフ（`cargo tree --workspace`・cargo-deny・各 CI ジョブの
 # 走査対象）へは一切現れない構成とする（`docs/oss-comparison-harness-decision.md`
-# §2.1 の設計判断）。
+# 「配置」節の設計判断）。
 #
 # `backend-cpu`・`bench-harness` は workspace member への path 依存で参照する。
 # member 側の `version.workspace = true` 等の継承は「member 自身が属する workspace」
@@ -46,8 +46,8 @@ rayon = "=1.12.0"
 # `Cargo.toml` / `Cargo.lock`）への混入禁止・(2) 独立 workspace（`scripts/bench/
 # oss-gemm-compare/` 限定・`=x.y.z` 完全固定）・(3) 専用 `deny.toml` による
 # advisories/bans/licenses/sources 監査・(4) `scripts/check-forbidden-deps.sh` の
-# 走査対象化、が必須条件（`docs/oss-comparison-harness-decision.md` §2.1「スコープ
-# 解釈のユーザー承認」節）。以後の本パッケージへの依存追加・変更もこれらの条件を
+# 走査対象化、が必須条件（`docs/oss-comparison-harness-decision.md` 「外部依存の扱い」節の「スコープ
+# 解釈のユーザー承認」）。以後の本パッケージへの依存追加・変更もこれらの条件を
 # 満たす限りで許容される。再現性確保のため `=x.y.z` 完全固定＋本パッケージ専用
 # `Cargo.lock` をコミットする。crates.io 実測最新安定版（2026-08-20 時点）を採用する。
 #

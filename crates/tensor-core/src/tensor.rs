@@ -39,7 +39,7 @@ struct Storage<T: Element> {
 /// `Clone` は `Arc` のポインタ複製のみで安価。`PartialEq` は意図的に derive しない:
 /// `offset`/`strides` が異なる同値 view を構造的に不一致と誤判定するため。
 // `Debug` は手書き実装（`tensor_fmt.rs`）。派生 `Debug` は構造体フィールドをそのまま出力して値が見えず、
-// `Tape: Debug`（`docs/public-api-design.md` §7）越しに多数の `Tensor` を持つ `Var`/`Op` のダンプで
+// `Tape: Debug`（`docs/fusion-graph-design.md` §3.4）越しに多数の `Tensor` を持つ `Var`/`Op` のダンプで
 // debuggability が得られないため、構造情報に打ち切り付きの値プレビューを加える。
 #[derive(Clone)]
 pub struct Tensor<T: Element> {

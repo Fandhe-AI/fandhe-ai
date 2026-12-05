@@ -474,7 +474,7 @@ fn end_to_end_dispatch_metal_matches_cpu_when_available_or_returns_typed_error()
 /// 合成（非融合基準）と REQ-2 複合判定で一致することを固定する。
 /// プランは `fused_elementwise_parity.rs` の ew4（add→relu→exp→tanh）と
 /// 同型（`fandhe_ai_tensor_core::FusionPlan::from_ops` はクレート間構築経路。
-/// `docs/kernel-fusion.md` §3.4 根拠）。
+/// `docs/fusion-graph-design.md` §3.4 根拠）。
 #[test]
 fn cpu_run_fused_via_backend_ops_is_wired_and_matches_sequential_composition() {
     let cpu = CpuBackendOps::new();

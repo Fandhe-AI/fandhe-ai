@@ -800,7 +800,7 @@ impl Tape {
     /// 素の [`Tape::backward`] はこの解決手段を持たず型付きエラーで
     /// 拒否する（`fandhe_ai_autodiff::optim::device_store::
     /// DeviceParamStore::backward` doc・`docs/device-resident-update-
-    /// design.md` §3.3e 参照）。`step_device_param_store` と同じ理由の
+    /// design.md`「追補: #1022 による resident-aware VJP の実装」参照）。`step_device_param_store` と同じ理由の
     /// 薄い委譲であり、`BackendOps`／`MemoryOps` を利用者向け公開面へ
     /// 露出しない（`crate::lib.rs` モジュール doc「公開面の設計」・
     /// REQ-12）。

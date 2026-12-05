@@ -32,7 +32,7 @@ fn view_transpose_display_matches_contiguous_via_facade() {
 
 #[test]
 fn truncation_bounds_output_for_large_tensor_via_facade() {
-    // `Tape: Debug`（`docs/public-api-design.md` §7 の公開契約）越しに
+    // `Tape: Debug`（`docs/fusion-graph-design.md` §3.4 の公開契約）越しに
     // 巨大テンソルがダンプされても出力サイズが有界であることを
     // facade 経由でも確認する（DoS 耐性。`.claude/rules/security.md`
     // A04 観点）。200x200 は各軸長（200）が `2 * FMT_EDGE_ITEMS` を
