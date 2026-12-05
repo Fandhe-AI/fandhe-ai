@@ -9,7 +9,7 @@ MLX で組んだモデルを fandhe-ai へ移すと、同じ設定でも結果�
 |---|---|---|
 | `conv1d` の入力の並び | `[N, L, C]` | `[N, C, L]` |
 | `conv1d` の重みの並び | `[Cout, K, Cin]` | `[Cout, Cin / groups, K]` |
-| AdamW の補正（bias correction） | 既定でなし | あり（常時。現状は切れない） |
+| AdamW の補正（bias correction） | 既定でなし | 既定であり（`bias_correction: false` で切れる） |
 | AdamW の `weight_decay` 既定 | 設定による | 0.01（torch と同じ） |
 
 fandhe-ai の `conv1d` は torch と同じ並びです（出力は `[N, Cout, Lout]`）。
@@ -36,12 +36,22 @@ let x_ncl = x.permute(&[0, 2, 1])?.contiguous();
 
 ## AdamW の補正
 
-fandhe-ai の AdamW は torch と同じ補正（`lr / bias_correction1`、`sqrt(v) / sqrt(bias_correction2)`）を
-常に掛けます。MLX の AdamW は既定で補正を掛けないため、同じ `lr`・`beta` でも学習初期の
+fandhe-ai の AdamW は既定で torch と同じ補正（`lr / bias_correction1`、`sqrt(v) / sqrt(bias_correction2)`）を
+掛けます。MLX の AdamW は既定で補正を掛けないため、同じ `lr`・`beta` でも学習初期の
 更新量が異なり、損失の軌跡が一致しません。
 
-現状、補正を切る設定はありません（`AdamWConfig` のフィールドは `lr`・`beta1`・`beta2`・`eps`・
-`weight_decay` のみ）。補正を切る設定が入ったら、このページの表と本節を書き換えます。
+`bias_correction: false` にすると MLX の `bias_correction=False` と同じ更新式になります。
+
+```rust
+use fandhe_ai::optim::AdamWConfig;
+
+let config = AdamWConfig {
+    bias_correction: false,
+    ..AdamWConfig::default()
+};
+```
+
+m・v の更新に FMA（`f32::mul_add`）を使うため、MLX と bit 一致はしません（数値一致の複合判定の範囲です）。
 
 ## weight_decay
 
