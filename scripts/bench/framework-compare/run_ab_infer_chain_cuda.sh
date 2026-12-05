@@ -169,7 +169,7 @@ nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits >"$OUT/nvid
 
 # 事前登録した受け入れ契約（イシュー #1689・`docs/perf/
 # infer-chain-single-sync-cuda-ab.md` §「事前登録規則」）は reuse セルの
-# みを必須判定とする（`predict_resident` が本 PR の変更対象・fresh は
+# みを必須判定とする（`predict_resident` が変更対象・fresh は
 # `model.forward` 経路で非到達のため対照）。`--modes reuse` を明示し、
 # fresh 参考行が必須判定へ混入するのを防ぐ（#1548 と同型）。
 # `--require-checksum-exact` は事前登録規則が reuse セルの checksum

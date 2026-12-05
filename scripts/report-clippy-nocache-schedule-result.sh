@@ -79,8 +79,8 @@ cmd_report() {
   local now
   now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
-  # Issue の起票・追記・クローズ（状態変更）は schedule 実行に限定する（コードレビュー
-  # 指摘 #940）。workflow_dispatch は任意のブランチ／コミットで手動実行できるため、
+  # Issue の起票・追記・クローズ（状態変更）は schedule 実行に限定する。
+  # workflow_dispatch は任意のブランチ／コミットで手動実行できるため、
   # 状態変更を許すと検証用ブランチでの手動実行の失敗が main 用の固定タイトル障害
   # Issue を誤って起票・追記したり、成功が未復旧の main の Issue を誤ってクローズ
   # したりしうる（定期検証結果の fail-closed な可視化という運用契約を壊す）。

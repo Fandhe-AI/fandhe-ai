@@ -1532,8 +1532,7 @@ class TrainPhasesSectionTests(unittest.TestCase):
         self.assertTrue(has_train_phases_invalid)
         text = "\n".join(lines)
         self.assertIn("重複", text)
-        # 分母が一意に決まらないため比の算出不能警告が出る（修正前は
-        # 最初の "step_total" 行が無検証に分母として使われていた）。
+        # 分母が一意に決まらないため比の算出不能警告が出る。
         self.assertIn("step_total 行が欠落または不正", buf.getvalue())
 
     def test_negative_phase_index_is_invalid(self):

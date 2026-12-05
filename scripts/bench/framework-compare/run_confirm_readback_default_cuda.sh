@@ -397,7 +397,7 @@ discard_pre_measure_gate_log() {
 }
 
 # stderr の退避先は mktemp（排他作成・推測不能名）。固定名のリダイレクトは
-# 既存リンクをたどるため使わない（PR #2456 P0 と同型）。
+# 既存リンクをたどるため使わない。
 BUILD_ERR="$(mktemp)"
 RUN_ERR="$(mktemp)"
 echo "== build bench-fandhe (HEAD path patch) =="
@@ -430,7 +430,7 @@ BIN_SHA="$(sha256_of target/release/bench-fandhe)"
 BIN_SOURCE_REL="path:crates/facade"
 echo "bench-fandhe sha256: $BIN_SHA (source: $BIN_SOURCE_REL)"
 
-# manifest の書き込み失敗・内容不備は計測前に fail-closed で停止する（PR #2456 P1）。
+# manifest の書き込み失敗・内容不備は計測前に fail-closed で停止する。
 # この時点で排他作成済みの一時ファイルと専有ゲートログは、計測が走っていないため掃除する
 # （同一 LABEL の再試行を塞がない）。
 abort_before_measure() { # abort_before_measure <理由>
@@ -565,8 +565,8 @@ uptime 2>&1 || true
 # 一時ファイルを最終パスへ排他的に公開する。`ln`（ハードリンク）は宛先が
 # 既存（dangling シンボリックリンク含む）なら EEXIST で失敗するため、計測中に
 # 作られた同一 label の結果や既存の退避先を上書きしない（`mv -f` は無条件に
-# 置換するため使わない。PR #2456 P0）。
-# PR #2456 P1: 4 ファイルは「全部公開できたときだけ」成立させる。途中の ln 失敗時は
+# 置換するため使わない）。
+# 4 ファイルは「全部公開できたときだけ」成立させる。途中の ln 失敗時は
 # この実行が作成した正規パスだけを巻き戻し（既存ファイルは触らない）、結果は *.tmp に残す。
 # 成功時のみ全 ln 完了後に一時ファイルを削除する。manifest は最後に公開し完了印とする。
 publish_set() { # publish_set <src1> <dst1> [<src2> <dst2> ...]

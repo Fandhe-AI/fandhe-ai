@@ -76,7 +76,7 @@ fn readout<B: Backend, const D: usize>(
 /// JSONL の `tf32` ラベル（`Record.tf32`）と第 3 救済項の単位丸め `u`
 /// 選択を**この 1 箇所からのみ**導出することで、両者のドリフト（片方だけ
 /// 更新し忘れる事故）を構造的に防ぐ（`docs/candle-parity-precision-class-decision.md`
-/// §9 のデータ依存順序に関する指摘への対応）。`run_gemm` は
+/// §9 のデータ依存順序）。`run_gemm` は
 /// `GemmReference::verify` が呼ばれる**より前**にこの精度クラスを
 /// `GemmReference::with_precision` へ供給する。
 fn precision_class(device: &str) -> PrecisionClass {
