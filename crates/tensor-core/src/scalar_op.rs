@@ -72,7 +72,7 @@ pub enum ScalarUnaryOp {
     /// この差異により CPU 参照実装（`backend-cpu::scalar_elementwise`）
     /// は既存 `elementwise::relu` へ委譲せず、本 variant 専用の
     /// `NaN` 伝播分岐を持つ（`docs/scalar-op-dispatch-design.md`
-    /// §3.6 参照）。劣勾配は `x == 0` で `0`。
+    /// §6 参照）。劣勾配は `x == 0` で `0`。
     Relu,
     /// `exp(x)`。既存 `BackendOps::exp` と同一定義（CPU 参照実装は
     /// `elementwise::exp` へ委譲し bit 同一）。

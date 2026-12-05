@@ -1,5 +1,5 @@
 //! `CpuBackendOps::scalar_unary`／`scalar_binary`（イシュー #1634）の
-//! 受け入れ条件テスト。`docs/scalar-op-dispatch-design.md` §6.2 対応。
+//! 受け入れ条件テスト。`docs/scalar-op-dispatch-design.md` §11 対応。
 //!
 //! 判定式・許容誤差の独自定義は行わない。CPU 単体（同一マシン・
 //! 同一 `f32` std 関数のため `rayon` 分割は数値に影響しない。
@@ -321,7 +321,7 @@ fn scalar_ops_match_existing_five_ops_for_non_nan_inputs() {
 
 /// `ScalarUnaryOp::Relu` は既存 `BackendOps::relu` と異なり `NaN` を
 /// 伝播する（意図的な差異。`tensor-core::scalar_op::ScalarUnaryOp::Relu`
-/// doc・`docs/scalar-op-dispatch-design.md` §3.6 参照）。
+/// doc・`docs/scalar-op-dispatch-design.md` §6 参照）。
 #[test]
 fn scalar_relu_diverges_from_existing_relu_only_for_nan_input() {
     let ops = CpuBackendOps::new();

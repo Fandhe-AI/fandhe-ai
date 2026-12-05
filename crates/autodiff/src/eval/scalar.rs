@@ -45,7 +45,7 @@ pub(crate) fn binary(lhs: &Tensor<f32>, rhs: &Tensor<f32>, op: ScalarBinaryOp) -
 // を避けるための forward 記録値）を受け取り、`upstream` に乗じる係数
 // テンソルを返す（`grad.rs::vjp_elementwise_mul` へ渡す想定）。
 //
-// 数値規約（`docs/scalar-op-dispatch-design.md` §3.4 が正）:
+// 数値規約（`docs/scalar-op-dispatch-design.md` §7 が正）:
 // - `Relu`／`Abs` の劣勾配は `x == 0` で `0`。
 // - `Clamp` は範囲外で勾配 `0`、境界上（`x == min`／`x == max`）は `1`
 //   を通す（PyTorch の `min <= x <= max` 判定と同じ）。`min > max` は

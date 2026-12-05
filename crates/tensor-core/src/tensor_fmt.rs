@@ -4,7 +4,7 @@
 //! 見えない。facade 利用者（`fandhe_ai::Tensor` は再エクスポート経由で本実装へ到達する）向けに、PyTorch の
 //! `print(t)` 相当の debuggability を補う。
 //!
-//! `Tape: Debug` は公開契約（`docs/public-api-design.md` §7）で、`Tape`/`Var`/`Op` は多数の `Tensor` を保持しうる。
+//! `Tape: Debug` は公開契約（`docs/fusion-graph-design.md` §3.4）で、`Tape`/`Var`/`Op` は多数の `Tensor` を保持しうる。
 //! そのため値の出力は必ず打ち切り、総出力サイズと走査コストを shape に依らず有界にする
 //! （`.claude/rules/security.md` A04 DoS 観点）。
 //!

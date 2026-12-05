@@ -3298,7 +3298,7 @@ pub trait BackendOps {
     /// `torch.unique_consecutive` 相当）。要求出力（`inverse`／`counts`）に関わらず常に 3 出力
     /// （[`UniqueExtOutput`]）を返す。呼び出し元は `fandhe_ai_autodiff::topk_unique_ops`。
     ///
-    /// # 契約（`docs/autodiff-topk-unique-ops-decision.md` §2.4 が正）
+    /// # 契約（`docs/autodiff-topk-unique-ops-decision.md` §2.3 が正）
     /// - `dim = None`: 入力を row-major で平坦化し、`(値, 元添字)` を `f32::total_cmp` 昇順＋元添字昇順で安定ソート、
     ///   隣接要素を IEEE `==` で群化する（順序キー・重複判定は [`Self::unique`] と同じ）。群代表は群の先頭
     ///   （`-0.0` が代表）、NaN はすべて個別の群。`inverse[i]` は位置 `i` の群番号、`counts` は各群のサイズ。
@@ -3370,7 +3370,7 @@ pub trait BackendOps {
     }
 
     /// デバイス常駐 `w`（・`bias`）のまま `y = a @ w (+ bias)` を計算する。
-    /// 設計: `docs/device-resident-update-design.md` §3.3e。
+    /// 設計: `docs/device-resident-update-design.md`「追補: #1022 による resident-aware VJP の実装」。
     ///
     /// `DeviceParamStore::linear_forward`（`fandhe_ai_autodiff::optim::device_store`）が学習 forward で使う。
     /// `a` はホスト常駐の活性値、`w` はデバイス常駐の学習対象パラメータ。**本メソッドは `w`／`bias` を
@@ -4780,7 +4780,7 @@ pub trait BackendOps {
 
     /// `a op b`（`op` は [`BinaryElementwiseOp`]）を `a`／`b`／戻り値いずれも [`DeviceBuffer`] 常駐の
     /// まま計算する。H2D／D2H・同期なしにストリーム／コマンドバッファへ積み、連鎖させて最後に 1 回
-    /// だけ `download` できる（動機は `docs/inference-forward-fixed-cost-design.md` §2.3）。
+    /// だけ `download` できる（動機は `docs/inference-forward-fixed-cost-design.md` §2）。
     ///
     /// - 前提: `a`・`b` は shape 完全一致（ブロードキャスト非対応。不一致は `BackendError::ShapeMismatch` で fail-closed）。
     /// - 数値: ホスト版（`BackendOps::add`／`mul`）と同一カーネルで bit 同一。

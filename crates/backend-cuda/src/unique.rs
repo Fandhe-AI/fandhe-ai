@@ -18,7 +18,7 @@
 //!    `docs/backend-cuda-async-execution-design.md` §3 と同じ前提）。
 //! 5. `readback` で 1 回だけ D2H（`memory.rs::readback` の唯一の同期点契約）し、先頭 `n` 要素を `key_to_f32` で
 //!    復元してからホスト側で `dedup_by(==)` する（GPU 側 prefix-sum 圧縮は行わない。
-//!    `docs/unique-facade-exposure-decision.md` §3.1）。
+//!    `docs/unique-facade-exposure-decision.md` §2）。
 
 use std::sync::Arc;
 

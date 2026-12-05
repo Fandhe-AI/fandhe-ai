@@ -5,7 +5,7 @@
 //! 比べる。2 経路の差は出力バッファの確保方式だけになる。
 //!
 //! **本番既定は `GEMM_OUTPUT_PARALLEL_ZERO_MIN_ELEMS = usize::MAX`（並列分岐は常に
-//! 無効）**。N=2048 で後退が確認され、独立再計測（`docs/perf/cpu-matmul-fixed-cost-impl.md`
+//! 無効）**。N=2048 で後退が確認され、独立再計測（`docs/perf/cpu-gemm-candle-gate-remeasurement.md`
 //! §20.7）で REJECT になったため。本ファイルの `ops.gemm(..)` は形状に依らず常に
 //! `zeroed_output` の逐次分岐を通る。並列分岐の bit 一致は
 //! `crates/backend-cpu/src/ops.rs::zeroed_output_tests::

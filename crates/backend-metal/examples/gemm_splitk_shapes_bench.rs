@@ -296,7 +296,7 @@ mod macos_impl {
     /// 次元で `dispatch_tiled_prepared` が実際に使う値）を出力する。
     /// `analytics::analyze`（機種ゲートなし・非パディング次元基準）との
     /// 乖離を §4 記入時に区別できるようにするための行（`docs/perf/
-    /// metal-gemm-splitk-shapes.md` §3.1 参照）。
+    /// metal-gemm-splitk-shapes.md` §3 参照）。
     fn print_resolved_tile_line(label: &str, m: usize, n: usize, k: usize, p: &PreparedShape) {
         let cfg = p.cfg;
         let resolved_groups_m = (p.m_eff as u64).div_ceil(cfg.bm as u64);
@@ -337,7 +337,7 @@ mod macos_impl {
         // 乖離しうる（M4 Max では `(512,512,512)` 近傍が厳密一致テーブルに
         // 発火し `CANDIDATES[5]` を選ぶ場合がある。§4 記入時に解析値の
         // `actual_groups` をそのまま対照タイルの実測根拠として扱わない
-        // ための出力。`docs/perf/metal-gemm-splitk-shapes.md` §3.1 参照）。
+        // ための出力。`docs/perf/metal-gemm-splitk-shapes.md` §3 参照）。
         print_resolved_tile_line("target", tm, tn, tk, &target_prepared);
         print_resolved_tile_line("control", s, s, s, &control_prepared);
 

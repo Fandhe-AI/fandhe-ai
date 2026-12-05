@@ -2542,7 +2542,7 @@ impl DeviceParamStore {
 
         // `any_resident` のとき `flat_grad` は読まれず、消費するのは後段の
         // `if !any_resident` 分岐だけ。使われない total_numel 分の確保を
-        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §7-1）。
+        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §9）。
         let mut flat_grad: Vec<f32> = if any_resident {
             Vec::new()
         } else {
@@ -3293,7 +3293,7 @@ impl DeviceParamStore {
 
         // `any_resident` のとき `flat_grad` は読まれず、消費するのは後段の
         // `if !any_resident` 分岐だけ。使われない total_numel 分の確保を
-        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §7-1）。
+        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §9）。
         let mut flat_grad: Vec<f32> = if any_resident {
             Vec::new()
         } else {
@@ -3601,7 +3601,7 @@ impl DeviceParamStore {
 
         // `any_resident` のとき `flat_grad` は読まれず、消費するのは後段の
         // `if !any_resident` 分岐だけ。使われない total_numel 分の確保を
-        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §7-1）。
+        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §9）。
         let mut flat_grad: Vec<f32> = if any_resident {
             Vec::new()
         } else {
@@ -3903,7 +3903,7 @@ impl DeviceParamStore {
 
         // `any_resident` のとき `flat_grad` は読まれず、消費するのは後段の
         // `if !any_resident` 分岐だけ。使われない total_numel 分の確保を
-        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §7-1）。
+        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §9）。
         let mut flat_grad: Vec<f32> = if any_resident {
             Vec::new()
         } else {
@@ -4182,7 +4182,7 @@ impl DeviceParamStore {
 
         // `any_resident` のとき `flat_grad` は読まれず、消費するのは後段の
         // `if !any_resident` 分岐だけ。使われない total_numel 分の確保を
-        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §7-1）。
+        // 避ける（#3194・`docs/perf/cpu-reuse-device-update.md` §9）。
         let mut flat_grad: Vec<f32> = if any_resident {
             Vec::new()
         } else {

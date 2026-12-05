@@ -13,7 +13,7 @@
 //!
 //! `ShapeMismatch` も `Unsupported` と同列にフォールバックする。境界ケースの検証を
 //! ホスト実装と二重管理せず、opt-in ON／OFF でホストの型付きエラーを一致させるため
-//! （`docs/onnx-gpu-execution-decision.md` §3.2）。
+//! （`docs/onnx-gpu-execution-decision.md` §2.1）。
 //!
 //! 数値契約: device 結果はホスト実装と一般に bit 一致しない（部分和の結合順序が異なる）。
 //! REQ-2 統一複合判定（相対誤差 1e-3 未満または絶対誤差 1e-5 未満）で突合する。

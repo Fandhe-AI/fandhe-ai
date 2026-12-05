@@ -4440,7 +4440,7 @@ impl<'t> Var<'t> {
     /// # マスク生成
     ///
     /// `crate::grad::dropout_mask` が [`fandhe_ai_tensor_core::rng::rand`] を経由してホスト側だけで
-    /// 生成する（`BackendOps` を経由しない。`docs/rng-global-contract-design.md` §3.2）。
+    /// 生成する（`BackendOps` を経由しない。`docs/rng-global-contract-design.md` §8）。
     ///
     /// # エラー
     ///

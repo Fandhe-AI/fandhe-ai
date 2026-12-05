@@ -15,7 +15,7 @@
 //!
 //! **`ScalarUnaryOp::Relu` のみ例外**: 既存 `BackendOps::relu`（`f32::max` で `NaN` を伝播しない）と
 //! 異なり `NaN` を明示的に伝播する。非 `NaN` 入力では `x.max(0.0)` と同値で bit 同一
-//! （意図的な差異。`docs/scalar-op-dispatch-design.md` §3.6 参照）。
+//! （意図的な差異。`docs/scalar-op-dispatch-design.md` §6 参照）。
 
 use fandhe_ai_tensor_core::{
     Element, ScalarBinaryOp, ScalarUnaryOp, ShapeError, Tensor, elementwise_out_shape,

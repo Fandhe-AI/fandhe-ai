@@ -35,7 +35,7 @@ struct Header {
 /// バイト列（`.npy` ファイルの内容そのもの）から `Tensor<f32>` を
 /// 読み取る。
 ///
-/// 手順（`docs/tensor-core-npy-npz-io-decision.md` §3.3 準拠）:
+/// 手順（`docs/tensor-core-npy-npz-io-decision.md` §4 準拠）:
 /// 1. magic・バージョンを検証する
 /// 2. ヘッダ長フィールド（v1: u16、v2/v3: u32）を読み、上限・範囲を
 ///    検査してからヘッダ本体を取り出す
@@ -253,7 +253,7 @@ pub(crate) fn npy_encoded_len(shape: &[usize]) -> Result<u64, NpyError> {
 /// `t`（C 順に実体化して）を npy 形式のバイト列へ直列化する。
 ///
 /// 出力は NumPy `np.save` の C 順 `<f4` 出力と**バイト完全一致**する
-/// ことを目標とする（`docs/tensor-core-npy-npz-io-decision.md` §3.4）。
+/// ことを目標とする（`docs/tensor-core-npy-npz-io-decision.md` §6）。
 /// 非 contiguous な view（transpose・narrow 等）は `host_slice()` で
 /// C 順に実体化してから書く。
 ///
@@ -327,7 +327,7 @@ fn format_shape_tuple(shape: &[usize]) -> String {
 
 /// npy ヘッダ辞書の専用最小パーサ。
 ///
-/// 受理する形（`docs/tensor-core-npy-npz-io-decision.md` §3.3）:
+/// 受理する形（`docs/tensor-core-npy-npz-io-decision.md` §4）:
 /// `{` キー `:` 値 (`,` キー `:` 値)* `,`? `}` の後ろに空白と `\n` のみ。
 /// キーは `descr`／`fortran_order`／`shape` の 3 つで、順不同・各 1 回
 /// ずつ必須。未知キー・重複・欠落はすべて `InvalidHeader`。

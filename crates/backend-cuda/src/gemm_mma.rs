@@ -1009,8 +1009,7 @@ mod tests {
         // （40x72x160。#494 時点の MMA_BM=64/MMA_BN=128/MMA_BK=32 の
         // 非整数倍）・
         // 大形状（256x256x4096。B-0/#491 parity 非後退契約の mma_f16 行と
-        // 同一形状。docs/perf/cuda-parity-baseline.md 参照）を横断する
-        // （#492 実装計画 §5-5）。
+        // 同一形状。docs/perf/cuda-parity-baseline.md 参照）を横断する。
         let shapes: [(u32, u32, u32); 3] = [(16, 8, 16), (40, 72, 160), (256, 256, 4096)];
         let seed: u64 = 9999;
 

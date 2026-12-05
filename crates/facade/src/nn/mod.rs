@@ -22,7 +22,7 @@
 //!
 //! **例外**: `Transformer`・
 //! `TransformerDecoderLayer`・`TransformerConfig` は型として再エクスポートする
-//! （`docs/autodiff-transformer-decoder-decision.md` §承認事項の承認形）。構築と学習は
+//! （`docs/autodiff-transformer-decoder-decision.md` 「承認事項」節）。構築と学習は
 //! `compat::Sequential::add_transformer_decoder_layer`・`add_transformer` 経由で行う。
 //! 単体構築（`Transformer::new`・`TransformerDecoderLayer::new`）には
 //! `FeedForwardActivation` 等（facade 未公開）が必要で、facade だけでは行えない

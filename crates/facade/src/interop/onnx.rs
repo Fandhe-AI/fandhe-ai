@@ -318,7 +318,7 @@ impl OnnxModel {
     /// device へ到達し、`Unsupported`／`ShapeMismatch` はホストへフォールバックする。device・driver 不在
     /// や範囲外 ordinal（CUDA ordinal は 0 固定）はこの `run` 呼び出し
     /// 自体を [`OnnxError::Execution`] として fail-closed に拒否する
-    /// （ホストへの黙示フォールバックはしない。OWASP A08。`docs/onnx-gpu-execution-decision.md` §3.4）。
+    /// （ホストへの黙示フォールバックはしない。OWASP A08。`docs/onnx-gpu-execution-decision.md` §4）。
     ///
     /// **メモリ**: 実行ごとに initializer を実行時値へ複製する処理と `Constant` 属性テンソルの復号は
     /// 失敗可能確保であり、確保に失敗した場合はプロセスを終了させず [`OnnxError::Io`]（`ErrorKind::OutOfMemory`）を
@@ -552,7 +552,7 @@ fn interp_value_to_onnx(v: InterpValue) -> OnnxValue {
 /// 内部クレート（`GraphError`／`InterpError`）も `#[non_exhaustive]` で
 /// あり、対応 op・対応 dtype の拡張に伴う variant 追加に備える。
 ///
-/// 設計上の判断（`docs/facade-onnx-import-exposure-decision.md` §4.2）:
+/// 設計上の判断（`docs/facade-onnx-import-exposure-decision.md` §12.2）:
 /// 内部クレートのエラー enum（`GraphError`／`InterpError`）をそのまま
 /// ペイロードに持たせず、facade だけで名指し・`match` できる自己完結
 /// 型として定義する。承認済み公開面は `OnnxModel`／`OnnxValue`／

@@ -2,7 +2,7 @@
 //!
 //! `hip`・`hiprtc`・`gemm` 等のモジュールが返し、`lib.rs` の probe が false へ
 //! 畳み込む。本番経路で panic せずエラー値で返す契約
-//! （docs/backend-rocm-hip-ffi-decision.md §4-6）。
+//! （docs/backend-rocm-hip-ffi-decision.md §4 項目 6）。
 
 use std::fmt;
 

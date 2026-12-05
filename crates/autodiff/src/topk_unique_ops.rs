@@ -35,7 +35,7 @@
 //! しないため、置換後の組をそのまま記録すれば勾配は正しい）。
 //!
 //! **unique 拡張の契約**（詳細は `docs/autodiff-topk-unique-ops-
-//! decision.md` §2.4）: [`unique_with_options`]・[`unique_consecutive`]
+//! decision.md` §2.3）: [`unique_with_options`]・[`unique_consecutive`]
 //! は非微分・tape 非記録（既存 `Var::unique` と同型。出力形状が入力値
 //! に依存して動的に決まるため）。`unique_with_options` は
 //! `dim=None` かつ `return_inverse`／`return_counts` を要求しない
