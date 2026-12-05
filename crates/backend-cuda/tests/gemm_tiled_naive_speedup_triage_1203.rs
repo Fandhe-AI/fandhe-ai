@@ -6,7 +6,7 @@
 //!   `crates/backend-cuda/src/gemm.rs::run_f32_kernel` を共有ホスト経路とする（差分はカーネルハンドルと `LaunchConfig`
 //!   のみ）ため、4.2 倍の差の発生源は次の 2 つに限られる。(a) tiled カーネル自体（cp.async パイプライン化・128×64 結線）が
 //!   4096 で遅い。(b) 共有ホスト経路（H2D／プール確保／readback）が「64 MiB D2H 二峰性の slow モード」
-//!   （`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` §11。M=N=K=4096・f32 は 1 行列 64 MiB で該当）に
+//!   （`docs/perf/cuda-large-buffer-percall-alloc-transfer-threshold.md` §4.2・§4.4。M=N=K=4096・f32 は 1 行列 64 MiB で該当）に
 //!   tiled 側の計測中だけ入った（環境要因）。本ファイルは**結論を先取りせず**この 2 つを分離する計測のみを行い、
 //!   判定は `docs/perf/cuda-gemm-tiled-naive-speedup-4096-triage.md` にまとめる。
 //! - 計測・記録専用: `crates/backend-cuda/src/**` は変更せず、assert は「実行成功・形状」のみ（性能判定は診断出力を読んで行う）。

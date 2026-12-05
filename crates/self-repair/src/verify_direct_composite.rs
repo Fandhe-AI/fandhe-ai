@@ -117,7 +117,7 @@ impl<R: CommandRunner + Clone> RepairCompositeGate<R> {
     /// 直近の候補 diff 直接ベンチ実測の生系列を観測するための `Rc` 複製
     /// （`evidence_sink` と同じ事前取得の理由）。`signal_source: "measured"`
     /// 付きレポート組み込み（#141／#142 のスコープ）はこの観測点を消費する
-    /// 想定（out-of-scope-tracking.md §8）。
+    /// 想定（`.claude/rules/out-of-scope-tracking.md`）。
     pub fn bench_measurement_sink(&self) -> Rc<RefCell<Option<DirectBenchSignal>>> {
         Rc::clone(&self.last_bench_measurement)
     }

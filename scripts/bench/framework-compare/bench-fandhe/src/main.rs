@@ -1500,7 +1500,7 @@ fn run_train_reuse_chain(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// `forward_resident` が積むグラフは `Op::LinearResident` を含み、素の `Tape::backward` はこれを
 /// 解決できず型付きエラーで拒否する。`store` の DeviceParamStore を渡す
-/// `Tape::backward_device_param_store` が必須（`docs/device-resident-update-design.md` §3.3e・
+/// `Tape::backward_device_param_store` が必須（`docs/device-resident-update-design.md`「追補: #1022 による resident-aware VJP の実装」・
 /// `docs/compat-api-scope.md`「backward」節）。
 fn run_train_reuse_host_input(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let model = build_model()?;

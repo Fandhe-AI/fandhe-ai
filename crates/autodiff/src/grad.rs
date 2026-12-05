@@ -3887,7 +3887,7 @@ pub(crate) fn masked_fill_with_fallback(
 }
 
 /// [`Op::Dropout`] の forward（`Var::dropout`）が使うマスク生成
-/// （`docs/rng-global-contract-design.md` §3.2）。
+/// （`docs/rng-global-contract-design.md` §8）。
 ///
 /// [`fandhe_ai_tensor_core::rng::rand`]（契約どおりホスト側の
 /// グローバル RNG。`with_global_rng` 経由で `numel` 回 `[0, 1)` の

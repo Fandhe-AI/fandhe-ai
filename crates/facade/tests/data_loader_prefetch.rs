@@ -61,7 +61,7 @@ fn scalar(t: &Tensor<f32>) -> f32 {
 /// `PrefetchDataLoader(RandomSampler)` のバッチ列が、同一 `manual_seed`
 /// 下で既存 `fandhe_ai::data::DataLoader{shuffle=true}` と bit 完全一致
 /// することを worker 数・prefetch 深さの複数組み合わせで確認する
-/// （R2。`docs/tensor-core-data-prefetch-decision.md` §2.3 の決定性
+/// （R2。`docs/tensor-core-data-prefetch-decision.md` §2 の決定性
 /// 契約）。
 #[test]
 fn prefetch_data_loader_matches_facade_data_loader_bit_identical() {

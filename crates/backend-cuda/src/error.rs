@@ -160,7 +160,7 @@ pub enum CudaError {
     /// Unsupported`] へ写像し `Var::unique` のホストフォールバック
     /// （`eval::unique`）へ委ねる（`InvalidUniqueShape`〈内部契約違反〉
     /// はホストフォールバックへ流さず伝播させる方針との対比。
-    /// `docs/unique-facade-exposure-decision.md` §3.1 参照）。
+    /// `docs/unique-facade-exposure-decision.md` §3 案 A 参照）。
     UniqueSizeLimitExceeded { n: usize, limit: usize },
 
     /// scan（`scan.rs::CudaScan`。累積和／累積積）起動 API のホスト側

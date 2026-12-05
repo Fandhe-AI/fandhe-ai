@@ -835,7 +835,7 @@ fn plan_npz_member_sizes<'a>(
 
 /// 名前付きテンソル集合を npz（ZIP、STORED のみ）形式のバイト列へ
 /// 直列化する。キーを昇順に並べ、決定的な出力にする
-/// （`docs/tensor-core-npy-npz-io-decision.md` §3.6）。
+/// （`docs/tensor-core-npy-npz-io-decision.md` §10.2）。
 pub fn write_npz_bytes(map: &HashMap<String, Tensor<f32>>) -> Result<Vec<u8>, NpyError> {
     // `entries_total` は EOCD 内で 16bit 幅（u16）で書く（本関数の末尾で
     // `central_records.len() as u16` として書く箇所を参照）。本 IO は

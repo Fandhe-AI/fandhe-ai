@@ -20,7 +20,7 @@
 //!
 //! # Sampler／フック
 //!
-//! [`DataLoader`]／[`DataLoaderConfig`] の公開 API は不変に保つ（`docs/tensor-core-data-sampler-hooks-decision.md` §2.1）。
+//! [`DataLoader`]／[`DataLoaderConfig`] の公開 API は不変に保つ（`docs/tensor-core-data-sampler-hooks-decision.md` §1.1）。
 //! 添字の選び方は [`Sampler`] trait で差し替え、[`HookedDataLoader`] は [`TransformFn`]／[`CollateFn`] を足す。
 //! [`Sampler::start_epoch`] の抽選は epoch 開始時に確定し、[`RandomSampler`] は `DataLoader{shuffle=true}` と、
 //! [`WeightedRandomSampler`] は [`crate::rng::multinomial`] と同一シードで bit 完全一致する。
@@ -1559,7 +1559,7 @@ pub fn default_collate<T: Element>(samples: &[Tensor<T>]) -> Result<Tensor<T>, D
 /// `SamplerDataLoader<TensorDataset<T>>` を持つ（合成）。issue の
 /// callback シグネチャ（`Tensor` 単体）に合わせ `TensorDataset<T>`
 /// 限定とする（タプルデータセットでのサンプル単位フックは対象外。
-/// `docs/tensor-core-data-sampler-hooks-decision.md` §2.2・§6）。
+/// `docs/tensor-core-data-sampler-hooks-decision.md` §1.2・§6）。
 ///
 /// # 処理順（AC-4）
 ///

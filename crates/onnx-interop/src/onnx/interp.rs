@@ -1424,7 +1424,7 @@ fn require_single_output(node: &NodeProto) -> Result<&str, InterpError> {
 
 /// `run_with_ops_report` が返す、ノードごとの実行経路の可観測点。
 /// テスト・診断専用の内部クレート限定型であり facade へは公開しない
-/// （`docs/onnx-gpu-execution-decision.md` §3.1「dispatcher の配置」承認事項 2 参照）。
+/// （`docs/onnx-gpu-execution-decision.md` §5 承認事項 2 参照）。
 #[derive(Debug, Clone, Default)]
 pub struct DispatchReport {
     /// device（`BackendOps`）実行に到達したノード名。

@@ -302,7 +302,7 @@ fn tile_class_kernel_gpu_ab_production_sizes() {
 /// `println!` する。**`tile_class_kernel_gpu_ab_production_sizes` と違い base/head を trial 単位で
 /// 交互にしない**（N ごとに base を 40 反復 → head を 40 反復）。効果が小さい場合は
 /// 呼び出し順バイアスに注意するが、N=2048/4096 の後退（2.3〜3.1 倍）は誤差では説明できない規模
-/// （`docs/perf/metal-gemm-n4096-kernel-gap.md` §12.2-B）。大小関係への `assert!` は行わない。
+/// （`docs/perf/metal-gemm-n4096-kernel-gap.md` §12.2）。大小関係への `assert!` は行わない。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn tile_class_production_select_kernel_gpu_ab() {

@@ -27,7 +27,7 @@
 //! `crate::tape::Op::CrossEntropyLossWithOptions`。いずれも既存 `Op::MseLoss`／`Op::CrossEntropyLoss` と同じく
 //! `BackendOps` に対応メソッドを持たない融合対象外の演算のため、常にホスト参照実装（`crate::eval`）で計算し
 //! `push_eager`（実体化済み）でテープへ記録する。GPU 専用カーネルはスコープ外
-//! （`docs/autodiff-loss-ops-decision.md` §7）。
+//! （`docs/autodiff-loss-ops-decision.md` §6）。
 //!
 //! **数値契約**:
 //! - [`l1_loss`]: `eval::l1_loss_forward` が `f64` アキュムレータで `Σ|pred − target|` を蓄積し 1 回だけ

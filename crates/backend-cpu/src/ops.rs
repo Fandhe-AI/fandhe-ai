@@ -1019,7 +1019,7 @@ impl BackendOps for CpuBackendOps {
     /// 決定的）。この順序は framework-compare の既存ハーネス側 checksum
     /// 実装（`bench-common` の `checksum_f64`）と同一であり、off/on の
     /// 複合判定で完全一致することを期待する（`docs/perf/device-
-    /// checksum-readback-ab.md` §5）。
+    /// checksum-readback-ab.md`）。
     fn gemm_checksum(
         &self,
         a: &Tensor<f32>,
