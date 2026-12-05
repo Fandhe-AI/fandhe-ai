@@ -40,7 +40,8 @@ wait_load() {
   done
 }
 snap() {
-  { echo "== $1 $(date -u +%T)"; pmset -g therm 2>&1 | head -5; ps -axo pcpu,comm | sort -rn | head -5; } >>"$OUT/side_conditions.log"
+  # head による SIGPIPE が pipefail で終了扱いにならないよう、診断出力は失敗を無視する。
+  { echo "== $1 $(date -u +%T)"; pmset -g therm 2>&1 | head -5; ps -axo pcpu,comm | sort -rn | head -5; } >>"$OUT/side_conditions.log" || true
 }
 
 # 系列長の選定（RULE 2）。
