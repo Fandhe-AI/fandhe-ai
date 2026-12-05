@@ -1,0 +1,51 @@
+# sample_top_cpu.txt（トップ・オブ・スタック表のみ・44 行・合計 93843）
+busy 標本（全スレッド・待機を除く）: 14694（除外した待機標本 79149）
+  gemm(cpu)                 4866  33.1%
+  contiguous                2247  15.3%
+  im2col/col2im             1917  13.0%
+  memmove/bzero/memset      1339  9.1%
+  elementwise(cpu)          1391  9.5%
+  alloc                     1004  6.8%
+  Tensor::get                839  5.7%
+  iokit                        0  0.0%
+  other                     1091  7.4%
+  other の上位:
+       441  <&backend_cpu::reduction::axis_reduce<<f32>::max>::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_  (c3_train_breakdown)
+       113  backend_cpu::gather_scatter::unravel  (c3_train_breakdown)
+        82  _tlv_get_addr  (libdyld.dylib)
+        79  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        72  backend_cpu::gather_scatter::scatter::{closure#0}  (c3_train_breakdown)
+        71  mach_absolute_time  (libsystem_kernel.dylib)
+        67  backend_cpu::gather_scatter::gather  (c3_train_breakdown)
+        46  backend_cpu::gather_scatter::scatter  (c3_train_breakdown)
+        46  DYLD-STUB$$memcpy  (c3_train_breakdown)
+        42  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        32  __psynch_mutexdrop  (libsystem_kernel.dylib)
+  contiguous のうち Tensor<f32>: 2205
+
+# sample_top_metal.txt（トップ・オブ・スタック表のみ・27 行・合計 31107）
+busy 標本（全スレッド・待機を除く）: 7866（除外した待機標本 23241）
+  gemm(cpu)                    0  0.0%
+  contiguous                5251  66.8%
+  im2col/col2im                0  0.0%
+  memmove/bzero/memset      1254  15.9%
+  elementwise(cpu)             0  0.0%
+  alloc                        0  0.0%
+  Tensor::get                  0  0.0%
+  iokit                     1029  13.1%
+  other                      332  4.2%
+  other の上位:
+        81  tensor_core::grad_reduce_ref::reduce_axes_to_target_f64  (c3_train_breakdown)
+        57  <tensor_core::tensor::Tensor<f32>>::from_shape_fill::<autodiff::eval::build_tensor::{closure#0}>  (c3_train_breakdown)
+        34  autodiff::grad::extremum_first_match_vjp  (c3_train_breakdown)
+        32  tensor_core::grad_reduce_ref::bias_grad_rows_f64  (c3_train_breakdown)
+        29  autodiff::grad::reduce_to_shape  (c3_train_breakdown)
+        18  backend_metal::ops::MetalBackendOps::gather  (c3_train_breakdown)
+        18  IOGPUDeviceCheckAndLogSoftFaultCount  (IOGPU)
+        14  backend_metal::gather_scatter_model::validate_gather_launch  (c3_train_breakdown)
+        12  backend_metal::gather_scatter_model::validate_scatter_launch  (c3_train_breakdown)
+        11  autodiff::eval::add  (c3_train_breakdown)
+         7  mach_msg2_trap  (libsystem_kernel.dylib)
+         7  <autodiff::nn::optim::adamw::AdamW>::step_with_slot_hparams  (c3_train_breakdown)
+  contiguous のうち Tensor<f32>: 5185
+

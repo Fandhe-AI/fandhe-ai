@@ -1,0 +1,40 @@
+層 C（sample）の取得・匿名化・集計の手順（イシュー #4833）。計測前に固定する。
+
+対象: 改善前 50d1edef（#4701 の測定コミット。crates は 91612c063 と同一）と改善後（origin/main）。
+機体・条件: RULE.txt と同じ（Apple M4・系列長 T=256・batch 64・層 0）。
+
+1. ゲート: 各取得・各ランナー実行の前後に scripts/bench/framework-compare/ps_gate_c3_4833.sh を実行し
+   gate.log に残す。停止条件はスクリプト冒頭のとおり。当たったら計測を中断する。
+   - 改定（計測前・1 回限り）: 最初のゲートは瞬間 %CPU で判定し、計測前に 1 回当たった
+     （他ユーザーの常駐 Docker Desktop の backend が瞬間 12.6%。gate_first_firing.log）。同じプロセスの
+     120 秒の CPU 時間の平均は 0.27%、Docker と他ユーザーの VM はどちらも 11 月以前から常駐
+     （#4701 の計測時にも居た）。瞬間値は常駐プロセスの一瞬の処理を拾うため、閾値 5% は変えずに
+     窓（30 秒）の CPU 時間の平均で判定する形へ改めた。計測前に 300 秒の窓でも確かめた
+     （gate_sustained_300s.log）。これ以上は改定しない。
+   - 計測後の修正: 窓内に起動した PID の平均は累積 CPU 時間÷窓で判定し、取得スクリプトは異常終了時に学習プロセスを止める。計測時は旧版。
+2. 取得: scripts/bench/framework-compare/sample_train_c3_4833.sh <bin> <outdir> <cpu|metal> 256 <steps> <tag>
+   - 学習（層 0・warmup 10）を起動し、10 秒後に `sample <pid> 15 -file <tmp>`（1 ms 間隔・全スレッド）。
+   - steps は学習が 25 秒より十分長く続くよう、層 0 の step 中央値から決める。窓が 15 秒に満たない、
+     または学習の終了と重なった取得は失敗扱い（終了コード 4）にし、取り直す。
+   - 各 (リビジョン, device) で 3 回取る。順序は before-cpu, before-metal, after-cpu, after-metal を 1 巡とし 3 巡。
+   - 取得中の学習の step 時間（sample_<tag>_run.jsonl）は sample の負荷を含むため、時間の結果には使わない。
+3. 匿名化: 取得スクリプトが保存前に $HOME・/Users/<名前>・ユーザー名・ホスト名を伏せ、gzip で保存する
+   （sample_<tag>.txt.gz。CPU は 1 本 8 MB 前後のため）。保存後、ログ一式（zgrep）に ユーザー名・Users/・10.0.・ホスト名・他ユーザー名が残っていないことを grep で確かめる。
+4. 集計: python3 scripts/bench/framework-compare/aggregate_sample_c3_4833.py report <sample_*.txt.gz>
+   - パーサの自己検査: コールツリーの葉の合計を sample 自身の「Sort by top of stack」表と突き合わせ、
+     不一致 0 行であること。
+   - 待機標本: 葉が WAIT_EXACT（__psynch_cvwait・__psynch_mutexwait・__psynch_cvsignal・__psynch_cvbroad・
+     __ulock_wait(2)・__semwait_signal・swtch_pri・__workq_kernreturn・start_wqthread・_pthread_wqthread）
+     または rayon の待ち受け・crossbeam（WAIT_SUBSTR）なら busy 標本から除く。
+   - busy 標本は全スレッドの葉から待機を除いた数。シンボル群はスクリプトの category() のとおり。
+   - メインスレッドは「com.apple.main-thread」の木。contiguous の割合の分母はメインスレッドの全標本。
+   - 呼び出し元は、葉から外側へたどった fandhe のフレームで分ける。
+   - legacy モードは #4701 で保存した sample_top_{cpu,metal}.txt（全スレッド合算の表のみ）を同じ規則で集計する。
+     この規則で、記録の busy 標本 14,694・7,866 と §5.1 の各割合が完全に再現することを確かめてから固定した。
+5. 比べ方: 標本数そのものは毎回変わる。構成比と順位を、元の記録の値と並べて比べる。
+
+時間の内訳（層 0／A／B）の扱い:
+- 両リビジョンでランナー run_breakdown_train_c3_4701.sh をそのまま実行する（改善前は再現性の確認用。
+  元の記録の raw/ の値は置き換えない）。
+- 改善後で chosen_T が 256 でなければ、run_breakdown_train_c3_fixed_t_4833.sh で T=256 を同じ手順で測り、
+  改善前との比較の主行にする（RULE 2 の選んだ T は参考行）。

@@ -1,0 +1,7 @@
+tag=before_metal_1 device=metal seq_len=256 layer=0 warmup=10 steps=109
+run: c3_train_breakdown --device metal --layer 0 --seq-len 256 --steps 109 --warmup 10 --out sample_before_metal_1_run.jsonl
+sample: sample <pid> 15 -file <tmp>（起動 10 秒後）
+sample_start_s=10.02 sample_end_s=25.14 run_end_s=36.16（起動からの秒）
+step_us_median=297236.8 setup_est_s=0.79
+approx_step_range=31-81（0 起点・warmup は 0-9。step 中央値からの推定）
+window_after_warmup=yes
