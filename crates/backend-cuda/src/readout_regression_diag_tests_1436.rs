@@ -194,8 +194,7 @@ fn measure_one_readout_trial(
             // コミットを発生させる。加えて、書き込み結果を一度も
             // 読み出さない dead store は最適化で除去されうるため、
             // 確保・書き込みの両方を `std::hint::black_box` で観測
-            // 境界に包み、コンパイラによる除去を防ぐ（#1442 レビュー
-            // 指摘対応）。
+            // 境界に包み、コンパイラによる除去を防ぐ。
             let mut dummy: Vec<f32> = std::hint::black_box(vec![0.0f32; out.len()]);
             for (i, x) in dummy.iter_mut().enumerate() {
                 *x = std::hint::black_box(i as f32 + 1.0);
@@ -380,8 +379,7 @@ fn run_size_arm(n: usize, arm: ReadoutArm) {
     // assert は行わない。gating しない方針参照）。同一腕内の先頭値との
     // 比較のみでは、ある腕が一貫してゼロ・誤値を返しても自己無矛盾の
     // ため検出できないため、腕間・プロセス分離実行間でも共通に働く
-    // 外部参照（`reference_checksum`）との比較へ統一する（#1442 レビュー
-    // 指摘対応）。
+    // 外部参照（`reference_checksum`）との比較へ統一する。
     assert!(
         checksums.iter().all(|c| c.is_finite() && *c != 0.0),
         "checksum must be finite and non-zero (n={n}, arm={arm:?})"

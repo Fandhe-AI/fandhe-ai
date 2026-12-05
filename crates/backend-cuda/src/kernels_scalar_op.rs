@@ -109,7 +109,7 @@ fn unary_expr(op: ScalarUnaryOp) -> Option<&'static str> {
         // Softplus: `ScalarUnaryOp::apply` の `Softplus` 分岐
         // （`x*beta > threshold` で恒等・それ以外は `ln_1p(exp(beta*x))
         // / beta`）を `log1pf`／`expf` で逐語再現する（`f32::ln_1p` の
-        // 桁落ち回避特性〈PR #1686 是正〉を維持）。`p0`＝`beta`・
+        // 桁落ち回避特性を維持）。`p0`＝`beta`・
         // `p1`＝`threshold`（`unary_payload` 参照）。
         ScalarUnaryOp::Softplus { .. } => Some("(x * p0 > p1) ? x : (log1pf(expf(p0 * x)) / p0)"),
         // イシュー #2145: `Floor`／`Ceil`／`Round`／`Sign`／

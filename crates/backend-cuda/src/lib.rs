@@ -672,7 +672,7 @@ pub mod diagnostics {
     // 本イシュー時点で実機到達不能のため無変更のまま）。
     pub use kernels_mma_tf32::{mma_tf32_source, mma_tf32_source_with_block_tile};
 
-    // イシュー #841: #806（PR #832）が整備した TF32 生 `mma.sync` ブロック
+    // イシュー #841: #806 が整備した TF32 生 `mma.sync` ブロック
     // タイル拡大・ステージ数増候補ソース生成（上記
     // `mma_tf32_source_with_block_tile`）を実際に NVRTC コンパイル・起動
     // して実機 A/B 計測するためのランナー型・レイアウト導出ヘルパーの
@@ -817,13 +817,11 @@ pub mod diagnostics {
     /// diagnostics` feature 限定・診断用 opt-in 入口。本番既定コンスト
     /// ラクタ `CudaGemm::new` はこの経路を呼ばない）を呼ぶ側から到達する。
     ///
-    /// 単位是正（イシュー #1139）: #1032（PR #1072）のレジスタブロッキ
-    /// ング導入で `TILED_F32` のブロックタイルは `TILE`（32。旧素朴カー
-    /// ネル基準）から `TILED_F32_BM`/`BN`（64）へ変わった。本関数は旧
-    /// `TILE` を渡しており [`tiled_f32_block_tile`] と単位が食い違って
-    /// いた（GB10・SM 数 48 では `select_swizzle_group_width` の最小候補
-    /// が 32 幅・64 幅いずれでも g8 で一致するため実測結果自体への影響
-    /// はないが、単一真実源を揃える是正）。
+    /// 渡す単位は `TILED_F32` のブロックタイル `TILED_F32_BM`/`BN`（64）で、
+    /// `TILE`（32）ではなく [`tiled_f32_block_tile`] と揃える
+    /// （GB10・SM 数 48 では `select_swizzle_group_width` の最小候補
+    /// が 32 幅・64 幅いずれでも g8 で一致するため実測結果は単位に
+    /// 依らないが、単一真実源を揃える）。
     pub fn tiled_f32_swizzle_group_width(num_sms: u32) -> u32 {
         swizzle::select_swizzle_group_width(
             num_sms,

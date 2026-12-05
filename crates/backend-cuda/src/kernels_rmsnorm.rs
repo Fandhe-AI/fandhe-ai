@@ -514,7 +514,7 @@ pub const RMSNORM_DW_REDUCE_BLOCK_DIM: u32 = 256;
 /// ため本定数はホスト側実行経路から参照されないが、
 /// `mod tests::split_k_dw_reduce_smem_size_matches_batch_and_block_dim_consts`
 /// がこの定数を単一の真実源として `format!` でリテラルを再構成し
-/// 一致検証する（advisor 指摘: 定数変更時のソース側乖離を防ぐ回帰検出。
+/// 一致検証する（定数変更時のソース側乖離を防ぐ回帰検出。
 /// `module_cache.rs`／`swizzle.rs` の同アノテーションと同じ理由）。
 #[allow(dead_code)]
 pub const RMSNORM_DW_REDUCE_BATCH: u32 = 4;
@@ -786,8 +786,7 @@ mod tests {
                 ),
                 "i ループ添字が long long で宣言されていない"
             );
-            // ループ添字が `int` のまま宣言される回帰（今回是正した
-            // signed overflow の再発）を検出する。
+            // ループ添字が `int` のまま宣言される回帰（signed overflow の再発）を検出する。
             assert!(
                 !src.contains("for (int row = blockIdx.x")
                     && !src.contains("for (int base = lane * 4")
@@ -1051,7 +1050,7 @@ mod tests {
 
     /// smem double buffer の静的サイズが [`RMSNORM_DW_REDUCE_BATCH`]／
     /// [`RMSNORM_DW_REDUCE_BLOCK_DIM`] と一致することを回帰検出する
-    /// （advisor 指摘: 定数変更時にソース側の宣言が黙って乖離するのを
+    /// （定数変更時にソース側の宣言が黙って乖離するのを
     /// 防ぐため、期待値をハードコードせず定数から `format!` で組み立てる）。
     #[test]
     fn split_k_dw_reduce_smem_size_matches_batch_and_block_dim_consts() {

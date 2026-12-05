@@ -73,7 +73,7 @@ pub enum CudaError {
     /// `elementwise.rs::function_for_binary`／`function_for_unary` が
     /// `BinaryElementwiseOp`／`UnaryElementwiseOp`（いずれも
     /// `#[non_exhaustive]`）の未知 variant を受け取った場合に返す
-    /// （イシュー #1584。advisor 指摘: 未知 variant を `_ =>` で
+    /// （未知 variant を `_ =>` で
     /// `Add`／`Relu` へフォールバックする実装は、将来 variant が
     /// 追加された際に「別の演算を代わりに計算して黙って成功する」
     /// fail-open になる。`Activation` 系〈`gemm_bias_act` 等〉が未知

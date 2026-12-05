@@ -170,7 +170,7 @@ pub(crate) const RMSNORM_DW_MAX_SPLIT: u32 = 64;
 /// 増やす余地がないため `1`（単段固定。呼び出し元はこの場合
 /// [`kernels_rmsnorm::RMSNORM_BWD_DW_F32`] へフォールバックする）を返す。
 /// `hidden` が狭く `rows` が大きい形状でのみ split-K の並列度が効く
-/// （advisor 指摘: 「rows が大きければ必ず num_blocks >= 2」という単純な
+/// （「rows が大きければ必ず num_blocks >= 2」という単純な
 /// 主張は `hidden` 依存で偽になるため採らない）。
 ///
 /// クランプ順序: `sm_count * 16 / col_tiles` を `[1, rows/
@@ -224,7 +224,7 @@ pub(crate) fn derive_dw_split(sm_count: u32, rows: u32, hidden: u32) -> u32 {
 /// [`kernels_rmsnorm::RMSNORM_BWD_DW_PARTIAL_F32`] の行範囲計算
 /// （`rows_per_block = ceil(rows / num_blocks)`・`row_start = b *
 /// rows_per_block`・`row_end = min(row_start + rows_per_block, rows)`）を
-/// 純粋 Rust でミラーする（advisor 指摘: 実機なしでカーネルの行分割契約
+/// 純粋 Rust でミラーする（実機なしでカーネルの行分割契約
 /// 〈ギャップなし・重複なしで `0..rows` を分割する〉を検証できる唯一の
 /// CI 到達可能な保証点）。`u64` を使うのはカーネル側の `long long`
 /// 算術と同じ理由（本ファイル・`kernels_rmsnorm.rs` 冒頭コメント
@@ -251,8 +251,7 @@ pub(crate) fn dw_split_row_range(rows: u64, num_blocks: u32, b: u32) -> (u64, u6
 /// [`kernels_rmsnorm::RMSNORM_BWD_DW_REDUCE_F32`]）専用のホスト側検証
 /// （起動前・fail-closed）。[`validate_rmsnorm_backward_launch`]（`x`/
 /// `dy`/`rstd`/`w` の形状検証で 7 個の既存テストを持つ）は拡張せず、
-/// `num_blocks` 固有の検査を本関数へ分離する（advisor 指摘:
-/// `#[doc(hidden)] pub` の split 強制テスト API が任意の `num_blocks` を
+/// `num_blocks` 固有の検査を本関数へ分離する（`#[doc(hidden)] pub` の split 強制テスト API が任意の `num_blocks` を
 /// 受け取るため fail-closed で検証する必要があり、既存関数の確立した
 /// 挙動を壊さないため）。呼び出し元は `rows > 0 && hidden > 0`
 /// （早期 return 済み）の文脈でのみ本関数を呼ぶ契約。
@@ -260,7 +259,7 @@ pub(crate) fn dw_split_row_range(rows: u64, num_blocks: u32, b: u32) -> (u64, u6
 /// `num_blocks` 自体の検査（`>= 1`・`<= rows`）は分岐（単段／split-K）に
 /// 依らず常に行うが、部分和バッファの [`RMSNORM_DW_PARTIAL_BUFFER_CAP_
 /// BYTES`] cap 検査は `num_blocks > 1`（split-K 経路が実際にバッファを
-/// 確保する場合）のみに限定する（cursor[bot] 指摘・PR #716）。
+/// 確保する場合）のみに限定する。
 pub(crate) fn validate_dw_split_launch(
     rows: usize,
     hidden: usize,
@@ -570,7 +569,7 @@ impl CudaRmsNorm {
         // `InvalidKernelDescriptor` を使う。`gemm_auto.rs::
         // read_clamped_smem_budget_bytes` が同種のデバイス属性負値検出に
         // 使う variant と揃え、`CudaError::Display` の意味論的な誤表示を
-        // 避ける（cursor[bot] 指摘・PR #706 レビュー r3793478993）。
+        // 避ける。
         let smem_per_sm_budget_bytes =
             u64::try_from(raw_smem_per_sm).map_err(|_| CudaError::InvalidKernelDescriptor {
                 detail: format!(
@@ -775,8 +774,7 @@ impl CudaRmsNorm {
                     // 参照）。予算上限（`self.smem_per_block_budget_bytes`。
                     // 通常 48KiB）をそのまま渡すと、行サイズが予算より小さい
                     // 一般的な hidden で `blocks_per_sm` が過小評価され、
-                    // 意図した persistent occupancy 上限（16）を大きく下回る
-                    // （cursor[bot] 指摘・PR #706 レビュー r3793478990）。
+                    // 意図した persistent occupancy 上限（16）を大きく下回る。
                     // 経路判定〈`rmsnorm_route`〉は予算上限との比較のままで
                     // よいが、grid 導出とカーネル起動の `shared_mem_bytes` は
                     // 実際に確保する `hidden * 4` を単一の真実源として揃える。
@@ -1471,7 +1469,7 @@ mod tests {
 
     #[test]
     fn derive_dw_split_stays_single_stage_when_hidden_saturates_occupancy() {
-        // advisor 指摘: 「rows が大きければ必ず num_blocks >= 2」は
+        // 「rows が大きければ必ず num_blocks >= 2」は
         // hidden 依存で偽になる（列タイル数だけで occupancy が確保できる
         // 形状では split-K の余地がない）。hidden=100000 → col_tiles=391 >
         // sm_count*16=64 のため raw_num_blocks は 1 未満に切り捨たり
@@ -1528,7 +1526,7 @@ mod tests {
 
     /// カーネル [`kernels_rmsnorm::RMSNORM_BWD_DW_PARTIAL_F32`] の行分割
     /// 契約（ギャップなし・重複なしで `0..rows` を分割する）を、複数の
-    /// `(rows, num_blocks)` 組み合わせで検証する（advisor 指摘: 実機
+    /// `(rows, num_blocks)` 組み合わせで検証する（実機
     /// なしで検証できる唯一の CI 到達可能な保証点）。
     #[test]
     fn dw_split_row_range_partitions_rows_without_gaps_or_overlap() {
@@ -1602,14 +1600,14 @@ mod tests {
         // イシュー #1102 §9.8 追補）は明らかに 64 MiB を超える
         // （テストフック `run_rmsnorm_bwd_f32_with_forced_dw_split` が
         // 任意の `num_blocks` を渡せることに対する fail-closed 検証。
-        // advisor 指摘・security.md A03）。
+        // security.md A03）。
         let err = validate_dw_split_launch(1_000_000_000, 300_000_000, 64).unwrap_err();
         assert!(matches!(err, CudaError::InvalidRmsNormShape { .. }));
     }
 
     #[test]
     fn validate_dw_split_launch_accepts_single_stage_even_if_hidden_alone_exceeds_cap() {
-        // cursor[bot] 指摘（PR #716）の回帰テスト: `num_blocks == 1`
+        // 回帰テスト: `num_blocks == 1`
         // （単段フォールバック）は部分和バッファを一切確保しないため、
         // `hidden * 8`（`dw_partial` は double 要素。イシュー #1102
         // §9.8 追補で 4 byte から倍増）単体が cap を超える大きな

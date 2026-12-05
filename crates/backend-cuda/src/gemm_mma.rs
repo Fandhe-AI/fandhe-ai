@@ -1047,7 +1047,7 @@ mod tests {
     /// 選択機構を本番既定コンストラクタへ結線）の契約ピン留め: 本番既定
     /// コンストラクタ [`CudaMmaGemm::new`] は、旧 `new_with_size_
     /// conditional_swizzle`（`internal-diagnostics` feature 限定・実機検証
-    /// 専用入口。本 PR で `new` へ統合・廃止）が持っていた fail-soft 3
+    /// 専用入口）が持っていた fail-soft 3
     /// 分岐（SM 数取得失敗／取得成功&コンパイル成功／取得成功&コンパイル
     /// 失敗）と同一の契約を持つことを検査する（構造体ドキュメンテーション
     /// コメント「mma_f16_swizzle」参照）。いずれの分岐でも `new` 全体が
@@ -1156,12 +1156,6 @@ mod tests {
         //   (a) SM 数取得失敗                       → group_width=None・reason=None
         //   (b) SM 数取得成功 かつ 変種コンパイル成功 → group_width=Some(_)・reason=None
         //   (c) SM 数取得成功 かつ 変種コンパイル失敗 → group_width=None・reason=Some(_)
-        // 旧テストは (a)/(b) のみを想定し
-        // `production.swizzle_group_width() == expected_group_width`
-        // （`expected_group_width` はコンパイル成否を考慮しない
-        // `select_swizzle_group_width` の純計算）を assert していたため、
-        // 実機で (c) が起きた場合に誤って失敗する契約になっていた
-        // （Review 指摘）。
         let expected_group_width_if_compile_succeeds =
             device.multiprocessor_count().map(|num_sms| {
                 crate::swizzle::select_swizzle_group_width(
@@ -1314,7 +1308,7 @@ mod tests {
             );
             // K が実測承認点未満（旧テストが bit 一致検証に使っていた
             // 省メモリ用 k=32 を含む）では、M/N 軸が閾値以上でも K ガードに
-            // より未適用へ縮退することを検査する（本 PR の主眼である K
+            // より未適用へ縮退することを検査する（K
             // ガード追加の直接的な回帰検知）。
             assert!(
                 !production.swizzle_applies(m, n, 32),

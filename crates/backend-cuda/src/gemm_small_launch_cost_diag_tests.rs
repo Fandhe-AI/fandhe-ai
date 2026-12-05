@@ -85,7 +85,7 @@ enum OutputMismatch {
 }
 
 /// 所要時間を比較する各腕の出力が参照と **bit 一致**することを判定する純関数
-/// （PR #2454 指摘: 比較対象の出力検証。GPU なしで単体テストできるよう
+/// （比較対象の出力検証。GPU なしで単体テストできるよう
 /// 判定だけを切り出している）。
 ///
 /// # 判定方式（bit 一致を採る根拠）
@@ -240,7 +240,7 @@ struct L2Sample {
     /// 本番 `run_f32_kernel` が全区間を包む `with_driver_call`（capture 排他
     /// スコープ）の入退場費用。全操作を同一スコープ内で実行し、スコープ全体の
     /// 所要から各区間合計を引いた残差として求め l2_sum へ含める
-    /// （L1 − l2_sum＝H4b の帰属を本番経路に合わせる。PR #2454 指摘）。
+    /// （L1 − l2_sum＝H4b の帰属を本番経路に合わせる）。
     driver_scope: f64,
 }
 
@@ -274,7 +274,7 @@ fn l2_trial(
     // 本番 `run_f32_kernel` と同じく H2D・確保・起動・readback・解放の全操作を
     // `with_driver_call`（capture 排他スコープ）の内側で実行する。各区間は
     // クロージャ内で個別計測し、スコープ全体の所要から区間合計を引いた残差を
-    // 入退場費用（`driver_scope`）とする（PR #2454 指摘）。
+    // 入退場費用（`driver_scope`）とする。
     let scope_t = Instant::now();
     let out = crate::context_cache::with_driver_call(device.ordinal(), || {
         let t = Instant::now();
@@ -456,7 +456,7 @@ fn run_size(n: usize) {
     let tb = Tensor::new(b.clone(), &[n, n]).expect("tensor b");
     let mut l0 = Vec::with_capacity(MEASURED);
     let mut l1 = Vec::with_capacity(MEASURED);
-    // 全腕が突き合わせる参照を計測前に 1 回だけ作る（PR #2454 指摘）。
+    // 全腕が突き合わせる参照を計測前に 1 回だけ作る。
     let mut verifier = OutputVerifier::new(
         n,
         gemm.run_tiled_f32(&a, &b, nn, nn, nn)

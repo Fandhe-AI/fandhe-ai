@@ -570,7 +570,7 @@ impl CudaElementwise {
     /// `BinaryElementwiseOp` は `#[non_exhaustive]`。未知 variant を
     /// `_ =>` で `add_f32` 等へフォールバックすると、将来 variant が
     /// 追加された際に「別の演算を代わりに計算して黙って成功する」
-    /// fail-open になる（advisor 指摘。イシュー #1584）。`gemm_bias_act`
+    /// fail-open になる。`gemm_bias_act`
     /// の `Activation` 未知 variant 拒否と同方針で `Err` を返す。
     fn function_for_binary(&self, op: BinaryElementwiseOp) -> Result<&CudaFunction, CudaError> {
         match op {
@@ -724,11 +724,11 @@ impl CudaElementwise {
     ) -> Result<(), CudaError> {
         validate_elementwise_binary_dims(a.len(), b.len())?;
         validate_elementwise_len(out.len())?;
-        // `a.len()==b.len()==out.len()==numel` を明示検証する（advisor
-        // 指摘: 是正前は `a.len()==b.len()` と `out.len()` の i32 上限
-        // しか見ておらず、SAFETY コメントが主張する「`numel` 要素と
-        // 1:1 対応」を実際には担保していなかった。ここで fail-closed に
-        // 拒否することで SAFETY コメントの前提を実装が満たすようにする）。
+        // `a.len()==b.len()==out.len()==numel` を明示検証する。
+        // `a.len()==b.len()` と `out.len()` の i32 上限だけでは、SAFETY
+        // コメントが主張する「`numel` 要素と 1:1 対応」を担保できない。
+        // ここで fail-closed に拒否することで SAFETY コメントの前提を
+        // 実装が満たすようにする。
         if a.len() != numel || out.len() != numel {
             return Err(CudaError::InvalidElementwiseShape {
                 detail: format!(
@@ -786,8 +786,7 @@ impl CudaElementwise {
     ) -> Result<(), CudaError> {
         validate_elementwise_len(a.len())?;
         validate_elementwise_len(out.len())?;
-        // `a.len()==out.len()==numel` を明示検証する（`launch_binary_
-        // resident` と同じ是正。advisor 指摘）。
+        // `a.len()==out.len()==numel` を明示検証する。
         if a.len() != numel || out.len() != numel {
             return Err(CudaError::InvalidElementwiseShape {
                 detail: format!(

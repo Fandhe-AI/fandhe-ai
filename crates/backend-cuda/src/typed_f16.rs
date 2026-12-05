@@ -227,8 +227,7 @@ mod tests {
 
     /// `sum`／`max` は縮約軸 `dim` の範囲検査（`ops_shape::reduce_out_shape`）
     /// が driver に触れる前に行われるため、rank を超える `dim` は
-    /// `BackendError::ShapeMismatch` を返す。戻り値を実際に検査する
-    /// （上記と同じ是正）。
+    /// `BackendError::ShapeMismatch` を返す。戻り値を実際に検査する。
     #[test]
     fn sum_max_reject_out_of_range_dim_before_touching_driver() {
         let ops = CudaBackendOps::new(0);

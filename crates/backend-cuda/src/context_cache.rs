@@ -1620,10 +1620,9 @@ const LIMIT_PROBE_RETRIES: u32 = 3;
 /// （clippy `type_complexity` 回避。実体は [`OrdinalRegistry`] 参照）。
 type OrdinalCell = Arc<(Mutex<OrdinalState>, Condvar)>;
 
-// 本 PR（#1064）で `ops.rs`／`memory.rs` の BackendOps／MemoryOps 実装
+// `ops.rs`／`memory.rs` の BackendOps／MemoryOps 実装
 // 入口（`with_driver_call` ヘルパー経由）から `begin_driver_call` を
-// 呼ぶよう結線した（Phase C。旧コメント「Phase C は #1062 へ引き継ぐ」は
-// 解消済み）ため、以降の `OrdinalRegistry`・`ordinal_registry`・
+// 呼ぶよう結線した（Phase C）ため、以降の `OrdinalRegistry`・`ordinal_registry`・
 // `CallToken`・`begin_driver_call`・`observe_driver_result`・
 // `current_generation`・`ResultClass`・`classify_cuda_result` は本番経路
 // から実際に呼ばれる（`#[allow(dead_code)]` 不要）。
@@ -1947,10 +1946,10 @@ pub(crate) fn current_generation(ordinal: usize) -> u64 {
 /// `invalidate` の実処理プローブが検出しうる失敗の分類
 /// （[`invalidate_with`] のテスト注入用クロージャの戻り値）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// 本 PR（#1064）で検出側（`begin_driver_call`／`observe_driver_result`・
+// 検出側（`begin_driver_call`／`observe_driver_result`・
 // `observe_cuda_result`）は `ops.rs`／`memory.rs` へ結線済みだが、回復側
 // （`invalidate_with` を実 CUDA のストリーム同期・プローブクロージャで
-// 呼び出す経路）はスコープ外のまま残す（poison 後の自動再生成は本 PR の
+// 呼び出す経路）はスコープ外のまま残す（poison 後の自動再生成は
 // 対象外。呼び出し元は #1062 へ引き継ぐ）。`ProbeFailure` は
 // `invalidate_with` のテスト注入用クロージャの戻り値としてのみ使われる
 // ため、本番経路では未使用のまま。
@@ -2031,11 +2030,11 @@ pub(crate) fn is_sticky_driver_error(err: &cudarc::driver::result::DriverError) 
 
 /// `invalidate`（本体は [`invalidate_with`]。実 CUDA のプローブ処理は
 /// 本関数自身では実装せず、`ops.rs`／`memory.rs` 側の復旧経路が実 CUDA
-/// クロージャを渡して呼ぶ想定）。本 PR（#1064）で検出側
+/// クロージャを渡して呼ぶ想定）。検出側
 /// （`begin_driver_call`／`observe_driver_result`／`observe_cuda_result`）
 /// は `ops.rs`／`memory.rs` へ結線し、sticky エラー観測後は ordinal を
 /// fail-closed に poison するようになったが、poison からの**回復**
-/// （本関数を実 CUDA クロージャ付きで呼び出す経路）は本 PR のスコープ外
+/// （本関数を実 CUDA クロージャ付きで呼び出す経路）はスコープ外
 /// のまま残す。呼び出し元の実装（poison 検出後にどのタイミングで
 /// `invalidate` を試みるか）は #1062 へ引き継ぐ（テストのみが本関数を
 /// 直接検証する）。
