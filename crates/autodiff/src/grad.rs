@@ -1433,20 +1433,21 @@ pub(crate) fn vjp(
             let mut contributions = vec![(input, d_input), (weight, d_weight)];
             if let Some(bias_id) = bias {
                 // d_bias[c] = Σ_{n, oh, ow} upstream[n, c, oh, ow]
-                //   （設計 doc §6.3。(n, oh, ow) row-major 固定順で f64
-                //   逐次加算し 1 回 downcast。`permute([0,2,3,1])` で
-                //   Cout 軸を末尾へ動かしてから `reduce_bias_grad_rows`
-                //   の行縮約契約〈rank-2 `[m, n]` の行方向和〉を再利用
-                //   する）。
+                //   （設計 doc §6.3。(n, oh, ow) 昇順の f64 逐次加算を 1 回 downcast。
+                //   `g4` は `[N, Cout, P]` と同一配置のため転置コピーせず直に縮約する）。
                 let cout_usize = weight_shape[0];
-                let permuted = upstream
-                    .permute(&[0, 2, 3, 1])
-                    .map_err(AutodiffError::Shape)?;
-                let rows = permuted
-                    .contiguous()
-                    .reshape(&[n_batch * p, cout_usize])
-                    .map_err(AutodiffError::Shape)?;
-                let bias_data = eval::reduce_bias_grad_rows(&rows);
+                let bias_data = match g4.as_slice() {
+                    Some(s) => fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(
+                        s, n_batch, cout_usize, p,
+                    ),
+                    None => fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(
+                        &eval::dense_vec(&g4),
+                        n_batch,
+                        cout_usize,
+                        p,
+                    ),
+                }
+                .map_err(AutodiffError::Shape)?;
                 let d_bias = build_tensor(bias_data, &nodes[bias_id.0].shape);
                 contributions.push((bias_id, d_bias));
             }
