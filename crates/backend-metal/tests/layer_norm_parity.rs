@@ -567,7 +567,7 @@ fn layer_norm_tiny_x_huge_eps_stays_finite_and_nonzero() {
     }
     assert!(
         out[0].abs() > 1e-3,
-        "expected non-degenerate-zero output (row_scale must account for eps), got {out:?}"
+        "expected non-degenerate-zero output (subnormal xhat must survive the affine step), got {out:?}"
     );
     // この極端値ケースでも、REQ-2 統一複合判定〈相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満〉より
     // 緩いハードコード許容誤差は不合格の出力を見逃しうるため、他のテスト

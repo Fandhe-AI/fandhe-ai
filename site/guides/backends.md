@@ -31,7 +31,8 @@ PoC 実測（PoC-v2-1／PoC-v2-3／PoC-v2-5）根拠は
 - `fandhe_ai::tape_for(Device)`: `Device::Cpu`／`Device::Cuda(ordinal)`／
   `Device::Metal`（macOS 限定）／`Device::Rocm(0)` を明示的に指定します。
   CUDA・Metal・ROCm は構築時にドライバ・デバイスの存在検証を行い、
-  `Result<Tape, BackendError>` を返します。
+  `Result<Tape, BackendError>` を返します。ここで返る `Tape` は `fandhe_ai::Tape` で、
+  内部クレートの同名型とは別です（[API Reference](/api/)）。
   - `Device::Rocm(0)`（AMD GPU）は**条件付き・実験的**です。ROCm 搭載ホスト
     （HIP・HIPRTC・gfx942 の code object のロードがそろうホスト）でだけ
     `Ok` になります。`Rocm(n >= 1)`・HIP 不在・gfx942 のロード失敗は

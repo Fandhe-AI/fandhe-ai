@@ -1,0 +1,59 @@
+# MLX から移るときの違い
+
+MLX で組んだモデルを fandhe-ai へ移すと、同じ設定でも結果が合わない点がいくつかあります。
+このページは挙動が変わる点の一覧です。MLX のモデルを自動変換する道具は提供していません。
+
+## 違いの一覧
+
+| 項目 | MLX | fandhe-ai |
+|---|---|---|
+| `conv1d` の入力の並び | `[N, L, C]` | `[N, C, L]` |
+| `conv1d` の重みの並び | `[Cout, K, Cin]` | `[Cout, Cin / groups, K]` |
+| AdamW の補正（bias correction） | 既定でなし | あり（常時。現状は切れない） |
+| AdamW の `weight_decay` 既定 | 設定による | 0.01（torch と同じ） |
+
+fandhe-ai の `conv1d` は torch と同じ並びです（出力は `[N, Cout, Lout]`）。
+`compat::Sequential::add_conv1d` も同じ並びを使います。
+
+## conv1d の入力の移し方
+
+`[N, L, C]` のデータは、軸を入れ替えて `[N, C, L]` にしてから渡します。
+`Tensor::permute` は zero-copy の view を返すので、メモリ上の並びを揃えたいときは続けて
+`contiguous()` を呼びます。
+
+```rust
+use fandhe_ai::Tensor;
+
+// MLX の並び [N, L, C] = [2, 5, 3]
+let x = Tensor::new((0..30).map(|i| i as f32).collect::<Vec<_>>(), &[2, 5, 3])?;
+// fandhe-ai の並び [N, C, L] = [2, 3, 5]
+let x_ncl = x.permute(&[0, 2, 1])?.contiguous();
+```
+
+重みも同じく軸の入れ替えが要ります。MLX の `[Cout, K, Cin]` を `[Cout, Cin, K]`
+（`groups = 1` のとき）へ `permute(&[0, 2, 1])` で並べ替えます。
+出力 `[N, Cout, Lout]` を MLX 側の `[N, Lout, Cout]` と比べるときも逆向きに入れ替えます。
+
+## AdamW の補正
+
+fandhe-ai の AdamW は torch と同じ補正（`lr / bias_correction1`、`sqrt(v) / sqrt(bias_correction2)`）を
+常に掛けます。MLX の AdamW は既定で補正を掛けないため、同じ `lr`・`beta` でも学習初期の
+更新量が異なり、損失の軌跡が一致しません。
+
+現状、補正を切る設定はありません（`AdamWConfig` のフィールドは `lr`・`beta1`・`beta2`・`eps`・
+`weight_decay` のみ）。補正を切る設定が入ったら、このページの表と本節を書き換えます。
+
+## weight_decay
+
+`AdamWConfig::default()` の `weight_decay` は 0.01 です。MLX 側で別の値を使っているときは、
+移した側で明示します。
+
+```rust
+use fandhe_ai::optim::AdamWConfig;
+
+let config = AdamWConfig {
+    lr: 1e-3,
+    weight_decay: 0.1, // MLX 側の値に合わせる
+    ..AdamWConfig::default()
+};
+```

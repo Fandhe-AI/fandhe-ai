@@ -1,7 +1,7 @@
 # compat API
 
-`fandhe_ai::compat` は自作コア（`fandhe-ai-autodiff` の `Tape`／`Var`／`nn`）の上に
-被せた薄いラッパーです。数値ロジック・shape 検査は一切持ち込まず、
+`fandhe_ai::compat` は自作コア（`fandhe-ai-autodiff` の `Tape`／`Var`／`nn`。公開側の
+`fandhe_ai::Tape` はこの内部 `Tape` を包んだ newtype）の上に被せた薄いラッパーです。数値ロジック・shape 検査は一切持ち込まず、
 `fandhe_ai_tensor_core::Tensor::new` や `fandhe_ai_autodiff::nn::Module` へ委譲します。
 
 `Sequential` は `add_*` で数十種の層を積めます（全件の一覧は rustdoc
@@ -101,9 +101,12 @@ Keras `Sequential` 慣習でレイヤーを積み上げるビルダーです。`
 `Sequential::forward`／`Sequential::bind` はいずれも `fandhe_ai_autodiff::Tape` では
 なく `fandhe_ai::Tape`（`fandhe-ai` 側の newtype）を引数に取ります。これは
 `fandhe-ai` が任意の `BackendOps` 実装を注入できる公開 API をあえて設けない
-という設計判断（サポート境界の一部）によるもので、`Tape` は
-`var`／`backward` の 2 メソッドのみを公開しています。`Tape` を構築できる
-のは `fandhe_ai::tape()` / `fandhe_ai::tape_for(Device)` だけです。
+という設計判断（サポート境界の一部）によるものです。`Tape` を構築できる
+のは `fandhe_ai::tape()` / `fandhe_ai::tape_for(Device)` だけで、公開メソッドは
+値の生成（`var` 系）・逆伝播（`backward` 系）・再利用（`reset`／`leaf_count`／
+`leaf`）・デバイス常駐経路（`upload_resident`／`step_device_param_store*` 等）・
+`device`／`transfer` などです。個別の一覧は rustdoc の `fandhe_ai::Tape` を、
+2 つの `Tape` の使い分けは [API Reference](/api/) を参照してください。
 
 コード例・動作確認済みの一次ソースは
 [Getting Started](/getting-started/) を参照してください。
