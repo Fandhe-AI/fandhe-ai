@@ -612,7 +612,7 @@ impl MetalBackendOps {
             let out = ew
                 .run_binary_broadcast_f32(&ctx, op, a_s, b_s, &plan)
                 .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
-            let shape: Vec<usize> = plan.out_shape[..plan.rank]
+            let shape: Vec<usize> = plan.out_shape()[..plan.rank()]
                 .iter()
                 .map(|&d| d as usize)
                 .collect();
