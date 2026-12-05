@@ -324,10 +324,10 @@ fn new_rejects_zero_in_features() {
 
 #[test]
 fn from_parameters_rejects_zero_in_features() {
-    // review 指摘 #91（Medium）: `from_parameters` は
-    // `weight.shape()[0] == 0`（in_features）を拒否せず、`forward` も
+    // `from_parameters` が
+    // `weight.shape()[0] == 0`（in_features）を拒否しないと、`forward` も
     // `tensor-core::ops_shape::matmul_out_shape` の zero-K パスを
-    // 素通りして全要素 0.0 の出力を静かに返してしまっていた。
+    // 素通りして全要素 0.0 の出力を静かに返してしまう。
     // 壊れた／欠損した checkpoint（in_features 情報が失われ shape が
     // `[0, N]` に縮退したもの）を読み込んだ場合でもエラーにせず学習・
     // 推論が進行しうるため、`new` と対称に `AutodiffError::InvalidArgument`
@@ -340,8 +340,8 @@ fn from_parameters_rejects_zero_in_features() {
 #[test]
 fn new_accepts_zero_out_features_symmetrically_via_both_constructors() {
     // `in_features == 0` は拒否するが `out_features == 0` はテンソル生成
-    // まで到達する意図（サイズ 0 軸は妥当な shape。review 指摘 #91 の
-    // 非対称性 Low 指摘に対する境界固定テスト）ことを、`new`/
+    // まで到達する意図（サイズ 0 軸は妥当な shape。
+    // 境界固定テスト）ことを、`new`/
     // `from_parameters` の両経路で確認する。
     let via_new = Linear::new(4, 0, true, 1).unwrap();
     assert_eq!(via_new.weight().shape(), &[4, 0]);
@@ -353,7 +353,7 @@ fn new_accepts_zero_out_features_symmetrically_via_both_constructors() {
     assert_eq!(via_from_parameters.weight().shape(), &[4, 0]);
 }
 
-// --- 5. weight/bias シード導出の独立性（review 指摘 #91: Medium） ---
+// --- 5. weight/bias シード導出の独立性 ---
 
 #[test]
 fn sequential_layer_seeds_do_not_produce_correlated_bias_and_next_weight() {

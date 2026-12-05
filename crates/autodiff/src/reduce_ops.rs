@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn logsumexp_with_pos_inf_gradient_distributes_to_inf_elements() {
         // `+inf` を含む
-        // `logsumexp` の勾配が `inf - inf = NaN` になっていた。修正後は
+        // `logsumexp` の勾配は `inf - inf = NaN` にならず、
         // `+inf` 要素へ上流勾配を均等分配し、有限要素は 0 になる。
         let tape = Tape::new();
         let x = tape.var(&t(vec![1.0, f32::INFINITY, 5.0, f32::INFINITY], &[4]));
@@ -757,7 +757,7 @@ mod tests {
     #[test]
     fn norm_p_with_inf_gradient_distributes_to_inf_elements() {
         // `±inf` を含む p-norm の
-        // VJP が `inf / inf = NaN` になっていた。修正後は `±inf` 要素へ
+        // VJP は `inf / inf = NaN` にならず、`±inf` 要素へ
         // 符号付きで上流勾配を均等分配し、有限要素は 0 になる。
         let tape = Tape::new();
         let x = tape.var(&t(vec![1.0, f32::INFINITY, 5.0, f32::NEG_INFINITY], &[4]));
@@ -776,7 +776,7 @@ mod tests {
         // `mx * acc.powf(1/p)` が `f64` の範囲を超えてオーバーフローし、
         // release build では `inf_count == 0` の 0 除算相当で全要素の
         // 勾配が黙って `0.0` になっていた（debug build では
-        // `debug_assert!` が panic）。修正後は `mx.is_infinite()` で
+        // `debug_assert!` が panic）。`mx.is_infinite()` で
         // 「実際の ±inf 入力」と区別し、有限入力のオーバーフローは
         // `acc`（常に有限）を経由した log-domain で計算するため、有限
         // 入力の勾配が誤って 0 にならない。

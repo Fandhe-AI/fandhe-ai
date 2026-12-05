@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn accept_flood_does_not_extend_the_deadline() {
-        // 接続が途切れず届き続けても accept_by は絶対期限で終わる（指摘 1 の類型）。
+        // 接続が途切れず届き続けても accept_by は絶対期限で終わる。
         let l = bind_nonblocking("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = l.local_addr().unwrap();
         let stop = std::sync::atomic::AtomicBool::new(false);

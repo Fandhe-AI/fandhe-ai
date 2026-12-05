@@ -266,7 +266,7 @@ fn finite_cases_match_pytorch_reference_forward_and_backward() {
 /// 差分の理由は決定記録 §5。ここに無いケースは完全に一致するはず。
 /// `prod` の inf 系は、PyTorch が `結果 / 値` の割り戻しで inf/inf = NaN を返すのに対し、
 /// 本実装は各寄与を除いた積を直接求めるため有限（または符号付き inf）を返す差分
-/// （PR #2785 レビュー P1。NaN 寄与を含む lane は PyTorch と同じく全寄与 NaN で一致）。
+/// （NaN 寄与を含む lane は PyTorch と同じく全寄与 NaN で一致）。
 const KNOWN_GRAD_DIFFS: &[&str] = &[
     "sr_tie_vs_self_amax_noself",
     "sr_tie_vs_self_amin_noself",

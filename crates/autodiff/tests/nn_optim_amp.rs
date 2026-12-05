@@ -675,7 +675,7 @@ fn grad_scaler_from_state_accepts_boundary_values() {
     }
 }
 
-/// 保存可能な状態と復元可能な状態の一致（PR #2404 指摘）: `GradScaler::new` が
+/// 保存可能な状態と復元可能な状態の一致: `GradScaler::new` が
 /// 受理する init_scale は全て `grad_scaler_from_state` でも復元でき、
 /// 非正規化数の init_scale は構築時点で拒否される。
 #[test]

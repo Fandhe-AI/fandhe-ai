@@ -212,7 +212,7 @@ pub(crate) fn unary_grad_factor(op: ScalarUnaryOp, x: f32, y: f32) -> f32 {
             }
         }
         // イシュー #2649: 係数は `f64` で計算し 1 回 downcast する。forward
-        // 出力 `y` からは復元しない（`Elu` の PR #1686 の教訓）。
+        // 出力 `y` からは復元しない。
         ScalarUnaryOp::Selu => {
             use fandhe_ai_tensor_core::scalar_op::{SELU_ALPHA, SELU_SCALE};
             if x > 0.0 {

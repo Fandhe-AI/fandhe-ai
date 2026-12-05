@@ -314,7 +314,7 @@ fn step_handles_non_contiguous_view_input() {
         .unwrap();
     // grad は要素ごとに異なる値にする: 全要素同値だと param↔grad の
     // 要素対応がずれても出力が偶然一致してしまい、テストが対応関係の
-    // 正しさを検証できない（Review 指摘: #193 momentum PR）。
+    // 正しさを検証できない。
     let g = tensor(vec![0.1, 0.2, 0.3, 0.4], &[2, 2]);
     assert!(!p.is_contiguous());
     let out = sgd.step(&[&p], &[&g]).unwrap();
@@ -346,8 +346,7 @@ fn step_handles_non_contiguous_view_input() {
 fn step_handles_non_contiguous_grad_input() {
     // param 側は contiguous のまま、grad 側のみ非 contiguous
     // （transpose view）にする。上のテストが param 側のみを非
-    // contiguous にしていたため、grad 側の正規化経路は未検証だった
-    // （Review 指摘: #193 momentum PR）。
+    // contiguous にしていたため、grad 側の正規化経路は未検証だった。
     let mut sgd = Sgd::new(SgdConfig::new(0.1)).unwrap();
     let p = tensor(vec![1.0, 2.0, 3.0, 4.0], &[2, 2]);
     let g = tensor(vec![0.1, 0.2, 0.3, 0.4], &[2, 2])

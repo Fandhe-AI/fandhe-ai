@@ -276,8 +276,7 @@ pub fn repeat<'t>(x: &Var<'t>, repeats: &[usize]) -> Result<Var<'t>, AutodiffErr
     // `index_select` による実体化が発生する）場合は、個々の添字ベクタ
     // が上限未満でも最終出力の総要素数 `total_out_elems` が 1 GiB
     // （`i32`／`f32` 相当 4 バイト換算）を超えないかも検査する
-    // （cursor-review(Medium)「Large repeat can abort process」・
-    // PR #2256——各軸の `axis_totals[d]` 単体は `MAX_INDEX_ALLOC_BYTES`
+    // （各軸の `axis_totals[d]` 単体は `MAX_INDEX_ALLOC_BYTES`
     // 未満でも、複数軸の `r != 1` を掛け合わせた最終出力（または経路上
     // の中間実体化）が 1 GiB を大きく超えうる。逐次実行される
     // `index_select` は軸ごとに要素数を増やしていくため、実体化を伴う
@@ -292,8 +291,7 @@ pub fn repeat<'t>(x: &Var<'t>, repeats: &[usize]) -> Result<Var<'t>, AutodiffErr
 
     // `r == 1` の軸は添字ベクタを確保せず（後続ループで `continue` に
     // よりスキップ）そのまま no-op になるため、軸単位の確保上限チェック
-    // の対象からも外す（cursor(Medium)「Allocation cap rejects no-op
-    // repeat」・PR #2256——`broadcast_to` 由来の stride-0 view で論理長
+    // の対象からも外す（`broadcast_to` 由来の stride-0 view で論理長
     // が 1GiB 換算の上限を超える軸でも、`r == 1`（no-op）呼び出しでは
     // 実際の確保が発生しないため誤って拒否しない）。`r != 1` の軸に
     // 限り、実際に確保する添字ベクタの長さ `axis_totals[d]` が
@@ -657,8 +655,7 @@ mod tests {
         assert_eq!(dx.host_slice().into_owned(), vec![0.0]);
     }
 
-    // --- `r == 1`（no-op）専用軸は確保上限チェックの対象外（cursor
-    // (Medium)「Allocation cap rejects no-op repeat」・PR #2256）。
+    // --- `r == 1`（no-op）専用軸は確保上限チェックの対象外。
     // `broadcast_to` の stride-0 view で論理長を `MAX_INDEX_ALLOC_BYTES`
     // 換算の上限超（256M 要素超）まで拡張した軸でも、`repeats` が
     // 全軸 `r == 1` なら実際の確保が発生せず誤って拒否しないことを
@@ -856,8 +853,7 @@ mod tests {
 
     // --- エラー系: 軸ごとの添字ベクタは上限未満でも、複数軸の `r != 1`
     // を掛け合わせた最終出力の総要素数が 1 GiB 換算の上限を超える
-    // ケース（cursor-review(Medium)「Large repeat can abort process」・
-    // PR #2256）。各軸単体の確保上限チェックだけでは見逃すことを確認
+    // ケース。各軸単体の確保上限チェックだけでは見逃すことを確認
     // する。
     #[test]
     fn repeat_rejects_total_output_size_even_when_each_axis_is_small() {

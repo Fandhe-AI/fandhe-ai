@@ -113,7 +113,7 @@ fn piecewise_constant_backward_is_exactly_zero() {
 }
 
 /// upstream が `inf` を含んでいても区分定数の backward は `0 * inf =
-/// NaN` に汚染されず有限の `0` を保つ（PR #1823 の教訓・イシュー
+/// NaN` に汚染されず有限の `0` を保つ（イシュー
 /// #2145 §4 回帰）。
 #[test]
 fn piecewise_constant_backward_stays_zero_with_inf_upstream() {
@@ -281,8 +281,7 @@ fn pow_scalar_backward_matches_numeric_grad() {
 }
 
 /// `pow_scalar(x, 0.0)` は forward が定数関数（`x^0 = 1`）になるため
-/// 勾配は常に 0（`x == 0.0` でも `0 * inf = NaN` にならない。#1634／
-/// #1686 是正の踏襲）。
+/// 勾配は常に 0（`x == 0.0` でも `0 * inf = NaN` にならない）。
 #[test]
 fn pow_scalar_exponent_zero_grad_is_masked() {
     let tape = Tape::new_with_ops(common::naive_ops());

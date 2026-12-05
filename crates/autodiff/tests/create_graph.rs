@@ -1431,8 +1431,8 @@ fn create_graph_matmul_fp32_strict_grad_survives_checkpoint_release() {
 /// [`GemmPathCountingOps`] と異なり `gemm`（非厳密）と
 /// `gemm_fp32_strict`（厳密）が**数値的に異なる結果**を返す
 /// `BackendOps` ラッパー。call-count 計装だけでは
-/// `build_cgrads`（`Op::MatMul` 腕。既に `matmul_fp32_strict` 使用済み
-/// で本 PR の対象外）由来の呼び出しと [`build_mirror`] 由来の呼び出し
+/// `build_cgrads`（`Op::MatMul` 腕。既に `matmul_fp32_strict` 使用済み）
+/// 由来の呼び出しと [`build_mirror`] 由来の呼び出し
 /// を区別できない（後者が対象の gx ノードへ到達する経路には前者も
 /// 必ず伴うため）ので、[`create_graph_nested_build_mirror_replays_matmul_fp32_strict`]
 /// では `mirror`（forward 値の写し。VJP 経路を経由しない）を直接
@@ -1548,7 +1548,7 @@ fn create_graph_nested_build_mirror_replays_matmul_fp32_strict() {
     let child = Tape::new_with_ops(common::naive_ops());
 
     let x = tape.var(&t(vec![1.0, 2.0, -1.0, 0.5], &[2, 2]));
-    // `w` は非追跡葉——指摘シナリオの前提（`transpose(w)` 側が
+    // `w` は非追跡葉——シナリオの前提（`transpose(w)` 側が
     // requires_grad を持たないため rank 検査を素通りする）。
     let w = tape.var_no_grad(&t(vec![0.3, -0.7, 1.1, 0.2], &[2, 2]));
     // `z` は `y` と同形状の別の追跡葉（`y` 自身への依存を断ち切る
@@ -1592,8 +1592,8 @@ fn create_graph_nested_build_mirror_replays_matmul_fp32_strict() {
 
     // 本テストの核心: `build_mirror` が `gx`（`TapeNode::fp32_strict
     // == true`）を再生した写しの値が、正しい厳密経路の値
-    // （`expected`）と一致すること。修正前は非厳密 `gemm`（意図的に
-    // 破損した値を返す）を使うため、この写しの値は 0 埋めになり
+    // （`expected`）と一致すること。非厳密 `gemm`（意図的に
+    // 破損した値を返す）を使うと、この写しの値は 0 埋めになり
     // `expected` と食い違う。
     let mirror_value = gx_mirror.to_tensor();
     assert_eq!(
@@ -1700,9 +1700,9 @@ fn hessian_pow_db_zero_base_matches_finite_difference() {
     let numeric = finite_diff_hessian(build_pow_zero_base, &x0, &[2, 2], 1e-3);
     let analytic = analytic_hessian(build_pow_zero_base, &x0, &[2, 2]);
 
-    // 主目的の回帰検査: 修正前は db 枝の `where_cond` 逆伝播が
-    // `0 * (1/a) = 0 * inf = NaN` を生み、Hessian 全体が NaN に汚染
-    // されていた。まず全要素が有限であることを検査する。
+    // 主目的の回帰検査: db 枝の `where_cond` 逆伝播が
+    // `0 * (1/a) = 0 * inf = NaN` を生むと Hessian 全体が NaN に汚染
+    // される。まず全要素が有限であることを検査する。
     for row in &analytic {
         for &v in row {
             assert!(
@@ -1717,8 +1717,8 @@ fn hessian_pow_db_zero_base_matches_finite_difference() {
     // `db = y * ln(a)`（`eval::scalar::binary_partials`）の参照実装側が
     // `ln(負数) = NaN` を返す（`a^b` 自体は integer 指数のため負の `a`
     // でも実数値を持つが、`ln(a)` を経由する db の勾配公式は `a > 0`
-    // でのみ定義される数学的な境界制約であり、本 PR が是正した
-    // create_graph 側のバグとは無関係）。実測でも修正後の analytic は
+    // でのみ定義される数学的な境界制約であり、
+    // create_graph 側のバグとは無関係）。実測でも analytic は
     // 有限（0）だが中央差分の numeric[2][0]／numeric[3][1] は NaN に
     // なることを確認済みのため、この 2 要素のみ「解析値が 0 である
     // こと」を直接検査し、他の要素は通常どおり中央差分と突合する。
@@ -1809,9 +1809,9 @@ fn hessian_hardswish_saturation_boundary_uses_constant_branch() {
     // （`mask_from_pred` の `<=`/`>=`）を `tensor-core::scalar_op::
     // hardswish_grad` の飽和域境界規約（`x <= -3.0` で勾配 0・
     // `x >= 3.0` で勾配 1、いずれも定数域で 2 階微分 0）へ一致させる
-    // 回帰テスト（中断作業からの復旧・イシュー #2062。旧 `</>` 判定
-    // だと境界ちょうどが中間式 `(2x+3)/6` の左極限側へ誤って分類され
-    // 曲率 1/3 が漏れ出ていた）。
+    // 回帰テスト（イシュー #2062。境界ちょうどを `<`／`>` で判定すると
+    // 中間式 `(2x+3)/6` の左極限側へ誤って分類され
+    // 曲率 1/3 が漏れ出る）。
     //
     // 境界ちょうど（`x == ±3.0`）は 1 階導関数自体が不連続な kink 点
     // のため有限差分突合の対象にできない——本テストは解析 Hessian が
@@ -2527,7 +2527,7 @@ fn jvp_create_graph_through_conv_transpose2d_matches_directional_derivative() {
     conv_jvp_case(ConvKind::ConvTranspose2d);
 }
 
-// --- 3D 族: #3797 で create_graph 対象になった（旧 fail-closed の反転。決定記録 §38・§59） ---
+// --- 3D 族: #3797 で create_graph 対象になった（決定記録 §38・§59） ---
 // 詳細な突合（Hessian・overflow・孫テープ・空入力）は `tests/create_graph_conv3d.rs`。
 
 #[test]

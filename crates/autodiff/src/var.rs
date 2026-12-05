@@ -819,7 +819,7 @@ impl<'t> Var<'t> {
     /// **数値規約（設計 §7 を変更せず踏襲）**: IEEE 754 のまま
     /// （0 除算は `inf`／`NaN` を返し panic しない）。`db =
     /// -(a/b)/b` の 0 除算・overflow・underflow 耐性は #1634／#1686
-    /// の是正済みホスト参照実装（`eval::scalar::binary_partials`）に
+    /// のホスト参照実装（`eval::scalar::binary_partials`）に
     /// 従う。
     pub fn div(&self, other: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         self.scalar_binary(other, ScalarBinaryOp::Div)
@@ -834,7 +834,7 @@ impl<'t> Var<'t> {
     ///
     /// `Var::scalar_binary`（[`ScalarBinaryOp::Pow`]）への薄い委譲。
     /// **数値規約（設計 §7）**: `da = b·a^(b−1)`・`db = y·ln(a)`
-    /// （`a == 0` または `b == 0` は #1686 是正によりマスクされ勾配 0。
+    /// （`a == 0` または `b == 0` はマスクされ勾配 0。
     /// `a < 0` かつ `b` が非整数のとき forward は IEEE `NaN` を返す
     /// PyTorch 同様の定義域規約）。
     pub fn pow(&self, other: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
@@ -1050,7 +1050,7 @@ impl<'t> Var<'t> {
     ///
     /// [`Var::gelu`] と同じ委譲・公開面方針。導関数は
     /// `scalar_op::gelu_tanh_grad`（huge magnitude 入力でも `NaN` を
-    /// 生まない是正済み実装。`scalar_op.rs` 参照）。
+    /// 生まない実装。`scalar_op.rs` 参照）。
     pub fn gelu_tanh(&self) -> Result<Var<'t>, AutodiffError> {
         self.scalar_unary(ScalarUnaryOp::GeluTanh)
     }
@@ -2284,7 +2284,7 @@ impl<'t> Var<'t> {
     }
 
     /// [`Self::kl_div_loss`]／[`Self::kl_div_loss_with_log_target`] 共通
-    /// 実装（#1738）。`Self::bce_loss_impl`（PR #1848・イシュー #1737）
+    /// 実装（#1738）。`Self::bce_loss_impl`
     /// と同じ演算メソッド規律（層 1 実体化 → `self.tape.ops()` の融合
     /// カーネルを試み `Unsupported` のときのみホスト参照実装
     /// `eval::kl_div_loss` へフォールバック。それ以外のエラーは伝播し
@@ -7670,8 +7670,8 @@ pub struct SvdVars<'t> {
     pub vh: Var<'t>,
 }
 
-/// [`Var::host_view`] が返す借用ビュー（イシュー #1335。P1 是正で
-/// `Tape` の借用を保持しない設計へ変更——`Var::host_view` ドキュメント
+/// [`Var::host_view`] が返す借用ビュー（イシュー #1335。
+/// `Tape` の借用を保持しない設計——`Var::host_view` ドキュメント
 /// コメント参照）。
 ///
 /// `Deref<Target = [f32]>` でスライスとして使う。内部に保持する
@@ -8487,7 +8487,7 @@ mod host_view_tests {
         let x = tape.var(&Tensor::new(vec![1.0, 2.0, 3.0, 4.0], &[2, 2]).unwrap());
 
         let view = x.host_view();
-        // `view` 生存中に同じ `Tape` へノード追加演算を呼ぶ（是正前は panic）。
+        // `view` 生存中に同じ `Tape` へノード追加演算を呼ぶ。
         let result = x.add(&x).expect("同一 shape の加算は成功するはず");
         drop(view);
 
@@ -8562,7 +8562,7 @@ mod batch_norm_empty_axis_huge_spatial_tests {
     /// train モード（`batch_norm_with_batch_stats`）は同じ空テンソルに
     /// 対し `ElementCountOverflow` ではなく、`M=n*spatial<=1`
     /// （`n=0` の場合 `M=0`）を理由とする型付きエラーで拒否されること
-    /// を確認する（`batch_norm_layout` 修正後は `spatial=0` となり
+    /// を確認する（`batch_norm_layout` は `spatial=0` となり
     /// `M<=1` 拒否経路へ正しく到達する）。
     #[test]
     fn batch_norm_train_rejects_empty_leading_axis_with_m_le_1_not_overflow() {

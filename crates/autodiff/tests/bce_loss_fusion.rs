@@ -505,7 +505,7 @@ fn bce_loss_fallback_reduction_matches_chunked_reference_bit_exact() {
     for &n in &shapes {
         for kind in [BceKind::Probabilities, BceKind::Logits] {
             // `Probabilities` は `(0, 1)` 定義域制約があるため `0.5`／
-            // `0.0` を使い、`Logits` は指摘コメントの再現条件どおり
+            // `0.0` を使い、`Logits` は再現条件どおり
             // `0.0`／`0.0` を使う。
             let (input_data, target_data): (Vec<f32>, Vec<f32>) = match kind {
                 BceKind::Probabilities => (vec![0.5f32; n], vec![0.0f32; n]),

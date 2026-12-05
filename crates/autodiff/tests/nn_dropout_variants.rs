@@ -159,7 +159,7 @@ const SELU_ALPHA: f64 = 1.7580993408473766;
 /// alpha_dropout_mask_and_bias` の doc「丸め順序」節と同じ手順を
 /// テスト側で独立に再現する）。`noise + bias` へ合算しない理由:
 /// `f32` の加算は丸めを伴うため、後から `bias` だけを取り出そうと
-/// 減算で復元すると丸め誤差が混入しうる（自己レビューで判明）。
+/// 減算で復元すると丸め誤差が混入しうる。
 fn alpha_dropout_expected(uniforms: &[f32], p: f32) -> Vec<(f32, f32)> {
     let p64 = f64::from(p);
     let a = 1.0 / ((SELU_ALPHA * SELU_ALPHA * p64 + 1.0) * (1.0 - p64)).sqrt();

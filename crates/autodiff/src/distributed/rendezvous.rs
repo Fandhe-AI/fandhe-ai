@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn ring_established_on_ipv4_mapped_rendezvous() {
-        // ランク 0 も mapped 表記で起動し、ピアも mapped 表記の集合点へ接続する（指摘 7）。
+        // ランク 0 も mapped 表記で起動し、ピアも mapped 表記の集合点へ接続する。
         let mapped0: SocketAddr = "[::ffff:127.0.0.1]:0".parse().unwrap();
         for w in [2usize, 3] {
             assert_ring_round_trip(&establish_group_with(w, mapped0, false, to_mapped));
@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn ring_established_on_ipv6_loopback_rendezvous() {
-        // 指摘 3・4: 全ランクが [::1] を集合点に指定してもリングが確立すること。
+        // 全ランクが [::1] を集合点に指定してもリングが確立すること。
         let v6: SocketAddr = "[::1]:0".parse().unwrap();
         match TcpListener::bind(v6) {
             Ok(probe) => {
@@ -535,7 +535,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ring_established_on_non_canonical_ipv4_loopback_rendezvous() {
-        // 指摘 5・6: 集合点 127.0.0.2 への接続元は通常 127.0.0.1 になる。ピアのリング待受は
+        // 集合点 127.0.0.2 への接続元は通常 127.0.0.1 になる。ピアのリング待受は
         // その接続元 IP に、ランク 0 のリング待受は 127.0.0.2 に bind されて一致する。
         let a: SocketAddr = "127.0.0.2:0".parse().unwrap();
         for w in [2usize, 3] {
@@ -582,7 +582,7 @@ mod tests {
         ));
         match local_non_loopback_ip() {
             Some(ip) => {
-                // 指摘 8: 非 loopback 集合点でも opt-in だけでリングが確立し、配布した LAN IP に
+                // 非 loopback 集合点でも opt-in だけでリングが確立し、配布した LAN IP に
                 // 待受がある。同一ホスト内の接続で、外部へは出ない。
                 let a = SocketAddr::new(ip, 0);
                 assert!(matches!(
@@ -866,7 +866,7 @@ mod tests {
 
     #[test]
     fn rendezvous_connection_flood_does_not_extend_the_deadline() {
-        // 指摘 1: 不正な接続が途切れず届き続けても、ランク 0 は確立の期限で終わる。
+        // 不正な接続が途切れず届き続けても、ランク 0 は確立の期限で終わる。
         let stop = std::sync::atomic::AtomicBool::new(false);
         let t = Instant::now();
         thread::scope(|s| {

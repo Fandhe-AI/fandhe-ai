@@ -859,8 +859,8 @@ fn triplet_margin_loss_swap_infinite_an_finite_pn_does_not_produce_nan() {
 
     let loss = loss_ops::triplet_margin_loss(&a, &p, &n, &options, Reduction::Sum).unwrap();
     let got = scalar(&loss.to_tensor());
-    // `d_ap`・`d_an` は共に `inf`・`d_pn` は `0`（有限）。修正前は
-    // `d_neg` が `NaN` に汚染され `loss` も `NaN` になっていた。
+    // `d_ap`・`d_an` は共に `inf`・`d_pn` は `0`（有限）。
+    // `d_neg` が `NaN` に汚染されると `loss` も `NaN` になる。
     assert!(!got.is_nan(), "got={got}（NaN であってはならない）");
     assert!(got.is_infinite() && got > 0.0, "got={got}");
 
