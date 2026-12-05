@@ -531,6 +531,8 @@ pub mod adam_model;
 // 検証・ホストモデル。`adam_model` と同じ設計判断で `objc2` 系 FFI に
 // 触れないため cfg なし（Linux CI でも単体テストが回る）。
 pub mod relu_mask_model;
+// 二項要素演算の broadcast 起動計画とカーネル逐語ホストモデル。FFI に触れないため cfg なし。
+pub mod broadcast_elementwise_model;
 // 常駐学習チェーンの活性化部品（Sigmoid・Tanh・GELU。イシュー #4522）の検査・計画・生成ソースの純関数モデル。
 // `relu_mask_model` と同じ設計判断で FFI に触れないため cfg なし（Linux CI でも単体テストが回る）。
 pub mod activation_device_model;

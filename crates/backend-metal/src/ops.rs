@@ -31,6 +31,7 @@ use fandhe_ai_tensor_core::{
     sort_out_shape, topk_out_shape, validate_paged_attention, validate_paged_kv_append,
 };
 
+use crate::broadcast_elementwise_model::{BcastOp, plan_broadcast_binary};
 use crate::context::MetalContext;
 use crate::context_cache;
 use crate::elementwise::MetalElementwise;
@@ -588,6 +589,36 @@ impl MetalBackendOps {
         let out = run(&ew, &ctx, a_slice, b_slice)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
         Tensor::new(out, &out_shape).map_err(BackendError::ShapeMismatch)
+    }
+
+    /// shape が異なる連続入力の `add`／`mul` を GPU 側 broadcast で処理する。
+    /// 条件（shape 差・両入力連続・計画が作れる）を満たさなければ `None` を返し、
+    /// 呼び出し側が [`Self::elementwise_binary`]（ホスト実体化）へ倒す。
+    fn elementwise_binary_bcast(
+        &self,
+        a: &Tensor<f32>,
+        b: &Tensor<f32>,
+        op: BcastOp,
+    ) -> Option<Result<Tensor<f32>, BackendError>> {
+        if a.shape() == b.shape() || !a.is_contiguous() || !b.is_contiguous() {
+            return None;
+        }
+        let plan = plan_broadcast_binary(a.shape(), b.shape())?;
+        let (a_s, b_s) = (a.as_slice()?, b.as_slice()?);
+        let run = || {
+            let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+            let ew = context_cache::cached_elementwise(&ctx)
+                .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+            let out = ew
+                .run_binary_broadcast_f32(&ctx, op, a_s, b_s, &plan)
+                .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+            let shape: Vec<usize> = plan.out_shape[..plan.rank]
+                .iter()
+                .map(|&d| d as usize)
+                .collect();
+            Tensor::new(out, &shape).map_err(BackendError::ShapeMismatch)
+        };
+        Some(run())
     }
 
     /// 単項 elementwise 共通のディスパッチ（`relu`／`exp`／`tanh`。
@@ -5820,10 +5851,16 @@ impl BackendOps for MetalBackendOps {
     }
 
     fn add(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        if let Some(r) = self.elementwise_binary_bcast(a, b, BcastOp::Add) {
+            return r;
+        }
         self.elementwise_binary(a, b, |ew, ctx, a_s, b_s| ew.run_add_f32(ctx, a_s, b_s))
     }
 
     fn mul(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        if let Some(r) = self.elementwise_binary_bcast(a, b, BcastOp::Mul) {
+            return r;
+        }
         self.elementwise_binary(a, b, |ew, ctx, a_s, b_s| ew.run_mul_f32(ctx, a_s, b_s))
     }
 
