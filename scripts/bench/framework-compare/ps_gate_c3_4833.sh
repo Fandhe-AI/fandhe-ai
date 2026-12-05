@@ -39,7 +39,8 @@ res=$(awk -v me="$me" -v w="$WIN" '
   $2 == me { next }
   {
     pid=$1; comm=$0; sub(/^ *[0-9]+ +[^ ]+ +[^ ]+ +/, "", comm)
-    avg = (pid in a) ? ($3-a[pid])/w*100 : 0
+    # 窓内に起動した PID は累積 CPU 時間を窓で割った値を下限の平均とする
+    avg = (pid in a) ? ($3-a[pid])/w*100 : $3/w*100
     os = (comm ~ /^\/(System|usr|sbin|Library\/Apple)\// || comm == "kernel_task" || comm ~ /^sshd-session/)
     vm = (comm ~ /Virtualization/)
     tool = (comm ~ /(cargo|rustc|c3_train|python|wgpu|caffeinate|ollama|swift)/)

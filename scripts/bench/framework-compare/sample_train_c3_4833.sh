@@ -23,7 +23,18 @@ WARMUP=10
 [[ -x "$BIN" ]] || { echo "bin not executable" >&2; exit 2; }
 mkdir -p "$OUT"
 tmp=$(mktemp -d "$HOME/c3sample.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+pid=
+# 異常終了時に学習プロセスを残さない（起動した子の PID だけを対象にする）。
+cleanup() {
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
 
