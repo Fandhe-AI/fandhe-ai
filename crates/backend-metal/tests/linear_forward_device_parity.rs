@@ -20,8 +20,8 @@ fn tensor(data: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
     Tensor::new(data, shape).unwrap()
 }
 
-/// `Tensor<f32>` を [`f32::to_bits`] のビット列へ変換する（cursor 指摘
-/// 対応: `assert_eq!` による `&[f32]` 比較は IEEE 754 の `+0.0 == -0.0`
+/// `Tensor<f32>` を [`f32::to_bits`] のビット列へ変換する
+/// （`assert_eq!` による `&[f32]` 比較は IEEE 754 の `+0.0 == -0.0`
 /// で符号付きゼロを区別できず「bit 完全一致」の検証にならないため、
 /// `linear_forward_device_tracked_matches_linear_forward_device_and_
 /// leaves_token_unset` の判定に用いる。`predict_device_chain_cpu_bit_

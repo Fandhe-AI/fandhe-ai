@@ -162,9 +162,7 @@ fn dispatch_f16_auto_matches_cpu_reference_tiny_shape() {
 /// staged 経路（`CANDIDATES[3]`。`tile.rs::tests::
 /// dispatch_f16_auto_shapes_resolve_to_expected_candidate` で
 /// `select(521, 265, 131) == CANDIDATES[3]` を Linux 上でも固定している）で
-/// `pad8` パディング・アンパディングを踏む（旧 130x70x54 は k=54 < 64 で
-/// `SINGLE_SIMDGROUP_8X8` へ縮退し微小形状ケースと重複していたため是正。
-/// advisor 指摘）。
+/// `pad8` パディング・アンパディングを踏む。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn dispatch_f16_auto_matches_cpu_reference_non_multiple_of_8_boundary_shape() {

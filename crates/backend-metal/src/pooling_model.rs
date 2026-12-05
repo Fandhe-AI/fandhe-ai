@@ -1094,8 +1094,7 @@ mod tests {
         let in_len = u32::MAX as u64;
         let out_len = u32::MAX as u64;
         // `(o + 1) * in_len` が符号付き `i64::MAX`（約 9.223e18）を
-        // 超え始める境目付近（約 2.147e9）を狙う（指摘中の具体例
-        // `oh=2147483649` と同じオーダー）。
+        // 超え始める境目付近（約 2.147e9）を狙う。
         for o in [0u64, 1, 2_147_483_649, out_len - 2, out_len - 1] {
             let (start, end) = adaptive_window(o, in_len, out_len);
             assert!(start <= end, "start={start} end={end} for o={o}");

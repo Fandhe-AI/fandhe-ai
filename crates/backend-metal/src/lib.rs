@@ -191,8 +191,8 @@ mod gemm_frag_interleave_ab_diag_tests;
 // `docs/perf/logs/metal-steel-large-n-ab-macmini-4160/orchestrate_macmini.sh`。
 #[cfg(all(test, target_os = "macos"))]
 mod gemm_steel_large_n_diag_tests;
-// E6 タイルクラス分割（`tile::TileClassMode`。イシュー #1327・PR #1388で
-// opt-in 機構を追加・bit 一致を自己検証済み）の N=1024/2048/4096 純カー
+// E6 タイルクラス分割（`tile::TileClassMode`。イシュー #1327）の
+// N=1024/2048/4096 純カー
 // ネル時間（GPU タイムスタンプ）を候補 0/4/5/8（`tile::CANDIDATES`）で
 // base（`TileClassMode::Legacy`）/head（`TileClassMode::Split`）比較し
 // 有効性を判定する診断テスト（イシュー #1328）。`gemm::MetalGemm::
@@ -208,8 +208,8 @@ mod gemm_steel_large_n_diag_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod gemm_tile_class_diag_tests;
 // E7 実測（イシュー #1324/#1329 に続く採否判断。イシュー #1330）:
-// `tile::CANDIDATES[9]`（64×64・`bk=32`。イシュー #1329・PR #1391 で
-// 追加。K ループ 1 反復あたりの `threadgroup_barrier` 往復を半減させる
+// `tile::CANDIDATES[9]`（64×64・`bk=32`。イシュー #1329。
+// K ループ 1 反復あたりの `threadgroup_barrier` 往復を半減させる
 // 狙い）の N=1024/2048/4096 純カーネル時間（GPU タイムスタンプ）を
 // A 系列（`CANDIDATES[0]`。同じ 64×64・`bk=16`）・B 系列（`tile::
 // select_for_device` の本番選択構成）で比較し、`tile::select` への
@@ -227,7 +227,7 @@ mod gemm_tile_class_diag_tests;
 mod gemm_bk32_diag_tests;
 // E8 実測（イシュー #1325/#1331 に続く採否判断。イシュー #1332）:
 // `tile::CANDIDATES[10]`（128×64・`bk=16`・2×2 simdgroup。イシュー
-// #1331・PR #1393 で追加。threadgroup タイル拡張によるタイル再利用率
+// #1331。threadgroup タイル拡張によるタイル再利用率
 // 向上の狙い）の N=1024/2048/4096 純カーネル時間（GPU タイムスタンプ）
 // を A 系列（`CANDIDATES[0]`／`[3]`）・B 系列（`tile::select_for_
 // device` の本番選択構成）で比較し、`tile::select` への

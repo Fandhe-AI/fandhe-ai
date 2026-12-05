@@ -419,8 +419,8 @@ fn pad_dense_row_major(logical: &[f32], rows: usize, cols: usize, ld: usize) -> 
 /// `ld` が 4 の倍数であることしか要求せず `ld == k`/`ld == n`（密行列）を
 /// 強制しないため、NN/NT/TN（非転置側を 1 つ以上含む全パターン）で
 /// padded leading dimension を持つ入力を CPU 参照実装と統一複合判定
-/// （REQ-2）で照合する。修正前は非転置側のパディング列（番兵値
-/// `f32::MAX`）を誤って読み込み結果が大きく崩れるため本テストで検出
+/// （REQ-2）で照合する。非転置側のパディング列（番兵値
+/// `f32::MAX`）を誤って読み込むと結果が大きく崩れるため本テストで検出
 /// できる（TT は非転置側を持たないため対象外。修正内容は
 /// `crates/backend-metal/src/shaders/gemm.metal` の非転置ロード分岐参照）。
 #[test]

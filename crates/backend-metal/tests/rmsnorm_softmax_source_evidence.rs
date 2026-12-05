@@ -144,8 +144,8 @@ fn rmsnorm_vectorized_path_keeps_manual_bounds_check() {
 }
 
 /// ループ添字のオーバーフロー安全性: 行頭オフセット（`row_base`）が
-/// `ulong` で宣言されていることをロックする（CUDA 側 PR #706 是正と
-/// 同等の対策。実装計画 §4.1「REQ-8 境界検査」）。
+/// `ulong` で宣言されていることをロックする
+/// （実装計画 §4.1「REQ-8 境界検査」）。
 #[test]
 fn rmsnorm_and_softmax_row_base_is_declared_ulong() {
     for src in [RMSNORM_METAL_SOURCE, SOFTMAX_METAL_SOURCE] {

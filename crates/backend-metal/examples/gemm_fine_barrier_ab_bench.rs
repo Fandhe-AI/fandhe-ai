@@ -243,9 +243,9 @@ mod macos_impl {
         let head_gemm = MetalGemm::new_with_fine_barrier(ctx, true)
             .expect("head GEMM パイプラインの構築に失敗した");
 
-        // イシュー #1278 AC-1: 512〜4096 まで拡張する（旧版は 256/512/1024
-        // のみだったが、受け入れ条件は判断基準の対象サイズ（256〜4096）
-        // 全域での bit 一致を要求する。256 は既存の下限確認として残す）。
+        // イシュー #1278 AC-1: 512〜4096 まで拡張する。
+        // 受け入れ条件は判断基準の対象サイズ（256〜4096）
+        // 全域での bit 一致を要求する。256 は既存の下限確認として残す。
         for size in [256usize, 512, 1024, 2048, 4096] {
             let mut rng = Xorshift64Star::new(SEED);
             let a = rng.fill_vec(size * size);

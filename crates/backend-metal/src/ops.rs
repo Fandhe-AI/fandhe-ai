@@ -1029,7 +1029,7 @@ impl MetalBackendOps {
 /// CudaBackendOps::gemm_bias_act` の分岐条件（`bias` が `None`、または
 /// `bias.shape()` が厳密に `[n]` の場合にのみ融合カーネルへ進む）と同一の
 /// 意味論を Metal 側にも適用する（バックエンド間で `gemm_bias_act` の
-/// 経路依存の挙動差を作らない。イシュー #203 Review 指摘と同じ理由）。
+/// 経路依存の挙動差を作らない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GemmBiasActRoute {
     /// 融合カーネル（epilogue 内で bias 加算・activation を適用）へ進む。
@@ -1484,7 +1484,7 @@ impl MetalBackendOps {
         let use_momentum = config.momentum != 0.0;
         if let Some(v) = &velocity {
             // デバイス不一致とテンソル shape 不一致を同一の
-            // `ShapeMismatch` に丸めていた（Review 指摘。`backend-cuda`
+            // `ShapeMismatch` に丸めていた（`backend-cuda`
             // 側 `ops.rs::sgd_step_device` と同型の問題）。
             // `BackendOps::sgd_step_device` の契約（`param`/`grad` と同じ
             // く、デバイス不一致は `DeviceMismatch` を返す）に velocity

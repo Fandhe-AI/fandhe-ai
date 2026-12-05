@@ -21,8 +21,8 @@
 const ADAM_METAL_SOURCE: &str = include_str!("../src/shaders/adam.metal");
 
 /// `crates/backend-metal/src/ops.rs` のソース全文。`adam_model::
-/// validate_adam_step_inputs` 相当の結線（本 PR では
-/// `adam_model::validate_adam_step_shapes`／`adam_kernel_flags`）と
+/// validate_adam_step_inputs` 相当の結線
+/// （`adam_model::validate_adam_step_shapes`／`adam_kernel_flags`）と
 /// `adam_step_device_tracked` override の存在をロックする。
 const OPS_SOURCE: &str = include_str!("../src/ops.rs");
 

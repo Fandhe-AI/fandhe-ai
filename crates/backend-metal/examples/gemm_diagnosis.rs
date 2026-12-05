@@ -293,8 +293,8 @@ mod macos_impl {
     /// サンプリング間隔（`docs/perf/metal-gemm-bottleneck-diagnosis.md` §2 =
     /// 0.5 秒間隔）そのものは変わらないため、1 size あたりの実行区間が
     /// サンプリング間隔の数倍程度なければ「その size の区間に収まる ioreg
-    /// サンプル」が 0〜1 個しか得られず median/max の算出が意味を持たない
-    /// （cursor[bot] 指摘 Medium・PR #649）。`--iters` は
+    /// サンプル」が 0〜1 個しか得られず median/max の算出が意味を持たない。
+    /// `--iters` は
     /// `MeasurementConfig::new` を経由し TASK-8.1 の 20 回下限を下回る指定を
     /// fail-closed で拒否する（`warmup`・`iters` は `pub` フィールドのため
     /// 構造体リテラル経由だとこの下限検証をバイパスしうる。下限検証を

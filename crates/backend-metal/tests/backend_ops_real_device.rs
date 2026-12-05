@@ -63,11 +63,9 @@ fn assert_backend_ops_gemm_parity(seed_a: u64, seed_b: u64, m: usize, n: usize, 
 }
 
 /// 基準ケース（`tile.rs::select` の中形状経路。本ケースは `m == n == k = 96`
-/// の真の正方立方形状かつ実測上限〈4096〉内のため、#744 是正後は
+/// の真の正方立方形状かつ実測上限〈4096〉内のため、
 /// `CANDIDATES[3]`〈32x32〉が選ばれる想定。この想定が成り立つのは
-/// `m == n == k` かつ `m <= 4096` の範囲に限る（PR #760 レビュー対応で本
-/// コメントをファイル冒頭の境界説明・`tile.rs::select_with_occupancy` の
-/// 実装へ整合。全帯域一律ではない）。
+/// `m == n == k` かつ `m <= 4096` の範囲に限る（全帯域一律ではない）。
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn backend_ops_gemm_matches_cpu_mid_square_shape() {

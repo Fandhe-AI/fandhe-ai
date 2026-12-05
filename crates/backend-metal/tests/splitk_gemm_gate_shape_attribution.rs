@@ -22,7 +22,7 @@
 use fandhe_ai_backend_metal::tile;
 use fandhe_ai_backend_metal::{GemmRoute, TileConfig};
 
-/// GEMM ゲート（旧 #1037）の対象形状。`scripts/bench/framework-compare/
+/// GEMM ゲートの対象形状。`scripts/bench/framework-compare/
 /// run_gemm_gate.sh` の `_SIZES_BY_DEVICE["metal"]`（N=1024/2048/4096）
 /// に対応し、`(m,n,k)=(N,N,N)` の NN 正方として `bench-fandhe gemm metal
 /// <N> reuse` から呼ばれる。

@@ -346,7 +346,7 @@ fn gather_scatter_direct_call_rejects_rank_mismatch_and_bad_dim() {
     );
 }
 
-/// イシュー #1799（advisor 指摘）の回帰テスト: `in_shape`／`index_shape`
+/// イシュー #1799 の回帰テスト: `in_shape`／`index_shape`
 /// の rank・`dim` 自体は正しくても、非 `dim` 軸の次元が食い違う
 /// （`in_shape=[2,3]`・`index_shape=[5,3]`・`dim=1`）gather を拒否する
 /// ことを確認する。`rank`／`dim` のみの検査では見逃され、カーネルの
