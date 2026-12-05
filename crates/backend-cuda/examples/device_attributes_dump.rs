@@ -84,7 +84,7 @@ const BW_LAUNCH_REPEATS: u32 = 64;
 /// 占有率目安（`sm_count * 32`）の小さい方を採る
 /// （バッファが小さい L2 計測時にブロック数だけが過大になるのを防ぐ）。
 ///
-/// **`n: usize` を直接 `u32` へキャストしない（イシュー #482 Review 指摘）**:
+/// **`n: usize` を直接 `u32` へキャストしない**:
 /// 呼び出し元の `global_n`/`l2_n`（現状はそれぞれ 64 MiB 要素・
 /// `L2_CACHE_SIZE/16` 要素相当）はいずれも `u32::MAX` を大きく下回るため
 /// 現在の値では顕在化しないが、`n as u32` は `n >= 2^32` で暗黙に切り詰め、
@@ -228,8 +228,8 @@ fn bandwidth_gbps(n: usize, secs: f64) -> f64 {
 /// bytes/cycle へ換算する（DeepGEMM の `*_bandwidth_per_cycle` 定数群と
 /// 同じ単位に揃えるため。イシュー #482 実装計画 §4 Step 2）。
 ///
-/// **単位はデバイス全体（device-wide）であり per-SM ではない（イシュー
-/// #482 Review 指摘）**: 引数 `gbps` は `bandwidth_gbps` が返すデバイス
+/// **単位はデバイス全体（device-wide）であり per-SM ではない**:
+/// 引数 `gbps` は `bandwidth_gbps` が返すデバイス
 /// 全体の実効帯域（global/L2 計測の合計トラフィック）をそのままクロックで
 /// 割った値のため、本関数の戻り値も「デバイス全体の 1 サイクルあたり
 /// バイト数」である。`docs/perf/sm121-device-attributes.md` のコストモデル
@@ -415,7 +415,7 @@ fn main() {
             // 実測値ではなく固定フォールバック値（`global_n / 16`）であり
             // L2 常駐を保証しない。そのままラベル "l2:" で出力すると
             // `docs/perf/sm121-device-attributes.md` の表へ誤って L2 実測値
-            // として転記される危険があるため（イシュー #482 Review 指摘）、
+            // として転記される危険があるため、
             // ラベルを明確に区別し転記不可であることを明示する。
             let label = if l2_size_is_fallback {
                 "l2_FALLBACK_SIZE_UNRELIABLE_DO_NOT_TRANSCRIBE"
@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn bw_grid_dim_does_not_truncate_n_beyond_u32_max() {
         let g = bw_grid_dim(1usize << 32, 16);
-        // 修正後は u64 で除算してから u32 へ飽和させるため、SM 数ベースの
+        // u64 で除算してから u32 へ飽和させるため、SM 数ベースの
         // 占有率目安（16 * 32 = 512）が採用される。
         assert_eq!(g, 512);
         assert!(g >= 1, "grid_dim が 0 だと bw_copy_f32 の起動が空になる");

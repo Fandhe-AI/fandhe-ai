@@ -275,12 +275,9 @@ fn large_shape_mma_pipeline_vs_wmma_tflops_record() {
         let b: Vec<f16> = rng.fill_vec_f16((k as usize) * (n as usize));
 
         // カーネル単体（H2D/D2H・バッファ確保を計測区間の外に置く）計測。
-        // イシュー #1123 是正: 旧プロトコル（`run_f16` 合算計測から
-        // 転送のみ計測を差し引く）は大容量バッファの per-call
-        // アロケーション＋転送の二峰性により破綻するため、常駐バッファ
-        // API（`upload_f16`／`alloc_output_f16`／`launch_f16`／
-        // `synchronize`）による「launch → synchronize」区間のみの計測へ
-        // 切り替える（本ファイル冒頭コメント参照）。
+        // 常駐バッファ API（`upload_f16`／`alloc_output_f16`／`launch_f16`／
+        // `synchronize`）による「launch → synchronize」区間のみの計測を使う
+        // （本ファイル冒頭コメント参照）。
         let (a_wmma_dev, b_wmma_dev) = wmma_gemm
             .upload_f16(&a, &b)
             .expect("upload_f16 must succeed on CUDA-equipped test runner");

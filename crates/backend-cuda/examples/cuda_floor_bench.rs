@@ -114,7 +114,7 @@ fn measured_source() -> Option<String> {
 /// `CUDA_FLOOR_BENCH_PYTORCH_{F32,F16}_{size}` を読み、正の有限値として
 /// パースできればそれを返す。未設定なら `None`。設定されているのに
 /// パース不能な場合は診断のためのフォールバックではなく警告を出す
-/// （advisor 指摘: 無音フォールバックはゲートが閉じた理由を追いにくい）。
+/// （無音フォールバックはゲートが閉じた理由を追いにくい）。
 fn env_override(kind: &str, size: usize) -> Option<f64> {
     let key = format!("CUDA_FLOOR_BENCH_PYTORCH_{kind}_{size}");
     match std::env::var(&key) {
@@ -180,7 +180,7 @@ struct TflopsSample {
 /// `TflopsSample`（TFLOPS ドメイン）へ変換する唯一の変換経路。
 /// 4 経路すべての `measure_*` 関数がこの関数を経由することで、
 /// 変換ロジックの重複（コピー漏れによる変換忘れ）を防ぐ
-/// （advisor 指摘: 4 箇所へインライン展開すると回帰時の抜け漏れの
+/// （4 箇所へインライン展開すると回帰時の抜け漏れの
 /// 温床になる）。
 fn tflops_sample(size: usize, measurement: &Measurement) -> TflopsSample {
     TflopsSample {
@@ -701,7 +701,7 @@ fn main() {
     // 下記コメント参照）であり、このガードに含めると「本番経路が 1 つも
     // 使えない」状況でも mma_tf32 のみコンパイル成功した環境で計測ループへ
     // 入ってしまい、ガードの意図（本番経路の可用性で早期終了を決める）と
-    // ずれる（イシュー #802 Review 指摘）。
+    // ずれる。
     if tiled_gemm.is_none() && wmma_gemm.is_none() && mma_gemm.is_none() {
         println!(
             "backend-cuda cuda_floor_bench: no kernel path available in this environment \

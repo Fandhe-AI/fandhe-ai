@@ -69,7 +69,7 @@ const SEED: u64 = 0xC0FFEE;
 /// `cuLaunchKernel` を経由しない別経路のため ncu の `--launch-skip` が
 /// 数える「プロファイル対象カーネル起動」には含まれない。よって
 /// `--launch-skip` の算出に加算は不要（値は常に 0）。定数として残すのは
-/// 過去（PR #637 時点）に「memset も 1 回のカーネル起動として数える」と
+/// 過去に「memset も 1 回のカーネル起動として数える」と
 /// 誤って前提し `--launch-skip` を `warmup + 1` にしていた経緯を記録し、
 /// 将来同じ誤りを繰り返さないためのコメント錨点として。モジュール冒頭
 /// ドキュメンテーションコメント「実行手順」・
@@ -85,11 +85,7 @@ const ALLOC_ZEROS_LAUNCHES: usize = 0;
 /// `launch_tiled_f32` を呼ぶが、構築時にブロック実行順スウィズルを
 /// 適用した診断用変種（`CudaGemm::new_with_tiled_f32_swizzle`。
 /// `internal-diagnostics` feature 限定・本番未結線）を経由する点のみが
-/// 異なる（対照条件）。旧版（#1030 起票時点）は base 計測経路を意図的に
-/// 用意していなかった（tiled f32 base は常に利用可能なため対象外と
-/// 判断していた）が、#1032 のレジスタブロッキング適用で本番既定経路
-/// 自体が ncu 実測未実施のまま変化したため、#1030 で `TiledF32` を
-/// 追加し base 自体を主対象に格上げする（実装計画 §2）。
+/// 異なる（対照条件）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Path {
     WmmaTf32,

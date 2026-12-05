@@ -136,7 +136,7 @@ fn assert_tf32_optin_gemm_parity(seed_a: u64, seed_b: u64, m: usize, n: usize, k
 
 /// opt-in ON 時の `CudaBackendOps::gemm` 出力が、同一入力に対する
 /// `CudaGemm::run_wmma_tf32`（配線先カーネルの直接呼び出し）と bit-exact に
-/// 一致することを確認する（イシュー #1106・PR #1115）。CPU 参照実装は
+/// 一致することを確認する。CPU 参照実装は
 /// 使わない——TF32 経路自体の誤差分布は `gemm_wmma_tf32.rs` 等の責務で
 /// あり、本関数が固定したいのは「opt-in フラグが `run_wmma_tf32` へ
 /// 正しく配線されていること」のみのため、tolerance 判定を経由しない
@@ -294,8 +294,8 @@ fn gemm_tf32_optin_on_matches_cpu_across_shapes() {
     }
 }
 
-/// 実機必須の配線検証（ファイル冒頭コメント「4.」参照。イシュー #1106・
-/// PR #1115）。opt-in ON 時に `CudaBackendOps::gemm` が配線先カーネル
+/// 実機必須の配線検証（ファイル冒頭コメント「4.」参照）。
+/// opt-in ON 時に `CudaBackendOps::gemm` が配線先カーネル
 /// `CudaGemm::run_wmma_tf32` を bit-exact に呼び出していることを確認
 /// する、`gemm_tf32_optin_on_matches_cpu_across_shapes`（受け入れ条件の
 /// 本体）に対する**併設テスト**（置き換えではない）。

@@ -117,10 +117,7 @@ fn cpu_buffer_mixed_in_rejected_as_device_mismatch() {
 /// `CudaBackendOps::memory_ops()` は driver 不在環境では `device_handle()`
 /// が失敗するため `None` を返す fail-safe 契約（`ops.rs::memory_ops` doc
 /// 参照）であり、`adam_step_device` 自体が返す `CudaUnavailable` と同じ
-/// 「driver 不在」を意味する。この PR が追加した当初の実装は
-/// `.expect()` で `memory_ops()` の `None` を握り潰していなかったため、
-/// CUDA driver 非搭載の CI（GitHub ホステッド `ubuntu-latest`）で panic
-/// していた（イシュー #2069 PR #2210 CI 実測）。よって `memory_ops()`
+/// 「driver 不在」を意味する。よって `memory_ops()`
 /// の欠如も env-adaptive 分岐の一部として早期 return する。
 #[test]
 fn valid_shape_coupled_and_decoupled_succeed_or_return_cuda_unavailable_env_adaptive() {

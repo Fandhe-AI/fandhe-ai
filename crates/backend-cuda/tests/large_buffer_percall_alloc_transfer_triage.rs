@@ -221,7 +221,7 @@ fn read_mem_pool_usage(ctx: &CudaContext) -> PoolUsage {
 /// `usage` を 1 行の CSV 風ログとして出力する。`PoolUsage::Failed`（API
 /// 呼び出し自体の異常）は `has_async_alloc=false` の非対応環境と混同
 /// させないため `error(...)` として出力したうえで診断テストを失敗させる
-/// （Review 指摘対応。`Disabled` は非対応環境として正常系のまま出力する）。
+/// （`Disabled` は非対応環境として正常系のまま出力する）。
 fn print_pool_usage(label: &str, usage: &PoolUsage) {
     match usage {
         PoolUsage::Available { reserved, used } => {
@@ -241,10 +241,10 @@ fn print_pool_usage(label: &str, usage: &PoolUsage) {
 /// 文字どおり最初の 1 回）、同じクロージャを [`bench_harness::run`] に渡して
 /// 20/20 warmup+計測を行う。`FnMut` はクロージャを消費しないため、cold の
 /// 1 回目呼び出し後にそのまま渡し直せる（呼び出し 1 回分を余計に増やす
-/// だけで、cold と warm 計測の二重ベンチマーク化を避ける。Review 指摘:
-/// 以前の実装は cold 測定に `phase_pX` 関数〈内部で 40 回実行するフル
-/// ベンチマーク〉をそのまま渡していたため `cold_ms` が「40 回分の壁時計
-/// 時間」になっていた）。
+/// だけで、cold と warm 計測の二重ベンチマーク化を避ける。
+/// cold 測定に `phase_pX` 関数〈内部で 40 回実行するフル
+/// ベンチマーク〉をそのまま渡すと `cold_ms` が「40 回分の壁時計
+/// 時間」になる）。
 ///
 /// 戻り値は `(cold_ms, Measurement)`。
 fn measure_with_cold<F: FnMut()>(
@@ -516,10 +516,7 @@ fn large_buffer_percall_fixed_total_size_comparison() {
     // （`clone_dtoh`）を連続実行した合算を計測する。3 ケースとも合計
     // 転送量は 48 MiB で固定し、バッファの本数・単体サイズだけを変える
     // （「単体バッファサイズが閾値を支配するのか、合計転送量が支配する
-    // のか」を切り分ける。Review 指摘: 以前の実装は `c_mib == 0` を
-    // `a_numel.max(b_numel)` へフォールバックしていたため、`24x2` ケース
-    // の実効合計が 72 MiB・`48x1` が 96 MiB になり、ラベルと実合計が
-    // 食い違っていた）。
+    // のか」を切り分ける）。
     let cases: [(&str, &[u64]); 3] = [
         ("16x3_total48", &[16, 16, 16]),
         ("24x2_total48", &[24, 24]),
@@ -669,8 +666,8 @@ fn large_buffer_percall_alloc_transfer_triage_record() {
             // 降順パスは実行時間短縮のため P0／P4／P5／P6（H-A の判定に
             // 必要な最小集合＋参照計測）のみに絞る。順序依存の有無は
             // これらのフェーズだけで昇順パスと突き合わせられる。フル
-            // フェーズ集合（P0〜P6）は昇順パスで確保する（advisor 指摘:
-            // 12 サイズ×2 順×3 ラン×7 フェーズ×40 iters は dim>=32 MiB
+            // フェーズ集合（P0〜P6）は昇順パスで確保する（12 サイズ×2 順×3 ラン×7 フェーズ×40 iters
+            // は dim>=32 MiB
             // 帯の病的モード〈約 260 ms〉を踏むと数時間規模になるため、
             // 受け入れ条件を満たしたまま総実行時間を縮小する）。
             let full_phase_set = matches!(order, SweepOrder::Ascending);

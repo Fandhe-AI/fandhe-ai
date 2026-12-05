@@ -174,8 +174,8 @@ fn mma_tf32_zero_dim_shape_returns_empty_without_launch() {
     // b.len()==k*n の厳密一致を要求する（f16 版 `tests/gemm_mma.rs::
     // mma_f16_zero_dim_shape_returns_empty_without_launch` と同一契約・
     // #389 の教訓を踏襲）。よって m=0 の呼び出しは b（k*n=16 要素）を、
-    // n=0 の呼び出しは a（m*k=16 要素）を満たす必要がある（#852 で是正。
-    // `validate_gemm_dims` 側の検証順序・契約は変更しない）。
+    // n=0 の呼び出しは a（m*k=16 要素）を満たす必要がある（`validate_gemm_dims`
+    // 側の検証順序・契約は変更しない）。
     let c = gemm
         .run_tf32(&[], &[0.0f32; 16], 0, 4, 4)
         .expect("m==0 must be treated as a no-op, not a driver launch error");

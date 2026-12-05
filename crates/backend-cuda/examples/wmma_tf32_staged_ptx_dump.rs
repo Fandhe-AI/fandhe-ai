@@ -176,8 +176,8 @@ fn main() {
     // NVRTC へ渡す arch は `device.arch()`（`compute_XY` 形式）をそのまま
     // 使う。本番経路（`gemm.rs::CudaGemm::new`）も同じ形式で `compile_ptx`
     // を呼ぶため、ここで異なる形式を渡すと本番と異なるコンパイル結果の
-    // レジスタ使用量を観測してしまう（`mma_ptx_dump.rs` advisor 指摘の
-    // 是正を踏襲）。`sm_arch_string` は ptxas 手順出力専用（`sm_XY` 形式）。
+    // レジスタ使用量を観測してしまう。
+    // `sm_arch_string` は ptxas 手順出力専用（`sm_XY` 形式）。
     let nvrtc_arch = device.arch().to_string();
     let ptxas_arch = sm_arch_string(&device);
     let num_sms = match device.multiprocessor_count() {

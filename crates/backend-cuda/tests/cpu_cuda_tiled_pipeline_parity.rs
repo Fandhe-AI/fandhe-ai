@@ -154,10 +154,8 @@ fn tiled_pipeline_k4096_stress() {
 /// 実装計画 §4 Step 5「不採用分岐」に従い結線を revert する判断材料と
 /// する**（本テスト自体は診断用に残す）。
 ///
-/// 旧テスト名 `tiled_pipeline_matches_tiled_f32`（複合判定版）から
-/// bit 一致検査へ強化した（#1137）。旧版は `run_tiled_f32`（無印）を
-/// base に使っていたが、無印は #1137 以降パイプラインへ分岐しうるため
-/// base 側は常に `run_tiled_f32_classic` を使う必要がある。
+/// base 側は常に `run_tiled_f32_classic` を使う（無印の `run_tiled_f32` は
+/// #1137 以降パイプラインへ分岐しうるため）。
 #[test]
 #[ignore = "CUDA 実機（compute capability 8.0 以降、cp.async 対応）必須"]
 fn tiled_pipeline_matches_tiled_f32_classic_bit_exact() {

@@ -92,10 +92,8 @@ fn mma_f16_zero_dim_shape_returns_empty_without_launch() {
     // return より先に必ず呼ぶ）は no-op 形状でも a.len()==m*k・
     // b.len()==k*n の厳密一致を要求する（`gemm_wmma.rs::run_f16` の
     // 同種テストと同じ契約）。m=0,n=8,k=8 の no-op では b は k*n=64
-    // 要素必要（実機実行で b.len()=8 の不一致により `InvalidShape` を
-    // 誤検出することが判明。#389 実機テスト初回実行で発覚したテスト側の
-    // バッファ長不備の修正であり、`validate_gemm_dims` 側の検証順序・
-    // 契約は変更しない）。
+    // 要素必要（b.len()=8 の不一致は `InvalidShape` になる。
+    // `validate_gemm_dims` 側の検証順序・契約は変更しない）。
     let c = gemm
         .run_f16(&[], &[half::f16::ONE; 64], 0, 8, 8)
         .expect("m==0 must be treated as a no-op, not a driver launch error");

@@ -61,8 +61,8 @@ fn measure_wmma_f16(gemm: &CudaWmmaGemm, size: usize, config: &MeasurementConfig
 }
 
 /// `mma.sync` 経路のみ H2D/D2H 転送・出力バッファ確保を計測区間の外へ
-/// 出し、GPU 実行（カーネル起動 + 同期）のみを計測する（PR #255 レビュー
-/// 指摘: 転送込みの時間で TFLOPS を算出すると PyTorch の compute-only
+/// 出し、GPU 実行（カーネル起動 + 同期）のみを計測する（転送込みの時間で
+/// TFLOPS を算出すると PyTorch の compute-only
 /// 基準〔`PYTORCH_F16_TFLOPS_AT_4096` の比較対象〕と不整合になる）。
 /// tiled f32／WMMA f16 の 2 経路は本 PR のスコープ外（`CudaGemm`・
 /// `CudaWmmaGemm` は既存 API のままとし、本イシューでは変更しない）

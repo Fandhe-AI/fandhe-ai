@@ -110,8 +110,7 @@ fn assert_matches_heuristic(
             // DoubleBufferIfAvailable と KDominant はいずれも「blocks と
             // num_sms の大小関係・アラインメントだけで DoubleBuffer か
             // Simple かが決まる」という同一の期待値ロジックに帰着する
-            // （旧 KDominant は `blocks < num_sms` の場合に SplitK を
-            // 期待していたが、撤退後はその条件でも DoubleBuffer の前提
+            // （`blocks < num_sms` の場合は DoubleBuffer の前提
             // 〈blocks >= num_sms〉を満たさないため Simple になる）。
             let blocks = expected_blocks(m, n);
             let grid_fills_sms = num_sms.is_some_and(|sms| blocks >= u64::from(sms));

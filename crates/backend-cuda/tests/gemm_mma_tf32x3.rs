@@ -102,7 +102,7 @@ fn upload_f32_rejects_non_finite_input_in_separated_api() {
         Err(other) => panic!("unexpected CudaError variant from CudaMmaTf32x3Gemm::new: {other}"),
     };
 
-    // m=n=k=4 の整列済み形状で A を全て +inf にする（指摘の再現条件）。
+    // m=n=k=4 の整列済み形状で A を全て +inf にする。
     let a = [f32::INFINITY; 16];
     let b = [1.0f32; 16];
     let err = gemm
