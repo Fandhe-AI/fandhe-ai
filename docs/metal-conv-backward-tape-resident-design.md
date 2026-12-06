@@ -237,16 +237,18 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
 - ホスト移設の見込みには g の読み戻し・host での Tensor 化の費用を含めていない（未取得）。M4 Max は測定していない。
 - 収録値は計測ツリー `1745e563`（`env_info` の `rev_stamp_head`）の旧方式による測定で、現行の診断コードと異なる。転置 im2col(g) は 1 回の単発計測で、「5 round の中央値の中央値」は round 単位の 1 値の中央であり、反復計測の中央ではない。H_DB は常に単一→並列の順で測っており、並列側はキャッシュが温まった状態になりうる（並列の見込みは楽観側に偏りうる）。現行コードは転置の反復計測と H_DB の順序入れ替えを含むが、それによる再計測は未実施（Mac mini 実機が要る）。R_DW・R_DB・R_BOTH・R_DB_M2・R_DB_M4 の結論（db 側が支配）には影響しない。
 
-## 10. 順伝播の tape 結線（#4894）
+## 10. 順伝播の tape 結線（#4894）とバッチ GEMM（#4892）
+
+### 10.1 順伝播の tape 結線（#4894）
 
 - 経路: `Var::conv2d` は先に `conv_forward_resident::conv2d_forward_resident`（`crates/autodiff/src/conv_forward_resident.rs`）を試す。能力ゲート `BackendOps::conv2d_forward_prefers_resident` が `true` のとき、`conv2d_forward_device_tracked`（`Activation::None`）と `download` 1 回で値を得る。`false`・encode 前の未対応（`Unsupported` を含む）は従来の `conv2d_with_fallback` へ戻る。encode 後の失敗はエラーで返し、ホストへ落とさない。
-- 既定は全バックエンド `false`。**Metal もこの段では `false` のまま**（下記の理由）。
+- 既定は全バックエンド `false`。**Metal もこの段では `false` のまま**（下記の理由。#4918 の A/B で Metal は ON へ変わった: §10.3）。
 - 検証: CPU で `conv2d_forward_resident_unchecked` を Tape と bit 比較（`crates/backend-cpu/tests/conv2d_forward_resident_parity.rs`。特殊値・非 contiguous・conv1d 形を含む）。ゲート `true` のモックで forward 1 回・読み戻し 1 回・合成へ落ちないことを確認。
 - Metal を有効にしない理由（未検証・要 A/B）: bias あり経路は `(n, co)` ごとに `n = 1` の GEMM を積み、C3 形（N=64・Cout=128）で 1 層 8,192 dispatch（`conv_forward_model.rs` の `call_count`）。合成の `gemm_batched` は N·G = 64 回。auto flush は commit のみで待たないためホストの同期点は 1 回だが、固定費は §8.3 の床から外挿すると現行順伝播と同オーダーになりうる（推定）。常駐のほうが遅い可能性がある。
 - 有効化の規則（計測前に確定）: Mac mini で C3 形（N=64・Cin=64・Cout=128・L=256・k=3/5/7・bias あり）の conv1d 順伝播を、C0（現行合成）と A（常駐・bias 融合）で warmup 10・計測 60・5 round の中央値の中央値で比べ、A が 3 つの k すべてで速く bit 一致のときだけ `MetalBackendOps::conv2d_forward_prefers_resident` を `true` にする。A が遅く、bias を別加算する案（B）だけ速い場合は所有者へ戻す。
 - 本 PR では Mac mini の実測・Metal 実機テストは未実施（未検証）。受け入れ条件のうち Metal の完了待ち 1 回・時間の記録は未達で、後続で上記規則に従って測る。
 
-## 10. dX・dW の GEMM をバッチ軸 1 dispatch にまとめる（#4892）
+### 10.2 dX・dW の GEMM をバッチ軸 1 dispatch にまとめる（#4892）
 
 - 背景: §8 の段別実測で dW GEMM・dX GEMM は `(n, g)` ごとの 64 dispatch（C3: N=64・G=1）で、gpu_busy の 2 番目に大きい段だった。1 dispatch あたりの仕事が小さい。
 - 実装: 新カーネル `gemm_tiled_strided_batched`（`shaders/gemm.metal`）が `z = n * groups + g` を grid の z に載せ、A・B・C の offset を `n * *_sn + g * *_sg` で進める。K 方向の `fma` 順・手動境界チェック・転置分岐は `gemm_tiled_bias_act` と同一で、GEMM ごとの dispatch と bit 一致する（bias・act なし）。split-K の `tgid.z` とは別カーネル・別構造体（`GemmBatch`）で混ぜない。
@@ -255,9 +257,27 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
 - 未検証: Mac 実機での bit 一致（`gemm_strided_batched_real_device_tests_4892`・既存の `conv2d_backward_resident_real_device`）と、dW・dX GEMM の GPU 時間の変化の実測は未実施。実測は事前登録規則を先にコミットしてから行う。
 - 申し送り: #4893（`gemm_tiled_bias_act` のレジスタブロッキング）の変更は、本カーネルには自動では波及しない。同じ変更が要る。（解消: §11 でバッチ版に別カーネルとして適用済み）
 
+### 10.3 有効化規則に従う A/B と既定の決定（#4918）
+
+- 規則: §10.1 の有効化規則を `docs/perf/logs/conv-fwd-resident-ab-4918/RULE.txt` へ書き下し、計測前に単独コミット（`5d33d9beb`）で固定した。内容は変えず、マージンも足していない。腕は C0（スイッチ OFF の合成）・A（ON・bias 融合のバッチ 1 dispatch）・B（ON・bias なし + tape 上の別加算。常に測る）。
+- 手順: C3 形（N=64・Cin=64・Cout=128・L=256・k=3/5/7・bias あり）の `Var::conv1d` 1 回（読み戻しを含む wall）。warmup 10・計測 60・5 round（別プロセス・偶数 round は逆順）の round 中央値の中央値。機体は Mac mini（Apple M4）のみ。ランナーは `scripts/bench/framework-compare/run_conv_fwd_resident_ab_metal_4918.sh`。計測ツリーは `env_info` の `rev_stamp_head`（`f13fafc9f`）。生ログと集計は `docs/perf/logs/conv-fwd-resident-ab-4918/`。
+- hard 条件: 機体同定・`.rev-stamp`（dirty=0）・`rule_sha256` 一致・k ごとに 5 round × 3 腕 × 60 行・ps ゲート全 round 通過・経路の証拠（`conv2d_forward_resident_unchecked` が `Some`・`bias_batch()` が `Some`）・全出力が有限、すべて成立した。
+
+| k | C0 (µs) | A (µs) | B (µs) | A/C0 | B/C0 | bit 一致（A・B） |
+|---|---|---|---|---|---|---|
+| 3 | 8175（8159–8276） | 2586（2338–2601） | 6399（6371–6813） | 0.316 | 0.783 | 全反復 |
+| 5 | 10776（10749–10832） | 3442（3430–3450） | 8586（8550–8648） | 0.319 | 0.797 | 全反復 |
+| 7 | 12942（12913–13078） | 4025（4019–4300） | 9992（9931–10376） | 0.311 | 0.772 | 全反復 |
+
+- 判定: 3 つの k すべてで A < C0 かつ A が全反復で bit 一致のため **ADOPT**。`CONV_FORWARD_RESIDENT_DEFAULT_ENABLED` を `true` にした（ドリフト検出テストは `default_is_on`）。tolerance・baseline・判定式は変えていない。
+- 実機テスト（Mac mini・既定 ON のリビジョン `89742218e`）: `conv2d_forward_resident_tape_real_device`・`conv2d_forward_device_real_device`・`conv2d_backward_resident_real_device`・`conv2d_backward_device_real_device`・`gemm_strided_batched_real_device_tests_4892`・`gemm_regblock_real_device_tests_4893`・`im2col_col2im_parity`（`--ignored`・release）と、`fandhe-ai-backend-metal`・`fandhe-ai` の通常テスト（release）がすべて通過した。
+- C3 学習 1 step（記録のみ・判定に使わない。手順は `train-step/PROCEDURE.txt` を計測前に固定。T=256・Metal・5 round・warmup 10・計測 60 step）: 層 0 の step は切り替え前 `f13fafc9f` が 92.4 ms（92.0–92.6）、後 `89742218e` が 69.7 ms（69.1–69.8）。層 A の順伝播 conv1d（k=3/5/7 の合計）は 36.4 ms → 13.0 ms、backward（全体）は 40.4 ms → 40.5 ms で、`saved_col` が `None` になる影響は backward に出ていない。最初の step の loss は両リビジョンで 2.2082286 と一致。step が遅くなった事実はない。
+- 限界: 1 機体（M4 Max は測らない）・孤立実行。C0 は同期点が複数あるため GPU 時間を比較に使わず wall で比べた。診断は tape の葉作成を計時の外に置くため、実 step での初回 upload の差は 1 step の記録側で見る。
+- 未対応: 既定になった経路（§15 のシェーダー新設と bias の結線）の security-auditor による監査と、その結果に対する所有者の承認は未取得（本変更では実施していない）。
+
 ## 11. バッチ GEMM のレジスタブロッキング（#4893）
 
-§10 の `gemm_tiled_strided_batched`（16×16 タイル・1 スレッド 1 出力）は共有メモリ値の再利用が 1 回きりでメモリ律速だった。1 スレッドが `R×R` 出力を持つ版（`gemm_tiled_strided_batched_rb2`＝32×32 タイル、`_rb4`＝64×64 タイル）を追加した。
+§10.2 の `gemm_tiled_strided_batched`（16×16 タイル・1 スレッド 1 出力）は共有メモリ値の再利用が 1 回きりでメモリ律速だった。1 スレッドが `R×R` 出力を持つ版（`gemm_tiled_strided_batched_rb2`＝32×32 タイル、`_rb4`＝64×64 タイル）を追加した。
 
 ### 数値契約
 - 出力ごとに独立の累積子（0 初期化）へ、K を TILE=16 幅で `fma(a, b, acc)` を kk 昇順に積む。旧カーネルと各出力の FMA 列が同一で bit 一致する。変えたのは出力の割り当て（`row0 + lid + 16*i` のストライド配置）と協調ロードの担当だけ。
@@ -371,7 +391,7 @@ W2 の段別 gpu_busy（括弧は Σ に占める割合）:
 ## 15. 順伝播の常駐経路の切り替え口と bias 融合バッチ（#4917）
 
 ### 変更
-- 切り替え口: `crates/backend-metal/src/conv_forward_resident_runtime.rs`。プロセスワイドの `AtomicBool`（`SeqCst`）で、`MetalBackendOps::conv2d_forward_prefers_resident` が呼び出しごとに読む。**既定は OFF**（`CONV_FORWARD_RESIDENT_DEFAULT_ENABLED = false`。ドリフト検出テストあり）。テスト・A/B 用に `__set_conv_forward_resident_enabled`／`__conv_forward_resident_enabled`（`#[doc(hidden)]`）を置く。環境変数・facade の公開面はない。既定の切り替えは #4918（事前登録規則に従う A/B）で行う。
+- 切り替え口: `crates/backend-metal/src/conv_forward_resident_runtime.rs`。プロセスワイドの `AtomicBool`（`SeqCst`）で、`MetalBackendOps::conv2d_forward_prefers_resident` が呼び出しごとに読む。**既定は OFF**（`CONV_FORWARD_RESIDENT_DEFAULT_ENABLED = false`。ドリフト検出テストあり）。テスト・A/B 用に `__set_conv_forward_resident_enabled`／`__conv_forward_resident_enabled`（`#[doc(hidden)]`）を置く。環境変数・facade の公開面はない。（当時の記述。現在の既定は ON で、結論は §10.3。）
 - bias あり経路のバッチ化: 従来は `(n, co)` ごとの `n = 1` の TN GEMM（C3 形で 1 層 8,192 dispatch）。`(n, g)` の NN をバッチ軸 1 dispatch にし、行方向の bias `bias[g * Cout_g + row]` と任意の ReLU を epilogue へ融合する。新カーネルは `gemm_tiled_strided_batched_bias{,_rb2,_rb4}`。`gemm_rb_body` に `ROW_BIAS` のテンプレート引数を足したが、`ROW_BIAS = false` の既存カーネルの生成コード・引数・数値は不変。
 - 計画は `ConvForwardPlan::bias_batch()`（純関数。stride の u32 収容・C の非重複を検査し、通らなければ `None` で従来の `(n, co)` ループへ落とす）。
 
