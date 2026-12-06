@@ -3803,7 +3803,6 @@ impl MetalGemm {
     /// - 前提: 全バッチの A・B・C 範囲が各バッファに収まり、C のバッチ領域が重ならない（encode 前に両端点で検査）。
     /// - 分割: 総数が `MAX_BATCH_PER_DISPATCH` を超えるときだけ同一 encode 内で複数 dispatch に分ける。
     /// - `token`: [`Self::encode_strided_bias_act_prepared_with_c_offset`] と同一契約。
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_strided_batched_prepared_tracked(
         &self,
         ctx: &MetalContext,
