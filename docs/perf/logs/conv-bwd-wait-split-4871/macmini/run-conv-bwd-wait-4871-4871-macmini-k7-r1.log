@@ -1,0 +1,16 @@
+
+running 1 test
+test conv_backward_wait_diag_tests_4871::conv_bwd_wait_4871_k7 ... {"task":"conv_bwd_wait","k":7,"arm":"w0","n":60,"wall_us":24516.125,"wait_min":1,"wait_max":1,"command_buffers_max":1,"encode_calls_max":132}
+{"task":"conv_bwd_wait","k":7,"arm":"w1","n":60,"upload_us":731.209,"encode_w_us":24.666,"encode_x_us":50.334,"commit_wait_us":23785.834,"gpu_busy_us":23367.000,"host_fixed_us":415.374,"readout_us":95.791,"host_post_us":4.334,"wall_us":24692.250,"dispatches":132,"batches":1,"autoflush":false,"waits_max":1,"labels":{"col2im_resident":1,"gemm_bias_act_strided":128,"gemm_bias_grad_reduces":1,"im2col_resident":2}}
+{"task":"conv_bwd_wait","k":7,"arm":"w2","stage":"im2col_x","n":60,"encode_us":2.125,"commit_wait_us":1617.125,"gpu_busy_us":1287.375,"host_fixed_us":330.125,"dispatches":1}
+{"task":"conv_bwd_wait","k":7,"arm":"w2","stage":"dw_gemm","n":60,"encode_us":61.417,"commit_wait_us":5459.666,"gpu_busy_us":5128.874,"host_fixed_us":335.459,"dispatches":64}
+{"task":"conv_bwd_wait","k":7,"arm":"w2","stage":"im2col_g_transpose","n":60,"encode_us":11.541,"commit_wait_us":728.959,"gpu_busy_us":371.250,"host_fixed_us":357.500,"dispatches":1}
+{"task":"conv_bwd_wait","k":7,"arm":"w2","stage":"bias_dw_reduce","n":60,"encode_us":10.417,"commit_wait_us":10611.959,"gpu_busy_us":10320.792,"host_fixed_us":293.708,"dispatches":1}
+{"task":"conv_bwd_wait","k":7,"arm":"w2","stage":"dx_gemm","n":60,"encode_us":58.208,"commit_wait_us":5236.333,"gpu_busy_us":4936.834,"host_fixed_us":297.500,"dispatches":64}
+{"task":"conv_bwd_wait","k":7,"arm":"w2","stage":"col2im","n":60,"encode_us":11.500,"commit_wait_us":1620.708,"gpu_busy_us":1318.875,"host_fixed_us":304.333,"dispatches":1}
+{"task":"conv_bwd_wait","k":7,"arm":"f0","stage":"floor","n":60,"encode_us":2.667,"commit_wait_us":177.750,"gpu_busy_us":3.125,"host_fixed_us":174.334,"dispatches":1,"batches":1}
+{"task":"conv_bwd_wait","k":7,"arm":"f1","stage":"floor","n":60,"encode_us":80.416,"commit_wait_us":497.541,"gpu_busy_us":252.042,"host_fixed_us":246.167,"dispatches":132,"batches":1,"depth":132}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1006 filtered out; finished in 5.36s
+

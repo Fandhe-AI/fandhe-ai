@@ -408,7 +408,7 @@ embedding の逆伝播は両機体とも 10% を下回った。Metal のメイ�
 - 新しい経路を通った証拠:
   - Metal: 完了待ちの呼び出し元に `autodiff::conv_backward_resident::conv2d_backward_resident_unchecked`（`download_many`）が現れ、`gemm_batched` の `download` 待ちは 24.5% から 9.1% に下がった。メインスレッドの `contiguous` の逆伝播側（`autodiff::grad::vjp` 経由）は 196 標本（1.9〜2.1%）、順伝播の `Var::conv1d` 経由が 7.3〜7.6%。
   - CPU: 標本に `im2col::col2im_impl`・`im2col_impl` の rayon クロージャ（N 方向並列）と、`reduce_leading_axis_f64`・`conv2d_dw_from_col` のフレームが現れた。
-- Metal では GPU 側の逆伝播が 1 回の完了待ち（`download_many`）にまとまった一方、待ち自体は 38.4% で最大の項目になった。この待ちの中身（GPU の計算時間と転送の内訳）は分離していない。
+- Metal では GPU 側の逆伝播が 1 回の完了待ち（`download_many`）にまとまった一方、待ち自体は 38.4% で最大の項目になった。この待ちの中身（GPU の計算時間と転送の内訳）は分離していない。（後続: #4871 で Mac mini の孤立実行について分離済み。`docs/metal-conv-backward-tape-resident-design.md` §8。待ちの約 98% は GPU 計算で、縮約段が最大）
 
 ### 14.4 step の 10% を超える区間（RULE 7・事実のみ。起票はしていない）
 
