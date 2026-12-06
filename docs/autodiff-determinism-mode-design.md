@@ -42,7 +42,7 @@ autodiff に追加するにあたり、非決定的な経路（rayon 縮約順�
 ### §2.1 rayon 使用ファイルの棚卸し（`crates/backend-cpu/src`）
 
 `par_iter`／`par_chunks`／`into_par_iter`／`rayon::` のいずれかを含む
-ファイルは **26 件**（#3177 で `gemm_blis/jobgrid_probe.rs`、#4849 で `im2col.rs`〈N 方向分割のみ〉を追加。実装時の再 grep で確定。計画時点の見込み 22 件
+ファイルは **27 件**（#4899 で `ops_batch_strategy_c3_diag_tests.rs`〈テスト専用〉、#3177 で `gemm_blis/jobgrid_probe.rs`、#4849 で `im2col.rs`〈N 方向分割のみ〉を追加。実装時の再 grep で確定。計画時点の見込み 22 件
 から `gemm.rs`・`gb10_affinity.rs` の扱いを含め再集計して訂正）:
 
 | ファイル | 分類 | 決定性の根拠 |
@@ -56,6 +56,7 @@ autodiff に追加するにあたり、非決定的な経路（rayon 縮約順�
 | `gemm_blis/jobgrid_probe.rs` | 診断プローブ（#3177） | `mod` 宣言が `#[cfg(test)]` 限定で本番ビルドに含まれない（テスト `jobgrid_probe_module_is_cfg_test_gated` で担保）。計数用の atomic・Mutex のみで数値蓄積には関与しない |
 | `gb10_affinity.rs`・`small_shape_thread_cap.rs`・`thread_limit.rs` | スレッドプール管理 | 縮約を一切行わない（専用 `rayon::ThreadPool` の構築・pin・スレッド数決定のみ）。既存 GEMM ロジックへ手を加えず `f()` をそのまま実行するラッパーのため決定性契約の対象外。GB10 大コア pin（`gb10_affinity.rs`）・macOS P/E 非対称キャップ（`small_shape_thread_cap.rs`）はいずれも実機検出ゲート付きで、非対象環境（本リポジトリの CI・ubuntu-latest 含む）では常に `f()` 直呼びへフォールバックする |
 | `lib.rs` | クレートルート | コメント中の `par_chunks_mut` 言及のみ（コード本体に rayon 呼び出しなし） |
+| `ops_batch_strategy_c3_diag_tests.rs` | テスト専用 | `ops.rs` で `#[cfg(test)]` ゲート済み（#4899。C3 形の `gemm_batched` 戦略選択の診断。本番ビルドに一切含まれない）。呼び出し記録用の `Mutex`（5 行）のみで数値蓄積には関与しない |
 | `gemm_prefetch_bandwidth_diag_tests.rs` | テスト専用 | `crates/backend-cpu/src/lib.rs:191` で `#[cfg(all(test, target_arch = "aarch64"))]` ゲート済み（本番ビルドに一切含まれない診断用ベンチテスト）。本番インベントリの対象外として明示除外 |
 
 ### §2.2 GEMM（`gemm_blis`）のスケジューリング
@@ -364,7 +365,7 @@ float の `atomicAdd` は使わない方針（ソース検査テストあり:
 green）に、次の fail-closed ソース走査テストを置く:
 
 - `rayon_marker_files_match_fixed_allowlist`: rayon 並列イテレータ
-  使用ファイル集合を allowlist（26 件。§2.1）で固定する。
+  使用ファイル集合を allowlist（27 件。§2.1）で固定する。
 - `no_rayon_parallel_reduce_cooccurrence_in_backend_cpu_src`: §2.3 の
   走査方式（ブロック深さ・トークン照合によるマーカー検出・括弧深さ・
   UFCS 呼び出し検出・同一メソッド連鎖上に限った `Vec` collect 遮断

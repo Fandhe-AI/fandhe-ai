@@ -41,6 +41,13 @@ wait_spotlight_quiet() {
   return 1
 }
 
+# 待たずに 1 回だけ Spotlight の合計 %CPU が 5% 未満かを見る（round 後の確認用。RULE.txt の round 前後の静穏条件）。
+spotlight_quiet_now() {
+  local cpu
+  cpu="$(ps -axo pcpu=,comm= | awk '/mds_stores|mdworker_shared/ { s += $1 } END { printf "%.1f", s + 0 }')"
+  awk -v c="$cpu" 'BEGIN { exit !(c < 5.0) }'
+}
+
 # 同じユーザーで自分のプロセスツリー以外に計測系のプロセスが動いていないか（ps_gate は自ユーザーの行を飛ばすため補う）。
 # 見つかれば該当行を出して 1 を返す。kill はしない。
 other_same_user_jobs() {
@@ -129,9 +136,14 @@ for r in 1 2 3 4 5; do
     ANY_FAILED=$((ANY_FAILED + 1)); rm -f "$ROUND_RES"; break
   fi
   # libtest は --exact が 0 件一致でも exit 0 のため、C3DIAG が 9 行でない round は失敗にする（fail-closed）。
-  grep -E '^C3(DIAG|ENV) ' "$RLOG" >"$ROUND_RES" || true
+  # libtest は `test <name> ... ` を同じ行の先頭に出すため、行頭一致ではなく接頭辞を除去して C3DIAG／C3ENV 以降を抜く。
+  grep -oE 'C3(DIAG|ENV) .*' "$RLOG" >"$ROUND_RES" || true
   if [[ "$(grep -c '^C3DIAG ' "$ROUND_RES")" -ne 9 ]]; then
     echo "round${r}: C3DIAG 行が 9 行でない" >>"$SKIP"
+    ANY_FAILED=$((ANY_FAILED + 1)); rm -f "$ROUND_RES"; break
+  fi
+  if ! spotlight_quiet_now; then
+    echo "round${r}: 計測後に Spotlight が 5% 以上; この round は無効（行は最終結果へ入れない）" >>"$SKIP"
     ANY_FAILED=$((ANY_FAILED + 1)); rm -f "$ROUND_RES"; break
   fi
   if ! gate "round${r}-after"; then
