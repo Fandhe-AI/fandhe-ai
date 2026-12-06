@@ -273,7 +273,11 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
 - 実機テスト（Mac mini・既定 ON のリビジョン `89742218e`）: `conv2d_forward_resident_tape_real_device`・`conv2d_forward_device_real_device`・`conv2d_backward_resident_real_device`・`conv2d_backward_device_real_device`・`gemm_strided_batched_real_device_tests_4892`・`gemm_regblock_real_device_tests_4893`・`im2col_col2im_parity`（`--ignored`・release）と、`fandhe-ai-backend-metal`・`fandhe-ai` の通常テスト（release）がすべて通過した。
 - C3 学習 1 step（記録のみ・判定に使わない。手順は `train-step/PROCEDURE.txt` を計測前に固定。T=256・Metal・5 round・warmup 10・計測 60 step）: 層 0 の step は切り替え前 `f13fafc9f` が 92.4 ms（92.0–92.6）、後 `89742218e` が 69.7 ms（69.1–69.8）。層 A の順伝播 conv1d（k=3/5/7 の合計）は 36.4 ms → 13.0 ms、backward（全体）は 40.4 ms → 40.5 ms で、`saved_col` が `None` になる影響は backward に出ていない。最初の step の loss は両リビジョンで 2.2082286 と一致。step が遅くなった事実はない。
 - 限界: 1 機体（M4 Max は測らない）・孤立実行。C0 は同期点が複数あるため GPU 時間を比較に使わず wall で比べた。診断は tape の葉作成を計時の外に置くため、実 step での初回 upload の差は 1 step の記録側で見る。
-- 未対応: 既定になった経路（§15 のシェーダー新設と bias の結線）の security-auditor による監査と、その結果に対する所有者の承認は未取得（本変更では実施していない）。
+- 監査（既定になった経路。§15 のシェーダー新設と bias の結線）: 実装担当による静的なコード読みの自己点検を実施した。**security-auditor サブエージェントによる正式な監査ではない**。
+  - 対象: `gemm.metal` の `gemm_rb_body<R, ROW_BIAS>`・`gemm_tiled_strided_batched_bias{,_rb2,_rb4}`、`gemm.rs` の bias 結線（`bias_wiring`）、`conv_forward_model.rs` の `bias_batch()`。
+  - 所見（欠陥なし）: (1) A/B のタイル読み込みは `grow < m && gk < k`／`gbk < k && gcol < n` の手動境界検査つきで、範囲外は 0 埋め。(2) C への書き込みは `row < m && col < n` の内側のみ。(3) bias の添字 `gi * bias_sg + row` は `size_t` で計算し `bias_len` 以上なら書かない（REQ-8）。(4) ホストは最初の encode より前に `span = (groups - 1) * sg + m` を `checked_mul`／`checked_add` で求め、u32 収容と `check_buffer_args`（MT-3 の検査済み結線）を通す。通らない場合・`bias_batch()` が `None` の場合は従来の `(n, co)` ループへ落ちる。(5) `threadgroup_barrier` はタイル読み込みループの内側で全スレッド一様に到達し、epilogue の `continue` は barrier より後。(6) 新規 `unsafe` は 0。
+  - 残留リスク: 実機の Metal 検証レイヤ・GPU サニタイザでの実行は未実施。A/B の速度と bit 一致は境界検査・バッファ結線の安全性確認の代替ではない。
+- 未対応: security-auditor サブエージェントによる正式な監査と、その結果に対する**所有者の承認は未取得**（承認待ち。承認を得たとはみなさない）。所有者の判断が出るまで、既定 ON の最終確定は未了として扱う。
 
 ## 11. バッチ GEMM のレジスタブロッキング（#4893）
 
