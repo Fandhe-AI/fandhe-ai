@@ -694,6 +694,9 @@ mod gemm_regblock_real_device_tests_4893;
 // イシュー #4893: 旧カーネルとレジスタブロッキング版の GPU 時間 A/B（実機 #[ignore]・診断）。
 #[cfg(all(test, target_os = "macos"))]
 mod conv_bwd_gemm_regblock_diag_tests_4893;
+// イシュー #4918: conv 順伝播の常駐経路の A/B 計時（実機 #[ignore]・診断）。
+#[cfg(all(test, target_os = "macos"))]
+mod conv_fwd_resident_ab_diag_tests_4918;
 
 // `MTLCreateSystemDefaultDevice` は CoreGraphics framework がリンクされた
 // バイナリでのみ確実にデバイスを返す（プレーンな CLI バイナリ ―― 本クレートの
@@ -805,7 +808,7 @@ pub fn __train_forward_encode_only_enabled() -> bool {
 }
 
 /// テスト・A/B 診断専用: tape の conv 順伝播を常駐経路へ回すスイッチ（イシュー #4917。
-/// 既定 OFF）を切り替える。`#[doc(hidden)]` で `facade` の公開面には含めない
+/// 既定 ON・#4918）を切り替える。`#[doc(hidden)]` で `facade` の公開面には含めない
 /// （`docs/compat-api-scope.md` §0）。プロセスワイドのため並列テストは直列化する。
 #[doc(hidden)]
 pub fn __set_conv_forward_resident_enabled(enabled: bool) {

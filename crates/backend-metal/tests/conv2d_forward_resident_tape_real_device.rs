@@ -16,7 +16,9 @@
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_autodiff::Tape;
 use fandhe_ai_autodiff::conv_forward_resident::conv2d_forward_resident_unchecked;
-use fandhe_ai_backend_metal::{__set_conv_forward_resident_enabled, MetalBackendOps};
+use fandhe_ai_backend_metal::{
+    __conv_forward_resident_enabled, __set_conv_forward_resident_enabled, MetalBackendOps,
+};
 use fandhe_ai_tensor_core::{BackendOps, Conv2dParams, Tensor, conv2d_out_shape};
 
 fn serialize() -> std::sync::MutexGuard<'static, ()> {
@@ -24,17 +26,18 @@ fn serialize() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// drop でスイッチを既定（OFF）へ戻す。
-struct ResidentGuard;
+/// drop でスイッチを設定前の値へ戻す。
+struct ResidentGuard(bool);
 impl ResidentGuard {
     fn set(on: bool) -> Self {
+        let prev = __conv_forward_resident_enabled();
         __set_conv_forward_resident_enabled(on);
-        Self
+        Self(prev)
     }
 }
 impl Drop for ResidentGuard {
     fn drop(&mut self) {
-        __set_conv_forward_resident_enabled(false);
+        __set_conv_forward_resident_enabled(self.0);
     }
 }
 
@@ -132,11 +135,11 @@ fn compare(c: &Case, seed: u64, special: bool, ctx: &str) {
 
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-fn gate_defaults_off_and_switch_toggles() {
+fn gate_defaults_on_and_switch_toggles() {
     let _s = serialize();
-    assert!(!MetalBackendOps::new().conv2d_forward_prefers_resident());
-    let _g = ResidentGuard::set(true);
     assert!(MetalBackendOps::new().conv2d_forward_prefers_resident());
+    let _g = ResidentGuard::set(false);
+    assert!(!MetalBackendOps::new().conv2d_forward_prefers_resident());
 }
 
 /// C3 形（N=64・Cin=64・Cout=128・L=256。conv1d は `[N, C, 1, L]` の conv2d と同じ経路）。

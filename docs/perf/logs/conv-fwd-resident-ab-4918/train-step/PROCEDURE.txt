@@ -1,0 +1,20 @@
+イシュー #4918 の ADOPT 後に、Metal の C3 学習の 1 step の時間を切り替え前後で記録する手順。計測前に固定する。
+記録のためだけで、A/B の判定（RULE.txt）には使わない。step が遅くなっていても規則・既定は変えず、事実を記録して所有者判断の事項として報告する。
+基本の手順は docs/perf/logs/train-c3-breakdown-4701/residual-4900/PROCEDURE.txt に従い、差分だけを書く。
+
+リビジョン（同じ日・同じ機体で順に測る）:
+- 切り替え前: f13fafc9f（診断・ランナー追加のコミット。conv 順伝播の常駐経路は既定 OFF）。
+- 切り替え後: 89742218e（既定 ON。f13fafc9f との差は backend-metal の既定値・doc・実機テストの guard のみ）。
+- 測定器 crates/facade/examples/c3_train_breakdown.rs と scripts/bench/framework-compare のランナー・ゲート・集計は両者で同一。
+- ソースは git archive で送り、展開先は計測用ユーザーのホーム直下の .noindex ディレクトリ 2 つ。
+
+機体・条件: Apple M4（Mac mini）・系列長 T=256・batch 64・層 0 と A・5 round・warmup 10・計測 60 step・5 round の中央値の中央値。device は metal のみ。
+M4 Max は測らない。呼び出しは run_breakdown_train_c3_fixed_t_4833.sh の round ループと同じ（--device metal --layer 0|a --seq-len 256 --steps 60 --warmup 10）を、
+metal の層 0・層 A だけに絞って回す（cpu・層 B は測らない）。各 round の前後に ps_gate_c3_4833.sh を通す。round ごとに 2 リビジョンの順を入れ替える（奇数 round は切り替え前が先）。
+
+1. 順序: build（両リビジョン・計測前）→ Spotlight 待ち（5% 未満・上限 20 分）→ 切り替え前 → 切り替え後。各ランナー実行の前後に ps_gate_c3_4833.sh を通す。
+2. 見るもの: 層 0 の step 時間（中央値の中央値と min-max）・層 A の順伝播 conv1d（k=3/5/7 の合計）・backward（全体）。
+3. hard 条件: all_finite・pad_row_zero が真、最初の step の loss が 2 リビジョンで一致する。外れたら数値を載せず中断する。
+4. 中断条件: ssh 不達・ゲート発火・Spotlight が収まらない・hard 条件不成立。他ジョブは止めない・kill しない。自分の展開先と自分のプロセスだけを片付ける。
+5. 匿名化: ユーザー名・ホスト名・ホーム配下の絶対パス・内部アドレスを伏せ、grep で 0 件を確かめる。
+6. 集計: summarize_breakdown_c3_4833.py（変更しない）。
