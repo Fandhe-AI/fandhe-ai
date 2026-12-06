@@ -2,7 +2,7 @@
 //! TASK-5.2a。#124・TASK-5.2c で `ExclusionEvaluation::evaluate` の
 //! `EvaluationContext` 化に追随）。
 //!
-//! REQ-5 受け入れ基準 1（`docs/spec/04-requirements.md`）「対象パス差分で
+//! REQ-5 受け入れ基準 1（`docs/spec/archive/04-requirements.pre-behavior.md`）「対象パス差分で
 //! ルールが match すること」を、組み込み既定値 `arch-hyperparameter-change`
 //! （`**/src/model*.rs`・`**/src/nn/**`・`**/src/*model*/**` の 3 パターン）・
 //! `dependency-change`（#124 で追加）の各代表パスに対して確認する。単体テスト

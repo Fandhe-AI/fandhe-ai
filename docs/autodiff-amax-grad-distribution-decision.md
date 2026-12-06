@@ -4,7 +4,7 @@
 
 ## 1. 背景・要件
 
-`docs/spec/04-requirements.md` REQ-9 の 2026-09-12 改定は「Tier 1（1.2 節・#1601）」の縮約 API 群に `amax` 相当を含めたうえで、勾配分配方式（先勝ち決定的 対 均等分配）の確定を #1601 配下の issue（本 #1718）へ引き継いだ（`04-requirements.md:234`。`docs/compat-api-scope.md` §2「`amax`/`max` 縮約 API」節）。
+`docs/spec/archive/04-requirements.pre-behavior.md` REQ-9 の 2026-09-12 改定は「Tier 1（1.2 節・#1601）」の縮約 API 群に `amax` 相当を含めたうえで、勾配分配方式（先勝ち決定的 対 均等分配）の確定を #1601 配下の issue（本 #1718）へ引き継いだ（`04-requirements.md:234`。`docs/compat-api-scope.md` §2「`amax`/`max` 縮約 API」節）。
 
 `crates/autodiff/src/grad.rs::extremum_first_match_vjp`（旧 `max_vjp`。#1720 で `Op::Max`／`Op::Min` の共有ヘルパーへ改称）は、縮約軸上で forward 記録値 `out_value` と `==` 一致する**最初の 1 箇所のみ**へ上流勾配を置く「先勝ち決定的」方式である。PyTorch の `torch.amax`／`torch.amin` は同値タイの発生時に勾配を**均等分配**するため、この点で挙動が異なる。
 

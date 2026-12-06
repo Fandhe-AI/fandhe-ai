@@ -1,7 +1,7 @@
 # Metal f16 対 PyTorch MPS f16 計測記録（#156・TASK-8.3b）
 
 イシュー #156「test(bench-harness): TASK-8.3b Metal f16 対 PyTorch MPS f16 の実測」の実測記録テンプレート。
-REQ-8 性能下限表（`docs/spec/04-requirements.md`）の「Metal f16 対 PyTorch MPS f16」行は本イシュー着手時点で
+REQ-8 性能下限表（`docs/spec/archive/04-requirements.pre-behavior.md`）の「Metal f16 対 PyTorch MPS f16」行は本イシュー着手時点で
 **唯一の未実測行**であり、「未設定（v2 PoC で未実測のため）。自作カーネルでの f16 実測後に本規則で設定する」と
 されていた。本ファイルは v2 で新規に自作した Metal f16 カーネル（`gemm_simdgroup_f16`）の実測手順・記録
 テンプレートを整備する。**下限値そのものの確定は #158（TASK-8.3d・人間担当）であり本イシューのスコープ外。**
@@ -243,7 +243,7 @@ PoC-v2-4 を主対比として維持する。#437 との対比を含めた要因
   したが、下限確定は #386 のスコープであるため本イシューでは書き換えない）~~ → **#386 で完了**（初期リリース
   下限 15% を確定。`docs/perf/performance-floor-decision.md` §2/§3 に参照注記・§5(b) に解消記録・§8 に
   確定記録を追加済み。`crates/bench-harness/src/threshold.rs::floor_spec` も更新済み）
-- `docs/spec/04-requirements.md`（正本 submodule）の更新は本リポでは行わない。仕様変更は spec リポ側で対応する
+- `docs/spec/archive/04-requirements.pre-behavior.md`（正本 submodule）の更新は本リポでは行わない。仕様変更は spec リポ側で対応する
   （`.claude/rules/out-of-scope-tracking.md`「仕様変更が必要な場合」）
 - f16 の自動ディスパッチ規則への統合（`docs/dispatch-rules-design.md`）は本イシューのスコープ外
   （実装計画 §3.4「Metal f16 行は含めない」）。REQ-11 系の後続課題として別途追跡する

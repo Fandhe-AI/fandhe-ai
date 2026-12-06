@@ -5,7 +5,7 @@
 
 ## 目的・受け入れ条件対応
 
-`docs/spec/04-requirements.md`「CUDA f32 対 PyTorch CUDA」「CUDA f16 対 PyTorch f16」行の最適化後下限
+`docs/spec/archive/04-requirements.pre-behavior.md`「CUDA f32 対 PyTorch CUDA」「CUDA f16 対 PyTorch f16」行の最適化後下限
 **40%** は次の理由で**暫定値**として記録されている:
 
 > tensor core（WMMA/mma）化により、cuBLAS の f16 tensor core 経路の実効値（4096: 97.6 TFLOPS）に対する
@@ -15,7 +15,7 @@
 > 下限は当該見積もりをそのまま流用せず、保守的な値として PyTorch f32 比 **40%** を暫定目標とする。
 > **tensor core 実装完了後の実測で本値を再確定すること**
 
-（`docs/spec/04-requirements.md:180-181`）。`docs/spec/05-tasks.md` TASK-8.3 も同じ再確定条件を明記して
+（`docs/spec/archive/04-requirements.pre-behavior.md:180-181`）。`docs/spec/05-tasks.md` TASK-8.3 も同じ再確定条件を明記して
 いる:「CUDA f32/f16 の最適化後下限（暫定値 40%）は Tensor Core 実装完了後の実測で再確定する（REQ-11 の
 TASK-11.1 完了が前提）」（`docs/spec/05-tasks.md:286`）。TASK-11.1 系（#59〜#65・#186・#187）は完了済み
 のため、本イシューがその再実測を担う。
@@ -43,8 +43,8 @@ TASK-8.3 の担当欄は「共同（計測実行は Claude Code、下限値の�
   決定的シード `0xC0FFEE`
 - 判定対象形状: REQ-8 の規定どおり **M=N=K=2048・4096 の実測比率の最小値**を候補下限値の算出に用いる。
   512 は参考値としてのみ出力する（ディスパッチ・起動オーバーヘッドが支配的で試行間ばらつきが大きいため。
-  `docs/spec/04-requirements.md`「判定対象形状」節）
-- 丸め規則: `docs/spec/04-requirements.md`「丸め規則の統一」節（実測比率 10% 以上は 5% 刻み切り下げ、
+  `docs/spec/archive/04-requirements.pre-behavior.md`「判定対象形状」節）
+- 丸め規則: `docs/spec/archive/04-requirements.pre-behavior.md`「丸め規則の統一」節（実測比率 10% 以上は 5% 刻み切り下げ、
   10% 未満は 1% 刻み切り下げ、条件付き追加ステップなし）を適用する（単体テストで仕様例
   〈10.3%→10%・26.6%→25%・1.9%→1%・境界 10%→10%〉と突合済み）。本イシュー着手時点では
   `bench-harness` の TASK-8.2 下限判定モジュール（#151〜#153）が未マージのため
@@ -339,8 +339,8 @@ green であるかのような記述はしない。#393 はこの限定条件を
 ## 役割分担（二重管理を避ける）
 
 - **#158（TASK-8.3d・人間判断）**: 本ドキュメントの候補下限値を受け取り、下限の最終確定・
-  `docs/spec/04-requirements.md` への反映判断を行う。`docs/spec/` の更新自体は spec リポジトリ
-  （Fandhe-AI/fandhe-ai-spec）側で対応する（本リポでは編集しない）
+  `docs/spec/archive/04-requirements.pre-behavior.md` への反映判断を行う。`docs/spec/` の更新自体は
+  spec リポジトリ（Fandhe-AI/fandhe-ai-spec）側で対応する（本リポでは編集しない）
 - **`docs/spec/v2-amendment-proposal-2026-08-06.md`**（改定提案ドラフトが存在する場合）: 下限＝回帰検知
   ラインとし目標 90% を別レイヤ化する改定案との関係整理は #158 側で行う
 - **`docs/performance-targets.md`（TASK-8.4・#159）**: 段階的下限の一覧整備。本ドキュメントは #157

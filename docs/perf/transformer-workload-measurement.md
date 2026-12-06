@@ -3,7 +3,8 @@
 イシュー #155「test(bench-harness): TASK-8.3a Transformer 複合ワークロードの実測」（親 #154・TASK-8.3）の実測記録。
 受け入れ条件「実測記録（中央値・Q1/Q3）が残されている」に対応する。
 
-REQ-8（`docs/spec/04-requirements.md`）は複合ワークロード系（Transformer 推論等）について
+REQ-8（`docs/spec/archive/04-requirements.pre-behavior.md`）は複合ワークロード系（Transformer
+推論等）について
 「v2 自作カーネルでは未実測のため下限を設定しない。自作カーネルでの Transformer ブロック実測後、
 本要件の丸め規則で下限を設定する」を受け入れ基準として残しており、本ファイルはその実測を提供する。
 

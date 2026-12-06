@@ -141,7 +141,7 @@ framework-compare 0.9.0 系列（2026-09-18 registry ピン）で、スコアボ
 ## 7. spec 側提案の要否
 
 ### 案 P（精度クラス） → spec 提案**必要**（(b) 形式・#1989 承認後に起票）
-- REQ-2 の 2026-09-12 追記 (b-2) は第 3 項を `diff <= 0.5・u・K・S_A・S_B`（`u = 2^-24`〈unit roundoff〉）と**逐語で固定**している（`docs/spec/04-requirements.md` REQ-2 (b-2)）。比較対象行に限って `u` を `2^-11` へ切り替える案 P はこの逐語規定からの逸脱であり、ハーネス限定であっても spec 側の追記（「比較対象の精度クラスに応じた `u` の選択を認める」旨）が前提になる
+- REQ-2 の 2026-09-12 追記 (b-2) は第 3 項を `diff <= 0.5・u・K・S_A・S_B`（`u = 2^-24`〈unit roundoff〉）と**逐語で固定**している（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 (b-2)）。比較対象行に限って `u` を `2^-11` へ切り替える案 P はこの逐語規定からの逸脱であり、ハーネス限定であっても spec 側の追記（「比較対象の精度クラスに応じた `u` の選択を認める」旨）が前提になる
 - (b-2) が言及する比較対象は candle のみで、burn（TF32 既定降格）は spec が現時点でカバーしていない拡張である
 - 提案は前作 §7 と同じ (b) 形式（実装リポ側 doc を出典として spec に短い規定を追記）とし、起票は #1989 でのユーザー承認後に限る（本 draft では起票しない）
 
@@ -217,7 +217,8 @@ $ git diff --stat origin/main -- crates/ scripts/ .github/ docs/spec/
 - `PARITY_ABS_TOL=1e-5`（`ABSOLUTE_RESCUE_THRESHOLD` 机上検証テスト不変）。出典：同ファイル (line 61)
 - `PARITY_SCALED_ABS_COEFF=0.5`・`F32_UNIT_ROUNDOFF=2^-24`。出典：同ファイル (line 84・90)
 - 本体判定式（`crates/backend-cpu/src/parity.rs::compare` ほか）及び `ParityBaseline`
-- `docs/spec/04-requirements.md` REQ-2 の定義（2026-09-12 追記 (b-1)/(b-2) 不変）
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 の定義（2026-09-12 追記 (b-1)/(b-2)
+  不変）
 
 ## 11. 関連ドキュメント
 
@@ -225,7 +226,8 @@ $ git diff --stat origin/main -- crates/ scripts/ .github/ docs/spec/
 - 実測データ：`docs/perf/logs/parity-burn-tf32-truth-1984/`（#1984 の burn TF32 真値突合）
 - 実測データ：`docs/perf/logs/parity-torch-cpu-truth-1985/`（#1985 の PyTorch cpu N=4096 真値突合）
 - 判定式出典：`scripts/bench/framework-compare/bench-common/src/parity.rs::ScaledAbsTolerance`・`PARITY_SCALED_ABS_COEFF` (line 84)・`F32_UNIT_ROUNDOFF` (line 90)
-- spec 参考：`docs/spec/04-requirements.md` REQ-2 節（2026-09-12 追記 (b-1)・(b-2)）
+- spec 参考：`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 節（2026-09-12 追記 (b-1)・
+  (b-2)）
 - 実装記録：§12（イシュー #1987）
 
 ## 12. 実装記録（#1987）

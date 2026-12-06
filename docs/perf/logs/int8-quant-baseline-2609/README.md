@@ -115,7 +115,7 @@ BENCH_TRANSFORMER_METAL_REPORT=<json> cargo test -p fandhe-ai --release \
 
 ## 3. (d-2) 係数確認の実測プロトコル（実施不能。案のみ）
 
-quantize–dequantize 参照実装が必要で、spec の除外事項ゲート（`docs/spec/04-requirements.md:365`）で止まっているため、**現時点では実施できない**。ゲート解除と承認の後に実施する案:
+quantize–dequantize 参照実装が必要で、spec の除外事項ゲート（`docs/spec/archive/04-requirements.pre-behavior.md:365`）で止まっているため、**現時点では実施できない**。ゲート解除と承認の後に実施する案:
 
 - 入力分布: 一様・正規・外れ値混入・同符号最悪値・amax < 1e-4
 - 形状: K ∈ {128, 512, 4096, 16384}。M・N は既存 GEMM ベースライン形状から選ぶ。決定的シード

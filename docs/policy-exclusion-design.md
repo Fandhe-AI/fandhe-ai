@@ -35,10 +35,10 @@ TASK-5.1（`docs/spec/05-tasks.md:188-193`）は「`policy-exclusion.toml` の
 
 ## 1. 目的・根拠
 
-- **REQ-5**（`docs/spec/04-requirements.md:121-136`）: ガードレールの機械判定
+- **REQ-5**（`docs/spec/archive/04-requirements.pre-behavior.md:121-136`）: ガードレールの機械判定
   だけでは検知できない変更カテゴリ（モデルアーキテクチャ変更・テスト許容
   誤差の単独緩和）を、ポリシーとして無条件に人間承認必須と定義する仕組みを
-  持つこと。受け入れ基準は次の 5 点（`docs/spec/04-requirements.md:130-134`。
+  持つこと。受け入れ基準は次の 5 点（`docs/spec/archive/04-requirements.pre-behavior.md:130-134`。
   2026-08-05 v2 基盤非依存化で 2 項目追加）。
   1. モデルアーキテクチャ・ハイパーパラメータ変更は無条件人間承認（PoC-3 G2）
   2. テスト許容誤差・アサーション条件の単独緩和は無条件人間承認（PoC-3 G5。
@@ -366,7 +366,7 @@ assertion_patterns = ["assert!", "abs() <", "1e-[0-9]"]
 id = "dependency-change"
 category = "dependency_change"
 description = "許容依存一覧の追加・更新、および依存管理ファイル（Cargo.toml／Cargo.lock・deny.toml・docs/license-matrix.md・.claude/rules/deps-policy.md）への変更"
-rationale = "REQ-5 受け入れ基準3（v2 追加。docs/spec/04-requirements.md:121-136）に対応する REQ-1 の受け皿。依存の追加・更新は AI 自律メンテナンスの自動適用対象外（人間承認必須。.claude/rules/deps-policy.md）であり、機械判定の結果によらず無条件で人間承認へ回す。"
+rationale = "REQ-5 受け入れ基準3（v2 追加。docs/spec/archive/04-requirements.pre-behavior.md:121-136）に対応する REQ-1 の受け皿。依存の追加・更新は AI 自律メンテナンスの自動適用対象外（人間承認必須。.claude/rules/deps-policy.md）であり、機械判定の結果によらず無条件で人間承認へ回す。"
 paths = ["**/Cargo.toml", "**/Cargo.lock", "deny.toml", "docs/license-matrix.md", ".claude/rules/deps-policy.md"]
 action = "human_approval"
 
@@ -568,7 +568,7 @@ TASK-5.2（無条件人間承認判定の統合・#121）の実装者を主対�
      確認する。
 - **ルール追加（新ブラインドスポット発見時）**: REQ-5 の設計思想（機械判定
   では技術的に検知不能な変更カテゴリをポリシーで補う。
-  `docs/spec/04-requirements.md:123`）に基づき、新たなブラインドスポットが
+  `docs/spec/archive/04-requirements.pre-behavior.md:123`）に基づき、新たなブラインドスポットが
   発見された場合は本ファイル（除外リスト）側へルールを追加する運用とし、
   ラベル付きフィクスチャ（`crates/guardrail/tests/fixtures/labeled-changes/`、
   `known_blindspot = true`）と回帰テストの追加を**セットで必須**とする
@@ -599,7 +599,7 @@ TASK-5.2（無条件人間承認判定の統合・#121）の実装者を主対�
 
 ## 出典
 
-- `docs/spec/04-requirements.md:121-136`（REQ-5）
+- `docs/spec/archive/04-requirements.pre-behavior.md:121-136`（REQ-5）
 - `docs/spec/05-tasks.md:188-213`（TASK-5.1〜5.4）
 - `docs/spec/03-poc/poc-3-guardrail-validity/README.md:154`（発見事項5）
 - `docs/spec/06-roadmap.md:104-124`（ガードレール移植・ポリシー除外リスト

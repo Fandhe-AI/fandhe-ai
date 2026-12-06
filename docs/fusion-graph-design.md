@@ -1,6 +1,6 @@
 # 演算グラフ表現設計（TASK-12.1a）
 
-> 役割・参照元: 本文書は REQ-12（`docs/spec/04-requirements.md:246`）の
+> 役割・参照元: 本文書は REQ-12（`docs/spec/archive/04-requirements.pre-behavior.md:246`）の
 > v2 読み替え後タスク分解 TASK-12.1（`docs/spec/05-tasks.md:370`。「自作
 > elementwise 融合機構の設計・初期実装」）の第 1 段（TASK-12.1a・本イシュー
 > #161）の成果物である。**演算グラフ表現（遅延評価境界を含む）の設計のみ**
@@ -31,13 +31,13 @@
     実測している（同 README「生成カーネル数によるパターン別融合適用範囲」
     表）。REQ-12 受け入れ基準も「matmul・softmax を含む複合ワークロードで
     は融合の効果を前提とした性能目標を設定しないこと」と明記する
-    （`docs/spec/04-requirements.md:255`）。GEMM epilogue（bias・activation
+    （`docs/spec/archive/04-requirements.pre-behavior.md:255`）。GEMM epilogue（bias・activation
     の融合）は別イシュー #203 で拡張する。
 - 利用者向けの融合制御 API は**提供しない**。融合は内部機構としてのみ働き、
   新規の公開エントリ関数は追加しない（適用箇所の具体化は §3.5、
   `BackendOps` 契約との接続は §3.4 で規定する）。
   - 根拠: REQ-12 受け入れ基準「ライブラリ利用者が明示的に融合を制御する
-    API は提供しないこと」（`docs/spec/04-requirements.md:252`）。REQ-11
+    API は提供しないこと」（`docs/spec/archive/04-requirements.pre-behavior.md:252`）。REQ-11
     読み替え設計（`docs/dispatch-rules-design.md` §1「利用者向けの明示切替
     API は提供しない」）と同方針であり、本ライブラリ全体の一貫した設計
     判断として踏襲する。**この受け入れ基準が要求するのは「利用者が融合を
@@ -55,7 +55,7 @@
       依存する任意の下流クレートから呼べる `pub fn` である以上、
       compat 層以外の下流利用者が最初に任意の provider を登録でき、
       REQ-12『利用者が明示的に融合を制御する API は提供しないこと』
-      （`docs/spec/04-requirements.md:252`）に対する事実上の抜け穴に
+      （`docs/spec/archive/04-requirements.pre-behavior.md:252`）に対する事実上の抜け穴に
       なる」ことを指摘した。これを受け第 16〜17 波は、既定バックエンドの
       解決責務を `autodiff::Tape::new()` 自身に残したまま、具体クレート
       （`backend-cpu`）への依存を `autodiff` クレート内の非公開モジュール
@@ -78,21 +78,21 @@
       codex はこの緊張を可視性の工夫では解消できないと判断し、出口として
       仕様側（`docs/spec/`）でのクレート構成変更を要求した。**ユーザー
       承認（spec イシュー #52 → spec PR #53 マージ済み、
-      `docs/spec/04-requirements.md` REQ-1・REQ-9・REQ-12 の 2026-08-08
+      `docs/spec/archive/04-requirements.pre-behavior.md` REQ-1・REQ-9・REQ-12 の 2026-08-08
       追記・`docs/spec/05-tasks.md` TASK-9.3・TASK-9.4・TASK-2.5 の
       2026-08-08 追記）により、10 クレート目として `facade`
       （composition root・compat 公開面の 2 責務を担う）を新設する構成
       へ確定した**。本改訂はこの確定済み仕様に全面的に従う。
-    - **`facade` の 2 責務（`docs/spec/04-requirements.md:50`）**:
+    - **`facade` の 2 責務（`docs/spec/archive/04-requirements.pre-behavior.md:50`）**:
       (1) composition root——`Device` 識別子から具体 `BackendOps` を
       構築・結線する。依存形状は `bench-harness` と同型（`backend-cpu`
       通常依存・`backend-cuda` は `cudarc` 動的ロードで無条件・
       `backend-metal` は `cfg(target_os = "macos")` 分離。
       `docs/spec/05-tasks.md:316` TASK-9.3）。(2) compat 層（REQ-9）の
-      利用者向け公開面（`docs/spec/04-requirements.md:209` の 2026-08-08
+      利用者向け公開面（`docs/spec/archive/04-requirements.pre-behavior.md:209` の 2026-08-08
       追記・`docs/spec/05-tasks.md:322` TASK-9.4。`docs/public-api-design.md`
       §4.1 で詳述）。
-    - **サポート境界の宣言（`docs/spec/04-requirements.md:210` の
+    - **サポート境界の宣言（`docs/spec/archive/04-requirements.pre-behavior.md:210` の
       2026-08-08 追記）**: `facade` が唯一のサポートされる公開 API 面で
       あり、`tensor-core`・`autodiff`・`backend-*` は内部クレート
       （直接利用は非サポート）である。**この宣言により、`autodiff` が
@@ -127,7 +127,7 @@
 
       impl Tape {
           /// 唯一の公開コンストラクタ（技術上 `pub`。REQ-9 の 2026-08-08
-          /// 追記〈`docs/spec/04-requirements.md:210`〉により、`facade`
+          /// 追記〈`docs/spec/archive/04-requirements.pre-behavior.md:210`〉により、`facade`
           /// の composition root（`Device` → 具体 `BackendOps` の解決。
           /// TASK-9.3）向けの内部 API であり利用者向け融合制御 API では
           /// ないと整理する）。渡された `ops` をそのまま格納するだけの
@@ -368,7 +368,7 @@
     メタデータ変換のみで融合セグメントへ取り込まれ、fusion **無効時**は
     実データコピーとして具体化され最大 13.89 倍の性能劣化を招くと確認
     している（同 README、REQ-12 受け入れ基準
-    `docs/spec/04-requirements.md:256`）。この 13.89 倍差は「非融合状態の
+    `docs/spec/archive/04-requirements.pre-behavior.md:256`）。この 13.89 倍差は「非融合状態の
     ペナルティの大きさ」を示す数値であり、本来は transpose を融合対象に
     含める動機になりうる。しかし v1 のメタデータのみでの取り込みは
     Burn/CubeCL の融合エンジン内部実装（ストライド付きビューを融合
@@ -580,7 +580,7 @@ fan-out（1 つのノード出力が複数ノードから参照される）は `
 `backend-cuda`／`backend-metal` が実装する）経由に限る。**CPU 向けの
 融合実行（未対応時の fail-safe な参照実装を含む）は `backend-cpu` 側
 の `BackendOps` 実装（`run_fused` オーバーライド）として提供する**
-——REQ-1（`docs/spec/04-requirements.md:43`・`:49`）が定めるとおり
+——REQ-1（`docs/spec/archive/04-requirements.pre-behavior.md:43`・`:49`）が定めるとおり
 CPU 演算カーネルの実装は `backend-cpu` の責務であり、`autodiff` に
 「実体的な CPU カーネル」を新設しない（`.claude/rules/delegation-impl.md`
 「`crates/backend-cpu`…REQ-2・REQ-11〜13 系」とも整合する）。
@@ -722,7 +722,7 @@ API でグラフを遅延構築する「明示的遅延バッファ」方式**�
 
 - 全面 lazy 化（すべてのテンソル演算をグラフ構築のみに留め、明示的な
   実体化まで一切計算しない方式）は不採用とする。理由:
-  1. REQ-13（起動コスト対策、`docs/spec/04-requirements.md`）の方針は
+  1. REQ-13（起動コスト対策、`docs/spec/archive/04-requirements.pre-behavior.md`）の方針は
      JIT コンパイル・autotune 探索由来の起動コストを避けることにあり、
      全面 lazy 化はグラフ構築・スケジューリングの実行時オーバーヘッドを
      全演算パスへ持ち込む。融合対象区間（elementwise 連鎖）のみへ限定
@@ -914,7 +914,7 @@ elementwise 遅延グラフを構成しないため、backward 側に新たな�
 - **`Tensor` は変更しない**。公開型 `Tensor`（構造体・フィールド型・
   メソッドシグネチャ）は破壊的変更を避ける（公開 API 非破壊はガード
   レール条件、`.claude/rules/security.md`「A08」・
-  `docs/spec/04-requirements.md` の REQ-12 受け入れ基準とも整合させる
+  `docs/spec/archive/04-requirements.pre-behavior.md` の REQ-12 受け入れ基準とも整合させる
   安全側の選択）。**非公開の `Storage<T>`（`tensor.rs:33`）にも「未実体化」
   を表すバリアントは追加しない**（第 4 波までの旧稿は `Storage::Pending`
   を新設していたが、本改訂で撤回する。§3.5 参照）。`Tensor` は構造体・
@@ -1160,8 +1160,9 @@ elementwise 遅延グラフを構成しないため、backward 側に新たな�
       既定バックエンドに関するいかなる状態も持たせない構成は維持する。
     - **compat 層の結線・配置（REQ-9 の 2026-08-08 追記に従う）**: compat
       層（`compat::array`／`compat::Sequential` 等）の利用者向け公開面は
-      `facade` クレートに一本化して配置する（`docs/spec/
-      04-requirements.md:209` の 2026-08-08 追記・TASK-9.4）。`facade`
+      `facade` クレートに一本化して配置する
+      （`docs/spec/archive/04-requirements.pre-behavior.md:209` の 2026-08-08 追記・
+      TASK-9.4）。`facade`
       は composition root（`Device` → 具体 `BackendOps` の構築・結線）を
       兼ね、既定バックエンド構成決定（TASK-2.5。CPU 既定）の実装場所も
       `facade` である。`autodiff::compat` モジュール（TASK-9.2a で確定
@@ -2173,7 +2174,7 @@ PoC-9 実測（`ew4`／`ew6`／`ew_fanout`）が示す構成は `add`／`mul` �
     続き 2 点: (i) `docs/public-api-design.md` §4.1「既定デバイス選択
     ロジックは…実装しない」という本リポ全体の確立済み方針、(ii)
     REQ-2 が「CUDA 既定有効化の構成決定」を未検証のまま残している
-    〈`docs/spec/04-requirements.md` REQ-2 受け入れ基準〉ため、GPU
+    〈`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 受け入れ基準〉ため、GPU
     加速の既定供給規則の確定には REQ-2 の 27 組再検証後の別途ユーザー
     承認が必要）。GPU 加速バックエンドの既定供給規則の確定は #164
     以降、ユーザー承認を得たうえで別途検討する。`facade`（TASK-9.3）は
@@ -2212,7 +2213,7 @@ PoC-9 実測（`ew4`／`ew6`／`ew_fanout`）が示す構成は `add`／`mul` �
 - **reduction エピローグの手動融合**: REQ-12 受け入れ基準は「性能クリティ
   カルな箇所では、CubeCL カスタムカーネルによる手動融合（reduction を
   含めた完全融合）を組込み演算として提供する選択肢を将来検討課題とする
-  こと」と記載する（`docs/spec/04-requirements.md:254`。v1 CubeCL 前提の
+  こと」と記載する（`docs/spec/archive/04-requirements.pre-behavior.md:254`。v1 CubeCL 前提の
   文言だが、自作カーネルでの reduction epilogue 融合という論点自体は
   引き継ぐ）。本文書は §3.2 (a) で reduction を実体化境界として扱う
   （初期スコープ外）に留め、将来の手動融合対応は本節への記録に留める

@@ -301,7 +301,7 @@ sgd_device_real_device.rs, async_ordering_real_device.rs}`・
 `docs/perf/cuda-parity-baseline.md` §2-1・§6 末尾・
 `crates/backend-cuda/tests/common/parity_baseline.rs` の定数 doc コメント・
 `scripts/bench/framework-compare/README.md`・本リポジトリの CLAUDE.md。
-spec（`docs/spec/04-requirements.md` REQ-2）の変更は #1240 経由のみ
+spec（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2）の変更は #1240 経由のみ
 （本リポの `docs/spec/` は編集しない。CLAUDE.md「委譲方針」節）。
 
 ### 7.5 新係数定数を追加する場合の追加対応

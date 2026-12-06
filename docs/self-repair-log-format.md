@@ -1,7 +1,7 @@
 # 自己修復ループ試行ログのフォーマット仕様（TASK-3.4）
 
 TASK-3.4（`docs/spec/05-tasks.md`）の成果物である「ログフォーマット仕様」を
-定める正式仕様書。REQ-3（`docs/spec/04-requirements.md`）受け入れ基準の
+定める正式仕様書。REQ-3（`docs/spec/archive/04-requirements.pre-behavior.md`）受け入れ基準の
 「試行ログから取り込み判断の根拠を追跡できること」、および
 [`.claude/rules/security.md`](../.claude/rules/security.md) の
 「ループ試行ログは改竄検知可能な形式で記録し、取り込み判断の根拠を

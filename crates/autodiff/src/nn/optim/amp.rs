@@ -1,6 +1,6 @@
 //! 損失スケーリング（loss scaling）・unscale・inf/nan 検出のコア関数
 //! （AMP: Automatic Mixed Precision。親 #1625。
-//! `docs/spec/04-requirements.md` REQ-9 の Tier 2「AMP」）。
+//! `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9 の Tier 2「AMP」）。
 //!
 //! f16 forward で勾配が underflow するのを防ぐため、loss を大きな
 //! `scale` 倍してから backward し、得られた勾配を optimizer step の

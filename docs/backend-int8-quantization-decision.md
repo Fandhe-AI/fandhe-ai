@@ -23,8 +23,8 @@ issue には性質の異なる 2 件のコメントがある。
 
 | 根拠 | 出典（基準コミット時点） |
 |---|---|
-| 正本 spec は「spec 側で REQ として承認されるまで、実装リポは量子化カーネルを起票・実装しない」と明記 | `docs/spec/04-requirements.md:363`（除外事項「分散学習・量子化の網羅対応」。Won't・条件付き〈量子化 GEMM〉） |
-| REQ-9 Tier 2 列挙は上記除外事項に従属し、除外事項自体を変更しない | `docs/spec/04-requirements.md:232`・`:356`（2026-09-12 注記・spec #66） |
+| 正本 spec は「spec 側で REQ として承認されるまで、実装リポは量子化カーネルを起票・実装しない」と明記 | `docs/spec/archive/04-requirements.pre-behavior.md:363`（除外事項「分散学習・量子化の網羅対応」。Won't・条件付き〈量子化 GEMM〉） |
+| REQ-9 Tier 2 列挙は上記除外事項に従属し、除外事項自体を変更しない | `docs/spec/archive/04-requirements.pre-behavior.md:232`・`:356`（2026-09-12 注記・spec #66） |
 | 実装リポ側もすでに「#1627 は格上げ条件（a〜e）充足と Phase 4 新 REQ 承認まで実装着手不可・implement-issue-tree では skip／blocked」と確定済み | `docs/compat-api-scope.md:459-460`（§5） |
 
 → 実装リポ内の承認コメント（第 2 コメント）では spec 側の取り決め（`:363`）を上書きできないため、**安全側（コード実装なし）へ倒す**。この解決内容を本ドキュメント・PR 本文に明記する。
@@ -57,9 +57,9 @@ issue 本文の受け入れ条件（`Op`／`BackendOps`／`Var` 追加・VJP・p
 
 ### 2.1 格上げ条件 a〜e の充足状況（格上げの宣言は spec 側に委ねる。ここでは観測事実のみ記す）
 
-| 条件 | spec 上の表記（`docs/spec/04-requirements.md:358`） | 実装リポ側で観測できる事実 | 記載する結論 |
+| 条件 | spec 上の表記（`docs/spec/archive/04-requirements.pre-behavior.md:358`） | 実装リポ側で観測できる事実 | 記載する結論 |
 |---|---|---|---|
-| (a) REQ-2 複合判定の改定（イシュー #56）が確定し、CUDA Tensor Core 経路の parity 基準が定まっていること | 未達 | spec #56 は 2026-08-29 CLOSED（題名「最終閾値は未実施検証完了後に確定」）。REQ-2 2026-09-02 追記（spec #63 相当。`docs/spec/04-requirements.md` の「2026-09-02 追記・Tensor Core 経路の受け入れ判定方式」節）で Tensor Core 経路の形状別判定方式が正式化済み（`.claude/rules/coding-rust.md`「TF32/f16 Tensor Core 経路の parity テスト判定方式」節） | 実質的に充足と読めるが、spec の格上げ条件表自体は「未達」表記のまま更新されていない。**表記更新は spec 側判断**として記録する（本リポで充足を宣言しない） |
+| (a) REQ-2 複合判定の改定（イシュー #56）が確定し、CUDA Tensor Core 経路の parity 基準が定まっていること | 未達 | spec #56 は 2026-08-29 CLOSED（題名「最終閾値は未実施検証完了後に確定」）。REQ-2 2026-09-02 追記（spec #63 相当。`docs/spec/archive/04-requirements.pre-behavior.md` の「2026-09-02 追記・Tensor Core 経路の受け入れ判定方式」節）で Tensor Core 経路の形状別判定方式が正式化済み（`.claude/rules/coding-rust.md`「TF32/f16 Tensor Core 経路の parity テスト判定方式」節） | 実質的に充足と読めるが、spec の格上げ条件表自体は「未達」表記のまま更新されていない。**表記更新は spec 側判断**として記録する（本リポで充足を宣言しない） |
 | (b) sm_121（GB10）実機で NVRTC の `compute_121` 受理と FP8（`kind::f8f6f4` 系）／INT8（`m16n8k32 s32.s8.s8.s32`）MMA 命令の発行可否がプローブ記録されていること | 未達 | `compute_121` 受理自体は TMA プローブ（#483／#1574）で記録済み（`crates/backend-cuda/tests/tma_probe_real_device.rs`）。INT8／FP8 MMA 発行可否のプローブは存在しない（§2 grep） | **未達**。起票候補（§3.3）として記録 |
 | (c) Transformer 複合ワークロードの実機ベースライン（実装リポ Phase G のベンチ定義・CUDA／Metal 実機計測）が取得済みで、期待効果を測る分母が存在すること | 未達 | `docs/perf/performance-floor-decision.md` に実測記入待ちの記述が残る | **未達** |
 | (d) 量子化経路専用の数値許容基準（quantize–dequantize 参照実装との一致判定＋スケール前提付き f32 参照誤差上限）の閾値案が実測付きで提示されていること | 未達 | 閾値案・実測とも未存在 | **未達** |
@@ -87,7 +87,7 @@ grep -rn "s8\b\|int8\|m16n8k32\|f8f6f4" crates/ | grep -v "compute_121"
 
 | 論点 | 案 | 備考 |
 |---|---|---|
-| 量子化方式 | dynamic（実行時 per-token amax からスケール算出）／static（キャリブレーション済み固定スケール） | spec「承認時に固定する契約」（`docs/spec/04-requirements.md:362`）: s32 累積 → スケール適用 → f32・amax 1e-4 下限クランプ・per-token／K=128 ブロックスケール・power-of-2 丸め |
+| 量子化方式 | dynamic（実行時 per-token amax からスケール算出）／static（キャリブレーション済み固定スケール） | spec「承認時に固定する契約」（`docs/spec/archive/04-requirements.pre-behavior.md:362`）: s32 累積 → スケール適用 → f32・amax 1e-4 下限クランプ・per-token／K=128 ブロックスケール・power-of-2 丸め |
 | quantize／dequantize の微分 | 非微分（`Op::OneHot` 同型で VJP 明示ゼロ）／fake-quant（STE: 順伝播で量子化・逆伝播は恒等） | PyTorch QAT は STE。両案を記録し決定しない |
 | dispatch 形 | `TypedOps<i8>` へ無理に収める／別 trait `QuantOps`（`quantize`／`dequantize`／`gemm_i8_s32_scaled`）＋ `typed_ops_*` 同型の capability accessor（既定 `None`） | 入出力型が異なるため後者が自然。`ScalarDType` への `I8` 追加は `#[non_exhaustive]` のため非破壊 |
 | バックエンド | CPU 参照実装先行（`i32` 累積・ホスト側スケール）→ CUDA `mma.sync m16n8k32 s8`（(b) プローブ後）→ Metal（MSL `char`／`simdgroup` に int8 MMA なし。f32 昇格フォールバック候補） | GPU は `Unsupported` フォールバックから開始する既存パターン（cumsum 等）と同型 |
@@ -104,7 +104,7 @@ grep -rn "s8\b\|int8\|m16n8k32\|f8f6f4" crates/ | grep -v "compute_121"
 
 ## 4. 契約整理（守るべき既存契約）
 
-- **正本 spec の除外事項「分散学習・量子化の網羅対応」**（Won't・条件付き。格上げ条件表あり。`docs/spec/04-requirements.md:356-364`）。
+- **正本 spec の除外事項「分散学習・量子化の網羅対応」**（Won't・条件付き。格上げ条件表あり。`docs/spec/archive/04-requirements.pre-behavior.md:356-364`）。
 - **REQ-2 統一複合判定・FMA 契約・正規化統計の `f64` アキュムレータ契約**（tolerance／baseline は本 issue の対象外。`.claude/rules/coding-rust.md`）。量子化専用の数値許容基準は REQ-2 とは別に spec 側で新設する前提（格上げ条件 (d)）。
 - **`.claude/rules/deps-policy.md` 許容依存 9 区分**。INT8 は `i8` プリミティブ（追加依存不要）・FP8 は `u8` newtype 案（外部 FP8 crate を採用する場合は別途ユーザー承認）。
 - **REQ-8 カーネル境界検査の手動維持**（`.claude/rules/coding-rust.md`「カーネル実装の境界検査」節）。将来実装する量子化カーネルにも適用される。
@@ -114,7 +114,7 @@ grep -rn "s8\b\|int8\|m16n8k32\|f8f6f4" crates/ | grep -v "compute_121"
 ## 5. スコープ外
 
 - 複数 GPU／DDP（#1628。同じ除外事項に従属する別 issue。設計記録は `docs/facade-multi-gpu-ddp-decision.md`）。
-- FP8（E4M3／E5M2）の実装可否は INT8 と同じ格上げ条件表・同じゲートに従属する（`docs/spec/04-requirements.md:358` は FP8／INT8 を同一表で扱う）。
+- FP8（E4M3／E5M2）の実装可否は INT8 と同じ格上げ条件表・同じゲートに従属する（`docs/spec/archive/04-requirements.pre-behavior.md:358` は FP8／INT8 を同一表で扱う）。
 - 混合精度（AMP。#1625）等の他 Tier 2 項目。
 
 ## 6. 推奨
@@ -144,9 +144,9 @@ grep -rn "s8\b\|int8\|m16n8k32\|f8f6f4" crates/ | grep -v "compute_121"
 
 | 出典 | 内容 |
 |---|---|
-| `docs/spec/04-requirements.md:356-364` | 除外事項「分散学習・量子化の網羅対応」・格上げ条件表 a〜e・承認時に固定する契約・実装リポ側との取り決め |
-| `docs/spec/04-requirements.md:232` | REQ-9 2026-09-12 追記の Tier 2 列挙（量子化を含む）と除外事項への従属関係 |
-| `docs/spec/04-requirements.md`「2026-09-02 追記・Tensor Core 経路の受け入れ判定方式」節 | 格上げ条件 (a) に関連する REQ-2 形状別判定方式の正式化 |
+| `docs/spec/archive/04-requirements.pre-behavior.md:356-364` | 除外事項「分散学習・量子化の網羅対応」・格上げ条件表 a〜e・承認時に固定する契約・実装リポ側との取り決め |
+| `docs/spec/archive/04-requirements.pre-behavior.md:232` | REQ-9 2026-09-12 追記の Tier 2 列挙（量子化を含む）と除外事項への従属関係 |
+| `docs/spec/archive/04-requirements.pre-behavior.md`「2026-09-02 追記・Tensor Core 経路の受け入れ判定方式」節 | 格上げ条件 (a) に関連する REQ-2 形状別判定方式の正式化 |
 | `docs/compat-api-scope.md:459-460` | §5「#1627 は格上げ条件充足と新 REQ 承認まで実装着手不可・skip／blocked」 |
 | `docs/compat-feature-gap.md:354` | 「量子化（int8 等）」行の現状評価（未実装・難度 XL） |
 | `docs/spec-proposal-fp8-int8-quant-gemm.md`（#584。CLOSED） | FP8／INT8 量子化 GEMM 提案草案（spec #57 で条件付き保留） |

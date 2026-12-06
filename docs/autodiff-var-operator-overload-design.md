@@ -150,7 +150,7 @@ FMA 契約とは無関係であることも明記する（elementwise は `mul_a
 - `docs/compat-api-scope.md` §0・§1・§5
 - `docs/facade-nn-module-exposure-decision.md`（同型の先例。#2132）
 - rustc 1.98.1 の scratch クレートでの実測（orphan 規則・E0117・inherent／トレイトメソッド解決順序。§3・§7）
-- spec REQ-9（`docs/spec/04-requirements.md`）
+- spec REQ-9（`docs/spec/archive/04-requirements.pre-behavior.md`）
 
 ## 14. 実装保留記録（イシュー #2136）
 

@@ -6,7 +6,7 @@
 ## §0 結論（最初に読む）
 
 - **コード変更なし**（`crates/**`・`Cargo.toml`／`Cargo.lock`・`docs/spec/`・tolerance／baseline・ガードレール閾値は一切変更していない）。
-- 本書は、#2194（`docs/functorch-serving-hub-non-target-spec-proposal.md`・PR #2330）が REQ-9「引き続き対象外」へ加えた (2)「サービング基盤（HTTP サーバ／スケジューラ・paged attention・連続バッチング・speculative decoding）」を、**構成要素ごとに見直す**改定提案である（`docs/spec/04-requirements.md:235`、変更履歴 `:436`）。ルート #2499 の目標（PyTorch／TF の置き換え）に対し、スコアボード「推論・サービング」行の網羅に必要なため。
+- 本書は、#2194（`docs/functorch-serving-hub-non-target-spec-proposal.md`・PR #2330）が REQ-9「引き続き対象外」へ加えた (2)「サービング基盤（HTTP サーバ／スケジューラ・paged attention・連続バッチング・speculative decoding）」を、**構成要素ごとに見直す**改定提案である（`docs/spec/archive/04-requirements.pre-behavior.md:235`、変更履歴 `:436`）。ルート #2499 の目標（PyTorch／TF の置き換え）に対し、スコアボード「推論・サービング」行の網羅に必要なため。
 - 推奨は**案 C（段階化。推奨候補）**。依存を追加せずに済む speculative decoding とネットワーク非依存の連続バッチング用ライブラリ API を Tier 2 へ移し、paged attention は K-3（デバイス常駐 KV）の充足を条件にする。HTTP サーバ／API サーバと量子化 KV は対象外に残す。**決定はユーザーに委ねる**（§6）。
 - 規模見積りは本書の推測であり、確定値ではない（§3）。
 - spec 文案（§5）は**未起票**。spec リポ（Fandhe-AI/fandhe-ai-spec）への投稿はユーザー承認事項であり、本 issue では実施しない。承認の代行もしていない。
@@ -22,8 +22,8 @@
 
 | 事実 | 計測・出典 |
 |---|---|
-| spec の (2) は 4 要素を非目標にしている | `docs/spec/04-requirements.md:235`。KV キャッシュ・`predict` 系・自己回帰生成ループは対象内と明記 |
-| 量子化は除外事項で Won't（条件付き） | `docs/spec/04-requirements.md:358-365`。int8 の格上げ判断は #2609・#2610（Phase 5）、実機側は #2607（#2683 へ分離済み） |
+| spec の (2) は 4 要素を非目標にしている | `docs/spec/archive/04-requirements.pre-behavior.md:235`。KV キャッシュ・`predict` 系・自己回帰生成ループは対象内と明記 |
+| 量子化は除外事項で Won't（条件付き） | `docs/spec/archive/04-requirements.pre-behavior.md:358-365`。int8 の格上げ判断は #2609・#2610（Phase 5）、実機側は #2607（#2683 へ分離済み） |
 | paged／speculative／continuous batching の実装はない | `grep -rniE 'paged\|speculative\|continuous.?batch' crates --include='*.rs'` が 1 件。`crates/backend-cuda/src/pool.rs:420` のコメント中の一般語（「speculative な variant」）で、機能とは無関係 |
 | 本体 workspace に HTTP サーバ／クライアント依存はない | `grep -rniE 'hyper\|axum\|tiny_http\|tokio' Cargo.toml crates/*/Cargo.toml` が 0 件 |
 | `KvCache` はホスト上の contiguous 保持 | `crates/autodiff/src/nn/attention.rs:1554`。射影済み K/V を `[B, S_cached, E]` で保持し、バッチ内の全系列が同じ `S_cached` を共有する。系列ごとの可変長・ブロック管理はない。デバイス常駐は K-3 に切り出し済みで未着手（`docs/kv-cache-design.md` §2 案 B） |
@@ -50,7 +50,7 @@
 ### 3.1 量子化 KV・speculative decoding を含めるか
 
 - speculative decoding は**含める候補**。依存不要で、生成ループの延長として実装でき、#2194 の理由 (i)〜(iii) のいずれにも抵触しない。
-- 量子化 KV は**含めない**。除外事項に従属し、格上げ条件（`docs/spec/04-requirements.md:358-365` の (a)〜(g)）は未達。
+- 量子化 KV は**含めない**。除外事項に従属し、格上げ条件（`docs/spec/archive/04-requirements.pre-behavior.md:358-365` の (a)〜(g)）は未達。
 
 ### 3.2 改定形の候補
 
@@ -125,7 +125,7 @@ REQ-2（統一複合判定）・REQ-8・REQ-12 は変更しない。新機能の
 
 ## §9 出典一覧
 
-- `docs/spec/04-requirements.md:235,358-365,436`（読むのみ）
+- `docs/spec/archive/04-requirements.pre-behavior.md:235,358-365,436`（読むのみ）
 - `docs/functorch-serving-hub-non-target-spec-proposal.md`（#2194。本書で編集しない）
 - `docs/autodiff-forward-mode-vmap-spec-proposal.md`（#2617。構成の先例）
 - `docs/facade-inference-serving-scope-decision.md`・`docs/kv-cache-design.md`・`docs/facade-generate-decision.md`・`docs/facade-predict-batches-phase-metrics-decision.md`

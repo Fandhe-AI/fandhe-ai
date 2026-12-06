@@ -190,7 +190,7 @@ ONNX opset の一部演算がホスト参照実装として存在する（`crate
 | `torch.arange`/`linspace` | `tf.range`/`linspace` | なし | `Tensor` 生成関数 1 個追加 | S |
 | `torch.randn`/`rand`（乱数テンソル） | `tf.random.normal` 等 | なし（`Linear::new` 内部の重み初期化にシードベース乱数はあるが公開 API なし） | 汎用乱数テンソル生成 API（RNG 契約含む） | S〜M |
 | `torch.eye` | `tf.eye` | なし | 生成関数 1 個 | S |
-| `torch.sparse_coo_tensor`／`to_sparse()` | `tf.sparse.SparseTensor` | **なし（非対応。`Tensor<T>` は dense のみ。決定記録 `docs/tensor-core-sparse-complex-decision.md`〈#1633〉）** | 対象外（REQ-9 `docs/spec/04-requirements.md:233`） | - |
+| `torch.sparse_coo_tensor`／`to_sparse()` | `tf.sparse.SparseTensor` | **なし（非対応。`Tensor<T>` は dense のみ。決定記録 `docs/tensor-core-sparse-complex-decision.md`〈#1633〉）** | 対象外（REQ-9 `docs/spec/archive/04-requirements.pre-behavior.md:233`） | - |
 
 ### 2.2 index/slice/gather/scatter
 
@@ -549,7 +549,7 @@ out-of-scope として記録した）。`cat`／`stack`／`split`（§2.3 の残
 
 ## 追補（イシュー #1598）
 
-`cat`／`stack`／`split`（§2.3）・`narrow`（`docs/spec/04-requirements.md`
+`cat`／`stack`／`split`（§2.3）・`narrow`（`docs/spec/archive/04-requirements.pre-behavior.md`
 「index 系」・#1599 の対象だった行）を実装済み化した:
 
 - `Var::cat(vars, dim)` — 新 Op `Op::Concat`（コピーを伴う `push_eager`
@@ -1681,7 +1681,7 @@ unscale／非有限検出の未結線）を解消した。スナップショッ�
 
 スナップショット本体（対象 HEAD `097bff19`）の 354 行目「量子化（int8 等）」行（`なし・量子化 dtype・演算対応・難度 XL`）は不変のまま、以下を追記する。
 
-- 正本 spec の除外事項「分散学習・量子化の網羅対応」（Won't・条件付き〈量子化 GEMM〉）は「spec 側で REQ として承認されるまで実装リポは量子化カーネルを起票・実装しない」と定めており、この判断は変わっていない（`docs/spec/04-requirements.md:356-364`）。
+- 正本 spec の除外事項「分散学習・量子化の網羅対応」（Won't・条件付き〈量子化 GEMM〉）は「spec 側で REQ として承認されるまで実装リポは量子化カーネルを起票・実装しない」と定めており、この判断は変わっていない（`docs/spec/archive/04-requirements.pre-behavior.md:356-364`）。
 - 本イシューでは `Op`／`BackendOps`／`Var`／facade のコード実装を行わず、格上げ条件（a〜e）の充足状況の棚卸しと再開条件を `docs/backend-int8-quantization-decision.md` として記録した（#1628・#1652・#1775 と同型の段階 0）。格上げ条件のうち (a)（REQ-2 複合判定の改定）は実質充足と読めるが、(b)〜(e)（実機 MMA プローブ・Transformer 複合 WL ベースライン・量子化専用許容基準・依存追加なし設計の実装確認）は未達のまま（同 doc §2.1）。
 - issue 上の承認コメント（`unsafe asm!`〈SME〉・`BackendOps` trait 拡張・facade 公開面拡張の技術的許可）は実装着手前の技術的許可事項に限られ、spec 側の除外事項ゲート自体を解除する文言ではないと整理した（同 doc §0.1）。
 - facade 新規公開面なし（コード変更を伴わないため）。実装着手は本追補のスコープ外のままである。#1627 は 2026-09-14 に PR #1836 で自動 close〈CLOSED〉されており、spec 承認まで凍結して #2991 で追跡する（#2995 項 4・2026-10-11）。
@@ -1785,7 +1785,7 @@ CUDA〈GB10〉は引き続き未実測 → CUDA〈GB10〉も 2026-09-16 に実�
 §2.1「テンソル生成」・§2.12「dtype」に上記 2 行（sparse・complex）を追加した。決定記録は `docs/tensor-core-sparse-complex-decision.md`（#1633）。
 
 - 段階 0（現時点非対応の明文化）。`Op`／`BackendOps`／`Var`／facade のコード実装・依存追加は行わない。
-- spec REQ-9 の「引き続き対象外」判断（`docs/spec/04-requirements.md:233,432`）と整合しており、spec への新規提案は不要（同 doc §3）。
+- spec REQ-9 の「引き続き対象外」判断（`docs/spec/archive/04-requirements.pre-behavior.md:233,432`）と整合しており、spec への新規提案は不要（同 doc §3）。
 - ONNX complex dtype（`COMPLEX64`/`COMPLEX128`）は `GraphError::UnknownDataType` で fail-closed 拒否される一方、`GraphProto.sparse_initializer`（未宣言フィールド）は prost の仕様どおり無言でスキップされる非対称な挙動を事実として記録した（同 doc §2・§9(a)。是正は本イシューのスコープ外で、ユーザー承認を得たうえで別イシューへ引き継ぐ）。
 - facade 新規公開面なし。
 

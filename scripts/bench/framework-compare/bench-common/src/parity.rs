@@ -85,8 +85,8 @@ pub const F32_UNIT_ROUNDOFF: f64 = 1.0 / 16_777_216.0;
 /// **適用スコープは burn cuda 行に限定**（`bench-burn::main::precision_class`）し、candle・
 /// PyTorch・fandhe-ai（`verify_strict` 経路）は [`F32_UNIT_ROUNDOFF`]（`PrecisionClass::F32`）のまま。
 ///
-/// spec `docs/spec/04-requirements.md` REQ-2 (b-2) の `u = 2^-24` 逐語固定に抵触するため、
-/// (b) 形式の spec 提案（Fandhe-AI/fandhe-ai-spec#70）が前提。
+/// spec `docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 (b-2) の `u = 2^-24`
+/// 逐語固定に抵触するため、(b) 形式の spec 提案（Fandhe-AI/fandhe-ai-spec#70）が前提。
 /// **変更はユーザー承認必須**（[`PARITY_SCALED_ABS_COEFF`] と同じ方針。
 /// `.claude/rules/coding-rust.md`・`.claude/rules/security.md` A08）。
 pub const TF32_UNIT_ROUNDOFF: f64 = 1.0 / 2048.0;

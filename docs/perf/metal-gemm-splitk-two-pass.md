@@ -75,8 +75,8 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 1e-3 未満または絶対誤差 1e-5 未満）で厳密ゼロ fail」としていた。実機実測（Apple M4 Max）の結果、
 この厳密ゼロ fail は split-K の構造的特性により達成できないことが判明したため、判定方式を
 **実測ベースライン非後退方式**（`crates/backend-cuda/tests/common/parity_baseline.rs` と同型。
-`docs/spec/04-requirements.md` REQ-2 2026-09-02 追記の適用）へ変更した。tolerance 定数
-（`RELATIVE_TOLERANCE`/`ABSOLUTE_RESCUE_THRESHOLD`）自体は一切変更していない。
+`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 2026-09-02 追記の適用）へ変更した。
+tolerance 定数（`RELATIVE_TOLERANCE`/`ABSOLUTE_RESCUE_THRESHOLD`）自体は一切変更していない。
 
 ### 5.2 原因の特定
 

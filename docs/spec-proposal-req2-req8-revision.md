@@ -31,7 +31,7 @@
 
 ### 1.1 未解消状態の整理
 
-REQ-2 の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。`docs/spec/04-requirements.md:74`）は、
+REQ-2 の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。`docs/spec/archive/04-requirements.pre-behavior.md:74`）は、
 CUDA Tensor Core 経路（TF32 WMMA・f16 mma）で恒常的に不合格であることが実測済みである。
 
 - イシュー #186（TASK-11.1g）は「変更が必要」と結論して 2026-08-06 に close 済みだが、閾値定数
@@ -65,7 +65,7 @@ CUDA Tensor Core 経路（TF32 WMMA・f16 mma）で恒常的に不合格であ�
 | 案 1: 経路別の**固定**絶対誤差救済閾値 | TF32 の `max_fail_abs_diff` は全 14 形状・`s`∈{0.1,10,100} で `s²` 比例が成立する（`r(s)` の範囲 0.942〜1.333、事前固定判定基準 `\|log10 r\| ≤ 0.3` を全 42 セルで満たす。`docs/perf/cuda-tensor-core-tolerance-gb10-scale-sweep.md` §8）。固定値（例: `[-1, 1)` 入力限定の暫定値 2.535e-2 超）は `s`=10 で約 100 倍不足・`s`=0.1 で約 100 倍過大になり、単一スケールにしか妥当しない | **固定値のままでは不採用**。1.5 節の正規化版（案 1′）へ置換 |
 | 案 1′: 経路別・**入力スケール正規化**した絶対誤差救済（`docs/perf/cuda-tensor-core-tolerance-evaluation.md` §3.3 が示した代替案の具体化） | `max_fail_abs_diff / (s² · √K)` が TF32 で GB10 全 14 形状・全 4 スケール（**56 セル**。2026-08-29 #1002 レビュー指摘反映・訂正）にわたり 2.75e-4〜5.53e-4 の狭い範囲に収まる（1.5 節 §手順 1 の導出表）。f16 は同比が TF32 より 2〜3 桁小さい範囲に収まる（同節手順 3） | **推奨（主案）** |
 | 案 2: f16 の K 依存スケーリング／K 実用上限 | f16 の fail は `s`=1 では K≥512 で発生する（`cuda-tensor-core-tolerance-evaluation.md` §2.2）が、`s`=10 では K=128 でも発生する（`cuda-tensor-core-tolerance-gb10-scale-sweep.md` §7: 128×128×128 の `s`=10 行 6/81920 fail）ため、K 上限のみではスケール依存の効果を吸収できない。さらに `s`=100 では f16 出力が表現上限（65504）を超え広範囲に ±Inf 飽和する（同 §7 `ref_nonfinite` 列）ため、これは閾値ではなく**適用条件**の問題である | 主案（案 1′）の `√K` 因子に K 依存の効果を吸収する。飽和は 1.5 節 §3.3 の「適用条件」へ併記する |
-| 案 3: 高精度要求時に Tensor Core 経路を選ばないディスパッチ方針の明示 | 閾値の代替にはならないが、精度トレードオフの利用者向け明示として有用。非 Tensor Core 経路（f32 FMA）は現行の統一複合判定を満たす（`docs/spec/04-requirements.md:74` PoC-v2-5 実測記録） | **併記推奨（補助案）**。REQ-2 本文の改定ではなく、1.6 節の改定文案に REQ-11 側の参考注記として付す（REQ-11 自体の改定は本提案の主対象外） |
+| 案 3: 高精度要求時に Tensor Core 経路を選ばないディスパッチ方針の明示 | 閾値の代替にはならないが、精度トレードオフの利用者向け明示として有用。非 Tensor Core 経路（f32 FMA）は現行の統一複合判定を満たす（`docs/spec/archive/04-requirements.pre-behavior.md:74` PoC-v2-5 実測記録） | **併記推奨（補助案）**。REQ-2 本文の改定ではなく、1.6 節の改定文案に REQ-11 側の参考注記として付す（REQ-11 自体の改定は本提案の主対象外） |
 
 **推奨**: 主案（案 1′・入力スケール正規化）を REQ-2 の判定式に導入し、案 2 の効果（K 依存スケーリング）
 は正規化式の `√K` 因子に吸収し、案 3（ディスパッチ方針の明示）は補助的な利用者向け注記として併記する。
@@ -279,7 +279,7 @@ rho(1.252e0, 10, 512)  # => 5.533e-4
 | TF32 | 5.533e-4（GB10・512×512×512・`s`=10） | `cuda-tensor-core-tolerance-gb10-scale-sweep.md` §6 | **2e-3** | 約 3.61 倍 |
 | f16 | 7.630e-6（sm_86・K=4096・`s`=1、GB10 参考値より大きい方を採用） | `cuda-tensor-core-tolerance-evaluation.md` §2.2 | **2e-5** | 約 2.62 倍 |
 
-### 1.6 REQ-2 改定文案（`docs/spec/04-requirements.md` 転記用の未確定候補。#996 新設・2026-08-29
+### 1.6 REQ-2 改定文案（`docs/spec/archive/04-requirements.pre-behavior.md` 転記用の未確定候補。#996 新設・2026-08-29
 #1002 レビュー指摘反映で「そのまま転記できる」から未確定候補へ降格）
 
 以下は spec リポジトリ側での起票検討にあたっての**未確定候補**の差分文案であり、そのまま spec 側へ
@@ -287,7 +287,7 @@ rho(1.252e0, 10, 512)  # => 5.533e-4
 適用範囲」が示すとおり、本文案は一様乱数プローブで検証済みの入力分布への適用に限定した提案であり、
 一般 GEMM 入力に対する上界確認（外れ値・構造化・同符号・強相殺入力での検証）が完了するまでは
 spec 側への確定転記は推奨しない。行番号は
-`docs/spec/04-requirements.md`（submodule コミット `64364b4bf7e46f91f07d779b2d1c4d14adbd4e48`）時点の
+`docs/spec/archive/04-requirements.pre-behavior.md`（submodule コミット `64364b4bf7e46f91f07d779b2d1c4d14adbd4e48`）時点の
 ものであり、spec 側の実ファイルに適用する際は行位置がずれている可能性がある（内容の一致で対応箇所を
 特定すること）。
 
@@ -333,7 +333,7 @@ spec 側への確定転記は推奨しない。行番号は
 **REQ-11 側の参考注記（案 3。REQ-11 本文の改定は本提案の主対象外）**: ディスパッチ規則が高精度要求時に
 Tensor Core 経路を選択しない方針を利用者へ明示する場合、非 Tensor Core 経路（f32 FMA）は現行の統一
 複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）をそのまま満たすことを注記として付す
-（`docs/spec/04-requirements.md:74` PoC-v2-5 実測記録が根拠）。この注記の具体的な挿入箇所・文言確定は
+（`docs/spec/archive/04-requirements.pre-behavior.md:74` PoC-v2-5 実測記録が根拠）。この注記の具体的な挿入箇所・文言確定は
 spec 側での REQ-11 改定検討に委ねる。
 
 **本リポジトリでの実装は本提案の対象外**: `compare(a: &[f32], b: &[f32])`（`crates/backend-cpu/src/parity.rs:148`）
@@ -344,7 +344,7 @@ spec 側での REQ-11 改定検討に委ねる。
 
 ### 2.1 spec 表と本リポ確定値の対照
 
-`docs/spec/04-requirements.md`（2026-08-05 版、REQ-8 §受け入れ基準 1 の表）の下限値は、本リポジトリの
+`docs/spec/archive/04-requirements.pre-behavior.md`（2026-08-05 版、REQ-8 §受け入れ基準 1 の表）の下限値は、本リポジトリの
 確定記録（`docs/perf/performance-floor-decision.md` §3・§8・§9・§10）と乖離している。出典は
 `performance-floor-decision.md` を用いる（`docs/performance-targets.md` への転記整合は別イシュー #579
 が OPEN で担当中のため、本提案の出典には使わない）。
@@ -363,7 +363,7 @@ spec 側での REQ-11 改定検討に委ねる。
 | Metal f16 対 PyTorch MPS f16 | 最適化後 | 未設定 | **15%（新設）** | §10（#577）で Phase F 実測（実測比率最小値 18.78%、size=4096）を根拠に新設 |
 
 丸め規則（実測比率 10% 以上は 5% 刻み切り下げ、10% 未満は 1% 刻み切り下げ、条件付き追加ステップなしの
-単調規則）は変更しない（`docs/spec/04-requirements.md:172`）。
+単調規則）は変更しない（`docs/spec/archive/04-requirements.pre-behavior.md:172`）。
 
 ### 2.2 CUDA 行の限定条件の継続記載
 

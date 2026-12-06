@@ -1692,7 +1692,7 @@ baseline 非後退方式、他 7 形状は GB10 実機でゼロ fail を確認�
 ### 11.5 承認記録
 
 2026-09-03（JST）ユーザー承認。一次記録はイシュー #1122 の承認記録コメント
-（<https://github.com/Fandhe-AI/fandhe-ai/issues/1122#issuecomment-5514068283>。承認した baseline 行の全値を列挙）。判定方式の正は `docs/spec/04-requirements.md`
+（<https://github.com/Fandhe-AI/fandhe-ai/issues/1122#issuecomment-5514068283>。承認した baseline 行の全値を列挙）。判定方式の正は `docs/spec/archive/04-requirements.pre-behavior.md`
 REQ-2「2026-09-02 追記・Tensor Core 経路の受け入れ判定方式」
 （fandhe-ai-spec PR #63）。先行実装の型は PR #1124
 （`crates/backend-cuda/tests/gemm_wmma_tf32*.rs`・
@@ -2033,7 +2033,7 @@ ceiling は「表示桁最終桁 +1」規約（§4）に従う。`specialized_mm
 
 **承認記録**: 2026-09-04（JST）ユーザー承認。一次記録は PR #1194 の
 コメントおよびイシュー #1161 のコメント（承認した baseline 値は本表と
-一致）。判定方式の正は `docs/spec/04-requirements.md` REQ-2
+一致）。判定方式の正は `docs/spec/archive/04-requirements.pre-behavior.md` REQ-2
 「2026-09-02 追記・Tensor Core 経路の受け入れ判定方式」（fandhe-ai-spec
 PR #63）。実装 PR は #1194（`c48d5fc`）。
 

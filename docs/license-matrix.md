@@ -1,6 +1,7 @@
 # ライセンス可否表（TASK-1.3）
 
-REQ-1（`docs/spec/04-requirements.md:61` のライセンス要件）・`.claude/rules/deps-policy.md`
+REQ-1（`docs/spec/archive/04-requirements.pre-behavior.md:61` のライセンス要件）・
+`.claude/rules/deps-policy.md`
 に基づき、許容依存区分のうち本体 workspace の直接依存として許容する 11 区分（第 1〜8 区分・第 10〜12 区分。第 10 区分 `libc` の直接依存としての実追加は PR #2348、第 11 区分 `ureq` の追加はイシュー #3124、第 12 区分 `libloading` の直接依存化はイシュー #3154）とその推移的依存の可否を記録する（第 9 区分〈ベンチ比較対象〉は 8a・8b・9 節で扱う）。
 `docs/spec/01-brainstorm.md:149-163` の判断軸 a〜e に基づく境界判断も参照する。
 

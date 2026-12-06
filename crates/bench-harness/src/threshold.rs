@@ -8,7 +8,8 @@
 //!
 //! ## 下限表の出典
 //!
-//! `docs/spec/04-requirements.md` REQ-8「バックエンド別・対 PyTorch 性能下限（v2 段階的再設計）」の
+//! `docs/spec/archive/04-requirements.pre-behavior.md` REQ-8「バックエンド別・対 PyTorch 性能下限
+//! （v2 段階的再設計）」の
 //! 下表を転記し、各行のコメントに PoC 出典を併記する。spec 改定時は [`floor_spec`] の定数のみを
 //! 更新すれば追従できる（判定ロジックは不変）。
 //!
@@ -85,7 +86,7 @@ pub enum FloorSpec {
     NotSet { reason: &'static str },
 }
 
-/// REQ-8 段階的下限表（`docs/spec/04-requirements.md` REQ-8）を返す。
+/// REQ-8 段階的下限表（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-8）を返す。
 ///
 /// 丸め規則そのものはこの関数の関心事ではなく、spec 側で丸め規則適用済みの確定値を
 /// そのまま転記する（丸め規則の共通ロジックは TASK-8.2b）。

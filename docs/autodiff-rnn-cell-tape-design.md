@@ -7,7 +7,7 @@
 ## 1. 背景
 
 - 機能ギャップ表 `docs/compat-feature-gap.md` §2.7 の RNN/LSTM/GRU 行は「なし・難度 XL」で、必要物として (a) ゲート演算（sigmoid／tanh は既存）、(b) 時系列ループを既存の動的テープへどう積むかの設計、(c) 3 バックエンド実装、が挙げられている
-- spec 側は 2026-09-12 に REQ-9 を改定し（`docs/spec/04-requirements.md` REQ-9・Fandhe-AI/fandhe-ai-spec#66〈PR #69〉）、RNN／LSTM／GRU を **Tier 2**（長尾。PyTorch／TensorFlow 機能網羅の第 2 段階）に明記した。実装リポ側の `docs/compat-api-scope.md` §1／§2／§5 更新は別イシュー #1591 の管轄で、本設計文書（#1646）記述時点では OPEN だったが、#1647（本実装）時点では **CLOSED（PR #1661）**。ただし §6「承認事項」項目 1 が定める facade 公開面拡張の実装可否判定（正本 spec 側の REQ-9 改定＋実装リポ側の §1／§2／§5 更新＋ユーザー承認の 3 条件）のうち、ユーザー承認は本実装（#1647）時点でも未取得のため、facade 公開面拡張は引き続き実装不可のまま（決定 10・§8「実装記録」参照）
+- spec 側は 2026-09-12 に REQ-9 を改定し（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-9・Fandhe-AI/fandhe-ai-spec#66〈PR #69〉）、RNN／LSTM／GRU を **Tier 2**（長尾。PyTorch／TensorFlow 機能網羅の第 2 段階）に明記した。実装リポ側の `docs/compat-api-scope.md` §1／§2／§5 更新は別イシュー #1591 の管轄で、本設計文書（#1646）記述時点では OPEN だったが、#1647（本実装）時点では **CLOSED（PR #1661）**。ただし §6「承認事項」項目 1 が定める facade 公開面拡張の実装可否判定（正本 spec 側の REQ-9 改定＋実装リポ側の §1／§2／§5 更新＋ユーザー承認の 3 条件）のうち、ユーザー承認は本実装（#1647）時点でも未取得のため、facade 公開面拡張は引き続き実装不可のまま（決定 10・§8「実装記録」参照）
 - 目的: (a)(b) の設計を確定し、判断根拠とともに doc として記録する。tolerance／baseline（数値一致の許容誤差・非後退ベースライン）の変更は対象外
 
 ## 2. 現状のコード事実（`origin/main` `50120e4c`）
@@ -29,7 +29,7 @@
 | facade 公開面は `crates/facade/tests/api_surface.rs` が機械検査する（`pub use` での `Tape`／`BackendOps`／`new_with_ops` の再エクスポート禁止・`pub fn` が `BackendOps` を直接引数に取ることを禁止） | `crates/facade/tests/api_surface.rs:1-145` |
 | `Gradients::get` は未到達ノードで `Ok(None)`・別世代で `Err(TapeMismatch)` | `backward.rs:75-83` |
 | 数値契約: REQ-2 統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満）・FMA 契約（CPU 参照実装は `f32::mul_add`）。正規化統計の f64 アキュムレータ規則（`.claude/rules/coding-rust.md`）はゲート演算の対象外（長軸縮約ではなく GEMM＋elementwise のため） | `.claude/rules/coding-rust.md` |
-| REQ-9 は 2026-09-12 追記で RNN／LSTM／GRU を Tier 2 に明記。個別機能の設計は実装リポの各 issue（Phase 3 #1573）で決定するとしている | `docs/spec/04-requirements.md` REQ-9（2026-09-12 追記） |
+| REQ-9 は 2026-09-12 追記で RNN／LSTM／GRU を Tier 2 に明記。個別機能の設計は実装リポの各 issue（Phase 3 #1573）で決定するとしている | `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9（2026-09-12 追記） |
 | `docs/compat-api-scope.md` §5「範囲拡張の手続き」: facade 公開面の対象範囲拡張は (1) 正本 spec 側の REQ-9 改定、または (2) 本リポのユーザー承認を得た Issue 起票・本文書の更新のいずれかを必須とする | `docs/compat-api-scope.md:347-355` |
 | `Activation` enum は `None`／`Relu` の 2 値（epilogue 融合専用。ゲート活性化とは無関係） | `crates/tensor-core/src/backend_ops.rs:106-111` |
 | 設計文書の先例フォーマット: `docs/autodiff-nograd-leaf-dinput-skip-decision.md`（#1219）。ヘッダ 3 行 → 背景 → 現状のコード事実表 → 契約整理 → 案比較・採用案 → スコープ外 → 承認事項・起票草案 → 引き継ぎ → 出典 | `docs/autodiff-nograd-leaf-dinput-skip-decision.md` |
@@ -241,7 +241,7 @@ h_t = (1 − z_t) ⊙ n_t + z_t ⊙ h_{t-1}
 ## 7. 出典
 
 - `docs/compat-feature-gap.md` §2.7・§4
-- `docs/spec/04-requirements.md` REQ-9（2026-09-12 追記・Tier 2）
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9（2026-09-12 追記・Tier 2）
 - `docs/compat-api-scope.md` §5
 - `docs/autodiff-nograd-leaf-dinput-skip-decision.md`（設計文書フォーマットの先例）
 - `docs/device-resident-update-design.md` §3.3b

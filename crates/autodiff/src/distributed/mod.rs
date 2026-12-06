@@ -6,7 +6,7 @@
 //! facade 公開は #3147（本モジュールは autodiff の内部 API で、サポートする公開面は facade のみ）。
 //!
 //! 設計の正本: `docs/facade-distributed-host-collective-decision.md`（§2〜§7・§13）。
-//! spec: `docs/spec/04-requirements.md` `:386-393`。
+//! spec: `docs/spec/archive/04-requirements.pre-behavior.md` `:386-393`。
 //!
 //! # セキュリティ上の前提
 //!

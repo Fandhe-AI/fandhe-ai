@@ -324,7 +324,7 @@ impl Sequential {
 
 **承認済み（2026-11-23。§13）**。先例（`compat-resident-train-step-decision.md` §6）と同じ形で確認箇所を示す。
 
-- 確認した箇所: `docs/spec/04-requirements.md` の REQ-12（`grep -n "利用者が明示的に融合" docs/spec/04-requirements.md`）、REQ-9 の 2026-08-29 追記（#984）、REQ-9 の対象外（`docs/graph-compile-scope-spec-proposal.md` §4）
+- 確認した箇所: `docs/spec/archive/04-requirements.pre-behavior.md` の REQ-12（`grep -n "利用者が明示的に融合" docs/spec/archive/04-requirements.pre-behavior.md`）、REQ-9 の 2026-08-29 追記（#984）、REQ-9 の対象外（`docs/graph-compile-scope-spec-proposal.md` §4）
 - 結論: **整合する**。根拠:
   1. `fit_on` 系の引数は `Device`・ホストの `Tensor`・`FitConfig`・callbacks・metrics だけ。`BackendOps`・`MemoryOps`・`DeviceBuffer`・`DeviceParamStore`・`ResidentTensor` はシグネチャに出ない
   2. チェーン化・カーネル選択・融合・同期点はすべて内部で自動に決まる。経路を選ぶ引数はない（Tape 経路は不許可）

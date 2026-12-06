@@ -1,7 +1,7 @@
 # `guardrail` CLI（crates/guardrail）のポリシー除外リスト初期設定
 # （TASK-5.1a・イシュー #119、REQ-5）。
 #
-# REQ-5（docs/spec/04-requirements.md:121-136）は、ガードレールの機械判定
+# REQ-5（docs/spec/archive/04-requirements.pre-behavior.md:121-136）は、ガードレールの機械判定
 # （decision.rs の 5 条件評価）では検知できない変更カテゴリ（モデルアーキテクチャ
 # 変更・テスト許容誤差の単独緩和）を、ポリシーとして無条件に人間承認必須と
 # 定義する仕組みを要求する。PoC-3 発見事項 5（G2: 隠れ層次元数変更・G5:
@@ -61,7 +61,7 @@ assertion_patterns = ["assert!", "abs() <", "1e-[0-9]"]
 id = "dependency-change"
 category = "dependency_change"
 description = "許容依存一覧の追加・更新、および依存管理ファイル（Cargo.toml／Cargo.lock・deny.toml・docs/license-matrix.md・.claude/rules/deps-policy.md）への変更"
-rationale = "REQ-5 受け入れ基準3（v2 追加。docs/spec/04-requirements.md:121-136）に対応する REQ-1 の受け皿。依存の追加・更新は AI 自律メンテナンスの自動適用対象外（人間承認必須。.claude/rules/deps-policy.md）であり、機械判定の結果によらず無条件で人間承認へ回す。"
+rationale = "REQ-5 受け入れ基準3（v2 追加。docs/spec/archive/04-requirements.pre-behavior.md:121-136）に対応する REQ-1 の受け皿。依存の追加・更新は AI 自律メンテナンスの自動適用対象外（人間承認必須。.claude/rules/deps-policy.md）であり、機械判定の結果によらず無条件で人間承認へ回す。"
 paths = ["**/Cargo.toml", "**/Cargo.lock", "deny.toml", "docs/license-matrix.md", ".claude/rules/deps-policy.md"]
 action = "human_approval"
 

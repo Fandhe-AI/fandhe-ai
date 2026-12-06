@@ -6,7 +6,7 @@
 
 - ツリー: ルート #2499 → Phase 7 #2841 → **#2858（本記録）**。実装 issue の起票は本記録のマージ後に update-issue-tree で行う（本 issue では起票しない）。
 - 承認根拠は範囲の異なる 2 つの URL を別々に引く。
-  - `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6033824965`（2026-10-07）: #2618 折衷案の **範囲** の承認。語彙 lookup 型の単語／文字レベル変換を対象内、サブワードトークナイザと Unicode 正規化表の自作を対象外とする。spec `docs/spec/04-requirements.md:238`・変更履歴 `:459` の根拠。`:459` は「配置・公開 API の追加は本追記では承認しない」と明記している。
+  - `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6033824965`（2026-10-07）: #2618 折衷案の **範囲** の承認。語彙 lookup 型の単語／文字レベル変換を対象内、サブワードトークナイザと Unicode 正規化表の自作を対象外とする。spec `docs/spec/archive/04-requirements.pre-behavior.md:238`・変更履歴 `:459` の根拠。`:459` は「配置・公開 API の追加は本追記では承認しない」と明記している。
   - `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`（2026-10-08）: 本件で **設計を記録する** 指示。承認範囲は設計と issue 分解の記録まで。同コメントの「保留していた公開を決定記録の形で実装してよい」は Phase 7 の別 issue に及ぶもので、#2858 には及ばない。
 - したがって §5 の配置、§6 の公開形、§7 の判定方式、§11 の issue 分解は **すべて推奨案であり未承認**。承認の代行はしない。
 
@@ -14,7 +14,7 @@
 
 ## 2. 境界（spec を正とする）
 
-正は `docs/spec/04-requirements.md:238`（REQ-9 2026-10-08 追記）。背景は `docs/tokenizer-non-target-spec-proposal.md` §9.2〜§9.7。
+正は `docs/spec/archive/04-requirements.pre-behavior.md:238`（REQ-9 2026-10-08 追記）。背景は `docs/tokenizer-non-target-spec-proposal.md` §9.2〜§9.7。
 
 | 区分 | 項目 | 出典 |
 |---|---|---|
@@ -188,7 +188,7 @@ impl TextVectorization {
 
 ## 14. 出典
 
-- spec: `docs/spec/04-requirements.md:238`・`:459`（サブモジュール `d6a030fa`）
+- spec: `docs/spec/archive/04-requirements.pre-behavior.md:238`・`:459`（サブモジュール `d6a030fa`）
 - `docs/tokenizer-non-target-spec-proposal.md` §9.2〜§9.7、`docs/compat-api-scope.md` §5、`docs/facade-speculative-decoding-batching-design.md`（書式の先例）
 - ソース: §4 の各パス
 - Keras `TextVectorization` の公式ドキュメント（<https://keras.io/api/layers/preprocessing_layers/text/text_vectorization/>）: 本記録の作成では参照できていない。Keras の既定値・index 予約・`max_tokens` の数え方・n-gram の順に関する記述はすべて「要出典確認」であり、断定しない。

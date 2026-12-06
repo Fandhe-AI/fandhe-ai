@@ -183,7 +183,7 @@ impl fandhe_ai::nn::Module for MyBlock {
 - `crates/autodiff/src/nn/{module.rs, container.rs}`
 - `crates/facade/src/{lib.rs, nn/mod.rs, nn/rnn.rs, compat/sequential.rs}`
 - `crates/facade/tests/api_surface.rs`
-- spec REQ-9／REQ-12（`docs/spec/04-requirements.md`）
+- spec REQ-9／REQ-12（`docs/spec/archive/04-requirements.pre-behavior.md`）
 
 ## 12. facade 公開の保留記録（イシュー #2133）
 

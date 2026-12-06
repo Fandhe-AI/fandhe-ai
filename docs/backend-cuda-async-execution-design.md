@@ -504,7 +504,7 @@ poison と fail-closed 恒久化」（T-R2）を対象とする。
 - `crates/backend-cuda/src/nvrtc.rs`（`compile_ptx`・`CudaKernelCacheKey`〈`compute_capability` を含む〉・`load_cache_entry`／`store_cache_entry` ディスクキャッシュ）
 - `docs/cuda-jit-cache-design.md`（「ディスク PTX を実行入力にしない判断」節。イシュー #511 PR #703 codex-review P0 再指摘対応の理由記録）
 - cudarc 0.19.8 `src/nvrtc/safe.rs`（`Ptx` 型が `#[derive(Clone)]` であること）
-- `docs/spec/04-requirements.md` REQ-2（バックエンド間同期方式・FMA 契約）・REQ-8（性能下限・`bench-harness` の計測境界）
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-2（バックエンド間同期方式・FMA 契約）・REQ-8（性能下限・`bench-harness` の計測境界）
 - `docs/device-resident-update-design.md`（#934・同型の設計文書構成・`DeviceParamStore` poisoned 契約）
 
 ## 14. 実装記録（#1352・managed 配置の同期契約差分）

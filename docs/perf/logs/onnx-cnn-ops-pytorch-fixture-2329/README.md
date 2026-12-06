@@ -22,7 +22,7 @@ bit 同一を縮約系の受け入れ条件から外し、REQ-7 事前固定式
 維持）とケースごとの実測上限 baseline への fail-closed 非後退判定を併用
 する方式へ正式移行した（`docs/onnx-pytorch-fixture-reduction-parity-
 judgment-decision.md` が決定記録の正）。`#2185` の受け入れ条件チェック
-ボックスの表現は実装リポ issue 側の記述であり `docs/spec/04-requirements.md`
+ボックスの表現は実装リポ issue 側の記述であり `docs/spec/archive/04-requirements.pre-behavior.md`
 REQ-7 自体は bit 同一を要求していないため、本改定は spec の緩和ではなく
 実装リポ issue の受け入れ条件を spec の定めに整合させる変更である
 （詳細は決定記録 §1）。

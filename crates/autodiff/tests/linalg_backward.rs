@@ -1,5 +1,5 @@
 //! 線形代数（inv／solve／det／qr／cholesky／svd）・matrix_norm の
-//! end-to-end 統合テスト（`docs/spec/04-requirements.md` REQ-9）。
+//! end-to-end 統合テスト（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-9）。
 //!
 //! `backward.rs` と同じ「`Tape`/`Var` を経由する
 //! end-to-end 経路のみを対象とする」方針を踏襲する。`common::naive_ops()`

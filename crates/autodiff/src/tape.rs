@@ -777,8 +777,9 @@ pub(crate) enum Op {
         gates_rzn: Tensor<f32>,
         q: Tensor<f32>,
     },
-    /// 線形代数（親 #1573「Tier 2」・`docs/spec/04-requirements.md` REQ-9・`docs/
-    /// autodiff-linalg-design.md`）。`BackendOps` に対応メソッドがある
+    /// 線形代数（親 #1573「Tier 2」・
+    /// `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9・
+    /// `docs/autodiff-linalg-design.md`）。`BackendOps` に対応メソッドがある
     /// （既定 `Unsupported`）ため融合対象外とし常に実体化済み
     /// （`push_eager`）。`Var::inv` doc の二段フォールバック（バックエンド
     /// 実装 → `Unsupported` のときのみ `eval::linalg::inv`）参照。

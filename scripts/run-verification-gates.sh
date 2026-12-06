@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# AI 自律メンテナンス検証ゲート（`docs/spec/04-requirements.md` の「検証済み AI 自律
-# メンテナンス検証ゲート」節〈前提条件節〉、REQ-1 非機能要件「CI/CD への統合」節
+# AI 自律メンテナンス検証ゲート（`docs/spec/archive/04-requirements.pre-behavior.md` の「検証済み AI
+# 自律メンテナンス検証ゲート」節〈前提条件節〉、REQ-1 非機能要件「CI/CD への統合」節
 # 「REQ-3〜REQ-6 のガードレール（build/test/clippy/bench）は CI 上で自動実行可能な構成と
 # すること」）を実行する単一ソース（TASK-6.1c・docs/spec/05-tasks.md）。
 # 節見出しを一次の参照点とする（行番号は spec 更新で変動しうる）。

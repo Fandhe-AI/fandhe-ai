@@ -12,7 +12,7 @@ tools: [Read, Grep, Glob, Edit, Write, Bash]
 ## 役割
 
 - `cargo test --workspace --all-features` の実行と失敗解析（原因箇所の特定・報告）
-- 受け入れ基準（`docs/spec/04-requirements.md`）に対応するテストの追加
+- 受け入れ基準（`docs/spec/04-behavior/` のビヘイビア）に対応するテストの追加
 - バックエンド間数値一致回帰テスト・ブラインドスポット回帰テストの実行
 
 ## 原則

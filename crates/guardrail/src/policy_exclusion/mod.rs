@@ -1,7 +1,8 @@
 //! ポリシー除外リスト（REQ-5）: 機械判定（[`crate::decision`]）では検知できない変更カテゴリを、
 //! パス／変更内容パターンへの match だけで無条件人間承認へ回す保守的な仕組み。
 //!
-//! 不変条件「除外リストは安全側にしか作用しない」（`docs/spec/04-requirements.md` REQ-5）は、
+//! 不変条件「除外リストは安全側にしか作用しない」
+//! （`docs/spec/archive/04-requirements.pre-behavior.md` REQ-5）は、
 //! `ExclusionEvaluation` が match したルール id を追加するだけで [`crate::decision::Verdict`] を
 //! 上書き・緩和しない設計で担保する。verdict 合成は [`crate::decision::decide`] が担い、本モジュールは
 //! [`ExclusionEvaluation::effective_rule_ids`] でその `exclusion_rule_ids` 引数を構築する。

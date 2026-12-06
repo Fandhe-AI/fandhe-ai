@@ -6,7 +6,7 @@
 ## §0 結論（最初に読む）
 
 - **コード変更なし**（`crates/**`・`Cargo.toml`／`Cargo.lock`・`docs/spec/`・tolerance／baseline・ガードレール閾値は一切変更していない）。
-- 本書は、#2194（`docs/functorch-serving-hub-non-target-spec-proposal.md`・PR #2330）で REQ-9「引き続き対象外」に加えた (1)「利用者向けの汎用 forward-mode AD API・vmap・`torch.func` 相当の合成関数変換」を、**対象内へ戻す方向で見直す**改定提案である（`docs/spec/04-requirements.md:235`、変更履歴 `:436`）。ルート #2499 の目標（PyTorch／TF の置き換え）に対し、「自動微分」行の網羅に必要なため。
+- 本書は、#2194（`docs/functorch-serving-hub-non-target-spec-proposal.md`・PR #2330）で REQ-9「引き続き対象外」に加えた (1)「利用者向けの汎用 forward-mode AD API・vmap・`torch.func` 相当の合成関数変換」を、**対象内へ戻す方向で見直す**改定提案である（`docs/spec/archive/04-requirements.pre-behavior.md:235`、変更履歴 `:436`）。ルート #2499 の目標（PyTorch／TF の置き換え）に対し、「自動微分」行の網羅に必要なため。
 - **spec の「HVP 用途の内部 JVP〈`Tape::backward_create_graph`〉」という呼称は実体と異なる**。`backward_create_graph` は子テープ方式の reverse-over-reverse（VJP を `Var` 演算として子テープへ記録し、さらに `backward` する方式）であり、JVP ではない。forward-over-reverse の JVP は `docs/autodiff-higher-order-grad-decision.md` §4 案 C に**記録されているだけで未実装**。つまり「forward-mode の土台が既にある」前提での見積りはできない（§2・§4）。spec 文案に呼称の訂正を含める（§5）。
 - 推奨は**案 C（段階化）**。段階 1 で、reverse-mode 単一系統を保ったまま「関数型ラッパー（`grad`／`vjp`／`jacrev`／`hessian`／`hvp` 相当）」「double-VJP 法による JVP（実現可能性の検証が条件）」「ループ＋stack 版 vmap」を対象内へ移す。段階 2 の「ネイティブ forward-mode（対象 Op への JVP 規則。resident／fused／非追跡ペイロードの linalg は対象外）」「Op ごとのバッチ規則型 vmap」は対象外に残し、再開条件を明記する。**決定はユーザーに委ねる**（§6）。
 - 規模見積りは本書の推測であり、確定値ではない（§3）。
@@ -128,7 +128,7 @@
 
 ## §9 出典一覧
 
-- `docs/spec/04-requirements.md:235,436`（読むのみ）
+- `docs/spec/archive/04-requirements.pre-behavior.md:235,436`（読むのみ）
 - `docs/functorch-serving-hub-non-target-spec-proposal.md`（#2194。本書で編集しない）
 - `docs/autodiff-higher-order-grad-decision.md` §4・§5・§8・§15
 - `docs/autodiff-graph-optimization-scope-decision.md` §5 区分 C

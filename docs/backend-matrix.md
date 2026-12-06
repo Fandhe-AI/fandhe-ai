@@ -1,7 +1,7 @@
 # バックエンド別ビルド・実行マトリクス（#57・TASK-2.4）
 
 イシュー #57「docs(backend): TASK-2.4 ビルド・実行マトリクスの文書化」（親: TASK-2.4、`docs/spec/05-tasks.md` 112〜117 行）に対応する。
-`docs/spec/04-requirements.md` REQ-2 受け入れ基準「各バックエンドのビルド・実行の可否と詰まりポイントをマトリクスとして文書化すること。v2 ではマシン構成を PoC-v2-5 の実施環境（Apple M4 Max〈CPU・Metal〉・NVIDIA DGX Spark GB10〈CPU・CUDA〉）へ差し替え、v1 の『バックエンド別ビルド・実行マトリクス』を土台としつつ更新すること」を満たすためのドキュメント。
+`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 受け入れ基準「各バックエンドのビルド・実行の可否と詰まりポイントをマトリクスとして文書化すること。v2 ではマシン構成を PoC-v2-5 の実施環境（Apple M4 Max〈CPU・Metal〉・NVIDIA DGX Spark GB10〈CPU・CUDA〉）へ差し替え、v1 の『バックエンド別ビルド・実行マトリクス』を土台としつつ更新すること」を満たすためのドキュメント。
 
 v1 の土台は `docs/spec/03-poc/poc-4-multi-backend/README.md`「バックエンド別ビルド・実行マトリクス」節（Burn 基盤・Apple Silicon Mac 単機）。v2 は REQ-1 全面改定（`burn`・`cubecl`・`ndarray` 禁止）により基盤が完全自作コアへ差し替わっており、マシン構成も PoC-v2-5 実施環境（Apple M4 Max・NVIDIA DGX Spark GB10）へ更新した。前提タスク TASK-2.2（#52・数値一致回帰テスト実装）・TASK-2.3（#56・CUDA 非搭載環境ビルドの CI 検証）はいずれも完了済みであり、本ドキュメントはその成果を集約する。
 
@@ -60,7 +60,7 @@ REQ-2 受け入れ基準が指定する 2 実機に加え、CI（GitHub ホス�
 
 | 項目 | 内容 |
 |------|------|
-| ビルド可否／実行可否 | **対象外**。REQ-2 は本要件の対象に含めないと明記（`docs/spec/04-requirements.md` REQ-2 受け入れ基準「ROCm・Vulkan バックエンドは本要件では対象外とする」）。ROCm は PoC-10 で格上げ判断基準を整理済みの条件付き Won't、Vulkan は未調査 |
+| ビルド可否／実行可否 | **対象外**。REQ-2 は本要件の対象に含めないと明記（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 受け入れ基準「ROCm・Vulkan バックエンドは本要件では対象外とする」）。ROCm は PoC-10 で格上げ判断基準を整理済みの条件付き Won't、Vulkan は未調査 |
 
 ## 4. バックエンド間数値一致の前提条件（REQ-2 (a)(b)(c)）
 
@@ -101,7 +101,7 @@ REQ-2 受け入れ基準が指定する 2 実機に加え、CI（GitHub ホス�
 
 **バックエンド切替は feature フラグなし cfg ベース構成（2 節・[`docs/backend-switching-design.md`](./backend-switching-design.md)）を既定として維持し、新規 `cuda` feature は追加しない。** CUDA サポートはすべてのビルドに無条件で組み込み、CUDA の要否は実行時の動的ロード可否（`cudarc` dynamic-loading）で決まる。
 
-これは REQ-2 が「未検証のまま残る」と明記した残存課題「バックエンド有効化構成（feature 追加の要否を含む）の決定」（`docs/spec/04-requirements.md` REQ-2 受け入れ基準）を、下記 7.2 の実測に基づき解消するものである。
+これは REQ-2 が「未検証のまま残る」と明記した残存課題「バックエンド有効化構成（feature 追加の要否を含む）の決定」（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 受け入れ基準）を、下記 7.2 の実測に基づき解消するものである。
 
 ### 7.2 影響評価（実測値）
 
@@ -130,11 +130,11 @@ REQ-2 受け入れ基準が指定する 2 実機に加え、CI（GitHub ホス�
 
 - 配布形態が変化した場合（例: crates.io への公開、バイナリ配布形態の追加）は、依存クレート数・バイナリサイズの実コストが変わりうるため 7.2 節の実測を再実施する。
 - 7.2 節の実測値が大幅に悪化した場合（例: `cudarc` のメジャーバージョン更新で静的リンク依存が増える等）も同様に再評価する。
-- 再評価は REQ-2 改定（正本 spec リポジトリ側での対応）とセットで行う。REQ-2 残存課題「バックエンド有効化構成の決定」は本節により実装リポ側では解消済みとして扱うが、spec 本文（`docs/spec/04-requirements.md`）側への反映は `docs/spec/` 編集禁止のため本ドキュメントでは行わない。正本側への反映提案は本イシューに対応する PR 本文に記載し、ユーザー判断に委ねる。
+- 再評価は REQ-2 改定（正本 spec リポジトリ側での対応）とセットで行う。REQ-2 残存課題「バックエンド有効化構成の決定」は本節により実装リポ側では解消済みとして扱うが、spec 本文（`docs/spec/archive/04-requirements.pre-behavior.md`）側への反映は `docs/spec/` 編集禁止のため本ドキュメントでは行わない。正本側への反映提案は本イシューに対応する PR 本文に記載し、ユーザー判断に委ねる。
 
 ## 出典一覧
 
-- `docs/spec/04-requirements.md` REQ-2（マルチ GPU バックエンド対応）
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-2（マルチ GPU バックエンド対応）
 - `docs/spec/05-tasks.md` TASK-2.1〜2.5
 - `docs/spec/03-poc/poc-4-multi-backend/README.md`（v1 土台マトリクス）
 - `docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/README.md`・`poc-v2-3-cuda-gemm/README.md`・`poc-v2-5-backend-numeric-parity/README.md`

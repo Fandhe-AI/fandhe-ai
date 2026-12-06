@@ -22,7 +22,7 @@ tools: [Read, Grep, Glob, Edit, Write, Bash]
 - 依存は deps-policy.md の許容依存 12 区分のみ（本体 workspace の直接依存は 第 1〜8・第 10〜12 区分の 11 区分、第 9 区分はベンチ比較対象の独立ハーネス限定）。新規追加はユーザー承認必須
 - shape 検査はバッチ次元を型に載せない（可変バッチ推論と衝突するため。REQ-10）
 - `.claude/rules/coding-rust.md`・`code-comment-style.md` に準拠する
-- 受け入れ基準（`docs/spec/04-requirements.md`）に対応するテストを同一変更に含める
+- 受け入れ基準（`docs/spec/04-behavior/` のビヘイビア。前提・操作・期待）に対応するテストを同一変更に含める
 
 ## 完了時の確認
 

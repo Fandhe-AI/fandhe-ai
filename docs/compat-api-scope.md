@@ -1,8 +1,8 @@
 # compat API 層の対象範囲（TASK-9.2b）
 
 イシュー #96（親: #94 = TASK-9.2、ルート: Phase 4 #71）の成果物。
-REQ-9「Python 慣習寄りの互換 API 層」（`docs/spec/04-requirements.md:222-236`）の
-受け入れ基準のうち「互換 API 層の対象範囲は本フェーズでは初期方針（活性化関数・
+REQ-9「Python 慣習寄りの互換 API 層」（`docs/spec/archive/04-requirements.pre-behavior.md:222-236`）
+の受け入れ基準のうち「互換 API 層の対象範囲は本フェーズでは初期方針（活性化関数・
 基本レイヤーの薄いラッパー）に限定し、全方位の API 網羅は対象外とすること」
 （改定前基準。`04-requirements.md:227`。履歴として保持）を明文化する。TASK-9.2
 の成果物として `docs/compat-api-scope.md` が明示されている
@@ -27,8 +27,8 @@ REQ-9 の 2026-08-29 追記・イシュー #986）
 `facade` クレートが**唯一のサポートされる公開 API 面**である。`tensor-core`／
 `autodiff`／`backend-cpu`／`backend-cuda`／`backend-metal` は内部クレートで
 あり、これらを `facade` を経由せず直接利用することはサポート対象外とする
-（出典: `docs/spec/04-requirements.md:237-238` の 2026-08-08 追記・
-`docs/spec/04-requirements.md:239-241` の 2026-08-29 追記・
+（出典: `docs/spec/archive/04-requirements.pre-behavior.md:237-238` の 2026-08-08 追記・
+`docs/spec/archive/04-requirements.pre-behavior.md:239-241` の 2026-08-29 追記・
 `docs/spec/05-tasks.md:322` TASK-9.4）。
 
 - **本文書が定める対象範囲（1〜2 節）は `fandhe_ai::compat` として提供される
@@ -57,7 +57,7 @@ REQ-9 の 2026-08-29 追記・イシュー #986）
      promotion-decision.md` §4 案 A）。値型・純関数のみで構成され
      `BackendOps` 系の型・注入経路を含まないため REQ-12（利用者向け融合
      制御 API を設けない・任意 `BackendOps` 実装を注入できる公開 API を
-     設けない）と矛盾しない（出典: `docs/spec/04-requirements.md:240`。
+     設けない）と矛盾しない（出典: `docs/spec/archive/04-requirements.pre-behavior.md:240`。
      `clip_grad_value`〈#1753・親 #1631〉が実装済みで追加された
      identifier だが、同 spec 出典自体はまだ追従しておらず古いまま
      （`docs/spec/` は編集しない。§1.3 の #1631 行に実装記録を追記済み）
@@ -80,8 +80,9 @@ REQ-9 の 2026-08-29 追記・イシュー #986）
      `facade::Tape` newtype からの薄い委譲として提供し、`BackendOps`／
      `MemoryOps` は利用者向け公開面へ露出しない。数値一致は REQ-2 の
      バックエンド間統一複合判定（相対誤差 1e-3 未満 または絶対誤差
-     1e-5 未満）・FMA 契約に従う（出典: `docs/spec/
-     04-requirements.md:241`・設計 `docs/device-resident-update-design.md`
+     1e-5 未満）・FMA 契約に従う（出典:
+     `docs/spec/archive/04-requirements.pre-behavior.md:241`・
+     設計 `docs/device-resident-update-design.md`
      〈#951・#1022 追補〉・#955〈parity テスト・ベンチ非後退確認〉）。
      イシュー #1479（`docs/device-resident-update-design.md` 追補：
      #1479）で `Tape::resident_grads_to_host`／`Tape::
@@ -165,7 +166,7 @@ REQ-9 の 2026-08-29 追記・イシュー #986）
 
 ## 1. 対象範囲（in scope）
 
-REQ-9 の受け入れ基準（`docs/spec/04-requirements.md:222-236`）・
+REQ-9 の受け入れ基準（`docs/spec/archive/04-requirements.pre-behavior.md:222-236`）・
 TASK-9.1／TASK-9.2（`docs/spec/05-tasks.md:299-311`）に基づき、以下の
 3 層で定義する。1.1 節は改定前の初期方針に基づく実装済み集合、
 1.2／1.3 節は 2026-09-12 改定（イシュー #1591）で追加された対象範囲で
@@ -770,7 +771,7 @@ Tier 1／Tier 2 再編）は、実装リポ ルート #1570 のユーザー指�
 
 **Tier 2 の量子化・複数 GPU／DDP のゲート**: 両者は正本 spec の除外事項
 「分散学習・量子化の網羅対応」（Won't・条件付き〈量子化 GEMM〉。
-`docs/spec/04-requirements.md:356` の 2026-09-12 注記）に従属する。
+`docs/spec/archive/04-requirements.pre-behavior.md:356` の 2026-09-12 注記）に従属する。
 REQ-9 の 2026-09-12 追記はこの除外事項自体を変更していない。
 **#1627（量子化）は除外事項の格上げ条件（a〜e）の充足と、Phase 4
 要件見直しでの新 REQ 追加のユーザー承認を得るまで実装着手不可**とし、
@@ -1796,11 +1797,11 @@ open トレイト・`dyn` 境界は作らない。
 
 | 出典 | 内容 |
 |------|------|
-| `docs/spec/04-requirements.md:222-236` | REQ-9 概要・受け入れ基準（2026-09-12 改定後）・関連 PoC |
-| `docs/spec/04-requirements.md:227` | REQ-9 改定前基準「全方位の API 網羅は対象外」（履歴として保持） |
-| `docs/spec/04-requirements.md:228-235` | REQ-9 2026-09-12 追記（Tier 1／Tier 2／引き続き対象外・`amax` 勾配分配の扱い） |
-| `docs/spec/04-requirements.md:356` | 除外事項「分散学習・量子化の網羅対応」の 2026-09-12 注記（Tier 2 量子化・DDP の従属関係） |
-| `docs/spec/04-requirements.md:432` | REQ-9 2026-09-12 追記に対応する改定履歴表エントリ（イシュー #66） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:222-236` | REQ-9 概要・受け入れ基準（2026-09-12 改定後）・関連 PoC |
+| `docs/spec/archive/04-requirements.pre-behavior.md:227` | REQ-9 改定前基準「全方位の API 網羅は対象外」（履歴として保持） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:228-235` | REQ-9 2026-09-12 追記（Tier 1／Tier 2／引き続き対象外・`amax` 勾配分配の扱い） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:356` | 除外事項「分散学習・量子化の網羅対応」の 2026-09-12 注記（Tier 2 量子化・DDP の従属関係） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:432` | REQ-9 2026-09-12 追記に対応する改定履歴表エントリ（イシュー #66） |
 | `docs/spec/05-tasks.md:309` | TASK-9.2 の 2026-09-12 追記（対象範囲拡張は実装リポ #1591 以降で扱う旨） |
 | `docs/spec/06-roadmap.md:99` | M3 完了条件の 2026-09-12 追記（対象範囲限定記述への参照注記） |
 | spec リポ `Fandhe-AI/fandhe-ai-spec` PR #69（`c5cf1ed`） | REQ-9 の 2026-09-12 追記（マージ済み） |
@@ -1814,7 +1815,7 @@ open トレイト・`dyn` 境界は作らない。
 | 実装リポ #1627 | Tier 2 量子化。除外事項「分散学習・量子化の網羅対応」に従属し実装着手不可。設計記録は `docs/backend-int8-quantization-decision.md`（段階 0。CLOSED〈PR #1836 で自動 close〉・spec 承認まで凍結・#2991 で追跡） |
 | 実装リポ #1628 | Tier 2 複数 GPU／DDP。同上に従属し設計記録のみ |
 | 実装リポ #1633 | sparse／complex テンソルの非対応の明文化。除外事項に従属しない対象外項目。設計記録は `docs/tensor-core-sparse-complex-decision.md` |
-| `docs/spec/04-requirements.md:233` | REQ-9「引き続き対象外」列挙（sparse／complex テンソルを含む） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:233` | REQ-9「引き続き対象外」列挙（sparse／complex テンソルを含む） |
 | `docs/spec/05-tasks.md:299-311` | TASK-9.1（基本 NN モジュール）・TASK-9.2（compat 再実装・対象範囲明文化） |
 | `docs/spec/03-poc/poc-v2-6-interop/code/rust/src/mlp.rs` | `Mlp::from_safetensors`（自作コア上の薄い互換層の v2 実例） |
 | `docs/public-api-design.md:6,13,556` | compat 層と自作コア素の公開 API の境界記述 |
@@ -1832,9 +1833,9 @@ open トレイト・`dyn` 境界は作らない。
 | `crates/autodiff/src/compat/`（削除済み） | TASK-9.2a（#95）実装・TASK-9.4（#411）で `crates/facade/src/compat/` へ移設 |
 | `crates/facade/src/compat/` | TASK-9.4（#411）移設先の `array`／`Sequential`（現行の compat 公開面） |
 | `crates/autodiff/src/nn/module.rs` | TASK-9.2a（#95）実装済みの共通 `Module` trait（現行も `autodiff` 側に残置） |
-| `docs/spec/04-requirements.md:237-238` | REQ-9 の 2026-08-08 追記（サポート境界の明文化） |
-| `docs/spec/04-requirements.md:239-241` | REQ-9 の 2026-08-29 追記（`optim`・デバイス常駐更新経路を確定入口へ追加） |
-| `docs/spec/04-requirements.md:426` | REQ-9 の 2026-08-29 追記に対応する改定履歴表エントリ |
+| `docs/spec/archive/04-requirements.pre-behavior.md:237-238` | REQ-9 の 2026-08-08 追記（サポート境界の明文化） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:239-241` | REQ-9 の 2026-08-29 追記（`optim`・デバイス常駐更新経路を確定入口へ追加） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:426` | REQ-9 の 2026-08-29 追記に対応する改定履歴表エントリ |
 | `docs/spec/05-tasks.md:322` | TASK-9.4 |
 | `crates/facade/src/optim.rs` | `fandhe_ai::optim` 公開面（#961・PR #972。4 行の `pub use`） |
 | `crates/facade/tests/api_surface.rs` | optim 固有検査（純再エクスポート・昇格元公開面との 1 対 1） |
@@ -2629,7 +2630,7 @@ facade 公開面は追加していない（保留ガード `FunctionalTransforms
 
 論点表の決着（追記（#3100）: 論点 1 はその後選択肢 B で決着。設計記録 §20。以下の「保留継続」から 1 は外れる）: 論点 4 は案 (i) で確定（`KvCache` の公開メソッドは増やさない）／論点 6 は第 1 段階の 3 名に限って承認／論点 1・2・3・5・7・8 は保留継続（サンプリング版・内部状態保持型・padding mask・paged attention 等は公開しない）。保留ガードは公開した名前の分だけ正ガードへ反転し、未承認経路のプローブは残す。本書 1 節の対象範囲表と `docs/compat-feature-gap.md` の判定列は #2934 の適用記録で扱い、本記録では変更していない。
 
-**Phase 8 公開形（テキスト変換。承認依頼 #2896・親 #2895・Phase 8 #2872）**: 語彙 lookup 型テキスト変換（Keras `TextVectorization` 相当）の配置・公開形・判定方式の承認依頼。上の Phase 4 表（行 1〜30）・直前の `S1`〜`S3` とは別系統のため、行ラベルは `T1`〜`T5` とし他の番号空間と混ぜない（Phase 4 表の「行と保留ガードは `*HoldDoctestGuard` と 1 対 1」という前提も、保留ガード未設置のこの 5 行には当てはまらない）。以下は設計記録 `docs/facade-text-vectorization-design.md` §5・§6・§7・§8・§9・§10 の**転記**であり、本節で新しい推奨・tolerance・baseline は作っていない。すべて**未承認**で、承認は実装 Agent が代行しない。承認根拠は範囲の異なる 2 つを別々に引く。ルート #2499 の 2026-10-07 コメント（`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6033824965`）は #2618 折衷案の**範囲**（語彙 lookup 型の単語／文字レベル変換を対象内、サブワードトークナイザと Unicode 正規化表の自作を対象外）だけを承認しており、spec 変更履歴（`docs/spec/04-requirements.md:459`）は「配置・公開 API の追加は承認しない」と明記している。2026-10-08 コメント（`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`）の承認範囲は設計と issue 分解の記録までである。公開（コード・`pub use`・保留ガードの反転）は承認後に別 issue（設計記録 §11 の仮番号 9）で行う。 → 承認（`issuecomment-6067263650` 項 1）と確定した公開形は本ブロック末尾の「承認と公開形の記録（#2936）」と設計記録 §16。
+**Phase 8 公開形（テキスト変換。承認依頼 #2896・親 #2895・Phase 8 #2872）**: 語彙 lookup 型テキスト変換（Keras `TextVectorization` 相当）の配置・公開形・判定方式の承認依頼。上の Phase 4 表（行 1〜30）・直前の `S1`〜`S3` とは別系統のため、行ラベルは `T1`〜`T5` とし他の番号空間と混ぜない（Phase 4 表の「行と保留ガードは `*HoldDoctestGuard` と 1 対 1」という前提も、保留ガード未設置のこの 5 行には当てはまらない）。以下は設計記録 `docs/facade-text-vectorization-design.md` §5・§6・§7・§8・§9・§10 の**転記**であり、本節で新しい推奨・tolerance・baseline は作っていない。すべて**未承認**で、承認は実装 Agent が代行しない。承認根拠は範囲の異なる 2 つを別々に引く。ルート #2499 の 2026-10-07 コメント（`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6033824965`）は #2618 折衷案の**範囲**（語彙 lookup 型の単語／文字レベル変換を対象内、サブワードトークナイザと Unicode 正規化表の自作を対象外）だけを承認しており、spec 変更履歴（`docs/spec/archive/04-requirements.pre-behavior.md:459`）は「配置・公開 API の追加は承認しない」と明記している。2026-10-08 コメント（`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`）の承認範囲は設計と issue 分解の記録までである。公開（コード・`pub use`・保留ガードの反転）は承認後に別 issue（設計記録 §11 の仮番号 9）で行う。 → 承認（`issuecomment-6067263650` 項 1）と確定した公開形は本ブロック末尾の「承認と公開形の記録（#2936）」と設計記録 §16。
 
 | # | 機能（由来） | 公開形（設計記録 §5・§6 の転記・未承認） | 非破壊性 | 保留ガード | 公開先 | 決定記録・承認事項の所在 |
 |---|---|---|---|---|---|---|

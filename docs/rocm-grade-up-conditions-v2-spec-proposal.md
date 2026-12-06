@@ -1,6 +1,6 @@
 # ROCm 格上げ条件表の v2 再定義（(b) 形式 spec 提案文案）と条件 (c) 充足計画（#2128）
 
-基準コミット: `2c28fbbc`（origin/main。#3151 で最新化。#2614 時点は `4be494be`、初版は `e083e609`＝#2125〜#2127 マージ後）。`docs/spec` submodule ポインタは `7534c9c93bd4443bc13b1a6ab91c7a2db4c2e033`（`git ls-tree HEAD docs/spec` で確認。#3275 で更新済み。旧記録は `2e998dd77117814f4af8ed160394ad1d6a8f888a`）。除外事項の ROCm bullet は `docs/spec/04-requirements.md:399`（`grep -n "ROCm バックエンドの正式対応" docs/spec/04-requirements.md` で再確認すること。@`7534c9c` の範囲は、格上げ条件表 `:401-404`・承認時に固定する契約 `:405`・実装リポ側との取り決め `:406`・Could 再評価と不変事項 `:407`、改訂履歴 `:481`。旧記録〈@`2e998dd`〉は bullet 本体 `:367`・範囲 `:365-369`）。submodule 更新で行番号はずれうるため、参照時は再確認すること。
+基準コミット: `2c28fbbc`（origin/main。#3151 で最新化。#2614 時点は `4be494be`、初版は `e083e609`＝#2125〜#2127 マージ後）。`docs/spec` submodule ポインタは `7534c9c93bd4443bc13b1a6ab91c7a2db4c2e033`（`git ls-tree HEAD docs/spec` で確認。#3275 で更新済み。旧記録は `2e998dd77117814f4af8ed160394ad1d6a8f888a`）。除外事項の ROCm bullet は `docs/spec/archive/04-requirements.pre-behavior.md:399`（`grep -n "ROCm バックエンドの正式対応" docs/spec/archive/04-requirements.pre-behavior.md` で再確認すること。@`7534c9c` の範囲は、格上げ条件表 `:401-404`・承認時に固定する契約 `:405`・実装リポ側との取り決め `:406`・Could 再評価と不変事項 `:407`、改訂履歴 `:481`。旧記録〈@`2e998dd`〉は bullet 本体 `:367`・範囲 `:365-369`）。submodule 更新で行番号はずれうるため、参照時は再確認すること。
 
 更新履歴: #2128 で初版 → #2614 で v0.10.0 時点へ最新化（§3b 状況節・§3c 依存方式の推奨・§3d #2129／#2499 との関係を追加し、§5 を 2 段構成化、§6・§8 を整合）。#3151 で所有者判断 D-B（2026-10-11「ROCm は実装へ進める」）と spec 反映（Fandhe-AI/fandhe-ai-spec#86・2026-10-12。段 1 は反映済み）を反映し、§3d・§3e（初期スコープ）・§5・§6・§7・§8・§10 を更新した。承認状態は次のとおりで、事実以上には書かない: D-B は「実装へ進める」承認（`docs/compat-api-scope.md` の #3020 適用記録）／段 1 は spec へ反映済み／HIP FFI 依存方式は #3153 の所有者回答で案 B に確定（区分は第 12 区分。正は `docs/backend-rocm-hip-ffi-decision.md`。依存の実追加は #3154。deps-policy 改定・license-matrix 更新も #3154 の作業として未実施）／クラウド実機は #3152 で条件のみ確定（手配・実測は未実施）／`backend-rocm` の新設は #3154 で扱う（D-B に含まれるという読み。所有者が止める余地を残す）／**Could への格上げは宣言しない（Won't〈条件付き〉のまま）**。段 2（Could→Should）は引き続き将来提案で未承認。旧版（#2128・#2614）の本文のうち推奨・未起票を述べる記述は履歴として残している。
 
@@ -28,7 +28,8 @@
 
 イシュー #2128 の成果物。入力:
 
-- `docs/spec/04-requirements.md:365-369`（除外事項「ROCm バックエンドの正式対応」と格上げ条件表）
+- `docs/spec/archive/04-requirements.pre-behavior.md:365-369`（除外事項「ROCm
+  バックエンドの正式対応」と格上げ条件表）
 - `docs/spec/03-poc/poc-10-rocm-promotion/README.md` §2（調達条件）・§3（検証項目）・§4（判断基準）
 - `docs/backend-abstraction-amd-readiness-decision.md`（§6b #2125・§6c #2126）
 - `docs/rocm-cooperative-hiprtc-unsafe-readiness-decision.md`（#2127。§4 互換性表・§6.3 依存方式・§8 起票案）
@@ -264,7 +265,7 @@ v1 の `burn-rocm`／「CUDA 実測比 70%」／rocWMMA の文言は前提を失
 
 ## §10 出典
 
-- `docs/spec/04-requirements.md@7534c9c:399-407`・`:481`（旧 @`2e998dd:365-369`）、`docs/spec/03-poc/poc-10-rocm-promotion/README.md` §2〜§4
+- `docs/spec/archive/04-requirements.pre-behavior.md@7534c9c:399-407`・`:481`（旧 @`2e998dd:365-369`）、`docs/spec/03-poc/poc-10-rocm-promotion/README.md` §2〜§4
 - Fandhe-AI/fandhe-ai-spec#86、実装リポ #3152・#3153・#3154・#3275、`docs/compat-api-scope.md` の #3020 適用記録（D-B）
 - `docs/backend-abstraction-amd-readiness-decision.md` §6・§6b・§6c
 - `docs/rocm-cooperative-hiprtc-unsafe-readiness-decision.md` §4・§6.3・§8

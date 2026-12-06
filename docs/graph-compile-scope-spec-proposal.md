@@ -1,6 +1,6 @@
 # 汎用グラフコンパイル（torch.compile 相当）の範囲提案と承認依頼（#2615）
 
-基準コミット: `7aab882f`（`origin/main`）。`docs/spec` submodule は本 worktree では未取得のため、spec の行番号はメイン checkout の `docs/spec/04-requirements.md` で確認した値（REQ-9 対象外 `:233`、REQ-12 `:279-289`）。submodule 更新で行番号はずれうるため、参照時は §2 の確認コマンドで再確認すること。
+基準コミット: `7aab882f`（`origin/main`）。`docs/spec` submodule は本 worktree では未取得のため、spec の行番号はメイン checkout の `docs/spec/archive/04-requirements.pre-behavior.md` で確認した値（REQ-9 対象外 `:233`、REQ-12 `:279-289`）。submodule 更新で行番号はずれうるため、参照時は §2 の確認コマンドで再確認すること。
 
 ## §0 結論（最初に読む）
 
@@ -28,7 +28,7 @@
 | H5 | B-4 の `cuGraphExecUpdate_v2` は cudarc の安全 API になく、新規 `unsafe` が必要（未実装） | `sed -n 1,20p crates/backend-cuda/src/graph.rs` |
 | H6 | B-6（Metal encode-only 延長）は #1690・#1912 が REJECT の最新記録 | `docs/backend-metal-command-batching-design.md`・`docs/facade-inference-serving-scope-decision.md` §6 |
 | H7 | facade の既存 opt-in setter は composition root の `AtomicBool` 型。GPU elementwise 融合・推論 capture の setter はない | `grep -n "^pub fn set_" crates/facade/src/lib.rs` |
-| H8 | spec: REQ-9 対象外 `:233`、REQ-12 `:279-289`（2026-08-08 注記・「利用者が明示的に融合を制御する API は提供しない」） | メイン checkout で `grep -n "汎用グラフ JIT" docs/spec/04-requirements.md` |
+| H8 | spec: REQ-9 対象外 `:233`、REQ-12 `:279-289`（2026-08-08 注記・「利用者が明示的に融合を制御する API は提供しない」） | メイン checkout で `grep -n "汎用グラフ JIT" docs/spec/archive/04-requirements.pre-behavior.md` |
 | H9 | スコアボード「推論・サービング」行の fandhe-ai 列に「グラフコンパイルなし」、「固有の仕組み」行に PyTorch `torch.compile／Inductor`・TF `XLA・tf.function グラフ` | `grep -n "グラフコンパイル" docs/perf/logs/framework-compare-0.10.0-remeasure/scoreboard/body_0100.html` |
 | H10 | `docs/compat-api-scope.md` §2 は「汎用 JIT は引き続き対象外・区分 B は承認事項付きの別 issue」と書き、HEAD でも正しい | 同 doc |
 
@@ -156,7 +156,8 @@ Keras 風 `Sequential::compile(optimizer, loss)`（学習設定 API）は別物�
 - `docs/perf/infer-chain-graphcapture-cuda-ab.md`・`docs/inference-chain-single-sync-design.md`
 - `docs/perf/logs/gpu-elementwise-fusion-2085/README.md`・`docs/backend-metal-command-batching-design.md`
 - `docs/perf/logs/framework-compare-0.10.0-remeasure/scoreboard/body_0100.html`
-- `docs/spec/04-requirements.md` REQ-9・REQ-12（メイン checkout で参照。編集しない）
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9・REQ-12（メイン checkout で参照。
+  編集しない）
 
 ## #3115 追補
 

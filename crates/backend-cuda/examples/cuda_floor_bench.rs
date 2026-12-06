@@ -1,7 +1,8 @@
 //! CUDA 最適化後下限（暫定 40%）の再実測バイナリ（TASK-8.3c）。
 //!
 //! REQ-8 の CUDA f32/f16 最適化後下限 40% は、tensor core 実装完了後の実測で再確定する
-//! 暫定値である（`docs/spec/04-requirements.md`・`docs/spec/05-tasks.md` TASK-8.3）。
+//! 暫定値である（`docs/spec/archive/04-requirements.pre-behavior.md`・`docs/spec/05-tasks.md`
+//! TASK-8.3）。
 //! 本バイナリは tiled f32・WMMA(TF32) opt・WMMA f16 opt・`mma.sync` f16 を PoC-v2-3 と同一形状
 //! （M=N=K=512/2048/4096）で再計測し、丸め規則（10% 以上は 5% 刻み・10% 未満は 1% 刻みの切り下げ・条件付き追加ステップなし。
 //! [`bench_harness::rounding::floor_lower_bound`]）を適用した候補下限値を出力する。
@@ -1152,7 +1153,7 @@ mod tests {
         assert_eq!(best_of("a", Some(f64::NAN), "b", Some(f64::INFINITY)), None);
     }
 
-    // `docs/spec/04-requirements.md`「丸め規則の統一（旧 #4 の解消）」節の
+    // `docs/spec/archive/04-requirements.pre-behavior.md`「丸め規則の統一（旧 #4 の解消）」節の
     // 例（10.3%→10%・26.6%→25%・境界 10%→10%）との突合。丸め規則の実装は
     // #158（TASK-8.3d）で `bench_harness::rounding::floor_lower_bound` へ
     // 一本化済みだが、本ファイルからの呼び出し経路でも仕様例との突合が

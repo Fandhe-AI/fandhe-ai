@@ -343,7 +343,7 @@ fn tensor_core_parity_record() {
     // 既知不合格ベースライン許容の非後退判定（`common::parity_baseline::assert_no_parity_regression`）への
     // 置換は行わない（`.claude/rules/coding-rust.md`「バックエンド間数値一致テストの許容誤差を単独で緩和しない」
     // に抵触するため）。TF32 経路が REQ-2 統一複合判定を最小形状から恒常的に満たさない既知状態
-    // （`docs/spec/04-requirements.md` REQ-2）の非後退監視は本ファイルに併設しない: 整列形状（512×512×512）では
+    // （`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2）の非後退監視は本ファイルに併設しない: 整列形状（512×512×512）では
     // `run_wmma_tf32` の 3 段選択が staged 経路を最優先で選ぶため、公開 API 経由では opt 記録値
     // （`ParityPath::WmmaTf32Opt`）に対して staged の結果を判定してしまう。opt カーネル単独の監視は
     // `fandhe_ai_backend_cuda::gemm::tests::wmma_tf32_opt_kernel_parity_does_not_regress`（`src/gemm.rs`。

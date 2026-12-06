@@ -10,9 +10,9 @@
 
 対応する PyTorch 機能: `torch.onnx.load` 相当（ONNX モデルの読み込み・推論実行。逆方向の `torch.onnx.export` は #1653・#1775 の対象）。
 
-`docs/compat-feature-gap.md` §1.9「リポ内非公開（`onnx-interop`。crates.io 非公開・facade から到達不可）」・§2「ONNX import」行（`docs/compat-feature-gap.md:347`）は、`onnx::interp`（22 種のオペをホスト参照実装として持つ推論専用グラフ解釈器。autograd 未接続）が facade から到達不可であることを明記している。一方 spec REQ-7（`docs/spec/04-requirements.md:172-186`）のユーザーストーリー「PyTorch 学習済みモデルを Rust 側へ移行したい」には、現状サポートされる唯一の公開入口である facade から到達できる ONNX 読み込み手段が存在しない。
+`docs/compat-feature-gap.md` §1.9「リポ内非公開（`onnx-interop`。crates.io 非公開・facade から到達不可）」・§2「ONNX import」行（`docs/compat-feature-gap.md:347`）は、`onnx::interp`（22 種のオペをホスト参照実装として持つ推論専用グラフ解釈器。autograd 未接続）が facade から到達不可であることを明記している。一方 spec REQ-7（`docs/spec/archive/04-requirements.pre-behavior.md:172-186`）のユーザーストーリー「PyTorch 学習済みモデルを Rust 側へ移行したい」には、現状サポートされる唯一の公開入口である facade から到達できる ONNX 読み込み手段が存在しない。
 
-spec REQ-9 の 2026-09-12 追記（`docs/spec/04-requirements.md:232`）は Tier 2（長尾）の一覧に「ONNX import 公開／export」を明示列挙している（`docs/compat-api-scope.md:249`）。**DDP（#1628）・量子化（#1627）と異なり、この行には除外事項への従属も格上げ条件表も付いていない**。ONNX import の facade 公開判断は、こうした構造的な足かせがない状態から独立に評価できる。
+spec REQ-9 の 2026-09-12 追記（`docs/spec/archive/04-requirements.pre-behavior.md:232`）は Tier 2（長尾）の一覧に「ONNX import 公開／export」を明示列挙している（`docs/compat-api-scope.md:249`）。**DDP（#1628）・量子化（#1627）と異なり、この行には除外事項への従属も格上げ条件表も付いていない**。ONNX import の facade 公開判断は、こうした構造的な足かせがない状態から独立に評価できる。
 
 `crates/onnx-interop/src/onnx/export.rs`（#1772）冒頭コメントは「facade 公開は #1775（#1652 の判断待ち）」と明記しており、本判断は #1775 の前提でもある（`crates/onnx-interop/src/onnx/export.rs:18-19`）。
 
@@ -66,7 +66,7 @@ REQ-7 の受け入れ判定式（`abs_err/(|ref|+1e-6) <= 1e-3`）は REQ-2 統�
 |---|---|---|---|
 | A: 素の再エクスポート（`fandhe_ai::interop::onnx::{proto, graph, interp}`） | 既存 API をそのまま `pub use` | 不採用 | `prost`（`ModelProto::decode`・`Graph.nodes: Vec<NodeProto>`）と `half::f16`（`Value::F16`）が facade 公開 API へ漏れ、`=x.y.z` 固定下で `prost`／`half` のバンプが facade の SemVer 破壊になる。薄いラッパー原則（`docs/compat-api-scope.md` §3）にも反する |
 | **B: 薄いラッパー型**（`fandhe_ai::interop::onnx::{OnnxModel, OnnxValue, OnnxError}` 相当。`OnnxModel::from_bytes(&[u8])`／`from_path`・`run(feeds) -> outputs`） | `prost`／proto 型を公開面に出さない専用ラッパー | **方針として推奨（現時点では未着手）** | REQ-9 Tier 2 に列挙済み・REQ-7 ユーザーストーリーの唯一のサポート経路になる・`onnx::interp` は `BackendOps` 非依存のため `api_surface.rs` ガード／REQ-12 と無衝突。ただし案 A と同じく §3.1 の publish 前提（onnx-interop の crates.io 公開）が未承認のため**現時点では着手不可** |
-| C: `onnx-interop` のコードを `facade` クレートへ移設 | 依存構造を変えず公開面だけ確保 | 不採用 | REQ-1 の 10 クレート構成（`docs/spec/04-requirements.md:50`）に反する。クレート境界の恣意的な崩しは他クレートへも波及する |
+| C: `onnx-interop` のコードを `facade` クレートへ移設 | 依存構造を変えず公開面だけ確保 | 不採用 | REQ-1 の 10 クレート構成（`docs/spec/archive/04-requirements.pre-behavior.md:50`）に反する。クレート境界の恣意的な崩しは他クレートへも波及する |
 | D: `fandhe-ai-onnx-interop` を facade を経由しない独立の公開面として公開 | facade に一切結線しない第 2 の公開面 | 不採用 | 「facade が唯一のサポートされる公開 API 面」（REQ-9 2026-08-08 追記・`docs/compat-api-scope.md` §0）に反する |
 | E: 段階 0 — 非公開のまま維持し再開条件を記録するのみ | 現状維持 | **現状の確定状態**（B の前提承認が得られるまで） | `site/guides/interop.md` 等の既存記述と整合・既存契約への影響ゼロ |
 
@@ -136,7 +136,7 @@ REQ-7 の受け入れ判定式（`abs_err/(|ref|+1e-6) <= 1e-3`）は REQ-2 統�
 | `crates/facade/tests/api_surface.rs` | REQ-12 公開面ガード（`Tape`／`BackendOps`／`new_with_ops` 非再エクスポート） |
 | `docs/compat-api-scope.md` | Tier 2 一覧（ONNX import 公開／export の除外事項非従属）・§5 適用記録の先例 |
 | `docs/compat-feature-gap.md` | §1.9／§2 の ONNX import ギャップ記述 |
-| `docs/spec/04-requirements.md` | REQ-7・REQ-9（2026-09-12 追記）・REQ-12 |
+| `docs/spec/archive/04-requirements.pre-behavior.md` | REQ-7・REQ-9（2026-09-12 追記）・REQ-12 |
 | `docs/facade-multi-gpu-ddp-decision.md` | 同型の設計判断記録（構成テンプレートの先例） |
 
 ## 11. 追補（イシュー #1963・2026-09-17）: publish 承認取得済み

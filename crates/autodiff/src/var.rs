@@ -6946,7 +6946,7 @@ impl<'t> Var<'t> {
     }
 
     /// `A^{-1}`（`A: [n,n]`）。イシュー #1621・親イシュー #1573
-    /// 「Tier 2: 線形代数」・`docs/spec/04-requirements.md` REQ-9・
+    /// 「Tier 2: 線形代数」・`docs/spec/archive/04-requirements.pre-behavior.md` REQ-9・
     /// `docs/autodiff-linalg-design.md`。
     ///
     /// 検査順序（`mse_loss_with` と同じ規律）: ①shape 検査（rank-2・

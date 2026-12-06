@@ -8,7 +8,7 @@ facade `fandhe_ai::interop::onnx::OnnxModel` は、これまで自前生成 fixt
 のみ検証されており、第三者が公開する実モデルに対する到達性は未立証
 だった。本 issue は [ONNX Model Zoo](https://github.com/onnx/models)
 （`onnx/models`。opset 12 系）の公式モデルを用いた import・実行の到達性
-検証ハーネスと被覆台帳を整備し、REQ-7（`docs/spec/04-requirements.md:
+検証ハーネスと被覆台帳を整備し、REQ-7（`docs/spec/archive/04-requirements.pre-behavior.md:
 172-187`）の第三者 fixture による裏付けを提供する（`04-requirements.md:
 345`「対応オペ範囲の制約」の HEAD 基準の実測更新根拠も兼ねる）。
 

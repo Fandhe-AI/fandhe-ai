@@ -144,7 +144,8 @@
 //! # }
 //! ```
 //!
-//! `fandhe_ai::optim` は REQ-9（正本 spec `docs/spec/04-requirements.md:211-212`）で、
+//! `fandhe_ai::optim` は REQ-9（正本 spec
+//! `docs/spec/archive/04-requirements.pre-behavior.md:211-212`）で、
 //! `tape()`系・`compat` と並ぶ確定入口である（`docs/compat-api-scope.md` §0）。
 //!
 //! **AMP（損失スケーリング）**:
