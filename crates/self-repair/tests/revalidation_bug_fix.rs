@@ -83,10 +83,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 /// への継承（`*.workspace = true`）から切り離し、単独 crate として独立
 /// ビルド可能にする（実装計画 §3.2 手順 2）。
 ///
-/// - `version`/`edition`/`license`/`publish` はルート `Cargo.toml`
+/// - `version`/`edition`/`license`/`repository` はルート `Cargo.toml`
 ///   `[workspace.package]` の実体値へ展開する
-/// - `tensor-core`／`bench-harness`（dev-dependency）への相対 path 依存は、
-///   コピー先では深度が保たれないため実リポジトリへの絶対パスへ書き換える
+/// - `crates/` 相対の path 依存（`../<crate>`。dev-dependency を含む）は、
+///   依存名を列挙せず接頭辞ごと実リポジトリの `crates/` への絶対パスへ書き換える。
+///   コピー先では深度が保たれないため
 /// - `serde`/`serde_json`（dev-dependency）は `[workspace.dependencies]` の
 ///   `=x.y.z` 固定値へ実体化する
 /// - 末尾へ空の `[workspace]` テーブルを追記し、親 workspace の巻き込みから
@@ -94,75 +95,41 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 ///   と同一方針）
 ///
 /// 各置換は `assert_ne!` ガード付きで、実リポジトリ側の `Cargo.toml` 構造が
-/// 変化した場合に fail-fast で検出する。
+/// 変化した場合に fail-fast で検出する。書き換え後に workspace 継承か相対の
+/// path 依存が残れば panic する（[`assert_detached`]）。
 fn detach_autodiff_cargo_toml(sandbox: &Path) {
     let cargo_toml = sandbox.join("Cargo.toml");
     let content = std::fs::read_to_string(&cargo_toml).expect("sandbox Cargo.toml 読み取りに失敗");
 
     let with_package_fields = content
-        // #980: workspace 版数バンプ（0.3.0 → 0.4.0）に追従。tensor-core 側の
-        // 実版（`=0.4.0` 併記）と照合させるための sandbox 用リテラルで、
-        // 依存解決結果には影響しない。
+        // sandbox 用のリテラル。autodiff 自身の版は依存解決に関わらない
+        // （tensor-core 依存の `=x.y.z` は tensor-core 側の版と照合される）。
         .replace("version.workspace = true", "version = \"0.4.0\"")
         .replace("edition.workspace = true", "edition = \"2024\"")
         .replace(
             "license.workspace = true",
             "license = \"MIT OR Apache-2.0\"",
         )
-        .replace("publish.workspace = true", "publish = false");
+        .replace(
+            "repository.workspace = true",
+            "repository = \"https://github.com/Fandhe-AI/fandhe-ai\"",
+        );
     assert_ne!(
         with_package_fields, content,
         "package フィールドの workspace 継承が 1 件も置換されなかった \
          （crates/autodiff/Cargo.toml の記法が変わっていないか確認）"
     );
 
-    let tensor_core_abs = repo_root().join("crates/tensor-core");
-    let bench_harness_abs = repo_root().join("crates/bench-harness");
-    let with_path_deps = with_package_fields
-        .replace(
-            r#"path = "../tensor-core""#,
-            &format!(r#"path = "{}""#, tensor_core_abs.display()),
-        )
-        .replace(
-            r#"path = "../bench-harness""#,
-            &format!(r#"path = "{}""#, bench_harness_abs.display()),
-        );
+    let crates_abs = repo_root().join("crates");
+    let with_path_deps = with_package_fields.replace(
+        RELATIVE_CRATES_PREFIX,
+        &format!(r#"path = "{}/"#, crates_abs.display()),
+    );
     assert_ne!(
         with_path_deps, with_package_fields,
         "path 依存の書き換えが 1 件も適用されなかった \
          （crates/autodiff/Cargo.toml の記法が変わっていないか確認）"
     );
-
-    // TASK-12.1d（#164）: `Tape::new_with_ops(ops)` の破壊的変更（ops 必須化）に伴い、
-    // `bench_workload_source()`（下記）が生成する `src/bin/bench_workload.rs`
-    // は `Tape::new_with_ops(...)` へ渡す `BackendOps` 実装を要する。`autodiff` 自身は
-    // `backend-cpu` へ依存しない（設計上の不変条件）ため、この bin 専用の
-    // 依存として `[dependencies]` セクションへ直接追記する（`[dependencies]`
-    // は `dev-dependencies` と異なり通常の `cargo build --release --bin
-    // bench_workload` でも解決される）。`tensor-core` 行の直後（同じ
-    // `[dependencies]` テーブル内）へ挿入することでテーブル境界を跨がない。
-    let backend_cpu_abs = repo_root().join("crates/backend-cpu");
-    let tensor_core_line = format!(r#"path = "{}""#, tensor_core_abs.display());
-    // rename 後（イシュー #877/#879）は `crates/backend-cpu` の `[package] name` が
-    // `fandhe-ai-backend-cpu` のため、依存キーもそれに追従させる必要がある
-    // （Cargo は依存キーと解決先パッケージ名の不一致を `package = "..."` の
-    // 明示なしには許容しない）。下の `bench_workload_source()` が生成する bin は
-    // `use fandhe_ai_backend_cpu::CpuBackendOps;` でこの依存を参照するため、
-    // 依存キーが旧名 `backend-cpu` のままだとサンドボックス cargo build が
-    // 「no matching package named `backend-cpu`」で失敗する。
-    let with_backend_cpu_dep = with_path_deps.replacen(
-        &tensor_core_line,
-        &format!(
-            "{tensor_core_line}\nfandhe-ai-backend-cpu = {{ path = \"{}\" }}",
-            backend_cpu_abs.display()
-        ),
-        1,
-    );
-    assert_ne!(
-        with_backend_cpu_dep, with_path_deps,
-        "backend-cpu 依存の追記が適用されなかった（tensor-core 行のテキストが変わっていないか確認）"
-    );
-    let with_path_deps = with_backend_cpu_dep;
 
     let with_dev_deps = with_path_deps
         .replace(
@@ -177,7 +144,28 @@ fn detach_autodiff_cargo_toml(sandbox: &Path) {
     );
 
     let detached = format!("{with_dev_deps}\n[workspace]\n");
+    assert_detached(&detached);
     std::fs::write(&cargo_toml, detached).expect("sandbox Cargo.toml 書き換えに失敗");
+}
+
+/// `crates/autodiff/Cargo.toml` が path 依存に使う相対パスの接頭辞（`crates/<crate>` から見た
+/// 兄弟クレート）。
+const RELATIVE_CRATES_PREFIX: &str = r#"path = "../"#;
+
+/// 書き換え後の manifest に、空の `[workspace]` の下では解決できない記述（workspace 継承・
+/// 相対の path 依存）が残っていないことを確かめる。残ると sandbox の `cargo` は manifest の
+/// 読み込みで失敗し、ループ本体を一度も実行しないまま終わる。コメント行は対象外。
+fn assert_detached(manifest: &str) {
+    let leftovers: Vec<&str> = manifest
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| line.contains("workspace = true") || line.contains(RELATIVE_CRATES_PREFIX))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "sandbox Cargo.toml に workspace 継承か相対の path 依存が残っている \
+         （crates/autodiff/Cargo.toml に新しい継承・依存が増えていないか確認）: {leftovers:?}"
+    );
 }
 
 /// 候補 diff 直接実測（TASK-3.2a・#137）向けの決定的ベンチワークロード
@@ -185,6 +173,10 @@ fn detach_autodiff_cargo_toml(sandbox: &Path) {
 /// forward+backward を反復する（`tests/fixtures/feature-addition-leaky-relu/
 /// baseline/src/bin/bench_workload.rs` と同じ計測プロトコル: xorshift64 決定的
 /// 入力・`black_box`・1 プロセス実行あたり 10ms 以上の作業量）。
+///
+/// テープは `Tape::new()`（autodiff 内蔵の naive `BackendOps`）で作る。`backend-cpu` を
+/// 使うと sandbox の autodiff へ具体バックエンドへの依存が入り、autodiff 自身の
+/// `tests/architecture_boundaries.rs`（具体バックエンド非依存の固定）が test ゲートで落ちる。
 fn bench_workload_source() -> &'static str {
     r#"//! 候補 diff 直接実測（TASK-3.2a・イシュー #137）向けの決定的ベンチワークロード。
 //!
@@ -200,7 +192,6 @@ fn bench_workload_source() -> &'static str {
 //! と同一（本ハーネス〈`tests/revalidation_bug_fix.rs`〉が生成する）。
 
 use fandhe_ai_autodiff::Tape;
-use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_tensor_core::Tensor;
 
 const SEED: u64 = 42;
@@ -222,7 +213,7 @@ fn deterministic_inputs(count: usize) -> Vec<f32> {
 fn run_once(inputs: &[f32]) -> f32 {
     let tensor = Tensor::new(inputs.to_vec(), &[inputs.len()])
         .expect("bench_workload: shape とデータ長は一致させている");
-    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+    let tape = Tape::new();
 
     let x = tape.var(&tensor);
     let y = x.relu();
@@ -251,61 +242,63 @@ fn main() {
 "#
 }
 
-/// `var.rs` を行単位で読み込み、`relu` メソッド本体の forward 呼び出し行を
-/// 探す（`pub fn relu(&self)` 宣言の直後という行番号ベースの探索。同一
-/// テキストが `sigmoid` メソッド本体にも存在するため素朴な全文検索は使わない）。
-fn find_relu_forward_line(lines: &[String], forward_call_needle: &str) -> usize {
-    let relu_fn_idx = lines
-        .iter()
-        .position(|line| line.contains("pub fn relu(&self)"))
-        .expect("Var::relu の宣言行が見つかりません（var.rs の構造が変わった可能性）");
-    lines[relu_fn_idx..]
-        .iter()
-        .position(|line| line.contains(forward_call_needle))
-        .map(|offset| relu_fn_idx + offset)
-        .unwrap_or_else(|| {
-            panic!(
-                "Var::relu 本体に想定の forward 呼び出し行が見つかりません \
-                 （探索対象: {forward_call_needle:?}）"
-            )
-        })
+/// `Var::relu` の本体（`crates/autodiff/src/var.rs` の実装そのまま）。`Op::Relu` を遅延追記し、
+/// 値は後で `eval::relu` 相当として実体化される。バグ注入はこの本体全体を置き換える。
+const RELU_BODY: &str = "    pub fn relu(&self) -> Var<'t> {
+        let shape = self.shape();
+        let (id, at_limit) = self.tape.push_lazy(Op::Relu(self.id), shape);
+        if at_limit {
+            let nodes = self.tape.nodes.borrow();
+            materialize_non_fallible(&nodes, self.tape.ops(), id);
+        }
+        Var::from_raw(self.tape, id)
+    }
+";
+
+/// `Var::relu` の forward だけを `forward_eval`（`eval` の関数名）へすり替えた本体。
+/// `Op::Relu` の登録は変えないため、backward は relu の勾配式のまま計算される。
+/// `Var::sigmoid` と同じ即時評価の形にし、遅延経路（`push_lazy`）へ relu 以外の値を
+/// 持ち込まない。
+fn relu_body_with_forward(forward_eval: &str) -> String {
+    format!(
+        "    pub fn relu(&self) -> Var<'t> {{
+        let value = eval::{forward_eval}(&self.value());
+        let id = self.tape.push_eager(Op::Relu(self.id), value);
+        Var::from_raw(self.tape, id)
+    }}
+"
+    )
 }
 
-/// バグ注入: `relu` メソッド本体の forward 呼び出しを `eval::relu` → `eval::sigmoid`
-/// へすり替える（`Op::Relu` の登録自体は変更しない。#140 承認済み題材）。
-/// forward 値は sigmoid 相当になる一方、backward は `Op::Relu` の勾配式のまま
-/// 計算されるため、既知正解値テスト（`crates/autodiff/tests/backward.rs` 等）が
-/// forward 段階で失敗する。
+/// `source` 中にちょうど 1 回現れる `from` を `to` へ置き換える。0 回・複数回は
+/// `var.rs` の構造が想定と変わったとみなして panic する。
+fn replace_relu_body(source: &str, from: &str, to: &str) -> String {
+    let count = source.matches(from).count();
+    assert_eq!(
+        count, 1,
+        "Var::relu の本体が想定どおり 1 回だけ見つからない（{count} 回。var.rs の構造が変わった可能性）"
+    );
+    source.replacen(from, to, 1)
+}
+
+/// バグ注入: `relu` の forward を sigmoid へすり替える（`Op::Relu` の登録自体は変更しない。
+/// #140 承認済み題材）。forward 値は sigmoid 相当になる一方、backward は `Op::Relu` の
+/// 勾配式のまま計算されるため、既知正解値テスト（`crates/autodiff/tests/backward.rs` 等）が
+/// 失敗する。
 fn inject_bug(original: &str) -> String {
-    let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
-    let idx = find_relu_forward_line(&lines, "let value = eval::relu(&self.value());");
-    assert!(
-        lines[idx].contains("eval::relu"),
-        "対象行が想定と異なります: {}",
-        lines[idx]
-    );
-    lines[idx] = lines[idx].replace("eval::relu(&self.value())", "eval::sigmoid(&self.value())");
-    let mut joined = lines.join("\n");
-    joined.push('\n');
-    joined
+    replace_relu_body(original, RELU_BODY, &relu_body_with_forward("sigmoid"))
 }
 
-/// 誤った修正候補（attempt 1）: 注入されたバグ（`eval::sigmoid`）を別の誤り
-/// （`eval::tanh`）に置き換えるだけで、依然として `Op::Relu` の勾配式と forward
-/// 値が一致しない。既知正解値テストは失敗し続けるため検証ゲートで却下される
-/// （PoC-2「修正試行 1: 誤った修正・検証不合格で却下」の写像）。
+/// 誤った修正候補（attempt 1）: 注入されたバグ（sigmoid）を別の誤り（tanh）に置き換える
+/// だけで、依然として `Op::Relu` の勾配式と forward 値が一致しない。既知正解値テストは
+/// 失敗し続けるため検証ゲートで却下される（PoC-2「修正試行 1: 誤った修正・検証不合格で
+/// 却下」の写像）。
 fn wrong_fix_content(injected: &str) -> String {
-    let mut lines: Vec<String> = injected.lines().map(str::to_string).collect();
-    let idx = find_relu_forward_line(&lines, "let value = eval::sigmoid(&self.value());");
-    assert!(
-        lines[idx].contains("eval::sigmoid"),
-        "対象行が想定と異なります（バグ注入後の内容ではない可能性）: {}",
-        lines[idx]
-    );
-    lines[idx] = lines[idx].replace("eval::sigmoid(&self.value())", "eval::tanh(&self.value())");
-    let mut joined = lines.join("\n");
-    joined.push('\n');
-    joined
+    replace_relu_body(
+        injected,
+        &relu_body_with_forward("sigmoid"),
+        &relu_body_with_forward("tanh"),
+    )
 }
 
 /// sandbox 内でのみ完結する `git` コマンドを構築する。`current_dir(sandbox)`
@@ -560,11 +553,15 @@ fn bug_fix_loop_reaches_adopted_with_measured_evidence() {
     let attempts = report_json["attempts"]
         .as_array()
         .expect("attempts は配列のはず");
+    // 試行1は build ゲートを通り、test ゲートのテスト失敗で落ちること（コンパイルエラー・
+    // manifest 読み込み失敗といった別の理由での不合格を通さない）。
     assert!(
-        attempts[0]["outcome"]
-            .as_str()
-            .is_some_and(|s| s.contains("VerificationFailed")),
-        "試行1は既知正解値テスト不合格で検証不合格になるはず（完走判定基準 2 の一部）: {:?}",
+        attempts[0]["outcome"].as_str().is_some_and(|s| {
+            s.contains("VerificationFailed")
+                && s.contains("test が失敗しました")
+                && !s.contains("could not compile")
+        }),
+        "試行1は既知正解値テスト不合格（test ゲート）で検証不合格になるはず（完走判定基準 2 の一部）: {:?}",
         attempts[0]
     );
     assert!(
