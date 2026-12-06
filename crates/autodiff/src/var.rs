@@ -34,10 +34,10 @@ use crate::grad::{
     ArgExtremum, adaptive_avg_pool2d_with_fallback, argext_with_fallback, avg_pool2d_with_fallback,
     batch_norm_infer_with_fallback, batch_norm_train_with_fallback, cast_from_f32_with_fallback,
     concat_with_fallback, conv_transpose2d_with_fallback, conv2d_with_fallback,
-    gather_with_fallback, interpolate_with_fallback, max_pool2d_with_fallback, min_with_fallback,
-    one_hot_with_fallback, pad_with_fallback, scalar_binary_with_fallback,
-    scalar_unary_with_fallback, scatter_with_fallback, sort_with_fallback, topk_with_fallback,
-    unique_with_fallback,
+    embedding_forward_with_fallback, gather_with_fallback, interpolate_with_fallback,
+    max_pool2d_with_fallback, min_with_fallback, one_hot_with_fallback, pad_with_fallback,
+    scalar_binary_with_fallback, scalar_unary_with_fallback, scatter_with_fallback,
+    sort_with_fallback, topk_with_fallback, unique_with_fallback,
 };
 use crate::tape::{NodeId, Op, Tape, materialize_fallible, materialize_non_fallible};
 
@@ -6227,7 +6227,8 @@ impl<'t> Var<'t> {
     /// 検査する [`Self::gather`] と同じ契約。`.claude/rules/security.md` A03）→
     /// ④`index` を `[N, D]`（`N = index.numel()`）へ実体化（`contiguous()` → `reshape([N, 1])` →
     /// `broadcast_to([N, D])` → `contiguous()`。[`Self::index_select`] と同じ zero-copy な view 拡張で最終段のみ実体化）→
-    /// ⑤`self` を層 1（`materialize_fallible`）で実体化 → ⑥`gather_with_fallback` →
+    /// ⑤`self` を層 1（`materialize_fallible`）で実体化 → ⑥`embedding_forward_with_fallback`
+    /// （1 次元 ids で `embedding_forward` を試し、`Unsupported` なら `gather_with_fallback`）→
     /// ⑦戻り shape 検証 → ⑧`push_eager` →
     /// ⑨`index.rank() != 1` のときだけ `index.shape() ++ [D]` へ [`Self::reshape`]。
     pub fn embedding(
@@ -6270,7 +6271,8 @@ impl<'t> Var<'t> {
             .map_err(AutodiffError::Shape)?
             .contiguous();
 
-        let out = self.embedding_core(&index_nd, padding_idx)?;
+        let ids_1d = index_c.reshape(&[n]).map_err(AutodiffError::Shape)?;
+        let out = self.embedding_core(&index_nd, Some(&ids_1d), padding_idx)?;
         if ids_rank == 1 {
             Ok(out)
         } else {
@@ -6326,15 +6328,16 @@ impl<'t> Var<'t> {
                 )));
             }
         }
-        self.embedding_core(index_nd, padding_idx)
+        self.embedding_core(index_nd, None, padding_idx)
     }
 
-    /// [`Self::embedding`] の⑤〜⑧（weight 実体化 → `gather_with_fallback` → 戻り shape 検証 →
+    /// [`Self::embedding`] の⑤〜⑧（weight 実体化 → `embedding_forward_with_fallback` → 戻り shape 検証 →
     /// `push_eager(Op::Embedding)`）。検査済みの `[N, D]` index を前提とし、公開経路と
-    /// [`Self::embedding_expanded_index`] が共有する。
+    /// [`Self::embedding_expanded_index`] が共有する。`ids`（1 次元）は専用経路用で、`None` は gather。
     fn embedding_core(
         &self,
         index_nd: &Tensor<i32>,
+        ids: Option<&Tensor<i32>>,
         padding_idx: Option<usize>,
     ) -> Result<Var<'t>, AutodiffError> {
         let out_shape = vec![index_nd.shape()[0], self.shape()[1]];
@@ -6342,7 +6345,13 @@ impl<'t> Var<'t> {
             let nodes = self.tape.nodes.borrow();
             materialize_fallible(&nodes, self.tape.ops(), self.id)?.clone()
         };
-        let value = gather_with_fallback(self.tape.ops(), &weight_val, 0, index_nd, &out_shape)?;
+        let value = embedding_forward_with_fallback(
+            self.tape.ops(),
+            &weight_val,
+            ids,
+            index_nd,
+            &out_shape,
+        )?;
         if value.shape() != out_shape.as_slice() {
             return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
                 ShapeError::ShapeMismatch {

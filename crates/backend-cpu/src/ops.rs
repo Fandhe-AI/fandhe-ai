@@ -1857,6 +1857,15 @@ impl BackendOps for CpuBackendOps {
         train_chain_parts::residual_add_device_core(a, a_layout, b, b_layout, Some(out)).map(|_| ())
     }
 
+    /// tape の Embedding 順伝播の専用経路（#4897）。本体は `train_chain_parts::embedding_forward_host`。
+    fn embedding_forward(
+        &self,
+        weight: &Tensor<f32>,
+        ids: &Tensor<i32>,
+    ) -> Result<Tensor<f32>, BackendError> {
+        train_chain_parts::embedding_forward_host(weight, ids)
+    }
+
     /// tape の Embedding VJP の専用経路（#4837）。本体は `train_chain_parts::embedding_backward_host`。
     fn embedding_backward(
         &self,
