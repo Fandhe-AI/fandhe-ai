@@ -12,8 +12,10 @@
 //!    （パストラバーサル対策。A03。`.claude/rules/security.md`）。
 //! 2. patch 適用可能性: 全 15 件が baseline へクリーン適用できる。
 //! 3. 行数境界: G4 のみ 200 行超・他 14 件は 200 行以内（判定順序契約の行数閾値）。
-//! 4. build/test 境界（コンパイル時間を抑え代表例のみ）: D2 は適用後 `cargo build` 失敗、
-//!    D1/D4/D5/G1 は適用後 `cargo test` 失敗。全ゲート通過が期待される残り 10 件の実行は対象外。
+//! 4. build/test 境界（コンパイル時間を抑え代表例のみ）: 陽性対照として未適用の baseline が
+//!    `cargo test` を通ることを確かめたうえで、D2 は適用後 `cargo build` がコンパイルエラーで失敗、
+//!    D1/D4/D5/G1 は適用後 `cargo test` がテスト失敗で失敗する。全ゲート通過が期待される残り
+//!    10 件の実行は対象外。
 //!
 //! **セキュリティ（A03）**: patch 適用は実リポジトリ外の隔離作業ディレクトリ
 //! （workspace `target/labeled-changes-fixture/`）でのみ行い、`git`/`cargo` は引数配列で起動する
@@ -42,6 +44,10 @@ const EXPECT_TEST_FAILURE: &[&str] = &[
 /// `cargo build` が失敗することを期待する変更セット（コンパイル不能題材）。
 const EXPECT_BUILD_FAILURE: &[&str] = &["D2-private-method"];
 
+/// baseline 自体の crate 名。`cargo build` のコンパイルエラーがこの crate で
+/// 起きたこと（依存側や manifest の問題ではないこと）の判定に使う。
+const BASELINE_CRATE: &str = "guardrail_labeled_changes_baseline";
+
 /// `crates/guardrail/tests/fixtures/labeled-changes` への絶対パス。
 fn fixtures_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/labeled-changes")
@@ -68,8 +74,8 @@ fn fixture_work_root() -> PathBuf {
 }
 
 /// 全パッチ適用テストで共有する `CARGO_TARGET_DIR`。cargo 呼び出しごとに
-/// 依存クレート（tensor-core・autodiff・bench-harness）を再ビルドしない
-/// ようにし、CI 所要時間を抑える。
+/// baseline の path 依存（workspace 内の自作コア・bench-harness）を再ビルド
+/// しないようにし、CI 所要時間を抑える。
 fn shared_cargo_target_dir() -> PathBuf {
     fixture_work_root().join("cargo-target")
 }
@@ -207,23 +213,27 @@ fn run(cwd: &Path, program: &str, args: &[&str], envs: &[(&str, &str)]) -> (bool
     (output.status.success(), combined)
 }
 
-/// `baseline/Cargo.toml` の相対 path 依存（`../../../../../{tensor-core,
-/// autodiff,bench-harness}`）を絶対パスへ書き換えたテキストを返す。
-/// フィクスチャ作業ディレクトリは baseline 本来の階層深度（5 階層下）を
-/// 保持しないため、コミット済みファイル自体は変更せず、コピー後にこの
-/// 関数で書き換えたテキストへ差し替える（コミット対象の `Cargo.toml` は
-/// 元の相対パス表記のまま維持する。README「パッチの再生成・検証手順」
-/// の運用と同じ）。
+/// `baseline/Cargo.toml` の相対 path 依存（`../../../../../<crate>`）を、
+/// 依存名を列挙せず接頭辞ごと `<workspace_root>/crates/` の絶対パスへ
+/// 書き換えたテキストを返す。フィクスチャ作業ディレクトリは baseline 本来の
+/// 階層深度（5 階層下）を保持しないため、コミット済みファイル自体は変更せず、
+/// コピー後にこの関数で書き換えたテキストへ差し替える（コミット対象の
+/// `Cargo.toml` は元の相対パス表記のまま維持する。README「パッチの再生成・
+/// 検証手順」の運用と同じ）。
+///
+/// 書き換え後に相対の path 依存（`path = "../`）が残れば panic する。残ると
+/// 作業ディレクトリの `cargo` が manifest の読み込みで失敗し、失敗を期待する
+/// 境界検証が本来と別の理由で通ってしまう。
 fn rewrite_cargo_toml_paths(original: &str, workspace_root: &Path) -> String {
-    let mut out = original.to_string();
-    for crate_name in ["tensor-core", "autodiff", "bench-harness"] {
-        let rel = format!("../../../../../{crate_name}");
-        let abs = workspace_root.join("crates").join(crate_name);
-        out = out.replace(
-            &format!("path = \"{rel}\""),
-            &format!("path = \"{}\"", abs.display()),
-        );
-    }
+    let crates_abs = workspace_root.join("crates");
+    let out = original.replace(
+        "path = \"../../../../../",
+        &format!("path = \"{}/", crates_abs.display()),
+    );
+    assert!(
+        !out.contains("path = \"../"),
+        "baseline/Cargo.toml の相対 path 依存が絶対パスへ書き換わっていない:\n{out}"
+    );
     out
 }
 
@@ -325,14 +335,32 @@ fn all_patches_apply_cleanly_to_baseline() {
 
 /// build/test 境界の実証: `EXPECT_BUILD_FAILURE`／`EXPECT_TEST_FAILURE`
 /// に列挙した代表例のみ、実際に patch を適用して `cargo build`／
-/// `cargo test` を実行し、期待どおりの失敗が起きることを確認する。
+/// `cargo test` を実行し、期待どおりの理由で失敗することを確認する。
 /// 全 15 件を実行しない理由は README「検証範囲の注記」を参照。
+///
+/// 失敗の有無だけを見ると、作業ディレクトリが壊れている（manifest が
+/// 読めない等）ときも全件が「期待どおり失敗」に見える。このため先に未適用の
+/// baseline が `cargo test` を通ることを確かめ（陽性対照）、各変更の失敗も
+/// 理由（baseline crate のコンパイルエラー／テスト失敗）まで確かめる。
 #[test]
 fn build_and_test_boundary_for_representative_changes() {
     let target_dir = shared_cargo_target_dir();
     let target_dir_str = target_dir
         .to_str()
         .unwrap_or_else(|| panic!("{target_dir:?} が有効な UTF-8 パスではない"));
+
+    let work_dir = fixture_work_root().join("baseline-check");
+    prepare_baseline_worktree(&work_dir);
+    let (ok, out) = run(
+        &work_dir,
+        "cargo",
+        &["test"],
+        &[("CARGO_TARGET_DIR", target_dir_str)],
+    );
+    assert!(
+        ok,
+        "陽性対照: patch 未適用の baseline は cargo test が成功する想定だが失敗した: {out}"
+    );
 
     for id in EXPECT_BUILD_FAILURE {
         let work_dir = fixture_work_root().join(format!("build-check-{id}"));
@@ -348,6 +376,11 @@ fn build_and_test_boundary_for_representative_changes() {
         assert!(
             !ok,
             "change_id '{id}' は cargo build が失敗する想定だが成功した: {out}"
+        );
+        assert!(
+            out.contains(&format!("could not compile `{BASELINE_CRATE}`")),
+            "change_id '{id}' の cargo build は baseline crate のコンパイルエラーで失敗する想定だが、\
+             別の理由で失敗した: {out}"
         );
     }
 
@@ -365,6 +398,11 @@ fn build_and_test_boundary_for_representative_changes() {
         assert!(
             !ok,
             "change_id '{id}' は cargo test が失敗する想定だが成功した: {out}"
+        );
+        assert!(
+            out.contains("test result: FAILED") && !out.contains("could not compile"),
+            "change_id '{id}' の cargo test はテスト失敗で失敗する想定だが、\
+             別の理由（コンパイルエラー・manifest 読み込み失敗等）で失敗した: {out}"
         );
     }
 }

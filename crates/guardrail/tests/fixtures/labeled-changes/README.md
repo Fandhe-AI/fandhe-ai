@@ -135,7 +135,7 @@ labeled-changes/
 ├── README.md              # 本ファイル
 ├── baseline/               # 判定対象サンドボックス（v2 自作コア上に再構築）
 │   ├── .gitignore
-│   ├── Cargo.toml          # 空 [workspace] で隔離。tensor-core/autodiff への path 依存
+│   ├── Cargo.toml          # 空 [workspace] で隔離。tensor-core/autodiff/backend-cpu（dev: bench-harness）への path 依存
 │   ├── Cargo.lock
 │   ├── src/{lib,main,activations,model,compat,train}.rs
 │   ├── tests/regression.rs
@@ -181,7 +181,7 @@ expected_verdict_after_exclusions = "escalate"                # auto-apply | esc
 ```bash
 # baseline を tempdir にコピーし git リポジトリ化する（Cargo.toml の
 # path 依存は絶対パスへ書き換えるか、シンボリックリンクで
-# tensor-core/autodiff/bench-harness を並べて配置する）
+# tensor-core/autodiff/backend-cpu/bench-harness を並べて配置する）
 cp -r crates/guardrail/tests/fixtures/labeled-changes/baseline /tmp/gr-baseline
 cd /tmp/gr-baseline && git init -q && git add -A && git -c user.email=a@a -c user.name=a commit -q -m baseline
 
