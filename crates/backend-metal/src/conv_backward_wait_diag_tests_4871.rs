@@ -815,17 +815,24 @@ fn run_split_4889(k: usize) {
         .expect("dw gemm");
     }
     ctx.synchronize_with_gpu_timestamps().expect("prep sync");
-    ic.encode_im2col_resident_tracked(
-        &ctx,
-        g_b,
-        &rows,
-        pw.transpose_dims.as_ref().expect("bias あり"),
-        &token,
-    )
-    .expect("transpose im2col");
-    let tb = ctx.synchronize_with_gpu_timestamps().expect("prep sync");
-    let transpose_us = gpu_secs(&tb) * 1e6;
-    assert!(token.take().is_none(), "prep dispatch 失敗");
+    // 転置も他の腕と同じ warmup + 計測回数で反復し、中央値を取る。
+    let mut tr = Vec::new();
+    for i in 0..(WARMUP + ITERS) {
+        ic.encode_im2col_resident_tracked(
+            &ctx,
+            g_b,
+            &rows,
+            pw.transpose_dims.as_ref().expect("bias あり"),
+            &token,
+        )
+        .expect("transpose im2col");
+        let tb = ctx.synchronize_with_gpu_timestamps().expect("prep sync");
+        if i >= WARMUP {
+            tr.push(gpu_secs(&tb));
+        }
+        assert!(token.take().is_none(), "prep dispatch 失敗");
+    }
+    let transpose_us = us(&tr);
 
     let dw_call = pw.dw_reduce();
     let db_call = pw.db_reduce().expect("db");
@@ -872,12 +879,19 @@ fn run_split_4889(k: usize) {
                 "r_db_m2" => one("r_db_m2", &scratch, &[(&rows, db_half)]),
                 "r_db_m4" => one("r_db_m4", &scratch, &[(&rows, db_quarter)]),
                 _ => {
-                    let t = Instant::now();
-                    let a = host_db(g_slice, cout, L, N, 0..cout);
-                    let t1 = t.elapsed().as_secs_f64();
-                    let t = Instant::now();
-                    let b = host_db_par(g_slice, cout, L, N, n_threads);
-                    let t2 = t.elapsed().as_secs_f64();
+                    // 後に走る側はキャッシュが温まるため、単一・並列の順を反復ごとに入れ替える。
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    let (mut t1, mut t2) = (0.0, 0.0);
+                    for single in [i % 2 == 1, i % 2 == 0] {
+                        let t = Instant::now();
+                        if single {
+                            a = host_db(g_slice, cout, L, N, 0..cout);
+                            t1 = t.elapsed().as_secs_f64();
+                        } else {
+                            b = host_db_par(g_slice, cout, L, N, n_threads);
+                            t2 = t.elapsed().as_secs_f64();
+                        }
+                    }
                     assert!(
                         bits_eq_slice(&a, &db_want),
                         "H_DB 単一が本番 db と bit 不一致"
