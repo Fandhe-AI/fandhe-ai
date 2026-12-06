@@ -1,0 +1,61 @@
+イシュー #4918 事前登録規則: Mac mini の Metal で conv 順伝播の常駐経路（#4917）を A/B 測定し、既定を決める
+固定日時: 2026-12-06（計測前に固定。以後、閾値・判定・腕の定義を事後に変えない。変更は別名の規則を計測前に登録する）
+有効化の規則の正本は docs/metal-conv-backward-tape-resident-design.md の「順伝播の tape 結線（#4894）」節（旧 §10 の 1 つ目）。
+本規則はそれを手順へ書き下したもので、内容（比べる形・採用条件・戻し条件）は変えず、マージンも足さない。
+
+[目的]
+  tape の Op::Conv2d 順伝播を常駐経路（bias を (n, g) のバッチ 1 dispatch に融合）へ回すスイッチ
+  CONV_FORWARD_RESIDENT_DEFAULT_ENABLED（既定 false）を、計測結果で決める。
+  計測と記録、および規則に従った既定の値の更新だけを行う。tolerance・baseline・判定式・数値契約は変えない。
+
+[対象]
+  - 機体: Mac mini のみ（sysctl machdep.cpu.brand_string が "Apple M4" に完全一致）。M4 Max は測らない。
+  - 形状（C3）: conv1d 順伝播 N=64・Cin=64・Cout=128・L=256・stride 1・pad k/2・dilation 1・groups 1・bias あり。k ∈ {3, 5, 7}。
+    入力は Xorshift64Star の固定シードで作る（x・w・bias を値から 0.5 を引いて [-0.5, 0.5) に揃える）。
+  - 診断: crates/backend-metal の conv_fwd_resident_ab_diag_tests_4918 の conv_fwd_resident_ab_4918_k{3,5,7}（#[ignore]・cfg(test)）。
+
+[腕]（すべて同じプロセスの中で __set_conv_forward_resident_enabled により切り替える）
+  C0: スイッチ OFF で Var::conv1d(&w, Some(&b), 1, k/2, 1, 1)。現行の合成経路を通る。
+  A : スイッチ ON で同じ呼び出し。常駐経路・bias 融合のバッチ 1 dispatch。
+  B : スイッチ ON で Var::conv1d(&w, None, 1, k/2, 1, 1) を呼び、tape 上で [1, Cout, 1] へ reshape した bias を add する。
+      診断の中だけで組み、本番コードは変えない。B は結果を見て測るか決めないよう、常に測る。
+      判定に使うのは A が採用条件を満たさないときだけ。
+
+[測る量]
+  1 回の Var::conv1d 呼び出し（B は conv1d + reshape + add）の wall 時間（std::time::Instant）。
+  出力の読み戻し（host への contiguous slice の取得）を含める。tape・葉の作成は計時の外。
+  C0 は同期点が複数あるため GPU 時間は比較に使わない。反復ごとに新しい Tape を計時の外で作り、ノードを溜めない。
+
+[手順]
+  - 1 round は k ごとに別プロセス 1 回。プロセスの中では warmup 10 のあと計測 60 反復。
+  - 各反復で腕を C0 → A → B の順に回す。偶数 round は逆順（B → A → C0。CONVFWD_4918_REVERSE=1）。
+  - 5 round。round ごとの中央値の、round 間の中央値を代表値（中央値の中央値）とする。round 中央値の min-max を併記する。
+  - 計測は Spotlight（mds_stores・mdworker_shared）の合計 %CPU が 5% 未満に収まってから始める（上限 20 分）。
+  - 各 round の前後に scripts/bench/framework-compare/ps_gate_c3_4833.sh を通す。ほかのジョブに当たったら止めず kill せず、
+    中断して「未計測」と報告する。展開先は .noindex ディレクトリ。
+
+[hard 条件]（1 つでも外れたら INVALID。既定は変えない。数値は採らず、推定で穴を埋めない）
+  1. 機体同定。.rev-stamp が dirty=0 で、env_info の rule_sha256 が本ファイルの sha256 と一致する。
+  2. 5 round すべてで k ごとに 3 腕 × 60 行がそろい、全 round で ps ゲートを通る。
+  3. 経路の証拠: k ごとに conv2d_forward_resident_unchecked が Some を返し、同じ形の
+     plan_conv2d_forward_device(..).bias_batch() が Some になる（A が従来経路と同じ A/A になっていないこと）。
+  4. 全出力が有限。
+
+[bit 一致]
+  全反復で、A の出力が C0 の出力と to_bits で一致する（NaN はクラス一致）。B も同じ基準で C0 と比べる。
+  A が bit 不一致なら A は採用しない。tolerance は緩めず、所有者へ報告する。
+
+[判定]（k ごとに中央値の中央値で比べる。「速い」は差の大きさを問わず値が小さいこと）
+  1. ADOPT: 3 つの k すべてで A < C0、かつ A が全反復で bit 一致。CONV_FORWARD_RESIDENT_DEFAULT_ENABLED を true にする。
+  2. RETURN_TO_OWNER: 1 に当たらず、3 つの k すべてで B < C0、かつ B が全反復で bit 一致。
+     既定は false のまま、所有者の判断待ちとして記録する。
+  3. KEEP: それ以外。既定は false のまま、結果だけを記録する。
+  hard 条件が外れたときは INVALID（上記）。
+
+[1 step の時間]
+  ADOPT のときだけ、C3 学習の 1 step（Metal）を切り替え前後で測り記録する（手順は train-step/PROCEDURE.txt を計測前に固定）。
+  記録のためだけで、上の判定には使わない。step が遅くなっていても規則は変えず、事実を記録して所有者判断の事項として報告する。
+
+[限界]
+  1 機体・孤立実行。本規則は順伝播の時間のみを測り、A で tape の saved_col が None になる影響（逆伝播側の再計算）は含まない。
+  結果は 2026-12-06 時点の Mac mini（Apple M4）のものに限る。
