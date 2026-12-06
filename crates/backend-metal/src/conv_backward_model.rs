@@ -1,6 +1,7 @@
 //! 常駐チェーンの Conv2d backward（`BackendOps::conv2d_backward_weight_device_tracked`・
 //! `conv2d_backward_input_device_tracked` の Metal 実装）が積む dispatch 列を、GPU に触れずに決める
-//! 純関数モデル。新しいシェーダーは作らず既存カーネルだけを使う。数値の基準は同一デバイスの Tape 経路
+//! 純関数モデル。dW・dX の GEMM は `(n, g)` ごとの dispatch（`*_call`）か、バッチ軸を grid の z に載せた
+//! 1 dispatch（`*_batch`。`gemm_tiled_strided_batched`）で積む。両者の各要素の FMA 順は同一。数値の基準は同一デバイスの Tape 経路
 //! （`autodiff::grad` の `Op::Conv2d` VJP）。
 //!
 //! - 呼び出し: `ops.rs::MetalBackendOps::conv2d_backward_{weight,input}_device_impl`（macOS 限定）が最初の
@@ -24,6 +25,7 @@ use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{Conv2dParams, ShapeError, conv2d_out_shape, im2col_out_shape};
 
 use crate::conv_forward_model::{StridedGemmCall, ViewSpec};
+use crate::gemm_batch_model::{BatchStrides, StridedBatchedGemmCall};
 use crate::im2col_model::{self, Im2colDims, Im2colPrepareError};
 use crate::layout::MatrixLayout;
 
@@ -261,6 +263,38 @@ impl ConvBackwardWeightPlan {
         }
     }
 
+    /// dW の GEMM 全体を 1 dispatch で積む引数（`dw_call(i)` の `(n, g)` 全件と同じ offset 写像）。
+    /// stride が `u32` を超えるなど検査に通らないときは `None`（呼び出し側は `dw_call` のループへ落ちる）。
+    pub fn dw_batch(&self) -> Option<StridedBatchedGemmCall> {
+        if self.dw_call_count() == 0 {
+            return None;
+        }
+        let c0 = self.dw_call(0);
+        let mn = self.cout_g.checked_mul(self.k_g)?;
+        let batch = BatchStrides {
+            count_n: self.n_batch,
+            groups: self.groups,
+            a_sn: self.cout.checked_mul(self.p)?,
+            a_sg: self.cout_g.checked_mul(self.p)?,
+            b_sn: self.groups.checked_mul(self.k_g)?.checked_mul(self.p)?,
+            b_sg: self.k_g.checked_mul(self.p)?,
+            c_sn: self.groups.checked_mul(mn)?,
+            c_sg: mn,
+        };
+        batch.check(c0.m, c0.n).ok()?;
+        Some(StridedBatchedGemmCall {
+            a_offset: c0.a_offset,
+            a_layout: c0.a_layout,
+            b_offset: c0.b_offset,
+            b_layout: c0.b_layout,
+            c_offset: c0.c_offset,
+            m: c0.m,
+            n: c0.n,
+            k: c0.k,
+            batch,
+        })
+    }
+
     /// dW の N 軸縮約（入力 = `dw_full`・出力 = `grad[dw_offset..+numel(W)]`）。
     pub fn dw_reduce(&self) -> ReduceCall {
         ReduceCall {
@@ -404,6 +438,37 @@ impl ConvBackwardInputPlan {
             n: self.p,
             k: self.cout_g,
         }
+    }
+
+    /// dX の GEMM 全体を 1 dispatch で積む引数（`call(i)` の `(n, g)` 全件と同じ offset 写像。A は n に依存しない）。
+    /// 検査に通らないときは `None`（呼び出し側は `call` のループへ落ちる）。
+    pub fn batch(&self) -> Option<StridedBatchedGemmCall> {
+        if self.call_count() == 0 {
+            return None;
+        }
+        let c0 = self.call(0);
+        let batch = BatchStrides {
+            count_n: self.n_batch,
+            groups: self.groups,
+            a_sn: 0,
+            a_sg: self.cout_g.checked_mul(self.k_g)?,
+            b_sn: self.cout.checked_mul(self.p)?,
+            b_sg: self.cout_g.checked_mul(self.p)?,
+            c_sn: self.groups.checked_mul(self.k_g)?.checked_mul(self.p)?,
+            c_sg: self.k_g.checked_mul(self.p)?,
+        };
+        batch.check(c0.m, c0.n).ok()?;
+        Some(StridedBatchedGemmCall {
+            a_offset: c0.a_offset,
+            a_layout: c0.a_layout,
+            b_offset: c0.b_offset,
+            b_layout: c0.b_layout,
+            c_offset: c0.c_offset,
+            m: c0.m,
+            n: c0.n,
+            k: c0.k,
+            batch,
+        })
     }
 }
 
@@ -727,6 +792,68 @@ mod tests {
             assert!(db.g_offset + required_span(&db.layout).unwrap() <= plan.rows_numel);
             assert_eq!(db.layout.rows * db.layout.cols, plan.rows_numel);
         }
+    }
+
+    /// バッチ版の offset 写像（`base + n * *_sn + g * *_sg`）が、全 `(n, g)` で GEMM ごとの `*_call(i)` と一致する
+    /// （GPU の検証ではなく写像の検証）。
+    fn assert_batch_matches(
+        b: &StridedBatchedGemmCall,
+        calls: impl Iterator<Item = StridedGemmCall>,
+        groups: usize,
+    ) {
+        let bs = b.batch;
+        assert_eq!(bs.groups, groups);
+        let mut count = 0;
+        for (i, c) in calls.enumerate() {
+            let (n, g) = (i / groups, i % groups);
+            assert_eq!(c.a_offset, b.a_offset + n * bs.a_sn + g * bs.a_sg, "a {i}");
+            assert_eq!(c.b_offset, b.b_offset + n * bs.b_sn + g * bs.b_sg, "b {i}");
+            assert_eq!(c.c_offset, b.c_offset + n * bs.c_sn + g * bs.c_sg, "c {i}");
+            assert_eq!((c.a_layout, c.b_layout), (b.a_layout, b.b_layout));
+            assert_eq!((c.m, c.n, c.k), (b.m, b.n, b.k));
+            count += 1;
+        }
+        assert_eq!(count, bs.count_n * bs.groups);
+    }
+
+    #[test]
+    fn batch_mapping_matches_per_call_mapping() {
+        for c in cases() {
+            let plan = weight_plan(&c, false, 0);
+            let b = plan.dw_batch().unwrap();
+            assert_batch_matches(
+                &b,
+                (0..plan.dw_call_count()).map(|i| plan.dw_call(i)),
+                plan.groups,
+            );
+            let os = out_shape(&c);
+            let gn: usize = os.iter().product();
+            let wn: usize = c.w.iter().product();
+            for (w_off, g_off) in [(0, 0), (3, 5)] {
+                let plan = plan_conv2d_backward_input_device(
+                    view(&c.w, w_off, w_off + wn + 1),
+                    view(&os, g_off, g_off + gn + 2),
+                    &c.x,
+                    &c.p,
+                )
+                .unwrap();
+                let b = plan.batch().unwrap();
+                assert_batch_matches(
+                    &b,
+                    (0..plan.call_count()).map(|i| plan.call(i)),
+                    plan.groups,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_is_none_when_strides_exceed_u32() {
+        let c = &cases()[0];
+        let mut plan = weight_plan(c, false, 0);
+        assert!(plan.dw_batch().is_some());
+        plan.p = u32::MAX as usize;
+        assert!(plan.dw_batch().is_none());
     }
 
     /// dX の dispatch 列（TN の GEMM → col2im の soft-f64 逐次和）が、Tape の合成
