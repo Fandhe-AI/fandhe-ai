@@ -46,7 +46,16 @@ def t(c0, a, b):
     return {k: {"C0": c0, "A": a, "B": b} for k in s.KS}
 
 
+def times_with(c0):
+    return t(c0, 80.0, 90.0)
+
+
 class Decide(unittest.TestCase):
+    def test_nonfinite_wall_us_invalid(self):
+        for bad in ("Infinity", "1e999"):
+            lines = [ln.replace('"wall_us":100.0', f'"wall_us":{bad}', 1) for ln in build(times_with(100.0))]
+            self.assertEqual(run(lines), "INVALID", bad)
+
     def test_adopt(self):
         self.assertEqual(run(build(t(100.0, 80.0, 90.0))), "ADOPT")
 
@@ -79,13 +88,23 @@ class Decide(unittest.TestCase):
 
 
 class Meta(unittest.TestCase):
+    def _valid_env(self, d):
+        e, r = os.path.join(d, "e"), os.path.join(d, "r")
+        with open(r, "w", encoding="utf-8") as f:
+            f.write("x")
+        with open(e, "w", encoding="utf-8") as f:
+            f.write(f"rule_sha256={s.sha256_of(r)}\ncpu_brand=Apple M4\n")
+        return e, r
+
     def test_skipped_nonempty_invalid(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "skip.log")
             with open(p, "w", encoding="utf-8") as f:
                 f.write("round1: gate\n")
-            with self.assertRaises(s.Invalid):
-                s.check_meta(None, None, p)  # 必須引数欠落でも Invalid
+            e, r = self._valid_env(d)
+            with self.assertRaises(s.Invalid) as cm:
+                s.check_meta(e, r, p)
+            self.assertIn("skipped", str(cm.exception))
 
     def test_rule_sha_mismatch_invalid(self):
         with tempfile.TemporaryDirectory() as d:
@@ -94,8 +113,12 @@ class Meta(unittest.TestCase):
                 f.write("x")
             with open(e, "w", encoding="utf-8") as f:
                 f.write("rule_sha256=deadbeef\ncpu_brand=Apple M4\n")
-            with self.assertRaises(s.Invalid):
-                s.check_meta(e, r, None)
+            k = os.path.join(d, "k")
+            with open(k, "w", encoding="utf-8") as f:
+                f.write("")
+            with self.assertRaises(s.Invalid) as cm:
+                s.check_meta(e, r, k)
+            self.assertIn("rule_sha256", str(cm.exception))
 
     def test_missing_meta_invalid(self):
         for args in [(None, None, None), ("e", None, "s"), ("e", "r", None)]:

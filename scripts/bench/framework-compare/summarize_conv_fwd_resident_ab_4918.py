@@ -9,6 +9,7 @@
 """
 import hashlib
 import json
+import math
 import statistics
 import sys
 
@@ -69,7 +70,7 @@ def check_rows(k, rnd, header, rows):
             if r.get("round_reverse") != want_rev or not isinstance(r.get("bit_equal"), bool):
                 raise Invalid(f"k={k} round{rnd} arm={arm}: 行の値が不正")
             us = r.get("wall_us")
-            if isinstance(us, bool) or not isinstance(us, (int, float)) or not us > 0:
+            if isinstance(us, bool) or not isinstance(us, (int, float)) or not math.isfinite(us) or not us > 0:
                 raise Invalid(f"k={k} round{rnd} arm={arm}: wall_us が不正")
         out[arm] = (statistics.median(r["wall_us"] for r in rs), all(r["bit_equal"] for r in rs))
     return out
