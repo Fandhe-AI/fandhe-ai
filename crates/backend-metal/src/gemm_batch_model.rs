@@ -114,7 +114,9 @@ impl BatchStrides {
             )));
         }
         if self.count_n > 1 {
-            let span = (self.groups - 1)
+            let span = self
+                .groups
+                .saturating_sub(1)
                 .checked_mul(self.c_sg)
                 .and_then(|x| x.checked_add(mn))
                 .ok_or(BatchError(OVERFLOW.into()))?;
@@ -204,6 +206,9 @@ mod tests {
         one.count_n = 1;
         one.c_sn = 0;
         one.check(3, 4).unwrap();
+        let mut empty = s;
+        empty.groups = 0;
+        let _ = empty.check(3, 4);
     }
 
     #[test]
