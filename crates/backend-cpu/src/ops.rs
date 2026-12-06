@@ -34,9 +34,9 @@ use fandhe_ai_tensor_core::{
 use crate::batch_norm;
 use crate::gemm_blis::prepack::{PrepackSource, RESIDENT_W_PREPACK_ENABLED};
 use crate::gemm_blis::{
-    GemmTranspose, batch_parallel_serial_eligible, gemm_blis_bias_act_parallel,
-    gemm_blis_bias_act_parallel_prepacked, gemm_blis_parallel, gemm_blis_parallel_nt,
-    gemm_blis_parallel_tn, gemm_blis_serial_with_transpose,
+    GemmTranspose, gemm_blis_bias_act_parallel, gemm_blis_bias_act_parallel_prepacked,
+    gemm_blis_parallel, gemm_blis_parallel_nt, gemm_blis_parallel_tn,
+    gemm_blis_serial_with_transpose,
 };
 use crate::kl_div;
 use crate::layer_norm;
@@ -363,29 +363,67 @@ pub(crate) enum BatchGemmStrategy {
 /// x86_64 掃引で 256^3 以下は概ね 1.3 倍以上速く、512^3 は B>=16 で 1 倍前後のため除外する。
 const BATCH_PARALLEL_MAX_MNK: usize = 1 << 24;
 
+/// 並列版が SME を選ぶ形をバッチ並列にするときの、ワーカー数あたりの最小バッチ数。
+/// 根拠: `docs/perf/logs/gemm-batched-strategy-c3-4899/`（C3 dX の 2 形で約 1.19 ms/回短縮）。
+/// SME 領域の格子測定による確定は未実施（`docs/perf/train-c3-step-breakdown.md` 参照）。
+const BATCH_PARALLEL_SME_MIN_BATCH_PER_THREAD: usize = 1;
+
+/// SME 選択形をバッチ並列にする仕事量 `m*n*k` の上限（初期値は非 SME と同じ境界）。
+const BATCH_PARALLEL_SME_MAX_MNK: usize = 1 << 24;
+
 /// 経路選択（純関数）。バッチ数がワーカー数以上で 1 GEMM が小さい形だけバッチ並列にする。
-/// K 方向の縮約順はどちらも同じで、変わるのは M・N の分け方だけ。
+/// K 方向の縮約順はどちらも同じで、変わるのは M・N の分け方だけ（SME 形は直列側が NEON に
+/// なるが、SME 契約上 K 昇順の逐次 FMA で bit 一致する）。m=64 専用経路の形は従来経路に残す。
+fn choose_batch_strategy_for(
+    batch_len: usize,
+    (m, k, n): (usize, usize, usize),
+    num_threads: usize,
+    transposes: (bool, bool),
+    sme_selected: bool,
+    thin_selected: bool,
+) -> BatchGemmStrategy {
+    let work = m.saturating_mul(n).saturating_mul(k);
+    if transposes == (true, true) || thin_selected {
+        return BatchGemmStrategy::PerGemmParallel;
+    }
+    let (min_batch, max_work) = if sme_selected {
+        (
+            num_threads
+                .saturating_mul(BATCH_PARALLEL_SME_MIN_BATCH_PER_THREAD)
+                .max(2),
+            BATCH_PARALLEL_SME_MAX_MNK,
+        )
+    } else {
+        (num_threads.max(2), BATCH_PARALLEL_MAX_MNK)
+    };
+    if batch_len >= min_batch && work <= max_work {
+        BatchGemmStrategy::BatchParallel
+    } else {
+        BatchGemmStrategy::PerGemmParallel
+    }
+}
+
+/// [`choose_batch_strategy_for`] へ本番のカーネル選択を渡す。
 fn choose_batch_strategy(
     batch_len: usize,
     (m, k, n): (usize, usize, usize),
     num_threads: usize,
     transposes: (bool, bool),
 ) -> BatchGemmStrategy {
-    let work = m.saturating_mul(n).saturating_mul(k);
     let transpose = match transposes {
         (false, false) => GemmTranspose::Nn,
         (true, false) => GemmTranspose::Tn,
         (false, true) => GemmTranspose::Nt,
         (true, true) => return BatchGemmStrategy::PerGemmParallel,
     };
-    if batch_len >= num_threads.max(2)
-        && work <= BATCH_PARALLEL_MAX_MNK
-        && batch_parallel_serial_eligible(m, n, k, transpose)
-    {
-        BatchGemmStrategy::BatchParallel
-    } else {
-        BatchGemmStrategy::PerGemmParallel
-    }
+    choose_batch_strategy_for(
+        batch_len,
+        (m, k, n),
+        num_threads,
+        transposes,
+        crate::gemm_blis::production_sme_selected(m, n, k),
+        crate::gemm_blis::thin_m64_selected(m, n, k, transpose),
+    )
 }
 
 /// `a`・`b`（batch 軸は出力 batch 軸へ broadcast 可）の各バッチを `out`（ゼロ初期化済み・`B*m*n`）へ書く。
@@ -6061,13 +6099,35 @@ mod batch_strategy_tests {
     use super::*;
     use std::time::Instant;
 
-    /// 本番 SME が選ばれる形（256^3 等）は、SME 有効機で直列化せず並列経路へ戻る。
-    #[cfg(target_arch = "aarch64")]
+    /// SME 選択形でも、境界内なら自動の戦略はバッチ並列（C3 dX の 2 形を含む。#4919）。
     #[test]
-    fn serial_ineligible_when_production_sme_selected() {
-        for t in [GemmTranspose::Nn, GemmTranspose::Tn, GemmTranspose::Nt] {
-            let sme = crate::gemm_blis::sme_kernel_selected_for_shape(256, 256, 256);
-            assert_eq!(batch_parallel_serial_eligible(256, 256, 256, t), !sme);
+    fn sme_selected_shapes_go_batch_parallel_within_bounds() {
+        use BatchGemmStrategy::*;
+        let tn = (true, false);
+        for threads in [8usize, 10] {
+            for shape in [(320, 128, 256), (448, 128, 256)] {
+                assert_eq!(
+                    choose_batch_strategy_for(64, shape, threads, tn, true, false),
+                    BatchParallel
+                );
+            }
+            // バッチ数がワーカー数未満・仕事量が上限超過・m=64 専用経路・TT は従来経路。
+            assert_eq!(
+                choose_batch_strategy_for(threads - 1, (320, 128, 256), threads, tn, true, false),
+                PerGemmParallel
+            );
+            assert_eq!(
+                choose_batch_strategy_for(64, (512, 512, 512), threads, tn, true, false),
+                PerGemmParallel
+            );
+            assert_eq!(
+                choose_batch_strategy_for(64, (320, 128, 256), threads, tn, true, true),
+                PerGemmParallel
+            );
+            assert_eq!(
+                choose_batch_strategy_for(64, (320, 128, 256), threads, (true, true), true, false),
+                PerGemmParallel
+            );
         }
     }
 
@@ -6266,3 +6326,8 @@ mod batch_strategy_tests {
 #[cfg(test)]
 #[path = "ops_batch_strategy_c3_diag_tests.rs"]
 mod batch_strategy_c3_diag;
+
+// SME 選択形で戦略を替えても出力が bit 一致することの確認（イシュー #4919）。
+#[cfg(test)]
+#[path = "ops_batch_strategy_sme_bitexact_tests.rs"]
+mod batch_strategy_sme_bitexact;
