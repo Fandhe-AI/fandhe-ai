@@ -14,12 +14,14 @@ case "${1:-}" in
   deps-forbidden)
     # 依存禁止リスト（deps-policy.md）の混入検査（TASK-1.2）。self-test → lock-all → tree。
     # lock-all の走査対象列挙は check-forbidden-deps.sh 側に集約済み。
+    # 続けてテスト fixture の Cargo.lock の版ずれを検査する（ci.yml の deps-forbidden ジョブと同順）。
     bash scripts/check-forbidden-deps.sh self-test
     bash scripts/check-forbidden-deps.sh lock-all
     if has_cargo; then
       bash scripts/check-forbidden-deps.sh tree
+      bash scripts/check-fixture-locks.sh
     else
-      echo "skip: Cargo.toml 未追加のため cargo tree 検査をスキップ"
+      echo "skip: Cargo.toml 未追加のため cargo tree 検査・fixture lock 検査をスキップ"
     fi
     ;;
   runner-policy)
