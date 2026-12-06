@@ -6,6 +6,9 @@
 # 書式: 兄弟スクリプトに合わせ `set -u`（bash 3.2 互換・mapfile／連想配列／eval 不使用）。
 # 呼び出し例: bash run_conv_bwd_wait_split_metal_4871.sh 4871-macmini
 set -u
+# #4921 で診断を現行の常駐経路へ置換したため、このランナーの対象テスト（conv_bwd_wait_4871_k*）は存在しない。
+echo "error: #4921 で置換済み。run_conv_bwd_wait_split_metal_4921.sh を使う（4871 の生ログの再集計は summarize_conv_bwd_wait_split_4871.py）" >&2
+exit 1
 cd "$(dirname "$0")" || exit 1
 
 LABEL=${1:-}

@@ -1,5 +1,5 @@
 //! tape の `Var::conv1d`／`Var::conv2d` 順伝播を常駐経路（`__set_conv_forward_resident_enabled(true)`）へ
-//! 回したときの実機テスト（設計 `docs/metal-conv-backward-tape-resident-design.md` §14）。macOS 実機でのみ
+//! 回したときの実機テスト（設計 `docs/metal-conv-backward-tape-resident-design.md` §15）。macOS 実機でのみ
 //! コンパイル・実行する（`#![cfg(target_os = "macos")]` + 全テスト `#[ignore]`）。
 //!
 //! # 判定

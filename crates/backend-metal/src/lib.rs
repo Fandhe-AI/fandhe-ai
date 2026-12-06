@@ -682,6 +682,7 @@ mod resident_input_diag_tests_3250;
 mod resident_chain_breakdown_diag_tests_3612;
 // イシュー #4871: 常駐 conv 逆伝播の読み戻し待ちを GPU 計算・固定費・段別に分ける record-only 診断。
 // 3612 と同じ理由（`pub(crate)` 面への到達）で兄弟モジュールとして置く。lib 本体は変えない。
+// #4921: W1／W2 を現行の常駐経路（db はホスト・バッチ GEMM）へ更新（モジュール名は据え置き）。
 #[cfg(all(test, target_os = "macos"))]
 mod conv_backward_wait_diag_tests_4871;
 // イシュー #4892: バッチ軸 1 dispatch の GEMM と GEMM ごとの dispatch の bit 一致（実機 #[ignore]）。

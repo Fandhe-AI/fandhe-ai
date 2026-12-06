@@ -1,18 +1,20 @@
 //! Mac mini の Metal で、常駐 conv 逆伝播の「最後の読み戻し待ち」を GPU 計算・固定費・転送・段別に分ける
-//! record-only 診断。腕（W0／W1／W2／F0／F1）・事前登録規則・結果は
-//! `docs/metal-conv-backward-tape-resident-design.md` §8 と `docs/perf/logs/conv-bwd-wait-split-4871/RULE.txt` を参照。
+//! record-only 診断（現行の常駐経路: db はホストの `bias_grad_channels_f64`・GEMM はバッチ軸 1 encode）。
+//! 腕は W0（本番入口）／W1（本番の `*_device_tracked` 部品の再現）／W2（5 段 + host_db）／F0／F1。
+//! 規則・結果は `docs/perf/logs/conv-bwd-wait-split-4921/RULE.txt` と `docs/metal-conv-backward-tape-resident-design.md` §14。
 //!
 //! # 配置理由
 //! `synchronize_with_gpu_timestamps`（`pub(crate)`）・同期カウンタ・各 `encode_*` が crate 内部面のため兄弟モジュールに置く。
 //! `#[cfg(test)]`・`#[ignore]` で lib には入らない。facade は dev-dependency にしない（`cached_context` の singleton が分かれるため）。
 //!
 //! # 契約
-//! 値の大小は assert せず、hard 条件（同期 1 回・タイムスタンプ取得・W1／W2 が W0 と bit 一致・有限）だけ assert する。
-//! JSONL は環境変数 `CONVBWD_4871_OUT` のパスへ追記する。実行は `scripts/bench/framework-compare/run_conv_bwd_wait_split_metal_4871.sh`。
+//! 値の大小は assert せず、hard 条件（同期 1 回・タイムスタンプ取得・W1／W2 が W0 と bit 一致・有限）と
+//! 構造検査（W2 のラベル列の連結 = W1・W0 の encode 数 = W1 の dispatch 数・バッチ 1・バッチ GEMM 経路）だけ assert する。
+//! 出力は `CONVBWD_4921_OUT`（腕の逆順は `CONVBWD_4921_REVERSE=1`）。実行は `scripts/bench/framework-compare/run_conv_bwd_wait_split_metal_4921.sh`。
 //!
-//! # #4889（縮約段の dW 側・db 側の分離）
-//! 末尾の `conv_bwd_reduce_split_4889_k*` が同じ入力・同じ部品で縮約段だけを dW 側／db 側に分けて測る（別名の規則・別の出力変数）。
-//! 規則は `docs/perf/logs/conv-bwd-reduce-split-4889/RULE.txt`、出力は `CONVBWD_4889_OUT`、実行は `run_conv_bwd_reduce_split_metal_4889.sh`。
+//! # #4889（縮約段の dW 側・db 側の分離。旧 db 経路を前提とする記録用）
+//! 末尾の `conv_bwd_reduce_split_4889_k*`。規則は `docs/perf/logs/conv-bwd-reduce-split-4889/RULE.txt`、
+//! 出力は `CONVBWD_4889_OUT`、実行は `run_conv_bwd_reduce_split_metal_4889.sh`。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -21,6 +23,7 @@ use std::time::Instant;
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_autodiff::conv_backward_resident::conv2d_backward_resident_unchecked;
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
+use fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64;
 use fandhe_ai_tensor_core::{
     Activation, BackendOps, Conv2dParams, DispatchFailureCell, Tensor, conv2d_out_shape,
 };
@@ -60,7 +63,7 @@ fn us(v: &[f64]) -> f64 {
 
 fn emit(line: &str) {
     println!("{line}");
-    if let Ok(p) = std::env::var("CONVBWD_4871_OUT") {
+    if let Ok(p) = std::env::var("CONVBWD_4921_OUT") {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -92,6 +95,13 @@ fn gpu_secs(batches: &[BatchGpuTimestamps]) -> f64 {
         .iter()
         .map(|b| b.kernel_gpu_secs().expect("GPU タイムスタンプが取れない"))
         .sum()
+}
+
+fn label_seq(batches: &[BatchGpuTimestamps]) -> Vec<&'static str> {
+    batches
+        .iter()
+        .flat_map(|b| b.labels().iter().copied())
+        .collect()
 }
 
 fn dispatches(batches: &[BatchGpuTimestamps]) -> usize {
@@ -163,17 +173,6 @@ fn assert_same(name: &str, k: usize, got: &Grads, want: &Grads) {
     }
 }
 
-/// 連結 grad `[dW | db]` と dX を `(dx, dw, db)` へ分ける（本番と同じ zero-copy view）。
-fn split_grads(grad_h: &Tensor<f32>, dx: Tensor<f32>, w_shape: &[usize]) -> Grads {
-    let wn: usize = w_shape.iter().product();
-    let dw = grad_h
-        .narrow(0, 0, wn)
-        .and_then(|t| t.reshape(w_shape))
-        .expect("dw");
-    let db = grad_h.narrow(0, wn, w_shape[0]).expect("db");
-    (dx, dw, db)
-}
-
 struct W0Out {
     grads: Grads,
     wall: Vec<f64>,
@@ -181,11 +180,13 @@ struct W0Out {
     wait_max: usize,
     command_buffers: usize,
     encode_calls: usize,
+    encode_calls_min: usize,
 }
 
 fn run_w0(inp: &Inputs, ops: &MetalBackendOps) -> W0Out {
     let (mut wall, mut last) = (Vec::new(), None);
     let (mut wait_min, mut wait_max, mut command_buffers, mut encode_calls) = (usize::MAX, 0, 0, 0);
+    let mut encode_calls_min = usize::MAX;
     for i in 0..(WARMUP + ITERS) {
         let c0 = counters();
         let t = Instant::now();
@@ -201,6 +202,7 @@ fn run_w0(inp: &Inputs, ops: &MetalBackendOps) -> W0Out {
             wait_max = wait_max.max(waits);
             command_buffers = command_buffers.max(c1.command_buffers - c0.command_buffers);
             encode_calls = encode_calls.max(c1.encode_calls - c0.encode_calls);
+            encode_calls_min = encode_calls_min.min(c1.encode_calls - c0.encode_calls);
             wall.push(s);
         }
         last = Some(r);
@@ -213,7 +215,16 @@ fn run_w0(inp: &Inputs, ops: &MetalBackendOps) -> W0Out {
         wait_max,
         command_buffers,
         encode_calls,
+        encode_calls_min,
     }
+}
+
+/// 連続な g から本番と同じ `bias_grad_channels_f64` で db を作る（ホスト。待ちの外）。
+fn host_bias_grad(g: &Tensor<f32>, cout: usize) -> Tensor<f32> {
+    let p = g.shape()[2] * g.shape()[3];
+    let s = g.as_slice().expect("g は連続");
+    let data = bias_grad_channels_f64(s, g.shape()[0], cout, p).expect("db");
+    Tensor::new(data, &[cout]).expect("db tensor")
 }
 
 #[derive(Default)]
@@ -224,19 +235,25 @@ struct W1Rec {
     commit_wait: Vec<f64>,
     gpu_busy: Vec<f64>,
     readout: Vec<f64>,
+    host_db: Vec<f64>,
     host_post: Vec<f64>,
     wall: Vec<f64>,
 }
 
-/// W1 の dispatch 数・バッチ数・ラベル別件数（最終反復）と出力。
+/// W1 の dispatch 数・バッチ数・ラベル（最終反復）と出力。
 struct W1Out {
     grads: Grads,
     dispatches: usize,
     batches: usize,
     labels: String,
+    label_seq: Vec<&'static str>,
     waits_max: usize,
+    encode_calls: usize,
+    command_buffers: usize,
 }
 
+/// 本番入口（`conv2d_backward_resident_unchecked`）と同じ部品を同じ引数で呼ぶ（db はホスト・grad 長は `w_numel`）。
+/// 待ちの前にタイムスタンプ取得の同期を挟み、download はその後に行う。
 fn run_w1(inp: &Inputs, ops: &MetalBackendOps) -> (W1Rec, W1Out) {
     let ctx = cached_context().expect("Metal context");
     let mem = ops.memory_ops().expect("MemoryOps");
@@ -252,7 +269,7 @@ fn run_w1(inp: &Inputs, ops: &MetalBackendOps) -> (W1Rec, W1Out) {
         let x_dev = mem.upload(&inp.x).expect("x");
         let w_dev = mem.upload(&inp.w).expect("w");
         let g_dev = mem.upload(&inp.g).expect("g");
-        let mut grad = mem.alloc_zeroed(&[w_numel + cout]).expect("grad");
+        let mut grad = mem.alloc_zeroed(&[w_numel]).expect("grad");
         let token = DispatchFailureCell::new();
         let xv = DeviceBufferView::new(&x_dev, 0, xs).expect("view");
         let wv = DeviceBufferView::new(&w_dev, 0, ws).expect("view");
@@ -264,7 +281,7 @@ fn run_w1(inp: &Inputs, ops: &MetalBackendOps) -> (W1Rec, W1Out) {
             gv,
             &inp.params,
             &mut grad,
-            (0, Some(w_numel)),
+            (0, None),
             &token,
         )
         .expect("dW");
@@ -274,6 +291,7 @@ fn run_w1(inp: &Inputs, ops: &MetalBackendOps) -> (W1Rec, W1Out) {
             .conv2d_backward_input_device_tracked(wv, gv, xs, &inp.params, &token)
             .expect("dX");
         let encode_x = t.elapsed().as_secs_f64();
+        let c1 = counters();
         let t = Instant::now();
         let batches = ctx
             .synchronize_with_gpu_timestamps()
@@ -289,11 +307,13 @@ fn run_w1(inp: &Inputs, ops: &MetalBackendOps) -> (W1Rec, W1Out) {
         let (grad_h, dx_h) = (host.next().expect("grad"), host.next().expect("dx"));
         let readout = t.elapsed().as_secs_f64();
         let t = Instant::now();
-        let grads = split_grads(&grad_h, dx_h, ws);
+        let db = host_bias_grad(&inp.g, cout);
+        let host_db = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let dw = grad_h.reshape(ws).expect("dw");
         let host_post = t.elapsed().as_secs_f64();
         let wall = t_all.elapsed().as_secs_f64();
-        let c1 = counters();
-        let waits = c1.wait_until_completed - c0.wait_until_completed;
+        let waits = counters().wait_until_completed - c0.wait_until_completed;
         if i >= WARMUP {
             waits_max = waits_max.max(waits);
             rec.upload.push(upload);
@@ -302,15 +322,19 @@ fn run_w1(inp: &Inputs, ops: &MetalBackendOps) -> (W1Rec, W1Out) {
             rec.commit_wait.push(commit_wait);
             rec.gpu_busy.push(busy);
             rec.readout.push(readout);
+            rec.host_db.push(host_db);
             rec.host_post.push(host_post);
             rec.wall.push(wall);
         }
         out = Some(W1Out {
-            grads,
+            grads: (dx_h, dw, db),
             dispatches: dispatches(&batches),
             batches: batches.len(),
             labels: label_json(&batches),
+            label_seq: label_seq(&batches),
             waits_max: 0,
+            encode_calls: c1.encode_calls - c0.encode_calls,
+            command_buffers: c1.command_buffers - c0.command_buffers,
         });
     }
     let mut o = out.expect("非空");
@@ -318,14 +342,9 @@ fn run_w1(inp: &Inputs, ops: &MetalBackendOps) -> (W1Rec, W1Out) {
     (rec, o)
 }
 
-const STAGES: [&str; 6] = [
-    "im2col_x",
-    "dw_gemm",
-    "im2col_g_transpose",
-    "bias_dw_reduce",
-    "dx_gemm",
-    "col2im",
-];
+const STAGES: [&str; 5] = ["im2col_x", "dw_gemm", "dw_reduce", "dx_gemm", "col2im"];
+/// バッチ GEMM 1 encode のラベル（`gemm.rs::encode_strided_batched_prepared_tracked_with_kernel`）。
+const BATCHED_LABEL: &str = "gemm_strided_batched";
 
 #[derive(Default, Clone)]
 struct StageRec {
@@ -333,42 +352,52 @@ struct StageRec {
     commit_wait: Vec<f64>,
     gpu_busy: Vec<f64>,
     dispatches: usize,
+    labels: Vec<&'static str>,
 }
 
-/// 6 段に分けて同期する再現。`ops.rs::conv2d_backward_{weight,input}_device_impl` の encode 列を同じ順で写す。
-fn run_w2(inp: &Inputs, ops: &MetalBackendOps) -> ([StageRec; 6], Grads) {
+/// W2 の結果。`batch_some` は (dw, dx) がバッチ 1 encode 経路かどうか。
+struct W2Out {
+    recs: [StageRec; 5],
+    grads: Grads,
+    host_db: Vec<f64>,
+    batch_some: (bool, bool),
+}
+
+/// 5 段に分けて同期する再現。`ops.rs::conv2d_backward_{weight,input}_device_impl` の分岐・encode 列を同じ順で写す。
+fn run_w2(inp: &Inputs, ops: &MetalBackendOps) -> W2Out {
     let ctx = cached_context().expect("Metal context");
     let mem = ops.memory_ops().expect("MemoryOps");
     let ic = cached_im2col(&ctx).expect("im2col");
     let gemm = cached_gemm(&ctx).expect("gemm");
     let (xs, ws, gs) = (inp.x.shape(), inp.w.shape(), inp.g.shape());
     let (w_numel, cout) = (inp.w.numel(), ws[0]);
-    let mut recs: [StageRec; 6] = Default::default();
+    let mut recs: [StageRec; 5] = Default::default();
+    let mut host_db = Vec::new();
     let mut last = None;
+    let mut batch_some = (false, false);
     for i in 0..(WARMUP + ITERS) {
         let x_dev = mem.upload(&inp.x).expect("x");
         let w_dev = mem.upload(&inp.w).expect("w");
         let g_dev = mem.upload(&inp.g).expect("g");
-        let grad = mem.alloc_zeroed(&[w_numel + cout]).expect("grad");
+        let grad = mem.alloc_zeroed(&[w_numel]).expect("grad");
         let token = DispatchFailureCell::new();
-        let pw = plan_conv2d_backward_weight_device(
-            spec(xs),
-            spec(gs),
-            &inp.params,
-            w_numel + cout,
-            (0, Some(w_numel)),
-        )
-        .expect("plan w");
+        let pw =
+            plan_conv2d_backward_weight_device(spec(xs), spec(gs), &inp.params, w_numel, (0, None))
+                .expect("plan w");
         let px =
             plan_conv2d_backward_input_device(spec(ws), spec(gs), xs, &inp.params).expect("plan x");
+        assert!(
+            pw.transpose_dims.is_none() && pw.db_reduce().is_none(),
+            "本番の常駐経路は db を GPU に積まない"
+        );
         let (x_b, w_b, g_b, grad_b) = (mbuf(&x_dev), mbuf(&w_dev), mbuf(&g_dev), mbuf(&grad));
         // 確保はすべて最初の encode より前（本番と同じ）。
         let col = MetalBuffer::alloc_uninit_pooled(&ctx, pw.col_numel).expect("col");
         let dw_full = MetalBuffer::alloc_uninit_pooled(&ctx, pw.dw_full_numel).expect("dw_full");
-        let rows = MetalBuffer::alloc_uninit_pooled(&ctx, pw.rows_numel).expect("rows");
         let d_col = MetalBuffer::alloc_uninit_pooled(&ctx, px.col_numel).expect("d_col");
         let dx_dev = mem.alloc_zeroed(&px.input_shape).expect("dx");
         let dx_b = mbuf(&dx_dev);
+        batch_some = (pw.dw_batch().is_some(), px.batch().is_some());
 
         let mut stage = |s: usize, f: &mut dyn FnMut()| {
             let t = Instant::now();
@@ -385,73 +414,90 @@ fn run_w2(inp: &Inputs, ops: &MetalBackendOps) -> ([StageRec; 6], Grads) {
                 recs[s].encode.push(e);
                 recs[s].commit_wait.push(c);
                 recs[s].gpu_busy.push(g);
-                recs[s].dispatches = dispatches(&batches);
             }
+            recs[s].dispatches = dispatches(&batches);
+            recs[s].labels = label_seq(&batches);
         };
         stage(0, &mut || {
             ic.encode_im2col_resident_tracked(&ctx, x_b, &col, &pw.col_dims, &token)
                 .expect("im2col x");
         });
         stage(1, &mut || {
-            for j in 0..pw.dw_call_count() {
-                let c = pw.dw_call(j);
-                gemm.encode_strided_bias_act_prepared_with_c_offset(
+            if let Some(batch) = pw.dw_batch() {
+                gemm.encode_strided_batched_prepared_tracked(
                     &ctx,
                     g_b,
-                    c.a_offset,
-                    c.a_layout,
                     &col,
-                    c.b_offset,
-                    c.b_layout,
-                    None,
-                    false,
                     &dw_full,
-                    c.c_offset,
-                    c.m,
-                    c.n,
-                    c.k,
+                    &batch,
                     Some(&token),
                 )
                 .expect("dw gemm");
+            } else {
+                for j in 0..pw.dw_call_count() {
+                    let c = pw.dw_call(j);
+                    gemm.encode_strided_bias_act_prepared_with_c_offset(
+                        &ctx,
+                        g_b,
+                        c.a_offset,
+                        c.a_layout,
+                        &col,
+                        c.b_offset,
+                        c.b_layout,
+                        None,
+                        false,
+                        &dw_full,
+                        c.c_offset,
+                        c.m,
+                        c.n,
+                        c.k,
+                        Some(&token),
+                    )
+                    .expect("dw gemm");
+                }
             }
         });
         stage(2, &mut || {
-            let td = pw.transpose_dims.as_ref().expect("bias あり");
-            ic.encode_im2col_resident_tracked(&ctx, g_b, &rows, td, &token)
-                .expect("transpose im2col");
-        });
-        stage(3, &mut || {
-            let reduces = vec![
-                (&dw_full, pw.dw_reduce()),
-                (&rows, pw.db_reduce().expect("db")),
-            ];
+            let reduces = vec![(&dw_full, pw.dw_reduce())];
             gemm.encode_bias_grad_reduces_with_offsets(&ctx, grad_b, &reduces, Some(&token))
                 .expect("reduce");
         });
-        stage(4, &mut || {
-            for j in 0..px.call_count() {
-                let c = px.call(j);
-                gemm.encode_strided_bias_act_prepared_with_c_offset(
+        stage(3, &mut || {
+            if let Some(batch) = px.batch() {
+                gemm.encode_strided_batched_prepared_tracked(
                     &ctx,
                     w_b,
-                    c.a_offset,
-                    c.a_layout,
                     g_b,
-                    c.b_offset,
-                    c.b_layout,
-                    None,
-                    false,
                     &d_col,
-                    c.c_offset,
-                    c.m,
-                    c.n,
-                    c.k,
+                    &batch,
                     Some(&token),
                 )
                 .expect("dx gemm");
+            } else {
+                for j in 0..px.call_count() {
+                    let c = px.call(j);
+                    gemm.encode_strided_bias_act_prepared_with_c_offset(
+                        &ctx,
+                        w_b,
+                        c.a_offset,
+                        c.a_layout,
+                        g_b,
+                        c.b_offset,
+                        c.b_layout,
+                        None,
+                        false,
+                        &d_col,
+                        c.c_offset,
+                        c.m,
+                        c.n,
+                        c.k,
+                        Some(&token),
+                    )
+                    .expect("dx gemm");
+                }
             }
         });
-        stage(5, &mut || {
+        stage(4, &mut || {
             ic.encode_col2im_resident_tracked(&ctx, &d_col, dx_b, &px.dims, &token)
                 .expect("col2im");
         });
@@ -460,9 +506,19 @@ fn run_w2(inp: &Inputs, ops: &MetalBackendOps) -> ([StageRec; 6], Grads) {
             .expect("download")
             .into_iter();
         let (grad_h, dx_h) = (host.next().expect("grad"), host.next().expect("dx"));
-        last = Some(split_grads(&grad_h, dx_h, ws));
+        let t = Instant::now();
+        let db = host_bias_grad(&inp.g, cout);
+        if i >= WARMUP {
+            host_db.push(t.elapsed().as_secs_f64());
+        }
+        last = Some((dx_h, grad_h.reshape(ws).expect("dw"), db));
     }
-    (recs, last.expect("非空"))
+    W2Out {
+        recs,
+        grads: last.expect("非空"),
+        host_db,
+        batch_some,
+    }
 }
 
 /// 小形状 `[8, 8] @ [8, 8]` の dispatch を `depth` 個積んで 1 回待つ（`depth = 1` が F0）。
@@ -525,7 +581,7 @@ fn host_fixed(r: &StageRec) -> f64 {
 
 fn emit_stage(k: usize, arm: &str, stage: &str, r: &StageRec, extra: &str) {
     emit(&format!(
-        "{{\"task\":\"conv_bwd_wait\",\"k\":{k},\"arm\":\"{arm}\",\"stage\":\"{stage}\",\"n\":{},\"encode_us\":{:.3},\"commit_wait_us\":{:.3},\"gpu_busy_us\":{:.3},\"host_fixed_us\":{:.3},\"dispatches\":{}{extra}}}",
+        "{{\"task\":\"conv_bwd_wait_4921\",\"k\":{k},\"arm\":\"{arm}\",\"stage\":\"{stage}\",\"n\":{},\"encode_us\":{:.3},\"commit_wait_us\":{:.3},\"gpu_busy_us\":{:.3},\"host_fixed_us\":{:.3},\"dispatches\":{}{extra}}}",
         r.encode.len(),
         us(&r.encode),
         us(&r.commit_wait),
@@ -535,11 +591,64 @@ fn emit_stage(k: usize, arm: &str, stage: &str, r: &StageRec, extra: &str) {
     ));
 }
 
+fn json_seq(v: &[&str]) -> String {
+    let body: Vec<String> = v.iter().map(|l| format!("\"{l}\"")).collect();
+    format!("[{}]", body.join(","))
+}
+
+/// 診断の段が本番の常駐経路とずれていないことを構造で検査する。
+/// db は契約上 bit 一致するため、bit 一致だけでは経路（GPU／ホスト）の変更を検知できない。
+fn assert_structure(k: usize, w0: &W0Out, o: &W1Out, w2: &W2Out) {
+    let ctx = |m: &str| format!("本番の常駐経路と診断の段がずれた k={k}: {m}");
+    let joined: Vec<&'static str> = w2.recs.iter().flat_map(|r| r.labels.clone()).collect();
+    assert_eq!(
+        joined,
+        o.label_seq,
+        "{}",
+        ctx("W2 の段のラベル列の連結が W1 と一致しない")
+    );
+    assert_eq!(o.batches, 1, "{}", ctx("W1 のバッチが 1 でない"));
+    assert_eq!(
+        (w0.encode_calls_min, w0.encode_calls),
+        (o.dispatches, o.dispatches),
+        "{}",
+        ctx("W0 の encode 数が W1 の dispatch 数と違う")
+    );
+    assert_eq!(o.encode_calls, o.dispatches, "{}", ctx("W1 の encode 数"));
+    assert_eq!(
+        w0.command_buffers,
+        1,
+        "{}",
+        ctx("W0 のコマンドバッファ差分")
+    );
+    assert_eq!(o.command_buffers, 1, "{}", ctx("W1 のコマンドバッファ差分"));
+    assert!(
+        w2.batch_some.0 && w2.batch_some.1,
+        "{}",
+        ctx("C3 形でバッチ GEMM（1 encode）に落ちない")
+    );
+    let want: [&str; 5] = [
+        "im2col_resident",
+        BATCHED_LABEL,
+        "gemm_bias_grad_reduces",
+        BATCHED_LABEL,
+        "col2im_resident",
+    ];
+    for (s, r) in w2.recs.iter().enumerate() {
+        assert_eq!(
+            r.labels,
+            vec![want[s]],
+            "{}",
+            ctx(&format!("段 {}", STAGES[s]))
+        );
+    }
+}
+
 fn run_k(k: usize) {
     let ops = MetalBackendOps::new();
     let inp = inputs(k);
     let mut order = ["w0", "w1", "w2"];
-    if std::env::var("CONVBWD_4871_REVERSE").is_ok_and(|v| v == "1") {
+    if std::env::var("CONVBWD_4921_REVERSE").is_ok_and(|v| v == "1") {
         order.reverse();
     }
     let (mut w0, mut w1, mut w2) = (None, None, None);
@@ -552,16 +661,20 @@ fn run_k(k: usize) {
     }
     let w0 = w0.expect("w0");
     emit(&format!(
-        "{{\"task\":\"conv_bwd_wait\",\"k\":{k},\"arm\":\"w0\",\"n\":{},\"wall_us\":{:.3},\"wait_min\":{},\"wait_max\":{},\"command_buffers_max\":{},\"encode_calls_max\":{}}}",
+        "{{\"task\":\"conv_bwd_wait_4921\",\"k\":{k},\"arm\":\"w0\",\"n\":{},\"wall_us\":{:.3},\"wait_min\":{},\"wait_max\":{},\"command_buffers_max\":{},\"encode_calls_max\":{},\"encode_calls_min\":{}}}",
         w0.wall.len(),
         us(&w0.wall),
         w0.wait_min,
         w0.wait_max,
         w0.command_buffers,
-        w0.encode_calls
+        w0.encode_calls,
+        w0.encode_calls_min
     ));
     let (rec, o) = w1.expect("w1");
     assert_same("W1", k, &o.grads, &w0.grads);
+    let w2 = w2.expect("w2");
+    assert_same("W2", k, &w2.grads, &w0.grads);
+    assert_structure(k, &w0, &o, &w2);
     let hf: Vec<f64> = rec
         .commit_wait
         .iter()
@@ -569,7 +682,7 @@ fn run_k(k: usize) {
         .map(|(c, g)| c - g)
         .collect();
     emit(&format!(
-        "{{\"task\":\"conv_bwd_wait\",\"k\":{k},\"arm\":\"w1\",\"n\":{},\"upload_us\":{:.3},\"encode_w_us\":{:.3},\"encode_x_us\":{:.3},\"commit_wait_us\":{:.3},\"gpu_busy_us\":{:.3},\"host_fixed_us\":{:.3},\"readout_us\":{:.3},\"host_post_us\":{:.3},\"wall_us\":{:.3},\"dispatches\":{},\"batches\":{},\"autoflush\":{},\"waits_max\":{},\"labels\":{}}}",
+        "{{\"task\":\"conv_bwd_wait_4921\",\"k\":{k},\"arm\":\"w1\",\"n\":{},\"upload_us\":{:.3},\"encode_w_us\":{:.3},\"encode_x_us\":{:.3},\"commit_wait_us\":{:.3},\"gpu_busy_us\":{:.3},\"host_fixed_us\":{:.3},\"readout_us\":{:.3},\"host_db_us\":{:.3},\"host_post_us\":{:.3},\"wall_us\":{:.3},\"dispatches\":{},\"batches\":{},\"autoflush\":{},\"waits_max\":{},\"encode_calls\":{},\"labels\":{},\"label_seq\":{}}}",
         rec.wall.len(),
         us(&rec.upload),
         us(&rec.encode_w),
@@ -578,19 +691,31 @@ fn run_k(k: usize) {
         us(&rec.gpu_busy),
         us(&hf),
         us(&rec.readout),
+        us(&rec.host_db),
         us(&rec.host_post),
         us(&rec.wall),
         o.dispatches,
         o.batches,
         o.batches > 1,
         o.waits_max,
-        o.labels
+        o.encode_calls,
+        o.labels,
+        json_seq(&o.label_seq)
     ));
-    let (recs, g2) = w2.expect("w2");
-    assert_same("W2", k, &g2, &w0.grads);
-    for (s, r) in recs.iter().enumerate() {
-        emit_stage(k, "w2", STAGES[s], r, "");
+    for (s, r) in w2.recs.iter().enumerate() {
+        emit_stage(
+            k,
+            "w2",
+            STAGES[s],
+            r,
+            &format!(",\"label_seq\":{}", json_seq(&r.labels)),
+        );
     }
+    emit(&format!(
+        "{{\"task\":\"conv_bwd_wait_4921\",\"k\":{k},\"arm\":\"w2\",\"stage\":\"host_db\",\"n\":{},\"wall_us\":{:.3}}}",
+        w2.host_db.len(),
+        us(&w2.host_db)
+    ));
     let (f0, f0b) = run_floor(&ops, 1);
     emit_stage(k, "f0", "floor", &f0, &format!(",\"batches\":{f0b}"));
     let depth = o.dispatches.clamp(1, MAX_BATCH);
@@ -606,19 +731,19 @@ fn run_k(k: usize) {
 
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
-fn conv_bwd_wait_4871_k3() {
+fn conv_bwd_wait_4921_k3() {
     run_k(3);
 }
 
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
-fn conv_bwd_wait_4871_k5() {
+fn conv_bwd_wait_4921_k5() {
     run_k(5);
 }
 
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
-fn conv_bwd_wait_4871_k7() {
+fn conv_bwd_wait_4921_k7() {
     run_k(7);
 }
 
@@ -655,6 +780,7 @@ impl ReduceRec {
             commit_wait: self.commit_wait.clone(),
             gpu_busy: self.gpu_busy.clone(),
             dispatches: self.dispatches,
+            labels: Vec::new(),
         }
     }
 }

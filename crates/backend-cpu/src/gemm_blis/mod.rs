@@ -371,24 +371,32 @@ pub(crate) fn gemm_blis_serial_with_transpose(
     dispatch_region(a, b, c, n, k, 0..m, default_blocks(), transpose)
 }
 
-/// バッチ方向並列で直列版を使ってよい形か。並列版が SME を選ぶ形（本番 SME 経路
-/// `sme_kernel_for_shape`〈m,n>=256 かつ k>=64〉と m=64 専用経路）は、直列版が NEON に
-/// なりカーネルが変わるため除外し、従来の並列経路へ戻す。
-pub(crate) fn batch_parallel_serial_eligible(
-    m: usize,
-    n: usize,
-    k: usize,
-    transpose: GemmTranspose,
-) -> bool {
+/// 並列版が本番 SME 経路を選ぶ形か。非 aarch64 では常に `false`。
+/// バッチ並列の直列版は NEON を使うが、SME は NEON と出力ごとの K 昇順 FMA 列が同一
+/// （`docs/perf/cpu-gemm-sme-fmopa-microkernel.md` §3.2）のため、戦略選択は結果を変えずに選べる。
+pub(crate) fn production_sme_selected(m: usize, n: usize, k: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        sme_kernel_for_shape(m, n, k).is_none()
-            && thin_m64_kernel_for_shape(thin_m64_gate_enabled(), m, n, k, transpose).is_none()
+        sme_kernel_for_shape(m, n, k).is_some()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (m, n, k);
+        false
+    }
+}
+
+/// 並列版が m=64 専用経路を選ぶ形か。非 aarch64 では常に `false`。
+/// 直列版はこの専用経路を通らないため、バッチ並列の対象から外す。
+pub(crate) fn thin_m64_selected(m: usize, n: usize, k: usize, transpose: GemmTranspose) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        thin_m64_kernel_for_shape(thin_m64_gate_enabled(), m, n, k, transpose).is_some()
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = (m, n, k, transpose);
-        true
+        false
     }
 }
 

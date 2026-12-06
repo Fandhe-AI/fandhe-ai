@@ -660,5 +660,21 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 - 1 機体（Mac mini・Apple M4）・1 日の測定。M4 Max は測っていない。
 - 各変更（#4890・#4892・#4893・#4895〜#4898）の単独の寄与は測っていない。Metal の逆伝播の短縮が #4890・#4892・#4893 のどれによるかは分離していない。
 - #4894 は Metal で通らないままで、順伝播の改善には寄与していない。有効化の判断（`docs/metal-conv-backward-tape-resident-design.md` §10 の有効化規則に基づく A/B）は本件では測っていない。
-- conv 逆伝播の `gpu_busy` の内訳（#4913 の申し送り）は未計測。診断 `conv_backward_wait_diag_tests_4871` は、段の構成（RULE の W2 は縮約を `bias_dw_reduce` 1 段で測る）が db をホストへ移した後の本番経路と合うかを確かめられず、RULE を変えずに有効な値が取れるとは言えないため実行していない。診断の更新と判断は所有者に委ねる。
+- conv 逆伝播の `gpu_busy` の内訳（#4913 の申し送り）は未計測。診断 `conv_backward_wait_diag_tests_4871` は、段の構成（RULE の W2 は縮約を `bias_dw_reduce` 1 段で測る）が db をホストへ移した後の本番経路と合うかを確かめられず、RULE を変えずに有効な値が取れるとは言えないため実行していない。診断の更新と判断は所有者に委ねる。→ #4921 で診断を現行の経路へ更新し Mac mini で測った（`docs/metal-conv-backward-tape-resident-design.md` §14）。
 - 同日の測り直しは §15 の記録値と 1% 以内で一致した（CPU 0.3%・Metal 0.5%）。
+
+## 19. SME が選ばれる形を `gemm_batched` のバッチ並列へ回す（#4919）
+
+§15.6 の dX の 2 形（k_conv=5・7、TN、batch=64）は SME が選ばれて自動の戦略が `PerGemmParallel` に戻っていた。
+
+### 変更
+
+- 戦略選択を純関数 `choose_batch_strategy_for`（`crates/backend-cpu/src/ops.rs`）へ分け、SME 選択の有無と m=64 専用経路の有無を引数に取る。本番の `choose_batch_strategy` は `gemm_blis::production_sme_selected`・`thin_m64_selected` を渡す薄いラッパー。
+- SME 選択形は、非 SME と同じ境界（batch が worker 数以上・`m*n*k <= 2^24`）でバッチ並列にする。定数は `BATCH_PARALLEL_SME_MIN_BATCH_PER_THREAD`・`BATCH_PARALLEL_SME_MAX_MNK`。m=64 専用経路と TT は従来経路のまま。
+- バッチ並列の各 GEMM は直列 NEON で、出力ごとの K 昇順の逐次 FMA は SME と同一（`cpu-gemm-sme-fmopa-microkernel.md` §3.2）。tolerance・baseline・判定式・依存・`unsafe` は変えていない。
+
+### 検証の状態
+
+- Linux CI: SME=true の分岐を純関数の境界テスト（`sme_selected_shapes_go_batch_parallel_within_bounds`）で通す（AC1 の戦略選択部分）。
+- bit 一致テスト `batch_strategy_sme_bitexact`（複数シード・特殊値・NaN はクラス一致）を追加した。x86 では両腕が同じカーネルで必ず通るため、SME 対 NEON の一致の根拠にはならない。
+- 未検証（Mac mini が必要）: SME 実機での bit 一致テスト実行（AC2）、2 形の時間の変化（AC3）、SME が選ばれる C3 以外の形で遅くならないことの格子測定。境界は #4899 の 2 形の実測（各約 1.19 ms/回短縮）だけを根拠にした初期値で、格子測定による確定は残件。
