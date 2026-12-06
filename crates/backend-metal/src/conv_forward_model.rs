@@ -23,6 +23,7 @@ use fandhe_ai_tensor_core::{
     Activation, Conv2dParams, ShapeError, conv2d_out_shape, im2col_out_shape,
 };
 
+use crate::gemm_batch_model::{BatchStrides, StridedBatchedGemmCall};
 use crate::im2col_model::{self, Im2colDims, Im2colPrepareError};
 use crate::layout::MatrixLayout;
 
@@ -57,6 +58,15 @@ pub struct StridedGemmCall {
     pub m: usize,
     pub n: usize,
     pub k: usize,
+}
+
+/// bias あり経路を `(n, g)` の NN バッチ 1 dispatch にまとめた引数（行方向 bias を epilogue で足す）。
+/// バッチ `z` の bias は `bias_offset + (z % groups) * bias_sg + row`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BiasBatchedCall {
+    pub gemm: StridedBatchedGemmCall,
+    pub bias_offset: usize,
+    pub bias_sg: usize,
 }
 
 /// [`plan_conv2d_forward_device`] の結果。検査はすべて済んでいる。
@@ -327,6 +337,57 @@ impl ConvForwardPlan {
                 }
             }
         }
+    }
+}
+
+impl ConvForwardPlan {
+    /// bias あり経路の GEMM 全体を `(n, g)` の NN バッチ 1 dispatch で積む引数。
+    /// A = weight（`a_sn = 0`・`a_sg = Cout_g * K_g`）、B = col、C = 出力、bias は行（`Cout_g`）方向。
+    /// route が `BiasPerChannel` 以外・空出力・stride が検査（`u32` 収容・C の非重複）に通らないときは
+    /// `None`（呼び出し側は `call` のループへ落ちる。数値は同一）。
+    pub fn bias_batch(&self) -> Option<BiasBatchedCall> {
+        if self.route != ConvForwardRoute::BiasPerChannel || self.out_numel == 0 {
+            return None;
+        }
+        let bias_offset = self.bias_offset?;
+        let col_stride = self.k_g.checked_mul(self.p)?;
+        let ng_out = self.cout_g.checked_mul(self.p)?;
+        let batch = BatchStrides {
+            count_n: self.n_batch,
+            groups: self.groups,
+            a_sn: 0,
+            a_sg: self.cout_g.checked_mul(self.k_g)?,
+            b_sn: self.groups.checked_mul(col_stride)?,
+            b_sg: col_stride,
+            c_sn: self.cout.checked_mul(self.p)?,
+            c_sg: ng_out,
+        };
+        batch.check(self.cout_g, self.p).ok()?;
+        Some(BiasBatchedCall {
+            gemm: StridedBatchedGemmCall {
+                a_offset: self.weight_offset,
+                a_layout: MatrixLayout {
+                    rows: self.cout_g,
+                    cols: self.k_g,
+                    ld: self.k_g,
+                    transposed: false,
+                },
+                b_offset: 0,
+                b_layout: MatrixLayout {
+                    rows: self.k_g,
+                    cols: self.p,
+                    ld: self.p,
+                    transposed: false,
+                },
+                c_offset: 0,
+                m: self.cout_g,
+                n: self.p,
+                k: self.k_g,
+                batch,
+            },
+            bias_offset,
+            bias_sg: self.cout_g,
+        })
     }
 }
 
@@ -675,5 +736,125 @@ mod tests {
         let plan = try_plan(&[0, 4, 6, 6], 0, &w, 0, wn, None, &p, Activation::None).unwrap();
         assert_eq!(plan.out_numel, 0);
         assert_eq!(plan.call_count(), 0);
+    }
+
+    /// バッチ版（`z = n * G + g`・行方向 bias）の写像を全 z で展開した結果が、Tape の合成と bit 一致する。
+    #[test]
+    fn bias_batch_matches_tape_composition_on_host_model() {
+        for special_values in [false, true] {
+            for c in cases() {
+                for (w_off, bias_off) in [(0, Some(1)), (3, Some(5))] {
+                    let plan = plan_for(&c, w_off, bias_off);
+                    let bb = plan.bias_batch().unwrap();
+                    let g = bb.gemm;
+                    let xn: usize = c.x.iter().product();
+                    let w_numel: usize = c.w.iter().product();
+                    let x = vals(xn, special_values, 1);
+                    let w_buf = vals(w_off + w_numel + 1, special_values, 2);
+                    let b_buf = vals(bias_off.unwrap() + plan.cout + 2, special_values, 3);
+                    let col = im2col_model::im2col_model(&x, &plan.dims).unwrap();
+                    let b = g.batch;
+                    let count = b.count().unwrap();
+                    // 範囲検算: 先頭・末尾バッチが各バッファに収まる。
+                    let (da, db, dc) = b.last_deltas().unwrap();
+                    assert!(
+                        g.a_offset + da + required_span(&g.a_layout).unwrap() <= w_off + w_numel
+                    );
+                    assert!(
+                        g.b_offset + db + required_span(&g.b_layout).unwrap() <= plan.col_numel
+                    );
+                    assert!(g.c_offset + dc + g.m * g.n <= plan.out_numel);
+                    assert!(bb.bias_offset + (plan.groups - 1) * bb.bias_sg + g.m <= b_buf.len());
+                    let mut got = vec![f32::from_bits(0xdead_beef); plan.out_numel];
+                    let mut covered = vec![0u8; plan.out_numel];
+                    for z in 0..count {
+                        let (ni, gi) = (z / b.groups, z % b.groups);
+                        let ao = g.a_offset + ni * b.a_sn + gi * b.a_sg;
+                        let bo = g.b_offset + ni * b.b_sn + gi * b.b_sg;
+                        let co = g.c_offset + ni * b.c_sn + gi * b.c_sg;
+                        for row in 0..g.m {
+                            for colx in 0..g.n {
+                                let mut acc = 0.0f32;
+                                for kk in 0..g.k {
+                                    acc = w_buf[ao + row * g.a_layout.ld + kk]
+                                        .mul_add(col[bo + kk * g.b_layout.ld + colx], acc);
+                                }
+                                let mut v = acc + b_buf[bb.bias_offset + gi * bb.bias_sg + row];
+                                v = if v > 0.0 { v } else { 0.0 };
+                                got[co + row * g.n + colx] = v;
+                                covered[co + row * g.n + colx] += 1;
+                            }
+                        }
+                    }
+                    assert!(covered.iter().all(|&n| n == 1));
+                    // Tape の合成と比べる（(n, g) ごとの NN → bias add → relu）。
+                    for n in 0..plan.n_batch {
+                        for co in 0..plan.cout {
+                            for pp in 0..plan.p {
+                                let gi = co / plan.cout_g;
+                                let ng = n * plan.groups + gi;
+                                let mut acc = 0.0f32;
+                                for kk in 0..plan.k_g {
+                                    acc = w_buf[w_off + co * plan.k_g + kk].mul_add(
+                                        col[ng * plan.k_g * plan.p + kk * plan.p + pp],
+                                        acc,
+                                    );
+                                }
+                                let mut v = acc + b_buf[bias_off.unwrap() + co];
+                                v = if v > 0.0 { v } else { 0.0 };
+                                let e = (n * plan.cout + co) * plan.p + pp;
+                                assert!(same(got[e], v), "要素 {e}: {:?} vs {v:?}", got[e]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// C3 形（N=64・Cin=64・Cout=128・L=256・k=3/5/7）の dispatch 数: GEMM は 64 バッチ 1 dispatch
+    /// （従来は `N * Cout = 8192` 回）。
+    #[test]
+    fn c3_bias_batch_is_single_dispatch() {
+        use crate::gemm_batch_model::{MAX_BATCH_PER_DISPATCH, batch_chunks};
+        for k in [3usize, 5, 7] {
+            let p = params([1, k], [1, 1], [0, k / 2], [1, 1], 1);
+            let x = [64usize, 64, 1, 256];
+            let w = [128usize, 64, 1, k];
+            let bshape = [128usize];
+            let plan = plan_conv2d_forward_device(
+                &x,
+                x.iter().product(),
+                ViewSpec {
+                    shape: &w,
+                    offset: 0,
+                    buf_len: w.iter().product(),
+                },
+                Some(ViewSpec {
+                    shape: &bshape,
+                    offset: 0,
+                    buf_len: 128,
+                }),
+                &p,
+                Activation::None,
+            )
+            .unwrap();
+            assert_eq!(plan.call_count(), 64 * 128);
+            let bb = plan.bias_batch().unwrap();
+            let count = bb.gemm.batch.count().unwrap();
+            assert_eq!(count, 64);
+            assert_eq!(batch_chunks(count, MAX_BATCH_PER_DISPATCH).len(), 1);
+            assert_eq!((bb.gemm.m, bb.gemm.n), (128, 256));
+        }
+    }
+
+    #[test]
+    fn bias_batch_is_none_without_bias_or_on_overflow() {
+        let c = &cases()[0];
+        assert!(plan_for(c, 0, None).bias_batch().is_none());
+        let mut plan = plan_for(c, 0, Some(0));
+        assert!(plan.bias_batch().is_some());
+        plan.p = u32::MAX as usize;
+        assert!(plan.bias_batch().is_none());
     }
 }

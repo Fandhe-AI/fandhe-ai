@@ -21,6 +21,7 @@ use fandhe_ai_tensor_core::DispatchFailureCell;
 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
+use crate::encoder_args;
 use crate::error::MetalError;
 use crate::gemm_batch_model::{
     BatchError, GemmBatch, MAX_BATCH_PER_DISPATCH, StridedBatchedGemmCall, StridedBatchedKernel,
@@ -383,6 +384,10 @@ pub struct MetalGemm {
     /// `gemm_tiled_strided_batched_rb2`／`_rb4`（イシュー #4893。レジスタブロッキング版）。
     pipeline_strided_batched_rb2: objc2::rc::Retained<MtlPipeline>,
     pipeline_strided_batched_rb4: objc2::rc::Retained<MtlPipeline>,
+    /// `gemm_tiled_strided_batched_bias{,_rb2,_rb4}`（イシュー #4917。行方向 bias 融合のバッチ版）。
+    pipeline_strided_batched_bias: objc2::rc::Retained<MtlPipeline>,
+    pipeline_strided_batched_bias_rb2: objc2::rc::Retained<MtlPipeline>,
+    pipeline_strided_batched_bias_rb4: objc2::rc::Retained<MtlPipeline>,
     /// `gemm_simdgroup_tiled` のコンパイル済みライブラリ（`crate::pipeline::
     /// make_pipeline_with_constants` が構成キーごとにパイプラインを特殊化
     /// する際に再利用する。TASK-1.8f・#188）。
@@ -1397,6 +1402,18 @@ impl MetalGemm {
             pipeline::make_pipeline(ctx.device(), &library, "gemm_tiled_strided_batched_rb2")?;
         let pipeline_strided_batched_rb4 =
             pipeline::make_pipeline(ctx.device(), &library, "gemm_tiled_strided_batched_rb4")?;
+        let pipeline_strided_batched_bias =
+            pipeline::make_pipeline(ctx.device(), &library, "gemm_tiled_strided_batched_bias")?;
+        let pipeline_strided_batched_bias_rb2 = pipeline::make_pipeline(
+            ctx.device(),
+            &library,
+            "gemm_tiled_strided_batched_bias_rb2",
+        )?;
+        let pipeline_strided_batched_bias_rb4 = pipeline::make_pipeline(
+            ctx.device(),
+            &library,
+            "gemm_tiled_strided_batched_bias_rb4",
+        )?;
         // イシュー #1474: split-K パス 2（縮約）は function constant を
         // 持たない単一カーネルのため、`pipeline_tiled_bias_act` と同じく
         // ここで eager に 1 回だけ構築する（`Self::pipeline_for_tile*` の
@@ -1416,6 +1433,9 @@ impl MetalGemm {
             pipeline_tiled_strided_batched,
             pipeline_strided_batched_rb2,
             pipeline_strided_batched_rb4,
+            pipeline_strided_batched_bias,
+            pipeline_strided_batched_bias_rb2,
+            pipeline_strided_batched_bias_rb4,
             library,
             tiled_cache: Mutex::new(HashMap::new()),
             tiled_f16_cache: Mutex::new(HashMap::new()),
@@ -3841,11 +3861,50 @@ impl MetalGemm {
         token: Option<&DispatchFailureCell>,
         kernel: StridedBatchedKernel,
     ) -> Result<(), MetalError> {
+        self.encode_strided_batched_impl(ctx, a_buf, b_buf, c_buf, call, None, token, kernel)
+    }
+
+    /// 行方向 bias（`bias[bias_offset + gi * bias_sg + row]`）と任意の ReLU を epilogue へ融合したバッチ版
+    /// （`gemm_tiled_strided_batched_bias*`。イシュー #4917）。
+    ///
+    /// - 前提: [`Self::encode_strided_batched_prepared_tracked`] と同じ。加えて bias 範囲
+    ///   `[offset, offset + (groups - 1) * sg + m)` が bias バッファに収まる（最初の encode より前に検査）。
+    /// - 数値: 累積部は bias なし版と同一で、`acc + bias`・ReLU は 1 GEMM ごとの `gemm_tiled_bias_act` と同じ式。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_strided_batched_bias_prepared_tracked(
+        &self,
+        ctx: &MetalContext,
+        a_buf: &MetalBuffer,
+        b_buf: &MetalBuffer,
+        c_buf: &MetalBuffer,
+        call: &StridedBatchedGemmCall,
+        bias: BatchedBias<'_>,
+        token: Option<&DispatchFailureCell>,
+    ) -> Result<(), MetalError> {
+        let kernel = select_strided_batched_kernel(call.m, call.n, call.k);
+        self.encode_strided_batched_impl(ctx, a_buf, b_buf, c_buf, call, Some(bias), token, kernel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_strided_batched_impl(
+        &self,
+        ctx: &MetalContext,
+        a_buf: &MetalBuffer,
+        b_buf: &MetalBuffer,
+        c_buf: &MetalBuffer,
+        call: &StridedBatchedGemmCall,
+        bias: Option<BatchedBias<'_>>,
+        token: Option<&DispatchFailureCell>,
+        kernel: StridedBatchedKernel,
+    ) -> Result<(), MetalError> {
         let kernel = guard_kernel_for_shape(kernel, call.m, call.n);
-        let pipeline = match kernel {
-            StridedBatchedKernel::Tiled16 => &self.pipeline_tiled_strided_batched,
-            StridedBatchedKernel::RegBlock2x2 => &self.pipeline_strided_batched_rb2,
-            StridedBatchedKernel::RegBlock4x4 => &self.pipeline_strided_batched_rb4,
+        let pipeline = match (kernel, bias.is_some()) {
+            (StridedBatchedKernel::Tiled16, false) => &self.pipeline_tiled_strided_batched,
+            (StridedBatchedKernel::RegBlock2x2, false) => &self.pipeline_strided_batched_rb2,
+            (StridedBatchedKernel::RegBlock4x4, false) => &self.pipeline_strided_batched_rb4,
+            (StridedBatchedKernel::Tiled16, true) => &self.pipeline_strided_batched_bias,
+            (StridedBatchedKernel::RegBlock2x2, true) => &self.pipeline_strided_batched_bias_rb2,
+            (StridedBatchedKernel::RegBlock4x4, true) => &self.pipeline_strided_batched_bias_rb4,
         };
         let to_err = |e: BatchError| MetalError::InvalidElementwiseShape { detail: e.0 };
         let bs = call.batch;
@@ -3887,27 +3946,58 @@ impl MetalGemm {
             .into_iter()
             .map(|(base, len)| bs.gemm_batch(base, len).map_err(to_err))
             .collect::<Result<Vec<_>, _>>()?;
+        // bias の範囲・u32 収容は最初の encode より前に検査する（MT-3 の検査済み結線だけを使う）。
+        let bias_wiring = match &bias {
+            None => None,
+            Some(bb) => {
+                let span = bs
+                    .groups
+                    .saturating_sub(1)
+                    .checked_mul(bb.sg)
+                    .and_then(|x| x.checked_add(call.m))
+                    .ok_or(MetalError::DimProductOverflow)?;
+                let to_u32 =
+                    |v: usize| u32::try_from(v).map_err(|_| MetalError::DimProductOverflow);
+                let (sg, bias_len) = (to_u32(bb.sg)?, to_u32(span)?);
+                let checked = encoder_args::check_buffer_args(&[encoder_args::BufferArg {
+                    buf: bb.buf,
+                    offset_elems: bb.offset,
+                    numel: span,
+                    elem_size: 4,
+                    writable: false,
+                    index: 6,
+                }])
+                .map_err(|e| MetalError::InvalidElementwiseShape {
+                    detail: format!("bias view: {e:?}"),
+                })?;
+                let checked = checked
+                    .into_iter()
+                    .next()
+                    .ok_or(MetalError::DimProductOverflow)?;
+                Some((checked, sg, bias_len, u32::from(bb.act_relu)))
+            }
+        };
+        let mut resources = vec![a_buf.raw(), b_buf.raw(), c_buf.raw()];
+        if let Some(bb) = &bias {
+            resources.push(bb.buf.raw());
+        }
 
-        ctx.encode(
-            "gemm_strided_batched",
-            &[a_buf.raw(), b_buf.raw(), c_buf.raw()],
-            token,
-            |encoder| {
-                for batch in &chunks {
-                    encode_dispatch_tiled_strided_batched(
-                        encoder,
-                        pipeline,
-                        kernel,
-                        (a_buf, call.a_offset),
-                        (b_buf, call.b_offset),
-                        (c_buf, call.c_offset),
-                        dims,
-                        strides,
-                        *batch,
-                    );
-                }
-            },
-        )
+        ctx.encode("gemm_strided_batched", &resources, token, |encoder| {
+            for batch in &chunks {
+                encode_dispatch_tiled_strided_batched(
+                    encoder,
+                    pipeline,
+                    kernel,
+                    (a_buf, call.a_offset),
+                    (b_buf, call.b_offset),
+                    (c_buf, call.c_offset),
+                    dims,
+                    strides,
+                    *batch,
+                    bias_wiring.as_ref(),
+                );
+            }
+        })
     }
 
     /// [`Self::encode_strided_bias_act_prepared`]／[`Self::
@@ -5177,6 +5267,20 @@ fn encode_dispatch(
     encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
 }
 
+/// [`MetalGemm::encode_strided_batched_bias_prepared_tracked`] の bias 引数。
+#[derive(Clone, Copy)]
+pub(crate) struct BatchedBias<'a> {
+    pub(crate) buf: &'a MetalBuffer,
+    /// bias の先頭要素 offset（`gi = 0` の row 0）。
+    pub(crate) offset: usize,
+    /// バッチ `gi` ごとの bias の進み幅（要素）。
+    pub(crate) sg: usize,
+    pub(crate) act_relu: bool,
+}
+
+/// 検査済みの bias 結線（MT-3）・`bias_sg`・`bias_len`（offset 適用後の長さ）・`act`。
+type BiasWiring<'a> = (encoder_args::CheckedBufferArg<'a>, u32, u32, u32);
+
 /// `gemm_tiled_strided_batched` のパイプライン設定・バッファ結線（0〜2）・`Dims`（3）・`GemmStrides`（4）・
 /// `GemmBatch`（5）の `setBytes`・dispatch（grid z = `batch.batch_count`）。範囲検査は
 /// [`MetalGemm::encode_strided_batched_prepared_tracked`] が済ませている。
@@ -5191,6 +5295,7 @@ fn encode_dispatch_tiled_strided_batched(
     dims: Dims,
     strides: GemmStrides,
     batch: GemmBatch,
+    bias: Option<&BiasWiring<'_>>,
 ) {
     encoder.setComputePipelineState(pipeline);
     let byte = |off: usize| off * std::mem::size_of::<f32>();
@@ -5221,6 +5326,11 @@ fn encode_dispatch_tiled_strided_batched(
             std::mem::size_of::<GemmBatch>(),
             5,
         );
+    }
+    // bias 版: 6 は検査済みの offset 付き結線（MT-3）、7〜9 は `constant uint&`（MT-2）。新規 `unsafe` なし。
+    if let Some((arg, sg, len, act)) = bias {
+        encoder_args::set_buffer_arg_at(encoder, arg);
+        encoder_args::set_u32_args(encoder, &[*sg, *len, *act], 7);
     }
     let threads_per_tg = MTLSize {
         width: THREADGROUP_SIDE,

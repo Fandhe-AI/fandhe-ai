@@ -1982,6 +1982,50 @@ fn gemm_tiled_strided_batched_source_retains_fma_order_and_guards() {
         );
     }
 }
+/// 行方向 bias 融合のバッチ版（イシュー #4917）が bias なし版と同じ累積・境界チェックを保ち、bias 添字の
+/// 境界検査を持ち、MMA を使わないことをロックする。
+#[test]
+fn gemm_batched_bias_kernels_retain_fma_order_and_guards() {
+    let start = GEMM_METAL_SOURCE
+        .find("kernel void gemm_tiled_strided_batched_bias(")
+        .expect("gemm_tiled_strided_batched_bias が見つかりません");
+    let body = &GEMM_METAL_SOURCE[start..];
+    for needle in [
+        "acc = fma(tile_a[lid.y][i], tile_b[i][lid.x], acc);",
+        "row < m && a_col < k",
+        "b_row < k && col < n",
+        "row < m && col < n",
+        "gid.z >= bb.batch_count",
+        "bi < (size_t)bias_len",
+        "float v = acc + bias[bi];",
+        "gemm_rb_body<2, true>(",
+        "gemm_rb_body<4, true>(",
+    ] {
+        assert!(
+            body.contains(needle),
+            "bias 版カーネルに `{needle}` が見つかりません"
+        );
+    }
+    let rb = &GEMM_METAL_SOURCE[GEMM_METAL_SOURCE
+        .find("static inline void gemm_rb_body(")
+        .unwrap()..start];
+    for needle in [
+        "bi >= (size_t)bias_len",
+        "v += bias[bi];",
+        "gemm_rb_body<4, false>(",
+        "gemm_rb_body<2, false>(",
+    ] {
+        let hay = if needle.starts_with("gemm_rb_body") {
+            GEMM_METAL_SOURCE
+        } else {
+            rb
+        };
+        assert!(hay.contains(needle), "`{needle}` が見つかりません");
+    }
+    for banned in ["simdgroup_multiply_accumulate", "fast::"] {
+        assert!(!body.contains(banned) && !rb.contains(banned));
+    }
+}
 /// レジスタブロッキング版（イシュー #4893）が K 方向の FMA 順・REQ-8 の手動境界チェック・64 bit offset・
 /// z ガードを保ち、simdgroup MMA を使わないことをロックする。
 #[test]
