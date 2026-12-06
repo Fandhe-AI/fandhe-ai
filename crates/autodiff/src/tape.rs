@@ -2825,6 +2825,9 @@ pub struct Tape {
     /// 見て過大に拒否しないよう、最終域へ戻す係数として使う。`rollback_to`・`reset` で
     /// 切り詰めたノード ID 分を必ず除く（ID 再利用による誤適用を防ぐ）。
     pub(crate) det_downstream_gain: RefCell<HashMap<usize, f64>>,
+    /// `Var::contiguous_shared` の表（入力ノード id → その `Op::Contiguous` ノード id）。
+    /// `rollback_to`・`reset` で切り詰めたノード分を除き、使う前にも op と入力 id を確かめる。
+    pub(crate) contiguous_memo: RefCell<HashMap<usize, usize>>,
     /// 葉プレフィックス長（#1048）。最初の非葉ノード（`Op::Leaf`/
     /// `Op::ResidentLeaf` 以外）が push された時点の `nodes.len()` を
     /// [`Tape::freeze_leaf_prefix`] が 1 回だけ `Some` に固定する。
@@ -2936,6 +2939,7 @@ impl Tape {
             epoch: Cell::new(0),
             last_eager_matmul: Cell::new(None),
             det_downstream_gain: RefCell::new(HashMap::new()),
+            contiguous_memo: RefCell::new(HashMap::new()),
             retained_leaf_len: Cell::new(None),
             checkpoints: RefCell::new(HashMap::new()),
             hooks: RefCell::new(crate::hooks::HookRegistry::default()),
@@ -3140,6 +3144,9 @@ impl Tape {
         self.det_downstream_gain
             .borrow_mut()
             .retain(|&id, _| id < point.0);
+        self.contiguous_memo
+            .borrow_mut()
+            .retain(|&k, &mut v| k < point.0 && v < point.0);
         self.retained_leaf_len.set(point.1);
     }
 
@@ -3241,6 +3248,7 @@ impl Tape {
         self.det_downstream_gain
             .get_mut()
             .retain(|&id, _| id < keep);
+        self.contiguous_memo.get_mut().clear();
         self.epoch.set(self.epoch.get() + 1);
         // checkpoint 区間（イシュー #1624）は葉プレフィックスより後ろの
         // ノードのみを指すため、上記 truncate で必ず区間の対象ノード
@@ -3849,7 +3857,7 @@ impl Tape {
 /// - 上記 2 段により、`id` を起点とする未実体化 elementwise 連結成分（`interior`）の distinct ノード数は
 ///   常に `MAX_FUSED_CHAIN_LEN` 以下で有界（diamond 型 DAG の重複カウントは早期実体化の側に倒すだけで
 ///   上界を破らない）。下記 `node_index` の線形探索（構築コスト O(n²)）も定数上限で有界。
-fn build_lazy_plan(
+pub(crate) fn build_lazy_plan(
     nodes: &[TapeNode],
     backend_ops: &dyn BackendOps,
     id: NodeId,
@@ -4587,8 +4595,20 @@ pub(crate) fn materialize_fallible<'a>(
     }
 
     let (plan, leaves, _root) = build_lazy_plan(nodes, ops, id)?;
+    finish_materialize_with_plan(nodes, ops, id, &plan, &leaves)
+}
+
+/// [`materialize_fallible`] の「プラン構築後」の段（`run_fused` → 能力不足なら per-op → `OnceCell` 設定）。
+/// `Var::max` の融合経路（`fused_max.rs`）が `Unsupported` の際に同じプランを再利用するため切り出している。
+pub(crate) fn finish_materialize_with_plan<'a>(
+    nodes: &'a [TapeNode],
+    ops: &dyn BackendOps,
+    id: NodeId,
+    plan: &FusionPlan,
+    leaves: &[Tensor<f32>],
+) -> Result<&'a Tensor<f32>, AutodiffError> {
     let leaf_refs: Vec<&Tensor<f32>> = leaves.iter().collect();
-    let computed = match ops.run_fused(&plan, &leaf_refs) {
+    let computed = match ops.run_fused(plan, &leaf_refs) {
         Ok(t) => t,
         // `Unsupported`／`ShapeMismatch` はいずれも「この融合バックエンド実装がこの `FusionPlan` を
         // 融合実行する能力を持たない」ことを意味する（上記 doc 参照）。per-op フォールバックへ委譲する。

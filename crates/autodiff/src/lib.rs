@@ -211,6 +211,7 @@ pub mod einsum_batch;
 mod error;
 mod eval;
 pub mod extremum_ops;
+mod fused_max;
 // f64 テープの `create_graph`（`TapeF64::backward_create_graph`。イシュー #3785・#3786。設計記録
 // `docs/autodiff-functional-transforms-design.md` §37・§38）は facade へ公開済み。`TapeF64::jvp`／`jacfwd`
 // （#3787・同 §39）は内部クレート限定で、facade 公開は #3788。
@@ -331,6 +332,8 @@ mod tape;
 #[cfg(test)]
 mod double_vjp_feasibility_tests;
 // `jvp`／`jacfwd` の受入テスト（イシュー #2940。テスト専用）。
+#[cfg(test)]
+mod conv1d_shared_contiguous_tests;
 #[cfg(test)]
 mod functional_ops_jvp_tests;
 #[cfg(test)]

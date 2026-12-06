@@ -507,3 +507,10 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 - 各変更（#4867・#4868・#4869・#4872）の単独の寄与は測っていない。CPU の改善が 3 件のどれによるかは分離していない。
 - `gemm_batched` の戦略は SME が選ばれる形に依存する。この C3 形（M4）ではバッチ方向並列が選ばれた。SME が選ばれる形での効果は未測定。
 - 同日の測り直しの CPU が §14 の記録値から 2.1% 外れた。比較の主行は測り直しとし、§14 の記録値との比も併記した。
+
+## 16. conv1d の転置入力の実体化を同じ入力ノードで共有する（#4895）
+
+- 変更: `Var::conv1d` の入力側の実体化を `Var::contiguous_shared` へ替え、同じ入力ノードへの 2 回目以降は既存の `Op::Contiguous` ノードを再利用する（`Tape::contiguous_memo`。`rollback_to`・`reset` で無効化し、使う前に op と入力 id を確かめる）。`Var::contiguous` と重みの実体化は変えていない。
+- 効果の範囲: 非 CPU の tape（Metal・CUDA）と、CPU で `reshape_view` が失敗したときの分岐。CPU の通常経路は #4848 で実体化 0 回のまま。
+- 実体化の回数: C3 形（`emb.transpose(1, 2)` に k=3/5/7 の 3 層）で 3 回から 1 回。逆伝播の合算は共有ノード側で `(g7 + g5) + g3` の同じ順序になり、順伝播・dx・dw・db は従来と bit 一致する（`crates/autodiff/src/conv1d_shared_contiguous_tests.rs`、`crates/facade/tests/conv1d_strided_input_bit_exact.rs`）。
+- 制約: Mac mini（Apple M4）での Metal 実機テスト（`--ignored`）と step 時間の before/after は未計測。CUDA 実機は未検証。
