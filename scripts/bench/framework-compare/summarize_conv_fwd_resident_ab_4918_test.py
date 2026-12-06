@@ -85,7 +85,7 @@ class Meta(unittest.TestCase):
             with open(p, "w", encoding="utf-8") as f:
                 f.write("round1: gate\n")
             with self.assertRaises(s.Invalid):
-                s.check_meta(None, None, p)
+                s.check_meta(None, None, p)  # 必須引数欠落でも Invalid
 
     def test_rule_sha_mismatch_invalid(self):
         with tempfile.TemporaryDirectory() as d:
@@ -96,6 +96,21 @@ class Meta(unittest.TestCase):
                 f.write("rule_sha256=deadbeef\ncpu_brand=Apple M4\n")
             with self.assertRaises(s.Invalid):
                 s.check_meta(e, r, None)
+
+    def test_missing_meta_invalid(self):
+        for args in [(None, None, None), ("e", None, "s"), ("e", "r", None)]:
+            with self.assertRaises(s.Invalid):
+                s.check_meta(*args)
+
+    def test_valid_meta_passes(self):
+        with tempfile.TemporaryDirectory() as d:
+            e, r, k = (os.path.join(d, n) for n in ("e", "r", "k"))
+            for path, body in ((r, "x"), (k, "")):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(body)
+            with open(e, "w", encoding="utf-8") as f:
+                f.write(f"rule_sha256={s.sha256_of(r)}\ncpu_brand=Apple M4\n")
+            s.check_meta(e, r, k)
 
 
 if __name__ == "__main__":

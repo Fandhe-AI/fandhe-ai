@@ -5,7 +5,7 @@
 - 入力: ランナーの results JSONL（k ごとに round 順で header 行 1 + row 行 180）。
 - 代表値は 5 round の round 中央値の中央値。min-max は round 中央値の範囲。
 - 判定: ADOPT / RETURN_TO_OWNER / KEEP / INVALID。INVALID は終了コード 1。
-- 使い方: summarize_conv_fwd_resident_ab_4918.py <results.jsonl> [--env-info F --rule F --skipped F]
+- 使い方: summarize_conv_fwd_resident_ab_4918.py <results.jsonl> --env-info F --rule F --skipped F（3 つとも必須。欠けたら INVALID）
 """
 import hashlib
 import json
@@ -113,21 +113,21 @@ def sha256_of(path):
 
 
 def check_meta(env_info, rule, skipped):
-    if skipped is not None:
-        with open(skipped, encoding="utf-8") as f:
-            if f.read().strip():
-                raise Invalid("skipped ログが空でない（ゲート不通過・失敗あり）")
-    if env_info is not None:
-        kv = {}
-        with open(env_info, encoding="utf-8") as f:
-            for line in f:
-                if "=" in line:
-                    a, b = line.rstrip("\n").split("=", 1)
-                    kv[a] = b
-        if rule is not None and kv.get("rule_sha256") != sha256_of(rule):
-            raise Invalid("env_info の rule_sha256 が RULE.txt と一致しない")
-        if kv.get("cpu_brand") != "Apple M4":
-            raise Invalid("cpu_brand が Apple M4 でない")
+    if env_info is None or rule is None or skipped is None:
+        raise Invalid("--env-info・--rule・--skipped は必須（機体同定・規則ハッシュ・ゲート通過を検証できない）")
+    with open(skipped, encoding="utf-8") as f:
+        if f.read().strip():
+            raise Invalid("skipped ログが空でない（ゲート不通過・失敗あり）")
+    kv = {}
+    with open(env_info, encoding="utf-8") as f:
+        for line in f:
+            if "=" in line:
+                a, b = line.rstrip("\n").split("=", 1)
+                kv[a] = b
+    if kv.get("rule_sha256") != sha256_of(rule):
+        raise Invalid("env_info の rule_sha256 が RULE.txt と一致しない")
+    if kv.get("cpu_brand") != "Apple M4":
+        raise Invalid("cpu_brand が Apple M4 でない")
 
 
 def render(res, verdict):
