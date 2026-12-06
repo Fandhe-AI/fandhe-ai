@@ -22,6 +22,26 @@ def parse(lines):
     return rows
 
 
+ROUNDS = 5
+SHAPES = 9
+
+
+def validate(rows):
+    """round 1..ROUNDS それぞれに SHAPES 形が重複なく揃っているかを検査し、問題の説明を返す（空なら正常）。"""
+    per_round = {}
+    for d in rows:
+        per_round.setdefault(d.get("round"), []).append((d["k_conv"], d["section"]))
+    problems = []
+    for r in range(1, ROUNDS + 1):
+        keys = per_round.get(str(r), [])
+        if len(keys) != SHAPES or len(set(keys)) != SHAPES:
+            problems.append(f"round {r}: {len(keys)} 行（重複除き {len(set(keys))} 形。期待 {SHAPES} 形）")
+    extra = sorted(k for k in per_round if k not in {str(r) for r in range(1, ROUNDS + 1)})
+    if extra:
+        problems.append(f"想定外の round: {extra}")
+    return problems
+
+
 def aggregate(rows):
     groups = {}
     for d in rows:
@@ -68,7 +88,12 @@ def main(argv):
         return 2
     step = float(argv[2]) if len(argv) > 2 else STEP_MS_DEFAULT
     with open(argv[1], encoding="utf-8") as fh:
-        print(render(aggregate(parse(fh)), step))
+        rows = parse(fh)
+    problems = validate(rows)
+    if problems:
+        print("結果が不完全（規定の 5 round × 9 形が揃っていない）: " + "; ".join(problems), file=sys.stderr)
+        return 1
+    print(render(aggregate(rows), step))
     return 0
 
 

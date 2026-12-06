@@ -23,4 +23,12 @@ assert aggs[0]["per_min"] == 3.0 and aggs[0]["per_max"] == 7.0
 out = s.render(aggs, 100.0)
 assert "+2.500 ms" in out and "+2.5%" in out
 assert "該当なし" in s.render(s.aggregate(s.parse([line(1, False, 4.0, 2.0)])), 100.0)
+full = []
+for r in range(1, 6):
+    for i in range(9):
+        full.append(line(r, False, 4.0, 2.0).replace("k_conv=5", f"k_conv={i}").replace("round=%d" % r, "round=%d" % r))
+assert s.validate(s.parse(full)) == []
+assert s.validate(s.parse(full[:-1]))
+assert s.validate(s.parse(full + [full[0]]))
+assert s.validate(s.parse(full[9:]))
 print("ok")
