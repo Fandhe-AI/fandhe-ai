@@ -262,7 +262,7 @@ Makefile は薄い入口で、処理の定義は `scripts/*.sh` にあります�
 | `make test-ignored-metal` | Metal 実機専用: `backend-metal` の `#[ignore]` 分離テストのみ実行・release（TASK-1.8e・#42） |
 | `make test-ignored-metal-facade` | Metal 実機専用: facade（`fandhe-ai`）の `DeviceParamStore` 契約 `#[ignore]` テストのみ実行・release（イシュー #1898） |
 | `make deny` | `cargo deny --locked check advisories bans licenses sources`（依存の脆弱性・重複・ライセンス・取得元監査〈#353〉。`cargo-deny` 未導入なら自動導入） |
-| `make deps-forbidden` | 依存禁止リスト（burn 系等）の混入検査 |
+| `make deps-forbidden` | 依存禁止リスト（burn 系等）の混入検査・テスト fixture の `Cargo.lock` の版ずれ検査 |
 | `make ci` | CI（`.github/workflows/ci.yml`）と同一チェックの一括実行 |
 
 `Cargo.toml`（TASK-1.1）・`deny.toml`（TASK-1.3）はいずれも追加済みのため cargo 系ターゲットは deny を含め全て実行されます。detect ガード（`HAS_CARGO`／`HAS_DENY` 判定）は、CI の detect ステップと同一の冪等セルフヒール方針（`.claude/rules/ci.md`）のフェイルセーフとして残置しています。`cargo-deny` サブコマンドは `make setup` の対象外ですが、`make deny`（`make ci` 経由も含む）実行時に未導入なら `cargo install cargo-deny --locked` で自動導入するため（CI の `deny` ジョブと同一の冪等セルフヒール方針）、クリーンなホスト環境でも追加手順なしで実行できます。開発コンテナ（後述）にはビルド時に導入済みです。
