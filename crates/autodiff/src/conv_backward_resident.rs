@@ -62,6 +62,8 @@ pub fn conv2d_backward_resident_unchecked(
     })?;
 
     let be = AutodiffError::Backend;
+    // 順伝播は device buffer を持ち越さず（`Tape` は `Send` で保持できない）、host 値の同一性も
+    // 保証できないため、3 本とも毎回 upload する（設計記録 §7）。
     let x_dev = mem.upload(input).map_err(be)?;
     let w_dev = mem.upload(weight).map_err(be)?;
     let g_dev = mem.upload(upstream).map_err(be)?;

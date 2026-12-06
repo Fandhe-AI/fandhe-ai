@@ -207,3 +207,131 @@ fn resident_dw_db_share_one_readback_without_copy() {
         "dW bias 有無",
     );
 }
+
+use fandhe_ai_tensor_core::{
+    BackendError, Device, DeviceBuffer, DeviceBufferView, DispatchFailureCell, MemoryOps,
+};
+
+/// `upload` の回数だけを数える `BackendOps` ラッパー（他は CPU へ委譲）。
+struct CountingOps {
+    inner: CpuBackendOps,
+    uploads: std::cell::Cell<usize>,
+}
+
+impl MemoryOps for CountingOps {
+    fn alloc_zeroed(&self, shape: &[usize]) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.inner.alloc_zeroed(shape)
+    }
+    fn upload(&self, t: &Tensor<f32>) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.uploads.set(self.uploads.get() + 1);
+        self.inner.upload(t)
+    }
+    fn download(&self, b: &DeviceBuffer<f32>) -> Result<Tensor<f32>, BackendError> {
+        self.inner.download(b)
+    }
+}
+
+macro_rules! delegate_unary {
+    ($($name:ident),*) => {$(
+        fn $name(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            self.inner.$name(a)
+        }
+    )*};
+}
+
+impl BackendOps for CountingOps {
+    fn device(&self) -> Device {
+        self.inner.device()
+    }
+    fn gemm(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        self.inner.gemm(a, b)
+    }
+    fn add(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        self.inner.add(a, b)
+    }
+    fn mul(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        self.inner.mul(a, b)
+    }
+    delegate_unary!(relu, exp, tanh);
+    fn sum(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+        self.inner.sum(a, dim)
+    }
+    fn max(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+        self.inner.max(a, dim)
+    }
+    fn memory_ops(&self) -> Option<&dyn MemoryOps> {
+        Some(self)
+    }
+    fn conv2d_backward_weight_device_tracked(
+        &self,
+        input: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        params: &Conv2dParams,
+        grad: &mut DeviceBuffer<f32>,
+        offsets: (usize, Option<usize>),
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .conv2d_backward_weight_device_tracked(input, g, params, grad, offsets, token)
+    }
+    fn conv2d_backward_input_device_tracked(
+        &self,
+        weight: DeviceBufferView<'_>,
+        g: DeviceBufferView<'_>,
+        input_shape: &[usize],
+        params: &Conv2dParams,
+        token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.inner
+            .conv2d_backward_input_device_tracked(weight, g, input_shape, params, token)
+    }
+}
+
+/// 入力・重み・上流は毎回 upload へ戻り（呼び出しをまたぐ持ち越しが無い）、
+/// 値を差し替えれば出力が追従する（古い値の再利用がない）。
+#[test]
+fn resident_uploads_every_operand_each_call_and_tracks_replaced_values() {
+    let c = &CASES[1];
+    let mk = |seed: u64, shape: &[usize]| {
+        Tensor::new(fill(seed, shape.iter().product()), shape).unwrap()
+    };
+    let ops = CountingOps {
+        inner: CpuBackendOps::new(),
+        uploads: std::cell::Cell::new(0),
+    };
+    let g = mk(3, &c.g_shape());
+    let run = |x: &Tensor<f32>, w: &Tensor<f32>| {
+        let before = ops.uploads.get();
+        let (dx, dw, _) = conv2d_backward_resident_unchecked(&ops, x, w, &g, &c.params(), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ops.uploads.get() - before, 3, "入力・重み・上流の 3 本");
+        (
+            dx.contiguous().as_slice().unwrap().to_vec(),
+            dw.contiguous().as_slice().unwrap().to_vec(),
+        )
+    };
+    let (x1, w1) = (mk(1, &c.x_shape()), mk(2, &c.w_shape()));
+    let (dx_a, dw_a) = run(&x1, &w1);
+    let (dx_b, dw_b) = run(&x1, &w1);
+    assert_bits(&dx_a, &dx_b, "同一 Tensor の再実行 dX");
+    assert_bits(&dw_a, &dw_b, "同一 Tensor の再実行 dW");
+
+    let (x2, w2) = (mk(11, &c.x_shape()), mk(12, &c.w_shape()));
+    let (dx_c, dw_c) = run(&x2, &w2);
+    let (rdx, rdw, _) = tape_backward(
+        c,
+        x2.as_slice().unwrap(),
+        w2.as_slice().unwrap(),
+        g.as_slice().unwrap(),
+        None,
+    );
+    assert_bits(&dx_c, &rdx, "差し替え後 dX");
+    assert_bits(&dw_c, &rdw, "差し替え後 dW");
+    assert!(
+        dx_c.iter()
+            .zip(&dx_a)
+            .any(|(a, b)| a.to_bits() != b.to_bits()),
+        "値が変われば出力も変わる"
+    );
+}
