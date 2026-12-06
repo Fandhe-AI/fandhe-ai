@@ -198,3 +198,12 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
 - W2 は段ごとに同期するため、キャッシュやオーバーラップが実運用と異なる（和は一致したが、一括実行との差は記録していない）。
 - F1 は `linear_forward_device` の小形状で、dispatch の中身が conv 逆伝播と異なる。
 - 縮約段の内訳（dW 側と db 側）は未取得。M4 Max は測定していない。
+
+## 9. dX・dW の GEMM をバッチ軸 1 dispatch にまとめる（#4892）
+
+- 背景: §8 の段別実測で dW GEMM・dX GEMM は `(n, g)` ごとの 64 dispatch（C3: N=64・G=1）で、gpu_busy の 2 番目に大きい段だった。1 dispatch あたりの仕事が小さい。
+- 実装: 新カーネル `gemm_tiled_strided_batched`（`shaders/gemm.metal`）が `z = n * groups + g` を grid の z に載せ、A・B・C の offset を `n * *_sn + g * *_sg` で進める。K 方向の `fma` 順・手動境界チェック・転置分岐は `gemm_tiled_bias_act` と同一で、GEMM ごとの dispatch と bit 一致する（bias・act なし）。split-K の `tgid.z` とは別カーネル・別構造体（`GemmBatch`）で混ぜない。
+- ホスト: 検査・分割は `gemm_batch_model.rs`（Linux で単体テスト）。`MetalGemm::encode_strided_batched_prepared_tracked` が先頭と末尾のバッチの両方で範囲検査し、C の領域の重なり・`u32` 超過は encode 前に拒否する。プラン（`ConvBackwardWeightPlan::dw_batch`・`ConvBackwardInputPlan::batch`）が `None`（検査不可）のときは従来の `(n, g)` ごとの経路へ落ちる。
+- 数値契約: tolerance・baseline・判定式・soft-f64 縮約は不変。
+- 未検証: Mac 実機での bit 一致（`gemm_strided_batched_real_device_tests_4892`・既存の `conv2d_backward_resident_real_device`）と、dW・dX GEMM の GPU 時間の変化の実測は未実施。実測は事前登録規則を先にコミットしてから行う。
+- 申し送り: #4893（`gemm_tiled_bias_act` のレジスタブロッキング）の変更は、本カーネルには自動では波及しない。同じ変更が要る。

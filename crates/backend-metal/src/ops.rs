@@ -2813,7 +2813,7 @@ impl MetalBackendOps {
     /// # 構成
     /// 全検査と dispatch 計画は純関数 `conv_backward_model::plan_conv2d_backward_weight_device` が**最初の
     /// encode より前**に済ませる（A03・A04）。確保（col・dW 縮約前・db 用の転置済み行）をすべて済ませてから、
-    /// im2col(input) → `(n, g)` ごとの NT の GEMM → （db ありなら）`g` の転置 im2col の順に積み、
+    /// im2col(input) → 全 `(n, g)` の NT の GEMM（バッチ軸 1 dispatch。不可なら `(n, g)` ごと）→ （db ありなら）`g` の転置 im2col の順に積み、
     /// **`grad` を書く 2 つの縮約を最後に 1 回の `ctx.encode`** で積む（途中の encode が失敗しても `grad` へは
     /// 何も積まれない。encode 時点で検出できる範囲）。新しいシェーダーも新規 `unsafe` もない。
     ///
@@ -2895,26 +2895,38 @@ impl MetalBackendOps {
 
         ic.encode_im2col_resident_tracked(&ctx, in_buf, &col, &plan.col_dims, token)
             .map_err(launch)?;
-        for i in 0..plan.dw_call_count() {
-            let call = plan.dw_call(i);
-            gemm.encode_strided_bias_act_prepared_with_c_offset(
+        if let Some(batch) = plan.dw_batch() {
+            gemm.encode_strided_batched_prepared_tracked(
                 &ctx,
                 g_buf,
-                call.a_offset,
-                call.a_layout,
                 &col,
-                call.b_offset,
-                call.b_layout,
-                None,
-                false,
                 &dw_full,
-                call.c_offset,
-                call.m,
-                call.n,
-                call.k,
+                &batch,
                 Some(token),
             )
             .map_err(launch)?;
+        } else {
+            for i in 0..plan.dw_call_count() {
+                let call = plan.dw_call(i);
+                gemm.encode_strided_bias_act_prepared_with_c_offset(
+                    &ctx,
+                    g_buf,
+                    call.a_offset,
+                    call.a_layout,
+                    &col,
+                    call.b_offset,
+                    call.b_layout,
+                    None,
+                    false,
+                    &dw_full,
+                    call.c_offset,
+                    call.m,
+                    call.n,
+                    call.k,
+                    Some(token),
+                )
+                .map_err(launch)?;
+            }
         }
         if let (Some(td), Some(rows)) = (plan.transpose_dims.as_ref(), rows.as_ref()) {
             ic.encode_im2col_resident_tracked(&ctx, g_buf, rows, td, token)
@@ -2932,7 +2944,7 @@ impl MetalBackendOps {
 
     /// [`BackendOps::conv2d_backward_input_device_tracked`] の本体（イシュー #4514。承認記録 §12 の
     /// MT-5・MT-16）。検査と計画は `conv_backward_model::plan_conv2d_backward_input_device` が最初の encode
-    /// より前に済ませる。`(n, g)` ごとの TN の GEMM（`w_gᵀ @ g`）で d_col `[N, G, K_g, P]` を作り、
+    /// より前に済ませる。全 `(n, g)` の TN の GEMM（`w_gᵀ @ g`。バッチ軸 1 dispatch。不可なら `(n, g)` ごと）で d_col `[N, G, K_g, P]` を作り、
     /// `MetalIm2col::encode_col2im_resident_tracked` で dX へ積む（待たない・`token` は全 encode へ。L3）。
     /// d_col は `alloc_uninit_pooled`（GEMM が全要素を書く）、dX は呼び出し元へ escape するため
     /// `static_metal_memory()` で確保する。入力が空なら確保だけを返す。
@@ -2991,26 +3003,38 @@ impl MetalBackendOps {
         let dx_dev_buf = mem.alloc_zeroed(&plan.input_shape)?;
         let dx_buf = metal_buffer_ref(&dx_dev_buf, "conv2d_backward_input_device: output")?;
 
-        for i in 0..plan.call_count() {
-            let call = plan.call(i);
-            gemm.encode_strided_bias_act_prepared_with_c_offset(
+        if let Some(batch) = plan.batch() {
+            gemm.encode_strided_batched_prepared_tracked(
                 &ctx,
                 w_buf,
-                call.a_offset,
-                call.a_layout,
                 g_buf,
-                call.b_offset,
-                call.b_layout,
-                None,
-                false,
                 &d_col,
-                call.c_offset,
-                call.m,
-                call.n,
-                call.k,
+                &batch,
                 Some(token),
             )
             .map_err(launch)?;
+        } else {
+            for i in 0..plan.call_count() {
+                let call = plan.call(i);
+                gemm.encode_strided_bias_act_prepared_with_c_offset(
+                    &ctx,
+                    w_buf,
+                    call.a_offset,
+                    call.a_layout,
+                    g_buf,
+                    call.b_offset,
+                    call.b_layout,
+                    None,
+                    false,
+                    &d_col,
+                    call.c_offset,
+                    call.m,
+                    call.n,
+                    call.k,
+                    Some(token),
+                )
+                .map_err(launch)?;
+            }
         }
         ic.encode_col2im_resident_tracked(&ctx, &d_col, dx_buf, &plan.dims, token)
             .map_err(launch)?;
