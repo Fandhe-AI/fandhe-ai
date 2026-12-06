@@ -1982,3 +1982,47 @@ fn gemm_tiled_strided_batched_source_retains_fma_order_and_guards() {
         );
     }
 }
+/// レジスタブロッキング版（イシュー #4893）が K 方向の FMA 順・REQ-8 の手動境界チェック・64 bit offset・
+/// z ガードを保ち、simdgroup MMA を使わないことをロックする。
+#[test]
+fn gemm_regblock_source_retains_fma_order_and_guards() {
+    let start = GEMM_METAL_SOURCE
+        .find("static inline void gemm_rb_body(")
+        .expect("gemm_rb_body が見つかりません");
+    let end = GEMM_METAL_SOURCE[start..]
+        .find("kernel void gemm_tiled_strided_batched_rb4(")
+        .expect("rb4 カーネルが見つかりません")
+        + start;
+    let body = &GEMM_METAL_SOURCE[start..end];
+    for needle in [
+        "acc[i][j] = fma(ar_[i], br_[j], acc[i][j]);",
+        "for (uint kk = 0; kk < TILE; kk++)",
+        "uint num_tiles = k / TILE + ((k % TILE != 0) ? 1u : 0u);",
+        "grow < (size_t)m && gk < (size_t)k",
+        "gbk < (size_t)k && gcol < (size_t)n",
+        "row < (size_t)m && col < (size_t)n",
+        "acc[i][j] = 0.0;",
+        "st.trans_a != 0",
+        "st.trans_b != 0",
+        "ni * (size_t)bb.a_sn + gi * (size_t)bb.a_sg",
+        "(size_t)tgid.y * (size_t)BLK",
+    ] {
+        assert!(
+            body.contains(needle),
+            "gemm_rb_body に `{needle}` が見つかりません"
+        );
+    }
+    for banned in [
+        "simdgroup_multiply_accumulate",
+        "simdgroup_matrix",
+        "fast::",
+    ] {
+        assert!(
+            !body.contains(banned),
+            "gemm_rb_body に `{banned}` は使えません"
+        );
+    }
+    let tail = &GEMM_METAL_SOURCE[end..];
+    assert_eq!(tail.matches("tgid.z >= bb.batch_count").count(), 2);
+    assert!(tail.contains("kernel void gemm_tiled_strided_batched_rb2("));
+}

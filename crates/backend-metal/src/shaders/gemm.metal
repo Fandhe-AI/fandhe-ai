@@ -3420,3 +3420,136 @@ kernel void gemm_tiled_strided_batched(
         c_z[(size_t)row * (size_t)n + (size_t)col] = acc;
     }
 }
+
+// イシュー #4893: `gemm_tiled_strided_batched` のレジスタブロッキング版。各スレッド（16×16）が出力
+// `R×R` 個を持つ。出力 `(i, j)` の行・列は `origin + lid + 16 * {i, j}`（ストライド配置）。
+// bit 一致の契約: 出力ごとに独立の累積子を 0 で初期化し、K は旧カーネルと同じ TILE 幅で、各出力へ
+// `fma(a, b, acc)` を kk 昇順に積む（split-K・simdgroup MMA・fast-math は使わない）。変えるのは
+// 出力の割り当てと協調ロードの担当だけ。範囲外とパディングは A・B の両方を 0 埋めし（`0 * inf` 回避）、
+// ストアは `row < m && col < n` の出力だけ書く（REQ-8）。tile 配列は `RB_TILE_ELEMS` 要素以上を渡す。
+template <uint R>
+static inline void gemm_rb_body(
+    device const float* a,
+    device const float* b,
+    device float* c,
+    constant Dims& dims,
+    constant GemmStrides& st,
+    constant GemmBatch& bb,
+    uint3 tgid,
+    uint3 lid,
+    threadgroup float* tile_a,
+    threadgroup float* tile_b
+) {
+    const uint BLK = 16u * R;
+    uint z = bb.batch_base + tgid.z;
+    size_t ni = (size_t)(z / bb.groups);
+    size_t gi = (size_t)(z % bb.groups);
+    device const float* a_z = a + ni * (size_t)bb.a_sn + gi * (size_t)bb.a_sg;
+    device const float* b_z = b + ni * (size_t)bb.b_sn + gi * (size_t)bb.b_sg;
+    device float* c_z = c + ni * (size_t)bb.c_sn + gi * (size_t)bb.c_sg;
+
+    uint m = dims.m, n = dims.n, k = dims.k;
+    size_t row0 = (size_t)tgid.y * (size_t)BLK;
+    size_t col0 = (size_t)tgid.x * (size_t)BLK;
+    uint tid = lid.y * 16u + lid.x;
+
+    float acc[R][R];
+    for (uint i = 0; i < R; i++) {
+        for (uint j = 0; j < R; j++) {
+            acc[i][j] = 0.0;
+        }
+    }
+
+    uint num_tiles = k / TILE + ((k % TILE != 0) ? 1u : 0u);
+    for (uint t = 0; t < num_tiles; t++) {
+        for (uint q = 0; q < R; q++) {
+            uint idx = tid + q * 256u;
+            // A: tile_a[r * TILE + kk]。trans_a 別に連続アドレスを連続スレッドへ割り当てる。
+            uint ar = (st.trans_a != 0) ? (idx % BLK) : (idx / TILE);
+            uint ak = (st.trans_a != 0) ? (idx / BLK) : (idx % TILE);
+            size_t grow = row0 + (size_t)ar;
+            size_t gk = (size_t)t * (size_t)TILE + (size_t)ak;
+            tile_a[ar * TILE + ak] = (grow < (size_t)m && gk < (size_t)k)
+                ? (st.trans_a != 0
+                       ? a_z[gk * (size_t)st.lda + grow]
+                       : a_z[grow * (size_t)st.lda + gk])
+                : 0.0;
+            // B: tile_b[kk * BLK + cc]。
+            uint bk = (st.trans_b != 0) ? (idx % TILE) : (idx / BLK);
+            uint bc = (st.trans_b != 0) ? (idx / TILE) : (idx % BLK);
+            size_t gbk = (size_t)t * (size_t)TILE + (size_t)bk;
+            size_t gcol = col0 + (size_t)bc;
+            tile_b[bk * BLK + bc] = (gbk < (size_t)k && gcol < (size_t)n)
+                ? (st.trans_b != 0
+                       ? b_z[gcol * (size_t)st.ldb + gbk]
+                       : b_z[gbk * (size_t)st.ldb + gcol])
+                : 0.0;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < TILE; kk++) {
+            float ar_[R];
+            float br_[R];
+            for (uint i = 0; i < R; i++) {
+                ar_[i] = tile_a[(lid.y + 16u * i) * TILE + kk];
+                br_[i] = tile_b[kk * BLK + lid.x + 16u * i];
+            }
+            for (uint i = 0; i < R; i++) {
+                for (uint j = 0; j < R; j++) {
+                    acc[i][j] = fma(ar_[i], br_[j], acc[i][j]);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < R; i++) {
+        size_t row = row0 + (size_t)lid.y + (size_t)(16u * i);
+        for (uint j = 0; j < R; j++) {
+            size_t col = col0 + (size_t)lid.x + (size_t)(16u * j);
+            if (row < (size_t)m && col < (size_t)n) {
+                c_z[row * (size_t)n + col] = acc[i][j];
+            }
+        }
+    }
+}
+
+// 出力タイル 64×64（1 スレッド 4×4）。
+kernel void gemm_tiled_strided_batched_rb4(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant Dims& dims [[buffer(3)]],
+    constant GemmStrides& st [[buffer(4)]],
+    constant GemmBatch& bb [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup float tile_a[64 * 16];
+    threadgroup float tile_b[16 * 64];
+    if (tgid.z >= bb.batch_count) {
+        return;
+    }
+    gemm_rb_body<4>(a, b, c, dims, st, bb, tgid, lid, tile_a, tile_b);
+}
+
+// 出力タイル 32×32（1 スレッド 2×2）。
+kernel void gemm_tiled_strided_batched_rb2(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant Dims& dims [[buffer(3)]],
+    constant GemmStrides& st [[buffer(4)]],
+    constant GemmBatch& bb [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup float tile_a[32 * 16];
+    threadgroup float tile_b[16 * 32];
+    if (tgid.z >= bb.batch_count) {
+        return;
+    }
+    gemm_rb_body<2>(a, b, c, dims, st, bb, tgid, lid, tile_a, tile_b);
+}

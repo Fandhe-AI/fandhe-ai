@@ -682,6 +682,12 @@ mod conv_backward_wait_diag_tests_4871;
 // イシュー #4892: バッチ軸 1 dispatch の GEMM と GEMM ごとの dispatch の bit 一致（実機 #[ignore]）。
 #[cfg(all(test, target_os = "macos"))]
 mod gemm_strided_batched_real_device_tests_4892;
+// イシュー #4893: レジスタブロッキング版バッチ GEMM と旧カーネルの bit 一致（実機 #[ignore]）。
+#[cfg(all(test, target_os = "macos"))]
+mod gemm_regblock_real_device_tests_4893;
+// イシュー #4893: 旧カーネルとレジスタブロッキング版の GPU 時間 A/B（実機 #[ignore]・診断）。
+#[cfg(all(test, target_os = "macos"))]
+mod conv_bwd_gemm_regblock_diag_tests_4893;
 
 // `MTLCreateSystemDefaultDevice` は CoreGraphics framework がリンクされた
 // バイナリでのみ確実にデバイスを返す（プレーンな CLI バイナリ ―― 本クレートの
