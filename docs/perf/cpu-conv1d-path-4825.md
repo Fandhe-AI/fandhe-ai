@@ -47,7 +47,7 @@
 - aarch64 で SME が選ばれる形（本番 SME 経路の m,n>=256 かつ k>=64、および m=64 専用経路）は対象外で従来の並列経路へ戻す（直列版が NEON になりカーネルが変わるため。`batch_parallel_serial_eligible`）。
 - 閾値の根拠: `sweep_batch_strategy`（`#[ignore]`・戦略を強制して交互に 5 回中央値）の x86_64 Linux 10 コア掃引（`logs/cpu-gemm-batched-4869/sweep-x86_64.txt`）。B=2〜256・NN／TN／NT で、256^3 以下は概ね 1.3 倍以上、C3 の 3 形（B=64）は 1.6〜2.9 倍（NN 1.58／2.64／2.95）速い。512^3 は B>=16 で 0.9〜1.6 倍と揺れるため上限 `2^24` で除外した。
 - 注意: 計測機は他ジョブと共有（load average 約 23）で比が大きく揺れる。数値は参考値で、掃引の比の絶対値（10 倍超など）は雑音を含む。`conv1d_cpu_path_stage_timings` の前後比較も雑音で有意差を言えなかった。
-- 未検証: Mac 実機（aarch64・SME）での効果、GB10 の affinity プールとの相互作用。
+- Mac mini（Apple M4）の C3 学習での測り直しは `docs/perf/train-c3-step-breakdown.md` §15（#4874）。この形では SME が選ばれずバッチ方向並列が通ったことを `sample` で確認した。SME が選ばれる形での効果と GB10 の affinity プールとの相互作用は未検証。
 
 ## stride 読み経路の N 方向並列化と行単位読み（#4868）
 
@@ -55,4 +55,4 @@
 - 計測（Linux 10 コア・共有機で雑音大・C3 形 N=64・Cin=64・L=256・`conv1d_cpu_path_strided_input_im2col` の `strided_im2col`・各 3 回）:
   - 変更前: k=3 で 7〜15 ms・k=5 で 7〜12 ms・k=7 で 17〜18 ms。
   - 変更後: k=3 で 1.4〜2.1 ms・k=5 で 2.4〜3.2 ms・k=7 で 3.6〜4.6 ms。
-  - 並列化と行読みの寄与は分離していない（`RAYON_NUM_THREADS=1` 比較は未実施）。Linux の参考値で、Mac 実測は未実施。
+  - 並列化と行読みの寄与は分離していない（`RAYON_NUM_THREADS=1` 比較は未実施）。Linux の参考値。Mac mini の C3 学習での測り直しは `docs/perf/train-c3-step-breakdown.md` §15（#4874。3 件の寄与は分離していない）。

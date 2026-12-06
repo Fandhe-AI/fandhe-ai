@@ -1,0 +1,90 @@
+== round1 pre 03:27:19
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  3.3 /usr/sbin/cfprefsd
+  2.8 /usr/libexec/opendirectoryd
+  2.7 /usr/sbin/bluetoothd
+  2.0 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.2 /usr/libexec/sharingd
+== round1 post 03:28:11
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.6 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.2 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  0.6 /usr/sbin/bluetoothd
+  0.6 /usr/libexec/sharingd
+  0.4 /usr/libexec/rapportd
+== round2 pre 03:29:11
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  4.2 /usr/sbin/mDNSResponder
+  4.2 /System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Resources/backgroundtaskmanagementd
+  4.0 /usr/libexec/trustd
+  3.3 /usr/libexec/smd
+  1.7 /usr/sbin/bluetoothd
+== round2 post 03:30:02
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.5 /usr/libexec/dasd
+  0.3 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+  0.2 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.1 bash
+  0.1 /usr/libexec/wifip2pd
+== round3 pre 03:31:33
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.0 /usr/sbin/bluetoothd
+  0.9 /usr/libexec/opendirectoryd
+  0.6 /usr/libexec/sharingd
+  0.6 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+  0.4 /usr/libexec/runningboardd
+== round3 post 03:32:24
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.5 /usr/sbin/cfprefsd
+  2.2 /usr/sbin/bluetoothd
+  0.8 /usr/sbin/mDNSResponder
+  0.8 /usr/libexec/sharingd
+  0.8 /usr/libexec/rapportd
+== round4 pre 03:33:24
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  3.8 /usr/libexec/trustd
+  3.8 /System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Resources/backgroundtaskmanagementd
+  3.1 /usr/libexec/smd
+  2.2 /usr/libexec/opendirectoryd
+  0.5 /usr/libexec/logd
+== round4 post 03:34:16
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.6 /usr/libexec/configd
+  2.0 /usr/libexec/dasd
+  1.4 /usr/libexec/sharingd
+  1.3 /usr/libexec/rapportd
+  1.3 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+== round5 pre 03:35:16
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.0 /usr/sbin/bluetoothd
+  0.9 /usr/libexec/sharingd
+  0.8 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.7 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.6 /usr/libexec/rapportd
+== round5 post 03:36:07
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  0.7 /usr/libexec/sharingd
+  0.6 /usr/sbin/bluetoothd
+  0.6 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+  0.4 /usr/libexec/rapportd
+  0.3 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
