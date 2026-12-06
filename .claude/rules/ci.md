@@ -48,6 +48,7 @@ fmt / clippy / test / cargo-deny の 4 ジョブ実体は Fandhe-AI/actions の 
 ## 依存禁止検査（TASK-1.2）
 
 - 依存禁止リスト（`burn` 系一式・`cubecl`・`candle`・`tch`・`ndarray`。deps-policy.md）の混入は CI で機械検査する。検査は `Cargo.lock` を対象とし fail-closed で判定する
+- 同じ deps-forbidden ジョブで、`crates/` 配下のテスト fixture（空 `[workspace]` の独立 crate）の `Cargo.lock` を `scripts/check-fixture-locks.sh`（`cargo metadata --locked`）で検査する。root の `--locked` ビルドの対象外のため、`workspace.version` を上げると path 依存の版ずれがここで失敗する。是正手順は `docs/crates-io-publishing-order.md` §4
 
 ## 実機依存
 
