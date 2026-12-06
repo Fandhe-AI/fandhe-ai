@@ -190,10 +190,15 @@ impl StridedBatchedKernel {
     }
 }
 
-/// 既定のカーネル選択。実測（`docs/metal-conv-backward-tape-resident-design.md`）で採用条件を満たした
-/// 腕だけをここへ反映する。未採用の間は常に `Tiled16`。
-pub fn select_strided_batched_kernel(_m: usize, _n: usize, _k: usize) -> StridedBatchedKernel {
-    StridedBatchedKernel::Tiled16
+/// 既定のカーネル選択。実測（#4893。`docs/perf/logs/conv-bwd-gemm-regblock-4893/`）で採用した条件だけを置く。
+/// - `m >= 64 && n >= 64`: `RegBlock4x4`（C3 形の dW・dX で k=3/5/7 の全部が従来比 約 60〜70% 減）。
+/// - それ以外（出力が 64 に満たず未計測・タイル端の無駄が増える形）: `Tiled16`。
+pub fn select_strided_batched_kernel(m: usize, n: usize, _k: usize) -> StridedBatchedKernel {
+    if m >= 64 && n >= 64 {
+        StridedBatchedKernel::RegBlock4x4
+    } else {
+        StridedBatchedKernel::Tiled16
+    }
 }
 
 /// タイル原点（`tgid * tile_side`）が `u32` を超えうる形状では旧カーネルへ戻す。
@@ -406,9 +411,17 @@ mod tests {
     }
 
     #[test]
-    fn default_selection_is_baseline() {
+    fn default_selection_follows_measured_rule() {
         assert_eq!(
             select_strided_batched_kernel(128, 576, 256),
+            StridedBatchedKernel::RegBlock4x4
+        );
+        assert_eq!(
+            select_strided_batched_kernel(63, 576, 256),
+            StridedBatchedKernel::Tiled16
+        );
+        assert_eq!(
+            select_strided_batched_kernel(128, 8, 256),
             StridedBatchedKernel::Tiled16
         );
         assert_eq!(
