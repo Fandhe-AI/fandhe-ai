@@ -28,7 +28,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 
 - `ci.yml`: `pull_request`（`branches: [main]`）と `push`（`branches: [main]`）。push には `paths` / `paths-ignore` を付けず、main への push は変更ファイルによらず全体を検査する（組織の CI 方針 Fandhe-AI/actions#227。2026-11-28 に Markdown のみの push を省く `paths` を外した）。省略するのは PR だけ（上の `ci-detect.sh`・`skip-globs`）
     - PR で重複する重いステップは、ジョブを残したまま step の `if: ... && github.event_name != 'pull_request'` で main への push だけに回してよい（ジョブ名・required context は変えない）。現在の対象は `cargo build / test (CUDA toolkit 非搭載検証)` の `cargo test`（debug・既定 feature）。PR では同じ CUDA toolkit／ROCm 非搭載の assert の後に `検証ゲート（build/test/clippy）` の `cargo test --release`（既定 feature）が、debug_assertions 付きの実行は `rust-ci / cargo test`（`--all-features`）が担う。省いたステップの検証を PR で担うジョブ側の前提（assert など）を外さない
-- `concurrency`: PR は `cancel-in-progress: true`。release / pages-deploy（`release.yml`・`release-all.yml`・`docs-site.yml`）は取り消さない
+- `concurrency`: PR は `cancel-in-progress: true`。release / pages-deploy（`release.yml`・`docs-site.yml`）は取り消さない
     - **例外は `ci.yml` の main への push だけ**（オーナー判断 2026-11-28。組織の CI 方針 Fandhe-AI/actions#227）: `ci.yml` は main への push の run も、新しい push で古い run を取り消してよい。式は `cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}` の形で、group（`ci-${{ github.workflow }}-${{ github.ref }}`）は変えない。main への push は常に全体を検査し、置き換えられた commit の検査は main の先端の run（後の commit を含めて全体を検査する）と `main-red-notify.yml`（main への push の最新の run が success 以外なら Issue で通知）が担う。target キャッシュの保存はキー未保存時の 1 回だけで、キーがソースを含まない（toolchain 版数と `Cargo.lock`）ため、最後まで走った新しい run が同じキーで保存する
     - 例外の条件を外れるものは従来どおり規約違反とする: `ci.yml` 以外の workflow の push の取り消し、deploy・release・publish・タグ更新の workflow の取り消し、schedule・`workflow_dispatch` の run を新たに取り消し対象にすること（既存の `verification-gate-bench.yml` の、同じ workflow の重複起動を取り消す設定は従来どおり）、main 以外のブランチへの push の取り消し、`main-red-notify.yml` を外したままの main の取り消し
 - schedule は頻度を必要最小限にする。日次: `guardrail-regression-schedule.yml`・`clippy-nocache-schedule.yml`・`update-external.yml`、月次: `verification-gate-bench.yml`（週次では 180 分の timeout に到達し続けたため月次化）。閾値判定を持たない重い計測を高頻度で回さない
@@ -43,7 +43,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 - [ ] `ci-complete` の `needs` と完遂判定へ追加し、ruleset の更新が必要なことを PR 本文でユーザーに伝える
 - [ ] 不要な `needs` を作らない（既存の固有ジョブは互いに独立で並列実行）。setup 時間が支配的な小ジョブは統合を検討する
 - [ ] `runs-on: ubuntu-latest`・`timeout-minutes` 必須・`permissions` は最小・`persist-credentials: false`（`ci.md`）
-- [ ] 第三者 action はコミット SHA で固定する。`Fandhe-AI/actions` は `@latest`（`ci.md`）
+- [ ] 第三者 action はコミット SHA で固定する。`Fandhe-AI/actions` は `@latest`（`ci.md`）。例外は `release.yml` が呼ぶ `crates-release.yml` で、40 桁 SHA で固定する（`ci.md`「release.yml」節）
 - [ ] checkout は `fetch-depth` 既定（1）。submodule は取得しない。差分が要るときだけ必要最小の深さにする
 - [ ] cargo 系ジョブは registry / target キャッシュを付ける（キー設計は `ci.yml` 冒頭コメント、方針は下記「キャッシュ方針」）。重複した `cargo build` を増やさない
 - [ ] キャッシュを追加・変更する PR では、下記「キャッシュ方針」の効果測定・main 限定保存・キー設計・サイズ見積もりを確認したことを PR 本文に書く
@@ -130,7 +130,7 @@ gh run view <run-id> --json jobs -q '.jobs[]|{name,s:((.completedAt|fromdate)-(.
 | `clippy-nocache-schedule.yml` | 日次 | 約 1.2 分 |
 | `update-external.yml` | 日次 | 約 1.7 分 |
 | `verification-gate-bench.yml` | 月次（旧 週次） | 約 180 分（直近 10 回中 8 回が timeout で cancelled） |
-| `release.yml` / `release-all.yml` | 手動 | verify 約 1〜2 分（publish 時は承認待ちを含み最大 4 時間） |
+| `release.yml` | 手動 | verify 約 1〜2 分（publish 時は承認待ちを含み最大 4 時間） |
 | `main-red-notify.yml` | `CI` の完了（main への push の run） | 2026-11-28 追加（棚卸しの後）。マージ後の最初の run で計測する |
 
 直近 40 件の main コミットのうち 39 件が docs 系の変更（多くは Markdown）だったため、PR は固有ジョブの cargo 系ステップを省く（Markdown のみの変更の場合）。main への push は #227 で Markdown のみでも全体を検査する方針に改めた（この集計は改定前の記録）。

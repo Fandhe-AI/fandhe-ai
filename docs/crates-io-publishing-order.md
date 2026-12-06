@@ -395,84 +395,98 @@ Linux ホスト step（既定 features 分と同じ step 内）に
 `--target aarch64-apple-darwin --all-features` の組み合わせは本イシューの
 スコープ外（別途追跡の候補）。
 
-## 9. release ワークフローによる公開手順（#884）
+## 9. release ワークフローによる公開手順（#884。共通ワークフローへの移行は Fandhe-AI/actions#413）
 
-イシュー #884 で追加した `.github/workflows/release.yml`（workflow_dispatch
-起点・`CARGO_REGISTRY_TOKEN` 方式）を使った公開手順。初回公開の実行自体は
-イシュー #885 のスコープであり、本節は運用手順の記録に留める。
+`.github/workflows/release.yml`（`workflow_dispatch` 起点・`CARGO_REGISTRY_TOKEN` 方式）で公開する。
+処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（40 桁 SHA で固定）で、
+package（入力の検証・承認 SHA の照合・対象の解決・`.crate` の sha256 の確定）→ build（検証ビルド）
+→ verify（版の一致・既公開の確認・`cargo package --list`・`cargo publish --dry-run`）→ publish
+（`mode: publish` のときだけ）の 4 ジョブで動く。`release.yml` は入力・権限・直列化と、
+`mode: publish` を main からに限る検査（`ref-guard` ジョブ）だけを持つ。設計の正は同リポジトリの
+`docs/crates-release.md`、使い方は `crates-release/README.md`。旧 `release-all.yml` は
+`crate: all` に統合した（12 節）。
 
 ### 9.1 入力
 
-GitHub の Actions タブから `crates.io release` ワークフローを手動実行
-（`workflow_dispatch`）する。入力は 3 つ:
+GitHub の Actions タブから `crates.io release` ワークフローを手動実行（`workflow_dispatch`）する。
 
 | 入力 | 内容 |
 |---|---|
-| `crate` | 公開対象クレート（choice 型で公開 6 クレートに固定） |
+| `crate` | 公開対象（choice。公開 9 クレートのどれか 1 つ、または `all`〈9 クレート全部を依存順に公開〉） |
 | `version` | 公開バージョン（対象クレートの `Cargo.toml` の `version` と完全一致必須） |
-| `mode` | `dry-run-only`（既定・トークン不要）／`publish`（実公開。environment 承認ゲートを通る。main ブランチからのディスパッチ限定） |
+| `mode` | `dry-run-only`（既定・トークン不要）／`publish`（実公開。environment 承認ゲートを通る。main からのディスパッチ限定） |
+| `expected_sha` | 承認したコミットの 40 桁の SHA（小文字）。`mode: publish` では必須で、実行コミット（`github.sha`）と一致しなければ全ジョブが入力検証で止まる。`dry-run-only` でも指定すれば照合する |
 
 ### 9.2 2 段運用（まず dry-run、次に publish）
 
-1. まず `mode: dry-run-only` で実行し、`verify` ジョブ（semver 形式検証・
-   `Cargo.toml` バージョン一致検証・crates.io 既公開バージョン検証・
-   `cargo package --list`・`cargo publish --dry-run`）が green であることを
-   確認する。
-2. green を確認したら、同一の `crate`／`version` で `mode: publish` を指定して
-   再実行する。`mode: publish` は `refs/heads/main` からのディスパッチのみ
-   受け付ける（`verify` ジョブが fail-closed で検査し、main 以外からの
-   ディスパッチはここで失敗する）。`verify` ジョブが再度走った後、`publish`
-   ジョブが `environment: crates-io-release` の承認ゲートを経て
-   `cargo publish` を実行する。`environment` の deployment branch 制限
-   （main 限定）＋ required reviewers は GitHub 側の設定であり（本ワークフロー
-   自体では代替できない）、`mode: publish` を実運用する前にユーザーが GitHub
-   側で設定しておく前提条件である。
+1. 公開するコミットの SHA を取得する（main の先端を公開する場合）。
 
-### 9.3 公開順序（3 節のトポロジカル順を 1 クレートずつ実行）
+   ```sh
+   gh api repos/Fandhe-AI/fandhe-ai/commits/main --jq .sha
+   ```
 
-release ワークフロー自身はクレート横断の順序保証を持たないため、3 節の
-順序に従い手動で ①→②→③ の順に 1 クレートずつ実行する:
+2. まず `mode: dry-run-only` で実行し、`release / package`・`release / build (ubuntu-latest)`・
+   `release / verify` が green で `release / publish` が skipped であることを確認する。
+
+   ```sh
+   gh workflow run release.yml -R Fandhe-AI/fandhe-ai --ref main \
+     -f crate=all -f version=<X.Y.Z> -f mode=dry-run-only -f expected_sha=<1. の SHA>
+   ```
+
+3. green を確認したら、同じ `crate`・`version`・`expected_sha` で `mode: publish` を指定して
+   main から再実行する。`ref-guard` ジョブが main 以外からの `mode: publish` を失敗させ、
+   共通側が `expected_sha` と実行コミットの一致を確かめる。1. の後に main が進むと実行コミットが
+   変わり一致しなくなるため、その場合は 1. からやり直す（別のコミットを公開しない）。package・
+   build・verify が再度走った後、`release / publish` ジョブが environment `crates-io-release` の
+   承認ゲート（required reviewers・deployment branch は main のみ。GitHub 側の設定で、本ワークフロー
+   では代替できない）を経て公開する。
+4. 公開は 1 件ずつ依存順に行い、公開の直前に `.crate` を作り直して package ジョブの sha256 と照合し、
+   公開後に sparse index の `cksum` と照合する。結果は publish ジョブの Step Summary に出る。
+
+### 9.3 公開順序
+
+`all` は 9 クレートを共通側が依存順（3 節のトポロジカル順）に 1 件ずつ公開し、各件の公開後に
+sparse index への反映を確かめてから次へ進むため、順序を手で守る必要はない。
+
+単体で公開する場合は、依存先を先に 1 クレートずつ実行する。現在の通常依存（`[dependencies]`）
+から決まる順は次のとおり（3 節の図に、後から加わったクレートを足したもの）。
 
 ```
 ① fandhe-ai-tensor-core
-② fandhe-ai-autodiff / fandhe-ai-backend-cpu / fandhe-ai-backend-cuda /
-  fandhe-ai-backend-metal（順不同）
-③ fandhe-ai
+② fandhe-ai-autodiff / fandhe-ai-backend-cpu / fandhe-ai-backend-cuda / fandhe-ai-backend-metal（順不同）
+②′ fandhe-ai-onnx-interop（autodiff の後）/ fandhe-ai-backend-rocm（backend-cpu の後）
+③ fandhe-ai（facade）
+④ fandhe-ai-hf-hub（facade の後）
 ```
 
-各クレートの `publish` 完了後、次のクレートを実行する前に sparse index への
-反映を確認する:
+依存先の同じ版が crates.io に無いと、verify の `cargo publish --dry-run`
+（実 crates.io index のみを参照する）が 8.2 節と同型の「no matching package named ...」で
+想定内失敗になる。反映は次で確かめる（出力に `"vers":"<公開した版>"` があれば反映済み）。
 
 ```sh
 curl https://index.crates.io/<index-path>
 ```
 
 `<index-path>` は crates.io のシャーディング規則（1〜2 文字: `<len>/<name>`、
-3 文字: `3/<先頭1文字>/<name>`、4 文字以上: `<先頭2文字>/<次2文字>/<name>`）に
-従う。公開 6 クレート名はいずれも 9 文字以上のため `<先頭2文字>/<次2文字>/
-<name>` 形（例: `fandhe-ai-tensor-core` → `fa/nd/fandhe-ai-tensor-core`）。
-出力に `"vers":"<公開したバージョン>"` が含まれていれば反映済みと判断できる
-（反映まで数分かかることがある）。反映前に依存先クレートの `publish` を
-実行すると 8.2 節と同型の「no matching package named ...」で想定内失敗に
-なるため、反映確認を待ってから次を実行する。
+3 文字: `3/<先頭1文字>/<name>`、4 文字以上: `<先頭2文字>/<次2文字>/<name>`）に従う
+（例: `fandhe-ai-tensor-core` → `fa/nd/fandhe-ai-tensor-core`）。
 
-### 9.4 途中失敗時の再実行
+### 9.4 途中失敗時の再開
 
-`verify` ジョブの既公開バージョン検証（sparse index 参照）が、同一
-バージョンの再公開を自動的に阻止する（非冪等な `cargo publish` の冪等性を
-CI 側で担保する設計。release.yml 冒頭コメント参照）。よって公開順序の
-途中でいずれかのクレートが失敗した場合、公開済みクレートは再実行しても
-このガードで即座に失敗して停止するため無害であり、**失敗したクレートから
-そのまま再実行すればよい**（origin/main の状態を戻す等の後始末は不要）。
+- publish ジョブが途中で失敗したら、同じ run の「Re-run failed jobs」で再開する。package ジョブの
+  sha256 がそのまま使われ、公開済みで index の `cksum` が一致するクレートは飛ばされる。
+- 新しい run で再開してもよい。同じコミット・同じツールチェーンなら package ジョブの sha256 が
+  一致するので、公開済みのクレートは飛ばされる。`cksum` が一致しない公開済みのクレートがあれば
+  公開せずに失敗する（別のコミット・ツールチェーンで作られたもの。所有者が判断する）。
+- 単体の dispatch で対象が既に公開済みなら、verify が `all targets are already published at this
+  version` で失敗する（同じ版の再公開の防止）。`all` で 9 件とも公開済みでも同じ。
+- publish ジョブの失敗理由と、公開済み・飛ばした・未着手のクレートは Step Summary に出る。
 
 ### 9.5 §8.2 との関係
 
-単一クレートの `cargo publish --dry-run`（release.yml の `verify` ジョブが
-実行するのと同じコマンド）は実 crates.io index のみを参照するため、
-依存先クレートが未公開の間は 8.2 節で実測した「no matching package named
-`fandhe-ai-tensor-core`」等の失敗になる。これは release ワークフロー上でも
-同様に発生する想定内の失敗であり、9.3 節の順序どおり ①→②→③ で 1 クレート
-ずつ実行すれば解消されていく。
+単体の dry-run は実 crates.io index だけを参照するため、依存先が未公開の間は 8.2 節の失敗になる。
+`all` の dry-run は未公開の対象を `-p` で並べて 1 回の `cargo publish --dry-run` にするため、
+workspace 内の兄弟を解決し、初回公開の前でも通る（8.1 節と同じ形）。
 
 ## 10. 初回公開の前提条件未充足による保留記録（#885）
 
@@ -760,13 +774,13 @@ sparse index 反映確認（9.3 節）後、②→③の各クレートについ
 2. **PR → CI green → main マージ**: 通常の Conventional Commits フロー
    （`build(workspace):` 等）で PR を作成し、`ci-complete` を含む必須
    チェックが green であることを確認してから main へマージする。
-3. **release ワークフローの実行**: 9.2〜9.3 節の手順（`dry-run-only` →
-   `publish`、①→②→③のトポロジカル順で 1 クレートずつ）に従い、main への
-   マージ後のコミットを起点に実行する。1 回の dispatch で 6 クレート
-   まとめて実行したい場合は 12 節の `release-all.yml` を使ってもよい
-   （この場合も dry-run-only → publish の 2 段運用は変わらない）。
-4. **公開完了後のタグ付け**: 公開 6 クレート全件の `publish` 完了・sparse
-   index への反映確認（9.3 節）後、公開した main コミットへ注釈付きタグ
+3. **release ワークフローの実行**: 9.2〜9.3 節の手順（公開するコミットの SHA を
+   `expected_sha` に渡し、`dry-run-only` → `publish`）に従い、main へのマージ後の
+   コミットを起点に `release.yml` を実行する。通常は `crate: all`（12 節）で
+   9 クレートを 1 回の dispatch・1 回の承認で公開する。単体で公開する場合は
+   9.3 節の依存順で 1 クレートずつ実行する。
+4. **公開完了後のタグ付け**: 公開クレート全件の `publish` 完了・sparse
+   index への反映確認（9.3 節。`all` は publish ジョブが照合済み）後、公開した main コミットへ注釈付きタグ
    `vX.Y.Z`（`workspace.version` と同一の単一タグ。lockstep のためクレート
    別タグは付けない）を付与し push する。
 
@@ -786,59 +800,37 @@ sparse index 反映確認（9.3 節）後、②→③の各クレートについ
 GitHub Release の作成等、タグ付け以降の追加運用は本ドキュメントのスコープ
 外とする（必要になった時点で別イシューとして起票し検討する）。
 
-## 12. 一括リリースワークフロー `release-all.yml`（ユーザー指示 2026-08-23）
+## 12. 一括リリース（`crate: all`。旧 `release-all.yml`）
 
-公開 6 クレートを 1 回の `workflow_dispatch` でまとめてリリースしたいという
-ユーザー指示（2026-08-23）に基づき、`.github/workflows/release-all.yml` を
-新設した。release.yml（単一クレート・crate choice 入力）は障害復旧用として
-そのまま残す。
+2026-08-23 のユーザー指示で一括リリース用に新設した `.github/workflows/release-all.yml` は、
+Fandhe-AI/actions#413 で `release.yml` の `crate: all` に統合し、削除した。Trusted Publishing の
+登録は `release.yml` の 1 本に対応するため、公開のワークフローを 2 本に分けない。
 
-### 12.1 release.yml との使い分け
+### 12.1 `all` と単体の使い分け
 
-| | release.yml | release-all.yml |
+| | 単体（9 クレートのどれか） | `all` |
 |---|---|---|
-| 対象 | 入力で選んだ 1 クレート | 公開 6 クレート固定（入力なし） |
-| 用途 | 1 クレートずつの実行・障害復旧 | 通常運用（1 回の dispatch で完了） |
-| 承認 | クレートごとに 1 回 | 全体で 1 回（12.3 節の前提条件つき） |
-| 再開設計 | 冪等（既公開ガードにより同一クレートの再実行は安全） | 非再開（部分公開後の再開は release.yml へ切り替える） |
+| 対象 | 入力で選んだ 1 クレート | 公開 9 クレート（`release.yml` の `crates:` に列挙。`workspace: true` は使わない） |
+| 用途 | 1 クレートずつの実行・復旧 | 通常運用（1 回の dispatch・1 回の承認で完了） |
+| 承認 | クレートごとに 1 回 | 全体で 1 回 |
+| 途中失敗 | 失敗したクレートから再実行 | Re-run failed jobs（公開済みで `cksum` が一致するものは飛ばす。9.4 節） |
 
-### 12.2 6 パッケージ一括 `cargo publish -p ... --locked` の根拠
+### 12.2 一覧の管理
 
-8.1 節で実測したとおり、cargo 1.90 で安定化した複数パッケージ publish
-機構は 6 クレート同時指定でワークスペース内の `path` 依存をローカルで
-解決するため、依存先クレートが実 crates.io に未公開の間でも
-`cargo publish --dry-run` が成功する（実行環境の cargo は 1.96.0。
-`cargo publish --help` の Package Selection に `-p, --package [<SPEC>]`
-〈複数指定可〉があることを確認済み）。これは release.yml の単一クレート
-dry-run（8.2 節。実 index のみを参照するため依存先未公開の間は
-`no matching package named ...` で失敗する）との決定的な違いであり、
-`release-all.yml` の `verify` ジョブは**初回公開前から green になる**。
-公開順序の解決・順次アップロード・crates.io index への反映待ちは
-cargo 自身が内部で行うため、`release-all.yml` は per-crate ループへの
-フォールバックを持たない。
+`all` の一覧は `release.yml` の `crates:` の式に 9 件を空白区切りで書き、`crate` の選択肢（`all` を
+除く）と同じ集合に保つ。公開クレートを追加・削除するときは両方を変える。共通側は各名前が
+workspace の公開可能なメンバーで、`Cargo.toml` の版が入力と一致することを確かめ、依存順を計算する。
+2 件以上の公開には cargo 1.91 以上が要る（共通側が確かめる）。
 
 ### 12.3 前提条件・既知の制約
 
-- **environment `crates-io-release` の承認が全体に効くのは、GitHub 側で
-  同 environment に required reviewers + deployment branch 制限（main
-  限定）が設定されていることが前提である**。この environment は 10 節
-  追補のとおり 2026-08-23 に設定済み（required reviewers + main 限定
-  deployment branch 制限）であり、現在この前提は充足している。将来
-  environment が削除・改変された場合は、未設定の間 `mode: publish` を
-  実運用しない（release.yml と同一の前提条件）。
-- **release.yml との相互排他は GitHub Actions の concurrency で保証する**
-  （PR #906 codex-review P1 対応）。`release-all.yml` と release.yml は
-  同一の concurrency グループ（`crates-io-release`・cancel-in-progress:
-  false）を共有するため、両者が同時に dispatch されても直列化され、
-  同一クレートへの publish が並走することはない。加えて両ワークフロー
-  共通の「crates.io 既公開バージョンの検証」ガード（sparse index 参照）と
-  `cargo publish` 自体の非冪等性（同一バージョンの二重アップロードは
-  crates.io 側が拒否する）が多層のバックストップとして機能する。
-- **途中失敗時は再開せず release.yml へ切り替える**: 6 パッケージ一括
-  `cargo publish` が一部クレートの公開後に失敗した場合、`release-all.yml`
-  を再実行すると公開済みクレート分で既公開ガードが fail する（意図した
-  挙動）。部分公開状態からの復旧は release.yml で未公開の残りクレートを
-  1 クレートずつ実行する（9.4 節と同一方針）。
+- **承認が全体に効くのは、environment `crates-io-release` に required reviewers と deployment
+  branch 制限（main のみ）が設定されていることが前提である**（2026-08-23 に設定済み。10 節追補）。
+  environment が削除・改変された場合は、復旧するまで `mode: publish` を実運用しない。
+- **単体と `all` の相互排他は concurrency で保証する**: `release.yml` はワークフロー全体で 1 つの
+  concurrency グループ（`crates-io-release`・cancel-in-progress: false・`queue: max`）を使う。
+- 9 件の publish ジョブの上限は 280 分（共通側の時間の予算〈同設計 §6.5〉で 9 件の最悪値 約 277 分）。
+  予算が足りなければ公開を始めずに止まり、Re-run failed jobs で続きから再開する。
 
 ## 13. 7 クレート目 `fandhe-ai-onnx-interop` の公開準備と検証記録（#1963）
 
@@ -1147,7 +1139,7 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ### 15.7 実公開の前に確認すること（Phase 11）
 
-`RELEASE_CRATES` に含めたまま次の `release-all` を `mode: publish` で dispatch すると 0.14.0 として公開される。
+`RELEASE_CRATES`（現在は `release.yml` の `crate: all` の一覧。12 節）に含めたまま次の `release-all`（現在は `crate: all`）を `mode: publish` で dispatch すると 0.14.0 として公開される。
 承認の条件（`docs/backend-rocm-device-exposure-decision.md` §10）により、dispatch の前に
 **#3159・#3867 の実機 parity が pass していること**を確かめる。両方とも**未実測**（本節の時点）である。
 未実測のままなら公開せず所有者へ戻し、`RELEASE_CRATES` から一時的に外すかを判断してもらう。
@@ -1180,6 +1172,12 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 > 公開は所有者の明示指示（2026-11-14・チャットでの明示指示。原文「ok」。#4175 の承認）に基づく。
 
 ## 変更履歴
+
+- 2026-12-06（Fandhe-AI/actions#413）: 公開ワークフローを Fandhe-AI/actions の再利用ワークフロー
+  `crates-release.yml`（40 桁 SHA 固定）の呼び出しに移し、`release-all.yml` を `release.yml` の
+  `crate: all` に統合した。§9 を `expected_sha` を渡す手順に書き直し、§11 の手順 3・§12・§15.7 を
+  合わせた。認証は従来どおり `CARGO_REGISTRY_TOKEN`（org secret）。それより前の節・追補・
+  本節の過去の項目にある `release-all.yml`・`RELEASE_CRATES` は当時の記録として残す。
 
 - 2026-12-06（#4864）: §4 のバンプ手順に手順 4（テスト fixture の独立 crate の
   `Cargo.lock` の再生成）を足し、§11 の手順 1 から参照した。0.3.0 から 0.16.0 までの
