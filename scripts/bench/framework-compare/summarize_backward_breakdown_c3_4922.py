@@ -32,6 +32,10 @@ LAYER_B_OPS = {
     "embedding": 1, "conv1d_k3": 1, "conv1d_k5": 1, "conv1d_k7": 1,
     "relu_mask_max": 3, "cat3": 1, "linear": 1,
 }
+# 系列長ごとの初回 loss の基準値。出典: docs/perf/train-c3-step-breakdown.md の T=256 の値。
+# 基準値のない系列長は判定不能にする（loss の許容は下の LOSS_* と共通）。
+BASELINE_LOSS_FIRST = {256: 2.2082286}
+EXPECTED_ROUNDS = frozenset({1, 2, 3, 4, 5})
 LOSS_REL_TOL = 1e-3
 LOSS_ABS_TOL = 1e-5
 CLOSURE_WALL = 0.02
@@ -135,6 +139,9 @@ def load_rounds(pattern):
 def input_violations(z, a, b, dl):
     """入力の整合（round 集合・seq_len・層 B の op 集合）の違反を列挙する。各引数は {round: 行リスト}。"""
     bad = []
+    for k, v in {"層0": z, "A": a, "B": b, "d": dl}.items():
+        if set(v) != EXPECTED_ROUNDS:
+            bad.append(f"round 集合が期待 {sorted(EXPECTED_ROUNDS)} と不一致 {k}={sorted(v)}")
     rounds = {"層0": set(z), "A": set(a), "B": set(b), "d": set(dl)}
     if len({frozenset(v) for v in rounds.values()}) != 1:
         bad.append("round 集合が層間で不一致 " + ", ".join(f"{k}={sorted(v)}" for k, v in rounds.items()))
@@ -152,6 +159,16 @@ def input_violations(z, a, b, dl):
     if len(seqs) != 1 or None in seqs:
         bad.append(f"seq_len が層間で不一致または欠落 {sorted(seqs, key=str)}")
     return list(dict.fromkeys(bad))
+
+
+def baseline_violations(loss_first, seq_len):
+    """初回 loss を系列長ごとの基準値と照合する。基準値がない系列長は不成立。"""
+    base = BASELINE_LOSS_FIRST.get(seq_len)
+    if base is None:
+        return [f"seq_len={seq_len} の初回 loss 基準値なし"]
+    if not losses_close(loss_first, base):
+        return [f"初回 loss が基準値と不一致 {loss_first!r} vs {base!r}"]
+    return []
 
 
 def losses_close(x, y):
@@ -177,6 +194,8 @@ def summarize(d0, dd):
             out.append(f"## {dev}\n判定不能（入力欠損: 層 0={len(z)}・A={len(a)}・B={len(b)}・d={len(dl)} 件）")
             continue
         bad = input_violations(zr, ar, br, dr) + hard_violations(z, a, dl)
+        if not bad:  # 入力・run 間の一致が済んでから基準値と照合する
+            bad = baseline_violations(z[0]["loss_first"], z[0].get("seq_len"))
         if bad:
             out.append(f"## {dev}\n判定不能（入力・hard 条件不成立: {'・'.join(bad)}）")
             continue

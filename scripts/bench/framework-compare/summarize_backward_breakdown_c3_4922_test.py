@@ -56,7 +56,7 @@ def srow(t):
     return [dict(ok_row, kind="step", seq_len=t)]
 def brows(t):
     return [{"op": o, "seq_len": t, "bwd_us": 1.0} for o in s.LAYER_B_OPS]
-def dsets(t, rounds=(1, 2)):
+def dsets(t, rounds=(1, 2, 3, 4, 5)):
     return (
         {r: srow(t) for r in rounds}, {r: srow(t) for r in rounds}, {r: brows(t) for r in rounds},
         {r: srow(t) + [{"kind": "backward_breakdown", "seq_len": t}] for r in rounds},
@@ -71,5 +71,13 @@ assert s.input_violations(z, a, b, d)
 z, a, b, d = dsets(128)
 b[1] = brows(128)[:-1]
 assert s.input_violations(z, a, b, d)
+# round 集合は {1..5} と一致させる（不足・範囲外・欠落は不成立。重複は dict キーで 1 件に潰れ不足として検出）
+for rs in [(1, 2, 3, 4), (1, 2, 3, 4, 5, 6), (0, 1, 2, 3, 4), (1,)]:
+    assert any("期待" in v for v in s.input_violations(*dsets(128, rs))), rs
+# 初回 loss の基準値照合（T=256 は 2.2082286。許容は loss 一致判定と共通。基準値なしの系列長は不成立）
+assert s.baseline_violations(2.2082286, 256) == []
+assert s.baseline_violations(2.2082290, 256) == []
+assert s.baseline_violations(2.3, 256)
+assert s.baseline_violations(1.5, 128)
 assert s.losses_close(1.5, 1.5000001) and not s.losses_close(1.5, 1.6)
 print("ok")
