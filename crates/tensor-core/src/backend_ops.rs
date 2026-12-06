@@ -3623,6 +3623,15 @@ pub trait BackendOps {
         false
     }
 
+    /// tape の `Var::conv2d` が、常駐 forward（[`Self::conv2d_forward_device_tracked`]）と `download` 1 回で
+    /// 順伝播してよいか。
+    ///
+    /// `*_device_tracked` を override しているだけでは選べない（CPU・CUDA も override するため）ので別に判定する。
+    /// 既定は `false`。CUDA は実機 bit 比較まで `false` のままにする。
+    fn conv2d_forward_prefers_resident(&self) -> bool {
+        false
+    }
+
     /// 常駐チェーン向けの MaxPool2d forward（決定記録
     /// `docs/compat-gpu-fit-entry-decision.md` §17）。`input [N, C, H, W]` から値
     /// `[N, C, Hout, Wout]` だけを、ホストへ実体化せずデバイスバッファのまま返す。
@@ -4278,6 +4287,25 @@ pub trait BackendOps {
     ) -> Result<Tensor<f32>, BackendError> {
         Err(BackendError::Unsupported(
             "embedding_backward: not supported by this backend".to_string(),
+        ))
+    }
+
+    /// tape の Embedding 順伝播の専用経路（#4897）。1 次元 `ids` で `weight` の行を `[N, D]` へコピーする。
+    ///
+    /// # 入力契約
+    /// - `weight` は `[V, D]`、`ids` は 1 次元 `[N]`。戻り値は `[N, D]`。
+    /// - 意味論: `gather(weight, 0, broadcast(ids, [N, D]))` と bit 一致する純粋なコピー。
+    /// - rank 違い・要素数の overflow・範囲外 id は書き込み前に検査し、`Unsupported` 以外で返す（REQ-8）。
+    ///
+    /// # 既定実装
+    /// [`BackendError::Unsupported`]（A08）。CPU だけが実装し、呼び出し側は汎用 gather へ落とす。
+    fn embedding_forward(
+        &self,
+        _weight: &Tensor<f32>,
+        _ids: &Tensor<i32>,
+    ) -> Result<Tensor<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "embedding_forward: not supported by this backend".to_string(),
         ))
     }
 
@@ -6426,6 +6454,12 @@ mod tests {
         assert!(matches!(r, Err(BackendError::Unsupported(_))));
     }
 
+    /// 常駐 forward の能力ゲートは既定で `false`（fail-safe）。
+    #[test]
+    fn conv2d_forward_prefers_resident_default_is_false() {
+        assert!(!MockOps(Device::Cpu).conv2d_forward_prefers_resident());
+    }
+
     /// [`BackendOps::conv2d_backward_weight_device_tracked`]・
     /// [`BackendOps::conv2d_backward_input_device_tracked`] の既定実装が
     /// [`BackendError::Unsupported`] を返すことを確認する（イシュー #4381）。
@@ -6857,6 +6891,18 @@ mod tests {
         let g = Tensor::<f32>::new(vec![1.0], &[1, 1]).unwrap();
         assert!(matches!(
             ops.embedding_backward(&idx, &g, 1, None),
+            Err(BackendError::Unsupported(_))
+        ));
+    }
+
+    /// イシュー #4897: host 版 `embedding_forward` の既定は `Unsupported`。
+    #[test]
+    fn embedding_forward_host_default_to_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let w = Tensor::<f32>::new(vec![1.0], &[1, 1]).unwrap();
+        let ids = Tensor::<i32>::new(vec![0], &[1]).unwrap();
+        assert!(matches!(
+            ops.embedding_forward(&w, &ids),
             Err(BackendError::Unsupported(_))
         ));
     }
