@@ -1444,8 +1444,8 @@ pub(crate) enum Op {
     /// **常に実体化済み**（`push_eager`）: 非 elementwise（GEMM を含む
     /// 段階的合成）のため融合対象外（`Op::MatMul`／`Op::LinearAct` と
     /// 同型）。forward で作った `col`（im2col の中間結果）は
-    /// `saved_col` に保持し、合成経路の backward の d_weight が使う
-    /// （イシュー #4898。設計 doc §6 冒頭）。
+    /// `saved_col` に保持し（backward が常駐経路を選ぶ見込みのときは保持しない）、
+    /// 合成経路の backward の d_weight が使う（設計 doc §6 冒頭）。
     Conv2d {
         input: NodeId,
         weight: NodeId,
@@ -1466,10 +1466,11 @@ pub(crate) enum Op {
         /// 本フィールドを見ず常に f32 backward を行う
         /// （`compute_dtype` は forward 経路の記録専用）。
         compute_dtype: ScalarDType,
-        /// forward の im2col 結果 `[N, G, K_g, P]`（イシュー #4898）。
+        /// forward の im2col 結果 `[N, G, K_g, P]`（イシュー #4920）。
         /// im2col は算術のない決定的コピーのため再計算値と bit 同一。
-        /// `None`（常駐 forward・`ops.conv2d` override・テスト）は
-        /// backward で再計算する。メモリは `N·G·K_g·P·4` バイトで、
+        /// backward が常駐経路を選ぶ見込みのとき・常駐 forward・
+        /// `ops.conv2d` override・テストは `None`（backward で再計算）。
+        /// 保持時のメモリは `N·G·K_g·P·4` バイトで、
         /// `Tape::reset`／`rollback_to` まで保持する。
         saved_col: Option<Tensor<f32>>,
     },
@@ -3209,6 +3210,21 @@ impl Tape {
             }
             _ => None,
         }
+    }
+
+    /// 診断用: 全 `Op::Conv2d` が保持する `saved_col` の合計バイト数（f32 前提）。
+    #[doc(hidden)]
+    pub fn __saved_conv_col_bytes(&self) -> usize {
+        self.nodes
+            .borrow()
+            .iter()
+            .map(|n| match &n.op {
+                Op::Conv2d {
+                    saved_col: Some(c), ..
+                } => c.numel() * std::mem::size_of::<f32>(),
+                _ => 0,
+            })
+            .sum()
     }
 
     /// ノード列を葉プレフィックス（[`Tape::leaf_count`]）まで切り詰め、次のステップで同一 `Tape` を
