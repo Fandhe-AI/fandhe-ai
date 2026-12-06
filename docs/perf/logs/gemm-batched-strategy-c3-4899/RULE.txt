@@ -1,0 +1,28 @@
+イシュー #4899: C3 形ごとの gemm_batched の戦略選択（Mac mini 診断）。本ファイルは計測前に固定する。
+
+対象
+- 機体: Mac mini（Apple M4、`machdep.cpu.brand_string == "Apple M4"` 完全一致）。M4 Max は測らない。
+- 形: C3 conv1d（N=64・Cin=64・Cout=128・L=256・G=1）の gemm_batched 9 形（k_conv=3/5/7 × fwd/dW/dX）。
+  呼び出しは Tape 上の本物の順伝播・逆伝播を記録して得る（#[ignore] 診断 c3_gemm_batched_strategy_report）。
+- 腕: PerGemmParallel 強制・BatchParallel 強制。自動の戦略は本番と同じ引数で choose_batch_strategy を呼んで記録する
+  （自動の腕の時間は、自動が選んだ戦略の強制腕と同一実行のため別に測らない）。
+- 1 形 1 腕あたり warmup 3 回・計測 11 回（出力バッファは本番と同じくゼロ初期化して毎回確保）。形ごとに中央値・min・max を出す。
+- round: 5 回。各 round は別プロセス。集計は「round ごとの中央値」の中央値と、全 round の min–max。
+- 順序: 腕の順は固定（PerGemm → Batch）。順序の入れ替えはしない。
+
+ゲートと停止条件
+- 各 round の前後で Spotlight（mds_stores・mdworker_shared）の合計 %CPU が 5% 未満になるまで待つ（上限 20 分）。
+- 各 round の前後で ps_gate_c3_4833.sh を通し、あわせて同じユーザーで自分のプロセスツリー以外に
+  cargo・rustc・fandhe_ai_*・c3_train・テストバイナリが動いていないかを確かめる。
+- 他ジョブを検出したら止めず・kill せずに中断し、その旨を記録して終了コード 1 を返す。事後ゲートを通らなかった round は確定しない。
+
+見込みの算出規則（SME が選ばれる形だけ）
+- 対象: sme_selected=true の形（自動の戦略が PerGemmParallel になる形）。該当なしなら「該当なし」と書く。
+- 1 呼び出しの差 = per_gemm の中央値 − batch の中央値（ms。正なら強制バッチ並列のほうが速い）。
+- 1 step あたりの呼び出し数: 各 k_conv の各区分は 1 step に 1 回。
+- step への影響見込み = 差 × 1 回。docs/perf/train-c3-step-breakdown.md §15.1 の CPU 77.6 ms に対する割合も併記する。
+
+但し書き
+- 強制バッチ並列は NEON 直列×バッチ並列の腕であり、SME 直列×バッチ並列の腕ではない。SME 直列×バッチ並列は
+  実装なしでは測れない（未測定）。カーネルが変わるため bit 一致は崩れ、REQ-2 の判定は未検証である。
+- 本件は診断のみ。戦略選択・tolerance・ガードレール閾値は変えない。

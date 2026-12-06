@@ -90,7 +90,8 @@ fn backend_cpu_src_dir() -> PathBuf {
 
 /// rayon 並列イテレータ・`rayon::` 直接参照のいずれかを含むファイル名
 /// （`src/` からの相対パス、`/` 区切り）の固定 allowlist。
-/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（26 件）。
+/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（27 件）。
+/// `ops_batch_strategy_c3_diag_tests.rs` は `ops.rs` で `#[cfg(test)]` ゲート済みの診断（#4899。本番ビルドに含まれない）。
 /// `gemm_blis/jobgrid_probe.rs` は `gemm_blis/mod.rs` で `#[cfg(test)]` ゲート済みの
 /// 診断プローブ（本番ビルドに含まれない）。`gemm_prefetch_bandwidth_diag_tests.rs` は `#[cfg(all(test,
 /// target_arch = "aarch64"))]` ゲート済みのテスト専用ファイル（`src/
@@ -118,6 +119,7 @@ const RAYON_MARKER_FILE_ALLOWLIST: &[&str] = &[
     "mse.rs",
     "nll.rs",
     "ops.rs",
+    "ops_batch_strategy_c3_diag_tests.rs",
     "reduction.rs",
     "rmsnorm.rs",
     "rnn_cell.rs",
@@ -1772,7 +1774,9 @@ fn lock_accumulation_markers_match_expected_test_only_locations() {
     // `gemm_blis/prepack.rs`（常駐 W の pack 済み panel キャッシュ）の `Mutex` は
     // 「キー → panel」の引き当て専用で、数値アキュムレータではない（panel の内容は
     // (W の内容, キー) の純関数で、同時構築しても同一内容のため後勝ちで結果は変わらない）。
-    // 7 行の内訳は use 1・フィールド 1・`.lock(` 5（`len`・`get_or_build` の 3 行
+    // ops_batch_strategy_c3_diag_tests.rs（#4899）の 5 行は `ops.rs` で `#[cfg(test)]` ゲート済みの
+    // 診断の呼び出し記録用 `Mutex`（use・型・push・生成・drain）で、本番ビルドに含まれない。
+    // prepack.rs の 7 行の内訳は use 1・フィールド 1・`.lock(` 5（`len`・`get_or_build` の 3 行
     // 〈うち 2 行は `cfg(test)`／`cfg(not(test))` の二択〉・テスト専用の計数取得 1）。atomic は足していないため `atomic_rmw_*`（15 件）は不変。
     assert_eq!(
         per_file,
@@ -1780,9 +1784,10 @@ fn lock_accumulation_markers_match_expected_test_only_locations() {
             ("gemm_blis/jobgrid_probe.rs".to_string(), 4usize),
             ("gemm_blis/mod.rs".to_string(), 4usize),
             ("gemm_blis/prepack.rs".to_string(), 7usize),
+            ("ops_batch_strategy_c3_diag_tests.rs".to_string(), 5usize),
         ],
         "Mutex／RwLock／.lock(／.write( の出現が期待（gemm_blis/mod.rs の\
-         #[cfg(test)] 限定診断コード 4 行と prepack.rs の引き当て専用ロック）と一致しない（ロック越しの\
+         #[cfg(test)] 限定診断コード 4 行と prepack.rs の引き当て専用ロック・ops_batch_strategy_c3_diag_tests.rs の cfg(test) 限定の呼び出し記録 5 行）と一致しない（ロック越しの\
          共有蓄積が本番経路へ混入した可能性がある。決定性の根拠を棚卸し\
          してから期待値を更新すること）: {per_file:?}"
     );

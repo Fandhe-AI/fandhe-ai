@@ -6261,3 +6261,8 @@ mod batch_strategy_tests {
         }
     }
 }
+
+// C3 形の `gemm_batched` の戦略選択を形ごとに記録する診断（イシュー #4899）。非公開 API を使うため子モジュールにする。
+#[cfg(test)]
+#[path = "ops_batch_strategy_c3_diag_tests.rs"]
+mod batch_strategy_c3_diag;
