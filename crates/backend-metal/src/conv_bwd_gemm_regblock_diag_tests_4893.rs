@@ -26,7 +26,7 @@ fn layout(rows: usize, cols: usize, transposed: bool) -> MatrixLayout {
     }
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
+fn median_of_samples(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
 }
@@ -129,7 +129,7 @@ fn regblock_gpu_time_ab() {
                 let line = format!(
                     "{{\"round\":{round},\"gemm\":\"{}\",\"k\":{ks},\"arm\":\"{label}\",\"median_us\":{:.1},\"bit_equal\":{bit_equal}}}",
                     if is_dw { "dW" } else { "dX" },
-                    median(times)
+                    median_of_samples(times)
                 );
                 println!("{line}");
                 if let Some(f) = out_file.as_mut() {
