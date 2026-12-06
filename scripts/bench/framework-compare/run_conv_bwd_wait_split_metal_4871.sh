@@ -119,10 +119,19 @@ for r in 1 2 3 4 5; do
   if [[ $((r % 2)) -eq 0 ]]; then rev=1; fi
   for k in 3 5 7; do
     echo "== conv-bwd-wait-4871 k=${k} round=${r} reverse=${rev} =="
+    before_lines=$(wc -l <"$ROUND_RES" | tr -d ' ')
+    KLOG="$OUT/run-conv-bwd-wait-4871-${LABEL}-k${k}-r${r}.log"
     if ! CONVBWD_4871_REVERSE="$rev" CONVBWD_4871_OUT="$ROUND_RES" "$BIN" --ignored --exact --nocapture --test-threads=1 \
       "conv_backward_wait_diag_tests_4871::conv_bwd_wait_4871_k${k}" >"$OUT/run-conv-bwd-wait-4871-${LABEL}-k${k}-r${r}.log" 2>&1; then
       echo "k=${k} round=${r}: $(tail -3 "$OUT/run-conv-bwd-wait-4871-${LABEL}-k${k}-r${r}.log" | tr '\n' ' ')" >>"$SKIP"
       ANY_FAILED=$((ANY_FAILED + 1)); ROUND_OK=0
+    else
+      # libtest は --exact が 0 件一致でも exit 0 のため、0 件実行と JSONL 行の未増加を失敗にする（fail-closed）。
+      after_lines=$(wc -l <"$ROUND_RES" | tr -d ' ')
+      if grep -q 'running 0 tests' "$KLOG" || [[ "$after_lines" -le "$before_lines" ]]; then
+        echo "k=${k} round=${r}: テストが 0 件実行、または JSONL 行が増えていない（${before_lines}→${after_lines}）" >>"$SKIP"
+        ANY_FAILED=$((ANY_FAILED + 1)); ROUND_OK=0
+      fi
     fi
   done
   if ! gate "round${r}-after"; then

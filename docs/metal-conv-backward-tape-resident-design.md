@@ -139,7 +139,7 @@
 ### 8.1 手順
 
 - 規則: `docs/perf/logs/conv-bwd-wait-split-4871/RULE.txt`（計測前にコミットして固定）。生データ・集計出力も同ディレクトリ。
-- 機体: Mac mini（Apple M4。`machdep.cpu.brand_string` が `Apple M4`）。2026-12-06。計測ツリーのリビジョンは `env_info` の `rev_stamp_head`（診断・ランナー・規則を含むコミット）。M4 Max では測っていない。
+- 機体: Mac mini（Apple M4。`machdep.cpu.brand_string` が `Apple M4`）。2026-12-06。計測ツリーのリビジョンは `env_info` の `rev_stamp_head`（診断・ランナー・規則を含むコミット）。M4 Max では測っていない。収録値の計測ツリーは診断の勾配分割が `to_vec`（確保・コピー）だった版のため、`host_post`・wall に本番にないコストを含む参考値であり、zero-copy 修正後の再計測は未実施（Mac mini 実機が要る）。
 - 形状: C3 の N=64・Cin=64・Cout=128・L=256 の conv1d を conv2d の H=1 で表す。stride 1・pad k/2・bias あり・k=3/5/7。warmup 10・計測 60。5 round（別プロセス。偶数 round は腕の順序を反転）の中央値の中央値。各 round の前後に ps ゲートを通し、すべて通過した。
 - 診断: `crates/backend-metal/src/conv_backward_wait_diag_tests_4871.rs`（`#[cfg(test)]`・`#[ignore]`）。腕は W0（本番 `conv2d_backward_resident_unchecked`）・W1（同じ部品列＋待ちの前に GPU タイムスタンプ）・W2（6 段に分けて段ごとに同期）・F0／F1（小 dispatch の固定費の床）。
 
