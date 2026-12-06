@@ -98,13 +98,22 @@ pub fn conv2d_backward_resident_unchecked(
             "conv2d resident: download_many returned fewer tensors".into(),
         ));
     };
-    let grad_c = grad_h.contiguous();
-    let grad_v = grad_c.as_slice().ok_or_else(|| {
-        AutodiffError::InvalidArgument("conv2d resident: grad is not contiguous".into())
-    })?;
-    let dw = Tensor::new(grad_v[..w_numel].to_vec(), w_shape).map_err(AutodiffError::Shape)?;
+    // dw と db は読み戻した 1 本のバッファの zero-copy view（複製しない）。
+    if grad_h.numel() != total {
+        return Err(AutodiffError::InvalidArgument(
+            "conv2d resident: grad readback length mismatch".into(),
+        ));
+    }
+    let dw = grad_h
+        .narrow(0, 0, w_numel)
+        .and_then(|t| t.reshape(w_shape))
+        .map_err(AutodiffError::Shape)?;
     let db = if want_bias {
-        Some(Tensor::new(grad_v[w_numel..].to_vec(), &[cout]).map_err(AutodiffError::Shape)?)
+        Some(
+            grad_h
+                .narrow(0, w_numel, cout)
+                .map_err(AutodiffError::Shape)?,
+        )
     } else {
         None
     };
