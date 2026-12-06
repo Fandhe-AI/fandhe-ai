@@ -371,8 +371,9 @@ pub(crate) fn gemm_blis_serial_with_transpose(
     dispatch_region(a, b, c, n, k, 0..m, default_blocks(), transpose)
 }
 
-/// バッチ方向並列で直列版を使ってよい形か。並列版が SME の m=64 専用経路を選ぶ形は、
-/// 直列版が NEON になりカーネルが変わるため除外する。
+/// バッチ方向並列で直列版を使ってよい形か。並列版が SME を選ぶ形（本番 SME 経路
+/// `sme_kernel_for_shape`〈m,n>=256 かつ k>=64〉と m=64 専用経路）は、直列版が NEON に
+/// なりカーネルが変わるため除外し、従来の並列経路へ戻す。
 pub(crate) fn batch_parallel_serial_eligible(
     m: usize,
     n: usize,
@@ -381,7 +382,8 @@ pub(crate) fn batch_parallel_serial_eligible(
 ) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        thin_m64_kernel_for_shape(thin_m64_gate_enabled(), m, n, k, transpose).is_none()
+        sme_kernel_for_shape(m, n, k).is_none()
+            && thin_m64_kernel_for_shape(thin_m64_gate_enabled(), m, n, k, transpose).is_none()
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -3256,6 +3258,12 @@ fn sme_kernel_for_shape(m_total: usize, n: usize, k: usize) -> Option<microkerne
     } else {
         None
     }
+}
+
+/// 形状が本番 SME 経路を選ぶか（テスト用の読み出し口）。
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn sme_kernel_selected_for_shape(m: usize, n: usize, k: usize) -> bool {
+    sme_kernel_for_shape(m, n, k).is_some()
 }
 
 /// 本番 SME ゲート [`SME_PRODUCTION_ENABLED`] の現在値を返す診断用の読み出し口（イシュー #4151）。

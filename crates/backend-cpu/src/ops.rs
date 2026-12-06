@@ -6052,6 +6052,16 @@ mod batch_strategy_tests {
     use super::*;
     use std::time::Instant;
 
+    /// 本番 SME が選ばれる形（256^3 等）は、SME 有効機で直列化せず並列経路へ戻る。
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn serial_ineligible_when_production_sme_selected() {
+        for t in [GemmTranspose::Nn, GemmTranspose::Tn, GemmTranspose::Nt] {
+            let sme = crate::gemm_blis::sme_kernel_selected_for_shape(256, 256, 256);
+            assert_eq!(batch_parallel_serial_eligible(256, 256, 256, t), !sme);
+        }
+    }
+
     fn filled(shape: &[usize], seed: usize) -> Tensor<f32> {
         let n: usize = shape.iter().product();
         Tensor::new(
