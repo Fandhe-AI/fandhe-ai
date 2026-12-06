@@ -83,8 +83,7 @@ fn tape_forward(c: &Case, x: &Tensor<f32>, w: &Tensor<f32>, bias: &[f32]) -> Vec
     let y = xv
         .conv2d(&wv, Some(&bv), [1, 1], c.pad, [1, 1], c.groups)
         .unwrap();
-    let v = y.value().contiguous().as_slice().unwrap().to_vec();
-    v
+    y.value().contiguous().as_slice().unwrap().to_vec()
 }
 
 fn compare(c: &Case, seed: u64, special: bool, ctx: &str) {

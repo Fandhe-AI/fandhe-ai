@@ -2067,6 +2067,13 @@ fn gemm_regblock_source_retains_fma_order_and_guards() {
         );
     }
     let tail = &GEMM_METAL_SOURCE[end..];
-    assert_eq!(tail.matches("tgid.z >= bb.batch_count").count(), 2);
+    // rb4・rb2・bias_rb2・bias_rb4 の各 1 個。境界ガードは全カーネルで必須。
+    assert_eq!(tail.matches("tgid.z >= bb.batch_count").count(), 4);
+    for k in [
+        "kernel void gemm_tiled_strided_batched_bias_rb2(",
+        "kernel void gemm_tiled_strided_batched_bias_rb4(",
+    ] {
+        assert!(tail.contains(k), "`{k}` が見つかりません");
+    }
     assert!(tail.contains("kernel void gemm_tiled_strided_batched_rb2("));
 }
