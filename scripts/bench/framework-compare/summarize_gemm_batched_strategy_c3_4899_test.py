@@ -26,9 +26,12 @@ assert "該当なし" in s.render(s.aggregate(s.parse([line(1, False, 4.0, 2.0)]
 full = []
 for r in range(1, 6):
     for i in range(9):
-        full.append(line(r, False, 4.0, 2.0).replace("k_conv=5", f"k_conv={i}").replace("round=%d" % r, "round=%d" % r))
+        full.append(line(r, False, 4.0, 2.0).replace("k_conv=5", f"k_conv={(3, 5, 7)[i // 3]}").replace("section=dX", f"section={('fwd', 'dW', 'dX')[i % 3]}"))
 assert s.validate(s.parse(full)) == []
 assert s.validate(s.parse(full[:-1]))
 assert s.validate(s.parse(full + [full[0]]))
 assert s.validate(s.parse(full[9:]))
+# round 5 の k_conv=7・dX を別形（k_conv=9）へ置換しても行数は 9 のまま。形集合の不一致で落ちること
+swapped = full[:-1] + [full[-1].replace("k_conv=7", "k_conv=9")]
+assert len(swapped) == 45 and s.validate(s.parse(swapped))
 print("ok")

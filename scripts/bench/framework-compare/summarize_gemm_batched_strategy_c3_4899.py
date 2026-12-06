@@ -23,7 +23,10 @@ def parse(lines):
 
 
 ROUNDS = 5
-SHAPES = 9
+KERNELS = (3, 5, 7)
+SECTIONS = ("fwd", "dW", "dX")
+EXPECTED = {(str(k), s) for k in KERNELS for s in SECTIONS}
+SHAPES = len(EXPECTED)
 
 
 def validate(rows):
@@ -34,8 +37,10 @@ def validate(rows):
     problems = []
     for r in range(1, ROUNDS + 1):
         keys = per_round.get(str(r), [])
-        if len(keys) != SHAPES or len(set(keys)) != SHAPES:
-            problems.append(f"round {r}: {len(keys)} 行（重複除き {len(set(keys))} 形。期待 {SHAPES} 形）")
+        if len(keys) != SHAPES or set(keys) != EXPECTED:
+            missing = sorted(EXPECTED - set(keys))
+            extra_keys = sorted(set(keys) - EXPECTED)
+            problems.append(f"round {r}: {len(keys)} 行（重複除き {len(set(keys))} 形。不足 {missing}・余剰 {extra_keys}。期待 k_conv=3/5/7 x fwd/dW/dX の {SHAPES} 形）")
     extra = sorted(k for k in per_round if k not in {str(r) for r in range(1, ROUNDS + 1)})
     if extra:
         problems.append(f"想定外の round: {extra}")
