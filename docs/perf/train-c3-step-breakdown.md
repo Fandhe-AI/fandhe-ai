@@ -556,6 +556,13 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 
 - 制約: 負荷のある共有機の記録で、判定基準にはしない。Mac mini の Metal 実機テストと C3 の step 時間は §18 で測った（単独の寄与は分離していない）。CUDA 実機は未検証。create_graph（2 階）・Conv3d・host arena での col 回収は対象外。
 
+### 17.1 保持を逆伝播が使う経路に限る（#4920）
+
+- 方針: col は逆伝播が合成経路になる見込みのときだけ `saved_col` に保持する。判定は順伝播の時点で `conv2d_backward_expects_resident`（常駐 backward の入口 `conv2d_backward_resident_unchecked` と同じ前提条件の共通ヘルパー）が行う。
+- 判定が外れた場合（encode 後に先頭部品が `Unsupported` を返す等）は、逆伝播が従来どおり im2col を再計算する。勾配は bit 一致する（`crates/backend-cpu/tests/conv2d_saved_col_resident_gate.rs`）。
+- 順伝播の常駐経路が既定 ON（#4918）のため、既定構成の Metal では保持はもともと 0 である。減るのは、順伝播の常駐 OFF・常駐 forward が未対応を返す形・`conv2d_low_precision` の経路。
+- 未検証（Mac mini が必要）: 保持バイト数の実測（スイッチ OFF で約 63 MB から 0 の見込み）と CPU の step 時間の非後退。この環境では測っていない。診断用に `Tape::__saved_conv_col_bytes` を追加した。
+
 ## 18. ツリー #4887 の改善後の内訳（#4890・#4892〜#4898 の効果測定・#4900）
 
 イシュー #4900 の本文は新しい節を「§16」と書いたが、§16（#4895）・§17（#4898）がすでにあるため、本節を §18 とした。

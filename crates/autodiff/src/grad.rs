@@ -1337,8 +1337,8 @@ pub(crate) fn vjp(
             contributions
         }
         // `Var::conv2d`（im2col＋GEMM。イシュー #1764・設計 `docs/
-        // conv-ops-design.md` §6）。forward の col は `saved_col` に
-        // 保持し、`None` のときだけ im2col を再計算する。GEMM は常に
+        // conv-ops-design.md` §6）。forward の col は合成 backward の見込みのとき
+        // `saved_col` に保持され、`None` のときだけ im2col を再計算する。GEMM は常に
         // `gemm_batched_fp32_strict`（ホストフォールバックなし。
         // `matmul_vjp` と同じ扱い）。
         Op::Conv2d {
