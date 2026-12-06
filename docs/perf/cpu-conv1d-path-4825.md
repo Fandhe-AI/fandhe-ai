@@ -29,7 +29,7 @@
   - 注意: 改善後の測定は #4824・#4825・#4826 をまとめて入れた状態で、PR ごとの寄与は分離していない。
   - 受け入れ条件 3（既存の CPU 数値一致テスト）は PR #4831 の CI（Linux の `cargo test`）で通過。Mac 実機では CPU のテストを流していない。
 - `Op::Conv2d` の d_bias の `permute().contiguous()`、`Var::conv1d` の入力 `contiguous()` の重複、`Tensor::contiguous` の汎用高速化は影響が全バックエンドに及ぶため扱っていない。
-- `im2col.rs` の rayon 並列化は #4849 で入れた（下記「N 方向並列化の計測」）。
+- `im2col.rs` の rayon 並列化は #4849 で入れた（下記「N 方向並列化の計測」）。strided view 経路は #4868 で追従した。
 
 ## N 方向並列化の計測（#4849）
 
@@ -39,3 +39,11 @@
   - col2im: 1 スレッド 17〜37 ms → 既定 5〜23 ms（k=5 で 26 → 6〜12 ms）。
   - im2col: 1 スレッド 10〜35 ms → 既定 3〜17 ms。
   - 合計は GEMM の rayon と競合し run ごとの揺れが大きく、有意な比較にならなかった。
+
+## stride 読み経路の N 方向並列化と行単位読み（#4868）
+
+- 実装: 転置 view 入力（`as_view_slice` 経路）を contiguous 経路と同じ判定（`use_parallel`）で N 方向に rayon 並列化。有効 ow 区間（`valid_out_range`）を行ごとに 1 回求め、区間外は 0 のまま書かない。読み範囲は行単位で 1 回の `src.get(start..=last)` で検査し、最内ループは `get`・`checked_*` なしの一定 stride 読み（stride 1 は `copy_from_slice`）。算術を含まないコピーのため bit 一致（参照実装・contiguous 経路とのテストあり）。
+- 計測（Linux 10 コア・共有機で雑音大・C3 形 N=64・Cin=64・L=256・`conv1d_cpu_path_strided_input_im2col` の `strided_im2col`・各 3 回）:
+  - 変更前: k=3 で 7〜15 ms・k=5 で 7〜12 ms・k=7 で 17〜18 ms。
+  - 変更後: k=3 で 1.4〜2.1 ms・k=5 で 2.4〜3.2 ms・k=7 で 3.6〜4.6 ms。
+  - 並列化と行読みの寄与は分離していない（`RAYON_NUM_THREADS=1` 比較は未実施）。Linux の参考値で、Mac 実測は未実施。
