@@ -226,15 +226,12 @@ fn c3_strategy_matches_sme_gate() {
     for threads in [8usize, 10] {
         for (kc, sec, m, k, n, t, _) in c3_gemm_shapes() {
             let got = choose_batch_strategy(64, (m, k, n), threads, t);
-            let sme = sme_selected(m, n, k);
-            let want = if sme {
-                BatchGemmStrategy::PerGemmParallel
-            } else {
-                BatchGemmStrategy::BatchParallel
-            };
-            assert_eq!(got, want, "k_conv={kc} {} m={m} k={k} n={n}", sec.name());
-            let elig = batch_parallel_serial_eligible(m, n, k, transpose_of(t));
-            assert!(!sme || !elig);
+            assert_eq!(
+                got,
+                BatchGemmStrategy::BatchParallel,
+                "k_conv={kc} {} m={m} k={k} n={n}",
+                sec.name()
+            );
         }
     }
 }
@@ -288,7 +285,7 @@ fn c3_gemm_batched_strategy_report() {
         let batch_len: usize = c.batch_shape.iter().product();
         let auto = choose_batch_strategy(batch_len, (m, k, n), threads, t);
         let sme_sel = sme_selected(m, n, k);
-        let elig = batch_parallel_serial_eligible(m, n, k, transpose_of(t));
+        let thin = crate::gemm_blis::thin_m64_selected(m, n, k, transpose_of(t));
         let (xo, (pm, pmin, pmax)) = time_arm(&c, BatchGemmStrategy::PerGemmParallel);
         let (yo, (bm, bmin, bmax)) = time_arm(&c, BatchGemmStrategy::BatchParallel);
         let mismatch = xo
@@ -310,7 +307,7 @@ fn c3_gemm_batched_strategy_report() {
             );
         }
         println!(
-            "C3DIAG k_conv={kconv} section={} batch={batch_len} m={m} k={k} n={n} transpose={:?} a_bcast={bcast} work={} auto={:?} sme_selected={sme_sel} serial_eligible={elig} per_gemm_ms_median={pm:.4} per_gemm_ms_min={pmin:.4} per_gemm_ms_max={pmax:.4} batch_ms_median={bm:.4} batch_ms_min={bmin:.4} batch_ms_max={bmax:.4} bit_mismatch={mismatch} max_abs_diff={max_abs:e}",
+            "C3DIAG k_conv={kconv} section={} batch={batch_len} m={m} k={k} n={n} transpose={:?} a_bcast={bcast} work={} auto={:?} sme_selected={sme_sel} thin_m64_selected={thin} per_gemm_ms_median={pm:.4} per_gemm_ms_min={pmin:.4} per_gemm_ms_max={pmax:.4} batch_ms_median={bm:.4} batch_ms_min={bmin:.4} batch_ms_max={bmax:.4} bit_mismatch={mismatch} max_abs_diff={max_abs:e}",
             sec.name(),
             transpose_of(t),
             m * n * k,
