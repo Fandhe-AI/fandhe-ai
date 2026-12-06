@@ -917,6 +917,12 @@ jobs:
         if: steps.detect.outputs.has_cargo == 'true'
         run: bash scripts/check-forbidden-deps.sh tree
 
+      # テスト fixture の独立 crate の Cargo.lock は root の --locked ビルドの対象外のため、
+      # workspace.version を上げたときの path 依存の版ずれをここで検知する（イシュー #4864）。
+      - name: テスト fixture の Cargo.lock の版ずれ検査
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: bash scripts/check-fixture-locks.sh
+
       # OSS 直接比較ハーネス（scripts/bench/oss-gemm-compare/）専用の依存監査
       # （イシュー #755 review 指摘対応・ユーザー承認条件「ライセンス監査を CI に
       # 組み込む」の実体）。本パッケージは本体 workspace の member ではないため
