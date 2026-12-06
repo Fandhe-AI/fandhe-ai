@@ -1,6 +1,6 @@
 //! Mac mini の Metal で、常駐 conv 逆伝播の「最後の読み戻し待ち」を GPU 計算・固定費・転送・段別に分ける
 //! record-only 診断。腕（W0／W1／W2／F0／F1）・事前登録規則・結果は
-//! `docs/metal-conv-backward-tape-resident-design.md` §7 と `docs/perf/logs/conv-bwd-wait-split-4871/RULE.txt` を参照。
+//! `docs/metal-conv-backward-tape-resident-design.md` §8 と `docs/perf/logs/conv-bwd-wait-split-4871/RULE.txt` を参照。
 //!
 //! # 配置理由
 //! `synchronize_with_gpu_timestamps`（`pub(crate)`）・同期カウンタ・各 `encode_*` が crate 内部面のため兄弟モジュールに置く。
@@ -159,13 +159,14 @@ fn assert_same(name: &str, k: usize, got: &Grads, want: &Grads) {
     }
 }
 
-/// 連結 grad `[dW | db]` と dX を `(dx, dw, db)` へ分ける（本番と同じホスト後処理）。
+/// 連結 grad `[dW | db]` と dX を `(dx, dw, db)` へ分ける（本番と同じ zero-copy view）。
 fn split_grads(grad_h: &Tensor<f32>, dx: Tensor<f32>, w_shape: &[usize]) -> Grads {
-    let gc = grad_h.contiguous();
-    let v = gc.as_slice().expect("連続");
     let wn: usize = w_shape.iter().product();
-    let dw = Tensor::new(v[..wn].to_vec(), w_shape).expect("dw");
-    let db = Tensor::new(v[wn..].to_vec(), &[w_shape[0]]).expect("db");
+    let dw = grad_h
+        .narrow(0, 0, wn)
+        .and_then(|t| t.reshape(w_shape))
+        .expect("dw");
+    let db = grad_h.narrow(0, wn, w_shape[0]).expect("db");
     (dx, dw, db)
 }
 
