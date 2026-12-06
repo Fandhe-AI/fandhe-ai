@@ -111,3 +111,22 @@
 - `docs/backend-metal-resident-stage23-unsafe-audit.md` §14
 - `crates/tensor-core/src/grad_reduce_ref.rs`
 - `.claude/rules/coding-rust.md`（勾配の長軸縮約・bit 一致契約）
+
+## 7. 入力・重みの upload を順伝播の device buffer で省けるか（#4873 の調査）
+
+結論: 再利用できる device buffer は無く、upload 3 本（入力・重み・上流）は残す（再利用 0 本・残す 3 本）。
+
+| operand | 再利用できない理由 |
+|---|---|
+| 入力 x | Metal は `BackendOps::conv2d` を持たず、`Var::conv2d` は `conv2d_with_fallback`（`crates/autodiff/src/grad.rs`）で host の `im2col` → `gemm_batched` へ落ちる。`MetalIm2col::run_im2col_f32`（`crates/backend-metal/src/im2col.rs`）の `input_buf` は関数内ローカルで、host `Vec` を返して破棄される |
+| 重み w | `gemm_batched` の重み行列も host API の内部で都合 upload され、返却時に破棄される。`DeviceParamStore` の常駐重みは `Op::ResidentLeaf`／`Op::LinearResident` 専用で、`Op::Conv2d` の weight は host の通常葉 |
+| 上流 g | 下流の VJP が host で作る値で、順伝播に対応物が無い |
+
+持ち越しを阻む制約:
+
+- tape の値は host `Tensor` で、`Tape` は `Send` を保つ（`DeviceBuffer` は持てない。`ResidentResolver` と同じ理由）。
+- 値の同一性は不変 `Arc<Storage>` で成り立つが、キーに生存性（`Weak` か一意 id。生アドレスは禁止）が要り、`Storage` が非公開のため tensor-core への hook 追加になる。
+
+将来やるなら: 順伝播の im2col・gemm を device 経路にして buffer を backend 側 stash が所有し、identity キーで引く。miss は現行と同じ upload にし、encode 後の失敗は fail-closed のままにする。効果は §14.3 の upload 2.9% のうち入力・重みの 2 本分に限られる（実測は #4874）。
+
+固定テスト: `crates/backend-cpu/tests/conv2d_backward_resident_parity.rs::resident_uploads_every_operand_each_call_and_tracks_replaced_values`（毎回 3 回 upload・値の差し替えに出力が追従）。
