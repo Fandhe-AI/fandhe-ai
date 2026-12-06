@@ -508,7 +508,7 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 - `gemm_batched` の戦略は SME が選ばれる形に依存する。この C3 形（M4）ではバッチ方向並列が選ばれた。この C3 形（M4）の 9 形のうち、逆伝播 dX の k=5・k=7 の 2 形は SME が選ばれ従来経路（`PerGemmParallel`）へ戻る（§15.6）。SME 直列×バッチ並列の効果は未測定。
 - 同日の測り直しの CPU が §14 の記録値から 2.1% 外れた。比較の主行は測り直しとし、§14 の記録値との比も併記した。
 
-## 15.6 `gemm_batched` の戦略（C3 形ごと・#4899）
+### 15.6 `gemm_batched` の戦略（C3 形ごと・#4899）
 
 - 機体・手順: Mac mini（Apple M4・SME 有効・rayon 10 スレッド）、リビジョン `410f81459`、5 round。手順・ゲート・見込みの算出規則は `docs/perf/logs/gemm-batched-strategy-c3-4899/RULE.txt`（計測前に固定）。生データ・ゲートのログ・env_info は同 `macmini/`、集計は `summary-4899-macmini.md`。
 - 呼び出しは `Tape` 上の本物の C3 conv1d（N=64）の順伝播・逆伝播を記録して得た 9 形（CPU は合成経路）。順伝播 `gemm_batched`（A は broadcast）、dW `gemm_batched_fp32_strict`（NT）、dX 同（TN・A は broadcast）。
