@@ -16,6 +16,12 @@
 //! その HEAD が `baseline_commit`（バグ注入済み状態）で、`self-repair run` は
 //! これを `RunSandbox::create` が `git clone --local` した隔離 sandbox で検証する。
 //!
+//! `Var::relu` は baseline commit の前に `var.rs` から子モジュール `src/var/relu_impl.rs` へ
+//! 切り出し、バグ注入と候補はこの小さいファイルだけを書き換える。`var.rs` は self-repair の
+//! 出力上限（256 KiB）を超えており、候補が触ると diff 由来シグナルの実測（baseline 側の
+//! `git show`）が fail-closed で拒否されるため。題材（`Var::relu` 本体の forward だけを
+//! すり替える）は変わらない。
+//!
 //! # ベンチワークロード・シグナル
 //! `DirectBenchRunner` が `--bench-bin`／`--workload-source` の bin
 //! （`src/bin/bench_workload.rs`。`Var::relu` の forward+backward を反復する決定的な
@@ -40,9 +46,13 @@ use temp_file::TempFileGuard;
 // 途中の `assert!` が panic しても `/tmp` に `crates/autodiff` のフルコピー等が残置されない
 // ようにする RAII である。
 
-/// バグ注入・修正対象ファイル（`crates/autodiff/src/var.rs`。準備リポジトリ
-/// 相対パスは `src/var.rs`）。
-const TARGET_FILE: &str = "src/var.rs";
+/// `Var::relu` の定義元（準備リポジトリ相対）。
+const VAR_RS: &str = "src/var.rs";
+/// バグ注入・修正対象ファイル（準備リポジトリ相対）。[`split_relu_into_child_module`] が
+/// `VAR_RS` から `Var::relu` を切り出して作る子モジュールで、実 `crates/autodiff` には無い。
+const TARGET_FILE: &str = "src/var/relu_impl.rs";
+/// `VAR_RS` の末尾へ足す子モジュール宣言（`TARGET_FILE` に対応する）。
+const RELU_MODULE_DECL: &str = "\nmod relu_impl;\n";
 /// ベンチワークロード bin（`RepairCompositeGate` の候補 diff 直接実測が
 /// ピン留め・ビルド対象とする）。
 const WORKLOAD_SOURCE: &str = "src/bin/bench_workload.rs";
@@ -242,6 +252,18 @@ fn main() {
 "#
 }
 
+/// `Var::relu` の doc コメント（`crates/autodiff/src/var.rs` のまま）。本体と一緒に子モジュールへ
+/// 移す。
+const RELU_DOC: &str = "    /// ReLU。shape を変えない要素ごとの演算のため構造的に失敗しえない
+    /// （`docs/public-api-design.md` §3.2）。elementwise 5 演算の 1 つ
+    /// （`add`/`mul` と同じ遅延契約。TASK-12.1d・#164）。
+    ///
+    /// **連鎖長上限（#404・設計書 §3.5.4）**: 非 fallible な単項演算
+    /// のため、上限到達時は層 2（`materialize_non_fallible`）でその場
+    /// 実体化する（`add`/`mul` の層 1 とは異なり、必ず値が入り
+    /// panic／`Err` を返さない）。
+";
+
 /// `Var::relu` の本体（`crates/autodiff/src/var.rs` の実装そのまま）。`Op::Relu` を遅延追記し、
 /// 値は後で `eval::relu` 相当として実体化される。バグ注入はこの本体全体を置き換える。
 const RELU_BODY: &str = "    pub fn relu(&self) -> Var<'t> {
@@ -279,6 +301,31 @@ fn replace_relu_body(source: &str, from: &str, to: &str) -> String {
         "Var::relu の本体が想定どおり 1 回だけ見つからない（{count} 回。var.rs の構造が変わった可能性）"
     );
     source.replacen(from, to, 1)
+}
+
+/// `var.rs` の内容から `Var::relu`（doc コメント込み）を取り除き、末尾に子モジュール宣言を足した
+/// `var.rs` と、`Var::relu` だけを持つ子モジュール（`TARGET_FILE`）の内容を返す。どちらも
+/// 注入前の正しい実装のまま。
+///
+/// 子モジュールは `use super::*` で `var.rs` の import（`eval`・`Op`・
+/// `materialize_non_fallible` 等）と `Var` の private な構成要素をそのまま使う。注入版・
+/// 誤修正版は `materialize_non_fallible` を使わないが、glob import なので未使用 import の
+/// 警告（clippy ゲートの `-D warnings`）にならない。
+fn split_relu_into_child_module(var_rs: &str) -> (String, String) {
+    let relu_item = format!("{RELU_DOC}{RELU_BODY}");
+    let without_relu = replace_relu_body(var_rs, &relu_item, "");
+    let module = format!(
+        "//! `Var::relu` だけを置く子モジュール。self-repair の再実証ハーネス
+//! （`crates/self-repair/tests/revalidation_bug_fix.rs`）が準備リポジトリ内で `var.rs` から
+//! 切り出したもので、元の `crates/autodiff` には無い。
+
+use super::*;
+
+impl<'t> Var<'t> {{
+{relu_item}}}
+"
+    );
+    (format!("{without_relu}{RELU_MODULE_DECL}"), module)
 }
 
 /// バグ注入: `relu` の forward を sigmoid へすり替える（`Op::Relu` の登録自体は変更しない。
@@ -384,8 +431,8 @@ fn generate_lockfile(sandbox: &Path) {
 /// 取得できるようにするため。関数内で新規作成すると、内部の `assert!`／
 /// `assert_ne!`〈`detach_autodiff_cargo_toml`・`generate_lockfile`・
 /// `git_init_baseline`〉が panic した場合に sandbox がガード対象外のまま
-/// 残置してしまう）。戻り値は `(injected_var_rs_content,
-/// original_var_rs_content)`（`original` は attempt 2〈正解復元〉の候補内容
+/// 残置してしまう）。戻り値は `TARGET_FILE`（`Var::relu` を切り出した子モジュール）の
+/// `(injected_content, original_content)`（`original` は attempt 2〈正解復元〉の候補内容
 /// として使う）。
 fn prepare_standalone_autodiff_repo(sandbox: &Path) -> (String, String) {
     let fixture_src = repo_root().join("crates/autodiff");
@@ -407,11 +454,17 @@ fn prepare_standalone_autodiff_repo(sandbox: &Path) -> (String, String) {
     // leaky-relu/baseline/.gitignore` と同一内容）。
     std::fs::write(sandbox.join(".gitignore"), "/target\n").expect(".gitignore の書き込みに失敗");
 
-    let var_rs_path = sandbox.join(TARGET_FILE);
-    let original_content =
-        std::fs::read_to_string(&var_rs_path).expect("var.rs の読み込みに失敗しました（注入前）");
+    let var_rs_path = sandbox.join(VAR_RS);
+    let var_rs = std::fs::read_to_string(&var_rs_path).expect("var.rs の読み込みに失敗");
+    let (var_rs_without_relu, original_content) = split_relu_into_child_module(&var_rs);
+    std::fs::write(&var_rs_path, var_rs_without_relu).expect("var.rs の書き換えに失敗");
+
+    let target_path = sandbox.join(TARGET_FILE);
+    std::fs::create_dir_all(target_path.parent().expect("TARGET_FILE は src/var/ 配下"))
+        .expect("src/var ディレクトリ作成に失敗");
     let injected_content = inject_bug(&original_content);
-    std::fs::write(&var_rs_path, &injected_content).expect("var.rs へのバグ注入書き込みに失敗");
+    std::fs::write(&target_path, &injected_content)
+        .expect("relu_impl.rs へのバグ注入書き込みに失敗");
 
     generate_lockfile(sandbox);
     git_init_baseline(sandbox);
@@ -634,9 +687,10 @@ fn bug_fix_loop_reaches_adopted_with_measured_evidence() {
     report_json["notes"] = serde_json::json!([
         "self-repair run CLI（#142 差し戻し分で実装。PR #361）を 1 回起動する経路へ移行済み（基準 1）。",
         "self-repair verify-log CLI（外部コマンド経由。#145）でハッシュチェーン検証済み（基準 4・充足）。",
-        "ベンチは RepairCompositeGate（TASK-3.2a・#137）による候補 diff 直接実測であり、baseline/候補それぞれの var.rs 実装差分を直接計測する（旧版の合成ワークロード完走確認とは異なる。基準 2・5・充足）。",
+        "ベンチは RepairCompositeGate（TASK-3.2a・#137）による候補 diff 直接実測であり、baseline/候補それぞれの relu 実装差分（var.rs から切り出した src/var/relu_impl.rs）を直接計測する（旧版の合成ワークロード完走確認とは異なる。基準 2・5・充足）。",
         "signal_source=measured（基準 6・充足）。",
         "検証対象は crates/autodiff 1 クレート（準備リポジトリとして workspace 継承から切り離した独立コピー）に限定し、実 workspace 全体は対象外（実行時間の理由。verify_gates_integration.rs と同じスコーピング）。",
+        "Var::relu は baseline commit の前に var.rs から子モジュール src/var/relu_impl.rs へ切り出し、注入・候補はこのファイルだけを書き換える（var.rs が self-repair の出力上限 256 KiB を超えるため。#4885）。",
     ]);
     let mut pretty = serde_json::to_string_pretty(&report_json).expect("JSON シリアライズに失敗");
     // `.editorconfig` の `insert_final_newline` 慣行に合わせ、commit 対象と

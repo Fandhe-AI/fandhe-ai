@@ -25,7 +25,9 @@
 
 - 題材: `crates/autodiff/src/var.rs` の `Var::relu` 実装本体を sigmoid 相当の演算
   グラフにすり替えるバグ注入（実証計画 4.1 節の推奨案。PoC-2 題材 (a) の v2 移植。
-  #140 承認済みのまま変更していない）。
+  #140 承認済みのまま変更していない）。ハーネスは準備リポジトリ内で `Var::relu` を
+  `var.rs` から子モジュール `src/var/relu_impl.rs` へ切り出し、注入・候補はこのファイル
+  だけを書き換える（2 節手順 1。`var.rs` が self-repair の出力上限 256 KiB を超えるため）。
 - 実証ハーネス: `crates/self-repair/tests/revalidation_bug_fix.rs`
   （`#[ignore]` 分離の統合テスト。理由はテストのコンパイル前コメント参照）。
   `self_repair` を lib として直接構築するのではなく、`env!("CARGO_BIN_EXE_
@@ -56,7 +58,13 @@
    `[workspace]` テーブルを追記し親 workspace から切り離す。展開後に継承や相対
    path が残ればハーネスが失敗する）。候補 diff 直接
    実測（4 節）向けの決定的ベンチワークロード bin（`src/bin/bench_workload.rs`。
-   `autodiff::Var::relu` の forward+backward を反復）を追加し、`Var::relu` の
+   `autodiff::Var::relu` の forward+backward を反復）を追加する。`Var::relu`
+   （doc コメント込み）を `var.rs` から取り除いて `impl<'t> Var<'t>` 1 つだけの子
+   モジュール `src/var/relu_impl.rs`（`use super::*` で `var.rs` の import を使う）へ
+   移し、`var.rs` の末尾に `mod relu_impl;` を足す。`var.rs`（400 KB 超）を候補が
+   書き換えると、diff 由来シグナルの実測が baseline 側の `git show` を self-repair の
+   出力上限（256 KiB、`crates/self-repair/src/exec.rs`）で fail-closed に拒否するため
+   で、関数の中身と公開 API は変えない。そのうえで `relu_impl.rs` の `Var::relu` の
    本体を forward だけ `eval::sigmoid` で即時評価する形へ書き換える（バグ注入。
    `Op::Relu` の登録自体は変更しないため backward は勾配式のまま計算され、
    forward・backward の不整合が既知正解値テストで検出される）。`cargo
@@ -67,7 +75,7 @@
    （並列イシュー実行時のグローバル状態保護）。
 2. **候補列の書き出し**: attempt 1（誤り: `eval::sigmoid` を別の誤り
    `eval::tanh` に置換するのみ）・attempt 2（正解: 元の `relu` 実装の復元）を
-   JSON（`--candidates`）へ書き出す。
+   JSON（`--candidates`）へ書き出す。どちらも `src/var/relu_impl.rs` だけを書き換える。
 3. **`self-repair run` を 1 回起動**（完走判定基準 1）:
 
    ```sh
@@ -148,9 +156,12 @@ SELF_REPAIR_TASK_3_3B_WRITE_DOCS=1 \
   cargo test -p self-repair --test revalidation_bug_fix -- --ignored --nocapture
 ```
 
-現状、このハーネスは完走しない。`var.rs` が self-repair の出力上限（256 KiB）を超えたため、
-試行 1 の diff シグナル実測が fail-closed で拒否される（#4885。本ディレクトリの記録は上限を
-超える前の実行）。
+所要時間は Linux（aarch64・rust 1.100.1）で 5〜6 分。準備リポジトリは一時ディレクトリに
+置かれ、ルートの `rust-toolchain.toml` が及ばないため、既定の toolchain に clippy が入って
+いないと試行 2 が clippy ゲートで落ちる（`rustup component add clippy` はリポジトリの外で
+実行する）。本ディレクトリの `loop-report.json`・
+`loop-log.jsonl` は `Var::relu` を切り出す前（候補が `var.rs` を直接書き換えていた時期）の
+実行の記録で、4・5 節の `var.rs` の記述もその記録に対応する。
 
 候補列（attempt 1・attempt 2 の内容）・検証ゲート・取り込み判断はいずれも決定的
 であり、`guardrail.toml`／`policy-exclusion.toml`（本実証では一切変更しない）を
