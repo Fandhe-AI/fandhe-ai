@@ -52,7 +52,7 @@ def decompose(bd, layer_a_backward_us, layer_b_bwd_sum_us, step0_us):
     inner = {}
     for k in KINDS:
         inner[k] = sum(phases[p]["inner"][k]["us"] for p in NON_VJP_PHASES)
-    closure_wall = abs(bd["phase_sum_us"] + residual - bd["backward_wall_us"]) / max(bd["backward_wall_us"], 1e-9)
+    closure_wall = abs(non_vjp + covered + uncovered + residual - bd["backward_wall_us"]) / max(bd["backward_wall_us"], 1e-9)
     closure_a = abs(bd["backward_wall_us"] - layer_a_backward_us) / max(layer_a_backward_us, 1e-9)
     return {
         "R_us": layer_a_backward_us - layer_b_bwd_sum_us,

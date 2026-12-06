@@ -34,7 +34,10 @@ assert r["R_from_d_us"] == 2500.0 and r["R_us"] == 2600.0
 assert r["a_inner_us"]["deferred_recompute"] == 900.0 and r["a_inner_us"]["device_wait"] == 200.0
 assert r["closure_ok"]
 # 壁時計との差が 2% を超える、または層 A との差が 10% を超えると判定不能になる
-bad = dict(bd, phase_sum_us=9000.0)
+# 閉包は phase_sum_us ではなく表示項目（non_vjp + covered + uncovered + residual）の合計で検査する
+bad = dict(bd, vjp_by_label={"Conv2d": {"us": 7000.0}, "Dropout": {"us": 300.0}, "MatMul": {"us": 100.0}})
+assert not s.decompose(bad, 12100.0, 9500.0, 50000.0)["closure_ok"]
+assert s.decompose(dict(bd, phase_sum_us=1.0), 12100.0, 9500.0, 50000.0)["closure_ok"]
 assert not s.decompose(bad, 12100.0, 9500.0, 50000.0)["closure_ok"]
 assert not s.decompose(bd, 20000.0, 9500.0, 50000.0)["closure_ok"]
 assert "判定不能" in s.render("cpu", s.decompose(bad, 12100.0, 9500.0, 50000.0), 20.0)
