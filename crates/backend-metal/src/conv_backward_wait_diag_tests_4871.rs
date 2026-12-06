@@ -1,23 +1,14 @@
 //! Mac mini の Metal で、常駐 conv 逆伝播の「最後の読み戻し待ち」を GPU 計算・固定費・転送・段別に分ける
-//! record-only 診断（`docs/metal-conv-backward-tape-resident-design.md` §7・事前登録規則
-//! `docs/perf/logs/conv-bwd-wait-split-4871/RULE.txt`）。
+//! record-only 診断。腕（W0／W1／W2／F0／F1）・事前登録規則・結果は
+//! `docs/metal-conv-backward-tape-resident-design.md` §7 と `docs/perf/logs/conv-bwd-wait-split-4871/RULE.txt` を参照。
 //!
 //! # 配置理由
-//! `synchronize_with_gpu_timestamps`（既定ビルドで `pub(crate)`）・同期カウンタ・各 `encode_*` が crate 内部面のため、
-//! `resident_chain_breakdown_diag_tests_3612` と同じく兄弟モジュールに置く。`#[cfg(test)]`・`#[ignore]` で lib には
-//! 入らず本番経路は変わらない。facade は dev-dependency にしない（`cached_context` の singleton が分かれるため）。
+//! `synchronize_with_gpu_timestamps`（`pub(crate)`）・同期カウンタ・各 `encode_*` が crate 内部面のため兄弟モジュールに置く。
+//! `#[cfg(test)]`・`#[ignore]` で lib には入らない。facade は dev-dependency にしない（`cached_context` の singleton が分かれるため）。
 //!
-//! # 腕（C3 形 N=64・Cin=64・Cout=128・L=256、k∈{3,5,7}、bias あり）
-//! - **W0**: 本番 `conv2d_backward_resident_unchecked` の wall と同期回数（定常で 1。hard）。
-//! - **W1**: W0 と同じ部品列を再現し、待ちの前に `synchronize_with_gpu_timestamps` で GPU 時間を取る。
-//! - **W2**: encode 列を 6 段（im2col(x)・dW GEMM・転置 im2col(g)・縮約・dX GEMM・col2im）に分け、段ごとに同期する。
-//! - **F0／F1**: 小 dispatch 1 個／W1 と同数のバッチの commit・待ちの固定費の床。
-//!
-//! 値の大小は assert しない。hard 条件（同期 1 回・タイムスタンプ取得・W1／W2 が W0 と bit 一致・有限）だけ assert する。
-//! JSONL を環境変数 `CONVBWD_4871_OUT` のパスへ追記する（未設定なら stdout のみ）。腕の順序は
-//! `CONVBWD_4871_REVERSE=1` で反転する。
-//!
-//! 実機実行: `cargo test --release -p fandhe-ai-backend-metal --lib conv_backward_wait_diag_tests_4871 -- --ignored --nocapture --test-threads=1`
+//! # 契約
+//! 値の大小は assert せず、hard 条件（同期 1 回・タイムスタンプ取得・W1／W2 が W0 と bit 一致・有限）だけ assert する。
+//! JSONL は環境変数 `CONVBWD_4871_OUT` のパスへ追記する。実行は `scripts/bench/framework-compare/run_conv_bwd_wait_split_metal_4871.sh`。
 
 use std::collections::BTreeMap;
 use std::io::Write;
