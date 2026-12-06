@@ -295,9 +295,10 @@ prompt に埋め込まれた P0/P1 基準に**加えて**適用する（優先�
 `.github/workflows/move-latest-tag.yml` が main への push ごとに付け替える。
 
 例外（2026-12-06・Fandhe-AI/actions#413）: `.github/workflows/release.yml` が呼ぶ
-`crates-release.yml` だけは 40 桁のコミット SHA で固定する（crates.io の Trusted Publishing は
-呼ばれる側のワークフローを区別しないため、可変参照だと共通側の変更が本リポジトリの公開権限の
-まま動く。Fandhe-AI/actions の `docs/crates-release.md` §7.2）。この SHA 固定を `@latest` へ
+`crates-release.yml` だけは 40 桁のコミット SHA で固定する（可変参照だと、共通側の変更が次の
+公開から本リポジトリの公開権限のまま動くため。現在は `CARGO_REGISTRY_TOKEN` を持つ publish
+ジョブ、OIDC へ移った後は呼ばれる側のワークフローを区別しない Trusted Publishing の下で動く。
+Fandhe-AI/actions の `docs/crates-release.md` §7.2）。この SHA 固定を `@latest` へ
 統一するよう指摘しない。SHA の更新は `release.yml` の PR で行う。`release` ジョブの
 permissions はそのまま共通側の publish ジョブの権限になるため、`auth: token` の間は
 `contents: read` だけにする（権限の拡大は従来どおり指摘対象）。

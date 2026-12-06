@@ -415,7 +415,7 @@ GitHub の Actions タブから `crates.io release` ワークフローを手動�
 | `crate` | 公開対象（choice。公開 9 クレートのどれか 1 つ、または `all`〈9 クレート全部を依存順に公開〉） |
 | `version` | 公開バージョン（対象クレートの `Cargo.toml` の `version` と完全一致必須） |
 | `mode` | `dry-run-only`（既定・トークン不要）／`publish`（実公開。environment 承認ゲートを通る。main からのディスパッチ限定） |
-| `expected_sha` | 承認したコミットの 40 桁の SHA（小文字）。`mode: publish` では必須で、実行コミット（`github.sha`）と一致しなければ全ジョブが入力検証で止まる。`dry-run-only` でも指定すれば照合する |
+| `expected_sha` | 承認したコミットの 40 桁の SHA（小文字）。`mode: publish` では必須で、実行コミット（`github.sha`）と一致しなければ package・verify が入力検証で失敗し、build・publish は動かない。`dry-run-only` でも指定すれば照合する |
 
 ### 9.2 2 段運用（まず dry-run、次に publish）
 

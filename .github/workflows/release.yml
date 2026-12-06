@@ -9,8 +9,9 @@
 # - ファイル名 `release.yml` と environment `crates-io-release`。crates.io の Trusted Publishing は
 #   この 2 つで照合する（`job_workflow_ref` は見ない）。公開のワークフローはこの 1 本だけにする
 #   （旧 release-all.yml は `crate: all` に統合した）。
-# - `uses:` の 40 桁 SHA 固定。Trusted Publishing は呼ばれる側のワークフローを区別しないため、
-#   可変参照にすると呼ばれる側の変更が本リポジトリの公開権限でそのまま動く（同設計 §7.2）。
+# - `uses:` の 40 桁 SHA 固定。可変参照にすると、呼ばれる側の変更が次の公開から本リポジトリの
+#   公開権限（現在は CARGO_REGISTRY_TOKEN を持つ publish ジョブ。OIDC へ移った後は、呼ばれる側の
+#   ワークフローを区別しない Trusted Publishing）の下でそのまま動く（同設計 §7.2）。
 #   更新は本ファイルの PR で行い、呼ばれる側の差分をレビューする（`@latest` 規約の例外。
 #   .claude/rules/ci.md「release.yml」節）。
 # - `mode` の既定 `dry-run-only`。`publish` は `expected_sha`（承認したコミットの 40 桁 SHA）が
@@ -28,6 +29,8 @@
 # （required reviewers・deployment branch は main のみ）で動く。dry-run-only は environment を通らない。
 # crates.io への到達性（index.crates.io・static.crates.io）を前提とする。
 name: crates.io release
+# run の一覧で対象・版・モードが分かるようにする（表示だけで、run: には展開しない）
+run-name: "crates.io release (${{ inputs.crate }} ${{ inputs.version }} ${{ inputs.mode }})"
 
 on:
   workflow_dispatch:

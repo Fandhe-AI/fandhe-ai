@@ -58,11 +58,11 @@ fmt / clippy / test / cargo-deny の 4 ジョブ実体は Fandhe-AI/actions の 
 
 `.github/workflows/release.yml` は公開 9 クレートの crates.io 公開を担う唯一のワークフロー。処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（package / build / verify / publish。設計の正は同リポジトリの `docs/crates-release.md`）で、`release.yml` は入力・権限・直列化・リポジトリ固有の検査だけを持つ。手順の正は `docs/crates-io-publishing-order.md` §9・§11・§12 とし、本節では CI 規約上の位置づけのみを記す。
 
-- **トリガーは `workflow_dispatch` のみ**（タグ push トリガーは不採用。#884・#885）。入力は `crate`（公開 9 クレートの choice と `all`）・`version`・`mode`（既定 `dry-run-only`）・`expected_sha`。旧 `release-all.yml` は `crate: all` に統合した。Trusted Publishing の登録はファイル名 `release.yml` と environment `crates-io-release` で照合されるため、公開のワークフローを別ファイルに分けず、どちらの名前も変えない
-- **`uses:` は 40 桁のコミット SHA で固定する（「ベースライン品質ゲート」節の `@latest` 規約の例外）**: Trusted Publishing は呼ばれる側のワークフローを区別しないため、可変参照だと共通側の変更が本リポジトリの公開権限のまま次の公開から動く（同設計 §7.2）。SHA の更新は `release.yml` の PR で行い、共通側の差分をレビューする。`@latest` への統一を求めない
+- **トリガーは `workflow_dispatch` のみ**（タグ push トリガーは不採用。#884・#885）。認証は `CARGO_REGISTRY_TOKEN`（#884 のユーザー指示で OIDC ではなくトークンを採用。OIDC〈Trusted Publishing〉への移行は Fandhe-AI/actions のツリー #394 の Phase 3 で扱う）。入力は `crate`（公開 9 クレートの choice と `all`）・`version`・`mode`（既定 `dry-run-only`）・`expected_sha`。旧 `release-all.yml` は `crate: all` に統合した。Trusted Publishing の登録はファイル名 `release.yml` と environment `crates-io-release` で照合されるため、公開のワークフローを別ファイルに分けず、どちらの名前も変えない
+- **`uses:` は 40 桁のコミット SHA で固定する（「ベースライン品質ゲート」節の `@latest` 規約の例外）**: 可変参照だと、共通側の変更が次の公開から本リポジトリの公開権限（現在はトークンを持つ publish ジョブ、OIDC へ移った後は呼ばれる側を区別しない Trusted Publishing）のまま動く（同設計 §7.2）。SHA の更新は `release.yml` の PR で行い、共通側の差分をレビューする。`@latest` への統一を求めない
 - **権限**: トップレベルは `permissions: {}`。`release` ジョブ（`uses:`）の permissions がそのまま共通側の publish ジョブの権限になる（publish は自分では宣言しない。同設計 §7.5）ため、`auth: token` の間は `contents: read` だけにし、`id-token: write` などを足さない（`auth: oidc` へ移るときに `id-token: write` を足す）。`ref-guard` ジョブは `permissions: {}`
 - **`mode: publish` の承認境界**: `ref-guard` ジョブが main 以外の ref からの `mode: publish` を明示的に失敗させ（`release` ジョブは `needs` で待つ）、共通側が `expected_sha` と実行コミットの一致を検査する。publish ジョブは environment `crates-io-release`（required reviewers・deployment branch は main のみ。GitHub 側の設定で、本ワークフロー自体では代替できない）の承認を経る
-- **秘密情報**: `CARGO_REGISTRY_TOKEN`（org secret）は `secrets:` で名指しして渡す（`secrets: inherit` は使わない）。共通側は publish ジョブの公開ステップにだけ渡す。値をログ・docs に書かない
+- **秘密情報**: `CARGO_REGISTRY_TOKEN`（org secret）は `secrets:` で名指しして渡す（`secrets: inherit` は使わない）。呼び出し側は dry-run を含む全 run で共通側へ渡し、共通側が publish ジョブの公開ステップにだけ入れる（environment の承認が守るのは publish ジョブで、org secret 自体ではない）。値をログ・docs に書かない
 - **PR の required status checks（ruleset `main-protection`）には含めない**: `workflow_dispatch` 専用のため PR 上では起動されず、required 化すると当該チェックが永久に pending 化しマージ不能になる
 
 ## update-external.yml
