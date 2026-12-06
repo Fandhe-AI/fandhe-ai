@@ -1,0 +1,10 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running unittests src/lib.rs (target/release/build/fandhe-ai-backend-metal/c647e8df864154f2/out/fandhe_ai_backend_metal-c647e8df864154f2)
+
+running 2 tests
+test gemm_regblock_real_device_tests_4893::regblock_matches_baseline_and_loop_bit_for_bit ... ok
+test gemm_regblock_real_device_tests_4893::regblock_matches_on_c3_backward_shapes ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1030 filtered out; finished in 0.25s
+
+rc=0

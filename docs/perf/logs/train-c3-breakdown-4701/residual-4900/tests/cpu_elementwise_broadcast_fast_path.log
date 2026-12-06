@@ -1,0 +1,13 @@
+   Compiling fandhe-ai-backend-cpu v0.16.0 (<home>/c4900-after.noindex/crates/backend-cpu)
+    Finished `release` profile [optimized] target(s) in 0.22s
+     Running tests/elementwise_broadcast_fast_path.rs (target/release/build/fandhe-ai-backend-cpu/1c3b2d5eb9cbc07a/out/elementwise_broadcast_fast_path-1c3b2d5eb9cbc07a)
+
+running 4 tests
+test offset_small_operand ... ok
+test empty_and_unit_axes ... ok
+test channel_bias_shapes ... ok
+test parallel_threshold_edges ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+rc=0

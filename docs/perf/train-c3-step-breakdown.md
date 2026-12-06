@@ -15,6 +15,7 @@
 - embedding 逆伝播の改善後（#4841・#4842・`821b9ef5`・T=256）の 1 step は CPU 217.5 ms（§9 の 0.92 倍）、Metal 155.1 ms（0.91 倍）。embedding 逆伝播は CPU 25.3→0.3 ms、Metal 22.5→4.4 ms で、step の 10% を下回った（§10）。
 - conv の逆伝播の改善後（#4854〜#4860・`dfc8c0263`・T=256）の 1 step は CPU 174.7 ms（§10 の 0.80 倍）、Metal 133.3 ms（0.86 倍）。conv1d の逆伝播（層 B の和）は CPU 92.2→51.4 ms、Metal 72.7→58.1 ms で、Metal のメインスレッドの完了待ち（64.7%）が最大になった（§14）。
 - conv1d の CPU 順伝播と Metal 逆伝播の改善後（#4867〜#4873・`c3f60764f`・T=256）の 1 step は CPU 77.6 ms（同日の測り直し 171.1 ms の 0.45 倍）、Metal 132.7 ms（132.8 ms と同値）。CPU の conv1d 順伝播は 59.1→11.7 ms。Metal は step・conv1d 順伝播・逆伝播とも変化がなく、メインスレッドの完了待ち 64.8%（conv 逆伝播の `download_many` 38.5%）も §14 と同じ（§15）。
+- ツリー #4887 の改善後（#4890・#4892〜#4898・`24328472d`・T=256）の 1 step は CPU 60.9 ms（同日の測り直し 77.4 ms の 0.79 倍）、Metal 92.3 ms（132.0 ms の 0.70 倍）。CPU は embedding 順伝播が 15.9→2.3 ms、Metal は conv1d 逆伝播が 58.0→20.0 ms（conv の `download_many` の待ちは 38.5%→17.2%）で、Metal は順伝播 conv1d（36.2 ms・39.3%）が最大の区間になった。#4894（順伝播の常駐結線）は Metal で通っていない（§18）。
 
 ## 2. 環境と手順
 
@@ -538,7 +539,7 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 - 変更: `Var::conv1d` の入力側の実体化を `Var::contiguous_shared` へ替え、同じ入力ノードへの 2 回目以降は既存の `Op::Contiguous` ノードを再利用する（`Tape::contiguous_memo`。`rollback_to`・`reset` で無効化し、使う前に op と入力 id を確かめる）。`Var::contiguous` と重みの実体化は変えていない。
 - 効果の範囲: 非 CPU の tape（Metal・CUDA）と、CPU で `reshape_view` が失敗したときの分岐。CPU の通常経路は #4848 で実体化 0 回のまま。
 - 実体化の回数: C3 形（`emb.transpose(1, 2)` に k=3/5/7 の 3 層）で 3 回から 1 回。逆伝播の合算は共有ノード側で `(g7 + g5) + g3` の同じ順序になり、順伝播・dx・dw・db は従来と bit 一致する（`crates/autodiff/src/conv1d_shared_contiguous_tests.rs`、`crates/facade/tests/conv1d_strided_input_bit_exact.rs`）。
-- 制約: Mac mini（Apple M4）での Metal 実機テスト（`--ignored`）と step 時間の before/after は未計測。CUDA 実機は未検証。
+- 制約: Mac mini（Apple M4）での Metal 実機テスト（`--ignored`）と step 時間の before/after は §18 で測った（step 時間の単独の寄与は分離していない）。CUDA 実機は未検証。
 
 ## 17. conv 順伝播の col を保持して逆伝播の im2col 再計算を省く（#4898）
 
@@ -553,4 +554,111 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 | conv1d_k5 | 17146（15486–17551） | 15209（14990–15893） | 7278（6900–7442） | 7322（6882–7381） |
 | conv1d_k7 | 22660（21258–23537） | 20124（18748–21192） | 8523（8290–9048） | 8781（7916–9133） |
 
-- 制約: 負荷のある共有機の記録で、判定基準にはしない。Mac mini の Metal 実機テスト（`--ignored`）と C3 の step 時間、CUDA 実機は未検証。create_graph（2 階）・Conv3d・host arena での col 回収は対象外。
+- 制約: 負荷のある共有機の記録で、判定基準にはしない。Mac mini の Metal 実機テストと C3 の step 時間は §18 で測った（単独の寄与は分離していない）。CUDA 実機は未検証。create_graph（2 階）・Conv3d・host arena での col 回収は対象外。
+
+## 18. ツリー #4887 の改善後の内訳（#4890・#4892〜#4898 の効果測定・#4900）
+
+イシュー #4900 の本文は新しい節を「§16」と書いたが、§16（#4895）・§17（#4898）がすでにあるため、本節を §18 とした。
+
+- 改善後: `origin/main` の `24328472d`。比較の相手は §15 の改善後（`c3f60764f`）。同じ機体（Mac mini・Apple M4）・系列長 T=256・手順（5 round・warmup 10・計測 60）。含む変更は次のとおり。
+  - Metal: #4890 conv 逆伝播の db をホストの `f64` 縮約へ移す。#4892 strided GEMM の 64 dispatch を 1 dispatch にまとめる。#4893 strided GEMM のレジスタブロッキング。#4896 relu＋マスク＋時間軸 max の融合。
+  - CPU: #4897 embedding 順伝播の行コピー経路。#4898 conv 順伝播の col の保持。
+  - 共通: #4895 conv1d の転置入力の contiguous の共有。
+  - #4894（Metal の tape の conv 順伝播を常駐経路へ結線）は Metal が `conv2d_forward_prefers_resident` を上書きしていないため通らず、効果はない（下の経路の証拠）。
+  - #4889・#4891・#4899 は診断と判断の記録だけで本番経路は変わらない。
+  - 各変更の単独の寄与は分離していない。
+- 生データ・手順: `docs/perf/logs/train-c3-breakdown-4701/residual-4900/`（`PROCEDURE.txt`〈計測前に固定〉・`after-24328472d-T256/`・`recheck-c3f60764f-T256/`・`sample/`・`tests/`・`summary.txt`）。
+- テスト: Metal 実機（`--ignored`）はすべて pass（`gemm_strided_batched_real_device_tests_4892` 1 件・`gemm_regblock_real_device_tests_4893` 2 件〈いずれも 1 dispatch 版・レジスタブロッキング版が従来経路と bit 一致〉・`relu_add_max_parity` 2 件・`metal_relu_mask_max_fused_real_device` 1 件・`conv2d_backward_resident_real_device` 2 件・`conv2d_backward_device_real_device` 4 件・`conv2d_forward_device_real_device` 3 件・`im2col_col2im_parity` 6 件）。通常テストも pass（facade の `conv1d_strided_input_bit_exact` 3 件、autodiff の `conv1d_shared_contiguous_tests` 5 件・`conv_saved_col_tests` 4 件・`fused_then_max` 4 件、backend-cpu の `conv2d_backward_resident_parity` 8 件・`conv2d_forward_resident_parity` 7 件・`embedding_forward_parity` 6 件・`gemm_batched_parity` 15 件・`elementwise_broadcast_fast_path` 4 件）。`conv2d_*_real_device` 3 本と `im2col_col2im_parity` は最初 `--ignored` なしで実行して全件 ignored になったため、`--ignored` を付けて取り直した（前者のログは `*_without_ignored_flag.log` に残した）。取り直しは `sample` の後で、計測とは重ねていない。
+- hard 条件: 全 run で loss 有限・padding 行ゼロ。最初の step の loss は `2.2082286`、層 0 の最後の step の loss は `2.2040832` で、CPU・Metal・改善前後ですべて一致した。
+- 確認の測り直し: 同じ日に `c3f60764f` を同じランナーで測った（`recheck-c3f60764f-T256/`）。§15 の記録値との差は CPU 77.4 vs 77.6 ms（0.3%）・Metal 132.0 vs 132.7 ms（0.5%）で、どちらも 1% 以内。比較の主行は同日の測り直しとし、§15 の記録値も併記する。
+- 他ジョブの確認: 各 round の前後（`C3_ROUND_GATE=1`）・各ランナー実行の前後・`sample` の各取得の前後・テストの前後に ps ゲートを通し、すべて通過した（round ゲート 10 回×2・外側 58 回）。Spotlight（`mds_stores`・`mdworker_shared`）は 3 回連続で 0%（`spotlight_gate.log`）。ランナーの load1 ゲートは両方とも待ち 0 秒。熱・性能の警告記録なし。
+
+### 18.1 step 時間（層 0・T=256・5 round の中央値の中央値、ms）
+
+| 機体 | §15 の記録値（`c3f60764f`） | 同日の測り直し（`c3f60764f`） | 改善後（`24328472d`） | 改善後／測り直し | 改善後／§15 の記録値 |
+| --- | --- | --- | --- | --- | --- |
+| CPU | 77.6（77.2–77.6） | 77.4（76.7–80.6） | 60.9（60.8–61.6） | 0.79 | 0.78 |
+| Metal | 132.7（132.5–133.2） | 132.0（131.9–132.2） | 92.3（91.9–92.3） | 0.70 | 0.70 |
+
+### 18.2 層 A・層 B（割合は層 0 の step に対する）
+
+| 項目 | CPU 測り直し | CPU 改善後 | Metal 測り直し | Metal 改善後 |
+| --- | --- | --- | --- | --- |
+| conv1d 順伝播の和（層 A・ms） | 11.7（15.1%） | 11.7（19.2%） | 40.5（30.7%） | 36.2（39.3%） |
+| 順伝播 k=3 / 5 / 7 別（層 B・ms） | 2.6 / 4.1 / 5.4 | 2.7 / 4.2 / 5.6 | 7.7 / 10.2 / 12.5 | 7.7 / 10.4 / 12.6 |
+| conv1d 逆伝播の和（層 B・ms） | 30.5（39.4%） | 27.9（45.8%） | 58.0（43.9%） | 20.0（21.7%） |
+| 逆伝播 k=3 / 5 / 7 別（ms） | 6.0 / 10.8 / 13.7 | 5.5 / 10.0 / 12.5 | 15.9 / 19.4 / 22.7 | 4.8 / 6.9 / 8.3 |
+| backward 全体（層 A・ms） | 45.3（58.5%） | 42.8（70.2%） | 72.5（54.9%） | 40.2（43.6%） |
+| relu＋マスク＋max の順伝播（層 A・ms） | 3.8（4.9%） | 3.8（6.2%） | 13.6（10.3%） | 9.5（10.3%） |
+| relu＋マスク＋max 順／逆（層 B・ms） | 1.3 / 3.4 | 1.3 / 3.7 | 5.0 / 3.8 | 3.2 / 3.8 |
+| embedding の順伝播（層 A・ms） | 15.9（20.5%） | 2.3（3.8%） | 4.3（3.2%） | 4.3（4.6%） |
+| embedding 順／逆（層 B・ms） | 15.0 / 0.3 | 2.3 / 0.4 | 4.2 / 4.4 | 4.2 / 4.4 |
+| linear・dropout・cat・loss の順伝播（層 A・ms） | 0.2 | 0.2 | 0.8 | 1.6 |
+
+- CPU の step は 77.4→60.9 ms（−16.5 ms）。区間の差は embedding 順伝播 −13.6 ms と backward 全体 −2.5 ms（うち conv1d 逆伝播 −2.6 ms）。conv1d 順伝播・relu＋マスク＋max は変わらない。
+- Metal の step は 132.0→92.3 ms（−39.7 ms）。区間の差は backward 全体 −32.3 ms（うち conv1d 逆伝播 −38.0 ms）・conv1d 順伝播 −4.3 ms・relu＋マスク＋max −4.1 ms で、linear・dropout・cat・loss は +0.8 ms。conv1d の逆伝播は 3 つの k すべてで約 2.7〜3.3 倍短くなった（15.9→4.8・19.4→6.9・22.7→8.3 ms）。
+- backward 全体と、層 B の op の逆伝播の和（conv1d・embedding・relu＋マスク＋max・linear・cat）の差は、CPU が測り直し 11.0 ms・改善後 10.7 ms、Metal が測り直し 5.9 ms・改善後 11.6 ms。層 B は op 単体の測定のため、この差がどの処理かは分けていない。
+- 層 A の区間の和は層 0 の step に対して、CPU 測り直し −0.4%・改善後 +0.3%、Metal 測り直し 0.0%・改善後 −0.2%。
+
+### 18.3 層 C（`sample`・§15.3 と同じ方法・3 回）
+
+取得の steps は ceil(32 s ÷ 改善後の層 0 の step 中央値)で CPU 526・Metal 347（`sample/steps.txt`）。窓不足の取り直しは 0 回（`sample/tries.log`）。自己検査はすべて不一致 0 行（`sample/aggregate_report.txt`）。割合の分母は step とともに縮むため、割合の増減は時間の増減と一致しない。
+
+- CPU の busy 構成比（`sample/aggregate_table.md`。3 回の中央値）:
+
+| 項目 | §15.3 | 今回 |
+| --- | --- | --- |
+| GEMM | 48.5% | 53.6%（53.2–53.8） |
+| im2col/col2im | 15.7% | 13.6%（13.4–13.7） |
+| 要素演算 | 11.8% | 10.7%（10.1–10.8） |
+| memmove | 6.8% | 7.5%（7.3–7.6） |
+| `contiguous` | 1.3% | 1.4%（1.4–1.5） |
+
+- Metal（メインスレッドに対する割合。標本は 1 回 15 秒）:
+
+| 項目 | §15.3 | 今回 |
+| --- | --- | --- |
+| GPU の完了待ち（`waitUntilCompleted`） | 64.8% | 57.7%（57.4–58.0） |
+| ├ conv の逆伝播（`conv2d_backward_resident` 配下の `download_many`） | 38.5% | 17.2%（17.1–17.2） |
+| ├ `gemm_batched` の `download` | 9.1% | 13.5%（13.4–13.5） |
+| ├ relu＋マスク＋max の融合（`relu_add_max::run`） | — | 7.1%（7.1–7.5） |
+| ├ broadcast 加算（`elementwise_binary_bc`） | — | 6.0%（6.0–6.1） |
+| ├ im2col（`run_im2col_f32`） | — | 4.5% |
+| `contiguous`（葉） | 9.4% | 8.1%（8.1–8.2） |
+| memmove | 20.2% | 23.0%（22.6–23.5） |
+| `contiguous` の逆伝播側（`autodiff::grad::vjp` 経由） | 2.0% | 2.8%（2.7–2.8） |
+
+完了待ちの内訳のうち「—」の行は §15.3 に分けて載せていない項目（今回の標本から数えた値で、3 回の中央値）。
+
+- 経路の証拠（見込みは `PROCEDURE.txt` に計測前に固定。各シンボルの行数は `sample/path_evidence.txt`）:
+
+| 変更 | 腕 | 結果 |
+| --- | --- | --- |
+| #4890 db のホスト `f64` 縮約 | Metal | 通った。メインスレッドに `bias_grad_channels_f64` の葉が 3.2%（1 回目）。conv 逆伝播の `download_many` の待ちは 38.5%→17.2% |
+| #4892・#4893 strided GEMM | Metal | ホストの標本には名前が出ない（`encode_strided_batched_prepared` は 3 回目に 2 行だけ）。GPU 内の変化は層 B の conv1d 逆伝播の短縮（§18.2）と同時に現れたが、単独の寄与は分けていない |
+| #4894 順伝播の常駐結線 | Metal | **通っていない**（見込みどおり）。`conv2d_forward_device_tracked`・`conv2d_forward_resident` は 3 回とも 0 行で、順伝播は `conv2d_with_fallback_keep_col` 配下の合成経路（`run_im2col_f32` の読み戻しを含む）を通り、im2col の包含が 7.9% |
+| #4895 contiguous の共有 | Metal | 通った。`contiguous_shared` が順伝播側の `contiguous` の呼び出し元に 292 標本（1 回目）。`contiguous` の葉は 9.4%→8.1% |
+| #4896 relu＋マスク＋max の融合 | Metal | 通った。`run_fused_then_max` が 3 回とも現れ、`relu_add_max::run` の完了待ちが 7.1%。層 A の relu＋マスク＋max は 13.6→9.5 ms。`materialize_input_and_try_fused_max` はインライン化で名前が出ない |
+| #4897 embedding の行コピー | CPU | 通った。`embedding_forward_host` が 3 回とも現れ、層 A の embedding 順伝播は 15.9→2.3 ms |
+| #4898 col の保持 | CPU（合成経路） | 通った。`conv2d_with_fallback_keep_col` が順伝播側に現れ、im2col の包含は逆伝播（`autodiff::grad::vjp` 配下）395 標本・順伝播 229 標本（2 回目）。im2col/col2im の busy 構成比は 15.7%→13.6% |
+
+### 18.4 step の 10% を超える区間（RULE 7・事実のみ。起票はしていない）
+
+| 区間 | CPU（60.9 ms） | Metal（92.3 ms） |
+| --- | --- | --- |
+| conv1d の逆伝播（層 B の和） | 27.9 ms（45.8%） | 20.0 ms（21.7%） |
+| conv1d の順伝播（層 A） | 11.7 ms（19.2%） | 36.2 ms（39.3%） |
+| relu＋マスク＋max の順伝播（層 A） | 3.8 ms（6.2%）で 10% 未満 | 9.5 ms（10.3%） |
+| backward 全体のうち層 B の op に帰属しない差（§18.2） | 10.7 ms（17.6%） | 11.6 ms（12.6%） |
+| embedding の順伝播（層 A） | 2.3 ms（3.8%）で 10% 未満 | 4.3 ms（4.6%）で 10% 未満 |
+
+- CPU は conv1d の逆伝播と順伝播が合わせて step の 65.0%。`sample` の busy では GEMM が 53.6% で最大。
+- Metal は conv1d の順伝播（39.3%）が最大で、逆伝播（21.7%）を上回った。メインスレッドの標本は完了待ちが 57.7%（conv 逆伝播の `download_many` 17.2%・`gemm_batched` の `download` 13.5%・relu＋マスク＋max の融合 7.1%・broadcast 加算 6.0%・im2col 4.5%）、memmove が 23.0%、`contiguous` が 8.1%。順伝播は常駐結線が通らず、`gemm_batched` と im2col を op ごとに完了待ちする経路のまま。
+
+### 18.5 制約
+
+- 1 機体（Mac mini・Apple M4）・1 日の測定。M4 Max は測っていない。
+- 各変更（#4890・#4892・#4893・#4895〜#4898）の単独の寄与は測っていない。Metal の逆伝播の短縮が #4890・#4892・#4893 のどれによるかは分離していない。
+- #4894 は Metal で通らないままで、順伝播の改善には寄与していない。有効化の判断（`docs/metal-conv-backward-tape-resident-design.md` §10 の有効化規則に基づく A/B）は本件では測っていない。
+- conv 逆伝播の `gpu_busy` の内訳（#4913 の申し送り）は未計測。診断 `conv_backward_wait_diag_tests_4871` は、段の構成（RULE の W2 は縮約を `bias_dw_reduce` 1 段で測る）が db をホストへ移した後の本番経路と合うかを確かめられず、RULE を変えずに有効な値が取れるとは言えないため実行していない。診断の更新と判断は所有者に委ねる。
+- 同日の測り直しは §15 の記録値と 1% 以内で一致した（CPU 0.3%・Metal 0.5%）。

@@ -1,0 +1,32 @@
+   Compiling libc v0.2.189
+   Compiling serde_core v1.0.229
+   Compiling syn v2.0.119
+   Compiling serde v1.0.229
+   Compiling serde_json v1.0.151
+   Compiling getrandom v0.3.4
+   Compiling objc2-foundation v0.3.2
+   Compiling rand_core v0.9.5
+   Compiling zerocopy-derive v0.8.56
+   Compiling zerocopy v0.8.56
+   Compiling ppv-lite86 v0.2.21
+   Compiling rand_chacha v0.9.0
+   Compiling rand v0.9.5
+   Compiling rand_distr v0.5.1
+   Compiling half v2.7.1
+   Compiling fandhe-ai-tensor-core v0.16.0 (<home>/c4900-after.noindex/crates/tensor-core)
+   Compiling cudarc v0.19.8
+   Compiling fandhe-ai-backend-cuda v0.16.0 (<home>/c4900-after.noindex/crates/backend-cuda)
+   Compiling fandhe-ai-backend-cpu v0.16.0 (<home>/c4900-after.noindex/crates/backend-cpu)
+   Compiling fandhe-ai-autodiff v0.16.0 (<home>/c4900-after.noindex/crates/autodiff)
+   Compiling objc2-metal v0.3.2
+   Compiling fandhe-ai-backend-metal v0.16.0 (<home>/c4900-after.noindex/crates/backend-metal)
+   Compiling bench-harness v0.16.0 (<home>/c4900-after.noindex/crates/bench-harness)
+    Finished `release` profile [optimized] target(s) in 30.54s
+     Running unittests src/lib.rs (target/release/build/fandhe-ai-backend-metal/c647e8df864154f2/out/fandhe_ai_backend_metal-c647e8df864154f2)
+
+running 1 test
+test gemm_strided_batched_real_device_tests_4892::batched_matches_per_gemm_dispatch_bit_for_bit ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1031 filtered out; finished in 0.20s
+
+rc=0

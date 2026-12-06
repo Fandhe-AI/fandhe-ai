@@ -1,0 +1,11 @@
+   Compiling fandhe-ai-backend-metal v0.16.0 (<home>/c4900-after.noindex/crates/backend-metal)
+    Finished `release` profile [optimized] target(s) in 0.32s
+     Running tests/conv2d_backward_resident_real_device.rs (target/release/build/fandhe-ai-backend-metal/0f37b050bda46f60/out/conv2d_backward_resident_real_device-0f37b050bda46f60)
+
+running 2 tests
+test tape_conv2d_backward_resident_matches_composition_bitwise ... ignored, Metal 実機（Apple Silicon）依存。CI では実行しない
+test tape_conv2d_backward_resident_special_values_match_composition ... ignored, Metal 実機（Apple Silicon）依存。CI では実行しない
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+rc=0

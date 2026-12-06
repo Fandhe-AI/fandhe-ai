@@ -1,0 +1,27 @@
+# コールツリーでシンボルを含む行数（sample_after_<dev>_<n>.txt.gz。値は 1/2/3 回目）。インライン化で名前が消えたものは 0 になりうる。
+embedding_forward_host                   cpu         2      2      2
+embedding_forward_host                   metal       0      0      0
+conv2d_with_fallback_keep_col            cpu         9     10      9
+conv2d_with_fallback_keep_col            metal      10     11     10
+conv2d_forward_device_tracked            cpu         0      0      0
+conv2d_forward_device_tracked            metal       0      0      0
+conv2d_forward_resident                  cpu         0      0      0
+conv2d_forward_resident                  metal       0      0      0
+conv2d_backward_resident                 cpu         0      0      0
+conv2d_backward_resident                 metal       8      9      9
+download_many                            cpu         0      0      0
+download_many                            metal       7      8      7
+run_fused_then_max                       cpu         0      0      0
+run_fused_then_max                       metal       3      3      3
+materialize_input_and_try_fused_max      cpu         0      0      0
+materialize_input_and_try_fused_max      metal       0      0      0
+contiguous_shared                        cpu         0      0      0
+contiguous_shared                        metal       1      1      1
+encode_strided_batched_prepared          cpu         0      0      0
+encode_strided_batched_prepared          metal       0      0      2
+run_im2col_f32                           cpu         0      0      0
+run_im2col_f32                           metal      10     14     12
+bias_grad_channels_f64                   cpu         2      2      2
+bias_grad_channels_f64                   metal       2      2      3
+backend_cpu6im2col                       cpu      6792   7071   7053
+backend_cpu6im2col                       metal       0      0      0

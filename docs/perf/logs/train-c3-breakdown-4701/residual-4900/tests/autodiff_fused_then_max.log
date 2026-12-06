@@ -1,0 +1,13 @@
+   Compiling fandhe-ai-autodiff v0.16.0 (<home>/c4900-after.noindex/crates/autodiff)
+    Finished `release` profile [optimized] target(s) in 0.41s
+     Running tests/fused_then_max.rs (target/release/build/fandhe-ai-autodiff/a904fe9311516579/out/fused_then_max-a904fe9311516579)
+
+running 4 tests
+test shape_contract_violation_is_typed_error ... ok
+test materialized_input_skips_fused_entry ... ok
+test non_unsupported_error_propagates ... ok
+test fused_then_max_matches_per_op_bit_for_bit ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+rc=0

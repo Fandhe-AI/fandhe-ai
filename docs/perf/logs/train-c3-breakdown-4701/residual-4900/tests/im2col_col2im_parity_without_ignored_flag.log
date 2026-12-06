@@ -1,0 +1,15 @@
+   Compiling fandhe-ai-backend-metal v0.16.0 (<home>/c4900-after.noindex/crates/backend-metal)
+    Finished `release` profile [optimized] target(s) in 0.30s
+     Running tests/im2col_col2im_parity.rs (target/release/build/fandhe-ai-backend-metal/74c631aff664b3b7/out/im2col_col2im_parity-74c631aff664b3b7)
+
+running 6 tests
+test im2col_col2im_crosses_256_threadgroup_boundary ... ignored, Metal 実機（Apple Silicon）必須
+test im2col_col2im_matches_cpu_across_shapes ... ignored, Metal 実機（Apple Silicon）必須
+test im2col_col2im_special_values_pass_through ... ignored, Metal 実機（Apple Silicon）必須
+test im2col_col2im_zero_batch ... ignored, Metal 実機（Apple Silicon）必須
+test im2col_col2im_zero_batch_1d ... ignored, Metal 実機（Apple Silicon）必須
+test im2col_matches_cpu_for_non_contiguous_input ... ignored, Metal 実機（Apple Silicon）必須
+
+test result: ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+rc=0
