@@ -1,0 +1,14 @@
+
+running 1 test
+test conv_backward_wait_diag_tests_4871::conv_bwd_reduce_split_4889_k3 ... {"task":"conv_bwd_reduce_split","k":3,"arm":"prep","im2col_g_transpose_us":373.500}
+{"task":"conv_bwd_reduce_split","k":3,"arm":"r_dw","n":60,"encode_us":3.000,"commit_wait_us":923.042,"gpu_busy_us":316.792,"host_fixed_us":618.833,"dispatches":1,"batches":1,"m":64,"n_cols":24576,"chain_len":64,"threads":24576,"total_adds":1572864}
+{"task":"conv_bwd_reduce_split","k":3,"arm":"r_db","n":60,"encode_us":9.417,"commit_wait_us":10153.667,"gpu_busy_us":9878.667,"host_fixed_us":283.333,"dispatches":1,"batches":1,"m":16384,"n_cols":128,"chain_len":16384,"threads":128,"total_adds":2097152}
+{"task":"conv_bwd_reduce_split","k":3,"arm":"r_both","n":60,"encode_us":13.083,"commit_wait_us":10271.667,"gpu_busy_us":9997.125,"host_fixed_us":281.500,"dispatches":1,"batches":1}
+{"task":"conv_bwd_reduce_split","k":3,"arm":"r_db_m2","n":60,"encode_us":11.667,"commit_wait_us":5079.375,"gpu_busy_us":4806.875,"host_fixed_us":274.458,"dispatches":1,"batches":1,"m":8192,"n_cols":128,"chain_len":8192,"threads":128,"total_adds":1048576}
+{"task":"conv_bwd_reduce_split","k":3,"arm":"r_db_m4","n":60,"encode_us":11.542,"commit_wait_us":2489.000,"gpu_busy_us":2215.208,"host_fixed_us":270.833,"dispatches":1,"batches":1,"m":4096,"n_cols":128,"chain_len":4096,"threads":128,"total_adds":524288}
+{"task":"conv_bwd_reduce_split","k":3,"arm":"h_db_1","n":60,"wall_us":1071.875,"threads":1}
+{"task":"conv_bwd_reduce_split","k":3,"arm":"h_db_par","n":60,"wall_us":314.500,"threads":10}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1009 filtered out; finished in 2.18s
+

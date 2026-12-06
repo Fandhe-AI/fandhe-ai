@@ -1,0 +1,49 @@
+イシュー #4889 事前登録規則: Mac mini の Metal conv 逆伝播の縮約段（gemm_bias_grad_reduce_f32）を dW 側と db 側に分ける
+固定日時: 2026-12-06（計測前に固定。以後、閾値・区間定義・振り分け規則を事後に変えない。変更は別名の規則を計測前に登録する）
+#4871 の規則・腕・診断は変えない（別名の規則）。
+
+[目的]
+  docs/metal-conv-backward-tape-resident-design.md §8 で最大の段だった縮約段は dW の N 軸縮約と db の行方向縮約を 1 dispatch で積む。
+  両者の GPU 時間を別々に測り、#4890（db をホストの f64 縮約へ移す）と #4891（soft-f64 加算を速くする）のどちらを詰めるかの材料にする。
+  計測と記録だけを行い、本番経路・シェーダ・tolerance は変えない。
+
+[対象]
+  - 機体: Mac mini のみ（machdep.cpu.brand_string が "Apple M4" に完全一致）。M4 Max は測らない。
+  - 形状（C3）: N=64・Cin=64・Cout=128・L=256・k ∈ {3,5,7}。入力は Xorshift64Star（シード 0x4871+k。#4871 と同一）。
+  - 診断: crates/backend-metal の conv_backward_wait_diag_tests_4871 内 conv_bwd_reduce_split_4889_k{3,5,7}（#[ignore]）。warmup 10・計測 60。
+
+[腕]
+  prep: 転置 im2col(g) の gpu_busy（db 専用の段。ホスト移設で不要になる分）。
+  R_DW: dW 側の縮約（m=N, n_cols=w_numel）だけを 1 encode・1 同期で流す。
+  R_DB: db 側の縮約（m=N*P, n_cols=Cout）だけ。
+  R_BOTH: 本番と同じ 2 要素を 1 encode。加法性の確認と §8 の約 10 ms の再現。
+  R_DB_M2／R_DB_M4: db の行数を 1/2・1/4 にした縮約（出力は別 scratch。bit 比較対象外）。直列鎖の長さ依存と ns/add の根拠。
+  H_DB: host の f64 逐次縮約（(n,p) 昇順・最後に 1 回 f32）。単一スレッド版（h_db_1）と Cout 分割の並列版（h_db_par）の wall。
+  各縮約腕は同期 1 回。バッチ数 1・ラベル gemm_bias_grad_reduces 1 件を毎反復 assert。
+
+[ラウンド・ゲート]
+  5 round 固定（別プロセス・k 別テスト）。奇数 round は定義順、偶数 round は逆順（CONVBWD_4889_REVERSE=1）。
+  各 round の前後に ps_gate_c3_4833.sh を通す。他ジョブに当たったら止めず kill せず中断し「未計測」と報告する。
+  展開先は .noindex ディレクトリ。mds_stores・mdworker_shared が 5% 未満になってから計時する（上限 20 分）。
+  代表値 = 5 round の中央値の中央値。min-max を併記。
+
+[hard 条件（外れたら判定不能として記録）]
+  1. 機体同定・.rev-stamp（1 行目=HEAD・2 行目 dirty=0）・追跡ファイルの差分なし。
+  2. R_DW・R_DB・R_BOTH の各同期でバッチ数 1・ラベル 1 件・kernel_gpu_secs が Some。
+  3. R_DW 後の dW・R_DB 後の db・R_BOTH 後の両方が本番と to_bits 完全一致（NaN はクラス一致）・有限。
+  4. H_DB（単一・並列）が本番 db と to_bits 完全一致。
+  5. 5 round すべてで ps ゲート通過・全行が揃う。
+
+[振り分け（事前固定。記録上の分類規則であり tolerance ではない）]
+  k ごとに代表値（gpu_busy）で判定する。share_db = R_DB / (R_DW + R_DB)。
+  1. share_db >= 0.7: 「db 側が支配」。<= 0.3: 「dW 側が支配」。その間: 「併記」。
+  2. |R_BOTH - (R_DW + R_DB)| / R_BOTH > 0.10: 「加法性なし」と記録。
+  3. ホスト移設の見込み = R_DB + im2col_g_transpose - H_DB（単一版・並列版を併記）。正なら差し引きで短くなる見込み。
+  4. soft-f64 高速化の見込み: 傾き = (R_DB - R_DB_M4) / (m_db * 3/4) を行あたりのコスト（ns/add 相当）とし、
+     直列鎖由来 = 傾き × m_db、加算コストを 1/2 にしたときの短縮見込み = 直列鎖由来 / 2。
+     制約: bit 一致契約により行方向の並列化（結合順の変更）は不可。高速化は 1 加算あたりのコスト削減に限る。
+  突き合わせ: R_DW + R_DB を §8.3 の縮約段 約 10.0〜10.3 ms と並べる。
+
+[限界]
+  1 機体（Mac mini M4）・孤立実行・縮約を単独で同期するため前段との重なりは再現しない・傾きは 2 点の差分の推定（m 以外の依存を含む）。
+  取れない項目は「未取得」と書く。測定結果を受けた実装変更・M4 Max の測定は対象外。
