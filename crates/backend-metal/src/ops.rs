@@ -5248,8 +5248,8 @@ impl BackendOps for MetalBackendOps {
         self.conv2d_backward_input_device_impl(weight, g, input_shape, params, token)
     }
 
-    /// tape の `Op::Conv2d` 順伝播を常駐 forward へ回すか。既定 OFF（#4917・設計
-    /// `docs/metal-conv-backward-tape-resident-design.md` §15。既定の切替は #4918）。
+    /// tape の `Op::Conv2d` 順伝播を常駐 forward へ回すか。既定 ON（#4918 で ADOPT・設計
+    /// `docs/metal-conv-backward-tape-resident-design.md` §10.3・§15）。
     fn conv2d_forward_prefers_resident(&self) -> bool {
         crate::conv_forward_resident_runtime::conv_forward_resident_enabled()
     }

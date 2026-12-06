@@ -1,8 +1,8 @@
 //! tape の `Op::Conv2d` 順伝播を常駐経路（`conv2d_forward_device_tracked`）へ回す opt-in スイッチ（#4917）。
 //!
 //! # 契約
-//! - **既定は OFF**（[`CONV_FORWARD_RESIDENT_DEFAULT_ENABLED`] が `false`）。既定の切り替えは A/B の事前登録規則に
-//!   従う別イシュー（#4918）で行い、本モジュールは定数だけを持つ。
+//! - **既定は ON**（[`CONV_FORWARD_RESIDENT_DEFAULT_ENABLED`] が `true`）。Mac mini の A/B が事前登録規則の ADOPT
+//!   に当たったため（設計 `docs/metal-conv-backward-tape-resident-design.md` §10.3）。本モジュールは定数だけを持つ。
 //! - フラグは**プロセスワイド**（`AtomicBool`・`SeqCst`）。facade の公開面・環境変数による切替は設けない。
 //! - A/B スクリプトが定数を sed で読むため、宣言の書式（`pub(crate) const ... : bool = <true|false>;` の 1 行）を
 //!   変えない。
@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 常駐経路の既定値の単一情報源（本モジュール冒頭「契約」参照）。
-pub(crate) const CONV_FORWARD_RESIDENT_DEFAULT_ENABLED: bool = false;
+pub(crate) const CONV_FORWARD_RESIDENT_DEFAULT_ENABLED: bool = true;
 
 static CONV_FORWARD_RESIDENT: AtomicBool = AtomicBool::new(CONV_FORWARD_RESIDENT_DEFAULT_ENABLED);
 
@@ -37,12 +37,12 @@ mod tests {
         LOCK.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// 既定値が `false`（opt-in・既定 OFF）であることを固定するドリフト検出。
+    /// 既定値が `true` であることを固定するドリフト検出。
     #[test]
-    fn default_is_off() {
+    fn default_is_on() {
         assert!(
-            !std::hint::black_box(CONV_FORWARD_RESIDENT_DEFAULT_ENABLED),
-            "既定は OFF（A/B の事前登録規則で ADOPT になるまで true にしない。イシュー #4917・#4918）"
+            std::hint::black_box(CONV_FORWARD_RESIDENT_DEFAULT_ENABLED),
+            "既定は ON（A/B の事前登録規則で ADOPT。変更は規則の再登録が要る。イシュー #4918）"
         );
     }
 
