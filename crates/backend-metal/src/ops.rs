@@ -8152,6 +8152,46 @@ impl BackendOps for MetalBackendOps {
         ))
     }
 
+    /// `relu → broadcast 加算 → 軸 max` を 1 回の往復で実行する（イシュー #4896）。
+    /// 形が一致しない場合はデバイスに触れる前に `Unsupported` を返し、呼び出し元の従来経路へ戻す。
+    /// 値は per-op（`relu`／`add`／`max`）と同じカーネル列のため bit 一致する
+    /// （詳細は `crate::relu_add_max`）。
+    fn run_fused_then_max(
+        &self,
+        plan: &FusionPlan,
+        leaves: &[&Tensor<f32>],
+        dim: Option<usize>,
+    ) -> Result<(Tensor<f32>, Tensor<f32>), BackendError> {
+        let unsupported = || {
+            BackendError::Unsupported(
+                "MetalBackendOps::run_fused_then_max: relu→broadcast add→軸 max の形状に一致しない"
+                    .into(),
+            )
+        };
+        let shapes: Vec<&[usize]> = leaves.iter().map(|t| t.shape()).collect();
+        let contiguous: Vec<bool> = leaves.iter().map(|t| t.is_contiguous()).collect();
+        let program =
+            crate::relu_add_max_model::match_relu_add_max(plan, &shapes, &contiguous, dim)
+                .ok_or_else(unsupported)?;
+        let out_shape = plan.output_shape().to_vec();
+        let max_shape = reduce_out_shape(&out_shape, dim).map_err(BackendError::ShapeMismatch)?;
+        checked_bytes_for::<f32>(&out_shape).map_err(BackendError::ShapeMismatch)?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let ew = context_cache::cached_elementwise(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        let reduce = context_cache::cached_reduce(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        crate::relu_add_max::run(
+            &ctx,
+            &ew,
+            &reduce,
+            &program,
+            leaves[program.x_leaf],
+            leaves[program.mask_leaf],
+            &max_shape,
+        )
+    }
+
     /// REQ-14 の明示解放 API（イシュー #1021）。`crate::pool::
     /// MetalAllocator::release_cached`（内部メソッド。設計文書 §3.1
     /// 「2 段構成の命名規約」・§3.6 (2) のバックエンド別フェーズ表

@@ -632,6 +632,28 @@ impl MetalReduce {
             .unwrap_or(f32::NEG_INFINITY))
     }
 
+    /// 呼び出し元の encoder へ軸 max を積む（`relu_add_max` 専用。同期・転送は呼び出し元が担う）。
+    /// - 前提: `lanes = outer * inner`・`axis_len`・`inner` は `plan_reduce_axis` 済み（u32 内・非 0）
+    pub(crate) fn encode_max_axis(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &MetalBuffer,
+        out_buf: &MetalBuffer,
+        lanes: u32,
+        axis_len: u32,
+        inner: u32,
+    ) {
+        encode_sum_axis_dispatch(
+            encoder,
+            &self.max_axis_f32,
+            x_buf,
+            out_buf,
+            lanes,
+            axis_len,
+            inner,
+        );
+    }
+
     /// `torch.max(x, dim=dim).values` 相当（イシュー #3475）。`x` は
     /// `outer * axis_len * inner` 要素の稠密（contiguous）スライス。
     /// 呼び出し元が `lanes == 0`・`axis_len == 0` を事前に処理する契約

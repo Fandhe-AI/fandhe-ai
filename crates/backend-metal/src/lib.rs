@@ -469,6 +469,10 @@ pub mod reduce;
 // 触れないため `cfg(target_os = "macos")` を付けず、Linux（本実装
 // 環境・CI）でも単体テストが回る。
 pub mod reduce_model;
+// `run_fused_then_max` の relu→broadcast 加算→軸 max 専用経路（イシュー #4896）。照合は GPU 非依存。
+#[cfg(target_os = "macos")]
+pub(crate) mod relu_add_max;
+pub(crate) mod relu_add_max_model;
 // `log_softmax` backward（イシュー #1952・親 #1947）の起動 API。
 // `reduce.rs` と同じ設計方針（実行時コンパイル・パイプライン保持・
 // 実行）。`MetalBackendOps::log_softmax_backward` から `context_cache::

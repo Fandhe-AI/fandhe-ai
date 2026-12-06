@@ -4858,6 +4858,21 @@ pub trait BackendOps {
         ))
     }
 
+    /// 融合プランの実行と、その出力の `dim` 方向 max を 1 回の往復で行う（イシュー #4896）。
+    /// - 戻り値: `(プランの出力, その max)`。値は `run_fused` の結果に `max` を適用した結果と bit 一致する契約
+    /// - エラー: 既定は `Unsupported`。`Unsupported`／`ShapeMismatch` を返すと呼び出し元（`Var::max`）は
+    ///   従来の `run_fused` ＋ per-op 経路へ戻る。それ以外は伝播する
+    fn run_fused_then_max(
+        &self,
+        _plan: &FusionPlan,
+        _leaves: &[&Tensor<f32>],
+        _dim: Option<usize>,
+    ) -> Result<(Tensor<f32>, Tensor<f32>), BackendError> {
+        Err(BackendError::Unsupported(
+            "run_fused_then_max: default fail-safe (no fused kernel available)".into(),
+        ))
+    }
+
     /// REQ-14 の明示解放 API。このバックエンドのデバイスメモリプールがアイドル保持している
     /// バッファを全て解放する。CUDA で `has_async_alloc()` が真の環境では、自作プール層の解放に
     /// 加え driver 側 memory pool のトリム（`cuMemPoolTrimTo(0)` 相当）・2 回の対象 stream 同期を
@@ -6312,6 +6327,25 @@ mod tests {
         let leaf = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], &[4]).unwrap();
         let leaves: Vec<&Tensor<f32>> = vec![&leaf];
         let result = ops.run_fused(&plan, &leaves);
+        assert!(matches!(result, Err(BackendError::Unsupported(_))));
+    }
+
+    #[test]
+    fn run_fused_then_max_default_returns_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let plan = crate::fusion::FusionPlan::from_ops(
+            vec![
+                crate::fusion::FusedOpKind::Input { leaf_index: 0 },
+                crate::fusion::FusedOpKind::Relu { input: 0 },
+            ],
+            vec![4],
+            crate::dispatch::DType::F32,
+            1,
+        )
+        .expect("minimal plan");
+        let leaf = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], &[4]).unwrap();
+        let leaves: Vec<&Tensor<f32>> = vec![&leaf];
+        let result = ops.run_fused_then_max(&plan, &leaves, Some(0));
         assert!(matches!(result, Err(BackendError::Unsupported(_))));
     }
 

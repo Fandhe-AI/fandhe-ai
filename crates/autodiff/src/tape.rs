@@ -3846,7 +3846,7 @@ impl Tape {
 /// - 上記 2 段により、`id` を起点とする未実体化 elementwise 連結成分（`interior`）の distinct ノード数は
 ///   常に `MAX_FUSED_CHAIN_LEN` 以下で有界（diamond 型 DAG の重複カウントは早期実体化の側に倒すだけで
 ///   上界を破らない）。下記 `node_index` の線形探索（構築コスト O(n²)）も定数上限で有界。
-fn build_lazy_plan(
+pub(crate) fn build_lazy_plan(
     nodes: &[TapeNode],
     backend_ops: &dyn BackendOps,
     id: NodeId,
@@ -4584,8 +4584,20 @@ pub(crate) fn materialize_fallible<'a>(
     }
 
     let (plan, leaves, _root) = build_lazy_plan(nodes, ops, id)?;
+    finish_materialize_with_plan(nodes, ops, id, &plan, &leaves)
+}
+
+/// [`materialize_fallible`] の「プラン構築後」の段（`run_fused` → 能力不足なら per-op → `OnceCell` 設定）。
+/// `Var::max` の融合経路（`fused_max.rs`）が `Unsupported` の際に同じプランを再利用するため切り出している。
+pub(crate) fn finish_materialize_with_plan<'a>(
+    nodes: &'a [TapeNode],
+    ops: &dyn BackendOps,
+    id: NodeId,
+    plan: &FusionPlan,
+    leaves: &[Tensor<f32>],
+) -> Result<&'a Tensor<f32>, AutodiffError> {
     let leaf_refs: Vec<&Tensor<f32>> = leaves.iter().collect();
-    let computed = match ops.run_fused(&plan, &leaf_refs) {
+    let computed = match ops.run_fused(plan, &leaf_refs) {
         Ok(t) => t,
         // `Unsupported`／`ShapeMismatch` はいずれも「この融合バックエンド実装がこの `FusionPlan` を
         // 融合実行する能力を持たない」ことを意味する（上記 doc 参照）。per-op フォールバックへ委譲する。

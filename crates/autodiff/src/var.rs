@@ -1120,11 +1120,19 @@ impl<'t> Var<'t> {
     pub fn max(&self, dim: Option<usize>) -> Result<Var<'t>, AutodiffError> {
         let shape = self.shape();
         reduce_out_shape(&shape, dim)?;
-        let input_val = {
+        let (input_val, fused) = {
             let nodes = self.tape.nodes.borrow();
-            materialize_fallible(&nodes, self.tape.ops(), self.id)?.clone()
+            crate::fused_max::materialize_input_and_try_fused_max(
+                &nodes,
+                self.tape.ops(),
+                self.id,
+                dim,
+            )?
         };
-        let value = self.tape.ops().max(&input_val, dim)?;
+        let value = match fused {
+            Some(m) => m,
+            None => self.tape.ops().max(&input_val, dim)?,
+        };
         let id = self.tape.push_eager(
             Op::Max {
                 input: self.id,
