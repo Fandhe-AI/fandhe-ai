@@ -6,7 +6,7 @@
 
 - 設計記録のみ。コード・tolerance・REQ-2 判定・公開面は変更しない。
 - 対象は内部クレート間の設計判断で、元に戻せる。依存追加・新規 `unsafe`・新規シェーダーは前提にしない。
-- 実機（Metal）は未検証。Linux で確認できたのは静的な読解までで、実測値は書かない。
+- 実機（Metal）は未検証。Linux で確認できたのは静的な読解までで、実測値は書かない。第 1 段の待ちの実測だけは §7（#4871・Mac mini）に記録する。
 
 ## 1. 現状の事実
 
@@ -96,7 +96,7 @@
 
 実装状況: 第 1 段を実装済み（`crates/autodiff/src/conv_backward_resident.rs`・Linux 検証 `crates/backend-cpu/tests/conv2d_backward_resident_parity.rs`・実機 `crates/backend-metal/tests/conv2d_backward_resident_real_device.rs`。Mac 実機は未検証）。
 
-第 2 段以降（記録のみ）: Mac mini での C3 実測、効果次第の案 2 への昇格、dx 不要時の省略、GB10 実測後の CUDA 有効化。
+第 2 段以降（記録のみ。第 1 段の待ちの分解は §7）: Mac mini での C3 実測、効果次第の案 2 への昇格、dx 不要時の省略、GB10 実測後の CUDA 有効化。
 
 ## 5. リスク・申し送り
 
@@ -111,3 +111,71 @@
 - `docs/backend-metal-resident-stage23-unsafe-audit.md` §14
 - `crates/tensor-core/src/grad_reduce_ref.rs`
 - `.claude/rules/coding-rust.md`（勾配の長軸縮約・bit 一致契約）
+- 待ちの分解（§7）: `docs/perf/logs/conv-bwd-wait-split-4871/`
+
+## 7. 読み戻し待ちの分解（#4871・実測）
+
+`docs/perf/train-c3-step-breakdown.md` §14.3 で、常駐 conv 逆伝播の `download_many` の待ち 1 回がメインスレッドの 38.4%（約 51 ms）を占めた。この待ちを GPU 計算・固定費・転送・段別に分けた。記録のみで、本番経路・tolerance・REQ-2 判定は変えていない。
+
+### 7.1 手順
+
+- 規則: `docs/perf/logs/conv-bwd-wait-split-4871/RULE.txt`（計測前にコミットして固定）。生データ・集計出力も同ディレクトリ。
+- 機体: Mac mini（Apple M4。`machdep.cpu.brand_string` が `Apple M4`）。2026-12-06。計測ツリーのリビジョンは `env_info` の `rev_stamp_head`（診断・ランナー・規則を含むコミット）。M4 Max では測っていない。
+- 形状: C3 の N=64・Cin=64・Cout=128・L=256 の conv1d を conv2d の H=1 で表す。stride 1・pad k/2・bias あり・k=3/5/7。warmup 10・計測 60。5 round（別プロセス。偶数 round は腕の順序を反転）の中央値の中央値。各 round の前後に ps ゲートを通し、すべて通過した。
+- 診断: `crates/backend-metal/src/conv_backward_wait_diag_tests_4871.rs`（`#[cfg(test)]`・`#[ignore]`）。腕は W0（本番 `conv2d_backward_resident_unchecked`）・W1（同じ部品列＋待ちの前に GPU タイムスタンプ）・W2（6 段に分けて段ごとに同期）・F0／F1（小 dispatch の固定費の床）。
+
+### 7.2 hard 条件
+
+すべて成立した。W0 の `wait_until_completed` の差分は全反復で 1。全バッチの GPU タイムスタンプが取得できた。W1・W2 の dX・dW・db は W0 と bit 一致で、すべて有限。W1 のバッチ数は 1（dispatch 132 件）で自動 flush なし。
+
+### 7.3 結果（us。5 round の中央値の中央値。min-max は `summary-4871-macmini.md`）
+
+W1（待ちの内訳）。
+
+| 項目 | k=3 | k=5 | k=7 |
+| --- | --- | --- | --- |
+| W0 wall（本番） | 17816 | 21280 | 24576 |
+| W1 wall | 17811 | 21297 | 24684 |
+| upload（x・w・g） | 713 | 714 | 722 |
+| encode（dW + dX） | 73 | 74 | 75 |
+| commit_wait | 16916 | 20395 | 23773 |
+| ├ gpu_busy（End−Start の和） | 16502 | 19982 | 23364 |
+| └ host_fixed（commit_wait − gpu_busy） | 413 | 414 | 411 |
+| readout（`download_many`） | 92 | 95 | 100 |
+| host_post（Tensor 化） | 2 | 3 | 5 |
+
+W2（段別の gpu_busy。括弧内は dispatch 数）。
+
+| 段 | k=3 | k=5 | k=7 |
+| --- | --- | --- | --- |
+| im2col(x) (1) | 561 | 924 | 1287 |
+| dW GEMM (64) | 2568 | 3912 | 5130 |
+| 転置 im2col(g) (1) | 377 | 374 | 371 |
+| 縮約（dW の N 軸＋db。soft-f64）(1) | 10046 | 10181 | 10321 |
+| dX GEMM (64) | 2347 | 3634 | 4937 |
+| col2im (1) | 619 | 968 | 1319 |
+| 6 段の和 | 16518 | 19993 | 23365 |
+
+床: F0（dispatch 1 個）の commit_wait は 157〜171、F1（同数の 132 個）は 498〜506。W1 の host_fixed（約 413）は F1 の commit_wait と同程度で、dispatch 数に比例して増える分と定数分の区別は、この床の形（小 dispatch）では 1 点しか取れていない。
+
+### 7.4 解釈
+
+- 待ちの 97.6〜98.3% は GPU の計算時間（gpu_busy / commit_wait = 0.98）。固定費（host_fixed）は約 0.4 ms で 2% 台、転送（upload＋readout＋host_post）は wall の 3〜5%。
+- W2 の 6 段の gpu_busy の和は W1 の gpu_busy と 0.1% 以内で一致した（段ごとの同期でも総量は変わらない）。
+- 縮約段（`gemm_bias_grad_reduce_f32`。dW の N 軸と db の行方向を 1 回の encode で積む）が k に依らず約 10.0〜10.3 ms で、gpu_busy の 61%（k=3）・51%（k=5）・44%（k=7）を占める。ほかの段は k に比例して増える。dW 用と db 用の縮約を分けた測定はしていない（未取得）。
+- W0 wall の和は 63.7 ms（k=3/5/7）。§14.2 の 58.1 ms・§14.3 の約 51 ms と同じオーダーで、孤立実行の待ちが実 step の待ちを下回らないため、規則 5 の「他の仕事の混入」は示されない。ただし孤立実行と実 step の差の分離は本件の範囲外。
+
+### 7.5 第 2 段以降の候補の優先順（RULE の規則を機械的に適用）
+
+1. **カーネル改善（縮約段 `bias_dw_reduce`）を最優先**（3 つの k すべてで規則 2 に該当。最大段の割合は 61%・51%・44% で、閾値 40% を超える）。
+2. dX／dW の GEMM 群（各 64 dispatch・gpu_busy の合計は約 4.9〜10.1 ms で k に比例）が次点。
+3. 規則 1（dispatch の一括化・削減）は host_fixed が 2% 台のため該当しない。規則 3（案 2 の一括 API・転送削減）は転送が 3〜5% のため該当しない。
+
+この順位は孤立実行の測定による。測定結果を受けた実装変更（縮約カーネルの改善等）は本件の対象外で、別 issue の起票は所有者判断に回す。
+
+### 7.6 限界
+
+- 1 機体（Mac mini M4）・孤立実行。実 step の同居ジョブは再現していない。
+- W2 は段ごとに同期するため、キャッシュやオーバーラップが実運用と異なる（和は一致したが、一括実行との差は記録していない）。
+- F1 は `linear_forward_device` の小形状で、dispatch の中身が conv 逆伝播と異なる。
+- 縮約段の内訳（dW 側と db 側）は未取得。M4 Max は測定していない。

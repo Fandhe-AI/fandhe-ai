@@ -1,0 +1,16 @@
+
+running 1 test
+test conv_backward_wait_diag_tests_4871::conv_bwd_wait_4871_k3 ... {"task":"conv_bwd_wait","k":3,"arm":"w0","n":60,"wall_us":17845.042,"wait_min":1,"wait_max":1,"command_buffers_max":1,"encode_calls_max":132}
+{"task":"conv_bwd_wait","k":3,"arm":"w1","n":60,"upload_us":703.958,"encode_w_us":23.708,"encode_x_us":49.875,"commit_wait_us":16927.209,"gpu_busy_us":16508.916,"host_fixed_us":412.750,"readout_us":90.792,"host_post_us":1.917,"wall_us":17801.208,"dispatches":132,"batches":1,"autoflush":false,"waits_max":1,"labels":{"col2im_resident":1,"gemm_bias_act_strided":128,"gemm_bias_grad_reduces":1,"im2col_resident":2}}
+{"task":"conv_bwd_wait","k":3,"arm":"w2","stage":"im2col_x","n":60,"encode_us":2.042,"commit_wait_us":941.708,"gpu_busy_us":560.875,"host_fixed_us":380.791,"dispatches":1}
+{"task":"conv_bwd_wait","k":3,"arm":"w2","stage":"dw_gemm","n":60,"encode_us":61.458,"commit_wait_us":2894.000,"gpu_busy_us":2568.375,"host_fixed_us":326.999,"dispatches":64}
+{"task":"conv_bwd_wait","k":3,"arm":"w2","stage":"im2col_g_transpose","n":60,"encode_us":9.000,"commit_wait_us":724.583,"gpu_busy_us":374.083,"host_fixed_us":350.583,"dispatches":1}
+{"task":"conv_bwd_wait","k":3,"arm":"w2","stage":"bias_dw_reduce","n":60,"encode_us":10.375,"commit_wait_us":10339.500,"gpu_busy_us":10046.417,"host_fixed_us":291.293,"dispatches":1}
+{"task":"conv_bwd_wait","k":3,"arm":"w2","stage":"dx_gemm","n":60,"encode_us":58.250,"commit_wait_us":2629.958,"gpu_busy_us":2352.375,"host_fixed_us":282.583,"dispatches":64}
+{"task":"conv_bwd_wait","k":3,"arm":"w2","stage":"col2im","n":60,"encode_us":8.916,"commit_wait_us":974.125,"gpu_busy_us":618.625,"host_fixed_us":355.708,"dispatches":1}
+{"task":"conv_bwd_wait","k":3,"arm":"f0","stage":"floor","n":60,"encode_us":2.708,"commit_wait_us":153.208,"gpu_busy_us":2.624,"host_fixed_us":150.583,"dispatches":1,"batches":1}
+{"task":"conv_bwd_wait","k":3,"arm":"f1","stage":"floor","n":60,"encode_us":79.000,"commit_wait_us":503.833,"gpu_busy_us":253.125,"host_fixed_us":251.125,"dispatches":132,"batches":1,"depth":132}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1006 filtered out; finished in 3.94s
+
