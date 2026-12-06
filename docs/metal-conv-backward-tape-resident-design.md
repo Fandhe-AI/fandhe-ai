@@ -273,11 +273,22 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
 - 実機テスト（Mac mini・既定 ON のリビジョン `89742218e`）: `conv2d_forward_resident_tape_real_device`・`conv2d_forward_device_real_device`・`conv2d_backward_resident_real_device`・`conv2d_backward_device_real_device`・`gemm_strided_batched_real_device_tests_4892`・`gemm_regblock_real_device_tests_4893`・`im2col_col2im_parity`（`--ignored`・release）と、`fandhe-ai-backend-metal`・`fandhe-ai` の通常テスト（release）がすべて通過した。
 - C3 学習 1 step（記録のみ・判定に使わない。手順は `train-step/PROCEDURE.txt` を計測前に固定。T=256・Metal・5 round・warmup 10・計測 60 step）: 層 0 の step は切り替え前 `f13fafc9f` が 92.4 ms（92.0–92.6）、後 `89742218e` が 69.7 ms（69.1–69.8）。層 A の順伝播 conv1d（k=3/5/7 の合計）は 36.4 ms → 13.0 ms、backward（全体）は 40.4 ms → 40.5 ms で、`saved_col` が `None` になる影響は backward に出ていない。最初の step の loss は両リビジョンで 2.2082286 と一致。step が遅くなった事実はない。
 - 限界: 1 機体（M4 Max は測らない）・孤立実行。C0 は同期点が複数あるため GPU 時間を比較に使わず wall で比べた。診断は tape の葉作成を計時の外に置くため、実 step での初回 upload の差は 1 step の記録側で見る。
-- 監査（既定になった経路。§15 のシェーダー新設と bias の結線）: 実装担当による静的なコード読みの自己点検を実施した。**security-auditor サブエージェントによる正式な監査ではない**。
+- 自己点検（既定になった経路。§15 のシェーダー新設と bias の結線。実装担当による静的なコード読み）。正式な監査は下の「security-auditor の正式監査」を参照。
   - 対象: `gemm.metal` の `gemm_rb_body<R, ROW_BIAS>`・`gemm_tiled_strided_batched_bias{,_rb2,_rb4}`、`gemm.rs` の bias 結線（`bias_wiring`）、`conv_forward_model.rs` の `bias_batch()`。
-  - 所見（欠陥なし）: (1) A/B のタイル読み込みは `grow < m && gk < k`／`gbk < k && gcol < n` の手動境界検査つきで、範囲外は 0 埋め。(2) C への書き込みは `row < m && col < n` の内側のみ。(3) bias の添字 `gi * bias_sg + row` は `size_t` で計算し `bias_len` 以上なら書かない（REQ-8）。(4) ホストは最初の encode より前に `span = (groups - 1) * sg + m` を `checked_mul`／`checked_add` で求め、u32 収容と `check_buffer_args`（MT-3 の検査済み結線）を通す。通らない場合・`bias_batch()` が `None` の場合は従来の `(n, co)` ループへ落ちる。(5) `threadgroup_barrier` はタイル読み込みループの内側で全スレッド一様に到達し、epilogue の `continue` は barrier より後。(6) 新規 `unsafe` は 0。
+  - 所見（欠陥なし）: (1) A/B のタイル読み込みは `grow < m && gk < k`／`gbk < k && gcol < n` の手動境界検査つきで、範囲外は 0 埋め。(2) C への書き込みは `row < m && col < n` の内側のみ。(3) bias の添字 `gi * bias_sg + row` は `size_t` で計算し `bias_len` 以上なら書かない（REQ-8）。(4) ホストは最初の encode より前に `span = (groups - 1) * sg + m` を `checked_mul`／`checked_add` で求め、u32 収容と `check_buffer_args`（MT-3 の検査済み結線）を通す。従来の `(n, co)` ループへ落ちるのは `bias_batch()` が `None` のときだけで、`encode_strided_batched_bias_prepared_tracked` が `Err` を返した場合は落ちず、`launch` エラーで返る。(5) `threadgroup_barrier` はタイル読み込みループの内側で全スレッド一様に到達し、epilogue の `continue` は barrier より後。(6) 新規 `unsafe` は 0。
   - 残留リスク: 実機の Metal 検証レイヤ・GPU サニタイザでの実行は未実施。A/B の速度と bit 一致は境界検査・バッファ結線の安全性確認の代替ではない。
-- 未対応: security-auditor サブエージェントによる正式な監査と、その結果に対する**所有者の承認は未取得**（承認待ち。承認を得たとはみなさない）。所有者の判断が出るまで、既定 ON の最終確定は未了として扱う。
+- security-auditor の正式監査（2026-12-06、対象コミット `de5f13862`）:
+  - 静的監査を行った。`gemm.metal` の `gemm_rb_body<R, ROW_BIAS>` と bias 版 3 カーネル（`gemm_tiled_strided_batched_bias{,_rb2,_rb4}`）、`gemm.rs` の bias 結線、`conv_forward_model.rs`・`autodiff/src/conv_forward_resident.rs` を読んだ。P0〜P2 の指摘はない。
+  - 確認した点: タイル読み込みと C 書き込みの手動境界検査（REQ-8）、添字の `size_t` 計算、bias の `bias_len` 検査、ホストの checked 演算（u32 収容・C 領域の非重複・先頭と末尾のバッチ検査）、barrier の一様到達。
+  - 新規 `unsafe` は 0 件。依存・許容誤差の変更もない。上の自己点検 (1)〜(6) は実コードで独立に確認して一致した。
+  - Metal 実機・API validation layer・GPU sanitizer では実行していない（Linux 上の静的監査）。
+- 残留リスクと所有者判断（2026-12-06、所有者がチャットで受容を明示）。所有者は次の 5 点を受容し、既定 ON のままマージすると判断した。
+  1. Metal API validation layer と GPU sanitizer での実機実行は未実施。
+  2. 実測は Mac mini（Apple M4）1 機体・C3 形だけ。
+  3. stride≠1・dilation≠1 の形と、rb2/rb4 かつ `groups>1` の形は実機で未検証。#4930 で追跡する。
+  4. 失敗モードが変わる。encode 前のエラーのうち `Unsupported` 以外（plan の invalid・`DimProductOverflow`・確保失敗など）と、`encode_strided_batched_bias_prepared_tracked` の `Err` は、従来経路へ戻らずエラーを返す。
+  5. `__set_conv_forward_resident_enabled` は `#[doc(hidden)]` の `pub` 関数で、プロセスワイドのスイッチを書き換えられる。facade の公開面には出ていない。
+- ロールバックは `CONV_FORWARD_RESIDENT_DEFAULT_ENABLED` の定数 1 行を `false` に戻すだけで済む。
 
 ## 11. バッチ GEMM のレジスタブロッキング（#4893）
 
@@ -410,7 +421,7 @@ W2 の段別 gpu_busy（括弧は Σ に占める割合）:
 ### 数値契約と安全性
 - 累積部は既存のバッチ版と同一（TILE 幅・kk 昇順の `fma`・A/B の 0 埋め）。`acc + bias` は tape の broadcast `add` と同じ f32 加算 1 回。tolerance・baseline・REQ-2 判定は不変。
 - REQ-8: bias の添字にも手動境界検査（`gi * bias_sg + row < bias_len`。範囲外は書かない）。ホスト側は最初の encode より前に bias 範囲を `check_buffer_args` で検査する。
-- 新規 `unsafe` は 0。bias の結線は MT-3（`set_buffer_arg_at`）・MT-2（`set_u32_args`）の監査済みヘルパーだけを使い、既存 `unsafe` ブロックは変更していない。シェーダーの新設と結線の変更は security-auditor の監査対象で、所有者の承認は得ていない。
+- 新規 `unsafe` は 0。bias の結線は MT-3（`set_buffer_arg_at`）・MT-2（`set_u32_args`）の監査済みヘルパーだけを使い、既存 `unsafe` ブロックは変更していない。シェーダーの新設と結線の変更は security-auditor の監査対象で、結果は §10.3 の監査記録を参照。
 
 ### 検証
 - Linux: `conv_forward_model` の単体テスト（全 z 展開と tape 合成のホスト模型 bit 一致・C3 形 k=3/5/7 の dispatch 数・`None` 条件）、`shader_source_evidence`（FMA 順・境界検査・bias 添字検査）。

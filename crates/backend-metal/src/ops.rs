@@ -2668,8 +2668,9 @@ impl MetalBackendOps {
     /// # 構成
     /// 全検査と dispatch 計画は純関数 `conv_forward_model::plan_conv2d_forward_device` が最初の encode より前に済ませる
     /// （A03・A04）。続いて im2col を col のスクラッチへ積み（`MetalIm2col::encode_im2col_resident_tracked`）、計画の `call(i)` を
-    /// 既存の `encode_strided_bias_act_prepared_with_c_offset` へ順に渡す（bias なしは `(n, g)` ごとの NN、bias ありは
-    /// `(n, co)` ごとの `n = 1` の TN。`conv_forward_model` の doc 参照）。新しいシェーダーも新規 `unsafe` もない。
+    /// 既存の `encode_strided_bias_act_prepared_with_c_offset` へ順に渡す（bias なしは `(n, g)` ごとの NN。bias ありは
+    /// `bias_batch()` が `Some` なら bias 融合の strided batched GEMM 1 dispatch、`None` なら `(n, co)` ごとの
+    /// `n = 1` の TN。`conv_forward_model` の doc 参照）。新規 `unsafe` はない。
     ///
     /// # 同期・生存契約
     /// 待たない（`download`／`synchronize` しない）。同期点は呼び出し元の最終 `download` へ集約される。`token` は im2col と
