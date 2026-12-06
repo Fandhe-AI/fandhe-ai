@@ -5,7 +5,43 @@
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_autodiff::Tape;
 use fandhe_ai_backend_cpu::CpuBackendOps;
-use fandhe_ai_tensor_core::Tensor;
+use fandhe_ai_tensor_core::{BackendError, BackendOps, Device, Tensor, TypedOps};
+
+/// device だけ非 CPU を名乗る `BackendOps`（`Var::conv1d` の非 CPU 分岐を Linux で通す）。
+struct SpoofGpu(CpuBackendOps);
+
+impl BackendOps for SpoofGpu {
+    fn device(&self) -> Device {
+        Device::Cuda(0)
+    }
+    fn typed_ops_f64(&self) -> Option<&dyn TypedOps<f64>> {
+        None
+    }
+    fn gemm(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        BackendOps::gemm(&self.0, a, b)
+    }
+    fn add(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        BackendOps::add(&self.0, a, b)
+    }
+    fn mul(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        BackendOps::mul(&self.0, a, b)
+    }
+    fn relu(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        BackendOps::relu(&self.0, a)
+    }
+    fn exp(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        BackendOps::exp(&self.0, a)
+    }
+    fn tanh(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        BackendOps::tanh(&self.0, a)
+    }
+    fn sum(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+        BackendOps::sum(&self.0, a, dim)
+    }
+    fn max(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+        BackendOps::max(&self.0, a, dim)
+    }
+}
 
 const N: usize = 3;
 const L: usize = 17;
@@ -37,8 +73,7 @@ struct Run {
 
 /// `strided = true`: `emb [N, L, E]` を `transpose(1, 2)`。false: 同じ値を `[N, E, L]` の
 /// contiguous leaf として渡す（dx は `[N, L, E]` へ戻して返す）。
-fn run(strided: bool) -> Run {
-    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+fn run(strided: bool, tape: &Tape) -> Run {
     let emb_data = leaf(1, &[N, L, E]);
     let emb = tape.var(&emb_data);
     let emb_t_leaf = tape.var(&emb_data.transpose(1, 2).unwrap().contiguous());
@@ -93,8 +128,8 @@ fn run(strided: bool) -> Run {
 
 #[test]
 fn strided_input_matches_contiguous_input_bit_exact() {
-    let v = run(true);
-    let d = run(false);
+    let v = run(true, &cpu_tape());
+    let d = run(false, &cpu_tape());
     assert_eq!(v.outs, d.outs, "forward");
     assert_eq!(v.dx_emb, d.dx_emb, "dx");
     assert_eq!(v.dws, d.dws, "dw");
@@ -104,7 +139,41 @@ fn strided_input_matches_contiguous_input_bit_exact() {
 #[test]
 fn strided_input_pushes_no_contiguous_node() {
     // view 側は `Transpose` が 1 つ増えるだけ。`Op::Contiguous` が層ごとに積まれれば 3 以上差が付く。
-    let v = run(true);
-    let d = run(false);
+    let v = run(true, &cpu_tape());
+    let d = run(false, &cpu_tape());
     assert_eq!(v.nodes, d.nodes + 1);
+}
+
+fn cpu_tape() -> Tape {
+    Tape::new_with_ops(Box::new(CpuBackendOps::new()))
+}
+
+fn spoof_tape() -> Tape {
+    Tape::new_with_ops(Box::new(SpoofGpu(CpuBackendOps::new())))
+}
+
+#[test]
+fn non_cpu_tape_shares_one_contiguous_node_and_matches_bit_exact() {
+    let v = run(true, &spoof_tape());
+    let d = run(false, &spoof_tape());
+    assert_eq!(v.outs, d.outs, "forward");
+    assert_eq!(v.dx_emb, d.dx_emb, "dx");
+    assert_eq!(v.dws, d.dws, "dw");
+    assert_eq!(v.dbs, d.dbs, "db");
+    // Transpose 1 + 共有 Contiguous 1。層ごとに積まれれば +4 になる。
+    assert_eq!(v.nodes, d.nodes + 2);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "Apple Silicon 実機（Metal）が必要"]
+fn metal_tape_shares_one_contiguous_node_and_matches_bit_exact() {
+    let mk = || fandhe_ai::tape_for(Device::Metal).expect("Metal 実機が利用可能なはず");
+    let v = run(true, &mk());
+    let d = run(false, &mk());
+    assert_eq!(v.outs, d.outs, "forward");
+    assert_eq!(v.dx_emb, d.dx_emb, "dx");
+    assert_eq!(v.dws, d.dws, "dw");
+    assert_eq!(v.dbs, d.dbs, "db");
+    assert_eq!(v.nodes, d.nodes + 2);
 }

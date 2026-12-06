@@ -2629,6 +2629,38 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(self.tape, id))
     }
 
+    /// [`Self::contiguous`] の同一入力ノード向け共有版（`Var::conv1d` 専用）。
+    ///
+    /// 同じ入力ノードの 2 回目以降は既存の `Op::Contiguous` ノードを返す。表の項目は
+    /// 範囲・op・入力 id を確かめて合うときだけ使い、合わなければ捨てて積み直す。
+    pub(crate) fn contiguous_shared(&self) -> Result<Var<'t>, AutodiffError> {
+        let hit = {
+            let memo = self.tape.contiguous_memo.borrow();
+            memo.get(&self.id.0).copied()
+        };
+        if let Some(v) = hit {
+            let valid = {
+                let nodes = self.tape.nodes.borrow();
+                matches!(
+                    nodes.get(v).map(|n| &n.op),
+                    Some(Op::Contiguous { input }) if input.0 == self.id.0
+                )
+            };
+            if valid {
+                return Ok(Var::from_raw(self.tape, NodeId(v)));
+            }
+            self.tape.contiguous_memo.borrow_mut().remove(&self.id.0);
+        }
+        let out = self.contiguous()?;
+        if out.id.0 != self.id.0 {
+            self.tape
+                .contiguous_memo
+                .borrow_mut()
+                .insert(self.id.0, out.id.0);
+        }
+        Ok(out)
+    }
+
     /// einsum 記法（PyTorch `torch.einsum`／TF `tf.einsum` 相当）による汎用縮約。
     ///
     /// 既存の `matmul`／`sum`／`permute`／`reshape`／`mul`（`crate::einsum`）への分解で実装し、
@@ -3682,7 +3714,7 @@ impl<'t> Var<'t> {
     /// `stride`／`dilation`／`groups` の 0・`2 * padding` overflow を拒否）→
     /// ④合成した 4d shape への [`fandhe_ai_tensor_core::conv2d_out_shape`]（チャンネル整合・`L = 0` 拒否・
     /// 負分子拒否。tape 非接触）→ ⑤bias shape 検査 → ⑥ここで初めて `[N, Cin, 1, L]`／
-    /// `[Cout, Cin/groups, 1, k]` へ reshape して `conv2d`（`Self::contiguous` 前段で `reshape` の
+    /// `[Cout, Cin/groups, 1, k]` へ reshape して `conv2d`（`Self::contiguous_shared` 前段（同じ入力ノードでは実体化を共有）で `reshape` の
     /// 非 contiguous 拒否契約との非対称を解消。CPU のみ非 contiguous 入力を実体化せず view のまま渡す。
     /// GPU の `im2col` は内部で実体化し tape キャッシュが効かなくなるため従来経路）→ ⑦出力を `[N, Cout, Lout]` へ reshape。
     ///
@@ -3752,10 +3784,10 @@ impl<'t> Var<'t> {
         let x4 = if x_is_strided && self.tape.device() == Device::Cpu {
             match self.reshape_view(&[n, cin, 1, l]) {
                 Ok(v) => v,
-                Err(_) => self.contiguous()?.reshape(&[n, cin, 1, l])?,
+                Err(_) => self.contiguous_shared()?.reshape(&[n, cin, 1, l])?,
             }
         } else {
-            self.contiguous()?.reshape(&[n, cin, 1, l])?
+            self.contiguous_shared()?.reshape(&[n, cin, 1, l])?
         };
         let w4 = weight.contiguous()?.reshape(&[cout, cin_g, 1, k])?;
         let out4 = x4.conv2d(&w4, bias, [1, stride], [0, padding], [1, dilation], groups)?;
