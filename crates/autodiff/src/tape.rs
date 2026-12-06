@@ -2825,6 +2825,9 @@ pub struct Tape {
     /// 見て過大に拒否しないよう、最終域へ戻す係数として使う。`rollback_to`・`reset` で
     /// 切り詰めたノード ID 分を必ず除く（ID 再利用による誤適用を防ぐ）。
     pub(crate) det_downstream_gain: RefCell<HashMap<usize, f64>>,
+    /// `Var::contiguous_shared` の表（入力ノード id → その `Op::Contiguous` ノード id）。
+    /// `rollback_to`・`reset` で切り詰めたノード分を除き、使う前にも op と入力 id を確かめる。
+    pub(crate) contiguous_memo: RefCell<HashMap<usize, usize>>,
     /// 葉プレフィックス長（#1048）。最初の非葉ノード（`Op::Leaf`/
     /// `Op::ResidentLeaf` 以外）が push された時点の `nodes.len()` を
     /// [`Tape::freeze_leaf_prefix`] が 1 回だけ `Some` に固定する。
@@ -2936,6 +2939,7 @@ impl Tape {
             epoch: Cell::new(0),
             last_eager_matmul: Cell::new(None),
             det_downstream_gain: RefCell::new(HashMap::new()),
+            contiguous_memo: RefCell::new(HashMap::new()),
             retained_leaf_len: Cell::new(None),
             checkpoints: RefCell::new(HashMap::new()),
             hooks: RefCell::new(crate::hooks::HookRegistry::default()),
@@ -3140,6 +3144,9 @@ impl Tape {
         self.det_downstream_gain
             .borrow_mut()
             .retain(|&id, _| id < point.0);
+        self.contiguous_memo
+            .borrow_mut()
+            .retain(|&k, &mut v| k < point.0 && v < point.0);
         self.retained_leaf_len.set(point.1);
     }
 
@@ -3241,6 +3248,7 @@ impl Tape {
         self.det_downstream_gain
             .get_mut()
             .retain(|&id, _| id < keep);
+        self.contiguous_memo.get_mut().clear();
         self.epoch.set(self.epoch.get() + 1);
         // checkpoint 区間（イシュー #1624）は葉プレフィックスより後ろの
         // ノードのみを指すため、上記 truncate で必ず区間の対象ノード

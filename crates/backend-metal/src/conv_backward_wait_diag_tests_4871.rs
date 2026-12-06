@@ -9,6 +9,10 @@
 //! # 契約
 //! 値の大小は assert せず、hard 条件（同期 1 回・タイムスタンプ取得・W1／W2 が W0 と bit 一致・有限）だけ assert する。
 //! JSONL は環境変数 `CONVBWD_4871_OUT` のパスへ追記する。実行は `scripts/bench/framework-compare/run_conv_bwd_wait_split_metal_4871.sh`。
+//!
+//! # #4889（縮約段の dW 側・db 側の分離）
+//! 末尾の `conv_bwd_reduce_split_4889_k*` が同じ入力・同じ部品で縮約段だけを dW 側／db 側に分けて測る（別名の規則・別の出力変数）。
+//! 規則は `docs/perf/logs/conv-bwd-reduce-split-4889/RULE.txt`、出力は `CONVBWD_4889_OUT`、実行は `run_conv_bwd_reduce_split_metal_4889.sh`。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -616,4 +620,368 @@ fn conv_bwd_wait_4871_k5() {
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn conv_bwd_wait_4871_k7() {
     run_k(7);
+}
+
+// ---- #4889: 縮約段（gemm_bias_grad_reduce_f32）を dW 側と db 側に分けて測る ----
+
+fn emit_4889(line: &str) {
+    println!("{line}");
+    if let Ok(p) = std::env::var("CONVBWD_4889_OUT") {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .expect("出力 JSONL を開けない");
+        writeln!(f, "{line}").expect("JSONL 書き込み");
+    }
+}
+
+const REDUCE_LABEL: &str = "{\"gemm_bias_grad_reduces\":1}";
+
+/// 1 つの縮約腕の記録。
+#[derive(Default)]
+struct ReduceRec {
+    encode: Vec<f64>,
+    commit_wait: Vec<f64>,
+    gpu_busy: Vec<f64>,
+    dispatches: usize,
+    batches: usize,
+}
+
+impl ReduceRec {
+    fn as_stage(&self) -> StageRec {
+        StageRec {
+            encode: self.encode.clone(),
+            commit_wait: self.commit_wait.clone(),
+            gpu_busy: self.gpu_busy.clone(),
+            dispatches: self.dispatches,
+        }
+    }
+}
+
+/// `f`（encode）を 1 回流して同期し、バッチ数 1・ラベル 1 件・タイムスタンプ取得を assert して `rec` へ積む。
+fn timed_reduce(
+    ctx: &crate::context::MetalContext,
+    arm: &str,
+    record: bool,
+    rec: &mut ReduceRec,
+    f: &mut dyn FnMut(),
+) {
+    let t = Instant::now();
+    f();
+    let e = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let batches = ctx
+        .synchronize_with_gpu_timestamps()
+        .expect("commit + wait");
+    let c = t.elapsed().as_secs_f64();
+    let g = gpu_secs(&batches);
+    assert_eq!(batches.len(), 1, "{arm}: バッチ数が 1 でない");
+    assert_eq!(label_json(&batches), REDUCE_LABEL, "{arm}: ラベルが想定外");
+    if record {
+        rec.encode.push(e);
+        rec.commit_wait.push(c);
+        rec.gpu_busy.push(g);
+        rec.dispatches = dispatches(&batches);
+        rec.batches = batches.len();
+    }
+}
+
+/// `shape` が Some なら縮約の形（行数＝直列鎖の長さ・列数＝スレッド数）も出す。
+fn emit_reduce(k: usize, arm: &str, r: &ReduceRec, shape: Option<(usize, usize)>) {
+    let sh = shape.map_or(String::new(), |(m, n)| {
+        format!(
+            ",\"m\":{m},\"n_cols\":{n},\"chain_len\":{m},\"threads\":{n},\"total_adds\":{}",
+            m * n
+        )
+    });
+    emit_4889(&format!(
+        "{{\"task\":\"conv_bwd_reduce_split\",\"k\":{k},\"arm\":\"{arm}\",\"n\":{},\"encode_us\":{:.3},\"commit_wait_us\":{:.3},\"gpu_busy_us\":{:.3},\"host_fixed_us\":{:.3},\"dispatches\":{},\"batches\":{}{sh}}}",
+        r.encode.len(),
+        us(&r.encode),
+        us(&r.commit_wait),
+        us(&r.gpu_busy),
+        host_fixed(&r.as_stage()),
+        r.dispatches,
+        r.batches,
+    ));
+}
+
+/// host の db: `co` ごとに (n, p) 昇順で f64 へ逐次加算し、最後に 1 回 f32 へ落とす（rows 行順 n*P+p と同じ）。
+fn host_db(
+    g: &[f32],
+    cout: usize,
+    p: usize,
+    n_batch: usize,
+    co_range: std::ops::Range<usize>,
+) -> Vec<f32> {
+    co_range
+        .map(|co| {
+            let mut acc = 0.0f64;
+            for n in 0..n_batch {
+                let base = (n * cout + co) * p;
+                for &v in &g[base..base + p] {
+                    acc += f64::from(v);
+                }
+            }
+            acc as f32
+        })
+        .collect()
+}
+
+fn host_db_par(g: &[f32], cout: usize, p: usize, n_batch: usize, threads: usize) -> Vec<f32> {
+    let chunk = cout.div_ceil(threads);
+    std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let r = (t * chunk).min(cout)..((t + 1) * chunk).min(cout);
+                s.spawn(move || host_db(g, cout, p, n_batch, r))
+            })
+            .collect();
+        hs.into_iter()
+            .flat_map(|h| h.join().expect("host db thread"))
+            .collect()
+    })
+}
+
+fn bits_eq_slice(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+}
+
+fn run_split_4889(k: usize) {
+    let ops = MetalBackendOps::new();
+    let inp = inputs(k);
+    let ctx = cached_context().expect("Metal context");
+    let mem = ops.memory_ops().expect("MemoryOps");
+    let ic = cached_im2col(&ctx).expect("im2col");
+    let gemm = cached_gemm(&ctx).expect("gemm");
+    let (xs, ws, gs) = (inp.x.shape(), inp.w.shape(), inp.g.shape());
+    let (w_numel, cout) = (inp.w.numel(), ws[0]);
+
+    // 参照値（本番）。
+    let (_dx_ref, dw_ref, db_ref) =
+        conv2d_backward_resident_unchecked(&ops, &inp.x, &inp.w, &inp.g, &inp.params, true)
+            .expect("本番")
+            .expect("常駐経路が Ok(None)");
+    let db_ref = db_ref.expect("bias あり");
+    let (dw_c, db_c) = (dw_ref.contiguous(), db_ref.contiguous());
+    let dw_want = dw_c.as_slice().expect("連続").to_vec();
+    let db_want = db_c.as_slice().expect("連続").to_vec();
+
+    // 準備（計時しない）: im2col(x)・dW GEMM・転置 im2col(g)。
+    let x_dev = mem.upload(&inp.x).expect("x");
+    let g_dev = mem.upload(&inp.g).expect("g");
+    let grad_dw = mem.alloc_zeroed(&[w_numel + cout]).expect("grad_dw");
+    let grad_db = mem.alloc_zeroed(&[w_numel + cout]).expect("grad_db");
+    let grad_both = mem.alloc_zeroed(&[w_numel + cout]).expect("grad_both");
+    let token = DispatchFailureCell::new();
+    let pw = plan_conv2d_backward_weight_device(
+        spec(xs),
+        spec(gs),
+        &inp.params,
+        w_numel + cout,
+        (0, Some(w_numel)),
+    )
+    .expect("plan w");
+    let (x_b, g_b) = (mbuf(&x_dev), mbuf(&g_dev));
+    let col = MetalBuffer::alloc_uninit_pooled(&ctx, pw.col_numel).expect("col");
+    let dw_full = MetalBuffer::alloc_uninit_pooled(&ctx, pw.dw_full_numel).expect("dw_full");
+    let rows = MetalBuffer::alloc_uninit_pooled(&ctx, pw.rows_numel).expect("rows");
+    let scratch = MetalBuffer::alloc_uninit_pooled(&ctx, cout).expect("scratch");
+    ic.encode_im2col_resident_tracked(&ctx, x_b, &col, &pw.col_dims, &token)
+        .expect("im2col x");
+    for j in 0..pw.dw_call_count() {
+        let c = pw.dw_call(j);
+        gemm.encode_strided_bias_act_prepared_with_c_offset(
+            &ctx,
+            g_b,
+            c.a_offset,
+            c.a_layout,
+            &col,
+            c.b_offset,
+            c.b_layout,
+            None,
+            false,
+            &dw_full,
+            c.c_offset,
+            c.m,
+            c.n,
+            c.k,
+            Some(&token),
+        )
+        .expect("dw gemm");
+    }
+    ctx.synchronize_with_gpu_timestamps().expect("prep sync");
+    // 転置も他の腕と同じ warmup + 計測回数で反復し、中央値を取る。
+    let mut tr = Vec::new();
+    for i in 0..(WARMUP + ITERS) {
+        ic.encode_im2col_resident_tracked(
+            &ctx,
+            g_b,
+            &rows,
+            pw.transpose_dims.as_ref().expect("bias あり"),
+            &token,
+        )
+        .expect("transpose im2col");
+        let tb = ctx.synchronize_with_gpu_timestamps().expect("prep sync");
+        if i >= WARMUP {
+            tr.push(gpu_secs(&tb));
+        }
+        assert!(token.take().is_none(), "prep dispatch 失敗");
+    }
+    let transpose_us = us(&tr);
+
+    let dw_call = pw.dw_reduce();
+    let db_call = pw.db_reduce().expect("db");
+    let m_db = db_call.layout.rows;
+    let mut db_half = db_call;
+    db_half.layout.rows = m_db / 2;
+    db_half.out_offset = 0;
+    let mut db_quarter = db_call;
+    db_quarter.layout.rows = m_db / 4;
+    db_quarter.out_offset = 0;
+
+    let mut order = ["r_dw", "r_db", "r_both", "r_db_m2", "r_db_m4", "h_db"];
+    if std::env::var("CONVBWD_4889_REVERSE").is_ok_and(|v| v == "1") {
+        order.reverse();
+    }
+    let g_host = inp.g.contiguous();
+    let g_slice = g_host.as_slice().expect("連続");
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(cout);
+    let mut recs: BTreeMap<&str, ReduceRec> = BTreeMap::new();
+    let (mut h1, mut hp): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+    for i in 0..(WARMUP + ITERS) {
+        let rec = i >= WARMUP;
+        for arm in order {
+            let mut one = |name: &'static str,
+                           out: &MetalBuffer,
+                           reduces: &[(&MetalBuffer, crate::conv_backward_model::ReduceCall)]| {
+                let r = recs.entry(name).or_default();
+                timed_reduce(&ctx, name, rec, r, &mut || {
+                    gemm.encode_bias_grad_reduces_with_offsets(&ctx, out, reduces, Some(&token))
+                        .expect("reduce");
+                });
+                assert!(token.take().is_none(), "{name}: dispatch 失敗");
+            };
+            match arm {
+                "r_dw" => one("r_dw", mbuf(&grad_dw), &[(&dw_full, dw_call)]),
+                "r_db" => one("r_db", mbuf(&grad_db), &[(&rows, db_call)]),
+                "r_both" => one(
+                    "r_both",
+                    mbuf(&grad_both),
+                    &[(&dw_full, dw_call), (&rows, db_call)],
+                ),
+                "r_db_m2" => one("r_db_m2", &scratch, &[(&rows, db_half)]),
+                "r_db_m4" => one("r_db_m4", &scratch, &[(&rows, db_quarter)]),
+                _ => {
+                    // 後に走る側はキャッシュが温まるため、単一・並列の順を反復ごとに入れ替える。
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    let (mut t1, mut t2) = (0.0, 0.0);
+                    for single in [i % 2 == 1, i % 2 == 0] {
+                        let t = Instant::now();
+                        if single {
+                            a = host_db(g_slice, cout, L, N, 0..cout);
+                            t1 = t.elapsed().as_secs_f64();
+                        } else {
+                            b = host_db_par(g_slice, cout, L, N, n_threads);
+                            t2 = t.elapsed().as_secs_f64();
+                        }
+                    }
+                    assert!(
+                        bits_eq_slice(&a, &db_want),
+                        "H_DB 単一が本番 db と bit 不一致"
+                    );
+                    assert!(
+                        bits_eq_slice(&b, &db_want),
+                        "H_DB 並列が本番 db と bit 不一致"
+                    );
+                    if rec {
+                        h1.push(t1);
+                        hp.push(t2);
+                    }
+                }
+            }
+        }
+    }
+
+    // bit 一致: 各腕が書いた範囲を参照値（本番）と比べる。
+    let mut dl = mem
+        .download_many(&[&grad_dw, &grad_db, &grad_both])
+        .expect("download")
+        .into_iter();
+    let (h_dw, h_db, h_both) = (
+        dl.next().expect("dw"),
+        dl.next().expect("db"),
+        dl.next().expect("both"),
+    );
+    let part = |t: &Tensor<f32>, off: usize, len: usize| -> Vec<f32> {
+        t.contiguous().as_slice().expect("連続")[off..off + len].to_vec()
+    };
+    assert!(
+        bits_eq_slice(&part(&h_dw, 0, w_numel), &dw_want),
+        "R_DW の dW が本番と bit 不一致"
+    );
+    assert!(
+        bits_eq_slice(&part(&h_db, w_numel, cout), &db_want),
+        "R_DB の db が本番と bit 不一致"
+    );
+    assert!(
+        bits_eq_slice(&part(&h_both, 0, w_numel), &dw_want),
+        "R_BOTH の dW が本番と bit 不一致"
+    );
+    assert!(
+        bits_eq_slice(&part(&h_both, w_numel, cout), &db_want),
+        "R_BOTH の db が本番と bit 不一致"
+    );
+    assert!(
+        dw_want.iter().chain(&db_want).all(|v| v.is_finite()),
+        "非有限"
+    );
+
+    emit_4889(&format!(
+        "{{\"task\":\"conv_bwd_reduce_split\",\"k\":{k},\"arm\":\"prep\",\"im2col_g_transpose_us\":{transpose_us:.3}}}"
+    ));
+    emit_reduce(
+        k,
+        "r_dw",
+        &recs["r_dw"],
+        Some((dw_call.layout.rows, dw_call.layout.cols)),
+    );
+    emit_reduce(k, "r_db", &recs["r_db"], Some((m_db, cout)));
+    emit_reduce(k, "r_both", &recs["r_both"], None);
+    emit_reduce(k, "r_db_m2", &recs["r_db_m2"], Some((m_db / 2, cout)));
+    emit_reduce(k, "r_db_m4", &recs["r_db_m4"], Some((m_db / 4, cout)));
+    emit_4889(&format!(
+        "{{\"task\":\"conv_bwd_reduce_split\",\"k\":{k},\"arm\":\"h_db_1\",\"n\":{},\"wall_us\":{:.3},\"threads\":1}}",
+        h1.len(),
+        us(&h1)
+    ));
+    emit_4889(&format!(
+        "{{\"task\":\"conv_bwd_reduce_split\",\"k\":{k},\"arm\":\"h_db_par\",\"n\":{},\"wall_us\":{:.3},\"threads\":{n_threads}}}",
+        hp.len(),
+        us(&hp)
+    ));
+}
+
+#[test]
+#[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
+fn conv_bwd_reduce_split_4889_k3() {
+    run_split_4889(3);
+}
+
+#[test]
+#[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
+fn conv_bwd_reduce_split_4889_k5() {
+    run_split_4889(5);
+}
+
+#[test]
+#[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
+fn conv_bwd_reduce_split_4889_k7() {
+    run_split_4889(7);
 }

@@ -1,0 +1,8 @@
+host=masked
+uname=Darwin 27.0.0 arm64
+cpu_brand=Apple M4
+rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)
+rule_sha256=743ce484820affd1be51d0fb314061f1771fcaf7990e8d3fc1ba64c2cbe7c955
+rev_stamp_head=1745e5639809792542f0ee2a796f9d1f3cdbe94e
+bin_sha256=c73d7b8f5991787ecd8c14e323c1cb72d56646d3ee162f6850a6c4c6444da143
+rounds=5

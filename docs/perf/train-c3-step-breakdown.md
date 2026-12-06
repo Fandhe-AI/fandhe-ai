@@ -532,3 +532,10 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 - 結果: 9 形のうち 7 形は自動でバッチ並列に入り、強制バッチ並列は `PerGemmParallel` の約 1/3（k=3 で約 3.5 倍、k=7 で約 2.7〜3 倍速い）。dX の k=5（m=320）・k=7（m=448）の 2 形だけは SME が選ばれ（`serial_eligible=false`）、自動は `PerGemmParallel` に戻っている。§15.3 の「SME が選ばれず、すべてバッチ並列に入った」という読みはこの 2 形では当たらない。
 - SME の形の見込み: 強制バッチ並列（NEON 直列×バッチ並列）の中央値は `PerGemmParallel`（自動。SME）より 1.19 ms/回 速い。1 step に各 1 回なので合計約 2.39 ms で、§15.1 の CPU 77.6 ms の約 3.1%（形ごとは各 1.5%）。
 - 制約: 1 機体（Mac mini）・孤立実行・M4 Max は測らない。強制バッチ並列は NEON の腕であり SME 直列×バッチ並列ではない（それは実装なしでは測れず未測定）。この測定では SME の 2 形も両腕で bit 一致（不一致 0・最大絶対差 0）だったが、入力 1 組での結果で一般には保証しない。REQ-2 の判定は未検証。戦略選択は変えていない。本件は診断のみで、戦略変更の起票は所有者の判断に回す。
+
+## 16. conv1d の転置入力の実体化を同じ入力ノードで共有する（#4895）
+
+- 変更: `Var::conv1d` の入力側の実体化を `Var::contiguous_shared` へ替え、同じ入力ノードへの 2 回目以降は既存の `Op::Contiguous` ノードを再利用する（`Tape::contiguous_memo`。`rollback_to`・`reset` で無効化し、使う前に op と入力 id を確かめる）。`Var::contiguous` と重みの実体化は変えていない。
+- 効果の範囲: 非 CPU の tape（Metal・CUDA）と、CPU で `reshape_view` が失敗したときの分岐。CPU の通常経路は #4848 で実体化 0 回のまま。
+- 実体化の回数: C3 形（`emb.transpose(1, 2)` に k=3/5/7 の 3 層）で 3 回から 1 回。逆伝播の合算は共有ノード側で `(g7 + g5) + g3` の同じ順序になり、順伝播・dx・dw・db は従来と bit 一致する（`crates/autodiff/src/conv1d_shared_contiguous_tests.rs`、`crates/facade/tests/conv1d_strided_input_bit_exact.rs`）。
+- 制約: Mac mini（Apple M4）での Metal 実機テスト（`--ignored`）と step 時間の before/after は未計測。CUDA 実機は未検証。
