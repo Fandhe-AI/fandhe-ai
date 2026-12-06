@@ -168,7 +168,7 @@ fn non_cpu_tape_shares_one_contiguous_node_and_matches_bit_exact() {
 #[test]
 #[ignore = "Apple Silicon 実機（Metal）が必要"]
 fn metal_tape_shares_one_contiguous_node_and_matches_bit_exact() {
-    let mk = || fandhe_ai::tape_for(Device::Metal).expect("Metal 実機が利用可能なはず");
+    let mk = || Tape::new_with_ops(Box::new(fandhe_ai_backend_metal::MetalBackendOps::new()));
     let v = run(true, &mk());
     let d = run(false, &mk());
     assert_eq!(v.outs, d.outs, "forward");
