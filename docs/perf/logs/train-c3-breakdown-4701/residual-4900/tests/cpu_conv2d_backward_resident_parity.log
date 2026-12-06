@@ -1,0 +1,17 @@
+   Compiling fandhe-ai-backend-cpu v0.16.0 (<home>/c4900-after.noindex/crates/backend-cpu)
+    Finished `release` profile [optimized] target(s) in 0.60s
+     Running tests/conv2d_backward_resident_parity.rs (target/release/build/fandhe-ai-backend-cpu/69cde41dd509025c/out/conv2d_backward_resident_parity-69cde41dd509025c)
+
+running 8 tests
+test cpu_gate_is_off_and_unsupported_inputs_fall_back ... ok
+test resident_does_not_plan_db_on_device ... ok
+test resident_db_single_row_keeps_negative_zero_and_strided_upstream ... ok
+test resident_db_from_host_and_dw_independent_of_bias ... ok
+test resident_uploads_every_operand_each_call_and_tracks_replaced_values ... ok
+test resident_matches_tape_with_special_values ... ok
+test resident_db_matches_previous_device_reduction ... ok
+test resident_matches_tape_bit_exact ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+rc=0

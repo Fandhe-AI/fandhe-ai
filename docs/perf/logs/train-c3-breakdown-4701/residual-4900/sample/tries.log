@@ -1,0 +1,6 @@
+after_cpu_1 try=1 rc=0
+after_metal_1 try=1 rc=0
+after_cpu_2 try=1 rc=0
+after_metal_2 try=1 rc=0
+after_cpu_3 try=1 rc=0
+after_metal_3 try=1 rc=0
