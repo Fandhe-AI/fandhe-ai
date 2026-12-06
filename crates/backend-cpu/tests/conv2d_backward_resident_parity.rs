@@ -202,7 +202,7 @@ fn resident_db_from_host_and_dw_independent_of_bias() {
 }
 
 /// 従来の db 経路（device 部品へ `(0, Some(w_numel))`）と常駐経路の db が bit 一致する。
-fn legacy_gpu_style_db(c: &Case, x: &[f32], w: &[f32], g: &[f32]) -> Vec<f32> {
+fn legacy_gpu_style_db(c: &Case, x: &[f32], g: &[f32]) -> Vec<f32> {
     use fandhe_ai_tensor_core::{DeviceBufferView, DispatchFailureCell};
     let ops = CpuBackendOps::new();
     let mem = ops.memory_ops().unwrap();
@@ -210,7 +210,6 @@ fn legacy_gpu_style_db(c: &Case, x: &[f32], w: &[f32], g: &[f32]) -> Vec<f32> {
     let gt = Tensor::new(g.to_vec(), &c.g_shape()).unwrap();
     let (xd, gd) = (mem.upload(&xt).unwrap(), mem.upload(&gt).unwrap());
     let w_numel: usize = c.w_shape().iter().product();
-    let _ = w;
     let mut grad = mem.alloc_zeroed(&[w_numel + c.cout]).unwrap();
     let token = DispatchFailureCell::new();
     let xs = c.x_shape();
@@ -243,7 +242,7 @@ fn resident_db_matches_previous_device_reduction() {
             let (_, _, db) = resident(c, &x, &w, &g, true);
             assert_bits(
                 &db.unwrap(),
-                &legacy_gpu_style_db(c, &x, &w, &g),
+                &legacy_gpu_style_db(c, &x, &g),
                 &format!("case={ci} special={special} db"),
             );
         }
