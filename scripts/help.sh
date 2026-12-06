@@ -35,7 +35,7 @@ cat <<'EOT'
   check-cross-facade-tests    scripts/check-cross.sh facade-tests       facade の lib・テストを macOS ターゲットで型検査
   doc-warnings                scripts/doc-warnings.sh                   rustdoc 警告ゲート
   deny                        scripts/deny.sh                           cargo-deny 依存監査
-  deps-forbidden              scripts/ci-checks.sh deps-forbidden       依存禁止リストの混入検査
+  deps-forbidden              scripts/ci-checks.sh deps-forbidden       依存禁止リストの混入検査・fixture lock の版ずれ検査
   runner-policy               scripts/ci-checks.sh runner-policy        self-hosted 逆戻り防止検査
   guardrail-regression        scripts/ci-checks.sh guardrail-regression guardrail 2 層検証
   verification-gates          scripts/ci-checks.sh verification-gates   検証ゲート（build/test/clippy）
