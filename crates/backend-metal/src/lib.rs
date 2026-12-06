@@ -673,6 +673,10 @@ mod resident_input_diag_tests_3250;
 // （`infer_fixed_cost_diag_tests` と同型。lib 本体は変えない）。
 #[cfg(all(test, target_os = "macos"))]
 mod resident_chain_breakdown_diag_tests_3612;
+// イシュー #4871: 常駐 conv 逆伝播の読み戻し待ちを GPU 計算・固定費・段別に分ける record-only 診断。
+// 3612 と同じ理由（`pub(crate)` 面への到達）で兄弟モジュールとして置く。lib 本体は変えない。
+#[cfg(all(test, target_os = "macos"))]
+mod conv_backward_wait_diag_tests_4871;
 
 // `MTLCreateSystemDefaultDevice` は CoreGraphics framework がリンクされた
 // バイナリでのみ確実にデバイスを返す（プレーンな CLI バイナリ ―― 本クレートの
