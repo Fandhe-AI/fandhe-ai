@@ -13,6 +13,7 @@
 import glob
 import json
 import os
+import re
 import statistics
 import sys
 
@@ -25,6 +26,14 @@ NON_VJP_PHASES = [
     "accumulate_move", "requires_grad_filter", "checkpoint_release", "unreached_skip", "finalize",
 ]
 KINDS = ["contiguous_copy", "deferred_recompute", "host_to_device", "device_to_host", "device_wait"]
+# 層 B の測定項目（1 回ずつ測る）と、学習グラフ内での実行回数（層 B は 1 本分のみ測る op は回数を掛ける）。
+# relu_mask_max は 3 本の畳み込み枝それぞれで走るため 3 回分。conv1d_k3/k5/k7・embedding・cat3・linear は各 1 回。
+LAYER_B_OPS = {
+    "embedding": 1, "conv1d_k3": 1, "conv1d_k5": 1, "conv1d_k7": 1,
+    "relu_mask_max": 3, "cat3": 1, "linear": 1,
+}
+LOSS_REL_TOL = 1e-3
+LOSS_ABS_TOL = 1e-5
 CLOSURE_WALL = 0.02
 CLOSURE_LAYER_A = 0.10
 
@@ -113,30 +122,76 @@ def hard_violations(z, a, dl):
     return bad
 
 
+def load_rounds(pattern):
+    """{round 番号: 行リスト}。round はファイル名 r<N>_ から取る。"""
+    out = {}
+    for p in sorted(glob.glob(pattern)):
+        m = re.search(r"/r(\d+)_[^/]*$", p)
+        if m:
+            out[int(m.group(1))] = load(p)
+    return out
+
+
+def input_violations(z, a, b, dl):
+    """入力の整合（round 集合・seq_len・層 B の op 集合）の違反を列挙する。各引数は {round: 行リスト}。"""
+    bad = []
+    rounds = {"層0": set(z), "A": set(a), "B": set(b), "d": set(dl)}
+    if len({frozenset(v) for v in rounds.values()}) != 1:
+        bad.append("round 集合が層間で不一致 " + ", ".join(f"{k}={sorted(v)}" for k, v in rounds.items()))
+    seqs = set()
+    for layer in (z, a):
+        for rows in layer.values():
+            seqs.add(rows[0].get("seq_len"))
+    for rows in b.values():
+        seqs.update(o.get("seq_len") for o in rows)
+        ops = [o.get("op") for o in rows]
+        if sorted(ops) != sorted(LAYER_B_OPS):
+            bad.append(f"層 B の op 集合が想定外 {sorted(ops)}")
+    for rows in dl.values():
+        seqs.update(x.get("seq_len") for x in rows if x.get("kind") in ("step", "backward_breakdown"))
+    if len(seqs) != 1 or None in seqs:
+        bad.append(f"seq_len が層間で不一致または欠落 {sorted(seqs, key=str)}")
+    return list(dict.fromkeys(bad))
+
+
+def losses_close(x, y):
+    d = abs(x - y)
+    return d < LOSS_ABS_TOL or d < LOSS_REL_TOL * max(abs(x), abs(y))
+
+
 def summarize(d0, dd):
     out = []
+    losses = {}
     for dev in ("cpu", "metal"):
-        z = [load(p)[0] for p in sorted(glob.glob(f"{d0}/r*_{dev}_0.jsonl"))]
-        a = [load(p)[0] for p in sorted(glob.glob(f"{d0}/r*_{dev}_a.jsonl"))]
-        b = [load(p) for p in sorted(glob.glob(f"{d0}/r*_{dev}_b.jsonl"))]
-        dl = [load(p) for p in sorted(glob.glob(f"{dd}/r*_{dev}_d.jsonl"))]
+        zr = load_rounds(f"{d0}/r*_{dev}_0.jsonl")
+        ar = load_rounds(f"{d0}/r*_{dev}_a.jsonl")
+        br = load_rounds(f"{d0}/r*_{dev}_b.jsonl")
+        dr = load_rounds(f"{dd}/r*_{dev}_d.jsonl")
+        z = [v[0] for v in zr.values()]
+        a = [v[0] for v in ar.values()]
+        b = list(br.values())
+        dl = list(dr.values())
         if not (z or a or b or dl):
             continue
         if not (z and a and b and dl):
             out.append(f"## {dev}\n判定不能（入力欠損: 層 0={len(z)}・A={len(a)}・B={len(b)}・d={len(dl)} 件）")
             continue
-        bad = hard_violations(z, a, dl)
+        bad = input_violations(zr, ar, br, dr) + hard_violations(z, a, dl)
         if bad:
-            out.append(f"## {dev}\n判定不能（hard 条件不成立: {'・'.join(bad)}）")
+            out.append(f"## {dev}\n判定不能（入力・hard 条件不成立: {'・'.join(bad)}）")
             continue
         step0 = med(r["step_us_median"] for r in z)
         back_a = med(r["sections_us_median"]["backward"] for r in a)
-        ops = [o["op"] for o in b[0]]
-        b_sum = sum(med(next(o for o in r if o["op"] == op)["bwd_us"] for r in b) for op in ops)
+        b_sum = sum(
+            n * med(next(o for o in r if o["op"] == op)["bwd_us"] for r in b) for op, n in LAYER_B_OPS.items()
+        )
+        losses[dev] = z[0]["loss_first"]  # hard_violations で全 run 一致済み
         bds = [next(x for x in rows if x["kind"] == "backward_breakdown") for rows in dl]
         merged = merge_bd(bds)
         res = decompose(merged, back_a, b_sum, step0)
-        out.append(render(dev, res, merged["teardown_outside_backward_us"]))
+        out.append(render(dev, res, merged["teardown_outside_backward_us"]) + f"\n初回 loss: {losses[dev]!r}")
+    if len(losses) == 2 and not losses_close(losses["cpu"], losses["metal"]):
+        out.append(f"## 全体\n判定不能（デバイス間で初回 loss が不一致: cpu={losses['cpu']!r}・metal={losses['metal']!r}）")
     return "\n\n".join(out)
 
 

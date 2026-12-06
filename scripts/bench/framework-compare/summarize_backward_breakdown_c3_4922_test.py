@@ -49,4 +49,27 @@ assert s.hard_violations([dict(ok_row, all_finite=False)], [ok_row], d_ok)
 assert s.hard_violations([ok_row], [dict(ok_row, pad_row_zero=False)], d_ok)
 assert s.hard_violations([ok_row], [dict(ok_row, loss_first=2.0)], d_ok)
 assert s.hard_violations([ok_row], [ok_row], [[]])
+
+# 層 B は relu_mask_max を 3 本分として数える。入力検査: round 集合・seq_len・op 集合
+assert s.LAYER_B_OPS["relu_mask_max"] == 3 and sum(s.LAYER_B_OPS.values()) == 9
+def srow(t):
+    return [dict(ok_row, kind="step", seq_len=t)]
+def brows(t):
+    return [{"op": o, "seq_len": t, "bwd_us": 1.0} for o in s.LAYER_B_OPS]
+def dsets(t, rounds=(1, 2)):
+    return (
+        {r: srow(t) for r in rounds}, {r: srow(t) for r in rounds}, {r: brows(t) for r in rounds},
+        {r: srow(t) + [{"kind": "backward_breakdown", "seq_len": t}] for r in rounds},
+    )
+assert s.input_violations(*dsets(128)) == []
+z, a, b, d = dsets(128)
+b[2] = brows(64)
+assert s.input_violations(z, a, b, d)
+z, a, b, d = dsets(128)
+del d[2]
+assert s.input_violations(z, a, b, d)
+z, a, b, d = dsets(128)
+b[1] = brows(128)[:-1]
+assert s.input_violations(z, a, b, d)
+assert s.losses_close(1.5, 1.5000001) and not s.losses_close(1.5, 1.6)
 print("ok")
