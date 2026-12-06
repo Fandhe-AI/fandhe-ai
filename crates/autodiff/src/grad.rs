@@ -1337,8 +1337,8 @@ pub(crate) fn vjp(
             contributions
         }
         // `Var::conv2d`（im2col＋GEMM。イシュー #1764・設計 `docs/
-        // conv-ops-design.md` §6）。col は `Op::Conv2d` に保持しない
-        // ため im2col を再計算する（`Op` doc 参照）。GEMM は常に
+        // conv-ops-design.md` §6）。forward の col は `saved_col` に
+        // 保持し、`None` のときだけ im2col を再計算する。GEMM は常に
         // `gemm_batched_fp32_strict`（ホストフォールバックなし。
         // `matmul_vjp` と同じ扱い）。
         Op::Conv2d {
@@ -1354,6 +1354,7 @@ pub(crate) fn vjp(
             // （`Op::LinearAct` 分岐が診断メッセージへ含める先例と
             // 同じ「記録専用フィールドを読む正当な理由」）。
             compute_dtype,
+            saved_col,
         } => {
             if !matches!(
                 compute_dtype,
@@ -1410,7 +1411,18 @@ pub(crate) fn vjp(
 
             let im2col_shape = fandhe_ai_tensor_core::im2col_out_shape(&input_shape, &params)
                 .map_err(AutodiffError::Shape)?;
-            let col = im2col_with_fallback(ops, input_val, &params, &im2col_shape)?;
+            let col = match saved_col {
+                Some(c) if c.shape() == im2col_shape.as_slice() => c,
+                Some(c) => {
+                    return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
+                        ShapeError::ShapeMismatch {
+                            lhs: c.shape().to_vec(),
+                            rhs: im2col_shape.clone(),
+                        },
+                    )));
+                }
+                None => im2col_with_fallback(ops, input_val, &params, &im2col_shape)?,
+            };
             let k_g = im2col_shape[2];
 
             // d_weight（相関）: dw_full = gemm_batched_fp32_strict(g4, colᵀ)
@@ -4601,6 +4613,19 @@ pub(crate) fn conv2d_with_fallback(
     params: &fandhe_ai_tensor_core::Conv2dParams,
     out_shape: &[usize],
 ) -> Result<Tensor<f32>, AutodiffError> {
+    conv2d_with_fallback_keep_col(ops, input, weight, bias, params, out_shape).map(|(v, _)| v)
+}
+
+/// [`conv2d_with_fallback`] に加え、合成経路で作った im2col 結果を返す
+/// （イシュー #4898）。`ops.conv2d` が値を返したときは col が無いので `None`。
+pub(crate) fn conv2d_with_fallback_keep_col(
+    ops: &dyn BackendOps,
+    input: &Tensor<f32>,
+    weight: &Tensor<f32>,
+    bias: Option<&Tensor<f32>>,
+    params: &fandhe_ai_tensor_core::Conv2dParams,
+    out_shape: &[usize],
+) -> Result<(Tensor<f32>, Option<Tensor<f32>>), AutodiffError> {
     match ops.conv2d(input, weight, bias, params) {
         Ok(v) => {
             if v.shape() != out_shape {
@@ -4611,7 +4636,7 @@ pub(crate) fn conv2d_with_fallback(
                     },
                 )));
             }
-            return Ok(v);
+            return Ok((v, None));
         }
         Err(BackendError::Unsupported(_)) => {}
         Err(other) => return Err(AutodiffError::Backend(other)),
@@ -4656,9 +4681,9 @@ pub(crate) fn conv2d_with_fallback(
                     },
                 )));
             }
-            Ok(out)
+            Ok((out, Some(col)))
         }
-        None => Ok(out_no_bias),
+        None => Ok((out_no_bias, Some(col))),
     }
 }
 
@@ -15119,6 +15144,7 @@ release ビルドでも検知できるよう `assert!` を使う）"
             bias: Some(NodeId(2)),
             params,
             compute_dtype: fandhe_ai_tensor_core::ScalarDType::F32,
+            saved_col: None,
         };
         let grads = vjp(
             &op,
@@ -15184,6 +15210,7 @@ release ビルドでも検知できるよう `assert!` を使う）"
             bias: None,
             params: params.clone(),
             compute_dtype: fandhe_ai_tensor_core::ScalarDType::F32,
+            saved_col: None,
         };
         let grads = vjp(
             &op,

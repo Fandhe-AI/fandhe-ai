@@ -335,6 +335,8 @@ mod double_vjp_feasibility_tests;
 #[cfg(test)]
 mod conv1d_shared_contiguous_tests;
 #[cfg(test)]
+mod conv_saved_col_tests;
+#[cfg(test)]
 mod functional_ops_jvp_tests;
 #[cfg(test)]
 mod test_support;

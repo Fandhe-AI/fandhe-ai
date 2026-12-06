@@ -1443,11 +1443,9 @@ pub(crate) enum Op {
     ///
     /// **常に実体化済み**（`push_eager`）: 非 elementwise（GEMM を含む
     /// 段階的合成）のため融合対象外（`Op::MatMul`／`Op::LinearAct` と
-    /// 同型）。`col`（im2col の中間結果）は保持しない——backward で
-    /// `im2col` を再計算する（設計 doc §6 冒頭。col は入力の `kH·kW`
-    /// 倍のメモリのため、決定的コピーである再計算コストは GEMM より
-    /// 小さいという `docs/autodiff-checkpoint-design.md` の「再計算で
-    /// 実メモリを減らす」方針と整合）。
+    /// 同型）。forward で作った `col`（im2col の中間結果）は
+    /// `saved_col` に保持し、合成経路の backward の d_weight が使う
+    /// （イシュー #4898。設計 doc §6 冒頭）。
     Conv2d {
         input: NodeId,
         weight: NodeId,
@@ -1468,6 +1466,12 @@ pub(crate) enum Op {
         /// 本フィールドを見ず常に f32 backward を行う
         /// （`compute_dtype` は forward 経路の記録専用）。
         compute_dtype: ScalarDType,
+        /// forward の im2col 結果 `[N, G, K_g, P]`（イシュー #4898）。
+        /// im2col は算術のない決定的コピーのため再計算値と bit 同一。
+        /// `None`（常駐 forward・`ops.conv2d` override・テスト）は
+        /// backward で再計算する。メモリは `N·G·K_g·P·4` バイトで、
+        /// `Tape::reset`／`rollback_to` まで保持する。
+        saved_col: Option<Tensor<f32>>,
     },
     /// `Var::conv_transpose2d`（PyTorch `nn.ConvTranspose2d`／
     /// `F.conv_transpose2d` 相当。col2im＋GEMM。イシュー #2067・設計
@@ -1486,7 +1490,7 @@ pub(crate) enum Op {
     /// **常に実体化済み**（`push_eager`）: `Op::Conv2d` と同じ理由
     /// （非 elementwise・GEMM を含む段階的合成のため融合対象外）。
     /// `col`（im2col の中間結果）は保持しない——backward で
-    /// `im2col_with_fallback` を再計算する（`Op::Conv2d` と同型）。
+    /// `im2col_with_fallback` を再計算する（`Op::Conv2d` の `saved_col` 保持とは異なる）。
     ConvTranspose2d {
         input: NodeId,
         weight: NodeId,
@@ -1501,7 +1505,7 @@ pub(crate) enum Op {
     /// **常に実体化済み**（`push_eager`）: `Op::Conv2d` と同じ理由
     /// （非 elementwise・GEMM を含む段階的合成のため融合対象外）。
     /// `col`（im2col3d の中間結果）は保持しない——backward で
-    /// `im2col3d` を再計算する（`Op::Conv2d` と同型）。
+    /// `im2col3d` を再計算する（`Op::Conv2d` の `saved_col` 保持とは異なる）。
     ///
     /// `compute_dtype` を持たない——低精度 conv3d はスコープ外
     /// （設計 doc §16「スコープ外」）のため `Op::Conv2d` と異なり常に
@@ -2015,8 +2019,8 @@ impl Op {
             // `Op::Conv2d`（イシュー #1764）は `Op::LinearAct`／`Op::MatMul`
             // と同じく eager 実体化演算だが `recompute_value` に
             // 再計算経路を持たないため非適格（最小・安全側の判断。
-            // `col` を保持しない設計〈backward 再計算〉のため
-            // checkpoint 解放との組合せは対象外のまま）。
+            // `saved_col` を保持するが checkpoint 解放との組合せは
+            // 対象外のまま）。
             Op::Conv2d { .. } => false,
             // `Op::ConvTranspose2d`（イシュー #2067）は `Op::Conv2d` と
             // 同じく eager 実体化演算だが `recompute_value` に再計算
@@ -4940,6 +4944,7 @@ mod conv3d_op_tests {
                 bias: None,
                 params: p.clone(),
                 compute_dtype: ScalarDType::F32,
+                saved_col: None,
             }
             .supports_create_graph()
         );
