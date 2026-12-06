@@ -3623,6 +3623,15 @@ pub trait BackendOps {
         false
     }
 
+    /// tape の `Var::conv2d` が、常駐 forward（[`Self::conv2d_forward_device_tracked`]）と `download` 1 回で
+    /// 順伝播してよいか。
+    ///
+    /// `*_device_tracked` を override しているだけでは選べない（CPU・CUDA も override するため）ので別に判定する。
+    /// 既定は `false`。CUDA は実機 bit 比較まで `false` のままにする。
+    fn conv2d_forward_prefers_resident(&self) -> bool {
+        false
+    }
+
     /// 常駐チェーン向けの MaxPool2d forward（決定記録
     /// `docs/compat-gpu-fit-entry-decision.md` §17）。`input [N, C, H, W]` から値
     /// `[N, C, Hout, Wout]` だけを、ホストへ実体化せずデバイスバッファのまま返す。
@@ -6424,6 +6433,12 @@ mod tests {
         let r =
             ops.conv2d_forward_device_tracked(&a, w_view, None, &params, Activation::None, &token);
         assert!(matches!(r, Err(BackendError::Unsupported(_))));
+    }
+
+    /// 常駐 forward の能力ゲートは既定で `false`（fail-safe）。
+    #[test]
+    fn conv2d_forward_prefers_resident_default_is_false() {
+        assert!(!MockOps(Device::Cpu).conv2d_forward_prefers_resident());
     }
 
     /// [`BackendOps::conv2d_backward_weight_device_tracked`]・

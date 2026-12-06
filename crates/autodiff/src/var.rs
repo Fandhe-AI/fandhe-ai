@@ -3305,7 +3305,8 @@ impl<'t> Var<'t> {
     /// `out_shape` を確定（rank・チャンネル整合・空間軸 `H`／`W = 0`
     /// 拒否・負分子拒否ゲート。`AutodiffError::Shape`）→ ③`self`／
     /// `weight`／`bias` を層 1 で実体化（`RefCell` 借用を閉じてから
-    /// push）→ ④`conv2d_with_fallback`（`grad` 内非公開。`ops.conv2d` → im2col →
+    /// push）→ ④能力ゲート `conv2d_forward_prefers_resident` が真なら常駐 forward
+    /// （`conv_forward_resident`。完了待ち 1 回）、偽・未対応なら `conv2d_with_fallback`（`grad` 内非公開。`ops.conv2d` → im2col →
     /// `gemm_batched`〈常にバックエンド〉→ `add`〈bias〉の段階的合成）
     /// → ⑤戻り shape 検証（`.claude/rules/security.md` A08）→
     /// ⑥`push_eager`（非融合・常実体化。`col` は `Op::Conv2d` 自身に
@@ -3365,14 +3366,24 @@ impl<'t> Var<'t> {
             None => None,
         };
 
-        let value_out = conv2d_with_fallback(
+        let value_out = match crate::conv_forward_resident::conv2d_forward_resident(
             self.tape.ops(),
             &input_val,
             &weight_val,
             bias_val.as_ref(),
             &params,
             &out_shape,
-        )?;
+        )? {
+            Some(v) => v,
+            None => conv2d_with_fallback(
+                self.tape.ops(),
+                &input_val,
+                &weight_val,
+                bias_val.as_ref(),
+                &params,
+                &out_shape,
+            )?,
+        };
         if value_out.shape() != out_shape {
             return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
                 ShapeError::ShapeMismatch {
