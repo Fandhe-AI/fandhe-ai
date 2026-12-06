@@ -20,7 +20,7 @@
 
 use std::path::Path;
 
-use crate::exec::CommandRunner;
+use crate::exec::{CommandRunner, MAX_BASELINE_FILE_BYTES};
 
 /// 試行ごとに実測した diff 由来 4 シグナル（`guardrail::DecisionInput::new` の
 /// `lines_changed`／`api_broken`／`gaming_suspect`／`exclusion_rule_ids` 引数に
@@ -368,6 +368,22 @@ fn extract_public_signatures(content: &str) -> Vec<String> {
         .collect()
 }
 
+/// エラーメッセージへ埋め込む診断ログの上限（バイト）。専用上限で読んだ
+/// 大きな出力がエラー経由で `LoopReport` へ流れ込まないようにする。
+const MAX_DIAGNOSTIC_BYTES: usize = 1024;
+
+/// `text` を先頭 [`MAX_DIAGNOSTIC_BYTES`] までに丸める（文字境界を尊重）。
+fn bounded_diagnostic(text: &str) -> String {
+    if text.len() <= MAX_DIAGNOSTIC_BYTES {
+        return text.to_string();
+    }
+    let end = (0..=MAX_DIAGNOSTIC_BYTES)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    format!("{}...(省略。全 {} バイト)", &text[..end], text.len())
+}
+
 /// `baseline_commit:file` の内容を取得する。呼び出し元（[`api_signature_touched`]）
 /// は `ChangedFile::is_newly_added()` が真のファイルについては本関数を**呼ばない**
 /// 契約とする。したがって `file` は baseline に存在するはずで、`git show` の
@@ -383,7 +399,12 @@ fn show_file_at_baseline<R: CommandRunner>(
 ) -> Result<String, DiffSignalsError> {
     let path_arg = format!("{baseline_commit}:{file}");
     let output = runner
-        .run("git", &["show", &path_arg], sandbox_root)
+        .run_with_capture_limit(
+            "git",
+            &["show", &path_arg],
+            sandbox_root,
+            MAX_BASELINE_FILE_BYTES,
+        )
         .map_err(|error| {
             DiffSignalsError::new(format!("git show {path_arg:?} の起動に失敗: {error}"))
         })?;
@@ -392,14 +413,15 @@ fn show_file_at_baseline<R: CommandRunner>(
             "git show {path_arg:?} が失敗しました（name-status では新規追加以外と \
              判定されたファイルのため、baseline に存在するはずでした。fail-open な \
              『新規ファイル』への丸めはしません。.claude/rules/security.md A08）: {}",
-            output.log_tail()
+            bounded_diagnostic(output.log_tail())
         )));
     }
     if output.truncated() {
         return Err(DiffSignalsError::new(format!(
-            "git show {path_arg:?} の出力が 256 KiB 上限で切り詰められました。構造化出力の \
+            "git show {path_arg:?} の出力が baseline 読み出し専用上限（{} KiB）で切り詰められました。構造化出力の \
              先頭側欠落により api_broken を見逃しうるため、fail-open な部分解析はせず拒否します \
-             （fail-closed。.claude/rules/security.md A08）"
+             （fail-closed。.claude/rules/security.md A08）",
+            MAX_BASELINE_FILE_BYTES / 1024
         )));
     }
     Ok(output.log_tail().to_string())
@@ -713,6 +735,68 @@ mod tests {
         ) -> Result<CommandOutput, ExecError> {
             Err(ExecError::new("spawn failed (scripted)"))
         }
+    }
+
+    /// `git show` の出力として固定バイト数の内容を返し、取り込み上限を
+    /// 実際に適用するテストダブル（`SystemCommandRunner` と同じ契約）。
+    struct SizedShow {
+        size: usize,
+    }
+    impl CommandRunner for SizedShow {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+        ) -> Result<CommandOutput, ExecError> {
+            self.run_with_capture_limit(program, args, cwd, 256 * 1024)
+        }
+        fn run_with_capture_limit(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _cwd: &Path,
+            max_bytes: usize,
+        ) -> Result<CommandOutput, ExecError> {
+            Ok(CommandOutput::from_captured_with_limit(
+                true,
+                vec![b'a'; self.size],
+                max_bytes,
+            ))
+        }
+    }
+
+    #[test]
+    fn show_file_at_baseline_reads_file_larger_than_log_limit() {
+        let runner = SizedShow { size: 512 * 1024 };
+        let content = show_file_at_baseline(&runner, Path::new("."), "abc1234", "a.rs")
+            .expect("256 KiB 超・専用上限以下は読めるはず");
+        assert_eq!(content.len(), 512 * 1024);
+    }
+
+    #[test]
+    fn show_file_at_baseline_rejects_file_over_dedicated_limit_without_leaking_content() {
+        let runner = SizedShow {
+            size: MAX_BASELINE_FILE_BYTES + 1,
+        };
+        let error = show_file_at_baseline(&runner, Path::new("."), "abc1234", "a.rs")
+            .expect_err("専用上限超過は fail-closed で拒否するはず");
+        let message = error.to_string();
+        assert!(message.contains("4096 KiB"), "実際の上限を示す: {message}");
+        assert!(
+            message.len() < 2048,
+            "内容を丸ごと含めない: {}",
+            message.len()
+        );
+    }
+
+    #[test]
+    fn bounded_diagnostic_truncates_on_char_boundary() {
+        let text = "あ".repeat(2000);
+        let bounded = bounded_diagnostic(&text);
+        assert!(bounded.len() < 1100);
+        assert!(bounded.contains("省略"));
+        assert_eq!(bounded_diagnostic("short"), "short");
     }
 
     #[test]
