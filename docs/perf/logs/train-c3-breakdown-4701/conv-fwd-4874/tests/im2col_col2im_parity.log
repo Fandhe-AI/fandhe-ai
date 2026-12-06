@@ -1,0 +1,52 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/im2col_col2im_parity.rs (target/release/build/fandhe-ai-backend-metal/74c631aff664b3b7/out/im2col_col2im_parity-74c631aff664b3b7)
+
+running 6 tests
+test im2col_col2im_zero_batch_1d ... ok
+test im2col_col2im_zero_batch ... ok
+im2col_col2im_parity[im2col(boundary W=257)].fold_bits=0x9a85933a3f85761d
+im2col_col2im_parity[im2col(basic no pad)].fold_bits=0x32eb2fc6b0fda049
+im2col_col2im_parity[im2col(narrowed non-contiguous input)].fold_bits=0x35d25c6f17cb9687
+test im2col_matches_cpu_for_non_contiguous_input ... ok
+im2col_col2im_parity[col2im(boundary W=257)].fold_bits=0x5c12e240f8cb2329
+im2col_col2im_parity[im2col(special values)].fold_bits=0xc50dcec53c7d0825
+im2col_col2im_parity[col2im(basic no pad)].fold_bits=0x3c61b8ce600da061
+im2col_col2im_parity[im2col(boundary W=300)].fold_bits=0x9d008c237a1d0b37
+im2col_col2im_parity[col2im(special values)].fold_bits=0x46628fb384d029bf
+test im2col_col2im_special_values_pass_through ... ok
+im2col_col2im_parity[im2col(overlapping windows (stride < kernel extent))].fold_bits=0x73a096ef30d450af
+im2col_col2im_parity[col2im(boundary W=300)].fold_bits=0x2ffe044ff99fe7e7
+im2col_col2im_parity[col2im(overlapping windows (stride < kernel extent))].fold_bits=0x50071a6677f09611
+im2col_col2im_parity[im2col(boundary W=513)].fold_bits=0xd98432423d2f78eb
+im2col_col2im_parity[im2col(dilation)].fold_bits=0x6bd01ea6b28389fd
+im2col_col2im_parity[col2im(boundary W=513)].fold_bits=0x2ff946b3b1d22f2b
+test im2col_col2im_crosses_256_threadgroup_boundary ... ok
+im2col_col2im_parity[col2im(dilation)].fold_bits=0x92988e7ebf3d3d72
+im2col_col2im_parity[im2col(groups depthwise)].fold_bits=0xb2a0651133ec6aa3
+im2col_col2im_parity[col2im(groups depthwise)].fold_bits=0x36e31384110ac4fc
+im2col_col2im_parity[im2col(groups (non-depthwise, 2 groups, batch>1))].fold_bits=0x1994cca58f1713e7
+im2col_col2im_parity[col2im(groups (non-depthwise, 2 groups, batch>1))].fold_bits=0xdac9060cd3e31140
+im2col_col2im_parity[im2col(padding-only window (window fully out of range))].fold_bits=0x1e3a859889c5bbf3
+im2col_col2im_parity[col2im(padding-only window (window fully out of range))].fold_bits=0xa9b7ae48ccf0a050
+im2col_col2im_parity[im2col(coordinate underflow (large padding, kernel=1))].fold_bits=0x4a5a8dc65992f2e1
+im2col_col2im_parity[col2im(coordinate underflow (large padding, kernel=1))].fold_bits=0xdb301212762e51b1
+im2col_col2im_parity[im2col(stride > kernel extent (gaps between windows))].fold_bits=0xaafeb4d9725446c1
+im2col_col2im_parity[col2im(stride > kernel extent (gaps between windows))].fold_bits=0x1bb971911d2b675d
+im2col_col2im_parity[im2col(asymmetric H/W padding+dilation+groups combined)].fold_bits=0x095e2f0b3839ef99
+im2col_col2im_parity[col2im(asymmetric H/W padding+dilation+groups combined)].fold_bits=0x85e9b0288ebaa472
+im2col_col2im_parity[im2col(1d basic no pad)].fold_bits=0x79ac0b21b1414247
+im2col_col2im_parity[col2im(1d basic no pad)].fold_bits=0xd800e562979cb38e
+im2col_col2im_parity[im2col(1d overlapping windows (pad))].fold_bits=0xb3e1ebe45d637431
+im2col_col2im_parity[col2im(1d overlapping windows (pad))].fold_bits=0xa81018ce13590916
+im2col_col2im_parity[im2col(1d dilation)].fold_bits=0x521ed16e106946ff
+im2col_col2im_parity[col2im(1d dilation)].fold_bits=0xf03964f78889bbcf
+im2col_col2im_parity[im2col(1d groups depthwise)].fold_bits=0x03f7e94538894d45
+im2col_col2im_parity[col2im(1d groups depthwise)].fold_bits=0x902e51791374a408
+im2col_col2im_parity[im2col(1d groups (2 groups, batch>1))].fold_bits=0xef9cdcf64ee396bf
+im2col_col2im_parity[col2im(1d groups (2 groups, batch>1))].fold_bits=0x0abe6f54b5d1e83d
+im2col_col2im_parity[im2col(1d stride > kernel extent)].fold_bits=0x24da00d773c8139b
+im2col_col2im_parity[col2im(1d stride > kernel extent)].fold_bits=0xe502c24f177663ef
+test im2col_col2im_matches_cpu_across_shapes ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+

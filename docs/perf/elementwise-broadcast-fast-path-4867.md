@@ -17,4 +17,4 @@
 | 汎用経路 | 7.608 ms |
 | 高速経路 | 1.057 ms |
 
-Mac mini の測り直しは別 issue。
+Mac mini の測り直し（#4874）は `docs/perf/train-c3-step-breakdown.md` §15。C3 学習の step は CPU 171.1→77.6 ms（#4867〜#4869 を含む変更全体の効果。単独の寄与は分離していない）。

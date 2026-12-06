@@ -1,0 +1,26 @@
+conv1d の CPU 順伝播と Metal 逆伝播を直した後の測り直し（イシュー #4874）の手順。計測前に固定する。
+基本の手順・規則は docs/perf/logs/train-c3-breakdown-4701/conv-bwd-4852/PROCEDURE.txt（#4852）と sample/PROCEDURE.txt（#4833）に従い、差分だけを書く。
+
+リビジョン:
+- 改善後: c3f60764f（origin/main 先端。#4867・#4868・#4869・#4872・#4873 を含む。#4875・#4876・#4877・#4878 の各コミットが祖先であることを merge-base --is-ancestor で確認済み）。
+  dfc8c0263 からの crates の差分は上の変更に加え、テスト・計測器・コメントの整理などの小変更を含む。
+- 確認の測り直し: dfc8c0263（§14 の改善後。同日・同機で §14 の記録値を再現するかを見る）。
+- スクリプト（ランナー・ゲート・取得・集計）は両方とも c3f60764f の scripts/ を使う。ソースは tar（リビジョンの tree をそのまま）で送り、展開先は計測用ユーザーのホーム直下の .noindex ディレクトリ 2 つ。
+
+機体・条件: Apple M4（Mac mini）・系列長 T=256・batch 64・層 0/A/B。M4 Max は測らない。
+
+1. 順序: build（テスト用の release build を含め、計測・ゲートの前に済ませる）→ Spotlight 待ち → テスト → 確認の測り直し（dfc8c0263）→ 改善後 → sample（cpu, metal の順で 3 巡）。
+2. ゲート: C3_ROUND_GATE=1 の round ゲートに加え、各ランナー実行・各 sample 取得・各テストの前後に ps_gate_c3_4833.sh を通す（gate_outer.log）。当たれば中断する。
+3. テスト:
+   - Metal 実機（--ignored・release）: conv2d_backward_resident_real_device・conv2d_backward_device_real_device・conv2d_forward_device_real_device・im2col_col2im_parity。
+   - 通常テスト（release）: facade の conv1d_strided_input_bit_exact、backend-cpu の conv2d_backward_resident_parity・gemm_batched_parity・elementwise_broadcast_fast_path（CPU 改善の bit 一致を aarch64 実機で確かめる）。
+   - backend-metal の conv_backward_wait_diag_tests_4871（#4879 の ignored 診断）は #4871 の計測器なので対象外。
+4. 新しい経路の証拠（確かめて記録する。必ず現れるとは限らない）:
+   - CPU: bias の broadcast 加算（elementwise の run_broadcast 配下の rayon クロージャ）、im2col の stride 読み（im2col の run_rows／copy_strided_run）、gemm_batched のバッチ並列。
+     gemm_batched は SME が選ばれる形では従来経路へ戻る設計のため、どちらの戦略が現れたかを事実として書く。インライン化で関数名が消えたときは backend_cpu::elementwise／backend_cpu::im2col のモジュールパスのフレームの有無で見る。
+   - Metal: conv2d_backward_resident_unchecked 配下の download_many の後の contiguous・memmove が減ったか（#4876）。入力 upload の削減は主張しない（#4873 で省けないと結論済み）。
+5. 中断条件: ssh 不達・ゲート発火・Spotlight が収まらない（上限 20 分）・テスト失敗・hard 条件（all_finite・pad_row_zero）不成立・最初の step の loss が 2.2082286 と不一致。
+   他ジョブは止めない・kill しない。自分が起動したプロセスと自分の展開先だけを片付ける。
+   層 0 の最後の step の loss（2.2040832）が不一致でも測定は続け、事実として記録する（許容誤差は緩めない）。
+6. 匿名化: ユーザー名・ホスト名・ホーム配下の絶対パス・内部アドレス・他ユーザー名を伏せ、grep・zgrep で 0 件を確かめる。
+7. 集計: summarize_breakdown_c3_4833.py・aggregate_sample_c3_4833.py report/table（スクリプトは変えない）。

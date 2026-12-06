@@ -128,7 +128,7 @@
 - tape の値は host `Tensor` で、`Tape` は `Send` を保つ（`DeviceBuffer` は持てない。`ResidentResolver` と同じ理由）。
 - 値の同一性は不変 `Arc<Storage>` で成り立つが、キーに生存性（`Weak` か一意 id。生アドレスは禁止）が要り、`Storage` が非公開のため tensor-core への hook 追加になる。
 
-将来やるなら: 順伝播の im2col・gemm を device 経路にして buffer を backend 側 stash が所有し、identity キーで引く。miss は現行と同じ upload にし、encode 後の失敗は fail-closed のままにする。効果は §14.3 の upload 2.9% のうち入力・重みの 2 本分に限られる（実測は #4874）。
+将来やるなら: 順伝播の im2col・gemm を device 経路にして buffer を backend 側 stash が所有し、identity キーで引く。miss は現行と同じ upload にし、encode 後の失敗は fail-closed のままにする。効果は §14.3 の upload 2.9% のうち入力・重みの 2 本分に限られる（実測は #4874。測り直しの結果は `docs/perf/train-c3-step-breakdown.md` §15）。
 
 固定テスト: `crates/backend-cpu/tests/conv2d_backward_resident_parity.rs::resident_uploads_every_operand_each_call_and_tracks_replaced_values`（毎回 3 回 upload・値の差し替えに出力が追従）。
 

@@ -1,0 +1,42 @@
+tag=after_cpu_1 device=cpu seq_len=256 layer=0 warmup=10 steps=413
+run: c3_train_breakdown --device cpu --layer 0 --seq-len 256 --steps 413 --warmup 10 --out sample_after_cpu_1_run.jsonl
+sample: sample <pid> 15 -file <tmp>（起動 10 秒後）
+sample_start_s=10.02 sample_end_s=25.94 run_end_s=40.26（起動からの秒）
+step_us_median=79187.6 setup_est_s=6.77
+approx_step_range=41-242（0 起点・warmup は 0-9。step 中央値からの推定）
+window_after_warmup=yes
+tag=after_metal_1 device=metal seq_len=256 layer=0 warmup=10 steps=242
+run: c3_train_breakdown --device metal --layer 0 --seq-len 256 --steps 242 --warmup 10 --out sample_after_metal_1_run.jsonl
+sample: sample <pid> 15 -file <tmp>（起動 10 秒後）
+sample_start_s=10.02 sample_end_s=25.15 run_end_s=35.00（起動からの秒）
+step_us_median=133655.5 setup_est_s=1.32
+approx_step_range=65-178（0 起点・warmup は 0-9。step 中央値からの推定）
+window_after_warmup=yes
+tag=after_cpu_2 device=cpu seq_len=256 layer=0 warmup=10 steps=413
+run: c3_train_breakdown --device cpu --layer 0 --seq-len 256 --steps 413 --warmup 10 --out sample_after_cpu_2_run.jsonl
+sample: sample <pid> 15 -file <tmp>（起動 10 秒後）
+sample_start_s=10.02 sample_end_s=25.85 run_end_s=39.73（起動からの秒）
+step_us_median=77901.1 setup_est_s=6.78
+approx_step_range=41-244（0 起点・warmup は 0-9。step 中央値からの推定）
+window_after_warmup=yes
+tag=after_metal_2 device=metal seq_len=256 layer=0 warmup=10 steps=242
+run: c3_train_breakdown --device metal --layer 0 --seq-len 256 --steps 242 --warmup 10 --out sample_after_metal_2_run.jsonl
+sample: sample <pid> 15 -file <tmp>（起動 10 秒後）
+sample_start_s=10.02 sample_end_s=25.15 run_end_s=35.01（起動からの秒）
+step_us_median=133781.9 setup_est_s=1.30
+approx_step_range=65-178（0 起点・warmup は 0-9。step 中央値からの推定）
+window_after_warmup=yes
+tag=after_cpu_3 device=cpu seq_len=256 layer=0 warmup=10 steps=413
+run: c3_train_breakdown --device cpu --layer 0 --seq-len 256 --steps 413 --warmup 10 --out sample_after_cpu_3_run.jsonl
+sample: sample <pid> 15 -file <tmp>（起動 10 秒後）
+sample_start_s=10.02 sample_end_s=25.88 run_end_s=40.46（起動からの秒）
+step_us_median=80170.2 setup_est_s=6.55
+approx_step_range=43-241（0 起点・warmup は 0-9。step 中央値からの推定）
+window_after_warmup=yes
+tag=after_metal_3 device=metal seq_len=256 layer=0 warmup=10 steps=242
+run: c3_train_breakdown --device metal --layer 0 --seq-len 256 --steps 242 --warmup 10 --out sample_after_metal_3_run.jsonl
+sample: sample <pid> 15 -file <tmp>（起動 10 秒後）
+sample_start_s=10.02 sample_end_s=25.14 run_end_s=35.01（起動からの秒）
+step_us_median=133985.4 setup_est_s=1.25
+approx_step_range=65-178（0 起点・warmup は 0-9。step 中央値からの推定）
+window_after_warmup=yes
