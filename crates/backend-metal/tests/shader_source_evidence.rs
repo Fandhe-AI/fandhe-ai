@@ -1957,3 +1957,28 @@ fn other_gemm_kernels_do_not_reference_frag_interleave() {
         );
     }
 }
+
+/// `gemm_tiled_strided_batched`（イシュー #4892）が `gemm_tiled_bias_act` と同じ K 方向の FMA 順・REQ-8 の手動
+/// 境界チェック・転置分岐を持ち、バッチ offset を 64 bit で計算し z の範囲ガードを持つことをロックする。
+#[test]
+fn gemm_tiled_strided_batched_source_retains_fma_order_and_guards() {
+    let start = GEMM_METAL_SOURCE
+        .find("kernel void gemm_tiled_strided_batched(")
+        .expect("gemm_tiled_strided_batched カーネルが見つかりません");
+    let body = &GEMM_METAL_SOURCE[start..];
+    for needle in [
+        "acc = fma(tile_a[lid.y][i], tile_b[i][lid.x], acc);",
+        "row < m && a_col < k",
+        "b_row < k && col < n",
+        "row < m && col < n",
+        "st.trans_a != 0",
+        "st.trans_b != 0",
+        "gid.z >= bb.batch_count",
+        "ni * (size_t)bb.a_sn + gi * (size_t)bb.a_sg",
+    ] {
+        assert!(
+            body.contains(needle),
+            "gemm_tiled_strided_batched に `{needle}` が見つかりません"
+        );
+    }
+}

@@ -207,3 +207,12 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
 - Metal を有効にしない理由（未検証・要 A/B）: bias あり経路は `(n, co)` ごとに `n = 1` の GEMM を積み、C3 形（N=64・Cout=128）で 1 層 8,192 dispatch（`conv_forward_model.rs` の `call_count`）。合成の `gemm_batched` は N·G = 64 回。auto flush は commit のみで待たないためホストの同期点は 1 回だが、固定費は §8.3 の床から外挿すると現行順伝播と同オーダーになりうる（推定）。常駐のほうが遅い可能性がある。
 - 有効化の規則（計測前に確定）: Mac mini で C3 形（N=64・Cin=64・Cout=128・L=256・k=3/5/7・bias あり）の conv1d 順伝播を、C0（現行合成）と A（常駐・bias 融合）で warmup 10・計測 60・5 round の中央値の中央値で比べ、A が 3 つの k すべてで速く bit 一致のときだけ `MetalBackendOps::conv2d_forward_prefers_resident` を `true` にする。A が遅く、bias を別加算する案（B）だけ速い場合は所有者へ戻す。
 - 本 PR では Mac mini の実測・Metal 実機テストは未実施（未検証）。受け入れ条件のうち Metal の完了待ち 1 回・時間の記録は未達で、後続で上記規則に従って測る。
+
+## 10. dX・dW の GEMM をバッチ軸 1 dispatch にまとめる（#4892）
+
+- 背景: §8 の段別実測で dW GEMM・dX GEMM は `(n, g)` ごとの 64 dispatch（C3: N=64・G=1）で、gpu_busy の 2 番目に大きい段だった。1 dispatch あたりの仕事が小さい。
+- 実装: 新カーネル `gemm_tiled_strided_batched`（`shaders/gemm.metal`）が `z = n * groups + g` を grid の z に載せ、A・B・C の offset を `n * *_sn + g * *_sg` で進める。K 方向の `fma` 順・手動境界チェック・転置分岐は `gemm_tiled_bias_act` と同一で、GEMM ごとの dispatch と bit 一致する（bias・act なし）。split-K の `tgid.z` とは別カーネル・別構造体（`GemmBatch`）で混ぜない。
+- ホスト: 検査・分割は `gemm_batch_model.rs`（Linux で単体テスト）。`MetalGemm::encode_strided_batched_prepared_tracked` が先頭と末尾のバッチの両方で範囲検査し、C の領域の重なり・`u32` 超過は encode 前に拒否する。プラン（`ConvBackwardWeightPlan::dw_batch`・`ConvBackwardInputPlan::batch`）が `None`（検査不可）のときは従来の `(n, g)` ごとの経路へ落ちる。
+- 数値契約: tolerance・baseline・判定式・soft-f64 縮約は不変。
+- 未検証: Mac 実機での bit 一致（`gemm_strided_batched_real_device_tests_4892`・既存の `conv2d_backward_resident_real_device`）と、dW・dX GEMM の GPU 時間の変化の実測は未実施。実測は事前登録規則を先にコミットしてから行う。
+- 申し送り: #4893（`gemm_tiled_bias_act` のレジスタブロッキング）の変更は、本カーネルには自動では波及しない。同じ変更が要る。

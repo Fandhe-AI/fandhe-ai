@@ -42,6 +42,22 @@ struct GemmStrides {
     uint trans_b;
 };
 
+// イシュー #4892: `gemm_tiled_strided_batched` のバッチ軸パラメータ。`z = batch_base + gid.z`
+// を `(ni, gi) = (z / groups, z % groups)` に分け、A・B・C の要素 offset を
+// `ni * *_sn + gi * *_sg` だけ進める。`crate::gemm_batch_model::GemmBatch`
+// （repr(C)・9 × u32）とレイアウトを一致させる。split-K の `tgid.z` とは無関係。
+struct GemmBatch {
+    uint groups;
+    uint a_sn;
+    uint a_sg;
+    uint b_sn;
+    uint b_sg;
+    uint c_sn;
+    uint c_sg;
+    uint batch_base;
+    uint batch_count;
+};
+
 // イシュー #1327（E6 試作）: `gemm_simdgroup_tiled` の 1 dispatch を
 // 内部タイル／端タイルの領域へ分割するためのタイル座標領域。
 // `row_off`/`col_off`（タイル単位オフセット）＋`rows`/`cols`（タイル単位
@@ -3341,5 +3357,66 @@ kernel void simdgroup_thread_elements_layout_probe(
     if (simd_lane < 32 && simd_lane * 2 + 1 < out_len) {
         out[simd_lane * 2] = m.thread_elements()[0];
         out[simd_lane * 2 + 1] = m.thread_elements()[1];
+    }
+}
+
+// イシュー #4892: `gemm_tiled_bias_act`（bias なし・act なし）を、バッチ軸 `(n, g)` を grid の z に
+// 載せて 1 dispatch にしたもの。各出力要素の K 方向は `gemm_tiled_bias_act` と同じ TILE 順の
+// `fma` 累積で、結果は 1 GEMM ごとの dispatch と bit 一致する。手動境界チェック（REQ-8）も同じ。
+// z は threadgroup 内で一様（depth 1）なので、barrier より前の早期 return は分岐不一致にならない。
+kernel void gemm_tiled_strided_batched(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant Dims& dims [[buffer(3)]],
+    constant GemmStrides& st [[buffer(4)]],
+    constant GemmBatch& bb [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup float tile_a[TILE][TILE];
+    threadgroup float tile_b[TILE][TILE];
+    if (gid.z >= bb.batch_count) {
+        return;
+    }
+
+    uint z = bb.batch_base + gid.z;
+    size_t ni = (size_t)(z / bb.groups);
+    size_t gi = (size_t)(z % bb.groups);
+    device const float* a_z = a + ni * (size_t)bb.a_sn + gi * (size_t)bb.a_sg;
+    device const float* b_z = b + ni * (size_t)bb.b_sn + gi * (size_t)bb.b_sg;
+    device float* c_z = c + ni * (size_t)bb.c_sn + gi * (size_t)bb.c_sg;
+
+    uint m = dims.m, n = dims.n, k = dims.k;
+    uint row = gid.y, col = gid.x;
+    float acc = 0.0;
+
+    uint num_tiles = k / TILE + ((k % TILE != 0) ? 1u : 0u);
+    for (uint t = 0; t < num_tiles; t++) {
+        uint a_col = t * TILE + lid.x;
+        uint b_row = t * TILE + lid.y;
+
+        tile_a[lid.y][lid.x] = (row < m && a_col < k)
+            ? (st.trans_a != 0
+                   ? a_z[(size_t)a_col * (size_t)st.lda + (size_t)row]
+                   : a_z[(size_t)row * (size_t)st.lda + (size_t)a_col])
+            : 0.0;
+        tile_b[lid.y][lid.x] = (b_row < k && col < n)
+            ? (st.trans_b != 0
+                   ? b_z[(size_t)col * (size_t)st.ldb + (size_t)b_row]
+                   : b_z[(size_t)b_row * (size_t)st.ldb + (size_t)col])
+            : 0.0;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0; i < TILE; i++) {
+            acc = fma(tile_a[lid.y][i], tile_b[i][lid.x], acc);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row < m && col < n) {
+        c_z[(size_t)row * (size_t)n + (size_t)col] = acc;
     }
 }

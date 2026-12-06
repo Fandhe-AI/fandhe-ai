@@ -22,6 +22,9 @@ use fandhe_ai_tensor_core::DispatchFailureCell;
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
 use crate::error::MetalError;
+use crate::gemm_batch_model::{
+    BatchError, GemmBatch, MAX_BATCH_PER_DISPATCH, StridedBatchedGemmCall, batch_chunks,
+};
 use crate::half_buffer::MetalHalfBuffer;
 use crate::layout::{self, MatrixLayout, TransposePattern};
 use crate::pad::{pad_matrix, pad_matrix_f16, pad8, unpad_matrix, unpad_matrix_f16};
@@ -374,6 +377,8 @@ pub struct MetalGemm {
     /// 判断: `#include` を使わず全 GPU family で成立するため `Option` 化
     /// しない）。
     pipeline_tiled_bias_act: objc2::rc::Retained<MtlPipeline>,
+    /// `gemm_tiled_strided_batched`（イシュー #4892）。バッチ軸 `(n, g)` を grid の z に載せた bias・act なしの tiled GEMM。
+    pipeline_tiled_strided_batched: objc2::rc::Retained<MtlPipeline>,
     /// `gemm_simdgroup_tiled` のコンパイル済みライブラリ（`crate::pipeline::
     /// make_pipeline_with_constants` が構成キーごとにパイプラインを特殊化
     /// する際に再利用する。TASK-1.8f・#188）。
@@ -1382,6 +1387,8 @@ impl MetalGemm {
             pipeline::make_pipeline(ctx.device(), &library, "gemm_simdgroup_f16")?;
         let pipeline_tiled_bias_act =
             pipeline::make_pipeline(ctx.device(), &library, "gemm_tiled_bias_act")?;
+        let pipeline_tiled_strided_batched =
+            pipeline::make_pipeline(ctx.device(), &library, "gemm_tiled_strided_batched")?;
         // イシュー #1474: split-K パス 2（縮約）は function constant を
         // 持たない単一カーネルのため、`pipeline_tiled_bias_act` と同じく
         // ここで eager に 1 回だけ構築する（`Self::pipeline_for_tile*` の
@@ -1398,6 +1405,7 @@ impl MetalGemm {
             pipeline_simdgroup,
             pipeline_simdgroup_f16,
             pipeline_tiled_bias_act,
+            pipeline_tiled_strided_batched,
             library,
             tiled_cache: Mutex::new(HashMap::new()),
             tiled_f16_cache: Mutex::new(HashMap::new()),
@@ -3789,6 +3797,83 @@ impl MetalGemm {
         )
     }
 
+    /// `call.batch` の `count_n * groups` 個の GEMM（bias・act なし）を、バッチ軸を grid の z に載せて 1 dispatch で積む
+    /// （`gemm_tiled_strided_batched`。1 GEMM ごとの `encode_strided_bias_act_prepared_with_c_offset` と bit 一致）。
+    ///
+    /// - 前提: 全バッチの A・B・C 範囲が各バッファに収まり、C のバッチ領域が重ならない（encode 前に両端点で検査）。
+    /// - 分割: 総数が `MAX_BATCH_PER_DISPATCH` を超えるときだけ同一 encode 内で複数 dispatch に分ける。
+    /// - `token`: [`Self::encode_strided_bias_act_prepared_with_c_offset`] と同一契約。
+    pub(crate) fn encode_strided_batched_prepared_tracked(
+        &self,
+        ctx: &MetalContext,
+        a_buf: &MetalBuffer,
+        b_buf: &MetalBuffer,
+        c_buf: &MetalBuffer,
+        call: &StridedBatchedGemmCall,
+        token: Option<&DispatchFailureCell>,
+    ) -> Result<(), MetalError> {
+        let to_err = |e: BatchError| MetalError::InvalidElementwiseShape { detail: e.0 };
+        let bs = call.batch;
+        if bs.count_n == 0 || bs.groups == 0 || call.m == 0 || call.n == 0 {
+            return Ok(());
+        }
+        bs.check(call.m, call.n).map_err(to_err)?;
+        let count = bs.count().map_err(to_err)?;
+        let (da, db, dc) = bs.last_deltas().map_err(to_err)?;
+        let add = |x: usize, y: usize| x.checked_add(y).ok_or(MetalError::DimProductOverflow);
+        // stride は非負なので、先頭と末尾のバッチの両方が範囲内なら全バッチが範囲内。
+        let (dims, strides) = validate_strided_dims_impl(
+            a_buf.len(),
+            call.a_offset,
+            call.a_layout,
+            b_buf.len(),
+            call.b_offset,
+            call.b_layout,
+            c_buf.len(),
+            Some(call.c_offset),
+            call.m,
+            call.n,
+            call.k,
+        )?;
+        validate_strided_dims_impl(
+            a_buf.len(),
+            add(call.a_offset, da)?,
+            call.a_layout,
+            b_buf.len(),
+            add(call.b_offset, db)?,
+            call.b_layout,
+            c_buf.len(),
+            Some(add(call.c_offset, dc)?),
+            call.m,
+            call.n,
+            call.k,
+        )?;
+        let chunks = batch_chunks(count, MAX_BATCH_PER_DISPATCH)
+            .into_iter()
+            .map(|(base, len)| bs.gemm_batch(base, len).map_err(to_err))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        ctx.encode(
+            "gemm_strided_batched",
+            &[a_buf.raw(), b_buf.raw(), c_buf.raw()],
+            token,
+            |encoder| {
+                for batch in &chunks {
+                    encode_dispatch_tiled_strided_batched(
+                        encoder,
+                        &self.pipeline_tiled_strided_batched,
+                        (a_buf, call.a_offset),
+                        (b_buf, call.b_offset),
+                        (c_buf, call.c_offset),
+                        dims,
+                        strides,
+                        *batch,
+                    );
+                }
+            },
+        )
+    }
+
     /// [`Self::encode_strided_bias_act_prepared`]／[`Self::
     /// encode_strided_bias_act_prepared_with_c_offset`] の共有本体
     /// （イシュー #1555。二重化を避けるための切り出し）。`c_offset` が
@@ -5052,6 +5137,63 @@ fn encode_dispatch(
         width: grid_w,
         height: grid_h,
         depth: 1,
+    };
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
+}
+
+/// `gemm_tiled_strided_batched` のパイプライン設定・バッファ結線（0〜2）・`Dims`（3）・`GemmStrides`（4）・
+/// `GemmBatch`（5）の `setBytes`・dispatch（grid z = `batch.batch_count`）。範囲検査は
+/// [`MetalGemm::encode_strided_batched_prepared_tracked`] が済ませている。
+#[allow(clippy::too_many_arguments)]
+fn encode_dispatch_tiled_strided_batched(
+    encoder: &objc2::runtime::ProtocolObject<dyn MTLComputeCommandEncoder>,
+    pipeline: &MtlPipeline,
+    a: (&MetalBuffer, usize),
+    b: (&MetalBuffer, usize),
+    c: (&MetalBuffer, usize),
+    dims: Dims,
+    strides: GemmStrides,
+    batch: GemmBatch,
+) {
+    encoder.setComputePipelineState(pipeline);
+    let byte = |off: usize| off * std::mem::size_of::<f32>();
+
+    // SAFETY: FFI 境界（`encode_dispatch_bias_act` と同じ契約）。各バッファは `ctx.encode` の `resources` として
+    // `Batch::in_flight` が GPU 完了まで retain する。base offset と全バッチの範囲は呼び出し元が
+    // `validate_strided_dims_impl` を先頭・末尾のバッチで通して検査済み。
+    unsafe {
+        encoder.setBuffer_offset_atIndex(Some(a.0.raw()), byte(a.1), 0);
+        encoder.setBuffer_offset_atIndex(Some(b.0.raw()), byte(b.1), 1);
+        encoder.setBuffer_offset_atIndex(Some(c.0.raw()), byte(c.1), 2);
+    }
+    // SAFETY: `setBytes` は値を即時複製する。型・バイト数は `gemm.metal` の `Dims`・`GemmStrides`・`GemmBatch`
+    // （repr(C) で一致。レイアウトは単体テストで固定）。
+    unsafe {
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&dims).cast(),
+            std::mem::size_of::<Dims>(),
+            3,
+        );
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&strides).cast(),
+            std::mem::size_of::<GemmStrides>(),
+            4,
+        );
+        encoder.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&batch).cast(),
+            std::mem::size_of::<GemmBatch>(),
+            5,
+        );
+    }
+    let threads_per_tg = MTLSize {
+        width: THREADGROUP_SIDE,
+        height: THREADGROUP_SIDE,
+        depth: 1,
+    };
+    let threadgroups = MTLSize {
+        width: (dims.n as usize).div_ceil(THREADGROUP_SIDE),
+        height: (dims.m as usize).div_ceil(THREADGROUP_SIDE),
+        depth: batch.batch_count as usize,
     };
     encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
 }
