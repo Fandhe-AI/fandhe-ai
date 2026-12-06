@@ -2774,6 +2774,27 @@ impl MetalBackendOps {
 
         ic.encode_im2col_resident_tracked(&ctx, in_buf, &col, &plan.dims, token)
             .map_err(launch)?;
+        // bias あり: `(n, g)` の NN を行方向 bias 融合のバッチ 1 dispatch で積む（積めない形状は下の
+        // `(n, co)` ごとのループへ落とす。数値は同一）。
+        if let (Some(bb), Some(bias_buf)) = (plan.bias_batch(), b_buf) {
+            return gemm
+                .encode_strided_batched_bias_prepared_tracked(
+                    &ctx,
+                    w_buf,
+                    &col,
+                    out_buf,
+                    &bb.gemm,
+                    crate::gemm::BatchedBias {
+                        buf: bias_buf,
+                        offset: bb.bias_offset,
+                        sg: bb.bias_sg,
+                        act_relu: plan.act_relu,
+                    },
+                    Some(token),
+                )
+                .map_err(launch)
+                .map(|()| out_dev_buf);
+        }
         for i in 0..plan.call_count() {
             let call = plan.call(i);
             // bias なしは A = weight・B = col、bias ありは A = col・B = weight（TN）。
@@ -5225,6 +5246,12 @@ impl BackendOps for MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
         self.conv2d_backward_input_device_impl(weight, g, input_shape, params, token)
+    }
+
+    /// tape の `Op::Conv2d` 順伝播を常駐 forward へ回すか。既定 OFF（#4917・設計
+    /// `docs/metal-conv-backward-tape-resident-design.md` §15。既定の切替は #4918）。
+    fn conv2d_forward_prefers_resident(&self) -> bool {
+        crate::conv_forward_resident_runtime::conv_forward_resident_enabled()
     }
 
     /// tape の `Op::Conv2d` VJP を常駐 backward へ回す（完了待ち 4 回 → 1 回。設計

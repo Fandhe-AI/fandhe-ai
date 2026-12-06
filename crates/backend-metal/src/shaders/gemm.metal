@@ -3427,7 +3427,10 @@ kernel void gemm_tiled_strided_batched(
 // `fma(a, b, acc)` を kk 昇順に積む（split-K・simdgroup MMA・fast-math は使わない）。変えるのは
 // 出力の割り当てと協調ロードの担当だけ。範囲外とパディングは A・B の両方を 0 埋めし（`0 * inf` 回避）、
 // ストアは `row < m && col < n` の出力だけ書く（REQ-8）。tile 配列は `RB_TILE_ELEMS` 要素以上を渡す。
-template <uint R>
+// ROW_BIAS=true（イシュー #4917）は書き込み直前に行方向 bias `bias[gi * bias_sg + row]` を 1 回足し、`act == 1` で
+// ReLU する epilogue を足す（累積部は不変。`acc + bias` は tape の broadcast `add` と同じ f32 加算 1 回）。bias の
+// 添字が `bias_len` を超える出力は書かない（REQ-8。ホスト検査で到達しない防御）。ROW_BIAS=false の生成コードは不変。
+template <uint R, bool ROW_BIAS>
 static inline void gemm_rb_body(
     device const float* a,
     device const float* b,
@@ -3438,7 +3441,11 @@ static inline void gemm_rb_body(
     uint3 tgid,
     uint3 lid,
     threadgroup float* tile_a,
-    threadgroup float* tile_b
+    threadgroup float* tile_b,
+    device const float* bias,
+    uint bias_sg,
+    uint bias_len,
+    uint act
 ) {
     const uint BLK = 16u * R;
     uint z = bb.batch_base + tgid.z;
@@ -3510,7 +3517,18 @@ static inline void gemm_rb_body(
         for (uint j = 0; j < R; j++) {
             size_t col = col0 + (size_t)lid.x + (size_t)(16u * j);
             if (row < (size_t)m && col < (size_t)n) {
-                c_z[row * (size_t)n + col] = acc[i][j];
+                float v = acc[i][j];
+                if (ROW_BIAS) {
+                    size_t bi = gi * (size_t)bias_sg + row;
+                    if (bi >= (size_t)bias_len) {
+                        continue;
+                    }
+                    v += bias[bi];
+                    if (act == 1u) {
+                        v = v > 0.0f ? v : 0.0f;
+                    }
+                }
+                c_z[row * (size_t)n + col] = v;
             }
         }
     }
@@ -3532,7 +3550,7 @@ kernel void gemm_tiled_strided_batched_rb4(
     if (tgid.z >= bb.batch_count) {
         return;
     }
-    gemm_rb_body<4>(a, b, c, dims, st, bb, tgid, lid, tile_a, tile_b);
+    gemm_rb_body<4, false>(a, b, c, dims, st, bb, tgid, lid, tile_a, tile_b, a, 0u, 0u, 0u);
 }
 
 // 出力タイル 32×32（1 スレッド 2×2）。
@@ -3551,5 +3569,120 @@ kernel void gemm_tiled_strided_batched_rb2(
     if (tgid.z >= bb.batch_count) {
         return;
     }
-    gemm_rb_body<2>(a, b, c, dims, st, bb, tgid, lid, tile_a, tile_b);
+    gemm_rb_body<2, false>(a, b, c, dims, st, bb, tgid, lid, tile_a, tile_b, a, 0u, 0u, 0u);
+}
+
+// イシュー #4917: 上記バッチ版に行方向 bias（`bias[gi * bias_sg + row]`）と任意の ReLU を融合したもの。
+// 累積部は各バッチ版と同一で、`gemm_tiled_bias_act`（bias あり）と bit 一致する。bias の添字が `bias_len` を
+// 超える出力は書かない（REQ-8）。
+kernel void gemm_tiled_strided_batched_bias(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant Dims& dims [[buffer(3)]],
+    constant GemmStrides& st [[buffer(4)]],
+    constant GemmBatch& bb [[buffer(5)]],
+    device const float* bias [[buffer(6)]],
+    constant uint& bias_sg [[buffer(7)]],
+    constant uint& bias_len [[buffer(8)]],
+    constant uint& act [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup float tile_a[TILE][TILE];
+    threadgroup float tile_b[TILE][TILE];
+    if (gid.z >= bb.batch_count) {
+        return;
+    }
+
+    uint z = bb.batch_base + gid.z;
+    size_t ni = (size_t)(z / bb.groups);
+    size_t gi = (size_t)(z % bb.groups);
+    device const float* a_z = a + ni * (size_t)bb.a_sn + gi * (size_t)bb.a_sg;
+    device const float* b_z = b + ni * (size_t)bb.b_sn + gi * (size_t)bb.b_sg;
+    device float* c_z = c + ni * (size_t)bb.c_sn + gi * (size_t)bb.c_sg;
+
+    uint m = dims.m, n = dims.n, k = dims.k;
+    uint row = gid.y, col = gid.x;
+    float acc = 0.0;
+
+    uint num_tiles = k / TILE + ((k % TILE != 0) ? 1u : 0u);
+    for (uint t = 0; t < num_tiles; t++) {
+        uint a_col = t * TILE + lid.x;
+        uint b_row = t * TILE + lid.y;
+
+        tile_a[lid.y][lid.x] = (row < m && a_col < k)
+            ? (st.trans_a != 0
+                   ? a_z[(size_t)a_col * (size_t)st.lda + (size_t)row]
+                   : a_z[(size_t)row * (size_t)st.lda + (size_t)a_col])
+            : 0.0;
+        tile_b[lid.y][lid.x] = (b_row < k && col < n)
+            ? (st.trans_b != 0
+                   ? b_z[(size_t)col * (size_t)st.ldb + (size_t)b_row]
+                   : b_z[(size_t)b_row * (size_t)st.ldb + (size_t)col])
+            : 0.0;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0; i < TILE; i++) {
+            acc = fma(tile_a[lid.y][i], tile_b[i][lid.x], acc);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row < m && col < n) {
+        size_t bi = gi * (size_t)bias_sg + (size_t)row;
+        if (bi < (size_t)bias_len) {
+            float v = acc + bias[bi];
+            if (act == 1u) {
+                v = v > 0.0f ? v : 0.0f;
+            }
+            c_z[(size_t)row * (size_t)n + (size_t)col] = v;
+        }
+    }
+}
+
+kernel void gemm_tiled_strided_batched_bias_rb2(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant Dims& dims [[buffer(3)]],
+    constant GemmStrides& st [[buffer(4)]],
+    constant GemmBatch& bb [[buffer(5)]],
+    device const float* bias [[buffer(6)]],
+    constant uint& bias_sg [[buffer(7)]],
+    constant uint& bias_len [[buffer(8)]],
+    constant uint& act [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup float tile_a[32 * 16];
+    threadgroup float tile_b[16 * 32];
+    if (tgid.z >= bb.batch_count) {
+        return;
+    }
+    gemm_rb_body<2, true>(a, b, c, dims, st, bb, tgid, lid, tile_a, tile_b, bias, bias_sg, bias_len, act);
+}
+
+kernel void gemm_tiled_strided_batched_bias_rb4(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant Dims& dims [[buffer(3)]],
+    constant GemmStrides& st [[buffer(4)]],
+    constant GemmBatch& bb [[buffer(5)]],
+    device const float* bias [[buffer(6)]],
+    constant uint& bias_sg [[buffer(7)]],
+    constant uint& bias_len [[buffer(8)]],
+    constant uint& act [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup float tile_a[64 * 16];
+    threadgroup float tile_b[16 * 64];
+    if (tgid.z >= bb.batch_count) {
+        return;
+    }
+    gemm_rb_body<4, true>(a, b, c, dims, st, bb, tgid, lid, tile_a, tile_b, bias, bias_sg, bias_len, act);
 }
