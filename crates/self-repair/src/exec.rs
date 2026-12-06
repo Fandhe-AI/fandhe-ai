@@ -28,6 +28,15 @@ use crate::isolation::ExecIsolation;
 /// v1 `guardrail/src/exec.rs` と同一の上限値を踏襲する。
 const MAX_CAPTURED_LOG_BYTES: usize = 256 * 1024;
 
+/// diff シグナルが baseline のファイル内容（`git show <commit>:<file>`）を
+/// 読む経路専用の取り込み上限（4 MiB）。
+///
+/// ログ用の [`MAX_CAPTURED_LOG_BYTES`] では `autodiff/src/var.rs`（約 428 KB）等の
+/// 実ソースが切り詰められ、fail-closed 拒否で自己修復ループが完走しない（#4885）。
+/// 取り込んだ内容は公開シグネチャの抽出にのみ使い、ログ・`LoopReport`・エラー
+/// メッセージへは流さない。超過時は部分解析せず拒否する（呼び出し側の契約）。
+pub(crate) const MAX_BASELINE_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 /// ログを上限超過で切り詰めた際に先頭へ付与するマーカー。
 const TRUNCATED_LOG_PREFIX: &str = "...(truncated)...\n";
 
@@ -72,7 +81,18 @@ impl CommandOutput {
     /// `SystemCommandRunner::run`（本番経路）と `verify_gates.rs` の
     /// `CommandRunner` テストダブル（スクリプト化したログを構築する
     /// ユニットテスト）の双方から呼べるよう `pub(crate)` とする。
+    #[cfg(test)]
     pub(crate) fn from_captured(success: bool, combined: Vec<u8>) -> Self {
+        Self::from_captured_with_limit(success, combined, MAX_CAPTURED_LOG_BYTES)
+    }
+
+    /// [`CommandOutput::from_captured`] の上限指定版。`max_bytes` 超過時は
+    /// 先頭側を切り詰めて `truncated()` を真にする。
+    pub(crate) fn from_captured_with_limit(
+        success: bool,
+        combined: Vec<u8>,
+        max_bytes: usize,
+    ) -> Self {
         // `combined` はプロセス出力の生バイト列であり、必ずしも UTF-8 として
         // 妥当とは限らない。不正なバイト列を含む場合、上限適用前（バイト列の
         // 段階）で切り詰めてから `String::from_utf8_lossy` を呼ぶと、不正な
@@ -82,13 +102,13 @@ impl CommandOutput {
         // 先に lossy 変換して妥当な UTF-8 文字列に正規化してから、文字列側
         // （`char_indices` による文字境界）で上限を適用する。
         let decoded = String::from_utf8_lossy(&combined).into_owned();
-        let (log_tail, truncated) = if decoded.len() <= MAX_CAPTURED_LOG_BYTES {
+        let (log_tail, truncated) = if decoded.len() <= max_bytes {
             (decoded, false)
         } else {
             // 末尾 MAX_CAPTURED_LOG_BYTES 相当を残す。`decoded` は既に妥当な
             // UTF-8 文字列なので `char_indices` で文字境界を安全に走査できる
             // （バイト列時点でのバイトパターン判定は不要）。
-            let cut = decoded.len() - MAX_CAPTURED_LOG_BYTES;
+            let cut = decoded.len() - max_bytes;
             let boundary = decoded
                 .char_indices()
                 .map(|(index, _)| index)
@@ -121,6 +141,24 @@ pub trait CommandRunner {
     /// spawn 失敗を `SelfRepairError::Verification` として伝播し、
     /// ゲート不合格〈`Ok`〉と区別する契約と対応する）。
     fn run(&self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, ExecError>;
+
+    /// [`CommandRunner::run`] と同じ起動で、出力の取り込み上限だけを
+    /// `max_bytes` に差し替える。
+    ///
+    /// 既定実装は上限を無視して `run`（256 KiB 上限）へ委譲する。上限が
+    /// 小さくなる方向（fail-closed 側）にしか働かないため、テストダブル等の
+    /// 既存実装は何も変えずに済む。上限を実際に広げるのは
+    /// [`SystemCommandRunner`] のみ。
+    fn run_with_capture_limit(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        max_bytes: usize,
+    ) -> Result<CommandOutput, ExecError> {
+        let _ = max_bytes;
+        self.run(program, args, cwd)
+    }
 }
 
 /// [`CommandRunner::run`] の spawn 失敗を表す内部エラー型。
@@ -202,6 +240,16 @@ impl Default for SystemCommandRunner {
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, ExecError> {
+        self.run_with_capture_limit(program, args, cwd, MAX_CAPTURED_LOG_BYTES)
+    }
+
+    fn run_with_capture_limit(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        max_bytes: usize,
+    ) -> Result<CommandOutput, ExecError> {
         // `isolation` が設定されている場合のみ、ネットワーク隔離が有効なら
         // argv を `unshare` ラップへ差し替える（`Inherit` の場合は no-op で
         // 元の `program`/`args` のまま。`isolation.rs::ExecIsolation::
@@ -234,9 +282,10 @@ impl CommandRunner for SystemCommandRunner {
             })?;
             let mut combined = output.stdout;
             combined.extend_from_slice(&output.stderr);
-            return Ok(CommandOutput::from_captured(
+            return Ok(CommandOutput::from_captured_with_limit(
                 output.status.success(),
                 combined,
+                max_bytes,
             ));
         }
 
@@ -276,9 +325,10 @@ impl CommandRunner for SystemCommandRunner {
         let mut combined = output.stdout;
         combined.extend_from_slice(&output.stderr);
 
-        Ok(CommandOutput::from_captured(
+        Ok(CommandOutput::from_captured_with_limit(
             output.status.success(),
             combined,
+            max_bytes,
         ))
     }
 }
@@ -340,6 +390,72 @@ mod tests {
             output.log_tail().len()
         );
         assert!(output.log_tail().ends_with("tail-marker"));
+    }
+
+    #[test]
+    fn from_captured_with_limit_accepts_content_between_default_and_dedicated_limit() {
+        let bytes = vec![b'a'; MAX_CAPTURED_LOG_BYTES + 1024];
+        let default = CommandOutput::from_captured(true, bytes.clone());
+        assert!(default.truncated(), "通常上限（256 KiB）では切り詰めのはず");
+        let dedicated =
+            CommandOutput::from_captured_with_limit(true, bytes.clone(), MAX_BASELINE_FILE_BYTES);
+        assert!(!dedicated.truncated());
+        assert_eq!(dedicated.log_tail().len(), bytes.len());
+    }
+
+    #[test]
+    fn from_captured_with_limit_truncates_over_dedicated_limit() {
+        let bytes = vec![b'a'; MAX_BASELINE_FILE_BYTES + 1];
+        let output = CommandOutput::from_captured_with_limit(true, bytes, MAX_BASELINE_FILE_BYTES);
+        assert!(
+            output.truncated(),
+            "専用上限超過は fail-closed 判定できるはず"
+        );
+    }
+
+    #[test]
+    fn default_run_with_capture_limit_delegates_to_run() {
+        struct Fixed;
+        impl CommandRunner for Fixed {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _cwd: &Path,
+            ) -> Result<CommandOutput, ExecError> {
+                Ok(CommandOutput::from_captured(
+                    true,
+                    vec![b'a'; MAX_CAPTURED_LOG_BYTES + 1],
+                ))
+            }
+        }
+        let cwd = std::env::current_dir().expect("current_dir");
+        let output = Fixed
+            .run_with_capture_limit("x", &[], &cwd, MAX_BASELINE_FILE_BYTES)
+            .expect("ok");
+        assert!(output.truncated(), "既定実装は run の 256 KiB 上限のまま");
+    }
+
+    #[test]
+    fn system_runner_dedicated_limit_reads_large_output_but_run_truncates() {
+        let runner = SystemCommandRunner::new();
+        let cwd = std::env::current_dir().expect("current_dir");
+        // 512 KiB を stdout へ出す（256 KiB 超・専用上限以下）。
+        let script = "head -c 524288 /dev/zero | tr '\\0' a";
+        let normal = runner.run("sh", &["-c", script], &cwd).expect("spawn");
+        assert!(
+            normal.truncated(),
+            "通常の run は 256 KiB で切り詰め（不変）"
+        );
+        let dedicated = runner
+            .run_with_capture_limit("sh", &["-c", script], &cwd, MAX_BASELINE_FILE_BYTES)
+            .expect("spawn");
+        assert!(!dedicated.truncated());
+        assert_eq!(dedicated.log_tail().len(), 524_288);
+        let over = runner
+            .run_with_capture_limit("sh", &["-c", script], &cwd, 100 * 1024)
+            .expect("spawn");
+        assert!(over.truncated(), "指定上限超過は拒否可能な形で報告される");
     }
 
     #[test]

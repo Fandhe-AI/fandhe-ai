@@ -1145,6 +1145,9 @@ pub(crate) enum Op {
     /// 対応メソッドがあるため非融合対象（`push_eager` で常に実体化。`Op::Gather` と同型）・checkpoint 非適格
     /// （`is_checkpoint_eligible` 参照）。
     ///
+    /// forward は 1 次元 ids で `BackendOps::embedding_forward`（行コピーの専用経路・#4897）を優先し、
+    /// `Unsupported` のときだけ gather へ落とす（`create_graph` の再生は常に gather）。
+    ///
     /// ノード shape は常に `[N, D]`（`N = index.numel()`。1-D ids 以外は `Var::embedding` が
     /// `ids.shape() ++ [D]` へ別途 `Var::reshape` する。`Op::Reshape` が別ノードとして記録されるため、
     /// 本 `Op` 自身は `[N, D]` の外を扱わない）。

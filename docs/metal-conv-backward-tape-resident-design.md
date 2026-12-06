@@ -119,7 +119,7 @@
 
 | operand | 再利用できない理由 |
 |---|---|
-| 入力 x | Metal は `BackendOps::conv2d` を持たず、`Var::conv2d` は `conv2d_with_fallback`（`crates/autodiff/src/grad.rs`）で host の `im2col` → `gemm_batched` へ落ちる。`MetalIm2col::run_im2col_f32`（`crates/backend-metal/src/im2col.rs`）の `input_buf` は関数内ローカルで、host `Vec` を返して破棄される |
+| 入力 x | Metal は `BackendOps::conv2d` を持たず、`Var::conv2d` は（§9 の能力ゲートが `false` の間）`conv2d_with_fallback`（`crates/autodiff/src/grad.rs`）で host の `im2col` → `gemm_batched` へ落ちる。`MetalIm2col::run_im2col_f32`（`crates/backend-metal/src/im2col.rs`）の `input_buf` は関数内ローカルで、host `Vec` を返して破棄される |
 | 重み w | `gemm_batched` の重み行列も host API の内部で都合 upload され、返却時に破棄される。`DeviceParamStore` の常駐重みは `Op::ResidentLeaf`／`Op::LinearResident` 専用で、`Op::Conv2d` の weight は host の通常葉 |
 | 上流 g | 下流の VJP が host で作る値で、順伝播に対応物が無い |
 
@@ -199,7 +199,16 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
 - F1 は `linear_forward_device` の小形状で、dispatch の中身が conv 逆伝播と異なる。
 - 縮約段の内訳（dW 側と db 側）は未取得。M4 Max は測定していない。
 
-## 9. dX・dW の GEMM をバッチ軸 1 dispatch にまとめる（#4892）
+## 9. 順伝播の tape 結線（#4894）
+
+- 経路: `Var::conv2d` は先に `conv_forward_resident::conv2d_forward_resident`（`crates/autodiff/src/conv_forward_resident.rs`）を試す。能力ゲート `BackendOps::conv2d_forward_prefers_resident` が `true` のとき、`conv2d_forward_device_tracked`（`Activation::None`）と `download` 1 回で値を得る。`false`・encode 前の未対応（`Unsupported` を含む）は従来の `conv2d_with_fallback` へ戻る。encode 後の失敗はエラーで返し、ホストへ落とさない。
+- 既定は全バックエンド `false`。**Metal もこの段では `false` のまま**（下記の理由）。
+- 検証: CPU で `conv2d_forward_resident_unchecked` を Tape と bit 比較（`crates/backend-cpu/tests/conv2d_forward_resident_parity.rs`。特殊値・非 contiguous・conv1d 形を含む）。ゲート `true` のモックで forward 1 回・読み戻し 1 回・合成へ落ちないことを確認。
+- Metal を有効にしない理由（未検証・要 A/B）: bias あり経路は `(n, co)` ごとに `n = 1` の GEMM を積み、C3 形（N=64・Cout=128）で 1 層 8,192 dispatch（`conv_forward_model.rs` の `call_count`）。合成の `gemm_batched` は N·G = 64 回。auto flush は commit のみで待たないためホストの同期点は 1 回だが、固定費は §8.3 の床から外挿すると現行順伝播と同オーダーになりうる（推定）。常駐のほうが遅い可能性がある。
+- 有効化の規則（計測前に確定）: Mac mini で C3 形（N=64・Cin=64・Cout=128・L=256・k=3/5/7・bias あり）の conv1d 順伝播を、C0（現行合成）と A（常駐・bias 融合）で warmup 10・計測 60・5 round の中央値の中央値で比べ、A が 3 つの k すべてで速く bit 一致のときだけ `MetalBackendOps::conv2d_forward_prefers_resident` を `true` にする。A が遅く、bias を別加算する案（B）だけ速い場合は所有者へ戻す。
+- 本 PR では Mac mini の実測・Metal 実機テストは未実施（未検証）。受け入れ条件のうち Metal の完了待ち 1 回・時間の記録は未達で、後続で上記規則に従って測る。
+
+## 10. dX・dW の GEMM をバッチ軸 1 dispatch にまとめる（#4892）
 
 - 背景: §8 の段別実測で dW GEMM・dX GEMM は `(n, g)` ごとの 64 dispatch（C3: N=64・G=1）で、gpu_busy の 2 番目に大きい段だった。1 dispatch あたりの仕事が小さい。
 - 実装: 新カーネル `gemm_tiled_strided_batched`（`shaders/gemm.metal`）が `z = n * groups + g` を grid の z に載せ、A・B・C の offset を `n * *_sn + g * *_sg` で進める。K 方向の `fma` 順・手動境界チェック・転置分岐は `gemm_tiled_bias_act` と同一で、GEMM ごとの dispatch と bit 一致する（bias・act なし）。split-K の `tgid.z` とは別カーネル・別構造体（`GemmBatch`）で混ぜない。
