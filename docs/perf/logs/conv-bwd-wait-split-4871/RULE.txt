@@ -1,0 +1,52 @@
+イシュー #4871 事前登録規則: Mac mini の Metal 常駐 conv 逆伝播の「最後の読み戻し待ち」の分解
+固定日時: 2026-12-06（計測前に固定。以後、閾値・区間定義・振り分け規則を事後に変えない。変更は別名の規則を計測前に登録する）
+
+[目的]
+  docs/perf/train-c3-step-breakdown.md §14.3 の「conv 逆伝播の常駐経路の download_many の待ち 1 回（メインスレッドの約 51 ms）」を、
+  GPU 計算・起動と同期の固定費・転送・段別に分け、第 2 段以降の候補（案 2 一括 API・dispatch の一括化／削減・カーネル別改善）の
+  優先順を測定値で決める。計測と記録だけを行い、本番経路・tolerance・baseline・閾値は変えない。
+
+[対象]
+  - 機体: Mac mini のみ（sysctl machdep.cpu.brand_string が "Apple M4" に完全一致）。M4 Max は使わない。
+  - 形状（C3）: N=64・Cin=64・Cout=128・L=256 の conv1d を conv2d の H=1 で表す。stride 1・pad k/2・dilation 1・groups 1・bias あり。
+    k ∈ {3, 5, 7}。入力は Xorshift64Star（シード 0x4871+k）で決定的に生成する。
+  - 診断: crates/backend-metal の conv_backward_wait_diag_tests_4871（#[ignore]・cfg(test)）。warmup 10・計測 60。
+
+[腕]
+  W0: 本番 conv2d_backward_resident_unchecked の wall。wait_until_completed の差分が毎反復ちょうど 1（hard）。
+  W1: 同じ部品列の再現。区間 upload / encode_w / encode_x / commit_wait / readout(download_many) / host_post(Tensor 化)。
+      gpu_busy = 同期で得たバッチの (End-Start) の和。host_fixed = commit_wait - gpu_busy。バッチ数・dispatch 数・ラベル別件数。
+  W2: encode 列を 6 段（im2col_x / dw_gemm / im2col_g_transpose / bias_dw_reduce / dx_gemm / col2im）に分け、段ごとに同期する。
+      段ごとに encode / commit_wait / gpu_busy / host_fixed / dispatch 数。
+  F0: 小 dispatch 1 個、F1: W1 と同じ dispatch 数の小 dispatch（深さ上限 255）を積んで 1 回待つ。固定費の床。
+  W0 の wait_total 相当 = W1 の commit_wait + readout。
+
+[ラウンド・ゲート]
+  5 round 固定（各 round は別プロセス・k 別テスト）。奇数 round は腕を W0→W1→W2、偶数 round は逆順（CONVBWD_4871_REVERSE=1）。
+  各 round の前後に scripts/bench/framework-compare/ps_gate_c3_4833.sh を通す。ほかのジョブに当たったら止めず kill せず、
+  中断して「未計測」と報告する。展開先は .noindex ディレクトリ。mds_stores・mdworker_shared が 5% 未満になってから計時する（上限 20 分）。
+  代表値 = 5 round の中央値の中央値。min-max を併記。
+
+[hard 条件（外れたら判定不能として記録し所有者へ報告）]
+  1. 機体同定・.rev-stamp（1 行目=HEAD・2 行目 dirty=0）・追跡ファイルの差分なし。
+  2. W0 の wait の差分が毎反復 1。
+  3. すべての kernel_gpu_secs が Some（欠落は診断が panic）。
+  4. W1・W2 の dX・dW・db が W0 と to_bits 完全一致（NaN はクラス一致）・出力は有限。
+  5. 5 round すべてで ps ゲート通過・全行が揃う。
+  6. W1 のバッチ数が 1（2 以上は autoflush として解釈不能に倒す。規則 5）。
+
+[振り分け（事前固定。記録上の分類規則であり tolerance・判定閾値ではない）]
+  k ごとに 5 round の代表値で判定し、k 別に書く。
+  1. host_fixed / commit_wait >= 0.5 かつ F1 の commit_wait が W1 の host_fixed の 50% 以上（dispatch 数に比例する固定費が大きい）:
+     「dispatch の一括化・削減」を最優先。
+  2. gpu_busy / commit_wait >= 0.5 かつ W2 の 1 段が Σ gpu_busy(段) の 40% 以上: 「その段のカーネル改善」を最優先（段名で特定）。
+  3. (upload + readout + host_post) / W1 wall >= 0.30: 「案 2（一括 API）または転送の削減」を最優先。
+  4. どれにも当たらない・複数に当たる: 比の大きい順に併記し「単独の支配項なし」と書く。
+  5. W1 のバッチが分かれた、または k=3/5/7 の W0 wall の和が 51 ms の 50% 未満: 「実 step の待ちには他の仕事が混ざる。
+     孤立実行は下限」と明記し、優先順は参考扱いにする。この混入分の分離は本件の範囲外。
+  突き合わせ: k=3/5/7 の W0 wall の和を §14.2 の 58.1 ms（k 別 16.0/19.4/22.7 ms）・§14.3 の約 51 ms と並べる。
+
+[限界]
+  1 機体（Mac mini M4）・孤立実行（実 step の同居ジョブを再現しない）・W2 は段ごとに同期するためキャッシュ・オーバーラップが
+  実運用と異なる（段の和と一括の差は記録のみ）・F1 は linear_forward_device の小形状で dispatch の中身が異なる。
+  取れない項目は「未取得」と書く。測定結果を受けた実装変更・M4 Max の測定は対象外。
