@@ -254,3 +254,12 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
 - 数値契約: tolerance・baseline・判定式・soft-f64 縮約は不変。
 - 未検証: Mac 実機での bit 一致（`gemm_strided_batched_real_device_tests_4892`・既存の `conv2d_backward_resident_real_device`）と、dW・dX GEMM の GPU 時間の変化の実測は未実施。実測は事前登録規則を先にコミットしてから行う。
 - 申し送り: #4893（`gemm_tiled_bias_act` のレジスタブロッキング）の変更は、本カーネルには自動では波及しない。同じ変更が要る。
+
+## 11. db のホスト移設（#4890）
+
+- 変更: 常駐経路は weight 部品を `(0, None)` で呼び、db を GPU に積まない（転置 im2col(g) と縮約カーネルの db 側が消える）。db は token 確認後に上流勾配から `bias_grad_channels_f64`（`(n, p)` 昇順の f64 逐次和・最後に 1 回 `f32`）で作る。
+- 数値契約: tolerance・baseline・soft-f64 の bit 一致契約は不変。合成経路と同じ核なので CPU tape と bit 一致し、従来の GPU 縮約とも bit 一致する（NaN はクラス一致）。
+- テスト: `crates/backend-cpu/tests/conv2d_backward_resident_parity.rs`（offsets が `(0, None)` であること・従来 db 経路との bit 一致・`-0.0`・非 contiguous 上流）。
+- 実測: Mac mini の W0 wall 比較と Metal 実機テストは**未計測・未検証**（本ブランチは Linux でのみ検証）。§9 の見込みは単一スレッドで約 9 ms/conv の短縮。
+- 見送り: ホスト db の並列化、明示 flush による GPU との重ね合わせ、`train_chain` の db、dW 縮約の高速化（#4891）。
+- なお §2・§4 の db 行は、常駐経路ではホスト縮約に読み替える（`train_chain` は GPU の db を使い続ける）。

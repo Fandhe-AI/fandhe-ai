@@ -177,7 +177,7 @@ fn cpu_gate_is_off_and_unsupported_inputs_fall_back() {
 }
 
 #[test]
-fn resident_dw_db_share_one_readback_without_copy() {
+fn resident_db_from_host_and_dw_independent_of_bias() {
     let c = &CASES[1];
     let x = Tensor::new(fill(1, c.x_shape().iter().product()), &c.x_shape()).unwrap();
     let w = Tensor::new(fill(2, c.w_shape().iter().product()), &c.w_shape()).unwrap();
@@ -189,13 +189,6 @@ fn resident_dw_db_share_one_readback_without_copy() {
     let db = db.expect("bias あり");
     assert_eq!(dw.shape(), &c.w_shape()[..]);
     assert_eq!(db.shape(), &[c.cout][..]);
-    let dw_ptr = dw.as_slice().unwrap().as_ptr();
-    let db_ptr = db.as_slice().unwrap().as_ptr();
-    assert_eq!(
-        dw_ptr.wrapping_add(dw.numel()),
-        db_ptr,
-        "同一バッファの連続領域"
-    );
 
     let (_, dw2, db2) = conv2d_backward_resident_unchecked(&ops, &x, &w, &g, &c.params(), false)
         .unwrap()
@@ -208,14 +201,109 @@ fn resident_dw_db_share_one_readback_without_copy() {
     );
 }
 
+/// 従来の db 経路（device 部品へ `(0, Some(w_numel))`）と常駐経路の db が bit 一致する。
+fn legacy_gpu_style_db(c: &Case, x: &[f32], w: &[f32], g: &[f32]) -> Vec<f32> {
+    use fandhe_ai_tensor_core::{DeviceBufferView, DispatchFailureCell};
+    let ops = CpuBackendOps::new();
+    let mem = ops.memory_ops().unwrap();
+    let xt = Tensor::new(x.to_vec(), &c.x_shape()).unwrap();
+    let gt = Tensor::new(g.to_vec(), &c.g_shape()).unwrap();
+    let (xd, gd) = (mem.upload(&xt).unwrap(), mem.upload(&gt).unwrap());
+    let w_numel: usize = c.w_shape().iter().product();
+    let _ = w;
+    let mut grad = mem.alloc_zeroed(&[w_numel + c.cout]).unwrap();
+    let token = DispatchFailureCell::new();
+    let xs = c.x_shape();
+    let gs = c.g_shape();
+    ops.conv2d_backward_weight_device_tracked(
+        DeviceBufferView::new(&xd, 0, &xs).unwrap(),
+        DeviceBufferView::new(&gd, 0, &gs).unwrap(),
+        &c.params(),
+        &mut grad,
+        (0, Some(w_numel)),
+        &token,
+    )
+    .unwrap();
+    let h = mem.download(&grad).unwrap();
+    h.as_slice().unwrap()[w_numel..].to_vec()
+}
+
+#[test]
+fn resident_db_matches_previous_device_reduction() {
+    for (ci, c) in CASES.iter().enumerate() {
+        let x = fill(11 + ci as u64, c.x_shape().iter().product());
+        let w = fill(23 + ci as u64, c.w_shape().iter().product());
+        let mut g = fill(31 + ci as u64, c.g_shape().iter().product());
+        for special in [false, true] {
+            if special {
+                g[0] = -0.0;
+                let l = g.len() - 1;
+                g[l] = f32::NAN;
+            }
+            let (_, _, db) = resident(c, &x, &w, &g, true);
+            assert_bits(
+                &db.unwrap(),
+                &legacy_gpu_style_db(c, &x, &w, &g),
+                &format!("case={ci} special={special} db"),
+            );
+        }
+    }
+}
+
+#[test]
+fn resident_db_single_row_keeps_negative_zero_and_strided_upstream() {
+    // n * p == 1 は -0.0 を保つ。
+    let c = Case {
+        n: 1,
+        cin: 1,
+        h: 3,
+        w: 3,
+        cout: 2,
+        k: [3, 3],
+        stride: [1, 1],
+        pad: [0, 0],
+        dil: [1, 1],
+        groups: 1,
+    };
+    let x = fill(1, 9);
+    let w = fill(2, 18);
+    let g = vec![-0.0f32, 0.5];
+    let (_, _, db) = resident(&c, &x, &w, &g, true);
+    let db = db.unwrap();
+    assert_eq!(db[0].to_bits(), (-0.0f32).to_bits());
+    // 非 contiguous 上流（転置 view）。
+    let c = &CASES[0];
+    let ops = CpuBackendOps::new();
+    let xt = Tensor::new(fill(1, 25), &c.x_shape()).unwrap();
+    let wt = Tensor::new(fill(2, 9), &c.w_shape()).unwrap();
+    let base = Tensor::new(fill(3, 9), &[1, 1, 3, 3]).unwrap();
+    let gt = base.transpose(2, 3).unwrap();
+    let (_, _, db) = conv2d_backward_resident_unchecked(&ops, &xt, &wt, &gt, &c.params(), true)
+        .unwrap()
+        .unwrap();
+    let dense = gt.contiguous();
+    let (_, _, rdb) = tape_backward(
+        c,
+        xt.as_slice().unwrap(),
+        wt.as_slice().unwrap(),
+        dense.as_slice().unwrap(),
+        Some(&[0.0]),
+    );
+    assert_bits(db.unwrap().as_slice().unwrap(), &rdb.unwrap(), "strided db");
+}
+
 use fandhe_ai_tensor_core::{
     BackendError, Device, DeviceBuffer, DeviceBufferView, DispatchFailureCell, MemoryOps,
 };
+
+/// `(offsets, grad.numel())`。
+type WeightCall = ((usize, Option<usize>), usize);
 
 /// `upload` の回数だけを数える `BackendOps` ラッパー（他は CPU へ委譲）。
 struct CountingOps {
     inner: CpuBackendOps,
     uploads: std::cell::Cell<usize>,
+    weight_calls: std::cell::RefCell<Vec<WeightCall>>,
 }
 
 impl MemoryOps for CountingOps {
@@ -271,6 +359,7 @@ impl BackendOps for CountingOps {
         offsets: (usize, Option<usize>),
         token: &DispatchFailureCell,
     ) -> Result<(), BackendError> {
+        self.weight_calls.borrow_mut().push((offsets, grad.numel()));
         self.inner
             .conv2d_backward_weight_device_tracked(input, g, params, grad, offsets, token)
     }
@@ -298,6 +387,7 @@ fn resident_uploads_every_operand_each_call_and_tracks_replaced_values() {
     let ops = CountingOps {
         inner: CpuBackendOps::new(),
         uploads: std::cell::Cell::new(0),
+        weight_calls: Default::default(),
     };
     let g = mk(3, &c.g_shape());
     let run = |x: &Tensor<f32>, w: &Tensor<f32>| {
@@ -334,4 +424,28 @@ fn resident_uploads_every_operand_each_call_and_tracks_replaced_values() {
             .any(|(a, b)| a.to_bits() != b.to_bits()),
         "値が変われば出力も変わる"
     );
+}
+
+/// db は device プランへ積まれない（offsets は `(0, None)`・grad は w_numel 長）。
+#[test]
+fn resident_does_not_plan_db_on_device() {
+    let c = &CASES[1];
+    let mk = |seed: u64, shape: &[usize]| {
+        Tensor::new(fill(seed, shape.iter().product()), shape).unwrap()
+    };
+    let ops = CountingOps {
+        inner: CpuBackendOps::new(),
+        uploads: std::cell::Cell::new(0),
+        weight_calls: Default::default(),
+    };
+    let (x, w, g) = (
+        mk(1, &c.x_shape()),
+        mk(2, &c.w_shape()),
+        mk(3, &c.g_shape()),
+    );
+    conv2d_backward_resident_unchecked(&ops, &x, &w, &g, &c.params(), true)
+        .unwrap()
+        .unwrap();
+    let w_numel: usize = c.w_shape().iter().product();
+    assert_eq!(*ops.weight_calls.borrow(), vec![((0, None), w_numel)]);
 }
