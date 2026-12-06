@@ -1,6 +1,7 @@
 //! 機能追加種別の自己修復ループを `self-repair run` CLI 経由で 1 回実行し、実測結果を記録する。
 //!
-//! REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`）「自作コアに対する
+//! REQ-3 の v2 追加受け入れ基準（`docs/spec/archive/04-requirements.pre-behavior.md:96`）
+//! 「自作コアに対する
 //! 自己修復ループの人間介在なし完走を新実装リポで再実証する」を、PoC-2 検証題材 (c)
 //! （`leaky_relu` 新規実装。題材・完走判定基準は `docs/self-repair-revalidation-plan.md`
 //! §4.2・§5 で人間承認済み）で 1 ループ実測する。`env!("CARGO_BIN_EXE_self-repair")` の

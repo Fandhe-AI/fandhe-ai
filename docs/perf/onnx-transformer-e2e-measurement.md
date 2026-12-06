@@ -2,7 +2,7 @@
 
 イシュー #88「docs(interop): TASK-7.4b 対応可否確定・実測結果の記録」の記録文書。
 親タスク TASK-7.4（`docs/spec/05-tasks.md:255`、REQ-7 受け入れ基準
-`docs/spec/04-requirements.md:161`）の成果物「`transformer.onnx` end-to-end 実測結果記録」に対応する。
+`docs/spec/archive/04-requirements.pre-behavior.md:161`）の成果物「`transformer.onnx` end-to-end 実測結果記録」に対応する。
 受け入れ条件「実測結果記録と対応可否の結論が文書化されている」を満たすことを目的とする。
 
 ## 対応可否の結論: 条件付き非対応（I64 算術対応後・e2e 完走後も REQ-7 数値一致基準を超過）
@@ -38,7 +38,7 @@ compute_mod}`）を実装し、`transformer.onnx` の end-to-end 推論を完走
 許容誤差を一切変更せず、実測事実のみを記録して次工程（#89）へ引き継ぐ。
 
 **「条件付き非対応」は恒久的な判定ではない。** REQ-7 が定義する恒久的なスコープ外制約とは異なる
-（`docs/spec/04-requirements.md:160`）。
+（`docs/spec/archive/04-requirements.pre-behavior.md:160`）。
 
 ## 前提確認の実測（1 回目・#87 実装セッション初回）
 
@@ -141,7 +141,8 @@ PoC-v2-6（`docs/spec/03-poc/poc-v2-6-interop/README.md:45`）実測の `transfo
   拡大する」という判定式の構造的性質（「対応可否の結論」節 3. 参照）であり、本節が扱う実装上の
   未対応オペ・未対応型とは性質が異なる
 
-動的境界 Slice パターン（v1 の `burn-onnx` 失敗パターン、`docs/spec/04-requirements.md:161`）は
+動的境界 Slice パターン（v1 の `burn-onnx` 失敗パターン、
+`docs/spec/archive/04-requirements.pre-behavior.md:161`）は
 **対応済み**であることを実測根拠とともに再確認した（PoC-v2-6 `slice_repro.onnx` 実測、相対誤差 0.000000、
 `docs/spec/03-poc/poc-v2-6-interop/README.md:35`）。本リポの `crates/onnx-interop/src/ops/slice.rs` も
 同パターンに対応するオペ関数として実装済みである。
@@ -149,7 +150,7 @@ PoC-v2-6（`docs/spec/03-poc/poc-v2-6-interop/README.md:45`）実測の `transfo
 ## 数値一致の実測結果
 
 `transformer.onnx` end-to-end 推論は完走し、REQ-7 判定式 `abs_err / (|ref| + 1e-6) ≤ 1e-3`
-（`docs/spec/04-requirements.md:159`）による実測値を取得した。結果は「対応可否の結論」節・「数値一致の
+（`docs/spec/archive/04-requirements.pre-behavior.md:159`）による実測値を取得した。結果は「対応可否の結論」節・「数値一致の
 実測結果（詳細）」表のとおり、16,384 要素中 7 要素（0.043%）が基準を超過する（`max_rel_err=0.007529871`）。
 
 参考値（個別オペ・別モデルでの既存実測。e2e とは別スコープの数値であり、上記判定式の対象は
@@ -160,7 +161,7 @@ PoC-v2-6（`docs/spec/03-poc/poc-v2-6-interop/README.md:45`）実測の `transfo
 - ONNX インタープリタ経路（動的境界 Slice 最小再現グラフ `slice_repro.onnx`）: 最大相対誤差 0.000000
 
 **注記（REQ-2 との混同回避）**: 上記判定式は REQ-7 固有の指標であり、REQ-2 のバックエンド間数値一致
-統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」（`docs/spec/04-requirements.md:159` 明記の
+統一複合判定「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」（`docs/spec/archive/04-requirements.pre-behavior.md:159` 明記の
 とおり）とは別指標である。両者を混同しないこと。
 
 ## 性能の実測結果（参考値）
@@ -173,8 +174,8 @@ e2e 推論（`decode → build_graph → interp::run`。CPU インタープリ�
 | ビルドプロファイル | `cargo test --release` |
 
 対 PyTorch 性能下限の正式確定は TASK-8.3（#154、bench-harness）のスコープであり、本記録は参考値の
-位置づけにとどまる（`docs/spec/04-requirements.md:167` REQ-8・`docs/spec/06-roadmap.md` 依存関係
-`TASK-7.4 → TASK-8.3` 参照）。
+位置づけにとどまる（`docs/spec/archive/04-requirements.pre-behavior.md:167` REQ-8・
+`docs/spec/06-roadmap.md` 依存関係 `TASK-7.4 → TASK-8.3` 参照）。
 
 ## 再現手順
 

@@ -43,7 +43,7 @@ PyTorch の `torch.fft.{fft, ifft, rfft, irfft}` に当たる 4 演算を、
 
 ## §2 スコープ分類（中核判断）
 
-FFT は `docs/spec/04-requirements.md` REQ-9 2026-09-12 追記
+FFT は `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9 2026-09-12 追記
 （`04-requirements.md:231-233`）の Tier 1（`04-requirements.md:231`）・
 Tier 2（`04-requirements.md:232`）のいずれの列挙にも現れない。
 `docs/compat-api-scope.md` §1.2（Tier 1・L204-256）・§1.3（Tier 2・
@@ -348,7 +348,7 @@ docs のみの変更のため対象外。
 
 | 出典 | 内容 |
 |---|---|
-| `docs/spec/04-requirements.md:231-233` | REQ-9 2026-09-12 追記（Tier 1・Tier 2・引き続き対象外の列挙。FFT は未列挙） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:231-233` | REQ-9 2026-09-12 追記（Tier 1・Tier 2・引き続き対象外の列挙。FFT は未列挙） |
 | `docs/compat-api-scope.md` §1.2（L204-256）・§1.3（L257-283） | Tier 1／Tier 2 の実装リポ側転記（FFT の行なし） |
 | `docs/compat-api-scope.md` §5（L497-516 ほか） | 範囲拡張の手続き（経路 1／経路 2）・Tier 列挙済み機能の再適用不要規定 |
 | `docs/compat-feature-gap.md:326` | `torch.fft` を complex64／complex128 の行にまとめ「対象外」と判定 |

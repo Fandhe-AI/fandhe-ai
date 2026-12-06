@@ -194,7 +194,7 @@ dtype の選択は「`Tensor<f16>` を渡す」という**型で決まる入力*
 
 ## 9. 出典
 
-- spec: `docs/spec/04-requirements.md` REQ-2（バックエンド間数値一致・Tensor Core 経路の受け入れ判定方式）・REQ-9（互換 API 層。2026-09-12 追記の Tier 拡張）・REQ-11（行列演算ユニットの明示切替 API 非提供）（正本 submodule は本 worktree で未チェックアウトのため行番号は引かない。参照時は `docs/spec/` を初期化のうえ再確認すること）
+- spec: `docs/spec/archive/04-requirements.pre-behavior.md` REQ-2（バックエンド間数値一致・Tensor Core 経路の受け入れ判定方式）・REQ-9（互換 API 層。2026-09-12 追記の Tier 拡張）・REQ-11（行列演算ユニットの明示切替 API 非提供）（正本 submodule は本 worktree で未チェックアウトのため行番号は引かない。参照時は `docs/spec/` を初期化のうえ再確認すること）
 - `docs/public-api-design.md:637,721`（未決事項の記述）
 - `docs/dispatch-rules-design.md` §4「dtype ゲートと数値一致契約」・§5.1「純関数シグネチャ」
 - `docs/cuda-tf32-optin-api-decision.md`（opt-in 精度切替 API の設計前例）

@@ -1,7 +1,7 @@
 # ピークメモリ計測手段と環境差
 
 <!--
-本ファイルの役割: REQ-14（`docs/spec/04-requirements.md`）「計測手段の環境差」
+本ファイルの役割: REQ-14（`docs/spec/archive/04-requirements.pre-behavior.md`）「計測手段の環境差」
 受け入れ基準・TASK-14.3（`docs/spec/05-tasks.md`）・#180 の成果物。
 「内部計測 API を計測手段の主軸とし、外部計測は補助的な裏取りに留める」方針と、
 その根拠となる環境差（統合メモリアーキテクチャでの外部計測手段の制約）を記す。
@@ -20,7 +20,7 @@ v1（Burn/CubeCL 実装）では Rust 側に PyTorch `torch.cuda.max_memory_allo
 間隔）には、計測手段・計測単位の非対称性（プロセス全体の累積値であり区間を
 切り出せない）という限界があった（同 README 83〜89 行目）。
 
-REQ-14（`docs/spec/04-requirements.md:268` 以降）はこの教訓を踏まえ、v2 では
+REQ-14（`docs/spec/archive/04-requirements.pre-behavior.md:268` 以降）はこの教訓を踏まえ、v2 では
 「内部計測 API の必須提供」を独立した受け入れ基準として明記し、その上で
 「計測手段の環境差」（同ファイル、REQ-14 受け入れ基準の該当項目）として
 「内部計測 API を計測手段の主軸とし、外部計測は補助的な裏取りに留めること」
@@ -122,7 +122,7 @@ TASK-14.2（GEMM 4096³ 係数上限の実測）で判断し、必要であれ�
 
 - **TASK-14.2**（GEMM 4096³ 係数上限の実測記録、#177〜#179）: 内部計測 API
   導入後の実測に基づき、REQ-14 の係数上限（初期リリースは理論最小ワーキング
-  セット ≈ 192MiB の 2 倍以内、`docs/spec/04-requirements.md` REQ-14）を確定
+  セット ≈ 192MiB の 2 倍以内、`docs/spec/archive/04-requirements.pre-behavior.md` REQ-14）を確定
   する。実測値は本ファイルではなく TASK-14.2 側の成果物に記録する。**確定済み
   （#179。#385・#392 で Metal・CUDA 実機実測完了により再判定済み）**: CPU・Metal・CUDA
   いずれも実測（対理論比 1.000）に基づき係数 2.0 を維持・確定した（超過なし。詳細は
@@ -137,7 +137,7 @@ v1 PoC-5 では GEMM 4096³ の外部計測値（`nvidia-smi --query-compute-app
 （`docs/spec/03-poc/poc-5-performance/README.md` 結論節）。これは Burn/CubeCL
 のバッファプール蓄積挙動に起因すると推定される事象であり、**プールを持たな
 い v2 の自作アロケータ設計には適用されない参考値**である（REQ-14
-「v1 実測値の位置づけ」、`docs/spec/04-requirements.md`）。v2 の実測値は
+「v1 実測値の位置づけ」、`docs/spec/archive/04-requirements.pre-behavior.md`）。v2 の実測値は
 TASK-14.2 で確定するまで本ファイルには記載しない（確定記録は
 `docs/peak-memory-coefficient-decision.md` を参照。本ファイルは計測手段の
 方針文書に留め、確定値の重複記載は行わない）。

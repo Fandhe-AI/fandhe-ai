@@ -599,7 +599,8 @@ pub trait Module {
     }
 
     /// `train()`／`eval()`（PyTorch `Module.training` 相当。
-    /// `docs/spec/04-requirements.md` REQ-9 Tier 1「Module の train／eval」）。
+    /// `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9 Tier 1「Module の
+    /// train／eval」）。
     /// **既定は no-op**。
     ///
     /// # 契約（無状態モジュールはモードを保持しない）

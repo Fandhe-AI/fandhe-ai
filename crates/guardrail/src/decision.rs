@@ -2,8 +2,8 @@
 //!
 //! 5 条件（変更行数・ベンチ劣化・build/test/clippy ゲート・公開 API 非破壊・ゲーミング疑い）
 //! の評価済みシグナルから **却下 > エスカレーション > 自動適用** の優先順序で判定する
-//! （`docs/spec/04-requirements.md` REQ-4。順序の正本は PoC-3 `guardrail.sh` の判定節）。
-//! 担うのは純粋関数 [`decide`] のみで、実測とポリシー除外リスト評価自体は担わない。
+//! （`docs/spec/archive/04-requirements.pre-behavior.md` REQ-4。順序の正本は PoC-3 `guardrail.sh`
+//! の判定節）。担うのは純粋関数 [`decide`] のみで、実測とポリシー除外リスト評価自体は担わない。
 //! 除外リストは評価済みの `exclusion_rule_ids` を [`DecisionInput`] 経由で受け取る。
 //! 根拠は型付き [`Reason`]（[`Reason::condition`] が機械可読 ID）、分岐種別は
 //! [`Verdict::as_machine_id`]。
@@ -72,7 +72,7 @@ impl Verdict {
 /// 判定根拠（逸脱した条件）の型付き表現。
 ///
 /// 判定根拠が機械可読になっていることで、CI・自己修復ループの取り込み判断
-/// ログ（REQ-6・spec データ要件、`docs/spec/04-requirements.md`）が条件名で
+/// ログ（REQ-6・spec データ要件、`docs/spec/archive/04-requirements.pre-behavior.md`）が条件名で
 /// 照合できるようにする。
 ///
 /// `ExclusionMatch` のみ動的な `rule_id`（ポリシー除外リスト設定由来。

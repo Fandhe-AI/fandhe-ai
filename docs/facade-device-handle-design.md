@@ -179,7 +179,7 @@ Burn のデバイス型を関数引数として渡す構成）。これは「公
    出すには結局バックエンド内部の常駐化（案 B 相当の実装）が必要であり、
    案 A は追加の公開面というコストを払うだけで、案 B に対して独立した価値を
    提供しない
-2. **REQ-12 との緊張回避**: `docs/spec/04-requirements.md:249`（および
+2. **REQ-12 との緊張回避**: `docs/spec/archive/04-requirements.pre-behavior.md:249`（および
    `docs/spec/05-tasks.md:316`）は「利用者向け公開面を `Device` 識別子のみに
    限定する」ことを明記する。案 A（新規公開型の追加）はこの記述と字面上の
    緊張関係を持つが、**案 B のみを採用する場合はそもそも公開面を追加しない
@@ -203,7 +203,7 @@ Burn のデバイス型を関数引数として渡す構成）。これは「公
 
 ## 6. spec 側更新の要否判断（受け入れ条件 3）
 
-`docs/spec/04-requirements.md:249` および `docs/spec/05-tasks.md:316` は
+`docs/spec/archive/04-requirements.pre-behavior.md:249` および `docs/spec/05-tasks.md:316` は
 「利用者向け公開面を `Device` 識別子のみに限定する」ことを明記している。
 
 **判断: spec 側の更新は不要。**
@@ -243,6 +243,6 @@ spec 側 Issue の起票提案は不要と判断する。
 - `crates/backend-metal/src/context_cache.rs`（#930/#948。CUDA 側と同型の実装本体）
 - `crates/backend-metal/src/ops.rs`（`context_cache` への結線箇所）
 - `crates/facade/src/lib.rs`（公開面の設計・`Device::Cuda(_)` の構築規則コメント）
-- `docs/spec/04-requirements.md:249`・`docs/spec/05-tasks.md:316`（REQ-12「公開面を
-  `Device` 識別子のみに限定する」記述）
+- `docs/spec/archive/04-requirements.pre-behavior.md:249`・`docs/spec/05-tasks.md:316`（REQ-12
+  「公開面を `Device` 識別子のみに限定する」記述）
 - `docs/public-api-design.md` §6（本文書への相互参照を追記）

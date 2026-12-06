@@ -436,7 +436,7 @@ impl<T: Element> Tensor<T> {
 
     /// rank 2 テンソル専用の転置（`transpose(0, 1)` への薄い委譲）。
     ///
-    /// REQ-7（`docs/spec/04-requirements.md`）が明示する API 名。
+    /// REQ-7（`docs/spec/archive/04-requirements.pre-behavior.md`）が明示する API 名。
     /// safetensors 経由でロードした PyTorch `nn.Linear.weight`
     /// （`[out_features, in_features]`）を matmul の右辺
     /// （`[in_features, out_features]`）へ変換する等、呼び出し側が

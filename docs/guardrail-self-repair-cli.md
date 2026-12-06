@@ -1,6 +1,6 @@
 # guardrail／self-repair CLI コマンド仕様
 
-イシュー #183（親 #181）の成果物。`docs/spec/04-requirements.md`
+イシュー #183（親 #181）の成果物。`docs/spec/archive/04-requirements.pre-behavior.md`
 「画面・インターフェース要件」（L294-298、fandhe-ai-spec リポジトリ）が
 「具体的な CLI コマンド仕様は Phase 5（タスク分解後の実装リポ側）で定める」と
 明示委譲している事項を、TASK-4.1（`guardrail` 移植・#101 系）・TASK-3.1
@@ -9,7 +9,7 @@
 `Cargo.toml`・`crates/` 雛形は追加済みだが、`guardrail`・`self-repair` 自体の
 実装着手は TASK-4.1・TASK-3.1 以降のため、本イシューでは文書のみが成果物となる）。
 
-本文書の設計判断は仕様（`docs/spec/04-requirements.md` の REQ 番号）と
+本文書の設計判断は仕様（`docs/spec/archive/04-requirements.pre-behavior.md` の REQ 番号）と
 `Fandhe-AI/rust-ai-library-v1`（旧 Burn 基盤リポジトリ、以下「v1」）の実装
 出典を都度明記する。`docs/spec/` submodule はこのリポジトリでは未初期化
 （`.gitmodules` のみ存在）のため、spec 引用は GitHub API
@@ -40,7 +40,7 @@ TASK-4.1 は「v1 guardrail CLI の移植」であるため、判定ロジック
 | `guardrail eval` | ラベル付きデータセットの一括評価（判定器単体の品質保証） | **適用しない** |
 
 **設計制約（イシュー本文で明示・維持）**: `guardrail eval` は REQ-5 の
-ポリシー除外リスト評価を含まない。`docs/spec/04-requirements.md` REQ-4
+ポリシー除外リスト評価を含まない。`docs/spec/archive/04-requirements.pre-behavior.md` REQ-4
 「2 層ラベルモデル 1 層目」注記（2026-08-05 v2 注記）が定めるとおり、
 `eval` は REQ-4 の機械判定器単体を計測する経路であり、正解ラベルは
 `expected_verdict`（判定器単体の正解）である。除外リスト適用後（2 層目、
@@ -111,7 +111,7 @@ REQ-3「検証ゲートの計測系付け替え」注記（2026-08-05 v2 注記�
 
 ## 2. 入出力仕様（JSON 保存含む）
 
-`docs/spec/04-requirements.md` データ要件（L303、fandhe-ai-spec）が
+`docs/spec/archive/04-requirements.pre-behavior.md` データ要件（L303、fandhe-ai-spec）が
 定める「変更ごとの判定結果を構造化データ（JSON 等）として保存し、REQ-6 の
 回帰テストセットの根拠データとすること」に対応する。
 
@@ -136,7 +136,8 @@ REQ-3「検証ゲートの計測系付け替え」注記（2026-08-05 v2 注記�
 | `reason_conditions` | string[] | 機械可読の逸脱条件 ID 一覧（CI・自己修復ループの照合用。例: `"lines_max_exceeded"`・`"gate_build_failed"`・`"policy_exclusion_match"`。`auto_apply` 時は空配列。TASK-4.1c・イシュー #106 で追加） |
 
 REQ-3 データ要件・REQ-6 の回帰テストセット根拠データとして再利用可能な形式
-とする。出典: v1 PoC-3 の `guardrail-results/*.json`（`docs/spec/04-requirements.md`
+とする。出典: v1 PoC-3 の `guardrail-results/*.json`
+（`docs/spec/archive/04-requirements.pre-behavior.md`
 データ要件 L303 が参照する実測形式）を踏襲し、`applied_exclusion_rule_ids`・
 `schema_version`・`signal_source`・`reason_conditions` を v2 で追加する。
 これらは本文書が新設するフィールドであり、本文書は新規設計文書で既存実装との
@@ -561,7 +562,7 @@ v2 は次の 2 つの防御を組み合わせて塞ぐ:
 
 ## 5. 参照
 
-- `docs/spec/04-requirements.md`（fandhe-ai-spec）REQ-3・REQ-4・REQ-5・
+- `docs/spec/archive/04-requirements.pre-behavior.md`（fandhe-ai-spec）REQ-3・REQ-4・REQ-5・
   REQ-6・画面・インターフェース要件（L294-298）・データ要件（L300-304）
 - `Fandhe-AI/rust-ai-library-v1`:
   - `crates/guardrail/src/cli.rs`（`check`/`eval` 引数定義。TASK-4.1-S1・S4）

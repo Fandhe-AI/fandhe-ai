@@ -202,8 +202,8 @@ fandhe に有利な方向に偏っている点に注意（§9 の「candle 側 k
 
 - (i) #1031 の判定境界を `iter_total`（現行。ハーネスの診断コストを含む）から `matmul`
   （production 経路の実測。H2D+カーネル+D2H+同期）へ再定義する。spec（REQ-8／
-  `docs/spec/04-requirements.md`）の変更が必要な場合は spec リポジトリ側への提案が必要
-  （`.claude/rules/out-of-scope-tracking.md`）
+  `docs/spec/archive/04-requirements.pre-behavior.md`）の変更が必要な場合は spec
+  リポジトリ側への提案が必要（`.claude/rules/out-of-scope-tracking.md`）
 - (ii) `host_copy`／`checksum` をベンチハーネス側で削減する（例: checksum を全反復ではなく
   末尾反復のみで検証する・要素単位検証〈parity〉のみに統一する）。ただしイシュー #965/#970
   の縮退検出契約（全反復検証）を弱めることになるため、判定ロジックの安全性とのトレード
@@ -223,8 +223,8 @@ fandhe に有利な方向に偏っている点に注意（§9 の「candle 側 k
 
 ### 影響範囲
 
-- (i) を採用する場合: `compare_gemm_gate.py`・`docs/spec/04-requirements.md`（REQ-8）・
-  `docs/performance-floor-decision.md`・`docs/gemm-optimization-baseline.md` の判定基準
+- (i) を採用する場合: `compare_gemm_gate.py`・`docs/spec/archive/04-requirements.pre-behavior.md`
+  （REQ-8）・`docs/performance-floor-decision.md`・`docs/gemm-optimization-baseline.md` の判定基準
   文言に影響
 - (ii) を採用する場合: `scripts/bench/framework-compare/bench-fandhe/src/main.rs`
   （`run_gemm`／`run_gemm_reuse` 双方）・イシュー #965/#970 の契約文書に影響

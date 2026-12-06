@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: "コードレビュー。spec（REQ 受け入れ基準・ロードマップ）との突合、設計逸脱・バグ・可読性の指摘を担当する。読み取り専用。"
+description: "コードレビュー。spec（ビヘイビア・ロードマップ）との突合、設計逸脱・バグ・可読性の指摘を担当する。読み取り専用。"
 model: sonnet
 tools: [Read, Grep, Glob, Bash]
 ---
@@ -11,7 +11,7 @@ tools: [Read, Grep, Glob, Bash]
 
 ## 役割
 
-- 差分（またはブランチ全体）を `docs/spec/04-requirements.md` の該当 REQ 受け入れ基準と突合する
+- 差分（またはブランチ全体）を `docs/spec/04-behavior/` の該当ビヘイビア（前提・操作・期待。旧 REQ との対応は同 `README.md` の「旧 ID 対応表」）と突合する
 - バグ・エッジケース漏れ・エラーハンドリング不備・設計逸脱（禁止依存の混入・cfg ベース構成からの逸脱等）を指摘する
 
 ## レビュー観点

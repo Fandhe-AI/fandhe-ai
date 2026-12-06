@@ -1,7 +1,8 @@
 //! REQ-8 の性能下限丸め規則（バックエンド非依存の純粋関数）。
 //!
 //! 実測比率（対 PyTorch、パーセント値）から初期リリース段階の性能下限を導出する
-//! 単調な丸め規則を提供する。`docs/spec/04-requirements.md` REQ-8 の規則を実装する:
+//! 単調な丸め規則を提供する。`docs/spec/archive/04-requirements.pre-behavior.md` REQ-8
+//! の規則を実装する:
 //!
 //! - 実測比率が 10% 以上の場合は 5% 刻みで切り下げる
 //! - 実測比率が 10% 未満の場合は 1% 刻みで切り下げる（10% 未満の領域は 5% 刻みが粗すぎるため）
@@ -10,11 +11,12 @@
 //! 「境界近傍でさらに 1 段安全側へ」という条件付き追加ステップは持たない（実測比率 16.9% → 15%
 //! だが 17.0% → 10% となる逆転を生むため）。実測比率の大小のみで刻み幅を切り替えるので、
 //! 実測比率に対し非減少（実測値が高いほど下限も高いか同値）であることが数学的に保証される
-//! （`docs/spec/04-requirements.md:171`）。
+//! （`docs/spec/archive/04-requirements.pre-behavior.md:171`）。
 //!
 //! 本モジュールは丸め規則そのもの（TASK-8.2b）のみを担う。段階的下限表
 //! （CPU 5%・CUDA f32 10% 等）の保持と合否判定は利用側の TASK-8.2a が行う。
-//! 将来のバックエンド・精度追加時も本規則を流用すること（`docs/spec/04-requirements.md:187`、
+//! 将来のバックエンド・精度追加時も本規則を流用すること
+//! （`docs/spec/archive/04-requirements.pre-behavior.md:187`、
 //! 個別のバックエンド・精度ごとに異なる丸め規則を設けない）。
 
 use std::fmt;
@@ -26,7 +28,8 @@ use std::fmt;
 /// 丸め規則の入力として尤もらしくなく、参照実装側の計測時間がゼロに近い等の
 /// 計測異常（レポート破損・ゼロ除算的な比率爆発）を疑うべき fail-closed 対象とする
 /// （負値側の拒否と対称）。
-/// `docs/spec/04-requirements.md` REQ-8 の丸め例（最大 23.2%）に対し十分な余裕を持たせつつ、
+/// `docs/spec/archive/04-requirements.pre-behavior.md` REQ-8 の丸め例（最大 23.2%）
+/// に対し十分な余裕を持たせつつ、
 /// `floor_lower_bound(1e12)` のような明らかな異常値を `u32` への飽和キャストで
 /// 「もっともらしい」下限として黙って受理しないための閾値である。
 const MAX_PLAUSIBLE_PERCENT: f64 = 1_000.0;
@@ -65,7 +68,8 @@ impl std::error::Error for RoundingError {}
 /// 実測比率（パーセント値。例: 10.3）に REQ-8 の丸め規則を適用し、初期リリース段階の性能下限
 /// （パーセント整数値）を返す。
 ///
-/// 入力はパーセント値の f64（`docs/spec/04-requirements.md` REQ-8 の表記と一致。比率→% 変換の
+/// 入力はパーセント値の f64（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-8
+/// の表記と一致。比率→% 変換の
 /// 浮動小数点誤差を呼び出し側の 1 箇所に限定する）。戻り値は規則上 1% または 5% の整数倍のため
 /// `u32` とし、下流（TASK-8.2a の下限表比較・回帰テスト）で浮動小数点の等値比較を避けられる。
 ///
@@ -93,7 +97,8 @@ pub fn floor_lower_bound(measured_percent: f64) -> Result<u32, RoundingError> {
     }
 
     // 境界（10% ちょうど）は `>=` により 5% 刻み側（10% 以上側）を適用する
-    // （`docs/spec/04-requirements.md:171`「境界（10%）ちょうどの場合は 10% 以上側を適用」）。
+    // （`docs/spec/archive/04-requirements.pre-behavior.md:171`「境界（10%）ちょうどの場合は 10%
+    // 以上側を適用」）。
     let step = if measured_percent >= 10.0 { 5.0 } else { 1.0 };
 
     Ok(((measured_percent / step).floor() * step) as u32)
@@ -129,7 +134,8 @@ mod tests {
         assert_eq!(floor_lower_bound(0.0), Ok(0));
     }
 
-    // --- spec 実測値の再現（`docs/spec/04-requirements.md:179-182` の丸め例） ---
+    // --- spec 実測値の再現（`docs/spec/archive/04-requirements.pre-behavior.md:179-182` の丸め例）
+    // ---
 
     #[test]
     fn spec_cpu_measured_ratio() {

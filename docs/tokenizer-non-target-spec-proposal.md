@@ -8,9 +8,9 @@
 
 - **#2618 追補**: 対象内化と非目標明記の 2 案比較・推奨（**未承認**）・新 draft を §9 に追補した。**現行の正は §9**。§4 の draft は §9.4 に置き換えた（起票に使わない）。以下 §1〜§8 は #2086 時点の履歴。
 - **コード変更なし**（`crates/**`・`Cargo.toml`／`Cargo.lock`・`docs/spec/`〈正本 submodule〉・tolerance／baseline・ガードレール閾値は一切変更していない）。
-- トークナイザの「非目標」判定自体は `docs/facade-inference-serving-scope-decision.md` §5.2／§6（イシュー #1962）で確定済みであり、本 doc はこれを不変のまま、spec 正本（`docs/spec/04-requirements.md`）へ明記するための **(b) 形式**（実装リポ側 doc を出典とし、spec 側には短い規定だけを追記する提案形式。案 (a)＝spec 本体の要件・判定式そのものの改定とは対）の提案文案を用意するものである。
+- トークナイザの「非目標」判定自体は `docs/facade-inference-serving-scope-decision.md` §5.2／§6（イシュー #1962）で確定済みであり、本 doc はこれを不変のまま、spec 正本（`docs/spec/archive/04-requirements.pre-behavior.md`）へ明記するための **(b) 形式**（実装リポ側 doc を出典とし、spec 側には短い規定だけを追記する提案形式。案 (a)＝spec 本体の要件・判定式そのものの改定とは対）の提案文案を用意するものである。
 - §4 の spec (b) 形式提案文案は**起票していない**（未実施。§5 の承認事項 1 を参照）。
-- 追記先は REQ-9「引き続き対象外」列挙（`docs/spec/04-requirements.md:233`）である。イシュー #2086 が参照する行 356 は除外事項「分散学習・量子化の網羅対応」の bullet（`docs/spec/04-requirements.md:356`。本 doc の当該コミットでは「- **分散学習・量子化の網羅対応（Won't・条件付き〈量子化 GEMM〉、2026-08-29 更新）**: …」で始まる段落）であり、トークナイザとは無関係のため、行 356 への追記は採用しない（§1・§2 で理由を詳述）。
+- 追記先は REQ-9「引き続き対象外」列挙（`docs/spec/archive/04-requirements.pre-behavior.md:233`）である。イシュー #2086 が参照する行 356 は除外事項「分散学習・量子化の網羅対応」の bullet（`docs/spec/archive/04-requirements.pre-behavior.md:356`。本 doc の当該コミットでは「- **分散学習・量子化の網羅対応（Won't・条件付き〈量子化 GEMM〉、2026-08-29 更新）**: …」で始まる段落）であり、トークナイザとは無関係のため、行 356 への追記は採用しない（§1・§2 で理由を詳述）。
 - 提案本文（§4）はトークナイザのみに閉じる。サービング基盤（paged attention・連続バッチング・speculative decoding・量子化 KV・HTTP サーバ／スケジューラ）は別提案候補として §6 に分離して記載する。
 
 ## §1 位置づけ
@@ -21,7 +21,8 @@
 - `docs/compat-api-scope.md` §2（`実装リポ側の設計判断による非目標（トークナイザ・サービング基盤）` bullet。316〜328 行付近）・§5（範囲拡張手続き。経路 1: spec 側 REQ-9 改定／経路 2: 本リポでのユーザー承認＋issue 起票）
 - `docs/compat-feature-gap.md:360`（トークナイザ行の現状評価）
 - `.claude/rules/deps-policy.md`（許容依存 9 区分）
-- 正本 spec REQ-9「引き続き対象外」列挙（`docs/spec/04-requirements.md:222-235`）
+- 正本 spec REQ-9「引き続き対象外」列挙
+  （`docs/spec/archive/04-requirements.pre-behavior.md:222-235`）
 
 「(b) 形式」とは、実装リポ側の doc を出典として、spec 側には短い規定だけを追記する提案形式を指す（先例: `docs/ddp-grade-up-conditions.md` §1・`docs/candle-parity-tolerance-contract-decision.md` §7・`docs/spec-proposal-req2-candle-parity-tolerance.md` §2 の「タイトル案 + ````markdown フェンスの起票用本文」形式。実起票は Fandhe-AI/fandhe-ai-spec#64）。案 (a)（spec 本体の要件・判定式そのものを改定する形式）とは対になる。
 
@@ -37,7 +38,7 @@
 - REQ-9「引き続き対象外」への追記は Won't 項目の新設ではないため、Phase 4 判定追補で承認済みのスコープ件数（Should 8・Could 1・Won't 11）を変えない。除外事項節（Won't 項目一覧）へ bullet を足すと件数変更（ユーザー承認事項）になる。
 - 既存の「pandas 等 numpy／Keras 以外の Python ライブラリ互換は対象外」と同型の整理であり、同じ列挙に並べるのが自然（トークナイザは PyTorch／TensorFlow 本体非同梱の別パッケージという点で pandas と同型。§3 参照）。
 
-spec リポへ貼る本文（§4）では行番号ドリフトを避け「該当箇所」表記（`docs/ddp-grade-up-conditions.md` §4 の draft と同じ）を用い、本 doc（実装リポ側）では `docs/spec/04-requirements.md:233`＋submodule コミット `c5cf1ed5a547f47dd60d168c926bd8d376ee31da` 時点である旨を注記する。
+spec リポへ貼る本文（§4）では行番号ドリフトを避け「該当箇所」表記（`docs/ddp-grade-up-conditions.md` §4 の draft と同じ）を用い、本 doc（実装リポ側）では `docs/spec/archive/04-requirements.pre-behavior.md:233`＋submodule コミット `c5cf1ed5a547f47dd60d168c926bd8d376ee31da` 時点である旨を注記する。
 
 ## §2 事実（出典付き）
 
@@ -156,7 +157,7 @@ REQ-9「引き続き対象外」列挙（該当箇所）の末尾へ、次の 1 
 ## §5 ユーザー承認事項（未実施）
 
 1. spec リポ（Fandhe-AI/fandhe-ai-spec）への §4 提案の起票可否（`gh issue create -R Fandhe-AI/fandhe-ai-spec`）。
-2. （**#2194 の spec 追記〈`docs/spec/04-requirements.md:235`〉で解消済み。§9.1 F3**）サービング基盤（paged attention 等）を同時提案に含めるか、別提案として分離するか（既定案は分離。§6 参照）。
+2. （**#2194 の spec 追記〈`docs/spec/archive/04-requirements.pre-behavior.md:235`〉で解消済み。§9.1 F3**）サービング基盤（paged attention 等）を同時提案に含めるか、別提案として分離するか（既定案は分離。§6 参照）。
 3. 将来もし外部 `tokenizers` crate を採用する場合の依存追加（`.claude/rules/deps-policy.md` に基づくユーザー承認）——本イシューでは提案しない。
 
 承認後の経路（後続作業。本イシューでは実施しない）: spec マージ → `docs/spec` submodule 追従 → `docs/compat-api-scope.md` §2 の該当 bullet を「引き続き対象外」側へ移す（`docs/compat-api-scope.md` §5 経路 1 の適用例 #1591／#1656 と同型）。
@@ -186,8 +187,8 @@ REQ-9「引き続き対象外」列挙（該当箇所）の末尾へ、次の 1 
 | `docs/compat-api-scope.md:517` | #1962 設計記録の完了記録段落 |
 | `docs/compat-api-scope.md` §5 | 範囲拡張手続き（経路 1／経路 2） |
 | `docs/compat-feature-gap.md:360` | トークナイザ行の現状評価（なし・難度 —） |
-| `docs/spec/04-requirements.md:233` | REQ-9「引き続き対象外」列挙（追記先） |
-| `docs/spec/04-requirements.md:356` | 除外事項「分散学習・量子化の網羅対応」（イシュー #2086 参照行との不一致を確認した対象。トークナイザとは無関係） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:233` | REQ-9「引き続き対象外」列挙（追記先） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:356` | 除外事項「分散学習・量子化の網羅対応」（イシュー #2086 参照行との不一致を確認した対象。トークナイザとは無関係） |
 | `crates/autodiff/src/var.rs:4396` | `Var::embedding` の入力契約（`index: &Tensor<i32>`） |
 | `.claude/rules/deps-policy.md` | 許容依存 9 区分 |
 | `.claude/rules/security.md` | A03 インジェクション観点 |
@@ -205,7 +206,7 @@ REQ-9「引き続き対象外」列挙（該当箇所）の末尾へ、次の 1 
 | # | 事実 | 確認方法 |
 |---|---|---|
 | F1 | 旧基準 `fb6babde`／spec `c5cf1ed5` から上記へ進んだ | `git rev-parse origin/main`、`git ls-tree HEAD docs/spec` |
-| F2 | REQ-9「引き続き対象外」は `docs/spec/04-requirements.md:233` のまま。直後に日付付き追記 bullet が 2 本ある（`:234` #2193 Python バインディング・TF 形式、`:235` #2194 forward-mode AD・vmap・サービング基盤・特定ハブ連携）。トークナイザの記載は依然なし | `sed -n 233,235p docs/spec/04-requirements.md` |
+| F2 | REQ-9「引き続き対象外」は `docs/spec/archive/04-requirements.pre-behavior.md:233` のまま。直後に日付付き追記 bullet が 2 本ある（`:234` #2193 Python バインディング・TF 形式、`:235` #2194 forward-mode AD・vmap・サービング基盤・特定ハブ連携）。トークナイザの記載は依然なし | `sed -n 233,235p docs/spec/archive/04-requirements.pre-behavior.md` |
 | F3 | サービング基盤（HTTP サーバ／スケジューラ・paged attention・連続バッチング・speculative decoding）は `:235` で spec に明記済み。よって **§5 承認事項 2 と §6 の「サービングは別提案に分離」は解消済み**（量子化 KV は除外事項「分散学習・量子化」に従属）。`:235` は KV キャッシュと推論 API（`predict` 系・自己回帰生成ループ）を対象範囲内と明記している | 同上 |
 | F4 | `Var::embedding` は `crates/autodiff/src/var.rs:4448` へ移動（入力は `index: &Tensor<i32>` のまま不変） | `grep -n "pub fn embedding" crates/autodiff/src/var.rs` |
 | F5 | 旧 §2 の「`tokeniz`／`トークナイザ` は 0 件」は成り立たない。ヒットは NLP トークナイザの実装ではない誤ヒットのみ: `crates/autodiff/src/generate/mod.rs:1,51`（自己回帰生成ループ #2191 の doc。「トークナイザ結線は対象外・出力は token id `Tensor<i32>`」）と、`crates/autodiff/tests/architecture_boundaries.rs` の `tokenize_including_punctuation`（ソース字句を検査するテストヘルパ。`crates/facade/tests/api_surface.rs` にも同名ヘルパ） | `grep -rniE 'tokeniz\|トークナイザ' crates/ site/ README.md` |
@@ -299,7 +300,7 @@ docs(requirements): REQ-9「引き続き対象外」列挙にサブワードト�
 
 | 出典 | 内容 |
 |---|---|
-| `docs/spec/04-requirements.md:233-235` | REQ-9「引き続き対象外」と日付付き追記 2 本 |
+| `docs/spec/archive/04-requirements.pre-behavior.md:233-235` | REQ-9「引き続き対象外」と日付付き追記 2 本 |
 | `crates/autodiff/src/var.rs:4448` | `Var::embedding` の入力契約 |
 | `crates/autodiff/src/generate/mod.rs:1,51` | 生成ループ doc（トークナイザ対象外の明記） |
 | `docs/perf/logs/framework-compare-0.10.0-remeasure/scoreboard/body_0100.html:123` | スコアボード推論行 |

@@ -1,6 +1,7 @@
 # 自己修復ループ再実証: バグ修正種別（TASK-3.3b・イシュー #141）
 
-本ディレクトリは REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`）
+本ディレクトリは REQ-3 の v2 追加受け入れ基準
+（`docs/spec/archive/04-requirements.pre-behavior.md:96`）
 「自作コアに対する自己修復ループの人間介在なし完走を新実装リポで再実証すること」の
 うち、バグ修正種別の実証実行（TASK-3.3b）の記録である。題材・完走判定基準は
 `docs/self-repair-revalidation-plan.md`（TASK-3.3a・#140・人間承認済み）4.1 節・5 節を

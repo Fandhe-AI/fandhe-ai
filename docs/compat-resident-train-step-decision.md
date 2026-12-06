@@ -179,9 +179,10 @@ L1 の d_input は計算しない = #3245〉→ SGD）を encode-only で積み�
 
 ## §6 REQ-12 との整合
 
-確認箇所: `docs/spec/04-requirements.md` の REQ-12 受け入れ基準「ライブラリ利用者が明示的に
+確認箇所: `docs/spec/archive/04-requirements.pre-behavior.md` の REQ-12 受け入れ基準
+「ライブラリ利用者が明示的に
 融合を制御する API は提供しないこと」と 2026-08-08 注記（`facade` を唯一の公開面とし利用者向け
-公開面を `Device` 識別子に限る）。確認コマンド: `grep -n "利用者が明示的に融合" docs/spec/04-requirements.md`。
+公開面を `Device` 識別子に限る）。確認コマンド: `grep -n "利用者が明示的に融合" docs/spec/archive/04-requirements.pre-behavior.md`。
 あわせて REQ-9 の対象外（汎用グラフ JIT・利用者向け `compile` 入口。
 `docs/graph-compile-scope-spec-proposal.md` §4）を確認した。
 

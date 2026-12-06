@@ -1,6 +1,6 @@
 # AI 自律メンテナンス検証ゲートの bench ゲート（TASK-6.1c・イシュー #199）。
 #
-# `docs/spec/04-requirements.md` の検証ゲート定義（L34）が定める 4 ゲート
+# `docs/spec/archive/04-requirements.pre-behavior.md` の検証ゲート定義（L34）が定める 4 ゲート
 # （build/test/clippy/bench）のうち、bench ゲートのみを独立 workflow に分離する。
 # ci.yml の verification-gates ジョブ（build/test/clippy）は push/PR 契機で実行するが、
 # bench（`crates/backend-cpu/examples/gemm_bench.rs`。bench-harness 計測プロトコル・

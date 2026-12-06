@@ -229,7 +229,8 @@ run 系列で単調減少傾向（例: `torch/f32_run{1,2,3}.log` の size=4096 
 **REQ-8 下限値（初期リリース 20%／最適化後 30%、f16 15%／未設定）は本ドキュメントでは変更しない。**
 変更は F-5（#577・人間承認タスク）のみが行う。本ドキュメントは候補下限値の参考算出（上記
 `bench_harness::floor_lower_bound` 欄）を提供するに留め、下限の最終確定・
-`docs/spec/04-requirements.md` への反映判断は行わない（`docs/spec/` は本リポでは編集しない）。
+`docs/spec/archive/04-requirements.pre-behavior.md` への反映判断は行わない（`docs/spec/`
+は本リポでは編集しない）。
 
 現行値との比較（参考。最終判断は F-5）:
 

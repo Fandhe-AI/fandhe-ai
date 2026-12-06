@@ -178,7 +178,8 @@
 # 実行〉が同スクリプトを再利用できるようにするため）。テスト実体（TASK-4.2b/4.3a/5.3a/
 # 5.3b/5.4a/5.4b）は既にマージ済みであり、本ジョブはその実行導線の新設に限る。
 #
-# verification-gates ジョブ（TASK-6.1c・イシュー #199）は、`docs/spec/04-requirements.md`
+# verification-gates ジョブ（TASK-6.1c・イシュー #199）は、
+# `docs/spec/archive/04-requirements.pre-behavior.md`
 # が定める REQ-1 非機能要件「CI/CD への統合」節「REQ-3〜REQ-6 のガードレール（build/test/
 # clippy/bench）は CI 上で自動実行可能な構成とすること」・前提条件節「検証済み AI 自律
 # メンテナンス検証ゲート」の検証ゲート定義（節見出しを一次の参照点とする。

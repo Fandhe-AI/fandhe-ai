@@ -2,7 +2,7 @@
 
 イシュー #3715（親 #3712・ルート #3711）。0.14.0 の公開 API 互換方針（`docs/api-compat-0.14.0-decision.md`、#3714）と、spec 正本（Fandhe-AI/fandhe-ai-spec）の「非破壊」「追加のみ」系の記述との差を洗い出し、改訂が要る箇所に spec リポ向けの提案文案を書く。
 
-- 基準: 実装リポ `313f62efc`（origin/main）、spec submodule ポインタ `7534c9c93bd4443bc13b1a6ab91c7a2db4c2e033`。表の行番号は `docs/spec/04-requirements.md` の行で、submodule 更新でずれる。使う前に次で再確認する
+- 基準: 実装リポ `313f62efc`（origin/main）、spec submodule ポインタ `7534c9c93bd4443bc13b1a6ab91c7a2db4c2e033`。表の行番号は `docs/spec/archive/04-requirements.pre-behavior.md` の行で、submodule 更新でずれる。使う前に次で再確認する
   - `grep -rn -E '非破壊|追加のみ|non_exhaustive|壊さず|破壊的|後方互換|semver|SemVer|0\.10\.0|追加 API' docs/spec --include='*.md'`（`git grep` は submodule 内を拾わない）
 - **状態: 文案のみ。所有者の承認は未取得**（#3718 論点 3 の回答待ち）。spec リポへは未起票。`docs/spec/` は編集していない
 - 本 doc は #3718 論点 3「spec 改訂提案を spec リポへ出すか」に対応する
@@ -22,7 +22,7 @@
 
 判定は 要／軽微／不要。「0.14.0 方針」は #3714 の (a)＝承認済みの破壊的変更（`Device::Rocm` 追加・`Device` の `#[non_exhaustive]` 化）を 0.14.0 に集約する案。
 
-| 行（`docs/spec/04-requirements.md`） | 記述の要旨 | 範囲 | 0.14.0 方針との差 | 判定 | 根拠 |
+| 行（`docs/spec/archive/04-requirements.pre-behavior.md`） | 記述の要旨 | 範囲 | 0.14.0 方針との差 | 判定 | 根拠 |
 |---|---|---|---|---|---|
 | `:405` | ROCm 承認時の契約「公開 API は非破壊（追加のみ）とする」 | ROCm の格上げ後の新 REQ | `Device::Rocm` の追加は `enum_variant_added`、`#[non_exhaustive]` 付与は `enum_marked_non_exhaustive` で、追加のみではない | **要** | #3714 §3.1〜§3.3 |
 | `:236` | REQ-9 追記（#2617）「`fandhe-ai =0.10.0` の公開 API は壊さず、追加 API・opt-in のみ」 | その追記が足す機能（関数型 AD・vmap） | 字面では `Device` は範囲外。基準版が古く読み方が割れうる | 軽微 | 基準版のみ古い |

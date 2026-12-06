@@ -264,7 +264,7 @@ pub mod distributed;
 //
 // `DeviceParamStore`／`Tape::step_device_param_store`（デバイス常駐更新
 // 経路）は `tape()`系・`compat`／`optim` と並ぶ確定入口（REQ-9。正本 spec
-// `docs/spec/04-requirements.md:213`。`docs/compat-api-scope.md` §0）。
+// `docs/spec/archive/04-requirements.pre-behavior.md:213`。`docs/compat-api-scope.md` §0）。
 pub use fandhe_ai_autodiff::optim::{DeviceParamStore, ResidentLeaf, SgdConfig};
 // `Tape::step_device_param_store_adam`／`_adamw`（イシュー #1959）の
 // 引数型として使う。`AdamConfig`／`AdamWConfig` 自体は `crate::optim`

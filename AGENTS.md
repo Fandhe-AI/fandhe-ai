@@ -158,9 +158,11 @@ prompt に埋め込まれた P0/P1 基準に**加えて**適用する（優先�
   バックエンドのみ精度を上げる等）は P1
 - **結合順序が単一の連続 K ループと異なるカーネル（Tensor Core 経路・Metal f32
   split-K 等）の parity テスト判定方式（P1。テストの弱体化禁止の例外を明記する
-  規約。正本仕様 `docs/spec/04-requirements.md` REQ-2「2026-09-02 追記・Tensor
-  Core 経路の受け入れ判定方式」〈fandhe-ai-spec PR #63〉＋「2026-09-12 追記・
-  実測ベースライン非後退方式の適用対象の一般化」〈fandhe-ai-spec PR #68〉が
+  規約。正本仕様 `docs/spec/04-behavior/api-multi-backend.md`（`BACK-12`〜
+  `BACK-22`。旧 REQ-2。原文は
+  `docs/spec/archive/04-requirements.pre-behavior.md`）
+  「2026-09-02 追記・Tensor Core 経路の受け入れ判定方式」〈fandhe-ai-spec PR #63〉＋
+  「2026-09-12 追記・実測ベースライン非後退方式の適用対象の一般化」〈fandhe-ai-spec PR #68〉が
   正式な合格条件として規定する判定方式の転記であり、受け入れ基準の正は spec
   側。旧称: TF32/f16 Tensor Core 経路の parity テスト判定方式）**: 単一の連続
   K ループ（縮約ループ）とは異なる結合順序で部分和を求める構造を持つカーネル

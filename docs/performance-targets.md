@@ -11,7 +11,8 @@ TASK-8.4（REQ-8・M5・イシュー #159）の成果物。REQ-8 が要求する
 成立する。
 
 本ドキュメントは**閾値・許容誤差を一切変更しない**。`crates/bench-harness/src/threshold.rs::floor_spec`
-の定数・`docs/spec/04-requirements.md` REQ-8 表・バックエンド間数値一致テストの許容誤差は
+の定数・`docs/spec/archive/04-requirements.pre-behavior.md` REQ-8
+表・バックエンド間数値一致テストの許容誤差は
 すべて据え置きで、`docs/perf/performance-floor-decision.md` §3（#158 確定記録）＋ §8（#386。
 Metal f16 初期リリース下限の確定）＋ §9（#393。CUDA f32/f16 最適化後下限の確定）＋ §10（#577。
 GEMM 性能改善ツリー Phase F による Optimized 段 5 行の再確定）で確定した値をそのまま転記する
@@ -53,8 +54,8 @@ GEMM 性能改善ツリー Phase F による Optimized 段 5 行の再確定）�
 
 ## 3. 丸め規則
 
-実測比率（対 PyTorch、パーセント値）から下限を導出する規則は次の通り（`docs/spec/04-requirements.md`
-REQ-8）。
+実測比率（対 PyTorch、パーセント値）から下限を導出する規則は次の通り
+（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-8）。
 
 - 実測比率が 10% 以上の場合は **5% 刻み**で切り下げる
 - 実測比率が 10% 未満の場合は **1% 刻み**で切り下げる（10% 未満の領域は 5% 刻みが粗すぎるため）
@@ -99,7 +100,7 @@ REQ-8）。
 v1 の性能下限（**f32 GEMM 30%**・**Transformer 45%**・**f16 GEMM 15%**、いずれも CUDA を
 基準としたバックエンド間相対値、Burn 0.21.0／CubeCL 前提）は、Burn 0.21.0 上での到達可能性の
 存在証明・回帰検知の目安としての**参考値**であり、**v2 下限の根拠には用いない**
-（`docs/spec/04-requirements.md` REQ-8「v1 確定値の位置づけ」受け入れ基準・
+（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-8「v1 確定値の位置づけ」受け入れ基準・
 `docs/spec/v1-assets-inventory.md` の方針を踏襲）。
 
 v1 は Burn/CubeCL の共通カーネル基盤を前提に「CUDA を基準とした Metal 比」を主指標としていたが、
@@ -146,7 +147,7 @@ parity 非後退が判定不能（限定条件 4）だったが、#726（2026-08
    確定判断・根拠実測・限定条件を記録する（§3 の確定表そのものは書き換えない。追補方式は §8〜§10
    の先例を踏襲する）
 4. ユーザー承認（PR レビュー・マージ）を経る
-5. `docs/spec/04-requirements.md` REQ-8 節への反映は spec リポジトリ
+5. `docs/spec/archive/04-requirements.pre-behavior.md` REQ-8 節への反映は spec リポジトリ
    （Fandhe-AI/fandhe-ai-spec）側での対応をユーザーへ提案する（本リポの `docs/spec/`
    submodule は編集しない）
 
@@ -162,7 +163,7 @@ parity 非後退が判定不能（限定条件 4）だったが、#726（2026-08
 - `docs/perf/metal-floor-remeasurement.md`（#572・PR #725。Metal f32/f16 最適化後段の Phase F 実測入力）
 - `crates/bench-harness/src/threshold.rs`（REQ-8 下限表のデータ化・自動合否判定）
 - `crates/bench-harness/src/rounding.rs`（丸め規則の公開 API。`floor_lower_bound`）
-- `docs/spec/04-requirements.md` REQ-8（正本。段階的下限の受け入れ基準）
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-8（正本。段階的下限の受け入れ基準）
 - `scripts/bench/framework-compare/results/summary.md`（candle・burn との横並び計測。§8 参照）
 
 ## 8. フレームワーク横並び（candle 比）の達成状況（イシュー #1052）

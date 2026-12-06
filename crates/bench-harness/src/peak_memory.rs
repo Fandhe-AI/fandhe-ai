@@ -1,7 +1,7 @@
 //! GEMM 4096³ ピークメモリ計測ハーネス（REQ-14）。
 //!
 //! GEMM（M=N=K=4096, f32）の係数上限（理論最小ワーキングセット A+B+C ≈ 192MiB の 2 倍 = 384MiB
-//! 以内。`docs/spec/04-requirements.md`）を、`CpuMemory`／`CudaMemory`／`MetalMemory` の内部計測 API
+//! 以内。`docs/spec/archive/04-requirements.pre-behavior.md`）を、`CpuMemory`／`CudaMemory`／`MetalMemory` の内部計測 API
 //! （`fandhe_ai_tensor_core::memory_stats::MemoryStats`）で 3 バックエンド実測し記録を生成する。
 //!
 //! 計測対象の粒度: [`MemoryStats`] が計上するのは `MemoryOps`（`alloc_zeroed`／`upload`）経由の

@@ -172,8 +172,10 @@ security / ci）から抽出して本ファイルへ直接埋め込む（基準�
   成立しない形状は baseline。CUDA Tensor Core 経路の先例〉または**全形状一律 baseline
   方式**〈全形状を baseline 判定とする。Metal f32 split-K の先例〉のいずれか）で実測
   baseline 非後退方式（fail_count・総要素数一致・mean_abs_diff/max_abs_diff/max_rel_err
-  ceiling の fail-closed 検査）へ移行する変更は、正本仕様 `docs/spec/04-requirements.md`
-  REQ-2「2026-09-02 追記・Tensor Core 経路の受け入れ判定方式」＋「2026-09-12 追記・
+  ceiling の fail-closed 検査）へ移行する変更は、正本仕様
+  `docs/spec/04-behavior/api-multi-backend.md`（`BACK-12`〜`BACK-22`。旧 REQ-2。
+  原文は `docs/spec/archive/04-requirements.pre-behavior.md`）
+  「2026-09-02 追記・Tensor Core 経路の受け入れ判定方式」＋「2026-09-12 追記・
   実測ベースライン非後退方式の適用対象の一般化」が正式な合格条件として規定する判定
   方式に該当し、弱体化として扱わない（受け入れ基準の正は spec 側。上記 2 方式に該当
   しない粒度・構造基準に合致しないカーネルへの適用は例外の対象外。適用条件の詳細は

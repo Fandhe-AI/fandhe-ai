@@ -6,13 +6,13 @@
 
 - ツリー: ルート #2499 → Phase 7 #2841 → **#2857（本記録）**。実装 issue の起票は本記録のマージ後に update-issue-tree で行う（本 issue では起票しない）。
 - 本記録の作成を指示した根拠: `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`（2026-10-08、リポジトリ所有者本人）。承認範囲は **設計の記録まで**。
-- 案 C（REQ-9 の境界の段階化）自体の承認は別 URL（`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6033824965`、2026-10-07。spec `docs/spec/04-requirements.md:458`）で、上記と混同しない。同行と `:237` は「公開面の追加・数値判定方式・`Op`／`BackendOps` の拡張は本追記では承認しない」と明記している。
+- 案 C（REQ-9 の境界の段階化）自体の承認は別 URL（`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6033824965`、2026-10-07。spec `docs/spec/archive/04-requirements.pre-behavior.md:458`）で、上記と混同しない。同行と `:237` は「公開面の追加・数値判定方式・`Op`／`BackendOps` の拡張は本追記では承認しない」と明記している。
 - したがって §5 の facade 公開形、§6 の判定方式、§8 の拡張要否は **すべて推奨案であり未承認**。承認の代行はしない。
 - 追記（#2933）: その後、`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6067263650` 項 1 で第 1 段階の公開形（3 名・greedy・B = 1）が承認された。範囲と確定シグネチャは §17。判定方式・サンプリング版・論点 1・2・3・5・7・8 は未承認のまま。
 
 ## 2. 境界（spec を正とする）
 
-正は `docs/spec/04-requirements.md:237`（REQ-9 2026-10-08 追記）。背景は `docs/facade-serving-infrastructure-spec-proposal.md` §3・§5 案 C。
+正は `docs/spec/archive/04-requirements.pre-behavior.md:237`（REQ-9 2026-10-08 追記）。背景は `docs/facade-serving-infrastructure-spec-proposal.md` §3・§5 案 C。
 
 | 区分 | 項目 | 備考 |
 |---|---|---|
@@ -204,7 +204,7 @@ CUDA／Metal 対 CPU の parity は実装 issue で `#[ignore]` 分離する。�
 
 ## 14. 出典
 
-- spec: `docs/spec/04-requirements.md:237`・`:458`（読むのみ）
+- spec: `docs/spec/archive/04-requirements.pre-behavior.md:237`・`:458`（読むのみ）
 - `docs/facade-serving-infrastructure-spec-proposal.md`（§3・§5）、`docs/facade-generate-decision.md`（§13・§17.4）、`docs/kv-cache-design.md`（§3.5・§7・§15.5）、`docs/facade-predict-batches-phase-metrics-decision.md` §8.4、`docs/compat-api-scope.md` §5、`docs/autodiff-functional-transforms-design.md`（書式の先例）
 - ソース: `crates/autodiff/src/generate/mod.rs`、`crates/autodiff/src/nn/attention.rs`、`crates/tensor-core/src/{rng.rs,tensor.rs}`、`crates/facade/src/inference/mod.rs`、`crates/facade/src/nn/kv_cache.rs`、`crates/facade/tests/api_surface.rs`
 

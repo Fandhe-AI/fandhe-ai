@@ -1,5 +1,5 @@
-//! `MultiheadAttention` Module（親 #1605・`docs/spec/04-requirements.md` REQ-9・
-//! `docs/compat-api-scope.md` §1.2）。
+//! `MultiheadAttention` Module（親 #1605・`docs/spec/archive/04-requirements.pre-behavior.md`
+//! REQ-9・`docs/compat-api-scope.md` §1.2）。
 //!
 //! **設計**: 新規 `Op`／`BackendOps` メソッド／カーネルを追加せず、projection・head 分割・
 //! attention 本体・head 結合を既存 `Var` 演算と `nn::Linear`（q/k/v/out の 4 層）の合成で組む。

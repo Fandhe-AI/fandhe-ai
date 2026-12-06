@@ -13,7 +13,7 @@
 ## 1. 前提・現状
 
 - **PoC-v2-3 実測**（`docs/spec/03-poc/poc-v2-3-cuda-gemm/README.md`）: tiled f32 GEMM が 1.832 TFLOPS（M=N=K=4096）。同一実機・同一形状での PyTorch f16 実効値は 97.6 TFLOPS（tensor core 経路）。tiled/PyTorch 比は f32 で約 10.3%、f16（自作カーネルは tensor core 未使用のためスカラー実装のまま）で約 1.9%。tensor core 化により「現在の tiled 実装から 1 桁以上の改善余地がある」と見積もられている（同 README「tensor core 化の段階見積もり」節）。
-- **REQ-11**（`docs/spec/04-requirements.md`「REQ-11: 行列演算ユニットの活用」）: CUDA バックエンドで Tensor Core（WMMA/mma）を用いた自作カーネルの実装を受け入れ基準とする。実装完了までは tiled 実装を暫定経路とし、tensor core 化を REQ-8 の CUDA 最適化後下限（暫定 40%）達成の前提条件として明記する。
+- **REQ-11**（`docs/spec/archive/04-requirements.pre-behavior.md`「REQ-11: 行列演算ユニットの活用」）: CUDA バックエンドで Tensor Core（WMMA/mma）を用いた自作カーネルの実装を受け入れ基準とする。実装完了までは tiled 実装を暫定経路とし、tensor core 化を REQ-8 の CUDA 最適化後下限（暫定 40%）達成の前提条件として明記する。
 - **`crates/backend-cuda` の現状**: `device.rs`（動的ロード・panic 回避ゲート、TASK-1.7a／#32・TASK-1.9a／#44）・`error.rs`・`nvrtc.rs`（NVRTC コンパイル基盤）・`kernels.rs`（`gemm_naive_f32`/`gemm_naive_f16` の CUDA C ソース文字列のみ。tiled 版は未着手）・`gemm.rs`（naive カーネル起動ラッパー）が存在する。`BackendOps`/`BackendError` へのフルマッピングは TASK-1.9c（#46）のスコープであり本クレートでは未実装。tensor core 版カーネルはソース・起動 API ともに未着手であり、本設計メモが実装（#61 以降）の起点になる。
 
 ## 2. sm_121（GB10）の Tensor Core 対応状況
@@ -98,7 +98,7 @@ CUTLASS の階層構造（ブロックタイル → warp タイル → fragment 
 TASK-11.2（#66）でディスパッチ規則を設計・実装する際、本メモから引き渡す事項:
 
 - **compute capability 判定**: WMMA f16 経路は compute capability 7.0 以降、TF32 経路は 8.0 以降で有効化可能（sm_121 はいずれも満たす）。cc 7.0 未満（対象外だがフォールバック設計上の下限として記録）では tensor core 経路そのものを無効化し、既存の tiled 経路にフォールバックする。
-- **形状境界**: v1 の autotune 実測知見（M=N=K=512 が境界となる傾向、`docs/spec/04-requirements.md` REQ-11「経路選択」受け入れ基準）は CubeCL 前提の参考値であり、v2 の自作ディスパッチでの再検証を要する。PoC-v2-3 の tiled 実測（512 で PyTorch 比 26.6% 達成、2048/4096 で未達）と合わせて考えると、小規模形状では tensor core 化前でも一定の相対性能を確保できている可能性があり、tensor core 経路への切替境界は「tiled で十分な形状」と「tensor core が必要な形状」を実測に基づき再設定する必要がある。
+- **形状境界**: v1 の autotune 実測知見（M=N=K=512 が境界となる傾向、`docs/spec/archive/04-requirements.pre-behavior.md` REQ-11「経路選択」受け入れ基準）は CubeCL 前提の参考値であり、v2 の自作ディスパッチでの再検証を要する。PoC-v2-3 の tiled 実測（512 で PyTorch 比 26.6% 達成、2048/4096 で未達）と合わせて考えると、小規模形状では tensor core 化前でも一定の相対性能を確保できている可能性があり、tensor core 経路への切替境界は「tiled で十分な形状」と「tensor core が必要な形状」を実測に基づき再設定する必要がある。
 - **フォールバック条件**: (1) toolkit 非搭載・NVRTC が `<mma.h>` を解決できない環境、(2) compute capability が WMMA/TF32 の要件を満たさない環境、(3) M/N/K がタイル最小単位（fragment shape）に満たない極小形状、の 3 条件では tiled 経路（既存実装）へフォールバックする設計とすること。
 - これらはディスパッチ規則の設計・実装そのものではなく、#66 が設計時に踏まえるべき前提条件の列挙に留める。
 
@@ -520,4 +520,4 @@ swizzle 節への本イシュー判断の参照追記）は本イシュー内で
 - [NVRTC 13.3 公式ドキュメント](https://docs.nvidia.com/cuda/nvrtc/index.html)（ヘッダ解決の仕組み、`nvrtcCreateProgram` への渡し方）
 - [NVIDIA/cutlass](https://github.com/NVIDIA/cutlass)（tag `v4.7.0`、commit `dcf215af68a2d08d305076c152a06f201728cd53`。11 節の一次ソース根拠。BSD-3-Clause ライセンス、コード・コメントの転記は行わず事実の指摘のみを記載）
 - `docs/spec/03-poc/poc-v2-3-cuda-gemm/README.md`（CUDA tiled GEMM 実測・tensor core 化の段階見積もり）
-- `docs/spec/04-requirements.md`（REQ-2・REQ-8・REQ-11）
+- `docs/spec/archive/04-requirements.pre-behavior.md`（REQ-2・REQ-8・REQ-11）

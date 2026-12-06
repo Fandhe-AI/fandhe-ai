@@ -1,6 +1,6 @@
 # ディスパッチ規則設計（TASK-11.2a）
 
-> 役割・参照元: 本文書は REQ-11（`docs/spec/04-requirements.md`）の受け入れ基準
+> 役割・参照元: 本文書は REQ-11（`docs/spec/archive/04-requirements.pre-behavior.md`）の受け入れ基準
 > 「経路選択（ディスパッチ規則）」に対応する**設計**文書であり、TASK-11.2（#66）
 > の第 1 段（TASK-11.2a・本イシュー #67）の成果物である。規則の**実装・抽象層
 > 統合**は TASK-11.2b（#68）、**境界形状の実測再検証**は TASK-11.2c（#69）、
@@ -44,17 +44,17 @@
   選択は、**決定的な規則ベース**で行う。実行時ベンチマークによる自動選択
   （v1 の CubeCL autotune 相当の探索）は行わない。
   - 根拠 1: REQ-11 は v2 で「CubeCL の autotune ではなく自作ディスパッチ規則
-    に置き換える」と書き直し済みである（`docs/spec/04-requirements.md:23`・
+    に置き換える」と書き直し済みである（`docs/spec/archive/04-requirements.pre-behavior.md:23`・
     `:228`・`:238`）。
   - 根拠 2: REQ-13 は、CubeCL/Burn の autotune 探索コストがコールド起動時で
     PyTorch 比約 21〜24 倍遅くなる主要因であると実測している
-    （`docs/spec/04-requirements.md:258`）。探索ベースの経路選択は本ライブラリ
+    （`docs/spec/archive/04-requirements.pre-behavior.md:258`）。探索ベースの経路選択は本ライブラリ
     が回避すべき起動コストのボトルネックそのものであり、規則ベース設計は
     この教訓を踏まえる。
 - 利用者向けの明示切替 API（feature flag・環境変数・API 引数）は**提供しない**。
   - 根拠: REQ-11 受け入れ基準「行列演算ユニットの活用は、ライブラリの明示的な
-    設定項目として利用者に提供しないこと」（`docs/spec/04-requirements.md:237`）。
-    v1 方針の維持でもある。
+    設定項目として利用者に提供しないこと」
+    （`docs/spec/archive/04-requirements.pre-behavior.md:237`）。v1 方針の維持でもある。
   - 先行事例: `crates/backend-cpu/src/gemm_blis/microkernel.rs` は ISA
     dispatch（AVX-512／AVX2+FMA／scalar・NEON）について「環境変数等による
     dispatch 上書き機構は設けない（外部入力が `unsafe` の駆動経路に影響しない
@@ -401,7 +401,7 @@ ceiling 承認・反映を経て有効化済み。
 
 ## 7. 出典一覧
 
-- `docs/spec/04-requirements.md` REQ-11（226〜241 行）・REQ-2（66 行以降）・
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-11（226〜241 行）・REQ-2（66 行以降）・
   REQ-8（性能下限節）・REQ-13（256〜266 行）
 - `docs/spec/05-tasks.md` TASK-11.1〜11.3（333〜352 行）
 - `docs/spec/03-poc/poc-8-matrix-unit/README.md`（512 境界・Metal 20.5 倍・

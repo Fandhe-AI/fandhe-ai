@@ -4,7 +4,7 @@
 
 本文書は `docs/spec/05-tasks.md` TASK-10.2（REQ-10・Could・M3、前提タスク TASK-10.1）の成果物であり、`docs/typed-shape-design.md`（TASK-10.1a・#98）§8「既知の限界」が見出しレベルで引き継いだ 4 項目を詳細化する。TASK-10.1 は #99（実装・`crates/tensor-core/src/typed.rs`）・#100（テスト整備・`crates/tensor-core/tests/typed_shape.rs`）を経て完了済み（#97 クローズ）であり、本文書はその実装済み API を対象に限界を記録する。
 
-- **REQ-10**（`docs/spec/04-requirements.md:211-224`）: 型レベル shape safety の限定適用に関する要件。受け入れ基準のうち本文書が対応するのは次の 2 点。
+- **REQ-10**（`docs/spec/archive/04-requirements.pre-behavior.md:211-224`）: 型レベル shape safety の限定適用に関する要件。受け入れ基準のうち本文書が対応するのは次の 2 点。
   - `:222` 「値が偶然一致するケースは型でも実行時でも検出できない」という型安全性の限界をドキュメントに明記すること
   - `:219` rank（次元数）の検証は自作テンソル型自体の設計で担保し、rank を型に載せるかを自作 API 設計時に決定してドキュメントに記録すること
 - **TASK-10.2**（`docs/spec/05-tasks.md:324-329`）: 上記 2 点に加え、rank 検証を自作テンソル型がどう保証するか（v1 は Burn 標準 API 前提だったが v2 では設計自体で保証する必要がある点）の明記を成果物 `docs/typed-shape-limitations.md` に求める。

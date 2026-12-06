@@ -42,7 +42,7 @@ Graph capture の延長で扱う範囲を #1632 で整理する」と記載済�
 | F5 | `BackendOps::run_fused(&self, plan, leaves: &[&Tensor<f32>])` はホスト `Tensor` の葉を受け取りホスト `Tensor` を返す（既定実装は `Unsupported`）。GPU で elementwise 融合を延長する場合、プランごとに H2D／D2H を伴い、デバイス常駐化しない限り固定費が支配的になりうる | `crates/tensor-core/src/backend_ops.rs:1906-1915` |
 | F6 | CUDA Graph capture（#1349）は学習 step の **update 区間（`sgd_step_device_tracked`）限定**。step 全体 capture は forward／backward のホスト境界（readback 同期・pageable H2D）により構造的に不可。exec update（`cuGraphExecUpdate_v2`）は新規 `unsafe` 生 FFI が必要。tape レベル構造キー・forward／backward capture はスコープ外のまま。#1350 の GB10 実測で性能は中立（既定基準未達）・既定 OFF 維持。bit 同一契約は #1480 で重み勾配まで拡張済み | `docs/backend-cuda-graph-step-capture-design.md` §0・§2・§3.2・§4.4・§5.1・§7、`docs/perf/train-step-phase-breakdown.md` §16 |
 | F7 | 「コンパイル済み静的グラフ」に最も近い既存機構: `DeviceParamStore::predict_device_chain`（推論 forward チェーン単一同期化。#1579／#1688）・`Op::LinearResident`／`Op::LinearAct`（reuse 経路のデバイス常駐 GEMM＋epilogue 融合）・`BackendOps::linear_forward_device`（#1216）・Metal encode-only コマンドバッチング。いずれも MLP 学習／推論経路に手書きで特化した静的チェーンであり、汎用グラフをトレース・書き換えて自動生成したものではない | `docs/inference-chain-single-sync-design.md` §9・`docs/device-resident-update-design.md`・`docs/inference-forward-fixed-cost-design.md` §3.2・`docs/perf/train-linear-epilogue-fusion.md` |
-| F8 | REQ-12 の受け入れ基準は「利用者が明示的に融合を制御する API は提供しない」。v2 では `facade` を唯一の公開面・composition root 集約で充足する読み替えが確定済み（2026-08-08 注記・#52）。`docs/kernel-fusion.md` §1(c)「matmul・softmax を含む複合 WL では融合効果を前提とした性能目標を設定しない」は現行も維持されている（同 doc §7） | `docs/spec/04-requirements.md` REQ-12「2026-08-08 注記」・`docs/kernel-fusion.md` §1(c)(d)・§7 |
+| F8 | REQ-12 の受け入れ基準は「利用者が明示的に融合を制御する API は提供しない」。v2 では `facade` を唯一の公開面・composition root 集約で充足する読み替えが確定済み（2026-08-08 注記・#52）。`docs/kernel-fusion.md` §1(c)「matmul・softmax を含む複合 WL では融合効果を前提とした性能目標を設定しない」は現行も維持されている（同 doc §7） | `docs/spec/archive/04-requirements.pre-behavior.md` REQ-12「2026-08-08 注記」・`docs/kernel-fusion.md` §1(c)(d)・§7 |
 | F9 | 既存 opt-in の実装型: `AtomicBool` ＋ facade setter/getter の対（`set_cuda_graph_step_enabled`／`set_cuda_gemm_precision`／`set_metal_split_k_gemm_enabled`／`set_cuda_pinned_h2d_enabled`）。`Sequential::compile()` のような利用者向けモデル最適化フラグは存在しない | `crates/facade/src/lib.rs:475`・`:546`・`:635`・`:673` |
 | F10 | `docs/kernel-fusion.md` §6「Metal は elementwise 未実装」・§3 表 1「CUDA／Metal reduction 融合は進行中」の記述は現行コードと乖離している（Metal `elementwise.rs`／`scalar_op_source.rs`・`MetalBackendOps::run_fused`〈`crates/backend-metal/src/ops.rs:2857`〉が既に存在する）。本 doc はこの古い記述を引き継がず、ドリフトとしてのみ §8 に記録する | `crates/backend-metal/src/elementwise.rs`・`crates/backend-metal/src/ops.rs:2857` |
 
@@ -192,7 +192,8 @@ REQ-12 の文言が Burn／CubeCL 前提だった旧版の名残を持つこと�
 - `docs/inference-chain-single-sync-design.md`・`docs/device-resident-update-design.md`・
   `docs/inference-forward-fixed-cost-design.md`（デバイス常駐チェーンの設計記録）
 - `docs/fusion-graph-design.md`（融合 IR・backward 対象外契約）
-- `docs/spec/04-requirements.md` REQ-9・REQ-12（メイン checkout で参照。編集しない）
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9・REQ-12（メイン checkout で参照。
+  編集しない）
 - `crates/autodiff/src/tape.rs`・`crates/tensor-core/src/fusion/`・
   `crates/backend-cpu/src/fused_elementwise.rs`・`crates/backend-cuda/src/ops.rs`・
   `crates/backend-metal/src/ops.rs`・`crates/facade/src/lib.rs`（§2 の出典行）

@@ -12,7 +12,8 @@ TASK-13.1（#169〜#171）の実測記録 `docs/perf/startup-cost-measurement.md
 
 **短命プロセスユースケース（CLI・サーバーレス関数等）は、初期スコープに含めない（未対応）。**
 
-REQ-13 の受け入れ基準 4 点目（`docs/spec/04-requirements.md:264`「短命プロセスのユースケース
+REQ-13 の受け入れ基準 4 点目（`docs/spec/archive/04-requirements.pre-behavior.md:264`
+「短命プロセスのユースケース
 〈CLI・サーバーレス関数等〉を初期スコープに含めるかどうかを、本要件の対応方針決定と合わせて明示すること
 〈未対応の場合は除外事項に追記すること〉」）に対応し、本ドキュメントの「除外事項への追記文案（申し送り）」
 節に追記文案を記録する。
@@ -37,12 +38,12 @@ TASK-13.1 実測記録（`docs/perf/startup-cost-measurement.md`）の要点:
 
 実測記録自身が「CUDA/Metal 実機転記が完了するまでは、本記録の CPU 実測部分・構造差分の定性分析のみを
 判断材料として扱う」（`docs/perf/startup-cost-measurement.md:216-217`）と明記しており、本決定もこの制約を
-そのまま引き継ぐ。REQ-13 が主眼とする「頻繁なプロセス起動を伴うユースケース」（`docs/spec/04-requirements.md:257`）
+そのまま引き継ぐ。REQ-13 が主眼とする「頻繁なプロセス起動を伴うユースケース」（`docs/spec/archive/04-requirements.pre-behavior.md:257`）
 は GPU バックエンド（CUDA・Metal）を含む構成が実運用上の主対象であり、その定量実測が欠けたまま
 「初期スコープに含める」と宣言することは安全側の判断ではない。
 
 参考として、v1（Burn/CubeCL・DGX Spark GB10 実機）の起動コストはウォーム時 PyTorch 比約 1.9〜2.7 倍・
-コールド時約 21〜24 倍（`docs/spec/04-requirements.md:258`、PoC-5）だが、これは CubeCL の autotune 探索・
+コールド時約 21〜24 倍（`docs/spec/archive/04-requirements.pre-behavior.md:258`、PoC-5）だが、これは CubeCL の autotune 探索・
 プロセスごとのシェーダー JIT コンパイルに起因する v1 固有の構造であり、v2（完全自作コア）はいずれも構造的に
 持たない設計（`docs/dispatch-rules-design.md` の静的ディスパッチ規則、`docs/perf/startup-cost-measurement.md:171-177`
 「構造差分」節）である。このため v1 実測値をそのまま v2 の短命プロセス対応可否の根拠にはできない
@@ -58,7 +59,8 @@ TASK-13.1 実測記録（`docs/perf/startup-cost-measurement.md`）の要点:
    でも構造的な問題がないことを実測済みの事実として記録する。ただし本決定はこれをもって「初期スコープでの
    正式サポート」を宣言するものではない（GPU バックエンドを含む構成全体の判断が必要なため）
 3. **再判定トリガーを明示する**: 下記「再判定トリガー」節の条件が満たされた時点で本決定を再検討する
-4. **申し送りメモを残す**: `docs/spec/04-requirements.md`（正本 submodule）は本タスクでは編集しない
+4. **申し送りメモを残す**: `docs/spec/archive/04-requirements.pre-behavior.md`（正本 submodule）
+   は本タスクでは編集しない
    （TASK-13.2 の制約・`out-of-scope-tracking.md` 準拠）。除外事項への追記は spec リポジトリ
    （Fandhe-AI/fandhe-ai-spec）側での対応とし、追記文案を下記に記録する
 
@@ -83,7 +85,7 @@ measurement.md`「CUDA 実測結果」節・「Metal 実測結果」節）。し
 
 ## 除外事項への追記文案（申し送り。spec リポジトリ側での対応を要する）
 
-`docs/spec/04-requirements.md` の「除外事項（v1 スコープ外）」節（`docs/spec/04-requirements.md:316` 以降）へ
+`docs/spec/archive/04-requirements.pre-behavior.md` の「除外事項（v1 スコープ外）」節（`docs/spec/archive/04-requirements.pre-behavior.md:316` 以降）へ
 以下の追記を提案する。本追記の実施は Fandhe-AI/fandhe-ai-spec 側で行い、本リポジトリの
 `docs/spec/` は編集しない（`out-of-scope-tracking.md`「仕様変更が必要な場合」準拠）。
 

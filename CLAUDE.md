@@ -76,7 +76,7 @@ fandhe-ai/
     ├── README.md            # docs/ 配下（設計判断記録・perf 実測記録・perf/logs 実測ログ）の注釈付き索引。doc の新設・追記に伴う索引更新は本ファイルに対して行い CLAUDE.md には書かない（CLAUDE.md から逐語移設）
     ├── perf/                # 性能実測・下限確定の記録群（`performance-floor-decision.md` ほか。GEMM 最適化の実測記録を含む。個々の doc の索引は `docs/README.md`）
     └── spec/                # 正本 submodule（fandhe-ai-spec。編集禁止）
-        ├── 04-requirements.md  # REQ-1〜14
+        ├── 04-behavior/        # ビヘイビア定義（SSOT。旧 REQ-1〜14 は archive/ に保存）
         ├── 05-tasks.md         # TASK 一覧（4h 粒度）
         ├── 06-roadmap.md       # M0〜M5・全 51 タスク
         └── 03-poc/             # PoC 実測（v2 系は poc-v2-*）

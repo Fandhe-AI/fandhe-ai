@@ -195,7 +195,7 @@ cargo-semver-checks の分類名は、開発機の 0.51.0 で `cargo semver-chec
 - 破壊的変更が無い場合も 0.14.0（追加が多数のため patch にしない）
 - `=0.13.0` で固定している利用者（framework-compare の第 9 区分ピン等）は、明示的にピンを上げるまで影響を受けない
 - 運用ゲートの先例: `docs/autodiff-var-dtype-multiplexing-design.md` 契約 4（`BREAKING CHANGE` 運用と版数運用は不可分）
-- **spec との食い違い**: 0.x の minor での破壊は版上は合法だが、spec の「追加のみ」の文言（`docs/spec/04-requirements.md` の `:236`・`:238`・`:383`・`:405`。計画時点の行番号で、本 worktree では submodule 未展開のため再確認していない）と食い違う。**spec は編集しない**。(a) は #3715 の改訂提案が必要、(b) は不要。改訂提案を spec リポへ出すかは #3718 の論点 3
+- **spec との食い違い**: 0.x の minor での破壊は版上は合法だが、spec の「追加のみ」の文言（`docs/spec/archive/04-requirements.pre-behavior.md` の `:236`・`:238`・`:383`・`:405`。計画時点の行番号で、本 worktree では submodule 未展開のため再確認していない）と食い違う。**spec は編集しない**。(a) は #3715 の改訂提案が必要、(b) は不要。改訂提案を spec リポへ出すかは #3718 の論点 3
 
 ### 3.4 所有者へ戻す論点
 

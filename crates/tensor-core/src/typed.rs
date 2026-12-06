@@ -3,7 +3,7 @@
 //! 基盤層の `Tensor<T>` は rank・shape を実行時値として持つ（`docs/public-api-design.md` §2.5）。
 //! safetensors/ONNX から読む重みの shape は実行時にしか決まらないため、この設計は変えない。
 //! 本モジュールはその上に積む後続レイヤーで、コンパイル時に shape が固定される層（全結合層の重み・bias 等）に
-//! 限って const generics による型レベル shape 検証を提供する（`docs/spec/04-requirements.md` REQ-10）。
+//! 限って const generics による型レベル shape 検証を提供する（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-10）。
 //!
 //! # 適用境界
 //!

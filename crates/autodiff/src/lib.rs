@@ -8,7 +8,8 @@
 //!
 //! **`compat` の移設**: 唯一のサポート対象実装は `fandhe_ai::compat`（`facade` クレート）にある
 //! （compat 公開面を composition root と同じ `facade` クレートへ一本化するサポート境界。
-//! `docs/compat-api-scope.md`「サポート境界」節・`docs/spec/04-requirements.md:209-210` 参照）。
+//! `docs/compat-api-scope.md`「サポート境界」節・
+//! `docs/spec/archive/04-requirements.pre-behavior.md:209-210` 参照）。
 //! 本クレートの `compat` モジュール（`pub mod compat`・非推奨シム）は、既存の
 //! `fandhe_ai_autodiff::compat::{array, Sequential, SequentialVars}` 利用コードのソース互換性を保つ
 //! ために旧実装を複製して残したもの（詳細は `crates/autodiff/src/compat/mod.rs` モジュール doc 参照）。

@@ -1,6 +1,7 @@
 # 線形代数（inv／solve／det／qr／cholesky／svd）・matrix_norm の設計
 
-イシュー #1621（親イシュー #1573「Tier 2: 線形代数」・`docs/spec/04-requirements.md`
+イシュー #1621（親イシュー #1573「Tier 2: 線形代数」・
+`docs/spec/archive/04-requirements.pre-behavior.md`
 REQ-9 2026-09-12 追記・fandhe-ai-spec#65/#66・PR #69）。`torch.linalg.{inv, solve,
 det, qr, cholesky, svd, matrix_norm}` 相当を facade（`fandhe_ai::Var`）へ追加した設計
 記録。

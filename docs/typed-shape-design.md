@@ -12,7 +12,7 @@
 
 ## 1. 目的・spec 根拠
 
-- **REQ-10**（`docs/spec/04-requirements.md:211-224`）: アーキテクチャ上固定される次元（レイヤーの in/out features 等）についてのみ、コンパイル時 shape 検証を自作テンソル `Tensor<T>` の上の限定レイヤーとして提供する。
+- **REQ-10**（`docs/spec/archive/04-requirements.pre-behavior.md:211-224`）: アーキテクチャ上固定される次元（レイヤーの in/out features 等）についてのみ、コンパイル時 shape 検証を自作テンソル `Tensor<T>` の上の限定レイヤーとして提供する。
 - **TASK-10.1**（`docs/spec/05-tasks.md:317-322`）: PoC-7 の試作方針（const generics）を自作テンソル型（`tensor-core`）の上で実装する。アーキテクチャ上固定される次元に限定し、バッチ次元・シーケンス長など実行時変動次元には適用しない。
 - **PoC-v2-1「テンソル型の設計判断」**（`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/README.md` 実施内容 1 節の表）: 自作テンソル基盤の shape 検査方式は**実行時検査**（`Tensor::new` が `ShapeError` を返す）に確定済み。理由は safetensors／ONNX からロードする重みの shape は実行時にしか決まらない（モデル構造が動的）ため。型レベル検査は「コンパイル時に shape が既知な層（固定サイズの Linear 層等）」に限定して後続 PoC・実装フェーズで追加検討する、と明記されている。
 - **v1 PoC-7**（`docs/spec/03-poc/poc-7-type-safety/README.md`、v1 の Burn 互換 API 上の実測。参考実績として位置づけ）: 誤りパターン P1〜P6 を列挙し、動的 shape 方式（方式X）はコンパイル時検出 1/6（16.7%）、型レベル方式（方式Y）は 6/6（100%、うち P6 連結軸は部分保証）を達成した。バッチ次元を型に載せると可変バッチ推論と衝突する点、値の偶然一致（P4'/P5'）は型でも実行時でも検出できない構造的な残存リスクである点が、基盤非依存の設計方針として v2 に引き継がれている。

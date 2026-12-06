@@ -13,7 +13,7 @@ stats・train／eval）を確定する役割を持つ。CUDA／Metal は既定
 `Unsupported`（ホスト参照実装へフォールバック）のまま兄弟 issue へ引き継ぐ。
 
 本 issue は本クレート内で**初めて train／eval でモードにより挙動が変わる
-層**を実装する（`docs/spec/04-requirements.md` REQ-9 2026-09-12 追記
+層**を実装する（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-9 2026-09-12 追記
 Tier 1「Module の train／eval」〈#1758〉で用意した機構の最初の実利用者）。
 
 ## 1. レイアウト契約（`tensor-core::batch_norm_layout`）

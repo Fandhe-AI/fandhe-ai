@@ -2,7 +2,7 @@
 
 イシュー #1340「将来の AMD（ROCm/HIP）バックエンド追加に備えたバックエンド抽象層の境界（warp 幅の実行時パラメータ化・シャッフルのマスク差異吸収・cooperative launch の区別・stream 優先 API）を設計記録として書く」に対応する。親: #1333（Phase 4 横断データパス）・ルート: #1269。
 
-本ドキュメントは **コード変更を伴わない設計記録のみ**である。実装（`crates/**`）・テスト・依存・ガードレール閾値・数値一致許容誤差はいずれも変更しない。ROCm/HIP は REQ-2 の受け入れ基準上、引き続き対象外（`docs/spec/04-requirements.md` REQ-2・`docs/backend-matrix.md` §3.4「ROCm・Vulkan は対象外」）であり、本ドキュメントは対象範囲の変更ではなく、将来 ROCm/HIP バックエンドを追加する場合に必要となる抽象層の境界を先に言語化しておく「備え（readiness）」の記録である。仕様変更が必要になった場合は正本である `docs/spec/`（fandhe-ai-spec リポジトリ）側への提案とし、本リポでは `docs/spec/` を編集しない。
+本ドキュメントは **コード変更を伴わない設計記録のみ**である。実装（`crates/**`）・テスト・依存・ガードレール閾値・数値一致許容誤差はいずれも変更しない。ROCm/HIP は REQ-2 の受け入れ基準上、引き続き対象外（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2・`docs/backend-matrix.md` §3.4「ROCm・Vulkan は対象外」）であり、本ドキュメントは対象範囲の変更ではなく、将来 ROCm/HIP バックエンドを追加する場合に必要となる抽象層の境界を先に言語化しておく「備え（readiness）」の記録である。仕様変更が必要になった場合は正本である `docs/spec/`（fandhe-ai-spec リポジトリ）側への提案とし、本リポでは `docs/spec/` を編集しない。
 
 棚卸し時点の HEAD SHA: `a659d0497f09cbafc2f31b821ff133d96bcb80b7`（2026-09-07）。`file_path:line` は同 SHA 時点のもの。後続の変更で行番号がずれる可能性があるため、参照する際は当該コミット、または近傍のコミットで再確認すること。
 
@@ -184,7 +184,7 @@ HIP では `hipCtx*`／`hipModule*` は legacy 扱いで、新規コードは `h
 - `.claude/skills/amd-rocm/references/hip/cooperative-groups.md`（`hipLaunchCooperativeKernel`）
 - `docs/backend-switching-design.md`（cfg ベースバックエンド切替の既存設計）
 - `docs/backend-matrix.md` §3.4（ROCm・Vulkan 対象外の既存記述）
-- `docs/spec/04-requirements.md` REQ-2
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-2
 - `docs/cuda-streamk-decision.md`・`docs/perf/cuda-gemm-tiled-pipeline-persistent.md`（persistent／Stream-K 実装の現況）
 - `docs/backend-cuda-async-execution-design.md`・`docs/backend-metal-command-batching-design.md`（stream・コマンドバッファの既存同期契約）
 - `cudarc =0.19.8`（`src/driver/safe/launch.rs` の `launch_cooperative` シグネチャ。Cargo.lock 記載バージョン）

@@ -3,7 +3,7 @@
 > 本 doc は、DDP 初期形（std のみの TCP によるホスト側 ring all-reduce。spec `:386-393`）の設計判断を、実装前に具体値まで確定する記録である。後続 #3144〜#3149 は本記録に従う。所有者判断 D-A（推奨形を記録に書き、そのまま実装へ進む）と D-B（DDP は実装へ進める）に基づく（§11）。
 
 - 基準コミット: origin/main `0d2b22c9`。`docs/spec` ポインタ `7534c9c93bd4443bc13b1a6ab91c7a2db4c2e033`
-- 参照する spec の行（`docs/spec/04-requirements.md`）: `:363`・`:377-385`・`:386-393`。行番号は submodule 更新でずれうるため、参照時に再確認すること
+- 参照する spec の行（`docs/spec/archive/04-requirements.pre-behavior.md`）: `:363`・`:377-385`・`:386-393`。行番号は submodule 更新でずれうるため、参照時に再確認すること
 - コード変更なし・依存追加なし。`docs/spec` と既存の決定記録は編集しない
 
 ## 0. 結論
@@ -150,7 +150,8 @@
 
 ## 12. 出典
 
-- spec `docs/spec/04-requirements.md` `:363`・`:377-385`・`:386-393`（fandhe-ai-spec#85）
+- spec `docs/spec/archive/04-requirements.pre-behavior.md` `:363`・`:377-385`・`:386-393`
+  （fandhe-ai-spec#85）
 - `docs/ddp-host-collective-spec-proposal.md`・`docs/ddp-grade-up-conditions.md`・`docs/facade-multi-gpu-ddp-decision.md`・`docs/autodiff-determinism-mode-design.md`
 - `crates/autodiff/src/optim/device_store.rs:1976`・`:3942`、`crates/autodiff/src/determinism.rs`
 - イシュー #3141〜#3149

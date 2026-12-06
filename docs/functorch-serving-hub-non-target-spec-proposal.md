@@ -1,11 +1,12 @@
 # forward-mode AD・関数変換・サービング基盤の非目標と特定モデルハブ連携のコア非搭載の明記提案（(b) 形式提案文案・実装しない）（#2194）
 
-基準コミット: `9fe4b5231ad53883e4aff072e44a589ac548baaf`（2026-09-27）。`docs/spec` submodule ポインタ `e43704a7baefd1489d3f1716571064ab65c5eed6`。`file_path:line` は同コミット時点のもの。後続の変更で行番号がずれる可能性があるため、参照する際は当該コミット、または近傍のコミットで再確認すること。rebase 後の再確認（`origin/main` `34a2f98a`。§1.2）で、基準コミット以降に main へ入った決定との整合を取り直した。`docs/spec` submodule ポインタは不変で、本 doc が引用する `file_path:line`（`docs/spec/04-requirements.md:233`・`crates/autodiff/src/create_graph.rs:268`・`crates/facade/src/model.rs:464`）は `34a2f98a` でも同じ行を指す。
+基準コミット: `9fe4b5231ad53883e4aff072e44a589ac548baaf`（2026-09-27）。`docs/spec` submodule ポインタ `e43704a7baefd1489d3f1716571064ab65c5eed6`。`file_path:line` は同コミット時点のもの。後続の変更で行番号がずれる可能性があるため、参照する際は当該コミット、または近傍のコミットで再確認すること。rebase 後の再確認（`origin/main` `34a2f98a`。§1.2）で、基準コミット以降に main へ入った決定との整合を取り直した。`docs/spec` submodule ポインタは不変で、本 doc が引用する `file_path:line`（`docs/spec/archive/04-requirements.pre-behavior.md:233`・`crates/autodiff/src/create_graph.rs:268`・`crates/facade/src/model.rs:464`）は `34a2f98a` でも同じ行を指す。
 
 ## §0 結論（最初に読む）
 
 - **コード変更なし**（`crates/**`・`Cargo.toml`／`Cargo.lock`・`docs/spec/`〈正本 submodule〉・tolerance／baseline・ガードレール閾値は一切変更していない）。
-- 追記先は REQ-9「引き続き対象外」列挙（`docs/spec/04-requirements.md:233`）である。
+- 追記先は REQ-9「引き続き対象外」列挙（`docs/spec/archive/04-requirements.pre-behavior.md:233`）
+  である。
 - sparse／complex は同列挙に既記載のため（`docs/tensor-core-sparse-complex-decision.md` §3。#1633）、**本提案では spec 改定を行わず、新規 spec issue を起票しない**。既存の統合引用に留める。
 - §5 の spec (b) 形式提案文案は**起票していない**（未実施。§6 の承認事項 1 を参照）。
 - 以下は本提案に含めない: トークナイザ（`docs/tokenizer-non-target-spec-proposal.md`・#2086）、言語バインディング・TensorFlow SavedModel 形式（`docs/python-binding-tf-format-non-target-spec-proposal.md`・#2193）、分散学習・量子化の網羅対応（既存の除外事項。従属関係のみ §3-C で言及する）。
@@ -65,7 +66,7 @@
 
 `docs/tensor-core-sparse-complex-decision.md` §3・§6（#1633）の結論（案 A・段階 0・非対応の明文化）を統合引用する。FFT は実部・虚部の対で表す実テンソル表現（`docs/autodiff-fft-design.md`）であり、complex dtype の非目標を再開しない。
 
-**本提案は sparse／complex について spec 改定を行わず、新規 spec issue を起票しない**。REQ-9「引き続き対象外」列挙（`docs/spec/04-requirements.md:233`）に既に明記されており、`docs/tensor-core-sparse-complex-decision.md` §3 が spec 整合を確認済みである。
+**本提案は sparse／complex について spec 改定を行わず、新規 spec issue を起票しない**。REQ-9「引き続き対象外」列挙（`docs/spec/archive/04-requirements.pre-behavior.md:233`）に既に明記されており、`docs/tensor-core-sparse-complex-decision.md` §3 が spec 整合を確認済みである。
 
 ### C. サービング基盤（HTTP サーバ／スケジューラ・paged attention・連続バッチング・speculative decoding）
 
@@ -240,7 +241,7 @@ SavedModel 形式（実装リポ #2193）とは独立した項目であり、起
 | `docs/kv-cache-design.md` | KV キャッシュの対象範囲内確定（#2084） |
 | `crates/autodiff/src/create_graph.rs:268` | `Tape::backward_create_graph`（HVP 提供済み） |
 | `crates/facade/src/model.rs:464` | `ModelRegistry`（ローカルキャッシュ限定） |
-| `docs/spec/04-requirements.md:233` | REQ-9「引き続き対象外」列挙（追記先） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:233` | REQ-9「引き続き対象外」列挙（追記先） |
 | `.claude/rules/deps-policy.md` | 許容依存 9 区分 |
 | `.claude/rules/security.md` | A03 インジェクション観点 |
 | `docs/tokenizer-non-target-spec-proposal.md` | (b) 形式・起票用 draft 形式の precedent（#2086） |

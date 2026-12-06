@@ -54,7 +54,7 @@
 
 ## 3. spec 整合の確認結果
 
-- REQ-9「引き続き対象外」列挙（`docs/spec/04-requirements.md:233`）に KV キャッシュ・トークナイザ・サービング基盤を指す語は現れない。Tier 1／Tier 2（`04-requirements.md:227-231`）にも該当する行はない。
+- REQ-9「引き続き対象外」列挙（`docs/spec/archive/04-requirements.pre-behavior.md:233`）に KV キャッシュ・トークナイザ・サービング基盤を指す語は現れない。Tier 1／Tier 2（`04-requirements.md:227-231`）にも該当する行はない。
 - 「除外事項（Won't・格上げ条件付き）」節にも KV キャッシュ・トークナイザ・サービング基盤の bullet はなく、量子化・複数 GPU／DDP のような格上げ条件表（a〜e）は定義されていない。
 - したがって 3 項目とも `docs/compat-api-scope.md` §2 の「未定義（Tier 列挙にも『引き続き対象外』にも該当しない残余。5 節手続きの対象）」に該当する（`docs/compat-api-scope.md:291-295`）。実装着手には同 §5 の範囲拡張手続き（経路 1: spec 側 REQ-9 改定、経路 2: 本リポでのユーザー承認＋issue 起票）を要する。
 - グラフ最適化の区分 A／B／C 自体は #1632 で既に整理済み（`docs/autodiff-graph-optimization-scope-decision.md`）であり、本 issue は区分 B 各候補のゲート状況を HEAD で更新するのみで、区分自体の再定義は行わない。
@@ -140,7 +140,7 @@
 
 ## 12. 出典一覧
 
-- `docs/spec/04-requirements.md` REQ-9（メイン checkout で参照。編集しない）
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9（メイン checkout で参照。編集しない）
 - `docs/compat-api-scope.md` §1／§2／§5
 - `docs/compat-feature-gap.md` §2.16
 - `docs/autodiff-graph-optimization-scope-decision.md`（区分 A／B／C の原典）
@@ -154,7 +154,7 @@
 
 ## 13. 後続 #2086
 
-イシュー #2086「トークナイザ非目標の spec 明記提案（(b) 形式・実装しない）」は、本 doc §5.2／§6 が確定した「トークナイザは非目標（案 D）」判定を変更せず、spec 正本（`docs/spec/04-requirements.md`）へ明記するための (b) 形式提案文案を `docs/tokenizer-non-target-spec-proposal.md` に確定した（未起票。実起票は §10 承認事項 4 のまま未取得）。追記先は REQ-9「引き続き対象外」列挙（`docs/spec/04-requirements.md:233`）であることを同 doc で再確認済み。本 doc §1〜§12 の既存本文は不変。
+イシュー #2086「トークナイザ非目標の spec 明記提案（(b) 形式・実装しない）」は、本 doc §5.2／§6 が確定した「トークナイザは非目標（案 D）」判定を変更せず、spec 正本（`docs/spec/archive/04-requirements.pre-behavior.md`）へ明記するための (b) 形式提案文案を `docs/tokenizer-non-target-spec-proposal.md` に確定した（未起票。実起票は §10 承認事項 4 のまま未取得）。追記先は REQ-9「引き続き対象外」列挙（`docs/spec/archive/04-requirements.pre-behavior.md:233`）であることを同 doc で再確認済み。本 doc §1〜§12 の既存本文は不変。
 
 ## 14. 後続 #2618
 

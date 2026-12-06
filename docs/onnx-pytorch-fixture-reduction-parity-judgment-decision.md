@@ -8,14 +8,14 @@ PyTorch 実生成 ONNX fixture 突合）の縮約系判定方式を確定する�
 ## 1. 背景・spec との切り分け
 
 親 #2185 の受け入れ条件チェックボックスは「PyTorch ONNX export との import
-往復で bit 同一を確認する」と記していた。一方 `docs/spec/
-04-requirements.md` REQ-7 の受け入れ基準本体（`04-requirements.md:182`
+往復で bit 同一を確認する」と記していた。一方
+`docs/spec/archive/04-requirements.pre-behavior.md` REQ-7 の受け入れ基準本体（`04-requirements.md:182`
 「数値一致基準（v2 方式）」の箇条書き）は「PyTorch 参照値に対し判定式
 `abs_err / (|ref| + 1e-6) ≤ 1e-3` を満たすこと（PoC-v2-6 事前固定基準と
 同一）」とのみ定めており、bit 同一（`to_bits()` 完全一致）は要求して
 いない。同「詳細」節（`04-requirements.md:174`）も PoC-v2-6 の実測根拠
 として「PyTorch 参照値との最大相対誤差 0.000000」を記すのみである。
-`docs/spec/04-requirements.md` 全体で「ビット」（bit 完全一致）に言及する
+`docs/spec/archive/04-requirements.pre-behavior.md` 全体で「ビット」（bit 完全一致）に言及する
 箇所は REQ-2（v1 Burn 基盤上でのバックエンド間 3 系統一致。`04-requirements.
 md:7`・`:19`・`:22`・`:69`）に限られ、REQ-7 の受け入れ基準には現れない。
 REQ-7 事前固定式 `abs_err / (|ref| + 1e-6) <= 1e-3`

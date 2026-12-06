@@ -17,7 +17,7 @@
 対象は `docs/compat-api-scope.md` §1.2「Conv1d／Conv2d | #1606」・
 `docs/compat-feature-gap.md` §2.7「`nn.Conv1d`/`Conv2d`」（難度 XL・
 「なし」）が指す欠落機能で、spec REQ-9 2026-09-12 追記（
-`docs/spec/04-requirements.md:231`）の Tier 1 に列挙されている。
+`docs/spec/archive/04-requirements.pre-behavior.md:231`）の Tier 1 に列挙されている。
 
 本 doc は HEAD `c9d7a21a906e2ad6e2e7dce706678f55c10a3ed5` 時点のコードを
 根拠とする。tolerance・`BASELINES` 等の既存 baseline は変更しない。
@@ -669,7 +669,7 @@ channels_last・`padding_mode ≠ zeros`・`padding='same'`／`'valid'`
   #1715（`gemm_batched`）・#1213／#1214／#1215（VJP 転置入口）・
   #1566／#1659（bias 縮約 `f64`）・#1756（pad）・#1616（state_dict）。
 - `docs/compat-api-scope.md` §1.2・`docs/compat-feature-gap.md` §2.7・
-  `docs/spec/04-requirements.md:231`（REQ-9 2026-09-12 追記）。
+  `docs/spec/archive/04-requirements.pre-behavior.md:231`（REQ-9 2026-09-12 追記）。
 - `.claude/rules/coding-rust.md`（FMA 契約・長軸縮約 `f64`・REQ-8）。
 - `docs/pooling-ops-design.md`（#1727）: レイアウト・引数命名の共有
   規約・負分子拒否ゲートの先例。

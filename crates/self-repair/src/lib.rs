@@ -5,7 +5,7 @@
 //! 試行ログは改竄検知可能な形式で記録する。
 //!
 //! 「検出 → 可否判断 → 修正生成 → 検証 → 取り込み/却下」の 1 ループ
-//! （`docs/spec/04-requirements.md` REQ-3。構造は PoC-2 の 3 題材に従う）を、
+//! （`docs/spec/archive/04-requirements.pre-behavior.md` REQ-3。構造は PoC-2 の 3 題材に従う）を、
 //! 種別共通の trait 群（[`stages`]）と状態遷移（[`runner::SelfRepairLoop`]）で実装する。
 //!
 //! # モジュール構成

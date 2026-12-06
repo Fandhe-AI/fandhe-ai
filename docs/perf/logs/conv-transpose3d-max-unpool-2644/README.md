@@ -31,7 +31,7 @@ CPU（`CpuBackendOps`）版は同テストファイルの属性なしテスト�
   `im2col3d`／`col2im3d` は CUDA／Metal とも既定 `Unsupported` を返す（`crates/backend-cpu/tests/
   backend_ops_dispatch.rs` の `*_im2col3d_col2im3d_are_unsupported_not_panic` で固定）ため、autodiff 側の
   ホストフォールバック（`eval::im2col3d`／`col2im3d`）へ到達する。forward・`d_input`・`d_weight`・`d_bias` は
-  REQ-2 統一複合判定を満たす見込み（CUDA の TF32 opt-in を有効にした場合は `docs/spec/04-requirements.md` REQ-2 の
+  REQ-2 統一複合判定を満たす見込み（CUDA の TF32 opt-in を有効にした場合は `docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 の
   Tensor Core 経路の判定方式に従う）。
 - MaxUnpool: 既存の GPU `scatter`（forward。`Overwrite`）・`gather`（VJP）が実機で走る。重複索引を含む最後の書き手の
   契約が GPU カーネルでも保たれるかが確認点で、forward・勾配とも bit 一致する見込み。**GPU の `scatter` が重複索引で

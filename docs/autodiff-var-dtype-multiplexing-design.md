@@ -306,7 +306,7 @@ pub struct GradientsF64(/* 内部 GradientsF64 */);
 - `docs/compat-feature-gap.md` §2.12（`docs/compat-feature-gap.md:321-322`・`:1938`）
 - `docs/autodiff-higher-order-grad-decision.md` §8（分類表の手法的前例）
 - `docs/tensor-core-cast-design.md`（`Var::cast` の非微分契約）
-- `docs/spec/04-requirements.md` REQ-9・REQ-11
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9・REQ-11
 - `.claude/rules/coding-rust.md`「バックエンド構成」節
 - `crates/autodiff/src/var.rs:107`（`Var`）・`crates/autodiff/src/tape.rs:1934`（`Tape`）・`:91`（`Op`）・`:1445`（`for_each_input`）
 - `crates/tensor-core/src/element.rs:123`（`Scalar`）・`typed_ops.rs:33-49`（`TypedOps`）

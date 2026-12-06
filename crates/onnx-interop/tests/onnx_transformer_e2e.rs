@@ -3,7 +3,7 @@
 //! `tests/onnx_decode.rs` の `transformer_onnx_decodes_expected_graph_structure` は decode・
 //! `build_graph` までを固定する。本ファイルは `onnx::interp::run` によるグラフ実行まで通し、
 //! PyTorch 参照出力（`tests/fixtures/pytorch-transformer/reference.json`）と数値一致を確認する
-//! （`docs/spec/04-requirements.md:161`）。
+//! （`docs/spec/archive/04-requirements.pre-behavior.md:161`）。
 //!
 //! ## 判定式
 //!
