@@ -818,6 +818,7 @@ fn replay_op<'c>(
             bias,
             params,
             compute_dtype,
+            ..
         } => {
             let bias_m = bias.map(|b| get_mirror(mirror, b)).transpose()?;
             conv::replay_conv2d(

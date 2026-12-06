@@ -2,11 +2,14 @@
 //! （設計 `docs/metal-conv-backward-tape-resident-design.md` §4 の第 1 段）。
 //!
 //! 能力ゲート（`BackendOps::conv2d_backward_prefers_resident`）が `true` のバックエンドだけが使う。
+//! db は GPU に積まず、上流勾配からホストの f64 逐次和（`bias_grad_channels_f64`）で作る。
 //! encode 前に判る未対応は `Ok(None)`（従来合成へ戻す）。encode 後の失敗は黙ってホストへ落とさずエラーで返す。
 
 use fandhe_ai_tensor_core::buffer::DeviceBufferView;
+use fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64;
 use fandhe_ai_tensor_core::{
-    BackendError, BackendOps, Conv2dParams, DispatchFailureCell, Tensor, conv2d_out_shape,
+    BackendError, BackendOps, Conv2dParams, DispatchFailureCell, ShapeError, Tensor,
+    conv2d_out_shape,
 };
 
 use crate::error::AutodiffError;
@@ -57,9 +60,6 @@ pub fn conv2d_backward_resident_unchecked(
         _ => return Ok(None),
     }
     let (w_numel, cout) = (weight.numel(), w_shape[0]);
-    let total = w_numel.checked_add(cout).ok_or_else(|| {
-        AutodiffError::InvalidArgument("conv2d resident: grad size overflow".into())
-    })?;
 
     let be = AutodiffError::Backend;
     // 順伝播は device buffer を持ち越さず（`Tape` は `Send` で保持できない）、host 値の同一性も
@@ -67,7 +67,7 @@ pub fn conv2d_backward_resident_unchecked(
     let x_dev = mem.upload(input).map_err(be)?;
     let w_dev = mem.upload(weight).map_err(be)?;
     let g_dev = mem.upload(upstream).map_err(be)?;
-    let mut grad = mem.alloc_zeroed(&[total]).map_err(be)?;
+    let mut grad = mem.alloc_zeroed(&[w_numel]).map_err(be)?;
     let token = DispatchFailureCell::new();
 
     let x_view = DeviceBufferView::new(&x_dev, 0, in_shape).map_err(be)?;
@@ -79,7 +79,7 @@ pub fn conv2d_backward_resident_unchecked(
         g_view,
         params,
         &mut grad,
-        (0, want_bias.then_some(w_numel)),
+        (0, None),
         &token,
     ) {
         Ok(()) => {}
@@ -100,22 +100,20 @@ pub fn conv2d_backward_resident_unchecked(
             "conv2d resident: download_many returned fewer tensors".into(),
         ));
     };
-    // dw と db は読み戻した 1 本のバッファの zero-copy view（複製しない）。
-    if grad_h.numel() != total {
+    if grad_h.numel() != w_numel {
         return Err(AutodiffError::InvalidArgument(
             "conv2d resident: grad readback length mismatch".into(),
         ));
     }
-    let dw = grad_h
-        .narrow(0, 0, w_numel)
-        .and_then(|t| t.reshape(w_shape))
-        .map_err(AutodiffError::Shape)?;
+    let dw = grad_h.reshape(w_shape).map_err(AutodiffError::Shape)?;
+    // db は (n, p) 昇順の f64 逐次和（token 確認後。GPU 失敗時に無駄な計算をしない）。
     let db = if want_bias {
-        Some(
-            grad_h
-                .narrow(0, w_numel, cout)
-                .map_err(AutodiffError::Shape)?,
-        )
+        let p = g_shape[2]
+            .checked_mul(g_shape[3])
+            .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
+        let g = crate::eval::dense_vec_ref(upstream);
+        let data = bias_grad_channels_f64(&g, g_shape[0], cout, p).map_err(AutodiffError::Shape)?;
+        Some(Tensor::new(data, &[cout]).map_err(AutodiffError::Shape)?)
     } else {
         None
     };

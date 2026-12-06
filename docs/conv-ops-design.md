@@ -331,10 +331,12 @@ groups を `gemm_batched` の broadcast で吸収する（新規バッチカー�
 ## 6. VJP（d_input は転置畳み込み・d_weight は相関）
 
 `Op::Conv2d { input, weight, bias: Option<NodeId>, stride, padding,
-dilation, groups }`（`col` は Op に**キャッシュしない**。backward で
-`im2col` を再計算する。理由: col は入力の `kH·kW` 倍のメモリで、決定的
-コピーのため再計算コストは GEMM より小さい。`docs/autodiff-checkpoint-
-design.md` の「再計算で実メモリを減らす」方針と整合）。
+dilation, groups, saved_col }`（forward の `col` は `saved_col` に**常に保持**し、
+合成経路の backward の d_weight が使う。im2col は算術のない決定的コピーなので
+再計算値と bit 同一。メモリ増と引き換えに backward の im2col 再計算を省く所有者
+判断〈イシュー #4898〉。`None`〈常駐 forward・`ops.conv2d` override〉は従来どおり
+再計算し、shape 不一致の `Some` は fail-closed）。Metal の常駐 backward は GPU 上で
+自前に im2col を作るため `saved_col` を使わない（保持分はメモリだけ増える）。
 
 `g = upstream.reshape([N, G, Cout_g, P])`。
 
@@ -577,6 +579,9 @@ d_input スキップは `docs/autodiff-nograd-leaf-dinput-skip-decision.md`
   ために単一 `f64` アキュムレータを N 軸全体で維持する実装契約が必須**
   （§6.1 の「正しさ条件」参照。チャンクごとに独立した部分和を計算して
   後で合算する方式は不可）。
+- 保持した col（#4898）は `N·G·K_g·P·4` バイトで、`Tape::reset`／`rollback_to`
+  まで生きる。C3 形（N=64・Cin=64・stride 1・Lout=L）の k=3/5/7 は L=256 で
+  約 12.6／21.0／29.4 MB（3 層で約 63 MB）、L=64 で約 3.1／5.2／7.3 MB。
 - broadcast weight の N 倍実体化（`gemm_batched` 既定）・`dw_full` の
   一時確保は v1 受容。回避策（バッチ軸を M 軸へ畳み込む
   `[N·P, K]ᵀ` 形式等）は §11 の性能 issue へ。

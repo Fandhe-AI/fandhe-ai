@@ -33,11 +33,11 @@ use crate::eval;
 use crate::grad::{
     ArgExtremum, adaptive_avg_pool2d_with_fallback, argext_with_fallback, avg_pool2d_with_fallback,
     batch_norm_infer_with_fallback, batch_norm_train_with_fallback, cast_from_f32_with_fallback,
-    concat_with_fallback, conv_transpose2d_with_fallback, conv2d_with_fallback,
-    embedding_forward_with_fallback, gather_with_fallback, interpolate_with_fallback,
-    max_pool2d_with_fallback, min_with_fallback, one_hot_with_fallback, pad_with_fallback,
-    scalar_binary_with_fallback, scalar_unary_with_fallback, scatter_with_fallback,
-    sort_with_fallback, topk_with_fallback, unique_with_fallback,
+    concat_with_fallback, conv_transpose2d_with_fallback, embedding_forward_with_fallback,
+    gather_with_fallback, interpolate_with_fallback, max_pool2d_with_fallback, min_with_fallback,
+    one_hot_with_fallback, pad_with_fallback, scalar_binary_with_fallback,
+    scalar_unary_with_fallback, scatter_with_fallback, sort_with_fallback, topk_with_fallback,
+    unique_with_fallback,
 };
 use crate::tape::{NodeId, Op, Tape, materialize_fallible, materialize_non_fallible};
 
@@ -3406,6 +3406,7 @@ impl<'t> Var<'t> {
             None => None,
         };
 
+        let mut saved_col = None;
         let value_out = match crate::conv_forward_resident::conv2d_forward_resident(
             self.tape.ops(),
             &input_val,
@@ -3415,14 +3416,18 @@ impl<'t> Var<'t> {
             &out_shape,
         )? {
             Some(v) => v,
-            None => conv2d_with_fallback(
-                self.tape.ops(),
-                &input_val,
-                &weight_val,
-                bias_val.as_ref(),
-                &params,
-                &out_shape,
-            )?,
+            None => {
+                let (v, col) = crate::grad::conv2d_with_fallback_keep_col(
+                    self.tape.ops(),
+                    &input_val,
+                    &weight_val,
+                    bias_val.as_ref(),
+                    &params,
+                    &out_shape,
+                )?;
+                saved_col = col;
+                v
+            }
         };
         if value_out.shape() != out_shape {
             return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
@@ -3439,6 +3444,7 @@ impl<'t> Var<'t> {
                 bias: bias.map(|b| b.id),
                 params,
                 compute_dtype: fandhe_ai_tensor_core::ScalarDType::F32,
+                saved_col,
             },
             value_out,
         );
@@ -3546,6 +3552,7 @@ impl<'t> Var<'t> {
                 bias: bias.map(|b| b.id),
                 params,
                 compute_dtype: dtype,
+                saved_col: Some(col),
             },
             value_out,
         );
