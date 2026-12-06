@@ -694,6 +694,9 @@ mod gemm_regblock_real_device_tests_4893;
 // イシュー #4893: 旧カーネルとレジスタブロッキング版の GPU 時間 A/B（実機 #[ignore]・診断）。
 #[cfg(all(test, target_os = "macos"))]
 mod conv_bwd_gemm_regblock_diag_tests_4893;
+// イシュー #4918: conv 順伝播の常駐経路の A/B 計時（実機 #[ignore]・診断）。
+#[cfg(all(test, target_os = "macos"))]
+mod conv_fwd_resident_ab_diag_tests_4918;
 
 // `MTLCreateSystemDefaultDevice` は CoreGraphics framework がリンクされた
 // バイナリでのみ確実にデバイスを返す（プレーンな CLI バイナリ ―― 本クレートの
