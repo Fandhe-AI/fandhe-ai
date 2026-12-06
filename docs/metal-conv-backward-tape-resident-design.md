@@ -320,3 +320,31 @@ GPU 時間（`GPUEndTime - GPUStartTime`）の 5 round の中央値。C3 形（N
 ### 限界
 - 1 機体（Mac mini M4）の孤立実行の値で、§9.5 の注意（旧方式の計測ツリー・転置の単発計測）を引き継ぐ。M4 Max は測らない。
 - 変更後の内訳は §8.3・§9.3・§11 の合成で、実測していない。
+
+## 14. 順伝播の常駐経路の切り替え口と bias 融合バッチ（#4917）
+
+### 変更
+- 切り替え口: `crates/backend-metal/src/conv_forward_resident_runtime.rs`。プロセスワイドの `AtomicBool`（`SeqCst`）で、`MetalBackendOps::conv2d_forward_prefers_resident` が呼び出しごとに読む。**既定は OFF**（`CONV_FORWARD_RESIDENT_DEFAULT_ENABLED = false`。ドリフト検出テストあり）。テスト・A/B 用に `__set_conv_forward_resident_enabled`／`__conv_forward_resident_enabled`（`#[doc(hidden)]`）を置く。環境変数・facade の公開面はない。既定の切り替えは #4918（事前登録規則に従う A/B）で行う。
+- bias あり経路のバッチ化: 従来は `(n, co)` ごとの `n = 1` の TN GEMM（C3 形で 1 層 8,192 dispatch）。`(n, g)` の NN をバッチ軸 1 dispatch にし、行方向の bias `bias[g * Cout_g + row]` と任意の ReLU を epilogue へ融合する。新カーネルは `gemm_tiled_strided_batched_bias{,_rb2,_rb4}`。`gemm_rb_body` に `ROW_BIAS` のテンプレート引数を足したが、`ROW_BIAS = false` の既存カーネルの生成コード・引数・数値は不変。
+- 計画は `ConvForwardPlan::bias_batch()`（純関数。stride の u32 収容・C の非重複を検査し、通らなければ `None` で従来の `(n, co)` ループへ落とす）。
+
+### dispatch 数（C3 形・1 層）
+
+| 経路 | im2col | GEMM | その他 |
+|------|--------|------|--------|
+| 変更前の常駐（bias あり） | 1 | 8,192 | なし |
+| 変更後の常駐 | 1 | 1（バッチ 64。`MAX_BATCH_PER_DISPATCH` 以下で分割なし） | なし |
+| 参考: tape の従来経路 | 1 | 64 | broadcast add 1（op ごとに完了待ち） |
+
+### 数値契約と安全性
+- 累積部は既存のバッチ版と同一（TILE 幅・kk 昇順の `fma`・A/B の 0 埋め）。`acc + bias` は tape の broadcast `add` と同じ f32 加算 1 回。tolerance・baseline・REQ-2 判定は不変。
+- REQ-8: bias の添字にも手動境界検査（`gi * bias_sg + row < bias_len`。範囲外は書かない）。ホスト側は最初の encode より前に bias 範囲を `check_buffer_args` で検査する。
+- 新規 `unsafe` は 0。bias の結線は MT-3（`set_buffer_arg_at`）・MT-2（`set_u32_args`）の監査済みヘルパーだけを使い、既存 `unsafe` ブロックは変更していない。シェーダーの新設と結線の変更は security-auditor の監査対象で、所有者の承認は得ていない。
+
+### 検証
+- Linux: `conv_forward_model` の単体テスト（全 z 展開と tape 合成のホスト模型 bit 一致・C3 形 k=3/5/7 の dispatch 数・`None` 条件）、`shader_source_evidence`（FMA 順・境界検査・bias 添字検査）。
+- Mac mini（M4・単独実行。ps ゲート前後とも通過）: `conv2d_forward_resident_tape_real_device` の 3 件（C3 形 k=3/5/7、特殊値、groups>1）が、スイッチ ON/OFF の tape 出力と `to_bits` で一致し、`conv2d_forward_resident_unchecked` が `Some` を返すことを確認した。既存の `conv2d_forward_device`・`conv2d_backward_resident`・`conv2d_backward_device` の実機テストも通過。
+- 未計測: 学習 step の wall・GPU 時間（#4918 が A/B で測る）。完了待ち回数の診断カウンタは取っていない。
+
+### 限界
+- 常駐経路では `saved_col` が `None` になり、逆伝播は col を作り直す（#4894 からの仕様）。NoBias 経路のバッチ化と `gemm_tiled_bias_act` 本体のレジスタブロッキングは対象外。
