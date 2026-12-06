@@ -290,7 +290,7 @@ GPU 時間（`GPUEndTime - GPUStartTime`）の 5 round の中央値。C3 形（N
 - 変更: 常駐経路は weight 部品を `(0, None)` で呼び、db を GPU に積まない（転置 im2col(g) と縮約カーネルの db 側が消える）。db は token 確認後に上流勾配から `bias_grad_channels_f64`（`(n, p)` 昇順の f64 逐次和・最後に 1 回 `f32`）で作る。
 - 数値契約: tolerance・baseline・soft-f64 の bit 一致契約は不変。合成経路と同じ核なので CPU tape と bit 一致し、従来の GPU 縮約とも bit 一致する（NaN はクラス一致）。
 - テスト: `crates/backend-cpu/tests/conv2d_backward_resident_parity.rs`（offsets が `(0, None)` であること・従来 db 経路との bit 一致・`-0.0`・非 contiguous 上流）。
-- 実測: Mac mini の W0 wall 比較と Metal 実機テストは**未計測・未検証**（本ブランチは Linux でのみ検証）。§9 の見込みは単一スレッドで約 9 ms/conv の短縮。
+- 実測: Mac mini の W0 wall 比較と Metal 実機テストは**未計測・未検証**（本ブランチは Linux でのみ検証）。後続の #4921 で GPU 内訳を実測した（§14）。§9 の見込みは単一スレッドで約 9 ms/conv の短縮。
 - 見送り: ホスト db の並列化、明示 flush による GPU との重ね合わせ、`train_chain` の db、dW 縮約の高速化（#4891。判断は §13）。
 - なお §2・§4 の db 行は、常駐経路ではホスト縮約に読み替える（`train_chain` は GPU の db を使い続ける）。
 
@@ -320,3 +320,50 @@ GPU 時間（`GPUEndTime - GPUStartTime`）の 5 round の中央値。C3 形（N
 ### 限界
 - 1 機体（Mac mini M4）の孤立実行の値で、§9.5 の注意（旧方式の計測ツリー・転置の単発計測）を引き継ぐ。M4 Max は測らない。
 - 変更後の内訳は §8.3・§9.3・§11 の合成で、実測していない。
+
+## 14. 常駐経路の GPU 内訳を現行の経路で測り直す（#4921）
+
+### 14.1 手順
+- 診断 `conv_backward_wait_diag_tests_4871.rs` の W1／W2 を現行の常駐経路（grad 長 `w_numel`・offsets `(0, None)`・db はホストの `bias_grad_channels_f64`・dW／dX の GEMM は `dw_batch()`／`batch()` が Some なら 1 encode）へ合わせ、5 段（im2col_x／dw_gemm／dw_reduce／dx_gemm／col2im）と host_db に分けた。本番コードは変えていない。
+- 規則は計測前に `docs/perf/logs/conv-bwd-wait-split-4921/RULE.txt` として固定した（RULE-4871 は不変）。5 round・別プロセス・偶数 round は逆順・各 round の前後に ps ゲート。機体は Mac mini（Apple M4）のみ。
+- 計測ツリーは `env_info` の `rev_stamp_head`（`6ee17159d`）。生ログと集計は `docs/perf/logs/conv-bwd-wait-split-4921/`。
+
+### 14.2 hard 条件
+- 機体同定・`.rev-stamp`・W0 の wait 差分 1・タイムスタンプ取得・dX／dW／db の bit 一致と有限・ps ゲート 5 round・全 150 行の充足は成立した。
+- 構造検査（診断が実行時に assert）: W2 のラベル列の連結が W1 と一致・W0 の encode 数（5）が W1 の dispatch 数と一致・コマンドバッファ差分 1・バッチ数 1・C3 形でバッチ GEMM 経路。以後、本番の段の構成が変わると診断が落ちる（db を GPU へ戻す・per-call へ戻す・段を足す等）。
+
+### 14.3 結果（µs。5 round の中央値の中央値）
+
+| k | W0 wall | W1 commit_wait | W1 gpu_busy | W1 host_fixed | host_db | W1 wall |
+|---|---|---|---|---|---|---|
+| 3 | 5008 | 3600 | 3014 | 551 | 553 | 4938 |
+| 5 | 6811 | 5446 | 4882 | 561 | 547 | 6800 |
+| 7 | 8612 | 7218 | 6656 | 559 | 547 | 8586 |
+
+W2 の段別 gpu_busy（括弧は Σ に占める割合）:
+
+| k | im2col_x | dw_gemm | dw_reduce | dx_gemm | col2im |
+|---|---|---|---|---|---|
+| 3 | 573（19%） | 813（27%） | 236（8%） | 767（26%） | 613（20%） |
+| 5 | 934（19%） | 1333（27%） | 373（8%） | 1268（26%） | 964（20%） |
+| 7 | 1301（20%） | 1794（27%） | 514（8%） | 1732（26%） | 1314（20%） |
+
+- dispatch は 5・バッチ 1・autoflush なし。F0／F1 の commit_wait は約 145〜165 µs で、W1 の host_fixed（約 550 µs）の方が大きい（段ごとの同期の床は W2 の host_fixed 250〜560 µs）。
+- 転送（upload＋readout＋host_post）の W1 wall に対する比は 0.15／0.11／0.09、host_db は 0.11／0.08／0.06。
+
+### 14.4 解釈
+- Σ W2 gpu_busy（3003／4873／6655）は W1 gpu_busy と 1% 以内で一致し、§13 の推定（3065／4966／6807）とも 2〜3% 内。§13 の合成推定は実測と整合した。
+- dw_reduce は 8% で、§13 の再検討条件 (a)（40% 以上）に当たらない。§13 の判断（dW 側の soft-f64 縮約の高速化を見送る）を覆す材料はない。
+- W0 wall は §8.3（17816／21280／24576）の約 28〜35%、`train-c3-step-breakdown.md` §18.2 の層 B（4.8／6.9／8.3 ms）と同水準（k=3 は +4%、k=5 は −1%、k=7 は +4%）。
+- W0 wall の和 20.4 ms は実 step の待ち約 51 ms の 50% 未満のため、RULE の規則 5 により孤立実行は下限・優先順は参考扱い。この閾値は #4871 の経路に対するもので、経路が速くなった今は常に該当する。
+
+### 14.5 次に詰める段の候補（RULE の規則を機械的に適用。起票はしない）
+- 規則 1〜3 はどれにも当たらず、規則 4 により k=3／5／7 とも「単独の支配項なし」。比の大きい順は gpu_busy/commit_wait（0.84／0.90／0.92）が他（0.06〜0.15）を大きく上回り、GPU 計算が待ちの大半を占める。
+- GPU 側の候補は dw_gemm（27%）と dx_gemm（26%）の合計 53%、続いて im2col_x と col2im の各 19〜20%。いずれも 40% 未満で単独段の改善で支配的になる見込みはない。dW・dX の GEMM を 2 割縮めても W1 wall の約 6〜7%（k=3 で約 0.3 ms）。
+- ホスト側は host_db（約 0.55 ms・W1 wall の 6〜11%）と upload（約 0.65 ms・k=3 で 13%）。ホスト db の並列化は §12 で見送り済みで、k=3 で最大 0.5 ms 前後（10%）の見込み。
+- どれを実施するかは所有者判断（本件は記録のみ）。
+
+### 14.6 限界
+- 1 機体（Mac mini M4）・孤立実行・W2 は段ごとに同期するためキャッシュ・オーバーラップが実運用と異なる（W2 の gpu_busy 和は W1 と一致したが commit_wait の和は一括より大きい）。M4 Max は測らない。
+- バッチ GEMM のカーネル（rb4／tiled16）はラベルに出ない。診断は本番と同じ自動選択関数を呼び、bit 一致で担保する。
+- host_db は連続入力。非連続の上流の稠密化コストは含まない。

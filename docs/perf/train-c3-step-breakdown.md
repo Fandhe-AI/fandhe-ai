@@ -660,7 +660,7 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 - 1 機体（Mac mini・Apple M4）・1 日の測定。M4 Max は測っていない。
 - 各変更（#4890・#4892・#4893・#4895〜#4898）の単独の寄与は測っていない。Metal の逆伝播の短縮が #4890・#4892・#4893 のどれによるかは分離していない。
 - #4894 は Metal で通らないままで、順伝播の改善には寄与していない。有効化の判断（`docs/metal-conv-backward-tape-resident-design.md` §10 の有効化規則に基づく A/B）は本件では測っていない。
-- conv 逆伝播の `gpu_busy` の内訳（#4913 の申し送り）は未計測。診断 `conv_backward_wait_diag_tests_4871` は、段の構成（RULE の W2 は縮約を `bias_dw_reduce` 1 段で測る）が db をホストへ移した後の本番経路と合うかを確かめられず、RULE を変えずに有効な値が取れるとは言えないため実行していない。診断の更新と判断は所有者に委ねる。
+- conv 逆伝播の `gpu_busy` の内訳（#4913 の申し送り）は未計測。診断 `conv_backward_wait_diag_tests_4871` は、段の構成（RULE の W2 は縮約を `bias_dw_reduce` 1 段で測る）が db をホストへ移した後の本番経路と合うかを確かめられず、RULE を変えずに有効な値が取れるとは言えないため実行していない。診断の更新と判断は所有者に委ねる。→ #4921 で診断を現行の経路へ更新し Mac mini で測った（`docs/metal-conv-backward-tape-resident-design.md` §14）。
 - 同日の測り直しは §15 の記録値と 1% 以内で一致した（CPU 0.3%・Metal 0.5%）。
 
 ## 19. SME が選ばれる形を `gemm_batched` のバッチ並列へ回す（#4919）

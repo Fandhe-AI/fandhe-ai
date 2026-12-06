@@ -1,0 +1,16 @@
+
+running 1 test
+test conv_backward_wait_diag_tests_4871::conv_bwd_wait_4921_k7 ... {"task":"conv_bwd_wait_4921","k":7,"arm":"w0","n":60,"wall_us":8582.125,"wait_min":1,"wait_max":1,"command_buffers_max":1,"encode_calls_max":5,"encode_calls_min":5}
+{"task":"conv_bwd_wait_4921","k":7,"arm":"w1","n":60,"upload_us":671.041,"encode_w_us":4.084,"encode_x_us":34.917,"commit_wait_us":7220.667,"gpu_busy_us":6655.876,"host_fixed_us":558.501,"readout_us":105.041,"host_db_us":545.834,"host_post_us":0.042,"wall_us":8579.667,"dispatches":5,"batches":1,"autoflush":false,"waits_max":1,"encode_calls":5,"labels":{"col2im_resident":1,"gemm_bias_grad_reduces":1,"gemm_strided_batched":2,"im2col_resident":1},"label_seq":["im2col_resident","gemm_strided_batched","gemm_bias_grad_reduces","gemm_strided_batched","col2im_resident"]}
+{"task":"conv_bwd_wait_4921","k":7,"arm":"w2","stage":"im2col_x","n":60,"encode_us":2.583,"commit_wait_us":1831.708,"gpu_busy_us":1302.000,"host_fixed_us":532.250,"dispatches":1,"label_seq":["im2col_resident"]}
+{"task":"conv_bwd_wait_4921","k":7,"arm":"w2","stage":"dw_gemm","n":60,"encode_us":11.042,"commit_wait_us":2137.166,"gpu_busy_us":1794.251,"host_fixed_us":342.166,"dispatches":1,"label_seq":["gemm_strided_batched"]}
+{"task":"conv_bwd_wait_4921","k":7,"arm":"w2","stage":"dw_reduce","n":60,"encode_us":10.167,"commit_wait_us":859.417,"gpu_busy_us":513.916,"host_fixed_us":345.083,"dispatches":1,"label_seq":["gemm_bias_grad_reduces"]}
+{"task":"conv_bwd_wait_4921","k":7,"arm":"w2","stage":"dx_gemm","n":60,"encode_us":10.417,"commit_wait_us":2034.417,"gpu_busy_us":1733.083,"host_fixed_us":300.791,"dispatches":1,"label_seq":["gemm_strided_batched"]}
+{"task":"conv_bwd_wait_4921","k":7,"arm":"w2","stage":"col2im","n":60,"encode_us":9.000,"commit_wait_us":1621.500,"gpu_busy_us":1315.666,"host_fixed_us":304.791,"dispatches":1,"label_seq":["col2im_resident"]}
+{"task":"conv_bwd_wait_4921","k":7,"arm":"w2","stage":"host_db","n":60,"wall_us":551.875}
+{"task":"conv_bwd_wait_4921","k":7,"arm":"f0","stage":"floor","n":60,"encode_us":2.542,"commit_wait_us":153.625,"gpu_busy_us":2.583,"host_fixed_us":151.041,"dispatches":1,"batches":1}
+{"task":"conv_bwd_wait_4921","k":7,"arm":"f1","stage":"floor","n":60,"encode_us":4.375,"commit_wait_us":163.709,"gpu_busy_us":8.500,"host_fixed_us":155.209,"dispatches":5,"batches":1,"depth":5}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1031 filtered out; finished in 1.94s
+
