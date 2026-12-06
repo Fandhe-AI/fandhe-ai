@@ -39,3 +39,12 @@
   - col2im: 1 スレッド 17〜37 ms → 既定 5〜23 ms（k=5 で 26 → 6〜12 ms）。
   - im2col: 1 スレッド 10〜35 ms → 既定 3〜17 ms。
   - 合計は GEMM の rayon と競合し run ごとの揺れが大きく、有意な比較にならなかった。
+
+## gemm_batched のバッチ方向並列（#4869）
+
+- 実装: `gemm_batched_into`（`ops.rs`）が、バッチ数 `>= max(2, 実効スレッド数)` かつ 1 GEMM の `m*n*k <= 2^24` のときだけ、バッチを rayon で分け各 GEMM を直列（`gemm_blis_serial_with_transpose`）で計算する。それ以外は従来どおり GEMM 内の 2D 並列。
+- 数値: 並列版と同じ `dispatch_region`・マイクロカーネルを使い K 方向の縮約順は不変（split-K なし）。変わるのは M・N の分け方だけで、bit 一致する（`ops.rs` の `batch_strategy_tests`・`gemm_batched_parity.rs` の C3 形）。
+- aarch64 で SME の m=64 専用経路が選ばれる形は対象外（直列版が NEON になりカーネルが変わるため）。
+- 閾値の根拠: `sweep_batch_strategy`（`#[ignore]`・戦略を強制して交互に 5 回中央値）の x86_64 Linux 10 コア掃引（`logs/cpu-gemm-batched-4869/sweep-x86_64.txt`）。B=2〜256・NN／TN／NT で、256^3 以下は概ね 1.3 倍以上、C3 の 3 形（B=64）は 1.6〜2.9 倍（NN 1.58／2.64／2.95）速い。512^3 は B>=16 で 0.9〜1.6 倍と揺れるため上限 `2^24` で除外した。
+- 注意: 計測機は他ジョブと共有（load average 約 23）で比が大きく揺れる。数値は参考値で、掃引の比の絶対値（10 倍超など）は雑音を含む。`conv1d_cpu_path_stage_timings` の前後比較も雑音で有意差を言えなかった。
+- 未検証: Mac 実機（aarch64・SME）での効果、GB10 の affinity プールとの相互作用。
