@@ -1,0 +1,30 @@
+#4893 strided GEMM のレジスタブロッキング: 計測規則（計測前に固定。結果を見て変えない）
+
+対象
+- 機体: Mac mini（Apple M4）のみ。M4 Max は測らない。
+- 形状: conv 逆伝播 C3 形（N=64・Cin=64・Cout=128・L=256・stride 1・pad k/2）、k=3/5/7。
+  dW（m=128, n=64k, K=256, B 転置）と dX（m=64k, n=256, K=128, A 転置）を別々に測る。
+
+腕（同一ツリー・同一プロセス内の A/B）
+- T : gemm_tiled_strided_batched（従来。16x16 タイル・1 スレッド 1 出力）
+- R2: gemm_tiled_strided_batched_rb2（32x32 タイル・1 スレッド 2x2 出力）
+- R4: gemm_tiled_strided_batched_rb4（64x64 タイル・1 スレッド 4x4 出力）
+
+手順
+- 診断: crates/backend-metal の #[ignore] conv_bwd_gemm_regblock_diag_tests_4893。
+- 1 round = 別プロセス 1 回。warmup 10・計測 60 反復。GPU 時間は GPUEndTime - GPUStartTime。
+- 5 round。偶数 round は腕の順序を反転。round ごとの中央値の、round 間の中央値を結果とする。
+- 各 round の前後に ps ゲート（ps_gate_c3_4833.sh）を通す。他ジョブを見つけたら止めずに中断して報告する。
+
+hard 条件（1 つでも外れたら、その腕は採用しない）
+- 全反復で R2・R4 の出力が T と bit 一致（NaN はクラス一致）。
+- 全反復で GPU タイムスタンプが取得できる。
+- bit 一致テスト（gemm_regblock_real_device_tests_4893・gemm_strided_batched_real_device_tests_4892・
+  conv2d_backward_resident_real_device・gemm_bias_act_parity・gemm_batched_parity・cpu_metal_parity）が全通過。
+
+採否規則
+- (GEMM 種別, k) ごとに、R4（または R2）が T より中央値で 5% 以上速いとき、その腕をその形状で採用する。
+- dW・dX それぞれで k=3/5/7 の全部が条件を満たしたときだけ、select_strided_batched_kernel の既定をその腕に切り替える。
+  R4 と R2 の両方が満たすときは、速いほうを選ぶ。
+- 満たさない GEMM 種別は Tiled16 に残し、その条件を設計書に記録する。
+- どの腕も勝たなければ既定は Tiled16 のまま据え置き、結果だけを記録する。
