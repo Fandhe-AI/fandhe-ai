@@ -15,7 +15,7 @@
 //! - 座標計算は `usize` の通常減算だと負値でアンダーフローしうるため `checked_mul`／`checked_add`／
 //!   `checked_sub` のみを用いる（設計 doc §6.2・REQ-8）。`Tensor::get` のみを用い、`unsafe`／
 //!   `unwrap`／`expect` は使わない。
-//! - contiguous 経路は N 方向だけ rayon 並列化する（各出力要素の書き手は 1 チャンクのみで加算順も不変。
+//! - contiguous／strided view 経路は N 方向だけ rayon 並列化する（各出力要素の書き手は 1 チャンクのみで加算順も不変。
 //!   スレッド数に依らず bit 一致）。
 
 use fandhe_ai_tensor_core::{Conv2dParams, Conv3dParams, ShapeError, Tensor, conv_out_len};
@@ -59,6 +59,84 @@ fn im2col_input_pos(
     let offset = k.checked_mul(dilation)?;
     let sum = base.checked_add(offset)?;
     sum.checked_sub(padding)
+}
+
+/// `im2col_input_pos(ow, ..)` が `Some(w)` かつ `w < in_len` になる `ow` の連続区間 `lo..hi`。
+/// `w` は `ow` に単調増加のため区間は連続。区間外は padding（`0.0`）。
+/// `checked_*` のみで計算し、オーバーフロー・窓が全域 padding のときは空区間を返す。
+fn valid_out_range(
+    out_len: usize,
+    in_len: usize,
+    stride: usize,
+    k: usize,
+    dilation: usize,
+    padding: usize,
+) -> std::ops::Range<usize> {
+    let stride = stride.max(1);
+    let Some(off) = k.checked_mul(dilation) else {
+        return 0..0;
+    };
+    let lo = padding.saturating_sub(off).div_ceil(stride);
+    let hi = in_len
+        .checked_add(padding)
+        .and_then(|v| v.checked_sub(off))
+        .map_or(0, |limit| limit.div_ceil(stride))
+        .min(out_len);
+    if lo >= hi { 0..0 } else { lo..hi }
+}
+
+/// 出力行を並べ替えず、N 単位（`rows` 行 = 1 チャンク）で並列、または全行逐次に `fill_row` を回す。
+/// 各出力要素の書き手は 1 行だけのためスレッド数に依らず bit 一致。
+fn run_rows<F>(out: &mut [f32], rows: usize, p: usize, parallel: bool, fill_row: F)
+where
+    F: Fn(usize, &mut [f32]) + Sync,
+{
+    if parallel {
+        out.par_chunks_mut(rows * p)
+            .enumerate()
+            .for_each(|(n, chunk)| {
+                for (i, dst) in chunk.chunks_mut(p).enumerate() {
+                    fill_row(n * rows + i, dst);
+                }
+            });
+    } else {
+        for (row, dst) in out.chunks_mut(p).enumerate() {
+            fill_row(row, dst);
+        }
+    }
+}
+
+/// 1 行ぶんの有効 ow 区間を stride 付き storage から `dst` へ写す。
+/// - `win`: `(lo, hi, 出力 stride, k*dilation, padding)`。`dst.len() == hi - lo`
+/// - 読み範囲全体を 1 回の `src.get` で検査し、範囲外・オーバーフローなら `dst` を `0.0` のまま残す
+fn copy_strided_run(
+    src: &[f32],
+    row_base: usize,
+    w_stride: usize,
+    win: (usize, usize, usize, usize, usize),
+    dst: &mut [f32],
+) {
+    let (lo, hi, sw, off, pw) = win;
+    let at = |ow: usize| -> Option<usize> {
+        let w = ow.checked_mul(sw)?.checked_add(off)?.checked_sub(pw)?;
+        row_base.checked_add(w.checked_mul(w_stride)?)
+    };
+    let (Some(start), Some(last)) = (at(lo), at(hi - 1)) else {
+        return;
+    };
+    let Some(sub) = src.get(start..=last) else {
+        return;
+    };
+    let step = sw.saturating_mul(w_stride);
+    if step == 0 {
+        dst.fill(sub[0]);
+    } else if step == 1 {
+        dst.copy_from_slice(&sub[..dst.len()]);
+    } else {
+        for (slot, v) in dst.iter_mut().zip(sub.iter().step_by(step)) {
+            *slot = *v;
+        }
+    }
 }
 
 /// col2im の走査で使う「入力座標 → 窓添字」の符号安全な逆変換
@@ -156,20 +234,8 @@ fn im2col_impl(
                 }
             }
         };
-        if parallel.unwrap_or_else(|| use_parallel(n_batch, out_numel)) {
-            let rows = groups * k_g;
-            out.par_chunks_mut(rows * p)
-                .enumerate()
-                .for_each(|(n, chunk)| {
-                    for (i, dst) in chunk.chunks_mut(p).enumerate() {
-                        fill_row(n * rows + i, dst);
-                    }
-                });
-        } else {
-            for (row, dst) in out.chunks_mut(p).enumerate() {
-                fill_row(row, dst);
-            }
-        }
+        let par = parallel.unwrap_or_else(|| use_parallel(n_batch, out_numel));
+        run_rows(&mut out, groups * k_g, p, par, fill_row);
         return Tensor::new(out, out_shape);
     }
 
@@ -180,7 +246,7 @@ fn im2col_impl(
     {
         let (sn, sc, sh_s, sw_s) = (*sn as usize, *sc as usize, *sh_s as usize, *sw_s as usize);
         let mut out = vec![0f32; out_numel];
-        for (row, dst) in out.chunks_mut(p).enumerate() {
+        let fill_row = |row: usize, dst: &mut [f32]| {
             let k_idx = row % k_g;
             let ng = row / k_g;
             let (n, g) = (ng / groups, ng % groups);
@@ -189,19 +255,27 @@ fn im2col_impl(
             let kh_ = rest % kh_k;
             let c = g * cin_g + rest / kh_k;
             let plane = n * sn + c * sc;
+            // 有効 ow 区間は oh に依らないため行内で 1 回だけ求める。
+            let range = valid_out_range(w_out, w_in, sw, kw_, dw, pw);
+            if range.is_empty() {
+                return;
+            }
             for oh in 0..h_out {
                 let Some(h) = im2col_input_pos(oh, sh, kh_, dh, ph).filter(|&h| h < h_in) else {
                     continue;
                 };
-                let row_base = plane + h * sh_s;
                 let dst_row = &mut dst[oh * w_out..(oh + 1) * w_out];
-                for (ow, slot) in dst_row.iter_mut().enumerate() {
-                    if let Some(w) = im2col_input_pos(ow, sw, kw_, dw, pw).filter(|&w| w < w_in) {
-                        *slot = src.get(row_base + w * sw_s).copied().unwrap_or(0.0);
-                    }
-                }
+                copy_strided_run(
+                    src,
+                    plane + h * sh_s,
+                    sw_s,
+                    (range.start, range.end, sw, kw_ * dw, pw),
+                    &mut dst_row[range.clone()],
+                );
             }
-        }
+        };
+        let par = parallel.unwrap_or_else(|| use_parallel(n_batch, out_numel));
+        run_rows(&mut out, groups * k_g, p, par, fill_row);
         return Tensor::new(out, out_shape);
     }
 
@@ -996,6 +1070,105 @@ mod fast_path_tests {
             {
                 assert_eq!(a.to_bits(), b.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn valid_out_range_matches_exhaustive_scan() {
+        for in_len in 0..8usize {
+            for stride in 1..4usize {
+                for k in 0..5usize {
+                    for dil in 1..3usize {
+                        for pad in 0..7usize {
+                            let Ok(out_len) = conv_out_len(in_len, k + 1, stride, pad, dil) else {
+                                continue;
+                            };
+                            let r = valid_out_range(out_len, in_len, stride, k, dil, pad);
+                            let want: Vec<usize> = (0..out_len)
+                                .filter(|&ow| {
+                                    im2col_input_pos(ow, stride, k, dil, pad)
+                                        .is_some_and(|w| w < in_len)
+                                })
+                                .collect();
+                            let got: Vec<usize> = r.collect();
+                            assert_eq!(got, want, "{in_len} {stride} {k} {dil} {pad}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn bits_of(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn strided_parallel_matches_reference_bitwise() {
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        // (n, c, l, groups)。入力は [n, l, c] を permute した転置 view（C3 と同型）。
+        let shapes = [
+            (1usize, 4usize, 9usize, 1usize),
+            (2, 4, 12, 2),
+            (3, 6, 7, 3),
+            (8, 4, 5, 1),
+        ];
+        // (kernel, stride, padding, dilation)
+        let wins = [
+            (1usize, 1usize, 0usize, 1usize),
+            (3, 1, 1, 1),
+            (5, 2, 2, 1),
+            (7, 3, 3, 2),
+            (3, 2, 5, 1),
+            (7, 1, 9, 1),
+        ];
+        for &(n, c, l, g) in &shapes {
+            let data: Vec<f32> = (0..n * l * c).map(|v| (v as f32 * 0.37).sin()).collect();
+            let base = Tensor::new(data, &[n, l, 1, c]).unwrap();
+            let view = base.permute(&[0, 3, 2, 1]).unwrap();
+            let dense = view.contiguous();
+            for &(k, s, pd, d) in &wins {
+                let p = Conv2dParams::new([1, k], [1, s], [0, pd], [1, d], g).unwrap();
+                let Ok(out_shape) = fandhe_ai_tensor_core::im2col_out_shape(view.shape(), &p)
+                else {
+                    continue;
+                };
+                let want = bits_of(&ref_im2col(&view, &p, &out_shape));
+                let dense_out = im2col_impl(&dense, &p, &out_shape, Some(false)).unwrap();
+                assert_eq!(want, bits_of(dense_out.as_slice().unwrap()));
+                for pool in [&pool1, &pool4] {
+                    for force in [false, true] {
+                        let got = pool
+                            .install(|| im2col_impl(&view, &p, &out_shape, Some(force)).unwrap());
+                        assert_eq!(want, bits_of(got.contiguous().as_slice().unwrap()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strided_c3_shape_default_path_matches_reference() {
+        let (n, c, l) = (64usize, 16usize, 256usize);
+        let data: Vec<f32> = (0..n * l * c).map(|v| (v as f32 * 0.11).cos()).collect();
+        let base = Tensor::new(data, &[n, l, 1, c]).unwrap();
+        let view = base.permute(&[0, 3, 2, 1]).unwrap();
+        for k in [3usize, 5, 7] {
+            let p = Conv2dParams::new([1, k], [1, 1], [0, k / 2], [1, 1], 1).unwrap();
+            let out_shape = fandhe_ai_tensor_core::im2col_out_shape(view.shape(), &p).unwrap();
+            let got = im2col(&view, &p, &out_shape).unwrap();
+            let want = ref_im2col(&view, &p, &out_shape);
+            assert_eq!(
+                bits_of(&want),
+                bits_of(got.contiguous().as_slice().unwrap())
+            );
         }
     }
 }
