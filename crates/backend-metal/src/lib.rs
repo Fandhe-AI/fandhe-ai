@@ -371,6 +371,8 @@ pub mod im2col_model;
 // 呼び出し元は macOS 限定の `ops.rs`。
 pub mod conv_backward_model;
 pub mod conv_forward_model;
+// `gemm_tiled_strided_batched`（バッチ軸 1 dispatch の GEMM。イシュー #4892）のホスト側の検査・分割モデル。
+pub mod gemm_batch_model;
 // 常駐チェーンの MaxPool2d（forward・backward）の検査・計画と backward カーネルのホスト逐語モデル（イシュー
 // #4515）。`conv_forward_model` と同じ設計判断で FFI に触れないため cfg なしで Linux でもテストが回る。
 pub mod max_pool_device_model;
@@ -469,6 +471,10 @@ pub mod reduce;
 // 触れないため `cfg(target_os = "macos")` を付けず、Linux（本実装
 // 環境・CI）でも単体テストが回る。
 pub mod reduce_model;
+// `run_fused_then_max` の relu→broadcast 加算→軸 max 専用経路（イシュー #4896）。照合は GPU 非依存。
+#[cfg(target_os = "macos")]
+pub(crate) mod relu_add_max;
+pub(crate) mod relu_add_max_model;
 // `log_softmax` backward（イシュー #1952・親 #1947）の起動 API。
 // `reduce.rs` と同じ設計方針（実行時コンパイル・パイプライン保持・
 // 実行）。`MetalBackendOps::log_softmax_backward` から `context_cache::
@@ -677,6 +683,9 @@ mod resident_chain_breakdown_diag_tests_3612;
 // 3612 と同じ理由（`pub(crate)` 面への到達）で兄弟モジュールとして置く。lib 本体は変えない。
 #[cfg(all(test, target_os = "macos"))]
 mod conv_backward_wait_diag_tests_4871;
+// イシュー #4892: バッチ軸 1 dispatch の GEMM と GEMM ごとの dispatch の bit 一致（実機 #[ignore]）。
+#[cfg(all(test, target_os = "macos"))]
+mod gemm_strided_batched_real_device_tests_4892;
 
 // `MTLCreateSystemDefaultDevice` は CoreGraphics framework がリンクされた
 // バイナリでのみ確実にデバイスを返す（プレーンな CLI バイナリ ―― 本クレートの

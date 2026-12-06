@@ -319,6 +319,31 @@ impl MetalElementwise {
         Ok(out_buf.read_to_vec())
     }
 
+    /// 呼び出し元の encoder へ `relu` を積む（`relu_add_max` 専用。同期・転送は呼び出し元が担う）。
+    /// - 前提: `numel` は `validate_elementwise_len` 済みで、両バッファは `numel` 要素以上
+    pub(crate) fn encode_relu(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        in_buf: &MetalBuffer,
+        out_buf: &MetalBuffer,
+        numel: u32,
+    ) {
+        encode_unary_dispatch(encoder, &self.relu_f32, in_buf, out_buf, numel, &[]);
+    }
+
+    /// 呼び出し元の encoder へ broadcast `add` を積む（`relu_add_max` 専用）。
+    /// - 前提: バッファ長は `plan` の `a_len`／`b_len`／`numel` と一致
+    pub(crate) fn encode_add_bcast(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        a_buf: &MetalBuffer,
+        b_buf: &MetalBuffer,
+        out_buf: &MetalBuffer,
+        plan: &BroadcastBinaryPlan,
+    ) {
+        encode_broadcast_dispatch(encoder, &self.add_bcast_f32, a_buf, b_buf, out_buf, plan);
+    }
+
     /// shape が異なる連続入力の `add`／`mul`。元バッファのまま上げ、GPU 側で broadcast する。
     /// - 前提: `plan` は `plan_broadcast_binary` の戻り値
     /// - エラー: `a`／`b` の長さが計画と不一致なら起動せず `InvalidElementwiseShape`
