@@ -148,9 +148,11 @@ SELF_REPAIR_TASK_3_3B_WRITE_DOCS=1 \
   cargo test -p self-repair --test revalidation_bug_fix -- --ignored --nocapture
 ```
 
-現状、このハーネスは完走しない。`var.rs` が self-repair の出力上限（256 KiB）を超えたため、
-試行 1 の diff シグナル実測が fail-closed で拒否される（#4885。本ディレクトリの記録は上限を
-超える前の実行）。
+diff シグナルが baseline のファイル内容を読む経路（`git show <commit>:<file>`）には、
+ログ用の 256 KiB とは別の専用取り込み上限（4 MiB。`exec.rs` の
+`MAX_BASELINE_FILE_BYTES`）を設けているため、`var.rs`（約 428 KB）を含めて完走する
+（#4885。専用上限を超えた場合の fail-closed 拒否は維持）。本ディレクトリのコミット済み
+記録（`loop-report.json`・`loop-log.jsonl`）は当時の実行記録であり、そのまま保持する。
 
 候補列（attempt 1・attempt 2 の内容）・検証ゲート・取り込み判断はいずれも決定的
 であり、`guardrail.toml`／`policy-exclusion.toml`（本実証では一切変更しない）を
