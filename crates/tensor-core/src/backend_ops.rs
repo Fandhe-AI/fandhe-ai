@@ -4281,6 +4281,25 @@ pub trait BackendOps {
         ))
     }
 
+    /// tape の Embedding 順伝播の専用経路（#4897）。1 次元 `ids` で `weight` の行を `[N, D]` へコピーする。
+    ///
+    /// # 入力契約
+    /// - `weight` は `[V, D]`、`ids` は 1 次元 `[N]`。戻り値は `[N, D]`。
+    /// - 意味論: `gather(weight, 0, broadcast(ids, [N, D]))` と bit 一致する純粋なコピー。
+    /// - rank 違い・要素数の overflow・範囲外 id は書き込み前に検査し、`Unsupported` 以外で返す（REQ-8）。
+    ///
+    /// # 既定実装
+    /// [`BackendError::Unsupported`]（A08）。CPU だけが実装し、呼び出し側は汎用 gather へ落とす。
+    fn embedding_forward(
+        &self,
+        _weight: &Tensor<f32>,
+        _ids: &Tensor<i32>,
+    ) -> Result<Tensor<f32>, BackendError> {
+        Err(BackendError::Unsupported(
+            "embedding_forward: not supported by this backend".to_string(),
+        ))
+    }
+
     /// 平均二乗誤差の forward をデバイス入出力で行う（設計 `docs/train-step-resident-parts-design.md` §3）。
     /// 意味論は [`Self::mse_loss`] と同じで、`pred`・`target` はデバイス常駐の `DeviceBuffer`、戻り値は
     /// shape `[]`（numel 1）のデバイス常駐スカラー。`numel == 0` は 0.0。学習 1 step 1 同期のチェーンで
@@ -6857,6 +6876,18 @@ mod tests {
         let g = Tensor::<f32>::new(vec![1.0], &[1, 1]).unwrap();
         assert!(matches!(
             ops.embedding_backward(&idx, &g, 1, None),
+            Err(BackendError::Unsupported(_))
+        ));
+    }
+
+    /// イシュー #4897: host 版 `embedding_forward` の既定は `Unsupported`。
+    #[test]
+    fn embedding_forward_host_default_to_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let w = Tensor::<f32>::new(vec![1.0], &[1, 1]).unwrap();
+        let ids = Tensor::<i32>::new(vec![0], &[1]).unwrap();
+        assert!(matches!(
+            ops.embedding_forward(&w, &ids),
             Err(BackendError::Unsupported(_))
         ));
     }
