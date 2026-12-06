@@ -1,0 +1,16 @@
+
+running 1 test
+test ops::batch_strategy_c3_diag::c3_gemm_batched_strategy_report ... C3ENV arch=aarch64 rayon_threads=10 effective_threads=10 sme_production_enabled=true sme_os_flag=true sme_svl_bytes=Some(64) sme_kernel_enabled=true
+C3DIAG k_conv=3 section=fwd batch=64 m=128 k=192 n=256 transpose=Nn a_bcast=true work=6291456 auto=BatchParallel sme_selected=false serial_eligible=true per_gemm_ms_median=6.5477 per_gemm_ms_min=6.2647 per_gemm_ms_max=6.7785 batch_ms_median=1.8330 batch_ms_min=1.7671 batch_ms_max=1.8693 bit_mismatch=0 max_abs_diff=0e0
+C3DIAG k_conv=3 section=dW batch=64 m=128 k=256 n=192 transpose=Nt a_bcast=false work=6291456 auto=BatchParallel sme_selected=false serial_eligible=true per_gemm_ms_median=6.2788 per_gemm_ms_min=6.1619 per_gemm_ms_max=6.4386 batch_ms_median=1.7826 batch_ms_min=1.6928 batch_ms_max=1.8918 bit_mismatch=0 max_abs_diff=0e0
+C3DIAG k_conv=3 section=dX batch=64 m=192 k=128 n=256 transpose=Tn a_bcast=true work=6291456 auto=BatchParallel sme_selected=false serial_eligible=true per_gemm_ms_median=6.0593 per_gemm_ms_min=5.8168 per_gemm_ms_max=6.3622 batch_ms_median=1.7773 batch_ms_min=1.7059 batch_ms_max=1.8203 bit_mismatch=0 max_abs_diff=0e0
+C3DIAG k_conv=5 section=fwd batch=64 m=128 k=320 n=256 transpose=Nn a_bcast=true work=10485760 auto=BatchParallel sme_selected=false serial_eligible=true per_gemm_ms_median=8.6187 per_gemm_ms_min=8.3509 per_gemm_ms_max=8.9955 batch_ms_median=2.8504 batch_ms_min=2.7850 batch_ms_max=2.9082 bit_mismatch=0 max_abs_diff=0e0
+C3DIAG k_conv=5 section=dW batch=64 m=128 k=256 n=320 transpose=Nt a_bcast=false work=10485760 auto=BatchParallel sme_selected=false serial_eligible=true per_gemm_ms_median=8.6185 per_gemm_ms_min=8.4109 per_gemm_ms_max=8.7417 batch_ms_median=2.8252 batch_ms_min=2.7849 batch_ms_max=2.9018 bit_mismatch=0 max_abs_diff=0e0
+C3DIAG k_conv=5 section=dX batch=64 m=320 k=128 n=256 transpose=Tn a_bcast=true work=10485760 auto=PerGemmParallel sme_selected=true serial_eligible=false per_gemm_ms_median=3.9458 per_gemm_ms_min=3.7059 per_gemm_ms_max=4.7964 batch_ms_median=2.8148 batch_ms_min=2.7725 batch_ms_max=2.8860 bit_mismatch=0 max_abs_diff=0e0
+C3DIAG k_conv=7 section=fwd batch=64 m=128 k=448 n=256 transpose=Nn a_bcast=true work=14680064 auto=BatchParallel sme_selected=false serial_eligible=true per_gemm_ms_median=11.9500 per_gemm_ms_min=10.7899 per_gemm_ms_max=12.1224 batch_ms_median=3.8773 batch_ms_min=3.8285 batch_ms_max=3.9560 bit_mismatch=0 max_abs_diff=0e0
+C3DIAG k_conv=7 section=dW batch=64 m=128 k=256 n=448 transpose=Nt a_bcast=false work=14680064 auto=BatchParallel sme_selected=false serial_eligible=true per_gemm_ms_median=11.1378 per_gemm_ms_min=10.8611 per_gemm_ms_max=11.3584 batch_ms_median=3.9548 batch_ms_min=3.8860 batch_ms_max=4.0564 bit_mismatch=0 max_abs_diff=0e0
+C3DIAG k_conv=7 section=dX batch=64 m=448 k=128 n=256 transpose=Tn a_bcast=true work=14680064 auto=PerGemmParallel sme_selected=true serial_eligible=false per_gemm_ms_median=4.8928 per_gemm_ms_min=4.6447 per_gemm_ms_max=5.5626 batch_ms_median=3.8453 batch_ms_min=3.8197 batch_ms_max=3.9342 bit_mismatch=0 max_abs_diff=0e0
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 836 filtered out; finished in 1.38s
+
