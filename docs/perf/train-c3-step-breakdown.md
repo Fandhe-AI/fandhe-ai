@@ -539,3 +539,18 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 - 効果の範囲: 非 CPU の tape（Metal・CUDA）と、CPU で `reshape_view` が失敗したときの分岐。CPU の通常経路は #4848 で実体化 0 回のまま。
 - 実体化の回数: C3 形（`emb.transpose(1, 2)` に k=3/5/7 の 3 層）で 3 回から 1 回。逆伝播の合算は共有ノード側で `(g7 + g5) + g3` の同じ順序になり、順伝播・dx・dw・db は従来と bit 一致する（`crates/autodiff/src/conv1d_shared_contiguous_tests.rs`、`crates/facade/tests/conv1d_strided_input_bit_exact.rs`）。
 - 制約: Mac mini（Apple M4）での Metal 実機テスト（`--ignored`）と step 時間の before/after は未計測。CUDA 実機は未検証。
+
+## 17. conv 順伝播の col を保持して逆伝播の im2col 再計算を省く（#4898）
+
+- 変更: `Op::Conv2d` に `saved_col` を追加し、合成経路の順伝播（`Var::conv2d`・`conv2d_low_precision`）で作った im2col の結果を tape に残す。合成経路の逆伝播の dW はそれを使い、`None` のときだけ再計算する。shape が合わない `Some` は `ShapeMismatch` で fail-closed。GEMM・縮約の順序・Metal の常駐 backward は変えていない（常駐経路は `saved_col` を見ない）。
+- 値: im2col は算術のない決定的コピーのため、順伝播・dx・dW・db は従来と bit 一致する（`crates/autodiff/src/conv_saved_col_tests.rs`）。im2col の呼び出しは forward の 1 回だけになる。
+- メモリ: col は `N·G·K_g·P·4` バイトで `Tape::reset` まで保持する。C3 形（N=64・Cin=64・Lout=L）は L=256 で k=3/5/7 が約 12.6／21.0／29.4 MB（3 層で約 63 MB）、L=64 で約 3.1／5.2／7.3 MB（3 層で約 15.7 MB）。Metal の常駐 backward では保持した col は使われず、メモリだけ増える。
+- Linux 計測（層 B・`--device cpu --seq-len 256`・5 回の別プロセスの中央値と min–max、µs。before と after は交互に実行。i7-13700K・他ジョブが動く環境で load average 約 7〜8）:
+
+| op | bwd before | bwd after | fwd before | fwd after |
+| --- | --- | --- | --- | --- |
+| conv1d_k3 | 11850（10992–12209） | 10715（10430–11219） | 5845（5518–6075） | 5882（5763–6209） |
+| conv1d_k5 | 17146（15486–17551） | 15209（14990–15893） | 7278（6900–7442） | 7322（6882–7381） |
+| conv1d_k7 | 22660（21258–23537） | 20124（18748–21192） | 8523（8290–9048） | 8781（7916–9133） |
+
+- 制約: 負荷のある共有機の記録で、判定基準にはしない。Mac mini の Metal 実機テスト（`--ignored`）と C3 の step 時間、CUDA 実機は未検証。create_graph（2 階）・Conv3d・host arena での col 回収は対象外。
