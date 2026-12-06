@@ -262,7 +262,11 @@ impl MetalMemory {
         let data = contiguous.as_slice().ok_or(MetalError::BufferAllocation {
             bytes: 0, // contiguous() 直後に as_slice が None を返す到達不能パス。
         })?;
+        let diag = fandhe_ai_tensor_core::diag_timer::start(
+            fandhe_ai_tensor_core::diag_timer::DiagKind::HostToDevice,
+        );
         let buf = MetalBuffer::new_with_data(&self.context, data)?;
+        fandhe_ai_tensor_core::diag_timer::finish(diag, std::mem::size_of_val(data) as u64);
         let bytes = checked_byte_len(data.len())?;
         crate::fixed_cost_diag::record_upload(bytes);
         let alloc = TrackedAllocation::new(Arc::clone(&self.tracker), bytes);
@@ -300,7 +304,11 @@ impl MetalMemory {
             });
             return Ok(DeviceBuffer::new(Device::Metal, shape.to_vec(), handle));
         }
+        let diag = fandhe_ai_tensor_core::diag_timer::start(
+            fandhe_ai_tensor_core::diag_timer::DiagKind::HostToDevice,
+        );
         let buf = MetalBuffer::new_with_data(&self.context, slice)?;
+        fandhe_ai_tensor_core::diag_timer::finish(diag, std::mem::size_of_val(slice) as u64);
         let bytes = checked_byte_len(slice.len())?;
         crate::fixed_cost_diag::record_upload(bytes);
         let alloc = TrackedAllocation::new(Arc::clone(&self.tracker), bytes);
@@ -332,7 +340,14 @@ impl MetalMemory {
             // 空バッファは実転送が無いため診断カウンタ（`host_downloads`）へ計上しない。
             None => Vec::new(),
             Some(buf) => {
+                let diag = fandhe_ai_tensor_core::diag_timer::start(
+                    fandhe_ai_tensor_core::diag_timer::DiagKind::DeviceToHost,
+                );
                 let data = buf.read_to_vec();
+                fandhe_ai_tensor_core::diag_timer::finish(
+                    diag,
+                    std::mem::size_of_val(data.as_slice()) as u64,
+                );
                 crate::fixed_cost_diag::record_download(
                     std::mem::size_of_val(data.as_slice()) as u64
                 );
@@ -457,7 +472,11 @@ impl MemoryOps for MetalMemory {
                 "upload_into: dst buffer has numel > 0 but no device allocation".into(),
             ));
         };
+        let diag = fandhe_ai_tensor_core::diag_timer::start(
+            fandhe_ai_tensor_core::diag_timer::DiagKind::HostToDevice,
+        );
         buf.write_slice_at(dst_offset, src);
+        fandhe_ai_tensor_core::diag_timer::finish(diag, std::mem::size_of_val(src) as u64);
         crate::fixed_cost_diag::record_upload(std::mem::size_of_val(src) as u64);
         Ok(())
     }

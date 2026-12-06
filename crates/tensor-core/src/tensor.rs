@@ -657,6 +657,7 @@ impl<T: Element> Tensor<T> {
         // ただし黙って `T::zero()` へ落ちるとリグレッションを検知しづらい
         // ため、debug ビルドでは `debug_assert!` で到達不能パスを明示的に
         // panic させ検知可能にする（release ビルドは安全側フォールバックを維持）。
+        let diag_token = crate::diag_timer::start(crate::diag_timer::DiagKind::ContiguousCopy);
         let shape = self.shape.clone();
         let numel = self.numel();
         let mut data = Vec::with_capacity(numel);
@@ -678,6 +679,7 @@ impl<T: Element> Tensor<T> {
             }
         }
         let strides = row_major_strides(&shape);
+        crate::diag_timer::finish(diag_token, (numel * std::mem::size_of::<T>()) as u64);
         Tensor {
             storage: Arc::new(Storage { data }),
             offset: 0,

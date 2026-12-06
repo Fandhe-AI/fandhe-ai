@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""summarize_backward_breakdown_c3_4922.py の自己検査。実行: python3 -I <this>"""
+import importlib.util
+import os
+
+here = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("s", os.path.join(here, "summarize_backward_breakdown_c3_4922.py"))
+s = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(s)
+
+KINDS = s.KINDS
+
+
+def inner(**kw):
+    return {k: {"us": float(kw.get(k, 0.0))} for k in KINDS}
+
+
+phases = {p: {"us": 0.0, "inner": inner()} for p in s.NON_VJP_PHASES + ["vjp"]}
+phases["node_materialize"] = {"us": 1000.0, "inner": inner(deferred_recompute=900.0)}
+phases["accumulate_add"] = {"us": 500.0, "inner": inner(device_wait=200.0)}
+bd = {
+    "phases": phases,
+    "vjp_by_label": {"Conv2d": {"us": 10000.0}, "Dropout": {"us": 300.0}, "MatMul": {"us": 100.0}},
+    "loop_residual_us": 100.0,
+    "phase_sum_us": 11900.0,
+    "backward_wall_us": 12000.0,
+}
+# Σ層 B = 9500 のとき: a = 1000+500+100、b = 300、c = 10100 - 9500
+r = s.decompose(bd, 12100.0, 9500.0, 50000.0)
+assert r["a_non_vjp_us"] == 1600.0
+assert r["b_uncovered_vjp_us"] == 300.0
+assert r["c_covered_minus_b_us"] == 600.0
+assert r["R_from_d_us"] == 2500.0 and r["R_us"] == 2600.0
+assert r["a_inner_us"]["deferred_recompute"] == 900.0 and r["a_inner_us"]["device_wait"] == 200.0
+assert r["closure_ok"]
+# 壁時計との差が 2% を超える、または層 A との差が 10% を超えると判定不能になる
+bad = dict(bd, phase_sum_us=9000.0)
+assert not s.decompose(bad, 12100.0, 9500.0, 50000.0)["closure_ok"]
+assert not s.decompose(bd, 20000.0, 9500.0, 50000.0)["closure_ok"]
+assert "判定不能" in s.render("cpu", s.decompose(bad, 12100.0, 9500.0, 50000.0), 20.0)
+assert "成立" in s.render("cpu", r, 20.0)
+print("ok")

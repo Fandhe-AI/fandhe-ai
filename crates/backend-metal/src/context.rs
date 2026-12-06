@@ -675,7 +675,11 @@ impl MetalContext {
             let batch_count = batches.len();
             // `coalesce`（`synchronize_coalesced`）: 最後のバッチだけを先に待つ。
             if coalesce && let Some(last) = batches.last() {
+                let diag = fandhe_ai_tensor_core::diag_timer::start(
+                    fandhe_ai_tensor_core::diag_timer::DiagKind::DeviceWait,
+                );
                 last.cmd_buf.waitUntilCompleted();
+                fandhe_ai_tensor_core::diag_timer::finish(diag, 0);
                 self.diag_wait_until_completed
                     .fetch_add(1, Ordering::Relaxed);
             }
@@ -689,7 +693,11 @@ impl MetalContext {
                             MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
                         ));
                 if !skip_wait {
+                    let diag = fandhe_ai_tensor_core::diag_timer::start(
+                        fandhe_ai_tensor_core::diag_timer::DiagKind::DeviceWait,
+                    );
                     batch.cmd_buf.waitUntilCompleted();
+                    fandhe_ai_tensor_core::diag_timer::finish(diag, 0);
                     // イシュー #1099 診断カウンタ: `waitUntilCompleted()` の
                     // 呼び出し回数（バッチ 1 個の完了待ちごとに 1）。
                     self.diag_wait_until_completed

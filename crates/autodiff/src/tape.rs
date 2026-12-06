@@ -4579,6 +4579,20 @@ pub(crate) fn materialize_fallible<'a>(
         return Ok(v);
     }
 
+    let token = fandhe_ai_tensor_core::diag_timer::start(
+        fandhe_ai_tensor_core::diag_timer::DiagKind::DeferredRecompute,
+    );
+    let result = materialize_uncached(nodes, ops, id);
+    fandhe_ai_tensor_core::diag_timer::finish(token, 0);
+    result
+}
+
+/// [`materialize_fallible`] の未実体化ノードの計算経路（計時の対象）。
+fn materialize_uncached<'a>(
+    nodes: &'a [TapeNode],
+    ops: &dyn BackendOps,
+    id: NodeId,
+) -> Result<&'a Tensor<f32>, AutodiffError> {
     // view ノード（イシュー #1047）／activation checkpointing 解放済み
     // ノード（イシュー #1624・`TapeNode::recompute`）: `build_lazy_plan`
     // （elementwise 5 演算の連結成分専用）を経由せず、

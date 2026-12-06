@@ -190,6 +190,10 @@ mod adaptive_max_pool_ops;
 pub mod anomaly;
 mod attention;
 mod backward;
+#[doc(hidden)]
+pub mod backward_breakdown;
+#[cfg(test)]
+mod backward_breakdown_tests;
 pub mod binning_ops;
 pub mod bool_ops;
 pub mod compat;
