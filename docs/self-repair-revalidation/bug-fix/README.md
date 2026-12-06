@@ -51,12 +51,13 @@
 
 1. **準備リポジトリの構築**: `crates/autodiff` を一意な一時ディレクトリへ
    再帰コピーし、`Cargo.toml` の workspace 継承（`version`/`edition`/`license`/
-   `publish`・`tensor-core`/`bench-harness` への相対 path 依存・`serde`/
-   `serde_json`）をすべて実体値へ展開して独立 crate 化する（末尾に空の
-   `[workspace]` テーブルを追記し親 workspace から切り離す）。候補 diff 直接
+   `repository`・`crates/` 相対の path 依存〈`tensor-core`/`bench-harness`〉・
+   `serde`/`serde_json`）をすべて実体値へ展開して独立 crate 化する（末尾に空の
+   `[workspace]` テーブルを追記し親 workspace から切り離す。展開後に継承や相対
+   path が残ればハーネスが失敗する）。候補 diff 直接
    実測（4 節）向けの決定的ベンチワークロード bin（`src/bin/bench_workload.rs`。
    `autodiff::Var::relu` の forward+backward を反復）を追加し、`Var::relu` の
-   forward 呼び出しを `eval::relu` → `eval::sigmoid` へ書き換える（バグ注入。
+   本体を forward だけ `eval::sigmoid` で即時評価する形へ書き換える（バグ注入。
    `Op::Relu` の登録自体は変更しないため backward は勾配式のまま計算され、
    forward・backward の不整合が既知正解値テストで検出される）。`cargo
    generate-lockfile` で `Cargo.lock` を確定させたうえで単独の git リポジトリ
@@ -65,8 +66,8 @@
    sandbox に閉じ、メイン working copy・共有 git 状態には一切触れない
    （並列イシュー実行時のグローバル状態保護）。
 2. **候補列の書き出し**: attempt 1（誤り: `eval::sigmoid` を別の誤り
-   `eval::tanh` に置換するのみ）・attempt 2（正解: `relu` 実装〈`eval::relu`〉
-   の復元）を JSON（`--candidates`）へ書き出す。
+   `eval::tanh` に置換するのみ）・attempt 2（正解: 元の `relu` 実装の復元）を
+   JSON（`--candidates`）へ書き出す。
 3. **`self-repair run` を 1 回起動**（完走判定基準 1）:
 
    ```sh
@@ -146,6 +147,10 @@ bench の 4 ゲートを実行する（実 workspace 全体は対象外。実行
 SELF_REPAIR_TASK_3_3B_WRITE_DOCS=1 \
   cargo test -p self-repair --test revalidation_bug_fix -- --ignored --nocapture
 ```
+
+現状、このハーネスは完走しない。`var.rs` が self-repair の出力上限（256 KiB）を超えたため、
+試行 1 の diff シグナル実測が fail-closed で拒否される（#4885。本ディレクトリの記録は上限を
+超える前の実行）。
 
 候補列（attempt 1・attempt 2 の内容）・検証ゲート・取り込み判断はいずれも決定的
 であり、`guardrail.toml`／`policy-exclusion.toml`（本実証では一切変更しない）を
