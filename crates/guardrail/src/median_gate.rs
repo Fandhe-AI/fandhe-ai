@@ -1,7 +1,7 @@
 //! 5 回以上計測の中央値を判定入力（[`crate::decision::BenchSignal`]）へ変換する結線（REQ-4）。
 //!
-//! REQ-4 受け入れ基準（`docs/spec/04-requirements.md`）は「ベンチマーク計測は 5 回以上実施し、
-//! 変化率の中央値を採用すること。**単発計測での閾値判定は行わないこと**」と定める。
+//! REQ-4 受け入れ基準（`docs/spec/archive/04-requirements.pre-behavior.md`）は「ベンチマーク計測は
+//! 5 回以上実施し、変化率の中央値を採用すること。**単発計測での閾値判定は行わないこと**」と定める。
 //! [`crate::decision`] の `BenchSignal::Measured` は計測済みの `median_pct: f64` を受け取る
 //! だけなので、本モジュールが回数下限・有限性を検証し、通過した劣化率系列からのみ
 //! `BenchSignal::Measured` を構築できる唯一の公開経路を提供する。`Measured` の構築元を

@@ -4,7 +4,7 @@
 
 v1（Burn/CubeCL）では GEMM 4096³ でピークメモリが理論値 192MiB の約 17 倍
 （3235MiB）に蓄積した（`docs/spec/03-poc/` の PoC 実測。candle の Metal
-プール無制限成長と同種の教訓）。`docs/spec/04-requirements.md` REQ-14
+プール無制限成長と同種の教訓）。`docs/spec/archive/04-requirements.pre-behavior.md` REQ-14
 14-3 は「バッファプール等のキャッシュ機構を導入する場合、係数上限
 （2 倍以内）を維持できなければプール解放 API を提供」を求める。本ドキュメント
 は `crates/tensor-core/src/pool.rs` が実装するプール機構の設計判断を記録する。

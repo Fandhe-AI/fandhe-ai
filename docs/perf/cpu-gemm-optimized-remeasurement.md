@@ -181,7 +181,8 @@ Accelerate 経由）を使用しうる一方、Rust 側は NEON SIMD に留ま�
    stage`）を用いた自動判定を行う場合は、上表の median/Q1/Q3 TFLOPS から `BenchReport` を構成する
    （型定義は `crates/bench-harness/src/threshold.rs` 参照）。
 
-**値の反映判断（下限の最終確定・`docs/performance-targets.md` §2・`docs/spec/04-requirements.md`
+**値の反映判断（下限の最終確定・`docs/performance-targets.md` §2・
+`docs/spec/archive/04-requirements.pre-behavior.md`
 への反映）は #577（人間承認）へ引き継ぐ。本ドキュメントでは下限を変更しない。**
 
 候補下限値（参考算出）: 判定対象最小値 24.7%（size=2048）を `floor_lower_bound(24.7)` へ渡すと、
@@ -198,8 +199,8 @@ BLAS であることが要因の一部と考えられる。反映判断（下限
 
 **REQ-8 下限値（初期リリース 20%／最適化後 30%）は本ドキュメントでは変更しない。** 変更は Phase F
 の人間承認タスク #577 のみが行う。本ドキュメントは候補下限値の参考算出（上記「候補下限値導出手順」
-節）を提供するに留め、下限の最終確定・`docs/spec/04-requirements.md` への反映判断は行わない
-（`docs/spec/` は本リポでは編集しない）。
+節）を提供するに留め、下限の最終確定・`docs/spec/archive/04-requirements.pre-behavior.md`
+への反映判断は行わない（`docs/spec/` は本リポでは編集しない）。
 
 ## 共通契約の遵守
 

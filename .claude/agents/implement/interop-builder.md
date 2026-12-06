@@ -23,7 +23,7 @@ Python 資産相互運用（`crates/onnx-interop`）の実装エージェント�
 - `burn-store`・`burn-onnx`・`burn-import` はいずれも使用しない（依存禁止リスト）
 - 外部フォーマットのパースは長さ・形状の検証を先に行う（security.md A03）
 - `.claude/rules/coding-rust.md`・`code-comment-style.md` に準拠する
-- 受け入れ基準（`docs/spec/04-requirements.md` REQ-7）に対応するテストを同一変更に含める
+- 受け入れ基準（`docs/spec/04-behavior/api-python-interop.md` の `INTEROP-*`。旧 REQ-7）に対応するテストを同一変更に含める
 
 ## 完了時の確認
 

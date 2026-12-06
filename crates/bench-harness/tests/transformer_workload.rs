@@ -1,6 +1,7 @@
 //! TASK-8.3a: Transformer 複合ワークロードの実測。
 //!
-//! REQ-8（`docs/spec/04-requirements.md`）は複合ワークロード系（attention／softmax／LayerNorm を
+//! REQ-8（`docs/spec/archive/04-requirements.pre-behavior.md`）は複合ワークロード系
+//! （attention／softmax／LayerNorm を
 //! 含む）を「v2 自作カーネルでは未実測のため下限を設定しない。実測後、本要件の丸め規則で下限を
 //! 設定する」としており、本ファイルはその計測ワークロード（小型 Transformer ブロック 1 層の
 //! forward）を提供する。形状（PoC-8 定義。GELU・post-norm）と決定的シードは

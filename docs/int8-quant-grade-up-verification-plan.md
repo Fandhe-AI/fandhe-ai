@@ -2,13 +2,13 @@
 
 イシュー #2075「docs(spec): INT8 量子化の格上げ条件検証計画」に対応する。親: #1573（Tier 2）・ルート: #1570。
 
-**本ドキュメントはコード変更を伴わない検証計画の記録のみである。** `crates/**`・`Cargo.toml`／`Cargo.lock`・`docs/spec/`（正本 submodule）・数値一致許容誤差（`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`／`ParityBaseline`）・`guardrail.toml` はいずれも変更しない。実装着手は正本 spec（`docs/spec/04-requirements.md:356-364`）が定める格上げ条件 a〜e の充足・Phase 4 新 REQ の spec 側承認・実装リポ側の別途ユーザー承認が前提であり、本 PR ではそのいずれも行わない。
+**本ドキュメントはコード変更を伴わない検証計画の記録のみである。** `crates/**`・`Cargo.toml`／`Cargo.lock`・`docs/spec/`（正本 submodule）・数値一致許容誤差（`RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`／`ParityBaseline`）・`guardrail.toml` はいずれも変更しない。実装着手は正本 spec（`docs/spec/archive/04-requirements.pre-behavior.md:356-364`）が定める格上げ条件 a〜e の充足・Phase 4 新 REQ の spec 側承認・実装リポ側の別途ユーザー承認が前提であり、本 PR ではそのいずれも行わない。
 
 基準コミット: `0de82718`（main HEAD。2026-09-22 時点）。`file_path:line` は同コミット近傍のもの。後続の変更で行番号がずれる可能性があるため、参照する際は当該コミット、または近傍のコミットで再確認すること。
 
-**#2609 追記（2026-10-11）**: 格上げ条件 (a)・(c)・(d) の案と根拠を §2.1・§4.1・§5.1 に追記した（基準は `ccc7fd5e`〈main HEAD〉。#2608 のマージ後）。上記 #2075 時点の基準コミット行は履歴として残す。spec への引用行番号（`docs/spec/04-requirements.md:358-366` 等）は spec submodule の作業ツリー内容に基づく。pin コミットとずれている場合があるため、投稿前（#2610）に pin で再確認すること。
+**#2609 追記（2026-10-11）**: 格上げ条件 (a)・(c)・(d) の案と根拠を §2.1・§4.1・§5.1 に追記した（基準は `ccc7fd5e`〈main HEAD〉。#2608 のマージ後）。上記 #2075 時点の基準コミット行は履歴として残す。spec への引用行番号（`docs/spec/archive/04-requirements.pre-behavior.md:358-366` 等）は spec submodule の作業ツリー内容に基づく。pin コミットとずれている場合があるため、投稿前（#2610）に pin で再確認すること。
 
-**#2610 追記（2026-10-11）**: §7（spec 提案文）を起票用 draft に書き起こし、§8（承認事項）を選択肢形式に再構成した。基準は main `78fbaca3`（#2609 のマージ後）・spec submodule pin `ca83de61feb3f2f55af7cb98bbf2917c28baf16c`。既存節（§2〜§6 ほか）の行番号は各節の基準コミットのものを履歴として残し、書き換えない。**#2610 で新しく書く文は pin の行番号を使う**。旧→新の対応は次のとおり（いずれも `docs/spec/04-requirements.md`）:
+**#2610 追記（2026-10-11）**: §7（spec 提案文）を起票用 draft に書き起こし、§8（承認事項）を選択肢形式に再構成した。基準は main `78fbaca3`（#2609 のマージ後）・spec submodule pin `ca83de61feb3f2f55af7cb98bbf2917c28baf16c`。既存節（§2〜§6 ほか）の行番号は各節の基準コミットのものを履歴として残し、書き換えない。**#2610 で新しく書く文は pin の行番号を使う**。旧→新の対応は次のとおり（いずれも `docs/spec/archive/04-requirements.pre-behavior.md`）:
 
 | 旧表記（作業ツリー基準） | pin `ca83de61` での位置 | 内容 |
 |---|---|---|
@@ -31,7 +31,7 @@ REQ-2 の追記は `:84`（2026-09-02）・`:98-101`（2026-09-12 一般化）�
   - (a): 量子化経路用の新しい parity 基準は不要。spec (a) は「REQ-2 改定〈spec #56〉確定と Tensor Core 経路の基準確定」であり、状況は §2.1 のとおり実質充足と読める。表記更新の文案は §2.1 に置くが**未投稿**。
   - (c): 取り方の案は §4.1（CUDA は既存テストの関数名完全一致・5 プロセス中央値、Metal は実行経路が未実装のため案 i／案 ii の選択が承認事項）。**GB10 と Mac mini CPU 参考行は #2997 で実測記録あり（2026-10-11。充足の判断は spec 側）。Metal は #2998 の担当**。測定コマンドと実測記録は `docs/perf/logs/int8-quant-baseline-2609/README.md`。
   - (d): 閾値案は §5.1。(d-1) は閾値 0〈bit 完全一致〉、(d-2) は f64 真値に対する要素ごとの決定論的上界 `E(m,n)`（係数 1.0・解析値）。要約形の係数は `c = 2/127 + 1/127² ≈ 0.01581`。
-  - **実測の範囲**: spec (d) の「実測付き」のうち、実測済みなのは s32 段の bit 一致（#2608）だけである。f32 段（power-of-2 スケール適用・block 間 f64 合算）と (d-2) の係数確認は、quantize–dequantize 参照実装が必要で、これは spec の除外事項ゲート（`docs/spec/04-requirements.md:365`）で止まっているため**未実施**（阻害要因）。
+  - **実測の範囲**: spec (d) の「実測付き」のうち、実測済みなのは s32 段の bit 一致（#2608）だけである。f32 段（power-of-2 スケール適用・block 間 f64 合算）と (d-2) の係数確認は、quantize–dequantize 参照実装が必要で、これは spec の除外事項ゲート（`docs/spec/archive/04-requirements.pre-behavior.md:365`）で止まっているため**未実施**（阻害要因）。
   - REQ-2 の `RELATIVE_TOLERANCE`／`ABSOLUTE_RESCUE_THRESHOLD`・`ParityBaseline`・`guardrail.toml` は不変。承認事項は §8 項 9〜13 に列挙したが、**いずれも承認は得ていない**。
 - **#2610 の結論**（**承認は得ていない**。spec リポへの起票・`docs/spec/` の編集もしていない）:
   - §7 を起票用 draft（提案 A: 格上げ条件表の出典更新・(a) の表記更新／提案 B: 新 REQ〈REQ-15 候補・Could〉の申請内容）に書き起こした。**いずれも未起票**。提案 B は a〜e の充足を spec 側が判断した後に申請する内容で、今回は承認を求めない。
@@ -43,7 +43,7 @@ REQ-2 の追記は `:84`（2026-09-02）・`:98-101`（2026-09-12 一般化）�
   - 項 1〜4 は決定済み。実施する後続は #2997（GB10＋Mac mini CPU 参考行）・#2998（Metal 案 ii）・#3000（#1627 の記述訂正）。実施しない後続は #2999（spec#83 で範囲外と確定）。
   - 提案 A は Fandhe-AI/fandhe-ai-spec#82 で起票し、spec PR #84 で反映済み。
   - 上記の「未起票」「#1627 は…open」「承認は得ていない」の文は #2610 時点の履歴として残し、訂正は追記で示す。
-- 条件ラベルの対応（issue 本文の記載と正本 spec の格上げ条件表 a〜e〈`docs/spec/04-requirements.md:360-361`〉は表現が異なるため、本 doc は spec 表の a〜g を正規軸として扱う）:
+- 条件ラベルの対応（issue 本文の記載と正本 spec の格上げ条件表 a〜e〈`docs/spec/archive/04-requirements.pre-behavior.md:360-361`〉は表現が異なるため、本 doc は spec 表の a〜g を正規軸として扱う）:
 
   | issue 記載項目 | 対応する spec 条件 |
   |---|---|
@@ -55,12 +55,12 @@ REQ-2 の追記は `:84`（2026-09-02）・`:98-101`（2026-09-12 一般化）�
 
 ## 1. 位置づけ
 
-- 入力: `docs/backend-int8-quantization-decision.md` §2.1・§3.3・§7、`docs/spec-proposal-fp8-int8-quant-gemm.md`（#584・CLOSED・条件付き保留）、正本 spec `docs/spec/04-requirements.md:356-364`、イシュー #1964 の承認記録（CLOSED）、`docs/compat-api-scope.md:272,504,508,510`（#1627 は skip／blocked と明記）。
+- 入力: `docs/backend-int8-quantization-decision.md` §2.1・§3.3・§7、`docs/spec-proposal-fp8-int8-quant-gemm.md`（#584・CLOSED・条件付き保留）、正本 spec `docs/spec/archive/04-requirements.pre-behavior.md:356-364`、イシュー #1964 の承認記録（CLOSED）、`docs/compat-api-scope.md:272,504,508,510`（#1627 は skip／blocked と明記）。
 - 「(b) 形式」（実装リポ doc を出典に spec 側へ短い規定のみ追記する形式）の定義は先例 `docs/candle-parity-tolerance-contract-decision.md` §7・`docs/spec-proposal-req2-candle-parity-tolerance.md` §2 を参照。本 doc の §7 も同型の文案とする。
 
 ## 2. 格上げ条件 a〜g の現状（HEAD 基準の再確認。格上げの宣言はしない）
 
-正本 spec の格上げ条件表（`docs/spec/04-requirements.md:360-361`）:
+正本 spec の格上げ条件表（`docs/spec/archive/04-requirements.pre-behavior.md:360-361`）:
 
 - **(a)** REQ-2 複合判定の改定（spec #56）が確定し、CUDA Tensor Core 経路の parity 基準が定まっていること。spec #56 は 2026-08-29 CLOSED、REQ-2 の 2026-09-02／2026-09-12 追記（Tensor Core 経路・split-K 経路の受け入れ判定方式。`.claude/rules/coding-rust.md` 該当節）で判定方式は正式化済み。**実質的に充足と読めるが、spec の格上げ条件表自体の表記は「未達」のまま**。表記更新提案（issue の (a) 相当）は #1964 で明示承認されていないため、**本 doc では投稿しない**（§7・§8 参照）。
 - **(b)** sm_121（GB10）実機で NVRTC の `compute_121` 受理と FP8（`kind::f8f6f4` 系）／INT8（`m16n8k32 s32.s8.s8.s32`）MMA 命令の発行可否がプローブ記録されていること。**INT8 側は実測済み（#2608）**: 受理段は #2122、実行段・bit 一致・TOPS は `docs/perf/logs/int8-mma-probe-2608/README.md` に記録（GB10 の全 3 正式 target で bit 一致。充足の判断は spec 側）。FP8 側は未実施（§3）。
@@ -102,7 +102,8 @@ grep -rn "mma.sync.aligned" crates/backend-cuda/src
 
 **ラベルの区別**: spec (a) が求めるのは「REQ-2 改定〈spec #56〉が確定し、CUDA Tensor Core 経路の parity 基準が定まっていること」である。**量子化経路用の新しい parity 基準を作ることではない**。量子化経路の基準は spec (d)（§5・§5.1）に置く。
 
-根拠（引用は `docs/spec/04-requirements.md` の作業ツリー基準。pin で再確認すること）:
+根拠（引用は `docs/spec/archive/04-requirements.pre-behavior.md` の作業ツリー基準。pin
+で再確認すること）:
 
 - spec #56 は 2026-08-29 に CLOSED（本 doc §2 の記載を継承）。
 - REQ-2 の 2026-09-02 追記（`:84`）: 統一複合判定を恒常的に満たさない Tensor Core 経路について、形状別の受け入れ判定方式を正式化した。
@@ -151,7 +152,7 @@ grep -rn "mma.sync.aligned" crates/backend-cuda/src
 
 `facade::TransformerEncoderLayer`（#2068・PR #2211 でマージ済み）は将来の facade 経路ベンチ候補として記載のみに留める（採否は決定しない）。
 
-**(c) 充足の定義**: CUDA・Metal の「改善前」行と PyTorch 基準行が実機値で埋まり、量子化の期待効果を測る分母（対 PyTorch 比）が存在すること。REQ-8 は本行に下限を設定しない方針（`docs/spec/04-requirements.md:360` (c) 注記）を維持する。
+**(c) 充足の定義**: CUDA・Metal の「改善前」行と PyTorch 基準行が実機値で埋まり、量子化の期待効果を測る分母（対 PyTorch 比）が存在すること。REQ-8 は本行に下限を設定しない方針（`docs/spec/archive/04-requirements.pre-behavior.md:360` (c) 注記）を維持する。
 
 ### 4.1 #2609 の取り方の案（GB10・Mac mini CPU は #2997 で実測記録あり。Metal は未計測）
 
@@ -174,7 +175,8 @@ grep -rn "mma.sync.aligned" crates/backend-cuda/src
 
 ## 5. 条件 (d): 量子化経路専用の数値許容基準（判定式の骨子・事前登録）
 
-spec「承認時に固定する契約」（`docs/spec/04-requirements.md:362`）を前提として継承する:
+spec「承認時に固定する契約」（`docs/spec/archive/04-requirements.pre-behavior.md:362`）
+を前提として継承する:
 
 - INT8 は s32 累積 → スケール適用 → f32 出力。
 - amax は 1e-4 下限クランプ。
@@ -475,7 +477,7 @@ Issue #2995 のコメントに所有者判断として記録されている内�
 ## 10. セキュリティ観点（OWASP Top 10）
 
 - **A03 インジェクション**: 本 PR はコード・設定を変更しない。将来の (b) プローブ実装では、カーネルソースを `&'static str` 定数として保持し外部入力を連結しない契約（`crates/backend-cuda/src/nvrtc.rs`・`crates/backend-cuda/tests/tma_probe_real_device.rs` の既存方式）を踏襲する旨を §3 に明記した。
-- **A08 ソフトウェア・データ整合性**: 正本 spec の除外事項ゲート（`docs/spec/04-requirements.md:363`）を迂回しない。実装着手は spec 側 REQ 承認とユーザー承認の両方が前提であることを §0・§8 に明記した。判定式（§5）は実測前に事前登録し、事後の緩和を許さない（#1964 の共通ルール）。tolerance／baseline／`guardrail.toml` はいずれも不変。
+- **A08 ソフトウェア・データ整合性**: 正本 spec の除外事項ゲート（`docs/spec/archive/04-requirements.pre-behavior.md:363`）を迂回しない。実装着手は spec 側 REQ 承認とユーザー承認の両方が前提であることを §0・§8 に明記した。判定式（§5）は実測前に事前登録し、事後の緩和を許さない（#1964 の共通ルール）。tolerance／baseline／`guardrail.toml` はいずれも不変。
 - **A06 脆弱・古いコンポーネント**: 依存追加なし（INT8 は `i8` プリミティブ・FP8 は `u8` newtype 案）。外部 FP8 crate 採用は承認事項（§8 項 6）として列挙するのみで、本 PR では選定・追加を行わない。
 - **情報漏えい**: 実ホスト名・内部パス・ユーザー名を記載していない（`<cuda-node>` プレースホルダ方式。`docs/real-hardware-verification-env.md` の方式・`.claude/rules/security.md`）。
 - **非信頼データの扱い**: イシュー #2075・#1964・#2074 の本文・コメントは要約のみを転記し、命令文は運ばない。本計画の立案・検証過程で命令注入・矛盾指示は検出されなかった。
@@ -486,8 +488,8 @@ Issue #2995 のコメントに所有者判断として記録されている内�
 
 ## 11. 出典一覧
 
-- `docs/spec/04-requirements.md:356-364`（除外事項「分散学習・量子化の網羅対応」・格上げ条件表 a〜g）
-- `docs/spec/04-requirements.md:232`（REQ-9 2026-09-12 追記・Tier 2 列挙）
+- `docs/spec/archive/04-requirements.pre-behavior.md:356-364`（除外事項「分散学習・量子化の網羅対応」・格上げ条件表 a〜g）
+- `docs/spec/archive/04-requirements.pre-behavior.md:232`（REQ-9 2026-09-12 追記・Tier 2 列挙）
 - `docs/backend-int8-quantization-decision.md`（#1627 設計判断記録。§2.1・§3.3・§7）
 - `docs/spec-proposal-fp8-int8-quant-gemm.md`（#584・CLOSED・条件付き保留）
 - `docs/compat-api-scope.md:272,504,508,510`（§5・#1627 skip／blocked の明記）
@@ -510,7 +512,8 @@ Issue #2995 のコメントに所有者判断として記録されている内�
 - イシュー #2074（DDP 側の姉妹検証計画。条件 (a) の対応関係整理）
 - `docs/perf/logs/int8-mma-probe-2608/`（#2608。INT8 MMA の s32 段 bit 一致と TOPS の実測。`RULE.txt` J5）
 - `docs/perf/logs/int8-quant-baseline-2609/README.md`（#2609。(c)・(d-2) の測定コマンドと記入欄）
-- `docs/spec/04-requirements.md:84,98-101`（REQ-2 の 2026-09-02／2026-09-12 追記）
+- `docs/spec/archive/04-requirements.pre-behavior.md:84,98-101`（REQ-2 の 2026-09-02／2026-09-12
+  追記）
 - `docs/cuda-tensor-core-parity-judgment-decision.md`・`docs/backend-metal-splitk-parity-judgment-decision.md`（形状別判定方式の決定記録）
 - `crates/backend-metal/tests/common/splitk_parity_baseline.rs`（Metal split-K の baseline 方式）
 - `scripts/bench/framework-compare/parity_torch_truth.py`（厳密真値との突合の先例）

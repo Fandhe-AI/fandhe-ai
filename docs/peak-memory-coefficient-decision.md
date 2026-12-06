@@ -12,7 +12,8 @@ TASK-14.2（`docs/spec/05-tasks.md` REQ-14 対応表）のうち #179 が担当�
 
 **超過なし。REQ-14 の係数上限（2 倍以内 = 384MiB 以内）を再調整せず、係数 2.0 のまま確定する。**
 
-REQ-14 の受け入れ基準（`docs/spec/04-requirements.md:275`）が定義する判定対象は「内部計測
+REQ-14 の受け入れ基準（`docs/spec/archive/04-requirements.pre-behavior.md:275`）が定義する判定対象は
+「内部計測
 API が返すピークメモリ」であり、`docs/perf/gemm-peak-memory-measurement.md` の CPU 実測結果
 （下記「根拠」節）はこの判定対象について理論最小ワーキングセット（≈192MiB）を超過していない。
 
@@ -45,8 +46,8 @@ REQ-14 の係数上限はガードレール系の設計目標値であり、値�
 
 ### 2. 判定対象の定義（`VmHWM` は参考値であり判定対象外）
 
-REQ-14 の受け入れ基準（`docs/spec/04-requirements.md:275`）は「**内部計測 API が返す
-ピークメモリ**」を判定対象と明記しており、`docs/peak-memory-measurement-methods.md`
+REQ-14 の受け入れ基準（`docs/spec/archive/04-requirements.pre-behavior.md:275`）は「**内部計測 API
+が返すピークメモリ**」を判定対象と明記しており、`docs/peak-memory-measurement-methods.md`
 「方針: 内部計測 API を主軸、外部計測は補助的な裏取り」節（`:107-119`）も「数値の正本は
 内部計測 API の値とする」「外部計測は補助的な裏取りに留める」と定めている。
 
@@ -58,7 +59,8 @@ REQ-14 の受け入れ基準（`docs/spec/04-requirements.md:275`）は「**内�
 
 REQ-14 の係数上限（2 倍以内）は、PoC-v2-3／PoC-v2-4 で確認した「A・B・C の 3 バッファを
 直接確保しプール・キャッシュを介さない」自作アロケータの設計から導いた設計目標値である
-（`docs/spec/04-requirements.md:275`）。CPU 実測値（対理論比 1.000）は、`MemoryOps` 経由の
+（`docs/spec/archive/04-requirements.pre-behavior.md:275`）。CPU 実測値（対理論比 1.000）は、
+`MemoryOps` 経由の
 確保が A・B・C の 3 バッファのみであり他の中間確保を一切含まないという実装契約どおりの
 結果であり（`docs/perf/gemm-peak-memory-measurement.md:100-104`）、設計時の想定と実測が
 一致したことを示す。
@@ -66,8 +68,8 @@ REQ-14 の係数上限（2 倍以内）は、PoC-v2-3／PoC-v2-4 で確認した
 ### 4. プール導入時の係数維持テストが整備済み（#202・PR #363）
 
 REQ-14 の受け入れ基準「最適化後（バッファプール等のキャッシュ機構を導入する場合）」
-（`docs/spec/04-requirements.md:276`）に対応し、プール明示解放 API・係数維持テスト
-（`crates/backend-cpu/tests/pooled_memory_integration.rs` の
+（`docs/spec/archive/04-requirements.pre-behavior.md:276`）に対応し、プール明示解放
+API・係数維持テスト（`crates/backend-cpu/tests/pooled_memory_integration.rs` の
 `coefficient_stays_within_2x_for_repeated_same_shape_workload`）が既に整備済みである
 （`docs/memory-pool-design.md:129-139`）。プール導入時も本係数（2.0）の維持が機械的に
 検証可能な状態にある。
@@ -152,5 +154,5 @@ REQ-14 受け入れ基準への反映が必要」と定めている。本決定�
 - `docs/perf/peak-memory/cuda-run1.json`・`cuda-run2.json`（CUDA 生データ。#392）
 - `docs/peak-memory-measurement-methods.md`（#180・TASK-14.3 計測手段の環境差文書化）
 - `docs/memory-pool-design.md`（プール導入時の係数維持設計）
-- `docs/spec/04-requirements.md`（REQ-14）
+- `docs/spec/archive/04-requirements.pre-behavior.md`（REQ-14）
 - `docs/spec/05-tasks.md`（TASK-14.2・Phase 4 への逆戻り提案節）

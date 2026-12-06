@@ -243,7 +243,7 @@ fn mma_tf32_triage_dump() {
 }
 
 /// `TRIAGE_ROW` 機械可読プレフィックス付きで 1 行出力する（`test=<元テスト名> shape=MxNxK seed=<seed>` の後に
-/// `compare` 統計を続ける。baseline 非後退方式〈`docs/spec/04-requirements.md` REQ-2 の追記〉への再割り当て
+/// `compare` 統計を続ける。baseline 非後退方式〈`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 の追記〉への再割り当て
 /// 提案に必要な全形状の実測値を、grep 可能な単一行フォーマットで残す）。
 fn print_triage_row(test_name: &str, m: u32, n: u32, k: u32, seed: u64, report: &CompareReport) {
     println!(
@@ -306,7 +306,8 @@ fn mma_vs_staged_report(
     compare(&c_mma, &c_staged).expect("compare: mma/staged lengths must match by construction")
 }
 
-/// baseline 非後退方式（`docs/spec/04-requirements.md` REQ-2 の追記）への再割り当て提案に必要な、
+/// baseline 非後退方式（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 の追記）
+/// への再割り当て提案に必要な、
 /// 全形状・全シードの実測値を `TRIAGE_ROW` 形式で出力する診断テスト（`assert_parity` の厳密ゼロ fail
 /// 判定は使わず、全ケースを最後まで走らせて統計のみ収集する）。
 ///

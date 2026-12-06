@@ -10,9 +10,9 @@
 
 対応する PyTorch／TensorFlow 機能: `torch.nn.DataParallel`／`torch.nn.parallel.DistributedDataParallel`（NCCL ベースの勾配 all-reduce）、`tf.distribute.MirroredStrategy`（複数デバイス間の変数複製・勾配集約）。
 
-`docs/compat-feature-gap.md` §2.13「device」の「複数 GPU・`DataParallel`/`DDP`」行は「なし・実装に必要なもの: 勾配 all-reduce・パラメータ複製の設計（ネットワーク層から必要）・難度 XL」のまま未着手（`docs/compat-feature-gap.md:331`）。spec REQ-9 の 2026-09-12 追記は本機能を Tier 2（長尾）に分類しつつ、除外事項「分散学習・量子化の網羅対応」（Won't・条件付き）へ従属させている（`docs/spec/04-requirements.md:232`）。
+`docs/compat-feature-gap.md` §2.13「device」の「複数 GPU・`DataParallel`/`DDP`」行は「なし・実装に必要なもの: 勾配 all-reduce・パラメータ複製の設計（ネットワーク層から必要）・難度 XL」のまま未着手（`docs/compat-feature-gap.md:331`）。spec REQ-9 の 2026-09-12 追記は本機能を Tier 2（長尾）に分類しつつ、除外事項「分散学習・量子化の網羅対応」（Won't・条件付き）へ従属させている（`docs/spec/archive/04-requirements.pre-behavior.md:232`）。
 
-**除外事項の非対称性（本判断の中心）**: 同じ Tier 2 の量子化（FP8/INT8 GEMM）には格上げ条件表（a〜e、`docs/spec/04-requirements.md:404`）が定義されている一方、**分散学習（複数 GPU／DDP）には格上げ条件表が一切存在しない**。`docs/spec/04-requirements.md:356` は「分散学習の網羅対応は本項目のまま Won't（条件整理なし）を維持する」と明記し、2026-09-12 注記（イシュー #66）もこの Won't 判断を変更していない。したがって複数 GPU／DDP は量子化以上に再開のハードルが高い——再開するには spec リポ側で格上げ条件表そのものを新規提案する必要があり、それ自体が別途ユーザー承認・spec 側審査を要する。
+**除外事項の非対称性（本判断の中心）**: 同じ Tier 2 の量子化（FP8/INT8 GEMM）には格上げ条件表（a〜e、`docs/spec/archive/04-requirements.pre-behavior.md:404`）が定義されている一方、**分散学習（複数 GPU／DDP）には格上げ条件表が一切存在しない**。`docs/spec/archive/04-requirements.pre-behavior.md:356` は「分散学習の網羅対応は本項目のまま Won't（条件整理なし）を維持する」と明記し、2026-09-12 注記（イシュー #66）もこの Won't 判断を変更していない。したがって複数 GPU／DDP は量子化以上に再開のハードルが高い——再開するには spec リポ側で格上げ条件表そのものを新規提案する必要があり、それ自体が別途ユーザー承認・spec 側審査を要する。
 
 `docs/compat-api-scope.md` §5 は既に本 issue の結論を先取り確定している: 「**#1628（DDP）は設計判断の記録（docs のみ）に留め、実装・通信層の依存追加は行わない**」（`docs/compat-api-scope.md:456` 付近）。本ドキュメントの役割はこの結論の技術的根拠を掘り下げて記録することである。
 
@@ -100,9 +100,9 @@
 |---|---|
 | `docs/compat-feature-gap.md:331` | 「複数 GPU・`DataParallel`/`DDP`」行の現状評価（未実装・難度 XL） |
 | `docs/compat-api-scope.md:456` 付近 | §5「#1628（DDP）は設計判断の記録（docs のみ）に留め、実装・通信層の依存追加は行わない」 |
-| `docs/spec/04-requirements.md:232` | REQ-9 2026-09-12 追記の Tier 2 列挙（複数 GPU／DDP を含む）と除外事項への従属関係 |
-| `docs/spec/04-requirements.md:356` | 除外事項「分散学習・量子化の網羅対応」（Won't・条件整理なしの明記） |
-| `docs/spec/04-requirements.md:404` | 量子化の格上げ条件表（a〜e）。複数 GPU／DDP には同等の表が存在しないことの対比根拠 |
+| `docs/spec/archive/04-requirements.pre-behavior.md:232` | REQ-9 2026-09-12 追記の Tier 2 列挙（複数 GPU／DDP を含む）と除外事項への従属関係 |
+| `docs/spec/archive/04-requirements.pre-behavior.md:356` | 除外事項「分散学習・量子化の網羅対応」（Won't・条件整理なしの明記） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:404` | 量子化の格上げ条件表（a〜e）。複数 GPU／DDP には同等の表が存在しないことの対比根拠 |
 | `crates/tensor-core/src/device.rs:6-52` | `Device` enum・`Device::available()` 未実装の経緯コメント |
 | `crates/backend-cuda/src/context_cache.rs` | ordinal ごとのプロセス内キャッシュ構造 |
 | `crates/backend-cuda/src/device.rs:265-278` | `is_culib_present()` probe → `BackendError::CudaUnavailable` の既存パターン |

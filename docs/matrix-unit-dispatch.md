@@ -6,7 +6,7 @@ REQ-11（行列演算ユニットの活用・Should。2026 v2 書き直し）は
 「CubeCL autotune ＋ `CUBECL_DEBUG_LOG` によるカーネルソースダンプ」前提を
 廃し、**リポジトリ内の自作カーネルソースにおける該当命令の実在**と
 **ベンチマーク実測ログ**を証跡とする方式に転換した
-（`docs/spec/04-requirements.md` REQ-11、`docs/spec/05-tasks.md` TASK-11.3）。
+（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-11、`docs/spec/05-tasks.md` TASK-11.3）。
 
 TASK-11.1（#59 系。CUDA WMMA/mma カーネル実装）・TASK-11.2（#66 系。
 ディスパッチ規則実装）は完了済みであり、本ドキュメントは REQ-11 系列の

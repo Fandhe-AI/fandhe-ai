@@ -6,12 +6,12 @@
 
 - ツリー: ルート #2499 → Phase 7 #2841 → **#2856（本記録）**。実装 issue の起票は本記録のマージ後に update-issue-tree で行う（本 issue では起票しない）。
 - 本記録の作成を指示した根拠: `https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6052732061`（2026-10-08、ユーザー本人）。承認範囲は **設計の記録まで**。
-- 案 C（REQ-9 の境界の段階化）自体の承認は別 URL（`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6033824965`、2026-10-07。spec `docs/spec/04-requirements.md:457` に記載）で、上記と混同しない。同行は「公開面の追加・数値判定方式・`Op`／`BackendOps` の拡張は本追記では承認しない」と明記している。
+- 案 C（REQ-9 の境界の段階化）自体の承認は別 URL（`https://github.com/Fandhe-AI/fandhe-ai/issues/2499#issuecomment-6033824965`、2026-10-07。spec `docs/spec/archive/04-requirements.pre-behavior.md:457` に記載）で、上記と混同しない。同行は「公開面の追加・数値判定方式・`Op`／`BackendOps` の拡張は本追記では承認しない」と明記している。
 - したがって §5 の facade 公開形、§6 の判定方式、§9 の拡張要否は **すべて推奨案であり未承認**。承認の代行はしない。
 
 ## 2. 境界（spec を正とする）
 
-正は `docs/spec/04-requirements.md:236`（REQ-9 2026-10-08 追記）。背景は `docs/autodiff-forward-mode-vmap-spec-proposal.md` §5。
+正は `docs/spec/archive/04-requirements.pre-behavior.md:236`（REQ-9 2026-10-08 追記）。背景は `docs/autodiff-forward-mode-vmap-spec-proposal.md` §5。
 
 | 区分 | 項目 |
 |---|---|
@@ -157,7 +157,7 @@
 
 ## 14. 出典
 
-- spec: `docs/spec/04-requirements.md:236`・`:457`（読むのみ）
+- spec: `docs/spec/archive/04-requirements.pre-behavior.md:236`・`:457`（読むのみ）
 - `docs/autodiff-forward-mode-vmap-spec-proposal.md`、`docs/autodiff-jacobian-hessian-gradcheck-decision.md`（§3.6・§11）、`docs/autodiff-higher-order-grad-decision.md`（§8・§17）、`docs/compat-api-scope.md` §5、`docs/autodiff-var-dtype-multiplexing-design.md`、`docs/autodiff-custom-function-decision.md` §14
 - ソース: `crates/autodiff/src/{backward.rs,create_graph.rs,jacobian_ops.rs,tape.rs,var.rs,shape_view_ops.rs,error.rs}`、`crates/facade/src/lib.rs`
 

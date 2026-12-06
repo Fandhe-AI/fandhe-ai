@@ -1,8 +1,8 @@
 //! バックエンド間で統一する「同期方式」の契約と 3 バックエンド実装（TASK-8.1b）。
 //!
 //! ホスト転送を伴う同期と伴わない同期が混在すると、計測値が約 101% ⇔ 約 115〜119% まで
-//! 変動する（`docs/spec/04-requirements.md:288`）。REQ-8 の受け入れ基準（同 `:188`）は
-//! 「ホスト転送を伴わない完了待ち」への統一を求めており、本モジュールはその契約を
+//! 変動する（`docs/spec/archive/04-requirements.pre-behavior.md:288`）。REQ-8 の受け入れ基準（同
+//! `:188`）は「ホスト転送を伴わない完了待ち」への統一を求めており、本モジュールはその契約を
 //! [`SyncPoint`] trait として明文化し、CPU・CUDA・Metal 向けの実装を提供する。
 //!
 //! 計測コアは計測区間の終端でここの実装を呼び、「カーネル起動 → 完了待ち」までを計測に含め、
@@ -59,7 +59,7 @@ pub trait SyncPoint {
 /// CPU は（`rayon` によるスレッドプール内の同期を除き）ベンチ計測の対象と
 /// なるカーネル呼び出しに対してバックグラウンド実行を持たないため、
 /// `wait_idle` は no-op として REQ-8 の「該当なし」を明示する
-/// （`docs/spec/04-requirements.md:188`）。
+/// （`docs/spec/archive/04-requirements.pre-behavior.md:188`）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CpuSync;
 

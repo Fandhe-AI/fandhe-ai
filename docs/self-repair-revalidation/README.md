@@ -2,7 +2,7 @@
 
 TASK-3.3（`docs/spec/05-tasks.md:144`）「自作コア上での自己修復ループ完走の
 再実証」の成果物本体である。REQ-3 の v2 追加受け入れ基準
-（`docs/spec/04-requirements.md:96`）「自作コアに対する自己修復ループの
+（`docs/spec/archive/04-requirements.pre-behavior.md:96`）「自作コアに対する自己修復ループの
 人間介在なし完走を新実装リポで再実証すること」に対し、バグ修正種別
 （[`bug-fix/`](./bug-fix/)・TASK-3.3b・#141）と機能追加種別
 （[`feature-addition/`](./feature-addition/)・TASK-3.3c・#142）の 2 種別

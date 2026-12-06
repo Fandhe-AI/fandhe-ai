@@ -10,7 +10,7 @@ use bench_harness::sync::{CpuSync, SyncPoint};
 /// 同一シードから生成した入力で「小さな CPU 計算」を 2 回実行し、
 /// 結果がビット一致することを確認する。ガードレール（REQ-4）の
 /// フレーキーテスト対策・偽陽性防止の基盤となる決定性を担保する
-/// （spec 根拠: PoC-2 発見事項 0、`docs/spec/04-requirements.md:117,290`）。
+/// （spec 根拠: PoC-2 発見事項 0、`docs/spec/archive/04-requirements.pre-behavior.md:117,290`）。
 #[test]
 fn same_seed_reproduces_identical_computation_result() {
     fn generate_and_dot(seed: u64) -> f32 {

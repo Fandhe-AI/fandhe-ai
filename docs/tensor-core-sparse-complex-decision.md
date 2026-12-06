@@ -13,7 +13,7 @@
 - sparse: `torch.sparse_coo_tensor`／`torch.sparse.mm`／`Tensor.to_sparse()`（PyTorch）、`tf.sparse.SparseTensor`／`tf.sparse.sparse_dense_matmul`（TensorFlow）。
 - complex: `torch.complex64`／`torch.complex128`・`torch.fft`（PyTorch）、`tf.complex64`／`tf.complex128`・`tf.signal.fft`（TensorFlow）。
 
-spec REQ-9 の 2026-09-12 追記は、互換 API 層の対象範囲を PyTorch／TensorFlow の機能網羅へ Tier 1／Tier 2 の 2 段階で拡張した際、sparse／complex テンソルを一貫して「引き続き対象外」の列挙に含めている（`docs/spec/04-requirements.md:233`・改定履歴 `:432`。submodule commit `c5cf1ed5a547f47dd60d168c926bd8d376ee31da`）。`docs/compat-api-scope.md` §2「対象外」は「sparse／complex テンソル（非対応の明文化は #1633）」として本イシューへの forward reference を既に持っており、`docs/compat-feature-gap.md`（fandhe-ai 公開面の実装状況スナップショット）には対応する行がない。本ドキュメントはこの forward reference を解消し、非対応の判断根拠をコード事実に基づいて記録する。
+spec REQ-9 の 2026-09-12 追記は、互換 API 層の対象範囲を PyTorch／TensorFlow の機能網羅へ Tier 1／Tier 2 の 2 段階で拡張した際、sparse／complex テンソルを一貫して「引き続き対象外」の列挙に含めている（`docs/spec/archive/04-requirements.pre-behavior.md:233`・改定履歴 `:432`。submodule commit `c5cf1ed5a547f47dd60d168c926bd8d376ee31da`）。`docs/compat-api-scope.md` §2「対象外」は「sparse／complex テンソル（非対応の明文化は #1633）」として本イシューへの forward reference を既に持っており、`docs/compat-feature-gap.md`（fandhe-ai 公開面の実装状況スナップショット）には対応する行がない。本ドキュメントはこの forward reference を解消し、非対応の判断根拠をコード事実に基づいて記録する。
 
 出典として issue 本文が挙げる claude.ai artifact（低レイヤー診断・敗因分析）は本リポジトリ内に実体を持たない（`find` で該当なしを確認済み）ため、名称のみで参照し URL は転記しない。
 
@@ -34,7 +34,7 @@ spec REQ-9 の 2026-09-12 追記は、互換 API 層の対象範囲を PyTorch�
 
 **整合している。spec への追加提案は不要。**
 
-- REQ-9 の「引き続き対象外」列挙（`docs/spec/04-requirements.md:233`）と改定履歴（`:432`）の両方が、sparse／complex テンソルを明示的に対象外としている。文言・判断内容は本ドキュメントの結論（段階 0・非対応）と矛盾しない。
+- REQ-9 の「引き続き対象外」列挙（`docs/spec/archive/04-requirements.pre-behavior.md:233`）と改定履歴（`:432`）の両方が、sparse／complex テンソルを明示的に対象外としている。文言・判断内容は本ドキュメントの結論（段階 0・非対応）と矛盾しない。
 - 「除外事項（v1 スコープ外）」節（`:351-377`）には sparse／complex の bullet は存在せず、量子化・複数 GPU／DDP のような格上げ条件表（a〜e。`:404`）も定義されていない。これは矛盾ではなく、REQ-9 の「対象範囲リスト（互換 API 層の網羅対象から外す）」という区分と、「除外事項（Won't・格上げ条件付き）」という別区分の違いである。sparse／complex は前者にのみ現れ、後者には従属しない——#1652（ONNX import 公開可否）が量子化／DDP と異なり除外事項に従属しないと整理したのと同型の構造である（`docs/facade-onnx-import-exposure-decision.md` 参照）。
 - したがって、sparse／complex を対象範囲へ再び組み入れるには `docs/compat-api-scope.md` §5 の範囲拡張手続き（経路 1: spec リポでの REQ-9 改定、または経路 2: 本リポでのユーザー承認 + issue 起票）を経る必要がある。量子化・DDP のような追加の除外事項ゲート（格上げ条件表の充足）は不要——ただし後述 §6 のとおり、REQ-1（完全自作コア・許容依存 8 区分）・REQ-2（数値一致複合判定・FMA 契約）という別の既存契約への抵触は避けられないため、実装着手には個別の技術的検討・承認が要る。
 
@@ -106,10 +106,10 @@ spec REQ-9 の 2026-09-12 追記は、互換 API 層の対象範囲を PyTorch�
 
 | 出典 | 内容 |
 |---|---|
-| `docs/spec/04-requirements.md:233` | REQ-9「引き続き対象外」列挙（sparse／complex テンソルを含む） |
-| `docs/spec/04-requirements.md:351-377` | 「除外事項（v1 スコープ外）」節（sparse／complex の bullet・格上げ条件表がいずれも存在しないことの確認対象） |
-| `docs/spec/04-requirements.md:404` | 量子化の格上げ条件表（a〜e）。sparse／complex には同等の表が存在しないことの対比根拠 |
-| `docs/spec/04-requirements.md:432` | REQ-9 2026-09-12 追記に対応する改定履歴表エントリ（イシュー #66） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:233` | REQ-9「引き続き対象外」列挙（sparse／complex テンソルを含む） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:351-377` | 「除外事項（v1 スコープ外）」節（sparse／complex の bullet・格上げ条件表がいずれも存在しないことの確認対象） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:404` | 量子化の格上げ条件表（a〜e）。sparse／complex には同等の表が存在しないことの対比根拠 |
+| `docs/spec/archive/04-requirements.pre-behavior.md:432` | REQ-9 2026-09-12 追記に対応する改定履歴表エントリ（イシュー #66） |
 | `crates/tensor-core/src/tensor.rs:33-57` | `Tensor<T>`／`Storage` の dense 専用構造 |
 | `crates/tensor-core/src/element.rs:1-84` | `Element` trait（open）の定義・実装対象型 |
 | `crates/tensor-core/src/element.rs:111-187` | `Scalar` trait（sealed）・`ScalarDType`・4 型限定の実装一覧 |
@@ -162,7 +162,7 @@ fail-closed 化」の引き継ぎ候補は、イシュー #2079 で実装済み�
 
 - **コード変更なし**。`crates/**`・`Cargo.toml`／`Cargo.lock`・`docs/spec/`・tolerance／baseline・ガードレール閾値は一切変更していない。
 - **spec 改定文案（§15.3）は起票していない。ユーザー承認は未取得で、承認の代行もしていない**。承認事項は §15.5 に列挙した。
-- **方針の転換を明示する**。§3・§8・§11 は「spec と整合済みのため spec 提案は不要」と結論した（#1633 時点の判断）。本追補はこの立場を、ルート #2499 の到達目標（PyTorch／TensorFlow を Rust で置き換える）の追加を理由に**見直し、改定提案を新たに作る**ものである。§3・§8・§11 の本文は当時の記録として書き換えない（§13・§14 と同じ追補方式）。spec 側の追記（`docs/spec/04-requirements.md:235`、2026-09-29）と `docs/functorch-serving-hub-non-target-spec-proposal.md` §0 は、この「sparse／complex は spec 記載済みで変更なし」という結論を引用している。両者は本 PR では編集しない。提案が承認された場合は、両者の該当文言の更新も spec 側の改定に含める。
+- **方針の転換を明示する**。§3・§8・§11 は「spec と整合済みのため spec 提案は不要」と結論した（#1633 時点の判断）。本追補はこの立場を、ルート #2499 の到達目標（PyTorch／TensorFlow を Rust で置き換える）の追加を理由に**見直し、改定提案を新たに作る**ものである。§3・§8・§11 の本文は当時の記録として書き換えない（§13・§14 と同じ追補方式）。spec 側の追記（`docs/spec/archive/04-requirements.pre-behavior.md:235`、2026-09-29）と `docs/functorch-serving-hub-non-target-spec-proposal.md` §0 は、この「sparse／complex は spec 記載済みで変更なし」という結論を引用している。両者は本 PR では編集しない。提案が承認された場合は、両者の該当文言の更新も spec 側の改定に含める。
 - **推奨**（未承認）: complex dtype は §15.3 の案 (ii)（「引き続き対象外」から外して除外事項〈Won't・条件付き〉へ移し、格上げ条件表を付ける）。sparse は案 (ii) に加えて、ONNX `sparse_initializer` の dense 化 (s2) を先行させる。
 - 規模は大きい。complex は autodiff の dtype 一般化（`Var`／`Tape`）が前提で、全バックエンドの dtype dispatch に及ぶ。実装は本ツリーに含めない。
 
@@ -170,11 +170,11 @@ fail-closed 化」の引き継ぎ候補は、イシュー #2079 で実装済み�
 
 | 箇所 | 内容 |
 |---|---|
-| `docs/spec/04-requirements.md:233` | REQ-9「引き続き対象外」列挙に「sparse／complex テンソル」が入っている |
-| `docs/spec/04-requirements.md:235` | 2026-09-29 追記（#2194）。列挙へ 3 項目を追加。sparse／complex は変更しない |
-| `docs/spec/04-requirements.md:232` | Tier 2 の dtype は「f64／f16／bf16 演算」まで。complex は含まれない |
-| `docs/spec/04-requirements.md:358`〜`363` | 除外事項「分散学習・量子化の網羅対応」（Won't・条件付き）。格上げ条件表 a〜g の前例 |
-| `docs/spec/04-requirements.md:430` | 改定履歴表の前例エントリ |
+| `docs/spec/archive/04-requirements.pre-behavior.md:233` | REQ-9「引き続き対象外」列挙に「sparse／complex テンソル」が入っている |
+| `docs/spec/archive/04-requirements.pre-behavior.md:235` | 2026-09-29 追記（#2194）。列挙へ 3 項目を追加。sparse／complex は変更しない |
+| `docs/spec/archive/04-requirements.pre-behavior.md:232` | Tier 2 の dtype は「f64／f16／bf16 演算」まで。complex は含まれない |
+| `docs/spec/archive/04-requirements.pre-behavior.md:358`〜`363` | 除外事項「分散学習・量子化の網羅対応」（Won't・条件付き）。格上げ条件表 a〜g の前例 |
+| `docs/spec/archive/04-requirements.pre-behavior.md:430` | 改定履歴表の前例エントリ |
 
 スコープ件数（Should 8・Could 1・Won't 11）は同 `:359` の記述による。除外事項へ項目を足す案を採ると、この件数が変わる（§15.3）。
 

@@ -4,7 +4,7 @@
 //! マッピングは自作する（`.claude/rules/deps-policy.md`）。PyTorch で保存した重みを
 //! ロードし、`Tensor::transpose_2d()` 等の後続 API へ渡す想定。
 //!
-//! ## REQ-7 が明示する 2 つの契約（`docs/spec/04-requirements.md`）
+//! ## REQ-7 が明示する 2 つの契約（`docs/spec/archive/04-requirements.pre-behavior.md`）
 //!
 //! 1. **暗黙アダプタを設けない**: `nn.Linear.weight` は `[out_features, in_features]` で
 //!    保存される。matmul 用の転置は本モジュールでは行わず、呼び出し側が

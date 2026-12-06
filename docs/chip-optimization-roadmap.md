@@ -53,7 +53,7 @@ Issue 本文の想定と HEAD の記録が食い違う点を、黙って直さ�
 |---|---|---|---|
 | Metal の参照 doc | `docs/backend-metal-async-command-batching-design.md` | **存在しない**。実在は `docs/backend-metal-command-batching-design.md`（スコープ外は §6.3） | 実在ファイルを参照 |
 | decision 群の場所 | `docs/perf/` 配下のすべての `-decision.md` | `docs/perf/` 配下は `performance-floor-decision.md` のみ | §1 に入力集合を列挙 |
-| ROCm の参照先 | #2128 の提案を反映した最新版 | #2128 の (b) 形式提案（§5）は**未起票**で、§6 の承認事項もすべて未実施。spec 本文は旧条件のまま（`docs/spec/04-requirements.md:367` @ `2e998dd`。#2128 doc は `:365-369` と記録） | spec 現行条文を正とし、#2128 は「未反映の提案」として別に引く（§10） |
+| ROCm の参照先 | #2128 の提案を反映した最新版 | #2128 の (b) 形式提案（§5）は**未起票**で、§6 の承認事項もすべて未実施。spec 本文は旧条件のまま（`docs/spec/archive/04-requirements.pre-behavior.md:367` @ `2e998dd`。#2128 doc は `:365-369` と記録） | spec 現行条文を正とし、#2128 は「未反映の提案」として別に引く（§10） |
 | sm_121 の cluster | 1×1×1 のみ（`cuda-tensor-core-design.md` §11.1 の静的読解） | #2122 の GB10 実測で cluster 2／4／8・DSMEM・`tma.multicast` は 3 target とも「成立」、cluster 16 は「実行時エラー」（`cuda-sm121-isa-probe.md` §5・§5.1） | 前提は覆った。ただし候補への復帰は**未判断**と記録 |
 | Issue タイトルの `docs(spec)` | 総括を spec 扱いとする表現 | 本 doc は実装リポの docs。`docs/spec/` は編集禁止 | spec 側の変更は「提案」として記述するだけ |
 
@@ -206,7 +206,7 @@ flowchart LR
 | `backend-matrix.md` §3.4 の「ROCm 対象外」 | 一致 | REQ-2 は ROCm を対象外とし、PoC-10 で格上げ判断基準を整理済みの条件付き Won't。本 doc の推奨と矛盾しない |
 | GB10 affinity の結論 | 一致 | #2117 は基盤のみで A/B 未実施。本 doc も「opt-in・既定 OFF・実測待ち」 |
 | `cuda-sm121-gemm-candidates-design.md` §1-1 の「cluster は 1×1×1 のみ」 | 食い違い（記録のみ） | §2.3・§4 注記は更新済みだが §1 の前提記述は静的読解のまま。本 PR では修正しない（起票候補） |
-| `docs/spec/04-requirements.md` の行番号 | 食い違い（記録のみ） | #2128 doc は `:365-369`、本 doc 作成時点の同一 submodule では ROCm bullet は `:367`。submodule 更新でずれうるため参照時に再確認する |
+| `docs/spec/archive/04-requirements.pre-behavior.md` の行番号 | 食い違い（記録のみ） | #2128 doc は `:365-369`、本 doc 作成時点の同一 submodule では ROCm bullet は `:367`。submodule 更新でずれうるため参照時に再確認する |
 
 ## §8 推奨優先順位（v1.0 候補に向けて）
 
@@ -269,7 +269,7 @@ flowchart LR
 
 ## §10 spec 除外事項「ROCm」への参照
 
-- **現行条文**: `docs/spec/04-requirements.md:399`（@ `7534c9c`。「ROCm バックエンドの正式対応（Won't・条件付き、2026-10-12 更新）」。表 `:401-404`・契約 `:405`・取り決め `:406`・`:407`。旧記録は `:367` @ `2e998dd`）と `docs/spec/03-poc/poc-10-rocm-promotion/README.md` §2〜§4。行番号は submodule 更新でずれうる
+- **現行条文**: `docs/spec/archive/04-requirements.pre-behavior.md:399`（@ `7534c9c`。「ROCm バックエンドの正式対応（Won't・条件付き、2026-10-12 更新）」。表 `:401-404`・契約 `:405`・取り決め `:406`・`:407`。旧記録は `:367` @ `2e998dd`）と `docs/spec/03-poc/poc-10-rocm-promotion/README.md` §2〜§4。行番号は submodule 更新でずれうる
 - **反映済みの提案**: `docs/rocm-grade-up-conditions-v2-spec-proposal.md`（#2128）の段 1 は fandhe-ai-spec#86 で反映済み（@`7534c9c:399`。#3151 で更新）。段 2（Could→Should）は将来提案のまま
 - **関係**: #2128 は「Won't のまま据え置き、Could 再評価は発火条件待ち」とし、本 doc の 0.3 は同 §8 の「Non-Goal 確定の推奨条件」を適用して推奨するもの。どちらも決定ではない
 - spec リポは private のため、repo 内の相対パスで参照する

@@ -1008,7 +1008,7 @@ I の設計判断は `docs/autodiff-nograd-leaf-dinput-skip-decision.md`（#1219
 
 ### 15.7 spec 整合の確認
 
-- REQ-8（`docs/spec/04-requirements.md`）は GEMM 5 行の対 PyTorch 下限の
+- REQ-8（`docs/spec/archive/04-requirements.pre-behavior.md`）は GEMM 5 行の対 PyTorch 下限の
   みを定め、train/infer 自体には下限を置いていない。本節の candle 比
   ゲートは #1051 のハーネス基準であり spec の受け入れ基準ではないため、
   本節の提案は REQ-8 の受け入れ基準と矛盾しない

@@ -11,7 +11,7 @@
 **spec 側の正式化は完了済み**: 本決定の判定方式は、正本仕様リポジトリ
 Fandhe-AI/fandhe-ai-spec の REQ-2「2026-09-02 追記・Tensor Core 経路の
 受け入れ判定方式」（spec PR #63・2026-09-02 マージ済み）として受け入れ
-基準へ正式に追記されており、`docs/spec/04-requirements.md`（submodule）
+基準へ正式に追記されており、`docs/spec/archive/04-requirements.pre-behavior.md`（submodule）
 から参照できる。本ドキュメントはその spec 追記に至る実装リポ側の実測・
 判断・承認の経緯を記録する一次資料である（受け入れ基準の正は spec 側）。
 

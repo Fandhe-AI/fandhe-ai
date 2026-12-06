@@ -20,7 +20,7 @@ activation=gelu, norm_first=False（post-norm）, layer_norm_eps=1e-5
 
 ## 使用バージョン・セキュリティ
 
-PyTorch 2.13.0（`docs/spec/04-requirements.md` REQ-8 表と同一）。Cargo 依存には
+PyTorch 2.13.0（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-8 表と同一）。Cargo 依存には
 影響しない（計測専用の一時 Python 環境で実行する。venv・wheel はコミットしない）。
 外部入力は `argparse` の引数（device・warmup・iters・出力パス）のみで、
 シェル展開・`eval`・`os.system` を使わない（OWASP A03）。

@@ -6,7 +6,7 @@
 
 ## 1. 背景・要件
 
-対応する PyTorch 機能: `torch.unique(input, sorted=True, return_inverse=False, return_counts=False, dim=None)` の **values のみ**。`docs/spec/04-requirements.md` REQ-9 の 2026-09-12 改定（Tier 2「topk／sort／cumsum」。`docs/compat-api-scope.md` §1.3）に含まれる。
+対応する PyTorch 機能: `torch.unique(input, sorted=True, return_inverse=False, return_counts=False, dim=None)` の **values のみ**。`docs/spec/archive/04-requirements.pre-behavior.md` REQ-9 の 2026-09-12 改定（Tier 2「topk／sort／cumsum」。`docs/compat-api-scope.md` §1.3）に含まれる。
 
 unique は他の Tier 2 演算（sort／topk／cumsum）と異なり、次の 2 点で既存の `Var`／`BackendOps` 設計から外れる:
 

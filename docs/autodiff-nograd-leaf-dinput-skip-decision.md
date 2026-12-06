@@ -136,7 +136,7 @@
 
 - 変更は追加のみ（`Tape::var_no_grad` の新設・`AutodiffError` への新 variant 追加）であり、`BREAKING CHANGE` は不要（公開 API 非破壊のガードレール条件を満たす）
 - `docs/public-api-design.md:352` の「`no_grad` 相当は `Tensor` のまま演算することで表現する」という既存記述との関係: 本設計判断が扱うのは「テープ上の forward には参加するが、逆伝播で勾配を受け取らない葉」であり、`Tensor<T>` のまま演算する既存の `no_grad` 相当とは別概念である（テープに乗る点が異なる）。`docs/public-api-design.md` §3.1 への追補は実装イシュー側の作業として明記する
-- `docs/spec/04-requirements.md`（正本 submodule。編集しない）に勾配契約の記述はなく、spec 変更提案は不要（REQ-8 の性能下限・REQ-2 の数値一致複合判定にも影響しない）
+- `docs/spec/archive/04-requirements.pre-behavior.md`（正本 submodule。編集しない）に勾配契約の記述はなく、spec 変更提案は不要（REQ-8 の性能下限・REQ-2 の数値一致複合判定にも影響しない）
 - `docs/compat-api-scope.md` の再エクスポート方針（`Gradients`／`AutodiffError` を値型として再エクスポートする方針）と整合する（新 variant も同じ再エクスポート経路に自然に乗る）
 
 ## 8. 性能見込み（再ベースライン）

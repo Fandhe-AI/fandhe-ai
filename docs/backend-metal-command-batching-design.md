@@ -308,7 +308,7 @@ MetalAllocator`（`buffer.rs::alloc_zeroed_pooled`／`alloc_uninit_pooled`
 | `DeviceParamStore::sync_to_host`／`register_resident_leaves`（download を伴う）／`predict_resident` の `to_tensor` | 明示 | ホスト実体化 | 同上 |
 | `PoolZeroFill::zero_fill` | 明示 | ホスト書き込み（§2.4・§3.4） | 該当なし（CUDA は zero-fill を GPU 側カーネルまたは `cuMemsetD32Async` で行う想定。本文書では確定させない） |
 | `MetalContext` drop | 明示 | 未完了 GPU work を残さない（§3.3 (3)） | コンテキスト破棄時の `stream.synchronize()` 相当 |
-| テスト・ベンチの計測境界（`dispatch_sync`／`synchronize`） | 明示 | spec の計測プロトコル（正本 `docs/spec/04-requirements.md` の性能計測境界の定義）と一致させる | 同型 |
+| テスト・ベンチの計測境界（`dispatch_sync`／`synchronize`） | 明示 | spec の計測プロトコル（正本 `docs/spec/archive/04-requirements.pre-behavior.md` の性能計測境界の定義）と一致させる | 同型 |
 
 **同期点にしないもの**: `sgd_step_device` の各呼び出し（encode のみで
 synchronize しない。`DeviceParamStore::step` がパラメータ数分ループする際に

@@ -17,7 +17,8 @@
 難度 XL」として設計から要検討のまま残っている（`docs/compat-feature-gap.md:311`）。
 
 spec 側は REQ-9 の 2026-09-12 追記で custom autograd Function を **Tier 2（長尾）** に明記済み
-（`docs/spec/04-requirements.md:232`）。実装リポ側 `docs/compat-api-scope.md` §1.3 Tier 2 表は
+（`docs/spec/archive/04-requirements.pre-behavior.md:232`）。実装リポ側 `docs/compat-api-scope.md`
+§1.3 Tier 2 表は
 当該行を「custom autograd Function \| #1623（設計記録）」としており（`docs/compat-api-scope.md:243`）、
 本イシューがその設計記録を担当する。
 
@@ -53,8 +54,8 @@ spec 側は REQ-9 の 2026-09-12 追記で custom autograd Function を **Tier 2
 | facade 公開面の機械検査 `api_surface.rs`: `pub use` での `Tape`／`BackendOps`／`new_with_ops` 再エクスポート禁止・`pub fn` が `BackendOps` を引数に取ることを禁止・`compat` の `pub fn` が生 `fandhe_ai_autodiff::Tape` を取ることを禁止 | `crates/facade/tests/api_surface.rs:53-164` |
 | `BackendOps` は crates.io 公開済み trait。非破壊拡張は「既定 `Unsupported` のデフォルトメソッド追加」パターン（`sgd_step_device`・`memory_ops` 等）が慣例 | `crates/tensor-core/src/backend_ops.rs` |
 | `AutodiffError`（`#[non_exhaustive]`）に「未対応演算」専用 variant はない | `crates/autodiff/src/error.rs:19-21` |
-| REQ-12 の v2 充足方法: `facade` を唯一の公開面・composition root に結線集約・利用者向け公開面を `Device` 識別子のみに限定。「autodiff の ops 受け取り構築子はサポート外の内部 API で融合制御 API に該当しない」整理 | `docs/spec/04-requirements.md` REQ-12「2026-08-08 注記」・REQ-9「2026-08-08 追記」 |
-| REQ-9 2026-09-12 追記: 「引き続き対象外」に「任意 `BackendOps` 実装を注入できる推論入口（REQ-12）」を明記 | `docs/spec/04-requirements.md:233` |
+| REQ-12 の v2 充足方法: `facade` を唯一の公開面・composition root に結線集約・利用者向け公開面を `Device` 識別子のみに限定。「autodiff の ops 受け取り構築子はサポート外の内部 API で融合制御 API に該当しない」整理 | `docs/spec/archive/04-requirements.pre-behavior.md` REQ-12「2026-08-08 注記」・REQ-9「2026-08-08 追記」 |
+| REQ-9 2026-09-12 追記: 「引き続き対象外」に「任意 `BackendOps` 実装を注入できる推論入口（REQ-12）」を明記 | `docs/spec/archive/04-requirements.pre-behavior.md:233` |
 | `docs/fusion-graph-design.md` §3.3「backward（VJP）は融合対象外」契約・`Op` ノード粒度は融合の適用有無に関わらず変更しない | `docs/fusion-graph-design.md` |
 | #1622（高階微分）doc §4 案 C が「`Op` ごとの JVP 追加は #1623〈custom Op〉の設計と関係」と参照し、末尾で「custom autograd Function（#1623。`Op` enum 拡張の論点は重なるが、本 doc では参照に留め決定しない）」と本イシューへ委ねている | `docs/autodiff-higher-order-grad-decision.md` |
 
@@ -173,7 +174,8 @@ facade 非公開・`Sequential` に `add_module` がないことは、独自層�
 - `crates/facade/src/compat/sequential.rs`・`crates/facade/tests/api_surface.rs`
 - `crates/tensor-core/src/tensor.rs`・`backend_ops.rs`
 - `crates/autodiff/src/error.rs`
-- `docs/spec/04-requirements.md` REQ-9（2026-09-12 追記）・REQ-12（2026-08-08 注記）
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9（2026-09-12 追記）・REQ-12（2026-08-08
+  注記）
 - `docs/compat-api-scope.md` §1.3・`docs/compat-feature-gap.md` §2.11
 - `docs/fusion-graph-design.md` §3.3
 - `docs/autodiff-higher-order-grad-decision.md`（#1622）

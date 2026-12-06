@@ -1,5 +1,5 @@
 //! 線形代数（inv／solve／det／qr／cholesky／svd）・matrix_norm のホスト参照実装
-//! （親 #1573「Tier 2: 線形代数」・`docs/spec/04-requirements.md` REQ-9）。
+//! （親 #1573「Tier 2: 線形代数」・`docs/spec/archive/04-requirements.pre-behavior.md` REQ-9）。
 //!
 //! `crate::eval`（`NaiveOps`／`TestOps` compat 経路の forward 参照実装）の拡張で、行数が大きい
 //! ためファイルを分ける。`crates/backend-cpu/src/linalg.rs`（本番 CPU 実装）は本モジュールと

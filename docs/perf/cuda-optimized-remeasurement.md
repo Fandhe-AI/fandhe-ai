@@ -604,7 +604,7 @@ run5 CUDA f16 candidate optimized floor (rounding rule applied to min ratio 38.7
   ドキュメントは性能値採用の前提ゲートとして経路別の非後退確認結果（上記「数値一致（parity）状態の
   限定条件」節の 3 区分。`wmma_tf32_staged` は判定不能）を記録するに留め、最終確認は #575（同 §8）が
   行う
-- **#577（Phase F-5・人間承認）**: REQ-8 下限値の最終確定・`docs/spec/04-requirements.md` への反映判断
+- **#577（Phase F-5・人間承認）**: REQ-8 下限値の最終確定・`docs/spec/archive/04-requirements.pre-behavior.md` への反映判断
   （`docs/spec/` は本リポでは編集しない）
 - **#569（Phase F 親）・#579**: 全バックエンド横断の集約・`docs/performance-targets.md` 更新
 

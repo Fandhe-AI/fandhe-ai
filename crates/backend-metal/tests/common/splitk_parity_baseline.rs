@@ -10,7 +10,7 @@
 //! REQ-2 統一複合判定の要素単位 fail が 1〜8 件／1024〜16384 要素発生する。`partitions=2` でも発生する分割そのものに
 //! 起因する構造的特性で、縮約アルゴリズムの改善では解消できない（§5.2）。
 //!
-//! 本モジュールは、REQ-2 追記（`docs/spec/04-requirements.md`。厳密ゼロ fail が成立しない形状は実測 baseline
+//! 本モジュールは、REQ-2 追記（`docs/spec/archive/04-requirements.pre-behavior.md`。厳密ゼロ fail が成立しない形状は実測 baseline
 //! 非後退方式を受け入れ判定とする）と同型の非後退契約を提供する（`crates/backend-cuda/tests/common/parity_baseline.rs`
 //! と同型）。閾値定数（`RELATIVE_TOLERANCE`/`ABSOLUTE_RESCUE_THRESHOLD`）は変更せず、
 //! `fandhe_ai_backend_cpu::parity::compare` の集計（`fail_count`・`mean_abs_diff`・`max_abs_diff`・`max_rel_err`）が

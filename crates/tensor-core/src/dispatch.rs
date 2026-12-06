@@ -1,6 +1,6 @@
 //! GEMM 経路選択（ディスパッチ規則）の純関数実装。
 //!
-//! REQ-11 v2（`docs/spec/04-requirements.md`）に従い、実行時ベンチマーク探索ではなく**決定的な規則**で
+//! REQ-11 v2（`docs/spec/archive/04-requirements.pre-behavior.md`）に従い、実行時ベンチマーク探索ではなく**決定的な規則**で
 //! 行列演算ユニット（NVIDIA Tensor Core／Apple `simdgroup_matrix`）経路を選ぶ。設計と決定表は
 //! `docs/dispatch-rules-design.md` §5.3。
 //!

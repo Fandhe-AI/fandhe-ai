@@ -30,7 +30,8 @@
 ## 3. 確定判断（据え置き確定）
 
 実機実測が存在しない以上、丸め規則を新たに適用して下限を引き上げ・引き下げる根拠は存在しない。
-よって本イシューの確定案は**現行 REQ-8 下限表（`docs/spec/04-requirements.md:177-183`。
+よって本イシューの確定案は**現行 REQ-8 下限表
+（`docs/spec/archive/04-requirements.pre-behavior.md:177-183`。
 `threshold.rs::floor_spec` と同一値）の全行据え置き確定**とする。丸め規則を新規適用した行はなく、
 閾値緩和もない。
 
@@ -62,12 +63,12 @@ Metal f16 の K=4096 ストレスケース許容誤差再評価（#156 が本イ
    `bench_harness::floor_lower_bound`（本イシューで一本化。§6 参照）へ適用し候補下限値を得る
 3. 本ドキュメント §3 の確定表を実測結果で更新する
 4. ユーザー承認（PR レビュー・マージ）を経る
-5. `docs/spec/04-requirements.md` REQ-8 節への反映は spec リポジトリ
+5. `docs/spec/archive/04-requirements.pre-behavior.md` REQ-8 節への反映は spec リポジトリ
    （Fandhe-AI/fandhe-ai-spec）側での対応をユーザーへ提案する（本リポの submodule は編集しない）
 
 ## 5. 申し送り
 
-- (a) `docs/spec/04-requirements.md` REQ-8 節への本ドキュメントの反映は spec リポジトリ側の対応とする
+- (a) `docs/spec/archive/04-requirements.pre-behavior.md` REQ-8 節への本ドキュメントの反映は spec リポジトリ側の対応とする
   （`.claude/rules/out-of-scope-tracking.md`。本リポでは `docs/spec/` を編集しない）
 - (b) Metal f16 K=4096 ストレスケースの複合判定逸脱時の許容誤差再評価（#156 が本イシューへ委ねた事項）は、
   実機実測が存在しないため「判断材料なし・実測後に再評価」とし、**許容誤差は変更しない**
@@ -138,8 +139,8 @@ Metal f16 初期リリース段階の性能下限として**確定**する（暫
 
 ### spec 反映
 
-`docs/spec/04-requirements.md`（2026-08-05 版）REQ-8 表への反映は spec リポジトリ
-（Fandhe-AI/fandhe-ai-spec）側での対応をユーザーへ提案する（§5(a) と同じ扱い。
+`docs/spec/archive/04-requirements.pre-behavior.md`（2026-08-05 版）REQ-8 表への反映は spec
+リポジトリ（Fandhe-AI/fandhe-ai-spec）側での対応をユーザーへ提案する（§5(a) と同じ扱い。
 本リポでは `docs/spec/` submodule を編集しない）。
 
 ## 9. 追補（#393・2026-08-10）: CUDA f32/f16 最適化後下限の確定
@@ -169,7 +170,8 @@ spec_cuda_f32_optimized_measured_ratio`／`spec_cuda_f16_optimized_measured_rati
 固定）を CUDA f32/f16 最適化後段階の性能下限として**確定**する（暫定値ではない）。
 
 `provisional: false` とする根拠: 暫定 40% の解消条件は「tensor core 実装完了後の実測で本値を
-再確定すること」（`docs/spec/04-requirements.md:180-181`）であり、#390 の実機実測がこの条件を
+再確定すること」（`docs/spec/archive/04-requirements.pre-behavior.md:180-181`）であり、#390
+の実機実測がこの条件を
 満たしたため。ただし §8（Metal f16 初期リリース）とは異なり、本追補は数値一致 parity が
 恒常 fail の経路をそのまま採用しており、下限値そのものに限定条件を付ける。
 
@@ -203,8 +205,8 @@ spec_cuda_f32_optimized_measured_ratio`／`spec_cuda_f16_optimized_measured_rati
 
 ### spec 反映
 
-`docs/spec/04-requirements.md`（2026-08-05 版）REQ-8 表への反映は spec リポジトリ
-（Fandhe-AI/fandhe-ai-spec）側での対応をユーザーへ提案する（§5(a)・§8「spec 反映」と
+`docs/spec/archive/04-requirements.pre-behavior.md`（2026-08-05 版）REQ-8 表への反映は spec
+リポジトリ（Fandhe-AI/fandhe-ai-spec）側での対応をユーザーへ提案する（§5(a)・§8「spec 反映」と
 同じ扱い。本リポでは `docs/spec/` submodule を編集しない）。
 
 ## 10. 追補（#577・2026-08-18）: Optimized 段 5 行の再確定（GEMM 性能改善ツリー Phase F）
@@ -327,8 +329,8 @@ backend_dtype 別の承認値・根拠実測・CUDA 限定条件の継続を明�
 
 ### spec 反映
 
-`docs/spec/04-requirements.md`（2026-08-05 版）REQ-8 表への反映は spec リポジトリ
-（Fandhe-AI/fandhe-ai-spec）側での対応をユーザーへ提案する（§5(a)・§8・§9「spec 反映」と
+`docs/spec/archive/04-requirements.pre-behavior.md`（2026-08-05 版）REQ-8 表への反映は spec
+リポジトリ（Fandhe-AI/fandhe-ai-spec）側での対応をユーザーへ提案する（§5(a)・§8・§9「spec 反映」と
 同じ扱い。本リポでは `docs/spec/` submodule を編集しない）。
 
 ## 11. 追補（#799・2026-08-21）: Metal f16 タイル化後実測が下限へ与える影響の整理（下限値変更なし）
@@ -387,4 +389,5 @@ GEMM OSS 比較ギャップ改修ツリー（#785）Phase 2（#796〜#798）で�
 
 ### spec 反映
 
-本追補は下限値を変更しないため、`docs/spec/04-requirements.md` への反映事項なし。
+本追補は下限値を変更しないため、`docs/spec/archive/04-requirements.pre-behavior.md`
+への反映事項なし。

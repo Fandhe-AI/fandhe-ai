@@ -2,7 +2,7 @@
 
 <!--
 本書の役割: PyTorch で学習・保存した資産（重み・モデル）を本ライブラリへ
-移行する利用者向けの手順書。正本は REQ-7（`docs/spec/04-requirements.md`）
+移行する利用者向けの手順書。正本は REQ-7（`docs/spec/archive/04-requirements.pre-behavior.md`）
 であり、本書は TASK-7.5（`docs/spec/05-tasks.md`）の成果物として、
 実装済み API（`crates/onnx-interop/`・`crates/tensor-core/`）と
 突き合わせた具体的チェックリストを提供する。
@@ -12,7 +12,8 @@
 
 本ライブラリは `burn-store`／`burn-onnx` に依存せず、safetensors（フォーマットパーサのみ許容）・
 ONNX（`prost` による protobuf デコードのみ許容）を自作テンソル・自作 ONNX インタープリタへ
-自前で取り込む（REQ-7、`docs/spec/04-requirements.md`）。要件・受け入れ基準の正本は REQ-7 であり、
+自前で取り込む（REQ-7、`docs/spec/archive/04-requirements.pre-behavior.md`）。
+要件・受け入れ基準の正本は REQ-7 であり、
 本書は移行作業者がその場で参照できるよう実装 API 名・ファイルパスを突き合わせた手順書に徹する。
 本書と REQ-7 の記載が食い違う場合は REQ-7 を正とする。
 

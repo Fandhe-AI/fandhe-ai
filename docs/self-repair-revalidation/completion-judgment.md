@@ -3,7 +3,7 @@
 TASK-3.3（`docs/spec/05-tasks.md:144`）「自作コア上での自己修復ループ完走の
 再実証」の最終サブタスク。バグ修正種別（TASK-3.3b・#141）・機能追加種別
 （TASK-3.3c・#142）の実証記録と統合記録（TASK-3.3d・#143）を評価材料とし、
-REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`「自作コアに
+REQ-3 の v2 追加受け入れ基準（`docs/spec/archive/04-requirements.pre-behavior.md:96`「自作コアに
 対する自己修復ループの人間介在なし完走を新実装リポで再実証すること」）の
 充足を判定する。本文書は AI が判定案を起草するところまでを担い、最終判定は
 人間が行う（8 節）。
@@ -34,7 +34,7 @@ REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`「自�
 | 機能追加種別の詳細記録 | [`feature-addition/README.md`](./feature-addition/README.md) |
 | 機能追加種別の生データ | [`feature-addition/loop-report.json`](./feature-addition/loop-report.json)・[`feature-addition/loop-log.jsonl`](./feature-addition/loop-log.jsonl) |
 | 実証計画・完走判定基準 6 項目 | `docs/self-repair-revalidation-plan.md` 5 節 |
-| REQ-3 の受け入れ基準 | `docs/spec/04-requirements.md:94-101` |
+| REQ-3 の受け入れ基準 | `docs/spec/archive/04-requirements.pre-behavior.md:94-101` |
 
 ## 2. ログ整合性の事前確認
 
@@ -155,7 +155,7 @@ REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`「自�
 
 ## 4. REQ-3 受け入れ基準との突合
 
-| REQ-3 受け入れ基準（`docs/spec/04-requirements.md:95-101`） | 実測根拠 |
+| REQ-3 受け入れ基準（`docs/spec/archive/04-requirements.pre-behavior.md:95-101`） | 実測根拠 |
 |---|---|
 | バグ修正・機能追加の少なくとも 2 種別で中断なく 1 ループ完走 | 両種別とも `outcome: "Adopted"`（`bug-fix/loop-report.json`・`feature-addition/loop-report.json`） |
 | **（v2 追加）** 自作コアに対しても人間の介在なく完走を新実装リポで再実証 | 両題材とも `crates/autodiff`・`crates/self-repair` 自体（自作対象 7 項目、REQ-1）を対象に、`sandbox_bug_injection_commit`（バグ修正）・`leaky_relu` 新規実装（機能追加）で実施し、CLI バイナリ 1 回起動・人間入力なしで完走した（README §1・本文書 3 節 基準 1） |
@@ -199,7 +199,8 @@ rule は「**すべて満たした場合のみ**『人間介在なし完走』�
 
 ## 7. 後続事項
 
-- spec 側 REQ-3 受け入れ基準チェックボックス（`docs/spec/04-requirements.md:95-101`）
+- spec 側 REQ-3 受け入れ基準チェックボックス
+  （`docs/spec/archive/04-requirements.pre-behavior.md:95-101`）
   の更新は正本リポジトリ（Fandhe-AI/fandhe-ai-spec）側の対応であり、
   本リポでは行わない（`docs/spec/` 編集禁止。`.claude/rules/out-of-scope-tracking.md`）。
   本文書の判定結果（5 節）を踏まえたチェックボックス更新を、正本リポ側で
@@ -258,7 +259,7 @@ bot・squash-merge を代行する自動化経路でありうるうえ、マー�
 | 判定日 | 2026-08-08（コメント投稿日時 2026-08-08T08:46:29Z） |
 | 判定記録 URL | <https://github.com/Fandhe-AI/fandhe-ai/issues/144#issuecomment-5225382637> |
 | 判定結果 | **(a) 充足**（判定基準 6 項目がバグ修正・機能追加の両種別とも完全充足に到達したことを確認。guardrail 閾値・ポリシー除外リスト・テスト許容誤差の変更なし） |
-| 判定対象 | TASK-3.3（自作コア上での自己修復ループ完走の再実証）・REQ-3 v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`） |
+| 判定対象 | TASK-3.3（自作コア上での自己修復ループ完走の再実証）・REQ-3 v2 追加受け入れ基準（`docs/spec/archive/04-requirements.pre-behavior.md:96`） |
 
 ### 8.3 判定者・判定日・判定結果の反映手順（機械的）
 

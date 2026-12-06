@@ -294,7 +294,8 @@ CUDA 実機なし）
   - (a) 別シード（`SEED_A`/`SEED_B` 以外）での追加計測により、N=2048 で同種の fail が
     シード非依存に発生するか確認する
     - (b) N=2048 は「判定不能」のまま、参考情報として reuse/candle 比を注記付きで併記する
-  - (c) spec（`docs/spec/04-requirements.md` REQ-2）へ「大規模 K での要素単位複合判定は、
+  - (c) spec（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2）へ「大規模 K
+    での要素単位複合判定は、
     キャンセレーションで最終値が縮小した要素を対象外とする」等の例外規定を追記する
     （fandhe-ai-spec 側での対応が必要）
 - **2026-09-06 更新（イシュー #1185）**: 正式系列 `fandhe-ai =0.7.0` でも未達成が確定した

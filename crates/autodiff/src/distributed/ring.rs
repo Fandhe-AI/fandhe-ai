@@ -5,7 +5,8 @@
 //! への結線）と facade（#3147）。本モジュールは autodiff の内部 API で、サポートする公開面は
 //! facade のみ。
 //! 根拠: `docs/facade-distributed-host-collective-decision.md` §4（加算順序）・§5（失敗時の poisoned）・
-//! §6（数値契約）・§7（受信検証）・§14。spec: `docs/spec/04-requirements.md` `:386-393`。
+//! §6（数値契約）・§7（受信検証）・§14。spec: `docs/spec/archive/04-requirements.pre-behavior.md`
+//! `:386-393`。
 //!
 //! # 加算順序（決定論）
 //!

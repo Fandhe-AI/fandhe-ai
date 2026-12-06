@@ -11,7 +11,7 @@ TASK-2.1（親タスク、`docs/spec/05-tasks.md`）の受け入れ条件「構�
 - `objc2`／`objc2-foundation`／`objc2-metal`（Metal）は **`[target.'cfg(target_os = "macos")'.dependencies]` 分離**＋コード側 `#[cfg(target_os = "macos")]` 囲み
 - `rayon`（CPU）は無条件依存
 
-根拠は REQ-2 の受け入れ基準「単一の計算記述から、自作バックエンド抽象層の切替（`cudarc` 無条件依存＋動的ロード、`objc2` 系は `cfg(target_os = "macos")` 分離）で CPU・CUDA・Metal の 3 バックエンドが動作すること（PoC-v2-5 で実証済みの feature フラグなし構成を正式化する）」（`docs/spec/04-requirements.md` REQ-2 受け入れ基準 1 項目目）に基づく。
+根拠は REQ-2 の受け入れ基準「単一の計算記述から、自作バックエンド抽象層の切替（`cudarc` 無条件依存＋動的ロード、`objc2` 系は `cfg(target_os = "macos")` 分離）で CPU・CUDA・Metal の 3 バックエンドが動作すること（PoC-v2-5 で実証済みの feature フラグなし構成を正式化する）」（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 受け入れ基準 1 項目目）に基づく。
 
 ## 構成の 3 要素と PoC 突合
 
@@ -26,7 +26,7 @@ PoC-v2-5 は上記構成で「同一クレートを Apple M4 Max（CPU・Metal �
 ## なぜ feature フラグを使わないか
 
 1. **PoC-v2-5 の直接実証**: 「これにより非 macOS（DGX Spark = aarch64 Linux）では該当コードごとビルド対象から外れ、feature フラグなしで `cargo build --release` が両マシンで成立する」（同 README「実施内容 1」）。切替に feature が不要であることの直接根拠である。
-2. **v1 の feature 切替は前提が消滅**: v1（Burn 基盤）は「型エイリアス + Cargo feature」でバックエンド切替を実現していたが（REQ-2 詳細節、`docs/spec/04-requirements.md:68`）、v2 は REQ-1 全面改定（イシュー #22）により `burn`・`cubecl`・`ndarray` 等への依存が禁止されているため、この前提自体が成立しない（同 REQ-2「2026-08-05 v2 前提差し替え」節）。
+2. **v1 の feature 切替は前提が消滅**: v1（Burn 基盤）は「型エイリアス + Cargo feature」でバックエンド切替を実現していたが（REQ-2 詳細節、`docs/spec/archive/04-requirements.pre-behavior.md:68`）、v2 は REQ-1 全面改定（イシュー #22）により `burn`・`cubecl`・`ndarray` 等への依存が禁止されているため、この前提自体が成立しない（同 REQ-2「2026-08-05 v2 前提差し替え」節）。
 3. **検証マトリクス増大・経路欠落リスクの構造的排除**: feature 組合せが増えるほど CI での検証マトリクスが組合せ的に増加し、feature 指定漏れによる経路欠落（本来ビルドされるべきコードがビルドされない）が起きうる。cfg ベースはターゲット（`target_os` 等）から自動的に決定されるため、feature の指定ミスという失敗モード自体が存在しない。
 
 ## 実装リポでの正式化の対応表
@@ -43,14 +43,14 @@ PoC-v2-5 実証構成が、本リポのどこに正式反映されているか�
 ## スコープ外・関連事項
 
 - **数値一致の前提条件**（FMA 契約統一・Metal precise math 明示）は REQ-2 の数値一致基準側の事項であり、本ドキュメントの対象（切替構成の設計根拠）には含めない。TASK-2.2（イシュー #52。TASK-2.2a は PR #239 で着手済み）が担保する。
-- **CUDA を既定で有効化するか等の具体的な構成決定**は、REQ-2 でも「本要件でも未検証のまま残る」と明記された残存課題である（`docs/spec/04-requirements.md` REQ-2 受け入れ基準「バックエンド有効化構成（feature 追加の要否を含む）の決定」節）。本ドキュメントでは決定しない。TASK-2.5（`05-tasks.md`）が対応する。
+- **CUDA を既定で有効化するか等の具体的な構成決定**は、REQ-2 でも「本要件でも未検証のまま残る」と明記された残存課題である（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 受け入れ基準「バックエンド有効化構成（feature 追加の要否を含む）の決定」節）。本ドキュメントでは決定しない。TASK-2.5（`05-tasks.md`）が対応する。
 - **Windows のサポート階層・NVRTC ディスクキャッシュの扱い**は `docs/facade-windows-build-decision.md`（イシュー #2389）を正とする。
 - **ビルド・実行可否マトリクス**（各バックエンドの詰まりポイントの文書化）は TASK-2.4（`docs/backend-matrix.md`）の担当範囲であり、本ドキュメントには含めない。
 
 ## 出典
 
 - 正本: `docs/spec/03-poc/poc-v2-5-backend-numeric-parity/README.md`「実施内容 1」節
-- `docs/spec/04-requirements.md` REQ-2「マルチ GPU バックエンド対応（脱 CUDA）（2026-08-05 v2 前提差し替え）」
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-2「マルチ GPU バックエンド対応（脱 CUDA）（2026-08-05 v2 前提差し替え）」
 - `docs/spec/05-tasks.md` TASK-2.1〜2.5
 - `docs/spec/03-poc/poc-v2-3-cuda-gemm/README.md`（`cudarc` 動的ロードによる CUDA 非搭載ビルド成立）
 - `docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/README.md`（CPU `rayon` 採用実測）

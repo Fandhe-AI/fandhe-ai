@@ -7,7 +7,7 @@
 
 ## 1. 設計原則
 
-- **完全自作コア**（REQ-1 v2、`docs/spec/04-requirements.md:42`）。Burn 等の既存 ML フレームワークへの統合は行わない。許容依存は 8 区分のみ（`.claude/rules/deps-policy.md`）、禁止リスト（`burn` 系一式・`cubecl`・`candle`・`tch`・`ndarray`）は CI で機械検査する。
+- **完全自作コア**（REQ-1 v2、`docs/spec/archive/04-requirements.pre-behavior.md:42`）。Burn 等の既存 ML フレームワークへの統合は行わない。許容依存は 8 区分のみ（`.claude/rules/deps-policy.md`）、禁止リスト（`burn` 系一式・`cubecl`・`candle`・`tch`・`ndarray`）は CI で機械検査する。
 - **バックエンド切替は feature フラグなしの cfg ベース**（PoC-v2-5 実証構成、`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/README.md`）。`cudarc` は無条件依存＋動的ロード、`objc2`/`objc2-foundation`/`objc2-metal` は `cfg(target_os = "macos")` で分離する。
 - **型付きエラー**。本番経路で `unwrap()`/`expect()` を使わない（`.claude/rules/coding-rust.md`）。すべての失敗しうる公開 API は `Result<T, E>` を返す。
 - **命名は PyTorch/NumPy 慣習に寄せる**（相互運用性の観点）。ただし PyTorch/NumPy 互換の薄いラッパー層（`compat::array`/`compat::Sequential` 相当、REQ-9）自体は本設計のスコープ外であり、本文書が定めるのは自作コアの素の公開 API である。
@@ -186,7 +186,7 @@ impl<T: Element> Tensor<T> {
 
 ### 2.5 REQ-10 との関係: rank を型に載せるか
 
-REQ-10 の受け入れ基準は「rank を型に載せるか（`Tensor<T, const R: usize>` 等）は自作 API 設計時に決定し、ドキュメントに記録すること」と要求する（`docs/spec/04-requirements.md:222` 付近、TASK-10.2 対応）。本文書でこれを決定する。
+REQ-10 の受け入れ基準は「rank を型に載せるか（`Tensor<T, const R: usize>` 等）は自作 API 設計時に決定し、ドキュメントに記録すること」と要求する（`docs/spec/archive/04-requirements.pre-behavior.md:222` 付近、TASK-10.2 対応）。本文書でこれを決定する。
 
 **決定**: 基盤層の `Tensor<T>` は rank を型パラメータに含めない（実行時 rank）。理由は PoC-v2-1 の確定事項（`docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/README.md`「テンソル型の設計判断」表）と同一で、safetensors/ONNX からロードする重みの shape・rank は実行時にしか決まらないため。const generics による型レベル shape 検証は、コンパイル時に shape が既知な層（固定サイズの Linear 層等）に限定した**後続レイヤー**（TASK-10.x）として、基盤 `Tensor<T>` の上に別途構築する。
 
@@ -508,7 +508,7 @@ nn::rnn`（`RnnCell`／`LstmCell`／`GruCell`・Sequence レベル `Rnn`／
 
 **イシュー #1621 追加**: 線形代数（`inv`／`solve`／`det`／`cholesky`／
 `qr`／`svd`）・`matrix_norm` を追加した（REQ-9 2026-09-12 追記・
-`docs/spec/04-requirements.md:232` の Tier 2 列挙対応）。既存演算と
+`docs/spec/archive/04-requirements.pre-behavior.md:232` の Tier 2 列挙対応）。既存演算と
 異なり全て rank-2 限定（バッチ次元は対象外）で、`push_eager` の非
 elementwise ノードとして記録する。`qr`／`svd` はテープが 1 ノード
 1 出力の制約のため出力ごとに別ノード（`QrQ`／`QrR`、`SvdU`／`SvdS`／
@@ -587,13 +587,13 @@ impl Device {
 
 **facade 結線の反映（イシュー #3853・#3854）**: 上の「結線までは `DeviceUnavailable` を返し `available_devices` にも列挙しない」は #3853 で次のとおり変わった。`Device::Rocm(0)` だけが有効で、HIP・HIPRTC・gfx942 の code object のロードがそろう ROCm 搭載ホストでは `tape_for(Device::Rocm(0))` が `Ok` になり、`available_devices()` の末尾（Cpu → Cuda → Metal → Rocm の順）に 1 件含まれる。それ以外のホストと `Rocm(n >= 1)` は `DeviceUnavailable`（panic しない・自動フォールバックなし）。条件付き・実験的で、実機での確認は未実施（#3159・#3867）。
 
-**既定選択の方針（未決事項。ただし CPU 分は下記の承認済み改訂で確定済み）**: CUDA を既定で有効化するかどうかの具体的な構成決定は REQ-2 でも未検証のまま残っている（`docs/spec/04-requirements.md` REQ-2 受け入れ基準「バックエンド有効化構成」の項）。GPU バックエンド（CUDA／Metal）を既定で使う規則は本文書では確定しない。TASK-1.9 実装時にユーザー承認を得て決定すること。
+**既定選択の方針（未決事項。ただし CPU 分は下記の承認済み改訂で確定済み）**: CUDA を既定で有効化するかどうかの具体的な構成決定は REQ-2 でも未検証のまま残っている（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2 受け入れ基準「バックエンド有効化構成」の項）。GPU バックエンド（CUDA／Metal）を既定で使う規則は本文書では確定しない。TASK-1.9 実装時にユーザー承認を得て決定すること。
 
-**構成変更（10 クレート化・`facade` composition root への集約。イシュー #52・spec PR #53 マージ済み。第 16〜18 波が到達した「`autodiff` 内結線モジュール」構成は撤回済み）**: `docs/fusion-graph-design.md` §1 に第 16〜18 波の設計変遷・撤回理由の詳細を記録する（本節は結論のみを記す）。第 18 波の codex-review は、9 クレート構成では「利用者に融合制御を許さず（REQ-12）・`autodiff` を `BackendOps` 抽象に限定したまま」既定バックエンド供給の composition root を置く場所が存在しないことを指摘し、仕様側でのクレート構成変更を要求した。**ユーザー承認（spec イシュー #52 → spec PR #53 マージ済み、`docs/spec/04-requirements.md` REQ-1・REQ-9・REQ-12 の 2026-08-08 追記・`docs/spec/05-tasks.md` TASK-9.3・TASK-9.4・TASK-2.5 の 2026-08-08 追記）により、10 クレート目として `facade`（composition root・compat 公開面の 2 責務。`docs/spec/04-requirements.md:50`）を新設する構成へ確定した**。
+**構成変更（10 クレート化・`facade` composition root への集約。イシュー #52・spec PR #53 マージ済み。第 16〜18 波が到達した「`autodiff` 内結線モジュール」構成は撤回済み）**: `docs/fusion-graph-design.md` §1 に第 16〜18 波の設計変遷・撤回理由の詳細を記録する（本節は結論のみを記す）。第 18 波の codex-review は、9 クレート構成では「利用者に融合制御を許さず（REQ-12）・`autodiff` を `BackendOps` 抽象に限定したまま」既定バックエンド供給の composition root を置く場所が存在しないことを指摘し、仕様側でのクレート構成変更を要求した。**ユーザー承認（spec イシュー #52 → spec PR #53 マージ済み、`docs/spec/archive/04-requirements.pre-behavior.md` REQ-1・REQ-9・REQ-12 の 2026-08-08 追記・`docs/spec/05-tasks.md` TASK-9.3・TASK-9.4・TASK-2.5 の 2026-08-08 追記）により、10 クレート目として `facade`（composition root・compat 公開面の 2 責務。`docs/spec/archive/04-requirements.pre-behavior.md:50`）を新設する構成へ確定した**。
 
-**`facade` の 2 責務**: (1) composition root——`Device` 識別子から具体 `BackendOps` を構築・結線する。依存形状は `bench-harness` と同型（`backend-cpu` 通常依存・`backend-cuda` は `cudarc` 動的ロードで無条件・`backend-metal` は `cfg(target_os = "macos")` 分離。`docs/spec/05-tasks.md:316` TASK-9.3）。(2) compat 層（REQ-9）の利用者向け公開面（`docs/spec/04-requirements.md:209` の 2026-08-08 追記・`docs/spec/05-tasks.md:322` TASK-9.4）。
+**`facade` の 2 責務**: (1) composition root——`Device` 識別子から具体 `BackendOps` を構築・結線する。依存形状は `bench-harness` と同型（`backend-cpu` 通常依存・`backend-cuda` は `cudarc` 動的ロードで無条件・`backend-metal` は `cfg(target_os = "macos")` 分離。`docs/spec/05-tasks.md:316` TASK-9.3）。(2) compat 層（REQ-9）の利用者向け公開面（`docs/spec/archive/04-requirements.pre-behavior.md:209` の 2026-08-08 追記・`docs/spec/05-tasks.md:322` TASK-9.4）。
 
-**サポート境界の宣言（`docs/spec/04-requirements.md:210` の 2026-08-08 追記）**: `facade` が唯一のサポートされる公開 API 面であり、`tensor-core`・`autodiff`・`backend-*` は内部クレート（直接利用は非サポート）である。この宣言により、`autodiff` が `facade` 向けに持つ ops 受け取り構築子（技術上 `pub`）は、サポート外の内部 API であり REQ-12 の「利用者向け融合制御 API」に該当しないと整理する。
+**サポート境界の宣言（`docs/spec/archive/04-requirements.pre-behavior.md:210` の 2026-08-08 追記）**: `facade` が唯一のサポートされる公開 API 面であり、`tensor-core`・`autodiff`・`backend-*` は内部クレート（直接利用は非サポート）である。この宣言により、`autodiff` が `facade` 向けに持つ ops 受け取り構築子（技術上 `pub`）は、サポート外の内部 API であり REQ-12 の「利用者向け融合制御 API」に該当しないと整理する。
 
 **実装状況（イシュー #410・TASK-9.3。2026-08-09 追記）**: 上記 (1) composition root は実装済み（`crates/facade/src/lib.rs`）。公開関数は `fandhe_ai::tape()`（既定 CPU）・`fandhe_ai::tape_for(Device) -> Result<Tape, BackendError>`（明示指定）の 2 つのみで、`Tape`・`BackendOps` は再エクスポートしない（`crates/facade/tests/api_surface.rs` が機械的に固定）。`Device::Cuda(_)`／`Device::Metal` の構築規則（下記段落）はこの実装で確定した。**(2) compat 公開面は TASK-9.4（イシュー #411）で実装済み**（`crates/facade/src/compat/`。旧 `fandhe_ai_autodiff::compat` からの移設。詳細は下記「互換 API の再改名」節に続く「compat 層の facade 移設」節、および `docs/compat-api-scope.md` §0・§4.2 を参照）。
 
@@ -732,8 +732,8 @@ pub trait BackendOps {
 
 ### 4.3 API 契約として明記する数値仕様
 
-- **バックエンド間数値一致**: 全ペア共通で「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の複合判定（`docs/spec/04-requirements.md` REQ-2、PoC-v2-5 の事前固定判定基準と同一）。
-- **FMA 契約統一**: CPU 参照実装は `f32::mul_add` を用い、GPU 側（CUDA NVRTC・Metal `simdgroup_multiply_accumulate`）の既定 FMA 契約と揃える。PoC-v2-5 は K=4096 の GEMM ストレスケースで、CPU 側が `acc += a * b`（乗算・加算を別々に丸め）のままだと 262,144 セル中 7 セルが複合判定を外れ、`acc = a.mul_add(b, acc)` に差し替えると完全一致（fail_cells=0/262144）することを実測確認済み（`docs/spec/04-requirements.md` REQ-2、`.claude/rules/coding-rust.md`）。
+- **バックエンド間数値一致**: 全ペア共通で「相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満」の複合判定（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2、PoC-v2-5 の事前固定判定基準と同一）。
+- **FMA 契約統一**: CPU 参照実装は `f32::mul_add` を用い、GPU 側（CUDA NVRTC・Metal `simdgroup_multiply_accumulate`）の既定 FMA 契約と揃える。PoC-v2-5 は K=4096 の GEMM ストレスケースで、CPU 側が `acc += a * b`（乗算・加算を別々に丸め）のままだと 262,144 セル中 7 セルが複合判定を外れ、`acc = a.mul_add(b, acc)` に差し替えると完全一致（fail_cells=0/262144）することを実測確認済み（`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2、`.claude/rules/coding-rust.md`）。
 - **Metal precise math の明示**: `MTLCompileOptions.mathFloatingPointFunctions` を `Precise` に設定し、シェーダ側でも `metal::precise::exp`/`metal::precise::tanh` 等を明示使用する（`mathMode=Safe` のみでは transcendental 関数が `metal::fast` 経路にディスパッチされ複合判定の余裕が薄くなることが PoC-v2-5 で判明。`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/README.md:49` 付近）。
 - **カーネル境界検査の維持（REQ-8）**: 性能下限・最適化の達成を理由にシェーダ・カーネル側の手動境界チェックを省略しない。境界検査を無効化する最適化を適用する場合は手動境界チェックを維持したまま行う（`.claude/rules/coding-rust.md`）。本契約は `BackendOps` の全実装（CPU intrinsics・CUDA NVRTC/mma・Metal simdgroup）に適用する。
 

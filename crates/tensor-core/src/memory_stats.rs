@@ -1,6 +1,6 @@
 //! アロケータ計測フック。
 //!
-//! REQ-14（`docs/spec/04-requirements.md`）は、プロセス内の確保済みバイト数のピーク値を返す内部計測 API を
+//! REQ-14（`docs/spec/archive/04-requirements.pre-behavior.md`）は、プロセス内の確保済みバイト数のピーク値を返す内部計測 API を
 //! CPU/CUDA/Metal で**同一シグネチャ**で提供することを求める。本モジュールは共通シグネチャ（[`MemoryStats`]）と、
 //! 3 バックエンド共通の計測実装（[`AllocationTracker`]・[`TrackedAllocation`]）を提供する。
 //! `buffer::MemoryOps` の必須メソッドにすると各実装を壊しかねないため、独立したトレイトにしている

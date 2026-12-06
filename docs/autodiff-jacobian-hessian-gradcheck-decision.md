@@ -39,7 +39,7 @@ grep -rnE "fn (numeric_grad|finite_diff[a-z_]*|central_diff[a-z_]*|analytic_hess
 
 ### 2.3 spec・既存記録からの制約
 
-- spec REQ-9（`docs/spec/04-requirements.md:232`）は Tier 2 に「高階微分」を列挙。一方 `:235`（#2194 追記）は利用者向け汎用 forward-mode AD API・vmap・`torch.func` 相当の合成関数変換を引き続き対象外とする。
+- spec REQ-9（`docs/spec/archive/04-requirements.pre-behavior.md:232`）は Tier 2 に「高階微分」を列挙。一方 `:235`（#2194 追記）は利用者向け汎用 forward-mode AD API・vmap・`torch.func` 相当の合成関数変換を引き続き対象外とする。
 - `docs/autodiff-forward-mode-vmap-spec-proposal.md`（#2617）は関数型ラッパー（`jacrev`／`hessian` 等）を対象内へ移す spec 改定の**提案**に留まり、#2617 は承認記録なしで close されている（承認コメントは存在しない）。**本記録はこの提案に依存しない**。
 - `docs/autodiff-higher-order-grad-decision.md` §17.3・§19.4 は HVP 専用 API・子テープ構築ヘルパー・`TapeRef` 版・残り Op の拡張を保留継続としている。
 - grad-check のテスト閾値（`H=1e-3`・`TAU=1e-4`・`REL_TOL=1e-2`・`ABS_TOL=1e-3`。`grad.rs:9656-9659`、判定は `grad.rs:9685-9689`）は #223 で承認済みの**テスト専用**閾値で、REQ-2 統一複合判定（相対 1e-3 未満または絶対 1e-5 未満）とは別系統。f32 の中央差分は丸め誤差床が約 1e-4 のため REQ-2 判定は満たせない（`grad.rs:9631-9640`）。
@@ -162,7 +162,7 @@ grep -rnE "fn (numeric_grad|finite_diff[a-z_]*|central_diff[a-z_]*|analytic_hess
 ## 7. 出典
 
 - `docs/autodiff-higher-order-grad-decision.md` §7・§17.3・§19.4、`docs/autodiff-low-precision-op-extension-decision.md`（章立ての先例）、`docs/autodiff-forward-mode-vmap-spec-proposal.md`、`docs/autodiff-retain-graph-accumulate-decision.md`、`docs/autodiff-linalg-ops-decision.md`
-- `docs/spec/04-requirements.md` REQ-9（:232・:235）・REQ-2
+- `docs/spec/archive/04-requirements.pre-behavior.md` REQ-9（:232・:235）・REQ-2
 - 本文中の `file:line` が参照するソース（基準 sha `f020e443`）
 
 ## 8. 実装記録（#2670）

@@ -1,5 +1,5 @@
 //! 線形代数（inv／solve／det／qr／cholesky／svd）・matrix_norm の CPU 参照実装
-//! （`docs/spec/04-requirements.md` REQ-9）。
+//! （`docs/spec/archive/04-requirements.pre-behavior.md` REQ-9）。
 //!
 //! `fandhe_ai_autodiff::eval::linalg`（`autodiff` 内 `pub(crate)` のホスト参照実装）と**同一の
 //! アルゴリズム・符号／ゲージ規約**で、コードは意図的に複製する。`backend-cpu` が `autodiff` の

@@ -348,7 +348,7 @@ URL と SHA-256 は両方設定するか両方未設定にします（両方未�
 
 | ドキュメント | 内容 |
 |-------------|------|
-| `docs/spec/04-requirements.md` | MoSCoW 優先度付き要件・受け入れ基準 |
+| `docs/spec/04-behavior/` | 優先度付きビヘイビア（前提・操作・期待）。旧要件定義は `docs/spec/archive/` に保存 |
 | `docs/spec/05-tasks.md` | タスク分解（依存関係・工数） |
 | `docs/spec/06-roadmap.md` | マイルストーン M0〜M5・着手判定 |
 

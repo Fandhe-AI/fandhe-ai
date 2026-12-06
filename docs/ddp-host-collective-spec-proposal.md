@@ -3,7 +3,7 @@
 > 本 doc は「未起票の提案」ではなく、**spec へ反映済みの改訂の根拠と記録**である。spec 改訂は Fandhe-AI/fandhe-ai-spec#85（spec コミット `aaeb62c`）でマージ済みで、`docs/spec` のポインタ更新は本リポ PR #3275 で取り込み済み。正本は `docs/spec`（編集しない）であり、本 doc は根拠の記録に徹する。
 
 - 基準コミット: origin/main `1bc2941b`（作業時点）。`docs/spec` ポインタ `7534c9c93bd4443bc13b1a6ab91c7a2db4c2e033`
-- 参照する spec の行（`docs/spec/04-requirements.md`）: `:363`（除外事項「分散学習・量子化の網羅対応」）・`:377-385`（DDP 格上げ条件表。2026-10-08 追記）・`:386-393`（初期形。2026-10-12 追記）・`:480`（改訂履歴）。行番号は submodule 更新でずれうるため、参照時に再確認すること
+- 参照する spec の行（`docs/spec/archive/04-requirements.pre-behavior.md`）: `:363`（除外事項「分散学習・量子化の網羅対応」）・`:377-385`（DDP 格上げ条件表。2026-10-08 追記）・`:386-393`（初期形。2026-10-12 追記）・`:480`（改訂履歴）。行番号は submodule 更新でずれうるため、参照時に再確認すること
 - コード変更なし。本 doc は後続 #3143（ホスト側 collective の設計記録）が要件として引く（§6）
 
 ## 0. 結論
@@ -91,7 +91,7 @@
 
 ## 9. 出典一覧
 
-- spec: `docs/spec/04-requirements.md:363`・`:377-385`・`:386-393`・`:480`
+- spec: `docs/spec/archive/04-requirements.pre-behavior.md:363`・`:377-385`・`:386-393`・`:480`
 - `docs/ddp-grade-up-conditions.md` §2〜§4・§3a
 - `docs/facade-multi-gpu-ddp-decision.md` §4・§6
 - `docs/perf/logs/ddp-nccl-link-contract-2074/README.md`

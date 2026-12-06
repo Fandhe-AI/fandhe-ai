@@ -1,6 +1,7 @@
 //! `gemm_simdgroup_tiled_hfrag`（half フラグメント／f32 累算候補）の全形状 × 転置 4 パターンの parity 確認。
 //!
-//! REQ-2 の「Tensor Core 経路の受け入れ判定方式」（`docs/spec/04-requirements.md` REQ-2・
+//! REQ-2 の「Tensor Core 経路の受け入れ判定方式」
+//! （`docs/spec/archive/04-requirements.pre-behavior.md` REQ-2・
 //! `.claude/rules/coding-rust.md`「TF32/f16 Tensor Core 経路の parity テスト判定方式」）に従い、2 系統の参照で判定する:
 //!
 //! 1. **正しさゲート（fail-closed・厳密）**: 入力を `half::f16::from_f32` で丸めて f32 へ戻した配列に対する

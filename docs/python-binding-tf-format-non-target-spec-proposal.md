@@ -5,7 +5,7 @@
 ## §0 結論（最初に読む）
 
 - **コード変更なし**（`crates/**`・`Cargo.toml`／`Cargo.lock`・`deny.toml`・`docs/spec/`〈正本 submodule〉・tolerance／baseline・ガードレール閾値は一切変更していない）。
-- **#2193 の提案はすでに spec へ反映済み**。`docs/spec/04-requirements.md:234` に「2026-09-29 追記・#2193」として REQ-9「引き続き対象外」列挙へ Python バインディング・TF 系モデル形式が追記され、変更履歴 `:435` に「PR #2321、2026-09-29 ユーザー承認」とある。したがって §4 の文案は履歴であり、起票待ちではない。
+- **#2193 の提案はすでに spec へ反映済み**。`docs/spec/archive/04-requirements.pre-behavior.md:234` に「2026-09-29 追記・#2193」として REQ-9「引き続き対象外」列挙へ Python バインディング・TF 系モデル形式が追記され、変更履歴 `:435` に「PR #2321、2026-09-29 ユーザー承認」とある。したがって §4 の文案は履歴であり、起票待ちではない。
 - **#2623 の推奨: 非目標を維持する（案 D）**。対象内化した場合の依存・`unsafe`・攻撃面の見積りは §3b に並べた。到達目標「PyTorch／TF を Rust で置き換える」は Rust から使えることで満たされ、Python から呼べることを必要条件としない。TF 系形式の一部は、利用者側で第三者ツール（`tf2onnx` 等）により ONNX へ変換できる場合がある。ただし変換できるかは形式（SavedModel・TFLite・Keras H5）・モデル・対応 op に依存し、facade の ONNX import は 36 op・推論専用のため、代替できる範囲は未確認である。
 - 実依存の追加・`cargo tree` 実測・C FFI／PyO3 の実装は行わない。未決の判断は §5 に承認事項として残し、#2623 のコメントで承認を依頼する。
 - 提案の範囲は Python バインディングと TensorFlow 系モデル形式に閉じる。トークナイザ（#2086・最新化 #2618）・サービング（#2624）・モデルハブは別 doc／別 issue で扱う（§6）。
@@ -31,7 +31,7 @@
 - `docs/compat-api-scope.md` §0（`facade` が唯一のサポートされる公開 API 面である旨）・§2（対象外列挙）・§5（範囲拡張手続き。経路 1: spec 側 REQ-9 改定／経路 2: 本リポでのユーザー承認＋issue 起票）
 - `docs/facade-onnx-export-exposure-decision.md`・`docs/facade-onnx-import-exposure-decision.md`・`docs/facade-safetensors-exposure-decision.md`（facade からの相互運用面の公開範囲）
 - `.claude/rules/deps-policy.md`（許容依存 10 区分）・`.claude/rules/coding-rust.md`（完全自作コア・unsafe 最小方針）
-- 正本 spec REQ-7（相互運用範囲。`docs/spec/04-requirements.md:172`）・REQ-9「引き続き対象外」列挙と追記（`docs/spec/04-requirements.md:233-235`。:234 が本提案の反映、:235 が #2194 の反映）
+- 正本 spec REQ-7（相互運用範囲。`docs/spec/archive/04-requirements.pre-behavior.md:172`）・REQ-9「引き続き対象外」列挙と追記（`docs/spec/archive/04-requirements.pre-behavior.md:233-235`。:234 が本提案の反映、:235 が #2194 の反映）
 - `docs/perf/logs/framework-compare-0.10.0-remeasure/scoreboard/body_0100.html`（フレームワーク横並びスコアボードの「言語・配布」「相互運用」「推論」行）
 
 「(b) 形式」とは、実装リポ側の doc を出典として、spec 側には短い規定だけを追記する提案形式を指す（先例: `docs/tokenizer-non-target-spec-proposal.md`〈#2086〉・`docs/ddp-grade-up-conditions.md` §4・`docs/spec-proposal-req2-candle-parity-tolerance.md` §2）。案 (a)（spec 本体の要件・判定式そのものを改定する形式）とは対になる。
@@ -52,7 +52,8 @@
 - 非実在の確認: `grep -rniE 'pyo3|maturin|savedmodel|tflite|hdf5|\bh5\b' crates/ Cargo.toml site/ README.md docs/spec/*.md`（#2623 時点）のヒットは次の 8 行だけで、いずれもコード・依存の存在を示さない。
   - `crates/facade/tests/cpu_predict_resident_fixedcost_diag.rs:420`: コメント中の仮説記号「H5」。
   - `crates/facade/tests/gpu_elementwise_fusion_grad_bit_identity.rs:115-116`・`crates/backend-cpu/tests/fusion_effect_perf.rs:144-145`・`crates/autodiff/tests/fusion_backend_integration.rs:173-174`: 変数名 `h5`（中間テンソルの通し番号）。
-  - `docs/spec/04-requirements.md:234`・`:435`: 本提案の spec 反映の記述そのもの。
+  - `docs/spec/archive/04-requirements.pre-behavior.md:234`・`:435`: 本提案の spec
+    反映の記述そのもの。
 - `crate-type` 指定の非実在: `grep -rn crate-type crates/*/Cargo.toml` は 0 件。
 - スコアボード（`body_0100.html`）: 「言語・配布」:51（自社は「Rust のみ（Python バインディングなし）。crates.io 7 クレート…」）、「相互運用」:106-109（自社:107「ONNX import〈36 op・推論専用〉・export〈import 済みモデルの往復と Sequential 6 層〉・safetensors 保存／読込〈F32〉・save_model／load_model。npy／npz は内部クレートのみで未公開」、TF:109「SavedModel・TFLite・ONNX（tf2onnx）」）、「推論」:123-125。
 - facade から到達できる相互運用面（`crates/facade/src/interop/onnx.rs`）: `OnnxModel::from_bytes`（237 行目）・`from_path`（282）・`from_path_with_limits`（298。#2623 時点で新規）・`from_sequential`（333。対応層のみ・全層事前検証で fail-closed に `UnsupportedLayer`）・`run`（363）・`to_bytes`（402）・`to_path`（412）。
@@ -73,7 +74,7 @@
 
 ### TensorFlow 系モデル形式（SavedModel・TFLite・Keras H5）
 
-1. **REQ-7 の相互運用範囲の外**: REQ-7（`docs/spec/04-requirements.md:172`）は相互運用の範囲を safetensors／ONNX と明示しており、TF 系形式はその外の未定義の残余にあたる。
+1. **REQ-7 の相互運用範囲の外**: REQ-7（`docs/spec/archive/04-requirements.pre-behavior.md:172`）は相互運用の範囲を safetensors／ONNX と明示しており、TF 系形式はその外の未定義の残余にあたる。
 2. **依存と攻撃面**: TFLite は FlatBuffers、Keras H5 は HDF5（C ライブラリ）のデコードを要し、どちらも許容依存区分外。SavedModel は protobuf（`prost` は許容済み）でデコード自体は可能だが、TF グラフ演算の意味論全体（数千種類の op）を解釈する必要があり、非信頼入力パース面（A03）を大きく増やす。
 3. **書き出しは ONNX に一本化**（§1.1-b の現状）。TF 系形式との変換が必要な場合は、利用者側で第三者ツール（例: `tf2onnx`）による ONNX 変換を試す余地がある。ただし変換可否は形式・モデル・対応 op に依存し、変換後も facade の ONNX import（36 op・推論専用）で読めるとは限らない。本リポはこれら第三者ツールの動作も、各形式で代替できる範囲も検証していない。
 4. TFLite の非対応は、既存の「モバイル／エッジ向け変換」対象外（REQ-9「引き続き対象外」列挙）と重なる部分があり、新規追加ではなく明確化にあたる。
@@ -122,7 +123,7 @@
 
 ## §4 spec (b) 形式提案文案（2026-09-29 spec 反映済み・履歴として保持）
 
-以下は `docs/tokenizer-non-target-spec-proposal.md` §4 と同型の「タイトル案 + ````markdown フェンスの本文案」形式で用意した draft である。**#2623 最新化時点ですでに spec 側へ反映済み**（`docs/spec/04-requirements.md:234`・変更履歴 `:435`。PR #2321・2026-09-29 ユーザー承認）。本節の文案は履歴として保持し、実際の追記文言は spec 本文を正とする（spec 側は §4 の草案より詳細で、REQ-1／REQ-7 への言及・Phase 4 判定追補との関係を含む）。
+以下は `docs/tokenizer-non-target-spec-proposal.md` §4 と同型の「タイトル案 + ````markdown フェンスの本文案」形式で用意した draft である。**#2623 最新化時点ですでに spec 側へ反映済み**（`docs/spec/archive/04-requirements.pre-behavior.md:234`・変更履歴 `:435`。PR #2321・2026-09-29 ユーザー承認）。本節の文案は履歴として保持し、実際の追記文言は spec 本文を正とする（spec 側は §4 の草案より詳細で、REQ-1／REQ-7 への言及・Phase 4 判定追補との関係を含む）。
 
 **タイトル案**:
 
@@ -242,8 +243,8 @@ TF 系モデル形式の実装・関連する新規依存の追加を起票・�
 | `docs/facade-onnx-import-exposure-decision.md` | facade からの ONNX import 公開範囲 |
 | `docs/facade-safetensors-exposure-decision.md` | facade からの safetensors save／load 公開範囲 |
 | `docs/tokenizer-non-target-spec-proposal.md` | (b) 形式提案文案の precedent（#2086） |
-| `docs/spec/04-requirements.md:172` | REQ-7（相互運用範囲。safetensors／ONNX） |
-| `docs/spec/04-requirements.md:233-235`・`:435` | REQ-9「引き続き対象外」列挙と追記（:234 が本提案の反映、:235 が #2194）・変更履歴 |
+| `docs/spec/archive/04-requirements.pre-behavior.md:172` | REQ-7（相互運用範囲。safetensors／ONNX） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:233-235`・`:435` | REQ-9「引き続き対象外」列挙と追記（:234 が本提案の反映、:235 が #2194）・変更履歴 |
 | `crates/facade/src/interop/onnx.rs:237-412` | facade の ONNX 公開面（`OnnxModel` の各メソッド） |
 | `crates/facade/src/interop/safetensors.rs:95-98` | facade の safetensors 公開面（素の再エクスポート） |
 | `crates/facade/src/lib.rs:5206-5278`・`:5313` 以降 | npy／npz io および `Sequential` inherent メソッド版 `save`／`load`／`save_model`／`load_model` の facade 公開保留状態（hold doctest guard。自由関数版 `compat::save_model`／`load_model` は #2369 で公開済み） |

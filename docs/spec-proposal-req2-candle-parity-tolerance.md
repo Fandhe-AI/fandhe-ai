@@ -149,7 +149,7 @@ REQ-2 に存在しない。実装リポの `scripts/bench/framework-compare/comp
 ## 受け入れ基準への影響
 
 - **REQ-2**: 2026-09-02 追記の項 4（判定式・定数不変）・項 6（非 Tensor Core 経路は統一
-  複合判定のまま）の改定に該当する（`docs/spec/04-requirements.md` の該当行。
+  複合判定のまま）の改定に該当する（`docs/spec/archive/04-requirements.pre-behavior.md` の該当行。
   submodule コミット `0ca67cd18e55ff7ea0cd480903a8e4a6fae86131` 時点で項 4 は該当行、
   項 6 は該当行に対応。内容一致で対応箇所を特定されたい）
 - **REQ-5**: 許容誤差の変更は「REQ-2 改定とセットで人間承認を経てのみ可能」の既存規定に
@@ -304,17 +304,17 @@ spec 側・ユーザー承認事項として明示的な問いとして記述す
 ## 6. 受け入れ基準への影響
 
 - **REQ-2**: 2026-09-02 追記項 4・項 6 の改定。統一複合判定本文
-  （`docs/spec/04-requirements.md:74`。submodule コミット
+  （`docs/spec/archive/04-requirements.pre-behavior.md:74`。submodule コミット
   `0ca67cd18e55ff7ea0cd480903a8e4a6fae86131` 時点）。項 4 は同ファイル 90 行目
   「統一複合判定そのもの（判定式・`RELATIVE_TOLERANCE`・`ABSOLUTE_RESCUE_THRESHOLD` に
   相当する定数）は本追記では変更しない」、項 6 は同 92 行目「非 Tensor Core 経路
   （f32 FMA）は従前どおり統一複合判定をそのまま適用する（変更なし）」に対応する
   （行番号は上記 submodule コミット時点。内容一致で対応箇所を特定されたい）
 - **REQ-5**: 許容誤差の変更は「REQ-2 改定とセットで人間承認を経てのみ可能」の規定
-  （`docs/spec/04-requirements.md:140,145`）に従う。本提案はその REQ-2 改定側
+  （`docs/spec/archive/04-requirements.pre-behavior.md:140,145`）に従う。本提案はその REQ-2 改定側
 - **REQ-8**: CUDA 行の限定条件「REQ-2 改定〈spec #56〉解決後に再確認」
-  （`docs/spec/04-requirements.md:194-195`）は Tensor Core 経路に関する別の改定であり、
-  本提案が解消するものではないと明記する
+  （`docs/spec/archive/04-requirements.pre-behavior.md:194-195`）は Tensor Core
+  経路に関する別の改定であり、本提案が解消するものではないと明記する
 - **REQ-7**（PyTorch 参照値比較の別指標）: 対象外・不変
 
 **未確定候補としての `diff` 形式文案**: 上記行番号・引用は本文書作成時点

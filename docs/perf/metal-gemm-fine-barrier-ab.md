@@ -103,7 +103,7 @@ coding-rust.md）。
   負荷状況）を本ドキュメントへ記録する。
 
 判定統計・許容誤差・閾値自体は変更しない（`.claude/rules/security.md`「自己修復ループ固有のガードレール」・
-`docs/spec/04-requirements.md` REQ-8 の対象事項のためユーザー承認が必要。イシュー #809 の実装スコープには含まない）。
+`docs/spec/archive/04-requirements.pre-behavior.md` REQ-8 の対象事項のためユーザー承認が必要。イシュー #809 の実装スコープには含まない）。
 
 ## 実測記録（イシュー #1278・2026-09-06・M4 Max 実機）
 

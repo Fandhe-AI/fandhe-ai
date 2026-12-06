@@ -1,6 +1,6 @@
 //! Metal f16 GEMM（`gemm_simdgroup_f16`）実測バイナリ。
 //!
-//! REQ-8 性能下限表「Metal f16 対 PyTorch MPS f16」（`docs/spec/04-requirements.md:183`）に対応する。
+//! REQ-8 性能下限表「Metal f16 対 PyTorch MPS f16」（`docs/spec/archive/04-requirements.pre-behavior.md:183`）に対応する。
 //! 計測コアは `bench-harness::protocol::run`（warmup 20 回以上・計測 20 回以上・中央値/Q1/Q3）で、
 //! `crates/backend-metal/examples/gemm_bench.rs`（f32 4 段計測）と同じ計測コア・シードを再利用する。
 //!

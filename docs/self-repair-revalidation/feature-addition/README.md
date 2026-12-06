@@ -8,7 +8,7 @@
 
 ## 題材・完走判定基準
 
-REQ-3 の v2 追加受け入れ基準（`docs/spec/04-requirements.md:96`）「自作コアに
+REQ-3 の v2 追加受け入れ基準（`docs/spec/archive/04-requirements.pre-behavior.md:96`）「自作コアに
 対する自己修復ループの人間介在なし完走を新実装リポで再実証する」を、PoC-2
 検証題材 (c)（`leaky_relu` 新規実装）で 1 ループ実測したものである。題材選定・
 完走判定基準は TASK-3.3a（#140・PR #322）で人間承認済み

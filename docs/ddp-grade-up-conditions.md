@@ -11,7 +11,7 @@
 - **コード変更なし**（`crates/**`・`Cargo.toml`／`Cargo.lock`・`docs/spec/`〈正本 submodule〉・tolerance／baseline・ガードレール閾値は一切変更していない）。
 - `docs/facade-multi-gpu-ddp-decision.md`（#1628）が確定した**段階 0（現時点非対応）は不変**。本 doc はその再開条件を「格上げ条件表」という具体的な形に構造化し、条件 (a)（nccl リンク契約）を実測で裏付けたものである。
 - §4 の spec (b) 形式提案文案は**起票していない**（未実施。§5 の承認事項 1 を参照）。
-- 量子化（除外事項の同じ Won't 項目）には既に格上げ条件表 a〜e（`docs/spec/04-requirements.md:360`）が存在するが、分散学習（複数 GPU／DDP）には存在しない（`docs/spec/04-requirements.md:356`「分散学習の網羅対応は本項目のまま Won't（条件整理なし）を維持する」）。本 doc の §3 はこの非対称を埋める文案である。
+- 量子化（除外事項の同じ Won't 項目）には既に格上げ条件表 a〜e（`docs/spec/archive/04-requirements.pre-behavior.md:360`）が存在するが、分散学習（複数 GPU／DDP）には存在しない（`docs/spec/archive/04-requirements.pre-behavior.md:356`「分散学習の網羅対応は本項目のまま Won't（条件整理なし）を維持する」）。本 doc の §3 はこの非対称を埋める文案である。
 - **#2612 で追記した点**: 上記の `04-requirements.md:356`・`:360` は #2074 時点の行番号で、現行（submodule `2e998dd7`）では除外事項が `:358`、量子化の格上げ条件表が `:360-363`、承認時固定契約・取り決めが `:364-365` である。§4 文案を現時点の事実（REQ-9 追記 #2193／#2194・0.10.0 出荷・deps-policy 第 10 区分新設）へ最新化した（差分は §9.1）。
 - **FSDP は `docs/spec/` に記述が 0 件**で、本提案の格上げ条件表の対象外とする（§3a）。FSDP 用の条件は創作していない。
 - #1964（2026-09-17）で「現状維持（選択肢 C）」がユーザー承認済み。§4 の spec 起票は引き続き**未起票・未承認**である（§5）。
@@ -23,7 +23,7 @@
 
 - `docs/facade-multi-gpu-ddp-decision.md`（#1628。§6「再開条件」・§8「承認事項」）
 - `crates/facade/src/lib.rs:602`（`fandhe_ai::available_devices()`。#1614 で実装済み。#1628 doc §6 前提 2 の陳腐化を訂正する根拠）
-- 正本 spec 除外事項「分散学習・量子化の網羅対応」（`docs/spec/04-requirements.md:356`）・REQ-9 Tier 2（`docs/spec/04-requirements.md:222-235`）
+- 正本 spec 除外事項「分散学習・量子化の網羅対応」（`docs/spec/archive/04-requirements.pre-behavior.md:356`）・REQ-9 Tier 2（`docs/spec/archive/04-requirements.pre-behavior.md:222-235`）
 
 「(b) 形式」とは、実装リポ側の doc を出典として、spec 側には短い規定（本件では格上げ条件表）だけを追記する提案形式を指す（先例: `docs/candle-parity-tolerance-contract-decision.md` §7・`docs/spec-proposal-req2-candle-parity-tolerance.md` §2 の「タイトル案 + ````markdown フェンスの起票用本文」形式。実起票は Fandhe-AI/fandhe-ai-spec#64）。案 (a)（spec 本体の要件・判定式そのものを改定する形式）とは対になる。
 
@@ -216,13 +216,13 @@ Phase 4 判定追補のスコープ件数（Should 8・Could 1・Won't 11）・R
 | `docs/facade-multi-gpu-ddp-decision.md` | 段階 0（現時点非対応）確定の元となった設計判断記録（#1628） |
 | `docs/compat-api-scope.md:512` | 「#1628 の設計記録は…完了した」の既存確定記述 |
 | `docs/compat-feature-gap.md:334` | 「複数 GPU・`DataParallel`/`DDP`」行の現状評価（なし・難度 XL） |
-| `docs/spec/04-requirements.md:232-235, 358-365`（#2612 時点。submodule `2e998dd7`） | Tier 2「複数 GPU／DDP」・「引き続き対象外」（分散 RPC）・#2193／#2194 追記・除外事項と量子化の格上げ条件表（現行行番号） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:232-235, 358-365`（#2612 時点。submodule `2e998dd7`） | Tier 2「複数 GPU／DDP」・「引き続き対象外」（分散 RPC）・#2193／#2194 追記・除外事項と量子化の格上げ条件表（現行行番号） |
 | `crates/facade/src/lib.rs:772`・`Cargo.toml:137-143`（#2612 時点） | `available_devices()` と cudarc の workspace 依存（版 `=0.19.8`・feature 不変）の現行位置 |
 | #1964 のコメント（2026-09-17） | 量子化・DDP の格上げ条件の再棚卸しで「現状維持（C）」を承認。spec 起票（D）は未承認 |
 | `docs/perf/logs/framework-compare-0.10.0-remeasure/scoreboard/body_0100.html:100`・`docs/compat-feature-gap.md:52` | スコアボードの PyTorch 列「DDP/FSDP」・実装リポ側の多 GPU 学習の現状評価 |
-| `docs/spec/04-requirements.md:222-235`（#2074 時点） | REQ-9 2026-09-12 追記の Tier 2 列挙・除外事項への従属関係 |
-| `docs/spec/04-requirements.md:356`（#2074 時点。現行は `:358`） | 除外事項「分散学習・量子化の網羅対応」（分散学習は Won't・条件整理なし） |
-| `docs/spec/04-requirements.md:357-363`（#2074 時点。現行は `:359-365`） | 量子化の格上げ条件表（a〜g）・承認時固定契約・実装リポ側との取り決めの記載形式（本 doc §3・§4 が踏襲した precedent） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:222-235`（#2074 時点） | REQ-9 2026-09-12 追記の Tier 2 列挙・除外事項への従属関係 |
+| `docs/spec/archive/04-requirements.pre-behavior.md:356`（#2074 時点。現行は `:358`） | 除外事項「分散学習・量子化の網羅対応」（分散学習は Won't・条件整理なし） |
+| `docs/spec/archive/04-requirements.pre-behavior.md:357-363`（#2074 時点。現行は `:359-365`） | 量子化の格上げ条件表（a〜g）・承認時固定契約・実装リポ側との取り決めの記載形式（本 doc §3・§4 が踏襲した precedent） |
 | `crates/facade/src/lib.rs:602`（#2074 時点） | `fandhe_ai::available_devices()`（#1614）。#1628 doc §6 前提 2 の陳腐化を訂正する根拠 |
 | `crates/backend-cuda/src/device.rs:273-293` | `is_culib_present()` probe → `CudaError::DriverUnavailable` の既存パターン |
 | `Cargo.toml:122-128`（#2074 時点） | workspace の cudarc feature 指定（`dynamic-loading` を含む。nccl 非有効化） |

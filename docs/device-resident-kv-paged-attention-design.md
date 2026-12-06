@@ -7,7 +7,7 @@
 
 - **本記録は推奨形の記録であり、K-3 の承認を意味しない**。`docs/kv-cache-design.md` §6 項 3 は「未取得」のままで、本書はその文言を書き換えない
 - ルート #3018 の所有者コメント（<https://github.com/Fandhe-AI/fandhe-ai/issues/3018#issuecomment-6111643437>、2026-10-11）の D-A 行は、対象を「3D 層化、SWA の fit 結線、save_model の kind 追加、vmap(grad)、jvp の拡張、二階微分の対象 Op 拡張、Unicode、出力モード、generate 系、ModelRegistry 書き込み」と列挙し、「推奨形で一括承認。記録に形が無い点だけ承認依頼に戻す」と回答している。**K-3 も paged attention も名指しされていない**。「generate 系」に含まれるかは解釈を要するので、本書は判断せず §9 の確認事項 1 に戻す。D-C（unsafe 系 4 件）にも K-3 は含まれない
-- spec の位置づけ: `docs/spec/04-requirements.md` の REQ-9「2026-10-08 追記」（#2624）は paged attention を「条件付き」とし、移行条件を K-3 と CPU 参照の成立とする。同追記は公開面の追加・数値判定方式・`Op`／`BackendOps` の拡張を承認していない
+- spec の位置づけ: `docs/spec/archive/04-requirements.pre-behavior.md` の REQ-9「2026-10-08 追記」（#2624）は paged attention を「条件付き」とし、移行条件を K-3 と CPU 参照の成立とする。同追記は公開面の追加・数値判定方式・`Op`／`BackendOps` の拡張を承認していない
 - **停止条項**: #3110〜#3113 は、§9 の確認事項 1 に所有者の回答（コメント URL）が付くまで着手しない。回答が「含まれる」なら本書の推奨形で進める。「含まれない」なら本書へ追記し、承認依頼に切り替える
 - 他の承認は代行しない。§9 の 2〜4 も別に戻す
 - 所有者の回答（コメント）: <https://github.com/Fandhe-AI/fandhe-ai/issues/3018#issuecomment-6207013704>（#3110 着手時に参照。承認内容の詳細は当該コメントを正とし本書へは書き写さない）
