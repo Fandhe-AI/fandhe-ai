@@ -17,6 +17,41 @@ use crate::error::AutodiffError;
 /// dX・dW・db（bias 無しなら `None`）。
 pub type ConvGrads = (Tensor<f32>, Tensor<f32>, Option<Tensor<f32>>);
 
+/// encode 前に判る形の前提（rank 4・0 次元なし・上流勾配が出力形と一致）。
+fn resident_prechecks(
+    in_shape: &[usize],
+    w_shape: &[usize],
+    g_shape: &[usize],
+    params: &Conv2dParams,
+) -> bool {
+    if in_shape.len() != 4 || w_shape.len() != 4 || g_shape.len() != 4 {
+        return false;
+    }
+    if in_shape.contains(&0) || w_shape.contains(&0) || g_shape.contains(&0) {
+        return false;
+    }
+    matches!(conv2d_out_shape(in_shape, w_shape, params), Ok(s) if s == g_shape)
+}
+
+/// 順伝播の時点で、逆伝播が常駐 backward を選ぶ見込みかを返す（`saved_col` を保持するかの判定）。
+///
+/// - 能力ゲート・`memory_ops`・形の前提は `conv2d_backward_resident_unchecked` と同じ条件。
+/// - encode 後にしか判らない未対応は予測できない。その場合は逆伝播が col を再計算する。
+pub(crate) fn conv2d_backward_expects_resident(
+    ops: &dyn BackendOps,
+    in_shape: &[usize],
+    w_shape: &[usize],
+    params: &Conv2dParams,
+) -> bool {
+    if !ops.conv2d_backward_prefers_resident() || ops.memory_ops().is_none() {
+        return false;
+    }
+    match conv2d_out_shape(in_shape, w_shape, params) {
+        Ok(g) => resident_prechecks(in_shape, w_shape, &g, params),
+        Err(_) => false,
+    }
+}
+
 /// 能力ゲート付きの入口。`prefers_resident` が `false` なら `Ok(None)`。
 pub(crate) fn conv2d_backward_resident(
     ops: &dyn BackendOps,
@@ -49,15 +84,8 @@ pub fn conv2d_backward_resident_unchecked(
         return Ok(None);
     };
     let (in_shape, w_shape, g_shape) = (input.shape(), weight.shape(), upstream.shape());
-    if in_shape.len() != 4 || w_shape.len() != 4 || g_shape.len() != 4 {
+    if !resident_prechecks(in_shape, w_shape, g_shape, params) {
         return Ok(None);
-    }
-    if in_shape.contains(&0) || w_shape.contains(&0) || g_shape.contains(&0) {
-        return Ok(None);
-    }
-    match conv2d_out_shape(in_shape, w_shape, params) {
-        Ok(s) if s == g_shape => {}
-        _ => return Ok(None),
     }
     let (w_numel, cout) = (weight.numel(), w_shape[0]);
 

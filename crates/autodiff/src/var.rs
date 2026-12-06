@@ -3406,6 +3406,13 @@ impl<'t> Var<'t> {
             None => None,
         };
 
+        // 常駐 backward を選ぶ見込みなら col は使われないので保持しない。
+        let keep_col = !crate::conv_backward_resident::conv2d_backward_expects_resident(
+            self.tape.ops(),
+            &in_shape,
+            &weight_shape,
+            &params,
+        );
         let mut saved_col = None;
         let value_out = match crate::conv_forward_resident::conv2d_forward_resident(
             self.tape.ops(),
@@ -3425,7 +3432,7 @@ impl<'t> Var<'t> {
                     &params,
                     &out_shape,
                 )?;
-                saved_col = col;
+                saved_col = if keep_col { col } else { None };
                 v
             }
         };
@@ -3528,6 +3535,12 @@ impl<'t> Var<'t> {
         let col =
             crate::grad::im2col_with_fallback(self.tape.ops(), &input_val, &params, &im2col_shape)?;
 
+        let keep_col = !crate::conv_backward_resident::conv2d_backward_expects_resident(
+            self.tape.ops(),
+            &in_shape,
+            &weight_shape,
+            &params,
+        );
         let value_out = fandhe_ai_tensor_core::conv2d_forward_low_precision(
             self.tape.ops(),
             dtype,
@@ -3537,6 +3550,7 @@ impl<'t> Var<'t> {
             &out_shape,
         )
         .map_err(AutodiffError::Backend)?;
+        let saved_col = keep_col.then_some(col);
         if value_out.shape() != out_shape {
             return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
                 ShapeError::ShapeMismatch {
@@ -3552,7 +3566,7 @@ impl<'t> Var<'t> {
                 bias: bias.map(|b| b.id),
                 params,
                 compute_dtype: dtype,
-                saved_col: Some(col),
+                saved_col,
             },
             value_out,
         );
