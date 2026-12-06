@@ -4858,6 +4858,38 @@ pub(crate) fn scatter_with_fallback(
     }
 }
 
+/// [`Op::Embedding`] の順伝播本体（#4897）。`ids`（1 次元）があれば `ops.embedding_forward` を試し、
+/// `Unsupported` のとき、または `ids` が `None` のときだけ `gather_with_fallback` へ落とす。
+/// それ以外のエラーは伝播し、返った形が `out_shape` と違えば `ShapeMismatch`。
+pub(crate) fn embedding_forward_with_fallback(
+    ops: &dyn BackendOps,
+    weight: &Tensor<f32>,
+    ids: Option<&Tensor<i32>>,
+    index_nd: &Tensor<i32>,
+    out_shape: &[usize],
+) -> Result<Tensor<f32>, AutodiffError> {
+    let Some(ids) = ids else {
+        return gather_with_fallback(ops, weight, 0, index_nd, out_shape);
+    };
+    match ops.embedding_forward(weight, ids) {
+        Ok(v) => {
+            if v.shape() != out_shape {
+                return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
+                    ShapeError::ShapeMismatch {
+                        lhs: v.shape().to_vec(),
+                        rhs: out_shape.to_vec(),
+                    },
+                )));
+            }
+            Ok(v)
+        }
+        Err(BackendError::Unsupported(_)) => {
+            gather_with_fallback(ops, weight, 0, index_nd, out_shape)
+        }
+        Err(other) => Err(AutodiffError::Backend(other)),
+    }
+}
+
 /// [`Op::Embedding`] の VJP 本体（#4837）。`ops.embedding_backward` を試し、`Unsupported` のときだけ
 /// `zeros` → `scatter_with_fallback` → `with_row_zeroed` の汎用経路へ落とす。それ以外のエラーは伝播し、
 /// 返った形が `weight_shape` と違えば `ShapeMismatch`。
@@ -15507,6 +15539,95 @@ mod extremum_mask_tests {
         let up = t(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
         let got = embedding_backward_with_fallback(&ops, &index, &up, &[2, 2], Some(0)).unwrap();
         assert_eq!(got.host_slice().as_ref(), &[0.0, 0.0, 4.0, 6.0]);
+    }
+
+    /// `embedding_forward` だけを差し替える mock（他の必須メソッドは `NaiveOps` へ委譲）。
+    struct FwdMock(fn() -> Result<Tensor<f32>, BackendError>);
+
+    impl BackendOps for FwdMock {
+        fn device(&self) -> fandhe_ai_tensor_core::Device {
+            fandhe_ai_tensor_core::Device::Cpu
+        }
+        fn gemm(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            crate::default_ops::NaiveOps.gemm(a, b)
+        }
+        fn add(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            crate::default_ops::NaiveOps.add(a, b)
+        }
+        fn mul(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            crate::default_ops::NaiveOps.mul(a, b)
+        }
+        fn relu(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            crate::default_ops::NaiveOps.relu(a)
+        }
+        fn exp(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            crate::default_ops::NaiveOps.exp(a)
+        }
+        fn tanh(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            crate::default_ops::NaiveOps.tanh(a)
+        }
+        fn sum(&self, a: &Tensor<f32>, d: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+            crate::default_ops::NaiveOps.sum(a, d)
+        }
+        fn max(&self, a: &Tensor<f32>, d: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+            crate::default_ops::NaiveOps.max(a, d)
+        }
+        fn embedding_forward(
+            &self,
+            _weight: &Tensor<f32>,
+            _ids: &Tensor<i32>,
+        ) -> Result<Tensor<f32>, BackendError> {
+            (self.0)()
+        }
+    }
+
+    fn fwd_fixture() -> (Tensor<f32>, Tensor<i32>, Tensor<i32>) {
+        let w = t(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
+        let ids = Tensor::<i32>::new(vec![2, 0], &[2]).unwrap();
+        let nd = Tensor::<i32>::new(vec![2, 2, 0, 0], &[2, 2]).unwrap();
+        (w, ids, nd)
+    }
+
+    /// イシュー #4897: 専用経路が `Unsupported`（`NaiveOps`）のとき gather へ落ち、値が正しい。
+    #[test]
+    fn embedding_forward_falls_back_when_unsupported() {
+        let (w, ids, nd) = fwd_fixture();
+        let ops = crate::default_ops::NaiveOps;
+        let got = embedding_forward_with_fallback(&ops, &w, Some(&ids), &nd, &[2, 2]).unwrap();
+        assert_eq!(got.host_slice().as_ref(), &[5.0, 6.0, 1.0, 2.0]);
+    }
+
+    /// イシュー #4897: `Unsupported` 以外のエラーは gather へ落とさず伝播する。
+    #[test]
+    fn embedding_forward_propagates_other_errors() {
+        let (w, ids, nd) = fwd_fixture();
+        let ops = FwdMock(|| Err(BackendError::InvalidArgument("boom".to_string())));
+        assert!(matches!(
+            embedding_forward_with_fallback(&ops, &w, Some(&ids), &nd, &[2, 2]),
+            Err(AutodiffError::Backend(BackendError::InvalidArgument(_)))
+        ));
+    }
+
+    /// イシュー #4897: 専用経路が誤った形を返したら `ShapeMismatch`（fail-closed）。
+    #[test]
+    fn embedding_forward_rejects_wrong_shape() {
+        let (w, ids, nd) = fwd_fixture();
+        let ops = FwdMock(|| Ok(Tensor::<f32>::zeros(&[1, 2]).unwrap()));
+        assert!(matches!(
+            embedding_forward_with_fallback(&ops, &w, Some(&ids), &nd, &[2, 2]),
+            Err(AutodiffError::Backend(BackendError::ShapeMismatch(_)))
+        ));
+    }
+
+    /// イシュー #4897: 専用経路が正しい形を返せばその値を採用する（gather に落ちない）。
+    #[test]
+    fn embedding_forward_uses_specialized_value_and_none_uses_gather() {
+        let (w, ids, nd) = fwd_fixture();
+        let ops = FwdMock(|| Ok(Tensor::<f32>::zeros(&[2, 2]).unwrap()));
+        let got = embedding_forward_with_fallback(&ops, &w, Some(&ids), &nd, &[2, 2]).unwrap();
+        assert_eq!(got.host_slice().as_ref(), &[0.0; 4]);
+        let got = embedding_forward_with_fallback(&ops, &w, None, &nd, &[2, 2]).unwrap();
+        assert_eq!(got.host_slice().as_ref(), &[5.0, 6.0, 1.0, 2.0]);
     }
 
     fn assert_same_bits(a: &Tensor<f32>, b: &Tensor<f32>) {

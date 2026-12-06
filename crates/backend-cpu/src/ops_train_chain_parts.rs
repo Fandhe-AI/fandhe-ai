@@ -1478,6 +1478,59 @@ pub(super) fn accumulate_embedding_grad_rows(
     }
 }
 
+/// `embedding_forward` の本体（#4897）。1 次元 `ids` で `weight` の行を `[N, D]` へコピーする。
+/// 検査（rank・overflow・id の範囲）はすべて出力の確保・書き込みより前に行い、id は 1 回ずつ検査する。
+pub(super) fn embedding_forward_host(
+    weight: &Tensor<f32>,
+    ids: &Tensor<i32>,
+) -> Result<Tensor<f32>, BackendError> {
+    let wshape = weight.shape();
+    if wshape.len() != 2 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 2,
+            actual: wshape.len(),
+        }));
+    }
+    if ids.shape().len() != 1 {
+        return Err(BackendError::ShapeMismatch(ShapeError::RankMismatch {
+            expected: 1,
+            actual: ids.shape().len(),
+        }));
+    }
+    let (vocab, dim) = (wshape[0], wshape[1]);
+    let n = ids.shape()[0];
+    let overflow = || BackendError::ShapeMismatch(ShapeError::ElementCountOverflow);
+    let numel = n.checked_mul(dim).ok_or_else(overflow)?;
+    let bytes_ok = numel
+        .checked_mul(std::mem::size_of::<f32>())
+        .is_some_and(|b| b <= isize::MAX as usize);
+    if !bytes_ok {
+        return Err(overflow());
+    }
+    let ws = weight.host_slice();
+    let is = ids.host_slice();
+    // 範囲検査を先に済ませ、確保後は書き込みだけにする（dim == 0 でも検査する）。
+    let out_of_range = |id: i32| {
+        BackendError::ShapeMismatch(ShapeError::IndexOutOfRange {
+            dim: 0,
+            index: i64::from(id),
+            dim_size: vocab,
+        })
+    };
+    if let Some(&bad) = is.iter().find(|&&id| id < 0 || (id as usize) >= vocab) {
+        return Err(out_of_range(bad));
+    }
+    let mut out = Vec::with_capacity(numel);
+    for &id in is.iter() {
+        let r = id as usize;
+        let row = ws
+            .get(r * dim..(r + 1) * dim)
+            .ok_or_else(|| out_of_range(id))?;
+        out.extend_from_slice(row);
+    }
+    Tensor::new(out, &[n, dim]).map_err(BackendError::ShapeMismatch)
+}
+
 /// tape の Embedding VJP 用 host 版（[`BackendOps::embedding_backward`] の CPU 本体。#4837）。
 /// `index`（展開済み `[N, D]`）の各行が一様（D 個とも同じ id）のときだけ行蓄積核で計算し、
 /// 一様でなければ `Unsupported`（呼び出し側が汎用 scatter 経路へ落とす）。検査はすべて書き込み前。
