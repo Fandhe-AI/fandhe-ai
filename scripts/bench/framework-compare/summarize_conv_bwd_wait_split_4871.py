@@ -127,7 +127,7 @@ def classify(res):
         tot = sum(d["w2"][s]["gpu_busy_us"][0] for s in STAGES)
         top = max(STAGES, key=lambda s: d["w2"][s]["gpu_busy_us"][0])
         share = d["w2"][top]["gpu_busy_us"][0] / tot if tot else 0.0
-        ratios[f"カーネル改善（{top}）"] = gb if share >= 0.4 else 0.0
+        ratios[f"カーネル改善（{top}）"] = gb
         if gb >= 0.5 and share >= 0.4:
             hit.append(f"カーネル改善（{top}）")
         xfer = (

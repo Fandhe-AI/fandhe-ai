@@ -25,12 +25,33 @@ RUNNER_ROOT="$(cd ../../.. && pwd)"
 RULE_FILE="$RUNNER_ROOT/docs/perf/logs/conv-bwd-wait-split-4871/RULE.txt"
 [[ -f "$RULE_FILE" ]] || { echo "error: RULE.txt が無い" >&2; exit 1; }
 
-# .rev-stamp（1 行目 HEAD・2 行目 dirty=0）の検証。git が無い展開先（git archive）では stamp のみ検査する。
+# .rev-stamp（1 行目 HEAD・2 行目 dirty=0）の検証。.git がある展開先では git の HEAD・追跡ファイルの変更なしと突き合わせる。
+# git が無い展開先（git archive）では stamp のみ検査する。
 stamp="$(head -n1 "$RUNNER_ROOT/.rev-stamp" 2>/dev/null || true)"
 dirty="$(sed -n 2p "$RUNNER_ROOT/.rev-stamp" 2>/dev/null || true)"
 if [[ -z "$stamp" || "$dirty" != "dirty=0" ]]; then
   echo "error: .rev-stamp が無い・dirty=0 でない" >&2; exit 1
 fi
+if [[ -e "$RUNNER_ROOT/.git" ]]; then
+  git_head="$(git -C "$RUNNER_ROOT" rev-parse HEAD 2>/dev/null || true)"
+  if [[ "$git_head" != "$stamp" ]]; then
+    echo "error: .rev-stamp（${stamp}）が git HEAD（${git_head}）と一致しない" >&2; exit 1
+  fi
+  if ! git -C "$RUNNER_ROOT" diff --quiet HEAD -- 2>/dev/null; then
+    echo "error: 追跡ファイルに変更がある（stamp は dirty=0 だが git は dirty）" >&2; exit 1
+  fi
+fi
+
+# Spotlight（mds_stores・mdworker_shared）の合計 %CPU が 5% 未満になるまで待つ（RULE.txt。上限 20 分）。
+wait_spotlight_quiet() {
+  local i=0 cpu
+  while [[ $i -lt 120 ]]; do
+    cpu="$(ps -axo pcpu=,comm= | awk '/mds_stores|mdworker_shared/ { s += $1 } END { printf "%.1f", s + 0 }')"
+    if awk -v c="$cpu" 'BEGIN { exit !(c < 5.0) }'; then return 0; fi
+    sleep 10; i=$((i + 1))
+  done
+  return 1
+}
 
 OUT="$PWD/results/raw"
 mkdir -p "$OUT"
@@ -80,25 +101,40 @@ gate() { # <label>
 }
 
 for r in 1 2 3 4 5; do
+  if ! wait_spotlight_quiet; then
+    echo "round${r}: Spotlight が 20 分以内に 5% 未満へ収束せず; 未計測" >>"$SKIP"
+    echo "round${r}: spotlight not quiet" >&2
+    ANY_FAILED=$((ANY_FAILED + 1)); break
+  fi
   if ! gate "round${r}-before"; then
     echo "round${r}: ps gate (before) stopped; 未計測" >>"$SKIP"
     echo "round${r}: ps gate (before) stopped" >&2
     ANY_FAILED=$((ANY_FAILED + 1)); break
   fi
+  # round の行は一時ファイルへ書き、k 全成功かつ事後ゲート通過後にだけ最終 JSONL へ確定する。
+  ROUND_RES="$OUT/.round-conv-bwd-wait-4871-${LABEL}-r${r}.jsonl"
+  : >"$ROUND_RES"
+  ROUND_OK=1
   rev=0
   if [[ $((r % 2)) -eq 0 ]]; then rev=1; fi
   for k in 3 5 7; do
     echo "== conv-bwd-wait-4871 k=${k} round=${r} reverse=${rev} =="
-    if ! CONVBWD_4871_REVERSE="$rev" CONVBWD_4871_OUT="$RES" "$BIN" --ignored --exact --nocapture --test-threads=1 \
+    if ! CONVBWD_4871_REVERSE="$rev" CONVBWD_4871_OUT="$ROUND_RES" "$BIN" --ignored --exact --nocapture --test-threads=1 \
       "conv_backward_wait_diag_tests_4871::conv_bwd_wait_4871_k${k}" >"$OUT/run-conv-bwd-wait-4871-${LABEL}-k${k}-r${r}.log" 2>&1; then
       echo "k=${k} round=${r}: $(tail -3 "$OUT/run-conv-bwd-wait-4871-${LABEL}-k${k}-r${r}.log" | tr '\n' ' ')" >>"$SKIP"
-      ANY_FAILED=$((ANY_FAILED + 1))
+      ANY_FAILED=$((ANY_FAILED + 1)); ROUND_OK=0
     fi
   done
   if ! gate "round${r}-after"; then
-    echo "round${r}: ps gate (after) stopped; この round は無効" >>"$SKIP"
-    ANY_FAILED=$((ANY_FAILED + 1)); break
+    echo "round${r}: ps gate (after) stopped; この round は無効（行は最終 JSONL へ入れない）" >>"$SKIP"
+    ANY_FAILED=$((ANY_FAILED + 1)); rm -f "$ROUND_RES"; break
   fi
+  if [[ "$ROUND_OK" -eq 1 ]]; then
+    cat "$ROUND_RES" >>"$RES"
+  else
+    echo "round${r}: k の失敗あり; この round の行は最終 JSONL へ入れない" >>"$SKIP"
+  fi
+  rm -f "$ROUND_RES"
   echo "run ${r}: $(uptime)"
 done
 echo "done. results: ${RES}; skipped log: ${SKIP}"
