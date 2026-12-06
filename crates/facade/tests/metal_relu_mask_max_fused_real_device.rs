@@ -69,11 +69,6 @@ fn fused_relu_mask_max_matches_materialized_path_bit_exact_metal() {
 
     // 参考: CPU との REQ-2 統一複合判定（相対 1e-3 未満 または 絶対 1e-5 未満）。
     let (m_cpu, g_cpu) = run(Device::Cpu, false);
-    for (a, b) in m_fused.iter().zip(&m_cpu).chain(g_fused.iter().zip(&g_cpu)) {
-        let diff = (a - b).abs();
-        assert!(
-            diff < 1e-5 || diff <= 1e-3 * b.abs(),
-            "CPU と不一致: {a} vs {b}"
-        );
-    }
+    fandhe_ai_backend_cpu::assert_parity("max 出力 vs CPU", &m_fused, &m_cpu);
+    fandhe_ai_backend_cpu::assert_parity("x の勾配 vs CPU", &g_fused, &g_cpu);
 }
