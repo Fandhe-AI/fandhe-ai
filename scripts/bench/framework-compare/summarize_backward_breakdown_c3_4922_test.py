@@ -38,8 +38,15 @@ assert r["closure_ok"]
 bad = dict(bd, vjp_by_label={"Conv2d": {"us": 7000.0}, "Dropout": {"us": 300.0}, "MatMul": {"us": 100.0}})
 assert not s.decompose(bad, 12100.0, 9500.0, 50000.0)["closure_ok"]
 assert s.decompose(dict(bd, phase_sum_us=1.0), 12100.0, 9500.0, 50000.0)["closure_ok"]
-assert not s.decompose(bad, 12100.0, 9500.0, 50000.0)["closure_ok"]
 assert not s.decompose(bd, 20000.0, 9500.0, 50000.0)["closure_ok"]
 assert "判定不能" in s.render("cpu", s.decompose(bad, 12100.0, 9500.0, 50000.0), 20.0)
 assert "成立" in s.render("cpu", r, 20.0)
+# hard 条件: 全 run の loss 有限・padding 行ゼロ・初回 loss 一致を集計前に検査する
+ok_row = {"all_finite": True, "pad_row_zero": True, "loss_first": 1.5}
+d_ok = [[dict(ok_row, kind="step")]]
+assert s.hard_violations([ok_row], [ok_row], d_ok) == []
+assert s.hard_violations([dict(ok_row, all_finite=False)], [ok_row], d_ok)
+assert s.hard_violations([ok_row], [dict(ok_row, pad_row_zero=False)], d_ok)
+assert s.hard_violations([ok_row], [dict(ok_row, loss_first=2.0)], d_ok)
+assert s.hard_violations([ok_row], [ok_row], [[]])
 print("ok")

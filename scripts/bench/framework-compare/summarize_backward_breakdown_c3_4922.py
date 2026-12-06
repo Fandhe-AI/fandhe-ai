@@ -95,6 +95,24 @@ def render(dev, d, teardown_us):
     return "\n".join(lines)
 
 
+def hard_violations(z, a, dl):
+    """層 0・A・d の step 行から hard 条件（loss 有限・padding 行ゼロ・初回 loss 一致）の違反を列挙する。"""
+    steps = list(z) + list(a)
+    for rows in dl:
+        s = [x for x in rows if x.get("kind") == "step"]
+        if not s:
+            return ["層 d の step 行なし"]
+        steps.append(s[0])
+    bad = []
+    if not all(r.get("all_finite") is True for r in steps):
+        bad.append("loss 非有限")
+    if not all(r.get("pad_row_zero") is True for r in steps):
+        bad.append("padding 行が非ゼロ")
+    if len({r.get("loss_first") for r in steps}) != 1:
+        bad.append("初回 loss 不一致")
+    return bad
+
+
 def summarize(d0, dd):
     out = []
     for dev in ("cpu", "metal"):
@@ -102,7 +120,14 @@ def summarize(d0, dd):
         a = [load(p)[0] for p in sorted(glob.glob(f"{d0}/r*_{dev}_a.jsonl"))]
         b = [load(p) for p in sorted(glob.glob(f"{d0}/r*_{dev}_b.jsonl"))]
         dl = [load(p) for p in sorted(glob.glob(f"{dd}/r*_{dev}_d.jsonl"))]
+        if not (z or a or b or dl):
+            continue
         if not (z and a and b and dl):
+            out.append(f"## {dev}\n判定不能（入力欠損: 層 0={len(z)}・A={len(a)}・B={len(b)}・d={len(dl)} 件）")
+            continue
+        bad = hard_violations(z, a, dl)
+        if bad:
+            out.append(f"## {dev}\n判定不能（hard 条件不成立: {'・'.join(bad)}）")
             continue
         step0 = med(r["step_us_median"] for r in z)
         back_a = med(r["sections_us_median"]["backward"] for r in a)
