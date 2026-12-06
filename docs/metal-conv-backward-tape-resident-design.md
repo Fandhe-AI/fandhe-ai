@@ -291,5 +291,32 @@ GPU 時間（`GPUEndTime - GPUStartTime`）の 5 round の中央値。C3 形（N
 - 数値契約: tolerance・baseline・soft-f64 の bit 一致契約は不変。合成経路と同じ核なので CPU tape と bit 一致し、従来の GPU 縮約とも bit 一致する（NaN はクラス一致）。
 - テスト: `crates/backend-cpu/tests/conv2d_backward_resident_parity.rs`（offsets が `(0, None)` であること・従来 db 経路との bit 一致・`-0.0`・非 contiguous 上流）。
 - 実測: Mac mini の W0 wall 比較と Metal 実機テストは**未計測・未検証**（本ブランチは Linux でのみ検証）。§9 の見込みは単一スレッドで約 9 ms/conv の短縮。
-- 見送り: ホスト db の並列化、明示 flush による GPU との重ね合わせ、`train_chain` の db、dW 縮約の高速化（#4891）。
+- 見送り: ホスト db の並列化、明示 flush による GPU との重ね合わせ、`train_chain` の db、dW 縮約の高速化（#4891。判断は §13）。
 - なお §2・§4 の db 行は、常駐経路ではホスト縮約に読み替える（`train_chain` は GPU の db を使い続ける）。
+
+## 13. dW 側の soft-f64 縮約の高速化を見送る（#4891）
+
+### 判断
+- 実装しない。`gemm_bias_grad_reduce_f32`・`soft_f64.rs`・テスト・tolerance・baseline は変えない。本節の新しい計測はない（既存の記録値だけで判断した）。
+
+### 根拠
+- db は §12（#4890）で常駐経路の GPU から外れ、tape の常駐経路で GPU に残る縮約は dW 側（m=N=64）だけになった。dW 側は §9.3 で縮約段の 3〜6%（share_db = 0.97／0.96／0.94 の残り）だった。
+- 変更後の conv 逆伝播 gpu_busy の推定（µs。異なる計測ツリーの値の合成で、**推定・未計測**）:
+
+| k | im2col(x)（§8.3） | dW GEMM R4（§11） | R_DW（§9.3） | dX GEMM R4（§11） | col2im（§8.3） | 和 | R_DW の割合 |
+|---|---|---|---|---|---|---|---|
+| 3 | 561 | 809 | 313 | 763 | 619 | 3065 | 約 10% |
+| 5 | 924 | 1326 | 452 | 1296 | 968 | 4966 | 約 9% |
+| 7 | 1287 | 1852 | 589 | 1760 | 1319 | 6807 | 約 9% |
+
+- 上界: R_DW をゼロにできても 1 step あたり 313+452+589 = 1354 µs 短縮で、Metal step 132.7 ms（`docs/perf/train-c3-step-breakdown.md` §15.1。本ツリーの変更前の値）の約 1.0%。加算コストを 1/2 にできる場合は約 0.68 ms（約 0.5%）で、ロード帯域の下限ぶんは削れない。
+- 参照した規則: `docs/perf/logs/conv-bwd-wait-split-4871/RULE.txt` の規則 2（1 段が gpu_busy の 40% 以上ならその段のカーネル改善を最優先）。R_DW は約 9〜10% で大きく下回る。§8.5 でこの段を最優先としたのは db 側を含む 10 ms の段だったためで、新しい閾値は設けない。
+- 数値契約: REQ-2・soft-f64 の bit 一致（`docs/metal-grad-reduction-parity-judgment-decision.md`）・FMA 順は不変。行分割による部分和は結合順を変えるため候補にしない。
+
+### 再検討の条件
+- (a) 実測（#4900 など）で dW 側の縮約が conv 逆伝播 gpu_busy の 40% 以上、または step の顕著な割合になった場合。
+- (b) `train_chain` の conv の db（m=N·P の直列鎖が残る）や linear の bias 勾配縮約（m＝バッチ行数）が、計測対象の学習のホットパスになった場合。候補は演算列を変えない命令数の削減（同符号・指数差が小さい場合の高速パス、ロードの先読み）で、bit 一致を Mac mini で確かめる。
+
+### 限界
+- 1 機体（Mac mini M4）の孤立実行の値で、§9.5 の注意（旧方式の計測ツリー・転置の単発計測）を引き継ぐ。M4 Max は測らない。
+- 変更後の内訳は §8.3・§9.3・§11 の合成で、実測していない。
