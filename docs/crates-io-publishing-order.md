@@ -135,6 +135,19 @@ fandhe-ai-tensor-core = { path = "../tensor-core", version = "=0.3.0" }
    `fandhe-ai-autodiff`・`fandhe-ai-backend-cpu`・`fandhe-ai-backend-cuda`・
    `fandhe-ai-backend-metal`〉）を同時に新バージョンへ更新する。
 3. `cargo build --workspace`（または `cargo metadata`）を実行する。
+4. テスト fixture の独立 crate（空 `[workspace]` で切り離した `crates/` 配下の
+   baseline）の `Cargo.lock` を再生成する。path 依存の `version` 行だけが動く。
+
+   ```sh
+   for m in $(git ls-files -- 'crates/**/Cargo.lock'); do
+     cargo metadata --manifest-path "$(dirname "$m")/Cargo.toml" --format-version 1 > /dev/null
+   done
+   ```
+
+   これらの lock はルートの `--locked` ビルドの対象外で、fixture のテストも
+   `--locked` なしで動くため、手順 2 の更新漏れと違い通常のビルド・テストでは
+   失敗しない。CI の deps-forbidden ジョブが `scripts/check-fixture-locks.sh`
+   （`cargo metadata --locked`）で再生成漏れを検知する（#4864）。
 
 **fail-closed 動作の実測記録**（2026-08-22・#881 実装時。コミット前に検証し
 元に戻した一時変更）: `crates/autodiff/Cargo.toml` の
@@ -152,8 +165,10 @@ required by package `fandhe-ai-autodiff v0.3.0 (crates/autodiff)`
 
 この実測により、手順 2 の更新漏れ（内部依存の version 更新忘れ）は
 `cargo build`／`cargo metadata`／`cargo test` のいずれの実行でも
-即座に検出される（fail-closed）ことを確認した。よって version 一致を
-保証する専用の追加検査スクリプトは導入しない。
+即座に検出される（fail-closed）ことを確認した。よって workspace 内の
+内部依存の version 一致を保証する専用の追加検査スクリプトは導入しない
+（手順 4 の fixture lock は上記のとおり通常のビルドで検出されないため、
+別に検査する）。
 
 ## 5. 内部依存の `[workspace.dependencies]` への集約は行わない
 
@@ -740,7 +755,8 @@ sparse index 反映確認（9.3 節）後、②→③の各クレートについ
 1. **バージョン更新**: 4 節の手順に従い、ルート `Cargo.toml` の
    `[workspace.package].version` と内部依存 `version = "=x.y.z"`（9 箇所）を
    同時に更新する。`cargo build --workspace`（または `cargo metadata`）で
-   更新漏れが fail-closed に検出されることを確認する。
+   更新漏れが fail-closed に検出されることを確認する。続けて 4 節の手順 4 で
+   テスト fixture の `Cargo.lock` を再生成し、同じ PR に含める。
 2. **PR → CI green → main マージ**: 通常の Conventional Commits フロー
    （`build(workspace):` 等）で PR を作成し、`ci-complete` を含む必須
    チェックが green であることを確認してから main へマージする。
@@ -1164,6 +1180,11 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 > 公開は所有者の明示指示（2026-11-14・チャットでの明示指示。原文「ok」。#4175 の承認）に基づく。
 
 ## 変更履歴
+
+- 2026-12-06（#4864）: §4 のバンプ手順に手順 4（テスト fixture の独立 crate の
+  `Cargo.lock` の再生成）を足し、§11 の手順 1 から参照した。0.3.0 から 0.16.0 までの
+  バンプでこの 2 つの lock が追随しておらず、#4858 で揃えた。再発は CI の
+  deps-forbidden ジョブ（`scripts/check-fixture-locks.sh`）で検知する。
 
 - 2026-11-14（v0.15.0 公開完了。#4175）: `release-all.yml`（`mode: publish`・`version: 0.15.0`
   run 43598095320。事前 dry-run-only run 43591985948〈main `97182300d`〉。公開 ref は main

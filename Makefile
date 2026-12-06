@@ -113,7 +113,7 @@ doc-warnings: ## cargo doc -D warnings を Linux ホスト・aarch64-apple-darwi
 deny: ## cargo deny check advisories bans licenses sources（依存監査。cargo-deny 未導入なら自動導入）。直接: scripts/deny.sh
 	@scripts/deny.sh
 
-deps-forbidden: ## 依存禁止リスト（burn 系等）の混入を検査する（self-test → lock-all → tree）。直接: scripts/ci-checks.sh deps-forbidden
+deps-forbidden: ## 依存禁止リスト（burn 系等）の混入（self-test → lock-all → tree）とテスト fixture の Cargo.lock の版ずれを検査する。直接: scripts/ci-checks.sh deps-forbidden
 	@scripts/ci-checks.sh deps-forbidden
 
 runner-policy: ## self-hosted runner 逆戻り防止の fail-closed 契約検査を実行する。直接: scripts/ci-checks.sh runner-policy
