@@ -1,0 +1,31 @@
+ツリー #4887 の改善（#4890・#4892〜#4898）が入った後の C3 学習の測り直し（イシュー #4900）の手順。計測前に固定する。
+基本の手順・規則は docs/perf/logs/train-c3-breakdown-4701/conv-fwd-4874/PROCEDURE.txt（#4874）・conv-bwd-4852/PROCEDURE.txt（#4852）・sample/PROCEDURE.txt（#4833）に従い、差分だけを書く。
+節番号: イシュー本文の「§16」は、docs/perf/train-c3-step-breakdown.md に §16（#4895）・§17（#4898）がすでにあるため §18 に当たる。
+
+リビジョン:
+- 改善後: 24328472d（origin/main 先端。#4902・#4904・#4905・#4907・#4903・#4908・#4910・#4912・#4911 の各マージコミットが祖先であることを確認済み）。
+- 確認の測り直し（比較の主行）: c3f60764f（§15 の改善後。c3f60764f..24328472d の crates の差分は上の変更と診断テスト・self-repair だけ）。
+- 測定器 crates/facade/examples/c3_train_breakdown.rs と scripts/bench/framework-compare の計測・ゲート・取得・集計スクリプトは、c3f60764f から 24328472d の間で変更されていない（追加は別の診断スクリプトのみ）。両方とも 24328472d の scripts/ を使う。
+- ソースは git archive（リビジョンの tree をそのまま）で送り、展開先は計測用ユーザーのホーム直下の .noindex ディレクトリ 2 つ。
+
+機体・条件: Apple M4（Mac mini）・系列長 T=256・batch 64・層 0/A/B/C(sample)・5 round・warmup 10・計測 60 step・5 round の中央値の中央値。M4 Max は測らない。
+
+1. 順序: build（テスト用の release build を含め、計測・ゲートの前に済ませる）→ Spotlight 待ち → テスト → 確認の測り直し（c3f60764f）→ 改善後 → sample（cpu, metal の順で 3 巡）。
+2. ゲート: C3_ROUND_GATE=1 の round ゲートに加え、各ランナー実行・各 sample 取得・各テストの前後に ps_gate_c3_4833.sh を通す（gate_outer.log）。当たれば中断する。
+3. テスト（改善後のみ）:
+   - Metal 実機（--ignored・release）: gemm_strided_batched_real_device_tests_4892・gemm_regblock_real_device_tests_4893・relu_add_max_parity（#4896）・metal_relu_mask_max_fused_real_device・conv2d_backward_resident_real_device・conv2d_backward_device_real_device・conv2d_forward_device_real_device・im2col_col2im_parity。
+   - 通常テスト（release）: facade の conv1d_strided_input_bit_exact、autodiff の conv1d_shared_contiguous_tests・conv_saved_col_tests・fused_then_max、backend-cpu の conv2d_backward_resident_parity・conv2d_forward_resident_parity・embedding_forward_parity・gemm_batched_parity・elementwise_broadcast_fast_path。
+   - 時間を測るだけの #[ignore] 診断（conv_backward_wait_diag_tests_4871・conv_bwd_gemm_regblock_diag_tests_4893・ops_batch_strategy_c3_diag_tests・embedding_forward_cpu_path_perf）は対象外。
+4. 経路の証拠（確かめて記録する。必ず現れるとは限らない）。見込みを計測前に固定する:
+   - Metal: #4890 db のホスト f64 縮約（通る）、#4892・#4893 strided GEMM（GPU 内の変化。ホストの標本には出にくい）、#4895 contiguous 共有（通る）、#4896 relu＋マスク＋max 融合（通る）。
+   - Metal: #4894 順伝播の常駐結線は通らない見込み（Metal は conv2d_forward_prefers_resident を上書きせず既定 false。docs/metal-conv-backward-tape-resident-design.md §10）。conv2d_forward_device_tracked が標本に出ないことを事実として記録する。
+   - CPU: #4897 embedding の行コピー（通る）、#4898 col の保持（通る。im2col のフレームが減るか）。
+   - #4889・#4891・#4899 は診断と判断だけで本番経路は不変のため記録しない。
+   - インライン化で関数名が消えたときはモジュールパスのフレームの有無で見る。
+5. 中断条件: ssh 不達・ゲート発火・Spotlight が収まらない（上限 20 分）・テスト失敗・hard 条件（all_finite・pad_row_zero）不成立・最初の step の loss が 2.2082286 と不一致。
+   他ジョブは止めない・kill しない。自分が起動したプロセスと自分の展開先だけを片付ける。
+   層 0 の最後の step の loss（2.2040832）が不一致でも測定は続け、事実として記録する（許容誤差は緩めない）。
+   中断したときは数値を載せず、推定値・合成値で穴を埋めない。
+6. 匿名化: ユーザー名・ホスト名・ホーム配下の絶対パス・内部アドレス・他ユーザー名を伏せ、grep・zgrep で 0 件を確かめる。
+7. 集計: summarize_breakdown_c3_4833.py・aggregate_sample_c3_4833.py report/table（スクリプトは変えない）。
+8. conv 逆伝播の gpu_busy の内訳（#4913 の申し送り）は受入基準にない。conv_backward_wait_diag_tests_4871 が変更なしで動き hard 条件を通るときだけ、RULE を変えずに参考として 1 回取る。動かなければ測らず未計測と書く。
