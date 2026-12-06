@@ -175,3 +175,35 @@ fn cpu_gate_is_off_and_unsupported_inputs_fall_back() {
     let rank3 = Tensor::new(fill(4, 9), &[1, 3, 3]).unwrap();
     assert!(run(&x, &w, &rank3).is_none());
 }
+
+#[test]
+fn resident_dw_db_share_one_readback_without_copy() {
+    let c = &CASES[1];
+    let x = Tensor::new(fill(1, c.x_shape().iter().product()), &c.x_shape()).unwrap();
+    let w = Tensor::new(fill(2, c.w_shape().iter().product()), &c.w_shape()).unwrap();
+    let g = Tensor::new(fill(3, c.g_shape().iter().product()), &c.g_shape()).unwrap();
+    let ops = CpuBackendOps::new();
+    let (_, dw, db) = conv2d_backward_resident_unchecked(&ops, &x, &w, &g, &c.params(), true)
+        .unwrap()
+        .unwrap();
+    let db = db.expect("bias あり");
+    assert_eq!(dw.shape(), &c.w_shape()[..]);
+    assert_eq!(db.shape(), &[c.cout][..]);
+    let dw_ptr = dw.as_slice().unwrap().as_ptr();
+    let db_ptr = db.as_slice().unwrap().as_ptr();
+    assert_eq!(
+        dw_ptr.wrapping_add(dw.numel()),
+        db_ptr,
+        "同一バッファの連続領域"
+    );
+
+    let (_, dw2, db2) = conv2d_backward_resident_unchecked(&ops, &x, &w, &g, &c.params(), false)
+        .unwrap()
+        .unwrap();
+    assert!(db2.is_none());
+    assert_bits(
+        dw2.as_slice().unwrap(),
+        dw.as_slice().unwrap(),
+        "dW bias 有無",
+    );
+}

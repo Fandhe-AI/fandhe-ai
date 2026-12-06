@@ -7,9 +7,13 @@
 //! 2. **Tensor 入口層**（`add`/`mul`/`relu`/`exp`/`tanh`）: `elementwise_out_shape`（NumPy 互換
 //!    ブロードキャスト）で出力 shape を確定し、contiguous ならスライスカーネルへ直行、
 //!    非 contiguous（ブロードキャスト view・transpose 後 view 等）なら strided 反復で読む。
+//!    片方が出力 shape の contiguous、もう片方が右揃えで size 1 軸を broadcast する contiguous
+//!    （channel ごとの bias 等）の形は、内側の連続区間を slice で回す broadcast 高速経路
+//!    （`plan_broadcast`・`run_broadcast`）で処理する。
 //!
 //! # 並列化（rayon）・数値契約（REQ-2・`.claude/rules/coding-rust.md`）
 //!
+//! - broadcast 高速経路も同じ IEEE 演算を同じ引数順で適用する（汎用経路と bit 一致）。
 //! - 要素ごとに独立な map 演算で演算順序が結果に影響しないため、並列化は数値へ影響しない。
 //!   要素数が [`PARALLEL_THRESHOLD`]（保守的な固定値）未満なら逐次へフォールバックする。
 //! - `add`/`mul`/`relu` は libm 非経由。`exp`/`tanh` は `f32::exp`/`f32::tanh`。FMA 契約は適用外。
@@ -468,9 +472,13 @@ fn binary_elementwise(
     a: &Tensor<f32>,
     b: &Tensor<f32>,
     slice_kernel: fn(&[f32], &[f32], &mut [f32]),
-    scalar_kernel: fn(f32, f32) -> f32,
+    scalar_kernel: impl Fn(f32, f32) -> f32 + Copy + Sync,
 ) -> Result<Tensor<f32>, ShapeError> {
     let out_shape = elementwise_out_shape(a.shape(), b.shape())?;
+    if let Some(plan) = plan_broadcast(a, b, &out_shape) {
+        let out = run_broadcast(&plan, scalar_kernel);
+        return Tensor::new(out, &out_shape);
+    }
     let ba = a.broadcast_to(&out_shape)?;
     let bb = b.broadcast_to(&out_shape)?;
 
@@ -526,6 +534,173 @@ fn binary_elementwise(
         increment_index(&mut index, &out_shape);
     }
     Tensor::new(out, &out_shape)
+}
+
+/// broadcast 高速経路を使う区間長の下限。これ未満は短い slice 反復の起動コストが勝つため汎用経路へ。
+const MIN_RUN: usize = 16;
+
+/// 並列時の 1 タスクあたりの最小要素数。
+const TASK_ELEMS: usize = 4096;
+
+/// broadcast 高速経路の実行計画。
+///
+/// 出力は `groups` 個の連続区間（長さ `run`）に分かれ、区間 `g` の小オペランド側の
+/// 先頭オフセットは外側軸の添字から `small_strides` で求める。
+struct BroadcastPlan<'a> {
+    big: &'a [f32],
+    small: &'a [f32],
+    big_is_left: bool,
+    /// true: 区間内で小オペランドは定数（`small[off]`）。false: 連続行（`small[off..off+run]`）。
+    constant_run: bool,
+    run: usize,
+    groups: usize,
+    outer_shape: Vec<usize>,
+    /// 外側軸ごとの小オペランドの stride（size 1 軸は 0）。
+    small_strides: Vec<usize>,
+}
+
+/// 高速経路に入れる形かを判定する。入れなければ `None`（汎用経路へ）。
+///
+/// 条件: 一方が出力 shape と同形の contiguous、他方が右揃えで各軸が出力と同値か 1 の contiguous、
+/// かつ末尾の連続区間が [`MIN_RUN`] 以上。
+fn plan_broadcast<'a>(
+    a: &'a Tensor<f32>,
+    b: &'a Tensor<f32>,
+    out_shape: &[usize],
+) -> Option<BroadcastPlan<'a>> {
+    let numel = out_shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
+    if numel == 0 {
+        return None;
+    }
+    let a_full = a.shape() == out_shape;
+    let b_full = b.shape() == out_shape;
+    if a_full == b_full {
+        return None;
+    }
+    let (big, small, big_is_left) = if a_full { (a, b, true) } else { (b, a, false) };
+    let (big_s, small_s) = (big.as_slice()?, small.as_slice()?);
+    let rank = out_shape.len();
+    let pad = rank.checked_sub(small.shape().len())?;
+    let mut p = vec![1usize; rank];
+    p[pad..].copy_from_slice(small.shape());
+    if p.iter().zip(out_shape).any(|(&q, &o)| q != o && q != 1) {
+        return None;
+    }
+
+    let trailing = |pred: &dyn Fn(usize) -> bool| -> usize {
+        (0..rank).rev().take_while(|&i| pred(i)).count()
+    };
+    let t_const = trailing(&|i| p[i] == 1);
+    let t_row = trailing(&|i| p[i] == out_shape[i]);
+    let run_of = |t: usize| out_shape[rank - t..].iter().product::<usize>();
+    let (run_a, run_b) = (run_of(t_const), run_of(t_row));
+    let (constant_run, t, run) = if run_a >= run_b {
+        (true, t_const, run_a)
+    } else {
+        (false, t_row, run_b)
+    };
+    if run < MIN_RUN {
+        return None;
+    }
+
+    let outer = rank - t;
+    let mut strides = vec![0usize; rank];
+    let mut acc = 1usize;
+    for i in (0..rank).rev() {
+        strides[i] = if p[i] == 1 { 0 } else { acc };
+        acc = acc.checked_mul(p[i])?;
+    }
+    if small_s.len() != acc || big_s.len() != numel {
+        return None;
+    }
+    Some(BroadcastPlan {
+        big: big_s,
+        small: small_s,
+        big_is_left,
+        constant_run,
+        run,
+        groups: numel / run,
+        outer_shape: out_shape[..outer].to_vec(),
+        small_strides: strides[..outer].to_vec(),
+    })
+}
+
+/// `plan` を実行する。区間単位に分けて rayon 並列化する（要素独立のため数値に影響しない）。
+fn run_broadcast(plan: &BroadcastPlan<'_>, f: impl Fn(f32, f32) -> f32 + Copy + Sync) -> Vec<f32> {
+    let numel = plan.run * plan.groups;
+    let mut out = fandhe_ai_tensor_core::alloc::take_zeroed_f32(numel);
+    let groups_per_task = if numel < PARALLEL_THRESHOLD {
+        plan.groups
+    } else {
+        TASK_ELEMS.div_ceil(plan.run).max(1)
+    };
+    let chunk = groups_per_task * plan.run;
+    let work = |(task, (o, x)): (usize, (&mut [f32], &[f32]))| {
+        let first = task * groups_per_task;
+        for (k, (o, x)) in o
+            .chunks_exact_mut(plan.run)
+            .zip(x.chunks_exact(plan.run))
+            .enumerate()
+        {
+            let off = small_offset(plan, first + k);
+            apply_run(plan, f, o, x, off);
+        }
+    };
+    if numel < PARALLEL_THRESHOLD {
+        work((0, (&mut out[..], plan.big)));
+    } else {
+        out.par_chunks_mut(chunk)
+            .zip(plan.big.par_chunks(chunk))
+            .enumerate()
+            .for_each(work);
+    }
+    out
+}
+
+/// グループ番号 `g` に対応する小オペランドの先頭オフセット。
+fn small_offset(plan: &BroadcastPlan<'_>, mut g: usize) -> usize {
+    let mut off = 0;
+    for (&dim, &st) in plan.outer_shape.iter().zip(&plan.small_strides).rev() {
+        off += (g % dim) * st;
+        g /= dim;
+    }
+    off
+}
+
+/// 1 区間分の演算。引数順（big が左か右か）を汎用経路と一致させる。
+#[inline]
+fn apply_run(
+    plan: &BroadcastPlan<'_>,
+    f: impl Fn(f32, f32) -> f32,
+    o: &mut [f32],
+    x: &[f32],
+    off: usize,
+) {
+    if plan.constant_run {
+        let s = plan.small[off];
+        if plan.big_is_left {
+            for (o, &x) in o.iter_mut().zip(x) {
+                *o = f(x, s);
+            }
+        } else {
+            for (o, &x) in o.iter_mut().zip(x) {
+                *o = f(s, x);
+            }
+        }
+    } else {
+        let row = &plan.small[off..off + plan.run];
+        if plan.big_is_left {
+            for ((o, &x), &s) in o.iter_mut().zip(x).zip(row) {
+                *o = f(x, s);
+            }
+        } else {
+            for ((o, &x), &s) in o.iter_mut().zip(x).zip(row) {
+                *o = f(s, x);
+            }
+        }
+    }
 }
 
 /// 単項 elementwise 演算（活性化）の Tensor 入口共通処理。shape は不変。
