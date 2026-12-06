@@ -34,8 +34,9 @@ use fandhe_ai_tensor_core::{
 use crate::batch_norm;
 use crate::gemm_blis::prepack::{PrepackSource, RESIDENT_W_PREPACK_ENABLED};
 use crate::gemm_blis::{
-    gemm_blis_bias_act_parallel, gemm_blis_bias_act_parallel_prepacked, gemm_blis_parallel,
-    gemm_blis_parallel_nt, gemm_blis_parallel_tn,
+    GemmTranspose, batch_parallel_serial_eligible, gemm_blis_bias_act_parallel,
+    gemm_blis_bias_act_parallel_prepacked, gemm_blis_parallel, gemm_blis_parallel_nt,
+    gemm_blis_parallel_tn, gemm_blis_serial_with_transpose,
 };
 use crate::kl_div;
 use crate::layer_norm;
@@ -349,14 +350,64 @@ impl BatchedOperand {
     }
 }
 
+/// バッチ GEMM の並列化方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchGemmStrategy {
+    /// バッチを直列に回し、各 GEMM を内部の 2D 分配で並列化する（従来経路）。
+    PerGemmParallel,
+    /// バッチ方向を rayon で分け、各 GEMM は直列で計算する。
+    BatchParallel,
+}
+
+/// バッチ並列へ切り替える 1 GEMM の仕事量 `m*n*k` の上限（2^24。C3 の 128x448x256 を含む）。
+/// x86_64 掃引で 256^3 以下は概ね 1.3 倍以上速く、512^3 は B>=16 で 1 倍前後のため除外する。
+const BATCH_PARALLEL_MAX_MNK: usize = 1 << 24;
+
+/// 経路選択（純関数）。バッチ数がワーカー数以上で 1 GEMM が小さい形だけバッチ並列にする。
+/// K 方向の縮約順はどちらも同じで、変わるのは M・N の分け方だけ。
+fn choose_batch_strategy(
+    batch_len: usize,
+    (m, k, n): (usize, usize, usize),
+    num_threads: usize,
+    transposes: (bool, bool),
+) -> BatchGemmStrategy {
+    let work = m.saturating_mul(n).saturating_mul(k);
+    let transpose = match transposes {
+        (false, false) => GemmTranspose::Nn,
+        (true, false) => GemmTranspose::Tn,
+        (false, true) => GemmTranspose::Nt,
+        (true, true) => return BatchGemmStrategy::PerGemmParallel,
+    };
+    if batch_len >= num_threads.max(2)
+        && work <= BATCH_PARALLEL_MAX_MNK
+        && batch_parallel_serial_eligible(m, n, k, transpose)
+    {
+        BatchGemmStrategy::BatchParallel
+    } else {
+        BatchGemmStrategy::PerGemmParallel
+    }
+}
+
 /// `a`・`b`（batch 軸は出力 batch 軸へ broadcast 可）の各バッチを `out`（ゼロ初期化済み・`B*m*n`）へ書く。
 /// broadcast と転置 view は実体化せず NN／NT／TN を選ぶ。TT と一般 stride は従来どおり実体化する。
 fn gemm_batched_into(
     a: &Tensor<f32>,
     b: &Tensor<f32>,
     batch_shape: &[usize],
+    shape: (usize, usize, usize),
+    out: &mut [f32],
+) -> Result<(), BackendError> {
+    gemm_batched_into_with_strategy(a, b, batch_shape, shape, out, None)
+}
+
+/// [`gemm_batched_into`] の本体。`forced` が `Some` なら経路選択を上書きする（テスト・計測用）。
+fn gemm_batched_into_with_strategy(
+    a: &Tensor<f32>,
+    b: &Tensor<f32>,
+    batch_shape: &[usize],
     (m, k, n): (usize, usize, usize),
     out: &mut [f32],
+    forced: Option<BatchGemmStrategy>,
 ) -> Result<(), BackendError> {
     let batch_len: usize = batch_shape.iter().product();
     let mut av = match BatchedOperand::view(a, batch_shape, m, k) {
@@ -372,6 +423,36 @@ fn gemm_batched_into(
     }
     let mn = m * n;
     let fail = |what: &str| gemm_contiguity_fail_safe(format!("gemm_batched: {what} out of range"));
+    let transpose = match (av.transposed, bv.transposed) {
+        (false, false) => GemmTranspose::Nn,
+        (true, false) => GemmTranspose::Tn,
+        (false, true) => GemmTranspose::Nt,
+        (true, true) => return Err(fail("TT")),
+    };
+    let strategy = forced.unwrap_or_else(|| {
+        choose_batch_strategy(
+            batch_len,
+            (m, k, n),
+            crate::thread_limit::effective_num_threads(rayon::current_num_threads()),
+            (av.transposed, bv.transposed),
+        )
+    });
+    if strategy == BatchGemmStrategy::BatchParallel && mn > 0 && batch_len > 0 {
+        use rayon::prelude::*;
+        let (av, bv) = (&av, &bv);
+        return crate::gb10_affinity::with_gb10_affinity_if_applicable(m, n, k, || {
+            out.par_chunks_mut(mn).enumerate().try_for_each(|(i, dst)| {
+                let a_i = av
+                    .matrix(i, batch_shape, m * k)
+                    .ok_or_else(|| fail("lhs"))?;
+                let b_i = bv
+                    .matrix(i, batch_shape, k * n)
+                    .ok_or_else(|| fail("rhs"))?;
+                gemm_blis_serial_with_transpose(a_i, b_i, dst, m, n, k, transpose)
+                    .map_err(|e| BackendError::KernelLaunchFailed(e.to_string()))
+            })
+        });
+    }
     for i in 0..batch_len {
         let a_i = av
             .matrix(i, batch_shape, m * k)
@@ -380,11 +461,10 @@ fn gemm_batched_into(
             .matrix(i, batch_shape, k * n)
             .ok_or_else(|| fail("rhs"))?;
         let dst = &mut out[i * mn..(i + 1) * mn];
-        let r = match (av.transposed, bv.transposed) {
-            (false, false) => gemm_blis_parallel(a_i, b_i, dst, m, n, k),
-            (true, false) => gemm_blis_parallel_tn(a_i, b_i, dst, m, n, k),
-            (false, true) => gemm_blis_parallel_nt(a_i, b_i, dst, m, n, k),
-            (true, true) => return Err(fail("TT")),
+        let r = match transpose {
+            GemmTranspose::Nn => gemm_blis_parallel(a_i, b_i, dst, m, n, k),
+            GemmTranspose::Tn => gemm_blis_parallel_tn(a_i, b_i, dst, m, n, k),
+            GemmTranspose::Nt => gemm_blis_parallel_nt(a_i, b_i, dst, m, n, k),
         };
         r.map_err(|e| BackendError::KernelLaunchFailed(e.to_string()))?;
     }
@@ -5964,5 +6044,211 @@ mod synchronize_device_tests_3254 {
     #[test]
     fn cpu_synchronize_device_is_ok() {
         assert!(CpuBackendOps::new().synchronize_device().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod batch_strategy_tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// 本番 SME が選ばれる形（256^3 等）は、SME 有効機で直列化せず並列経路へ戻る。
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn serial_ineligible_when_production_sme_selected() {
+        for t in [GemmTranspose::Nn, GemmTranspose::Tn, GemmTranspose::Nt] {
+            let sme = crate::gemm_blis::sme_kernel_selected_for_shape(256, 256, 256);
+            assert_eq!(batch_parallel_serial_eligible(256, 256, 256, t), !sme);
+        }
+    }
+
+    fn filled(shape: &[usize], seed: usize) -> Tensor<f32> {
+        let n: usize = shape.iter().product();
+        Tensor::new(
+            (0..n)
+                .map(|i| (((i * 31 + seed) % 97) as f32) * 0.013 - 0.6)
+                .collect(),
+            shape,
+        )
+        .unwrap()
+    }
+
+    /// 両戦略を強制して全要素 bit 一致を確認する。`ta`/`tb` は転置 view 入力にする。
+    fn check(batch: usize, m: usize, k: usize, n: usize, ta: bool, tb: bool, bcast_b: bool) {
+        let a = if ta {
+            filled(&[batch, k, m], 1).transpose(1, 2).unwrap()
+        } else {
+            filled(&[batch, m, k], 1)
+        };
+        let b = if bcast_b {
+            filled(&[1, k, n], 2)
+        } else if tb {
+            filled(&[batch, n, k], 2).transpose(1, 2).unwrap()
+        } else {
+            filled(&[batch, k, n], 2)
+        };
+        let run = |s| {
+            let mut out = vec![0.0f32; batch * m * n];
+            gemm_batched_into_with_strategy(&a, &b, &[batch], (m, k, n), &mut out, Some(s))
+                .unwrap();
+            out
+        };
+        let x = run(BatchGemmStrategy::PerGemmParallel);
+        let y = run(BatchGemmStrategy::BatchParallel);
+        assert!(
+            x.iter().zip(&y).all(|(p, q)| p.to_bits() == q.to_bits()),
+            "mismatch b={batch} m={m} k={k} n={n} ta={ta} tb={tb}"
+        );
+    }
+
+    #[test]
+    fn strategies_are_bit_identical() {
+        for (batch, m, k, n) in [
+            (64, 128, 192, 256),
+            (64, 128, 320, 256),
+            (64, 128, 448, 256),
+            (1, 33, 17, 29),
+            (2, 64, 40, 48),
+            (5, 127, 191, 255),
+            (7, 1, 50, 33),
+            (7, 20, 50, 1),
+            (9, 64, 31, 64),
+        ] {
+            for (ta, tb) in [(false, false), (true, false), (false, true)] {
+                check(batch, m, k, n, ta, tb, false);
+            }
+            check(batch, m, k, n, false, false, true);
+        }
+    }
+
+    #[test]
+    fn strategies_are_bit_identical_across_pool_sizes() {
+        for threads in [1usize, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                check(16, 61, 70, 45, false, false, false);
+                check(16, 61, 70, 45, true, false, false);
+                check(16, 61, 70, 45, false, true, false);
+            });
+        }
+    }
+
+    #[test]
+    fn empty_inputs_do_not_panic() {
+        let a = filled(&[0, 4, 3], 1);
+        let b = filled(&[0, 3, 5], 2);
+        let mut out: Vec<f32> = Vec::new();
+        gemm_batched_into_with_strategy(
+            &a,
+            &b,
+            &[0],
+            (4, 3, 5),
+            &mut out,
+            Some(BatchGemmStrategy::BatchParallel),
+        )
+        .unwrap();
+        let a = filled(&[3, 0, 3], 1);
+        let b = filled(&[3, 3, 5], 2);
+        let mut out: Vec<f32> = Vec::new();
+        gemm_batched_into_with_strategy(
+            &a,
+            &b,
+            &[3],
+            (0, 3, 5),
+            &mut out,
+            Some(BatchGemmStrategy::BatchParallel),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn choose_strategy_boundaries() {
+        use BatchGemmStrategy::*;
+        let nn = (false, false);
+        assert_eq!(choose_batch_strategy(1, (8, 8, 8), 1, nn), PerGemmParallel);
+        assert_eq!(choose_batch_strategy(2, (8, 8, 8), 1, nn), BatchParallel);
+        assert_eq!(choose_batch_strategy(7, (8, 8, 8), 8, nn), PerGemmParallel);
+        assert_eq!(choose_batch_strategy(8, (8, 8, 8), 8, nn), BatchParallel);
+        let big = (1024, 1024, 1024);
+        assert_eq!(choose_batch_strategy(64, big, 8, nn), PerGemmParallel);
+        assert_eq!(
+            choose_batch_strategy(64, (8, 8, 8), 8, (true, true)),
+            PerGemmParallel
+        );
+    }
+
+    /// 掃引計測器。`--release --ignored --nocapture` で手動実行する。
+    #[test]
+    #[ignore = "計測器"]
+    fn sweep_batch_strategy() {
+        let med = |mut f: Box<dyn FnMut()>| {
+            f();
+            let mut v: Vec<f64> = (0..5)
+                .map(|_| {
+                    let t = Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[2]
+        };
+        let shapes = [
+            (128, 192, 256),
+            (128, 320, 256),
+            (128, 448, 256),
+            (64, 64, 64),
+            (128, 256, 256),
+            (256, 256, 256),
+            (512, 512, 512),
+        ];
+        for batch in [2usize, 4, 8, 16, 64, 256] {
+            for &(m, k, n) in &shapes {
+                for (ta, tb) in [(false, false), (true, false), (false, true)] {
+                    let a = if ta {
+                        filled(&[batch, k, m], 1).transpose(1, 2).unwrap()
+                    } else {
+                        filled(&[batch, m, k], 1)
+                    };
+                    let b = if tb {
+                        filled(&[batch, n, k], 2).transpose(1, 2).unwrap()
+                    } else {
+                        filled(&[batch, k, n], 2)
+                    };
+                    let mut t = [0.0f64; 2];
+                    for (j, s) in [
+                        BatchGemmStrategy::PerGemmParallel,
+                        BatchGemmStrategy::BatchParallel,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let (a, b) = (a.clone(), b.clone());
+                        let mut out = vec![0.0f32; batch * m * n];
+                        t[j] = med(Box::new(move || {
+                            out.iter_mut().for_each(|x| *x = 0.0);
+                            gemm_batched_into_with_strategy(
+                                &a,
+                                &b,
+                                &[batch],
+                                (m, k, n),
+                                &mut out,
+                                Some(s),
+                            )
+                            .unwrap();
+                        }));
+                    }
+                    println!(
+                        "B={batch} m={m} k={k} n={n} ta={ta} tb={tb} per_gemm={:.3}ms batch_par={:.3}ms ratio={:.2}",
+                        t[0],
+                        t[1],
+                        t[0] / t[1]
+                    );
+                }
+            }
+        }
     }
 }

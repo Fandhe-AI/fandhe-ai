@@ -344,6 +344,54 @@ pub fn gemm_blis(
     dispatch_region(a, b, c, n, k, 0..m, default_blocks(), GemmTranspose::Nn)
 }
 
+/// rayon を呼ばない単一スレッドの GEMM（転置格納指定つき）。バッチ方向並列のワーカー内から呼ぶ。
+///
+/// 並列版と同じ `dispatch_region`・マイクロカーネル・K 方向縮約順を使うため結果は bit 一致する
+/// （`m == 1` の行ベクトル分岐も並列版と同じ）。
+pub(crate) fn gemm_blis_serial_with_transpose(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    transpose: GemmTranspose,
+) -> Result<(), GemmError> {
+    validate_dims(a, b, c, m, n, k)?;
+    if n == 0 {
+        return Ok(());
+    }
+    if m == 1 {
+        match transpose {
+            GemmTranspose::Nn | GemmTranspose::Tn => gemm_row_vector(a, b, c, n),
+            GemmTranspose::Nt => gemm_row_vector_nt(a, b, c, k),
+        }
+        return Ok(());
+    }
+    dispatch_region(a, b, c, n, k, 0..m, default_blocks(), transpose)
+}
+
+/// バッチ方向並列で直列版を使ってよい形か。並列版が SME を選ぶ形（本番 SME 経路
+/// `sme_kernel_for_shape`〈m,n>=256 かつ k>=64〉と m=64 専用経路）は、直列版が NEON に
+/// なりカーネルが変わるため除外し、従来の並列経路へ戻す。
+pub(crate) fn batch_parallel_serial_eligible(
+    m: usize,
+    n: usize,
+    k: usize,
+    transpose: GemmTranspose,
+) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        sme_kernel_for_shape(m, n, k).is_none()
+            && thin_m64_kernel_for_shape(thin_m64_gate_enabled(), m, n, k, transpose).is_none()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (m, n, k, transpose);
+        true
+    }
+}
+
 /// `gemm_blis` を `rayon` で行パネル並列化した版。
 ///
 /// C を行方向にパネル分割し、各パネルを独立スレッドで `gemm_blis_region`
@@ -3210,6 +3258,12 @@ fn sme_kernel_for_shape(m_total: usize, n: usize, k: usize) -> Option<microkerne
     } else {
         None
     }
+}
+
+/// 形状が本番 SME 経路を選ぶか（テスト用の読み出し口）。
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn sme_kernel_selected_for_shape(m: usize, n: usize, k: usize) -> bool {
+    sme_kernel_for_shape(m, n, k).is_some()
 }
 
 /// 本番 SME ゲート [`SME_PRODUCTION_ENABLED`] の現在値を返す診断用の読み出し口（イシュー #4151）。

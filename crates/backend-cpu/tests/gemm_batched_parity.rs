@@ -369,3 +369,27 @@ fn gemm_batched_conv_shaped_operands_are_bit_exact() {
     let narrowed = wide.narrow(2, 1, k).unwrap();
     assert_batched_matches_per_batch(&w_b, &narrowed, n * g, "narrow");
 }
+
+/// C3 の conv1d 形（B=64・M=128・K∈{192,320,448}・N=256。バッチ並列経路が選ばれる形）が、
+/// バッチをほどいた 2 次元 `gemm` と bit 一致する（順伝播 NN・dw 相当 NT・dcol 相当 TN）。
+#[test]
+fn gemm_batched_c3_shapes_are_bit_exact() {
+    let (b, m, n) = (64usize, 128usize, 256usize);
+    for k in [192usize, 320, 448] {
+        let w = tensor(random_matrix(11 + k as u64, m * k), &[1, m, k]);
+        let col = tensor(random_matrix(12 + k as u64, b * k * n), &[b, k, n]);
+        assert_batched_matches_per_batch(
+            &w.broadcast_to(&[b, m, k]).unwrap(),
+            &col,
+            b,
+            &format!("fwd k={k}"),
+        );
+
+        let g = tensor(random_matrix(13 + k as u64, b * m * n), &[b, m, n]);
+        let colt = col.transpose(1, 2).unwrap();
+        assert_batched_matches_per_batch(&g, &colt, b, &format!("dw(NT) k={k}"));
+
+        let wt = w.transpose(1, 2).unwrap().broadcast_to(&[b, k, m]).unwrap();
+        assert_batched_matches_per_batch(&wt, &g, b, &format!("dcol(TN) k={k}"));
+    }
+}
