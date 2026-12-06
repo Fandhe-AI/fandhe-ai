@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod common;
+#[path = "common/fixture_paths.rs"]
+mod fixture_paths;
 
 use common::temp_dir::TempDirGuard;
 
@@ -60,29 +62,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             std::fs::copy(&src_path, &dst_path).expect("ファイルコピーに失敗");
         }
     }
-}
-
-/// `feature_addition_loop_completion_task_3_3c.rs::rewrite_path_deps_to_absolute`
-/// と同一ロジック（コピー先で相対深度が保たれないための絶対パス書き換え）。
-fn rewrite_path_deps_to_absolute(sandbox: &Path) {
-    let cargo_toml = sandbox.join("Cargo.toml");
-    let content = std::fs::read_to_string(&cargo_toml).expect("sandbox Cargo.toml 読み取りに失敗");
-    let tensor_core_abs = repo_root().join("crates/tensor-core");
-    let autodiff_abs = repo_root().join("crates/autodiff");
-    let rewritten = content
-        .replace(
-            r#"path = "../../../../../tensor-core""#,
-            &format!(r#"path = "{}""#, tensor_core_abs.display()),
-        )
-        .replace(
-            r#"path = "../../../../../autodiff""#,
-            &format!(r#"path = "{}""#, autodiff_abs.display()),
-        );
-    assert_ne!(
-        rewritten, content,
-        "path 依存の書き換えが 1 件も適用されなかった（fixture Cargo.toml の記法が変わっていないか確認）"
-    );
-    std::fs::write(&cargo_toml, rewritten).expect("sandbox Cargo.toml 書き換えに失敗");
 }
 
 /// `feature_addition_loop_completion_task_3_3c.rs::sandboxed_git_command` と
@@ -145,7 +124,7 @@ fn build_sandbox(name: &str) -> (TempDirGuard, PathBuf, String) {
     let sandbox = guard.path().to_path_buf();
     let fixture_src = repo_root().join("crates/self-repair").join(FIXTURE_REL);
     copy_dir_recursive(&fixture_src, &sandbox);
-    rewrite_path_deps_to_absolute(&sandbox);
+    fixture_paths::rewrite_path_deps_to_absolute(&sandbox, &repo_root());
     let baseline_commit = git_init_baseline(&sandbox);
     (guard, sandbox, baseline_commit)
 }
@@ -185,8 +164,8 @@ const MOD_TESTS_MARKER: &str = "#[cfg(test)]\nmod tests {";
 /// `cargo test --release`〈`CargoVerificationGate` の test ゲート〉が失敗する）。
 fn leaky_relu_candidate_content(baseline: &str) -> String {
     let with_import = baseline.replacen(
-        "use fandhe_ai_autodiff::Var;\nuse fandhe_ai_autodiff::nn::activation::{Relu, Sigmoid};\n",
-        "use fandhe_ai_autodiff::Tape;\nuse fandhe_ai_autodiff::Var;\nuse fandhe_ai_autodiff::nn::activation::{Relu, Sigmoid};\nuse fandhe_ai_tensor_core::Tensor;\n",
+        "use autodiff::Var;\nuse autodiff::nn::activation::{Relu, Sigmoid};\n",
+        "use autodiff::Tape;\nuse autodiff::Var;\nuse autodiff::nn::activation::{Relu, Sigmoid};\nuse tensor_core::Tensor;\n",
         1,
     );
     assert_ne!(

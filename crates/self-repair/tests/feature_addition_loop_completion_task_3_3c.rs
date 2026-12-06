@@ -25,6 +25,8 @@ use std::process::Command;
 use std::time::Instant;
 
 mod common;
+#[path = "common/fixture_paths.rs"]
+mod fixture_paths;
 #[path = "common/temp_file.rs"]
 mod temp_file;
 
@@ -69,8 +71,8 @@ fn candidate_content(leaky_relu_fn: &str) -> String {
     .expect("baseline fixture ファイルは実在する");
 
     let with_import = baseline.replacen(
-        "use fandhe_ai_autodiff::Var;\nuse fandhe_ai_autodiff::nn::activation::{Relu, Sigmoid};\n",
-        "use fandhe_ai_autodiff::Tape;\nuse fandhe_ai_autodiff::Var;\nuse fandhe_ai_autodiff::nn::activation::{Relu, Sigmoid};\nuse fandhe_ai_tensor_core::Tensor;\n",
+        "use autodiff::Var;\nuse autodiff::nn::activation::{Relu, Sigmoid};\n",
+        "use autodiff::Tape;\nuse autodiff::Var;\nuse autodiff::nn::activation::{Relu, Sigmoid};\nuse tensor_core::Tensor;\n",
         1,
     );
     assert_ne!(
@@ -180,30 +182,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             std::fs::copy(&src_path, &dst_path).expect("ファイルコピーに失敗");
         }
     }
-}
-
-/// sandbox の `Cargo.toml` が持つ `tensor-core`/`autodiff` への相対 path 依存
-/// （`../../../../../tensor-core` 等）を、コピー先では深度が保たれないため
-/// 絶対パスへ書き換える。
-fn rewrite_path_deps_to_absolute(sandbox: &Path) {
-    let cargo_toml = sandbox.join("Cargo.toml");
-    let content = std::fs::read_to_string(&cargo_toml).expect("sandbox Cargo.toml 読み取りに失敗");
-    let tensor_core_abs = repo_root().join("crates/tensor-core");
-    let autodiff_abs = repo_root().join("crates/autodiff");
-    let rewritten = content
-        .replace(
-            r#"path = "../../../../../tensor-core""#,
-            &format!(r#"path = "{}""#, tensor_core_abs.display()),
-        )
-        .replace(
-            r#"path = "../../../../../autodiff""#,
-            &format!(r#"path = "{}""#, autodiff_abs.display()),
-        );
-    assert_ne!(
-        rewritten, content,
-        "path 依存の書き換えが 1 件も適用されなかった（fixture Cargo.toml の記法が変わっていないか確認）"
-    );
-    std::fs::write(&cargo_toml, rewritten).expect("sandbox Cargo.toml 書き換えに失敗");
 }
 
 /// sandbox 内でのみ完結する `git` コマンドを構築する。
@@ -400,7 +378,7 @@ fn feature_addition_loop_reaches_adopted_with_measured_evidence() {
     let sandbox_guard = TempDirGuard::new("feature-addition-sandbox");
     let sandbox = sandbox_guard.path().to_path_buf();
     copy_dir_recursive(&fixture_src, &sandbox);
-    rewrite_path_deps_to_absolute(&sandbox);
+    fixture_paths::rewrite_path_deps_to_absolute(&sandbox, &repo_root());
     git_init_baseline(&sandbox);
 
     // --- 候補列（#140 承認済み題材）を `--candidates` JSON へ書き出す ---
