@@ -253,9 +253,39 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
 - ホスト: 検査・分割は `gemm_batch_model.rs`（Linux で単体テスト）。`MetalGemm::encode_strided_batched_prepared_tracked` が先頭と末尾のバッチの両方で範囲検査し、C の領域の重なり・`u32` 超過は encode 前に拒否する。プラン（`ConvBackwardWeightPlan::dw_batch`・`ConvBackwardInputPlan::batch`）が `None`（検査不可）のときは従来の `(n, g)` ごとの経路へ落ちる。
 - 数値契約: tolerance・baseline・判定式・soft-f64 縮約は不変。
 - 未検証: Mac 実機での bit 一致（`gemm_strided_batched_real_device_tests_4892`・既存の `conv2d_backward_resident_real_device`）と、dW・dX GEMM の GPU 時間の変化の実測は未実施。実測は事前登録規則を先にコミットしてから行う。
-- 申し送り: #4893（`gemm_tiled_bias_act` のレジスタブロッキング）の変更は、本カーネルには自動では波及しない。同じ変更が要る。
+- 申し送り: #4893（`gemm_tiled_bias_act` のレジスタブロッキング）の変更は、本カーネルには自動では波及しない。同じ変更が要る。（解消: §11 でバッチ版に別カーネルとして適用済み）
 
-## 11. db のホスト移設（#4890）
+## 11. バッチ GEMM のレジスタブロッキング（#4893）
+
+§10 の `gemm_tiled_strided_batched`（16×16 タイル・1 スレッド 1 出力）は共有メモリ値の再利用が 1 回きりでメモリ律速だった。1 スレッドが `R×R` 出力を持つ版（`gemm_tiled_strided_batched_rb2`＝32×32 タイル、`_rb4`＝64×64 タイル）を追加した。
+
+### 数値契約
+- 出力ごとに独立の累積子（0 初期化）へ、K を TILE=16 幅で `fma(a, b, acc)` を kk 昇順に積む。旧カーネルと各出力の FMA 列が同一で bit 一致する。変えたのは出力の割り当て（`row0 + lid + 16*i` のストライド配置）と協調ロードの担当だけ。
+- パディング・範囲外は A・B の両方を 0 埋めし、ストアは `row < m && col < n` だけ（REQ-8）。split-K・simdgroup MMA・fast-math は使わない。tolerance・baseline・判定式は不変。
+- タイル原点・offset は `size_t`。`m`・`n` が `u32::MAX - (タイル辺 - 1)` を超える形状は旧カーネルへ戻す（`guard_kernel_for_shape`）。
+- `gemm_tiled_bias_act`（linear 系など他経路）と旧バッチカーネルは変更していない（A/B と戻し先のため）。
+
+### 実測（Mac mini・Apple M4 のみ。規則は `docs/perf/logs/conv-bwd-gemm-regblock-4893/RULE.txt` を計測前に固定）
+GPU 時間（`GPUEndTime - GPUStartTime`）の 5 round の中央値。C3 形（N=64）。出力は全反復で T と bit 一致。
+
+| GEMM | k | T (µs) | R2 (µs) | R4 (µs) | R2/T | R4/T |
+|---|---|---|---|---|---|---|
+| dW | 3 | 2736 | 1130 | 809 | 0.413 | 0.296 |
+| dW | 5 | 3408 | 1868 | 1326 | 0.548 | 0.389 |
+| dW | 7 | 4749 | 2630 | 1852 | 0.554 | 0.390 |
+| dX | 3 | 2091 | 1149 | 763 | 0.549 | 0.365 |
+| dX | 5 | 3478 | 1919 | 1296 | 0.552 | 0.373 |
+| dX | 7 | 4849 | 2672 | 1760 | 0.551 | 0.363 |
+
+### 採否と戻す条件
+- RULE（5% 以上の短縮・k=3/5/7 全形状）を R4 が dW・dX とも満たしたため、既定を `RegBlock4x4` にした（`select_strided_batched_kernel`）。
+- 未計測の小さい形状では旧カーネルへ戻す: `m < 64` または `n < 64` は `Tiled16`。別の形状で R4 が劣化したら、選択関数の条件へ追加して戻す（旧カーネルは残してある）。
+
+### 限界
+- 1 機体（Mac mini）の孤立実行。M4 Max は測らない。C3 全体の step 時間への寄与は別途（#4900）。
+- `gemm_tiled_bias_act` 本体のレジスタブロッキング化は未着手（本変更の対象外）。
+
+## 12. db のホスト移設（#4890）
 
 - 変更: 常駐経路は weight 部品を `(0, None)` で呼び、db を GPU に積まない（転置 im2col(g) と縮約カーネルの db 側が消える）。db は token 確認後に上流勾配から `bias_grad_channels_f64`（`(n, p)` 昇順の f64 逐次和・最後に 1 回 `f32`）で作る。
 - 数値契約: tolerance・baseline・soft-f64 の bit 一致契約は不変。合成経路と同じ核なので CPU tape と bit 一致し、従来の GPU 縮約とも bit 一致する（NaN はクラス一致）。

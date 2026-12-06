@@ -159,6 +159,72 @@ pub fn batch_chunks(count: usize, max: usize) -> Vec<(usize, usize)> {
     v
 }
 
+/// 1 dispatch のバッチ GEMM カーネルの種類（イシュー #4893）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StridedBatchedKernel {
+    /// `gemm_tiled_strided_batched`（16×16 タイル・1 スレッド 1 出力）。
+    Tiled16,
+    /// `gemm_tiled_strided_batched_rb2`（32×32 タイル・1 スレッド 2×2 出力）。
+    RegBlock2x2,
+    /// `gemm_tiled_strided_batched_rb4`（64×64 タイル・1 スレッド 4×4 出力）。
+    RegBlock4x4,
+}
+
+impl StridedBatchedKernel {
+    /// 出力タイルの 1 辺（threadgroup は常に 16×16）。
+    pub const fn tile_side(self) -> usize {
+        match self {
+            Self::Tiled16 => 16,
+            Self::RegBlock2x2 => 32,
+            Self::RegBlock4x4 => 64,
+        }
+    }
+
+    /// MSL のカーネル関数名。
+    pub const fn function_name(self) -> &'static str {
+        match self {
+            Self::Tiled16 => "gemm_tiled_strided_batched",
+            Self::RegBlock2x2 => "gemm_tiled_strided_batched_rb2",
+            Self::RegBlock4x4 => "gemm_tiled_strided_batched_rb4",
+        }
+    }
+}
+
+/// 既定のカーネル選択。実測（#4893。`docs/perf/logs/conv-bwd-gemm-regblock-4893/`）で採用した条件だけを置く。
+/// - `m >= 64 && n >= 64`: `RegBlock4x4`（C3 形の dW・dX で k=3/5/7 の全部が従来比 約 60〜70% 減）。
+/// - それ以外（出力が 64 に満たず未計測・タイル端の無駄が増える形）: `Tiled16`。
+pub fn select_strided_batched_kernel(m: usize, n: usize, _k: usize) -> StridedBatchedKernel {
+    if m >= 64 && n >= 64 {
+        StridedBatchedKernel::RegBlock4x4
+    } else {
+        StridedBatchedKernel::Tiled16
+    }
+}
+
+/// タイル原点（`tgid * tile_side`）が `u32` を超えうる形状では旧カーネルへ戻す。
+pub fn guard_kernel_for_shape(
+    kernel: StridedBatchedKernel,
+    m: usize,
+    n: usize,
+) -> StridedBatchedKernel {
+    let limit = (u32::MAX as usize).saturating_sub(kernel.tile_side() - 1);
+    if m > limit || n > limit {
+        StridedBatchedKernel::Tiled16
+    } else {
+        kernel
+    }
+}
+
+/// threadgroup 数 `(幅, 高さ, 深さ)`。`m`・`n` は切り上げ除算、深さは `batch_count`。
+pub fn rb_grid(
+    kernel: StridedBatchedKernel,
+    m: usize,
+    n: usize,
+    batch_count: u32,
+) -> (usize, usize, usize) {
+    let side = kernel.tile_side();
+    (n.div_ceil(side), m.div_ceil(side), batch_count as usize)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +322,111 @@ mod tests {
     fn gemm_batch_carries_base_and_len() {
         let g = bs().gemm_batch(5, 3).unwrap();
         assert_eq!((g.groups, g.batch_base, g.batch_count), (2, 5, 3));
+    }
+
+    /// MSL `gemm_rb_body` と同じ出力写像: `row = tgid.y * BLK + lid.y + 16 * i`。
+    fn rb_outputs(r: usize, m: usize, n: usize) -> Vec<(usize, usize)> {
+        let blk = 16 * r;
+        let mut v = Vec::new();
+        for ty in 0..m.div_ceil(blk) {
+            for tx in 0..n.div_ceil(blk) {
+                for ly in 0..16 {
+                    for lx in 0..16 {
+                        for i in 0..r {
+                            for j in 0..r {
+                                let row = ty * blk + ly + 16 * i;
+                                let col = tx * blk + lx + 16 * j;
+                                if row < m && col < n {
+                                    v.push((row, col));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn rb_output_mapping_covers_each_output_once() {
+        let dims = [1, 15, 16, 17, 31, 33, 63, 64, 65, 128, 192, 257];
+        for r in [2usize, 4] {
+            for &m in &dims {
+                for &n in &dims {
+                    let mut v = rb_outputs(r, m, n);
+                    v.sort_unstable();
+                    let expect: Vec<_> = (0..m).flat_map(|i| (0..n).map(move |j| (i, j))).collect();
+                    assert_eq!(v, expect, "r={r} m={m} n={n}");
+                }
+            }
+        }
+    }
+
+    /// MSL の協調ロード写像は、A・B の全要素をちょうど 1 回ずつ覆う。
+    #[test]
+    fn rb_cooperative_load_covers_tiles_once() {
+        for r in [2usize, 4] {
+            let blk = 16 * r;
+            for trans in [false, true] {
+                let mut a_seen = vec![0u32; blk * 16];
+                let mut b_seen = vec![0u32; blk * 16];
+                for tid in 0..256usize {
+                    for q in 0..r {
+                        let idx = tid + q * 256;
+                        let (ar, ak) = if trans {
+                            (idx % blk, idx / blk)
+                        } else {
+                            (idx / 16, idx % 16)
+                        };
+                        a_seen[ar * 16 + ak] += 1;
+                        let (bk, bc) = if trans {
+                            (idx % 16, idx / 16)
+                        } else {
+                            (idx / blk, idx % blk)
+                        };
+                        b_seen[bk * blk + bc] += 1;
+                    }
+                }
+                assert!(a_seen.iter().all(|&c| c == 1), "A r={r} trans={trans}");
+                assert!(b_seen.iter().all(|&c| c == 1), "B r={r} trans={trans}");
+            }
+        }
+    }
+
+    #[test]
+    fn rb_grid_and_guard() {
+        use StridedBatchedKernel::*;
+        assert_eq!(rb_grid(RegBlock4x4, 128, 576, 64), (9, 2, 64));
+        assert_eq!(rb_grid(RegBlock2x2, 33, 1, 3), (1, 2, 3));
+        assert_eq!(rb_grid(Tiled16, 17, 16, 1), (1, 2, 1));
+        let max = u32::MAX as usize;
+        assert_eq!(guard_kernel_for_shape(RegBlock4x4, 128, 128), RegBlock4x4);
+        assert_eq!(guard_kernel_for_shape(RegBlock4x4, max, 8), Tiled16);
+        assert_eq!(guard_kernel_for_shape(RegBlock2x2, 8, max - 30), Tiled16);
+        assert_eq!(
+            guard_kernel_for_shape(RegBlock2x2, 8, max - 31),
+            RegBlock2x2
+        );
+    }
+
+    #[test]
+    fn default_selection_follows_measured_rule() {
+        assert_eq!(
+            select_strided_batched_kernel(128, 576, 256),
+            StridedBatchedKernel::RegBlock4x4
+        );
+        assert_eq!(
+            select_strided_batched_kernel(63, 576, 256),
+            StridedBatchedKernel::Tiled16
+        );
+        assert_eq!(
+            select_strided_batched_kernel(128, 8, 256),
+            StridedBatchedKernel::Tiled16
+        );
+        assert_eq!(
+            StridedBatchedKernel::RegBlock4x4.function_name(),
+            "gemm_tiled_strided_batched_rb4"
+        );
     }
 }

@@ -23,7 +23,8 @@ use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
 use crate::error::MetalError;
 use crate::gemm_batch_model::{
-    BatchError, GemmBatch, MAX_BATCH_PER_DISPATCH, StridedBatchedGemmCall, batch_chunks,
+    BatchError, GemmBatch, MAX_BATCH_PER_DISPATCH, StridedBatchedGemmCall, StridedBatchedKernel,
+    batch_chunks, guard_kernel_for_shape, rb_grid, select_strided_batched_kernel,
 };
 use crate::half_buffer::MetalHalfBuffer;
 use crate::layout::{self, MatrixLayout, TransposePattern};
@@ -379,6 +380,9 @@ pub struct MetalGemm {
     pipeline_tiled_bias_act: objc2::rc::Retained<MtlPipeline>,
     /// `gemm_tiled_strided_batched`（イシュー #4892）。バッチ軸 `(n, g)` を grid の z に載せた bias・act なしの tiled GEMM。
     pipeline_tiled_strided_batched: objc2::rc::Retained<MtlPipeline>,
+    /// `gemm_tiled_strided_batched_rb2`／`_rb4`（イシュー #4893。レジスタブロッキング版）。
+    pipeline_strided_batched_rb2: objc2::rc::Retained<MtlPipeline>,
+    pipeline_strided_batched_rb4: objc2::rc::Retained<MtlPipeline>,
     /// `gemm_simdgroup_tiled` のコンパイル済みライブラリ（`crate::pipeline::
     /// make_pipeline_with_constants` が構成キーごとにパイプラインを特殊化
     /// する際に再利用する。TASK-1.8f・#188）。
@@ -1389,6 +1393,10 @@ impl MetalGemm {
             pipeline::make_pipeline(ctx.device(), &library, "gemm_tiled_bias_act")?;
         let pipeline_tiled_strided_batched =
             pipeline::make_pipeline(ctx.device(), &library, "gemm_tiled_strided_batched")?;
+        let pipeline_strided_batched_rb2 =
+            pipeline::make_pipeline(ctx.device(), &library, "gemm_tiled_strided_batched_rb2")?;
+        let pipeline_strided_batched_rb4 =
+            pipeline::make_pipeline(ctx.device(), &library, "gemm_tiled_strided_batched_rb4")?;
         // イシュー #1474: split-K パス 2（縮約）は function constant を
         // 持たない単一カーネルのため、`pipeline_tiled_bias_act` と同じく
         // ここで eager に 1 回だけ構築する（`Self::pipeline_for_tile*` の
@@ -1406,6 +1414,8 @@ impl MetalGemm {
             pipeline_simdgroup_f16,
             pipeline_tiled_bias_act,
             pipeline_tiled_strided_batched,
+            pipeline_strided_batched_rb2,
+            pipeline_strided_batched_rb4,
             library,
             tiled_cache: Mutex::new(HashMap::new()),
             tiled_f16_cache: Mutex::new(HashMap::new()),
@@ -3812,6 +3822,31 @@ impl MetalGemm {
         call: &StridedBatchedGemmCall,
         token: Option<&DispatchFailureCell>,
     ) -> Result<(), MetalError> {
+        let kernel = select_strided_batched_kernel(call.m, call.n, call.k);
+        self.encode_strided_batched_prepared_tracked_with_kernel(
+            ctx, a_buf, b_buf, c_buf, call, token, kernel,
+        )
+    }
+
+    /// [`Self::encode_strided_batched_prepared_tracked`] のカーネル明示版（A/B 計測・bit 比較用）。
+    /// `u32` を超えうる `m`・`n` では旧カーネルへ戻す。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_strided_batched_prepared_tracked_with_kernel(
+        &self,
+        ctx: &MetalContext,
+        a_buf: &MetalBuffer,
+        b_buf: &MetalBuffer,
+        c_buf: &MetalBuffer,
+        call: &StridedBatchedGemmCall,
+        token: Option<&DispatchFailureCell>,
+        kernel: StridedBatchedKernel,
+    ) -> Result<(), MetalError> {
+        let kernel = guard_kernel_for_shape(kernel, call.m, call.n);
+        let pipeline = match kernel {
+            StridedBatchedKernel::Tiled16 => &self.pipeline_tiled_strided_batched,
+            StridedBatchedKernel::RegBlock2x2 => &self.pipeline_strided_batched_rb2,
+            StridedBatchedKernel::RegBlock4x4 => &self.pipeline_strided_batched_rb4,
+        };
         let to_err = |e: BatchError| MetalError::InvalidElementwiseShape { detail: e.0 };
         let bs = call.batch;
         if bs.count_n == 0 || bs.groups == 0 || call.m == 0 || call.n == 0 {
@@ -3861,7 +3896,8 @@ impl MetalGemm {
                 for batch in &chunks {
                     encode_dispatch_tiled_strided_batched(
                         encoder,
-                        &self.pipeline_tiled_strided_batched,
+                        pipeline,
+                        kernel,
                         (a_buf, call.a_offset),
                         (b_buf, call.b_offset),
                         (c_buf, call.c_offset),
@@ -5148,6 +5184,7 @@ fn encode_dispatch(
 fn encode_dispatch_tiled_strided_batched(
     encoder: &objc2::runtime::ProtocolObject<dyn MTLComputeCommandEncoder>,
     pipeline: &MtlPipeline,
+    kernel: StridedBatchedKernel,
     a: (&MetalBuffer, usize),
     b: (&MetalBuffer, usize),
     c: (&MetalBuffer, usize),
@@ -5190,10 +5227,12 @@ fn encode_dispatch_tiled_strided_batched(
         height: THREADGROUP_SIDE,
         depth: 1,
     };
+    let (grid_w, grid_h, grid_d) =
+        rb_grid(kernel, dims.m as usize, dims.n as usize, batch.batch_count);
     let threadgroups = MTLSize {
-        width: (dims.n as usize).div_ceil(THREADGROUP_SIDE),
-        height: (dims.m as usize).div_ceil(THREADGROUP_SIDE),
-        depth: batch.batch_count as usize,
+        width: grid_w,
+        height: grid_h,
+        depth: grid_d,
     };
     encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
 }
