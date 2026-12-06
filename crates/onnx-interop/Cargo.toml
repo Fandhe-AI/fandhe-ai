@@ -21,7 +21,7 @@ readme = "README.md"
 # §6）。ルート `[workspace.package]` の `publish = false`（docs-site 等の非公開
 # クレート向け既定）を明示的に上書きし、本クレートを公開可能にする。
 # 本 issue（#1963）はリポジトリ側の公開準備のみを行うもので、実際の
-# `cargo publish`（`release-all.yml`）は次回リリースサイクルでユーザーが
+# `cargo publish`（`release.yml`）は次回リリースサイクルでユーザーが
 # 実行する。facade からの ONNX import は `fandhe-ai::interop::onnx`
 # として #2017、ONNX export（import 済みモデルの roundtrip 限定）は
 # #2018、safetensors save/load は #2019 でそれぞれ公開済み。`nn::Module`

@@ -1,66 +1,42 @@
-# crates.io publish ワークフロー（イシュー #884）。
+# crates.io 公開ワークフロー（呼び出し側。Fandhe-AI/actions#413）。
 #
-# 役割・呼び出し文脈:
-#   公開対象クレート（`fandhe-ai-tensor-core`・`fandhe-ai-autodiff`・
-#   `fandhe-ai-backend-cpu`・`fandhe-ai-backend-rocm`〈#3774 で追加〉・`fandhe-ai-backend-cuda`・`fandhe-ai-backend-metal`・
-#   `fandhe-ai-onnx-interop`〈#1963 で追加〉・
-#   `fandhe-ai`・`fandhe-ai-hf-hub`〈#3773 で追加〉。命名確定は docs/crates-io-naming-decision.md、公開順序・版数運用は
-#   docs/crates-io-publishing-order.md）を、手元の `cargo publish` 直叩きではなく
-#   CI 上の監査可能・fail-closed なワークフローで公開できるようにする。初回公開の
-#   実行自体はイシュー #885 のスコープであり、本ワークフローは verify（トークン
-#   不要のガード群 + dry-run）と publish（environment 承認ゲート + トークンステップ
-#   限定注入）を提供するのみ。
+# 処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（package / build /
+# verify / publish の 4 ジョブ。設計は同リポジトリの docs/crates-release.md、使い方は
+# crates-release/README.md）。本ファイルは入力・権限・直列化・リポジトリ固有の検査と値だけを持つ。
+# 手順の正は docs/crates-io-publishing-order.md §9・§11・§12。
 #
-# トリガー方式の確定経緯:
-#   イシュー #884 の旧タイトルは「タグトリガー / Trusted Publishing（OIDC）」だったが、
-#   ユーザー指示（2026-08-22）により workflow_dispatch トリガー + `CARGO_REGISTRY_TOKEN`
-#   （org secret）方式へ改定済み。OIDC 設定・タグ push トリガーは採用しない。理由:
-#   複数クレート同居 monorepo でタグ命名規約が未確定であり、明示入力（crate/version/mode）
-#   による 3 重ガードの方が誤公開に対し fail-closed（Fandhe-AI/fandhe-frontend の
-#   release.yml と同旨の判断）。
+# 変えてはならないもの:
+# - ファイル名 `release.yml` と environment `crates-io-release`。crates.io の Trusted Publishing は
+#   この 2 つで照合する（`job_workflow_ref` は見ない）。公開のワークフローはこの 1 本だけにする
+#   （旧 release-all.yml は `crate: all` に統合した）。
+# - `uses:` の 40 桁 SHA 固定。可変参照にすると、呼ばれる側の変更が次の公開から本リポジトリの
+#   公開権限（現在は CARGO_REGISTRY_TOKEN を持つ publish ジョブ。OIDC へ移った後は、呼ばれる側の
+#   ワークフローを区別しない Trusted Publishing）の下でそのまま動く（同設計 §7.2）。
+#   更新は本ファイルの PR で行い、呼ばれる側の差分をレビューする（`@latest` 規約の例外。
+#   .claude/rules/ci.md「release.yml」節）。
+# - `mode` の既定 `dry-run-only`。`publish` は `expected_sha`（承認したコミットの 40 桁 SHA）が
+#   実行コミットと一致し、かつ実行 ref が main のときだけ進む。
 #
-# 依存順公開の運用手順（本ワークフロー自身はクレート横断の順序保証を持たない）:
-#   docs/crates-io-publishing-order.md §3 のトポロジカル順（① fandhe-ai-tensor-core
-#   → ② fandhe-ai-autodiff / fandhe-ai-backend-cpu / fandhe-ai-backend-cuda /
-#   fandhe-ai-backend-metal / fandhe-ai-onnx-interop（順不同）→ ②″ fandhe-ai-backend-rocm
-#   〈tensor-core と backend-cpu に依存するため backend-cpu の公開後〉→ ③ fandhe-ai → ④ fandhe-ai-hf-hub〈facade に依存〉）で
-#   1 クレートずつ本ワークフローを
-#   実行し、各実行後に sparse index（`https://index.crates.io/<index-path>`）へ該当
-#   バージョンが反映されたことを確認してから次のクレートを実行する。未公開の依存先を
-#   参照するクレートの単一 dry-run は「no matching package named ...」で想定内失敗と
-#   なる（docs/crates-io-publishing-order.md §8.2 実測済み）。
+# 公開対象は 9 クレート。`crate` を choice に固定し、任意文字列・存在しないパッケージの指定を
+# 構造的に排除する。`all` は下の `crates:` に列挙した 9 件で（`workspace: true` は使わない。
+# 将来 `publish` を外し忘れたメンバーを公開しないよう、所有者が承認した一覧に固定する）、共通側が
+# 依存順に 1 件ずつ公開する。単体の公開は依存先の同じ版が crates.io に無いと依存解決で失敗するため、
+# docs/crates-io-publishing-order.md §3 の順で実行するか `all` を使う。
 #
-# 途中失敗時の再実行手順:
-#   verify ジョブの既公開ガード（下記 guard: crates.io 既公開バージョンの検証）により、
-#   同一バージョンの再公開は自動的に阻止される（非冪等な `cargo publish` の冪等性を
-#   CI 側で担保する）ため、失敗したクレートから再実行すればよい。
-#
-# environment `crates-io-release` について:
-#   本リポは public のため GitHub 環境保護ルール（required reviewers・deployment
-#   branch 制限）を設定できるが、その設定自体は GitHub 設定変更でありエージェント
-#   単独では行わない（本 PR のスコープ外。ユーザーが GitHub 側で設定する）。
-#   `workflow_dispatch` はディスパッチ時に選択した ref 上のワークフロー定義が
-#   そのまま実行されるため、write 権限を持つ者が feature ブランチで release.yml
-#   自体を改変（ガード削除・任意コマンド追加）し、そのブランチを選んで
-#   mode: publish でディスパッチすれば、本ファイル内のいかなる検査（if・run
-#   ステップ）も改変者ごと書き換えられ無力化しうる。この脅威に対する唯一の
-#   実効的な統制は GitHub 側 environment の deployment branch 制限（main 限定）
-#   ＋ required reviewers であり、`mode: publish` を実運用する前にユーザーが
-#   GitHub 側で設定しておく前提条件である（本 PR のスコープ外）。
-#   一方、verify ジョブの「guard: 実行 ref の検証（mode=publish 時）」は
-#   「誤ってブランチを選び間違えた」等の非悪意的な誤操作を fail-closed で
-#   検知する層であり（悪意ある改変者への防御ではない）、environment のブランチ
-#   制限が未設定の間の最低限の抜け穴防止として機能する。
-#
-# crates.io 到達性の前提: runner から crates.io（sparse index・upload API）へ到達
-# できない場合はガード・publish ステップが失敗する（環境エラーとして扱う）。
+# 認証はトークン（`auth: token`。OIDC への移行は Fandhe-AI/actions の Phase 3）。org secret
+# `CARGO_REGISTRY_TOKEN` を `secrets:` で名指しして渡し（`secrets: inherit` は使わない）、呼ばれる側は
+# publish ジョブの公開ステップにだけ渡す。publish ジョブは environment `crates-io-release`
+# （required reviewers・deployment branch は main のみ）で動く。dry-run-only は environment を通らない。
+# crates.io への到達性（index.crates.io・static.crates.io）を前提とする。
 name: crates.io release
+# run の一覧で対象・版・モードが分かるようにする（表示だけで、run: には展開しない）
+run-name: "crates.io release (${{ inputs.crate }} ${{ inputs.version }} ${{ inputs.mode }})"
 
 on:
   workflow_dispatch:
     inputs:
       crate:
-        description: "公開対象クレート（docs/crates-io-publishing-order.md §3 のトポロジカル順で 1 つずつ実行する）"
+        description: "公開対象クレート（all は 9 クレートを依存順に公開。単体は docs/crates-io-publishing-order.md §3 の順で 1 つずつ）"
         type: choice
         required: true
         default: fandhe-ai-tensor-core
@@ -74,269 +50,92 @@ on:
           - fandhe-ai-onnx-interop
           - fandhe-ai
           - fandhe-ai-hf-hub
+          - all
       version:
         description: "公開バージョン（対象クレートの Cargo.toml の version と完全一致必須。例: 0.3.0）"
         type: string
         required: true
       mode:
-        description: "dry-run-only: verify のみ（既定・トークン不要）。publish: verify 通過後に実公開（environment 承認ゲートを通る）"
+        description: "dry-run-only: 検証のみ（既定・トークン不要）。publish: 検証の後に実公開（environment 承認ゲートを通る。main からのみ）"
         type: choice
         required: true
         default: dry-run-only
         options:
           - dry-run-only
           - publish
+      expected_sha:
+        description: "承認したコミットの完全 SHA（40 桁の小文字 16 進数）。mode: publish では必須。dry-run-only でも指定すれば実行コミットとの一致を検証する"
+        type: string
+        required: false
+        default: ""
 
-# ワークフロー既定は contents: read の最小権限（.claude/rules/ci.md）。
-# secrets への到達はジョブ・ステップ側で個別に絞る。
-permissions:
-  contents: read
+# ワークフロー既定は権限なし。必要な権限はジョブごとに付ける（呼び出しジョブの権限がそのまま
+# 呼ばれる側の publish ジョブの権限になるため、トップレベルでは何も付与しない）。
+permissions: {}
 
-# クレート単位で直列化する（同一クレートへの多重 publish 実行を防ぐ）。
-# 公開処理の途中キャンセルは crates.io 側の中途半端な状態を招きうるため
-# cancel-in-progress は行わない。
+# 公開処理をワークフロー全体で直列化する（`all` と単体の公開は対象が重なるため、クレート別の
+# グループでは排他にならない）。途中キャンセルは crates.io 側を中途半端な状態にしうるため
+# cancel-in-progress はしない。再利用ワークフローのトップレベルの concurrency は効かないので、ここで設定する。
 concurrency:
-  # release-all.yml（一括リリース）と同一グループで相互排他する（PR #906
-  # codex-review P1）。従来の `release-${{ inputs.crate }}`（クレート単位の
-  # 直列化）では一括リリースとの並走を防げなかったため、リリース系
-  # ワークフロー全体で単一グループに統一する（クレート間の並列 dispatch は
-  # できなくなるが、復旧用途の本ワークフローでは逐次実行が前提のため許容）。
   group: crates-io-release
   cancel-in-progress: false
-  # queue の既定値 single は「pending は 1 件まで・新しい dispatch が古い
-  # pending を暗黙にキャンセルして置き換える」挙動のため、連続 dispatch した
-  # リリースが黙って落ちる（PR #906 Cursor Bugbot Medium）。max（最大 100 件を
-  # FIFO で待機）へ明示して、待機中のリリースが取りこぼされないようにする。
-  # `queue` は concurrency 配下の正式なキー（group・cancel-in-progress と並ぶ
-  # 第 3 のキー。許容値 single/max。公式リファレンス
-  # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency
-  # で確認済み・2026-08-23）。禁止は `queue: max` + `cancel-in-progress: true`
-  # の組み合わせのみで、本設定（cancel-in-progress: false）は有効。
+  # queue の既定値 single は「pending は 1 件まで・新しい dispatch が古い pending を暗黙にキャンセルして
+  # 置き換える」挙動のため、連続 dispatch したリリースが黙って落ちる（PR #906 Cursor Bugbot Medium）。
+  # max（最大 100 件を FIFO で待機）にする。`queue` は concurrency の正式なキー（許容値 single/max。
+  # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency）で、
+  # 禁止は `queue: max` + `cancel-in-progress: true` の組み合わせのみ。actionlint は未対応で
+  # `unexpected key "queue"` を出す。
   queue: max
 
 jobs:
-  # --------------------------------------------------
-  # verify: トークン不要・承認不要。ref 検証 + 入力検証 3 重ガード + dry-run。
-  # mode に関わらず常に実行する（publish ジョブの前段ゲートを兼ねる）。
-  # --------------------------------------------------
-  verify:
-    name: verify (${{ inputs.crate }} ${{ inputs.version }})
+  # mode: publish は refs/heads/main からだけ受け付ける（誤ったブランチを選んだ dispatch を、承認の依頼より
+  # 前に明示的な失敗で止める。release ジョブの `if` で skip にすると無音の success になるため、失敗させる）。
+  # 同じ制限は environment `crates-io-release` の deployment branch policy（main のみ）でも効くが、それは
+  # リポジトリ外の設定なので、本ファイル内の fail-closed な検査として残す。本ファイル自体を書き換えられる
+  # write 権限者への防御ではない（その統制は environment の保護ルール）。
+  ref-guard:
+    name: "guard: 実行 ref の検証（mode=publish 時）"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    permissions: {}
     env:
-      # workflow_dispatch 入力を run 本文へ直接展開せず env 経由でシェル変数として
-      # 受け取る（式インジェクション対策。.claude/rules/security.md A03）。
-      RELEASE_CRATE: ${{ inputs.crate }}
-      RELEASE_VERSION: ${{ inputs.version }}
+      # 入力は run 本文へ直接展開せず env 経由で受け取る（式インジェクション対策）
       RELEASE_MODE: ${{ inputs.mode }}
     steps:
-      - name: Checkout
-        # ci.yml の build ジョブと同一 SHA 固定（.claude/rules/ci.md「actions は
-        # コミット SHA へ固定する」）。docs/spec は private submodule であり公開処理に
-        # 不要なため取得しない（submodules: false。取得しないことで資格情報も不要）。
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          submodules: false
-          persist-credentials: false
-
-      - name: "guard: 実行 ref の検証（mode=publish 時）"
-        # `workflow_dispatch` はディスパッチ時に選択した ref 上のワークフロー定義が
-        # そのまま実行される。mode 入力自体は実行 ref を制約しないため、
-        # `mode: publish` を選んだディスパッチが main 以外のブランチから来た場合は
-        # ここで明示的にジョブを失敗させる（publish ジョブの `if` を skip ではなく
-        # ここで fail させることで、誤ブランチからの dispatch が無音の success に
-        # ならないようにする。.claude/rules/security.md A08）。この検査は
-        # 「誤ってブランチを選び間違えた」等の非悪意的な誤操作に対する層であり、
-        # release.yml 自体を書き換えられる悪意ある write 権限者への防御ではない
-        # （その脅威への実効的な統制はワークフロー冒頭コメント参照の GitHub 側
-        # environment deployment branch 制限。本ファイル内の検査では代替できない）。
+      - name: "guard: mode=publish は refs/heads/main のみ"
         run: |
           set -euo pipefail
           if [ "${RELEASE_MODE}" = "publish" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-            echo "::error::mode: publish は refs/heads/main 上でのみ実行可能です（実際: ${GITHUB_REF}）"
+            echo "::error::mode: publish は refs/heads/main 上でのみ実行可能です"
             exit 1
           fi
-          echo "ref 検査を通過しました（mode=${RELEASE_MODE}, ref=${GITHUB_REF}）"
+          echo "ref 検査を通過しました"
 
-      - name: Rust toolchain setup（rust-toolchain.toml 同期）
-        # ci.yml の各ジョブと同一 uses 行（Fandhe-AI/actions 側 composite action）。
-        # `@latest` は可変タグ参照であり SHA 固定ではない（ci.yml 本体の各ジョブも
-        # 同一パターンのため本ワークフロー独自の逸脱ではない）。
-        uses: Fandhe-AI/actions/rust-toolchain-setup@latest
-
-      - name: "guard: 入力バージョン形式の検証"
-        run: |
-          set -euo pipefail
-          if ! [[ "${RELEASE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::version 入力 '${RELEASE_VERSION}' が semver 形式ではありません"
-            exit 1
-          fi
-          echo "入力 version '${RELEASE_VERSION}' は semver 形式です"
-
-      - name: "guard: Cargo.toml バージョン一致の検証"
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/rust-ai-library-release-target
-        run: |
-          set -euo pipefail
-          pkgid="$(cargo pkgid -p "${RELEASE_CRATE}" --locked)"
-          # cargo pkgid の出力形式は `path+file://...#name@version`（cargo 1.96 実測。
-          # 過去バージョンでは `#name:version` 形式もありうるため `#`/`@` の両区切りに
-          # 対応する抽出にする（Fandhe-AI/fandhe-frontend release.yml を踏襲）。
-          actual_version="${pkgid##*[@:]}"
-          if [ "${actual_version}" != "${RELEASE_VERSION}" ]; then
-            echo "::error::${RELEASE_CRATE} の Cargo.toml バージョン '${actual_version}' が入力 '${RELEASE_VERSION}' と一致しません"
-            exit 1
-          fi
-          echo "${RELEASE_CRATE} の Cargo.toml バージョンは入力と一致します（${actual_version}）"
-
-      - name: "guard: crates.io 既公開バージョンの検証"
-        run: |
-          set -euo pipefail
-          # 非冪等な `cargo publish` の再実行で同一バージョンを二重公開しないための
-          # fail-closed ガード（.claude/rules/security.md A08）。sparse index の
-          # シャーディング規則（cargo book 準拠）:
-          #   1-2 文字: <len>/<name>
-          #   3 文字  : 3/<先頭1文字>/<name>
-          #   4 文字以上: <先頭2文字>/<次2文字>/<name>
-          name="${RELEASE_CRATE}"
-          name_len="${#name}"
-          if [ "${name_len}" -le 2 ]; then
-            index_path="${name_len}/${name}"
-          elif [ "${name_len}" -eq 3 ]; then
-            index_path="3/${name:0:1}/${name}"
-          else
-            index_path="${name:0:2}/${name:2:2}/${name}"
-          fi
-          url="https://index.crates.io/${index_path}"
-
-          tmp_body="$(mktemp)"
-          trap 'rm -f "${tmp_body}"' EXIT
-
-          # curl は -f を付けず、HTTP status を明示取得して 404（未公開）と 200
-          # （公開済み）を判別する。`set -euo pipefail` の下ではネットワーク層エラー
-          # （名前解決失敗・接続不可等）で curl が非 0 終了した時点でスクリプトは
-          # その場で abort し、後続の http_code 分岐には到達しない（結果として
-          # fail-closed のまま）。`--max-time` でハング時に job timeout（30 分）を
-          # 占有し続けるのを防ぐ。
-          http_code="$(curl -sS --max-time 30 -o "${tmp_body}" -w '%{http_code}' "${url}")"
-
-          if [ "${http_code}" = "404" ]; then
-            echo "${RELEASE_CRATE} は crates.io 未公開です（sparse index 404）。続行します"
-          elif [ "${http_code}" = "200" ]; then
-            # 固定文字列一致（`grep -F`）にする。`RELEASE_VERSION` を通常の
-            # 正規表現として展開すると `.` が任意 1 文字にマッチし、意図せぬ
-            # バージョンとの過剰一致を招く（見逃しにはならないが fail-closed の
-            # 精度を落とすため固定文字列化する）。
-            if grep -qF "\"vers\":\"${RELEASE_VERSION}\"" "${tmp_body}"; then
-              echo "::error::${RELEASE_CRATE} v${RELEASE_VERSION} は crates.io に既に公開済みです（sparse index で確認）"
-              exit 1
-            fi
-            echo "${RELEASE_CRATE} は公開済みですが v${RELEASE_VERSION} は未公開です。続行します"
-          else
-            echo "::error::sparse index（${url}）の取得に失敗しました（HTTP ${http_code}）"
-            exit 1
-          fi
-
-      - name: "verify: cargo package --list（同梱ファイル一覧の監査ログ）"
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/rust-ai-library-release-target
-        run: |
-          set -euo pipefail
-          {
-            echo "### cargo package --list -p ${RELEASE_CRATE}"
-            echo '```'
-            cargo package --list -p "${RELEASE_CRATE}" --locked
-            echo '```'
-          } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: "verify: cargo publish --dry-run"
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/rust-ai-library-release-target
-        run: |
-          set -euo pipefail
-          # 単一クレートの dry-run は実 crates.io index を参照するため、依存先が
-          # 未公開の間は「no matching package named ...」で想定内失敗になる
-          # （docs/crates-io-publishing-order.md §8.2）。①→②→③ の順で 1 クレートずつ
-          # 実行し、都度 sparse index への反映を確認してから次を実行すること。
-          cargo publish --dry-run -p "${RELEASE_CRATE}" --locked
-
-  # --------------------------------------------------
-  # publish: mode=publish のときのみ実行。environment 承認ゲートを通過後、
-  # CARGO_REGISTRY_TOKEN をステップ限定で注入して実公開する。
-  # --------------------------------------------------
-  publish:
-    name: publish (${{ inputs.crate }} ${{ inputs.version }})
-    needs: verify
-    # 注意: job の `if` を false 評価にするとジョブは「失敗」ではなく「skip」に
-    # なり、ワークフロー実行全体は success のまま終わる。ref 不一致を検知したい
-    # 場合にここへ `github.ref == 'refs/heads/main'` を加えると、誤 ref からの
-    # dispatch が「何も起きず success」という無音の抜け道になり、fail-closed の
-    # 意図に反する。そのためここでは mode のみで判定し、ref の fail-closed 検査は
-    # environment 承認ゲートの手前（verify ジョブの「guard: 実行 ref の検証
-    # （mode=publish 時）」）で行い、明示的にジョブを失敗させる。
-    if: ${{ inputs.mode == 'publish' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    # environment 保護ルール（required reviewers・deployment branch 制限）による
-    # 承認ゲート。設定自体は GitHub 側（本ワークフローのスコープ外。ワークフロー
-    # 冒頭コメント参照）。ただし「write 権限を持つ者が feature ブランチで
-    # release.yml 自体を改変してディスパッチする」という脅威に対しては、本
-    # ワークフロー内のいかなるガード（if・run ステップ）も無力である（改変者は
-    # そのガードごと書き換えられる）。この脅威に対する唯一の実効的な統制は
-    # サーバー側（GitHub）の environment deployment branch 制限（main 限定）＋
-    # required reviewers であり、`mode: publish` を実運用する前にユーザーが
-    # GitHub 側で設定しておく前提条件とする（ワークフロー冒頭コメント参照）。
-    # verify ジョブの ref 検査は「誤ってブランチを選び間違えた」等の非悪意的な
-    # 誤操作を防ぐ層であり、悪意ある改変者への防御ではない。
-    environment: crates-io-release
-    env:
-      RELEASE_CRATE: ${{ inputs.crate }}
-      RELEASE_VERSION: ${{ inputs.version }}
-    steps:
-      - name: "guard: 実行 ref の再検証"
-        # verify ジョブの「guard: 実行 ref の検証（mode=publish 時）」と同じ ref
-        # （同一 workflow run 内で github.ref は不変）に対する重複検査。verify
-        # 側が本体のゲートであり、ここは低コストな重複検査として保持する
-        # （.claude/rules/security.md A08）。
-        run: |
-          set -euo pipefail
-          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-            echo "::error::publish ジョブは refs/heads/main 上でのみ実行可能です（実際: ${GITHUB_REF}）"
-            exit 1
-          fi
-          echo "実行 ref は refs/heads/main です"
-
-      - name: Checkout
-        # verify ジョブと同一コミットへピン留めする（承認待ちの間にブランチが
-        # 進んでも verify 済み tree と異なる内容を publish しない。TOCTOU 防止。
-        # .claude/rules/security.md A08）。
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          ref: ${{ github.sha }}
-          submodules: false
-          persist-credentials: false
-
-      - name: Rust toolchain setup（rust-toolchain.toml 同期）
-        uses: Fandhe-AI/actions/rust-toolchain-setup@latest
-
-      - name: "guard: CARGO_REGISTRY_TOKEN の存在確認"
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set -euo pipefail
-          # 値は一切出力せず存在有無のみ判定する（.claude/rules/security.md A02/A07）。
-          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
-            echo "::error::org secret CARGO_REGISTRY_TOKEN が未設定です"
-            exit 1
-          fi
-          echo "CARGO_REGISTRY_TOKEN が設定されていることを確認しました"
-
-      - name: "publish: cargo publish"
-        env:
-          # トークンはこのステップの env にのみ注入する（ジョブ env・他ステップへ
-          # 広げない。.claude/rules/security.md A02/A07）。
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          CARGO_TARGET_DIR: ${{ runner.temp }}/rust-ai-library-release-target
-        run: |
-          set -euo pipefail
-          cargo publish -p "${RELEASE_CRATE}" --locked
+  release:
+    needs: ref-guard
+    # このジョブの permissions が、そのまま呼ばれる側の publish ジョブの権限になる（publish は自分では
+    # 宣言しない。同設計 §7.5）。auth: token なので contents: read だけにし、id-token は渡さない。
+    permissions:
+      contents: read
+    # main 2026-12-06（Fandhe-AI/actions#462 の後）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@69747d9afa096e65ef66671f8a962e554e3c26f6
+    with:
+      # all の一覧は crate の選択肢（all を除く）と同じ 9 件。追加・削除するときは両方を変える。
+      # fandhe-ai-backend-rocm を含めたまま公開する前に、#3159・#3867 の実機 parity の扱いを
+      # docs/crates-io-publishing-order.md §15.7 で確かめる。
+      crates: ${{ inputs.crate == 'all' && 'fandhe-ai-tensor-core fandhe-ai-autodiff fandhe-ai-backend-cpu fandhe-ai-backend-rocm fandhe-ai-backend-cuda fandhe-ai-backend-metal fandhe-ai-onnx-interop fandhe-ai fandhe-ai-hf-hub' || inputs.crate }}
+      version: ${{ inputs.version }}
+      mode: ${{ inputs.mode }}
+      expected_sha: ${{ inputs.expected_sha }}
+      auth: token
+      environment: crates-io-release
+      # .cargo/config.toml は置かない（置くなら中身を確かめて sha256 の pin に変える）
+      cargo-config-sha256: absent
+      # 9 件（all）の検証ビルド・dry-run は 1 件より長い（旧 release-all.yml の verify は 45 分）
+      build-timeout-minutes: ${{ inputs.crate == 'all' && 45 || 30 }}
+      verify-timeout-minutes: ${{ inputs.crate == 'all' && 45 || 30 }}
+      # 公開の時間の予算（同設計 §6.5）: 公開前のステップ 1320 秒 + N ×（作り直し 310 + 公開と事後照合 1360）
+      # + 余白 240。all（N = 9）は 16590 秒（約 277 分）なので 280 分、単体は 3230 秒なので既定の 55 分
+      publish-timeout-minutes: ${{ inputs.crate == 'all' && 280 || 55 }}
+    secrets:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
