@@ -14,7 +14,7 @@ compat 公開面（`compat::array`／`compat::Sequential`）・optimizer 公開�
 
 ```toml
 [dependencies]
-fandhe-ai = "0.16.0"
+fandhe-ai = "0.17.0"
 ```
 
 開発版（main）を試す場合は、submodule なしで clone して path 依存で参照します。
@@ -33,8 +33,8 @@ fandhe-ai = { path = "<clone 先>/crates/facade" }
 > cargo は git 依存の submodule も再帰取得し、非公開の `docs/spec` を取得できない環境では
 > `failed to update submodule docs/spec` で依存解決に失敗します。
 >
-> main の `Cargo.toml` の版は次の公開まで直前の公開版（現在 0.16.0）のままです。cargo の出力が
-> `fandhe-ai v0.16.0` でも crates.io の 0.16.0 とは中身が異なり、main には
+> main の `Cargo.toml` の版は次の公開まで直前の公開版（現在 0.17.0）のままです。cargo の出力が
+> `fandhe-ai v0.17.0` でも crates.io の 0.17.0 とは中身が異なり、main には
 > 公開版にない API が含まれることがあります。
 >
 > 外部プロジェクトの `Cargo.lock` は cargo が新しく解決するため、推移的依存（`cc`・`syn`・

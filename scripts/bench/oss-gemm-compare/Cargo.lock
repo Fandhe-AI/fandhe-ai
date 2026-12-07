@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "fandhe-ai-backend-cpu"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "fandhe-ai-tensor-core",
  "half",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "fandhe-ai-backend-cuda"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "cudarc",
  "fandhe-ai-tensor-core",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "fandhe-ai-backend-metal"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "fandhe-ai-tensor-core",
  "half",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "fandhe-ai-tensor-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "half",
 ]
