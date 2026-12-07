@@ -167,7 +167,12 @@ members = [
 # `add_mean`、`FitConfig` の既定値・`verbose`、`History::stopped_epoch`、safetensors のパス入口、
 # `OnnxModel::input_names`／`output_names`、`model_save_supported` などの追加。facade の公開面の
 # 破壊的変更はない。変更点の網羅は `docs/migration/0.16.0.md` を正とする。
-version = "0.16.0"
+#
+# v0.17.0（2026-12）: 0.16.0 公開（2026-12-01）以降の変更を含める lockstep バンプ。
+# conv1d・conv の CPU／Metal 高速化（Metal の conv 順伝播の常駐経路は既定 ON）、Embedding 逆伝播の
+# 専用経路、`AdamW` の bias correction 切替、onnx-interop の Conv・Pool の `auto_pad` 対応などが
+# 中心。破壊的変更はない。変更点の網羅は `docs/migration/0.17.0.md` を正とする。
+version = "0.17.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
