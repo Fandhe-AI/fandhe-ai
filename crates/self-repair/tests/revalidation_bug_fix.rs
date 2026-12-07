@@ -136,7 +136,7 @@ fn detach_autodiff_cargo_toml(sandbox: &Path) {
             "serde.workspace = true",
             "serde = { version = \"=1.0.229\", features = [\"derive\"] }",
         )
-        .replace("serde_json.workspace = true", "serde_json = \"=1.0.151\"");
+        .replace("serde_json.workspace = true", "serde_json = \"=1.0.157\"");
     assert_ne!(
         with_dev_deps, with_path_deps,
         "serde/serde_json の workspace 継承が 1 件も置換されなかった \
