@@ -30,7 +30,7 @@ if [[ -z "$LABEL" || ! "$LABEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
 fi
 
 # `run_all.sh` と同じ理由で `GEMM_GATE_PATCH_FACADE_PATH`（任意。`crates/facade` への
-# path patch）を受け付ける。承認ピン `fandhe-ai =0.15.0`（v0.15.0）への更新後
+# path patch）を受け付ける。承認ピン `fandhe-ai =0.17.1`（v0.17.1）への更新後
 # も参考系列（HEAD ソース）計測用として維持し、未指定時は registry 解決
 # （承認ピン）のまま通常ビルドする。
 

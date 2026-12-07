@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Metal GEMM の before（承認ピン `fandhe-ai =0.15.0`）/after（HEAD。`crates/facade` への path patch）2 バイナリ A/B 比較。
+"""Metal GEMM の before（承認ピン `fandhe-ai =0.17.1`）/after（HEAD。`crates/facade` への path patch）2 バイナリ A/B 比較。
 
 `run_ab_gemm_metal.sh` が出力する 2 本の JSONL（`bench-fandhe --task gemm
 --device metal` を N=512/1024/2048/4096 × fresh/reuse × 5 回起動）を読み、
@@ -469,7 +469,7 @@ def evaluate_cell(before_rows, after_rows, threshold):
                 "status": "undeterminable",
                 "reason": f"'{field}' が before または after 内で不一致",
             }
-        # `version` はいずれも承認ピンのバージョン文字列（現行 "0.15.0"）を
+        # `version` はいずれも承認ピンのバージョン文字列（現行 "0.17.1"）を
         # 名乗ることが前提（before=registry・after=HEAD path patch。
         # workspace.package.version 不変）。before/after 間で異なる場合は
         # 前提が崩れているため判定不能とする。
