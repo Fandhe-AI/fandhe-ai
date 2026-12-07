@@ -289,6 +289,15 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
   4. 失敗モードが変わる。encode 前のエラーのうち `Unsupported` 以外（plan の invalid・`DimProductOverflow`・確保失敗など）と、`encode_strided_batched_bias_prepared_tracked` の `Err` は、従来経路へ戻らずエラーを返す。
   5. `__set_conv_forward_resident_enabled` は `#[doc(hidden)]` の `pub` 関数で、プロセスワイドのスイッチを書き換えられる。facade の公開面には出ていない。
 - ロールバックは `CONV_FORWARD_RESIDENT_DEFAULT_ENABLED` の定数 1 行を `false` に戻すだけで済む。
+- 監査 MEDIUM の後追い（#4942。実機は Mac mini〈Apple M4〉・release・`--ignored --test-threads=1`・ps ゲート前後とも他ジョブなし）:
+  - M-2: `encode_strided_batched_bias_prepared_tracked` の doc に「C はゼロ初期化済みが前提」を明記した（`bi >= bias_len` の要素は書き込みを飛ばすため。ホスト検査は入れず、挙動は不変）。
+  - M-1・M-3: `gemm_strided_batched_bias_real_device_tests_4942` の 5 件が通過した（5 passed / 0 failed）。参照はホスト FMA（kk 昇順の `f32::mul_add` → `+ bias` → ReLU）で、Tiled16・rb2・rb4 の明示指定と既定入口を `to_bits` で比べ、ReLU なし・ありの両方を見る。tolerance は導入していない。
+    - `relu_bias_offset_and_layouts_match_host_fma`: `act == 1`・`bias_offset` 0/5/11・bias の進み幅に隙間（`sg = m + 3`）・A/B の転置 4 通り（n=3・groups=2・m=19・n=21・k=37）と 1×1×1。
+    - `multi_chunk_batches_match_host_fma`: バッチ総数 65541（1 群）・65542（2 群、k=16）・65541（3 群、k=32）で複数チャンク（`batch_base != 0`）。
+    - `many_groups_and_k_multiple_of_16_match_host_fma`: groups=3・4・5 と k=16・32・48・64（m×n は 64×64・33×70・130×70・65×17・40×50）。rb2 の groups も含む。
+    - `n_beyond_65535_matches_host_fma`: n=65540（groups=2・m=3・k=16）と n=65537（m=70・k=5）。
+    - `conv_like_rb4_shape_matches_host_fma`: n=8・groups=2・m=80・n=100・k=72（既定で rb4）。
+  - 限界: 入力は有限値と ±0 だけ。inf・NaN・subnormal は MSL の既定（fast-math）とホスト IEEE 参照で結果が分かれる（inf を含む入力でホスト参照が inf・GPU が NaN になる形を実測した）ため、このテストには入れていない。特殊値の検証は #4939 の tape 比較（GPU 同士）が担う。`sg < m`（bias 窓が重なる）形は実機未検証で、`BatchedBias` の doc に注記した。Metal API validation layer・GPU sanitizer は未実施のまま。
 
 ## 11. バッチ GEMM のレジスタブロッキング（#4893）
 
