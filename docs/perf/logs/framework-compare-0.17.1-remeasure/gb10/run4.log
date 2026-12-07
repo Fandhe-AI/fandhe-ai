@@ -1,0 +1,42 @@
+start 2026-12-07T13:58:57Z rev=96ac014a
+run_all rc=0
+stage1-done 2026-12-07T14:00:25Z rows=112 skipped=0
+{"framework":"fandhe-ai","version":"0.17.1","task":"gemm","device":"cpu","size":256,"median_s":0.000367216,"q1_s":0.000354748,"q3_s":0.000390372,"gflops":91.375,"checksum":237.546660,"warmup":20,"iters":20,"mode":"reuse","init_s":0.001749728,"parity_total":65536,"parity_fail_count":0,"parity_max_abs_err":0.000000e0,"parity_max_rel_err":0.000000e0,"parity_scaled_abs_bound":0.000000e0,"parity_scaled_abs_rescued":0}
+{"framework":"fandhe-ai","version":"0.17.1","task":"gemm","device":"cpu","size":512,"median_s":0.001713679,"q1_s":0.001575068,"q3_s":0.001836588,"gflops":156.643,"checksum":937.743233,"warmup":20,"iters":20,"mode":"reuse","init_s":0.003413040,"parity_total":262144,"parity_fail_count":0,"parity_max_abs_err":0.000000e0,"parity_max_rel_err":0.000000e0,"parity_scaled_abs_bound":0.000000e0,"parity_scaled_abs_rescued":0}
+{"framework":"fandhe-ai","version":"0.17.1","task":"gemm","device":"cpu","size":1024,"median_s":0.003846832,"q1_s":0.003692924,"q3_s":0.004454424,"gflops":558.247,"checksum":-1855.597736,"warmup":20,"iters":20,"mode":"reuse","init_s":0.009248912,"parity_total":1048576,"parity_fail_count":0,"parity_max_abs_err":0.000000e0,"parity_max_rel_err":0.000000e0,"parity_scaled_abs_bound":0.000000e0,"parity_scaled_abs_rescued":0}
+{"framework":"fandhe-ai","version":"0.17.1","task":"gemm","device":"cpu","size":2048,"median_s":0.015469111,"q1_s":0.015384256,"q3_s":0.015777151,"gflops":1110.592,"checksum":-6016.774008,"warmup":20,"iters":20,"mode":"reuse","init_s":0.039041710,"parity_total":4194304,"parity_fail_count":0,"parity_max_abs_err":0.000000e0,"parity_max_rel_err":0.000000e0,"parity_scaled_abs_bound":0.000000e0,"parity_scaled_abs_rescued":0}
+{"framework":"fandhe-ai","version":"0.17.1","task":"gemm","device":"cpu","size":4096,"median_s":0.120156952,"q1_s":0.119809096,"q3_s":0.125015972,"gflops":1143.829,"checksum":-25768.747284,"warmup":20,"iters":20,"mode":"reuse","init_s":0.166028661,"parity_total":16777216,"parity_fail_count":0,"parity_max_abs_err":0.000000e0,"parity_max_rel_err":0.000000e0,"parity_scaled_abs_bound":0.000000e0,"parity_scaled_abs_rescued":0}
+{"framework":"fandhe-ai","version":"0.17.1","task":"gemm","device":"cpu","size":4096,"median_s":0.122279560,"q1_s":0.120337903,"q3_s":0.126108852,"gflops":1123.973,"checksum":-25768.747284,"warmup":20,"iters":20,"mode":"fresh","parity_total":16777216,"parity_fail_count":0,"parity_max_abs_err":0.000000e0,"parity_max_rel_err":0.000000e0,"parity_scaled_abs_bound":0.000000e0,"parity_scaled_abs_rescued":0}
+{"framework":"candle","version":"0.11.0","task":"gemm","device":"cpu","size":4096,"median_s":0.218639463,"q1_s":0.215213660,"q3_s":0.220634415,"gflops":628.610,"checksum":-25768.736638,"warmup":20,"iters":20,"mode":"fresh","parity_total":16777216,"parity_fail_count":0,"parity_max_abs_err":8.964539e-5,"parity_max_rel_err":1.691077e0,"parity_scaled_abs_bound":3.051757e-5,"parity_scaled_abs_rescued":672}
+{"framework":"burn","version":"0.21.0","task":"gemm","device":"cpu","size":4096,"median_s":1.181925838,"q1_s":1.180891958,"q3_s":1.182427822,"gflops":116.284,"checksum":-25768.726554,"warmup":20,"iters":20,"mode":"fresh","parity_total":16777216,"parity_fail_count":0,"parity_max_abs_err":8.964539e-5,"parity_max_rel_err":1.950224e0,"parity_scaled_abs_bound":3.051757e-5,"parity_scaled_abs_rescued":582}
+stage2-done 2026-12-07T14:01:51Z rows=8
+== --framework pytorch --task gemm --device cpu --size 256 ==
+== --framework pytorch --task gemm --device cpu --size 512 ==
+== --framework pytorch --task gemm --device cpu --size 1024 ==
+== --framework pytorch --task gemm --device cpu --size 2048 ==
+== --framework pytorch --task gemm --device cpu --size 4096 ==
+== --framework pytorch --task train --device cpu --size 64 ==
+== --framework pytorch --task infer --device cpu --size 64 ==
+== --framework tensorflow --task gemm --device cpu --size 256 ==
+== --framework tensorflow --task gemm --device cpu --size 512 ==
+== --framework tensorflow --task gemm --device cpu --size 1024 ==
+== --framework tensorflow --task gemm --device cpu --size 2048 ==
+== --framework tensorflow --task gemm --device cpu --size 4096 ==
+== --framework tensorflow --task train --device cpu --size 64 ==
+== --framework tensorflow --task infer --device cpu --size 64 ==
+== --framework scipy --task gemm --device cpu --size 256 ==
+== --framework scipy --task gemm --device cpu --size 512 ==
+== --framework scipy --task gemm --device cpu --size 1024 ==
+== --framework scipy --task gemm --device cpu --size 2048 ==
+== --framework scipy --task gemm --device cpu --size 4096 ==
+== --framework scipy --task train --device cpu --size 64 ==
+== --framework scipy --task infer --device cpu --size 64 ==
+== --framework pytorch --task gemm --device cuda --size 256 ==
+== --framework pytorch --task gemm --device cuda --size 512 ==
+== --framework pytorch --task gemm --device cuda --size 1024 ==
+== --framework pytorch --task gemm --device cuda --size 2048 ==
+== --framework pytorch --task gemm --device cuda --size 4096 ==
+== --framework pytorch --task train --device cuda --size 64 ==
+== --framework pytorch --task infer --device cuda --size 64 ==
+stage3-done 2026-12-07T14:03:03Z pyrows=28
+done. 2026-12-07T14:03:03Z
