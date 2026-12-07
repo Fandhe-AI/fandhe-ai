@@ -1,7 +1,7 @@
 # 0.17.1 の 6 フレームワーク同席計測 — GB10（DGX Spark）
 
-**状態: 計測済み（5/5）・5 run 中央値を集計済み。判定一覧とスコアボードは別コミット。** crates.io `fandhe-ai =0.17.1`（framework-compare のピンは #4950。0.17.1 は 2026-12-07 公開・タグ `v0.17.1` = `4b171afc3`）を GB10（DGX Spark）で 5 ラウンド測り直した収録物と計測キット。
-RULE は `RULE.txt` で固定済み（#4953。計測 SHA `96ac014a10d078ddc8a83d2458057105729faa63`〈#4952 のマージ〉）。判定一覧（`scoreboard/gen_0171.py`・`check_0171.py`）と勝敗・前版比の表はスコアボードのコミットの範囲で、本 README には数値の表・比・勝敗を書かない。
+**状態: 判定記録済み（計測 5/5・5 run 中央値の集計・判定一覧とスコアボードの生成）。** crates.io `fandhe-ai =0.17.1`（framework-compare のピンは #4950。0.17.1 は 2026-12-07 公開・タグ `v0.17.1` = `4b171afc3`）を GB10（DGX Spark）で 5 ラウンド測り直した収録物と計測キット。
+RULE は `RULE.txt` で固定済み（#4953。計測 SHA `96ac014a10d078ddc8a83d2458057105729faa63`〈#4952 のマージ〉）。判定一覧（`scoreboard/gen_0171.py`・`check_0171.py`・`gen_0171.out`）と HTML は `scoreboard/` に置いた（下の「スコアボード」節。Artifact は未公開）。数値は判定一覧・tally の範囲で書く。
 Mac mini は `../framework-compare-0.17.1-macmini-remeasure/` で行った（#4954）。
 このキットに対応する Issue はまだ起票していない。ロック owner などの識別子は Issue 番号の代わりに `fc0171-gb10`（GB10）・`fc0171-mac`（Mac mini）を使う（Issue を起票したら所有者の判断で置き換える）。
 
@@ -17,7 +17,7 @@ Mac mini は `../framework-compare-0.17.1-macmini-remeasure/` で行った（#49
 
 ## 5 run 中央値の集計
 
-`aggregate/median_rounds.py`（0.15.0 の同名版と byte 一致）で run1..5 から、セルごとに `median_s` の中央値 round の行を選んで 1 本にした（全セルで 5 run 揃い。2 回実行して byte 一致）。stage1 の 112 行のうち `train_phases`・`infer_phases` の行は集約の対象外（0.15.0 と同じ）のため、集約後は 58 セルになる。判定・勝敗・集計表は含まない（スコアボードのコミット）。
+`aggregate/median_rounds.py`（0.15.0 の同名版と byte 一致）で run1..5 から、セルごとに `median_s` の中央値 round の行を選んで 1 本にした（全セルで 5 run 揃い。2 回実行して byte 一致）。stage1 の 112 行のうち `train_phases`・`infer_phases` の行は集約の対象外（0.15.0 と同じ）のため、集約後は 58 セルになる。判定・勝敗・集計表は含まない（下の「スコアボード」節）。
 
 | ファイル | セル数 | sha256 |
 |---|---|---|
@@ -37,6 +37,45 @@ python3 -I aggregate/median_rounds.py $g/results-dgx-0.17.1-extra-median5.jsonl 
 python3 -I aggregate/median_rounds.py $g/results-dgx-py-0.17.1-median5.jsonl $g/run{1..5}/results-dgx-py-0.17.1.jsonl
 sha256sum -c SHA256SUMS
 ```
+
+## スコアボード（判定記録）
+
+両機体を合わせた 27 セルの判定一覧とスコアボードは `scoreboard/` にある（Mac mini 側 `../framework-compare-0.17.1-macmini-remeasure/` の `macmini-series-b/` も入力に使う）。判定式・閾値・tolerance・tally の書式・noise `na` は 0.15.0 から変えていない（RULE）。生成器・検査器・`run_0171.sh`・`style.css` はキット（#4952）のまま触っていない。
+判定側（fandhe-ai reuse）の要素検証の不合格は 0 件（あれば生成が止まる）。
+
+| ファイル | 内容 |
+|---|---|
+| `scoreboard/gen_0171.py` | 生成器（判定関数は `gen_0150.py` と字句で同一）。判定一覧を標準出力へ、HTML を `--out` へ |
+| `scoreboard/check_0171.py` | HTML と判定一覧・理由表の機械照合（ピン表記 `fandhe-ai =0.17.1` の存在と、それ以外の版のピン表記の禁止を含む） |
+| `scoreboard/run_0171.sh` | 一括実行（下の手順） |
+| `scoreboard/gen_args.txt`・`body_0171.html`・`style.css`・`unreached_0171.tsv` | 両機の実測依存の引数・本文・色・理由表（1 位でない 9 セル） |
+| `scoreboard/gen_0171.out`・`scoreboard/out/scoreboard_0171.html` | 判定一覧（27 行＋tally 1 行）と HTML（生成物。コミット済み） |
+
+再現（本ディレクトリで。Linux・macOS の bash 3.2 で動く）:
+
+```bash
+cd scoreboard
+bash run_0171.sh            # rc 0 なら下の段がすべて通った
+bash run_0171.sh skeleton   # 雛形（1 位以外のセルの TSV）だけを出す
+```
+
+`run_0171.sh` の段: (0) 前版参照の照合（0.15.0 の median5 5 本と `gen_0150.out`。両機体の `RULE.txt` の sha256。回帰用の 0.14.0 の median5 5 本と `gen_0140.out`）→ (1) 字句照合（判定関数 7 本が `gen_0150.py` と関数単位で diff 0）→ (2) 回帰（0.15.0 の入力と引数を `gen_0171.py` に与えた判定一覧が、コミット済みの `gen_0150.out` と byte 一致）→ 0.17.1 の生成 → コミット済み `gen_0171.out` との `cmp` → `check_0171.py`。
+2026-12-07 に実行して rc 0（2 回実行して `gen_0171.out` と HTML が byte 一致。`gen_0171.out` は skeleton モードの判定一覧とも byte 一致）。`gen_0171.out` の sha256 は `bfff23b4891263818fe80eb42ffd7be66096ff4658598edc6aeb02164e0cf5c9`。
+
+判定一覧の tally（同一ラウンド内の対戦相手比の 5 run 中央値。`scoreboard/gen_0171.out`）:
+
+| 条件 | 1 位 | 僅差 | 負け | 判定不能 | ノイズ帯 | 計 |
+|---|---|---|---|---|---|---|
+| 0.17.1（本計測） | 18 | 3 | 6 | 1 | 未算出（対照系列なし） | 27 |
+| 0.15.0（`../framework-compare-0.15.0-remeasure/scoreboard/gen_0150.out`） | 18 | 3 | 6 | 1 | 未算出（対照系列なし） | 27 |
+
+機体別（0.17.1）: Mac mini 13 行は 1 位 9・僅差 2・負け 2（0.15.0 は 8・3・2）、GB10 14 行は 1 位 9・僅差 1・負け 4（0.15.0 は 10・0・4）。tally は 0.15.0 と同じだが、区分が変わったセルが 2 つある: Mac mini の infer Metal（僅差 0.97 → 1 位 1.00。最速の相手は PyTorch から candle に変わった）と、GB10 の gemm CPU N=512（1 位 1.09 → 僅差 0.98。run 別 0.63〜1.03）。ほかに最速の相手が変わったのは GB10 の gemm CPU N=256（負けのまま。PyTorch から candle）。
+理由表 `unreached_0171.tsv` は 0.15.0 の `unreached_0150.tsv` を引き継ぎ、1 位になった M-MTL-INF を削り、新たに 1 位でなくなった G-CPU-G512 を「分類保留（0.17.1 で新たに生じた・所有者判断は未）」で足した。引き継いだ 8 セルの分類は変えず、理由列の末尾に 0.17.1 の正式値を足した（0.17.1 では診断・区間分解をしていない）。
+**0.15.0→0.17.1 の差には、ライブラリの変更（27 セルの経路の名前つき既定は同じ。実装の変更はある）と計測日の負荷の揺れが含まれ、GB10 は 0.15.0 と同じ機体かを確かめていない**（前版比は表示のみで勝敗には使わない）。
+
+対応表（「役割・機能の対応表」9 行）は、0.15.0 の再監査 `docs/perf/framework-compare-feature-matrix-0.15.0.md`（基準 v0.15.0）を引き継いで表示し、v0.17.1 版の再監査文書は作っていない。run_0171.sh・check_0171.py・両機体の RULE・README のいずれも対応表の再監査を求めておらず、v0.17.1 では行判定が動かないことだけを確かめた（facade の `pub` 宣言は追加だけで削除・改名 0 件・追跡表と集計スクリプトは無変更・#3159 は OPEN〈#3867 は #3159 に統合して close〉。確かめた内容は HTML の注記）。v0.17.1 で増えた公開（`Sequential::fit_on` ほか）は表の件数に入れていない。件数まで直すときは、0.15.0 版と同じ手順で v0.17.1 版の再監査文書を作る（`path:line` の引き直しを含む）。
+
+Artifact（HTML の公開）は**未公開**。公開する場合は `scoreboard/out/scoreboard_0171.html` から新しいページとして公開し（0.15.0 のページは上書きしない）、GitHub Pages には載せない。
 
 以降の節は計測前に書いた計測キットの説明（0.15.0 からの変更・手順・自己テスト）である。
 
