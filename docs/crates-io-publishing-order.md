@@ -787,6 +787,19 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > 2026-12-07 に push 済み（タグ object `1b27d1a51`）。framework-compare のピン `fandhe-ai =0.15.0` は
 > 変えていない（更新は別 PR で扱う）。
 
+> **追補（2026-12-07・v0.17.1 公開完了）**: `.github/workflows/release.yml`
+> （`crate: all`・`version: 0.17.1`・`mode: publish`・`expected_sha` `4b171afc37bd7572a2984fc8e565209c701013a4`。
+> run 47812904910。事前の dry-run は run 47812161796〈成功〉。公開 ref は main の
+> `4b171afc3`＝#4948 のマージ）により、公開対象 9 クレート（`fandhe-ai-tensor-core`・
+> `fandhe-ai-autodiff`・`fandhe-ai-backend-cpu`・`fandhe-ai-backend-cuda`・`fandhe-ai-backend-metal`・
+> `fandhe-ai-backend-rocm`・`fandhe-ai-onnx-interop`・`fandhe-ai-hf-hub`・`fandhe-ai`）の
+> **v0.17.1 の公開を完了した**（9 クレートとも sparse index で `"vers":"0.17.1"` を確認済み）。
+> 認証は crates.io の Trusted Publishing（`auth: oidc`）。`fandhe-ai-hf-hub 0.17.1` の index 上の依存は
+> `serde_json` `=1.0.157`（normal）で、RUSTSEC-2026-0649・0650 の修正版が公開版に届いた。
+> リリースタグ `v0.17.1` は注釈付きタグでコミット `4b171afc3` を指し、2026-12-07 に push 済み
+> （タグ object `8676a2286`）。framework-compare のピン `fandhe-ai =0.15.0` は本公開では変えていない
+> （更新は別 PR で扱う）。
+
 > **追補（2026-12-07・v0.16.0 のタグの後付け）**: v0.16.0 は 2026-12-01 に旧
 > `crates.io release (all crates)` ワークフローの run 46588440699（head `bf0cf3dcf`）で 9 クレートとも
 > 公開済みだったが、リリースタグを付けていなかった。§11 の手順 4 に合わせ、注釈付きタグ `v0.16.0` を
@@ -1309,6 +1322,14 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2026-12-07（v0.17.1 公開完了）: `release.yml`（`crate: all`・`version: 0.17.1`・`mode: publish`・
+  `expected_sha` `4b171afc37bd7572a2984fc8e565209c701013a4`〈#4948 のマージ〉。run 47812904910。事前の
+  dry-run は run 47812161796〈成功〉）で公開対象 9 クレートの v0.17.1 の公開を完了した（9 クレートとも
+  sparse index で `"vers":"0.17.1"` を確認済み。`fandhe-ai-hf-hub 0.17.1` の依存は `serde_json`
+  `=1.0.157`）。認証は Trusted Publishing（`auth: oidc`）。注釈付きタグ `v0.17.1` は `4b171afc3`
+  （タグ object `8676a2286`）。§10 の追補に記録した。framework-compare のピン `=0.15.0` は変えていない
+  （更新は別 PR で扱う）。
+
 - 2026-12-07（v0.17.0 公開完了・v0.16.0 のタグの後付け）: `release.yml`（`crate: all`・`mode: publish`・
   `expected_sha` `cd517903c9beedf2a5bd15bb5befea4391a3ed65`〈#4941 のマージ〉。run 47785496052。事前の
   dry-run は run 47782960815〈成功〉）で公開対象 9 クレートの v0.17.0 の公開を完了した（9 クレートとも
@@ -1408,7 +1429,8 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   メンバー 5 件の版だけ）、テスト fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。
   本バンプでの外部依存の版・checksum・source の変更はない（`serde_json` は #4945 で更新済み）。
   framework-compare のピン `=0.15.0` は変えていない。移行ノート `docs/migration/0.17.1.md` を新設した。
-  publish と注釈付きタグ `v0.17.1` は未実施。
+  publish と注釈付きタグ `v0.17.1` は未実施。（追補: 2026-12-07 に `release.yml` run 47812904910 で
+  公開し、注釈付きタグ `v0.17.1` を `4b171afc3` に付けた。上の「v0.17.1 公開完了」の項）
 
 - 2026-11-04（#3852）: facade が backend-rocm を通常依存に持つようにしたことを §15.8 に記録した。単体 dry-run の注意と Phase 11 への申し送りを含む。
 
