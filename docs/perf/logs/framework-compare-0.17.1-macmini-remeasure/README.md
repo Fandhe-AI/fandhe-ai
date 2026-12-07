@@ -1,7 +1,7 @@
 # 0.17.1 の 6 フレームワーク同席計測 — Mac mini（Apple M4）
 
 **状態: 判定記録済み（計測 5/5・5 run 中央値の集計・判定一覧とスコアボードの生成）。** crates.io `fandhe-ai =0.17.1`（framework-compare のピンは #4950。0.17.1 は 2026-12-07 公開・タグ `v0.17.1` = `4b171afc3`）を Mac mini（Apple M4）の系列 B で 5 ラウンド測り直した収録物（#4954）と計測キット。
-RULE は `RULE.txt` で固定済み（#4953。計測 SHA `96ac014a10d078ddc8a83d2458057105729faa63`〈#4952 のマージ〉）。判定一覧（`gen_0171.py`・`check_0171.py`・`gen_0171.out`）と HTML は `../framework-compare-0.17.1-remeasure/scoreboard/` に置いた（下の「スコアボード」節。Artifact は未公開）。数値は判定一覧・tally の範囲で書く。
+RULE は `RULE.txt` で固定済み（#4953。計測 SHA `96ac014a10d078ddc8a83d2458057105729faa63`〈#4952 のマージ〉）。判定一覧（`gen_0171.py`・`check_0171.py`・`gen_0171.out`）と HTML は `../framework-compare-0.17.1-remeasure/scoreboard/` に置いた（下の「スコアボード」節。Artifact は 2026-12-07 に公開）。数値は判定一覧・tally の範囲で書く。
 GB10 は `../framework-compare-0.17.1-remeasure/` で行った。
 このキットに対応する Issue はまだ起票していない。ロック owner などの識別子は Issue 番号の代わりに `fc0171-mac`（Mac mini）・`fc0171-gb10`（GB10）を使う（Issue を起票したら所有者の判断で置き換える）。
 
