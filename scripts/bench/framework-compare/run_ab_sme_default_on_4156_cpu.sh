@@ -239,7 +239,7 @@ if [[ -e "$SKIP" ]]; then
   exit 1
 fi
 # 他ジョブの前提ゲートの出力先（Mac mini だけ。LABEL 入り。既存は差し替え禁止で拒否）。パスの検査もここで行い、
-# 系列の記録（SKIP・JSONL）を作る前に止める（ゲートのパスの誤りで LABEL を使い切らない。PR #4238 の Bugbot 指摘と同じ）。
+# 系列の記録（SKIP・JSONL）を作る前に止める（ゲートのパスの誤りで LABEL を使い切らない。PR #4238 のレビュー指摘と同じ）。
 # 置き場は results/raw/foreign-gate/ の下で、名前に 4156 を含む results/raw/*4156* の収録の対象から外れる
 # （orchestrate_macmini.sh がこのディレクトリを別に収録する）。絶対パスはログへ書かず sha256 だけを残す。
 if [[ "$FG_ENABLED" == 1 ]]; then

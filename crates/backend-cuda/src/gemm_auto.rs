@@ -2589,7 +2589,7 @@ mod cost_model_tests {
         )
         .expect_err(
             "m exceeding 64 * 65535 must be rejected instead of silently returning \
-             FIXED_TILE_SELECTION with an unlaunchable grid_dim.y (Cursor Bugbot, PR #675)",
+             FIXED_TILE_SELECTION with an unlaunchable grid_dim.y (review, PR #675)",
         );
         assert!(matches!(err, CudaError::InvalidShape { .. }));
     }

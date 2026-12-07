@@ -3,13 +3,13 @@
 イシュー [#167](https://github.com/Fandhe-AI/fandhe-ai/issues/167)「test(fusion): TASK-12.2a 融合効果の実測（連鎖・fan-out・transpose 混在）」の実測記録。
 受け入れ条件「実測記録が残されている」に対応する。`docs/kernel-fusion.md` §5 が本記録を実測正本として参照する。
 
-## 0-a. 実測値の再取得（RNG 二重スケーリング修正、Bugbot 指摘対応）
+## 0-a. 実測値の再取得（RNG 二重スケーリング修正、レビュー指摘対応）
 
 初版計測時、`seeded_tensor_unit_range`（`crates/backend-cpu/tests/
 fusion_effect_perf.rs`）が `Xorshift64Star::next_f32()`（既に `[-1, 1)` を
 返す仕様。`crates/bench-harness/src/rng.rs` 参照）へさらに `* 2.0 - 1.0`
 を適用しており、実際の入力範囲が意図した `[-1, 1)` ではなく `[-3, 1)`
-になっていた（Cursor Bugbot 指摘、PR #405）。二重スケーリングを除去した
+になっていた（レビュー指摘、PR #405）。二重スケーリングを除去した
 うえで全パターンを 5 回再計測し、本記録の §4〜§6 を実測値・中央値方式
 （`coding-rust.md`「5 回計測の中央値」準拠）で更新した。連鎖・fan-out・
 `ew_2d_contig` の傾向・速度比は初版と有意差なし。`ew_transpose` のみ、

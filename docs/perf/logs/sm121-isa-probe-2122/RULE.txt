@@ -174,7 +174,7 @@
   1 か所・待ちの 1 回（parity 0）をソース構造として静的に検査する（実行時の転送量までは保証しない）。
   撤去の経緯: 旧 tma.oob_tx_partial（expect_tx を範囲内の 128 B だけにして残りを第 2 phase で追加）は、
   同じ転送の残量を第 2 phase では補えず、第 1 待ちが完了しない／第 2 phase に転送が来ず永久に待ち続け、
-  観測が得られなかった（PR #2475 の Codex P1・Bugbot High）。部分 expect_tx は未定義動作を突くため
+  観測が得られなかった（PR #2475 の Codex P1）。部分 expect_tx は未定義動作を突くため
   安全な観測方法がなく、プローブごと撤去した。
   順序: smem 初期化の後に全スレッドが fence.proxy.async.shared::cta、mbarrier を init したスレッドが
   fence.mbarrier_init.release.cluster を出してから（multicast は barrier.cluster 同期のあとで）発行する。

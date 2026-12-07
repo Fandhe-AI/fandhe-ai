@@ -106,7 +106,7 @@ run_gate() {
     # R2/R3 FAIL を区別して扱う（R1 FAIL は REJECT 確定・R2/R3 FAIL は
     # 機構契約の不成立として記録し性能 A/B は参考値扱い）ため、`--skip`
     # で明示的に除外し R1 相当のテストのみを対象にする（codex-review・
-    # Cursor Bugbot 指摘。イシュー #1694 PR レビュー是正）。R2/R3 は本関数
+    # レビュー指摘。イシュー #1694 PR レビュー是正）。R2/R3 は本関数
     # 後段で個別に実行する。
     cargo test -p fandhe-ai-backend-metal --release --test gemm_te_parity \
         -- --ignored --nocapture --test-threads=1 \

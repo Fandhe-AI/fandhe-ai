@@ -1176,7 +1176,7 @@ elementwise 遅延グラフを構成しないため、backward 側に新たな�
   パターン（「`BackendOps` の非破壊拡張（デフォルトメソッド追加等）」
   `backend_ops.rs:27` 付近）をそのまま踏襲する。
 
-  Cursor Bugbot 指摘（本 PR review）への修正: 当初案は `run_fused` の
+  レビュー指摘（本 PR review）への修正: 当初案は `run_fused` の
   引数型 `FusionPlan` を未定義のまま `pub trait BackendOps`（外部クレート
   `backend-cpu`／`backend-cuda`／`backend-metal` が実装）のメソッド
   シグネチャに置いていた。`FusionOp`／`FusionNode`／`FusionGraph`（§2）は
@@ -1758,8 +1758,8 @@ PoC-9 実測（`ew4`／`ew6`／`ew_fanout`）が示す構成は `add`／`mul` �
   常に埋まっている必須所有値〉を借用し forward の遅延グラフの融合を
   試みて `Unsupported`／`ShapeMismatch` は `ops` の per-op メソッドへ
   フォールバックし〈それも失敗すれば `?` で伝播する〉、それ以外の失敗は
-  フォールバックせず `?` で伝播する。**追記（2026-08-08・Cursor
-  Bugbot・PR #403 是正）**: `ShapeMismatch` も `Unsupported` と同じ
+  フォールバックせず `?` で伝播する。**追記（2026-08-08・レビュー
+  指摘・PR #403 是正）**: `ShapeMismatch` も `Unsupported` と同じ
   フォールバック対象へ追加した。`build_lazy_plan` は broadcast を伴う
   elementwise 連鎖（bias add 等）の leaf shape を検査しないため
   `FusionPlan` 自体は構築できるが、`run_fused` 実装（`backend-cpu::

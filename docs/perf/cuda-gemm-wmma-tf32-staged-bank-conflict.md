@@ -136,7 +136,7 @@ cargo test -p fandhe-ai-backend-cuda --lib --release --features internal-diagnos
 #    〈--path wmma_tf32 限定〉。未指定〈既定〉は本番経路〈b_pad=68 固定・
 #    static 共有メモリ〉、指定時は render_wmma_tf32_staged（**static**
 #    共有メモリ変種。本番と同一の __shared__ 宣言・同一 occupancy）を
-#    b_pad=N でコンパイル・起動する。PR #769 Bugbot 指摘 review id
+#    b_pad=N でコンパイル・起動する。PR #769 のレビュー指摘 review id
 #    4978031442 の是正: 当初は動的共有メモリ変種
 #    〈render_wmma_tf32_staged_dyn。c_tile を as_tile/bs_tile へエイリアス
 #    し約 29KiB・3 blocks/SM〉を使っており、3a〈本番・static・

@@ -90,7 +90,7 @@ allocator()` を削除し `DeviceAllocator` の実装インスタンスをいず
   - `pub struct PoolStats { .. }`（確保回数〈`alloc_count`〉・再利用
     回数〈`reuse_count`〉・解放回数・解放済みバイト数〈`released_bytes`〉・
     現在キャッシュ済みバイト数〈`cached_bytes`〉・返却待ちバイト数
-    〈`pending_return_bytes`。Cursor Bugbot 指摘対応。§3.3「Metal」の
+    〈`pending_return_bytes`。レビュー指摘対応。§3.3「Metal」の
     `pending_pool_returns` を可視化するための新設フィールド。詳細は
     下記「フィールド更新契約」〉・`capacity_waste_bytes`〈§3.4 の内部
     断片化可視化〉等の数値のみ。ハンドル・ポインタ・trait object を
@@ -193,7 +193,7 @@ allocator()` を削除し `DeviceAllocator` の実装インスタンスをいず
       専用の統計専用メソッド。**ハンドルを一切受け取らない**。
       **`SizeClassPool<H>` 内部の `Mutex<PoolCore<H>>` を一切取らない
       lock-free メソッド**〈`AtomicU64::fetch_add`。§3.5「Metal
-      `pending_pool_returns` の排他制御」参照。Cursor Bugbot・
+      `pending_pool_returns` の排他制御」参照。
       codex-review 再指摘対応。旧稿は `BatchSlots` のロックを解放した
       **後**に呼ぶ契約としていたが、これは `Drop` の push と本メソッド
       呼び出しの間に別スレッドの `synchronize()` が割り込む競合を生み、
@@ -257,8 +257,8 @@ allocator()` を削除し `DeviceAllocator` の実装インスタンスをいず
     | `alloc_count` | `record_allocation` 呼び出しごとに `+1` | なし（単調増加のカウンタ） | 新規物理確保の回数 |
     | `reuse_count` | `take` 成功（`Some` を返した）ごとに `+1`（実装は `take` 自身ではなく、`Some` を受け取った直後に呼ぶ `record_reuse` が加算する。§8.2「具体メソッドの引数形状の微調整」の範囲・PR #1063） | なし（単調増加のカウンタ） | フリーリストからの再利用ヒット回数 |
     | `cached_bytes` | `put` で `+class_bytes` | `take` 成功で `−class_bytes`（取り出した分）／`take_one_for_release` で `−class_bytes`（取り出した分） | フリーリストが現在保持する総バイト数。恒等式 `cached_bytes == Σ(フリーリスト中の各エントリの class_bytes)` を常に満たす |
-    | `pending_return_bytes`（`AtomicU64`。`Mutex<PoolCore<H>>` の外） | `record_pending_return(class_bytes)` 呼び出しごとに `+class_bytes`（`fetch_add`／`Relaxed`。`PooledMetalHandle::Drop` が `pending_pool_returns` へ push するのと**同一の `BatchSlots` クリティカルセクション内**で呼ぶ。§3.3「Metal」・§3.5） | `record_pending_merge(class_bytes)` 呼び出しごとに `−class_bytes`（`fetch_sub`／`Relaxed`。`MetalContext::synchronize()` が `pending_pool_returns` から `std::mem::take` するのと**同一の `BatchSlots` クリティカルセクション内**で呼ぶ。`record_loan_end` は既に `Drop` 時点で呼び出し済みのためここでは呼ばない。下記「Metal の返却待ちバイト数」参照） | CUDA・CPU では常に `0`（`pending_pool_returns` 相当の機構を持たないため呼ばれない）。push／`take` と加減算が同一クリティカルセクションで対になるため（Cursor Bugbot・codex-review 再指摘対応。旧稿は `BatchSlots` ロック解放後に加減算する契約だったため、別スレッドの `synchronize()` が先着すると `record_pending_merge` の減算が `record_pending_return` の加算より先に走り、`saturating_sub` で `0` に張り付いた後の加算が恒久的な誤差として残り得た）、`pending_return_bytes` に恒久的な誤差は生じない。ただし `record_pending_merge`〈ロック内〉と `put`〈ロック解放後〉の間の短い窓では、当該バイト数は `pending_return_bytes` にも `cached_bytes` にも含まれない中間状態になる（二重計上にはならず、`max_pool_bytes`／LRU の判定〈§3.4〉は実態より少なく見える保守側にのみ振れる） |
-    | `capacity_waste_bytes` | `record_allocation` で `+(class_bytes − logical_bytes)`／`take` 成功で `+(class_bytes − bytes)`〈`bytes` はその回の `take` 呼び出しの論理バイト数。実装は `take` 自身ではなく `record_reuse` が加算する（`reuse_count` と同じ理由。上記行参照）。codex-review P2・Cursor Bugbot 指摘対応: 旧稿はこの加算が実装から漏れており、再利用貸出後に `record_loan_end` が減算しても対応する加算がなく過小表示・`debug_assert!` 失敗を招いていた（PR #1063）〉 | 対応する貸出が終了する時（`record_loan_end(logical_bytes, class_bytes)` 呼び出しごとに `−(class_bytes − logical_bytes)`。**この `logical_bytes` はその貸出が `record_allocation` または `take` で開始した時点の値と同一でなければならない**〈RAII ラッパーが自身の `logical_bytes` フィールドに保持し続けることで担保する〉 | **意味論はストック量**（現在貸出中の全ハンドルについて `Σ(class_bytes − logical_bytes)` を表すリアルタイムの内部断片化実測値であり、`capacity_waste_bytes` 単体では「これまでの累積無駄」ではない）。`release_cached()` の再挿入（`put` のみ・`record_loan_end` を伴わない）はこのフィールドに影響しない（対象エントリは貸出中ではなくアイドルだったため） |
+    | `pending_return_bytes`（`AtomicU64`。`Mutex<PoolCore<H>>` の外） | `record_pending_return(class_bytes)` 呼び出しごとに `+class_bytes`（`fetch_add`／`Relaxed`。`PooledMetalHandle::Drop` が `pending_pool_returns` へ push するのと**同一の `BatchSlots` クリティカルセクション内**で呼ぶ。§3.3「Metal」・§3.5） | `record_pending_merge(class_bytes)` 呼び出しごとに `−class_bytes`（`fetch_sub`／`Relaxed`。`MetalContext::synchronize()` が `pending_pool_returns` から `std::mem::take` するのと**同一の `BatchSlots` クリティカルセクション内**で呼ぶ。`record_loan_end` は既に `Drop` 時点で呼び出し済みのためここでは呼ばない。下記「Metal の返却待ちバイト数」参照） | CUDA・CPU では常に `0`（`pending_pool_returns` 相当の機構を持たないため呼ばれない）。push／`take` と加減算が同一クリティカルセクションで対になるため（codex-review 再指摘対応。旧稿は `BatchSlots` ロック解放後に加減算する契約だったため、別スレッドの `synchronize()` が先着すると `record_pending_merge` の減算が `record_pending_return` の加算より先に走り、`saturating_sub` で `0` に張り付いた後の加算が恒久的な誤差として残り得た）、`pending_return_bytes` に恒久的な誤差は生じない。ただし `record_pending_merge`〈ロック内〉と `put`〈ロック解放後〉の間の短い窓では、当該バイト数は `pending_return_bytes` にも `cached_bytes` にも含まれない中間状態になる（二重計上にはならず、`max_pool_bytes`／LRU の判定〈§3.4〉は実態より少なく見える保守側にのみ振れる） |
+    | `capacity_waste_bytes` | `record_allocation` で `+(class_bytes − logical_bytes)`／`take` 成功で `+(class_bytes − bytes)`〈`bytes` はその回の `take` 呼び出しの論理バイト数。実装は `take` 自身ではなく `record_reuse` が加算する（`reuse_count` と同じ理由。上記行参照）。codex-review P2 指摘対応: 旧稿はこの加算が実装から漏れており、再利用貸出後に `record_loan_end` が減算しても対応する加算がなく過小表示・`debug_assert!` 失敗を招いていた（PR #1063）〉 | 対応する貸出が終了する時（`record_loan_end(logical_bytes, class_bytes)` 呼び出しごとに `−(class_bytes − logical_bytes)`。**この `logical_bytes` はその貸出が `record_allocation` または `take` で開始した時点の値と同一でなければならない**〈RAII ラッパーが自身の `logical_bytes` フィールドに保持し続けることで担保する〉 | **意味論はストック量**（現在貸出中の全ハンドルについて `Σ(class_bytes − logical_bytes)` を表すリアルタイムの内部断片化実測値であり、`capacity_waste_bytes` 単体では「これまでの累積無駄」ではない）。`release_cached()` の再挿入（`put` のみ・`record_loan_end` を伴わない）はこのフィールドに影響しない（対象エントリは貸出中ではなくアイドルだったため） |
     | `released_bytes` | `record_release(class_bytes)` 呼び出しごとに `+class_bytes`（`release_cached()`〈内部メソッド。§3.1「2 段構成の命名規約」〉のフェーズ (ii) で個別解放が成功するたびに呼ぶ） | なし（単調増加のカウンタ） | §3.6 (2) 参照。プロセス起動からの累積解放バイト数（診断用） |
 
     **Metal の返却待ちバイト数（`pending_return_bytes`）と
@@ -281,7 +281,7 @@ allocator()` を削除し `DeviceAllocator` の実装インスタンスをいず
     実装。§3.1「2 段構成の命名規約」）が踏む手順（stream 同期 2 回・
     個別解放・driver トリムの 4 フェーズ）の詳細契約・各フェーズの
     `Err` 種別・状態一貫性は **§3.6 (2) を正とし、ここでは重複記載
-    しない**（Cursor Bugbot 指摘対応で 3 → 4 フェーズへ改訂した際に
+    しない**（レビュー指摘対応で 3 → 4 フェーズへ改訂した際に
     本節と §3.6 (2) の二重管理が生じないようにするため）。
   - `SizeClassPool<H>: Send + Sync where H: Send`（`Mutex<PoolCore<H>>`
     で保護する内部実装。§3.5 参照）。
@@ -510,7 +510,7 @@ jemalloc 型の方式を採用する: 2 の冪ごとの区間（オクターブ�
 |---|---|---|
 | 最小 | `bytes == 0` | プール非経由（従来どおり空ハンドルを即返す） |
 | 極小 | 1 B 〜 255 B | 256 B（小帯の最小クラス）へ切り上げてプール経由とする（小帯と同一のフリーリストを使う。専用クラスは設けない） |
-| 小 | 256 B 〜 1 MiB | 各オクターブを `1x`／`1.25x`／`1.5x`／`1.75x` の 4 段に分割（内部断片化の理論上限 25%）。`(1.75x, 2x]` の範囲（4 段目の丸め先を超える端数）は次オクターブの `1x`（`= 2x`）へ切り上げる（Cursor Bugbot High 指摘対応・PR #1063。旧稿の `pool_core.rs::size_class_for` 実装はこの範囲を「到達不能」と誤って前提し `BackendError` を返していた） |
+| 小 | 256 B 〜 1 MiB | 各オクターブを `1x`／`1.25x`／`1.5x`／`1.75x` の 4 段に分割（内部断片化の理論上限 25%）。`(1.75x, 2x]` の範囲（4 段目の丸め先を超える端数）は次オクターブの `1x`（`= 2x`）へ切り上げる（レビューの High 指摘対応・PR #1063。旧稿の `pool_core.rs::size_class_for` 実装はこの範囲を「到達不能」と誤って前提し `BackendError` を返していた） |
 | 大 | 1 MiB 超 〜 64 MiB 未満 | 2 MiB 単位切り上げ（exclusive プール。1 バッファ 1 エントリ） |
 | 巨大 | 64 MiB 以上 | 完全一致のみ・保持上限 1 エントリ／クラス |
 
@@ -637,7 +637,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
     `pool.record_pending_return(class_bytes)`（§3.1。`SizeClassPool<H>`
     の `Mutex<PoolCore<H>>` を取らない lock-free な統計専用メソッド）を
     呼んで `pending_return_bytes` を加算する（codex-review PR #1056 P1
-    是正・Cursor Bugbot 再指摘対応。旧稿は本メソッド呼び出しを
+    是正・レビューの再指摘対応。旧稿は本メソッド呼び出しを
     `BatchSlots` のロックを解放した**後**に置いており、push と加算の
     間に別スレッドの `synchronize()` が割り込んで先に `record_pending_
     merge` を実行してしまう競合が生じ得た。`record_pending_return` は
@@ -661,7 +661,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
     `(class_bytes, handle, pool)` について
     `pool.record_pending_merge(class_bytes)`（§3.1。lock-free。
     `pending_return_bytes` を減算する）を呼ぶ（codex-review PR #1056
-    P1 是正・Cursor Bugbot 再指摘対応。`take` と同一ロック区間内で
+    P1 是正・レビューの再指摘対応。`take` と同一ロック区間内で
     呼ぶことにより、`Drop` 側の push＋加算〈同じく単一クリティカル
     セクション〉との間で加算と減算の順序が入れ替わることが構造的に
     起こらなくなる。§3.1「統計専用メソッドの検証」参照）。**その後
@@ -674,7 +674,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
     と、ロック外での `put` 呼び出し）は、`waitUntilCompleted()` の
     実行時エラーの有無に関わらず、すなわち `synchronize()` が `Ok` を
     返す場合・`Err` を返す場合のいずれでも必ず行う**（codex-review PR
-    #1056 P1 是正・Cursor Bugbot 指摘対応。理由: `waitUntilCompleted()`
+    #1056 P1 是正・レビュー指摘対応。理由: `waitUntilCompleted()`
     から復帰した時点で、対象コマンドバッファは成功・失敗いずれの結果
     であっても GPU 上での実行は完了しており、GPU 側がそのバッファを
     これ以上参照することはないため、合流〈フリーリストへの返却〉自体の
@@ -694,7 +694,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
     `take_one_for_release` によるフリーリスト走査を伴う操作
     （`release_cached_device_memory()` のフェーズ (ii)。§3.6 (2)）は、
     Metal では**必ずこの `synchronize()` の完了（`Ok`／`Err` いずれも
-    含む）を先に待ってから開始する**契約とする（Cursor Bugbot 指摘
+    含む）を先に待ってから開始する**契約とする（レビュー指摘
     「`pending_pool_returns` がフリーリスト外に置かれ
     `release_cached`／`take_one_for_release`／`cached_bytes`／LRU から
     見えない」への対応。§3.4・§3.6 (2) 参照。completion handler
@@ -741,7 +741,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
   OOM 時は `release_cached()` を 1 回実行してから再試行し、それでも
   失敗すれば `BackendError::DeviceAllocationFailed` を返す（fail-closed。
   無限リトライしない）。
-  - **`max_pool_bytes`／LRU 判定の対象（Cursor Bugbot 指摘対応。§3.3
+  - **`max_pool_bytes`／LRU 判定の対象（レビュー指摘対応。§3.3
     「Metal」の `pending_pool_returns` を含める）**: `max_pool_bytes`
     超過判定・グローバル LRU（クラス別アイドル上限）はいずれも
     `PoolStats::cached_bytes + PoolStats::pending_return_bytes`
@@ -766,7 +766,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
     係数上限（2 倍以内。`docs/peak-memory-coefficient-decision.md`）
     自体は変更しない。この一時超過の可能性自体は §0 の不変事項
     （REQ-14）に対する追加の注記として明記する。
-  - **Metal の OOM フォールバック順序（Cursor Bugbot 指摘対応）**:
+  - **Metal の OOM フォールバック順序（レビュー指摘対応）**:
     Metal では OOM フォールバックが呼ぶ `release_cached()`（内部
     メソッド）が §3.6 (2) の Metal 版フェーズ (i)（`synchronize()`。
     `pending_pool_returns` の全件合流を含む。§3.3「Metal」）→ フェーズ
@@ -831,7 +831,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
   ため、CPU 実装が必要になった際は恒等実装（`Vec` 確保をそのまま返す）
   で満たせる。
 - **Metal `pending_pool_returns` の排他制御（codex-review PR #1056 P1
-  是正・Cursor Bugbot 再指摘対応で精密化。§3.3「Metal」参照）**:
+  是正・レビューの再指摘対応で精密化。§3.3「Metal」参照）**:
   `MetalContext` の `pending_pool_returns` は既存 `Mutex<BatchSlots>`
   （`open`／`committed` と同じロック。`crates/backend-metal/src/
   context.rs`）へ同居させ、専用の別ロックを設けない。理由は (i)
@@ -857,7 +857,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
   一切取らない）に操作するため、`BatchSlots` のロックを保持したまま
   呼んでもロック順序のネスト・デッドロックが起こらない。
 
-  この例外は単なる許容ではなく**必須の契約**である（Cursor Bugbot
+  この例外は単なる許容ではなく**必須の契約**である（レビューの
   再指摘対応。旧稿は atomic 系メソッドも Mutex 系操作と同様に
   「ロックを解放した後に呼ぶ」としていたが、これは `pending_pool_
   returns` への push／`take`〈`BatchSlots` ロックで直列化される〉と
@@ -911,7 +911,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
    REQ-14 の要求する解放 API）。**手順は §3.1「解放時の所有権遷移」の
    トランザクション型 API（`take_one_for_release`／`put`）に従う
    （codex-review PR #1056 P1 是正。旧稿の一括 `drain()` を置き換えた）**。
-   **以下は CUDA の 4 段構成を示す（Cursor Bugbot High 是正。旧稿は 3 段で、
+   **以下は CUDA の 4 段構成を示す（レビューの High 是正。旧稿は 3 段で、
    `cuMemFreeAsync` のエンキューのみで完了を待たずに driver トリムを
    呼んでいたため、トリムが未完了の解放を見落としていた）。Metal・CPU
    の該当フェーズは本項目末尾「バックエンド別の該当フェーズ」表を
@@ -938,7 +938,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
    確認するためであり、この同期を経ずに (iv) のトリムを呼ぶと
    「プールが現在保持する空き領域のうち閾値超過分」しか対象にしない
    `cuMemPoolTrimTo(0)` がステップ (ii) の解放分をまだ観測できず、
-   driver 予約メモリを取りこぼす（Cursor Bugbot 指摘の欠陥そのもの）。
+   driver 予約メモリを取りこぼす（レビュー指摘の欠陥そのもの）。
    **この 2 回目の同期が失敗した場合**、ステップ (ii) で drop した
    ハンドルは既に Rust の値としては存在せず（drop 済みであり `put` で
    フリーリストへ戻す対象が無い）、`PoolStats::cached_bytes` も
@@ -958,7 +958,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
    「REQ-14 との整合」が別途扱う既知の差分）。
 
    **`Err` の種別（呼び出し元が状態を誤認しないための区別。Cursor
-   Bugbot 指摘対応）**: `release_cached()` の戻り値は `Result<u64,
+   レビュー指摘対応）**: `release_cached()` の戻り値は `Result<u64,
    BackendError>` とする（§3.1 の内部メソッド定義）。`Err` は次の
    いずれかであり、呼び出し元（LRU／OOM フォールバック。§3.4）は
    種別ごとに異なる状態を前提としてよい:
@@ -966,7 +966,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
      に `"pre-free sync"` 等の識別可能な理由文字列を含める）: **共通
      契約は「解放対象としてのフリーリスト走査・取り出し（`take_one_
      for_release` の呼び出し）を一切開始しない」ことであり、「フリー
-     リストへ一切触れない」ことまでは要求しない**（Cursor Bugbot 指摘
+     リストへ一切触れない」ことまでは要求しない**（レビュー指摘
      対応。旧稿は後者〈CUDA にのみ当てはまる帰結〉を共通契約として
      誤って記載していた）。バックエンドごとの帰結は次のとおり:
      CUDA は `pending_pool_returns` 相当の合流機構を持たないため文字
@@ -1093,14 +1093,14 @@ fresh/reuse の 4 通り）:
 | `SizeClassPool<H>::register(class_bytes, handle)` で新規確保ハンドルをフリーリストへ記帳する（旧稿） | 確保直後のハンドルを `register` でフリーリストへ登録し、`take` で取り出して貸し出す設計 | フリーリストへの登録と貸出の間で所有権移転が定義されておらず、貸出中のハンドルが `take()` で別演算へ再取得できてしまう（use-after-return・上書きの構造的欠陥。codex-review PR #1056 P1）。本設計（§3.1）は `register` を廃止し、新規確保直後は RAII 貸出ラッパーが排他的に所有し、`put` は `Drop` 時のみ呼ばれる契約へ変更した |
 | `SizeClassPool<H>::drain() -> Vec<H>` で一括解放する（旧稿） | 解放時にフリーリストの全ハンドルを一括で取り出し、呼び出し元が順次解放する設計 | `drain` した時点で全ハンドルがプールの管理外になるため、途中で stream 同期・driver トリムが失敗しても取り出し済みハンドルをキャッシュへ戻す先がなく、§3.6 (2) の「未解放エントリはキャッシュへ残す」・§3.4 の「残存分のみ再試行」という fail-closed 契約を実現できない（codex-review PR #1056 P1）。本設計（§3.1）は `take_one_for_release` による 1 件ずつのトランザクション型取り出しと `put` による失敗時再挿入へ変更した |
 | Metal も CUDA と同様に `PooledMetalHandle::Drop` で即座に `pool.put()` する（旧稿） | RAII ラッパーの `Drop` 実装を CUDA／Metal で共通化し、所有権を取り出した後ただちに `pool.put()` する | Metal のコマンド実行は非同期であり、`Drop` 時点で GPU 側の読み書きが完了している保証がない。§3.3「Metal」（#1054 §3.4 由来）は「in-flight バッチの保持列から外れる（`synchronize()` される）まで再貸出ししない」契約を既に確定させており、即時 `put()` はこの契約に違反し、返却直後に別演算へ `take()` されたバッファが実行中カーネルの入出力を上書きしうる（codex-review PR #1056 P1）。本設計（§3.3・§3.5）は `MetalContext` の `pending_pool_returns`（`Mutex<BatchSlots>` 保護）へ所有権を一時的に委譲し、`synchronize()` 完了後にのみ `put()` する機構へ変更した。CUDA は stream 順序保証（§3.3「返却の GPU 完了待ち契約」）により即時 `put()` のままで安全なため、この変更は Metal 側にのみ適用する |
-| release_cached() を stream 同期 1 回 → 個別解放 → driver トリムの 3 段のままにする（旧稿） | `cuMemFreeAsync` の enqueue（個別解放）直後に `cuMemPoolTrimTo` を呼ぶ | `cuMemFreeAsync` はエンキューのみで完了を待たないため、直後の trim はまだ driver 側に解放が反映されていないメモリを見落とす（Cursor Bugbot High 指摘）。本設計（§3.6 (2)）は個別解放後にもう 1 回 stream 同期を挟む 4 段構成へ変更し、この 2 回目の同期の失敗はハンドルが既に drop 済み（再挿入不可）であることを踏まえた専用の `Err` 種別で区別する |
+| release_cached() を stream 同期 1 回 → 個別解放 → driver トリムの 3 段のままにする（旧稿） | `cuMemFreeAsync` の enqueue（個別解放）直後に `cuMemPoolTrimTo` を呼ぶ | `cuMemFreeAsync` はエンキューのみで完了を待たないため、直後の trim はまだ driver 側に解放が反映されていないメモリを見落とす（レビューの High 指摘）。本設計（§3.6 (2)）は個別解放後にもう 1 回 stream 同期を挟む 4 段構成へ変更し、この 2 回目の同期の失敗はハンドルが既に drop 済み（再挿入不可）であることを踏まえた専用の `Err` 種別で区別する |
 | `SizeClassPool<H>` を `take`／`put`／解放系メソッドのみに留め、新規確保は統計を一切更新しない（旧稿） | 新規確保は `take` を経由せず RAII ラッパーが直接包むため、`SizeClassPool<H>` はハンドルの custody を持つ操作（`take`／`put`／`take_one_for_release`）でしか統計を更新できないという前提のまま設計する | 新規確保の発生・その内部断片化（`class_bytes − logical_bytes`）を記録する経路が存在せず、`alloc_count`／`capacity_waste_bytes` という `PoolStats` の宣言済みフィールドを実装不能にする（codex-review PR #1056 P1）。本設計（§3.1）は `record_allocation`／`record_loan_end`（いずれもハンドルを受け取らない統計専用メソッド）を追加し、ハンドルの custody とは独立に統計だけを更新できるようにした |
 | 公開 `BackendOps::release_cached_device_memory()` の doc comment を「`Err` は 2 種類」のまま維持する（旧稿） | トリム前 stream 同期失敗・driver トリム失敗の 2 種類のみを doc comment に列挙する | §3.6 (2) の 4 フェーズ設計（post-free sync 失敗を含む）と矛盾し、実装者が post-free sync 失敗を表現・伝播できず fail-closed 契約を破るおそれがある（codex-review PR #1056 P1）。本設計（§3.1・§3.6 (2)）は doc comment を §3.6 (2)「バックエンド別の該当フェーズ」表を参照する形へ改め、CUDA／Metal／CPU 別の該当フェーズを明記した |
-| `pending_pool_returns` の会計を `PoolStats` の外に置いたままにする（旧稿） | `cached_bytes`・`release_cached`・LRU 判定はいずれもフリーリストのみを見る設計のままにする | Metal では `Drop` 後 `synchronize()` されるまでのバッファが `cached_bytes`・LRU・`release_cached_device_memory()` のいずれからも不可視になり、`cached_bytes == 0` でも実際にはデバイスメモリが保持され得る（Cursor Bugbot High 指摘）。本設計（§3.1・§3.3・§3.4）は `PoolStats::pending_return_bytes` を新設して可視化し、`max_pool_bytes`／LRU 判定を `cached_bytes + pending_return_bytes` へ拡張し、`release_cached_device_memory()` の Metal 版フェーズ (i)（`synchronize()`）が `pending_pool_returns` を必ず全件フリーリストへ合流させてから後続のフリーリスト走査を行う契約とした |
-| Metal フェーズ (i) 共通失敗契約を「フリーリストへ一切触れない」のまま CUDA・Metal 共通にする（旧稿） | `synchronize()`（Metal のフェーズ (i)）が `Err` を返した場合は `pending_pool_returns` の合流を行わず、フリーリストを CUDA と同様に完全に無傷のまま保つ | `synchronize()` は `Ok`／`Err` いずれで復帰する場合も `waitUntilCompleted()` の完了を経ており、GPU 側は対象バッファをこれ以上参照しないため、合流自体を `Err` 時に見送る安全上の理由がない。むしろ合流を見送ると、次回以降の `synchronize()` まで返却待ちバッファがフリーリストへ入らず回収が遅延し続ける（Cursor Bugbot Medium 指摘）。本設計（§3.3・§3.6 (2)）は共通契約を「解放対象としてのフリーリスト走査・取り出しは開始しない」へ narrow 化し、Metal の合流（`put` のみ・`take_one_for_release` を伴わない）はこの契約と両立すると整理した |
-| Metal `Drop`／`synchronize()` が `BatchSlots` ロック保持中に直接 `PoolStats::pending_return_bytes` を増減する（旧稿） | `pending_pool_returns` への push／`take` と同一ロック区間内で `SizeClassPool<H>` の統計フィールドも直接書き換える | `SizeClassPool<H>` の統計は内部の別 `Mutex<PoolCore<H>>` で保護されており、`BatchSlots` のロックを保持したままこれに触れるとロック順序がネストし、§3.5 冒頭の「ロックを保持したまま外部呼び出しを行わない」方針・デッドロック回避方針と両立しない（Cursor Bugbot Medium 指摘）。本設計（§3.1・§3.3・§3.5）は `record_pending_return`／`record_pending_merge`（ハンドルを一切受け取らない統計専用メソッド）を新設し、いずれも `BatchSlots` のロックを解放した後に呼ぶ契約とした。ロック解放から統計反映までの短い窓で `pending_return_bytes` が実態と一時的にずれることは許容し明記した |
+| `pending_pool_returns` の会計を `PoolStats` の外に置いたままにする（旧稿） | `cached_bytes`・`release_cached`・LRU 判定はいずれもフリーリストのみを見る設計のままにする | Metal では `Drop` 後 `synchronize()` されるまでのバッファが `cached_bytes`・LRU・`release_cached_device_memory()` のいずれからも不可視になり、`cached_bytes == 0` でも実際にはデバイスメモリが保持され得る（レビューの High 指摘）。本設計（§3.1・§3.3・§3.4）は `PoolStats::pending_return_bytes` を新設して可視化し、`max_pool_bytes`／LRU 判定を `cached_bytes + pending_return_bytes` へ拡張し、`release_cached_device_memory()` の Metal 版フェーズ (i)（`synchronize()`）が `pending_pool_returns` を必ず全件フリーリストへ合流させてから後続のフリーリスト走査を行う契約とした |
+| Metal フェーズ (i) 共通失敗契約を「フリーリストへ一切触れない」のまま CUDA・Metal 共通にする（旧稿） | `synchronize()`（Metal のフェーズ (i)）が `Err` を返した場合は `pending_pool_returns` の合流を行わず、フリーリストを CUDA と同様に完全に無傷のまま保つ | `synchronize()` は `Ok`／`Err` いずれで復帰する場合も `waitUntilCompleted()` の完了を経ており、GPU 側は対象バッファをこれ以上参照しないため、合流自体を `Err` 時に見送る安全上の理由がない。むしろ合流を見送ると、次回以降の `synchronize()` まで返却待ちバッファがフリーリストへ入らず回収が遅延し続ける（レビューの Medium 指摘）。本設計（§3.3・§3.6 (2)）は共通契約を「解放対象としてのフリーリスト走査・取り出しは開始しない」へ narrow 化し、Metal の合流（`put` のみ・`take_one_for_release` を伴わない）はこの契約と両立すると整理した |
+| Metal `Drop`／`synchronize()` が `BatchSlots` ロック保持中に直接 `PoolStats::pending_return_bytes` を増減する（旧稿） | `pending_pool_returns` への push／`take` と同一ロック区間内で `SizeClassPool<H>` の統計フィールドも直接書き換える | `SizeClassPool<H>` の統計は内部の別 `Mutex<PoolCore<H>>` で保護されており、`BatchSlots` のロックを保持したままこれに触れるとロック順序がネストし、§3.5 冒頭の「ロックを保持したまま外部呼び出しを行わない」方針・デッドロック回避方針と両立しない（レビューの Medium 指摘）。本設計（§3.1・§3.3・§3.5）は `record_pending_return`／`record_pending_merge`（ハンドルを一切受け取らない統計専用メソッド）を新設し、いずれも `BatchSlots` のロックを解放した後に呼ぶ契約とした。ロック解放から統計反映までの短い窓で `pending_return_bytes` が実態と一時的にずれることは許容し明記した |
 | `released_bytes`（backend の `release_cached()` が直接更新）を `SizeClassPool<H>` の API 一覧に含めない（旧稿） | `pending_return_bytes` 用の統計専用メソッドのみ追加し、`released_bytes` は backend 側が `PoolStats` の私有フィールドへ直接書き込む想定のままにする | 統計の所有者を `SizeClassPool<H>` に一本化する方針（§3.1）と矛盾し、backend が private 統計を直接触る記述が残ってしまう（codex-review 指摘）。本設計（§3.1）は `record_release(class_bytes)`（ハンドルを一切受け取らない統計専用メソッド）を追加し、`released_bytes` の更新経路も `SizeClassPool<H>` のメソッド呼び出しとして閉じた |
-| `record_pending_return`／`record_pending_merge` を `Mutex<PoolCore<H>>` 経由にし `BatchSlots` ロック解放後に呼ぶ（前巡の旧稿） | 統計専用メソッドを他の `Mutex` 系メソッド（`record_allocation` 等）と同じ内部ロックで保護し、`BatchSlots` のロック順序規則（ロックを保持したまま `SizeClassPool<H>` を呼ばない）にそのまま従わせる | `pending_pool_returns` への push／`take`（`BatchSlots` ロックで直列化）と、対応する加算／減算（ロック解放後に個別に呼ばれる）が別々のクリティカルセクションになるため、別スレッドの `synchronize()` が先に `record_pending_merge`（減算）を実行し `pending_return_bytes` が `0` へ張り付いた後に本来先着すべきだった `record_pending_return`（加算）が乗ることで、`pending_return_bytes` が実態より恒久的に高い値のまま戻らなくなる（Cursor Bugbot Medium・codex-review P1 再指摘。旧稿は「表示上の一時的なずれ」と過小評価していたが `max_pool_bytes`／LRU 判定〈§3.4〉を恒久的に壊す実害があった）。本設計（§3.1・§3.5）は `pending_return_bytes` を `SizeClassPool<H>` 内の `AtomicU64` とし、`record_pending_return`／`record_pending_merge` を lock-free な `fetch_add`／`fetch_sub`（`Ordering::Relaxed`）へ再定義し、`BatchSlots` のロック保持中に呼べる例外として扱うことで、push／`take` と加減算を同一クリティカルセクション内に統合し、順序逆転を構造的に排除した |
+| `record_pending_return`／`record_pending_merge` を `Mutex<PoolCore<H>>` 経由にし `BatchSlots` ロック解放後に呼ぶ（前巡の旧稿） | 統計専用メソッドを他の `Mutex` 系メソッド（`record_allocation` 等）と同じ内部ロックで保護し、`BatchSlots` のロック順序規則（ロックを保持したまま `SizeClassPool<H>` を呼ばない）にそのまま従わせる | `pending_pool_returns` への push／`take`（`BatchSlots` ロックで直列化）と、対応する加算／減算（ロック解放後に個別に呼ばれる）が別々のクリティカルセクションになるため、別スレッドの `synchronize()` が先に `record_pending_merge`（減算）を実行し `pending_return_bytes` が `0` へ張り付いた後に本来先着すべきだった `record_pending_return`（加算）が乗ることで、`pending_return_bytes` が実態より恒久的に高い値のまま戻らなくなる（codex-review P1 再指摘。旧稿は「表示上の一時的なずれ」と過小評価していたが `max_pool_bytes`／LRU 判定〈§3.4〉を恒久的に壊す実害があった）。本設計（§3.1・§3.5）は `pending_return_bytes` を `SizeClassPool<H>` 内の `AtomicU64` とし、`record_pending_return`／`record_pending_merge` を lock-free な `fetch_add`／`fetch_sub`（`Ordering::Relaxed`）へ再定義し、`BatchSlots` のロック保持中に呼べる例外として扱うことで、push／`take` と加減算を同一クリティカルセクション内に統合し、順序逆転を構造的に排除した |
 
 ## §5 検証方法（本文書内の記載の正しさ）
 
@@ -1182,7 +1182,7 @@ fresh/reuse の 4 通り）:
   `synchronize()` を呼ぶと `pending_pool_returns` が空になり
   `PoolStats::pending_return_bytes` が `0` に戻り、`cached_bytes` へ
   `+class_bytes` が反映されたうえで `put` が 1 回呼ばれること
-  （Cursor Bugbot 指摘「`cached_bytes == 0` のままメモリが保持され得る」
+  （レビュー指摘「`cached_bytes == 0` のままメモリが保持され得る」
   の回帰防止。Drop→pending→synchronize→`cached_bytes` 反映の一連の
   流れを検証する）。
   (b) 同じ CPU 単体テストで「`open`／`committed` のいずれも存在しない
@@ -1193,7 +1193,7 @@ fresh/reuse の 4 通り）:
   を呼ぶ前に必ず `pending_return_bytes == 0`（＝フェイク `synchronize()`
   が呼ばれ済み）であることをアサートする**（§3.3「Metal」の
   「フリーリスト走査を伴う操作を呼ぶ前には必ず `synchronize()` を先に
-  完了させる契約」の回帰防止。Cursor Bugbot 指摘「`pending_pool_returns`
+  完了させる契約」の回帰防止。レビュー指摘「`pending_pool_returns`
   がフリーリスト外に置かれ `release_cached`／`take_one_for_release`
   から見えない」を、プロセスの記述ではなく検証可能なアサーションとして
   固定する）。続けてフェイク `take_one_for_release` を呼ぶと、
@@ -1201,7 +1201,7 @@ fresh/reuse の 4 通り）:
   取り出せる（＝`release_cached_device_memory()` 実行後に
   `cached_bytes` が `0` になる）ことを確認する。
   (d) **フェーズ (i) 失敗時も合流することのテスト（新規。Cursor
-  Bugbot Medium 是正。§3.6 (2)「`Err` の種別」フェーズ (i) 行の回帰
+  レビューの Medium 是正。§3.6 (2)「`Err` の種別」フェーズ (i) 行の回帰
   防止）**: 同じ CPU 単体テストで、フェイク `waitUntilCompleted` が
   実行時エラー（`MTLCommandBufferStatus::Error`）を返すよう設定した
   うえで `open`／`committed` バッチが存在する状態から `synchronize()`
@@ -1220,7 +1220,7 @@ fresh/reuse の 4 通り）:
   `synchronize()` 呼び出し**後**の `take(class_bytes)` では返る
   （use-after-return の実機回帰防止）ことを確認する。
   (f) **`pending_return_bytes` の順序逆転レースの並行回帰テスト
-  （新規。Cursor Bugbot Medium・codex-review P1 再指摘対応。§3.1
+  （新規。codex-review P1 再指摘対応。§3.1
   「統計専用メソッドの検証」・§3.5「ロック順序規則（精密化）」の
   回帰防止）**: フェイクハンドル・フェイク `BatchSlots` を用いた CPU
   単体テストで、`PooledMetalHandle::Drop`（push＋`record_pending_
@@ -1256,7 +1256,7 @@ fresh/reuse の 4 通り）:
   分だけ減っていない**こと、かつ以降の未着手エントリもフリーリストに
   残ったまま `Err` が返ること。
   (c) **フェーズ (iii)（全ハンドル drop 後・トリム前の 2 回目の stream
-  同期）失敗**を模擬したフォールト注入（Cursor Bugbot 指摘の回帰防止。
+  同期）失敗**を模擬したフォールト注入（レビュー指摘の回帰防止。
   §3.6 (2)）で、全エントリの `take_one_for_release`／drop 自体は完了
   済みのため `PoolStats::cached_bytes` は 0（フェーズ (ii) 完了時点の
   値）のままであり、**いずれのハンドルも `put` で再挿入されない**
@@ -1388,7 +1388,7 @@ fresh/reuse の 4 通り）:
 
 ## §8 本設計文書で確定する事項／実装イシューで確定する事項
 
-本 PR（#1056）は codex-review・Cursor Bugbot との往復が複数巡にわたり、
+本 PR（#1056）は codex-review との往復が複数巡にわたり、
 各巡の是正が次巡で新たな不整合（trim 前後の同期順序・所有権遷移の粒度・
 統計更新経路・ロック順序等）を生む展開になった。以降のレビューで実装
 レベルの指摘が出た場合に、本文書のどこまでを「設計判断として動かさない
@@ -1473,7 +1473,7 @@ fresh/reuse の 4 通り）:
   `record_pending_merge`〉呼ぶ構成は、`put` 内の総量上限判定
   （`cached_bytes + pending_return_bytes`）が減算前の値を見るため
   合流対象エントリを二重計上し、挿入したばかりの自分自身を即座に
-  LRU 追い出しする実害が生じる（codex P2・Cursor Bugbot High 指摘。
+  LRU 追い出しする実害が生じる（codex P2 指摘。
   PR #1063 追加是正）。本実装は `SizeClassPool::put_merged`
   （`record_pending_return` 済みのエントリの合流専用。`core` の
   `Mutex` を取得した同一ロック区間内で「減算 → 挿入・容量判定」を行う
@@ -1629,7 +1629,7 @@ Metal 側実装（イシュー #1021）が §8.2 の裁量事項を以下のと�
   追加の安全弁。詳細は `pool_core.rs::SizeClassPool::put`／
   `evict_over_huge_class_limit` の doc comment を正とする）。
 - **`SizeClassPool::record_reuse(logical_bytes, class_bytes)` を新設**
-  （codex P2・Cursor Bugbot 指摘対応・PR #1063・§8.2「具体メソッドの
+  （codex P2 指摘対応・PR #1063・§8.2「具体メソッドの
   引数形状の微調整」の範囲）。`take` 成功直後に呼ぶ統計専用メソッドで、
   `reuse_count` の `+1`（旧稿は `take` 自身が加算していた）と
   `capacity_waste_bytes` の `+(class_bytes − logical_bytes)`（§3.1

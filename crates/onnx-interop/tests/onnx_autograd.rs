@@ -1168,7 +1168,7 @@ fn softmax_backward_large_upstream_grad_does_not_overflow() {
     for (i, v) in dx_slice.iter().enumerate() {
         assert!(
             v.is_finite(),
-            "dx[{i}] = {v} は有限であるべき（overflow 回帰。PR #2223 Cursor Bugbot discussion_r4072661711）"
+            "dx[{i}] = {v} は有限であるべき（overflow 回帰。PR #2223 のレビュー指摘 discussion_r4072661711）"
         );
     }
     assert!(

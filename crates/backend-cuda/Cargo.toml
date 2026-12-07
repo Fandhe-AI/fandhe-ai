@@ -56,7 +56,7 @@ name = "unified_memory_probe"
 required-features = ["internal-diagnostics"]
 
 [[example]]
-# PR #692 Bugbot 指摘（Medium, test-coverage）対応: `cuda_floor_bench` は
+# PR #692 のレビュー指摘（Medium, test-coverage）対応: `cuda_floor_bench` は
 # `#[cfg(test)] mod tests` に `reference_only_sizes_are_disjoint_from_judged_sizes`
 # （REFERENCE_ONLY_SIZES と JUDGED_SIZES の非重複を検査する不変条件テスト。
 # #502 由来）を持つが、example ターゲットは既定で `test = false`

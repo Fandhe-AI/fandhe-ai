@@ -60,7 +60,7 @@ NVIDIA GeForce RTX 3060（compute capability 8.6・Driver Version 595.71.05・CU
    cargo run -p fandhe-ai-backend-cuda --example gemm_tiled_pipeline_bench --release
    ```
    N=1024/2048/4096 それぞれについて、TFLOPS を 5 回計測中央値（`bench_harness::MeasurementConfig::default` の
-   warmup/計測 20 回以上）で記録する。**計測区間は 2 段に分かれる**（codex-review P2／Cursor Bugbot 指摘。PR #1071
+   warmup/計測 20 回以上）で記録する。**計測区間は 2 段に分かれる**（codex-review P2 指摘。PR #1071
    `gemm_tiled_pipeline_bench.rs` モジュールコメント「計測区間の統一」参照。異なる区間の TFLOPS を同じ比率へ混ぜると
    「転送有無の違い」が「stage 数増加による改善」として誤計上されるため、実装は比較を分離済み）:
    - **転送込み同士**: `tiled_f32`（本番既定経路） vs `pipeline3`（既定 3 stage・転送込み）。`pipeline3_over_tiled`

@@ -507,7 +507,7 @@ def head_index_bias_summary(runs: list[RunLog]) -> str:
         total = 0
         for size in SIZES:
             rounds = run.rounds_for_size(size)
-            # codex-review 指摘（PR #1457）・Cursor Bugbot 指摘（同 PR）:
+            # codex-review 指摘（PR #1457）・レビュー指摘（同 PR）:
             # 以前は `incomplete` を渡していなかったため、
             # `render_run_table` が NA にする欠損・途中打ち切りサイズが
             # ここでは有効セルとして数えられ、両表の間で矛盾していた。
@@ -668,7 +668,7 @@ def self_test() -> None:
     finally:
         os.unlink(path3)
 
-    # 追加テスト（codex-review 指摘・Cursor Bugbot 指摘・PR #1457）:
+    # 追加テスト（codex-review 指摘・PR #1457）:
     # 計測が途中終了し、先頭から連番のまま欠落したログ（round=0..2 の
     # 3 行のみ。`round_idxs == range(3)` の連番整合性チェックは通過
     # するが `EXPECTED_ROUNDS=10` に満たず、かつ完了行

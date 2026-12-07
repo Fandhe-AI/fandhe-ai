@@ -38,7 +38,7 @@ PR #1459 codex-review 再指摘の是正（イシュー #1253・P2）: 上記の
 `valid_run_ids` から除外したうえで、`breach` と区別して「監視記録なし・
 判定不能」として明示する（除外理由を混同させない）。
 
-PR #1459 codex-review 三度目・Cursor Bugbot 指摘の是正（イシュー #1253）:
+PR #1459 codex-review 三度目の指摘の是正（イシュー #1253）:
 `valid_run_ids` は監視ログ（`phase1_run{n}_monitor.log`）の BREACH 有無
 のみで決まり、`orchestrate.sh` 側が確認している run 自体の終了コード
 （`uptime_after_run{n}.txt` の `rc=`）・全サイズ計測完了（`phase1_run{n}.log`
@@ -287,7 +287,7 @@ def parse_exit_code(path: Path) -> int | None:
     （`orchestrate.sh` が書く「=== run${n} post-check ... rc=${RC} ===」行）
     を読む。
 
-    PR #1459 codex-review 三度目・Cursor Bugbot 指摘の是正（イシュー
+    PR #1459 codex-review 三度目の指摘の是正（イシュー
     #1253）: 監視ログ（`phase1_run{N}_monitor.log`）が BREACH を含まなく
     ても、ベンチ自体が非 0 終了（`cargo run` の required-features エラー・
     クラッシュ等）した run は排他条件不成立の run と同様に不完全な計測で
@@ -312,7 +312,7 @@ def classify_run(
     """1 run の有効性を「breach」「missing」「rc_unknown」「rc_nonzero」
     「incomplete」「ok」の 6 値へ分類する（優先順位はこの列挙順）。
 
-    PR #1459 codex-review 三度目・Cursor Bugbot 指摘の是正（イシュー
+    PR #1459 codex-review 三度目の指摘の是正（イシュー
     #1253）: 従来は `breach_status`（BREACH 行の有無）のみで「有効」を
     判定しており、監視ループで一度 `ok` を記録した後に run 自体が失敗・
     中断したケースを検出できなかった。本関数は監視結果に加えて
@@ -373,7 +373,7 @@ def main() -> None:
     # BREACH・監視記録なし・終了コード判定不能／非 0・サイズ欠落（途中中断）
     # のいずれかに該当する run は「排他条件不成立、または計測が不完全」と
     # して全表（A/B/C）から除外する。除外した run 番号・理由は表出力の
-    # 直前に明示する（PR #1459 codex-review 三度目・Cursor Bugbot 指摘の
+    # 直前に明示する（PR #1459 codex-review 三度目の指摘の
     # 是正。イシュー #1253。`classify_run` の分類を参照）。
     valid_run_ids = [n for n in RUNS if run_class[n] == "ok"]
     excluded_breach_ids = [n for n in RUNS if run_class[n] == "breach"]
@@ -445,7 +445,7 @@ def main() -> None:
             f"**注意**: {excluded_label} は `uptime_after_run${{n}}.txt` が"
             "存在しない、または `rc=` を読み取れないため、ベンチの終了コードを"
             "確認できない「判定不能」として以下の表から除外した"
-            "（PR #1459 codex-review 三度目・Cursor Bugbot 指摘の是正）。\n"
+            "（PR #1459 codex-review 三度目の指摘の是正）。\n"
         )
     if excluded_rc_nonzero_ids:
         excluded_label = "、".join(f"run{n}" for n in excluded_rc_nonzero_ids)
@@ -454,7 +454,7 @@ def main() -> None:
             "（`uptime_after_run${n}.txt` の `rc=` 参照。ビルド失敗・実行時"
             "クラッシュ等）だったため、監視ログに BREACH がなくても以下の表"
             "から除外した（`orchestrate.sh` の `RC -eq 0 && breach -eq 0` と"
-            "整合させるため。PR #1459 codex-review 三度目・Cursor Bugbot 指摘"
+            "整合させるため。PR #1459 codex-review 三度目の指摘"
             "の是正）。\n"
         )
     if excluded_incomplete_ids:
@@ -464,7 +464,7 @@ def main() -> None:
             f"`phase1_run${{n}}.log` に {len(SIZES)} サイズ全ての "
             "`phase1_round_stats` 行が揃っておらず、計測が途中で中断した"
             "とみなし以下の表から除外した"
-            "（PR #1459 codex-review 三度目・Cursor Bugbot 指摘の是正）。\n"
+            "（PR #1459 codex-review 三度目の指摘の是正）。\n"
         )
 
     lines.append("### 表 A: run × size の spread・ゲート判定\n")

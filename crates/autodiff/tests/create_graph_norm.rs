@@ -846,11 +846,11 @@ fn review_examples() -> Vec<(&'static str, Probe)> {
             row_probe(Kind::Layer, alt4.clone(), scaled(&alt4, 1e38), alt4.clone()),
         ),
         (
-            "Bugbot: LayerNorm 低分散行の rstd 増幅（g=±1e36）",
+            "レビュー指摘: LayerNorm 低分散行の rstd 増幅（g=±1e36）",
             row_probe(Kind::Layer, lowvar_ln, scaled(&alt4, 1e36), ones(4)),
         ),
         (
-            "Bugbot: RmsNorm 低分散行の rstd 増幅（g=±1e36）",
+            "レビュー指摘: RmsNorm 低分散行の rstd 増幅（g=±1e36）",
             row_probe(Kind::Rms, lowvar_rms, scaled(&alt4, 1e36), ones(4)),
         ),
         (

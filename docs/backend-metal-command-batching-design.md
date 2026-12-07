@@ -871,7 +871,7 @@ Linux 実行環境（本エージェント実行環境）には Apple Silicon �
   `Op::MseLoss` の VJP（`grad.rs`。`ops.mse_loss_backward` → Metal
   実装 `run_mse_backward_f32` が**それ自身の `ctx.dispatch_sync`
   （encode + 即時 `synchronize`）を持つ**）から始まる事実を見落として
-  いた（Bugbot 指摘。呼び出し前に `loss.to_tensor().get(&[])` が
+  いた（レビュー指摘。呼び出し前に `loss.to_tensor().get(&[])` が
   forward 側のバッチを既に flush・wait 済みのため、backward 開始時点
   では `slots.open == None` が保証される）。backward の VJP 評価順は
   ノード生成の逆順（`MseLoss` → `L2 LinearResident` → `L1

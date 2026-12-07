@@ -90,7 +90,7 @@ kernel void mse_partial_f32(
     // REQ-8: `numel` は `u32::MAX`（`mse.rs::validate_mse_len`）まで
     // 許容するため、`uint` 添字のまま `idx += stride` を続けると `numel`
     // 近傍で unsigned wraparound（`idx` が 0 付近へ巻き戻る）により
-    // `idx < numel` の境界チェックを迂回しうる（Bugbot 指摘。CUDA 側
+    // `idx < numel` の境界チェックを迂回しうる（レビュー指摘。CUDA 側
     // `kernels_mse.rs::MSE_PARTIAL_F32` の `long long` 対応と同じ理由）。
     // `softmax.metal`／`rmsnorm.metal` の `ulong row_base` と同じ方針で
     // `ulong` を用いる。

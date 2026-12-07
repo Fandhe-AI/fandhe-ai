@@ -6991,7 +6991,7 @@ mod tests {
         assert!(
             store.grad_staging.borrow().is_none(),
             "gemm_fp32_strict_into が Unsupported なバックエンドでは永続 grad_staging \
-             バッファを確保してはならない（Bugbot 指摘・#1212 是正）"
+             バッファを確保してはならない（レビュー指摘・#1212 是正）"
         );
     }
 

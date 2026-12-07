@@ -54,7 +54,7 @@ SpatialLayersHoldDoctestGuard`（正のプローブ doctest）と
 ③`output_padding < stride` → ④4 次元 `conv_transpose2d_out_shape` →
 ⑤bias shape）を純粋な shape 計算（形状値のみ・tape 操作なし）として
 完了させ、`Err` 経路で孤児ノードを残さない（`Var::conv1d` と同じ
-規律。イシュー #2159 レビュー指摘・codex／Cursor Bugbot 両方。PR
+規律。イシュー #2159 レビュー指摘・codex とほかのレビューの両方。PR
 #2276）。`Var::conv_transpose2d` 内部でも同じ検査が再実行されるが、
 それは reshape 後の 2 回目の検査であり `forward` 側のこの事前検査を
 代替しない。

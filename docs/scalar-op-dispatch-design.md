@@ -227,10 +227,10 @@ code-comment-style.md` が禁じる「同一クレート内の陳腐化しやす
   ンド（backward・poison 伝播・`is_checkpoint_eligible == false`）・
   shape 不一致の fail-closed。
 
-## 12. PR #1686 codex-review／Bugbot 指摘の是正
+## 12. PR #1686 codex-review 指摘の是正
 
 PR #1686（本ドキュメント §1〜11 の実装）に対する codex-review 7 件・
-Cursor Bugbot 1 件の指摘を是正した記録。tolerance 定数・既存テストの
+ほかのレビュー 1 件の指摘を是正した記録。tolerance 定数・既存テストの
 許容誤差は変更していない（`.claude/rules/coding-rust.md` 「バックエン
 ド間数値一致テストの許容誤差を単独で緩和しない」）。
 
@@ -284,7 +284,7 @@ Cursor Bugbot 1 件の指摘を是正した記録。tolerance 定数・既存テ
   `0.0 * inf` で `NaN` が生じていた。`sech2 == 0.0`（飽和済み）の
   場合は第 2 項を解析的な極限値である `0.0` として扱い、`du_dx` の
   評価自体を経由しないガードを追加した。
-- **Bugbot Low（binary `Maximum`／`Minimum` の VJP。`binary_partials`）**:
+- **レビューの Low（binary `Maximum`／`Minimum` の VJP。`binary_partials`）**:
   `a`／`b` のいずれかが `NaN` のとき IEEE 754 比較（`>`／`<`）が
   すべて `false` になりタイ分割（`0.5`/`0.5`）へ落ちていた。forward
   （`nan_propagating_max`/`_min`）は `NaN` を明示伝播しており、

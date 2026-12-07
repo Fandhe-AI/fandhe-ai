@@ -752,7 +752,7 @@ mod tests {
         assert!(
             matched,
             "mod tests 境界が非標準名で特定できない場合も安全側として \
-             エスカレーション（match=true）すべき（Bugbot 指摘 Medium・#123）"
+             エスカレーション（match=true）すべき（レビュー指摘 Medium・#123）"
         );
     }
 
@@ -794,7 +794,7 @@ mod tests {
         assert!(
             matched,
             "利用者の gitconfig（color.ui=always・diff.external）が \
-             パターンマッチングを無効化してはいけない（Bugbot 指摘 Low・#123）"
+             パターンマッチングを無効化してはいけない（レビュー指摘 Low・#123）"
         );
     }
 

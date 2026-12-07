@@ -6,7 +6,7 @@
 # `gemm_transposed_perf` は判定対象ではなく §3.2 の正式補助 A/B と兼用
 # するため 5 回個別プロセス起動し、`aggregate_aux_ab.py` へ渡すログを
 # 保存する。**この 5 起動は R1（本スクリプトの他のテスト群）とは別の
-# ツリーで実行しなければならない**（PR #1812 Cursor Bugbot 指摘）:
+# ツリーで実行しなければならない**（PR #1812 のレビュー指摘）:
 # R1 の一部（`gemm_fp32_strict_into_parity` 等）は #1214 マージコミット
 # （`ab0b77d0`）より後発の API に依存するため HEAD（本ブランチ・
 # `REPO_ROOT`）でしか実行できない一方、§3.2 の正式補助 A/B は #1214
@@ -79,7 +79,7 @@ run_case gemm_transposed_parity \
 # **after ツリー（`AUX_TREE`。#1214 マージコミット `ab0b77d0` 自身）で
 # 実行しなければならない**（本スクリプトの他の R1 ケースは HEAD 限定の
 # ため、REPO_ROOT 自体を after へ切り替える方式は採らない。PR #1812
-# Cursor Bugbot 指摘）。`AUX_TREE` 未指定時は HEAD の数値を正式値として
+# レビュー指摘）。`AUX_TREE` 未指定時は HEAD の数値を正式値として
 # 記録することを避けるため fail-closed でスキップする。
 if [[ -z "$AUX_TREE" ]]; then
   echo "skip: gemm_transposed_perf の正式補助 A/B（aux-ab/）は AUX_TREE 未指定のためスキップ（AUX_TREE=<after ツリー絶対パス> を指定して再実行すること）" | tee "$AUX_DIR/SKIPPED.txt"

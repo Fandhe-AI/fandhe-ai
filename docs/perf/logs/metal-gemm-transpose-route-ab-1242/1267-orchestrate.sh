@@ -44,7 +44,7 @@
 # 経由の任意実行はしない。ホスト名・ユーザー名の絶対パスはログへ書く前に
 # 必ず SANITIZE_SED を通す（#1261 の方針を踏襲）。
 #
-# PR #1462 codex-review／Bugbot 指摘（3 巡目）と是正方針: 一度は監視
+# PR #1462 codex-review 指摘（3 巡目）と是正方針: 一度は監視
 # ループへ「実測区間（measuring）」と「内側ガードのバックオフ待機区間
 # （guard_wait）」を OUT_LOG（本計測プロセスの標準出力）中の
 # `== env_guard(` ／ `env_guard_result=` マーカーで区別し、待機中の
@@ -119,7 +119,7 @@ MAX_WAIT_SECS="${MAX_WAIT_SECS:-7200}"
 # attempt 接尾辞付きパス（`RUN_PREFIX`）にする。既存 `orchestrate.sh`
 # （`GATE_LOG="$LOGDIR/wait_gate_attempt${ATTEMPT}.log"`）と同じ理由——
 # 非接尾辞パスのままだと 2 回目以降の attempt 実行時に前の attempt の
-# 外側ゲート記録が上書きで失われる（PR #1462 codex-review／Bugbot 指摘。
+# 外側ゲート記録が上書きで失われる（PR #1462 codex-review 指摘。
 # #1267 実測自体はこのスクリプトを未経由のため実測データへの影響はない）。
 GATE_LOG="${RUN_PREFIX}gate.log"
 : > "$GATE_LOG"

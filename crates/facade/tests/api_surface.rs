@@ -26108,7 +26108,7 @@ fn scan_hold_probe_blocks_in_doc_run(doc_lines: &[String]) -> Vec<HoldProbeBlock
         // ```` ```compile_fail,E0599 ```` が地の文の 1 行に現れる形）が
         // あり、「3 以上」で判定すると地の文を誤ってフェンス開始と
         // 誤検出し、以降の doctest を丸ごと読み飛ばして監査から
-        // 漏らしてしまう（Cursor Bugbot 指摘・PR #2304。修正前はこの誤検出
+        // 漏らしてしまう（レビュー指摘・PR #2304。修正前はこの誤検出
         // により後続プローブモジュールが監査対象から静かに脱落し
         // うる構造上の欠陥だった）。
         let leading_backticks = trimmed

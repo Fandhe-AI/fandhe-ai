@@ -109,7 +109,7 @@ num_threads(1)` で強制し `gemm_naive` と bit 完全一致することを確
     限定の `gemm_blis_parallel_with_blocks` 経由。実タスク数 Q が rayon 稼働スレッド数 T を
     下回る形状〈m=10・num_threads=16〉での `gemm_blis_shared_b_region` の `num_tasks` 導出回帰。
     本番公開入口 `gemm_blis_parallel` は共有経路を採用しないため、共有経路自体の回帰検証には
-    テスト専用入口を経由する必要がある〈Cursor Bugbot 指摘・commit f27f233 是正〉）
+    テスト専用入口を経由する必要がある〈レビュー指摘・commit f27f233 是正〉）
 - 新設した統合テスト（`crates/backend-cpu/tests/gemm_epilogue_parity.rs`）:
   - `gemm_bias_act_matches_composed_reference_bit_exact_across_thread_pools`（num_threads =
     1/2/3/16 を横断し、epilogue が GEMM 本体完了後にちょうど 1 回だけ適用されることを

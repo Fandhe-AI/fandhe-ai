@@ -604,7 +604,7 @@ def _append_jsonl(d, row):
 
 
 def _r4_candidate_tests():
-    """r4_candidates の単体ケース（Cursor Bugbot 指摘: 孤立した勝ちを候補にしない）。"""
+    """r4_candidates の単体ケース（レビュー指摘: 孤立した勝ちを候補にしない）。"""
     grid = [(mn, k) for mn in R4_MN for k in R4_K]
     # 孤立した勝ち (256, 64): (512, 64) が負けなので (256, 64) は採用可能でない
     ok = {p: False for p in grid}

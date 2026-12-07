@@ -77,9 +77,9 @@
 
 **付随事項（#1647 への引き渡し）**: セル variant は入力 `NodeId` を約 7 個（LSTM）持つ。§3 契約 7 のとおり汎用 `Op::inputs()` は存在しないため、入力を列挙する全 `match`（`Tape::effective_subtree_size`〈`tape.rs:872`〉・`build_lazy_plan`〈`tape.rs:943`〉・`grad::vjp`・`Op::is_lazy_elementwise`／`is_view` の否定分岐〈新 variant はいずれも `false` を返す＝eager・非 view〉）へ新 variant を追加する必要がある。
 
-### 決定 1b 追記: `LstmHidden` が出力ゲートの入力 `NodeId` を取得する方法（Cursor Bugbot・codex-review 指摘。PR #1662）
+### 決定 1b 追記: `LstmHidden` が出力ゲートの入力 `NodeId` を取得する方法（codex-review 指摘。PR #1662）
 
-**問題**: 決定 1b の採用案は「`LstmHidden` の VJP が `gate_o` 寄与を `x`／`h_prev`／`W`／`b` へ返す」と記すが、`Op::LstmHidden { cell: NodeId(c_t), gate_o }` は入力 `NodeId` を `cell` の 1 個しか保持しない。`gate_o`（o ゲート値）は非追跡 `Tensor<f32>` payload であり、o ゲートの逆伝播（`d(pre_o) = dh_t ⊙ tanh(c_t) ⊙ σ'(pre_o)` から `x`／`h_prev`／`w_ih`／`w_hh`／`b_ih`／`b_hh` への GEMM VJP）に必要な `x`・`h_prev`・重み・bias の `NodeId` がどこにも保持されておらず、このままでは実装不能である（Cursor Bugbot 指摘・High severity: 出力ゲート勾配が欠落し LSTM の BPTT が壊れる。codex-review 指摘: NodeId 取得方法が設計文書に未記載）。
+**問題**: 決定 1b の採用案は「`LstmHidden` の VJP が `gate_o` 寄与を `x`／`h_prev`／`W`／`b` へ返す」と記すが、`Op::LstmHidden { cell: NodeId(c_t), gate_o }` は入力 `NodeId` を `cell` の 1 個しか保持しない。`gate_o`（o ゲート値）は非追跡 `Tensor<f32>` payload であり、o ゲートの逆伝播（`d(pre_o) = dh_t ⊙ tanh(c_t) ⊙ σ'(pre_o)` から `x`／`h_prev`／`w_ih`／`w_hh`／`b_ih`／`b_hh` への GEMM VJP）に必要な `x`・`h_prev`・重み・bias の `NodeId` がどこにも保持されておらず、このままでは実装不能である（レビュー指摘・High severity: 出力ゲート勾配が欠落し LSTM の BPTT が壊れる。codex-review 指摘: NodeId 取得方法が設計文書に未記載）。
 
 **採用案**: `LstmHidden` に新規フィールドを追加せず、**`cell`（`NodeId(c_t)`）が指す先のノードが必ず `Op::LstmCell` である**という決定 1b の push 順序契約（cell → hidden。逆走査では hidden → cell の順で処理される）を利用する。`LstmHidden` の VJP 実装は `nodes[cell.0].op`（§2 事実のとおり `grad::vjp` は `nodes: &[TapeNode]` 全体を受け取るため、自ノードの直接入力でない `NodeId` の先もこの経路で到達できる）を参照し、そこに保持された `Op::LstmCell { x, h_prev, w_ih, w_hh, b_ih, b_hh, .. }` の各 `NodeId` を読み出す。読み出した `x`／`h_prev`／`w_ih`／`w_hh`／`b_ih`／`b_hh` へ、o ゲート由来の勾配（決定 5 の列ブロック配置に従い `w_ih`／`w_hh`／`b_ih`／`b_hh` の o 列ブロックのみ）を `accumulate()`（`backward.rs` の fan-in 蓄積。§2 事実）で足し込む。この参照は `cell` ノードが `Op::LstmCell` 以外であることを想定しない不変条件に依存するため、実装は `match` の `_` 分岐で型付きエラー（fail-closed。`unwrap`／`expect` は使わない。決定 11 (g) の方針と整合）を返し、パニックしない。
 

@@ -107,7 +107,7 @@ https://github.com/Fandhe-AI/fandhe-ai/issues/1475#issuecomment-5599418673
   なくなったが、A vs B 自体の丸め誤差の存在という事実は変わらないため
   verdict の入力にはしない）。
 
-**既知の限界（イシュー #1499 codex-review・Cursor Bugbot 指摘。2026-09-09
+**既知の限界（イシュー #1499 codex-review 指摘。2026-09-09
 是正）**: 本節・`self_check.log` の `a_vs_b_fail_count` は、`prepare()` の
 `seed_offset` が A（classic。`p1`）=1・B（split-K。`p2`）=2 と**異なる
 入力行列**で生成されたバイナリによる実測値だった。異なる入力同士の出力を

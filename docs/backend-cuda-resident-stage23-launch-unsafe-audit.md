@@ -849,7 +849,7 @@ step 内の H2D・D2H・待ちは 0 の見込み。スケール定数は #4507 �
 
 ### 23.1 範囲と結論
 
-§22.2 の P2 と、#4541 の Bugbot Medium 1 件（`k_g == 0`）を直した。新設のカーネルはなく、`unsafe` ブロックの増減は 0。tolerance・閾値・baseline は変えていない。実機（RTX 3060・GB10）は触っておらず、測り直しは #4509 のままである。
+§22.2 の P2 と、#4541 のレビューの Medium 1 件（`k_g == 0`）を直した。新設のカーネルはなく、`unsafe` ブロックの増減は 0。tolerance・閾値・baseline は変えていない。実機（RTX 3060・GB10）は触っておらず、測り直しは #4509 のままである。
 
 | 項目 | 結論 |
 |------|------|
@@ -931,7 +931,7 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 | `prepare_scale` の上限 | 直った（`mha.rs` の `check_scale_prep_len`） |
 | §20.1・§20.4 の訂正 | 直った |
 | CU-5 の上書き契約テスト | 一部（mock 上で構造を見るテスト。カーネル自体の確認は #4509） |
-| Bugbot の zero-channel conv | 直った（`ops.rs` で driver と確保の前に `Unsupported`） |
+| レビュー指摘の zero-channel conv | 直った（`ops.rs` で driver と確保の前に `Unsupported`） |
 
 - 再監査で出た新しい P2 と扱い:
   1. `ops.rs` の `k_g == 0` 拒否のコメントが「ホストフォールバックへ委ねる」と書いていたが、常駐チェーンはホストへ戻さない。**本 PR で直した**（コメントのみ。挙動は不変）。Tape との挙動差は 23.4・23.6 に記録した
@@ -1034,7 +1034,7 @@ Tape と CPU は `k_g == 0` を k=0 の GEMM（ゼロ＋bias）として動か�
 
 ### 25.1 範囲と結論
 
-- 対象: (1) `launch_tiled_f32_resident`／`_resident_nt` の自己申告 `a_offset` を `BasedArg` へ寄せる。(2) `check_batched_base_alignment` をカーネル選択の条件と揃える。(3) `launch_conv2d_forward` の `k_g == 0` 検査を前へ寄せる。(4) Issue コメントで範囲に加えられた Cursor Bugbot（#4570、Low）の指摘: db なしの Conv2d dW が大きな `Cout` を不要に拒否する。
+- 対象: (1) `launch_tiled_f32_resident`／`_resident_nt` の自己申告 `a_offset` を `BasedArg` へ寄せる。(2) `check_batched_base_alignment` をカーネル選択の条件と揃える。(3) `launch_conv2d_forward` の `k_g == 0` 検査を前へ寄せる。(4) Issue コメントで範囲に加えられたレビュー（#4570、Low）の指摘: db なしの Conv2d dW が大きな `Cout` を不要に拒否する。
 - 結論: 4 件とも直した。`unsafe` ブロックの内側（SAFETY コメントの前提・引数列・起動 config）は変えていない。tolerance・閾値・baseline の差分はない。公開面は変えない（新しい型・関数はすべて `pub(crate)`）。
 - Issue 本文は「現行の呼び出し元はすべて offset 0」と書くが、実コードでは `w.offset()`・`weight_offset + w_lo`・`g_offset + ng*g_ng_len`・`gi * w_g_len` など非 0 になりうる。不変性は 25.2 の表で示す。
 

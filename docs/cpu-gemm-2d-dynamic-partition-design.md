@@ -304,7 +304,7 @@ fn job_grid(
   `mc_job`／`nc_job` は `mr`／`nr` の倍数へ切り上げられるため、選択規則が意図した分割数
   （後述の `rb`／`cb`）より少ない帯数しか実際には生成されない場合がある（`align_up` による
   丸め上げの結果、意図した帯より 1 帯あたりの担当範囲が広がり、帯数自体が減るため。
-  codex-review #1431／Cursor Bugbot 指摘）。§5.2 の選択規則はこの実帯数の積が
+  codex-review #1431 指摘）。§5.2 の選択規則はこの実帯数の積が
   **`bound` 以上になる** (rb, cb) のみをコスト比較の候補とする契約とする — 意図した
   `rb * cb` ではなく `align_up` 後の実帯数の積で下限を再検査し、下限を満たさない候補が
   誤って選ばれないことを保証する
@@ -378,7 +378,7 @@ job 0 個で自明に満たされるため、この特例は §5.1 の下限契�
 事後に `real_rb * real_cb >= bound` で検査していたが、この式は `rb` 自体の alignment
 collapse（列側と同じ現象が行側でも起きる）を考慮していないため、実際には `rb` を `cap`
 まで引き上げれば下限を満たせる候補を、より小さい `rb` の見積もりに基づいて誤って棄却する
-ことがあった — codex-review #1431／Cursor Bugbot 指摘の欠陥そのもの。以下は
+ことがあった — codex-review #1431 指摘の欠陥そのもの。以下は
 `real_rb(rb)` の単調性を使い、閉形式の見積もりではなく実際に到達可能な `rb` を探索して
 求める修正版）:
 
@@ -426,7 +426,7 @@ alignment collapse は起きず `real_cb=cb`）。`t=ceil(6/2)=3`。`real_rb(rb)
 `real_rb*real_cb=3*2=6=bound` を満たし採用。
 
 **具体例 2（alignment collapse が実際に発生し `cap * cb >= bound` の検査だけでは
-防げないケース。codex-review #1431／Cursor Bugbot 指摘の反例）**:
+防げないケース。codex-review #1431 指摘の反例）**:
 `m=16`・`n=108`・`mr=8`・`nr=12`・`NC=512`・`num_threads=8`・`jobs_per_worker=2` のとき
 `J=16`・`cap=ceil(16/8)=2`・`到達可能最大 job 数=2*ceil(108/12)=2*9=18`・
 `bound=min(16,18)=16`。`real_rb(1)=1`・`real_rb(2)=2`（この `m` では `cap` が小さく
@@ -602,7 +602,7 @@ pack 総量は §5 の表のとおり `RowPanel` 以下。
 | テスト | 目的 |
 |---|---|
 | `partition::tests::job_grid_*` | 被覆完全・互いに素・`mr`/`nr` 整列・job 数下限（`ceil(m/mc_job) * ceil(n/nc_job)` という **`align_up` 後の実帯数の積**で判定。意図した `rb`／`cb` 自体では判定しない）・`num_threads=1`／`m<mr`／`n<nr`／`m==0`／`n==0`／オーバーフロー近傍の全域性・`real_rb(rb)`／`real_cb(cb)` の単調非減少性（§5.2 証明の実装契約としての検証） |
-| `partition::tests::job_grid_lower_bound_survives_alignment_collapse` | §5.2 具体例 2（`m=16,n=108,mr=8,nr=12,num_threads=8,jobs_per_worker=2`）を固定入力として再現し、`ceil(m/mc_job) * ceil(n/nc_job) >= bound` が実際に成立することを検証する回帰テスト（codex-review #1431／Cursor Bugbot 指摘の反例固定化） |
+| `partition::tests::job_grid_lower_bound_survives_alignment_collapse` | §5.2 具体例 2（`m=16,n=108,mr=8,nr=12,num_threads=8,jobs_per_worker=2`）を固定入力として再現し、`ceil(m/mc_job) * ceil(n/nc_job) >= bound` が実際に成立することを検証する回帰テスト（codex-review #1431 指摘の反例固定化） |
 | `partition::tests::job_grid_all_candidates_rejected_is_unreachable` | §5.2「フォールバック到達不能」の証明（`rb=cap`・`cb=ceil(n/nr)` では collapse しないため `cb=ceil(n/nr)` は必ず受理される）をランダム形状・スレッド数・`jobs_per_worker` の組で実行時検査する（フォールバック分岐に到達したらテスト失敗。旧版の欠陥では具体例 3 の入力でこの分岐へ落ちていた） |
 | `partition::tests::job_grid_jobs_per_worker_product_non_decreasing` | §5.2 具体例 3（`m=48,n=36,mr=8,nr=12,num_threads=2`。`jobs_per_worker` を 5→6 に増やすと job 数が 18→12 に逆転していた codex-review #1431 指摘の反例）を固定入力として再現し、修正後は両方とも `(rb,cb)=(6,2)`・12 job になることを検証する回帰テスト。加えて `jobs_per_worker ∈ {1,2,4,8}`（実際に使用するスイープ範囲。#1312 の `{2,4}` を含む）でのランダム形状に対する非減少性を経験的に検査する（§5.2「この修正で証明できる単調性の範囲」のとおり全域の数学的証明ではなく、このスイープ範囲内での回帰検証であることを明記する） |
 | `microkernel::tests::run_rows_matches_run_with_ldc_bit_exact_*`（ISA ごと） | 新入口と既存入口の bit 同一（乱数タイル・`ldc=n`／`ldc=NR` 双方・境界エラーの fail-closed） |

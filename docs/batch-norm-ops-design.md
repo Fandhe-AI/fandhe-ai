@@ -487,7 +487,7 @@ batch_norm_train`／`batch_norm_infer` を新設カーネル経由へオーバ�
   と同じ `BackendError::KernelLaunchFailed` へ写像する（判定迂回経路
   を作らない）
 - **`w`／`b` が `None` の場合のダミーバッファ**: `layer_norm.rs` の
-  Cursor Bugbot 指摘（predicated load による OOB 読み出し回避）と
+  レビュー指摘（predicated load による OOB 読み出し回避）と
   同じ理由で `c` 要素ゼロ初期化バッファを渡す
 - **判定契約**: CUDA vs CPU は REQ-2 統一複合判定
   （`fandhe_ai_backend_cpu::parity::assert_parity`）を正式判定とする

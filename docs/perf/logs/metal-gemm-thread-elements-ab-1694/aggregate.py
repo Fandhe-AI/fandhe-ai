@@ -20,7 +20,7 @@ te_kernel_gpu_ab_vs_production_select` が各プロセス起動
    実施しても総合判定は undetermined）。`--gate-dir` を渡さない場合・
    ゲートログから前提充足を確認できない場合は、N ごとの表は参考情報として
    出力するが総合判定は必ず undetermined とする（codex-review・Cursor
-   Bugbot 指摘。イシュー #1694 PR レビュー是正）。
+   レビュー指摘。イシュー #1694 PR レビュー是正）。
 2. 正しさ（REQ-2）: `gemm_te_diag_tests.rs` 内の `assert_parity` が
    fail-closed に検証済み（本スクリプトは追加の正しさ判定を行わない）。
 3. checksum 完全一致: 1 run・1 N でも `bit_identical=false` ならその N は
@@ -595,7 +595,7 @@ def _self_test() -> None:
         report = render_report([incomplete] + adopt_runs[:4], gate_dir=gate_ok)
     assert "総合判定: **undetermined**" in report, report
 
-    # ケース 7（codex-review／Cursor Bugbot 指摘の是正確認）: 同一 N の
+    # ケース 7（codex-review 指摘の是正確認）: 同一 N の
     # 結果行が重複出力された run は、後発行が bit_identical=true でも
     # 先行の bit_identical=false を隠さず undetermined（完全性検査 FAIL）
     # として検出する。

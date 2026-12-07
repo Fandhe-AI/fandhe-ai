@@ -127,7 +127,7 @@ facade 新規公開面 7 件（`crates/facade/src/model.rs`。`crates/facade/tes
 
 **対象外として残る経路（不変）**: レジストリ内に事前配置されたハードリンク（攻撃者が任意タイミングで作成できるのは同一ファイルシステム上の既存ファイルへのリンクのみであり、所有者・権限チェックを伴わない本レジストリの脅威モデル外）。
 
-固定テストは §12 記載分に加え、`crates/facade/tests/model_registry.rs` の `load_rejects_non_regular_leaf_unix_socket`・`load_rejects_leaf_replaced_with_symlink_after_initial_write`（Unix ソケットの葉拒否・差し替え後の葉拒否。いずれも `#[cfg(unix)]`）、および `crates/facade/src/model.rs` の単体テスト（`non_empty_os_string_*`・`select_home_var_none_when_both_empty_strings`・`select_home_var_falls_back_when_preferred_is_empty_string`。空文字列 HOME／USERPROFILE の扱い。Cursor Bugbot 指摘・PR #2226）を追加した。
+固定テストは §12 記載分に加え、`crates/facade/tests/model_registry.rs` の `load_rejects_non_regular_leaf_unix_socket`・`load_rejects_leaf_replaced_with_symlink_after_initial_write`（Unix ソケットの葉拒否・差し替え後の葉拒否。いずれも `#[cfg(unix)]`）、および `crates/facade/src/model.rs` の単体テスト（`non_empty_os_string_*`・`select_home_var_none_when_both_empty_strings`・`select_home_var_falls_back_when_preferred_is_empty_string`。空文字列 HOME／USERPROFILE の扱い。レビュー指摘・PR #2226）を追加した。
 
 ## 14. 公開説明と Windows 非対応実態の整合（2026-09-22 追記・PR #2226 codex-review 指摘・P1）
 

@@ -506,7 +506,7 @@ higher-order-grad-decision.md` §15 と本節は同型）。
   `add_custom` 宣言が無いことを固定し、`Var::custom` という facade
   再エクスポート経由の別到達口が生えないことを構造的に保証する）
 
-**ソース文字列走査ガードの多層防御化（PR #2212。codex-review／Bugbot 指摘の
+**ソース文字列走査ガードの多層防御化（PR #2212。codex-review 指摘の
 複数ラウンドを経て確定）**: `autodiff_src_does_not_declare_pub_fn_custom_on_var`
 系のソース走査（heuristics）は、`Var` への trait impl（`impl Trait for Var { fn
 custom(&self) {} }`。トレイトのメソッドは可視性修飾子を書かずに宣言でき
@@ -706,7 +706,7 @@ tests/api_surface.rs::collect_public_module_paths`（トークン列を
 
 上記「ソース文字列走査ガードの多層防御化」節で `VarCustomHoldDoctestGuard`
 の本命ガードとして採用した `compile_fail,E0599` doctest 3 ブロックは、
-複数ラウンドの codex-review／Bugbot 指摘を経て、以下の理由により**正の
+複数ラウンドの codex-review 指摘を経て、以下の理由により**正の
 プローブ 1 ブロック方式へ転換した**。
 
 ### 転換理由: stable rustdoc は `compile_fail,EXXXX` のエラーコードを照合しない

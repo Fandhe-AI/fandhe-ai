@@ -43,7 +43,7 @@ esac
 LOG="${LOG:-$(pwd)/../../../docs/perf/logs/cpu-gemm-candle-gate-0.8.0-m4max-1522}"
 # 新規の再計測ディレクトリ（§24.10 の設計どおり stamp ごと新しい LOG で実行する）
 # を作成し、解決に失敗した場合は空の LOG で `/` 直下へ書き込まないよう即終了する
-# （PR #1506 Cursor Bugbot 指摘 PRRT_kwDOTuUCJc6g7bsn 対応）。
+# （PR #1506 のレビュー指摘 PRRT_kwDOTuUCJc6g7bsn 対応）。
 mkdir -p "$LOG" || { echo "orchestrate_m4max: cannot create LOG dir '$LOG'" >&2; exit 1; }
 LOG=$(cd "$LOG" && pwd) || { echo "orchestrate_m4max: cannot resolve LOG dir" >&2; exit 1; }
 if [ -z "$LOG" ] || [ "$LOG" = "/" ]; then
@@ -79,7 +79,7 @@ if [ "$GEMM_GATE_LOAD_GATE_MODE" = "exclusive" ]; then
 #     判定する）として修正したもの。真に独立した再計測をやり直す場合は、
 #     このスタンプファイルごと新しい LOG ディレクトリで実行すること（同一
 #     ディレクトリでの暗黙リセットを禁止する設計）。 ---
-# --- 追加是正（PR #1506 codex-review・Cursor Bugbot 指摘対応。スレッド
+# --- 追加是正（PR #1506 codex-review 指摘対応。スレッド
 #     PRRT_kwDOTuUCJc6g6tbf〈累積試行数〉・PRRT_kwDOTuUCJc6g6tbc〈待機後の
 #     期限再確認〉・PRRT_kwDOTuUCJc6g6vMQ〈確認間隔の短縮禁止〉・
 #     PRRT_kwDOTuUCJc6g7Kcp〈状態の fail-closed 読み書き〉・
@@ -305,7 +305,7 @@ POLLER_PID=$!
 fail_measurement() {
   kill "$POLLER_PID" 2>/dev/null || true
   # 失敗した run も成功経路と同じく after スナップショットを残す（失敗した
-  # run の計測区間中の温度状態を追跡可能にするため。Cursor Bugbot 指摘
+  # run の計測区間中の温度状態を追跡可能にするため。レビュー指摘
   # PRRT_kwDOTuUCJc6hD32X 対応。失敗しても後続のマーカー書き込みは止めない）。
   pmset -g therm > "$LOG/pmset_therm_after-m4max-${LABEL}.txt" 2>&1 || true
   echo "$1 failed $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOG/MEASUREMENT_FAILED_m4max-${LABEL}.marker"

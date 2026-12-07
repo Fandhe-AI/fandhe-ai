@@ -15,7 +15,7 @@ API）の #1335（PR #1404）で `tensor-core::MemoryOps::with_host_view` を
 テスト・受け入れ条件を検証する `#[ignore]` 実機テストを整備し、
 GB10 実機（DGX Spark GB10・sm_121）で D2H＋読み出し時間の before/after
 5 回計測中央値（R3）を実行した（§5・§6）。当初の計測はホスト読み出しを
-`black_box` で保護する是正（§5.3。codex-review P1・Cursor Bugbot 指摘）
+`black_box` で保護する是正（§5.3。codex-review P1 指摘）
 より前のバイナリで取得したもので参考値に留めていたが、**イシュー #1438
 で是正後のバイナリによる再計測を完了し、以下の数値は確定した実測結果
 である**（§5.3・「採否」節）。glibc mmap 閾値（32 MiB）を超える N=4096
@@ -247,7 +247,7 @@ env_info: GB10・utilization.gpu 0%（計測前後とも）・load average
 なし）・rustc 1.97.0。5 run とも他プロセスの介入なしを確認済み
 （`docs/perf/logs/cuda-host-view-staging-1336/env_info.txt`）。
 
-### 5.3 計測保護の是正（codex-review P1・Cursor Bugbot 指摘。再計測完了・イシュー #1438）
+### 5.3 計測保護の是正（codex-review P1 指摘。再計測完了・イシュー #1438）
 
 `host_view_staging_readout_ab_1336.rs::measure_with_cold` の計測区間
 （`bench_harness::run` へ渡すクロージャ）が `workload()` の戻り値
@@ -256,8 +256,8 @@ env_info: GB10・utilization.gpu 0%（計測前後とも）・load average
 `bench_harness::run` 自体が呼び出しを `black_box` で包む契約（`bench-
 harness::protocol::run` のドキュメンテーションコメント）だけでは
 クロージャ内部の計算過程（D2H＋要素走査）までは保護されず、release
-最適化でホスト読み出し全体が除去されうる状態だった（codex-review・
-Cursor Bugbot が同一箇所を独立に指摘。一致度が高い）。
+最適化でホスト読み出し全体が除去されうる状態だった（codex-review と
+ほかのレビューが同一箇所を独立に指摘。一致度が高い）。
 
 `std::hint::black_box(workload())` へ修正し戻り値を消費した（後続コミットで
 反映済み）。**イシュー #1438 で GB10 実機再計測を完了し、5.2 節を

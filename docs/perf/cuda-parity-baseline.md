@@ -118,7 +118,7 @@ basic/opt/staged 数値完全一致）の結果を裏付ける。推定値の上
 実測による確認であり、`crates/backend-cuda/tests/common/parity_baseline.rs`
 の該当 2 行を `baseline_provenance_unconfirmed: false` へ更新済み。
 
-（旧記述・履歴として保持）PR #640 Cursor Bugbot 指摘・codex-review P1 指摘の
+（旧記述・履歴として保持）PR #640 のレビュー指摘・codex-review P1 指摘の
 懸念事項: 記録値が opt カーネル実測である可能性（DGX Spark GB10 実機実測
 環境では opt カーネルが利用可能であった可能性が高いことが根拠。
 `docs/perf/cuda-floor-remeasurement.md`「opt カーネル可用性の検証」節参照）。
@@ -669,7 +669,7 @@ make test-ignored-cuda
 実機確認が完了し次第、本節に実測値（fail_count・max_abs_diff 等）を追記し、
 イシュー #1102／#1105 のクローズ可否を判断する。
 
-### 9.7 方針転換: テスト弱体化ではなくカーネル精度改善で解消する（PR #1120 codex P1・Bugbot Low 対応）
+### 9.7 方針転換: テスト弱体化ではなくカーネル精度改善で解消する（PR #1120 codex P1 対応）
 
 9.5〜9.6 の対応は「CPU 参照実装を GPU の内部縮約順序（`rstd` の
 warp butterfly reduction・dw split-K の二段縮約）に合わせる」方式だった。
@@ -732,7 +732,7 @@ PR #1120 の codex-review が P1 として以下を指摘した:
    ベクトル化ロードは変更なし）と比べて軽微であり、帯域律速の性質上
    全体スループットへの影響は無視できると見積もる（実機での定量計測は
    次回 GB10 セッションで REQ-8 性能下限との非後退確認と合わせて行う）
-6. **Bugbot Low 対応**: `cpu_rmsnorm_rstd_reference`（追加検査で使う
+6. **レビューの Low 対応**: `cpu_rmsnorm_rstd_reference`（追加検査で使う
    rstd バッファ parity 用の独立参照）が `hidden == 0` で `0.0f32` 埋め
    していたが、GPU 側の実際の契約（`rmsnorm.rs::run_rmsnorm_f32_inner`
    の早期 return。`hidden == 0` では `sum(x^2) == 0` が数学的に確定する
@@ -1068,7 +1068,7 @@ rmsnorm_parity -- --ignored --nocapture` 全 6 テスト pass。うち 3 は本�
 コーディネータに委ねる（確認コマンドは §9.7〜§9.8 と同一）。
 
 **4. `rmsnorm.metal`: `scale == +inf` の状態に `a == +inf` が続くと NaN
-汚染（codex-review P1 + Bugbot Medium。同根の 1 件。PR #1120 追加是正）**:
+汚染（codex-review P1 とレビューの Medium。同根の 1 件。PR #1120 追加是正）**:
 上記 2 番目の NaN 是正（`isnan` 検出）とは別に、`scale` が既に `+inf`
 （先行する inf 要素で確定済み）の状態で次の要素 `a` も `+inf` だった
 場合、`a > scale` が `inf > inf` で偽になり `else if` 分岐へ入る。そこで
@@ -1497,7 +1497,7 @@ fail_count=0/1 を確認済みの値）。
   残る限り本 PR 単独では満たされない（スコープ分割の要否をユーザーへ
   諮る）
 
-### 10.8 PR #1124 codex-review 指摘対応（Cursor Bugbot Medium: WmmaF16 provenance 誤り）
+### 10.8 PR #1124 codex-review 指摘対応（レビューの Medium: WmmaF16 provenance 誤り）
 
 `ParityPath::WmmaF16`（basic カーネル記録の主張）・`ParityPath::WmmaF16Opt`
 （`run_f16_opt` カーネル記録の主張）として §10.5・§10.7 で追加した 2 行は、
