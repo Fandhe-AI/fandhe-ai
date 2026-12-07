@@ -47,7 +47,7 @@ jobs:
     runs-on : ubuntu-latest
     timeout-minutes: 5
 
-  # `- "key": value` 圧縮マッピング（シーケンス項目内の引用キー）。cursor[bot]
+  # `- "key": value` 圧縮マッピング（シーケンス項目内の引用キー）。
   # review #4935626935（PR #626）指摘: parse_inline_node がクォート済みスカラー値
   # と圧縮マッピングの判別を誤ると、この形の準拠 workflow が fail-closed で
   # 誤って fail する。ここでは steps 配下の複数キーのうち 1 つを引用しても
@@ -60,7 +60,7 @@ jobs:
         run: echo "ok"
 
   # クォート済みスカラーのシーケンス項目（圧縮マッピングのキーではない）が
-  # 本文中に `: `（コロン＋空白）を含むケース。cursor[bot] review #4936090383
+  # 本文中に `: `（コロン＋空白）を含むケース。review #4936090383
   # （PR #626）指摘: `_looks_like_mapping_key` の quote-blind な先読みが
   # `"label: with colon"` のような単なる引用文字列を圧縮マッピングと誤認し、
   # 後続の `expect_end_of_line` が余り文字列を拒否して fail-closed で誤って
@@ -91,7 +91,7 @@ jobs:
         run: echo "ok"
 
   # `key:` の次行に単独でスカラー値だけが続く形（インデント継続によるプレーン
-  # スカラーで、`|`／`>` インジケータなし）。cursor[bot] review 4936370341
+  # スカラーで、`|`／`>` インジケータなし）。review 4936370341
   # （PR #626）指摘: parse_node_body が `-`／`{`／`[`／`|`／`>` 以外を無条件に
   # parse_block_mapping へディスパッチしていたため、この形の準拠 workflow
   # YAML を「':' が見つかりません」として fail-closed で誤って拒否していた。

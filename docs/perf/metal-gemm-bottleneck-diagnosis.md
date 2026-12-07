@@ -63,7 +63,7 @@ Metal GEMM が実測（`docs/perf/metal-gemm-dynamic-tile.md`・#381 実測）�
 比例して増えるため、2 点間の傾きを「転送レート」として `k = size` まで外挿すると staged カーネルとは無関係
 な演算時間を転送時間の名目で拡大して差し引くことになる。結果として `kernel_ms_approx` がゼロに近づき
 （ときに負になり `max(0.0)` 後の除算で `inf` が出力される）、`tflops_approx`・`eff_bw_gbs_approx` の基礎が
-成立しなかった（イシュー #487 PR #649 への cursor[bot]・codex-review の各指摘。review id
+成立しなかった（イシュー #487 PR #649 へのレビュー・codex-review の各指摘。review id
 4943646199 ほか）。
 
 GPU timestamp 直接採取または演算を伴わない同量転送のみの対照経路はいずれもクレート内部（`pipeline.rs` 等）
@@ -132,7 +132,7 @@ cargo run -p fandhe-ai-backend-metal --example gemm_diagnosis --release -- \
 上記コマンド例のとおり `--gpu-core-count=40 --ideal-groups-multiplier=6` を指定する。CLI 値は
 正数（ゼロ拒否）・乗算オーバーフロー不可であることも検証される（codex-review 指摘 P2・PR #649）。
 
-### サンプル数下限（`--iters`・epoch_ms・ioreg サンプリング間隔の関係。cursor[bot] 指摘 Medium・PR #649）
+### サンプル数下限（`--iters`・epoch_ms・ioreg サンプリング間隔の関係。レビュー指摘（Medium）・PR #649）
 
 `gemm_diagnosis.rs::macos_impl::epoch_millis` の docs コメントが示すとおり、`--iters` 未指定
 （既定 20/20）だと size=512/1024/2048 は 1 size あたりの総実行区間（`phase=start` 〜
@@ -157,7 +157,7 @@ GPU 使用率のサンプリング（ベンチ実行と並行して別ターミ�
 # （macOS に同梱。`Time::HiRes` 標準ライブラリ）も利用できる。
 # gemm_diagnosis.rs の stdout が出力する `epoch_ms=<t>`（phase=start/
 # phase=result。共通の時刻源）と直接比較できるようにミリ秒精度で記録する
-# （cursor[bot] 指摘 Medium・PR #649: 秒精度では 1 秒未満の実行区間が
+# （レビュー指摘（Medium）・PR #649: 秒精度では 1 秒未満の実行区間が
 # 隣接 size と衝突し size 単位で紐付けられなかった）。
 zmodload zsh/datetime
 while true; do

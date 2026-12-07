@@ -265,7 +265,7 @@ README.md` も新テスト名に追随済み。
 拒否したため、非リンクのコードスパン表記（`` `MAX_INDEX_ALLOC_BYTES` ``）
 へ変更した。
 
-`repeat` の確保前検査を以下のとおり作り直した（cursor-review「Zero
+`repeat` の確保前検査を以下のとおり作り直した（レビュー「Zero
 axis bypasses allocation guard」・「Allocation cap rejects no-op
 repeat」・codex-review「ゼロ係数より先の大きな軸が空テンソル契約を
 エラーに変える」の 3 件を同一原因として一括解消）:

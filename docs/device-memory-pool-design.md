@@ -957,7 +957,7 @@ MLP 学習の全テンソルは小クラス帯（≤ 1 MiB）に収まり、GEMM
    完了済みのため）であり、`Err` を返す（driver 予約分の残存は下記
    「REQ-14 との整合」が別途扱う既知の差分）。
 
-   **`Err` の種別（呼び出し元が状態を誤認しないための区別。Cursor
+   **`Err` の種別（呼び出し元が状態を誤認しないための区別。
    レビュー指摘対応）**: `release_cached()` の戻り値は `Result<u64,
    BackendError>` とする（§3.1 の内部メソッド定義）。`Err` は次の
    いずれかであり、呼び出し元（LRU／OOM フォールバック。§3.4）は
@@ -1200,7 +1200,7 @@ fresh/reuse の 4 通り）:
   `synchronize()` で合流したエントリを含めてフリーリストから正しく
   取り出せる（＝`release_cached_device_memory()` 実行後に
   `cached_bytes` が `0` になる）ことを確認する。
-  (d) **フェーズ (i) 失敗時も合流することのテスト（新規。Cursor
+  (d) **フェーズ (i) 失敗時も合流することのテスト（新規。
   レビューの Medium 是正。§3.6 (2)「`Err` の種別」フェーズ (i) 行の回帰
   防止）**: 同じ CPU 単体テストで、フェイク `waitUntilCompleted` が
   実行時エラー（`MTLCommandBufferStatus::Error`）を返すよう設定した

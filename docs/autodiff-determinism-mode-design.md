@@ -113,7 +113,7 @@ turbofish の空白入り形〉を見逃す codex-review 指摘 P1・固定文�
 `.into_par_iter(` では UFCS 形の任意の修飾パス〈`rayon::iter::
 IntoParallelIterator::into_par_iter(data)`〉を拾えない codex-review
 指摘 P1・「同一メソッド連鎖」判定が `{` を連鎖の構成要素として扱わず
-ブロック式の仮想マーカー直後の collect 遮断が素通りする Cursor
+ブロック式の仮想マーカー直後の collect 遮断が素通りする
 レビュー指摘・仮想マーカーの生存判定が汚染識別子に collect 遮断を
 適用していなかったレビュー指摘）を経て、マーカー検出の全体を
 固定文字列一致から `tokenize` による簡易字句解析（トークン列の照合）
@@ -233,7 +233,7 @@ determinism_inventory.rs` 冒頭の `//!` を正とし、本節では要点の�
    `if c { a.par_iter() } else { b.par_iter() }.sum()`・
    `unsafe { data.par_iter() }.sum::<f32>()`・`match k { _ =>
    data.par_iter() }.sum::<f32>()` のようにブロック式の直後に連鎖する
-   縮約が、同一文判定・UFCS 判定のどちらからも見えなくなる（Cursor
+   縮約が、同一文判定・UFCS 判定のどちらからも見えなくなる（
    レビュー指摘）。初回の是正はブロック本体を合成の並列マーカー文字列
    （`.par_iter(` 等。長さを保つよう空白で埋める）へ実際に書き換える
    方式だったが、ブロック本体が合成マーカーの最小長（7 バイト）未満

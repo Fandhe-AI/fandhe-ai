@@ -328,7 +328,7 @@ fn review_examples() -> Vec<(&'static str, Probe, Outcome)> {
             Rejected,
         ),
         (
-            "Cursor: train 同符号の巨大入力 x=[3e38,2.9e38]・追跡 w=1・∂dw/∂x（前置スケール不要の行）",
+            "レビュー指摘: train 同符号の巨大入力 x=[3e38,2.9e38]・追跡 w=1・∂dw/∂x（前置スケール不要の行）",
             with_w(train_col(vec![3e38, 2.9e38], ones(2)), Wrt::W),
             Accepted,
         ),
