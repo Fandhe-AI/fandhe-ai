@@ -1,0 +1,10 @@
+    Finished `release` profile [optimized] target(s) in 0.02s
+     Running tests/relu_add_max_parity.rs (target/release/build/fandhe-ai-backend-metal/5624bcc284aa7a54/out/relu_add_max_parity-5624bcc284aa7a54)
+
+running 2 tests
+test non_matching_shape_is_unsupported ... ok
+test run_fused_then_max_is_bit_identical_and_single_round_trip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+rc=0

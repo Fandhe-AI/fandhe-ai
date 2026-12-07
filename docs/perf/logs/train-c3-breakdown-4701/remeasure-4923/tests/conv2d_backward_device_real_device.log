@@ -1,0 +1,12 @@
+    Finished `release` profile [optimized] target(s) in 0.02s
+     Running tests/conv2d_backward_device_real_device.rs (target/release/build/fandhe-ai-backend-metal/3d2fa1f653435ced/out/conv2d_backward_device_real_device-3d2fa1f653435ced)
+
+running 4 tests
+test conv2d_backward_device_cancelling_columns_match_same_device_tape ... ok
+test conv2d_backward_device_matches_same_device_tape_bitwise ... ok
+test conv2d_backward_device_rejects_bad_inputs_before_writing ... ok
+test conv2d_backward_device_special_values_match_same_device_tape ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+rc=0

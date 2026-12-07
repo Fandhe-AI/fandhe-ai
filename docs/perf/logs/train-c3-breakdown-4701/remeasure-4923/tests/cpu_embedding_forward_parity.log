@@ -1,0 +1,14 @@
+    Finished `release` profile [optimized] target(s) in 0.02s
+     Running tests/embedding_forward_parity.rs (target/release/build/fandhe-ai-backend-cpu/07f48efe4acb808f/out/embedding_forward_parity-07f48efe4acb808f)
+
+running 6 tests
+test errors_are_typed ... ok
+test matches_gather_non_contiguous_weight ... ok
+test matches_gather_bit_exact ... ok
+test tape_out_of_range_keeps_invalid_argument ... ok
+test tape_uses_specialized_path_and_matches_naive ... ok
+test matches_gather_c3_shape ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+rc=0

@@ -1,0 +1,35 @@
+ツリー #4915 の改善（#4917〜#4922）が入った後の C3 学習の測り直し（イシュー #4923）の手順。計測前に固定する。
+基本の手順・規則は docs/perf/logs/train-c3-breakdown-4701/residual-4900/PROCEDURE.txt（#4900）・sample/PROCEDURE.txt（#4833）に従い、差分だけを書く。
+節番号: docs/perf/train-c3-step-breakdown.md に §19（#4919）・§20（#4922）があるため §21 を足す。
+
+リビジョン:
+- 改善後: 63e44cb9a（origin/main 先端）。24328472d..63e44cb9a のログに #4924（bfe7e8f7c）・#4925（99beeac80）・#4926（e4fbc2ae9）・#4927（d4111f0f6）・#4931（f8b6da641）・#4932（63e44cb9a）の各マージコミットが入っていることを確認済み。
+- 基準（比較の主行）: 24328472d（§18 の改善後。同日・同機で §18 の記録値 CPU 60.9 ms・Metal 92.3 ms を再現するかを見る）。
+- 測定器 crates/facade/examples/c3_train_breakdown.rs は 24328472d から 63e44cb9a の間で変わった（#4922 で層 d を追加。層 0/A/B の区間境界と JSONL のフィールドは同じ。層 0 の step_us の窓の内側に teardown を計る Instant::now() が 2 回増えた）。
+  新しい example は 24328472d に無い診断 API に依存するため基準の tree ではビルドできない。各リビジョンの tree の example をそれぞれ使う。
+- scripts/bench/framework-compare の計測・ゲート・取得・集計スクリプトは 24328472d から 63e44cb9a の間で変更されていない（git diff で確認済み）。両方とも 63e44cb9a の scripts/ を使う。
+- ソースは git archive（リビジョンの tree をそのまま）で送り、展開先は 計測用ユーザーのホーム直下の .noindex ディレクトリ 2 つ（既存は上書きしない）。
+
+機体・条件: Apple M4（Mac mini）・系列長 T=256・batch 64・層 0/A/B/C(sample)・5 round・warmup 10・計測 60 step・5 round の中央値の中央値。M4 Max は測らない。
+
+1. 順序: build（テスト用の release build を含め、計測・ゲートの前に済ませる）→ Spotlight 待ち（上限 20 分）→ テスト（改善後のみ）→ 基準（24328472d）→ 改善後 → sample（cpu, metal の順で 3 巡。基準・改善後の両方）。
+2. ゲート: C3_ROUND_GATE=1 の round ゲートに加え、各ランナー実行・各 sample 取得・各テストの前後に ps_gate_c3_4833.sh を通す（gate_outer.log）。当たれば中断する。
+3. テスト（改善後のみ）:
+   - Metal 実機（--ignored・release）: conv2d_forward_resident_tape_real_device（#4925・#4927。3 件）・conv2d_forward_device_real_device・conv2d_backward_resident_real_device・conv2d_backward_device_real_device・im2col_col2im_parity・gemm_strided_batched_real_device_tests_4892・gemm_regblock_real_device_tests_4893・relu_add_max_parity。
+   - 通常テスト（release）: backend-cpu の lib テスト batch_strategy_sme_bitexact（#4924。SME 実機で SME 対 NEON を突き合わせる）・conv2d_saved_col_resident_gate（#4931）・conv2d_backward_resident_parity・conv2d_forward_resident_parity・gemm_batched_parity・embedding_forward_parity、autodiff の conv_saved_col_tests・conv1d_shared_contiguous_tests。
+   - 時間を測るだけの診断（#4921 の run_conv_bwd_wait_split_metal_4921.sh・#4922 の層 d・ops_batch_strategy_c3_diag_tests・conv_fwd_resident_ab_diag_tests_4918 等）は対象外。
+4. 経路の証拠（確かめて記録する。必ず現れるとは限らない）。見込みを計測前に固定する:
+   - Metal・#4918（#4925 の切り替え口を既定 ON）: 順伝播は常駐経路を通る見込み。conv2d_forward_resident 系のシンボル（§18 では 0 行）が現れ、順伝播側の run_im2col_f32 と conv2d_with_fallback_keep_col は減るか消える。
+   - Metal・#4920（#4931）: Metal の逆伝播は常駐経路で col を使わないため、col の保持は既定でもともと 0。変化なしの見込み。
+   - CPU・#4919（#4924）: dX の k=5/7 がバッチ並列へ回る見込み。gemm_batched の PerGemmParallel から BatchParallel への切り替わりはシンボル名で見えにくく、見えなければ層 B の逆伝播 k=5/7 の時間と GEMM 構成比で事実を書く。
+   - CPU・#4920（#4931）: 逆伝播が col を再計算する経路のうち保持が不要なものは保持しない見込み。im2col/col2im の busy 構成比（§18.3 で 13.6%）の増減を事実として書く。
+   - #4921・#4922 は診断のみで既定経路は変わらないため記録しない。
+   - インライン化で関数名が消えたときはモジュールパスのフレームの有無で見る。
+5. 中断条件: ssh 不達・ゲート発火・Spotlight が収まらない（上限 20 分）・テスト失敗・hard 条件（all_finite・pad_row_zero）不成立・最初の step の loss が 2.2082286 と不一致。
+   他ジョブは止めない・kill しない。自分が起動したプロセスと自分の展開先だけを片付ける。
+   層 0 の最後の step の loss（2.2040832）が不一致でも測定は続け、事実として記録する（許容誤差は緩めない）。
+   基準の測り直しと §18 の記録値の差が 2% を超えたときは、その旨と原因の見立てを §21 に書く（測定は続ける）。
+   中断したときは数値を載せず、推定値・合成値で穴を埋めない。
+6. 匿名化: ユーザー名・ホスト名・ホーム配下の絶対パス・内部アドレス・他ユーザー名を伏せ、grep・zgrep で 0 件を確かめる。
+7. 集計: summarize_breakdown_c3_4833.py・aggregate_sample_c3_4833.py report/table（スクリプトは変えない）。
+8. 範囲外: 層 d（#4922 の AC1・AC2）・§19 の格子測定・§17.1 の保持バイト数の実測は測らない。

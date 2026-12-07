@@ -1,0 +1,4 @@
+chip=Apple M4
+ProductName:		macOS ProductVersion:		27.0.1 BuildVersion:		26A434 
+rev=baseline-24328472d-T256
+2026-12-07T02:46:10Z
