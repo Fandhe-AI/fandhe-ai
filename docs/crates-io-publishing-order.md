@@ -397,7 +397,7 @@ Linux ホスト step（既定 features 分と同じ step 内）に
 
 ## 9. release ワークフローによる公開手順（#884。共通ワークフローへの移行は Fandhe-AI/actions#413）
 
-`.github/workflows/release.yml`（`workflow_dispatch` 起点・`CARGO_REGISTRY_TOKEN` 方式）で公開する。
+`.github/workflows/release.yml`（`workflow_dispatch` 起点・crates.io の Trusted Publishing〈OIDC〉方式）で公開する。
 処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（40 桁 SHA で固定）で、
 package（入力の検証・承認 SHA の照合・対象の解決・`.crate` の sha256 の確定）→ build（検証ビルド）
 → verify（版の一致・既公開の確認・`cargo package --list`・`cargo publish --dry-run`）→ publish
@@ -405,6 +405,13 @@ package（入力の検証・承認 SHA の照合・対象の解決・`.crate` �
 `mode: publish` を main からに限る検査（`ref-guard` ジョブ）だけを持つ。設計の正は同リポジトリの
 `docs/crates-release.md`、使い方は `crates-release/README.md`。旧 `release-all.yml` は
 `crate: all` に統合した（12 節）。
+
+認証は crates.io の Trusted Publishing（`auth: oidc`。2026-12-07・Fandhe-AI/actions#421 でトークンから
+切り替えた）。publish ジョブが GitHub の ID トークンを crates.io の短期トークン（30 分有効）へ交換して
+公開し、長期トークンの secret は使わない。crates.io 側の登録は公開 9 クレートのそれぞれにあり、
+値は owner `Fandhe-AI`・repository `fandhe-ai`・workflow `release.yml`・environment `crates-io-release`
+（Fandhe-AI/actions の `docs/crates-release.md` §12）。Trusted Publishing は crates.io に既にある
+クレートにしか登録できないため、**新規クレートの初回公開は `release.yml` では行えない**（9.6 節）。
 
 ### 9.1 入力
 
@@ -414,7 +421,7 @@ GitHub の Actions タブから `crates.io release` ワークフローを手動�
 |---|---|
 | `crate` | 公開対象（choice。公開 9 クレートのどれか 1 つ、または `all`〈9 クレート全部を依存順に公開〉） |
 | `version` | 公開バージョン（対象クレートの `Cargo.toml` の `version` と完全一致必須） |
-| `mode` | `dry-run-only`（既定・トークン不要）／`publish`（実公開。environment 承認ゲートを通る。main からのディスパッチ限定） |
+| `mode` | `dry-run-only`（既定・認証なし。publish ジョブは skip され、environment にも OIDC の認証にも触れない）／`publish`（実公開。environment 承認ゲートと OIDC の認証を通る。main からのディスパッチ限定） |
 | `expected_sha` | 承認したコミットの 40 桁の SHA（小文字）。`mode: publish` では必須で、実行コミット（`github.sha`）と一致しなければ package・verify が入力検証で失敗し、build・publish は動かない。`dry-run-only` でも指定すれば照合する |
 
 ### 9.2 2 段運用（まず dry-run、次に publish）
@@ -481,12 +488,98 @@ curl https://index.crates.io/<index-path>
 - 単体の dispatch で対象が既に公開済みなら、verify が `all targets are already published at this
   version` で失敗する（同じ版の再公開の防止）。`all` で 9 件とも公開済みでも同じ。
 - publish ジョブの失敗理由と、公開済み・飛ばした・未着手のクレートは Step Summary に出る。
+- OIDC で得る crates.io のトークンは 30 分で切れる。共通側は各クレートの `cargo publish` の直前に
+  残り時間を確かめ、足りなければ公開を始めずに止まる（`all` の 9 件は 30 分に収まらないことがある）。
+  この場合も「Re-run failed jobs」で再開する（トークンは取り直す。publish ジョブなので environment の
+  承認がもう一度要る）。
+- 認証のステップ（`crates-io-auth-action`）で失敗した場合は、アップロードは起きていない。crates.io の
+  登録値（9 節冒頭）と、`release.yml` の `release` ジョブの permissions に `id-token: write` があることを
+  確かめる。
 
 ### 9.5 §8.2 との関係
 
 単体の dry-run は実 crates.io index だけを参照するため、依存先が未公開の間は 8.2 節の失敗になる。
 `all` の dry-run は未公開の対象を `-p` で並べて 1 回の `cargo publish --dry-run` にするため、
 workspace 内の兄弟を解決し、初回公開の前でも通る（8.1 節と同じ形）。
+
+### 9.6 新規クレートの初回公開（Trusted Publishing の登録より前）
+
+Trusted Publishing は crates.io に既にあるクレートにしか登録できず、`release.yml` の publish ジョブは
+必ず OIDC の認証を通る。そのため crates.io にまだ無いクレートは `release.yml` では公開できない
+（試しても、認証か `cargo publish` のどちらかで拒否され、公開はされない）。初回だけは**所有者が
+自分の crates.io の API トークンでローカルから公開し、その後に Trusted Publishing を登録する**。
+2 回目以降は `release.yml` で公開する。自動化はしない（初回公開は承認を伴う所有者の作業）。
+`release.yml` に token 認証の経路は残さない（長期トークンの secret を持たないため）。
+
+前提: 新規クレートは `publish = true`・`workspace.version` の lockstep（4 節）で workspace に加え、
+`release.yml` の `crate` の選択肢と `all` の一覧（12.2 節）に足す PR を main へマージしておく。
+その PR は 1 節・3 節（公開順序）・`.claude/rules/deps-policy.md` に従う。
+
+1. **承認するコミットを決める**: 上の PR（と版のバンプ）を含む main のコミットの 40 桁 SHA を
+   `APPROVED_SHA` とする（`gh api repos/Fandhe-AI/fandhe-ai/commits/main --jq .sha`）。手順 6 が終わる
+   まで main を進めない（`expected_sha` は実行コミットと一致しなければならず、同じ版を別のコミットから
+   公開しないため）。
+2. **dry-run で検証する**: `crate=all`・`mode=dry-run-only`・`expected_sha=<APPROVED_SHA>` で `release.yml` を
+   main から実行し、`release / package`・`release / build (ubuntu-latest)`・`release / verify` が成功し、
+   `release / publish` が skipped であることを確かめる（`all` の dry-run は依存先が未公開でも通る。9.5 節）。
+   この run の `release / package` のログの `crates-release-sha256 <name> <version> <hex>` の行が、
+   各クレートの `.crate` の sha256 になる。
+3. **依存先を公開する**: 新規クレートが依存する公開クレートの同じ版を、9.3 節の順に `release.yml` の
+   単体の `mode: publish`（`expected_sha=<APPROVED_SHA>`）で公開する。新規クレートに依存するクレート
+   （facade など）はまだ公開しない。
+4. **新規クレートをローカルで公開する（所有者）**: 手順 2 の run と同じコミット・同じ `.crate` を公開する。
+   - 作業ツリーは `git worktree add --detach <新しいディレクトリ> <APPROVED_SHA>` で新しく作り、既存の
+     作業ツリーは使わない。`git rev-parse HEAD` が `APPROVED_SHA` と一致し、
+     `git status --porcelain --ignored` が空であることを確かめる。作業ツリーとその親ディレクトリ
+     （`/` まで）に `.cargo/config`・`.cargo/config.toml` が無いことも確かめる（`release.yml` は
+     `cargo-config-sha256: absent`。所有者の `CARGO_HOME` の設定は所有者が別に確かめる）。
+   - 手順 2 の run が `release.yml` の `workflow_dispatch` で、`headBranch` が `main`、`headSha` が
+     `APPROVED_SHA`、`release / package` が成功していることを `gh run view <run ID> -R Fandhe-AI/fandhe-ai
+     --json event,headBranch,headSha,jobs` で確かめる。
+   - `CARGO_TARGET_DIR` を作業ツリーの外の新しいディレクトリにして
+     `cargo package -p <crate> --locked --no-verify` を実行し、できた `<crate>-<version>.crate` の sha256 が
+     手順 2 のログの値と一致することを、トークンを入力する前に確かめる。一致しなければ公開しない
+     （ツールチェーンの差なら `rustup update stable` などで CI とそろえてやり直す）。
+   - トークンは crates.io の API Tokens 画面で新しく作る。スコープは `publish-new`（新しい名前は事前に
+     指定できないので、クレートへの限定は効かない）、有効期限はできるだけ短くする。
+   - 公開は同じ `CARGO_TARGET_DIR` で、`--no-verify` を付けて 1 回だけ行う（検証ビルドは手順 2 の CI で
+     済んでいる。付けないと依存の `build.rs` や proc-macro がトークンのある環境で動く）。トークンは
+     シェルのトレースを切ったサブシェルの中で `read -rs` で受け、`export` せず、その 1 回の
+     `cargo publish` の環境にだけ渡す。credential provider は環境変数で `cargo:token` に固定し、
+     キーチェーンなどに保存された別のトークンを使わせない。
+
+     ```bash
+     # 入力: WT（手順 4 の作業ツリー）、TGT（sha256 を照合したときの CARGO_TARGET_DIR）、CRATE（クレート名）
+     (
+       set -euo pipefail
+       set +x
+       : "${WT:?}" "${TGT:?}" "${CRATE:?}"
+       cd "$WT"
+       # rustc の差し替え・ラッパーへトークンのある環境を渡さない
+       unset RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
+         CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \
+         CARGO_REGISTRY_TOKEN T
+       export CARGO_TARGET_DIR="$TGT"
+       export CARGO_REGISTRY_CREDENTIAL_PROVIDER=cargo:token
+       export CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token
+       export CARGO_REGISTRIES_CRATES_IO_CREDENTIAL_PROVIDER=cargo:token
+       IFS= read -rs -p "crates.io token: " T; echo
+       CARGO_REGISTRY_TOKEN="$T" cargo publish -p "$CRATE" --locked --no-verify --registry crates-io
+     )
+     ```
+
+   - 公開の直後に、作ったトークンを crates.io の API Tokens 画面で revoke する（期限に頼らない）。
+   - sparse index（9.3 節の `curl`）の当該版の行がちょうど 1 件で、その `cksum` が手順 2 の sha256 と
+     一致することを確かめる。一致しなければ以降の公開を止め、所有者が yank を判断する。
+5. **Trusted Publishing を登録する（所有者）**: crates.io の新規クレートの Settings → Trusted Publishing で、
+   ほかの 9 クレートと同じ値（owner `Fandhe-AI`・repository `fandhe-ai`・workflow `release.yml`・
+   environment `crates-io-release`。environment は空にしない）を 1 件だけ登録する。手順と確かめ方は
+   Fandhe-AI/actions の `docs/crates-release.md` §12.3・§12.4。登録までは、そのクレートの次の版を
+   `release.yml` で公開できない（`all` もそのクレートで止まる）。
+6. **残りを公開する**: 手順 1 と同じ `APPROVED_SHA` のまま、`crate=all`・`mode=publish` で `release.yml` を
+   実行する。公開済みで `cksum` が一致するクレート（手順 3・4 の分）は飛ばされ、残りが依存順に公開される
+   （9.4 節）。
+7. 本書の変更履歴と CLAUDE.md の公開クレートの一覧に記録する。
 
 ## 10. 初回公開の前提条件未充足による保留記録（#885）
 
@@ -820,7 +913,8 @@ Fandhe-AI/actions#413 で `release.yml` の `crate: all` に統合し、削除�
 `all` の一覧は `release.yml` の `crates:` の式に 9 件を空白区切りで書き、`crate` の選択肢（`all` を
 除く）と同じ集合に保つ。公開クレートを追加・削除するときは両方を変える。共通側は各名前が
 workspace の公開可能なメンバーで、`Cargo.toml` の版が入力と一致することを確かめ、依存順を計算する。
-2 件以上の公開には cargo 1.91 以上が要る（共通側が確かめる）。
+2 件以上の公開には cargo 1.91 以上が要る（共通側が確かめる）。crates.io にまだ無いクレートを足した
+ときの初回公開は 9.6 節の手順による（`release.yml` だけでは公開できない）。
 
 ### 12.3 前提条件・既知の制約
 
@@ -831,6 +925,8 @@ workspace の公開可能なメンバーで、`Cargo.toml` の版が入力と一
   concurrency グループ（`crates-io-release`・cancel-in-progress: false・`queue: max`）を使う。
 - 9 件の publish ジョブの上限は 280 分（共通側の時間の予算〈同設計 §6.5〉で 9 件の最悪値 約 277 分）。
   予算が足りなければ公開を始めずに止まり、Re-run failed jobs で続きから再開する。
+- OIDC のトークンは 30 分で切れるので、9 件の公開がその間に終わらなければ途中で止まる。
+  Re-run failed jobs で再開する（9.4 節。environment の承認がもう一度要る）。
 
 ## 13. 7 クレート目 `fandhe-ai-onnx-interop` の公開準備と検証記録（#1963）
 
@@ -1172,6 +1268,13 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 > 公開は所有者の明示指示（2026-11-14・チャットでの明示指示。原文「ok」。#4175 の承認）に基づく。
 
 ## 変更履歴
+
+- 2026-12-07（Fandhe-AI/actions#421）: `release.yml` の認証を `auth: token`（org secret
+  `CARGO_REGISTRY_TOKEN`）から crates.io の Trusted Publishing（`auth: oidc`）へ切り替えた。
+  `release` ジョブの permissions を `contents: read` と `id-token: write` にし、`secrets:` の受け渡しを
+  外した。公開 9 クレートの登録は所有者が Fandhe-AI/actions#420 で済ませた。新規クレートの初回公開の
+  手順（9.6 節）を足し、9 節冒頭・9.1・9.4・12.2・12.3 を合わせた。それより前の節・追補・本節の過去の
+  項目にある `CARGO_REGISTRY_TOKEN` は当時の記録として残す。
 
 - 2026-12-06（Fandhe-AI/actions#413）: 公開ワークフローを Fandhe-AI/actions の再利用ワークフロー
   `crates-release.yml`（40 桁 SHA 固定）の呼び出しに移し、`release-all.yml` を `release.yml` の
