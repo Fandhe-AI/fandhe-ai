@@ -289,6 +289,21 @@ W2（段別の gpu_busy。括弧内は dispatch 数）。
   4. 失敗モードが変わる。encode 前のエラーのうち `Unsupported` 以外（plan の invalid・`DimProductOverflow`・確保失敗など）と、`encode_strided_batched_bias_prepared_tracked` の `Err` は、従来経路へ戻らずエラーを返す。
   5. `__set_conv_forward_resident_enabled` は `#[doc(hidden)]` の `pub` 関数で、プロセスワイドのスイッチを書き換えられる。facade の公開面には出ていない。
 - ロールバックは `CONV_FORWARD_RESIDENT_DEFAULT_ENABLED` の定数 1 行を `false` に戻すだけで済む。
+- security-auditor の正式監査（2026-12-07。静的読解のみ。Metal 実機での実行・MSL のコンパイル・`cargo test` は行っていない）:
+  - 対象: `gemm.metal` の `gemm_tiled_strided_batched_bias{,_rb2,_rb4}`、`gemm.rs` の `encode_strided_batched_bias_prepared_tracked`・`BatchedBias`・`validate_strided_dims_impl`、`gemm_batch_model.rs`、`conv_forward_model.rs`、`ops.rs` の `conv2d_forward_device_impl`、`conv_forward_resident_runtime.rs`、`encoder_args.rs`、`crates/autodiff/src/conv_forward_resident.rs`。
+  - 判定: 条件付き承認可。HIGH なし。
+  - 問題なし: シェーダーの境界検査（A/B ロード・ストアのガード、レジスタブロッキングの添字範囲、`bi < bias_len` 検査、batch 軸の一様な早期 return）。ホストの範囲検査（`BatchStrides::check`・checked 演算・u32 切り詰め防止）。新規 `unsafe` 0 件。本番経路の `unwrap`／`expect` なし。FMA 契約（K 方向は `fma` を昇順・bias 加算は乗算を含まない）。外部入力で既定が変わらないこと。
+  - MEDIUM（受容）:
+    - M-1: 本番で通らない経路（ReLU 融合のバッチ版・bias offset≠0・65535 超の複数チャンク・rb2 の bias 版）に実機テストがない。
+    - M-2: 前提違反時は書き込みを飛ばし、出力がゼロのまま残る。現呼び出し元は zeroed 確保のため無害。将来 uninit を渡すと未初期化が残りうる。
+    - M-3: 実機ビット一致の証跡は Mac mini（M4）1 台・限られた形状のみ。
+  - LOW:
+    - 実行時のキルスイッチがなく、戻すにはコード修正と再リリースが要る。
+    - encode 後の失敗は従来合成へ戻らずエラーを返す（安全側）。
+    - `ROW_BIAS` が通常の `if` であり、生成コードが不変であるという主張はソースだけでは検証できていない。
+    - col スクラッチは `alloc_uninit_pooled` を使うため、im2col が全要素を被覆することに依存する。
+- 所有者承認（2026-12-07。チャットでの明示指示「承認・MEDIUM は受容記録」）: 既定 ON を承認する。上の MEDIUM 3 件（M-1〜M-3）は受容として記録し、テスト追加・前提の明記は #4942 で後追いする。
+- 本節の「承認待ち」相当の状態は、上の 2026-12-07 の承認で解消した。§10.3 の 2026-12-06 の所有者判断（残留リスク 5 点の受容）は変更しない。
 - 監査 MEDIUM の後追い（#4942。実機は Mac mini〈Apple M4〉・release・`--ignored --test-threads=1`・ps ゲート前後とも他ジョブなし）:
   - M-2: `encode_strided_batched_bias_prepared_tracked` の doc に「C はゼロ初期化済みが前提」を明記した（`bi >= bias_len` の要素は書き込みを飛ばすため。ホスト検査は入れず、挙動は不変）。
   - M-1・M-3: `gemm_strided_batched_bias_real_device_tests_4942` の 5 件が通過した（5 passed / 0 failed）。参照はホスト FMA（kk 昇順の `f32::mul_add` → `+ bias` → ReLU）で、Tiled16・rb2・rb4 の明示指定と既定入口を `to_bits` で比べ、ReLU なし・ありの両方を見る。tolerance は導入していない。
