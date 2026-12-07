@@ -87,7 +87,7 @@ Keras `Sequential` 慣習でレイヤーを積み上げるビルダーです。`
 
 ### GPU での学習・推論（`fit_on`／`init_device_param_store`／`predict_resident`）
 
-上の `fit` 系・`predict`・`evaluate` は CPU で動きます。GPU で学習する入口が `fit_on` 系、学習後に GPU で推論する経路が `init_device_param_store` → `predict_resident` です。使い方・対応範囲・未対応の構成は [GPU 学習](/guides/gpu-training/) の「対応範囲」節と「学習後の推論（GPU）」節を参照してください。`fit_on` 系は main ブランチの API で、crates.io の v0.15.0 には含まれません（同ガイド冒頭の注意書き）。
+上の `fit` 系・`predict`・`evaluate` は CPU で動きます。GPU で学習する入口が `fit_on` 系、学習後に GPU で推論する経路が `init_device_param_store` → `predict_resident` です。使い方・対応範囲・未対応の構成は [GPU 学習](/guides/gpu-training/) の「対応範囲」節と「学習後の推論（GPU）」節を参照してください。`fit_on` 系は crates.io では 0.16.0 から提供しています（0.15.0 以前には含まれません。同ガイド冒頭の注意書き）。
 
 | メソッド | 役割 |
 |---|---|

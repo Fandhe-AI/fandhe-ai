@@ -10,8 +10,8 @@ safetensors save／load は `fandhe_ai::interop::safetensors`
 `load_safetensors_f32_from_bytes`／`require_keys`／
 `save_safetensors_f32`／`save_safetensors_f32_to_bytes`。`&str`・`String` のパスを渡せる
 `load_safetensors_f32_from_path`／`load_safetensors_typed_from_path`／
-`save_safetensors_f32_to_path`／`save_safetensors_typed_to_path` は開発版（main）で利用でき、
-crates.io では 0.16.0 から提供予定）として、
+`save_safetensors_f32_to_path`／`save_safetensors_typed_to_path` は crates.io では
+0.16.0 から提供）として、
 いずれも `fandhe-ai` から公開されています。NumPy 互換の `.npy`／`.npz` 読み書きは
 `fandhe_ai::interop::npy`（`NpyError`／`load_npy`／`save_npy`／`load_npz`／`save_npz`。
 `Tensor<f32>` 限定・パス版のみ。書き出しは原子的ではなく、読み込みは symlink を辿る）です。** import 済みモデルの
@@ -203,7 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `&str` のパスで書く場合は `*_from_path`／`*_to_path` を使えます
-（開発版〈main〉で利用でき、crates.io では 0.16.0 から提供予定。`fandhe-ai = "0.15.0"` では import できません）。
+（crates.io では 0.16.0 から提供。`fandhe-ai = "0.15.0"` 以前では import できません）。
 
 ```rust
 use fandhe_ai::compat::Sequential;

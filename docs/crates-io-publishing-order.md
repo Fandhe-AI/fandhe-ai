@@ -775,6 +775,25 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > backend-rocm の ROCm 実機 parity は未実測のまま（§15.7 の追補）。framework-compare のピン
 > `fandhe-ai =0.14.0` は変えていない（更新は #4176。所有者承認が要る）。
 
+> **追補（2026-12-07・v0.17.0 公開完了）**: `.github/workflows/release.yml`
+> （`crate: all`・`mode: publish`・`expected_sha` `cd517903c9beedf2a5bd15bb5befea4391a3ed65`。
+> run 47785496052。事前の dry-run は run 47782960815〈成功〉。公開 ref は main の
+> `cd517903c`＝#4941 のマージ）により、公開対象 9 クレート（`fandhe-ai-tensor-core`・
+> `fandhe-ai-autodiff`・`fandhe-ai-backend-cpu`・`fandhe-ai-backend-cuda`・`fandhe-ai-backend-metal`・
+> `fandhe-ai-backend-rocm`・`fandhe-ai-onnx-interop`・`fandhe-ai-hf-hub`・`fandhe-ai`）の
+> **v0.17.0 の公開を完了した**（9 クレートとも sparse index で `"vers":"0.17.0"` を確認済み）。
+> 認証は crates.io の Trusted Publishing（`auth: oidc`）で、この経路での初めての実公開である
+> （§9。Fandhe-AI/actions#421）。リリースタグ `v0.17.0` は注釈付きタグでコミット `cd517903c` を指し、
+> 2026-12-07 に push 済み（タグ object `1b27d1a51`）。framework-compare のピン `fandhe-ai =0.15.0` は
+> 変えていない（更新は別 PR で扱う）。
+
+> **追補（2026-12-07・v0.16.0 のタグの後付け）**: v0.16.0 は 2026-12-01 に旧
+> `crates.io release (all crates)` ワークフローの run 46588440699（head `bf0cf3dcf`）で 9 クレートとも
+> 公開済みだったが、リリースタグを付けていなかった。§11 の手順 4 に合わせ、注釈付きタグ `v0.16.0` を
+> コミット `bf0cf3dcfc828b6e8efc370d8225c6405b43a9f3` に付けて 2026-12-07 に push した（タグ object
+> `e4ee220d9`）。コミットは、公開済み `.crate` の `.cargo_vcs_info.json` の `sha1`
+> （`fandhe-ai`・`fandhe-ai-tensor-core` とも `bf0cf3dcf`）で確かめた。
+
 > **追補（2026-11-14・v0.15.0 ピン更新。#4176）**: 所有者の承認（2026-11-14・チャットでの
 > 明示指示。原文「ok」。#4176）により、framework-compare の承認ピンを `fandhe-ai =0.14.0` から
 > `=0.15.0` へ更新した。`Cargo.lock` の差分は自社 8 クレートの版・checksum のみで、外部依存の
@@ -1290,6 +1309,15 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2026-12-07（v0.17.0 公開完了・v0.16.0 のタグの後付け）: `release.yml`（`crate: all`・`mode: publish`・
+  `expected_sha` `cd517903c9beedf2a5bd15bb5befea4391a3ed65`〈#4941 のマージ〉。run 47785496052。事前の
+  dry-run は run 47782960815〈成功〉）で公開対象 9 クレートの v0.17.0 の公開を完了した（9 クレートとも
+  sparse index で `"vers":"0.17.0"` を確認済み）。認証は Trusted Publishing（`auth: oidc`）で、この経路での
+  初めての実公開。注釈付きタグ `v0.17.0` は `cd517903c`（タグ object `1b27d1a51`）。あわせて、2026-12-01 に
+  公開済みでタグが未付与だった v0.16.0 に注釈付きタグ `v0.16.0` を `bf0cf3dcf`（タグ object `e4ee220d9`）へ
+  後付けした（公開済み `.crate` の `.cargo_vcs_info.json` の `sha1` で確認）。§10 の追補に記録した。
+  framework-compare のピン `=0.15.0` は変えていない（更新は別 PR で扱う）。
+
 - 2026-12-07（Fandhe-AI/actions#421）: `release.yml` の認証を `auth: token`（org secret
   `CARGO_REGISTRY_TOKEN`）から crates.io の Trusted Publishing（`auth: oidc`）へ切り替えた。
   `release` ジョブの permissions を `contents: read` と `id-token: write` にし、`secrets:` の受け渡しを
@@ -1354,8 +1382,9 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   メンバー 5 件の版だけ）。外部依存の版・checksum・source の変更はない。framework-compare のピン
   `=0.15.0` は変えていない（ピン更新は別の所有者承認）。移行ノート `docs/migration/0.16.0.md` を
   確定した。2026-12-01 に旧 `crates.io release (all crates)` ワークフローの run 46588440699
-  （head `bf0cf3dcf`）で 9 クレートとも crates.io に公開済み。注釈付きタグ `v0.16.0` は後追いで
-  `bf0cf3dcf` に付与済み。
+  （head `bf0cf3dcf`）で 9 クレートとも crates.io に公開済み。注釈付きタグ `v0.16.0` は未付与で
+  後追いの予定。（追補: 2026-12-07 に注釈付きタグ `v0.16.0` を `bf0cf3dcf` へ
+  後付けした。上の「v0.17.0 公開完了・v0.16.0 のタグの後付け」の項）
 
 - 2026-12-07（v0.17.0 リリースサイクル・バンプ）: 公開対象 9 クレートを lockstep で
   0.16.0 → 0.17.0 に上げた。変えたもの: ルート `Cargo.toml` の `workspace.version`、
@@ -1364,8 +1393,8 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   の独立 crate の `Cargo.lock` 2 件（`scripts/check-fixture-locks.sh` で検査）、各 crate README の依存例。
   外部依存の版・checksum・source の変更はない。framework-compare のピン `=0.15.0` は変えていない
   （ピン更新は別の所有者承認）。移行ノート `docs/migration/0.17.0.md` を新設した。
-  2026-12-07 に `crates.io release`（`release.yml`）の run 47785496052（head `cd517903c`）で
-  9 クレートとも crates.io に公開済み。注釈付きタグ `v0.17.0` も付与済み。
+  publish と注釈付きタグ `v0.17.0` は未実施。（追補: 2026-12-07 に `release.yml` run 47785496052 で
+  公開し、注釈付きタグ `v0.17.0` を `cd517903c` に付けた。上の「v0.17.0 公開完了・v0.16.0 のタグの後付け」の項）
 
 - 2026-12-07（v0.17.1 パッチリリース・バンプ）: 公開対象 9 クレートを lockstep で
   0.17.0 → 0.17.1 に上げた。目的は `serde_json` の修正版（`=1.0.157`。RUSTSEC-2026-0649・
