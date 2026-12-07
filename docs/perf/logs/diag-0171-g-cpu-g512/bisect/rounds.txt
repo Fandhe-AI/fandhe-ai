@@ -1,0 +1,6 @@
+round=1 order=V015 V016 V017 V0171 start=2026-12-07T20:05:08Z load=0.22 0.77 0.65 apps=[]
+round=2 order=V016 V017 V0171 V015 start=2026-12-07T20:06:09Z load=0.13 0.65 0.61 apps=[]
+round=3 order=V017 V0171 V015 V016 start=2026-12-07T20:07:10Z load=0.05 0.53 0.57 apps=[]
+round=4 order=V0171 V015 V016 V017 start=2026-12-07T20:08:10Z load=0.02 0.43 0.53 apps=[]
+round=5 order=V015 V016 V017 V0171 start=2026-12-07T20:09:11Z load=0.06 0.36 0.50 apps=[]
+round=6 order=V016 V017 V0171 V015 start=2026-12-07T20:10:11Z load=0.02 0.29 0.47 apps=[]

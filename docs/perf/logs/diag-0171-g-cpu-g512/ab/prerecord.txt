@@ -1,0 +1,85 @@
+== date
+2026-12-07T19:45:43Z
+== rustc (A dir)
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+binary: rustc
+commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a
+commit-date: 2026-11-09
+host: aarch64-unknown-linux-gnu
+release: 1.100.0
+LLVM version: 23.1.5
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+== rustc (B dir)
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+binary: rustc
+commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a
+commit-date: 2026-11-09
+host: aarch64-unknown-linux-gnu
+release: 1.100.0
+LLVM version: 23.1.5
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+== uname -r
+6.17.0-1031-nvidia
+== nproc
+20
+== lscpu
+CPU スケーリング MHz:                100%
+CPU 最大 MHz:                        3900.0000
+CPU 最小 MHz:                        1378.0000
+CPU スケーリング MHz:                100%
+CPU 最大 MHz:                        2808.0000
+CPU 最小 MHz:                        338.0000
+NUMA ノード数:                       1
+NUMA ノード 0 CPU:                   0-19
+== governor
+/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu10/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu11/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu12/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu13/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu14/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu15/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu16/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu17/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu18/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu19/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu3/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu4/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu5/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu6/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu7/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu8/cpufreq/scaling_governor performance
+/sys/devices/system/cpu/cpu9/cpufreq/scaling_governor performance
+affected_cpus
+auto_act_window
+auto_select
+== uptime
+ 04:45:43 up 16 days, 13:07,  2 users,  load average: 0.11, 0.09, 0.05
+== who -b
+         システム起動 2026-11-21 15:37
+== free -m
+               total        used        free      shared  buff/cache   available
+Mem:          124610        4978       83116           5       37641      119631
+Swap:          81919           0       81919
+== ps top10
+    PID USER     %CPU %MEM     ELAPSED COMMAND
+2827994 <user>    3.0  0.0       00:03 systemd
+2828011 <user>    2.8  0.0       00:03 user-session-he
+2828012 <user>    1.2  0.0       00:03 wireplumber
+   2175 root      0.1  0.0 16-13:07:44 containerd
+2827285 root      0.0  0.0       01:42 kworker/u81:0-flush-259:0
+   2798 gdm       0.0  0.2 16-13:07:41 gnome-shell
+   2355 root      0.0  0.0 16-13:07:44 dockerd
+   1798 root      0.0  0.0 16-13:07:46 NetworkManager
+      1 root      0.0  0.0 16-13:07:55 systemd
+2779409 root      0.0  0.0       07:54 kworker/0:1-events
+== nvidia-smi compute apps
+(end)
+== gpu
+NVIDIA GB10, 580.173.02, 0 %
+== cargo config
+cat: <home>/.cargo/config.toml: そのようなファイルやディレクトリはありません
+cat: <home>/.cargo/config: そのようなファイルやディレクトリはありません
+== env CARGO/RUST

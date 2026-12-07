@@ -1,0 +1,2 @@
+b8e2495e9cb42fe31639f63272fe8b85e863f4d052fe039c730207a63d521640  <home>/work/diag-g512-A/scripts/bench/framework-compare/target/release/bench-fandhe
+83e5dba14b0f3ebf78b7605831adfd364e8ba127ed0fdb108a4159a5af60c9c6  <home>/work/diag-g512-A/scripts/bench/framework-compare/target/release/bench-candle
