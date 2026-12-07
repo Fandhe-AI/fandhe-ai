@@ -1,0 +1,23 @@
+    Finished `release` profile [optimized] target(s) in 0.02s
+     Running tests/gemm_batched_parity.rs (target/release/build/fandhe-ai-backend-cpu/2b880c3c455edb34/out/gemm_batched_parity-2b880c3c455edb34)
+
+running 15 tests
+test gemm_batched_huge_batch_output_bytes_overflow_is_shape_mismatch_not_panic ... ok
+test gemm_batched_batch_broadcast_incompatible_is_shape_mismatch ... ok
+test gemm_batched_huge_batch_with_empty_output_returns_immediately ... ok
+test gemm_batched_empty_output_skips_broadcast_materialization ... ok
+test gemm_batched_inner_dim_mismatch_is_shape_mismatch ... ok
+test gemm_batched_rank_below_2_is_shape_mismatch ... ok
+test gemm_batched_zero_batch_returns_empty_output ... ok
+test gemm_batched_broadcasts_rhs_2d ... ok
+test gemm_batched_fp32_strict_matches_gemm_batched_bit_exact ... ok
+test gemm_batched_broadcasts_lhs_batch_dim_one ... ok
+test gemm_batched_non_contiguous_input ... ok
+test gemm_batched_rank2_delegates_to_gemm_bit_exact ... ok
+test gemm_batched_conv_shaped_operands_are_bit_exact ... ok
+test gemm_batched_matches_per_batch_gemm_bit_exact ... ok
+test gemm_batched_c3_shapes_are_bit_exact ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+rc=0

@@ -1,0 +1,7 @@
+tag=after_cpu_3 device=cpu seq_len=256 layer=0 warmup=10 steps=546
+run: c3_train_breakdown --device cpu --layer 0 --seq-len 256 --steps 546 --warmup 10 --out sample_after_cpu_3_run.jsonl
+sample: sample <pid> 15 -file <tmp>（起動 10 秒後）
+sample_start_s=10.02 sample_end_s=26.23 run_end_s=39.50（起動からの秒）
+step_us_median=58298.5 setup_est_s=7.09
+approx_step_range=50-328（0 起点・warmup は 0-9。step 中央値からの推定）
+window_after_warmup=yes

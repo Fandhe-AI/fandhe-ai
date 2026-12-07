@@ -1,0 +1,11 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/conv2d_forward_resident_tape_real_device.rs (target/release/build/fandhe-ai-backend-metal/15e048212818cc1e/out/conv2d_forward_resident_tape_real_device-15e048212818cc1e)
+
+running 3 tests
+test c3_shapes_resident_matches_tape_bitwise ... ok
+test gate_defaults_on_and_switch_toggles ... ok
+test special_values_and_groups_resident_matches_tape_bitwise ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+rc=0

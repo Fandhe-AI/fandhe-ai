@@ -1,0 +1,11 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/conv2d_forward_device_real_device.rs (target/release/build/fandhe-ai-backend-metal/70f9ab357154a38c/out/conv2d_forward_device_real_device-70f9ab357154a38c)
+
+running 3 tests
+test conv2d_forward_device_matches_same_device_tape_bitwise ... ok
+test conv2d_forward_device_rejects_bad_inputs_before_writing ... ok
+test conv2d_forward_device_special_values_match_same_device_tape ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+rc=0

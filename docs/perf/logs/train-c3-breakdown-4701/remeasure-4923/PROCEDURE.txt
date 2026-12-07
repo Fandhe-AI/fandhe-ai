@@ -8,7 +8,7 @@
 - 測定器 crates/facade/examples/c3_train_breakdown.rs は 24328472d から 63e44cb9a の間で変わった（#4922 で層 d を追加。層 0/A/B の区間境界と JSONL のフィールドは同じ。層 0 の step_us の窓の内側に teardown を計る Instant::now() が 2 回増えた）。
   新しい example は 24328472d に無い診断 API に依存するため基準の tree ではビルドできない。各リビジョンの tree の example をそれぞれ使う。
 - scripts/bench/framework-compare の計測・ゲート・取得・集計スクリプトは 24328472d から 63e44cb9a の間で変更されていない（git diff で確認済み）。両方とも 63e44cb9a の scripts/ を使う。
-- ソースは git archive（リビジョンの tree をそのまま）で送り、展開先は devbox のホーム直下の .noindex ディレクトリ 2 つ（既存は上書きしない）。
+- ソースは git archive（リビジョンの tree をそのまま）で送り、展開先は 計測用ユーザーのホーム直下の .noindex ディレクトリ 2 つ（既存は上書きしない）。
 
 機体・条件: Apple M4（Mac mini）・系列長 T=256・batch 64・層 0/A/B/C(sample)・5 round・warmup 10・計測 60 step・5 round の中央値の中央値。M4 Max は測らない。
 

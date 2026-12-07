@@ -1,0 +1,14 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/im2col_col2im_parity.rs (target/release/build/fandhe-ai-backend-metal/74c631aff664b3b7/out/im2col_col2im_parity-74c631aff664b3b7)
+
+running 6 tests
+test im2col_col2im_crosses_256_threadgroup_boundary ... ok
+test im2col_col2im_matches_cpu_across_shapes ... ok
+test im2col_col2im_special_values_pass_through ... ok
+test im2col_col2im_zero_batch ... ok
+test im2col_col2im_zero_batch_1d ... ok
+test im2col_matches_cpu_for_non_contiguous_input ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+rc=0
