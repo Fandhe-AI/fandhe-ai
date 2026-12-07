@@ -1,7 +1,7 @@
 # 0.17.1 の 6 フレームワーク同席計測 — Mac mini（Apple M4）
 
-**状態: 計測済み（5/5）・5 run 中央値を集計済み。判定一覧とスコアボードは別コミット。** crates.io `fandhe-ai =0.17.1`（framework-compare のピンは #4950。0.17.1 は 2026-12-07 公開・タグ `v0.17.1` = `4b171afc3`）を Mac mini（Apple M4）の系列 B で 5 ラウンド測り直した収録物（#4954）と計測キット。
-RULE は `RULE.txt` で固定済み（#4953。計測 SHA `96ac014a10d078ddc8a83d2458057105729faa63`〈#4952 のマージ〉）。判定一覧（`gen_0171.py`・`check_0171.py`）と勝敗・前版比の表はスコアボードのコミットの範囲で、本ディレクトリには置かない。本 README には数値の表・比・勝敗を書かない。
+**状態: 判定記録済み（計測 5/5・5 run 中央値の集計・判定一覧とスコアボードの生成）。** crates.io `fandhe-ai =0.17.1`（framework-compare のピンは #4950。0.17.1 は 2026-12-07 公開・タグ `v0.17.1` = `4b171afc3`）を Mac mini（Apple M4）の系列 B で 5 ラウンド測り直した収録物（#4954）と計測キット。
+RULE は `RULE.txt` で固定済み（#4953。計測 SHA `96ac014a10d078ddc8a83d2458057105729faa63`〈#4952 のマージ〉）。判定一覧（`gen_0171.py`・`check_0171.py`・`gen_0171.out`）と HTML は `../framework-compare-0.17.1-remeasure/scoreboard/` に置いた（下の「スコアボード」節。Artifact は 2026-12-07 に公開）。数値は判定一覧・tally の範囲で書く。
 GB10 は `../framework-compare-0.17.1-remeasure/` で行った。
 このキットに対応する Issue はまだ起票していない。ロック owner などの識別子は Issue 番号の代わりに `fc0171-mac`（Mac mini）・`fc0171-gb10`（GB10）を使う（Issue を起票したら所有者の判断で置き換える）。
 
@@ -17,7 +17,7 @@ GB10 は `../framework-compare-0.17.1-remeasure/` で行った。
 
 ## 5 run 中央値の集計
 
-`aggregate/median_rounds.py`（0.15.0 の同名版と byte 一致）で run1..5 から、セルごとに `median_s` の中央値 round の行を選んで 1 本にした（全セルで 5 run 揃い。2 回実行して byte 一致）。判定・勝敗・集計表は含まない（スコアボードのコミット）。
+`aggregate/median_rounds.py`（0.15.0 の同名版と byte 一致）で run1..5 から、セルごとに `median_s` の中央値 round の行を選んで 1 本にした（全セルで 5 run 揃い。2 回実行して byte 一致）。判定・勝敗・集計表は含まない（下の「スコアボード」節）。
 
 | ファイル | セル数 | sha256 |
 |---|---|---|
@@ -35,6 +35,12 @@ python3 -I aggregate/median_rounds.py $M/results-macmini-0.17.1-median5.jsonl $M
 python3 -I aggregate/median_rounds.py $M/results-macmini-py-0.17.1-median5.jsonl $M/run{1..5}/results-macmini-py-0.17.1.jsonl
 sha256sum -c SHA256SUMS
 ```
+
+## スコアボード（判定記録）
+
+両機体を合わせた 27 セルの判定一覧とスコアボードは `../framework-compare-0.17.1-remeasure/scoreboard/` にある（生成器・検査器・再現手順・tally は同ディレクトリの README の「スコアボード」節）。
+本ディレクトリの `macmini-series-b/` の run1..5 と `*-median5.jsonl` が入力で、Mac mini の 13 行は 1 位 9・僅差 2・負け 2（0.15.0 は 8・3・2）。区分が変わったのは infer Metal（僅差 0.97 → 1 位 1.00）だけ。Mac mini の計測条件（各ラウンドの前の他ジョブゲート。CLEAN かつ load1<3.0 を 30 秒間隔・最大 30 分待つ）は `scoreboard/gen_args.txt` に実測値から書いた。
+0.15.0→0.17.1 の差には、ライブラリの変更（27 セルの経路の名前つき既定は同じ。実装の変更はある）と計測日の負荷の揺れが含まれる（前版比は表示のみ）。Mac mini は 0.15.0 と同じ計測専用の Mac mini（機体名は `Apple M4` の完全一致で検査）で、同じゲートで測った。
 
 以降の節は計測前に書いた計測キットの説明（0.15.0 からの変更・手順・自己テスト）である。
 

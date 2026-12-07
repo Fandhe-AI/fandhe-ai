@@ -1,0 +1,28 @@
+Mac mini（M4） gemm Metal N=256       1 位  vs candle     1.20x  run別 [1.20 1.20 1.23 1.16 1.14]  0.15.0 比 0.97×
+Mac mini（M4） gemm Metal N=512       1 位  vs candle     1.08x  run別 [1.27 1.07 1.08 0.99 1.16]  0.15.0 比 1.01×
+Mac mini（M4） gemm Metal N=1024      1 位  vs candle     1.01x  run別 [1.01 1.01 1.03 1.02 1.01]  0.15.0 比 0.98×
+Mac mini（M4） gemm Metal N=2048      1 位  vs candle     1.00x  run別 [1.00 1.01 1.00 1.00 1.01]  0.15.0 比 1.00×
+Mac mini（M4） gemm Metal N=4096      僅差   vs candle     0.97x  run別 [0.98 0.98 0.97 0.95 0.97]  0.15.0 比 0.99×
+Mac mini（M4） gemm CPU N=256         1 位  vs pytorch    1.19x  run別 [1.18 1.12 1.19 1.23 1.23]  0.15.0 比 1.08×
+Mac mini（M4） gemm CPU N=512         1 位  vs pytorch    1.31x  run別 [1.31 1.29 1.36 1.29 1.37]  0.15.0 比 1.03×
+Mac mini（M4） gemm CPU N=1024        1 位  vs pytorch    1.35x  run別 [1.34 1.35 1.36 1.35 1.47]  0.15.0 比 1.02×
+Mac mini（M4） gemm CPU N=2048        1 位  vs pytorch    1.11x  run別 [1.30 1.11 1.11 1.13 1.08]  0.15.0 比 0.98×
+Mac mini（M4） train Metal            僅差   vs pytorch    0.96x  run別 [0.96 0.96 0.97 0.96 0.93]  0.15.0 比 1.00×
+Mac mini（M4） infer Metal            1 位  vs candle     1.00x  run別 [1.00 0.98 1.00 1.03 1.01]  0.15.0 比 1.00×
+Mac mini（M4） train CPU              3 位  vs pytorch    0.30x  run別 [0.30 0.32 0.30 0.30 0.31]  0.15.0 比 1.03×
+Mac mini（M4） infer CPU              4 位  vs pytorch    0.15x  run別 [0.17 0.15 0.15 0.16 0.15]  0.15.0 比 0.97×
+GB10    gemm CUDA N=256        1 位  vs candle     1.19x  run別 [1.19 1.21 1.15 1.20 1.18]  0.15.0 比 0.97×
+GB10    gemm CUDA N=512        1 位  vs candle     1.13x  run別 [1.15 1.13 1.14 1.10 1.12]  0.15.0 比 0.97×
+GB10    gemm CUDA N=1024       1 位  vs candle     1.16x  run別 [1.13 1.16 1.21 1.16 1.14]  0.15.0 比 1.00×
+GB10    gemm CUDA N=2048       1 位  vs burn       1.13x  run別 [1.13 1.12 1.12 1.13 1.14]  0.15.0 比 1.01×
+GB10    gemm CUDA N=4096       1 位  vs burn       1.90x  run別 [1.89 1.90 1.91 1.91 1.90]  0.15.0 比 1.02×
+GB10    gemm CPU N=256         3 位  vs candle     0.89x  run別 [1.05 0.89 1.03 0.71 0.82]  0.15.0 比 1.01×  [中央値同士比 0.92x で区分が 僅差]
+GB10    gemm CPU N=512         僅差   vs candle     0.98x  run別 [0.63 0.88 1.03 0.98 1.00]  0.15.0 比 1.18×  [中央値同士比 0.89x で区分が 負け]
+GB10    gemm CPU N=1024        1 位  vs candle     1.37x  run別 [1.18 1.38 1.37 1.41 1.20]  0.15.0 比 0.97×
+GB10    gemm CPU N=2048        1 位  vs tensorflow 1.73x  run別 [1.73 1.80 1.67 1.83 1.65]  0.15.0 比 1.01×
+GB10    gemm CPU N=4096        1 位  vs tensorflow 1.19x  run別 [1.19 1.17 1.19 1.21 1.21]  0.15.0 比 0.99×
+GB10    train CUDA             1 位  vs candle     1.97x  run別 [1.97 1.96 2.03 1.95 1.98]  0.15.0 比 1.01×
+GB10    infer CUDA             3 位  vs pytorch    0.50x  run別 [0.50 0.50 0.50 0.50 0.50]  0.15.0 比 0.98×
+GB10    train CPU              2 位  vs pytorch    0.49x  run別 [0.42 0.44 0.51 0.51 0.49]  0.15.0 比 1.01×
+GB10    infer CPU              2 位  vs pytorch    0.65x  run別 [0.67 0.39 0.49 0.74 0.65]  0.15.0 比 0.86×
+tally 18 3 6 invalid 1 noise na total 27
