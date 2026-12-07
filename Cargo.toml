@@ -172,7 +172,11 @@ members = [
 # conv1d・conv の CPU／Metal 高速化（Metal の conv 順伝播の常駐経路は既定 ON）、Embedding 逆伝播の
 # 専用経路、`AdamW` の bias correction 切替、onnx-interop の Conv・Pool の `auto_pad` 対応などが
 # 中心。破壊的変更はない。変更点の網羅は `docs/migration/0.17.0.md` を正とする。
-version = "0.17.0"
+#
+# v0.17.1（2026-12）: 0.17.0 公開（2026-12-07）後のパッチリリース。serde_json を `=1.0.157` へ
+# 上げた修正版（RUSTSEC-2026-0649・RUSTSEC-2026-0650。#4945）の取り込みのみで、API の変更・
+# 破壊的変更はない。変更点は `docs/migration/0.17.1.md` を正とする。
+version = "0.17.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
