@@ -2,8 +2,8 @@
 
 ## 文書の位置づけ
 
-本リポジトリで作業するすべての AI エージェント・開発者、および ai-review（provider:
-codex）による PR 自動レビュー（`.github/workflows/ai-review.yml` wrapper、イシュー
+本リポジトリで作業するすべての AI エージェント・開発者、および ai-review（codex・antigravity
+ほか）による PR 自動レビュー（`.github/workflows/ai-review.yml` wrapper、イシュー
 #326。旧 `codex-review.yml` から移行）が共通で用いるレビュー観点集。codex のカスタム
 prompt（`.github/ai-review/prompts/review.md`、イシュー #376。旧
 `.github/codex/prompts/review.md` から移植）は PR の base コミットの本ファイルを読み、
@@ -275,8 +275,8 @@ prompt に埋め込まれた P0/P1 基準に**加えて**適用する（優先�
   `.unwrap()` / `.expect()`、panic を境界外へ漏らす経路は P1。エラーは型付きエラーと
   する
 - **CI 規約（P1）**: GitHub ホステッド（`ubuntu-latest`）既定（public 区分。例外は
-  ai-review の codex 実行ジョブのみ）・self-hosted への逆戻りは P1（#457 Phase 1〜3
-  完了・移行済み。`runs-on: self-hosted` の出現は `runner-policy` 契約検査〈#472〉でも
+  ai-review の review ジョブ〈codex・antigravity と、gate の外の local LLM〉のみ）・
+  self-hosted への逆戻りは P1（#457 Phase 1〜3 完了・移行済み。`runs-on: self-hosted` の出現は `runner-policy` 契約検査〈#472〉でも
   fail する）・larger runner（有料の大型ホステッドランナー）の使用・
   `timeout-minutes` 必須（reusable workflow 呼び出しジョブを除く）・action /
   reusable workflow の SHA 固定・`permissions` 最小化・`ci-complete` の fail-closed

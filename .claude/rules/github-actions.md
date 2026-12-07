@@ -13,16 +13,16 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 ## runner と visibility
 
 - 本リポジトリは **public**（`gh repo view --json visibility`）。public は GitHub ホステッド（`ubuntu-latest`）が正
-- self-hosted は使わない。例外は ai-review の `review` ジョブ（codex 専用 runner。`ai-review.yml` が呼ぶ reusable workflow 側で決まり、本リポ側の yml には runner 宣言が現れない）のみ。public で self-hosted を使うと fork PR 経由で任意コードが実行されうるため、例外を増やさない
+- self-hosted は使わない。例外（組織承認済み。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）は `ai-review.yml` が呼ぶ reusable workflow（`ai-review-multi.yml`）の review ジョブ（provider: codex・antigravity と、gate の外の local LLM）のみ。provider ごとの self-hosted の専用 runner（非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）で、runner は呼び出し先が決め、本リポ側の yml には runner 宣言が現れない。適用条件は Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。public で self-hosted を使うと fork PR 経由で任意コードが実行されうるため、例外を増やさない
 - 逆戻りは `scripts/check-workflow-runner-policy.sh`（ci.yml の `runner-policy` ジョブ・`make runner-policy`）が検知する。macOS / Windows が必要な場合もまず Linux ホステッドのクロスターゲット検査（`build` ジョブ参照）で代替できないか検討する
 - 詳細は `ci.md`「runner」節を参照
 
 ## 必須チェックと集約ジョブ
 
-- ruleset `main-protection`（id `20587668`、classic branch protection は無い）の required status checks は `gh api repos/Fandhe-AI/fandhe-ai/rulesets/20587668` で確認する。`ci-complete` に加え、`ci.yml` の各ジョブ名（`name:`）、`rust-ci / ...`、`codex / preflight`・`codex / review`・`codex / post_feedback`、`Cursor Bugbot` が登録されている
+- ruleset `main-protection`（id `20587668`、classic branch protection は無い）の required status checks は `gh api repos/Fandhe-AI/fandhe-ai/rulesets/20587668` で確認する。`ci-complete` に加え、`ci.yml` の各ジョブ名（`name:`）、`rust-ci / ...`、`ai-review / ai-review-gate`（integration_id 15368。ai-review の必須はこの 1 本だけで、provider 別の `ai-review / codex|antigravity|local-llm / *` は登録しない。オーナー決定 2026-12-06・12-07）、`Cursor Bugbot` が登録されている。autoMerge の G0 に対する provider 別の扱い（`coveredChecks` の宣言・条件・根拠）は `ci.md`「ワークフロー設計」節に書き、ここでは繰り返さない
 - `ci.yml` のジョブを追加・改名する場合は `ci-complete` の `needs` と完遂判定への追加に加え、**ruleset 側の required contexts の更新**が必要（人間承認が要る設定変更のため `gh api` で単独更新しない）。更新を怠ると、追加ジョブは client-only context で自動マージを止め、改名は旧 context が永久に pending になる（`ci.md`「運用上の注意」）
 - 必須チェックを含む workflow に**workflow 単位の `paths` / `paths-ignore` を `pull_request` へ付けない**（起動されないと必須チェックが pending のままマージ不能になる）。`push`（required checks 無し）にのみ付けてよい。PR で重い処理を省くときは、ジョブは起動して success させ、ジョブ内の変更検知で重いステップを省く（本リポ固有ジョブは `scripts/ci-detect.sh` の `has_cargo` 出力。Markdown のみの変更では cargo 系ステップをスキップ。`rust-ci` は共通側 rust-base-ci の `skip-globs` / `always-run-globs` 入力で、PR の変更がすべて fmt / clippy / test の読まないパス〈ルート直下の `*.md`・LICENSE 本文・`docs/` 配下の Markdown・`.claude/**`（hooks・settings を除く）〉のときだけ fmt / clippy / test の cargo の step を省く。deny は省かない。`.agents/**`・`skills-lock.json`・`crates/`・`site/` は省略対象にしない。根拠は `ci.yml` の `rust-ci` ジョブのコメント）。`on.pull_request` の `branches: [main]` を外さない（skip の check-run は head commit に付くため、main 以外へ向けた PR の skip 結果で main 向けの必須チェックを満たさないように）。main 以外へ向けた PR を main へ付け替えた場合は `edited` イベントのため CI が起動しない（push するか close / reopen で起動する。`edited` は `types` に足さない）
-- reusable workflow 呼び出しジョブ（`rust-ci`・`codex`）を `if:` で丸ごとスキップしない（内部の required context が報告されず pending になる）
+- reusable workflow 呼び出しジョブ（`rust-ci`・`ai-review`）を `if:` で丸ごとスキップしない（内部の required context が報告されず pending になる）
 
 ## 発火条件の方針
 
@@ -60,7 +60,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 
 容量の見積もり（下記「実測」）: main の 1 世代（全キャッシュ）は約 0.9GB。キーが切り替わる（ルート `Cargo.lock` の変更は直近 30 日で 8 回、runner の rustc 更新は約 6 週ごと）と新旧の世代が最大 7 日並存するが、週 3 回切り替わっても約 3GB で、上限に届かないため追い出しは起きない。上限に達した場合でも、毎回読まれる main の最新世代は LRU で最後まで残り、追い出されるのは読まれなくなった旧世代なので、キー切替後に新世代が保存済みならミスにならない。この状態を保てていれば上限を上げる必要はない。キャッシュ種別を足すときは「1 件のサイズ × 種別 × OS」で 1 世代を見積もり、「1 世代 ×（週あたりのキー切替回数 + 1）」が 10GB に余裕をもって収まることを確認する
 
-- **入れる前・残す前に効果を測る**。復元にかかる秒数と、それで省けたビルド時間（依存の再ビルド数、ヒット時とミス時のジョブ時間）をログで比べ、復元が節約時間より長いキャッシュは持たない。実例: build-no-cuda-toolkit の target キャッシュ（10.5GB）は exact hit でも復元に 5〜7 分かかり、節約は依存ビルド約 15 秒だった（ヒット時のジョブの方がミス時より遅かった）。self-hosted runner ではツールチェーンや `CARGO_TARGET_DIR` がジョブをまたいで残り、Actions cache が無意味になることがある（本リポジトリでは codex 専用 runner のみが self-hosted で、キャッシュは使っていない）
+- **入れる前・残す前に効果を測る**。復元にかかる秒数と、それで省けたビルド時間（依存の再ビルド数、ヒット時とミス時のジョブ時間）をログで比べ、復元が節約時間より長いキャッシュは持たない。実例: build-no-cuda-toolkit の target キャッシュ（10.5GB）は exact hit でも復元に 5〜7 分かかり、節約は依存ビルド約 15 秒だった（ヒット時のジョブの方がミス時より遅かった）。self-hosted runner ではツールチェーンや `CARGO_TARGET_DIR` がジョブをまたいで残り、Actions cache が無意味になることがある（本リポジトリでは ai-review の専用 runner のみが self-hosted で、キャッシュは使っていない）
 - **保存は main の push のみ**。PR から保存したキャッシュは `refs/pull/<N>/merge` スコープに入り、その PR からしか読めないのに上限を共有して main のキャッシュを追い出す。target キャッシュは `actions/cache/restore` + `actions/cache/save`（`if: ... && github.ref == 'refs/heads/main' && steps.<restore>.outputs.cache-hit != 'true'`、`key: ${{ steps.<restore>.outputs.cache-primary-key }}`）に分離し、PR は restore のみにする。一体型の `actions/cache`（registry・cargo-deny バイナリ。数 MB〜100MB 程度）はキー未保存時に PR からも保存する点に注意する。キーはソースを含まない（toolchain 実解決版数 + `Cargo.lock`）ため PR は初回 push から main のキャッシュに exact hit する。`Cargo.lock` を変える PR だけが restore-keys の前方一致（main の旧キー）からの差分ビルドになる
 - **キーは中身のハッシュ（lockfile 等）にし、SHA・run_id 等の毎回変わる値を入れない**。restore-keys の前方一致で部分一致を許し、キーが変わっても cold にならないようにする。ただし target の restore-keys は同一 toolchain 版数スコープの前方一致に限定する（イシュー #917）
 - **lockfile のハッシュはルートの `Cargo.lock`（ビルド対象に本当に入るもの）を明示する**（`hashFiles('Cargo.lock')`。別 workspace を使うジョブはそのパスを列挙する。deps-forbidden 参照）。`hashFiles('**/Cargo.lock')` のような再帰 glob は使わない。リポジトリには本体以外の `Cargo.lock` が多数ある（`.agents/skills/make/samples/**`〈`.claude/skills/` の symlink 経由でも見える〉・テスト fixture・`scripts/bench/*`）ため、依存が変わっていないのにスキル更新等でキーが変わり、全キャッシュがミスする（スキルのサンプル lockfile の混入は fandhe-browser・fandhe-frontend・fandhe-db・fandhe-container・template-frontend-react_router でも起きた）

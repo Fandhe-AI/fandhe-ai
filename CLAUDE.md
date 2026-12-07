@@ -57,7 +57,7 @@ fandhe-ai/
 │       └── framework-compare/parity_torch_truth.py # PyTorch GEMM の parity fail 要素を厳密真値と突合する診断専用ツール（`parity_dump_truth.py` 同型。`bench_py.py` と同じ入力・参照・複合判定を再現し c／線形 K・√K 形の救済表を出力。`--self-test` は torch 不在で torch 経路 skip）
 ├── .github/workflows/
 │   ├── ci.yml               # rust-ci（Fandhe-AI/actions rust-base-ci 呼び出し: fmt / clippy / test / deny）+ 固有ジョブ（build / build-no-cuda-toolkit / deps-forbidden / runner-policy / guardrail-regression / verification-gates）+ ci-complete
-│   ├── ai-review.yml        # ai-review（provider: codex）による PR 自動レビュー wrapper（Fandhe-AI/actions ai-review を `@latest` 呼び出し。`post-feedback-runner: ubuntu-latest`）
+│   ├── ai-review.yml        # ai-review（codex・antigravity ほか）による PR 自動レビュー wrapper（Fandhe-AI/actions の `ai-review-multi.yml` を `@latest` 呼び出し。`post-feedback-runner: ubuntu-latest`）
 │   ├── verification-gate-bench.yml # bench ゲート（schedule／workflow_dispatch。TASK-6.1c）
 │   ├── guardrail-regression-schedule.yml # guardrail 2 層検証の schedule 定期実行・失敗時 Issue 可視化（TASK-6.1b）
 │   ├── clippy-nocache-schedule.yml # キャッシュなしフルビルド clippy の定期検証・失敗時 Issue 可視化
@@ -119,7 +119,7 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 | `.claude/rules/delegation-impl.md` | 作成・編集フェーズの委譲マッピング・実装フロー標準 |
 | `.claude/rules/coding-rust.md` | 完全自作コア方針・cfg ベースバックエンド・FMA 契約統一・品質基準 |
 | `.claude/rules/deps-policy.md` | 許容依存 12 区分（本体直接依存は第 1〜8・第 10〜12 区分）・`=x.y.z` 完全固定・禁止リスト・ライセンス要件 |
-| `.claude/rules/ci.md` | **CI は GitHub ホステッド（`ubuntu-latest`）既定**（例外は ai-review の codex 実行ジョブのみ）・fork PR 対策・timeout 必須・SHA 固定・fail-closed 集約 |
+| `.claude/rules/ci.md` | **CI は GitHub ホステッド（`ubuntu-latest`）既定**（例外は ai-review の review ジョブ〔codex・antigravity ほか〕のみ）・fork PR 対策・timeout 必須・SHA 固定・fail-closed 集約 |
 | `.claude/rules/security.md` | OWASP Top 10・秘密情報混入防止・自己修復ループのガードレール |
 | `.claude/rules/japanese-style.md` | 日本語出力スタイル |
 | `.claude/rules/conventional-commits.md` | Conventional Commits 詳細規約（`--no-verify` 禁止） |
