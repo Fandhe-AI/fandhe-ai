@@ -1,0 +1,10 @@
+CLEAN before 2026-12-07T13:37:25Z
+criteria cpu>=25.0 gpu>=10x2of5 names=wgpu,python,cargo,rustc,xctrace,torch,bench,caffeinate caffeinate excl=self+ancestors+descendants+pid0,1
+gpu_device_utilization 52 0 0 0 0
+processes_scanned 690
+max_pcpu_non_excluded 3.2
+top pid=596 uid=0 pcpu=3.2 name=bluetoothd
+top pid=88326 uid=502 pcpu=2.0 name=com.apple.Virtualization.VirtualMachine
+top pid=1013 uid=501 pcpu=1.9 name=sharingd
+top pid=958 uid=501 pcpu=1.0 name=rapportd
+top pid=1035 uid=268 pcpu=0.9 name=nearbyd

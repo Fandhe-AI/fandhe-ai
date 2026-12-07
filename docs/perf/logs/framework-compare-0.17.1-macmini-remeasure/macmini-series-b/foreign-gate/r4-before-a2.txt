@@ -1,0 +1,10 @@
+CLEAN before 2026-12-07T13:42:12Z
+criteria cpu>=25.0 gpu>=10x2of5 names=wgpu,python,cargo,rustc,xctrace,torch,bench,caffeinate caffeinate excl=self+ancestors+descendants+pid0,1
+gpu_device_utilization 1 0 0 0 0
+processes_scanned 681
+max_pcpu_non_excluded 2.2
+top pid=603 uid=88 pcpu=2.2 name=WindowServer
+top pid=606 uid=0 pcpu=2.1 name=cfprefsd
+top pid=741 uid=270 pcpu=1.9 name=com.apple.DriverKit-AppleBCMWLAN
+top pid=1294 uid=501 pcpu=1.7 name=ControlCenter
+top pid=596 uid=0 pcpu=1.6 name=bluetoothd
