@@ -33,6 +33,8 @@ pub mod creation;
 pub mod cumulative;
 pub mod data;
 pub mod device;
+#[doc(hidden)]
+pub mod diag_timer;
 pub mod dispatch;
 mod dispatch_failure;
 mod element;

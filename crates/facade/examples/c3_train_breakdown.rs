@@ -1,7 +1,8 @@
 //! C3（バイト入力の小型 CNN）の学習 1 step の時間内訳を測る診断用 example（イシュー #4701）。
 //!
 //! 役割: `fandhe_ai` の公開面だけで C3 相当の学習ループを組み、CPU／Metal それぞれで
-//! 1 step の壁時計（層 0）・区間別の内訳（層 A）・op 単体の順伝播／逆伝播（層 B）を JSONL で出す。
+//! 1 step の壁時計（層 0）・区間別の内訳（層 A）・op 単体の順伝播／逆伝播（層 B）・逆伝播の
+//! tape 走査の段別内訳（層 d。イシュー #4922）を JSONL で出す。
 //! 実行は `scripts/bench/framework-compare/run_breakdown_train_c3_4701.sh` が呼ぶ。
 //! 記録は `docs/perf/train-c3-step-breakdown.md`、事前登録規則は
 //! `docs/perf/logs/train-c3-breakdown-4701/RULE.txt`。
@@ -9,10 +10,11 @@
 //! - 学習データは合成（決定的 xorshift）。本文は含めない。
 //! - 層 A は区間境界ごとに結果をホストへ読み出して同期するため、層 0 より遅くなる
 //!   （観測負荷。`sum_of_sections_us` と `step_us` の差で併記する）。
-//! - 本番経路には計時コードを足さない。計時はこの example の呼び出し側だけで行う。
+//! - 層 0/A/B の計時はこの example の呼び出し側だけで行う。層 d だけが、autodiff／tensor-core／
+//!   backend-metal の既定 OFF の診断フック（`#[doc(hidden)]`）を逆伝播の間だけ有効にする。
 //!
 //! 使い方: `cargo run --release -p fandhe-ai --example c3_train_breakdown -- \
-//!   --device cpu|metal --layer 0|a|b --seq-len 128 --steps 70 --warmup 10 --out <jsonl>`
+//!   --device cpu|metal --layer 0|a|b|d --seq-len 128 --steps 70 --warmup 10 --out <jsonl>`
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -23,6 +25,8 @@ use fandhe_ai::Device;
 use fandhe_ai::nn::loss::Reduction;
 use fandhe_ai::optim::{AdamW, AdamWConfig};
 use fandhe_ai::{Tape, Tensor, Var};
+use fandhe_ai_autodiff::backward_breakdown::BackwardPhase;
+use fandhe_ai_tensor_core::diag_timer::{DiagKind, DiagTimerSnapshot};
 
 type Err = Box<dyn std::error::Error>;
 
@@ -138,6 +142,19 @@ struct StepResult {
     step_us: f64,
     loss: f32,
     sections: BTreeMap<&'static str, f64>,
+    bd: Option<BdStep>,
+}
+
+/// 層 d の 1 step ぶん。
+struct BdStep {
+    snap: fandhe_ai_autodiff::backward_breakdown::BackwardBreakdownSnapshot,
+    /// `tape.backward` 呼び出しの壁時計（マイクロ秒）。
+    backward_us: f64,
+    /// `drop(grads)`・`drop(tape)`（層 A の backward 区間の外）の時間（マイクロ秒）。
+    teardown_us: f64,
+    /// backward 区間の Metal 転送カウンタ差分（macOS のみ）。
+    #[cfg(target_os = "macos")]
+    metal: fandhe_ai_backend_metal::fixed_cost_diag::FixedCostCountersSnapshot,
 }
 
 /// 1 step（データ準備 → 順伝播 → 逆伝播 → AdamW 更新 → padding 行のゼロ戻し）。
@@ -148,6 +165,7 @@ fn train_step(
     rng: &mut Rng,
     t: usize,
     prof_on: bool,
+    bd_on: bool,
 ) -> Result<StepResult, Err> {
     let mut prof = Prof::new(prof_on);
     let t_start = Instant::now();
@@ -188,7 +206,32 @@ fn train_step(
     let loss = logits.cross_entropy_loss(&batch.targets, 1, Reduction::Mean)?;
     prof.end("fwd_loss", Some(&loss));
 
-    let grads = tape.backward(&loss)?;
+    let (grads, bd_part) = if bd_on {
+        let _ = fandhe_ai_autodiff::backward_breakdown::__diagnostic_backward_breakdown_take();
+        #[cfg(target_os = "macos")]
+        let m0 =
+            fandhe_ai_backend_metal::fixed_cost_diag::__diagnostic_fixed_cost_counters_snapshot();
+        let guard = fandhe_ai_autodiff::backward_breakdown::__diagnostic_backward_breakdown_scope();
+        let tb = Instant::now();
+        let grads = tape.backward(&loss)?;
+        let backward_us = tb.elapsed().as_secs_f64() * 1e6;
+        drop(guard);
+        let snap = fandhe_ai_autodiff::backward_breakdown::__diagnostic_backward_breakdown_take();
+        #[cfg(target_os = "macos")]
+        let metal =
+            fandhe_ai_backend_metal::fixed_cost_diag::__diagnostic_fixed_cost_counters_snapshot()
+                .delta_since(&m0);
+        let part = BdStep {
+            snap,
+            backward_us,
+            teardown_us: 0.0,
+            #[cfg(target_os = "macos")]
+            metal,
+        };
+        (grads, Some(part))
+    } else {
+        (tape.backward(&loss)?, None)
+    };
     prof.end("backward", None);
 
     let mut g: Vec<Tensor<f32>> = Vec::with_capacity(leaves.len());
@@ -201,10 +244,14 @@ fn train_step(
     let updated = opt.step(&pairs)?;
     prof.end("adamw_update", None);
 
+    let t_td = Instant::now();
     drop(grads);
+    let mut teardown_us = t_td.elapsed().as_secs_f64() * 1e6;
     let loss_value = loss.to_tensor().get(&[]).ok_or("loss がスカラーでない")?;
     drop((loss, logits, feat, pooled, x, emb, mask, leaves));
+    let t_td = Instant::now();
     drop(tape);
+    teardown_us += t_td.elapsed().as_secs_f64() * 1e6;
     let step_us = t_start.elapsed().as_secs_f64() * 1e6;
 
     // 計時の外: 次 step のための更新反映と padding 行のゼロ戻し（compat 側の同等処理）。
@@ -217,6 +264,10 @@ fn train_step(
         step_us,
         loss: loss_value,
         sections: prof.acc,
+        bd: bd_part.map(|mut b| {
+            b.teardown_us = teardown_us;
+            b
+        }),
     })
 }
 
@@ -401,6 +452,8 @@ fn main() -> Result<(), Err> {
         return layer_b(&*mk_tape, args.seq_len, &mut out, &args.device);
     }
     let prof_on = args.layer == "a";
+    let bd_on = args.layer == "d";
+    let mut bd_steps: Vec<BdStep> = Vec::new();
     let mut params = init_params(42)?;
     zero_row0(&mut params[0])?;
     let mut opt = AdamW::new(AdamWConfig {
@@ -420,9 +473,13 @@ fn main() -> Result<(), Err> {
             &mut rng,
             args.seq_len,
             prof_on,
+            bd_on,
         )?;
         losses.push(r.loss);
         if s >= args.warmup {
+            if let Some(b) = r.bd {
+                bd_steps.push(b);
+            }
             times.push(r.step_us);
             for (k, v) in r.sections {
                 sec_tot.entry(k).or_default().push(v);
@@ -460,6 +517,142 @@ fn main() -> Result<(), Err> {
         losses[losses.len() - 1],
         all_finite,
         pad_ok
+    )?;
+    if bd_on {
+        emit_bd(&mut out, &args, &bd_steps, pct(&sorted, 0.5))?;
+    }
+    Ok(())
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    pct(&v, 0.5)
+}
+
+/// 内側種別ごとの中央値（マイクロ秒・回数・バイト）を JSON 断片にする。
+fn inner_json(items: &[&DiagTimerSnapshot]) -> String {
+    let mut parts = Vec::new();
+    for k in DiagKind::ALL {
+        let i = k as usize;
+        let us = median(items.iter().map(|d| d.ns[i] as f64 / 1e3).collect());
+        let c = median(items.iter().map(|d| d.count[i] as f64).collect());
+        let b = median(items.iter().map(|d| d.bytes[i] as f64).collect());
+        parts.push(format!(
+            "\"{}\":{{\"us\":{us:.1},\"count\":{c:.0},\"bytes\":{b:.0}}}",
+            k.name()
+        ));
+    }
+    parts.join(",")
+}
+
+/// 層 d の集計行。段・op ラベル・内側種別ごとの中央値（マイクロ秒）を 1 行の JSON で出す。
+fn emit_bd(
+    w: &mut dyn Write,
+    args: &Args,
+    steps: &[BdStep],
+    step_us_median: f64,
+) -> Result<(), Err> {
+    let n = steps.len();
+    let mut phases = Vec::new();
+    for ph in BackwardPhase::ALL {
+        let i = ph as usize;
+        let us = median(
+            steps
+                .iter()
+                .map(|s| s.snap.phase_ns[i] as f64 / 1e3)
+                .collect(),
+        );
+        let c = median(steps.iter().map(|s| s.snap.phase_count[i] as f64).collect());
+        let inner: Vec<&DiagTimerSnapshot> = steps.iter().map(|s| &s.snap.phase_inner[i]).collect();
+        phases.push(format!(
+            "\"{}\":{{\"us\":{us:.1},\"count\":{c:.0},\"inner\":{{{}}}}}",
+            ph.name(),
+            inner_json(&inner)
+        ));
+    }
+    let mut labels: Vec<String> = Vec::new();
+    for st in steps {
+        for l in &st.snap.vjp_by_label {
+            if !labels.contains(&l.label) {
+                labels.push(l.label.clone());
+            }
+        }
+    }
+    let empty = DiagTimerSnapshot::default();
+    let mut vjp = Vec::new();
+    for lab in &labels {
+        let rows: Vec<_> = steps
+            .iter()
+            .map(|s| {
+                s.snap
+                    .vjp_by_label
+                    .iter()
+                    .find(|x| &x.label == lab)
+                    .cloned()
+            })
+            .collect();
+        let us = median(
+            rows.iter()
+                .map(|r| r.as_ref().map_or(0.0, |x| x.ns as f64 / 1e3))
+                .collect(),
+        );
+        let c = median(
+            rows.iter()
+                .map(|r| r.as_ref().map_or(0.0, |x| x.count as f64))
+                .collect(),
+        );
+        let inner: Vec<&DiagTimerSnapshot> = rows
+            .iter()
+            .map(|r| r.as_ref().map_or(&empty, |x| &x.inner))
+            .collect();
+        vjp.push(format!(
+            "\"{lab}\":{{\"us\":{us:.1},\"count\":{c:.0},\"inner\":{{{}}}}}",
+            inner_json(&inner)
+        ));
+    }
+    let total_inner: Vec<&DiagTimerSnapshot> = steps.iter().map(|s| &s.snap.total_inner).collect();
+    let total = median(steps.iter().map(|s| s.snap.total_ns as f64 / 1e3).collect());
+    let sum_ph = median(
+        steps
+            .iter()
+            .map(|s| s.snap.phase_sum_ns() as f64 / 1e3)
+            .collect(),
+    );
+    let resid = median(
+        steps
+            .iter()
+            .map(|s| s.snap.loop_residual_ns() as f64 / 1e3)
+            .collect(),
+    );
+    let wall = median(steps.iter().map(|s| s.backward_us).collect());
+    let tear = median(steps.iter().map(|s| s.teardown_us).collect());
+    #[cfg(target_os = "macos")]
+    let metal = {
+        let m =
+            |f: fn(&fandhe_ai_backend_metal::fixed_cost_diag::FixedCostCountersSnapshot) -> u64| {
+                median(steps.iter().map(|s| f(&s.metal) as f64).collect())
+            };
+        format!(
+            ",\"metal_counters\":{{\"host_uploads\":{:.0},\"upload_bytes\":{:.0},\"host_downloads\":{:.0},\"download_bytes\":{:.0}}}",
+            m(|c| c.host_uploads),
+            m(|c| c.upload_bytes),
+            m(|c| c.host_downloads),
+            m(|c| c.download_bytes)
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let metal = String::new();
+    writeln!(
+        w,
+        "{{\"kind\":\"backward_breakdown\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{n},\"step_us_median_layer_d\":{step_us_median:.1},\"backward_wall_us\":{wall:.1},\"total_us\":{total:.1},\"phase_sum_us\":{sum_ph:.1},\"loop_residual_us\":{resid:.1},\"teardown_outside_backward_us\":{tear:.1},\"total_inner\":{{{}}},\"phases\":{{{}}},\"vjp_by_label\":{{{}}}{metal}}}",
+        args.device,
+        args.seq_len,
+        inner_json(&total_inner),
+        phases.join(","),
+        vjp.join(",")
     )?;
     Ok(())
 }

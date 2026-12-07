@@ -9,6 +9,7 @@
 - **conv1d が step の大半**を占める。順伝播＋逆伝播で CPU 約 83%、Metal 約 75%（§4.1）。逆伝播だけで CPU 約 56%、Metal 約 48%。
 - Metal の主因は **GPU の計算ではなくホスト側の `Tensor::contiguous`（配列の並べ直しとコピー）**。`sample` のメインスレッド標本の約 50%（元の記録。取り直し〈#4833・3 回〉では 49.6%〈49.1–50.8%〉）がここにあり、最大の呼び出し元は conv1d 逆伝播の `gemm_batched` の入力正規化（`normalize_batched_operand`。メインスレッドの 21.6%）だった（§5.3）。
 - CPU の主因は GEMM 自体（busy 標本の約 33%）、`contiguous`（約 15%）、im2col/col2im（約 13%）、小さな要素演算とメモリ確保（§5.1）。
+- 逆伝播の差 R を分解する計測器を足した（§20）。実機の内訳は未測定。
 - 葉の登録・既存の勾配の取得・ホスト側の AdamW 更新の区間は、この形（`compat::Sequential` を使わない手書きループ）では合わせて 0.1% 未満。ただし重みの GPU への転送と勾配の GPU からの読み戻しは別の区間に含まれ、**転送全体の寄与は分離できていない**（§4.3）。
 - Metal の `max`（時間軸の縮約）の順伝播が約 10%（§4.1）。
 - 改善後（#4824〜#4826 の後・`da974e005`・T=256）の 1 step は CPU 235.8 ms（改善前の 0.54 倍）、Metal 171.1 ms（0.58 倍）。Metal のメインスレッドの `contiguous` は 18.0% に下がり、GPU の完了待ちが 52.8% で最大になった（§9）。
@@ -685,3 +686,22 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 - Linux CI: SME=true の分岐を純関数の境界テスト（`sme_selected_shapes_go_batch_parallel_within_bounds`）で通す（AC1 の戦略選択部分）。
 - bit 一致テスト `batch_strategy_sme_bitexact`（複数シード・特殊値・NaN はクラス一致）を追加した。x86 では両腕が同じカーネルで必ず通るため、SME 対 NEON の一致の根拠にはならない。
 - 未検証（Mac mini が必要）: SME 実機での bit 一致テスト実行（AC2）、2 形の時間の変化（AC3）、SME が選ばれる C3 以外の形で遅くならないことの格子測定。境界は #4899 の 2 形の実測（各約 1.19 ms/回短縮）だけを根拠にした初期値で、格子測定による確定は残件。
+
+## 20. 逆伝播で演算に帰属しない時間を分解する計測器（#4922）
+
+改善後の比較ではない。§18.2・§18.4 の差 R（層 A の backward − Σ層 B の逆伝播。CPU 10.7 ms・Metal 11.6 ms）の中身を測るための計測器を足した。
+
+### 入れたもの
+
+- `Tape::backward` の tape 走査を段（loss seed・upstream 複製・hook・ノード値の実体化・VJP・累積〈加算／初回〉・`requires_grad` 判定・checkpoint 解放・未到達・`Gradients` 構築）と op ラベル別の VJP に分けて計る。既定 OFF で、OFF では走査ループが何もしない sink へ単相化される。有効化は `__diagnostic_backward_breakdown_scope`（thread-local のスコープガード）だけ。
+- 段の内側の `contiguous`・遅延ノードの再計算・Metal の転送／完了待ちを、排他時間（self-time）で別に計る（`tensor-core::diag_timer`）。
+- 測定器 `c3_train_breakdown --layer d`、ランナー `run_backward_breakdown_c3_4922.sh`、集計 `summarize_backward_breakdown_c3_4922.py`。差 R を (a) VJP 以外の段＋ループ残り、(b) 層 B 未測定 op の VJP、(c) 測定済み op のグラフ内 VJP − 層 B に分ける。手順・許容値は `docs/perf/logs/train-c3-breakdown-4701/backward-breakdown-4922/PROCEDURE.txt`。
+
+### 検証の状態
+
+- Linux: 単体テスト（OFF で記録なし・ON と OFF の勾配 bit 一致・段回数・ラベル・checkpoint・`backward_accumulate`）と、CPU の煙試験（T=64・短い steps）を実施。煙試験では「Σ段＋残り」と例側の壁時計が 0.1% 以内で閉じた（Linux CPU・参考値。差の分解としては使わない）。
+- **未検証（Mac mini が必要）**: AC1 の ABAB（OFF で層 0 の時間が変わらないこと）、AC2 の CPU・Metal の差の内訳。この作業環境から Mac mini に到達できなかったため測っていない。数値は載せない。
+
+### 制約
+
+- 1 機体・thread-local の範囲（rayon ワーカー内の処理は数えない）。Metal の遅延 GPU 実行は同期を起こした段に計上される。計測の観測負荷は層 d の step と層 0 の step の差で見る。

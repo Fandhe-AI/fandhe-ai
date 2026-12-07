@@ -1,0 +1,23 @@
+イシュー #4922 測定手順（計測前に固定。Mac mini の測定は未実施）
+
+対象: C3 学習 1 step の逆伝播のうち、層 B の op 単体の逆伝播の和に帰属しない差 R の分解。
+機体: Mac mini・Apple M4 のみ（M4 Max は測らない）。T=256。層 0/A/B/d を同じコミットで測る。
+リビジョン: after = 本ブランチ先端。base = 測定時の origin/main 先端（#4927・#4924 が祖先であることを確かめて記録）。
+
+実行:
+ 1. git archive で tree を devbox ホーム直下の .noindex 配下へ送り、release build する。
+ 2. Spotlight（mds_stores・mdworker_shared）が 3 回連続で 0% になるまで待つ（上限 20 分）。
+ 3. 各ランナーの前後に scripts/bench/framework-compare/ps_gate_c3_4833.sh を通す。他ジョブを見つけたら止めずに中断して報告する。待機に pgrep -f を使わない。
+ 4. AC1: run_breakdown_train_c3_fixed_t_4833.sh（T=256）で base と after の層 0 を ABAB で回す。中央値差が 1% 以内なら変化なし。
+ 5. 分解: after で層 0/A/B を同ランナーで、続けて run_backward_breakdown_c3_4922.sh で層 d を測る（C3_ROUND_GATE=1・5 round）。
+ 6. 集計: summarize_backward_breakdown_c3_4922.py <層 0/A/B の outdir> <層 d の outdir>
+
+op ラベルと層 B の対応（Add はマスク加算と bias 加算で共有）:
+ 測定済み: Conv2d・Reshape（conv1d）／Embedding／Relu・Max・Add（relu_mask_max・linear）／MatMul（linear）／Concat（cat3）
+ 未測定: 上記以外（Dropout・CrossEntropyLoss・Transpose・Leaf ほか）
+
+閉包の許容: |Σ段 + ループ残り − 例側の壁時計| 2% 以内、|層 d の backward − 層 A の backward| 10% 以内。超えたら判定不能と書く。
+hard 条件: 全 run で loss 有限・padding 行ゼロ。最初の step の loss は従来値と一致（緩めない）。
+中断条件: ssh 不達・ゲート発火・Spotlight が収まらない・hard 条件不成立。推定値で穴を埋めない。
+匿名化: ユーザー名・ホスト名・ホーム配下の絶対パス・内部アドレスを伏せ、grep で 0 件を確かめてから保存する。
+片付け: 自分のプロセスと自分の展開先だけ。

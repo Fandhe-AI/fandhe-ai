@@ -15,6 +15,7 @@
 
 use fandhe_ai_tensor_core::{BackendOps, Tensor};
 
+use crate::backward_breakdown::{ActiveSink, BackwardPhase, BreakdownSink, NoopSink};
 use crate::error::AutodiffError;
 use crate::grad;
 use crate::tape::{NodeId, Op, ResidentResolver, Tape, TapeId};
@@ -257,6 +258,22 @@ impl Tape {
             ));
         }
 
+        // 診断が無効なら `NoopSink` へ単相化し、走査は従来と同じ命令列になる。
+        if crate::backward_breakdown::is_enabled() {
+            self.backward_run(loss, resolver, ActiveSink::new())
+        } else {
+            self.backward_run(loss, resolver, NoopSink)
+        }
+    }
+
+    /// `backward_impl` の走査本体。`sink` は段別計測の差し込み口（意味論は変えない）。
+    fn backward_run<S: BreakdownSink>(
+        &self,
+        loss: &Var<'_>,
+        resolver: Option<&dyn ResidentResolver>,
+        mut sink: S,
+    ) -> Result<Gradients, AutodiffError> {
+        let m_seed = sink.mark();
         // `backward` はノードを追加しないため、`n` は事前に確定して
         // よい。activation checkpointing の再解放（`release_checkpoints_ending_at`）が
         // 逆走査の途中で `self.nodes.borrow_mut()` を要求するため、借用は**反復ごとに
@@ -289,6 +306,7 @@ impl Tape {
             ))
         })?;
         grads[loss.node_id().0] = Some(seed);
+        sink.end(BackwardPhase::LossSeed, m_seed);
 
         // 発生順とは逆順に走査する（Wengert list の逆伝播。PoC-v2-2の
         // `backward()` と同じ順序）。各ノードの `grads[id]` が `None`
@@ -299,7 +317,9 @@ impl Tape {
             // ため `take()` せず複製する（各ノードは逆走査で高々 1 回
             // しか処理しないが、値自体は結果として保持し続ける必要が
             // ある。取り除くと非葉ノードの `get()` が常に `None` になる）。
-            let Some(upstream) = grads[id].clone() else {
+            let m_up = sink.mark();
+            let upstream_opt = grads[id].clone();
+            let Some(upstream) = upstream_opt else {
                 // 勾配未到達（loss から辿れない部分グラフ）でも、`id` が
                 // いずれかの checkpoint 区間の `lo` に一致する場合は
                 // 当該区間の再解放を行う必要がある。
@@ -312,17 +332,21 @@ impl Tape {
                 // 呼ぶ（下の通常経路と同じ呼び出しを重複させず一本化
                 // する）。
                 self.release_checkpoints_ending_at(id)?;
+                sink.end(BackwardPhase::UnreachedSkip, m_up);
                 continue;
             };
+            sink.end(BackwardPhase::UpstreamClone, m_up);
             // backward hook の発火（イシュー #2586・設計記録
             // `docs/autodiff-forward-backward-hooks-design.md` §5.2・§5.5）。
             // 勾配確定の直後・`grad::vjp` の前。登録簿・`nodes` のいずれの借用も
             // 保持せずに呼ぶ（`backward_hooks_for` が `Arc` を複製して返す）。
             // 同一ノード内は登録順、最初の `Err` で打ち切って伝播する。
             // 未到達ノード（上の `continue` 側）では発火しない。
+            let m_hook = sink.mark();
             for hook in self.backward_hooks_for(id) {
                 hook(&upstream)?;
             }
+            sink.end(BackwardPhase::Hooks, m_hook);
             // 本反復専用の借用（ブロック末で drop）。ノード自身の
             // forward 値（`out_value`）を層 1（fallible）経由で実体化
             // する。当該ノードが elementwise の遅延グラフ末端、または
@@ -341,12 +365,15 @@ impl Tape {
                 // 同じく `out_value` を参照しないため、プレースホルダで
                 // 十分（`Op::Leaf` は元々実体化済みで実害がなかったのと同じ
                 // 理由で、ここでも実際の値は使われない）。
+                let m_mat = sink.mark();
                 let node_value = if matches!(node.op, Op::ResidentLeaf { .. }) {
                     Tensor::scalar(0.0)
                 } else {
                     crate::tape::materialize_fallible(&nodes, self.ops(), NodeId(id))?.clone()
                 };
-                grad::vjp(
+                sink.end(BackwardPhase::NodeMaterialize, m_mat);
+                let m_vjp = sink.mark();
+                let contributions = grad::vjp(
                     &node.op,
                     &node_value,
                     &upstream,
@@ -357,7 +384,9 @@ impl Tape {
                     // の由来検証用にスレッドする（`grad::vjp` doc 参照）。
                     self.id,
                     self.epoch(),
-                )?
+                )?;
+                sink.end_vjp(&node.op, m_vjp);
+                contributions
             };
             // イシュー #1748: `requires_grad == false` のノードへの寄与は
             // `accumulate` へ渡さず捨てる（PyTorch が `requires_grad=False`
@@ -372,10 +401,20 @@ impl Tape {
             {
                 let nodes = self.nodes.borrow();
                 for (target, contribution) in contributions {
-                    if !nodes[target.0].requires_grad {
+                    let m_filter = sink.mark();
+                    let tracked = nodes[target.0].requires_grad;
+                    sink.end(BackwardPhase::RequiresGradFilter, m_filter);
+                    if !tracked {
                         continue;
                     }
+                    let phase = if grads[target.0].is_some() {
+                        BackwardPhase::AccumulateAdd
+                    } else {
+                        BackwardPhase::AccumulateMove
+                    };
+                    let m_acc = sink.mark();
                     accumulate(self.ops(), &mut grads, target, contribution)?;
+                    sink.end(phase, m_acc);
                 }
             }
             // activation checkpointing（イシュー #1624）の再解放:
@@ -385,10 +424,13 @@ impl Tape {
             // panic にならない。`id` がいずれかの登録済み区間の `lo`
             // と一致する場合のみ実際の解放が起きる（該当なしなら
             // no-op）。
+            let m_rel = sink.mark();
             self.release_checkpoints_ending_at(id)?;
+            sink.end(BackwardPhase::CheckpointRelease, m_rel);
         }
 
-        Ok(Gradients {
+        let m_fin = sink.mark();
+        let result = Gradients {
             tape_id: self.id,
             epoch: self.epoch(),
             grads,
@@ -398,7 +440,10 @@ impl Tape {
             // を返す。resolver 自体を使わない素の `Tape::backward` では
             // `resolver` が `None` のため必ず `None` になる）。
             resident_fingerprint: resolver.and_then(|r| r.resident_backward_fingerprint()),
-        })
+        };
+        sink.end(BackwardPhase::Finalize, m_fin);
+        sink.finish();
+        Ok(result)
     }
 }
 
