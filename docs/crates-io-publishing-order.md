@@ -518,7 +518,8 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 1. **承認するコミットを決める**: 上の PR（と版のバンプ）を含む main のコミットの 40 桁 SHA を
    `APPROVED_SHA` とする（`gh api repos/Fandhe-AI/fandhe-ai/commits/main --jq .sha`）。手順 6 が終わる
    まで main を進めない（`expected_sha` は実行コミットと一致しなければならず、同じ版を別のコミットから
-   公開しないため）。
+   公開しないため）。途中で main が進んでしまったら、同じ版を別のコミットから公開せず、残りは版を
+   上げてからやり直す。
 2. **dry-run で検証する**: `crate=all`・`mode=dry-run-only`・`expected_sha=<APPROVED_SHA>` で `release.yml` を
    main から実行し、`release / package`・`release / build (ubuntu-latest)`・`release / verify` が成功し、
    `release / publish` が skipped であることを確かめる（`all` の dry-run は依存先が未公開でも通る。9.5 節）。
@@ -529,53 +530,73 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
    （facade など）はまだ公開しない。
 4. **新規クレートをローカルで公開する（所有者）**: 手順 2 の run と同じコミット・同じ `.crate` を公開する。
    - 作業ツリーは `git worktree add --detach <新しいディレクトリ> <APPROVED_SHA>` で新しく作り、既存の
-     作業ツリーは使わない。`git rev-parse HEAD` が `APPROVED_SHA` と一致し、
-     `git status --porcelain --ignored` が空であることを確かめる。作業ツリーとその親ディレクトリ
-     （`/` まで）に `.cargo/config`・`.cargo/config.toml` が無いことも確かめる（`release.yml` は
-     `cargo-config-sha256: absent`。所有者の `CARGO_HOME` の設定は所有者が別に確かめる）。
-   - 手順 2 の run が `release.yml` の `workflow_dispatch` で、`headBranch` が `main`、`headSha` が
-     `APPROVED_SHA`、`release / package` が成功していることを `gh run view <run ID> -R Fandhe-AI/fandhe-ai
-     --json event,headBranch,headSha,jobs` で確かめる。
-   - `CARGO_TARGET_DIR` を作業ツリーの外の新しいディレクトリにして
-     `cargo package -p <crate> --locked --no-verify` を実行し、できた `<crate>-<version>.crate` の sha256 が
-     手順 2 のログの値と一致することを、トークンを入力する前に確かめる。一致しなければ公開しない
-     （ツールチェーンの差なら `rustup update stable` などで CI とそろえてやり直す）。
-   - トークンは crates.io の API Tokens 画面で新しく作る。スコープは `publish-new`（新しい名前は事前に
-     指定できないので、クレートへの限定は効かない）、有効期限はできるだけ短くする。
-   - 公開は同じ `CARGO_TARGET_DIR` で、`--no-verify` を付けて 1 回だけ行う（検証ビルドは手順 2 の CI で
-     済んでいる。付けないと依存の `build.rs` や proc-macro がトークンのある環境で動く）。トークンは
-     シェルのトレースを切ったサブシェルの中で `read -rs` で受け、`export` せず、その 1 回の
-     `cargo publish` の環境にだけ渡す。credential provider は環境変数で `cargo:token` に固定し、
-     キーチェーンなどに保存された別のトークンを使わせない。
+     作業ツリーは使わない。作業ツリーの親ディレクトリ（`/` まで）に `.cargo/config`・`.cargo/config.toml`
+     が無いことを確かめる（`release.yml` は `cargo-config-sha256: absent`。Cargo は作業ディレクトリから
+     親をたどって設定を読む）。
+   - 手順 2 の run が `release.yml` の `workflow_dispatch` の run で、`headBranch` が `main`、`headSha` が
+     `APPROVED_SHA`、`release / package` が成功し、`release / publish` が skipped であることを確かめる
+     （`gh api repos/Fandhe-AI/fandhe-ai/actions/runs/<run ID> --jq '.path, .event, .head_branch, .head_sha'`
+     の `.path` が `.github/workflows/release.yml`。ジョブは
+     `gh run view <run ID> -R Fandhe-AI/fandhe-ai --json jobs`）。その run の `release / package` のログの
+     `crates-release-sha256 <crate> <version> <hex>` の `<hex>` を `EXPECTED_SHA256` とする。
+   - トークンは crates.io の API Tokens 画面で新しく作る。スコープは `publish-new` だけにし
+     （`publish-update`・`yank`・`change-owners` は付けない）、Crate scopes に新規クレートの正確な名前を
+     1 件だけ指定する（crates.io は新規作成でもクレート名のスコープを照合する）。有効期限はできるだけ
+     短くする。
+   - 下のスクリプトを **bash で**実行する（zsh では `read -p` の意味が違い、止まる）。トークンを受け取る前に、
+     作業ツリーの `HEAD`・クリーンさと、`cargo package` で作った `.crate` の sha256 が `EXPECTED_SHA256` と
+     一致することを確かめ、どれかが違えばトークンの入力にも公開にも進まない（sha256 の不一致は
+     ツールチェーンの差のことが多い。`rustup update stable` などで CI とそろえてやり直す）。
+     - Cargo のホームは新しい空のディレクトリにする。所有者の `~/.cargo/config.toml`（ラッパー・プロキシ・
+       CA・source の置換・credential provider）と保存済みのトークンを読ませないためである。依存は
+       crates.io から取り直す。
+     - 公開は `--no-verify` を付けて 1 回だけ行う。検証ビルドは手順 2 の CI で済んでいる。付けないと、
+       依存の `build.rs` や proc-macro がトークンのある環境で動く。
+     - トークンはシェルのトレースを切ったサブシェルの中で `read -rs` で受け、`export` しない。
+       その 1 回の `cargo publish` の環境にだけ渡す。
 
      ```bash
-     # 入力: WT（手順 4 の作業ツリー）、TGT（sha256 を照合したときの CARGO_TARGET_DIR）、CRATE（クレート名）
+     # 入力（秘密ではない）: WT（作業ツリー）、TGT（作業ツリーの外の新しい空ディレクトリ）、CRATE、VERSION、
+     #   APPROVED_SHA（40 桁）、EXPECTED_SHA256（64 桁）
      (
        set -euo pipefail
        set +x
-       : "${WT:?}" "${TGT:?}" "${CRATE:?}"
+       [ -n "${BASH_VERSION:-}" ]
+       : "${WT:?}" "${TGT:?}" "${CRATE:?}" "${VERSION:?}" "${APPROVED_SHA:?}" "${EXPECTED_SHA256:?}"
+       [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ ]]
+       [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
        cd "$WT"
-       # rustc の差し替え・ラッパーへトークンのある環境を渡さない
-       unset RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
-         CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \
-         CARGO_REGISTRY_TOKEN T
-       export CARGO_TARGET_DIR="$TGT"
-       export CARGO_REGISTRY_CREDENTIAL_PROVIDER=cargo:token
+       [ "$(git rev-parse HEAD)" = "$APPROVED_SHA" ]
+       [ -z "$(git status --porcelain --ignored)" ]
+       # rustc の差し替え・ラッパー・送信経路を変える指定と、既存のトークンを消す
+       unset RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTUP_TOOLCHAIN \
+         CARGO_REGISTRY_TOKEN T SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE \
+         HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy
+       for v in $(compgen -e); do
+         case "$v" in CARGO_*) unset "$v" ;; esac
+       done
+       export CARGO_HOME="$TGT/cargo-home" CARGO_TARGET_DIR="$TGT/target"
+       mkdir "$CARGO_HOME"
        export CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token
-       export CARGO_REGISTRIES_CRATES_IO_CREDENTIAL_PROVIDER=cargo:token
+       cargo package -p "$CRATE" --locked --no-verify
+       actual="$(shasum -a 256 "$CARGO_TARGET_DIR/package/$CRATE-$VERSION.crate" | cut -d' ' -f1)"
+       [ "$actual" = "$EXPECTED_SHA256" ]
+       [ -z "$(git status --porcelain --ignored)" ]
        IFS= read -rs -p "crates.io token: " T; echo
        CARGO_REGISTRY_TOKEN="$T" cargo publish -p "$CRATE" --locked --no-verify --registry crates-io
      )
      ```
 
-   - 公開の直後に、作ったトークンを crates.io の API Tokens 画面で revoke する（期限に頼らない）。
-   - sparse index（9.3 節の `curl`）の当該版の行がちょうど 1 件で、その `cksum` が手順 2 の sha256 と
+   - 公開の成否にかかわらず、終わったらすぐに作ったトークンを crates.io の API Tokens 画面で revoke する
+     （期限に頼らない）。
+   - sparse index（9.3 節の `curl`）の当該版の行がちょうど 1 件で、その `cksum` が `EXPECTED_SHA256` と
      一致することを確かめる。一致しなければ以降の公開を止め、所有者が yank を判断する。
 5. **Trusted Publishing を登録する（所有者）**: crates.io の新規クレートの Settings → Trusted Publishing で、
    ほかの 9 クレートと同じ値（owner `Fandhe-AI`・repository `fandhe-ai`・workflow `release.yml`・
    environment `crates-io-release`。environment は空にしない）を 1 件だけ登録する。手順と確かめ方は
    Fandhe-AI/actions の `docs/crates-release.md` §12.3・§12.4。登録までは、そのクレートの次の版を
-   `release.yml` で公開できない（`all` もそのクレートで止まる）。
+   `release.yml` で公開できない（`all` もそのクレートで止まる）。ほかの 9 クレートで「Require trusted
+   publishing for all new versions」を付けている場合は、新規クレートにも同じ設定を付ける。
 6. **残りを公開する**: 手順 1 と同じ `APPROVED_SHA` のまま、`crate=all`・`mode=publish` で `release.yml` を
    実行する。公開済みで `cksum` が一致するクレート（手順 3・4 の分）は飛ばされ、残りが依存順に公開される
    （9.4 節）。
