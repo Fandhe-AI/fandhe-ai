@@ -7,7 +7,7 @@
 #
 # `bench-fandhe` は既定ビルド（`pinned-h2d-toggle` feature 無効）では `--pinned-h2d` を常に
 # MEASURE_ERROR で拒否する（`bench-fandhe/src/main.rs` dispatch 参照）。
-# `set_cuda_pinned_h2d_enabled`/`cuda_pinned_h2d_enabled` API は公開版 `fandhe-ai =0.15.0`
+# `set_cuda_pinned_h2d_enabled`/`cuda_pinned_h2d_enabled` API は公開版 `fandhe-ai =0.17.1`
 # に収録済みで registry 解決のままでも到達できるが、feature 分岐は既定 OFF のまま維持するため、
 # 本スクリプトは `pinned-h2d-toggle` feature を有効化して計測する。
 # `AB_PATCH_FACADE_PATH`（未リリースの HEAD `crates/facade` への path patch。deps-policy.md

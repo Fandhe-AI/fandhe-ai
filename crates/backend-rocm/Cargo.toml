@@ -12,7 +12,7 @@
 # 本クレートが公開クレートでなければならない（docs/backend-rocm-device-exposure-decision.md §10.9）。
 # 公開は 0.14.0 で行った（所有者承認: #3771 コメント 6554565469。
 # https://github.com/Fandhe-AI/fandhe-ai/issues/3771#issuecomment-6554565469）。以後の publish と
-# 版のバンプは所有者が指示したときだけ行う（0.15.0 は #4174・#4175・0.16.0 は 2026-12-01。0.17.0 はバンプのみで公開は未実施）
+# 版のバンプは所有者が指示したときだけ行う（0.15.0 は #4174・#4175・0.16.0 は 2026-12-01・0.17.0 は 2026-12-07。0.17.1 はバンプのみで公開は未実施）
 # （docs/crates-io-publishing-order.md §15）。
 #
 # `libloading` は無条件依存（cfg なし。cudarc の dynamic-loading と同じ構成）。ビルド時に
@@ -38,9 +38,9 @@ categories = ["science", "mathematics", "hardware-support"]
 [dependencies]
 libloading.workspace = true
 # `impl BackendOps for RocmBackendOps`（src/ops.rs）の trait・Tensor・エラー型。workspace 内の path 依存で
-# 許容依存区分（外部クレート）の追加には当たらない。`publish = true` のため `version = "=0.17.0"`
+# 許容依存区分（外部クレート）の追加には当たらない。`publish = true` のため `version = "=0.17.1"`
 # （workspace 公開バージョンと完全一致）を併記する（併記しないと cargo-deny の wildcards で deny される）。
 # 次のバンプ時は他の公開クレートと同時に更新する（docs/crates-io-publishing-order.md §15）。
-fandhe-ai-tensor-core = { path = "../tensor-core", version = "=0.17.0" }
+fandhe-ai-tensor-core = { path = "../tensor-core", version = "=0.17.1" }
 # sum/max のホスト経路（R3 でカーネル化するまで）の委譲先と、テストの CPU 参照。
-fandhe-ai-backend-cpu = { path = "../backend-cpu", version = "=0.17.0" }
+fandhe-ai-backend-cpu = { path = "../backend-cpu", version = "=0.17.1" }

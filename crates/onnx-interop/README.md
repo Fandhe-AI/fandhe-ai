@@ -37,7 +37,7 @@ to_bytes, to_path, from_sequential}`・`OnnxExportOptions`）として
 
 ```toml
 [dependencies]
-fandhe-ai = "0.17.0"
+fandhe-ai = "0.17.1"
 ```
 
 開発版（main）を試す場合は、submodule なしで clone して path 依存で参照します。

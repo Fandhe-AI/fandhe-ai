@@ -8,7 +8,7 @@
 # 一時ファイル→原子的 mv・`pmset -g therm`／`uptime` 記録・専有ゲート（load average）を合成したもの。
 #
 # `--readout` override（`bench-fandhe` 側）は `readout_uses_borrowed_view` の device 文字列 1 個の
-# runtime 分岐のみで、`Var::host_view` 等は crates.io 公開版 `fandhe-ai =0.15.0` に収録済み。
+# runtime 分岐のみで、`Var::host_view` 等は crates.io 公開版 `fandhe-ai =0.17.1` に収録済み。
 # `AB_PATCH_FACADE_PATH` は HEAD ソースでの計測のため必須とする。registry pin 限定の before 腕は無い
 # （両腕は同一バイナリの `--readout` 値切替であり、2 バイナリ比較ではない）。
 #

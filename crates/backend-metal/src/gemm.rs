@@ -3870,6 +3870,9 @@ impl MetalGemm {
     /// - 前提: [`Self::encode_strided_batched_prepared_tracked`] と同じ。加えて bias 範囲
     ///   `[offset, offset + (groups - 1) * sg + m)` が bias バッファに収まる（最初の encode より前に検査）。
     /// - 数値: 累積部は bias なし版と同一で、`acc + bias`・ReLU は 1 GEMM ごとの `gemm_tiled_bias_act` と同じ式。
+    /// - **C はゼロ初期化済みが前提**: カーネルは bias の添字 `bi = gi * sg + row` が `bias_len` 以上の要素の書き込みを
+    ///   飛ばす（REQ-8 の防御）。ホスト側の範囲検査で通常は到達しないが、飛ばされた要素は C の既存値のまま残る。
+    ///   ゼロ初期化していない C を渡すと、そうした要素に古い値が残る（本関数はこの前提を検査しない）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_strided_batched_bias_prepared_tracked(
         &self,
@@ -3882,6 +3885,24 @@ impl MetalGemm {
         token: Option<&DispatchFailureCell>,
     ) -> Result<(), MetalError> {
         let kernel = select_strided_batched_kernel(call.m, call.n, call.k);
+        self.encode_strided_batched_impl(ctx, a_buf, b_buf, c_buf, call, Some(bias), token, kernel)
+    }
+
+    /// [`Self::encode_strided_batched_bias_prepared_tracked`] のカーネル明示版（実機テスト専用。既定では選ばれない
+    /// `RegBlock2x2` などを通すため）。C のゼロ初期化前提も同じ。
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_strided_batched_bias_prepared_tracked_with_kernel(
+        &self,
+        ctx: &MetalContext,
+        a_buf: &MetalBuffer,
+        b_buf: &MetalBuffer,
+        c_buf: &MetalBuffer,
+        call: &StridedBatchedGemmCall,
+        bias: BatchedBias<'_>,
+        token: Option<&DispatchFailureCell>,
+        kernel: StridedBatchedKernel,
+    ) -> Result<(), MetalError> {
         self.encode_strided_batched_impl(ctx, a_buf, b_buf, c_buf, call, Some(bias), token, kernel)
     }
 
@@ -5268,6 +5289,9 @@ fn encode_dispatch(
 }
 
 /// [`MetalGemm::encode_strided_batched_bias_prepared_tracked`] の bias 引数。
+///
+/// 実機でビット一致を確認した範囲は `gemm_strided_batched_bias_real_device_tests_4942` を参照。
+/// それ以外（`sg < m` の重なる bias 窓など）は実機未検証。
 #[derive(Clone, Copy)]
 pub(crate) struct BatchedBias<'a> {
     pub(crate) buf: &'a MetalBuffer,

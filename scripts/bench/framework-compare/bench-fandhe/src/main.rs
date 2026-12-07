@@ -24,7 +24,7 @@
 //!   `readout_var` は `fandhe_ai::VarHostView` を返し `host_copy` の memcpy を避ける。Metal を含める
 //!   根拠は `docs/perf/metal-gemm-candle-gate-remeasurement.md` §20。checksum（全要素 `f64` 逐次和）・
 //!   parity の契約は両分岐で同じ（`Deref<Target=[f32]>`）。
-//! - 該当 API は crates.io 公開版 `fandhe-ai =0.15.0` に収録済みで、registry 解決のまま既定ビルドが成立する。
+//! - 該当 API は crates.io 公開版 `fandhe-ai =0.17.1` に収録済みで、registry 解決のまま既定ビルドが成立する。
 
 use bench_common::*;
 use fandhe_ai::compat::Sequential;
@@ -32,7 +32,7 @@ use fandhe_ai::{Device, ResidentTensor, SgdConfig, Tape, Tensor};
 use std::time::{Duration, Instant};
 
 const FRAMEWORK: &str = "fandhe-ai";
-const VERSION: &str = "0.15.0";
+const VERSION: &str = "0.17.1";
 
 /// `--graph` が渡された `--task train` 計測の record 生成時に 1 回だけ呼び、launch 固定費の
 /// 診断カウンタ（`fandhe_ai::cuda_graph_step_stats()`）を `bench_common::GraphStepStatsRecord`
@@ -190,7 +190,7 @@ fn readout_uses_borrowed_view(readout_override: Option<&str>) -> bool {
 /// 呼び出し側（`out.iter()`・`GemmReference::verify(&out)` の deref 強制）はどちらの分岐でも無変更で
 /// 成立する。
 ///
-/// `VarHostView`／`Var::host_view` は crates.io 公開版 `fandhe-ai =0.15.0` に収録済みのため、
+/// `VarHostView`／`Var::host_view` は crates.io 公開版 `fandhe-ai =0.17.1` に収録済みのため、
 /// registry 解決のまま既定ビルドが成立する（path patch は不要。`--readout legacy` は runtime 判定で
 /// この制約と無関係）。
 enum HostReadout {
@@ -2321,7 +2321,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 ///   に対応し、`gemm --mode fresh` との組合せのみ MEASURE_ERROR とする。
 ///
 /// **`--tf32`**: CUDA GEMM の TF32 Tensor Core 経路（`fandhe_ai::set_cuda_tf32_gemm_enabled`。
-/// crates.io 公開版 `fandhe-ai =0.15.0` の無条件公開面のため追加 cargo feature は不要）。受理は
+/// crates.io 公開版 `fandhe-ai =0.17.1` の無条件公開面のため追加 cargo feature は不要）。受理は
 /// `--task gemm --device cuda`（fresh／reuse）の**素の GEMM のみ**（allowlist。`--managed` と同型）で、
 /// 以下は `MEASURE_ERROR` で fail-closed 拒否する:
 /// - `task != "gemm"` または `device != "cuda"`: TF32 opt-in は `CudaBackendOps::gemm` 経路のみに効き
@@ -2341,7 +2341,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// **`--managed`**（`fandhe_ai::set_cuda_managed_memory_enabled`）・**`--pinned-h2d`**
 /// （`fandhe_ai::set_cuda_pinned_h2d_enabled`。`crate::host_staging::H2dStagingCache`）: API は
-/// `fandhe-ai =0.15.0` に収録済みだが、それぞれ `managed-placement`／`pinned-h2d-toggle` feature
+/// `fandhe-ai =0.17.1` に収録済みだが、それぞれ `managed-placement`／`pinned-h2d-toggle` feature
 /// （既定無効）によるコンパイル時分離を維持する。`device != "cuda"` はプロセスワイドフラグが無音 no-op に
 /// なるのを防ぐため fail-fast する（README の各節参照）。`--pinned-h2d` 分岐は `AtomicBool` の読み書き
 /// のみで CUDA デバイスを初期化しないため、`--graph on` の前提を壊さない。
@@ -2434,7 +2434,7 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     // `--pinned-h2d`（値なしフラグ）は `--device cuda` 限定の allowlist 方式（`--managed` の
     // `--device cuda` 限定と同型）。CUDA H2D 側 pinned staging（`fandhe_ai::set_cuda_pinned_h2d_enabled`。
     // `crate::host_staging::H2dStagingCache`）は runtime トグルを持つ facade 公開 API で、crates.io 公開版
-    // `fandhe-ai =0.15.0` で収録済み。`pinned-h2d-toggle` feature は既定 OFF のまま維持し、有効化する場合は
+    // `fandhe-ai =0.17.1` で収録済み。`pinned-h2d-toggle` feature は既定 OFF のまま維持し、有効化する場合は
     // 本 feature を付けてビルドする。有効化・呼び出しは計測開始前（run_* を呼ぶより前）に行い、
     // `set_cuda_pinned_h2d_enabled(true)` 直後に `cuda_pinned_h2d_enabled()` を読み戻して反映を確認する
     // （`--managed` と同一の fail-closed 確認パターン）。
@@ -2463,9 +2463,9 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             return Err(
                 "MEASURE_ERROR: --pinned-h2d requires rebuilding bench-fandhe with \
                  --features pinned-h2d-toggle (this feature is always required, regardless \
-                 of whether fandhe-ai resolves to the crates.io =0.15.0 pin or to a \
+                 of whether fandhe-ai resolves to the crates.io =0.17.1 pin or to a \
                  path-patched facade; fandhe_ai::set_cuda_pinned_h2d_enabled itself is part \
-                 of the =0.15.0 pin; issue #1585; see \
+                 of the =0.17.1 pin; issue #1585; see \
                  scripts/bench/framework-compare/README.md \"--pinned-h2d\" section)"
                     .into(),
             );
@@ -2473,7 +2473,7 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     // `--graph <on|stream-only>` は `--device cuda` かつ `--task train` 限定（`DeviceParamStore::step` の
     // update 区間のみが capture 対象のため。gemm／infer は `sgd_step_device_tracked` に到達しない）。
-    // `cuda_graph_step_mode`/`cuda_graph_step_stats` API は crates.io 公開版 `fandhe-ai =0.15.0` に収録済みだが、
+    // `cuda_graph_step_mode`/`cuda_graph_step_stats` API は crates.io 公開版 `fandhe-ai =0.17.1` に収録済みだが、
     // `graph-step` feature（既定無効）によるコンパイル時分離は維持する（`--managed`／`--device-checksum` と
     // 同型の allowlist 方式）。
     //
@@ -2562,7 +2562,7 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     // `--device-checksum` は `--task gemm`（`--phases` なし。`run_gemm`／`run_gemm_reuse` のみが device
     // reduction 分岐を持つ）限定の allowlist 方式。`Var::matmul_checksum` API は crates.io 公開版
-    // `fandhe-ai =0.15.0` に収録済みだが、`device-checksum` feature が無効なビルドでは常に MEASURE_ERROR
+    // `fandhe-ai =0.17.1` に収録済みだが、`device-checksum` feature が無効なビルドでは常に MEASURE_ERROR
     // とする（`--managed` と同型）。
     if cli.device_checksum {
         if cli.task != "gemm" || cli.phases {
@@ -2629,9 +2629,9 @@ fn dispatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!(
                 "MEASURE_ERROR: --metal-split-k {split_k_mode} requires rebuilding bench-fandhe \
                  with --features metal-split-k-toggle (this feature is always required, \
-                 regardless of whether fandhe-ai resolves to the crates.io =0.15.0 pin or to a \
+                 regardless of whether fandhe-ai resolves to the crates.io =0.17.1 pin or to a \
                  path-patched facade; fandhe_ai::set_metal_split_k_gemm_enabled itself is \
-                 part of the =0.15.0 pin; issue #1545; see \
+                 part of the =0.17.1 pin; issue #1545; see \
                  scripts/bench/framework-compare/README.md \"--metal-split-k\" section)"
             )
             .into());
@@ -4089,7 +4089,7 @@ mod tests {
     }
 
     /// `managed-placement` feature が無効な既定ビルド（`set_cuda_managed_memory_enabled` API は
-    /// `fandhe-ai =0.15.0` に収録済みだが、feature 分岐自体は維持する）では、`--device cuda` でも
+    /// `fandhe-ai =0.17.1` に収録済みだが、feature 分岐自体は維持する）では、`--device cuda` でも
     /// `--managed` は常に MEASURE_ERROR で fail-fast する。本テストはこのビルド構成（既定 feature）でのみ
     /// 意味を持つ（`managed-placement` feature 有効ビルドでは実際に path patch 済み facade を呼び出す経路が
     /// 走るため、本テストとは別に GB10 実機実測で検証する。README「`--managed`」節）。
@@ -4150,7 +4150,7 @@ mod tests {
     }
 
     /// `metal-split-k-toggle` feature が無効な既定ビルド（`fandhe_ai::set_metal_split_k_gemm_enabled` API は
-    /// crates.io 公開版 `fandhe-ai =0.15.0` で収録済み。ただし feature 分岐自体は既定 OFF のまま維持する）
+    /// crates.io 公開版 `fandhe-ai =0.17.1` で収録済み。ただし feature 分岐自体は既定 OFF のまま維持する）
     /// では、`--device metal` でも `--metal-split-k` は常に MEASURE_ERROR で fail-fast する。本テストは
     /// このビルド構成（既定 feature）でのみ意味を持つ（`metal-split-k-toggle` feature 有効ビルドでは実際に
     /// path patch 済み facade を呼び出す経路が走るため、本テストとは別に M4 Max 実機実測で検証する。
@@ -4211,7 +4211,7 @@ mod tests {
     }
 
     /// `pinned-h2d-toggle` feature が無効な既定ビルド（`fandhe_ai::set_cuda_pinned_h2d_enabled` API は
-    /// crates.io 公開版 `fandhe-ai =0.15.0` で収録済み。ただし feature 分岐自体は既定 OFF のまま維持する）
+    /// crates.io 公開版 `fandhe-ai =0.17.1` で収録済み。ただし feature 分岐自体は既定 OFF のまま維持する）
     /// では、`--device cuda` でも `--pinned-h2d` は常に MEASURE_ERROR で fail-fast する。本テストは
     /// このビルド構成（既定 feature）でのみ意味を持つ（`pinned-h2d-toggle` feature 有効ビルドでは実際に
     /// path patch 済み facade を呼び出す経路が走るため、本テストとは別に GB10 実機実測で検証する。
@@ -4280,7 +4280,7 @@ mod tests {
     }
 
     /// `graph-step` feature が無効な既定ビルド（`cuda_graph_step_mode`/`cuda_graph_step_stats` API は
-    /// `fandhe-ai =0.15.0` に収録済みだが、feature 分岐自体は維持する）では、`--device cuda --task train`
+    /// `fandhe-ai =0.17.1` に収録済みだが、feature 分岐自体は維持する）では、`--device cuda --task train`
     /// でも `--graph` は常に MEASURE_ERROR で fail-fast する。本テストはこのビルド構成（既定 feature）でのみ
     /// 意味を持つ（`graph-step` feature 有効ビルドでは実際に path patch 済み facade を呼び出す経路が走る
     /// ため、本テストとは別に GB10 実機実測で検証する。README「`--graph`」節）。
@@ -4368,7 +4368,7 @@ mod tests {
         assert!(msg.contains("--device-checksum"), "msg={msg}");
     }
 
-    /// `device-checksum` feature が無効な既定ビルド（`Var::matmul_checksum` API は `fandhe-ai =0.15.0` に
+    /// `device-checksum` feature が無効な既定ビルド（`Var::matmul_checksum` API は `fandhe-ai =0.17.1` に
     /// 収録済みだが、feature 分岐自体は維持する）では、`--task gemm` でも `--device-checksum` は常に
     /// MEASURE_ERROR で fail-fast する。本テストはこのビルド構成（既定 feature）でのみ意味を持つ
     /// （`device-checksum` feature 有効ビルドは README「`--device-checksum`」節を参照。CPU 経由の実測は
