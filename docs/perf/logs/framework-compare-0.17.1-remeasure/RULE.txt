@@ -1,0 +1,116 @@
+事前登録規則（DGX Spark GB10）0.17.1 6 フレームワーク同席計測 — 【固定】
+Issue は未起票（識別子 fc0171-gb10。Mac mini は fc0171-mac が別ディレクトリ・別 PR で行う）。固定時刻: 本ファイルを含む PR のマージ時刻（以後編集しない。固定後の変更は RULE.v2.txt を新設する）。本ファイルは時間の実測値を含まない。
+0.15.0 の RULE.txt（../framework-compare-0.15.0-remeasure/RULE.txt）を雛形にした。0.15.0 との違いは、版（0.17.1）・計測 SHA・前版比の参照先（0.15.0）・ロック owner の識別子に加え、次の点だけ:
+  (1) 既定設定の文言（0.15.0 の既定を 0.17.1 のコードで確かめ直し、0.15.0 以降の変更を洗い出した結果。環境変数では既定を変えない）
+  (2) 収録の漏れ検査に固定名（アカウント名・SSH 別名・launchd ラベル）の部分一致を足した（collect.sh が止まる。マスクはしない）
+  (3) 下の所有者承認 3 点（測り直し・venv の作り直し・GB10 の同一機体は未確認）
+判定式・閾値（1 超が 1 位、0.90 以上が僅差）・N=5・相手の parity fail は判定不能・判定側の parity 不合格は fail-closed・GB10 の専有ゲート・期待行数・tolerance・baseline・腕の定義は 0.15.0 と同一。
+判定一覧の生成器・検査器（scoreboard/gen_0171.py・check_0171.py・run_0171.sh）は 0.15.0 の gen_0150.py と判定関数が字句で同じで、run_0171.sh が照合する（キットに含む）。スコアボードの本文・引数・理由表は計測後の別 PR で書く。判定規則は下の式のとおりで、変更しない。
+
+所有者承認（いずれも 2026-12-07・チャットでの明示的な指示。Issue は未起票。識別子は fc0171-gb10）:
+  (a) 測り直し: 原文「最新の値に更新してください」。同日の #4950（ピンを =0.15.0 から =0.17.1 に上げる PR）のときの「ピン更新だけ（27 セルは測り直さない）」を上書きし、27 セルを fandhe-ai =0.17.1 で測り直す。
+  (b) venv: 0.15.0 の計測の venv・bench_py.py・作業物は両機体とも残っていなかった。「同じ版で作り直す」を選択（0.15.0 の記録の freeze とのバイト一致を計測前に確かめて同一性を担保する）。
+  (c) GB10: 今回の機体が 0.15.0 と同じ機体かは確認できていない。「この機体で測る。同一機体は未確認と記録に書く」。
+
+腕（単腕）:
+  計測 SHA = 96ac014a10d078ddc8a83d2458057105729faa63（main の #4952 マージ。キット PR。framework-compare のピンは fandhe-ai =0.17.1 〔#4950〕）。
+  機体側はこの SHA で clone し、.rev-stamp（40 桁 1 行）と EXPECT_SHA をこの値にする。run ごとに照合する。
+  方針: 腕は 1 つ（registry の fandhe-ai =0.17.1）。旧版の腕は置かない。bench-fandhe の既定経路は 0.15.0 から変えない。
+  計測前の事前確認（RULE 固定前にこのキットの作成セッションが確認した。範囲は scripts/bench/framework-compare について、0.15.0 の計測 SHA 4fce735fb57d97c09ce96b7c6b77eff915c24229 と、
+  RULE 固定時点の main〔928932b54〕にキットのコミットを足した木との差分。計測 SHA はこのあとに確定するため、機体側 clone の計測 SHA でも同じ差分であることを計測前に確かめる。増えていれば所有者へ戻す）:
+    ・bench-fandhe/src/main.rs の差は、コメント以外の行が VERSION 定数（"0.15.0"→"0.17.1"）とピンの版を述べた文字列 4 行（計 10 行の変更）だけ。
+      0.15.0 のときの診断フラグ（--diag-legacy-tape-reuse・--diag-host-input-reuse）は既に 0.15.0 の計測 SHA に入っており、今回の差ではない。
+    ・bench-common（src/lib.rs・src/parity.rs）・bench-candle/src/main.rs・bench-burn/src/main.rs・bench_fandhe_lock_restore.sh・run_all.sh・run_all_cuda.sh は、コメント以外の差が 0 行。
+    ・bench-fandhe/Cargo.toml のコメント以外の差は fandhe-ai の版の行（=0.15.0→=0.17.1）だけ。
+    ・Cargo.lock の差は自社 8 クレート（fandhe-ai・autodiff・backend-cpu・backend-cuda・backend-metal・backend-rocm・onnx-interop・tensor-core）の版・checksum（#4950）と、
+      外部 crate の serde_json の 1.0.151→1.0.157（#4945。RUSTSEC-2026-0649／0650 の修正版。JSON の出力・読み込みに使う）だけ。外部 crate の追加・削除は 0。
+    ・deny.toml の差は [advisories] ignore の追加（zip の勧告 8 件・#4328 の所有者承認）とコメントだけで、計測バイナリに影響しない。
+    ・それ以外の差は run_all*.sh から呼ばれない A/B・診断・集計・テスト用の道具（run_ab_*.sh・run_conv_*・summarize_*・compare_*・judge_*・torch_*_diag.py・README・results の記録など）の追加・変更だけ。
+  常駐入力の判別式（計測ツリーで 1 件ヒットしなければ fail。0.15.0 と同じ式。run ごとに検査。RULE 固定時点の main で 1 件ヒットを確認）:
+    ^[[:space:]]+let c0 = tape\.matmul_resident\(
+  bench_py.py sha256: 9fd2c08f37d66b5bb41ececab8a5b3daaa36b55609770502ed3b35ae2ce2409b（0.15.0 と同値。run ごとに照合）
+
+既定設定（0.15.0 の既定を 0.17.1 のコードで確かめ直したもの。根拠は v0.17.1 タグ 4b171afc3 のコード）:
+  環境変数で既定を変えずに測る。
+  27 セル（GEMM・MLP の学習／推論。conv は対象外）の経路に関係する名前つきの既定は、0.15.0（22a475e2d）と 0.17.1 で値が同じ（下の 4 件。行番号は 0.17.1 のもの、括弧内は 0.15.0 の行）。
+  ・SME_PRODUCTION_ENABLED = true（crates/backend-cpu/src/gemm_blis/mod.rs:3229。0.15.0 は :3561）と SME_SMALL_SCHED_ENABLED = true（同 sme_small_sched.rs:32。0.15.0 は :40）。aarch64 で効くが、GB10 は SME を持たないので CPU は NEON のまま（Mac mini M4 は SME 経路）。
+  ・推論スコープ jpw1（INFER_SCOPE_JPW1_ENABLED。同 infer_scope.rs:25。0.15.0 は :26）は aarch64 Linux だけ（cfg!(all(target_arch = "aarch64", target_os = "linux"))）。GB10 で効く。
+  ・CUDA 推論 Graph は既定 ON（INFER_GRAPH_DEFAULT_ENABLED = true。crates/backend-cuda/src/graph.rs:546。0.15.0 は :673）。既定のストリームが created stream になり、学習にも効く（opt-out は FANDHE_AI_CUDA_GRAPH_INFER。本計測では設定しない）。
+  ・Metal の STEEL_LARGE_N_ENABLED = true（crates/backend-metal/src/tile.rs:1457。0.15.0 は :1802）は macOS 限定で、GB10 では効かない。
+  0.15.0 以降に既定が変わったものの洗い出し（コードで確かめた）:
+  ・docs/migration/0.16.0.md §5（既定値の変更なしの確認欄）・0.17.0.md §5・0.17.1.md §6（既定値の変更）の節。0.16.0 は変更なし（0.15.0 の既定は同じと確認）、0.17.1 は変更なし、0.17.0 は Metal の conv 順伝播の常駐経路だけが「変更あり」。
+  ・v0.15.0 と v0.17.1 の crates/ の `(const|static) …(ENABLED|DEFAULT)…` 宣言を git grep で全件比べた。値が変わった・増えたのは 1 件だけ: CONV_FORWARD_RESIDENT_DEFAULT_ENABLED = true
+    （crates/backend-metal/src/conv_forward_resident_runtime.rs:15。0.17.0 の #4905・#4925・#4927 で新設）。tape の conv 順伝播専用の経路で、27 セル（GEMM・MLP）は conv を通らないため、27 セルの経路に入らない（GB10 は Metal でもない）。
+  ・名前のある既定ではないが、27 セルの経路に入りうる実装の変更（docs/migration/0.17.0.md §3「挙動のみの変更」）: gemm_batched・broadcast 加算の CPU 高速経路（#4877・#4878・#4924）、
+    Metal の strided GEMM・形状違い add／mul の GPU broadcast（#4829・#4911）。環境変数・定数で切れない経路の最適化で、結果の数値は REQ-2 の統一複合判定の内とされている。MLP の bias 加算などが通りうる
+    （どのセルに効くかは本 RULE では確かめていない）。既定として固定する対象ではなく、前版比の注記に含める。
+  環境変数の検査: 系列の前（dgx-0171-loop.sh）と各 run の前（dgx-run-0171.sh）に、FANDHE_AI_* と RAYON_NUM_THREADS が 1 つも設定されていないことをランナーが確かめ（scripts/env_guard.sh）、設定があれば名前だけを出して rc 3 で止める。
+  ほかに GEMM_GATE_PATCH_FACADE_PATH が空であることも確かめ（0.15.0 と同じ。非空なら rc 2 で止める）。
+  結果（なし）は env_info.txt の末尾と env_guard_before_series.txt に残る（GB10 は直前の利用履歴を確かめられていないため、残留を疑って確かめる）。
+  N = 5。
+
+機体: <cuda-node>（GB10 / sm_121・aarch64）を専有する（ホスト名は公開テキストに書かない）。専有ノードは計測前に決めて途中で変えない。
+  同一機体の確認: 今回の GB10 が 0.15.0 の計測と同じ機体かは確認できていない（上の承認 (c)）。0.15.0 → 0.17.1 の差に機体の違いが入りうる。env_info.txt（GPU 名・driver）は run ごとに残る。
+  実機ロック（~/work/.fandhe-hw-lock）の owner は "fc0171-gb10 rel-0.17.1 <UTC>"（date -u +%FT%TZ。正規表現 `fc0171-gb10 rel-0\.17\.1 <UTC>`）。mkdir が成功したときだけ取得し、ロックなしの値は採らない。
+  ロックは系列の前に取り、系列の終わりまで持つ。系列が失敗しても外す（dgx-0171-loop.sh の終了時処理。owner が "fc0171-gb10 rel-0.17.1 " で始まるときだけ）。
+  専有の確認（0.15.0 と同じ）: 系列の前と各 round の前に nvidia-smi --query-compute-apps で compute プロセスが 0 件であることを確かめ、env_info.txt に記録する（vLLM・ComfyUI・Kokoro の常駐の有無も）。
+  1 件でも出たら「専有未達」、nvidia-smi が失敗したら EXCLUSIVE-INVALID として系列を打ち切り、pass にしない。
+  driver は計測時の env_info.txt に記録する（0.15.0 の値と違っていれば記録のみ）。
+
+venv の前提（0.15.0 と同じ中身であること。系列の前の事前検査）:
+  venv は 0.15.0 の計測のものが残っていなかったため、同じ版で作り直した（上の承認 (b)）。同一性はこの事前検査（バイト一致）で担保する。
+  scripts/venv_preflight.sh gb10 <venv> を実行し、~/work/.venv-bench の freeze（pip freeze の直後に python --version。0.15.0 と同じ形式）が
+  0.15.0 の収録（../framework-compare-0.15.0-remeasure/env/pip-freeze-venv-bench.txt）と byte 一致すること（rc=0 かつ bench identical。結果は venv_preflight.txt）。
+  不在や不一致なら測らず止まる（作り直しは別承認）。計測後にも freeze を収録し、collect.sh が 0.15.0 の収録と cmp する（env/freeze-cmp.txt。不一致は rc 5 で所有者へ報告）。
+Python 3 FW の版: 0.15.0 と同じ（上の byte 一致で担保する）。
+
+期待行数: stage1 112（skipped 0）/ stage2 8 / stage3 28。旧条件腕はない。
+  機体の dry-run（RULE 固定前・ビルド込み 1 round・値は判定に使わない・結果は消した。ロック owner fc0171-gb10 rel-0.17.1 2026-12-07T13:05:38Z、
+    ビルド 2026-12-07T13:05:44Z ごろ〜13:07:44Z〈120 秒〉、計測 13:07:44Z〜13:14:23Z〈約 400 秒〉。<cuda-node>）: dgx-run-0171.sh を 1 回、rc 0。
+    行数 stage1 112（skipped 0）/ stage2 8 / stage3 28 で期待と一致。extra.err・py.err は 0 バイト、run_all_cuda.log に error・panic なし。tree.txt は fandhe-ai v0.17.1（registry）。
+    ロックは owner を確かめて解放。dry-run の出力は機体から削除した。
+  dry-run 前の事前検査（<cuda-node>）: venv bench identical（venv_preflight.sh rc 0。0.15.0 の収録 freeze とバイト一致）・bench_py.py の sha256 一致・
+    compute プロセス 0・docker のコンテナ 0・環境変数（FANDHE_AI_*・RAYON_NUM_THREADS・GEMM_GATE_PATCH_FACADE_PATH）の残留なし。bash -n・self-test 144 件 FAIL 0 はキット PR（#4952）の時点で確認。
+    dry-run は round スクリプトを直接呼んだため、ループ側の専有ゲートは通していない（開始時 load1 0.02・GPU idle）。
+  dry-run の値の露出（記録）: GB10 の作業セッションが stage1 の CUDA gemm fresh 10 行（fandhe-ai・candle、256〜4096）の parity_fail_count を報告し、統合セッションも目にした。
+    0.15.0 の収録（gb10/run1）でも同じ 10 行に同程度の parity fail がある（fandhe-ai 10538〜2729050・candle 10522〜2726683）ことを確かめた。性質の確認にだけ使い、
+    判定にも RULE の内容にも使わない。時間の値は統合セッションは見ていない。
+ゲート（0.15.0 と同一。他ジョブゲートは足さない）: 各 round 前に load1 < 1.0 かつ GPU 使用率 0% が 3 サンプル連続（30 秒間隔・最大 30 分）。
+  値が数値で取れなければ GATE-INVALID、30 分超過は GATE-TIMEOUT として系列を打ち切る。5/5 完走のみ採用（loop.log に ALL-DONE completed=5/5）。
+  打ち切ったら報告して止める。取り直しは所有者判断で、新しいディレクトリと別名の RULE（RULE.v2.txt）で行う。
+判定（0.15.0 から不変）: 比 = 同一 run 内の「有効な相手のうち最速 / fandhe-ai reuse」の 5 run 中央値（推論はスループット比。同じ式）。
+  比 > 1 で 1 位、>= 0.90 で僅差、それ未満は負け。相手側の parity_fail_count > 0 の行は判定不能（その相手を順位・最速に含めない）。
+  判定側（fandhe-ai reuse）の要素検証（parity_fail_count）が 1 件でも不合格なら、判定不能にせず生成を停止する（fail-closed）。
+  欠損 run・有効な相手の不在も生成停止。負けの「N 位」と相手名は 5 run 中央値で数える。tolerance・baseline は変えない。
+  GB10 には対照系列を置かない（0.15.0 も置いていない）ので、ノイズ帯は算出しない（「対照系列なし・未算出」。判定一覧の tally 行は noise na）。
+  要素検証の欄は gemm の行にだけあり、train／infer の行には無い（0.15.0 と同じ出力仕様）。合否の集計は gemm の行で行う。
+前版比（0.15.0 比。表示のみ・勝敗には使わない）: 同一セル・同一モードの fandhe-ai 中央値同士の比（0.17.1 の 5 run 中央値 ÷ 0.15.0 の 5 run 中央値。
+  推論はスループット比。<1 が高速化・推論は >1 が改善）。参照ファイル（スコアボードの前版比較が使う。sha256 を固定）:
+  framework-compare-0.15.0-remeasure/gb10/results-dgx-0.15.0-median5.jsonl
+    cca61103bf3d25d6896775657994de8f02b8fe09407c96ef31b8c425e170f143
+  framework-compare-0.15.0-remeasure/gb10/results-dgx-0.15.0-extra-median5.jsonl
+    14d10b49b13f095c3191bc6bfaf21cd2fb0d97696d7bf4428b02db3dea076ea3
+  framework-compare-0.15.0-remeasure/gb10/results-dgx-py-0.15.0-median5.jsonl
+    1d4b3dc5164429a34134d84207cca6c1cff0b996b7cf882ebc7360381374631d
+  前版の判定一覧は framework-compare-0.15.0-remeasure/scoreboard/gen_0150.out（tally 18 3 6 invalid 1 noise na total 27。27 セル。
+    sha256 0e6907316dd76436688685ea33ee9b10a433530fb5faf03fc70f9c9d2f66abfc）を参照する。GB10 の 14 セルとの比較は同ファイルの GB10 行で行う（表示のみ）。
+  0.15.0 → 0.17.1 の差には、上の「既定設定」で洗い出した実装の変更（名前のある既定の変更は 27 セルにはない）、同一機体が未確認であること、計測日の負荷・機体の状態の揺れが含まれる
+  （ライブラリの変更だけの効果ではない）。
+  （Mac mini 側の参照ファイルは fc0171-mac の RULE に固定する）
+
+収録（マスク・漏れ検査）:
+  collect.sh（語境界つきマスク。${VAR} 形式）で収録する。マスクは txt/log/md/tsv/out/err で、jsonl は書き換えない。
+  漏れの検査（実名・IP・ユーザー名・固定名・絶対パス。1 件でも残れば収録しない）と SHA256SUMS の生成も同じスクリプトで行う。公開テキストでは <cuda-node>・<home>・<user> と repo 相対パスを使う。
+
+道具の sha256（<sha256>  <リポジトリルート相対パス>。計測 SHA の実ファイル。機体側で sha256sum と完全一致を確かめる）:
+# >>> tool-sha256
+a3e7791f143d253334eb6514c5fa603cc3655e5984f47fe559fee868add5957a  docs/perf/logs/framework-compare-0.17.1-remeasure/scripts/dgx-0171-loop.sh
+d9da9b8a4dcd7b53b257f7e2d39fad3c7a22f7911475cbfb3c7dd038d3eaa140  docs/perf/logs/framework-compare-0.17.1-remeasure/scripts/dgx-run-0171.sh
+26d819d12c3a9573a66aa69b2698f50c835b832214a15bce42913d10c5ae7420  docs/perf/logs/framework-compare-0.17.1-remeasure/scripts/env_guard.sh
+fa35775cad844f105886d8b1593ef3150c193dcd36816a2f1747d4135a311835  docs/perf/logs/framework-compare-0.17.1-remeasure/scripts/mask_lib.sh
+a750c22d7feaf0b677fe88dc4d2dc2e12acc5a0478a0dea42579f83c87c8a914  docs/perf/logs/framework-compare-0.17.1-remeasure/scripts/self-test.sh
+e98ff4b325b5797c56cea94d968729704f3dda779ec983f119ed247c6b1d31c0  docs/perf/logs/framework-compare-0.17.1-remeasure/scripts/venv_preflight.sh
+72628502a403ec72bde4110e973310cb4608379407ba1ad1946526bb1214c122  docs/perf/logs/framework-compare-0.17.1-remeasure/collect.sh
+9fd2c08f37d66b5bb41ececab8a5b3daaa36b55609770502ed3b35ae2ce2409b  docs/perf/logs/lowlayer-diagnosis-2026-09-12/bench_py.py
+# <<< tool-sha256
+実機テスト: #3256 の C1〜C9・#3272 の X1 は本計測の範囲外とする。ビルドは系列開始前に 1 回だけ（dgx-0171-loop.sh）。fail が出ても tolerance・assert・baseline は変えない。計測中にビルド・並走負荷を置かない。

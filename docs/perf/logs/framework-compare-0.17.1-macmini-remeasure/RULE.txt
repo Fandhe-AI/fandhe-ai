@@ -1,0 +1,120 @@
+事前登録規則（Mac mini・Apple M4）0.17.1 6 フレームワーク同席計測 — 【固定】
+Issue は未起票（識別子 fc0171-mac。GB10 は fc0171-gb10 が別ディレクトリ・別 PR で行う）。固定時刻: 本ファイルを含む PR のマージ時刻（以後編集しない。固定後の変更は RULE.v2.txt を新設する）。
+本ファイルは時間の実測値を含まない。0.15.0 の RULE.txt（../framework-compare-0.15.0-macmini-remeasure/RULE.txt）を雛形にした。
+0.15.0 との違いは、版（0.17.1）・計測 SHA・前版比の参照先（0.15.0）・ロック owner の識別子に加え、次の点だけ:
+  (1) 既定設定の文言（0.15.0 の既定を 0.17.1 のコードで確かめ直し、0.15.0 以降の変更を洗い出した結果。環境変数では既定を変えない）
+  (2) 収録の漏れ検査に固定名（アカウント名・SSH 別名・launchd ラベル）の部分一致を足した（collect.sh が止まる。マスクはしない）
+  (3) 下の所有者承認 3 点（測り直し・venv の作り直し・GB10 の同一機体は未確認）
+判定式・閾値（1 超が 1 位、0.90 以上が僅差）・N=5・相手の parity fail は判定不能・判定側の parity 不合格は fail-closed・期待行数・他ジョブゲート・tolerance・baseline・腕の定義は 0.15.0 と同一。
+
+所有者承認（いずれも 2026-12-07・チャットでの明示的な指示。Issue は未起票。識別子は fc0171-mac）:
+  (a) 測り直し: 原文「最新の値に更新してください」。同日の #4950（ピンを =0.15.0 から =0.17.1 に上げる PR）のときの「ピン更新だけ（27 セルは測り直さない）」を上書きし、27 セルを fandhe-ai =0.17.1 で測り直す。
+  (b) venv: 0.15.0 の計測の venv・bench_py.py・作業物は両機体とも残っていなかった。「同じ版で作り直す」を選択（0.15.0 の記録の freeze とのバイト一致を計測前に確かめて同一性を担保する）。
+  (c) GB10: 今回の機体が 0.15.0 と同じ機体かは確認できていない。「この機体で測る。同一機体は未確認と記録に書く」。
+
+腕（単腕）:
+  計測 SHA = 96ac014a10d078ddc8a83d2458057105729faa63（main の #4952 マージ。キット PR。framework-compare のピンは fandhe-ai =0.17.1 〔#4950〕）。
+  機体側はこの SHA で clone し、.rev-stamp（40 桁 1 行）と EXPECT_SHA をこの値にする。run ごとに照合する。
+  方針: 腕は 1 つ（registry の fandhe-ai =0.17.1）。旧版の腕は置かない。bench-fandhe の既定経路は 0.15.0 から変えない。
+  計測前の事前確認（RULE 固定前にこのキットの作成セッションが確認した。範囲は scripts/bench/framework-compare について、0.15.0 の計測 SHA 4fce735fb57d97c09ce96b7c6b77eff915c24229 と、
+  RULE 固定時点の main〔928932b54〕にキットのコミットを足した木との差分。計測 SHA はこのあとに確定するため、機体側 clone の計測 SHA でも同じ差分であることを計測前に確かめる。増えていれば所有者へ戻す）:
+    ・bench-fandhe/src/main.rs の差は、コメント以外の行が VERSION 定数（"0.15.0"→"0.17.1"）とピンの版を述べた文字列 4 行（計 10 行の変更）だけ。
+      0.15.0 のときの診断フラグ（--diag-legacy-tape-reuse・--diag-host-input-reuse）は既に 0.15.0 の計測 SHA に入っており、今回の差ではない。
+    ・bench-common（src/lib.rs・src/parity.rs）・bench-candle/src/main.rs・bench-burn/src/main.rs・bench_fandhe_lock_restore.sh・run_all.sh・run_all_cuda.sh は、コメント以外の差が 0 行。
+    ・bench-fandhe/Cargo.toml のコメント以外の差は fandhe-ai の版の行（=0.15.0→=0.17.1）だけ。
+    ・Cargo.lock の差は自社 8 クレート（fandhe-ai・autodiff・backend-cpu・backend-cuda・backend-metal・backend-rocm・onnx-interop・tensor-core）の版・checksum（#4950）と、
+      外部 crate の serde_json の 1.0.151→1.0.157（#4945。RUSTSEC-2026-0649／0650 の修正版。JSON の出力・読み込みに使う）だけ。外部 crate の追加・削除は 0。
+    ・deny.toml の差は [advisories] ignore の追加（zip の勧告 8 件・#4328 の所有者承認）とコメントだけで、計測バイナリに影響しない。
+    ・それ以外の差は run_all*.sh から呼ばれない A/B・診断・集計・テスト用の道具（run_ab_*.sh・run_conv_*・summarize_*・compare_*・judge_*・torch_*_diag.py・README・results の記録など）の追加・変更だけ。
+  常駐入力の判別式（計測ツリーで 1 件ヒットしなければ fail。0.15.0 と同じ式。run ごとに検査。RULE 固定時点の main で 1 件ヒットを確認）:
+    ^[[:space:]]+let c0 = tape\.matmul_resident\(
+  bench_py.py sha256: 9fd2c08f37d66b5bb41ececab8a5b3daaa36b55609770502ed3b35ae2ce2409b（0.15.0 と同値。run ごとに照合）
+  Python 3 FW の版: 0.15.0 の計測と同じ版を使う。venv の中身は下の「venv の前提」で byte 一致を要求する。
+
+既定設定（0.15.0 の既定を 0.17.1 のコードで確かめ直したもの。根拠は v0.17.1 タグ 4b171afc3 のコード）:
+  環境変数で既定を変えずに測る。
+  27 セル（GEMM・MLP の学習／推論。conv は対象外）の経路に関係する名前つきの既定は、0.15.0（22a475e2d）と 0.17.1 で値が同じ（下の 4 件。行番号は 0.17.1 のもの、括弧内は 0.15.0 の行）。
+  ・SME_PRODUCTION_ENABLED = true（crates/backend-cpu/src/gemm_blis/mod.rs:3229。0.15.0 は :3561）と SME_SMALL_SCHED_ENABLED = true（同 sme_small_sched.rs:32。0.15.0 は :40）。aarch64 で効き、Mac mini M4 は SME 経路を使う（GB10 は SME 非搭載で NEON のまま）。
+  ・推論スコープ jpw1（INFER_SCOPE_JPW1_ENABLED。同 infer_scope.rs:25。0.15.0 は :26）は aarch64 Linux（GB10）だけ。Mac mini では効かない。
+  ・CUDA 推論 Graph は既定 ON（INFER_GRAPH_DEFAULT_ENABLED = true。crates/backend-cuda/src/graph.rs:546。0.15.0 は :673）。既定のストリームが created stream になり、学習にも効く。Mac mini では効かない。
+  ・Metal の STEEL_LARGE_N_ENABLED = true（crates/backend-metal/src/tile.rs:1457。0.15.0 は :1802）。M4Base の正方 1024／2048／4096 に効く。
+  0.15.0 以降に既定が変わったものの洗い出し（コードで確かめた）:
+  ・docs/migration/0.16.0.md §5（既定値の変更なしの確認欄）・0.17.0.md §5・0.17.1.md §6（既定値の変更）の節。0.16.0 は変更なし（0.15.0 の既定は同じと確認）、0.17.1 は変更なし、0.17.0 は Metal の conv 順伝播の常駐経路だけが「変更あり」。
+  ・v0.15.0 と v0.17.1 の crates/ の `(const|static) …(ENABLED|DEFAULT)…` 宣言を git grep で全件比べた。値が変わった・増えたのは 1 件だけ: CONV_FORWARD_RESIDENT_DEFAULT_ENABLED = true
+    （crates/backend-metal/src/conv_forward_resident_runtime.rs:15。0.17.0 の #4905・#4925・#4927 で新設）。tape の conv 順伝播専用の経路で、27 セル（GEMM・MLP）は conv を通らないため、27 セルの経路に入らない（Mac mini の Metal conv は 0.17.0 で既定 ON になったが、GEMM・MLP のセルには関係しない）。
+  ・名前のある既定ではないが、27 セルの経路に入りうる実装の変更（docs/migration/0.17.0.md §3「挙動のみの変更」）: gemm_batched・broadcast 加算の CPU 高速経路（#4877・#4878・#4924）、
+    Metal の strided GEMM・形状違い add／mul の GPU broadcast（#4829・#4911）。環境変数・定数で切れない経路の最適化で、結果の数値は REQ-2 の統一複合判定の内とされている。MLP の bias 加算などが通りうる
+    （どのセルに効くかは本 RULE では確かめていない）。既定として固定する対象ではなく、前版比の注記に含める。
+  環境変数の検査: 各 run の前に FANDHE_AI_* と RAYON_NUM_THREADS が 1 つも設定されていないことをランナーが確かめ（scripts/env_guard.sh）、設定があれば名前だけを出して rc 3 で止める。
+  結果（なし）は run ごとの env_guard.txt と、系列の前後の env/env_info_*.txt に残る。
+  N = 5。
+
+venv の前提（0.15.0 と同じ中身であること。系列の前の事前検査）:
+  venv は 0.15.0 の計測のものが残っていなかったため、同じ版で作り直した（上の承認 (b)。場所は <home>/work/venv4168.noindex の venv-torch・venv-tf）。同一性はこの事前検査（バイト一致）で担保する。
+  scripts/venv_preflight.sh macmini <venv の親ディレクトリ> を実行し、使う venv の uv pip freeze が 0.15.0 の収録
+  （../framework-compare-0.15.0-macmini-remeasure/env/pip-freeze-venv-torch.txt・pip-freeze-venv-tf.txt）と byte 一致すること（rc=0 かつ torch identical・tf identical）。
+  不在や不一致なら測らず止まる（作り直しは別承認）。計測後にも freeze を収録し、collect.sh が 0.15.0 の収録と cmp する（env/freeze-cmp.txt。不一致は rc 5 で所有者へ報告）。
+
+判定（0.15.0 から不変）: 比 = 同一 run 内の「有効な相手のうち最速 / fandhe-ai reuse」の 5 run 中央値（推論はスループット比。同じ式）。
+  比 > 1 で 1 位、>= 0.90 で僅差、それ未満は負け。相手側の parity_fail_count > 0 の行は判定不能（その相手を順位・最速に含めない）。
+  判定側（fandhe-ai reuse）の要素検証（parity_fail_count）が 1 件でも不合格なら、判定不能にせず生成を停止する（fail-closed）。
+  欠損 run・有効な相手の不在も生成停止。負けの「N 位」と相手名は 5 run 中央値で数える。tolerance・baseline は変えない。
+  判定一覧の生成器・検査器は GB10 側のディレクトリ（../framework-compare-0.17.1-remeasure/scoreboard/）にあり、判定規則は上の式のとおりで、変更しない。
+前版比（0.15.0 比。表示のみ・勝敗には使わない）: 同一セル・同一モードの fandhe-ai 中央値同士の比（0.17.1 の 5 run 中央値 ÷ 0.15.0 の 5 run 中央値。
+  推論はスループット比。<1 が高速化・推論は >1 が改善）。参照ファイル（スコアボードの前版比較が使う。sha256 を固定）:
+    framework-compare-0.15.0-macmini-remeasure/macmini-series-b/results-macmini-0.15.0-median5.jsonl
+      bbe4960d8ab53ab277f5cc3d5f7808a53fa32f53aa8989ce588b78e8da5cbe0c
+    framework-compare-0.15.0-macmini-remeasure/macmini-series-b/results-macmini-py-0.15.0-median5.jsonl
+      4aaca17b39b2de5e2604041d8cc155f5ab14cb2c6db23ed1b2fe54690b9d4247
+    （GB10 側の 3 本は fc0171-gb10 の RULE に固定する）
+  前版の判定一覧は framework-compare-0.15.0-remeasure/scoreboard/gen_0150.out（tally 18 3 6 invalid 1 noise na total 27。27 セル。
+    sha256 0e6907316dd76436688685ea33ee9b10a433530fb5faf03fc70f9c9d2f66abfc）を参照する。Mac mini の 13 セルとの比較は同ファイルの Mac mini 行で行う（表示のみ）。
+  0.15.0 → 0.17.1 の差には、上の「既定設定」で洗い出した実装の変更（名前のある既定の変更は 27 セルにはない）と、計測日の負荷・機体の状態の揺れが含まれる
+  （ライブラリの変更だけの効果ではない。他ジョブゲートは 0.15.0 と同じ）。
+
+機体: machdep.cpu.brand_string == "Apple M4"（完全一致。run ごとに検査）。M4 Max の値を Mac mini の値として使わない。公開テキストでは機体のホスト名を <metal-node> と書く。
+実機ロック: ~/work/.fandhe-hw-lock（owner は "fc0171-mac rel-0.17.1 <UTC>"〈date -u +%FT%TZ〉の形式で 1 行。mkdir が成功したときだけ取得。系列の前に取り、終わりまで保持する）。ロックなしの値は採らない。計測中のビルド・並走負荷は禁止。
+  起動は scripts/macmini-0171-series.sh（owner の形式と一致を確かめて macmini-0171b-loop.sh を 1 回実行し、環境の記録を前後に取り、失敗しても trap でロックを外す）。実行は zsh -lc で包み（0.15.0 と同じ。ログインシェルの PATH で uv を解決する）、nohup で切り離す。venv_preflight.sh も同じくログインシェルで実行する。
+  計測用のアカウントは開発用の別アカウントで、rustup は $HOME/.cargo/bin にある。系列を起動するシェルの PATH に $HOME/.cargo/bin を含める（スクリプトは PATH を足さない）。作業ディレクトリ D は <home>/work/fc-0171、bench_py.py は ${D}/py/bench_py.py。
+期待行数: Rust 48 / Python 32。skipped は bench-burn gemm metal 512/1024/2048/4096 fresh の 4 件のみ許容
+  （MEASURE_ERROR: gemm checksum is degenerate。0.15.0 と同じ。それ以外の skipped は run を fail にする）。
+  機体の dry-run（RULE 固定前・ビルド込み 1 round・値は判定に使わず見ない・結果は消した。ロック owner fc0171-mac rel-0.17.1 2026-12-07T13:06:03Z、
+    ビルド 13:06:03Z〜13:07:35Z〈1m31s〉、計測 13:07:35Z〜13:10:19Z。<metal-node>）: macmini-run-0171.sh を 1 回、dryrun_rc 0。
+    行数 Rust 48 / Python 32、skipped は bench-burn gemm metal 512/1024/2048/4096 fresh の 4 件のみ（gemm checksum is degenerate）で期待と一致。tree.txt は fandhe-ai v0.17.1。
+    ロックは owner を確かめて解放。dry-run の出力は機体から削除した。
+  dry-run 前の事前検査（<metal-node>）: ログインシェルでの torch identical・tf identical（venv_preflight.sh rc 0。0.15.0 の収録 freeze とバイト一致）・bench_py.py の sha256 一致。
+    /bin/bash 3.2 での bash -n・self-test 211 件 FAIL 0 はキット PR（#4952）の時点で確認。
+    dry-run は round スクリプトを直接呼んだため、他ジョブゲートは通していない（開始直前の ps で他プロジェクトの GPU ジョブなし。展開直後の Spotlight で load1 は高め）。
+  dry-run の値の露出（記録）: 作業セッションの報告に parity_fail_count が全行 0 であることが含まれた。時間の値は統合セッションは見ていない。
+系列: 系列 B のみ（5 run）。系列 A（ゲートなしの対照）は行わない。ノイズ帯は算出できない（「対照系列なし・未算出」。判定一覧の tally 行は noise na。0 件とは書かない）。
+  ビルドは系列開始前に 1 回だけ（macmini-0171b-loop.sh が macmini-run-0171.sh を BUILD_ONLY=1 で呼ぶ）。
+  CARGO_TARGET_DIR は 0.15.0 と同じ扱い（設定しない。計測ツリーの framework-compare/target を使う）。
+
+負荷ゲート（0.15.0 と同一。#4168 の docs/perf/logs/prepost-0150-4168/RULE.txt の [負荷ゲート] と同じ扱い）:
+  ・各ラウンドの前: 他ジョブが CLEAN かつ load1 < 3.0 になるまで 30 秒間隔・最大 30 分待つ。超えたら GATE-TIMEOUT で打ち切る。
+  ・各ラウンドの後: 1 回確かめ、FOREIGN（またはゲート自身の失敗）ならそのラウンドを無効にして系列を打ち切る。
+  ・数値が取れない・ゲート自身の失敗は GATE-INVALID で打ち切る。
+  ・ゲートの中身は変えない。docs/perf/logs/macmini-foreign-job-gate/foreign_job_gate.py（G1〜G4）を ab_foreign_gate.sh 経由で呼ぶ（scripts/foreign_gate_wrapper.sh が sha256 を検査してから呼ぶ）。
+  ・結果は gate.log（roundN foreign-before=clean・roundN foreign-after=clean。異常は GATE-TIMEOUT／GATE-INVALID）と env 配下の foreign-gate/ に残る。
+  ・5/5 完走だけを採る（loop.log に ALL-DONE completed=5/5）。打ち切ったら報告して止める。取り直しは所有者判断で、新しいディレクトリと別名の RULE（RULE.v2.txt）で行う。
+
+収録（マスク・漏れ検査）:
+  collect.sh（語境界つきマスク。${VAR} 形式）で収録する。マスクは txt/log/md/tsv/out/err で、jsonl は書き換えない。
+  漏れの検査（実名・IP・ユーザー名・固定名・絶対パス。1 件でも残れば収録しない）と SHA256SUMS の生成も同じスクリプトで行う。公開テキストでは <metal-node>・<home>・<user> と repo 相対パスを使う。
+
+道具の sha256（<sha256>  <リポジトリルート相対パス>。計測 SHA の実ファイル。機体側で sha256sum と完全一致を確かめる）:
+# >>> tool-sha256
+26d819d12c3a9573a66aa69b2698f50c835b832214a15bce42913d10c5ae7420  docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/scripts/env_guard.sh
+613f96026cf8c81c70e26b83b34ddbf612c9cc85b83e7b0315184f7bc331fb29  docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/scripts/foreign_gate_wrapper.sh
+85911caae035ebb13b3b53591fea4fa0e322306e0e0ecb73d0079c6a95798ee4  docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/scripts/macmini-0171-series.sh
+13eb8b720574b4972fa6960bccd0cf27ca2485bacf15c1de5ba3f802abaf30a0  docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/scripts/macmini-0171b-loop.sh
+defc86c3d55dcf4e45b1f1319eccc99b86b5d8a6f0d81eb7a78cdd8cb8facd07  docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/scripts/macmini-run-0171.sh
+fa35775cad844f105886d8b1593ef3150c193dcd36816a2f1747d4135a311835  docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/scripts/mask_lib.sh
+a750c22d7feaf0b677fe88dc4d2dc2e12acc5a0478a0dea42579f83c87c8a914  docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/scripts/self-test.sh
+e98ff4b325b5797c56cea94d968729704f3dda779ec983f119ed247c6b1d31c0  docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/scripts/venv_preflight.sh
+01fddb660619662ab0131f06222c43014dda4b0b2cc2b7dcda5abfc93e17e333  docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/collect.sh
+9fd2c08f37d66b5bb41ececab8a5b3daaa36b55609770502ed3b35ae2ce2409b  docs/perf/logs/lowlayer-diagnosis-2026-09-12/bench_py.py
+d8cf0fd60693be5ed16e2d0947e8a5a5a5c1918999eeb61dd635d9dbd7a91e04  docs/perf/logs/macmini-foreign-job-gate/foreign_job_gate.py
+b7ae69bc4b32fa63887867822b97e1eeb9e900ed1a51a81053b231e8ff10f975  scripts/bench/framework-compare/ab_foreign_gate.sh
+# <<< tool-sha256
+実機テスト: #3256 の M1〜M6・#3272 の X1 は本計測の範囲外とする。スコアボード HTML の生成・対応表の更新も範囲外とする。
