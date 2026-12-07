@@ -86,3 +86,5 @@ defc86c3d55dcf4e45b1f1319eccc99b86b5d8a6f0d81eb7a78cdd8cb8facd07  ./scripts/macm
 fa35775cad844f105886d8b1593ef3150c193dcd36816a2f1747d4135a311835  ./scripts/mask_lib.sh
 a750c22d7feaf0b677fe88dc4d2dc2e12acc5a0478a0dea42579f83c87c8a914  ./scripts/self-test.sh
 e98ff4b325b5797c56cea94d968729704f3dda779ec983f119ed247c6b1d31c0  ./scripts/venv_preflight.sh
+77d662441155dc84a9cead6050bdbeee53c7d34c016e0bf8898cbf3b1c43a962  ./macmini-series-b/results-macmini-0.17.1-median5.jsonl
+f6aa54a00661dbfe30219c6047948948d1bf910749a977f92cadbb00c685967f  ./macmini-series-b/results-macmini-py-0.17.1-median5.jsonl

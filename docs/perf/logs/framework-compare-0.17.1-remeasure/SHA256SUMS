@@ -100,3 +100,6 @@ d9da9b8a4dcd7b53b257f7e2d39fad3c7a22f7911475cbfb3c7dd038d3eaa140  ./scripts/dgx-
 fa35775cad844f105886d8b1593ef3150c193dcd36816a2f1747d4135a311835  ./scripts/mask_lib.sh
 a750c22d7feaf0b677fe88dc4d2dc2e12acc5a0478a0dea42579f83c87c8a914  ./scripts/self-test.sh
 e98ff4b325b5797c56cea94d968729704f3dda779ec983f119ed247c6b1d31c0  ./scripts/venv_preflight.sh
+01771ffd23d0df4e5eea719180c04c100d75b65019dbc78f069d5c0660dc73c1  ./gb10/results-dgx-0.17.1-median5.jsonl
+6fa5fa053575f06c8f0828971b76de5d9bed4de696bd3372b16af34d5834782e  ./gb10/results-dgx-0.17.1-extra-median5.jsonl
+39752307dc201f8d66476bacebfd8c0dbe6935d8d81a33f671dfb28a8aa3acfe  ./gb10/results-dgx-py-0.17.1-median5.jsonl

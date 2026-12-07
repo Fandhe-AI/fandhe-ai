@@ -1,9 +1,44 @@
 # 0.17.1 の 6 フレームワーク同席計測 — GB10（DGX Spark）
 
-**状態: 道具のみ（RULE 未固定・未計測）。** crates.io `fandhe-ai =0.17.1`（framework-compare のピンは #4950 で更新済み。0.17.1 は 2026-12-07 公開・タグ `v0.17.1` = `4b171afc3`）を GB10 で 5 ラウンド測り直すための計測キット。
-実測値・判定・`RULE.txt` はまだ無い。`RULE.txt` は別 PR（キットの次）で道具の sha256 と既定設定の文言を固定する（0.15.0 の「道具 #4306 → RULE #4307」と同じ分離）。計測 SHA は、このキットの PR のマージ後の main とし、RULE の PR で書き込む（0.15.0 と同じ）。
-Mac mini は `../framework-compare-0.17.1-macmini-remeasure/` で行う。計測の実行と値の確認はこの PR の範囲外。
+**状態: 計測済み（5/5）・5 run 中央値を集計済み。判定一覧とスコアボードは別コミット。** crates.io `fandhe-ai =0.17.1`（framework-compare のピンは #4950。0.17.1 は 2026-12-07 公開・タグ `v0.17.1` = `4b171afc3`）を GB10（DGX Spark）で 5 ラウンド測り直した収録物と計測キット。
+RULE は `RULE.txt` で固定済み（#4953。計測 SHA `96ac014a10d078ddc8a83d2458057105729faa63`〈#4952 のマージ〉）。判定一覧（`scoreboard/gen_0171.py`・`check_0171.py`）と勝敗・前版比の表はスコアボードのコミットの範囲で、本 README には数値の表・比・勝敗を書かない。
+Mac mini は `../framework-compare-0.17.1-macmini-remeasure/` で行った（#4954）。
 このキットに対応する Issue はまだ起票していない。ロック owner などの識別子は Issue 番号の代わりに `fc0171-gb10`（GB10）・`fc0171-mac`（Mac mini）を使う（Issue を起票したら所有者の判断で置き換える）。
+
+## 計測の事実（収録物で確認済み）
+
+- 系列: 2026-12-07T13:36:59Z〜14:10:11Z。`gb10/loop.log` が `ALL-DONE completed=5/5`、終了時に `lock-released`。
+- 専有ゲート: 各 round の前に load1<1.0 かつ GPU 0% を 3 サンプル連続で確認（`gb10/gate.log`。round 2〜5 は前の round の直後で load1 が高く、下がるまで 30 秒間隔で待った）。系列の前後の compute プロセスは 0 件（`gb10/compute_apps_before_series.txt`・`compute_apps_after_series.txt`）。各 run の `env_info.txt` も compute プロセス・vLLM・ComfyUI・Kokoro の常駐が 0。
+- 環境変数検査: none（`gb10/env_guard_before_series.txt`・各 run の `env_info.txt`）。
+- venv: `venv-bench` の freeze は 0.15.0 の収録と byte 一致（系列の前 `gb10/venv_preflight.txt`・計測後 `env/freeze-cmp.txt`）。
+- 機体: `env_info.txt` の GPU 名・driver は 5 run とも `NVIDIA GB10, 580.173.02` で、0.15.0 の収録と同じ文字列。ただし 0.15.0 と同じ機体かどうかは確かめていない（RULE の承認 (c)）。
+- 計測 SHA: `rev-stamp.txt` は 5 round とも `96ac014a1…`（RULE と一致）。
+- 同一性検査: `aggregate/check_identity.py`（0.15.0 の同名版から版の文字列を 0.17.1 に変えたもの）が rc=0。行数は stage1 112・stage2（extra）8・stage3（Python）28（5 run とも）。skipped は 0。
+
+## 5 run 中央値の集計
+
+`aggregate/median_rounds.py`（0.15.0 の同名版と byte 一致）で run1..5 から、セルごとに `median_s` の中央値 round の行を選んで 1 本にした（全セルで 5 run 揃い。2 回実行して byte 一致）。stage1 の 112 行のうち `train_phases`・`infer_phases` の行は集約の対象外（0.15.0 と同じ）のため、集約後は 58 セルになる。判定・勝敗・集計表は含まない（スコアボードのコミット）。
+
+| ファイル | セル数 | sha256 |
+|---|---|---|
+| `gb10/results-dgx-0.17.1-median5.jsonl` | 58 | `01771ffd23d0df4e5eea719180c04c100d75b65019dbc78f069d5c0660dc73c1` |
+| `gb10/results-dgx-0.17.1-extra-median5.jsonl` | 8 | `6fa5fa053575f06c8f0828971b76de5d9bed4de696bd3372b16af34d5834782e` |
+| `gb10/results-dgx-py-0.17.1-median5.jsonl` | 28 | `39752307dc201f8d66476bacebfd8c0dbe6935d8d81a33f671dfb28a8aa3acfe` |
+
+スクリプトの sha256: `aggregate/check_identity.py` は `e3648fcfb38a197375f34c3cc1e6b405cf4cb42d65a6563951ca46b6ff423791`、`aggregate/median_rounds.py` は `8b74f22339ee94a280617a209214134f6c55698eb86ef01bae3f9d657724306f`（どちらも RULE 固定時のキットのまま）。
+
+再現（本ディレクトリで）:
+
+```bash
+PIN=96ac014a10d078ddc8a83d2458057105729faa63; g=gb10
+python3 -I aggregate/check_identity.py $PIN results-dgx-0.17.1.jsonl=112,results-dgx-0.17.1-extra.jsonl=8,results-dgx-py-0.17.1.jsonl=28 $g/run{1..5}
+python3 -I aggregate/median_rounds.py $g/results-dgx-0.17.1-median5.jsonl $g/run{1..5}/results-dgx-0.17.1.jsonl
+python3 -I aggregate/median_rounds.py $g/results-dgx-0.17.1-extra-median5.jsonl $g/run{1..5}/results-dgx-0.17.1-extra.jsonl
+python3 -I aggregate/median_rounds.py $g/results-dgx-py-0.17.1-median5.jsonl $g/run{1..5}/results-dgx-py-0.17.1.jsonl
+sha256sum -c SHA256SUMS
+```
+
+以降の節は計測前に書いた計測キットの説明（0.15.0 からの変更・手順・自己テスト）である。
 
 ## 目的と承認
 
