@@ -17,7 +17,7 @@
       "source": "Fandhe-AI/agent-cli-skills",
       "sourceType": "github",
       "skillPath": "skills/comment-code/SKILL.md",
-      "computedHash": "64d08822a5571ffa73d414b486cd6a0d6c1a3018bcf15081bbb77334124ad5e0"
+      "computedHash": "23b6271e97a5ab9a7ffc9c0e8e7419d283a0b1731dfcfeb8c063fdc9fbf5acc9"
     },
     "commitlint": {
       "source": "Fandhe-AI/agent-reference-skills",
@@ -83,7 +83,7 @@
       "source": "Fandhe-AI/agent-cli-skills",
       "sourceType": "github",
       "skillPath": "skills/implement-issue-tree/SKILL.md",
-      "computedHash": "727eeb1580fdc55959f98f158a3007e9ba81aff25668332d1e2da76136974544"
+      "computedHash": "d6e8d7a7714c9e6c2d9ee86c32119b516921664f23517eba398321bbba5bbd5b"
     },
     "implement-review": {
       "source": "Fandhe-AI/agent-cli-skills",
