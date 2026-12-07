@@ -3,7 +3,7 @@
 #
 # `bench-fandhe` は既定ビルド（`managed-placement` feature 無効）では `--managed` を常に
 # MEASURE_ERROR で拒否する。`set_cuda_managed_memory_enabled` API は公開版
-# `fandhe-ai =0.15.0` に収録済みで、feature 分岐は挙動不変（`bench-fandhe/src/main.rs`
+# `fandhe-ai =0.17.1` に収録済みで、feature 分岐は挙動不変（`bench-fandhe/src/main.rs`
 # dispatch 参照）。本スクリプトは `managed-placement` feature を有効化し、かつ
 # `AB_PATCH_FACADE_PATH`（未リリースの HEAD `crates/facade` への path patch）を要求する。
 # deps-policy.md 第 9 区分は registry 取得元のみを許容するため、この patch は CLI 引数

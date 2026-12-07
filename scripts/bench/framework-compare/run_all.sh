@@ -6,7 +6,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 
 # `GEMM_GATE_PATCH_FACADE_PATH`（任意。`crates/facade` への path patch）は承認ピン
-# `fandhe-ai =0.15.0` 下でも参考系列（HEAD ソース）計測用に使える。指定時のみ
+# `fandhe-ai =0.17.1` 下でも参考系列（HEAD ソース）計測用に使える。指定時のみ
 # `--config patch.crates-io.fandhe-ai.path=...` でビルドする（deps-policy.md 第 9 区分の承認済みピン固定は
 # Cargo.lock へ永続化しない invocation 限定の `--config` のため壊さない）。
 # 未指定時は registry 解決（承認ピン）のまま通常ビルドする。

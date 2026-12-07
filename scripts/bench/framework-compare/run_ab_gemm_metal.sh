@@ -1,6 +1,6 @@
 #!/bin/bash
 # イシュー #1306: Metal GEMM の framework-compare 実践規模計測。before（正式系列。`fandhe-ai`
-# 承認ピン〈現行 `=0.15.0`〉の registry 解決）/ after（参考系列 HEAD。`crates/facade` への
+# 承認ピン〈現行 `=0.17.1`〉の registry 解決）/ after（参考系列 HEAD。`crates/facade` への
 # path patch）の 2 バイナリで交互起動し、N=512/1024/2048/4096 × fresh/reuse を 5 回ずつ計測する。
 #
 # 本スクリプトは字義通りの「結線前後」のコード差分ではなく、承認ピン → HEAD の Metal 側変更群が

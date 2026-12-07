@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 # `GEMM_GATE_PATCH_FACADE_PATH`（任意。`crates/facade` への path patch）は
 # `run_all.sh` と同じ。bench-candle／bench-burn は fandhe-ai に依存しないため
 # patch 対象外。参考系列（HEAD ソース）計測用で、未指定時は registry 解決
-# （承認ピン `fandhe-ai =0.15.0`）のまま通常ビルドする。
+# （承認ピン `fandhe-ai =0.17.1`）のまま通常ビルドする。
 
 # A03 インジェクション対策（run_gemm_gate.sh と同一方針）。
 CARGO_CONFIG_ARGS=()
