@@ -352,6 +352,14 @@ ZIP を展開する経路を持たないため同じく受容する（§4 の 20
     `burn =0.21.0`・`candle-core =0.11.0` のピンと `deny.toml` の allow・ignore は変えていない。
     `git diff v0.17.1 HEAD -- crates/` は空（本コミット作成時点の main が tag の指す 4b171afc3）。
   - ライセンス・監査は `docs/license-matrix.md` 8b（2026-12-07 再実測）。
+  - **追補（同日・2026-12-07）**: 所有者が同日、チャットで明示的に指示した（原文「最新の値に更新してください」）。
+    上の「ピン更新だけ（27 セルは再計測しない）」は、その後 2026-12-07 の所有者指示で 0.17.1 で 27 セルを
+    測り直すことに改めた（`docs/perf/logs/framework-compare-0.17.1-remeasure/`・
+    `docs/perf/logs/framework-compare-0.17.1-macmini-remeasure/`）。元の文は残す。あわせて次を承認した:
+    比較相手の venv は 0.15.0 の計測のものが両機体とも残っていなかったため「同じ版で作り直す」
+    （0.15.0 の記録の freeze とのバイト一致を計測前に確かめる）。GB10 は 0.15.0 と同じ機体かを確認できて
+    いないが「この機体で測る。同一機体は未確認と記録に書く」。判定式・閾値・期待行数・ゲートは 0.15.0 から
+    変えない。計測 SHA はキットの PR のマージ後の main とし、RULE の PR で書き込む。
 - 2026-11-02: 所有者の明示承認（出典:
   https://github.com/Fandhe-AI/fandhe-ai/issues/3961#issuecomment-6575647964）に基づき、
   `deny.toml` の `[advisories] ignore` に `RUSTSEC-2026-0429` を追加した（2026-10-17 の
