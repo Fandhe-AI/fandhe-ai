@@ -1,9 +1,42 @@
 # 0.17.1 の 6 フレームワーク同席計測 — Mac mini（Apple M4）
 
-**状態: 道具のみ（RULE 未固定・未計測）。** crates.io `fandhe-ai =0.17.1`（framework-compare のピンは #4950 で更新済み。0.17.1 は 2026-12-07 公開・タグ `v0.17.1` = `4b171afc3`）を Mac mini の系列 B で測り直すための計測キット。
-実測値・判定・`RULE.txt` はまだ無い。`RULE.txt` は別 PR（キットの次）で道具の sha256 と既定設定の文言を固定する（0.15.0 の「道具 #4306 → RULE #4307」と同じ分離）。計測 SHA は、このキットの PR のマージ後の main とし、RULE の PR で書き込む（0.15.0 と同じ）。
-GB10 は `../framework-compare-0.17.1-remeasure/` で行う。計測の実行と値の確認はこの PR の範囲外。
+**状態: 計測済み（5/5）・5 run 中央値を集計済み。判定一覧とスコアボードは別コミット。** crates.io `fandhe-ai =0.17.1`（framework-compare のピンは #4950。0.17.1 は 2026-12-07 公開・タグ `v0.17.1` = `4b171afc3`）を Mac mini（Apple M4）の系列 B で 5 ラウンド測り直した収録物（#4954）と計測キット。
+RULE は `RULE.txt` で固定済み（#4953。計測 SHA `96ac014a10d078ddc8a83d2458057105729faa63`〈#4952 のマージ〉）。判定一覧（`gen_0171.py`・`check_0171.py`）と勝敗・前版比の表はスコアボードのコミットの範囲で、本ディレクトリには置かない。本 README には数値の表・比・勝敗を書かない。
+GB10 は `../framework-compare-0.17.1-remeasure/` で行った。
 このキットに対応する Issue はまだ起票していない。ロック owner などの識別子は Issue 番号の代わりに `fc0171-mac`（Mac mini）・`fc0171-gb10`（GB10）を使う（Issue を起票したら所有者の判断で置き換える）。
+
+## 計測の事実（収録物で確認済み）
+
+- 系列: 2026-12-07T13:37:17Z〜13:45:33Z（`env/env_info_before.txt`〜`loop-macmini.log` の `series rc=0`）。`loop-macmini.log` が `ALL-DONE completed=5/5`、終了時にロックを解放。
+- 他ジョブゲート: 各 round で `gate=pass threshold=3.0`、`foreign-before`・`foreign-after` とも clean。round 4・5 だけ前ゲートで 30 秒待った（どちらも 1 回目の foreign 判定は CLEAN だったが load1 が閾値以上だったため。`macmini-series-b/foreign-gate/r4-before-a1.txt`・`r5-before-a1.txt`・`macmini-series-b/gate.log`）。
+- 環境変数検査: 5 round とも `fandhe_ai_env=none`・`rayon_num_threads_env=none`（`run*/env_guard.txt`）。計測ツリーの指紋は系列の前後で一致（`env/tree-fingerprint-*.txt`）。
+- venv: `venv-torch`・`venv-tf` の freeze は 0.15.0 の収録と byte 一致（系列の前 `loop-macmini.log` の `venv-preflight`・計測後 `env/freeze-cmp.txt`）。
+- skipped: 5 round とも bench-burn gemm metal N=512／1024／2048／4096 fresh の 4 件だけ（`MEASURE_ERROR: gemm checksum is degenerate`。RULE の許容と同じ）。
+- 計測 SHA: `rev-stamp.txt` は 5 round とも `96ac014a1…`（RULE と一致）。
+- 同一性検査: `aggregate/check_identity.py`（0.15.0 の同名版から版の文字列を 0.17.1 に変えたもの）が rc=0。行数は Rust 48・Python 32（5 run とも）。
+
+## 5 run 中央値の集計
+
+`aggregate/median_rounds.py`（0.15.0 の同名版と byte 一致）で run1..5 から、セルごとに `median_s` の中央値 round の行を選んで 1 本にした（全セルで 5 run 揃い。2 回実行して byte 一致）。判定・勝敗・集計表は含まない（スコアボードのコミット）。
+
+| ファイル | セル数 | sha256 |
+|---|---|---|
+| `macmini-series-b/results-macmini-0.17.1-median5.jsonl` | 48 | `77d662441155dc84a9cead6050bdbeee53c7d34c016e0bf8898cbf3b1c43a962` |
+| `macmini-series-b/results-macmini-py-0.17.1-median5.jsonl` | 32 | `f6aa54a00661dbfe30219c6047948948d1bf910749a977f92cadbb00c685967f` |
+
+スクリプトの sha256: `aggregate/check_identity.py` は `c891a6e4e0f9be68d8782561cc9a8d00f28d720f52c51a87abae0ac7fc159c6a`、`aggregate/median_rounds.py` は `8b74f22339ee94a280617a209214134f6c55698eb86ef01bae3f9d657724306f`（どちらも RULE 固定時のキットのまま）。
+
+再現（本ディレクトリで）:
+
+```bash
+PIN=96ac014a10d078ddc8a83d2458057105729faa63; M=macmini-series-b
+python3 -I aggregate/check_identity.py $PIN results-macmini-0.17.1.jsonl=48,results-macmini-py-0.17.1.jsonl=32 $M/run{1..5}
+python3 -I aggregate/median_rounds.py $M/results-macmini-0.17.1-median5.jsonl $M/run{1..5}/results-macmini-0.17.1.jsonl
+python3 -I aggregate/median_rounds.py $M/results-macmini-py-0.17.1-median5.jsonl $M/run{1..5}/results-macmini-py-0.17.1.jsonl
+sha256sum -c SHA256SUMS
+```
+
+以降の節は計測前に書いた計測キットの説明（0.15.0 からの変更・手順・自己テスト）である。
 
 ## 目的と承認
 
