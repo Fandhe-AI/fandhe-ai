@@ -110,7 +110,7 @@ def render(dev, d, teardown_us):
 
 def hard_violations(z, a, dl):
     """層 0・A・d の step 行から hard 条件（loss 有限・padding 行ゼロ・初回 loss 一致）の違反を列挙する。"""
-    steps = list(z) + list(a)
+    steps = [r for r in list(z) + list(a) if isinstance(r, dict)]
     for rows in dl:
         s = [x for x in rows if x.get("kind") == "step"]
         if not s:
@@ -136,6 +136,32 @@ def load_rounds(pattern):
     return out
 
 
+def read_env(outdir):
+    """outdir/env_info.txt の rev=・chip= 行を読む（ランナーの書式）。読めない・欠落は None を値にする。"""
+    found = {"rev": None, "chip": None}
+    try:
+        with open(os.path.join(outdir, "env_info.txt"), encoding="utf-8") as f:
+            for line in f:
+                for k in found:
+                    if line.startswith(k + "="):
+                        found[k] = line[len(k) + 1:].strip() or None
+    except OSError:
+        pass
+    return found
+
+
+def env_violations(d0, dd):
+    """層 0・A・B と層 d が同じ rev・chip で測られたかを検査する。欠落・不一致は不成立。"""
+    e0, ed = read_env(d0), read_env(dd)
+    bad = []
+    for k in ("rev", "chip"):
+        if e0[k] is None or ed[k] is None:
+            bad.append(f"env_info.txt の {k} が欠落（層0・A・B={e0[k]!r}・d={ed[k]!r}）")
+        elif e0[k] != ed[k]:
+            bad.append(f"{k} が層間で不一致（層0・A・B={e0[k]!r}・d={ed[k]!r}）")
+    return bad
+
+
 def input_violations(z, a, b, dl):
     """入力の整合（round 集合・seq_len・層 B の op 集合）の違反を列挙する。各引数は {round: 行リスト}。"""
     bad = []
@@ -145,6 +171,11 @@ def input_violations(z, a, b, dl):
     rounds = {"層0": set(z), "A": set(a), "B": set(b), "d": set(dl)}
     if len({frozenset(v) for v in rounds.values()}) != 1:
         bad.append("round 集合が層間で不一致 " + ", ".join(f"{k}={sorted(v)}" for k, v in rounds.items()))
+    for k, v in {"層0": z, "A": a, "B": b, "d": dl}.items():
+        if any(not rows for rows in v.values()):
+            bad.append(f"空の JSONL がある {k}")
+    if bad:
+        return list(dict.fromkeys(bad))
     seqs = set()
     for layer in (z, a):
         for rows in layer.values():
@@ -163,6 +194,8 @@ def input_violations(z, a, b, dl):
 
 def baseline_violations(loss_first, seq_len):
     """初回 loss を系列長ごとの基準値と照合する。基準値がない系列長は不成立。"""
+    if isinstance(loss_first, bool) or not isinstance(loss_first, (int, float)):
+        return [f"初回 loss が数値でない {loss_first!r}"]
     base = BASELINE_LOSS_FIRST.get(seq_len)
     if base is None:
         return [f"seq_len={seq_len} の初回 loss 基準値なし"]
@@ -177,6 +210,9 @@ def losses_close(x, y):
 
 
 def summarize(d0, dd):
+    env_bad = env_violations(d0, dd)
+    if env_bad:
+        return "## 全体\n判定不能（実行環境の不一致: " + "・".join(env_bad) + "）"
     out = []
     losses = {}
     for dev in ("cpu", "metal"):
@@ -184,34 +220,52 @@ def summarize(d0, dd):
         ar = load_rounds(f"{d0}/r*_{dev}_a.jsonl")
         br = load_rounds(f"{d0}/r*_{dev}_b.jsonl")
         dr = load_rounds(f"{dd}/r*_{dev}_d.jsonl")
-        z = [v[0] for v in zr.values()]
-        a = [v[0] for v in ar.values()]
-        b = list(br.values())
-        dl = list(dr.values())
-        if not (z or a or b or dl):
+        if not (zr or ar or br or dr):
             continue
-        if not (z and a and b and dl):
-            out.append(f"## {dev}\n判定不能（入力欠損: 層 0={len(z)}・A={len(a)}・B={len(b)}・d={len(dl)} 件）")
+        if not (zr and ar and br and dr):
+            out.append(
+                f"## {dev}\n判定不能（入力欠損: 層 0={len(zr)}・A={len(ar)}・B={len(br)}・d={len(dr)} 件）"
+            )
             continue
-        bad = input_violations(zr, ar, br, dr) + hard_violations(z, a, dl)
+        bad = input_violations(zr, ar, br, dr)
+        if not bad:
+            z = [v[0] for v in zr.values()]
+            a = [v[0] for v in ar.values()]
+            dl = list(dr.values())
+            bad = hard_violations(z, a, dl)
         if not bad:  # 入力・run 間の一致が済んでから基準値と照合する
-            bad = baseline_violations(z[0]["loss_first"], z[0].get("seq_len"))
+            bad = baseline_violations(z[0].get("loss_first"), z[0].get("seq_len"))
         if bad:
             out.append(f"## {dev}\n判定不能（入力・hard 条件不成立: {'・'.join(bad)}）")
             continue
-        step0 = med(r["step_us_median"] for r in z)
-        back_a = med(r["sections_us_median"]["backward"] for r in a)
-        b_sum = sum(
-            n * med(next(o for o in r if o["op"] == op)["bwd_us"] for r in b) for op, n in LAYER_B_OPS.items()
-        )
-        losses[dev] = z[0]["loss_first"]  # hard_violations で全 run 一致済み
-        bds = [next(x for x in rows if x["kind"] == "backward_breakdown") for rows in dl]
-        merged = merge_bd(bds)
-        res = decompose(merged, back_a, b_sum, step0)
-        out.append(render(dev, res, merged["teardown_outside_backward_us"]) + f"\n初回 loss: {losses[dev]!r}")
+        try:
+            text, loss = summarize_dev(dev, zr, ar, br, dr)
+        except (KeyError, IndexError, StopIteration, TypeError, ValueError) as e:
+            out.append(f"## {dev}\n判定不能（入力のキー・op 欠落: {type(e).__name__} {e}）")
+            continue
+        losses[dev] = loss
+        out.append(text)
     if len(losses) == 2 and not losses_close(losses["cpu"], losses["metal"]):
         out.append(f"## 全体\n判定不能（デバイス間で初回 loss が不一致: cpu={losses['cpu']!r}・metal={losses['metal']!r}）")
     return "\n\n".join(out)
+
+
+def summarize_dev(dev, zr, ar, br, dr):
+    """検査済みの入力から 1 デバイス分の表を作る。キー・op 欠落は呼び出し側が判定不能にする。"""
+    z = [v[0] for v in zr.values()]
+    a = [v[0] for v in ar.values()]
+    b = list(br.values())
+    dl = list(dr.values())
+    step0 = med(r["step_us_median"] for r in z)
+    back_a = med(r["sections_us_median"]["backward"] for r in a)
+    b_sum = sum(
+        n * med(next(o for o in r if o["op"] == op)["bwd_us"] for r in b) for op, n in LAYER_B_OPS.items()
+    )
+    loss = z[0]["loss_first"]  # hard_violations で全 run 一致済み
+    bds = [next(x for x in rows if x["kind"] == "backward_breakdown") for rows in dl]
+    merged = merge_bd(bds)
+    res = decompose(merged, back_a, b_sum, step0)
+    return render(dev, res, merged["teardown_outside_backward_us"]) + f"\n初回 loss: {loss!r}", loss
 
 
 def merge_bd(bds):

@@ -4,7 +4,9 @@
 //!   の共通実装）のみ。create_graph・f64 autograd の逆伝播は対象外
 //! - 有効化は [`__diagnostic_backward_breakdown_scope`] のスコープガードだけ（環境変数等の経路なし）。
 //!   有効の間は `tensor-core::diag_timer`（contiguous・転送・待ち）も同時に有効になる
-//! - OFF では走査ループが `NoopSink`（ZST・全メソッド空）へ単相化され、計時も TLS 読みも走らない
+//! - OFF では走査ループが `NoopSink`（ZST・全メソッド空）へ単相化され、計時（時刻取得）は走らない。ただし
+//!   `is_enabled()` の TLS 読み 1 回は残る（`backward_impl`・`materialize_fallible`・
+//!   tensor-core `contiguous`・Metal 転送経路の `diag_timer::start`）
 //! - 計測は値に触れない（勾配は ON/OFF で bit 一致）
 
 use std::cell::{Cell, RefCell};

@@ -265,8 +265,15 @@ impl MetalMemory {
         let diag = fandhe_ai_tensor_core::diag_timer::start(
             fandhe_ai_tensor_core::diag_timer::DiagKind::HostToDevice,
         );
-        let buf = MetalBuffer::new_with_data(&self.context, data)?;
-        fandhe_ai_tensor_core::diag_timer::finish(diag, std::mem::size_of_val(data) as u64);
+        // 失敗時も計時を閉じる（self-time の累積を崩さない）。
+        let buf = MetalBuffer::new_with_data(&self.context, data);
+        let sent = if buf.is_ok() {
+            std::mem::size_of_val(data) as u64
+        } else {
+            0
+        };
+        fandhe_ai_tensor_core::diag_timer::finish(diag, sent);
+        let buf = buf?;
         let bytes = checked_byte_len(data.len())?;
         crate::fixed_cost_diag::record_upload(bytes);
         let alloc = TrackedAllocation::new(Arc::clone(&self.tracker), bytes);
@@ -307,8 +314,15 @@ impl MetalMemory {
         let diag = fandhe_ai_tensor_core::diag_timer::start(
             fandhe_ai_tensor_core::diag_timer::DiagKind::HostToDevice,
         );
-        let buf = MetalBuffer::new_with_data(&self.context, slice)?;
-        fandhe_ai_tensor_core::diag_timer::finish(diag, std::mem::size_of_val(slice) as u64);
+        // 失敗時も計時を閉じる（self-time の累積を崩さない）。
+        let buf = MetalBuffer::new_with_data(&self.context, slice);
+        let sent = if buf.is_ok() {
+            std::mem::size_of_val(slice) as u64
+        } else {
+            0
+        };
+        fandhe_ai_tensor_core::diag_timer::finish(diag, sent);
+        let buf = buf?;
         let bytes = checked_byte_len(slice.len())?;
         crate::fixed_cost_diag::record_upload(bytes);
         let alloc = TrackedAllocation::new(Arc::clone(&self.tracker), bytes);

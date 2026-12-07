@@ -80,4 +80,52 @@ assert s.baseline_violations(2.2082290, 256) == []
 assert s.baseline_violations(2.3, 256)
 assert s.baseline_violations(1.5, 128)
 assert s.losses_close(1.5, 1.5000001) and not s.losses_close(1.5, 1.6)
+assert s.baseline_violations(None, 256)
+
+# 空の JSONL は例外でなく不成立にする
+z, a, b, d = dsets(128)
+a[3] = []
+assert any("空" in v for v in s.input_violations(z, a, b, d))
+
+# env_info.txt の rev・chip 検査（不一致・欠落は不成立）と、欠損入力での判定不能化
+import json
+import tempfile
+def mkdir(root, name, env, files):
+    p = os.path.join(root, name)
+    os.makedirs(p)
+    if env is not None:
+        with open(os.path.join(p, "env_info.txt"), "w") as f:
+            f.write(env)
+    for fn, rows in files.items():
+        with open(os.path.join(p, fn), "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+    return p
+E_OK = "chip=Apple M4\nrev=abc\n2026-12-07T00:00:00Z\n"
+with tempfile.TemporaryDirectory() as root:
+    p0 = mkdir(root, "p0", E_OK, {})
+    assert s.env_violations(p0, mkdir(root, "p1", E_OK, {})) == []
+    assert s.env_violations(p0, mkdir(root, "p2", "chip=Apple M4\nrev=xyz\n", {}))
+    assert s.env_violations(p0, mkdir(root, "p3", "chip=Apple M3\nrev=abc\n", {}))
+    assert s.env_violations(p0, mkdir(root, "p4", "chip=Apple M4\n", {}))
+    assert s.env_violations(p0, mkdir(root, "p5", None, {}))
+    # env 不一致なら集計せず判定不能
+    assert "判定不能" in s.summarize(p0, os.path.join(root, "p2"))
+    # 空の JSONL・キー欠落・op 欠落で例外を出さず判定不能にする
+    full = {}
+    for r in range(1, 6):
+        z0 = dict(ok_row, kind="step", seq_len=256, loss_first=2.2082286, step_us_median=1.0)
+        full[f"r{r}_cpu_0.jsonl"] = [z0]
+        full[f"r{r}_cpu_a.jsonl"] = [dict(z0, sections_us_median={"backward": 1.0})]
+        full[f"r{r}_cpu_b.jsonl"] = [{"op": o, "seq_len": 256, "bwd_us": 1.0} for o in s.LAYER_B_OPS]
+    dfull = {f"r{r}_cpu_d.jsonl": [dict(ok_row, kind="step", seq_len=256, loss_first=2.2082286)] for r in range(1, 6)}
+    q0 = mkdir(root, "q0", E_OK, full)
+    q1 = mkdir(root, "q1", E_OK, dfull)  # backward_breakdown 行なし
+    out = s.summarize(q0, q1)
+    assert "判定不能" in out, out
+    dempty = dict(dfull, **{"r3_cpu_d.jsonl": []})
+    out = s.summarize(q0, mkdir(root, "q2", E_OK, dempty))
+    assert "判定不能" in out, out
+    nokey = {k: [{kk: vv for kk, vv in v[0].items() if kk != "loss_first"}] for k, v in full.items()}
+    out = s.summarize(mkdir(root, "q3", E_OK, nokey), q1)
+    assert "判定不能" in out, out
 print("ok")
