@@ -1396,6 +1396,20 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   publish と注釈付きタグ `v0.17.0` は未実施。（追補: 2026-12-07 に `release.yml` run 47785496052 で
   公開し、注釈付きタグ `v0.17.0` を `cd517903c` に付けた。上の「v0.17.0 公開完了・v0.16.0 のタグの後付け」の項）
 
+- 2026-12-07（v0.17.1 パッチリリース・バンプ）: 公開対象 9 クレートを lockstep で
+  0.17.0 → 0.17.1 に上げた。目的は `serde_json` の修正版（`=1.0.157`。RUSTSEC-2026-0649・
+  RUSTSEC-2026-0650。#4945 で main に取り込み済み）を公開版へ届けること（所有者承認 2026-12-07）。
+  あわせて、Metal の bias 融合バッチ GEMM の実機テストと doc の追記（#4947。イシュー #4942）を含める
+  （同日の所有者の指示。テストと doc だけで本番の挙動は変えない）。
+  公開済み 0.17.0 では `fandhe-ai-hf-hub` が `serde_json =1.0.151` を通常依存に持ち、利用者が
+  脆弱な版に固定される（facade・autodiff・onnx-interop は dev 依存のみ）。変えたもの: ルート
+  `Cargo.toml` の `workspace.version`、内部依存の `version = "=0.17.1"` 16 箇所、ルート `Cargo.lock`
+  （workspace メンバー 13 件の版だけ）、`scripts/bench/oss-gemm-compare/Cargo.lock`（path 依存の
+  メンバー 5 件の版だけ）、テスト fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。
+  本バンプでの外部依存の版・checksum・source の変更はない（`serde_json` は #4945 で更新済み）。
+  framework-compare のピン `=0.15.0` は変えていない。移行ノート `docs/migration/0.17.1.md` を新設した。
+  publish と注釈付きタグ `v0.17.1` は未実施。
+
 - 2026-11-04（#3852）: facade が backend-rocm を通常依存に持つようにしたことを §15.8 に記録した。単体 dry-run の注意と Phase 11 への申し送りを含む。
 
 - 2026-11-01（#3775）: CLAUDE.md・README・`site/`・`Cargo.toml` コメント・`.claude/agents` の
