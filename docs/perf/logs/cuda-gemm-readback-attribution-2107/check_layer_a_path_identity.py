@@ -32,7 +32,7 @@ ITEMS = [
     ("gemm.rs", "fn", "validate_tiled_k_bound"),
     ("gemm.rs", "fn", "tiled_f32_kernel_kind"),
     # tile 選択（64x64／128x64）を決める本番既定の有効化フラグ・しきい値・選択関数
-    # （値の差し替えで Layer A が通るタイルが変わる。PR #2452 Bugbot 指摘）。
+    # （値の差し替えで Layer A が通るタイルが変わる。PR #2452 のレビュー指摘）。
     ("gemm.rs", "const", "TILED_PIPELINE_128X64_PRODUCTION_ENABLED"),
     ("gemm.rs", "const", "TILED_PIPELINE_128X64_MIN_N"),
     ("gemm.rs", "const", "TILED_PIPELINE_128X64_MIN_K"),
@@ -54,7 +54,7 @@ ITEMS = [
 # tiled パイプラインのカーネルソース生成経路（64x64 と 128x64 の両方。gemm.rs の選択が
 # どちらも起動しうる）。`*_source` 系は `render_source` を呼ぶだけの薄いラッパーのため、
 # テンプレ断片・`#define` 群・ステージ数/タイル寸法定数・`render_source` 本体・
-# LazyLock 静的変数まで比較しないとカーネル編集を検出できない（PR #2452 Bugbot 指摘）。
+# LazyLock 静的変数まで比較しないとカーネル編集を検出できない（PR #2452 のレビュー指摘）。
 for _f, _p, _consts in (
     (
         "kernels_tiled_pipeline.rs",

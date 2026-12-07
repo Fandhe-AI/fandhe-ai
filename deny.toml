@@ -27,7 +27,7 @@ include-dev = true
 # deps-policy.md）とその推移的依存サブツリーは既定（false）だとライセンス
 # 監査から除外されてしまい、docs/license-matrix.md 5 節が明記する
 # 「Cargo.lock 全域」（normal/build/dev 全エッジ）の実測スコープと矛盾する
-# （Bugbot 指摘・PR #211）。dev-dependencies 側もここで fail-closed 監査する。
+# （レビュー指摘・PR #211）。dev-dependencies 側もここで fail-closed 監査する。
 #
 # allow は docs/license-matrix.md 5 節「外部 104 パッケージのライセンス分布」
 # （Cargo.lock 全域の cargo metadata --locked 実測）に出現した式を構成する

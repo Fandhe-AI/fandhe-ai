@@ -470,7 +470,7 @@ protobuf 後勝ちマージ・256 バイト上限の両経路統一
   存在しない場合は以前の出現で得た値を保持する（マージ時にフィールド
   不在の出現が既存値を消すことはないため）。「出現順で最初の要素」
   判定（`GraphProto.sparse_initializer` は `repeated` フィールドのため
-  Vec 要素そのものはマージされない。13.4 節・Cursor Bugbot 是正）は
+  Vec 要素そのものはマージされない。13.4 節・レビュー指摘の是正）は
   不変。
 - 新設の `pub(crate) const SPARSE_TENSOR_NAME_DIAG_CAP: usize = 256` と
   `pub(crate) fn cap_sparse_tensor_diag_name(bytes: &[u8]) -> String`

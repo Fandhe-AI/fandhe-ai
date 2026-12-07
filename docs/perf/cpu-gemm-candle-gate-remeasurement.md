@@ -2818,7 +2818,7 @@ attempt=9（ログ上 elapsed=1540s は sleep 前の値・load1=5.70・ok=1）�
 `GATE_NOT_PASSED_m4max.marker`（内容: `gate not passed within elapsed-time cap
 (1800s) / 10 attempts`）を書いて終了した（`m4max-redo-pr1506/gate-m4max.log`）。
 
-**追加是正（PR #1506 codex-review・Cursor Bugbot 指摘。スレッド
+**追加是正（PR #1506 codex-review 指摘。スレッド
 PRRT_kwDOTuUCJc6g6tbf／PRRT_kwDOTuUCJc6g6tbc／PRRT_kwDOTuUCJc6g6vMQ）**: 上記の
 実行記録は、経過時間上限のみを永続化した是正版に残っていた 3 点の契約逸脱を
 示している。(a) 試行数がプロセス単位で数えられ、同一セッションで最大 10 試行を
@@ -2906,7 +2906,7 @@ orchestrate_m4max.sh`〈PR #1506 是正版〉。1488 側のファイル自体は
 3. `pmset -g therm` の before/after 取得を両モード共通で追加（失敗しても
    計測は止めない `|| true`。#1475/#1490 と同じ記録項目。失敗した run
    〈`fail_measurement`〉でも after スナップショットを取得するよう追加
-   是正済み。Cursor Bugbot 指摘 PRRT_kwDOTuUCJc6hD32X 対応）
+   是正済み。レビュー指摘 PRRT_kwDOTuUCJc6hD32X 対応）
 4. per-attempt な証跡（`{ALL_DONE,MEASUREMENT_FAILED,GATE_NOT_PASSED}_m4max`
    マーカー・`pmset_therm_{before,after}-m4max`・`uptime-m4max` ポーラログ）は
    すべて `LABEL`（`GEMM_GATE_LABEL`。既定 `0.8.0-1522`）でファイル名を

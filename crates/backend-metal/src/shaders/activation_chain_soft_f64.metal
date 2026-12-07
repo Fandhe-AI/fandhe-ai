@@ -440,7 +440,7 @@ inline void act_f64_div64_wide(ulong hi, ulong lo, ulong d, thread ulong &quotie
 // `sum * recip(hidden)`（Newton 近似逆数との積）ではなく本関数の
 // **正しく丸めた除算**で求めることで、一様行（例 `x=[1e30f32;49]`）
 // のような「割り切れる」ケースで Newton 近似特有の 1 ULP 誤差が
-// 悪化するのを防ぐ（PR #1671 codex-review・Cursor Bugbot 指摘。
+// 悪化するのを防ぐ（PR #1671 codex-review 指摘。
 // イシュー #1596）。アルゴリズムのコメントは `soft_f64::div_f64_bits`
 // を参照（本関数は逐語移植のため二重に説明しない）。
 inline ulong act_f64_div(ulong a, ulong b) {

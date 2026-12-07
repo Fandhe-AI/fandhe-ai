@@ -279,7 +279,7 @@ groups を `gemm_batched` の broadcast で吸収する（新規バッチカー�
    後に 1 回加算」。`gemm_bias_act` の epilogue 融合は bias が列 `[n]`
    向けで行 `[Cout]` 向けの本ケースに合わないため v1 では使わず、将来
    融合する場合もこの合成と bit 同一であることを契約とする）。
-   **実装上の注意（Bugbot 指摘の是正）**: `bias` の shape は `[Cout]`
+   **実装上の注意（レビュー指摘の是正）**: `bias` の shape は `[Cout]`
    だが、`out`（手順 4 の結果）は `[N, Cout, Hout, Wout]` で `Cout` が
    末尾から 2 番目の軸にある。`bias`（`[Cout]`）をそのまま
    `ops.add(&out, &bias)` へ渡すと NumPy 互換の**右詰め**

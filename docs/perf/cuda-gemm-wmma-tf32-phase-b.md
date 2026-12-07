@@ -50,7 +50,7 @@ validate_wmma_tf32_staged_config_rejects_stages_exceeding_max_pipeline_stages`�
 `..._accepts_stages_at_max_pipeline_stages` が最小タイル構成（block_m=block_n=32, k_tile=8）で
 `stages=17` の拒否・`stages=16`（上限ちょうど）の受理（境界値）を単体テストで固定する。
 
-**PR #678 Bugbot 指摘（Medium）による訂正**: 当初の実装は「ループ内 `cp.async.wait_group (STAGES-2)` の
+**PR #678 のレビュー指摘（Medium）による訂正**: 当初の実装は「ループ内 `cp.async.wait_group (STAGES-2)` の
 即値は PTX 上 0〜7 の範囲に制限される」という誤った ISA 上限を根拠に `stages <= 9` を要求していた。この
 主張は誤りで、LLVM NVPTX は `wait_group 8`／`16` 相当の即値も発行・検査しており、`nvrtc.rs` の
 `derive_pipeline_stages`（同じ `wait_group (STAGES-2)` 段数一般形を使う）も `MAX_PIPELINE_STAGES`（16）を

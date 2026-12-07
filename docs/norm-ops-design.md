@@ -147,7 +147,7 @@ reduction で縮約する。`kernels_rmsnorm.rs` と同じ手法）。分散は�
 `(has_weight != 0) ? w[i] : 1.0f` という warp 一様の三項式を nvcc が
 predicated load（`i` の全域で `w[i]` の読み出し自体は無条件発行し、
 書き込みのみ述語化する）へコンパイルしうるため、1 要素のダミーでは
-`hidden > 1` のとき境界外読み出しになりうる〈Cursor Bugbot 指摘〉。
+`hidden > 1` のとき境界外読み出しになりうる〈レビュー指摘〉。
 Metal 側 `layer_norm.rs`〈`MetalBuffer::alloc_zeroed_pooled(ctx, hidden)`。
 後述〉と同じ `hidden` 要素契約へ揃えてある。既存 `rmsnorm.rs::
 run_rmsnorm_f32_inner` の 1 要素ダミーはこの指摘の対象外〈スコープ外〉
@@ -192,8 +192,8 @@ PR #1659〉と同じ手法を本ファイル独自に拡張。`ln_` 接頭辞を
 `f32` の全域を正規化数として表現できる指数範囲を持つためリスケール自体が
 不要になる）で構造的に解消した。
 
-**平均・分散を「正しく丸めた除算」で求める理由（PR #1671 codex-review・
-Cursor Bugbot 指摘・イシュー #1596 の追加是正）**: soft-f64 化した直後は
+**平均・分散を「正しく丸めた除算」で求める理由（PR #1671 codex-review 指摘・
+イシュー #1596 の追加是正）**: soft-f64 化した直後は
 `mean`／`var` を `sum * ln_f64_recip_newton(hidden)`（Newton-Raphson 法に
 よる近似逆数との積）で求めていたが、これは一様行（例
 `x=[1e30f32;49]`。`weight`／`bias` なし）のような「割り切れる」ケースで

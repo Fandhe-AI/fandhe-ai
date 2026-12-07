@@ -5,7 +5,7 @@ before/after 実測を GB10 実機（DGX Spark GB10・sm_121・CUDA 13.0）で
 完了した記録。実測サマリ・採否は同 doc §5.2／§6 を正とし、本 README は
 再現手順とファイル一覧のみを記す（内部ホスト名は含めない）。
 
-**計測保護の是正（codex-review P1・Cursor Bugbot 指摘。同 doc §5.3）**:
+**計測保護の是正（codex-review P1 指摘。同 doc §5.3）**:
 当初の `ab-run*.log`／`aggregate.md` は計測対象クロージャの戻り値を
 `black_box` へ渡さず破棄していた版のハーネスで取得した数値だった。
 この計測保護の不備は後続コミットで是正済みで、**イシュー #1438

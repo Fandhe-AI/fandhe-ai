@@ -59,7 +59,7 @@ splitk_train_shape_attribution -- --nocapture`。Linux で実行・実装計画
 **形状条件（`should_split_k`）だけでは forward 2 本は split-K 対象**だが、
 **入口条件**（コード読みで裏取り。実装計画 §3.3 手順 1〜4）により
 到達可否は fresh/reuse・層ごとに分かれる（訂正: PR #1531 レビュー
-指摘〈Cursor Bugbot・codex-review、根拠
+指摘〈codex-review、根拠
 `crates/backend-metal/tests/splitk_train_shape_attribution.rs#L51-L55`〉
 を受け、下記のとおり「forward はすべて非到達」という当初の記述を
 訂正する）:

@@ -110,7 +110,7 @@ sysctl FFI 自体は `unsafe` を 1 箇所（`sysctlbyname` 呼び出し）に�
 ノードであり（`man 3 sysctl` の型一覧）、該当する場合は検出が恒久的に
 [`super::default_blocks`](../../crates/backend-cpu/src/gemm_blis/cache_params.rs) へ
 フォールバックし、§5 の実機 A/B ハーネスが「既定 vs 既定」の自己比較になってしまう
-（Cursor Bugbot Medium 指摘・PR #773）。
+（レビューの Medium 指摘・PR #773）。
 
 対応として `sysctl_ffi::read_usize` は 8 バイトのゼロ初期化バッファへ読み、書き戻し長が
 `4`（`CTLTYPE_INT`。`u32` として解釈し `usize` へ拡張）または `8`（`CTLTYPE_QUAD`。`u64`

@@ -1561,7 +1561,7 @@ echo $?   # 0: 全 N 達成 / 3: 未達または判定不能が 1 件以上 / 2:
   非空値（旧 on 腕の manifest）を検出した場合は fail-closed で再ビルドを
   要求する。
 - **バイナリ同一性検証（イシュー #1166。依存元照合は同イシューへの
-  codex-review／Cursor Bugbot 指摘で強化。bench-candle 側の検証は同イシュー
+  codex-review 指摘で強化。bench-candle 側の検証は同イシュー
   への追加 codex-review 指摘 PRRT_kwDOTuUCJc6evCpm 対応）**: `bench-fandhe`・
   `bench-candle` 双方をビルドした直後（他の `cargo` コマンドを挟まず）に、
   各 `target/release/<binary>` の sha256 と依存解決元（`cargo tree -p

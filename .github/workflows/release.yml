@@ -84,7 +84,7 @@ concurrency:
   group: crates-io-release
   cancel-in-progress: false
   # queue の既定値 single は「pending は 1 件まで・新しい dispatch が古い pending を暗黙にキャンセルして
-  # 置き換える」挙動のため、連続 dispatch したリリースが黙って落ちる（PR #906 Cursor Bugbot Medium）。
+  # 置き換える」挙動のため、連続 dispatch したリリースが黙って落ちる（PR #906 のレビュー指摘 Medium）。
   # max（最大 100 件を FIFO で待機）にする。`queue` は concurrency の正式なキー（許容値 single/max。
   # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency）で、
   # 禁止は `queue: max` + `cancel-in-progress: true` の組み合わせのみ。actionlint は未対応で

@@ -48,7 +48,7 @@ jobs:
     name: build docs-site
     # workflow_dispatch は任意ブランチから実行可能なため、push（main 限定）と
     # 同じ「本番 Pages は main の内容のみ公開する」前提を手動実行にも適用する
-    # ガード（codex-review P1・Cursor Bugbot Medium 指摘。イシュー #876）。
+    # ガード（codex-review P1 指摘。イシュー #876）。
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30

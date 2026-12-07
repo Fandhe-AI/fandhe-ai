@@ -26,7 +26,7 @@
 （「追記の経緯 2」参照）より前のバイナリでの実測**であり、この是正を
 反映した GB10 実機再実測は未実施（実行環境に CUDA 実機がないため）。
 
-> **追記の経緯（PR #1169 レビュー対応）**: codex-review・Cursor Bugbot の
+> **追記の経緯（PR #1169 レビュー対応）**: codex-review の
 > 指摘（2026-09-03）により、`large_buffer_percall_alloc_transfer_triage.rs`
 > の計測方法論に複数の不備（P1／P2 の `synchronize` 欠落・P0／P4／P5 の
 > D2H 完了前解放競合・固定合計サイズ比較の D2H 側対照欠如・P6 の事前

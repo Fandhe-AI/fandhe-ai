@@ -13,7 +13,7 @@ N を先に全走査してから次の M グループへ移る順序へ並べ替
   計測手順」節参照）のため、選択式は `usage = g * BLOCK_M + ceil_div(num_sms, g) * BLOCK_N`
   （`crates/backend-cuda/src/swizzle.rs::swizzle_group_usage` が単一の真実源）である。DeepGEMM 自体の
   N-grouping 式（`g * BLOCK_N + ceil_div(num_sms, g) * BLOCK_M`）とは軸が入れ替わる点に注意
-  （Bugbot 指摘・PR #667 レビュー是正）。DeepGEMM ではこの動的選択の考え方自体が production 経路として
+  （レビュー指摘・PR #667 レビュー是正）。DeepGEMM ではこの動的選択の考え方自体が production 経路として
   有効化されている（確信度: 高）。
 - **MLX**: MLX にも shift/mask 式の同種機構（swizzle）が存在するが、classic GEMM 経路では無効化された
   ままであり、有効時の効果は同リポジトリ内で実証されていない（確信度: 低・未実証）。
@@ -134,7 +134,7 @@ commit `cbc16e7`）。下記「4. 判断基準」の既存基準（`size ∈ {20
 以下は本 PR（#758）時点までの設計・実装経緯（イシュー #740 での一時結線・差し戻しを含む）:
 
 イシュー #740 で一度 `crates/backend-cuda/src/gemm_mma.rs::CudaMmaGemm::new`（本番既定コンストラクタ）へ
-swizzle を本番結線したが、PR #758 の codex-review／Cursor Bugbot 指摘により差し戻した。理由:
+swizzle を本番結線したが、PR #758 の codex-review 指摘により差し戻した。理由:
 
 - **§4 の採用基準を字義どおり満たしていない**: §4 は size ∈ {2048, 4096} の**両方**で中央値 TFLOPS 改善を
   要求するが、実測（§6）は 4096 のみ大幅改善（×1.5957）で 2048 は ×0.97〜1.00（未改善・中立）。「4096 大幅
@@ -144,7 +144,7 @@ swizzle を本番結線したが、PR #758 の codex-review／Cursor Bugbot 指�
 - **CI 恒久検査の入力値の誤り**: `select_swizzle_group_width` の CI 恒久検査
   （`crates/backend-cuda/src/swizzle.rs`）が使う SM 数 `28` を「GB10 実測 SM 数」として扱っていたが、
   `docs/perf/sm121-device-attributes.md` L58 の `28` は RTX 3060（sm_121 ではない）の例示ダンプであり、
-  同ドキュメント L79 のとおり GB10（sm_121）自体の SM 数は本リポでは未実測（Cursor Bugbot 指摘・PR #758）
+  同ドキュメント L79 のとおり GB10（sm_121）自体の SM 数は本リポでは未実測（レビュー指摘・PR #758）
   （当時の記述。その後 2026-08-19 実測〈イシュー #739〉・2026-08-20 ベンチ起動診断の再確認〈イシュー #777〉
   で GB10 の SM 数は 48 と実測済み。本番経路は `device.multiprocessor_count()` 実測値を動的に使うため
   本件は解消済み〈上記 §2 冒頭「採用基準の改訂」段落 (c) 参照〉）

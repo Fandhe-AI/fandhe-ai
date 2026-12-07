@@ -8,7 +8,7 @@ grad[<case>][<numel>].fold_bits= 行は全 run・before/after で完全一致す
 
 集計前に、事前登録した全セル（6 ケース × 3 形状 = 18 セル。EXPECTED_KEYS）×
 全 run（既定 5 run）× before/after の bench・grad 記録がすべて過不足なく
-揃っていることを検証する（イシュー #1583 PR #1674 codex-review・Bugbot 指摘）。
+揃っていることを検証する（イシュー #1583 PR #1674 codex-review 指摘）。
 
 従来実装（#2 世代目）は期待セル集合を計測ログ自身（1 本目の run の
 before/after bench キー和集合）から推定していたため、あるケースが

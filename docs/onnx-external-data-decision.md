@@ -656,7 +656,7 @@ Windows の std にはディレクトリハンドル起点の相対オープン�
     安全な経路解決手段も持たないため、`resolve_and_open` は常に
     `UnsupportedPlatformForSecureResolve` で拒否する（fail-closed の
     まま変更なし）。
-- **O_NONBLOCK 未指定によるハングの是正（2026-09-28・Cursor Bugbot
+- **O_NONBLOCK 未指定によるハングの是正（2026-09-28・レビューの
   High 指摘 PRRT_kwDOTuUCJc6mk6-d）**: `no_follow_open::openat_no_follow`
   は `O_NOFOLLOW` のみを指定しており、`base_dir` 配下に FIFO（named
   pipe）等の特殊ファイルが置かれていた場合、`is_file()` による種別

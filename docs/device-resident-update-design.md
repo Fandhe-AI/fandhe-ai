@@ -88,7 +88,7 @@ A08・AGENTS.md の公開 API 非破壊契約に抵触するため不採用と�
 （および `DeviceParamStore::new`／`step`／`forward_resident`／
 `predict_resident`）のすべてに `mem: &dyn MemoryOps` を**呼び出し元が
 明示的に渡す引数**として追加していた。この方式は次の 2 点で破綻する
-（Cursor Bugbot 指摘・codex-review P1 の解消。詳細は旧 §3.2a を参照して
+（レビュー指摘・codex-review P1 の解消。詳細は旧 §3.2a を参照して
 いた自己/`mem` 同一性検査ごと本節で置き換える）:
 
 1. **呼び出し元が「同じ具象値」を 2 通りの trait オブジェクトとして
@@ -116,7 +116,7 @@ pub trait BackendOps {
     // 既存メソッドは変更しない。
 
     /// この `BackendOps` 実装に対応する `MemoryOps` ビューを返す
-    /// （codex-review P1・Cursor Bugbot 指摘の解消: `mem` を呼び出し元が
+    /// （codex-review P1 指摘の解消: `mem` を呼び出し元が
     /// 独立に用意する「明示引数」方式は、self と mem が別々の trait
     /// オブジェクトになりうる構造そのものが破綻の原因だった。本メソッド
     /// は `self` から `mem` を導出する唯一の経路とすることで、
@@ -212,7 +212,7 @@ fn sgd_step_device(
 ```
 
 **旧稿が定義していた `linear_forward_resident`（Tape 非依存の resident
-推論専用メソッド）は本改訂で削除する**（codex-review P1・Cursor Bugbot
+推論専用メソッド）は本改訂で削除する**（codex-review P1
 指摘の解消。詳細は §3.3c を参照）。旧稿は「呼び出し元は 2 系統ある」と
 述べ、系統 1（Tape 非依存の resident 推論）の主要呼び出し元として
 `Sequential::predict_resident` を位置付けていたが、§3.3c の改訂により
@@ -235,7 +235,7 @@ SgdStepConfig` 等）は #935 が実装する。`tensor-core` は `autodiff` に
 （既存の依存方向: `autodiff` → `tensor-core`）ため、`SgdStepConfig` は
 `tensor-core` 側に独立定義し、`autodiff` 側が変換して渡す構成とする。
 
-**`is_first_step: bool` フィールド（Cursor Bugbot 指摘の解消）**:
+**`is_first_step: bool` フィールド（レビュー指摘の解消）**:
 `sgd.rs:1-23` のアルゴリズムは momentum 有効時、`t = 1`（その
 パラメータに対する最初の `step` 呼び出し）でのみ `b ← g`（dampening
 `τ` を適用しない）、`t ≥ 2` では `b ← μ·b + (1−τ)·g` と分岐する。
@@ -404,7 +404,7 @@ trait 自体のコンパイルには一切影響しない（§3.1 の非破壊�
 
 **旧稿にあった `self`（`BackendOps`）と `mem`（`MemoryOps`）の同一性
 検査（§3.2a・`instance_id()`／`BackendMismatch`）は本改訂で削除する**
-（Cursor Bugbot 指摘「Pointer identity rejects valid backends」「ZST
+（レビュー指摘「Pointer identity rejects valid backends」「ZST
 instance IDs are not unique」の解消）。理由: 旧稿は `mem` を「呼び出し元が
 独立に用意して渡す引数」として扱っていたため、`self` と `mem` が本当に
 同一具象値に由来するかを実行時に検証する必要があった。しかしこの検証は
@@ -483,7 +483,7 @@ forward 呼び出しごとに 1 回）と **grad の upload**（1 ステップ�
   の two-pass 検証（§3.5・#426）の主体であり、層の並び順（インデックス）
   を単一に把握している唯一のクレート内オブジェクトのため、常駐ストアの
   結線もここに集約する。
-- **層インデックス対応・型の所在（Cursor Bugbot 指摘の解消）**:
+- **層インデックス対応・型の所在（レビュー指摘の解消）**:
   `DeviceParamStore` は `autodiff::optim` に属する（§3.4）が、`Sequential`
   の実体は `facade::compat::sequential::Sequential` であり（`autodiff`
   にも同名の非推奨型 `autodiff::compat::sequential::Sequential` が残存する。
@@ -581,7 +581,7 @@ forward 呼び出しごとに 1 回）と **grad の upload**（1 ステップ�
   を `&mut` で受け取る**（`&` ではない）: §3.3b のとおり、この呼び出しが
   生成する weight/bias leaf の `NodeId` を `store` 自身の内部状態として
   書き込むため（呼び出し元がこの対応表を別途持ち回る必要をなくす。
-  Cursor Bugbot 指摘の解消。下記参照）。内部実装は既存 `forward` と
+  レビュー指摘の解消。下記参照）。内部実装は既存 `forward` と
   同じ層イテレーションだが、各 `Linear` 層について自身のホスト
   `weight`/`bias` の代わりに `register_resident_leaves` が返す
   `Var`（`store` から download・leaf 登録済み）を使う。weight/bias の
@@ -622,7 +622,7 @@ impl DeviceParamStore {
     /// `pending_grad_sources`（下記）へ書き込む（`forward_resident`
     /// 専用。§3.3a）。`&mut self` で受け取る理由: 本メソッド自身が
     /// `pending_grad_sources` を書き込む（呼び出し元の `facade` 側に
-    /// 書き込みロジックを持たせない。Cursor Bugbot 指摘の解消。下記
+    /// 書き込みロジックを持たせない。レビュー指摘の解消。下記
     /// 参照）。
     ///
     /// **`mem`/`ops` を一切受け取らない（codex-review P1 の解消）**:
@@ -688,7 +688,7 @@ impl DeviceParamStore {
   （旧稿の `linear_forward_resident`／`ops.sigmoid` 等）を一切必要と
   しない**。`facade` は `mem`／`ops`／`BackendOps`／`MemoryOps` の
   いずれにも一切触れない。
-- **NodeId の保持先は `DeviceParamStore` 自身**（Cursor Bugbot 指摘の
+- **NodeId の保持先は `DeviceParamStore` 自身**（レビュー指摘の
   解消: 呼び出し元が `Gradients::get` 用のハンドルを得られない問題）。
   上記のとおり `register_resident_leaves`（`&mut self` で `store` 自身が
   実行する。`forward_resident` から見れば `store.register_resident_
@@ -749,7 +749,7 @@ impl DeviceParamStore {
   蓄積（同一パラメータに対する複数回の forward 分の勾配を合算してから
   1 回 `step` する運用）は本設計のスコープ外とし、必要になった時点で
   別途 #935 以降で検討する（§7「スコープ外事項」へ追記する）。
-- **`pending_grad_sources` の解放経路（Medium/Cursor Bugbot 指摘の
+- **`pending_grad_sources` の解放経路（Medium/レビュー指摘の
   解消: 未消費ロックからの復旧手段がない）**: 上記の「1 回の
   `forward_resident` につき高々 1 回の `step`」契約は、`forward_resident`
   成功後に `tape.backward()` が失敗する（`autodiff` 側のエラー・panic
@@ -766,7 +766,7 @@ impl DeviceParamStore {
   impl DeviceParamStore {
       /// 未消費の `pending_grad_sources`（前回 `forward_resident` が
       /// 記録した `NodeId`／`TapeId` の一時状態）を、対応する `step`
-      /// を実行せずに破棄する（Medium/Cursor Bugbot 指摘の解消）。
+      /// を実行せずに破棄する（Medium/レビュー指摘の解消）。
       ///
       /// **安全性の根拠**: `pending_grad_sources` は `NodeId`／
       /// `TapeId` の一時的な帳簿にすぎず（§3.3b 冒頭）、
@@ -900,7 +900,7 @@ VJP 用スナップショット・勾配、の 3 種が「毎ステップ／毎 
 ### 3.3c `DeviceParamStore` 経由の resident 推論エントリ（P0 レビュー
 指摘 2 件の解消: (1) resident 推論経路が poisoned 検査を経由しない、
 (2) poisoned 検査の迂回防止をコードレビュー規律のみに依存している。
-Cursor Bugbot 指摘の解消: resident 推論が活性化関数を実行しない）
+レビュー指摘の解消: resident 推論が活性化関数を実行しない）
 
 **指摘の核心 (1)（poisoned 検査の迂回）**: 旧稿が §3.1 に置いていた
 `BackendOps::linear_forward_resident`（本改訂で削除済み。§3.1）の
@@ -930,7 +930,7 @@ resident` の有無に依存しない設計上の要請である。
 スナップショット）を得るための唯一の経路を、poisoned 検査済みスコープ
 付きクロージャ API（`with_resident_buffers`。下記）に限定し続ける。
 
-**指摘の核心 (3)（Cursor Bugbot・活性化関数の欠落・sigmoid parity）**:
+**指摘の核心 (3)（活性化関数の欠落・sigmoid parity）**:
 旧稿の `predict_resident` は `DeviceParamStore`（`autodiff::optim`。
 `Linear` 層の `weight`/`bias` のみを保持し、`Sequential` の層構成
 〈活性化層を含む〉を一切知らない型。§3.3a）の外側で、生の `BackendOps`
@@ -941,7 +941,7 @@ facade に任意の 'BackendOps' 注入経路を再導入する」）。(b) 活�
 の適用が既存 `predict`（`Var::sigmoid` → `eval::sigmoid` という
 確立された数値経路）とは別の新設 `BackendOps::sigmoid`（素朴な
 `1 / (1 + exp(-x))`）を経由するため、両者の数値表現が食い違う保証が
-なく §5.1 の parity 契約を満たすとは限らない（Cursor Bugbot 指摘
+なく §5.1 の parity 契約を満たすとは限らない（レビュー指摘
 「Sigmoid path breaks predict parity」）。
 
 **採用方針（迂回不能な構造的強制 + `forward_resident` と同一経路の
@@ -1078,7 +1078,7 @@ facade に任意の 'BackendOps' 注入経路を再導入する」）。(b) 活�
      出力は既存 `predict`（同じ `Module::forward` 経路）と**構造的に
      同一の数値計算列**になり、§5.1 の parity 契約を「テストで確認する」
      のではなく「同じコードパスを通る設計そのもの」で満たす
-     （Cursor Bugbot 指摘「Sigmoid path breaks predict parity」の解消）。
+     （レビュー指摘「Sigmoid path breaks predict parity」の解消）。
      新設した `ActivationKind`／`Module::as_activation_kind`／
      `BackendOps::sigmoid`（いずれも旧稿）はこの設計では不要になる
      ため追加しない——`Module::forward` の既存多態 dispatch がそのまま
@@ -1132,7 +1132,7 @@ buffers` が返すクロージャの中身自体は `tensor-core` に依存せ�
 `autodiff::optim::DeviceParamStore` に依存しない設計〈既存の依存方向〉
 を維持する）。
 
-### 3.3d Cross-tape `MemoryOps` の安全性（Cursor Bugbot 指摘「Cross-tape
+### 3.3d Cross-tape `MemoryOps` の安全性（レビュー指摘「Cross-tape
 MemoryOps orphans buffers」の解消）
 
 **指摘の核心**: `DeviceParamStore` は `mem` を「その時点で手元にある
@@ -1155,7 +1155,7 @@ src/memory.rs`・`crates/backend-metal/src/memory.rs`）であり、§3.2 は
 stream/context 由来）を、後続の `step`／`forward_resident`／
 `predict_resident`（別の `Tape` の `ops()` 由来、したがって潜在的に別の
 stream/context を指しうる `mem`）が操作しようとして失敗するか、誤った
-コンテキストを読む可能性がある——これが Bugbot の指摘する「バッファが
+コンテキストを読む可能性がある——これがレビューの指摘する「バッファが
 孤立する（orphan）」危険である。
 
 **解決策（実装済みの process-wide キャッシュへ経路を固定する契約として
@@ -1368,7 +1368,7 @@ stale なホスト値を「現在のパラメータ」として使う事故を�
   poisoned は「使用不可」を表すフラグであり、解放不能状態ではない）とも
   矛盾しない。
 - **`forward_resident`／`predict_resident` も poison チェック対象とする
-  （Cursor Bugbot 指摘・P0 レビュー指摘の解消）**: 旧稿は `step`／
+  （レビュー指摘・P0 レビュー指摘の解消）**: 旧稿は `step`／
   `sync_to_host` のみ poisoned 時に `BackendError` を返すと定めており、
   `Sequential::forward_resident`（§3.3a・§3.3b）が破損混在状態の
   バッファをチェックなしに読める抜け穴が残っていた。`forward_resident`
@@ -1588,7 +1588,7 @@ device` の更新式・§5.2 の FMA 契約）に集約される。
   構造的に同一の数値計算列になり（`Module::forward` の既存多態
   dispatch を経由するため）、旧稿が新設していた `ActivationKind`／
   `Module::as_activation_kind`／`BackendOps::sigmoid` はいずれも
-  実装しない（§3.3c。Cursor Bugbot 指摘「Sigmoid path breaks predict
+  実装しない（§3.3c。レビュー指摘「Sigmoid path breaks predict
   parity」の解消: 別経路を新設せず既存経路を再利用することで parity
   を構造的に保証する）。poisoned 検査の迂回不能性は
   `with_resident_buffers` の型・可視性設計（§3.3c）そのものにより

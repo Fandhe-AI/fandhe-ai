@@ -9,7 +9,7 @@
 # のみ 3 回の phase1-only 計測を実行し、各回の実行前後 uptime／プロセス
 # 確認結果・phase1_round_stats を保存する。
 #
-# PR #1459 codex-review／Cursor Bugbot 指摘の是正（イシュー #1253）:
+# PR #1459 codex-review 指摘の是正（イシュー #1253）:
 # (1) `gemm_transpose_route_ab_bench` は `required-features =
 #     ["internal-diagnostics"]`（`crates/backend-metal/Cargo.toml`）を
 #     要求するため、`--features internal-diagnostics` なしの `cargo run`
@@ -251,7 +251,7 @@ for n in 1 2 3; do
     echo "=== run${n} pre-check $(date +"%Y-%m-%dT%H:%M:%S%z") ==="
     uptime
     echo "--- GPU/build 系プロセス（cargo/rustc/python3/gemm_transpose_route_ab_bench） ---"
-    # Cursor Bugbot 指摘の是正（イシュー #1253・Medium）: comm 列は Darwin で
+    # レビュー指摘の是正（イシュー #1253・Medium）: comm 列は Darwin で
     # 15 文字に切り詰まるため gemm_transpose_route_ab_bench（29 文字）を
     # 末尾一致で検出できない。診断用ログのため comm ではなく完全なコマンド
     # ライン（command 列）を対象にする。
@@ -289,7 +289,7 @@ for n in 1 2 3; do
     other_procs=""
     other_count=0
     vanished_procs=""
-    # Cursor Bugbot 指摘の是正（イシュー #1253・Medium）: `gemm_transpose_
+    # レビュー指摘の是正（イシュー #1253・Medium）: `gemm_transpose_
     # route_ab_bench`（29 文字）は Darwin の comm が 15 文字までしか保持
     # しないため `pgrep -x`（comm 完全一致）では検出できない（wait_gate.sh
     # と同型の是正。同スクリプトのコメント参照）。当該バイナリのみ

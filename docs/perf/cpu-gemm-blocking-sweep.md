@@ -108,7 +108,7 @@ x86_64 でも実行可能な形で検証済み（**許容誤差は一切変更�
 
 `validate_block_sizes`（`gemm_blis_with_kernel_and_blocks`／`gemm_blis_parallel_with_blocks` の
 入口）が mc/kc/nc のいずれかが 0 の場合を `GemmError::ZeroBlockSize`（`crate::gemm` 側で既に
-定義済み。`step_by(0)` パニック防止。Cursor Bugbot #231 と同種のバグの gemm_blis 版再発防止）
+定義済み。`step_by(0)` パニック防止。レビュー指摘 #231 と同種のバグの gemm_blis 版再発防止）
 で早期拒否する。`gemm_blis_with_kernel_and_blocks_rejects_zero_block_size` テストで検証済み。
 
 panel 容量計算（`panel_capacity`）の乗算オーバーフローについては、検討の結果**追加の検査を

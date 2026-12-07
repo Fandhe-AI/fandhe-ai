@@ -472,7 +472,7 @@ attempt 1 が最大 3 時間の無限定待機で TIMEOUT したことを受け�
 変更していない（打ち切り理由は `orchestrate.log`・`wait_gate_attempt2.log`
 末尾に明記）。attempt 2 でも phase1-only の実測は 0 回のまま。
 
-**PR #1459 codex-review／Cursor Bugbot 指摘の是正（2026-09-09）**:
+**PR #1459 codex-review 指摘の是正（2026-09-09）**:
 両 attempt とも ゲート不通過（`gate_ok=0` 継続）で `cargo run` ループへ
 到達しなかったため、本記録の実測値・TIMEOUT 判定そのものへの影響はない
 が、`orchestrate.sh`／`wait_gate.sh` 自体に将来の再試行を壊す 2 件の
@@ -1048,7 +1048,7 @@ all_within_gate=false`（512 の spread は 4.4 と極端——`round_tflops` �
   本計測ログ（`env_guard_result=`／`phase1_round_stats`／
   `phase1_summary`／phase 2 セル行／`verdict=`）から Markdown 表を生成
   する集計スクリプト（`--self-test` で判定ロジックを検証済み）。
-  PR #1462 codex-review／Bugbot 指摘を受けて是正済み: (1) 外側ゲートの
+  PR #1462 codex-review 指摘を受けて是正済み: (1) 外側ゲートの
   `gate.log` が見つからない attempt（本イシューの実測はまさにこれに
   該当。`1267-orchestrate.sh` を未経由）を証拠なく「外側ゲート:
   通過（PASSED）」と表示していたのを、`gate.log` の実際の
@@ -1081,7 +1081,7 @@ all_within_gate=false`（512 の spread は 4.4 と極端——`round_tflops` �
   attempt 2 を開始しているため、attempt 2 の開始時点の load average は
   `1267-attempt2-monitor.log` 先頭行〈08:37:09 JST load1=2.03〉で代替
   参照できる）。`1267-DONE_ATTEMPT{1,2}` は PR #1462 codex-review 指摘
-  （Bugbot が指摘した `1267-orchestrate.sh` の pgrep ベース BREACH
+  （レビューが指摘した `1267-orchestrate.sh` の pgrep ベース BREACH
   分類器の `breach=` フィールドと同じキー名を、本イシューの実測では
   未使用のその分類器の判定結果であるかのように `breach=0` と記載して
   いた点が「load average 明白超過の run を breach=0 と記録している」

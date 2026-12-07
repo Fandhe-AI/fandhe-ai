@@ -76,7 +76,7 @@ jobs:
           - 'single quoted: also with colon'
 
   # ブロックシーケンス項目が `-` 単独行（末尾が改行）＋インデントされた
-  # ネストマッピングという形。Cursor Bugbot 指摘 876ad41b-460f-4686-8abc-
+  # ネストマッピングという形。レビュー指摘 876ad41b-460f-4686-8abc-
   # 0706148f93e4（PR #626）: parse_sequence_item が `-` 単独行を無条件に
   # null item とみなし parse_optional_nested_block を呼ばずに return して
   # いたため、`- ` 空白付き＋改行（同義のはずの表記）とは非対称に、この形の

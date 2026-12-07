@@ -63,7 +63,7 @@ Metal GEMM が実測（`docs/perf/metal-gemm-dynamic-tile.md`・#381 実測）�
 比例して増えるため、2 点間の傾きを「転送レート」として `k = size` まで外挿すると staged カーネルとは無関係
 な演算時間を転送時間の名目で拡大して差し引くことになる。結果として `kernel_ms_approx` がゼロに近づき
 （ときに負になり `max(0.0)` 後の除算で `inf` が出力される）、`tflops_approx`・`eff_bw_gbs_approx` の基礎が
-成立しなかった（イシュー #487 PR #649 への cursor[bot]・codex-review・Cursor Bugbot の各指摘。review id
+成立しなかった（イシュー #487 PR #649 への cursor[bot]・codex-review の各指摘。review id
 4943646199 ほか）。
 
 GPU timestamp 直接採取または演算を伴わない同量転送のみの対照経路はいずれもクレート内部（`pipeline.rs` 等）

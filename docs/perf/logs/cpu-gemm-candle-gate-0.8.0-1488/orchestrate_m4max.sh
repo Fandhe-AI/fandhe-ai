@@ -12,7 +12,7 @@ set -u
 LOG="${LOG:-$(pwd)/../../../docs/perf/logs/cpu-gemm-candle-gate-0.8.0-1488}"
 # 新規の再計測ディレクトリ（§24.10 の設計どおり stamp ごと新しい LOG で実行する）
 # を作成し、解決に失敗した場合は空の LOG で `/` 直下へ書き込まないよう即終了する
-# （PR #1506 Cursor Bugbot 指摘 PRRT_kwDOTuUCJc6g7bsn 対応）。
+# （PR #1506 のレビュー指摘 PRRT_kwDOTuUCJc6g7bsn 対応）。
 mkdir -p "$LOG" || { echo "orchestrate_m4max: cannot create LOG dir '$LOG'" >&2; exit 1; }
 LOG=$(cd "$LOG" && pwd) || { echo "orchestrate_m4max: cannot resolve LOG dir" >&2; exit 1; }
 if [ -z "$LOG" ] || [ "$LOG" = "/" ]; then
@@ -34,7 +34,7 @@ rm -f "$LOG/ALL_DONE_m4max.marker" "$LOG/MEASUREMENT_FAILED_m4max.marker" "$LOG/
 #     判定する）として修正したもの。真に独立した再計測をやり直す場合は、
 #     このスタンプファイルごと新しい LOG ディレクトリで実行すること（同一
 #     ディレクトリでの暗黙リセットを禁止する設計）。 ---
-# --- 追加是正（PR #1506 codex-review・Cursor Bugbot 指摘対応。スレッド
+# --- 追加是正（PR #1506 codex-review 指摘対応。スレッド
 #     PRRT_kwDOTuUCJc6g6tbf〈累積試行数〉・PRRT_kwDOTuUCJc6g6tbc〈待機後の
 #     期限再確認〉・PRRT_kwDOTuUCJc6g6vMQ〈確認間隔の短縮禁止〉・
 #     PRRT_kwDOTuUCJc6g7Kcp〈状態の fail-closed 読み書き〉・

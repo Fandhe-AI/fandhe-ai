@@ -243,7 +243,7 @@ kernel void gemm_naive(
 // （PoC 原文）ではなく `fma()` を明示する（CPU 参照実装 `f32::mul_add`
 // との丸め方針統一。PoC-v2-5 実測確認済み）。
 //
-// バッファオフセットの 64-bit 化（PR #246 Bugbot 指摘対応）: `row * k`・
+// バッファオフセットの 64-bit 化（PR #246 のレビュー指摘対応）: `row * k`・
 // `b_row * n`・`row * n` は `dims.m`/`n`/`k` が個々に `u32::MAX` 未満でも
 // 積が `u32::MAX` を超えうる（例: m=n=k=100000 は各次元は収まるが
 // `row * n` は最大 約 1.0e10 で 32-bit `uint` 溢れによりオフセットが
@@ -440,7 +440,7 @@ kernel void gemm_tiled_bias_act(
 // 防御的チェックだが、将来 dispatch 側の grid 計算に誤りがあっても
 // 未確保領域への書き込みを起こさないための境界検査として維持する）。
 //
-// バッファオフセットの 64-bit 化（PR #246 Bugbot 指摘対応）: `row0 * dims.k`・
+// バッファオフセットの 64-bit 化（PR #246 のレビュー指摘対応）: `row0 * dims.k`・
 // `p0 * dims.n`・`row0 * dims.n` は `dims.m`/`n`/`k` が個々に `u32::MAX`
 // 未満でも積が `u32::MAX` を超えうる（tiled 段と同じ懸念。上記コメント
 // 参照）。`row0`/`col0`/`p0` を `size_t`（64-bit）へ昇格してから乗算し、
@@ -525,7 +525,7 @@ typedef simdgroup_float8x8 ACC_T; // アキュムレータ型（f32 累算。#38
 // 省略しない方針（REQ-8）に従い明示的に残す（`gemm_simdgroup` 冒頭コメント
 // と同じ判断）。
 //
-// バッファオフセットの 64-bit 化: `gemm_simdgroup`（PR #246 Bugbot 指摘
+// バッファオフセットの 64-bit 化: `gemm_simdgroup`（PR #246 のレビュー指摘
 // 対応）と同じ理由で `row0`/`col0`/`p0` を `size_t` へ昇格してから乗算する
 // （`u32::MAX` 超の有効な行列サイズでもポインタオフセットが溢れないように
 // する）。
@@ -2103,7 +2103,7 @@ kernel void gemm_simdgroup_tiled(
 // 行/列ガード＋0 埋めタイル・エピローグ書き戻し時の要素単位 in-bounds
 // 判定を、f32 版 `gemm_simdgroup_tiled`・`gemm_simdgroup_f16` と同じ設計で
 // 維持する。バッファオフセットは `size_t` へ昇格してから乗算する
-// （PR #246 Bugbot 指摘の系譜。両カーネルの既存コメント参照）。
+// （PR #246 のレビュー指摘の系譜。両カーネルの既存コメント参照）。
 //
 // **数値契約**: `dims` は呼び出し元が `pad8` で 8 の倍数へ揃えた実効次元
 // （`gemm_simdgroup_tiled` と同じ契約）。累算は f32・K 昇順で、CPU 参照
@@ -2425,7 +2425,7 @@ kernel void gemm_simdgroup_tiled_f16(
 // 協調ロードの group/elem in-bounds 判定＋0 埋め・エピローグの要素単位
 // 境界チェックを、f32 版 `gemm_simdgroup_tiled`・`gemm_simdgroup_tiled_f16`
 // と同じ設計で維持する。バッファオフセットは `size_t` へ昇格してから
-// 乗算する（PR #246 Bugbot 指摘の系譜。両カーネルの既存コメント参照）。
+// 乗算する（PR #246 のレビュー指摘の系譜。両カーネルの既存コメント参照）。
 //
 // **数値契約**: `dims` は呼び出し元が `pad8` で 8 の倍数へ揃えた実効次元
 // （`gemm_simdgroup_tiled` と同じ契約）。入力 f32 を half（RTE）へ丸めて

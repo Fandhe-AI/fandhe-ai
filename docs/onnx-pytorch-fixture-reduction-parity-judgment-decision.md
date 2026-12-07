@@ -142,5 +142,5 @@ baseline を CI（GitHub ホステッド `ubuntu-latest`・x86_64）・ローカ
 - イシュー #2329（親 #2185）
 - PR #2343（codex-review 指摘: レビュースレッド
   `PRRT_kwDOTuUCJc6mhmHL`・`PRRT_kwDOTuUCJc6mhpBB`・`PRRT_kwDOTuUCJc6mh384`。
-  Cursor Bugbot: `PRRT_kwDOTuUCJc6mh4GY`）
+  ほかのレビュー: `PRRT_kwDOTuUCJc6mh4GY`）
 - 2026-09-28 ユーザー承認: 本 doc §3 の併用方式

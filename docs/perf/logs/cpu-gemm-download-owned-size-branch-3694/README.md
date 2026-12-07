@@ -24,7 +24,7 @@ GB10（専有機体）と Mac mini の各 3 系列（系列間 31 分以上・hw
 | `judge-3694.md` | 判定器の出力（手で書き換えない） |
 | `rev-stamp-verification-3694.md` | 腕の同定記録（木・指紋・バイナリ・規則 sha・系列の時刻と順・使わなかった系列） |
 | `arms/{gb10,macmini}-arms.txt` | `build_ab_arms.sh` の出力（腕の rev-stamp・バイナリの sha256） |
-| `gb10/s{1..3}`・`macmini/s{1..3}` | マスク済みの生ログ（各系列の `<機体>.tar.gz`〈`<機体>/` 配下の診断・bench・`small/` をまとめたもの〉と `steps.log`・GB10 は poller・`excl_status.txt`）。`<機体>/` は 1 系列 180 ファイル前後あり、PR が Cursor Bugbot の上限を超えたため系列ごとに tar.gz にした（中身は変えていない） |
+| `gb10/s{1..3}`・`macmini/s{1..3}` | マスク済みの生ログ（各系列の `<機体>.tar.gz`〈`<機体>/` 配下の診断・bench・`small/` をまとめたもの〉と `steps.log`・GB10 は poller・`excl_status.txt`）。`<機体>/` は 1 系列 180 ファイル前後あり、PR が自動レビューの上限を超えたため系列ごとに tar.gz にした（中身は変えていない） |
 
 小 N（64・128）の記録セル用に `crates/facade/tests/cpu_gemm_resident_reuse_diag.rs` へ `cpu_gemm_resident_reuse_phases_small_n`（`#[ignore]`）を足してある。既存の関数・反復数は変えていない。
 

@@ -118,7 +118,7 @@ def render(path_a, path_b, band, device="metal"):
         if res_a.get("status") != "ok" or res_b.get("status") != "ok":
             reason_a = res_a.get("reason", "")
             reason_b = res_b.get("reason", "")
-            # ヘッダ・区切り行と同じ 9 列に揃える（Cursor Bugbot 指摘）。
+            # ヘッダ・区切り行と同じ 9 列に揃える（レビュー指摘）。
             # A中央値/B中央値/B-A/分類/candle-A/candle-B/§16参照値 の 7 列を
             # 「-」で埋め、最終列（§16比）に理由をまとめて 1 列で収める。
             # 独立の列を追加すると `|` 区切り数がヘッダとずれ、fail-closed
@@ -285,7 +285,7 @@ def _self_test():
 
     # ケース 5: 判定不能サイズ（一部 N のレコードが欠落）を含む出力の
     # 各行が、ヘッダ・区切り行と同じ `|` 区切り列数であることを機械検査
-    # する（Cursor Bugbot 指摘。`res_a`/`res_b` の `status != "ok"` 行に
+    # する（レビュー指摘。`res_a`/`res_b` の `status != "ok"` 行に
     # 独立列を追加すると表が崩れ、fail-closed の理由が表の外へ出てしまう
     # ため、テーブル整形自体を自己検証する）。size=1024 のみデータを持ち
     # size=2048/4096 は `evaluate_size` が自然に "undeterminable" を返す

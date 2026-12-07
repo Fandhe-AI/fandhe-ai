@@ -78,7 +78,7 @@ while :; do
   # GPU/build 系プロセス（cargo・rustc・python3、および対象バイナリ直接起動
   # gemm_transpose_route_ab_bench）を他セッション並走の代理指標として数える。
   #
-  # PR #1459 Cursor Bugbot 指摘の是正（イシュー #1253・Medium）:
+  # PR #1459 のレビュー指摘の是正（イシュー #1253・Medium）:
   # `gemm_transpose_route_ab_bench`（29 文字）は Darwin の comm（プロセス名）
   # 表示が 15 文字までしか保持しないため、`pgrep -x` の完全一致（comm 照合）
   # では検出できない（他セッションが本バイナリを直接起動した場合に排他

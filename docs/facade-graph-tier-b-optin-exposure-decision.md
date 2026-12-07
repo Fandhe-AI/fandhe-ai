@@ -67,7 +67,7 @@
 時系列（出典のまま。言い換えない）:
 
 1. #2085 追補（`docs/autodiff-graph-optimization-scope-decision.md`・`docs/perf/gpu-elementwise-fusion-b1.md`）は、新規 `unsafe` 4 か所を「本 PR のユーザー承認事項 (3)」として列挙しているのみで、取得の記録はない
-2. PR #2232 のレビュー投稿は Codex 自動レビューと Cursor Bugbot のみ。Codex は「unsafe の根拠」を確認対象に挙げ P0/P1 なしとしたが、自動レビューであり security-auditor の監査記録でも所有者の承認でもない。#2085 のコメントは 0 件
+2. PR #2232 のレビュー投稿は Codex 自動レビューともう 1 つの自動レビューのみ。Codex は「unsafe の根拠」を確認対象に挙げ P0/P1 なしとしたが、自動レビューであり security-auditor の監査記録でも所有者の承認でもない。#2085 のコメントは 0 件
 3. #2615 の 2026-10-07 コメントは分岐 (i) を承認し、「§7 項 3 の区分 B（新規 `unsafe` FFI を含む実装の着手）は承認していません」と明記
 4. 2026-10-11 の D-A（`compat-api-scope.md` §5 末尾の適用記録〈#3020〉）の generate 系の行は #3114 を各 issue の決定記録を正とすると述べるのみで、`unsafe` への言及はない。同記録の D-C 注記は新しい `unsafe` は個別に確認を得るとする
 5. `docs/` で `launch_nary`／`encode_nary_dispatch` を検索してもヒットは 1 の 2 ファイルのみ。security-auditor の監査記録は見当たらない

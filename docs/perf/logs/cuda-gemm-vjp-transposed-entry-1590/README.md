@@ -92,7 +92,7 @@ exact` 等、#1214 当時になかった新しいフラグに対応するため�
 | パス | 内容 |
 |------|------|
 | `orchestrate.sh` | 専有ゲート → `run_ab_vjp_transposed_cuda.sh` の実行ラッパー（`--dry-run` あり） |
-| `run_ignored_tests.sh` | R1（対象 `#[ignore]` テスト群）を HEAD（`REPO_ROOT`）で個別プロセス実行しログを保存する。`AUX_TREE=<after ツリー絶対パス>` を指定すると §3.2 正式補助 A/B（`gemm_transposed_perf` 5 起動）も **after ツリー内で** 続けて実行する（未指定時は aux-ab/ をスキップし fail-closed。PR #1812 Cursor Bugbot 指摘: R1 の一部は post-#1214 API 依存のため HEAD 限定・aux はコンタミ防止のため after ツリー限定で、両者を同一 `REPO_ROOT` に一本化できない） |
+| `run_ignored_tests.sh` | R1（対象 `#[ignore]` テスト群）を HEAD（`REPO_ROOT`）で個別プロセス実行しログを保存する。`AUX_TREE=<after ツリー絶対パス>` を指定すると §3.2 正式補助 A/B（`gemm_transposed_perf` 5 起動）も **after ツリー内で** 続けて実行する（未指定時は aux-ab/ をスキップし fail-closed。PR #1812 のレビュー指摘: R1 の一部は post-#1214 API 依存のため HEAD 限定・aux はコンタミ防止のため after ツリー限定で、両者を同一 `REPO_ROOT` に一本化できない） |
 | `aggregate_aux_ab.py` | `gemm_transposed_perf` の 5 プロセス起動ログから形状ごとの speedup 中央値表を生成する（`--self-test` あり） |
 | `env_info.txt` | 実行環境・sha・バイナリ sha256・判定結果（2026-09-16 実測済み） |
 | `ab/` | `run_ab_vjp_transposed_cuda.sh` の出力回収先（JSONL・compare md・sha・tree・uptime・skipped。2026-09-16 実測済み） |
