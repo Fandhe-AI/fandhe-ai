@@ -19,7 +19,7 @@ te_kernel_gpu_ab_vs_production_select` が各プロセス起動
    性能 A/B 非実施。R2/R3 FAIL は機構契約の不成立として記録し、性能 A/B は
    実施しても総合判定は undetermined）。`--gate-dir` を渡さない場合・
    ゲートログから前提充足を確認できない場合は、N ごとの表は参考情報として
-   出力するが総合判定は必ず undetermined とする（codex-review・Cursor
+   出力するが総合判定は必ず undetermined とする（codex-review・
    レビュー指摘。イシュー #1694 PR レビュー是正）。
 2. 正しさ（REQ-2）: `gemm_te_diag_tests.rs` 内の `assert_parity` が
    fail-closed に検証済み（本スクリプトは追加の正しさ判定を行わない）。
