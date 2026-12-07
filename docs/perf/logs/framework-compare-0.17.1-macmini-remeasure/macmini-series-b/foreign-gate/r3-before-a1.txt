@@ -1,0 +1,10 @@
+CLEAN before 2026-12-07T13:40:13Z
+criteria cpu>=25.0 gpu>=10x2of5 names=wgpu,python,cargo,rustc,xctrace,torch,bench,caffeinate caffeinate excl=self+ancestors+descendants+pid0,1
+gpu_device_utilization 0 0 0 0 0
+processes_scanned 681
+max_pcpu_non_excluded 4.0
+top pid=596 uid=0 pcpu=4.0 name=bluetoothd
+top pid=1013 uid=501 pcpu=2.7 name=sharingd
+top pid=1035 uid=268 pcpu=1.6 name=nearbyd
+top pid=958 uid=501 pcpu=1.5 name=rapportd
+top pid=606 uid=0 pcpu=1.0 name=cfprefsd

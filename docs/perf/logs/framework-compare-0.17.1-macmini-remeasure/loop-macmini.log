@@ -1,0 +1,12 @@
+Using Python 3.12.15 environment at: work/venv4168.noindex/venv-torch
+venv-preflight: torch identical（0.15.0 の収録 freeze と byte 一致）
+Using Python 3.12.15 environment at: work/venv4168.noindex/venv-tf
+venv-preflight: tf identical（0.15.0 の収録 freeze と byte 一致）
+run1: done. rows=48 pyrows=32 skipped=4 2026-12-07T13:38:41Z
+run2: done. rows=48 pyrows=32 skipped=4 2026-12-07T13:40:05Z
+run3: done. rows=48 pyrows=32 skipped=4 2026-12-07T13:41:29Z
+run4: done. rows=48 pyrows=32 skipped=4 2026-12-07T13:43:27Z
+run5: done. rows=48 pyrows=32 skipped=4 2026-12-07T13:45:25Z
+ALL-DONE completed=5/5
+series rc=0 2026-12-07T13:45:33Z
+lock released 2026-12-07T13:45:33Z

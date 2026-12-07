@@ -1,0 +1,33 @@
+2026-12-07T13:37:17Z
+Apple M4
+10
+4
+6
+17179869184
+Darwin 27.0.0 arm64
+27.0.1
+26A434
+{ 1.29 1.45 2.09 }
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+Now drawing from 'AC Power'
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+binary: rustc
+commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a
+commit-date: 2026-11-09
+host: aarch64-apple-darwin
+release: 1.100.0
+LLVM version: 23.1.5
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+Python 3.12.15
+Python 3.12.15
+rev_stamp=96ac014a10d078ddc8a83d2458057105729faa63
+arm_re_count=1
+bench_py_sha256=9fd2c08f37d66b5bb41ececab8a5b3daaa36b55609770502ed3b35ae2ce2409b
+foreign_job_gate_sha256=d8cf0fd60693be5ed16e2d0947e8a5a5a5c1918999eeb61dd635d9dbd7a91e04
+ab_foreign_gate_sha256=b7ae69bc4b32fa63887867822b97e1eeb9e900ed1a51a81053b231e8ff10f975
+env_guard_checked_at=2026-12-07T13:37:17Z
+fandhe_ai_env=none
+rayon_num_threads_env=none
+CARGO_TARGET_DIR=unset
