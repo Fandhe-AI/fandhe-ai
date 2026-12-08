@@ -27,6 +27,6 @@ MLX: 既存環境で `python3 -I -c 'import mlx'` が通るかだけを確かめ
 実施記録（計測後に追記。上の手順からの差分）:
 - 観測負荷の切り分けのため、Thread Activity なしの Metal System Trace（plain/）を主データにした。run_gpu_trace_c3_4972.sh の C3_NO_THREAD_ACTIVITY=1 で記録。層 0 は add fill fill add を 3 ラウンド、層 A・層 d は add fill fill add add fill。Thread Activity 付き（ta/）は層 0 のみ残し、補助データ（Blocked の裏づけ）にだけ使う。
 - Thread Activity 付きは trace がデータを落とす（intact step が 40 のうち 18〜30）ため、step 数一致の規則は plain にだけ適用した（50／50）。周期が jsonl と 5% を超えて外れた ta の 1 run（L0-add-r3-a）は集計から除いた。
-- 記録中に xctrace の一時ファイル（数 GB／run）で Mac mini のディスクが満杯になり、層 d・fill の 1 run が失敗した。自分の記録が残した一時ファイルと自分の展開先の target だけを消して再実行した。記録スクリプトは以後、自分の記録以降に作られた instruments*.ktrace を消す。
+- 記録中に xctrace の一時ファイル（数 GB／run）で Mac mini のディスクが満杯になり、層 d・fill の 1 run が失敗した。自分の記録が残した一時ファイルと自分の展開先の target だけを消して再実行した。記録スクリプトは以後、記録ごとの専用 TMPDIR（mktemp -d）を xctrace に渡し、終了時にそのディレクトリごと消す。
 - 匿名化: 保存データ（*.tsv.gz・*.jsonl・*.log・env_info.txt）に対し、ユーザー名・ホスト名・コンピュータ名・ホーム配下の絶対パスの grep・zgrep が 0 件であることを確認した。.trace バンドルはすべて削除済み。
 - MLX: import mlx は ModuleNotFoundError。何も導入せず、並べていない。

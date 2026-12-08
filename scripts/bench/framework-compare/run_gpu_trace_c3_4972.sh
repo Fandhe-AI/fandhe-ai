@@ -32,7 +32,11 @@ case "$STEPS$WARMUP" in *[!0-9]*|"") echo "bad steps" >&2; exit 2 ;; esac
 DEV=/Applications/Xcode.app/Contents/Developer
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 RUN="$OUT/$LABEL"
-mkdir -p "$RUN"
+# RUN は新規ディレクトリとして排他的に作る（既存パス・シンボリックリンクは trap 登録前に拒否し、
+# 今回作っていないデータを EXIT trap が消さないようにする）。
+if [[ -e "$RUN" || -L "$RUN" ]]; then echo "run dir already exists: $RUN" >&2; exit 2; fi
+mkdir -p "$OUT"
+mkdir "$RUN"
 TRACE="$RUN/rec.trace"
 # xctrace は記録のたびに数 GB の instruments*.ktrace を TMPDIR へ残すため、この記録専用の一時ディレクトリを
 # TMPDIR として渡し、成否を問わず丸ごと消す（ほかの Instruments 記録の一時ファイルには触れない）。
