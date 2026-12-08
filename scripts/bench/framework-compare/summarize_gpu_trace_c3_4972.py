@@ -212,7 +212,7 @@ def step_metrics(cbs, main, steps, next_start_of_last, lo_step):
         res.append({"sums": sums, "wall": wall, "busy": busy, "idle": idle, "blocked": blk,
                     "blocked_gpu_busy": blk_busy, "blocked_gpu_idle": blk_idle,
                     "running_gpu_idle": run_idle, "blocked_idle_notify": blk_post,
-                    "blocked_idle_prestart": blk_pre, "n_cb": b - a, "pos": pos})
+                    "blocked_idle_prestart": blk_pre, "n_cb": b - a, "pos": pos, "span": (a, b)})
     return res
 
 

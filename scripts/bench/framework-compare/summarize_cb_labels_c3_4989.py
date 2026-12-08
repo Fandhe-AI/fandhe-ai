@@ -31,6 +31,7 @@ EXPECTED = {
 REL_TOL = 1e-3
 ABS_TOL = 1e-5
 WALL_DIFF_MAX = 0.05
+MIN_ROUNDS = 3
 RUN_RE = re.compile(r"^(add|fill)-([AB])-r(\d+)-([ab])$")
 
 
@@ -74,15 +75,18 @@ def load_labels(run):
 
 
 def step_label_columns(run, warmup, mode):
-    """warmup を除く、cb 数が期待列と一致する step のラベル列の一覧。"""
-    cbs, _, _ = B.load_run(run)
+    """warmup を除く intact step（checks・ab と同じ step_metrics・intact）のうち、cb 数が期待列と一致するもののラベル列の一覧。"""
+    cbs, main, _ = B.load_run(run)
     labs = load_labels(run)
     if len(labs) != len(cbs):
         raise ValueError("label rows differ from cb rows: " + run)
-    steps, _ = B.segment_steps(cbs)
+    steps, tail_start = B.segment_steps(cbs)
+    nxt = cbs[tail_start][0] if tail_start < len(cbs) else None
+    m_all = B.step_metrics(cbs, main, steps, nxt, warmup)
     n = len(EXPECTED[mode])
     out = []
-    for a, b in steps[warmup:]:
+    for x in (B.intact(m_all) if m_all else []):
+        a, b = x["span"]
         if b - a == n:
             out.append([labs[i][1] for i in range(a, b)])
     return out
@@ -152,13 +156,36 @@ def cmd_checks(runs, warmup):
     return 1 if bad or not same else 0
 
 
+def check_design(runs):
+    """PROCEDURE.txt の構成（各 mode で ABBA・round ごとに A の a／b と B の a／b が 1 本ずつ・round 3 以上）を検証する。満たさなければ判定を中止する。"""
+    seen = collections.defaultdict(set)
+    for r in runs:
+        name = os.path.basename(r.rstrip("/"))
+        mt = RUN_RE.match(name)
+        if not mt:
+            raise SystemExit("bad run name: " + r)
+        key = (mt.group(1), mt.group(2), int(mt.group(3)), mt.group(4))
+        if key[1:] in {k[1:] for k in seen[key[0]]}:
+            raise SystemExit("duplicate run: " + name)
+        seen[key[0]].add(key)
+    if not seen:
+        raise SystemExit("no runs")
+    for mode, keys in sorted(seen.items()):
+        rounds = {k[2] for k in keys}
+        if len(rounds) < MIN_ROUNDS:
+            raise SystemExit("%s: round が %d 個（%d 以上が必要）" % (mode, len(rounds), MIN_ROUNDS))
+        for rnd in rounds:
+            have = {(k[1], k[3]) for k in keys if k[2] == rnd}
+            if have != {(a, s) for a in "AB" for s in "ab"}:
+                raise SystemExit("%s round %d: A/B の a/b が揃っていない: %s" % (mode, rnd, sorted(have)))
+
+
 def judge(runs, warmup):
     """mode ごと・指標ごとの (D, S, 収まる, round 符号) の一覧。"""
     vals = collections.defaultdict(lambda: collections.defaultdict(list))
+    check_design(runs)
     for r in runs:
-        mt = RUN_RE.match(os.path.basename(r))
-        if not mt:
-            raise ValueError("bad run name: " + r)
+        mt = RUN_RE.match(os.path.basename(r.rstrip("/")))
         mode, arm, rnd = mt.group(1), mt.group(2), int(mt.group(3))
         s = B.summarize_run(r, warmup)
         for k in ("wall", "busy"):

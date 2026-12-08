@@ -11,7 +11,7 @@
 4        | conv1d k=5 の順伝播                   | im2col_resident          | 可
 5        | 融合 relu+add+max（k=5）              | dispatch_sync            | 可
 6        | conv1d k=7 の順伝播                   | im2col_resident          | 可
-7        | 融合 relu+add+max（k=7）              | dispatch_sync            | 可
+7        | 融合 relu+add+max（k=7）              | dispatch_sync            | 不可（直後の dropout と同ラベルが連続する。7〜10 の順序）
 8        | dropout の乗算                        | dispatch_sync            | 不可（7〜10 が連続して同ラベル。8・9・10 の順序）
 9        | linear の順伝播 gemm                  | dispatch_sync            | 不可（同上）
 10       | バイアス加算                          | dispatch_sync            | 不可（同上）
