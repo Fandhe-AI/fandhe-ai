@@ -75,7 +75,7 @@ def med(xs):
 
 def run_steps(run, warmup, mode, labeled):
     """intact step の dict 列。cb 数が mode の期待列と違う・intact が少ない・ラベルが不一致のときは失敗する。"""
-    for fn in ("cb.tsv.gz", "cb_labels.tsv.gz", "example.jsonl"):
+    for fn in ("cb.tsv.gz", "cb_labels.tsv.gz", "main_state.tsv.gz", "example.jsonl"):
         p = os.path.join(run, fn)
         if os.path.exists(p):
             check_size(p)
