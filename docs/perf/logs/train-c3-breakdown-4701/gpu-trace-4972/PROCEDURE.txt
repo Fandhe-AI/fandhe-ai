@@ -1,0 +1,32 @@
+C3 学習 1 step の Metal の GPU 計算と完了待ちの内訳（イシュー #4972）の手順。計測前に固定する。
+基本の規則は docs/perf/logs/train-c3-breakdown-4701/remeasure-4971/PROCEDURE.txt（#4971）に従い、差分だけを書く。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節は §22 のため §23 を足す。
+
+リビジョン: ca51ffb55（origin/main。#4963〜#4967・#4970・#4975・#4977〜#4980 が入った後）。git archive を Mac mini へ送り release build。
+機体・条件: Apple M4（Mac mini）・T=135・batch 64・warmup 10・計測 40 step。M5・M4 Max・CUDA は測らない。
+
+関門（最初に実施。結果は env/ に保存）:
+- 素の `xcrun xctrace version` は失敗する（xcode-select が Command Line Tools を指すため）。
+- `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` をコマンドごとの環境変数で渡すと 27.0 が使える。xcode-select・sudo・ライセンス受諾・DevToolsSecurity は変更しない。Xcode は既設で新規導入はしない。
+- version だけでは関門にせず、短い本番の記録（Metal System Trace + Thread Activity）で record と export が通り、GPU 区間の表が行を持つことを確かめる。通った（env/xctrace_probe.txt）。
+
+記録:
+- 道具: scripts/bench/framework-compare/run_gpu_trace_c3_4972.sh（record・export・匿名化・trace 削除）。テンプレートは Metal System Trace に Thread Activity を足す（メインスレッドの Blocked／Running を厳密な区間で得るため）。Time Profiler は足さない。
+- 表: metal-application-command-buffer-submissions・metal-gpu-intervals・metal-command-buffer-completed・thread-state。
+- 対象と順序（ABBA 風に熱のずれを打ち消す）: 層 0 は add fill fill add を 3 ラウンド（12 本）。層 A・層 d は add fill fill add add fill（各 add 3・fill 3）。トレースなしの層 0 を add・fill で各 1 回（観測負荷の比）。
+- 各記録の前後に ps_gate_c3_4833.sh（窓 10 秒）を通し gate_outer.log に残す。当たれば中断。他のジョブは止めず kill しない。後片付けは自分の展開先と .trace だけ。
+- 記録前に Spotlight（mds_stores・mdworker_shared）の落ち着きを ps -axo の名前一致で確かめる（pgrep -f は使わない）。
+
+step の区切り: GPU 時間 30 µs 未満のコマンドバッファが 3 個以上連続する区間の直後を step の先頭とする（規則は事前固定）。見つけた完結 step 数が warmup+steps と一致すること、step の周期の中央値が同じ run の jsonl の step_us_median と 5% 以内で一致することを確かめる。外れたら中断し数値を載せない。
+集計: scripts/bench/framework-compare/summarize_gpu_trace_c3_4972.py。値は step ごとに出して中央値（run 内）→ run 間の中央値。
+中断条件: ssh 不達・ps ゲートの発火・step 数不一致・周期 5% 超の差・hard 条件（all_finite・pad_row_zero）不成立・export が 0 行。
+匿名化: ユーザー名・ホスト名・コンピュータ名・ホーム配下の絶対パスを伏せ、保存データに grep・zgrep で 0 件を確かめる。.trace は消し、コミットしない。
+MLX: 既存環境で `python3 -I -c 'import mlx'` が通るかだけを確かめる。何も導入しない。
+範囲外: ライブラリ・example の変更、起票、conv 逆伝播の入力の送り。
+
+実施記録（計測後に追記。上の手順からの差分）:
+- 観測負荷の切り分けのため、Thread Activity なしの Metal System Trace（plain/）を主データにした。run_gpu_trace_c3_4972.sh の C3_NO_THREAD_ACTIVITY=1 で記録。層 0 は add fill fill add を 3 ラウンド、層 A・層 d は add fill fill add add fill。Thread Activity 付き（ta/）は層 0 のみ残し、補助データ（Blocked の裏づけ）にだけ使う。
+- Thread Activity 付きは trace がデータを落とす（intact step が 40 のうち 18〜30）ため、step 数一致の規則は plain にだけ適用した（50／50）。周期が jsonl と 5% を超えて外れた ta の 1 run（L0-add-r3-a）は集計から除いた。
+- 記録中に xctrace の一時ファイル（数 GB／run）で Mac mini のディスクが満杯になり、層 d・fill の 1 run が失敗した。自分の記録が残した一時ファイルと自分の展開先の target だけを消して再実行した。記録スクリプトは以後、記録ごとの専用 TMPDIR（mktemp -d）を xctrace に渡し、終了時にそのディレクトリごと消す。
+- 匿名化: 保存データ（*.tsv.gz・*.jsonl・*.log・env_info.txt）に対し、ユーザー名・ホスト名・コンピュータ名・ホーム配下の絶対パスの grep・zgrep が 0 件であることを確認した。.trace バンドルはすべて削除済み。
+- MLX: import mlx は ModuleNotFoundError。何も導入せず、並べていない。
