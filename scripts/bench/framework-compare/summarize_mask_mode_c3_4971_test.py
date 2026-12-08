@@ -48,12 +48,20 @@ def write(root, name, dev, layer, rounds, rows_fn):
                 f.write(json.dumps(row) + "\n")
 
 
+def sections(relu_mask_max=10000.0, drop=()):
+    sec = {n: 1000.0 for n in s.LAYER_A_SECTIONS + s.CONV_SECTIONS}
+    sec["fwd_relu_mask_max"] = relu_mask_max
+    for n in drop:
+        sec.pop(n, None)
+    return sec
+
+
 def make(root, rev, rounds, loss=2.2, relu_mask_max=10000.0, reshape=1000.0, dcount=0):
     for mode in s.MODES:
         for dev in s.DEVICES:
             write(root, f"{rev}-{mode}-T135", dev, "0", rounds, lambda r: [step("0", dev, 50000.0, loss)])
             write(root, f"{rev}-{mode}-T135", dev, "a", rounds,
-                  lambda r: [step("a", dev, 50000.0, loss, sections_us_median={"fwd_relu_mask_max": relu_mask_max})])
+                  lambda r: [step("a", dev, 50000.0, loss, sections_us_median=sections(relu_mask_max))])
             write(root, f"{rev}-{mode}-T135-d", dev, "d", rounds,
                   lambda r: [step("d", dev, 50000.0, loss), bd(dcount, 2000.0, reshape)])
 
@@ -83,5 +91,23 @@ with tempfile.TemporaryDirectory() as root:
     make(root, "after", 3, loss=2.5)
     text, ok = s.render(root, "base", "after")
     assert not ok and "loss_first 不一致" in text
+
+# 層 d の step 行欠落・層 a の必須区間欠落・VJP ラベル欠落は判定不能
+for tweak in ("d_no_step", "a_missing_section", "d_missing_label"):
+    with tempfile.TemporaryDirectory() as root:
+        make(root, "base", 3)
+        make(root, "after", 3)
+        dev = s.DEVICES[0]
+        if tweak == "d_no_step":
+            write(root, "after-add-T135-d", dev, "d", 3, lambda r: [bd(0, 2000.0, 500.0)])
+        elif tweak == "a_missing_section":
+            write(root, "after-add-T135", dev, "a", 3,
+                  lambda r: [step("a", dev, 50000.0, sections_us_median=sections(drop=("fwd_relu_mask_max",)))])
+        else:
+            row = bd(0, 2000.0, 500.0)
+            del row["vjp_by_label"]["Relu"]
+            write(root, "after-add-T135-d", dev, "d", 3, lambda r: [step("d", dev, 50000.0), row])
+        text, ok = s.render(root, "base", "after")
+        assert not ok, tweak
 
 print("ok")

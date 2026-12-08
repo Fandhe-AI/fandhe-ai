@@ -110,9 +110,12 @@ def required_metric_violations(tag, mode, data):
         n = sum(1 for rows in data[layer].values() if any(r.get("kind") == "step" for r in rows))
         if n < MIN_ROUNDS:
             out.append(f"{tag}: 層 {layer} の step 行を持つ round が {n}（{MIN_ROUNDS} 未満）")
-    d_ok = sum(1 for rows in data["d"].values() if any(r.get("kind") == "backward_breakdown" for r in rows))
+    d_ok = sum(
+        1 for rows in data["d"].values()
+        if any(r.get("kind") == "step" for r in rows) and any(r.get("kind") == "backward_breakdown" for r in rows)
+    )
     if d_ok < MIN_ROUNDS:
-        out.append(f"{tag}: 層 d の backward_breakdown 行を持つ round が {d_ok}（{MIN_ROUNDS} 未満）")
+        out.append(f"{tag}: 層 d の step 行と backward_breakdown 行を両方持つ round が {d_ok}（{MIN_ROUNDS} 未満）")
     for r in step_rows(data["0"]):
         if "step_us_median" not in r:
             out.append(f"{tag}: 層 0 の step 行に step_us_median がない")
