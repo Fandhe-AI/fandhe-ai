@@ -731,12 +731,13 @@ impl<T: Element> Tensor<T> {
                     return Some(out);
                 }
                 axis -= 1;
-                counter[axis] += 1;
-                base += strides[axis] as usize;
-                if counter[axis] < shape[axis] {
+                // 加算前に判定し、base は常に検証済みの範囲内に留める。
+                if counter[axis] + 1 < shape[axis] {
+                    counter[axis] += 1;
+                    base += strides[axis] as usize;
                     break;
                 }
-                base -= strides[axis] as usize * shape[axis];
+                base -= strides[axis] as usize * (shape[axis] - 1);
                 counter[axis] = 0;
             }
         }
