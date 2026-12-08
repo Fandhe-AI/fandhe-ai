@@ -78,3 +78,23 @@
   候補 A〜H の採否と実装（§24.8）、Shader Timeline の記録、計測点を追加するコード変更。
 
 実施記録（集計後に追記）
+- 日時・機体: 2026-12-08 22:22〜22:49 UTC、Mac mini（Apple M4・macOS 27.0.1）。リビジョン 09c81dd48（env/env_info.txt）。
+- 順序どおり 13 記録（round 1 の 7・round 2 の 6）を取った。各記録の UTC 時刻は <round>/<label>/timing.txt、記録順は driver.log。
+  ps ゲート（前後・窓 10 秒）はすべて通った（r1/gate_outer.log・r2/gate_outer.log）。負荷はすべて powermetrics の終了後 16〜18 秒まで
+  動いていた（timing.txt の load_alive_at_pm_end=1）。C3 の all_finite・pad_row_zero はすべて true、hold の検査違反はなかった。
+- 最初の (a)（r1/a-idle-1）の前に、同じバイナリの短い試走（sudo なし。hold 3 秒・C3 200 step）を 1 回行った（保存していない）。
+  展開直後の Spotlight が落ち着いたことを ps の名前一致で確かめてから記録した（最初の記録の pre ゲートの load は 7.45 だが他ジョブなし）。
+- 出力形式（r1/a-idle-1 の実物で確認）: 冒頭に Machine model・OS version・Boot arguments・Boot time の 4 行。以降は
+  "*** Sampled system activity (<時刻>) (<経過>ms elapsed) ***" の下に、GPU HW active frequency（MHz）・
+  GPU HW active residency（% と 15 個の周波数ごとの %）・GPU SW requested state（P1〜P15 の %）・GPU SW state（SW_P1〜SW_P15 の %）・
+  GPU idle residency（%）・GPU Power（mW）の 6 行。
+  % は "96%"・"97.36%"・".85%"（先頭の 0 なし）の形。周波数の並びは昇順ではない（1056 の次が 1053 など）ため、位置ではなく MHz の値で扱う。
+  周波数ごとの % の和は active residency と一致する（壁時計に対する %）。1 サンプルの経過は 103〜109 ms で、600 サンプルは約 62〜65 秒。
+  周波数ごとの % は丸めて出るため、和と active residency の差が 1 ポイントを超えるサンプルが burst だけで 7・11 個あった
+  （summary.txt の mismatch。集計には影響しない）。
+- 手順からの差分: summary.txt の「S」は記録間の最大 − 最小（idle は 3 記録）。判定に使う S は手順どおり g1000・g5000 の 2 round の差。
+- 匿名化: 保存データにユーザー名・ホスト名・コンピュータ名・/Users/ の grep・zgrep が 0 件であることを確かめた。
+  powermetrics の冒頭の Boot time の行は、取り込んだ後に "Boot time: <redacted>" へ置き換えた（集計には使わない）。
+- sudo: 記録に使ったのは上の固定引数の powermetrics だけ。ほかに、接続確認で許可の範囲を見るため `sudo -n -l`（権限の一覧の表示のみ。
+  何も実行しない）を 1 回使った。出力はホスト名を含むため保存していない。
+- Mac mini には展開先 ~/fandhe-ai-09c81dd48（target を含む）を残した。記録の作業ディレクトリと試走の出力は取り込んだ後に消した。
