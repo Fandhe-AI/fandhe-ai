@@ -1,0 +1,95 @@
+イシュー #4990: 空と小さいコマンドバッファ（cb）の commit〜完了通知の固定費を Mac mini（Apple M4）で測る手順
+（計測前に固定する。以降は「実施記録」への追記だけを行い、規則は変えない）
+
+目的
+  §23.1（docs/perf/train-c3-step-breakdown.md）の C3 の GPU 空き時間
+  （commit 後〜GPU 開始: add 3.04 ms・fill 4.41 ms / GPU 終了〜完了通知: add 2.39 ms・fill 3.00 ms。
+  cb 数: add 16・fill 22）が、cb 1 個あたりの固定費で説明できるかを事実として並べる。原因の判断は #4991。
+
+道具
+  - 計測: crates/backend-metal/examples/cmdbuf_fixed_cost.rs（ライブラリの encode_inner / flush_locked と同じ順序を
+    ctx.queue() 上で再現。公開 API・既定の挙動は変えない。unsafe なし）
+  - 記録: scripts/bench/framework-compare/run_cmdbuf_fixed_cost_4990.sh
+  - 集計: scripts/bench/framework-compare/summarize_cmdbuf_fixed_cost_4990.py（extract / check / summary / compare）
+
+cb の種類
+  empty: commandBuffer -> commit（encoder なし）
+  small: commandBuffer -> computeCommandEncoder -> no-op カーネル（バッファなし）を dispatchThreads(1024, tg 256) 1 回
+         -> endEncoding -> commit。パイプラインは起動時に 1 回（MathMode::Safe・Precise）。
+  各 cb は autoreleasepool 内で作る。
+
+モード
+  sync : commit -> waitUntilCompleted -> status 確認 -> 間隔だけビジーループ -> 次
+  burst: K 個を続けて commit し最後の 1 個だけ待つ（K = 16, 22。バッチ間は 1 ms のビジーループ）
+
+条件（14）
+  sync  : {empty, small} x 間隔 {0, 250, 1000, 5000, 20000} us（sleep は使わない）  各 200 cb
+  burst : {empty, small} x K {16, 22}  各 30 バッチ
+  各プロセスの先頭に warmup（small・sync・間隔 0）50 cb。条件の間は 200 ms 空ける。
+  条件の順序は round r で r 番目から巡回（round 1 は表の順）。1 プロセスで全条件を回す。
+
+round と統計
+  5 round。各 round は plain（xctrace なし）1 プロセスと trace（Metal System Trace・Thread Activity なし）1 プロセス。
+  順序は ABBA（P T T P P T T P P T）。
+  各条件・各 round で cb 単位の値の中央値（warmup 除く）を取り、5 round の中央値の中央値と
+  min-max（round 中央値の最小〜最大）を記録する。
+
+指標（ms）
+  trace  : commit_to_gpu = gpu-intervals.start - (submissions.start + duration)
+           gpu_to_done  = completed.timestamp - (gpu-intervals.start + duration)
+           round_trip   = completed.timestamp - submissions.start（burst は バッチ全体 / K）
+  host   : commit_to_gpu = GPUStartTime - commit 直後、gpu_to_done = wait 戻り - GPUEndTime、
+           round_trip = wait 戻り - commit 直前（burst は バッチ全体 / K）
+  sync と burst の差: burst の 1 個あたり round_trip と sync・間隔 0 の round_trip を並べる。
+  trace の completed（完了通知）と host の wait 戻りは別の列として扱う。
+
+§23.1 との対照（比べる条件を固定）
+  主比較は sync・small の全 5 間隔。trace の 1 個あたり中央値 x 16 を add、x 22 を fill の値と並べる。
+  補助として empty と host 側も同じ表を出す。比 = 積 / §23.1 の値。0.8〜1.25 を「一致」、それ以外を「不一致」とし、
+  事実だけを書く（原因は書かない）。§23.2 の 1 個あたり範囲
+  （commit〜GPU 開始 0.11〜0.54 ms・完了通知 0.07〜0.18 ms）は参考で判定しない。
+
+中断条件（満たさなければ数値を載せず「未計測（理由）」と書く）
+  - ssh が届かない
+  - ps ゲート（ps_gate_c3_4833.sh・窓 10 秒）が発火（他のジョブは止めず kill せず中断して報告）
+  - xctrace の export が 0 行 / submissions の行数が期待 cb 数と不一致 / 条件の区切りが期待と不一致 / completed の行が submissions より少ない / small の GPU 区間の行がない
+    （集計の check が検査する。欠落した完了通知を黙って捨てない）
+  - probe の submissions・completed が 20 行でない、または status が完了でない（check が probe/ を検査する）
+  - status が Completed 以外の cb がある
+  - small の cb で GPUStartTime / GPUEndTime が 0、または時刻順序が崩れる
+      sync : pre_commit <= gpu_start <= gpu_end <= post_wait / burst: 最後の post_wait >= 全 cb の gpu_end
+    （時間軸の不一致とみなし、host 側の列は n/a とする）
+  - empty は下の probe の規則に従う
+
+empty の事前 probe（本計測の前に 1 回）
+  空 cb を 20 個 sync で流し（--probe-empty）、GPUStartTime が 0 か・trace の gpu-intervals に行が出るかを probe/ に記録する。
+  行が出ない、または 0 なら empty の GPU 側指標は n/a とし、submissions->completed と host round_trip は出す。
+  期待個数の検査は submissions と completed の行数で行う。
+
+運用
+  - 転送: git archive を ssh（-o ServerAliveInterval=30）で devbox のホームへ送り、PATH=$HOME/.cargo/bin:$PATH で
+    release build（cargo build --release -p fandhe-ai-backend-metal --example cmdbuf_fixed_cost）
+  - 展開後は Spotlight（mds_stores・mdworker_shared）の落ち着きを ps -axo の名前一致で待つ（上限 20 分。pgrep -f は使わない）
+  - 各プロセスの前後に ps ゲートを通し gate_outer.log に残す
+  - xctrace は DEVELOPER_DIR をコマンドごとの環境変数だけで渡す（xcode-select・sudo・導入は変えない）。
+    記録ごとに専用 TMPDIR（mktemp -d）を使い終了時に消す。.trace は成否を問わず消し、XML は匿名化して *.xml.gz として残し、抽出した cb.tsv.gz も残す
+  - 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前> を伏せ、保存データに grep・zgrep をかけて 0 件を確かめる
+  - 後片付けで消すのは自分の展開先・target・一時ディレクトリだけ（他のプロセスを名前一致で kill しない）
+  - 置き場: probe/ plain/R<n>/ trace/R<n>/ gate_outer.log env/ summary.txt compare.txt
+
+範囲外
+  C3 の記録の分析（#4991）、§24 への記録（#4992）、M5・M4 Max・CUDA の計測、ライブラリの変更（cb ラベル付けは #4988）。
+
+実施記録（計測後に追記）
+  2026-12-08: 実装時点では Mac mini（devbox）へ ssh が届かず未計測だった。同日、リビジョン 0f41bc4c8（git archive 転送・release build）で
+  Mac mini（Apple M4・macOS 27.0.1・xctrace 27.0）に対して実測した。Spotlight は 7 回目の確認（約 70 秒）で落ち着いた。
+  順序は ABBA（P T T P P T T P P T）。ps ゲートは全プロセスの前後で発火しなかった（gate_outer.log）。
+  事前 probe（empty 20 個）は check を通過した。集計の check は OK。結果は summary.txt・compare.txt（原因の判断は #4991）。
+  逸脱: trace の R5 は 1 回目と 2 回目で submissions の行数が期待と不一致（4326・4329 != 4330。xctrace の取りこぼし）
+  となり check が落ちたため、中断条件に従い採用せず（failed-trace-R5/ に record.log だけ残した）、同じ手順・同じビルドで
+  R5 だけを撮り直した。3 回目（4330 行・check 通過）を採用し、4 回目も撮ったが 3 回目の採用後のため使っていない。
+  ほかの round は撮り直していない。gate_outer.log には撮り直し分も追記してある。
+  事実（§23.1 との比、一致 0.8〜1.25）: trace の sync・small は間隔 0〜1000 us で commit_to_gpu が 1 cb あたり 0.20〜0.21 ms
+  （x16 = 3.2〜3.4 ms、x22 = 4.4〜4.7 ms で §23.1 の add 3.04・fill 4.41 と一致）。gpu_to_done は 0.11〜0.12 ms（比 0.76〜0.90）。
+  間隔 5000 us 以上では commit_to_gpu が 0.65〜0.72 ms に増え、積は §23.1 の 3 倍超で不一致。empty の GPU 側は n/a。
+  2026-12-08（集計の是正）: probe の可用性判定を集計へ渡し、empty の GPU 側指標を n/a にして summary.txt・compare.txt を再生成した（probe の trace に gpu-intervals の行がないため。数値の変更は empty の host 側 commit_to_gpu・gpu_to_done が n/a になった点のみ）。check は R1〜R5 と probe の必須ファイル・行数も検査する。

@@ -251,3 +251,8 @@ required-features = ["internal-diagnostics"]
 [[example]]
 name = "metal_gemm_bench"
 path = "examples/gemm_bench.rs"
+
+# 純関数テスト（引数解析・条件表・順序検査）を Linux の `cargo test` でも回すため `test = true`（イシュー #4990）。
+[[example]]
+name = "cmdbuf_fixed_cost"
+test = true
