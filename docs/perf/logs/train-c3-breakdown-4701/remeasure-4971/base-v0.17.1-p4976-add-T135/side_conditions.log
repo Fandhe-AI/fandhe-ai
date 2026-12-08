@@ -1,0 +1,90 @@
+== round1 pre 09:21:05
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  4.3 /usr/sbin/cfprefsd
+  3.7 /usr/sbin/bluetoothd
+  1.7 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  1.4 /usr/libexec/sharingd
+  1.1 /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+== round1 post 09:21:18
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.6 /usr/sbin/bluetoothd
+  1.2 /usr/sbin/cfprefsd
+  1.0 /usr/libexec/sharingd
+  0.8 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.5 /usr/libexec/wifip2pd
+== round2 pre 09:22:18
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  6.0 /usr/libexec/dasd
+  2.4 /usr/sbin/cfprefsd
+  1.2 /usr/sbin/bluetoothd
+  0.8 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.6 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+== round2 post 09:22:31
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  3.2 /usr/sbin/cfprefsd
+  2.9 /usr/sbin/bluetoothd
+  1.0 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.9 /usr/libexec/sharingd
+  0.6 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+== round3 pre 09:23:31
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  4.8 /usr/sbin/bluetoothd
+  3.7 /System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Resources/backgroundtaskmanagementd
+  3.5 /usr/libexec/trustd
+  3.0 /usr/sbin/cfprefsd
+  2.8 /usr/libexec/smd
+== round3 post 09:23:44
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+ 15.8 /sbin/launchd
+  1.5 /usr/sbin/bluetoothd
+  1.5 /usr/libexec/sharingd
+  0.8 /usr/libexec/rapportd
+  0.7 /usr/libexec/nearbyd
+== round4 pre 09:24:44
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+ 13.2 /sbin/launchd
+  2.8 /usr/libexec/opendirectoryd
+  1.7 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+  1.4 /usr/sbin/bluetoothd
+  1.2 /usr/libexec/sharingd
+== round4 post 09:24:57
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  0.7 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.4 /usr/libexec/sharingd
+  0.3 /usr/sbin/bluetoothd
+  0.3 /usr/libexec/wifip2pd
+  0.3 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+== round5 pre 09:25:57
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.9 /usr/libexec/opendirectoryd
+  1.4 /usr/sbin/bluetoothd
+  1.3 /usr/libexec/sharingd
+  0.6 /usr/libexec/rapportd
+  0.6 /usr/libexec/nearbyd
+== round5 post 09:26:10
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.3 /usr/sbin/bluetoothd
+  1.3 /usr/libexec/sharingd
+  0.9 /usr/libexec/rapportd
+  0.7 /usr/libexec/nearbyd
+  0.7 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
