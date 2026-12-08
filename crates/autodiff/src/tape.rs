@@ -1765,6 +1765,16 @@ impl Op {
         )
     }
 
+    /// `grad::vjp` の該当分岐が自ノードの出力値（`out_value`）を読むか。
+    /// `false` は一切読まないことの契約で、既定は `true`（従来どおり実体化）。
+    /// 分岐を変えたら本判定と `backward_skip_out_value_tests` を合わせて直す。
+    pub(crate) fn vjp_reads_out_value(&self) -> bool {
+        !matches!(
+            self,
+            Op::Leaf | Op::ResidentLeaf { .. } | Op::Add(..) | Op::Mul(..) | Op::Relu(..)
+        )
+    }
+
     /// view 系ノード（`reshape`/`transpose`/`permute`/`broadcast_to`/
     /// `narrow`。イシュー #1047・#1597・#1598）かどうか。`push_view` で
     /// 登録時は `TapeNode::value` を空のまま保つノード種別を指し、
@@ -4102,6 +4112,19 @@ fn lazy_leaf_value(nodes: &[TapeNode], ops: &dyn BackendOps, n: usize) -> Tensor
 /// キャッシュ済み値を読む前に本関数で検査する契約とする。
 fn poisoned_err(node: &TapeNode) -> Result<(), AutodiffError> {
     if node.recompute_failed.get() {
+        return Err(AutodiffError::Backward(
+            "materialize: checkpoint 解放済みノードの再計算が過去にバックエンド実行失敗を\
+             起こしており、キャッシュ済み値は信頼できない（TapeNode::recompute_failed）"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 値を実体化せず poison（`recompute_failed`）だけを検査する。
+/// `materialize_fallible` が返していた poison の `Err` と同じ契約を保つ。
+pub(crate) fn ensure_not_poisoned(nodes: &[TapeNode], id: NodeId) -> Result<(), AutodiffError> {
+    if elementwise_leaves_poisoned(nodes, id) {
         return Err(AutodiffError::Backward(
             "materialize: checkpoint 解放済みノードの再計算が過去にバックエンド実行失敗を\
              起こしており、キャッシュ済み値は信頼できない（TapeNode::recompute_failed）"
