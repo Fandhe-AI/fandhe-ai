@@ -1,0 +1,31 @@
+ツリー #4962 Phase 1 の改善（#4963〜#4967・#4970）が入った後の C3 学習の測り直し（イシュー #4971）の手順。計測前に固定する。
+基本の手順・規則は docs/perf/logs/train-c3-breakdown-4701/remeasure-4923/PROCEDURE.txt（#4923）に従い、差分だけを書く。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節は §21 のため §22 を足す。
+
+リビジョン:
+- 基準: v0.17.1（8676a2286）の git archive に、ff913257c（#4976）の crates/facade/examples/c3_train_breakdown.rs だけを上書きしたもの。
+  v0.17.1 と ff913257c の crates/・ルート Cargo.toml・Cargo.lock の差は example と crates/facade/Cargo.toml（[[example]] test = true）だけで、後者はビルドに不要のため当てない。
+  上書き後の example の sha256 は 61841b509 の同ファイルと一致させる（転送時に確認して記録する）。
+- 最新: 61841b509（#4975・#4977・#4978・#4979・#4980 のマージコミットが入っている。後続の 67b11ccaa は skills 更新のみで crates/ は同一）。
+- 測定器: どちらも同じ example（c3_train_breakdown）。
+- スクリプト: どちらの rev にも、この PR ブランチの scripts/bench/framework-compare/ を使う（run_backward_breakdown_c3_4922.sh は C3_MASK_MODE に対応させた）。
+- 基準が v0.17.1 でビルドできなければ、理由を書き ff913257c の archive を代わりの基準にする（crates/ は同一）。
+
+機体・条件: Apple M4（Mac mini）・系列長 T=135 固定・batch 64・層 0/a/b と層 d・マスクの書き方 add と fill・5 round・warmup 10・計測 60 step・round 中央値。M5・M4 Max・CUDA は測らない。
+
+1. 順序: 両 tree の release build（--example c3_train_breakdown）→ Spotlight 待ち（上限 20 分。ps -axo の名前一致で待つ。pgrep -f は使わない）→ 計測。
+2. 計測順（ABBA で熱のずれを打ち消す。各項で層 0/a/b → 層 d）: 基準 add → 最新 add → 最新 fill → 基準 fill。
+3. ゲート: C3_ROUND_GATE=1 に加え、各ランナーの前後に ps_gate_c3_4833.sh を通す（gate_outer.log）。当たれば中断する。他ジョブは止めない・kill しない。
+4. 判定（丸め前の µs で行い、CPU・Metal の両方で見る。M5 の絶対値を M4 の同日比へ置き換えたのは所有者判断の記録で解釈（未確認）とされている）:
+   - #4963: 層 A・fill の fwd_relu_mask_max が基準より 5 ms 以上短い（比は参考）。
+   - #4964: 層 d・add の vjp_by_label の Reshape が基準の 1/2 以下。
+   - #4965: 層 d・add の total_inner.deferred_recompute が 0 回、または基準より 1 ms 以上短い。
+   - #4966: 層 d・add の Max の VJP が基準の 1/2 以下。
+   - #4967: 層 d・add の Relu の VJP が基準の 2/3 以下。
+   - 全体: 層 0 の step 時間を add・fill で基準と最新の値を記録する（判定しない）。
+   - 未達は値と見立てを書く。この issue では起票しない。
+5. 中断条件: ssh 不達・ps ゲートの発火・Spotlight が 20 分で収まらない・ビルド失敗・hard 条件（all_finite・pad_row_zero）不成立・loss_first が rev・mode の間で一致しない（相対 1e-3 未満 または 絶対 1e-5 未満）・round が 3 未満。
+   中断したときは数値を載せず、推定値・合成値で穴を埋めない。
+6. 匿名化: ユーザー名・ホスト名・ホーム配下の絶対パス・内部アドレスを伏せ、grep・zgrep で 0 件を確かめる。
+7. 集計: scripts/bench/framework-compare/summarize_mask_mode_c3_4971.py（判定表）と summarize_breakdown_c3_4833.py（補助）。
+8. 範囲外: 層 C（sample）・テストの実機実行・M5/M4 Max。
