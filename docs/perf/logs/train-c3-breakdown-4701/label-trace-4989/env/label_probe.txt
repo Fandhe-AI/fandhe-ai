@@ -1,0 +1,12 @@
+## 関門: ラベルの所在（0ea903275 の release build・層 0・add・warmup 2・steps 5・Metal System Trace のみ）
+表: metal-application-encoders-list（C3_EXTRA_TABLES で export）。列（mnemonic）: start・duration・thread・process・gpu・frame-number・cmdbuffer-label・cmdbuffer-label-indexed・encoder-label・encoder-label-indexed・event-type・cmdbuffer-id・encoder-id
+結合: cmdbuffer-id（metal-application-command-buffer-submissions・metal-gpu-intervals・metal-command-buffer-completed と同じ ID）。
+行数: 112（= 7 step × 16 cb）。cb ごとの encoder は 1 個（n_enc=1）。
+ラベルの種類と数（cb ラベル = encoder ラベル）:
+  56 dispatch_sync
+  14 gemm_bias_act_strided
+  42 im2col_resident
+cb.tsv.gz と同じ順・同じ行数（112）で cb_labels.tsv.gz を書けた。ユーザー名・ホーム配下のパスの grep は 0 件。
+判定: 合格（既知のラベル dispatch_sync・gemm_bias_act_strided が cmdbuffer-id で結合できる列に現れた）。
+ラベルのテスト: cargo test -p fandhe-ai-backend-metal --lib debug_label_tests -- --ignored は 4 件 ok（Mac mini・0ea903275）。
+注: record.log の "log archive is corrupt" は #4972 の記録と同じ表示で、表の export は通る。

@@ -1,0 +1,5 @@
+chip=Apple M4
+ProductName:		macOS ProductVersion:		27.0.1 BuildVersion:		26A434 
+xctrace version 27.0 (27A266a)
+layer=0 mode=add steps=40 warmup=10
+2026-12-08T16:44:52Z

@@ -1,0 +1,58 @@
+期待ラベル表（イシュー #4989。計測前に固定する。行番号・ラベルの基準は 0ea903275 のコード）。
+各 cb のラベルは「そのバッチを最初に開いた encode の label」である（context.rs の setLabel。dispatch_sync は固定で "dispatch_sync"）。
+コード順は docs/perf/logs/train-c3-breakdown-4701/cb-map-4985/CB_MAP.md の §2（add）・§3（fill）の番号。
+判別: 「可」は期待ラベルが隣接する位置と異なり、その位置の割り当てをラベルで確かめられる。「不可」は同じラベルが連続し、その中の順序はラベルでは確かめられない。
+
+[add（16 cb）]
+コード順 | 区間                                  | 期待ラベル               | 判別
+1        | 埋め込みの順伝播                      | dispatch_sync            | 可（直前の位置 3 のコード順 16 とは別 step の境界。次の conv と異なる）
+2        | conv1d k=3 の順伝播                   | im2col_resident          | 可
+3        | 融合 relu+add+max（k=3）              | dispatch_sync            | 可
+4        | conv1d k=5 の順伝播                   | im2col_resident          | 可
+5        | 融合 relu+add+max（k=5）              | dispatch_sync            | 可
+6        | conv1d k=7 の順伝播                   | im2col_resident          | 可
+7        | 融合 relu+add+max（k=7）              | dispatch_sync            | 不可（直後の dropout と同ラベルが連続する。7〜10 の順序）
+8        | dropout の乗算                        | dispatch_sync            | 不可（7〜10 が連続して同ラベル。8・9・10 の順序）
+9        | linear の順伝播 gemm                  | dispatch_sync            | 不可（同上）
+10       | バイアス加算                          | dispatch_sync            | 不可（同上）
+11       | linear 逆伝播 dX の gemm              | gemm_bias_act_strided    | 可（位置としては。11 と 12 の順序は不可）
+12       | linear 逆伝播 dW の gemm              | gemm_bias_act_strided    | 可（同上）
+13       | conv1d k=7 の逆伝播                   | im2col_resident          | 可（位置としては。13〜15 の順序は不可）
+14       | conv1d k=5 の逆伝播                   | im2col_resident          | 不可（13〜15 が連続して同ラベル。k の順序は GPU 時間 4.1/3.0/1.9 ms の単調減少で見る）
+15       | conv1d k=3 の逆伝播                   | im2col_resident          | 不可（同上）
+16       | 埋め込みの逆伝播                      | dispatch_sync            | 可
+
+[fill（22 cb）]
+fill のコード順 1〜2 は add の 1〜2 と同じ。3〜5・7〜9・11〜13 は relu・masked_fill・amax（各 3 個）で全て dispatch_sync。
+コード順 | 区間                                  | 期待ラベル               | 判別
+1        | 埋め込みの順伝播                      | dispatch_sync            | 可
+2        | conv1d k=3                            | im2col_resident          | 可
+3-5      | relu / masked_fill / amax（k=3）      | dispatch_sync ×3         | 不可（3 個の順序）
+6        | conv1d k=5                            | im2col_resident          | 可
+7-9      | relu / masked_fill / amax（k=5）      | dispatch_sync ×3         | 不可
+10       | conv1d k=7                            | im2col_resident          | 可
+11-13    | relu / masked_fill / amax（k=7）      | dispatch_sync ×3         | 不可
+14       | dropout の乗算                        | dispatch_sync            | 不可（11〜16 が連続して同ラベル）
+15       | linear の順伝播 gemm                  | dispatch_sync            | 不可
+16       | バイアス加算                          | dispatch_sync            | 不可
+17-18    | linear 逆伝播 dX・dW                  | gemm_bias_act_strided ×2 | 可（2 個の順序は不可）
+19-21    | conv1d k=7・5・3 の逆伝播             | im2col_resident ×3       | 不可（順序は GPU 時間で見る）
+22       | 埋め込みの逆伝播                      | dispatch_sync            | 可
+
+[trace の位置（回転規則）]
+位置 = コード順 + 3（位置 0〜3 がコード順 13〜16〔fill は 19〜22〕、位置 4 以降がコード順 1〜）。
+期待ラベル列（add, 位置 0 から 16 個）:
+  im2col_resident, im2col_resident, im2col_resident, dispatch_sync,
+  dispatch_sync, im2col_resident, dispatch_sync, im2col_resident, dispatch_sync, im2col_resident, dispatch_sync,
+  dispatch_sync, dispatch_sync, dispatch_sync, gemm_bias_act_strided, gemm_bias_act_strided
+期待ラベル列（fill, 位置 0 から 22 個）:
+  im2col_resident ×3, dispatch_sync,
+  dispatch_sync, im2col_resident, dispatch_sync ×3, im2col_resident, dispatch_sync ×3, im2col_resident, dispatch_sync ×3,
+  dispatch_sync ×3, gemm_bias_act_strided ×2
+
+[確かめの規則]
+- 上の表の「判別」列は目安である。判定は summarize_cb_labels_c3_4989.py の機械判定を正とする: 回転後の位置列で、期待ラベルが前後どちらかの位置と同じなら「判別不能」、どちらとも異なれば「確定」の候補とする。
+- 「一致（ラベルで確定）」: 位置ごとのラベルの最頻値が期待と同じで、かつその位置の期待ラベルが連続しない行（連続する行は下の判別不能に回す）。一致率が 100% でなければ値を書く。
+- 「ラベルでは判別不能」: 期待ラベルが連続する行。ラベル列が期待と一致しても、その範囲内の順序は確定と書かない。
+- 「不一致（直す）」: 最頻値が期待と異なる位置。CB_MAP の該当行を直す。
+- 回転規則は、ラベル列全体（add: 位置 0〜15、fill: 位置 0〜21）が期待列と一致することで支持する。ずれていれば回転規則を直す。
