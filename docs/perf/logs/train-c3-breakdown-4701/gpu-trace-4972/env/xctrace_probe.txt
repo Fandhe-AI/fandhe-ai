@@ -1,0 +1,9 @@
+# 関門の結果（イシュー #4972）: 使える。
+記録: DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer（コマンドごとの環境変数）で
+  xctrace record --template 'Metal System Trace' [--instrument 'Thread Activity'] --time-limit 30s --launch -- c3_train_breakdown --device metal --layer 0 --seq-len 135 ...
+- ssh 越しで権限の要求なしに記録できた（end-reason: Target app exited）。
+- 記録ログに "Fatal logging system error: The log archive is corrupt or incomplete" が出るが、表は export できる（os-log の表だけが欠ける。本計測は os-log を使わない）。
+- 層 0・add・warmup 2・steps 5 で metal-gpu-intervals・metal-application-command-buffer-submissions は 112 行（コマンドバッファ 112 個、各 1 encoder）。
+- Thread Activity を足すと thread-state（Running／Blocked／Runnable／Preempted／Interrupted の区間）が得られる。
+- 粒度の限界: backend-metal は 1 コマンドバッファに encoder 1 つで、ラベルがない。GPU 区間は「コマンドバッファ単位」でカーネル名は付かない（Shader Timeline は既定で Disabled）。
+素の xcrun xctrace version は失敗（xctrace_version.txt）。Xcode・DEVELOPER_DIR の指定以外は何も変更していない。

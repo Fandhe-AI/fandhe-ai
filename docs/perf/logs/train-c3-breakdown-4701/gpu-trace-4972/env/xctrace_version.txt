@@ -1,0 +1,11 @@
+## xcode-select -p
+/Library/Developer/CommandLineTools
+## xcrun xctrace version（環境変数なし）
+xcrun: error: unable to find utility "xctrace", not a developer tool or in PATH
+rc=72
+## DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun xctrace version
+xctrace version 27.0 (27A266a)
+## list templates（Metal の行）
+Metal System Trace
+## python3 -I -c import mlx
+ModuleNotFoundError: No module named 'mlx'
