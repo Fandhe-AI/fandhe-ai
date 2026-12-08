@@ -3033,3 +3033,33 @@ fn interpolate_bilinear_single_node_forward_value() {
     assert!((got[0] - 0.0).abs() < 1e-6);
     assert!((got[3] - 1.0).abs() < 1e-6);
 }
+/// broadcast マスク（stride 0 の view）の `masked_fill` が、事前に出力の形へ広げた
+/// マスクと forward・backward ともにビット一致する。
+#[test]
+fn masked_fill_broadcast_mask_matches_expanded_mask_bitwise() {
+    let small = tb(
+        vec![
+            true, false, true, false, false, true, true, false, true, true,
+        ],
+        &[2, 1, 5],
+    );
+    let full = small.broadcast_to(&[2, 3, 5]).unwrap().contiguous();
+    let x0: Vec<f32> = (0..30).map(|i| i as f32 * 0.5 - 4.0).collect();
+    let mut w0: Vec<f32> = (0..30).map(|i| (i as f32 * 0.3).sin()).collect();
+    w0[0] = f32::NAN;
+    w0[1] = -0.0;
+
+    let run = |mask: &Tensor<bool>| -> (Vec<u32>, Vec<u32>) {
+        let tape = Tape::new_with_ops(common::naive_ops());
+        let x = tape.var(&t(x0.clone(), &[2, 3, 5]));
+        let w = tape.var(&t(w0.clone(), &[2, 3, 5]));
+        let out = x.masked_fill(mask, -1.5).unwrap();
+        let loss = out.mul(&w).unwrap().sum(None).unwrap();
+        let grads = tape.backward(&loss).unwrap();
+        let dx = grads.get(&x).unwrap().expect("到達する");
+        let bits =
+            |t: &Tensor<f32>| -> Vec<u32> { dense_vec(t).iter().map(|v| v.to_bits()).collect() };
+        (bits(&out.to_tensor()), bits(dx))
+    };
+    assert_eq!(run(&small), run(&full));
+}

@@ -545,3 +545,26 @@ fn cuda_one_hot_forward_matches_cpu() {
         "one_hot: 非微分演算は丸めを伴わないため bit 同一のはず"
     );
 }
+/// 実 CPU backend が broadcast マスク（stride 0 の view）を受けても、事前に広げた
+/// マスクと forward・backward がビット一致する。
+#[test]
+fn cpu_masked_fill_broadcast_mask_matches_expanded_mask_bitwise() {
+    let small = leaf_bool(8, &[2, 1, 5]);
+    let full = small.broadcast_to(&[2, 3, 5]).unwrap().contiguous();
+    let shape = [2usize, 3, 5];
+    let run = |mask: &Tensor<bool>| -> (Vec<u32>, Vec<u32>) {
+        let tape = fandhe_ai::tape();
+        let x = tape.make_var(&leaf(9, &shape));
+        let w = tape.make_var(&leaf(10, &shape));
+        let out = x.masked_fill(mask, -3.5).unwrap();
+        let loss = out.mul(&w).unwrap().sum(None).unwrap();
+        let fwd = out.to_tensor();
+        let grads = tape.backward(&loss).unwrap();
+        let dx = grads.get(&x).unwrap().expect("到達する");
+        let bits = |t: &Tensor<f32>| -> Vec<u32> {
+            contiguous_slice(t).iter().map(|v| v.to_bits()).collect()
+        };
+        (bits(&fwd), bits(dx))
+    };
+    assert_eq!(run(&small), run(&full));
+}

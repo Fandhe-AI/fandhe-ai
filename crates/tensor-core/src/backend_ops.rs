@@ -2800,8 +2800,9 @@ pub trait BackendOps {
         ))
     }
 
-    /// マスク位置を定数 `value` で置換する（`torch.masked_fill` 相当）。`mask` は `x` と同じ shape へ broadcast 済みの
-    /// f32 マスク（判定契約・bool→f32 変換は [`Self::where_cond`] と同じ）。`mask` の要素が真（`!= 0.0`）の位置を
+    /// マスク位置を定数 `value` で置換する（`torch.masked_fill` 相当）。`mask` は `x` と同じ shape の
+    /// f32 マスク（判定契約・bool→f32 変換は [`Self::where_cond`] と同じ）。stride 0 の broadcast view など
+    /// 非連続でありうるため、実装は strides を尊重して読むこと（`contiguous()` 等）。`mask` の要素が真（`!= 0.0`）の位置を
     /// `value` に置換し、それ以外は `x` の値をそのまま返す。出力 shape は `x` と恒等。
     ///
     /// # デフォルト実装

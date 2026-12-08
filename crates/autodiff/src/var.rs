@@ -4457,22 +4457,15 @@ impl<'t> Var<'t> {
     /// `mask` が真の位置を定数 `value` で置換する（`torch.masked_fill`
     /// 相当。イシュー #1637）。メソッド（`self` を書き換えず新しい
     /// `Var` を返す）。`mask` は `self` の shape へ broadcast 可能で
-    /// あること（`Var::where_cond` と同じ bool→f32 変換規律）。
+    /// あること（`Var::where_cond` と同じ bool→f32 変換規律）。f32 マスクは
+    /// 元の形で 1 回だけ変換し、stride 0 の view のまま保持する（出力の形へ複製しない）。
     pub fn masked_fill(
         &self,
         mask: &fandhe_ai_tensor_core::Tensor<bool>,
         value: f32,
     ) -> Result<Var<'t>, AutodiffError> {
         let out_shape = self.shape();
-        let mask_bc = mask
-            .broadcast_to(&out_shape)
-            .map_err(AutodiffError::Shape)?
-            .contiguous();
-        let mask_data: Vec<f32> = mask_bc
-            .as_slice()
-            .map(|s| s.iter().map(|&m| if m { 1.0 } else { 0.0 }).collect())
-            .unwrap_or_default();
-        let mask_f32 = eval::build_tensor(mask_data, &out_shape);
+        let mask_f32 = crate::masked_fill_view::bool_mask_to_f32_view(mask, &out_shape)?;
 
         let x_val = {
             let nodes = self.tape.nodes.borrow();

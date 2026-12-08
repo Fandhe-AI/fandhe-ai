@@ -3734,10 +3734,10 @@ fn where_vjp(
 }
 
 /// [`Op::MaskedFill`] の VJP 本体（イシュー #1637）。fill 位置
-/// （`mask != 0.0`）の勾配は 0。`mask` は `input` と同 shape のため
-/// broadcast 縮約は不要（`Op::Relu` の VJP と同型）。
+/// （`mask != 0.0`）の勾配は 0。`mask` は `input` と同 shape（stride 0 の
+/// broadcast view を含む）のため broadcast 縮約は不要。
 fn masked_fill_vjp(mask: &Tensor<f32>, upstream: &Tensor<f32>) -> Tensor<f32> {
-    elementwise_mul_mask(upstream, mask, |m| m == 0.0)
+    crate::masked_fill_view::masked_fill_vjp_view(mask, upstream)
 }
 
 /// [`Op::Concat`] の forward（`Var::cat`）と [`Op::Narrow`] の VJP
@@ -6816,7 +6816,7 @@ fn reduce_bias_grad(g: &Tensor<f32>, target_shape: &[usize]) -> Tensor<f32> {
 /// 迂回したりせず、`dense_vec` を使う走査へ**経路全体を丸ごと**フォールバックする
 /// （数値的に同一のコピー経路であり、`.claude/rules/security.md` A08 が禁じる
 /// 判定迂回ではない）。出力は算術なしの要素ごとの選択のため bit 同一を維持する。
-fn elementwise_mul_mask(
+pub(crate) fn elementwise_mul_mask(
     g: &Tensor<f32>,
     mask_src: &Tensor<f32>,
     keep: impl Fn(f32) -> bool,
