@@ -18,6 +18,7 @@
 - conv1d の CPU 順伝播と Metal 逆伝播の改善後（#4867〜#4873・`c3f60764f`・T=256）の 1 step は CPU 77.6 ms（同日の測り直し 171.1 ms の 0.45 倍）、Metal 132.7 ms（132.8 ms と同値）。CPU の conv1d 順伝播は 59.1→11.7 ms。Metal は step・conv1d 順伝播・逆伝播とも変化がなく、メインスレッドの完了待ち 64.8%（conv 逆伝播の `download_many` 38.5%）も §14 と同じ（§15）。
 - ツリー #4887 の改善後（#4890・#4892〜#4898・`24328472d`・T=256）の 1 step は CPU 60.9 ms（同日の測り直し 77.4 ms の 0.79 倍）、Metal 92.3 ms（132.0 ms の 0.70 倍）。CPU は embedding 順伝播が 15.9→2.3 ms、Metal は conv1d 逆伝播が 58.0→20.0 ms（conv の `download_many` の待ちは 38.5%→17.2%）で、Metal は順伝播 conv1d（36.2 ms・39.3%）が最大の区間になった。#4894（順伝播の常駐結線）は Metal で通っていない（§18）。
 - ツリー #4962 Phase 1 の改善後（#4975・#4977〜#4980・`61841b509`・T=135）の層 0 の step は、CPU add 33.4→27.7 ms・fill 46.9→31.7 ms、Metal add 39.6→31.6 ms・fill 53.5→35.4 ms（同日の基準 `v0.17.1`＋#4976 の example に対する比 0.66〜0.83）。判定は #4963・#4964・#4965・#4967 が達成、#4966（Max の VJP が基準の 1/2 以下）は比 0.77 で未達（§22）。
+- GPU の空き時間（§23.1）の原因を cb ごとに切り分け（#4987〜#4991）、減らす候補 A〜H の見込み（推定）と影響を並べた（§24・#4992）。空きのうち待ち中の分は add 5.45・fill 7.58 ms、ホスト処理中の分は add 9.34・fill 13.67 ms で、候補の効き方が分かれる。採否は所有者判断で、実装の issue は起票していない。
 
 ## 2. 環境と手順
 
@@ -928,7 +929,7 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 
 ### 23.2 コマンドバッファの数と提出の間隔（層 0・add）
 
-- 1 step は 16 個のコマンドバッファ（fill は 22 個）。各 1 encoder・ラベルなし。
+- 1 step は 16 個のコマンドバッファ（fill は 22 個）。各 1 encoder。ラベルの扱いは訂正（#4992）: #4995 以降はラベルあり。ラベルの有無で値が変わらないことは §24.3 で確かめた。
 - 隣り合う commit の間隔（= 1 個あたりの周期への寄与。次の commit は直前の完了通知の後）は、大きい 11 個で 1.48〜5.65 ms、小さい 5 個で 0.23〜0.47 ms。最大は位置 0〜2（5.65・5.19・4.40 ms）。
 - 完了通知は GPU 終了の 0.07〜0.18 ms 後（小さい cb で 0.07〜0.11 ms、大きい cb で 0.14〜0.18 ms）。commit から GPU 開始までは 0.11〜0.54 ms。
 
@@ -943,10 +944,10 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 | 埋め込みの順伝播 | 4 | 0.29 | 0.91 | 1.48（4.5%） |
 | conv1d の順伝播（k=3・5・7） | 5・7・9 | 4.32 | 1.17 | 6.44（19.8%） |
 | relu＋マスク＋max（k=3・5・7） | 6・8・10 | 2.82 | 1.25 | 5.08（15.6%） |
-| cat・dropout・linear・loss・更新（小さい 5 個） | 11〜15 | 0.04 | 0.39 | 1.48（4.5%） |
+| cat・dropout・linear・loss・更新（小さい 5 個。訂正（#4992）: 実際は dropout の乗算・linear の gemm・バイアス加算・dX・dW の gemm。正は §24.1） | 11〜15 | 0.04 | 0.39 | 1.48（4.5%） |
 
 - 突合（層 A・add の区間時間 → 層 0 の周期への寄与）: conv 順伝播 k=3・5・7 は 1.79・2.09・2.64 → 1.72・2.08・2.64、relu＋マスク＋max は 5.07 → 5.08、backward は 18.5 → 17.9（位置 0〜3 の和）、埋め込みの順伝播は 1.24 → 1.48。
-- 層 d の `vjp_by_label` は Conv2d 3 回・Embedding 1 回（`Embedding` の VJP 1.86 ms）で、backward のコマンドバッファ数 4 と合う。位置 3 を埋め込みの逆伝播とするのは、この数と逆伝播の順序からの推定である。
+- 層 d の `vjp_by_label` は Conv2d 3 回・Embedding 1 回（`Embedding` の VJP 1.86 ms）で、backward のコマンドバッファ数 4 と合う（訂正（#4992）: 逆伝播の窓の cb は 6 個で、`device_wait` も 6 回〈Conv2d 3・Embedding 1・MatMul 2〉。正は §24.1）。位置 3 を埋め込みの逆伝播とするのは、この数と逆伝播の順序からの推定である。
 - fill の relu＋マスク＋max は 1 カーネルあたりコマンドバッファ 3 個（位置 6〜8・10〜12・14〜16）で、GPU 時間は 1 カーネルあたり 0.20 ms（3 カーネル計 0.60 ms。add は 2.82 ms）。周期への寄与は 1 カーネルあたり 2.65 ms（計 7.95 ms。add は 5.08 ms）で、うちホスト処理が 1.55 ms。
 
 ### 23.4 埋め込みの順伝播と逆伝播の待ち（層 0・add・M4）
@@ -979,8 +980,160 @@ CPU の 1 step は 77.6 ms で、conv1d 逆伝播（39.3%）・embedding の順�
 ### 23.7 制約
 
 - 機体は Mac mini（M4）1 台・1 日。M5 の 38.5%／57.7% とは機体が違い、同じ割合の比較は成立しない。
-- 粒度: backend-metal は 1 コマンドバッファに encoder 1 つで、ラベルがない（Shader Timeline は既定で無効）。GPU 時間はコマンドバッファ単位で、カーネル名・dispatch 単位の値は取れていない。表の区間名は層 A の突合と層 d のカウントからの推定で、確定ではない。ラベルを付ける変更は範囲外。
+- 粒度: backend-metal は 1 コマンドバッファに encoder 1 つで、当時はラベルがない（#4995 以降はラベルあり。§24.3。Shader Timeline は既定で無効）。GPU 時間はコマンドバッファ単位で、カーネル名・dispatch 単位の値は取れていない。表の区間名は層 A の突合と層 d のカウントからの推定で、確定ではない。ラベルを付ける変更は範囲外。
 - 観測負荷: plain の step は同日の記録なしの層 0（add 31.68 ms・fill 35.38 ms）より +3.0%・+3.8%。Thread Activity を足すと add 49.56 ms（+56%）で、GPU 稼働も 17.7 → 31.1 ms に伸びた。そのため完了待ちの分解は plain の時刻だけから出し、`ta/` はメインスレッドの Blocked の裏づけにだけ使った。`ta/` は trace がデータを落とし（intact な step が 40 のうち 18〜30）、12 run のうち周期が jsonl と 5% を超えて外れた 1 run は集計から除いた。
 - 完了待ちは「commit 後〜完了通知」の区間で、メインスレッドがこの間ずっと待っているという前提で分けた。plain の記録にはスレッド状態がなく、この前提は `ta/` の記録と commit の順序（23.1）で裏づけた。
 - 記録中に `xctrace` が 1 回あたり数 GB の一時ファイルを残し、Mac mini のディスクが満杯になって 1 run（層 d・fill）が失敗した。自分の記録が残した一時ファイルだけを消して再実行した（記録スクリプトは以降、記録ごとの専用 TMPDIR〈`mktemp -d`〉を xctrace に渡し、終了時にそのディレクトリごと消す）。層 d の後半 4 run はこのため後から回した（順序の ABBA が一部崩れる）。
 - 層 C（`sample`）・テストの実機実行は範囲外。
+
+## 24. GPU の空き時間を減らす候補の見込みと影響（#4985 の調査のまとめ・#4992）
+
+- 目的: 親 #4985 の調査（#4987〜#4991）の結果をまとめ、GPU が空いている時間（§23.1。add 14.87 ms・45.6%、fill 21.18 ms・57.8%）を減らす候補ごとに、減る時間の見込み（推定）と影響を並べる。**採否は所有者が決める。この節は採否を決めず、実装の issue も起票していない。**
+- **新しい計測はしていない。** 値はすべてコミット済みのログから引き、出典を添える。見込みはすべて推定で、式と入力を本文に残す。
+- 条件: Mac mini（Apple M4）・macOS 27.0.1・T=135・batch 64・層 0・マスクの書き方 add／fill。リビジョンは、trace が `ca51ffb55`（§23）、ラベル付きの記録が `0ea903275`（#4995 の後）、固定費の計測が `0f41bc4c8`。
+- step の合計値の出典は `cb-idle-4991/summary.txt` の B arm（ラベルあり）に統一した。§23.1 との差は、GPU 稼働・空き時間の 2 項目で 0.02 ms 以内、ホスト処理で 0.11〜0.18 ms（別リビジョン・別の run 群のため合わせ込みはしていない。`IDLE_ANALYSIS.md` §2.2）。
+- 生データと手順（すべて `docs/perf/logs/train-c3-breakdown-4701/` の下）:
+  - `gpu-trace-4972/`: cb ごとの時刻（`cb.tsv.gz`）と集計（§23）
+  - `cb-map-4985/CB_MAP.md`: cb と呼び出し元の対応表（#4987。静的な調査。Metal は実行していない）
+  - `label-trace-4989/`: ラベル付き trace（`labels.txt`・`ab_judgement.txt`・`summary.txt`・`PROCEDURE.txt`。#4989）
+  - `cmdbuf-fixed-cost-4990/`: 空・小さい cb の固定費（`summary.txt`・`compare.txt`・`PROCEDURE.txt`。#4990）
+  - `cb-idle-4991/`: cb ごとの空き時間の切り分け（`IDLE_ANALYSIS.md`・`per_cb.tsv`・`summary.txt`・`fixed.txt`・`corr.txt`・`PROCEDURE.txt`。#4991）
+- 集計スクリプトは `scripts/bench/framework-compare/summarize_cb_labels_c3_4989.py`・`summarize_cmdbuf_fixed_cost_4990.py`・`summarize_cb_idle_c3_4991.py`、固定費の計測 example は `crates/backend-metal/examples/cmdbuf_fixed_cost.rs`。`.trace` バンドルは未匿名のためコミットしていない。
+
+### 24.1 コマンドバッファの対応表（#4987・#4989）
+
+add の 1 step（16 個）を要約する。fill は同じ構造で、順伝播の「relu＋マスク＋max（融合 1 個）」が relu・masked_fill・amax の 3 個ずつになり 22 個になる。出典は `cb-map-4985/CB_MAP.md` §2・§3 と `cb-idle-4991/IDLE_ANALYSIS.md` §1。
+
+| trace の位置 | コード順 | 区間 | 待つ理由 | 確度 |
+| --- | --- | --- | --- | --- |
+| 0・1・2 | 13・14・15 | conv1d の逆伝播 k=7・5・3 | ホストへの読み戻し（`download_many`） | 出どころは確定。k の順序は推定（同じラベルが続く） |
+| 3 | 16 | 埋め込みの逆伝播 | 非常駐の演算の実体化（`dispatch_sync`） | 割り当ては GPU 時間と合う（確定とは書かない） |
+| 4 | 1 | 埋め込みの順伝播 | 非常駐の演算の実体化 | 確定 |
+| 5・7・9 | 2・4・6 | conv1d の順伝播 k=3・5・7 | ホストへの読み戻し | 確定 |
+| 6・8・10 | 3・5・7 | relu＋マスク加算＋max（融合）k=3・5・7 | 非常駐の演算の実体化 | 確定。位置 10 はラベルだけでは判別不能 |
+| 11・12・13 | 8・9・10 | dropout の乗算・linear の gemm・バイアス加算 | 非常駐の演算の実体化 | 先頭 3 個であることは確定。3 個の間の順序は推定 |
+| 14・15 | 11・12 | linear 逆伝播の dX・dW の gemm | 非常駐の演算の実体化（`synchronize()` 直接） | 末尾 2 個であることは確定。dX と dW の順序は推定 |
+
+- cb の数の閉じ方。add 16 = 順伝播 10（埋め込み 1・conv 3・融合 3・dropout・gemm・バイアス加算）+ 逆伝播 6（gemm 2・conv 3・埋め込み 1）。fill 22 = 順伝播 16 + 逆伝播 6。
+- 回転規則。step の区切りは「GPU 時間 30 µs 未満の cb が 3 個以上続いた直後」なので、trace の位置 0〜3 はコード順 13〜16（fill は 19〜22）、位置 p≥4 はコード順 p−3 になる。ラベルで、期待列との一致は add・fill とも 240／240 step だった（`label-trace-4989/labels.txt`）。
+- ラベルでは確かめられなかった順序（同じラベルが続くため）: 小さい 3 個の間、dX と dW、conv 逆伝播の k、fill の relu・masked_fill・amax の 3 個。
+- cb の数と待ちの数は一致する（cb 1 個 = 完了待ち 1 回。trace で add 799／799 組・fill 1099／1099 組。§23.1）。
+- **§23.3 の訂正（#4992）**: 「cat・dropout・linear・loss・更新（小さい 5 個）」は、コードでは dropout の乗算・linear の順伝播 gemm・バイアス加算・linear 逆伝播の dX・dW の gemm である。cat・loss・AdamW は cb を出さずホスト処理に入る。逆伝播の窓の cb は 4 個ではなく 6 個（位置 0〜3 と末尾 2 個）で、層 d の `device_wait` も 6 回（Conv2d 3・Embedding 1・MatMul 2）。§23.2・§23.7 の「ラベルなし」は #4995 以降は当てはまらない。測定値は変えていない。
+
+### 24.2 1 個ごとに完了を待つ理由
+
+- 根の理由: Tape は値をホストの `Tensor` で持つ。演算の出力は必ずホストへ戻る（`Tape::push_eager`。`cb-map-4985/CB_MAP.md` §1 の 5）。
+- 待つ形は 2 つ。常駐の encode（待たない）で積んで結果を `download`／`download_many` で読み戻す経路（conv の順伝播・逆伝播）と、非常駐の演算を「ホスト入力 → バッファ → dispatch → 読み戻し」で実体化する経路（`dispatch_sync`。`docs/backend-metal-command-batching-design.md` §2.1・§2.2・§3.5）。
+- 共有バッチ（#1017）は encode-only の部品と常駐経路の cb をまとめるが、ホストが値を読む同期点は残る。逆伝播を 1 回の読み戻しにまとめる案は、「`backward_impl` が勾配をホスト専用で持ち、次の VJP が即座に値を要求するため、単独では遅延できない」とされている（同 §7.4.2 (a)）。
+- 同 §5 の代替案: (a) `waitUntilScheduled` のみは不採用（可視性 §3.6）。(c) `MTLDispatchTypeConcurrent` による並列化は保留。(d) `addCompletedHandler` は保留（block FFI の `unsafe` が増えることに見合う利点が明確でない）。
+- 常駐チェーン（#3251。同 §7.7。1 step の wait が 1 回）を C3 が使わない理由（`cb-map-4985/CB_MAP.md` §6）:
+  - 入口が `Sequential::train_step_resident` だけで、C3 の例は `Tape`・`Var` を直接呼ぶ
+  - ノードが列（直列）で、3 本の並列分岐と `cat` を表せない
+  - conv1d・時間軸の masked max・dropout(p>0) のノードがなく、`fit_on` の事前検査も拒否する
+  - 損失と最適化が MSE と SGD（内部入口は CrossEntropy と一部の Adam／AdamW）に限られる
+
+### 24.3 ラベルの A/B（#4988・#4989）
+
+cb と encoder にラベルを付けた（`0ea903275`）影響を、ラベルなし（A）とあり（B）の ABBA・各 6 run で比べた。判定規則（|D| ≤ S。S は round 間のばらつき。計測前に固定）の結果は `label-trace-4989/ab_judgement.txt`。
+
+| mode | 指標 | A 中央値 µs | B 中央値 µs | D = B−A µs | S µs | 判定 |
+| --- | --- | --- | --- | --- | --- | --- |
+| add | GPU 稼働 | 17739.7 | 17736.9 | −2.8 | 23.5 | 収まる |
+| add | 周期 | 32879.2 | 32915.7 | +36.5 | 64.5 | 収まる |
+| fill | GPU 稼働 | 15503.1 | 15495.5 | −7.6 | 19.9 | 収まる |
+| fill | 周期 | 36945.1 | 36987.1 | +42.0 | 200.8 | 収まる |
+
+- 結論: ラベル付きの記録は、ラベルなしと同じ値として扱える。§24.5 の値は B arm による。
+
+### 24.4 固定費（#4990）
+
+空き時間の 2 つの区間が、小さいカーネル 1 個の cb を 1 step 1 個ずつ投入したときにどれだけかかるかを測った（`cmdbuf-fixed-cost-4990/summary.txt`。sync・small。ms。5 round の中央値）。
+
+| 直前の間隔 µs | trace: commit→GPU 開始 | trace: GPU 終了→完了通知 | trace: round_trip | host-plain: commit→GPU 開始 | host-plain: round_trip |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 0.213 | 0.122 | 0.383 | 0.176 | 0.309 |
+| 250 | 0.211 | 0.121 | 0.380 | 0.176 | 0.309 |
+| 1000 | 0.202 | 0.114 | 0.350 | 0.174 | 0.304 |
+| 5000 | 0.655 | 0.169 | 0.827 | 0.533 | 0.686 |
+| 20000 | 0.715 | 0.194 | 0.905 | 0.562 | 0.771 |
+
+- 間隔 1000 µs 以下で commit→GPU 開始は 0.20〜0.21 ms（trace）、5000 µs 以上で 0.65〜0.72 ms に跳ねる。**跳ねる位置は未計測**（1000〜5000 µs の点がない）。
+- burst（続けて K 個を commit し最後の 1 個だけ待つ）の 1 個あたりの round_trip は、K=16 で 0.076 ms・K=22 で 0.071 ms（trace。host-plain は 0.055・0.058 ms）。sync の間隔 0 は 0.383 ms で、差は約 0.31 ms。これを、1 個ずつ待つ代わりに続けて commit したときの節約の目安に使う。**no-op に近い小さいカーネルの値で、C3 の cb の値ではない。**
+- `compare.txt` の比（固定費 × cb 数と §23.1 の比。0.8〜1.25 を一致とする）: 間隔 0〜1000 µs の commit→GPU 開始は add 1.06〜1.12・fill 1.01〜1.06 で、§23.1 と一致する。間隔 5000 µs 以上は 3.3〜3.8 で一致しない。
+- 制約: empty（カーネルなし）の cb は GPU 側の時刻がなく n/a。R5 は撮り直した（`cmdbuf-fixed-cost-4990/failed-trace-R5`）。
+
+### 24.5 空き時間の区間ごとの原因（#4991）
+
+B arm の step 合計（ms／step。run 間の中央値）。固定費で説明できる分は、各 cb の build が 1000 µs 以下なら間隔 1000 の値、5000 µs 以上なら間隔 5000 の値で割り当てた（その間の cb は下限＝間隔 1000・上限＝間隔 5000 の両方）。
+
+| 区間 | add | fill | 固定費で説明できる分（add／fill） | 原因 | 確かめられなかった理由 |
+| --- | --- | --- | --- | --- | --- |
+| ホスト処理（直前の完了通知〜次の commit） | 9.34 | 13.67 | 固定費の対象外 | 位置 0〜3 の前で走る逆伝播のホスト VJP（add は Max・Add・Relu、fill は Amax・MaskedFill・Relu）と conv 逆伝播の upload。位置 0〜3 の build の和は add 5.55 ms で step の build の約 59%。step の境界（AdamW・`make_batch`・Tape の作成・埋め込みの順伝播のホスト側）が 0.95 ms。**原因不明**: fill の masked_fill の前の 0.74 ms×3 | cb 間の区間に計測点がなく、内訳は別 run（層 d・層 A）のラベル別の合計との突き合わせにとどまる（`IDLE_ANALYSIS.md` §4・§5） |
+| commit 呼び出し | 0.25 | 0.31 | 同上 | 1 回 8.8〜37.5 µs。cb が大きいほど長い（conv 逆伝播 33〜38 µs） | なし（事実のみ） |
+| commit→GPU 開始 | 3.06 | 4.41 | 下限で 2.33／3.34・上限で 2.99／4.39。説明できない分は下限で 0.75／1.07、上限で 0.01／0.00 | 説明できない分は conv 逆伝播の 5 個（add の位置 1・2、fill の位置 0〜2。+291〜+350 µs）に集中する。**原因の候補**（確定ではない）: (1) 直前の GPU 空きが長いとき（build が 1.18〜1.48 ms の間）に GPU の状態が下がって起動が遅れる跳ね、(2) cb が束ねるバッファの数、(3) dispatch の数。別の事実として、C3 の cb の多くは固定費（下限）より 18〜102 µs 短い | 固定費の 1000〜5000 µs の点がない。`powermetrics` は sudo が要るため使っていない。Shader Timeline が無効で cb 内の dispatch ごとの時間がない（`IDLE_ANALYSIS.md` §2.4・§5） |
+| GPU 終了→完了通知 | 2.40 | 3.00 | 1.73〜1.91／2.40〜2.57。説明できない分は 0.49〜0.67／0.43〜0.61 | 説明できない分は大きい cb（観測 140〜185 µs。固定費は 114〜122 µs）に集まる。小さい cb（観測 75〜108 µs）は固定費より短い。**原因の候補**: 完了処理の量が GPU 時間・バッファ数・直前の空きに依る | GPU 時間が同じ 46〜47 µs の relu と amax でも 29 µs 違い、GPU 時間だけでは決まらない。バッファ数との関係は確かめていない（`IDLE_ANALYSIS.md` §3.3・§5） |
+
+表の下の整理（候補の効き方がここで分かれる）:
+
+- **待ち中の空き**（commit＋commit→GPU 開始＋GPU 終了→完了通知。位置ごとの中央値の和〈`per_cb.tsv` の SUM_POS〉で add 5.45・fill 7.58 ms）: cb を減らすか重ねれば減る。step 合計では 5.71・7.72 ms で、位置ごとの和とは 0.14〜0.26 ms ずれる。以降の式は位置ごとの値を使う。
+- **ホスト処理中の空き**（add 9.34・fill 13.67 ms）: 待ちを消しただけでは減らない。減るのは、その間に独立した GPU の仕事が走るか、ホスト処理そのものが GPU へ移るか消えるときだけである。
+
+### 24.6 候補の見込み（推定）
+
+#### 共通の式と入力
+
+- 1 個あたりの待ちのコスト: w_i = commit_i + (commit→GPU 開始)_i + (GPU 終了→完了通知)_i。`cb-idle-4991/per_cb.tsv` の B arm の位置ごとの値。add の w は位置 0〜15 で 378・693・769・304・282・325・337・313・333・309・331・207・234・209・208・215 µs（和 5.45 ms）。fill の位置 0〜2 は 739・753・774 µs、末尾の小さい 5 個は 202〜230 µs、和は 7.59 ms。
+- 残る 1 回の待ちの下限: 0.21〜0.38 ms。出典は C3 の小さい cb の w の最小（約 0.21 ms）と add の位置 0 の w（0.38 ms）。参考: 常駐チェーンの host_fixed は 228 µs（`docs/compat-resident-train-step-decision.md` §17.6。2 層 MLP の train の値で C3 の値ではない）。
+- 重ねて流すときの 1 個あたりの節約の目安: 0.31 ms（§24.4。sync の間隔 0 の round_trip 0.383 − burst の 0.076。no-op に近いカーネルの値）。
+- 割合の分母（step の周期。B arm）: add 32.92 ms・fill 36.99 ms（`ab_judgement.txt`）。GPU 稼働は 17.74・15.50 ms。
+- 候補どうしは同じ待ちを数えるため、**和を取らない**。
+- 重ねられる組の独立性: conv 逆伝播 k=7・5・3 の入力は自分の分岐の VJP の出力で、互いの結果を使わない（埋め込みの逆伝播だけが 3 本の dX の和を要する）。linear 逆伝播の dX と dW も互いに独立（`docs/backend-metal-command-batching-design.md` §7.4.1 (a′) と同じ形）。順伝播の分岐 k=3・5・7 も互いに独立だが、Tape の eager 評価が値を即座に返すため、そのままでは重ねられない。以上はコードの構造からの読みで、各候補の実装時に依存解析が要る（推定）。
+
+#### 候補の一覧
+
+| 候補 | 内容 | 減る時間の見込み（add／fill。ms／step。推定） | 式と入力 |
+| --- | --- | --- | --- |
+| A | 学習 1 step を encode-only のチェーンへ寄せる（#3251・`train_step_device_chain`。wait 1 回） | 下限（待ち中の空きだけ）: 5.1〜5.2／7.2〜7.4。上限（ホスト処理もすべて GPU 上か encode に置き換わり GPU 時間が不変という非現実的な上限）: 約 15.0／約 21.3 | 下限 = Σw − 残る 1 回 = 5.45−(0.21〜0.38)、7.59−(0.21〜0.38)。上限 = 周期 − GPU 稼働 − 0.21 = 32.92−17.74−0.21、36.99−15.50−0.21。VJP を GPU へ移すと GPU 時間が増える（`docs/autodiff-metal-vjp-gpu-fusion-decision.md` §6.1 の 1 カーネル 0.05〜0.3 ms）ため上限は実現しない |
+| B | Tape の逆伝播を encode-only にし、読み戻しを最後にまとめる（逆伝播の cb 6 → 1） | 待ちの部分: 2.2〜2.4／2.6〜2.8。ホスト VJP が GPU へ移る分は上の決定記録 §6.2 の C2 の範囲（add −0.2〜+1.3・fill +0.7〜+2.9）。conv の upload（`host_to_device` 計 1.29 ms）の一部も減りうる | 待ち = 逆伝播の 6 個の w の和（add 2.57・fill 2.99）−(0.21〜0.38)。ホスト VJP は層 d の値（add 1.64・fill 3.38。§22.4）。範囲の合計は出さない（項が別の決定記録の推定のため） |
+| C | `addCompletedHandler` で完了を受け、独立な cb を重ねて流す | 待ちの部分: 1.6〜2.4／1.6〜2.4。重なったホスト処理の分はさらに別（D2 と同じ上限の考え方） | 重ねられる組を conv 逆伝播 2・dX／dW 1・順伝播の分岐 2 と数え（上限 5 個）、下限 = 5×0.31 = 1.6、上限 = 該当 cb の w の和（add: 位置 1・2 の 1.46＋dW の 0.21＋順伝播 2 個で約 0.66 ＝ 約 2.3。fill: 同 1.53＋0.21＋0.66 ＝ 約 2.4）。今の Tape（eager 評価）のままでは重ねられる組は 0 に近い。「複数 cb を出して最後だけ待つ」こと自体は、既存の `synchronize_coalesced`（`download_many`）で handler なしにできる。handler 固有の利点は、待たずにメインスレッドを進められる点だけ |
+| D | conv 逆伝播 3 本の読み戻しを遅らせ、埋め込みの逆伝播の直前で 1 回だけ待つ（分析で見つかった候補） | D1（3 個を 1 個にまとめる）: 1.5〜1.6／1.5〜2.1。D2（commit して待たずに次の分岐のホスト VJP を進める）: D1 に加えて上限で約 3.2／約 4.1（合計の上限は約 4.9／約 6.2） | D1 = 位置 0〜2 の w の和（add 1.84・fill 2.27）−(add は 0.21〜0.38、fill は 0.21〜0.77)。D2 の加算分 = min(位置 1・2 の build の和, 先行する conv 逆伝播の GPU 時間) = add min(3.24, 7.15)、fill min(4.10, 7.15)。commit→GPU 開始の跳ね（+0.29〜0.35 ms×2〜3）も消えうる |
+| E | fill の relu → masked_fill → amax を 1 cb に融合する（add の `run_fused_then_max` と同型。fill 22 → 16 cb。分析で見つかった候補） | 0／1.9〜2.9 | 下限 = masked_fill と amax の w の和（fill の位置 7・8・11・12・15・16）= 1.86。上限 = §23.3 の「relu＋マスク＋max の周期への寄与」の fill 7.95 − add 5.08 = 2.87（ホスト処理を含む）。add は融合済みで 0 |
+| F | linear 逆伝播の dX・dW の gemm を 1 cb にまとめる（分析で見つかった候補） | 約 0.2／約 0.2 | 1 個分の w（add 位置 15 の 0.215・fill 位置 21 の 0.211） |
+| G | 順伝播の小さい 3 個（dropout の乗算・gemm・バイアス加算）を 1 cb にまとめる（分析で見つかった候補） | 約 0.4／約 0.4 | 3 個の w の和から 1 個分を引く（add 位置 11〜13: 0.650−0.209 = 0.44、fill 位置 17〜19: 0.641−0.209 = 0.43）。ホスト側の準備は減らない |
+| H | 起動の跳ねの回避（単独の施策ではなく副次効果として記録） | 上限で 0.75／1.07 | 下限側の説明できない分（§24.5）。conv 逆伝播の前の build が跳ねの位置（1.18〜1.48 ms）を下回れば消えうるが、仕組みは仮説のまま。ダミーの GPU 仕事で GPU の状態を保つ案は、電力を浪費するため候補にしない |
+
+### 24.7 候補ごとの影響
+
+「要確認」は、この調査では確かめていないことを指す。
+
+| 候補 | facade の公開 API | 内部 trait | 数値契約 | `unsafe`・依存 | 既存の決定記録との関係 |
+| --- | --- | --- | --- | --- | --- |
+| A | 追加が要る見込み（C3 は `Tape`・`Var` を直接使うため、新しい入口か `Sequential` のノード拡張が要る。並列分岐の表現も要る） | `ResidentChainNode` に conv1d・masked max・cat・dropout を足す。encode-only の部品と `_tracked` 面を追加する（既定 `Unsupported` の追加のみの見込み。要確認） | チェーンと Tape 経路の一致の扱いは `docs/compat-resident-train-step-decision.md` §11 の実装記録を要確認。amax の `g/k` は `docs/autodiff-amax-grad-distribution-decision.md` §5 | 新規の見込みなし（要確認） | 同決定記録 §0・§3・§5、`docs/backend-metal-command-batching-design.md` §7.7、`cb-map-4985/CB_MAP.md` §6、`fit_on_precheck.rs` の拒否 |
+| B | 変更なしの見込み | `TapeNode.value`・勾配（`Vec<Option<Tensor<f32>>>`）・全 VJP の型に波及する | VJP ごとの GPU 化は `docs/autodiff-metal-vjp-gpu-fusion-decision.md` §5 の分類に従う | `Tape` の `Send` の扱いが変わりうる。`MetalBuffer` に新規の `unsafe impl Send` が要る可能性（要確認） | 同 §7.3.3 (a)・§7.4.2 (a)、`docs/compat-resident-train-step-decision.md` §3 の案 B（不採用）、`docs/autodiff-metal-vjp-gpu-fusion-decision.md`（C2 は #4974 で見送り。再提案はしない）、`docs/perf/elementwise-vjp-backend-ops.md`（#1583 の REJECT） |
+| C | 変更なしの見込み | handler で受ける完了状態の持ち方（エラー伝播 §3.7・可視性 §3.6 との整合） | 計算は同じで順序だけが変わる（bit 同一の見込み。要確認） | block FFI で `unsafe` が増える。`addCompletedHandler` は block を受け取り、`block2` は `Cargo.lock` で objc2-metal の推移的依存（0.6.2）にあるだけで、`crates/backend-metal` の直接依存ではない。直接依存にする場合は deps-policy の Metal 区分（`objc2`・`objc2-foundation`・`objc2-metal`）の外になりユーザー承認が要る（要確認）。handler は Metal 側のスレッドで走るため、捕捉する状態に `Send`／`Sync` が要る | `docs/backend-metal-command-batching-design.md` §5 (d)（保留の理由は `unsafe` の増加に見合う利点が明確でないこと）・§5 (a)（可視性） |
+| D | 変更なし | `backward_impl` の内部の局所状態と conv 逆伝播の VJP（`conv_backward_resident.rs`）。局所状態に閉じれば `Tape: Send` には波及しない見込み（未確認） | 計算は同じで順序だけが変わる（bit 同一の見込み。要確認） | 新規の見込みなし（要確認） | 同 §7.4.2 (a) とぶつかる（勾配をホスト専用で持つ前提） |
+| E | 変更なし | `fused_max.rs`・`relu_add_max` と同型の融合経路（既定 `Unsupported` の追加、または既存の融合入口の拡張） | masked_fill は選択、amax の順伝播は max で、bit 一致が見込める（要確認） | 新規の見込みなし（要確認） | #4962 で対象外とした masked_fill＋amax の融合、`docs/autodiff-metal-vjp-gpu-fusion-decision.md` §4 の C2 の記述、#4896 |
+| F | 変更なし | `grad.rs` の `matmul_vjp` と `gemm_strided_nt_tn` の同期位置 | 独立した計算で、bit 同一の見込み | 新規の見込みなし | `docs/backend-metal-command-batching-design.md` §7.4.1 (a′)（#1563 の層内合流の前例） |
+| G | 変更なし | `fused_elementwise.rs` の elementwise 融合（既定 OFF）、または gemm の bias epilogue | epilogue のバイアス加算が別演算の加算と bit 一致するかは要確認（FMA 契約） | 新規の見込みなし | 同 §7.6（#2113。opt-in・既定 OFF・未実測） |
+| H | なし（他の候補の副次効果） | なし | なし | なし | `cb-idle-4991/IDLE_ANALYSIS.md` §2.4・§5 |
+
+### 24.8 所有者へ戻す論点
+
+- 候補 A〜G それぞれについて、採るかどうかの判断が要る。この節は採否を決めておらず、実装の issue も起票していない。
+- `IDLE_ANALYSIS.md` §5 の、確かめられなかった項目を確かめるか。方法の案と、所有者の判断が要る点は次のとおり。
+
+| 項目 | 確かめる方法（案） | 判断が要る点 |
+| --- | --- | --- |
+| 固定費の 1000〜5000 µs の点 | 4990 の sync-small に 1500・2000・3000 µs の間隔を足す | Mac mini の実機時間 |
+| GPU のクロック・電力状態 | `powermetrics` を同時に記録する | sudo が要る |
+| Shader Timeline | 有効にした記録 | 観測負荷が大きい可能性（§23.7） |
+| `dispatch_sync` の呼び出し元ラベル | 呼び出し元ごとのラベルを渡す | コード変更（実装 issue の起票） |
+| gemm と conv の経路 | 計測用ログで経路を記録する | コード変更（同上） |
+| cb 間の区間の内訳 | 各区間に計測点を入れる（example の変更） | 実装 issue の起票 |
+
+### 24.9 制約
+
+- 機体は Mac mini（Apple M4）1 台・1 日。M5・M4 Max・CUDA は測っていない。
+- 見込みはすべて推定で、式の入力は上の出典の値。実測の A/B を経ていない。
+- 固定費は no-op に近いカーネルの値で、C3 の多くの cb はその下限を下回る（§24.5）。burst の節約の目安 0.31 ms も同じ条件の値。
+- 区間名の一部は推定のまま（§24.1）。候補の和は取らない。
