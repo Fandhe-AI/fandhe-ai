@@ -9,6 +9,9 @@
 //! ```sh
 //! cargo run -p fandhe-ai-backend-metal --example cmdbuf_fixed_cost --release -- --round=1 --out=/abs/path.jsonl
 //! ```
+//!
+//! `--hold=<条件名> --seconds=<N>` は 1 条件だけを N 秒流し続ける負荷モード（powermetrics と同時に記録する
+//! イシュー #5000 用）。cb ごとの行は書かず、件数と commit→GPU 開始の中央値の要約 1 行だけを書く。
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -123,11 +126,40 @@ mod core {
         WARMUP_COUNT + conds.iter().map(Cond::cb_count).sum::<usize>()
     }
 
+    /// hold モードの上限秒（powermetrics の 60 秒を覆えば足りる）。
+    pub const HOLD_MAX_SECONDS: u64 = 600;
+
+    #[derive(Debug, PartialEq)]
+    pub struct Hold {
+        pub cond: Cond,
+        pub seconds: u64,
+    }
+
     #[derive(Debug, PartialEq)]
     pub struct Args {
         pub round: usize,
         pub out: String,
         pub probe_empty: bool,
+        pub hold: Option<Hold>,
+    }
+
+    /// 条件名（`Cond::name`）から条件を引く。
+    pub fn find_cond(name: &str) -> Option<Cond> {
+        conds().into_iter().find(|c| c.name() == name)
+    }
+
+    /// 中央値（偶数個は中央 2 個の平均）。空なら None。NaN は含めない前提。
+    pub fn median(v: &mut [f64]) -> Option<f64> {
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        let n = v.len();
+        Some(if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        })
     }
 
     /// 許可リスト方式で解析する。未知の引数・重複・相対パスの `--out` は拒否する。
@@ -135,6 +167,8 @@ mod core {
         let mut round: Option<usize> = None;
         let mut out: Option<String> = None;
         let mut probe = false;
+        let mut hold: Option<Cond> = None;
+        let mut seconds: Option<u64> = None;
         for arg in it {
             if let Some(v) = arg.strip_prefix("--round=") {
                 if round.is_some() {
@@ -158,16 +192,39 @@ mod core {
                     return Err("--probe-empty が重複している".into());
                 }
                 probe = true;
+            } else if let Some(v) = arg.strip_prefix("--hold=") {
+                if hold.is_some() {
+                    return Err("--hold が重複している".into());
+                }
+                hold = Some(find_cond(v).ok_or_else(|| format!("--hold の条件名が不正: '{v}'"))?);
+            } else if let Some(v) = arg.strip_prefix("--seconds=") {
+                if seconds.is_some() {
+                    return Err("--seconds が重複している".into());
+                }
+                let n: u64 = v.parse().map_err(|_| format!("--seconds が不正: '{v}'"))?;
+                if n == 0 || n > HOLD_MAX_SECONDS {
+                    return Err(format!("--seconds は 1〜{HOLD_MAX_SECONDS}"));
+                }
+                seconds = Some(n);
             } else {
                 return Err(format!(
-                    "未知の引数: '{arg}'（--round=<N> --out=<abs path> [--probe-empty]）"
+                    "未知の引数: '{arg}'（--round=<N> --out=<abs path> [--probe-empty | --hold=<条件名> --seconds=<N>]）"
                 ));
             }
+        }
+        let hold = match (hold, seconds) {
+            (Some(cond), Some(seconds)) => Some(Hold { cond, seconds }),
+            (None, None) => None,
+            _ => return Err("--hold と --seconds は両方指定する".into()),
+        };
+        if hold.is_some() && probe {
+            return Err("--hold と --probe-empty は同時に使えない".into());
         }
         Ok(Args {
             round: round.ok_or("--round が必要")?,
             out: out.ok_or("--out が必要")?,
             probe_empty: probe,
+            hold,
         })
     }
 
@@ -236,6 +293,54 @@ mod core {
             assert!(parse_args(a(&["--round=1"])).is_err());
             assert!(parse_args(a(&["--round=1", "--round=2", "--out=/x"])).is_err());
             assert!(parse_args(a(&["--round=1", "--out=/x", "--bogus"])).is_err());
+            assert_eq!(ok.hold, None);
+        }
+
+        #[test]
+        fn parse_hold() {
+            let ok = parse_args(a(&[
+                "--round=1",
+                "--out=/x",
+                "--hold=burst-small-k16",
+                "--seconds=80",
+            ]))
+            .unwrap();
+            let h = ok.hold.unwrap();
+            assert_eq!(h.cond.name(), "burst-small-k16");
+            assert_eq!(h.seconds, 80);
+            let base = ["--round=1", "--out=/x"];
+            let bad: [&[&str]; 7] = [
+                &["--hold=burst-small-k16"],
+                &["--seconds=80"],
+                &["--hold=nope", "--seconds=80"],
+                &["--hold=sync-small-g1000", "--seconds=0"],
+                &["--hold=sync-small-g1000", "--seconds=601"],
+                &["--hold=sync-small-g1000", "--seconds=80", "--probe-empty"],
+                &[
+                    "--hold=sync-small-g1000",
+                    "--hold=sync-small-g0",
+                    "--seconds=80",
+                ],
+            ];
+            for extra in bad {
+                let v: Vec<&str> = base.iter().chain(extra.iter()).copied().collect();
+                assert!(parse_args(a(&v)).is_err(), "{v:?}");
+            }
+        }
+
+        #[test]
+        fn find_cond_and_median() {
+            assert_eq!(
+                find_cond("sync-small-g5000"),
+                Some(Cond {
+                    kind: Kind::Small,
+                    mode: Mode::Sync { gap_us: 5000 }
+                })
+            );
+            assert_eq!(find_cond("sync-small-g7"), None);
+            assert_eq!(median(&mut []), None);
+            assert_eq!(median(&mut [3.0, 1.0, 2.0]), Some(2.0));
+            assert_eq!(median(&mut [4.0, 1.0, 2.0, 3.0]), Some(2.5));
         }
 
         #[test]
@@ -501,6 +606,85 @@ mod macos_impl {
         Ok(())
     }
 
+    /// 1 条件を `seconds` 秒流し続ける（hold モード）。検査は `run_cond` と同じで、違反なら Err。
+    /// - 書くもの: 要約 1 行（cb 数・systemUptime の開始／終了・host の commit→GPU 開始と 1 個あたり round_trip の中央値。秒）
+    fn run_hold(
+        ctx: &MetalContext,
+        pso: &Pso,
+        sink: &mut Sink,
+        round: usize,
+        cond: &Cond,
+        seconds: u64,
+    ) -> Result<(), String> {
+        let name = cond.name();
+        let limit = Duration::from_secs(seconds);
+        let t0 = Instant::now();
+        let start = now();
+        let mut c2g: Vec<f64> = Vec::new();
+        let mut rt: Vec<f64> = Vec::new();
+        let mut n_cb: usize = 0;
+        let mut n_iter: usize = 0;
+        while t0.elapsed() < limit {
+            match cond.mode {
+                Mode::Sync { gap_us } => {
+                    spin(gap_us);
+                    let label = format!("c5000:{name}:{n_iter}");
+                    let (cb, pre, post) = submit(ctx, pso, cond.kind, &label)?;
+                    cb.waitUntilCompleted();
+                    let pw = now();
+                    if !completed(&cb) {
+                        return Err(format!("cb {label} status={}", status_i(&cb)));
+                    }
+                    let (gs, ge) = (cb.GPUStartTime(), cb.GPUEndTime());
+                    if cond.kind == Kind::Small {
+                        if !sync_order_ok(pre, gs, ge, pw) {
+                            return Err(format!("時刻順序違反 {label}"));
+                        }
+                        c2g.push(gs - post);
+                    }
+                    rt.push(pw - pre);
+                    n_cb += 1;
+                }
+                Mode::Burst { k } => {
+                    spin(BURST_GAP_US);
+                    let mut cbs: Vec<(Cb, f64, f64)> = Vec::with_capacity(k);
+                    for i in 0..k {
+                        let label = format!("c5000:{name}:{n_iter}:{i}");
+                        cbs.push(submit(ctx, pso, cond.kind, &label)?);
+                    }
+                    if let Some((last, _, _)) = cbs.last() {
+                        last.waitUntilCompleted();
+                    }
+                    let pw = now();
+                    for (cb, pre, post) in &cbs {
+                        if !completed(cb) {
+                            return Err(format!("burst cb status={}", status_i(cb)));
+                        }
+                        if cond.kind == Kind::Small {
+                            let (gs, ge) = (cb.GPUStartTime(), cb.GPUEndTime());
+                            if !sync_order_ok(*pre, gs, ge, pw) {
+                                return Err(format!("burst 時刻順序違反 iter={n_iter}"));
+                            }
+                            c2g.push(gs - post);
+                        }
+                    }
+                    if let Some((_, pre0, _)) = cbs.first() {
+                        rt.push((pw - pre0) / k as f64);
+                    }
+                    n_cb += k;
+                }
+            }
+            n_iter += 1;
+        }
+        let end = now();
+        let fmt = |v: Option<f64>| v.map_or("null".to_string(), |x| format!("{x:.9}"));
+        sink.line(&format!(
+            "{{\"hold\":true,\"round\":{round},\"cond\":\"{name}\",\"seconds\":{seconds},\"n_cb\":{n_cb},\"n_iter\":{n_iter},\"uptime_start\":{start:.6},\"uptime_end\":{end:.6},\"host_commit_to_gpu_median\":{},\"host_round_trip_per_cb_median\":{}}}",
+            fmt(median(&mut c2g)),
+            fmt(median(&mut rt))
+        ))
+    }
+
     pub fn run() -> Result<(), String> {
         let args = parse_args(std::env::args().skip(1))?;
         let ctx = MetalContext::new().map_err(|e| format!("MetalContext::new: {e}"))?;
@@ -545,6 +729,10 @@ mod macos_impl {
             Some(WARMUP_COUNT),
             true,
         )?;
+        if let Some(h) = &args.hold {
+            std::thread::sleep(Duration::from_millis(COND_SEPARATOR_MS));
+            return run_hold(&ctx, &pso, &mut sink, args.round, &h.cond, h.seconds);
+        }
         for c in rotated(&conds(), args.round) {
             std::thread::sleep(Duration::from_millis(COND_SEPARATOR_MS));
             run_cond(&ctx, &pso, &mut sink, args.round, &c, None, false)?;
