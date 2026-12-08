@@ -1,0 +1,3 @@
+未計測（イシュー #4990）。
+理由: 実装時点で Mac mini（devbox）へ ssh が届かなかった（名前解決に失敗）。PROCEDURE.txt の中断条件に従い数値は載せない。
+計測は PROCEDURE.txt の手順で実施し、plain/・trace/・probe/・summary.txt・compare.txt を同ディレクトリへ追加する。
