@@ -138,8 +138,8 @@ test = true
 name = "gpu_fit"
 test = true
 
-# イシュー #4701: C3 学習 1 step の時間内訳を測る診断用 example。計測専用のため通常は
-# `cargo test` で実行しない（コンパイルは `--all-targets` で検査される）。
+# イシュー #4701: C3 学習 1 step の時間内訳を測る診断用 example。計測専用。`main` は走らず、
+# マスクの書き方（add／fill）の一致テストだけを `cargo test --workspace` で実行する。
 [[example]]
 name = "c3_train_breakdown"
-test = false
+test = true
