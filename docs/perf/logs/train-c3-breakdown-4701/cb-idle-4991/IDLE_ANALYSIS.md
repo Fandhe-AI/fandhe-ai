@@ -21,7 +21,7 @@ C3 学習 1 step の完了待ちのうち GPU が空いている 2 つの時間�
 
 ## 1. cb ごとの表
 
-- 値は `label-trace-4989` の B arm（ラベルあり）の中央値（run 内は intact step の中央値・run 間はその中央値）。A arm（ラベルなし）と `gpu-trace-4972/plain/P0-*`（§23.1 の出典）でも同じ表を作り、wait_pre・notify の step 合計は 0.03 ms 以内、build は 0.12 ms 以内で一致した（`summary.txt` の各節。ラベルの有無で値が変わらない再確認）。
+- 値は `label-trace-4989` の B arm（ラベルあり）の中央値（run 内は intact step の中央値・run 間はその中央値）。A arm（ラベルなし）と `gpu-trace-4972/plain/P0-*`（§23.1 の出典）でも同じ表を作り、B arm との差は wait_pre・notify の step 合計で 0.03 ms 以内、build で 0.02 ms 以内、P0 との差は notify で 0.04 ms 以内、build で 0.20 ms 以内（add +0.10〜0.11・fill +0.18〜0.20）で一致した（`summary.txt` の各節。ラベルの有無で値が変わらない再確認）。
 - 位置とコード順の対応は `cb-map-4985/CB_MAP.md` §4 の回転規則（add: 位置 0〜3 = コード順 13〜16、位置 p≥4 = p−3。fill: 位置 0〜3 = コード順 19〜22、位置 p≥4 = p−3）。ラベルは 240／240 step で期待列と一致（#4989）。
 - 「encode」は cb に積まれる `MetalContext::encode` の呼び出し回数、「dispatch」は encoder 内のカーネル起動の数。**trace からは cb あたり encoder 1 個しか見えない**ため、どちらもコードから数えた（根拠は表の下の §1.1）。確度の「確定」は分岐が定数で決まる行、「推定」は形状・ゲートに依る行。
 - 「直前の GPU 空き」は直前の cb の GPU 終了から GPU 開始までで、直前の完了通知・ホスト処理・commit・起動待ちを含む。位置 0 の直前は前の step の最後の cb（位置 15・21）である。
