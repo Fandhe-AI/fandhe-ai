@@ -402,7 +402,6 @@ mod macos_impl {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_cond(
         ctx: &MetalContext,
         pso: &Pso,

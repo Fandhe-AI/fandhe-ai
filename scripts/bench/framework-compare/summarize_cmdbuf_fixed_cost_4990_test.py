@@ -24,6 +24,25 @@ def synth(rnd, drop_gpu_for_empty=False):
     return cbs
 
 
+class CheckTraceRowsTest(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(S.check_trace_rows(synth(1, drop_gpu_for_empty=True), 1), [])
+
+    def test_zero_rows(self):
+        self.assertEqual(S.check_trace_rows([], 1), ["export が 0 行"])
+
+    def test_missing_completed_detected(self):
+        cbs = synth(1)
+        cbs[5] = cbs[5][:4] + (None,)
+        self.assertTrue(any("完了通知" in b for b in S.check_trace_rows(cbs, 1)))
+
+    def test_missing_gpu_for_small_detected(self):
+        cbs = synth(1)
+        n = 50 + 200 * 5  # warmup と sync-empty 5 条件の後が sync-small の先頭
+        cbs[n] = (cbs[n][0], cbs[n][1], None, None, cbs[n][4])
+        self.assertTrue(any("GPU 区間" in b for b in S.check_trace_rows(cbs, 1)))
+
+
 class SegmentTest(unittest.TestCase):
     def test_split_matches_expected(self):
         seg = S.segment_by_expected(synth(1), 1)

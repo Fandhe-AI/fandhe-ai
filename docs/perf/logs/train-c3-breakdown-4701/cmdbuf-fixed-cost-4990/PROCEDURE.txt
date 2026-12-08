@@ -52,7 +52,9 @@ round と統計
 中断条件（満たさなければ数値を載せず「未計測（理由）」と書く）
   - ssh が届かない
   - ps ゲート（ps_gate_c3_4833.sh・窓 10 秒）が発火（他のジョブは止めず kill せず中断して報告）
-  - xctrace の export が 0 行 / submissions の行数が期待 cb 数と不一致 / 条件の区切りが期待と不一致
+  - xctrace の export が 0 行 / submissions の行数が期待 cb 数と不一致 / 条件の区切りが期待と不一致 / completed の行が submissions より少ない / small の GPU 区間の行がない
+    （集計の check が検査する。欠落した完了通知を黙って捨てない）
+  - probe の submissions・completed が 20 行でない、または status が完了でない（check が probe/ を検査する）
   - status が Completed 以外の cb がある
   - small の cb で GPUStartTime / GPUEndTime が 0、または時刻順序が崩れる
       sync : pre_commit <= gpu_start <= gpu_end <= post_wait / burst: 最後の post_wait >= 全 cb の gpu_end
@@ -70,7 +72,7 @@ empty の事前 probe（本計測の前に 1 回）
   - 展開後は Spotlight（mds_stores・mdworker_shared）の落ち着きを ps -axo の名前一致で待つ（上限 20 分。pgrep -f は使わない）
   - 各プロセスの前後に ps ゲートを通し gate_outer.log に残す
   - xctrace は DEVELOPER_DIR をコマンドごとの環境変数だけで渡す（xcode-select・sudo・導入は変えない）。
-    記録ごとに専用 TMPDIR（mktemp -d）を使い終了時に消す。.trace は成否を問わず消し、XML は抽出後に消して cb.tsv.gz だけ残す
+    記録ごとに専用 TMPDIR（mktemp -d）を使い終了時に消す。.trace は成否を問わず消し、XML は匿名化して *.xml.gz として残し、抽出した cb.tsv.gz も残す
   - 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前> を伏せ、保存データに grep・zgrep をかけて 0 件を確かめる
   - 後片付けで消すのは自分の展開先・target・一時ディレクトリだけ（他のプロセスを名前一致で kill しない）
   - 置き場: probe/ plain/R<n>/ trace/R<n>/ gate_outer.log env/ summary.txt compare.txt

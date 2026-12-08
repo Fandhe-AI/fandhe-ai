@@ -236,13 +236,52 @@ def fmt(a):
     return "n/a" if a is None else f"{a[0]:.3f} ({a[1]:.3f}-{a[2]:.3f}) n={a[3]}"
 
 
+PROBE_COUNT = 20  # --probe-empty が流す空 cb の数（Rust 側と同一）
+
+
+def check_trace_rows(cbs, rnd):
+    """trace の cb 列の検査。0 行・完了通知の欠落・small の GPU 区間の欠落を違反として返す。"""
+    if not cbs:
+        return ["export が 0 行"]
+    bad = []
+    miss = sum(1 for c in cbs if c[4] is None)
+    if miss:
+        bad.append(f"完了通知の行が submissions より {miss} 行少ない")
+    try:
+        seg = segment_by_expected(cbs, rnd)
+    except ValueError as e:
+        return bad + [str(e)]
+    for name, rows in seg.items():
+        if ("small" in name or name == "warmup") and any(c[2] is None or c[3] is None for c in rows):
+            bad.append(f"{name}: GPU 区間の行が欠落")
+    return bad
+
+
+def check_probe(root):
+    """probe/<run>/ の検査: submissions と completed の行数が PROBE_COUNT と一致し、cbs.jsonl.gz の status が完了。"""
+    bad = []
+    for run in sorted(glob.glob(os.path.join(root, "probe", "*"))):
+        tsv = os.path.join(run, "cb.tsv.gz")
+        if os.path.exists(tsv):
+            cbs = read_cb_tsv(tsv)
+            done = sum(1 for c in cbs if c[4] is not None)
+            if len(cbs) != PROBE_COUNT or done != PROBE_COUNT:
+                bad.append(f"probe {os.path.basename(run)}: submissions {len(cbs)} / completed {done} != {PROBE_COUNT}")
+        else:
+            bad.append(f"probe {os.path.basename(run)}: cb.tsv.gz がない")
+        js = os.path.join(run, "cbs.jsonl.gz")
+        if os.path.exists(js):
+            rows = read_jsonl(js)
+            bad += [f"probe {os.path.basename(run)}: status={r['status']}" for r in rows
+                    if r["status"] != STATUS_COMPLETED]
+    return bad
+
+
 def cmd_check(root):
     problems = []
     for rnd, p in round_dirs(os.path.join(root, "trace")):
-        try:
-            segment_by_expected(read_cb_tsv(os.path.join(p, "cb.tsv.gz")), rnd)
-        except ValueError as e:
-            problems.append(f"trace R{rnd}: {e}")
+        problems += [f"trace R{rnd}: {b}" for b in check_trace_rows(read_cb_tsv(os.path.join(p, "cb.tsv.gz")), rnd)]
+    problems += check_probe(root)
     for src in ("trace", "plain"):
         for rnd, p in round_dirs(os.path.join(root, src)):
             rows = read_jsonl(os.path.join(p, "cbs.jsonl.gz"))
