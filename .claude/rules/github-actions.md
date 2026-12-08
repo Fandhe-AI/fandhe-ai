@@ -13,7 +13,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 ## runner と visibility
 
 - 本リポジトリは **public**（`gh repo view --json visibility`）。public は GitHub ホステッド（`ubuntu-latest`）が正
-- self-hosted は使わない。例外（組織承認済み。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）は `ai-review.yml` が呼ぶ reusable workflow（`ai-review-multi.yml`）の review ジョブ（provider: codex・antigravity と、gate の外の local LLM）のみ。provider ごとの self-hosted の専用 runner（非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）で、runner は呼び出し先が決め、本リポ側の yml には runner 宣言が現れない。適用条件は Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。public で self-hosted を使うと fork PR 経由で任意コードが実行されうるため、例外を増やさない
+- self-hosted は使わない。例外（組織承認済み。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）は `ai-review.yml` が呼ぶ reusable workflow（`ai-review-multi.yml`）の review ジョブ（provider: codex・antigravity・local LLM）のみ。provider ごとの self-hosted の専用 runner（非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）で、runner は呼び出し先が決め、本リポ側の yml には runner 宣言が現れない。適用条件は Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。public で self-hosted を使うと fork PR 経由で任意コードが実行されうるため、例外を増やさない
 - 逆戻りは `scripts/check-workflow-runner-policy.sh`（ci.yml の `runner-policy` ジョブ・`make runner-policy`）が検知する。macOS / Windows が必要な場合もまず Linux ホステッドのクロスターゲット検査（`build` ジョブ参照）で代替できないか検討する
 - 詳細は `ci.md`「runner」節を参照
 

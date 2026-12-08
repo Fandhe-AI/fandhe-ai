@@ -275,7 +275,7 @@ prompt に埋め込まれた P0/P1 基準に**加えて**適用する（優先�
   `.unwrap()` / `.expect()`、panic を境界外へ漏らす経路は P1。エラーは型付きエラーと
   する
 - **CI 規約（P1）**: GitHub ホステッド（`ubuntu-latest`）既定（public 区分。例外は
-  ai-review の review ジョブ〈codex・antigravity と、gate の外の local LLM〉のみ）・
+  ai-review の review ジョブ〈codex・antigravity・local LLM〉のみ）・
   self-hosted への逆戻りは P1（#457 Phase 1〜3 完了・移行済み。`runs-on: self-hosted` の出現は `runner-policy` 契約検査〈#472〉でも
   fail する）・larger runner（有料の大型ホステッドランナー）の使用・
   `timeout-minutes` 必須（reusable workflow 呼び出しジョブを除く）・action /
