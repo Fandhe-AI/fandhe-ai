@@ -18,6 +18,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import summarize_gpu_trace_c3_4972 as B  # noqa: E402
+from checksum_contract import CHECKSUM_ABS_TOL, CHECKSUM_REL_TOL  # noqa: E402
 
 LABEL_TABLE = "metal-application-encoders-list"
 CB_LABEL_COL = "cmdbuffer-label"
@@ -28,8 +29,6 @@ EXPECTED = {
     "add": [IM, IM, IM, DS, DS, IM, DS, IM, DS, IM, DS, DS, DS, DS, GS, GS],
     "fill": [IM] * 3 + [DS, DS, IM] + [DS] * 3 + [IM] + [DS] * 3 + [IM] + [DS] * 3 + [DS] * 3 + [GS] * 2,
 }
-REL_TOL = 1e-3
-ABS_TOL = 1e-5
 WALL_DIFF_MAX = 0.05
 MIN_ROUNDS = 3
 RUN_RE = re.compile(r"^(add|fill)-([AB])-r(\d+)-([ab])$")
@@ -132,7 +131,7 @@ def run_meta(run, warmup):
 
 def loss_close(a, b):
     d = abs(a - b)
-    return d < ABS_TOL or d / max(abs(a), abs(b), 1e-30) < REL_TOL
+    return d < CHECKSUM_ABS_TOL or d / max(abs(a), abs(b), 1e-30) < CHECKSUM_REL_TOL
 
 
 def cmd_checks(runs, warmup):

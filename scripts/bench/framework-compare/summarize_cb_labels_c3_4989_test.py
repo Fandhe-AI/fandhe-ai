@@ -104,8 +104,30 @@ class JudgeTest(unittest.TestCase):
         self.assertTrue(res[0][5])
 
     def test_bad_run_name(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaises(SystemExit):
             L.judge(["/t/foo"], 0)
+
+    @staticmethod
+    def names(rounds, skip=(), extra=()):
+        out = ["add-%s-r%d-%s" % (a, r, s) for r in rounds for a in "AB" for s in "ab"]
+        return ["/t/" + n for n in out if n not in skip] + list(extra)
+
+    def test_design_ok(self):
+        L.check_design(self.names([1, 2, 3]))
+
+    def test_design_too_few_rounds(self):
+        with self.assertRaises(SystemExit):
+            L.check_design(self.names([1, 2]))
+
+    def test_design_duplicate(self):
+        with self.assertRaises(SystemExit):
+            L.check_design(self.names([1, 2, 3], extra=["/t/add-A-r1-a"]))
+
+    def test_design_missing_arm_or_side(self):
+        with self.assertRaises(SystemExit):
+            L.check_design(self.names([1, 2, 3], skip=("add-B-r2-b",)))
+        with self.assertRaises(SystemExit):
+            L.check_design(self.names([1, 2, 3], skip=("add-A-r1-a", "add-A-r1-b")))
 
 
 if __name__ == "__main__":
