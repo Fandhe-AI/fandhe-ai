@@ -14,7 +14,10 @@
 //!   backend-metal の既定 OFF の診断フック（`#[doc(hidden)]`）を逆伝播の間だけ有効にする。
 //!
 //! 使い方: `cargo run --release -p fandhe-ai --example c3_train_breakdown -- \
-//!   --device cpu|metal --layer 0|a|b|d --seq-len 128 --steps 70 --warmup 10 --out <jsonl>`
+//!   --device cpu|metal --layer 0|a|b|d --seq-len 128 --steps 70 --warmup 10 [--mask-mode add|fill] --out <jsonl>`
+//!
+//! `--mask-mode`（既定 add）: 詰め物の書き方。add は `relu + mask → max`、fill は
+//! `masked_fill(pad, -1e9) → amax`。出力の全行に `mask_mode` を載せる。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -38,6 +41,53 @@ const KERNELS: [usize; 3] = [3, 5, 7];
 const CLASSES: usize = 9;
 const DROPOUT: f32 = 0.3;
 const PAD_NEG: f32 = -1e9;
+
+/// 詰め物マスクの書き方。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MaskMode {
+    Add,
+    Fill,
+}
+impl MaskMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            MaskMode::Add => "add",
+            MaskMode::Fill => "fill",
+        }
+    }
+    fn parse(s: &str) -> Result<Self, Err> {
+        match s {
+            "add" => Ok(MaskMode::Add),
+            "fill" => Ok(MaskMode::Fill),
+            _ => Err(format!("未知の --mask-mode {s}（add|fill）").into()),
+        }
+    }
+}
+
+/// `mask_max` に渡すマスク。
+enum MaskArg<'a, 't> {
+    Add(&'a Var<'t>),
+    Fill(&'a Tensor<bool>),
+}
+
+/// 時間軸（dim 2）のマスク付き最大値。本体・層 B・テストが共通で通る。
+fn mask_max<'t>(r: &Var<'t>, m: MaskArg<'_, 't>) -> Result<Var<'t>, Err> {
+    Ok(match m {
+        MaskArg::Add(mask) => r.add(mask)?.max(Some(2))?,
+        MaskArg::Fill(pad) => r.masked_fill(pad, PAD_NEG)?.amax(Some(2))?,
+    })
+}
+
+/// 加算マスク（0 か `PAD_NEG`）から、0 でない位置を真にした bool マスクを作る。
+fn pad_mask(mask: &Tensor<f32>) -> Result<Tensor<bool>, Err> {
+    let v: Vec<bool> = mask
+        .as_slice()
+        .ok_or("mask が非 contiguous")?
+        .iter()
+        .map(|x| *x != 0.0)
+        .collect();
+    Ok(Tensor::from_slice(&v, mask.shape())?)
+}
 
 /// 決定的な xorshift64*。暗号用途ではない。
 struct Rng(u64);
@@ -157,21 +207,38 @@ struct BdStep {
     metal: fandhe_ai_backend_metal::fixed_cost_diag::FixedCostCountersSnapshot,
 }
 
+/// `train_step` の計測設定。
+#[derive(Clone, Copy)]
+struct StepCfg {
+    t: usize,
+    prof_on: bool,
+    bd_on: bool,
+    mask_mode: MaskMode,
+}
+
 /// 1 step（データ準備 → 順伝播 → 逆伝播 → AdamW 更新 → padding 行のゼロ戻し）。
 fn train_step(
     mk_tape: &dyn Fn() -> Result<Tape, Err>,
     params: &mut Vec<Tensor<f32>>,
     opt: &mut AdamW,
     rng: &mut Rng,
-    t: usize,
-    prof_on: bool,
-    bd_on: bool,
+    cfg: StepCfg,
 ) -> Result<StepResult, Err> {
+    let StepCfg {
+        t,
+        prof_on,
+        bd_on,
+        mask_mode,
+    } = cfg;
     let mut prof = Prof::new(prof_on);
     let t_start = Instant::now();
 
     prof.start();
     let batch = make_batch(rng, t)?;
+    let pad = match mask_mode {
+        MaskMode::Fill => Some(pad_mask(&batch.mask)?),
+        MaskMode::Add => None,
+    };
     prof.end("data_prep", None);
 
     prof.start();
@@ -192,8 +259,11 @@ fn train_step(
         let c = x.conv1d(&leaves[1 + 2 * i], Some(&leaves[2 + 2 * i]), 1, k / 2, 1, 1)?;
         prof.end(conv_name(i), Some(&c));
         let r = c.relu();
-        let m = r.add(&mask)?;
-        let mx = m.max(Some(2))?;
+        let arg = match &pad {
+            Some(p) => MaskArg::Fill(p),
+            None => MaskArg::Add(&mask),
+        };
+        let mx = mask_max(&r, arg)?;
         prof.end("fwd_relu_mask_max", Some(&mx));
         pooled.push(mx);
     }
@@ -294,6 +364,7 @@ struct Args {
     steps: usize,
     warmup: usize,
     out: String,
+    mask_mode: MaskMode,
 }
 
 fn parse_args() -> Result<Args, Err> {
@@ -304,6 +375,7 @@ fn parse_args() -> Result<Args, Err> {
         steps: 70,
         warmup: 10,
         out: String::new(),
+        mask_mode: MaskMode::Add,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -315,6 +387,7 @@ fn parse_args() -> Result<Args, Err> {
             "--steps" => a.steps = v.parse()?,
             "--warmup" => a.warmup = v.parse()?,
             "--out" => a.out = v,
+            "--mask-mode" => a.mask_mode = MaskMode::parse(&v)?,
             _ => return Err(format!("未知の引数 {k}").into()),
         }
     }
@@ -375,14 +448,17 @@ fn layer_b(
     t: usize,
     w: &mut dyn Write,
     device: &str,
+    mode: MaskMode,
 ) -> Result<(), Err> {
     let mut rng = Rng(7);
     let reps = 30;
     let mut emit = |name: &str, r: (f64, f64)| -> Result<(), Err> {
         writeln!(
             w,
-            "{{\"kind\":\"op\",\"device\":\"{device}\",\"seq_len\":{t},\"op\":\"{name}\",\"fwd_us\":{:.1},\"bwd_us\":{:.1}}}",
-            r.0, r.1
+            "{{\"kind\":\"op\",\"device\":\"{device}\",\"seq_len\":{t},\"op\":\"{name}\",\"fwd_us\":{:.1},\"bwd_us\":{:.1},\"mask_mode\":\"{}\"}}",
+            r.0,
+            r.1,
+            mode.as_str()
         )?;
         Ok(())
     };
@@ -412,11 +488,21 @@ fn layer_b(
     }
     let c = uniform(&mut rng, &[BATCH, CH, t], 1.0)?;
     let mk = make_batch(&mut rng, t)?.mask;
+    let pad = match mode {
+        MaskMode::Fill => Some(pad_mask(&mk)?),
+        MaskMode::Add => None,
+    };
     emit(
         "relu_mask_max",
         bench_op(mk_tape, reps, |tp| {
-            let (cv, mv) = (tp.var(&c), tp.var_no_grad(&mk));
-            let o = cv.relu().add(&mv)?.max(Some(2))?;
+            let cv = tp.var(&c);
+            let o = match &pad {
+                Some(p) => mask_max(&cv.relu(), MaskArg::Fill(p))?,
+                None => {
+                    let mv = tp.var_no_grad(&mk);
+                    mask_max(&cv.relu(), MaskArg::Add(&mv))?
+                }
+            };
             Ok((vec![cv], o))
         })?,
     )?;
@@ -449,7 +535,13 @@ fn main() -> Result<(), Err> {
     let mut out = std::fs::File::create(&args.out)?;
     fandhe_ai::manual_seed(1234);
     if args.layer == "b" {
-        return layer_b(&*mk_tape, args.seq_len, &mut out, &args.device);
+        return layer_b(
+            &*mk_tape,
+            args.seq_len,
+            &mut out,
+            &args.device,
+            args.mask_mode,
+        );
     }
     let prof_on = args.layer == "a";
     let bd_on = args.layer == "d";
@@ -471,9 +563,12 @@ fn main() -> Result<(), Err> {
             &mut params,
             &mut opt,
             &mut rng,
-            args.seq_len,
-            prof_on,
-            bd_on,
+            StepCfg {
+                t: args.seq_len,
+                prof_on,
+                bd_on,
+                mask_mode: args.mask_mode,
+            },
         )?;
         losses.push(r.loss);
         if s >= args.warmup {
@@ -503,7 +598,7 @@ fn main() -> Result<(), Err> {
     let sec_json = sec_json.trim_end_matches(',');
     writeln!(
         out,
-        "{{\"kind\":\"step\",\"layer\":\"{}\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{},\"step_us_median\":{:.1},\"step_us_q1\":{:.1},\"step_us_q3\":{:.1},\"sections_us_median\":{{{}}},\"sum_of_sections_us\":{:.1},\"loss_first\":{},\"loss_last\":{},\"all_finite\":{},\"pad_row_zero\":{}}}",
+        "{{\"kind\":\"step\",\"layer\":\"{}\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{},\"step_us_median\":{:.1},\"step_us_q1\":{:.1},\"step_us_q3\":{:.1},\"sections_us_median\":{{{}}},\"sum_of_sections_us\":{:.1},\"loss_first\":{},\"loss_last\":{},\"all_finite\":{},\"pad_row_zero\":{},\"mask_mode\":\"{}\"}}",
         args.layer,
         args.device,
         args.seq_len,
@@ -516,7 +611,8 @@ fn main() -> Result<(), Err> {
         losses[0],
         losses[losses.len() - 1],
         all_finite,
-        pad_ok
+        pad_ok,
+        args.mask_mode.as_str()
     )?;
     if bd_on {
         emit_bd(&mut out, &args, &bd_steps, pct(&sorted, 0.5))?;
@@ -647,12 +743,69 @@ fn emit_bd(
     let metal = String::new();
     writeln!(
         w,
-        "{{\"kind\":\"backward_breakdown\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{n},\"step_us_median_layer_d\":{step_us_median:.1},\"backward_wall_us\":{wall:.1},\"total_us\":{total:.1},\"phase_sum_us\":{sum_ph:.1},\"loop_residual_us\":{resid:.1},\"teardown_outside_backward_us\":{tear:.1},\"total_inner\":{{{}}},\"phases\":{{{}}},\"vjp_by_label\":{{{}}}{metal}}}",
+        "{{\"kind\":\"backward_breakdown\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{n},\"step_us_median_layer_d\":{step_us_median:.1},\"backward_wall_us\":{wall:.1},\"total_us\":{total:.1},\"phase_sum_us\":{sum_ph:.1},\"loop_residual_us\":{resid:.1},\"teardown_outside_backward_us\":{tear:.1},\"total_inner\":{{{}}},\"phases\":{{{}}},\"vjp_by_label\":{{{}}}{metal},\"mask_mode\":\"{}\"}}",
         args.device,
         args.seq_len,
         inner_json(&total_inner),
         phases.join(","),
-        vjp.join(",")
+        vjp.join(","),
+        args.mask_mode.as_str()
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1 step 目の損失を、指定の書き方で計算する（状態を毎回そろえる）。
+    fn first_loss(mode: MaskMode, t: usize) -> f32 {
+        fandhe_ai::manual_seed(1234);
+        let mut params = init_params(42).unwrap();
+        zero_row0(&mut params[0]).unwrap();
+        let mut opt = AdamW::new(AdamWConfig {
+            lr: 1e-3,
+            weight_decay: 1e-4,
+            ..AdamWConfig::default()
+        })
+        .unwrap();
+        let mut rng = Rng(99);
+        let cfg = StepCfg {
+            t,
+            prof_on: false,
+            bd_on: false,
+            mask_mode: mode,
+        };
+        let mk: &dyn Fn() -> Result<Tape, Err> = &|| Ok(fandhe_ai::tape());
+        train_step(mk, &mut params, &mut opt, &mut rng, cfg)
+            .unwrap()
+            .loss
+    }
+
+    #[test]
+    fn fill_loss_matches_add_first_step() {
+        for t in [8usize, 13] {
+            let a = first_loss(MaskMode::Add, t);
+            let f = first_loss(MaskMode::Fill, t);
+            assert!(a.is_finite() && f.is_finite());
+            assert_eq!(a, f, "t={t}");
+        }
+    }
+
+    #[test]
+    fn mask_max_forward_matches() {
+        let mut rng = Rng(5);
+        let t = 13;
+        let c = uniform(&mut rng, &[BATCH, CH, t], 1.0).unwrap();
+        let mask = make_batch(&mut rng, t).unwrap().mask;
+        let pad = pad_mask(&mask).unwrap();
+        let tp = fandhe_ai::tape();
+        let cv = tp.var(&c);
+        let mv = tp.var_no_grad(&mask);
+        let a = mask_max(&cv.relu(), MaskArg::Add(&mv)).unwrap().to_tensor();
+        let f = mask_max(&cv.relu(), MaskArg::Fill(&pad))
+            .unwrap()
+            .to_tensor();
+        assert_eq!(a.as_slice().unwrap(), f.as_slice().unwrap());
+    }
 }
