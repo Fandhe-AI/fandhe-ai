@@ -6809,7 +6809,7 @@ fn reduce_bias_grad(g: &Tensor<f32>, target_shape: &[usize]) -> Tensor<f32> {
 /// `materialize_fallible` 経由で view になりうる）の双方を独立に
 /// [`Tensor::as_view_slice`]（全 strides が非負な限り `contiguous()` を経由せず
 /// storage を借用で読む。真に contiguous なケースも同じ formula で読める）で読み、
-/// 出力を 1 パスで構築する。`as_view_slice` が `None`
+/// 出力を 1 パス（確保 1 回）で構築し、`Tensor::new` へムーブして複製しない。`as_view_slice` が `None`
 /// （負 stride 等。現行公開 API の `transpose`/`narrow`/`broadcast_to` は負 stride を
 /// 生成しないため到達しないが fail-safe）の場合や shape 不一致・オフセット計算の
 /// オーバーフロー等、想定外の状態を検知した場合は、静かに 0 で埋めたり判定を
@@ -6823,7 +6823,7 @@ fn elementwise_mul_mask(
 ) -> Tensor<f32> {
     let shape = g.shape().to_vec();
     if let Some(out) = try_elementwise_mul_mask_strided(g, mask_src, &shape, &keep) {
-        return build_tensor(out, &shape);
+        return mask_out_into_tensor(out, &shape);
     }
     let g_data = dense_vec(g);
     let mask_data = dense_vec(mask_src);
@@ -6833,6 +6833,22 @@ fn elementwise_mul_mask(
         .map(|(&gv, &mv)| if keep(mv) { gv } else { 0.0 })
         .collect();
     build_tensor(out, &shape)
+}
+
+/// 出力 `Vec` を複製せず `Tensor` へムーブする。
+/// 長さが shape の要素数と一致しない契約違反時は 0 埋めの `build_tensor` へ落とす。
+fn mask_out_into_tensor(out: Vec<f32>, shape: &[usize]) -> Tensor<f32> {
+    let numel = shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d));
+    if numel != Some(out.len()) {
+        return build_tensor(out, shape);
+    }
+    match Tensor::new(out, shape) {
+        Ok(t) => t,
+        Err(_) => {
+            debug_assert!(false, "mask_out_into_tensor: 長さ検査後の Tensor::new 失敗");
+            Tensor::scalar(0.0)
+        }
+    }
 }
 
 /// [`elementwise_mul_mask`] の stride 対応主経路。読み出しに失敗しうる
@@ -6864,12 +6880,13 @@ fn try_elementwise_mul_mask_strided(
     // ベクトル化を妨げない（`MaskReadOperand::read` 経由の一般化した
     // 経路は非連続 view 専用に限定する）。
     if let (MaskReadOperand::Contig(g_s), MaskReadOperand::Contig(m_s)) = (&g_op, &mask_op) {
-        return Some(
+        let mut out = fandhe_ai_tensor_core::alloc::take_cleared_f32(numel);
+        out.extend(
             g_s.iter()
                 .zip(m_s.iter())
-                .map(|(&gv, &mv)| if keep(mv) { gv } else { 0.0 })
-                .collect(),
+                .map(|(&gv, &mv)| if keep(mv) { gv } else { 0.0 }),
         );
+        return Some(out);
     }
 
     if shape.len() == 2 {
@@ -8156,6 +8173,10 @@ pub(crate) fn extremum_even_split_vjp(
 #[cfg(test)]
 #[path = "grad_extremum_vjp_tests.rs"]
 mod extremum_vjp_tests;
+
+#[cfg(test)]
+#[path = "grad_relu_mask_vjp_tests.rs"]
+mod relu_mask_vjp_tests;
 
 /// 各 lane（`dim` 軸に沿った 1 本の列。`dim = None` は全要素で 1 lane）の走査規則を
 /// 1 か所に集めた共通イテレータ（`create_graph` の選択縮約 cgrad 用。イシュー #3789・
