@@ -19,6 +19,7 @@ use fandhe_ai_tensor_core::dispatch::DeviceCaps;
 use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
 use objc2_metal::{
     MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily,
@@ -52,6 +53,9 @@ type MtlComputeEncoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
 /// で、`synchronize` が実行時エラーを検出した際にまとめて `set` する
 /// （設計文書 §3.7 (2)。「encode 後に別 API で登録」方式は、その間に
 /// 別スレッドの `synchronize` が割り込む競合があるため採らない）。
+///
+/// `cmd_buf`・`encoder` のラベルは、このバッチを開いた dispatch のラベル
+/// （[`MetalContext::encode`] の「計測用ラベル」）。
 struct Batch {
     cmd_buf: Retained<MtlCommandBuffer>,
     encoder: Option<Retained<MtlComputeEncoder>>,
@@ -63,6 +67,10 @@ struct Batch {
     /// `synchronize_observed` が `waitUntilCompleted` 後に読んで該当トークンだけへ失敗を set する。
     status_checks: Vec<StatusCheck>,
 }
+
+/// テスト用: （コマンドバッファのラベル, エンコーダのラベル）。
+#[cfg(test)]
+type DebugLabels = (Option<String>, Option<String>);
 
 /// [`Batch::status_checks`] の 1 要素。GPU が非 0 を書いたら `token` へ `InvalidArgument` を登録する。
 struct StatusCheck {
@@ -403,6 +411,22 @@ impl MetalContext {
         Ok(slots.open.as_ref().map_or(0, |b| b.tokens.len()))
     }
 
+    /// テスト専用: 開いているバッチのコマンドバッファとエンコーダのラベルを返す。
+    /// 開いたバッチが無ければ `None`。
+    #[cfg(test)]
+    pub(crate) fn open_batch_debug_labels(&self) -> Result<Option<DebugLabels>, MetalError> {
+        let slots = self.lock_batch("open_batch_debug_labels")?;
+        Ok(slots.open.as_ref().map(|b| {
+            (
+                b.cmd_buf.label().map(|l| l.to_string()),
+                b.encoder
+                    .as_ref()
+                    .and_then(|e| e.label())
+                    .map(|l| l.to_string()),
+            )
+        }))
+    }
+
     /// [`crate::pool::PooledMetalHandle::drop`] から呼ばれる、プールバッファ返却の
     /// GPU 完了待ち判定（設計文書 §3.3「Metal」・§3.5）。
     ///
@@ -455,6 +479,18 @@ impl MetalContext {
     /// `commandBuffer()`／`computeCommandEncoder()` は autoreleased なオブジェクトを
     /// 返す。Rust バイナリには周囲の autorelease pool が無いため、`autoreleasepool`
     /// で囲まないと `encode` のたびに一時オブジェクトがプロセス寿命分蓄積する。
+    ///
+    /// # 計測用ラベル
+    ///
+    /// Metal System Trace 上で呼び出し元を識別できるよう、コマンドバッファと
+    /// コンピュートエンコーダに `label` を付ける。付与は常時有効で、同期回数・
+    /// dispatch 内容は変えない。
+    ///
+    /// - バッチを開いた `encode`（flush・`synchronize` 後の最初、または 256 件の
+    ///   自動 flush 後の最初）の `label` が、そのバッチのコマンドバッファと
+    ///   エンコーダ双方のラベルになる。
+    /// - 同じバッチへ後から積んだ dispatch の `label` は両ラベルへ反映しない
+    ///   （dispatch ごとのラベルは `BatchMeta::labels` に残る）。
     pub(crate) fn encode<F>(
         &self,
         label: &'static str,
@@ -526,6 +562,7 @@ impl MetalContext {
                     .queue
                     .commandBuffer()
                     .ok_or(MetalError::CommandBufferCreation)?;
+                cmd_buf.setLabel(Some(&NSString::from_str(label)));
                 // イシュー #1099 診断カウンタ: 新規コマンドバッファ生成の
                 // たびに 1 カウントする（バッチが開くたび = 1 回）。
                 self.diag_command_buffers.fetch_add(1, Ordering::Relaxed);
@@ -556,6 +593,7 @@ impl MetalContext {
                     .cmd_buf
                     .computeCommandEncoder()
                     .ok_or(MetalError::ComputeEncoderCreation)?;
+                encoder.setLabel(Some(&NSString::from_str(label)));
                 batch.encoder = Some(encoder);
             }
             let encoder =
@@ -824,6 +862,8 @@ impl MetalContext {
     /// （`GemmCase::dispatch`）と同一にし、v1 系と揃える（バックエンド間
     /// 比較の計測条件を崩さないため）。
     ///
+    /// ラベルは `"dispatch_sync"` 固定のため、trace 上では呼び出し元を区別できない。
+    ///
     /// `resources` を渡さない（`&[]`）のは、このバッファ列が
     /// `synchronize()` 完了まで呼び出し元の関数スコープで生存する契約
     /// （呼び出し元が `dispatch_sync` の戻り待ちを行う）ため、
@@ -851,5 +891,72 @@ impl Drop for MetalContext {
     /// ような panic 経路ではない）。
     fn drop(&mut self) {
         let _ = self.synchronize();
+    }
+}
+
+#[cfg(test)]
+mod debug_label_tests {
+    use super::*;
+
+    fn labels(ctx: &MetalContext) -> (Option<String>, Option<String>) {
+        ctx.open_batch_debug_labels()
+            .expect("lock")
+            .expect("open batch")
+    }
+
+    fn noop(label: &'static str, ctx: &MetalContext) {
+        ctx.encode(label, &[], None, |_| {}).expect("encode");
+    }
+
+    fn both(l: &str) -> (Option<String>, Option<String>) {
+        (Some(l.to_string()), Some(l.to_string()))
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn batch_label_is_first_dispatch_label() {
+        let ctx = MetalContext::new().expect("metal context");
+        let before = ctx.diagnostic_batch_counters();
+        noop("label_a", &ctx);
+        noop("label_b", &ctx);
+        assert_eq!(labels(&ctx), both("label_a"));
+        let after = ctx.diagnostic_batch_counters();
+        assert_eq!(after.command_buffers - before.command_buffers, 1);
+        assert_eq!(after.encode_calls - before.encode_calls, 2);
+        assert_eq!(after.wait_until_completed, before.wait_until_completed);
+        ctx.synchronize().expect("sync");
+        assert!(ctx.open_batch_debug_labels().expect("lock").is_none());
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn new_batch_after_synchronize_gets_new_label() {
+        let ctx = MetalContext::new().expect("metal context");
+        noop("label_a", &ctx);
+        ctx.synchronize().expect("sync");
+        noop("label_c", &ctx);
+        assert_eq!(labels(&ctx), both("label_c"));
+        ctx.synchronize().expect("sync");
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn auto_flush_opens_batch_with_next_label() {
+        let ctx = MetalContext::new().expect("metal context");
+        for _ in 0..batch_state::MAX_DISPATCHES_PER_BATCH {
+            noop("full", &ctx);
+        }
+        noop("next", &ctx);
+        assert_eq!(labels(&ctx), both("next"));
+        ctx.synchronize().expect("sync");
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn dispatch_sync_completes_with_fixed_label() {
+        let ctx = MetalContext::new().expect("metal context");
+        noop("label_a", &ctx);
+        ctx.dispatch_sync(|_| {}).expect("dispatch_sync");
+        assert!(ctx.open_batch_debug_labels().expect("lock").is_none());
     }
 }
