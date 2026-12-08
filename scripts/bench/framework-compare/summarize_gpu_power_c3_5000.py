@@ -76,11 +76,12 @@ def parse(text):
             raise ValueError(f"{ln} 行: 未知の行: {line!r}")
     samples.append(_close(cur, len(text.splitlines())))
     samples = [s for s in samples if s is not None]
-    if samples:
-        keys = [f for f, _ in samples[0]["freqs"]]
-        for i, s in enumerate(samples):
-            if [f for f, _ in s["freqs"]] != keys:
-                raise ValueError(f"サンプル {i}: 周波数の並びが先頭と違う")
+    # 集計は先頭サンプルの位置で各サンプルの値を引くため、並びが全サンプルで同じことを確かめる。
+    for field in ("freqs", "sw_req", "sw_state"):
+        keys = [k for k, _ in samples[0][field]] if samples else []
+        for i, smp in enumerate(samples):
+            if [k for k, _ in smp[field]] != keys:
+                raise ValueError(f"サンプル {i}: {field} の並びが先頭と違う")
     return samples
 
 

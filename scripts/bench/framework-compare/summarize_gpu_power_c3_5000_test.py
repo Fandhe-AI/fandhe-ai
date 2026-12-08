@@ -102,6 +102,13 @@ class ParseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             S.parse(txt)
 
+    def test_state_order_mismatch_fails(self):
+        for old, new in (("P1 : 0% P2 : 50%", "P2 : 50% P1 : 0%"), ("SW_P1 : 0% SW_P2 : 50%", "SW_P1 : 0%")):
+            with self.subTest(old=old):
+                txt = sample() + sample().replace(old, new)
+                with self.assertRaises(ValueError):
+                    S.parse(txt)
+
     def test_garbage_in_items_fails(self):
         txt = sample().replace("338 MHz: 0%", "338 MHz: 0% junk")
         with self.assertRaises(ValueError):
