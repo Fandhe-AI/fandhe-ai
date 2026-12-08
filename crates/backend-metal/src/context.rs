@@ -953,7 +953,7 @@ mod debug_label_tests {
 
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-    fn dispatch_sync_completes_with_fixed_label() {
+    fn dispatch_sync_closes_open_batch() {
         let ctx = MetalContext::new().expect("metal context");
         noop("label_a", &ctx);
         ctx.dispatch_sync(|_| {}).expect("dispatch_sync");
