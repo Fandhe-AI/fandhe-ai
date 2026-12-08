@@ -103,6 +103,36 @@ def loss_mismatch(v, ref):
     return not (d < LOSS_ABS_TOL or d < LOSS_REL_TOL * abs(ref))
 
 
+def required_metric_violations(tag, mode, data):
+    """判定に使う行・指標が round ごとに揃っているか。欠落は 0.0 扱いにせず判定不能にする。"""
+    out = []
+    for layer in ("0", "a"):
+        n = sum(1 for rows in data[layer].values() if any(r.get("kind") == "step" for r in rows))
+        if n < MIN_ROUNDS:
+            out.append(f"{tag}: 層 {layer} の step 行を持つ round が {n}（{MIN_ROUNDS} 未満）")
+    d_ok = sum(1 for rows in data["d"].values() if any(r.get("kind") == "backward_breakdown" for r in rows))
+    if d_ok < MIN_ROUNDS:
+        out.append(f"{tag}: 層 d の backward_breakdown 行を持つ round が {d_ok}（{MIN_ROUNDS} 未満）")
+    for r in step_rows(data["0"]):
+        if "step_us_median" not in r:
+            out.append(f"{tag}: 層 0 の step 行に step_us_median がない")
+    for r in step_rows(data["a"]):
+        sec = r.get("sections_us_median")
+        if not isinstance(sec, dict) or not all(n in sec for n in LAYER_A_SECTIONS + CONV_SECTIONS):
+            out.append(f"{tag}: 層 a の step 行に必須区間（sections_us_median）が欠落")
+    for r in d_rows(data):
+        by = r.get("vjp_by_label")
+        if not isinstance(by, dict):
+            out.append(f"{tag}: 層 d の行に vjp_by_label がない")
+        elif mode == "add" and not all(isinstance(by.get(lab), dict) and "us" in by[lab]
+                                       for lab in ("Reshape", "Max", "Relu")):
+            out.append(f"{tag}: 層 d の VJP ラベル（Reshape・Max・Relu）または us が欠落")
+        dr = (r.get("total_inner") or {}).get("deferred_recompute")
+        if not isinstance(dr, dict) or "us" not in dr or "count" not in dr:
+            out.append(f"{tag}: 層 d の total_inner.deferred_recompute（us・count）が欠落")
+    return sorted(set(out))
+
+
 def hard_violations(datas):
     """datas: {(rev, mode, dev): data}。round 数・all_finite・pad_row_zero・seq_len・初回 loss の一致。"""
     out = []
@@ -112,6 +142,7 @@ def hard_violations(datas):
         for layer in ("0", "a", "d"):
             if len(data[layer]) < MIN_ROUNDS:
                 out.append(f"{tag}: 層 {layer} の round が {len(data[layer])}（{MIN_ROUNDS} 未満）")
+        out += required_metric_violations(tag, mode, data)
         rows = step_rows(data["0"]) + step_rows(data["a"]) + step_rows(data["d"])
         for r in rows:
             if not r["all_finite"]:
