@@ -105,7 +105,10 @@ def load_run(run):
             for line in f:
                 line = line.strip()
                 if line.startswith("{"):
-                    meta = json.loads(line)
+                    rec = json.loads(line)
+                    # 層 d は backward_breakdown の行も出すため、step の行だけを採る。
+                    if rec.get("kind") == "step":
+                        meta = rec
     return cbs, main, meta
 
 

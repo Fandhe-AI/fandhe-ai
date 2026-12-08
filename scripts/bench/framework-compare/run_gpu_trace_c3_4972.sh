@@ -23,7 +23,7 @@ for v in "$BIN" "$OUT"; do
     *[\"\'\\]*|*$'\n'*) echo "bad path" >&2; exit 2 ;;
   esac
 done
-case "$LABEL" in *[!A-Za-z0-9._-]*|"") echo "bad label" >&2; exit 2 ;; esac
+case "$LABEL" in *[!A-Za-z0-9._-]*|""|.|..) echo "bad label" >&2; exit 2 ;; esac
 case "$LAYER" in 0|a|d) ;; *) echo "bad layer" >&2; exit 2 ;; esac
 case "$MODE" in add|fill|none) ;; *) echo "bad mode" >&2; exit 2 ;; esac
 case "$STEPS$WARMUP" in *[!0-9]*|"") echo "bad steps" >&2; exit 2 ;; esac
@@ -34,23 +34,25 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 RUN="$OUT/$LABEL"
 mkdir -p "$RUN"
 TRACE="$RUN/rec.trace"
-T=${TMPDIR:-/tmp}
-MARK=$(mktemp "$T/c3mark4972.XXXXXX")
-# xctrace は記録のたびに数 GB の instruments*.ktrace を一時領域へ残すため、この記録以降に作られたものを消す。
+# xctrace は記録のたびに数 GB の instruments*.ktrace を TMPDIR へ残すため、この記録専用の一時ディレクトリを
+# TMPDIR として渡し、成否を問わず丸ごと消す（ほかの Instruments 記録の一時ファイルには触れない）。
+XT=$(mktemp -d "${TMPDIR:-/tmp}/c3xt4972.XXXXXX")
 cleanup() {
   rm -rf "$TRACE"
-  find "$T" -maxdepth 1 -name 'instruments*.ktrace' -newer "$MARK" -exec rm -f {} + 2>/dev/null || true
-  rm -f "$MARK"
+  rm -rf "$XT"
 }
 trap cleanup EXIT
 
 me=$(id -un)
 host=$(hostname -s)
 cname=$(scutil --get ComputerName 2>/dev/null || true)
-anon() {
-  sed -E -e "s#/Users/[^/ \"]+#<home>#g" -e "s#$me#<user>#g" -e "s#$host#<host>#g" \
-    ${cname:+-e "s#$cname#<host>#g"}
-}
+# 固定文字列として置換するため、ERE のメタ文字と区切り文字 # をエスケープして -e に渡す。
+esc() { printf '%s' "$1" | sed -e 's/[][\.*^$+?(){}|#/\\]/\\&/g'; }
+sed_args=(-e "s#/Users/[^/ \"]+#<home>#g")
+[[ -z "$me" ]] || sed_args+=(-e "s#$(esc "$me")#<user>#g")
+[[ -z "$host" ]] || sed_args+=(-e "s#$(esc "$host")#<host>#g")
+[[ -z "$cname" ]] || sed_args+=(-e "s#$(esc "$cname")#<host>#g")
+anon() { sed -E "${sed_args[@]}"; }
 
 "$HERE/ps_gate_c3_4833.sh" "$OUT/gate_outer.log" "pre:$LABEL" 10 || { echo "ps gate fired (pre)" >&2; exit 5; }
 
@@ -64,7 +66,7 @@ if [[ "${C3_NO_THREAD_ACTIVITY:-0}" == "1" ]]; then
   instr=()
   tables="metal-application-command-buffer-submissions metal-gpu-intervals metal-command-buffer-completed"
 fi
-DEVELOPER_DIR="$DEV" xcrun xctrace record --template 'Metal System Trace' ${instr[@]+"${instr[@]}"} \
+TMPDIR="$XT" DEVELOPER_DIR="$DEV" xcrun xctrace record --template 'Metal System Trace' ${instr[@]+"${instr[@]}"} \
   --time-limit 120s --output "$TRACE" --launch -- "$BIN" "${args[@]}" >"$RUN/record.log" 2>&1 || true
 anon <"$RUN/record.log" >"$RUN/record.log.anon"
 mv "$RUN/record.log.anon" "$RUN/record.log"
