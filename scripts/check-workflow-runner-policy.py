@@ -24,7 +24,7 @@
 #      対象ファイル 0 件は、スキップせず全て失敗として扱う（検査の空振りで green にならない）
 #
 # 例外（.claude/rules/ci.md「ai-review」節）: ai-review wrapper（`.github/workflows/ai-review.yml`）の
-# 呼び出し先 `ai-review-multi.yml` の review ジョブ（codex・antigravity と、gate の外の local LLM）は
+# 呼び出し先 `ai-review-multi.yml` の review ジョブ（codex・antigravity・local LLM）は
 # provider ごとの self-hosted 専用 runner（ラベルは provider 名、local LLM は `llm`）を呼び出し先が
 # 持つため、本リポ側に runner 宣言が現れず本検査の対象外となる（ファイル名の除外
 # ハードコードは持たない）。`codex` 等のラベルを明示する場合や実機（CUDA/Metal）ジョブの例外追加
