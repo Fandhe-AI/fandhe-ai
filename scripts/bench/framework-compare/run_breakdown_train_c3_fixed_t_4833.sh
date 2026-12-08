@@ -3,6 +3,7 @@
 # - 用途: 改善後に RULE 2 の選ぶ T が変わったとき、改善前と同じ T で比べる。
 # - 使い方: run_breakdown_train_c3_fixed_t_4833.sh <bin> <outdir> <rev-label> <seq-len>
 # - C3_ROUND_GATE=1（既定 OFF。#4839）: 各 round の前後に ps_gate_c3_4833.sh を通し $OUT/gate_rounds.log へ残す。当たれば終了コード 5 で中断（DONE は書かない）。
+# - C3_MASK_MODE=add|fill（既定 未設定。未設定ならバイナリへ --mask-mode を渡さない）: マスクの書き方を切り替える。
 # - round・負荷ゲート・順序の入れ替え・warmup 10・計測 60 step は元のランナーと同じ。bash 3.2 互換。
 set -euo pipefail
 
@@ -16,6 +17,11 @@ esac
 case "$LABEL" in
   *[!A-Za-z0-9._-]*) echo "bad label" >&2; exit 2 ;;
 esac
+MASK_MODE=${C3_MASK_MODE:-}
+case "$MASK_MODE" in
+  ""|add|fill) ;;
+  *) echo "bad mask mode" >&2; exit 2 ;;
+esac
 LOAD_MAX=3.0
 WAIT_MAX=1800
 ROUNDS=5
@@ -25,6 +31,10 @@ mkdir -p "$OUT"
 chip=$(sysctl -n machdep.cpu.brand_string)
 [[ "$chip" == "Apple M4" ]] || { echo "chip=$chip (Apple M4 のみ)" >&2; exit 1; }
 { echo "chip=$chip"; sw_vers | tr '\n' ' '; echo; echo "rev=$LABEL"; date -u +%FT%TZ; } >"$OUT/env_info.txt"
+[[ -z "$MASK_MODE" ]] || echo "mask_mode=$MASK_MODE" >>"$OUT/env_info.txt"
+run_bin() {
+  if [[ -n "$MASK_MODE" ]]; then "$BIN" "$@" --mask-mode "$MASK_MODE"; else "$BIN" "$@"; fi
+}
 
 load1() { sysctl -n vm.loadavg | awk '{print $2}'; }
 wait_load() {
@@ -64,7 +74,7 @@ while [[ $r -le $ROUNDS ]]; do
   if [[ $((r % 2)) -eq 1 ]]; then devs="cpu metal"; else devs="metal cpu"; fi
   for dev in $devs; do
     for layer in 0 a b; do
-      "$BIN" --device "$dev" --layer "$layer" --seq-len "$best" --steps 60 --warmup 10 --out "$OUT/r${r}_${dev}_${layer}.jsonl"
+      run_bin --device "$dev" --layer "$layer" --seq-len "$best" --steps 60 --warmup 10 --out "$OUT/r${r}_${dev}_${layer}.jsonl"
     done
   done
   snap "round$r post"
