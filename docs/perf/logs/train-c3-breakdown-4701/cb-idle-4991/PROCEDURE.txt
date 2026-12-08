@@ -1,0 +1,56 @@
+C3 の cb ごとの GPU 空き時間を固定費と比べて切り分ける分析（イシュー #4991。親 #4985）の手順。集計の前に固定する。
+新しい計測はしない（Mac mini・M5・M4 Max・CUDA は使わない）。既存の記録だけを cb 単位で突き合わせる。実施記録以外は集計後に書き換えない。
+docs/perf/train-c3-step-breakdown.md・crates/・Cargo.*・.github/・docs/spec は変えない（本文への記録は #4992）。
+
+リビジョン: 行番号と dispatch 数の基準は origin/main = 10b06ba1dff86d4164c0cc82803d5cbf49a5a117（crates/ は 0ea903275 の cb ラベル追加〈#4995〉以降の差を含む。CB_MAP の行番号は b918be41a 基準なので、dispatch 数に使う file:line はこの sha で引き直す）。
+
+入力:
+- 主データ: label-trace-4989/ab/{add,fill}-B-r{1,2,3}-{a,b}（ラベルあり・各 mode 6 run）の cb.tsv.gz・cb_labels.tsv.gz・example.jsonl。
+- 突き合わせ: 同 ab/{add,fill}-A-r*（ラベルなし・各 6 run）と gpu-trace-4972/plain/P0-{add,fill}-r*（§23.1 の出典）。cb 数（16・22）だけを検査する。
+- §23.1 の値は別リビジョン・別の run 群の値なので、並記して差を書く。合わせ込まない。
+- 固定費: cmdbuf-fixed-cost-4990/trace/R1〜R5 の cb.tsv.gz。C3 も xctrace 下の値なので host-plain は使わず trace を使う。
+- ホスト処理の中身: remeasure-4971 と gpu-trace-4972/plain/{Pa,Pd}-* の example.jsonl（T=135 で互換）だけから値を引く。sample/・sample_top_*.txt は旧リビジョン・T=256 のため関数名の手がかりに限り、値を引くときは「推定（旧リビジョン）」と書く。
+- XML は読まない。入力は匿名化済みの *.tsv.gz・*.jsonl だけ。各入力の展開後サイズに 64 MiB の上限を置く。
+
+step・位置: #4972 の segment_steps・intact と warmup 10 をそのまま使う。位置の名前は CB_MAP.md §2・§3 と #4989 の EXPECTED を使う。位置とコード順の対応は add: 位置 0〜3 = コード順 13〜16、位置 p>=4 = コード順 p-3。fill: 位置 0〜3 = コード順 19〜22、位置 p>=4 = コード順 p-3。§23.3 の古い区間名は使わない。
+
+指標（ns。#4972 の step_metrics と同じ量。run 内は intact step の中央値、run 間はその中央値）:
+- wait_pre = GPU 開始 -（提出開始 + 提出の長さ）= commit から GPU 開始
+- notify = 完了通知 - GPU 終了 = GPU 終了から完了通知
+- build = 提出開始 - 直前の cb の完了通知 = その cb の前のホスト処理
+- commit = 提出の長さ
+- gap_before = GPU 開始 - 直前の cb の GPU 終了 = 直前の GPU 空き
+- gpu_dur = GPU 時間
+- 合計は step ごとの和の中央値を主とする（#4972 と同じ）。位置ごとの中央値の和は参考に併記する。
+
+固定費の側（4990 の trace・sync-small）:
+- 値は sync-small-g{0,250,1000,5000,20000} の commit_to_gpu・gpu_to_done。round 中央値の中央値を使う。
+- 4990 の間隔は wait が戻ってから次の commit までのホストのビジーループで、C3 の build に当たる。gap_before（notify・ホスト・起動待ちを含む）ではない。
+- 4990 の trace から条件ごとに build 相当（完了通知から次の提出まで）と gap_before 相当（GPU 終了から次の GPU 開始まで）の分布も出して並べる。条件の先頭の cb は直前が別条件のため除く。
+- 注意: 固定費は「束ねるバッファのない no-op 級のカーネル 1 個」の値で、下限の見積りとして置く。C3 の観測がそれより短い cb があっても切り詰めない（下の残差の規則）。
+
+割り当ての規則（cb ごと・step ごと）:
+- 軸は build（主）。v = その step のその cb の build（µs）。
+- v <= 1000: 名目の間隔 {0, 250, 1000} のうち |v - g| が最小のもの（同点は小さい g）の値を使う。
+- v >= 5000: 間隔 5000 の値を使う。
+- 1000 < v < 5000: 未計測の区間。下限（間隔 1000 の値）と上限（間隔 5000 の値）の両方で計算し、どちらとも決めない。
+- 参考 1: 位置ごとの build の中央値で割り当てを固定した版。参考 2: 軸を gap_before に替えた版（同じしきい値）。
+- 残差 = 観測 - 固定費（符号付き。0 に切り詰めない）。
+- 説明できる分 = Σ min(観測, 固定費)。説明できない分 = Σ max(観測 - 固定費, 0)。固定費より短い分 = Σ max(固定費 - 観測, 0)。観測 = 説明できる分 + 説明できない分が cb ごとに成り立つ（テストで検査）。純の残差 = 観測 - 固定費の和 = 説明できない分 - 固定費より短い分。
+- 合計は step ごとに出し、run 内の中央値、run 間の中央値を取る。
+
+corr: 起動待ち（wait_pre）と build・gap_before の関係。帯の境界は 4990 の条件の間隔（250・1000・5000 µs）で、データから選ばない。相関係数は出さず、帯ごとの件数と中央値だけを出す。対象は add の位置 0・3・1・2 と fill の位置 0。
+
+dispatch 数: trace にない（見えるのは cb あたり encoder 1 個だけ）。上の sha で、各位置の呼び出し経路の MetalContext::encode の呼び出し回数をコードから数える。確定（分岐が定数で決まる）と推定（形状・ゲート・データに依る分岐）に分け、推定の行には分岐の条件を file:line で添える。
+
+ホスト処理の帰属: 位置 p の build は「位置 p-1 の cb の呼び出しが戻ってから、位置 p の cb の commit まで」に走るコード。「大きいもの」= 位置ごとの build の中央値が 0.5 ms 以上、または大きい順に足して mode の合計の 80% に達するまで。
+
+中断条件: 入力の欠落・intact step が 15 未満・ラベル列が EXPECTED と不一致・cb 数が 16／22 でない・サイズ上限超え。中断したときは数値を載せず理由を書く。推定値で穴を埋めない。
+匿名化: 新しく置くファイルに対し、ユーザー名・ホスト名・/Users/ の grep が 0 件であること。出力には run の basename だけを載せる。
+スクリプト: scripts/bench/framework-compare/summarize_cb_idle_c3_4991.py（percb・fixed・explain・corr。標準ライブラリのみ）。
+
+実施記録（集計後に追記）:
+- 入力の確認のため、規則を書く前に B arm の位置ごとの値を一度だけ眺めた（§23.1 と近いことの確認。値は 1 step の合計 add 3.0／2.4／9.3 ms 程度）。規則・しきい値は上のとおり計画から取り、結果を見て変えていない。
+- 手順からの差分: (1) ラベルの照合は B arm だけに行う（A arm の cb_labels.tsv.gz はラベルが空のため）。A arm と P0 は cb 数（16・22）だけを検査する。(2) corr は位置ごとの表に加えて、全位置・全 step をまとめた帯別の行を足した（位置ごとでは各位置の build が 1 つの帯に収まるため）。(3) 再生成は scripts/bench/framework-compare/run_cb_idle_c3_4991.sh。出力は per_cb.tsv・fixed.txt・summary.txt・corr.txt。
+- dispatch 数の数え上げと本文は IDLE_ANALYSIS.md。dispatch 数の file:line は origin/main の 10b06ba1d で引き直した（CB_MAP の b918be41a 基準の行番号と crates/ の差は backend-metal の context.rs・example・Cargo.toml の追加だけで、引用した行は変わらない）。
+- 全入力の intact step は run あたり 39〜40（fill-A-r3-a だけ 39）。cb 数は add 16・fill 22、B arm のラベル列は EXPECTED と全 step で一致した。

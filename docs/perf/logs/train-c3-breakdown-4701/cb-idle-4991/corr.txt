@@ -1,0 +1,17 @@
+group	pos	軸	帯	件数	wait_pre_us(中央値)	notify_us(中央値)
+add-B	0	build	1000-5000 µs	240	175.0	168.7
+add-B	0	gap_before	1000-5000 µs	240	175.0	168.7
+add-B	3	build	1000-5000 µs	240	147.3	143.3
+add-B	3	gap_before	1000-5000 µs	240	147.3	143.3
+add-B	1	build	1000-5000 µs	240	492.3	167.5
+add-B	1	gap_before	1000-5000 µs	240	492.3	167.5
+add-B	2	build	1000-5000 µs	240	545.9	183.8
+add-B	2	gap_before	1000-5000 µs	240	545.9	183.8
+add-B	全位置	build	0-250 µs	1021	114.8	85.2
+add-B	全位置	build	250-1000 µs	1846	138.7	165.0
+add-B	全位置	build	1000-5000 µs	973	420.8	168.8
+fill-B	0	build	1000-5000 µs	240	538.5	168.6
+fill-B	0	gap_before	1000-5000 µs	240	538.5	168.6
+fill-B	全位置	build	0-250 µs	1658	117.3	87.9
+fill-B	全位置	build	250-1000 µs	2646	156.8	138.7
+fill-B	全位置	build	1000-5000 µs	976	529.8	169.5
