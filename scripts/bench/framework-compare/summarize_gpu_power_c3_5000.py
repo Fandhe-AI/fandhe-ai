@@ -132,8 +132,11 @@ def aggregate(samples):
 
 
 def read_text(path):
-    with gzip.open(path, "rt") as f:
-        data = f.read(SIZE_LIMIT + 1)
+    try:
+        with gzip.open(path, "rt") as f:
+            data = f.read(SIZE_LIMIT + 1)
+    except EOFError as e:  # 途中で切れた gzip
+        raise ValueError(f"{path}: gzip が途中で切れている") from e
     if len(data) > SIZE_LIMIT:
         raise ValueError(f"{path}: サイズ上限超え")
     return data
@@ -151,8 +154,12 @@ def read_timing(path):
 
 
 def read_jsonl(path):
+    """jsonl を読む。各行が JSON オブジェクトでなければ ValueError。"""
     with open(path) as f:
-        return [json.loads(x) for x in f if x.strip()]
+        rows = [json.loads(x) for x in f if x.strip()]
+    if not all(isinstance(r, dict) for r in rows):
+        raise ValueError(f"{path}: オブジェクトでない行がある")
+    return rows
 
 
 def load_info(run_dir, cond):

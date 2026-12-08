@@ -1142,7 +1142,7 @@ B arm の step 合計（ms／step。run 間の中央値）。固定費で説明�
 
 §24.5 の候補 (1)（直前の GPU 空きが長いと GPU の状態が下がり、起動が遅れる）を確かめるため、`powermetrics`（`--samplers gpu_power -i 100 -n 600`。100 ms 間隔・60 秒。所有者が sudoers で許可した固定引数だけ）を負荷と同時に記録した。**§24.1〜§24.9 と違い、これは新しい計測である。**
 
-- 条件: Mac mini（Apple M4・macOS 27.0.1）・2026-12-08・リビジョン `09c81dd48`。(a) 無負荷、(b)(c) C3 学習の add／fill（層 0・T=135・§23 と同じ引数で 80 秒前後）、(d) #4990 の burst（K=16）、(e)(f) #4990 の sync・間隔 1000／5000 µs（跳ねの前と後。(f) は issue の条件に足した対照）。#4990 の cb は `cmdbuf_fixed_cost` の hold モード（1 条件を 80 秒流し続ける起動オプション）で流した。2 round を鏡像の順で取り、(a) は round の両端で取った。
+- 条件: Mac mini（Apple M4・macOS 27.0.1）・2026-12-08 22:22〜22:49 UTC（日本時間 12-09 朝）・リビジョン `09c81dd48`。(a) 無負荷、(b)(c) C3 学習の add／fill（層 0・T=135・§23 と同じ引数で 80 秒前後）、(d) #4990 の burst（K=16）、(e)(f) #4990 の sync・間隔 1000／5000 µs（跳ねの前と後。(f) は issue の条件に足した対照）。#4990 の cb は `cmdbuf_fixed_cost` の hold モード（1 条件を 80 秒流し続ける起動オプション）で流した。2 round を鏡像の順で取り、(a) は round の両端で取った。
 - 値は先頭 50 サンプル（約 5 秒）を除いた 550 サンプルの時間加重平均（r1／r2）。全 600 サンプルの値もほぼ同じ（`gpu-power-5000/summary.txt` の all）。手順と判定規則は記録の前に `gpu-power-5000/PROCEDURE.txt` へ固定した。
 - 出典: `docs/perf/logs/train-c3-breakdown-4701/gpu-power-5000/`（`summary.txt`・各記録の `powermetrics.txt.gz`・`timing.txt`・`example.jsonl`／`hold.jsonl`）。集計は `scripts/bench/framework-compare/summarize_gpu_power_c3_5000.py`。
 

@@ -245,7 +245,7 @@ C3 学習 1 step の完了待ちのうち GPU が空いている 2 つの時間�
 
 範囲外（本 issue では扱わない）: 空き時間を減らす実装・M5・M4 Max・CUDA での計測・§24 への記録（#4992）。
 
-### 5.1 GPU の周波数とアイドル率（#5000・2026-12-08 の新しい計測）
+### 5.1 GPU の周波数とアイドル率（#5000・2026-12-08 UTC の新しい計測）
 
 `powermetrics`（`--samplers gpu_power -i 100 -n 600`。sudoers で許可された固定引数だけ）を、無負荷・C3 add／fill・#4990 の burst（K=16）・sync 間隔 1000／5000 µs と同時に 2 round 記録した。手順と判定規則は `../gpu-power-5000/PROCEDURE.txt`（記録の前に固定）、値は `../gpu-power-5000/summary.txt`（先頭 50 サンプルを除く 550 サンプルの時間加重平均）。表と考察の全体は `docs/perf/train-c3-step-breakdown.md` §24.10。
 

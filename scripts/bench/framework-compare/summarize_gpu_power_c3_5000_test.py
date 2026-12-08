@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""summarize_gpu_power_c3_5000.py の単体テスト（標準ライブラリのみ）。実行: python3 -I -m unittest <このファイル>。"""
+"""summarize_gpu_power_c3_5000.py の単体テスト（標準ライブラリのみ）。実行: python3 -B <このファイル>。"""
 import gzip
 import json
 import os
@@ -208,6 +208,25 @@ class CheckRunTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as r:
             with self.assertRaises(ValueError):
                 S.check_run(self.make(r, hold=h))
+
+    def test_truncated_gzip(self):
+        with tempfile.TemporaryDirectory() as r:
+            d = self.make(r)
+            p = os.path.join(d, "powermetrics.txt.gz")
+            with open(p, "rb") as f:
+                data = f.read()
+            with open(p, "wb") as f:
+                f.write(data[: len(data) // 2])
+            with self.assertRaises(ValueError):
+                S.check_run(d)
+
+    def test_non_object_jsonl_row(self):
+        with tempfile.TemporaryDirectory() as r:
+            d = self.make(r)
+            with open(os.path.join(d, "hold.jsonl"), "w") as f:
+                f.write("[1, 2]\n")
+            with self.assertRaises(ValueError):
+                S.check_run(d)
 
     def test_summary_runs(self):
         with tempfile.TemporaryDirectory() as r:
