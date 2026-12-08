@@ -1,0 +1,29 @@
+cb ラベル付き Metal System Trace による C3 の対応表の確認と、ラベルの有無の A/B（イシュー #4989。親 #4985）の手順。計測前に固定する。
+基本の規則は docs/perf/logs/train-c3-breakdown-4701/gpu-trace-4972/PROCEDURE.txt（#4972）と remeasure-4971/PROCEDURE.txt（#4971）に従い、差分だけを書く。
+本 issue は docs/perf/train-c3-step-breakdown.md と docs/README.md を変えない（#4992）。crates/ も変えない。
+
+リビジョン: A（ラベルなし）= 521799c67、B（ラベルあり）= 0ea903275。2 つの crates/・Cargo.* の差は crates/backend-metal/src/context.rs（ラベル 2 行とテスト専用コード）だけ。origin/main も 0ea903275 から crates/・Cargo.* の差が 0 件（計測前に確認）。
+機体・条件: Apple M4（Mac mini）・T=135・batch 64・warmup 10・計測 40 step・層 0。M5・M4 Max・CUDA は測らない。git archive を Mac mini へ送り release build（example c3_train_breakdown）。
+
+関門（記録の前。結果は env/label_probe.txt）: ラベルのテスト（debug_label_tests --ignored）が通ること。短い記録でラベルが cmdbuffer-id で結合できる列に出ること。通った。
+ラベルの表: metal-application-encoders-list（cmdbuffer-label・encoder-label・cmdbuffer-id）。run_gpu_trace_c3_4972.sh の C3_EXTRA_TABLES で export する。
+記録: C3_NO_THREAD_ACTIVITY=1（plain）で全 run。GPU 稼働は trace からしか取れないので A も trace 付きで測る。DEVELOPER_DIR はコマンドごとの環境変数。ps ゲート（窓 10 秒）は記録の前後に通す。Spotlight（mds_stores・mdworker_shared）の落ち着きを ps -axo の名前一致で確かめる（pgrep -f は使わない・上限 20 分）。
+順序: run 名 <mode>-<A|B>-r<round>-<a|b>。mode は add を先、fill を後。各 mode で ABBA を 3 round（round r の run は A の a、B の a、B の b、A の b の順で記録）。arm あたり mode ごとに 6 run。B の run がラベル付きの記録を兼ねる。
+step の区切り・有効な run: #4972 と同じ（見つけた step 数 = warmup+steps = 50、intact 15 以上、trace の周期の中央値と jsonl の step_us_median の差が 5% 以内）。
+
+指標: run 内は warmup を除く intact step の中央値（周期 = wall、GPU 稼働 = busy）。arm の値 = その mode・arm の全 run の中央値。D = arm B − arm A（丸める前の ns）。
+判定規則（mode ごと・指標ごと）:
+- round r の arm 値 = その round に含まれるその arm の 2 run の中央値。
+- S = A・B それぞれで round 値の最大 − 最小をとり、大きい方。
+- |D| ≤ S なら「収まる」、|D| > S なら「収まらない」。round ごとの B−A の符号が 3 round で同じかは参考として併記し判定に使わない。
+- 「収まらない」が 1 つでもあれば、値と「計測用の切り替えの後ろへ移す必要がある」旨を記録する（実装・起票はしない）。
+数値の確認: 全 run で all_finite と pad_row_zero が成り立つ。loss_first が全 run で一致（相対 1e-3 未満 または 絶対 1e-5 未満。完全一致も併記。#4972 の値は 2.198837）。
+ラベルの照合: label-trace-4989/EXPECTED_LABELS.txt（計測前に固定）と、B の add・fill の run の位置ごとのラベルの最頻値・一致率を突き合わせる。同じラベルが連続する位置は「判別不能」と書き、確定と書かない。
+
+中断条件: ssh 不達・ps ゲートの発火（他のジョブは止めず kill しない）・Spotlight が 20 分で収まらない・ビルドかラベルのテストの失敗・step 数不一致・周期 5% 超の差・hard 条件不成立・loss_first 不一致・export が 0 行・有効な run が arm あたり 3 未満。中断したときは数値を載せず、推定値で穴を埋めない。
+匿名化: 保存データ（*.tsv.gz・*.jsonl・*.log・env_info.txt・env/*）に対し、ユーザー名・ホスト名・コンピュータ名・ホーム配下の絶対パスの grep・zgrep が 0 件であることを確かめる。.trace・未匿名の XML はコミットしない（*.xml.gz は残さない）。
+後片付け: 消すのは自分の展開先・target・.trace・記録用 TMPDIR だけ。ディスクが満杯になったら自分の生成物だけを消して再実行する。
+集計: scripts/bench/framework-compare/summarize_gpu_trace_c3_4972.py extract → summarize_cb_labels_c3_4989.py extract・checks・labels・ab。
+範囲外: 空き時間の原因の切り分け（#4990・#4991）、dispatch_sync への呼び出し元ラベル付与、train-c3-step-breakdown.md の節追加と索引（#4992）。
+
+実施記録（計測後に追記。上の手順からの差分）:
