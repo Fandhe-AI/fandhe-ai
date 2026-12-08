@@ -93,6 +93,35 @@ fn view_strides(
     Some(new_strides)
 }
 
+/// 長さ 1 の軸を落とし、隣接軸を `strides[i] == strides[i+1] * shape[i+1]`
+/// のとき 1 軸へ結合する（stride 0 同士も結合される）。全軸が長さ 1 なら空。
+/// 呼び出し側は全 stride が非負であることを前提とする。
+fn coalesce_dims(shape: &[usize], strides: &[isize]) -> (Vec<usize>, Vec<isize>) {
+    let mut out_shape: Vec<usize> = Vec::with_capacity(shape.len());
+    let mut out_strides: Vec<isize> = Vec::with_capacity(shape.len());
+    for (&dim, &stride) in shape.iter().zip(strides) {
+        if dim == 1 {
+            continue;
+        }
+        if let (Some(last_dim), Some(last_stride)) = (out_shape.last_mut(), out_strides.last_mut())
+        {
+            let merged = isize::try_from(dim)
+                .ok()
+                .and_then(|d| stride.checked_mul(d));
+            if merged == Some(*last_stride)
+                && let Some(total) = last_dim.checked_mul(dim)
+            {
+                *last_dim = total;
+                *last_stride = stride;
+                continue;
+            }
+        }
+        out_shape.push(dim);
+        out_strides.push(stride);
+    }
+    (out_shape, out_strides)
+}
+
 /// shape から行優先（row-major）の strides を計算する。
 ///
 /// 例: `[2, 3, 4]` → `[12, 4, 1]`。PoC-v2-1 の同名関数を `isize` 化して
@@ -648,17 +677,79 @@ impl<T: Element> Tensor<T> {
         if self.is_contiguous() {
             return self.clone();
         }
-        // 非 contiguous: 多次元インデックスを行優先順に走査して実体化する。
-        // 走査する index は shape 範囲内であることをループ自体が保証する
-        // （各軸 0..shape[axis] の範囲でのみ繰り上げる）ため、本番経路で
-        // `unwrap`/`expect` を使わない方針（`.claude/rules/coding-rust.md`）
-        // に沿い、`get` の `None` 分岐は `T::zero()` にフォールバックする
-        // 到達不能パスとして扱う（到達すれば shape 走査ロジックのバグ）。
-        // ただし黙って `T::zero()` へ落ちるとリグレッションを検知しづらい
-        // ため、debug ビルドでは `debug_assert!` で到達不能パスを明示的に
-        // panic させ検知可能にする（release ビルドは安全側フォールバックを維持）。
         let diag_token = crate::diag_timer::start(crate::diag_timer::DiagKind::ContiguousCopy);
         let shape = self.shape.clone();
+        let numel = self.numel();
+        // 非負 stride かつ範囲内の view は最内軸の区間ごとにコピーし、
+        // それ以外（負 stride・範囲外）は要素ごとの `get` 走査へ落とす。
+        let data = match self.contiguous_by_runs() {
+            Some(data) => data,
+            None => self.contiguous_by_index_walk(),
+        };
+        let strides = row_major_strides(&shape);
+        crate::diag_timer::finish(diag_token, (numel * std::mem::size_of::<T>()) as u64);
+        Tensor {
+            storage: Arc::new(Storage { data }),
+            offset: 0,
+            shape,
+            strides,
+        }
+    }
+
+    /// 最内軸の区間（run）単位で行優先へコピーする。
+    ///
+    /// `as_view_slice` が `Some` の（全 stride 非負・範囲内の）view に限り
+    /// 成立し、それ以外は `None`（呼び出し側が添字走査へ落とす）。
+    /// 走査中の位置は view slice 内に収まることが事前検査で保証される。
+    fn contiguous_by_runs(&self) -> Option<Vec<T>> {
+        let src = self.as_view_slice()?;
+        let numel = self.numel();
+        let (shape, strides) = coalesce_dims(&self.shape, &self.strides);
+        let mut out = Vec::with_capacity(numel);
+        let Some((&len, &inner)) = shape.last().zip(strides.last()) else {
+            // 全軸が長さ 1: 1 要素。
+            out.push(*src.first()?);
+            return Some(out);
+        };
+        let inner = inner as usize;
+        let outer = shape.len() - 1;
+        let mut counter = vec![0usize; outer];
+        let mut base = 0usize;
+        loop {
+            if inner == 1 {
+                out.extend_from_slice(src.get(base..base + len)?);
+            } else if inner == 0 {
+                out.extend(std::iter::repeat_n(*src.get(base)?, len));
+            } else {
+                let last = base + (len - 1) * inner;
+                out.extend(src.get(base..=last)?.iter().step_by(inner).copied());
+            }
+            // 外側軸を行優先で繰り上げ、base を差分更新する。
+            let mut axis = outer;
+            loop {
+                if axis == 0 {
+                    return Some(out);
+                }
+                axis -= 1;
+                // 加算前に判定し、base は常に検証済みの範囲内に留める。
+                if counter[axis] + 1 < shape[axis] {
+                    counter[axis] += 1;
+                    base += strides[axis] as usize;
+                    break;
+                }
+                base -= strides[axis] as usize * (shape[axis] - 1);
+                counter[axis] = 0;
+            }
+        }
+    }
+
+    /// 多次元インデックスを行優先順に走査して実体化する（フォールバック）。
+    ///
+    /// 走査 index は各軸 `0..shape[axis]` に収まるため `get` の `None` は
+    /// 到達不能で、本番経路では `T::zero()` に落とす。debug ビルドでは
+    /// `debug_assert!` で検知する。
+    fn contiguous_by_index_walk(&self) -> Vec<T> {
+        let shape = &self.shape;
         let numel = self.numel();
         let mut data = Vec::with_capacity(numel);
         let mut index = vec![0usize; shape.len()];
@@ -669,7 +760,6 @@ impl<T: Element> Tensor<T> {
                 "contiguous(): shape 走査ロジックのバグにより index {index:?} が範囲外になった"
             );
             data.push(value.unwrap_or_else(T::zero));
-            // 行優先順で index をインクリメント（最終軸から繰り上げ）。
             for axis in (0..shape.len()).rev() {
                 index[axis] += 1;
                 if index[axis] < shape[axis] {
@@ -678,14 +768,7 @@ impl<T: Element> Tensor<T> {
                 index[axis] = 0;
             }
         }
-        let strides = row_major_strides(&shape);
-        crate::diag_timer::finish(diag_token, (numel * std::mem::size_of::<T>()) as u64);
-        Tensor {
-            storage: Arc::new(Storage { data }),
-            offset: 0,
-            shape,
-            strides,
-        }
+        data
     }
 
     /// `self` を `shape` へブロードキャストした zero-copy view を返す
@@ -1283,5 +1366,178 @@ mod tests {
         let b = Tensor::<f32>::zeros(&[4]).unwrap();
         let err = a.broadcast_with(&b).unwrap_err();
         assert!(matches!(err, ShapeError::BroadcastIncompatible { .. }));
+    }
+
+    // --- contiguous() の区間コピー経路の回帰（変更前の添字走査とビット一致） ---
+
+    trait Bits: Element {
+        fn key(&self) -> u64;
+        fn sample(i: usize) -> Self;
+    }
+    impl Bits for f32 {
+        fn key(&self) -> u64 {
+            u64::from(self.to_bits())
+        }
+        fn sample(i: usize) -> Self {
+            match i % 7usize {
+                0 => f32::NAN,
+                1 => -0.0,
+                2 => f32::INFINITY,
+                3 => f32::from_bits(0x7fc0_0001 + i as u32),
+                4 => f32::MIN_POSITIVE / 4.0,
+                _ => i as f32 * 0.37 - 5.0,
+            }
+        }
+    }
+    impl Bits for bool {
+        fn key(&self) -> u64 {
+            u64::from(*self)
+        }
+        fn sample(i: usize) -> Self {
+            i.is_multiple_of(3)
+        }
+    }
+    impl Bits for i64 {
+        fn key(&self) -> u64 {
+            *self as u64
+        }
+        fn sample(i: usize) -> Self {
+            (i as i64 - 40) * 1_000_000_007
+        }
+    }
+
+    /// 変更前と同じ要素ごとの `get` 走査による参照実装。
+    fn reference_contiguous<T: Bits>(t: &Tensor<T>) -> Vec<u64> {
+        let shape = t.shape().to_vec();
+        let mut index = vec![0usize; shape.len()];
+        let mut out = Vec::new();
+        for _ in 0..t.numel() {
+            out.push(t.get(&index).unwrap().key());
+            for axis in (0..shape.len()).rev() {
+                index[axis] += 1;
+                if index[axis] < shape[axis] {
+                    break;
+                }
+                index[axis] = 0;
+            }
+        }
+        out
+    }
+
+    fn assert_contiguous_matches<T: Bits>(view: &Tensor<T>) {
+        let c = view.contiguous();
+        assert_eq!(c.shape(), view.shape());
+        assert!(c.is_contiguous());
+        if !view.is_contiguous() {
+            assert_eq!(c.offset(), 0);
+        }
+        let got: Vec<u64> = c.as_slice().unwrap().iter().map(Bits::key).collect();
+        assert_eq!(got, reference_contiguous(view));
+    }
+
+    fn src<T: Bits>(shape: &[usize]) -> Tensor<T> {
+        let n: usize = shape.iter().product();
+        Tensor::new((0..n).map(T::sample).collect(), shape).unwrap()
+    }
+
+    fn check_view_cases<T: Bits>() {
+        // 最内軸 narrow（stride 1・offset 非 0・区間が飛び飛び）。
+        assert_contiguous_matches(&src::<T>(&[4, 6]).narrow(1, 2, 3).unwrap());
+        assert_contiguous_matches(&src::<T>(&[4, 6]).narrow(0, 1, 2).unwrap());
+        // transpose（最内 stride > 1）。
+        assert_contiguous_matches(&src::<T>(&[3, 5]).transpose(0, 1).unwrap());
+        assert_contiguous_matches(&src::<T>(&[2, 3, 5]).transpose(1, 2).unwrap());
+        assert_contiguous_matches(&src::<T>(&[2, 3, 5]).permute(&[2, 0, 1]).unwrap());
+        // broadcast（外側 stride 0・内側 stride 0・scalar）。
+        assert_contiguous_matches(&src::<T>(&[1, 4]).broadcast_to(&[3, 4]).unwrap());
+        assert_contiguous_matches(&src::<T>(&[4, 1]).broadcast_to(&[4, 3]).unwrap());
+        assert_contiguous_matches(&src::<T>(&[]).broadcast_to(&[5]).unwrap());
+        assert_contiguous_matches(&src::<T>(&[]).broadcast_to(&[2, 3]).unwrap());
+        assert_contiguous_matches(&src::<T>(&[3]).broadcast_to(&[2, 2, 3]).unwrap());
+        // 合成。
+        assert_contiguous_matches(
+            &src::<T>(&[1, 4])
+                .broadcast_to(&[3, 4])
+                .unwrap()
+                .transpose(0, 1)
+                .unwrap(),
+        );
+        assert_contiguous_matches(
+            &src::<T>(&[4, 5])
+                .narrow(1, 1, 3)
+                .unwrap()
+                .permute(&[1, 0])
+                .unwrap(),
+        );
+        assert_contiguous_matches(
+            &src::<T>(&[5, 6, 4])
+                .narrow(0, 1, 3)
+                .unwrap()
+                .transpose(0, 2)
+                .unwrap()
+                .narrow(1, 1, 4)
+                .unwrap(),
+        );
+        // 長さ 1 の軸を挟む形。
+        assert_contiguous_matches(&src::<T>(&[3, 1, 4]).transpose(0, 2).unwrap());
+        assert_contiguous_matches(&src::<T>(&[1, 1]).transpose(0, 1).unwrap());
+        // rank 5 の逆順 permute。
+        assert_contiguous_matches(
+            &src::<T>(&[2, 3, 1, 4, 2])
+                .permute(&[4, 3, 2, 1, 0])
+                .unwrap(),
+        );
+        // rank 1 narrow。
+        assert_contiguous_matches(&src::<T>(&[7]).narrow(0, 2, 4).unwrap());
+        // rank 0 と空テンソルは is_contiguous の早期 return を通る（新経路ではない）。
+        assert_contiguous_matches(&src::<T>(&[]));
+        assert_contiguous_matches(
+            &Tensor::<T>::new(vec![], &[0, 3])
+                .unwrap()
+                .transpose(0, 1)
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn contiguous_runs_match_reference_f32() {
+        check_view_cases::<f32>();
+    }
+
+    #[test]
+    fn contiguous_runs_match_reference_bool() {
+        check_view_cases::<bool>();
+    }
+
+    #[test]
+    fn contiguous_runs_match_reference_i64() {
+        check_view_cases::<i64>();
+    }
+
+    #[test]
+    fn contiguous_negative_stride_falls_back_to_index_walk() {
+        let base = src::<f32>(&[5]);
+        let rev = Tensor {
+            storage: Arc::clone(&base.storage),
+            offset: 4,
+            shape: vec![5],
+            strides: vec![-1],
+        };
+        assert!(rev.as_view_slice().is_none());
+        let got: Vec<f32> = rev.contiguous().as_slice().unwrap().to_vec();
+        let want: Vec<f32> = (0..5).rev().map(|i| base.get(&[i]).unwrap()).collect();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want));
+    }
+
+    #[test]
+    fn coalesce_dims_rules() {
+        assert_eq!(coalesce_dims(&[2, 3, 4], &[12, 4, 1]), (vec![24], vec![1]));
+        assert_eq!(coalesce_dims(&[2, 3], &[1, 2]), (vec![2, 3], vec![1, 2]));
+        assert_eq!(coalesce_dims(&[3, 4], &[0, 1]), (vec![3, 4], vec![0, 1]));
+        assert_eq!(coalesce_dims(&[4, 3], &[1, 0]), (vec![4, 3], vec![1, 0]));
+        assert_eq!(coalesce_dims(&[2, 3], &[0, 0]), (vec![6], vec![0]));
+        assert_eq!(coalesce_dims(&[1, 1], &[5, 7]), (vec![], vec![]));
+        assert_eq!(coalesce_dims(&[1, 5, 1], &[9, 2, 3]), (vec![5], vec![2]));
     }
 }
