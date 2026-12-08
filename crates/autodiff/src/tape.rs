@@ -1040,8 +1040,8 @@ pub(crate) enum Op {
     },
     /// マスク位置を定数で置換する（`Var::masked_fill`。`torch.
     /// masked_fill` 相当。イシュー #1637）。`mask` は `input` と同じ
-    /// shape へ broadcast 済みの f32 マスク（[`Op::Where`] と同じ
-    /// 実体化・判定契約）。置換定数（`value`）は forward が
+    /// shape の f32 マスク（stride 0 の broadcast view で小さい storage を
+    /// 共有しうる。判定契約は [`Op::Where`] と同じ）。置換定数（`value`）は forward が
     /// 計算済みの `TapeNode::value`（置換後の出力）に焼き込まれる
     /// ため、backward に不要な定数を `Op` へ二重保持しない
     /// （`Op::Softmax`／`Op::LogSoftmax` が `dim` 以外の中間値を
