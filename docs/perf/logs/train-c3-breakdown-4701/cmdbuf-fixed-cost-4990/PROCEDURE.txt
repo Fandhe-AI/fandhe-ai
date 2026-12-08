@@ -92,3 +92,4 @@ empty の事前 probe（本計測の前に 1 回）
   事実（§23.1 との比、一致 0.8〜1.25）: trace の sync・small は間隔 0〜1000 us で commit_to_gpu が 1 cb あたり 0.20〜0.21 ms
   （x16 = 3.2〜3.4 ms、x22 = 4.4〜4.7 ms で §23.1 の add 3.04・fill 4.41 と一致）。gpu_to_done は 0.11〜0.12 ms（比 0.76〜0.90）。
   間隔 5000 us 以上では commit_to_gpu が 0.65〜0.72 ms に増え、積は §23.1 の 3 倍超で不一致。empty の GPU 側は n/a。
+  2026-12-08（集計の是正）: probe の可用性判定を集計へ渡し、empty の GPU 側指標を n/a にして summary.txt・compare.txt を再生成した（probe の trace に gpu-intervals の行がないため。数値の変更は empty の host 側 commit_to_gpu・gpu_to_done が n/a になった点のみ）。check は R1〜R5 と probe の必須ファイル・行数も検査する。

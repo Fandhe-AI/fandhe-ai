@@ -105,6 +105,41 @@ class HostCheckTest(unittest.TestCase):
         self.assertTrue(S.check_host_rows([self.row(gpu_start=0.0)]))
         self.assertTrue(S.check_host_rows([self.row(gpu_end=3.0)]))
 
+    def burst(self, **over):
+        rows = []
+        for i in range(2):
+            rows.append(self.row(cond="burst-small-k2", mode="burst", k=2, idx=i,
+                                 host_post_wait=2.0 if i == 1 else None))
+        rows[0].update(over)
+        return rows
+
+    def test_burst_violations(self):
+        self.assertEqual(S.check_host_rows(self.burst()), [])
+        self.assertTrue(S.check_host_rows(self.burst(gpu_start=0.0)))
+        self.assertTrue(S.check_host_rows(self.burst(gpu_start=0.5)))
+        self.assertTrue(S.check_host_rows(self.burst(gpu_start=1.6, gpu_end=1.5)))
+        self.assertTrue(S.check_host_rows(self.burst(gpu_end=2.5)))
+
+
+class LayoutTest(unittest.TestCase):
+    def test_empty_dir_fails_closed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self.assertTrue(S.check_layout(d))
+            self.assertEqual(S.check_probe(d), ["probe/ が空または存在しない"])
+            self.assertEqual(S.cmd_check(d), 1)
+
+    def test_probe_availability_defaults_to_na(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(S.probe_empty_gpu_available(d))
+
+    def test_blank_empty_gpu(self):
+        c = [x for x in S.conds() if x[0] == "sync-empty-g0"][0]
+        m = {"commit_to_gpu": [1.0], "gpu_to_done": [1.0], "round_trip": [1.0]}
+        self.assertEqual(S.blank_empty_gpu(c, dict(m), False)["commit_to_gpu"], [])
+        self.assertEqual(S.blank_empty_gpu(c, dict(m), True)["commit_to_gpu"], [1.0])
+
 
 if __name__ == "__main__":
     unittest.main()

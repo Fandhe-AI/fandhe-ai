@@ -145,8 +145,12 @@ def check_host_rows(rows):
             k = rs[0]["k"]
             for b in range(len(rs) // k):
                 batch = rs[b * k:(b + 1) * k]
-                if batch[-1]["host_post_wait"] < max(x["gpu_end"] for x in batch):
-                    bad.append(f"burst order {name} batch {b}")
+                post = batch[-1]["host_post_wait"]
+                for x in batch:
+                    ok = (x["gpu_start"] > 0 and x["host_pre_commit"] <= x["gpu_start"] <= x["gpu_end"]
+                          <= post)
+                    if not ok:
+                        bad.append(f"burst order {name} batch {b} #{x['idx']}")
     return bad
 
 
@@ -201,8 +205,29 @@ def round_dirs(base):
     return out
 
 
+def probe_empty_gpu_available(root):
+    """事前 probe（空 cb）で GPU 側の行が出たか。trace の gpu-intervals 行と host の GPUStartTime > 0 が
+    全 cb でそろうときだけ True。probe がない・欠けるときは False（n/a 側へ倒す）。"""
+    run = os.path.join(root, "probe", "empty")
+    tsv, js = os.path.join(run, "cb.tsv.gz"), os.path.join(run, "cbs.jsonl.gz")
+    if not (os.path.exists(tsv) and os.path.exists(js)):
+        return False
+    cbs, rows = read_cb_tsv(tsv), read_jsonl(js)
+    if not cbs or not rows:
+        return False
+    return all(c[2] is not None and c[3] is not None for c in cbs) and all(r["gpu_start"] > 0 for r in rows)
+
+
+def blank_empty_gpu(cond, m, available):
+    """probe で GPU 側が出なかった empty は commit_to_gpu・gpu_to_done を n/a（空）にする。"""
+    if cond[2] == "empty" and not available:
+        m["commit_to_gpu"], m["gpu_to_done"] = [], []
+    return m
+
+
 def collect(root):
     """{source: {cond: {metric: [round ごとの中央値]}}}。source は trace / host-plain / host-traced。"""
+    avail = probe_empty_gpu_available(root)
     res = {"trace": {}, "host-plain": {}, "host-traced": {}}
     cs = {c[0]: c for c in conds()}
     for rnd, p in round_dirs(os.path.join(root, "trace")):
@@ -210,16 +235,16 @@ def collect(root):
         for name, cbs in seg.items():
             if name == "warmup":
                 continue
-            for mt, xs in trace_metrics(cs[name], cbs).items():
+            for mt, xs in blank_empty_gpu(cs[name], trace_metrics(cs[name], cbs), avail).items():
                 res["trace"].setdefault(name, {}).setdefault(mt, []).append(med(xs))
         hb = host_by_cond(read_jsonl(os.path.join(p, "cbs.jsonl.gz")))
         for name, rs in hb.items():
-            for mt, xs in host_metrics(cs[name], rs).items():
+            for mt, xs in blank_empty_gpu(cs[name], host_metrics(cs[name], rs), avail).items():
                 res["host-traced"].setdefault(name, {}).setdefault(mt, []).append(med(xs))
     for rnd, p in round_dirs(os.path.join(root, "plain")):
         hb = host_by_cond(read_jsonl(os.path.join(p, "cbs.jsonl.gz")))
         for name, rs in hb.items():
-            for mt, xs in host_metrics(cs[name], rs).items():
+            for mt, xs in blank_empty_gpu(cs[name], host_metrics(cs[name], rs), avail).items():
                 res["host-plain"].setdefault(name, {}).setdefault(mt, []).append(med(xs))
     return res
 
@@ -258,37 +283,62 @@ def check_trace_rows(cbs, rnd):
 
 
 def check_probe(root):
-    """probe/<run>/ の検査: submissions と completed の行数が PROBE_COUNT と一致し、cbs.jsonl.gz の status が完了。"""
+    """probe/ の検査: probe/ が空でなく、各 run が cb.tsv.gz（submissions・completed が PROBE_COUNT 行）と
+    cbs.jsonl.gz（PROBE_COUNT 行・status 完了）を持つ。欠落は違反（fail-closed）。"""
     bad = []
-    for run in sorted(glob.glob(os.path.join(root, "probe", "*"))):
+    runs = sorted(p for p in glob.glob(os.path.join(root, "probe", "*")) if os.path.isdir(p))
+    if not runs:
+        return ["probe/ が空または存在しない"]
+    for run in runs:
+        nm = os.path.basename(run)
         tsv = os.path.join(run, "cb.tsv.gz")
         if os.path.exists(tsv):
             cbs = read_cb_tsv(tsv)
             done = sum(1 for c in cbs if c[4] is not None)
             if len(cbs) != PROBE_COUNT or done != PROBE_COUNT:
-                bad.append(f"probe {os.path.basename(run)}: submissions {len(cbs)} / completed {done} != {PROBE_COUNT}")
+                bad.append(f"probe {nm}: submissions {len(cbs)} / completed {done} != {PROBE_COUNT}")
         else:
-            bad.append(f"probe {os.path.basename(run)}: cb.tsv.gz がない")
+            bad.append(f"probe {nm}: cb.tsv.gz がない")
         js = os.path.join(run, "cbs.jsonl.gz")
         if os.path.exists(js):
             rows = read_jsonl(js)
-            bad += [f"probe {os.path.basename(run)}: status={r['status']}" for r in rows
-                    if r["status"] != STATUS_COMPLETED]
+            if len(rows) != PROBE_COUNT:
+                bad.append(f"probe {nm}: jsonl 行数 {len(rows)} != {PROBE_COUNT}")
+            bad += [f"probe {nm}: status={r['status']}" for r in rows if r["status"] != STATUS_COMPLETED]
+        else:
+            bad.append(f"probe {nm}: cbs.jsonl.gz がない")
+    return bad
+
+
+ROUNDS = 5
+
+
+def check_layout(root):
+    """plain・trace の R1..R5 と必須ファイルの存在を検査する（入力先の誤り・round 欠落を fail-closed にする）。"""
+    bad = []
+    for src, files in (("plain", ("cbs.jsonl.gz",)), ("trace", ("cb.tsv.gz", "cbs.jsonl.gz"))):
+        for r in range(1, ROUNDS + 1):
+            d = os.path.join(root, src, f"R{r}")
+            if not os.path.isdir(d):
+                bad.append(f"{src}/R{r} がない")
+                continue
+            bad += [f"{src}/R{r}/{f} がない" for f in files if not os.path.exists(os.path.join(d, f))]
     return bad
 
 
 def cmd_check(root):
-    problems = []
-    for rnd, p in round_dirs(os.path.join(root, "trace")):
-        problems += [f"trace R{rnd}: {b}" for b in check_trace_rows(read_cb_tsv(os.path.join(p, "cb.tsv.gz")), rnd)]
+    problems = check_layout(root)
+    if not problems:
+        for rnd, p in round_dirs(os.path.join(root, "trace")):
+            problems += [f"trace R{rnd}: {b}" for b in check_trace_rows(read_cb_tsv(os.path.join(p, "cb.tsv.gz")), rnd)]
+        for src in ("trace", "plain"):
+            for rnd, p in round_dirs(os.path.join(root, src)):
+                rows = read_jsonl(os.path.join(p, "cbs.jsonl.gz"))
+                total = sum(n for _, n in expected_segments(rnd))
+                if len(rows) != total:
+                    problems.append(f"{src} R{rnd}: jsonl 行数 {len(rows)} != {total}")
+                problems += [f"{src} R{rnd}: {b}" for b in check_host_rows(rows)]
     problems += check_probe(root)
-    for src in ("trace", "plain"):
-        for rnd, p in round_dirs(os.path.join(root, src)):
-            rows = read_jsonl(os.path.join(p, "cbs.jsonl.gz"))
-            total = sum(n for _, n in expected_segments(rnd))
-            if len(rows) != total:
-                problems.append(f"{src} R{rnd}: jsonl 行数 {len(rows)} != {total}")
-            problems += [f"{src} R{rnd}: {b}" for b in check_host_rows(rows)]
     for x in problems:
         print("NG", x, file=sys.stderr)
     print("check:", "FAIL" if problems else "OK")
