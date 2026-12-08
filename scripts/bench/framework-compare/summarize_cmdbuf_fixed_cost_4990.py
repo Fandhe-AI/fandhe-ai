@@ -126,6 +126,25 @@ def host_by_cond(rows):
     return d
 
 
+def check_host_layout(rows, rnd):
+    """行の並びが expected_segments(rnd) と一致するか（条件順・件数・round・idx）。"""
+    bad = []
+    pos = 0
+    for name, n in expected_segments(rnd):
+        seg = rows[pos:pos + n]
+        pos += n
+        if len(seg) != n:
+            bad.append(f"layout {name}: 行数 {len(seg)} != {n}")
+            continue
+        for i, r in enumerate(seg):
+            if r["cond"] != name or r["round"] != rnd or r["idx"] != i:
+                bad.append(f"layout {name}#{i}: cond={r['cond']} round={r['round']} idx={r['idx']}")
+                break
+    if pos != len(rows):
+        bad.append(f"layout: 余剰行 {len(rows) - pos}")
+    return bad
+
+
 def check_host_rows(rows):
     """status と時刻順序の検査。違反の文字列一覧を返す。"""
     bad = []
@@ -337,6 +356,7 @@ def cmd_check(root):
                 total = sum(n for _, n in expected_segments(rnd))
                 if len(rows) != total:
                     problems.append(f"{src} R{rnd}: jsonl 行数 {len(rows)} != {total}")
+                problems += [f"{src} R{rnd}: {b}" for b in check_host_layout(rows, rnd)]
                 problems += [f"{src} R{rnd}: {b}" for b in check_host_rows(rows)]
     problems += check_probe(root)
     for x in problems:

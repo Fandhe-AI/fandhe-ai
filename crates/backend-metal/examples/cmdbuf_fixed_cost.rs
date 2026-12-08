@@ -464,12 +464,15 @@ mod macos_impl {
                         last.waitUntilCompleted();
                     }
                     let pw = now();
-                    let max_end = cbs
-                        .iter()
-                        .map(|(c, _, _)| c.GPUEndTime())
-                        .fold(0.0, f64::max);
-                    if cond.kind == Kind::Small && pw < max_end {
-                        return Err(format!("burst 時刻順序違反 batch={batch}"));
+                    if cond.kind == Kind::Small {
+                        for (i, (cb, pre, _)) in cbs.iter().enumerate() {
+                            let (gs, ge) = (cb.GPUStartTime(), cb.GPUEndTime());
+                            if !sync_order_ok(*pre, gs, ge, pw) {
+                                return Err(format!(
+                                    "burst 時刻順序違反 batch={batch} i={i}: pre={pre} gs={gs} ge={ge} pw={pw}"
+                                ));
+                            }
+                        }
                     }
                     for (i, (cb, pre, post)) in cbs.iter().enumerate() {
                         if !completed(cb) {
