@@ -26,7 +26,7 @@ use fandhe_ai_tensor_core::{
 };
 
 use crate::error::AutodiffError;
-use crate::eval::{self, build_tensor, dense_vec, dense_vec_i32};
+use crate::eval::{self, build_tensor, dense_vec, dense_vec_i32, dense_vec_ref};
 use crate::tape::{
     NodeId, Op, ResidentBiasTarget, ResidentResolver, TapeId, TapeNode, materialize_fallible,
 };
@@ -7925,6 +7925,7 @@ fn max_vjp(
 /// [`max_vjp`] doc 参照。`out_value`（縮約後の最大値または最小値）と
 /// `==` 一致する `dim` 軸上の最初の要素へ `g` を伝播する、最大／最小
 /// 非依存の VJP 実体（イシュー #1720 で `max_vjp` から改称・共有化）。
+/// 走査軸が最内なら lane を連続区間で読み、入力が連続なら複製せず借用で読む。
 pub(crate) fn extremum_first_match_vjp(
     input: &Tensor<f32>,
     dim: Option<usize>,
@@ -7932,9 +7933,9 @@ pub(crate) fn extremum_first_match_vjp(
     g: &Tensor<f32>,
 ) -> Tensor<f32> {
     let in_shape = input.shape().to_vec();
-    let in_data = dense_vec(input);
-    let g_data = dense_vec(g);
-    let out_data = dense_vec(out_value);
+    let in_data = dense_vec_ref(input);
+    let g_data = dense_vec_ref(g);
+    let out_data = dense_vec_ref(out_value);
     let mut grad = vec![0f32; in_data.len()];
     match dim {
         None => {
@@ -7942,6 +7943,32 @@ pub(crate) fn extremum_first_match_vjp(
                 && let Some(idx) = in_data.iter().position(|&v| v == *target)
             {
                 grad[idx] = *gv;
+            }
+        }
+        Some(axis)
+            if in_shape
+                .get(axis + 1..)
+                .is_some_and(|t| t.iter().product::<usize>() == 1)
+                && in_shape[axis] > 0
+                && in_data.len().is_multiple_of(in_shape[axis]) =>
+        {
+            // 走査軸が最内: 各 lane は連続区間。
+            let axis_len = in_shape[axis];
+            for (o, (lane, dst)) in in_data
+                .chunks_exact(axis_len)
+                .zip(grad.chunks_exact_mut(axis_len))
+                .enumerate()
+            {
+                let (Some(&target), Some(&g_val)) = (out_data.get(o), g_data.get(o)) else {
+                    debug_assert!(
+                        false,
+                        "max_vjp: out_value/g の要素数が reduce_out_shape の想定と不一致（契約違反）"
+                    );
+                    continue;
+                };
+                if let Some(p) = lane.iter().position(|&v| v == target) {
+                    dst[p] = g_val;
+                }
             }
         }
         Some(axis) => {
@@ -8021,9 +8048,9 @@ pub(crate) fn extremum_even_split_vjp(
     g: &Tensor<f32>,
 ) -> Tensor<f32> {
     let in_shape = input.shape().to_vec();
-    let in_data = dense_vec(input);
-    let g_data = dense_vec(g);
-    let out_data = dense_vec(out_value);
+    let in_data = dense_vec_ref(input);
+    let g_data = dense_vec_ref(g);
+    let out_data = dense_vec_ref(out_value);
     let mut grad = vec![0f32; in_data.len()];
     match dim {
         None => {
@@ -8035,6 +8062,39 @@ pub(crate) fn extremum_even_split_vjp(
                         if v == target {
                             *dst = share;
                         }
+                    }
+                }
+            }
+        }
+        Some(axis)
+            if in_shape
+                .get(axis + 1..)
+                .is_some_and(|t| t.iter().product::<usize>() == 1)
+                && in_shape[axis] > 0
+                && in_data.len().is_multiple_of(in_shape[axis]) =>
+        {
+            // 走査軸が最内: 各 lane は連続区間。
+            let axis_len = in_shape[axis];
+            for (o, (lane, dst)) in in_data
+                .chunks_exact(axis_len)
+                .zip(grad.chunks_exact_mut(axis_len))
+                .enumerate()
+            {
+                let (Some(&target), Some(&g_val)) = (out_data.get(o), g_data.get(o)) else {
+                    debug_assert!(
+                        false,
+                        "extremum_even_split_vjp: out_value/g の要素数が reduce_out_shape の想定と不一致（契約違反）"
+                    );
+                    continue;
+                };
+                let k = lane.iter().filter(|&&v| v == target).count();
+                if k == 0 {
+                    continue;
+                }
+                let share = g_val / (k as f32);
+                for (d, &v) in dst.iter_mut().zip(lane) {
+                    if v == target {
+                        *d = share;
                     }
                 }
             }
@@ -8092,6 +8152,10 @@ pub(crate) fn extremum_even_split_vjp(
     }
     build_tensor(grad, &in_shape)
 }
+
+#[cfg(test)]
+#[path = "grad_extremum_vjp_tests.rs"]
+mod extremum_vjp_tests;
 
 /// 各 lane（`dim` 軸に沿った 1 本の列。`dim = None` は全要素で 1 lane）の走査規則を
 /// 1 か所に集めた共通イテレータ（`create_graph` の選択縮約 cgrad 用。イシュー #3789・

@@ -356,18 +356,15 @@ impl Tape {
             let contributions = {
                 let nodes = self.nodes.borrow();
                 let node = &nodes[id];
-                // `Op::ResidentLeaf`（イシュー #1022）はホスト値を持たない
-                // （`TapeNode::value` が常に空。`Tape::push_resident_leaf`
-                // 参照）ため、`materialize_fallible` を呼ぶと「実体化済みの
-                // はずが未実体化だった」契約違反フォールバック（`tape.rs::
-                // recompute_fallible` の `Err` 分岐）に誤って到達して
-                // しまう。`grad::vjp` は本 variant を `Op::Leaf` と
-                // 同じく `out_value` を参照しないため、プレースホルダで
-                // 十分（`Op::Leaf` は元々実体化済みで実害がなかったのと同じ
-                // 理由で、ここでも実際の値は使われない）。
+                // VJP が自ノードの出力値を読まない Op は実体化せずプレースホルダを渡す
+                // （`Op::vjp_reads_out_value`）。`ResidentLeaf` はホスト値を持たないため
+                // 常に実体化しない。poison 検査だけは従来どおり行う。
                 let m_mat = sink.mark();
                 let node_value = if matches!(node.op, Op::ResidentLeaf { .. }) {
-                    Tensor::scalar(0.0)
+                    Tensor::scalar(f32::NAN)
+                } else if !node.op.vjp_reads_out_value() && skip_out_value_enabled() {
+                    crate::tape::ensure_not_poisoned(&nodes, NodeId(id))?;
+                    Tensor::scalar(f32::NAN)
                 } else {
                     crate::tape::materialize_fallible(&nodes, self.ops(), NodeId(id))?.clone()
                 };
@@ -509,4 +506,39 @@ fn accumulate(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static SKIP_OUT_VALUE_MATERIALIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// 出力値の実体化省略が有効か。本番ビルドでは常に `true`。
+#[cfg(test)]
+fn skip_out_value_enabled() -> bool {
+    SKIP_OUT_VALUE_MATERIALIZE.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn skip_out_value_enabled() -> bool {
+    true
+}
+
+/// テスト用: 省略を一時的に無効化する（Drop で復帰）。
+#[cfg(test)]
+pub(crate) struct SkipOutValueOffGuard(bool);
+
+#[cfg(test)]
+impl SkipOutValueOffGuard {
+    pub(crate) fn new() -> Self {
+        Self(SKIP_OUT_VALUE_MATERIALIZE.with(|c| c.replace(false)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SkipOutValueOffGuard {
+    fn drop(&mut self) {
+        SKIP_OUT_VALUE_MATERIALIZE.with(|c| c.set(self.0));
+    }
 }

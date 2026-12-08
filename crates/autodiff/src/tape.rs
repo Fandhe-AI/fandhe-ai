@@ -1765,6 +1765,16 @@ impl Op {
         )
     }
 
+    /// `grad::vjp` の該当分岐が自ノードの出力値（`out_value`）を読むか。
+    /// `false` は一切読まないことの契約で、既定は `true`（従来どおり実体化）。
+    /// 分岐を変えたら本判定と `backward_skip_out_value_tests` を合わせて直す。
+    pub(crate) fn vjp_reads_out_value(&self) -> bool {
+        !matches!(
+            self,
+            Op::Leaf | Op::ResidentLeaf { .. } | Op::Add(..) | Op::Mul(..) | Op::Relu(..)
+        )
+    }
+
     /// view 系ノード（`reshape`/`transpose`/`permute`/`broadcast_to`/
     /// `narrow`。イシュー #1047・#1597・#1598）かどうか。`push_view` で
     /// 登録時は `TapeNode::value` を空のまま保つノード種別を指し、
@@ -4109,6 +4119,44 @@ fn poisoned_err(node: &TapeNode) -> Result<(), AutodiffError> {
         ));
     }
     Ok(())
+}
+
+/// 値を実体化せず poison（`recompute_failed`）だけを検査する。
+/// `materialize_fallible` が返していた poison の `Err` と同じ契約を保つ。
+pub(crate) fn ensure_not_poisoned(nodes: &[TapeNode], id: NodeId) -> Result<(), AutodiffError> {
+    if lazy_ancestors_poisoned(nodes, id) {
+        return Err(AutodiffError::Backward(
+            "materialize: checkpoint 解放済みノードの再計算が過去にバックエンド実行失敗を\
+             起こしており、キャッシュ済み値は信頼できない（TapeNode::recompute_failed）"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `materialize_fallible`（`build_lazy_plan` → `lazy_leaf_value_fallible` → `recompute_value`）が
+/// 辿る範囲と同じく、未実体化の elementwise・view・checkpoint 解放済みノードは入力側へ辿り、
+/// 到達した全ノードの `recompute_failed` を検査する。
+fn lazy_ancestors_poisoned(nodes: &[TapeNode], id: NodeId) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![id.0];
+    visited.insert(id.0);
+    while let Some(cur) = stack.pop() {
+        let node = &nodes[cur];
+        if node.recompute_failed.get() {
+            return true;
+        }
+        if node.value.get().is_none()
+            && (node.op.is_lazy_elementwise() || node.op.is_view() || node.recompute)
+        {
+            node.op.for_each_input(|input_id| {
+                if visited.insert(input_id.0) {
+                    stack.push(input_id.0);
+                }
+            });
+        }
+    }
+    false
 }
 
 /// `recompute_value` の内部作業スタックが積むフレーム。`Visit` は
