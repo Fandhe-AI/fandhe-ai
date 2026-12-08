@@ -27,3 +27,8 @@ step の区切り・有効な run: #4972 と同じ（見つけた step 数 = war
 範囲外: 空き時間の原因の切り分け（#4990・#4991）、dispatch_sync への呼び出し元ラベル付与、train-c3-step-breakdown.md の節追加と索引（#4992）。
 
 実施記録（計測後に追記。上の手順からの差分）:
+- 手順どおりに実施した（add を先・fill を後、各 mode で A-a・B-a・B-b・A-b を 3 round）。24 run すべてが有効（step 数 50／50・周期の jsonl との差は ±0.4% 以内・hard 条件成立・loss_first は全 run で 2.1988368 に完全一致）。fill-A-r3-a だけ intact step が 39（ほかは 40）。
+- Spotlight は最初の確認で落ち着いていた（spotlight_gate.log）。ps ゲートの発火はなかった。
+- ラベルは 0ea903275 の add・fill 各 6 run の全 intact step（各 240）で期待列と 100% 一致した。A/B は 4 指標とも「収まる」。結果の解釈は cb-map-4985/CB_MAP.md §5.1。
+- 匿名化の grep は 0 件（checks.txt）。.trace・XML は保存していない。Mac mini の展開先・target・一時ファイルは削除した。
+- 記録の 1 本目（ラベルの所在の短い確認）は run 一覧に含めず、env/label_probe.txt だけに残した。

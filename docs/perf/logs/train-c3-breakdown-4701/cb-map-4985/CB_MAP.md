@@ -131,6 +131,18 @@ add との差は順伝播の 1 カーネルあたり +2 個（3 カーネルで 
 
 読み戻し先の置き方を変える環境変数（`readback_policy.rs:59` の `READBACK_DEST_ENV`）は、同期の数には影響しない（読んだ範囲では。既定 OFF）。
 
+### 5.1 ラベル付き trace による確認（#4989）
+
+`0ea903275`（cb と encoder にラベルあり）の Metal System Trace（Mac mini・M4・層 0・add／fill 各 6 run・各 intact step 240 個）で、cb ごとのラベルを位置に結んだ。期待ラベルは計測前に固定した（`label-trace-4989/EXPECTED_LABELS.txt`）。結果の表は `label-trace-4989/labels.txt`、手順は `label-trace-4989/PROCEDURE.txt`。
+
+- **回転規則と位置 0〜15（add）・0〜21（fill）の対応: 支持された。** 位置ごとのラベルの最頻値は全位置で期待列と一致し、一致率は 100%。ラベル列全体が期待列と一致した step は add・fill とも 240／240。この表の「trace の位置」で直す行はない。
+- **小さい 5 個（add の位置 11〜15・fill の位置 17〜21）: 部分的に確かめられた。** 先頭の 3 個（dropout の乗算・順伝播 gemm・バイアス加算）は `dispatch_sync`、末尾の 2 個（linear 逆伝播の dX・dW の gemm）は `gemm_bias_act_strided` だった。dX・dW の 2 個が末尾 2 位置にあることと、先頭 3 個が strided 経路でないことは確定した。**先頭 3 個の間の順序（dropout → gemm → バイアス加算）と、末尾 2 個の間の順序（dX → dW）は、同じラベルが続くためラベルでは確かめられない**（推定のまま。`dispatch_sync` は呼び出し元ごとのラベルを持たない）。
+- **conv の cb（順伝播 3 個・逆伝播 3 個）**: 全て `im2col_resident`（cb を最初に開く encode）だった。位置 5・7・9（順伝播）と位置 0〜2（逆伝播）が conv であることは確定。逆伝播 3 個の k=7→5→3 の順序は同じラベルが続くためラベルでは確かめられず、GPU 時間の単調減少（既存ログ）による推定のまま。
+- **融合 relu＋add＋max（add の位置 6・8・10）**: `dispatch_sync` で、前後の conv（`im2col_resident`）と区別でき、位置の割り当ては確定。fill の relu・masked_fill・amax の 3 個ずつは同ラベルで、3 個の内部の順序は確かめられない。
+- **埋め込みの順伝播・逆伝播**: `dispatch_sync`。位置 3（逆伝播）と位置 4（順伝播）は同ラベルが続くが、step の区切り規則で位置が決まっており、割り当ては GPU 時間と合う（確定とは書かない）。
+- **gemm の経路（classic・split-K）と conv 逆伝播の cb が 1 個であること**: 各 cb に encoder は 1 個（`n_enc`＝1）だった。cb 内のカーネル数はラベルでは見えず、確かめられていない（推定のまま）。
+- ラベルの有無の A/B（ABBA・各 arm 6 run・`label-trace-4989/ab_judgement.txt`）: 周期の差 D（B−A）は add +36.5 µs（+0.11%）・fill +42.0 µs、GPU 稼働は add −2.8 µs・fill −7.6 µs。事前の判定規則（|D| ≤ round 間のばらつき S）では 4 指標とも「収まる」（S は 19.9〜200.8 µs）。add の周期は 3 round で符号が同じ（参考）だが S 内。
+
 ## 6. 学習 1 step を encode-only でつなぐ経路を C3 が使わない理由
 
 - 設計: `docs/backend-metal-command-batching-design.md` §7.6（#2113）・§7.7（#3251）。チェーンは 1 step の同期を loss を読む 1 回に集約する（2 層 MLP の机上導出で encode 10・wait 1。同 §7.7.2・§7.7.3）。
@@ -146,3 +158,4 @@ add との差は順伝播の 1 カーネルあたり +2 個（3 カーネルで 
 - 実機の再計測はしていない。cb と呼び出しの 1 対 1 対応は、コードの追跡・数の一致（16・22）・既存ログ（`cb.tsv.gz`・層 d の `vjp_by_label`）との突き合わせによる。ラベルなしの trace では位置に呼び出しを直接結べない（§5）。
 - 順伝播側の `device_wait` の回数を直接数えた既存ログはない（層 d は逆伝播の窓だけ）。順伝播 10（add）・16（fill）個は、コードの追跡と合計の一致による。
 - §23.3 の位置 11〜15 の説明（cat・dropout・linear・loss・更新）はコードと合わない。§23 本文の訂正は #4992 でまとめて行う（本 issue は `train-c3-step-breakdown.md` を変えない）。
+- #4989 の実測後も確かめられていないこと: 先頭 3 個の小さい cb（dropout・順伝播 gemm・バイアス加算）の間の順序、dX と dW の順序、conv 逆伝播 3 個の k の順序、fill の relu・masked_fill・amax の 3 個の順序（いずれも同じラベルが続く）。`dispatch_sync` に呼び出し元ごとのラベルを渡す改修は #4995 の範囲外で、本 issue でも行っていない。
