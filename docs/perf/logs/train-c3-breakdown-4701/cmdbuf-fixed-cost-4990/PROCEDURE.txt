@@ -81,5 +81,14 @@ empty の事前 probe（本計測の前に 1 回）
   C3 の記録の分析（#4991）、§24 への記録（#4992）、M5・M4 Max・CUDA の計測、ライブラリの変更（cb ラベル付けは #4988）。
 
 実施記録（計測後に追記）
-  2026-12-08: 実装時点で Mac mini（devbox）へ ssh が届かず（名前解決に失敗）、計測は未実施。
-  データ・summary・compare は置いていない。本手順と道具の固定のみ。
+  2026-12-08: 実装時点では Mac mini（devbox）へ ssh が届かず未計測だった。同日、リビジョン 0f41bc4c8（git archive 転送・release build）で
+  Mac mini（Apple M4・macOS 27.0.1・xctrace 27.0）に対して実測した。Spotlight は 7 回目の確認（約 70 秒）で落ち着いた。
+  順序は ABBA（P T T P P T T P P T）。ps ゲートは全プロセスの前後で発火しなかった（gate_outer.log）。
+  事前 probe（empty 20 個）は check を通過した。集計の check は OK。結果は summary.txt・compare.txt（原因の判断は #4991）。
+  逸脱: trace の R5 は 1 回目と 2 回目で submissions の行数が期待と不一致（4326・4329 != 4330。xctrace の取りこぼし）
+  となり check が落ちたため、中断条件に従い採用せず（failed-trace-R5/ に record.log だけ残した）、同じ手順・同じビルドで
+  R5 だけを撮り直した。3 回目（4330 行・check 通過）を採用し、4 回目も撮ったが 3 回目の採用後のため使っていない。
+  ほかの round は撮り直していない。gate_outer.log には撮り直し分も追記してある。
+  事実（§23.1 との比、一致 0.8〜1.25）: trace の sync・small は間隔 0〜1000 us で commit_to_gpu が 1 cb あたり 0.20〜0.21 ms
+  （x16 = 3.2〜3.4 ms、x22 = 4.4〜4.7 ms で §23.1 の add 3.04・fill 4.41 と一致）。gpu_to_done は 0.11〜0.12 ms（比 0.76〜0.90）。
+  間隔 5000 us 以上では commit_to_gpu が 0.65〜0.72 ms に増え、積は §23.1 の 3 倍超で不一致。empty の GPU 側は n/a。

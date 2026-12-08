@@ -1,0 +1,71 @@
+# 1 cb あたり固定費 x C3 の cb 数 と §23.1 の比較。比 0.8-1.25 を一致とする。事実のみ（原因は #4991）。
+trace sync-small-g0 commit_to_gpu: 0.213 ms x 16 = 3.41 ms vs §23.1 add 3.04 ms  比 1.12 一致
+trace sync-small-g0 commit_to_gpu: 0.213 ms x 22 = 4.69 ms vs §23.1 fill 4.41 ms  比 1.06 一致
+trace sync-small-g0 gpu_to_done: 0.122 ms x 16 = 1.96 ms vs §23.1 add 2.39 ms  比 0.82 一致
+trace sync-small-g0 gpu_to_done: 0.122 ms x 22 = 2.69 ms vs §23.1 fill 3.00 ms  比 0.90 一致
+trace sync-small-g250 commit_to_gpu: 0.211 ms x 16 = 3.38 ms vs §23.1 add 3.04 ms  比 1.11 一致
+trace sync-small-g250 commit_to_gpu: 0.211 ms x 22 = 4.64 ms vs §23.1 fill 4.41 ms  比 1.05 一致
+trace sync-small-g250 gpu_to_done: 0.121 ms x 16 = 1.93 ms vs §23.1 add 2.39 ms  比 0.81 一致
+trace sync-small-g250 gpu_to_done: 0.121 ms x 22 = 2.66 ms vs §23.1 fill 3.00 ms  比 0.89 一致
+trace sync-small-g1000 commit_to_gpu: 0.202 ms x 16 = 3.23 ms vs §23.1 add 3.04 ms  比 1.06 一致
+trace sync-small-g1000 commit_to_gpu: 0.202 ms x 22 = 4.44 ms vs §23.1 fill 4.41 ms  比 1.01 一致
+trace sync-small-g1000 gpu_to_done: 0.114 ms x 16 = 1.82 ms vs §23.1 add 2.39 ms  比 0.76 不一致
+trace sync-small-g1000 gpu_to_done: 0.114 ms x 22 = 2.50 ms vs §23.1 fill 3.00 ms  比 0.83 一致
+trace sync-small-g5000 commit_to_gpu: 0.655 ms x 16 = 10.47 ms vs §23.1 add 3.04 ms  比 3.45 不一致
+trace sync-small-g5000 commit_to_gpu: 0.655 ms x 22 = 14.40 ms vs §23.1 fill 4.41 ms  比 3.27 不一致
+trace sync-small-g5000 gpu_to_done: 0.169 ms x 16 = 2.71 ms vs §23.1 add 2.39 ms  比 1.13 一致
+trace sync-small-g5000 gpu_to_done: 0.169 ms x 22 = 3.72 ms vs §23.1 fill 3.00 ms  比 1.24 一致
+trace sync-small-g20000 commit_to_gpu: 0.715 ms x 16 = 11.44 ms vs §23.1 add 3.04 ms  比 3.76 不一致
+trace sync-small-g20000 commit_to_gpu: 0.715 ms x 22 = 15.74 ms vs §23.1 fill 4.41 ms  比 3.57 不一致
+trace sync-small-g20000 gpu_to_done: 0.194 ms x 16 = 3.10 ms vs §23.1 add 2.39 ms  比 1.30 不一致
+trace sync-small-g20000 gpu_to_done: 0.194 ms x 22 = 4.26 ms vs §23.1 fill 3.00 ms  比 1.42 不一致
+trace sync-empty-g0 commit_to_gpu: n/a
+trace sync-empty-g0 gpu_to_done: n/a
+trace sync-empty-g250 commit_to_gpu: n/a
+trace sync-empty-g250 gpu_to_done: n/a
+trace sync-empty-g1000 commit_to_gpu: n/a
+trace sync-empty-g1000 gpu_to_done: n/a
+trace sync-empty-g5000 commit_to_gpu: n/a
+trace sync-empty-g5000 gpu_to_done: n/a
+trace sync-empty-g20000 commit_to_gpu: n/a
+trace sync-empty-g20000 gpu_to_done: n/a
+host-plain sync-small-g0 commit_to_gpu: 0.176 ms x 16 = 2.81 ms vs §23.1 add 3.04 ms  比 0.92 一致
+host-plain sync-small-g0 commit_to_gpu: 0.176 ms x 22 = 3.86 ms vs §23.1 fill 4.41 ms  比 0.88 一致
+host-plain sync-small-g0 gpu_to_done: 0.120 ms x 16 = 1.91 ms vs §23.1 add 2.39 ms  比 0.80 一致
+host-plain sync-small-g0 gpu_to_done: 0.120 ms x 22 = 2.63 ms vs §23.1 fill 3.00 ms  比 0.88 一致
+host-plain sync-small-g250 commit_to_gpu: 0.176 ms x 16 = 2.82 ms vs §23.1 add 3.04 ms  比 0.93 一致
+host-plain sync-small-g250 commit_to_gpu: 0.176 ms x 22 = 3.88 ms vs §23.1 fill 4.41 ms  比 0.88 一致
+host-plain sync-small-g250 gpu_to_done: 0.120 ms x 16 = 1.92 ms vs §23.1 add 2.39 ms  比 0.80 一致
+host-plain sync-small-g250 gpu_to_done: 0.120 ms x 22 = 2.64 ms vs §23.1 fill 3.00 ms  比 0.88 一致
+host-plain sync-small-g1000 commit_to_gpu: 0.174 ms x 16 = 2.79 ms vs §23.1 add 3.04 ms  比 0.92 一致
+host-plain sync-small-g1000 commit_to_gpu: 0.174 ms x 22 = 3.83 ms vs §23.1 fill 4.41 ms  比 0.87 一致
+host-plain sync-small-g1000 gpu_to_done: 0.119 ms x 16 = 1.91 ms vs §23.1 add 2.39 ms  比 0.80 不一致
+host-plain sync-small-g1000 gpu_to_done: 0.119 ms x 22 = 2.62 ms vs §23.1 fill 3.00 ms  比 0.87 一致
+host-plain sync-small-g5000 commit_to_gpu: 0.533 ms x 16 = 8.53 ms vs §23.1 add 3.04 ms  比 2.80 不一致
+host-plain sync-small-g5000 commit_to_gpu: 0.533 ms x 22 = 11.72 ms vs §23.1 fill 4.41 ms  比 2.66 不一致
+host-plain sync-small-g5000 gpu_to_done: 0.189 ms x 16 = 3.02 ms vs §23.1 add 2.39 ms  比 1.26 不一致
+host-plain sync-small-g5000 gpu_to_done: 0.189 ms x 22 = 4.15 ms vs §23.1 fill 3.00 ms  比 1.38 不一致
+host-plain sync-small-g20000 commit_to_gpu: 0.562 ms x 16 = 9.00 ms vs §23.1 add 3.04 ms  比 2.96 不一致
+host-plain sync-small-g20000 commit_to_gpu: 0.562 ms x 22 = 12.37 ms vs §23.1 fill 4.41 ms  比 2.81 不一致
+host-plain sync-small-g20000 gpu_to_done: 0.201 ms x 16 = 3.21 ms vs §23.1 add 2.39 ms  比 1.34 不一致
+host-plain sync-small-g20000 gpu_to_done: 0.201 ms x 22 = 4.41 ms vs §23.1 fill 3.00 ms  比 1.47 不一致
+host-plain sync-empty-g0 commit_to_gpu: 0.017 ms x 16 = 0.27 ms vs §23.1 add 3.04 ms  比 0.09 不一致
+host-plain sync-empty-g0 commit_to_gpu: 0.017 ms x 22 = 0.37 ms vs §23.1 fill 4.41 ms  比 0.08 不一致
+host-plain sync-empty-g0 gpu_to_done: 0.022 ms x 16 = 0.35 ms vs §23.1 add 2.39 ms  比 0.15 不一致
+host-plain sync-empty-g0 gpu_to_done: 0.022 ms x 22 = 0.48 ms vs §23.1 fill 3.00 ms  比 0.16 不一致
+host-plain sync-empty-g250 commit_to_gpu: 0.009 ms x 16 = 0.15 ms vs §23.1 add 3.04 ms  比 0.05 不一致
+host-plain sync-empty-g250 commit_to_gpu: 0.009 ms x 22 = 0.21 ms vs §23.1 fill 4.41 ms  比 0.05 不一致
+host-plain sync-empty-g250 gpu_to_done: 0.010 ms x 16 = 0.16 ms vs §23.1 add 2.39 ms  比 0.07 不一致
+host-plain sync-empty-g250 gpu_to_done: 0.010 ms x 22 = 0.22 ms vs §23.1 fill 3.00 ms  比 0.07 不一致
+host-plain sync-empty-g1000 commit_to_gpu: 0.006 ms x 16 = 0.09 ms vs §23.1 add 3.04 ms  比 0.03 不一致
+host-plain sync-empty-g1000 commit_to_gpu: 0.006 ms x 22 = 0.13 ms vs §23.1 fill 4.41 ms  比 0.03 不一致
+host-plain sync-empty-g1000 gpu_to_done: 0.006 ms x 16 = 0.10 ms vs §23.1 add 2.39 ms  比 0.04 不一致
+host-plain sync-empty-g1000 gpu_to_done: 0.006 ms x 22 = 0.14 ms vs §23.1 fill 3.00 ms  比 0.05 不一致
+host-plain sync-empty-g5000 commit_to_gpu: 0.006 ms x 16 = 0.10 ms vs §23.1 add 3.04 ms  比 0.03 不一致
+host-plain sync-empty-g5000 commit_to_gpu: 0.006 ms x 22 = 0.14 ms vs §23.1 fill 4.41 ms  比 0.03 不一致
+host-plain sync-empty-g5000 gpu_to_done: 0.006 ms x 16 = 0.10 ms vs §23.1 add 2.39 ms  比 0.04 不一致
+host-plain sync-empty-g5000 gpu_to_done: 0.006 ms x 22 = 0.14 ms vs §23.1 fill 3.00 ms  比 0.05 不一致
+host-plain sync-empty-g20000 commit_to_gpu: 0.005 ms x 16 = 0.07 ms vs §23.1 add 3.04 ms  比 0.02 不一致
+host-plain sync-empty-g20000 commit_to_gpu: 0.005 ms x 22 = 0.10 ms vs §23.1 fill 4.41 ms  比 0.02 不一致
+host-plain sync-empty-g20000 gpu_to_done: 0.007 ms x 16 = 0.10 ms vs §23.1 add 2.39 ms  比 0.04 不一致
+host-plain sync-empty-g20000 gpu_to_done: 0.007 ms x 22 = 0.14 ms vs §23.1 fill 3.00 ms  比 0.05 不一致

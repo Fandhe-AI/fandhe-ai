@@ -1,0 +1,5 @@
+chip=Apple M4
+ProductName:		macOS ProductVersion:		27.0.1 BuildVersion:		26A434 
+xctrace version 27.0 (27A266a)
+mode=trace round=2 probe=no
+2026-12-08T17:54:23Z
