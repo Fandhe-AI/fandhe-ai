@@ -272,3 +272,30 @@ fn ensure_not_poisoned_reports_flag() {
     nodes[0].recompute_failed.set(true);
     assert!(crate::tape::ensure_not_poisoned(&nodes, NodeId(0)).is_err());
 }
+
+/// 未実体化 view・checkpoint 解放済みノードの祖先の poison も検出する（fail-closed）。
+#[test]
+fn ensure_not_poisoned_follows_unmaterialized_view_and_released_nodes() {
+    let mut view = leaf_node(t(data(6, 0.6, 0.3), &[2, 3]));
+    view.op = Op::Reshape { input: NodeId(0) };
+    view.value = std::cell::OnceCell::new();
+    view.requires_grad = false;
+    let mut released = leaf_node(t(data(6, 0.6, 0.3), &[2, 3]));
+    released.op = Op::Relu(NodeId(0));
+    released.value = std::cell::OnceCell::new();
+    released.recompute = true;
+    let mut add = leaf_node(t(data(6, 0.6, 0.3), &[2, 3]));
+    add.op = Op::Add(NodeId(1), NodeId(2));
+    add.value = std::cell::OnceCell::new();
+    let nodes = vec![
+        leaf_node(t(data(6, 0.6, 0.3), &[2, 3])),
+        view,
+        released,
+        add,
+    ];
+    assert!(crate::tape::ensure_not_poisoned(&nodes, NodeId(3)).is_ok());
+    nodes[0].recompute_failed.set(true);
+    assert!(crate::tape::ensure_not_poisoned(&nodes, NodeId(3)).is_err());
+    assert!(crate::tape::ensure_not_poisoned(&nodes, NodeId(1)).is_err());
+    assert!(crate::tape::ensure_not_poisoned(&nodes, NodeId(2)).is_err());
+}

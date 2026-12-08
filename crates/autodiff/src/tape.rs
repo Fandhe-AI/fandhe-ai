@@ -4124,7 +4124,7 @@ fn poisoned_err(node: &TapeNode) -> Result<(), AutodiffError> {
 /// 値を実体化せず poison（`recompute_failed`）だけを検査する。
 /// `materialize_fallible` が返していた poison の `Err` と同じ契約を保つ。
 pub(crate) fn ensure_not_poisoned(nodes: &[TapeNode], id: NodeId) -> Result<(), AutodiffError> {
-    if elementwise_leaves_poisoned(nodes, id) {
+    if lazy_ancestors_poisoned(nodes, id) {
         return Err(AutodiffError::Backward(
             "materialize: checkpoint 解放済みノードの再計算が過去にバックエンド実行失敗を\
              起こしており、キャッシュ済み値は信頼できない（TapeNode::recompute_failed）"
@@ -4132,6 +4132,31 @@ pub(crate) fn ensure_not_poisoned(nodes: &[TapeNode], id: NodeId) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+/// `materialize_fallible`（`build_lazy_plan` → `lazy_leaf_value_fallible` → `recompute_value`）が
+/// 辿る範囲と同じく、未実体化の elementwise・view・checkpoint 解放済みノードは入力側へ辿り、
+/// 到達した全ノードの `recompute_failed` を検査する。
+fn lazy_ancestors_poisoned(nodes: &[TapeNode], id: NodeId) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![id.0];
+    visited.insert(id.0);
+    while let Some(cur) = stack.pop() {
+        let node = &nodes[cur];
+        if node.recompute_failed.get() {
+            return true;
+        }
+        if node.value.get().is_none()
+            && (node.op.is_lazy_elementwise() || node.op.is_view() || node.recompute)
+        {
+            node.op.for_each_input(|input_id| {
+                if visited.insert(input_id.0) {
+                    stack.push(input_id.0);
+                }
+            });
+        }
+    }
+    false
 }
 
 /// `recompute_value` の内部作業スタックが積むフレーム。`Visit` は
