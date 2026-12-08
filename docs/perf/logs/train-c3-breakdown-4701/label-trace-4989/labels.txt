@@ -1,0 +1,48 @@
+### B-add（intact step 240 個・期待列の長さ 16）
+| 位置 | 期待 | 最頻値 | 一致率 | 判定 |
+| --- | --- | --- | --- | --- |
+| 0 | im2col_resident | im2col_resident | 100.0% | 一致・判別不能 |
+| 1 | im2col_resident | im2col_resident | 100.0% | 一致・判別不能 |
+| 2 | im2col_resident | im2col_resident | 100.0% | 一致・判別不能 |
+| 3 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 4 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 5 | im2col_resident | im2col_resident | 100.0% | 一致・確定 |
+| 6 | dispatch_sync | dispatch_sync | 100.0% | 一致・確定 |
+| 7 | im2col_resident | im2col_resident | 100.0% | 一致・確定 |
+| 8 | dispatch_sync | dispatch_sync | 100.0% | 一致・確定 |
+| 9 | im2col_resident | im2col_resident | 100.0% | 一致・確定 |
+| 10 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 11 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 12 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 13 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 14 | gemm_bias_act_strided | gemm_bias_act_strided | 100.0% | 一致・判別不能 |
+| 15 | gemm_bias_act_strided | gemm_bias_act_strided | 100.0% | 一致・判別不能 |
+ラベル列全体が期待列と一致した step: 240／240。位置ごとの最頻値の列は期待列と一致。
+
+### B-fill（intact step 240 個・期待列の長さ 22）
+| 位置 | 期待 | 最頻値 | 一致率 | 判定 |
+| --- | --- | --- | --- | --- |
+| 0 | im2col_resident | im2col_resident | 100.0% | 一致・判別不能 |
+| 1 | im2col_resident | im2col_resident | 100.0% | 一致・判別不能 |
+| 2 | im2col_resident | im2col_resident | 100.0% | 一致・判別不能 |
+| 3 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 4 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 5 | im2col_resident | im2col_resident | 100.0% | 一致・確定 |
+| 6 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 7 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 8 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 9 | im2col_resident | im2col_resident | 100.0% | 一致・確定 |
+| 10 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 11 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 12 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 13 | im2col_resident | im2col_resident | 100.0% | 一致・確定 |
+| 14 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 15 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 16 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 17 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 18 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 19 | dispatch_sync | dispatch_sync | 100.0% | 一致・判別不能 |
+| 20 | gemm_bias_act_strided | gemm_bias_act_strided | 100.0% | 一致・判別不能 |
+| 21 | gemm_bias_act_strided | gemm_bias_act_strided | 100.0% | 一致・判別不能 |
+ラベル列全体が期待列と一致した step: 240／240。位置ごとの最頻値の列は期待列と一致。
+

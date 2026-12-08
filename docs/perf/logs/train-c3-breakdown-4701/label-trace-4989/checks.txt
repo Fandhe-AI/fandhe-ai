@@ -1,0 +1,27 @@
+add-A-r1-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=32.87ms jsonl=32.83ms diff=+0.1% gpu=17.75
+add-A-r1-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=32.89ms jsonl=32.77ms diff=+0.4% gpu=17.72
+add-A-r2-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=32.97ms jsonl=33.02ms diff=-0.2% gpu=17.73
+add-A-r2-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=32.81ms jsonl=32.77ms diff=+0.1% gpu=17.74
+add-A-r3-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=33.01ms jsonl=33.03ms diff=-0.1% gpu=17.78
+add-A-r3-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=32.76ms jsonl=32.75ms diff=+0.0% gpu=17.74
+add-B-r1-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=32.88ms jsonl=32.85ms diff=+0.1% gpu=17.74
+add-B-r1-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=33.05ms jsonl=32.91ms diff=+0.4% gpu=17.74
+add-B-r2-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=33.00ms jsonl=33.05ms diff=-0.2% gpu=17.75
+add-B-r2-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=32.88ms jsonl=33.00ms diff=-0.4% gpu=17.73
+add-B-r3-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=32.86ms jsonl=32.79ms diff=+0.2% gpu=17.73
+add-B-r3-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=32.95ms jsonl=32.96ms diff=-0.0% gpu=17.73
+fill-A-r1-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=36.97ms jsonl=36.96ms diff=+0.0% gpu=15.47
+fill-A-r1-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=36.89ms jsonl=36.84ms diff=+0.1% gpu=15.50
+fill-A-r2-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=36.97ms jsonl=36.98ms diff=-0.0% gpu=15.50
+fill-A-r2-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=36.92ms jsonl=36.94ms diff=-0.1% gpu=15.50
+fill-A-r3-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=39 wall=37.07ms jsonl=37.02ms diff=+0.1% gpu=15.53
+fill-A-r3-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=36.86ms jsonl=36.85ms diff=+0.0% gpu=15.48
+fill-B-r1-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=37.02ms jsonl=36.96ms diff=+0.1% gpu=15.50
+fill-B-r1-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=36.96ms jsonl=36.98ms diff=-0.0% gpu=15.50
+fill-B-r2-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=37.01ms jsonl=36.99ms diff=+0.1% gpu=15.49
+fill-B-r2-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=37.21ms jsonl=37.04ms diff=+0.4% gpu=15.51
+fill-B-r3-a	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=36.89ms jsonl=36.87ms diff=+0.1% gpu=15.49
+fill-B-r3-b	finite=True pad0=True loss0=2.1988368 found=50/50 intact=40 wall=36.92ms jsonl=36.95ms diff=-0.1% gpu=15.50
+loss_first: 複合判定で全 run 一致=True・完全一致=True・範囲 2.1988368〜2.1988368
+## 匿名化 grep（ユーザー名・ホスト名・コンピュータ名・/Users 配下のパス）
+該当ファイル数: 0（checks.txt 自身を除く全保存ファイルで grep・zgrep を再確認）
