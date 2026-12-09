@@ -312,118 +312,17 @@ impl Tape {
         // `backward()` と同じ順序）。各ノードの `grads[id]` が `None`
         // のままなら loss から到達しない部分グラフであり、その先の
         // 入力ノードへは勾配を流さない（伝播スキップ）。
+        let mut defer = self.defer_state(resolver.is_none(), n);
         for id in (0..n).rev() {
-            // `grads[id]` は `Gradients::get()` が返す最終値そのものの
-            // ため `take()` せず複製する（各ノードは逆走査で高々 1 回
-            // しか処理しないが、値自体は結果として保持し続ける必要が
-            // ある。取り除くと非葉ノードの `get()` が常に `None` になる）。
-            let m_up = sink.mark();
-            let upstream_opt = grads[id].clone();
-            let Some(upstream) = upstream_opt else {
-                // 勾配未到達（loss から辿れない部分グラフ）でも、`id` が
-                // いずれかの checkpoint 区間の `lo` に一致する場合は
-                // 当該区間の再解放を行う必要がある。
-                // 区間内で最初に push されたノード
-                // （`lo`）が loss への勾配経路上にない場合（区間内の
-                // 使い捨て中間値や `checkpoint_from` の介在ノードが
-                // `lo` に来るケース）でも「backward が区間を離れたら
-                // 再び捨てる」契約（`docs/autodiff-checkpoint-design.md`
-                // §3.1 点 4）を成立させるため、`continue` より前に
-                // 呼ぶ（下の通常経路と同じ呼び出しを重複させず一本化
-                // する）。
-                self.release_checkpoints_ending_at(id)?;
-                sink.end(BackwardPhase::UnreachedSkip, m_up);
-                continue;
-            };
-            sink.end(BackwardPhase::UpstreamClone, m_up);
-            // backward hook の発火（イシュー #2586・設計記録
-            // `docs/autodiff-forward-backward-hooks-design.md` §5.2・§5.5）。
-            // 勾配確定の直後・`grad::vjp` の前。登録簿・`nodes` のいずれの借用も
-            // 保持せずに呼ぶ（`backward_hooks_for` が `Arc` を複製して返す）。
-            // 同一ノード内は登録順、最初の `Err` で打ち切って伝播する。
-            // 未到達ノード（上の `continue` 側）では発火しない。
-            let m_hook = sink.mark();
-            for hook in self.backward_hooks_for(id) {
-                hook(&upstream)?;
-            }
-            sink.end(BackwardPhase::Hooks, m_hook);
-            // 本反復専用の借用（ブロック末で drop）。ノード自身の
-            // forward 値（`out_value`）を層 1（fallible）経由で実体化
-            // する。当該ノードが elementwise の遅延グラフ末端、または
-            // checkpoint 解放済み（イシュー #1624）の場合に備える
-            // （TASK-12.1d・#164。`Var::value()`〈層 2〉は呼ばず、
-            // `Unsupported` 以外の失敗は `?` で伝播する）。
-            let contributions = {
-                let nodes = self.nodes.borrow();
-                let node = &nodes[id];
-                // VJP が自ノードの出力値を読まない Op は実体化せずプレースホルダを渡す
-                // （`Op::vjp_reads_out_value`）。`ResidentLeaf` はホスト値を持たないため
-                // 常に実体化しない。poison 検査だけは従来どおり行う。
-                let m_mat = sink.mark();
-                let node_value = if matches!(node.op, Op::ResidentLeaf { .. }) {
-                    Tensor::scalar(f32::NAN)
-                } else if !node.op.vjp_reads_out_value() && skip_out_value_enabled() {
-                    crate::tape::ensure_not_poisoned(&nodes, NodeId(id))?;
-                    Tensor::scalar(f32::NAN)
-                } else {
-                    crate::tape::materialize_fallible(&nodes, self.ops(), NodeId(id))?.clone()
-                };
-                sink.end(BackwardPhase::NodeMaterialize, m_mat);
-                let m_vjp = sink.mark();
-                let contributions = grad::vjp(
-                    &node.op,
-                    &node_value,
-                    &upstream,
-                    &nodes,
-                    self.ops(),
-                    resolver,
-                    // 差分対象テープ自身（`self`）の `id`／`epoch()` を resident 経路
-                    // の由来検証用にスレッドする（`grad::vjp` doc 参照）。
-                    self.id,
-                    self.epoch(),
-                )?;
-                sink.end_vjp(&node.op, m_vjp);
-                contributions
-            };
-            // イシュー #1748: `requires_grad == false` のノードへの寄与は
-            // `accumulate` へ渡さず捨てる（PyTorch が `requires_grad=False`
-            // の葉へ勾配を蓄積しないのと同じ意味論）。`grads[target]` は
-            // `None` のまま残るため、`target` を主ループが処理する反復
-            // （`for id in (0..n).rev()`）では `let Some(upstream) = ..
-            // else { ...; continue; }` に乗って VJP 自体もスキップされ、
-            // checkpoint 帳簿（`release_checkpoints_ending_at`）は既存の
-            // 未到達分岐がそのまま処理する。`nodes` を再借用する
-            // （直前のブロックで `Ref` は既に drop 済みのため二重借用に
-            // ならない）。
+            if let Some(d) = defer.as_mut()
+                && self.defer_gate(d, id, &mut grads, resolver, &mut sink)?
             {
-                let nodes = self.nodes.borrow();
-                for (target, contribution) in contributions {
-                    let m_filter = sink.mark();
-                    let tracked = nodes[target.0].requires_grad;
-                    sink.end(BackwardPhase::RequiresGradFilter, m_filter);
-                    if !tracked {
-                        continue;
-                    }
-                    let phase = if grads[target.0].is_some() {
-                        BackwardPhase::AccumulateAdd
-                    } else {
-                        BackwardPhase::AccumulateMove
-                    };
-                    let m_acc = sink.mark();
-                    accumulate(self.ops(), &mut grads, target, contribution)?;
-                    sink.end(phase, m_acc);
-                }
+                continue;
             }
-            // activation checkpointing（イシュー #1624）の再解放:
-            // 上のブロックで `nodes`（`Ref`）は既に drop 済みのため、
-            // ここで `self.nodes.borrow_mut()`（`Tape::
-            // release_checkpoints_ending_at` 内部）を呼んでも二重借用
-            // panic にならない。`id` がいずれかの登録済み区間の `lo`
-            // と一致する場合のみ実際の解放が起きる（該当なしなら
-            // no-op）。
-            let m_rel = sink.mark();
-            self.release_checkpoints_ending_at(id)?;
-            sink.end(BackwardPhase::CheckpointRelease, m_rel);
+            self.backward_step(id, &mut grads, resolver, &mut sink, defer.as_mut())?;
+        }
+        if let Some(d) = defer.as_mut() {
+            self.flush_deferred(d, &mut grads, resolver, &mut sink)?;
         }
 
         let m_fin = sink.mark();
@@ -441,6 +340,329 @@ impl Tape {
         sink.end(BackwardPhase::Finalize, m_fin);
         sink.finish();
         Ok(result)
+    }
+
+    /// ノード `id` 1 個ぶんの逆伝播（勾配の取り出し→hook→VJP→蓄積→checkpoint 再解放）。
+    ///
+    /// `defer` が `Some` のとき、`Op::Conv2d` は積む段だけを行い寄与を保留へ回す。
+    fn backward_step<S: BreakdownSink>(
+        &self,
+        id: usize,
+        grads: &mut [Option<Tensor<f32>>],
+        resolver: Option<&dyn ResidentResolver>,
+        sink: &mut S,
+        mut defer: Option<&mut DeferState>,
+    ) -> Result<(), AutodiffError> {
+        // `grads[id]` は `Gradients::get()` が返す最終値そのものの
+        // ため `take()` せず複製する（各ノードは逆走査で高々 1 回
+        // しか処理しないが、値自体は結果として保持し続ける必要が
+        // ある。取り除くと非葉ノードの `get()` が常に `None` になる）。
+        let m_up = sink.mark();
+        let upstream_opt = grads[id].clone();
+        let Some(upstream) = upstream_opt else {
+            // 勾配未到達（loss から辿れない部分グラフ）でも、`id` が
+            // いずれかの checkpoint 区間の `lo` に一致する場合は
+            // 当該区間の再解放を行う必要がある。
+            // 区間内で最初に push されたノード
+            // （`lo`）が loss への勾配経路上にない場合（区間内の
+            // 使い捨て中間値や `checkpoint_from` の介在ノードが
+            // `lo` に来るケース）でも「backward が区間を離れたら
+            // 再び捨てる」契約（`docs/autodiff-checkpoint-design.md`
+            // §3.1 点 4）を成立させるため、`continue` より前に
+            // 呼ぶ（下の通常経路と同じ呼び出しを重複させず一本化
+            // する）。
+            self.release_checkpoints_ending_at(id)?;
+            sink.end(BackwardPhase::UnreachedSkip, m_up);
+            return Ok(());
+        };
+        sink.end(BackwardPhase::UpstreamClone, m_up);
+        // backward hook の発火（イシュー #2586・設計記録
+        // `docs/autodiff-forward-backward-hooks-design.md` §5.2・§5.5）。
+        // 勾配確定の直後・`grad::vjp` の前。登録簿・`nodes` のいずれの借用も
+        // 保持せずに呼ぶ（`backward_hooks_for` が `Arc` を複製して返す）。
+        // 同一ノード内は登録順、最初の `Err` で打ち切って伝播する。
+        // 未到達ノード（上の `continue` 側）では発火しない。
+        let m_hook = sink.mark();
+        for hook in self.backward_hooks_for(id) {
+            hook(&upstream)?;
+        }
+        sink.end(BackwardPhase::Hooks, m_hook);
+        // 本反復専用の借用（ブロック末で drop）。ノード自身の
+        // forward 値（`out_value`）を層 1（fallible）経由で実体化
+        // する。当該ノードが elementwise の遅延グラフ末端、または
+        // checkpoint 解放済み（イシュー #1624）の場合に備える
+        // （TASK-12.1d・#164。`Var::value()`〈層 2〉は呼ばず、
+        // `Unsupported` 以外の失敗は `?` で伝播する）。
+        let contributions = {
+            let nodes = self.nodes.borrow();
+            let node = &nodes[id];
+            // VJP が自ノードの出力値を読まない Op は実体化せずプレースホルダを渡す
+            // （`Op::vjp_reads_out_value`）。`ResidentLeaf` はホスト値を持たないため
+            // 常に実体化しない。poison 検査だけは従来どおり行う。
+            let m_mat = sink.mark();
+            let node_value = if matches!(node.op, Op::ResidentLeaf { .. }) {
+                Tensor::scalar(f32::NAN)
+            } else if !node.op.vjp_reads_out_value() && skip_out_value_enabled() {
+                crate::tape::ensure_not_poisoned(&nodes, NodeId(id))?;
+                Tensor::scalar(f32::NAN)
+            } else {
+                crate::tape::materialize_fallible(&nodes, self.ops(), NodeId(id))?.clone()
+            };
+            sink.end(BackwardPhase::NodeMaterialize, m_mat);
+            let m_vjp = sink.mark();
+            let deferred_conv = match defer.as_deref_mut() {
+                Some(d) => {
+                    match grad::conv2d_begin_for_backward(&node.op, &nodes, self.ops(), &upstream)?
+                    {
+                        Some((targets, pending)) => {
+                            d.push(&nodes, id, targets, pending);
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                None => false,
+            };
+            let contributions = if deferred_conv {
+                Vec::new()
+            } else {
+                grad::vjp(
+                    &node.op,
+                    &node_value,
+                    &upstream,
+                    &nodes,
+                    self.ops(),
+                    resolver,
+                    // 差分対象テープ自身（`self`）の `id`／`epoch()` を resident 経路
+                    // の由来検証用にスレッドする（`grad::vjp` doc 参照）。
+                    self.id,
+                    self.epoch(),
+                )?
+            };
+            sink.end_vjp(&node.op, m_vjp);
+            contributions
+        };
+        // イシュー #1748: `requires_grad == false` のノードへの寄与は
+        // `accumulate` へ渡さず捨てる（PyTorch が `requires_grad=False`
+        // の葉へ勾配を蓄積しないのと同じ意味論）。`grads[target]` は
+        // `None` のまま残るため、`target` を主ループが処理する反復
+        // （`for id in (0..n).rev()`）では `let Some(upstream) = ..
+        // else { ...; continue; }` に乗って VJP 自体もスキップされ、
+        // checkpoint 帳簿（`release_checkpoints_ending_at`）は既存の
+        // 未到達分岐がそのまま処理する。`nodes` を再借用する
+        // （直前のブロックで `Ref` は既に drop 済みのため二重借用に
+        // ならない）。
+        if let Some(d) = defer {
+            // 保留中の寄与は元の順序で先に入れる（f32 加算は結合順に依存する）。
+            if contributions.iter().any(|(t, _)| d.is_dirty(*t)) {
+                self.flush_deferred(d, grads, resolver, sink)?;
+            }
+        }
+        self.accumulate_contributions(grads, contributions, sink)?;
+        // activation checkpointing（イシュー #1624）の再解放:
+        // 上のブロックで `nodes`（`Ref`）は既に drop 済みのため、
+        // ここで `self.nodes.borrow_mut()`（`Tape::
+        // release_checkpoints_ending_at` 内部）を呼んでも二重借用
+        // panic にならない。`id` がいずれかの登録済み区間の `lo`
+        // と一致する場合のみ実際の解放が起きる（該当なしなら
+        // no-op）。
+        let m_rel = sink.mark();
+        self.release_checkpoints_ending_at(id)?;
+        sink.end(BackwardPhase::CheckpointRelease, m_rel);
+        Ok(())
+    }
+
+    /// 寄与を `requires_grad` で絞って蓄積する（`requires_grad == false` の行き先は捨てる）。
+    fn accumulate_contributions<S: BreakdownSink>(
+        &self,
+        grads: &mut [Option<Tensor<f32>>],
+        contributions: Vec<(NodeId, Tensor<f32>)>,
+        sink: &mut S,
+    ) -> Result<(), AutodiffError> {
+        let nodes = self.nodes.borrow();
+        for (target, contribution) in contributions {
+            let m_filter = sink.mark();
+            let tracked = nodes[target.0].requires_grad;
+            sink.end(BackwardPhase::RequiresGradFilter, m_filter);
+            if !tracked {
+                continue;
+            }
+            let phase = if grads[target.0].is_some() {
+                BackwardPhase::AccumulateAdd
+            } else {
+                BackwardPhase::AccumulateMove
+            };
+            let m_acc = sink.mark();
+            accumulate(self.ops(), grads, target, contribution)?;
+            sink.end(phase, m_acc);
+        }
+        Ok(())
+    }
+
+    /// 読み戻しを遅らせてよい走査なら保留状態を作る。
+    ///
+    /// resolver なし・conv の常駐 backward を使えるバックエンド・hook も checkpoint も無いときだけ。
+    /// hook の発火位置と checkpoint の解放位置（id 降順の境界契約）を動かさないための条件。
+    fn defer_state(&self, no_resolver: bool, n: usize) -> Option<DeferState> {
+        let enabled = no_resolver
+            && crate::conv_backward_resident::defer_enabled()
+            && self.ops().conv2d_backward_prefers_resident()
+            && !self.has_backward_hooks()
+            && !self.has_registered_checkpoints();
+        enabled.then(|| DeferState::new(n))
+    }
+
+    /// 保留中の勾配へ触れるノードの前処理。`true` ならこのノードの処理を保留した。
+    ///
+    /// - 勾配が未確定の view は保留する（入力側も未確定になる）。
+    /// - view 以外の未確定ノード、または未確定の行き先を持つ `Conv2d` の前では先に読み戻す。
+    fn defer_gate<S: BreakdownSink>(
+        &self,
+        d: &mut DeferState,
+        id: usize,
+        grads: &mut [Option<Tensor<f32>>],
+        resolver: Option<&dyn ResidentResolver>,
+        sink: &mut S,
+    ) -> Result<bool, AutodiffError> {
+        if d.pending.is_empty() && d.parked.is_empty() {
+            return Ok(false);
+        }
+        let (park, flush) = {
+            let nodes = self.nodes.borrow();
+            let node = &nodes[id];
+            if d.is_dirty(NodeId(id)) {
+                if node.op.is_view() {
+                    d.park(&nodes, id);
+                    (true, false)
+                } else {
+                    (false, true)
+                }
+            } else if let Op::Conv2d {
+                input,
+                weight,
+                bias,
+                ..
+            } = &node.op
+            {
+                let hit = [Some(*input), Some(*weight), *bias]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| d.is_dirty(t));
+                (false, hit)
+            } else {
+                (false, false)
+            }
+        };
+        if flush {
+            self.flush_deferred(d, grads, resolver, sink)?;
+        }
+        Ok(park)
+    }
+
+    /// 保留した conv の読み戻しを完了待ち 1 回でまとめ、寄与を作成順に蓄積してから、
+    /// 保留した view を id 降順で処理し直す。
+    ///
+    /// 計測: 待ちは 1 回のため、先頭の conv の `Conv2d` ラベルへ時間を足す（回数は増やさない）。
+    fn flush_deferred<S: BreakdownSink>(
+        &self,
+        d: &mut DeferState,
+        grads: &mut [Option<Tensor<f32>>],
+        resolver: Option<&dyn ResidentResolver>,
+        sink: &mut S,
+    ) -> Result<(), AutodiffError> {
+        let pending = std::mem::take(&mut d.pending);
+        let parked = std::mem::take(&mut d.parked);
+        d.clear_dirty();
+        if let Some(first) = pending.first().map(|p| p.node) {
+            let m = sink.mark();
+            let (metas, bufs): (Vec<_>, Vec<_>) =
+                pending.into_iter().map(|p| (p.targets, p.pending)).unzip();
+            let results = crate::conv_backward_resident::conv2d_backward_resident_finish_many(
+                self.ops(),
+                bufs,
+            )?;
+            {
+                let nodes = self.nodes.borrow();
+                sink.end_vjp_extra(&nodes[first].op, m);
+            }
+            for (targets, result) in metas.into_iter().zip(results) {
+                let contributions = grad::conv2d_resident_contributions(targets, result);
+                self.accumulate_contributions(grads, contributions, sink)?;
+            }
+        }
+        for id in parked {
+            self.backward_step(id, grads, resolver, sink, None)?;
+        }
+        Ok(())
+    }
+}
+
+/// 積んだ conv（読み戻し待ち）。
+struct DeferredConv {
+    node: usize,
+    targets: grad::ConvTargets,
+    pending: crate::conv_backward_resident::ConvBackwardPending,
+}
+
+/// conv 逆伝播の読み戻しを遅らせる走査の保留状態（`backward_run` のローカル。`Tape` へは持たせない）。
+///
+/// - `dirty[i]`: ノード `i` の勾配が、保留中の寄与を足すまで確定しない。
+/// - `parked`: 勾配が未確定のため処理を後回しにした view（id 降順）。
+struct DeferState {
+    pending: Vec<DeferredConv>,
+    parked: Vec<usize>,
+    dirty: Vec<bool>,
+}
+
+impl DeferState {
+    fn new(n: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            parked: Vec::new(),
+            dirty: vec![false; n],
+        }
+    }
+
+    fn is_dirty(&self, id: NodeId) -> bool {
+        self.dirty.get(id.0).copied().unwrap_or(false)
+    }
+
+    /// 勾配を追跡するノードだけを未確定にする。
+    fn mark(&mut self, nodes: &[crate::tape::TapeNode], id: NodeId) {
+        if let (Some(flag), Some(node)) = (self.dirty.get_mut(id.0), nodes.get(id.0)) {
+            *flag |= node.requires_grad;
+        }
+    }
+
+    fn clear_dirty(&mut self) {
+        self.dirty.fill(false);
+    }
+
+    fn push(
+        &mut self,
+        nodes: &[crate::tape::TapeNode],
+        node: usize,
+        targets: grad::ConvTargets,
+        pending: crate::conv_backward_resident::ConvBackwardPending,
+    ) {
+        for t in [Some(targets.input), Some(targets.weight), targets.bias]
+            .into_iter()
+            .flatten()
+        {
+            self.mark(nodes, t);
+        }
+        self.pending.push(DeferredConv {
+            node,
+            targets,
+            pending,
+        });
+    }
+
+    fn park(&mut self, nodes: &[crate::tape::TapeNode], id: usize) {
+        self.parked.push(id);
+        if let Some(node) = nodes.get(id) {
+            node.op.for_each_input(|i| self.mark(nodes, i));
+        }
     }
 }
 

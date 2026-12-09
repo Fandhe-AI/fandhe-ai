@@ -32,6 +32,92 @@ use crate::tape::{
 };
 use crate::var::Reduction;
 
+/// `Op::Conv2d` の勾配の行き先（input・weight・bias のノード）。
+#[derive(Clone, Copy)]
+pub(crate) struct ConvTargets {
+    pub(crate) input: NodeId,
+    pub(crate) weight: NodeId,
+    pub(crate) bias: Option<NodeId>,
+}
+
+fn check_conv2d_compute_dtype(
+    compute_dtype: fandhe_ai_tensor_core::ScalarDType,
+) -> Result<(), AutodiffError> {
+    if !matches!(
+        compute_dtype,
+        fandhe_ai_tensor_core::ScalarDType::F32
+            | fandhe_ai_tensor_core::ScalarDType::F16
+            | fandhe_ai_tensor_core::ScalarDType::Bf16
+    ) {
+        return Err(AutodiffError::InvalidArgument(format!(
+            "grad::vjp: Op::Conv2d has an unrecognized compute_dtype ({compute_dtype:?})"
+        )));
+    }
+    Ok(())
+}
+
+/// 常駐 backward の結果を VJP の寄与列（dX→input・dW→weight・db→bias の順）へ並べる。
+pub(crate) fn conv2d_resident_contributions(
+    t: ConvTargets,
+    (d_input, d_weight, d_bias): crate::conv_backward_resident::ConvGrads,
+) -> Vec<(NodeId, Tensor<f32>)> {
+    let mut contributions = vec![(t.input, d_input), (t.weight, d_weight)];
+    if let (Some(bias_id), Some(d_bias)) = (t.bias, d_bias) {
+        contributions.push((bias_id, d_bias));
+    }
+    contributions
+}
+
+/// `Op::Conv2d` の逆伝播のうち、常駐 backward の積む段だけを行う（読み戻しは呼び出し側）。
+///
+/// `Ok(None)` は `op` が `Conv2d` でない、またはバックエンドが常駐 backward を使えないとき
+/// （従来の `vjp` へ任せる）。
+pub(crate) fn conv2d_begin_for_backward(
+    op: &Op,
+    nodes: &[TapeNode],
+    ops: &dyn BackendOps,
+    upstream: &Tensor<f32>,
+) -> Result<
+    Option<(
+        ConvTargets,
+        crate::conv_backward_resident::ConvBackwardPending,
+    )>,
+    AutodiffError,
+> {
+    let Op::Conv2d {
+        input,
+        weight,
+        bias,
+        params,
+        compute_dtype,
+        ..
+    } = op
+    else {
+        return Ok(None);
+    };
+    check_conv2d_compute_dtype(*compute_dtype)?;
+    let input_val = materialize_fallible(nodes, ops, *input)?;
+    let weight_val = materialize_fallible(nodes, ops, *weight)?;
+    let pending = crate::conv_backward_resident::conv2d_backward_resident_begin(
+        ops,
+        input_val,
+        weight_val,
+        upstream,
+        params,
+        bias.is_some(),
+    )?;
+    Ok(pending.map(|p| {
+        (
+            ConvTargets {
+                input: *input,
+                weight: *weight,
+                bias: *bias,
+            },
+            p,
+        )
+    }))
+}
+
 /// elementwise VJP（`Op::Mul`／`Op::Exp`／`Op::Tanh`／`Op::Sigmoid` の乗算、
 /// `backward.rs::accumulate` の fan-out 勾配合算）を `BackendOps`（forward と同じ
 /// CPU 並列／CUDA／Metal カーネル）経由で計算するか、ホスト逐次参照実装
@@ -1356,16 +1442,7 @@ pub(crate) fn vjp(
             compute_dtype,
             saved_col,
         } => {
-            if !matches!(
-                compute_dtype,
-                fandhe_ai_tensor_core::ScalarDType::F32
-                    | fandhe_ai_tensor_core::ScalarDType::F16
-                    | fandhe_ai_tensor_core::ScalarDType::Bf16
-            ) {
-                return Err(AutodiffError::InvalidArgument(format!(
-                    "grad::vjp: Op::Conv2d has an unrecognized compute_dtype ({compute_dtype:?})"
-                )));
-            }
+            check_conv2d_compute_dtype(compute_dtype)?;
             let input_val = materialize_fallible(nodes, ops, input)?;
             let weight_val = materialize_fallible(nodes, ops, weight)?;
             // 能力のあるバックエンドは常駐 backward で完了待ちを 1 回にまとめる（未対応は従来合成へ）。
@@ -1379,11 +1456,14 @@ pub(crate) fn vjp(
             )? {
                 let (d_input, d_weight, d_bias) =
                     crate::conv_backward_resident::conv2d_backward_resident_finish(ops, pending)?;
-                let mut contributions = vec![(input, d_input), (weight, d_weight)];
-                if let (Some(bias_id), Some(d_bias)) = (bias, d_bias) {
-                    contributions.push((bias_id, d_bias));
-                }
-                return Ok(contributions);
+                return Ok(conv2d_resident_contributions(
+                    ConvTargets {
+                        input,
+                        weight,
+                        bias,
+                    },
+                    (d_input, d_weight, d_bias),
+                ));
             }
             let input_shape = input_val.shape().to_vec();
             let weight_shape = weight_val.shape().to_vec();
