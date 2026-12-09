@@ -72,3 +72,57 @@ fn fused_relu_mask_max_matches_materialized_path_bit_exact_metal() {
     fandhe_ai_backend_cpu::assert_parity("max 出力 vs CPU", &m_fused, &m_cpu);
     fandhe_ai_backend_cpu::assert_parity("x の勾配 vs CPU", &g_fused, &g_cpu);
 }
+/// fill 構成（`relu → masked_fill → amax`。#5010）。`Relu` は relu を先に、`Fill` は
+/// masked_fill の出力を先に実体化して従来の per-op 経路を通す。
+#[derive(Clone, Copy)]
+enum FillPre {
+    None,
+    Relu,
+    Fill,
+}
+
+fn run_fill(device: Device, pre: FillPre) -> (Vec<f32>, Vec<f32>) {
+    let (x, mask_f) = fixture();
+    // 後ろの位置ほど立つ bool マスク [N,1,T]（fixture の PAD 位置と同じ）。
+    let pad: Vec<bool> = mask_f
+        .as_slice()
+        .unwrap()
+        .iter()
+        .map(|v| *v != 0.0)
+        .collect();
+    let pad = Tensor::new(pad, &[N, 1, T]).unwrap();
+    let tape = fandhe_ai::tape_for(device).unwrap();
+    let xv = tape.var(&x);
+    let r = xv.relu();
+    if let FillPre::Relu = pre {
+        let _ = r.to_tensor();
+    }
+    let f = r.masked_fill(&pad, PAD_NEG).unwrap();
+    if let FillPre::Fill = pre {
+        let _ = f.to_tensor();
+    }
+    let m = f.amax(Some(2)).unwrap();
+    let loss = m.sum(None).unwrap();
+    let grads = tape.backward(&loss).unwrap();
+    let gx = grads.get(&xv).unwrap().unwrap().contiguous();
+    (
+        m.to_tensor().contiguous().as_slice().unwrap().to_vec(),
+        gx.as_slice().unwrap().to_vec(),
+    )
+}
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn fused_relu_fill_max_matches_materialized_path_bit_exact_metal() {
+    let (m_fused, g_fused) = run_fill(Device::Metal, FillPre::None);
+    for pre in [FillPre::Relu, FillPre::Fill] {
+        let (m_base, g_base) = run_fill(Device::Metal, pre);
+        assert_eq!(bits(&m_fused), bits(&m_base), "amax 出力");
+        assert_eq!(bits(&g_fused), bits(&g_base), "x の勾配");
+    }
+
+    // 参考: CPU との REQ-2 統一複合判定。
+    let (m_cpu, g_cpu) = run_fill(Device::Cpu, FillPre::None);
+    fandhe_ai_backend_cpu::assert_parity("amax 出力 vs CPU", &m_fused, &m_cpu);
+    fandhe_ai_backend_cpu::assert_parity("x の勾配 vs CPU", &g_fused, &g_cpu);
+}

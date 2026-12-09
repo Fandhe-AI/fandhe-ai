@@ -4467,6 +4467,23 @@ impl<'t> Var<'t> {
         let out_shape = self.shape();
         let mask_f32 = crate::masked_fill_view::bool_mask_to_f32_view(mask, &out_shape)?;
 
+        // 入力が値の空いた Relu で backend が融合対応なら、値の確定を最初の読み出しまで遅らせる
+        // （`amax` が続けば 1 回の往復で流れる。条件は決定記録 §3 案 (a)）。
+        if mask_f32.shape() == out_shape.as_slice() && {
+            let nodes = self.tape.nodes.borrow();
+            crate::fused_fill_max::can_defer_masked_fill(&nodes, self.tape.ops(), self.id)
+        } {
+            let id = self.tape.push_deferred(
+                Op::MaskedFill {
+                    input: self.id,
+                    mask: mask_f32,
+                    value,
+                },
+                out_shape,
+            );
+            return Ok(Var::from_raw(self.tape, id));
+        }
+
         let x_val = {
             let nodes = self.tape.nodes.borrow();
             materialize_fallible(&nodes, self.tape.ops(), self.id)?.clone()

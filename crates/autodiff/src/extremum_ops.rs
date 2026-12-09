@@ -38,6 +38,7 @@ use fandhe_ai_tensor_core::reduce_out_shape;
 
 use crate::bool_ops::checked_bytes_for;
 use crate::error::AutodiffError;
+use crate::fused_fill_max::materialize_input_and_try_fused_fill_max;
 use crate::grad::min_with_fallback;
 use crate::tape::{Op, materialize_fallible};
 use crate::var::Var;
@@ -65,11 +66,14 @@ pub fn amax<'t>(x: &Var<'t>, dim: Option<usize>) -> Result<Var<'t>, AutodiffErro
     let shape = x.shape();
     let out_shape = reduce_out_shape(&shape, dim)?;
     ensure_alloc_fits_f32(&shape, &out_shape)?;
-    let input_val = {
+    let (input_val, fused) = {
         let nodes = x.tape().nodes.borrow();
-        materialize_fallible(&nodes, x.tape().ops(), x.node_id())?.clone()
+        materialize_input_and_try_fused_fill_max(&nodes, x.tape().ops(), x.node_id(), dim)?
     };
-    let value = x.tape().ops().max(&input_val, dim)?;
+    let value = match fused {
+        Some(m) => m,
+        None => x.tape().ops().max(&input_val, dim)?,
+    };
     let id = x.tape().push_eager(
         Op::Amax {
             input: x.node_id(),

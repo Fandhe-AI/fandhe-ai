@@ -1046,7 +1046,9 @@ pub(crate) enum Op {
     /// ため、backward に不要な定数を `Op` へ二重保持しない
     /// （`Op::Softmax`／`Op::LogSoftmax` が `dim` 以外の中間値を
     /// 持たないのと同じ最小保持方針）。`BackendOps::masked_fill` に
-    /// 対応メソッドがあるため非融合対象（`push_eager` で常に実体化）。
+    /// 対応メソッドがあるため非融合対象。値は既定で `push_eager` が実体化するが、入力が値の空いた
+    /// `Op::Relu` で backend が融合対応のときだけ `Tape::push_deferred` で空のまま登録し、
+    /// 最初の読み出しか `amax` の融合入口で確定する（`docs/autodiff-fill-relu-masked-fill-amax-fusion-decision.md`）。
     ///
     /// VJP（`grad.rs`）: `d_input = mask_keep(g, mask, |m| m == 0.0)`
     /// （fill 位置の勾配は 0。broadcast なし・shape 不変のため縮約は
@@ -1763,6 +1765,13 @@ impl Op {
             self,
             Op::Add(..) | Op::Mul(..) | Op::Relu(..) | Op::Exp(..) | Op::Tanh(..)
         )
+    }
+
+    /// 値を空のまま push でき、最初の読み出しで実体化する eager 演算か（`Tape::push_deferred`）。
+    /// 値が空の本 Op のノードが遅延ノード（`is_deferred_node`）。
+    /// 設計: `docs/autodiff-fill-relu-masked-fill-amax-fusion-decision.md` §3 案 (a)。
+    pub(crate) fn is_deferred_eager(&self) -> bool {
+        matches!(self, Op::MaskedFill { .. })
     }
 
     /// `grad::vjp` の該当分岐が自ノードの出力値（`out_value`）を読むか。
@@ -3651,6 +3660,38 @@ impl Tape {
         id
     }
 
+    /// 値を持たない遅延ノード（`Op::is_deferred_eager`）を登録する。`requires_grad`・poison は
+    /// `push_eager` と同じ規則で入力から集約する。値は最初の読み出し（`materialize_*`）か
+    /// 融合入口（`fused_fill_max`）が確定する。
+    pub(crate) fn push_deferred(&self, op: Op, shape: Vec<usize>) -> NodeId {
+        debug_assert!(op.is_deferred_eager());
+        let mut nodes = self.nodes.borrow_mut();
+        self.freeze_leaf_prefix(nodes.len());
+        let mut poisoned = false;
+        let mut requires_grad = false;
+        op.for_each_input(|input_id| {
+            if elementwise_leaves_poisoned(&nodes, input_id) {
+                poisoned = true;
+            }
+            if nodes[input_id.0].requires_grad {
+                requires_grad = true;
+            }
+        });
+        let id = NodeId(nodes.len());
+        nodes.push(TapeNode {
+            op,
+            shape,
+            value: OnceCell::new(),
+            lazy_chain_size: 0,
+            recompute: false,
+            recompute_failed: std::cell::Cell::new(poisoned),
+            requires_grad,
+            fp32_strict: false,
+            low_precision: false,
+        });
+        id
+    }
+
     /// **葉ノード（`Op::Leaf`）専用**の追記経路（イシュー #1748）。
     /// `push_eager` から分離した理由は `push_eager` の doc comment
     /// 参照。`requires_grad` を呼び出し元が明示値で渡す
@@ -3927,8 +3968,8 @@ pub(crate) fn build_lazy_plan(
                 interior.push(cur);
                 reachable.insert(a.0, ());
             }
-            // 非 elementwise は `push_eager` により常に実体化済みの
-            // はずであり、この分岐には構造上到達しない。それでも
+            // 非 elementwise は実体化済みか、遅延ノード（`is_deferred_node`）。
+            // 遅延ノードは葉として集め `lazy_leaf_value_fallible` が実体化する。それでも
             // 本番経路 panic 禁止のため、到達した場合は安全側で葉
             // として扱う（`OnceCell` 不変条件違反の防御的フォール）。
             _ => {
@@ -4047,6 +4088,65 @@ fn release_checkpoint_region(nodes: &mut [TapeNode], lo: usize, output: usize) {
     }
 }
 
+/// 値が空の遅延ノード（`Op::is_deferred_eager`）か。`MaskedFill` は checkpoint 非適格で値が解放
+/// されないため、値が空なら遅延ノードに限られる。
+pub(crate) fn is_deferred_node(node: &TapeNode) -> bool {
+    node.op.is_deferred_eager() && node.value.get().is_none() && !node.recompute
+}
+
+/// 遅延ノード（`Op::MaskedFill`）を入力から実体化して自ノードの `OnceCell` へ設定する（層 1）。
+/// eager 経路（`Var::masked_fill`）と同じ関数・同じ順で計算するため値は bit 一致。
+pub(crate) fn materialize_deferred_fallible<'a>(
+    nodes: &'a [TapeNode],
+    ops: &dyn BackendOps,
+    id: NodeId,
+) -> Result<&'a Tensor<f32>, AutodiffError> {
+    let node = &nodes[id.0];
+    let Op::MaskedFill { input, mask, value } = &node.op else {
+        return Err(AutodiffError::Backward(
+            "materialize_deferred: 遅延ノードが MaskedFill ではない（契約違反）".into(),
+        ));
+    };
+    let x = materialize_fallible(nodes, ops, *input)?;
+    let out = crate::grad::masked_fill_with_fallback(ops, x, mask, *value)?;
+    if out.shape() != node.shape.as_slice() {
+        return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
+            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                lhs: out.shape().to_vec(),
+                rhs: node.shape.clone(),
+            },
+        )));
+    }
+    // fan-out による二重到達時は既存値を正とする。
+    let _ = node.value.set(out);
+    node.value.get().ok_or_else(|| {
+        AutodiffError::Backward("materialize_deferred: OnceCell 不変条件違反".into())
+    })
+}
+
+/// [`materialize_deferred_fallible`] の層 2 版。自ノードへは設定せず値だけ返す
+/// （呼び出し元 `materialize_non_fallible` の `get_or_init` 内で再入しないため）。
+/// 失敗時はゼロ埋めと poison（`recompute_failed`）に吸収する。
+fn compute_deferred_infallible(
+    nodes: &[TapeNode],
+    ops: &dyn BackendOps,
+    id: NodeId,
+) -> Tensor<f32> {
+    let node = &nodes[id.0];
+    let Op::MaskedFill { input, mask, value } = &node.op else {
+        node.recompute_failed.set(true);
+        return safe_zeros(&node.shape);
+    };
+    let x = materialize_non_fallible(nodes, ops, *input);
+    let computed = crate::grad::masked_fill_with_fallback(ops, x, mask, *value)
+        .ok()
+        .filter(|t| t.shape() == node.shape.as_slice());
+    if computed.is_none() || nodes[input.0].recompute_failed.get() {
+        node.recompute_failed.set(true);
+    }
+    computed.unwrap_or_else(|| safe_zeros(&node.shape))
+}
+
 /// `node.shape` から全要素 `0.0` のテンソルを構築する安全側フォールバック。`Tensor::from_shape_fill` は
 /// `tensor-core::checked_numel` による要素数積オーバーフロー検査を経る `Result` を返す
 /// （`tensor.rs` の該当コメント参照）ため、本ファイルの契約違反時フォールバック 3 箇所
@@ -4095,6 +4195,7 @@ fn lazy_leaf_value(nodes: &[TapeNode], ops: &dyn BackendOps, n: usize) -> Tensor
     match node.value.get() {
         Some(t) => t.clone(),
         None if node.op.is_view() || node.recompute => recompute_infallible(nodes, ops, NodeId(n)),
+        None if is_deferred_node(node) => materialize_non_fallible(nodes, ops, NodeId(n)).clone(),
         None => {
             debug_assert!(
                 false,
@@ -4147,7 +4248,10 @@ fn lazy_ancestors_poisoned(nodes: &[TapeNode], id: NodeId) -> bool {
             return true;
         }
         if node.value.get().is_none()
-            && (node.op.is_lazy_elementwise() || node.op.is_view() || node.recompute)
+            && (node.op.is_lazy_elementwise()
+                || node.op.is_view()
+                || node.recompute
+                || node.op.is_deferred_eager())
         {
             node.op.for_each_input(|input_id| {
                 if visited.insert(input_id.0) {
@@ -4226,6 +4330,11 @@ fn recompute_value(
                     // 伝播する。
                     poisoned_err(&nodes[cur.0])?;
                     memo.insert(cur.0, v.clone());
+                    continue;
+                }
+                if is_deferred_node(&nodes[cur.0]) {
+                    let v = materialize_deferred_fallible(nodes, ops, cur)?.clone();
+                    memo.insert(cur.0, v);
                     continue;
                 }
                 // 自ノードの `Process`（値の組み立て）を先に積み、
@@ -4484,6 +4593,9 @@ fn lazy_leaf_value_fallible(
         None if node.op.is_view() || node.recompute => {
             recompute_value(nodes, ops, NodeId(n), recompute_memo)
         }
+        None if is_deferred_node(node) => {
+            Ok(materialize_deferred_fallible(nodes, ops, NodeId(n))?.clone())
+        }
         None => {
             // `lazy_leaf_value`（層 2 専用の infallible 版）と同じ
             // 契約違反フォールバック（真の契約違反であり、checkpoint
@@ -4666,6 +4778,9 @@ fn materialize_uncached<'a>(
     // 同じく対象ノード自身の `OnceCell` にのみキャッシュする
     // （`recompute_fallible` 自身が `set` 済みのため、ここでは
     // `get` するだけでよい）。
+    if is_deferred_node(&nodes[id.0]) {
+        return materialize_deferred_fallible(nodes, ops, id);
+    }
     if nodes[id.0].op.is_view() || nodes[id.0].recompute {
         recompute_fallible(nodes, ops, id)?;
         return nodes[id.0].value.get().ok_or_else(|| {
@@ -4755,6 +4870,9 @@ pub(crate) fn materialize_non_fallible<'a>(
         if nodes[id.0].op.is_view() || nodes[id.0].recompute {
             return recompute_infallible(nodes, ops, id);
         }
+        if nodes[id.0].op.is_deferred_eager() {
+            return compute_deferred_infallible(nodes, ops, id);
+        }
         let value = build_lazy_plan(nodes, ops, id)
             .ok()
             .and_then(|(plan, leaves, _root)| {
@@ -4803,11 +4921,7 @@ fn elementwise_leaves_poisoned(nodes: &[TapeNode], id: NodeId) -> bool {
     // `id` は本走査における「葉」そのもの（実体化済み、または対象外の
     // Op）であり、子孫を辿らず自身のフラグだけを見て即返せばよい。
     let is_unresolved_lazy_elementwise = |node: &TapeNode| -> bool {
-        node.value.get().is_none()
-            && matches!(
-                node.op,
-                Op::Add(..) | Op::Mul(..) | Op::Relu(..) | Op::Exp(..) | Op::Tanh(..)
-            )
+        node.value.get().is_none() && (node.op.is_lazy_elementwise() || node.op.is_deferred_eager())
     };
 
     if !is_unresolved_lazy_elementwise(&nodes[id.0]) {
