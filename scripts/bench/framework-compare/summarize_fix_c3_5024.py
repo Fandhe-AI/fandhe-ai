@@ -134,7 +134,7 @@ def verdict(p, t, unusable):
 
 
 def cell_text(cell, layer):
-    if not cell:
+    if not cell or not cell[layer]:
         return "n/a"
     m, lo, hi = stats(vals(cell, layer))
     return f"{m / 1000:.3f}（{lo / 1000:.3f}–{hi / 1000:.3f}）"

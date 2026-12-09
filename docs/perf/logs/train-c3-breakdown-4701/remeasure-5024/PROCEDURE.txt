@@ -32,6 +32,6 @@ powermetrics は使わない。sudo は一切使わない。Mac mini の設定�
 実施記録（測定後に追記する）:
 - 2026-12-09 09:58〜10:28 UTC に Mac mini（Apple M4・macOS 27.0.1）で実施。規則（上）は計測前のコミット 5a9fbfb3a で固定し、測定後に変えていない。
 - 転送: before・after の git archive と、5a9fbfb3a の scripts/bench/framework-compare/ を使った。各 sha は別々の target ディレクトリで release build し、2 つのバイナリの sha256 が互いに異なることを確認した。
-- 手順からの差分: なし。Spotlight は待ちなしで収まり、ps ゲートの発火・中断・やり直しはなかった。計測順は before-add → after-add → after-fill → before-fill。
+- 手順からの差分: なし。Spotlight は約 2 分半待ち（上限 20 分以内。spotlight_gate.log）で収まり、ps ゲートの発火・中断・やり直しはなかった。計測順は before-add → after-add → after-fill → before-fill。
 - 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスの grep が 0 件。
 - 集計は summarize_fix_c3_5024.py steps。結果は summary.txt。

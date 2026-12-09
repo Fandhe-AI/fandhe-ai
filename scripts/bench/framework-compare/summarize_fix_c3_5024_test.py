@@ -88,6 +88,16 @@ class Steps(unittest.TestCase):
         self.assertIn("round が 2 < 3", out)
         self.assertIn("**判定不能**", out)
 
+    def test_zero_rounds(self):
+        with tempfile.TemporaryDirectory() as root:
+            fill_all(root)
+            d = os.path.join(root, "after-bbbbbbb-fill-T135")
+            for f in os.listdir(d):
+                os.remove(os.path.join(d, f))
+            out = s.steps(root)
+        self.assertIn("round が 0 < 3", out)
+        self.assertIn("**判定不能**", out)
+
     def test_not_finite(self):
         out = self.run_steps(finite=False)
         self.assertIn("all_finite／pad_row_zero", out)
