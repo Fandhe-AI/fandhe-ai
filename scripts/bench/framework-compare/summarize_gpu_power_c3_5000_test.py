@@ -138,34 +138,49 @@ def agg(mean_freq, low_share):
     return {"mean_freq": mean_freq, "low_share": low_share}
 
 
+def rounds(r1, r2):
+    return {"r1": [r1], "r2": [r2]}
+
+
 class JudgeTest(unittest.TestCase):
     def test_support_by_mean_freq(self):
-        v, _ = S.judge({"sync-small-g1000": [agg(1500, 5), agg(1490, 5)],
-                        "sync-small-g5000": [agg(900, 5), agg(910, 5)]})
+        v, _ = S.judge({"sync-small-g1000": rounds(agg(1500, 5), agg(1490, 5)),
+                        "sync-small-g5000": rounds(agg(900, 5), agg(910, 5))})
         self.assertEqual(v, "支持（間接）")
 
     def test_support_by_low_share(self):
-        v, _ = S.judge({"sync-small-g1000": [agg(1000, 10), agg(1000, 12)],
-                        "sync-small-g5000": [agg(1000, 40), agg(1000, 45)]})
+        v, _ = S.judge({"sync-small-g1000": rounds(agg(1000, 10), agg(1000, 12)),
+                        "sync-small-g5000": rounds(agg(1000, 40), agg(1000, 45))})
         self.assertEqual(v, "支持（間接）")
 
     def test_within_spread_is_undetermined(self):
-        v, _ = S.judge({"sync-small-g1000": [agg(1000, 10), agg(1200, 10)],
-                        "sync-small-g5000": [agg(900, 10), agg(1150, 10)]})
+        v, _ = S.judge({"sync-small-g1000": rounds(agg(1000, 10), agg(1200, 10)),
+                        "sync-small-g5000": rounds(agg(900, 10), agg(1150, 10))})
         self.assertEqual(v, "判定不能")
 
     def test_one_round_against_is_undetermined(self):
-        v, _ = S.judge({"sync-small-g1000": [agg(1000, 10), agg(1000, 10)],
-                        "sync-small-g5000": [agg(900, 10), agg(1100, 10)]})
+        v, _ = S.judge({"sync-small-g1000": rounds(agg(1000, 10), agg(1000, 10)),
+                        "sync-small-g5000": rounds(agg(900, 10), agg(1100, 10))})
         self.assertEqual(v, "判定不能")
 
     def test_no_negative_verdict(self):
-        v, _ = S.judge({"sync-small-g1000": [agg(900, 10), agg(900, 10)],
-                        "sync-small-g5000": [agg(1500, 0), agg(1500, 0)]})
+        v, _ = S.judge({"sync-small-g1000": rounds(agg(900, 10), agg(900, 10)),
+                        "sync-small-g5000": rounds(agg(1500, 0), agg(1500, 0))})
         self.assertEqual(v, "判定不能")
 
     def test_missing_round(self):
-        v, _ = S.judge({"sync-small-g1000": [agg(1, 1)], "sync-small-g5000": [agg(1, 1)]})
+        v, _ = S.judge({"sync-small-g1000": {"r1": [agg(1500, 0)]}, "sync-small-g5000": {"r1": [agg(900, 30)]}})
+        self.assertEqual(v, "判定不能")
+
+    def test_two_records_in_one_round_is_undetermined(self):
+        # r2 が欠け r1 に 2 記録ある場合は、r1・r2 として比べない
+        v, _ = S.judge({"sync-small-g1000": {"r1": [agg(1500, 0), agg(1500, 0)]},
+                        "sync-small-g5000": {"r1": [agg(900, 30), agg(900, 30)]}})
+        self.assertEqual(v, "判定不能")
+
+    def test_duplicate_in_round_is_undetermined(self):
+        v, _ = S.judge({"sync-small-g1000": {"r1": [agg(1500, 0), agg(1500, 0)], "r2": [agg(1500, 0)]},
+                        "sync-small-g5000": rounds(agg(900, 30), agg(900, 30))})
         self.assertEqual(v, "判定不能")
 
 

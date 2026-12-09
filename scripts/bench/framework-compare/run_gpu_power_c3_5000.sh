@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # イシュー #5000: 1 条件の負荷と同時に powermetrics（gpu_power・100 ms・600 回）を記録する（macOS・bash 3.2 互換）。
-# - 使い方: run_gpu_power_c3_5000.sh <c3_bin> <cbfc_bin> <outdir> <label> <cond>
+# - 使い方: run_gpu_power_c3_5000.sh <c3_bin> <cbfc_bin> <outdir> <label> <cond> [round（既定 1。hold.jsonl の round）]
 #   cond: idle | c3-add | c3-fill | burst-small-k16 | sync-small-g1000 | sync-small-g5000
 # - sudo は sudoers で許可された固定引数の powermetrics だけを呼ぶ（引数を 1 つでも変えると拒否される）。
 # - 負荷は powermetrics の 60 秒を覆う長さで回し、powermetrics の終了を wait してから負荷の終了を wait する。
@@ -13,11 +13,13 @@ CB=${2:?cbfc_bin}
 OUT=${3:?outdir}
 LABEL=${4:?label}
 COND=${5:?cond}
+ROUND=${6:-1}
 for v in "$C3" "$CB" "$OUT"; do
   case "$v" in /*) ;; *) echo "path must be absolute" >&2; exit 2 ;; esac
   case "$v" in *[\"\'\\]*|*$'\n'*) echo "bad path" >&2; exit 2 ;; esac
 done
 case "$LABEL" in *[!A-Za-z0-9._-]*|""|.|..) echo "bad label" >&2; exit 2 ;; esac
+case "$ROUND" in *[!0-9]*|""|0) echo "bad round" >&2; exit 2 ;; esac
 case "$COND" in idle|c3-add|c3-fill|burst-small-k16|sync-small-g1000|sync-small-g5000) ;; *) echo "bad cond" >&2; exit 2 ;; esac
 [[ -x "$C3" && -x "$CB" ]] || { echo "bin not executable" >&2; exit 2; }
 
@@ -36,7 +38,8 @@ me=$(id -un)
 host=$(hostname -s)
 cname=$(scutil --get ComputerName 2>/dev/null || true)
 esc() { printf '%s' "$1" | sed -e 's/[][\.*^$+?(){}|#/\\]/\\&/g'; }
-sed_args=(-e "s#/Users/[^/ \"]+#<home>#g")
+# Boot time は識別の手がかりになるため伏せる（集計には使わない）。
+sed_args=(-e "s#/Users/[^/ \"]+#<home>#g" -e "s#^Boot time: .*#Boot time: <redacted>#")
 [[ -z "$me" ]] || sed_args+=(-e "s#$(esc "$me")#<user>#g")
 [[ -z "$host" ]] || sed_args+=(-e "s#$(esc "$host")#<host>#g")
 [[ -z "$cname" ]] || sed_args+=(-e "s#$(esc "$cname")#<host>#g")
@@ -61,7 +64,7 @@ if [[ "$COND" != "idle" ]]; then
               --out "$RUN/example.jsonl" >"$RUN/load.log" 2>&1 & ;;
     c3-fill) "$C3" --device metal --layer 0 --seq-len 135 --steps "$C3_STEPS_FILL" --warmup 10 --mask-mode fill \
               --out "$RUN/example.jsonl" >"$RUN/load.log" 2>&1 & ;;
-    *) "$CB" --round=1 --out="$RUN/hold.jsonl" --hold="$COND" --seconds="$HOLD_SECONDS" >"$RUN/load.log" 2>&1 & ;;
+    *) "$CB" --round="$ROUND" --out="$RUN/hold.jsonl" --hold="$COND" --seconds="$HOLD_SECONDS" >"$RUN/load.log" 2>&1 & ;;
   esac
   ld=$!
 fi

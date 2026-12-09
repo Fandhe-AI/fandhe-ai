@@ -202,11 +202,18 @@ def check_run(run_dir):
     return cond, samples, info
 
 
+ROUNDS = ("r1", "r2")
+
+
 def judge(runs):
-    """PROCEDURE の判定規則。runs: {cond: [round ごとの aggregate]}。戻り値 (判定, 理由の行)。"""
-    a, b = runs.get("sync-small-g1000", []), runs.get("sync-small-g5000", [])
-    if len(a) != 2 or len(b) != 2:
-        return "判定不能", ["g1000・g5000 が 2 round 揃っていない"]
+    """PROCEDURE の判定規則。runs: {cond: {round: [aggregate]}}。戻り値 (判定, 理由の行)。
+    - 前提: g1000・g5000 がそれぞれ r1・r2 に 1 記録ずつ（ほかの round・重複があれば判定不能）"""
+    a, b = [], []
+    for cond, dst in (("sync-small-g1000", a), ("sync-small-g5000", b)):
+        by = runs.get(cond, {})
+        if sorted(by) != list(ROUNDS) or any(len(by[r]) != 1 for r in ROUNDS):
+            return "判定不能", [f"{cond} が r1・r2 に 1 記録ずつ揃っていない"]
+        dst.extend(by[r][0] for r in ROUNDS)
     lines, ok_any = [], False
     for key, sign, name in (("mean_freq", -1, "active 平均周波数"), ("low_share", +1, "最低周波数の割合")):
         va, vb = [r[key] for r in a], [r[key] for r in b]
@@ -231,7 +238,7 @@ def fmt_agg(a):
 
 
 def summary(outdir):
-    runs_main, out = {}, []
+    runs_main, by_round, out = {}, {}, []
     out.append("# 単位: % は壁時計に対する時間加重平均、mean_freq は active 時間で重み付けた平均周波数、"
                "low_share は active 時間に占める最低周波数の割合、power は時間加重平均（mW）。")
     out.append(f"# 主の集計は先頭 {SKIP} サンプルを除く {N_SAMPLES - SKIP} サンプル（main）。all は全 {N_SAMPLES}。")
@@ -243,6 +250,7 @@ def summary(outdir):
         m, a = aggregate(samples[SKIP:]), aggregate(samples)
         rows.append((rnd, os.path.basename(rd), cond, m, a, info))
         runs_main.setdefault(cond, []).append(m)
+        by_round.setdefault(cond, {}).setdefault(rnd, []).append(m)
     if not rows:
         raise ValueError("記録がない")
     out.append("")
@@ -272,7 +280,7 @@ def summary(outdir):
             s = "" if len(vals) < 2 or None in vals else f" S={max(vals) - min(vals):{f[2:-1]}}"
             parts.append(f"{key}=" + "/".join("n/a" if v is None else f.format(v) for v in vals) + s)
         out.append(f"{cond}: " + " ".join(parts))
-    verdict, lines = judge(runs_main)
+    verdict, lines = judge(by_round)
     out.append("")
     out.append(f"## 候補 (1) の判定: {verdict}")
     out.extend("- " + x for x in lines)
