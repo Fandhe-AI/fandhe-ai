@@ -6,7 +6,10 @@
 //! tolerance は変えない。ゲート・フォールバックの契約も併せて確かめる。
 
 use fandhe_ai_autodiff::Tape;
-use fandhe_ai_autodiff::conv_backward_resident::conv2d_backward_resident_unchecked;
+use fandhe_ai_autodiff::conv_backward_resident::{
+    conv2d_backward_resident_begin_unchecked, conv2d_backward_resident_finish,
+    conv2d_backward_resident_unchecked,
+};
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_tensor_core::{BackendOps, Conv2dParams, Tensor, conv2d_out_shape};
 
@@ -298,10 +301,11 @@ use fandhe_ai_tensor_core::{
 /// `(offsets, grad.numel())`。
 type WeightCall = ((usize, Option<usize>), usize);
 
-/// `upload` の回数だけを数える `BackendOps` ラッパー（他は CPU へ委譲）。
+/// `upload`・読み戻し（`download`／`download_many` の呼び出し）の回数を数える `BackendOps` ラッパー（他は CPU へ委譲）。
 struct CountingOps {
     inner: CpuBackendOps,
     uploads: std::cell::Cell<usize>,
+    readbacks: std::cell::Cell<usize>,
     weight_calls: std::cell::RefCell<Vec<WeightCall>>,
 }
 
@@ -314,7 +318,15 @@ impl MemoryOps for CountingOps {
         self.inner.upload(t)
     }
     fn download(&self, b: &DeviceBuffer<f32>) -> Result<Tensor<f32>, BackendError> {
+        self.readbacks.set(self.readbacks.get() + 1);
         self.inner.download(b)
+    }
+    fn download_many(
+        &self,
+        buffers: &[&DeviceBuffer<f32>],
+    ) -> Result<Vec<Tensor<f32>>, BackendError> {
+        self.readbacks.set(self.readbacks.get() + 1);
+        self.inner.download_many(buffers)
     }
 }
 
@@ -386,6 +398,7 @@ fn resident_uploads_every_operand_each_call_and_tracks_replaced_values() {
     let ops = CountingOps {
         inner: CpuBackendOps::new(),
         uploads: std::cell::Cell::new(0),
+        readbacks: Default::default(),
         weight_calls: Default::default(),
     };
     let g = mk(3, &c.g_shape());
@@ -435,6 +448,7 @@ fn resident_does_not_plan_db_on_device() {
     let ops = CountingOps {
         inner: CpuBackendOps::new(),
         uploads: std::cell::Cell::new(0),
+        readbacks: Default::default(),
         weight_calls: Default::default(),
     };
     let (x, w, g) = (
@@ -447,4 +461,86 @@ fn resident_does_not_plan_db_on_device() {
         .unwrap();
     let w_numel: usize = c.w_shape().iter().product();
     assert_eq!(*ops.weight_calls.borrow(), vec![((0, None), w_numel)]);
+}
+
+#[test]
+fn begin_then_finish_equals_unchecked_bit_exact() {
+    let ops = CpuBackendOps::new();
+    for (ci, c) in CASES.iter().enumerate() {
+        for has_bias in [false, true] {
+            let x = fill(1 + ci as u64, c.x_shape().iter().product());
+            let w = fill(2 + ci as u64, c.w_shape().iter().product());
+            let g = fill(3 + ci as u64, c.g_shape().iter().product());
+            let (xt, wt, gt) = (
+                Tensor::new(x, &c.x_shape()).unwrap(),
+                Tensor::new(w, &c.w_shape()).unwrap(),
+                Tensor::new(g, &c.g_shape()).unwrap(),
+            );
+            let p = c.params();
+            let pending =
+                conv2d_backward_resident_begin_unchecked(&ops, &xt, &wt, &gt, &p, has_bias)
+                    .unwrap()
+                    .expect("begin");
+            let (dx, dw, db) = conv2d_backward_resident_finish(&ops, pending).unwrap();
+            let (rdx, rdw, rdb) =
+                conv2d_backward_resident_unchecked(&ops, &xt, &wt, &gt, &p, has_bias)
+                    .unwrap()
+                    .unwrap();
+            let v = |t: &Tensor<f32>| t.contiguous().as_slice().unwrap().to_vec();
+            let ctx = format!("case={ci} bias={has_bias}");
+            assert_bits(&v(&dx), &v(&rdx), &format!("{ctx} dX"));
+            assert_bits(&v(&dw), &v(&rdw), &format!("{ctx} dW"));
+            assert_eq!(db.is_some(), rdb.is_some());
+            if let (Some(a), Some(b)) = (db, rdb) {
+                assert_bits(&v(&a), &v(&b), &format!("{ctx} db"));
+            }
+        }
+    }
+}
+
+#[test]
+fn begin_unsupported_input_returns_none_and_drop_without_finish_is_ok() {
+    let ops = CpuBackendOps::new();
+    let p = CASES[0].params();
+    let xt = Tensor::new(vec![0.5f32; 25], &[1, 1, 5, 5]).unwrap();
+    let wt = Tensor::new(vec![0.5f32; 9], &[1, 1, 3, 3]).unwrap();
+    let gt = Tensor::new(vec![0.5f32; 9], &[1, 1, 3, 3]).unwrap();
+    // rank 不一致は encode 前に None。
+    let bad = Tensor::new(vec![0.5f32; 9], &[9]).unwrap();
+    assert!(
+        conv2d_backward_resident_begin_unchecked(&ops, &xt, &wt, &bad, &p, true)
+            .unwrap()
+            .is_none()
+    );
+    // finish せず drop しても問題ない。
+    let pending = conv2d_backward_resident_begin_unchecked(&ops, &xt, &wt, &gt, &p, false)
+        .unwrap()
+        .expect("begin");
+    drop(pending);
+}
+
+/// begin では読み戻しが起きず、finish の 1 回（`download_many`）でだけ起きる。
+#[test]
+fn begin_does_not_read_back_and_finish_reads_back_once() {
+    let c = &CASES[1];
+    let mk = |seed: u64, shape: &[usize]| {
+        Tensor::new(fill(seed, shape.iter().product()), shape).unwrap()
+    };
+    let ops = CountingOps {
+        inner: CpuBackendOps::new(),
+        uploads: std::cell::Cell::new(0),
+        readbacks: Default::default(),
+        weight_calls: Default::default(),
+    };
+    let (x, w, g) = (
+        mk(1, &c.x_shape()),
+        mk(2, &c.w_shape()),
+        mk(3, &c.g_shape()),
+    );
+    let pending = conv2d_backward_resident_begin_unchecked(&ops, &x, &w, &g, &c.params(), true)
+        .unwrap()
+        .expect("begin");
+    assert_eq!(ops.readbacks.get(), 0, "begin は読み戻さない");
+    conv2d_backward_resident_finish(&ops, pending).unwrap();
+    assert_eq!(ops.readbacks.get(), 1, "finish で 1 回だけ読み戻す");
 }

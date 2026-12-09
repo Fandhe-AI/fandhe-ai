@@ -2,10 +2,11 @@
 //! （設計 `docs/metal-conv-backward-tape-resident-design.md` §4 の第 1 段）。
 //!
 //! 能力ゲート（`BackendOps::conv2d_backward_prefers_resident`）が `true` のバックエンドだけが使う。
+//! 積む段（`begin`）と読み戻す段（`finish`）に分け、完了待ちは `finish` の 1 回だけ。
 //! db は GPU に積まず、上流勾配からホストの f64 逐次和（`bias_grad_channels_f64`）で作る。
 //! encode 前に判る未対応は `Ok(None)`（従来合成へ戻す）。encode 後の失敗は黙ってホストへ落とさずエラーで返す。
 
-use fandhe_ai_tensor_core::buffer::DeviceBufferView;
+use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64;
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, DispatchFailureCell, ShapeError, Tensor,
@@ -52,34 +53,54 @@ pub(crate) fn conv2d_backward_expects_resident(
     }
 }
 
-/// 能力ゲート付きの入口。`prefers_resident` が `false` なら `Ok(None)`。
-pub(crate) fn conv2d_backward_resident(
+/// 積む段の結果。dW・dX のカーネルを積み終え、読み戻し（完了待ち）を残した状態。
+///
+/// - device 側の値だけを持つ。`Tape` は `Send` を保つため、`Tape`・`Gradients` へは持たせない。
+/// - 読み戻しの完了まで入力側の device buffer を保持する（寿命を `finish` の終わりに揃える）。
+#[doc(hidden)]
+pub struct ConvBackwardPending {
+    _x_dev: DeviceBuffer<f32>,
+    _w_dev: DeviceBuffer<f32>,
+    _g_dev: DeviceBuffer<f32>,
+    grad: DeviceBuffer<f32>,
+    dx: DeviceBuffer<f32>,
+    token: DispatchFailureCell,
+    w_shape: Vec<usize>,
+    g_shape: Vec<usize>,
+    w_numel: usize,
+    cout: usize,
+    /// db 用の上流勾配。bias 無しなら保持しない（`Some` のときだけ db を計算する）。
+    bias_upstream: Option<Tensor<f32>>,
+}
+
+/// 能力ゲート付きの積む段。`prefers_resident` が `false` なら `Ok(None)`。
+pub(crate) fn conv2d_backward_resident_begin(
     ops: &dyn BackendOps,
     input: &Tensor<f32>,
     weight: &Tensor<f32>,
     upstream: &Tensor<f32>,
     params: &Conv2dParams,
     want_bias: bool,
-) -> Result<Option<ConvGrads>, AutodiffError> {
+) -> Result<Option<ConvBackwardPending>, AutodiffError> {
     if !ops.conv2d_backward_prefers_resident() {
         return Ok(None);
     }
-    conv2d_backward_resident_unchecked(ops, input, weight, upstream, params, want_bias)
+    conv2d_backward_resident_begin_unchecked(ops, input, weight, upstream, params, want_bias)
 }
 
-/// 能力ゲートを迂回する検証入口（CPU で本体を検証するために公開。内部用）。
+/// 能力ゲートを迂回する積む段（CPU で検証するために公開。内部用）。読み戻しはしない。
 ///
 /// - `Ok(None)`: encode 前に判る未対応（`memory_ops` なし・rank・空・shape 不整合・先頭部品の `Unsupported`）。
-/// - `Err`: encode 後の失敗（`token` 含む）。ホストへは落とさない。
+/// - `Err`: encode 後の失敗。ホストへは落とさない。
 #[doc(hidden)]
-pub fn conv2d_backward_resident_unchecked(
+pub fn conv2d_backward_resident_begin_unchecked(
     ops: &dyn BackendOps,
     input: &Tensor<f32>,
     weight: &Tensor<f32>,
     upstream: &Tensor<f32>,
     params: &Conv2dParams,
     want_bias: bool,
-) -> Result<Option<ConvGrads>, AutodiffError> {
+) -> Result<Option<ConvBackwardPending>, AutodiffError> {
     let Some(mem) = ops.memory_ops() else {
         return Ok(None);
     };
@@ -119,8 +140,38 @@ pub fn conv2d_backward_resident_unchecked(
         .conv2d_backward_input_device_tracked(w_view, g_view, in_shape, params, &token)
         .map_err(be)?;
 
-    let mut host = mem.download_many(&[&grad, &dx]).map_err(be)?.into_iter();
-    if let Some(e) = token.take() {
+    Ok(Some(ConvBackwardPending {
+        _x_dev: x_dev,
+        _w_dev: w_dev,
+        _g_dev: g_dev,
+        grad,
+        dx,
+        token,
+        w_shape: w_shape.to_vec(),
+        g_shape: g_shape.to_vec(),
+        w_numel,
+        cout,
+        bias_upstream: want_bias.then(|| upstream.clone()),
+    }))
+}
+
+/// 読み戻す段。ここで初めて完了を待ち、dX・dW・db を返す。
+///
+/// 失敗（`token` 含む）はホストへ落とさず `Err`。db は token 確認の後に計算する。
+#[doc(hidden)]
+pub fn conv2d_backward_resident_finish(
+    ops: &dyn BackendOps,
+    pending: ConvBackwardPending,
+) -> Result<ConvGrads, AutodiffError> {
+    let be = AutodiffError::Backend;
+    let mem = ops.memory_ops().ok_or_else(|| {
+        AutodiffError::InvalidArgument("conv2d resident: memory_ops unavailable at finish".into())
+    })?;
+    let mut host = mem
+        .download_many(&[&pending.grad, &pending.dx])
+        .map_err(be)?
+        .into_iter();
+    if let Some(e) = pending.token.take() {
         return Err(be(e));
     }
     let (Some(grad_h), Some(dx_h)) = (host.next(), host.next()) else {
@@ -128,22 +179,46 @@ pub fn conv2d_backward_resident_unchecked(
             "conv2d resident: download_many returned fewer tensors".into(),
         ));
     };
-    if grad_h.numel() != w_numel {
+    if grad_h.numel() != pending.w_numel {
         return Err(AutodiffError::InvalidArgument(
             "conv2d resident: grad readback length mismatch".into(),
         ));
     }
-    let dw = grad_h.reshape(w_shape).map_err(AutodiffError::Shape)?;
+    let dw = grad_h
+        .reshape(&pending.w_shape)
+        .map_err(AutodiffError::Shape)?;
     // db は (n, p) 昇順の f64 逐次和（token 確認後。GPU 失敗時に無駄な計算をしない）。
-    let db = if want_bias {
+    let db = if let Some(upstream) = &pending.bias_upstream {
+        let g_shape = &pending.g_shape;
         let p = g_shape[2]
             .checked_mul(g_shape[3])
             .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
         let g = crate::eval::dense_vec_ref(upstream);
-        let data = bias_grad_channels_f64(&g, g_shape[0], cout, p).map_err(AutodiffError::Shape)?;
-        Some(Tensor::new(data, &[cout]).map_err(AutodiffError::Shape)?)
+        let data = bias_grad_channels_f64(&g, g_shape[0], pending.cout, p)
+            .map_err(AutodiffError::Shape)?;
+        Some(Tensor::new(data, &[pending.cout]).map_err(AutodiffError::Shape)?)
     } else {
         None
     };
-    Ok(Some((dx_h, dw, db)))
+    Ok((dx_h, dw, db))
+}
+
+/// 能力ゲートを迂回する一括検証入口（`begin_unchecked` → `finish`。内部用）。
+///
+/// - `Ok(None)`: encode 前に判る未対応。
+/// - `Err`: encode 後の失敗（`token` 含む）。ホストへは落とさない。
+#[doc(hidden)]
+pub fn conv2d_backward_resident_unchecked(
+    ops: &dyn BackendOps,
+    input: &Tensor<f32>,
+    weight: &Tensor<f32>,
+    upstream: &Tensor<f32>,
+    params: &Conv2dParams,
+    want_bias: bool,
+) -> Result<Option<ConvGrads>, AutodiffError> {
+    match conv2d_backward_resident_begin_unchecked(ops, input, weight, upstream, params, want_bias)?
+    {
+        Some(pending) => conv2d_backward_resident_finish(ops, pending).map(Some),
+        None => Ok(None),
+    }
 }
