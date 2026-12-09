@@ -6,7 +6,10 @@
 //! tolerance は変えない。ゲート・フォールバックの契約も併せて確かめる。
 
 use fandhe_ai_autodiff::Tape;
-use fandhe_ai_autodiff::conv_backward_resident::conv2d_backward_resident_unchecked;
+use fandhe_ai_autodiff::conv_backward_resident::{
+    conv2d_backward_resident_begin_unchecked, conv2d_backward_resident_finish,
+    conv2d_backward_resident_unchecked,
+};
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_tensor_core::{BackendOps, Conv2dParams, Tensor, conv2d_out_shape};
 
@@ -447,4 +450,59 @@ fn resident_does_not_plan_db_on_device() {
         .unwrap();
     let w_numel: usize = c.w_shape().iter().product();
     assert_eq!(*ops.weight_calls.borrow(), vec![((0, None), w_numel)]);
+}
+#[test]
+fn begin_then_finish_equals_unchecked_bit_exact() {
+    let ops = CpuBackendOps::new();
+    for (ci, c) in CASES.iter().enumerate() {
+        for has_bias in [false, true] {
+            let x = fill(1 + ci as u64, c.x_shape().iter().product());
+            let w = fill(2 + ci as u64, c.w_shape().iter().product());
+            let g = fill(3 + ci as u64, c.g_shape().iter().product());
+            let (xt, wt, gt) = (
+                Tensor::new(x, &c.x_shape()).unwrap(),
+                Tensor::new(w, &c.w_shape()).unwrap(),
+                Tensor::new(g, &c.g_shape()).unwrap(),
+            );
+            let p = c.params();
+            let pending =
+                conv2d_backward_resident_begin_unchecked(&ops, &xt, &wt, &gt, &p, has_bias)
+                    .unwrap()
+                    .expect("begin");
+            let (dx, dw, db) = conv2d_backward_resident_finish(&ops, pending).unwrap();
+            let (rdx, rdw, rdb) =
+                conv2d_backward_resident_unchecked(&ops, &xt, &wt, &gt, &p, has_bias)
+                    .unwrap()
+                    .unwrap();
+            let v = |t: &Tensor<f32>| t.contiguous().as_slice().unwrap().to_vec();
+            let ctx = format!("case={ci} bias={has_bias}");
+            assert_bits(&v(&dx), &v(&rdx), &format!("{ctx} dX"));
+            assert_bits(&v(&dw), &v(&rdw), &format!("{ctx} dW"));
+            assert_eq!(db.is_some(), rdb.is_some());
+            if let (Some(a), Some(b)) = (db, rdb) {
+                assert_bits(&v(&a), &v(&b), &format!("{ctx} db"));
+            }
+        }
+    }
+}
+
+#[test]
+fn begin_unsupported_input_returns_none_and_drop_without_finish_is_ok() {
+    let ops = CpuBackendOps::new();
+    let p = CASES[0].params();
+    let xt = Tensor::new(vec![0.5f32; 25], &[1, 1, 5, 5]).unwrap();
+    let wt = Tensor::new(vec![0.5f32; 9], &[1, 1, 3, 3]).unwrap();
+    let gt = Tensor::new(vec![0.5f32; 9], &[1, 1, 3, 3]).unwrap();
+    // rank 不一致は encode 前に None。
+    let bad = Tensor::new(vec![0.5f32; 9], &[9]).unwrap();
+    assert!(
+        conv2d_backward_resident_begin_unchecked(&ops, &xt, &wt, &bad, &p, true)
+            .unwrap()
+            .is_none()
+    );
+    // finish せず drop しても問題ない。
+    let pending = conv2d_backward_resident_begin_unchecked(&ops, &xt, &wt, &gt, &p, false)
+        .unwrap()
+        .expect("begin");
+    drop(pending);
 }

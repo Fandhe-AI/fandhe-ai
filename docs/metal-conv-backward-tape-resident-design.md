@@ -95,6 +95,7 @@
 - Metal 実機（`#[ignore]`）: C3 形（conv1d の k=3/5/7）と groups > 1 で tape との bit 一致。置き場は `crates/backend-metal/tests/conv2d_backward_device_real_device.rs` の流儀に合わせる。
 
 実装状況: 第 1 段を実装済み（`crates/autodiff/src/conv_backward_resident.rs`・Linux 検証 `crates/backend-cpu/tests/conv2d_backward_resident_parity.rs`・実機 `crates/backend-metal/tests/conv2d_backward_resident_real_device.rs`。Mac 実機は未検証）。
+第 1 段は 2 段構成（積む段 `conv2d_backward_resident_begin*`・読み戻す段 `conv2d_backward_resident_finish`）。保留ハンドル `ConvBackwardPending` は autodiff 内の device 側の型で、`Tape` は保持しない（`Tape: Send` 維持）。
 
 第 2 段以降（記録のみ。第 1 段の待ちの分解は §8）: Mac mini での C3 実測、効果次第の案 2 への昇格、dx 不要時の省略、GB10 実測後の CUDA 有効化。
 
