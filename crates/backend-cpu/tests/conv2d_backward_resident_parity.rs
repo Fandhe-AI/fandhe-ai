@@ -451,6 +451,7 @@ fn resident_does_not_plan_db_on_device() {
     let w_numel: usize = c.w_shape().iter().product();
     assert_eq!(*ops.weight_calls.borrow(), vec![((0, None), w_numel)]);
 }
+
 #[test]
 fn begin_then_finish_equals_unchecked_bit_exact() {
     let ops = CpuBackendOps::new();

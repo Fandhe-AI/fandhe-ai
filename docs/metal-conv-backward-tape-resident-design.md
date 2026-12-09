@@ -78,7 +78,7 @@
 
 - `crates/tensor-core/src/backend_ops.rs`: 能力判定の既定メソッド（既定 `false`）と doc。
 - `crates/backend-metal/src/ops.rs`: 上記を `true` にする override。
-- `crates/autodiff/src/` に小モジュール（例 `conv_backward_resident.rs`）。関数は `conv2d_backward_resident(ops, input, weight, upstream, params, want_bias) -> Result<Option<ConvGrads>, AutodiffError>`。`Ok(None)` は未対応（能力なし・encode 前の `Unsupported`）を表し、呼び出し元が従来合成へ落とす。処理は次の順。
+- `crates/autodiff/src/` に小モジュール（例 `conv_backward_resident.rs`）。関数は `conv2d_backward_resident_begin(ops, input, weight, upstream, params, want_bias)`（積む段）と `conv2d_backward_resident_finish`（読み戻す段。`Result<ConvGrads, AutodiffError>`）に分かれる。begin は `Result<Option<ConvBackwardPending>, AutodiffError>` を返し、`Ok(None)` が未対応を表す。`Ok(None)` は未対応（能力なし・encode 前の `Unsupported`）を表し、呼び出し元が従来合成へ落とす。処理は次の順。
   1. `memory_ops()` で input・weight・upstream を upload する。
   2. `grad`（`w_numel + Cout`）を確保する。
   3. weight backward を offsets `(0, Some(w_numel))` で積む。
