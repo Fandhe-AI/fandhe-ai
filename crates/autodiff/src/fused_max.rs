@@ -21,7 +21,11 @@ pub(crate) fn materialize_input_and_try_fused_max(
     dim: Option<usize>,
 ) -> Result<(Tensor<f32>, Option<Tensor<f32>>), AutodiffError> {
     let node = &nodes[id.0];
-    if node.value.get().is_some() || node.op.is_view() || node.recompute {
+    if node.value.get().is_some()
+        || node.op.is_view()
+        || node.recompute
+        || node.op.is_deferred_eager()
+    {
         let v = materialize_fallible(nodes, ops, id)?.clone();
         return Ok((v, None));
     }

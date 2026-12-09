@@ -94,4 +94,5 @@
 
 - 公開 API（facade）は変えない。`c3_train_breakdown.rs` に新しい入口を足す案は採らない
 - 未確認: `Var::value()` を融合の前に読むコード（hooks・利用者）では遅延が解除されて融合しない（従来経路と bit 一致）。融合の命中率は #5010 の実機テストで確認する
+- checkpoint 区間をまたぐと融合のために `x` を再計算して値が残り、checkpoint の省メモリの利得が消える（値は正しい。挙動は変えない）
 - スコープ外（必要になった時点で `out-of-scope-tracking.md` に従い issue で追跡）: `Var::max`／`amin` への展開、mask のコンパクト broadcast カーネル、効果測定（#5012）
