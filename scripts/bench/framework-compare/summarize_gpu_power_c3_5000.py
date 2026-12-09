@@ -100,6 +100,8 @@ def aggregate(samples):
         raise ValueError("サンプルがない")
     w = [s["elapsed_ms"] for s in samples]
     tw = sum(w)
+    if tw <= 0:
+        raise ValueError("サンプルの経過時間の合計が 0")
 
     def wmean(f):
         return sum(f(s) * x for s, x in zip(samples, w)) / tw
@@ -172,6 +174,10 @@ def load_info(run_dir, cond):
             return info, ["example.jsonl の step 行が 1 行でない"]
         r = step[0]
         info = {"step_us_median": r["step_us_median"], "steps": r["steps"]}
+        want = {"device": "metal", "layer": "0", "mask_mode": cond[len("c3-"):]}
+        got = {k: r.get(k) for k in want}
+        if got != want:
+            bad.append(f"example.jsonl の条件が記録の条件と違う: {got}")
         if not (r.get("all_finite") and r.get("pad_row_zero")):
             bad.append("all_finite／pad_row_zero が成り立たない")
     elif cond != "idle":

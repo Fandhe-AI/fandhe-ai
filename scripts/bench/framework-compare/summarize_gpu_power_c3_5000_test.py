@@ -128,6 +128,10 @@ class AggregateTest(unittest.TestCase):
         self.assertAlmostEqual(a["idle"], (90 * 100 + 50 * 300) / 400)
         self.assertEqual(a["busy_samples"], 2)
 
+    def test_zero_elapsed_fails(self):
+        with self.assertRaises(ValueError):
+            S.aggregate(S.parse(sample(elapsed=0)))
+
     def test_all_idle_has_no_freq(self):
         a = S.aggregate(S.parse(sample(freqs=[(338, 0), (1578, 0)])))
         self.assertIsNone(a["mean_freq"])
@@ -242,6 +246,22 @@ class CheckRunTest(unittest.TestCase):
                 f.write("[1, 2]\n")
             with self.assertRaises(ValueError):
                 S.check_run(d)
+
+    def test_c3_mask_mode_mismatch(self):
+        t = "cond=c3-add\npm_end=t pm_rc=0\nload_end=t load_rc=0 load_alive_at_pm_end=1\n"
+        row = {"kind": "step", "layer": "0", "device": "metal", "steps": 2500, "step_us_median": 1.0,
+               "all_finite": True, "pad_row_zero": True, "mask_mode": "add"}
+        with tempfile.TemporaryDirectory() as r:
+            d = self.make(r, timing=t)
+            for mode, ok in (("add", True), ("fill", False)):
+                with open(os.path.join(d, "example.jsonl"), "w") as f:
+                    f.write(json.dumps(dict(row, mask_mode=mode)) + "\n")
+                with self.subTest(mode=mode):
+                    if ok:
+                        self.assertEqual(S.check_run(d)[0], "c3-add")
+                    else:
+                        with self.assertRaises(ValueError):
+                            S.check_run(d)
 
     def test_summary_runs(self):
         with tempfile.TemporaryDirectory() as r:
