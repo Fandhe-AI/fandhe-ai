@@ -21,7 +21,7 @@ name: Guardrail Regression (schedule)
 on:
   schedule:
     # 20:30 UTC = 05:30 JST 毎日。0 分ちょうどの混雑帯を避ける（update-external.yml の
-    # 00:00 UTC 実行とも重ならない）。
+    # 02:07 UTC 実行とも重ならない）。
     - cron: '30 20 * * *'
   workflow_dispatch: {}
 

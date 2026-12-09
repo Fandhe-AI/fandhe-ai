@@ -30,7 +30,7 @@ name: Clippy Nocache Full Build (schedule)
 on:
   schedule:
     # 21:30 UTC = 06:30 JST 毎日。既存 schedule（guardrail 20:30 UTC・bench 月曜 18:00
-    # UTC・update-external 00:00 UTC）と時刻をずらし、0 分ちょうどの混雑帯も避ける。
+    # UTC・update-external 02:07 UTC）と時刻をずらし、0 分ちょうどの混雑帯も避ける。
     - cron: '30 21 * * *'
   workflow_dispatch: {}
 

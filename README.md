@@ -339,7 +339,7 @@ URL と SHA-256 は両方設定するか両方未設定にします（両方未�
 
 - CI ランナー方針は GitHub ホステッド（`ubuntu-latest`）既定へ移行済み（public 区分。例外は ai-review の review ジョブ〈codex ほか〉の専用 runner と、gate / preflight / post_feedback の軽量ランナー `gha-light-public`〈承認済み 2026-12-09〉のみ。#457 Phase 1〜3 完了。逆戻り防止は `runner-policy` ジョブ〈#472〉が fail-closed で検知。詳細 → [`.claude/rules/ci.md`](.claude/rules/ci.md)）
 - `ci.yml`: `rust-ci`（fmt / clippy / test / deny の reusable workflow 呼び出し）＋固有ジョブ（build / build-no-cuda-toolkit / deps-forbidden / runner-policy / guardrail-regression / verification-gates）＋集約ジョブ `ci-complete`（fail-closed 集約の核。branch protection の required status check の詳細は `.claude/rules/ci.md`「ワークフロー設計」節を参照。二重管理を避けるため本節では書き写さない）
-- `update-external.yml`: `docs/spec` サブモジュールと `.claude/skills` の自動追従（毎日 09:00 JST。PR label: `dependencies`・`automated`）。`docs/spec` は private リポジトリのため、org secret `SUBMODULE_PAT`（visibility=all）を優先参照して取得します（`GITHUB_TOKEN` はフォールバックのみで、public 化後も private submodule は取得できません。#463）
+- `update-external.yml`: `docs/spec` サブモジュールと `.claude/skills` の自動追従（毎日 11:07 JST。PR label: `dependencies`・`automated`）。`docs/spec` は private リポジトリのため、org secret `SUBMODULE_PAT`（visibility=all）を優先参照して取得します（`GITHUB_TOKEN` はフォールバックのみで、public 化後も private submodule は取得できません。#463）
 - `main-red-notify.yml`: main への push の `ci.yml` の run が success 以外で終わったら Issue（ラベル `main-red:<workflow_id>`）で知らせ、success に戻ったら close します（`workflow_run`。必須チェックではありません。詳細 → [`.claude/rules/ci.md`](.claude/rules/ci.md)「main-red-notify.yml」節）
 
 ## 仕様
