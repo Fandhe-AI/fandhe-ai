@@ -45,7 +45,7 @@ fn run(device: Device, defer: bool) -> Vec<Vec<f32>> {
         .map(|&k| tape.var(&t(20 + k as u64, &[COUT])))
         .collect();
     let x = emb.transpose(1, 2).unwrap();
-    let mut acc = None;
+    let mut acc: Option<fandhe_ai::Var<'_>> = None;
     for (i, &k) in KS.iter().enumerate() {
         let y = x.conv1d(&ws[i], Some(&bs[i]), 1, k / 2, 1, 1).unwrap();
         let m = y.relu().max(Some(2)).unwrap();

@@ -202,6 +202,7 @@ impl BreakdownSink for NoopSink {
     #[inline(always)]
     fn end_vjp(&mut self, _op: &Op, _mark: ()) {}
 
+    #[inline(always)]
     fn end_vjp_extra(&mut self, _op: &Op, _mark: ()) {}
     #[inline(always)]
     fn finish(self) {}

@@ -410,23 +410,21 @@ impl Tape {
             };
             sink.end(BackwardPhase::NodeMaterialize, m_mat);
             let m_vjp = sink.mark();
-            let deferred_conv = match defer.as_deref_mut() {
-                Some(d) => {
-                    match grad::conv2d_begin_for_backward(&node.op, &nodes, self.ops(), &upstream)?
-                    {
-                        Some((targets, pending)) => {
-                            d.push(&nodes, id, targets, pending);
-                            true
-                        }
-                        None => false,
-                    }
+            let begun = match defer.as_deref_mut() {
+                Some(_) => {
+                    grad::conv2d_begin_for_backward(&node.op, &nodes, self.ops(), &upstream)?
                 }
-                None => false,
+                None => grad::ConvBegin::NotConv,
             };
-            let contributions = if deferred_conv {
-                Vec::new()
-            } else {
-                grad::vjp(
+            let contributions = match begun {
+                grad::ConvBegin::Deferred(targets, pending) => {
+                    if let Some(d) = defer.as_deref_mut() {
+                        d.push(&nodes, id, targets, *pending);
+                    }
+                    Vec::new()
+                }
+                grad::ConvBegin::Composite(c) => c,
+                grad::ConvBegin::NotConv => grad::vjp(
                     &node.op,
                     &node_value,
                     &upstream,
@@ -437,7 +435,7 @@ impl Tape {
                     // の由来検証用にスレッドする（`grad::vjp` doc 参照）。
                     self.id,
                     self.epoch(),
-                )?
+                )?,
             };
             sink.end_vjp(&node.op, m_vjp);
             contributions
