@@ -62,6 +62,12 @@ def stats(vals):
 def build(root):
     found = collect(root)
     data, bad = {}, []
+    shas = {side: {found[(side, m)][0] for m in MODES if (side, m) in found} for side in SIDES}
+    for side in SIDES:
+        if len(shas[side]) > 1:
+            bad.append(f"rev: {side} のリビジョンが mode 間で一致しない: {sorted(shas[side])}")
+    if len(shas["before"]) == 1 and shas["before"] == shas["after"]:
+        bad.append("rev: before と after が同じリビジョン")
     for dev in DEVICES:
         for mode in MODES:
             losses = []
@@ -114,7 +120,7 @@ def pair(data, dev, mode, layer):
     return {"delta": mb - ma, "s": max(hb - lb, ha - la)}
 
 
-def gap_pair(data, dev, mode):
+def gap_pair(data, dev, mode):  # dev: "metal" か "cpu"（呼び出しは data, 装置名, mode の 3 引数）
     ba = usable(data, dev, mode)
     if ba is None:
         return None
@@ -140,8 +146,8 @@ def cell_text(cell, layer):
     return f"{m / 1000:.3f}（{lo / 1000:.3f}–{hi / 1000:.3f}）"
 
 
-def drift_row(p):
-    if p is None:
+def drift_row(p, unusable=False):
+    if unusable or p is None:
         return "n/a | n/a | 判定不能"
     note = "ドリフトの疑い" if abs(p["delta"]) > p["s"] else "S_pair 以内"
     return f"{p['delta'] / 1000:+.3f} | {p['s'] / 1000:.3f} | {note}"
@@ -149,7 +155,8 @@ def drift_row(p):
 
 def steps(root):
     found, data, bad = build(root)
-    unusable = {dev: any(b.startswith(dev + "/") for b in bad) for dev in DEVICES}
+    rev_bad = any(b.startswith("rev:") for b in bad)
+    unusable = {dev: rev_bad or any(b.startswith(dev + "/") for b in bad) for dev in DEVICES}
     out = ["# #5024 判定表（T=135・step_us_median。ms は 5 round の中央値、括弧は min–max）", ""]
     out.append("リビジョン: " + " ".join(f"{s}={found[(s, 'fill')][0] if (s, 'fill') in found else '-'}" for s in SIDES))
     out += ["", "## hard 条件・欠落"]
@@ -168,7 +175,9 @@ def steps(root):
         ss = "n/a" if p is None else f"{p['s'] / 1000:.3f}"
         if mode == "add":
             note = "判定しない（対照）"
-            if p is not None and abs(p["delta"]) > p["s"]:
+            if unusable["metal"]:
+                note += "・判定不能（hard 条件・リビジョン不成立）"
+            elif p is not None and abs(p["delta"]) > p["s"]:
                 note += "・ドリフトの疑い（|Δ| > S_pair）"
             out.append(f"| {mode} | {ds} | {ss} | - | {note} |")
         else:
@@ -178,10 +187,10 @@ def steps(root):
             "| device | mode | Δ_a ms | S_pair ms | 注記 |", "|---|---|---|---|---|"]
     for dev in DEVICES:
         for mode in MODES:
-            out.append(f"| {dev} | {mode} | {drift_row(pair(data, dev, mode, 'a'))} |")
+            out.append(f"| {dev} | {mode} | {drift_row(pair(data, dev, mode, 'a'), unusable[dev])} |")
     out += ["", "## CPU・層 0 の対照（判定しない）", "", "| mode | Δ ms | S_pair ms | 注記 |", "|---|---|---|---|"]
     for mode in MODES:
-        out.append(f"| {mode} | {drift_row(pair(data, 'cpu', mode, '0'))} |")
+        out.append(f"| {mode} | {drift_row(pair(data, 'cpu', mode, '0'), unusable['cpu'])} |")
     out += ["", "## Metal の G = 層 0 − 層 a（同じ round の対。ms の中央値と min–max）", "",
             "| mode | before G | after G | 縮んだ |", "|---|---|---|---|"]
     for mode in MODES:

@@ -126,6 +126,28 @@ class Steps(unittest.TestCase):
             out = s.steps(root)
         self.assertIn("metal/add/after: 記録なし", out)
 
+    def test_rev_mismatch_between_modes(self):
+        with tempfile.TemporaryDirectory() as root:
+            fill_all(root)
+            os.rename(os.path.join(root, "after-bbbbbbb-add-T135"), os.path.join(root, "after-ccccccc-add-T135"))
+            out = s.steps(root)
+        self.assertIn("rev: after のリビジョンが mode 間で一致しない", out)
+        self.assertIn("**判定不能**", out)
+
+    def test_rev_same_before_after(self):
+        with tempfile.TemporaryDirectory() as root:
+            fill_all(root)
+            for m in s.MODES:
+                os.rename(os.path.join(root, f"after-bbbbbbb-{m}-T135"), os.path.join(root, f"after-aaaaaaa-{m}-T135"))
+            out = s.steps(root)
+        self.assertIn("rev: before と after が同じリビジョン", out)
+        self.assertIn("**判定不能**", out)
+
+    def test_unusable_propagates_to_controls(self):
+        out = self.run_steps(finite=False)
+        self.assertIn("判定しない（対照）・判定不能", out)
+        self.assertIn("| metal | add | n/a | n/a | 判定不能 |", out)
+
     def test_bad_dir_name(self):
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(os.path.join(root, "x-T135"))
