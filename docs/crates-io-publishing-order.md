@@ -1441,7 +1441,7 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   （workspace メンバー 13 件の版だけ）、`scripts/bench/oss-gemm-compare/Cargo.lock`（path 依存の
   メンバー 5 件の版だけ）、テスト fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。
   本バンプでの外部依存の版・checksum・source の変更はない。framework-compare のピン
-  `=0.17.1` は所有者判断で今回は上げていない。移行ノート `docs/migration/0.17.2.md` を新設した。
+  `=0.17.1`（0.17.1 公開後に #4950 で `=0.15.0` から更新）は所有者判断で今回は上げていない。移行ノート `docs/migration/0.17.2.md` を新設した。
   publish と注釈付きタグ `v0.17.2` は未実施。
 
 - 2026-11-04（#3852）: facade が backend-rocm を通常依存に持つようにしたことを §15.8 に記録した。単体 dry-run の注意と Phase 11 への申し送りを含む。
