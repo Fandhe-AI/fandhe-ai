@@ -192,3 +192,21 @@ fn label_extraction() {
     assert_eq!(label_from_debug("Conv1d { stride: 1 }"), "Conv1d");
     assert_eq!(label_from_debug(""), "");
 }
+
+#[test]
+fn end_vjp_extra_adds_time_without_count() {
+    use crate::backward_breakdown::{ActiveSink, BreakdownSink};
+    use crate::tape::Op;
+    let _ = __diagnostic_backward_breakdown_take();
+    let _g = __diagnostic_backward_breakdown_scope();
+    let mut sink = ActiveSink::new();
+    let m = sink.mark();
+    sink.end_vjp(&Op::Leaf, m);
+    let m = sink.mark();
+    sink.end_vjp_extra(&Op::Leaf, m);
+    sink.finish();
+    let snap = __diagnostic_backward_breakdown_take();
+    assert_eq!(snap.phase_count[BackwardPhase::Vjp as usize], 1);
+    assert_eq!(snap.vjp_by_label.len(), 1);
+    assert_eq!(snap.vjp_by_label[0].count, 1);
+}

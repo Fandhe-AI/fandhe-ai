@@ -6,6 +6,8 @@
 //! db は GPU に積まず、上流勾配からホストの f64 逐次和（`bias_grad_channels_f64`）で作る。
 //! encode 前に判る未対応は `Ok(None)`（従来合成へ戻す）。encode 後の失敗は黙ってホストへ落とさずエラーで返す。
 
+use std::cell::Cell;
+
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64;
 use fandhe_ai_tensor_core::{
@@ -163,44 +165,99 @@ pub fn conv2d_backward_resident_finish(
     ops: &dyn BackendOps,
     pending: ConvBackwardPending,
 ) -> Result<ConvGrads, AutodiffError> {
+    let mut out = conv2d_backward_resident_finish_many(ops, vec![pending])?;
+    out.pop().ok_or_else(|| {
+        AutodiffError::InvalidArgument("conv2d resident: finish_many returned no result".into())
+    })
+}
+
+/// 複数の積む段の結果を、完了待ち 1 回（`download_many` 1 回）でまとめて読み戻す。
+///
+/// - 全件の `token` を確認してから、各件の長さ検査・reshape・db を作る（戻りは入力順）。
+/// - 失敗はホストへ落とさず `Err`。
+#[doc(hidden)]
+pub fn conv2d_backward_resident_finish_many(
+    ops: &dyn BackendOps,
+    pendings: Vec<ConvBackwardPending>,
+) -> Result<Vec<ConvGrads>, AutodiffError> {
+    if pendings.is_empty() {
+        return Ok(Vec::new());
+    }
     let be = AutodiffError::Backend;
     let mem = ops.memory_ops().ok_or_else(|| {
         AutodiffError::InvalidArgument("conv2d resident: memory_ops unavailable at finish".into())
     })?;
-    let mut host = mem
-        .download_many(&[&pending.grad, &pending.dx])
-        .map_err(be)?
-        .into_iter();
-    if let Some(e) = pending.token.take() {
-        return Err(be(e));
+    let bufs: Vec<&DeviceBuffer<f32>> = pendings.iter().flat_map(|p| [&p.grad, &p.dx]).collect();
+    let mut host = mem.download_many(&bufs).map_err(be)?.into_iter();
+    for p in &pendings {
+        if let Some(e) = p.token.take() {
+            return Err(be(e));
+        }
     }
-    let (Some(grad_h), Some(dx_h)) = (host.next(), host.next()) else {
-        return Err(AutodiffError::InvalidArgument(
-            "conv2d resident: download_many returned fewer tensors".into(),
-        ));
-    };
-    if grad_h.numel() != pending.w_numel {
-        return Err(AutodiffError::InvalidArgument(
-            "conv2d resident: grad readback length mismatch".into(),
-        ));
-    }
-    let dw = grad_h
-        .reshape(&pending.w_shape)
-        .map_err(AutodiffError::Shape)?;
-    // db は (n, p) 昇順の f64 逐次和（token 確認後。GPU 失敗時に無駄な計算をしない）。
-    let db = if let Some(upstream) = &pending.bias_upstream {
-        let g_shape = &pending.g_shape;
-        let p = g_shape[2]
-            .checked_mul(g_shape[3])
-            .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
-        let g = crate::eval::dense_vec_ref(upstream);
-        let data = bias_grad_channels_f64(&g, g_shape[0], pending.cout, p)
+    let mut results = Vec::with_capacity(pendings.len());
+    for pending in &pendings {
+        let (Some(grad_h), Some(dx_h)) = (host.next(), host.next()) else {
+            return Err(AutodiffError::InvalidArgument(
+                "conv2d resident: download_many returned fewer tensors".into(),
+            ));
+        };
+        if grad_h.numel() != pending.w_numel {
+            return Err(AutodiffError::InvalidArgument(
+                "conv2d resident: grad readback length mismatch".into(),
+            ));
+        }
+        let dw = grad_h
+            .reshape(&pending.w_shape)
             .map_err(AutodiffError::Shape)?;
-        Some(Tensor::new(data, &[pending.cout]).map_err(AutodiffError::Shape)?)
-    } else {
-        None
-    };
-    Ok((dx_h, dw, db))
+        // db は (n, p) 昇順の f64 逐次和（token 確認後。GPU 失敗時に無駄な計算をしない）。
+        let db = if let Some(upstream) = &pending.bias_upstream {
+            let g_shape = &pending.g_shape;
+            let p = g_shape[2]
+                .checked_mul(g_shape[3])
+                .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
+            let g = crate::eval::dense_vec_ref(upstream);
+            let data = bias_grad_channels_f64(&g, g_shape[0], pending.cout, p)
+                .map_err(AutodiffError::Shape)?;
+            Some(Tensor::new(data, &[pending.cout]).map_err(AutodiffError::Shape)?)
+        } else {
+            None
+        };
+        results.push((dx_h, dw, db));
+    }
+    Ok(results)
+}
+
+thread_local! {
+    static DEFER_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// [`__conv_backward_defer_scope`] の復帰用ガード（Drop で元の設定へ戻す）。
+#[doc(hidden)]
+pub struct ConvBackwardDeferGuard {
+    prev: Option<bool>,
+}
+
+impl Drop for ConvBackwardDeferGuard {
+    fn drop(&mut self) {
+        let _ = DEFER_OVERRIDE.try_with(|c| c.set(self.prev));
+    }
+}
+
+/// 現スレッドで逆伝播の読み戻し遅延を強制的に有効／無効にする（検証・診断用。内部用）。
+#[doc(hidden)]
+pub fn __conv_backward_defer_scope(enabled: bool) -> ConvBackwardDeferGuard {
+    ConvBackwardDeferGuard {
+        prev: DEFER_OVERRIDE.with(|c| c.replace(Some(enabled))),
+    }
+}
+
+/// 逆伝播が conv の読み戻しを遅らせてよいか（既定 `true`）。
+pub(crate) fn defer_enabled() -> bool {
+    DEFER_OVERRIDE
+        .try_with(|c| c.get())
+        .ok()
+        .flatten()
+        .unwrap_or(true)
 }
 
 /// 能力ゲートを迂回する一括検証入口（`begin_unchecked` → `finish`。内部用）。

@@ -1176,3 +1176,20 @@ B arm の step 合計（ms／step。run 間の中央値）。固定費で説明�
 - **100 ms 集計の限界**: cb ごとの 0.3 ms の跳ねは直接とらえられない。結果は状態の分布からの間接的な証拠にとどまり、跳ねる cb と idle に入った時刻を対応づけていない。
 - 候補 (2)（cb が束ねるバッファの数）と (3)（dispatch 数）は、この記録では除外していない。
 - 機体は Mac mini 1 台・1 日・各条件 2 round。
+
+## 25. conv 逆伝播 3 本の読み戻しを遅らせる（候補 D1・#5006）
+
+- 目的: §24.5 の位置 0〜2（conv 逆伝播 3 本の完了待ち）を 1 回にまとめる。結果は bit 一致のまま。
+- 実装: `Tape::backward` の走査（`backward.rs`）が conv の積む段だけを行い、寄与を走査ローカルの保留リストへ積む。読み戻しは `conv2d_backward_resident_finish_many`（`download_many` 1 回）。
+- 設計上の要点:
+  - 3 本の dX・dW の行き先は conv ごとの `reshape`（x4・w4）で、共有の `Contiguous` はその下にある。行き先の view を保留せず即処理すると、次の conv を積む前に読み戻して待ちが減らない。
+  - そこで勾配が未確定の view を保留し、最初の非 view ノード（C3 では `Contiguous`）の前で一括して読み戻す。保留した view は id 降順で処理し直す。
+  - 保留中の行き先へ別経路の寄与が来るときは、先に読み戻して加算順（f32 の結合順）を保つ。
+  - hook・checkpoint・resident resolver がある走査、能力ゲートが false のバックエンドは遅らせない。
+- 検証: `crates/backend-cpu/tests/conv_backward_defer.rs`（`download_many` 回数 3 → 1・全 Var の bit 一致）。Metal 実機は `crates/facade/tests/metal_conv_backward_defer_real_device.rs`（`#[ignore]`）。
+- step 時間の測り直しは Phase 2（#5012）で行う。
+- D2（#5007）: 積む段のたびに `BackendOps::submit_device_work`（待たずに commit。既定 no-op）を呼ぶ。読み戻しの位置・加算順は変えず、次の分岐のホスト VJP・upload と GPU 実行を重ねる狙い。
+  - 置き場所は `BackendOps`（`synchronize_device` の隣）。`MemoryOps` へ置くと `PooledMemory` などのパススルーの転送漏れで既定 no-op に黙って落ちる。no-op でも後続の同期が commit と完了待ちを行うため正しさは不変。
+  - 次の分岐の upload（`new_with_data`）はキューにも `synchronize` にも触れず待たない（コードの読み。実機の待ち回数は未検証）。
+  - 寿命: encode 時の `in_flight` retain と `defer_pool_return`（committed を in_flight と判定）により、commit 済みで未完了の cb があってもバッファは返却されない。
+  - 検証: CPU の計数テスト（`conv_backward_defer.rs`。呼び出し 3 回・遅延 off は 0 回）。Metal は `context.rs` の `commit_open_batch_commits_without_waiting`（実機・`#[ignore]`）。効果の実測は #5012。

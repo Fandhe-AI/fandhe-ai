@@ -184,6 +184,8 @@ pub(crate) trait BreakdownSink {
     fn end(&mut self, phase: BackwardPhase, mark: Self::Mark);
     /// `Vjp` 段の終了。op ラベル別にも記録する。
     fn end_vjp(&mut self, op: &Op, mark: Self::Mark);
+    /// `end_vjp` と同じ帰属先へ時間と内側計時だけを足す（回数は増やさない。遅延した読み戻し用）。
+    fn end_vjp_extra(&mut self, op: &Op, mark: Self::Mark);
     /// 走査の終了。累積へ反映する。
     fn finish(self);
 }
@@ -199,6 +201,9 @@ impl BreakdownSink for NoopSink {
     fn end(&mut self, _phase: BackwardPhase, _mark: ()) {}
     #[inline(always)]
     fn end_vjp(&mut self, _op: &Op, _mark: ()) {}
+
+    #[inline(always)]
+    fn end_vjp_extra(&mut self, _op: &Op, _mark: ()) {}
     #[inline(always)]
     fn finish(self) {}
 }
@@ -261,11 +266,25 @@ impl BreakdownSink for ActiveSink {
     }
 
     fn end_vjp(&mut self, op: &Op, mark: ActiveMark) {
+        self.add_vjp(op, mark, 1);
+    }
+
+    fn end_vjp_extra(&mut self, op: &Op, mark: ActiveMark) {
+        self.add_vjp(op, mark, 0);
+    }
+
+    fn finish(mut self) {
+        self.finish_inner();
+    }
+}
+
+impl ActiveSink {
+    fn add_vjp(&mut self, op: &Op, mark: ActiveMark, count: u64) {
         let ns = ns_since(mark.t0);
         let inner = diag_timer::snapshot().delta_since(&mark.inner);
         let i = BackwardPhase::Vjp as usize;
         self.snap.phase_ns[i] = self.snap.phase_ns[i].saturating_add(ns);
-        self.snap.phase_count[i] += 1;
+        self.snap.phase_count[i] += count;
         add_inner(&mut self.snap.phase_inner[i], &inner);
         // ラベル解決（Debug 整形）は計時区間の外で行う。
         let key = std::mem::discriminant(op);
@@ -284,15 +303,15 @@ impl BreakdownSink for ActiveSink {
         };
         let stat = &mut self.snap.vjp_by_label[idx];
         stat.ns = stat.ns.saturating_add(ns);
-        stat.count += 1;
+        stat.count += count;
         add_inner(&mut stat.inner, &inner);
     }
 
-    fn finish(mut self) {
+    fn finish_inner(&mut self) {
         self.snap.total_ns = ns_since(self.start.t0);
         self.snap.total_inner = diag_timer::snapshot().delta_since(&self.start.inner);
         self.snap.calls = 1;
-        let mut run = self.snap;
+        let mut run = std::mem::take(&mut self.snap);
         let _ = ACC.try_with(|a| {
             let mut a = a.borrow_mut();
             a.total_ns = a.total_ns.saturating_add(run.total_ns);

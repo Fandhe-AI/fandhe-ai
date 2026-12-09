@@ -3402,6 +3402,11 @@ impl Tape {
         Ok(())
     }
 
+    /// backward hook が 1 件でも登録されているか（`backward_impl` の保留可否の判定用）。
+    pub(crate) fn has_backward_hooks(&self) -> bool {
+        !self.hooks.borrow().is_empty()
+    }
+
     /// `id` に登録された backward hook を登録順に複製して返す
     /// （`backward_impl` から呼ばれる。借用を返さないため hook 呼び出し中に
     /// `RefCell` 借用は残らない。未登録なら空 `Vec`＝割り当てなし）。

@@ -649,6 +649,20 @@ impl MetalContext {
         }
     }
 
+    /// 開いているバッチを commit する（**待たない**。イシュー #5007）。
+    ///
+    /// 後続のホスト処理と GPU 実行を重ねるための入口。完了待ち・エラー伝播・token 解決は
+    /// 従来どおり次の `synchronize*` が committed 側から行う。同期点ではない。
+    /// `flush_locked` を直接呼ぶ経路は `encode` の pool で覆われないため、自前で
+    /// `autoreleasepool` を張る。
+    pub fn commit_open_batch(&self) -> Result<(), MetalError> {
+        autoreleasepool(|_pool| {
+            let mut slots = self.lock_batch("commit_open_batch")?;
+            self.flush_locked(&mut slots);
+            Ok(())
+        })
+    }
+
     /// 開いている・commit 済みの全バッチを `waitUntilCompleted()` で完了させ、
     /// 実行時エラーがあれば返す。ホスト実体化時に呼ぶ唯一の同期点
     /// （`memory.rs::download_inner`／`zero_fill`・`Self::dispatch_sync`・`Drop`
@@ -958,5 +972,21 @@ mod debug_label_tests {
         noop("label_a", &ctx);
         ctx.dispatch_sync(|_| {}).expect("dispatch_sync");
         assert!(ctx.open_batch_debug_labels().expect("lock").is_none());
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+    fn commit_open_batch_commits_without_waiting() {
+        let ctx = MetalContext::new().expect("metal context");
+        let before = ctx.diagnostic_batch_counters();
+        noop("label_a", &ctx);
+        ctx.commit_open_batch().expect("commit");
+        assert!(ctx.open_batch_debug_labels().expect("lock").is_none());
+        noop("label_b", &ctx);
+        assert_eq!(labels(&ctx), both("label_b"));
+        let after = ctx.diagnostic_batch_counters();
+        assert_eq!(after.command_buffers - before.command_buffers, 2);
+        assert_eq!(after.wait_until_completed, before.wait_until_completed);
+        ctx.synchronize().expect("sync");
     }
 }

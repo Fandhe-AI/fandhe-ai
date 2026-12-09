@@ -4807,6 +4807,19 @@ pub trait BackendOps {
         ))
     }
 
+    /// encode-only で積んだ仕事を**待たずに**デバイスへ投入する（性能ヒント。イシュー #5007）。
+    ///
+    /// 積んだ直後に呼ぶと、次のホスト処理と GPU の計算が重なる。後続の同期
+    /// （`synchronize_device`・`download_many` 等）は必ず未投入分の投入と完了待ちを行うため、
+    /// 呼ばなくても結果は変わらない。
+    ///
+    /// # デフォルト実装
+    /// `Ok(())`（no-op）。同期実行（CPU）や launch 時点で投入されるストリーム系（CUDA・ROCm）は
+    /// 上書き不要。`synchronize_device` と違い fail-closed にしないのは、no-op でも正しさが崩れないため。
+    fn submit_device_work(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// `a op b`（`op` は [`BinaryElementwiseOp`]）を `a`／`b`／戻り値いずれも [`DeviceBuffer`] 常駐の
     /// まま計算する。H2D／D2H・同期なしにストリーム／コマンドバッファへ積み、連鎖させて最後に 1 回
     /// だけ `download` できる（動機は `docs/inference-forward-fixed-cost-design.md` §2）。
@@ -7302,6 +7315,13 @@ mod tests {
             ops.synchronize_device(),
             Err(BackendError::Unsupported(_))
         ));
+    }
+
+    /// [`BackendOps::submit_device_work`] の既定実装が no-op の `Ok`（イシュー #5007）。
+    #[test]
+    fn submit_device_work_default_is_noop() {
+        let ops = MockOps(Device::Cpu);
+        assert!(ops.submit_device_work().is_ok());
     }
 
     /// [`BackendOps::fft_rfft`]／[`BackendOps::fft_irfft`] の既定実装が
