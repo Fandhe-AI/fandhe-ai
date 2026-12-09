@@ -1,0 +1,32 @@
+候補 E の修正（#5022・PR #5025: view の入力を実体化してから融合を判定する）の前後を Mac mini で測り、§26 の「E は効果なし」を訂正する手順と判定規則（イシュー #5024）。計測前に固定する。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記だけを行う。
+基本の規則は docs/perf/logs/train-c3-breakdown-4701/RULE.txt（#4701）と remeasure-5012/PROCEDURE.txt に従い、差分だけを書く。
+節番号: §26 の訂正として §26.7 を新設する。§26.1〜§26.6 の測定値と当時の判定は書き換えない。
+
+リビジョン（2 つとも同じ example・scripts で測る）:
+- before 4bf296a30  #5019 マージ時点。E の配線あり・層 0 では融合が通らない。
+- after  d534894d2  #5025 マージ時点の main。
+- 4bf296a30..d534894d2 の差分は crates/autodiff/src/fused_fill_max.rs・var.rs・tests/fused_fill_max.rs・crates/facade/tests/metal_relu_mask_max_fused_real_device.rs・決定記録 md の 5 件だけ（git diff --stat で確認済み）。測定器 c3_train_breakdown.rs と scripts/bench/ は差分なし。よって差は #5025 だけに帰属する。
+- スクリプトは本 PR ブランチの scripts/bench/framework-compare/ を両方に使う。
+
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0 と層 a（層 b も取るが判定に使わない）・マスク add と fill・Metal と CPU（対照）・5 round・warmup 10・計測 60 step。2 リビジョンは UTC の同じ 1 暦日に測る。M5・M4 Max・CUDA は測らない。
+powermetrics は使わない。sudo は一切使わない。Mac mini の設定は変えない。run_gpu_power_c3_5000.sh は呼ばない。
+
+1. 順序: 2 tree を git archive で転送 → 各 tree を別の target で release build（--example c3_train_breakdown。2 つのバイナリの sha256 が異なることを確認）→ Spotlight 待ち（上限 20 分。ps -axo の名前一致。pgrep -f は使わない）→ 計測。
+2. 計測順（add と fill で逆順にして熱のずれを打ち消す）: before-add → after-add → after-fill → before-fill。
+   各 run: C3_ROUND_GATE=1 C3_MASK_MODE=<mode> run_breakdown_train_c3_fixed_t_4833.sh <bin> <outdir> <label> 135。各 run の前後に ps_gate_c3_4833.sh を通す（gate_outer.log）。
+3. 判定（丸め前の µs）。主指標は Metal・層 0・fill の step_us_median。round ごとの値の中央値 med と min–max で集計する。
+   - Δ = med(before) − med(after)（正なら短縮）。S_pair = max(before の最大−最小, after の同じ値)。
+   - 効果あり = Δ > S_pair かつ Δ ≥ T（T = 0.95 ms。#5012 で固定した E の fill の閾値）。悪化 = Δ < −S_pair。効果なし = どちらでもない。判定不能 = round が 3 未満または hard 条件の不成立。
+   - 見込み（診断の推定: 層 0 で約 −2.9 ms）と実測は別の列に書き、推定値で実測の穴を埋めない。
+   - add は対照（E は fill だけに効く）。Δ と S_pair を記録し判定しない。|Δ| > S_pair ならドリフトの疑い。
+   - 層 a は判定に使わない参考。#5025 は層 a の経路を変えないので Δ_a ≈ 0 の見込み。|Δ_a| > S_pair ならドリフトの疑い。
+   - G_r = step_us_median(層 0) − step_us_median(層 a)（同じ round の対）。before・after の fill と add で G の中央値と min–max を表にする。縮んだ = med(G_before) − med(G_after) > max(G の範囲 before, after)。fill の G が after で add の G に近づくことを「食い違いの解消」の根拠とし、近づかなければ解消していないと書く。
+4. hard 条件: 全 run で all_finite=true・pad_row_zero=true（層 0・a）。同じ device・mode の loss_first が before と after で一致（相対 1e-3 未満 または 絶対 1e-5 未満）。round が 3 以上。不成立は判定不能として記録する。
+5. 中断条件: ssh 不達・ps ゲートの発火・Spotlight が 20 分で収まらない・ビルド失敗・hard 条件の不成立・同じ日に測り終えられない。ps ゲートが発火したら他ジョブを止めず kill もせず、その run の数値は使わず中断記録だけ残し、同じ日に該当 run を全 round やり直す。別の日の値は混ぜず捨てる。推定値・合成値で穴を埋めない。kill してよいのは自分が起動したプロセスだけ。
+6. 結論の事前登録（§26.7 に書く内容）: 効果あり → E を残す根拠が実測で得られた。「効果なし」の判定は訂正する。効果なし・悪化 → 所有者の「戻さずに直す」判断は維持し、この issue では戻さず、戻すかどうかを所有者へ再提起する。判定不能 → 結論を出さず、理由と再測定の条件を書く。
+7. 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep・zgrep で 0 件を確かめる。
+8. 集計: scripts/bench/framework-compare/summarize_fix_c3_5024.py steps <root>。
+9. 範囲外: E を戻す変更・層 d・Metal System Trace・powermetrics・M5/M4 Max/CUDA・融合の通過回数を数える常設の計測コード。
+
+実施記録（測定後に追記する）:
