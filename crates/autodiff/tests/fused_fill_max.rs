@@ -440,3 +440,130 @@ fn create_graph_gradient_matches_non_fusing_bit_for_bit() {
     let base = create_graph_grad(Mode::NotFusing);
     assert_eq!(create_graph_grad(Mode::Fused), base);
 }
+
+/// view 入力の検証用。`build` が返す値の空いた view に `relu → masked_fill → amax` を掛ける。
+/// 戻り値は (出力, masked_fill 出力, 各リーフの勾配, 呼び出し回数)。
+type Built<'a> = (
+    fandhe_ai_autodiff::Var<'a>,
+    Vec<fandhe_ai_autodiff::Var<'a>>,
+);
+type ViewRun = (Vec<u32>, Vec<u32>, Vec<Vec<u32>>, [usize; 4]);
+
+fn run_view<F>(mode: Mode, mask: &Tensor<bool>, build: F) -> ViewRun
+where
+    F: for<'a> Fn(
+        &'a Tape,
+    ) -> (
+        fandhe_ai_autodiff::Var<'a>,
+        Vec<fandhe_ai_autodiff::Var<'a>>,
+    ),
+{
+    let (tape, counts) = setup(mode);
+    let (v, leaves) = build(&tape);
+    let f = v.relu().masked_fill(mask, -1.0e9).unwrap();
+    let a = f.amax(Some(2)).unwrap();
+    let seen = [
+        counts.entry.load(Ordering::SeqCst),
+        counts.relu.load(Ordering::SeqCst),
+        counts.masked_fill.load(Ordering::SeqCst),
+        counts.max.load(Ordering::SeqCst),
+    ];
+    let loss = a.sum(None).unwrap();
+    let grads = tape.backward(&loss).unwrap();
+    let gs = leaves
+        .iter()
+        .map(|l| {
+            bits(
+                grads
+                    .get(l)
+                    .unwrap()
+                    .unwrap()
+                    .contiguous()
+                    .as_slice()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    (
+        bits(a.to_tensor().contiguous().as_slice().unwrap()),
+        bits(f.to_tensor().contiguous().as_slice().unwrap()),
+        gs,
+        seen,
+    )
+}
+
+fn assert_view_same(a: &ViewRun, b: &ViewRun) {
+    assert_eq!(a.0, b.0);
+    assert_eq!(a.1, b.1);
+    assert_eq!(a.2, b.2);
+}
+
+#[test]
+fn reshape_view_input_is_fused_and_bit_exact() {
+    fn build<'a>(t: &'a Tape) -> Built<'a> {
+        let x = t.var(&Tensor::new(x_data(), &[2, 12]).unwrap());
+        (x.reshape(&[2, 3, 4]).unwrap(), vec![x])
+    }
+    let fused = run_view(Mode::Fused, &mask(), build);
+    assert_eq!(fused.3, [1, 0, 0, 0], "view 入力で融合が効いていない");
+    let base = run_view(Mode::NotFusing, &mask(), build);
+    assert_view_same(&fused, &base);
+}
+
+#[test]
+fn conv1d_output_input_is_fused_and_bit_exact() {
+    fn build<'a>(t: &'a Tape) -> Built<'a> {
+        let xd: Vec<f32> = (0..2 * 2 * 6)
+            .map(|i| ((i * 7 % 11) as f32) - 5.0)
+            .collect();
+        let wd: Vec<f32> = (0..3 * 2 * 3)
+            .map(|i| ((i * 5 % 7) as f32) * 0.25 - 0.75)
+            .collect();
+        let x = t.var(&Tensor::new(xd, &[2, 2, 6]).unwrap());
+        let w = t.var(&Tensor::new(wd, &[3, 2, 3]).unwrap());
+        let b = t.var(&Tensor::new(vec![0.1, -0.2, 0.3], &[3]).unwrap());
+        let y = x.conv1d(&w, Some(&b), 1, 1, 1, 1).unwrap();
+        (y, vec![x, w, b])
+    }
+    let m = {
+        Tensor::new(
+            vec![
+                false, false, true, false, false, true, false, true, true, true, false, false,
+            ],
+            &[2, 1, 6],
+        )
+        .unwrap()
+    };
+    let fused = run_view(Mode::Fused, &m, build);
+    assert_eq!(fused.3, [1, 0, 0, 0], "conv1d 出力で融合が効いていない");
+    let base = run_view(Mode::NotFusing, &m, build);
+    assert_view_same(&fused, &base);
+}
+
+#[test]
+fn non_contiguous_view_input_is_not_fused() {
+    fn build<'a>(t: &'a Tape) -> Built<'a> {
+        let x = t.var(&Tensor::new(x_data(), &[2, 4, 3]).unwrap());
+        (x.transpose(1, 2).unwrap(), vec![x])
+    }
+    let fused = run_view(Mode::Fused, &mask(), build);
+    assert_eq!(fused.3[0], 0);
+    assert_eq!(fused.3[2], 1, "non-contiguous は eager のはず");
+    let base = run_view(Mode::NotFusing, &mask(), build);
+    assert_view_same(&fused, &base);
+}
+
+#[test]
+fn view_input_with_non_fusing_backend_is_untouched() {
+    let (tape, counts) = setup(Mode::NotFusing);
+    let x = tape.var(&Tensor::new(x_data(), &[2, 12]).unwrap());
+    let f = x
+        .reshape(&[2, 3, 4])
+        .unwrap()
+        .relu()
+        .masked_fill(&mask(), -1.0e9)
+        .unwrap();
+    assert_eq!(counts.masked_fill.load(Ordering::SeqCst), 1);
+    let _ = f.amax(Some(2)).unwrap();
+    assert_eq!(counts.entry.load(Ordering::SeqCst), 0);
+}

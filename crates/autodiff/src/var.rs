@@ -4469,6 +4469,15 @@ impl<'t> Var<'t> {
 
         // 入力が値の空いた Relu で backend が融合対応なら、値の確定を最初の読み出しまで遅らせる
         // （`amax` が続けば 1 回の往復で流れる。条件は決定記録 §3 案 (a)）。
+        // 入力 `x` が値の空いた view（conv1d の戻り値等）なら、判定の前に実体化する。
+        {
+            let nodes = self.tape.nodes.borrow();
+            crate::fused_fill_max::materialize_view_input_for_fill(
+                &nodes,
+                self.tape.ops(),
+                self.id,
+            )?;
+        }
         if mask_f32.shape() == out_shape.as_slice() && {
             let nodes = self.tape.nodes.borrow();
             crate::fused_fill_max::can_defer_masked_fill(&nodes, self.tape.ops(), self.id)

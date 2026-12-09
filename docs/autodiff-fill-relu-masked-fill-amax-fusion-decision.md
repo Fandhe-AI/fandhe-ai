@@ -41,7 +41,7 @@
 - 遅延ノードの実体化 `materialize_deferred_masked_fill`（新設）: 入力を `materialize_fallible` で実体化 → 既存の `masked_fill_with_fallback` で値を作り自ノードの `OnceCell` へ `set`。non-fallible 側は失敗時にゼロ埋め＋`recompute_failed`（poison）の既存契約に揃える
 - 融合: 新規 `crates/autodiff/src/fused_fill_max.rs` の `materialize_input_and_try_fused_fill_max` が、条件を満たすとき `ops.run_relu_masked_fill_max(x, mask, value, dim)` を 1 回呼び、`(masked_fill の出力 y, max m)` を得て MaskedFill ノードに y を `set`、Amax の値に m を使う。契約外 shape は型付きエラー。`Unsupported`／`ShapeMismatch` は遅延ノードの通常実体化（従来と同じ relu → masked_fill → max の per-op 列）へ戻る
 - Relu ノードは空のまま残す（add 構成で中間 Relu が空のまま残るのと同じ）。Relu の VJP は x だけを読むので問題ない。`Var::value()` で後から読まれたら lazy 再計算で同じ値になる
-- 遅延させる条件: ① `BackendOps::fuses_relu_masked_fill_max()`（§6）が真 ② 入力ノードが値の空の `Op::Relu(x)` で x は実体化済み・f32・contiguous ③ mask 変換が成功し shape が入力と一致 ④ numel > 0。1 つでも外れたら現行の eager 経路（挙動不変）
+- 遅延させる条件: ① `BackendOps::fuses_relu_masked_fill_max()`（§6）が真 ② 入力ノードが値の空の `Op::Relu(x)` で、x が値の空いた view なら先に実体化し、実体化後に x が f32・contiguous ③ mask 変換が成功し shape が入力と一致 ④ numel > 0。1 つでも外れたら現行の eager 経路（挙動不変）
 
 ### 案 (b) `Op::MaskedFill` を遅延プランの葉（6 つ目の lazy elementwise 演算）にする
 
@@ -69,6 +69,7 @@
 - mask は f32 化済み（`!= 0.0` で選択）で x と同形（stride 0 の broadcast view 可）。初版は per-op と同様にホスト側で `contiguous()` に展開して upload する（バイト数も per-op と同じ。コンパクトな [N,1,T] のままカーネルで broadcast する最適化は、測って必要になったら別 issue）
 - fill 値は任意の f32（C3 は `-1e9`）。カーネルは値をそのまま書くだけで有限性を仮定しない
 - 対象は `amax` のみ。`amin`・`Var::max` は #5010 の範囲外（同じ入口関数で足せるが別 issue）
+- x が view（reshape 等）の場合は対象（実体化後に contiguous のとき）。transpose など non-contiguous になる view は従来経路
 - 対象外（Relu 以外の入力、入力が lazy 連鎖、非 contiguous、非 f32、`dim: None`）は融合せず従来経路
 
 ## 6. 後続 2 件の作業内容
@@ -96,3 +97,7 @@
 - 未確認: `Var::value()` を融合の前に読むコード（hooks・利用者）では遅延が解除されて融合しない（従来経路と bit 一致）。融合の命中率は #5010 の実機テストで確認する
 - checkpoint 区間をまたぐと融合のために `x` を再計算して値が残り、checkpoint の省メモリの利得が消える（値は正しい。挙動は変えない）
 - スコープ外（必要になった時点で `out-of-scope-tracking.md` に従い issue で追跡）: `Var::max`／`amin` への展開、mask のコンパクト broadcast カーネル、効果測定（#5012）
+
+## 8. view 入力の実体化（#5022）
+
+conv1d の戻り値は `reshape` の view で、値が空のまま relu に渡るため遅延判定（x の値が必要）が外れ、融合が通っていなかった。`Var::masked_fill` が判定の前に `materialize_view_input_for_fill` で x を実体化する。view の実体化はコピーなしの別解釈で、融合しない場合の追加コストはほぼ無い。`fuses_relu_masked_fill_max` が偽の backend（CPU・CUDA・ROCm）では何もしない。
