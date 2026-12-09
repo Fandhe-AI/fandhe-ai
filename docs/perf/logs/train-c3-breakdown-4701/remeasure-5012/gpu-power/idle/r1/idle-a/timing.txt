@@ -1,0 +1,8 @@
+cond=idle label=idle-a steps_add=3200 steps_fill=3200
+load_pre={ 1.33 1.61 1.93 }
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+pm_start=2026-12-09T06:08:51.742Z
+pm_end=2026-12-09T06:09:56.897Z pm_rc=0
+load_post={ 1.41 1.58 1.90 }

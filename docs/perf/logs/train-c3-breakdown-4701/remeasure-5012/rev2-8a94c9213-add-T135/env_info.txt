@@ -1,0 +1,5 @@
+chip=Apple M4
+ProductName:		macOS ProductVersion:		27.0.1 BuildVersion:		26A434 
+rev=rev2-8a94c9213-add
+2026-12-09T05:26:59Z
+mask_mode=add

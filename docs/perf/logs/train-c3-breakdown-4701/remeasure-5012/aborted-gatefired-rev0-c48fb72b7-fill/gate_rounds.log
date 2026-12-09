@@ -1,0 +1,144 @@
+== round1 pre 2026-12-09T05:58:52Z load={ 1.49 1.80 2.22 } window=30s
+  596   3.6 /usr/sbin/bluetoothd
+ 1013   3.3 /usr/libexec/sharingd
+  603   2.1 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+ 1035   1.9 /usr/libexec/nearbyd
+  958   1.8 /usr/libexec/rapportd
+ 1294   1.1 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  829   1.0 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+  606   0.6 /usr/sbin/cfprefsd
+  532   0.3 /usr/libexec/logd
+88326   0.1 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+ 1611   0.1 /Applications/Parsec.app/Contents/MacOS/parsecd
+  654   0.1 /usr/sbin/mDNSResponder
+other 828 0.33% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 829 0.33% /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+other 1611 0.67% /Applications/Parsec.app/Contents/MacOS/parsecd
+other 1641 0.17% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 1645 0.10% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+other 49965 0.50% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 50050 0.10% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper (Renderer).app/Contents/MacOS/Docker Desktop Helper (Renderer)
+other 88311 0.07% /opt/homebrew/bin/limactl
+other 88326 0.33% /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+gate ok
+== round1 post 2026-12-09T05:59:34Z load={ 1.80 1.87 2.23 } window=30s
+  584   3.1 /usr/libexec/dasd
+  596   1.4 /usr/sbin/bluetoothd
+  603   1.2 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  829   0.8 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+ 1013   0.7 /usr/libexec/sharingd
+  606   0.7 /usr/sbin/cfprefsd
+ 1294   0.6 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+ 1035   0.6 /usr/libexec/nearbyd
+  958   0.6 /usr/libexec/rapportd
+  741   0.6 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+ 1645   0.3 /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+  796   0.3 /usr/libexec/wifip2pd
+other 828 0.33% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 1611 0.67% /Applications/Parsec.app/Contents/MacOS/parsecd
+other 1641 0.17% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 1645 0.10% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+other 49946 0.07% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 49965 0.27% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 49966 0.07% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 50050 0.10% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper (Renderer).app/Contents/MacOS/Docker Desktop Helper (Renderer)
+other 88326 0.67% /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+gate ok
+== round2 pre 2026-12-09T06:00:04Z load={ 1.59 1.82 2.20 } window=30s
+88326   2.0 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+ 1013   1.9 /usr/libexec/sharingd
+  596   1.8 /usr/sbin/bluetoothd
+ 1035   0.9 /usr/libexec/nearbyd
+  958   0.9 /usr/libexec/rapportd
+  829   0.6 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+  603   0.5 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+ 1294   0.4 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+ 1645   0.2 /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+ 1611   0.2 /Applications/Parsec.app/Contents/MacOS/parsecd
+    1   0.1 /sbin/launchd
+99149   0.0 /System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService
+other 829 0.33% /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+other 1611 0.67% /Applications/Parsec.app/Contents/MacOS/parsecd
+other 1641 0.17% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 1645 0.13% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+other 49965 0.17% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 50001 0.07% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/MacOS/Docker Desktop
+other 50050 0.10% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper (Renderer).app/Contents/MacOS/Docker Desktop Helper (Renderer)
+other 88326 0.67% /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+gate ok
+== round2 post 2026-12-09T06:00:46Z load={ 1.84 1.88 2.20 } window=30s
+88326   1.5 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+ 1013   1.0 /usr/libexec/sharingd
+  596   1.0 /usr/sbin/bluetoothd
+  958   0.6 /usr/libexec/rapportd
+  829   0.6 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+ 1035   0.5 /usr/libexec/nearbyd
+  603   0.5 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+ 1294   0.4 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  608   0.4 /usr/libexec/runningboardd
+ 1645   0.3 /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+  741   0.3 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+ 1611   0.2 /Applications/Parsec.app/Contents/MacOS/parsecd
+other 828 0.33% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 829 0.33% /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+other 1611 0.67% /Applications/Parsec.app/Contents/MacOS/parsecd
+other 1641 0.17% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 1645 0.13% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+other 49965 0.60% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 50001 0.07% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/MacOS/Docker Desktop
+other 50050 0.10% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper (Renderer).app/Contents/MacOS/Docker Desktop Helper (Renderer)
+other 80188 0.07% (Karabiner-Elemen)
+other 88311 0.07% /opt/homebrew/bin/limactl
+other 88326 0.67% /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+gate ok
+== round3 pre 2026-12-09T06:01:16Z load={ 1.69 1.84 2.18 } window=30s
+  606   3.9 /usr/sbin/cfprefsd
+  596   3.8 /usr/sbin/bluetoothd
+ 1013   0.8 /usr/libexec/sharingd
+88326   0.7 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+ 1003   0.7 /usr/libexec/searchpartyuseragent
+  670   0.7 /usr/libexec/airportd
+  603   0.7 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+ 1294   0.6 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  958   0.6 /usr/libexec/rapportd
+  829   0.6 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+48686   0.4 /usr/libexec/PerfPowerServices
+  936   0.4 /System/Library/CoreServices/audioaccessoryd
+other 828 0.33% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 829 0.33% /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+other 1611 0.67% /Applications/Parsec.app/Contents/MacOS/parsecd
+other 1641 0.17% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 1645 0.13% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+other 49965 0.20% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 49966 0.10% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 49999 0.07% /Applications/Docker.app/Contents/MacOS/com.docker.build
+other 50001 0.07% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/MacOS/Docker Desktop
+other 50050 0.07% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper (Renderer).app/Contents/MacOS/Docker Desktop Helper (Renderer)
+other 88326 0.67% /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+gate ok
+== round3 post 2026-12-09T06:01:58Z load={ 1.75 1.87 2.17 } window=30s
+  670   1.4 /usr/libexec/airportd
+  741   1.0 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  573   1.0 /usr/libexec/opendirectoryd
+80366   0.7 bash
+88326   0.6 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+ 1294   0.6 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+ 1013   0.6 /usr/libexec/sharingd
+  962   0.4 /System/Library/CoreServices/WiFiAgent.app/Contents/MacOS/WiFiAgent
+  829   0.4 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+  603   0.4 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  596   0.4 /usr/sbin/bluetoothd
+  654   0.3 /usr/sbin/mDNSResponder
+other 828 0.33% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 1611 0.67% /Applications/Parsec.app/Contents/MacOS/parsecd
+other 1641 0.13% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+other 1645 0.13% /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Console-User-Server.app/Contents/MacOS/Karabiner-Console-User-Server
+other 49946 0.10% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 49965 4.70% /Applications/Docker.app/Contents/MacOS/com.docker.backend
+other 50001 0.10% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/MacOS/Docker Desktop
+other 50044 0.13% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper.app/Contents/MacOS/Docker Desktop Helper
+other 50050 0.17% /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper (Renderer).app/Contents/MacOS/Docker Desktop Helper (Renderer)
+other 80414 0.37% /Applications/Docker.app/Contents/MacOS/com.docker.virtualization
+STOP 80421 12.70% /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+other 88326 0.67% /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+STOP: other job

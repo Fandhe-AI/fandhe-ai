@@ -41,3 +41,9 @@
 10. 範囲外: 効果なしの候補を戻す変更（所有者への論点として §26 に書くだけ）・層 d・Metal System Trace・M5/M4 Max/CUDA・CI への test 組み込み。
 
 実施記録（測定後に追記する）:
+- 2026-12-09 05:08〜06:34 UTC に Mac mini（Apple M4・macOS 27.0.1）で実施。規則（上）はコミット 2012a5487 で固定し、測定後に変えていない。
+- 転送: 4 つの sha の git archive と、2012a5487 の scripts/bench/framework-compare/ を使った。各 sha は別々の target ディレクトリで release build（共有 target では同一バイナリになったため作り直し、4 つのバイナリの sha256 が互いに異なることを確認）。powermetrics の必須引数のため (3) で cmdbuf_fixed_cost も build（c3 の条件では使わない）。
+- 手順からの差分: rev0 fill の 1 回目が round 3 の後の ps ゲートで中断した（他ジョブ＝Docker の仮想マシンの起動が 12.7% CPU）。中断条件に従い 1 回目の数値は使わず、同じ日に rev0 fill を全 round やり直した（再開 driver は Spotlight 待ちを省略。直前に収まっていたため）。1 回目の生ログは aborted-gatefired-rev0-c48fb72b7-fill/、driver は driver-1.log。計測順は rev0 fill が最後に来る ABBA から外れた（時間的に後ろへずれた）。
+- idle の記録は r1 で 2 回（idle-a・idle-b）、r2 で 1 回（idle-a）。powermetrics の負荷の step 数は add・fill とも 3200（(0)・(3) 共通）。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスの grep（gz は zgrep）が取り込み前後とも 0 件。
+- 集計は summarize_candidates_c3_5012.py（steps／power）と summarize_gpu_power_c3_5000.py。結果は summary.txt・gpu-power/ 配下。

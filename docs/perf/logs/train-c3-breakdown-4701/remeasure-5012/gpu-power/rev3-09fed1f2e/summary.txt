@@ -1,0 +1,40 @@
+# 単位: % は壁時計に対する時間加重平均、mean_freq は active 時間で重み付けた平均周波数、low_share は active 時間に占める最低周波数の割合、power は時間加重平均（mW）。
+# 主の集計は先頭 50 サンプルを除く 550 サンプル（main）。all は全 600。
+
+## 記録ごと（round/label cond）
+r1/c3-add c3-add
+  main: idle=2.40% active=97.60% freq_sum=97.74% mean_freq=1572MHz low_share=0.4% power=8056.7mW busy_samples=550/550 mismatch=0 sec=57.06
+  all : idle=2.41% active=97.59% freq_sum=97.73% mean_freq=1572MHz low_share=0.5% power=8037.7mW busy_samples=600/600 mismatch=0 sec=62.24
+  load: step_us_median=27900.1 steps=3200
+  active の周波数別の割合 (main): 338:0.4% 1578:99.6%
+  SW requested state の割合 (main): P9:0.1% P10:99.9%
+r1/c3-fill c3-fill
+  main: idle=3.52% active=96.48% freq_sum=96.47% mean_freq=1568MHz low_share=0.8% power=6246.5mW busy_samples=550/550 mismatch=0 sec=57.08
+  all : idle=3.51% active=96.49% freq_sum=96.48% mean_freq=1567MHz low_share=0.8% power=6241.7mW busy_samples=600/600 mismatch=1 sec=62.27
+  load: step_us_median=30793.3 steps=3200
+  active の周波数別の割合 (main): 338:0.8% 1578:99.2%
+  SW requested state の割合 (main): P9:0.1% P10:99.9%
+r2/c3-add c3-add
+  main: idle=2.47% active=97.53% freq_sum=97.71% mean_freq=1572MHz low_share=0.5% power=8175.1mW busy_samples=550/550 mismatch=0 sec=57.05
+  all : idle=2.47% active=97.53% freq_sum=97.70% mean_freq=1571MHz low_share=0.5% power=8148.0mW busy_samples=600/600 mismatch=0 sec=62.24
+  load: step_us_median=27897.3 steps=3200
+  active の周波数別の割合 (main): 338:0.5% 1578:99.5%
+  SW requested state の割合 (main): P10:100.0%
+r2/c3-fill c3-fill
+  main: idle=3.55% active=96.45% freq_sum=96.39% mean_freq=1568MHz low_share=0.8% power=6258.8mW busy_samples=550/550 mismatch=0 sec=57.08
+  all : idle=3.54% active=96.46% freq_sum=96.41% mean_freq=1567MHz low_share=0.8% power=6241.7mW busy_samples=600/600 mismatch=0 sec=62.26
+  load: step_us_median=30761.8 steps=3200
+  active の周波数別の割合 (main): 338:0.8% 1578:99.2%
+  SW requested state の割合 (main): P9:0.1% P10:99.9%
+
+## 条件ごと（main。記録順に並べ、S は記録間の最大 - 最小）
+idle: 記録なし
+c3-add: idle=2.40/2.47 S=0.06 active=97.60/97.53 S=0.06 mean_freq=1572/1572 S=0 low_share=0.4/0.5 S=0.0 power=8056.7/8175.1 S=118.4
+c3-fill: idle=3.52/3.55 S=0.03 active=96.48/96.45 S=0.03 mean_freq=1568/1568 S=0 low_share=0.8/0.8 S=0.0 power=6246.5/6258.8 S=12.3
+burst-small-k16: 記録なし
+sync-small-g1000: 記録なし
+sync-small-g5000: 記録なし
+
+## 候補 (1) の判定: 判定不能
+- sync-small-g1000 が r1・r2 に 1 記録ずつ揃っていない
+- 100 ms 集計のため、cb ごとの 0.3 ms の跳ねは直接とらえられない（状態の分布からの間接的な証拠）。

@@ -1,0 +1,10 @@
+cond=c3-add label=c3-add steps_add=3200 steps_fill=3200
+load_pre={ 1.36 1.49 1.79 }
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+pm_start=2026-12-09T06:13:18.963Z
+load_start=2026-12-09T06:13:18.973Z
+pm_end=2026-12-09T06:14:21.342Z pm_rc=0
+load_end=2026-12-09T06:14:48.608Z load_rc=0 load_alive_at_pm_end=1
+load_post={ 1.66 1.52 1.76 }

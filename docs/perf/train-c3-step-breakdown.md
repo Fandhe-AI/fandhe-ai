@@ -1187,9 +1187,90 @@ B arm の step 合計（ms／step。run 間の中央値）。固定費で説明�
   - 保留中の行き先へ別経路の寄与が来るときは、先に読み戻して加算順（f32 の結合順）を保つ。
   - hook・checkpoint・resident resolver がある走査、能力ゲートが false のバックエンドは遅らせない。
 - 検証: `crates/backend-cpu/tests/conv_backward_defer.rs`（`download_many` 回数 3 → 1・全 Var の bit 一致）。Metal 実機は `crates/facade/tests/metal_conv_backward_defer_real_device.rs`（`#[ignore]`）。
-- step 時間の測り直しは Phase 2（#5012）で行う。
+- step 時間の測り直しは Phase 2（#5012）で行い、結果は §26 に記録した。
 - D2（#5007）: 積む段のたびに `BackendOps::submit_device_work`（待たずに commit。既定 no-op）を呼ぶ。読み戻しの位置・加算順は変えず、次の分岐のホスト VJP・upload と GPU 実行を重ねる狙い。
   - 置き場所は `BackendOps`（`synchronize_device` の隣）。`MemoryOps` へ置くと `PooledMemory` などのパススルーの転送漏れで既定 no-op に黙って落ちる。no-op でも後続の同期が commit と完了待ちを行うため正しさは不変。
   - 次の分岐の upload（`new_with_data`）はキューにも `synchronize` にも触れず待たない（コードの読み。実機の待ち回数は未検証）。
   - 寿命: encode 時の `in_flight` retain と `defer_pool_return`（committed を in_flight と判定）により、commit 済みで未完了の cb があってもバッファは返却されない。
-  - 検証: CPU の計数テスト（`conv_backward_defer.rs`。呼び出し 3 回・遅延 off は 0 回）。Metal は `context.rs` の `commit_open_batch_commits_without_waiting`（実機・`#[ignore]`）。効果の実測は #5012。
+  - 検証: CPU の計数テスト（`conv_backward_defer.rs`。呼び出し 3 回・遅延 off は 0 回）。Metal は `context.rs` の `commit_open_batch_commits_without_waiting`（実機・`#[ignore]`）。効果の実測は #5012（§26）。
+
+## 26. 候補 D・E の効果の測り直し（#5012）
+
+§24.6 の見込み（推定）に対し、Phase 1 の実装（#5016・#5017・#5018）を同じ日に Mac mini で測り直した。**§24.1〜§24.9 と違い、これは新しい計測である。** issue 本文は「§25 に記録」だが、§25 は #5006・#5007 の実装メモが使っているため、最終節の次の番号の §26 とした。
+
+- 条件: Apple M4（Mac mini・macOS 27.0.1）・2026-12-09 05:08〜06:34 UTC（同じ暦日の連続した作業）・T=135・batch 64・層 0・5 round・warmup 10・計測 60 step・Metal と CPU（対照）・マスク add と fill。
+- 4 つのコミット（`origin/main` の最初の親を辿って確定）:
+
+| 記号 | sha | 内容 |
+| --- | --- | --- |
+| (0) | `c48fb72b7` | Phase 1 の最初のマージの親（D・E なし） |
+| (1) | `41b1525e3` | D1（#5016） |
+| (2) | `8a94c9213` | D2（#5017） |
+| (3) | `09fed1f2e` | E の配線（#5018） |
+
+- (0)→(1) には D1 のほかに挙動を変えない 3 件（決定記録・E の融合カーネル #5015〈この時点で配線なし〉・積む段と読み戻す段の分離 #5014）が入る。(1)−(0) はそれらを含む。
+- 測定器・スクリプトは 4 つとも同じ。手順・閾値・判定規則は計測前に `remeasure-5012/PROCEDURE.txt` へ固定した（コミット `2012a5487`）。
+- 出典: `docs/perf/logs/train-c3-breakdown-4701/remeasure-5012/`（`summary.txt`・`rev*-T135/`・`gpu-power/`）。集計は `scripts/bench/framework-compare/summarize_candidates_c3_5012.py`。
+- hard 条件（all_finite・pad_row_zero・loss_first の rev 間一致・round >= 3）は全 device・mode で成立した。
+
+### 26.1 層 0 の step 時間（ms。5 round の中央値、括弧は min–max）
+
+| device | mode | (0) | (1) | (2) | (3) |
+| --- | --- | --- | --- | --- | --- |
+| Metal | add | 31.793（31.756–31.862） | 30.982（30.955–31.055） | 28.070（28.014–28.102） | 28.074（28.001–28.139） |
+| Metal | fill | 35.958（35.584–36.054） | 34.760（34.718–34.782） | 31.023（30.930–31.157） | 31.053（30.998–31.095） |
+| CPU | add | 27.734（27.663–27.823） | 27.733（27.602–27.788） | 27.734（27.686–28.003） | 27.758（27.712–27.762） |
+| CPU | fill | 31.561（31.521–31.712） | 31.426（31.234–31.566） | 31.834（31.692–31.883） | 32.963（31.738–33.152） |
+
+出典: `remeasure-5012/summary.txt`。
+
+### 26.2 候補ごとの寄与と判定（Metal・層 0。Δ = 前 − 後、正なら短縮）
+
+| 候補 | mode | 見込み（§24.6・推定） | 実測 Δ ms | S_pair ms | 閾値 T ms | 判定 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D1（(1)−(0)） | add | 1.5〜1.6 | +0.810 | 0.106 | 0.75 | 効果あり |
+| D1 | fill | 1.5〜2.1 | +1.198 | 0.469 | 0.75 | 効果あり |
+| D2（(2)−(1)） | add | 上限 +3.2 | +2.912 | 0.099 | 0.50 | 効果あり |
+| D2 | fill | 上限 +4.1 | +3.736 | 0.227 | 0.50 | 効果あり |
+| E（(3)−(2)） | add | 0（対照） | −0.004 | 0.138 | 判定しない | 対照（|Δ| < S_pair） |
+| E | fill | 1.9〜2.9 | −0.029 | 0.227 | 0.95 | 効果なし |
+
+- 総合判定: **D1 は効果あり、D2 は効果あり、E は効果なし。**
+- D1 は mode 両方で閾値を超えたが、見込みの下限（1.5 ms）は下回った（add 0.81・fill 1.20）。(1)−(0) には挙動を変えない 3 件も含まれる。
+- D2 の実測は見込みの上限（add 3.2・fill 4.1）の約 91%（add）・91%（fill）で、上限に近い。D1 と D2 の合計は add 3.72 ms・fill 4.93 ms で、§24.6 の D の合計の上限（約 4.9／約 6.2）の内側。
+- E は fill で Δ が S_pair の範囲に収まり、見込み（1.9〜2.9 ms）が出なかった。add の対照は S_pair 以内でドリフトは見えない。
+- 参考（判定に使わない）: 層 a の `fwd_relu_mask_max`（fill）は (2) 7.47 ms → (3) 4.16 ms と 3.3 ms 縮む（add は 5.01 → 5.03 で不変）。層 a は区間ごとに区切って測る構成で、層 0 の step には反映されていない。この食い違いの原因は未確認（出典: `remeasure-5012/rev{2,3}-*-fill-T135/r*_metal_a.jsonl` の `sections_us_median` の 5 round の中央値）。
+
+### 26.3 CPU の対照
+
+CPU は 3 候補とも経路が変わらない見込みで、add の Δ は 3 区間とも 0.03 ms 以内（S_pair 以内）。fill は D2 の区間（(1)→(2)）に −0.408 ms（S_pair 0.332）の増加が出て、「ドリフトの疑い」の注記が付く。(2)→(3) は −1.129 ms だが round のばらつきが大きく（(3) の範囲 31.74〜33.15）S_pair（1.414）以内。Metal の fill の判定（D2 の +3.736 ms）に比べて CPU のずれは 1/9 以下で、判定は変えない。
+
+### 26.4 GPU の idle residency（powermetrics・(0) と (3)）
+
+- 条件・算出は §24.10 と同じ（550 サンプルの時間加重平均）。負荷は c3 の step 3200 を (0)・(3) で固定。2 round。
+- 出典: `remeasure-5012/gpu-power/summary-compare.txt`・`gpu-power/rev0-c48fb72b7/summary.txt`・`gpu-power/rev3-09fed1f2e/summary.txt`・`gpu-power/idle/summary.txt`。
+
+| 条件 | rev | idle residency %（r1／r2） | step ms（r1／r2） | step あたり idle ms（r1／r2） |
+| --- | --- | --- | --- | --- |
+| c3-add | (0) | 2.53／2.53 | 31.51／31.56 | 0.80／0.80 |
+| c3-add | (3) | 2.40／2.47 | 27.90／27.90 | 0.67／0.69 |
+| c3-fill | (0) | 5.92／5.87 | 35.55／35.49 | 2.11／2.08 |
+| c3-fill | (3) | 3.52／3.55 | 30.79／30.76 | 1.09／1.09 |
+
+- 判定（S = max(|(0) の r1−r2|, |(3) の r1−r2|)）: add は (0)−(3) = +0.13・+0.07、S = 0.06 で「減った」（ただし 2 round 目は S を 0.01 超えただけ）。fill は +2.40・+2.32、S = 0.05 で「減った」。
+- この比較は (0) と (3) の全体で、D1・D2・E の寄与は分けられない。fill の step あたり idle は 2.1 → 1.1 ms（約 1 ms 減）、add は 0.80 → 0.68 ms（約 0.12 ms 減）。step 時間の短縮（add 3.72 ms・fill 4.93 ms）に比べて idle の減りは小さい。
+- 100 ms 集計のため、cb ごとの空きは直接とらえられない（§24.10 と同じ）。
+
+### 26.5 効果なしの候補（所有者への論点）
+
+- E（fill の relu → masked_fill → amax の融合・#5009・#5010）は、層 0 の step 時間で効果が見えなかった。**戻すかどうかを所有者に判断してほしい。この issue では戻す変更をしていない。**
+  - 残す場合の根拠: 層 a の `fwd_relu_mask_max` は 3.3 ms 縮み、設計上は fill の cb が 22 → 16 に減る（§24.6）。融合の効果が step に現れない原因は未確認。
+  - 戻す場合の根拠: 見込みの 1.9〜2.9 ms が出ていない。コードとテストが増えた分の保守コストが残る。
+  - 先に確かめる案: 層 d（`backward_breakdown`）や Metal System Trace で、E の後も fill の周期のどこで待っているかを確かめる（この issue の範囲外）。
+- 悪化した候補はない。
+
+### 26.6 制約と手順上の差
+
+- 機体は Mac mini（M4）1 台・1 日・5 round（powermetrics は各条件 2 round）。M5・M4 Max・CUDA は測っていない。
+- 手順上の差: rev0 fill の 1 回目は、round 3 の後の ps ゲートが他ジョブ（Docker の仮想マシンの起動。自分の負荷ではない）で発火したため中断し、その数値は使っていない。同じ日に rev0 fill だけを全 round やり直し、続けて powermetrics を取った。1 回目の生ログは `remeasure-5012/aborted-gatefired-rev0-c48fb72b7-fill/`、1 回目の driver のログは `driver-1.log`。再実行により rev0 fill は ABBA の順序（rev0 add を最初・rev0 fill を最後）から外れ、rev0 fill の中央値は他の 3 つより時間的に後ろにずれた。
+- 閾値 T は PROCEDURE.txt で計測前に固定した（D2 は見込みが上限しかないため固定値）。

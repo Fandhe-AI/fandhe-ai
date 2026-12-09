@@ -1,0 +1,31 @@
+# 単位: % は壁時計に対する時間加重平均、mean_freq は active 時間で重み付けた平均周波数、low_share は active 時間に占める最低周波数の割合、power は時間加重平均（mW）。
+# 主の集計は先頭 50 サンプルを除く 550 サンプル（main）。all は全 600。
+
+## 記録ごと（round/label cond）
+r1/idle-a idle
+  main: idle=99.36% active=0.64% freq_sum=0.64% mean_freq=802MHz low_share=11.5% power=1.0mW busy_samples=87/550 mismatch=0 sec=59.59
+  all : idle=99.39% active=0.61% freq_sum=0.61% mean_freq=800MHz low_share=11.3% power=0.9mW busy_samples=93/600 mismatch=0 sec=64.99
+  active の周波数別の割合 (main): 338:11.5% 796:68.3% 928:4.8% 1056:4.7% 1170:10.7%
+  SW requested state の割合 (main): P3:88.8% P4:2.8% P5:4.2% P6:3.7% P7:0.5%
+r1/idle-b idle
+  main: idle=99.51% active=0.49% freq_sum=0.49% mean_freq=804MHz low_share=11.4% power=0.8mW busy_samples=80/550 mismatch=0 sec=59.60
+  all : idle=99.53% active=0.47% freq_sum=0.47% mean_freq=802MHz low_share=11.3% power=0.8mW busy_samples=85/600 mismatch=0 sec=65.00
+  active の周波数別の割合 (main): 338:11.4% 796:68.6% 928:4.1% 1056:4.7% 1170:10.5% 1278:0.7%
+  SW requested state の割合 (main): P3:88.5% P4:2.9% P5:3.9% P6:4.1% P7:0.6%
+r2/idle-a idle
+  main: idle=99.50% active=0.50% freq_sum=0.50% mean_freq=797MHz low_share=11.5% power=0.9mW busy_samples=81/550 mismatch=0 sec=59.55
+  all : idle=99.52% active=0.48% freq_sum=0.47% mean_freq=796MHz low_share=11.4% power=0.8mW busy_samples=86/600 mismatch=0 sec=64.96
+  active の周波数別の割合 (main): 338:11.5% 796:69.8% 928:3.7% 1056:6.0% 1170:8.8% 1278:0.2%
+  SW requested state の割合 (main): P3:90.2% P4:2.2% P5:3.8% P6:3.6% P7:0.2%
+
+## 条件ごと（main。記録順に並べ、S は記録間の最大 - 最小）
+idle: idle=99.36/99.51/99.50 S=0.15 active=0.64/0.49/0.50 S=0.15 mean_freq=802/804/797 S=7 low_share=11.5/11.4/11.5 S=0.1 power=1.0/0.8/0.9 S=0.1
+c3-add: 記録なし
+c3-fill: 記録なし
+burst-small-k16: 記録なし
+sync-small-g1000: 記録なし
+sync-small-g5000: 記録なし
+
+## 候補 (1) の判定: 判定不能
+- sync-small-g1000 が r1・r2 に 1 記録ずつ揃っていない
+- 100 ms 集計のため、cb ごとの 0.3 ms の跳ねは直接とらえられない（状態の分布からの間接的な証拠）。
