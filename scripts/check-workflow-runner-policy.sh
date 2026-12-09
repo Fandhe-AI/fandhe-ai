@@ -2,7 +2,8 @@
 #
 # self-hosted runner の逆戻り防止を fail-closed で検査する呼び出し面（イシュー #472）。
 # `.github/workflows/` の全ジョブは runs-on: ubuntu-latest が前提
-# （.claude/rules/ci.md「runner（GitHub ホステッド既定）」節）で、self-hosted の再導入を
+# （.claude/rules/ci.md「runner（GitHub ホステッド既定）」節。ai-review wrapper の gate /
+# preflight / post_feedback だけは `gha-light-public` 可）で、self-hosted の再導入を
 # 機械的に検知する。契約検査パターン（scripts/check-forbidden-deps.sh と同じ: 単一ソースの
 # スクリプト + scripts/testdata/ fixture + self-test + ci.yml ジョブと Makefile の共用）に従う。
 #
@@ -15,8 +16,10 @@
 # 「ubuntu-latest 標準搭載」前提は fail-closed の趣旨に反する）。
 # 検査方針（許容形リスト = 標準 GitHub ホステッドランナーの安定ラベルの明示 allowlist
 # 〈ALLOWED_RUNNER_VALUES。`-latest` ラベルとバージョン固定ラベルの固定集合〉との完全一致・
-# runs-on / runner-label / runner / post-feedback-runner / post-feedback-runner-label を対象・
-# ai-review の例外の扱い）の詳細は .py 冒頭を参照。
+# runs-on / runner-label / runner / post-feedback-runner / post-feedback-runner-label /
+# gate-runner を対象・ai-review の例外の扱い・`.github/workflows/ai-review.yml` の
+# post-feedback-runner / gate-runner に限る `gha-light-public` の許可〈承認済み 2026-12-09〉）の詳細は
+# .py 冒頭を参照。
 #
 # 呼び出し元:
 #   - .github/workflows/ci.yml の runner-policy ジョブ（self-test → check の順で呼ぶ）
@@ -64,6 +67,8 @@ self_test() {
   # 兼ねる）。
   local clean_fixtures=(
     "${testdata}/workflow-runner-clean.yml"
+    # ai-review wrapper の post-feedback-runner / gate-runner に限る gha-light-public
+    "${testdata}/runner-light-public/ok/.github/workflows/ai-review.yml"
   )
   # ネガティブ fixture: いずれも fail すること。素直な違反（forbidden）・許容形外
   # （unknown: larger runner・ブロックシーケンス・式展開）に加え、YAML 表記トリックによる
@@ -80,6 +85,16 @@ self_test() {
     "${testdata}/workflow-runner-trick-duplicate-flow-key.yml"
     "${testdata}/workflow-runner-trick-duplicate-quoted-key.yml"
     "${testdata}/workflow-runner-invalid.yml"
+    # gha-light-public（ai-review wrapper の gate / preflight / post_feedback 用。承認済み
+    # 2026-12-09）は .github/workflows/ai-review.yml の post-feedback-runner と gate-runner の
+    # 完全一致だけが許容形。それ以外のキー・値・ファイル・パスはすべて違反（fail-closed）。
+    "${testdata}/workflow-runner-light-public-other-file.yml"
+    "${testdata}/runner-light-public/not-workflows-dir/ai-review.yml"
+    "${testdata}/runner-light-public/runs-on/.github/workflows/ai-review.yml"
+    "${testdata}/runner-light-public/runner/.github/workflows/ai-review.yml"
+    "${testdata}/runner-light-public/runner-label/.github/workflows/ai-review.yml"
+    "${testdata}/runner-light-public/post-feedback-label/.github/workflows/ai-review.yml"
+    "${testdata}/runner-light-public/gate-runner-bad-value/.github/workflows/ai-review.yml"
   )
   local failed=0
   local f
@@ -93,19 +108,19 @@ self_test() {
 
   for f in "${clean_fixtures[@]}"; do
     if python3 "${CHECKER}" check-file "${f}" >/dev/null; then
-      echo "self-test OK: $(basename "${f}") は pass する"
+      echo "self-test OK: ${f#"${testdata}"/} は pass する"
     else
-      echo "self-test NG: $(basename "${f}") が誤って fail した（検査ロジックが誤検出している）" >&2
+      echo "self-test NG: ${f#"${testdata}"/} が誤って fail した（検査ロジックが誤検出している）" >&2
       failed=1
     fi
   done
 
   for f in "${violation_fixtures[@]}"; do
     if python3 "${CHECKER}" check-file "${f}" >/dev/null 2>&1; then
-      echo "self-test NG: $(basename "${f}") が誤って pass した（検査ロジックが退行している）" >&2
+      echo "self-test NG: ${f#"${testdata}"/} が誤って pass した（検査ロジックが退行している）" >&2
       failed=1
     else
-      echo "self-test OK: $(basename "${f}") は fail する"
+      echo "self-test OK: ${f#"${testdata}"/} は fail する"
     fi
   done
 

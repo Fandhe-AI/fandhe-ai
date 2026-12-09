@@ -36,6 +36,11 @@ jobs:
     post-feedback-runner: ubuntu-latest
     timeout-minutes: 5
 
+  # ai-review の集約ジョブ入力 `gate-runner`（RUNNER_KEYS 追加分）も許容形なら pass する。
+  ai-review-gate-runner:
+    gate-runner: ubuntu-latest
+    timeout-minutes: 5
+
   # 引用キー・コロン前空白は YAML デコード後は同じ mapping key `runs-on` に正規化
   # される（イシュー #472 P1 codex-review 指摘）。値が ubuntu-latest 完全一致で
   # あればこれらの表記でも pass することを検証する。
