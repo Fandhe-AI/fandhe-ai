@@ -5,7 +5,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use fandhe_ai_autodiff::Tape;
 use fandhe_ai_tensor_core::{BackendError, BackendOps, Device, Tensor};
@@ -26,6 +26,8 @@ struct Counts {
     relu: AtomicUsize,
     masked_fill: AtomicUsize,
     max: AtomicUsize,
+    /// 真のとき `gemm` が失敗する（checkpoint 解放済みノードの再計算失敗の再現用）。
+    fail_gemm: AtomicBool,
 }
 
 struct MockOps {
@@ -52,6 +54,9 @@ impl BackendOps for MockOps {
         Device::Cpu
     }
     fn gemm(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        if self.counts.fail_gemm.load(Ordering::SeqCst) {
+            return Err(BackendError::KernelLaunchFailed("mock gemm failure".into()));
+        }
         self.inner.gemm(a, b)
     }
     fn add(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
@@ -302,4 +307,136 @@ fn non_unsupported_error_propagates() {
 fn shape_contract_violation_is_typed_error() {
     let err = run_pre(Mode::BadShape, Pre::None).err().expect("must fail");
     assert!(err.contains("shape contract violation"), "{err}");
+}
+
+// ---- checkpoint・poison・create_graph との組み合わせ（P2-1） ----
+
+fn a_data() -> Vec<f32> {
+    (0..18).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.5).collect()
+}
+
+fn b_data() -> Vec<f32> {
+    (0..12).map(|i| ((i * 5 % 7) as f32 - 3.0) * 0.25).collect()
+}
+
+/// [6,4]。全位置が立つ行（行 5）を含む。
+fn mask2d() -> Tensor<bool> {
+    let v: Vec<bool> = (0..24).map(|i| i % 3 == 0 || i >= 20).collect();
+    Tensor::new(v, &[6, 4]).unwrap()
+}
+
+/// `x = a.matmul(b)`（checkpoint 区間内の解放対象）→ `relu → masked_fill`。
+/// `amax_inside` が偽なら amax は区間の外で呼ぶ（区間をまたぐ）。
+fn checkpointed_run(mode: Mode, amax_inside: bool) -> Result<(Run, Arc<Counts>), String> {
+    let (tape, counts) = setup(mode);
+    let a = tape.var(&Tensor::new(a_data(), &[6, 3]).unwrap());
+    let b = tape.var(&Tensor::new(b_data(), &[3, 4]).unwrap());
+    let m = mask2d();
+    let e = |e: fandhe_ai_autodiff::AutodiffError| e.to_string();
+    let a_out = if amax_inside {
+        tape.checkpoint(|| {
+            let x = a.matmul(&b)?;
+            x.relu().masked_fill(&m, -1.0e9)?.amax(Some(1))
+        })
+        .map_err(e)?
+    } else {
+        let f = tape
+            .checkpoint(|| {
+                let x = a.matmul(&b)?;
+                x.relu().masked_fill(&m, -1.0e9)
+            })
+            .map_err(e)?;
+        f.amax(Some(1)).map_err(e)?
+    };
+    let loss = a_out.sum(None).map_err(e)?;
+    let grads = tape.backward(&loss).map_err(e)?;
+    let ga = grads.get(&a).map_err(e)?.ok_or("no grad")?.contiguous();
+    let gb = grads.get(&b).map_err(e)?.ok_or("no grad")?.contiguous();
+    let mut g = ga.as_slice().unwrap().to_vec();
+    g.extend_from_slice(gb.as_slice().unwrap());
+    let run = Run {
+        amax_out: a_out.to_tensor().contiguous().as_slice().unwrap().to_vec(),
+        fill_value: Vec::new(),
+        grad_x: g,
+    };
+    Ok((run, counts))
+}
+
+#[test]
+fn checkpointed_interior_input_matches_non_fusing_bit_for_bit() {
+    for amax_inside in [true, false] {
+        let (base, _) = checkpointed_run(Mode::NotFusing, amax_inside).unwrap();
+        let (fused, counts) = checkpointed_run(Mode::Fused, amax_inside).unwrap();
+        assert_same(&fused, &base);
+        if amax_inside {
+            assert_eq!(counts.entry.load(Ordering::SeqCst), 1, "融合が効いていない");
+        }
+    }
+}
+
+#[test]
+fn recompute_failure_of_deferred_fill_upstream_is_err_on_amax() {
+    let (tape, counts) = setup(Mode::Fused);
+    let a = tape.var(&Tensor::new(a_data(), &[6, 3]).unwrap());
+    let b = tape.var(&Tensor::new(b_data(), &[3, 4]).unwrap());
+    let m = mask2d();
+    let f = tape
+        .checkpoint(|| {
+            let x = a.matmul(&b)?;
+            x.relu().masked_fill(&m, -1.0e9)
+        })
+        .unwrap();
+    // 区間の外で amax する前に、解放済み x の再計算（gemm）を失敗させる。
+    counts.fail_gemm.store(true, Ordering::SeqCst);
+    assert!(f.amax(Some(1)).is_err(), "再計算失敗が Err にならない");
+}
+
+#[test]
+fn poisoned_upstream_of_deferred_fill_is_err_on_amax_and_backward() {
+    let (tape, counts) = setup(Mode::Fused);
+    let a = tape.var(&Tensor::new(a_data(), &[6, 3]).unwrap());
+    let b = tape.var(&Tensor::new(b_data(), &[3, 4]).unwrap());
+    let m = mask2d();
+    let f = tape
+        .checkpoint(|| {
+            let x = a.matmul(&b)?;
+            x.relu().masked_fill(&m, -1.0e9)
+        })
+        .unwrap();
+    // 層 2 の読み出しが再計算失敗を吸収して poison を立てる。
+    counts.fail_gemm.store(true, Ordering::SeqCst);
+    let _ = f.to_tensor();
+    counts.fail_gemm.store(false, Ordering::SeqCst);
+    let r = f
+        .amax(Some(1))
+        .and_then(|o| o.sum(None))
+        .and_then(|l| tape.backward(&l).map(|_| ()));
+    assert!(r.is_err(), "poison が検出されず成功してしまう");
+}
+
+fn create_graph_grad(mode: Mode) -> Vec<u32> {
+    let (tape, _) = setup(mode);
+    let child = Tape::new_with_ops(common::naive_ops());
+    let x = tape.var(&Tensor::new(x_data(), &[2, 3, 4]).unwrap());
+    let f = x.relu().masked_fill(&mask(), -1.0e9).unwrap();
+    let am = f.amax(Some(2)).unwrap();
+    let loss = am.mul(&am).unwrap().sum(None).unwrap();
+    let cg = tape.backward_create_graph(&loss, &child).unwrap();
+    let g = cg.grad(&x).unwrap().expect("x は loss に到達する");
+    // 1 階勾配の和をさらに微分し、2 階の経路も固定する。
+    let s = g.sum(None).unwrap();
+    let cx = cg.child_var(&x).unwrap().unwrap();
+    let g2 = child.backward(&s).unwrap();
+    let h = g2.get(&cx).unwrap().map(|t| t.contiguous());
+    let mut out = bits(g.to_tensor().contiguous().as_slice().unwrap());
+    if let Some(h) = h {
+        out.extend(bits(h.as_slice().unwrap()));
+    }
+    out
+}
+
+#[test]
+fn create_graph_gradient_matches_non_fusing_bit_for_bit() {
+    let base = create_graph_grad(Mode::NotFusing);
+    assert_eq!(create_graph_grad(Mode::Fused), base);
 }

@@ -14,6 +14,7 @@ use crate::tape::{
 
 /// 融合対象の部品（Relu ノード・Relu の入力 `x`・mask・fill 値）を取り出す。
 /// 遅延した時点の判定は信用せず、`amax` の時点の状態で確かめ直す。
+/// poison（再計算失敗）の検査は含まない。呼び出し側（`ensure_not_poisoned`）が行う。
 fn fusable_parts<'a>(
     nodes: &'a [TapeNode],
     ops: &dyn BackendOps,
@@ -88,6 +89,9 @@ pub(crate) fn materialize_input_and_try_fused_fill_max(
 /// `id` を入力とする `masked_fill` を遅延してよいか（遅延の条件は決定記録 §3 案 (a)）。
 /// 入力が値の空いた `Op::Relu(x)` で、`x` は実体化済み・非 poison・contiguous、
 /// 入力全体に poison が無く、numel > 0 で、backend が融合に対応していること。
+///
+/// 制約: 遅延後に `x` が checkpoint 区間の終了で解放され、区間の外で `amax` を呼ぶと、融合のために
+/// `x` を再計算して値が残る（checkpoint の省メモリの利得は消える。値は正しい）。
 pub(crate) fn can_defer_masked_fill(nodes: &[TapeNode], ops: &dyn BackendOps, id: NodeId) -> bool {
     if !ops.fuses_relu_masked_fill_max() {
         return false;

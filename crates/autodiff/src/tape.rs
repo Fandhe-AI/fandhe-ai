@@ -1967,6 +1967,8 @@ impl Op {
             // `Op::Where`／`Op::MaskedFill`（イシュー #1637）は `cond`／`mask`
             // テンソルを `Op` 自身が保持する eager 実体化演算で、
             // `recompute_value` に再計算経路を持たないため解放しない。
+            // `MaskedFill` を適格にすると `is_deferred_node` の不変条件（値が空なら遅延ノード）が
+            // 壊れる（解放済みノードを遅延ノードと取り違える）。変えるなら両方を直す。
             Op::Where { .. } | Op::MaskedFill { .. } => false,
             // `Op::Dropout`（イシュー #1603）も `mask` を `Op` 自身が
             // 保持する eager 実体化演算で `recompute_value` に再計算
@@ -4094,7 +4096,7 @@ fn release_checkpoint_region(nodes: &mut [TapeNode], lo: usize, output: usize) {
 }
 
 /// 値が空の遅延ノード（`Op::is_deferred_eager`）か。`MaskedFill` は checkpoint 非適格で値が解放
-/// されないため、値が空なら遅延ノードに限られる。
+/// されないため、値が空なら遅延ノードに限られる（`is_checkpoint_eligible` の `MaskedFill` 行と対）。
 pub(crate) fn is_deferred_node(node: &TapeNode) -> bool {
     node.op.is_deferred_eager() && node.value.get().is_none() && !node.recompute
 }
