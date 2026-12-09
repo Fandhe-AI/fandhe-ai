@@ -71,9 +71,19 @@ def load_layer0(d, device, mode):
 
 
 def layers_hard_ok(d, device, mode):
-    """層 0・a の全 run で all_finite・pad_row_zero が成り立つか（層 a は時間の判定に使わない）。"""
+    """層 0・a の全 run で all_finite・pad_row_zero が成り立つか（層 a は時間の判定に使わない）。
+
+    層ごとの round 集合が層 0 と一致しない（欠落・過不足）ときは ValueError（判定不能）。
+    """
+    files = {layer: sorted(glob.glob(os.path.join(d, f"r*_{device}_{layer}.jsonl"))) for layer in LAYERS}
+    suffix = {layer: f"_{device}_{layer}.jsonl" for layer in LAYERS}
+    rounds = {layer: [os.path.basename(p)[: -len(suffix[layer])] for p in ps] for layer, ps in files.items()}
+    base = rounds[LAYERS[0]]
     for layer in LAYERS:
-        for p in sorted(glob.glob(os.path.join(d, f"r*_{device}_{layer}.jsonl"))):
+        if rounds[layer] != base:
+            raise ValueError(f"{d}: 層 {layer} の round 集合 {rounds[layer]} が層 {LAYERS[0]} の {base} と一致しない")
+    for layer in LAYERS:
+        for p in files[layer]:
             if not hard_ok(step_row(p, device, mode, layer)):
                 return False
     return True

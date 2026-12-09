@@ -81,6 +81,15 @@ class Steps(unittest.TestCase):
         self.assertIn("層 0・a のいずれかで成り立たない", out)
         self.assertIn("**E 総合** | | | | | **判定不能**", out)
 
+    def test_layer_a_missing(self):
+        with tempfile.TemporaryDirectory() as root:
+            fill_all(root, flat(30000.0))
+            d = os.path.join(root, f"rev0-{SHAS[0]}-fill-T135")
+            os.remove(os.path.join(d, "r5_metal_a.jsonl"))
+            out = s.steps(root)
+        self.assertIn("round 集合", out)
+        self.assertIn("**E 総合** | | | | | **判定不能**", out)
+
     def test_condition_mismatch(self):
         for over in ({"seq_len": 256}, {"steps": 30}, {"mask_mode": "other"}, {"layer": "x"}):
             out = self.run_steps(**over)
