@@ -958,7 +958,8 @@ def report(label, violations):
         print(
             f"::error::{label} が runner 契約"
             f"（{allowed_summary} のいずれかとの完全一致・{BANNED_TOKEN} 不在。"
-            ".claude/rules/ci.md「runner」節）に違反しています:",
+            ".claude/rules/ci.md「runner」節。ai-review.yml の post-feedback-runner / gate-runner に限り "
+            f"{LIGHT_PUBLIC_VALUE} も可）に違反しています:",
             file=sys.stderr,
         )
         for violation in violations:
