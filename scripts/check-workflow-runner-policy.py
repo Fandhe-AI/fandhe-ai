@@ -16,10 +16,12 @@
 #   1. 禁止トークン検査: デコード後の全スカラー文字列（キー・値とも）に `self-hosted` が現れたら違反
 #      （コメントはパース時点で消えるため検査対象外）
 #   2. 許容形検査: キー名が runner 宣言（runs-on / runner-label / runner /
-#      post-feedback-runner / post-feedback-runner-label。前後空白を除去して照合）である全
-#      マッピングエントリを再帰走査で収集し、値が ALLOWED_RUNNER_VALUES（標準 GitHub ホステッド
-#      ランナーの安定ラベルの allowlist。下記定数コメント参照）のいずれかと完全一致でなければ違反
-#      （larger runner 名・式展開 `${{ ... }}`・配列・group 指定・null はすべて違反側）
+#      post-feedback-runner / post-feedback-runner-label / gate-runner。前後空白を除去して照合）
+#      である全マッピングエントリを再帰走査で収集し、値が ALLOWED_RUNNER_VALUES（標準 GitHub
+#      ホステッドランナーの安定ラベルの allowlist。下記定数コメント参照）のいずれかと完全一致で
+#      なければ違反（larger runner 名・式展開 `${{ ... }}`・配列・group 指定・null はすべて違反側）。
+#      唯一の追加許可として、`.github/workflows/ai-review.yml` の `post-feedback-runner` と
+#      `gate-runner` に限り値 `gha-light-public` の完全一致も許容形とする（下記「例外」の 2 つ目）
 #   3. 構造の fail-closed: YAML パース失敗・ドキュメントがマッピングでない・対象ディレクトリ不在・
 #      対象ファイル 0 件は、スキップせず全て失敗として扱う（検査の空振りで green にならない）
 #
@@ -29,6 +31,17 @@
 # 持つため、本リポ側に runner 宣言が現れず本検査の対象外となる（ファイル名の除外
 # ハードコードは持たない）。`codex` 等のラベルを明示する場合や実機（CUDA/Metal）ジョブの例外追加
 # （ci.md「実機依存」節）は、許容形の意図的な拡張（レビュー必須）を要する。
+#
+# 例外（2 つ目。ユーザー承認済み 2026-12-09。ci.md「ai-review」節。上の review ジョブの例外とは
+# 別枠の限定的な許可）: ai-review の gate / preflight / post_feedback は org のセルフホストの
+# 軽量ランナー（public 用。ラベル `gha-light-public`）で動かしてよい。条件の正は
+# Fandhe-AI/actions の `docs/runner-policy.md` §3。本検査は次だけを許容する:
+#   - ファイル: `.github/workflows/ai-review.yml`（パスの末尾 3 要素の完全一致。他の workflow・
+#     fixture では許容しない）
+#   - キー: `post-feedback-runner`（preflight と post_feedback）と `gate-runner`（gate）
+#   - 値: `gha-light-public` の完全一致
+# `runs-on`・`runner`・`runner-label`・`post-feedback-runner-label` ではどのファイルでも
+# `gha-light-public` は違反のまま。`self-hosted` の禁止（検査 1）も変わらない。
 #
 # 終了コード: 0 = 適合、1 = 違反検出、2 = 使用方法・実行環境の異常（いずれも非 0 で CI は fail する）。
 import sys
@@ -842,17 +855,34 @@ RUNNER_KEYS = {
     "runner",
     "post-feedback-runner",
     "post-feedback-runner-label",
+    # ai-review の集約ジョブ（ai-review-gate）の runner 入力。post-feedback-runner と
+    # 同じく、wrapper 経由で runner が逆戻りしないよう検知対象に含める。
+    "gate-runner",
 }
+# 追加の許容形（ci.md「ai-review」節。ユーザー承認済み 2026-12-09）: ai-review wrapper の
+# gate / preflight / post_feedback を org の軽量ランナー（public 用）へ置く指定だけを許す。
+# 許可は「ファイル（ai-review.yml）× キー（2 つ）× 値（完全一致）」の積に閉じる。
+LIGHT_PUBLIC_VALUE = "gha-light-public"
+LIGHT_PUBLIC_KEYS = frozenset({"post-feedback-runner", "gate-runner"})
+LIGHT_PUBLIC_FILE_SUFFIX = (".github", "workflows", "ai-review.yml")
+
+
+def allows_light_public(file_path):
+    """このファイルが `gha-light-public` を許可される wrapper か（パス末尾 3 要素の完全一致）。"""
+    return Path(file_path).parts[-3:] == LIGHT_PUBLIC_FILE_SUFFIX
 # 非コメント位置（デコード後のスカラー）に現れてはならない禁止トークン。
 BANNED_TOKEN = "self-hosted"
 
 
-def walk(node, path, violations, visited):
+def walk(node, path, violations, visited, light_public=False):
     """デコード後の YAML 構造を再帰走査し、違反を violations へ収集する。
 
     キー・値の双方を走査対象とする（複合キー・キー内文字列の禁止トークンも検知）。
     アンカー/エイリアスで循環構造が作られても無限再帰しないよう、走査済み
     コンテナは id で記録してスキップする。
+
+    light_public が True（ai-review.yml のとき）に限り、LIGHT_PUBLIC_KEYS のキーの値
+    LIGHT_PUBLIC_VALUE を許容形に加える。
     """
     if isinstance(node, (dict, list)):
         if id(node) in visited:
@@ -864,18 +894,28 @@ def walk(node, path, violations, visited):
             key_label = key if isinstance(key, str) else repr(key)
             child_path = f"{path}.{key_label}" if path else str(key_label)
             if isinstance(key, str) and key.strip() in RUNNER_KEYS:
-                if not (isinstance(value, str) and value in ALLOWED_RUNNER_VALUES):
+                light_public_ok = (
+                    light_public
+                    and key.strip() in LIGHT_PUBLIC_KEYS
+                    and value == LIGHT_PUBLIC_VALUE
+                )
+                if not (
+                    light_public_ok
+                    or (isinstance(value, str) and value in ALLOWED_RUNNER_VALUES)
+                ):
                     allowed_repr = ", ".join(sorted(repr(v) for v in ALLOWED_RUNNER_VALUES))
                     violations.append(
                         f"{child_path}: runner 宣言の値が許容形"
-                        f"（{allowed_repr} のいずれかとの完全一致）ではありません: {value!r}"
+                        f"（{allowed_repr} のいずれかとの完全一致。ai-review.yml の "
+                        f"{'/'.join(sorted(LIGHT_PUBLIC_KEYS))} に限り {LIGHT_PUBLIC_VALUE!r} も可）"
+                        f"ではありません: {value!r}"
                     )
             # キー自体も走査する（文字列キー内の禁止トークン・複合キーの検知）。
-            walk(key, f"{child_path}(key)", violations, visited)
-            walk(value, child_path, violations, visited)
+            walk(key, f"{child_path}(key)", violations, visited, light_public)
+            walk(value, child_path, violations, visited, light_public)
     elif isinstance(node, list):
         for index, item in enumerate(node):
-            walk(item, f"{path}[{index}]", violations, visited)
+            walk(item, f"{path}[{index}]", violations, visited, light_public)
     elif isinstance(node, str):
         if BANNED_TOKEN in node:
             violations.append(
@@ -907,7 +947,7 @@ def check_file(file_path):
                 f"（fail-closed: 想定外構造を違反として扱う）: {type(document).__name__}"
             )
             continue
-        walk(document, f"doc[{doc_index}]", violations, set())
+        walk(document, f"doc[{doc_index}]", violations, set(), allows_light_public(file_path))
     return violations
 
 

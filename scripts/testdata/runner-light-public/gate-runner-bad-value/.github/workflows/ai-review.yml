@@ -1,0 +1,12 @@
+# scripts/check-workflow-runner-policy.sh self-test 用の fixture（ai-review wrapper の gha-light-public 許可。ユーザー承認済み 2026-12-09）。
+# 検査は .github/workflows/ai-review.yml というパスの末尾 3 要素で wrapper を判定するため、
+# fixture もそのパス構造を再現したディレクトリ配下に置く（scripts/testdata/ は検査スキャン範囲外）。
+# 違反: gate-runner の値が gha-light-public の完全一致でない（前方一致の別ラベル）。
+name: AI PR review
+
+jobs:
+  ai-review:
+    uses: Fandhe-AI/actions/.github/workflows/ai-review-multi.yml@latest
+    with:
+      post-feedback-runner: gha-light-public
+      gate-runner: gha-light-public-xl

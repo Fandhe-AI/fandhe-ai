@@ -185,7 +185,9 @@ security / ci）から抽出して本ファイルへ直接埋め込む（基準�
   ない baseline 追加・緩和は従来どおりテストの弱体化として **P1** と判定する）
 - **CI ワークフローの規約違反**（.claude/rules/ci.md。`runs-on: self-hosted` の指定・
   self-hosted への逆戻り〈本リポジトリは public 区分のため GitHub ホステッド
-  （`ubuntu-latest`）既定。例外は ai-review（旧 codex-review）の provider 実行ジョブのみ。
+  （`ubuntu-latest`）既定。self-hosted の例外は別枠の 2 つだけ: ai-review（旧 codex-review）の provider 実行ジョブと、
+  ai-review.yml の `post-feedback-runner: gha-light-public`・`gate-runner: gha-light-public`
+  〈gate / preflight / post_feedback。承認済み 2026-12-09〉。後者を `runs-on` 等へ広げるのは違反。
   #457 Phase 1〜3 完了・移行済みのため、既存行の残存を含め `runs-on: self-hosted` の出現は
   一律指摘対象〉・larger runner の使用・`timeout-minutes` 欠落〈reusable workflow 呼び出し
   ジョブ（`rust-ci` / `ai-review` 等の `uses:` ジョブ）は共通側の各ジョブが timeout を
@@ -194,7 +196,7 @@ security / ci）から抽出して本ファイルへ直接埋め込む（基準�
   不要な昇格・`ci-complete` の fail-closed 集約判定の弱体化）: **P1**
 - **fork PR へ secrets を露出するトリガーの追加**（`pull_request_target`・secrets を
   渡す `workflow_run` 等。public 化により fork PR が現実化するため独立項目とする。
-  ai-review の codex 専用 runner（唯一の self-hosted 例外・永続環境）に対する fork PR 実行拒否等の
+  ai-review の専用 runner・軽量ランナー（self-hosted の例外・永続環境）に対する fork PR 実行拒否等の
   多層防御の弱体化を含む）: **P0**
 - **`docs/spec/` サブモジュール実体の書き換え**（仕様の正本は fandhe-ai-spec
   リポジトリであり本リポでは編集禁止。submodule ポインタの前進自体は通常の更新として

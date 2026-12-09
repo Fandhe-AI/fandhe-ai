@@ -274,8 +274,13 @@ prompt に埋め込まれた P0/P1 基準に**加えて**適用する（優先�
 - **本番経路の panic 禁止（P1）**: テスト・examples を除くライブラリ・CLI コードでの
   `.unwrap()` / `.expect()`、panic を境界外へ漏らす経路は P1。エラーは型付きエラーと
   する
-- **CI 規約（P1）**: GitHub ホステッド（`ubuntu-latest`）既定（public 区分。例外は
-  ai-review の review ジョブ〈codex・antigravity・local LLM〉のみ）・
+- **CI 規約（P1）**: GitHub ホステッド（`ubuntu-latest`）既定（public 区分。self-hosted の
+  例外は次の 2 つだけで別枠: ① ai-review の review ジョブ〈codex・antigravity・local LLM〉の
+  専用 runner、② ai-review の gate / preflight / post_feedback を org の軽量ランナー〈public 用〉
+  で動かす `post-feedback-runner: gha-light-public`・`gate-runner: gha-light-public`
+  〈ユーザー承認済み 2026-12-09。`.github/workflows/ai-review.yml` のこの 2 入力に限り、
+  `runs-on`・`runner`・`runner-label` や他の workflow では違反。条件は Fandhe-AI/actions の
+  `docs/runner-policy.md` §3〉）・
   self-hosted への逆戻りは P1（#457 Phase 1〜3 完了・移行済み。`runs-on: self-hosted` の出現は `runner-policy` 契約検査〈#472〉でも
   fail する）・larger runner（有料の大型ホステッドランナー）の使用・
   `timeout-minutes` 必須（reusable workflow 呼び出しジョブを除く）・action /
