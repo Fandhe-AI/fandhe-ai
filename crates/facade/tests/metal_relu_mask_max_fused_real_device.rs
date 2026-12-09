@@ -126,3 +126,61 @@ fn fused_relu_fill_max_matches_materialized_path_bit_exact_metal() {
     fandhe_ai_backend_cpu::assert_parity("amax 出力 vs CPU", &m_fused, &m_cpu);
     fandhe_ai_backend_cpu::assert_parity("x の勾配 vs CPU", &g_fused, &g_cpu);
 }
+
+const CONV_COUT: usize = 12;
+const CONV_K: usize = 3;
+
+/// conv1d 出力（reshape の view）を入力にした fill 構成。view は融合の判定前に実体化される（#5022）。
+fn run_fill_conv1d(device: Device, pre: FillPre) -> (Vec<f32>, Vec<f32>) {
+    let (x, mask_f) = fixture();
+    let pad: Vec<bool> = mask_f
+        .as_slice()
+        .unwrap()
+        .iter()
+        .map(|v| *v != 0.0)
+        .collect();
+    let pad = Tensor::new(pad, &[N, 1, T]).unwrap();
+    let w: Vec<f32> = (0..CONV_COUT * C * CONV_K)
+        .map(|i| ((i * 13 % 17) as f32 - 8.0) * 0.01)
+        .collect();
+    let w = Tensor::new(w, &[CONV_COUT, C, CONV_K]).unwrap();
+    let b: Vec<f32> = (0..CONV_COUT).map(|i| (i as f32 - 5.0) * 0.1).collect();
+    let b = Tensor::new(b, &[CONV_COUT]).unwrap();
+    let tape = fandhe_ai::tape_for(device).unwrap();
+    let xv = tape.var(&x);
+    let wv = tape.var(&w);
+    let bv = tape.var(&b);
+    let y = xv.conv1d(&wv, Some(&bv), 1, CONV_K / 2, 1, 1).unwrap();
+    let r = y.relu();
+    if let FillPre::Relu = pre {
+        let _ = r.to_tensor();
+    }
+    let f = r.masked_fill(&pad, PAD_NEG).unwrap();
+    if let FillPre::Fill = pre {
+        let _ = f.to_tensor();
+    }
+    let m = f.amax(Some(2)).unwrap();
+    let loss = m.sum(None).unwrap();
+    let grads = tape.backward(&loss).unwrap();
+    let gx = grads.get(&xv).unwrap().unwrap().contiguous();
+    (
+        m.to_tensor().contiguous().as_slice().unwrap().to_vec(),
+        gx.as_slice().unwrap().to_vec(),
+    )
+}
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn fused_relu_fill_max_after_conv1d_matches_materialized_path_bit_exact_metal() {
+    let (m_fused, g_fused) = run_fill_conv1d(Device::Metal, FillPre::None);
+    for pre in [FillPre::Relu, FillPre::Fill] {
+        let (m_base, g_base) = run_fill_conv1d(Device::Metal, pre);
+        assert_eq!(bits(&m_fused), bits(&m_base), "amax 出力");
+        assert_eq!(bits(&g_fused), bits(&g_base), "x の勾配");
+    }
+
+    // 参考: CPU との REQ-2 統一複合判定。
+    let (m_cpu, g_cpu) = run_fill_conv1d(Device::Cpu, FillPre::None);
+    fandhe_ai_backend_cpu::assert_parity("amax 出力 vs CPU", &m_fused, &m_cpu);
+    fandhe_ai_backend_cpu::assert_parity("x の勾配 vs CPU", &g_fused, &g_cpu);
+}

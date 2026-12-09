@@ -86,8 +86,38 @@ pub(crate) fn materialize_input_and_try_fused_fill_max(
     }
 }
 
+/// `id` が値の空いた `Op::Relu(x)` で、`x` が値の空いた view ノードなら `x` を先に実体化する。
+/// 遅延判定（[`can_defer_masked_fill`]）は `x` の値を要求するため、その直前に呼ぶ。
+/// view の実体化は入力の別解釈で安価。non-contiguous になる view は判定側で従来どおり外れる。
+/// 対象外なら何もしない。失敗は型付きエラーで返す（従来の eager 経路と同じ失敗）。
+pub(crate) fn materialize_view_input_for_fill(
+    nodes: &[TapeNode],
+    ops: &dyn BackendOps,
+    id: NodeId,
+) -> Result<(), AutodiffError> {
+    if !ops.fuses_relu_masked_fill_max() {
+        return Ok(());
+    }
+    let relu = &nodes[id.0];
+    let Op::Relu(x) = &relu.op else {
+        return Ok(());
+    };
+    let xn = &nodes[x.0];
+    if relu.value.get().is_none()
+        && !relu.recompute
+        && !relu.recompute_failed.get()
+        && relu.shape.iter().product::<usize>() > 0
+        && xn.op.is_view()
+        && xn.value.get().is_none()
+        && !xn.recompute
+    {
+        materialize_fallible(nodes, ops, *x)?;
+    }
+    Ok(())
+}
+
 /// `id` を入力とする `masked_fill` を遅延してよいか（遅延の条件は決定記録 §3 案 (a)）。
-/// 入力が値の空いた `Op::Relu(x)` で、`x` は実体化済み・非 poison・contiguous、
+/// 入力が値の空いた `Op::Relu(x)` で、`x` は実体化済み（view は呼び出し側が先に実体化する）・非 poison・contiguous、
 /// 入力全体に poison が無く、numel > 0 で、backend が融合に対応していること。
 ///
 /// 制約: 遅延後に `x` が checkpoint 区間の終了で解放され、区間の外で `amax` を呼ぶと、融合のために
