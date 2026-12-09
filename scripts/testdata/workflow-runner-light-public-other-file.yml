@@ -1,0 +1,10 @@
+# scripts/check-workflow-runner-policy.sh self-test 用の違反 fixture（ai-review wrapper の gha-light-public 許可。ユーザー承認済み 2026-12-09）。
+# 違反: ai-review.yml 以外のファイルでは post-feedback-runner / gate-runner でも gha-light-public は許可しない。
+name: AI PR review
+
+jobs:
+  ai-review:
+    uses: Fandhe-AI/actions/.github/workflows/ai-review-multi.yml@latest
+    with:
+      post-feedback-runner: gha-light-public
+      gate-runner: gha-light-public

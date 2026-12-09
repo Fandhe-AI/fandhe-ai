@@ -58,3 +58,10 @@ jobs:
   ai-review-post-feedback-runner-expression:
     post-feedback-runner: ${{ matrix.runner }}
     timeout-minutes: 5
+
+  # gate-runner（ai-review の集約ジョブの runner 入力）も許容形外なら fail する。
+  # gha-light-public は ai-review.yml の post-feedback-runner / gate-runner だけが許容形で、
+  # このファイル（ai-review.yml ではない）では違反（別 fixture でも個別に固定済み）。
+  ai-review-gate-runner-larger:
+    gate-runner: ubuntu-latest-8-cores
+    timeout-minutes: 5
