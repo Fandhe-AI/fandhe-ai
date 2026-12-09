@@ -1,0 +1,49 @@
+候補 D・E（ツリー #5003 Phase 1: #5006・#5007・#5009・#5010）の効果を Mac mini で測り直す手順と判定規則（イシュー #5012）。計測前に固定する。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記だけを行う。
+基本の規則は docs/perf/logs/train-c3-breakdown-4701/RULE.txt（#4701）と remeasure-4971/PROCEDURE.txt に従い、差分だけを書く。
+節番号: issue 本文は「§25 として足す」だが、§25 は #5006・#5007 の実装メモが既に使っている。#4971 の前例（最終節の次の番号）に従い §26 を新設する。受け入れ条件の「§25 に記録」は §26 で満たす。
+
+リビジョン（origin/main の最初の親を辿って確定。4 つとも同じ example・scripts で測る）:
+- (0) c48fb72b7  Phase 1 の最初のマージ 7707d5b5a（#5013）の親。D・E のどれも入っていない。
+- (1) 41b1525e3  D1（#5016）。
+- (2) 8a94c9213  D2（#5017）。
+- (3) 09fed1f2e  E の配線（#5018）。
+- (0)→(1) には D1 のほかに挙動を変えない 3 件が入る: 7707d5b5a（決定記録・docs のみ）、2af714668（E の融合カーネル #5015。配線は #5018 なので呼ばれない）、9ba299a42（積む段と読み戻す段の分離 #5014・refactor）。
+  41b1525e3 の crates/autodiff・crates/facade に fuses_relu_masked_fill_max の参照がないこと（git grep で確認済み）。よって (1)−(0) は「D1 と挙動不変の 3 件」の寄与として扱う。
+- 測定器 crates/facade/examples/c3_train_breakdown.rs と scripts/bench/ は c48fb72b7..09fed1f2e で差分なし（git diff --stat で確認済み）。スクリプトは本 PR ブランチの scripts/bench/framework-compare/ を 4 つとも使う。
+- D1・D2・E は既定で有効で環境変数の切替はない。3 つとも Metal だけで効き、CPU は経路が変わらない見込み。CPU を対照にする。
+
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0/a/b・マスク add と fill・5 round・warmup 10・計測 60 step。4 つのコミットは UTC の同じ 1 暦日の連続した作業で測る。M5・M4 Max・CUDA は測らない。
+
+1. 順序: 4 tree を git archive で転送 → 各 tree を release build（--example c3_train_breakdown。powermetrics 用に (3) で cmdbuf_fixed_cost も）→ Spotlight 待ち（上限 20 分。ps -axo の名前一致。pgrep -f は使わない）→ 計測。
+2. step 時間の計測順（add と fill で逆順にして熱のずれを打ち消す）: rev0-add → rev1-add → rev2-add → rev3-add → rev3-fill → rev2-fill → rev1-fill → rev0-fill。
+   各 run: C3_ROUND_GATE=1 C3_MASK_MODE=<mode> run_breakdown_train_c3_fixed_t_4833.sh <bin> <outdir> <label> 135。各 run の前後に ps_gate_c3_4833.sh を通す（gate_outer.log）。
+3. powermetrics は (0) と (3) だけ。run_gpu_power_c3_5000.sh を C3_POWER_STEPS_ADD=3200 C3_POWER_STEPS_FILL=3200 で呼ぶ（(0)・(3) で同じ step 数・powermetrics の 60 秒を覆う長さ）。
+   outdir は gpu-power/<set>/r<N>、label は条件名。set は idle・rev0-c48fb72b7・rev3-09fed1f2e。記録の間は 30 秒あける。
+   順序: r1: idle → rev0 add → rev3 add → rev3 fill → rev0 fill → idle。r2: rev0 fill → rev3 fill → rev3 add → rev0 add → idle。
+   sudo はスクリプト内の固定引数の powermetrics だけ。ほかの sudo は使わない。Mac mini の設定は変えない。
+4. 判定（丸め前の µs）。主指標は Metal・層 0 の step_us_median。round ごとの値の中央値 med と min–max で集計する。層 a・b は参考で判定に使わない。
+   - S_pair = max(前の rev の 5 round の最大−最小, 後の rev の同じ値)。Δ = med(前) − med(後)（正なら短縮）。
+   - mode ごと: 効果あり = Δ > S_pair かつ Δ ≥ T。悪化 = Δ < −S_pair（総合では効果なしに含め、所有者への論点にする）。効果なし = どちらでもない。判定不能 = round が 3 未満または hard 条件の不成立。
+   - 閾値 T: D1（(1)−(0)）は add・fill とも 0.75 ms（見込み下限 1.5 ms の半分）。D2（(2)−(1)）は add・fill とも 0.50 ms（見込みは上限しかないため測る前に固定。cb 1 個の固定費 0.21〜0.38 ms を超え、step 約 30 ms の約 1.7%）。
+     E（(3)−(2)）は fill だけ 0.95 ms（見込み下限 1.9 ms の半分）。E の add は見込み 0 の対照で判定せず、Δ と S_pair を記録し |Δ| > S_pair ならドリフトの注記を付ける。
+   - 総合: 判定する mode のどれかが判定不能なら判定不能。どれかが効果ありで悪化がなければ効果あり。それ以外は効果なし。mode の内訳を併記する。
+   - CPU・層 0 も同じ Δ・S_pair を出し、判定はしない。|Δ| > S_pair の組には「ドリフトの疑い」を付ける。
+   - 見込み（§24.6 の推定）と実測は別の列に書き、推定値で実測の穴を埋めない。
+5. hard 条件: 全 run で all_finite=true・pad_row_zero=true。同じ device・mode の loss_first が 4 つのコミットで一致（相対 1e-3 未満 または 絶対 1e-5 未満。D・E は勾配が bit 一致する契約）。CPU と Metal の loss_first の一致は RULE 5 のとおり参考。round が 3 未満は判定不能。
+6. powermetrics の判定: 条件 c3-add・c3-fill ごとに、r1・r2 の idle residency（先頭 50 サンプルを除く 550 サンプルの時間加重平均）を (0) と (3) で比べる。
+   S = max(|(0) の r1−r2|, |(3) の r1−r2|)。減った = 両 round で (0)−(3) > S。増えた = 両 round で (3)−(0) > S。差は S 以内 = それ以外。
+   参考: idle residency × step 中央値 = step あたりの idle ms（§24.10 と同じ算出）。load_alive_at_pm_end=1 が必須。summarize_gpu_power_c3_5000.py の「候補 (1) の判定」行は使わない。
+7. 中断条件: ssh 不達・ps ゲートの発火（他ジョブは止めず kill しない）・Spotlight が 20 分で収まらない・ビルド失敗・hard 条件の不成立・sudo の拒否・負荷が powermetrics より先に終わった（終了コード 6）・4 コミットを同じ日に測り終えられない（別の日の値は混ぜず捨てる）。
+   中断したときは数値を載せず、推定値・合成値で穴を埋めない。
+8. 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・内部アドレスを伏せ、grep・zgrep で 0 件を確かめる。
+9. 集計: scripts/bench/framework-compare/summarize_candidates_c3_5012.py（steps／power）、summarize_gpu_power_c3_5000.py summary、補助に summarize_breakdown_c3_4833.py。
+10. 範囲外: 効果なしの候補を戻す変更（所有者への論点として §26 に書くだけ）・層 d・Metal System Trace・M5/M4 Max/CUDA・CI への test 組み込み。
+
+実施記録（測定後に追記する）:
+- 2026-12-09 05:08〜06:34 UTC に Mac mini（Apple M4・macOS 27.0.1）で実施。規則（上）はコミット 2012a5487 で固定し、測定後に変えていない。
+- 転送: 4 つの sha の git archive と、2012a5487 の scripts/bench/framework-compare/ を使った。各 sha は別々の target ディレクトリで release build（共有 target では同一バイナリになったため作り直し、4 つのバイナリの sha256 が互いに異なることを確認）。powermetrics の必須引数のため (3) で cmdbuf_fixed_cost も build（c3 の条件では使わない）。
+- 手順からの差分: rev0 fill の 1 回目が round 3 の後の ps ゲートで中断した（他ジョブ＝Docker の仮想マシンの起動が 12.7% CPU）。中断条件に従い 1 回目の数値は使わず、同じ日に rev0 fill を全 round やり直した（再開 driver は Spotlight 待ちを省略。直前に収まっていたため）。1 回目の生ログは aborted-gatefired-rev0-c48fb72b7-fill/、driver は driver-1.log。計測順は rev0 fill が最後に来る ABBA から外れた（時間的に後ろへずれた）。
+- idle の記録は r1 で 2 回（idle-a・idle-b）、r2 で 1 回（idle-a）。powermetrics の負荷の step 数は add・fill とも 3200（(0)・(3) 共通）。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスの grep（gz は zgrep）が取り込み前後とも 0 件。
+- 集計は summarize_candidates_c3_5012.py（steps／power）と summarize_gpu_power_c3_5000.py。結果は summary.txt・gpu-power/ 配下。

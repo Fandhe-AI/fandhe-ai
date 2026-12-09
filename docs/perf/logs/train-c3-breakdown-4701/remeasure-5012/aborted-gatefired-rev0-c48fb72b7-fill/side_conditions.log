@@ -1,0 +1,54 @@
+== round1 pre 05:58:52
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.6 /usr/libexec/opendirectoryd
+  2.2 /usr/sbin/bluetoothd
+  2.0 /usr/libexec/sharingd
+  1.3 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.1 /usr/libexec/rapportd
+== round1 post 05:59:04
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  3.1 /usr/sbin/bluetoothd
+  2.6 /usr/libexec/sharingd
+  1.4 /Applications/Docker.app/Contents/MacOS/com.docker.build
+  1.3 /usr/libexec/rapportd
+  1.2 /usr/libexec/nearbyd
+== round2 pre 06:00:04
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.9 /usr/sbin/bluetoothd
+  2.8 /usr/libexec/opendirectoryd
+  2.6 /usr/libexec/sharingd
+  1.3 /usr/libexec/nearbyd
+  1.3 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+== round2 post 06:00:16
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  0.7 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+  0.6 /usr/libexec/sharingd
+  0.5 /usr/sbin/bluetoothd
+  0.5 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.3 /usr/libexec/rapportd
+== round3 pre 06:01:16
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  7.2 /usr/sbin/cfprefsd
+  5.1 /usr/sbin/bluetoothd
+  3.0 /usr/libexec/opendirectoryd
+  1.2 /usr/libexec/sharingd
+  1.1 /usr/libexec/airportd
+== round3 post 06:01:28
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  3.2 /usr/sbin/bluetoothd
+  2.1 /usr/libexec/sharingd
+  1.9 /usr/sbin/cfprefsd
+  1.0 /usr/libexec/rapportd
+  0.8 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine

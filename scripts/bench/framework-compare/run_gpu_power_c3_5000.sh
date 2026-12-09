@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # イシュー #5000: 1 条件の負荷と同時に powermetrics（gpu_power・100 ms・600 回）を記録する（macOS・bash 3.2 互換）。
 # - 使い方: run_gpu_power_c3_5000.sh <c3_bin> <cbfc_bin> <outdir> <label> <cond> [round（既定 1。hold.jsonl の round）]
+#   環境変数 C3_POWER_STEPS_ADD／C3_POWER_STEPS_FILL（数字・100〜20000）で c3 の負荷の step 数を上書きできる（未設定は下の既定。#5012）。
 #   cond: idle | c3-add | c3-fill | burst-small-k16 | sync-small-g1000 | sync-small-g5000
 # - sudo は sudoers で許可された固定引数の powermetrics だけを呼ぶ（引数を 1 つでも変えると拒否される）。
 # - 負荷は powermetrics の 60 秒を覆う長さで回し、powermetrics の終了を wait してから負荷の終了を wait する。
@@ -24,8 +25,12 @@ case "$COND" in idle|c3-add|c3-fill|burst-small-k16|sync-small-g1000|sync-small-
 [[ -x "$C3" && -x "$CB" ]] || { echo "bin not executable" >&2; exit 2; }
 
 # 負荷の長さ: powermetrics（600 × 100 ms ＋ 起動）を覆う 80 秒前後。C3 の step は add 約 32.6・fill 約 36.8 ms（§23）。
-C3_STEPS_ADD=2500
-C3_STEPS_FILL=2200
+C3_STEPS_ADD=${C3_POWER_STEPS_ADD:-2500}
+C3_STEPS_FILL=${C3_POWER_STEPS_FILL:-2200}
+for v in "$C3_STEPS_ADD" "$C3_STEPS_FILL"; do
+  case "$v" in *[!0-9]*|"") echo "bad steps" >&2; exit 2 ;; esac
+  [[ ${#v} -le 5 && $v -ge 100 && $v -le 20000 ]] || { echo "steps out of range" >&2; exit 2; }
+done
 HOLD_SECONDS=80
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -48,7 +53,7 @@ ts() { perl -MTime::HiRes=time -MPOSIX=strftime -e '$t=time; printf "%s.%03dZ\n"
 TIM="$RUN/timing.txt"
 
 "$HERE/ps_gate_c3_4833.sh" "$OUT/gate_outer.log" "pre:$LABEL" 10 || { echo "ps gate fired (pre)" >&2; exit 5; }
-{ echo "cond=$COND label=$LABEL"; echo "load_pre=$(sysctl -n vm.loadavg)"; pmset -g therm 2>&1 | sed -n '1,6p'; } >"$TIM" || true
+{ echo "cond=$COND label=$LABEL steps_add=$C3_STEPS_ADD steps_fill=$C3_STEPS_FILL"; echo "load_pre=$(sysctl -n vm.loadavg)"; pmset -g therm 2>&1 | sed -n '1,6p'; } >"$TIM" || true
 
 echo "pm_start=$(ts)" >>"$TIM"
 # 出力は意図して実行ユーザーの権限のまま書く（root でファイルを作らない）。

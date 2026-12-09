@@ -1,0 +1,19 @@
+2026-12-09T05:12:47Z spotlight calm after 260s
+2026-12-09T05:12:58Z start steps rev0 add
+2026-12-09T05:20:34Z done steps rev0 add
+2026-12-09T05:20:44Z start steps rev1 add
+2026-12-09T05:26:49Z done steps rev1 add
+2026-12-09T05:26:59Z start steps rev2 add
+2026-12-09T05:33:02Z done steps rev2 add
+2026-12-09T05:33:12Z start steps rev3 add
+2026-12-09T05:39:15Z done steps rev3 add
+2026-12-09T05:39:25Z start steps rev3 fill
+2026-12-09T05:45:33Z done steps rev3 fill
+2026-12-09T05:45:43Z start steps rev2 fill
+2026-12-09T05:51:51Z done steps rev2 fill
+2026-12-09T05:52:01Z start steps rev1 fill
+2026-12-09T05:58:11Z done steps rev1 fill
+2026-12-09T05:58:22Z start steps rev0 fill
+STOP: other job
+ps gate fired: round3 post
+2026-12-09T06:01:58Z ABORT: steps rev0 fill rc=5
