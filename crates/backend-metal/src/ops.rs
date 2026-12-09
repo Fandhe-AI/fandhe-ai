@@ -8268,7 +8268,6 @@ impl BackendOps for MetalBackendOps {
                 BackendError::ShapeMismatch(ShapeError::ShapeMismatch { lhs, rhs })
             }
         })?;
-        let max_shape = reduce_out_shape(x.shape(), dim).map_err(BackendError::ShapeMismatch)?;
         checked_bytes_for::<f32>(x.shape()).map_err(BackendError::ShapeMismatch)?;
         let mask_owned = mask.contiguous();
         let ctx = context_cache::cached_context().map_err(map_metal_error)?;
@@ -8276,16 +8275,7 @@ impl BackendOps for MetalBackendOps {
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
         let reduce = context_cache::cached_reduce(&ctx)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
-        crate::relu_masked_fill_max::run(
-            &ctx,
-            &ew,
-            &reduce,
-            &program,
-            x,
-            &mask_owned,
-            value,
-            &max_shape,
-        )
+        crate::relu_masked_fill_max::run(&ctx, &ew, &reduce, &program, x, &mask_owned, value)
     }
 
     /// REQ-14 の明示解放 API（イシュー #1021）。`crate::pool::

@@ -15,6 +15,8 @@ pub(crate) struct ReluMaskedFillMaxProgram {
     pub numel: usize,
     /// `y` の軸 max の起動計画。
     pub axis: ReduceAxisPlan,
+    /// 縮約する軸の添字。
+    pub axis_index: usize,
 }
 
 /// 照合で融合を断る理由。
@@ -62,7 +64,11 @@ pub(crate) fn match_relu_masked_fill_max(
     if axis.axis_len == 0 || axis.lanes == 0 {
         return Err(MatchReject::Unsupported("軸長または lane が 0"));
     }
-    Ok(ReluMaskedFillMaxProgram { numel, axis })
+    Ok(ReluMaskedFillMaxProgram {
+        numel,
+        axis,
+        axis_index,
+    })
 }
 
 #[cfg(test)]

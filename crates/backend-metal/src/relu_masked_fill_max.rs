@@ -4,7 +4,7 @@
 //! `reduce_max_axis_f32`）を 1 つの `dispatch_sync` に順に積む。カーネル・引数順が同じなので
 //! 値は per-op と bit 一致する。照合は `crate::relu_masked_fill_max_model` が起動前に済ませる。
 
-use fandhe_ai_tensor_core::{BackendError, Tensor};
+use fandhe_ai_tensor_core::{BackendError, Tensor, reduce_out_shape};
 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
@@ -20,7 +20,6 @@ fn launch_err(e: MetalError) -> BackendError {
 /// 計画に従い `(masked_fill の出力 y, 軸 max)` を返す。
 /// - 前提: `program` は同じ形で `match_relu_masked_fill_max` を通り、`mask` は `x` と同 shape の連続テンソル
 /// - エラー: 非連続入力・長さ不整合・確保失敗・起動失敗は `KernelLaunchFailed`
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     ctx: &MetalContext,
     ew: &MetalElementwise,
@@ -29,7 +28,6 @@ pub(crate) fn run(
     x: &Tensor<f32>,
     mask: &Tensor<f32>,
     value: f32,
-    max_shape: &[usize],
 ) -> Result<(Tensor<f32>, Tensor<f32>), BackendError> {
     let x_slice = x.as_slice().ok_or_else(|| {
         BackendError::KernelLaunchFailed("relu_masked_fill_max: x not contiguous".into())
@@ -42,6 +40,8 @@ pub(crate) fn run(
             "relu_masked_fill_max: length mismatch".into(),
         ));
     }
+    let max_shape = reduce_out_shape(x.shape(), Some(program.axis_index))
+        .map_err(BackendError::ShapeMismatch)?;
     let to_u32 = |v: usize| {
         u32::try_from(v).map_err(|_| {
             BackendError::KernelLaunchFailed("relu_masked_fill_max: u32 overflow".into())
@@ -68,6 +68,6 @@ pub(crate) fn run(
     .map_err(launch_err)?;
 
     let y = Tensor::new(y_buf.read_to_vec(), x.shape()).map_err(BackendError::ShapeMismatch)?;
-    let m = Tensor::new(max_buf.read_to_vec(), max_shape).map_err(BackendError::ShapeMismatch)?;
+    let m = Tensor::new(max_buf.read_to_vec(), &max_shape).map_err(BackendError::ShapeMismatch)?;
     Ok((y, m))
 }
