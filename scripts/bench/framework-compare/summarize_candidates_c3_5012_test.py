@@ -13,14 +13,17 @@ import summarize_candidates_c3_5012 as s  # noqa: E402
 SHAS = ["aaaaaaa", "bbbbbbb", "ccccccc", "ddddddd"]
 
 
-def write(root, dev, mode, rev, vals, loss=2.0, finite=True):
+def write(root, dev, mode, rev, vals, loss=2.0, finite=True, aux_finite=True, **over):
     d = os.path.join(root, f"rev{rev}-{SHAS[rev]}-{mode}-T135")
     os.makedirs(d, exist_ok=True)
     for i, v in enumerate(vals):
-        row = {"kind": "step", "device": dev, "layer": "0", "step_us_median": v, "loss_first": loss,
-               "all_finite": finite, "pad_row_zero": True}
-        with open(os.path.join(d, f"r{i + 1}_{dev}_0.jsonl"), "w") as f:
-            f.write(json.dumps(row) + "\n")
+        for layer in ("0", "a"):
+            row = {"kind": "step", "device": dev, "layer": layer, "mask_mode": mode, "seq_len": 135,
+                   "steps": 60, "step_us_median": v, "loss_first": loss,
+                   "all_finite": finite if layer == "0" else aux_finite, "pad_row_zero": True}
+            row.update(over)
+            with open(os.path.join(d, f"r{i + 1}_{dev}_{layer}.jsonl"), "w") as f:
+                f.write(json.dumps(row) + "\n")
 
 
 def flat(v, n=5):
@@ -72,6 +75,17 @@ class Steps(unittest.TestCase):
         out = self.run_steps(finite=False)
         self.assertIn("all_finite", out)
         self.assertIn("**E 総合** | | | | | **判定不能**", out)
+
+    def test_layer_a_not_finite(self):
+        out = self.run_steps(aux_finite=False)
+        self.assertIn("層 0・a のいずれかで成り立たない", out)
+        self.assertIn("**E 総合** | | | | | **判定不能**", out)
+
+    def test_condition_mismatch(self):
+        for over in ({"seq_len": 256}, {"steps": 30}, {"mask_mode": "other"}, {"layer": "x"}):
+            out = self.run_steps(**over)
+            self.assertIn("測定条件が不一致", out, over)
+            self.assertIn("**D1 総合** | | | | | **判定不能**", out, over)
 
     def test_loss_mismatch(self):
         with tempfile.TemporaryDirectory() as root:

@@ -40,17 +40,43 @@ def read_rows(path):
     return rows
 
 
-def load_layer0(d, device):
+SEQ_LEN, STEPS = 135, 60
+LAYERS = ("0", "a")  # step 行を持つ層（層 b は op 行だけで hard 条件の項目がない）
+
+
+def step_row(path, device, mode, layer):
+    """step 行を 1 つ読み、測定条件（device・layer・mask_mode・seq_len・steps）が期待と違えば ValueError。"""
+    step = [r for r in read_rows(path) if r.get("kind") == "step"]
+    if len(step) != 1:
+        raise ValueError(f"{path}: step 行が 1 行でない")
+    r = step[0]
+    want = {"device": device, "layer": layer, "mask_mode": mode, "seq_len": SEQ_LEN, "steps": STEPS}
+    for k, v in want.items():
+        if r.get(k) != v:
+            raise ValueError(f"{path}: {k}={r.get(k)!r} が期待 {v!r} と違う")
+    return r
+
+
+def hard_ok(r):
+    return r.get("all_finite") is True and r.get("pad_row_zero") is True
+
+
+def load_layer0(d, device, mode):
     """round ごとの層 0 の step 行。[(step_us_median, loss_first, hard_ok)]"""
     out = []
     for p in sorted(glob.glob(os.path.join(d, f"r*_{device}_0.jsonl"))):
-        step = [r for r in read_rows(p) if r.get("kind") == "step"]
-        if len(step) != 1:
-            raise ValueError(f"{p}: step 行が 1 行でない")
-        r = step[0]
-        out.append((float(r["step_us_median"]), float(r["loss_first"]),
-                    bool(r.get("all_finite")) and bool(r.get("pad_row_zero")) and r.get("device") == device))
+        r = step_row(p, device, mode, "0")
+        out.append((float(r["step_us_median"]), float(r["loss_first"]), hard_ok(r)))
     return out
+
+
+def layers_hard_ok(d, device, mode):
+    """層 0・a の全 run で all_finite・pad_row_zero が成り立つか（層 a は時間の判定に使わない）。"""
+    for layer in LAYERS:
+        for p in sorted(glob.glob(os.path.join(d, f"r*_{device}_{layer}.jsonl"))):
+            if not hard_ok(step_row(p, device, mode, layer)):
+                return False
+    return True
 
 
 def loss_close(a, b):
@@ -88,12 +114,18 @@ def build(root):
                     data[(dev, mode, rev)] = None
                     bad.append(f"{dev}/{mode}/rev{rev}: 記録なし")
                     continue
-                rows = load_layer0(revs[k][1], dev)
+                try:
+                    rows = load_layer0(revs[k][1], dev, mode)
+                    layers_ok = layers_hard_ok(revs[k][1], dev, mode)
+                except ValueError as e:  # 測定条件の不一致は判定不能（採用しない）
+                    data[(dev, mode, rev)] = None
+                    bad.append(f"{dev}/{mode}/rev{rev}: 測定条件が不一致: {e}")
+                    continue
                 data[(dev, mode, rev)] = rows
                 if len(rows) < MIN_ROUNDS:
                     bad.append(f"{dev}/{mode}/rev{rev}: round が {len(rows)} < {MIN_ROUNDS}")
-                if not all(r[2] for r in rows):
-                    bad.append(f"{dev}/{mode}/rev{rev}: all_finite／pad_row_zero／device が成り立たない")
+                if not (all(r[2] for r in rows) and layers_ok):
+                    bad.append(f"{dev}/{mode}/rev{rev}: all_finite／pad_row_zero が層 0・a のいずれかで成り立たない")
             ok = [data[(dev, mode, r)] for r in range(4) if data[(dev, mode, r)]]
             lf = [x[1] for rows in ok for x in rows]
             if lf and not all(loss_close(lf[0], x) for x in lf):
