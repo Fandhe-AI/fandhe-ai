@@ -227,42 +227,6 @@ impl MetalElementwise {
         Ok(out_buf.read_to_vec())
     }
 
-    /// 二項＋スカラー演算共通の起動手続き（`masked_fill` 専用。イシュー
-    /// #1637）。[`Self::run_binary`] と同一構造だがスカラー `value` を
-    /// 追加で `setBytes_length_atIndex` する。
-    fn run_binary_scalar(
-        &self,
-        ctx: &MetalContext,
-        pipeline: &MtlPipeline,
-        x: &[f32],
-        mask: &[f32],
-        value: f32,
-    ) -> Result<Vec<f32>, MetalError> {
-        validate_elementwise_binary_dims(x.len(), mask.len())?;
-        let numel = x.len();
-        if numel == 0 {
-            return Ok(Vec::new());
-        }
-
-        let x_buf = MetalBuffer::new_with_data(ctx, x)?;
-        let mask_buf = MetalBuffer::new_with_data(ctx, mask)?;
-        let out_buf = MetalBuffer::alloc_uninit_pooled(ctx, numel)?;
-
-        ctx.dispatch_sync(|encoder| {
-            encode_binary_scalar_dispatch(
-                encoder,
-                pipeline,
-                &x_buf,
-                &mask_buf,
-                &out_buf,
-                value,
-                numel as u32,
-            );
-        })?;
-
-        Ok(out_buf.read_to_vec())
-    }
-
     /// 条件テンソルによる要素選択（`torch.where` 相当。イシュー #1637）。
     pub fn run_where_f32(
         &self,
@@ -283,7 +247,43 @@ impl MetalElementwise {
         mask: &[f32],
         value: f32,
     ) -> Result<Vec<f32>, MetalError> {
-        self.run_binary_scalar(ctx, &self.masked_fill_f32, x, mask, value)
+        validate_elementwise_binary_dims(x.len(), mask.len())?;
+        let numel = x.len();
+        if numel == 0 {
+            return Ok(Vec::new());
+        }
+
+        let x_buf = MetalBuffer::new_with_data(ctx, x)?;
+        let mask_buf = MetalBuffer::new_with_data(ctx, mask)?;
+        let out_buf = MetalBuffer::alloc_uninit_pooled(ctx, numel)?;
+
+        ctx.dispatch_sync(|encoder| {
+            self.encode_masked_fill(encoder, &x_buf, &mask_buf, &out_buf, value, numel as u32);
+        })?;
+
+        Ok(out_buf.read_to_vec())
+    }
+
+    /// 呼び出し元の encoder へ `masked_fill` を積む（`relu_masked_fill_max` 専用）。
+    /// - 前提: `numel` は検証済みで、3 バッファはいずれも `numel` 要素以上
+    pub(crate) fn encode_masked_fill(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &MetalBuffer,
+        mask_buf: &MetalBuffer,
+        out_buf: &MetalBuffer,
+        value: f32,
+        numel: u32,
+    ) {
+        encode_binary_scalar_dispatch(
+            encoder,
+            &self.masked_fill_f32,
+            x_buf,
+            mask_buf,
+            out_buf,
+            value,
+            numel,
+        );
     }
 
     /// 単項演算共通の起動手続き。[`Self::run_binary`] と同一構造。
