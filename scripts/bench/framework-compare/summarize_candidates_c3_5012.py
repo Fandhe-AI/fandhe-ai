@@ -71,7 +71,9 @@ def load_layer0(d, device, mode):
 
 
 def layers_hard_ok(d, device, mode):
-    """層 0・a の全 run で all_finite・pad_row_zero が成り立つか（層 a は時間の判定に使わない）。
+    """(層 0・a の全 run で all_finite・pad_row_zero が成り立つか, 層 a の loss_first 一覧)。
+
+    層 a は時間の判定に使わない。loss_first は rev 間一致の検査用に返す。
 
     層ごとの round 集合が層 0 と一致しない（欠落・過不足）ときは ValueError（判定不能）。
     """
@@ -82,11 +84,16 @@ def layers_hard_ok(d, device, mode):
     for layer in LAYERS:
         if rounds[layer] != base:
             raise ValueError(f"{d}: 層 {layer} の round 集合 {rounds[layer]} が層 {LAYERS[0]} の {base} と一致しない")
+    ok, losses = True, []
     for layer in LAYERS:
         for p in files[layer]:
-            if not hard_ok(step_row(p, device, mode, layer)):
-                return False
-    return True
+            r = step_row(p, device, mode, layer)
+            ok = ok and hard_ok(r)
+            if layer != LAYERS[0]:
+                if not isinstance(r.get("loss_first"), (int, float)):
+                    raise ValueError(f"{p}: loss_first が数値でない")
+                losses.append(float(r["loss_first"]))
+    return ok, losses
 
 
 def loss_close(a, b):
@@ -118,6 +125,7 @@ def build(root):
     data, bad = {}, []
     for dev in DEVICES:
         for mode in MODES:
+            a_losses = []
             for rev in range(4):
                 k = (rev, mode)
                 if k not in revs:
@@ -126,18 +134,19 @@ def build(root):
                     continue
                 try:
                     rows = load_layer0(revs[k][1], dev, mode)
-                    layers_ok = layers_hard_ok(revs[k][1], dev, mode)
+                    layers_ok, a_loss = layers_hard_ok(revs[k][1], dev, mode)
                 except ValueError as e:  # 測定条件の不一致は判定不能（採用しない）
                     data[(dev, mode, rev)] = None
                     bad.append(f"{dev}/{mode}/rev{rev}: 測定条件が不一致: {e}")
                     continue
                 data[(dev, mode, rev)] = rows
+                a_losses.extend(a_loss)
                 if len(rows) < MIN_ROUNDS:
                     bad.append(f"{dev}/{mode}/rev{rev}: round が {len(rows)} < {MIN_ROUNDS}")
                 if not (all(r[2] for r in rows) and layers_ok):
                     bad.append(f"{dev}/{mode}/rev{rev}: all_finite／pad_row_zero が層 0・a のいずれかで成り立たない")
             ok = [data[(dev, mode, r)] for r in range(4) if data[(dev, mode, r)]]
-            lf = [x[1] for rows in ok for x in rows]
+            lf = [x[1] for rows in ok for x in rows] + a_losses
             if lf and not all(loss_close(lf[0], x) for x in lf):
                 bad.append(f"{dev}/{mode}: loss_first が rev の間で一致しない")
     return revs, data, bad

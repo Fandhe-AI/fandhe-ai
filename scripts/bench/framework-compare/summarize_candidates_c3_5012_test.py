@@ -104,6 +104,18 @@ class Steps(unittest.TestCase):
         self.assertIn("metal/add: loss_first が rev の間で一致しない", out)
         self.assertIn("**D1 総合** | | | | | **判定不能**", out)
 
+    def test_loss_mismatch_layer_a(self):
+        with tempfile.TemporaryDirectory() as root:
+            fill_all(root, flat(30000.0))
+            path = os.path.join(root, f"rev3-{SHAS[3]}-add-T135", "r1_metal_a.jsonl")
+            row = json.loads(open(path).read())
+            row["loss_first"] = 999.0
+            with open(path, "w") as f:
+                f.write(json.dumps(row) + "\n")
+            out = s.steps(root)
+        self.assertIn("metal/add: loss_first が rev の間で一致しない", out)
+        self.assertIn("**D1 総合** | | | | | **判定不能**", out)
+
     def test_missing_rev(self):
         with tempfile.TemporaryDirectory() as root:
             fill_all(root, flat(30000.0))
