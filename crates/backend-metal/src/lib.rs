@@ -475,6 +475,10 @@ pub mod reduce_model;
 #[cfg(target_os = "macos")]
 pub(crate) mod relu_add_max;
 pub(crate) mod relu_add_max_model;
+// `run_relu_masked_fill_max` の relu→masked_fill→軸 max 専用経路（イシュー #5009）。照合は GPU 非依存。
+#[cfg(target_os = "macos")]
+pub(crate) mod relu_masked_fill_max;
+pub(crate) mod relu_masked_fill_max_model;
 // `log_softmax` backward（イシュー #1952・親 #1947）の起動 API。
 // `reduce.rs` と同じ設計方針（実行時コンパイル・パイプライン保持・
 // 実行）。`MetalBackendOps::log_softmax_backward` から `context_cache::

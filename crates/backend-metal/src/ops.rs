@@ -8244,6 +8244,50 @@ impl BackendOps for MetalBackendOps {
         )
     }
 
+    fn fuses_relu_masked_fill_max(&self) -> bool {
+        true
+    }
+
+    /// `relu → masked_fill → 軸 max` を 1 回の往復で実行する（イシュー #5009）。
+    /// 形が対象外ならデバイスに触れる前に `Unsupported`／`ShapeMismatch` を返し、呼び出し元の従来経路へ戻す。
+    /// 値は per-op と同じカーネル列のため bit 一致する（詳細は `crate::relu_masked_fill_max`）。
+    fn run_relu_masked_fill_max(
+        &self,
+        x: &Tensor<f32>,
+        mask: &Tensor<f32>,
+        value: f32,
+        dim: Option<usize>,
+    ) -> Result<(Tensor<f32>, Tensor<f32>), BackendError> {
+        use crate::relu_masked_fill_max_model::{MatchReject, match_relu_masked_fill_max};
+        let program = match_relu_masked_fill_max(x.shape(), x.is_contiguous(), mask.shape(), dim)
+            .map_err(|r| match r {
+            MatchReject::Unsupported(why) => BackendError::Unsupported(format!(
+                "MetalBackendOps::run_relu_masked_fill_max: {why}"
+            )),
+            MatchReject::ShapeMismatch { lhs, rhs } => {
+                BackendError::ShapeMismatch(ShapeError::ShapeMismatch { lhs, rhs })
+            }
+        })?;
+        let max_shape = reduce_out_shape(x.shape(), dim).map_err(BackendError::ShapeMismatch)?;
+        checked_bytes_for::<f32>(x.shape()).map_err(BackendError::ShapeMismatch)?;
+        let mask_owned = mask.contiguous();
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let ew = context_cache::cached_elementwise(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        let reduce = context_cache::cached_reduce(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        crate::relu_masked_fill_max::run(
+            &ctx,
+            &ew,
+            &reduce,
+            &program,
+            x,
+            &mask_owned,
+            value,
+            &max_shape,
+        )
+    }
+
     /// REQ-14 の明示解放 API（イシュー #1021）。`crate::pool::
     /// MetalAllocator::release_cached`（内部メソッド。設計文書 §3.1
     /// 「2 段構成の命名規約」・§3.6 (2) のバックエンド別フェーズ表

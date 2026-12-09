@@ -4902,6 +4902,28 @@ pub trait BackendOps {
         ))
     }
 
+    /// `relu → masked_fill → 軸 max` を融合して実行できるか（遅延の可否を `amax` が続くか分かる前に決める）。
+    /// 既定は `false`。`true` のバックエンドは [`Self::run_relu_masked_fill_max`] を提供する。
+    fn fuses_relu_masked_fill_max(&self) -> bool {
+        false
+    }
+
+    /// `y = masked_fill(relu(x), mask, value)` と `m = max(y, dim)` を 1 回の往復で求める。
+    /// - 前提: `mask` は `x` と同 shape の f32 マスク（判定契約は [`Self::masked_fill`] と同じ）
+    /// - 戻り値: `(y, m)`。値は per-op（`relu`→`masked_fill`→`max`）と bit 一致する契約
+    /// - エラー: 既定は `Unsupported`。`Unsupported`／`ShapeMismatch` は呼び出し元が従来経路へ戻る
+    fn run_relu_masked_fill_max(
+        &self,
+        _x: &Tensor<f32>,
+        _mask: &Tensor<f32>,
+        _value: f32,
+        _dim: Option<usize>,
+    ) -> Result<(Tensor<f32>, Tensor<f32>), BackendError> {
+        Err(BackendError::Unsupported(
+            "run_relu_masked_fill_max: default fail-safe (no fused kernel available)".into(),
+        ))
+    }
+
     /// REQ-14 の明示解放 API。このバックエンドのデバイスメモリプールがアイドル保持している
     /// バッファを全て解放する。CUDA で `has_async_alloc()` が真の環境では、自作プール層の解放に
     /// 加え driver 側 memory pool のトリム（`cuMemPoolTrimTo(0)` 相当）・2 回の対象 stream 同期を
@@ -6375,6 +6397,16 @@ mod tests {
         let leaf = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], &[4]).unwrap();
         let leaves: Vec<&Tensor<f32>> = vec![&leaf];
         let result = ops.run_fused_then_max(&plan, &leaves, Some(0));
+        assert!(matches!(result, Err(BackendError::Unsupported(_))));
+    }
+
+    #[test]
+    fn run_relu_masked_fill_max_default_returns_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        assert!(!ops.fuses_relu_masked_fill_max());
+        let x = Tensor::new(vec![1.0, -2.0, 3.0, 4.0], &[4]).unwrap();
+        let mask = Tensor::new(vec![0.0, 1.0, 0.0, 0.0], &[4]).unwrap();
+        let result = ops.run_relu_masked_fill_max(&x, &mask, -1.0e9, Some(0));
         assert!(matches!(result, Err(BackendError::Unsupported(_))));
     }
 
