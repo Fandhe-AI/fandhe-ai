@@ -1071,7 +1071,7 @@ only）→ d_input（同期点を持つ）**」へ入れ替えた。
 
 #### 7.4.2 d_input 自身の同期境界は回収しない（結論）
 
-（補足: conv 逆伝播に限り、#5006 が view 保留と走査ローカルの保留リストで読み戻しを遅らせた。`docs/perf/train-c3-step-breakdown.md` §25。）
+（補足: conv 逆伝播に限り、#5006 が view 保留と走査ローカルの保留リストで読み戻しを遅らせた。`docs/perf/train-c3-step-breakdown.md` §25。さらに #5007 は積む段の後に `commit_open_batch`（commit のみ・待たない。同期点ではない）を呼ぶ。）
 
 §7.3.3 の (a)〜(c) の判定をそのまま採用し、d_input 自身の 2 件の同期
 境界（L1・L2 各層の `gemm_resident_lhs` 内 `synchronize`）は本イシュー

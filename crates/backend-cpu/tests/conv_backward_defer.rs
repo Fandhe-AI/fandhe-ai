@@ -34,24 +34,32 @@ struct Gated {
     device: Device,
     many_calls: Arc<AtomicUsize>,
     many_buffers: Arc<AtomicUsize>,
+    submits: Arc<AtomicUsize>,
 }
 
 struct Counters {
     calls: Arc<AtomicUsize>,
     buffers: Arc<AtomicUsize>,
+    submits: Arc<AtomicUsize>,
 }
 
 fn gated(device: Device) -> (Gated, Counters) {
     let calls = Arc::new(AtomicUsize::new(0));
     let buffers = Arc::new(AtomicUsize::new(0));
+    let submits = Arc::new(AtomicUsize::new(0));
     (
         Gated {
             inner: CpuBackendOps::new(),
             device,
             many_calls: calls.clone(),
             many_buffers: buffers.clone(),
+            submits: submits.clone(),
         },
-        Counters { calls, buffers },
+        Counters {
+            calls,
+            buffers,
+            submits,
+        },
     )
 }
 
@@ -124,6 +132,10 @@ impl BackendOps for Gated {
     fn memory_ops(&self) -> Option<&dyn MemoryOps> {
         Some(self)
     }
+    fn submit_device_work(&self) -> Result<(), BackendError> {
+        self.submits.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
     fn conv2d_backward_prefers_resident(&self) -> bool {
         true
     }
@@ -170,6 +182,17 @@ enum Shape {
 
 /// (`download_many` の呼び出し回数, 引数バッファ総数, 全 Var の勾配の bit 列)。
 fn run(device: Device, shape: Shape, defer: bool, hook: bool) -> (usize, usize, Vec<Vec<u32>>) {
+    let (calls, buffers, _submits, bits) = run_counted(device, shape, defer, hook);
+    (calls, buffers, bits)
+}
+
+/// `run` に `submit_device_work` の呼び出し回数を加えた版。
+fn run_counted(
+    device: Device,
+    shape: Shape,
+    defer: bool,
+    hook: bool,
+) -> (usize, usize, usize, Vec<Vec<u32>>) {
     let (ops, c) = gated(device);
     let tape = Tape::new_with_ops(Box::new(ops));
     let t =
@@ -240,6 +263,7 @@ fn run(device: Device, shape: Shape, defer: bool, hook: bool) -> (usize, usize, 
     (
         c.calls.load(Ordering::SeqCst),
         c.buffers.load(Ordering::SeqCst),
+        c.submits.load(Ordering::SeqCst),
         bits,
     )
 }
@@ -325,4 +349,15 @@ fn tape_reset_then_rerun_keeps_bits() {
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(c.calls.load(Ordering::SeqCst), 2);
+}
+
+/// 積む段ごとに commit だけの入口が 1 回呼ばれ（3 本）、遅延 off では呼ばれない。結果は bit 一致。
+#[test]
+fn submits_once_per_deferred_conv() {
+    let (_, _, subs_off, want) = run_counted(spoof(), Shape::Distinct, false, false);
+    let (calls_on, _, subs_on, got) = run_counted(spoof(), Shape::Distinct, true, false);
+    assert_eq!(subs_off, 0);
+    assert_eq!(subs_on, 3);
+    assert_eq!(calls_on, 1);
+    assert_eq!(got, want);
 }

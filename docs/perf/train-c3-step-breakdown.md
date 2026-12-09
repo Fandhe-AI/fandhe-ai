@@ -1188,3 +1188,8 @@ B arm の step 合計（ms／step。run 間の中央値）。固定費で説明�
   - hook・checkpoint・resident resolver がある走査、能力ゲートが false のバックエンドは遅らせない。
 - 検証: `crates/backend-cpu/tests/conv_backward_defer.rs`（`download_many` 回数 3 → 1・全 Var の bit 一致）。Metal 実機は `crates/facade/tests/metal_conv_backward_defer_real_device.rs`（`#[ignore]`）。
 - step 時間の測り直しは Phase 2（#5012）で行う。
+- D2（#5007）: 積む段のたびに `BackendOps::submit_device_work`（待たずに commit。既定 no-op）を呼ぶ。読み戻しの位置・加算順は変えず、次の分岐のホスト VJP・upload と GPU 実行を重ねる狙い。
+  - 置き場所は `BackendOps`（`synchronize_device` の隣）。`MemoryOps` へ置くと `PooledMemory` などのパススルーの転送漏れで既定 no-op に黙って落ちる。no-op でも後続の同期が commit と完了待ちを行うため正しさは不変。
+  - 次の分岐の upload（`new_with_data`）はキューにも `synchronize` にも触れず待たない（コードの読み。実機の待ち回数は未検証）。
+  - 寿命: encode 時の `in_flight` retain と `defer_pool_return`（committed を in_flight と判定）により、commit 済みで未完了の cb があってもバッファは返却されない。
+  - 検証: CPU の計数テスト（`conv_backward_defer.rs`。呼び出し 3 回・遅延 off は 0 回）。Metal は `context.rs` の `commit_open_batch_commits_without_waiting`（実機・`#[ignore]`）。効果の実測は #5012。
