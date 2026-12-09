@@ -1,0 +1,106 @@
+イシュー #5000: C3 学習中の GPU の周波数とアイドル率を powermetrics で記録し、起動の跳ねの候補 (1) を確かめる手順
+（負荷をかけた記録の前に固定する。以降は「実施記録」への追記だけを行い、規則は変えない）
+
+目的
+  docs/perf/train-c3-step-breakdown.md §24.5 の候補 (1)「直前の GPU 空きが長いとき（build 1.18〜1.48 ms）に GPU の状態が
+  下がり、起動（commit→GPU 開始）が 0.29〜0.35 ms 遅れる」を、GPU の周波数・アイドル率・電力の分布から間接的に確かめる。
+
+道具
+  - 記録: scripts/bench/framework-compare/run_gpu_power_c3_5000.sh（1 条件 1 記録。前後に ps_gate_c3_4833.sh・窓 10 秒）
+  - sudo は sudoers（/etc/sudoers.d/devbox-powermetrics）が許す次の完全一致のコマンドだけを使う:
+      sudo -n /usr/bin/powermetrics --samplers gpu_power -i 100 -n 600
+    出力は devbox の権限のままリダイレクトで保存する。ほかの sudo・システム設定の変更はしない。
+  - 負荷:
+      C3 add／fill: crates/facade/examples/c3_train_breakdown.rs（--device metal --layer 0 --seq-len 135 --warmup 10、
+        --steps は add 2500・fill 2200 で 80 秒前後。§23 の #4972 と同じ引数で、steps だけが違う）
+      #4990 の cb: crates/backend-metal/examples/cmdbuf_fixed_cost.rs の hold モード（--hold=<条件名> --seconds=80）。
+        1 条件だけを 80 秒流し続け、cb ごとの行は書かず、host の commit→GPU 開始と 1 個あたり round_trip の中央値の
+        要約 1 行だけを書く（cb の作り方・待ち方・検査は #4990 の既定モードと同じ）。
+  - 集計: scripts/bench/framework-compare/summarize_gpu_power_c3_5000.py（標準ライブラリのみ・テスト付き）
+  - リビジョン: 記録に使う sha は実施記録に書く（git archive を ~/fandhe-ai-<sha> に展開し release build）。
+
+条件（1 記録 = powermetrics 600 サンプル・60 秒）
+  (a) idle              無負荷の基準
+  (b) c3-add            C3 学習・マスクの書き方 add
+  (c) c3-fill           C3 学習・マスクの書き方 fill
+  (d) burst-small-k16   #4990 の burst（16 個を続けて commit し最後だけ待つ。バッチ間 1 ms）
+  (e) sync-small-g1000  #4990 の sync・間隔 1000 µs（固定費の跳ねの前。commit→GPU 開始 0.20 ms）
+  (f) sync-small-g5000  #4990 の sync・間隔 5000 µs（固定費の跳ねの後。同 0.65 ms。跳ねの有無の対照として足す）
+  順序（2 round・鏡像。熱とずれを打ち消す。各記録の間は 30 秒あける）:
+    round 1: idle c3-add c3-fill burst g1000 g5000 idle
+    round 2: g5000 g1000 burst c3-fill c3-add idle
+  (a) は round の両端で取り、GPU を使う他のジョブがないことの裏づけにも使う（ps ゲートは CPU しか見ず、自ユーザーを除くため）。
+
+記録の形（1 条件）
+  同じシェルで powermetrics をバックグラウンド起動 → 負荷を開始 → wait <powermetrics の pid> → wait <負荷の pid>。
+  powermetrics の終了時に負荷が終わっていたら（kill -0 で生存確認。シグナルは送らない）その記録は無効（終了コード 6）。
+  pgrep -f の待機ループは使わない。開始・終了の UTC 時刻を timing.txt に残す。
+
+集計（条件ごと）
+  - 出力形式は (a) の最初の記録の実物を見て確かめ、実施記録に書く。推測でパースしない。
+  - パースは fail-closed: サンプル数が 600 でない・必要な行の欠落・未知の形の行は中断（その記録の数値は載せない）。
+  - 主の集計は先頭 50 サンプル（約 5 秒。負荷の起動・パイプラインのコンパイル・C3 の warmup を含む）を除いた 550 サンプル。
+    全 600 サンプルの値も併記する。サンプルの経過時間（ms）が出力にあれば重みに使う。
+  - 指標:
+      idle residency（%）の時間加重平均
+      active residency（%）の時間加重平均と、周波数ごとの residency（壁時計に対する %）の時間加重平均
+      active 時間に占める周波数ごとの割合（周波数ごとの residency ÷ その和）と、active 時間で重み付けた平均周波数
+      平均 GPU 電力（mW）の時間加重平均
+  - round 間の差 S（同じ条件の 2 round の差の絶対値）を指標ごとに出す。
+
+判定規則（候補 (1)。データを見る前に固定）
+  100 ms 間隔の集計は、cb ごとの 0.3 ms の跳ねを直接とらえられない。判定は状態の分布からの間接的な証拠にとどまる。
+  - 支持（間接）: 両 round で、g5000 の active 時間加重平均周波数が g1000 より低く、その差が両条件の S の大きいほうを超える。
+    または、両 round で g5000 の active 時間に占める最低周波数の割合が g1000 より高く、その差が同じく S を超える。
+    （直前の空きが長いと GPU の周波数状態が下がる、という候補 (1) の仕組みと同じ向き）
+    加えて C3 add／fill の active 時間に、burst より低い周波数の割合があることを併記する（C3 で同じ仕組みが起こりうる条件）。
+  - 判定不能: 上の条件を満たさないとき。g1000 と g5000 の分布に差がないことは否定の根拠にしない
+    （100 ms より短い電力状態の遷移・起床の遅れは、この集計に現れない可能性があるため）。
+  - 否定: この方法では出さない（上の理由）。
+  - 出力形式に周波数ごとの residency がない場合は、判定不能とし理由を書く。
+
+中断条件（満たさなければ数値を載せず「未計測（理由）」と書く）
+  ssh 不達・ps ゲートの発火（他のジョブは止めず kill せず中断して報告）・sudo の拒否・負荷が powermetrics より先に終わる・
+  負荷の失敗（C3 の all_finite・pad_row_zero が false、hold の検査違反）・サンプル数が 600 でない。
+
+運用
+  - 転送: git archive を ssh（-o ServerAliveInterval=30）で devbox のホームの ~/fandhe-ai-<sha> へ送り、
+    PATH=$HOME/.cargo/bin:$PATH で release build（-p fandhe-ai --example c3_train_breakdown、
+    -p fandhe-ai-backend-metal --example cmdbuf_fixed_cost）。
+  - 展開後は Spotlight（mds_stores・mdworker_shared）が落ち着くのを ps -axo の名前一致で待つ（pgrep -f は使わない）。
+  - 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前> を伏せ、保存データに grep・zgrep をかけて 0 件を確かめる。
+    sudo -l の出力（ホスト名を含む）は保存しない。
+  - 後片付けで消すのは自分の展開先・target だけ（他のプロセスを名前一致で kill しない）。
+  - 置き場: r1/<label>/・r2/<label>/（powermetrics.txt.gz・timing.txt・load.log・example.jsonl または hold.jsonl）、
+    gate_outer.log、summary.txt、PROCEDURE.txt
+
+範囲外
+  候補 A〜H の採否と実装（§24.8）、Shader Timeline の記録、計測点を追加するコード変更。
+
+実施記録（集計後に追記）
+- 日時・機体: 2026-12-08 22:22〜22:49 UTC、Mac mini（Apple M4・macOS 27.0.1）。リビジョン 09c81dd48（env/env_info.txt）。
+- 順序どおり 13 記録（round 1 の 7・round 2 の 6）を取った。各記録の UTC 時刻は <round>/<label>/timing.txt、記録順は driver.log。
+  ps ゲート（前後・窓 10 秒）はすべて通った（r1/gate_outer.log・r2/gate_outer.log）。負荷はすべて powermetrics の終了後 16〜18 秒まで
+  動いていた（timing.txt の load_alive_at_pm_end=1）。C3 の all_finite・pad_row_zero はすべて true、hold の検査違反はなかった。
+- 最初の (a)（r1/a-idle-1）の前に、同じバイナリの短い試走（sudo なし。hold 3 秒・C3 200 step）を 1 回行った（保存していない）。
+  展開直後の Spotlight が落ち着いたことを ps の名前一致で確かめてから記録した（最初の記録の pre ゲートの load は 7.45 だが他ジョブなし）。
+- 出力形式（r1/a-idle-1 の実物で確認）: 冒頭に Machine model・OS version・Boot arguments・Boot time の 4 行。以降は
+  "*** Sampled system activity (<時刻>) (<経過>ms elapsed) ***" の下に、GPU HW active frequency（MHz）・
+  GPU HW active residency（% と 15 個の周波数ごとの %）・GPU SW requested state（P1〜P15 の %）・GPU SW state（SW_P1〜SW_P15 の %）・
+  GPU idle residency（%）・GPU Power（mW）の 6 行。
+  % は "96%"・"97.36%"・".85%"（先頭の 0 なし）の形。周波数の並びは昇順ではない（1056 の次が 1053 など）ため、位置ではなく MHz の値で扱う。
+  周波数ごとの % の和は active residency と一致する（壁時計に対する %）。1 サンプルの経過は 103〜109 ms で、600 サンプルは約 62〜65 秒。
+  周波数ごとの % は丸めて出るため、和と active residency の差が 1 ポイントを超えるサンプルが burst だけで 7・11 個あった
+  （summary.txt の mismatch。集計には影響しない）。
+- 手順からの差分: summary.txt の「S」は記録間の最大 − 最小（idle は 3 記録）。判定に使う S は手順どおり g1000・g5000 の 2 round の差。
+- 匿名化: 保存データにユーザー名・ホスト名・コンピュータ名・/Users/ の grep・zgrep が 0 件であることを確かめた。
+  powermetrics の冒頭の Boot time の行は、取り込んだ後に "Boot time: <redacted>" へ置き換えた（集計には使わない）。
+  本書の devbox は計測用の役割アカウントの名前で、許可の場所とともにイシュー #5000 の本文に書かれている（生ログでは伏せている）。
+- sudo: 記録に使ったのは上の固定引数の powermetrics だけ。ほかに、接続確認で許可の範囲を見るため `sudo -n -l`（権限の一覧の表示のみ。
+  何も実行しない）を 1 回使った。出力はホスト名を含むため保存していない。
+- 道具の節の訂正: hold モードの hold.jsonl には、meta 1 行と要約 1 行のほかに、既定モードと同じ warmup の 50 行も入る
+  （hold 中の cb ごとの行は書かない）。集計は要約の行（hold: true）だけを読む。
+- round の表記: 記録に使った run_gpu_power_c3_5000.sh（09c81dd48）は hold の --round を 1 に固定していたため、r2/ の hold.jsonl も
+  "round":1 になっている。round はディレクトリ名（r1/・r2/）で識別し、集計の判定も r1・r2 に 1 記録ずつあることを検査する。
+  記録の後、スクリプトに round の引数（第 6 引数）と Boot time の伏せ字を足した（記録の値には影響しない）。
+- Mac mini には展開先 ~/fandhe-ai-09c81dd48（target を含む）を残した。記録の作業ディレクトリと試走の出力は取り込んだ後に消した。

@@ -1,0 +1,6 @@
+chip=Apple M4
+ProductName:		macOS ProductVersion:		27.0.1 BuildVersion:		26A434 
+rev=09c81dd48 (release build of examples c3_train_breakdown, cmdbuf_fixed_cost)
+rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)
+sudo_command=sudo -n /usr/bin/powermetrics --samplers gpu_power -i 100 -n 600
+2026-12-08T22:49:54Z

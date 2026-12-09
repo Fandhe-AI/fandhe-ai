@@ -1,0 +1,92 @@
+# 単位: % は壁時計に対する時間加重平均、mean_freq は active 時間で重み付けた平均周波数、low_share は active 時間に占める最低周波数の割合、power は時間加重平均（mW）。
+# 主の集計は先頭 50 サンプルを除く 550 サンプル（main）。all は全 600。
+
+## 記録ごと（round/label cond）
+r1/a-idle-1 idle
+  main: idle=99.38% active=0.62% freq_sum=0.62% mean_freq=787MHz low_share=11.6% power=1.0mW busy_samples=87/550 mismatch=0 sec=59.58
+  all : idle=99.41% active=0.59% freq_sum=0.59% mean_freq=786MHz low_share=11.5% power=0.9mW busy_samples=92/600 mismatch=0 sec=64.99
+  active の周波数別の割合 (main): 338:11.6% 796:73.7% 928:3.0% 1056:3.3% 1170:8.1% 1278:0.2%
+  SW requested state の割合 (main): P3:88.1% P4:2.8% P5:4.3% P6:4.6% P7:0.3%
+r1/a-idle-2 idle
+  main: idle=99.50% active=0.50% freq_sum=0.50% mean_freq=810MHz low_share=11.4% power=0.8mW busy_samples=80/550 mismatch=0 sec=59.56
+  all : idle=99.52% active=0.48% freq_sum=0.48% mean_freq=808MHz low_share=11.3% power=0.8mW busy_samples=85/600 mismatch=0 sec=64.96
+  active の周波数別の割合 (main): 338:11.4% 796:68.4% 928:1.8% 1056:4.7% 1170:13.1% 1278:0.6%
+  SW requested state の割合 (main): P3:86.3% P4:2.7% P5:5.0% P6:5.4% P7:0.6%
+r1/b-c3-add-1 c3-add
+  main: idle=2.50% active=97.50% freq_sum=97.49% mean_freq=1568MHz low_share=0.8% power=6337.3mW busy_samples=550/550 mismatch=0 sec=57.02
+  all : idle=2.56% active=97.44% freq_sum=97.44% mean_freq=1567MHz low_share=0.8% power=6302.1mW busy_samples=600/600 mismatch=0 sec=62.21
+  load: step_us_median=31560.1 steps=2500
+  active の周波数別の割合 (main): 338:0.8% 1578:99.2%
+  SW requested state の割合 (main): P9:0.1% P10:99.9%
+r1/c-c3-fill-1 c3-fill
+  main: idle=5.85% active=94.15% freq_sum=94.19% mean_freq=1564MHz low_share=1.1% power=4845.9mW busy_samples=550/550 mismatch=0 sec=57.05
+  all : idle=5.85% active=94.15% freq_sum=94.19% mean_freq=1562MHz low_share=1.1% power=4830.3mW busy_samples=600/600 mismatch=0 sec=62.24
+  load: step_us_median=35487.5 steps=2200
+  active の周波数別の割合 (main): 338:1.1% 1578:98.8%
+  SW requested state の割合 (main): P9:0.2% P10:99.8%
+r1/d-burst-1 burst-small-k16
+  main: idle=0.00% active=100.00% freq_sum=99.99% mean_freq=1372MHz low_share=0.0% power=518.9mW busy_samples=550/550 mismatch=7 sec=56.83
+  all : idle=0.21% active=99.79% freq_sum=99.78% mean_freq=1370MHz low_share=0.0% power=513.7mW busy_samples=599/600 mismatch=7 sec=62.00
+  load: n_cb=861744 host_commit_to_gpu_median=0.00021425 host_round_trip_per_cb_median=2.9508e-05
+  active の周波数別の割合 (main): 1056:0.2% 1170:2.1% 1278:12.3% 1338:51.5% 1470:33.2% 1578:0.8%
+  SW requested state の割合 (main): P5:0.3% P6:6.5% P7:17.7% P8:71.7% P9:3.7% P10:0.2%
+r1/e-g1000-1 sync-small-g1000
+  main: idle=0.00% active=100.00% freq_sum=100.00% mean_freq=800MHz low_share=0.0% power=164.7mW busy_samples=550/550 mismatch=0 sec=56.87
+  all : idle=0.21% active=99.79% freq_sum=99.79% mean_freq=800MHz low_share=0.0% power=163.8mW busy_samples=600/600 mismatch=0 sec=62.04
+  load: n_cb=63973 host_commit_to_gpu_median=0.000136125 host_round_trip_per_cb_median=0.000242
+  active の周波数別の割合 (main): 796:96.8% 928:3.1% 1056:0.1%
+  SW requested state の割合 (main): P3:99.6% P4:0.3%
+r1/f-g5000-1 sync-small-g5000
+  main: idle=89.86% active=10.14% freq_sum=10.15% mean_freq=670MHz low_share=27.6% power=10.8mW busy_samples=550/550 mismatch=0 sec=56.89
+  all : idle=89.90% active=10.10% freq_sum=10.11% mean_freq=669MHz low_share=27.7% power=10.5mW busy_samples=599/600 mismatch=0 sec=62.06
+  load: n_cb=14061 host_commit_to_gpu_median=0.000524417 host_round_trip_per_cb_median=0.000685625
+  active の周波数別の割合 (main): 338:27.6% 796:72.4%
+  SW requested state の割合 (main): P3:100.0%
+r2/a-idle-3 idle
+  main: idle=99.52% active=0.48% freq_sum=0.48% mean_freq=811MHz low_share=12.3% power=0.9mW busy_samples=78/550 mismatch=0 sec=59.55
+  all : idle=99.54% active=0.46% freq_sum=0.46% mean_freq=809MHz low_share=12.1% power=0.8mW busy_samples=83/600 mismatch=0 sec=64.94
+  active の周波数別の割合 (main): 338:12.3% 796:64.5% 928:4.1% 1056:6.0% 1170:12.4% 1278:0.8%
+  SW requested state の割合 (main): P3:84.9% P4:4.5% P5:5.0% P6:4.9% P7:0.7%
+r2/b-c3-add-2 c3-add
+  main: idle=2.51% active=97.49% freq_sum=97.49% mean_freq=1568MHz low_share=0.8% power=6447.5mW busy_samples=550/550 mismatch=0 sec=57.03
+  all : idle=2.55% active=97.45% freq_sum=97.45% mean_freq=1566MHz low_share=0.8% power=6417.3mW busy_samples=600/600 mismatch=0 sec=62.21
+  load: step_us_median=31534.6 steps=2500
+  active の周波数別の割合 (main): 338:0.8% 1578:99.2%
+  SW requested state の割合 (main): P9:0.1% P10:99.9%
+r2/c-c3-fill-2 c3-fill
+  main: idle=5.83% active=94.17% freq_sum=94.21% mean_freq=1564MHz low_share=1.2% power=4790.0mW busy_samples=550/550 mismatch=0 sec=57.06
+  all : idle=5.84% active=94.16% freq_sum=94.20% mean_freq=1562MHz low_share=1.2% power=4771.3mW busy_samples=600/600 mismatch=0 sec=62.25
+  load: step_us_median=35479.1 steps=2200
+  active の周波数別の割合 (main): 338:1.2% 1578:98.8%
+  SW requested state の割合 (main): P9:0.1% P10:99.9%
+r2/d-burst-2 burst-small-k16
+  main: idle=0.00% active=100.00% freq_sum=99.99% mean_freq=1363MHz low_share=0.0% power=467.9mW busy_samples=550/550 mismatch=11 sec=56.83
+  all : idle=0.21% active=99.79% freq_sum=99.77% mean_freq=1362MHz low_share=0.0% power=463.7mW busy_samples=599/600 mismatch=11 sec=62.00
+  load: n_cb=861632 host_commit_to_gpu_median=0.00021675 host_round_trip_per_cb_median=2.949e-05
+  active の周波数別の割合 (main): 1056:0.2% 1170:3.1% 1278:14.5% 1338:53.0% 1470:28.9% 1578:0.5%
+  SW requested state の割合 (main): P5:0.6% P6:8.1% P7:21.1% P8:66.8% P9:3.3% P10:0.1%
+r2/e-g1000-2 sync-small-g1000
+  main: idle=0.00% active=100.00% freq_sum=100.01% mean_freq=800MHz low_share=0.0% power=156.7mW busy_samples=550/550 mismatch=0 sec=56.87
+  all : idle=0.21% active=99.79% freq_sum=99.79% mean_freq=800MHz low_share=0.0% power=155.6mW busy_samples=599/600 mismatch=0 sec=62.04
+  load: n_cb=64075 host_commit_to_gpu_median=0.000133875 host_round_trip_per_cb_median=0.000238624
+  active の周波数別の割合 (main): 796:97.1% 928:2.8% 1056:0.1%
+  SW requested state の割合 (main): P3:99.6% P4:0.4%
+r2/f-g5000-2 sync-small-g5000
+  main: idle=90.07% active=9.93% freq_sum=9.93% mean_freq=666MHz low_share=28.3% power=8.4mW busy_samples=550/550 mismatch=0 sec=56.88
+  all : idle=90.09% active=9.91% freq_sum=9.91% mean_freq=666MHz low_share=28.3% power=8.2mW busy_samples=599/600 mismatch=0 sec=62.06
+  load: n_cb=14053 host_commit_to_gpu_median=0.000528417 host_round_trip_per_cb_median=0.000685417
+  active の周波数別の割合 (main): 338:28.3% 796:71.7%
+  SW requested state の割合 (main): P3:100.0%
+
+## 条件ごと（main。記録順に並べ、S は記録間の最大 - 最小）
+idle: idle=99.38/99.50/99.52 S=0.15 active=0.62/0.50/0.48 S=0.15 mean_freq=787/810/811 S=24 low_share=11.6/11.4/12.3 S=0.8 power=1.0/0.8/0.9 S=0.1
+c3-add: idle=2.50/2.51 S=0.01 active=97.50/97.49 S=0.01 mean_freq=1568/1568 S=0 low_share=0.8/0.8 S=0.0 power=6337.3/6447.5 S=110.2
+c3-fill: idle=5.85/5.83 S=0.02 active=94.15/94.17 S=0.02 mean_freq=1564/1564 S=0 low_share=1.1/1.2 S=0.0 power=4845.9/4790.0 S=55.9
+burst-small-k16: idle=0.00/0.00 S=0.00 active=100.00/100.00 S=0.00 mean_freq=1372/1363 S=9 low_share=0.0/0.0 S=0.0 power=518.9/467.9 S=51.0
+sync-small-g1000: idle=0.00/0.00 S=0.00 active=100.00/100.00 S=0.00 mean_freq=800/800 S=0 low_share=0.0/0.0 S=0.0 power=164.7/156.7 S=8.0
+sync-small-g5000: idle=89.86/90.07 S=0.21 active=10.14/9.93 S=0.21 mean_freq=670/666 S=3 low_share=27.6/28.3 S=0.7 power=10.8/8.4 S=2.3
+
+## 候補 (1) の判定: 支持（間接）
+- active 平均周波数: g5000-g1000 = -130.75・-133.66（r1・r2）、S = 3.17 → 候補 (1) と同じ向きで S を超える
+- 最低周波数の割合: g5000-g1000 = +27.61・+28.30（r1・r2）、S = 0.69 → 候補 (1) と同じ向きで S を超える
+- 100 ms 集計のため、cb ごとの 0.3 ms の跳ねは直接とらえられない（状態の分布からの間接的な証拠）。

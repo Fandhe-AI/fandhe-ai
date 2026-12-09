@@ -1,0 +1,10 @@
+cond=sync-small-g1000 label=e-g1000-2
+load_pre={ 1.34 1.57 2.09 }
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+pm_start=2026-12-08T22:39:22.316Z
+load_start=2026-12-08T22:39:22.325Z
+pm_end=2026-12-08T22:40:24.478Z pm_rc=0
+load_end=2026-12-08T22:40:42.571Z load_rc=0 load_alive_at_pm_end=1
+load_post={ 1.54 1.58 2.05 }

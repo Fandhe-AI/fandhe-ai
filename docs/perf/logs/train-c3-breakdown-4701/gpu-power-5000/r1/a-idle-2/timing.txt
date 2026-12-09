@@ -1,0 +1,8 @@
+cond=idle label=a-idle-2
+load_pre={ 1.48 1.87 2.35 }
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+pm_start=2026-12-08T22:35:16.144Z
+pm_end=2026-12-08T22:36:21.248Z pm_rc=0
+load_post={ 1.35 1.74 2.27 }

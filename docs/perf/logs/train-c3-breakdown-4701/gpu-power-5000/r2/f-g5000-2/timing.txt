@@ -1,0 +1,10 @@
+cond=sync-small-g5000 label=f-g5000-2
+load_pre={ 1.23 1.65 2.21 }
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+pm_start=2026-12-08T22:37:11.663Z
+load_start=2026-12-08T22:37:11.672Z
+pm_end=2026-12-08T22:38:13.841Z pm_rc=0
+load_end=2026-12-08T22:38:31.918Z load_rc=0 load_alive_at_pm_end=1
+load_post={ 1.52 1.64 2.15 }

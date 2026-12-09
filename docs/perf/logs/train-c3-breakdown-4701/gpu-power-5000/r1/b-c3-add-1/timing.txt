@@ -1,0 +1,10 @@
+cond=c3-add label=b-c3-add-1
+load_pre={ 2.06 4.82 3.38 }
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+pm_start=2026-12-08T22:24:25.450Z
+load_start=2026-12-08T22:24:25.459Z
+pm_end=2026-12-08T22:25:27.789Z pm_rc=0
+load_end=2026-12-08T22:25:44.810Z load_rc=0 load_alive_at_pm_end=1
+load_post={ 1.37 3.96 3.17 }
