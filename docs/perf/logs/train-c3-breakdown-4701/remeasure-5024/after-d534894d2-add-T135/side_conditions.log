@@ -1,0 +1,90 @@
+== round1 pre 10:08:14
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+ 40.3 /sbin/launchd
+  3.0 /usr/libexec/opendirectoryd
+  0.5 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.5 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.3 /usr/libexec/sharingd
+== round1 post 10:08:25
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.4 /usr/libexec/runningboardd
+  1.9 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+  1.7 /usr/libexec/rapportd
+  1.5 /usr/sbin/bluetoothd
+  1.3 /usr/libexec/sharingd
+== round2 pre 10:09:25
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  5.5 /usr/libexec/airportd
+  5.3 /usr/libexec/wifip2pd
+  3.4 /usr/sbin/bluetoothd
+  3.3 /usr/libexec/runningboardd
+  3.2 /usr/libexec/sharingd
+== round2 post 10:09:35
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.3 /usr/sbin/bluetoothd
+  0.9 /usr/sbin/cfprefsd
+  0.9 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.6 /usr/libexec/sharingd
+  0.3 /usr/libexec/rapportd
+== round3 pre 10:10:36
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.9 /usr/sbin/bluetoothd
+  2.9 /usr/libexec/sharingd
+  1.6 /usr/libexec/nearbyd
+  1.5 /usr/libexec/rapportd
+  1.2 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+== round3 post 10:10:46
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.1 /usr/sbin/bluetoothd
+  1.8 /usr/sbin/cfprefsd
+  0.8 /usr/libexec/sharingd
+  0.7 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.5 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+== round4 pre 10:11:46
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.9 /usr/libexec/sharingd
+  1.5 /usr/sbin/bluetoothd
+  1.2 /usr/libexec/rapportd
+  1.2 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+  1.1 /usr/libexec/smd
+== round4 post 10:11:56
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.1 /usr/sbin/bluetoothd
+  0.9 /usr/libexec/sharingd
+  0.5 /usr/libexec/rapportd
+  0.5 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  0.4 /usr/libexec/nearbyd
+== round5 pre 10:12:57
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  3.6 /usr/sbin/bluetoothd
+  2.7 /usr/libexec/opendirectoryd
+  2.4 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  2.1 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.6 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+== round5 post 10:13:07
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.7 /usr/sbin/bluetoothd
+  2.5 /usr/libexec/sharingd
+  1.8 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  1.6 /usr/libexec/nearbyd
+  1.3 /usr/libexec/rapportd
