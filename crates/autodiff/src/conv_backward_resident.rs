@@ -69,8 +69,8 @@ pub struct ConvBackwardPending {
     g_shape: Vec<usize>,
     w_numel: usize,
     cout: usize,
-    want_bias: bool,
-    upstream: Tensor<f32>,
+    /// db 用の上流勾配。bias 無しなら保持しない（`Some` のときだけ db を計算する）。
+    bias_upstream: Option<Tensor<f32>>,
 }
 
 /// 能力ゲート付きの積む段。`prefers_resident` が `false` なら `Ok(None)`。
@@ -151,8 +151,7 @@ pub fn conv2d_backward_resident_begin_unchecked(
         g_shape: g_shape.to_vec(),
         w_numel,
         cout,
-        want_bias,
-        upstream: upstream.clone(),
+        bias_upstream: want_bias.then(|| upstream.clone()),
     }))
 }
 
@@ -189,12 +188,12 @@ pub fn conv2d_backward_resident_finish(
         .reshape(&pending.w_shape)
         .map_err(AutodiffError::Shape)?;
     // db は (n, p) 昇順の f64 逐次和（token 確認後。GPU 失敗時に無駄な計算をしない）。
-    let db = if pending.want_bias {
+    let db = if let Some(upstream) = &pending.bias_upstream {
         let g_shape = &pending.g_shape;
         let p = g_shape[2]
             .checked_mul(g_shape[3])
             .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
-        let g = crate::eval::dense_vec_ref(&pending.upstream);
+        let g = crate::eval::dense_vec_ref(upstream);
         let data = bias_grad_channels_f64(&g, g_shape[0], pending.cout, p)
             .map_err(AutodiffError::Shape)?;
         Some(Tensor::new(data, &[pending.cout]).map_err(AutodiffError::Shape)?)

@@ -301,10 +301,11 @@ use fandhe_ai_tensor_core::{
 /// `(offsets, grad.numel())`。
 type WeightCall = ((usize, Option<usize>), usize);
 
-/// `upload` の回数だけを数える `BackendOps` ラッパー（他は CPU へ委譲）。
+/// `upload`・読み戻し（`download`／`download_many` の呼び出し）の回数を数える `BackendOps` ラッパー（他は CPU へ委譲）。
 struct CountingOps {
     inner: CpuBackendOps,
     uploads: std::cell::Cell<usize>,
+    readbacks: std::cell::Cell<usize>,
     weight_calls: std::cell::RefCell<Vec<WeightCall>>,
 }
 
@@ -317,7 +318,15 @@ impl MemoryOps for CountingOps {
         self.inner.upload(t)
     }
     fn download(&self, b: &DeviceBuffer<f32>) -> Result<Tensor<f32>, BackendError> {
+        self.readbacks.set(self.readbacks.get() + 1);
         self.inner.download(b)
+    }
+    fn download_many(
+        &self,
+        buffers: &[&DeviceBuffer<f32>],
+    ) -> Result<Vec<Tensor<f32>>, BackendError> {
+        self.readbacks.set(self.readbacks.get() + 1);
+        self.inner.download_many(buffers)
     }
 }
 
@@ -389,6 +398,7 @@ fn resident_uploads_every_operand_each_call_and_tracks_replaced_values() {
     let ops = CountingOps {
         inner: CpuBackendOps::new(),
         uploads: std::cell::Cell::new(0),
+        readbacks: Default::default(),
         weight_calls: Default::default(),
     };
     let g = mk(3, &c.g_shape());
@@ -438,6 +448,7 @@ fn resident_does_not_plan_db_on_device() {
     let ops = CountingOps {
         inner: CpuBackendOps::new(),
         uploads: std::cell::Cell::new(0),
+        readbacks: Default::default(),
         weight_calls: Default::default(),
     };
     let (x, w, g) = (
@@ -506,4 +517,30 @@ fn begin_unsupported_input_returns_none_and_drop_without_finish_is_ok() {
         .unwrap()
         .expect("begin");
     drop(pending);
+}
+
+/// begin では読み戻しが起きず、finish の 1 回（`download_many`）でだけ起きる。
+#[test]
+fn begin_does_not_read_back_and_finish_reads_back_once() {
+    let c = &CASES[1];
+    let mk = |seed: u64, shape: &[usize]| {
+        Tensor::new(fill(seed, shape.iter().product()), shape).unwrap()
+    };
+    let ops = CountingOps {
+        inner: CpuBackendOps::new(),
+        uploads: std::cell::Cell::new(0),
+        readbacks: Default::default(),
+        weight_calls: Default::default(),
+    };
+    let (x, w, g) = (
+        mk(1, &c.x_shape()),
+        mk(2, &c.w_shape()),
+        mk(3, &c.g_shape()),
+    );
+    let pending = conv2d_backward_resident_begin_unchecked(&ops, &x, &w, &g, &c.params(), true)
+        .unwrap()
+        .expect("begin");
+    assert_eq!(ops.readbacks.get(), 0, "begin は読み戻さない");
+    conv2d_backward_resident_finish(&ops, pending).unwrap();
+    assert_eq!(ops.readbacks.get(), 1, "finish で 1 回だけ読み戻す");
 }
