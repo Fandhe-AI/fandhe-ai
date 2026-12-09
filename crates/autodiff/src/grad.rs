@@ -32,6 +32,203 @@ use crate::tape::{
 };
 use crate::var::Reduction;
 
+/// `Op::Conv2d` の勾配の行き先（input・weight・bias のノード）。
+#[derive(Clone, Copy)]
+pub(crate) struct ConvTargets {
+    pub(crate) input: NodeId,
+    pub(crate) weight: NodeId,
+    pub(crate) bias: Option<NodeId>,
+}
+
+fn check_conv2d_compute_dtype(
+    compute_dtype: fandhe_ai_tensor_core::ScalarDType,
+) -> Result<(), AutodiffError> {
+    if !matches!(
+        compute_dtype,
+        fandhe_ai_tensor_core::ScalarDType::F32
+            | fandhe_ai_tensor_core::ScalarDType::F16
+            | fandhe_ai_tensor_core::ScalarDType::Bf16
+    ) {
+        return Err(AutodiffError::InvalidArgument(format!(
+            "grad::vjp: Op::Conv2d has an unrecognized compute_dtype ({compute_dtype:?})"
+        )));
+    }
+    Ok(())
+}
+
+/// 常駐 backward の結果を VJP の寄与列（dX→input・dW→weight・db→bias の順）へ並べる。
+pub(crate) fn conv2d_resident_contributions(
+    t: ConvTargets,
+    (d_input, d_weight, d_bias): crate::conv_backward_resident::ConvGrads,
+) -> Vec<(NodeId, Tensor<f32>)> {
+    let mut contributions = vec![(t.input, d_input), (t.weight, d_weight)];
+    if let (Some(bias_id), Some(d_bias)) = (t.bias, d_bias) {
+        contributions.push((bias_id, d_bias));
+    }
+    contributions
+}
+
+/// `Op::Conv2d` の従来合成 backward（im2col＋GEMM。設計 `docs/conv-ops-design.md` §6）。常駐経路を試さない。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv2d_composite_vjp(
+    ops: &dyn BackendOps,
+    nodes: &[TapeNode],
+    upstream: &Tensor<f32>,
+    input_val: &Tensor<f32>,
+    weight_val: &Tensor<f32>,
+    t: ConvTargets,
+    params: &fandhe_ai_tensor_core::Conv2dParams,
+    saved_col: Option<Tensor<f32>>,
+) -> Result<Vec<(NodeId, Tensor<f32>)>, AutodiffError> {
+    let ConvTargets {
+        input,
+        weight,
+        bias,
+    } = t;
+    let input_shape = input_val.shape().to_vec();
+    let weight_shape = weight_val.shape().to_vec();
+
+    let groups = params.groups();
+    let cout = weight_shape[0];
+    let cout_g = cout / groups.max(1);
+
+    let upstream_shape = upstream.shape().to_vec();
+    let n_batch = upstream_shape[0];
+    let hout = upstream_shape[2];
+    let wout = upstream_shape[3];
+    let p = hout
+        .checked_mul(wout)
+        .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
+    // `upstream` は転置 view（`d_input` を返す上位層の VJP 等）で
+    // 来うるため、`reshape` の非 contiguous 拒否
+    // （`ShapeError::NonContiguousReshape`）を防ぐため
+    // `contiguous()` してから reshape する（設計 doc §6 冒頭
+    // 「`g = upstream.reshape([N, G, Cout_g, P])`」の前提）。
+    let g4 = upstream
+        .contiguous()
+        .reshape(&[n_batch, groups, cout_g, p])
+        .map_err(AutodiffError::Shape)?;
+
+    let im2col_shape = fandhe_ai_tensor_core::im2col_out_shape(&input_shape, params)
+        .map_err(AutodiffError::Shape)?;
+    let col = match saved_col {
+        Some(c) if c.shape() == im2col_shape.as_slice() => c,
+        Some(c) => {
+            return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
+                ShapeError::ShapeMismatch {
+                    lhs: c.shape().to_vec(),
+                    rhs: im2col_shape.clone(),
+                },
+            )));
+        }
+        None => im2col_with_fallback(ops, input_val, params, &im2col_shape)?,
+    };
+    let k_g = im2col_shape[2];
+
+    // d_weight（相関）: dw_full = gemm_batched_fp32_strict(g4, colᵀ)
+    //   -> [N, G, Cout_g, K_g] -> N 軸を f64 で縮約
+    //   -> [Cout, Cin_g, kH, kW] へ reshape。
+    let d_weight = conv2d_dw_from_col(ops, &g4, &col, groups, cout_g, k_g, &weight_shape)?;
+
+    // d_input（転置畳み込み）: d_col = gemm_batched_fp32_strict(w_matᵀ, g4)
+    //   -> [N, G, K_g, P] -> col2im。
+    let w_mat = weight_val
+        .contiguous()
+        .reshape(&[groups, cout_g, k_g])
+        .map_err(AutodiffError::Shape)?;
+    let w_mat_t = transpose_last2(&w_mat);
+    let d_col = ops
+        .gemm_batched_fp32_strict(&w_mat_t, &g4)
+        .map_err(AutodiffError::Backend)?;
+    let d_input = col2im_with_fallback(ops, &d_col, &input_shape, params)?;
+
+    let mut contributions = vec![(input, d_input), (weight, d_weight)];
+    if let Some(bias_id) = bias {
+        // d_bias[c] = Σ_{n, oh, ow} upstream[n, c, oh, ow]
+        //   （設計 doc §6.3。(n, oh, ow) 昇順の f64 逐次加算を 1 回 downcast。
+        //   `g4` は `[N, Cout, P]` と同一配置のため転置コピーせず直に縮約する）。
+        let cout_usize = weight_shape[0];
+        let bias_data = match g4.as_slice() {
+            Some(s) => fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(
+                s, n_batch, cout_usize, p,
+            ),
+            None => fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(
+                &eval::dense_vec(&g4),
+                n_batch,
+                cout_usize,
+                p,
+            ),
+        }
+        .map_err(AutodiffError::Shape)?;
+        let d_bias = build_tensor(bias_data, &nodes[bias_id.0].shape);
+        contributions.push((bias_id, d_bias));
+    }
+    Ok(contributions)
+}
+
+/// `Op::Conv2d` の逆伝播のうち、常駐 backward の積む段だけを行う（読み戻しは呼び出し側）。
+///
+/// 積む段の結果。
+pub(crate) enum ConvBegin {
+    /// `Conv2d` でない（呼び出し側が通常の `vjp` へ進む）。
+    NotConv,
+    /// 積み済み。読み戻しは呼び出し側。
+    Deferred(
+        ConvTargets,
+        Box<crate::conv_backward_resident::ConvBackwardPending>,
+    ),
+    /// 常駐 backward 未対応のため従来合成で計算済みの寄与（常駐経路は再試行しない）。
+    Composite(Vec<(NodeId, Tensor<f32>)>),
+}
+
+pub(crate) fn conv2d_begin_for_backward(
+    op: &Op,
+    nodes: &[TapeNode],
+    ops: &dyn BackendOps,
+    upstream: &Tensor<f32>,
+) -> Result<ConvBegin, AutodiffError> {
+    let Op::Conv2d {
+        input,
+        weight,
+        bias,
+        params,
+        compute_dtype,
+        saved_col,
+    } = op
+    else {
+        return Ok(ConvBegin::NotConv);
+    };
+    check_conv2d_compute_dtype(*compute_dtype)?;
+    let input_val = materialize_fallible(nodes, ops, *input)?;
+    let weight_val = materialize_fallible(nodes, ops, *weight)?;
+    let targets = ConvTargets {
+        input: *input,
+        weight: *weight,
+        bias: *bias,
+    };
+    let pending = crate::conv_backward_resident::conv2d_backward_resident_begin(
+        ops,
+        input_val,
+        weight_val,
+        upstream,
+        params,
+        bias.is_some(),
+    )?;
+    match pending {
+        Some(p) => Ok(ConvBegin::Deferred(targets, Box::new(p))),
+        None => Ok(ConvBegin::Composite(conv2d_composite_vjp(
+            ops,
+            nodes,
+            upstream,
+            input_val,
+            weight_val,
+            targets,
+            params,
+            saved_col.clone(),
+        )?)),
+    }
+}
+
 /// elementwise VJP（`Op::Mul`／`Op::Exp`／`Op::Tanh`／`Op::Sigmoid` の乗算、
 /// `backward.rs::accumulate` の fan-out 勾配合算）を `BackendOps`（forward と同じ
 /// CPU 並列／CUDA／Metal カーネル）経由で計算するか、ホスト逐次参照実装
@@ -1356,16 +1553,7 @@ pub(crate) fn vjp(
             compute_dtype,
             saved_col,
         } => {
-            if !matches!(
-                compute_dtype,
-                fandhe_ai_tensor_core::ScalarDType::F32
-                    | fandhe_ai_tensor_core::ScalarDType::F16
-                    | fandhe_ai_tensor_core::ScalarDType::Bf16
-            ) {
-                return Err(AutodiffError::InvalidArgument(format!(
-                    "grad::vjp: Op::Conv2d has an unrecognized compute_dtype ({compute_dtype:?})"
-                )));
-            }
+            check_conv2d_compute_dtype(compute_dtype)?;
             let input_val = materialize_fallible(nodes, ops, input)?;
             let weight_val = materialize_fallible(nodes, ops, weight)?;
             // 能力のあるバックエンドは常駐 backward で完了待ちを 1 回にまとめる（未対応は従来合成へ）。
@@ -1379,91 +1567,29 @@ pub(crate) fn vjp(
             )? {
                 let (d_input, d_weight, d_bias) =
                     crate::conv_backward_resident::conv2d_backward_resident_finish(ops, pending)?;
-                let mut contributions = vec![(input, d_input), (weight, d_weight)];
-                if let (Some(bias_id), Some(d_bias)) = (bias, d_bias) {
-                    contributions.push((bias_id, d_bias));
-                }
-                return Ok(contributions);
+                return Ok(conv2d_resident_contributions(
+                    ConvTargets {
+                        input,
+                        weight,
+                        bias,
+                    },
+                    (d_input, d_weight, d_bias),
+                ));
             }
-            let input_shape = input_val.shape().to_vec();
-            let weight_shape = weight_val.shape().to_vec();
-
-            let groups = params.groups();
-            let cout = weight_shape[0];
-            let cout_g = cout / groups.max(1);
-
-            let upstream_shape = upstream.shape().to_vec();
-            let n_batch = upstream_shape[0];
-            let hout = upstream_shape[2];
-            let wout = upstream_shape[3];
-            let p = hout
-                .checked_mul(wout)
-                .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
-            // `upstream` は転置 view（`d_input` を返す上位層の VJP 等）で
-            // 来うるため、`reshape` の非 contiguous 拒否
-            // （`ShapeError::NonContiguousReshape`）を防ぐため
-            // `contiguous()` してから reshape する（設計 doc §6 冒頭
-            // 「`g = upstream.reshape([N, G, Cout_g, P])`」の前提）。
-            let g4 = upstream
-                .contiguous()
-                .reshape(&[n_batch, groups, cout_g, p])
-                .map_err(AutodiffError::Shape)?;
-
-            let im2col_shape = fandhe_ai_tensor_core::im2col_out_shape(&input_shape, &params)
-                .map_err(AutodiffError::Shape)?;
-            let col = match saved_col {
-                Some(c) if c.shape() == im2col_shape.as_slice() => c,
-                Some(c) => {
-                    return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
-                        ShapeError::ShapeMismatch {
-                            lhs: c.shape().to_vec(),
-                            rhs: im2col_shape.clone(),
-                        },
-                    )));
-                }
-                None => im2col_with_fallback(ops, input_val, &params, &im2col_shape)?,
-            };
-            let k_g = im2col_shape[2];
-
-            // d_weight（相関）: dw_full = gemm_batched_fp32_strict(g4, colᵀ)
-            //   -> [N, G, Cout_g, K_g] -> N 軸を f64 で縮約
-            //   -> [Cout, Cin_g, kH, kW] へ reshape。
-            let d_weight = conv2d_dw_from_col(ops, &g4, &col, groups, cout_g, k_g, &weight_shape)?;
-
-            // d_input（転置畳み込み）: d_col = gemm_batched_fp32_strict(w_matᵀ, g4)
-            //   -> [N, G, K_g, P] -> col2im。
-            let w_mat = weight_val
-                .contiguous()
-                .reshape(&[groups, cout_g, k_g])
-                .map_err(AutodiffError::Shape)?;
-            let w_mat_t = transpose_last2(&w_mat);
-            let d_col = ops
-                .gemm_batched_fp32_strict(&w_mat_t, &g4)
-                .map_err(AutodiffError::Backend)?;
-            let d_input = col2im_with_fallback(ops, &d_col, &input_shape, &params)?;
-
-            let mut contributions = vec![(input, d_input), (weight, d_weight)];
-            if let Some(bias_id) = bias {
-                // d_bias[c] = Σ_{n, oh, ow} upstream[n, c, oh, ow]
-                //   （設計 doc §6.3。(n, oh, ow) 昇順の f64 逐次加算を 1 回 downcast。
-                //   `g4` は `[N, Cout, P]` と同一配置のため転置コピーせず直に縮約する）。
-                let cout_usize = weight_shape[0];
-                let bias_data = match g4.as_slice() {
-                    Some(s) => fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(
-                        s, n_batch, cout_usize, p,
-                    ),
-                    None => fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(
-                        &eval::dense_vec(&g4),
-                        n_batch,
-                        cout_usize,
-                        p,
-                    ),
-                }
-                .map_err(AutodiffError::Shape)?;
-                let d_bias = build_tensor(bias_data, &nodes[bias_id.0].shape);
-                contributions.push((bias_id, d_bias));
-            }
-            contributions
+            conv2d_composite_vjp(
+                ops,
+                nodes,
+                upstream,
+                input_val,
+                weight_val,
+                ConvTargets {
+                    input,
+                    weight,
+                    bias,
+                },
+                &params,
+                saved_col,
+            )?
         }
         // `conv3d_ops::conv3d`（im2col3d＋GEMM。イシュー #2158・設計
         // `docs/conv-ops-design.md` §16）。[`Op::Conv2d`] VJP の空間 3
