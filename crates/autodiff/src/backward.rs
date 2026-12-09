@@ -420,6 +420,8 @@ impl Tape {
                 grad::ConvBegin::Deferred(targets, pending) => {
                     if let Some(d) = defer.as_deref_mut() {
                         d.push(&nodes, id, targets, *pending);
+                        // 積んだ分を待たずに投入し、次の分岐のホスト処理と GPU 実行を重ねる。
+                        self.ops().submit_device_work()?;
                     }
                     Vec::new()
                 }

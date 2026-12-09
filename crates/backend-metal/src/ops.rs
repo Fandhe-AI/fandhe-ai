@@ -4206,6 +4206,15 @@ impl BackendOps for MetalBackendOps {
             .map_err(crate::memory::map_metal_error)
     }
 
+    /// 積んだコマンドバッファを待たずに commit する（イシュー #5007。
+    /// `BackendOps::submit_device_work` の Metal 実装）。
+    fn submit_device_work(&self) -> Result<(), BackendError> {
+        crate::context_cache::cached_context()
+            .map_err(crate::memory::map_metal_error)?
+            .commit_open_batch()
+            .map_err(crate::memory::map_metal_error)
+    }
+
     /// `crate::typed_f16::MetalBackendOps`（`impl TypedOps<f16>`）への
     /// capability accessor（イシュー #1705）。`typed_ops_f64` は
     /// オーバーライドせず既定 `None`（恒久 `Unsupported`。MSL に
