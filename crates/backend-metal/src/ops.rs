@@ -1371,6 +1371,17 @@ impl MhaEncoder<'_> {
     }
 }
 
+/// 統合 GEMM の計画エラーのうち、形の不適格（旧経路へ戻してよいもの）か。
+/// パイプライン構築の失敗・バッファ長の不一致などは含めず、呼び出し元が `Err` で返す。
+fn is_unified_gemm_shape_ineligible(e: &MetalError) -> bool {
+    matches!(
+        e,
+        MetalError::StridedTiledIneligible { .. }
+            | MetalError::DimensionExceedsU32 { .. }
+            | MetalError::DimProductOverflow
+    )
+}
+
 /// `DeviceBuffer` から Metal の確保実体（[`crate::buffer::MetalBuffer`]）を取り出す
 /// （`downcast` 失敗は `DeviceMismatch`、未確保は型付きエラー。`linear_forward_device_impl` の
 /// 取り出しと同じ検査を paged KV 用にまとめたもの）。
@@ -2773,30 +2784,34 @@ impl MetalBackendOps {
             apple7: ctx.caps().metal_apple7_supported,
             enabled: crate::conv_simdgroup_runtime::enabled(),
         };
-        let sg_route = plan.simdgroup(gate).and_then(|sg| {
-            let c = sg.gemm;
-            gemm.plan_strided_tiled(
-                &ctx,
-                w_buf.len(),
-                c.a_offset,
-                c.a_layout,
-                sg.geometry.col_numel(),
-                c.b_offset,
-                c.b_layout,
-                sg.geometry.cout_cols_numel(),
-                c.m,
-                c.n,
-                c.k,
-            )
-            .ok()
-            .map(|planned| (sg, planned))
-        });
+        let sg_route = match plan.simdgroup(gate) {
+            None => None,
+            Some(sg) => {
+                let c = sg.gemm;
+                match gemm.plan_strided_tiled(
+                    &ctx,
+                    w_buf.len(),
+                    c.a_offset,
+                    c.a_layout,
+                    sg.geometry.col_numel(),
+                    c.b_offset,
+                    c.b_layout,
+                    sg.geometry.cout_cols_numel(),
+                    c.m,
+                    c.n,
+                    c.k,
+                ) {
+                    Ok(planned) => Some((sg, planned)),
+                    // 形の不適格だけを旧経路へ戻す。パイプライン構築の失敗などは旧経路と同じく `Err`。
+                    Err(e) if is_unified_gemm_shape_ineligible(&e) => None,
+                    Err(e) => return Err(launch(e)),
+                }
+            }
+        };
         if let Some((sg, planned)) = sg_route {
-            crate::conv_simdgroup_runtime::record_route(
-                crate::conv_simdgroup_runtime::ConvRoute::FwdSimdgroup,
-            );
             let g = sg.geometry;
-            // 確保はすべて最初の encode より前に行う。col・GEMM 出力は後続の dispatch が全要素（pad 列を含む）を書く。
+            // 確保と検査（MT-3 を含む）はすべて最初の encode より前に行う。col・GEMM 出力は後続の dispatch が
+            // 全要素（pad 列を含む）を書く。
             let col = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, g.col_numel())
                 .map_err(launch)?;
             let cmat = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, g.cout_cols_numel())
@@ -2809,6 +2824,24 @@ impl MetalBackendOps {
                 .buffer
                 .as_ref()
                 .ok_or_else(|| missing("output"))?;
+            let bias_arg = match (b_buf, sg.bias_offset) {
+                (Some(bb), Some(off)) => Some((bb, off)),
+                _ => None,
+            };
+            let reorder = ic
+                .prepare_conv_cols_to_nchw(
+                    &cmat,
+                    out_buf,
+                    bias_arg,
+                    crate::im2col::ConvReorderShape {
+                        n_batch: g.n_batch,
+                        cout: g.cout,
+                        k_g: g.k_g,
+                        p: g.p,
+                        col_ld: g.col_ld,
+                    },
+                )
+                .map_err(launch)?;
             ic.encode_im2col_kmajor_tracked(&ctx, in_buf, &col, &sg.dims, g.col_ld, token)
                 .map_err(launch)?;
             gemm.encode_strided_tiled_planned_tracked(
@@ -2821,25 +2854,11 @@ impl MetalBackendOps {
                 token,
             )
             .map_err(launch)?;
-            let bias_arg = match (b_buf, sg.bias_offset) {
-                (Some(bb), Some(off)) => Some((bb, off)),
-                _ => None,
-            };
-            ic.encode_conv_cols_to_nchw_tracked(
-                &ctx,
-                &cmat,
-                out_buf,
-                bias_arg,
-                crate::im2col::ConvReorderShape {
-                    n_batch: g.n_batch,
-                    cout: g.cout,
-                    p: g.p,
-                    col_ld: g.col_ld,
-                },
-                sg.act_relu,
-                token,
-            )
-            .map_err(launch)?;
+            ic.encode_conv_cols_to_nchw_tracked(&ctx, &reorder, sg.act_relu, token)
+                .map_err(launch)?;
+            crate::conv_simdgroup_runtime::record_route(
+                crate::conv_simdgroup_runtime::ConvRoute::FwdSimdgroup,
+            );
             return Ok(out_dev_buf);
         }
         crate::conv_simdgroup_runtime::record_route(
@@ -3115,30 +3134,33 @@ impl MetalBackendOps {
             apple7: ctx.caps().metal_apple7_supported,
             enabled: crate::conv_simdgroup_runtime::enabled(),
         };
-        let sg_route = plan.simdgroup(gate).and_then(|sg| {
-            let c = sg.gemm;
-            gemm.plan_strided_tiled(
-                &ctx,
-                w_buf.len(),
-                c.a_offset,
-                c.a_layout,
-                sg.geometry.cout_cols_numel(),
-                c.b_offset,
-                c.b_layout,
-                sg.geometry.col_numel(),
-                c.m,
-                c.n,
-                c.k,
-            )
-            .ok()
-            .map(|planned| (sg, planned))
-        });
+        let sg_route = match plan.simdgroup(gate) {
+            None => None,
+            Some(sg) => {
+                let c = sg.gemm;
+                match gemm.plan_strided_tiled(
+                    &ctx,
+                    w_buf.len(),
+                    c.a_offset,
+                    c.a_layout,
+                    sg.geometry.cout_cols_numel(),
+                    c.b_offset,
+                    c.b_layout,
+                    sg.geometry.col_numel(),
+                    c.m,
+                    c.n,
+                    c.k,
+                ) {
+                    Ok(planned) => Some((sg, planned)),
+                    Err(e) if is_unified_gemm_shape_ineligible(&e) => None,
+                    Err(e) => return Err(launch(e)),
+                }
+            }
+        };
         if let Some((sg, planned)) = sg_route {
-            crate::conv_simdgroup_runtime::record_route(
-                crate::conv_simdgroup_runtime::ConvRoute::DxSimdgroup,
-            );
             let geo = sg.geometry;
-            // 確保はすべて最初の encode より前に行う。g の並べ替えと GEMM が全要素（pad 列を含む）を書く。
+            // 確保と検査（MT-3 を含む）はすべて最初の encode より前に行う。g の並べ替えと GEMM が全要素
+            // （pad 列を含む）を書く。
             let g_cols =
                 crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, geo.cout_cols_numel())
                     .map_err(launch)?;
@@ -3146,20 +3168,22 @@ impl MetalBackendOps {
                 .map_err(launch)?;
             let dx_dev_buf = mem.alloc_zeroed(&plan.input_shape)?;
             let dx_buf = metal_buffer_ref(&dx_dev_buf, "conv2d_backward_input_device: output")?;
-            ic.encode_conv_nchw_to_cols_tracked(
-                &ctx,
-                g_buf,
-                sg.g_offset,
-                &g_cols,
-                crate::im2col::ConvReorderShape {
-                    n_batch: geo.n_batch,
-                    cout: geo.cout,
-                    p: geo.p,
-                    col_ld: geo.col_ld,
-                },
-                token,
-            )
-            .map_err(launch)?;
+            let reorder = ic
+                .prepare_conv_nchw_to_cols(
+                    g_buf,
+                    sg.g_offset,
+                    &g_cols,
+                    crate::im2col::ConvReorderShape {
+                        n_batch: geo.n_batch,
+                        cout: geo.cout,
+                        k_g: geo.k_g,
+                        p: geo.p,
+                        col_ld: geo.col_ld,
+                    },
+                )
+                .map_err(launch)?;
+            ic.encode_conv_nchw_to_cols_tracked(&ctx, &reorder, token)
+                .map_err(launch)?;
             gemm.encode_strided_tiled_planned_tracked(
                 &ctx,
                 "conv_dx_simdgroup_gemm",
@@ -3172,6 +3196,9 @@ impl MetalBackendOps {
             .map_err(launch)?;
             ic.encode_col2im_kmajor_tracked(&ctx, &d_col, dx_buf, &sg.dims, geo.col_ld, token)
                 .map_err(launch)?;
+            crate::conv_simdgroup_runtime::record_route(
+                crate::conv_simdgroup_runtime::ConvRoute::DxSimdgroup,
+            );
             return Ok(dx_dev_buf);
         }
         crate::conv_simdgroup_runtime::record_route(

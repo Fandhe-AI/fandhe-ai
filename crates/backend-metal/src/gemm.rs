@@ -358,6 +358,8 @@ pub(crate) struct StridedTiledPlan {
     pattern: TransposePattern,
     a_offset: usize,
     b_offset: usize,
+    /// 計画時のバッファ論理長（encode 入口で照合する）。
+    lens: (usize, usize, usize),
 }
 
 /// naive・tiled・simdgroup の 3 パイプラインを保持するハンドル。
@@ -3215,13 +3217,14 @@ impl MetalGemm {
             pattern,
             a_offset,
             b_offset,
+            lens: (a_len, b_len, c_len),
         })
     }
 
     /// [`Self::plan_strided_tiled`] の計画を `ctx.encode` でバッチへ積む（待たない）。
     /// - 生存: `a_buf`・`b_buf`・`c_buf` は `resources` として GPU 完了まで retain される
     /// - 失敗: `token` は `encode` と同一ロック区間で登録される
-    /// - 前提: バッファは計画時と同じ長さ・layout で、`label` は fwd と dX で別名にする
+    /// - 前提: バッファは計画時と同じ論理長（不一致なら積まずに `Err`）・layout で、`label` は fwd と dX で別名にする
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_strided_tiled_planned_tracked(
         &self,
@@ -3233,6 +3236,15 @@ impl MetalGemm {
         c_buf: &MetalBuffer,
         token: &DispatchFailureCell,
     ) -> Result<TileConfig, MetalError> {
+        if (a_buf.len(), b_buf.len(), c_buf.len()) != planned.lens {
+            return Err(MetalError::StridedTiledIneligible {
+                detail: format!(
+                    "buffer lengths {:?} differ from the planned lengths {:?}",
+                    (a_buf.len(), b_buf.len(), c_buf.len()),
+                    planned.lens
+                ),
+            });
+        }
         let swizzle_enabled = self.swizzle_enabled;
         ctx.encode(
             label,

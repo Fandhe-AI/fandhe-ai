@@ -162,6 +162,19 @@ const SMALL: Shape = Shape {
     groups: 1,
 };
 
+/// dX の GEMM K（= Cout）が 8 の倍数だが 16 の倍数でない形（`-0` の符号例外を K 端の 8 要素で踏む）。
+const COUT24: Shape = Shape {
+    label: "cout24",
+    n: 3,
+    cin: 8,
+    cout: 24,
+    h: 1,
+    w: 10,
+    kernel: [1, 3],
+    pad: [0, 1],
+    groups: 1,
+};
+
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
     Unit,
@@ -482,6 +495,45 @@ fn special_values_and_negative_zero_new_matches_old() {
     let (old, _) = run_dx(&ops, &s, &w, &g, 0, false);
     assert!(same(&new, &old), "neg-zero: dX 新旧が bit 不一致");
     assert_parity("neg-zero dX", &new, &host_dx(&s, &w, &g));
+
+    // dX の符号例外（`fma(0, 0, -0) = +0`）: Cout = 24（K が 8 の倍数・16 の倍数でない）で、
+    // g の 0 と w の -0 を混ぜ、GEMM の積和が -0 を保つ列と +0 に変わる列を作る。
+    let s = COUT24;
+    let mut w = vec![0.0f32; s.w_len()];
+    for i in (0..w.len()).step_by(3) {
+        w[i] = -0.0;
+    }
+    for i in (1..w.len()).step_by(7) {
+        w[i] = -minsub;
+    }
+    let g: Vec<f32> = (0..s.g_len())
+        .map(|i| match i % 5 {
+            0 => 0.5,
+            1 => -0.0,
+            _ => 0.0,
+        })
+        .collect();
+    let (new, _) = run_dx(&ops, &s, &w, &g, 0, true);
+    let (old, _) = run_dx(&ops, &s, &w, &g, 0, false);
+    assert!(same(&new, &old), "neg-zero cout24: dX 新旧が bit 不一致");
+    assert_parity("neg-zero cout24 dX", &new, &host_dx(&s, &w, &g));
+    let (new, _) = run_dx(
+        &ops,
+        &s,
+        &unit(s.w_len(), 21),
+        &unit(s.g_len(), 22),
+        0,
+        true,
+    );
+    let (old, _) = run_dx(
+        &ops,
+        &s,
+        &unit(s.w_len(), 21),
+        &unit(s.g_len(), 22),
+        0,
+        false,
+    );
+    assert!(same(&new, &old), "cout24: dX 新旧が bit 不一致");
 }
 
 /// 診断（記録のみ・時間は assert しない）: 新経路の各 dispatch の GPU 時間と、新旧の全体の GPU 時間。
@@ -608,6 +660,7 @@ fn gpu_time_per_dispatch_diag() {
         let shape = ConvReorderShape {
             n_batch: geo.n_batch,
             cout: geo.cout,
+            k_g: geo.k_g,
             p: geo.p,
             col_ld: geo.col_ld,
         };
@@ -627,17 +680,12 @@ fn gpu_time_per_dispatch_diag() {
             )
             .expect("gemm");
         });
+        let reorder = ic
+            .prepare_conv_cols_to_nchw(&cmat, &nchw, Some((&b_buf, 0)), shape)
+            .expect("prepare reorder");
         let t_re = measure("fwd_cols_to_nchw_bias_relu", tag, &|| {
-            ic.encode_conv_cols_to_nchw_tracked(
-                &ctx,
-                &cmat,
-                &nchw,
-                Some((&b_buf, 0)),
-                shape,
-                true,
-                &token,
-            )
-            .expect("reorder");
+            ic.encode_conv_cols_to_nchw_tracked(&ctx, &reorder, true, &token)
+                .expect("reorder");
         });
         emit(format!(
             "{{\"stage\":\"fwd_three_dispatch_sum\",\"shape\":\"{tag}\",\"sum_us\":{:.1}}}",
@@ -691,11 +739,15 @@ fn gpu_time_per_dispatch_diag() {
         let bshape_r = ConvReorderShape {
             n_batch: bgeo.n_batch,
             cout: bgeo.cout,
+            k_g: bgeo.k_g,
             p: bgeo.p,
             col_ld: bgeo.col_ld,
         };
+        let g_reorder = ic
+            .prepare_conv_nchw_to_cols(&g_buf, 0, &g_cols, bshape_r)
+            .expect("prepare g reorder");
         let d_re = measure("dx_nchw_to_cols", tag, &|| {
-            ic.encode_conv_nchw_to_cols_tracked(&ctx, &g_buf, 0, &g_cols, bshape_r, &token)
+            ic.encode_conv_nchw_to_cols_tracked(&ctx, &g_reorder, &token)
                 .expect("g reorder");
         });
         let d_gemm = measure("dx_simdgroup_gemm", tag, &|| {

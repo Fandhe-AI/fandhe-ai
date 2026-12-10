@@ -506,6 +506,9 @@ impl ConvBackwardInputPlan {
             return None;
         }
         let geometry = ConvSimdgroupGeometry::new(self.n_batch, self.cout, self.k_g, self.p)?;
+        if self.dims.n_batch as usize != geometry.n_batch || self.dims.p as usize != geometry.p {
+            return None;
+        }
         if !im2col_model::kmajor_index_fits_i32(
             &self.dims,
             Im2colKind::Col2im,
@@ -1203,6 +1206,33 @@ mod simdgroup_tests {
         assert!(empty.simdgroup(GATE).is_none());
     }
 
+    /// `kmajor_index_fits_i32`／`ConvSimdgroupGeometry::new` の失敗と、`dims` と幾何の食い違いは `plan.simdgroup` でも `None`。
+    #[test]
+    fn plan_returns_none_for_unfit_shapes_and_mismatched_dims() {
+        let p =
+            Conv2dParams::new([1, 3], [1, 1], [0, 1_000_000_000], [1, 1_000_000_000], 1).unwrap();
+        assert!(
+            plan([1, 8, 1, 10], [8, 8, 1, 3], &p, 0, 0)
+                .simdgroup(GATE)
+                .is_none()
+        );
+        let p = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
+        let ok = plan([2, 8, 1, 9], [16, 8, 1, 3], &p, 0, 0);
+        assert!(ok.simdgroup(GATE).is_some());
+        let mut grid = ok.clone();
+        grid.cout = 8 * 65_536;
+        assert!(grid.simdgroup(GATE).is_none());
+        let mut overflow = ok.clone();
+        overflow.p = usize::MAX / 2;
+        assert!(overflow.simdgroup(GATE).is_none());
+        let mut bad = ok.clone();
+        bad.dims.n_batch += 1;
+        assert!(bad.simdgroup(GATE).is_none());
+        let mut bad = ok;
+        bad.dims.p += 1;
+        assert!(bad.simdgroup(GATE).is_none());
+    }
+
     /// `conv_nchw_to_cols_f32` のホスト模型（grid = (max(p, pad), cout, n_batch + 1)）。
     fn nchw_to_cols_model(g: &[f32], sg: &ConvBwdInputSimdgroupPlan) -> Vec<f32> {
         let geo = sg.geometry;
@@ -1233,8 +1263,84 @@ mod simdgroup_tests {
                 .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
     }
 
-    /// 3 段の dX を標準配置の参照（co 昇順 `mul_add` → `col2im_soft_f64`）と bit 比較する。
-    /// k-major の d_col は列 `j = n * P + p` を標準配置へ読み替えて渡す（シェーダの `col_idx` と同じ写像）。
+    /// `col2im_body<_, true>` のホスト逐語模型（`col_idx = (g*k_g + k_idx)*col_ld + col_j`・`col_j >= col_ld` は読まない）。
+    fn kmajor_col2im_model(d_col: &[f32], dims: &Im2colDims, col_ld: usize) -> Vec<f32> {
+        use crate::soft_f64::{add_f64_bits, narrow_f64_bits, widen_f32_bits};
+        let u = |v: u32| v as usize;
+        let (w_in, h_in, cin) = (u(dims.w_in), u(dims.h_in), u(dims.cin));
+        let mut out = vec![0.0f32; u(dims.numel)];
+        for (gid, slot) in out.iter_mut().enumerate() {
+            let mut rem = gid;
+            let w = rem % w_in;
+            rem /= w_in;
+            let h = rem % h_in;
+            rem /= h_in;
+            let c = rem % cin;
+            let n = rem / cin;
+            let (g, c_g) = (c / u(dims.cin_g), c % u(dims.cin_g));
+            let mut acc = widen_f32_bits(0.0f32.to_bits());
+            for kh_ in 0..u(dims.kh) {
+                let num_h = h as i64 + dims.ph as i64 - (kh_ * u(dims.dh)) as i64;
+                if num_h < 0 || num_h % dims.sh as i64 != 0 {
+                    continue;
+                }
+                let oh = (num_h / dims.sh as i64) as usize;
+                if oh >= u(dims.h_out) {
+                    continue;
+                }
+                for kw_ in 0..u(dims.kw) {
+                    let num_w = w as i64 + dims.pw as i64 - (kw_ * u(dims.dw)) as i64;
+                    if num_w < 0 || num_w % dims.sw as i64 != 0 {
+                        continue;
+                    }
+                    let ow = (num_w / dims.sw as i64) as usize;
+                    if ow >= u(dims.w_out) {
+                        continue;
+                    }
+                    let k_idx = (c_g * u(dims.kh) + kh_) * u(dims.kw) + kw_;
+                    let p_idx = oh * u(dims.w_out) + ow;
+                    let col_j = n * u(dims.p) + p_idx;
+                    if col_j >= col_ld {
+                        continue;
+                    }
+                    let col_idx = (g * u(dims.k_g) + k_idx) * col_ld + col_j;
+                    acc = add_f64_bits(acc, widen_f32_bits(d_col[col_idx].to_bits()));
+                }
+            }
+            *slot = f32::from_bits(narrow_f64_bits(acc));
+        }
+        out
+    }
+
+    /// dX の GEMM（`reverse` なら co 逆順の陰性対照）。`d_col[k, j] = sum_co w[co, k] * cols[co, j]`。
+    fn dx_gemm_model(
+        pl: &ConvBackwardInputPlan,
+        w: &[f32],
+        w_off: usize,
+        cols: &[f32],
+        col_ld: usize,
+        reverse: bool,
+    ) -> Vec<f32> {
+        let mut d_col = vec![0.0f32; pl.k_g * col_ld];
+        for k in 0..pl.k_g {
+            for j in 0..col_ld {
+                let mut acc = 0.0f32;
+                let mut step = |co: usize| {
+                    acc = w[w_off + co * pl.k_g + k].mul_add(cols[co * col_ld + j], acc);
+                };
+                if reverse {
+                    (0..pl.cout).rev().for_each(&mut step);
+                } else {
+                    (0..pl.cout).for_each(&mut step);
+                }
+                d_col[k * col_ld + j] = acc;
+            }
+        }
+        d_col
+    }
+
+    /// 3 段の dX（g の並べ替え → co 昇順 GEMM → k-major col2im）を、標準配置の参照
+    /// （co 昇順 `mul_add` → `col2im_soft_f64`）と bit 比較する。
     #[test]
     fn host_model_matches_reference_and_covers_everything() {
         let p13 = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
@@ -1259,19 +1365,10 @@ mod simdgroup_tests {
                 }
                 let cols = nchw_to_cols_model(&gv, &sg);
                 assert!(cols.iter().all(|v| v.to_bits() != SENTINEL), "case {ci}");
-                let mut d_col_km = vec![0.0f32; geo.col_numel()];
-                for k in 0..pl.k_g {
-                    for j in 0..geo.col_ld {
-                        let mut acc = 0.0f32;
-                        for co in 0..pl.cout {
-                            acc =
-                                wv[w_off + co * pl.k_g + k].mul_add(cols[co * geo.col_ld + j], acc);
-                        }
-                        d_col_km[k * geo.col_ld + j] = acc;
-                    }
-                }
+                let d_col_km = dx_gemm_model(&pl, &wv, w_off, &cols, geo.col_ld, false);
+                let got = kmajor_col2im_model(&d_col_km, &sg.dims, geo.col_ld);
+                // 標準配置の参照。
                 let mut d_col_std = vec![0.0f32; pl.col_numel];
-                let mut d_col_mapped = vec![0.0f32; pl.col_numel];
                 for n in 0..pl.n_batch {
                     for k in 0..pl.k_g {
                         for pp in 0..pl.p {
@@ -1281,19 +1378,32 @@ mod simdgroup_tests {
                                     .mul_add(gv[g_off + (n * pl.cout + co) * pl.p + pp], acc);
                             }
                             d_col_std[(n * pl.k_g + k) * pl.p + pp] = acc;
-                            d_col_mapped[(n * pl.k_g + k) * pl.p + pp] =
-                                d_col_km[k * geo.col_ld + n * pl.p + pp];
                         }
                     }
                 }
-                assert!(
-                    same(&d_col_mapped, &d_col_std),
-                    "case {ci} special={special}"
-                );
-                let dx_a = im2col_model::col2im_soft_f64(&d_col_mapped, &pl.dims).unwrap();
-                let dx_b = im2col_model::col2im_soft_f64(&d_col_std, &pl.dims).unwrap();
-                assert!(same(&dx_a, &dx_b));
+                let want = im2col_model::col2im_soft_f64(&d_col_std, &pl.dims).unwrap();
+                assert!(same(&got, &want), "case {ci} special={special}");
             }
         }
+    }
+
+    /// 陰性対照: co 逆順の GEMM は co 昇順と bit が異なる（入力が結合順の違いを検出できる）。
+    #[test]
+    fn negative_control_reversed_co_order_differs_in_bits() {
+        let p13 = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
+        let pl = plan([3, 8, 1, 10], [16, 8, 1, 3], &p13, 0, 0);
+        let sg = pl.simdgroup(GATE).unwrap();
+        let geo = sg.geometry;
+        let gv = cancel(pl.n_batch * pl.cout * pl.p, 1);
+        let wv = cancel(pl.cout * pl.k_g, 2);
+        let cols = nchw_to_cols_model(&gv, &sg);
+        let fwd = dx_gemm_model(&pl, &wv, 0, &cols, geo.col_ld, false);
+        let rev = dx_gemm_model(&pl, &wv, 0, &cols, geo.col_ld, true);
+        let differ = fwd
+            .iter()
+            .zip(&rev)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert!(differ * 4 > fwd.len(), "differ={differ}/{}", fwd.len());
     }
 }

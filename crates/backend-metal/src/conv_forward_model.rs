@@ -427,23 +427,9 @@ impl ConvSimdgroupGeometry {
     /// 検査対象は GEMM の `m`・`n`・`k`（`u32`）と、並べ替えカーネルが作る添字
     /// （`n_batch * cout * p`・`cout * col_ld`・`k_g * col_ld`。すべて `i32::MAX` 以下）と、grid の各次元。
     pub fn new(n_batch: usize, cout: usize, k_g: usize, p: usize) -> Option<Self> {
-        if n_batch == 0 || cout == 0 || k_g == 0 || p == 0 {
-            return None;
-        }
         let valid_cols = n_batch.checked_mul(p)?;
         let col_ld = valid_cols.checked_add(7)? / 8 * 8;
-        let lim = i32::MAX as usize;
-        let nchw = valid_cols.checked_mul(cout)?;
-        let c_numel = cout.checked_mul(col_ld)?;
-        let col_numel = k_g.checked_mul(col_ld)?;
-        if [nchw, c_numel, col_numel, col_ld, cout, k_g]
-            .iter()
-            .any(|&v| v > lim)
-        {
-            return None;
-        }
-        // 並べ替えカーネルの grid（x は p か pad 列、y は cout、z は n_batch（dX は pad 層ぶん +1））。
-        if cout > CONV_REORDER_MAX_GROUPS_PER_DIM || n_batch + 1 > CONV_REORDER_MAX_GROUPS_PER_DIM {
+        if !Self::dims_valid(n_batch, cout, k_g, p, col_ld) {
             return None;
         }
         Some(Self {
@@ -454,6 +440,41 @@ impl ConvSimdgroupGeometry {
             valid_cols,
             col_ld,
         })
+    }
+
+    /// 並べ替え・k-major の encode 入口が再検査する共通の判定（[`Self::new`] と同じ式）。
+    /// - 0 次元でない・`col_ld >= n_batch * p`
+    /// - `n_batch * cout * p`・`cout * col_ld`・`k_g * col_ld`・各次元が `i32::MAX` 以下
+    /// - grid: `cout` と `n_batch + 1`（dX の pad 層ぶん）が [`CONV_REORDER_MAX_GROUPS_PER_DIM`] 以下
+    pub fn dims_valid(n_batch: usize, cout: usize, k_g: usize, p: usize, col_ld: usize) -> bool {
+        if n_batch == 0 || cout == 0 || k_g == 0 || p == 0 {
+            return false;
+        }
+        let lim = i32::MAX as usize;
+        let Some(valid_cols) = n_batch.checked_mul(p) else {
+            return false;
+        };
+        if col_ld < valid_cols {
+            return false;
+        }
+        let (Some(nchw), Some(c_numel), Some(col_numel)) = (
+            valid_cols.checked_mul(cout),
+            cout.checked_mul(col_ld),
+            k_g.checked_mul(col_ld),
+        ) else {
+            return false;
+        };
+        if [nchw, c_numel, col_numel, col_ld, cout, k_g]
+            .iter()
+            .any(|&v| v > lim)
+        {
+            return false;
+        }
+        // 並べ替えカーネルの grid（x は p か pad 列、y は cout、z は n_batch（dX は pad 層ぶん +1））。
+        cout <= CONV_REORDER_MAX_GROUPS_PER_DIM
+            && n_batch
+                .checked_add(1)
+                .is_some_and(|z| z <= CONV_REORDER_MAX_GROUPS_PER_DIM)
     }
 
     /// pad 列の数（0〜7）。
@@ -525,6 +546,9 @@ impl ConvForwardPlan {
         }
         let geometry = ConvSimdgroupGeometry::new(self.n_batch, self.cout, self.k_g, self.p)?;
         let mut dims = self.dims;
+        if dims.n_batch as usize != geometry.n_batch || dims.p as usize != geometry.p {
+            return None;
+        }
         dims.numel = u32::try_from(geometry.col_numel()).ok()?;
         let in_numel = [dims.n_batch, dims.cin, dims.h_in, dims.w_in]
             .iter()
@@ -1437,6 +1461,72 @@ mod simdgroup_tests {
     }
 
     /// bias なしでは `+ 0.0` を足さない（`-0.0` の符号を保つ）。
+    /// 並べ替え・k-major の encode 入口が再検査する `dims_valid` は、条件を 1 つずつ外すと `false` になる。
+    #[test]
+    fn dims_valid_rejects_each_broken_condition() {
+        let ok = |n, c, k, p, ld| ConvSimdgroupGeometry::dims_valid(n, c, k, p, ld);
+        assert!(ok(3, 16, 24, 10, 32));
+        // 0 次元。
+        assert!(!ok(0, 16, 24, 10, 32));
+        assert!(!ok(3, 0, 24, 10, 32));
+        assert!(!ok(3, 16, 0, 10, 32));
+        assert!(!ok(3, 16, 24, 0, 32));
+        // col_ld < n_batch * p。
+        assert!(!ok(3, 16, 24, 10, 24));
+        assert!(ok(3, 16, 24, 10, 30));
+        // i32 添字（cout * col_ld・n_batch * cout * p・k_g * col_ld）。
+        let big = i32::MAX as usize;
+        assert!(!ok(1, 1 << 16, 8, 1 << 15, 1 << 15));
+        assert!(!ok(1, 8, 1 << 20, 1 << 12, 1 << 12));
+        assert!(!ok(1, 2, 8, big, big));
+        assert!(!ok(usize::MAX, 8, 8, 2, 8));
+        // grid の上限。
+        assert!(!ok(65_535, 8, 8, 1, 65_536));
+        assert!(ok(65_534, 8, 8, 1, 65_536));
+        assert!(!ok(2, 65_536, 8, 1, 8));
+        assert!(!ok(usize::MAX, 8, 8, 1, 8));
+    }
+
+    /// `kmajor_index_fits_i32` の失敗（座標の到達値が i32 を超える形）が `plan.simdgroup` を通しても `None`。
+    #[test]
+    fn plan_returns_none_when_kmajor_index_does_not_fit() {
+        // 小さな出力のまま `k * dilation + padding` が i32::MAX を超える（出力 10・K_g = 24）。
+        let p =
+            Conv2dParams::new([1, 3], [1, 1], [0, 1_000_000_000], [1, 1_000_000_000], 1).unwrap();
+        let plan = small_plan([1, 8, 1, 10], [8, 8, 1, 3], &p, 0, false);
+        assert!(ConvSimdgroupGeometry::new(plan.n_batch, plan.cout, plan.k_g, plan.p).is_some());
+        assert!(plan.simdgroup(GATE).is_none());
+    }
+
+    /// `ConvSimdgroupGeometry::new` の失敗（grid 上限・桁あふれ）が `plan.simdgroup` を通しても `None`。
+    /// 巨大な形は計画の段階で拒否されるため、適格な計画のフィールドを書き換えて作る。
+    #[test]
+    fn plan_returns_none_when_geometry_does_not_fit() {
+        let p = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
+        let ok = small_plan([2, 8, 1, 9], [16, 8, 1, 3], &p, 0, false);
+        assert!(ok.simdgroup(GATE).is_some());
+        let mut grid = ok.clone();
+        grid.cout = 8 * 65_536;
+        assert!(grid.simdgroup(GATE).is_none());
+        let mut overflow = ok;
+        overflow.p = usize::MAX / 2;
+        assert!(overflow.simdgroup(GATE).is_none());
+    }
+
+    /// `dims` と幾何の `n_batch`・`p` が食い違う計画は `None`（`debug_assert` ではなく判定）。
+    #[test]
+    fn plan_returns_none_when_dims_disagree_with_geometry() {
+        let p = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
+        let ok = small_plan([2, 8, 1, 9], [16, 8, 1, 3], &p, 0, false);
+        assert!(ok.simdgroup(GATE).is_some());
+        let mut bad = ok.clone();
+        bad.dims.n_batch += 1;
+        assert!(bad.simdgroup(GATE).is_none());
+        let mut bad = ok;
+        bad.dims.p += 1;
+        assert!(bad.simdgroup(GATE).is_none());
+    }
+
     #[test]
     fn no_bias_keeps_negative_zero() {
         let p13 = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();

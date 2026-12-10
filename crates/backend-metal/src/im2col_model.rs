@@ -631,6 +631,8 @@ pub fn kmajor_index_fits_i32(
         return false;
     };
     dims.groups == 1
+        && dims.n_batch > 0
+        && dims.p > 0
         && dims.k_g > 0
         && col_ld > 0
         && valid_cols <= col_ld as u128
@@ -1524,6 +1526,21 @@ mod kmajor_tests {
             assert!(kmajor_index_fits_i32(&dx, Im2colKind::Col2im, in_numel, ld));
             assert!(!kmajor_index_fits_i32(&d, Im2colKind::Col2im, in_numel, ld));
         }
+    }
+
+    #[test]
+    fn zero_batch_or_zero_p_is_rejected() {
+        let (d, in_numel, ld) = dims(8);
+        assert!(kmajor_index_fits_i32(&d, Im2colKind::Im2col, in_numel, ld));
+        let mut z = d;
+        z.n_batch = 0;
+        z.numel = 0;
+        assert!(!kmajor_index_fits_i32(&z, Im2colKind::Im2col, 0, ld));
+        let mut z = d;
+        z.p = 0;
+        z.h_out = 0;
+        z.numel = 0;
+        assert!(!kmajor_index_fits_i32(&z, Im2colKind::Im2col, in_numel, ld));
     }
 
     #[test]
