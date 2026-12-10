@@ -26,6 +26,9 @@
 # guardrail-regression・verification-gates・ci-complete も同設計を踏襲して
 # `runs-on: ubuntu-latest` へ移行済み（イシュー #467。ci-complete の移行は PR #619
 # 〈#466〉が「#467 または #468 消化時の対応が自然」と明示委譲した残件をここで引き取った）。
+# （2026-12-10 に ci-complete と runner-policy は、GitHub ホステッドの同時実行の枠を空けるため、
+# org の軽量ランナー〈public 用〉の `runs-on: gha-light-public` へ移した。条件は Fandhe-AI/actions の
+# `docs/runner-policy.md` §3。.claude/rules/ci.md「runner」節の例外 2。）
 # これにより ci.yml 内の `runs-on: self-hosted` は解消済み。rust-ci ジョブの
 # `runner-label` 入力（別スコープ〈イシュー #465〉）も `ubuntu-latest` へ切替済みで、
 # ci.yml は self-hosted 参照を持たない（rust-ci 呼び出し先の共通側 reusable workflow
@@ -1178,7 +1181,10 @@ jobs:
   # --------------------------------------------------
   runner-policy:
     name: workflow runner policy check
-    runs-on: ubuntu-latest
+    # 2026-12-10 から、ホステッドの同時実行の枠を空けるため org の軽量ランナー（public 用）で動かす
+    # （bash と python3 標準ライブラリだけの検査。条件は Fandhe-AI/actions の docs/runner-policy.md §3。
+    # .claude/rules/ci.md「runner」節の例外 2）。
+    runs-on: gha-light-public
     timeout-minutes: 5
     steps:
       - name: Checkout
@@ -1494,7 +1500,10 @@ jobs:
     # public 化に伴うホステッドランナー移行（#457 Phase 2）。判定のみのジョブのため
     # checkout・toolchain セットアップは不要（PR #619〈#466〉が明示委譲した残件を
     # イシュー #467 で引き取り、ci.yml 内の self-hosted ジョブを解消済み）。
-    runs-on: ubuntu-latest
+    # 2026-12-10 から、ホステッドの同時実行の枠を空けるため org の軽量ランナー（public 用）で動かす
+    # （checkout なしの bash だけの判定ジョブ。条件は Fandhe-AI/actions の docs/runner-policy.md §3。
+    # .claude/rules/ci.md「runner」節の例外 2）。
+    runs-on: gha-light-public
     # 判定のみのジョブのため権限は一切不要（workflow レベルの contents: read も継承しない）。
     permissions: {}
     # 失敗・スキップ時にも必ず実行して fail-closed で判定する。

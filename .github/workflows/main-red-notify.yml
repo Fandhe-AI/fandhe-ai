@@ -47,8 +47,10 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    # 監視する ci.yml のジョブと同じ runner（public 区分は GitHub ホステッド。.claude/rules/ci.md）
-    runs-on: ubuntu-latest
+    # org の軽量ランナー（public 用。GitHub ホステッドの同時実行の枠を空けるため。条件は
+    # Fandhe-AI/actions の docs/runner-policy.md §3。.claude/rules/ci.md「runner」節の例外 2）。
+    # checkout も secrets も使わず、github.token で Issue を操作するだけのジョブ
+    runs-on: gha-light-public
     timeout-minutes: 5
     # Issue の起票・更新・close とラベルの作成に issues: write、監視する workflow の run の一覧に
     # actions: read、ブランチの ref の確認に contents: read が要る（.claude/rules/ci.md・security.md）。

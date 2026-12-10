@@ -50,7 +50,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 - [ ] lefthook と同じ検査を CI にもフックにも置かない（フックに置くのは 1 秒未満のものだけ。`git-hooks.md`）
 - [ ] 追加後に `actionlint` と `bash scripts/check-workflow-runner-policy.sh check` を通す
 
-例外: `main-red-notify.yml` は「既存ワークフローへのジョブ追加を優先する」「`ci-complete` の `needs` と完遂判定へ追加」「検査ロジックは `scripts/`」「checkout・キャッシュ」の対象外（`workflow_run` で別 workflow として動く通知で、検査でも必須チェックでもなく、checkout もしない。`ci.md`「main-red-notify.yml」節）。`runs-on: ubuntu-latest`・`timeout-minutes`・最小の `permissions`・actionlint と runner-policy の検査は他と同じく満たす
+例外: `main-red-notify.yml` は「既存ワークフローへのジョブ追加を優先する」「`ci-complete` の `needs` と完遂判定へ追加」「検査ロジックは `scripts/`」「checkout・キャッシュ」の対象外（`workflow_run` で別 workflow として動く通知で、検査でも必須チェックでもなく、checkout もしない。`ci.md`「main-red-notify.yml」節）。`runs-on: gha-light-public`（軽量の job。`ci.md`「runner」節の例外 2）・`timeout-minutes`・最小の `permissions`・actionlint と runner-policy の検査は他と同じく満たす
 
 ## キャッシュ方針
 
