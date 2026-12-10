@@ -58,9 +58,8 @@ fn broadcast_matches_host_materialization() {
     check(&[], &[11]);
     check(&[2, 3, 4], &[4]);
     check(&[0, 3], &[3]);
-    // #5042（32bit 添字）: C3 形・stride 0 の軸・rank 4・numel 1・rank 8。
-    // 参照（ホストで実体化して 1 演算）は IEEE f32 1 演算の bit 値。添字が選ぶ要素以外は
-    // 旧 64bit 版 MSL と同一なので、参照と bit 一致なら旧版とも bit 一致する。
+    // 参照（ホストで broadcast を実体化して 1 演算）との bit 一致を要求する。
+    // C3 形・stride 0 の軸・rank 4・numel 1・rank 8 を含む。
     check(&[64, 128, 135], &[64, 1, 135]);
     check(&[64, 128, 135], &[135]);
     check(&[64, 1, 135], &[64, 128, 1]);
