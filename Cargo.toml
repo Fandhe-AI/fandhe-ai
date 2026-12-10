@@ -238,7 +238,7 @@ safetensors = "=0.7.0"
 prost = "=0.14.4"
 # 構造化データのシリアライズ（guardrail・self-repair の設定・判定レポート JSON 等）。
 # PoC-v2-6 実測は "1"（derive feature）。同一メジャー系列の最新 patch を採用する。
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 # CPU 並列カーネル（REQ-2）。PoC-v2-1 で naive/blocked 比 約 6〜8.5 倍改善を実測
 # （docs/spec/03-poc/poc-v2-1-tensor-cpu-gemm/code/rust/Cargo.toml:21）。
