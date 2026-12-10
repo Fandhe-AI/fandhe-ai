@@ -362,6 +362,33 @@ pub(crate) struct StridedTiledPlan {
     lens: (usize, usize, usize),
 }
 
+impl StridedTiledPlan {
+    /// バッファの論理長が計画時と一致するか。呼び出し元は最初の encode より前に呼ぶ。
+    /// 不一致は `ALenMismatch`・`BLenMismatch`・`CLenMismatch`（形の不適格 `StridedTiledIneligible` とは別種別）。
+    pub(crate) fn check_lens(&self, a: usize, b: usize, c: usize) -> Result<(), MetalError> {
+        let (ea, eb, ec) = self.lens;
+        if a != ea {
+            return Err(MetalError::ALenMismatch {
+                expected: ea,
+                actual: a,
+            });
+        }
+        if b != eb {
+            return Err(MetalError::BLenMismatch {
+                expected: eb,
+                actual: b,
+            });
+        }
+        if c != ec {
+            return Err(MetalError::CLenMismatch {
+                expected: ec,
+                actual: c,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// naive・tiled・simdgroup の 3 パイプラインを保持するハンドル。
 ///
 /// [`MetalContext`] とは別に保持する理由: パイプライン構築（MSL コンパイル
@@ -3224,7 +3251,7 @@ impl MetalGemm {
     /// [`Self::plan_strided_tiled`] の計画を `ctx.encode` でバッチへ積む（待たない）。
     /// - 生存: `a_buf`・`b_buf`・`c_buf` は `resources` として GPU 完了まで retain される
     /// - 失敗: `token` は `encode` と同一ロック区間で登録される
-    /// - 前提: バッファは計画時と同じ論理長（不一致なら積まずに `Err`）・layout で、`label` は fwd と dX で別名にする
+    /// - 前提: バッファは計画時と同じ論理長（不一致なら積まずに `Err`。呼び出し元の事前 `check_lens` が正）・layout で、`label` は fwd と dX で別名にする
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_strided_tiled_planned_tracked(
         &self,
@@ -3236,15 +3263,8 @@ impl MetalGemm {
         c_buf: &MetalBuffer,
         token: &DispatchFailureCell,
     ) -> Result<TileConfig, MetalError> {
-        if (a_buf.len(), b_buf.len(), c_buf.len()) != planned.lens {
-            return Err(MetalError::StridedTiledIneligible {
-                detail: format!(
-                    "buffer lengths {:?} differ from the planned lengths {:?}",
-                    (a_buf.len(), b_buf.len(), c_buf.len()),
-                    planned.lens
-                ),
-            });
-        }
+        // 呼び出し元が最初の encode より前に `check_lens` 済みのため通常は到達しない防御。
+        planned.check_lens(a_buf.len(), b_buf.len(), c_buf.len())?;
         let swizzle_enabled = self.swizzle_enabled;
         ctx.encode(
             label,

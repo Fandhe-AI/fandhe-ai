@@ -2810,8 +2810,9 @@ impl MetalBackendOps {
         };
         if let Some((sg, planned)) = sg_route {
             let g = sg.geometry;
-            // 確保と検査（MT-3 を含む）はすべて最初の encode より前に行う。col・GEMM 出力は後続の dispatch が
-            // 全要素（pad 列を含む）を書く。
+            // 確保と検査（MT-3・GEMM のバッファ長を含む）はすべて最初の encode より前に行う。col・GEMM 出力は
+            // 後続の dispatch が全要素（pad 列を含む）を書く。ここ以降の検査失敗は旧経路へ戻らず `Err` で返す
+            // （旧経路へ戻すのは計画時の形の不適格だけ）。
             let col = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, g.col_numel())
                 .map_err(launch)?;
             let cmat = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, g.cout_cols_numel())
@@ -2841,6 +2842,9 @@ impl MetalBackendOps {
                         col_ld: g.col_ld,
                     },
                 )
+                .map_err(launch)?;
+            planned
+                .check_lens(w_buf.len(), col.len(), cmat.len())
                 .map_err(launch)?;
             ic.encode_im2col_kmajor_tracked(&ctx, in_buf, &col, &sg.dims, g.col_ld, token)
                 .map_err(launch)?;
@@ -3159,8 +3163,9 @@ impl MetalBackendOps {
         };
         if let Some((sg, planned)) = sg_route {
             let geo = sg.geometry;
-            // 確保と検査（MT-3 を含む）はすべて最初の encode より前に行う。g の並べ替えと GEMM が全要素
-            // （pad 列を含む）を書く。
+            // 確保と検査（MT-3・GEMM のバッファ長を含む）はすべて最初の encode より前に行う。g の並べ替えと
+            // GEMM が全要素（pad 列を含む）を書く。ここ以降の検査失敗は旧経路へ戻らず `Err` で返す
+            // （旧経路へ戻すのは計画時の形の不適格だけ）。
             let g_cols =
                 crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, geo.cout_cols_numel())
                     .map_err(launch)?;
@@ -3181,6 +3186,9 @@ impl MetalBackendOps {
                         col_ld: geo.col_ld,
                     },
                 )
+                .map_err(launch)?;
+            planned
+                .check_lens(w_buf.len(), g_cols.len(), d_col.len())
                 .map_err(launch)?;
             ic.encode_conv_nchw_to_cols_tracked(&ctx, &reorder, token)
                 .map_err(launch)?;
@@ -8864,6 +8872,35 @@ fn check_grouped_segment_total(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_gemm_fallback_classifies_only_shape_ineligible() {
+        for e in [
+            MetalError::StridedTiledIneligible { detail: "x".into() },
+            MetalError::DimensionExceedsU32 { m: 1, n: 1, k: 1 },
+            MetalError::DimProductOverflow,
+        ] {
+            assert!(is_unified_gemm_shape_ineligible(&e), "{e:?}");
+        }
+        for e in [
+            MetalError::ALenMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            MetalError::BLenMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            MetalError::CLenMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            MetalError::ZeroDimension { m: 0, n: 1, k: 1 },
+            MetalError::InvalidIm2colShape { detail: "x".into() },
+        ] {
+            assert!(!is_unified_gemm_shape_ineligible(&e), "{e:?}");
+        }
+    }
 
     // --- gemm_bias_act_route（pure・実機不要。イシュー #605） ---
     // CUDA 側 `fandhe_ai_backend_cuda::ops` の同名テスト群と同一の検証項目。
