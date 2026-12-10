@@ -1265,6 +1265,32 @@ pub trait BackendOps {
         None
     }
 
+    /// `[n, inner]` の先頭軸を n 昇順の `f64` 逐次和で縮約する（conv の dW）。
+    ///
+    /// 既定は `grad_reduce_ref::reduce_leading_axis_f64`（逐次）。オーバーライドは加算順を変えず bit 一致を保つこと。
+    fn reduce_leading_axis_f64(
+        &self,
+        data: &[f32],
+        n: usize,
+        inner: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        crate::grad_reduce_ref::reduce_leading_axis_f64(data, n, inner)
+            .map_err(BackendError::ShapeMismatch)
+    }
+
+    /// `[n, c, p]` をチャネルごとに `(n, p)` 昇順の `f64` 逐次和で縮約する（conv の db）。契約は
+    /// [`BackendOps::reduce_leading_axis_f64`] と同じ（基準は `grad_reduce_ref::bias_grad_channels_f64`）。
+    fn bias_grad_channels_f64(
+        &self,
+        data: &[f32],
+        n: usize,
+        c: usize,
+        p: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        crate::grad_reduce_ref::bias_grad_channels_f64(data, n, c, p)
+            .map_err(BackendError::ShapeMismatch)
+    }
+
     /// dtype 変換カーネル（[`CastOps`]）への capability accessor（設計 `docs/tensor-core-cast-design.md`）。
     ///
     /// # デフォルト実装（非破壊拡張）

@@ -90,7 +90,7 @@ fn backend_cpu_src_dir() -> PathBuf {
 
 /// rayon 並列イテレータ・`rayon::` 直接参照のいずれかを含むファイル名
 /// （`src/` からの相対パス、`/` 区切り）の固定 allowlist。
-/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（27 件）。
+/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（29 件）。
 /// `ops_batch_strategy_c3_diag_tests.rs` は `ops.rs` で `#[cfg(test)]` ゲート済みの診断（#4899。本番ビルドに含まれない）。
 /// `gemm_blis/jobgrid_probe.rs` は `gemm_blis/mod.rs` で `#[cfg(test)]` ゲート済みの
 /// 診断プローブ（本番ビルドに含まれない）。`gemm_prefetch_bandwidth_diag_tests.rs` は `#[cfg(all(test,
@@ -110,6 +110,8 @@ const RAYON_MARKER_FILE_ALLOWLIST: &[&str] = &[
     "gemm_blis/partition.rs",
     "gemm_blis/sme_small_sched.rs",
     "gemm_prefetch_bandwidth_diag_tests.rs",
+    // grad_reduce.rs: conv dW・db の f64 縮約。出力要素（チャネル）側のみ分割し、要素ごとの加算順は逐次版と同一。
+    "grad_reduce.rs",
     "huber.rs",
     // im2col.rs: N 方向分割のみ。各出力要素の書き手は 1 チャンクで col2im の加算順も不変。
     "im2col.rs",

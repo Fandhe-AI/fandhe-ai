@@ -848,6 +848,27 @@ impl BackendOps for CpuBackendOps {
         Device::Cpu
     }
 
+    fn reduce_leading_axis_f64(
+        &self,
+        data: &[f32],
+        n: usize,
+        inner: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        crate::grad_reduce::reduce_leading_axis_f64_par(data, n, inner)
+            .map_err(BackendError::ShapeMismatch)
+    }
+
+    fn bias_grad_channels_f64(
+        &self,
+        data: &[f32],
+        n: usize,
+        c: usize,
+        p: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        crate::grad_reduce::bias_grad_channels_f64_par(data, n, c, p)
+            .map_err(BackendError::ShapeMismatch)
+    }
+
     /// `CpuBackendOps` 自身が [`MemoryOps`] を実装する（上記 `impl
     /// MemoryOps for CpuBackendOps`）ため、`self` をそのまま返す
     /// （イシュー #935）。

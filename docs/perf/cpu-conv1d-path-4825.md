@@ -56,3 +56,10 @@
   - 変更前: k=3 で 7〜15 ms・k=5 で 7〜12 ms・k=7 で 17〜18 ms。
   - 変更後: k=3 で 1.4〜2.1 ms・k=5 で 2.4〜3.2 ms・k=7 で 3.6〜4.6 ms。
   - 並列化と行読みの寄与は分離していない（`RAYON_NUM_THREADS=1` 比較は未実施）。Linux の参考値。Mac mini の C3 学習での測り直しは `docs/perf/train-c3-step-breakdown.md` §15（#4874。3 件の寄与は分離していない）。
+
+## conv 逆伝播の dW・db の f64 縮約の並列化（#5050）
+
+- 実装: `crates/backend-cpu/src/grad_reduce.rs`。dW は inner 軸を 2048 要素ずつ、db はチャネルを 4 つずつの組に分け、出力側だけを rayon で並列化する。要素（チャネル）ごとの加算順・f64 昇格・最後の 1 回の downcast は `grad_reduce_ref` の逐次版と同一で、結果は bit 一致する（`tests/grad_reduce_par_parity.rs`。スレッド数 1・4・既定で確認）。呼び出しは `BackendOps::reduce_leading_axis_f64`／`bias_grad_channels_f64`（既定は逐次版。CPU だけがオーバーライド）経由で、Metal・CUDA は不変。
+- 総要素数 `2^17` 未満・実効スレッド 1 以下は逐次版へ委譲する（性能だけの閾値）。
+- 計測（x86_64 Linux 10 コア・共有機・`grad_reduce_par_perf`・5 回中央値。N=64・Cout=128・Cin=64）: dW k=3/5/7 が 0.238/0.407/0.522 ms から 0.067/0.122/0.120 ms、db（c=128・p=135）が 0.314 ms から 0.069 ms。Linux の参考値。
+- イシュー記載の試作値（Mac mini M4・C3 形）は dW 1.28→0.35 ms・db 0.77→0.45 ms。M4 での 1 step の変化は未検証。再現は同一バイナリで main と本変更を framework-compare の C3 セル（5 round 中央値）で比べる。
