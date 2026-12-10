@@ -56,23 +56,23 @@ fn entries_call_shared_bodies_with_index_type() {
     let table = [
         (
             "im2col_f32",
-            "im2col_body<long>(in, out, dims, gid);",
-            "im2col_body<int>",
+            "im2col_body<long, false>(in, out, dims, 0u, gid);",
+            "im2col_body<int",
         ),
         (
             "im2col_f32_i32",
-            "im2col_body<int>(in, out, dims, gid);",
-            "im2col_body<long>",
+            "im2col_body<int, false>(in, out, dims, 0u, gid);",
+            "im2col_body<long",
         ),
         (
             "col2im_f32",
-            "col2im_body<long>(d_col, out, dims, gid);",
-            "col2im_body<int>",
+            "col2im_body<long, false>(d_col, out, dims, 0u, gid);",
+            "col2im_body<int",
         ),
         (
             "col2im_f32_i32",
-            "col2im_body<int>(d_col, out, dims, gid);",
-            "col2im_body<long>",
+            "col2im_body<int, false>(d_col, out, dims, 0u, gid);",
+            "col2im_body<long",
         ),
     ];
     for (name, want, other) in table {
@@ -87,7 +87,9 @@ fn entries_call_shared_bodies_with_index_type() {
 
 /// 本体 2 つ（`template <typename IDX>`）から入口手前までの範囲。
 fn bodies() -> &'static str {
-    let start = SRC.find("template <typename IDX>").expect("template");
+    let start = SRC
+        .find("template <typename IDX, bool KMAJOR>")
+        .expect("template");
     let end = SRC.find("// ---- 入口 4 本").expect("entries");
     &SRC[start..end]
 }
@@ -107,23 +109,23 @@ fn bodies_name_no_concrete_index_type() {
     assert_eq!(code.matches("ulong acc").count(), 1);
 }
 
-/// バッファ index 0〜2（`in`／`d_col`・`out`・`dims`）の宣言（入口 4 本ぶん）。
+/// バッファ index 0〜2（`in`／`d_col`・`out`・`dims`）の宣言。入口 4 本に k-major 入口 2 本（#5040）を足した数。
 #[test]
 fn declares_expected_buffer_indices() {
     assert_eq!(
         SRC.matches("device const float* in [[buffer(0)]]").count(),
-        2
+        3
     );
     assert_eq!(
         SRC.matches("device const float* d_col [[buffer(0)]]")
             .count(),
-        2
+        3
     );
-    assert_eq!(SRC.matches("device float* out [[buffer(1)]]").count(), 4);
+    assert_eq!(SRC.matches("device float* out [[buffer(1)]]").count(), 6);
     assert_eq!(
         SRC.matches("constant Im2colDims& dims [[buffer(2)]]")
             .count(),
-        4
+        6
     );
 }
 
@@ -211,4 +213,72 @@ fn col2im_checks_sign_before_modulo() {
 fn coordinate_arithmetic_uses_signed_index_type() {
     assert!(SRC.contains("IDX h = oh * (IDX)dims.sh"));
     assert!(SRC.contains("IDX w = ow * (IDX)dims.sw"));
+}
+
+/// k-major 入口 2 本（#5040）: `int` 本体の `KMAJOR = true` だけを呼び、`col_ld` は buffer(3)。
+#[test]
+fn kmajor_entries_use_int_index_and_col_ld_at_buffer_3() {
+    for (name, want) in [
+        (
+            "im2col_kmajor_f32_i32",
+            "im2col_body<int, true>(in, out, dims, col_ld, gid);",
+        ),
+        (
+            "col2im_kmajor_f32_i32",
+            "col2im_body<int, true>(d_col, out, dims, col_ld, gid);",
+        ),
+    ] {
+        let sec = entry_section(name);
+        assert_eq!(sec.matches(want).count(), 1, "{name}");
+        assert_eq!(
+            sec.matches("constant uint& col_ld [[buffer(3)]]").count(),
+            1,
+            "{name}"
+        );
+        assert!(!sec.contains("<long"), "{name}: 64bit 添字は使わない");
+    }
+}
+
+/// 既存 4 入口は配置引数を定数 `false`／`0u` で渡す（生成コードを従来から変えない）。
+#[test]
+fn legacy_entries_pass_constant_layout_arguments() {
+    for name in [
+        "im2col_f32",
+        "im2col_f32_i32",
+        "col2im_f32",
+        "col2im_f32_i32",
+    ] {
+        let sec = entry_section(name);
+        assert_eq!(sec.matches(", false>(").count(), 1, "{name}");
+        assert_eq!(sec.matches(", 0u, gid);").count(), 1, "{name}");
+    }
+}
+
+/// k-major の im2col は pad 列（`n >= n_batch`）へ 0 を書き、col2im は `col_ld` 超えの列を読まない
+/// （REQ-8）。
+#[test]
+fn kmajor_bodies_keep_bounds_checks() {
+    assert!(SRC.contains("if (n >= (IDX)dims.n_batch) {\n            out[gid] = 0.0f;"));
+    assert!(SRC.contains("if (col_j >= (IDX)col_ld) continue;"));
+}
+
+/// 並べ替え 2 本（#5040）の証跡: 境界検査・bias の加算式・ReLU の式・pad 列への 0 書き込み・
+/// 64bit 添字を使わないこと。
+#[test]
+fn reorder_kernels_evidence() {
+    let to_nchw = entry_section("conv_cols_to_nchw_f32");
+    assert!(to_nchw.contains("if (gid.x >= p || gid.y >= cout || gid.z >= n_batch) {"));
+    assert!(to_nchw.contains("v = v + bias[gid.y];"));
+    assert!(to_nchw.contains("v = v > 0.0f ? v : 0.0f;"));
+    // bias なしでは加算しない（`-0.0f` を保つ）。
+    assert!(to_nchw.contains("if (has_bias != 0u) {"));
+    assert!(!to_nchw.contains("long"));
+
+    let to_cols = entry_section("conv_nchw_to_cols_f32");
+    assert!(to_cols.contains("if (gid.y >= cout) {"));
+    assert!(to_cols.contains("if (gid.x >= p) {"));
+    assert!(to_cols.contains("} else if (gid.z == n_batch) {"));
+    assert!(to_cols.contains("if (gid.x < np_pad - valid) {"));
+    assert!(to_cols.contains("= 0.0f;"));
+    assert!(!to_cols.contains("long"));
 }

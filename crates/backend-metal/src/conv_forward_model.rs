@@ -17,6 +17,11 @@
 //!   k 順・丸めが同じ。epilogue の `v += bias[col]`・relu は Tape の `ew_add_f32`・`ew_relu_f32` と同一式。
 //!   im2col は Tape と同じカーネル。単体テストは offset・layout の写像だけをホスト模型で検証する。
 //! - 承認記録 `docs/backend-metal-resident-stage23-unsafe-audit.md` §12 の MT-4・MT-16。新規 `unsafe` は持たない。
+//! - 統合 GEMM 経路（イシュー #5040）: [`ConvForwardPlan::simdgroup`] が適格なときだけ、k-major の im2col →
+//!   本番の simdgroup GEMM 1 dispatch → 並べ替え＋bias＋ReLU の 3 dispatch の計画を返す。適格でなければ `None`
+//!   で、呼び出し側は上の `bias_batch()`／`call(i)` の経路へ戻る（数値の契約は同じ）。適格判定は最初の
+//!   encode より前に済み、GEMM 側の検査（`validate_strided_dims`・`strided_tiled_eligibility`）より厳しい
+//!   （積んだ後に GEMM が拒否して戻れなくなる事態を作らない）。
 
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::{
@@ -24,7 +29,7 @@ use fandhe_ai_tensor_core::{
 };
 
 use crate::gemm_batch_model::{BatchStrides, StridedBatchedGemmCall};
-use crate::im2col_model::{self, Im2colDims, Im2colPrepareError};
+use crate::im2col_model::{self, Im2colDims, Im2colKind, Im2colPrepareError};
 use crate::layout::MatrixLayout;
 
 /// dispatch の組み立て方（モジュール doc「構成」参照）。
@@ -387,6 +392,175 @@ impl ConvForwardPlan {
             },
             bias_offset,
             bias_sg: self.cout_g,
+        })
+    }
+}
+
+/// 統合 GEMM 経路の採否に使う実行時の条件（装置と切り替え。形の条件は計画側が見る）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvSimdgroupGate {
+    /// `MTLGPUFamily::Apple7` 以上（`ctx.caps().metal_apple7_supported`）。
+    pub apple7: bool,
+    /// `__set_conv_simdgroup_enabled` の現在値（既定 ON）。
+    pub enabled: bool,
+}
+
+/// 並べ替えカーネル 1 次元あたりのスレッドグループ数の上限（Metal の grid 次元に対する安全側の上限）。
+pub const CONV_REORDER_MAX_GROUPS_PER_DIM: usize = 65_535;
+
+/// 統合 GEMM 経路（fwd・dX 共通）の列の幾何。col・GEMM 出力・並べ替え後の g は
+/// `[行, col_ld]` の row-major で、列 `j = n * P + p`（`j < valid_cols`）が有効列、残りが pad 列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvSimdgroupGeometry {
+    pub n_batch: usize,
+    pub cout: usize,
+    pub k_g: usize,
+    pub p: usize,
+    /// `n_batch * p`。
+    pub valid_cols: usize,
+    /// `valid_cols` を 8 の倍数へ切り上げた 1 行の列数（GEMM の N・B／C の ld）。
+    pub col_ld: usize,
+}
+
+impl ConvSimdgroupGeometry {
+    /// 桁あふれ・0 次元・`i32` 添字に収まらない形は `None`。
+    /// 検査対象は GEMM の `m`・`n`・`k`（`u32`）と、並べ替えカーネルが作る添字
+    /// （`n_batch * cout * p`・`cout * col_ld`・`k_g * col_ld`。すべて `i32::MAX` 以下）と、grid の各次元。
+    pub fn new(n_batch: usize, cout: usize, k_g: usize, p: usize) -> Option<Self> {
+        if n_batch == 0 || cout == 0 || k_g == 0 || p == 0 {
+            return None;
+        }
+        let valid_cols = n_batch.checked_mul(p)?;
+        let col_ld = valid_cols.checked_add(7)? / 8 * 8;
+        let lim = i32::MAX as usize;
+        let nchw = valid_cols.checked_mul(cout)?;
+        let c_numel = cout.checked_mul(col_ld)?;
+        let col_numel = k_g.checked_mul(col_ld)?;
+        if [nchw, c_numel, col_numel, col_ld, cout, k_g]
+            .iter()
+            .any(|&v| v > lim)
+        {
+            return None;
+        }
+        // 並べ替えカーネルの grid（x は p か pad 列、y は cout、z は n_batch（dX は pad 層ぶん +1））。
+        if cout > CONV_REORDER_MAX_GROUPS_PER_DIM || n_batch + 1 > CONV_REORDER_MAX_GROUPS_PER_DIM {
+            return None;
+        }
+        Some(Self {
+            n_batch,
+            cout,
+            k_g,
+            p,
+            valid_cols,
+            col_ld,
+        })
+    }
+
+    /// pad 列の数（0〜7）。
+    pub fn pad_cols(&self) -> usize {
+        self.col_ld - self.valid_cols
+    }
+
+    /// k-major の col（fwd）・d_col（dX）の要素数 `K_g * col_ld`。
+    pub fn col_numel(&self) -> usize {
+        self.k_g * self.col_ld
+    }
+
+    /// GEMM 出力（fwd の `[Cout, col_ld]`）・並べ替え後の g（dX の `[Cout, col_ld]`）の要素数。
+    pub fn cout_cols_numel(&self) -> usize {
+        self.cout * self.col_ld
+    }
+}
+
+/// 統合 GEMM 1 本の引数（要素単位の offset。C は新規スクラッチの先頭から密に書く）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnifiedGemmCall {
+    pub a_offset: usize,
+    pub a_layout: MatrixLayout,
+    pub b_offset: usize,
+    pub b_layout: MatrixLayout,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+}
+
+/// 統合 GEMM 経路が要る共通の形の条件（fwd・dX 共通。groups == 1・Cout と K_g が 8 の倍数・
+/// A の offset が 4 の倍数）。
+pub fn simdgroup_shape_eligible(groups: usize, cout: usize, k_g: usize, a_offset: usize) -> bool {
+    groups == 1
+        && cout > 0
+        && k_g > 0
+        && cout.is_multiple_of(8)
+        && k_g.is_multiple_of(8)
+        && a_offset.is_multiple_of(4)
+}
+
+/// fwd の統合 GEMM 経路の計画（[`ConvForwardPlan::simdgroup`]）。
+///
+/// dispatch は 3 本: (1) k-major im2col（`dims`・`col_ld`）で `[K_g, col_ld]` の col を全要素（pad 列は 0）
+/// 書く → (2) `gemm` の統合 GEMM で `[Cout, col_ld]` を書く（A = weight、B = col。K 昇順の単一ループで
+/// `should_split_k` を通らない）→ (3) 並べ替え＋bias＋ReLU で `[N, Cout, P]` へ書く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvFwdSimdgroupPlan {
+    pub geometry: ConvSimdgroupGeometry,
+    /// `numel = K_g * col_ld`（pad 列を含む起動数）へ差し替えた k-major im2col 用の dims。
+    pub dims: Im2colDims,
+    pub gemm: UnifiedGemmCall,
+    pub bias_offset: Option<usize>,
+    pub act_relu: bool,
+}
+
+impl ConvForwardPlan {
+    /// 統合 GEMM 経路の計画。次のどれかが外れると `None`（呼び出し側は従来の経路へ戻る）。
+    /// - 装置（Apple7 以上）・切り替え（`gate`）
+    /// - 形（[`simdgroup_shape_eligible`]。weight の offset が 4 の倍数）
+    /// - 幾何（[`ConvSimdgroupGeometry::new`]）と、k-major im2col の `i32` 添字の収容
+    ///   （[`im2col_model::kmajor_index_fits_i32`]）
+    pub fn simdgroup(&self, gate: ConvSimdgroupGate) -> Option<ConvFwdSimdgroupPlan> {
+        if !gate.apple7 || !gate.enabled || self.out_numel == 0 {
+            return None;
+        }
+        if !simdgroup_shape_eligible(self.groups, self.cout, self.k_g, self.weight_offset) {
+            return None;
+        }
+        let geometry = ConvSimdgroupGeometry::new(self.n_batch, self.cout, self.k_g, self.p)?;
+        let mut dims = self.dims;
+        dims.numel = u32::try_from(geometry.col_numel()).ok()?;
+        let in_numel = [dims.n_batch, dims.cin, dims.h_in, dims.w_in]
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d as usize))?;
+        if !im2col_model::kmajor_index_fits_i32(
+            &dims,
+            Im2colKind::Im2col,
+            in_numel,
+            geometry.col_ld,
+        ) {
+            return None;
+        }
+        Some(ConvFwdSimdgroupPlan {
+            geometry,
+            dims,
+            gemm: UnifiedGemmCall {
+                a_offset: self.weight_offset,
+                a_layout: MatrixLayout {
+                    rows: self.cout,
+                    cols: self.k_g,
+                    ld: self.k_g,
+                    transposed: false,
+                },
+                b_offset: 0,
+                b_layout: MatrixLayout {
+                    rows: self.k_g,
+                    cols: geometry.col_ld,
+                    ld: geometry.col_ld,
+                    transposed: false,
+                },
+                m: self.cout,
+                n: geometry.col_ld,
+                k: self.k_g,
+            },
+            bias_offset: self.bias_offset,
+            act_relu: self.act_relu,
         })
     }
 }
@@ -856,5 +1030,421 @@ mod tests {
         assert!(plan.bias_batch().is_some());
         plan.p = u32::MAX as usize;
         assert!(plan.bias_batch().is_none());
+    }
+}
+/// 統合 GEMM 経路のテスト入力（Linux の模型テストと macOS 実機テストが同じ生成器を使う）。
+#[cfg(test)]
+pub(crate) mod test_inputs {
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// `[-0.5, 0.5)` の一様乱数（決定的）。
+    pub(crate) fn unit(len: usize, salt: u64) -> Vec<f32> {
+        let mut st = 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0x1000_0000_01B3) | 1;
+        (0..len)
+            .map(|_| (next(&mut st) >> 40) as f32 / (1u64 << 24) as f32 - 0.5)
+            .collect()
+    }
+
+    /// 桁の大きく違う正負の値（和の結合順が結果の bit を変える相殺列）。
+    pub(crate) fn cancel(len: usize, salt: u64) -> Vec<f32> {
+        let mut st = 0xC2B2_AE3D_27D4_EB4Fu64 ^ salt.wrapping_mul(0x1000_0000_01B3) | 1;
+        (0..len)
+            .map(|_| {
+                let h = next(&mut st);
+                let mag = 2f32.powi(((h >> 8) % 24) as i32 - 12);
+                let mant = 1.0 + ((h >> 40) & 0xFFFF) as f32 / 65536.0;
+                let sign = if h & 1 == 0 { 1.0 } else { -1.0 };
+                sign * mag * mant
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod simdgroup_tests {
+    use super::test_inputs::{cancel, unit};
+    use super::*;
+
+    const GATE: ConvSimdgroupGate = ConvSimdgroupGate {
+        apple7: true,
+        enabled: true,
+    };
+    /// 書き込み前の目印（どの入力にも現れない payload の NaN）。
+    const SENTINEL: u32 = 0x7FC0_DEAD;
+
+    fn c3_plan(n: usize, k: usize, w_off: usize, bias: bool, relu: bool) -> ConvForwardPlan {
+        let p = Conv2dParams::new([1, k], [1, 1], [0, k / 2], [1, 1], 1).unwrap();
+        let (cin, cout) = (64usize, 128usize);
+        let wshape = [cout, cin, 1, k];
+        let bshape = [cout];
+        plan_conv2d_forward_device(
+            &[n, cin, 1, 135],
+            n * cin * 135,
+            ViewSpec {
+                shape: &wshape,
+                offset: w_off,
+                buf_len: w_off + cout * cin * k,
+            },
+            bias.then_some(ViewSpec {
+                shape: &bshape,
+                offset: 5,
+                buf_len: 5 + cout,
+            }),
+            &p,
+            if relu {
+                Activation::Relu
+            } else {
+                Activation::None
+            },
+        )
+        .unwrap()
+    }
+
+    fn small_plan(
+        x: [usize; 4],
+        w: [usize; 4],
+        p: &Conv2dParams,
+        w_off: usize,
+        bias: bool,
+    ) -> ConvForwardPlan {
+        let bshape = [w[0]];
+        plan_conv2d_forward_device(
+            &x,
+            x.iter().product(),
+            ViewSpec {
+                shape: &w,
+                offset: w_off,
+                buf_len: w_off + w.iter().product::<usize>(),
+            },
+            bias.then_some(ViewSpec {
+                shape: &bshape,
+                offset: 0,
+                buf_len: w[0],
+            }),
+            p,
+            Activation::Relu,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn c3_shapes_take_the_unified_gemm_route() {
+        for (n, col_ld, pad) in [(64usize, 8640usize, 0usize), (53, 7160, 5)] {
+            for k in [3usize, 5, 7] {
+                let plan = c3_plan(n, k, 0, true, true);
+                let sg = plan.simdgroup(GATE).expect("C3 は適格");
+                let g = sg.geometry;
+                assert_eq!(
+                    (g.valid_cols, g.col_ld, g.pad_cols()),
+                    (n * 135, col_ld, pad)
+                );
+                assert_eq!(g.col_numel(), 64 * k * col_ld);
+                assert_eq!(sg.dims.numel as usize, g.col_numel());
+                let c = sg.gemm;
+                assert_eq!((c.m, c.n, c.k), (128, col_ld, 64 * k));
+                assert_eq!((c.a_layout.ld, c.b_layout.ld), (64 * k, col_ld));
+                assert_eq!(sg.bias_offset, Some(5));
+                assert!(sg.act_relu);
+            }
+        }
+    }
+
+    #[test]
+    fn each_failed_condition_returns_none() {
+        let base = c3_plan(64, 5, 0, true, true);
+        assert!(base.simdgroup(GATE).is_some());
+        // 装置・切り替え。
+        assert!(
+            base.simdgroup(ConvSimdgroupGate {
+                apple7: false,
+                ..GATE
+            })
+            .is_none()
+        );
+        assert!(
+            base.simdgroup(ConvSimdgroupGate {
+                enabled: false,
+                ..GATE
+            })
+            .is_none()
+        );
+        // weight の offset が 4 の倍数でない。
+        assert!(c3_plan(64, 5, 2, true, true).simdgroup(GATE).is_none());
+        assert!(c3_plan(64, 5, 4, true, true).simdgroup(GATE).is_some());
+        // groups != 1。
+        let p2 = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 2).unwrap();
+        assert!(
+            small_plan([2, 16, 1, 9], [16, 8, 1, 3], &p2, 0, true)
+                .simdgroup(GATE)
+                .is_none()
+        );
+        // Cout が 8 の倍数でない。
+        let p = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
+        assert!(
+            small_plan([2, 8, 1, 9], [12, 8, 1, 3], &p, 0, true)
+                .simdgroup(GATE)
+                .is_none()
+        );
+        assert!(
+            small_plan([2, 8, 1, 9], [16, 8, 1, 3], &p, 0, true)
+                .simdgroup(GATE)
+                .is_some()
+        );
+        // K_g が 8 の倍数でない（Cin = 3、kernel 3 で K_g = 9）。
+        assert!(
+            small_plan([2, 3, 1, 9], [16, 3, 1, 3], &p, 0, true)
+                .simdgroup(GATE)
+                .is_none()
+        );
+        // 空出力。
+        let mut empty = base.clone();
+        empty.out_numel = 0;
+        assert!(empty.simdgroup(GATE).is_none());
+    }
+
+    #[test]
+    fn geometry_rejects_overflow_and_unfit_shapes() {
+        assert!(ConvSimdgroupGeometry::new(1, 8, 8, 1).is_some());
+        assert!(ConvSimdgroupGeometry::new(0, 8, 8, 1).is_none());
+        assert!(ConvSimdgroupGeometry::new(1, 8, 8, 0).is_none());
+        assert!(ConvSimdgroupGeometry::new(usize::MAX, 8, 8, 2).is_none());
+        // i32 添字に収まらない（Cout * col_ld > i32::MAX）。
+        assert!(ConvSimdgroupGeometry::new(1, 1 << 20, 8, 1 << 12).is_none());
+        // grid の次元上限。
+        assert!(ConvSimdgroupGeometry::new(65_535, 8, 8, 1).is_none());
+        assert!(ConvSimdgroupGeometry::new(65_534, 8, 8, 1).is_some());
+        assert!(ConvSimdgroupGeometry::new(1, 65_536, 8, 1).is_none());
+        // pad 列は 0〜7。
+        for valid in 1..=40usize {
+            let g = ConvSimdgroupGeometry::new(1, 8, 8, valid).unwrap();
+            assert_eq!(g.col_ld % 8, 0);
+            assert!(g.pad_cols() < 8 && g.col_ld >= valid);
+        }
+    }
+
+    /// `im2col.metal` の k-major im2col（`KMAJOR = true`）のホスト模型。全要素を目印で埋めてから書く。
+    fn kmajor_im2col_model(input: &[f32], sg: &ConvFwdSimdgroupPlan) -> Vec<f32> {
+        let (d, ld) = (&sg.dims, sg.geometry.col_ld);
+        let mut out = vec![f32::from_bits(SENTINEL); d.numel as usize];
+        for (gid, slot) in out.iter_mut().enumerate() {
+            let (k_idx, j) = (gid / ld, gid % ld);
+            let n = j / d.p as usize;
+            let p_idx = j % d.p as usize;
+            if n >= d.n_batch as usize {
+                *slot = 0.0;
+                continue;
+            }
+            let kw_ = k_idx % d.kw as usize;
+            let rest = k_idx / d.kw as usize;
+            let kh_ = rest % d.kh as usize;
+            let c = rest / d.kh as usize;
+            let (ow, oh) = (p_idx % d.w_out as usize, p_idx / d.w_out as usize);
+            let h = (oh * d.sh as usize + kh_ * d.dh as usize) as i64 - d.ph as i64;
+            let w = (ow * d.sw as usize + kw_ * d.dw as usize) as i64 - d.pw as i64;
+            *slot = if h >= 0 && h < d.h_in as i64 && w >= 0 && w < d.w_in as i64 {
+                let idx = ((n * d.cin as usize + c) * d.h_in as usize + h as usize)
+                    * d.w_in as usize
+                    + w as usize;
+                input[idx]
+            } else {
+                0.0
+            };
+        }
+        out
+    }
+
+    /// 統合 GEMM の K 昇順 `mul_add`（`reverse` なら K 逆順の陰性対照）。
+    fn gemm_k_order(sg: &ConvFwdSimdgroupPlan, w: &[f32], col: &[f32], reverse: bool) -> Vec<f32> {
+        let c = sg.gemm;
+        let mut out = vec![f32::from_bits(SENTINEL); c.m * c.n];
+        for row in 0..c.m {
+            for j in 0..c.n {
+                let mut acc = 0.0f32;
+                let mut step = |kk: usize| {
+                    acc = w[c.a_offset + row * c.k + kk].mul_add(col[kk * c.n + j], acc);
+                };
+                if reverse {
+                    (0..c.k).rev().for_each(&mut step);
+                } else {
+                    (0..c.k).for_each(&mut step);
+                }
+                out[row * c.n + j] = acc;
+            }
+        }
+        out
+    }
+
+    /// `conv_cols_to_nchw_f32` のホスト模型（grid = (p, cout, n_batch)）。
+    fn cols_to_nchw_model(
+        cols: &[f32],
+        bias: Option<&[f32]>,
+        sg: &ConvFwdSimdgroupPlan,
+    ) -> Vec<f32> {
+        let g = sg.geometry;
+        let mut out = vec![f32::from_bits(SENTINEL); g.n_batch * g.cout * g.p];
+        for z in 0..g.n_batch {
+            for y in 0..g.cout {
+                for x in 0..g.p {
+                    let mut v = cols[y * g.col_ld + z * g.p + x];
+                    if let (Some(b), Some(off)) = (bias, sg.bias_offset) {
+                        v += b[off + y];
+                    }
+                    if sg.act_relu {
+                        v = if v > 0.0 { v } else { 0.0 };
+                    }
+                    out[(z * g.cout + y) * g.p + x] = v;
+                }
+            }
+        }
+        out
+    }
+
+    /// 参照: 標準配置の col（`im2col_model`）に対する K 昇順 `mul_add` → bias → ReLU。
+    fn reference(
+        plan: &ConvForwardPlan,
+        input: &[f32],
+        w: &[f32],
+        bias: Option<&[f32]>,
+    ) -> Vec<f32> {
+        let col = im2col_model::im2col_model(input, &plan.dims).unwrap();
+        let mut out = vec![0.0f32; plan.out_numel];
+        for n in 0..plan.n_batch {
+            for co in 0..plan.cout {
+                for p in 0..plan.p {
+                    let mut acc = 0.0f32;
+                    for kk in 0..plan.k_g {
+                        acc = w[plan.weight_offset + co * plan.k_g + kk]
+                            .mul_add(col[(n * plan.k_g + kk) * plan.p + p], acc);
+                    }
+                    let mut v = acc;
+                    if let (Some(b), Some(off)) = (bias, plan.bias_offset) {
+                        v += b[off + co];
+                    }
+                    if plan.act_relu {
+                        v = if v > 0.0 { v } else { 0.0 };
+                    }
+                    out[(n * plan.cout + co) * plan.p + p] = v;
+                }
+            }
+        }
+        out
+    }
+
+    fn bits_eq(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+    }
+
+    fn with_specials(mut v: Vec<f32>) -> Vec<f32> {
+        let specials = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+        ];
+        for (i, s) in specials.iter().enumerate() {
+            let at = (i * 37 + 3) % v.len();
+            v[at] = *s;
+        }
+        v
+    }
+
+    /// 3 段（k-major im2col → K 昇順 GEMM → 並べ替え）が標準配置の参照と bit 一致し、
+    /// どの段も目印を残さず全要素（pad 列を含む）を書く。
+    #[test]
+    fn host_model_of_three_dispatches_matches_reference_and_covers_everything() {
+        let p33 = Conv2dParams::new([3, 3], [2, 1], [1, 1], [1, 1], 1).unwrap();
+        let p13 = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
+        let cases = [
+            // pad 列あり（3 * 10 = 30 → 32）。
+            small_plan([3, 8, 1, 10], [16, 8, 1, 3], &p13, 0, true),
+            // pad 列なし（1 * 8 = 8）。
+            small_plan([1, 8, 1, 8], [8, 8, 1, 3], &p13, 4, true),
+            // 2 次元・stride 2・端数バッチ。
+            small_plan([5, 8, 5, 6], [8, 8, 3, 3], &p33, 0, false),
+        ];
+        for (ci, plan) in cases.iter().enumerate() {
+            let sg = plan.simdgroup(GATE).expect("適格");
+            let in_numel: usize = [
+                plan.dims.n_batch,
+                plan.dims.cin,
+                plan.dims.h_in,
+                plan.dims.w_in,
+            ]
+            .iter()
+            .map(|&d| d as usize)
+            .product();
+            let w_len = plan.weight_offset + plan.cout * plan.k_g;
+            for special in [false, true] {
+                let (mut x, mut w) = (cancel(in_numel, ci as u64), unit(w_len, 7 + ci as u64));
+                let b = unit(plan.bias_offset.unwrap_or(0) + plan.cout, 11);
+                if special {
+                    x = with_specials(x);
+                    w = with_specials(w);
+                }
+                let bias = plan.bias_offset.map(|_| b.as_slice());
+                let col = kmajor_im2col_model(&x, &sg);
+                assert!(
+                    col.iter().all(|v| v.to_bits() != SENTINEL),
+                    "case {ci}: col"
+                );
+                // pad 列は 0。
+                let g = sg.geometry;
+                for k in 0..g.k_g {
+                    for j in g.valid_cols..g.col_ld {
+                        assert_eq!(col[k * g.col_ld + j].to_bits(), 0);
+                    }
+                }
+                let cmat = gemm_k_order(&sg, &w, &col, false);
+                assert!(cmat.iter().all(|v| v.to_bits() != SENTINEL));
+                let got = cols_to_nchw_model(&cmat, bias, &sg);
+                assert!(
+                    got.iter().all(|v| v.to_bits() != SENTINEL),
+                    "case {ci}: out"
+                );
+                let want = reference(plan, &x, &w, bias);
+                assert!(bits_eq(&got, &want), "case {ci} special={special}");
+            }
+        }
+    }
+
+    /// 陰性対照: K 逆順の参照は K 昇順と bit が異なる（入力が結合順の違いを検出できる）。
+    #[test]
+    fn negative_control_reversed_k_order_differs_in_bits() {
+        let p13 = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
+        let plan = small_plan([3, 8, 1, 10], [16, 8, 1, 3], &p13, 0, false);
+        let sg = plan.simdgroup(GATE).unwrap();
+        let x = cancel(3 * 8 * 10, 1);
+        let w = cancel(16 * 8 * 3, 2);
+        let col = kmajor_im2col_model(&x, &sg);
+        let fwd = gemm_k_order(&sg, &w, &col, false);
+        let rev = gemm_k_order(&sg, &w, &col, true);
+        let differ = fwd
+            .iter()
+            .zip(&rev)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert!(differ * 4 > fwd.len(), "differ={differ}/{}", fwd.len());
+    }
+
+    /// bias なしでは `+ 0.0` を足さない（`-0.0` の符号を保つ）。
+    #[test]
+    fn no_bias_keeps_negative_zero() {
+        let p13 = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
+        let mut plan = small_plan([1, 8, 1, 8], [8, 8, 1, 3], &p13, 0, false);
+        plan.act_relu = false;
+        let sg = plan.simdgroup(GATE).unwrap();
+        let cols = vec![-0.0f32; sg.geometry.cout_cols_numel()];
+        let out = cols_to_nchw_model(&cols, None, &sg);
+        assert!(out.iter().all(|v| v.to_bits() == (-0.0f32).to_bits()));
     }
 }

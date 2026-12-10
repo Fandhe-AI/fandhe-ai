@@ -605,6 +605,43 @@ pub fn select_im2col_index_width(
     }
 }
 
+/// k-major 配置 `[K_g, col_ld]`（groups == 1。`shaders/im2col.metal` の `KMAJOR = true`）で
+/// 32bit 添字（`im2col_kmajor_f32_i32`／`col2im_kmajor_f32_i32`）を使ってよいか。
+/// - `dims`: im2col は `numel = K_g * col_ld`（pad 列を含む起動数）、col2im は `numel = 入力の要素数`
+/// - `in_numel`: 入力 `[N, Cin, H, W]` の要素数（`dims` から導いた値と一致が必要）
+/// - `col_ld`: 1 行の列数。有効列 `N * P` 以上（pad 列は im2col が 0 を書き、col2im は読まない）
+///
+/// 整合しない `dims`・`groups != 1`・有効列が `col_ld` に収まらない・どれかが `i32::MAX` を超える形は
+/// すべて `false`（fail-closed。呼び出し元は k-major 経路を使わない）。
+pub fn kmajor_index_fits_i32(
+    dims: &Im2colDims,
+    kind: Im2colKind,
+    in_numel: usize,
+    col_ld: usize,
+) -> bool {
+    let f = |v: u32| u128::from(v);
+    let valid_cols = f(dims.n_batch) * f(dims.p);
+    let padded = f(dims.k_g) * col_ld as u128;
+    let dims_in = f(dims.n_batch) * f(dims.cin) * f(dims.h_in) * f(dims.w_in);
+    let grid = match kind {
+        Im2colKind::Im2col => padded,
+        Im2colKind::Col2im => dims_in,
+    };
+    let Ok(padded_usize) = usize::try_from(padded) else {
+        return false;
+    };
+    dims.groups == 1
+        && dims.k_g > 0
+        && col_ld > 0
+        && valid_cols <= col_ld as u128
+        && f(dims.p) == f(dims.h_out) * f(dims.w_out)
+        && f(dims.k_g) == f(dims.cin_g) * f(dims.kh) * f(dims.kw)
+        && f(dims.cin) == f(dims.groups) * f(dims.cin_g)
+        && f(dims.numel) == grid
+        && in_numel as u128 == dims_in
+        && range_fits(dims, in_numel, padded_usize, i32::MAX as u64)
+}
+
 #[cfg(test)]
 mod index32_tests {
     use super::*;
@@ -1408,5 +1445,103 @@ mod tests {
         };
         let err = im2col_model(&[0.0f32], &dims).unwrap_err();
         assert!(matches!(err, Im2colPrepareError::InvalidShape { .. }));
+    }
+}
+
+#[cfg(test)]
+mod kmajor_tests {
+    use super::*;
+
+    /// C3 形（B=64・Cin=64・T=135・k=5）の im2col 用 dims（`numel = K_g * col_ld`）。
+    fn dims(n: u32) -> (Im2colDims, usize, usize) {
+        let (cin, t, k) = (64u32, 135u32, 5u32);
+        let col_ld = ((n * t) as usize).div_ceil(8) * 8;
+        let k_g = cin * k;
+        let d = Im2colDims {
+            n_batch: n,
+            cin,
+            groups: 1,
+            cin_g: cin,
+            h_in: 1,
+            w_in: t,
+            h_out: 1,
+            w_out: t,
+            kh: 1,
+            kw: k,
+            sh: 1,
+            sw: 1,
+            ph: 0,
+            pw: 2,
+            dh: 1,
+            dw: 1,
+            k_g,
+            p: t,
+            numel: (k_g as usize * col_ld) as u32,
+        };
+        (d, (n * cin * t) as usize, col_ld)
+    }
+
+    #[test]
+    fn c3_shapes_fit_and_each_broken_invariant_is_rejected() {
+        for n in [64u32, 53] {
+            let (d, in_numel, ld) = dims(n);
+            assert!(kmajor_index_fits_i32(&d, Im2colKind::Im2col, in_numel, ld));
+            // 有効列が col_ld に収まらない。
+            assert!(!kmajor_index_fits_i32(
+                &d,
+                Im2colKind::Im2col,
+                in_numel,
+                ld - 8
+            ));
+            // groups != 1。
+            let mut g2 = d;
+            g2.groups = 2;
+            assert!(!kmajor_index_fits_i32(
+                &g2,
+                Im2colKind::Im2col,
+                in_numel,
+                ld
+            ));
+            // grid（numel）が K_g * col_ld と一致しない。
+            let mut bad = d;
+            bad.numel += 1;
+            assert!(!kmajor_index_fits_i32(
+                &bad,
+                Im2colKind::Im2col,
+                in_numel,
+                ld
+            ));
+            // 入力の要素数の不一致。
+            assert!(!kmajor_index_fits_i32(
+                &d,
+                Im2colKind::Im2col,
+                in_numel + 1,
+                ld
+            ));
+            // col2im は numel が入力の要素数。
+            let mut dx = d;
+            dx.numel = in_numel as u32;
+            assert!(kmajor_index_fits_i32(&dx, Im2colKind::Col2im, in_numel, ld));
+            assert!(!kmajor_index_fits_i32(&d, Im2colKind::Col2im, in_numel, ld));
+        }
+    }
+
+    #[test]
+    fn i32_boundary_of_padded_col_numel() {
+        // K_g * col_ld がちょうど i32::MAX なら収まり、+1 で外れる。
+        let (mut d, _, _) = dims(1);
+        d.k_g = 1;
+        d.cin_g = 1;
+        d.cin = 1;
+        d.kw = 1;
+        d.p = 1;
+        d.w_in = 1;
+        d.w_out = 1;
+        d.pw = 0;
+        let max = i32::MAX as usize;
+        d.numel = max as u32;
+        assert!(kmajor_index_fits_i32(&d, Im2colKind::Im2col, 1, max));
+        d.numel = (max + 1) as u32;
+        assert!(!kmajor_index_fits_i32(&d, Im2colKind::Im2col, 1, max + 1));
     }
 }

@@ -24,6 +24,7 @@ use fandhe_ai_tensor_core::{Conv2dParams, DispatchFailureCell};
 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
+use crate::encoder_args::{self, BufferArg};
 use crate::error::MetalError;
 use crate::im2col_model::{self, Im2colDims, Im2colIndexWidth, Im2colKind};
 use crate::pipeline::{self, MtlPipeline};
@@ -76,6 +77,56 @@ pub struct MetalIm2col {
     col2im_f32: objc2::rc::Retained<MtlPipeline>,
     im2col_f32_i32: objc2::rc::Retained<MtlPipeline>,
     col2im_f32_i32: objc2::rc::Retained<MtlPipeline>,
+    im2col_kmajor_f32_i32: objc2::rc::Retained<MtlPipeline>,
+    col2im_kmajor_f32_i32: objc2::rc::Retained<MtlPipeline>,
+    cols_to_nchw: objc2::rc::Retained<MtlPipeline>,
+    nchw_to_cols: objc2::rc::Retained<MtlPipeline>,
+}
+
+/// 並べ替えカーネルのスレッドグループ形状（x = 列方向・y = 行方向）。
+const REORDER_TG_X: usize = 64;
+const REORDER_TG_Y: usize = 4;
+
+/// 並べ替えカーネルの形（`conv_forward_model::ConvSimdgroupGeometry` の値。`u32` に収まる検査済み）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConvReorderShape {
+    pub(crate) n_batch: usize,
+    pub(crate) cout: usize,
+    pub(crate) p: usize,
+    pub(crate) col_ld: usize,
+}
+
+impl ConvReorderShape {
+    fn args(&self) -> Result<[u32; 4], MetalError> {
+        let to = |v: usize| u32::try_from(v).map_err(|_| MetalError::DimProductOverflow);
+        Ok([
+            to(self.n_batch)?,
+            to(self.cout)?,
+            to(self.p)?,
+            to(self.col_ld)?,
+        ])
+    }
+
+    fn valid_cols(&self) -> Result<usize, MetalError> {
+        self.n_batch
+            .checked_mul(self.p)
+            .ok_or(MetalError::DimProductOverflow)
+    }
+}
+
+fn reorder_grid(x_extent: usize, rows: usize, layers: usize) -> (MTLSize, MTLSize) {
+    (
+        MTLSize {
+            width: x_extent.div_ceil(REORDER_TG_X),
+            height: rows.div_ceil(REORDER_TG_Y),
+            depth: layers,
+        },
+        MTLSize {
+            width: REORDER_TG_X,
+            height: REORDER_TG_Y,
+            depth: 1,
+        },
+    )
 }
 
 impl MetalIm2col {
@@ -97,11 +148,24 @@ impl MetalIm2col {
         let im2col_f32_i32 = pipeline::make_pipeline(ctx.device(), &library, "im2col_f32_i32")?;
         let col2im_f32_i32 = pipeline::make_pipeline(ctx.device(), &library, "col2im_f32_i32")?;
 
+        let im2col_kmajor_f32_i32 =
+            pipeline::make_pipeline(ctx.device(), &library, "im2col_kmajor_f32_i32")?;
+        let col2im_kmajor_f32_i32 =
+            pipeline::make_pipeline(ctx.device(), &library, "col2im_kmajor_f32_i32")?;
+        let cols_to_nchw =
+            pipeline::make_pipeline(ctx.device(), &library, "conv_cols_to_nchw_f32")?;
+        let nchw_to_cols =
+            pipeline::make_pipeline(ctx.device(), &library, "conv_nchw_to_cols_f32")?;
+
         Ok(Self {
             im2col_f32,
             col2im_f32,
             im2col_f32_i32,
             col2im_f32_i32,
+            im2col_kmajor_f32_i32,
+            col2im_kmajor_f32_i32,
+            cols_to_nchw,
+            nchw_to_cols,
         })
     }
 
@@ -327,6 +391,232 @@ impl MetalIm2col {
             Some(token),
             |encoder| {
                 encode_col2im_dispatch(encoder, pipeline, d_col, out, dims);
+            },
+        )
+    }
+
+    /// 統合 GEMM 経路の k-major im2col。`out` は `[K_g, col_ld]`（`dims.numel` 個を全要素書く。pad 列は 0）。
+    /// - 前提: `dims` は `ConvFwdSimdgroupPlan::dims`（`numel = K_g * col_ld`・groups 1）。`input` は
+    ///   offset 0・論理長 == 入力要素数
+    /// - 検査: 長さと `kmajor_index_fits_i32` を再検査し、外れたら `Err`（`int` 専用カーネルを守る）
+    /// - `col_ld` は MT-2 で index 3 へ先に結線し、既存の dispatch 関数へ k-major のパイプラインを渡す
+    pub(crate) fn encode_im2col_kmajor_tracked(
+        &self,
+        ctx: &MetalContext,
+        input: &MetalBuffer,
+        out: &MetalBuffer,
+        dims: &Im2colDims,
+        col_ld: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let in_numel = [dims.n_batch, dims.cin, dims.h_in, dims.w_in]
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d as usize))
+            .ok_or(MetalError::DimProductOverflow)?;
+        if input.len() != in_numel
+            || out.len() < dims.numel as usize
+            || !im2col_model::kmajor_index_fits_i32(dims, Im2colKind::Im2col, in_numel, col_ld)
+        {
+            return Err(MetalError::InvalidIm2colShape {
+                detail: format!(
+                    "im2col(kmajor): input.len()={} out.len()={} numel={} col_ld={col_ld} are inconsistent",
+                    input.len(),
+                    out.len(),
+                    dims.numel
+                ),
+            });
+        }
+        let col_ld_u32 = u32::try_from(col_ld).map_err(|_| MetalError::DimProductOverflow)?;
+        ctx.encode(
+            "conv_fwd_kmajor_im2col",
+            &[input.raw(), out.raw()],
+            Some(token),
+            |encoder| {
+                encoder_args::set_u32_arg(encoder, col_ld_u32, 3);
+                encode_im2col_dispatch(encoder, &self.im2col_kmajor_f32_i32, input, out, dims);
+            },
+        )
+    }
+
+    /// 統合 GEMM 経路の k-major col2im。`d_col` は `[K_g, col_ld]`、`out` は dX（`dims.numel` ちょうど）。
+    /// 契約は [`Self::encode_im2col_kmajor_tracked`] と同型。soft-f64 の蓄積と (kh, kw) 昇順は不変。
+    pub(crate) fn encode_col2im_kmajor_tracked(
+        &self,
+        ctx: &MetalContext,
+        d_col: &MetalBuffer,
+        out: &MetalBuffer,
+        dims: &Im2colDims,
+        col_ld: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let in_numel = dims.numel as usize;
+        let col_numel = (dims.k_g as usize)
+            .checked_mul(col_ld)
+            .ok_or(MetalError::DimProductOverflow)?;
+        if d_col.len() < col_numel
+            || out.len() != in_numel
+            || !im2col_model::kmajor_index_fits_i32(dims, Im2colKind::Col2im, in_numel, col_ld)
+        {
+            return Err(MetalError::InvalidIm2colShape {
+                detail: format!(
+                    "col2im(kmajor): d_col.len()={} out.len()={} numel={} col_ld={col_ld} are inconsistent",
+                    d_col.len(),
+                    out.len(),
+                    dims.numel
+                ),
+            });
+        }
+        let col_ld_u32 = u32::try_from(col_ld).map_err(|_| MetalError::DimProductOverflow)?;
+        ctx.encode(
+            "conv_dx_kmajor_col2im",
+            &[d_col.raw(), out.raw()],
+            Some(token),
+            |encoder| {
+                encoder_args::set_u32_arg(encoder, col_ld_u32, 3);
+                encode_col2im_dispatch(encoder, &self.col2im_kmajor_f32_i32, d_col, out, dims);
+            },
+        )
+    }
+
+    /// fwd の GEMM 出力 `cols`（`[Cout, col_ld]`）を `out`（`[N, Cout, P]`）へ並べ替え、bias と ReLU を適用する。
+    /// - 前提: `cols.len() >= Cout * col_ld`・`out.len() >= N * Cout * P`・`bias` は `(buffer, 要素 offset)`
+    ///   で `Cout` 要素ぶんの範囲（MT-3 が最初の encode より前に検査する）
+    /// - 書き込み: `out` の `[0, N * Cout * P)` を全要素書く
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_conv_cols_to_nchw_tracked(
+        &self,
+        ctx: &MetalContext,
+        cols: &MetalBuffer,
+        out: &MetalBuffer,
+        bias: Option<(&MetalBuffer, usize)>,
+        shape: ConvReorderShape,
+        act_relu: bool,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let [n_batch, cout, p, col_ld] = shape.args()?;
+        let nchw = shape
+            .valid_cols()?
+            .checked_mul(shape.cout)
+            .ok_or(MetalError::DimProductOverflow)?;
+        let cols_numel = shape
+            .cout
+            .checked_mul(shape.col_ld)
+            .ok_or(MetalError::DimProductOverflow)?;
+        let mut specs = vec![
+            BufferArg {
+                buf: cols,
+                offset_elems: 0,
+                numel: cols_numel,
+                elem_size: 4,
+                writable: false,
+                index: 0,
+            },
+            BufferArg {
+                buf: out,
+                offset_elems: 0,
+                numel: nchw,
+                elem_size: 4,
+                writable: true,
+                index: 1,
+            },
+        ];
+        let mut resources = vec![cols.raw(), out.raw()];
+        if let Some((b, off)) = bias {
+            specs.push(BufferArg {
+                buf: b,
+                offset_elems: off,
+                numel: shape.cout,
+                elem_size: 4,
+                writable: false,
+                index: 2,
+            });
+            resources.push(b.raw());
+        }
+        let checked = encoder_args::check_buffer_args(&specs).map_err(|e| {
+            MetalError::InvalidIm2colShape {
+                detail: format!("conv_cols_to_nchw: {e}"),
+            }
+        })?;
+        let has_bias = u32::from(bias.is_some());
+        let (groups, tg) = reorder_grid(shape.p, shape.cout, shape.n_batch);
+        ctx.encode(
+            "conv_fwd_cols_to_nchw",
+            &resources,
+            Some(token),
+            |encoder| {
+                encoder.setComputePipelineState(&self.cols_to_nchw);
+                for arg in &checked {
+                    encoder_args::set_buffer_arg_at(encoder, arg);
+                }
+                if bias.is_none() {
+                    // bias なしでも index 2 を埋める（読まない。`has_bias == 0`）。
+                    encoder_args::set_buffer_arg(encoder, cols.raw(), 2);
+                }
+                encoder_args::set_u32_args(
+                    encoder,
+                    &[n_batch, cout, p, col_ld, has_bias, u32::from(act_relu)],
+                    3,
+                );
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, tg);
+            },
+        )
+    }
+
+    /// dX の g（`[N, Cout, P]`。`g_offset` 付き view）を `cols`（`[Cout, col_ld]`）へ並べ替える。
+    /// - 書き込み: `cols` の `[0, Cout * col_ld)` を pad 列（0）を含めて全要素書く
+    pub(crate) fn encode_conv_nchw_to_cols_tracked(
+        &self,
+        ctx: &MetalContext,
+        g: &MetalBuffer,
+        g_offset: usize,
+        cols: &MetalBuffer,
+        shape: ConvReorderShape,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let [n_batch, cout, p, col_ld] = shape.args()?;
+        let valid = shape.valid_cols()?;
+        let g_numel = valid
+            .checked_mul(shape.cout)
+            .ok_or(MetalError::DimProductOverflow)?;
+        let cols_numel = shape
+            .cout
+            .checked_mul(shape.col_ld)
+            .ok_or(MetalError::DimProductOverflow)?;
+        let checked = encoder_args::check_buffer_args(&[
+            BufferArg {
+                buf: g,
+                offset_elems: g_offset,
+                numel: g_numel,
+                elem_size: 4,
+                writable: false,
+                index: 0,
+            },
+            BufferArg {
+                buf: cols,
+                offset_elems: 0,
+                numel: cols_numel,
+                elem_size: 4,
+                writable: true,
+                index: 1,
+            },
+        ])
+        .map_err(|e| MetalError::InvalidIm2colShape {
+            detail: format!("conv_nchw_to_cols: {e}"),
+        })?;
+        let pad_cols = shape.col_ld - valid;
+        // z の最後の層（`n_batch`）が pad 列の 0 書き込みを担う。
+        let (groups, tg) = reorder_grid(shape.p.max(pad_cols), shape.cout, shape.n_batch + 1);
+        ctx.encode(
+            "conv_dx_nchw_to_cols",
+            &[g.raw(), cols.raw()],
+            Some(token),
+            |encoder| {
+                encoder.setComputePipelineState(&self.nchw_to_cols);
+                for arg in &checked {
+                    encoder_args::set_buffer_arg_at(encoder, arg);
+                }
+                encoder_args::set_u32_args(encoder, &[n_batch, cout, p, col_ld], 2);
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, tg);
             },
         )
     }
