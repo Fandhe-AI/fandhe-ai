@@ -22,23 +22,86 @@ fn include_precedes_using_namespace() {
     assert!(include_pos < using_pos);
 }
 
-/// カーネル 2 つとも宣言されている。
+/// 入口 4 本が宣言されている。
 #[test]
-fn declares_both_kernels() {
-    assert!(SRC.contains("kernel void im2col_f32("));
-    assert!(SRC.contains("kernel void col2im_f32("));
+fn declares_four_kernels() {
+    for name in [
+        "im2col_f32",
+        "im2col_f32_i32",
+        "col2im_f32",
+        "col2im_f32_i32",
+    ] {
+        assert_eq!(
+            SRC.matches(&format!("kernel void {name}(")).count(),
+            1,
+            "{name}"
+        );
+    }
 }
 
-/// バッファ index 0〜2（`in`／`d_col`・`out`・`dims`）の宣言。
+/// 入口が `long`／`int` で同じ本体を呼ぶ（添字型以外の差を持たない）。
+#[test]
+fn entries_call_shared_bodies_with_index_type() {
+    assert_eq!(
+        SRC.matches("im2col_body<long>(in, out, dims, gid);")
+            .count(),
+        1
+    );
+    assert_eq!(
+        SRC.matches("im2col_body<int>(in, out, dims, gid);").count(),
+        1
+    );
+    assert_eq!(
+        SRC.matches("col2im_body<long>(d_col, out, dims, gid);")
+            .count(),
+        1
+    );
+    assert_eq!(
+        SRC.matches("col2im_body<int>(d_col, out, dims, gid);")
+            .count(),
+        1
+    );
+}
+
+/// 本体 2 つ（`template <typename IDX>`）から入口手前までの範囲。
+fn bodies() -> &'static str {
+    let start = SRC.find("template <typename IDX>").expect("template");
+    let end = SRC.find("// ---- 入口 4 本").expect("entries");
+    &SRC[start..end]
+}
+
+/// 本体は添字型を `IDX` でしか書かない（`long`／`int` の語が現れない）。
+/// `ulong acc` と `uint` は別トークンなので許す。
+#[test]
+fn bodies_name_no_concrete_index_type() {
+    let code: String = bodies()
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for tok in code.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        assert!(tok != "long" && tok != "int", "本体に具体型 `{tok}`");
+    }
+    assert_eq!(code.matches("ulong acc").count(), 1);
+}
+
+/// バッファ index 0〜2（`in`／`d_col`・`out`・`dims`）の宣言（入口 4 本ぶん）。
 #[test]
 fn declares_expected_buffer_indices() {
-    assert!(SRC.contains("device const float* in [[buffer(0)]]"));
-    assert!(SRC.contains("device const float* d_col [[buffer(0)]]"));
-    assert_eq!(SRC.matches("device float* out [[buffer(1)]]").count(), 2);
+    assert_eq!(
+        SRC.matches("device const float* in [[buffer(0)]]").count(),
+        2
+    );
+    assert_eq!(
+        SRC.matches("device const float* d_col [[buffer(0)]]")
+            .count(),
+        2
+    );
+    assert_eq!(SRC.matches("device float* out [[buffer(1)]]").count(), 4);
     assert_eq!(
         SRC.matches("constant Im2colDims& dims [[buffer(2)]]")
             .count(),
-        2
+        4
     );
 }
 
@@ -53,39 +116,50 @@ fn im2col_dims_struct_has_19_fields() {
     assert_eq!(field_count, 19, "Im2colDims は 19 フィールドのはず");
 }
 
-/// REQ-8 境界検査（`gid >= dims.numel`）が両カーネルに存在する。
+/// REQ-8 境界検査（`gid >= dims.numel`）が両本体（入口 4 本すべてが通る）に存在する。
 #[test]
 fn both_kernels_have_bounds_check() {
     assert_eq!(SRC.matches("if (gid >= dims.numel) {").count(), 2);
 }
 
-/// `im2col_f32` 本体は binary64 ソフトウェアエミュレーション
-/// （`im2col_f64_` 系関数）を一切呼ばない（算術を含まない純粋コピー。
-/// モジュール冒頭コメントの数値契約）。
+/// im2col 本体は binary64 ソフトウェアエミュレーション（`im2col_f64_` 系）を呼ばない
+/// （算術を含まない純粋コピー）。
 #[test]
-fn im2col_kernel_body_contains_no_f64_emulation_calls() {
-    let start = SRC.find("kernel void im2col_f32(").expect("im2col_f32");
-    let end = SRC[start..]
-        .find("kernel void col2im_f32(")
-        .expect("col2im_f32 follows")
-        + start;
+fn im2col_body_contains_no_f64_emulation_calls() {
+    let start = SRC.find("inline void im2col_body(").expect("im2col_body");
+    let end = SRC.find("inline void col2im_body(").expect("col2im_body");
     let body = &SRC[start..end];
     assert!(!body.contains("im2col_f64_widen("));
     assert!(!body.contains("im2col_f64_add("));
     assert!(!body.contains("im2col_f64_narrow("));
 }
 
-/// `col2im_f32` 本体は binary64 ソフトウェアエミュレーション
-/// （`widen`／`add`／`narrow`）を使う（`mul` は使わない。scan.metal
-/// と異なり col2im は乗算を伴わないため）。
+/// col2im 本体は widen／add／narrow を使い `mul` は使わない。蓄積は `ulong acc` への
+/// (kh, kw) 昇順の逐次加算 1 行のまま。
 #[test]
-fn col2im_kernel_body_uses_f64_emulation() {
-    let start = SRC.find("kernel void col2im_f32(").expect("col2im_f32");
-    let body = &SRC[start..];
-    assert!(body.contains("im2col_f64_widen("));
-    assert!(body.contains("im2col_f64_add("));
-    assert!(body.contains("im2col_f64_narrow("));
+fn col2im_body_uses_f64_emulation() {
+    let start = SRC.find("inline void col2im_body(").expect("col2im_body");
+    let end = SRC.find("// ---- 入口 4 本").expect("entries");
+    let body = &SRC[start..end];
+    assert!(body.contains("ulong acc = im2col_f64_widen(as_type<uint>(0.0f));"));
+    assert!(
+        body.contains(
+            "acc = im2col_f64_add(acc, im2col_f64_widen(as_type<uint>(d_col[col_idx])));"
+        )
+    );
+    assert!(body.contains("out[gid] = as_type<float>(im2col_f64_narrow(acc));"));
+    assert!(body.contains("for (uint kh_ = 0; kh_ < dims.kh; kh_++) {"));
+    assert!(body.contains("for (uint kw_ = 0; kw_ < dims.kw; kw_++) {"));
     assert!(!body.contains("im2col_f64_mul("));
+}
+
+/// soft-f64 の補助関数部（本体の見出しコメントより前）は添字型に依存しない。
+#[test]
+fn soft_f64_helpers_are_independent_of_index_type() {
+    let end = SRC
+        .find("// ---- im2col／col2im 本体")
+        .expect("bodies header");
+    assert!(!SRC[..end].contains("IDX"));
 }
 
 /// 座標計算は剰余を取る前に符号判定する（C の負数 `%` の符号曖昧性を
@@ -97,23 +171,22 @@ fn col2im_checks_sign_before_modulo() {
         .find("if (num_h < 0) continue;")
         .expect("num_h sign check");
     let mod_h = SRC
-        .find("if (num_h % (long)dims.sh != 0) continue;")
+        .find("if (num_h % (IDX)dims.sh != 0) continue;")
         .expect("num_h modulo");
     assert!(idx_h < mod_h);
     let idx_w = SRC
         .find("if (num_w < 0) continue;")
         .expect("num_w sign check");
     let mod_w = SRC
-        .find("if (num_w % (long)dims.sw != 0) continue;")
+        .find("if (num_w % (IDX)dims.sw != 0) continue;")
         .expect("num_w modulo");
     assert!(idx_w < mod_w);
 }
 
-/// 座標計算・添字演算は `long`（符号付き 64bit）で行う（`ulong` の
-/// 即座のラップアラウンドを避けるため。`kernels_im2col.rs` の
-/// `long long` と同じ理由）。
+/// 座標計算・添字演算は符号付き（`IDX` = `long`／`int`）で行う（`ulong` の即座のラップ
+/// アラウンドを避けるため）。
 #[test]
-fn coordinate_arithmetic_uses_signed_long() {
-    assert!(SRC.contains("long h = oh * (long)dims.sh"));
-    assert!(SRC.contains("long w = ow * (long)dims.sw"));
+fn coordinate_arithmetic_uses_signed_index_type() {
+    assert!(SRC.contains("IDX h = oh * (IDX)dims.sh"));
+    assert!(SRC.contains("IDX w = ow * (IDX)dims.sw"));
 }

@@ -39,12 +39,10 @@
 //
 // ---- REQ-8（カーネル境界検査規約）----
 //
-// `gid`（グローバルスレッド id）が `dims.numel` 未満かどうかを両
-// カーネルとも検査してから処理する。添字演算は `long`（符号付き
-// 64bit）で行う（`ulong` ではなく `long` を使う理由: im2col の座標
-// 計算 `h = oh*sh + kh*dh - ph` は `ph` が `oh*sh + kh*dh` を上回る
-// 場合に負値になりうり、`ulong` では即座にラップアラウンドしてしまう
-// ため。CUDA 版が `long long` を使うのと同じ理由）。
+// `gid` が `dims.numel` 未満かを本体の先頭で検査する。添字演算は符号付き
+// （座標 `oh*sh + kh*dh - ph` が負になりうるため `ulong` は使わない）。
+// 型は既定 `long`。`crate::im2col_model::im2col_index_fits_i32` が真の形だけ
+// `_i32` 入口（`int`）を使う。
 
 #include <metal_stdlib>
 using namespace metal;
@@ -260,7 +258,95 @@ inline uint im2col_f64_narrow(ulong bits) {
     return sign | (exp_field << 23) | (uint)q;
 }
 
-// ---- im2col／col2im カーネル ----
+// ---- im2col／col2im 本体（添字型 `IDX` のテンプレート）----
+// `IDX` は `long`（常に正しい既定）か `int`（`im2col_index_fits_i32` が真の形だけ）。
+// 型以外は同一ソース。`ulong acc` と `im2col_f64_*` は添字型と無関係で不変。
+
+template <typename IDX>
+inline void im2col_body(
+    device const float* in,
+    device float* out,
+    constant Im2colDims& dims,
+    uint gid)
+{
+    if (gid >= dims.numel) {
+        return;
+    }
+    IDX rem = (IDX)gid;
+    IDX p_idx = rem % (IDX)dims.p;
+    rem /= (IDX)dims.p;
+    IDX k_idx = rem % (IDX)dims.k_g;
+    rem /= (IDX)dims.k_g;
+    IDX g = rem % (IDX)dims.groups;
+    rem /= (IDX)dims.groups;
+    IDX n = rem;
+
+    IDX kw_ = k_idx % (IDX)dims.kw;
+    IDX rest = k_idx / (IDX)dims.kw;
+    IDX kh_ = rest % (IDX)dims.kh;
+    IDX c_g = rest / (IDX)dims.kh;
+    IDX c = g * (IDX)dims.cin_g + c_g;
+
+    IDX ow = p_idx % (IDX)dims.w_out;
+    IDX oh = p_idx / (IDX)dims.w_out;
+
+    IDX h = oh * (IDX)dims.sh + kh_ * (IDX)dims.dh - (IDX)dims.ph;
+    IDX w = ow * (IDX)dims.sw + kw_ * (IDX)dims.dw - (IDX)dims.pw;
+
+    float value = 0.0f;
+    if (h >= 0 && h < (IDX)dims.h_in && w >= 0 && w < (IDX)dims.w_in) {
+        IDX in_idx = ((n * (IDX)dims.cin + c) * (IDX)dims.h_in + h) * (IDX)dims.w_in + w;
+        value = in[in_idx];
+    }
+    out[gid] = value;
+}
+
+template <typename IDX>
+inline void col2im_body(
+    device const float* d_col,
+    device float* out,
+    constant Im2colDims& dims,
+    uint gid)
+{
+    if (gid >= dims.numel) {
+        return;
+    }
+    IDX rem = (IDX)gid;
+    IDX w = rem % (IDX)dims.w_in;
+    rem /= (IDX)dims.w_in;
+    IDX h = rem % (IDX)dims.h_in;
+    rem /= (IDX)dims.h_in;
+    IDX c = rem % (IDX)dims.cin;
+    rem /= (IDX)dims.cin;
+    IDX n = rem;
+
+    IDX g = c / (IDX)dims.cin_g;
+    IDX c_g = c % (IDX)dims.cin_g;
+
+    ulong acc = im2col_f64_widen(as_type<uint>(0.0f));
+    for (uint kh_ = 0; kh_ < dims.kh; kh_++) {
+        IDX num_h = h + (IDX)dims.ph - (IDX)kh_ * (IDX)dims.dh;
+        if (num_h < 0) continue;
+        if (num_h % (IDX)dims.sh != 0) continue;
+        IDX oh = num_h / (IDX)dims.sh;
+        if (oh >= (IDX)dims.h_out) continue;
+        for (uint kw_ = 0; kw_ < dims.kw; kw_++) {
+            IDX num_w = w + (IDX)dims.pw - (IDX)kw_ * (IDX)dims.dw;
+            if (num_w < 0) continue;
+            if (num_w % (IDX)dims.sw != 0) continue;
+            IDX ow = num_w / (IDX)dims.sw;
+            if (ow >= (IDX)dims.w_out) continue;
+
+            IDX k_idx = (c_g * (IDX)dims.kh + (IDX)kh_) * (IDX)dims.kw + (IDX)kw_;
+            IDX p_idx = oh * (IDX)dims.w_out + ow;
+            IDX col_idx = ((n * (IDX)dims.groups + g) * (IDX)dims.k_g + k_idx) * (IDX)dims.p + p_idx;
+            acc = im2col_f64_add(acc, im2col_f64_widen(as_type<uint>(d_col[col_idx])));
+        }
+    }
+    out[gid] = as_type<float>(im2col_f64_narrow(acc));
+}
+
+// ---- 入口 4 本（`long` 版が既定・`_i32` 版は添字が収まる形だけ）----
 
 kernel void im2col_f32(
     device const float* in [[buffer(0)]],
@@ -268,36 +354,16 @@ kernel void im2col_f32(
     constant Im2colDims& dims [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (gid >= dims.numel) {
-        return;
-    }
-    long rem = (long)gid;
-    long p_idx = rem % (long)dims.p;
-    rem /= (long)dims.p;
-    long k_idx = rem % (long)dims.k_g;
-    rem /= (long)dims.k_g;
-    long g = rem % (long)dims.groups;
-    rem /= (long)dims.groups;
-    long n = rem;
+    im2col_body<long>(in, out, dims, gid);
+}
 
-    long kw_ = k_idx % (long)dims.kw;
-    long rest = k_idx / (long)dims.kw;
-    long kh_ = rest % (long)dims.kh;
-    long c_g = rest / (long)dims.kh;
-    long c = g * (long)dims.cin_g + c_g;
-
-    long ow = p_idx % (long)dims.w_out;
-    long oh = p_idx / (long)dims.w_out;
-
-    long h = oh * (long)dims.sh + kh_ * (long)dims.dh - (long)dims.ph;
-    long w = ow * (long)dims.sw + kw_ * (long)dims.dw - (long)dims.pw;
-
-    float value = 0.0f;
-    if (h >= 0 && h < (long)dims.h_in && w >= 0 && w < (long)dims.w_in) {
-        long in_idx = ((n * (long)dims.cin + c) * (long)dims.h_in + h) * (long)dims.w_in + w;
-        value = in[in_idx];
-    }
-    out[gid] = value;
+kernel void im2col_f32_i32(
+    device const float* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant Im2colDims& dims [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    im2col_body<int>(in, out, dims, gid);
 }
 
 kernel void col2im_f32(
@@ -306,40 +372,14 @@ kernel void col2im_f32(
     constant Im2colDims& dims [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (gid >= dims.numel) {
-        return;
-    }
-    long rem = (long)gid;
-    long w = rem % (long)dims.w_in;
-    rem /= (long)dims.w_in;
-    long h = rem % (long)dims.h_in;
-    rem /= (long)dims.h_in;
-    long c = rem % (long)dims.cin;
-    rem /= (long)dims.cin;
-    long n = rem;
+    col2im_body<long>(d_col, out, dims, gid);
+}
 
-    long g = c / (long)dims.cin_g;
-    long c_g = c % (long)dims.cin_g;
-
-    ulong acc = im2col_f64_widen(as_type<uint>(0.0f));
-    for (uint kh_ = 0; kh_ < dims.kh; kh_++) {
-        long num_h = h + (long)dims.ph - (long)kh_ * (long)dims.dh;
-        if (num_h < 0) continue;
-        if (num_h % (long)dims.sh != 0) continue;
-        long oh = num_h / (long)dims.sh;
-        if (oh >= (long)dims.h_out) continue;
-        for (uint kw_ = 0; kw_ < dims.kw; kw_++) {
-            long num_w = w + (long)dims.pw - (long)kw_ * (long)dims.dw;
-            if (num_w < 0) continue;
-            if (num_w % (long)dims.sw != 0) continue;
-            long ow = num_w / (long)dims.sw;
-            if (ow >= (long)dims.w_out) continue;
-
-            long k_idx = (c_g * (long)dims.kh + (long)kh_) * (long)dims.kw + (long)kw_;
-            long p_idx = oh * (long)dims.w_out + ow;
-            long col_idx = ((n * (long)dims.groups + g) * (long)dims.k_g + k_idx) * (long)dims.p + p_idx;
-            acc = im2col_f64_add(acc, im2col_f64_widen(as_type<uint>(d_col[col_idx])));
-        }
-    }
-    out[gid] = as_type<float>(im2col_f64_narrow(acc));
+kernel void col2im_f32_i32(
+    device const float* d_col [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant Im2colDims& dims [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    col2im_body<int>(d_col, out, dims, gid);
 }

@@ -25,7 +25,7 @@ use fandhe_ai_tensor_core::{Conv2dParams, DispatchFailureCell};
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
 use crate::error::MetalError;
-use crate::im2col_model::{self, Im2colDims};
+use crate::im2col_model::{self, Im2colDims, Im2colIndexWidth};
 use crate::pipeline::{self, MtlPipeline};
 
 /// `shaders/im2col.metal` のソース。
@@ -69,11 +69,13 @@ fn map_prepare_error(err: im2col_model::Im2colPrepareError) -> MetalError {
     }
 }
 
-/// im2col／col2im 2 カーネルのコンパイル済みパイプラインを保持する
+/// im2col／col2im（各 64bit・32bit 添字の計 4 入口）のコンパイル済みパイプラインを保持する
 /// ハンドル。
 pub struct MetalIm2col {
     im2col_f32: objc2::rc::Retained<MtlPipeline>,
     col2im_f32: objc2::rc::Retained<MtlPipeline>,
+    im2col_f32_i32: objc2::rc::Retained<MtlPipeline>,
+    col2im_f32_i32: objc2::rc::Retained<MtlPipeline>,
 }
 
 impl MetalIm2col {
@@ -92,10 +94,61 @@ impl MetalIm2col {
         let im2col_f32 = pipeline::make_pipeline(ctx.device(), &library, "im2col_f32")?;
         let col2im_f32 = pipeline::make_pipeline(ctx.device(), &library, "col2im_f32")?;
 
+        let im2col_f32_i32 = pipeline::make_pipeline(ctx.device(), &library, "im2col_f32_i32")?;
+        let col2im_f32_i32 = pipeline::make_pipeline(ctx.device(), &library, "col2im_f32_i32")?;
+
         Ok(Self {
             im2col_f32,
             col2im_f32,
+            im2col_f32_i32,
+            col2im_f32_i32,
         })
+    }
+
+    fn im2col_pipeline(&self, width: Im2colIndexWidth) -> &MtlPipeline {
+        match width {
+            Im2colIndexWidth::I32 => &self.im2col_f32_i32,
+            Im2colIndexWidth::I64 => &self.im2col_f32,
+        }
+    }
+
+    fn col2im_pipeline(&self, width: Im2colIndexWidth) -> &MtlPipeline {
+        match width {
+            Im2colIndexWidth::I32 => &self.col2im_f32_i32,
+            Im2colIndexWidth::I64 => &self.col2im_f32,
+        }
+    }
+
+    /// `dims` から入力・col の要素数を導き、添字幅を選ぶ（収まらなければ 64bit）。
+    fn select_width(dims: &Im2colDims) -> Result<Im2colIndexWidth, MetalError> {
+        let (in_numel, col_numel) = Self::dims_numels(dims)?;
+        Ok(im2col_model::select_im2col_index_width(
+            dims, in_numel, col_numel,
+        ))
+    }
+
+    /// 明示指定は尊重するが、32bit が収まらない形では 64bit にする。
+    fn resolve_width(
+        dims: &Im2colDims,
+        requested: Option<Im2colIndexWidth>,
+    ) -> Result<Im2colIndexWidth, MetalError> {
+        let auto = Self::select_width(dims)?;
+        Ok(match requested {
+            Some(Im2colIndexWidth::I64) => Im2colIndexWidth::I64,
+            _ => auto,
+        })
+    }
+
+    fn dims_numels(dims: &Im2colDims) -> Result<(usize, usize), MetalError> {
+        let prod = |xs: [u32; 4]| {
+            xs.iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d as usize))
+                .ok_or(MetalError::DimProductOverflow)
+        };
+        Ok((
+            prod([dims.n_batch, dims.cin, dims.h_in, dims.w_in])?,
+            prod([dims.n_batch, dims.groups, dims.k_g, dims.p])?,
+        ))
     }
 
     /// Conv2d の im2col（`shaders/im2col.metal` 冒頭コメント参照）。
@@ -117,6 +170,20 @@ impl MetalIm2col {
         out_shape: &[usize],
         params: &Conv2dParams,
     ) -> Result<Vec<f32>, MetalError> {
+        self.run_im2col_f32_with_width(ctx, input, in_shape, out_shape, params, None)
+    }
+
+    /// [`Self::run_im2col_f32`] の添字幅を指定できる版。`None` は自動選択。
+    /// `Some(I32)` でも収まらない形は 64bit へ戻す（fail-closed）。
+    pub(crate) fn run_im2col_f32_with_width(
+        &self,
+        ctx: &MetalContext,
+        input: &[f32],
+        in_shape: &[usize],
+        out_shape: &[usize],
+        params: &Conv2dParams,
+        width: Option<Im2colIndexWidth>,
+    ) -> Result<Vec<f32>, MetalError> {
         let numel_out: usize = checked_numel(out_shape)?;
         if numel_out == 0 {
             return Ok(Vec::new());
@@ -134,11 +201,18 @@ impl MetalIm2col {
         let dims = im2col_model::derive_im2col_dims(in_shape, out_shape, params, numel_out)
             .map_err(map_prepare_error)?;
 
+        let width = Self::resolve_width(&dims, width)?;
         let input_buf = MetalBuffer::new_with_data(ctx, input)?;
         let out_buf = MetalBuffer::alloc_uninit_pooled(ctx, numel_out)?;
 
         ctx.dispatch_sync(|encoder| {
-            encode_im2col_dispatch(encoder, &self.im2col_f32, &input_buf, &out_buf, &dims);
+            encode_im2col_dispatch(
+                encoder,
+                self.im2col_pipeline(width),
+                &input_buf,
+                &out_buf,
+                &dims,
+            );
         })?;
 
         Ok(out_buf.read_to_vec())
@@ -195,12 +269,13 @@ impl MetalIm2col {
         if dims.numel == 0 {
             return Ok(());
         }
+        let pipeline = self.im2col_pipeline(Self::select_width(dims)?);
         ctx.encode(
             "im2col_resident",
             &[input.raw(), out.raw()],
             Some(token),
             |encoder| {
-                encode_im2col_dispatch(encoder, &self.im2col_f32, input, out, dims);
+                encode_im2col_dispatch(encoder, pipeline, input, out, dims);
             },
         )
     }
@@ -247,12 +322,13 @@ impl MetalIm2col {
         if dims.numel == 0 {
             return Ok(());
         }
+        let pipeline = self.col2im_pipeline(Self::select_width(dims)?);
         ctx.encode(
             "col2im_resident",
             &[d_col.raw(), out.raw()],
             Some(token),
             |encoder| {
-                encode_col2im_dispatch(encoder, &self.col2im_f32, d_col, out, dims);
+                encode_col2im_dispatch(encoder, pipeline, d_col, out, dims);
             },
         )
     }
@@ -273,6 +349,19 @@ impl MetalIm2col {
         input_shape: &[usize],
         params: &Conv2dParams,
     ) -> Result<Vec<f32>, MetalError> {
+        self.run_col2im_f32_with_width(ctx, d_col, col_shape, input_shape, params, None)
+    }
+
+    /// [`Self::run_col2im_f32`] の添字幅を指定できる版（[`Self::run_im2col_f32_with_width`] と同じ契約）。
+    pub(crate) fn run_col2im_f32_with_width(
+        &self,
+        ctx: &MetalContext,
+        d_col: &[f32],
+        col_shape: &[usize],
+        input_shape: &[usize],
+        params: &Conv2dParams,
+        width: Option<Im2colIndexWidth>,
+    ) -> Result<Vec<f32>, MetalError> {
         let numel_out: usize = checked_numel(input_shape)?;
         if numel_out == 0 {
             return Ok(Vec::new());
@@ -290,11 +379,18 @@ impl MetalIm2col {
         let dims = im2col_model::derive_im2col_dims(input_shape, col_shape, params, numel_out)
             .map_err(map_prepare_error)?;
 
+        let width = Self::resolve_width(&dims, width)?;
         let d_col_buf = MetalBuffer::new_with_data(ctx, d_col)?;
         let out_buf = MetalBuffer::alloc_uninit_pooled(ctx, numel_out)?;
 
         ctx.dispatch_sync(|encoder| {
-            encode_col2im_dispatch(encoder, &self.col2im_f32, &d_col_buf, &out_buf, &dims);
+            encode_col2im_dispatch(
+                encoder,
+                self.col2im_pipeline(width),
+                &d_col_buf,
+                &out_buf,
+                &dims,
+            );
         })?;
 
         Ok(out_buf.read_to_vec())
@@ -394,5 +490,7 @@ mod tests {
     fn im2col_msl_source_declares_both_kernels() {
         assert!(IM2COL_MSL_SRC.contains("kernel void im2col_f32("));
         assert!(IM2COL_MSL_SRC.contains("kernel void col2im_f32("));
+        assert!(IM2COL_MSL_SRC.contains("kernel void im2col_f32_i32("));
+        assert!(IM2COL_MSL_SRC.contains("kernel void col2im_f32_i32("));
     }
 }
