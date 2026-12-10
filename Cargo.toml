@@ -180,7 +180,11 @@ members = [
 # v0.17.2（2026-12）: 0.17.1 公開（2026-12-07）後のパッチリリース。C3 学習経路の性能改善
 # （autodiff・tensor-core・backend-metal）と relu の融合修正（#5025）の取り込みで、facade の
 # 公開 API の変更・破壊的変更はない。変更点は `docs/migration/0.17.2.md` を正とする。
-version = "0.17.2"
+#
+# v0.17.3（2026-12）: 0.17.2 公開（2026-12-09）後のパッチリリース。yank された serde 1.0.229 に
+# 代えて `=1.0.230` へ上げた固定（#5037）を公開版へ届けるだけで、API の変更・破壊的変更はない。
+# 変更点は `docs/migration/0.17.3.md` を正とする。
+version = "0.17.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
