@@ -123,8 +123,9 @@
 # self-hosted が再導入されていないこと、runner 宣言（runs-on / runner-label / runner /
 # post-feedback-runner / post-feedback-runner-label / gate-runner）が許容形リスト（標準
 # GitHub ホステッドランナーの `-latest` ラベル集合: ubuntu-latest・macos-latest・
-# windows-latest）のいずれかとの完全一致であることを検査する（唯一の追加許可: ai-review.yml の
-# post-feedback-runner / gate-runner に限る `gha-light-public`。承認済み 2026-12-09。
+# windows-latest）のいずれかとの完全一致であることを検査する（唯一の追加許可: 単独の
+# `gha-light-public`。.github/workflows/ 配下の runs-on と、ai-review.yml の
+# post-feedback-runner / gate-runner に限る。承認済み 2026-12-09・2026-12-10。
 # .claude/rules/ci.md「runner」節の例外 2）。deps-forbidden ジョブと
 # 同様、scripts/testdata/ の固定 fixture（clean/forbidden/unknown/trick-*/invalid）に
 # よる self-test で検査ロジック自体の退行を毎回検出する。ai-review wrapper の `review`
@@ -1169,8 +1170,8 @@ jobs:
   # 標準ライブラリのみの check-workflow-runner-policy.py。追加パッケージ導入不要。
   # PyYAML 等の外部依存を使わない理由は同ファイル冒頭コメント参照）経由で、デコード後の
   # YAML 構造に対する self-hosted 出現・許容形リスト（標準 GitHub ホステッドランナーの
-  # `-latest` ラベル集合: ubuntu-latest・macos-latest・windows-latest。ai-review.yml の
-  # post-feedback-runner / gate-runner に限り gha-light-public も可）以外の runner
+  # `-latest` ラベル集合: ubuntu-latest・macos-latest・windows-latest。単独の gha-light-public
+  # は runs-on と、ai-review.yml の post-feedback-runner / gate-runner に限り可）以外の runner
   # 宣言を fail-closed で検査する
   # （PR #626 レビュー指摘の YAML 表記トリック迂回を実パーサー方式で遮断）。
   # cargo 不要のため rustup セットアップは行わない。

@@ -13,7 +13,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 ## runner と visibility
 
 - 本リポジトリは **public**（`gh repo view --json visibility`）。public は GitHub ホステッド（`ubuntu-latest`）が正
-- self-hosted は使わない。例外は次の 2 つだけ（別枠。互いの条件を広げない。正は `ci.md`「runner」節）。**例外 1**（組織承認済み。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）は `ai-review.yml` が呼ぶ reusable workflow（`ai-review-multi.yml`）の review ジョブ（provider: codex・antigravity・local LLM）のみ。provider ごとの self-hosted の専用 runner（非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）で、runner は呼び出し先が決め、本リポ側の yml には runner 宣言が現れない。適用条件は Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。**例外 2**（承認済み 2026-12-09）は、ai-review の gate / preflight / post_feedback を org の軽量ランナー（public 用。ラベル `gha-light-public`）で動かすことで、例外 1 とは別枠の限定的な許可。`.github/workflows/ai-review.yml` の `post-feedback-runner: gha-light-public`（preflight と post_feedback）と `gate-runner: gha-light-public`（gate）だけが書く値で、`runs-on`・`runner`・`runner-label` など他の runner 宣言と他の workflow には広げない。条件は Fandhe-AI/actions の `docs/runner-policy.md` §3 に従い、ここへ書き写さない。public で self-hosted を使うと fork PR 経由で任意コードが実行されうるため、例外を増やさない
+- self-hosted は使わない。例外は次の 2 つだけ（別枠。互いの条件を広げない。正は `ci.md`「runner」節）。**例外 1**（組織承認済み。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）は `ai-review.yml` が呼ぶ reusable workflow（`ai-review-multi.yml`）の review ジョブ（provider: codex・antigravity・local LLM）のみ。provider ごとの self-hosted の専用 runner（非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）で、runner は呼び出し先が決め、本リポ側の yml には runner 宣言が現れない。適用条件は Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。**例外 2**（承認済み 2026-12-09〔ai-review の gate など〕・2026-12-10〔軽量の job〕）は、ai-review の gate / preflight / post_feedback と、条件を満たす軽量の job を org の軽量ランナー（public 用。ラベル `gha-light-public`）で動かすことで、例外 1 とは別枠の限定的な許可。書く値は `.github/workflows/ai-review.yml` の `post-feedback-runner: gha-light-public`（preflight と post_feedback）・`gate-runner: gha-light-public`（gate）と、軽量の job の `runs-on: gha-light-public`（単独のラベル）だけで、`runner`・`runner-label` など他の runner 宣言には広げない。条件は Fandhe-AI/actions の `docs/runner-policy.md` §3 に従い、ここへ書き写さない。public で self-hosted を使うと fork PR 経由で任意コードが実行されうるため、例外を増やさない
 - 逆戻りは `scripts/check-workflow-runner-policy.sh`（ci.yml の `runner-policy` ジョブ・`make runner-policy`）が検知する。macOS / Windows が必要な場合もまず Linux ホステッドのクロスターゲット検査（`build` ジョブ参照）で代替できないか検討する
 - 詳細は `ci.md`「runner」節を参照
 
@@ -42,7 +42,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 - [ ] 検査ロジックは `scripts/` に置き Makefile と共用する（CI 独自にロジックを書かない）。`make ci` の依存にも追加する（`makefile.md`）
 - [ ] `ci-complete` の `needs` と完遂判定へ追加し、ruleset の更新が必要なことを PR 本文でユーザーに伝える
 - [ ] 不要な `needs` を作らない（既存の固有ジョブは互いに独立で並列実行）。setup 時間が支配的な小ジョブは統合を検討する
-- [ ] `runs-on: ubuntu-latest`・`timeout-minutes` 必須・`permissions` は最小・`persist-credentials: false`（`ci.md`）
+- [ ] `runs-on: ubuntu-latest`（軽量の job は例外 2 の `gha-light-public` 可。`ci.md`「runner」節）・`timeout-minutes` 必須・`permissions` は最小・`persist-credentials: false`（`ci.md`）
 - [ ] 第三者 action はコミット SHA で固定する。`Fandhe-AI/actions` は `@latest`（`ci.md`）。例外は `release.yml` が呼ぶ `crates-release.yml` で、40 桁 SHA で固定する（`ci.md`「release.yml」節）
 - [ ] checkout は `fetch-depth` 既定（1）。submodule は取得しない。差分が要るときだけ必要最小の深さにする
 - [ ] cargo 系ジョブは registry / target キャッシュを付ける（キー設計は `ci.yml` 冒頭コメント、方針は下記「キャッシュ方針」）。重複した `cargo build` を増やさない
