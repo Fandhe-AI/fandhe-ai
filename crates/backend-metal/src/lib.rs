@@ -704,6 +704,9 @@ mod gemm_strided_batched_bias_real_device_tests_4942;
 // イシュー #5041: im2col／col2im の 32bit 添字入口と 64bit 入口の bit 一致（実機 #[ignore]）。
 #[cfg(all(test, target_os = "macos"))]
 mod im2col_index32_real_device_tests_5041;
+// イシュー #5047: embedding backward の行走査カーネルと旧カーネルの bit 一致 A/B・GPU 時間（実機 #[ignore]）。
+#[cfg(all(test, target_os = "macos"))]
+mod embedding_backward_rowscan_real_device_tests_5047;
 // イシュー #5040: conv の統合 GEMM 経路の新旧 bit 一致・経路カウンタ・段別 GPU 時間（実機 #[ignore]）。
 #[cfg(all(test, target_os = "macos"))]
 mod conv_simdgroup_real_device_tests_5040;

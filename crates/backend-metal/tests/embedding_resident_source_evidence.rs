@@ -152,7 +152,7 @@ fn kernels_keep_bounds_checks_and_forbidden_constructs_are_absent() {
     // ホストは各バッファの実長を同じ順で渡す。
     let host_fwd = fn_body(EMB_RS, "encode_forward_tracked");
     assert!(host_fwd.contains("end_u32(ids.len()),\n                        end_u32(weight.len()),\n                        end_u32(out.len()),"));
-    let host_bwd = fn_body(EMB_RS, "encode_backward_tracked");
+    let host_bwd = fn_body(EMB_RS, "encode_backward_with");
     assert!(host_bwd.contains("end_u32(ids.len()),\n                        end_u32(g.len()),\n                        end_u32(grad.len()),"));
     // backward: 全 id を走査（break しない）・昇順の soft-f64 加算・最後に 1 回 narrow・bit コピーへ近道しない。
     assert!(bwd.contains("for (uint i = 0u; i < m; ++i)"));
