@@ -2154,8 +2154,8 @@ fn tensor_from(data: &[f32], shape: &[usize]) -> Result<Tensor<f32>, BackendErro
 
 /// 常駐チェーンの Conv2d backward（dW・db）の本体（イシュー #4381）。Tape の `Op::Conv2d` VJP
 /// （`autodiff::grad::vjp`）と**同じ関数を同じ順で**呼ぶ: `im2col` → `gemm_batched_fp32_strict(g4, colᵀ)` →
-/// N 軸の `f64` 縮約（`grad_reduce_ref::reduce_leading_axis_f64`。Tape の dW 縮約と同じ核）。
-/// db は `g4`（`[N, Cout, P]` と同一配置）を転置コピーせず `grad_reduce_ref::bias_grad_channels_f64` で直に縮約する
+/// N 軸の `f64` 縮約（`BackendOps::reduce_leading_axis_f64`。Tape の dW 縮約と同じ口）。
+/// db は `g4`（`[N, Cout, P]` と同一配置）を転置コピーせず `BackendOps::bias_grad_channels_f64` で直に縮約する
 /// （Tape の VJP と同じ核）。bit 一致を構造で保つ。
 ///
 /// # 境界検査（REQ-8・OWASP A03）
@@ -2239,8 +2239,7 @@ pub(super) fn conv2d_backward_weight_device_core(
             .ok_or(BackendError::ShapeMismatch(
                 ShapeError::ElementCountOverflow,
             ))?;
-        fandhe_ai_tensor_core::grad_reduce_ref::reduce_leading_axis_f64(dw_data, n_batch, inner)
-            .map_err(BackendError::ShapeMismatch)?
+        ops.reduce_leading_axis_f64(dw_data, n_batch, inner)?
     };
     if dw.len() != w_numel {
         return Err(invalid(format!(
@@ -2252,10 +2251,7 @@ pub(super) fn conv2d_backward_weight_device_core(
         let data = g4
             .as_slice()
             .ok_or_else(|| invalid(format!("{NAME}: db rows are not contiguous")))?;
-        Some(
-            fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(data, n_batch, cout, p)
-                .map_err(BackendError::ShapeMismatch)?,
-        )
+        Some(ops.bias_grad_channels_f64(data, n_batch, cout, p)?)
     } else {
         None
     };

@@ -149,17 +149,10 @@ pub(crate) fn conv2d_composite_vjp(
         //   `g4` は `[N, Cout, P]` と同一配置のため転置コピーせず直に縮約する）。
         let cout_usize = weight_shape[0];
         let bias_data = match g4.as_slice() {
-            Some(s) => fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(
-                s, n_batch, cout_usize, p,
-            ),
-            None => fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64(
-                &eval::dense_vec(&g4),
-                n_batch,
-                cout_usize,
-                p,
-            ),
+            Some(s) => ops.bias_grad_channels_f64(s, n_batch, cout_usize, p),
+            None => ops.bias_grad_channels_f64(&eval::dense_vec(&g4), n_batch, cout_usize, p),
         }
-        .map_err(AutodiffError::Shape)?;
+        .map_err(AutodiffError::Backend)?;
         let d_bias = build_tensor(bias_data, &nodes[bias_id.0].shape);
         contributions.push((bias_id, d_bias));
     }
@@ -4402,13 +4395,14 @@ pub(crate) fn conv2d_dw_from_col(
     let dw_full = ops
         .gemm_batched_fp32_strict(g4, &col_t)
         .map_err(AutodiffError::Backend)?;
-    let dw = reduce_dw_batch_axis_f64(&dw_full, &[groups, cout_g, k_g])?;
+    let dw = reduce_dw_batch_axis_f64(ops, &dw_full, &[groups, cout_g, k_g])?;
     dw.reshape(weight_shape).map_err(AutodiffError::Shape)
 }
 
 /// `dw_full`（`[N, ...target_shape]`）の N 軸を `f64` で縮約する。連続なら複製せず直に読み、
 /// `reduce_batch_axes_f64` と bit 一致する。shape が想定外なら `reduce_batch_axes_f64` へ委ねる。
 fn reduce_dw_batch_axis_f64(
+    ops: &dyn BackendOps,
     dw_full: &Tensor<f32>,
     target_shape: &[usize],
 ) -> Result<Tensor<f32>, AutodiffError> {
@@ -4432,8 +4426,9 @@ fn reduce_dw_batch_axis_f64(
             &owned
         }
     };
-    let out = fandhe_ai_tensor_core::grad_reduce_ref::reduce_leading_axis_f64(data, n, inner)
-        .map_err(|err| AutodiffError::Backend(BackendError::ShapeMismatch(err)))?;
+    let out = ops
+        .reduce_leading_axis_f64(data, n, inner)
+        .map_err(AutodiffError::Backend)?;
     Ok(build_tensor(out, target_shape))
 }
 

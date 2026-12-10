@@ -9,7 +9,6 @@
 use std::cell::Cell;
 
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
-use fandhe_ai_tensor_core::grad_reduce_ref::bias_grad_channels_f64;
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, DispatchFailureCell, ShapeError, Tensor,
     conv2d_out_shape,
@@ -216,8 +215,9 @@ pub fn conv2d_backward_resident_finish_many(
                 .checked_mul(g_shape[3])
                 .ok_or(AutodiffError::Shape(ShapeError::ElementCountOverflow))?;
             let g = crate::eval::dense_vec_ref(upstream);
-            let data = bias_grad_channels_f64(&g, g_shape[0], pending.cout, p)
-                .map_err(AutodiffError::Shape)?;
+            let data = ops
+                .bias_grad_channels_f64(&g, g_shape[0], pending.cout, p)
+                .map_err(AutodiffError::Backend)?;
             Some(Tensor::new(data, &[pending.cout]).map_err(AutodiffError::Shape)?)
         } else {
             None
