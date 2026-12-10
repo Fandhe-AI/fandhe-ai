@@ -311,6 +311,119 @@ pub fn backward_model(plan: &EmbBackwardPlan, ids: &[f32], g: &[f32]) -> (Vec<f3
     }
     (out, status)
 }
+/// 行走査カーネルの simdgroup 幅（`embedding_bwd_rowscan_f32` のタイル・列ブロック幅）。
+pub const ROWSCAN_WIDTH: usize = 32;
+
+/// 行走査カーネルへ渡す各バッファの終端（要素単位の実長。MSL の `ids_end`・`g_end`・`grad_end`）。
+#[derive(Debug, Clone, Copy)]
+pub struct RowscanEnds {
+    pub ids_end: usize,
+    pub g_end: usize,
+    pub grad_end: usize,
+}
+
+/// 書き込まれなかった出力要素の印（`backward_rowscan_model` の戻り値）。
+pub const UNWRITTEN_BITS: u32 = 0xDEAD_BEEF;
+
+/// `embedding_bwd_rowscan_f32` の逐語モデル。1 simdgroup = `(行 r, 列ブロック)`、レーン = 列。
+/// 32 個ずつのタイルで id を 1 回だけ復号し、一致マスクを `ctz` の昇順に加算する。終端検査は
+/// `ends` で行い、`grad_end` 超過の要素は書かず（[`UNWRITTEN_BITS`] のまま）status だけ立てる。
+/// 戻り値は `grad_off` からの `total` 要素と `status`。
+pub fn backward_rowscan_model(
+    plan: &EmbBackwardPlan,
+    ids: &[f32],
+    g: &[f32],
+    ends: RowscanEnds,
+) -> (Vec<f32>, bool) {
+    let mut out = vec![f32::from_bits(UNWRITTEN_BITS); plan.total];
+    let mut status = false;
+    let col_blocks = plan.d.div_ceil(ROWSCAN_WIDTH);
+    for r in 0..plan.v {
+        for cb in 0..col_blocks {
+            let col_of = |lane: usize| cb * ROWSCAN_WIDTH + lane;
+            let mut acc = [soft_f64::widen_f32_bits(0); ROWSCAN_WIDTH];
+            let mut bad_ids = [false; ROWSCAN_WIDTH];
+            let mut bad_g = [false; ROWSCAN_WIDTH];
+            let mut dst_ok = [false; ROWSCAN_WIDTH];
+            for (lane, ok) in dst_ok.iter_mut().enumerate() {
+                let col = col_of(lane);
+                let in_cols = col < plan.d;
+                let dst = plan.grad_off + r * plan.d + col;
+                *ok = in_cols && dst < ends.grad_end;
+                if in_cols && !*ok {
+                    status = true;
+                }
+            }
+            let mut base = 0usize;
+            while base < plan.m {
+                let mut mask = 0u32;
+                for (lane, bad) in bad_ids.iter_mut().enumerate() {
+                    let i = base + lane;
+                    if i >= plan.m {
+                        continue;
+                    }
+                    let ids_idx = plan.ids_off + i;
+                    if ids_idx >= ends.ids_end {
+                        *bad = true;
+                    } else {
+                        match decode_id_model(ids[ids_idx].to_bits(), plan.v as u32) {
+                            None => *bad = true,
+                            Some(id) => {
+                                if id as usize == r {
+                                    mask |= 1 << lane;
+                                }
+                            }
+                        }
+                    }
+                }
+                while mask != 0 {
+                    let j = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let ii = base + j;
+                    for lane in 0..ROWSCAN_WIDTH {
+                        let col = col_of(lane);
+                        if col >= plan.d {
+                            continue;
+                        }
+                        let gi = if plan.transposed {
+                            col * plan.m + ii
+                        } else {
+                            ii * plan.d + col
+                        };
+                        let g_idx = plan.g_off + gi;
+                        if g_idx >= ends.g_end {
+                            bad_g[lane] = true;
+                        } else {
+                            acc[lane] = soft_f64::add_f64_bits(
+                                acc[lane],
+                                soft_f64::widen_f32_bits(g[g_idx].to_bits()),
+                            );
+                        }
+                    }
+                }
+                base += ROWSCAN_WIDTH;
+            }
+            let any_bad_ids = bad_ids.iter().any(|&b| b);
+            for lane in 0..ROWSCAN_WIDTH {
+                let bad = any_bad_ids || bad_g[lane];
+                if bad {
+                    status = true;
+                }
+                if dst_ok[lane] {
+                    let col = col_of(lane);
+                    out[r * plan.d + col] = if bad {
+                        f32::from_bits(NAN_BITS)
+                    } else if plan.padding == Some(r) {
+                        0.0
+                    } else {
+                        f32::from_bits(soft_f64::narrow_f64_bits(acc[lane]))
+                    };
+                }
+            }
+        }
+    }
+    (out, status)
+}
 
 #[cfg(test)]
 mod tests {
@@ -757,5 +870,203 @@ mod tests {
         )
         .unwrap();
         assert_eq!((t.m, t.d, t.total), (2, 3, 12));
+    }
+
+    /// 旧カーネル `embedding_bwd_f32` の終端つき逐語モデル（行走査版の期待値）。
+    fn reference_with_ends(
+        plan: &EmbBackwardPlan,
+        ids: &[f32],
+        g: &[f32],
+        ends: RowscanEnds,
+    ) -> (Vec<f32>, bool) {
+        let mut out = vec![f32::from_bits(UNWRITTEN_BITS); plan.total];
+        let mut status = false;
+        for (gid, o) in out.iter_mut().enumerate() {
+            if plan.grad_off + gid >= ends.grad_end {
+                status = true;
+                continue;
+            }
+            let (r, col) = (gid / plan.d, gid % plan.d);
+            let mut acc = soft_f64::widen_f32_bits(0);
+            let mut bad = false;
+            for i in 0..plan.m {
+                let ids_idx = plan.ids_off + i;
+                if ids_idx >= ends.ids_end {
+                    bad = true;
+                    continue;
+                }
+                match decode_id_model(ids[ids_idx].to_bits(), plan.v as u32) {
+                    None => bad = true,
+                    Some(id) if id as usize == r => {
+                        let gi = if plan.transposed {
+                            col * plan.m + i
+                        } else {
+                            i * plan.d + col
+                        };
+                        if plan.g_off + gi >= ends.g_end {
+                            bad = true;
+                        } else {
+                            acc = soft_f64::add_f64_bits(
+                                acc,
+                                soft_f64::widen_f32_bits(g[plan.g_off + gi].to_bits()),
+                            );
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            if bad {
+                *o = f32::from_bits(NAN_BITS);
+                status = true;
+            } else if plan.padding == Some(r) {
+                *o = 0.0;
+            } else {
+                *o = f32::from_bits(soft_f64::narrow_f64_bits(acc));
+            }
+        }
+        (out, status)
+    }
+
+    fn assert_same(got: &[f32], want: &[f32], label: &str) {
+        assert_eq!(got.len(), want.len(), "{label}");
+        for (i, (a, b)) in got.iter().zip(want).enumerate() {
+            assert!(
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                "{label} [{i}]: {a} vs {b}"
+            );
+        }
+    }
+
+    fn rowscan_plan(
+        m: usize,
+        v: usize,
+        d: usize,
+        transposed: bool,
+        padding: Option<usize>,
+    ) -> EmbBackwardPlan {
+        EmbBackwardPlan {
+            m,
+            d,
+            v,
+            ids_off: 3,
+            g_off: 5,
+            grad_off: 7,
+            transposed,
+            padding,
+            total: v * d,
+        }
+    }
+
+    /// 形状ごとの入力（先頭に offset ぶんのダミーを置く）。
+    fn rowscan_inputs(plan: &EmbBackwardPlan, seed: u64) -> (Vec<f32>, Vec<f32>, RowscanEnds) {
+        let mut ids = vec![9.0f32; plan.ids_off];
+        ids.extend(ids_for(plan.m, plan.v, seed));
+        let mut g = vec![-3.5f32; plan.g_off];
+        g.extend(specials(plan.m * plan.d, seed + 1));
+        let ends = RowscanEnds {
+            ids_end: ids.len(),
+            g_end: g.len(),
+            grad_end: plan.grad_off + plan.total,
+        };
+        (ids, g, ends)
+    }
+
+    #[test]
+    fn rowscan_model_matches_reference_across_shapes() {
+        // d が 32 の倍数・非倍数、m が 32 の倍数・非倍数・0・1、重複 id が多い形を含む。
+        let shapes = [
+            (0usize, 3usize, 5usize),
+            (1, 1, 1),
+            (1, 4, 33),
+            (7, 5, 3),
+            (31, 3, 32),
+            (32, 3, 32),
+            (33, 300, 37),
+            (64, 9, 64),
+            (65, 2, 129),
+            (100, 2, 31),
+            (135, 6, 40),
+        ];
+        for (m, v, d) in shapes {
+            for transposed in [false, true] {
+                for padding in [None, Some(0usize), Some(v - 1)] {
+                    let plan = rowscan_plan(m, v, d, transposed, padding);
+                    let (ids, g, ends) = rowscan_inputs(&plan, 5 + m as u64);
+                    let (got, gs) = backward_rowscan_model(&plan, &ids, &g, ends);
+                    let (want, ws) = reference_with_ends(&plan, &ids, &g, ends);
+                    assert_eq!(gs, ws);
+                    assert!(!gs);
+                    assert_same(
+                        &got,
+                        &want,
+                        &format!("m={m} v={v} d={d} tr={transposed} pad={padding:?}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rowscan_model_handles_single_row_and_zero_signs() {
+        // 全 id が同一行（全タイルで複数ビットが立つ）。-0.0 だけの蓄積は +0 になる（`+0 + -0`）。
+        let plan = rowscan_plan(70, 3, 33, false, None);
+        let mut ids = vec![0.0f32; plan.ids_off];
+        ids.extend(std::iter::repeat_n(2.0f32, plan.m));
+        let mut g = vec![0.0f32; plan.g_off];
+        g.extend(std::iter::repeat_n(-0.0f32, plan.m * plan.d));
+        let ends = RowscanEnds {
+            ids_end: ids.len(),
+            g_end: g.len(),
+            grad_end: plan.grad_off + plan.total,
+        };
+        let (got, _) = backward_rowscan_model(&plan, &ids, &g, ends);
+        let (want, _) = reference_with_ends(&plan, &ids, &g, ends);
+        assert_same(&got, &want, "all same row");
+        assert!(got[2 * plan.d].to_bits() == 0u32);
+    }
+
+    #[test]
+    fn rowscan_model_invalid_ids_and_shrunk_ends() {
+        let (m, v, d) = (70usize, 4usize, 35usize);
+        for bad_pos in [0usize, 31, 32, 63, 64, 69] {
+            let plan = rowscan_plan(m, v, d, false, Some(1));
+            let (mut ids, g, ends) = rowscan_inputs(&plan, 11);
+            ids[plan.ids_off + bad_pos] = f32::NAN;
+            let (got, gs) = backward_rowscan_model(&plan, &ids, &g, ends);
+            let (want, ws) = reference_with_ends(&plan, &ids, &g, ends);
+            assert!(gs && ws);
+            assert!(got.iter().all(|x| x.is_nan()), "bad_pos={bad_pos}");
+            assert_same(&got, &want, "bad id");
+        }
+        for transposed in [false, true] {
+            let plan = rowscan_plan(m, v, d, transposed, None);
+            let (ids, g, full) = rowscan_inputs(&plan, 13);
+            let shrunk = [
+                RowscanEnds {
+                    ids_end: full.ids_end - 4,
+                    ..full
+                },
+                RowscanEnds {
+                    g_end: full.g_end - 40,
+                    ..full
+                },
+                RowscanEnds {
+                    grad_end: full.grad_end - 50,
+                    ..full
+                },
+                RowscanEnds {
+                    ids_end: plan.ids_off,
+                    g_end: plan.g_off,
+                    grad_end: plan.grad_off,
+                },
+            ];
+            for ends in shrunk {
+                let (got, gs) = backward_rowscan_model(&plan, &ids, &g, ends);
+                let (want, ws) = reference_with_ends(&plan, &ids, &g, ends);
+                assert_eq!(gs, ws);
+                assert!(gs);
+                assert_same(&got, &want, &format!("shrunk tr={transposed} {ends:?}"));
+            }
+        }
     }
 }

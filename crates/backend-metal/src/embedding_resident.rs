@@ -31,16 +31,28 @@ use crate::error::MetalError;
 use crate::index_buffer::MetalIndexBuffer;
 use crate::pipeline::{self, MtlPipeline};
 
-/// `shaders/embedding_resident.metal` のソース（2 カーネル）。
-const EMB_MSL_SRC: &str = include_str!("shaders/embedding_resident.metal");
+/// `shaders/embedding_resident.metal`（forward と旧 backward・共有ヘルパ）の後ろへ
+/// `shaders/embedding_backward_rowscan.metal`（行走査版 backward）を連結した 1 ライブラリのソース。
+const EMB_MSL_SRC: &str = concat!(
+    include_str!("shaders/embedding_resident.metal"),
+    "\n",
+    include_str!("shaders/embedding_backward_rowscan.metal")
+);
+
+/// 行走査カーネルの simdgroup 幅（列ブロック幅・threadgroup 幅）。MSL の `tg_threads != 32u` と同値。
+const EMB_ROWSCAN_WIDTH: usize = 32;
 
 /// 1 threadgroup あたりのスレッド数の上限（パイプラインの `maxTotalThreadsPerThreadgroup` で clamp する）。
 const EMB_THREADGROUP_WIDTH: usize = 256;
 
-/// Embedding 2 カーネル（forward・backward。いずれも f32）のコンパイル済みパイプライン。
+/// Embedding のカーネル（forward・backward。いずれも f32）のコンパイル済みパイプライン。
 pub struct MetalEmbeddingResident {
     forward_f32: objc2::rc::Retained<MtlPipeline>,
-    backward_f32: objc2::rc::Retained<MtlPipeline>,
+    /// 本番の backward（行走査版 `embedding_bwd_rowscan_f32`）。
+    backward_rowscan_f32: objc2::rc::Retained<MtlPipeline>,
+    /// 旧 backward（1 スレッド 1 要素）。実機 A/B の oracle で、テストだけが使う。
+    #[cfg(all(test, target_os = "macos"))]
+    backward_reference_f32: objc2::rc::Retained<MtlPipeline>,
 }
 
 fn invalid(detail: String) -> MetalError {
@@ -92,6 +104,22 @@ fn dispatch_elements(
     );
 }
 
+/// 行走査版の dispatch。グリッドは `(v 行, ceil(d / 32) 列ブロック)` の threadgroup、幅は 32。
+fn dispatch_rowscan(encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, v: usize, d: usize) {
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+        MTLSize {
+            width: v,
+            height: d.div_ceil(EMB_ROWSCAN_WIDTH),
+            depth: 1,
+        },
+        MTLSize {
+            width: EMB_ROWSCAN_WIDTH,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
 impl MetalEmbeddingResident {
     /// `ctx` のデバイス上で 2 カーネルを実行時コンパイルしパイプラインを構築する
     /// （`cross_entropy.rs::MetalCrossEntropy::new` と同一手順。`pipeline::compile_options` = Safe / Precise）。
@@ -106,7 +134,17 @@ impl MetalEmbeddingResident {
             })?;
         Ok(Self {
             forward_f32: pipeline::make_pipeline(ctx.device(), &library, "embedding_fwd_f32")?,
-            backward_f32: pipeline::make_pipeline(ctx.device(), &library, "embedding_bwd_f32")?,
+            backward_rowscan_f32: pipeline::make_pipeline(
+                ctx.device(),
+                &library,
+                "embedding_bwd_rowscan_f32",
+            )?,
+            #[cfg(all(test, target_os = "macos"))]
+            backward_reference_f32: pipeline::make_pipeline(
+                ctx.device(),
+                &library,
+                "embedding_bwd_f32",
+            )?,
         })
     }
 
@@ -170,14 +208,39 @@ impl MetalEmbeddingResident {
         )
     }
 
-    /// backward を encode する。待たず・読み戻さない。`plan.total > 0` が前提。`m == 0` のときは
+    /// backward（行走査版）を encode する。待たず・読み戻さない。`plan.total > 0` が前提。`m == 0` のときは
     /// 呼び出し側が ids・g に 1 要素のダミーを結線する（カーネルは読まない）。
+    /// パイプラインの `threadExecutionWidth` が 32 でなければ起動せず `Err`（fail-closed）。
     pub(crate) fn encode_backward_tracked(
         &self,
         ctx: &MetalContext,
         plan: &EmbBackwardPlan,
         bufs: EmbBackwardBuffers<'_>,
         token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        self.encode_backward_with(ctx, plan, bufs, token, &self.backward_rowscan_f32, true)
+    }
+
+    /// 旧カーネル（1 スレッド 1 要素）での backward。実機 A/B の oracle。
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn encode_backward_reference_tracked(
+        &self,
+        ctx: &MetalContext,
+        plan: &EmbBackwardPlan,
+        bufs: EmbBackwardBuffers<'_>,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        self.encode_backward_with(ctx, plan, bufs, token, &self.backward_reference_f32, false)
+    }
+
+    fn encode_backward_with(
+        &self,
+        ctx: &MetalContext,
+        plan: &EmbBackwardPlan,
+        bufs: EmbBackwardBuffers<'_>,
+        token: &DispatchFailureCell,
+        pipeline: &MtlPipeline,
+        rowscan: bool,
     ) -> Result<(), MetalError> {
         let EmbBackwardBuffers { ids, g, grad } = bufs;
         let g_numel = plan.m.saturating_mul(plan.d);
@@ -206,14 +269,24 @@ impl MetalEmbeddingResident {
                 grad.len()
             )));
         }
+        if rowscan && pipeline.threadExecutionWidth() != EMB_ROWSCAN_WIDTH {
+            return Err(invalid(format!(
+                "embedding_backward rowscan requires threadExecutionWidth == {EMB_ROWSCAN_WIDTH}, got {}",
+                pipeline.threadExecutionWidth()
+            )));
+        }
         let status = MetalIndexBuffer::new_with_u32(ctx, &[0u32])?;
         ctx.encode_with_status(
-            "embedding_bwd_f32",
+            if rowscan {
+                "embedding_bwd_rowscan_f32"
+            } else {
+                "embedding_bwd_f32"
+            },
             &[ids.raw(), g.raw(), grad.raw()],
             token,
             status,
             |encoder, status_raw| {
-                encoder.setComputePipelineState(&self.backward_f32);
+                encoder.setComputePipelineState(pipeline);
                 set_buffer_arg(encoder, ids.raw(), 0);
                 set_buffer_arg(encoder, g.raw(), 1);
                 set_buffer_arg(encoder, grad.raw(), 2);
@@ -237,7 +310,11 @@ impl MetalEmbeddingResident {
                     ],
                     4,
                 );
-                dispatch_elements(encoder, &self.backward_f32, plan.total);
+                if rowscan {
+                    dispatch_rowscan(encoder, plan.v, plan.d);
+                } else {
+                    dispatch_elements(encoder, pipeline, plan.total);
+                }
             },
         )
     }

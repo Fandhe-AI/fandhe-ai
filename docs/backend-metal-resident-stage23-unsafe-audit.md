@@ -1063,3 +1063,28 @@ HIGH 0・MEDIUM 1・LOW 4。切り替えの公開面を除き `89f2fa4c8` で是
 
 - 是正後の再監査（`d5566e134..89f2fa4c8`）: HIGH 0・MEDIUM 0、上の是正に抜けは無い。新しい LOW 3 件（バッファ長の照合が encode 側にある・fallback を `Err` にする範囲が広がった・`prepare_*` の失敗が `Err` で返る契約の明記）は `773579700` で対応した（照合を最初の encode より前へ移し、戻す条件の分類関数に単体テストを足し、契約を `ops.rs` に書いた）。
 - 実機の再実行（`89f2fa4c8`）は全テスト通過（決定記録 4.1 節）。
+
+## 27. #5047（embedding 逆伝播の行走査カーネル）の実装結果と監査
+
+対象は `embedding_bwd_f32`（常駐用）の走査コストの削減。新設 MSL `embedding_backward_rowscan.metal` の `embedding_bwd_rowscan_f32` を本番の backward に使い、旧カーネルは `cfg(test)` の oracle として残す。新しい承認は得ていない（§12 条件 6 の範囲。新ファイルの追加で既存 MSL・引数・挙動は変えない）。
+
+### 27.1 `unsafe` の数
+
+`git grep -o 'unsafe {' -- crates/backend-metal` は前後とも 181（増減 0）。差分の追加行に `unsafe` の語は無い。引数の結線は `encoder_args` の安全ヘルパだけを使う。
+
+### 27.2 §11.1 (a)〜(d) への対応
+
+| 項目 | 対応 |
+|------|------|
+| (a) 書き込みの競合 | 1 レーンが 1 出力要素だけを書く。重複 id でも競合しない |
+| (b) 添字と終端 | `ids_end`・`g_end`・`grad_end` を読み書きの前に `ulong` で検査（字句証跡 `embedding_backward_rowscan_source_evidence.rs`） |
+| (c) 早期 return | simd 演算を使うため、return は threadgroup 一様な `tg_threads != 32u` と `r >= v` の 2 形に限る。列範囲外・書き込み先範囲外のレーンは走査へ参加し、g の読み出しと書き込みだけを抑止する。ホストも `threadExecutionWidth == 32` を encode 前に検査する |
+| (d) barrier・共有メモリ・atomic | barrier・threadgroup memory なし。atomic は `status` への relaxed store のみ |
+
+§20.7 (d) の「simdgroup なし」は新カーネルには当てはまらない（`simd_ballot`・`simd_any` を使う）。旧カーネルは変更していない。
+
+### 27.3 検証の状況
+
+- Linux: ホスト逐語モデル `backward_rowscan_model` が旧カーネル相当の参照と bit 一致（形状・padding・transposed・不正 id・終端縮小）、字句証跡、clippy、`check-cross.sh metal-tests` は通過。
+- **未検証**: MSL のコンパイル可否、Metal 実機での bit 一致 A/B と C3 形の GPU 時間（`embedding_backward_rowscan_real_device_tests_5047`、`#[ignore]`）。実測前は速度の効果を主張しない。
+- security-auditor の独立監査は未実施。
