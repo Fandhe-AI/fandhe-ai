@@ -230,16 +230,24 @@ fn index32_matches_index64_and_cpu() {
     let ctx = cached_context().expect("ctx");
     let im2col = cached_im2col(&ctx).expect("im2col");
     let cpu = CpuBackendOps::new();
+    let mut ran = 0usize;
     for c in CASES {
         let p = params(c);
         let out_shape = im2col_out_shape(&c.in_shape, &p).expect("out shape");
         let in_numel: usize = c.in_shape.iter().product();
         let col_numel: usize = out_shape.iter().product();
         let dims = derive_im2col_dims(&c.in_shape, &out_shape, &p, col_numel).expect("dims");
+        let dims_back = derive_im2col_dims(&c.in_shape, &out_shape, &p, in_numel).expect("dims");
         assert_eq!(
             select_im2col_index_width(&dims, Im2colKind::Im2col, in_numel, col_numel, false),
             Im2colIndexWidth::I32,
-            "{}: 実形状は 32bit に収まる",
+            "{}: im2col は 32bit に収まる",
+            c.label
+        );
+        assert_eq!(
+            select_im2col_index_width(&dims_back, Im2colKind::Col2im, in_numel, col_numel, false),
+            Im2colIndexWidth::I32,
+            "{}: col2im は 32bit に収まる",
             c.label
         );
 
@@ -285,7 +293,14 @@ fn index32_matches_index64_and_cpu() {
             &b32,
             cpu_dx.as_slice().expect("cpu"),
         );
+        ran += 1;
     }
+    println!(
+        "index32_matches_index64_and_cpu: {ran}/{} ケース実行（{}）",
+        CASES.len(),
+        case_summary()
+    );
+    assert_eq!(ran, CASES.len());
 }
 
 /// 常駐 encode 経路（`encode_*_resident_tracked`）が自動選択（32bit）で 64bit 入口と bit 一致する。
@@ -294,12 +309,16 @@ fn index32_matches_index64_and_cpu() {
 fn resident_encode_paths_use_index32_and_match_index64() {
     let ctx = cached_context().expect("ctx");
     let im2col = cached_im2col(&ctx).expect("im2col");
+    let mut ran = 0usize;
     for c in CASES {
         let p = params(c);
         let out_shape = im2col_out_shape(&c.in_shape, &p).expect("out shape");
         let in_numel: usize = c.in_shape.iter().product();
         let col_numel: usize = out_shape.iter().product();
+        // `dims.numel` は起動グリッド長。im2col は col 要素数、col2im は入力要素数を渡す
+        // （本番 `conv_backward_model.rs` の col2im 側と同じ）。
         let dims = derive_im2col_dims(&c.in_shape, &out_shape, &p, col_numel).expect("dims");
+        let dims_back = derive_im2col_dims(&c.in_shape, &out_shape, &p, in_numel).expect("dims");
         let mut rng = Xorshift64Star::new(5042);
         let x = rng.fill_vec(in_numel);
         let d_col = rng.fill_vec(col_numel);
@@ -330,7 +349,7 @@ fn resident_encode_paths_use_index32_and_match_index64() {
         let d_buf = MetalBuffer::new_with_data(&ctx, &d_col).expect("d_col");
         let dx_buf = MetalBuffer::alloc_uninit_pooled(&ctx, in_numel).expect("dx");
         im2col
-            .encode_col2im_resident_tracked(&ctx, &d_buf, &dx_buf, &dims, &token)
+            .encode_col2im_resident_tracked(&ctx, &d_buf, &dx_buf, &dims_back, &token)
             .expect("encode col2im");
         ctx.synchronize().expect("sync");
         let want = im2col
@@ -348,5 +367,23 @@ fn resident_encode_paths_use_index32_and_match_index64() {
             &dx_buf.read_to_vec(),
             &want,
         );
+        ran += 1;
     }
+    println!(
+        "resident_encode_paths_use_index32_and_match_index64: {ran}/{} ケース実行（{}）",
+        CASES.len(),
+        case_summary()
+    );
+    assert_eq!(ran, CASES.len());
+}
+
+/// 回したケースの形の短い要約（先頭 3 件のラベルと入力形）。
+fn case_summary() -> String {
+    CASES
+        .iter()
+        .take(3)
+        .map(|c| format!("{} {:?}", c.label, c.in_shape))
+        .collect::<Vec<_>>()
+        .join(", ")
+        + ", ..."
 }
