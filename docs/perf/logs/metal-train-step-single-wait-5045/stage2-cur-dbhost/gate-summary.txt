@@ -1,0 +1,28 @@
+== settle_1 2026-12-10T17:46:32Z load={ 11.89 5.27 3.62 } window=30s
+  Spotlight: mdworker_shared 最大 63.1%
+  Spotlight: mds 最大 46.1%
+  Spotlight: mds_stores 最大 31.7%
+  判定: 合格
+== pre_r1_a1 2026-12-10T17:47:02Z load={ 10.76 5.66 3.82 } window=30s
+  Spotlight: mds_stores 最大 165.0%
+  Spotlight: mds 最大 77.0%
+  Spotlight: mdworker_shared 最大 34.8%
+  判定: 合格
+== post_r1_a1 2026-12-10T17:47:40Z load={ 6.23 5.14 3.71 } window=30s
+  判定: 合格
+== pre_r2_a2 2026-12-10T17:48:10Z load={ 4.78 4.89 3.66 } window=30s
+  判定: 合格
+== post_r2_a2 2026-12-10T17:48:49Z load={ 2.87 4.38 3.53 } window=30s
+  判定: 合格
+== pre_r3_a3 2026-12-10T17:49:19Z load={ 2.14 4.06 3.44 } window=30s
+  判定: 合格
+== post_r3_a3 2026-12-10T17:49:57Z load={ 1.78 3.72 3.35 } window=30s
+  判定: 合格
+== pre_r4_a4 2026-12-10T17:50:27Z load={ 1.62 3.53 3.29 } window=30s
+  判定: 合格
+== post_r4_a4 2026-12-10T17:51:06Z load={ 1.32 3.21 3.18 } window=30s
+  判定: 合格
+== pre_r5_a5 2026-12-10T17:51:36Z load={ 1.25 3.01 3.11 } window=30s
+  判定: 合格
+== post_r5_a5 2026-12-10T17:52:14Z load={ 1.29 2.82 3.03 } window=30s
+  判定: 合格

@@ -1,0 +1,22 @@
+== pre-verify 2026-12-10T16:20:26Z load={ 4.55 4.57 3.23 } window=30s
+  判定: 合格
+== round1-pre 2026-12-10T16:21:31Z load={ 2.52 4.00 3.11 } window=30s
+  判定: 合格
+== round1-post 2026-12-10T16:22:25Z load={ 1.92 3.59 3.01 } window=30s
+  判定: 合格
+== round2-pre 2026-12-10T16:22:55Z load={ 2.00 3.45 2.98 } window=30s
+  判定: 合格
+== round2-post 2026-12-10T16:23:49Z load={ 1.57 3.07 2.86 } window=30s
+  判定: 合格
+== round3-pre 2026-12-10T16:24:19Z load={ 1.28 2.85 2.79 } window=30s
+  判定: 合格
+== round3-post 2026-12-10T16:25:13Z load={ 1.23 2.59 2.70 } window=30s
+  判定: 合格
+== round4-pre 2026-12-10T16:25:43Z load={ 1.14 2.44 2.64 } window=30s
+  判定: 合格
+== round4-post 2026-12-10T16:26:37Z load={ 1.28 2.26 2.56 } window=30s
+  判定: 合格
+== round5-pre 2026-12-10T16:27:07Z load={ 1.44 2.20 2.52 } window=30s
+  判定: 合格
+== round5-post 2026-12-10T16:28:02Z load={ 1.49 2.07 2.46 } window=30s
+  判定: 合格
