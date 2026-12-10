@@ -39,28 +39,50 @@ fn declares_four_kernels() {
     }
 }
 
-/// 入口が `long`／`int` で同じ本体を呼ぶ（添字型以外の差を持たない）。
+/// `kernel void <name>(` から次の `kernel void` の手前（なければ末尾）までの区間。
+fn entry_section(name: &str) -> &'static str {
+    let head = format!("kernel void {name}(");
+    let start = SRC.find(&head).expect(name);
+    let rest = &SRC[start + head.len()..];
+    let end = rest
+        .find("kernel void ")
+        .map_or(SRC.len(), |e| start + head.len() + e);
+    &SRC[start..end]
+}
+
+/// 入口ごとに、対応する添字型（`long`／`int`）で正しい本体だけを呼ぶ（入れ替えで落ちる）。
 #[test]
 fn entries_call_shared_bodies_with_index_type() {
-    assert_eq!(
-        SRC.matches("im2col_body<long>(in, out, dims, gid);")
-            .count(),
-        1
-    );
-    assert_eq!(
-        SRC.matches("im2col_body<int>(in, out, dims, gid);").count(),
-        1
-    );
-    assert_eq!(
-        SRC.matches("col2im_body<long>(d_col, out, dims, gid);")
-            .count(),
-        1
-    );
-    assert_eq!(
-        SRC.matches("col2im_body<int>(d_col, out, dims, gid);")
-            .count(),
-        1
-    );
+    let table = [
+        (
+            "im2col_f32",
+            "im2col_body<long>(in, out, dims, gid);",
+            "im2col_body<int>",
+        ),
+        (
+            "im2col_f32_i32",
+            "im2col_body<int>(in, out, dims, gid);",
+            "im2col_body<long>",
+        ),
+        (
+            "col2im_f32",
+            "col2im_body<long>(d_col, out, dims, gid);",
+            "col2im_body<int>",
+        ),
+        (
+            "col2im_f32_i32",
+            "col2im_body<int>(d_col, out, dims, gid);",
+            "col2im_body<long>",
+        ),
+    ];
+    for (name, want, other) in table {
+        let sec = entry_section(name);
+        assert_eq!(sec.matches(want).count(), 1, "{name}: {want}");
+        assert!(
+            !sec.contains(other),
+            "{name}: 別の添字型 {other} を呼んでいる"
+        );
+    }
 }
 
 /// 本体 2 つ（`template <typename IDX>`）から入口手前までの範囲。

@@ -259,8 +259,11 @@ inline uint im2col_f64_narrow(ulong bits) {
 }
 
 // ---- im2col／col2im 本体（添字型 `IDX` のテンプレート）----
-// `IDX` は `long`（常に正しい既定）か `int`（`im2col_index_fits_i32` が真の形だけ）。
+// `IDX` は `long`（常に正しい既定）か `int`（`select_im2col_index_width` が 32bit を選んだ形だけ）。
 // 型以外は同一ソース。`ulong acc` と `im2col_f64_*` は添字型と無関係で不変。
+// `int` の符号付きオーバーフローが起きない根拠: ホストが dims の整合と、全フィールド・入力／col の
+// 要素数・座標の最大到達値（`o*s + k*d`・`i + p + k*d`）が `INT_MAX` 以下であることを確かめる。
+// 入力・col の添字は要素数以下、座標の中間値は上の到達値以下に収まる。
 
 template <typename IDX>
 inline void im2col_body(
