@@ -1,0 +1,40 @@
+== stage2-main
+s2_cur                       add   n=5 period 28.28 [28.28-28.33] gpu_busy 27.71
+s2_stage1_strict             add   n=5 period 15.10 [15.09-15.11] gpu_busy 14.52
+s2_stage1                    add   n=5 period 14.54 [14.52-14.54] gpu_busy 13.96
+s2_stage1_pipe               add   n=5 period 13.97 [13.95-13.98] gpu_busy 13.97
+s2_cur                       fill  n=5 period 26.80 [26.75-26.81] gpu_busy 25.84
+s2_stage1_strict             fill  n=5 period 15.61 [15.59-15.66] gpu_busy 14.65
+s2_stage1                    fill  n=5 period 15.06 [15.03-15.10] gpu_busy 14.11
+s2_stage1_pipe               fill  n=5 period 14.23 [14.21-14.30] gpu_busy 14.22
+== stage2-strict-b（a: 周期）
+s2_cur                       add   n=5 period 28.31 [28.28-28.36] gpu_busy 27.73
+s2_stage1_strict             add   n=5 period 15.09 [15.07-15.10] gpu_busy 14.51
+s2_stage1_strict_b           add   n=5 period 15.94 [15.94-15.98] gpu_busy 15.37
+s2_stage1                    add   n=5 period 14.53 [14.53-14.56] gpu_busy 13.96
+s2_stage1_pipe               add   n=5 period 13.97 [13.96-13.99] gpu_busy 13.96
+s2_cur                       fill  n=5 period 26.77 [26.75-26.81] gpu_busy 25.83
+s2_stage1_strict             fill  n=5 period 15.62 [15.61-15.66] gpu_busy 14.65
+s2_stage1_strict_b           fill  n=5 period 16.50 [16.49-16.51] gpu_busy 15.52
+s2_stage1                    fill  n=5 period 15.07 [15.04-15.10] gpu_busy 14.10
+s2_stage1_pipe               fill  n=5 period 14.24 [14.21-14.26] gpu_busy 14.24
+== stage2-db-variants
+s2_stage1_strict             add   n=5 period 15.06 [15.06-15.09] gpu_busy 14.50
+s2_stage1_strict_nodb        add   n=5 period 9.43 [9.42-9.46] gpu_busy 8.87
+s2_stage1_strict_db1         add   n=5 period 11.44 [11.43-11.46] gpu_busy 10.87
+s2_stage1_strict_dbconc      add   n=5 period 11.76 [11.75-11.80] gpu_busy 9.17
+s2_stage1_strict_dbhost      add   n=5 period 10.39 [10.37-10.45] gpu_busy 8.89
+s2_stage1_strict_db1_pipe    add   n=5 period 10.88 [10.87-10.90] gpu_busy 10.87
+s2_stage1                    add   n=5 period 14.54 [14.52-14.55] gpu_busy 13.96
+s2_stage1_pipe               add   n=5 period 13.97 [13.95-13.98] gpu_busy 13.96
+s2_stage1_strict             fill  n=5 period 15.61 [15.60-15.64] gpu_busy 14.64
+s2_stage1_strict_nodb        fill  n=5 period 9.98 [9.96-10.00] gpu_busy 9.01
+s2_stage1_strict_db1         fill  n=5 period 11.97 [11.96-12.00] gpu_busy 11.01
+s2_stage1_strict_dbconc      fill  n=5 period 12.32 [12.31-12.34] gpu_busy 9.34
+s2_stage1_strict_dbhost      fill  n=5 period 11.29 [11.27-11.32] gpu_busy 9.16
+s2_stage1_strict_db1_pipe    fill  n=5 period 11.13 [11.12-11.16] gpu_busy 11.12
+s2_stage1                    fill  n=5 period 15.06 [15.05-15.09] gpu_busy 14.10
+s2_stage1_pipe               fill  n=5 period 14.23 [14.21-14.27] gpu_busy 14.23
+== mlx-yardstick（step_us_median の 5 run 中央値・ms）
+a_gpu_step             6.581
+a_gpu_step_compile     5.193

@@ -31,7 +31,7 @@
 
 ### 2.1 #895 調査の試作実測（Mac mini（Apple M4）・macOS 27.0.1・2026-12-10）
 
-**リポジトリ内に出典がない値**である。試作は C3 の 1 step を本番の encode-only 部品と試作カーネルで組んだもので、試作のコードは `e83e85cf4`（`crates/backend-metal/src/proto_c3_stage2.rs`）で、push もマージもしない。値は baseline にしない。実測ログはまだコミットしていない（置き場所は #5045 で決める）。
+**試作の値**である。試作は C3 の 1 step を本番の encode-only 部品と試作カーネルで組んだもので、試作のコードは `e83e85cf4`（`crates/backend-metal/src/proto_c3_stage2.rs`）で、push もマージもしない。値は baseline にしない。表 F と MLX の値の生ログは `docs/perf/logs/metal-train-step-single-wait-5045/`（条件は同 `RULE.txt`）に置いた。試作の AdamW は bias 補正なし（`RULE.txt`）。表 A のうち fandhe 0.17.2 の Metal・CPU と MLX の CPU の値は、このログに含めていない。
 
 表 A: 1 step（5 round の中央値・ms）
 
@@ -325,7 +325,7 @@
 - 数値契約: §6。tolerance・baseline・FMA 契約・f64 長軸縮約の契約は変えない。
 - ベンチ: 既定は OFF のまま。既定 ON は事前登録した規則の判定の後に別 PR で決める。
 - 依存: 追加なし。新規 `unsafe` は §8 の範囲に限り、security-auditor が監査する。
-- 実測ログ: 試作実測のログを置くかどうかは #5045 で決める（未コミット）。
+- 実測ログ: `docs/perf/logs/metal-train-step-single-wait-5045/`（`RULE.txt`・生 JSONL・集計スクリプト）。
 - `docs/README.md` の索引は更新した。
 
 ## 13. セキュリティ観点・スコープ外・Refs
@@ -339,7 +339,7 @@
 
 ## 14. 確かめられなかった点
 
-- 数値は試作（`e83e85cf4`・マージしない）の実測と、その集計 JSONL（未コミット）による。試作のコードは本書の記述と突き合わせていない。
+- 数値は試作（`e83e85cf4`・マージしない）の実測と、その生ログ（`docs/perf/logs/metal-train-step-single-wait-5045/`）による。試作のコードは本書の記述と突き合わせていない。
 - 試作は CE を GPU に置いており、段 2a（CE をホストに残す 2 回待ち）は測っていない。試作と eager の Tape 経路の bit 比較もしていない（確かめたのは試作のモード間の bit 一致と、CPU 参照との REQ-2 だけ）。
 - 試作は `[C, B·T]` 配置で回した。Tape の配置のまま下ろす場合の並べ替えの費用と、段 1 単独（eager）の効果は測っていない。
 - s2_cur の conv db の「転置を含め 12 ms 前後」は cb を分けた内訳による目安で、表 F と同じ計測ではない。表 D の項目ごとの見込みと、s2_cur → strict の差の対応も分解していない。段 2 単独で conv db をホストに置いた構成（§9.2 の約 17 ms は推定）も測っていない。

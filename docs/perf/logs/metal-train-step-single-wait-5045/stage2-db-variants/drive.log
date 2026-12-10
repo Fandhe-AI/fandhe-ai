@@ -1,0 +1,19 @@
+[2026-12-10T16:36:00Z] lock acquired
+[2026-12-10T16:36:00Z] spotlight cpu=500.8
+[2026-12-10T16:36:30Z] spotlight cpu=351.6
+[2026-12-10T16:37:00Z] spotlight cpu=450.7
+[2026-12-10T16:37:30Z] spotlight cpu=0
+[2026-12-10T16:37:30Z] smoke start
+[2026-12-10T16:38:09Z] smoke rc=0
+[2026-12-10T16:38:29Z] round 1 attempt 1: pre-gate
+[2026-12-10T16:39:44Z] round 1 OK (attempt 1)
+[2026-12-10T16:39:44Z] round 2 attempt 2: pre-gate
+[2026-12-10T16:40:58Z] round 2 OK (attempt 2)
+[2026-12-10T16:40:58Z] round 3 attempt 3: pre-gate
+[2026-12-10T16:42:13Z] round 3 OK (attempt 3)
+[2026-12-10T16:42:13Z] round 4 attempt 4: pre-gate
+[2026-12-10T16:43:27Z] round 4 OK (attempt 4)
+[2026-12-10T16:43:27Z] round 5 attempt 5: pre-gate
+[2026-12-10T16:44:42Z] round 5 OK (attempt 5)
+[2026-12-10T16:44:42Z] DONE good=5 attempts=5
+[2026-12-10T16:44:42Z] lock released

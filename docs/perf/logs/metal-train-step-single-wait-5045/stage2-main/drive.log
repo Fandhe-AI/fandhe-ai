@@ -1,0 +1,14 @@
+[15:59:02] round 1 attempt 1: pre-gate
+round 1 OK (attempt 1)
+[16:00:12] round 2 attempt 2: pre-gate
+STOP: other job
+post-gate STOP -> discard round 2 attempt 2
+[16:01:23] round 2 attempt 3: pre-gate
+round 2 OK (attempt 3)
+[16:02:34] round 3 attempt 4: pre-gate
+round 3 OK (attempt 4)
+[16:03:44] round 4 attempt 5: pre-gate
+round 4 OK (attempt 5)
+[16:04:55] round 5 attempt 6: pre-gate
+round 5 OK (attempt 6)
+DONE good=5 attempts=6 2026-12-10T16:06:05Z
