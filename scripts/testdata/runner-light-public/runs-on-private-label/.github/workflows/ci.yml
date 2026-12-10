@@ -1,0 +1,11 @@
+# scripts/check-workflow-runner-policy.sh self-test 用の fixture（軽量ランナー gha-light-public の許可。ユーザー承認済み 2026-12-09・2026-12-10）。
+# 検査は .github/workflows/ 配下というパスの末尾要素で許可を判定するため、
+# fixture もそのパス構造を再現したディレクトリ配下に置く（scripts/testdata/ は検査スキャン範囲外）。
+# 違反: private 用の軽量ランナーのラベル gha-light は public の repo では許容しない。
+name: CI
+
+jobs:
+  ci-complete:
+    runs-on: gha-light
+    steps:
+      - run: echo ng

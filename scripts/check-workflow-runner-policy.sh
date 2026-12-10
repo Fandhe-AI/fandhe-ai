@@ -2,8 +2,9 @@
 #
 # self-hosted runner の逆戻り防止を fail-closed で検査する呼び出し面（イシュー #472）。
 # `.github/workflows/` の全ジョブは runs-on: ubuntu-latest が前提
-# （.claude/rules/ci.md「runner（GitHub ホステッド既定）」節。ai-review wrapper の gate /
-# preflight / post_feedback だけは `gha-light-public` 可）で、self-hosted の再導入を
+# （.claude/rules/ci.md「runner（GitHub ホステッド既定）」節。軽量の job の `runs-on` と
+# ai-review wrapper の gate / preflight / post_feedback だけは単独の `gha-light-public` 可）で、
+# self-hosted の再導入を
 # 機械的に検知する。契約検査パターン（scripts/check-forbidden-deps.sh と同じ: 単一ソースの
 # スクリプト + scripts/testdata/ fixture + self-test + ci.yml ジョブと Makefile の共用）に従う。
 #
@@ -17,8 +18,9 @@
 # 検査方針（許容形リスト = 標準 GitHub ホステッドランナーの安定ラベルの明示 allowlist
 # 〈ALLOWED_RUNNER_VALUES。`-latest` ラベルとバージョン固定ラベルの固定集合〉との完全一致・
 # runs-on / runner-label / runner / post-feedback-runner / post-feedback-runner-label /
-# gate-runner を対象・ai-review の例外の扱い・`.github/workflows/ai-review.yml` の
-# post-feedback-runner / gate-runner に限る `gha-light-public` の許可〈承認済み 2026-12-09〉）の詳細は
+# gate-runner を対象・ai-review の例外の扱い・`gha-light-public` の許可〈承認済み 2026-12-09・
+# 2026-12-10。`.github/workflows/` 配下の `runs-on` と、`ai-review.yml` の post-feedback-runner /
+# gate-runner に限る〉）の詳細は
 # .py 冒頭を参照。
 #
 # 呼び出し元:
@@ -69,6 +71,8 @@ self_test() {
     "${testdata}/workflow-runner-clean.yml"
     # ai-review wrapper の post-feedback-runner / gate-runner に限る gha-light-public
     "${testdata}/runner-light-public/ok/.github/workflows/ai-review.yml"
+    # .github/workflows/ 配下の workflow の runs-on に限る単独の gha-light-public（軽量の job）
+    "${testdata}/runner-light-public/ok-runs-on/.github/workflows/lightweight.yml"
   )
   # ネガティブ fixture: いずれも fail すること。素直な違反（forbidden）・許容形外
   # （unknown: larger runner・ブロックシーケンス・式展開）に加え、YAML 表記トリックによる
@@ -85,12 +89,22 @@ self_test() {
     "${testdata}/workflow-runner-trick-duplicate-flow-key.yml"
     "${testdata}/workflow-runner-trick-duplicate-quoted-key.yml"
     "${testdata}/workflow-runner-invalid.yml"
-    # gha-light-public（ai-review wrapper の gate / preflight / post_feedback 用。承認済み
-    # 2026-12-09）は .github/workflows/ai-review.yml の post-feedback-runner と gate-runner の
-    # 完全一致だけが許容形。それ以外のキー・値・ファイル・パスはすべて違反（fail-closed）。
+    # gha-light-public（ai-review wrapper の gate / preflight / post_feedback 用は承認済み
+    # 2026-12-09、軽量の job 用は 2026-12-10）の許容形は次の 2 つだけ: .github/workflows/ 配下の
+    # workflow の runs-on（単独の文字列の完全一致）と、.github/workflows/ai-review.yml の
+    # post-feedback-runner / gate-runner。それ以外のキー・値（配列・式展開・前方一致の別ラベル・
+    # private 用の gha-light）・ファイル・パスはすべて違反（fail-closed）。
     "${testdata}/workflow-runner-light-public-other-file.yml"
     "${testdata}/runner-light-public/not-workflows-dir/ai-review.yml"
-    "${testdata}/runner-light-public/runs-on/.github/workflows/ai-review.yml"
+    "${testdata}/runner-light-public/runs-on-array/.github/workflows/ci.yml"
+    "${testdata}/runner-light-public/runs-on-single-array/.github/workflows/ci.yml"
+    "${testdata}/runner-light-public/runs-on-expression/.github/workflows/ci.yml"
+    "${testdata}/runner-light-public/runs-on-prefix/.github/workflows/ci.yml"
+    "${testdata}/runner-light-public/runs-on-private-label/.github/workflows/ci.yml"
+    "${testdata}/runner-light-public/runs-on-with-self-hosted/.github/workflows/ci.yml"
+    "${testdata}/runner-light-public/not-workflows-dir-runs-on/ci.yml"
+    "${testdata}/runner-light-public/wrapper-keys-in-ci/.github/workflows/post-feedback.yml"
+    "${testdata}/runner-light-public/runner-label-in-ci/.github/workflows/ci.yml"
     "${testdata}/runner-light-public/runner/.github/workflows/ai-review.yml"
     "${testdata}/runner-light-public/runner-label/.github/workflows/ai-review.yml"
     "${testdata}/runner-light-public/post-feedback-label/.github/workflows/ai-review.yml"

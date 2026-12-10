@@ -187,7 +187,11 @@ security / ci）から抽出して本ファイルへ直接埋め込む（基準�
   self-hosted への逆戻り〈本リポジトリは public 区分のため GitHub ホステッド
   （`ubuntu-latest`）既定。self-hosted の例外は別枠の 2 つだけ: ai-review（旧 codex-review）の provider 実行ジョブと、
   ai-review.yml の `post-feedback-runner: gha-light-public`・`gate-runner: gha-light-public`
-  〈gate / preflight / post_feedback。承認済み 2026-12-09〉。後者を `runs-on` 等へ広げるのは違反。
+  〈gate / preflight / post_feedback。承認済み 2026-12-09〉と、軽量の job の単独の
+  `runs-on: gha-light-public`〈承認済み 2026-12-10。条件は Fandhe-AI/actions の
+  `docs/runner-policy.md` §3。ビルド・テスト・Docker・sudo・apt・`GITHUB_TOKEN` 以外の secrets・
+  影響の大きい書き込みを伴う job に付けるのは違反〉。`runner`・`runner-label` や配列・式展開へ
+  広げるのは違反。
   #457 Phase 1〜3 完了・移行済みのため、既存行の残存を含め `runs-on: self-hosted` の出現は
   一律指摘対象〉・larger runner の使用・`timeout-minutes` 欠落〈reusable workflow 呼び出し
   ジョブ（`rust-ci` / `ai-review` 等の `uses:` ジョブ）は共通側の各ジョブが timeout を
