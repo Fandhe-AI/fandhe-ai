@@ -90,7 +90,7 @@ fn backend_cpu_src_dir() -> PathBuf {
 
 /// rayon 並列イテレータ・`rayon::` 直接参照のいずれかを含むファイル名
 /// （`src/` からの相対パス、`/` 区切り）の固定 allowlist。
-/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（28 件）。
+/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（29 件）。
 /// `ops_batch_strategy_c3_diag_tests.rs` は `ops.rs` で `#[cfg(test)]` ゲート済みの診断（#4899。本番ビルドに含まれない）。
 /// `gemm_blis/jobgrid_probe.rs` は `gemm_blis/mod.rs` で `#[cfg(test)]` ゲート済みの
 /// 診断プローブ（本番ビルドに含まれない）。`gemm_prefetch_bandwidth_diag_tests.rs` は `#[cfg(all(test,

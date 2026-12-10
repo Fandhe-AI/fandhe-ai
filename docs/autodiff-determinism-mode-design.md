@@ -42,7 +42,7 @@ autodiff に追加するにあたり、非決定的な経路（rayon 縮約順�
 ### §2.1 rayon 使用ファイルの棚卸し（`crates/backend-cpu/src`）
 
 `par_iter`／`par_chunks`／`into_par_iter`／`rayon::` のいずれかを含む
-ファイルは **28 件**（#5050 で `grad_reduce.rs`〈出力側のみ分割〉、#4899 で `ops_batch_strategy_c3_diag_tests.rs`〈テスト専用〉、#3177 で `gemm_blis/jobgrid_probe.rs`、#4849 で `im2col.rs`〈N 方向分割のみ〉を追加。実装時の再 grep で確定。計画時点の見込み 22 件
+ファイルは **29 件**（#5050 で `grad_reduce.rs`〈出力側のみ分割〉、#4899 で `ops_batch_strategy_c3_diag_tests.rs`〈テスト専用〉、#3177 で `gemm_blis/jobgrid_probe.rs`、#4849 で `im2col.rs`〈N 方向分割のみ〉を追加。実装時の再 grep で確定。計画時点の見込み 22 件
 から `gemm.rs`・`gb10_affinity.rs` の扱いを含め再集計して訂正）:
 
 | ファイル | 分類 | 決定性の根拠 |
@@ -366,7 +366,7 @@ float の `atomicAdd` は使わない方針（ソース検査テストあり:
 green）に、次の fail-closed ソース走査テストを置く:
 
 - `rayon_marker_files_match_fixed_allowlist`: rayon 並列イテレータ
-  使用ファイル集合を allowlist（28 件。§2.1）で固定する。
+  使用ファイル集合を allowlist（29 件。§2.1）で固定する。
 - `no_rayon_parallel_reduce_cooccurrence_in_backend_cpu_src`: §2.3 の
   走査方式（ブロック深さ・トークン照合によるマーカー検出・括弧深さ・
   UFCS 呼び出し検出・同一メソッド連鎖上に限った `Vec` collect 遮断
