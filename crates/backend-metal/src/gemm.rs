@@ -350,6 +350,45 @@ struct TiledClassPlan {
     dispatches: Vec<TiledDispatchSpec>,
 }
 
+/// [`MetalGemm::plan_strided_tiled`] の結果（統合 GEMM の検査済み計画）。
+pub(crate) struct StridedTiledPlan {
+    plan: TiledClassPlan,
+    dims: Dims,
+    strides: GemmStrides,
+    pattern: TransposePattern,
+    a_offset: usize,
+    b_offset: usize,
+    /// 計画時のバッファ論理長（encode 入口で照合する）。
+    lens: (usize, usize, usize),
+}
+
+impl StridedTiledPlan {
+    /// バッファの論理長が計画時と一致するか。呼び出し元は最初の encode より前に呼ぶ。
+    /// 不一致は `ALenMismatch`・`BLenMismatch`・`CLenMismatch`（形の不適格 `StridedTiledIneligible` とは別種別）。
+    pub(crate) fn check_lens(&self, a: usize, b: usize, c: usize) -> Result<(), MetalError> {
+        let (ea, eb, ec) = self.lens;
+        if a != ea {
+            return Err(MetalError::ALenMismatch {
+                expected: ea,
+                actual: a,
+            });
+        }
+        if b != eb {
+            return Err(MetalError::BLenMismatch {
+                expected: eb,
+                actual: b,
+            });
+        }
+        if c != ec {
+            return Err(MetalError::CLenMismatch {
+                expected: ec,
+                actual: c,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// naive・tiled・simdgroup の 3 パイプラインを保持するハンドル。
 ///
 /// [`MetalContext`] とは別に保持する理由: パイプライン構築（MSL コンパイル
@@ -3169,6 +3208,85 @@ impl MetalGemm {
             },
         )?;
         Ok(resolved_cfg)
+    }
+
+    /// 統合 GEMM（conv の k-major 経路。#5040）の検査と dispatch 計画。最初の encode より前に呼び、
+    /// 失敗（形・適格性・パイプライン構築）をここで返す。
+    /// - 前提: `validate_strided_dims`（c は `m * n` ちょうど）・`strided_tiled_eligibility` を通る形
+    /// - タイル: `tile::select_for_verified_device`。**`should_split_k` は呼ばない**（classic の単一 K ループ）
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_strided_tiled(
+        &self,
+        ctx: &MetalContext,
+        a_len: usize,
+        a_offset: usize,
+        a_layout: MatrixLayout,
+        b_len: usize,
+        b_offset: usize,
+        b_layout: MatrixLayout,
+        c_len: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<StridedTiledPlan, MetalError> {
+        let (dims, strides) = validate_strided_dims(
+            a_len, a_offset, a_layout, b_len, b_offset, b_layout, c_len, m, n, k,
+        )?;
+        strided_tiled_eligibility(m, n, k, a_layout, a_offset, b_layout, b_offset)?;
+        let pattern = TransposePattern::from_flags(a_layout.transposed, b_layout.transposed);
+        let cfg = tile::select_for_verified_device(m, n, k, ctx.verified_tile_table_device());
+        let plan =
+            self.plan_tiled_by_class_with_profile(ctx, cfg, dims, pattern, GateProfile::Instance)?;
+        Ok(StridedTiledPlan {
+            plan,
+            dims,
+            strides,
+            pattern,
+            a_offset,
+            b_offset,
+            lens: (a_len, b_len, c_len),
+        })
+    }
+
+    /// [`Self::plan_strided_tiled`] の計画を `ctx.encode` でバッチへ積む（待たない）。
+    /// - 生存: `a_buf`・`b_buf`・`c_buf` は `resources` として GPU 完了まで retain される
+    /// - 失敗: `token` は `encode` と同一ロック区間で登録される
+    /// - 前提: バッファは計画時と同じ論理長（不一致なら積まずに `Err`。呼び出し元の事前 `check_lens` が正）・layout で、`label` は fwd と dX で別名にする
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_strided_tiled_planned_tracked(
+        &self,
+        ctx: &MetalContext,
+        label: &'static str,
+        planned: &StridedTiledPlan,
+        a_buf: &MetalBuffer,
+        b_buf: &MetalBuffer,
+        c_buf: &MetalBuffer,
+        token: &DispatchFailureCell,
+    ) -> Result<TileConfig, MetalError> {
+        // 呼び出し元が最初の encode より前に `check_lens` 済みのため通常は到達しない防御。
+        planned.check_lens(a_buf.len(), b_buf.len(), c_buf.len())?;
+        let swizzle_enabled = self.swizzle_enabled;
+        ctx.encode(
+            label,
+            &[a_buf.raw(), b_buf.raw(), c_buf.raw()],
+            Some(token),
+            |encoder| {
+                Self::encode_tiled_plan(
+                    encoder,
+                    &planned.plan,
+                    a_buf,
+                    planned.a_offset,
+                    b_buf,
+                    planned.b_offset,
+                    c_buf,
+                    planned.dims,
+                    swizzle_enabled,
+                    planned.strides,
+                    planned.pattern,
+                );
+            },
+        )?;
+        Ok(planned.plan.resolved_cfg)
     }
 
     /// [`Self::encode_tiled_nn_recorded`] の入口（ラベルは `"gemm_tiled_prepared"`）。ベンチ example

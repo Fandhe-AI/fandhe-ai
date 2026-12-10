@@ -11,6 +11,13 @@
 //! 作成時点で Metal 実機では実行していない（Mac mini で別途実行する）。
 //!
 //! 実行: `cargo test -p fandhe-ai-backend-metal --release --test conv2d_backward_resident_real_device -- --ignored --nocapture --test-threads=1`
+//!
+//! # 統合 GEMM 経路（#5040）
+//! Cout と K_g が 8 の倍数・groups 1・weight の offset が 4 の倍数の形は、従来の SIMT の経路ではなく k-major
+//! im2col → 本番 simdgroup GEMM → 並べ替えの経路を通る（`MetalBackendOps` の切り替えは既定 ON）。この経路との
+//! bit 一致は M4・macOS 27.0.1 での観測で、構成からの保証ではない。不一致の機種では判定を緩めず、新経路を
+//! その機種から外すか所有者へ戻す。新旧の比較・ルートカウンタ・特殊値は crate 内の
+//! `conv_simdgroup_real_device_tests_5040` が担う。
 
 #![cfg(target_os = "macos")]
 

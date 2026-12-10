@@ -84,6 +84,9 @@
 | MT-16 | Conv・MHA の GEMM（dW・d_input・projection・QKᵀ・AV） | `gemm.rs` の byte offset 付き経路（`:5675`・`:5941` ほか）・strided 経路 | (ii) | 0 | 既に a／b／bias／c の byte offset を持つ。追加の変更なし |
 | MT-17 | Conv の bias 勾配縮約（#4514） | `gemm_bias_grad_reduce_f32`（`gemm.rs:5783` 付近） | (ii) | 0 | `bias_offset` を持つ |
 | MT-18 | MHA の head 分割・結合（#4518） | strided GEMM（ld・offset）で表せるかを実装時に確かめる。表せなければ copy／permute の新設シェーダー | (ii) または (i) | 0 | 未確認。表せない場合のみ新設行 |
+| MT-19 | conv の k-major im2col／col2im の入口（#5040。`im2col_kmajor_f32_i32`・`col2im_kmajor_f32_i32`） | 既存の dispatch 関数と `Im2colDims` の構造体 `setBytes` の流用に、MT-2 の空き index 3（`col_ld`）を足したもの | (ii) | 0 | `col_ld` は `set_u32_arg(encoder, col_ld, 3)` で既存 dispatch 関数より先に結線。index 3 は `im2col_f32`・`col2im_f32` とも未使用。`setComputePipelineState` の後も引数テーブルが残る前提（§26） |
+| MT-20 | conv の並べ替え 2 本（#5040。`conv_cols_to_nchw_f32`・`conv_nchw_to_cols_f32`） | 新設シェーダー | (i) | 0 | MT-1・MT-2・MT-3 で結線（`unsafe` なし）。weight・bias・g が view のときの offset は MT-3。入口で `dims_valid` を再検査 |
+| MT-21 | conv の統合 GEMM の 2 段 API（#5040。`plan_strided_tiled`・`encode_strided_tiled_planned_tracked`） | MT-16 の流用（`gemm.rs` の byte offset 付き strided 経路。classic の単一 K ループで `should_split_k` を通らない） | (ii) | 0 | 追加の `unsafe` なし |
 
 増減の合計: **新設 `unsafe` は MT-3 の 1 ブロックのみ（推奨案の場合）**。ただし MT-8〜MT-10・MT-13 は既存の `setBuffer_offset_atIndex(…, 0, i)` が offset 0 固定のため、MT-3 の新設だけでは非ゼロ offset に対応できない。**既存ブロックの変更は 4 件（`layer_norm.rs`・`norm_backward.rs` の `run_layer_norm_backward_f32` の 2 つの `dispatch_sync` クロージャ・`gather_scatter.rs` の `encode_*_dispatch`。ブロック数は不変で offset 引数の追加のみ。ホスト経路の呼び出し元は offset 0 を渡す）**。この変更は区分 (iii) として承認対象で、変更後の SAFETY コメントと既存の `layer_norm`・`gather` 系テストの再確認が要る。共有ヘルパーの一般化は 0（4.4 の (c) を採らない場合）。
 
@@ -1032,3 +1035,31 @@ facade のみの変更で、`unsafe`・依存・シェーダー・backend の変
 - **unsafe**: `crates/backend-metal/src` は 184 → 184（増減 0。§17.1 の数え方）。facade も純増 0。シェーダー・境界検査は触れていないため、issue の制約による再監査は必須ではない。受理範囲を広げる変更（E1）のため、レビュー時の security-auditor の読み取り監査の結果は PR に記録する。
 - **テスト**: Linux CI の純関数テスト（`fit_on_precheck_tests_4375::metal_caps_accept_sigmoid_gelu_and_reject_tanh_on_dense_and_node_routes`）、CPU で回る構成表（`fit_on_parity_tests_4378::cpu_metal_act_cases_*`・`fit_on_seq_layers_tests_4495::act_node_fit_on_*`）、Metal 実機の `#[ignore]` テスト（`fit_on_parity_tests_4378::metal::act_*`・`fit_on_seq_layers_tests_4495::metal::metal_node_activation_*`）。判定は浮動小数点値が bit 一致、CE の構成に限り `CE_REQ2_MEASURED_KEYS` の機材だけ REQ-2、離散結果は完全一致。登録表・tolerance・RULE は変えていない。
 - **Mac 実測**: 測ったツリー `7179cb2ab`（main + #4610 + #4611）・Apple M4・`--release --ignored --test-threads=1` で実測した（2026-11-30）。bit 一致を外れたのは `fit_on_seq_layers_tests_4495::act_node_mse_matches_tape_reference` の `C-sigmoid-tape` だけで、`final_params` 60 要素のうち 1 要素が不一致、最大絶対誤差 5.820766091346741e-11（REQ-2 内）。loss・step_loss・val_loss・val_logits・predict・予測クラスは bit 一致。3 回測って 3 回とも同じ。`C-gelu-tape` と Dense 経路（4378 `act_*`）の MSE 2 構成は bit 一致、CE（`A-*-tape`・4378 の CE）は `CE_REQ2_MEASURED_KEYS` の範囲で REQ-2 合格、回帰（4494・4523・4536・4371・4372・4373 の Metal）は pass。RULE-mlp-4393 §6 に従って所有者へ戻し、2026-11-30 に所有者が `C-sigmoid-tape` の 1 構成だけを REQ-2 判定へ登録することを承認した（記録 https://github.com/Fandhe-AI/fandhe-ai/issues/4606#issuecomment-7267755361 、チャットでの選択の原文「C-sigmoid を登録 (推奨)」）。登録は `fit_on_seq_layers_tests_4495.rs` の `REQ2_MEASURED_4606_NODE_MSE`（`("metal:Apple M4", "C-sigmoid-tape")` の 1 件。CPU の CI で中身と引き当てを固定）。C-gelu と Dense の MSE は bit 一致のため登録しない。unsafe・シェーダー・backend は変えていない。
+
+## 26. #5040（conv の fwd・dX を統合 simdgroup GEMM で流す）の実装結果と監査
+
+対象は `MetalBackendOps` の conv2d の fwd・dX（親 #5039）。使った行は **MT-19（k-major im2col／col2im の入口。区分 (ii)）・MT-20（並べ替えの新設シェーダー 2 本。区分 (i)）・MT-21（統合 GEMM の 2 段 API。MT-16 の流用）**で、ブロック増減はいずれも 0。決定記録は `docs/backend-metal-conv-simdgroup-decision.md`。承認は §12 の範囲内で、監査記録の追記と security-auditor の監査で足りるとする所有者判断（計画 `5039` の点 10）による。本節について新しい承認は得ていない。
+
+### 26.1 `unsafe` の数
+
+`git grep -o 'unsafe {' -- crates/backend-metal` の数は前後とも 181（増減 0）。§17.1・§24 の数（184・193）とは数え方が違うので絶対値は比べない。差分の追加行に `unsafe` の語は無いため、どの数え方でも増減は 0。
+
+### 26.2 MT-19 の前提（`col_ld` を index 3 へ先に結線）
+
+- `encoder_args::set_u32_arg`（MT-2）で空き index 3 に `col_ld` を結線し、その後に既存の dispatch 関数（`Im2colDims` の `setBytes`。既存ブロック）へ k-major のパイプラインを渡す。既存の `unsafe` ブロックも関数も変えない。
+- 「引数テーブルが `setComputePipelineState` の後も残る」前提は、**M4 の実機で pad 列ありの B=53 を含む形で確かめた**（`conv_simdgroup_real_device_tests_5040`。新旧 bit 一致）。ほかの機種は未確認。この前提が崩れる機種では `setBytes` の +1 が要り、(iv) 新設として承認を取り直す。
+
+### 26.3 security-auditor の監査（`d5566e134` に対して。読み取り専用）
+
+HIGH 0・MEDIUM 1・LOW 4。切り替えの公開面を除き `89f2fa4c8` で是正した。
+
+| 重さ | 指摘 | 是正 |
+|------|------|------|
+| MEDIUM | 並べ替えの encode 入口での再検査（計画側の判定の繰り返し）が必要 | 入口で `ConvSimdgroupGeometry::dims_valid`（計画と同じ式）を再検査する |
+| LOW | 計画時のバッファ長の照合 | 計画に `a_len`・`b_len`・`c_len` を持たせ、最初の encode より前（`773579700`）と encode 入口で照合する |
+| LOW | `p > 0`・`n_batch > 0` | 検査する |
+| LOW | `dims` と幾何の整合 | `dims.n_batch`・`dims.p` と計画の幾何の一致を検査する |
+| LOW | 切り替えの公開面 | 是正しない。`__set_conv_simdgroup_enabled` と `__diagnostic_conv_route_counters` は既存の `split_k_runtime` と同じく `#[doc(hidden)] pub`（macOS の cfg からしか呼ばない関数を `pub(crate)` にすると Linux で dead_code になるため）。facade の公開面には出さない |
+
+- 是正後の再監査（`d5566e134..89f2fa4c8`）: HIGH 0・MEDIUM 0、上の是正に抜けは無い。新しい LOW 3 件（バッファ長の照合が encode 側にある・fallback を `Err` にする範囲が広がった・`prepare_*` の失敗が `Err` で返る契約の明記）は `773579700` で対応した（照合を最初の encode より前へ移し、戻す条件の分類関数に単体テストを足し、契約を `ops.rs` に書いた）。
+- 実機の再実行（`89f2fa4c8`）は全テスト通過（決定記録 4.1 節）。

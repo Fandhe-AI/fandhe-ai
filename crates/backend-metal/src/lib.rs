@@ -371,6 +371,9 @@ pub mod im2col_model;
 // 呼び出し元は macOS 限定の `ops.rs`。
 pub mod conv_backward_model;
 pub mod conv_forward_model;
+// conv の統合 GEMM 経路（#5040）の切り替えと経路カウンタ。cfg なし（Linux でも既定値のテストが回る）。
+#[doc(hidden)]
+pub mod conv_simdgroup_runtime;
 // `gemm_tiled_strided_batched`（バッチ軸 1 dispatch の GEMM。イシュー #4892）のホスト側の検査・分割モデル。
 pub mod gemm_batch_model;
 // 常駐チェーンの MaxPool2d（forward・backward）の検査・計画と backward カーネルのホスト逐語モデル（イシュー
@@ -701,6 +704,9 @@ mod gemm_strided_batched_bias_real_device_tests_4942;
 // イシュー #5041: im2col／col2im の 32bit 添字入口と 64bit 入口の bit 一致（実機 #[ignore]）。
 #[cfg(all(test, target_os = "macos"))]
 mod im2col_index32_real_device_tests_5041;
+// イシュー #5040: conv の統合 GEMM 経路の新旧 bit 一致・経路カウンタ・段別 GPU 時間（実機 #[ignore]）。
+#[cfg(all(test, target_os = "macos"))]
+mod conv_simdgroup_real_device_tests_5040;
 // イシュー #4893: 旧カーネルとレジスタブロッキング版の GPU 時間 A/B（実機 #[ignore]・診断）。
 #[cfg(all(test, target_os = "macos"))]
 mod conv_bwd_gemm_regblock_diag_tests_4893;
@@ -815,6 +821,25 @@ pub fn __set_train_forward_encode_only_enabled(enabled: bool) {
 #[doc(hidden)]
 pub fn __train_forward_encode_only_enabled() -> bool {
     train_forward_encode_runtime::train_forward_encode_only_enabled()
+}
+
+/// テスト・A/B 診断専用: conv の統合 GEMM 経路（#5040。既定 ON）を切り替える。`#[doc(hidden)]` で
+/// `facade` の公開面には含めない。プロセスワイドのため並列テストは直列化する。
+#[doc(hidden)]
+pub fn __set_conv_simdgroup_enabled(enabled: bool) {
+    conv_simdgroup_runtime::set_enabled(enabled);
+}
+
+/// [`__set_conv_simdgroup_enabled`] の現在値 getter（テスト・診断専用）。
+#[doc(hidden)]
+pub fn __conv_simdgroup_enabled() -> bool {
+    conv_simdgroup_runtime::enabled()
+}
+
+/// 診断専用: conv の fwd・dX が通った経路の回数（統合 GEMM 経路／従来の経路）。
+#[doc(hidden)]
+pub fn __diagnostic_conv_route_counters() -> conv_simdgroup_runtime::ConvRouteCounters {
+    conv_simdgroup_runtime::snapshot()
 }
 
 /// テスト・A/B 診断専用: tape の conv 順伝播を常駐経路へ回すスイッチ（イシュー #4917。

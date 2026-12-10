@@ -1371,6 +1371,17 @@ impl MhaEncoder<'_> {
     }
 }
 
+/// 統合 GEMM の計画エラーのうち、形の不適格（旧経路へ戻してよいもの）か。
+/// パイプライン構築の失敗・バッファ長の不一致などは含めず、呼び出し元が `Err` で返す。
+fn is_unified_gemm_shape_ineligible(e: &MetalError) -> bool {
+    matches!(
+        e,
+        MetalError::StridedTiledIneligible { .. }
+            | MetalError::DimensionExceedsU32 { .. }
+            | MetalError::DimProductOverflow
+    )
+}
+
 /// `DeviceBuffer` から Metal の確保実体（[`crate::buffer::MetalBuffer`]）を取り出す
 /// （`downcast` 失敗は `DeviceMismatch`、未確保は型付きエラー。`linear_forward_device_impl` の
 /// 取り出しと同じ検査を paged KV 用にまとめたもの）。
@@ -2679,9 +2690,14 @@ impl MetalBackendOps {
     /// 繰り延べられる（L4。`gemm.rs` の `zero_bias` と同じ先例）。出力は呼び出し元へ escape するため
     /// `static_metal_memory()` で確保する。
     ///
-    /// # 数値契約（bit 一致の目標。実機は未検証）
-    /// 同一デバイスの Tape 経路 `conv2d_with_fallback` と bit 一致する。静的な根拠は `conv_forward_model` の doc。
-    /// 成り立たない構成が実測で見つかっても判定は緩めない。
+    /// # 統合 GEMM 経路
+    /// `ConvForwardPlan::simdgroup` が適格なら、k-major im2col → 本番の simdgroup GEMM（`should_split_k` を通らない
+    /// 単一 K ループ）→ 並べ替え＋bias＋ReLU の 3 dispatch を積む。外れたら下の従来の経路へ戻る（ルートカウンタで観測）。
+    ///
+    /// # 数値契約
+    /// 判定は REQ-2 の統一複合判定。同一デバイスの Tape 経路 `conv2d_with_fallback` との bit 一致は、従来の経路は
+    /// 構成から言え、統合 GEMM 経路は M4 で観測した事実（構成からの保証ではない。実機 `#[ignore]` テストで確認）。
+    /// 不一致の機種では判定を緩めず、新経路をその機種から外すか所有者へ戻す。
     fn conv2d_forward_device_impl(
         &self,
         input: &fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
@@ -2761,6 +2777,98 @@ impl MetalBackendOps {
         let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());
         let ic = context_cache::cached_im2col(&ctx).map_err(launch)?;
         let gemm = context_cache::cached_gemm(&ctx).map_err(launch)?;
+
+        // 統合 GEMM 経路（k-major im2col → simdgroup GEMM → 並べ替え＋bias＋ReLU）。適格判定と GEMM の計画は
+        // 最初の確保・encode より前に済ませ、外れたら従来の経路へ戻る。
+        let gate = crate::conv_forward_model::ConvSimdgroupGate {
+            apple7: ctx.caps().metal_apple7_supported,
+            enabled: crate::conv_simdgroup_runtime::enabled(),
+        };
+        let sg_route = match plan.simdgroup(gate) {
+            None => None,
+            Some(sg) => {
+                let c = sg.gemm;
+                match gemm.plan_strided_tiled(
+                    &ctx,
+                    w_buf.len(),
+                    c.a_offset,
+                    c.a_layout,
+                    sg.geometry.col_numel(),
+                    c.b_offset,
+                    c.b_layout,
+                    sg.geometry.cout_cols_numel(),
+                    c.m,
+                    c.n,
+                    c.k,
+                ) {
+                    Ok(planned) => Some((sg, planned)),
+                    // 形の不適格だけを旧経路へ戻す。パイプライン構築の失敗などは旧経路と同じく `Err`。
+                    Err(e) if is_unified_gemm_shape_ineligible(&e) => None,
+                    Err(e) => return Err(launch(e)),
+                }
+            }
+        };
+        if let Some((sg, planned)) = sg_route {
+            let g = sg.geometry;
+            // 確保と検査（MT-3・GEMM のバッファ長を含む）はすべて最初の encode より前に行う。col・GEMM 出力は
+            // 後続の dispatch が全要素（pad 列を含む）を書く。ここ以降の検査失敗は旧経路へ戻らず `Err` で返す
+            // （旧経路へ戻すのは計画時の形の不適格だけ）。
+            let col = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, g.col_numel())
+                .map_err(launch)?;
+            let cmat = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, g.cout_cols_numel())
+                .map_err(launch)?;
+            let out_dev_buf = mem.alloc_zeroed(&plan.out_shape)?;
+            let out_handle = out_dev_buf
+                .downcast_handle::<MetalBufferHandle>()
+                .ok_or(BackendError::DeviceMismatch)?;
+            let out_buf = out_handle
+                .buffer
+                .as_ref()
+                .ok_or_else(|| missing("output"))?;
+            let bias_arg = match (b_buf, sg.bias_offset) {
+                (Some(bb), Some(off)) => Some((bb, off)),
+                _ => None,
+            };
+            let reorder = ic
+                .prepare_conv_cols_to_nchw(
+                    &cmat,
+                    out_buf,
+                    bias_arg,
+                    crate::im2col::ConvReorderShape {
+                        n_batch: g.n_batch,
+                        cout: g.cout,
+                        k_g: g.k_g,
+                        p: g.p,
+                        col_ld: g.col_ld,
+                    },
+                )
+                .map_err(launch)?;
+            planned
+                .check_lens(w_buf.len(), col.len(), cmat.len())
+                .map_err(launch)?;
+            ic.encode_im2col_kmajor_tracked(&ctx, in_buf, &col, &sg.dims, g.col_ld, token)
+                .map_err(launch)?;
+            gemm.encode_strided_tiled_planned_tracked(
+                &ctx,
+                "conv_fwd_simdgroup_gemm",
+                &planned,
+                w_buf,
+                &col,
+                &cmat,
+                token,
+            )
+            .map_err(launch)?;
+            ic.encode_conv_cols_to_nchw_tracked(&ctx, &reorder, sg.act_relu, token)
+                .map_err(launch)?;
+            crate::conv_simdgroup_runtime::record_route(
+                crate::conv_simdgroup_runtime::ConvRoute::FwdSimdgroup,
+            );
+            return Ok(out_dev_buf);
+        }
+        crate::conv_simdgroup_runtime::record_route(
+            crate::conv_simdgroup_runtime::ConvRoute::FwdFallback,
+        );
+
         // 確保はすべて最初の encode より前に行う。
         let col = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, plan.col_numel)
             .map_err(launch)?;
@@ -2970,6 +3078,10 @@ impl MetalBackendOps {
     /// `MetalIm2col::encode_col2im_resident_tracked` で dX へ積む（待たない・`token` は全 encode へ。L3）。
     /// d_col は `alloc_uninit_pooled`（GEMM が全要素を書く）、dX は呼び出し元へ escape するため
     /// `static_metal_memory()` で確保する。入力が空なら確保だけを返す。
+    ///
+    /// `ConvBackwardInputPlan::simdgroup` が適格なら、g の並べ替え → simdgroup GEMM（co 昇順の単一 K ループ。
+    /// `should_split_k` を通らない）→ k-major col2im（soft-f64・(kh, kw) 昇順は不変）を積む。数値は REQ-2 判定で、
+    /// Tape 経路との bit 一致は M4 での観測（fwd と同じ位置づけ）。
     fn conv2d_backward_input_device_impl(
         &self,
         weight: DeviceBufferView<'_>,
@@ -3019,6 +3131,88 @@ impl MetalBackendOps {
         let launch = |e: MetalError| BackendError::KernelLaunchFailed(e.to_string());
         let ic = context_cache::cached_im2col(&ctx).map_err(launch)?;
         let gemm = context_cache::cached_gemm(&ctx).map_err(launch)?;
+
+        // 統合 GEMM 経路（g の並べ替え → simdgroup GEMM → k-major col2im）。判定と GEMM の計画は最初の
+        // 確保・encode より前に済ませ、外れたら従来の経路へ戻る。
+        let gate = crate::conv_forward_model::ConvSimdgroupGate {
+            apple7: ctx.caps().metal_apple7_supported,
+            enabled: crate::conv_simdgroup_runtime::enabled(),
+        };
+        let sg_route = match plan.simdgroup(gate) {
+            None => None,
+            Some(sg) => {
+                let c = sg.gemm;
+                match gemm.plan_strided_tiled(
+                    &ctx,
+                    w_buf.len(),
+                    c.a_offset,
+                    c.a_layout,
+                    sg.geometry.cout_cols_numel(),
+                    c.b_offset,
+                    c.b_layout,
+                    sg.geometry.col_numel(),
+                    c.m,
+                    c.n,
+                    c.k,
+                ) {
+                    Ok(planned) => Some((sg, planned)),
+                    Err(e) if is_unified_gemm_shape_ineligible(&e) => None,
+                    Err(e) => return Err(launch(e)),
+                }
+            }
+        };
+        if let Some((sg, planned)) = sg_route {
+            let geo = sg.geometry;
+            // 確保と検査（MT-3・GEMM のバッファ長を含む）はすべて最初の encode より前に行う。g の並べ替えと
+            // GEMM が全要素（pad 列を含む）を書く。ここ以降の検査失敗は旧経路へ戻らず `Err` で返す
+            // （旧経路へ戻すのは計画時の形の不適格だけ）。
+            let g_cols =
+                crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, geo.cout_cols_numel())
+                    .map_err(launch)?;
+            let d_col = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, geo.col_numel())
+                .map_err(launch)?;
+            let dx_dev_buf = mem.alloc_zeroed(&plan.input_shape)?;
+            let dx_buf = metal_buffer_ref(&dx_dev_buf, "conv2d_backward_input_device: output")?;
+            let reorder = ic
+                .prepare_conv_nchw_to_cols(
+                    g_buf,
+                    sg.g_offset,
+                    &g_cols,
+                    crate::im2col::ConvReorderShape {
+                        n_batch: geo.n_batch,
+                        cout: geo.cout,
+                        k_g: geo.k_g,
+                        p: geo.p,
+                        col_ld: geo.col_ld,
+                    },
+                )
+                .map_err(launch)?;
+            planned
+                .check_lens(w_buf.len(), g_cols.len(), d_col.len())
+                .map_err(launch)?;
+            ic.encode_conv_nchw_to_cols_tracked(&ctx, &reorder, token)
+                .map_err(launch)?;
+            gemm.encode_strided_tiled_planned_tracked(
+                &ctx,
+                "conv_dx_simdgroup_gemm",
+                &planned,
+                w_buf,
+                &g_cols,
+                &d_col,
+                token,
+            )
+            .map_err(launch)?;
+            ic.encode_col2im_kmajor_tracked(&ctx, &d_col, dx_buf, &sg.dims, geo.col_ld, token)
+                .map_err(launch)?;
+            crate::conv_simdgroup_runtime::record_route(
+                crate::conv_simdgroup_runtime::ConvRoute::DxSimdgroup,
+            );
+            return Ok(dx_dev_buf);
+        }
+        crate::conv_simdgroup_runtime::record_route(
+            crate::conv_simdgroup_runtime::ConvRoute::DxFallback,
+        );
+
         // 確保はすべて最初の encode より前に行う。
         let d_col = crate::buffer::MetalBuffer::alloc_uninit_pooled(&ctx, plan.col_numel)
             .map_err(launch)?;
@@ -8678,6 +8872,35 @@ fn check_grouped_segment_total(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_gemm_fallback_classifies_only_shape_ineligible() {
+        for e in [
+            MetalError::StridedTiledIneligible { detail: "x".into() },
+            MetalError::DimensionExceedsU32 { m: 1, n: 1, k: 1 },
+            MetalError::DimProductOverflow,
+        ] {
+            assert!(is_unified_gemm_shape_ineligible(&e), "{e:?}");
+        }
+        for e in [
+            MetalError::ALenMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            MetalError::BLenMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            MetalError::CLenMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            MetalError::ZeroDimension { m: 0, n: 1, k: 1 },
+            MetalError::InvalidIm2colShape { detail: "x".into() },
+        ] {
+            assert!(!is_unified_gemm_shape_ineligible(&e), "{e:?}");
+        }
+    }
 
     // --- gemm_bias_act_route（pure・実機不要。イシュー #605） ---
     // CUDA 側 `fandhe_ai_backend_cuda::ops` の同名テスト群と同一の検証項目。

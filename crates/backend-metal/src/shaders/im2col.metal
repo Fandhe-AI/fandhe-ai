@@ -42,7 +42,7 @@
 // `gid` が `dims.numel` 未満かを本体の先頭で検査する。添字演算は符号付き
 // （座標 `oh*sh + kh*dh - ph` が負になりうるため `ulong` は使わない）。
 // 型は既定 `long`。`crate::im2col_model::select_im2col_index_width` が 32bit を選んだ形だけ
-// `_i32` 入口（`int`）を使う。
+// `_i32` 入口（`int`）を使う。k-major 入口と並べ替えカーネルは `int` 専用。
 
 #include <metal_stdlib>
 using namespace metal;
@@ -264,25 +264,49 @@ inline uint im2col_f64_narrow(ulong bits) {
 // `int` の符号付きオーバーフローが起きない根拠: ホストが dims の整合と、全フィールド・入力／col の
 // 要素数・座標の最大到達値（`o*s + k*d`・`i + p + k*d`）が `INT_MAX` 以下であることを確かめる。
 // 入力・col の添字は要素数以下、座標の中間値は上の到達値以下に収まる。
+//
+// `KMAJOR` は col の配置。`false` は `[N, G, K_g, P]`（`col_ld` は未使用で 0 を渡す）。
+// `true` は `[K_g, col_ld]` の k-major（groups == 1。列 `j = n * P + p`。`col_ld` は 8 の倍数へ
+// 切り上げた列数で、`j >= N * P` の pad 列は im2col が 0 を書き、col2im は読まない）。
+// k-major は simdgroup GEMM の B（fwd）／C（dX の d_col）の密な行列にそのまま載る。
+// 配置の違いは col の添字の組み立てだけで、座標計算・コピー・soft-f64 の蓄積順は共通。
 
-template <typename IDX>
+template <typename IDX, bool KMAJOR>
 inline void im2col_body(
     device const float* in,
     device float* out,
     constant Im2colDims& dims,
+    uint col_ld,
     uint gid)
 {
     if (gid >= dims.numel) {
         return;
     }
     IDX rem = (IDX)gid;
-    IDX p_idx = rem % (IDX)dims.p;
-    rem /= (IDX)dims.p;
-    IDX k_idx = rem % (IDX)dims.k_g;
-    rem /= (IDX)dims.k_g;
-    IDX g = rem % (IDX)dims.groups;
-    rem /= (IDX)dims.groups;
-    IDX n = rem;
+    IDX p_idx;
+    IDX k_idx;
+    IDX g;
+    IDX n;
+    if (KMAJOR) {
+        IDX ld = (IDX)col_ld;
+        k_idx = rem / ld;
+        IDX j = rem % ld;
+        g = 0;
+        n = j / (IDX)dims.p;
+        p_idx = j % (IDX)dims.p;
+        if (n >= (IDX)dims.n_batch) {
+            out[gid] = 0.0f;
+            return;
+        }
+    } else {
+        p_idx = rem % (IDX)dims.p;
+        rem /= (IDX)dims.p;
+        k_idx = rem % (IDX)dims.k_g;
+        rem /= (IDX)dims.k_g;
+        g = rem % (IDX)dims.groups;
+        rem /= (IDX)dims.groups;
+        n = rem;
+    }
 
     IDX kw_ = k_idx % (IDX)dims.kw;
     IDX rest = k_idx / (IDX)dims.kw;
@@ -304,11 +328,12 @@ inline void im2col_body(
     out[gid] = value;
 }
 
-template <typename IDX>
+template <typename IDX, bool KMAJOR>
 inline void col2im_body(
     device const float* d_col,
     device float* out,
     constant Im2colDims& dims,
+    uint col_ld,
     uint gid)
 {
     if (gid >= dims.numel) {
@@ -342,14 +367,21 @@ inline void col2im_body(
 
             IDX k_idx = (c_g * (IDX)dims.kh + (IDX)kh_) * (IDX)dims.kw + (IDX)kw_;
             IDX p_idx = oh * (IDX)dims.w_out + ow;
-            IDX col_idx = ((n * (IDX)dims.groups + g) * (IDX)dims.k_g + k_idx) * (IDX)dims.p + p_idx;
+            IDX col_idx;
+            if (KMAJOR) {
+                IDX col_j = n * (IDX)dims.p + p_idx;
+                if (col_j >= (IDX)col_ld) continue;
+                col_idx = (g * (IDX)dims.k_g + k_idx) * (IDX)col_ld + col_j;
+            } else {
+                col_idx = ((n * (IDX)dims.groups + g) * (IDX)dims.k_g + k_idx) * (IDX)dims.p + p_idx;
+            }
             acc = im2col_f64_add(acc, im2col_f64_widen(as_type<uint>(d_col[col_idx])));
         }
     }
     out[gid] = as_type<float>(im2col_f64_narrow(acc));
 }
 
-// ---- 入口 4 本（`long` 版が既定・`_i32` 版は添字が収まる形だけ）----
+// ---- 入口 4 本（`long` 版が既定・`_i32` 版は添字が収まる形だけ。配置は `[N, G, K_g, P]`）----
 
 kernel void im2col_f32(
     device const float* in [[buffer(0)]],
@@ -357,7 +389,7 @@ kernel void im2col_f32(
     constant Im2colDims& dims [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    im2col_body<long>(in, out, dims, gid);
+    im2col_body<long, false>(in, out, dims, 0u, gid);
 }
 
 kernel void im2col_f32_i32(
@@ -366,7 +398,7 @@ kernel void im2col_f32_i32(
     constant Im2colDims& dims [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    im2col_body<int>(in, out, dims, gid);
+    im2col_body<int, false>(in, out, dims, 0u, gid);
 }
 
 kernel void col2im_f32(
@@ -375,7 +407,7 @@ kernel void col2im_f32(
     constant Im2colDims& dims [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    col2im_body<long>(d_col, out, dims, gid);
+    col2im_body<long, false>(d_col, out, dims, 0u, gid);
 }
 
 kernel void col2im_f32_i32(
@@ -384,5 +416,93 @@ kernel void col2im_f32_i32(
     constant Im2colDims& dims [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    col2im_body<int>(d_col, out, dims, gid);
+    col2im_body<int, false>(d_col, out, dims, 0u, gid);
+}
+
+// ---- k-major 入口（`int` 添字のみ。`col_ld` は buffer(3)。イシュー #5040）----
+// 添字が `INT_MAX` 以下に収まる形だけをホストが選ぶ（`im2col_model::kmajor_index_fits_i32`）。
+
+kernel void im2col_kmajor_f32_i32(
+    device const float* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant Im2colDims& dims [[buffer(2)]],
+    constant uint& col_ld [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    im2col_body<int, true>(in, out, dims, col_ld, gid);
+}
+
+kernel void col2im_kmajor_f32_i32(
+    device const float* d_col [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant Im2colDims& dims [[buffer(2)]],
+    constant uint& col_ld [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    col2im_body<int, true>(d_col, out, dims, col_ld, gid);
+}
+
+// ---- conv の並べ替え 2 本（イシュー #5040。`int` 添字・3 次元 grid・要素ごとの除算なし）----
+// ホストは `n_batch * cout * p`・`cout * np_pad` が `INT_MAX` 以下であることを確かめる
+// （`conv_forward_model::ConvSimdgroupGeometry`）。`np_pad` は `n_batch * p` を 8 の倍数へ切り上げた列数。
+
+// fwd の GEMM 出力 `[cout, np_pad]`（列 `j = n * p + pi`）を `[n_batch, cout, p]` へ並べ替える。
+// `has_bias != 0` のときだけ `bias[co]` を 1 回加算し（GEMM の epilogue と同じ `acc + bias`）、
+// `act_relu != 0` のときだけ `v > 0.0f ? v : 0.0f` をかける（現行 epilogue と同じ式）。
+// bias なしで `+ 0.0f` は足さない（`-0.0f` の符号を保つ）。grid は (p, cout, n_batch)。
+kernel void conv_cols_to_nchw_f32(
+    device const float* cols [[buffer(0)]],
+    device float* nchw [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    constant uint& n_batch [[buffer(3)]],
+    constant uint& cout [[buffer(4)]],
+    constant uint& p [[buffer(5)]],
+    constant uint& np_pad [[buffer(6)]],
+    constant uint& has_bias [[buffer(7)]],
+    constant uint& act_relu [[buffer(8)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p || gid.y >= cout || gid.z >= n_batch) {
+        return;
+    }
+    int src = (int)gid.y * (int)np_pad + (int)gid.z * (int)p + (int)gid.x;
+    int dst = ((int)gid.z * (int)cout + (int)gid.y) * (int)p + (int)gid.x;
+    float v = cols[src];
+    if (has_bias != 0u) {
+        v = v + bias[gid.y];
+    }
+    if (act_relu != 0u) {
+        v = v > 0.0f ? v : 0.0f;
+    }
+    nchw[dst] = v;
+}
+
+// dX の g `[n_batch, cout, p]` を GEMM の B `[cout, np_pad]`（列 `j = n * p + pi`）へ並べ替える。
+// pad 列（`j >= n_batch * p`）には 0 を書く（`z == n_batch` の層が担当）。grid は
+// (max(p, np_pad - n_batch * p), cout, n_batch + 1)。全要素を書く。
+kernel void conv_nchw_to_cols_f32(
+    device const float* g [[buffer(0)]],
+    device float* cols [[buffer(1)]],
+    constant uint& n_batch [[buffer(2)]],
+    constant uint& cout [[buffer(3)]],
+    constant uint& p [[buffer(4)]],
+    constant uint& np_pad [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    if (gid.y >= cout) {
+        return;
+    }
+    int row = (int)gid.y * (int)np_pad;
+    if (gid.z < n_batch) {
+        if (gid.x >= p) {
+            return;
+        }
+        cols[row + (int)gid.z * (int)p + (int)gid.x] =
+            g[((int)gid.z * (int)cout + (int)gid.y) * (int)p + (int)gid.x];
+    } else if (gid.z == n_batch) {
+        uint valid = n_batch * p;
+        if (gid.x < np_pad - valid) {
+            cols[row + (int)valid + (int)gid.x] = 0.0f;
+        }
+    }
 }
