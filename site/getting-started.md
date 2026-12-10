@@ -3,12 +3,12 @@
 ## インストール
 
 本ライブラリは Rust の `stable` チャンネルを前提としています
-（リポジトリ直下の `rust-toolchain.toml` が単一真実源です）。crates.io（v0.17.2・
-2026-12-09 公開済み）から利用できます。
+（リポジトリ直下の `rust-toolchain.toml` が単一真実源です）。crates.io（v0.17.3・
+2026-12-11 公開済み）から利用できます。
 
 ```toml
 [dependencies]
-fandhe-ai = "0.17.2"
+fandhe-ai = "0.17.3"
 ```
 
 公開ドキュメントは以下のとおりです。
@@ -36,8 +36,8 @@ fandhe-ai = { path = "<clone 先>/crates/facade" }
 > cargo は git 依存の submodule も再帰取得し、非公開の `docs/spec` を取得できない環境では
 > `failed to update submodule docs/spec` で依存解決に失敗します。
 >
-> main の `Cargo.toml` の版は次の公開まで直前の公開版（現在 0.17.2）のままです。cargo の出力が
-> `fandhe-ai v0.17.2` でも crates.io の 0.17.2 とは中身が異なり、main には
+> main の `Cargo.toml` の版は次の公開まで直前の公開版（現在 0.17.3）のままです。cargo の出力が
+> `fandhe-ai v0.17.3` でも crates.io の 0.17.3 とは中身が異なり、main には
 > 公開版にない API が含まれることがあります。
 >
 > 外部プロジェクトの `Cargo.lock` は cargo が新しく解決するため、推移的依存（`cc`・`syn`・
