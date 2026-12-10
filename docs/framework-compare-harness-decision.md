@@ -399,6 +399,20 @@ ZIP を展開する経路を持たないため同じく受容する（§4 の 20
   | `RUSTSEC-2026-0547` | 2026-11-19 | https://github.com/Fandhe-AI/fandhe-ai/issues/4328#issuecomment-6994303764 |
   | `RUSTSEC-2026-0548` | 2026-11-19 | https://github.com/Fandhe-AI/fandhe-ai/issues/4328#issuecomment-6994303764 |
 
+- 2026-12-10: 所有者の承認（2026-12-10。全リポジトリの脆弱性棚卸しの結果に基づく、crates.io で
+  yank された版を解消する修正の承認。承認の出典は PR #5037 とその本文）に基づき、
+  `scripts/bench/framework-compare/Cargo.lock` の推移的依存を `cargo update -p <name>@<version>` で
+  狙った版だけ更新した（パッチ版）。
+  - 更新の内容: `chacha20` `0.10.1` → `0.10.2`、`pin-project-lite` `0.2.17` → `0.2.19`、
+    `serde`・`serde_core`・`serde_derive` `1.0.229` → `1.0.230`。更新前の 5 件はいずれも crates.io で
+    yank されており（`cargo deny` の yanked warning）、更新後の版はいずれも yank されていない。
+  - 更新理由: yank の解消のみ。RUSTSEC の勧告は更新の前後とも 0 件。
+  - 変更の範囲: この `Cargo.lock` の差分は上記 5 件の版・checksum のみ（`name` 行の増減なし）。承認済み
+    ピン（burn 0.21.0・candle-core 0.11.0・fandhe-ai 0.17.1）・`deny.toml` の allow と ignore・
+    契約検査は変更しない。
+  - メンテナンス状況・ビルドの実測・ライセンス・`cargo deny` の再実測は `docs/license-matrix.md` 8b
+    （2026-12-10 再実測）。
+
 ## 5. tch-rs を計測対象に含めない判断
 
 libtorch（C++ 配布物）の導入・リンクが必要で、ベンチ環境の再現性・導入コストが

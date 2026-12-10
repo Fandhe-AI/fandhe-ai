@@ -248,6 +248,18 @@ dependabot PR #2959（2026-10-11 所有者承認。承認記録は `docs/framewo
 
 PR #3300（2026-10-14 所有者承認。承認記録は `docs/framework-compare-harness-decision.md` 4 節）では、RustSec 勧告 RUSTSEC-2026-0346〜0349（rustls 0.23.46 未満が対象。0.23.46 で修正）に対応するため推移的依存 `rustls` を 0.23.45 から 0.23.46 へ更新した。`Cargo.lock` の差分は `rustls` の版・checksum のみで、crate の追加・削除や他の依存の更新はない。上表の `rustls` は 0.23.46 へ更新した。ライセンス式は `cargo metadata --locked` の実測と crates.io の公開情報の両方で `Apache-2.0 OR ISC OR MIT` であり、0.23.45 から変更はない（2026-10-14）。`cargo deny ... advisories bans licenses sources` の再実測結果は `advisories ok, bans ok, licenses ok, sources ok`（2026-10-14）。
 
+yank 解消の更新（2026-12-10。所有者承認。承認記録は `docs/framework-compare-harness-decision.md` 4 節）では、推移的依存 `chacha20` を 0.10.1 から 0.10.2、`pin-project-lite` を 0.2.17 から 0.2.19、`serde`・`serde_core`・`serde_derive` を 1.0.229 から 1.0.230 へ更新した（`cargo update -p <name>@<version>` で狙った版だけ。更新前の 5 件は crates.io で yank 済み）。`Cargo.lock` の差分はこの 5 件の版・checksum のみで、crate の追加・削除はない。2026-12-10 の実測（実測の根拠は末尾の「追加実測（yank 解消・2026-12-10）」に同じ手順で記録）:
+
+| crate | version | license（`cargo metadata --locked` 実測） | crates.io の公開日（UTC） | ネイティブビルド |
+|-------|---------|------------------------------------------|--------------------------|------------------|
+| `chacha20` | 0.10.2 | `MIT OR Apache-2.0` | 2026-08-27 | なし（`build = false`。C/C++・プリビルドバイナリなし） |
+| `pin-project-lite` | 0.2.19 | `Apache-2.0 OR MIT` | 2026-12-02 | なし（`build = false`） |
+| `serde` | 1.0.230 | `MIT OR Apache-2.0` | 2026-12-08 | `build.rs` あり（rustc の版検出と `OUT_DIR` への定型ファイル生成のみ。C/C++・プリビルドバイナリの取得なし） |
+| `serde_core` | 1.0.230 | `MIT OR Apache-2.0` | 2026-12-08 | `build.rs` あり（`serde` と同じ内容・目的） |
+| `serde_derive` | 1.0.230 | `MIT OR Apache-2.0` | 2026-12-08 | なし（`build = false`。proc-macro） |
+
+`cargo deny --manifest-path scripts/bench/framework-compare/Cargo.toml --locked check --config scripts/bench/framework-compare/deny.toml advisories bans licenses sources` の再実測結果は `advisories ok, bans ok, licenses ok, sources ok`（2026-12-10）。ライセンス式は更新前の版から変更なく、新しいライセンス識別子はない。`deny.toml` の allow・ignore と承認済みピン（burn 0.21.0・candle-core 0.11.0・fandhe-ai 0.17.1）は変更していない。
+
 推移的依存を含む全域監査は CI（`ci.yml` の `deps-forbidden` ジョブ
 「フレームワーク横並びベンチの依存監査」ステップ）で毎回再実行し、本表への転記
 のみに依拠しない（cargo-deny の fail-closed 機械検査が一次情報源）。同 workspace の
@@ -409,3 +421,37 @@ PR（イシュー #755・PR #770）がマージされる際の必須条件とし
 - `cargo tree -p fandhe-ai-backend-rocm -e normal --locked --target all` は `Cargo.lock` に既にある crate のみで、`Cargo.lock` の差分はない。
 - `cargo deny --locked check advisories bans licenses sources`: `advisories ok, bans ok, licenses ok, sources ok`。`deny.toml` の allow は変更していない。
 - 外部依存の増減・版更新はなく、上の許容依存表は変更しない。
+
+## 追加実測（yank 解消・2026-12-10）
+
+crates.io で yank された版を解消するため、次の依存を更新した。2026-12-10 に所有者が、全リポジトリの脆弱性棚卸しの結果に基づく yank 解消の修正として承認した（承認の出典は PR #5037 とその本文）。RUSTSEC の勧告は更新の前後とも 0 件で、解消するのは yank のみ。実測日: 2026-12-10。
+
+| 対象 | 更新 | 方法 |
+|------|------|------|
+| ルート `Cargo.toml`・`Cargo.lock` | `serde`（直接依存。2 節の表）`=1.0.229` → `=1.0.230`、`serde_core`・`serde_derive` 1.0.229 → 1.0.230、`pin-project-lite`（推移的依存）0.2.17 → 0.2.19 | `serde` は `=` 完全固定のため `Cargo.toml` の固定版を同じ区分・同じ feature（`derive`）のまま更新し、lock を `cargo update -p <name>@<version>` で狙った版だけ更新 |
+| `scripts/bench/oss-gemm-compare/Cargo.lock` | `serde`・`serde_core`・`serde_derive` 1.0.229 → 1.0.230（推移的依存。`bench-harness` 経由） | 同上 |
+| `scripts/bench/framework-compare/Cargo.lock` | `chacha20` 0.10.1 → 0.10.2、`pin-project-lite` 0.2.17 → 0.2.19、`serde` 系 1.0.229 → 1.0.230 | 同上。8b 節と `docs/framework-compare-harness-decision.md` 4 節にも記録 |
+| テスト fixture の `Cargo.lock` | `crates/guardrail/tests/fixtures/labeled-changes/baseline/Cargo.lock` の `serde` 系・`pin-project-lite` を同じ版へ更新 | fixture が path 依存で参照する `autodiff` の `serde =1.0.230` に合わせるため。`scripts/check-fixture-locks.sh` の版ずれ検査が失敗していた（もう 1 件の fixture の lock に該当 crate はなく変更なし） |
+
+- 直接依存の追加・区分の変更・feature の変更はない。`serde` は許容依存のシリアライズ区分（2 節の表。用途は a。構造化データのシリアライズ）のまま。2 節の表の `serde` の固定版を `=1.0.230` へ更新した。
+- メンテナンス状況（crates.io API と GitHub API で確認。問い合わせは汎用の User-Agent だけで行った）:
+
+| crate | 更新前（yank 済み） | 更新後（yank なし） | 公開日（UTC） | リポジトリ | 活動状況 |
+|-------|--------------------|--------------------|---------------|-----------|----------|
+| `serde` | 1.0.229（2026-07-18） | 1.0.230 | 2026-12-08 | `serde-rs/serde` | archived ではない。最終 push 2026-12-08。crates.io の最新版が 1.0.230 |
+| `serde_core` | 1.0.229（2026-07-18） | 1.0.230 | 2026-12-08 | 同上 | 同上 |
+| `serde_derive` | 1.0.229（2026-07-18） | 1.0.230 | 2026-12-08 | 同上 | 同上 |
+| `pin-project-lite` | 0.2.17（2026-02-27） | 0.2.19 | 2026-12-02 | `taiki-e/pin-project-lite` | archived ではない。最終 push 2026-12-02。crates.io の最新版が 0.2.19 |
+| `chacha20`（framework-compare のみ） | 0.10.1（2026-06-24） | 0.10.2 | 2026-08-27 | `RustCrypto/stream-ciphers` | archived ではない。最終 push 2026-11-16。crates.io の最新版が 0.10.2 |
+
+  yank の理由は crates.io の公開 API からは取得できないため、確認していない（理由の確認は未実施）。更新後の 5 crate（serde 系 3・pin-project-lite・chacha20）の版はいずれも `yanked == false`、更新前の版はいずれも `yanked == true`（crates.io API。2026-12-10）。
+- ネイティブビルド（`~/.cargo/registry/src` に展開した更新後のソースの `Cargo.toml` の `build`／`links` と、`build.rs`・C/C++・アセンブリのソースの有無で確認）:
+  - `serde` 1.0.230・`serde_core` 1.0.230: `build.rs` あり。内容は `rustc --version` の実行による rustc の minor 版の検出（`cargo:rustc-cfg`／`check-cfg` の出力）と、`OUT_DIR` への定型の Rust ソース（`private.rs`）の書き出しのみ。C/C++ のビルド・プリビルドバイナリの取得・ネットワークアクセスはない（`build.rs` 内の URL はコメントのみ）。更新前の 1.0.229 も同じ構成の `build.rs` を持ち、この点は変わらない（1.0.229 → 1.0.230 の `build.rs` の差分は、不要になった古い rustc 向けの cfg 出力の整理）。
+  - `serde_derive` 1.0.230・`pin-project-lite` 0.2.19・`chacha20` 0.10.2: `build = false`。C/C++・アセンブリのソースもない（`chacha20` の `src/backends` は Rust ソースのみ。`.c`・`.cpp`・`.s`・`.S` ファイルはない）。
+  - 更新前後でネイティブビルドの有無に変化はない。
+- ライセンス（`cargo metadata --locked` の `license` フィールド。3 つの lock のいずれも同じ式）: `serde`・`serde_core`・`serde_derive`・`chacha20` は `MIT OR Apache-2.0`、`pin-project-lite` は `Apache-2.0 OR MIT`。更新前の版と変更はなく、新しいライセンス識別子はない。`deny.toml` の allow は変更していない。
+- `cargo deny` の再実測（いずれも `advisories ok, bans ok, licenses ok, sources ok`。更新前は 3 つの lock のすべてで該当 crate の yanked warning）:
+  - ルート: `cargo deny --locked check advisories bans licenses sources`
+  - `cargo deny --manifest-path scripts/bench/oss-gemm-compare/Cargo.toml --locked check --config scripts/bench/oss-gemm-compare/deny.toml advisories bans licenses sources`
+  - `cargo deny --manifest-path scripts/bench/framework-compare/Cargo.toml --locked check --config scripts/bench/framework-compare/deny.toml advisories bans licenses sources`
+- `scripts/check-forbidden-deps.sh lock-all`: ok。`scripts/check-fixture-locks.sh`: ok。
