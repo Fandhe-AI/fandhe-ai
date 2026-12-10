@@ -1,0 +1,5 @@
+# actionlint の設定（github-actions.md のチェックリスト「追加後に actionlint を通す」用。CI では回さない）。
+# gha-light-public は org の軽量ランナー（public 用）のラベル。.claude/rules/ci.md「runner」節の例外 2。
+self-hosted-runner:
+  labels:
+    - gha-light-public
