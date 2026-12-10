@@ -6,7 +6,7 @@
 
 - 仕組み: C3 バイト CNN の学習 1 step を、Metal で「コマンドバッファ（cb）1 個・完了待ち 1 回」にする。**Tape の意味（値はホスト・`Tape: Send`）を変えず、Tape の横に「再生計画」を置く**。最初の 1 step を今の eager で流し、その Tape のノード列（演算と形）から GPU の演算列を作り、2 step 目からはその列を encode して流す（CUDA Graphs・MLX の `mx.compile` と同じ発想。Metal には graph 相当の物がないため、毎 step 計画を encode し直す）。重み・Adam の m と v・中間値は計画が持つ GPU バッファに置き、今ホストで動く VJP と AdamW も GPU で動かす。
 - 根拠（§2。#895 調査の試作実測・Mac mini（Apple M4））:
-  - 1 step を 1 cb・待ち 1 回にすると、ホストの準備と encode は 0.3〜0.7 ms に縮み、周期の 96〜100% が GPU 稼働になった。
+  - 1 step を 1 cb・待ち 1 回にすると、ホストの準備と encode は 1 step あたり 0.2〜0.7 ms に縮んだ。GPU 稼働が周期に占める割合は、先行投入する構成でほぼ 100%、先行投入しない GPU だけの構成で 90〜98%、conv db をホストで計算する構成（dbhost）で 81〜86%（§2.1）。
   - ただし**conv db を GPU の本番縮約に置いた構成では、段 2 だけでは速くならない**。0.17.2 のカーネルのまま 1 cb にまとめた試作は add 28.31・fill 26.77 ms で、0.17.2 の eager（add 28.01・fill 27.72 ms）と同じ周期だった。主な原因は conv の bias 勾配（以下 conv db）を GPU の soft-f64 縮約（本番の `gemm_bias_grad_reduce_f32`）に置いたこと。1 チャネルを 1 スレッドが受け持って 8,640 行を逐次に足すため 1 dispatch に 128 スレッドしかなく、遅延で律速する。eager は conv db をホストの f64 で計算するので、この問題は出ない。段 2a と同じく conv db をホストに置いた段 2 単独（段 1 なし）の構成は測っていない（§9.2 の注）。
   - **段 1（契約内のカーネル改善。別 issue）と段 2 を組み合わせ、conv db を 3 本 1 dispatch にまとめるかホストに置けば、M4 で add 約 10.4〜11.4 ms・fill 約 11.3〜12.0 ms**（0.17.2 の 2.3〜2.7 倍速）。これらの構成の勾配と更新後パラメータは試作のモード間で bit 一致し、CPU 参照との REQ-2 統一複合判定は全モードで fail 0。
   - **MLX との差は db を除いても 1.4〜1.5 倍残る**。MLX GPU（6.58 ms）に対し、db を 1 本化して先行投入した構成（db1_pipe）とホスト化した構成（dbhost）で 1.58〜1.72 倍、db を省いた上限でも 1.43〜1.52 倍。残りの候補は、dW の GEMM の simdgroup 化（契約内・推定 約 1 ms）、max とマスクの融合、embedding 逆伝播（試作で 1.43 ms）、結合順を変える dX・dW（契約の変更が要る。§11 の 9）。
@@ -31,7 +31,7 @@
 
 ### 2.1 #895 調査の試作実測（Mac mini（Apple M4）・macOS 27.0.1・2026-12-10）
 
-**試作の値**である。試作は C3 の 1 step を本番の encode-only 部品と試作カーネルで組んだもので、試作のコードは `e83e85cf4`（`crates/backend-metal/src/proto_c3_stage2.rs`）で、push もマージもしない。値は baseline にしない。表 F と MLX の値の生ログは `docs/perf/logs/metal-train-step-single-wait-5045/`（条件は同 `RULE.txt`）に置いた。試作の AdamW は bias 補正なし（`RULE.txt`）。表 A のうち fandhe 0.17.2 の Metal・CPU と MLX の CPU の値は、このログに含めていない。
+**試作の値**である。試作は C3 の 1 step を本番の encode-only 部品と試作カーネルで組んだもので、試作のコードは `e83e85cf4`（`crates/backend-metal/src/proto_c3_stage2.rs`。ログのディレクトリごとに測ったコミットは `RULE.txt`）で、push もマージもしない。値は baseline にしない。表 F と MLX の値の生ログは `docs/perf/logs/metal-train-step-single-wait-5045/`（条件は同 `RULE.txt`）に置いた。試作の AdamW は bias 補正なし（`RULE.txt`）。表 A のうち fandhe 0.17.2 の Metal・CPU と MLX の CPU の値は、このログに含めていない。
 
 表 A: 1 step（5 round の中央値・ms）
 
@@ -95,7 +95,7 @@
 - CPU 参照との verify（REQ-2 統一複合判定）は全モードで fail 0。db1・dbconc・dbhost・db1_pipe は strict との相互照合（xcheck）でも bit 一致。
 - dbconc は db が他の仕事と重ならなかった。db1 の db の GPU 時間は 2.0 ms。
 - 以前の見込み（段 2 単独で −8〜10 ms、VJP の GPU 化で 0.5〜1 ms）は外れた。s2_cur は 0.17.2 の eager から改善しなかった。
-- どのモードもホストの準備と encode は 0.3〜0.7 ms で、GPU が周期の 96〜100% を占めた。
+- ホストの準備と encode は 1 step あたり 0.2〜0.7 ms（add 0.24〜0.29・fill 0.56〜0.73 ms）。GPU 稼働が周期に占める割合（各 run の `gpu_busy_median_over_period_median` の中央値）は、先行投入する s2_stage1_pipe・db1_pipe でほぼ 100%、先行投入しない GPU だけの構成（s2_cur・strict・strict_b・stage1・nodb・db1）で 90〜98%、ホストで conv db を計算する dbhost で 81〜86%（ホストの db 0.94 ms の間は GPU が空く）、dbconc で 76〜78%。
 
 ### 2.2 実測から読めること（差し引きのうち別計測どうしのものは推定）
 
