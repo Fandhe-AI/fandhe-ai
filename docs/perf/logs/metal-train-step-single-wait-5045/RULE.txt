@@ -2,7 +2,7 @@ Metal の学習 1 step を完了待ち 1 回で流す試作の実測ログ（イ
 
 位置づけ
 - 試作の値で baseline ではない。tolerance・baseline・ガードレール閾値には使わない。
-- 試作のコードは crates/backend-metal/src/proto_c3_stage2.rs で、1 本の系列（d09beaa9e → 32035b87a → 94ef4418a → e83e85cf4）にモードを順に足した。測ったコミットは、stage2-main/ が 32035b87a（strict まで）、stage2-strict-b/ が 94ef4418a（strict_b・内訳計測・xcheck を追加）、stage2-db-variants/ が e83e85cf4（db の 5 モードを追加）。マージしない。試作は別ブランチ上のコードで、このリポジトリの main には入らない。
+- 試作のコードは crates/backend-metal/src/proto_c3_stage2.rs で、1 本の系列（d09beaa9e → 32035b87a → 94ef4418a → e83e85cf4 → 5d1ca6d10）にモードを順に足した。測ったコミットは、stage2-main/ が 32035b87a（strict まで）、stage2-strict-b/ が 94ef4418a（strict_b・内訳計測・xcheck を追加）、stage2-db-variants/ が e83e85cf4（db の 5 モードを追加）、stage2-cur-dbhost/ が 5d1ca6d10（s2_cur_dbhost を追加）。マージしない。試作は別ブランチ上のコードで、このリポジトリの main には入らない。
 
 条件
 - 機体: Mac mini（Apple M4）・macOS 27.0.1・2026-12-10。実機のホスト名・ユーザー名・ホームのパスは載せない。
@@ -10,7 +10,7 @@ Metal の学習 1 step を完了待ち 1 回で流す試作の実測ログ（イ
 - 1 run は warmup 10 step・計測 60 step。1 round で全モードを順に流し、round は 5 回。値は 5 round の中央値（min-max は aggregate-output.txt）。
 - 周期（period_ms）は 1 step の wall。gpu_busy_ms は GPU の稼働時間。
 - AdamW: 試作は lr 1e-3・wd 1e-4・bias 補正なし（MLX と条件をそろえた設定。試作ソースのコメントは「c3_train_breakdown と同じ」と書くが誤りで、c3_train_breakdown は AdamW::new の既定の補正あり）。補正の係数はホストで先に求めるので GPU 時間には影響しない。MLX 側（mlx-yardstick/c3_bench.py）は MLX の AdamW 既定（補正なし）。
-- ABBA の入れ替えは行っていない（round ごとに全モードを固定順で流した。stage2-strict-b は a・b の 2 run を並べて流した）。
+- ABBA の入れ替えは行っていない（round ごとに全モードを固定順で流した。stage2-strict-b は a・b の 2 run を並べて流した）。stage2-cur-dbhost だけは 3 モードの順を round ごとに入れ替えた（順は drive.log）。
 - ps ゲート: round の前後に、ほかのジョブが CPU を使っていないかを確かめる（窓 30 秒の平均 %CPU。計測用の cargo・rustc・python などの名前、または OS 配下でない 5% 以上、仮想マシンで停止）。post で停止した round は捨てて取り直す。
   ゲートの判定ログには他プロセス名が入るため置かない。gate-summary.txt には round ごとのラベル・時刻・load と合否、停止時の分類だけを残した。
   ゲートのスクリプト（drive.sh・c3-s2c-drive.sh が $GATE として呼ぶもの）も置かない。判定の規則は本節を正とする。
@@ -20,6 +20,7 @@ Metal の学習 1 step を完了待ち 1 回で流す試作の実測ログ（イ
 - stage2-strict-b/: s2_stage1_strict_b（r*.a.jsonl が周期・GPU 稼働、r*.b.jsonl が cb を分けた内訳）と verify.jsonl（全モードの CPU 参照との REQ-2 判定と、s2_cur との bit 比較）。
 - stage2-db-variants/: conv db の変種（nodb・db1・dbconc・dbhost・db1_pipe。s2c_r1〜5.jsonl）。xcheck.jsonl は strict との bit 比較（10 step の事前確認 run から xcheck 行だけ抜き出した。本計測の round とは別 run）。
 - mlx-yardstick/: MLX 0.32.2 の GPU 計測（5 run。a_gpu_step.jsonl は 6.58 ms、a_gpu_step_compile.jsonl は 5.19 ms）と、その計測スクリプト c3_bench.py。別の計測セッション（ps ゲート付き）の 2 回目の出力で、1 回目は 6.53・5.17 ms。
+- stage2-cur-dbhost/: s2_cur・s2_cur_dbhost・s2_stage1_strict_dbhost を同じ回に並べた計測（s2d_r1〜5.jsonl）。smoke.jsonl は 10 step の事前確認 run（CPU 参照との REQ-2 判定と、s2_cur との bit 比較を含む。本計測の round とは別 run）。c3-s2d-drive.sh・drive.log は実行ログ。round 1 の直前のゲートで Spotlight（OS 配下のため停止対象外）が動いていたことを gate-summary.txt に残した。aggregate.py の対象外で、値は 5 round の中央値を表 F に書いた。
 - aggregate.py・aggregate-output.txt: 表 F の値を生ログから再計算するスクリプトとその出力。
 
 置かなかったもの

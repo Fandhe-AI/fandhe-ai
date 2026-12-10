@@ -6,12 +6,12 @@
 
 - 仕組み: C3 バイト CNN の学習 1 step を、Metal で「コマンドバッファ（cb）1 個・完了待ち 1 回」にする。**Tape の意味（値はホスト・`Tape: Send`）を変えず、Tape の横に「再生計画」を置く**。最初の 1 step を今の eager で流し、その Tape のノード列（演算と形）から GPU の演算列を作り、2 step 目からはその列を encode して流す（CUDA Graphs・MLX の `mx.compile` と同じ発想。Metal には graph 相当の物がないため、毎 step 計画を encode し直す）。重み・Adam の m と v・中間値は計画が持つ GPU バッファに置き、今ホストで動く VJP と AdamW も GPU で動かす。
 - 根拠（§2。#895 調査の試作実測・Mac mini（Apple M4））:
-  - 1 step を 1 cb・待ち 1 回にすると、ホストの準備と encode は 1 step あたり 0.2〜0.7 ms に縮んだ。GPU 稼働が周期に占める割合は、先行投入する構成でほぼ 100%、先行投入しない GPU だけの構成で 90〜98%、conv db をホストで計算する構成（dbhost）で 81〜86%（§2.1）。
-  - ただし**conv db を GPU の本番縮約に置いた構成では、段 2 だけでは速くならない**。0.17.2 のカーネルのまま 1 cb にまとめた試作は add 28.31・fill 26.77 ms で、0.17.2 の eager（add 28.01・fill 27.72 ms）と同じ周期だった。主な原因は conv の bias 勾配（以下 conv db）を GPU の soft-f64 縮約（本番の `gemm_bias_grad_reduce_f32`）に置いたこと。1 チャネルを 1 スレッドが受け持って 8,640 行を逐次に足すため 1 dispatch に 128 スレッドしかなく、遅延で律速する。eager は conv db をホストの f64 で計算するので、この問題は出ない。段 2a と同じく conv db をホストに置いた段 2 単独（段 1 なし）の構成は測っていない（§9.2 の注）。
+  - 1 step を 1 cb・待ち 1 回にすると、ホストの準備と encode は 1 step あたり 0.2〜0.7 ms に縮んだ。GPU 稼働が周期に占める割合は、先行投入する構成でほぼ 100%、先行投入しない GPU だけの構成で 90〜98%、conv db をホストで計算する構成で 81〜92%（dbhost 81〜86%・s2_cur_dbhost 88〜92%。§2.1）。
+  - ただし**conv db を GPU の本番縮約に置いた構成では、段 2 だけでは速くならない**。0.17.2 のカーネルのまま 1 cb にまとめた試作は add 28.31・fill 26.77 ms で、0.17.2 の eager（add 28.01・fill 27.72 ms）と同じ周期だった。主な原因は conv の bias 勾配（以下 conv db）を GPU の soft-f64 縮約（本番の `gemm_bias_grad_reduce_f32`）に置いたこと。1 チャネルを 1 スレッドが受け持って 8,640 行を逐次に足すため 1 dispatch に 128 スレッドしかなく、遅延で律速する。eager は conv db をホストの f64 で計算するので、この問題は出ない。段 2a と同じく conv db だけをホストに置いた段 2 単独（段 1 なし。s2_cur_dbhost）は add 19.11・fill 17.86 ms で、0.17.2 の eager より約 9〜10 ms 速い（§2.1・§9.2 の注）。
   - **段 1（契約内のカーネル改善。別 issue）と段 2 を組み合わせ、conv db を 3 本 1 dispatch にまとめるかホストに置けば、M4 で add 約 10.4〜11.4 ms・fill 約 11.3〜12.0 ms**（0.17.2 の 2.3〜2.7 倍速）。これらの構成の勾配と更新後パラメータは試作のモード間で bit 一致し、CPU 参照との REQ-2 統一複合判定は全モードで fail 0。
   - **MLX との差は db を除いても 1.4〜1.5 倍残る**。MLX GPU（6.58 ms）に対し、db を 1 本化して先行投入した構成（db1_pipe）とホスト化した構成（dbhost）で 1.58〜1.72 倍、db を省いた上限でも 1.43〜1.52 倍。残りの候補は、dW の GEMM の simdgroup 化（契約内・推定 約 1 ms）、max とマスクの融合、embedding 逆伝播（試作で 1.43 ms）、結合順を変える dX・dW（契約の変更が要る。§11 の 9）。
 - 推奨の進め方（§9）:
-  1. 段 1 を段 2 より先に（または同時に）入れる。測った構成では段 2 の効果は段 1 と組み合わせて出た（db をホストに置いた段 2 単独は未実測）。
+  1. 段 1 と段 2 はどちらも単独で効くので、どちらを先に入れてもよい。conv db をホストに置いた段 2 単独で add 19.11・fill 17.86 ms、そこへ段 1 を足すと add 10.39・fill 11.29 ms（同じ回の実測）。
   2. **段 2a**: 公開しない内部実装（診断入口・既定 OFF）。CE（cross entropy）と conv db（と conv bias の AdamW）をホストに残し、待ちは 1 step 2 回。eager の Metal 経路と **end-to-end で bit 一致**させ、機構を最も強い判定で固める。conv db は最後の待ちの直後にホストで eager と同じ f64 逐次和で計算する（§6.1）。
   3. **段 2b**: CE も GPU に置いて 1 回待ちにする。CE の GPU 版はホストの CE と bit 一致しない（§6）ため、loss と勾配は REQ-2 統一複合判定、更新後パラメータは観測とする（`docs/compat-gpu-fit-entry-decision.md` §13 決定 11 の型を新経路へ広げる。**所有者承認が要る**）。
   4. **公開入口の形は段 2a の実測後に決める**（§5）。記録（トレース）を利用者向け入口にすると区分 C に当たり spec 改定が要る見込みで、構造を受け取る入口にすると #4702 の案 D と同じ論点になる。
@@ -22,7 +22,7 @@
 ## 1. 位置づけ・境界
 
 - 主題: C3（Embedding(257,64) → conv1d 64→128 の k=3/5/7 を 3 本並列・padding k//2 → relu → マスク〈add で `PAD_NEG` を足すか masked_fill〉→ 時間軸 max → concat 384 → dropout 0.3 → Linear 384→9 → cross entropy）。AdamW lr 1e-3・weight decay 1e-4。batch 64・T=135、エポック末の端数バッチ 53。
-- 段 1（契約内のカーネル改善。§2.1 の表 D）は別 issue で、本書は扱わない。段 1 と段 2 は独立に入れられるが、試作では conv db を GPU の本番縮約に置いた段 2 単独の効果は出ず、組み合わせで出た（§2.2）。段 1 のうち「逆伝播で順伝播の col を使い回す」は、順伝播から逆伝播まで col をデバイスに持つ仕組みが要り、段 2 の常駐と組み合わせるのが自然である。
+- 段 1（契約内のカーネル改善。§2.1 の表 D）は別 issue で、本書は扱わない。段 1 と段 2 は独立に入れられる。試作では、段 2 単独の効果は conv db をホストに置いたときに出た（add 28.31 → 19.11 ms）。conv db を GPU の本番縮約に置いた段 2 単独では出なかった（§2.2）。段 1 のうち「逆伝播で順伝播の col を使い回す」は、順伝播から逆伝播まで col をデバイスに持つ仕組みが要り、段 2 の常駐と組み合わせるのが自然である。
 - **C2 の扱い**: `docs/perf/train-c3-step-breakdown.md:1112`（§24.7 の B 行）は「C2 は #4974 で見送り。再提案はしない」とする。本書は C2（完了待ちを cb ごとに残したまま VJP を GPU へ移す案）を再提案しない。本書の VJP の GPU 化は、1 回待ちを成り立たせる前提条件として含む。この区別を認めるかは §11 の 3 で所有者が決める。
 - 見送りの理由の記録は、A・B・C が §24.7 と #5003 本文の「所有者判断（2026-12-09）」、C2 が #4974 のコメント（見込みが小さく推定、`BackendOps` 拡張・先読み・実機 A/B が要る）だけである。本書はそれ以上の理由を補わない。
 - 実機ホスト名は書かず「Mac mini（Apple M4）」と表す。
@@ -31,7 +31,7 @@
 
 ### 2.1 #895 調査の試作実測（Mac mini（Apple M4）・macOS 27.0.1・2026-12-10）
 
-**試作の値**である。試作は C3 の 1 step を本番の encode-only 部品と試作カーネルで組んだもので、試作のコードは `e83e85cf4`（`crates/backend-metal/src/proto_c3_stage2.rs`。ログのディレクトリごとに測ったコミットは `RULE.txt`）で、push もマージもしない。値は baseline にしない。表 F と MLX の値の生ログは `docs/perf/logs/metal-train-step-single-wait-5045/`（条件は同 `RULE.txt`）に置いた。試作の AdamW は bias 補正なし（`RULE.txt`）。表 A のうち fandhe 0.17.2 の Metal・CPU と MLX の CPU の値は、このログに含めていない。
+**試作の値**である。試作は C3 の 1 step を本番の encode-only 部品と試作カーネルで組んだもので、試作のコードは `5d1ca6d10`（系列の最新。`crates/backend-metal/src/proto_c3_stage2.rs`。ログのディレクトリごとに測ったコミットは `RULE.txt`）で、push もマージもしない。値は baseline にしない。表 F と MLX の値の生ログは `docs/perf/logs/metal-train-step-single-wait-5045/`（条件は同 `RULE.txt`）に置いた。試作の AdamW は bias 補正なし（`RULE.txt`）。表 A のうち fandhe 0.17.2 の Metal・CPU と MLX の CPU の値は、このログに含めていない。
 
 表 A: 1 step（5 round の中央値・ms）
 
@@ -76,11 +76,12 @@
 
 表 F: 段 2 の試作（1 step は 1 cb・待ち 1 回。5 round の中央値・warmup 10・計測 60 step・ms）
 
-条件: VJP・CE・AdamW はすべて GPU で動かす（dbhost の conv db と conv bias の AdamW を除く）。モデル全体を `[C, B·T]` 配置で回す。
+条件: VJP・CE・AdamW はすべて GPU で動かす（dbhost と s2_cur_dbhost の conv db と conv bias の AdamW を除く）。s2_cur_dbhost は別の回に s2_cur・dbhost と並べて測った（`stage2-cur-dbhost/`。その回の s2_cur・dbhost は下表の値と 0.02 ms 以内で一致）。モデル全体を `[C, B·T]` 配置で回す。
 
 | モード | 中身 | add 周期（GPU 稼働） | fill 周期（GPU 稼働） | 勾配・更新後パラメータ |
 | --- | --- | --- | --- | --- |
 | s2_cur | 0.17.2 のカーネルのまま 1 cb にまとめたもの | 28.31（27.73） | 26.77（25.83） | strict と bit 一致 |
+| s2_cur_dbhost | s2_cur の conv db だけを dbhost と同じ方法でホストに置く（conv bias の AdamW もホスト。ホストの db 0.91 ms・直列） | 19.11（17.61） | 17.86（15.73） | s2_cur・dbhost と bit 一致（10 step の事前確認 run） |
 | s2_stage1_strict | 段 1 のカーネル（simdgroup の GEMM・32bit 添字・soft-f64 の col2im）を入れ、逆伝播で順伝播の col を使い回す | 15.06〜15.09（14.50） | 15.61（14.64） | 基準 |
 | s2_stage1_strict_b | strict の順伝播を implicit GEMM（im2col を作らない）にしたもの | 15.94 | 16.50 | strict と bit 一致 |
 | s2_stage1_strict_db1 | strict の conv db を 3 本 1 dispatch（384 スレッド）にまとめる | 11.44（10.87） | 11.97（11.01） | strict と bit 一致 |
@@ -94,23 +95,23 @@
 - bit 一致は add と fill の両方で、M4 で観測した結果である（構成から保証されるものではなく、別の機種・OS・shader コンパイラで同じとは限らない）。s2_cur と strict は勾配・更新後パラメータ・各 conv の dX まで bit 一致し、strict の soft-f64 col2im は本番と同値を出す。
 - CPU 参照との verify（REQ-2 統一複合判定）は全モードで fail 0。db1・dbconc・dbhost・db1_pipe は strict との相互照合（xcheck）でも bit 一致。
 - dbconc は db が他の仕事と重ならなかった。db1 の db の GPU 時間は 2.0 ms。
-- 以前の見込み（段 2 単独で −8〜10 ms、VJP の GPU 化で 0.5〜1 ms）は外れた。s2_cur は 0.17.2 の eager から改善しなかった。
-- ホストの準備と encode は 1 step あたり 0.2〜0.7 ms（add 0.24〜0.29・fill 0.56〜0.73 ms）。GPU 稼働が周期に占める割合（各 run の `gpu_busy_median_over_period_median` の中央値）は、先行投入する s2_stage1_pipe・db1_pipe でほぼ 100%、先行投入しない GPU だけの構成（s2_cur・strict・strict_b・stage1・nodb・db1）で 90〜98%、ホストで conv db を計算する dbhost で 81〜86%（ホストの db 0.94 ms の間は GPU が空く）、dbconc で 76〜78%。
+- 以前の見込みのうち段 2 単独の −8〜10 ms は、conv db を本番の GPU 縮約に置いた s2_cur では外れた（0.17.2 の eager から改善しなかった）。conv db をホストに置いた s2_cur_dbhost では eager より add −8.90・fill −9.86 ms で、見込みの範囲に入った。VJP の GPU 化の 0.5〜1 ms は分けて測っていない。
+- ホストの準備と encode は 1 step あたり 0.2〜0.7 ms（add 0.24〜0.29・fill 0.56〜0.73 ms）。GPU 稼働が周期に占める割合（各 run の `gpu_busy_median_over_period_median` の中央値）は、先行投入する s2_stage1_pipe・db1_pipe でほぼ 100%、先行投入しない GPU だけの構成（s2_cur・strict・strict_b・stage1・nodb・db1）で 90〜98%、ホストで conv db を計算する dbhost で 81〜86%・s2_cur_dbhost で 88〜92%（ホストの db 0.91〜0.94 ms の間は GPU が空く）、dbconc で 76〜78%。
 
 ### 2.2 実測から読めること（差し引きのうち別計測どうしのものは推定）
 
 - **待ちの回数だけの効果**: 14 回 → 1 回で 2.94 ms（表 C）。1 回あたり約 0.23 ms で、表 B の cb 1 個あたりの空き（約 0.27 ms）と同じ桁。
 - **ホスト側の空きは消える**: 0.17.2 の「step − GPU 稼働」は add 28.01 − 17.41 = 10.6 ms（wall の step と trace の GPU 稼働という別計測の差し引き。trace の観測負荷〈§23.7 で +3.0〜3.8%〉を含む）。表 F ではホストは 0.3〜0.7 ms に縮んだ。
-- **conv db を GPU の本番縮約に置くと、段 2 単独では速くならない**: その代わり GPU の仕事が増えた（0.17.2 の trace 17.41 → s2_cur の 27.73 ms。これも別計測の比較）。主因は conv db。nodb との差から見た実コストは 5.63 ms（strict 15.06 − nodb 9.43）で、s2_cur では転置を含め 12 ms 前後かかっていた（cb を分けた内訳による目安）。§24.6 の候補 A は「待ち中の空き」だけで下限 5.1〜5.2 ms と見積もっていた（`docs/perf/train-c3-step-breakdown.md:1096`）。試作では空きがほぼ消えたが、GPU へ移した仕事が同じくらい増えて相殺された。
+- **conv db を GPU の本番縮約に置くと、段 2 単独では速くならない**: その代わり GPU の仕事が増えた（0.17.2 の trace 17.41 → s2_cur の 27.73 ms。これも別計測の比較）。主因は conv db。nodb との差から見た実コストは 5.63 ms（strict 15.06 − nodb 9.43）で、s2_cur では転置を含め 12 ms 前後かかっていた（cb を分けた内訳による目安）。§24.6 の候補 A は「待ち中の空き」だけで下限 5.1〜5.2 ms と見積もっていた（`docs/perf/train-c3-step-breakdown.md:1096`）。試作では空きがほぼ消えたが、GPU へ移した仕事が同じくらい増えて相殺された。conv db だけをホストに戻すと（s2_cur_dbhost）GPU 稼働は add 27.75 → 17.61 ms（同じ回の値）に減り、周期は add 19.11・fill 17.86 ms になった（§9.2 の概算 約 17 ms に近い）。
 - **conv db の扱いで 1〜5 ms 変わる**（§6.1）: 3 本 1 dispatch にまとめると GPU 時間は約 2.0 ms で、bit 一致のまま 3.6 ms 縮む。2 本目の queue による並行は重ならず、db1 より 0.3 ms 遅い。ホストで計算すると GPU は nodb と同等になり、ホストに 0.94 ms が直列にかかる。
-- **s2_cur → strict の差（add −13.25・fill −11.16 ms）は段 1 だけの効果ではない**: 段 1 のカーネルと col の使い回しに加え、conv db の費用の減少（転置込み 12 ms 前後の目安 → 5.63 ms）が入る。db を除いて比べると、s2_cur − 12 ≈ 16.3 ms と nodb 9.43 ms の差は約 6.9 ms で、表 D の和（7.3 ms。col の使い回しを除く）と同じ桁（推定。12 ms は cb を分けた別計測の目安）。項目ごとの分解はしていない。
+- **s2_cur → strict の差（add −13.25・fill −11.16 ms）は段 1 だけの効果ではない**: 段 1 のカーネルと col の使い回しに加え、conv db の費用の減少（転置込み 12 ms 前後の目安 → 5.63 ms）が入る。db を除いて比べると、s2_cur − 12 ≈ 16.3 ms と nodb 9.43 ms の差は約 6.9 ms で、表 D の和（7.3 ms。col の使い回しを除く）と同じ桁（推定。12 ms は cb を分けた別計測の目安）。項目ごとの分解はしていない。同じ回に測った s2_cur_dbhost と s2_stage1_strict_dbhost（db はどちらもホスト）の差は add 8.72・fill 6.57 ms（GPU 稼働 8.73・6.57 ms）で、これが db を除いた段 1 の効果（col の使い回しを含む・`[C, B·T]` 配置）の実測である。
 - **MLX との比**: db1_pipe と dbhost は MLX GPU（6.58 ms）の 1.58〜1.72 倍、nodb でも 1.43〜1.52 倍。
 
 ### 2.3 見送った候補との違い（何が新しく分かったか）
 
 | 候補 | 見送り時の見込み・理由（記録にある範囲） | 本書との違い |
 | --- | --- | --- |
-| A（常駐チェーンへ寄せる。§24.6） | 下限 5.1〜5.2／7.2〜7.4 ms。`Sequential` のノード拡張・並列分岐の表現・公開入口が要る（§24.7） | 1 回待ちでホスト側の空きはほぼ消えると実測で分かった（§2.2）。ただし conv db を GPU の本番縮約に置いた段 2 単独では GPU の仕事が増えて相殺され、効果は段 1 と組み合わせて出た。計画を `Sequential` の層列ではなく Tape の記録から作るため、並列分岐と `cat` をそのまま表せる |
+| A（常駐チェーンへ寄せる。§24.6） | 下限 5.1〜5.2／7.2〜7.4 ms。`Sequential` のノード拡張・並列分岐の表現・公開入口が要る（§24.7） | 1 回待ちでホスト側の空きはほぼ消えると実測で分かった（§2.2）。conv db を GPU の本番縮約に置いた段 2 単独では GPU の仕事が増えて相殺されたが、conv db をホストに置けば段 2 単独でも add 19.11・fill 17.86 ms に縮んだ。計画を `Sequential` の層列ではなく Tape の記録から作るため、並列分岐と `cat` をそのまま表せる |
 | B（Tape の逆伝播を encode-only に） | `TapeNode.value`・勾配・全 VJP の型と `Tape: Send` に波及（§24.7） | Tape を変えない。デバイス値は計画が持ち、`TapeNode` に入らない（§4.2） |
 | C（`addCompletedHandler`） | block FFI の `unsafe`・`block2` の直接依存（deps-policy の承認）が要る（§24.7） | 完了ハンドラを使わない。`waitUntilCompleted` 1 回で足りる（§8） |
 | C2（#4973。VJP の GPU 融合） | 見込み add −0.2〜＋1.3・fill ＋0.7〜＋2.9 ms（step の −0.6〜＋8%。推定）。ホストが 1 個ごとに完了を待つため「置き換わるだけ」（`docs/autodiff-metal-vjp-gpu-fusion-decision.md` §6.2）。#4974 で見送り | 待ちを 1 回にした上で VJP を GPU に置く。VJP の GPU 化そのものの節約ではなく、1 回待ちの前提として要る |
@@ -278,7 +279,7 @@
 | 2c | 公開入口（P1 か P2） | — | — | — | `api_surface.rs` の正ガード・doctest |
 | 3 | 先行投入（深さ 2。conv db は 2b′ が前提） | 1（1 step 遅れ） | 2b と同じ | db1_pipe の実測 add 10.88・fill 11.13 | 同上 |
 
-- 段 2 だけ（段 1 なし）は s2_cur の add 28.31・fill 26.77 ms で、0.17.2 の eager と変わらない（conv db を本番の GPU 縮約に置いた場合）。段 2 単独で conv db をホストに置いた構成は測っていない。概算は s2_cur − db（転置込み 12 ms 前後）＋ ホストの db 0.94 ≈ 17 ms（推定。12 ms は cb を分けた別計測の目安）。s2_cur に dbhost を足した 1 モードを測れば、段 1 と段 2 の順序の判断が決まる。
+- 段 2 だけ（段 1 なし）は、conv db を本番の GPU 縮約に置くと s2_cur の add 28.31・fill 26.77 ms で、0.17.2 の eager と変わらない。conv db をホストに置くと（s2_cur_dbhost。段 2a と同じ置き方）add 19.11・fill 17.86 ms で、eager より約 9〜10 ms 速い（事前の概算は約 17 ms）。段 1 を足した dbhost との差（add 8.72・fill 6.57 ms）が段 1 の効果で、段 1 と段 2 はどちらを先に入れても効く。
 - 段 3 の要点: step i を commit したまま、ホストが step i+1 の入力を作り encode して commit し、その後で step i を待つ。
   - 入力の書き込み: `upload_into` は書き込み前に全バッチを待つ（`memory.rs:480`）ため使えない。入力は step ごとに新しいバッファ（プールから。D2 と同じく待たない見込み。`train-c3-step-breakdown.md` §25）か、実行中でないことを確かめた二重化バッファへ書く。
   - 待ち: `synchronize` は commit 済みの全バッチを待つため、「指定した cb までを待つ」内部 API が要る（既存の `waitUntilCompleted` の呼び方の変更で、新しい種類の `unsafe` は要らない見込み）。
@@ -302,7 +303,7 @@
 | --- | --- | --- | --- | --- |
 | 1 | 内部に留めた記録と再生の区分 | (a) 区分 B（B-5・B-6）の延長 (b) 区分 C（トレース再コンパイル・guard 再コンパイル）に当たる | (a)。演算の並べ替え・融合の作り直し・コード生成をせず、利用者向けの入口も作らない。ただし初回の記録・構造キーの照合・形ごとの別計画は区分 C の列挙に近く、本書だけでは確定できない | (b) とみなし実装しない |
 | 2 | 試作の実測が B-6 の着手条件「新規の測定根拠」（#1690・#1912 REJECT の後）にあたるか | (a) あたる (b) あたらない（段 2a の実装をリポジトリ内で測って記録してから判断） | (b)。試作のコードはリポジトリ外（push もマージもしない）で、値は baseline にしないため、同じ手順の実測を記録に残してから判断するのが安全 | (b) |
-| 3 | VJP の GPU 化を含む段 2 に着手するか（§24.7 の「C2 は再提案しない」との関係） | (a) 段 1 と組み合わせて段 2a に着手 (b) 段 1 の結果を見てから (c) 見送る | (a)。段 1＋段 2 で add 28.01 → 10.4〜11.4 ms（試作実測）。conv db を GPU の本番縮約に置いた段 2 単独では速くならなかったため段 1 と組で進める（db をホストに置いた段 2 単独は未実測）。VJP の GPU 化は 1 回待ちの前提で、C2 の再提案ではない | 着手しない |
+| 3 | VJP の GPU 化を含む段 2 に着手するか（§24.7 の「C2 は再提案しない」との関係） | (a) 段 1 と組み合わせて段 2a に着手 (b) 段 1 の結果を見てから (c) 見送る | (a)。段 1＋段 2 で add 28.01 → 10.4〜11.4 ms（試作実測）。段 2a と同じく conv db をホストに置けば段 2 単独でも add 19.11・fill 17.86 ms（試作実測）で、段 1 の完了を待たずに着手できる。VJP の GPU 化は 1 回待ちの前提で、C2 の再提案ではない | 着手しない |
 | 4 | 記録の単位 | (a) Tape のノード列から下ろす (b) バックエンド呼び出しを記録 | (a)。ホストで動く演算は (b) では記録できない | (a) で設計を進めるが実装しない |
 | 5 | 置き場所 | (a) autodiff 内部・tensor-core の追加のみ・backend-metal (b) backend-metal に閉じる | (a)。Tape の知識は autodiff にあり、ループを常駐チェーンと同じくバックエンド非依存にできる | 同上 |
 | 6 | 公開入口 | P0／P1／P2（P3 は不成立）。§5 | 当面 P0。段 2a の実測後に P1（spec 改定）か P2（#4702 の案 D と一緒に判断）を選ぶ | P0 のまま |
@@ -339,10 +340,10 @@
 
 ## 14. 確かめられなかった点
 
-- 数値は試作（`e83e85cf4`・マージしない）の実測と、その生ログ（`docs/perf/logs/metal-train-step-single-wait-5045/`）による。試作のコードは本書の記述と突き合わせていない。
+- 数値は試作（`e83e85cf4`・`5d1ca6d10`・マージしない）の実測と、その生ログ（`docs/perf/logs/metal-train-step-single-wait-5045/`）による。試作のコードは本書の記述と突き合わせていない。
 - 試作は CE を GPU に置いており、段 2a（CE をホストに残す 2 回待ち）は測っていない。試作と eager の Tape 経路の bit 比較もしていない（確かめたのは試作のモード間の bit 一致と、CPU 参照との REQ-2 だけ）。
 - 試作は `[C, B·T]` 配置で回した。Tape の配置のまま下ろす場合の並べ替えの費用と、段 1 単独（eager）の効果は測っていない。
-- s2_cur の conv db の「転置を含め 12 ms 前後」は cb を分けた内訳による目安で、表 F と同じ計測ではない。表 D の項目ごとの見込みと、s2_cur → strict の差の対応も分解していない。段 2 単独で conv db をホストに置いた構成（§9.2 の約 17 ms は推定）も測っていない。
+- s2_cur の conv db の「転置を含め 12 ms 前後」は cb を分けた内訳による目安で、表 F と同じ計測ではない。表 D の項目ごとの見込みと、s2_cur → strict の差の対応も分解していない。s2_cur_dbhost の bit 一致は 10 step の事前確認 run で確かめたもので、60 step の本計測では bit 比較を走らせていない。
 - eager の linear の dX・dW と conv の dW・dX が、再生で使う常駐部品と同じカーネル・同じ順かは、コードを全部は追っていない（要確認）。
 - `relu_backward_mask_device` が `[B,C,T]` を受けられるか、amax の `g/k` の GPU とホストの bit 一致は未確認（試作の fill は CPU 参照との REQ-2 だけ確かめた）。
 - 0 行目（詰め物 id 0）の勾配が非 0 になること（§3）はコードの読みだけで、実測していない。`zero_row0` を計画に入れる設計はこの読みに拠る。
