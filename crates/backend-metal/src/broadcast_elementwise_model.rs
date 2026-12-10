@@ -224,6 +224,70 @@ mod tests {
         assert!(plan_broadcast_binary(&[], &[]).is_none());
     }
 
+    /// `numel` が `u32` に収まらない形は計画が拒否する（MSL `EW_BCAST_BODY` の 32bit 分解の前提）。
+    #[test]
+    fn rejects_numel_over_u32() {
+        assert!(plan_broadcast_binary(&[65536, 65536], &[1]).is_none());
+        assert!(plan_broadcast_binary(&[1], &[65536, 65536]).is_none());
+        assert!(plan_broadcast_binary(&[1usize << 32], &[1]).is_none());
+        assert!(plan_broadcast_binary(&[1usize << 33, 1], &[1, 2]).is_none());
+        // numel が u32::MAX ちょうど（65535 * 65537）は受理される。
+        let p = plan_broadcast_binary(&[65535, 65537], &[1]).expect("plan");
+        assert_eq!(p.numel(), u32::MAX as usize);
+    }
+
+    /// カーネルの 32bit 分解（`u32` の divmod）が 64bit 分解と全 idx で同じ添字を返し、
+    /// 添字が入力長未満に収まる。計画後の rank 1〜8 をすべて通ることも確かめる。
+    #[test]
+    fn u32_decomposition_matches_u64() {
+        let cases: [(&[usize], &[usize]); 15] = [
+            (&[64, 128, 135], &[64, 1, 135]),
+            (&[3, 4, 5, 6], &[4, 1, 6]),
+            (&[2, 1, 3, 1, 2, 1, 3, 2], &[1, 5, 1, 4, 1, 3, 1, 1]),
+            (&[7, 5], &[7, 1]),
+            (&[1], &[1, 1]),
+            (&[1, 9], &[9]),
+            (&[5, 1], &[1, 9]),
+            (&[2, 3, 4], &[3, 1]),
+            // rank 1（同形・片側スカラ）
+            (&[5], &[5]),
+            (&[5], &[1]),
+            // rank 5〜7（大きさ 1 の軸を交互に挟み、隣接軸が畳まれない形）
+            (&[2, 3, 4, 5, 6], &[1, 3, 1, 5, 1]),
+            (&[2, 3, 2, 3, 2, 3], &[1, 3, 1, 3, 1, 3]),
+            (&[2, 3, 2, 3, 2, 3, 2], &[1, 3, 1, 3, 1, 3, 1]),
+            (&[3, 2, 3, 2, 3], &[3, 1, 3, 1, 3]),
+            (&[1, 7], &[7, 1]),
+        ];
+        let mut seen = [false; BCAST_MAX_RANK + 1];
+        for (a, b) in cases {
+            let p = plan_broadcast_binary(a, b).expect("plan");
+            seen[p.rank()] = true;
+            for idx in 0..p.numel() {
+                let (mut r32, mut r64) = (idx as u32, idx as u64);
+                let (mut a32, mut b32) = (0u64, 0u64);
+                let (mut a64, mut b64) = (0u64, 0u64);
+                for d in (0..p.rank()).rev() {
+                    let s32 = p.out_shape()[d];
+                    let c32 = r32 % s32;
+                    r32 /= s32;
+                    a32 += u64::from(c32) * u64::from(p.a_strides()[d]);
+                    b32 += u64::from(c32) * u64::from(p.b_strides()[d]);
+                    let s64 = u64::from(p.out_shape()[d]);
+                    let c64 = r64 % s64;
+                    r64 /= s64;
+                    a64 += c64 * u64::from(p.a_strides()[d]);
+                    b64 += c64 * u64::from(p.b_strides()[d]);
+                }
+                assert_eq!((a32, b32), (a64, b64), "a={a:?} b={b:?} idx={idx}");
+                assert!(a32 < p.a_len() as u64 && b32 < p.b_len() as u64);
+            }
+        }
+        for (rank, hit) in seen.iter().enumerate().skip(1) {
+            assert!(hit, "計画後の rank {rank} のケースがない");
+        }
+    }
+
     #[test]
     fn rejects_len_mismatch() {
         let plan = plan_broadcast_binary(&[2, 3], &[3]).unwrap();

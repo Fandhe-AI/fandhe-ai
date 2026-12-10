@@ -67,13 +67,16 @@ kernel void ew_mul_f32(
 // broadcast 付き二項演算。`rank` は 1..=8、`shape`／`a_st`／`b_st` は先頭 `rank`
 // 要素が有効（ホスト側が検証済みの計画のみ渡し、読み出し位置は元バッファ長に収まる）。
 // 手動境界チェックは `idx < numel`（REQ-8）。
+// 分解（`rem`・`s`・`c`）は `uint` で足りる: 計画（`plan_broadcast_binary`）が
+// `numel <= u32::MAX`・各軸 `u32` を保証し、収まらない形は計画が `None` を返す。
+// 添字の積と和は `ulong` のまま残す。
 #define EW_BCAST_BODY(OP)                                              \
     if (idx < numel) {                                                 \
-        ulong rem = (ulong)idx;                                        \
+        uint rem = idx;                                                \
         ulong ai = 0, bi = 0;                                          \
         for (uint d = rank; d > 0u; --d) {                             \
-            ulong s = (ulong)shape[d - 1u];                            \
-            ulong c = rem % s;                                         \
+            uint s = shape[d - 1u];                                    \
+            uint c = rem % s;                                          \
             rem /= s;                                                  \
             ai += c * (ulong)a_st[d - 1u];                             \
             bi += c * (ulong)b_st[d - 1u];                             \
