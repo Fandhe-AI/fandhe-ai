@@ -862,15 +862,25 @@ mod index32_tests {
         }
     }
 
+    /// 積（`dims_in`／`dims_col`）と要素数の一致は保ったまま、整合条件を 1 つだけ崩す変異。
+    /// 整合の検査だけで `I64` になることを確かめる（3 条件のどれを消しても落ちる）。
     #[test]
     fn inconsistent_dims_fall_back_to_i64() {
         type Mut = fn(&mut Im2colDims);
-        let muts: [(&str, Mut); 5] = [
-            ("p", |d| d.p += 1),
-            ("k_g", |d| d.k_g += 1),
-            ("cin", |d| d.cin += 1),
-            ("numel+1", |d| d.numel += 1),
-            ("numel-1", |d| d.numel -= 1),
+        let muts: [(&str, Mut); 3] = [
+            // `p == h_out * w_out` だけを崩す（`p` は不変）。
+            ("h_out*=2", |d| d.h_out *= 2),
+            // `k_g == cin_g * kh * kw` だけを崩す（`k_g`・`cin_g`・`cin` は不変）。
+            ("kh*=2", |d| d.kh *= 2),
+            // `cin == groups * cin_g` だけを崩す。`n_batch * cin` と
+            // `n_batch * groups` を保ち、`cin_g * kh` で `k_g` も保つ。
+            ("cin=2x,groups=2x,cin_g=1/2,n=1/2,kh=2x", |d| {
+                d.cin *= 2;
+                d.groups *= 2;
+                d.cin_g /= 2;
+                d.n_batch /= 2;
+                d.kh *= 2;
+            }),
         ];
         for kind in KINDS {
             for (name, m) in muts {
@@ -882,10 +892,26 @@ mod index32_tests {
                     "{kind:?} 変異前"
                 );
                 m(&mut d);
+                // 変異後も積・要素数・`numel` は不変（整合の検査だけで落ちる）。
+                assert_eq!(numels(&d), (i, c), "{kind:?} {name}: 積が変わった");
+                assert!(fits(&d), "{kind:?} {name}: 範囲検査で落ちる変異は不可");
                 assert_eq!(
                     select_im2col_index_width(&d, kind, i, c, false),
                     Im2colIndexWidth::I64,
                     "{kind:?} {name}"
+                );
+            }
+        }
+        // `numel` だけを崩す変異（グリッド不一致）。
+        for kind in KINDS {
+            for delta in [1i64, -1] {
+                let mut d = dims_for(kind);
+                let (i, c) = numels(&d);
+                d.numel = (i64::from(d.numel) + delta) as u32;
+                assert_eq!(
+                    select_im2col_index_width(&d, kind, i, c, false),
+                    Im2colIndexWidth::I64,
+                    "{kind:?} numel{delta:+}"
                 );
             }
         }

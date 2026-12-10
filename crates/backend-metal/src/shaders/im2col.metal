@@ -41,7 +41,7 @@
 //
 // `gid` が `dims.numel` 未満かを本体の先頭で検査する。添字演算は符号付き
 // （座標 `oh*sh + kh*dh - ph` が負になりうるため `ulong` は使わない）。
-// 型は既定 `long`。`crate::im2col_model::im2col_index_fits_i32` が真の形だけ
+// 型は既定 `long`。`crate::im2col_model::select_im2col_index_width` が 32bit を選んだ形だけ
 // `_i32` 入口（`int`）を使う。
 
 #include <metal_stdlib>

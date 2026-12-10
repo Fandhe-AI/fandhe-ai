@@ -206,6 +206,8 @@ impl MetalIm2col {
     /// - 前提: `dims` は `derive_im2col_dims` が返す整合した値。添字幅は `dims` と `input`／`out` の
     ///   要素数（`out` は `dims.numel` 個ぶんを論理長とみなす）が整合し 32bit に収まるときだけ 32bit、
     ///   それ以外は 64bit（`Err` にはしない）
+    /// - 添字幅の選択は範囲外アクセスの防止ではない。防止はバッファ長の検査と、`derive_im2col_dims` が
+    ///   返す整合した `dims` という前提が担う。`dims` が整合しないときは 64bit で進め、`Err` にはしない
     /// - 境界: `dims.numel == 0` は何も積まず `Ok`。`dims` の導出元
     ///   （`conv_forward_model::plan_conv2d_forward_device`）に加え、ここでも `input`／`out` の長さを
     ///   独立に検査する（多層防御。カーネル側の `gid >= numel` ガードは維持）
@@ -275,6 +277,8 @@ impl MetalIm2col {
     /// - 前提: `dims` は `derive_im2col_dims` が返す整合した値。添字幅は `dims` と `d_col`（`dims` から導いた
     ///   col 要素数ぶんを論理長とみなす）・`out` の要素数が整合し 32bit に収まるときだけ 32bit、それ以外は
     ///   64bit（`Err` にはしない）
+    /// - 添字幅の選択は範囲外アクセスの防止ではない。防止はバッファ長の検査と、`derive_im2col_dims` が
+    ///   返す整合した `dims` という前提が担う。`dims` が整合しないときは 64bit で進め、`Err` にはしない
     /// - 境界: `dims.numel == 0` は何も積まず `Ok`。`d_col`・`out` の長さを `dims` から独立に検査する
     ///   （多層防御。カーネル側の `gid >= numel` ガードは維持）
     pub(crate) fn encode_col2im_resident_tracked(
