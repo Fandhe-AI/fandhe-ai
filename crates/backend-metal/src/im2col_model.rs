@@ -499,6 +499,465 @@ pub fn col2im_soft_f64(d_col: &[f32], dims: &Im2colDims) -> Result<Vec<f32>, Im2
     Ok(out)
 }
 
+/// 添字演算の型幅（`im2col.metal` の `_i32` 入口か `long` 入口か）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Im2colIndexWidth {
+    /// 32bit 添字（`im2col_f32_i32`／`col2im_f32_i32`）。
+    I32,
+    /// 64bit 添字（既定の `im2col_f32`／`col2im_f32`）。
+    I64,
+}
+
+/// 起動の向き。`dims.numel`（起動グリッド）が col（im2col）か入力（col2im）かを決める。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Im2colKind {
+    /// im2col（`dims.numel` は col の要素数）。
+    Im2col,
+    /// col2im（`dims.numel` は入力の要素数）。
+    Col2im,
+}
+
+/// `dims` が `derive_im2col_dims` の返す形（各導出値が積と一致）で、要素数も一致するか。
+/// - `in_numel`／`col_numel` は encode に渡る入力・col の要素数（`dims` から導いた値と一致が必要）
+fn dims_consistent(dims: &Im2colDims, kind: Im2colKind, in_numel: usize, col_numel: usize) -> bool {
+    let f = |v: u32| u128::from(v);
+    let dims_in = f(dims.n_batch) * f(dims.cin) * f(dims.h_in) * f(dims.w_in);
+    let dims_col = f(dims.n_batch) * f(dims.groups) * f(dims.k_g) * f(dims.p);
+    let grid = match kind {
+        Im2colKind::Im2col => dims_col,
+        Im2colKind::Col2im => dims_in,
+    };
+    f(dims.p) == f(dims.h_out) * f(dims.w_out)
+        && f(dims.k_g) == f(dims.cin_g) * f(dims.kh) * f(dims.kw)
+        && f(dims.cin) == f(dims.groups) * f(dims.cin_g)
+        && f(dims.numel) == grid
+        && in_numel as u128 == dims_in
+        && col_numel as u128 == dims_col
+}
+
+/// `limit`（`i32::MAX` に丸める）を上限に、添字・座標の中間値がすべて収まるか。
+/// - 検査対象: `Im2colDims` の全フィールド・入力／col の要素数（引数と `dims` 由来の両方）・
+///   座標計算の最大到達値（`o*s + k*d`・`i + p + k*d`）。MSL の符号付き 32bit 演算が
+///   あふれない根拠はこの式の範囲
+/// - 積はすべて `u128` で計算し、あふれで偽の真を返さない
+fn range_fits(dims: &Im2colDims, in_numel: usize, col_numel: usize, limit: u64) -> bool {
+    let f = |v: u32| u128::from(v);
+    let lim = u128::from(limit.min(i32::MAX as u64));
+    let fields = [
+        dims.n_batch,
+        dims.cin,
+        dims.groups,
+        dims.cin_g,
+        dims.h_in,
+        dims.w_in,
+        dims.h_out,
+        dims.w_out,
+        dims.kh,
+        dims.kw,
+        dims.sh,
+        dims.sw,
+        dims.ph,
+        dims.pw,
+        dims.dh,
+        dims.dw,
+        dims.k_g,
+        dims.p,
+        dims.numel,
+    ];
+    if fields.iter().any(|&v| f(v) > lim) {
+        return false;
+    }
+    let dims_in = f(dims.n_batch) * f(dims.cin) * f(dims.h_in) * f(dims.w_in);
+    let dims_col = f(dims.n_batch) * f(dims.groups) * f(dims.k_g) * f(dims.p);
+    if [in_numel as u128, col_numel as u128, dims_in, dims_col]
+        .iter()
+        .any(|&v| v > lim)
+    {
+        return false;
+    }
+    let reach = |o: u32, s: u32, k: u32, d: u32, p: u32, i: u32| -> u128 {
+        let a = f(o) * f(s) + f(k) * f(d);
+        let b = f(i) + f(p) + f(k) * f(d);
+        a.max(b)
+    };
+    reach(dims.h_out, dims.sh, dims.kh, dims.dh, dims.ph, dims.h_in) <= lim
+        && reach(dims.w_out, dims.sw, dims.kw, dims.dw, dims.pw, dims.w_in) <= lim
+}
+
+/// 入口の選択。32bit は「`dims` が整合し、全中間値が `i32::MAX` 以下」のときだけ。
+/// - 前提: `dims` は `derive_im2col_dims` の返り値。`in_numel`／`col_numel` は encode に渡る
+///   バッファの論理要素数（長さが `>=` で足りる scratch は `dims` から導いた値を渡す）
+/// - 戻り値: 整合しない `dims`・要素数の不一致・`force_i64`・収まらない形はすべて `I64`
+pub fn select_im2col_index_width(
+    dims: &Im2colDims,
+    kind: Im2colKind,
+    in_numel: usize,
+    col_numel: usize,
+    force_i64: bool,
+) -> Im2colIndexWidth {
+    if force_i64
+        || !dims_consistent(dims, kind, in_numel, col_numel)
+        || !range_fits(dims, in_numel, col_numel, i32::MAX as u64)
+    {
+        Im2colIndexWidth::I64
+    } else {
+        Im2colIndexWidth::I32
+    }
+}
+
+#[cfg(test)]
+mod index32_tests {
+    use super::*;
+
+    const MAX: u32 = i32::MAX as u32;
+
+    /// C3 形（B=64・Cin=64・T=135・k=5・padding 2）。
+    fn c3() -> Im2colDims {
+        // H=1・W=T の conv1d を [N, Cin, 1, T] で表す。
+        let (n, cin, t, k, pad) = (64u32, 64u32, 135u32, 5u32, 2u32);
+        let p = t;
+        let k_g = cin * k;
+        Im2colDims {
+            n_batch: n,
+            cin,
+            groups: 1,
+            cin_g: cin,
+            h_in: 1,
+            w_in: t,
+            h_out: 1,
+            w_out: t,
+            kh: 1,
+            kw: k,
+            sh: 1,
+            sw: 1,
+            ph: 0,
+            pw: pad,
+            dh: 1,
+            dw: 1,
+            k_g,
+            p,
+            numel: n * k_g * p,
+        }
+    }
+
+    fn numels(d: &Im2colDims) -> (usize, usize) {
+        (
+            (d.n_batch * d.cin * d.h_in * d.w_in) as usize,
+            (d.n_batch * d.groups * d.k_g * d.p) as usize,
+        )
+    }
+
+    fn range_i32(d: &Im2colDims, i: usize, c: usize) -> bool {
+        range_fits(d, i, c, i32::MAX as u64)
+    }
+
+    fn fits(d: &Im2colDims) -> bool {
+        let (i, c) = numels(d);
+        range_i32(d, i, c)
+    }
+
+    #[test]
+    fn c3_shapes_fit_i32() {
+        let d = c3();
+        assert!(fits(&d));
+        let (i, c) = numels(&d);
+        for kind in [Im2colKind::Im2col, Im2colKind::Col2im] {
+            assert_eq!(
+                select_im2col_index_width(&dims_for(kind), kind, i, c, false),
+                Im2colIndexWidth::I32,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn numel_boundary_is_i32_max_inclusive() {
+        let d = c3();
+        let m = i32::MAX as usize;
+        assert!(range_i32(&d, m, 1));
+        assert!(!range_i32(&d, m + 1, 1));
+        assert!(range_i32(&d, 1, m));
+        assert!(!range_i32(&d, 1, m + 1));
+        assert!(!range_i32(&d, usize::MAX, 1));
+    }
+
+    /// 全軸 1 の最小形（到達値・積が最小）。
+    fn ones() -> Im2colDims {
+        Im2colDims {
+            n_batch: 1,
+            cin: 1,
+            groups: 1,
+            cin_g: 1,
+            h_in: 1,
+            w_in: 1,
+            h_out: 1,
+            w_out: 1,
+            kh: 1,
+            kw: 1,
+            sh: 1,
+            sw: 1,
+            ph: 0,
+            pw: 0,
+            dh: 1,
+            dw: 1,
+            k_g: 1,
+            p: 1,
+            numel: 1,
+        }
+    }
+
+    #[test]
+    fn each_field_above_i32_max_is_rejected() {
+        type Set = fn(&mut Im2colDims, u32);
+        let setters: [(&str, Set); 19] = [
+            ("n_batch", |d, v| d.n_batch = v),
+            ("cin", |d, v| d.cin = v),
+            ("groups", |d, v| d.groups = v),
+            ("cin_g", |d, v| d.cin_g = v),
+            ("h_in", |d, v| d.h_in = v),
+            ("w_in", |d, v| d.w_in = v),
+            ("h_out", |d, v| d.h_out = v),
+            ("w_out", |d, v| d.w_out = v),
+            ("kh", |d, v| d.kh = v),
+            ("kw", |d, v| d.kw = v),
+            ("sh", |d, v| d.sh = v),
+            ("sw", |d, v| d.sw = v),
+            ("ph", |d, v| d.ph = v),
+            ("pw", |d, v| d.pw = v),
+            ("dh", |d, v| d.dh = v),
+            ("dw", |d, v| d.dw = v),
+            ("k_g", |d, v| d.k_g = v),
+            ("p", |d, v| d.p = v),
+            ("numel", |d, v| d.numel = v),
+        ];
+        assert!(range_i32(&ones(), 1, 1));
+        for (name, set) in setters {
+            let mut d = ones();
+            set(&mut d, MAX + 1);
+            assert!(!range_i32(&d, 1, 1), "{name}=MAX+1 は偽");
+        }
+    }
+
+    #[test]
+    fn numel_field_boundary_is_inclusive() {
+        let mut d = ones();
+        d.numel = MAX;
+        assert!(range_i32(&d, 1, 1));
+    }
+
+    #[test]
+    fn padding_reach_boundary_is_inclusive() {
+        // 到達値 w_in + pw + kw*dw = 1 + pw + 1。
+        let mut d = ones();
+        d.pw = MAX - 2;
+        assert!(range_i32(&d, 1, 1));
+        d.pw = MAX - 1;
+        assert!(!range_i32(&d, 1, 1));
+    }
+
+    #[test]
+    fn product_overflow_of_dims_is_rejected() {
+        // `dims_col` は上限以下のまま `dims_in` だけが超える（in_numel／col_numel は小さく渡す）。
+        let mut d = ones();
+        d.n_batch = 1 << 16;
+        d.cin = 1 << 8;
+        d.groups = 1 << 8;
+        d.cin_g = 1;
+        d.h_in = 1 << 8;
+        d.w_in = 1;
+        d.k_g = 1;
+        d.p = 1;
+        let dims_col = u128::from(d.n_batch) * u128::from(d.groups);
+        let dims_in = u128::from(d.n_batch) * u128::from(d.cin) * u128::from(d.h_in);
+        assert!(dims_col <= i32::MAX as u128 && dims_in > i32::MAX as u128);
+        assert!(!range_i32(&d, 1, 1));
+        // `dims_in` は上限以下のまま `dims_col` だけが超える。
+        let mut d = ones();
+        d.n_batch = 1 << 16;
+        d.groups = 1 << 10;
+        d.k_g = 1 << 10;
+        d.p = 1;
+        let dims_col = u128::from(d.n_batch) * u128::from(d.groups) * u128::from(d.k_g);
+        assert!(dims_col > i32::MAX as u128);
+        let dims_in = u128::from(d.n_batch) * u128::from(d.cin) * u128::from(d.h_in);
+        assert!(dims_in <= i32::MAX as u128);
+        assert!(!range_i32(&d, 1, 1));
+        // u64 でも溢れる積（u32::MAX の 4 乗）で偽の真にならない。
+        let d = Im2colDims {
+            n_batch: u32::MAX,
+            cin: u32::MAX,
+            h_in: u32::MAX,
+            w_in: u32::MAX,
+            ..c3()
+        };
+        assert!(!range_i32(&d, 1, 1));
+    }
+
+    #[test]
+    fn coordinate_reach_overflow_is_rejected() {
+        // 要素数は小さいが `oh*sh + kh*dh` が上限を超える。
+        let mut d = c3();
+        d.h_out = 1;
+        d.sh = MAX;
+        d.kh = 1;
+        d.dh = 1;
+        assert!(!range_i32(&d, 1, 1));
+        // `h_in + ph + kh*dh` 側。
+        let mut d = c3();
+        d.h_in = 1;
+        d.ph = MAX;
+        d.kh = 1;
+        d.dh = 1;
+        assert!(!range_i32(&d, 1, 1));
+    }
+
+    /// 整合した dims（C3 形）を向きに合わせて返す。
+    fn dims_for(kind: Im2colKind) -> Im2colDims {
+        let mut d = c3();
+        let (i, c) = numels(&d);
+        d.numel = match kind {
+            Im2colKind::Im2col => c as u32,
+            Im2colKind::Col2im => i as u32,
+        };
+        d
+    }
+
+    fn select(d: &Im2colDims, kind: Im2colKind, force: bool) -> Im2colIndexWidth {
+        let (i, c) = numels(d);
+        select_im2col_index_width(d, kind, i, c, force)
+    }
+
+    const KINDS: [Im2colKind; 2] = [Im2colKind::Im2col, Im2colKind::Col2im];
+
+    #[test]
+    fn force_i64_selects_i64() {
+        for kind in KINDS {
+            assert_eq!(select(&dims_for(kind), kind, false), Im2colIndexWidth::I32);
+            assert_eq!(
+                select(&dims_for(kind), kind, true),
+                Im2colIndexWidth::I64,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_numel_falls_back_to_i64() {
+        let (i, c) = numels(&c3());
+        let big = i32::MAX as usize + 1;
+        for kind in KINDS {
+            let d = dims_for(kind);
+            assert_eq!(
+                select_im2col_index_width(&d, kind, big, c, false),
+                Im2colIndexWidth::I64
+            );
+            assert_eq!(
+                select_im2col_index_width(&d, kind, i, big, false),
+                Im2colIndexWidth::I64
+            );
+            assert_eq!(
+                select_im2col_index_width(&d, kind, usize::MAX, usize::MAX, false),
+                Im2colIndexWidth::I64
+            );
+        }
+    }
+
+    /// 積（`dims_in`／`dims_col`）と要素数の一致は保ったまま、整合条件を 1 つだけ崩す変異。
+    /// 整合の検査だけで `I64` になることを確かめる（3 条件のどれを消しても落ちる）。
+    #[test]
+    fn inconsistent_dims_fall_back_to_i64() {
+        type Mut = fn(&mut Im2colDims);
+        let muts: [(&str, Mut); 3] = [
+            // `p == h_out * w_out` だけを崩す（`p` は不変）。
+            ("h_out*=2", |d| d.h_out *= 2),
+            // `k_g == cin_g * kh * kw` だけを崩す（`k_g`・`cin_g`・`cin` は不変）。
+            ("kh*=2", |d| d.kh *= 2),
+            // `cin == groups * cin_g` だけを崩す。`n_batch * cin` と
+            // `n_batch * groups` を保ち、`cin_g * kh` で `k_g` も保つ。
+            ("cin=2x,groups=2x,cin_g=1/2,n=1/2,kh=2x", |d| {
+                d.cin *= 2;
+                d.groups *= 2;
+                d.cin_g /= 2;
+                d.n_batch /= 2;
+                d.kh *= 2;
+            }),
+        ];
+        for kind in KINDS {
+            for (name, m) in muts {
+                let mut d = dims_for(kind);
+                let (i, c) = numels(&d);
+                assert_eq!(
+                    select_im2col_index_width(&d, kind, i, c, false),
+                    Im2colIndexWidth::I32,
+                    "{kind:?} 変異前"
+                );
+                m(&mut d);
+                // 変異後も積・要素数・`numel` は不変（整合の検査だけで落ちる）。
+                assert_eq!(numels(&d), (i, c), "{kind:?} {name}: 積が変わった");
+                assert!(fits(&d), "{kind:?} {name}: 範囲検査で落ちる変異は不可");
+                assert_eq!(
+                    select_im2col_index_width(&d, kind, i, c, false),
+                    Im2colIndexWidth::I64,
+                    "{kind:?} {name}"
+                );
+            }
+        }
+        // `numel` だけを崩す変異（グリッド不一致）。
+        for kind in KINDS {
+            for delta in [1i64, -1] {
+                let mut d = dims_for(kind);
+                let (i, c) = numels(&d);
+                d.numel = (i64::from(d.numel) + delta) as u32;
+                assert_eq!(
+                    select_im2col_index_width(&d, kind, i, c, false),
+                    Im2colIndexWidth::I64,
+                    "{kind:?} numel{delta:+}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numel_mismatch_with_buffers_falls_back_to_i64() {
+        for kind in KINDS {
+            let d = dims_for(kind);
+            let (i, c) = numels(&d);
+            assert_eq!(
+                select_im2col_index_width(&d, kind, i, c, false),
+                Im2colIndexWidth::I32
+            );
+            assert_eq!(
+                select_im2col_index_width(&d, kind, i + 1, c, false),
+                Im2colIndexWidth::I64
+            );
+            assert_eq!(
+                select_im2col_index_width(&d, kind, i, c + 1, false),
+                Im2colIndexWidth::I64
+            );
+        }
+        // 向きの取り違え（col2im の dims.numel は入力の要素数）。
+        let mut d = c3();
+        let (i, c) = numels(&d);
+        assert_ne!(i, c);
+        d.numel = c as u32;
+        assert_eq!(
+            select_im2col_index_width(&d, Im2colKind::Col2im, i, c, false),
+            Im2colIndexWidth::I64
+        );
+    }
+
+    #[test]
+    fn limit_is_clamped_to_i32_max() {
+        let d = c3();
+        let (_, c) = numels(&d);
+        let big = i32::MAX as usize + 1;
+        assert!(!range_fits(&d, big, c, u64::MAX));
+        // 小さい上限では収まらなくなる。
+        assert!(range_fits(&d, 1, c, c as u64));
+        assert!(!range_fits(&d, 1, c, c as u64 - 1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

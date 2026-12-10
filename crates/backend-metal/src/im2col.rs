@@ -25,7 +25,7 @@ use fandhe_ai_tensor_core::{Conv2dParams, DispatchFailureCell};
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
 use crate::error::MetalError;
-use crate::im2col_model::{self, Im2colDims};
+use crate::im2col_model::{self, Im2colDims, Im2colIndexWidth, Im2colKind};
 use crate::pipeline::{self, MtlPipeline};
 
 /// `shaders/im2col.metal` のソース。
@@ -69,11 +69,13 @@ fn map_prepare_error(err: im2col_model::Im2colPrepareError) -> MetalError {
     }
 }
 
-/// im2col／col2im 2 カーネルのコンパイル済みパイプラインを保持する
+/// im2col／col2im（各 64bit・32bit 添字の計 4 入口）のコンパイル済みパイプラインを保持する
 /// ハンドル。
 pub struct MetalIm2col {
     im2col_f32: objc2::rc::Retained<MtlPipeline>,
     col2im_f32: objc2::rc::Retained<MtlPipeline>,
+    im2col_f32_i32: objc2::rc::Retained<MtlPipeline>,
+    col2im_f32_i32: objc2::rc::Retained<MtlPipeline>,
 }
 
 impl MetalIm2col {
@@ -92,10 +94,29 @@ impl MetalIm2col {
         let im2col_f32 = pipeline::make_pipeline(ctx.device(), &library, "im2col_f32")?;
         let col2im_f32 = pipeline::make_pipeline(ctx.device(), &library, "col2im_f32")?;
 
+        let im2col_f32_i32 = pipeline::make_pipeline(ctx.device(), &library, "im2col_f32_i32")?;
+        let col2im_f32_i32 = pipeline::make_pipeline(ctx.device(), &library, "col2im_f32_i32")?;
+
         Ok(Self {
             im2col_f32,
             col2im_f32,
+            im2col_f32_i32,
+            col2im_f32_i32,
         })
+    }
+
+    fn im2col_pipeline(&self, width: Im2colIndexWidth) -> &MtlPipeline {
+        match width {
+            Im2colIndexWidth::I32 => &self.im2col_f32_i32,
+            Im2colIndexWidth::I64 => &self.im2col_f32,
+        }
+    }
+
+    fn col2im_pipeline(&self, width: Im2colIndexWidth) -> &MtlPipeline {
+        match width {
+            Im2colIndexWidth::I32 => &self.col2im_f32_i32,
+            Im2colIndexWidth::I64 => &self.col2im_f32,
+        }
     }
 
     /// Conv2d の im2col（`shaders/im2col.metal` 冒頭コメント参照）。
@@ -117,6 +138,20 @@ impl MetalIm2col {
         out_shape: &[usize],
         params: &Conv2dParams,
     ) -> Result<Vec<f32>, MetalError> {
+        self.run_im2col_f32_with_width(ctx, input, in_shape, out_shape, params, None)
+    }
+
+    /// [`Self::run_im2col_f32`] の添字幅を指定できる版。`None` は自動選択。
+    /// `Some(I64)` は 64bit 強制。`Some(I32)` は自動選択と同じで、収まらない形は 64bit へ戻す（fail-closed）。
+    pub(crate) fn run_im2col_f32_with_width(
+        &self,
+        ctx: &MetalContext,
+        input: &[f32],
+        in_shape: &[usize],
+        out_shape: &[usize],
+        params: &Conv2dParams,
+        width: Option<Im2colIndexWidth>,
+    ) -> Result<Vec<f32>, MetalError> {
         let numel_out: usize = checked_numel(out_shape)?;
         if numel_out == 0 {
             return Ok(Vec::new());
@@ -134,11 +169,24 @@ impl MetalIm2col {
         let dims = im2col_model::derive_im2col_dims(in_shape, out_shape, params, numel_out)
             .map_err(map_prepare_error)?;
 
+        let width = im2col_model::select_im2col_index_width(
+            &dims,
+            Im2colKind::Im2col,
+            numel_in,
+            numel_out,
+            width == Some(Im2colIndexWidth::I64),
+        );
         let input_buf = MetalBuffer::new_with_data(ctx, input)?;
         let out_buf = MetalBuffer::alloc_uninit_pooled(ctx, numel_out)?;
 
         ctx.dispatch_sync(|encoder| {
-            encode_im2col_dispatch(encoder, &self.im2col_f32, &input_buf, &out_buf, &dims);
+            encode_im2col_dispatch(
+                encoder,
+                self.im2col_pipeline(width),
+                &input_buf,
+                &out_buf,
+                &dims,
+            );
         })?;
 
         Ok(out_buf.read_to_vec())
@@ -155,6 +203,11 @@ impl MetalIm2col {
     ///   （`synchronize`）まで `Batch::in_flight` が retain する。`out` を呼び出し元が先に drop
     ///   しても（プール返却は `PooledMetalHandle::drop` が `ctx.defer_pool_return` で繰り延べる）GPU 完了前に再利用されない
     /// - 失敗登録（L3）: `token` は `encode` と同一ロック区間で登録される
+    /// - 前提: `dims` は `derive_im2col_dims` が返す整合した値。添字幅は `dims` と `input`／`out` の
+    ///   要素数（`out` は `dims.numel` 個ぶんを論理長とみなす）が整合し 32bit に収まるときだけ 32bit、
+    ///   それ以外は 64bit（`Err` にはしない）
+    /// - 添字幅の選択は範囲外アクセスの防止ではない。防止はバッファ長の検査と、`derive_im2col_dims` が
+    ///   返す整合した `dims` という前提が担う。`dims` が整合しないときは 64bit で進め、`Err` にはしない
     /// - 境界: `dims.numel == 0` は何も積まず `Ok`。`dims` の導出元
     ///   （`conv_forward_model::plan_conv2d_forward_device`）に加え、ここでも `input`／`out` の長さを
     ///   独立に検査する（多層防御。カーネル側の `gid >= numel` ガードは維持）
@@ -195,12 +248,20 @@ impl MetalIm2col {
         if dims.numel == 0 {
             return Ok(());
         }
+        let width = im2col_model::select_im2col_index_width(
+            dims,
+            Im2colKind::Im2col,
+            in_numel,
+            dims.numel as usize,
+            false,
+        );
+        let pipeline = self.im2col_pipeline(width);
         ctx.encode(
             "im2col_resident",
             &[input.raw(), out.raw()],
             Some(token),
             |encoder| {
-                encode_im2col_dispatch(encoder, &self.im2col_f32, input, out, dims);
+                encode_im2col_dispatch(encoder, pipeline, input, out, dims);
             },
         )
     }
@@ -213,6 +274,11 @@ impl MetalIm2col {
     /// - 生存前提（L1）: `d_col`・`out` を `ctx.encode` の `resources` へ渡し、GPU 完了（`synchronize`）まで
     ///   `Batch::in_flight` が retain する（スクラッチのプール返却は `ctx.defer_pool_return` で繰り延べ）
     /// - 失敗登録（L3）: `token` は `encode` と同一ロック区間で登録される
+    /// - 前提: `dims` は `derive_im2col_dims` が返す整合した値。添字幅は `dims` と `d_col`（`dims` から導いた
+    ///   col 要素数ぶんを論理長とみなす）・`out` の要素数が整合し 32bit に収まるときだけ 32bit、それ以外は
+    ///   64bit（`Err` にはしない）
+    /// - 添字幅の選択は範囲外アクセスの防止ではない。防止はバッファ長の検査と、`derive_im2col_dims` が
+    ///   返す整合した `dims` という前提が担う。`dims` が整合しないときは 64bit で進め、`Err` にはしない
     /// - 境界: `dims.numel == 0` は何も積まず `Ok`。`d_col`・`out` の長さを `dims` から独立に検査する
     ///   （多層防御。カーネル側の `gid >= numel` ガードは維持）
     pub(crate) fn encode_col2im_resident_tracked(
@@ -247,12 +313,20 @@ impl MetalIm2col {
         if dims.numel == 0 {
             return Ok(());
         }
+        let width = im2col_model::select_im2col_index_width(
+            dims,
+            Im2colKind::Col2im,
+            dims.numel as usize,
+            col_numel,
+            false,
+        );
+        let pipeline = self.col2im_pipeline(width);
         ctx.encode(
             "col2im_resident",
             &[d_col.raw(), out.raw()],
             Some(token),
             |encoder| {
-                encode_col2im_dispatch(encoder, &self.col2im_f32, d_col, out, dims);
+                encode_col2im_dispatch(encoder, pipeline, d_col, out, dims);
             },
         )
     }
@@ -273,6 +347,19 @@ impl MetalIm2col {
         input_shape: &[usize],
         params: &Conv2dParams,
     ) -> Result<Vec<f32>, MetalError> {
+        self.run_col2im_f32_with_width(ctx, d_col, col_shape, input_shape, params, None)
+    }
+
+    /// [`Self::run_col2im_f32`] の添字幅を指定できる版（[`Self::run_im2col_f32_with_width`] と同じ契約）。
+    pub(crate) fn run_col2im_f32_with_width(
+        &self,
+        ctx: &MetalContext,
+        d_col: &[f32],
+        col_shape: &[usize],
+        input_shape: &[usize],
+        params: &Conv2dParams,
+        width: Option<Im2colIndexWidth>,
+    ) -> Result<Vec<f32>, MetalError> {
         let numel_out: usize = checked_numel(input_shape)?;
         if numel_out == 0 {
             return Ok(Vec::new());
@@ -290,11 +377,24 @@ impl MetalIm2col {
         let dims = im2col_model::derive_im2col_dims(input_shape, col_shape, params, numel_out)
             .map_err(map_prepare_error)?;
 
+        let width = im2col_model::select_im2col_index_width(
+            &dims,
+            Im2colKind::Col2im,
+            numel_out,
+            numel_col,
+            width == Some(Im2colIndexWidth::I64),
+        );
         let d_col_buf = MetalBuffer::new_with_data(ctx, d_col)?;
         let out_buf = MetalBuffer::alloc_uninit_pooled(ctx, numel_out)?;
 
         ctx.dispatch_sync(|encoder| {
-            encode_col2im_dispatch(encoder, &self.col2im_f32, &d_col_buf, &out_buf, &dims);
+            encode_col2im_dispatch(
+                encoder,
+                self.col2im_pipeline(width),
+                &d_col_buf,
+                &out_buf,
+                &dims,
+            );
         })?;
 
         Ok(out_buf.read_to_vec())
@@ -394,5 +494,7 @@ mod tests {
     fn im2col_msl_source_declares_both_kernels() {
         assert!(IM2COL_MSL_SRC.contains("kernel void im2col_f32("));
         assert!(IM2COL_MSL_SRC.contains("kernel void col2im_f32("));
+        assert!(IM2COL_MSL_SRC.contains("kernel void im2col_f32_i32("));
+        assert!(IM2COL_MSL_SRC.contains("kernel void col2im_f32_i32("));
     }
 }
