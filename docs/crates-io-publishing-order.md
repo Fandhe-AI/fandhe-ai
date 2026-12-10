@@ -800,6 +800,17 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > （タグ object `8676a2286`）。framework-compare のピン `fandhe-ai =0.15.0` は本公開では変えていない
 > （更新は別 PR で扱う）。
 
+> **追補（2026-12-09・v0.17.2 公開完了）**: `.github/workflows/release.yml`
+> （`crate: all`・`version: 0.17.2`・`mode: publish`・`expected_sha` `3fb515cf66e4a4c9145d9fb938adca4d63c2a070`。
+> run 48304295657。事前の dry-run は run 48302983742〈成功〉。公開 ref は main の
+> `3fb515cf6`＝#5027 のマージ）により、公開対象 9 クレート（`fandhe-ai-tensor-core`・
+> `fandhe-ai-autodiff`・`fandhe-ai-backend-cpu`・`fandhe-ai-backend-cuda`・`fandhe-ai-backend-metal`・
+> `fandhe-ai-backend-rocm`・`fandhe-ai-onnx-interop`・`fandhe-ai-hf-hub`・`fandhe-ai`）の
+> **v0.17.2 の公開を完了した**（9 クレートとも sparse index で `"vers":"0.17.2"` を確認済み）。
+> 認証は crates.io の Trusted Publishing（`auth: oidc`）。リリースタグ `v0.17.2` は注釈付きタグで
+> コミット `3fb515cf6` を指し、2026-12-09 に push 済み（タグ object `44b65769f`）。framework-compare の
+> ピン `fandhe-ai =0.17.1` は所有者判断で本公開では変えていない。
+
 > **追補（2026-12-11・v0.17.3 公開完了）**: `.github/workflows/release.yml`
 > （`crate: all`・`version: 0.17.3`・`mode: publish`・`expected_sha` `b2b4d631b567f034561d4005bd5ab1f5bdc4dca5`。
 > run 48587379980。事前の dry-run は run 48586444941〈成功〉。公開 ref は main の
@@ -813,17 +824,6 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > に解決されることを確かめた（0.17.2 は yank された `serde 1.0.229` の固定で解決に失敗していた）。
 > リリースタグ `v0.17.3` は注釈付きタグでコミット `b2b4d631b` を指し、2026-12-11 に push 済み
 > （タグ object `3c6b5b8bf`）。framework-compare のピン `fandhe-ai =0.17.1` は本公開では変えていない。
-
-> **追補（2026-12-09・v0.17.2 公開完了）**: `.github/workflows/release.yml`
-> （`crate: all`・`version: 0.17.2`・`mode: publish`・`expected_sha` `3fb515cf66e4a4c9145d9fb938adca4d63c2a070`。
-> run 48304295657。事前の dry-run は run 48302983742〈成功〉。公開 ref は main の
-> `3fb515cf6`＝#5027 のマージ）により、公開対象 9 クレート（`fandhe-ai-tensor-core`・
-> `fandhe-ai-autodiff`・`fandhe-ai-backend-cpu`・`fandhe-ai-backend-cuda`・`fandhe-ai-backend-metal`・
-> `fandhe-ai-backend-rocm`・`fandhe-ai-onnx-interop`・`fandhe-ai-hf-hub`・`fandhe-ai`）の
-> **v0.17.2 の公開を完了した**（9 クレートとも sparse index で `"vers":"0.17.2"` を確認済み）。
-> 認証は crates.io の Trusted Publishing（`auth: oidc`）。リリースタグ `v0.17.2` は注釈付きタグで
-> コミット `3fb515cf6` を指し、2026-12-09 に push 済み（タグ object `44b65769f`）。framework-compare の
-> ピン `fandhe-ai =0.17.1` は所有者判断で本公開では変えていない。
 
 > **追補（2026-12-07・v0.16.0 のタグの後付け）**: v0.16.0 は 2026-12-01 に旧
 > `crates.io release (all crates)` ワークフローの run 46588440699（head `bf0cf3dcf`）で 9 クレートとも
