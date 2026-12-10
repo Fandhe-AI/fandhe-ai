@@ -51,7 +51,7 @@ fn bounds_checks_precede_every_access_and_returns_are_threadgroup_uniform() {
     assert!(code.find("dst_ok =").unwrap() < code.find("grad[dst]").unwrap());
     // 早期 return は threadgroup 一様な 2 形だけ（simd 演算の一様性）。
     assert_eq!(code.matches("return;").count(), 2);
-    assert!(code.contains("if (tg_threads != 32u) {"));
+    assert!(code.contains("if (tg_threads.x != 32u || tg_threads.y != 1u) {"));
     assert!(code.contains("if (r >= v) {\n        return;\n    }"));
 }
 

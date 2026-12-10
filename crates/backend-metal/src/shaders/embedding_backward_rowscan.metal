@@ -16,8 +16,9 @@
 // # REQ-8
 //   - `ids_end`・`g_end`・`grad_end` を読み書きの前に `ulong` で検査する。
 //   - simd 演算は全レーンが揃って実行する必要があるため、早期 return は threadgroup 一様な 2 形
-//     （`tg_threads != 32u`・`r >= v`）だけにする。列範囲外・書き込み先範囲外のレーンも走査へ参加し、
+//     （`tg_threads != (32, 1)`・`r >= v`）だけにする。列範囲外・書き込み先範囲外のレーンも走査へ参加し、
 //     g の読み出しと書き込みだけを抑止する。barrier・threadgroup memory は使わない。
+//   - グリッド位置の属性（`tg`・`tg_threads`）は MSL の制約で同じ要素数のベクトルにそろえる（`uint2`）。
 
 kernel void embedding_bwd_rowscan_f32(
     device const float* ids [[buffer(0)]],
@@ -38,9 +39,9 @@ kernel void embedding_bwd_rowscan_f32(
     constant uint& grad_end [[buffer(15)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
-    uint tg_threads [[threads_per_threadgroup]]
+    uint2 tg_threads [[threads_per_threadgroup]]
 ) {
-    if (tg_threads != 32u) {
+    if (tg_threads.x != 32u || tg_threads.y != 1u) {
         atomic_store_explicit(status, 1u, memory_order_relaxed);
         return;
     }
