@@ -84,7 +84,7 @@ pub struct MetalIm2col {
 }
 
 /// 並べ替えカーネルのスレッドグループ形状（x = 列方向・y = 行方向）。
-const REORDER_TG_X: usize = 64;
+const REORDER_TG_X: usize = crate::conv_forward_model::CONV_REORDER_TG_X;
 const REORDER_TG_Y: usize = 4;
 
 /// 並べ替えカーネルの形（`conv_forward_model::ConvSimdgroupGeometry` の値）。

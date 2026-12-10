@@ -28,7 +28,7 @@ conv2d の順伝播（fwd）と入力勾配（dX）を、k-major の 32bit im2co
 | 形 | groups が 1・Cout % 8 == 0・K_g % 8 == 0 |
 | 配置 | weight の offset % 4 == 0 |
 | 添字 | k-major・並べ替えは `int` 添字だけ。要素数と中間座標が `i32::MAX` 以下（`kmajor_index_fits_i32`）、GEMM の次元は `u32` 以下 |
-| grid | 並べ替えの grid の各次元が 65535 以下（`CONV_REORDER_MAX_GROUPS_PER_DIM`。x 以外は `cout` と `n_batch + 1`） |
+| grid | 並べ替えの grid の各次元が 65535 以下（`CONV_REORDER_MAX_GROUPS_PER_DIM`。x は `ceil(p / 64)`、y は `cout`、z は `n_batch + 1`） |
 | 幾何 | `dims` の `n_batch`・`p` が計画の幾何と一致 |
 | 活性化 | fwd は None・ReLU。dX はなし |
 

@@ -408,6 +408,9 @@ pub struct ConvSimdgroupGate {
 /// 並べ替えカーネル 1 次元あたりのスレッドグループ数の上限（Metal の grid 次元に対する安全側の上限）。
 pub const CONV_REORDER_MAX_GROUPS_PER_DIM: usize = 65_535;
 
+/// 並べ替えカーネルの x 方向のスレッドグループ幅（grid の x は `ceil(max(p, pad 列) / 幅)`）。
+pub const CONV_REORDER_TG_X: usize = 64;
+
 /// 統合 GEMM 経路（fwd・dX 共通）の列の幾何。col・GEMM 出力・並べ替え後の g は
 /// `[行, col_ld]` の row-major で、列 `j = n * P + p`（`j < valid_cols`）が有効列、残りが pad 列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,7 +448,8 @@ impl ConvSimdgroupGeometry {
     /// 並べ替え・k-major の encode 入口が再検査する共通の判定（[`Self::new`] と同じ式）。
     /// - 0 次元でない・`col_ld >= n_batch * p`
     /// - `n_batch * cout * p`・`cout * col_ld`・`k_g * col_ld`・各次元が `i32::MAX` 以下
-    /// - grid: `cout` と `n_batch + 1`（dX の pad 層ぶん）が [`CONV_REORDER_MAX_GROUPS_PER_DIM`] 以下
+    /// - grid: `ceil(p / CONV_REORDER_TG_X)`・`cout`・`n_batch + 1`（dX の pad 層ぶん）が
+    ///   [`CONV_REORDER_MAX_GROUPS_PER_DIM`] 以下
     pub fn dims_valid(n_batch: usize, cout: usize, k_g: usize, p: usize, col_ld: usize) -> bool {
         if n_batch == 0 || cout == 0 || k_g == 0 || p == 0 {
             return false;
@@ -471,7 +475,9 @@ impl ConvSimdgroupGeometry {
             return false;
         }
         // 並べ替えカーネルの grid（x は p か pad 列、y は cout、z は n_batch（dX は pad 層ぶん +1））。
-        cout <= CONV_REORDER_MAX_GROUPS_PER_DIM
+        // pad 列は 7 以下なので x は `ceil(p / 幅)` で決まる。
+        p.div_ceil(CONV_REORDER_TG_X) <= CONV_REORDER_MAX_GROUPS_PER_DIM
+            && cout <= CONV_REORDER_MAX_GROUPS_PER_DIM
             && n_batch
                 .checked_add(1)
                 .is_some_and(|z| z <= CONV_REORDER_MAX_GROUPS_PER_DIM)
@@ -1460,7 +1466,6 @@ mod simdgroup_tests {
         assert!(differ * 4 > fwd.len(), "differ={differ}/{}", fwd.len());
     }
 
-    /// bias なしでは `+ 0.0` を足さない（`-0.0` の符号を保つ）。
     /// 並べ替え・k-major の encode 入口が再検査する `dims_valid` は、条件を 1 つずつ外すと `false` になる。
     #[test]
     fn dims_valid_rejects_each_broken_condition() {
@@ -1485,6 +1490,10 @@ mod simdgroup_tests {
         assert!(ok(65_534, 8, 8, 1, 65_536));
         assert!(!ok(2, 65_536, 8, 1, 8));
         assert!(!ok(usize::MAX, 8, 8, 1, 8));
+        // grid の x（`ceil(p / 64)`）。
+        let p_max = CONV_REORDER_MAX_GROUPS_PER_DIM * CONV_REORDER_TG_X;
+        assert!(ok(1, 8, 8, p_max, p_max));
+        assert!(!ok(1, 8, 8, p_max + 1, p_max + 8));
     }
 
     /// `kmajor_index_fits_i32` の失敗（座標の到達値が i32 を超える形）が `plan.simdgroup` を通しても `None`。
@@ -1527,6 +1536,7 @@ mod simdgroup_tests {
         assert!(bad.simdgroup(GATE).is_none());
     }
 
+    /// bias なしでは `+ 0.0` を足さない（`-0.0` の符号を保つ）。
     #[test]
     fn no_bias_keeps_negative_zero() {
         let p13 = Conv2dParams::new([1, 3], [1, 1], [0, 1], [1, 1], 1).unwrap();
