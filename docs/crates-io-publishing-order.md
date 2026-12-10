@@ -1463,6 +1463,18 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   publish と注釈付きタグ `v0.17.2` は未実施。（追補: 2026-12-09 に `release.yml` run 48304295657 で
   公開し、注釈付きタグ `v0.17.2` を `3fb515cf6` に付けた。上の「v0.17.2 公開完了」の項）
 
+- 2026-12-11（v0.17.3 パッチリリース・バンプ）: 公開対象 9 クレートを lockstep で
+  0.17.2 → 0.17.3 に上げた。目的は、crates.io で yank された `serde 1.0.229` に代えて完全固定を
+  `=1.0.230` へ上げた修正（#5037）を公開版へ届けること。公開済み `fandhe-ai-hf-hub 0.17.2` は
+  `serde =1.0.229` を通常依存に持ち、`Cargo.lock` に 1.0.229 が無い環境では依存を解決できない
+  （autodiff・onnx-interop は dev 依存のみ）。facade の公開 API（`crates/facade/src`）は 0.17.2 から
+  変更がない。変えたもの: ルート `Cargo.toml` の `workspace.version`、内部依存の
+  `version = "=0.17.3"` 16 箇所、ルート `Cargo.lock`（workspace メンバー 13 件の版だけ）、
+  `scripts/bench/oss-gemm-compare/Cargo.lock`（path 依存のメンバー 5 件の版だけ）、テスト fixture の
+  独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。本バンプでの外部依存の版・checksum・
+  source の変更はない（`serde` は #5037 で更新済み）。framework-compare のピン `=0.17.1` は変えていない。
+  移行ノート `docs/migration/0.17.3.md` を新設した。publish と注釈付きタグ `v0.17.3` は未実施。
+
 - 2026-11-04（#3852）: facade が backend-rocm を通常依存に持つようにしたことを §15.8 に記録した。単体 dry-run の注意と Phase 11 への申し送りを含む。
 
 - 2026-11-01（#3775）: CLAUDE.md・README・`site/`・`Cargo.toml` コメント・`.claude/agents` の
