@@ -13,6 +13,7 @@ Metal の学習 1 step を完了待ち 1 回で流す試作の実測ログ（イ
 - ABBA の入れ替えは行っていない（round ごとに全モードを固定順で流した。stage2-strict-b は a・b の 2 run を並べて流した）。
 - ps ゲート: round の前後に、ほかのジョブが CPU を使っていないかを確かめる（窓 30 秒の平均 %CPU。計測用の cargo・rustc・python などの名前、または OS 配下でない 5% 以上、仮想マシンで停止）。post で停止した round は捨てて取り直す。
   ゲートの判定ログには他プロセス名が入るため置かない。gate-summary.txt には round ごとのラベル・時刻・load と合否、停止時の分類だけを残した。
+  ゲートのスクリプト（drive.sh・c3-s2c-drive.sh が $GATE として呼ぶもの）も置かない。判定の規則は本節を正とする。
 
 ディレクトリ
 - stage2-main/: s2_cur・s2_stage1_strict・s2_stage1・s2_stage1_pipe（s2_r1〜5.jsonl）。discarded_r2_a2.jsonl は round 2 の 1 回目（post ゲートで停止し捨てた。分類: 仮想マシン）。drive.sh・drive.log は実行ログ。
