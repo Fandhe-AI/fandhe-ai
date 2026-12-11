@@ -1,6 +1,7 @@
 //! `relu → broadcast 加算 → 軸 max` を 1 回の upload・同期・download で実行する（イシュー #4896）。
 //!
-//! 新しい MSL は持たず、per-op 経路と同じ 3 カーネル（`relu_f32`・`add_bcast_f32`・`reduce_max_axis_f32`）を
+//! 最終軸の縮約で mask の形が合えば融合カーネル 1 dispatch（`crate::relu_mask_max`。イシュー #5059）、
+//! 合わなければ per-op 経路と同じ 3 カーネル（`relu_f32`・`add_bcast_f32`・`reduce_max_axis_f32`）を
 //! 1 つの `dispatch_sync` に順に積む。カーネル・オペランド順が同じなので値は per-op と bit 一致する。
 //! 照合・形の検査は `crate::relu_add_max_model` が起動前に済ませる。
 
@@ -13,6 +14,8 @@ use crate::elementwise::MetalElementwise;
 use crate::error::MetalError;
 use crate::reduce::MetalReduce;
 use crate::relu_add_max_model::ReluAddMaxProgram;
+use crate::relu_mask_max::{FusedInput, run as fused_run};
+use crate::relu_mask_max_model::mask_div_for_shapes;
 
 fn launch_err(e: MetalError) -> BackendError {
     BackendError::KernelLaunchFailed(e.to_string())
@@ -54,6 +57,26 @@ pub(crate) fn run(
         return Err(BackendError::KernelLaunchFailed(
             "relu_add_max: leaf length mismatch".into(),
         ));
+    }
+    // 融合カーネル（1 dispatch）。最終軸の縮約で、mask が `[.., 1.., T]` の形のときだけ。
+    // `inner == 1` と最終軸の長さの一致で、縮約軸が最終軸であることを確かめる（fill 側の `axis_index + 1 == n` と同じ条件）。
+    // 外れたら下の 3 dispatch 経路へ戻る（fail-closed）。
+    if ew.relu_mask_max_available()
+        && program.axis.inner == 1
+        && x.shape().last() == Some(&program.axis.axis_len)
+        && crate::relu_mask_max_model::fused_grid_fits(program.axis.lanes)
+        && let Some(mask_div) = mask_div_for_shapes(x.shape(), mask.shape())
+    {
+        let input = FusedInput {
+            mode: u32::from(!program.mask_is_lhs),
+            fill_value: 0.0,
+            x: x_slice,
+            mask: m_slice,
+            mask_div,
+            lanes: program.axis.lanes,
+            axis_len: program.axis.axis_len,
+        };
+        return fused_run(ctx, ew, &input, x.shape(), max_shape);
     }
     let numel = bcast.numel();
     let lanes = program.axis.lanes;

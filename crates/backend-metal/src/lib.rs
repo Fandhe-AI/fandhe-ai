@@ -482,6 +482,10 @@ pub(crate) mod relu_add_max_model;
 #[cfg(target_os = "macos")]
 pub(crate) mod relu_masked_fill_max;
 pub(crate) mod relu_masked_fill_max_model;
+// 融合カーネル `ew_relu_mask_max_f32`（イシュー #5059）の照合（GPU 非依存）と起動。
+#[cfg(target_os = "macos")]
+pub(crate) mod relu_mask_max;
+pub(crate) mod relu_mask_max_model;
 // `log_softmax` backward（イシュー #1952・親 #1947）の起動 API。
 // `reduce.rs` と同じ設計方針（実行時コンパイル・パイプライン保持・
 // 実行）。`MetalBackendOps::log_softmax_backward` から `context_cache::
@@ -707,6 +711,9 @@ mod im2col_index32_real_device_tests_5041;
 // イシュー #5047: embedding backward の行走査カーネルと旧カーネルの bit 一致 A/B・GPU 時間（実機 #[ignore]）。
 #[cfg(all(test, target_os = "macos"))]
 mod embedding_backward_rowscan_real_device_tests_5047;
+// イシュー #5059: 融合カーネルと 3 dispatch 経路の bit 一致と、C3 の relu→マスク→時間方向 max の内訳計測（実機 #[ignore]）。
+#[cfg(all(test, target_os = "macos"))]
+mod relu_mask_max_diag_tests_5059;
 // イシュー #5040: conv の統合 GEMM 経路の新旧 bit 一致・経路カウンタ・段別 GPU 時間（実機 #[ignore]）。
 #[cfg(all(test, target_os = "macos"))]
 mod conv_simdgroup_real_device_tests_5040;

@@ -8472,13 +8472,12 @@ impl BackendOps for MetalBackendOps {
             }
         })?;
         checked_bytes_for::<f32>(x.shape()).map_err(BackendError::ShapeMismatch)?;
-        let mask_owned = mask.contiguous();
         let ctx = context_cache::cached_context().map_err(map_metal_error)?;
         let ew = context_cache::cached_elementwise(&ctx)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
         let reduce = context_cache::cached_reduce(&ctx)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
-        crate::relu_masked_fill_max::run(&ctx, &ew, &reduce, &program, x, &mask_owned, value)
+        crate::relu_masked_fill_max::run(&ctx, &ew, &reduce, &program, x, mask, value)
     }
 
     /// REQ-14 の明示解放 API（イシュー #1021）。`crate::pool::
