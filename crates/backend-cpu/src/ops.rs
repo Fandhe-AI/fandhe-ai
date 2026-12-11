@@ -361,7 +361,7 @@ pub(crate) enum BatchGemmStrategy {
 
 /// バッチ並列へ切り替える 1 GEMM の仕事量 `m*n*k` の上限（2^24。C3 の 128x448x256 を含む）。
 /// x86_64 掃引で 256^3 以下は概ね 1.3 倍以上速く、512^3 は B>=16 で 1 倍前後のため除外する。
-const BATCH_PARALLEL_MAX_MNK: usize = 1 << 24;
+pub(crate) const BATCH_PARALLEL_MAX_MNK: usize = 1 << 24;
 
 /// 並列版が SME を選ぶ形をバッチ並列にするときの、ワーカー数あたりの最小バッチ数。
 /// 根拠: `docs/perf/logs/gemm-batched-strategy-c3-4899/`（C3 dX の 2 形で約 1.19 ms/回短縮）。
@@ -867,6 +867,19 @@ impl BackendOps for CpuBackendOps {
     ) -> Result<Vec<f32>, BackendError> {
         crate::grad_reduce::bias_grad_channels_f64_par(data, n, c, p)
             .map_err(BackendError::ShapeMismatch)
+    }
+
+    fn conv2d_dx_fused(
+        &self,
+        weight: &Tensor<f32>,
+        g4: &Tensor<f32>,
+        input_shape: &[usize],
+        params: &Conv2dParams,
+    ) -> Result<Option<Tensor<f32>>, BackendError> {
+        if !crate::conv_bwd_dx_fused::DX_FUSED_ENABLED {
+            return Ok(None);
+        }
+        crate::conv_bwd_dx_fused::dx_fused(weight, g4, input_shape, params, true)
     }
 
     /// `CpuBackendOps` 自身が [`MemoryOps`] を実装する（上記 `impl

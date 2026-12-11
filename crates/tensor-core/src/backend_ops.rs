@@ -1291,6 +1291,19 @@ pub trait BackendOps {
             .map_err(BackendError::ShapeMismatch)
     }
 
+    /// conv の dX を `d_col` 全体を確保せずに求める（`g4` は `[N, groups, Cout_g, P]`）。
+    ///
+    /// 既定は `Ok(None)`（呼び出し元は従来の GEMM → col2im へ進む）。`Some` を返す実装は従来経路と bit 一致すること。
+    fn conv2d_dx_fused(
+        &self,
+        _weight: &Tensor<f32>,
+        _g4: &Tensor<f32>,
+        _input_shape: &[usize],
+        _params: &Conv2dParams,
+    ) -> Result<Option<Tensor<f32>>, BackendError> {
+        Ok(None)
+    }
+
     /// dtype 変換カーネル（[`CastOps`]）への capability accessor（設計 `docs/tensor-core-cast-design.md`）。
     ///
     /// # デフォルト実装（非破壊拡張）

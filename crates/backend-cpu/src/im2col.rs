@@ -144,7 +144,7 @@ fn copy_strided_run(
 /// `checked_*` のみで計算し、`stride` で割り切れ商が `out_len` 未満の
 /// ときのみ `Some(out_idx)` を返す。それ以外（アンダーフロー・割り切れ
 /// ない・範囲外）は寄与なし（`None`）として扱う。
-fn col2im_out_idx(
+pub(crate) fn col2im_out_idx(
     pos: usize,
     padding: usize,
     k: usize,
