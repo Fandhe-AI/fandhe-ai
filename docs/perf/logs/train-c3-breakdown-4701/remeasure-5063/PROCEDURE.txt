@@ -1,0 +1,38 @@
+CPU の conv 逆伝播 dX の融合（#5062。PR #5072）と Metal の relu→マスク→max の融合（#5059。PR #5073）を入れた C3 学習 step を Mac mini で測り直し、MLX GPU・MLX CPU との比を更新する手順と判定規則（イシュー #5063・#5064）。計測前に固定する。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記だけを行う。
+基本の規則は remeasure-5043/PROCEDURE.txt（#5043）に従い、差分だけを書く。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§28）に記録する。
+
+リビジョン（3 つとも同じ example・scripts で測る）:
+- rev0 a2fbb2573  #5043 の記録（§27）の時点。段 1（#5051・#5052・#5055）・#5047・#5050 を含む。
+- rev1 e809fc132  rev0 に #5072（CPU の conv 逆伝播 dX をスクラッチへ融合する。#5062）を足したもの。
+- rev2 882c05c79  現在の main。rev1 に #5073（Metal の relu→マスク→時間方向 max を融合カーネル 1 dispatch にする。#5059）を足したもの。
+- 測定器 crates/facade/examples/c3_train_breakdown.rs と scripts/bench/framework-compare/ は a2fbb2573..882c05c79 で差分なし（git diff --stat で確認済み）。scripts は rev2 のものを 3 つとも使う。
+- 段 2a（#5061）は §11 の判断（#5060）待ちで未実装。本記録は段 2a を含まない。
+- CPU: rev1−rev0 を #5062 の効果、rev2−rev1 を対照（#5073 は Metal だけを変える）とする。
+- Metal: rev1−rev0 を対照（#5072 は CPU だけを変える）、rev2−rev1 を #5059 の効果とする。
+
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0 と層 a（層 b も取るが判定に使わない）・マスク add と fill・Metal と CPU・5 round・warmup 10・計測 60 step。3 リビジョンと MLX は UTC の同じ 1 暦日に測る。M5・M4 Max・CUDA は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。
+
+1. 順序: hw-lock（~/work/.fandhe-hw-lock。mkdir と owner、trap で解放）を取る → 3 tree を git archive で転送 → 各 tree を別の target で release build（--example c3_train_breakdown。3 つのバイナリの sha256 が互いに異なることを確認）→ Spotlight 待ち（上限 30 分。ps -axo の名前一致。pgrep -f は使わない）→ 計測 → MLX。駆動は同じディレクトリの driver.sh。
+2. 計測順: rev0-add → rev1-add → rev2-add → rev2-fill → rev1-fill → rev0-fill。各 run は C3_ROUND_GATE=1 C3_MASK_MODE=<mode> run_breakdown_train_c3_fixed_t_4833.sh <bin> <outdir> <label> 135。各 run の前後に ps_gate_c3_4833.sh を通す（gate_outer.log）。
+3. MLX: ~/mlx-c3/c3_bench.py を ~/mlx-venv の python で、--device gpu／cpu × --mode step／step_compile を 5 round（奇数 round は cpu→gpu、偶数 round は gpu→cpu）。各 round の前後に ps ゲート。
+   比の分母は MLX GPU（Metal の比）と MLX CPU（CPU の比）の step と step_compile の 5 round の中央値（両方を記録する）。
+4. 判定（丸め前の µs）。主指標は層 0 の step_us_median（device と mode ごと）。round ごとの値の中央値 med と min–max で集計する。
+   - 対ごとに Δ = med(前) − med(後)（正なら短縮）、S_pair = max(前の最大−最小, 後の同じ値)。
+   - 短縮 = Δ > S_pair、悪化 = Δ < −S_pair、差なし = どちらでもない、判定不能 = round が 3 未満または hard 条件の不成立。閾値は置かない。
+   - 層 0 の判定が差なしで層 a の区間に一貫した差がある場合は、層 a の区間の med を併記してよい。判定は層 0 だけで行い、層 a で判定を変えない。
+   - MLX 比 = fandhe-ai（rev2・層 0）の med ÷ MLX の med。Metal は MLX GPU、CPU は MLX CPU で割る。add・fill それぞれ。
+   - #5038 の「段階ごとの見込み」と #5036 の目安（CPU が MLX CPU の 1.3〜1.4 倍）は実測と別の列に書き、推定値で実測の穴を埋めない。
+5. hard 条件: 全 run で all_finite=true・pad_row_zero=true（層 0・a）。同じ device・mode の loss_first が 3 リビジョンで一致（相対 1e-3 未満 または 絶対 1e-5 未満）。round が 3 以上。不成立は判定不能として記録する。
+6. 中断と取り直し: 事前ゲートが発火したら静まるまで待つ。事後ゲートが発火した run（MLX は round）は値を捨てて取り直す（同じ run を最大 3 回）。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・hard 条件の不成立・同じ日に測り終えられない場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。推定値・合成値で穴を埋めない。
+7. 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep・zgrep で 0 件を確かめる。
+8. 集計: scripts/bench/framework-compare/summarize_fix_c3_5024.py steps <root> を、対ごと（rev0→rev1、rev1→rev2）に before-／after- の名前の symlink を並べた一時ディレクトリへ適用し、med と min–max の表を得る。同スクリプトの「判定」列（E 用の閾値 0.95 ms）は使わず、Δ と S_pair から本手順 4. で判定する。
+9. 範囲外: 層 d・Metal System Trace・powermetrics・M5/M4 Max/CUDA・段 2 以降の試作。fandhe-edge-model#895 への投稿は所有者が行う（本記録は材料だけを書く）。
+
+実施記録（測定後に追記する）:
+- 実施: 2026-12-11 07:45〜08:40 UTC（hw-lock 07:45:46 取得・08:40:06 解放）。ビルド 3 本（sha256 は互いに異なる。bin-sha256.txt）→ Spotlight 待ち（07:51:23 に静まる）→ 6 run（07:51:54〜08:34:43）→ MLX 5 round（〜08:40:06）。
+- ps ゲート: run と MLX round の前後 22 回（gate_outer.log の gate ok 22 件）と round ごとの 60 回（rev*/gate_rounds.log の gate ok 各 10 件）がすべて通り、発火なし。取り直し 0 回（driver.log に gate fired なし）。中断なし。Mac 上の driver.sh は本ディレクトリの driver.sh と同一（diff で確認）。
+- hard 条件: 全 device・mode で成立（all_finite・pad_row_zero・loss_first 2.198837 が 3 リビジョンで一致・round 5）。
+- 判定と MLX 比: docs/perf/train-c3-step-breakdown.md §28（集計は summary.txt）。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 を grep で検査し 0 件（置換の対象なし）。

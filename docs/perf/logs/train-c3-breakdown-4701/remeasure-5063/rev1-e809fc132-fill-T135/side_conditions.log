@@ -1,0 +1,90 @@
+== round1 pre 08:22:01
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.8 /usr/libexec/opendirectoryd
+  1.8 /usr/libexec/sharingd
+  1.8 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+  1.7 /usr/sbin/bluetoothd
+  1.0 /Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon
+== round1 post 08:22:11
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  1.5 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.2 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds
+  1.2 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  0.9 /usr/sbin/bluetoothd
+  0.7 /usr/libexec/sharingd
+== round2 pre 08:23:11
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  3.0 /usr/libexec/trustd
+  3.0 /System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Resources/backgroundtaskmanagementd
+  2.1 /usr/libexec/smd
+  1.5 /usr/sbin/bluetoothd
+  1.5 /usr/libexec/sharingd
+== round2 post 08:23:21
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  0.4 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.4 /System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Resources/backgroundtaskmanagementd
+  0.3 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  0.3 /Library/Application Support/org.pqrs/Karabiner-Elements/Karabiner-Core-Service.app/Contents/MacOS/Karabiner-Core-Service
+  0.2 /usr/libexec/trustd
+== round3 pre 08:24:21
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  3.7 /usr/sbin/bluetoothd
+  2.6 /usr/libexec/opendirectoryd
+  2.4 /usr/sbin/cfprefsd
+  1.7 /usr/libexec/sharingd
+  0.8 /usr/libexec/rapportd
+== round3 post 08:24:31
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  4.0 /usr/sbin/bluetoothd
+  2.8 /usr/sbin/cfprefsd
+  1.9 /usr/libexec/sharingd
+  0.9 /usr/libexec/rapportd
+  0.8 /usr/libexec/nearbyd
+== round4 pre 08:25:32
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  5.6 /usr/libexec/airportd
+  4.1 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  4.0 /usr/libexec/configd
+  3.1 /usr/sbin/bluetoothd
+  2.7 /usr/libexec/opendirectoryd
+== round4 post 08:25:41
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.1 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.9 /usr/sbin/bluetoothd
+  1.5 /usr/libexec/sharingd
+  0.9 /System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
+  0.7 /usr/libexec/rapportd
+== round5 pre 08:26:41
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.0 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.8 /usr/sbin/bluetoothd
+  1.1 /usr/libexec/sharingd
+  1.1 /System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
+  0.8 /usr/libexec/opendirectoryd
+== round5 post 08:26:51
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+  2.1 /usr/libexec/sharingd
+  2.0 /usr/sbin/bluetoothd
+  1.0 /usr/libexec/rapportd
+  1.0 /usr/libexec/nearbyd
+  0.6 /System/Library/PrivateFrameworks/BackgroundTaskManagement.framework/Resources/backgroundtaskmanagementd
