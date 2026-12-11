@@ -461,6 +461,35 @@ fn parallel_kernel_errors_match_reference() {
     }
 }
 
+/// 空形（c == 0・t == 0・k 付き空 w）でも並列経路が panic せず、参照核と同じ結果になる。
+#[test]
+fn parallel_kernel_empty_shapes_match_reference() {
+    let p4 = pool(4);
+    let need = ConvPoolNeed {
+        dx: true,
+        dw: true,
+        db: true,
+    };
+    // (n, c, o, t, k, padding)
+    for (n, c, o, t, k, pad) in [(2, 2, 3, 0, 2, 3), (2, 0, 3, 6, 2, 1), (2, 2, 0, 6, 2, 1)] {
+        let x = lcg_tensor(n * c * t, &[n, c, t], 1);
+        let w = lcg_tensor(o * c * k, &[o, c, k], 2);
+        let t_out = t + 2 * pad + 1 - k;
+        let g = lcg_tensor(n * o, &[n, o], 3);
+        let arg = Tensor::new(vec![0i32; n * o], &[n, o]).unwrap();
+        assert!(t_out >= 1);
+        for og in [0, 1, 2] {
+            let par = p4.install(|| sparse_backward_with(&x, &w, &arg, &g, pad, need, og, 0));
+            let seq = sparse_backward_ref(&x, &w, &arg, &g, pad, need);
+            match (par, seq) {
+                (Ok(a), Ok(b)) => assert_eq!(grads_bits(&a), grads_bits(&b)),
+                (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+                (a, b) => panic!("par={:?} seq={:?}", a.is_ok(), b.is_ok()),
+            }
+        }
+    }
+}
+
 /// 上流・pooled が非有限の行。層 B（密な逆伝播）が未実装でも壊れないことだけを要求し、
 /// 逆伝播が `Ok` のときは eager と `to_bits` 一致を確かめる。
 #[test]

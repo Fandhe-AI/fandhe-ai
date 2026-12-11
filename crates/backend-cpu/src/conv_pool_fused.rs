@@ -150,7 +150,9 @@ pub fn sparse_backward_with(
         .saturating_mul(k)
         .saturating_mul(t_out)
         .saturating_add(o.saturating_mul(c).saturating_mul(k));
-    if o_group == 0 || rayon::current_num_threads() <= 1 || work < min_par_elems {
+    // 出力の分割幅が 0 になる空形（`par_chunks_mut(0)` は panic）は参照核へ委譲する。
+    let degenerate = n * c * t == 0 || o * c * k == 0;
+    if o_group == 0 || degenerate || rayon::current_num_threads() <= 1 || work < min_par_elems {
         return sparse_backward_ref(x, w, arg, g, padding, need);
     }
 
