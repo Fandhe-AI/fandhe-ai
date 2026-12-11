@@ -591,7 +591,7 @@ pub(crate) enum Op {
     ///
     /// - 常に実体化済み（`push_eager`）。`mask` は勾配を持たない（入口が拒否する）
     /// - `arg`: `[N, O]` の first-match 時間位置。relu のゲートが閉じた lane は `-1`
-    /// - `dense_bwd`: pooled に非有限がある（密な逆伝播が要る合図。現状は VJP が型付きエラーで拒否）
+    /// - `dense_bwd`: pooled に非有限がある、または backend が申告した（密な逆伝播〈層 B〉で eager と同じ VJP を再計算する合図）
     /// - checkpoint 非適格・create_graph 非対応（子テープで再生できる演算列を持たない）
     Conv1dReluAddMax {
         input: NodeId,
