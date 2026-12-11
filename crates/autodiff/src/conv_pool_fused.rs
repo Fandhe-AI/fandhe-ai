@@ -10,9 +10,12 @@ use std::collections::BTreeMap;
 use fandhe_ai_tensor_core::conv_pool_ref::{
     ConvPoolGrads, ConvPoolNeed, ConvPoolPrecheckArgs, precheck, sparse_backward_ref,
 };
-use fandhe_ai_tensor_core::{BackendError, BackendOps, ScalarDType, Tensor};
+use fandhe_ai_tensor_core::{
+    BackendError, BackendOps, Conv2dParams, ScalarDType, Tensor, conv2d_out_shape,
+};
 
 use crate::error::AutodiffError;
+use crate::grad::{ConvTargets, conv2d_vjp_dispatch};
 use crate::tape::{NodeId, Op, TapeNode, materialize_fallible};
 use crate::var::Var;
 
@@ -29,6 +32,9 @@ pub struct ConvPoolFusedStats {
     pub bwd_sparse_backend: u64,
     /// 参照核の疎な逆伝播を使った回数。
     pub bwd_sparse_ref: u64,
+    /// 密な再計算（層 B）で逆伝播した回数。鍵は `dense_bwd`（pooled の非有限・backend の申告）か
+    /// `upstream_non_finite`。両方当てはまるときは `dense_bwd`。
+    pub bwd_dense: BTreeMap<&'static str, u64>,
 }
 
 thread_local! {
@@ -200,25 +206,22 @@ pub(crate) fn conv1d_relu_add_max_core<'t>(
 
 /// `Op::Conv1dReluAddMax` の VJP。寄与は dX → dW → db の順で、勾配を要するものだけ返す（mask は無し）。
 ///
-/// 密な逆伝播（層 B。#5083）が未実装のため、`dense_bwd` または上流に非有限があれば型付きエラーにする
-/// （疎な経路で計算すると eager 合成との `to_bits` 一致が崩れる）。
+/// - `dense_bwd` か上流に非有限があれば、eager 合成と同じ関数で conv 出力を計算し直す密な VJP（層 B）。
+///   理由が重なるときは `dense_bwd` を数える
+/// - それ以外は backend の疎な逆伝播（`Unsupported` なら参照核）
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sparse_vjp(
+pub(crate) fn backward_contributions(
     nodes: &[TapeNode],
     ops: &dyn BackendOps,
     upstream: &Tensor<f32>,
     input: NodeId,
     weight: NodeId,
     bias: Option<NodeId>,
+    mask: NodeId,
     padding: usize,
     arg: &Tensor<i32>,
     dense_bwd: bool,
 ) -> Result<Vec<(NodeId, Tensor<f32>)>, AutodiffError> {
-    if dense_bwd || upstream.host_slice().iter().any(|v| !v.is_finite()) {
-        return Err(AutodiffError::Backward(
-            "Op::Conv1dReluAddMax: 非有限の値を含む逆伝播（密な再計算）は未実装（#5083）".into(),
-        ));
-    }
     let need = ConvPoolNeed {
         dx: nodes[input.0].requires_grad,
         dw: nodes[weight.0].requires_grad,
@@ -226,6 +229,20 @@ pub(crate) fn sparse_vjp(
     };
     if !(need.dx || need.dw || need.db) {
         return Ok(Vec::new());
+    }
+    let reason = if dense_bwd {
+        Some("dense_bwd")
+    } else if upstream.host_slice().iter().any(|v| !v.is_finite()) {
+        Some("upstream_non_finite")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        let out = dense_vjp(
+            nodes, ops, upstream, input, weight, bias, mask, padding, need,
+        )?;
+        bump(|s| *s.bwd_dense.entry(reason).or_insert(0) += 1);
+        return Ok(out);
     }
     let xv = materialize_fallible(nodes, ops, input)?;
     let wv = materialize_fallible(nodes, ops, weight)?;
@@ -270,5 +287,148 @@ pub(crate) fn sparse_vjp(
     push(need.dx, Some(input), grads.dx, xv.shape(), "dx")?;
     push(need.dw, Some(weight), grads.dw, wv.shape(), "dw")?;
     push(need.db, bias, grads.db, &[wv.shape()[0]], "db")?;
+    Ok(out)
+}
+
+/// 密な VJP（層 B）。eager 合成（conv → relu → add → max）と同じ関数で conv 出力 `c` と max 値を
+/// 計算し直し、後ろから eager と同じ VJP を適用する。max の値は融合ノードの pooled を使わず再計算する。
+///
+/// add の VJP は rank 3・同形状では恒等（mask は勾配なし。入口の precheck が保証）。
+#[allow(clippy::too_many_arguments)]
+fn dense_vjp(
+    nodes: &[TapeNode],
+    ops: &dyn BackendOps,
+    upstream: &Tensor<f32>,
+    input: NodeId,
+    weight: NodeId,
+    bias: Option<NodeId>,
+    mask: NodeId,
+    padding: usize,
+    need: ConvPoolNeed,
+) -> Result<Vec<(NodeId, Tensor<f32>)>, AutodiffError> {
+    let xv = materialize_fallible(nodes, ops, input)?;
+    let wv = materialize_fallible(nodes, ops, weight)?;
+    let bv = bias
+        .map(|b| materialize_fallible(nodes, ops, b))
+        .transpose()?;
+    let mv = materialize_fallible(nodes, ops, mask)?;
+    let (xs, ws) = (xv.shape(), wv.shape());
+    if xs.len() != 3 || ws.len() != 3 {
+        return Err(contract_err(format!(
+            "conv1d_relu_add_max dense vjp: rank 契約違反 (x={xs:?}, w={ws:?})"
+        )));
+    }
+    let (n, c_in, t) = (xs[0], xs[1], xs[2]);
+    let (o, k) = (ws[0], ws[2]);
+    let params = Conv2dParams::new([1, k], [1, 1], [0, padding], [1, 1], 1)
+        .map_err(AutodiffError::Backend)?;
+    let x_shape4 = [n, c_in, 1, t];
+    let w_shape4 = [o, ws[1], 1, k];
+    let out4 = conv2d_out_shape(&x_shape4, &w_shape4, &params).map_err(AutodiffError::Shape)?;
+    let t_out = out4[3];
+    let x4 = xv
+        .contiguous()
+        .reshape(&x_shape4)
+        .map_err(AutodiffError::Shape)?;
+    let w4 = wv
+        .contiguous()
+        .reshape(&w_shape4)
+        .map_err(AutodiffError::Shape)?;
+
+    // conv の順伝播（`Var::conv2d` と同じ関数・同じ col 保持規則）。
+    let keep_col = !crate::conv_backward_resident::conv2d_backward_expects_resident(
+        ops, &x_shape4, &w_shape4, &params,
+    );
+    let mut saved_col = None;
+    let c4 = match crate::conv_forward_resident::conv2d_forward_resident(
+        ops, &x4, &w4, bv, &params, &out4,
+    )? {
+        Some(v) => v,
+        None => {
+            let (v, col) =
+                crate::grad::conv2d_with_fallback_keep_col(ops, &x4, &w4, bv, &params, &out4)?;
+            saved_col = if keep_col { col } else { None };
+            v
+        }
+    };
+    if c4.shape() != out4 {
+        return Err(AutodiffError::Backend(BackendError::ShapeMismatch(
+            fandhe_ai_tensor_core::ShapeError::ShapeMismatch {
+                lhs: c4.shape().to_vec(),
+                rhs: out4.to_vec(),
+            },
+        )));
+    }
+    let c = c4.reshape(&[n, o, t_out]).map_err(AutodiffError::Shape)?;
+
+    // relu → add → max（eager の per-op 経路）。
+    let a = ops
+        .add(&ops.relu(&c).map_err(AutodiffError::Backend)?, mv)
+        .map_err(AutodiffError::Backend)?;
+    let m = ops.max(&a, Some(2)).map_err(AutodiffError::Backend)?;
+    if a.shape() != [n, o, t_out] || m.shape() != [n, o] || upstream.shape() != [n, o] {
+        return Err(contract_err(format!(
+            "conv1d_relu_add_max dense vjp: shape 契約違反 (a={:?}, m={:?}, g={:?})",
+            a.shape(),
+            m.shape(),
+            upstream.shape()
+        )));
+    }
+
+    // 後ろから eager と同じ VJP: max → (add は恒等) → relu → reshape → conv。
+    let g_a = crate::grad::extremum_first_match_vjp(&a, Some(2), &m, upstream);
+    let g_c = crate::grad::elementwise_mul_mask(&g_a, &c, |v| v > 0.0);
+    let g4 = g_c
+        .contiguous()
+        .reshape(&[n, o, 1, t_out])
+        .map_err(AutodiffError::Shape)?;
+    let mut contributions = conv2d_vjp_dispatch(
+        ops,
+        nodes,
+        &g4,
+        &x4,
+        &w4,
+        ConvTargets {
+            input,
+            weight,
+            bias,
+        },
+        &params,
+        saved_col,
+    )?;
+
+    // 入力と重みが同一ノードのとき NodeId は重複する。dx → dw → db の返却順に 1 件ずつ消費する。
+    let mut take = |want: bool,
+                    id: Option<NodeId>,
+                    shape: &[usize],
+                    name: &str|
+     -> Result<Option<(NodeId, Tensor<f32>)>, AutodiffError> {
+        if !want {
+            return Ok(None);
+        }
+        let found = id
+            .and_then(|id| contributions.iter().position(|(i, _)| *i == id))
+            .map(|pos| contributions.remove(pos));
+        let Some((id, g)) = found else {
+            return Err(contract_err(format!(
+                "conv1d_relu_add_max dense vjp: {name} が要求されたが返されなかった"
+            )));
+        };
+        if g.numel() != shape.iter().product::<usize>() {
+            return Err(contract_err(format!(
+                "conv1d_relu_add_max dense vjp: {name} の shape 契約違反 ({:?} != {shape:?})",
+                g.shape()
+            )));
+        }
+        let g = g
+            .contiguous()
+            .reshape(shape)
+            .map_err(AutodiffError::Shape)?;
+        Ok(Some((id, g)))
+    };
+    let mut out = Vec::new();
+    out.extend(take(need.dx, Some(input), xs, "dx")?);
+    out.extend(take(need.dw, Some(weight), ws, "dw")?);
+    out.extend(take(need.db, bias, &[o], "db")?);
     Ok(out)
 }

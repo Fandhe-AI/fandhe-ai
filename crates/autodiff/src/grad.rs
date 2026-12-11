@@ -167,6 +167,35 @@ pub(crate) fn conv2d_composite_vjp(
     Ok(contributions)
 }
 
+/// `Op::Conv2d` の逆伝播の振り分け。能力のあるバックエンドは常駐 backward で完了待ちを 1 回にまとめ、
+/// 未対応は従来合成へ戻す。融合 Op の密な再計算（`conv_pool_fused`）も同じ経路を共有し、eager と同じ選択にする。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv2d_vjp_dispatch(
+    ops: &dyn BackendOps,
+    nodes: &[TapeNode],
+    upstream: &Tensor<f32>,
+    input_val: &Tensor<f32>,
+    weight_val: &Tensor<f32>,
+    t: ConvTargets,
+    params: &fandhe_ai_tensor_core::Conv2dParams,
+    saved_col: Option<Tensor<f32>>,
+) -> Result<Vec<(NodeId, Tensor<f32>)>, AutodiffError> {
+    if let Some(pending) = crate::conv_backward_resident::conv2d_backward_resident_begin(
+        ops,
+        input_val,
+        weight_val,
+        upstream,
+        params,
+        t.bias.is_some(),
+    )? {
+        let grads = crate::conv_backward_resident::conv2d_backward_resident_finish(ops, pending)?;
+        return Ok(conv2d_resident_contributions(t, grads));
+    }
+    conv2d_composite_vjp(
+        ops, nodes, upstream, input_val, weight_val, t, params, saved_col,
+    )
+}
+
 /// `Op::Conv2d` の逆伝播のうち、常駐 backward の積む段だけを行う（読み戻しは呼び出し側）。
 ///
 /// 積む段の結果。
@@ -1538,12 +1567,12 @@ pub(crate) fn vjp(
             input,
             weight,
             bias,
+            mask,
             padding,
             arg,
             dense_bwd,
-            ..
-        } => crate::conv_pool_fused::sparse_vjp(
-            nodes, ops, upstream, input, weight, bias, padding, &arg, dense_bwd,
+        } => crate::conv_pool_fused::backward_contributions(
+            nodes, ops, upstream, input, weight, bias, mask, padding, &arg, dense_bwd,
         )?,
         // `Var::conv2d`（im2col＋GEMM。イシュー #1764・設計 `docs/
         // conv-ops-design.md` §6）。forward の col は合成 backward の見込みのとき
@@ -1568,27 +1597,7 @@ pub(crate) fn vjp(
             check_conv2d_compute_dtype(compute_dtype)?;
             let input_val = materialize_fallible(nodes, ops, input)?;
             let weight_val = materialize_fallible(nodes, ops, weight)?;
-            // 能力のあるバックエンドは常駐 backward で完了待ちを 1 回にまとめる（未対応は従来合成へ）。
-            if let Some(pending) = crate::conv_backward_resident::conv2d_backward_resident_begin(
-                ops,
-                input_val,
-                weight_val,
-                upstream,
-                &params,
-                bias.is_some(),
-            )? {
-                let (d_input, d_weight, d_bias) =
-                    crate::conv_backward_resident::conv2d_backward_resident_finish(ops, pending)?;
-                return Ok(conv2d_resident_contributions(
-                    ConvTargets {
-                        input,
-                        weight,
-                        bias,
-                    },
-                    (d_input, d_weight, d_bias),
-                ));
-            }
-            conv2d_composite_vjp(
+            conv2d_vjp_dispatch(
                 ops,
                 nodes,
                 upstream,
