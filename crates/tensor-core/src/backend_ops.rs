@@ -4976,6 +4976,39 @@ pub trait BackendOps {
         ))
     }
 
+    /// `conv1d → relu → マスク加算 → 時間軸 max` の順伝播を融合して実行する（等級 1）。
+    /// - 前提: 呼び出し元が [`crate::conv_pool_ref::precheck`] を通している
+    /// - 戻り値: 同じ backend の eager 合成と `to_bits` 一致する契約
+    /// - エラー: 既定は `Unsupported`。`Unsupported`／`ShapeMismatch` は呼び出し元が eager へ戻る
+    fn conv1d_relu_add_max_forward(
+        &self,
+        _x: &Tensor<f32>,
+        _w: &Tensor<f32>,
+        _b: Option<&Tensor<f32>>,
+        _mask: &Tensor<f32>,
+        _padding: usize,
+    ) -> Result<crate::conv_pool_ref::ConvPoolForward, BackendError> {
+        Err(BackendError::Unsupported(
+            "conv1d_relu_add_max_forward: default fail-safe (no fused kernel available)".into(),
+        ))
+    }
+
+    /// [`Self::conv1d_relu_add_max_forward`] の疎な逆伝播。契約・前提は同じ。
+    /// 既定は `Unsupported`（参照核 [`crate::conv_pool_ref::sparse_backward_ref`] への戻しは呼び出し元が担う）。
+    fn conv1d_relu_add_max_backward(
+        &self,
+        _x: &Tensor<f32>,
+        _w: &Tensor<f32>,
+        _arg: &Tensor<i32>,
+        _g: &Tensor<f32>,
+        _padding: usize,
+        _need: crate::conv_pool_ref::ConvPoolNeed,
+    ) -> Result<crate::conv_pool_ref::ConvPoolGrads, BackendError> {
+        Err(BackendError::Unsupported(
+            "conv1d_relu_add_max_backward: default fail-safe (no fused kernel available)".into(),
+        ))
+    }
+
     /// REQ-14 の明示解放 API。このバックエンドのデバイスメモリプールがアイドル保持している
     /// バッファを全て解放する。CUDA で `has_async_alloc()` が真の環境では、自作プール層の解放に
     /// 加え driver 側 memory pool のトリム（`cuMemPoolTrimTo(0)` 相当）・2 回の対象 stream 同期を
@@ -6460,6 +6493,25 @@ mod tests {
         let mask = Tensor::new(vec![0.0, 1.0, 0.0, 0.0], &[4]).unwrap();
         let result = ops.run_relu_masked_fill_max(&x, &mask, -1.0e9, Some(0));
         assert!(matches!(result, Err(BackendError::Unsupported(_))));
+    }
+
+    #[test]
+    fn conv1d_relu_add_max_defaults_return_unsupported() {
+        let ops = MockOps(Device::Cpu);
+        let x = Tensor::new(vec![1.0; 6], &[2, 1, 3]).unwrap();
+        let w = Tensor::new(vec![1.0], &[1, 1, 1]).unwrap();
+        let mask = Tensor::new(vec![0.0; 6], &[2, 1, 3]).unwrap();
+        let fwd = ops.conv1d_relu_add_max_forward(&x, &w, None, &mask, 0);
+        assert!(matches!(fwd, Err(BackendError::Unsupported(_))));
+        let arg = Tensor::new(vec![0i32; 2], &[2, 1]).unwrap();
+        let g = Tensor::new(vec![1.0; 2], &[2, 1]).unwrap();
+        let need = crate::conv_pool_ref::ConvPoolNeed {
+            dx: true,
+            dw: true,
+            db: true,
+        };
+        let bwd = ops.conv1d_relu_add_max_backward(&x, &w, &arg, &g, 0, need);
+        assert!(matches!(bwd, Err(BackendError::Unsupported(_))));
     }
 
     #[test]

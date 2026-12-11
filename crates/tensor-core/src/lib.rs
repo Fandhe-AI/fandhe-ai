@@ -28,6 +28,7 @@ pub mod binning;
 mod broadcast;
 pub mod buffer;
 pub mod cast;
+pub mod conv_pool_ref;
 pub mod conv_transpose3d;
 pub mod creation;
 pub mod cumulative;
