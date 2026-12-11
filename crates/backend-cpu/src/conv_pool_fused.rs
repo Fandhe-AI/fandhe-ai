@@ -155,6 +155,8 @@ pub fn sparse_backward_with(
     if o_group == 0 || degenerate || rayon::current_num_threads() <= 1 || work < min_par_elems {
         return sparse_backward_ref(x, w, arg, g, padding, need);
     }
+    // 分割幅は o 以下に丸める（`o_group * c * k` の overflow と幅 0 を防ぐ。o > 0 は degenerate 判定で保証済み）。
+    let o_group = o_group.min(o);
 
     let (xv, wv, gv, av) = (
         x.contiguous(),

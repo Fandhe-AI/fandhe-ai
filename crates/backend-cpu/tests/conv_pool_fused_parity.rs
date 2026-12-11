@@ -558,3 +558,24 @@ fn non_finite_upstream_or_pooled_is_consistent_with_eager() {
         );
     }
 }
+
+/// 巨大な `o_group` でも分割幅の乗算が overflow・幅 0 にならず、参照核と一致する。
+#[test]
+fn parallel_kernel_huge_o_group_matches_reference() {
+    let p4 = pool(4);
+    let need = ConvPoolNeed {
+        dx: true,
+        dw: true,
+        db: true,
+    };
+    let (n, c, o, t, k) = (2, 2, 1, 1, 1);
+    let x = lcg_tensor(n * c * t, &[n, c, t], 1);
+    let w = lcg_tensor(o * c * k, &[o, c, k], 2);
+    let g = lcg_tensor(n * o, &[n, o], 3);
+    let arg = Tensor::new(vec![0i32; n * o], &[n, o]).unwrap();
+    let want = sparse_backward_ref(&x, &w, &arg, &g, 0, need).unwrap();
+    for og in [1usize << (usize::BITS - 1), usize::MAX] {
+        let got = p4.install(|| sparse_backward_with(&x, &w, &arg, &g, 0, need, og, 0).unwrap());
+        assert_eq!(grads_bits(&got), grads_bits(&want), "og={og}");
+    }
+}
