@@ -240,6 +240,12 @@ mod tests {
             l.push(t, y, z);
         }
         let (m, a) = reference(ys, zs);
+        // `f32::max` は ±0 の符号を規定しない（最適化の水準で結果が変わる）ため、
+        // 0 は符号を区別せず、それ以外は bit 一致で比べる。
+        if l.m == 0.0 && m == 0.0 {
+            assert_eq!(l.arg(), a, "{ys:?} {zs:?}");
+            return;
+        }
         assert_eq!(l.m.to_bits(), m.to_bits(), "{zs:?}");
         assert_eq!(l.arg(), a, "{ys:?} {zs:?}");
     }
