@@ -1,8 +1,9 @@
 # crates.io 公開ワークフロー（呼び出し側。Fandhe-AI/actions#413）。
 #
 # 処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（package / build /
-# verify / publish の 4 ジョブ。設計は同リポジトリの docs/crates-release.md、使い方は
-# crates-release/README.md）。本ファイルは入力・権限・直列化・リポジトリ固有の検査と値だけを持つ。
+# verify / precheck〔dry-run-only のときだけ〕/ publish〔publish のときだけ〕。設計は同リポジトリの
+# docs/crates-release.md、使い方は crates-release/README.md）。本ファイルは入力・権限・直列化・
+# リポジトリ固有の検査と値だけを持つ。
 # 手順の正は docs/crates-io-publishing-order.md §9・§11・§12。
 #
 # 変えてはならないもの:
@@ -30,7 +31,9 @@
 # Trusted Publishing は crates.io に既にあるクレートにしか登録できないため、新規クレートの初回公開は
 # 本ワークフローでは行えない（所有者の手順は docs/crates-io-publishing-order.md §9.6）。
 # publish ジョブは environment `crates-io-release`（required reviewers・deployment branch は main のみ）で
-# 動く。dry-run-only は publish ジョブが skip され、environment にも認証にも触れない。
+# 動く。dry-run-only は publish ジョブが skip され、environment にも認証にも触れない。代わりに precheck ジョブ
+# （contents: read だけ。トークン・environment なし）が publish の認証より前の検査（.crate のダイジェストの
+# 再照合・crates.io の owner の照合・公開状況の確認）を実 cargo で流す（Fandhe-AI/actions#541・#543）。
 # crates.io への到達性（index.crates.io・static.crates.io）を前提とする。
 name: crates.io release
 # run の一覧で対象・版・モードが分かるようにする（表示だけで、run: には展開しない）
@@ -124,8 +127,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # main 2026-12-06（Fandhe-AI/actions#462 の後）
-    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@69747d9afa096e65ef66671f8a962e554e3c26f6
+    # Fandhe-AI/actions の main（2026-12-11。#543 の dry-run でも publish の precheck を流す precheck ジョブを含む）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@863de1daaef8fe3664ed1709a00faa039306fe62
     with:
       # all の一覧は crate の選択肢（all を除く）と同じ 9 件。追加・削除するときは両方を変える。
       # fandhe-ai-backend-rocm を含めたまま公開する前に、#3159・#3867 の実機 parity の扱いを
@@ -135,12 +138,18 @@ jobs:
       mode: ${{ inputs.mode }}
       expected_sha: ${{ inputs.expected_sha }}
       auth: oidc
+      # crates.io の owner（Fandhe-AI/actions の docs/crates-release.md §7.7）。auth: oidc の mode: publish では必須で、
+      # 空だと dry-run の precheck も失敗する。対象の全 owner がこの集合に含まれないと publish が認証の前に止まる。
+      # 公開 9 クレートとも user の aLiz-Nancy だけ・team なし（2026-12-11 に crates.io の owner_user・owner_team の
+      # API で確認）。crates.io の owner を変えたら同じ PR で更新する
+      crates-io-owners: aLiz-Nancy
       environment: crates-io-release
       # .cargo/config.toml は置かない（置くなら中身を確かめて sha256 の pin に変える）
       cargo-config-sha256: absent
       # 9 件（all）の検証ビルド・dry-run は 1 件より長い（旧 release-all.yml の verify は 45 分）
       build-timeout-minutes: ${{ inputs.crate == 'all' && 45 || 30 }}
       verify-timeout-minutes: ${{ inputs.crate == 'all' && 45 || 30 }}
-      # 公開の時間の予算（同設計 §6.5）: 公開前のステップ 1320 秒 + N ×（作り直し 310 + 公開と事後照合 1360）
-      # + 余白 240。all（N = 9）は 16590 秒（約 277 分）なので 280 分、単体は 3230 秒なので既定の 55 分
-      publish-timeout-minutes: ${{ inputs.crate == 'all' && 280 || 55 }}
+      # 公開の時間の予算（同設計 §6.5）: 公開前のステップ 1320 秒 + N ×（作り直し 310 + 公開と事後照合 1360
+      # + OIDC のトークンの取り直し 90）+ 余白 240。all（N = 9）は 17400 秒（290 分）なので 290 分（429 の待ちは足さない。
+      # 足りなくなれば公開を始めずに止まり、同じ run の再開で続けられる）、単体（N = 1）は 3320 秒なので 56 分
+      publish-timeout-minutes: ${{ inputs.crate == 'all' && 290 || 56 }}
