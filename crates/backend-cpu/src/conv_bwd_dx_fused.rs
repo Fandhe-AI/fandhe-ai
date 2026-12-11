@@ -58,8 +58,7 @@ pub fn dx_fused(
     params: &Conv2dParams,
     min_tasks_gate: bool,
 ) -> Result<Option<Tensor<f32>>, BackendError> {
-    let weight = weight.contiguous();
-    let (Some(ws), Some(gs)) = (weight.as_slice(), g4.as_slice()) else {
+    let Some(gs) = g4.as_slice() else {
         return Ok(None);
     };
     let [n, cin, h_in, w_in] =
@@ -111,7 +110,7 @@ pub fn dx_fused(
     let plane = h_in.checked_mul(w_in).ok_or_else(overflow)?;
     let tasks = n.checked_mul(groups).ok_or_else(overflow)?;
     let scratch_len = k_g.checked_mul(p).ok_or_else(overflow)?;
-    if Some(ws.len()) != groups.checked_mul(w_slab) || Some(gs.len()) != tasks.checked_mul(g_slab) {
+    if Some(gs.len()) != tasks.checked_mul(g_slab) {
         return Ok(None);
     }
     // 本番の GEMM は `(m, n, k) = (K_g, P, Cout_g)` の Tn。専用カーネル経路が選ばれる形は本番経路へ戻す。
@@ -125,6 +124,14 @@ pub fn dx_fused(
         && (tasks < crate::thread_limit::effective_num_threads(rayon::current_num_threads()).max(2)
             || k_g.saturating_mul(p).saturating_mul(cout_g) > crate::ops::BATCH_PARALLEL_MAX_MNK)
     {
+        return Ok(None);
+    }
+    // 戻す判定をすべて終えてから重みを連続化する（戻す場合に呼び出し元と二重にコピーしない）。
+    let weight = weight.contiguous();
+    let Some(ws) = weight.as_slice() else {
+        return Ok(None);
+    };
+    if Some(ws.len()) != groups.checked_mul(w_slab) {
         return Ok(None);
     }
     let mut dx = vec![0.0f32; out_numel];
