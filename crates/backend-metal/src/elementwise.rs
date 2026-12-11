@@ -15,7 +15,7 @@
 //! コメント「ブロードキャスト」参照）。
 
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};
+use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLSize};
 
 use fandhe_ai_tensor_core::{BinaryElementwiseOp, UnaryElementwiseOp};
 
@@ -27,6 +27,18 @@ use crate::pipeline::{self, MtlPipeline};
 
 /// `shaders/elementwise.metal` のソース（5 カーネルを含む）。
 const ELEMENTWISE_MSL_SRC: &str = include_str!("shaders/elementwise.metal");
+
+/// 融合カーネル `ew_relu_mask_max_f32` の引数（`shaders/elementwise.metal` の `constant` 宣言と同順）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReluMaskMaxArgs {
+    pub lanes: u32,
+    pub axis_len: u32,
+    pub mask_div: u32,
+    pub mask_len: u32,
+    /// 0 = `mask + relu`・1 = `relu + mask`・2 = `masked_fill`。
+    pub mode: u32,
+    pub fill_value: f32,
+}
 
 /// 1 スレッドグループあたりのスレッド数（1 次元）。`crate::gemm` の
 /// `THREADGROUP_SIDE`（16×16・2 次元）とは無関係の独立したパラメータ
@@ -108,6 +120,8 @@ pub struct MetalElementwise {
     /// broadcast 付き `add`／`mul`（`ew_{add,mul}_bcast_f32`）。
     add_bcast_f32: objc2::rc::Retained<MtlPipeline>,
     mul_bcast_f32: objc2::rc::Retained<MtlPipeline>,
+    /// `relu → マスク → 最終軸 max` の融合（イシュー #5059。`crate::relu_mask_max`）。
+    relu_mask_max_f32: objc2::rc::Retained<MtlPipeline>,
 }
 
 impl MetalElementwise {
@@ -143,7 +157,11 @@ impl MetalElementwise {
         let add_bcast_f32 = pipeline::make_pipeline(ctx.device(), &library, "ew_add_bcast_f32")?;
         let mul_bcast_f32 = pipeline::make_pipeline(ctx.device(), &library, "ew_mul_bcast_f32")?;
 
+        let relu_mask_max_f32 =
+            pipeline::make_pipeline(ctx.device(), &library, "ew_relu_mask_max_f32")?;
+
         Ok(Self {
+            relu_mask_max_f32,
             add_bcast_f32,
             mul_bcast_f32,
             add_f32,
@@ -317,6 +335,61 @@ impl MetalElementwise {
         })?;
 
         Ok(out_buf.read_to_vec())
+    }
+
+    /// 融合カーネル `ew_relu_mask_max_f32` を起動できるか。simdgroup 幅が 32 で、threadgroup 幅 256 を
+    /// 持てるときだけ真（外れたら呼び出し元は従来の 3 dispatch 経路へ戻す）。
+    pub(crate) fn relu_mask_max_available(&self) -> bool {
+        let p = &self.relu_mask_max_f32;
+        p.threadExecutionWidth() == crate::relu_mask_max_model::FUSED_SIMD_WIDTH
+            && p.maxTotalThreadsPerThreadgroup()
+                >= crate::relu_mask_max_model::FUSED_THREADGROUP_WIDTH
+    }
+
+    /// 呼び出し元の encoder へ融合カーネル（`relu → マスク → 最終軸 max`）を積む（`relu_mask_max` 専用）。
+    /// - 前提: [`Self::relu_mask_max_available`] が真。`args` は検証済みで、`x`・`y` は `lanes * axis_len` 要素、
+    ///   `mask` は `args.mask_len` 要素、`max` は `lanes` 要素以上
+    pub(crate) fn encode_relu_mask_max(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x: &MetalBuffer,
+        mask: &MetalBuffer,
+        y: &MetalBuffer,
+        max: &MetalBuffer,
+        args: &ReluMaskMaxArgs,
+    ) {
+        encoder.setComputePipelineState(&self.relu_mask_max_f32);
+        crate::encoder_args::set_buffer_arg(encoder, x.raw(), 0);
+        crate::encoder_args::set_buffer_arg(encoder, mask.raw(), 1);
+        crate::encoder_args::set_buffer_arg(encoder, y.raw(), 2);
+        crate::encoder_args::set_buffer_arg(encoder, max.raw(), 3);
+        // `constant float& fill_value`（index 9）は 4 バイトの bit 列として同じ値になる。
+        crate::encoder_args::set_u32_args(
+            encoder,
+            &[
+                args.lanes,
+                args.axis_len,
+                args.mask_div,
+                args.mask_len,
+                args.mode,
+                args.fill_value.to_bits(),
+            ],
+            4,
+        );
+        let width = crate::relu_mask_max_model::FUSED_THREADGROUP_WIDTH;
+        let threads = args.lanes as usize * crate::relu_mask_max_model::FUSED_SIMD_WIDTH;
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: threads.div_ceil(width),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width,
+                height: 1,
+                depth: 1,
+            },
+        );
     }
 
     /// 呼び出し元の encoder へ `relu` を積む（`relu_add_max` 専用。同期・転送は呼び出し元が担う）。

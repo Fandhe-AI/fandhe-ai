@@ -241,3 +241,95 @@ kernel void ew_relu_mask_select_f32(
         }
     }
 }
+
+// ---- relu → マスク → 最終軸 max の融合（イシュー #5059）----
+//
+// `relu → add_bcast／masked_fill → reduce_max_axis` の 3 dispatch を 1 dispatch にまとめ、
+// y（マスク適用後）と max を書く。意味論の正と bit 一致の対象:
+//   - relu: `ew_relu_f32`（`x > 0.0f ? x : 0.0f`。NaN・-0 は +0）
+//   - add: `ew_add_bcast_f32`（mode 0 = `mask + relu`、mode 1 = `relu + mask`）
+//   - fill: `ew_masked_fill_f32`（mode 2 = `mask != 0.0f ? fill_value : relu`。NaN の mask は真）
+//   - max: `reduce_max_axis_f32`（NaN は読み飛ばし・±0 は +0 優先・全部 NaN なら -inf）
+// 対象は最終軸の縮約（inner = 1）。x は `[lanes, axis_len]` の連続行列で、mask の添字は
+// `(row / mask_div) * axis_len + a`（`mask_div = 1`: x と同形、`mask_div = C`: `[B, 1, T]` のまま）。
+// 1 simdgroup が 1 行を担当し、各 thread が `a = lane, lane + W, ...` を読み書きする（連続）。
+// grid 位置の属性は `thread_position_in_grid`・`thread_index_in_simdgroup`・
+// `threads_per_simdgroup`（いずれもスカラー uint）だけで、ベクトル型と混ぜない。
+// 前提: threadgroup 幅は `threads_per_simdgroup` の倍数。ホスト側（`MetalElementwise`）が
+// `threadExecutionWidth == 32` と最大 threadgroup 幅を確認した場合だけ起動する。
+// `reduce.metal` の逐語コピー（NaN 判定・±0 を区別する全順序キー・-inf）。
+inline bool rmm_is_nan(uint bits) {
+    return ((bits >> 23) & 0xFFu) == 0xFFu && (bits & 0x7FFFFFu) != 0u;
+}
+
+inline uint rmm_max_key(uint bits) {
+    return (bits >> 31) == 1u ? ~bits : (bits | 0x80000000u);
+}
+
+#define RMM_NEG_INF_BITS 0xFF800000u
+
+// mode: 0 = add（mask が左オペランド）・1 = add（mask が右オペランド）・2 = fill。
+inline float rmm_elem(float xv, float mv, uint mode, float fill_value) {
+    float r = xv > 0.0f ? xv : 0.0f;
+    if (mode == 0u) {
+        return mv + r;
+    }
+    if (mode == 1u) {
+        return r + mv;
+    }
+    return (mv != 0.0f) ? fill_value : r;
+}
+
+// 1 simdgroup = 1 lane。simdgroup の各 thread が a = lane, lane + W, ... を担当し（x・y・mask の
+// 読み書きが連続 = coalesced）、最後に `simd_max` で全順序キーを縮約する。キーの全順序は max の
+// 結合順に依存しない（同キー = 同 bit）ため、逐次版と bit 一致する。
+// 前提: threadgroup 幅は `threads_per_simdgroup` の倍数（simdgroup が行をまたがない）。
+kernel void ew_relu_mask_max_f32(
+    device const float* x [[buffer(0)]],
+    device const float* mask [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    device float* out_max [[buffer(3)]],
+    constant uint& lanes [[buffer(4)]],
+    constant uint& axis_len [[buffer(5)]],
+    constant uint& mask_div [[buffer(6)]],
+    constant uint& mask_len [[buffer(7)]],
+    constant uint& mode [[buffer(8)]],
+    constant float& fill_value [[buffer(9)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_w [[threads_per_simdgroup]])
+{
+    uint row = gid / sg_w;
+    // row・mask_div は simdgroup 内で一様なので、早期 return は simd_max の一様性を壊さない。
+    if (row >= lanes || mask_div == 0u) {
+        return;
+    }
+    ulong numel = (ulong)lanes * (ulong)axis_len;
+    ulong base = (ulong)row * (ulong)axis_len;
+    ulong mbase = ((ulong)row / (ulong)mask_div) * (ulong)axis_len;
+    uint best_key = rmm_max_key(RMM_NEG_INF_BITS);
+    for (uint a = lane; a < axis_len; a += sg_w) {
+        ulong xi = base + (ulong)a;
+        ulong mi = mbase + (ulong)a;
+        float mv = (mi < (ulong)mask_len) ? mask[mi] : 0.0f;
+        float xv = (xi < numel) ? x[xi] : 0.0f;
+        float v = rmm_elem(xv, mv, mode, fill_value);
+        if (xi < numel) {
+            y[xi] = v;
+        }
+        uint bits = as_type<uint>(v);
+        if (rmm_is_nan(bits)) {
+            continue;
+        }
+        uint key = rmm_max_key(bits);
+        if (key > best_key) {
+            best_key = key;
+        }
+    }
+    uint k = simd_max(best_key);
+    if (lane == 0u) {
+        // rmm_max_key の逆変換（上位ビットが立っていれば元は符号 0）。
+        uint bits = (k >> 31) == 1u ? (k & 0x7FFFFFFFu) : ~k;
+        out_max[row] = as_type<float>(bits);
+    }
+}
