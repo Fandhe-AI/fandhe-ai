@@ -62,7 +62,7 @@
 
 | 層 | いつ判定するか | 条件 | 戻り先 | カウンタ | 担当 |
 |---|---|---|---|---|---|
-| A（入口） | `precheck` | x・w・b が非有限、N=1、mask の値が {0, −1e9} 以外、全 pad の行、mask の形が対象外、mask が勾配を要する、stride・dilation・groups が 1 でない、`compute_dtype` が f32 でない | eager 合成のノード列をそのまま積む | `fwd_eager[reason]` | #5081・#5082 |
+| A（入口） | `precheck` | x・w・b が非有限、N=1、mask の値が {0, −1e9} 以外、全 pad の行、mask の形が対象外、mask が勾配を要する、stride・dilation・groups が 1 でない、`compute_dtype` が f32 でない | eager 合成のノード列をそのまま積む | `fwd_eager[reason]` | #5081・#5082（実装済み） |
 | A′（backend） | 能力メソッド呼び出し | `Unsupported`・`ShapeMismatch` を返したとき | A と同じ | 同上 | #5082 |
 | B（逆伝播の中） | VJP | `dense_bwd`（pooled が非有限）か、上流 g が非有限 | 融合ノードの VJP の中で conv の出力を eager と同じ関数で計算し直し、既存の VJP（max → relu → add → `conv2d_composite_vjp`）を順に適用する | `bwd_dense[reason]` | #5083 |
 
@@ -70,7 +70,7 @@
 - 同点（0・正）は層 B へ送らない（§3）。
 - 既存の再利用先: `conv2d_composite_vjp`（`grad.rs`）・`conv2d_with_fallback_keep_col`・`max_vjp`。順伝播の常駐入口の前例は `conv_forward_resident.rs::conv2d_forward_resident_unchecked`（`#[doc(hidden)]`）。
 
-## 6. Tape・create_graph との結線（予定）
+## 6. Tape・create_graph との結線（実装済み。#5082）
 
 - `is_checkpoint_eligible`（`tape.rs`）は false。
 - `for_each_input` は x・w・b・mask。
@@ -78,6 +78,10 @@
 - 寄与は x・w・b の 3 つで、順は dX → dW → db。mask は勾配なし。
 - 入口は自由関数 `#[doc(hidden)] pub fn __conv1d_relu_add_max`。`Var` のメソッドにはせず、facade から再エクスポートしない。eager のコードから自動で呼ぶ経路は作らない。
 - 診断は `__conv_pool_fused_stats_take()`。
+- 層 A′ のカウンタの鍵は `backend_unsupported`・`backend_shape_mismatch`。それ以外の backend エラーは `AutodiffError::Backend` で伝播し、eager へは戻さない。backend が返した pooled・arg の shape と arg の範囲は入口で検査し、契約違反は `KernelLaunchFailed`。
+- `compute_dtype` 理由は autodiff から到達しない（eager の `Var::conv1d` は常に f32 のため、入口は `precheck` へ常に f32 を渡す）。この検査は tensor-core の `precheck` 単体テストが担う。
+- 層 B（#5083）が入るまでは、`dense_bwd` か非有限の上流を持つ逆伝播を `AutodiffError::Backward` で拒否する（疎な経路で計算すると `to_bits` 一致が崩れるため）。
+- facade の `api_surface.rs` の create_graph 拒否表（`CG_REJECT_OPS`・`CG_FACADE_REJECT_MAP`）へ `Conv1dReluAddMax` を facade 未到達として加えた。
 
 ## 7. 進む・打ち切る基準
 

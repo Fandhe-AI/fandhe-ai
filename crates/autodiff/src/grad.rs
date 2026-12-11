@@ -1534,6 +1534,17 @@ pub(crate) fn vjp(
             }
             contributions
         }
+        Op::Conv1dReluAddMax {
+            input,
+            weight,
+            bias,
+            padding,
+            arg,
+            dense_bwd,
+            ..
+        } => crate::conv_pool_fused::sparse_vjp(
+            nodes, ops, upstream, input, weight, bias, padding, &arg, dense_bwd,
+        )?,
         // `Var::conv2d`（im2col＋GEMM。イシュー #1764・設計 `docs/
         // conv-ops-design.md` §6）。forward の col は合成 backward の見込みのとき
         // `saved_col` に保持され、`None` のときだけ im2col を再計算する。GEMM は常に

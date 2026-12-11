@@ -170,3 +170,157 @@ impl BackendOps for LowPrecisionTestOps {
 pub(crate) fn low_precision_test_ops() -> Box<dyn BackendOps + Send> {
     Box::new(LowPrecisionTestOps)
 }
+
+/// 融合 conv プールの能力メソッドの振る舞い（`FusedPoolTestOps`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FusedFwdMode {
+    /// eager 合成（`TestOps`）で pooled・arg を求めて返す。
+    Ok,
+    Unsupported,
+    ShapeMismatch,
+    /// `Unsupported`／`ShapeMismatch` 以外の失敗（eager へ戻さない）。
+    OtherErr,
+    /// pooled の形が契約外。
+    BadShape,
+    /// arg が範囲外。
+    BadArg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FusedBwdMode {
+    /// 既定の `Unsupported`（参照核へ戻る）。
+    Unsupported,
+    /// 参照核へ委譲して `Ok` を返す（backend が実装した扱い）。
+    Ref,
+    OtherErr,
+    /// 要求された量を `None` で返す。
+    MissingGrad,
+}
+
+/// `TestOps` に融合 conv プールの能力メソッド 2 つを足したテスト専用 `BackendOps`。
+pub(crate) struct FusedPoolTestOps {
+    pub(crate) fwd: FusedFwdMode,
+    pub(crate) bwd: FusedBwdMode,
+}
+
+impl BackendOps for FusedPoolTestOps {
+    fn device(&self) -> Device {
+        Device::Cpu
+    }
+    fn gemm(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        TestOps.gemm(a, b)
+    }
+    fn add(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        TestOps.add(a, b)
+    }
+    fn mul(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        TestOps.mul(a, b)
+    }
+    fn relu(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        TestOps.relu(a)
+    }
+    fn exp(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        TestOps.exp(a)
+    }
+    fn tanh(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        TestOps.tanh(a)
+    }
+    fn sum(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+        TestOps.sum(a, dim)
+    }
+    fn max(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+        TestOps.max(a, dim)
+    }
+
+    fn conv1d_relu_add_max_forward(
+        &self,
+        x: &Tensor<f32>,
+        w: &Tensor<f32>,
+        b: Option<&Tensor<f32>>,
+        mask: &Tensor<f32>,
+        padding: usize,
+    ) -> Result<fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward, BackendError> {
+        use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward;
+        match self.fwd {
+            FusedFwdMode::Unsupported => {
+                return Err(BackendError::Unsupported("test: fwd unsupported".into()));
+            }
+            FusedFwdMode::ShapeMismatch => {
+                return Err(BackendError::ShapeMismatch(
+                    fandhe_ai_tensor_core::ShapeError::ElementCountOverflow,
+                ));
+            }
+            FusedFwdMode::OtherErr => {
+                return Err(BackendError::KernelLaunchFailed("test: fwd other".into()));
+            }
+            _ => {}
+        }
+        // eager 合成を別テープで実行し、conv 出力と relu+mask の値から arg を求める。
+        let be = |e: crate::error::AutodiffError| BackendError::KernelLaunchFailed(e.to_string());
+        let tape = crate::tape::Tape::new_with_ops(test_ops());
+        let (xv, wv, mv) = (
+            tape.var_no_grad(x),
+            tape.var_no_grad(w),
+            tape.var_no_grad(mask),
+        );
+        let bv = b.map(|b| tape.var_no_grad(b));
+        let y = xv.conv1d(&wv, bv.as_ref(), 1, padding, 1, 1).map_err(be)?;
+        let r = y.relu().add(&mv).map_err(be)?;
+        let pooled = r.max(Some(2)).map_err(be)?.to_tensor();
+        let (yt, rt) = (y.to_tensor(), r.to_tensor());
+        let (n, o, t) = (yt.shape()[0], yt.shape()[1], yt.shape()[2]);
+        let (ys, rs, ps) = (yt.host_slice(), rt.host_slice(), pooled.host_slice());
+        let mut arg = vec![-1i32; n * o];
+        for lane in 0..n * o {
+            let row = lane * t..(lane + 1) * t;
+            if let Some(i) = rs[row.clone()].iter().position(|&v| v == ps[lane]) {
+                let yv = ys[row][i];
+                if yv > 0.0 {
+                    arg[lane] = i as i32;
+                }
+            }
+        }
+        let dense_bwd = ps.iter().any(|v| !v.is_finite());
+        let pooled = match self.fwd {
+            FusedFwdMode::BadShape => Tensor::new(ps.to_vec(), &[n * o]).expect("test: shape"),
+            _ => pooled.clone(),
+        };
+        if self.fwd == FusedFwdMode::BadArg {
+            arg[0] = i32::MAX;
+        }
+        Ok(ConvPoolForward {
+            pooled,
+            arg: Tensor::new(arg, &[n, o]).expect("test: shape"),
+            dense_bwd,
+        })
+    }
+
+    fn conv1d_relu_add_max_backward(
+        &self,
+        x: &Tensor<f32>,
+        w: &Tensor<f32>,
+        arg: &Tensor<i32>,
+        g: &Tensor<f32>,
+        padding: usize,
+        need: fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed,
+    ) -> Result<fandhe_ai_tensor_core::conv_pool_ref::ConvPoolGrads, BackendError> {
+        use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolGrads, sparse_backward_ref};
+        match self.bwd {
+            FusedBwdMode::Unsupported => Err(BackendError::Unsupported("test: bwd".into())),
+            FusedBwdMode::Ref => sparse_backward_ref(x, w, arg, g, padding, need),
+            FusedBwdMode::OtherErr => Err(BackendError::KernelLaunchFailed("test: bwd".into())),
+            FusedBwdMode::MissingGrad => Ok(ConvPoolGrads {
+                dx: None,
+                dw: None,
+                db: None,
+            }),
+        }
+    }
+}
+
+pub(crate) fn fused_pool_test_ops(
+    fwd: FusedFwdMode,
+    bwd: FusedBwdMode,
+) -> Box<dyn BackendOps + Send> {
+    Box::new(FusedPoolTestOps { fwd, bwd })
+}

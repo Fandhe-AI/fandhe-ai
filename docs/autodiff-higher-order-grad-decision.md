@@ -5387,6 +5387,10 @@ KlDiv の 1 階は融合カーネル `kl_div_loss_backward` を通り、Poisson�
 - スコープ外: `Prod`・`Nuc`・`Spectral` の実装、`TapeF64` の対象一覧（追跡表の項目 2）、GPU 実機 parity、新しい公開名、`docs/spec`、ruleset の変更。
 - 変えていないもの: `Op` の variant・payload・`supports_create_graph` の値・1 階の VJP・forward・facade の公開名とシグネチャ・`AutodiffError` の variant・tolerance・baseline・依存（`Cargo.toml`／`Cargo.lock`）・`unsafe`・`docs/spec`・既存節の本文。
 
+### 72.5 追記（イシュー #5082）
+
+F1 に `Conv1dReluAddMax`（conv1d → relu → マスク加算 → max の融合の内部 Op。facade 未到達。§21.2 A 区分相当）が加わった。facade 未到達の拒否は 5 件。拒否は autodiff 側の `conv_pool_fused_tests::create_graph_is_rejected` が固定する（`docs/autodiff-conv-pool-fused-op-design.md` §6）。
+
 ## 73. 実装記録（イシュー #3821・親 #3813。`CosineSimilarity`・`PairwiseDistance` を `create_graph` の拒否集合へ追加する）
 
 - 背景: C5 `Var::cosine_similarity`・C6 `Var::pairwise_distance` は新しい host `Op`（`Op::CosineSimilarity`・`Op::PairwiseDistance`）で実装した（`docs/autodiff-similarity-distance-decision.md` §13）。#3768 の Q9 (a)（<https://github.com/Fandhe-AI/fandhe-ai/issues/3768#issuecomment-6554564412>）で「`create_graph` は false で始め、別設計」と承認されている。
