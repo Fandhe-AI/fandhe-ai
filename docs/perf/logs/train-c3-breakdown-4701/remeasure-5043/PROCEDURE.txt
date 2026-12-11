@@ -32,6 +32,7 @@ powermetrics・sudo は使わない。Mac mini の設定は変えない。
 実施記録（測定後に追記する）:
 - 2026-12-11 00:12〜01:06 UTC に Mac mini（Apple M4・macOS 27.0.1）で実施。規則（上）は計測前のコミット 7af0c5e6b で固定し、測定後に変えていない。
 - 転送: 3 リビジョンの git archive を使った。各 sha は別々の target ディレクトリで release build し、3 つのバイナリの sha256 が互いに異なることを確認した（bin-sha256.txt）。
-- 手順からの差分: なし。最後のビルドの開始（00:13）から Spotlight が収まるまでは 5 分以内（上限 30 分以内）、ps ゲートの発火・中断・やり直しはなかった。計測順は rev0-add → rev1-add → rev2-add → rev2-fill → rev1-fill → rev0-fill、続けて MLX。
+- driver.sh の実装と 6. の違い: 計測の後に通す ps ゲート（gate_wait "post …"）は、発火すると静まるまで待つだけで、直前の計測値を捨てて取り直さない（6. は発火した run の数値を使わないと定める）。MLX の各 round の後のゲートも同じ。今回はこの差が結果に効いていない: gate_outer.log の post の記録は 11 か所（rev 6 組・MLX 5 round）すべて 1 件ずつで、driver.log に "gate fired" の行が無い（発火すると同じラベルの記録が待つたびに増える）。次に同じ driver を使うときは、事後ゲートの発火を計測側の取り直しへ返す形に直す。
+- 手順からの差分: 上の実装の違いのほかはなし。最後のビルドの開始（00:13）から Spotlight が収まるまでは 5 分以内（上限 30 分以内）、ps ゲートの発火・中断・やり直しはなかった。計測順は rev0-add → rev1-add → rev2-add → rev2-fill → rev1-fill → rev0-fill、続けて MLX。
 - 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスの grep が 0 件。
 - 集計は summarize_fix_c3_5024.py steps を対ごとに当て、summary.txt にまとめた。完了印の ALLDONE は記録から除いた。
