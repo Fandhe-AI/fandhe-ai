@@ -802,3 +802,212 @@ fn one_pass_sme_matches_composed() {
     #[cfg(not(target_arch = "aarch64"))]
     eprintln!("aarch64 以外のためスキップ");
 }
+
+// ---- 後ろ側 pad の省略（上界の検査つき）----
+
+const NEG: f32 = -1.0e9;
+
+/// n ごとの有効長 `valid[n]`（以降は pad）の mask。`full` なら `[n, o, t_out]`（行ごとに `valid + row % 3` 以内で変える）。
+fn tail_mask(valid: &[usize], o: usize, t_out: usize, full: bool) -> Tensor<f32> {
+    let rows = if full { o } else { 1 };
+    let mut v = Vec::new();
+    for &l in valid {
+        for r in 0..rows {
+            let l = if full { (l + r % 3).min(t_out) } else { l };
+            v.extend((0..t_out).map(|i| if i < l { 0.0 } else { NEG }));
+        }
+    }
+    Tensor::new(v, &[valid.len(), rows, t_out]).unwrap()
+}
+
+fn lcg_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    lcg_tensor(len, &[len], seed)
+        .host_slice()
+        .iter()
+        .map(|v| v * scale)
+        .collect()
+}
+
+struct Pad {
+    x: Tensor<f32>,
+    w: Tensor<f32>,
+    b: Option<Tensor<f32>>,
+    m: Tensor<f32>,
+    pad: usize,
+}
+
+fn pad_case(n: usize, c: usize, o: usize, t: usize, k: usize, valid: &[usize], full: bool) -> Pad {
+    let pad = k / 2;
+    let t_out = t + 2 * pad + 1 - k;
+    Pad {
+        x: Tensor::new(lcg_vec(n * c * t, 31, 1.0), &[n, c, t]).unwrap(),
+        w: Tensor::new(lcg_vec(o * c * k, 32, 1.0), &[o, c, k]).unwrap(),
+        b: Some(Tensor::new(lcg_vec(o, 33, 1.0), &[o]).unwrap()),
+        m: tail_mask(valid, o, t_out, full),
+        pad,
+    }
+}
+
+fn check_pad(p: &Pad, kcs: &[usize]) {
+    let ops = CpuBackendOps::new();
+    let want = fwd_bits(&forward_composed(&ops, &p.x, &p.w, p.b.as_ref(), &p.m, p.pad).unwrap());
+    let prod = fwd_bits(&forward(&ops, &p.x, &p.w, p.b.as_ref(), &p.m, p.pad).unwrap());
+    assert_eq!(prod, want, "forward");
+    let ck = p.w.shape()[1] * p.w.shape()[2];
+    for kern in host_kernels() {
+        for &kc in kcs.iter().chain(&[ck, ck + 1]) {
+            let Some(r) =
+                forward_one_pass_with(&p.x, &p.w, p.b.as_ref(), &p.m, p.pad, kern, kc).unwrap()
+            else {
+                continue;
+            };
+            assert_eq!(fwd_bits(&r), want, "{kern:?} kc={kc}");
+        }
+    }
+}
+
+/// 後ろ側 pad（省略が働く小さい値）。NR 境界の前後・n ごとに有効長が違う・行ごとに違う形を含む。
+#[test]
+fn trailing_pad_skip_matches_composed() {
+    for k in [3, 5, 7] {
+        for full in [false, true] {
+            let t = 135;
+            let t_out = t + 2 * (k / 2) + 1 - k;
+            let valid = [1, 7, 8, 9, 15, 16, 17, t_out - 1, t_out, 40];
+            check_pad(
+                &pad_case(valid.len(), 64, 128, t, k, &valid, full),
+                &[1, 7, 192, 256],
+            );
+        }
+    }
+    let valid = [3, 5, 12];
+    check_pad(&pad_case(3, 4, 5, 20, 3, &valid, true), &[1, 2, 3]);
+}
+
+/// 有効位置の値が極端に大きくても（上界不成立で全位置を計算するため）合成版と一致し、
+/// 合成版の arg が pad の領域を指す（省略が危険な入力であること）。
+#[test]
+fn trailing_pad_large_values_match_composed() {
+    let (n, c, o, t, k) = (2, 3, 4, 40, 3);
+    let valid = [10, 25];
+    let mut p = pad_case(n, c, o, t, k, &valid, false);
+    // 窓が pad 領域にかかる後ろの時刻だけ巨大、有効位置は小さい。
+    let mut x = lcg_vec(n * c * t, 41, 0.01);
+    for ni in 0..n {
+        for ci in 0..c {
+            for ti in 30..t {
+                x[(ni * c + ci) * t + ti] = 1e9;
+            }
+        }
+    }
+    p.x = Tensor::new(x, &[n, c, t]).unwrap();
+    p.w = Tensor::new(vec![1.0; o * c * k], &[o, c, k]).unwrap();
+    let ops = CpuBackendOps::new();
+    let r = forward_composed(&ops, &p.x, &p.w, p.b.as_ref(), &p.m, p.pad).unwrap();
+    assert!(
+        r.arg.host_slice().iter().any(|&a| a >= valid[0] as i32),
+        "入力が省略の危険を含まない"
+    );
+    check_pad(&p, &[1, 5, 256]);
+}
+
+/// 途中に挟まる pad では省かない。最初の pad より後ろの有効位置だけが一意の max になる。
+#[test]
+fn interior_pad_is_not_skipped() {
+    let (n, c, o, t, k) = (2, 1, 2, 20, 1);
+    let mut x = vec![0.1f32; n * t];
+    let mut m = vec![0.0f32; n * t];
+    for ni in 0..n {
+        x[ni * t + 15] = 5.0;
+        m[ni * t + 8..ni * t + 12].fill(NEG);
+        m[ni * t + 16..(ni + 1) * t].fill(NEG);
+    }
+    let p = Pad {
+        x: Tensor::new(x, &[n, c, t]).unwrap(),
+        w: Tensor::new(vec![1.0; o], &[o, c, k]).unwrap(),
+        b: None,
+        m: Tensor::new(m, &[n, 1, t]).unwrap(),
+        pad: 0,
+    };
+    let ops = CpuBackendOps::new();
+    let r = forward_composed(&ops, &p.x, &p.w, None, &p.m, 0).unwrap();
+    assert!(r.arg.host_slice().iter().all(|&a| a == 15));
+    check_pad(&p, &[1, 3]);
+}
+
+/// 省く n・大値で省かない n・途中 pad の n・pad なしの n を同じバッチに混ぜる。
+#[test]
+fn mixed_batch_matches_composed() {
+    let (n, c, o, t, k) = (4, 2, 3, 30, 3);
+    let t_out = t;
+    let mut x = lcg_vec(n * c * t, 51, 1.0);
+    for v in &mut x[(c * t)..(2 * c * t)] {
+        *v *= 1e9;
+    }
+    let mut m = Vec::new();
+    for ni in 0..n {
+        m.extend((0..t_out).map(|i| {
+            let pad = match ni {
+                0 | 1 => i >= 9,
+                2 => (4..6).contains(&i),
+                _ => false,
+            };
+            if pad { NEG } else { 0.0 }
+        }));
+    }
+    let p = Pad {
+        x: Tensor::new(x, &[n, c, t]).unwrap(),
+        w: Tensor::new(lcg_vec(o * c * k, 52, 1.0), &[o, c, k]).unwrap(),
+        b: Some(Tensor::new(lcg_vec(o, 53, 1.0), &[o]).unwrap()),
+        m: Tensor::new(m, &[n, 1, t_out]).unwrap(),
+        pad: 1,
+    };
+    check_pad(&p, &[1, 4, 256]);
+}
+
+/// 後ろ側 pad の mask と x・w・b の非有限の組み合わせ（backend 直呼び）。
+#[test]
+fn trailing_pad_non_finite_matches_composed() {
+    for (xv, wv, bv) in [
+        (f32::NAN, 1.0, 0.0),
+        (f32::INFINITY, 1.0, 0.0),
+        (1.0, f32::NAN, 0.0),
+        (1.0, f32::NEG_INFINITY, 0.0),
+        (1.0, 1.0, f32::NAN),
+        (1.0, 1.0, f32::INFINITY),
+    ] {
+        let mut p = pad_case(3, 2, 3, 12, 3, &[2, 6, 12], false);
+        let mut x = p.x.host_slice().to_vec();
+        x[5] = xv;
+        let mut w = p.w.host_slice().to_vec();
+        w[2] = wv;
+        let mut b = p.b.as_ref().unwrap().host_slice().to_vec();
+        b[1] = bv;
+        p.x = Tensor::new(x, &[3, 2, 12]).unwrap();
+        p.w = Tensor::new(w, &[3, 2, 3]).unwrap();
+        p.b = Some(Tensor::new(b, &[3]).unwrap());
+        check_pad(&p, &[3]);
+    }
+}
+
+#[test]
+fn trailing_pad_thread_count_does_not_change_bits() {
+    let valid = [5, 17, 30, 8];
+    let p = pad_case(4, 8, 16, 40, 5, &valid, true);
+    let f = || {
+        fwd_bits(
+            &forward_one_pass_with(
+                &p.x,
+                &p.w,
+                p.b.as_ref(),
+                &p.m,
+                p.pad,
+                OnePassKernel::Auto,
+                256,
+            )
+            .unwrap()
+            .unwrap(),
+        )
+    };
+    assert_eq!(pool(1).install(f), pool(4).install(f));
+}

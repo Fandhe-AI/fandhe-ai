@@ -6,6 +6,10 @@
 //!   NaN の伝播まで一致させる。padding の位置は `+0.0` を連鎖に残す。
 //! - max は t 昇順に `f32::max` で畳み、first-match は走査中にオンラインで保持する（eager の
 //!   「最終 max に `==` で一致する最初の t」と同じ結果）。
+//! - 後ろ側の詰め物（pad）の省略: mask の行が「`+0.0` の連続の後に `-1e9` だけが続く」形で、有効位置が
+//!   1 つ以上あり、上界 `|c| ≤ |b| + Σ|w|·max|x|`（1.01 倍）が 5e8 未満のときだけ、後ろの t タイルを
+//!   計算しない。そのとき pad の z は −5e8 以下で、有効位置で `m ≥ 0` になった lane は変化せず、
+//!   省いても状態は bit まで同じ。成り立たなければ全位置を計算する（`pad_skip_end`）。
 //! - 配車（スレッド分割）は呼び出し側が持つ。ここは n 1 本ぶんの決定的な計算だけを担う。
 
 use crate::gemm_blis::microkernel::Microkernel;
@@ -37,6 +41,102 @@ pub(super) struct Problem<'a> {
     pub mask_o: usize,
     pub padding: usize,
     pub kc: usize,
+    /// o ごとの `(Σ|w_o|, |b_o|)`（f64。bias なしは 0）。w・b に非有限がある・`ck` が大きいときは `None`（省略しない）。
+    pub pad_skip: Option<&'a [(f64, f64)]>,
+}
+
+/// 後ろ側 pad の省略を使うか（ロールバック用）。
+pub(super) const PAD_SKIP_ENABLED: bool = true;
+/// mask の pad 値（`conv_pool_ref` と同値）。
+const PAD_FILL: f32 = -1.0e9;
+/// 省略してよい `|y|` の上界（pad の z を確実に負へ保つ）。
+const PAD_SKIP_BOUND: f64 = 5.0e8;
+/// 丸め誤差（`(1+u)(1+γ_ck) < 1.005`、`ck <= PAD_SKIP_MAX_CK`）を覆う余裕。
+const PAD_SKIP_MARGIN: f64 = 1.01;
+pub(super) const PAD_SKIP_MAX_CK: usize = 65536;
+
+/// o ごとの `(Σ|w_o|, |b_o|)` を作る。省略できない条件なら `None`。
+pub(super) fn pad_skip_coeffs(
+    ws: &[f32],
+    bias: Option<&[f32]>,
+    o: usize,
+    ck: usize,
+) -> Option<Vec<(f64, f64)>> {
+    if !PAD_SKIP_ENABLED || ck > PAD_SKIP_MAX_CK || ck == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(o);
+    for oi in 0..o {
+        let row = ws.get(oi * ck..(oi + 1) * ck)?;
+        let mut a = 0f64;
+        for &v in row {
+            if !v.is_finite() {
+                return None;
+            }
+            a += f64::from(v.abs());
+        }
+        let mut bb = 0f64;
+        if let Some(b) = bias {
+            let bv = *b.get(oi)?;
+            if !bv.is_finite() {
+                return None;
+            }
+            bb = f64::from(bv.abs());
+        }
+        out.push((a, bb));
+    }
+    Some(out)
+}
+
+/// n 1 本ぶんで計算する t の上端（`1..=t_out`）。省略できなければ `t_out`。
+pub(super) fn pad_skip_end(p: &Problem<'_>, ni: usize, xn: &[f32]) -> usize {
+    let d = &p.dims;
+    let Some(coef) = p.pad_skip else {
+        return d.t_out;
+    };
+    if d.t_out == 0 || coef.len() != d.o {
+        return d.t_out;
+    }
+    let mut t_end = 0usize;
+    for r in 0..p.mask_o {
+        let Some(row) = p.mask.get((ni * p.mask_o + r) * d.t_out..) else {
+            return d.t_out;
+        };
+        let Some(row) = row.get(..d.t_out) else {
+            return d.t_out;
+        };
+        let valid = row
+            .iter()
+            .take_while(|v| v.to_bits() == 0.0f32.to_bits())
+            .count();
+        if valid == 0
+            || row[valid..]
+                .iter()
+                .any(|v| v.to_bits() != PAD_FILL.to_bits())
+        {
+            return d.t_out;
+        }
+        t_end = t_end.max(valid);
+    }
+    if t_end == 0 || t_end >= d.t_out {
+        return d.t_out;
+    }
+    let mut x_max = 0f64;
+    for &v in xn {
+        if !v.is_finite() {
+            return d.t_out;
+        }
+        x_max = x_max.max(f64::from(v.abs()));
+    }
+    // 「成立したら省く」の正形。NaN が混ざれば偽になり全位置を計算する。
+    if coef
+        .iter()
+        .all(|&(a, b)| PAD_SKIP_MARGIN * (b + a * x_max) < PAD_SKIP_BOUND)
+    {
+        t_end
+    } else {
+        d.t_out
+    }
 }
 
 /// 使うマイクロカーネルの指定（テスト・計測用の強制指定を含む）。
@@ -179,12 +279,28 @@ pub(super) fn run_n<K: Microkernel>(
 ) -> Result<(), BackendError> {
     let d = &p.dims;
     let xn = &p.xs[ni * d.c * d.t..(ni + 1) * d.c * d.t];
+    let t_end = pad_skip_end(p, ni, xn);
+    run_n_upto(kernel, p, ni, t_end, s, pooled_n, arg_n)
+}
+
+/// `run_n` の本体。t を `t_end` 未満だけ計算する。
+pub(super) fn run_n_upto<K: Microkernel>(
+    kernel: K,
+    p: &Problem<'_>,
+    ni: usize,
+    t_end: usize,
+    s: &mut Scratch,
+    pooled_n: &mut [f32],
+    arg_n: &mut [i32],
+) -> Result<(), BackendError> {
+    let d = &p.dims;
+    let xn = &p.xs[ni * d.c * d.t..(ni + 1) * d.c * d.t];
     let tiles = d.o.div_ceil(K::MR);
     for l in s.lanes.iter_mut() {
         *l = Lane::INIT;
     }
-    for t0 in (0..d.t_out).step_by(K::NR) {
-        let nr_eff = K::NR.min(d.t_out - t0);
+    for t0 in (0..t_end).step_by(K::NR) {
+        let nr_eff = K::NR.min(t_end - t0);
         s.cbuf.fill(0.0);
         for kc0 in (0..d.ck).step_by(p.kc) {
             let kc_len = p.kc.min(d.ck - kc0);
@@ -223,7 +339,114 @@ pub(super) fn run_n<K: Microkernel>(
 
 #[cfg(test)]
 mod tests {
-    use super::Lane;
+    use super::*;
+
+    const NEG: f32 = -1.0e9;
+
+    /// n=1・c=1・k=1・o=1 の最小形で `pad_skip_end` を呼ぶ。
+    fn end_of(
+        mask: &[f32],
+        mask_o: usize,
+        o: usize,
+        xmax: f32,
+        coef: Option<&[(f64, f64)]>,
+    ) -> usize {
+        let t_out = mask.len() / mask_o;
+        let xs = vec![xmax; t_out];
+        let p = Problem {
+            dims: Dims {
+                n: 1,
+                c: 1,
+                t: t_out,
+                o,
+                k: 1,
+                t_out,
+                ck: 1,
+            },
+            xs: &xs,
+            wpack: &[],
+            bias: None,
+            mask,
+            mask_o,
+            padding: 0,
+            kc: 1,
+            pad_skip: coef,
+        };
+        pad_skip_end(&p, 0, &xs)
+    }
+
+    fn tail(valid: usize, total: usize) -> Vec<f32> {
+        (0..total)
+            .map(|i| if i < valid { 0.0 } else { NEG })
+            .collect()
+    }
+
+    #[test]
+    fn pad_skip_end_skips_only_proven_tails() {
+        let c: &[(f64, f64)] = &[(1.0, 0.0)];
+        for (valid, total) in [(1, 20), (7, 20), (8, 20), (9, 20), (19, 20)] {
+            assert_eq!(end_of(&tail(valid, total), 1, 1, 1.0, Some(c)), valid);
+        }
+        // pad なし・全 pad・先頭 pad・途中 pad・-0.0・別の値・NaN は省かない。
+        let mut cases: Vec<Vec<f32>> = vec![
+            tail(20, 20),
+            tail(0, 20),
+            vec![NEG, 0.0, 0.0, 0.0],
+            vec![0.0, NEG, 0.0, NEG],
+            vec![-0.0, 0.0, NEG, NEG],
+            vec![0.0, 0.0, -2.0e9, -2.0e9],
+            vec![0.0, 0.0, f32::NAN, NEG],
+            vec![0.0, 0.0, 1.0, NEG],
+        ];
+        cases.push(tail(2, 4));
+        for (i, m) in cases.iter().enumerate() {
+            let want = if i == cases.len() - 1 { 2 } else { m.len() };
+            assert_eq!(end_of(m, 1, 1, 1.0, Some(c)), want, "{m:?}");
+        }
+        // 係数なしは省かない。
+        assert_eq!(end_of(&tail(2, 4), 1, 1, 1.0, None), 4);
+    }
+
+    #[test]
+    fn pad_skip_end_takes_max_valid_length_and_rejects_bad_row() {
+        let c: &[(f64, f64)] = &[(1.0, 0.0), (1.0, 0.0)];
+        let mut m = tail(3, 8);
+        m.extend(tail(5, 8));
+        assert_eq!(end_of(&m, 2, 2, 1.0, Some(c)), 5);
+        let mut m = tail(3, 8);
+        m.extend(vec![0.0, NEG, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(end_of(&m, 2, 2, 1.0, Some(c)), 8);
+    }
+
+    #[test]
+    fn pad_skip_end_checks_bound_and_non_finite_x() {
+        let m = tail(2, 4);
+        let ok: &[(f64, f64)] = &[(1.0, 0.0)];
+        assert_eq!(end_of(&m, 1, 1, 4.85e8_f32, Some(ok)), 2);
+        assert_eq!(end_of(&m, 1, 1, 4.96e8, Some(ok)), 4);
+        assert_eq!(end_of(&m, 1, 1, 1e30, Some(ok)), 4);
+        assert_eq!(end_of(&m, 1, 1, f32::NAN, Some(ok)), 4);
+        assert_eq!(end_of(&m, 1, 1, f32::INFINITY, Some(ok)), 4);
+        // bias 項も上界に入る。
+        assert_eq!(end_of(&m, 1, 1, 1.0, Some(&[(1.0, 5.0e8)])), 4);
+    }
+
+    #[test]
+    fn pad_skip_coeffs_reject_non_finite_and_large_ck() {
+        assert!(pad_skip_coeffs(&[1.0, -2.0], None, 1, 2).is_some_and(|v| v == [(3.0, 0.0)]));
+        assert!(pad_skip_coeffs(&[1.0, f32::NAN], None, 1, 2).is_none());
+        assert!(pad_skip_coeffs(&[1.0], Some(&[f32::INFINITY]), 1, 1).is_none());
+        assert!(pad_skip_coeffs(&[1.0], Some(&[-2.0]), 1, 1).is_some_and(|v| v == [(1.0, 2.0)]));
+        assert!(
+            pad_skip_coeffs(
+                &vec![0.0; PAD_SKIP_MAX_CK + 1],
+                None,
+                1,
+                PAD_SKIP_MAX_CK + 1
+            )
+            .is_none()
+        );
+    }
 
     fn reference(ys: &[f32], zs: &[f32]) -> (f32, i32) {
         let m = zs.iter().fold(f32::NEG_INFINITY, |a, &z| f32::max(a, z));
