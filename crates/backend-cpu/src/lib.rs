@@ -40,6 +40,9 @@ mod gather_scatter;
 pub mod gemm;
 pub mod gemm_blis;
 mod grad_reduce;
+// conv1d→relu→マスク加算→時間軸 max 融合 Op の CPU 実装（テスト・計測が `pub` 関数を直接呼ぶ）。
+#[doc(hidden)]
+pub mod conv_pool_fused;
 // conv 逆伝播 dX のスクラッチ融合（計測器・bit 一致テストが `pub` 関数を直接呼ぶ）。
 #[doc(hidden)]
 pub mod conv_bwd_dx_fused;
