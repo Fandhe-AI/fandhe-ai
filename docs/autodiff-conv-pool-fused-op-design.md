@@ -1,0 +1,125 @@
+# conv1d＋relu＋マスク加算＋時間方向 max の内部融合 Op（融合 Op 段 0）の設計記録
+
+イシュー #5080（親 #5098）。基準 HEAD は `d349bf233`。本書は設計の記録で、コード・依存・CI・`docs/spec`・tolerance・baseline・公開 API は変えない。
+
+## 0. 結論（要点）
+
+- C3 の 3 枝の「conv1d → relu → add(mask) → max(dim=2)」を、内部 Op 1 つ（`Op::Conv1dReluAddMax`。公開 API なし）にまとめる。
+- 契約は等級 1（§3）。同じ backend の eager 合成と `to_bits` で一致する。
+- 能力メソッド 2 つは既定 `Unsupported`（§4）。
+- 戻しの 3 層は A・A′・B（§5）。前提が崩れる入力は fail-closed で eager へ戻す。
+- 進む・打ち切る基準は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/RULE.txt` に測定前に固定した（本書に数値を二重に書かない）。
+
+## 1. 位置づけ・承認・境界
+
+- #5038 の段 1・2a・3 とは別の「融合 Op 段 0」である。結果で、段 1（facade に公開の融合関数を足す）へ進むかを決める。利用者側の動機は fandhe-edge-model#895。
+- 承認は #5098 本文の「承認」節に記録された 2026-12-11 の所有者の承認による。範囲は次のとおりで、広げない。
+  - 段 0 の実装と起票
+  - `#[doc(hidden)]` の入口が crates.io に出ることの許容
+  - 詰め物位置の省略（上界の検査つき）を等級 1 として入れること
+- 承認に含まれないもの: 段 1（公開の融合関数・REQ-12 との整合・crates.io への公開）、B4（事前合成）、段 3、CUDA 専用カーネル（cudarc の `launch` に新しい unsafe が要る）、embedding 逆伝播、mask の fill 方式、3 枝を 1 回の呼び出しにまとめること、tolerance の変更。
+- 既存の決定との関係:
+  - `docs/autodiff-metal-vjp-gpu-fusion-decision.md`（#4973）の C2 は #4974 で見送りになり、`docs/perf/train-c3-step-breakdown.md` §24.7 は「再提案しない」とする。段 0 は Tape の 1 ノードとしての融合 Op で、VJP の GPU 化はその backend の能力として実装する。Metal の能力の着手は #5089 の判定の後である。
+  - `docs/autodiff-graph-optimization-scope-decision.md` §5 の区分 A／B／C（B-3〜B-5 は bit 同一の契約）との関係も同様に整理が要る。
+  - これらとの区別を認めるかは所有者の判断（#5098 の承認の範囲）であり、本書では確定させない。
+
+## 2. 対象の演算と形
+
+- C3 の各枝: x `[N, C, T]`・w `[O, C, k]`・b `[O]`（省略可）・mask `[N, 1, T]` か `[N, O, T]`（値は 0 か −1e9）。
+- padding = k/2、stride・dilation・groups は 1、f32。出力は pooled `[N, O]`。
+- 「同じ backend の eager 合成」のノード列: `Var::conv1d` → relu → add(mask) → `max(dim=2)`。
+
+## 3. 契約（等級 1）
+
+- 等級 1: 同じ backend の eager 合成と、pooled・dX・dW・db（と loss・更新後の params）が `to_bits` で一致する。REQ-2 の統一複合判定止まりは段 0 では採らない（RULE.txt の K1）。本書で定義する語で、他の doc に先行定義はない。
+
+| 量 | 比べる相手 | 一致の条件 | 前提が崩れたとき |
+|---|---|---|---|
+| pooled | eager 合成の出力 | `to_bits` 一致 | eager へ戻す（A・A′） |
+| dX | eager 合成の VJP | `to_bits` 一致 | 非有限の上流は層 B で eager と同じ VJP を再計算 |
+| dW | 同上 | `to_bits` 一致 | 同上 |
+| db | 同上 | `to_bits` 一致 | 同上 |
+
+- 参照核の加算順（#5081 の進め方 3 の要約）:
+  - dW: f32 の積を f64 へ上げて n 昇順に蓄積。
+  - db: f64 で n 昇順。
+  - dX: o 昇順の `mul_add` 連鎖（+0 始まり）の後、col2im を kw 昇順の f64 で足す。
+- 同点の扱い: 0 の同点では relu のゲートが閉じて勾配 0（arg = −1）。正の同点は first-match（`extremum_first_match_vjp`〈`crates/autodiff/src/grad.rs`〉と同じ先頭の位置）。どちらも層 B へ送らない。
+- `to_bits` 一致が取れないときは許容誤差を変えず、所有者に戻す。
+
+## 4. 能力メソッド 2 つ（予定・未実装）
+
+`crates/tensor-core/src/backend_ops.rs` の `BackendOps` へ足す。以下の名前はすべて予定で、実装は #5081 以降。
+
+| 名前 | 引数 | 戻り値 | 既定 | 担当 |
+|---|---|---|---|---|
+| `conv1d_relu_add_max_forward` | x, w, b, mask, padding | `ConvPoolForward { pooled, arg: i32（ゲートが閉じた lane は −1）, dense_bwd }` | `Err(Unsupported)` | 型・参照核 #5081／CPU #5084・#5087・#5088／Metal #5090／CUDA #5094（既存カーネルの合成のみ） |
+| `conv1d_relu_add_max_backward` | x, w, arg, g, padding, need | `ConvPoolGrads` | `Err(Unsupported)` | 参照核 #5081／CPU #5084／Metal #5091・#5092 |
+
+- `precheck` は autodiff が backend を呼ぶ前に 1 回だけ使い、backend ごとに重複して書かない。
+
+## 5. 戻しの 3 層（A・A′・B）
+
+| 層 | いつ判定するか | 条件 | 戻り先 | カウンタ | 担当 |
+|---|---|---|---|---|---|
+| A（入口） | `precheck` | x・w・b が非有限、N=1、mask の値が {0, −1e9} 以外、全 pad の行、mask の形が対象外、mask が勾配を要する、stride・dilation・groups が 1 でない、`compute_dtype` が f32 でない | eager 合成のノード列をそのまま積む | `fwd_eager[reason]` | #5081・#5082 |
+| A′（backend） | 能力メソッド呼び出し | `Unsupported`・`ShapeMismatch` を返したとき | A と同じ | 同上 | #5082 |
+| B（逆伝播の中） | VJP | `dense_bwd`（pooled が非有限）か、上流 g が非有限 | 融合ノードの VJP の中で conv の出力を eager と同じ関数で計算し直し、既存の VJP（max → relu → add → `conv2d_composite_vjp`）を順に適用する | `bwd_dense[reason]` | #5083 |
+
+- 層ではないが、疎な逆伝播の内訳: backend の backward（`bwd_sparse_backend`）→ `Unsupported` なら参照核（`bwd_sparse_ref`）。
+- 同点（0・正）は層 B へ送らない（§3）。
+- 既存の再利用先: `conv2d_composite_vjp`（`grad.rs`）・`conv2d_with_fallback_keep_col`・`max_vjp`。順伝播の常駐入口の前例は `conv_forward_resident.rs::conv2d_forward_resident_unchecked`（`#[doc(hidden)]`）。
+
+## 6. Tape・create_graph との結線（予定）
+
+- `is_checkpoint_eligible`（`tape.rs`）は false。
+- `for_each_input` は x・w・b・mask。
+- `supports_create_graph`（`tape.rs`）は false で、`create_graph.rs` の `validate_ancestors` が `Err(Backward)` を返す。
+- 寄与は x・w・b の 3 つで、順は dX → dW → db。mask は勾配なし。
+- 入口は自由関数 `#[doc(hidden)] pub fn __conv1d_relu_add_max`。`Var` のメソッドにはせず、facade から再エクスポートしない。eager のコードから自動で呼ぶ経路は作らない。
+- 診断は `__conv_pool_fused_stats_take()`。
+
+## 7. 進む・打ち切る基準
+
+RULE.txt を正とする。正しさは K1（CPU の to_bits 不一致 1 件で打ち切り）・K2（Metal・CUDA の不一致はその能力を `Unsupported` のまま）・K3（C3 の戻り 0・発火 3 回/step）。性能の対象は CPU・C1（中間確認点）・Metal・CUDA・実データ。測定手順は PROCEDURE.txt。
+
+## 8. 子 issue との対応
+
+| issue | 担うこと | 実機 | 依存 |
+|---|---|---|---|
+| #5080 | 本書と基準の事前登録 | なし | — |
+| #5081 | tensor-core: 能力メソッドと疎な逆伝播の参照核 | なし | #5080 |
+| #5082 | autodiff: `Op::Conv1dReluAddMax` と eager へ戻す入口 | なし | #5081 |
+| #5083 | 非有限の上流を密な VJP の再計算で eager と一致 | なし | #5082 |
+| #5084 | backend-cpu: 合成版の順伝播＋並列の疎な逆伝播 | Mac（parity） | #5082 |
+| #5085 | example: `--fused-pool`・`--verify-fused`・`--device cuda` | なし | #5082 |
+| #5086 | Mac mini で C1 を測る | Mac | #5084・#5085 |
+| #5087 | backend-cpu: im2col なしの 1 パスの順伝播 | Mac（parity） | #5084 |
+| #5088 | backend-cpu: 詰め物位置を上界の検査つきで省く | Mac（parity） | #5087 |
+| #5089 | Mac mini で CPU を測り判定 | Mac | #5085・#5087・#5088 |
+| #5090 | backend-metal: 順伝播の 1 dispatch カーネル | Mac | #5089 が「進む」か所有者の判断 |
+| #5091 | backend-metal: 疎な逆伝播 dW・db（soft-f64） | Mac | #5090 |
+| #5092 | backend-metal: 疎な逆伝播 dX | Mac | #5090 |
+| #5093 | Mac mini で Metal を測る | Mac | #5091・#5092 |
+| #5094 | backend-cuda: 既存カーネルの合成の順伝播 | DGX | #5089 が「進む」か所有者の判断 |
+| #5095 | DGX Spark で CUDA を測る | DGX | #5094 |
+| #5096 | 実データで発火率と同点の割合を数える | なし | #5084 |
+| #5097 | 結果のまとめと段 1 の判断材料 | なし | #5089・#5093・#5095・#5096 |
+
+## 9. 不変条件
+
+- facade の公開面（`crates/facade/tests/api_surface.rs`）・依存（`Cargo.toml`）・unsafe・tolerance・baseline を変えない。
+- CPU の能力は unsafe 0（`par_chunks_mut`）。
+- `determinism_inventory.rs` の allowlist の件数変更は #5084 が行う（本 issue では触らない）。
+
+## 10. 所有者に戻す論点・範囲外
+
+- 段 1 の判断（#5097）、B4、CUDA 専用カーネル、Metal を段 1 に含めるか。
+- K1 に当たったときの打ち切り。
+- 実データの疎な逆伝播の割合が 90% 未満のとき。
+
+## 11. セキュリティ観点・出典
+
+- 入力検査: 非有限・形・mask 値の前提崩れは fail-closed で eager へ戻し、新しい unsafe を足さない。
+- 判定基準は測定前に固定し、測定後に変えない（事後の基準操作の防止）。実データの中身・実機のホスト名・ユーザー名は docs に載せない。
+- 出典: `docs/perf/train-c3-step-breakdown.md` §28、`docs/perf/logs/train-c3-breakdown-4701/remeasure-5063/`、イシュー #5098、`docs/autodiff-metal-vjp-gpu-fusion-decision.md`、`docs/autodiff-graph-optimization-scope-decision.md`。
