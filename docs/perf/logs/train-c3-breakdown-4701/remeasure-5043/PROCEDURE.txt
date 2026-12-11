@@ -1,0 +1,38 @@
+段 1 の 3 件（#5040〜#5042。PR #5051・#5052・#5055）を適用した C3 学習 step を Mac mini で測り直し、MLX GPU との比を更新する手順と判定規則（イシュー #5043）。計測前に固定する。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記だけを行う。
+基本の規則は docs/perf/logs/train-c3-breakdown-4701/RULE.txt（#4701）と remeasure-5012/PROCEDURE.txt・remeasure-5024/PROCEDURE.txt に従い、差分だけを書く。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§27）に記録する。
+
+リビジョン（3 つとも同じ example・scripts で測る）:
+- rev0 b2b4d631b  段 1 の最初のマージ（#5051）の親。0.17.3 のバンプ時点。
+- rev1 d66d69ef7  段 1 の 3 件のマージ後（#5051・#5052・#5055）。間に docs のみの #5053・#5054 が入る。
+- rev2 93beee77d  現在の main。rev1 に加え #5065（ps ゲートのスクリプト）・#5066＋#5068（Metal の embedding 逆伝播を行走査カーネルにする。#5047）・#5067（CPU の conv 逆伝播 dW・db の f64 縮約の並列化。#5050）が入る。
+- 測定器 crates/facade/examples/c3_train_breakdown.rs は b2b4d631b..93beee77d で差分なし（git diff --stat で確認済み）。scripts は rev2 の scripts/bench/framework-compare/ を 3 つとも使う（#5065 で同じユーザーの別ジョブも検知する版）。
+- rev1−rev0 を段 1 の効果、rev2−rev1 を #5047・#5050 の効果とする。
+
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0 と層 a（層 b も取るが判定に使わない）・マスク add と fill・Metal と CPU・5 round・warmup 10・計測 60 step。3 リビジョンと MLX は UTC の同じ 1 暦日に測る。M5・M4 Max・CUDA は測らない。
+powermetrics・sudo は使わない。Mac mini の設定は変えない。
+
+1. 順序: hw-lock（~/work/.fandhe-hw-lock。mkdir と owner、trap で解放）を取る → 3 tree を git archive で転送 → 各 tree を別の target で release build（--example c3_train_breakdown。3 つのバイナリの sha256 が互いに異なることを確認）→ Spotlight 待ち（上限 30 分。ps -axo の名前一致。pgrep -f は使わない）→ 計測 → MLX。
+2. 計測順（add と fill で逆順にして熱のずれを打ち消す）: rev0-add → rev1-add → rev2-add → rev2-fill → rev1-fill → rev0-fill。
+   各 run: C3_ROUND_GATE=1 C3_MASK_MODE=<mode> run_breakdown_train_c3_fixed_t_4833.sh <bin> <outdir> <label> 135。各 run の前後に ps_gate_c3_4833.sh を通す（gate_outer.log）。
+3. MLX: ~/mlx-c3/c3_bench.py を ~/mlx-venv の python で、--device gpu／cpu × --mode step／step_compile を 5 round（奇数 round は cpu→gpu、偶数 round は gpu→cpu）。各 round の前後に ps ゲート。比の分母は MLX GPU の step と step_compile の 5 round の中央値（両方を記録する）。
+4. 判定（丸め前の µs）。主指標は Metal・層 0 の step_us_median（add と fill それぞれ）。round ごとの値の中央値 med と min–max で集計する。
+   - 対ごとに Δ = med(前) − med(後)（正なら短縮）、S_pair = max(前の最大−最小, 後の同じ値)。
+   - 短縮 = Δ > S_pair、悪化 = Δ < −S_pair、差なし = どちらでもない、判定不能 = round が 3 未満または hard 条件の不成立。閾値 T は置かない（段 1 の見込みは 1 つの数値の範囲で、採否の判定ではなく記録のため）。
+   - 段 1 の見込み（Metal の 1 step が 21〜22 ms。推定）と rev1 の実測は別の列に書き、推定値で実測の穴を埋めない。見込みとの差の説明は、層 a／層 0 の比較と過去の内訳（§21〜§26）を根拠にし、根拠のない内訳を書かない。
+   - CPU: rev1−rev0 は経路が変わらない見込み（段 1 は Metal だけ）で対照とする。rev2−rev1 は #5050 の効果として同じ規則で判定する。
+   - MLX 比 = Metal（rev2・層 0）の med ÷ MLX GPU の med。add・fill それぞれ。
+5. hard 条件: 全 run で all_finite=true・pad_row_zero=true（層 0・a）。同じ device・mode の loss_first が 3 リビジョンで一致（相対 1e-3 未満 または 絶対 1e-5 未満）。round が 3 以上。不成立は判定不能として記録する。
+6. 中断条件: ssh 不達・ps ゲートの発火・Spotlight が 30 分で収まらない・ビルド失敗・hard 条件の不成立・同じ日に測り終えられない。ps ゲートが発火したら他ジョブを止めず kill もせず、その run の数値は使わず中断記録だけ残し、同じ日に該当 run を全 round やり直す。別の日の値は混ぜず捨てる。推定値・合成値で穴を埋めない。kill してよいのは自分が起動したプロセスだけ。
+7. 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep・zgrep で 0 件を確かめる。
+8. 集計: scripts/bench/framework-compare/summarize_fix_c3_5024.py steps <root> を、対ごと（rev0→rev1、rev1→rev2）に before-／after- の名前の symlink を並べた一時ディレクトリへ適用し、med と min–max の表を得る。同スクリプトの「判定」列（E 用の閾値 0.95 ms）は使わず、Δ と S_pair から本手順 4. で判定する。
+9. 範囲外: 層 d・Metal System Trace・powermetrics・M5/M4 Max/CUDA・段 2 以降の試作。
+
+実施記録（測定後に追記する）:
+- 2026-12-11 00:12〜01:06 UTC に Mac mini（Apple M4・macOS 27.0.1）で実施。規則（上）は計測前のコミット 7af0c5e6b で固定し、測定後に変えていない。
+- 転送: 3 リビジョンの git archive を使った。各 sha は別々の target ディレクトリで release build し、3 つのバイナリの sha256 が互いに異なることを確認した（bin-sha256.txt）。
+- driver.sh の実装と 6. の違い: 計測の後に通す ps ゲート（gate_wait "post …"）は、発火すると静まるまで待つだけで、直前の計測値を捨てて取り直さない（6. は発火した run の数値を使わないと定める）。MLX の各 round の後のゲートも同じ。今回はこの差が結果に効いていない: gate_outer.log の post の記録は 11 か所（rev 6 組・MLX 5 round）すべて 1 件ずつで、driver.log に "gate fired" の行が無い（発火すると同じラベルの記録が待つたびに増える）。次に同じ driver を使うときは、事後ゲートの発火を計測側の取り直しへ返す形に直す。
+- 手順からの差分: 上の実装の違いのほかはなし。最後のビルドの開始（00:13）から Spotlight が収まるまでは 5 分以内（上限 30 分以内）、ps ゲートの発火・中断・やり直しはなかった。計測順は rev0-add → rev1-add → rev2-add → rev2-fill → rev1-fill → rev0-fill、続けて MLX。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスの grep が 0 件。
+- 集計は summarize_fix_c3_5024.py steps を対ごとに当て、summary.txt にまとめた。完了印の ALLDONE は記録から除いた。

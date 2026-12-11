@@ -1322,3 +1322,96 @@ fill の G は約 3.0 ms から 0 付近へ消え、add の G と同じ水準に
 
 - 機体は Mac mini（M4）1 台・1 日・5 round。M5・M4 Max・CUDA・powermetrics・Metal System Trace は未測定。
 - 融合の通過回数を直接数える計測は入れていない。通過の裏づけは #5022 の単体テストと、G の消失による。
+
+## 27. 段 1 の 3 件の後の測り直しと MLX との比（#5043）
+
+段 1（ツリー #5038 の Phase 1。契約に触れないカーネル改善）の 3 件、#5051（broadcast 二項演算の添字を 32bit に・#5042）・#5052（im2col・col2im の添字を 32bit に・#5041）・#5055（conv の順伝播と dX を k-major im2col と統合 simdgroup GEMM で流す・#5040）の前後を Mac mini で測り直した。続けて入った #5066＋#5068（Metal の embedding 逆伝播を行走査カーネルにする・#5047）と #5067（CPU の conv 逆伝播 dW・db の f64 縮約の並列化・#5050）も同じ日に測り、MLX との比を同じ日に取り直した。
+
+- 条件: Apple M4（Mac mini・macOS 27.0.1）・2026-12-11 00:12〜01:06 UTC（同じ暦日の連続した作業）・T=135・batch 64・層 0 と層 a・5 round・warmup 10・計測 60 step・Metal と CPU・マスク add と fill。計測順は rev0-add → rev1-add → rev2-add → rev2-fill → rev1-fill → rev0-fill（熱のずれを add と fill で打ち消す）、続けて MLX。ps ゲートの発火・やり直しはなかった。
+- 3 つのリビジョン:
+
+| 記号 | sha | 内容 |
+| --- | --- | --- |
+| rev0 | `b2b4d631b` | 段 1 の最初のマージ（#5051）の親（0.17.3 のバンプ時点） |
+| rev1 | `d66d69ef7` | 段 1 の 3 件の後（間の #5053・#5054 は docs のみ） |
+| rev2 | `93beee77d` | rev1 ＋ #5065（ps ゲートのスクリプト）・#5066＋#5068・#5067 |
+
+- 測定器 `crates/facade/examples/c3_train_breakdown.rs` は 3 つで差分なし。手順・判定規則は計測前に `remeasure-5043/PROCEDURE.txt` へ固定した（コミット `7af0c5e6b`）。
+- 判定: Δ = 前 − 後（正なら短縮）、S_pair = 前後それぞれの round の範囲（最大 − 最小）の大きい方。Δ > S_pair を短縮、Δ < −S_pair を悪化、それ以外を差なしとする。閾値は置いていない。
+- hard 条件（all_finite・pad_row_zero・loss_first のリビジョン間一致・round >= 3）は全 device・mode で成立した。
+- 出典: `docs/perf/logs/train-c3-breakdown-4701/remeasure-5043/`（`summary.txt`・`rev*-T135/`・`mlx/`）。
+
+### 27.1 層 0 の step 時間（ms。5 round の中央値、括弧は min–max）
+
+| device | mode | rev0 | rev1 | rev2 |
+| --- | --- | --- | --- | --- |
+| Metal | add | 28.269（28.104–28.291） | 21.838（21.713–21.876） | 21.804（21.646–21.870） |
+| Metal | fill | 28.089（28.044–28.133） | 23.652（23.619–23.738） | 23.647（23.589–23.698） |
+| CPU | add | 27.640（27.562–27.722） | 27.723（27.621–27.871） | 26.709（26.563–26.714） |
+| CPU | fill | 31.461（31.160–31.709） | 31.863（31.175–34.201） | 31.839（30.522–32.004） |
+
+### 27.2 対ごとの差と判定（層 0）
+
+| 対 | device | mode | Δ ms | S_pair ms | 判定 |
+| --- | --- | --- | --- | --- | --- |
+| rev0→rev1（段 1） | Metal | add | +6.431 | 0.187 | 短縮 |
+| rev0→rev1（段 1） | Metal | fill | +4.436 | 0.119 | 短縮 |
+| rev0→rev1（段 1） | CPU（対照） | add | −0.084 | 0.251 | 差なし |
+| rev0→rev1（段 1） | CPU（対照） | fill | −0.401 | 3.026 | 差なし |
+| rev1→rev2 | Metal | add | +0.034 | 0.224 | 差なし |
+| rev1→rev2 | Metal | fill | +0.005 | 0.119 | 差なし |
+| rev1→rev2 | CPU | add | +1.014 | 0.251 | 短縮 |
+| rev1→rev2 | CPU | fill | +0.024 | 3.026 | 差なし |
+
+- 段 1 は Metal の 1 step を add で 6.43 ms（−22.8%）、fill で 4.44 ms（−15.8%）縮めた。段 1 は Metal だけを変えるので、CPU の差なしは対照として整合する。
+- 層 a も層 0 と同じだけ縮んだ（Metal の Δ_a は add +6.435・fill +4.446 ms）。層 0 と層 a の差 G は前後とも 0 付近（±0.16 ms 以内）で、段 1 の効果は融合の通り方に関係なく両方の層に出た。
+- 3 件ごとの寄与は測っていない（rev0 と rev1 の間に 3 件をまとめて入れた）。
+
+### 27.3 段 1 の見込み（21〜22 ms）との差
+
+| mode | 見込み（推定） | rev1 の実測 | 差 |
+| --- | --- | --- | --- |
+| add | 21〜22 ms | 21.838 ms | 見込みの範囲内 |
+| fill | 21〜22 ms | 23.652 ms | 上限を 1.65 ms 超える |
+
+- 見込みは試作の GPU 時間の合計を step に置き換えた推定で（#5039 の本文「1 step の見込みは 28.0 → 21〜22 ms（M4。試作の補正見込み）」）、add と fill を分けていない。
+- add は見込みの範囲に入った。
+- fill は上限を超えた。rev0 では fill と add がほぼ同じ（fill − add = −0.18 ms）だったが、rev1 では fill が add より 1.81 ms 長い。段 1 の縮み方が mode で違い、add のほうが 2.0 ms 多く縮んだ。
+  - 候補（未検証）: #5051 は broadcast 二項演算を速くする。add はマスクを broadcast の加算で足すが、fill はマスクを E の融合カーネル（#5018・#5025）で書くので、その加算を通らない。この差が add だけに効いた可能性がある。3 件ごとの寄与を測っていないので、この説明は確かめていない。
+
+### 27.4 rev1→rev2: embedding 逆伝播の行走査カーネル（#5047）は step に出ない
+
+- Metal の層 0 は add・fill とも差なし（Δ +0.03・+0.005 ms）。行走査カーネル単体では C3 形（m=8640・v=257・d=64）の GPU 時間が 6051.4 → 314.5 µs に縮んだ（`embedding_backward_rowscan_real_device_tests_5047.rs::gpu_time_c3_diag`。診断値）が、C3 の eager の学習 step はそのカーネルを通らない。
+  - 置き換えたのは常駐チェーンの経路（`BackendOps::embedding_backward_device_tracked`。呼び出し元は `crates/autodiff/src/optim/device_store/train_chain.rs`・`train_chain/mha_train.rs`）。
+  - C3 の eager の逆伝播は `crates/autodiff/src/grad.rs` の `ops.embedding_backward` を呼び、Metal では CSR カーネル（`crates/backend-metal/src/ops.rs::embedding_backward`。#4842 で導入済み・§10）を使う。
+  - 行走査カーネルが効くのは、常駐部品で 1 step を組む段 2（`docs/metal-train-step-single-wait-design.md`）の経路である。
+- CPU の層 0 は add で 1.01 ms 縮んだ（#5067）。fill は round のばらつき（rev1 の範囲 31.18〜34.20 ms）が大きく、差は S_pair の内側だった。
+
+### 27.5 MLX との比（同じ日・同じ機体）
+
+MLX 0.32.2・`~/mlx-c3/c3_bench.py`（2026-12-10 の 0.17.2 との比較と同じスクリプト）・5 round の中央値。
+
+| MLX | ms |
+| --- | --- |
+| GPU step | 6.606（6.598–6.616） |
+| GPU step（`mx.compile`） | 5.218（5.212–5.222） |
+| CPU step | 20.099（20.082–20.438） |
+| CPU step（`mx.compile`） | 21.602（21.521–21.853） |
+
+| fandhe-ai（rev2・層 0） | ms | ÷ MLX GPU step | ÷ MLX GPU compile |
+| --- | --- | --- | --- |
+| Metal add | 21.804 | 3.30 | 4.18 |
+| Metal fill | 23.647 | 3.58 | 4.53 |
+
+| fandhe-ai（rev2・層 0） | ms | ÷ MLX CPU step |
+| --- | --- | --- |
+| CPU add | 26.709 | 1.33 |
+| CPU fill | 31.839 | 1.58 |
+
+- 0.17.2 の時点（2026-12-10 の同じ機体の計測。Metal add 28.01 ms・MLX GPU 6.58 ms）では Metal は MLX GPU の 4.26 倍だった。段 1 で 3.30 倍（add）になった。
+- 残りの差は、1 step の中で完了を何度も待つ実行フロー（§23）が大きい。段 2（待ちを 1〜2 回にする）は #5045 の設計記録と #5060（§11 の判断）で扱う。
+
+### 27.6 制約
+
+- 機体は Mac mini（M4）1 台・1 日・5 round。M5・M4 Max・CUDA・powermetrics・Metal System Trace は測っていない。
+- 段 1 の 3 件ごとの寄与と、fill が見込みを超えた理由は分けて測っていない（§27.3 の候補は未検証）。
