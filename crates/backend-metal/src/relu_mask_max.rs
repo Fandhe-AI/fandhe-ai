@@ -52,6 +52,7 @@ pub(crate) fn run(
         || inp.x.len() != numel
         || inp.mask.len() != (inp.lanes / div) * inp.axis_len
         || inp.mode > 2
+        || !crate::relu_mask_max_model::fused_grid_fits(inp.lanes)
     {
         return Err(bad("length mismatch"));
     }

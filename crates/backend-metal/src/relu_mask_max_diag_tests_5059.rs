@@ -249,7 +249,7 @@ impl<'a> Three<'a> {
             self.w.m_t.as_slice().expect("mask").to_vec()
         }
     }
-    fn all(&self, e: &Enc, b: &Bufs) {
+    fn encode_three(&self, e: &Enc, b: &Bufs) {
         let (ew, w) = (&self.env.ew, self.w);
         ew.encode_relu(e, &b.x, &b.tmp, w.numel() as u32);
         match (w.kind, &self.bcast) {
@@ -266,7 +266,7 @@ impl<'a> Three<'a> {
         let b = Bufs::new(self.env, self.w, &self.mask_data());
         self.env
             .ctx
-            .dispatch_sync(|e| self.all(e, &b))
+            .dispatch_sync(|e| self.encode_three(e, &b))
             .expect("dispatch_sync");
         (b.y.read_to_vec(), b.mx.read_to_vec())
     }
@@ -398,7 +398,7 @@ fn fused_matches_three_dispatch_bits() {
 
 // ---- 計測 ----
 
-fn median(mut v: Vec<f64>) -> f64 {
+fn median_of(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
 }
@@ -408,10 +408,10 @@ fn med5<F: FnMut() -> f64>(mut one: F) -> f64 {
     let rounds: Vec<f64> = (0..ROUNDS)
         .map(|_| {
             let s: Vec<f64> = (0..WARMUP + MEASURE).map(|_| one()).skip(WARMUP).collect();
-            median(s)
+            median_of(s)
         })
         .collect();
-    median(rounds)
+    median_of(rounds)
 }
 
 /// 壁時計（us）。
@@ -456,9 +456,9 @@ fn breakdown(env: &Env, kind: Kind) {
     // GPU 時間: 旧 3 dispatch（1 cb）と融合 1 dispatch（mask は [B,1,T] のまま）。
     let old_bufs = Bufs::new(env, &w, &three.mask_data());
     env.ctx
-        .dispatch_sync(|e| three.all(e, &old_bufs))
+        .dispatch_sync(|e| three.encode_three(e, &old_bufs))
         .expect("prime");
-    let old_gpu = gpu(env, "diag5059_three", |e| three.all(e, &old_bufs));
+    let old_gpu = gpu(env, "diag5059_three", |e| three.encode_three(e, &old_bufs));
     let small: Vec<f32> = w.m_t.as_slice().expect("mask").to_vec();
     let fb = Bufs::new(env, &w, &small);
     let args = ReluMaskMaxArgs {

@@ -308,9 +308,10 @@ kernel void ew_relu_mask_max_f32(
     ulong base = (ulong)row * (ulong)axis_len;
     ulong mbase = ((ulong)row / (ulong)mask_div) * (ulong)axis_len;
     uint best_key = rmm_max_key(RMM_NEG_INF_BITS);
-    for (uint a = lane; a < axis_len; a += sg_w) {
-        ulong xi = base + (ulong)a;
-        ulong mi = mbase + (ulong)a;
+    // 64bit で回し、axis_len が u32 の上限付近でも a += sg_w が折り返さないようにする。
+    for (ulong a = (ulong)lane; a < (ulong)axis_len; a += (ulong)sg_w) {
+        ulong xi = base + a;
+        ulong mi = mbase + a;
         float mv = (mi < (ulong)mask_len) ? mask[mi] : 0.0f;
         float xv = (xi < numel) ? x[xi] : 0.0f;
         float v = rmm_elem(xv, mv, mode, fill_value);
