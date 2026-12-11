@@ -64,7 +64,7 @@
 |---|---|---|---|---|---|
 | A（入口） | `precheck` | x・w・b が非有限、N=1、mask の値が {0, −1e9} 以外、全 pad の行、mask の形が対象外、mask が勾配を要する、stride・dilation・groups が 1 でない、`compute_dtype` が f32 でない | eager 合成のノード列をそのまま積む | `fwd_eager[reason]` | #5081・#5082（実装済み） |
 | A′（backend） | 能力メソッド呼び出し | `Unsupported`・`ShapeMismatch` を返したとき | A と同じ | 同上 | #5082 |
-| B（逆伝播の中） | VJP | `dense_bwd`（pooled が非有限）か、上流 g が非有限 | 融合ノードの VJP の中で conv の出力を eager と同じ関数で計算し直し、既存の VJP（max → relu → add → `conv2d_composite_vjp`）を順に適用する | `bwd_dense[reason]` | #5083 |
+| B（逆伝播の中） | VJP | `dense_bwd`（pooled が非有限）か、上流 g が非有限 | 融合ノードの VJP の中で conv の出力を eager と同じ関数で計算し直し、既存の VJP（max → relu → add〈恒等〉→ conv）を順に適用する。conv は `Op::Conv2d` の腕と同じ振り分け（`conv2d_vjp_dispatch`。resident を選ぶ backend でも eager と同じ経路）。実装済み（#5083） | `bwd_dense[reason]`。鍵は `dense_bwd`・`upstream_non_finite`（重なるときは `dense_bwd`） | #5083 |
 
 - 層ではないが、疎な逆伝播の内訳: backend の backward（`bwd_sparse_backend`）→ `Unsupported` なら参照核（`bwd_sparse_ref`）。
 - 同点（0・正）は層 B へ送らない（§3）。
@@ -80,7 +80,7 @@
 - 診断は `__conv_pool_fused_stats_take()`。
 - 層 A′ のカウンタの鍵は `backend_unsupported`・`backend_shape_mismatch`。それ以外の backend エラーは `AutodiffError::Backend` で伝播し、eager へは戻さない。backend が返した pooled・arg の shape と arg の範囲は入口で検査し、契約違反は `KernelLaunchFailed`。
 - `compute_dtype` 理由は autodiff から到達しない（eager の `Var::conv1d` は常に f32 のため、入口は `precheck` へ常に f32 を渡す）。この検査は tensor-core の `precheck` 単体テストが担う。
-- 層 B（#5083）が入るまでは、`dense_bwd` か非有限の上流を持つ逆伝播を `AutodiffError::Backward` で拒否する（疎な経路で計算すると `to_bits` 一致が崩れるため）。
+- `dense_bwd` か非有限の上流を持つ逆伝播は層 B（密な再計算）で行う。max の値は pooled でなく再計算した値を使う（eager の合成とだけ整合させるため）。
 - facade の `api_surface.rs` の create_graph 拒否表（`CG_REJECT_OPS`・`CG_FACADE_REJECT_MAP`）へ `Conv1dReluAddMax` を facade 未到達として加えた。
 
 ## 7. 進む・打ち切る基準

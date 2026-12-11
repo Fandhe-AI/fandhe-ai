@@ -184,6 +184,8 @@ pub(crate) enum FusedFwdMode {
     BadShape,
     /// arg が範囲外。
     BadArg,
+    /// `Ok` と同じ値で、pooled が有限でも `dense_bwd` を申告する。
+    DenseFlag,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,7 +282,7 @@ impl BackendOps for FusedPoolTestOps {
                 }
             }
         }
-        let dense_bwd = ps.iter().any(|v| !v.is_finite());
+        let dense_bwd = self.fwd == FusedFwdMode::DenseFlag || ps.iter().any(|v| !v.is_finite());
         let pooled = match self.fwd {
             FusedFwdMode::BadShape => Tensor::new(ps.to_vec(), &[n * o]).expect("test: shape"),
             _ => pooled.clone(),

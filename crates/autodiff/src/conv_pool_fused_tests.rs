@@ -100,6 +100,17 @@ struct Out {
 
 /// 融合入口（`fused = true`）か eager 合成で順伝播し、`sum(pooled * c)` を逆伝播する。
 fn run(tape: &Tape, cs: &Case, fused: bool, x_grad: bool) -> Result<Out, AutodiffError> {
+    run_with(tape, cs, fused, x_grad, &cs.weights())
+}
+
+/// 上流の重み `c`（`[N, O]`）を指定して逆伝播する。
+fn run_with(
+    tape: &Tape,
+    cs: &Case,
+    fused: bool,
+    x_grad: bool,
+    c: &Tensor<f32>,
+) -> Result<Out, AutodiffError> {
     let x = if x_grad {
         tape.var(&cs.x())
     } else {
@@ -116,7 +127,7 @@ fn run(tape: &Tape, cs: &Case, fused: bool, x_grad: bool) -> Result<Out, Autodif
             .add(&mask)?
             .max(Some(2))?
     };
-    let c = tape.var_no_grad(&cs.weights());
+    let c = tape.var_no_grad(c);
     let loss = pooled.mul(&c)?.sum(None)?;
     let g = tape.backward(&loss)?;
     let get = |v: &Var<'_>| g.get(v).ok().flatten().map(bits);
@@ -501,52 +512,204 @@ fn backward_backend_errors_and_missing_grads() {
     ));
 }
 
-#[test]
-fn non_finite_upstream_is_rejected_fail_closed() {
-    let cs = base();
-    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, FusedBwdMode::Ref));
-    let (x, w, m) = (
-        tape.var(&cs.x()),
-        tape.var(&cs.w()),
-        tape.var_no_grad(&cs.mask()),
+fn dense_map(keys: &[(&'static str, u64)]) -> std::collections::BTreeMap<&'static str, u64> {
+    keys.iter().copied().collect()
+}
+
+/// eager と融合（`bwd` モード）を同じ入力・同じ上流で走らせ、`to_bits` 一致とカウンタを返す。
+fn compare(
+    cs: &Case,
+    fwd: FusedFwdMode,
+    bwd: FusedBwdMode,
+    c: &Tensor<f32>,
+    x_grad: bool,
+) -> crate::conv_pool_fused::ConvPoolFusedStats {
+    let eager_tape = Tape::new_with_ops(test_ops());
+    let want = run_with(&eager_tape, cs, false, x_grad, c).unwrap();
+    let tape = Tape::new_with_ops(fused_pool_test_ops(fwd, bwd));
+    let _ = __conv_pool_fused_stats_take();
+    let got = run_with(&tape, cs, true, x_grad, c).unwrap();
+    let st = __conv_pool_fused_stats_take();
+    assert_same(
+        &got,
+        &want,
+        &format!("{bwd:?} x_grad={x_grad} bias={}", cs.bias),
     );
-    let p = __conv1d_relu_add_max(&x, &w, None, &m, cs.pad).unwrap();
-    let mut c = cs.weights().host_slice().to_vec();
-    c[0] = f32::INFINITY;
-    let loss = p
-        .mul(&tape.var_no_grad(&Tensor::new(c, &[cs.n, cs.o]).unwrap()))
-        .unwrap()
-        .sum(None)
-        .unwrap();
-    assert!(matches!(
-        tape.backward(&loss),
-        Err(AutodiffError::Backward(_))
-    ));
+    assert_eq!(st.fwd_fused, 1);
+    st
+}
+
+fn upstream_with(cs: &Case, set: &[(usize, f32)]) -> Tensor<f32> {
+    let mut v = cs.weights().host_slice().to_vec();
+    for &(i, x) in set {
+        v[i] = x;
+    }
+    Tensor::new(v, &[cs.n, cs.o]).unwrap()
 }
 
 #[test]
-fn non_finite_pooled_sets_dense_bwd_and_is_rejected() {
-    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, FusedBwdMode::Ref));
-    let x = tape.var(&Tensor::new(vec![3.0e38; 4], &[2, 1, 2]).unwrap());
-    let w = tape.var(&Tensor::new(vec![2.0], &[1, 1, 1]).unwrap());
-    let m = tape.var_no_grad(&Tensor::new(vec![0.0; 4], &[2, 1, 2]).unwrap());
-    let p = __conv1d_relu_add_max(&x, &w, None, &m, 0).unwrap();
-    assert!(p.to_tensor().host_slice().iter().all(|v| v.is_infinite()));
-    let dense = tape.nodes.borrow().iter().any(|n| {
-        matches!(
-            n.op,
-            Op::Conv1dReluAddMax {
-                dense_bwd: true,
-                ..
+fn non_finite_upstream_uses_dense_vjp_and_matches_eager() {
+    let cs = base();
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        // lane 0 と lane 3 と lane 5 に非有限を入れる（argmax が正の lane とゲートが閉じた lane を含みうる）。
+        for set in [
+            vec![(0, bad)],
+            vec![(3, bad)],
+            vec![(0, bad), (3, f32::NAN), (5, bad)],
+        ] {
+            let c = upstream_with(&cs, &set);
+            for bias in [false, true] {
+                for x_grad in [false, true] {
+                    for bwd in [FusedBwdMode::Ref, FusedBwdMode::OtherErr] {
+                        let cs = Case { bias, ..cs.clone() };
+                        let st = compare(&cs, FusedFwdMode::Ok, bwd, &c, x_grad);
+                        assert_eq!(st.bwd_dense, dense_map(&[("upstream_non_finite", 1)]));
+                        assert_eq!((st.bwd_sparse_backend, st.bwd_sparse_ref), (0, 0));
+                    }
+                }
             }
+        }
+    }
+}
+
+/// 一部の lane だけ conv 出力が `+inf` になる入力（x=3e38・w=2）。
+fn inf_case() -> (Case, Tensor<f32>, Tensor<f32>) {
+    let cs = Case {
+        n: 2,
+        c: 1,
+        t: 2,
+        o: 1,
+        k: 1,
+        pad: 0,
+        seed: 0,
+        bias: false,
+        full_mask: false,
+    };
+    let x = Tensor::new(vec![3.0e38, 3.0e38, 1.0, 0.5], &[2, 1, 2]).unwrap();
+    let w = Tensor::new(vec![2.0], &[1, 1, 1]).unwrap();
+    (cs, x, w)
+}
+
+#[test]
+fn non_finite_pooled_uses_dense_vjp_and_matches_eager() {
+    let (cs, x, w) = inf_case();
+    let mask = Tensor::new(vec![0.0, 0.0, 0.0, PAD], &[2, 1, 2]).unwrap();
+    let go = |tape: &Tape, fused: bool| {
+        let (xv, wv) = (tape.var(&x), tape.var(&w));
+        let m = tape.var_no_grad(&mask);
+        let p = if fused {
+            __conv1d_relu_add_max(&xv, &wv, None, &m, 0).unwrap()
+        } else {
+            xv.conv1d(&wv, None, 1, 0, 1, 1)
+                .unwrap()
+                .relu()
+                .add(&m)
+                .unwrap()
+                .max(Some(2))
+                .unwrap()
+        };
+        let c = tape.var_no_grad(&Tensor::new(vec![1.5, -2.0], &[2, 1]).unwrap());
+        let loss = p.mul(&c).unwrap().sum(None).unwrap();
+        let g = tape.backward(&loss).unwrap();
+        (
+            bits(&p.to_tensor()),
+            bits(g.get(&xv).unwrap().unwrap()),
+            bits(g.get(&wv).unwrap().unwrap()),
         )
-    });
-    assert!(dense);
-    let loss = p.sum(None).unwrap();
-    assert!(matches!(
-        tape.backward(&loss),
-        Err(AutodiffError::Backward(_))
-    ));
+    };
+    let want = go(&Tape::new_with_ops(test_ops()), false);
+    for bwd in [FusedBwdMode::Ref, FusedBwdMode::OtherErr] {
+        let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, bwd));
+        let _ = __conv_pool_fused_stats_take();
+        let got = go(&tape, true);
+        let st = __conv_pool_fused_stats_take();
+        assert_eq!(got, want, "{bwd:?}");
+        assert_eq!(st.bwd_dense, dense_map(&[("dense_bwd", 1)]));
+        assert_eq!((st.bwd_sparse_backend, st.bwd_sparse_ref), (0, 0));
+    }
+    let _ = cs;
+}
+
+#[test]
+fn dense_bwd_and_non_finite_upstream_count_once_as_dense_bwd() {
+    let (cs, x, w) = inf_case();
+    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, FusedBwdMode::Ref));
+    let (xv, wv) = (tape.var(&x), tape.var(&w));
+    let m = tape.var_no_grad(&Tensor::new(vec![0.0; 4], &[2, 1, 2]).unwrap());
+    let p = __conv1d_relu_add_max(&xv, &wv, None, &m, cs.pad).unwrap();
+    let c = tape.var_no_grad(&Tensor::new(vec![f32::INFINITY, 1.0], &[2, 1]).unwrap());
+    let loss = p.mul(&c).unwrap().sum(None).unwrap();
+    let _ = __conv_pool_fused_stats_take();
+    tape.backward(&loss).unwrap();
+    let st = __conv_pool_fused_stats_take();
+    assert_eq!(st.bwd_dense, dense_map(&[("dense_bwd", 1)]));
+}
+
+#[test]
+fn backend_dense_flag_uses_dense_vjp_with_finite_values() {
+    for bias in [false, true] {
+        let cs = Case { bias, ..base() };
+        let st = compare(
+            &cs,
+            FusedFwdMode::DenseFlag,
+            FusedBwdMode::OtherErr,
+            &cs.weights(),
+            true,
+        );
+        assert_eq!(st.bwd_dense, dense_map(&[("dense_bwd", 1)]));
+        assert_eq!((st.bwd_sparse_backend, st.bwd_sparse_ref), (0, 0));
+    }
+}
+
+/// w=0 で conv 出力が bias 一定になる同点ケース（層 B へ送られず、疎な経路で eager と一致する）。
+#[test]
+fn ties_stay_on_sparse_path_and_match_eager() {
+    // bias>0: 正の同点（first-match）。bias<=0: 0 の同点（ゲートが閉じて勾配 0）。
+    for bias_val in [0.75f32, 0.0, -0.5] {
+        for seed in 0..3 {
+            for bwd in [FusedBwdMode::Ref, FusedBwdMode::Unsupported] {
+                let cs = Case {
+                    bias: true,
+                    seed,
+                    full_mask: seed == 1,
+                    ..base()
+                };
+                let go = |tape: &Tape, fused: bool| {
+                    let x = tape.var(&cs.x());
+                    let w = tape.var(
+                        &Tensor::new(vec![0.0; cs.o * cs.c * cs.k], &[cs.o, cs.c, cs.k]).unwrap(),
+                    );
+                    let b = tape.var(&Tensor::new(vec![bias_val; cs.o], &[cs.o]).unwrap());
+                    let m = tape.var_no_grad(&cs.mask());
+                    let p = if fused {
+                        __conv1d_relu_add_max(&x, &w, Some(&b), &m, cs.pad).unwrap()
+                    } else {
+                        x.conv1d(&w, Some(&b), 1, cs.pad, 1, 1)
+                            .unwrap()
+                            .relu()
+                            .add(&m)
+                            .unwrap()
+                            .max(Some(2))
+                            .unwrap()
+                    };
+                    let c = tape.var_no_grad(&cs.weights());
+                    let loss = p.mul(&c).unwrap().sum(None).unwrap();
+                    let g = tape.backward(&loss).unwrap();
+                    let get = |v: &Var<'_>| g.get(v).unwrap().map(bits);
+                    (bits(&p.to_tensor()), get(&x), get(&w), get(&b))
+                };
+                let want = go(&Tape::new_with_ops(test_ops()), false);
+                let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, bwd));
+                let _ = __conv_pool_fused_stats_take();
+                let got = go(&tape, true);
+                let st = __conv_pool_fused_stats_take();
+                let what = format!("bias={bias_val} seed={seed} {bwd:?}");
+                assert_eq!(got, want, "{what}");
+                assert!(st.bwd_dense.is_empty(), "{what}");
+                assert_eq!(st.bwd_sparse_backend + st.bwd_sparse_ref, 1, "{what}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -589,4 +752,41 @@ fn op_meta_properties() {
     };
     assert_eq!(ids(&mk(Some(NodeId(2)))), vec![0, 1, 2, 3]);
     assert_eq!(ids(&mk(None)), vec![0, 1, 3]);
+}
+
+/// 入力と重みが同一の Var（N==O・T==K）でも、密な VJP が dx と dw を別々に返し eager と一致する。
+#[test]
+fn dense_vjp_same_var_as_input_and_weight_matches_eager() {
+    let (n, c, k) = (2usize, 2usize, 3usize);
+    let data = grid(n * c * k, 1);
+    let run_same = |ops: Box<dyn fandhe_ai_tensor_core::BackendOps + Send>, fused: bool| {
+        let tape = Tape::new_with_ops(ops);
+        let x = tape.var(&Tensor::new(data.clone(), &[n, c, k]).unwrap());
+        let mask = tape.var_no_grad(&Tensor::new(vec![0.0; n * 3], &[n, 1, 3]).unwrap());
+        let pooled = if fused {
+            __conv1d_relu_add_max(&x, &x, None, &mask, 1).unwrap()
+        } else {
+            x.conv1d(&x, None, 1, 1, 1, 1)
+                .unwrap()
+                .relu()
+                .add(&mask)
+                .unwrap()
+                .max(Some(2))
+                .unwrap()
+        };
+        let w = vec![1.0f32, 2.0, -1.0, 0.5];
+        let cw = tape.var_no_grad(&Tensor::new(w, &[n, n]).unwrap());
+        let loss = pooled.mul(&cw).unwrap().sum(None).unwrap();
+        let g = tape.backward(&loss).unwrap();
+        bits(g.get(&x).unwrap().unwrap())
+    };
+    let _ = __conv_pool_fused_stats_take();
+    let want = run_same(test_ops(), false);
+    let got = run_same(
+        fused_pool_test_ops(FusedFwdMode::DenseFlag, FusedBwdMode::OtherErr),
+        true,
+    );
+    let st = __conv_pool_fused_stats_take();
+    assert_eq!(st.bwd_dense, dense_map(&[("dense_bwd", 1)]));
+    assert_eq!(got, want);
 }
