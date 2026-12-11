@@ -47,7 +47,7 @@
 - 同点の扱い: 0 の同点では relu のゲートが閉じて勾配 0（arg = −1）。正の同点は first-match（`extremum_first_match_vjp`〈`crates/autodiff/src/grad.rs`〉と同じ先頭の位置）。どちらも層 B へ送らない。
 - `to_bits` 一致が取れないときは許容誤差を変えず、所有者に戻す。
 
-## 4. 能力メソッド 2 つ（予定・未実装）
+## 4. 能力メソッド 2 つ（tensor-core に実装済み。型・precheck・参照核は `conv_pool_ref`。#5081）
 
 `crates/tensor-core/src/backend_ops.rs` の `BackendOps` へ足す。以下の名前はすべて予定で、実装は #5081 以降。
 
