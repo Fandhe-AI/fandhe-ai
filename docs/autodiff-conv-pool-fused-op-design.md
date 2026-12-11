@@ -114,6 +114,7 @@ RULE.txt を正とする。正しさは K1（CPU の to_bits 不一致 1 件で�
 
 - facade の公開面（`crates/facade/tests/api_surface.rs`）・依存（`Cargo.toml`）・unsafe・tolerance・baseline を変えない。
 - CPU の能力は unsafe 0（`par_chunks_mut`）。
+- CPU の順伝播は #5087 で im2col なしの 1 パスにした（`conv_pool_fused/one_pass.rs`）。w は 1 回だけ pack し、窓は (n, t タイル, K チャンク) ごとにその場で pack して microkernel に渡し、タイル完成後に bias → relu → マスク → max・first-match をオンラインで当てる。bit 一致の根拠は、各出力が「+0.0 から始まる K 昇順の `f32::mul_add` 連鎖」で KC 分割と ISA に依らないこと。オペランドの役割は eager と同じ（A = w、B = 窓）にして NaN の伝播まで合わせた。合成版（`forward_composed`）は戻り先とテストの正解として残す。
 - `determinism_inventory.rs` の allowlist の件数変更は #5084 が行う（本 issue では触らない）。
 
 ## 10. 所有者に戻す論点・範囲外

@@ -1,7 +1,7 @@
 //! conv1d → relu → マスク加算 → 時間軸 max の融合 Op の CPU 実装（`docs/autodiff-conv-pool-fused-op-design.md`）。
 //!
-//! - 順伝播 [`forward`]: eager の conv 経路（im2col → `gemm_batched` → bias add）と
-//!   `relu → add → max` を同じ `BackendOps` メソッドで合成する。eager と `to_bits` 一致する契約
+//! - 順伝播 [`forward`]: im2col なしの 1 パス（GEMM タイル → bias → relu → マスク → max）。
+//!   eager の合成（[`forward_composed`]）と `to_bits` 一致する契約
 //! - 疎な逆伝播 [`sparse_backward_par`]: `conv_pool_ref::sparse_backward_ref` と bit 一致する並列版。
 //!   出力側（dW・db は o、dX は n）だけを `par_chunks_mut` で分け、要素ごとの加算順・f64 昇格・
 //!   最後の 1 回の downcast は参照核と同一。スレッド数に依らず結果は変わらない
@@ -13,6 +13,14 @@ use fandhe_ai_tensor_core::conv_pool_ref::{
 };
 use fandhe_ai_tensor_core::{BackendError, BackendOps, Conv2dParams, ShapeError, Tensor};
 use rayon::prelude::*;
+
+mod one_pass;
+use crate::gemm_blis::microkernel::Microkernel;
+pub use one_pass::OnePassKernel;
+use one_pass::{Dims, Problem, Scratch};
+
+/// 1 パスの K 分割幅。
+const KC: usize = one_pass::KC;
 
 /// dW・db で 1 タスクが担う出力チャネル数。
 const O_GROUP: usize = 4;
@@ -30,15 +38,17 @@ fn mismatch(lhs: &[usize], rhs: &[usize]) -> BackendError {
     })
 }
 
-/// 順伝播。呼び出し元は `precheck` 済みの前提だが、形の崩れは `ShapeMismatch`、N < 2 は `Unsupported` で返す。
-pub fn forward(
-    ops: &dyn BackendOps,
+/// 1 パスを使うか（ロールバック用。false なら常に合成版）。
+const ONE_PASS_ENABLED: bool = true;
+
+/// 形の検証（rank・C・N < 2・t_out・bias・mask・`C·k` の overflow）。
+fn validate(
     x: &Tensor<f32>,
     w: &Tensor<f32>,
     b: Option<&Tensor<f32>>,
     mask: &Tensor<f32>,
     padding: usize,
-) -> Result<ConvPoolForward, BackendError> {
+) -> Result<Dims, BackendError> {
     let (xs, ws) = (x.shape(), w.shape());
     if xs.len() != 3 || ws.len() != 3 || xs[1] != ws[1] {
         return Err(mismatch(xs, ws));
@@ -67,7 +77,245 @@ pub fn forward(
     let ck = c
         .checked_mul(k)
         .ok_or_else(|| shape_err(ShapeError::ElementCountOverflow))?;
+    Ok(Dims {
+        n,
+        c,
+        t,
+        o,
+        k,
+        t_out,
+        ck,
+    })
+}
 
+/// 順伝播。呼び出し元は `precheck` 済みの前提だが、形の崩れは `ShapeMismatch`、N < 2 は `Unsupported` で返す。
+///
+/// im2col なしの 1 パス（`one_pass`）を使う。退化した形（o・`C·k`・t_out のいずれかが 0）や
+/// 連続化できない入力は合成版（[`forward_composed`]）へ回す。
+pub fn forward(
+    ops: &dyn BackendOps,
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    b: Option<&Tensor<f32>>,
+    mask: &Tensor<f32>,
+    padding: usize,
+) -> Result<ConvPoolForward, BackendError> {
+    let d = validate(x, w, b, mask, padding)?;
+    if ONE_PASS_ENABLED && d.o > 0 && d.ck > 0 {
+        let args = OnePassArgs {
+            x,
+            w,
+            b,
+            mask,
+            padding,
+            d,
+            kc: KC,
+        };
+        if let Some(r) = one_pass_dispatch(&args, OnePassKernel::Auto)? {
+            return Ok(r);
+        }
+    }
+    forward_composed(ops, x, w, b, mask, padding)
+}
+
+/// テスト・計測用。カーネルと K 分割幅を指定して 1 パスを実行する。
+/// 退化形・連続化できない入力・ホストで使えないカーネルの指定は `Ok(None)`。`kc == 0` は `InvalidArgument`。
+#[doc(hidden)]
+pub fn forward_one_pass_with(
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    b: Option<&Tensor<f32>>,
+    mask: &Tensor<f32>,
+    padding: usize,
+    kernel: OnePassKernel,
+    kc: usize,
+) -> Result<Option<ConvPoolForward>, BackendError> {
+    if kc == 0 {
+        return Err(BackendError::InvalidArgument(
+            "forward_one_pass_with: kc must be >= 1".into(),
+        ));
+    }
+    let d = validate(x, w, b, mask, padding)?;
+    if d.o == 0 || d.ck == 0 {
+        return Ok(None);
+    }
+    one_pass_dispatch(
+        &OnePassArgs {
+            x,
+            w,
+            b,
+            mask,
+            padding,
+            d,
+            kc,
+        },
+        kernel,
+    )
+}
+
+struct OnePassArgs<'a> {
+    x: &'a Tensor<f32>,
+    w: &'a Tensor<f32>,
+    b: Option<&'a Tensor<f32>>,
+    mask: &'a Tensor<f32>,
+    padding: usize,
+    d: Dims,
+    kc: usize,
+}
+
+/// 連続化した入力の借用（pack 前）。
+struct Inputs<'a> {
+    xs: &'a [f32],
+    ws: &'a [f32],
+    bias: Option<&'a [f32]>,
+    ms: &'a [f32],
+    mask_o: usize,
+    padding: usize,
+    d: Dims,
+    kc: usize,
+}
+
+fn one_pass_dispatch(
+    a: &OnePassArgs<'_>,
+    kernel: OnePassKernel,
+) -> Result<Option<ConvPoolForward>, BackendError> {
+    let (xv, wv, mv) = (a.x.contiguous(), a.w.contiguous(), a.mask.contiguous());
+    let bv = a.b.map(Tensor::contiguous);
+    let (Some(xs), Some(ws), Some(ms)) = (xv.as_slice(), wv.as_slice(), mv.as_slice()) else {
+        return Ok(None);
+    };
+    let bias = match &bv {
+        None => None,
+        Some(t) => match t.as_slice() {
+            Some(s) => Some(s),
+            None => return Ok(None),
+        },
+    };
+    let inp = Inputs {
+        xs,
+        ws,
+        bias,
+        ms,
+        mask_o: a.mask.shape()[1],
+        padding: a.padding,
+        d: a.d,
+        kc: a.kc,
+    };
+    let Some((pooled, arg)) = run_selected(&inp, kernel)? else {
+        return Ok(None);
+    };
+    let d = a.d;
+    let dense_bwd = pooled.iter().any(|v| !v.is_finite());
+    Ok(Some(ConvPoolForward {
+        pooled: Tensor::new(pooled, &[d.n, d.o]).map_err(shape_err)?,
+        arg: Tensor::new(arg, &[d.n, d.o]).map_err(shape_err)?,
+        dense_bwd,
+    }))
+}
+
+type Pair = (Vec<f32>, Vec<i32>);
+
+fn run_selected(inp: &Inputs<'_>, kernel: OnePassKernel) -> Result<Option<Pair>, BackendError> {
+    use crate::gemm_blis::microkernel as mk;
+    let r = match kernel {
+        OnePassKernel::Auto => return run_auto(inp).map(Some),
+        OnePassKernel::Scalar => run_kernel(mk::ScalarKernel, inp)?,
+        #[cfg(target_arch = "x86_64")]
+        OnePassKernel::Avx2 => match mk::Avx2Kernel::try_new() {
+            Some(k) => run_kernel(k, inp)?,
+            None => return Ok(None),
+        },
+        #[cfg(all(target_arch = "x86_64", avx512_stable))]
+        OnePassKernel::Avx512 => match mk::Avx512Kernel::try_new() {
+            Some(k) => run_kernel(k, inp)?,
+            None => return Ok(None),
+        },
+        #[cfg(target_arch = "aarch64")]
+        OnePassKernel::Neon => run_kernel(mk::NeonKernel, inp)?,
+        #[cfg(target_arch = "aarch64")]
+        OnePassKernel::Sme => match mk::SmeKernel::try_new() {
+            Some(k) => run_kernel(k, inp)?,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(r))
+}
+
+/// ホストに合わせた選択（`gemm_blis` の dispatch と同じ順。aarch64 でも SME は選ばない）。
+#[cfg(target_arch = "x86_64")]
+fn run_auto(inp: &Inputs<'_>) -> Result<Pair, BackendError> {
+    use crate::gemm_blis::microkernel as mk;
+    #[cfg(avx512_stable)]
+    if let Some(k) = mk::Avx512Kernel::try_new() {
+        return run_kernel(k, inp);
+    }
+    if let Some(k) = mk::Avx2Kernel::try_new() {
+        return run_kernel(k, inp);
+    }
+    run_kernel(mk::ScalarKernel, inp)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn run_auto(inp: &Inputs<'_>) -> Result<Pair, BackendError> {
+    run_kernel(crate::gemm_blis::microkernel::NeonKernel, inp)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn run_auto(inp: &Inputs<'_>) -> Result<Pair, BackendError> {
+    run_kernel(crate::gemm_blis::microkernel::ScalarKernel, inp)
+}
+
+/// w を 1 回だけ pack し、n ごとのタスクへ配車する。各 lane は 1 タスク内の固定順で計算されるため、
+/// 結果はスレッド数に依らない。
+fn run_kernel<K: Microkernel>(kernel: K, inp: &Inputs<'_>) -> Result<Pair, BackendError> {
+    let d = inp.d;
+    let wpack = one_pass::pack_w::<K>(inp.ws, d.o, d.ck)?;
+    let p = Problem {
+        dims: d,
+        xs: inp.xs,
+        wpack: &wpack,
+        bias: inp.bias,
+        mask: inp.ms,
+        mask_o: inp.mask_o,
+        padding: inp.padding,
+        kc: inp.kc,
+    };
+    let len =
+        d.n.checked_mul(d.o)
+            .ok_or_else(|| shape_err(ShapeError::ElementCountOverflow))?;
+    let mut pooled = vec![0f32; len];
+    let mut arg = vec![-1i32; len];
+    pooled
+        .par_chunks_mut(d.o)
+        .zip(arg.par_chunks_mut(d.o))
+        .enumerate()
+        .try_for_each_init(
+            || Scratch::new::<K>(&p),
+            |s, (ni, (pn, an))| one_pass::run_n(kernel, &p, ni, s, pn, an),
+        )?;
+    Ok((pooled, arg))
+}
+
+/// 合成版の順伝播（im2col → `gemm_batched` → bias add → relu → mask add → max）。
+/// 1 パスの戻り先であり、テストの正解でもある。eager と同じ `BackendOps` メソッドの合成。
+#[doc(hidden)]
+pub fn forward_composed(
+    ops: &dyn BackendOps,
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    b: Option<&Tensor<f32>>,
+    mask: &Tensor<f32>,
+    padding: usize,
+) -> Result<ConvPoolForward, BackendError> {
+    let Dims {
+        n,
+        c,
+        t,
+        o,
+        k,
+        t_out,
+        ck,
+    } = validate(x, w, b, mask, padding)?;
     let params = Conv2dParams::new([1, k], [1, 1], [0, padding], [1, 1], 1)?;
     let x4 = match x.reshape_view(&[n, c, 1, t]) {
         Ok(v) => v,

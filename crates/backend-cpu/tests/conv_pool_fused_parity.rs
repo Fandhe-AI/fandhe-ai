@@ -598,3 +598,207 @@ fn huge_padding_does_not_panic_and_matches_reference() {
         assert_eq!(r.is_ok(), f.is_ok(), "padding={padding}");
     }
 }
+
+// ---- 1 パス本体（im2col なし）と合成版の直接比較 ----
+
+use fandhe_ai_backend_cpu::conv_pool_fused::{
+    OnePassKernel, forward, forward_composed, forward_one_pass_with,
+};
+use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward;
+
+fn fwd_bits(r: &ConvPoolForward) -> (Vec<u32>, Vec<i32>, bool) {
+    (bits(&r.pooled), r.arg.host_slice().to_vec(), r.dense_bwd)
+}
+
+fn inputs(cs: &Case) -> (Tensor<f32>, Tensor<f32>, Option<Tensor<f32>>, Tensor<f32>) {
+    let src = cs.x_src();
+    let x = if cs.strided_x {
+        src.transpose(1, 2).unwrap()
+    } else {
+        src
+    };
+    (x, cs.w(), cs.bias.then(|| cs.b()), cs.mask())
+}
+
+fn host_kernels() -> Vec<OnePassKernel> {
+    let mut v = vec![OnePassKernel::Auto, OnePassKernel::Scalar];
+    #[cfg(target_arch = "x86_64")]
+    v.push(OnePassKernel::Avx2);
+    #[cfg(all(target_arch = "x86_64", avx512_stable))]
+    v.push(OnePassKernel::Avx512);
+    #[cfg(target_arch = "aarch64")]
+    v.push(OnePassKernel::Neon);
+    v
+}
+
+fn check_one_pass(cs: &Case, kernels: &[OnePassKernel], kcs: &[usize]) {
+    let ops = CpuBackendOps::new();
+    let (x, w, b, m) = inputs(cs);
+    let want = fwd_bits(&forward_composed(&ops, &x, &w, b.as_ref(), &m, cs.pad).unwrap());
+    let prod = fwd_bits(&forward(&ops, &x, &w, b.as_ref(), &m, cs.pad).unwrap());
+    assert_eq!(prod, want, "forward {cs:?}");
+    for &kern in kernels {
+        for &kc in kcs {
+            let Some(r) = forward_one_pass_with(&x, &w, b.as_ref(), &m, cs.pad, kern, kc).unwrap()
+            else {
+                continue;
+            };
+            assert_eq!(fwd_bits(&r), want, "{kern:?} kc={kc} {cs:?}");
+        }
+    }
+}
+
+#[test]
+fn one_pass_matches_composed_small_and_large() {
+    for cs in small_cases().iter().chain(&large_cases()) {
+        check_one_pass(cs, &host_kernels(), &[256]);
+    }
+}
+
+/// K = C·k が KC=256 をまたぐ形と、端タイル（o・t_out が MR・NR の倍数でない）を含めた K 分割の全域。
+#[test]
+fn one_pass_kc_splits_match_composed() {
+    let mut i = 0;
+    for k in [3, 5, 7] {
+        for o in [1, 5, 128] {
+            for t in [7, 135] {
+                let Some(cs) = mk(2, 64, o, t, k, k / 2, i) else {
+                    continue;
+                };
+                i += 1;
+                let ck = 64 * k;
+                check_one_pass(&cs, &host_kernels(), &[1, 7, 64, 191, 192, 256, ck, ck + 1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn one_pass_thread_count_does_not_change_bits() {
+    for cs in rep_cases() {
+        let (x, w, b, m) = inputs(&cs);
+        let f = || {
+            fwd_bits(
+                &forward_one_pass_with(&x, &w, b.as_ref(), &m, cs.pad, OnePassKernel::Auto, 256)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(pool(1).install(f), pool(4).install(f), "{cs:?}");
+    }
+}
+
+/// x・w・b が NaN・inf でも、backend 直呼びの 1 パスは合成版と bit 一致する。
+#[test]
+fn one_pass_non_finite_inputs_match_composed() {
+    let ops = CpuBackendOps::new();
+    let (n, c, o, t, k, pad) = (3, 2, 3, 9, 3, 1);
+    let to = t + 2 * pad + 1 - k;
+    for (xv, wv, bv) in [
+        (f32::NAN, 1.0, 0.0),
+        (f32::INFINITY, 1.0, 0.0),
+        (1.0, f32::NAN, 0.0),
+        (1.0, f32::NEG_INFINITY, 0.0),
+        (1.0, 1.0, f32::NAN),
+        (1.0, 1.0, f32::INFINITY),
+        (1.0, 1.0, -0.0),
+    ] {
+        let mut x = lcg_tensor(n * c * t, &[n, c, t], 11).host_slice().to_vec();
+        x[5] = xv;
+        let mut w = lcg_tensor(o * c * k, &[o, c, k], 12).host_slice().to_vec();
+        w[2] = wv;
+        let mut b = lcg_tensor(o, &[o], 13).host_slice().to_vec();
+        b[1] = bv;
+        let (x, w, b) = (
+            Tensor::new(x, &[n, c, t]).unwrap(),
+            Tensor::new(w, &[o, c, k]).unwrap(),
+            Tensor::new(b, &[o]).unwrap(),
+        );
+        let m = lcg_tensor(n * to, &[n, 1, to], 14);
+        let want = fwd_bits(&forward_composed(&ops, &x, &w, Some(&b), &m, pad).unwrap());
+        for kern in host_kernels() {
+            let r = forward_one_pass_with(&x, &w, Some(&b), &m, pad, kern, 3).unwrap();
+            if let Some(r) = r {
+                assert_eq!(fwd_bits(&r), want, "{kern:?} {xv} {wv} {bv}");
+            }
+        }
+    }
+}
+
+#[test]
+fn one_pass_errors_match_composed() {
+    let ops = CpuBackendOps::new();
+    let x = lcg_tensor(2 * 2 * 5, &[2, 2, 5], 1);
+    let w = lcg_tensor(3 * 2 * 3, &[3, 2, 3], 2);
+    let b = lcg_tensor(3, &[3], 3);
+    let m = lcg_tensor(2 * 3, &[2, 1, 3], 4);
+    let ok = forward(&ops, &x, &w, Some(&b), &m, 0);
+    assert!(ok.is_ok());
+    let w_bad_c = lcg_tensor(3 * 4 * 3, &[3, 4, 3], 2);
+    let b_bad = lcg_tensor(4, &[4], 3);
+    let m_bad = lcg_tensor(2 * 4, &[2, 1, 4], 4);
+    let x_n1 = lcg_tensor(2 * 5, &[1, 2, 5], 1);
+    let m_n1 = lcg_tensor(3, &[1, 1, 3], 4);
+    let x_rank = lcg_tensor(10, &[10], 1);
+    let w_wide = lcg_tensor(2 * 9, &[1, 2, 9], 2);
+    let m_wide = lcg_tensor(2, &[2, 1, 1], 4);
+    type ErrCase<'a> = (
+        Tensor<f32>,
+        Tensor<f32>,
+        Option<&'a Tensor<f32>>,
+        Tensor<f32>,
+        usize,
+    );
+    let cases: Vec<ErrCase<'_>> = vec![
+        (x.clone(), w_bad_c, Some(&b), m.clone(), 0),
+        (x.clone(), w.clone(), Some(&b_bad), m.clone(), 0),
+        (x.clone(), w.clone(), Some(&b), m_bad, 0),
+        (x_n1, w.clone(), Some(&b), m_n1, 0),
+        (x_rank, w.clone(), None, m.clone(), 0),
+        (x.clone(), w_wide, None, m_wide, 0),
+        (x.clone(), w.clone(), Some(&b), m.clone(), usize::MAX),
+    ];
+    for (i, (x, w, b, m, pad)) in cases.iter().enumerate() {
+        let want = forward_composed(&ops, x, w, *b, m, *pad);
+        let got = forward(&ops, x, w, *b, m, *pad);
+        assert!(want.is_err(), "case {i}");
+        assert_eq!(
+            std::mem::discriminant(&want.unwrap_err()),
+            std::mem::discriminant(&got.unwrap_err()),
+            "case {i}"
+        );
+    }
+    assert!(matches!(
+        forward_one_pass_with(&x, &w, Some(&b), &m, 0, OnePassKernel::Auto, 0),
+        Err(BackendError::InvalidArgument(_))
+    ));
+}
+
+/// SME 搭載の aarch64 実機（Mac mini）で main セッションが実行する。
+#[test]
+#[ignore = "SME 搭載の Mac mini 実機で main セッションが実行"]
+fn one_pass_sme_matches_composed() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut ran = false;
+        for cs in small_cases().iter().chain(&large_cases()) {
+            let (x, w, b, m) = inputs(cs);
+            let ops = CpuBackendOps::new();
+            let want = fwd_bits(&forward_composed(&ops, &x, &w, b.as_ref(), &m, cs.pad).unwrap());
+            for kc in [7, 192, 256] {
+                let Some(r) =
+                    forward_one_pass_with(&x, &w, b.as_ref(), &m, cs.pad, OnePassKernel::Sme, kc)
+                        .unwrap()
+                else {
+                    eprintln!("SME が使えないためスキップ");
+                    return;
+                };
+                ran = true;
+                assert_eq!(fwd_bits(&r), want, "kc={kc} {cs:?}");
+            }
+        }
+        assert!(ran);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    eprintln!("aarch64 以外のためスキップ");
+}
