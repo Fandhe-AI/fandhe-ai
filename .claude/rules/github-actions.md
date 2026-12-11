@@ -43,7 +43,7 @@ runner 方針・fail-closed 集約・SHA 固定などの基本規約は `ci.md` 
 - [ ] `ci-complete` の `needs` と完遂判定へ追加し、ruleset の更新が必要なことを PR 本文でユーザーに伝える
 - [ ] 不要な `needs` を作らない（既存の固有ジョブは互いに独立で並列実行）。setup 時間が支配的な小ジョブは統合を検討する
 - [ ] `runs-on: ubuntu-latest`（軽量の job は例外 2 の `gha-light-public` 可。`ci.md`「runner」節）・`timeout-minutes` 必須・`permissions` は最小・`persist-credentials: false`（`ci.md`）
-- [ ] 第三者 action はコミット SHA で固定する。`Fandhe-AI/actions` は `@latest`（`ci.md`）。例外は `release.yml` が呼ぶ `crates-release.yml` で、40 桁 SHA で固定する（`ci.md`「release.yml」節）
+- [ ] 第三者 action はコミット SHA で固定する。`Fandhe-AI/actions` は例外なく `@latest`（`ci.md`。`release.yml` が呼ぶ `crates-release.yml` も同じ）
 - [ ] checkout は `fetch-depth` 既定（1）。submodule は取得しない。差分が要るときだけ必要最小の深さにする
 - [ ] cargo 系ジョブは registry / target キャッシュを付ける（キー設計は `ci.yml` 冒頭コメント、方針は下記「キャッシュ方針」）。重複した `cargo build` を増やさない
 - [ ] キャッシュを追加・変更する PR では、下記「キャッシュ方針」の効果測定・main 限定保存・キー設計・サイズ見積もりを確認したことを PR 本文に書く

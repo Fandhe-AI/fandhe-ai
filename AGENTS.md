@@ -300,11 +300,9 @@ prompt に埋め込まれた P0/P1 基準に**加えて**適用する（優先�
 `Fandhe-AI/actions` への `@latest` 参照・SHA pin の除去を指摘しない。`latest` は上流の
 `.github/workflows/move-latest-tag.yml` が main への push ごとに付け替える。
 
-例外（2026-12-06・Fandhe-AI/actions#413）: `.github/workflows/release.yml` が呼ぶ
-`crates-release.yml` だけは 40 桁のコミット SHA で固定する（可変参照だと、共通側の変更が次の
-公開から本リポジトリの公開権限のまま動くため。公開は呼ばれる側のワークフローを区別しない
-Trusted Publishing〈OIDC〉の下で動く。Fandhe-AI/actions の `docs/crates-release.md` §7.2）。
-この SHA 固定を `@latest` へ統一するよう指摘しない。SHA の更新は `release.yml` の PR で行う。`release` ジョブの
+`.github/workflows/release.yml` が呼ぶ `crates-release.yml` も `@latest` で、例外はない
+（2026-12-06 に 40 桁 SHA 固定の例外を置いたが、2026-12-11 のオーナー決定で撤回した）。
+`@latest` を SHA 固定へ戻すよう指摘しない。`release` ジョブの
 permissions はそのまま共通側の publish ジョブの権限になるため、`auth: oidc` に合わせて
 `contents: read` と `id-token: write` だけにする（2026-12-07・Fandhe-AI/actions#421。
 次は P1 として指摘する: この 2 つを超える権限の追加、`release` 以外のジョブ〈`ref-guard` など〉への
