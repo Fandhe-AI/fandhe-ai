@@ -132,15 +132,23 @@ pub(crate) fn conv2d_composite_vjp(
 
     // d_input（転置畳み込み）: d_col = gemm_batched_fp32_strict(w_matᵀ, g4)
     //   -> [N, G, K_g, P] -> col2im。
-    let w_mat = weight_val
-        .contiguous()
-        .reshape(&[groups, cout_g, k_g])
-        .map_err(AutodiffError::Shape)?;
-    let w_mat_t = transpose_last2(&w_mat);
-    let d_col = ops
-        .gemm_batched_fp32_strict(&w_mat_t, &g4)
-        .map_err(AutodiffError::Backend)?;
-    let d_input = col2im_with_fallback(ops, &d_col, &input_shape, params)?;
+    let d_input = match ops
+        .conv2d_dx_fused(weight_val, &g4, &input_shape, params)
+        .map_err(AutodiffError::Backend)?
+    {
+        Some(dx) => dx,
+        None => {
+            let w_mat = weight_val
+                .contiguous()
+                .reshape(&[groups, cout_g, k_g])
+                .map_err(AutodiffError::Shape)?;
+            let w_mat_t = transpose_last2(&w_mat);
+            let d_col = ops
+                .gemm_batched_fp32_strict(&w_mat_t, &g4)
+                .map_err(AutodiffError::Backend)?;
+            col2im_with_fallback(ops, &d_col, &input_shape, params)?
+        }
+    };
 
     let mut contributions = vec![(input, d_input), (weight, d_weight)];
     if let Some(bias_id) = bias {

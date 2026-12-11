@@ -40,6 +40,9 @@ mod gather_scatter;
 pub mod gemm;
 pub mod gemm_blis;
 mod grad_reduce;
+// conv 逆伝播 dX のスクラッチ融合（計測器・bit 一致テストが `pub` 関数を直接呼ぶ）。
+#[doc(hidden)]
+pub mod conv_bwd_dx_fused;
 // イシュー #1764: Conv2d forward／backward（im2col＋GEMM。設計 `docs/
 // conv-ops-design.md`）の CPU 実装本体。`BackendOps::im2col`／`col2im`
 // の CPU override（`ops.rs`）から呼ばれる。`conv2d` 自身は override
