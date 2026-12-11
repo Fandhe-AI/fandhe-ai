@@ -31,3 +31,8 @@ CPU の conv 逆伝播 dX の融合（#5062。PR #5072）と Metal の relu→�
 9. 範囲外: 層 d・Metal System Trace・powermetrics・M5/M4 Max/CUDA・段 2 以降の試作。fandhe-edge-model#895 への投稿は所有者が行う（本記録は材料だけを書く）。
 
 実施記録（測定後に追記する）:
+- 実施: 2026-12-11 07:45〜08:40 UTC（hw-lock 07:45:46 取得・08:40:06 解放）。ビルド 3 本（sha256 は互いに異なる。bin-sha256.txt）→ Spotlight 待ち（07:51:23 に静まる）→ 6 run（07:51:54〜08:34:43）→ MLX 5 round（〜08:40:06）。
+- ps ゲート: run と MLX round の前後 22 回（gate_outer.log の gate ok 22 件）と round ごとの 60 回（rev*/gate_rounds.log の gate ok 各 10 件）がすべて通り、発火なし。取り直し 0 回（driver.log に gate fired なし）。中断なし。Mac 上の driver.sh は本ディレクトリの driver.sh と同一（diff で確認）。
+- hard 条件: 全 device・mode で成立（all_finite・pad_row_zero・loss_first 2.198837 が 3 リビジョンで一致・round 5）。
+- 判定と MLX 比: docs/perf/train-c3-step-breakdown.md §28（集計は summary.txt）。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 を grep で検査し 0 件（置換の対象なし）。
