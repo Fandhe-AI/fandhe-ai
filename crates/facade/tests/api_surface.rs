@@ -48747,10 +48747,12 @@ const CG_PAYLOAD_EXPECTED: &[(&str, &[&str])] = &[
 ];
 
 /// fail-closed の Op（Op 単位。`=> false`）。区分は 3 つ。`CtcLoss` は承認による恒久（#3767 回答 2）、
-/// `Custom`・`LinearAct`・`LinearResident`・`OneHot`・`ResidentLeaf` は §21.2 A 区分（構造的に再生不能）。
+/// `Conv1dReluAddMax`（#5082。融合の内部 Op）・`Custom`・`LinearAct`・`LinearResident`・`OneHot`・`ResidentLeaf` は
+/// §21.2 A 区分（構造的に再生不能）。
 /// **`CosineSimilarity`・`PairwiseDistance` は恒久ではない**: #3768 の Q9 (a) で「false で始め、
 /// create_graph は別設計」と承認された（イシュー #3821・決定記録 §73）。対応する設計が入ればこの集合から外す。
 const CG_REJECT_OPS: &[&str] = &[
+    "Conv1dReluAddMax",
     "CosineSimilarity",
     "CtcLoss",
     "Custom",
@@ -49045,6 +49047,7 @@ const CG_FACADE_ACCEPT_MAP: &[(&str, &str)] = &[
 /// 残る fail-closed → それを facade 経由で固定する拒否テスト。`None` は facade から到達できない
 /// （`ResidentLeaf`／`LinearResident` はデバイス常駐の内部 Op、`OneHot` は非微分で出力が追跡されず
 /// 定数葉になる〈§21.6〉。`LinearAct` は融合の内部 Op で autodiff 側の `create_graph_rejects_fused_linear_act`
+/// が固定する。`Conv1dReluAddMax` も融合の内部 Op で、autodiff 側の `conv_pool_fused_tests::create_graph_is_rejected`
 /// が固定する）。拒否の分類（恒久／承認済み未実装／本ツリー外）は決定記録 §72 の表を正とする。
 const CG_FACADE_REJECT_MAP: &[(&str, Option<&str>)] = &[
     (
@@ -49063,6 +49066,7 @@ const CG_FACADE_REJECT_MAP: &[(&str, Option<&str>)] = &[
         "Custom",
         Some("rejects_unsupported_op_and_keeps_child_empty"),
     ),
+    ("Conv1dReluAddMax", None),
     ("LinearAct", None),
     ("LinearResident", None),
     ("OneHot", None),
@@ -49329,7 +49333,7 @@ fn create_graph_facade_coverage_map_matches_supported_set() {
     if let Err(e) = check_cg_coverage_map(CG_FACADE_ACCEPT_MAP, &all, &facade_src) {
         panic!("{e}");
     }
-    // 拒否表: F1 の全 Op を含み、`Some` の指すテストが実在する。`None`（facade 未到達）は固定の 4 件だけ。
+    // 拒否表: F1 の全 Op を含み、`Some` の指すテストが実在する。`None`（facade 未到達）は固定の 5 件だけ。
     let reject_keys: std::collections::BTreeSet<String> = CG_FACADE_REJECT_MAP
         .iter()
         .map(|(k, _)| k.to_string())
@@ -49349,10 +49353,16 @@ fn create_graph_facade_coverage_map_matches_supported_set() {
         .collect();
     assert_eq!(
         unreachable,
-        ["LinearAct", "LinearResident", "OneHot", "ResidentLeaf"]
-            .into_iter()
-            .collect(),
-        "facade 未到達の拒否は承認済みの 4 件だけ"
+        [
+            "Conv1dReluAddMax",
+            "LinearAct",
+            "LinearResident",
+            "OneHot",
+            "ResidentLeaf"
+        ]
+        .into_iter()
+        .collect(),
+        "facade 未到達の拒否は承認済みの 5 件だけ"
     );
     for (k, t) in CG_FACADE_REJECT_MAP {
         if let Some(t) = t {

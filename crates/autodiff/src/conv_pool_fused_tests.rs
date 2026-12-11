@@ -1,0 +1,592 @@
+//! `conv_pool_fused`（内部融合 Op）の単体テスト。合成 `BackendOps`（`FusedPoolTestOps`）で、
+//! 融合経路と eager 合成の `to_bits` 一致・戻し理由ごとのカウンタ・逆伝播の境界を固定する。
+//!
+//! `compute_dtype` 理由は autodiff から到達しない（eager の `Var::conv1d` は常に f32）ため、
+//! ここでは扱わず tensor-core の `conv_pool_ref` 単体テストが担う。実 backend の parity は別 issue。
+
+use fandhe_ai_tensor_core::Tensor;
+
+use crate::conv_pool_fused::{
+    __conv_pool_fused_stats_take, __conv1d_relu_add_max, conv1d_relu_add_max_core,
+};
+use crate::error::AutodiffError;
+use crate::tape::{Op, Tape};
+use crate::test_support::{FusedBwdMode, FusedFwdMode, fused_pool_test_ops, test_ops};
+use crate::var::Var;
+
+const PAD: f32 = -1e9;
+
+/// 同点・0・-0.0・負値を多く含む決定的な値。
+fn grid(len: usize, seed: usize) -> Vec<f32> {
+    const TABLE: [f32; 9] = [0.0, 0.5, -0.5, 1.0, 2.0, -1.0, -0.0, 1.5, 0.25];
+    (0..len)
+        .map(|i| TABLE[(i * 7 + i / 3 + seed * 5) % TABLE.len()])
+        .collect()
+}
+
+#[derive(Clone)]
+struct Case {
+    n: usize,
+    c: usize,
+    t: usize,
+    o: usize,
+    k: usize,
+    pad: usize,
+    seed: usize,
+    bias: bool,
+    full_mask: bool,
+}
+
+impl Case {
+    fn t_out(&self) -> usize {
+        self.t + 2 * self.pad + 1 - self.k
+    }
+    fn x(&self) -> Tensor<f32> {
+        Tensor::new(
+            grid(self.n * self.c * self.t, self.seed),
+            &[self.n, self.c, self.t],
+        )
+        .unwrap()
+    }
+    fn w(&self) -> Tensor<f32> {
+        Tensor::new(
+            grid(self.o * self.c * self.k, self.seed + 1),
+            &[self.o, self.c, self.k],
+        )
+        .unwrap()
+    }
+    fn b(&self) -> Tensor<f32> {
+        Tensor::new(grid(self.o, self.seed + 2), &[self.o]).unwrap()
+    }
+    /// 各行の先頭列は pad にしない（全 pad 行を作らない）。
+    fn mask(&self) -> Tensor<f32> {
+        let to = self.t_out();
+        let rows = if self.full_mask {
+            self.n * self.o
+        } else {
+            self.n
+        };
+        let mut v = vec![0.0f32; rows * to];
+        for (i, e) in v.iter_mut().enumerate() {
+            if !i.is_multiple_of(to) && (i * 5 + self.seed).is_multiple_of(3) {
+                *e = PAD;
+            }
+        }
+        let shape = if self.full_mask {
+            vec![self.n, self.o, to]
+        } else {
+            vec![self.n, 1, to]
+        };
+        Tensor::new(v, &shape).unwrap()
+    }
+    fn weights(&self) -> Tensor<f32> {
+        let v = (0..self.n * self.o)
+            .map(|i| 1.0 + 0.37 * i as f32)
+            .collect();
+        Tensor::new(v, &[self.n, self.o]).unwrap()
+    }
+}
+
+fn bits(t: &Tensor<f32>) -> Vec<u32> {
+    t.host_slice().iter().map(|v| v.to_bits()).collect()
+}
+
+struct Out {
+    pooled: Vec<u32>,
+    dx: Option<Vec<u32>>,
+    dw: Option<Vec<u32>>,
+    db: Option<Vec<u32>>,
+}
+
+/// 融合入口（`fused = true`）か eager 合成で順伝播し、`sum(pooled * c)` を逆伝播する。
+fn run(tape: &Tape, cs: &Case, fused: bool, x_grad: bool) -> Result<Out, AutodiffError> {
+    let x = if x_grad {
+        tape.var(&cs.x())
+    } else {
+        tape.var_no_grad(&cs.x())
+    };
+    let w = tape.var(&cs.w());
+    let b = cs.bias.then(|| tape.var(&cs.b()));
+    let mask = tape.var_no_grad(&cs.mask());
+    let pooled = if fused {
+        __conv1d_relu_add_max(&x, &w, b.as_ref(), &mask, cs.pad)?
+    } else {
+        x.conv1d(&w, b.as_ref(), 1, cs.pad, 1, 1)?
+            .relu()
+            .add(&mask)?
+            .max(Some(2))?
+    };
+    let c = tape.var_no_grad(&cs.weights());
+    let loss = pooled.mul(&c)?.sum(None)?;
+    let g = tape.backward(&loss)?;
+    let get = |v: &Var<'_>| g.get(v).ok().flatten().map(bits);
+    Ok(Out {
+        pooled: bits(&pooled.to_tensor()),
+        dx: get(&x),
+        dw: get(&w),
+        db: b.as_ref().and_then(get),
+    })
+}
+
+fn assert_same(a: &Out, b: &Out, what: &str) {
+    assert_eq!(a.pooled, b.pooled, "{what}: pooled");
+    assert_eq!(a.dx, b.dx, "{what}: dx");
+    assert_eq!(a.dw, b.dw, "{what}: dw");
+    assert_eq!(a.db, b.db, "{what}: db");
+}
+
+fn base() -> Case {
+    Case {
+        n: 2,
+        c: 2,
+        t: 6,
+        o: 3,
+        k: 3,
+        pad: 1,
+        seed: 0,
+        bias: true,
+        full_mask: false,
+    }
+}
+
+#[test]
+fn fused_matches_eager_to_bits() {
+    for bwd in [FusedBwdMode::Unsupported, FusedBwdMode::Ref] {
+        for n in [2, 3] {
+            for k in [1, 3, 5] {
+                for pad in [0, k / 2] {
+                    for (bias, full_mask) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        for seed in 0..3 {
+                            let cs = Case {
+                                n,
+                                k,
+                                pad,
+                                bias,
+                                full_mask,
+                                seed,
+                                ..base()
+                            };
+                            let eager_tape = Tape::new_with_ops(test_ops());
+                            let want = run(&eager_tape, &cs, false, true).unwrap();
+                            let tape =
+                                Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, bwd));
+                            let _ = __conv_pool_fused_stats_take();
+                            let got = run(&tape, &cs, true, true).unwrap();
+                            let st = __conv_pool_fused_stats_take();
+                            let what = format!(
+                                "n={n} k={k} pad={pad} bias={bias} full={full_mask} seed={seed} {bwd:?}"
+                            );
+                            assert_same(&got, &want, &what);
+                            assert_eq!(st.fwd_fused, 1, "{what}");
+                            assert!(st.fwd_eager.is_empty(), "{what}");
+                            match bwd {
+                                FusedBwdMode::Ref => {
+                                    assert_eq!((st.bwd_sparse_backend, st.bwd_sparse_ref), (1, 0))
+                                }
+                                _ => assert_eq!((st.bwd_sparse_backend, st.bwd_sparse_ref), (0, 1)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_without_x_grad_matches_eager() {
+    let cs = base();
+    let want = run(&Tape::new_with_ops(test_ops()), &cs, false, false).unwrap();
+    let tape = Tape::new_with_ops(fused_pool_test_ops(
+        FusedFwdMode::Ok,
+        FusedBwdMode::Unsupported,
+    ));
+    let got = run(&tape, &cs, true, false).unwrap();
+    assert_same(&got, &want, "x no grad");
+    assert!(got.dx.is_none());
+}
+
+#[test]
+fn fan_out_shared_input_matches_eager() {
+    fn one<'t>(x: &Var<'t>, w: &Var<'t>, mask: &Var<'t>, pad: usize, fused: bool) -> Var<'t> {
+        if fused {
+            __conv1d_relu_add_max(x, w, None, mask, pad).unwrap()
+        } else {
+            x.conv1d(w, None, 1, pad, 1, 1)
+                .unwrap()
+                .relu()
+                .add(mask)
+                .unwrap()
+                .max(Some(2))
+                .unwrap()
+        }
+    }
+    let cs = base();
+    let w2 = Tensor::new(grid(cs.o * cs.c * cs.k, 9), &[cs.o, cs.c, cs.k]).unwrap();
+    let go = |fused: bool, tape: &Tape| {
+        let x = tape.var(&cs.x());
+        let (w1, w2) = (tape.var(&cs.w()), tape.var(&w2));
+        let mask = tape.var_no_grad(&cs.mask());
+        let loss = one(&x, &w1, &mask, cs.pad, fused)
+            .add(&one(&x, &w2, &mask, cs.pad, fused))
+            .unwrap()
+            .sum(None)
+            .unwrap();
+        let g = tape.backward(&loss).unwrap();
+        (
+            bits(g.get(&x).unwrap().unwrap()),
+            bits(g.get(&w1).unwrap().unwrap()),
+        )
+    };
+    let want = go(false, &Tape::new_with_ops(test_ops()));
+    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, FusedBwdMode::Ref));
+    let _ = __conv_pool_fused_stats_take();
+    assert_eq!(go(true, &tape), want);
+    assert_eq!(__conv_pool_fused_stats_take().fwd_fused, 2);
+}
+
+/// x・w・b・mask・mask の requires_grad・stride。
+type Inputs = (
+    Tensor<f32>,
+    Tensor<f32>,
+    Option<Tensor<f32>>,
+    Tensor<f32>,
+    bool,
+    usize,
+);
+
+/// 層 A: 戻した結果が eager と一致し、鍵が 1 回だけ数えられる。
+fn assert_layer_a(key: &str, mutate: impl Fn(&Tape, &Case) -> Inputs) {
+    let cs = base();
+    let eager_tape = Tape::new_with_ops(test_ops());
+    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, FusedBwdMode::Ref));
+    let call = |t: &Tape, fused: bool| {
+        let (x, w, b, m, mask_grad, stride) = mutate(t, &cs);
+        let (x, w) = (t.var(&x), t.var(&w));
+        let b = b.map(|b| t.var(&b));
+        let m = if mask_grad {
+            t.var(&m)
+        } else {
+            t.var_no_grad(&m)
+        };
+        let r = if fused {
+            conv1d_relu_add_max_core(&x, &w, b.as_ref(), &m, cs.pad, stride, 1, 1)
+        } else {
+            x.conv1d(&w, b.as_ref(), stride, cs.pad, 1, 1)
+                .and_then(|v| v.relu().add(&m))
+                .and_then(|v| v.max(Some(2)))
+        };
+        r.map(|v| bits(&v.to_tensor()))
+    };
+    let want = call(&eager_tape, false);
+    let _ = __conv_pool_fused_stats_take();
+    let got = call(&tape, true);
+    let st = __conv_pool_fused_stats_take();
+    match (&got, &want) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "{key}"),
+        (Err(_), Err(_)) => {}
+        _ => panic!("{key}: eager との成否が違う"),
+    }
+    assert_eq!(st.fwd_fused, 0, "{key}");
+    assert_eq!(st.fwd_eager.get(key), Some(&1), "{key}: {st:?}");
+    assert_eq!(st.fwd_eager.len(), 1, "{key}");
+}
+
+fn std_inputs(cs: &Case) -> Inputs {
+    (cs.x(), cs.w(), Some(cs.b()), cs.mask(), false, 1)
+}
+
+#[test]
+fn layer_a_params() {
+    // stride=2: T_out = (6 + 2 - 3) / 2 + 1 = 3。
+    assert_layer_a("params", |_, cs| {
+        let m = Tensor::new(vec![0.0; cs.n * 3], &[cs.n, 1, 3]).unwrap();
+        (cs.x(), cs.w(), Some(cs.b()), m, false, 2)
+    });
+}
+
+#[test]
+fn layer_a_mask_requires_grad() {
+    assert_layer_a("mask_requires_grad", |_, cs| {
+        let (x, w, b, m, _, s) = std_inputs(cs);
+        (x, w, b, m, true, s)
+    });
+}
+
+#[test]
+fn layer_a_shape() {
+    assert_layer_a("shape", |_, cs| {
+        let (x, w, _, m, g, s) = std_inputs(cs);
+        (
+            x,
+            w,
+            Some(Tensor::new(vec![0.0; cs.o + 1], &[cs.o + 1]).unwrap()),
+            m,
+            g,
+            s,
+        )
+    });
+}
+
+#[test]
+fn layer_a_mask_shape() {
+    assert_layer_a("mask_shape", |_, cs| {
+        let (x, w, b, _, g, s) = std_inputs(cs);
+        let m = Tensor::new(vec![0.0; cs.t_out()], &[1, 1, cs.t_out()]).unwrap();
+        (x, w, b, m, g, s)
+    });
+}
+
+#[test]
+fn layer_a_batch_one() {
+    assert_layer_a("batch_one", |_, cs| {
+        let one = Case { n: 1, ..cs.clone() };
+        (one.x(), one.w(), Some(one.b()), one.mask(), false, 1)
+    });
+}
+
+#[test]
+fn layer_a_mask_value() {
+    for bad in [-0.0f32, 0.5] {
+        assert_layer_a("mask_value", move |_, cs| {
+            let (x, w, b, m, g, s) = std_inputs(cs);
+            let mut v = m.host_slice().to_vec();
+            v[1] = bad;
+            (x, w, b, Tensor::new(v, m.shape()).unwrap(), g, s)
+        });
+    }
+}
+
+#[test]
+fn layer_a_all_pad_row() {
+    assert_layer_a("all_pad_row", |_, cs| {
+        let (x, w, b, m, g, s) = std_inputs(cs);
+        let to = cs.t_out();
+        let mut v = m.host_slice().to_vec();
+        v[..to].iter_mut().for_each(|e| *e = PAD);
+        (x, w, b, Tensor::new(v, m.shape()).unwrap(), g, s)
+    });
+}
+
+#[test]
+fn layer_a_non_finite() {
+    for bad in [f32::NAN, f32::INFINITY] {
+        assert_layer_a("non_finite", move |_, cs| {
+            let (x, w, b, m, g, s) = std_inputs(cs);
+            let mut v = x.host_slice().to_vec();
+            v[0] = bad;
+            (Tensor::new(v, x.shape()).unwrap(), w, b, m, g, s)
+        });
+    }
+}
+
+fn eager_value(cs: &Case) -> Vec<u32> {
+    let tape = Tape::new_with_ops(test_ops());
+    let (x, w, b, m) = (
+        tape.var(&cs.x()),
+        tape.var(&cs.w()),
+        tape.var(&cs.b()),
+        tape.var_no_grad(&cs.mask()),
+    );
+    let v = x
+        .conv1d(&w, Some(&b), 1, cs.pad, 1, 1)
+        .unwrap()
+        .relu()
+        .add(&m)
+        .unwrap()
+        .max(Some(2))
+        .unwrap();
+    bits(&v.to_tensor())
+}
+
+fn fused_call(
+    mode: FusedFwdMode,
+) -> (
+    Result<Vec<u32>, AutodiffError>,
+    crate::conv_pool_fused::ConvPoolFusedStats,
+) {
+    let cs = base();
+    let tape = Tape::new_with_ops(fused_pool_test_ops(mode, FusedBwdMode::Ref));
+    let (x, w, b, m) = (
+        tape.var(&cs.x()),
+        tape.var(&cs.w()),
+        tape.var(&cs.b()),
+        tape.var_no_grad(&cs.mask()),
+    );
+    let _ = __conv_pool_fused_stats_take();
+    let r = __conv1d_relu_add_max(&x, &w, Some(&b), &m, cs.pad).map(|v| bits(&v.to_tensor()));
+    (r, __conv_pool_fused_stats_take())
+}
+
+#[test]
+fn layer_a_prime_backend_unsupported_and_shape_mismatch() {
+    for (mode, key) in [
+        (FusedFwdMode::Unsupported, "backend_unsupported"),
+        (FusedFwdMode::ShapeMismatch, "backend_shape_mismatch"),
+    ] {
+        let (r, st) = fused_call(mode);
+        assert_eq!(r.unwrap(), eager_value(&base()), "{key}");
+        assert_eq!(st.fwd_fused, 0);
+        assert_eq!(st.fwd_eager.get(key), Some(&1), "{key}");
+    }
+}
+
+#[test]
+fn backend_other_error_is_propagated_without_eager() {
+    let (r, st) = fused_call(FusedFwdMode::OtherErr);
+    assert!(matches!(r, Err(AutodiffError::Backend(_))));
+    assert_eq!(st, Default::default());
+}
+
+#[test]
+fn backend_contract_violations_are_typed_errors() {
+    for mode in [FusedFwdMode::BadShape, FusedFwdMode::BadArg] {
+        let (r, st) = fused_call(mode);
+        assert!(
+            matches!(
+                r,
+                Err(AutodiffError::Backend(
+                    fandhe_ai_tensor_core::BackendError::KernelLaunchFailed(_)
+                ))
+            ),
+            "{mode:?}"
+        );
+        assert_eq!(st, Default::default());
+    }
+}
+
+#[test]
+fn cross_tape_is_rejected_before_any_node() {
+    let cs = base();
+    let (a, b) = (
+        Tape::new_with_ops(test_ops()),
+        Tape::new_with_ops(test_ops()),
+    );
+    let (x, w, m) = (a.var(&cs.x()), b.var(&cs.w()), a.var_no_grad(&cs.mask()));
+    let n = a.len();
+    assert!(matches!(
+        __conv1d_relu_add_max(&x, &w, None, &m, cs.pad),
+        Err(AutodiffError::TapeMismatch)
+    ));
+    assert_eq!(a.len(), n);
+}
+
+fn backward_with(bwd: FusedBwdMode) -> Result<(), AutodiffError> {
+    let cs = base();
+    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, bwd));
+    let (x, w, b, m) = (
+        tape.var(&cs.x()),
+        tape.var(&cs.w()),
+        tape.var(&cs.b()),
+        tape.var_no_grad(&cs.mask()),
+    );
+    let p = __conv1d_relu_add_max(&x, &w, Some(&b), &m, cs.pad)?;
+    let loss = p.mul(&tape.var_no_grad(&cs.weights()))?.sum(None)?;
+    tape.backward(&loss).map(|_| ())
+}
+
+#[test]
+fn backward_backend_errors_and_missing_grads() {
+    assert!(matches!(
+        backward_with(FusedBwdMode::OtherErr),
+        Err(AutodiffError::Backend(_))
+    ));
+    assert!(matches!(
+        backward_with(FusedBwdMode::MissingGrad),
+        Err(AutodiffError::Backend(
+            fandhe_ai_tensor_core::BackendError::KernelLaunchFailed(_)
+        ))
+    ));
+}
+
+#[test]
+fn non_finite_upstream_is_rejected_fail_closed() {
+    let cs = base();
+    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, FusedBwdMode::Ref));
+    let (x, w, m) = (
+        tape.var(&cs.x()),
+        tape.var(&cs.w()),
+        tape.var_no_grad(&cs.mask()),
+    );
+    let p = __conv1d_relu_add_max(&x, &w, None, &m, cs.pad).unwrap();
+    let mut c = cs.weights().host_slice().to_vec();
+    c[0] = f32::INFINITY;
+    let loss = p
+        .mul(&tape.var_no_grad(&Tensor::new(c, &[cs.n, cs.o]).unwrap()))
+        .unwrap()
+        .sum(None)
+        .unwrap();
+    assert!(matches!(
+        tape.backward(&loss),
+        Err(AutodiffError::Backward(_))
+    ));
+}
+
+#[test]
+fn non_finite_pooled_sets_dense_bwd_and_is_rejected() {
+    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, FusedBwdMode::Ref));
+    let x = tape.var(&Tensor::new(vec![3.0e38; 4], &[2, 1, 2]).unwrap());
+    let w = tape.var(&Tensor::new(vec![2.0], &[1, 1, 1]).unwrap());
+    let m = tape.var_no_grad(&Tensor::new(vec![0.0; 4], &[2, 1, 2]).unwrap());
+    let p = __conv1d_relu_add_max(&x, &w, None, &m, 0).unwrap();
+    assert!(p.to_tensor().host_slice().iter().all(|v| v.is_infinite()));
+    let dense = tape.nodes.borrow().iter().any(|n| {
+        matches!(
+            n.op,
+            Op::Conv1dReluAddMax {
+                dense_bwd: true,
+                ..
+            }
+        )
+    });
+    assert!(dense);
+    let loss = p.sum(None).unwrap();
+    assert!(matches!(
+        tape.backward(&loss),
+        Err(AutodiffError::Backward(_))
+    ));
+}
+
+#[test]
+fn create_graph_is_rejected() {
+    let cs = base();
+    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, FusedBwdMode::Ref));
+    let child = Tape::new_with_ops(test_ops());
+    let (x, w, m) = (
+        tape.var(&cs.x()),
+        tape.var(&cs.w()),
+        tape.var_no_grad(&cs.mask()),
+    );
+    let loss = __conv1d_relu_add_max(&x, &w, None, &m, cs.pad)
+        .unwrap()
+        .sum(None)
+        .unwrap();
+    let err = tape.backward_create_graph(&loss, &child).unwrap_err();
+    assert!(matches!(err, AutodiffError::Backward(_)));
+    assert!(child.is_empty());
+}
+
+#[test]
+fn op_meta_properties() {
+    use crate::tape::NodeId;
+    let mk = |bias| Op::Conv1dReluAddMax {
+        input: NodeId(0),
+        weight: NodeId(1),
+        bias,
+        mask: NodeId(3),
+        padding: 0,
+        arg: Tensor::new(vec![0], &[1, 1]).unwrap(),
+        dense_bwd: false,
+    };
+    assert!(!mk(None).is_checkpoint_eligible());
+    assert!(!mk(None).supports_create_graph());
+    let ids = |op: &Op| {
+        let mut v = Vec::new();
+        op.for_each_input(|i| v.push(i.0));
+        v
+    };
+    assert_eq!(ids(&mk(Some(NodeId(2)))), vec![0, 1, 2, 3]);
+    assert_eq!(ids(&mk(None)), vec![0, 1, 3]);
+}

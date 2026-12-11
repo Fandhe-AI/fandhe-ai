@@ -586,6 +586,22 @@ pub(crate) enum Op {
         /// 勾配計算には影響しない。
         compute_dtype: ScalarDType,
     },
+    /// conv1d → relu → マスク加算 → 時間軸 max の融合ノード（内部 Op。`crate::conv_pool_fused`・
+    /// 設計 `docs/autodiff-conv-pool-fused-op-design.md`）。値は pooled `[N, O]`。
+    ///
+    /// - 常に実体化済み（`push_eager`）。`mask` は勾配を持たない（入口が拒否する）
+    /// - `arg`: `[N, O]` の first-match 時間位置。relu のゲートが閉じた lane は `-1`
+    /// - `dense_bwd`: pooled に非有限がある（密な逆伝播が要る合図。現状は VJP が型付きエラーで拒否）
+    /// - checkpoint 非適格・create_graph 非対応（子テープで再生できる演算列を持たない）
+    Conv1dReluAddMax {
+        input: NodeId,
+        weight: NodeId,
+        bias: Option<NodeId>,
+        mask: NodeId,
+        padding: usize,
+        arg: Tensor<i32>,
+        dense_bwd: bool,
+    },
     /// `Var::reshape` が記録する view ノード（親 #1043「カーネル融合・autodiff 実行モデルの強化」）。出力 shape は
     /// `TapeNode.shape` に構造的に保持済みのため payload には持たない。
     ///
@@ -1887,6 +1903,7 @@ impl Op {
             | Op::ResidentLeaf { .. }
             | Op::LinearResident { .. }
             | Op::LinearAct { .. }
+            | Op::Conv1dReluAddMax { .. }
             | Op::MseLoss { .. }
             | Op::HuberLoss { .. }
             | Op::BceLoss { .. }
@@ -2340,6 +2357,20 @@ impl Op {
                     f(*b);
                 }
             }
+            Op::Conv1dReluAddMax {
+                input,
+                weight,
+                bias,
+                mask,
+                ..
+            } => {
+                f(*input);
+                f(*weight);
+                if let Some(b) = bias {
+                    f(*b);
+                }
+                f(*mask);
+            }
             Op::RmsNorm { input, weight, .. } => {
                 f(*input);
                 if let Some(w) = weight {
@@ -2678,6 +2709,7 @@ impl Op {
             | Op::ResidentLeaf { .. }
             | Op::LinearResident { .. }
             | Op::LinearAct { .. }
+            | Op::Conv1dReluAddMax { .. }
             // `MatrixNorm` は上の payload 判定（全 ord が true）。
             | Op::OneHot { .. }
             // `Op::Custom`（イシュー #1946・ユーザー定義 forward／backward

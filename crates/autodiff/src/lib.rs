@@ -204,6 +204,11 @@ pub mod conv3d_ops;
 pub mod conv_backward_resident;
 #[doc(hidden)]
 pub mod conv_forward_resident;
+// conv1d→relu→マスク加算→max の内部融合 Op の入口と診断（facade へは再公開しない）。
+#[doc(hidden)]
+pub mod conv_pool_fused;
+#[cfg(test)]
+mod conv_pool_fused_tests;
 mod create_graph;
 mod create_graph_norm;
 pub mod cumulative_ops;
