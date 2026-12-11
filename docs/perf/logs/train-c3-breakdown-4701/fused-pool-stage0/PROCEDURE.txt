@@ -1,0 +1,44 @@
+融合 Op 段 0 の測定手順（イシュー #5080 で計測前に固定。適用は #5086・#5089・#5093・#5095・#5096）。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記だけを行う。判定の基準は同じディレクトリの RULE.txt。
+基本の手順は remeasure-5063/PROCEDURE.txt に従い、差分だけを書く。
+記録先: docs/perf/train-c3-step-breakdown.md の §29（各測定 issue が追記する）。
+
+■ 共通（CPU・Metal。Mac mini）
+
+1. 機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0・マスク add・release・warmup 10・計測 60 step・5 round。
+   fill と層 a・b は参考で、判定に使わない。M4 Max は使わない。powermetrics・sudo は使わない。Mac mini の設定は変えない。
+2. 比べ方（5063 と違う点）: 1 つのコミットから作った同じバイナリで `--fused-pool off` と `on` を交互に測る。round の偶奇で順序を入れ替える。
+   各 round に、main（融合 Op を含まない対照の基準コミット。sha は実施記録に書く）のバイナリを 1 本流す。
+   5063 の rev0／rev1／rev2 の並びは使わない。
+3. hw-lock・ゲート（5063 と同じ）: hw-lock（~/work/.fandhe-hw-lock。mkdir と owner、trap で解放）を取る。
+   Spotlight の静まりを待つ（上限 30 分。ps -axo の名前一致。pgrep -f は使わない）。
+   各 run の前後に ps_gate_c3_4833.sh を通す。round ごとのゲートは C3_ROUND_GATE=1。
+   事後ゲートが発火した run は値を捨てて取り直す（最大 3 回）。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。
+4. 測定前の正しさの確認（K1・K3）: 同じバイナリで `--verify-fused 60` を流す。
+   to_bits の不一致 0・発火 3 回/step・順伝播の戻り 0 を確かめてから測る。当たったら測定値を採らない（K1 は打ち切り、K3 は直して測り直す）。
+5. hard 条件（5063 の許容誤差つきの loss_first 一致ではなく、次を使う）:
+   - 全 run で all_finite=true・pad_row_zero=true。
+   - loss_first が off と on で bit 一致。
+   - 発火 3 回/step・順伝播の戻り 0。
+   - off と main の差が S_pair 以内。
+   - round が 3 以上。
+   不成立は判定不能とし、測定値を採らない。
+6. 集計・判定: 丸め前の µs で、round ごとの層 0 の step_us_median の中央値と min-max を取る。
+   Δ・S_pair を求め、RULE.txt の表で判定する。summarize_fix_c3_5024.py の「判定」列（E 用の閾値）は使わない。
+7. フラグの渡し方: `--fused-pool`・`--verify-fused` は #5085 で足す。4833 のランナーはそれらを渡さない。
+   渡し方（ランナーへの環境変数の追加か driver からの直接呼び出しか）は #5085・#5086 で決め、測定の前に実施記録へ書く。
+   渡し方を決めることで、本規則の条件・判定を変えない。
+8. 中断・匿名化: 中断の扱い（ssh 不達・ビルド失敗・hard 条件の不成立）は 5063 の 6.・7. と同じ。推定値・合成値で穴を埋めない。
+   ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep で 0 件を確かめる。
+   fandhe-edge-model#895 への投稿は所有者が行う。
+
+■ 対象ごとの差分
+
+- C1（#5086）・CPU の本判定（#5089）: 上の共通どおり。
+- Metal（#5093）: 共通どおり。加えてコマンドバッファ数を fixed_cost_diag で実測して記録する（見込み 16 -> 約 13 個）。K2 に当たったら能力は `Unsupported` のまま。
+- CUDA（#5095）: DGX Spark。hw-lock はなく、ゲートは前例（load1・compute-apps）を前後に通す。5 round・release・同じバイナリで off／on を交互に測る。基準は暫定。
+- 実データ（#5096）: Linux CPU（実機不要）。fandhe-edge-model#895 の公開データを手元で `prepare_data.py --verify` で作り直したものを使う。
+  呼び出しごとの疎・密の割合（`__conv_pool_fused_stats_take`）と、lane ごとの正の同点の割合を、件数と割合だけ記録する。
+  データはコミットせず、中身を issue に載せない。
+
+実施記録（測定後に追記する）:
