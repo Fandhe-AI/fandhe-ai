@@ -115,6 +115,7 @@ RULE.txt を正とする。正しさは K1（CPU の to_bits 不一致 1 件で�
 - facade の公開面（`crates/facade/tests/api_surface.rs`）・依存（`Cargo.toml`）・unsafe・tolerance・baseline を変えない。
 - CPU の能力は unsafe 0（`par_chunks_mut`）。
 - CPU の順伝播は #5087 で im2col なしの 1 パスにした（`conv_pool_fused/one_pass.rs`）。w は 1 回だけ pack し、窓は (n, t タイル, K チャンク) ごとにその場で pack して microkernel に渡し、タイル完成後に bias → relu → マスク → max・first-match をオンラインで当てる。bit 一致の根拠は、各出力が「+0.0 から始まる K 昇順の `f32::mul_add` 連鎖」で KC 分割と ISA に依らないこと。オペランドの役割は eager と同じ（A = w、B = 窓）にして NaN の伝播まで合わせた。合成版（`forward_composed`）は戻り先とテストの正解として残す。
+- CPU の順伝播は #5088 で、後ろ側の詰め物（pad）位置の t タイルを上界の検査つきで省く。n ごとに、(1) mask の各行が「`+0.0` の連続の後に `-1e9` だけ」（`to_bits` で判定）、(2) 各行の有効位置が 1 つ以上、(3) `1.01 * (|b_o| + Σ|w_o|·max|x_n|) < 5e8`（f64。x・w・b に非有限があれば不成立）、(4) `ck ≤ 65536`（丸め誤差の余裕 1.01 を保てる範囲）の全部が成り立つときだけ、有効長の最大値までを計算する。成り立てば pad の z は −5e8 以下で、有効位置で `m ≥ 0` になった lane は後ろの pad で状態が変わらず、省いても bit まで同じ。成り立たなければ同じ 1 パスの中で全位置を計算する（途中に挟まる pad・先頭の pad・-0.0・大値の入力）。
 - `determinism_inventory.rs` の allowlist の件数変更は #5084 が行う（本 issue では触らない）。
 
 ## 10. 所有者に戻す論点・範囲外

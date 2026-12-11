@@ -2,6 +2,7 @@
 //!
 //! - 順伝播 [`forward`]: im2col なしの 1 パス（GEMM タイル → bias → relu → マスク → max）。
 //!   eager の合成（[`forward_composed`]）と `to_bits` 一致する契約
+//! - mask の後ろ側 pad は、上界の検査（5e8 未満）を通った n だけ計算を省く。通らなければ全位置を計算する
 //! - 疎な逆伝播 [`sparse_backward_par`]: `conv_pool_ref::sparse_backward_ref` と bit 一致する並列版。
 //!   出力側（dW・db は o、dX は n）だけを `par_chunks_mut` で分け、要素ごとの加算順・f64 昇格・
 //!   最後の 1 回の downcast は参照核と同一。スレッド数に依らず結果は変わらない
@@ -270,6 +271,7 @@ fn run_auto(inp: &Inputs<'_>) -> Result<Pair, BackendError> {
 fn run_kernel<K: Microkernel>(kernel: K, inp: &Inputs<'_>) -> Result<Pair, BackendError> {
     let d = inp.d;
     let wpack = one_pass::pack_w::<K>(inp.ws, d.o, d.ck)?;
+    let skip = one_pass::pad_skip_coeffs(inp.ws, inp.bias, d.o, d.ck);
     let p = Problem {
         dims: d,
         xs: inp.xs,
@@ -279,6 +281,7 @@ fn run_kernel<K: Microkernel>(kernel: K, inp: &Inputs<'_>) -> Result<Pair, Backe
         mask_o: inp.mask_o,
         padding: inp.padding,
         kc: inp.kc,
+        pad_skip: skip.as_deref(),
     };
     let len =
         d.n.checked_mul(d.o)
