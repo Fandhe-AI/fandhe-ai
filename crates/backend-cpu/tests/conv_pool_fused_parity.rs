@@ -579,3 +579,22 @@ fn parallel_kernel_huge_o_group_matches_reference() {
         assert_eq!(grads_bits(&got), grads_bits(&want), "og={og}");
     }
 }
+
+/// padding が極端に大きい境界値でも、出力長の再計算で panic せず参照核と同じ結果（Ok / Err）になる。
+#[test]
+fn huge_padding_does_not_panic_and_matches_reference() {
+    let x = Tensor::new(vec![0f32; 4], &[2, 1, 2]).unwrap();
+    let w = Tensor::new(vec![0f32; 1], &[1, 1, 1]).unwrap();
+    let arg = Tensor::new(vec![0i32; 2], &[2, 1]).unwrap();
+    let g = Tensor::new(vec![0f32; 2], &[2, 1]).unwrap();
+    let need = ConvPoolNeed {
+        dx: true,
+        dw: true,
+        db: false,
+    };
+    for padding in [usize::MAX / 2, usize::MAX / 2 + 1, usize::MAX] {
+        let r = sparse_backward_ref(&x, &w, &arg, &g, padding, need);
+        let f = sparse_backward_with(&x, &w, &arg, &g, padding, need, 1, 0);
+        assert_eq!(r.is_ok(), f.is_ok(), "padding={padding}");
+    }
+}

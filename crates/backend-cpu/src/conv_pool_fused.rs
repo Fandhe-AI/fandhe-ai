@@ -144,7 +144,13 @@ pub fn sparse_backward_with(
     sparse_backward_ref(x, w, arg, g, padding, none)?;
     let (n, c, t) = (x.shape()[0], x.shape()[1], x.shape()[2]);
     let (o, k) = (w.shape()[0], w.shape()[2]);
-    let t_out = t + 2 * padding + 1 - k;
+    // 参照核と同じ checked 演算順（`t + 2*padding - k + 1`）。検証済み入力でも減算前に 1 を足さない。
+    let t_out = padding
+        .checked_mul(2)
+        .and_then(|p| t.checked_add(p))
+        .and_then(|v| v.checked_sub(k))
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| shape_err(ShapeError::ElementCountOverflow))?;
     let work = n
         .saturating_mul(c)
         .saturating_mul(k)
