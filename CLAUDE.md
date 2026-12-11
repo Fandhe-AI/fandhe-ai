@@ -67,7 +67,7 @@ fandhe-ai/
 │   └── docs-site.yml        # GitHub Pages ビルド・デプロイ（Fandhe-AI/actions `pages-deploy.yml` 呼び出し）
 ├── site/                    # GitHub Pages 公開原稿（`nav.toml` + Markdown。`docs/spec` の内容は含めない）
 ├── .claude/
-│   ├── agents/              # research / implement / testing / quality / docs
+│   ├── agents/              # research / implement / testing / quality / docs / specialists（スペシャリスト skill の相談用 sub-agent。init-claude-specialist が生成）
 │   ├── rules/               # 委譲・コーディング・依存・CI・セキュリティ等の規約
 │   ├── skills/              # npx skills add で導入（skills-lock.json 管理）
 │   ├── workflows/           # implement-issue-tree.js（skills への相対 symlink）
@@ -128,6 +128,7 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 | `.claude/rules/git-hooks.md` | lefthook 編集ルール（pre-commit は通常コミットで 1 秒未満・CI と重複する検査は置かない・明示的な例外）。`lefthook.yml` 編集時のみ読み込み |
 | `.claude/rules/code-comment-style.md` | コメント規約（役割・契約・理由を短く。経緯は書かない） |
 | `.claude/rules/out-of-scope-tracking.md` | 実装対象外の追跡規約（スコープ外事項を放置しない） |
+| `.claude/rules/specialist-delegation.md` | スペシャリストの専門領域の相談は該当 sub-agent へ委譲する（init-claude-specialist が生成） |
 
 ## Current Skills
 
@@ -136,8 +137,15 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 - **Git/GitHub 運用**: create-commit・create-pr・create-issue・create-issue-tree・update-issue-tree
 - **実装フロー**: create-plan・implement-issue・implement-issue-tree・implement-review・implement-review-pr
 - **ドキュメント**: update-docs・comment-code
-- **スキル管理**: init-claude・update-claude・contribute-skill・sync-skills-lock
+- **スキル管理**: init-claude・update-claude・contribute-skill・sync-skills-lock・init-claude-specialist
+- **スペシャリスト**（Fandhe-AI/agent-specialist-skills）: engineer-architecture
 - **技術リファレンス**: rust・nvidia-cuda・apple-silicon・amd-rocm・lefthook・editorconfig・commitlint・github-docs・make
+
+## Specialist Agents
+
+| subagent_type | model | effort | 対応 skill | 相談領域 |
+|---------------|-------|--------|-----------|---------|
+| engineer-architecture | sonnet | medium | engineer-architecture | アーキテクチャ（モジュールの境界と依存の向き・構成の選択・品質特性のトレードオフ・ADR・C4・段階的な移行・技術選定） |
 
 ## Conventions
 
