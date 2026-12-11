@@ -130,7 +130,7 @@ gh run view <run-id> --json jobs -q '.jobs[]|{name,s:((.completedAt|fromdate)-(.
 | `clippy-nocache-schedule.yml` | 日次 | 約 1.2 分 |
 | `update-external.yml` | 日次 | 約 1.7 分 |
 | `verification-gate-bench.yml` | 月次（旧 週次） | 約 180 分（直近 10 回中 8 回が timeout で cancelled） |
-| `release.yml` | 手動 | `all` の dry-run は package・verify 約 0.3 分・build 約 3 分（2026-12-06、公開済みの版で verify が既公開判定で止まる場合）。publish は承認待ちに加え上限 280 分（`all`） |
+| `release.yml` | 手動 | `all` の dry-run は package・verify 約 0.3 分・build 約 3 分（2026-12-06、公開済みの版で verify が既公開判定で止まる場合）。publish は承認待ちに加え上限 290 分（`all`。共通ワークフローの設計 §6.5 の式に OIDC のトークンの取り直し 90 秒 × 9 件を含める）。dry-run の `release / precheck`（共通ワークフローの上限 30 分）は未計測 |
 | `main-red-notify.yml` | `CI` の完了（main への push の run） | 2026-11-28 追加（棚卸しの後）。マージ後の最初の run で計測する |
 
 直近 40 件の main コミットのうち 39 件が docs 系の変更（多くは Markdown）だったため、PR は固有ジョブの cargo 系ステップを省く（Markdown のみの変更の場合）。main への push は #227 で Markdown のみでも全体を検査する方針に改めた（この集計は改定前の記録）。

@@ -400,15 +400,20 @@ Linux ホスト step（既定 features 分と同じ step 内）に
 `.github/workflows/release.yml`（`workflow_dispatch` 起点・crates.io の Trusted Publishing〈OIDC〉方式）で公開する。
 処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（40 桁 SHA で固定）で、
 package（入力の検証・承認 SHA の照合・対象の解決・`.crate` の sha256 の確定）→ build（検証ビルド）
-→ verify（版の一致・既公開の確認・`cargo package --list`・`cargo publish --dry-run`）→ publish
-（`mode: publish` のときだけ）の 4 ジョブで動く。`release.yml` は入力・権限・直列化と、
+→ verify（版の一致・既公開の確認・`cargo package --list`・`cargo publish --dry-run`）→
+precheck（`mode: dry-run-only` のときだけ。publish の認証より前の検査を実 cargo で流す）→ publish
+（`mode: publish` のときだけ）の 5 ジョブで動く。`release.yml` は入力・権限・直列化と、
 `mode: publish` を main からに限る検査（`ref-guard` ジョブ）だけを持つ。設計の正は同リポジトリの
 `docs/crates-release.md`、使い方は `crates-release/README.md`。旧 `release-all.yml` は
 `crate: all` に統合した（12 節）。
 
 認証は crates.io の Trusted Publishing（`auth: oidc`。2026-12-07・Fandhe-AI/actions#421 でトークンから
 切り替えた）。publish ジョブが GitHub の ID トークンを crates.io の短期トークン（30 分有効）へ交換して
-公開し、長期トークンの secret は使わない。crates.io 側の登録は公開 9 クレートのそれぞれにあり、
+公開し、長期トークンの secret は使わない。`release.yml` は `crates-io-owners`（crates.io の owner の集合。
+公開 9 クレートとも user の `aLiz-Nancy` だけ）を渡し、共通側が publish の認証より前に、対象の全 owner が
+この集合に含まれることを crates.io の owners API で照合する（Fandhe-AI/actions の `docs/crates-release.md`
+§7.7。`auth: oidc` の `mode: publish` では必須。crates.io の owner を変えたら同じ PR で更新する）。
+crates.io 側の登録は公開 9 クレートのそれぞれにあり、
 値は owner `Fandhe-AI`・repository `fandhe-ai`・workflow `release.yml`・environment `crates-io-release`
 （Fandhe-AI/actions の `docs/crates-release.md` §12）。Trusted Publishing は crates.io に既にある
 クレートにしか登録できないため、**新規クレートの初回公開は `release.yml` では行えない**（9.6 節）。
@@ -421,7 +426,7 @@ GitHub の Actions タブから `crates.io release` ワークフローを手動�
 |---|---|
 | `crate` | 公開対象（choice。公開 9 クレートのどれか 1 つ、または `all`〈9 クレート全部を依存順に公開〉） |
 | `version` | 公開バージョン（対象クレートの `Cargo.toml` の `version` と完全一致必須） |
-| `mode` | `dry-run-only`（既定・認証なし。publish ジョブは skip され、environment にも OIDC の認証にも触れない）／`publish`（実公開。environment 承認ゲートと OIDC の認証を通る。main からのディスパッチ限定） |
+| `mode` | `dry-run-only`（既定・認証なし。publish ジョブは skip され、environment にも OIDC の認証にも触れない。代わりに `release / precheck` が publish の認証より前の検査〈`.crate` のダイジェストの再照合・owner の照合・公開状況の確認〉を流す）／`publish`（実公開。environment 承認ゲートと OIDC の認証を通る。main からのディスパッチ限定） |
 | `expected_sha` | 承認したコミットの 40 桁の SHA（小文字）。`mode: publish` では必須で、実行コミット（`github.sha`）と一致しなければ package・verify が入力検証で失敗し、build・publish は動かない。`dry-run-only` でも指定すれば照合する |
 
 ### 9.2 2 段運用（まず dry-run、次に publish）
@@ -433,7 +438,7 @@ GitHub の Actions タブから `crates.io release` ワークフローを手動�
    ```
 
 2. まず `mode: dry-run-only` で実行し、`release / package`・`release / build (ubuntu-latest)`・
-   `release / verify` が green で `release / publish` が skipped であることを確認する。
+   `release / verify`・`release / precheck` が green で `release / publish` が skipped であることを確認する。
 
    ```sh
    gh workflow run release.yml -R Fandhe-AI/fandhe-ai --ref main \
@@ -521,8 +526,10 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
    公開しないため）。途中で main が進んでしまったら、同じ版を別のコミットから公開せず、残りは版を
    上げてからやり直す。
 2. **dry-run で検証する**: `crate=all`・`mode=dry-run-only`・`expected_sha=<APPROVED_SHA>` で `release.yml` を
-   main から実行し、`release / package`・`release / build (ubuntu-latest)`・`release / verify` が成功し、
-   `release / publish` が skipped であることを確かめる（`all` の dry-run は依存先が未公開でも通る。9.5 節）。
+   main から実行し、`release / package`・`release / build (ubuntu-latest)`・`release / verify`・
+   `release / precheck` が成功し、`release / publish` が skipped であることを確かめる（`all` の dry-run は
+   依存先が未公開でも通る。9.5 節。新規クレートは crates.io に無いので、`release / precheck` はその owner の
+   照合を飛ばした notice を出して続行する）。
    この run の `release / package` のログの `crates-release-sha256 <name> <version> <hex>` の行が、
    各クレートの `.crate` の sha256 になる。
 3. **依存先を公開する**: 新規クレートが依存する公開クレートの同じ版を、9.3 節の順に `release.yml` の
@@ -534,7 +541,7 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
      が無いことを確かめる（`release.yml` は `cargo-config-sha256: absent`。Cargo は作業ディレクトリから
      親をたどって設定を読む）。
    - 手順 2 の run が `release.yml` の `workflow_dispatch` の run で、`headBranch` が `main`、`headSha` が
-     `APPROVED_SHA`、`release / package` が成功し、`release / publish` が skipped であることを確かめる
+     `APPROVED_SHA`、`release / package` と `release / precheck` が成功し、`release / publish` が skipped であることを確かめる
      （`gh api repos/Fandhe-AI/fandhe-ai/actions/runs/<run ID> --jq '.path, .event, .head_branch, .head_sha'`
      の `.path` が `.github/workflows/release.yml`。ジョブは
      `gh run view <run ID> -R Fandhe-AI/fandhe-ai --json jobs`）。その run の `release / package` のログの
