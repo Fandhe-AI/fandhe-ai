@@ -1,0 +1,8 @@
+backend_cpu_parity rc=0
+backend_cpu_lib_fused rc=0
+autodiff_conv_pool rc=0
+tensor_core_conv_pool rc=0
+tensor_core_fusion rc=0
+example_unit rc=0
+verify 9f936dfd5 rc=0
+verify 760260428 rc=0

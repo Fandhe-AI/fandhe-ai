@@ -42,3 +42,16 @@
   データはコミットせず、中身を issue に載せない。
 
 実施記録（測定後に追記する）:
+
+[#5086・#5089 CPU の測定（2026-12-11・Apple M4 の Mac mini・macOS 27.0.1）]
+- フラグの渡し方（手順 7. の決め）: 4833 のランナーは使わず、駆動スクリプト（driver.sh）が round ごとにバイナリを直接呼ぶ。共通引数は
+  --device cpu --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add。融合ありのバイナリ（760260428・9f936dfd5）にだけ
+  --fused-pool off|on を足す。対照 d349bf233 のバイナリにはフラグがないので何も足さない。K1 の --verify-fused 60 は各融合ありのバイナリで 1 回。
+- 順序: 奇数 round は off -> on -> ctrl、偶数 round は ctrl -> on -> off。各 run の前後に ps_gate_c3_4833.sh を通す（60 回すべて通過・取り直し 0）。hw-lock は全体で 1 回取った。
+- 区分: C1 = 760260428（#5086）、本判定 = 9f936dfd5（#5089）。バイナリの sha256 は bin-sha256.txt。
+- K1: backend-cpu の parity 23 件（--include-ignored）・backend-cpu lib fused 7・autodiff conv_pool 24・tensor-core conv_pool 8＋fusion 72・example 6 が pass。
+  --verify-fused 60 は両 sha で不一致 0・発火 3 回/step・戻り 0・逆伝播 180 回すべて疎な逆伝播（backend）。
+- 1 回目の K1 の実行（out-first-k1run）は、--include-ignored を付けず、ignore の 2 件（SME 向け）を実行しない版（21 pass・2 ignored）だったため採らず、ここにも置かない。
+  採用した K1 は --include-ignored 付きの 2 回目。
+- 結果の読み: docs/perf/train-c3-step-breakdown.md §29。所有者の判断は未了（判断待ち）。
+- 置き場所: c1-760260428/・cpu-9f936dfd5/（round ごとの jsonl。r<N>-off|on|ctrl.jsonl）・k1-9f936dfd5/・gate_outer.log・driver.log・driver.sh・build-*.log・bin-sha256.txt。

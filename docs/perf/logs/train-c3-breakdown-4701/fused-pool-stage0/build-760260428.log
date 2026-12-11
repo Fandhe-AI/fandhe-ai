@@ -1,0 +1,10 @@
+   Compiling objc2-metal v0.3.2
+   Compiling fandhe-ai-backend-cpu v0.17.3 (<home>/c3-stage0/760260428/crates/backend-cpu)
+   Compiling fandhe-ai-backend-cuda v0.17.3 (<home>/c3-stage0/760260428/crates/backend-cuda)
+   Compiling fandhe-ai-autodiff v0.17.3 (<home>/c3-stage0/760260428/crates/autodiff)
+   Compiling fandhe-ai-backend-rocm v0.17.3 (<home>/c3-stage0/760260428/crates/backend-rocm)
+   Compiling fandhe-ai-backend-metal v0.17.3 (<home>/c3-stage0/760260428/crates/backend-metal)
+   Compiling bench-harness v0.17.3 (<home>/c3-stage0/760260428/crates/bench-harness)
+   Compiling fandhe-ai-onnx-interop v0.17.3 (<home>/c3-stage0/760260428/crates/onnx-interop)
+   Compiling fandhe-ai v0.17.3 (<home>/c3-stage0/760260428/crates/facade)
+    Finished `release` profile [optimized] target(s) in 22.81s

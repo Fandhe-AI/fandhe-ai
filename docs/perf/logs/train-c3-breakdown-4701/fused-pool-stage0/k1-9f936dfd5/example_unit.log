@@ -1,0 +1,13 @@
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running unittests examples/c3_train_breakdown.rs (target/release/build/fandhe-ai/8822cf478d5f216f/out/c3_train_breakdown-8822cf478d5f216f)
+
+running 6 tests
+test tests::bits_diff_detects_differences ... ok
+test tests::parse_args_validates_fused_flags ... ok
+test tests::mask_max_forward_matches ... ok
+test tests::fill_loss_matches_add_first_step ... ok
+test tests::fused_off_does_not_touch_fused_entry ... ok
+test tests::verify_fused_bits_equal_cpu ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+

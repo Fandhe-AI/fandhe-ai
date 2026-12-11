@@ -1,0 +1,15 @@
+    Finished `release` profile [optimized] target(s) in 0.01s
+     Running unittests src/lib.rs (target/release/build/fandhe-ai-tensor-core/f5c6f3d6b0e62f46/out/fandhe_ai_tensor_core-f5c6f3d6b0e62f46)
+
+running 8 tests
+test conv_pool_ref::tests::reason_keys_are_unique ... ok
+test conv_pool_ref::tests::precheck_ok_and_mask_shapes ... ok
+test conv_pool_ref::tests::precheck_priority_and_noncontiguous_mask ... ok
+test conv_pool_ref::tests::matches_oracle_all_gates_closed ... ok
+test conv_pool_ref::tests::sparse_backward_errors ... ok
+test conv_pool_ref::tests::precheck_each_reason ... ok
+test conv_pool_ref::tests::matches_oracle_with_negative_zero_and_shared_arg ... ok
+test conv_pool_ref::tests::matches_dense_oracle_random ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1157 filtered out; finished in 0.00s
+

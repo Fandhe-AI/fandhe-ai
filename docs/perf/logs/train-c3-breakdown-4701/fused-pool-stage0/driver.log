@@ -1,0 +1,79 @@
+2026-12-11T19:38:31Z lock acquired claude-stage0-82018
+2026-12-11T19:38:31Z K1 test backend_cpu_parity: cargo test --release -p fandhe-ai-backend-cpu --test conv_pool_fused_parity -- --include-ignored
+2026-12-11T19:38:33Z K1 test backend_cpu_parity rc=0
+2026-12-11T19:38:33Z K1 test backend_cpu_lib_fused: cargo test --release -p fandhe-ai-backend-cpu --lib fused
+2026-12-11T19:38:33Z K1 test backend_cpu_lib_fused rc=0
+2026-12-11T19:38:33Z K1 test autodiff_conv_pool: cargo test --release -p fandhe-ai-autodiff --lib conv_pool
+2026-12-11T19:38:33Z K1 test autodiff_conv_pool rc=0
+2026-12-11T19:38:33Z K1 test tensor_core_conv_pool: cargo test --release -p fandhe-ai-tensor-core --lib conv_pool
+2026-12-11T19:38:33Z K1 test tensor_core_conv_pool rc=0
+2026-12-11T19:38:33Z K1 test tensor_core_fusion: cargo test --release -p fandhe-ai-tensor-core --lib fusion
+2026-12-11T19:38:33Z K1 test tensor_core_fusion rc=0
+2026-12-11T19:38:33Z K1 test example_unit: cargo test --release -p fandhe-ai --example c3_train_breakdown
+2026-12-11T19:38:33Z K1 test example_unit rc=0
+2026-12-11T19:38:36Z verify-fused 9f936dfd5 rc=0
+2026-12-11T19:38:36Z K1 pass for 9f936dfd5
+2026-12-11T19:39:35Z verify-fused 760260428 rc=0
+2026-12-11T19:41:56Z spotlight calm
+2026-12-11T19:42:26Z start c1 r1 off try=0
+2026-12-11T19:42:58Z done c1 r1 off
+2026-12-11T19:43:28Z start c1 r1 on try=0
+2026-12-11T19:44:00Z done c1 r1 on
+2026-12-11T19:44:30Z start c1 r1 ctrl try=0
+2026-12-11T19:45:02Z done c1 r1 ctrl
+2026-12-11T19:45:32Z start c1 r2 ctrl try=0
+2026-12-11T19:46:04Z done c1 r2 ctrl
+2026-12-11T19:46:35Z start c1 r2 on try=0
+2026-12-11T19:47:06Z done c1 r2 on
+2026-12-11T19:47:36Z start c1 r2 off try=0
+2026-12-11T19:48:08Z done c1 r2 off
+2026-12-11T19:48:38Z start c1 r3 off try=0
+2026-12-11T19:49:10Z done c1 r3 off
+2026-12-11T19:49:40Z start c1 r3 on try=0
+2026-12-11T19:50:12Z done c1 r3 on
+2026-12-11T19:50:42Z start c1 r3 ctrl try=0
+2026-12-11T19:51:14Z done c1 r3 ctrl
+2026-12-11T19:51:44Z start c1 r4 ctrl try=0
+2026-12-11T19:52:16Z done c1 r4 ctrl
+2026-12-11T19:52:46Z start c1 r4 on try=0
+2026-12-11T19:53:18Z done c1 r4 on
+2026-12-11T19:53:48Z start c1 r4 off try=0
+2026-12-11T19:54:20Z done c1 r4 off
+2026-12-11T19:54:50Z start c1 r5 off try=0
+2026-12-11T19:55:22Z done c1 r5 off
+2026-12-11T19:55:52Z start c1 r5 on try=0
+2026-12-11T19:56:24Z done c1 r5 on
+2026-12-11T19:56:54Z start c1 r5 ctrl try=0
+2026-12-11T19:57:26Z done c1 r5 ctrl
+2026-12-11T19:57:56Z start main r1 off try=0
+2026-12-11T19:58:28Z done main r1 off
+2026-12-11T19:58:58Z start main r1 on try=0
+2026-12-11T19:59:29Z done main r1 on
+2026-12-11T19:59:59Z start main r1 ctrl try=0
+2026-12-11T20:00:31Z done main r1 ctrl
+2026-12-11T20:01:02Z start main r2 ctrl try=0
+2026-12-11T20:01:34Z done main r2 ctrl
+2026-12-11T20:02:04Z start main r2 on try=0
+2026-12-11T20:02:35Z done main r2 on
+2026-12-11T20:03:05Z start main r2 off try=0
+2026-12-11T20:03:37Z done main r2 off
+2026-12-11T20:04:07Z start main r3 off try=0
+2026-12-11T20:04:39Z done main r3 off
+2026-12-11T20:05:09Z start main r3 on try=0
+2026-12-11T20:05:40Z done main r3 on
+2026-12-11T20:06:10Z start main r3 ctrl try=0
+2026-12-11T20:06:42Z done main r3 ctrl
+2026-12-11T20:07:13Z start main r4 ctrl try=0
+2026-12-11T20:07:45Z done main r4 ctrl
+2026-12-11T20:08:15Z start main r4 on try=0
+2026-12-11T20:08:46Z done main r4 on
+2026-12-11T20:09:16Z start main r4 off try=0
+2026-12-11T20:09:48Z done main r4 off
+2026-12-11T20:10:18Z start main r5 off try=0
+2026-12-11T20:10:50Z done main r5 off
+2026-12-11T20:11:20Z start main r5 on try=0
+2026-12-11T20:11:51Z done main r5 on
+2026-12-11T20:12:21Z start main r5 ctrl try=0
+2026-12-11T20:12:53Z done main r5 ctrl
+2026-12-11T20:12:53Z ALL DONE
+2026-12-11T20:12:53Z lock released

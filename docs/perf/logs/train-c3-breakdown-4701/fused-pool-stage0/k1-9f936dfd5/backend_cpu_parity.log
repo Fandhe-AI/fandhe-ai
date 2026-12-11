@@ -1,0 +1,30 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/conv_pool_fused_parity.rs (target/release/build/fandhe-ai-backend-cpu/cf313b090a8fe5ef/out/conv_pool_fused_parity-cf313b090a8fe5ef)
+
+running 23 tests
+test huge_padding_does_not_panic_and_matches_reference ... ok
+test one_pass_errors_match_composed ... ok
+test interior_pad_is_not_skipped ... ok
+test non_finite_upstream_or_pooled_is_consistent_with_eager ... ok
+test mixed_batch_matches_composed ... ok
+test eager_fallbacks_match_eager ... ok
+test parallel_kernel_errors_match_reference ... ok
+test parallel_kernel_huge_o_group_matches_reference ... ok
+test one_pass_non_finite_inputs_match_composed ... ok
+test one_pass_thread_count_does_not_change_bits ... ok
+test parallel_kernel_empty_shapes_match_reference ... ok
+test trailing_pad_large_values_match_composed ... ok
+test parallel_kernel_matches_reference ... ok
+test trailing_pad_thread_count_does_not_change_bits ... ok
+test trailing_pad_non_finite_matches_composed ... ok
+test thread_count_and_determinism_mode_do_not_change_bits ... ok
+test one_pass_sme_matches_composed ... ok
+test small_matrix_matches_eager ... ok
+test one_pass_kc_splits_match_composed ... ok
+test large_matrix_matches_eager ... ok
+test one_pass_matches_composed_small_and_large ... ok
+test trailing_pad_skip_matches_composed ... ok
+test full_cross_matrix ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.48s
+

@@ -1,0 +1,14 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running unittests src/lib.rs (target/release/build/fandhe-ai-backend-cpu/59a4deb34ab0451b/out/fandhe_ai_backend_cpu-59a4deb34ab0451b)
+
+running 7 tests
+test conv_pool_fused::one_pass::tests::pad_skip_coeffs_reject_non_finite_and_large_ck ... ok
+test conv_pool_fused::one_pass::tests::pad_skip_end_checks_bound_and_non_finite_x ... ok
+test conv_pool_fused::one_pass::tests::pad_skip_end_skips_only_proven_tails ... ok
+test conv_pool_fused::one_pass::tests::pad_skip_end_takes_max_valid_length_and_rejects_bad_row ... ok
+test gemm_blis::tests::gemm_blis_bias_act_parallel_row_vector_matches_unfused ... ok
+test conv_pool_fused::one_pass::tests::online_first_match_matches_position_scan ... ok
+test gemm_blis::tests::gemm_blis_bias_act_parallel_threshold_boundary_below_matches_unfused ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 839 filtered out; finished in 0.00s
+
