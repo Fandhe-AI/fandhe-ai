@@ -753,3 +753,40 @@ fn op_meta_properties() {
     assert_eq!(ids(&mk(Some(NodeId(2)))), vec![0, 1, 2, 3]);
     assert_eq!(ids(&mk(None)), vec![0, 1, 3]);
 }
+
+/// 入力と重みが同一の Var（N==O・T==K）でも、密な VJP が dx と dw を別々に返し eager と一致する。
+#[test]
+fn dense_vjp_same_var_as_input_and_weight_matches_eager() {
+    let (n, c, k) = (2usize, 2usize, 3usize);
+    let data = grid(n * c * k, 1);
+    let run_same = |ops: Box<dyn fandhe_ai_tensor_core::BackendOps + Send>, fused: bool| {
+        let tape = Tape::new_with_ops(ops);
+        let x = tape.var(&Tensor::new(data.clone(), &[n, c, k]).unwrap());
+        let mask = tape.var_no_grad(&Tensor::new(vec![0.0; n * 3], &[n, 1, 3]).unwrap());
+        let pooled = if fused {
+            __conv1d_relu_add_max(&x, &x, None, &mask, 1).unwrap()
+        } else {
+            x.conv1d(&x, None, 1, 1, 1, 1)
+                .unwrap()
+                .relu()
+                .add(&mask)
+                .unwrap()
+                .max(Some(2))
+                .unwrap()
+        };
+        let w = vec![1.0f32, 2.0, -1.0, 0.5];
+        let cw = tape.var_no_grad(&Tensor::new(w, &[n, n]).unwrap());
+        let loss = pooled.mul(&cw).unwrap().sum(None).unwrap();
+        let g = tape.backward(&loss).unwrap();
+        bits(g.get(&x).unwrap().unwrap())
+    };
+    let _ = __conv_pool_fused_stats_take();
+    let want = run_same(test_ops(), false);
+    let got = run_same(
+        fused_pool_test_ops(FusedFwdMode::DenseFlag, FusedBwdMode::OtherErr),
+        true,
+    );
+    let st = __conv_pool_fused_stats_take();
+    assert_eq!(st.bwd_dense, dense_map(&[("dense_bwd", 1)]));
+    assert_eq!(got, want);
+}

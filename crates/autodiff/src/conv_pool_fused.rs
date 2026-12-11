@@ -382,7 +382,7 @@ fn dense_vjp(
         .contiguous()
         .reshape(&[n, o, 1, t_out])
         .map_err(AutodiffError::Shape)?;
-    let contributions = conv2d_vjp_dispatch(
+    let mut contributions = conv2d_vjp_dispatch(
         ops,
         nodes,
         &g4,
@@ -397,15 +397,18 @@ fn dense_vjp(
         saved_col,
     )?;
 
-    let take = |want: bool,
-                id: Option<NodeId>,
-                shape: &[usize],
-                name: &str|
+    // 入力と重みが同一ノードのとき NodeId は重複する。dx → dw → db の返却順に 1 件ずつ消費する。
+    let mut take = |want: bool,
+                    id: Option<NodeId>,
+                    shape: &[usize],
+                    name: &str|
      -> Result<Option<(NodeId, Tensor<f32>)>, AutodiffError> {
         if !want {
             return Ok(None);
         }
-        let found = id.and_then(|id| contributions.iter().find(|(i, _)| *i == id));
+        let found = id
+            .and_then(|id| contributions.iter().position(|(i, _)| *i == id))
+            .map(|pos| contributions.remove(pos));
         let Some((id, g)) = found else {
             return Err(contract_err(format!(
                 "conv1d_relu_add_max dense vjp: {name} が要求されたが返されなかった"
@@ -421,7 +424,7 @@ fn dense_vjp(
             .contiguous()
             .reshape(shape)
             .map_err(AutodiffError::Shape)?;
-        Ok(Some((*id, g)))
+        Ok(Some((id, g)))
     };
     let mut out = Vec::new();
     out.extend(take(need.dx, Some(input), xs, "dx")?);
