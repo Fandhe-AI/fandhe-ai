@@ -90,7 +90,7 @@ fn backend_cpu_src_dir() -> PathBuf {
 
 /// rayon 並列イテレータ・`rayon::` 直接参照のいずれかを含むファイル名
 /// （`src/` からの相対パス、`/` 区切り）の固定 allowlist。
-/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（30 件）。
+/// `docs/autodiff-determinism-mode-design.md` §2.1 の実測結果（31 件）。
 /// `ops_batch_strategy_c3_diag_tests.rs` は `ops.rs` で `#[cfg(test)]` ゲート済みの診断（#4899。本番ビルドに含まれない）。
 /// `gemm_blis/jobgrid_probe.rs` は `gemm_blis/mod.rs` で `#[cfg(test)]` ゲート済みの
 /// 診断プローブ（本番ビルドに含まれない）。`gemm_prefetch_bandwidth_diag_tests.rs` は `#[cfg(all(test,
@@ -112,6 +112,8 @@ const RAYON_MARKER_FILE_ALLOWLIST: &[&str] = &[
     "gemm_prefetch_bandwidth_diag_tests.rs",
     // conv_bwd_dx_fused.rs: conv 逆伝播 dX の融合。(n, group) 単位で出力を分け、要素ごとの FMA 連鎖・f64 加算順は本番経路と同一。
     "conv_bwd_dx_fused.rs",
+    // conv_pool_fused.rs: 融合 Op の疎な逆伝播。出力側（dW・db は o、dX は n）だけを分け、要素ごとの加算順は conv_pool_ref の逐次版と同一。
+    "conv_pool_fused.rs",
     // grad_reduce.rs: conv dW・db の f64 縮約。出力要素（チャネル）側のみ分割し、要素ごとの加算順は逐次版と同一。
     "grad_reduce.rs",
     "huber.rs",

@@ -869,6 +869,31 @@ impl BackendOps for CpuBackendOps {
             .map_err(BackendError::ShapeMismatch)
     }
 
+    /// 融合順伝播（等級 1）。eager と同じメソッドの合成で、委譲先は `conv_pool_fused::forward`。
+    fn conv1d_relu_add_max_forward(
+        &self,
+        x: &Tensor<f32>,
+        w: &Tensor<f32>,
+        b: Option<&Tensor<f32>>,
+        mask: &Tensor<f32>,
+        padding: usize,
+    ) -> Result<fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward, BackendError> {
+        crate::conv_pool_fused::forward(self, x, w, b, mask, padding)
+    }
+
+    /// 疎な逆伝播。参照核と bit 一致する並列版（`conv_pool_fused::sparse_backward_par`）。
+    fn conv1d_relu_add_max_backward(
+        &self,
+        x: &Tensor<f32>,
+        w: &Tensor<f32>,
+        arg: &Tensor<i32>,
+        g: &Tensor<f32>,
+        padding: usize,
+        need: fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed,
+    ) -> Result<fandhe_ai_tensor_core::conv_pool_ref::ConvPoolGrads, BackendError> {
+        crate::conv_pool_fused::sparse_backward_par(x, w, arg, g, padding, need)
+    }
+
     fn conv2d_dx_fused(
         &self,
         weight: &Tensor<f32>,
