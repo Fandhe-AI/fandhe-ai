@@ -242,6 +242,54 @@ impl Lane {
         self.m = new_m;
     }
 
+    /// 連続する `n` 個（`n <= EPI_CHUNK`）を `push` の t 昇順列と同じ結果で受ける。近道を通ったら `true`。
+    /// - 全 z < m: 何も変わらない。
+    /// - NaN なし・`cm = max z` が有限の非 0 で `cm > m`: 最初の `z == cm` で m・idx・y が決まり、以降は変わらない。
+    /// - NaN なし・`cm <= m`・m が非 0 かつ有限下側・idx 確定: `z == m` の再突入は idx を動かさない。
+    ///
+    /// ±0 と NaN を含む場合・m が 0 か −∞ の場合は `f32::max` の結果が順序依存なので逐次 `push` へ落とす。
+    /// `zs[n..]` は本関数が `-inf` にそろえる（8 本の累積をベクトル化させるため）。
+    pub(super) fn push_chunk(
+        &mut self,
+        t0: usize,
+        ys: &[f32; EPI_CHUNK],
+        zs: &mut [f32; EPI_CHUNK],
+        n: usize,
+    ) -> bool {
+        let n = n.min(EPI_CHUNK);
+        let len8 = n.next_multiple_of(8).min(EPI_CHUNK);
+        zs[n..len8].fill(f32::NEG_INFINITY);
+        let mut mx = [f32::NEG_INFINITY; 8];
+        let mut nan = [false; 8];
+        for c in zs[..len8].as_chunks::<8>().0 {
+            for l in 0..8 {
+                mx[l] = mx[l].max(c[l]);
+                nan[l] |= c[l].is_nan();
+            }
+        }
+        let cm = mx.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
+        let any_nan = nan.iter().any(|&b| b);
+        if !any_nan {
+            if cm < self.m {
+                return true;
+            }
+            if cm > self.m && cm.is_finite() && cm != 0.0 {
+                if let Some(j) = zs[..n].iter().position(|&z| z == cm) {
+                    self.m = cm;
+                    self.idx = (t0 + j) as i32;
+                    self.y = ys[j];
+                    return true;
+                }
+            } else if cm <= self.m && self.m != 0.0 && self.m > f32::NEG_INFINITY && self.idx >= 0 {
+                return true;
+            }
+        }
+        for j in 0..n {
+            self.push(t0 + j, ys[j], zs[j]);
+        }
+        false
+    }
+
     /// relu のゲート（y > 0）が開いた first-match だけを位置として返す。
     pub(super) fn arg(&self) -> i32 {
         if self.idx >= 0 && self.y > 0.0 {
@@ -328,7 +376,7 @@ pub(super) fn run_n_upto<K: Microkernel>(
             let mut j0 = 0;
             for (cc, mm) in crow.chunks(EPI_CHUNK).zip(mrow.chunks(EPI_CHUNK)) {
                 let mut ys = [0f32; EPI_CHUNK];
-                let mut zs = [0f32; EPI_CHUNK];
+                let mut zs = [f32::NEG_INFINITY; EPI_CHUNK];
                 for (((y, z), &cv), &mv) in ys.iter_mut().zip(zs.iter_mut()).zip(cc).zip(mm) {
                     *y = match bv {
                         Some(b) => cv + b,
@@ -336,16 +384,8 @@ pub(super) fn run_n_upto<K: Microkernel>(
                     };
                     *z = y.max(0.0) + mv;
                 }
-                let n = cc.len();
-                // 全 z < m（厳密）なら push は m も idx も変えない（max は m、z == m は偽）。
-                // NaN・等値・m = -inf は偽になり逐次 push へ落ちる。
-                let all_below = zs[..n].iter().fold(true, |a, &z| a & (z < lane.m));
-                if !all_below {
-                    for j in 0..n {
-                        lane.push(t0 + j0 + j, ys[j], zs[j]);
-                    }
-                }
-                j0 += n;
+                lane.push_chunk(t0 + j0, &ys, &mut zs, cc.len());
+                j0 += cc.len();
             }
         }
     }
@@ -557,5 +597,112 @@ mod tests {
             }
             check(&ys, &zs);
         }
+    }
+
+    fn same_lane(a: &Lane, b: &Lane) -> bool {
+        // `f32::max` は ±0 の符号を規定しないため、0 同士は符号を区別しない。
+        let eq = |x: f32, y: f32| x.to_bits() == y.to_bits() || (x == 0.0 && y == 0.0);
+        eq(a.m, b.m) && a.idx == b.idx && eq(a.y, b.y)
+    }
+
+    /// 前状態 `pre`（z の列を先に push）の後で 1 チャンクを受け、逐次 push と同じ状態になることを確かめる。
+    fn chunk_vs_seq(pre: &[f32], ys: &[f32], zs: &[f32]) -> bool {
+        let mut a = Lane::INIT;
+        let mut b = Lane::INIT;
+        for (t, &z) in pre.iter().enumerate() {
+            a.push(t, 1.0, z);
+            b.push(t, 1.0, z);
+        }
+        let t0 = pre.len();
+        for (j, (&y, &z)) in ys.iter().zip(zs).enumerate() {
+            a.push(t0 + j, y, z);
+        }
+        let (mut yb, mut zb) = ([0f32; EPI_CHUNK], [0f32; EPI_CHUNK]);
+        yb[..ys.len()].copy_from_slice(ys);
+        zb[..zs.len()].copy_from_slice(zs);
+        let fast = b.push_chunk(t0, &yb, &mut zb, zs.len());
+        assert!(same_lane(&a, &b), "{pre:?} {ys:?} {zs:?}");
+        fast
+    }
+
+    #[test]
+    fn push_chunk_takes_shortcuts_when_proven() {
+        // m 未確定（-inf）で正の最大値: 更新の近道。同値の 2 番目ではなく最初が選ばれる。
+        assert!(chunk_vs_seq(&[], &[1.0; 5], &[1.0, 3.0, 2.0, 3.0, -1.0]));
+        // m 確定済みで全て下回る・m と等しい要素が混じる: 何もしない近道。
+        assert!(chunk_vs_seq(&[5.0], &[1.0; 4], &[1.0, 2.0, -3.0, 0.5]));
+        assert!(chunk_vs_seq(&[5.0], &[1.0; 4], &[1.0, 5.0, 5.0, 0.5]));
+        assert!(chunk_vs_seq(&[-2.0], &[1.0; 3], &[-2.0, -3.0, -2.0]));
+        // 32 列ちょうどと 8 の倍数でない長さ。
+        let z: Vec<f32> = (0..32).map(|i| (i % 7) as f32 + 1.0).collect();
+        assert!(chunk_vs_seq(&[], &[1.0; 32], &z));
+        assert!(chunk_vs_seq(&[100.0], &[1.0; 13], &z[..13]));
+        assert!(chunk_vs_seq(&[], &[1.0; 13], &z[..13]));
+    }
+
+    #[test]
+    fn push_chunk_falls_back_on_unsafe_cases() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for (pre, zs) in [
+            (vec![], vec![nan, 1.0]),
+            (vec![2.0], vec![nan, 1.0]),
+            (vec![], vec![0.0, -0.0]),
+            (vec![], vec![-0.0, 0.0]),
+            (vec![0.0], vec![0.0, -0.0]),
+            (vec![-0.0], vec![0.0]),
+            (vec![], vec![inf, 1.0]),
+            (vec![], vec![-inf, -inf]),
+            (vec![-inf], vec![-inf, -inf]),
+            (vec![0.0], vec![-1.0, 0.0]),
+            (vec![], vec![-1.0, 0.0, -2.0]),
+        ] {
+            let ys = vec![1.0; zs.len()];
+            assert!(!chunk_vs_seq(&pre, &ys, &zs), "{pre:?} {zs:?}");
+        }
+    }
+
+    #[test]
+    fn push_chunk_matches_sequential_on_random_and_special() {
+        let table = [
+            -2.0,
+            -0.0,
+            0.0,
+            1.0,
+            1.0,
+            3.0,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+            7.0,
+            7.0,
+            -7.0,
+        ];
+        let mut s = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = move || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        let mut taken = 0;
+        for _ in 0..20000 {
+            let np = next() % 4;
+            let pre: Vec<f32> = (0..np).map(|_| table[next() % table.len()]).collect();
+            let n = 1 + next() % EPI_CHUNK;
+            // 特殊値の少ないチャンクも混ぜて近道を通す。
+            let calm = next() % 2 == 0;
+            let zs: Vec<f32> = (0..n)
+                .map(|_| {
+                    if calm {
+                        [1.0, 2.0, 3.0, 4.0, -1.0, 3.0][next() % 6]
+                    } else {
+                        table[next() % table.len()]
+                    }
+                })
+                .collect();
+            let ys: Vec<f32> = (0..n).map(|_| table[next() % table.len()]).collect();
+            taken += usize::from(chunk_vs_seq(&pre, &ys, &zs));
+        }
+        assert!(taken > 2000, "{taken}");
     }
 }
