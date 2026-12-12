@@ -1505,6 +1505,17 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   移行ノート `docs/migration/0.17.3.md` を新設した。publish と注釈付きタグ `v0.17.3` は未実施。（追補: 2026-12-11 に
   `release.yml` run 48587379980 で公開し、注釈付きタグ `v0.17.3` を `b2b4d631b` に付けた。上の「v0.17.3 公開完了」の項）
 
+- 2026-12-12（v0.18.0 マイナーリリース・バンプ）: 公開対象 9 クレートを lockstep で
+  0.17.3 → 0.18.0 に上げた（所有者承認 2026-12-12）。目的は、公開メソッド
+  `Var::conv1d_relu_masked_max`（#5134）と、v0.17.3 以降の Metal・CPU の性能改善を公開版へ届けること。
+  公開メソッドを 1 つ足すため版は 0.18.0。facade の公開面の破壊的変更はない。変えたもの: ルート
+  `Cargo.toml` の `workspace.version`、内部依存の `version = "=0.18.0"` 16 箇所、ルート `Cargo.lock`
+  （workspace メンバー 13 件の版だけ）、`scripts/bench/oss-gemm-compare/Cargo.lock`（path 依存の
+  メンバー 5 件の版だけ）、テスト fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。
+  外部依存の版・checksum・source の変更はない。framework-compare のピン `=0.17.1` は変えていない
+  （承認なし）。段 2a（#5060・#5061・#5056・#5044）と #3159 は含めない。移行ノート
+  `docs/migration/0.18.0.md` を新設した。publish と注釈付きタグ `v0.18.0` は未実施。
+
 - 2026-11-04（#3852）: facade が backend-rocm を通常依存に持つようにしたことを §15.8 に記録した。単体 dry-run の注意と Phase 11 への申し送りを含む。
 
 - 2026-11-01（#3775）: CLAUDE.md・README・`site/`・`Cargo.toml` コメント・`.claude/agents` の
