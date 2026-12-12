@@ -1,0 +1,86 @@
+2026-12-12T02:28:37Z lock acquired claude-stage0-65155
+2026-12-12T02:28:37Z K1 test backend_cpu_parity: cargo test --release -p fandhe-ai-backend-cpu --test conv_pool_fused_parity -- --include-ignored
+2026-12-12T02:29:11Z K1 test backend_cpu_parity rc=0
+2026-12-12T02:29:11Z K1 test backend_cpu_sparse_bwd: cargo test --release -p fandhe-ai-backend-cpu --test conv_pool_fused_sparse_bwd -- --include-ignored
+2026-12-12T02:29:12Z K1 test backend_cpu_sparse_bwd rc=0
+2026-12-12T02:29:12Z K1 test backend_cpu_epilogue: cargo test --release -p fandhe-ai-backend-cpu --test conv_pool_fused_epilogue -- --include-ignored
+2026-12-12T02:29:13Z K1 test backend_cpu_epilogue rc=0
+2026-12-12T02:29:13Z K1 test backend_cpu_lib_fused: cargo test --release -p fandhe-ai-backend-cpu --lib fused
+2026-12-12T02:29:22Z K1 test backend_cpu_lib_fused rc=0
+2026-12-12T02:29:22Z K1 test autodiff_conv_pool: cargo test --release -p fandhe-ai-autodiff --lib conv_pool
+2026-12-12T02:29:52Z K1 test autodiff_conv_pool rc=0
+2026-12-12T02:29:52Z K1 test tensor_core_conv_pool: cargo test --release -p fandhe-ai-tensor-core --lib conv_pool
+2026-12-12T02:29:59Z K1 test tensor_core_conv_pool rc=0
+2026-12-12T02:29:59Z K1 test tensor_core_fusion: cargo test --release -p fandhe-ai-tensor-core --lib fusion
+2026-12-12T02:29:59Z K1 test tensor_core_fusion rc=0
+2026-12-12T02:29:59Z K1 test example_unit: cargo test --release -p fandhe-ai --example c3_train_breakdown
+2026-12-12T02:30:30Z K1 test example_unit rc=0
+2026-12-12T02:30:34Z verify-fused a92ca7ae3 rc=0
+2026-12-12T02:30:34Z K1 pass for a92ca7ae3
+2026-12-12T02:31:04Z spotlight calm
+2026-12-12T02:31:34Z gate fired at 'pre main r1 off' (wait 1)
+2026-12-12T02:33:05Z gate fired at 'pre main r1 off' (wait 2)
+2026-12-12T02:34:35Z gate fired at 'pre main r1 off' (wait 3)
+2026-12-12T02:36:05Z gate fired at 'pre main r1 off' (wait 4)
+2026-12-12T02:37:35Z gate fired at 'pre main r1 off' (wait 5)
+2026-12-12T02:39:05Z gate fired at 'pre main r1 off' (wait 6)
+2026-12-12T02:40:36Z gate fired at 'pre main r1 off' (wait 7)
+2026-12-12T02:42:06Z gate fired at 'pre main r1 off' (wait 8)
+2026-12-12T02:43:36Z gate fired at 'pre main r1 off' (wait 9)
+2026-12-12T02:45:06Z gate fired at 'pre main r1 off' (wait 10)
+2026-12-12T02:46:36Z gate fired at 'pre main r1 off' (wait 11)
+2026-12-12T02:48:07Z gate fired at 'pre main r1 off' (wait 12)
+2026-12-12T02:49:37Z gate fired at 'pre main r1 off' (wait 13)
+2026-12-12T02:51:07Z gate fired at 'pre main r1 off' (wait 14)
+2026-12-12T02:52:37Z gate fired at 'pre main r1 off' (wait 15)
+2026-12-12T02:54:08Z gate fired at 'pre main r1 off' (wait 16)
+2026-12-12T02:55:38Z gate fired at 'pre main r1 off' (wait 17)
+2026-12-12T02:57:08Z gate fired at 'pre main r1 off' (wait 18)
+2026-12-12T02:58:38Z gate fired at 'pre main r1 off' (wait 19)
+2026-12-12T03:00:08Z gate fired at 'pre main r1 off' (wait 20)
+2026-12-12T03:01:39Z gate fired at 'pre main r1 off' (wait 21)
+2026-12-12T03:03:09Z gate fired at 'pre main r1 off' (wait 22)
+2026-12-12T03:04:39Z gate fired at 'pre main r1 off' (wait 23)
+2026-12-12T03:06:09Z gate fired at 'pre main r1 off' (wait 24)
+2026-12-12T03:07:39Z gate fired at 'pre main r1 off' (wait 25)
+2026-12-12T03:09:10Z gate fired at 'pre main r1 off' (wait 26)
+2026-12-12T03:10:40Z gate fired at 'pre main r1 off' (wait 27)
+2026-12-12T03:12:10Z gate fired at 'pre main r1 off' (wait 28)
+2026-12-12T03:13:40Z gate fired at 'pre main r1 off' (wait 29)
+2026-12-12T03:15:10Z gate fired at 'pre main r1 off' (wait 30)
+2026-12-12T03:16:41Z gate fired at 'pre main r1 off' (wait 31)
+2026-12-12T03:18:11Z gate fired at 'pre main r1 off' (wait 32)
+2026-12-12T03:19:41Z gate fired at 'pre main r1 off' (wait 33)
+2026-12-12T03:21:11Z gate fired at 'pre main r1 off' (wait 34)
+2026-12-12T03:22:41Z start main r1 off try=0
+2026-12-12T03:23:13Z done main r1 off
+2026-12-12T03:23:43Z start main r1 on try=0
+2026-12-12T03:24:14Z done main r1 on
+2026-12-12T03:24:44Z start main r1 ctrl try=0
+2026-12-12T03:25:17Z done main r1 ctrl
+2026-12-12T03:25:47Z start main r2 ctrl try=0
+2026-12-12T03:26:19Z done main r2 ctrl
+2026-12-12T03:26:49Z start main r2 on try=0
+2026-12-12T03:27:20Z done main r2 on
+2026-12-12T03:27:50Z start main r2 off try=0
+2026-12-12T03:28:22Z done main r2 off
+2026-12-12T03:28:52Z start main r3 off try=0
+2026-12-12T03:29:24Z done main r3 off
+2026-12-12T03:29:54Z start main r3 on try=0
+2026-12-12T03:30:25Z done main r3 on
+2026-12-12T03:30:55Z start main r3 ctrl try=0
+2026-12-12T03:31:27Z done main r3 ctrl
+2026-12-12T03:31:57Z start main r4 ctrl try=0
+2026-12-12T03:32:29Z done main r4 ctrl
+2026-12-12T03:32:59Z start main r4 on try=0
+2026-12-12T03:33:30Z done main r4 on
+2026-12-12T03:34:00Z start main r4 off try=0
+2026-12-12T03:34:32Z done main r4 off
+2026-12-12T03:35:02Z start main r5 off try=0
+2026-12-12T03:35:34Z done main r5 off
+2026-12-12T03:36:04Z start main r5 on try=0
+2026-12-12T03:36:35Z done main r5 on
+2026-12-12T03:37:05Z start main r5 ctrl try=0
+2026-12-12T03:37:37Z done main r5 ctrl
+2026-12-12T03:37:37Z ALL DONE
+2026-12-12T03:37:37Z lock released
