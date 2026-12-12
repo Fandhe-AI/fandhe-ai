@@ -53,11 +53,11 @@
 
 | 名前 | 引数 | 戻り値 | 既定 | 担当 |
 |---|---|---|---|---|
-| `conv1d_relu_add_max_forward` | x, w, b, mask, padding | `ConvPoolForward { pooled, arg: i32（ゲートが閉じた lane は −1）, dense_bwd }` | `Err(Unsupported)` | 型・参照核 #5081／CPU #5084・#5087・#5088／Metal #5090／CUDA #5094（既存カーネルの合成のみ） |
+| `conv1d_relu_add_max_forward` | x, w, b, mask, padding | `ConvPoolForward { pooled, arg: i32（ゲートが閉じた lane は −1）, dense_bwd }` | `Err(Unsupported)` | 型・参照核 #5081／CPU #5084・#5087・#5088／Metal #5090／CUDA は `Unsupported` のまま（#5094 の合成は #5095 の測定で取り外し） |
 | `conv1d_relu_add_max_backward` | x, w, arg, g, padding, need | `ConvPoolGrads` | `Err(Unsupported)` | 参照核 #5081／CPU #5084／Metal #5091・#5092 |
 
 - `precheck` は autodiff が backend を呼ぶ前に 1 回だけ使い、backend ごとに重複して書かない。
-- CUDA の順伝播（#5094）は eager と同じ `BackendOps` メソッドの合成（`crates/backend-cuda/src/conv_pool_fused.rs`）。逆伝播は参照核。K2 に当たったら `FORWARD_ENABLED` を `false` にして `Unsupported` を返す。実機での bit 一致は未確認。
+- CUDA の能力は `Unsupported` のままにする。既存カーネルの合成（#5094）は bit 一致したが、DGX Spark で off より 13.14 ms 遅く、基準に届かなかったため取り外した（#5095。`docs/perf/train-c3-step-breakdown.md` §29.7）。
 
 ## 5. 戻しの 3 層（A・A′・B）
 
