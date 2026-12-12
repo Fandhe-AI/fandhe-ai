@@ -27,7 +27,7 @@ cargo run -p docs-site -- --out dist/
 
 本ライブラリは Rust の `stable` チャンネルを前提としています（リポジトリ直下の
 [`rust-toolchain.toml`](./rust-toolchain.toml) が単一真実源です）。crates.io（v0.18.0・
-2026-12-11 公開済み）から利用できます。
+2026-12-12 公開済み）から利用できます。
 
 ```toml
 [dependencies]
