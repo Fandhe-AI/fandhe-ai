@@ -277,6 +277,20 @@ pub(crate) fn cached_conv_pool_fused(
     })
 }
 
+/// [`crate::conv_pool_fused_backward::MetalConvPoolFusedBackward`] をプロセス内キャッシュから取得する
+/// （イシュー #5091。順伝播のパイプラインとは別キャッシュ）。
+pub(crate) fn cached_conv_pool_fused_backward(
+    ctx: &Arc<MetalContext>,
+) -> Result<Arc<crate::conv_pool_fused_backward::MetalConvPoolFusedBackward>, MetalError> {
+    static CACHE: OnceLock<
+        Mutex<Option<Arc<crate::conv_pool_fused_backward::MetalConvPoolFusedBackward>>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    get_or_build(cache, on_poison, || {
+        crate::conv_pool_fused_backward::MetalConvPoolFusedBackward::new(ctx)
+    })
+}
+
 /// [`crate::nll::MetalNll`] スイートをプロセス内キャッシュから取得する
 /// （イシュー #1738。`cached_mse` と同型）。`ops::MetalBackendOps::
 /// nll_loss`／`nll_loss_backward` の唯一の呼び出し先。

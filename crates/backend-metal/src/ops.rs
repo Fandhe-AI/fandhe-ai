@@ -8480,7 +8480,7 @@ impl BackendOps for MetalBackendOps {
         crate::relu_masked_fill_max::run(&ctx, &ew, &reduce, &program, x, mask, value)
     }
 
-    /// 融合 Op の順伝播を 1 dispatch で実行する（イシュー #5090）。逆伝播は既定のまま（参照核）。
+    /// 融合 Op の順伝播を 1 dispatch で実行する（イシュー #5090）。逆伝播は `conv1d_relu_add_max_backward`。
     /// 不適格な形・装置・切り替えは `Unsupported`／`ShapeMismatch` で eager へ戻す。
     fn conv1d_relu_add_max_forward(
         &self,
@@ -8504,6 +8504,55 @@ impl BackendOps for MetalBackendOps {
         let kernel = context_cache::cached_conv_pool_fused(&ctx)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
         kernel.forward(&ctx, x, w, b, mask, padding)
+    }
+
+    /// 融合 Op の疎な逆伝播。dW・db は GPU（soft-f64・n 昇順。イシュー #5091）、dX は参照核（ホスト）。
+    /// 検査・計画は確保・コンテキスト取得より前に済ませ、不適格は `Unsupported`／`ShapeMismatch` で参照核へ戻す。
+    /// GPU の確保・起動・コンパイルの失敗は `KernelLaunchFailed`（参照核へ隠さない）。
+    fn conv1d_relu_add_max_backward(
+        &self,
+        x: &Tensor<f32>,
+        w: &Tensor<f32>,
+        arg: &Tensor<i32>,
+        g: &Tensor<f32>,
+        padding: usize,
+        need: fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed,
+    ) -> Result<fandhe_ai_tensor_core::conv_pool_ref::ConvPoolGrads, BackendError> {
+        use fandhe_ai_tensor_core::conv_pool_ref::{
+            ConvPoolGrads, ConvPoolNeed, sparse_backward_ref,
+        };
+        if !crate::conv_pool_fused_backward::BACKWARD_ENABLED || !(need.dw || need.db) {
+            return Err(BackendError::Unsupported(
+                "conv1d_relu_add_max_backward(metal): 切り替え OFF、または dW・db の要求なし"
+                    .into(),
+            ));
+        }
+        let none = ConvPoolNeed {
+            dx: false,
+            dw: false,
+            db: false,
+        };
+        sparse_backward_ref(x, w, arg, g, padding, none)?;
+        let plan = crate::conv_pool_fused_backward_model::plan_fused_backward(
+            x.shape(),
+            w.shape(),
+            padding,
+        )?;
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let kernel = context_cache::cached_conv_pool_fused_backward(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        let (dw, db) = kernel.run(&ctx, x, arg, g, &plan, need)?;
+        let dx = if need.dx {
+            let only_dx = ConvPoolNeed {
+                dx: true,
+                dw: false,
+                db: false,
+            };
+            sparse_backward_ref(x, w, arg, g, padding, only_dx)?.dx
+        } else {
+            None
+        };
+        Ok(ConvPoolGrads { dx, dw, db })
     }
 
     /// REQ-14 の明示解放 API（イシュー #1021）。`crate::pool::

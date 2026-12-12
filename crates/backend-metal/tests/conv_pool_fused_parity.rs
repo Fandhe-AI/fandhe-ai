@@ -58,7 +58,7 @@ struct Case {
     pad: usize,
     bias: bool,
     full_mask: bool,
-    /// 0 = 乱数、1 = 同点の多い格子、2 = 0 が多い、3 = 大きな値（conv が inf になる）、4 = アンダーフロー。
+    /// 0 = 乱数、1 = 同点の多い格子、2 = 0 が多い、3 = 大きな値（conv が inf になる）、4 = アンダーフロー、5 = 積が inf になりうる大きさ。
     kind: u8,
     seed: u64,
 }
@@ -79,6 +79,7 @@ impl Case {
                 .collect(),
             3 => rnd(seed, len, 2.0e19),
             4 => rnd(seed, len, 2.0e-30),
+            5 => rnd(seed, len, 8.0),
             _ => rnd(seed, len, 2.0),
         }
     }
@@ -151,6 +152,11 @@ struct Out {
 }
 
 fn run(cs: &Case, fused: bool) -> Out {
+    run_cw(cs, fused, None)
+}
+
+/// `cw`（`[n, o]`）は loss の重みで、そのまま融合 Op の上流勾配 g になる。
+fn run_cw(cs: &Case, fused: bool, cw: Option<Vec<f32>>) -> Out {
     let (x, w, b, mask) = cs.tensors();
     let tape = Tape::new_with_ops(Box::new(MetalBackendOps::new()));
     let (xv, wv) = (tape.var(&x), tape.var(&w));
@@ -169,7 +175,7 @@ fn run(cs: &Case, fused: bool) -> Out {
     };
     let cw = tape.var_no_grad(
         &Tensor::new(
-            (0..cs.n * cs.o).map(|i| 1.0 + 0.37 * i as f32).collect(),
+            cw.unwrap_or_else(|| (0..cs.n * cs.o).map(|i| 1.0 + 0.37 * i as f32).collect()),
             &[cs.n, cs.o],
         )
         .unwrap(),
@@ -186,8 +192,17 @@ fn run(cs: &Case, fused: bool) -> Out {
 }
 
 fn compare(cs: Case, tag: &str) {
+    compare_cw(cs, tag, None);
+}
+
+fn compare_cw(cs: Case, tag: &str, cw: Option<Vec<f32>>) {
+    compare_parts(cs, tag, cw, true);
+}
+
+/// `check_dx = false` は dX だけ照合しない（pooled・dW・db と経路の検査は同じ）。
+fn compare_parts(cs: Case, tag: &str, cw: Option<Vec<f32>>, check_dx: bool) {
     let eager_before = __diagnostic_conv_route_counters();
-    let eager = run(&cs, false);
+    let eager = run_cw(&cs, false, cw.clone());
     let eager_after = __diagnostic_conv_route_counters();
     assert!(
         eager_after.fwd_simdgroup > eager_before.fwd_simdgroup,
@@ -195,7 +210,7 @@ fn compare(cs: Case, tag: &str) {
     );
 
     let _ = __conv_pool_fused_stats_take();
-    let fused = run(&cs, true);
+    let fused = run_cw(&cs, true, cw);
     let stats = __conv_pool_fused_stats_take();
     assert_eq!(
         stats.fwd_fused, 1,
@@ -207,15 +222,25 @@ fn compare(cs: Case, tag: &str) {
     );
 
     same(&fused.pooled, &eager.pooled, &format!("{tag}: pooled"));
-    same(&fused.dx, &eager.dx, &format!("{tag}: dX"));
+    if check_dx {
+        same(&fused.dx, &eager.dx, &format!("{tag}: dX"));
+    }
     same(&fused.dw, &eager.dw, &format!("{tag}: dW"));
     if let (Some(a), Some(b)) = (&fused.db, &eager.db) {
         same(a, b, &format!("{tag}: db"));
     }
-    assert_eq!(
-        stats.bwd_sparse_backend, 0,
-        "{tag}: backend の疎な逆伝播は未実装のはず"
-    );
+    if stats.bwd_dense.is_empty() {
+        assert_eq!(
+            stats.bwd_sparse_backend, 1,
+            "{tag}: GPU の疎な逆伝播 {stats:?}"
+        );
+        assert_eq!(stats.bwd_sparse_ref, 0, "{tag}: 参照核へ戻った {stats:?}");
+    } else {
+        assert_eq!(
+            stats.bwd_sparse_backend, 0,
+            "{tag}: 密な逆伝播のはず {stats:?}"
+        );
+    }
 }
 
 fn base(n: usize, c: usize, t: usize, o: usize, k: usize, pad: usize) -> Case {
@@ -334,4 +359,176 @@ fn ineligible_forms_fall_back_to_eager() {
         let s = __conv_pool_fused_stats_take();
         assert_eq!(s.fwd_eager.get("backend_unsupported"), Some(&1), "{s:?}");
     }
+}
+
+/// n 方向の列を g に載せる（各 n の全チャネルへ同じ値）。
+fn per_n(seq: &[f32], o: usize) -> Vec<f32> {
+    seq.iter()
+        .flat_map(|&v| std::iter::repeat_n(v, o))
+        .collect()
+}
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存"]
+fn backward_special_upstream_matches_eager_bits() {
+    let _l = serialize();
+    let _s = Switches::set(true, true);
+    let (c, t, o, k, pad) = (8usize, 40usize, 8usize, 1usize, 0usize);
+    let cancel = [
+        2f32.powi(48),
+        2f32.powi(24),
+        1.0,
+        -(2f32.powi(48)),
+        -(2f32.powi(24)),
+    ];
+    let n = cancel.len();
+    let cs = base(n, c, t, o, k, pad);
+    compare_cw(cs, "相殺列 g", Some(per_n(&cancel, o)));
+    compare_cw(base(3, c, t, o, k, pad), "g = -0", Some(vec![-0.0; 3 * o]));
+    compare_cw(
+        base(4, c, t, o, k, pad),
+        "g の符号混在",
+        Some(per_n(&[1.0, -1.0, 0.5, -0.0], o)),
+    );
+    compare_cw(
+        Case {
+            kind: 5,
+            ..base(4, c, t, o, 3, 1)
+        },
+        "積が inf",
+        Some(vec![3.0e38; 4 * o]),
+    );
+    // dX は参照核（CPU）が求めるので非正規化数が残り、0 に落とす GPU の eager と一致しない。
+    // dX を GPU で求める #5092 で `check_dx` を true に戻す。
+    compare_parts(
+        Case {
+            kind: 4,
+            ..base(4, c, t, o, 3, 1)
+        },
+        "積が非正規化数",
+        Some(vec![1.0e-9; 4 * o]),
+        false,
+    );
+}
+
+fn direct_inputs() -> (Tensor<f32>, Tensor<f32>, Tensor<i32>, Tensor<f32>, usize) {
+    let (n, c, t, o, k, pad) = (5usize, 8usize, 12usize, 8usize, 3usize, 1usize);
+    let t_out = t + 2 * pad + 1 - k;
+    let mut xs = rnd(21, n * c * t, 2.0);
+    let mut gs = rnd(22, n * o, 2.0);
+    xs[3] = f32::NAN;
+    xs[40] = f32::INFINITY;
+    xs[41] = -0.0;
+    gs[1] = f32::NAN;
+    gs[9] = f32::NEG_INFINITY;
+    gs[10] = f32::INFINITY;
+    gs[17] = -0.0;
+    gs[18] = 0.0;
+    let arg: Vec<i32> = (0..n * o)
+        .map(|i| {
+            let v = (i * 7 + 3) % (t_out + 1);
+            if v == t_out { -1 } else { v as i32 }
+        })
+        .collect();
+    (
+        Tensor::new(xs, &[n, c, t]).unwrap(),
+        Tensor::new(rnd(23, o * c * k, 2.0), &[o, c, k]).unwrap(),
+        Tensor::new(arg, &[n, o]).unwrap(),
+        Tensor::new(gs, &[n, o]).unwrap(),
+        pad,
+    )
+}
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存"]
+fn backward_direct_call_matches_reference_with_non_finite() {
+    use fandhe_ai_tensor_core::BackendOps;
+    use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolNeed, sparse_backward_ref};
+    let _l = serialize();
+    let (x, w, arg, g, pad) = direct_inputs();
+    let ops = MetalBackendOps::new();
+    for mask in 0u8..8 {
+        let need = ConvPoolNeed {
+            dx: mask & 1 != 0,
+            dw: mask & 2 != 0,
+            db: mask & 4 != 0,
+        };
+        let got = ops.conv1d_relu_add_max_backward(&x, &w, &arg, &g, pad, need);
+        if !(need.dw || need.db) {
+            assert!(
+                matches!(
+                    got,
+                    Err(fandhe_ai_tensor_core::BackendError::Unsupported(_))
+                ),
+                "need={mask}: dW・db 要求なしは Unsupported"
+            );
+            continue;
+        }
+        let got = got.unwrap();
+        let want = sparse_backward_ref(&x, &w, &arg, &g, pad, need).unwrap();
+        for (name, a, b, wanted) in [
+            ("dx", &got.dx, &want.dx, need.dx),
+            ("dw", &got.dw, &want.dw, need.dw),
+            ("db", &got.db, &want.db, need.db),
+        ] {
+            assert_eq!(a.is_some(), wanted, "need={mask}: {name} の Some／None");
+            if let (Some(a), Some(b)) = (a, b) {
+                same(&bits(a), &bits(b), &format!("need={mask}: {name}"));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存"]
+fn backward_rejects_bad_arg_and_single_batch() {
+    use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed;
+    use fandhe_ai_tensor_core::{BackendError, BackendOps};
+    let _l = serialize();
+    let (x, w, arg, g, pad) = direct_inputs();
+    let need = ConvPoolNeed {
+        dx: false,
+        dw: true,
+        db: true,
+    };
+    let ops = MetalBackendOps::new();
+    let mut bad = arg.contiguous().as_slice().unwrap().to_vec();
+    bad[0] = 1000;
+    let bad = Tensor::new(bad, arg.shape()).unwrap();
+    assert!(matches!(
+        ops.conv1d_relu_add_max_backward(&x, &w, &bad, &g, pad, need),
+        Err(BackendError::ShapeMismatch(_))
+    ));
+    let x1 = Tensor::new(vec![0.0; 8 * 12], &[1, 8, 12]).unwrap();
+    let a1 = Tensor::new(vec![0; 8], &[1, 8]).unwrap();
+    let g1 = Tensor::new(vec![1.0; 8], &[1, 8]).unwrap();
+    assert!(matches!(
+        ops.conv1d_relu_add_max_backward(&x1, &w, &a1, &g1, pad, need),
+        Err(BackendError::Unsupported(_))
+    ));
+}
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存"]
+fn backward_dw_db_is_single_round_trip() {
+    use fandhe_ai_tensor_core::BackendOps;
+    use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed;
+    let _l = serialize();
+    let (x, w, arg, g, pad) = direct_inputs();
+    let need = ConvPoolNeed {
+        dx: false,
+        dw: true,
+        db: true,
+    };
+    let ops = MetalBackendOps::new();
+    let _ = ops
+        .conv1d_relu_add_max_backward(&x, &w, &arg, &g, pad, need)
+        .unwrap();
+    let before = __diagnostic_batch_counters_snapshot().unwrap();
+    let _ = ops
+        .conv1d_relu_add_max_backward(&x, &w, &arg, &g, pad, need)
+        .unwrap();
+    let after = __diagnostic_batch_counters_snapshot().unwrap();
+    assert_eq!(after.encode_calls - before.encode_calls, 1);
+    assert_eq!(after.wait_until_completed - before.wait_until_completed, 1);
 }
