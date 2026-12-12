@@ -373,10 +373,11 @@ fn pct(a: u64, b: u64) -> String {
 fn report(tag: &str, s: &ConvPoolFusedStats, ties: &TieCount) {
     let dense: u64 = s.bwd_dense.values().sum();
     let sparse = s.bwd_sparse_backend + s.bwd_sparse_ref;
-    let calls = sparse + dense;
     let eager: u64 = s.fwd_eager.values().sum();
+    // 使用率の分母は順伝播で eager に戻った呼び出しも含む全呼び出し。
+    let calls = sparse + dense + eager;
     println!(
-        "  [{tag}] fwd_fused={} fwd_eager={} {:?} | bwd_calls={calls} sparse={sparse} ({}) \
+        "  [{tag}] fwd_fused={} fwd_eager={} {:?} | calls={calls} sparse={sparse} ({}) \
          (backend={} ref={}) dense={dense} {:?}",
         s.fwd_fused,
         eager,
