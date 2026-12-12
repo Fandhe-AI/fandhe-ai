@@ -1,0 +1,24 @@
+--- crates/facade/examples/c3_train_breakdown.rs
++++ crates/facade/examples/c3_train_breakdown.rs
+@@ -251,6 +251,7 @@
+         capture,
+     } = cfg;
+     let mut prof = Prof::new(prof_on);
++    let cb0 = fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot()?;
+     let t_start = Instant::now();
+ 
+     prof.start();
+@@ -358,6 +359,13 @@
+     drop(tape);
+     teardown_us += t_td.elapsed().as_secs_f64() * 1e6;
+     let step_us = t_start.elapsed().as_secs_f64() * 1e6;
++    let cb1 = fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot()?;
++    eprintln!(
++        "CB encode={} cb={} wait={}",
++        cb1.encode_calls - cb0.encode_calls,
++        cb1.command_buffers - cb0.command_buffers,
++        cb1.wait_until_completed - cb0.wait_until_completed
++    );
+     let (grads_cap, updated_cap) = if capture {
+         (Some(g.clone()), Some(updated.clone()))
+     } else {

@@ -1529,9 +1529,9 @@ MLX 0.32.2・`~/mlx-c3/c3_bench.py`（§27.5 と同じスクリプト）・5 rou
 - 機体は Mac mini（M4）1 台・1 回・5 round。M5・M4 Max・CUDA・powermetrics・Metal System Trace は測っていない。
 - CPU の fill の 2 つに分かれる揺れの原因と、Metal の層 a の conv 区間の小さな増加の原因は調べていない。
 
-## 29. 融合 Op 段 0 の測定（CPU: C1・#5086、本判定・#5089。CUDA: #5095）
+## 29. 融合 Op 段 0 の測定（CPU: C1・#5086、本判定・#5089、改善後の測り直し。CUDA: #5095。Metal: #5093）
 
-ツリー #5098 の段 0（内部 Op `Op::Conv1dReluAddMax`。設計は `docs/autodiff-conv-pool-fused-op-design.md`）の CPU を Mac mini（Apple M4）で測った。判定規則は計測前に `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/RULE.txt` へ固定してあり、本節はその結果の記録である。CPU の判定は「所有者の判断」の帯に入り、所有者は 2026-12-12 に段 0 を続けると決めた（29.3）。CUDA は基準に届かず能力を外した（29.7）。実データの結果は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/realdata-5096/RESULT.md`。29.1〜29.5 の条件・ログ・hard 条件は次のとおり（CPU の測定）。
+ツリー #5098 の段 0（内部 Op `Op::Conv1dReluAddMax`。設計は `docs/autodiff-conv-pool-fused-op-design.md`）の CPU を Mac mini（Apple M4）で測った。判定規則は計測前に `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/RULE.txt` へ固定してあり、本節はその結果の記録である。CPU の判定は「所有者の判断」の帯に入り、所有者は 2026-12-12 に段 0 を続けると決めた（29.3）。CPU は改善（#5113・#5114）の後に同じ規則で測り直し、「進む」の帯に入った（29.8）。CUDA は基準に届かず能力を外した（29.7）。Metal も基準に届かなかった（29.9）。実データの結果は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/realdata-5096/RESULT.md`。29.1〜29.5 の条件・ログ・hard 条件は次のとおり（CPU の測定）。
 
 - 条件: Apple M4（Mac mini）・2026-12-11・層 0・T=135・batch 64・mask add・warmup 10・計測 60 step・5 round。off と on は同じバイナリの `--fused-pool off|on`、ctrl は融合のない `d349bf233`。奇数 round は off→on→ctrl、偶数 round は ctrl→on→off。フラグの渡し方・実施記録は `PROCEDURE.txt` の末尾。
 - ログ: `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/`（`c1-760260428/`・`cpu-9f936dfd5/`・`k1-9f936dfd5/`・`gate_outer.log`・`driver.log`・`driver.sh`・`bin-sha256.txt`）。
@@ -1602,7 +1602,7 @@ C1（`760260428`）:
 
 ### 29.5 制約
 
-- 29.1〜29.4 は Mac mini（M4）1 台・1 回・5 round の CPU の値。M5 は測っていない。Metal（#5093）は未測定。CUDA は 29.7、実データは `realdata-5096/RESULT.md`。
+- 29.1〜29.4 は Mac mini（M4）1 台・1 回・5 round の CPU の値。M5 は測っていない。改善後の CPU は 29.8、Metal は 29.9、CUDA は 29.7、実データは `realdata-5096/RESULT.md`。
 
 ### 29.6 CPU の融合 on に残る時間の内訳（`9f936dfd5`・診断用）
 
@@ -1667,3 +1667,84 @@ C1（`760260428`）:
   - 最大値の位置の探索: 全 lane をホストの 1 スレッドで調べる。
   - 転置された x の並べ直し: off は 3 枝で 1 回の結果を共有するが、on は枝ごとに行う。
 - 専用カーネルや GPU での逆伝播は本測定の対象外で、効果は分からない。
+
+### 29.8 CPU の測り直し（`a92ca7ae3`・#5113 と #5114 の後）
+
+29.6 の内訳を受けて、逆伝播（#5113・PR #5117）と順伝播（#5114・PR #5116）を改善した。2026-12-12 に Mac mini（Apple M4）で、29.3 と同じ条件・同じ規則（`RULE.txt`。変更なし）で測り直した。ログは `fused-pool-stage0/cpu-a92ca7ae3/`。
+
+- K1: backend-cpu の parity 23 件・疎な逆伝播 5 件・後段 3 件・lib（fused）15 件、autodiff 24 件、tensor-core 8 件・72 件、example 6 件が pass。`--verify-fused 60` は不一致 0・発火 3 回/step・戻り 0・逆伝播 180 回すべて疎（backend）。
+- hard 条件は成立（15 run すべてで all_finite・pad_row_zero が true、loss_first は 2.1988368 で一致、発火 3 回/step・戻り 0・round 5）。run の前後の ps ゲートによる取り直しは 0。
+- 測定の開始前に、ゲートが自分の起動に付けた `caffeinate` を他ジョブと数えて約 50 分待った（`driver.log`）。止めてから始めたので、測定値には入っていない。
+
+| 区分（µs） | 中央値 | min–max |
+| --- | --- | --- |
+| off | 25446.1 | 25409.7–25525.8 |
+| on | 7849.5 | 7820.8–7880.9 |
+| ctrl（`d349bf233`） | 25471.1 | 25426.0–25535.2 |
+
+| round | off | on | ctrl |
+| --- | --- | --- | --- |
+| 1 | 25525.8 | 7853.0 | 25463.0 |
+| 2 | 25446.1 | 7843.0 | 25535.2 |
+| 3 | 25433.9 | 7849.5 | 25426.0 |
+| 4 | 25484.2 | 7820.8 | 25486.4 |
+| 5 | 25409.7 | 7880.9 | 25471.1 |
+
+- Δ = 17596.6 µs（17.60 ms）、S_pair = 116.1 µs。off と ctrl の差は −25.0 µs で S_pair 以内。
+- RULE の CPU の行は「進む」（Δ >= 13.0 ms かつ Δ > S_pair）に当たる。段 1 に進むかは所有者が決める（#5097）。
+- on の 7.85 ms は、MLX CPU の 20.11 ms（§28.1・§28.3 と同じ値。今回は測り直していない）の 2.56 倍速い。
+
+### 29.9 Metal の測定（#5093・`74fdf0fd6`）
+
+`74fdf0fd6` は Metal の順伝播（#5090）と疎な逆伝播（#5091・#5092）を GPU で計算する。2026-12-12 に Mac mini（Apple M4）で、CPU と同じ条件（`--device metal`）・同じ規則で測った。ログは `fused-pool-stage0/metal-74fdf0fd6/`。
+
+- K2 に当たらない: parity 10 件（`--include-ignored`）と backend-metal の既定のテストがすべて pass。`--verify-fused 60` は不一致 0・発火 3 回/step・戻り 0・逆伝播 180 回すべて GPU。
+- hard 条件は成立（15 run すべてで all_finite・pad_row_zero が true、loss_first は 2.1988368 で一致、発火 3 回/step・戻り 0・round 5）。ps ゲートの発火は 0。
+
+| 区分（µs） | 中央値 | min–max |
+| --- | --- | --- |
+| off | 20925.4 | 20846.2–20938.0 |
+| on | 18834.1 | 18807.4–18863.2 |
+| ctrl（`d349bf233`） | 20915.3 | 20865.5–21000.6 |
+
+| round | off | on | ctrl |
+| --- | --- | --- | --- |
+| 1 | 20925.4 | 18834.1 | 20944.9 |
+| 2 | 20938.0 | 18863.2 | 20886.1 |
+| 3 | 20898.9 | 18812.4 | 20915.3 |
+| 4 | 20927.8 | 18838.8 | 21000.6 |
+| 5 | 20846.2 | 18807.4 | 20865.5 |
+
+- Δ = 2091.3 µs（2.09 ms）、S_pair = 91.8 µs。off と ctrl の差は 10.1 µs で S_pair 以内。
+- RULE の Metal の行は「打ち切る」（Δ < 3.0 ms → 能力は `Unsupported` のまま）に当たる。Metal の結果は段 1 を止める条件ではない。実装の取り外しはまだ行っていない。29.10 の無駄が見つかったため、取り外すか、直して測り直すかを所有者に確かめる。
+- コマンドバッファ数は 1 step あたり off 16・on 13 で、見込み（16 → 約 13）どおり。dispatch（`encode`）は 37 → 13、完了待ちは 14 → 13。`fixed_cost_diag` のカウンタにコマンドバッファ数がないため、`MetalContext` の診断カウンタ（`__diagnostic_batch_counters_snapshot`）で数えた。表示を足した測定用の写しを使い、判定のバイナリには入れていない（`diag/cb-count.patch`）。完了待ちの回数は 1 回しか減っていない。
+
+内訳（診断用。判定には使わない。3 round の中央値。`breakdown/`。この 3 round は run の前だけゲートを通した）:
+
+| 区間（µs） | off | on |
+| --- | --- | --- |
+| step 全体（層 a） | 20886.0 | 18795.2 |
+| 順伝播 conv1d＋relu＋mask＋max（層 a。off は区間ごとの中央値の和） | 6384.6 | 7519.7 |
+| 逆伝播 融合 Op（層 d。off は Conv2d・Max・Add・Relu の中央値の和） | 9064.2 | 6218.7 |
+| 逆伝播 Embedding（層 d） | 2127.3 | 1761.0 |
+| 逆伝播 全体（層 d） | 12358.3 | 9089.3 |
+
+- 逆伝播は約 3.3 ms 縮んだが、順伝播は約 1.1 ms 遅くなった。
+
+### 29.10 融合 Op が `x` を何度も並べ直している（診断用）
+
+C3 の `x` は embedding の出力を転置した view で、連続していない。融合 Op は 3 枝で同じ `x` を使うのに、枝ごと・段ごとにホストで並べ直している。`74fdf0fd6` の写しに計時を足し、Mac mini で層 0・on を 1 run（60 step）流して確かめた（`metal-74fdf0fd6/diag/`。計時の差し込みは `host-copy-patch.py`）。1 run だけの値で、計時のために 1 枝あたり 1 回余分に並べ直しているため、判定や前後比較には使わない。
+
+1 回の並べ直しは約 0.2 ms（Metal の run で 1 step の 3 回の和 593.3 µs、CPU の run で 646.8 µs）。
+
+| 区間（1 step の 3 枝の和・µs。60 step の中央値） | Metal | CPU |
+| --- | --- | --- |
+| 入口の前提検査（`precheck`。並べ直し 1 回と複製 1 回、有限性などの検査） | 1186.5 | 1339.3 |
+| 順伝播の入力の用意（並べ直し 1 回と複製 1 回） | 603.8 | 未分離 |
+| 逆伝播の前提検査（並べ直し 1 回） | 626.8 | 未分離 |
+| 逆伝播の入力の用意（並べ直し 1 回） | 530.8 | 未分離 |
+| 合計 | 2947.9 | — |
+
+- コードで数えると、`x` の並べ直しと複製は Metal で 1 枝 6 回（1 step 18 回）、CPU で 1 枝 4 回（1 step 12 回）ある。結果は毎回同じで、必要なのは 1 step に 1 回である。
+- Metal の on には、ほかに順伝播の GPU 時間が 3 枝で約 4.2 ms、逆伝播が約 3.4 ms ある（同じ run のコマンドバッファの GPU 区間。枝との対応は並び順からの推定）。並べ直しをなくしても、この部分は残る。
+- 並べ直しを 1 回にまとめれば、Metal は最大で約 2.7 ms、CPU は約 2 ms 縮む見込み（いずれも推定。測っていない）。値を変えない変更なので、等級 1 の契約には影響しない見込みである。
