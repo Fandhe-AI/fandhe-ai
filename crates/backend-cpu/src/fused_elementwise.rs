@@ -131,7 +131,7 @@ pub fn run_fused_elementwise(
         out.par_chunks_mut(FUSED_CHUNK_SIZE)
             .enumerate()
             .for_each(|(chunk_idx, chunk)| {
-                let mut regs = vec![0.0f32; ops.len()];
+                let mut regs = vec![0.0f32; ops.len() + REGS_PAD];
                 let base = chunk_idx * FUSED_CHUNK_SIZE;
                 for (offset, o) in chunk.iter_mut().enumerate() {
                     *o = eval_one(&ops, &leaf_slices, output_index, base + offset, &mut regs);
@@ -156,6 +156,14 @@ pub fn run_fused_elementwise(
 /// と同様、実測に基づくチューニング値ではなく安全側の初期値。将来ベンチ
 /// （bench-harness）で見直す余地あり）。
 const FUSED_CHUNK_SIZE: usize = 4096;
+
+/// 並列経路のレジスタバッファの末尾に足す、使わない要素の数（128 バイト分）。
+///
+/// バッファは数バイトと小さく、要素ごとに書き込む。別スレッドのバッファと同じキャッシュラインに
+/// 載ると false sharing で遅くなるため、使う領域どうしを 1 ライン以上離す。128 バイトは
+/// Apple M 系のライン長で、64 バイトの CPU でも足りる
+/// （実測: `docs/perf/train-c3-step-breakdown.md` §31）。
+const REGS_PAD: usize = 128 / size_of::<f32>();
 
 /// 出力要素 `i`（フラット添字）における `ops` 全体の評価結果を返す。
 ///
