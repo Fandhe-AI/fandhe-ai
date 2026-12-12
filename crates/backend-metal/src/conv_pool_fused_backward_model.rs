@@ -91,13 +91,19 @@ pub(crate) fn plan_fused_backward(
         .and_then(|v| v.checked_add(1))
         .filter(|&v| v >= 1)
         .ok_or_else(|| unsupported("T_out の算出が範囲外"))?;
-    let prod = |xs: &[usize]| xs.iter().try_fold(1usize, |a, &v| a.checked_mul(v));
+    let prod = |xs: &[usize]| -> Option<usize> {
+        let mut acc = 1usize;
+        for &v in xs {
+            acc = acc.checked_mul(v)?;
+        }
+        Some(acc)
+    };
     let (x_len, arg_len, dw_len) = (prod(&[n, c, t]), prod(&[n, o]), prod(&[o, c, k]));
     let (Some(x_len), Some(arg_len), Some(dw_len)) = (x_len, arg_len, dw_len) else {
         return Err(unsupported("要素数の桁あふれ"));
     };
     let lim = i32::MAX as usize;
-    let fits = [x_len, arg_len, dw_len, t_out, padding, t, k]
+    let fits = [x_len, arg_len, dw_len, t_out, padding, t, k, n, c, o]
         .iter()
         .all(|&v| v <= lim)
         && t_out
