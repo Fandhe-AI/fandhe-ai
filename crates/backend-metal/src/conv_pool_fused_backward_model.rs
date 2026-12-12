@@ -1,8 +1,8 @@
-//! 融合 Op の疎な逆伝播 dW・db（`shaders/conv_pool_fused_backward.metal`。イシュー #5091）の起動計画と、
-//! カーネルの逐語ホストモデル。
+//! 融合 Op の疎な逆伝播 dX・dW・db（`shaders/conv_pool_fused_backward.metal`。イシュー #5091・#5092）の
+//! 起動計画・dX の当たり表（CSR）と、カーネルの逐語ホストモデル。
 //!
-//! GPU 非依存の純関数（Linux CI で単体テストが回る）。モデルはシェーダの添字・分岐を写し、加算は
-//! `soft_f64` で行う。正解は `conv_pool_ref::sparse_backward_ref`（等級 1: eager 合成と bit 一致）。
+//! GPU 非依存の純関数（Linux CI で単体テストが回る）。モデルはシェーダの添字・分岐を写し、dW・db の加算と
+//! dX の kw 方向の加算は `soft_f64`、dX の o 方向の連鎖は f32 の `fma` で行う。正解は `conv_pool_ref::sparse_backward_ref`（等級 1: eager 合成と bit 一致）。
 //! 形・`arg` の範囲の検査は呼び出し元が `sparse_backward_ref` で済ませ、本計画は起動に要る桁あふれと
 //! 空の形だけを見る。
 
@@ -27,6 +27,8 @@ pub(crate) struct FusedBackwardPlan {
     pub x_len: usize,
     pub arg_len: usize,
     pub dw_len: usize,
+    /// dX の当たり表の行数 `n * t_out + 1`。
+    pub ptr_len: usize,
 }
 
 fn unsupported(why: &str) -> BackendError {
@@ -52,6 +54,24 @@ impl FusedBackwardPlan {
             u(self.arg_len),
             u(self.arg_len),
             u(self.dw_len),
+        ]
+    }
+
+    /// dX カーネルの `constant uint&`（index 5 から連番）。`hit_len` は当たり表 `hit_o` の実長。
+    pub(crate) fn dx_args(&self, hit_len: usize) -> [u32; 12] {
+        [
+            u(self.n),
+            u(self.c),
+            u(self.t),
+            u(self.o),
+            u(self.k),
+            u(self.pad),
+            u(self.t_out),
+            u(self.dw_len),
+            u(self.arg_len),
+            u(self.ptr_len),
+            u(hit_len),
+            u(self.x_len),
         ]
     }
 
@@ -102,10 +122,16 @@ pub(crate) fn plan_fused_backward(
     let (Some(x_len), Some(arg_len), Some(dw_len)) = (x_len, arg_len, dw_len) else {
         return Err(unsupported("要素数の桁あふれ"));
     };
+    let ptr_len = n
+        .checked_mul(t_out)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| unsupported("要素数の桁あふれ"))?;
     let lim = i32::MAX as usize;
-    let fits = [x_len, arg_len, dw_len, t_out, padding, t, k, n, c, o]
-        .iter()
-        .all(|&v| v <= lim)
+    let fits = [
+        x_len, arg_len, dw_len, ptr_len, t_out, padding, t, k, n, c, o,
+    ]
+    .iter()
+    .all(|&v| v <= lim)
         && t_out
             .checked_add(k)
             .and_then(|v| v.checked_add(padding))
@@ -124,7 +150,48 @@ pub(crate) fn plan_fused_backward(
         x_len,
         arg_len,
         dw_len,
+        ptr_len,
     })
+}
+
+/// dX の当たり表（CSR）。行 `n * t_out + tp` の区間 `ptr[r]..ptr[r + 1]` に、`arg[n, o] == tp` の o を昇順に並べる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DxHits {
+    pub ptr: Vec<u32>,
+    pub hit_o: Vec<u32>,
+}
+
+/// `arg`（`[N, O]`）から当たり表を作る（計数ソート。o の昇順は走査順で保証される）。`-1` は入れない。
+/// - `Err`: 長さの不一致、`-1` と `[0, t_out)` 以外の値（添字で panic しない）
+pub(crate) fn build_dx_hits(plan: &FusedBackwardPlan, arg: &[i32]) -> Result<DxHits, BackendError> {
+    if arg.len() != plan.arg_len {
+        return Err(unsupported("arg の長さの不一致"));
+    }
+    let mut ptr = vec![0u32; plan.ptr_len];
+    let row = |n_i: usize, a: i32| -> Result<Option<usize>, BackendError> {
+        match a {
+            -1 => Ok(None),
+            v if v >= 0 && (v as usize) < plan.t_out => Ok(Some(n_i * plan.t_out + v as usize)),
+            _ => Err(unsupported("arg が範囲外")),
+        }
+    };
+    for (i, &a) in arg.iter().enumerate() {
+        if let Some(r) = row(i / plan.o, a)? {
+            ptr[r + 1] += 1;
+        }
+    }
+    for r in 0..plan.ptr_len - 1 {
+        ptr[r + 1] += ptr[r];
+    }
+    let mut next = ptr.clone();
+    let mut hit_o = vec![0u32; ptr[plan.ptr_len - 1] as usize];
+    for (i, &a) in arg.iter().enumerate() {
+        if let Some(r) = row(i / plan.o, a)? {
+            hit_o[next[r] as usize] = u(i % plan.o);
+            next[r] += 1;
+        }
+    }
+    Ok(DxHits { ptr, hit_o })
 }
 
 #[cfg(test)]
@@ -165,6 +232,59 @@ pub(crate) fn dw_model(plan: &FusedBackwardPlan, x: &[f32], arg: &[i32], g: &[f3
                 }
                 let term = g[ai] * x[xi];
                 acc = soft_f64::add_f64_bits(acc, soft_f64::widen_f32_bits(term.to_bits()));
+            }
+            f32::from_bits(if bad {
+                QNAN
+            } else {
+                soft_f64::narrow_f64_bits(acc)
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+/// `conv1d_relu_add_max_dx_f32` の逐語モデル（1 要素 = 1 スレッド）。`fma` は f32 の積和（o 方向の連鎖）で、
+/// 実機の非正規化数の扱いを模すために差し替えられる。
+pub(crate) fn dx_model(
+    plan: &FusedBackwardPlan,
+    w: &[f32],
+    g: &[f32],
+    hits: &DxHits,
+    fma: fn(f32, f32, f32) -> f32,
+) -> Vec<f32> {
+    (0..plan.x_len)
+        .map(|gid| {
+            let s = gid % plan.t;
+            let rest = gid / plan.t;
+            let (ci, n_i) = (rest % plan.c, rest / plan.c);
+            let mut acc = soft_f64::widen_f32_bits(0);
+            let mut bad = false;
+            for kw in 0..plan.k {
+                let tp = s as i64 + plan.pad as i64 - kw as i64;
+                if tp < 0 || tp >= plan.t_out as i64 {
+                    continue;
+                }
+                let pi = n_i * plan.t_out + tp as usize;
+                if pi + 1 >= hits.ptr.len() {
+                    bad = true;
+                    continue;
+                }
+                let (begin, end) = (hits.ptr[pi] as usize, hits.ptr[pi + 1] as usize);
+                if begin > end || end > hits.hit_o.len() {
+                    bad = true;
+                    continue;
+                }
+                let mut dcol = 0f32;
+                for &oi in &hits.hit_o[begin..end] {
+                    let oi = oi as usize;
+                    let (wi, gi) = ((oi * plan.c + ci) * plan.k + kw, n_i * plan.o + oi);
+                    if oi >= plan.o || wi >= w.len() || gi >= g.len() {
+                        bad = true;
+                        continue;
+                    }
+                    dcol = fma(w[wi], g[gi], dcol);
+                }
+                acc = soft_f64::add_f64_bits(acc, soft_f64::widen_f32_bits(dcol.to_bits()));
             }
             f32::from_bits(if bad {
                 QNAN
@@ -236,21 +356,39 @@ mod tests {
         }
     }
 
-    /// モデルを参照核と突き合わせる。`xs`・`gs` は上書き可能にするため呼び出し側で作る。
+    /// w は有限の乱数（呼び出し元の検査と同じく w は有限が前提）。
+    fn rand_w(len: usize, tag: &str) -> Vec<f32> {
+        let mut r = Lcg(97 + tag.len() as u64);
+        (0..len).map(|_| r.val()).collect()
+    }
+
     fn check(
-        (n, c, t, o, k, pad): (usize, usize, usize, usize, usize, usize),
+        shape: (usize, usize, usize, usize, usize, usize),
         xs: Vec<f32>,
         arg: Vec<i32>,
         gs: Vec<f32>,
         tag: &str,
     ) {
+        let (_, c, _, o, k, _) = shape;
+        check_w(shape, xs, rand_w(o * c * k, tag), arg, gs, tag);
+    }
+
+    /// モデルを参照核と突き合わせる（dX・dW・db）。
+    fn check_w(
+        (n, c, t, o, k, pad): (usize, usize, usize, usize, usize, usize),
+        xs: Vec<f32>,
+        ws: Vec<f32>,
+        arg: Vec<i32>,
+        gs: Vec<f32>,
+        tag: &str,
+    ) -> Vec<f32> {
         let plan = plan_fused_backward(&[n, c, t], &[o, c, k], pad).unwrap();
         let x = Tensor::new(xs.clone(), &[n, c, t]).unwrap();
-        let w = Tensor::new(vec![0.0; o * c * k], &[o, c, k]).unwrap();
+        let w = Tensor::new(ws.clone(), &[o, c, k]).unwrap();
         let a = Tensor::new(arg.clone(), &[n, o]).unwrap();
         let g = Tensor::new(gs.clone(), &[n, o]).unwrap();
         let need = ConvPoolNeed {
-            dx: false,
+            dx: true,
             dw: true,
             db: true,
         };
@@ -263,6 +401,10 @@ mod tests {
             tag,
         );
         same(&db_model(&plan, &arg, &gs), db.as_slice().unwrap(), tag);
+        let hits = build_dx_hits(&plan, &arg).unwrap();
+        let dx = dx_model(&plan, &ws, &gs, &hits, f32::mul_add);
+        same(&dx, r.dx.unwrap().as_slice().unwrap(), &format!("{tag} dX"));
+        dx
     }
 
     fn random_case(shape: (usize, usize, usize, usize, usize, usize), seed: u64, tag: &str) {
@@ -386,6 +528,193 @@ mod tests {
         assert_ne!(fwd(&cancel), f32_sum.to_bits(), "f32 蓄積が区別できない");
     }
 
+    /// kw 方向: 同じ s に別々の tp から [2^48, 2^24, 1, -2^48, -2^24] が当たる。f64 なら 1 が残る。
+    #[test]
+    fn dx_kw_cancellation_keeps_the_one() {
+        let seq = [
+            2f32.powi(48),
+            2f32.powi(24),
+            1.0,
+            -(2f32.powi(48)),
+            -(2f32.powi(24)),
+        ];
+        let (n, o, k) = (2usize, 5usize, 5usize);
+        let mut ws = vec![7.0f32; o * k];
+        for (kw, &v) in seq.iter().enumerate() {
+            ws[(k - 1 - kw) * k + kw] = v;
+        }
+        let arg: Vec<i32> = (0..n * o).map(|i| (i % o) as i32).collect();
+        let dx = check_w(
+            (n, 1, 1, o, k, 4),
+            vec![1.0; n],
+            ws,
+            arg,
+            vec![1.0; n * o],
+            "dX kw 相殺",
+        );
+        assert_eq!(dx[0], 1.0);
+        let f32_sum = seq.iter().fold(0f32, |a, &v| a + v);
+        assert_ne!(f32_sum, 1.0, "kw の f32 蓄積が区別できない");
+    }
+
+    /// o 方向: 同じ tp に複数の o が当たり、f32 の連鎖が o の順序に敏感になる。
+    #[test]
+    fn dx_o_chain_is_order_sensitive() {
+        let seq = [
+            2f32.powi(48),
+            2f32.powi(24),
+            1.0,
+            -(2f32.powi(48)),
+            -(2f32.powi(24)),
+        ];
+        let (n, o) = (2usize, 5usize);
+        let plan = plan_fused_backward(&[n, 1, 1], &[o, 1, 1], 0).unwrap();
+        let arg = vec![0i32; n * o];
+        let g = vec![1.0f32; n * o];
+        let dx = check_w(
+            (n, 1, 1, o, 1, 0),
+            vec![1.0; n],
+            seq.to_vec(),
+            arg.clone(),
+            g.clone(),
+            "dX o 連鎖",
+        );
+        let mut hits = build_dx_hits(&plan, &arg).unwrap();
+        for r in 0..n {
+            let (b, e) = (hits.ptr[r] as usize, hits.ptr[r + 1] as usize);
+            hits.hit_o[b..e].reverse();
+        }
+        let rev = dx_model(&plan, &seq, &g, &hits, f32::mul_add);
+        assert_ne!(dx[0].to_bits(), rev[0].to_bits(), "o の逆順が区別できない");
+    }
+
+    /// `fma` を積と加算に分けた版は、単一丸めの列と区別できる。
+    #[test]
+    fn dx_split_mul_add_is_distinguishable() {
+        let e = 1.0 + 2f32.powi(-11);
+        let h = 1.0 + 2f32.powi(-12);
+        let (n, o) = (2usize, 2usize);
+        let plan = plan_fused_backward(&[n, 1, 1], &[o, 1, 1], 0).unwrap();
+        let ws = [-e, h];
+        let g = vec![1.0, h, 1.0, h];
+        let arg = vec![0i32; n * o];
+        let dx = check_w(
+            (n, 1, 1, o, 1, 0),
+            vec![1.0; n],
+            ws.to_vec(),
+            arg.clone(),
+            g.clone(),
+            "dX fma",
+        );
+        let hits = build_dx_hits(&plan, &arg).unwrap();
+        let split = dx_model(&plan, &ws, &g, &hits, |a, b, c| a * b + c);
+        assert_ne!(dx[0].to_bits(), split[0].to_bits());
+    }
+
+    #[test]
+    fn dx_special_values_match_reference() {
+        let nan = f32::NAN;
+        let inf = f32::INFINITY;
+        for (tag, gs) in [
+            ("dX -0", vec![-0.0f32, -0.0, -0.0, -0.0]),
+            ("dX inf", vec![inf, -inf, 1.0, 2.0]),
+            ("dX NaN", vec![1.0, nan, 2.0, 3.0]),
+            ("dX 積が inf", vec![f32::MAX, f32::MAX, 1.0, 1.0]),
+        ] {
+            check(
+                (2, 2, 3, 2, 3, 1),
+                vec![1.0; 12],
+                vec![0, 1, 2, -1],
+                gs,
+                tag,
+            );
+        }
+    }
+
+    /// 密な連鎖（g = 0 の項も足す eager の GEMM）と疎な連鎖は、FTZ の積和でも dX が bit 一致する。
+    #[test]
+    fn dx_dense_and_sparse_chains_agree_under_ftz() {
+        fn ftz(v: f32) -> f32 {
+            if v.is_subnormal() {
+                0.0f32.copysign(v)
+            } else {
+                v
+            }
+        }
+        fn fma_ftz(a: f32, b: f32, c: f32) -> f32 {
+            ftz(ftz(a).mul_add(ftz(b), ftz(c)))
+        }
+        for (si, fma) in [f32::mul_add as fn(f32, f32, f32) -> f32, fma_ftz]
+            .into_iter()
+            .enumerate()
+        {
+            let (n, c, t, o, k, pad) = (3usize, 2usize, 9usize, 6usize, 3usize, 1usize);
+            let t_out = t + 2 * pad + 1 - k;
+            let plan = plan_fused_backward(&[n, c, t], &[o, c, k], pad).unwrap();
+            let mut r = Lcg(300 + si as u64);
+            let scale = |r: &mut Lcg| match r.next() % 4 {
+                0 => r.val() * 1e-20,
+                1 => r.val() * 1e-30,
+                _ => r.val(),
+            };
+            let ws: Vec<f32> = (0..o * c * k).map(|_| scale(&mut r)).collect();
+            let gs: Vec<f32> = (0..n * o).map(|_| scale(&mut r)).collect();
+            let arg: Vec<i32> = (0..n * o)
+                .map(|_| match r.next() as usize % (t_out + 1) {
+                    v if v == t_out => -1,
+                    v => v as i32,
+                })
+                .collect();
+            let hits = build_dx_hits(&plan, &arg).unwrap();
+            let sparse = dx_model(&plan, &ws, &gs, &hits, fma);
+            for (gid, &sp) in sparse.iter().enumerate() {
+                let s = gid % t;
+                let (ci, n_i) = ((gid / t) % c, gid / t / c);
+                let mut acc = soft_f64::widen_f32_bits(0);
+                for kw in 0..k {
+                    let tp = s as i64 + pad as i64 - kw as i64;
+                    if tp < 0 || tp >= t_out as i64 {
+                        continue;
+                    }
+                    let mut dcol = 0f32;
+                    for oi in 0..o {
+                        let gv = if arg[n_i * o + oi] == tp as i32 {
+                            gs[n_i * o + oi]
+                        } else {
+                            0.0
+                        };
+                        dcol = fma(ws[(oi * c + ci) * k + kw], gv, dcol);
+                    }
+                    acc = soft_f64::add_f64_bits(acc, soft_f64::widen_f32_bits(dcol.to_bits()));
+                }
+                assert_eq!(
+                    soft_f64::narrow_f64_bits(acc),
+                    sp.to_bits(),
+                    "ftz={si} gid={gid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_dx_hits_is_ascending_and_rejects_bad_input() {
+        let plan = plan_fused_backward(&[2, 1, 4], &[3, 1, 2], 0).unwrap();
+        assert_eq!(plan.t_out, 3);
+        // n=0: o0→2, o1→-1, o2→2。n=1: o0→0, o1→0, o2→1。
+        let h = build_dx_hits(&plan, &[2, -1, 2, 0, 0, 1]).unwrap();
+        assert_eq!(h.ptr, vec![0, 0, 0, 2, 4, 5, 5]);
+        assert_eq!(h.hit_o, vec![0, 2, 0, 1, 2]);
+        for bad in [vec![3, 0, 0, 0, 0, 0], vec![-2, 0, 0, 0, 0, 0]] {
+            assert!(matches!(
+                build_dx_hits(&plan, &bad),
+                Err(BackendError::Unsupported(_))
+            ));
+        }
+        assert!(build_dx_hits(&plan, &[0; 5]).is_err());
+        let none = build_dx_hits(&plan, &[-1; 6]).unwrap();
+        assert!(none.hit_o.is_empty());
+    }
+
     #[test]
     fn plan_rejects_empty_and_oversized() {
         assert!(matches!(
@@ -416,5 +745,7 @@ mod tests {
         assert_eq!(p.t_out, 18);
         assert_eq!(p.dw_args(), [4, 3, 20, 5, 7, 2, 18, 240, 20, 20, 105]);
         assert_eq!(p.db_args(), [4, 5, 18, 20, 20, 5]);
+        assert_eq!(p.ptr_len, 73);
+        assert_eq!(p.dx_args(9), [4, 3, 20, 5, 7, 2, 18, 105, 20, 73, 9, 240]);
     }
 }

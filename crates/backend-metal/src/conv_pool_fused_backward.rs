@@ -1,18 +1,18 @@
-//! 融合 Op の疎な逆伝播 dW・db を GPU で求める（イシュー #5091。macOS 限定）。
+//! 融合 Op の疎な逆伝播 dX・dW・db を GPU で求める（イシュー #5091・#5092。macOS 限定）。
 //!
 //! カーネルは `shaders/conv_pool_fused_backward.metal`。soft-f64 の部品は `embedding_backward_csr.metal` を
 //! 前置して共有する（複製しない）。順伝播とは別ライブラリで、コンパイル失敗が順伝播へ波及しない。
 //! 起動計画と逐語モデルは `crate::conv_pool_fused_backward_model`。
 //! 結線は `encoder_args` の安全ヘルパだけを使い、新規 `unsafe` を持たない。
 
-use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed;
+use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolGrads, ConvPoolNeed};
 use fandhe_ai_tensor_core::{BackendError, Tensor};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLSize};
 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
-use crate::conv_pool_fused_backward_model::FusedBackwardPlan;
+use crate::conv_pool_fused_backward_model::{FusedBackwardPlan, build_dx_hits};
 use crate::encoder_args::{set_buffer_arg, set_u32_args};
 use crate::error::MetalError;
 use crate::index_buffer::MetalIndexBuffer;
@@ -32,11 +32,17 @@ fn launch_err(e: MetalError) -> BackendError {
     BackendError::KernelLaunchFailed(e.to_string())
 }
 
-/// `(dW, db)`。要求されなかった側は `None`。
-pub(crate) type FusedGrads = (Option<Tensor<f32>>, Option<Tensor<f32>>);
+/// `run` の入力テンソル（`x`: `[N, C, T]`、`w`: `[O, C, k]`、`arg`・`g`: `[N, O]`）。
+pub(crate) struct FusedBackwardInputs<'a> {
+    pub x: &'a Tensor<f32>,
+    pub w: &'a Tensor<f32>,
+    pub arg: &'a Tensor<i32>,
+    pub g: &'a Tensor<f32>,
+}
 
-/// dW・db カーネルのコンパイル済みパイプライン。
+/// dX・dW・db カーネルのコンパイル済みパイプライン。
 pub(crate) struct MetalConvPoolFusedBackward {
+    dx: objc2::rc::Retained<MtlPipeline>,
     dw: objc2::rc::Retained<MtlPipeline>,
     db: objc2::rc::Retained<MtlPipeline>,
 }
@@ -45,68 +51,108 @@ impl MetalConvPoolFusedBackward {
     pub(crate) fn new(ctx: &MetalContext) -> Result<Self, MetalError> {
         let library = pipeline::compile_source(ctx.device(), MSL_SRC)?;
         Ok(Self {
+            dx: pipeline::make_pipeline(ctx.device(), &library, "conv1d_relu_add_max_dx_f32")?,
             dw: pipeline::make_pipeline(ctx.device(), &library, "conv1d_relu_add_max_dw_f32")?,
             db: pipeline::make_pipeline(ctx.device(), &library, "conv1d_relu_add_max_db_f32")?,
         })
     }
 
-    /// 要求された dW `[O, C, k]`・db `[O]` を 1 回の `dispatch_sync` で求める。
+    /// 要求された dX `[N, C, T]`・dW `[O, C, k]`・db `[O]` を 1 回の `dispatch_sync` で求める。
     /// - 前提: 呼び出し元が `sparse_backward_ref` の検査（形・`arg` の範囲・N >= 2）と
     ///   `plan_fused_backward` を通している
-    /// - エラー: 長さの不一致は `KernelLaunchFailed`。確保・起動の失敗も `KernelLaunchFailed`
-    ///   （参照核へ隠さない）
+    /// - エラー: 長さの不一致・当たり表の構築失敗は `KernelLaunchFailed`。確保・起動の失敗も
+    ///   `KernelLaunchFailed`（参照核へ隠さない）
     pub(crate) fn run(
         &self,
         ctx: &MetalContext,
-        x: &Tensor<f32>,
-        arg: &Tensor<i32>,
-        g: &Tensor<f32>,
+        inputs: &FusedBackwardInputs<'_>,
         plan: &FusedBackwardPlan,
         need: ConvPoolNeed,
-    ) -> Result<FusedGrads, BackendError> {
-        let (want_dw, want_db) = (need.dw, need.db);
-        let (xc, gc, ac) = (x.contiguous(), g.contiguous(), arg.contiguous());
-        let (Some(xh), Some(gh), Some(ah)) = (xc.as_slice(), gc.as_slice(), ac.as_slice()) else {
+    ) -> Result<ConvPoolGrads, BackendError> {
+        let (xc, wc) = (inputs.x.contiguous(), inputs.w.contiguous());
+        let (gc, ac) = (inputs.g.contiguous(), inputs.arg.contiguous());
+        let (Some(xh), Some(wh), Some(gh), Some(ah)) =
+            (xc.as_slice(), wc.as_slice(), gc.as_slice(), ac.as_slice())
+        else {
             return Err(BackendError::KernelLaunchFailed(
                 "conv1d_relu_add_max_backward: host contiguous slice unavailable".into(),
             ));
         };
-        if xh.len() != plan.x_len || gh.len() != plan.arg_len || ah.len() != plan.arg_len {
+        if xh.len() != plan.x_len
+            || wh.len() != plan.dw_len
+            || gh.len() != plan.arg_len
+            || ah.len() != plan.arg_len
+        {
             return Err(BackendError::KernelLaunchFailed(
                 "conv1d_relu_add_max_backward: host length mismatch".into(),
             ));
         }
         let g_buf = MetalBuffer::new_with_data(ctx, gh).map_err(launch_err)?;
-        let a_buf = MetalIndexBuffer::new_with_i32(ctx, ah).map_err(launch_err)?;
-        let x_buf = if want_dw {
+        let a_buf = if need.dw || need.db {
+            Some(MetalIndexBuffer::new_with_i32(ctx, ah).map_err(launch_err)?)
+        } else {
+            None
+        };
+        let x_buf = if need.dw {
             Some(MetalBuffer::new_with_data(ctx, xh).map_err(launch_err)?)
         } else {
             None
         };
-        let dw_buf = if want_dw {
+        let dw_buf = if need.dw {
             Some(MetalBuffer::alloc_uninit_pooled(ctx, plan.dw_len).map_err(launch_err)?)
         } else {
             None
         };
-        let db_buf = if want_db {
+        let db_buf = if need.db {
             Some(MetalBuffer::alloc_uninit_pooled(ctx, plan.o).map_err(launch_err)?)
+        } else {
+            None
+        };
+        let dx_in = if need.dx {
+            let hits = build_dx_hits(plan, ah)
+                .map_err(|e| BackendError::KernelLaunchFailed(e.to_string()))?;
+            let hit_len = hits.hit_o.len();
+            // 長さ 0 の index buffer は作れないため、当たりなしは番兵 1 要素と `hit_len = 0` で渡す。
+            let sentinel = [0u32];
+            let hit_o: &[u32] = if hits.hit_o.is_empty() {
+                &sentinel
+            } else {
+                &hits.hit_o
+            };
+            Some((
+                MetalBuffer::new_with_data(ctx, wh).map_err(launch_err)?,
+                MetalIndexBuffer::new_with_u32(ctx, &hits.ptr).map_err(launch_err)?,
+                MetalIndexBuffer::new_with_u32(ctx, hit_o).map_err(launch_err)?,
+                MetalBuffer::alloc_uninit_pooled(ctx, plan.x_len).map_err(launch_err)?,
+                hit_len,
+            ))
         } else {
             None
         };
 
         ctx.dispatch_sync(|encoder| {
-            if let (Some(xb), Some(dwb)) = (&x_buf, &dw_buf) {
+            if let Some((wb, ptr_b, hit_b, dxb, hit_len)) = &dx_in {
+                encoder.setComputePipelineState(&self.dx);
+                set_buffer_arg(encoder, wb.raw(), 0);
+                set_buffer_arg(encoder, g_buf.raw(), 1);
+                set_buffer_arg(encoder, ptr_b.raw(), 2);
+                set_buffer_arg(encoder, hit_b.raw(), 3);
+                set_buffer_arg(encoder, dxb.raw(), 4);
+                set_u32_args(encoder, &plan.dx_args(*hit_len), 5);
+                dispatch_elements(encoder, &self.dx, plan.x_len);
+            }
+            if let (Some(xb), Some(ab), Some(dwb)) = (&x_buf, &a_buf, &dw_buf) {
                 encoder.setComputePipelineState(&self.dw);
                 set_buffer_arg(encoder, xb.raw(), 0);
-                set_buffer_arg(encoder, a_buf.raw(), 1);
+                set_buffer_arg(encoder, ab.raw(), 1);
                 set_buffer_arg(encoder, g_buf.raw(), 2);
                 set_buffer_arg(encoder, dwb.raw(), 3);
                 set_u32_args(encoder, &plan.dw_args(), 4);
                 dispatch_elements(encoder, &self.dw, plan.dw_len);
             }
-            if let Some(dbb) = &db_buf {
+            if let (Some(ab), Some(dbb)) = (&a_buf, &db_buf) {
                 encoder.setComputePipelineState(&self.db);
-                set_buffer_arg(encoder, a_buf.raw(), 0);
+                set_buffer_arg(encoder, ab.raw(), 0);
                 set_buffer_arg(encoder, g_buf.raw(), 1);
                 set_buffer_arg(encoder, dbb.raw(), 2);
                 set_u32_args(encoder, &plan.db_args(), 3);
@@ -119,9 +165,10 @@ impl MetalConvPoolFusedBackward {
             b.map(|b| Tensor::new(b.read_to_vec(), shape).map_err(BackendError::ShapeMismatch))
                 .transpose()
         };
+        let dx = to_tensor(dx_in.map(|d| d.3), &[plan.n, plan.c, plan.t])?;
         let dw = to_tensor(dw_buf, &[plan.o, plan.c, plan.k])?;
         let db = to_tensor(db_buf, &[plan.o])?;
-        Ok((dw, db))
+        Ok(ConvPoolGrads { dx, dw, db })
     }
 }
 
