@@ -184,7 +184,11 @@ members = [
 # v0.17.3（2026-12）: 0.17.2 公開（2026-12-09）後のパッチリリース。yank された serde 1.0.229 に
 # 代えて `=1.0.230` へ上げた固定（#5037）を公開版へ届けるだけで、API の変更・破壊的変更はない。
 # 変更点は `docs/migration/0.17.3.md` を正とする。
-version = "0.17.3"
+#
+# v0.18.0（2026-12）: 0.17.3 公開（2026-12-11）以降の変更を含める lockstep バンプ。facade 経由で
+# 使える `Var::conv1d_relu_masked_max` の追加（#5134）が中心で、Metal の conv 経路の変更などを含む。
+# 破壊的変更はない。変更点の網羅は `docs/migration/0.18.0.md` を正とする。
+version = "0.18.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
