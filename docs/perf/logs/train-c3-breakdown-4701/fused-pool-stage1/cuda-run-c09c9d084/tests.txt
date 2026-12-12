@@ -1,0 +1,4 @@
+test fuse_count_grows_per_call_on_cpu ... ok
+test matches_composition_and_falls_back_on_cuda ... ok
+test matches_composition_and_fuses_on_cpu ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.36s

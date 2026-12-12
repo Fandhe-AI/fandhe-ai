@@ -92,7 +92,7 @@ pub fn conv1d_relu_masked_max(
 
 ## 7. 測定の判定規則
 
-測定の判定規則は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage1/RULE.txt` に、測定の前に固定した。融合する行としない行のハード条件の違いも同じ規則に書いた。測る対象の revision・コマンドは #5130 で記録する。CUDA・Metal の数値は未測定で、本書に書かない。
+測定の判定規則は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage1/RULE.txt` に、測定の前に固定した。融合する行としない行のハード条件の違いも同じ規則に書いた。測定は #5130 で行い、4 行すべて合格した。数値・revision・制約は `docs/perf/train-c3-step-breakdown.md` §30 を正とし、本書には書かない。
 
 ## 8. 公開状態
 
