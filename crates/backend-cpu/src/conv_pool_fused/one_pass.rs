@@ -995,13 +995,6 @@ mod tests {
         (pooled, arg)
     }
 
-    fn same_bits_or_zero(a: &[u32], b: &[u32]) -> bool {
-        a.iter()
-            .zip(b)
-            .all(|(&x, &y)| x == y || (f32::from_bits(x) == 0.0 && f32::from_bits(y) == 0.0))
-            && a.len() == b.len()
-    }
-
     /// NR=4・8・12・16 の各 microkernel 幅で、満幅・端のタイル、K 分割が k の途中で始まる形、
     /// padding が両端にかかる形を含めて参照と一致する。
     #[test]
@@ -1054,7 +1047,7 @@ mod tests {
                         ("16", run_ref(RefKernel::<16, 16>, &sh, kc, data)),
                     ] {
                         assert!(
-                            same_bits_or_zero(&got.0, &want_p) && got.1 == want_a,
+                            got.0 == want_p && got.1 == want_a,
                             "NR={name} kc={kc} t={t} k={k} pad={pad} mask_o={mask_o} bias={bias}"
                         );
                     }
