@@ -10,10 +10,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import summarize_conv_bwd_wait_split_4921 as s  # noqa: E402
 
 LABELS = ["im2col_resident", "gemm_strided_batched", "gemm_bias_grad_reduces", "gemm_strided_batched", "col2im_resident"]
+LABELS_NEW = LABELS[:3] + ["conv_dx_nchw_to_cols", "conv_dx_simdgroup_gemm", "conv_dx_kmajor_col2im"]
 
 
-def rows(w0_wait=1, drop=None, batches=1, w0_wall=17000.0, gpu=None, w1_labels=None, w0_encode=5):
-    gpu = gpu or [1000.0, 1000.0, 1000.0, 1000.0, 1000.0]
+def rows(w0_wait=1, drop=None, batches=1, w0_wall=17000.0, gpu=None, w1_labels=None, w0_encode=5, new=False):
+    stages, labels = (s.STAGES, LABELS_NEW) if new else (s.STAGES_BEFORE_5055, LABELS)
+    gpu = gpu or [1000.0] * len(stages)
+    w0_encode += len(stages) - 5
     out = []
     for k in s.KS:
         for _ in range(s.ROUNDS):
@@ -23,14 +26,14 @@ def rows(w0_wait=1, drop=None, batches=1, w0_wall=17000.0, gpu=None, w1_labels=N
                 dict(
                     k=k, arm="w1", stage=None, upload_us=100.0, encode_w_us=50.0, encode_x_us=50.0,
                     commit_wait_us=6000.0, gpu_busy_us=5000.0, host_fixed_us=1000.0, readout_us=500.0,
-                    host_db_us=300.0, host_post_us=100.0, wall_us=8000.0, dispatches=5, batches=batches,
-                    label_seq=w1_labels or LABELS,
+                    host_db_us=300.0, host_post_us=100.0, wall_us=8000.0, dispatches=len(stages), batches=batches,
+                    label_seq=w1_labels or labels,
                 )
             )
-            for i, st in enumerate(s.STAGES):
+            for i, st in enumerate(stages):
                 out.append(
                     dict(k=k, arm="w2", stage=st, encode_us=10.0, commit_wait_us=1200.0,
-                         gpu_busy_us=gpu[i], host_fixed_us=100.0, dispatches=1, label_seq=[LABELS[i]])
+                         gpu_busy_us=gpu[i], host_fixed_us=100.0, dispatches=1, label_seq=[labels[i]])
                 )
             out.append(dict(k=k, arm="w2", stage="host_db", wall_us=300.0))
             for arm, depth in (("f0", 1), ("f1", 5)):
@@ -46,6 +49,16 @@ class Test(unittest.TestCase):
         self.assertIn("## k=3", text)
         self.assertIn("host_db/W1 wall", text)
         self.assertIn("再検討条件 (a)", text)
+
+    def test_current_six_stages(self):
+        res = s.summarize(rows(new=True))
+        self.assertEqual(tuple(res[3]["w2"]), s.STAGES)
+        self.assertIn("W2 dx_reorder", s.render(res))
+
+    def test_partial_six_stages_rejected(self):
+        r = rows(new=True)
+        with self.assertRaises(s.HardFail):
+            s.summarize([x for x in r if not (x["k"] == 5 and x["stage"] == "dx_reorder")])
 
     def test_wait_violation(self):
         with self.assertRaises(s.HardFail):

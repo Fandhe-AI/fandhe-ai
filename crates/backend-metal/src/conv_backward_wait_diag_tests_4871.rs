@@ -1,6 +1,7 @@
 //! Mac mini の Metal で、常駐 conv 逆伝播の「最後の読み戻し待ち」を GPU 計算・固定費・転送・段別に分ける
-//! record-only 診断（現行の常駐経路: db はホストの `bias_grad_channels_f64`・GEMM はバッチ軸 1 encode）。
-//! 腕は W0（本番入口）／W1（本番の `*_device_tracked` 部品の再現）／W2（5 段 + host_db）／F0／F1。
+//! record-only 診断（現行の常駐経路: db はホストの `bias_grad_channels_f64`・dW の GEMM はバッチ軸 1 encode・
+//! dX は g の並べ替え → simdgroup GEMM → k-major col2im）。
+//! 腕は W0（本番入口）／W1（本番の `*_device_tracked` 部品の再現）／W2（6 段 + host_db）／F0／F1。
 //! 規則・結果は `docs/perf/logs/conv-bwd-wait-split-4921/RULE.txt` と `docs/metal-conv-backward-tape-resident-design.md` §14。
 //!
 //! # 配置理由
@@ -9,7 +10,7 @@
 //!
 //! # 契約
 //! 値の大小は assert せず、hard 条件（同期 1 回・タイムスタンプ取得・W1／W2 が W0 と bit 一致・有限）と
-//! 構造検査（W2 のラベル列の連結 = W1・W0 の encode 数 = W1 の dispatch 数・バッチ 1・バッチ GEMM 経路）だけ assert する。
+//! 構造検査（W2 のラベル列の連結 = W1・W0 の encode 数 = W1 の dispatch 数・バッチ 1・段ごとのラベル）だけ assert する。
 //! 出力は `CONVBWD_4921_OUT`（腕の逆順は `CONVBWD_4921_REVERSE=1`）。実行は `scripts/bench/framework-compare/run_conv_bwd_wait_split_metal_4921.sh`。
 //!
 //! # #4889（縮約段の dW 側・db 側の分離。旧 db 経路を前提とする記録用）
@@ -34,7 +35,8 @@ use crate::context_cache::{cached_context, cached_gemm, cached_im2col};
 use crate::conv_backward_model::{
     plan_conv2d_backward_input_device, plan_conv2d_backward_weight_device,
 };
-use crate::conv_forward_model::ViewSpec;
+use crate::conv_forward_model::{ConvSimdgroupGate, ViewSpec};
+use crate::im2col::ConvReorderShape;
 use crate::memory::MetalBufferHandle;
 use crate::ops::MetalBackendOps;
 
@@ -342,8 +344,15 @@ fn run_w1(inp: &Inputs, ops: &MetalBackendOps) -> (W1Rec, W1Out) {
     (rec, o)
 }
 
-const STAGES: [&str; 5] = ["im2col_x", "dw_gemm", "dw_reduce", "dx_gemm", "col2im"];
-/// バッチ GEMM 1 encode のラベル（`gemm.rs::encode_strided_batched_prepared_tracked_with_kernel`）。
+const STAGES: [&str; 6] = [
+    "im2col_x",
+    "dw_gemm",
+    "dw_reduce",
+    "dx_reorder",
+    "dx_gemm",
+    "col2im",
+];
+/// dW のバッチ GEMM 1 encode のラベル（`gemm.rs::encode_strided_batched_prepared_tracked_with_kernel`）。
 const BATCHED_LABEL: &str = "gemm_strided_batched";
 
 #[derive(Default, Clone)]
@@ -355,15 +364,16 @@ struct StageRec {
     labels: Vec<&'static str>,
 }
 
-/// W2 の結果。`batch_some` は (dw, dx) がバッチ 1 encode 経路かどうか。
+/// W2 の結果。`dw_batched` は dW がバッチ 1 encode 経路かどうか。
 struct W2Out {
-    recs: [StageRec; 5],
+    recs: [StageRec; 6],
     grads: Grads,
     host_db: Vec<f64>,
-    batch_some: (bool, bool),
+    dw_batched: bool,
 }
 
-/// 5 段に分けて同期する再現。`ops.rs::conv2d_backward_{weight,input}_device_impl` の分岐・encode 列を同じ順で写す。
+/// 6 段に分けて同期する再現。`ops.rs::conv2d_backward_{weight,input}_device_impl` の encode 列を同じ順で写す。
+/// dX は C3 形が通る統合 GEMM 経路だけを写し、外れたら失敗させる。
 fn run_w2(inp: &Inputs, ops: &MetalBackendOps) -> W2Out {
     let ctx = cached_context().expect("Metal context");
     let mem = ops.memory_ops().expect("MemoryOps");
@@ -371,10 +381,10 @@ fn run_w2(inp: &Inputs, ops: &MetalBackendOps) -> W2Out {
     let gemm = cached_gemm(&ctx).expect("gemm");
     let (xs, ws, gs) = (inp.x.shape(), inp.w.shape(), inp.g.shape());
     let (w_numel, cout) = (inp.w.numel(), ws[0]);
-    let mut recs: [StageRec; 5] = Default::default();
+    let mut recs: [StageRec; 6] = Default::default();
     let mut host_db = Vec::new();
     let mut last = None;
-    let mut batch_some = (false, false);
+    let mut dw_batched = false;
     for i in 0..(WARMUP + ITERS) {
         let x_dev = mem.upload(&inp.x).expect("x");
         let w_dev = mem.upload(&inp.w).expect("w");
@@ -394,10 +404,47 @@ fn run_w2(inp: &Inputs, ops: &MetalBackendOps) -> W2Out {
         // 確保はすべて最初の encode より前（本番と同じ）。
         let col = MetalBuffer::alloc_uninit_pooled(&ctx, pw.col_numel).expect("col");
         let dw_full = MetalBuffer::alloc_uninit_pooled(&ctx, pw.dw_full_numel).expect("dw_full");
-        let d_col = MetalBuffer::alloc_uninit_pooled(&ctx, px.col_numel).expect("d_col");
+        let sg = px
+            .simdgroup(ConvSimdgroupGate {
+                apple7: ctx.caps().metal_apple7_supported,
+                enabled: crate::conv_simdgroup_runtime::enabled(),
+            })
+            .expect("C3 形の dX が統合 GEMM 経路に乗らない");
+        let (geo, c) = (&sg.geometry, &sg.gemm);
+        let planned = gemm
+            .plan_strided_tiled(
+                &ctx,
+                w_b.len(),
+                c.a_offset,
+                c.a_layout,
+                geo.cout_cols_numel(),
+                c.b_offset,
+                c.b_layout,
+                geo.col_numel(),
+                c.m,
+                c.n,
+                c.k,
+            )
+            .expect("plan dx gemm");
+        let g_cols = MetalBuffer::alloc_uninit_pooled(&ctx, geo.cout_cols_numel()).expect("g_cols");
+        let d_col = MetalBuffer::alloc_uninit_pooled(&ctx, geo.col_numel()).expect("d_col");
         let dx_dev = mem.alloc_zeroed(&px.input_shape).expect("dx");
         let dx_b = mbuf(&dx_dev);
-        batch_some = (pw.dw_batch().is_some(), px.batch().is_some());
+        let reorder = ic
+            .prepare_conv_nchw_to_cols(
+                g_b,
+                sg.g_offset,
+                &g_cols,
+                ConvReorderShape {
+                    n_batch: geo.n_batch,
+                    cout: geo.cout,
+                    k_g: geo.k_g,
+                    p: geo.p,
+                    col_ld: geo.col_ld,
+                },
+            )
+            .expect("prepare g reorder");
+        dw_batched = pw.dw_batch().is_some();
 
         let mut stage = |s: usize, f: &mut dyn FnMut()| {
             let t = Instant::now();
@@ -463,42 +510,23 @@ fn run_w2(inp: &Inputs, ops: &MetalBackendOps) -> W2Out {
                 .expect("reduce");
         });
         stage(3, &mut || {
-            if let Some(batch) = px.batch() {
-                gemm.encode_strided_batched_prepared_tracked(
-                    &ctx,
-                    w_b,
-                    g_b,
-                    &d_col,
-                    &batch,
-                    Some(&token),
-                )
-                .expect("dx gemm");
-            } else {
-                for j in 0..px.call_count() {
-                    let c = px.call(j);
-                    gemm.encode_strided_bias_act_prepared_with_c_offset(
-                        &ctx,
-                        w_b,
-                        c.a_offset,
-                        c.a_layout,
-                        g_b,
-                        c.b_offset,
-                        c.b_layout,
-                        None,
-                        false,
-                        &d_col,
-                        c.c_offset,
-                        c.m,
-                        c.n,
-                        c.k,
-                        Some(&token),
-                    )
-                    .expect("dx gemm");
-                }
-            }
+            ic.encode_conv_nchw_to_cols_tracked(&ctx, &reorder, &token)
+                .expect("dx reorder");
         });
         stage(4, &mut || {
-            ic.encode_col2im_resident_tracked(&ctx, &d_col, dx_b, &px.dims, &token)
+            gemm.encode_strided_tiled_planned_tracked(
+                &ctx,
+                "conv_dx_simdgroup_gemm",
+                &planned,
+                w_b,
+                &g_cols,
+                &d_col,
+                &token,
+            )
+            .expect("dx gemm");
+        });
+        stage(5, &mut || {
+            ic.encode_col2im_kmajor_tracked(&ctx, &d_col, dx_b, &sg.dims, geo.col_ld, &token)
                 .expect("col2im");
         });
         let mut host = mem
@@ -517,7 +545,7 @@ fn run_w2(inp: &Inputs, ops: &MetalBackendOps) -> W2Out {
         recs,
         grads: last.expect("非空"),
         host_db,
-        batch_some,
+        dw_batched,
     }
 }
 
@@ -623,16 +651,17 @@ fn assert_structure(k: usize, w0: &W0Out, o: &W1Out, w2: &W2Out) {
     );
     assert_eq!(o.command_buffers, 1, "{}", ctx("W1 のコマンドバッファ差分"));
     assert!(
-        w2.batch_some.0 && w2.batch_some.1,
+        w2.dw_batched,
         "{}",
-        ctx("C3 形でバッチ GEMM（1 encode）に落ちない")
+        ctx("C3 形の dW がバッチ GEMM（1 encode）に落ちない")
     );
-    let want: [&str; 5] = [
+    let want: [&str; 6] = [
         "im2col_resident",
         BATCHED_LABEL,
         "gemm_bias_grad_reduces",
-        BATCHED_LABEL,
-        "col2im_resident",
+        "conv_dx_nchw_to_cols",
+        "conv_dx_simdgroup_gemm",
+        "conv_dx_kmajor_col2im",
     ];
     for (s, r) in w2.recs.iter().enumerate() {
         assert_eq!(
