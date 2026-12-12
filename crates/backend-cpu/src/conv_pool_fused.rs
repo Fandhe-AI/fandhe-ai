@@ -4,8 +4,8 @@
 //!   eager の合成（[`forward_composed`]）と `to_bits` 一致する契約
 //! - mask の後ろ側 pad は、上界の検査（5e8 未満）を通った n だけ計算を省く。通らなければ全位置を計算する
 //! - 疎な逆伝播 [`sparse_backward_par`]: `conv_pool_ref::sparse_backward_ref` と bit 一致する並列版。
-//!   出力側（dW・db は o、dX は n）だけを `par_chunks_mut` で分け、要素ごとの加算順・f64 昇格・
-//!   最後の 1 回の downcast は参照核と同一。スレッド数に依らず結果は変わらない
+//!   出力側（dW・db は o、dX は n）だけを分け、要素ごとの加算順・f64 昇格・最後の 1 回の downcast は
+//!   参照核と同一（本体は `sparse_bwd`。チャネル方向に連続なループ）。スレッド数に依らず結果は変わらない
 //!
 //! 検証は参照核に委ね、契約外の入力は型付きエラーで返す（panic しない）。
 
@@ -16,6 +16,7 @@ use fandhe_ai_tensor_core::{BackendError, BackendOps, Conv2dParams, ShapeError, 
 use rayon::prelude::*;
 
 mod one_pass;
+mod sparse_bwd;
 use crate::gemm_blis::microkernel::Microkernel;
 pub use one_pass::OnePassKernel;
 use one_pass::{Dims, Problem, Scratch};
@@ -409,7 +410,7 @@ pub fn sparse_backward_with(
         .saturating_add(o.saturating_mul(c).saturating_mul(k));
     // 出力の分割幅が 0 になる空形（`par_chunks_mut(0)` は panic）は参照核へ委譲する。
     let degenerate = n * c * t == 0 || o * c * k == 0;
-    if o_group == 0 || degenerate || rayon::current_num_threads() <= 1 || work < min_par_elems {
+    if o_group == 0 || degenerate || work < min_par_elems {
         return sparse_backward_ref(x, w, arg, g, padding, need);
     }
     // 分割幅は o 以下に丸める（`o_group * c * k` の overflow と幅 0 を防ぐ。o > 0 は degenerate 判定で保証済み）。
@@ -426,96 +427,41 @@ pub fn sparse_backward_with(
     else {
         return sparse_backward_ref(x, w, arg, g, padding, need);
     };
+    // NaN 同士の加算は結果の符号・payload が演算数の並びに依存し、自動ベクトル化で入れ替わりうる。
+    // NaN 入力は演算順を固定した参照核へ回す（NaN を含まなければ生じる NaN は既定 NaN だけで順序に依らない）。
+    if [xs, ws, gs].iter().any(|s| s.iter().any(|v| v.is_nan())) {
+        return sparse_backward_ref(x, w, arg, g, padding, need);
+    }
     let pos: Vec<Option<usize>> = ars
         .iter()
         .map(|&a| usize::try_from(a).ok().filter(|&v| v < t_out))
         .collect();
     let to_tensor = |data: Vec<f32>, shape: &[usize]| Tensor::new(data, shape).map_err(shape_err);
-
+    let args = sparse_bwd::Args {
+        xs,
+        ws,
+        gs,
+        pos: &pos,
+        n,
+        c,
+        t,
+        o,
+        k,
+        t_out,
+        padding,
+    };
     let dw = if need.dw {
-        let mut out = vec![0f32; o * c * k];
-        out.par_chunks_mut(o_group * c * k)
-            .enumerate()
-            .for_each(|(gi, chunk)| {
-                for (j, slot) in chunk.iter_mut().enumerate() {
-                    let oi = gi * o_group + j / (c * k);
-                    let (ci, kw) = (j % (c * k) / k, j % k);
-                    let mut acc = 0f64;
-                    for ni in 0..n {
-                        let Some(tp) = pos[ni * o + oi] else { continue };
-                        let Some(i) = (tp + kw).checked_sub(padding).filter(|&i| i < t) else {
-                            continue;
-                        };
-                        let term = gs[ni * o + oi] * xs[(ni * c + ci) * t + i];
-                        acc += f64::from(term);
-                    }
-                    *slot = acc as f32;
-                }
-            });
-        Some(to_tensor(out, &[o, c, k])?)
+        Some(to_tensor(sparse_bwd::dw(&args, o_group)?, &[o, c, k])?)
     } else {
         None
     };
-
     let db = if need.db {
-        let mut out = vec![0f32; o];
-        out.par_chunks_mut(o_group)
-            .enumerate()
-            .for_each(|(gi, chunk)| {
-                for (j, slot) in chunk.iter_mut().enumerate() {
-                    let oi = gi * o_group + j;
-                    let mut acc = 0f64;
-                    for ni in 0..n {
-                        if pos[ni * o + oi].is_some() {
-                            acc += f64::from(gs[ni * o + oi]);
-                        }
-                    }
-                    *slot = acc as f32;
-                }
-            });
-        Some(to_tensor(out, &[o])?)
+        Some(to_tensor(sparse_bwd::db(&args, o_group), &[o])?)
     } else {
         None
     };
-
     let dx = if need.dx {
-        let mut out = vec![0f32; n * c * t];
-        out.par_chunks_mut(c * t).enumerate().for_each_init(
-            || (vec![Vec::<usize>::new(); t_out], vec![0f32; k * t_out]),
-            |(hits, dcol), (ni, row)| {
-                for h in hits.iter_mut() {
-                    h.clear();
-                }
-                for oi in 0..o {
-                    if let Some(tp) = pos[ni * o + oi] {
-                        hits[tp].push(oi);
-                    }
-                }
-                for ci in 0..c {
-                    for kw in 0..k {
-                        for (tp, h) in hits.iter().enumerate() {
-                            let mut acc = 0f32;
-                            for &oi in h {
-                                acc = ws[(oi * c + ci) * k + kw].mul_add(gs[ni * o + oi], acc);
-                            }
-                            dcol[kw * t_out + tp] = acc;
-                        }
-                    }
-                    for s in 0..t {
-                        let mut acc = 0f64;
-                        for kw in 0..k {
-                            let Some(tp) = (s + padding).checked_sub(kw).filter(|&v| v < t_out)
-                            else {
-                                continue;
-                            };
-                            acc += f64::from(dcol[kw * t_out + tp]);
-                        }
-                        row[ci * t + s] = acc as f32;
-                    }
-                }
-            },
-        );
-        Some(to_tensor(out, &[n, c, t])?)
+        Some(to_tensor(sparse_bwd::dx(&args)?, &[n, c, t])?)
     } else {
         None
     };
