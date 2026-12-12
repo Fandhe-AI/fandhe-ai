@@ -51,7 +51,24 @@ fn validate(
     mask: &Tensor<f32>,
     padding: usize,
 ) -> Result<Dims, BackendError> {
-    let (xs, ws) = (x.shape(), w.shape());
+    validate_shapes(
+        x.shape(),
+        w.shape(),
+        b.map(Tensor::shape),
+        mask.shape(),
+        padding,
+    )
+}
+
+/// [`validate`] の形だけの版。順伝播の `Unsupported`／`ShapeMismatch`（形由来）の唯一の判定で、
+/// [`supports_shapes`] も同じ関数で答える。
+fn validate_shapes(
+    xs: &[usize],
+    ws: &[usize],
+    b_shape: Option<&[usize]>,
+    ms: &[usize],
+    padding: usize,
+) -> Result<Dims, BackendError> {
     if xs.len() != 3 || ws.len() != 3 || xs[1] != ws[1] {
         return Err(mismatch(xs, ws));
     }
@@ -69,10 +86,9 @@ fn validate(
         .and_then(|v| v.checked_add(1))
         .filter(|&v| v >= 1)
         .ok_or_else(|| shape_err(ShapeError::ElementCountOverflow))?;
-    if b.is_some_and(|b| b.shape() != [o]) {
-        return Err(mismatch(b.map_or(&[], |b| b.shape()), &[o]));
+    if b_shape.is_some_and(|bs| bs != [o]) {
+        return Err(mismatch(b_shape.unwrap_or(&[]), &[o]));
     }
-    let ms = mask.shape();
     if ms.len() != 3 || ms[0] != n || ms[2] != t_out || (ms[1] != 1 && ms[1] != o) {
         return Err(mismatch(ms, &[n, o, t_out]));
     }
@@ -88,6 +104,17 @@ fn validate(
         t_out,
         ck,
     })
+}
+
+/// 形だけで順伝播が `Unsupported`／`ShapeMismatch`（形由来）を返さないか。
+pub fn supports_shapes(
+    x_shape: &[usize],
+    w_shape: &[usize],
+    b_shape: Option<&[usize]>,
+    mask_shape: &[usize],
+    padding: usize,
+) -> bool {
+    validate_shapes(x_shape, w_shape, b_shape, mask_shape, padding).is_ok()
 }
 
 /// 順伝播。呼び出し元は `precheck` 済みの前提だが、形の崩れは `ShapeMismatch`、N < 2 は `Unsupported` で返す。

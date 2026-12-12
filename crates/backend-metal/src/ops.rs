@@ -45,6 +45,13 @@ use crate::layout::{self, MatrixLayout};
 use crate::memory::{MetalBufferHandle, MetalMemory, map_metal_error};
 use crate::row_kernel::{self, plan_dtype_is_f32};
 
+/// 融合 conv プールの装置・切り替えの条件（順伝播と形の問い合わせが共有する）。
+fn fused_pool_device_enabled(ctx: &crate::context::MetalContext) -> bool {
+    ctx.caps().metal_apple7_supported
+        && crate::conv_simdgroup_runtime::enabled()
+        && crate::conv_forward_resident_runtime::conv_forward_resident_enabled()
+}
+
 /// `scan_model::plan_scan`（Metal `cumsum`／`cumprod` の起動前ホスト側検証）のエラーを `BackendOps::cumsum`／`cumprod` の
 /// 戻り値へ変換する。唯一の variant `SizeLimitExceeded`（`lanes`／`axis_len`／`inner` がカーネル `uint` 引数の範囲
 /// 〈`u32::MAX`〉を超過）を `BackendError::Unsupported` へ写像し、`Var::cumsum`／`cumprod` のホストフォールバック
@@ -8480,6 +8487,28 @@ impl BackendOps for MetalBackendOps {
         crate::relu_masked_fill_max::run(&ctx, &ew, &reduce, &program, x, mask, value)
     }
 
+    /// 形の判定は順伝播と同じ `plan_fused_forward`（装置・切り替えは `fused_pool_device_enabled`）。
+    /// コンテキスト・パイプラインを得られないときは `true`（順伝播が型付きエラーで失敗を報告する）。
+    fn supports_conv1d_relu_add_max_forward(
+        &self,
+        x_shape: &[usize],
+        w_shape: &[usize],
+        b_shape: Option<&[usize]>,
+        mask_shape: &[usize],
+        padding: usize,
+    ) -> bool {
+        let Ok(ctx) = context_cache::cached_context() else {
+            return true;
+        };
+        if !fused_pool_device_enabled(&ctx) {
+            return false;
+        }
+        let Ok(kernel) = context_cache::cached_conv_pool_fused(&ctx) else {
+            return true;
+        };
+        kernel.supports(&ctx, x_shape, w_shape, b_shape, mask_shape, padding)
+    }
+
     /// 融合 Op の順伝播を 1 dispatch で実行する（イシュー #5090）。逆伝播は `conv1d_relu_add_max_backward`。
     /// 不適格な形・装置・切り替えは `Unsupported`／`ShapeMismatch` で eager へ戻す。
     fn conv1d_relu_add_max_forward(
@@ -8493,10 +8522,7 @@ impl BackendOps for MetalBackendOps {
         let ctx = context_cache::cached_context().map_err(map_metal_error)?;
         // 融合シェーダ（simdgroup matrix 使用）のコンパイルより前に装置・切り替えを判定し、
         // 非対応装置でも `Unsupported` で eager へ戻れるようにする。
-        if !ctx.caps().metal_apple7_supported
-            || !crate::conv_simdgroup_runtime::enabled()
-            || !crate::conv_forward_resident_runtime::conv_forward_resident_enabled()
-        {
+        if !fused_pool_device_enabled(&ctx) {
             return Err(BackendError::Unsupported(
                 "conv1d_relu_add_max: 装置が Apple7 未満、または切り替え OFF".into(),
             ));

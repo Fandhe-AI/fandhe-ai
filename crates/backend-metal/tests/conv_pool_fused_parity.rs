@@ -359,14 +359,14 @@ fn ineligible_forms_fall_back_to_eager() {
         let _ = run(&base(4, 8, 40, 12, 3, 1), true); // O % 8 != 0
         let _ = run(&base(4, 3, 40, 8, 3, 1), true); // C*k % 8 != 0
         let s = __conv_pool_fused_stats_take();
-        assert_eq!(s.fwd_eager.get("backend_unsupported"), Some(&2), "{s:?}");
+        assert_eq!(s.fwd_eager.get("backend_query_false"), Some(&2), "{s:?}");
     }
     {
         let _s = Switches::set(false, true);
         let _ = __conv_pool_fused_stats_take();
         let _ = run(&base(4, 8, 40, 8, 3, 1), true);
         let s = __conv_pool_fused_stats_take();
-        assert_eq!(s.fwd_eager.get("backend_unsupported"), Some(&1), "{s:?}");
+        assert_eq!(s.fwd_eager.get("backend_query_false"), Some(&1), "{s:?}");
     }
 }
 
@@ -651,4 +651,40 @@ fn backward_all_grads_is_single_round_trip() {
     let after = __diagnostic_batch_counters_snapshot().unwrap();
     assert_eq!(after.encode_calls - before.encode_calls, 1);
     assert_eq!(after.wait_until_completed - before.wait_until_completed, 1);
+}
+
+/// 形の問い合わせの答えが、順伝播の `Unsupported`／`ShapeMismatch` と食い違わない（切り替え ON・OFF）。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存"]
+fn capability_query_agrees_with_forward_rejection() {
+    use fandhe_ai_tensor_core::{BackendError, BackendOps};
+    let _l = serialize();
+    let ops = MetalBackendOps::new();
+    let shapes = [
+        base(64, 64, 135, 128, 3, 1),
+        base(64, 64, 135, 128, 7, 3),
+        base(53, 64, 135, 128, 5, 2),
+        // N = 1・O % 8・C * k % 8。
+        base(1, 64, 135, 128, 3, 1),
+        base(8, 64, 135, 12, 3, 1),
+        base(8, 3, 135, 128, 3, 1),
+    ];
+    for (on, label) in [(true, "ON"), (false, "OFF")] {
+        let _s = Switches::set(on, on);
+        for (i, cs) in shapes.iter().enumerate() {
+            let (x, w, b, mask) = cs.tensors();
+            let asked = ops.supports_conv1d_relu_add_max_forward(
+                x.shape(),
+                w.shape(),
+                b.as_ref().map(Tensor::shape),
+                mask.shape(),
+                cs.pad,
+            );
+            let rejected = matches!(
+                ops.conv1d_relu_add_max_forward(&x, &w, b.as_ref(), &mask, cs.pad),
+                Err(BackendError::Unsupported(_) | BackendError::ShapeMismatch(_))
+            );
+            assert_eq!(asked, !rejected, "{label} row {i}");
+        }
+    }
 }
