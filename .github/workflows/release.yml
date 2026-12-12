@@ -10,11 +10,6 @@
 # - ファイル名 `release.yml` と environment `crates-io-release`。crates.io の Trusted Publishing は
 #   この 2 つで照合する（`job_workflow_ref` は見ない）。公開のワークフローはこの 1 本だけにする
 #   （旧 release-all.yml は `crate: all` に統合した）。
-# - `uses:` の 40 桁 SHA 固定。可変参照にすると、呼ばれる側の変更が次の公開から本リポジトリの
-#   公開権限（呼ばれる側のワークフローを区別しない Trusted Publishing。`id-token: write` と
-#   environment）の下でそのまま動く（同設計 §7.2）。
-#   更新は本ファイルの PR で行い、呼ばれる側の差分をレビューする（`@latest` 規約の例外。
-#   .claude/rules/ci.md「release.yml」節）。
 # - `mode` の既定 `dry-run-only`。`publish` は `expected_sha`（承認したコミットの 40 桁 SHA）が
 #   実行コミットと一致し、かつ実行 ref が main のときだけ進む。
 #
@@ -127,8 +122,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Fandhe-AI/actions の main（2026-12-11。#543 の dry-run でも publish の precheck を流す precheck ジョブを含む）
-    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@863de1daaef8fe3664ed1709a00faa039306fe62
+    # Fandhe-AI/actions は `@latest`（2026-12-11。SHA 固定の例外を撤回。.claude/rules/ci.md「release.yml」節）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@latest
     with:
       # all の一覧は crate の選択肢（all を除く）と同じ 9 件。追加・削除するときは両方を変える。
       # fandhe-ai-backend-rocm を含めたまま公開する前に、#3159・#3867 の実機 parity の扱いを

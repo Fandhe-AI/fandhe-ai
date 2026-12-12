@@ -398,7 +398,7 @@ Linux ホスト step（既定 features 分と同じ step 内）に
 ## 9. release ワークフローによる公開手順（#884。共通ワークフローへの移行は Fandhe-AI/actions#413）
 
 `.github/workflows/release.yml`（`workflow_dispatch` 起点・crates.io の Trusted Publishing〈OIDC〉方式）で公開する。
-処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（40 桁 SHA で固定）で、
+処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（`@latest` で呼ぶ。2026-12-11 に SHA 固定の例外を撤回）で、
 package（入力の検証・承認 SHA の照合・対象の解決・`.crate` の sha256 の確定）→ build（検証ビルド）
 → verify（版の一致・既公開の確認・`cargo package --list`・`cargo publish --dry-run`）→
 precheck（`mode: dry-run-only` のときだけ。publish の認証より前の検査を実 cargo で流す）→ publish
@@ -1394,7 +1394,7 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   項目にある `CARGO_REGISTRY_TOKEN` は当時の記録として残す。
 
 - 2026-12-06（Fandhe-AI/actions#413）: 公開ワークフローを Fandhe-AI/actions の再利用ワークフロー
-  `crates-release.yml`（40 桁 SHA 固定）の呼び出しに移し、`release-all.yml` を `release.yml` の
+  `crates-release.yml`（当時は 40 桁 SHA 固定。2026-12-11 に `@latest` へ変更）の呼び出しに移し、`release-all.yml` を `release.yml` の
   `crate: all` に統合した。§9 を `expected_sha` を渡す手順に書き直し、§11 の手順 3・§12・§15.7 を
   合わせた。認証は従来どおり `CARGO_REGISTRY_TOKEN`（org secret）。それより前の節・追補・
   本節の過去の項目にある `release-all.yml`・`RELEASE_CRATES` は当時の記録として残す。
