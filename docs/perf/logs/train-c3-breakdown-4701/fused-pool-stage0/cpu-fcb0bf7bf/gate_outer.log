@@ -1,0 +1,60 @@
+== pre main r1 off 2026-12-12T05:00:04Z load={ 9.24 10.22 6.38 } window=30s
+gate ok
+== post main r1 off 2026-12-12T05:00:36Z load={ 6.06 9.35 6.22 } window=30s
+gate ok
+== pre main r1 on 2026-12-12T05:01:06Z load={ 4.14 8.57 6.05 } window=30s
+gate ok
+== post main r1 on 2026-12-12T05:01:37Z load={ 2.90 7.84 5.87 } window=30s
+gate ok
+== pre main r1 ctrl 2026-12-12T05:02:07Z load={ 2.29 7.22 5.71 } window=30s
+gate ok
+== post main r1 ctrl 2026-12-12T05:02:39Z load={ 1.92 6.66 5.56 } window=30s
+gate ok
+== pre main r2 ctrl 2026-12-12T05:03:09Z load={ 1.55 6.11 5.40 } window=30s
+gate ok
+== post main r2 ctrl 2026-12-12T05:03:41Z load={ 1.39 5.64 5.25 } window=30s
+gate ok
+== pre main r2 on 2026-12-12T05:04:11Z load={ 1.30 5.21 5.11 } window=30s
+gate ok
+== post main r2 on 2026-12-12T05:04:42Z load={ 1.49 4.89 4.99 } window=30s
+gate ok
+== pre main r2 off 2026-12-12T05:05:12Z load={ 1.36 4.53 4.86 } window=30s
+gate ok
+== post main r2 off 2026-12-12T05:05:44Z load={ 1.37 4.22 4.74 } window=30s
+gate ok
+== pre main r3 off 2026-12-12T05:06:14Z load={ 1.44 3.96 4.62 } window=30s
+gate ok
+== post main r3 off 2026-12-12T05:06:46Z load={ 2.04 3.85 4.55 } window=30s
+gate ok
+== pre main r3 on 2026-12-12T05:07:16Z load={ 1.68 3.59 4.44 } window=30s
+gate ok
+== post main r3 on 2026-12-12T05:07:47Z load={ 1.56 3.37 4.33 } window=30s
+gate ok
+== pre main r3 ctrl 2026-12-12T05:08:17Z load={ 1.43 3.20 4.24 } window=30s
+gate ok
+== post main r3 ctrl 2026-12-12T05:08:49Z load={ 2.03 3.18 4.19 } window=30s
+gate ok
+== pre main r4 ctrl 2026-12-12T05:09:19Z load={ 1.96 3.05 4.11 } window=30s
+gate ok
+== post main r4 ctrl 2026-12-12T05:09:51Z load={ 1.71 2.89 4.01 } window=30s
+gate ok
+== pre main r4 on 2026-12-12T05:10:21Z load={ 1.43 2.71 3.90 } window=30s
+gate ok
+== post main r4 on 2026-12-12T05:10:52Z load={ 1.15 2.51 3.79 } window=30s
+gate ok
+== pre main r4 off 2026-12-12T05:11:22Z load={ 1.16 2.38 3.70 } window=30s
+gate ok
+== post main r4 off 2026-12-12T05:11:54Z load={ 1.22 2.28 3.61 } window=30s
+gate ok
+== pre main r5 off 2026-12-12T05:12:24Z load={ 1.13 2.16 3.52 } window=30s
+gate ok
+== post main r5 off 2026-12-12T05:12:56Z load={ 1.68 2.21 3.49 } window=30s
+gate ok
+== pre main r5 on 2026-12-12T05:13:26Z load={ 1.46 2.11 3.41 } window=30s
+gate ok
+== post main r5 on 2026-12-12T05:13:57Z load={ 1.33 2.02 3.33 } window=30s
+gate ok
+== pre main r5 ctrl 2026-12-12T05:14:27Z load={ 1.21 1.92 3.25 } window=30s
+gate ok
+== post main r5 ctrl 2026-12-12T05:14:59Z load={ 1.71 2.00 3.23 } window=30s
+gate ok

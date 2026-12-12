@@ -82,3 +82,11 @@
 - 結果: off 20925.4・on 18834.1・ctrl 20915.3 µs、Δ 2091.3、S_pair 91.8。「打ち切る」（能力は Unsupported のまま）。読みは §29.9。
 - コマンドバッファ数: off 16・on 13／step。fixed_cost_diag には該当のカウンタがないため、MetalContext の診断カウンタで数えた（手順との違い）。
 - 置き場所: metal-74fdf0fd6/（breakdown/ は層 a・層 d の 3 round、diag/ はコマンドバッファ数と x の並べ直しの診断。どちらも判定に使わない）。
+
+[#5121 CPU と Metal の測り直し（2026-12-12・Apple M4 の Mac mini。x の並べ直しを 1 回にまとめた後）]
+- バイナリ: fcb0bf7bf（対照は d349bf233）。引数・順序・ゲート・hard 条件は #5089・#5093 と同じ。規則は変えていない。CPU、Metal の順に続けて測った。取り直し 0。
+- K1・K2: 当たらない（CPU の parity 23 件ほか・Metal の parity 10 件・--verify-fused 60 とも不一致 0）。
+- 結果（CPU）: off 25468.2・on 5549.8・ctrl 25427.9 µs、Δ 19918.4、S_pair 179.0。「進む」。
+- 結果（Metal）: off 20900.5・on 16202.0・ctrl 20905.1 µs、Δ 4698.5、S_pair 71.4。「所有者の判断」。コマンドバッファ数は off 16・on 13／step。
+- 読みは §29.11。参考測定（MLX との比・CPU の内訳。判定に使わない）は §29.12、まとめは §29.13。
+- 置き場所: cpu-fcb0bf7bf/・metal-fcb0bf7bf/・ref-mlx-fcb0bf7bf/。gate_outer.log は見出し・判定の行だけを残し、プロセスの一覧を省いた。

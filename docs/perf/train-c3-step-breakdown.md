@@ -1531,7 +1531,7 @@ MLX 0.32.2・`~/mlx-c3/c3_bench.py`（§27.5 と同じスクリプト）・5 rou
 
 ## 29. 融合 Op 段 0 の測定（CPU: C1・#5086、本判定・#5089、改善後の測り直し。CUDA: #5095。Metal: #5093）
 
-ツリー #5098 の段 0（内部 Op `Op::Conv1dReluAddMax`。設計は `docs/autodiff-conv-pool-fused-op-design.md`）の CPU を Mac mini（Apple M4）で測った。判定規則は計測前に `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/RULE.txt` へ固定してあり、本節はその結果の記録である。CPU の判定は「所有者の判断」の帯に入り、所有者は 2026-12-12 に段 0 を続けると決めた（29.3）。CPU は改善（#5113・#5114）の後に同じ規則で測り直し、「進む」の帯に入った（29.8）。CUDA は基準に届かず能力を外した（29.7）。Metal も基準に届かなかった（29.9）。実データの結果は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/realdata-5096/RESULT.md`。29.1〜29.5 の条件・ログ・hard 条件は次のとおり（CPU の測定）。
+ツリー #5098 の段 0（内部 Op `Op::Conv1dReluAddMax`。設計は `docs/autodiff-conv-pool-fused-op-design.md`）の CPU を Mac mini（Apple M4）で測った。判定規則は計測前に `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/RULE.txt` へ固定してあり、本節はその結果の記録である。CPU の判定は「所有者の判断」の帯に入り、所有者は 2026-12-12 に段 0 を続けると決めた（29.3）。CPU は改善（#5113・#5114）の後に同じ規則で測り直し、「進む」の帯に入った（29.8）。CUDA は基準に届かず能力を外した（29.7）。Metal も基準に届かなかった（29.9）。`x` の並べ直しを 1 回にまとめた後（#5121）に CPU と Metal を測り直し、CPU は「進む」、Metal は「所有者の判断」の帯に入った（29.11）。全体のまとめと段 1 の判断材料は 29.13。実データの結果は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/realdata-5096/RESULT.md`。29.1〜29.5 の条件・ログ・hard 条件は次のとおり（CPU の測定）。
 
 - 条件: Apple M4（Mac mini）・2026-12-11・層 0・T=135・batch 64・mask add・warmup 10・計測 60 step・5 round。off と on は同じバイナリの `--fused-pool off|on`、ctrl は融合のない `d349bf233`。奇数 round は off→on→ctrl、偶数 round は ctrl→on→off。フラグの渡し方・実施記録は `PROCEDURE.txt` の末尾。
 - ログ: `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/`（`c1-760260428/`・`cpu-9f936dfd5/`・`k1-9f936dfd5/`・`gate_outer.log`・`driver.log`・`driver.sh`・`bin-sha256.txt`）。
@@ -1602,7 +1602,7 @@ C1（`760260428`）:
 
 ### 29.5 制約
 
-- 29.1〜29.4 は Mac mini（M4）1 台・1 回・5 round の CPU の値。M5 は測っていない。改善後の CPU は 29.8、Metal は 29.9、CUDA は 29.7、実データは `realdata-5096/RESULT.md`。
+- 29.1〜29.4 は Mac mini（M4）1 台・1 回・5 round の CPU の値。M5 は測っていない。改善後の CPU は 29.8・29.11、Metal は 29.9・29.11、CUDA は 29.7、実データは `realdata-5096/RESULT.md`。
 
 ### 29.6 CPU の融合 on に残る時間の内訳（`9f936dfd5`・診断用）
 
@@ -1672,7 +1672,7 @@ C1（`760260428`）:
 
 29.6 の内訳を受けて、逆伝播（#5113・PR #5117）と順伝播（#5114・PR #5116）を改善した。2026-12-12 に Mac mini（Apple M4）で、29.3 と同じ条件・同じ規則（`RULE.txt`。変更なし）で測り直した。ログは `fused-pool-stage0/cpu-a92ca7ae3/`。
 
-- K1: backend-cpu の parity 23 件・疎な逆伝播 5 件・後段 3 件・lib（fused）15 件、autodiff 24 件、tensor-core 8 件・72 件、example 6 件が pass。`--verify-fused 60` は不一致 0・発火 3 回/step・戻り 0・逆伝播 180 回すべて疎（backend）。
+- K1: backend-cpu の parity 23 件・疎な逆伝播 3 件・後段 5 件・lib（fused）15 件、autodiff 24 件、tensor-core 8 件・72 件、example 6 件が pass。`--verify-fused 60` は不一致 0・発火 3 回/step・戻り 0・逆伝播 180 回すべて疎（backend）。
 - hard 条件は成立（15 run すべてで all_finite・pad_row_zero が true、loss_first は 2.1988368 で一致、発火 3 回/step・戻り 0・round 5）。run の前後の ps ゲートによる取り直しは 0。
 - 測定の開始前に、ゲートが自分の起動に付けた `caffeinate` を他ジョブと数えて約 50 分待った（`driver.log`）。止めてから始めたので、測定値には入っていない。
 
@@ -1748,3 +1748,103 @@ C3 の `x` は embedding の出力を転置した view で、連続していな�
 - コードで数えると、`x` の並べ直しと複製は Metal で 1 枝 6 回（1 step 18 回）、CPU で 1 枝 4 回（1 step 12 回）ある。結果は毎回同じで、必要なのは 1 step に 1 回である。
 - Metal の on には、ほかに順伝播の GPU 時間が 3 枝で約 4.2 ms、逆伝播が約 3.4 ms ある（同じ run のコマンドバッファの GPU 区間。枝との対応は並び順からの推定）。並べ直しをなくしても、この部分は残る。
 - 並べ直しを 1 回にまとめれば、Metal は最大で約 2.7 ms、CPU は約 2 ms 縮む見込み（いずれも推定。測っていない）。値を変えない変更なので、等級 1 の契約には影響しない見込みである。
+
+### 29.11 `x` の並べ直しをまとめた後の測り直し（`fcb0bf7bf`・#5121）
+
+29.10 の無駄を #5121（PR #5122）でなくした。`x` を入口で 1 回だけ連続にし、3 枝と疎な逆伝播で共有する。2026-12-12 に Mac mini（Apple M4）で、29.8・29.9 と同じ条件・同じ規則（`RULE.txt`。変更なし）で CPU、Metal の順に測り直した。ログは `fused-pool-stage0/cpu-fcb0bf7bf/`・`metal-fcb0bf7bf/`。
+
+- K1（CPU）: backend-cpu の parity 23 件・疎な逆伝播 3 件・後段 5 件・lib（fused）15 件、autodiff 25 件、tensor-core 8 件・72 件、example 6 件が pass。K2（Metal）に当たらない: parity 10 件と backend-metal の既定のテストが pass。`--verify-fused 60` は CPU・Metal とも不一致 0・発火 3 回/step・戻り 0・逆伝播 180 回すべて疎（backend）。
+- hard 条件は成立（CPU・Metal の各 15 run すべてで all_finite・pad_row_zero が true、loss_first は 2.1988368 で一致、発火 3 回/step・戻り 0・round 5）。ps ゲートの発火と取り直しは 0。
+
+| 区分（µs） | CPU 中央値 | CPU min–max | Metal 中央値 | Metal min–max |
+| --- | --- | --- | --- | --- |
+| off | 25468.2 | 25411.4–25590.4 | 20900.5 | 20868.5–20934.3 |
+| on | 5549.8 | 5522.4–5560.7 | 16202.0 | 16167.9–16239.3 |
+| ctrl（`d349bf233`） | 25427.9 | 25407.7–25589.7 | 20905.1 | 20876.7–20962.9 |
+
+| round | CPU off | CPU on | CPU ctrl | Metal off | Metal on | Metal ctrl |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 25411.4 | 5560.7 | 25589.7 | 20900.5 | 16199.2 | 20876.7 |
+| 2 | 25438.0 | 5522.6 | 25411.2 | 20924.7 | 16202.0 | 20913.5 |
+| 3 | 25503.0 | 5555.2 | 25427.9 | 20934.3 | 16225.4 | 20962.9 |
+| 4 | 25590.4 | 5522.4 | 25433.2 | 20868.5 | 16167.9 | 20902.2 |
+| 5 | 25468.2 | 5549.8 | 25407.7 | 20870.7 | 16239.3 | 20905.1 |
+
+| 対象 | Δ | S_pair | off と ctrl の差 | RULE の判定 |
+| --- | --- | --- | --- | --- |
+| CPU | 19918.4 µs（19.92 ms） | 179.0 | 40.3 | 進む（Δ >= 13.0 ms かつ Δ > S_pair） |
+| Metal | 4698.5 µs（4.70 ms） | 71.4 | −4.6 | 所有者の判断（3.0 <= Δ < 6.0） |
+
+- on は 29.8・29.9 の値（別のビルド・同じ日）から、CPU が 7849.5 → 5549.8 µs、Metal が 18834.1 → 16202.0 µs になった。
+- Metal のコマンドバッファ数は 1 step あたり off 16・on 13、dispatch（`encode`）は 37・13、完了待ちは 14・13 で、29.9 と同じ。
+
+Metal の内訳（診断用。判定には使わない。3 round の中央値。`metal-fcb0bf7bf/breakdown/`。この 3 round は run の前だけゲートを通した）:
+
+| 区間（µs） | off | on |
+| --- | --- | --- |
+| step 全体（層 a） | 20871.2 | 16245.4 |
+| 順伝播 conv1d＋relu＋mask＋max（層 a。off は区間ごとの中央値の和） | 6332.2 | 6046.8 |
+| 逆伝播 融合 Op（層 d。off は Conv2d・Max・Add・Relu の中央値の和） | 9042.9 | 5128.7 |
+| 逆伝播 Embedding（層 d） | 2120.8 | 1769.2 |
+| 逆伝播 全体（層 d） | 12351.7 | 8080.3 |
+
+- 29.9 で off より約 1.1 ms 遅かった順伝播は、off より約 0.3 ms 速くなった。Δ の大半は逆伝播の短縮である。
+
+### 29.12 MLX との比と、on に残る時間（参考値・`fcb0bf7bf`）
+
+判定には使わない。29.11 の後の同じ日に、融合 on の fandhe-ai（層 0）と MLX 0.32.2 を同じ round の中で交互に 5 round 測った（奇数 round は fandhe-ai → MLX、偶数 round は MLX → fandhe-ai。round の前後に ps ゲート。発火 0）。MLX 側は §28.3 と同じスクリプト。ログは `fused-pool-stage0/ref-mlx-fcb0bf7bf/`。
+
+| 測定 | ms（min–max） |
+| --- | --- |
+| fandhe-ai CPU（融合 on） | 5.531（5.513–5.539） |
+| fandhe-ai Metal（融合 on） | 16.340（16.261–16.375） |
+| MLX CPU step | 20.108（20.058–20.385） |
+| MLX CPU step（`mx.compile`） | 21.497（21.466–21.540） |
+| MLX GPU step | 6.561（6.545–6.596） |
+| MLX GPU step（`mx.compile`） | 5.205（5.193–5.210） |
+
+- fandhe-ai の CPU（融合 on）は、MLX CPU の step の 3.64 倍速い。MLX GPU の step より 1.19 倍速く、`mx.compile` 付きの MLX GPU より 1.06 倍遅い。
+- fandhe-ai の Metal（融合 on）は、MLX GPU の step の 2.49 倍、`mx.compile` 付きの 3.14 倍の時間がかかる。
+- この比は、fandhe-ai 側だけが 4 演算を 1 つの Op にまとめ、mask の詰め物位置を省き、逆伝播を疎に計算している前提の値である。MLX 側は普通の書き方のままで、同じ書き換えを手で入れれば MLX も速くなりうる（測っていない）。
+- この on は非公開の入口を使う測定用 example の値で、公開 API の利用者はまだ使えない。
+
+CPU の on に残る時間（層 a・d。5 round の中央値。`ref-mlx-fcb0bf7bf/breakdown/`）:
+
+| 区間（µs） | on |
+| --- | --- |
+| step 全体（層 a） | 5549.2 |
+| 順伝播 融合 Op（層 a） | 2194.1 |
+| 逆伝播 融合 Op（層 d） | 1742.6 |
+| 逆伝播 勾配の足し込み（accumulate_add。2 回・層 d） | 556.4 |
+| 逆伝播 Reshape（層 d） | 240.3 |
+| AdamW 更新（層 a） | 229.7 |
+| 逆伝播 Embedding（層 d） | 180.3 |
+| 順伝播 Embedding・cat・dropout・Linear の和（層 a） | 278.5 |
+
+- 融合 Op が step の約 71%、それ以外が約 1.6 ms である（層 a と層 d は別の run なので概算）。
+- Metal の on には、13 回の完了待ちを伴うコマンドバッファ 13 個が残る。固定費は計画時の見積もりで 3.9〜4.9 ms（推定。今回は分離して測っていない）。待ちの回数を減らすのは段 2a（#5061）の範囲で、段 0 では扱わない。
+
+### 29.13 段 0 のまとめと段 1 の判断材料（#5097）
+
+判断は所有者が行う。ここでは材料だけを書く。
+
+| 対象 | Δ | RULE の判定 | 出典 |
+| --- | --- | --- | --- |
+| CPU（Apple M4） | 19.92 ms（25.47 → 5.55） | 進む | 29.11 |
+| Metal（Apple M4） | 4.70 ms（20.90 → 16.20） | 所有者の判断 | 29.11 |
+| CUDA（DGX Spark GB10） | −13.14 ms（46.53 → 59.66） | `Unsupported` のまま（能力は取り外し済み） | 29.7 |
+| 実データ（CPU・5040 呼び出し） | 疎な逆伝播 100% | 進む（90% 以上） | `realdata-5096/RESULT.md` |
+
+- 段 1 に進む条件（CPU が「進む」）は満たした。Metal は条件ではなく、段 1 の対象に含めるかを別に決める。
+- 段 1 の案: 4 演算（conv1d・relu・マスク加算・時間方向 max）の複合演算を `Var` のメソッド 1 つとして公開する（`facade` からは `Var` の再エクスポートで届く）。既存の `Var::scaled_dot_product_attention` と同じ「演算としての公開」で、使えない形・backend（CUDA など）では同じ結果を通常の合成で返す。結果は同じ backend の通常の合成と bit 一致する（等級 1 のまま）。
+
+段 1 に要る承認:
+
+| 項目 | 内容 |
+| --- | --- |
+| 公開 API の追加 | `Var` の公開メソッド 1 つ（`facade` の公開面に入る）。名前・引数（mask の形、stride などの対応範囲）は段 1 の計画で決める |
+| 旧 REQ-12（FUSE-6）との整合 | FUSE-6 は利用者が融合を直接制御する API を出さないと定める。複合演算の公開はこれに当たらないという読みでよいか |
+| Metal の扱い | 残して段 1 の対象に含めるか、外すか |
+| crates.io への公開 | 次のリリースに含めるか（リリースそのものの承認は別） |
+
+承認を求めないもの（今のまま）: CUDA の専用カーネル（新しい unsafe が要る）、事前合成（B4）、段 2a（#5061）、許容誤差の変更、依存の追加。

@@ -1,0 +1,52 @@
+2026-12-12T04:55:59Z lock acquired claude-stage0-6281
+2026-12-12T04:55:59Z K1 test backend_cpu_parity: cargo test --release -p fandhe-ai-backend-cpu --test conv_pool_fused_parity -- --include-ignored
+2026-12-12T04:56:30Z K1 test backend_cpu_parity rc=0
+2026-12-12T04:56:30Z K1 test backend_cpu_sparse_bwd: cargo test --release -p fandhe-ai-backend-cpu --test conv_pool_fused_sparse_bwd -- --include-ignored
+2026-12-12T04:56:31Z K1 test backend_cpu_sparse_bwd rc=0
+2026-12-12T04:56:31Z K1 test backend_cpu_epilogue: cargo test --release -p fandhe-ai-backend-cpu --test conv_pool_fused_epilogue -- --include-ignored
+2026-12-12T04:56:31Z K1 test backend_cpu_epilogue rc=0
+2026-12-12T04:56:31Z K1 test backend_cpu_lib_fused: cargo test --release -p fandhe-ai-backend-cpu --lib fused
+2026-12-12T04:56:40Z K1 test backend_cpu_lib_fused rc=0
+2026-12-12T04:56:40Z K1 test autodiff_conv_pool: cargo test --release -p fandhe-ai-autodiff --lib conv_pool
+2026-12-12T04:57:11Z K1 test autodiff_conv_pool rc=0
+2026-12-12T04:57:11Z K1 test tensor_core_conv_pool: cargo test --release -p fandhe-ai-tensor-core --lib conv_pool
+2026-12-12T04:57:18Z K1 test tensor_core_conv_pool rc=0
+2026-12-12T04:57:18Z K1 test tensor_core_fusion: cargo test --release -p fandhe-ai-tensor-core --lib fusion
+2026-12-12T04:57:18Z K1 test tensor_core_fusion rc=0
+2026-12-12T04:57:18Z K1 test example_unit: cargo test --release -p fandhe-ai --example c3_train_breakdown
+2026-12-12T04:57:49Z K1 test example_unit rc=0
+2026-12-12T04:57:52Z verify-fused fcb0bf7bf rc=0
+2026-12-12T04:57:52Z K1 pass for fcb0bf7bf
+2026-12-12T04:59:34Z spotlight calm
+2026-12-12T05:00:04Z start main r1 off try=0
+2026-12-12T05:00:36Z done main r1 off
+2026-12-12T05:01:06Z start main r1 on try=0
+2026-12-12T05:01:37Z done main r1 on
+2026-12-12T05:02:07Z start main r1 ctrl try=0
+2026-12-12T05:02:39Z done main r1 ctrl
+2026-12-12T05:03:09Z start main r2 ctrl try=0
+2026-12-12T05:03:41Z done main r2 ctrl
+2026-12-12T05:04:11Z start main r2 on try=0
+2026-12-12T05:04:42Z done main r2 on
+2026-12-12T05:05:12Z start main r2 off try=0
+2026-12-12T05:05:44Z done main r2 off
+2026-12-12T05:06:14Z start main r3 off try=0
+2026-12-12T05:06:46Z done main r3 off
+2026-12-12T05:07:16Z start main r3 on try=0
+2026-12-12T05:07:47Z done main r3 on
+2026-12-12T05:08:17Z start main r3 ctrl try=0
+2026-12-12T05:08:49Z done main r3 ctrl
+2026-12-12T05:09:19Z start main r4 ctrl try=0
+2026-12-12T05:09:51Z done main r4 ctrl
+2026-12-12T05:10:21Z start main r4 on try=0
+2026-12-12T05:10:52Z done main r4 on
+2026-12-12T05:11:22Z start main r4 off try=0
+2026-12-12T05:11:54Z done main r4 off
+2026-12-12T05:12:24Z start main r5 off try=0
+2026-12-12T05:12:56Z done main r5 off
+2026-12-12T05:13:26Z start main r5 on try=0
+2026-12-12T05:13:57Z done main r5 on
+2026-12-12T05:14:27Z start main r5 ctrl try=0
+2026-12-12T05:14:59Z done main r5 ctrl
+2026-12-12T05:14:59Z ALL DONE
+2026-12-12T05:14:59Z lock released
