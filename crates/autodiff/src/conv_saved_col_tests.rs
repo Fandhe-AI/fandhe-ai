@@ -29,6 +29,7 @@ fn leaf_node(value: Tensor<f32>) -> TapeNode {
         requires_grad: true,
         fp32_strict: false,
         low_precision: false,
+        no_create_graph: false,
     }
 }
 

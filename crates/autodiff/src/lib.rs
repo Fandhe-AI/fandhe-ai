@@ -199,6 +199,8 @@ mod backward_skip_out_value_tests;
 pub mod binning_ops;
 pub mod bool_ops;
 pub mod compat;
+#[cfg(test)]
+mod conv1d_relu_masked_max_tests;
 pub mod conv3d_ops;
 #[doc(hidden)]
 pub mod conv_backward_resident;

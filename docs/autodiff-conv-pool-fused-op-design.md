@@ -7,7 +7,7 @@
 - C3 の 3 枝の「conv1d → relu → add(mask) → max(dim=2)」を、内部 Op 1 つ（`Op::Conv1dReluAddMax`。公開 API なし）にまとめる。
 - 契約は等級 1（§3）。同じ backend の eager 合成と `to_bits` で一致する。
 - 能力メソッド 2 つは既定 `Unsupported`（§4）。
-- 戻しの 3 層は A・A′・B（§5）。前提が崩れる入力は fail-closed で eager へ戻す。
+- 戻しの層は A0・A・A′・B（§5。A0 は段 1 で足した形の問い合わせ）。前提が崩れる入力は fail-closed で eager へ戻す。
 - 進む・打ち切る基準は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/RULE.txt` に測定前に固定した（本書に数値を二重に書かない）。
 
 ## 1. 位置づけ・承認・境界
@@ -59,10 +59,11 @@
 - `precheck` は autodiff が backend を呼ぶ前に 1 回だけ使い、backend ごとに重複して書かない。
 - CUDA の能力は `Unsupported` のままにする。既存カーネルの合成（#5094）は bit 一致したが、DGX Spark で off より 13.14 ms 遅く、基準に届かなかったため取り外した（#5095。`docs/perf/train-c3-step-breakdown.md` §29.7）。
 
-## 5. 戻しの 3 層（A・A′・B）
+## 5. 戻しの層（A0・A・A′・B）
 
 | 層 | いつ判定するか | 条件 | 戻り先 | カウンタ | 担当 |
 |---|---|---|---|---|---|
+| A0（入口） | 値を読む前の形の問い合わせ `BackendOps::supports_conv1d_relu_add_max_forward`（既定 `false`） | backend が融合できない形・padding・装置・切り替え。融合核を持たない backend（CUDA・ROCm）は常にここで戻る | A と同じ | `fwd_eager["backend_query_false"]` | #5126 |
 | A（入口） | `precheck` | x・w・b が非有限、N=1、mask の値が {0, −1e9} 以外、全 pad の行、mask の形が対象外、mask が勾配を要する、stride・dilation・groups が 1 でない、`compute_dtype` が f32 でない | eager 合成のノード列をそのまま積む | `fwd_eager[reason]` | #5081・#5082（実装済み） |
 | A′（backend） | 能力メソッド呼び出し | `Unsupported`・`ShapeMismatch` を返したとき | A と同じ | 同上 | #5082 |
 | B（逆伝播の中） | VJP | `dense_bwd`（pooled が非有限）か、上流 g が非有限 | 融合ノードの VJP の中で conv の出力を eager と同じ関数で計算し直し、既存の VJP（max → relu → add〈恒等〉→ conv）を順に適用する。conv は `Op::Conv2d` の腕と同じ振り分け（`conv2d_vjp_dispatch`。resident を選ぶ backend でも eager と同じ経路）。実装済み（#5083） | `bwd_dense[reason]`。鍵は `dense_bwd`・`upstream_non_finite`（重なるときは `dense_bwd`） | #5083 |
@@ -79,6 +80,8 @@
 - 寄与は x・w・b の 3 つで、順は dX → dW → db。mask は勾配なし。
 - 入口は自由関数 `#[doc(hidden)] pub fn __conv1d_relu_add_max`。`Var` のメソッドにはせず、facade から再エクスポートしない。eager のコードから自動で呼ぶ経路は作らない。
 - 診断は `__conv_pool_fused_stats_take()`。
+- 層 A0 は x・w・b・mask の値の実体化と `precheck` より前に行う。答えは順伝播の不適格判定と同じ関数で求める（CPU は `validate_shapes`、Metal は `plan_fused_forward`）。Metal で装置やパイプラインを得られないときは `true` を返し、順伝播に型付きエラーを返させる。
+- 公開メソッド `Var::conv1d_relu_masked_max`（段 1。`docs/autodiff-conv1d-relu-masked-max-decision.md`）は同じ入口を通り、戻り値のノードに `no_create_graph` の印を立てて二階微分を拒否する。隠し入口 `__conv1d_relu_add_max` には立てない。
 - 層 A′ のカウンタの鍵は `backend_unsupported`・`backend_shape_mismatch`。それ以外の backend エラーは `AutodiffError::Backend` で伝播し、eager へは戻さない。backend が返した pooled・arg の shape と arg の範囲は入口で検査し、契約違反は `KernelLaunchFailed`。
 - `compute_dtype` 理由は autodiff から到達しない（eager の `Var::conv1d` は常に f32 のため、入口は `precheck` へ常に f32 を渡す）。この検査は tensor-core の `precheck` 単体テストが担う。
 - `dense_bwd` か非有限の上流を持つ逆伝播は層 B（密な再計算）で行う。max の値は pooled でなく再計算した値を使う（eager の合成とだけ整合させるため）。

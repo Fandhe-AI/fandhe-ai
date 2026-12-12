@@ -2836,6 +2836,10 @@ pub(crate) struct TapeNode {
     /// 既定は `false`。`fp32_strict` と両立しない（`matmul_fp32_strict` と `matmul_low_precision` は別
     /// メソッドのため同一ノードで両方 `true` になることはない）。
     pub(crate) low_precision: bool,
+    /// 二階微分（`create_graph`）の対象外を示す印。[`crate::var::Var::conv1d_relu_masked_max`] の
+    /// 戻り値ノードだけに立て、融合した形でも合成へ戻った形でも
+    /// [`crate::create_graph::validate_ancestors`] が拒否する。checkpoint の解放判定には読ませない。
+    pub(crate) no_create_graph: bool,
 }
 
 /// 演算を記録する Wengert list。`Var`（`var.rs`）上の演算のみがここに記録される。
@@ -3697,6 +3701,7 @@ impl Tape {
             // しない）。
             fp32_strict: false,
             low_precision: false,
+            no_create_graph: false,
         });
         id
     }
@@ -3729,6 +3734,7 @@ impl Tape {
             requires_grad,
             fp32_strict: false,
             low_precision: false,
+            no_create_graph: false,
         });
         id
     }
@@ -3752,6 +3758,7 @@ impl Tape {
             requires_grad,
             fp32_strict: false,
             low_precision: false,
+            no_create_graph: false,
         });
         id
     }
@@ -3785,6 +3792,7 @@ impl Tape {
             requires_grad: true,
             fp32_strict: false,
             low_precision: false,
+            no_create_graph: false,
         });
         id
     }
@@ -3825,6 +3833,7 @@ impl Tape {
             requires_grad,
             fp32_strict: false,
             low_precision: false,
+            no_create_graph: false,
         });
         id
     }
@@ -3902,6 +3911,7 @@ impl Tape {
             requires_grad,
             fp32_strict: false,
             low_precision: false,
+            no_create_graph: false,
         });
         (id, at_limit)
     }

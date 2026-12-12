@@ -401,6 +401,12 @@ fn validate_ancestors(parent: &Tape, ancestors: &[NodeId]) -> Result<(), Autodif
                 id.0
             )));
         }
+        if node.no_create_graph {
+            return Err(AutodiffError::Backward(format!(
+                "create_graph: conv1d_relu_masked_max の出力（NodeId({}))は二階微分の対象外",
+                id.0
+            )));
+        }
         if !node.op.supports_create_graph() {
             return Err(AutodiffError::Backward(format!(
                 "create_graph: 未対応の Op（NodeId({}))へ到達した（\
