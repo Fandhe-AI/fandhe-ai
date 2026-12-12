@@ -210,6 +210,39 @@ fn relu_nan_matches_per_op_kernel_behavior() {
     assert_eq!(fused_slice[0], 0.0);
 }
 
+/// relu だけの連鎖を並列経路で通し、要素ごとの逐次計算と bit 一致することを見る。
+/// 長さは `elementwise.rs::PARALLEL_THRESHOLD` 以上で、最後のチャンクが端数になる値にする。
+#[test]
+fn relu_only_above_parallel_threshold_is_bit_identical() {
+    let shape = [(1usize << 16) + 3];
+    let x = seeded_tensor_scaled(31, &shape, 4.0);
+    let plan = FusionPlan::from_ops(
+        vec![
+            FusedOpKind::Input { leaf_index: 0 },
+            FusedOpKind::Relu { input: 0 },
+        ],
+        shape.to_vec(),
+        DType::F32,
+        1,
+    )
+    .unwrap();
+
+    let fused = run_fused_elementwise(&plan, &[&x]).unwrap();
+    let got: Vec<u32> = fused
+        .as_slice()
+        .unwrap()
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
+    let want: Vec<u32> = x
+        .as_slice()
+        .unwrap()
+        .iter()
+        .map(|v| v.max(0.0).to_bits())
+        .collect();
+    assert_eq!(got, want);
+}
+
 // --- 実行前検証の拒否系 ---
 
 #[test]

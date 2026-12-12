@@ -123,7 +123,7 @@ pub fn run_fused_elementwise(
     let numel: usize = output_shape.iter().product();
     let mut out = fandhe_ai_tensor_core::alloc::take_zeroed_f32(numel);
 
-    // レジスタ配列（`ops.len()` 長）はループの外側で 1 回だけ確保し、`eval_one` 呼び出し間で
+    // レジスタ配列（使うのは `ops.len()` 要素）はループの外側で 1 回だけ確保し、`eval_one` 呼び出し間で
     // 使い回す（要素ごとの `Vec` 確保は、per-op カーネル呼び出しの削減という融合の目的に反する）。
     // 並列時は `par_chunks_mut` でチャンクへ分割し、チャンクごとに 1 本確保する
     // （チャンク内は同一スレッドが逐次処理するため、スレッド間で共有しない）。
@@ -131,7 +131,7 @@ pub fn run_fused_elementwise(
         out.par_chunks_mut(FUSED_CHUNK_SIZE)
             .enumerate()
             .for_each(|(chunk_idx, chunk)| {
-                let mut regs = vec![0.0f32; ops.len()];
+                let mut regs = vec![0.0f32; ops.len() + REGS_PAD];
                 let base = chunk_idx * FUSED_CHUNK_SIZE;
                 for (offset, o) in chunk.iter_mut().enumerate() {
                     *o = eval_one(&ops, &leaf_slices, output_index, base + offset, &mut regs);
@@ -157,10 +157,19 @@ pub fn run_fused_elementwise(
 /// （bench-harness）で見直す余地あり）。
 const FUSED_CHUNK_SIZE: usize = 4096;
 
+/// 並列経路のレジスタバッファの末尾に足す、使わない要素の数（128 バイト分）。
+///
+/// バッファは数バイトと小さく、要素ごとに書き込む。別スレッドのバッファと同じキャッシュラインに
+/// 載ると false sharing で遅くなるため、使う領域どうしを 1 ライン以上離す。128 バイトは
+/// Apple M 系のライン長で、64 バイトの CPU でも足りる
+/// （実測: `docs/perf/train-c3-step-breakdown.md` §31）。
+const REGS_PAD: usize = 128 / size_of::<f32>();
+
 /// 出力要素 `i`（フラット添字）における `ops` 全体の評価結果を返す。
 ///
 /// `regs` は呼び出し元（`run_fused_elementwise`）がループ外で 1 回だけ確保し使い回す
-/// `ops.len()` 長のレジスタバッファ（呼び出しごとのヒープ確保を避けるための引数化）。
+/// レジスタバッファ（呼び出しごとのヒープ確保を避けるための引数化）。長さは `ops.len()` 以上で、
+/// 使うのは先頭の `ops.len()` 要素だけ（並列経路は末尾に [`REGS_PAD`] の余白を持つ）。
 /// 発生順（トポロジカル順）に書き込む単一パスのインタープリタで、fan-out（同一ノードが
 /// 複数ノードから参照される）はレジスタの再読で解決し中間値を再計算しない
 /// （`docs/fusion-graph-design.md` §2.4）。メモリアクセスは葉の読み 1 回・出力の書き 1 回に閉じる。
