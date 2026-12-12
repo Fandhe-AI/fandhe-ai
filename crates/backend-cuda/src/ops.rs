@@ -8385,18 +8385,6 @@ impl BackendOps for CudaBackendOps {
         self.elementwise_unary(a, |ew, a_s| ew.run_relu_f32(a_s))
     }
 
-    /// 融合 Op の順伝播。eager と同じメソッドの合成（`crate::conv_pool_fused`）。逆伝播は既定（参照核）。
-    fn conv1d_relu_add_max_forward(
-        &self,
-        x: &Tensor<f32>,
-        w: &Tensor<f32>,
-        b: Option<&Tensor<f32>>,
-        mask: &Tensor<f32>,
-        padding: usize,
-    ) -> Result<fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward, BackendError> {
-        crate::conv_pool_fused::forward(self, x, w, b, mask, padding)
-    }
-
     fn exp(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
         self.elementwise_unary(a, |ew, a_s| ew.run_exp_f32(a_s))
     }
@@ -12413,21 +12401,6 @@ mod tests {
             matches!(result, Err(BackendError::DeviceContextPoisoned(_))),
             "poison 済み ordinal では typed f16 gemm も device_handle_raw() が \
              試行される前に拒否されるはず: {result:?}"
-        );
-    }
-
-    #[test]
-    fn conv1d_relu_add_max_forward_propagates_poison() {
-        let ordinal = unique_test_ordinal();
-        poison_ordinal(ordinal);
-        let cuda = CudaBackendOps::new(ordinal);
-        let x = Tensor::new(vec![1.0; 2 * 2 * 5], &[2, 2, 5]).expect("valid tensor");
-        let w = Tensor::new(vec![1.0; 3 * 2 * 3], &[3, 2, 3]).expect("valid tensor");
-        let m = Tensor::new(vec![0.0; 2 * 3], &[2, 1, 3]).expect("valid tensor");
-        let r = cuda.conv1d_relu_add_max_forward(&x, &w, None, &m, 0);
-        assert!(
-            matches!(r, Err(BackendError::DeviceContextPoisoned(_))),
-            "poison は Unsupported に化けず伝播する: {r:?}"
         );
     }
 

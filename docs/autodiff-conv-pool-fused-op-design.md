@@ -57,7 +57,6 @@
 | `conv1d_relu_add_max_backward` | x, w, arg, g, padding, need | `ConvPoolGrads` | `Err(Unsupported)` | 参照核 #5081／CPU #5084／Metal #5091・#5092 |
 
 - `precheck` は autodiff が backend を呼ぶ前に 1 回だけ使い、backend ごとに重複して書かない。
-- CUDA の順伝播（#5094）は eager と同じ `BackendOps` メソッドの合成（`crates/backend-cuda/src/conv_pool_fused.rs`）。逆伝播は参照核。K2 に当たったら `FORWARD_ENABLED` を `false` にして `Unsupported` を返す。実機での bit 一致は未確認。
 
 ## 5. 戻しの 3 層（A・A′・B）
 
