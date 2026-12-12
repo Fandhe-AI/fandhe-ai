@@ -42,12 +42,13 @@ autodiff に追加するにあたり、非決定的な経路（rayon 縮約順�
 ### §2.1 rayon 使用ファイルの棚卸し（`crates/backend-cpu/src`）
 
 `par_iter`／`par_chunks`／`into_par_iter`／`rayon::` のいずれかを含む
-ファイルは **31 件**（#5084 で `conv_pool_fused.rs`〈出力側のみ分割〉、#5062 で `conv_bwd_dx_fused.rs`〈(n, group) 単位の出力分割〉、#5050 で `grad_reduce.rs`〈出力側のみ分割〉、#4899 で `ops_batch_strategy_c3_diag_tests.rs`〈テスト専用〉、#3177 で `gemm_blis/jobgrid_probe.rs`、#4849 で `im2col.rs`〈N 方向分割のみ〉を追加。実装時の再 grep で確定。計画時点の見込み 22 件
+ファイルは **32 件**（#5084 で `conv_pool_fused.rs`〈出力側のみ分割〉、#5062 で `conv_bwd_dx_fused.rs`〈(n, group) 単位の出力分割〉、#5050 で `grad_reduce.rs`〈出力側のみ分割〉、#4899 で `ops_batch_strategy_c3_diag_tests.rs`〈テスト専用〉、#3177 で `gemm_blis/jobgrid_probe.rs`、#4849 で `im2col.rs`〈N 方向分割のみ〉を追加。実装時の再 grep で確定。計画時点の見込み 22 件
 から `gemm.rs`・`gb10_affinity.rs` の扱いを含め再集計して訂正）:
 
 | ファイル | 分類 | 決定性の根拠 |
 |---|---|---|
 | `conv_pool_fused.rs` | conv1d→relu→マスク→max 融合の疎な逆伝播 | dW・db は出力チャネル o、dX は n の単位で `par_chunks_mut` により出力を排他分割し、要素ごとの加算順・f64 昇格・1 回の downcast は `conv_pool_ref::sparse_backward_ref` の逐次版と同一。`.sum`/`.fold` を使わず for ループのみ（bit 一致テスト: `conv_pool_fused_parity.rs`） |
+| `conv_pool_fused/sparse_bwd.rs` | 同上の本体（チャネル方向に連続なループ） | dW は o の群、db は o、dX は n の単位で出力を排他分割し、要素ごとの加算順・f64 昇格・1 回の downcast は参照核と同一。NaN 入力は参照核へ回す（`conv_pool_fused_sparse_bwd.rs`） |
 | `grad_reduce.rs` | conv dW・db の f64 縮約 | 出力要素（dW）・チャネル（db）側のみ `par_chunks_mut` で分割し、要素ごとの加算順（n 昇順・`(n, p)` 昇順）と f64 昇格・1 回の downcast は `grad_reduce_ref` の逐次版と同一。縮約に `.sum`/`.fold` を使わず for ループのみ（bit 一致テスト: `grad_reduce_par_parity.rs`） |
 | `reduction.rs` | 縮約カーネル | モジュール doc「決定性契約」: 軸指定は出力要素側のみ並列化・縮約軸は逐次累積。全縮約は固定 `CHUNK` の `par_chunks` → `IndexedParallelIterator::collect`（rayon が入力順保持を保証）→ チャンク番号順に逐次結合。`logsumexp`／`vector_norm_p` の全縮約は `par_chunks` を使わず単一逐次 `f64` fold（eval 参照実装との bit 一致契約。イシュー #2147） |
 | `mse.rs`・`bce.rs`・`huber.rs`・`kl_div.rs` | 損失関数 forward | `reduction.rs` と同型: 固定 `CHUNK` の `par_chunks` → チャンク内逐次 fold → `collect::<Vec<_>>()` → `into_iter().fold()` でチャンク番号順に逐次結合（`bce.rs` 129-141・`kl_div.rs` 97-109・`huber.rs` 149-161 実測） |
