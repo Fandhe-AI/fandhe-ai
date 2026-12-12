@@ -1528,3 +1528,79 @@ MLX 0.32.2・`~/mlx-c3/c3_bench.py`（§27.5 と同じスクリプト）・5 rou
 
 - 機体は Mac mini（M4）1 台・1 回・5 round。M5・M4 Max・CUDA・powermetrics・Metal System Trace は測っていない。
 - CPU の fill の 2 つに分かれる揺れの原因と、Metal の層 a の conv 区間の小さな増加の原因は調べていない。
+
+## 29. 融合 Op 段 0 の CPU の測定（C1・#5086、本判定・#5089）
+
+ツリー #5098 の段 0（内部 Op `Op::Conv1dReluAddMax`。設計は `docs/autodiff-conv-pool-fused-op-design.md`）の CPU を Mac mini（Apple M4）で測った。判定規則は計測前に `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/RULE.txt` へ固定してあり、本節はその結果の記録である。所有者の判断はまだ出ていない（判断待ち）。実データの結果は `fused-pool-stage0/realdata-5096/RESULT.md`（別 PR。マージ後に存在する）。
+
+- 条件: Apple M4（Mac mini）・2026-12-11・層 0・T=135・batch 64・mask add・warmup 10・計測 60 step・5 round。off と on は同じバイナリの `--fused-pool off|on`、ctrl は融合のない `d349bf233`。奇数 round は off→on→ctrl、偶数 round は ctrl→on→off。フラグの渡し方・実施記録は `PROCEDURE.txt` の末尾。
+- ログ: `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/`（`c1-760260428/`・`cpu-9f936dfd5/`・`k1-9f936dfd5/`・`gate_outer.log`・`driver.log`・`driver.sh`・`bin-sha256.txt`）。
+- hard 条件: 全 run で all_finite・pad_row_zero が true、loss_first は off・on・ctrl の 30 run すべてで 2.1988368（bit 一致）、発火 3 回/step・順伝播の戻り 0・round 5（3 以上）。ps ゲートは 60 回（run の前後）すべて通過し、取り直しは 0。
+
+### 29.1 K1（正しさ）
+
+| 項目 | 結果 |
+| --- | --- |
+| backend-cpu の parity（`--include-ignored`。SME 向けを含む） | 23 件 pass |
+| backend-cpu の lib（fused） | 7 件 pass |
+| autodiff（conv_pool） | 24 件 pass |
+| tensor-core（conv_pool・fusion） | 8 件・72 件 pass |
+| example（c3_train_breakdown の単体） | 6 件 pass |
+| `--verify-fused 60`（`760260428`・`9f936dfd5`） | 両方で不一致 0・発火 3 回/step・戻り 0・逆伝播 180 回すべて疎（backend） |
+
+K1 に当たらなかったので段 0 は止まらない。K1 の 1 回目の実行は `--include-ignored` を付けておらず（ignore の 2 件を実行しない）、採らずに取り直した（採用は上の結果）。
+
+### 29.2 C1（`760260428`・#5086）
+
+step 時間（µs。round ごとの値は 29.4）:
+
+| 区分 | 中央値 | min–max |
+| --- | --- | --- |
+| off | 25306.9 | 25300.4–25487.4 |
+| on | 18822.1 | 18790.7–18906.8 |
+| ctrl | 25486.5 | 25392.0–25582.2 |
+
+- Δ = 6484.8 µs（6.48 ms）、S_pair = 187.0 µs。off と ctrl の差は −179.6 µs で S_pair 以内。
+- RULE の C1 行は「Δ >= 8.0 ms なら #5087 へ」「試作の参考値 5.58 ms を S_pair を超えて下回ったら #5087 の前に逆伝播を見直す」の 2 つだけで、5.58〜8.0 ms の帯には規定がない（本値はこの帯に入る）。
+- #5087・#5088 は C1 の測定より前にマージ済みだった。そのため C1 は記録だけとし、判定には使わない。
+
+### 29.3 本判定（`9f936dfd5`・#5089）
+
+| 区分 | 中央値 | min–max |
+| --- | --- | --- |
+| off | 25494.9 | 25433.9–25611.1 |
+| on | 13484.5 | 13427.5–13572.5 |
+| ctrl | 25537.8 | 25440.3–25929.9 |
+
+- Δ = 12010.4 µs（12.01 ms）、S_pair = 177.2 µs。off と ctrl の差は −42.9 µs で S_pair 以内。hard 条件は成立。
+- RULE の表では 8.0 ms <= Δ < 13.0 ms の「所有者の判断」に当たる。「進む」（Δ >= 13.0 ms）には届かず、「打ち切る」（Δ < 8.0 ms）でもない。
+- on の 13.48 ms は MLX CPU の 20.11 ms（§28.1・§28.3 と同じ値）より 1.49 倍速い（現行の off は 1.27 倍遅い側）。
+- 見積もり（RULE が写す親 #5098 の記載。推定で判定には使わない）は段 0 の CPU 4.2〜7.2 ms（詰め物の省略あり）・Δ は約 16〜21 ms だった。実測の Δ 12.01 ms はこれより小さく、on の step は見積もりより遅い。残り 13.5 ms の内訳は測っていない。
+- 所有者の判断は出ていない。判断が出るまで段 1 には進まない。
+
+### 29.4 round ごとの値（µs）
+
+C1（`760260428`）:
+
+| round | off | on | ctrl |
+| --- | --- | --- | --- |
+| 1 | 25300.4 | 18790.7 | 25392.0 |
+| 2 | 25372.8 | 18799.8 | 25454.0 |
+| 3 | 25487.4 | 18906.8 | 25582.2 |
+| 4 | 25302.3 | 18839.3 | 25486.5 |
+| 5 | 25306.9 | 18822.1 | 25534.7 |
+
+本判定（`9f936dfd5`）:
+
+| round | off | on | ctrl |
+| --- | --- | --- | --- |
+| 1 | 25611.1 | 13427.5 | 25929.9 |
+| 2 | 25594.1 | 13558.8 | 25558.5 |
+| 3 | 25433.9 | 13572.5 | 25440.3 |
+| 4 | 25467.6 | 13484.5 | 25537.8 |
+| 5 | 25494.9 | 13456.7 | 25450.9 |
+
+### 29.5 制約
+
+- Mac mini（M4）1 台・1 回・5 round。M5・CUDA・Metal・実データは本節に含まない。
+- 本判定の on の残り 13.5 ms（逆伝播・conv 以外の区間）の内訳は未測定。

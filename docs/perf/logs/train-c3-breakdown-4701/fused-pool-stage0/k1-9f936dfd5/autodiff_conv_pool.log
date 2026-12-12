@@ -1,0 +1,31 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running unittests src/lib.rs (target/release/build/fandhe-ai-autodiff/ce5990271e9d3d0f/out/fandhe_ai_autodiff-ce5990271e9d3d0f)
+
+running 24 tests
+test conv_pool_fused_tests::backend_other_error_is_propagated_without_eager ... ok
+test conv_pool_fused_tests::cross_tape_is_rejected_before_any_node ... ok
+test conv_pool_fused_tests::create_graph_is_rejected ... ok
+test conv_pool_fused_tests::layer_a_all_pad_row ... ok
+test conv_pool_fused_tests::backend_contract_violations_are_typed_errors ... ok
+test conv_pool_fused_tests::dense_bwd_and_non_finite_upstream_count_once_as_dense_bwd ... ok
+test conv_pool_fused_tests::backward_backend_errors_and_missing_grads ... ok
+test conv_pool_fused_tests::fused_without_x_grad_matches_eager ... ok
+test conv_pool_fused_tests::dense_vjp_same_var_as_input_and_weight_matches_eager ... ok
+test conv_pool_fused_tests::fan_out_shared_input_matches_eager ... ok
+test conv_pool_fused_tests::layer_a_mask_shape ... ok
+test conv_pool_fused_tests::layer_a_batch_one ... ok
+test conv_pool_fused_tests::layer_a_mask_requires_grad ... ok
+test conv_pool_fused_tests::layer_a_params ... ok
+test conv_pool_fused_tests::layer_a_shape ... ok
+test conv_pool_fused_tests::op_meta_properties ... ok
+test conv_pool_fused_tests::backend_dense_flag_uses_dense_vjp_with_finite_values ... ok
+test conv_pool_fused_tests::layer_a_mask_value ... ok
+test conv_pool_fused_tests::layer_a_prime_backend_unsupported_and_shape_mismatch ... ok
+test conv_pool_fused_tests::layer_a_non_finite ... ok
+test conv_pool_fused_tests::non_finite_pooled_uses_dense_vjp_and_matches_eager ... ok
+test conv_pool_fused_tests::ties_stay_on_sparse_path_and_match_eager ... ok
+test conv_pool_fused_tests::non_finite_upstream_uses_dense_vjp_and_matches_eager ... ok
+test conv_pool_fused_tests::fused_matches_eager_to_bits ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 2486 filtered out; finished in 0.01s
+
