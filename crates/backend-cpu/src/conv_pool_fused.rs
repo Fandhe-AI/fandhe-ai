@@ -217,6 +217,24 @@ fn one_pass_dispatch(
 
 type Pair = (Vec<f32>, Vec<i32>);
 
+/// SME を候補にする最小の出力チャネル数・畳み込み長（`C·k`）。Mac mini M4 の C3 の形（o=128, ck=192〜448）で実測。
+#[cfg(any(target_arch = "aarch64", test))]
+const SME_MIN_O: usize = 128;
+#[cfg(any(target_arch = "aarch64", test))]
+const SME_MIN_CK: usize = 192;
+
+/// 形が実測範囲か（純関数）。
+#[cfg(any(target_arch = "aarch64", test))]
+fn sme_shape_eligible(o: usize, ck: usize) -> bool {
+    o >= SME_MIN_O && ck >= SME_MIN_CK
+}
+
+/// 本番ゲートと形がそろったときだけ SME を候補にする（ゲート OFF なら融合 Op も NEON に戻る）。
+#[cfg(any(target_arch = "aarch64", test))]
+fn sme_selected(production: bool, o: usize, ck: usize) -> bool {
+    production && sme_shape_eligible(o, ck)
+}
+
 fn run_selected(inp: &Inputs<'_>, kernel: OnePassKernel) -> Result<Option<Pair>, BackendError> {
     use crate::gemm_blis::microkernel as mk;
     let r = match kernel {
@@ -243,7 +261,7 @@ fn run_selected(inp: &Inputs<'_>, kernel: OnePassKernel) -> Result<Option<Pair>,
     Ok(Some(r))
 }
 
-/// ホストに合わせた選択（`gemm_blis` の dispatch と同じ順。aarch64 でも SME は選ばない）。
+/// ホストに合わせた選択（x86_64: AVX-512 → AVX2 → スカラー）。
 #[cfg(target_arch = "x86_64")]
 fn run_auto(inp: &Inputs<'_>) -> Result<Pair, BackendError> {
     use crate::gemm_blis::microkernel as mk;
@@ -257,9 +275,22 @@ fn run_auto(inp: &Inputs<'_>) -> Result<Pair, BackendError> {
     run_kernel(mk::ScalarKernel, inp)
 }
 
+/// aarch64 の選択。SME は本番ゲート ON・実測した形（[`sme_shape_eligible`]）・実行スレッドの
+/// `SmeKernel::try_new()` が `Some` の 3 つがそろうときだけ。それ以外は NEON。
+/// `SmeKernel::run_with_ldc` は実行スレッドごとに SME 対応・SVL・保留中 lazy save を再確認し、
+/// 使えなければ bit 一致の安全なフォールバックへ切り替える（`docs/cpu-gemm-sme-unsafe-audit.md`）。
 #[cfg(target_arch = "aarch64")]
 fn run_auto(inp: &Inputs<'_>) -> Result<Pair, BackendError> {
-    run_kernel(crate::gemm_blis::microkernel::NeonKernel, inp)
+    use crate::gemm_blis::microkernel as mk;
+    let want_sme = sme_selected(
+        crate::gemm_blis::sme_production_enabled(),
+        inp.d.o,
+        inp.d.ck,
+    );
+    if let Some(k) = want_sme.then(mk::SmeKernel::try_new).flatten() {
+        return run_kernel(k, inp);
+    }
+    run_kernel(mk::NeonKernel, inp)
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -474,4 +505,27 @@ pub fn sparse_backward_with(
         None
     };
     Ok(ConvPoolGrads { dx, dw, db })
+}
+
+#[cfg(test)]
+mod sme_select_tests {
+    use super::*;
+
+    #[test]
+    fn sme_needs_gate_and_measured_shape() {
+        assert!(sme_selected(true, 128, 192));
+        assert!(sme_selected(true, 256, 448));
+        assert!(!sme_selected(true, 127, 448));
+        assert!(!sme_selected(true, 128, 191));
+        assert!(!sme_selected(true, 64, 64));
+        for (o, ck) in [(128, 192), (256, 448), (1, 1)] {
+            assert!(!sme_selected(false, o, ck));
+        }
+    }
+
+    #[test]
+    fn gate_is_off_on_non_aarch64() {
+        #[cfg(not(target_arch = "aarch64"))]
+        assert!(!crate::gemm_blis::sme_production_enabled());
+    }
 }
