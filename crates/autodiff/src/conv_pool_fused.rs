@@ -96,6 +96,24 @@ fn eager<'t>(
         .max(Some(2))
 }
 
+/// `input` の値 `value` を連続にして返す。同じテープの融合ノードが同じ `input` の連続版を持っていれば共有する
+/// （ノードの値は不変なので、同じ `NodeId` なら中身は同じ）。
+fn packed_input(nodes: &[TapeNode], input: NodeId, value: &Tensor<f32>) -> Tensor<f32> {
+    if value.is_contiguous() {
+        return value.clone();
+    }
+    nodes
+        .iter()
+        .rev()
+        .find_map(|n| match &n.op {
+            Op::Conv1dReluAddMax {
+                input: i, x_packed, ..
+            } if *i == input => Some(x_packed.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| value.contiguous())
+}
+
 fn contract_err(msg: String) -> AutodiffError {
     AutodiffError::Backend(BackendError::KernelLaunchFailed(msg))
 }
@@ -121,7 +139,11 @@ pub(crate) fn conv1d_relu_add_max_core<'t>(
         let nodes = tape.nodes.borrow();
         let ops = tape.ops();
         (
-            materialize_fallible(&nodes, ops, x.node_id())?.clone(),
+            packed_input(
+                &nodes,
+                x.node_id(),
+                materialize_fallible(&nodes, ops, x.node_id())?,
+            ),
             materialize_fallible(&nodes, ops, w.node_id())?.clone(),
             b.map(|b| materialize_fallible(&nodes, ops, b.node_id()).cloned())
                 .transpose()?,
@@ -197,6 +219,7 @@ pub(crate) fn conv1d_relu_add_max_core<'t>(
             padding,
             arg: fwd.arg,
             dense_bwd,
+            x_packed: xv,
         },
         fwd.pooled,
     );
@@ -221,6 +244,7 @@ pub(crate) fn backward_contributions(
     padding: usize,
     arg: &Tensor<i32>,
     dense_bwd: bool,
+    x_packed: &Tensor<f32>,
 ) -> Result<Vec<(NodeId, Tensor<f32>)>, AutodiffError> {
     let need = ConvPoolNeed {
         dx: nodes[input.0].requires_grad,
@@ -244,7 +268,7 @@ pub(crate) fn backward_contributions(
         bump(|s| *s.bwd_dense.entry(reason).or_insert(0) += 1);
         return Ok(out);
     }
-    let xv = materialize_fallible(nodes, ops, input)?;
+    let xv = x_packed;
     let wv = materialize_fallible(nodes, ops, weight)?;
     let grads: ConvPoolGrads =
         match ops.conv1d_relu_add_max_backward(xv, wv, arg, upstream, padding, need) {

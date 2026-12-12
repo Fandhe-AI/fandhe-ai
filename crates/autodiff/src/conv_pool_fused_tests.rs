@@ -258,6 +258,62 @@ fn fan_out_shared_input_matches_eager() {
     assert_eq!(__conv_pool_fused_stats_take().fwd_fused, 2);
 }
 
+/// 連続していない `x`（転置した view）を 3 枝で共有しても eager と一致し、連続化は 1 回だけ
+/// （全ノードが同じバッファを持つ）。別の `x` とは共有しない。
+#[test]
+fn non_contiguous_input_is_packed_once_and_matches_eager() {
+    let cs = base();
+    let src = Tensor::new(grid(cs.n * cs.c * cs.t, 3), &[cs.n, cs.t, cs.c]).unwrap();
+    let w_of =
+        |i: usize| Tensor::new(grid(cs.o * cs.c * cs.k, 4 + i), &[cs.o, cs.c, cs.k]).unwrap();
+    let go = |fused: bool, tape: &Tape| {
+        let leaf = tape.var(&src);
+        let x = leaf.transpose(1, 2).unwrap();
+        let other = leaf.transpose(1, 2).unwrap();
+        let mask = tape.var_no_grad(&cs.mask());
+        let ws: Vec<Var<'_>> = (0..4).map(|i| tape.var(&w_of(i))).collect();
+        let mut loss = None;
+        for (i, w) in ws.iter().enumerate() {
+            let x = if i == 3 { &other } else { &x };
+            let y = if fused {
+                __conv1d_relu_add_max(x, w, None, &mask, cs.pad).unwrap()
+            } else {
+                let c = x.conv1d(w, None, 1, cs.pad, 1, 1).unwrap();
+                c.relu().add(&mask).unwrap().max(Some(2)).unwrap()
+            };
+            loss = Some(match loss {
+                None => y,
+                Some(l) => y.add(&l).unwrap(),
+            });
+        }
+        let loss = loss.unwrap().sum(None).unwrap();
+        let g = tape.backward(&loss).unwrap();
+        let mut out = vec![
+            bits(&loss.to_tensor()),
+            bits(g.get(&leaf).unwrap().unwrap()),
+        ];
+        out.extend(ws.iter().map(|w| bits(g.get(w).unwrap().unwrap())));
+        out
+    };
+    let want = go(false, &Tape::new_with_ops(test_ops()));
+    let tape = Tape::new_with_ops(fused_pool_test_ops(FusedFwdMode::Ok, FusedBwdMode::Ref));
+    let _ = __conv_pool_fused_stats_take();
+    assert_eq!(go(true, &tape), want);
+    let s = __conv_pool_fused_stats_take();
+    assert_eq!((s.fwd_fused, s.bwd_sparse_backend), (4, 4), "{s:?}");
+    let nodes = tape.nodes.borrow();
+    let ptrs: Vec<*const f32> = nodes
+        .iter()
+        .filter_map(|n| match &n.op {
+            Op::Conv1dReluAddMax { x_packed, .. } => Some(x_packed.as_slice().unwrap().as_ptr()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ptrs.len(), 4);
+    assert!(ptrs[0] == ptrs[1] && ptrs[1] == ptrs[2]);
+    assert_ne!(ptrs[0], ptrs[3]);
+}
+
 /// x・w・b・mask・mask の requires_grad・stride。
 type Inputs = (
     Tensor<f32>,
@@ -742,6 +798,7 @@ fn op_meta_properties() {
         padding: 0,
         arg: Tensor::new(vec![0], &[1, 1]).unwrap(),
         dense_bwd: false,
+        x_packed: Tensor::new(vec![0.0], &[1, 1, 1]).unwrap(),
     };
     assert!(!mk(None).is_checkpoint_eligible());
     assert!(!mk(None).supports_create_graph());
