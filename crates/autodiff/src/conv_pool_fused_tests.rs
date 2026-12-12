@@ -500,6 +500,41 @@ fn layer_a_prime_backend_unsupported_and_shape_mismatch() {
     }
 }
 
+/// 問い合わせが `false` なら、値の検査（`precheck`）も能力の順伝播も呼ばず、理由は 1 つだけ数える。
+/// 非有限の入力でも `non_finite`（値を読んだときの理由）にはならず、順伝播の呼び出しは失敗として表れる。
+#[test]
+fn query_false_skips_value_checks_and_forward() {
+    let cs = base();
+    let tape = Tape::new_with_ops(fused_pool_test_ops(
+        FusedFwdMode::QueryFalse,
+        FusedBwdMode::Ref,
+    ));
+    let mut xv = cs.x().host_slice().to_vec();
+    xv[0] = f32::NAN;
+    let x = Tensor::new(xv, cs.x().shape()).unwrap();
+    let (x, w, b, m) = (
+        tape.var(&x),
+        tape.var(&cs.w()),
+        tape.var(&cs.b()),
+        tape.var_no_grad(&cs.mask()),
+    );
+    let _ = __conv_pool_fused_stats_take();
+    let r = __conv1d_relu_add_max(&x, &w, Some(&b), &m, cs.pad);
+    let st = __conv_pool_fused_stats_take();
+    assert!(r.is_ok(), "{:?}", r.err());
+    assert_eq!(st.fwd_fused, 0);
+    assert_eq!(st.fwd_eager.len(), 1);
+    assert_eq!(st.fwd_eager.get("backend_query_false"), Some(&1));
+}
+
+/// 問い合わせが `false` でも、値は eager 合成と bit 一致する。
+#[test]
+fn query_false_matches_eager_value() {
+    let (r, st) = fused_call(FusedFwdMode::QueryFalse);
+    assert_eq!(r.unwrap(), eager_value(&base()));
+    assert_eq!(st.fwd_eager.get("backend_query_false"), Some(&1));
+}
+
 #[test]
 fn backend_other_error_is_propagated_without_eager() {
     let (r, st) = fused_call(FusedFwdMode::OtherErr);

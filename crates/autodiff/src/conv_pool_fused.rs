@@ -26,7 +26,7 @@ pub struct ConvPoolFusedStats {
     /// 融合ノードを積んだ回数。
     pub fwd_fused: u64,
     /// eager 合成へ戻した回数。鍵は層 A が `ConvPoolEagerReason::as_str()`、層 A′ が
-    /// `backend_unsupported`／`backend_shape_mismatch`。
+    /// `backend_query_false`（層 A0。形だけの問い合わせ）と `backend_unsupported`／`backend_shape_mismatch`。
     pub fwd_eager: BTreeMap<&'static str, u64>,
     /// backend の疎な逆伝播を使った回数。
     pub bwd_sparse_backend: u64,
@@ -65,7 +65,7 @@ pub fn __conv_pool_fused_stats_take() -> ConvPoolFusedStats {
 }
 
 /// conv1d（stride・dilation・groups = 1）→ relu → `mask` 加算 → `max(dim=2)` を 1 ノードで積む。
-/// 前提が崩れる（`precheck` 不成立・backend が `Unsupported`／`ShapeMismatch`）と eager 合成を返す。
+/// 前提が崩れる（形の問い合わせが `false`・`precheck` 不成立・backend が `Unsupported`／`ShapeMismatch`）と eager 合成を返す。
 /// 戻り値の形は `[N, O]`。
 #[doc(hidden)]
 pub fn __conv1d_relu_add_max<'t>(
@@ -135,6 +135,17 @@ pub(crate) fn conv1d_relu_add_max_core<'t>(
         x.check_same_tape(b)?;
     }
     let tape = x.tape();
+    // 層 A0: backend に形だけで聞く。値の実体化・連続化・ホスト読み出しより前に行う。
+    if !tape.ops().supports_conv1d_relu_add_max_forward(
+        &x.shape(),
+        &w.shape(),
+        b.map(Var::shape).as_deref(),
+        &mask.shape(),
+        padding,
+    ) {
+        bump_eager("backend_query_false");
+        return eager(x, w, b, mask, padding, stride, dilation, groups);
+    }
     let (xv, wv, bv, mv) = {
         let nodes = tape.nodes.borrow();
         let ops = tape.ops();

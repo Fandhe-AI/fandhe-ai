@@ -4976,6 +4976,24 @@ pub trait BackendOps {
         ))
     }
 
+    /// [`Self::conv1d_relu_add_max_forward`] が、この形・padding で `Unsupported`／`ShapeMismatch` を返さず
+    /// 実行できるかを、値に触れず形だけで答える。入口はホストへ読み出す前にこれを聞き、`false` なら
+    /// 通常の合成へ進む。
+    /// - 値に依存する条件（非有限など）は含めない（入口の `precheck` と順伝播が扱う）
+    /// - `b_shape` は bias の形（無ければ `None`）。判定できない形（桁あふれ等）は `false`
+    /// - 既定は `false`（融合核を持たない backend）。`true` を返す backend は、順伝播の形・装置の
+    ///   不適格判定と同じ関数でこれを答える（条件を 2 か所に持たない）
+    fn supports_conv1d_relu_add_max_forward(
+        &self,
+        _x_shape: &[usize],
+        _w_shape: &[usize],
+        _b_shape: Option<&[usize]>,
+        _mask_shape: &[usize],
+        _padding: usize,
+    ) -> bool {
+        false
+    }
+
     /// `conv1d → relu → マスク加算 → 時間軸 max` の順伝播を融合して実行する（等級 1）。
     /// - 前提: 呼び出し元が [`crate::conv_pool_ref::precheck`] を通している
     /// - 戻り値: 同じ backend の eager 合成と `to_bits` 一致する契約
@@ -6498,6 +6516,13 @@ mod tests {
     #[test]
     fn conv1d_relu_add_max_defaults_return_unsupported() {
         let ops = MockOps(Device::Cpu);
+        assert!(!ops.supports_conv1d_relu_add_max_forward(
+            &[2, 1, 3],
+            &[1, 1, 1],
+            None,
+            &[2, 1, 3],
+            0
+        ));
         let x = Tensor::new(vec![1.0; 6], &[2, 1, 3]).unwrap();
         let w = Tensor::new(vec![1.0], &[1, 1, 1]).unwrap();
         let mask = Tensor::new(vec![0.0; 6], &[2, 1, 3]).unwrap();

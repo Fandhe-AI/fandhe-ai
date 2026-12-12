@@ -186,6 +186,8 @@ pub(crate) enum FusedFwdMode {
     BadArg,
     /// `Ok` と同じ値で、pooled が有限でも `dense_bwd` を申告する。
     DenseFlag,
+    /// 形の問い合わせが `false`。順伝播が呼ばれたら `OtherErr` 相当で失敗する（呼ばれないことの検出用）。
+    QueryFalse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +236,17 @@ impl BackendOps for FusedPoolTestOps {
         TestOps.max(a, dim)
     }
 
+    fn supports_conv1d_relu_add_max_forward(
+        &self,
+        _x_shape: &[usize],
+        _w_shape: &[usize],
+        _b_shape: Option<&[usize]>,
+        _mask_shape: &[usize],
+        _padding: usize,
+    ) -> bool {
+        self.fwd != FusedFwdMode::QueryFalse
+    }
+
     fn conv1d_relu_add_max_forward(
         &self,
         x: &Tensor<f32>,
@@ -244,6 +257,11 @@ impl BackendOps for FusedPoolTestOps {
     ) -> Result<fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward, BackendError> {
         use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward;
         match self.fwd {
+            FusedFwdMode::QueryFalse => {
+                return Err(BackendError::KernelLaunchFailed(
+                    "test: fwd called after query=false".into(),
+                ));
+            }
             FusedFwdMode::Unsupported => {
                 return Err(BackendError::Unsupported("test: fwd unsupported".into()));
             }

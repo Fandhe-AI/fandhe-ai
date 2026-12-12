@@ -58,6 +58,39 @@ impl MetalConvPoolFused {
         })
     }
 
+    /// 実行時の条件（装置・切り替え・パイプラインの性質）。順伝播と形の問い合わせが共有する。
+    pub(crate) fn gate(&self, ctx: &MetalContext) -> FusedGate {
+        FusedGate {
+            apple7: ctx.caps().metal_apple7_supported,
+            simdgroup_enabled: crate::conv_simdgroup_runtime::enabled(),
+            resident_enabled: crate::conv_forward_resident_runtime::conv_forward_resident_enabled(),
+            simd_width: self.fwd.threadExecutionWidth(),
+            max_threads: self.fwd.maxTotalThreadsPerThreadgroup(),
+        }
+    }
+
+    /// 形・padding・実行時の条件で順伝播が不適格（`Unsupported`／`ShapeMismatch`）にならないか。
+    /// 判定は [`plan_fused_forward`] そのもの。
+    pub(crate) fn supports(
+        &self,
+        ctx: &MetalContext,
+        x_shape: &[usize],
+        w_shape: &[usize],
+        b_shape: Option<&[usize]>,
+        mask_shape: &[usize],
+        padding: usize,
+    ) -> bool {
+        plan_fused_forward(
+            x_shape,
+            w_shape,
+            b_shape,
+            mask_shape,
+            padding,
+            self.gate(ctx),
+        )
+        .is_ok()
+    }
+
     /// 順伝播。
     /// - 前提: 呼び出し元が `conv_pool_ref::precheck` を通している
     /// - エラー: 形・装置・切り替えの不適格は `Unsupported`／`ShapeMismatch`（確保より前に判定）。
@@ -71,20 +104,13 @@ impl MetalConvPoolFused {
         mask: &Tensor<f32>,
         padding: usize,
     ) -> Result<ConvPoolForward, BackendError> {
-        let gate = FusedGate {
-            apple7: ctx.caps().metal_apple7_supported,
-            simdgroup_enabled: crate::conv_simdgroup_runtime::enabled(),
-            resident_enabled: crate::conv_forward_resident_runtime::conv_forward_resident_enabled(),
-            simd_width: self.fwd.threadExecutionWidth(),
-            max_threads: self.fwd.maxTotalThreadsPerThreadgroup(),
-        };
         let plan = plan_fused_forward(
             x.shape(),
             w.shape(),
             b.map(Tensor::shape),
             mask.shape(),
             padding,
-            gate,
+            self.gate(ctx),
         )?;
         checked_bytes_for::<f32>(x.shape()).map_err(BackendError::ShapeMismatch)?;
         checked_bytes_for::<f32>(mask.shape()).map_err(BackendError::ShapeMismatch)?;

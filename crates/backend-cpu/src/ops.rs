@@ -869,6 +869,18 @@ impl BackendOps for CpuBackendOps {
             .map_err(BackendError::ShapeMismatch)
     }
 
+    /// 形の判定は順伝播と同じ `conv_pool_fused::supports_shapes`。
+    fn supports_conv1d_relu_add_max_forward(
+        &self,
+        x_shape: &[usize],
+        w_shape: &[usize],
+        b_shape: Option<&[usize]>,
+        mask_shape: &[usize],
+        padding: usize,
+    ) -> bool {
+        crate::conv_pool_fused::supports_shapes(x_shape, w_shape, b_shape, mask_shape, padding)
+    }
+
     /// 融合順伝播（等級 1）。eager と同じメソッドの合成で、委譲先は `conv_pool_fused::forward`。
     fn conv1d_relu_add_max_forward(
         &self,

@@ -300,10 +300,10 @@ fn full_cross_matrix() {
 
 #[test]
 fn eager_fallbacks_match_eager() {
-    // N=1 → batch_one
+    // N=1 → 形の問い合わせ（precheck の batch_one より前）で戻る
     let mut cs = mk(1, 2, 3, 7, 3, 1, 0).unwrap();
     cs.strided_x = false;
-    check_fallback(&cs, "batch_one");
+    check_fallback(&cs, "backend_query_false");
     // 全 pad の行 → all_pad_row
     let mut cs = mk(3, 2, 3, 7, 3, 1, 0).unwrap();
     cs.strided_x = false;
