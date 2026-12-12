@@ -173,7 +173,12 @@ pub fn precheck(a: &ConvPoolPrecheckArgs<'_>) -> Result<(), ConvPoolEagerReason>
     {
         return Err(R::AllPadRow);
     }
-    let finite = |t: &Tensor<f32>| values(t).iter().all(|v| v.is_finite());
+    // 塊の中は打ち切らずに畳み込む（自動ベクトル化が効く）。判定結果は要素ごとの `all` と同じ。
+    let finite = |t: &Tensor<f32>| {
+        values(t)
+            .chunks(1024)
+            .all(|c| c.iter().fold(true, |ok, v| ok & v.is_finite()))
+    };
     if !finite(a.x) || !finite(a.w) || a.b.is_some_and(|b| !finite(b)) {
         return Err(R::NonFiniteInput);
     }

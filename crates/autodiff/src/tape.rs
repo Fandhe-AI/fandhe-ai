@@ -592,6 +592,7 @@ pub(crate) enum Op {
     /// - 常に実体化済み（`push_eager`）。`mask` は勾配を持たない（入口が拒否する）
     /// - `arg`: `[N, O]` の first-match 時間位置。relu のゲートが閉じた lane は `-1`
     /// - `dense_bwd`: pooled に非有限がある、または backend が申告した（密な逆伝播〈層 B〉で eager と同じ VJP を再計算する合図）
+    /// - `x_packed`: `input` の値を行優先の連続バッファにしたもの。同じ `input` の融合ノードと逆伝播で共有する
     /// - checkpoint 非適格・create_graph 非対応（子テープで再生できる演算列を持たない）
     Conv1dReluAddMax {
         input: NodeId,
@@ -601,6 +602,7 @@ pub(crate) enum Op {
         padding: usize,
         arg: Tensor<i32>,
         dense_bwd: bool,
+        x_packed: Tensor<f32>,
     },
     /// `Var::reshape` が記録する view ノード（親 #1043「カーネル融合・autodiff 実行モデルの強化」）。出力 shape は
     /// `TapeNode.shape` に構造的に保持済みのため payload には持たない。

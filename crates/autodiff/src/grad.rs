@@ -1571,8 +1571,9 @@ pub(crate) fn vjp(
             padding,
             arg,
             dense_bwd,
+            x_packed,
         } => crate::conv_pool_fused::backward_contributions(
-            nodes, ops, upstream, input, weight, bias, mask, padding, &arg, dense_bwd,
+            nodes, ops, upstream, input, weight, bias, mask, padding, &arg, dense_bwd, &x_packed,
         )?,
         // `Var::conv2d`（im2col＋GEMM。イシュー #1764・設計 `docs/
         // conv-ops-design.md` §6）。forward の col は合成 backward の見込みのとき
