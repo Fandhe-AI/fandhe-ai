@@ -114,6 +114,8 @@ const RAYON_MARKER_FILE_ALLOWLIST: &[&str] = &[
     "conv_bwd_dx_fused.rs",
     // conv_pool_fused.rs: 融合 Op の疎な逆伝播。出力側（dW・db は o、dX は n）だけを分け、要素ごとの加算順は conv_pool_ref の逐次版と同一。
     "conv_pool_fused.rs",
+    // conv_pool_fused/sparse_bwd.rs: 同上の本体。出力側（dW は o の群、db は o、dX は n）だけを分け、要素ごとの加算順は参照核と同一。
+    "conv_pool_fused/sparse_bwd.rs",
     // grad_reduce.rs: conv dW・db の f64 縮約。出力要素（チャネル）側のみ分割し、要素ごとの加算順は逐次版と同一。
     "grad_reduce.rs",
     "huber.rs",
