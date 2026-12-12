@@ -262,6 +262,10 @@ fn rejects_invalid_arguments_without_pushing_nodes() {
     // T_out が桁あふれする padding。
     invalid(x.conv1d_relu_masked_max(&w, None, usize::MAX, None));
     invalid(x.conv1d_relu_masked_max(&w, None, usize::MAX / 2 + 1, None));
+    // 要素数は usize に収まるが、確保できない大きさ（上限の超過と、確保そのものの失敗）。
+    for shift in [60, 58] {
+        invalid(x.conv1d_relu_masked_max(&w, None, 1usize << shift, None));
+    }
     assert_eq!(t.len(), before, "ノードが積まれた");
 }
 
@@ -332,6 +336,21 @@ fn create_graph_is_rejected_for_fused_and_fallback() {
         );
         assert!(child.is_empty());
     }
+}
+
+/// 戻り値をそのまま起点にしても拒否する。
+#[test]
+fn create_graph_is_rejected_when_output_is_the_root() {
+    let tape = tape();
+    let child = Tape::new_with_ops(crate::test_support::test_ops());
+    let x = tape.var(&Tensor::new(vec![1.0, 2.0, 3.0], &[1, 1, 3]).unwrap());
+    let w = tape.var(&Tensor::new(vec![1.0], &[1, 1, 1]).unwrap());
+    let y = x.conv1d_relu_masked_max(&w, None, 0, None).unwrap();
+    let err = tape.backward_create_graph(&y, &child).unwrap_err();
+    assert!(
+        matches!(&err, AutodiffError::Backward(m) if m.contains("conv1d_relu_masked_max")),
+        "{err:?}"
+    );
 }
 
 #[test]

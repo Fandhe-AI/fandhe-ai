@@ -97,7 +97,7 @@ impl<'t> Var<'t> {
     ///
     /// - テープの異なる `Var` を渡したとき（`AutodiffError::TapeMismatch`）。
     /// - 入力・重み・bias・mask の形が合わないとき、`N`・`C`・`T`・`O`・`k` のどれかが 0 のとき、
-    ///   `T_out` が 1 以上にならないとき、有効な位置が 1 つもない行があるとき（`AutodiffError::InvalidArgument`）。
+    ///   `T_out` が 1 以上にならないとき、大きすぎて確保できないとき、有効な位置が 1 つもない行があるとき（`AutodiffError::InvalidArgument`）。
     ///
     /// いずれもノードを積む前に返す。
     ///
@@ -168,11 +168,28 @@ impl<'t> Var<'t> {
                     "T_out を求められない (T={t}, k={k}, padding={padding})"
                 ))
             })?;
-        let cells = n
-            .checked_mul(t_out)
-            .ok_or_else(|| bad("N * T_out が大きすぎる".into()))?;
-        let additive = match valid_mask {
-            None => vec![0.0f32; cells],
+        // conv の出力と窓展開が `f32` の確保上限に収まることを、確保より前に確かめる。
+        let fits = |dims: &[usize]| {
+            dims.iter()
+                .try_fold(size_of::<f32>(), |a, &d| a.checked_mul(d))
+                .is_some_and(|bytes| bytes <= isize::MAX as usize)
+        };
+        let too_large = || {
+            bad(format!(
+                "大きすぎて確保できない (input={xs:?}, weight={ws:?}, padding={padding})"
+            ))
+        };
+        if !fits(&[n, o, t_out]) || !fits(&[n, c, k, t_out]) {
+            return Err(too_large());
+        }
+        let cells = n * t_out;
+        let mut additive: Vec<f32> = Vec::new();
+        let mut reserve = || additive.try_reserve_exact(cells).map_err(|_| too_large());
+        match valid_mask {
+            None => {
+                reserve()?;
+                additive.resize(cells, 0.0);
+            }
             Some(m) => {
                 if m.shape() != [n, t_out] {
                     return Err(bad(format!(
@@ -184,11 +201,10 @@ impl<'t> Var<'t> {
                 if let Some(row) = host.chunks(t_out).position(|r| !r.contains(&true)) {
                     return Err(bad(format!("行 {row} に有効な位置がない")));
                 }
-                host.iter()
-                    .map(|&v| if v { 0.0 } else { PAD_FILL })
-                    .collect()
+                reserve()?;
+                additive.extend(host.iter().map(|&v| if v { 0.0 } else { PAD_FILL }));
             }
-        };
+        }
         let additive = Tensor::new(additive, &[n, 1, t_out]).map_err(AutodiffError::Shape)?;
         let mask = self.tape().var_no_grad(&additive);
         let out = conv1d_relu_add_max_core(self, weight, bias, &mask, padding, 1, 1, 1)?;
