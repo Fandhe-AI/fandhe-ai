@@ -1,0 +1,58 @@
+test fuse_count_grows_per_call_on_cpu ... ok
+test matches_composition_and_fuses_on_cpu ... ok
+test matches_composition_and_fuses_on_metal ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.33s
+test tests::parse_args_validates_fused_flags ... ok
+test tests::mask_forms_draw_same_random_numbers ... ok
+test tests::bits_diff_detects_differences ... ok
+test tests::mask_max_forward_matches ... ok
+test tests::public_step_loss_matches_off_and_on ... ok
+test tests::verify_fallback_expectation ... ok
+test tests::verify_fused_bits_equal_cpu ... ok
+test tests::fill_loss_matches_add_first_step ... ok
+test tests::fused_off_does_not_touch_fused_entry ... ok
+test tests::default_output_keys_are_unchanged ... ok
+test tests::verify_public_three_paths_bits_equal_cpu ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test backward_all_grads_is_single_round_trip ... ok
+test backward_direct_call_matches_reference_with_non_finite ... ok
+test backward_direct_call_with_no_hits_gives_positive_zero_dx ... ok
+test backward_dx_cancellation_matches_eager_bits ... ok
+test backward_rejects_bad_arg_and_single_batch ... ok
+test backward_special_upstream_matches_eager_bits ... ok
+test capability_query_agrees_with_forward_rejection ... ok
+test fused_forward_is_single_round_trip ... ok
+test fused_matches_eager_bits_c3_and_edges ... ok
+test fused_matches_eager_bits_special_values ... ok
+test ineligible_forms_fall_back_to_eager ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+test create_graph_is_rejected_on_cpu ... ok
+test matches_composition_and_fuses_on_cpu ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test query_agrees_with_forward_rejection ... ok
+test query_is_false_when_shape_arithmetic_overflows ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test eager_fallbacks_match_eager ... ok
+test full_cross_matrix ... ok
+test huge_padding_does_not_panic_and_matches_reference ... ok
+test interior_pad_is_not_skipped ... ok
+test large_matrix_matches_eager ... ok
+test mixed_batch_matches_composed ... ok
+test non_finite_upstream_or_pooled_is_consistent_with_eager ... ok
+test one_pass_errors_match_composed ... ok
+test one_pass_kc_splits_match_composed ... ok
+test one_pass_matches_composed_small_and_large ... ok
+test one_pass_non_finite_inputs_match_composed ... ok
+test one_pass_sme_matches_composed ... ok
+test one_pass_thread_count_does_not_change_bits ... ok
+test parallel_kernel_empty_shapes_match_reference ... ok
+test parallel_kernel_errors_match_reference ... ok
+test parallel_kernel_huge_o_group_matches_reference ... ok
+test parallel_kernel_matches_reference ... ok
+test small_matrix_matches_eager ... ok
+test thread_count_and_determinism_mode_do_not_change_bits ... ok
+test trailing_pad_large_values_match_composed ... ok
+test trailing_pad_non_finite_matches_composed ... ok
+test trailing_pad_skip_matches_composed ... ok
+test trailing_pad_thread_count_does_not_change_bits ... ok
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.28s

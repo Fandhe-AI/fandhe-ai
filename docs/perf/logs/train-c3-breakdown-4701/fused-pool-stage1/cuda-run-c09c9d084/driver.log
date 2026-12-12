@@ -1,0 +1,25 @@
+2026-12-12T07:43:45Z lock acquired
+2026-12-12T07:44:09Z test facade_cuda rc=0
+2026-12-12T07:44:23Z verify cuda rc=0
+2026-12-12T07:46:04Z start r1 off try=0
+2026-12-12T07:46:08Z done r1 off
+2026-12-12T07:46:08Z start r1 public try=0
+2026-12-12T07:46:12Z done r1 public
+2026-12-12T07:46:12Z start r2 public try=0
+2026-12-12T07:46:17Z done r2 public
+2026-12-12T07:46:17Z start r2 off try=0
+2026-12-12T07:46:21Z done r2 off
+2026-12-12T07:46:21Z start r3 off try=0
+2026-12-12T07:46:26Z done r3 off
+2026-12-12T07:46:26Z start r3 public try=0
+2026-12-12T07:46:30Z done r3 public
+2026-12-12T07:46:30Z start r4 public try=0
+2026-12-12T07:46:35Z done r4 public
+2026-12-12T07:46:35Z start r4 off try=0
+2026-12-12T07:46:39Z done r4 off
+2026-12-12T07:46:39Z start r5 off try=0
+2026-12-12T07:46:43Z done r5 off
+2026-12-12T07:46:43Z start r5 public try=0
+2026-12-12T07:46:48Z done r5 public
+2026-12-12T07:46:48Z ALL DONE
+2026-12-12T07:46:48Z lock released

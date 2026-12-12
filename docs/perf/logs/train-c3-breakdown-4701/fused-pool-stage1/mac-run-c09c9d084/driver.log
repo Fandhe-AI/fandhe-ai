@@ -1,0 +1,110 @@
+2026-12-12T07:43:42Z lock acquired
+2026-12-12T07:44:13Z test cpu_parity rc=0
+2026-12-12T07:44:15Z test metal_parity rc=0
+2026-12-12T07:44:45Z test facade_metal rc=0
+2026-12-12T07:44:47Z test example rc=0
+2026-12-12T07:44:51Z verify cpu rc=0
+2026-12-12T07:44:55Z verify metal rc=0
+2026-12-12T07:44:59Z verify metal124 rc=0
+2026-12-12T07:46:10Z start cpu r1 off try=0
+2026-12-12T07:46:42Z done cpu r1 off
+2026-12-12T07:47:12Z start cpu r1 on try=0
+2026-12-12T07:47:42Z done cpu r1 on
+2026-12-12T07:48:12Z start cpu r1 public try=0
+2026-12-12T07:48:43Z done cpu r1 public
+2026-12-12T07:49:13Z start cpu r1 ctrl try=0
+2026-12-12T07:49:45Z done cpu r1 ctrl
+2026-12-12T07:50:16Z start cpu r2 ctrl try=0
+2026-12-12T07:50:48Z done cpu r2 ctrl
+2026-12-12T07:51:18Z start cpu r2 public try=0
+2026-12-12T07:51:48Z done cpu r2 public
+2026-12-12T07:52:18Z start cpu r2 on try=0
+2026-12-12T07:52:49Z done cpu r2 on
+2026-12-12T07:53:19Z start cpu r2 off try=0
+2026-12-12T07:53:51Z done cpu r2 off
+2026-12-12T07:54:21Z start cpu r3 off try=0
+2026-12-12T07:54:53Z done cpu r3 off
+2026-12-12T07:55:23Z start cpu r3 on try=0
+2026-12-12T07:55:54Z done cpu r3 on
+2026-12-12T07:56:24Z start cpu r3 public try=0
+2026-12-12T07:56:55Z done cpu r3 public
+2026-12-12T07:57:25Z start cpu r3 ctrl try=0
+2026-12-12T07:57:57Z done cpu r3 ctrl
+2026-12-12T07:58:27Z start cpu r4 ctrl try=0
+2026-12-12T07:58:59Z done cpu r4 ctrl
+2026-12-12T07:59:29Z start cpu r4 public try=0
+2026-12-12T08:00:00Z done cpu r4 public
+2026-12-12T08:00:30Z start cpu r4 on try=0
+2026-12-12T08:01:00Z done cpu r4 on
+2026-12-12T08:01:30Z start cpu r4 off try=0
+2026-12-12T08:02:02Z done cpu r4 off
+2026-12-12T08:02:33Z start cpu r5 off try=0
+2026-12-12T08:03:05Z done cpu r5 off
+2026-12-12T08:03:35Z start cpu r5 on try=0
+2026-12-12T08:04:05Z done cpu r5 on
+2026-12-12T08:04:35Z start cpu r5 public try=0
+2026-12-12T08:05:06Z done cpu r5 public
+2026-12-12T08:05:36Z start cpu r5 ctrl try=0
+2026-12-12T08:06:08Z done cpu r5 ctrl
+2026-12-12T08:06:38Z start metal r1 off try=0
+2026-12-12T08:07:10Z done metal r1 off
+2026-12-12T08:07:40Z start metal r1 on try=0
+2026-12-12T08:08:11Z done metal r1 on
+2026-12-12T08:08:42Z start metal r1 public try=0
+2026-12-12T08:09:13Z done metal r1 public
+2026-12-12T08:09:43Z start metal r1 ctrl try=0
+2026-12-12T08:10:15Z done metal r1 ctrl
+2026-12-12T08:10:45Z start metal r2 ctrl try=0
+2026-12-12T08:11:17Z done metal r2 ctrl
+2026-12-12T08:11:47Z start metal r2 public try=0
+2026-12-12T08:12:18Z done metal r2 public
+2026-12-12T08:12:48Z start metal r2 on try=0
+2026-12-12T08:13:20Z done metal r2 on
+2026-12-12T08:13:50Z start metal r2 off try=0
+2026-12-12T08:14:22Z done metal r2 off
+2026-12-12T08:14:52Z start metal r3 off try=0
+2026-12-12T08:15:23Z done metal r3 off
+2026-12-12T08:15:54Z start metal r3 on try=0
+2026-12-12T08:16:25Z done metal r3 on
+2026-12-12T08:16:55Z start metal r3 public try=0
+2026-12-12T08:17:27Z done metal r3 public
+2026-12-12T08:17:57Z start metal r3 ctrl try=0
+2026-12-12T08:18:28Z done metal r3 ctrl
+2026-12-12T08:18:59Z start metal r4 ctrl try=0
+2026-12-12T08:19:30Z done metal r4 ctrl
+2026-12-12T08:20:00Z start metal r4 public try=0
+2026-12-12T08:20:32Z done metal r4 public
+2026-12-12T08:21:02Z start metal r4 on try=0
+2026-12-12T08:21:33Z done metal r4 on
+2026-12-12T08:22:04Z start metal r4 off try=0
+2026-12-12T08:22:35Z done metal r4 off
+2026-12-12T08:23:05Z start metal r5 off try=0
+2026-12-12T08:23:37Z done metal r5 off
+2026-12-12T08:24:07Z start metal r5 on try=0
+2026-12-12T08:24:39Z done metal r5 on
+2026-12-12T08:25:09Z start metal r5 public try=0
+2026-12-12T08:25:40Z done metal r5 public
+2026-12-12T08:26:10Z start metal r5 ctrl try=0
+2026-12-12T08:26:42Z done metal r5 ctrl
+2026-12-12T08:27:12Z start metal124 r1 off try=0
+2026-12-12T08:27:44Z done metal124 r1 off
+2026-12-12T08:28:14Z start metal124 r1 public try=0
+2026-12-12T08:28:46Z done metal124 r1 public
+2026-12-12T08:29:16Z start metal124 r2 public try=0
+2026-12-12T08:29:48Z done metal124 r2 public
+2026-12-12T08:30:18Z start metal124 r2 off try=0
+2026-12-12T08:30:50Z done metal124 r2 off
+2026-12-12T08:31:20Z start metal124 r3 off try=0
+2026-12-12T08:31:52Z done metal124 r3 off
+2026-12-12T08:32:22Z start metal124 r3 public try=0
+2026-12-12T08:32:54Z done metal124 r3 public
+2026-12-12T08:33:24Z start metal124 r4 public try=0
+2026-12-12T08:33:56Z done metal124 r4 public
+2026-12-12T08:34:26Z start metal124 r4 off try=0
+2026-12-12T08:34:58Z done metal124 r4 off
+2026-12-12T08:35:28Z start metal124 r5 off try=0
+2026-12-12T08:36:00Z done metal124 r5 off
+2026-12-12T08:36:30Z start metal124 r5 public try=0
+2026-12-12T08:37:02Z done metal124 r5 public
+2026-12-12T08:37:02Z ALL DONE
+2026-12-12T08:37:02Z lock released

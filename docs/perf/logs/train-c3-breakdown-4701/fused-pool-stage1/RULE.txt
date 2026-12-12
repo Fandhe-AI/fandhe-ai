@@ -47,3 +47,13 @@ tolerance・baseline・ガードレール閾値は変えない。推定・合成
   範囲の取り方は段 0 の S_pair（2 経路の全 round の範囲の大きい方）と同じ。意味も許す幅も変えていない。
 
 実施記録（測定後に追記する）:
+- 2026-12-12（#5130）: revision c09c9d084（main。PR #5134〜#5136 の後）・対照 d349bf233。driver・コマンドは mac-run-c09c9d084/driver.sh・cuda-run-c09c9d084/driver.sh、集計は judge.py（出力は judge.txt）。
+  Metal で融合できない形は出力チャネル 124（`--channels 124`。3 枝とも対象外）。
+  ハード条件は全行で成立。ゲートの発火・取り直しは 0。
+  正しさ: 合格（不一致 0。CPU・Metal・Metal 124・CUDA）
+  融合の発火: 合格（CPU・Metal とも 3 回/step・戻り 0）
+  CPU: 合格（公開メソッド − 段 0 の入口 = +25.8 µs、S_pair 51.7）
+  Metal: 合格（+3.6 µs、S_pair 71.8）
+  CUDA: 合格（公開メソッド − 通常の合成 = +485.0 µs、S_pair 7489.2。ばらつきが大きく、小さな遅れの有無は分からない）
+  Metal で融合できない形: 合格（+32.5 µs、S_pair 92.1）
+  数値の表は docs/perf/train-c3-step-breakdown.md §30。
