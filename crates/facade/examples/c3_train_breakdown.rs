@@ -15,19 +15,26 @@
 //!
 //! 使い方: `cargo run --release -p fandhe-ai --example c3_train_breakdown -- \
 //!   --device cpu|cuda|metal --layer 0|a|b|d --seq-len 128 --steps 70 --warmup 10 \
-//!   [--mask-mode add|fill] [--fused-pool on|off] [--verify-fused N] --out <jsonl>`
+//!   [--mask-mode add|fill] [--fused-pool off|on|public] [--channels N] \
+//!   [--verify-fused N [--verify-expect fused|fallback]] --out <jsonl>`
 //!
 //! `--mask-mode`（既定 add）: 詰め物の書き方。add は `relu + mask → max`、fill は
 //! `masked_fill(pad, -1e9) → amax`。出力の全行に `mask_mode` を載せる。
 //!
 //! `--fused-pool`（既定 off）: on は 3 枝の「conv1d → relu → マスク加算 → 時間方向 max」を
-//! 内部の融合入口で計算する（add 専用・層 B とは併用不可）。`kind:"step"` 行に融合入口の
+//! 内部の融合入口で計算する。public は公開メソッド `Var::conv1d_relu_masked_max` に bool の
+//! 有効マスクを渡す（どちらも add 専用・層 B とは併用不可）。`kind:"step"` 行に融合入口の
 //! 発火・eager へ戻した回数・逆伝播の経路別回数（`fused_*` キー）を載せる。
+//! マスクの作成は 3 経路とも計測区間の内側（`data_prep`）。public の bool マスクもそこで作る。
+//!
+//! `--channels N`（既定 128）: conv の出力チャネル数。既定以外のときだけ出力へ `channels` を載せる。
 //!
 //! `--verify-fused N`: N step のあいだ各 step で融合と eager を同じ params・バッチ・dropout
 //! シードで回し、loss・勾配 9 個・更新後 params 9 個を `to_bits` で比べる（軌跡は eager 側）。
-//! `--steps`・`--warmup`・`--fused-pool` は使わず、fill・層 a/b/d とは併用しない。
-//! 集計行 `kind:"verify_fused"` を書いた後、不一致、または発火が 3 回/step に届かないとき非 0 で終わる。
+//! `--fused-pool public` のときは on・public の 2 経路を eager と比べる。
+//! `--steps`・`--warmup` は使わず、fill・層 a/b/d とは併用しない。
+//! `--verify-expect`（既定 fused）: fused は発火 3 回/step・戻り 0、fallback は発火 0・戻り 3 回/step。
+//! 集計行 `kind:"verify_fused"` を書いた後、不一致、または期待に届かないとき非 0 で終わる。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -46,7 +53,7 @@ type Err = Box<dyn std::error::Error>;
 const BATCH: usize = 64;
 const VOCAB: usize = 257;
 const EMB: usize = 64;
-const CH: usize = 128;
+const DEFAULT_CH: usize = 128;
 const KERNELS: [usize; 3] = [3, 5, 7];
 const CLASSES: usize = 9;
 const DROPOUT: f32 = 0.3;
@@ -72,6 +79,67 @@ impl MaskMode {
             _ => Err(format!("未知の --mask-mode {s}（add|fill）").into()),
         }
     }
+}
+
+/// 3 枝の計算経路。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FusedPool {
+    /// 通常の合成（conv1d → relu → add → max）。
+    Off,
+    /// 内部の融合入口。
+    On,
+    /// 公開メソッド。bool の有効マスクを渡す。
+    Public,
+}
+impl FusedPool {
+    fn as_str(self) -> &'static str {
+        match self {
+            FusedPool::Off => "off",
+            FusedPool::On => "on",
+            FusedPool::Public => "public",
+        }
+    }
+    fn parse(s: &str) -> Result<Self, Err> {
+        match s {
+            "off" => Ok(FusedPool::Off),
+            "on" => Ok(FusedPool::On),
+            "public" => Ok(FusedPool::Public),
+            _ => Err(format!("未知の --fused-pool {s}（off|on|public）").into()),
+        }
+    }
+}
+
+/// `--verify-fused` が期待する融合の結果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Expect {
+    /// 発火 3 回/step・戻り 0。
+    Fused,
+    /// 発火 0・戻り 3 回/step。
+    Fallback,
+}
+impl Expect {
+    fn parse(s: &str) -> Result<Self, Err> {
+        match s {
+            "fused" => Ok(Expect::Fused),
+            "fallback" => Ok(Expect::Fallback),
+            _ => Err(format!("未知の --verify-expect {s}（fused|fallback）").into()),
+        }
+    }
+    fn holds(self, s: &ConvPoolFusedStats) -> bool {
+        let back: u64 = s.fwd_eager.values().sum();
+        let k = KERNELS.len() as u64;
+        match self {
+            Expect::Fused => s.fwd_fused == k && back == 0,
+            Expect::Fallback => s.fwd_fused == 0 && back == k,
+        }
+    }
+}
+
+/// マスクの形。Add は加算マスク `[B, 1, T]`（0 か `PAD_NEG`）、Valid は bool `[B, T]`（true = 有効）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaskForm {
+    Add,
+    Valid,
 }
 
 /// `mask_max` に渡すマスク。
@@ -124,45 +192,68 @@ fn uniform(rng: &mut Rng, shape: &[usize], bound: f32) -> Result<Tensor<f32>, Er
 }
 
 /// C3 の全パラメータ。順序: emb, (conv w, conv b) x3, fc w, fc b。
-fn init_params(seed: u64) -> Result<Vec<Tensor<f32>>, Err> {
+fn init_params(seed: u64, ch: usize) -> Result<Vec<Tensor<f32>>, Err> {
     let mut rng = Rng(seed);
     let mut p = vec![uniform(&mut rng, &[VOCAB, EMB], 0.1)?];
     for k in KERNELS {
         let bound = 1.0 / ((EMB * k) as f32).sqrt();
-        p.push(uniform(&mut rng, &[CH, EMB, k], bound)?);
-        p.push(uniform(&mut rng, &[CH], bound)?);
+        p.push(uniform(&mut rng, &[ch, EMB, k], bound)?);
+        p.push(uniform(&mut rng, &[ch], bound)?);
     }
-    let fb = 1.0 / ((CH * 3) as f32).sqrt();
-    p.push(uniform(&mut rng, &[CH * 3, CLASSES], fb)?);
+    let fb = 1.0 / ((ch * 3) as f32).sqrt();
+    p.push(uniform(&mut rng, &[ch * 3, CLASSES], fb)?);
     p.push(uniform(&mut rng, &[CLASSES], fb)?);
     Ok(p)
 }
 
 struct Batch {
     ids: Tensor<i32>,
-    mask: Tensor<f32>,
+    /// `MaskForm::Add` のときだけ。
+    mask: Option<Tensor<f32>>,
+    /// `MaskForm::Valid` のときだけ。
+    valid: Option<Tensor<bool>>,
     targets: Tensor<i32>,
 }
 
-/// バイト id（1..=256、詰め物 0）の `[B, T]`、詰め物マスク `[B, 1, T]`、ラベル `[B]` を作る。
-fn make_batch(rng: &mut Rng, t: usize) -> Result<Batch, Err> {
+impl Batch {
+    fn add_mask(&self) -> Result<&Tensor<f32>, Err> {
+        self.mask.as_ref().ok_or("加算マスクがない".into())
+    }
+}
+
+/// バイト id（1..=256、詰め物 0）の `[B, T]`、`form` の形の詰め物マスク、ラベル `[B]` を作る。
+/// 乱数の消費は `form` によらない。
+fn make_batch(rng: &mut Rng, t: usize, form: MaskForm) -> Result<Batch, Err> {
     let mut ids = vec![0i32; BATCH * t];
-    let mut mask = vec![0f32; BATCH * t];
+    let add = form == MaskForm::Add;
+    let mut mask = vec![0f32; if add { BATCH * t } else { 0 }];
+    let mut valid = vec![true; if add { 0 } else { BATCH * t }];
     let mut targets = vec![0i32; BATCH];
     for b in 0..BATCH {
         let len = t / 4 + rng.below(t - t / 4 + 1);
         for j in 0..t {
             if j < len {
                 ids[b * t + j] = 1 + rng.below(256) as i32;
-            } else {
+            } else if add {
                 mask[b * t + j] = PAD_NEG;
+            } else {
+                valid[b * t + j] = false;
             }
         }
         targets[b] = rng.below(CLASSES) as i32;
     }
     Ok(Batch {
         ids: Tensor::from_slice(&ids, &[BATCH, t])?,
-        mask: Tensor::from_slice(&mask, &[BATCH, 1, t])?,
+        mask: if add {
+            Some(Tensor::from_slice(&mask, &[BATCH, 1, t])?)
+        } else {
+            None
+        },
+        valid: if add {
+            None
+        } else {
+            Some(Tensor::from_slice(&valid, &[BATCH, t])?)
+        },
         targets: Tensor::from_slice(&targets, &[BATCH])?,
     })
 }
@@ -228,8 +319,8 @@ struct StepCfg {
     prof_on: bool,
     bd_on: bool,
     mask_mode: MaskMode,
-    /// 3 枝を融合入口で計算する（add 専用）。
-    fused_pool: bool,
+    /// 3 枝の計算経路（On・Public は add 専用）。
+    fused_pool: FusedPool,
     /// 勾配と更新後 params を結果へ複製する（照合用）。
     capture: bool,
 }
@@ -254,9 +345,14 @@ fn train_step(
     let t_start = Instant::now();
 
     prof.start();
-    let batch = make_batch(rng, t)?;
+    let form = if fused_pool == FusedPool::Public {
+        MaskForm::Valid
+    } else {
+        MaskForm::Add
+    };
+    let batch = make_batch(rng, t, form)?;
     let pad = match mask_mode {
-        MaskMode::Fill => Some(pad_mask(&batch.mask)?),
+        MaskMode::Fill => Some(pad_mask(batch.add_mask()?)?),
         MaskMode::Add => None,
     };
     prof.end("data_prep", None);
@@ -267,7 +363,7 @@ fn train_step(
 
     prof.start();
     let leaves: Vec<Var<'_>> = params.iter().map(|p| tape.var(p)).collect();
-    let mask = tape.var_no_grad(&batch.mask);
+    let mask = batch.mask.as_ref().map(|m| tape.var_no_grad(m));
     prof.end("leaf_upload", leaves.last());
 
     let emb = leaves[0].embedding(&batch.ids, Some(0))?;
@@ -276,17 +372,20 @@ fn train_step(
 
     let mut pooled = Vec::new();
     for (i, k) in KERNELS.iter().enumerate() {
-        if fused_pool {
+        if fused_pool != FusedPool::Off {
             if pad.is_some() {
                 return Err("融合 Op は加算マスク専用".into());
             }
-            let mx = fandhe_ai_autodiff::conv_pool_fused::__conv1d_relu_add_max(
-                &x,
-                &leaves[1 + 2 * i],
-                Some(&leaves[2 + 2 * i]),
-                &mask,
-                k / 2,
-            )?;
+            let (w, b) = (&leaves[1 + 2 * i], Some(&leaves[2 + 2 * i]));
+            let mx = match (fused_pool, &mask) {
+                (FusedPool::Public, _) => {
+                    x.conv1d_relu_masked_max(w, b, k / 2, batch.valid.as_ref())?
+                }
+                (_, Some(m)) => {
+                    fandhe_ai_autodiff::conv_pool_fused::__conv1d_relu_add_max(&x, w, b, m, k / 2)?
+                }
+                _ => return Err("加算マスクがない".into()),
+            };
             prof.end("fwd_conv_relu_mask_max_fused", Some(&mx));
             pooled.push(mx);
             continue;
@@ -294,9 +393,10 @@ fn train_step(
         let c = x.conv1d(&leaves[1 + 2 * i], Some(&leaves[2 + 2 * i]), 1, k / 2, 1, 1)?;
         prof.end(conv_name(i), Some(&c));
         let r = c.relu();
-        let arg = match &pad {
-            Some(p) => MaskArg::Fill(p),
-            None => MaskArg::Add(&mask),
+        let arg = match (&pad, &mask) {
+            (Some(p), _) => MaskArg::Fill(p),
+            (None, Some(m)) => MaskArg::Add(m),
+            _ => return Err("加算マスクがない".into()),
         };
         let mx = mask_max(&r, arg)?;
         prof.end("fwd_relu_mask_max", Some(&mx));
@@ -407,8 +507,10 @@ struct Args {
     warmup: usize,
     out: String,
     mask_mode: MaskMode,
-    fused_pool: bool,
+    fused_pool: FusedPool,
     verify_fused: Option<usize>,
+    verify_expect: Option<Expect>,
+    channels: usize,
 }
 
 fn parse_args() -> Result<Args, Err> {
@@ -424,8 +526,10 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
         warmup: 10,
         out: String::new(),
         mask_mode: MaskMode::Add,
-        fused_pool: false,
+        fused_pool: FusedPool::Off,
         verify_fused: None,
+        verify_expect: None,
+        channels: DEFAULT_CH,
     };
     while let Some(k) = it.next() {
         let v = it.next().ok_or("引数の値がない")?;
@@ -437,11 +541,12 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
             "--warmup" => a.warmup = v.parse()?,
             "--out" => a.out = v,
             "--mask-mode" => a.mask_mode = MaskMode::parse(&v)?,
-            "--fused-pool" => {
-                a.fused_pool = match v.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err(format!("未知の --fused-pool {v}（on|off）").into()),
+            "--fused-pool" => a.fused_pool = FusedPool::parse(&v)?,
+            "--verify-expect" => a.verify_expect = Some(Expect::parse(&v)?),
+            "--channels" => {
+                a.channels = v.parse()?;
+                if a.channels == 0 {
+                    return Err("--channels は 1 以上".into());
                 }
             }
             "--verify-fused" => {
@@ -457,11 +562,15 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
     if a.out.is_empty() {
         return Err("--out が必要".into());
     }
-    if a.mask_mode == MaskMode::Fill && (a.fused_pool || a.verify_fused.is_some()) {
+    if a.mask_mode == MaskMode::Fill && (a.fused_pool != FusedPool::Off || a.verify_fused.is_some())
+    {
         return Err("融合 Op は --mask-mode add 専用".into());
     }
-    if a.fused_pool && a.layer == "b" {
-        return Err("--fused-pool on は --layer b と併用できない".into());
+    if a.fused_pool != FusedPool::Off && a.layer == "b" {
+        return Err("--fused-pool on|public は --layer b と併用できない".into());
+    }
+    if a.verify_expect.is_some() && a.verify_fused.is_none() {
+        return Err("--verify-expect は --verify-fused と併用する".into());
     }
     if a.verify_fused.is_some() && a.layer != "0" {
         return Err("--verify-fused は --layer 0 専用".into());
@@ -525,20 +634,22 @@ fn layer_b(
     w: &mut dyn Write,
     device: &str,
     mode: MaskMode,
+    ch: usize,
 ) -> Result<(), Err> {
     let mut rng = Rng(7);
+    let chj = channels_json(ch);
     let reps = 30;
     let mut emit = |name: &str, r: (f64, f64)| -> Result<(), Err> {
         writeln!(
             w,
-            "{{\"kind\":\"op\",\"device\":\"{device}\",\"seq_len\":{t},\"op\":\"{name}\",\"fwd_us\":{:.1},\"bwd_us\":{:.1},\"mask_mode\":\"{}\",\"fused_pool\":\"off\"}}",
+            "{{\"kind\":\"op\",\"device\":\"{device}\",\"seq_len\":{t},\"op\":\"{name}\",\"fwd_us\":{:.1},\"bwd_us\":{:.1},\"mask_mode\":\"{}\",\"fused_pool\":\"off\"{chj}}}",
             r.0,
             r.1,
             mode.as_str()
         )?;
         Ok(())
     };
-    let ids = make_batch(&mut rng, t)?.ids;
+    let ids = make_batch(&mut rng, t, MaskForm::Add)?.ids;
     let emb_w = uniform(&mut rng, &[VOCAB, EMB], 0.1)?;
     emit(
         "embedding",
@@ -550,8 +661,8 @@ fn layer_b(
     )?;
     let x = uniform(&mut rng, &[BATCH, EMB, t], 1.0)?;
     for k in KERNELS {
-        let cw = uniform(&mut rng, &[CH, EMB, k], 0.1)?;
-        let cb = uniform(&mut rng, &[CH], 0.1)?;
+        let cw = uniform(&mut rng, &[ch, EMB, k], 0.1)?;
+        let cb = uniform(&mut rng, &[ch], 0.1)?;
         let name = format!("conv1d_k{k}");
         emit(
             &name,
@@ -562,8 +673,10 @@ fn layer_b(
             })?,
         )?;
     }
-    let c = uniform(&mut rng, &[BATCH, CH, t], 1.0)?;
-    let mk = make_batch(&mut rng, t)?.mask;
+    let c = uniform(&mut rng, &[BATCH, ch, t], 1.0)?;
+    let mk = make_batch(&mut rng, t, MaskForm::Add)?
+        .mask
+        .ok_or("加算マスクがない")?;
     let pad = match mode {
         MaskMode::Fill => Some(pad_mask(&mk)?),
         MaskMode::Add => None,
@@ -582,7 +695,7 @@ fn layer_b(
             Ok((vec![cv], o))
         })?,
     )?;
-    let p = uniform(&mut rng, &[BATCH, CH], 1.0)?;
+    let p = uniform(&mut rng, &[BATCH, ch], 1.0)?;
     emit(
         "cat3",
         bench_op(mk_tape, reps, |tp| {
@@ -591,8 +704,8 @@ fn layer_b(
             Ok((vec![a, b, c], o))
         })?,
     )?;
-    let f = uniform(&mut rng, &[BATCH, CH * 3], 1.0)?;
-    let fw = uniform(&mut rng, &[CH * 3, CLASSES], 0.1)?;
+    let f = uniform(&mut rng, &[BATCH, ch * 3], 1.0)?;
+    let fw = uniform(&mut rng, &[ch * 3, CLASSES], 0.1)?;
     let fb = uniform(&mut rng, &[CLASSES], 0.1)?;
     emit(
         "linear",
@@ -605,8 +718,13 @@ fn layer_b(
     Ok(())
 }
 
-fn on_off(b: bool) -> &'static str {
-    if b { "on" } else { "off" }
+/// 既定以外のチャネル数だけ出力へ載せる（先頭にカンマ）。
+fn channels_json(ch: usize) -> String {
+    if ch == DEFAULT_CH {
+        String::new()
+    } else {
+        format!(",\"channels\":{ch}")
+    }
 }
 
 fn make_opt() -> Result<AdamW, Err> {
@@ -644,11 +762,11 @@ impl FusedAgg {
         }
     }
     /// `step` 行へ足すキー（先頭にカンマ）。
-    fn json(&self, fused_pool: bool) -> String {
+    fn json(&self, fused_pool: FusedPool) -> String {
         let t = &self.total;
         format!(
             ",\"fused_pool\":\"{}\",\"fused_fwd_total\":{},\"fused_fwd_per_step_min\":{},\"fused_fwd_per_step_max\":{},\"fused_fwd_eager_total\":{},\"fused_fwd_eager\":{},\"fused_bwd_sparse_backend\":{},\"fused_bwd_sparse_ref\":{},\"fused_bwd_dense\":{}",
-            on_off(fused_pool),
+            fused_pool.as_str(),
             t.fwd_fused,
             self.fwd_min.unwrap_or(0),
             self.fwd_max,
@@ -711,8 +829,8 @@ fn bits_diff(a: &Tensor<f32>, b: &Tensor<f32>) -> Result<BitsDiff, Err> {
 
 const VERIFY_SEED_BASE: u64 = 1234;
 
-/// verify の 1 step ぶん。
-struct VerifyStep {
+/// eager との照合で、融合経路 1 つぶんの 1 step の結果。
+struct Cand {
     loss_equal: bool,
     grad_mismatch: Vec<usize>,
     param_mismatch: Vec<usize>,
@@ -721,32 +839,65 @@ struct VerifyStep {
     stats: ConvPoolFusedStats,
     loss_finite: bool,
 }
-impl VerifyStep {
+impl Cand {
     fn mismatches(&self) -> usize {
         usize::from(!self.loss_equal)
             + self.grad_mismatch.iter().sum::<usize>()
             + self.param_mismatch.iter().sum::<usize>()
     }
-    /// 3 枝すべてが融合 Op で積まれ、eager へ戻っていない。
-    fn fired_all(&self) -> bool {
-        self.stats.fwd_fused == KERNELS.len() as u64 && self.stats.fwd_eager.is_empty()
+}
+
+/// verify の 1 step ぶん。`on` は内部の融合入口、`public` は `--fused-pool public` のときだけ。
+struct VerifyStep {
+    on: Cand,
+    public: Option<Cand>,
+    /// eager 側が融合入口を通らなかった（診断カウンタが 0）。
+    plain_clean: bool,
+}
+impl VerifyStep {
+    fn cands(&self) -> impl Iterator<Item = &Cand> {
+        std::iter::once(&self.on).chain(self.public.as_ref())
+    }
+    fn mismatches(&self) -> usize {
+        self.cands().map(Cand::mismatches).sum()
+    }
+    /// すべての経路が期待どおり（融合する形は発火 3・戻り 0、しない形は発火 0・戻り 3）。
+    fn fired_all(&self, expect: Expect) -> bool {
+        self.plain_clean && self.cands().all(|c| expect.holds(&c.stats))
+    }
+    fn max_abs(&self) -> f64 {
+        self.cands().fold(0.0, |m, c| f64::max(m, c.max_abs))
+    }
+    fn max_ulp(&self) -> u64 {
+        self.cands().map(|c| c.max_ulp).max().unwrap_or(0)
+    }
+    fn finite(&self) -> bool {
+        self.cands().all(|c| c.loss_finite)
     }
 }
 
 struct VerifyReport {
     steps: Vec<VerifyStep>,
+    expect: Expect,
+    /// 集計で「融合入口」として数える経路。
+    public: bool,
 }
 impl VerifyReport {
     fn bits_equal(&self) -> bool {
         self.steps.iter().all(|s| s.mismatches() == 0)
     }
     fn k3_ok(&self) -> bool {
-        self.steps.iter().all(VerifyStep::fired_all)
+        self.steps.iter().all(|s| s.fired_all(self.expect))
     }
     fn agg(&self) -> FusedAgg {
         let mut a = FusedAgg::default();
         for s in &self.steps {
-            a.add(&s.stats);
+            let c = if self.public {
+                s.public.as_ref().unwrap_or(&s.on)
+            } else {
+                &s.on
+            };
+            a.add(&c.stats);
         }
         a
     }
@@ -771,111 +922,212 @@ fn compare_sets(a: &[Tensor<f32>], b: &[Tensor<f32>]) -> Result<(Vec<usize>, f64
     Ok((mm, abs, ulp))
 }
 
+/// 照合の入力（各 step の起点）。
+struct VerifyCtx<'a> {
+    mk_tape: &'a dyn Fn() -> Result<Tape, Err>,
+    t: usize,
+    seed: u64,
+}
+
+/// 起点の状態を複製して融合経路 `fp` を 1 step 回し、診断カウンタを添えて返す。
+fn run_cand_step(
+    ctx: &VerifyCtx<'_>,
+    fp: FusedPool,
+    params: &[Tensor<f32>],
+    opt: &AdamW,
+    rng: &Rng,
+) -> Result<(StepResult, Vec<Tensor<f32>>, ConvPoolFusedStats), Err> {
+    let (mut rng, mut params) = (rng.clone(), params.to_vec());
+    let mut shadow = make_opt()?;
+    if opt.step_count() > 0 {
+        shadow.load_state_dict(opt.state_dict()?)?;
+    }
+    let _ = __conv_pool_fused_stats_take();
+    fandhe_ai::manual_seed(ctx.seed);
+    let r = train_step(
+        ctx.mk_tape,
+        &mut params,
+        &mut shadow,
+        &mut rng,
+        verify_cfg(ctx.t, fp),
+    )?;
+    Ok((r, params, __conv_pool_fused_stats_take()))
+}
+
+fn verify_cfg(t: usize, fused_pool: FusedPool) -> StepCfg {
+    StepCfg {
+        t,
+        prof_on: false,
+        bd_on: false,
+        mask_mode: MaskMode::Add,
+        fused_pool,
+        capture: true,
+    }
+}
+
+/// 融合経路の結果 `rf`・更新後 `params_f` を eager 側 `re`・`params` と照合する。
+fn make_cand(
+    rf: &StepResult,
+    params_f: &[Tensor<f32>],
+    stats: ConvPoolFusedStats,
+    re: &StepResult,
+    params: &[Tensor<f32>],
+) -> Result<Cand, Err> {
+    let (grad_mm, a1, u1) = compare_sets(
+        rf.grads.as_deref().ok_or("grads なし")?,
+        re.grads.as_deref().ok_or("grads なし")?,
+    )?;
+    let (upd_mm, a2, u2) = compare_sets(
+        rf.updated_raw.as_deref().ok_or("updated なし")?,
+        re.updated_raw.as_deref().ok_or("updated なし")?,
+    )?;
+    let (par_mm, a3, u3) = compare_sets(params_f, params)?;
+    Ok(Cand {
+        loss_equal: rf.loss.to_bits() == re.loss.to_bits(),
+        grad_mismatch: grad_mm,
+        param_mismatch: upd_mm.iter().zip(&par_mm).map(|(a, b)| a + b).collect(),
+        max_abs: a1.max(a2).max(a3),
+        max_ulp: u1.max(u2).max(u3),
+        stats,
+        loss_finite: rf.loss.is_finite() && re.loss.is_finite(),
+    })
+}
+
+/// 経路ごとの JSON キー（先頭にカンマ）。`pre` は鍵の接頭辞。
+fn cand_json(pre: &str, c: &Cand, loss_fused: f32, loss_eager: f32) -> String {
+    format!(
+        ",\"{pre}loss_bits_equal\":{},\"{pre}loss_fused_bits\":\"{:08x}\",\"{pre}loss_eager_bits\":\"{:08x}\",\"{pre}grad_mismatch\":{},\"{pre}param_mismatch\":{},\"{pre}max_abs_diff\":{},\"{pre}max_ulp_diff\":{},\"{pre}fwd_fused\":{},\"{pre}fwd_eager\":{},\"{pre}bwd_sparse_backend\":{},\"{pre}bwd_sparse_ref\":{},\"{pre}bwd_dense\":{}",
+        c.loss_equal,
+        loss_fused.to_bits(),
+        loss_eager.to_bits(),
+        usize_arr(&c.grad_mismatch),
+        usize_arr(&c.param_mismatch),
+        json_f64(c.max_abs),
+        c.max_ulp,
+        c.stats.fwd_fused,
+        map_json(&c.stats.fwd_eager),
+        c.stats.bwd_sparse_backend,
+        c.stats.bwd_sparse_ref,
+        map_json(&c.stats.bwd_dense),
+    )
+}
+
 /// 各 step で融合と eager を同じ状態・シードで回して `to_bits` で照合し、JSONL を書く。
-/// 軌跡は eager 側で進める。
+/// 軌跡は eager 側で進める。`public` のときは内部入口と公開メソッドの両方を eager と照合する。
 fn run_verify_core(
     mk_tape: &dyn Fn() -> Result<Tape, Err>,
     n: usize,
     t: usize,
     device: &str,
+    opts: VerifyOpts,
     w: &mut dyn Write,
 ) -> Result<VerifyReport, Err> {
-    let mut params = init_params(42)?;
+    let VerifyOpts {
+        public,
+        expect,
+        channels,
+    } = opts;
+    let mut params = init_params(42, channels)?;
     zero_row0(&mut params[0])?;
     let mut opt = make_opt()?;
     let mut rng = Rng(99);
     let head = format!(
-        "\"device\":\"{device}\",\"seq_len\":{t},\"mask_mode\":\"add\",\"mode\":\"verify\""
+        "\"device\":\"{device}\",\"seq_len\":{t},\"mask_mode\":\"add\",\"mode\":\"verify\"{}",
+        channels_json(channels)
     );
+    let expect_json = if expect == Expect::Fused {
+        String::new()
+    } else {
+        ",\"expect\":\"fallback\"".to_string()
+    };
     let mut steps = Vec::with_capacity(n);
     for s in 0..n {
         let seed = VERIFY_SEED_BASE + s as u64;
-        let base = StepCfg {
-            t,
-            prof_on: false,
-            bd_on: false,
-            mask_mode: MaskMode::Add,
-            fused_pool: false,
-            capture: true,
+        let ctx = VerifyCtx { mk_tape, t, seed };
+        let (r_on, p_on, st_on) = run_cand_step(&ctx, FusedPool::On, &params, &opt, &rng)?;
+        let pub_run = if public {
+            Some(run_cand_step(&ctx, FusedPool::Public, &params, &opt, &rng)?)
+        } else {
+            None
         };
-        let mut rng_f = rng.clone();
-        let mut params_f = params.clone();
-        let mut shadow = make_opt()?;
-        if opt.step_count() > 0 {
-            shadow.load_state_dict(opt.state_dict()?)?;
-        }
         let _ = __conv_pool_fused_stats_take();
         fandhe_ai::manual_seed(seed);
-        let rf = train_step(
+        let re = train_step(
             mk_tape,
-            &mut params_f,
-            &mut shadow,
-            &mut rng_f,
-            StepCfg {
-                fused_pool: true,
-                ..base
-            },
+            &mut params,
+            &mut opt,
+            &mut rng,
+            verify_cfg(t, FusedPool::Off),
         )?;
-        let stats = __conv_pool_fused_stats_take();
-        fandhe_ai::manual_seed(seed);
-        let re = train_step(mk_tape, &mut params, &mut opt, &mut rng, base)?;
+        let plain_clean = __conv_pool_fused_stats_take() == ConvPoolFusedStats::default();
 
-        let (grad_mm, a1, u1) = compare_sets(
-            rf.grads.as_deref().ok_or("grads なし")?,
-            re.grads.as_deref().ok_or("grads なし")?,
-        )?;
-        let (upd_mm, a2, u2) = compare_sets(
-            rf.updated_raw.as_deref().ok_or("updated なし")?,
-            re.updated_raw.as_deref().ok_or("updated なし")?,
-        )?;
-        let (par_mm, a3, u3) = compare_sets(&params_f, &params)?;
-        let param_mismatch: Vec<usize> = upd_mm.iter().zip(&par_mm).map(|(a, b)| a + b).collect();
+        let on = make_cand(&r_on, &p_on, st_on, &re, &params)?;
+        let mut line = cand_json("", &on, r_on.loss, re.loss);
+        let public_cand = match pub_run {
+            Some((r, p, st)) => {
+                let c = make_cand(&r, &p, st, &re, &params)?;
+                line.push_str(&cand_json("public_", &c, r.loss, re.loss));
+                Some(c)
+            }
+            None => None,
+        };
         let st = VerifyStep {
-            loss_equal: rf.loss.to_bits() == re.loss.to_bits(),
-            grad_mismatch: grad_mm,
-            param_mismatch,
-            max_abs: a1.max(a2).max(a3),
-            max_ulp: u1.max(u2).max(u3),
-            stats,
-            loss_finite: rf.loss.is_finite() && re.loss.is_finite(),
+            on,
+            public: public_cand,
+            plain_clean,
         };
         writeln!(
             w,
-            "{{\"kind\":\"verify_fused_step\",{head},\"step\":{s},\"seed\":{seed},\"loss_bits_equal\":{},\"loss_fused_bits\":\"{:08x}\",\"loss_eager_bits\":\"{:08x}\",\"grad_mismatch\":{},\"param_mismatch\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"fwd_fused\":{},\"fwd_eager\":{},\"bwd_sparse_backend\":{},\"bwd_sparse_ref\":{},\"bwd_dense\":{}}}",
-            st.loss_equal,
-            rf.loss.to_bits(),
-            re.loss.to_bits(),
-            usize_arr(&st.grad_mismatch),
-            usize_arr(&st.param_mismatch),
-            json_f64(st.max_abs),
-            st.max_ulp,
-            st.stats.fwd_fused,
-            map_json(&st.stats.fwd_eager),
-            st.stats.bwd_sparse_backend,
-            st.stats.bwd_sparse_ref,
-            map_json(&st.stats.bwd_dense),
+            "{{\"kind\":\"verify_fused_step\",{head},\"step\":{s},\"seed\":{seed}{line}}}"
         )?;
         steps.push(st);
     }
-    let rep = VerifyReport { steps };
+    let rep = VerifyReport {
+        steps,
+        expect,
+        public,
+    };
     let agg = rep.agg();
-    let sum = |f: fn(&VerifyStep) -> usize| rep.steps.iter().map(f).sum::<usize>();
+    let sum = |f: fn(&Cand) -> usize| {
+        rep.steps
+            .iter()
+            .flat_map(VerifyStep::cands)
+            .map(f)
+            .sum::<usize>()
+    };
     let (bits_equal, k3_ok) = (rep.bits_equal(), rep.k3_ok());
+    let fp = if public {
+        FusedPool::Public
+    } else {
+        FusedPool::On
+    };
     writeln!(
         w,
-        "{{\"kind\":\"verify_fused\",{head},\"steps\":{n},\"mismatch_steps\":{},\"loss_mismatch_steps\":{},\"grad_mismatch_elems\":{},\"param_mismatch_elems\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"bits_equal\":{bits_equal},\"k3_ok\":{k3_ok},\"all_finite\":{},\"pass\":{}{}}}",
+        "{{\"kind\":\"verify_fused\",{head},\"steps\":{n},\"mismatch_steps\":{},\"loss_mismatch_steps\":{},\"grad_mismatch_elems\":{},\"param_mismatch_elems\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"bits_equal\":{bits_equal},\"k3_ok\":{k3_ok},\"all_finite\":{},\"pass\":{}{}{expect_json}}}",
         rep.steps.iter().filter(|s| s.mismatches() > 0).count(),
-        rep.steps.iter().filter(|s| !s.loss_equal).count(),
-        sum(|s| s.grad_mismatch.iter().sum()),
-        sum(|s| s.param_mismatch.iter().sum()),
-        json_f64(rep.steps.iter().fold(0.0, |m, s| f64::max(m, s.max_abs))),
-        rep.steps.iter().map(|s| s.max_ulp).max().unwrap_or(0),
-        rep.steps.iter().all(|s| s.loss_finite),
+        rep.steps
+            .iter()
+            .filter(|s| s.cands().any(|c| !c.loss_equal))
+            .count(),
+        sum(|c| c.grad_mismatch.iter().sum()),
+        sum(|c| c.param_mismatch.iter().sum()),
+        json_f64(rep.steps.iter().fold(0.0, |m, s| f64::max(m, s.max_abs()))),
+        rep.steps.iter().map(VerifyStep::max_ulp).max().unwrap_or(0),
+        rep.steps.iter().all(VerifyStep::finite),
         bits_equal && k3_ok,
-        agg.json(true),
+        agg.json(fp),
     )?;
     w.flush()?;
     Ok(rep)
+}
+
+/// `run_verify_core` の指定。
+#[derive(Clone, Copy)]
+struct VerifyOpts {
+    /// 公開メソッドの経路も照合する。
+    public: bool,
+    expect: Expect,
+    channels: usize,
 }
 
 fn json_f64(x: f64) -> String {
@@ -888,7 +1140,12 @@ fn json_f64(x: f64) -> String {
 
 fn run_verify(args: &Args, n: usize, mk_tape: &dyn Fn() -> Result<Tape, Err>) -> Result<(), Err> {
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args.out)?);
-    let rep = run_verify_core(mk_tape, n, args.seq_len, &args.device, &mut out)?;
+    let opts = VerifyOpts {
+        public: args.fused_pool == FusedPool::Public,
+        expect: args.verify_expect.unwrap_or(Expect::Fused),
+        channels: args.channels,
+    };
+    let rep = run_verify_core(mk_tape, n, args.seq_len, &args.device, opts, &mut out)?;
     drop(out);
     if !rep.bits_equal() {
         let n_mm: usize = rep.steps.iter().map(VerifyStep::mismatches).sum();
@@ -897,9 +1154,15 @@ fn run_verify(args: &Args, n: usize, mk_tape: &dyn Fn() -> Result<Tape, Err>) ->
     if !rep.k3_ok() {
         let t = rep.agg().total;
         return Err(format!(
-            "発火 3 回/step 未達（融合 {} 回・戻り {}）",
+            "期待（{}）に届かない（融合 {} 回・戻り {}・通常の合成が融合入口を通った step あり: {}）",
+            if opts.expect == Expect::Fused {
+                "発火 3 回/step・戻り 0"
+            } else {
+                "発火 0・戻り 3 回/step"
+            },
             t.fwd_fused,
-            map_json(&t.fwd_eager)
+            map_json(&t.fwd_eager),
+            rep.steps.iter().any(|s| !s.plain_clean)
         )
         .into());
     }
@@ -921,12 +1184,13 @@ fn main() -> Result<(), Err> {
             &mut out,
             &args.device,
             args.mask_mode,
+            args.channels,
         );
     }
     let prof_on = args.layer == "a";
     let bd_on = args.layer == "d";
     let mut bd_steps: Vec<BdStep> = Vec::new();
-    let mut params = init_params(42)?;
+    let mut params = init_params(42, args.channels)?;
     zero_row0(&mut params[0])?;
     let mut opt = make_opt()?;
     let mut rng = Rng(99);
@@ -980,7 +1244,7 @@ fn main() -> Result<(), Err> {
     let sec_json = sec_json.trim_end_matches(',');
     writeln!(
         out,
-        "{{\"kind\":\"step\",\"layer\":\"{}\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{},\"step_us_median\":{:.1},\"step_us_q1\":{:.1},\"step_us_q3\":{:.1},\"sections_us_median\":{{{}}},\"sum_of_sections_us\":{:.1},\"loss_first\":{},\"loss_last\":{},\"all_finite\":{},\"pad_row_zero\":{},\"mask_mode\":\"{}\"{}}}",
+        "{{\"kind\":\"step\",\"layer\":\"{}\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{},\"step_us_median\":{:.1},\"step_us_q1\":{:.1},\"step_us_q3\":{:.1},\"sections_us_median\":{{{}}},\"sum_of_sections_us\":{:.1},\"loss_first\":{},\"loss_last\":{},\"all_finite\":{},\"pad_row_zero\":{},\"mask_mode\":\"{}\"{}{}}}",
         args.layer,
         args.device,
         args.seq_len,
@@ -995,7 +1259,8 @@ fn main() -> Result<(), Err> {
         all_finite,
         pad_ok,
         args.mask_mode.as_str(),
-        fused.json(args.fused_pool)
+        fused.json(args.fused_pool),
+        channels_json(args.channels)
     )?;
     if bd_on {
         emit_bd(&mut out, &args, &bd_steps, pct(&sorted, 0.5))?;
@@ -1126,14 +1391,15 @@ fn emit_bd(
     let metal = String::new();
     writeln!(
         w,
-        "{{\"kind\":\"backward_breakdown\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{n},\"step_us_median_layer_d\":{step_us_median:.1},\"backward_wall_us\":{wall:.1},\"total_us\":{total:.1},\"phase_sum_us\":{sum_ph:.1},\"loop_residual_us\":{resid:.1},\"teardown_outside_backward_us\":{tear:.1},\"total_inner\":{{{}}},\"phases\":{{{}}},\"vjp_by_label\":{{{}}}{metal},\"mask_mode\":\"{}\",\"fused_pool\":\"{}\"}}",
+        "{{\"kind\":\"backward_breakdown\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{n},\"step_us_median_layer_d\":{step_us_median:.1},\"backward_wall_us\":{wall:.1},\"total_us\":{total:.1},\"phase_sum_us\":{sum_ph:.1},\"loop_residual_us\":{resid:.1},\"teardown_outside_backward_us\":{tear:.1},\"total_inner\":{{{}}},\"phases\":{{{}}},\"vjp_by_label\":{{{}}}{metal},\"mask_mode\":\"{}\",\"fused_pool\":\"{}\"{}}}",
         args.device,
         args.seq_len,
         inner_json(&total_inner),
         phases.join(","),
         vjp.join(","),
         args.mask_mode.as_str(),
-        on_off(args.fused_pool)
+        args.fused_pool.as_str(),
+        channels_json(args.channels)
     )?;
     Ok(())
 }
@@ -1156,7 +1422,7 @@ mod tests {
     /// 1 step 目の損失を、指定の書き方で計算する（状態を毎回そろえる）。
     fn first_loss(mode: MaskMode, t: usize) -> f32 {
         fandhe_ai::manual_seed(1234);
-        let mut params = init_params(42).unwrap();
+        let mut params = init_params(42, DEFAULT_CH).unwrap();
         zero_row0(&mut params[0]).unwrap();
         let mut opt = make_opt().unwrap();
         let mut rng = Rng(99);
@@ -1165,7 +1431,7 @@ mod tests {
             prof_on: false,
             bd_on: false,
             mask_mode: mode,
-            fused_pool: false,
+            fused_pool: FusedPool::Off,
             capture: false,
         };
         let mk: &dyn Fn() -> Result<Tape, Err> = &|| Ok(fandhe_ai::tape());
@@ -1189,8 +1455,11 @@ mod tests {
     fn mask_max_forward_matches() {
         let mut rng = Rng(5);
         let t = 13;
-        let c = uniform(&mut rng, &[BATCH, CH, t], 1.0).unwrap();
-        let mask = make_batch(&mut rng, t).unwrap().mask;
+        let c = uniform(&mut rng, &[BATCH, DEFAULT_CH, t], 1.0).unwrap();
+        let mask = make_batch(&mut rng, t, MaskForm::Add)
+            .unwrap()
+            .mask
+            .unwrap();
         let pad = pad_mask(&mask).unwrap();
         let tp = fandhe_ai::tape();
         let cv = tp.var(&c);
@@ -1202,19 +1471,144 @@ mod tests {
         assert_eq!(a.as_slice().unwrap(), f.as_slice().unwrap());
     }
 
+    fn cpu_tape() -> impl Fn() -> Result<Tape, Err> {
+        || Ok(fandhe_ai::tape())
+    }
+
+    fn opts(public: bool, expect: Expect, channels: usize) -> VerifyOpts {
+        VerifyOpts {
+            public,
+            expect,
+            channels,
+        }
+    }
+
     #[test]
     fn verify_fused_bits_equal_cpu() {
         let _g = lock();
-        let mk: &dyn Fn() -> Result<Tape, Err> = &|| Ok(fandhe_ai::tape());
-        let rep = run_verify_core(mk, 3, 13, "cpu", &mut std::io::sink()).unwrap();
+        let mk = cpu_tape();
+        let o = opts(false, Expect::Fused, DEFAULT_CH);
+        let rep = run_verify_core(&mk, 3, 13, "cpu", o, &mut std::io::sink()).unwrap();
         assert_eq!(rep.steps.len(), 3);
         assert!(rep.bits_equal(), "to_bits 不一致");
         for s in &rep.steps {
             // 融合か eager のどちらかで 3 枝すべてが数えられる。
-            let back: u64 = s.stats.fwd_eager.values().sum();
-            assert_eq!(s.stats.fwd_fused + back, KERNELS.len() as u64);
-            assert!(s.loss_finite);
+            let back: u64 = s.on.stats.fwd_eager.values().sum();
+            assert_eq!(s.on.stats.fwd_fused + back, KERNELS.len() as u64);
+            assert!(s.on.loss_finite && s.public.is_none());
         }
+    }
+
+    #[test]
+    fn verify_public_three_paths_bits_equal_cpu() {
+        let _g = lock();
+        let mk = cpu_tape();
+        let mut buf = Vec::new();
+        let o = opts(true, Expect::Fused, DEFAULT_CH);
+        let rep = run_verify_core(&mk, 3, 13, "cpu", o, &mut buf).unwrap();
+        assert!(rep.bits_equal() && rep.k3_ok());
+        for s in &rep.steps {
+            let p = s.public.as_ref().unwrap();
+            assert_eq!((p.stats.fwd_fused, p.stats.fwd_eager.len()), (3, 0));
+            assert_eq!(s.on.stats.fwd_fused, 3);
+            assert!(s.plain_clean);
+        }
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("\"public_loss_bits_equal\":true"));
+        assert!(text.contains("\"fused_pool\":\"public\""));
+    }
+
+    #[test]
+    fn verify_fallback_expectation() {
+        let _g = lock();
+        let mk = cpu_tape();
+        // CPU は融合するので fallback の期待は満たされず、fused の期待は満たされる。
+        let rep = run_verify_core(
+            &mk,
+            2,
+            13,
+            "cpu",
+            opts(true, Expect::Fallback, DEFAULT_CH),
+            &mut std::io::sink(),
+        )
+        .unwrap();
+        assert!(rep.bits_equal() && !rep.k3_ok());
+        let fb = ConvPoolFusedStats {
+            fwd_eager: BTreeMap::from([("backend_query_false", 3)]),
+            ..ConvPoolFusedStats::default()
+        };
+        assert!(Expect::Fallback.holds(&fb) && !Expect::Fused.holds(&fb));
+        let fused = ConvPoolFusedStats {
+            fwd_fused: 3,
+            ..ConvPoolFusedStats::default()
+        };
+        assert!(Expect::Fused.holds(&fused) && !Expect::Fallback.holds(&fused));
+        assert!(!Expect::Fused.holds(&ConvPoolFusedStats::default()));
+    }
+
+    #[test]
+    fn public_step_loss_matches_off_and_on() {
+        let _g = lock();
+        let first = |fp: FusedPool, ch: usize| {
+            fandhe_ai::manual_seed(1234);
+            let mut params = init_params(42, ch).unwrap();
+            zero_row0(&mut params[0]).unwrap();
+            let mut opt = make_opt().unwrap();
+            let mut rng = Rng(99);
+            let cfg = StepCfg {
+                t: 13,
+                prof_on: false,
+                bd_on: false,
+                mask_mode: MaskMode::Add,
+                fused_pool: fp,
+                capture: false,
+            };
+            let mk: &dyn Fn() -> Result<Tape, Err> = &|| Ok(fandhe_ai::tape());
+            train_step(mk, &mut params, &mut opt, &mut rng, cfg)
+                .unwrap()
+                .loss
+        };
+        for ch in [DEFAULT_CH, 124] {
+            let off = first(FusedPool::Off, ch);
+            assert_eq!(off.to_bits(), first(FusedPool::On, ch).to_bits());
+            assert_eq!(off.to_bits(), first(FusedPool::Public, ch).to_bits());
+        }
+    }
+
+    #[test]
+    fn mask_forms_draw_same_random_numbers() {
+        let (mut a, mut b) = (Rng(3), Rng(3));
+        let x = make_batch(&mut a, 13, MaskForm::Add).unwrap();
+        let y = make_batch(&mut b, 13, MaskForm::Valid).unwrap();
+        assert_eq!(x.ids.as_slice(), y.ids.as_slice());
+        assert_eq!(a.next(), b.next());
+        let add = x.mask.unwrap();
+        let valid = y.valid.unwrap();
+        assert_eq!(valid.shape(), &[BATCH, 13]);
+        for (m, v) in add
+            .as_slice()
+            .unwrap()
+            .iter()
+            .zip(valid.as_slice().unwrap())
+        {
+            assert_eq!(*m == 0.0, *v);
+        }
+    }
+
+    #[test]
+    fn default_output_keys_are_unchanged() {
+        let _g = lock();
+        let mk = cpu_tape();
+        let o = opts(false, Expect::Fused, DEFAULT_CH);
+        let mut buf = Vec::new();
+        run_verify_core(&mk, 1, 8, "cpu", o, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(!text.contains("channels") && !text.contains("public") && !text.contains("expect"));
+        assert!(text.contains("\"fused_pool\":\"on\""));
+        assert_eq!(channels_json(DEFAULT_CH), "");
+        assert_eq!(channels_json(124), ",\"channels\":124");
+        let agg = FusedAgg::default().json(FusedPool::Off);
+        assert!(agg.starts_with(",\"fused_pool\":\"off\",\"fused_fwd_total\":0"));
     }
 
     #[test]
@@ -1254,7 +1648,31 @@ mod tests {
             "x",
         ])
         .unwrap();
-        assert!(ok.fused_pool && ok.verify_fused == Some(60) && ok.device == "cuda");
+        assert!(
+            ok.fused_pool == FusedPool::On && ok.verify_fused == Some(60) && ok.device == "cuda"
+        );
+        let p = args(&[
+            "--fused-pool",
+            "public",
+            "--channels",
+            "124",
+            "--verify-fused",
+            "5",
+            "--verify-expect",
+            "fallback",
+            "--out",
+            "x",
+        ])
+        .unwrap();
+        assert_eq!(
+            (p.fused_pool, p.channels, p.verify_expect),
+            (FusedPool::Public, 124, Some(Expect::Fallback))
+        );
+        let d = args(&["--out", "x"]).unwrap();
+        assert_eq!(
+            (d.fused_pool, d.channels, d.verify_expect),
+            (FusedPool::Off, DEFAULT_CH, None)
+        );
         for bad in [
             &["--fused-pool", "on", "--mask-mode", "fill", "--out", "x"][..],
             &["--fused-pool", "on", "--layer", "b", "--out", "x"],
@@ -1262,6 +1680,26 @@ mod tests {
             &["--verify-fused", "3", "--mask-mode", "fill", "--out", "x"],
             &["--verify-fused", "0", "--out", "x"],
             &["--fused-pool", "maybe", "--out", "x"],
+            &[
+                "--fused-pool",
+                "public",
+                "--mask-mode",
+                "fill",
+                "--out",
+                "x",
+            ],
+            &["--fused-pool", "public", "--layer", "b", "--out", "x"],
+            &["--verify-expect", "fused", "--out", "x"],
+            &[
+                "--verify-fused",
+                "3",
+                "--verify-expect",
+                "maybe",
+                "--out",
+                "x",
+            ],
+            &["--channels", "0", "--out", "x"],
+            &["--channels", "abc", "--out", "x"],
         ] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
