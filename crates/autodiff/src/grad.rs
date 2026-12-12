@@ -12468,6 +12468,7 @@ release ビルドでも検知できるよう `assert!` を使う）"
             requires_grad: true,
             fp32_strict: false,
             low_precision: false,
+            no_create_graph: false,
         }
     }
 
@@ -14748,6 +14749,7 @@ release ビルドでも検知できるよう `assert!` を使う）"
                 requires_grad: true,
                 fp32_strict: false,
                 low_precision: false,
+                no_create_graph: false,
             };
             vec![
                 leaf_node(x.clone()),
@@ -15663,6 +15665,7 @@ release ビルドでも検知できるよう `assert!` を使う）"
             requires_grad: true,
             fp32_strict: false,
             low_precision: false,
+            no_create_graph: false,
         };
         let nodes = vec![node];
         let op = Op::Interpolate {

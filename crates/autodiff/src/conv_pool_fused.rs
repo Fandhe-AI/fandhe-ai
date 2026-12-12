@@ -1,5 +1,6 @@
 //! conv1d → relu → マスク加算 → 時間軸 max の内部融合 Op（`Op::Conv1dReluAddMax`）の入口・診断・VJP
-//! （設計 `docs/autodiff-conv-pool-fused-op-design.md`。公開 API ではなく facade へは再公開しない）。
+//! （設計 `docs/autodiff-conv-pool-fused-op-design.md`）。公開メソッドは [`Var::conv1d_relu_masked_max`] だけで、
+//! 入口と診断は facade へ再公開しない。
 //!
 //! 入口 [`__conv1d_relu_add_max`] は前提が崩れると eager 合成（`conv1d → relu → add → max`）へ戻す。
 //! 融合か eager かが決まるまでノードを積まない。
@@ -8,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use fandhe_ai_tensor_core::conv_pool_ref::{
-    ConvPoolGrads, ConvPoolNeed, ConvPoolPrecheckArgs, precheck, sparse_backward_ref,
+    ConvPoolGrads, ConvPoolNeed, ConvPoolPrecheckArgs, PAD_FILL, precheck, sparse_backward_ref,
 };
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, ScalarDType, Tensor, conv2d_out_shape,
@@ -76,6 +77,124 @@ pub fn __conv1d_relu_add_max<'t>(
     padding: usize,
 ) -> Result<Var<'t>, AutodiffError> {
     conv1d_relu_add_max_core(x, w, b, mask, padding, 1, 1, 1)
+}
+
+impl<'t> Var<'t> {
+    /// conv1d → relu → 無効位置の除外 → 時間方向の最大値を 1 回で求める。
+    ///
+    /// `self` は入力 `[N, C, T]`、`weight` は `[O, C, k]`、`bias` は `Some` なら `[O]`。stride・dilation・groups は 1。
+    /// 位置 `t`（`0..T_out`、`T_out = T + 2 * padding - k + 1`）ごとに
+    /// `relu(conv1d(self, weight, bias))` を求め、`valid_mask` が `true` の位置だけで最大値を取る。戻り値は `[N, O]`。
+    ///
+    /// `valid_mask` は `[N, T_out]` の bool（`true` = 有効）で、`None` は全位置が有効。連続でない view でもよい。
+    /// 勾配は流れない。無効な位置は `-1e9` の加算で除くため、conv 出力が `1e9` に近い大きさだと
+    /// 無効な位置が選ばれうる。これは `conv1d → relu → add(mask) → max` を手で組んだときと同じ限界である。
+    ///
+    /// 同じ backend で、mask を有効 `0.0`・無効 `-1e9` にした通常の合成と、出力・`self`・`weight`・`bias`
+    /// の勾配が `to_bits` で一致する。
+    ///
+    /// # Errors
+    ///
+    /// - テープの異なる `Var` を渡したとき（`AutodiffError::TapeMismatch`）。
+    /// - 入力・重み・bias・mask の形が合わないとき、`N`・`C`・`T`・`O`・`k` のどれかが 0 のとき、
+    ///   `T_out` が 1 以上にならないとき、有効な位置が 1 つもない行があるとき（`AutodiffError::InvalidArgument`）。
+    ///
+    /// いずれもノードを積む前に返す。
+    ///
+    /// # 二階微分
+    ///
+    /// 対象外。勾配を要する入力があるとき、戻り値を通る `backward_create_graph` は
+    /// `AutodiffError::Backward` で拒否される。
+    ///
+    /// # 例
+    ///
+    /// ```
+    /// use fandhe_ai_autodiff::Tape;
+    /// use fandhe_ai_tensor_core::Tensor;
+    ///
+    /// let tape = Tape::new();
+    /// let x = tape.var(&Tensor::new(vec![1.0, -2.0, 3.0, 0.5], &[1, 1, 4]).unwrap());
+    /// let w = tape.var(&Tensor::new(vec![1.0, 1.0], &[1, 1, 2]).unwrap());
+    /// // T_out = 3。最後の位置を除く。
+    /// let mask = Tensor::new(vec![true, true, false], &[1, 3]).unwrap();
+    /// let y = x.conv1d_relu_masked_max(&w, None, 0, Some(&mask)).unwrap();
+    /// assert_eq!(y.to_tensor().shape(), [1, 1]);
+    /// assert_eq!(y.to_tensor().host_slice()[0], 1.0);
+    /// ```
+    pub fn conv1d_relu_masked_max(
+        &self,
+        weight: &Var<'t>,
+        bias: Option<&Var<'t>>,
+        padding: usize,
+        valid_mask: Option<&Tensor<bool>>,
+    ) -> Result<Var<'t>, AutodiffError> {
+        self.check_same_tape(weight)?;
+        if let Some(b) = bias {
+            self.check_same_tape(b)?;
+        }
+        let (xs, ws) = (self.shape(), weight.shape());
+        let bad =
+            |msg: String| AutodiffError::InvalidArgument(format!("conv1d_relu_masked_max: {msg}"));
+        if xs.len() != 3 || ws.len() != 3 {
+            return Err(bad(format!(
+                "入力と重みは 3 次元が必要 (input={xs:?}, weight={ws:?})"
+            )));
+        }
+        let (n, c, t) = (xs[0], xs[1], xs[2]);
+        let (o, wc, k) = (ws[0], ws[1], ws[2]);
+        if wc != c {
+            return Err(bad(format!(
+                "チャネル数が合わない (input={xs:?}, weight={ws:?})"
+            )));
+        }
+        if [n, c, t, o, k].contains(&0) {
+            return Err(bad(format!(
+                "0 を含む形は扱わない (input={xs:?}, weight={ws:?})"
+            )));
+        }
+        if let Some(b) = bias
+            && b.shape() != [o]
+        {
+            return Err(bad(format!("bias は [{o}] が必要 (実際 {:?})", b.shape())));
+        }
+        let t_out = padding
+            .checked_mul(2)
+            .and_then(|p| t.checked_add(p))
+            .and_then(|v| v.checked_sub(k))
+            .and_then(|v| v.checked_add(1))
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                bad(format!(
+                    "T_out を求められない (T={t}, k={k}, padding={padding})"
+                ))
+            })?;
+        let cells = n
+            .checked_mul(t_out)
+            .ok_or_else(|| bad("N * T_out が大きすぎる".into()))?;
+        let additive = match valid_mask {
+            None => vec![0.0f32; cells],
+            Some(m) => {
+                if m.shape() != [n, t_out] {
+                    return Err(bad(format!(
+                        "mask は [{n}, {t_out}] が必要 (実際 {:?})",
+                        m.shape()
+                    )));
+                }
+                let host = m.host_slice();
+                if let Some(row) = host.chunks(t_out).position(|r| !r.contains(&true)) {
+                    return Err(bad(format!("行 {row} に有効な位置がない")));
+                }
+                host.iter()
+                    .map(|&v| if v { 0.0 } else { PAD_FILL })
+                    .collect()
+            }
+        };
+        let additive = Tensor::new(additive, &[n, 1, t_out]).map_err(AutodiffError::Shape)?;
+        let mask = self.tape().var_no_grad(&additive);
+        let out = conv1d_relu_add_max_core(self, weight, bias, &mask, padding, 1, 1, 1)?;
+        self.tape().nodes.borrow_mut()[out.node_id().0].no_create_graph = true;
+        Ok(out)
+    }
 }
 
 /// eager 合成。戻し先は 1 か所に限る。

@@ -96,7 +96,8 @@ pub struct ConvPoolPrecheckArgs<'a> {
     pub compute_dtype: ScalarDType,
 }
 
-const PAD_FILL: f32 = -1.0e9;
+/// 無効な位置へ足す値。加算マスクは `0.0` とこの値だけを取る。
+pub const PAD_FILL: f32 = -1.0e9;
 
 fn values(t: &Tensor<f32>) -> std::borrow::Cow<'_, [f32]> {
     match t.as_slice() {
