@@ -486,6 +486,10 @@ pub(crate) mod relu_masked_fill_max_model;
 #[cfg(target_os = "macos")]
 pub(crate) mod relu_mask_max;
 pub(crate) mod relu_mask_max_model;
+// conv1d→relu→マスク加算→時間軸 max の融合順伝播カーネル（イシュー #5090）。適格判定は GPU 非依存。
+#[cfg(target_os = "macos")]
+pub(crate) mod conv_pool_fused;
+pub(crate) mod conv_pool_fused_model;
 // `log_softmax` backward（イシュー #1952・親 #1947）の起動 API。
 // `reduce.rs` と同じ設計方針（実行時コンパイル・パイプライン保持・
 // 実行）。`MetalBackendOps::log_softmax_backward` から `context_cache::
