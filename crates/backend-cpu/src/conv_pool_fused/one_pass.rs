@@ -200,19 +200,22 @@ fn pack_window<K: Microkernel>(
         let (ci, kw) = (q / d.k, q % d.k);
         let row = &xn[ci * d.t..(ci + 1) * d.t];
         let out = &mut dst[p * K::NR..(p + 1) * K::NR];
-        for (j, slot) in out.iter_mut().enumerate() {
-            *slot = if j < nr_eff {
-                (t0 + j + kw)
-                    .checked_sub(padding)
-                    .and_then(|s| row.get(s))
-                    .copied()
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
+        // 範囲内になる列は j in [j0, j1)（s = t0 + j + kw - padding が 0..t）。両端は 0。
+        let base = t0 + kw;
+        let j0 = padding.saturating_sub(base).min(nr_eff);
+        let j1 = (d.t + padding).saturating_sub(base).min(nr_eff).max(j0);
+        out.fill(0.0);
+        if j0 < j1 {
+            let s0 = base + j0 - padding;
+            if let (Some(src), Some(dstw)) = (row.get(s0..s0 + (j1 - j0)), out.get_mut(j0..j1)) {
+                dstw.copy_from_slice(src);
+            }
         }
     }
 }
+
+/// 後段をまとめて計算する列数。
+const EPI_CHUNK: usize = 32;
 
 /// lane ごとの max・first-match の状態。`idx < 0` は未確定。
 pub(super) struct Lane {
@@ -321,12 +324,28 @@ pub(super) fn run_n_upto<K: Microkernel>(
             let mrow = &p.mask
                 [(ni * p.mask_o + if p.mask_o == 1 { 0 } else { oi }) * d.t_out + t0..][..nr_eff];
             let lane = &mut s.lanes[oi];
-            for (j, (&cv, &mv)) in crow.iter().zip(mrow).enumerate() {
-                let y = match p.bias {
-                    Some(b) => cv + b[oi],
-                    None => cv,
-                };
-                lane.push(t0 + j, y, y.max(0.0) + mv);
+            let bv = p.bias.map(|b| b[oi]);
+            let mut j0 = 0;
+            for (cc, mm) in crow.chunks(EPI_CHUNK).zip(mrow.chunks(EPI_CHUNK)) {
+                let mut ys = [0f32; EPI_CHUNK];
+                let mut zs = [0f32; EPI_CHUNK];
+                for (((y, z), &cv), &mv) in ys.iter_mut().zip(zs.iter_mut()).zip(cc).zip(mm) {
+                    *y = match bv {
+                        Some(b) => cv + b,
+                        None => cv,
+                    };
+                    *z = y.max(0.0) + mv;
+                }
+                let n = cc.len();
+                // 全 z < m（厳密）なら push は m も idx も変えない（max は m、z == m は偽）。
+                // NaN・等値・m = -inf は偽になり逐次 push へ落ちる。
+                let all_below = zs[..n].iter().fold(true, |a, &z| a & (z < lane.m));
+                if !all_below {
+                    for j in 0..n {
+                        lane.push(t0 + j0 + j, ys[j], zs[j]);
+                    }
+                }
+                j0 += n;
             }
         }
     }
