@@ -100,7 +100,10 @@ pub(crate) fn plan_fused_backward(
     let fits = [x_len, arg_len, dw_len, t_out, padding, t, k]
         .iter()
         .all(|&v| v <= lim)
-        && t_out.checked_add(k).and_then(|v| v.checked_add(padding)) < Some(lim);
+        && t_out
+            .checked_add(k)
+            .and_then(|v| v.checked_add(padding))
+            .is_some_and(|sum| sum < lim);
     if !fits {
         return Err(unsupported("i32 に収まらない大きさ"));
     }
