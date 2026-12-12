@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # #5141 の効果の確認: 遅い回が出る e809fc132 と、それに #5141 の修正を当てた版（e809fix32）を、CPU・層 a・fill・系列長 135 で 20 round 交互に測る。
 # 奇数 round は e809fc132 が先、偶数 round は e809fix32 が先。各 run の前に ps ゲートと Spotlight の待ちを通し、hw-lock を全体で持つ。
+# e809fc132 は e1〜e5 と同じビルド済みのバイナリを使い、ここでは e809fix32 だけをビルドする。
 set -u
 export PATH=$HOME/.cargo/bin:$PATH
 R=$HOME/c3-5075; OUT=$R/out6; mkdir -p "$OUT"; LOG=$OUT/driver.log; GATE=$R/ps_gate_c3_4833.sh

@@ -211,7 +211,7 @@ fn relu_nan_matches_per_op_kernel_behavior() {
 }
 
 /// relu だけの連鎖を並列経路で通し、要素ごとの逐次計算と bit 一致することを見る。
-/// 最後のチャンクが端数になる長さにする。
+/// 長さは `elementwise.rs::PARALLEL_THRESHOLD` 以上で、最後のチャンクが端数になる値にする。
 #[test]
 fn relu_only_above_parallel_threshold_is_bit_identical() {
     let shape = [(1usize << 16) + 3];
