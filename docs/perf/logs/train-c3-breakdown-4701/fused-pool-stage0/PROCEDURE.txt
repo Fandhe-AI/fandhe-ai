@@ -55,3 +55,17 @@
   採用した K1 は --include-ignored 付きの 2 回目。
 - 結果の読み: docs/perf/train-c3-step-breakdown.md §29。所有者の判断は未了（判断待ち）。
 - 置き場所: c1-760260428/・cpu-9f936dfd5/（round ごとの jsonl。r<N>-off|on|ctrl.jsonl）・k1-9f936dfd5/・gate_outer.log・driver.log・driver.sh・build-*.log・bin-sha256.txt。
+
+[#5089 所有者の判断（2026-12-12）]
+- 段 0 を続ける（上の「判断待ち」への回答）。段 1 に進むかは含まず、Metal の結果と CPU の内訳を見てから改めて判断する。
+- CPU の融合 on の残り時間の内訳（診断用・判定に使わない）: 9f936dfd5・層 0／a／d・off と on・5 round。cpu-breakdown-9f936dfd5/。結果は §29.6。
+
+[#5095 CUDA の測定（2026-12-12・DGX Spark GB10）]
+- バイナリ: 20335eff9（sha256 は cuda-20335eff9/bin-sha256.txt）。引数は --device cuda --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool off|on。
+- 順序: 奇数 round は off -> on、偶数 round は on -> off。対照（main）の run はない（d349bf233 の example が --device cuda に対応しない）。
+  このため hard 条件の「off と main の差が S_pair 以内」は確かめていない。
+- ゲート: 事前は load1 < 1.0 かつ compute-apps 0。事後は自分の負荷が残るため load1 < 20 かつ compute-apps 0（実際の事後の load1 は 0.83〜1.03）。取り直し 0。
+  DGX にも hw-lock（mkdir と owner）を置き、測定の間だけ保持した（手順の「hw-lock はなく」との違い）。
+- 正しさ: --verify-fused 60 は不一致 0・発火 3 回/step・戻り 0。K2 に当たらない。
+- 結果: off 46526.3・on 59662.8 µs、Δ −13136.5、S_pair 3183.3。「それ以外 -> Unsupported のまま」を適用し、#5110 の実装を取り外した。読みは §29.7。
+- 置き場所: cuda-20335eff9/（r<N>-off|on.jsonl・verify-summary.jsonl〔集計行だけ〕・gate.log・driver.log・driver.sh・bin-sha256.txt）、breakdown/ は層 a・層 d の 3 round（診断用。run ごとのゲートなし）。
