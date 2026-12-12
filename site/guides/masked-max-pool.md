@@ -31,7 +31,7 @@ let y = x
     .max(Some(2))?; // [N, O]
 ```
 
-新しいメソッドでは、最後の 2 つの文が次の形になります。加算用の値を自分で作る必要はありません。
+新しいメソッドでは、加算用の値を作る 2 つの文と `y` を求める文が、次の形になります。
 
 ```rust
 let mask = Tensor::new(valid, &[2, 4])?;
@@ -39,6 +39,9 @@ let z = x.conv1d_relu_masked_max(&w, Some(&b), 1, Some(&mask))?; // [N, O]
 ```
 
 `y` と `z` は、同じバックエンドで計算すれば 1 ビットも違いません。`x`・`w`・`b` の勾配も同じです。
+これはこのメソッドの契約で、CPU・Metal・CUDA のテストで確かめています
+（[決定記録](https://github.com/Fandhe-AI/fandhe-ai/blob/main/docs/autodiff-conv1d-relu-masked-max-decision.md)）。
+バックエンドどうしの比較は、ほかの演算と同じ[数値一致契約](/guides/numerical-parity/)に従います。
 
 ## 引数
 

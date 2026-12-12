@@ -66,7 +66,7 @@ source = "site/guides/gpu-training.md"
 path = "/guides/gpu-training/"
 
 [[section.page]]
-title = "長さの違う系列の conv1d と最大値"
+title = "長さの違う系列の conv1d と最大値プーリング"
 source = "site/guides/masked-max-pool.md"
 path = "/guides/masked-max-pool/"
 
