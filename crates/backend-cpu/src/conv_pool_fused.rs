@@ -392,8 +392,15 @@ pub fn sparse_backward_with(
         dw: false,
         db: false,
     };
+    // 連続化は 1 回だけ行い、検証・フォールバックにも同じ連続版を渡す。
+    let (xv, wv, gv, av) = (
+        x.contiguous(),
+        w.contiguous(),
+        g.contiguous(),
+        arg.contiguous(),
+    );
     // 形・arg の範囲・overflow・N < 2 の検証は参照核に任せる（何も計算しない need で呼ぶ）。
-    sparse_backward_ref(x, w, arg, g, padding, none)?;
+    sparse_backward_ref(&xv, &wv, &av, &gv, padding, none)?;
     let (n, c, t) = (x.shape()[0], x.shape()[1], x.shape()[2]);
     let (o, k) = (w.shape()[0], w.shape()[2]);
     // 参照核と同じ checked 演算順（`t + 2*padding - k + 1`）。検証済み入力でも減算前に 1 を足さない。
@@ -411,26 +418,27 @@ pub fn sparse_backward_with(
     // 出力の分割幅が 0 になる空形（`par_chunks_mut(0)` は panic）は参照核へ委譲する。
     let degenerate = n * c * t == 0 || o * c * k == 0;
     if o_group == 0 || degenerate || work < min_par_elems {
-        return sparse_backward_ref(x, w, arg, g, padding, need);
+        return sparse_backward_ref(&xv, &wv, &av, &gv, padding, need);
     }
     // 分割幅は o 以下に丸める（`o_group * c * k` の overflow と幅 0 を防ぐ。o > 0 は degenerate 判定で保証済み）。
     let o_group = o_group.min(o);
 
-    let (xv, wv, gv, av) = (
-        x.contiguous(),
-        w.contiguous(),
-        g.contiguous(),
-        arg.contiguous(),
-    );
     let (Some(xs), Some(ws), Some(gs), Some(ars)) =
         (xv.as_slice(), wv.as_slice(), gv.as_slice(), av.as_slice())
     else {
-        return sparse_backward_ref(x, w, arg, g, padding, need);
+        return sparse_backward_ref(&xv, &wv, &av, &gv, padding, need);
     };
     // NaN 同士の加算は結果の符号・payload が演算数の並びに依存し、自動ベクトル化で入れ替わりうる。
-    // NaN 入力は演算順を固定した参照核へ回す（NaN を含まなければ生じる NaN は既定 NaN だけで順序に依らない）。
-    if [xs, ws, gs].iter().any(|s| s.iter().any(|v| v.is_nan())) {
-        return sparse_backward_ref(x, w, arg, g, padding, need);
+    // 使う入力に NaN があれば演算順を固定した参照核へ回す（NaN がなければ生じる NaN は既定 NaN だけ）。
+    let mut inputs: Vec<&[f32]> = vec![gs];
+    if need.dw {
+        inputs.push(xs);
+    }
+    if need.dx {
+        inputs.push(ws);
+    }
+    if inputs.into_iter().any(sparse_bwd::has_nan) {
+        return sparse_backward_ref(&xv, &wv, &av, &gv, padding, need);
     }
     let pos: Vec<Option<usize>> = ars
         .iter()

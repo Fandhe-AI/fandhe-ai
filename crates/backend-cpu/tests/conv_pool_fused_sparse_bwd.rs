@@ -135,6 +135,8 @@ fn matches_reference_across_values_and_hit_layouts() {
         (4, 8, 7, 20, 7, 3),
         (5, 3, 9, 4, 3, 0),
         (2, 6, 4, 3, 7, 3),
+        (3, 17, 5, 11, 3, 1),
+        (2, 33, 4, 19, 5, 2),
     ] {
         for mode in 0..4 {
             for kind in 0..5 {

@@ -31,6 +31,50 @@ fn mul(a: usize, b: usize) -> Result<usize, BackendError> {
     a.checked_mul(b).ok_or_else(overflow)
 }
 
+/// NaN の有無。途中で抜けず（自動ベクトル化のため）、大きい入力はチャンクごとに並列で走査する。
+pub(super) fn has_nan(s: &[f32]) -> bool {
+    const CHUNK: usize = 1 << 16;
+    fn scan(c: &[f32]) -> bool {
+        let mut any = 0u8;
+        for v in c {
+            any |= u8::from(v.is_nan());
+        }
+        any != 0
+    }
+    if s.len() <= CHUNK {
+        return scan(s);
+    }
+    s.par_chunks(CHUNK).any(scan)
+}
+
+const TILE: usize = 16;
+/// dX の FMA 連鎖をレジスタに保つ c 方向の幅。
+const LANES: usize = 16;
+
+/// dX の作業バッファ（スレッドごと）。
+struct Scratch {
+    start: Vec<usize>,
+    next: Vec<usize>,
+    items: Vec<usize>,
+    hit_tps: Vec<usize>,
+    acc: Vec<f64>,
+}
+
+/// `src`（`[rows, cols]`）を `dst`（`[cols, rows]`）へ転置する。キャッシュのタイル単位。
+fn transpose(src: &[f32], rows: usize, cols: usize, dst: &mut [f32]) {
+    for r0 in (0..rows).step_by(TILE) {
+        let r1 = (r0 + TILE).min(rows);
+        for c0 in (0..cols).step_by(TILE) {
+            let c1 = (c0 + TILE).min(cols);
+            for r in r0..r1 {
+                for cc in c0..c1 {
+                    dst[cc * rows + r] = src[r * cols + cc];
+                }
+            }
+        }
+    }
+}
+
 /// dW（`[O, C, k]`）。o の群ごとに f64 の蓄積 `[o][kw][c]` を持ち、n 昇順で足す。
 /// x は `[N, T, C]` へ転置して c 方向に連続で読む。
 pub(super) fn dw(a: &Args<'_>, o_group: usize) -> Result<Vec<f32>, BackendError> {
@@ -39,12 +83,7 @@ pub(super) fn dw(a: &Args<'_>, o_group: usize) -> Result<Vec<f32>, BackendError>
     let group_len = mul(o_group, ck)?;
     let mut xt = vec![0f32; mul(mul(n, t)?, c)?];
     xt.par_chunks_mut(t * c).enumerate().for_each(|(ni, dst)| {
-        let src = &a.xs[ni * c * t..(ni + 1) * c * t];
-        for (ci, row) in src.chunks_exact(t).enumerate() {
-            for (s, &v) in row.iter().enumerate() {
-                dst[s * c + ci] = v;
-            }
-        }
+        transpose(&a.xs[ni * c * t..(ni + 1) * c * t], c, t, dst);
     });
     let mut out = vec![0f32; mul(o, ck)?];
     out.par_chunks_mut(group_len).enumerate().for_each_init(
@@ -124,15 +163,21 @@ pub(super) fn dx(a: &Args<'_>) -> Result<Vec<f32>, BackendError> {
     let ct = mul(c, t)?;
     let mut out = vec![0f32; mul(n, ct)?];
     out.par_chunks_mut(ct).enumerate().for_each_init(
-        || {
-            (
-                vec![0usize; t_out + 1],
-                vec![0usize; o],
-                vec![0f64; acc_len],
-                vec![0f32; c],
-            )
+        || Scratch {
+            start: vec![0; t_out + 1],
+            next: vec![0; t_out],
+            items: vec![0; o],
+            hit_tps: Vec::with_capacity(t_out),
+            acc: vec![0f64; acc_len],
         },
-        |(start, items, acc, tmp), (ni, row)| {
+        |sc, (ni, row)| {
+            let Scratch {
+                start,
+                next,
+                items,
+                hit_tps,
+                acc,
+            } = sc;
             // 当たり（t' → o 昇順）の CSR。
             start.fill(0);
             for oi in 0..o {
@@ -140,10 +185,14 @@ pub(super) fn dx(a: &Args<'_>) -> Result<Vec<f32>, BackendError> {
                     start[tp + 1] += 1;
                 }
             }
+            hit_tps.clear();
             for tp in 0..t_out {
+                if start[tp + 1] > 0 {
+                    hit_tps.push(tp);
+                }
                 start[tp + 1] += start[tp];
             }
-            let mut next = start.clone();
+            next.copy_from_slice(&start[..t_out]);
             for oi in 0..o {
                 if let Some(tp) = a.pos[ni * o + oi] {
                     items[next[tp]] = oi;
@@ -153,29 +202,44 @@ pub(super) fn dx(a: &Args<'_>) -> Result<Vec<f32>, BackendError> {
             acc.fill(0.0);
             for kw in 0..k {
                 let wk = &wt[kw * o * c..(kw + 1) * o * c];
-                for tp in 0..t_out {
-                    let hit = &items[start[tp]..start[tp + 1]];
-                    if hit.is_empty() {
-                        continue;
-                    }
+                for &tp in hit_tps.iter() {
                     let Some(s) = (tp + kw).checked_sub(a.padding).filter(|&s| s < t) else {
                         continue;
                     };
-                    tmp.fill(0.0);
-                    for &oi in hit {
-                        let g = a.gs[ni * o + oi];
-                        for (d, &w) in tmp.iter_mut().zip(&wk[oi * c..][..c]) {
-                            *d = w.mul_add(g, *d);
+                    let hit = &items[start[tp]..start[tp + 1]];
+                    let dst = &mut acc[s * c..][..c];
+                    for c0 in (0..c).step_by(LANES) {
+                        let len = LANES.min(c - c0);
+                        let mut tmp = [0f32; LANES];
+                        for &oi in hit {
+                            let g = a.gs[ni * o + oi];
+                            let wr = &wk[oi * c + c0..][..len];
+                            // 満幅は固定長配列でレジスタに保つ（端数は可変長）。
+                            if let Some(wr) = wr.first_chunk::<LANES>() {
+                                for (d, &w) in tmp.iter_mut().zip(wr) {
+                                    *d = w.mul_add(g, *d);
+                                }
+                            } else {
+                                for (d, &w) in tmp[..len].iter_mut().zip(wr) {
+                                    *d = w.mul_add(g, *d);
+                                }
+                            }
                         }
-                    }
-                    for (d, &v) in acc[s * c..][..c].iter_mut().zip(tmp.iter()) {
-                        *d += f64::from(v);
+                        for (d, &v) in dst[c0..c0 + len].iter_mut().zip(&tmp[..len]) {
+                            *d += f64::from(v);
+                        }
                     }
                 }
             }
-            for s in 0..t {
-                for (ci, &v) in acc[s * c..][..c].iter().enumerate() {
-                    row[ci * t + s] = v as f32;
+            for s0 in (0..t).step_by(TILE) {
+                let s1 = (s0 + TILE).min(t);
+                for c0 in (0..c).step_by(TILE) {
+                    let c1 = (c0 + TILE).min(c);
+                    for s in s0..s1 {
+                        for ci in c0..c1 {
+                            row[ci * t + s] = acc[s * c + ci] as f32;
+                        }
+                    }
                 }
             }
         },
