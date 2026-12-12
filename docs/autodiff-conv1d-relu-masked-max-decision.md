@@ -1,6 +1,6 @@
 # conv1d＋relu＋マスク付き max の公開メソッド（融合 Op 段 1）の決定記録
 
-イシュー #5125（親 #5124）。本書は決定の記録で、コード・依存・CI・`docs/spec`・tolerance・baseline は変えない。ここに書くメソッドの実装は #5126〜#5129、測定は #5130（メソッド本体は #5127 で実装済み・未公開）。段 0 の設計は `docs/autodiff-conv-pool-fused-op-design.md`、測定は `docs/perf/train-c3-step-breakdown.md` §29。
+イシュー #5125（親 #5124）。本書は決定の記録で、コード・依存・CI・`docs/spec`・tolerance・baseline は変えない。ここに書くメソッドの実装は #5126〜#5129、測定は #5130（メソッド本体は #5127 で実装済み・0.18.0 で公開）。段 0 の設計は `docs/autodiff-conv-pool-fused-op-design.md`、測定は `docs/perf/train-c3-step-breakdown.md` §29。
 
 ## 1. 所有者の判断（2026-12-12）
 
