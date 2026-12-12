@@ -2690,6 +2690,41 @@ fn pairwise_distance_create_graph_is_rejected_via_facade() {
     assert_create_graph_rejected("pairwise_distance", &tape, &child, &loss);
 }
 
+/// `conv1d_relu_masked_max` は融合した形（N = 3）でも合成へ戻る形（N = 1）でも、勾配が流れるとき
+/// 二階微分を型付きエラーで拒否する。拒否後の child は空のまま。
+#[test]
+fn conv1d_relu_masked_max_create_graph_is_rejected_via_facade() {
+    for (n, fused) in [(3usize, 1u64), (1, 0)] {
+        let tape = fandhe_ai::tape();
+        let child = fandhe_ai::tape();
+        let x = tape.var(&t(
+            (0..n * 2 * 6).map(|i| (i % 7) as f32 - 3.0).collect(),
+            &[n, 2, 6],
+        ));
+        let w = tape.var(&t(
+            (0..4 * 2 * 3).map(|i| (i % 5) as f32 * 0.5 - 1.0).collect(),
+            &[4, 2, 3],
+        ));
+        let mask = Tensor::<bool>::new(vec![true; n * 6], &[n, 6]).unwrap();
+        let _ = fandhe_ai_autodiff::conv_pool_fused::__conv_pool_fused_stats_take();
+        let loss = x
+            .conv1d_relu_masked_max(&w, None, 1, Some(&mask))
+            .unwrap()
+            .sum(None)
+            .unwrap();
+        let st = fandhe_ai_autodiff::conv_pool_fused::__conv_pool_fused_stats_take();
+        assert_eq!(st.fwd_fused, fused, "n={n} {st:?}");
+        match tape.backward_create_graph(&loss, &child) {
+            Err(AutodiffError::Backward(m)) => {
+                assert!(m.contains("conv1d_relu_masked_max"), "n={n} {m}");
+            }
+            Err(e) => panic!("n={n}: Backward ではない: {e:?}"),
+            Ok(_) => panic!("n={n}: 拒否されなかった"),
+        }
+        assert_eq!(child.leaf_count(), 0, "n={n}: 拒否後は child が空");
+    }
+}
+
 /// `IndexedScatterReduce` の `Prod` の拒否範囲（イシュー #3977・決定記録 §74）: 隣接スロットの積が
 /// overflow する寄与列（排他的積は有限で、1 階は有限のまま）は子テープへ書く前に型付きで拒否される。
 /// 受理側は `scatter_reduce_prod_create_graph_via_facade`。
