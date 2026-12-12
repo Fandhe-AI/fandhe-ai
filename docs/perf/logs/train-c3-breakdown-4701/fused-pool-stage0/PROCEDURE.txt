@@ -69,3 +69,16 @@
 - 正しさ: --verify-fused 60 は不一致 0・発火 3 回/step・戻り 0。K2 に当たらない。
 - 結果: off 46526.3・on 59662.8 µs、Δ −13136.5、S_pair 3183.3。「それ以外 -> Unsupported のまま」を適用し、#5110 の実装を取り外した。読みは §29.7。
 - 置き場所: cuda-20335eff9/（r<N>-off|on.jsonl・verify-summary.jsonl〔集計行だけ〕・gate.log・driver.log・driver.sh・bin-sha256.txt）、breakdown/ は層 a・層 d の 3 round（診断用。run ごとのゲートなし）。
+
+[CPU の測り直し（2026-12-12・Apple M4 の Mac mini。#5113・#5114 の後）]
+- バイナリ: a92ca7ae3（対照は d349bf233）。引数・順序・ゲート・hard 条件は #5089 と同じ。規則は変えていない。
+- K1 に疎な逆伝播（conv_pool_fused_sparse_bwd）と後段（conv_pool_fused_epilogue）のテストを足した。すべて pass。取り直し 0。
+- 結果: off 25446.1・on 7849.5・ctrl 25471.1 µs、Δ 17596.6、S_pair 116.1。「進む」。読みは §29.8。
+- 置き場所: cpu-a92ca7ae3/。verify は集計行だけ（k1/verify-summary.jsonl）。
+
+[#5093 Metal の測定（2026-12-12・Apple M4 の Mac mini）]
+- バイナリ: 74fdf0fd6（対照は d349bf233）。引数は --device metal で、ほかは CPU と同じ。順序・ゲートも同じ。取り直し 0。
+- K2: 当たらない（parity 10 件・--verify-fused 60 とも不一致 0）。
+- 結果: off 20925.4・on 18834.1・ctrl 20915.3 µs、Δ 2091.3、S_pair 91.8。「打ち切る」（能力は Unsupported のまま）。読みは §29.9。
+- コマンドバッファ数: off 16・on 13／step。fixed_cost_diag には該当のカウンタがないため、MetalContext の診断カウンタで数えた（手順との違い）。
+- 置き場所: metal-74fdf0fd6/（breakdown/ は層 a・層 d の 3 round、diag/ はコマンドバッファ数と x の並べ直しの診断。どちらも判定に使わない）。

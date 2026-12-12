@@ -1,0 +1,57 @@
+2026-12-12T03:41:12Z lock acquired claude-stage0-metal-81315
+2026-12-12T03:41:12Z K2 test backend_metal_parity: cargo test --release -p fandhe-ai-backend-metal --test conv_pool_fused_parity -- --include-ignored --test-threads=1
+2026-12-12T03:41:39Z K2 test backend_metal_parity rc=0
+2026-12-12T03:41:39Z K2 test backend_metal_all: cargo test --release -p fandhe-ai-backend-metal -- --test-threads=1
+2026-12-12T03:42:07Z K2 test backend_metal_all rc=0
+2026-12-12T03:42:07Z K2 test example_unit: cargo test --release -p fandhe-ai --example c3_train_breakdown
+2026-12-12T03:42:38Z K2 test example_unit rc=0
+2026-12-12T03:42:42Z verify-fused 74fdf0fd6 rc=0
+2026-12-12T03:42:42Z K2 pass for 74fdf0fd6
+2026-12-12T03:44:53Z spotlight calm
+2026-12-12T03:45:23Z start main r1 off try=0
+2026-12-12T03:45:55Z done main r1 off
+2026-12-12T03:46:25Z start main r1 on try=0
+2026-12-12T03:46:57Z done main r1 on
+2026-12-12T03:47:27Z start main r1 ctrl try=0
+2026-12-12T03:47:59Z done main r1 ctrl
+2026-12-12T03:48:29Z start main r2 ctrl try=0
+2026-12-12T03:49:01Z done main r2 ctrl
+2026-12-12T03:49:31Z start main r2 on try=0
+2026-12-12T03:50:02Z done main r2 on
+2026-12-12T03:50:33Z start main r2 off try=0
+2026-12-12T03:51:04Z done main r2 off
+2026-12-12T03:51:34Z start main r3 off try=0
+2026-12-12T03:52:06Z done main r3 off
+2026-12-12T03:52:36Z start main r3 on try=0
+2026-12-12T03:53:08Z done main r3 on
+2026-12-12T03:53:38Z start main r3 ctrl try=0
+2026-12-12T03:54:10Z done main r3 ctrl
+2026-12-12T03:54:40Z start main r4 ctrl try=0
+2026-12-12T03:55:12Z done main r4 ctrl
+2026-12-12T03:55:42Z start main r4 on try=0
+2026-12-12T03:56:13Z done main r4 on
+2026-12-12T03:56:43Z start main r4 off try=0
+2026-12-12T03:57:15Z done main r4 off
+2026-12-12T03:57:45Z start main r5 off try=0
+2026-12-12T03:58:17Z done main r5 off
+2026-12-12T03:58:47Z start main r5 on try=0
+2026-12-12T03:59:19Z done main r5 on
+2026-12-12T03:59:49Z start main r5 ctrl try=0
+2026-12-12T04:00:21Z done main r5 ctrl
+2026-12-12T04:00:21Z judgment done
+2026-12-12T04:00:54Z cb off rc=0
+2026-12-12T04:00:56Z cb on rc=0
+2026-12-12T04:01:27Z breakdown r1 a off rc=0
+2026-12-12T04:01:59Z breakdown r1 a on rc=0
+2026-12-12T04:02:31Z breakdown r1 d off rc=0
+2026-12-12T04:03:02Z breakdown r1 d on rc=0
+2026-12-12T04:03:44Z breakdown r2 a off rc=0
+2026-12-12T04:04:26Z breakdown r2 a on rc=0
+2026-12-12T04:05:07Z breakdown r2 d off rc=0
+2026-12-12T04:05:39Z breakdown r2 d on rc=0
+2026-12-12T04:06:21Z breakdown r3 a off rc=0
+2026-12-12T04:07:02Z breakdown r3 a on rc=0
+2026-12-12T04:07:34Z breakdown r3 d off rc=0
+2026-12-12T04:08:16Z breakdown r3 d on rc=0
+2026-12-12T04:08:16Z ALL DONE
+2026-12-12T04:08:16Z lock released
