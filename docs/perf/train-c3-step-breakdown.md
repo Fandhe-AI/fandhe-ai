@@ -1529,9 +1529,9 @@ MLX 0.32.2・`~/mlx-c3/c3_bench.py`（§27.5 と同じスクリプト）・5 rou
 - 機体は Mac mini（M4）1 台・1 回・5 round。M5・M4 Max・CUDA・powermetrics・Metal System Trace は測っていない。
 - CPU の fill の 2 つに分かれる揺れの原因と、Metal の層 a の conv 区間の小さな増加の原因は調べていない。
 
-## 29. 融合 Op 段 0 の CPU の測定（C1・#5086、本判定・#5089）
+## 29. 融合 Op 段 0 の測定（CPU: C1・#5086、本判定・#5089。CUDA: #5095）
 
-ツリー #5098 の段 0（内部 Op `Op::Conv1dReluAddMax`。設計は `docs/autodiff-conv-pool-fused-op-design.md`）の CPU を Mac mini（Apple M4）で測った。判定規則は計測前に `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/RULE.txt` へ固定してあり、本節はその結果の記録である。所有者の判断はまだ出ていない（判断待ち）。実データの結果は `fused-pool-stage0/realdata-5096/RESULT.md`（別 PR。マージ後に存在する）。
+ツリー #5098 の段 0（内部 Op `Op::Conv1dReluAddMax`。設計は `docs/autodiff-conv-pool-fused-op-design.md`）の CPU を Mac mini（Apple M4）で測った。判定規則は計測前に `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/RULE.txt` へ固定してあり、本節はその結果の記録である。CPU の判定は「所有者の判断」の帯に入り、所有者は 2026-12-12 に段 0 を続けると決めた（29.3）。CUDA は基準に届かず能力を外した（29.7）。実データの結果は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/realdata-5096/RESULT.md`。29.1〜29.5 の条件・ログ・hard 条件は次のとおり（CPU の測定）。
 
 - 条件: Apple M4（Mac mini）・2026-12-11・層 0・T=135・batch 64・mask add・warmup 10・計測 60 step・5 round。off と on は同じバイナリの `--fused-pool off|on`、ctrl は融合のない `d349bf233`。奇数 round は off→on→ctrl、偶数 round は ctrl→on→off。フラグの渡し方・実施記録は `PROCEDURE.txt` の末尾。
 - ログ: `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage0/`（`c1-760260428/`・`cpu-9f936dfd5/`・`k1-9f936dfd5/`・`gate_outer.log`・`driver.log`・`driver.sh`・`bin-sha256.txt`）。
@@ -1575,8 +1575,8 @@ step 時間（µs。round ごとの値は 29.4）:
 - Δ = 12010.4 µs（12.01 ms）、S_pair = 177.2 µs。off と ctrl の差は −42.9 µs で S_pair 以内。hard 条件は成立。
 - RULE の表では 8.0 ms <= Δ < 13.0 ms の「所有者の判断」に当たる。「進む」（Δ >= 13.0 ms）には届かず、「打ち切る」（Δ < 8.0 ms）でもない。
 - on の 13.48 ms は MLX CPU の 20.11 ms（§28.1・§28.3 と同じ値）より 1.49 倍速い（現行の off は 1.27 倍遅い側）。
-- 見積もり（RULE が写す親 #5098 の記載。推定で判定には使わない）は段 0 の CPU 4.2〜7.2 ms（詰め物の省略あり）・Δ は約 16〜21 ms だった。実測の Δ 12.01 ms はこれより小さく、on の step は見積もりより遅い。残り 13.5 ms の内訳は測っていない。
-- 所有者の判断は出ていない。判断が出るまで段 1 には進まない。
+- 見積もり（RULE が写す親 #5098 の記載。推定で判定には使わない）は段 0 の CPU 4.2〜7.2 ms（詰め物の省略あり）・Δ は約 16〜21 ms だった。実測の Δ 12.01 ms はこれより小さく、on の step は見積もりより遅い。残り 13.5 ms の内訳は 29.6。
+- 所有者の判断（2026-12-12）: 段 0 を続ける。Metal（#5090〜#5092）と CUDA（#5094）の実装へ進み、並行して CPU の残り時間の内訳を測る。段 1 に進むかは含まず、Metal の結果と内訳を見てから改めて判断する。
 
 ### 29.4 round ごとの値（µs）
 
@@ -1602,5 +1602,68 @@ C1（`760260428`）:
 
 ### 29.5 制約
 
-- Mac mini（M4）1 台・1 回・5 round。M5・CUDA・Metal・実データは本節に含まない。
-- 本判定の on の残り 13.5 ms（逆伝播・conv 以外の区間）の内訳は未測定。
+- 29.1〜29.4 は Mac mini（M4）1 台・1 回・5 round の CPU の値。M5 は測っていない。Metal（#5093）は未測定。CUDA は 29.7、実データは `realdata-5096/RESULT.md`。
+
+### 29.6 CPU の融合 on に残る時間の内訳（`9f936dfd5`・診断用）
+
+2026-12-12 に Mac mini（Apple M4）で、本判定と同じ条件（T=135・mask add・warmup 10・計測 60 step・5 round の中央値）の層 a（区間別）と層 d（逆伝播の段別）を off／on で測った。判定には使わない。ログは `fused-pool-stage0/cpu-breakdown-9f936dfd5/`（集計は `analyze.py`）。
+
+- 層 0 は off 25524.0・on 13504.7 µs で、本判定（25494.9・13484.5）と 0.2% 以内で一致した。層 a・層 d の step（on 13502.2・13431.7 µs）も層 0 と 1% 以内で、区間計時の上乗せは小さい。
+- 事後の ps ゲートが 4 回発火し、その run は値を捨てて取り直した（`discarded-*.jsonl`）。採用した round 1 の層 a・on だけ 14969.2 µs と高い（残り 4 本は 13411.7〜13516.9）。
+
+| 区間（µs） | off | on |
+| --- | --- | --- |
+| 順伝播 conv1d＋relu＋mask＋max（層 a。off は 4 区間の和） | 9096.6 | 5878.3 |
+| 逆伝播 融合 Op（層 d。off は Conv2d・Max・Add・Relu の和） | 14623.1 | 5975.2 |
+| 逆伝播 勾配の足し込み（accumulate_add。2 回） | 631.5 | 556.1 |
+| 逆伝播 Reshape | 226.5 | 219.9 |
+| 逆伝播 Embedding | 182.8 | 181.3 |
+| AdamW 更新（層 a） | 244.7 | 241.9 |
+| step 全体（層 a） | 25472.0 | 13502.2 |
+
+- 順伝播と逆伝播の内訳は別の run の中央値なので、足しても step とぴったりは合わない。
+- on の step の約 88% が融合 Op の順伝播と逆伝播にある。見積もり（4.2〜7.2 ms）を超えた分もこの 2 つにある。
+- 次は未測定で、コードを読んだ推定。改善は #5113（逆伝播）・#5114（順伝播）で行う。
+  - 逆伝播: dW は x を `C*T` 要素おきに読み、dX は空の時間位置も毎回なめる。どちらも 1 要素ずつの計算で、メモリの連続した向きに並べ替えられる。
+  - 順伝播: 窓の詰め込みは 1 要素ごとに範囲を検査し、relu・mask・max も 1 要素ずつ処理する。
+
+### 29.7 CUDA の測定（#5095・`20335eff9`）
+
+2026-12-12 に DGX Spark（GB10）で測った。`20335eff9` は CUDA の順伝播（#5094・PR #5110。既存カーネルの合成）を含み、疎な逆伝播は参照核（ホストの 1 スレッド）を使う。
+
+- 条件: 層 0・T=135・batch 64・mask add・release・warmup 10・計測 60 step・5 round。同じバイナリの `--fused-pool off|on` を、奇数 round は off→on、偶数 round は on→off の順に流した。
+- 対照（ctrl）はない。融合のない `d349bf233` の測定用 example が `--device cuda` に対応していないため。「off と main の差が S_pair 以内」は確かめていない。
+- ゲート: 各 run の前は load1 < 1.0 かつ compute-apps 0。後は自分の負荷が load1 に残るため、load1 < 20 かつ compute-apps 0 とした（実際の事後の load1 は 0.83〜1.03）。取り直しは 0。
+- 正しさ: `--verify-fused 60` は不一致 0・発火 3 回/step・順伝播の戻り 0・逆伝播 180 回すべて疎（参照核）。K2 には当たっていない。
+- 上の対照を除く hard 条件は成立（全 10 run で all_finite・pad_row_zero が true、loss_first は 2.1988368 で一致、発火 3 回/step・戻り 0・round 5）。
+
+| 区分（µs） | 中央値 | min–max |
+| --- | --- | --- |
+| off | 46526.3 | 44946.5–46906.6 |
+| on | 59662.8 | 57174.9–60358.2 |
+
+| round | off | on |
+| --- | --- | --- |
+| 1 | 45158.8 | 60265.9 |
+| 2 | 46663.6 | 59662.8 |
+| 3 | 46526.3 | 57174.9 |
+| 4 | 46906.6 | 60358.2 |
+| 5 | 44946.5 | 58001.5 |
+
+- Δ = −13136.5 µs（−13.14 ms。on の方が遅い）、S_pair = 3183.3 µs。
+- 暫定の基準（Δ >= 8.0 ms かつ Δ > S_pair なら能力を残す）に届かないため、RULE の「それ以外 → `Unsupported` のまま」を適用した。CUDA の順伝播の実装（PR #5110）は取り外し、CUDA では融合入口を呼んでも eager の合成で計算する。
+
+内訳（診断用。判定には使わない。3 round の中央値。`cuda-20335eff9/breakdown/`。この 3 round は run の前後のゲートを通していない）:
+
+| 区間（µs） | off | on |
+| --- | --- | --- |
+| 順伝播 conv1d＋relu＋mask＋max（層 a。off は round ごとの 4 区間の和） | 18325.1 | 27376.9 |
+| 逆伝播 融合 Op（層 d。off は round ごとの Conv2d・Max・Relu・Add の和） | 23060.2 | 26869.8 |
+| 逆伝播 全体（層 d） | 27009.8 | 30499.1 |
+
+- 逆伝播: on は CUDA に疎な逆伝播の能力がないため、ホストの 1 スレッドの参照核で計算した。off の対応する 4 つの VJP の和より約 3.8 ms 遅い。
+- 順伝播: on は off より約 9.1 ms 遅い。主因は特定していない。GPU の呼び出しは off と同じ 6 つ（im2col・行列積・bias 加算・relu・mask 加算・max）で、融合しても減っていない（relu と mask 加算をまとめる CUDA の elementwise 融合は既定 OFF で、測定でも有効にしていない）。コードで確かめた on だけの処理は次の 3 つで、どれが効いているかは測っていない。
+  - 入口の検査: x・w・b・mask の全要素をホストの 1 スレッドで調べる。
+  - 最大値の位置の探索: 全 lane をホストの 1 スレッドで調べる。
+  - 転置された x の並べ直し: off は 3 枝で 1 回の結果を共有するが、on は枝ごとに行う。
+- 専用カーネルや GPU での逆伝播は本測定の対象外で、効果は分からない。

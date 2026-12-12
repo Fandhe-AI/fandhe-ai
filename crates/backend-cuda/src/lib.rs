@@ -63,7 +63,6 @@
 //!   （`set_tf32_gemm_enabled`／`tf32_gemm_enabled`）は互換ラッパー（`precision.rs` 冒頭参照）。
 
 mod context_cache;
-mod conv_pool_fused;
 pub mod device;
 mod elementwise;
 mod error;
