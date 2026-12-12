@@ -1,7 +1,7 @@
-//! イシュー #5090: 融合順伝播（1 dispatch）と同じ Metal の eager 合成の bit 一致（実機 `#[ignore]`）。
+//! イシュー #5090・#5092: 融合 Op（順伝播 1 dispatch・疎な逆伝播 dX・dW・db）と同じ Metal の eager 合成の bit 一致（実機 `#[ignore]`）。
 //!
 //! 判定は `to_bits`（許容誤差は使わない）。不一致なら tolerance を足さず、能力を `Unsupported` に戻して所有者へ戻す。
-//! 実行: `cargo test -p fandhe-ai-backend-metal --release --test conv_pool_fused_parity -- --ignored --nocapture --test-threads=1`
+//! 実行: `cargo test -p fandhe-ai-backend-metal --release --test conv_pool_fused_parity -- --include-ignored --nocapture --test-threads=1`
 
 #![cfg(target_os = "macos")]
 
@@ -158,14 +158,22 @@ fn run(cs: &Case, fused: bool) -> Out {
 /// `cw`（`[n, o]`）は loss の重みで、そのまま融合 Op の上流勾配 g になる。
 fn run_cw(cs: &Case, fused: bool, cw: Option<Vec<f32>>) -> Out {
     let (x, w, b, mask) = cs.tensors();
+    let cw = cw.unwrap_or_else(|| (0..cs.n * cs.o).map(|i| 1.0 + 0.37 * i as f32).collect());
+    run_tensors(&(x, w, b, mask), cs.pad, cw, fused)
+}
+
+type Inputs = (Tensor<f32>, Tensor<f32>, Option<Tensor<f32>>, Tensor<f32>);
+
+fn run_tensors((x, w, b, mask): &Inputs, pad: usize, cw: Vec<f32>, fused: bool) -> Out {
+    let (n, o) = (x.shape()[0], w.shape()[0]);
     let tape = Tape::new_with_ops(Box::new(MetalBackendOps::new()));
-    let (xv, wv) = (tape.var(&x), tape.var(&w));
+    let (xv, wv) = (tape.var(x), tape.var(w));
     let bv = b.as_ref().map(|b| tape.var(b));
-    let mv = tape.var_no_grad(&mask);
+    let mv = tape.var_no_grad(mask);
     let pooled = if fused {
-        __conv1d_relu_add_max(&xv, &wv, bv.as_ref(), &mv, cs.pad).unwrap()
+        __conv1d_relu_add_max(&xv, &wv, bv.as_ref(), &mv, pad).unwrap()
     } else {
-        xv.conv1d(&wv, bv.as_ref(), 1, cs.pad, 1, 1)
+        xv.conv1d(&wv, bv.as_ref(), 1, pad, 1, 1)
             .unwrap()
             .relu()
             .add(&mv)
@@ -173,13 +181,7 @@ fn run_cw(cs: &Case, fused: bool, cw: Option<Vec<f32>>) -> Out {
             .max(Some(2))
             .unwrap()
     };
-    let cw = tape.var_no_grad(
-        &Tensor::new(
-            cw.unwrap_or_else(|| (0..cs.n * cs.o).map(|i| 1.0 + 0.37 * i as f32).collect()),
-            &[cs.n, cs.o],
-        )
-        .unwrap(),
-    );
+    let cw = tape.var_no_grad(&Tensor::new(cw, &[n, o]).unwrap());
     let loss = pooled.mul(&cw).unwrap().sum(None).unwrap();
     let g = tape.backward(&loss).unwrap();
     let get = |v: &fandhe_ai_autodiff::Var<'_>| bits(g.get(v).ok().flatten().unwrap());
@@ -196,21 +198,29 @@ fn compare(cs: Case, tag: &str) {
 }
 
 fn compare_cw(cs: Case, tag: &str, cw: Option<Vec<f32>>) {
-    compare_parts(cs, tag, cw, true);
+    compare_with(tag, false, &|fused| run_cw(&cs, fused, cw.clone()));
 }
 
-/// `check_dx = false` は dX だけ照合しない（pooled・dW・db と経路の検査は同じ）。
-fn compare_parts(cs: Case, tag: &str, cw: Option<Vec<f32>>, check_dx: bool) {
+/// eager（`run(false)`）と融合（`run(true)`）の pooled・dX・dW・db が `to_bits` 一致し、融合の疎な逆伝播が
+/// GPU で動いたことを確かめる。`expect_dx_route` は eager の dX が統合 GEMM 経路を通ったことの確認
+/// （比較の相手が本番の eager の dX 経路である証拠。c3 の形だけで要求する）。
+fn compare_with(tag: &str, expect_dx_route: bool, run: &dyn Fn(bool) -> Out) {
     let eager_before = __diagnostic_conv_route_counters();
-    let eager = run_cw(&cs, false, cw.clone());
+    let eager = run(false);
     let eager_after = __diagnostic_conv_route_counters();
     assert!(
         eager_after.fwd_simdgroup > eager_before.fwd_simdgroup,
         "{tag}: eager が統合 GEMM を通っていない"
     );
+    if expect_dx_route {
+        assert!(
+            eager_after.dx_simdgroup > eager_before.dx_simdgroup,
+            "{tag}: eager の dX が統合 GEMM を通っていない"
+        );
+    }
 
     let _ = __conv_pool_fused_stats_take();
-    let fused = run_cw(&cs, true, cw);
+    let fused = run(true);
     let stats = __conv_pool_fused_stats_take();
     assert_eq!(
         stats.fwd_fused, 1,
@@ -222,9 +232,7 @@ fn compare_parts(cs: Case, tag: &str, cw: Option<Vec<f32>>, check_dx: bool) {
     );
 
     same(&fused.pooled, &eager.pooled, &format!("{tag}: pooled"));
-    if check_dx {
-        same(&fused.dx, &eager.dx, &format!("{tag}: dX"));
-    }
+    same(&fused.dx, &eager.dx, &format!("{tag}: dX"));
     same(&fused.dw, &eager.dw, &format!("{tag}: dW"));
     if let (Some(a), Some(b)) = (&fused.db, &eager.db) {
         same(a, b, &format!("{tag}: db"));
@@ -264,7 +272,8 @@ fn fused_matches_eager_bits_c3_and_edges() {
     let _l = serialize();
     let _s = Switches::set(true, true);
     for k in [3usize, 5, 7] {
-        compare(base(64, 64, 135, 128, k, k / 2), &format!("c3 k={k}"));
+        let cs = base(64, 64, 135, 128, k, k / 2);
+        compare_with(&format!("c3 k={k}"), true, &|f| run_cw(&cs, f, None));
     }
     compare(base(53, 64, 135, 128, 3, 1), "c3 n=53");
     for t in [1usize, 31, 32, 33, 143, 144, 145, 288, 300] {
@@ -398,16 +407,103 @@ fn backward_special_upstream_matches_eager_bits() {
         "積が inf",
         Some(vec![3.0e38; 4 * o]),
     );
-    // dX は参照核（CPU）が求めるので非正規化数が残り、0 に落とす GPU の eager と一致しない。
-    // dX を GPU で求める #5092 で `check_dx` を true に戻す。
-    compare_parts(
+    compare_cw(
         Case {
             kind: 4,
             ..base(4, c, t, o, 3, 1)
         },
         "積が非正規化数",
         Some(vec![1.0e-9; 4 * o]),
+    );
+    // 積が正規化数の下限をまたぐ g。
+    for gv in [1.0e-8f32, 1.0e-7] {
+        compare_cw(
+            Case {
+                kind: 4,
+                ..base(4, c, t, o, 3, 1)
+            },
+            &format!("積が下限をまたぐ g={gv:e}"),
+            Some(vec![gv; 4 * o]),
+        );
+    }
+    compare_cw(
+        base(3, c, t, o, 3, 1),
+        "k=3 で g = -0",
+        Some(vec![-0.0; 3 * o]),
+    );
+}
+
+/// 各 o の最大位置を `peaks[o]` に固定した入力。チャネル 0 は x = 0 で、w[o, 0, kw] = `w0[o * k + kw]` が
+/// dX だけに効く。チャネル `o + 1` に位置 `peaks[o]` の one-hot を置き、w[o, o + 1, pad] = 1 で conv の出力へ写す。
+/// `peaks` が足りない o（`o >= peaks.len()`）は出力が全 0 になる。形は C = 8・O = 8（`peaks.len() <= 7`）。
+fn onehot_inputs(n: usize, t: usize, k: usize, pad: usize, peaks: &[usize], w0: &[f32]) -> Inputs {
+    let (c, o) = (8usize, 8usize);
+    assert!(peaks.len() <= 7 && w0.len() == o * k && pad < k);
+    let t_out = t + 2 * pad + 1 - k;
+    let mut x = vec![0.0f32; n * c * t];
+    for ni in 0..n {
+        for (j, &p) in peaks.iter().enumerate() {
+            x[(ni * c + j + 1) * t + p] = 1.0;
+        }
+    }
+    let mut w = vec![0.0f32; o * c * k];
+    for oi in 0..o {
+        for kw in 0..k {
+            w[(oi * c) * k + kw] = w0[oi * k + kw];
+        }
+        if oi < peaks.len() {
+            w[(oi * c + oi + 1) * k + pad] = 1.0;
+        }
+    }
+    (
+        Tensor::new(x, &[n, c, t]).unwrap(),
+        Tensor::new(w, &[o, c, k]).unwrap(),
+        None,
+        Tensor::new(vec![0.0; n * t_out], &[n, 1, t_out]).unwrap(),
+    )
+}
+
+const CANCEL: [f32; 5] = [
+    281_474_976_710_656.0, // 2^48
+    16_777_216.0,          // 2^24
+    1.0,
+    -281_474_976_710_656.0,
+    -16_777_216.0,
+];
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存"]
+fn backward_dx_cancellation_matches_eager_bits() {
+    let _l = serialize();
+    let _s = Switches::set(true, true);
+    let (n, o) = (2usize, 8usize);
+    // kw 方向: s = 4 に、o = kw の tp = 6 - o から 5 項が別々に当たる。
+    let (k, pad, t) = (5usize, 2usize, 16usize);
+    let peaks: Vec<usize> = (0..5).map(|oi| 6 - oi).collect();
+    let mut w0 = vec![0.5f32; o * k];
+    for kw in 0..5 {
+        w0[kw * k + kw] = CANCEL[kw];
+    }
+    let inp = onehot_inputs(n, t, k, pad, &peaks, &w0);
+    compare_with("dX kw 方向の相殺", false, &|f| {
+        run_tensors(&inp, pad, vec![1.0; n * o], f)
+    });
+    // o 方向: 同じ tp に 5 つの o が当たり、f32 の `fma` 連鎖が o の順序に敏感になる。
+    let (k, pad, t) = (1usize, 0usize, 16usize);
+    let mut w0 = vec![0.0f32; o];
+    w0[..5].copy_from_slice(&CANCEL);
+    let inp = onehot_inputs(n, t, k, pad, &[4; 5], &w0);
+    compare_with("dX o 方向の相殺", false, &|f| {
+        run_tensors(&inp, pad, vec![1.0; n * o], f)
+    });
+    // 1 つ 1 つの積は非正規化数で、合計は正規化数になる（連鎖の途中の flush の違いを検出する）。
+    let mut w0 = vec![0.0f32; o];
+    w0[..5].fill(3.0e-20);
+    let inp = onehot_inputs(n, t, k, pad, &[4; 5], &w0);
+    compare_with(
+        "dX 積が非正規化数・合計は正規化数",
         false,
+        &|f| run_tensors(&inp, pad, vec![1.0e-19; n * o], f),
     );
 }
 
@@ -454,13 +550,13 @@ fn backward_direct_call_matches_reference_with_non_finite() {
             db: mask & 4 != 0,
         };
         let got = ops.conv1d_relu_add_max_backward(&x, &w, &arg, &g, pad, need);
-        if !(need.dw || need.db) {
+        if mask == 0 {
             assert!(
                 matches!(
                     got,
                     Err(fandhe_ai_tensor_core::BackendError::Unsupported(_))
                 ),
-                "need={mask}: dW・db 要求なしは Unsupported"
+                "need=0: 要求なしは Unsupported"
             );
             continue;
         }
@@ -476,6 +572,30 @@ fn backward_direct_call_matches_reference_with_non_finite() {
                 same(&bits(a), &bits(b), &format!("need={mask}: {name}"));
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存"]
+fn backward_direct_call_with_no_hits_gives_positive_zero_dx() {
+    use fandhe_ai_tensor_core::BackendOps;
+    use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed;
+    let _l = serialize();
+    let (x, w, arg, g, pad) = direct_inputs();
+    let none = Tensor::new(vec![-1i32; arg.shape().iter().product()], arg.shape()).unwrap();
+    let need = ConvPoolNeed {
+        dx: true,
+        dw: true,
+        db: true,
+    };
+    let got = MetalBackendOps::new()
+        .conv1d_relu_add_max_backward(&x, &w, &none, &g, pad, need)
+        .unwrap();
+    for (name, t) in [("dx", got.dx), ("dw", got.dw), ("db", got.db)] {
+        assert!(
+            bits(&t.unwrap()).iter().all(|&b| b == 0),
+            "{name} が +0 でない"
+        );
     }
 }
 
@@ -510,13 +630,13 @@ fn backward_rejects_bad_arg_and_single_batch() {
 
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存"]
-fn backward_dw_db_is_single_round_trip() {
+fn backward_all_grads_is_single_round_trip() {
     use fandhe_ai_tensor_core::BackendOps;
     use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed;
     let _l = serialize();
     let (x, w, arg, g, pad) = direct_inputs();
     let need = ConvPoolNeed {
-        dx: false,
+        dx: true,
         dw: true,
         db: true,
     };

@@ -490,7 +490,7 @@ pub(crate) mod relu_mask_max_model;
 #[cfg(target_os = "macos")]
 pub(crate) mod conv_pool_fused;
 pub(crate) mod conv_pool_fused_model;
-// 同 Op の疎な逆伝播 dW・db（イシュー #5091）。計画と逐語モデルは GPU 非依存。
+// 同 Op の疎な逆伝播 dX・dW・db（イシュー #5091・#5092）。計画と逐語モデルは GPU 非依存。
 #[cfg(target_os = "macos")]
 pub(crate) mod conv_pool_fused_backward;
 pub(crate) mod conv_pool_fused_backward_model;

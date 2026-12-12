@@ -1,4 +1,4 @@
-// 融合 Op `conv1d_relu_add_max` の疎な逆伝播 dW・db（イシュー #5091）。
+// 融合 Op `conv1d_relu_add_max` の疎な逆伝播 dX・dW・db（イシュー #5091・#5092）。
 //
 // 単独ではコンパイルできない。`embedding_backward_csr.metal` の後ろへ連結し、その `ebc_f64_*`
 // （IEEE 754 binary64 逐次加算の 64bit 整数エミュレーション）を共有する（起動側 `conv_pool_fused_backward.rs`）。
@@ -7,10 +7,15 @@
 //   dW[o,c,kw]: +0 から n 昇順に、arg[n,o] >= 0 かつ i = arg + kw - pad が [0, t) の項だけ
 //               `g[n,o] * x[n,c,i]`（f32 の積）を binary64 へ広げて加算し、最後に 1 回だけ f32 へ丸める
 //   db[o]     : +0 から n 昇順に arg[n,o] >= 0 の `g[n,o]` を広げて加算し、1 回だけ丸める
+//   dX[n,c,s] : +0 から kw 昇順に、tp = s + pad - kw が [0, t_out) の項だけ
+//               `dcol = fma(w[o,c,kw], g[n,o], dcol)`（f32。dcol は +0 始まり、arg[n,o] == tp の o を昇順）を
+//               広げて加算し、1 回だけ丸める。当たりが 0 件でも +0 を足す。当たり表はホストの CSR
+//               （行 n * t_out + tp、o 昇順）。o 方向を f32 の `fma` にするのは、eager の GEMM と
+//               非正規化数の扱いを揃えるため（soft-f64 にすると非正規化数が残る）
 // 加算が 1 回だけでも bit コピーへ近道しない（`+0 + (-0) = +0`）。NaN は quiet NaN に正規化する。
 // 1 スレッド 1 出力要素。barrier・threadgroup memory・atomic・simdgroup は使わない。
 //
-// 境界検査（REQ-8）: arg・g・x の各読み出し前に `ulong` で添字を実長と比べる。pad で外れる位置は正常で飛ばす。
+// 境界検査（REQ-8）: arg・g・x・w・当たり表の各読み出し前に `ulong` で添字を実長と比べる。pad で外れる位置は正常で飛ばす。
 // 実長超過・不正な arg はホスト検査済みで到達しない想定で、その出力を quiet NaN にする。
 
 kernel void conv1d_relu_add_max_dw_f32(
@@ -105,4 +110,66 @@ kernel void conv1d_relu_add_max_db_f32(
         acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(g[ai])));
     }
     db[gid] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc));
+}
+
+kernel void conv1d_relu_add_max_dx_f32(
+    device const float* w [[buffer(0)]],
+    device const float* g [[buffer(1)]],
+    device const uint* hit_ptr [[buffer(2)]],
+    device const uint* hit_o [[buffer(3)]],
+    device float* dx [[buffer(4)]],
+    constant uint& n [[buffer(5)]],
+    constant uint& c [[buffer(6)]],
+    constant uint& t [[buffer(7)]],
+    constant uint& o [[buffer(8)]],
+    constant uint& k [[buffer(9)]],
+    constant uint& pad [[buffer(10)]],
+    constant uint& t_out [[buffer(11)]],
+    constant uint& w_len [[buffer(12)]],
+    constant uint& g_len [[buffer(13)]],
+    constant uint& ptr_len [[buffer(14)]],
+    constant uint& hit_len [[buffer(15)]],
+    constant uint& dx_len [[buffer(16)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = (ulong)n * (ulong)c * (ulong)t;
+    if ((ulong)gid >= total || (ulong)gid >= (ulong)dx_len) {
+        return;
+    }
+    uint s = gid % t;
+    uint rest = gid / t;
+    uint ci = rest % c;
+    uint n_i = rest / c;
+    ulong acc = ebc_f64_widen(0u);
+    bool bad = false;
+    for (uint kw = 0u; kw < k; ++kw) {
+        long tp = (long)s + (long)pad - (long)kw;
+        if (tp < 0 || tp >= (long)t_out) {
+            continue;
+        }
+        ulong pi = (ulong)n_i * (ulong)t_out + (ulong)tp;
+        if (pi + 1ul >= (ulong)ptr_len) {
+            bad = true;
+            continue;
+        }
+        ulong begin = (ulong)hit_ptr[pi];
+        ulong end = (ulong)hit_ptr[pi + 1ul];
+        if (begin > end || end > (ulong)hit_len) {
+            bad = true;
+            continue;
+        }
+        float dcol = 0.0f;
+        for (ulong h = begin; h < end; ++h) {
+            uint oi = hit_o[h];
+            ulong wi = ((ulong)oi * (ulong)c + (ulong)ci) * (ulong)k + (ulong)kw;
+            ulong gi = (ulong)n_i * (ulong)o + (ulong)oi;
+            if (oi >= o || wi >= (ulong)w_len || gi >= (ulong)g_len) {
+                bad = true;
+                continue;
+            }
+            dcol = fma(w[wi], g[gi], dcol);
+        }
+        acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(dcol)));
+    }
+    dx[gid] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc));
 }
