@@ -1836,7 +1836,7 @@ CPU の on に残る時間（層 a・d。5 round の中央値。`ref-mlx-fcb0bf7
 | 実データ（CPU・5040 呼び出し） | 疎な逆伝播 100% | 進む（90% 以上） | `realdata-5096/RESULT.md` |
 
 - 段 1 に進む条件（CPU が「進む」）は満たした。Metal は条件ではなく、段 1 の対象に含めるかを別に決める。
-- 段 1 の案: 4 演算（conv1d・relu・マスク加算・時間方向 max）の複合演算を `Var` のメソッド 1 つとして公開する（`facade` からは `Var` の再エクスポートで届く）。既存の `Var::scaled_dot_product_attention` と同じ「演算としての公開」で、使えない形・backend（CUDA など）では同じ結果を通常の合成で返す。結果は同じ backend の通常の合成と bit 一致する（等級 1 のまま）。
+- 段 1 の案: 4 演算（conv1d・relu・マスク加算・時間方向 max）の複合演算を `Var` のメソッド 1 つとして公開する（`facade` からは `Var` の再エクスポートで届く）。`Var::scaled_dot_product_attention` は専用の Op を持たず既存カーネルの合成だけなので、FUSE-6 に対する前例としては弱い（所有者は FUSE-6 に当たらないと読んだ。理由と反対側の読みは `docs/autodiff-conv1d-relu-masked-max-decision.md` §2）。使えない形・backend（CUDA など）では同じ結果を通常の合成で返す。結果は同じ backend の通常の合成と bit 一致する（等級 1 のまま）。
 
 段 1 に要る承認:
 
