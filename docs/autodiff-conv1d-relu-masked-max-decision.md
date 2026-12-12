@@ -4,14 +4,14 @@
 
 ## 1. 所有者の判断（2026-12-12）
 
-出典は #5124 本文の「承認」節（所有者がチャットで承認）。
+出典は #5124 本文の「承認」節（<https://github.com/Fandhe-AI/fandhe-ai/issues/5124>。所有者がチャットで承認したため、承認コメントの URL はない）。
 
 | 項目 | 決定 |
 | --- | --- |
 | Metal | 実装を残し、段 1 の対象に含める。段 0 の Metal は Δ 4.70 ms（20.90 → 16.20 ms）で、RULE の「所有者の判断」の帯（`docs/perf/train-c3-step-breakdown.md` §29.13） |
 | FUSE-6 | この公開は当たらないと読む（§2） |
 | API の形 | §3 |
-| 実装 | 子 issue #5126〜#5131。内部トレイト `BackendOps` へのメソッド 1 つの追加を含む（公開面には出ない） |
+| 実装・測定・文書 | 子 issue #5126〜#5131（実装は #5126〜#5129、測定は #5130、公開サイトは #5131）。内部トレイト `BackendOps` へのメソッド 1 つの追加を含む（公開面には出ない） |
 
 承認しないもの: crates.io への公開と版数、CUDA の専用カーネル、3 枝を 1 回の呼び出しにまとめること、段 2a（#5061）、事前合成（B4）、依存・unsafe・許容誤差・baseline の変更。
 
@@ -92,7 +92,7 @@ pub fn conv1d_relu_masked_max(
 
 ## 7. 測定の判定規則
 
-測定の判定規則は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage1/RULE.txt` に、測定の前に固定した。測る対象の revision・コマンドは #5130 で記録する。CUDA・Metal の数値は未測定で、本書に書かない。
+測定の判定規則は `docs/perf/logs/train-c3-breakdown-4701/fused-pool-stage1/RULE.txt` に、測定の前に固定した。融合する行としない行のハード条件の違いも同じ規則に書いた。測る対象の revision・コマンドは #5130 で記録する。CUDA・Metal の数値は未測定で、本書に書かない。
 
 ## 8. 公開状態
 
