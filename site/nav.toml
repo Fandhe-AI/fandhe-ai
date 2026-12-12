@@ -66,6 +66,11 @@ source = "site/guides/gpu-training.md"
 path = "/guides/gpu-training/"
 
 [[section.page]]
+title = "長さの違う系列の conv1d と最大値"
+source = "site/guides/masked-max-pool.md"
+path = "/guides/masked-max-pool/"
+
+[[section.page]]
 title = "MLX から移るときの違い"
 source = "site/guides/from-mlx.md"
 path = "/guides/from-mlx/"

@@ -15,5 +15,7 @@
   現在のサポート境界
 - [GPU での学習](/guides/gpu-training/): `fit_on` の使い方・対応範囲・
   未対応のときのエラー
+- [長さの違う系列の conv1d と最大値プーリング](/guides/masked-max-pool/):
+  `conv1d_relu_masked_max` の書き方・mask の向き・速さ
 - [MLX から移るときの違い](/guides/from-mlx/): conv1d の入力の並び・AdamW の補正・
   weight_decay の既定
