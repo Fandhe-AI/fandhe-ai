@@ -91,7 +91,11 @@ impl MetalConvPoolFused {
 
         let (xh, wh, mh) = (host(x), host(w), host(mask));
         let bh = b.map(host);
-        if xh.len() != plan.x_len || wh.len() != plan.w_len || mh.len() != plan.mask_len {
+        if xh.len() != plan.x_len
+            || wh.len() != plan.w_len
+            || mh.len() != plan.mask_len
+            || bh.as_deref().is_some_and(|s| s.len() != plan.o)
+        {
             return Err(BackendError::KernelLaunchFailed(
                 "conv1d_relu_add_max: host length mismatch".into(),
             ));

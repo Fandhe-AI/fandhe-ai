@@ -8491,6 +8491,16 @@ impl BackendOps for MetalBackendOps {
         padding: usize,
     ) -> Result<fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward, BackendError> {
         let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        // 融合シェーダ（simdgroup matrix 使用）のコンパイルより前に装置・切り替えを判定し、
+        // 非対応装置でも `Unsupported` で eager へ戻れるようにする。
+        if !ctx.caps().metal_apple7_supported
+            || !crate::conv_simdgroup_runtime::enabled()
+            || !crate::conv_forward_resident_runtime::conv_forward_resident_enabled()
+        {
+            return Err(BackendError::Unsupported(
+                "conv1d_relu_add_max: 装置が Apple7 未満、または切り替え OFF".into(),
+            ));
+        }
         let kernel = context_cache::cached_conv_pool_fused(&ctx)
             .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
         kernel.forward(&ctx, x, w, b, mask, padding)
