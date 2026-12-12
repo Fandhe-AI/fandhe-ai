@@ -264,6 +264,19 @@ pub(crate) fn cached_argmax_rows(
     })
 }
 
+/// [`crate::conv_pool_fused::MetalConvPoolFused`] をプロセス内キャッシュから取得する（イシュー #5090。
+/// `cached_argmax_rows` と同型）。
+pub(crate) fn cached_conv_pool_fused(
+    ctx: &Arc<MetalContext>,
+) -> Result<Arc<crate::conv_pool_fused::MetalConvPoolFused>, MetalError> {
+    static CACHE: OnceLock<Mutex<Option<Arc<crate::conv_pool_fused::MetalConvPoolFused>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    get_or_build(cache, on_poison, || {
+        crate::conv_pool_fused::MetalConvPoolFused::new(ctx)
+    })
+}
+
 /// [`crate::nll::MetalNll`] スイートをプロセス内キャッシュから取得する
 /// （イシュー #1738。`cached_mse` と同型）。`ops::MetalBackendOps::
 /// nll_loss`／`nll_loss_backward` の唯一の呼び出し先。

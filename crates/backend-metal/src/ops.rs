@@ -8480,6 +8480,22 @@ impl BackendOps for MetalBackendOps {
         crate::relu_masked_fill_max::run(&ctx, &ew, &reduce, &program, x, mask, value)
     }
 
+    /// 融合 Op の順伝播を 1 dispatch で実行する（イシュー #5090）。逆伝播は既定のまま（参照核）。
+    /// 不適格な形・装置・切り替えは `Unsupported`／`ShapeMismatch` で eager へ戻す。
+    fn conv1d_relu_add_max_forward(
+        &self,
+        x: &Tensor<f32>,
+        w: &Tensor<f32>,
+        b: Option<&Tensor<f32>>,
+        mask: &Tensor<f32>,
+        padding: usize,
+    ) -> Result<fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward, BackendError> {
+        let ctx = context_cache::cached_context().map_err(map_metal_error)?;
+        let kernel = context_cache::cached_conv_pool_fused(&ctx)
+            .map_err(|e: MetalError| BackendError::KernelLaunchFailed(e.to_string()))?;
+        kernel.forward(&ctx, x, w, b, mask, padding)
+    }
+
     /// REQ-14 の明示解放 API（イシュー #1021）。`crate::pool::
     /// MetalAllocator::release_cached`（内部メソッド。設計文書 §3.1
     /// 「2 段構成の命名規約」・§3.6 (2) のバックエンド別フェーズ表
