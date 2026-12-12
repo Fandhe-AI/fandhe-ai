@@ -256,8 +256,8 @@ jobs:
   # --------------------------------------------------
   # fmt / clippy / test / cargo-deny のベースライン品質ゲート（reusable workflow 呼び出し）。
   # 旧 fmt / clippy / test / deny の 4 ジョブ定義は Fandhe-AI/actions 側へ集約済み。
-  # uses の参照は組織規約によりコミット SHA へ固定する（@main 禁止。更新時は
-  # `gh api repos/Fandhe-AI/actions/commits/main --jq '.sha'` で解決した SHA へ差し替える）。
+  # uses の参照は `@latest`（`@main` は禁止）。Fandhe-AI/actions は例外なく @latest で参照する
+  # （オーナー決定 2026-12-11。Fandhe-AI 組織の内部は信用し @latest で参照する）。
   # runner-label（ubuntu-latest。public 区分〈#457 Phase 1・#464〉への反転を明示する
   # オーバーライド。共通側入力の既定値は self-hosted）・deny-checks（advisories bans
   # licenses sources。共通側既定〈advisories licenses sources〉に bans を追加するため
@@ -273,13 +273,13 @@ jobs:
   # cache: true（#622。ホステッド〈使い捨て VM〉向けキャッシュ設計の確立）。
   # 共通側 `cache` 入力の既定値は self-hosted の永続 workspace 前提の `false` の
   # ため、ホステッドでのオーバーライドとして明示指定する（`type: boolean`。
-  # pin SHA `fed9c07d`〈下記 uses 参照〉の共通側 workflow 定義で確認済み）。
+  # 確認時点の commit `fed9c07d` の共通側 workflow 定義で確認済み）。
   # reusable workflow は呼び出し側からステップを注入できない構造上の制約が
   # あるため、選択肢は「共通側 `cache` 入力の利用」か「共通側 Fandhe-AI/actions
   # の改修」の 2 つのみであり、共通側実装を実測確認したうえで前者を採用した
   # （#618 の rust-toolchain-setup 判断と同型）。
   # 共通側実装（Fandhe-AI/actions .github/workflows/rust-base-ci.yml、
-  # pin SHA `fed9c07d` 時点）は `actions/cache`（SHA 固定 v6.1.0）を
+  # commit `fed9c07d` 時点）は `actions/cache`（SHA 固定 v6.1.0）を
   # `${{ inputs.cache-key-prefix }}-${{ runner.os }}-<job>-${{ hashFiles('**/Cargo.lock') }}`
   # キー（prefix 前方一致の restore-keys 付き）でジョブ別に有効化する設計であり、
   # 対象パスは fmt / clippy / test ジョブが
@@ -318,7 +318,7 @@ jobs:
   #   - cargo-deny バイナリ（`~/.cargo/bin`）はキャッシュ対象外（共通側の設計
   #     範囲。上記のとおり deny ジョブの cache path は registry のみ）:
   #     deny ジョブの timeout 既定は共通側 `deny-timeout-minutes` 入力で 20 分
-  #     （pin SHA `fed9c07d` 時点の既定値。本ジョブでは未上書きのためそのまま
+  #     （commit `fed9c07d` 時点の既定値。本ジョブでは未上書きのためそのまま
   #     適用）であり、cargo-deny 単体の所要時間はこれを十分下回るため現時点で
   #     恒常対策は不要と判断する。共通側改善は Issue 起票にユーザー承認が
   #     要るため本変更では見送る（out-of-scope-tracking.md）
@@ -435,8 +435,7 @@ jobs:
 
       # ubuntu-latest は rustup プリインストール済みのため実質 no-op で通過し、
       # rust-toolchain.toml（stable + rustfmt/clippy）へ同期する（rust-ci ジョブが使う
-      # 共通側 composite action と同一実装。SHA はリリースタグ v1.1.0 の実コミットで固定
-      # （`gh api repos/Fandhe-AI/actions/git/ref/tags/v1.1.0 --jq '.object.sha'` で解決）。
+      # 共通側 composite action と同一実装。参照は `@latest`。
       # v1.1.0 以降、rustup 不在時はネットワーク導入せず fail-closed で失敗する）。
       - name: Rust toolchain setup（rust-toolchain.toml 同期）
         if: steps.detect.outputs.has_cargo == 'true'

@@ -50,7 +50,8 @@ concurrency:
 
 jobs:
   update-external:
-    # Fandhe-AI/actions はタグ未公開のため main 追従の最新コミット SHA に固定する
+    # Fandhe-AI/actions は例外なく可変タグ @latest で参照する（latest は main へ自動追従。
+    # オーナー決定 2026-12-11。Fandhe-AI 組織の内部は信用し @latest で参照する）
     uses: Fandhe-AI/actions/.github/workflows/update-external.yml@latest
     permissions:
       contents: read

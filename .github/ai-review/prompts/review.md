@@ -195,8 +195,8 @@ security / ci）から抽出して本ファイルへ直接埋め込む（基準�
   #457 Phase 1〜3 完了・移行済みのため、既存行の残存を含め `runs-on: self-hosted` の出現は
   一律指摘対象〉・larger runner の使用・`timeout-minutes` 欠落〈reusable workflow 呼び出し
   ジョブ（`rust-ci` / `ai-review` 等の `uses:` ジョブ）は共通側の各ジョブが timeout を
-  持つため呼び出し側での設定不要であり違反ではない〉・action / reusable workflow の
-  SHA 固定でない参照〈`@main` 等〉・`permissions` の
+  持つため呼び出し側での設定不要であり違反ではない〉・第三者の action / reusable workflow の
+  SHA 固定でない参照〈`@main` 等。`Fandhe-AI/actions` は例外なく `@latest` が方針で対象外〉・`permissions` の
   不要な昇格・`ci-complete` の fail-closed 集約判定の弱体化）: **P1**
 - **fork PR へ secrets を露出するトリガーの追加**（`pull_request_target`・secrets を
   渡す `workflow_run` 等。public 化により fork PR が現実化するため独立項目とする。
