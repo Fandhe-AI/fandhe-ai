@@ -57,6 +57,7 @@ struct Sample {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存の record-only 診断。CI では実行しない"]
 fn infer_fixed_cost_diag_wall_vs_gpu_busy() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ops = MetalBackendOps::new();
     let mem = ops.memory_ops().expect("Metal は MemoryOps を実装");
     let ctx = cached_context().expect("Metal context");
@@ -221,6 +222,7 @@ const BIMODAL_MEASURED: usize = 500;
 #[test]
 #[ignore = "Mac mini 実機計測用の record-only 診断（RULE.txt・orchestrate.sh 参照）"]
 fn infer_bimodal_diag_per_iter_gpu_timestamps() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     use fandhe_ai_tensor_core::DispatchFailureCell;
 
     let ops = MetalBackendOps::new();

@@ -244,12 +244,14 @@ fn run_train(arm: &str, explicit_sync: bool) {
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn resident_chain_breakdown_3612_train_b0() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run_train("b0", false);
 }
 
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn resident_chain_breakdown_3612_train_b1() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run_train("b1", true);
 }
 
@@ -257,6 +259,7 @@ fn resident_chain_breakdown_3612_train_b1() {
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn resident_chain_breakdown_3612_infer() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let mut out = open_out();
     let ctx = cached_context().expect("Metal context");
     let (store, x, _y) = setup();

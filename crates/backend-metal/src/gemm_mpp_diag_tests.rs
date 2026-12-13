@@ -146,6 +146,7 @@ fn compile_mpp_source(
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn mpp_metal4_compile_probe() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let device = ctx.device();
 
@@ -179,6 +180,7 @@ const PARITY_SIZES: [usize; 3] = [8, 64, 100];
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn mpp_matches_cpu_reference() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let device = ctx.device();
     let library = compile_mpp_source(device, MPP_GEMM_NN_F32_SRC)
@@ -408,6 +410,7 @@ fn measure_production_trial(
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn mpp_kernel_gpu_ab_vs_production_select() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let device = ctx.device();
     let library = compile_mpp_source(device, MPP_GEMM_NN_F32_SRC)

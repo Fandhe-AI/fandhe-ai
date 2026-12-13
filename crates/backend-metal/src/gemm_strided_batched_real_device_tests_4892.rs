@@ -89,6 +89,7 @@ fn transposed(rows: usize, cols: usize) -> MatrixLayout {
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn batched_matches_per_gemm_dispatch_bit_for_bit() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     for (count_n, groups, m, n, k) in [(3, 2, 19, 21, 37), (1, 1, 16, 16, 16), (5, 4, 7, 33, 50)] {
         let (mn, tot) = (m * n, count_n * groups);
         let dw = StridedBatchedGemmCall {

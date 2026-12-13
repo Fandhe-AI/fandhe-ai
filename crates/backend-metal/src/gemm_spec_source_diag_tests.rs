@@ -43,6 +43,7 @@ const SIZES: [usize; 3] = [1024, 2048, 4096];
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn spec_source_reflection_dump_all_candidates() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let base_gemm = MetalGemm::new_with_source_specialization(&ctx, false)
         .expect("base GEMM パイプラインの構築に失敗した");
@@ -89,6 +90,7 @@ fn spec_source_reflection_dump_all_candidates() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn candidate_9_reflection_shows_no_fallback_for_every_transpose_pattern() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
     let cfg = tile::CANDIDATES[9];
@@ -145,6 +147,7 @@ fn candidate_9_reflection_shows_no_fallback_for_every_transpose_pattern() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn candidate_10_reflection_shows_no_fallback_for_every_transpose_pattern() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
     let cfg = tile::CANDIDATES[10];
@@ -194,6 +197,7 @@ fn candidate_10_reflection_shows_no_fallback_for_every_transpose_pattern() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn spec_source_kernel_gpu_ab_production_sizes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let base_gemm = MetalGemm::new_with_source_specialization(&ctx, false)
         .expect("base GEMM パイプラインの構築に失敗した");

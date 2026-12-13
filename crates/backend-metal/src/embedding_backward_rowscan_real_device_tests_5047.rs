@@ -142,6 +142,7 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存"]
 fn rowscan_matches_reference_kernel_bits() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = cached_context().expect("context");
     let emb = cached_embedding_resident(&ctx).expect("embedding");
     for c in cases() {
@@ -194,6 +195,7 @@ fn rowscan_matches_reference_kernel_bits() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存（診断）"]
 fn gpu_time_c3_diag() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     const ROUNDS: usize = 5;
     const WARMUP: usize = 5;
     const MEASURE: usize = 30;

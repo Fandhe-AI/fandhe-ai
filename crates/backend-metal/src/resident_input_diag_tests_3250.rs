@@ -54,6 +54,7 @@ fn assert_bits_or_nan_class(actual: &[f32], expected: &[f32], what: &str) {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn gemm_device_matches_host_gemm_bitwise() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ops = MetalBackendOps::new();
     for &(m, k, n) in &[
         (256, 256, 256),
@@ -82,6 +83,7 @@ fn gemm_device_matches_host_gemm_bitwise() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn gemm_device_rejects_non_multiple_of_8_with_unsupported() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ops = MetalBackendOps::new();
     let (ab, bb) = (
         upload(&ops, &tensor(1, &[7, 13])),
@@ -98,6 +100,7 @@ fn gemm_device_rejects_non_multiple_of_8_with_unsupported() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn gemm_device_window_has_no_input_h2d() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ops = MetalBackendOps::new();
     let n = 1024usize;
     let (a, b) = (tensor(1, &[n, n]), tensor(2, &[n, n]));
@@ -123,6 +126,7 @@ fn gemm_device_window_has_no_input_h2d() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn chain_layers_window_has_no_input_h2d() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ops = MetalBackendOps::new();
     let (batch, d_in, d_hid, d_out) = (64usize, 784usize, 256usize, 10usize);
     let x = upload(&ops, &tensor(1, &[batch, d_in]));

@@ -268,6 +268,7 @@ fn run_size_arm(n: usize, arm: ReadoutArm) {
 #[test]
 #[ignore]
 fn readout_regression_diag_all_arms() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     for n in SIZES {
         for arm in ReadoutArm::ALL {
             run_size_arm(n, arm);
@@ -280,6 +281,7 @@ fn readout_regression_diag_all_arms() {
 #[test]
 #[ignore]
 fn readout_regression_diag_n1024() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     for arm in ReadoutArm::ALL {
         run_size_arm(1024, arm);
     }
@@ -289,6 +291,7 @@ fn readout_regression_diag_n1024() {
 #[test]
 #[ignore]
 fn readout_regression_diag_n2048() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     for arm in ReadoutArm::ALL {
         run_size_arm(2048, arm);
     }
@@ -298,6 +301,7 @@ fn readout_regression_diag_n2048() {
 #[test]
 #[ignore]
 fn readout_regression_diag_n4096() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     for arm in ReadoutArm::ALL {
         run_size_arm(4096, arm);
     }
@@ -320,6 +324,7 @@ macro_rules! single_arm_test {
         #[test]
         #[ignore]
         fn $fn_name() {
+            let _gpu = crate::test_gpu_lock::exclusive();
             run_size_arm($n, $arm);
         }
     };

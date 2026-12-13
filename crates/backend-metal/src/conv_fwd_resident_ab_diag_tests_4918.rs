@@ -220,17 +220,20 @@ fn run(k: usize) {
 #[test]
 #[ignore = "Metal 実機のみ（診断）"]
 fn conv_fwd_resident_ab_4918_k3() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run(3);
 }
 
 #[test]
 #[ignore = "Metal 実機のみ（診断）"]
 fn conv_fwd_resident_ab_4918_k5() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run(5);
 }
 
 #[test]
 #[ignore = "Metal 実機のみ（診断）"]
 fn conv_fwd_resident_ab_4918_k7() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run(7);
 }

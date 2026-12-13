@@ -238,6 +238,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn sum_matches_f32_backend_ops_rounded_bit_exact() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ops = MetalBackendOps::new();
         let a16 = t(&[1.0, 5.0, 3.0, 2.0], &[2, 2]);
         let a32 = upcast_f16(&a16).unwrap();

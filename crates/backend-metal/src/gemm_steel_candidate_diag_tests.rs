@@ -87,6 +87,7 @@ fn load_pair(ctx: &MetalContext) -> (MetalGemm, MetalGemm) {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn unroll_load_on_off_bit_match_all_candidates() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let (base, head) = load_pair(&ctx);
 
@@ -124,6 +125,7 @@ fn unroll_load_on_off_bit_match_all_candidates() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn unroll_load_on_off_bit_match_dispatch_auto() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let (base, head) = load_pair(&ctx);
     for n in SIZES {
@@ -149,6 +151,7 @@ fn unroll_load_on_off_bit_match_dispatch_auto() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn unroll_load_on_off_bit_match_transposed() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let (base, head) = load_pair(&ctx);
     const SIZE: usize = 1024;
@@ -206,6 +209,7 @@ fn unroll_load_on_off_bit_match_transposed() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn unroll_load_effective_gate_is_forwarded() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let default = MetalGemm::new(&ctx).expect("MetalGemm::new に失敗した");
     assert!(
@@ -241,6 +245,7 @@ fn unroll_load_effective_gate_is_forwarded() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn steel_candidate_arms_match_cpu_reference() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     use fandhe_ai_backend_cpu::parity::{assert_parity, matmul_reference_fma};
 
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
@@ -299,6 +304,7 @@ fn steel_candidate_arms_match_cpu_reference() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn steel_candidate_kernel_gpu_ab_production_sizes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let verified = ctx.verified_tile_table_device();
 

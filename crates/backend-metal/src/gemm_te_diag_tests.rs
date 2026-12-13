@@ -64,6 +64,7 @@ fn bit_identical(a: &[f32], b: &[f32]) -> bool {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn te_kernel_gpu_ab_vs_production_select() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let base = MetalGemm::new(&ctx).expect("base（本番既定 SimdgroupLoad）GEMM 構築に失敗した");
     let head = MetalGemm::new_with_mma_frag_load(&ctx, MmaFragLoad::ThreadElements)

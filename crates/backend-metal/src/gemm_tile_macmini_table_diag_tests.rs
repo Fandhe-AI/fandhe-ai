@@ -87,6 +87,7 @@ fn active(ctx: &MetalContext) -> bool {
 #[test]
 #[ignore = "Metal 実機（M4 無印 10 コア）依存。CI では実行しない"]
 fn m4_base_table_selected_on_macmini() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     if !active(&ctx) {
         return;
@@ -113,6 +114,7 @@ fn m4_base_table_selected_on_macmini() {
 #[test]
 #[ignore = "Metal 実機（M4 無印 10 コア）依存。CI では実行しない"]
 fn m4_base_table_bit_match_and_parity() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     use fandhe_ai_backend_cpu::parity::{assert_parity, matmul_reference_fma};
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     if !active(&ctx) {
@@ -145,6 +147,7 @@ fn m4_base_table_bit_match_and_parity() {
 #[test]
 #[ignore = "Metal 実機（M4 無印 10 コア）依存。記録のみ"]
 fn m4_base_table_ab_timing() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     if !active(&ctx) {
         return;

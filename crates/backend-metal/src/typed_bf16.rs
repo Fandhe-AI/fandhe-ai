@@ -136,6 +136,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn max_matches_f32_backend_ops_rounded_bit_exact() {
+        let _gpu = crate::test_gpu_lock::shared();
         let metal = MetalBackendOps::new();
         let a = Tensor::new(vec![bf16::from_f32(1.0), bf16::from_f32(-2.0)], &[1, 2]).unwrap();
         let a32 = upcast_bf16(&a).unwrap();
@@ -157,6 +158,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn sum_matches_f32_backend_ops_rounded_bit_exact() {
+        let _gpu = crate::test_gpu_lock::shared();
         let metal = MetalBackendOps::new();
         let a = Tensor::new(vec![bf16::from_f32(1.0), bf16::from_f32(-2.0)], &[1, 2]).unwrap();
         let a32 = upcast_bf16(&a).unwrap();

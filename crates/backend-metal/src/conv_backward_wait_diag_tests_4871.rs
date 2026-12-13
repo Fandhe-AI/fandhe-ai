@@ -761,18 +761,21 @@ fn run_k(k: usize) {
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn conv_bwd_wait_4921_k3() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run_k(3);
 }
 
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn conv_bwd_wait_4921_k5() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run_k(5);
 }
 
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn conv_bwd_wait_4921_k7() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run_k(7);
 }
 
@@ -1126,17 +1129,20 @@ fn run_split_4889(k: usize) {
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn conv_bwd_reduce_split_4889_k3() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run_split_4889(3);
 }
 
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn conv_bwd_reduce_split_4889_k5() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run_split_4889(5);
 }
 
 #[test]
 #[ignore = "Metal 実機（Mac mini）依存の record-only 診断。CI では実行しない"]
 fn conv_bwd_reduce_split_4889_k7() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run_split_4889(7);
 }

@@ -1179,6 +1179,7 @@ mod relu_mask_encode_tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn tracked_encode_registers_token_without_waiting() {
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ctx = MetalContext::new().expect("metal context");
         let ew = MetalElementwise::new(&ctx).expect("elementwise pipelines");
         let (r, c) = (7usize, 13usize);

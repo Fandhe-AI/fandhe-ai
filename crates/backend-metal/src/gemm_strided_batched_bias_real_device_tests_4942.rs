@@ -201,6 +201,7 @@ fn case(
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn relu_bias_offset_and_layouts_match_host_fma() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
         for bias_pair in [(0, 0), (5, 0), (11, 3)] {
             run(Case {
@@ -217,6 +218,7 @@ fn relu_bias_offset_and_layouts_match_host_fma() {
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn multi_chunk_batches_match_host_fma() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run(case((65541, 1), (5, 7, 3), (11, 1)));
     run(case((32771, 2), (4, 6, 16), (2, 0)));
     run(case((21847, 3), (3, 5, 32), (4, 2)));
@@ -226,6 +228,7 @@ fn multi_chunk_batches_match_host_fma() {
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn many_groups_and_k_multiple_of_16_match_host_fma() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run(case((2, 3), (64, 64, 16), (0, 0)));
     run(case((1, 4), (33, 70, 48), (7, 0)));
     run(case((2, 5), (130, 70, 50), (3, 2)));
@@ -237,6 +240,7 @@ fn many_groups_and_k_multiple_of_16_match_host_fma() {
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn n_beyond_65535_matches_host_fma() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run(case((1, 2), (3, 65540, 16), (1, 0)));
     run(case((1, 1), (70, 65537, 5), (0, 0)));
 }
@@ -245,5 +249,6 @@ fn n_beyond_65535_matches_host_fma() {
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn conv_like_rb4_shape_matches_host_fma() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     run(case((8, 2), (80, 100, 72), (0, 0)));
 }

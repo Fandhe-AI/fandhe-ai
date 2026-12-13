@@ -72,6 +72,7 @@ fn call_for(is_dw: bool, ks: usize) -> (StridedBatchedGemmCall, usize, usize, us
 #[test]
 #[ignore = "Metal 実機のみ（診断）"]
 fn regblock_gpu_time_ab() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = cached_context().expect("Metal context");
     let gemm = cached_gemm(&ctx).expect("gemm");
     let reverse = std::env::var("CONVBWD_4893_REVERSE").is_ok_and(|v| v == "1");

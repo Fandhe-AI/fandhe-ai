@@ -9345,6 +9345,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_resident_lhs_transposed_b_does_not_increment_repack_counter() {
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ops = MetalBackendOps::new();
         let mem = ops
             .memory_ops()
@@ -9384,6 +9385,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_nt_transposed_b_does_not_increment_repack_counter() {
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ops = MetalBackendOps::new();
         let (m, k, n) = (4usize, 8usize, 5usize);
         let a = Tensor::new((0..m * k).map(|i| i as f32 * 0.1).collect(), &[m, k]).unwrap();
@@ -9411,6 +9413,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_tn_transposed_a_does_not_increment_repack_counter() {
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ops = MetalBackendOps::new();
         let (m, k, n) = (4usize, 8usize, 5usize);
         // TN: `a` が転置 view（元 [k, m] 行優先データを転置して [m, k] として
@@ -9437,6 +9440,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_tt_both_transposed_increments_repack_counter_twice() {
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ops = MetalBackendOps::new();
         let (m, k, n) = (4usize, 8usize, 5usize);
         // TT（両方転置）は NT/TN 分岐の対象外（`la.transposed != lb.transposed`
@@ -9467,6 +9471,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_device_tracked_registers_token_and_does_not_wait() {
+        let _gpu = crate::test_gpu_lock::exclusive();
         use fandhe_ai_tensor_core::DeviceMatrixLayout;
         let ops = MetalBackendOps::new();
         let mem = ops.memory_ops().expect("memory_ops");
@@ -9551,6 +9556,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_batched_transposed_rhs_view_is_bit_identical_without_host_copy() {
+        let _gpu = crate::test_gpu_lock::shared();
         // B1 型: rhs が末尾 2 軸の転置 view。
         let (nb, m, k, n) = (3usize, 5usize, 7usize, 4usize);
         let a = Tensor::new(seq(nb * m * k, 0.0), &[nb, m, k]).unwrap();
@@ -9561,6 +9567,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_batched_broadcast_lhs_view_is_bit_identical_without_host_copy() {
+        let _gpu = crate::test_gpu_lock::shared();
         // F1 型: lhs `[1, m, k]` を `[nb, m, k]` へ broadcast。
         let (nb, m, k, n) = (4usize, 5usize, 7usize, 3usize);
         let a = Tensor::new(seq(m * k, 0.0), &[1, m, k]).unwrap();
@@ -9571,6 +9578,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_batched_broadcast_transposed_lhs_view_is_bit_identical_without_host_copy() {
+        let _gpu = crate::test_gpu_lock::shared();
         // B2 型: 転置 + broadcast した lhs。
         let (nb, m, k, n) = (4usize, 5usize, 7usize, 3usize);
         let raw = Tensor::new(seq(k * m, 0.0), &[1, k, m]).unwrap();
@@ -9581,6 +9589,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_batched_both_transposed_views_are_bit_identical_without_host_copy() {
+        let _gpu = crate::test_gpu_lock::shared();
         let (nb, m, k, n) = (2usize, 5usize, 7usize, 3usize);
         let ra = Tensor::new(seq(nb * k * m, 0.0), &[nb, k, m]).unwrap();
         let rb = Tensor::new(seq(nb * n * k, 0.5), &[nb, n, k]).unwrap();
