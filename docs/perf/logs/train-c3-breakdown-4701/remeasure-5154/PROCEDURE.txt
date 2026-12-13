@@ -30,3 +30,14 @@ hard 条件: 全 run で all_finite=true・pad_row_zero=true。同じ device の
 範囲外: 層 a・b・d、fill、カーネル別のプローブ、M5/M4 Max/CUDA、段 2a の試作。fandhe-edge-model#895 への投稿は所有者が行う（本記録は材料だけを書く）。
 
 実施記録（測定後に追記する）:
+- 版: new = d97a525f5（#5160 のマージ後の main）、old = v0.18.0（be9a4ffd6）。バイナリの sha256 は bin-sha256.txt（新旧で異なる）。
+- 機体・日時: Mac mini（Apple M4）、2026-12-13 UTC の 16:26Z 開始〜17:15Z 完了。hw-lock を 1 回取って保持した。駆動は driver.sh d97a525f5（driver.log）。
+- 条件: T=135・batch 64・層 0・mask add・--fused-pool public・warmup 10・60 steps・5 round（奇数 round は順、偶数 round は逆順）。MLX は 0.32.2。
+- 0. 正しさ（new）: conv_pool_fused_parity・embedding_backward_csr_parity（--include-ignored）は rc=0。--verify-fused 60 は cpu・metal とも rc=0（k/summary.txt・k/verify-*.jsonl）。
+- 事後ゲートで捨てて取り直した run: 0 件。中断なし。
+- 手順・判定規則は上の本文から変えていない。
+- hard 条件: 全 run で all_finite=true・pad_row_zero=true。loss_first は new と old で device ごとに一致（2.198837）。MLX は別実装のため比較対象外。round は 5。成立。
+- 判定の結果と表は docs/perf/train-c3-step-breakdown.md §34。
+- commit したログ: steps/*.jsonl、driver.log、bin-sha256.txt、k/summary.txt・k/verify-*.jsonl、trace/public-add-r*/example.jsonl・cb.tsv.gz、trace/summary10.txt。commit しないもの: .trace の原本・xml の export・ビルドログ・ゲートのログ・stdout（匿名化の手間のため）。
+- 匿名化: ユーザー名・ホスト名・/Users/・IPv4 の grep は 0 件。
+- 範囲外のまま: 採否の判断と次の手（段 2a の再検討など）は所有者が決める。
