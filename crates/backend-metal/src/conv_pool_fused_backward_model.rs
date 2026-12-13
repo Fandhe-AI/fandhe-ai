@@ -31,6 +31,9 @@ pub(crate) struct FusedBackwardPlan {
     pub ptr_len: usize,
 }
 
+/// dX カーネルの 1 スレッドが受け持つチャネル数（シェーダの `DX_CPT` と一致させる）。
+pub(crate) const DX_CPT: usize = 4;
+
 fn unsupported(why: &str) -> BackendError {
     BackendError::Unsupported(format!("conv1d_relu_add_max_backward(metal): {why}"))
 }
@@ -55,6 +58,11 @@ impl FusedBackwardPlan {
             u(self.arg_len),
             u(self.dw_len),
         ]
+    }
+
+    /// dX カーネルのスレッド数 `n * ceil(c / DX_CPT) * t`（`x_len` 以下）。
+    pub(crate) fn dx_threads(&self) -> usize {
+        self.n * self.c.div_ceil(DX_CPT) * self.t
     }
 
     /// dX カーネルの `constant uint&`（index 5 から連番）。`hit_len` は当たり表 `hit_o` の実長。
@@ -243,7 +251,20 @@ pub(crate) fn dw_model(plan: &FusedBackwardPlan, x: &[f32], arg: &[i32], g: &[f3
 }
 
 #[cfg(test)]
-/// `conv1d_relu_add_max_dx_f32` の逐語モデル（1 要素 = 1 スレッド）。`fma` は f32 の積和（o 方向の連鎖）で、
+/// dX カーネルのスレッド `gid` が書く dX の添字（シェーダの添字計算の逐語モデル）。
+pub(crate) fn dx_thread_outputs(plan: &FusedBackwardPlan, gid: usize) -> Vec<usize> {
+    let groups = plan.c.div_ceil(DX_CPT);
+    let s = gid % plan.t;
+    let rest = gid / plan.t;
+    let (c0, n_i) = ((rest % groups) * DX_CPT, rest / groups);
+    (0..DX_CPT.min(plan.c - c0))
+        .map(|j| (n_i * plan.c + c0 + j) * plan.t + s)
+        .collect()
+}
+
+#[cfg(test)]
+/// `conv1d_relu_add_max_dx_f32` の 1 要素分の逐語モデル（カーネルは `DX_CPT` チャネルを 1 スレッドで
+/// 計算するが、各チャネルの演算列はこれと同じ）。`fma` は f32 の積和（o 方向の連鎖）で、
 /// 実機の非正規化数の扱いを模すために差し替えられる。
 pub(crate) fn dx_model(
     plan: &FusedBackwardPlan,
@@ -713,6 +734,30 @@ mod tests {
         assert!(build_dx_hits(&plan, &[0; 5]).is_err());
         let none = build_dx_hits(&plan, &[-1; 6]).unwrap();
         assert!(none.hit_o.is_empty());
+    }
+
+    #[test]
+    fn dx_cpt_matches_shader() {
+        let src = include_str!("shaders/conv_pool_fused_backward.metal");
+        let want = format!("constant constexpr uint DX_CPT = {DX_CPT}u;");
+        assert_eq!(src.matches(want.as_str()).count(), 1, "{want}");
+    }
+
+    #[test]
+    fn dx_threads_write_every_element_once() {
+        for c in 1..=9 {
+            for (n, t) in [(1, 1), (2, 5), (3, 7)] {
+                let plan = plan_fused_backward(&[n, c, t], &[2, c, 3], 1).unwrap();
+                assert!(plan.dx_threads() <= plan.x_len);
+                let mut seen = vec![0u8; plan.x_len];
+                for gid in 0..plan.dx_threads() {
+                    for di in dx_thread_outputs(&plan, gid) {
+                        seen[di] += 1;
+                    }
+                }
+                assert!(seen.iter().all(|&v| v == 1), "c={c} n={n} t={t}");
+            }
+        }
     }
 
     #[test]

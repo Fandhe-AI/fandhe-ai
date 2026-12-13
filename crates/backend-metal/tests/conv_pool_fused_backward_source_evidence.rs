@@ -65,7 +65,7 @@ fn dx_reads_are_bounds_checked_in_order() {
         ("hit_o[h]", "end > (ulong)hit_len"),
         ("w[wi]", "wi >= (ulong)w_len"),
         ("g[gi]", "gi >= (ulong)g_len"),
-        ("dx[gid] =", "(ulong)gid >= (ulong)dx_len"),
+        ("dx[di] =", "di < (ulong)dx_len"),
     ] {
         assert!(
             pos(dx, guard) < pos(dx, access),
@@ -80,17 +80,17 @@ fn dx_is_kw_ascending_soft_f64_over_a_single_f32_fma_chain() {
     let c = code_only(MSL);
     let dx = kernel(&c, "conv1d_relu_add_max_dx_f32");
     assert!(dx.contains("for (uint kw = 0u; kw < k; ++kw)"), "kw 昇順");
-    assert!(dx.contains("ulong acc = ebc_f64_widen(0u);"), "+0 始まり");
-    assert!(dx.contains("float dcol = 0.0f;"), "dcol は +0 始まり");
+    assert!(dx.contains("acc[j] = ebc_f64_widen(0u);"), "+0 始まり");
+    assert!(dx.contains("dcol[j] = 0.0f;"), "dcol は +0 始まり");
     assert_eq!(dx.matches("fma(").count(), 1, "fma は 1 箇所");
     assert!(
-        dx.contains("dcol = fma(w[wi], g[gi], dcol);"),
+        dx.contains("float gv = g[gi];") && dx.contains("dcol[j] = fma(w[wi], gv, dcol[j]);"),
         "オペランド順は w, g, dcol"
     );
     assert_eq!(dx.matches("ebc_f64_narrow(").count(), 1, "narrow は 1 回");
-    assert!(dx.contains("acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(dcol)));"));
+    assert!(dx.contains("acc[j] = ebc_f64_add(acc[j], ebc_f64_widen(as_type<uint>(dcol[j])));"));
     // 当たり 0 件でも加算を省かない（加算は kw ループ直下で、当たりの有無の分岐の外）。
-    assert!(pos(dx, "acc = ebc_f64_add") > pos(dx, "for (ulong h = begin; h < end; ++h)"));
+    assert!(pos(dx, "acc[j] = ebc_f64_add") > pos(dx, "for (ulong h = begin; h < end; ++h)"));
 }
 
 #[test]
