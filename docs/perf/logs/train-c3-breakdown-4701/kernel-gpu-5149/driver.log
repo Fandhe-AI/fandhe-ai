@@ -1,0 +1,13 @@
+2026-12-13T04:39:36Z lock acquired
+2026-12-13T04:40:37Z built 85165e7f47c9856dc2be34b846537cc8b33a38a57bcac7f56253e78c7ae27844 probe 1bdc9e17a8d675e659cbb6c044cb0365dd090d9c0036320654d07a7107e4bac4
+2026-12-13T04:41:57Z start trace r1 a
+2026-12-13T04:42:32Z start trace r1 b
+2026-12-13T04:43:15Z start probe r1
+2026-12-13T04:43:51Z start trace r2 a
+2026-12-13T04:44:23Z start trace r2 b
+2026-12-13T04:45:06Z start probe r2
+2026-12-13T04:45:53Z start trace r3 a
+2026-12-13T04:46:25Z start trace r3 b
+2026-12-13T04:46:58Z start probe r3
+2026-12-13T04:50:38Z ABORT gate
+2026-12-13T04:50:38Z lock released
