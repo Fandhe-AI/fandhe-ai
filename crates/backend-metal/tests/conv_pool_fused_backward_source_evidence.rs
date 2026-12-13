@@ -119,14 +119,16 @@ fn accumulation_is_ascending_soft_f64_with_single_narrow() {
 fn banned_constructs_are_absent() {
     // dX だけが f32 の `fma` を持つ（dW・db のカーネル本体は積を `*` で確定する）。
     let all = code_only(MSL);
+    let tg = kernel(&all, "conv1d_relu_add_max_dwdb_tg_f32");
     let dwdb = format!(
-        "{}{}",
+        "{}{}{tg}",
         kernel(&all, "conv1d_relu_add_max_dw_f32"),
         kernel(&all, "conv1d_relu_add_max_db_f32")
     )
     .to_lowercase();
     assert!(!dwdb.contains("fma("), "dW・db に fma");
-    let c = all.to_lowercase();
+    // threadgroup memory と barrier は threadgroup 版カーネルにだけ許す。
+    let c = all.replace(tg, "").to_lowercase();
     for banned in [
         "xacc",
         "fast::",
@@ -167,5 +169,46 @@ fn ops_checks_and_plans_before_context() {
         body.matches("sparse_backward_ref(").count(),
         1,
         "参照核は検査の 1 回だけ"
+    );
+}
+
+#[test]
+fn dwdb_tg_reads_are_bounds_checked_and_accumulate_ascending() {
+    let c = code_only(MSL);
+    let tg = kernel(&c, "conv1d_relu_add_max_dwdb_tg_f32");
+    for (access, guard) in [
+        ("int a = arg[ai]", "ai < (ulong)arg_len"),
+        ("gv = g[ai]", "ai < (ulong)g_len"),
+        ("tg_tp[n_i] = tp", "uint nn = min(n, DWT_MAX_N)"),
+        ("tg_g[n_i] * x[xi]", "xi >= (ulong)x_len"),
+        ("dw[wi] =", "wi < (ulong)dw_len"),
+        ("db[oi] =", "oi < db_len"),
+    ] {
+        assert!(
+            pos(tg, guard) < pos(tg, access),
+            "tg: {access} の前に {guard}"
+        );
+    }
+    assert!(tg.contains("threadgroup int tg_tp[DWT_MAX_N];"));
+    assert!(tg.contains("threadgroup float tg_g[DWT_MAX_N];"));
+    assert_eq!(
+        tg.matches("threadgroup_barrier(").count(),
+        1,
+        "barrier は 1 回"
+    );
+    assert!(pos(tg, "threadgroup_barrier(") < pos(tg, "uint ck = c * k;"));
+    assert_eq!(
+        tg.matches("for (uint n_i = 0u; n_i < nn; ++n_i)").count(),
+        2,
+        "dW・db とも n 昇順"
+    );
+    assert!(
+        tg.contains("float term = tg_g[n_i] * x[xi];"),
+        "要素積を f32 で確定"
+    );
+    assert_eq!(
+        tg.matches("ebc_f64_narrow(").count(),
+        2,
+        "dW・db で 1 回ずつ丸める"
     );
 }

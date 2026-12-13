@@ -45,6 +45,7 @@ pub(crate) struct MetalConvPoolFusedBackward {
     dx: objc2::rc::Retained<MtlPipeline>,
     dw: objc2::rc::Retained<MtlPipeline>,
     db: objc2::rc::Retained<MtlPipeline>,
+    dwdb_tg: objc2::rc::Retained<MtlPipeline>,
 }
 
 impl MetalConvPoolFusedBackward {
@@ -54,6 +55,11 @@ impl MetalConvPoolFusedBackward {
             dx: pipeline::make_pipeline(ctx.device(), &library, "conv1d_relu_add_max_dx_f32")?,
             dw: pipeline::make_pipeline(ctx.device(), &library, "conv1d_relu_add_max_dw_f32")?,
             db: pipeline::make_pipeline(ctx.device(), &library, "conv1d_relu_add_max_db_f32")?,
+            dwdb_tg: pipeline::make_pipeline(
+                ctx.device(),
+                &library,
+                "conv1d_relu_add_max_dwdb_tg_f32",
+            )?,
         })
     }
 
@@ -141,7 +147,24 @@ impl MetalConvPoolFusedBackward {
                 set_u32_args(encoder, &plan.dx_args(*hit_len), 5);
                 dispatch_elements(encoder, &self.dx, plan.dx_threads());
             }
-            if let (Some(xb), Some(ab), Some(dwb)) = (&x_buf, &a_buf, &dw_buf) {
+            // dW が要り N が threadgroup memory に収まる形は、dW と db を出力チャネルごとの threadgroup で求める。
+            let tg = plan.dwdb_tg_fits();
+            if let (true, Some(xb), Some(ab), Some(dwb)) = (tg, &x_buf, &a_buf, &dw_buf) {
+                encoder.setComputePipelineState(&self.dwdb_tg);
+                set_buffer_arg(encoder, xb.raw(), 0);
+                set_buffer_arg(encoder, ab.raw(), 1);
+                set_buffer_arg(encoder, g_buf.raw(), 2);
+                set_buffer_arg(encoder, dwb.raw(), 3);
+                // db を求めないときは db を書かないので、dW の buffer を形だけ渡す。
+                set_buffer_arg(encoder, db_buf.as_ref().unwrap_or(dwb).raw(), 4);
+                set_u32_args(encoder, &plan.dwdb_tg_args(db_buf.is_some()), 5);
+                dispatch_per_channel(
+                    encoder,
+                    &self.dwdb_tg,
+                    plan.o,
+                    plan.c * plan.k + usize::from(db_buf.is_some()),
+                );
+            } else if let (Some(xb), Some(ab), Some(dwb)) = (&x_buf, &a_buf, &dw_buf) {
                 encoder.setComputePipelineState(&self.dw);
                 set_buffer_arg(encoder, xb.raw(), 0);
                 set_buffer_arg(encoder, ab.raw(), 1);
@@ -150,7 +173,8 @@ impl MetalConvPoolFusedBackward {
                 set_u32_args(encoder, &plan.dw_args(), 4);
                 dispatch_elements(encoder, &self.dw, plan.dw_len);
             }
-            if let (Some(ab), Some(dbb)) = (&a_buf, &db_buf) {
+            let db_done = tg && dw_buf.is_some();
+            if let (false, Some(ab), Some(dbb)) = (db_done, &a_buf, &db_buf) {
                 encoder.setComputePipelineState(&self.db);
                 set_buffer_arg(encoder, ab.raw(), 0);
                 set_buffer_arg(encoder, g_buf.raw(), 1);
@@ -170,6 +194,31 @@ impl MetalConvPoolFusedBackward {
         let db = to_tensor(db_buf, &[plan.o])?;
         Ok(ConvPoolGrads { dx, dw, db })
     }
+}
+
+/// `groups` 個の threadgroup の 1 次元ディスパッチ。幅は `per_group` 要素を 32 の倍数へ切り上げ、パイプラインの上限で抑える。
+fn dispatch_per_channel(
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    pipeline: &MtlPipeline,
+    groups: usize,
+    per_group: usize,
+) {
+    let width = per_group
+        .next_multiple_of(32)
+        .min(pipeline.maxTotalThreadsPerThreadgroup())
+        .max(1);
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+        MTLSize {
+            width: groups,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        },
+    );
 }
 
 /// `n` スレッドの 1 次元ディスパッチ。
