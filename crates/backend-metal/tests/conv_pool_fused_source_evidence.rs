@@ -73,6 +73,7 @@ fn host_has_no_unsafe_and_uses_shared_wiring() {
     assert!(!h.contains("setThreadgroupMemoryLength"));
 }
 
+/// acc・frag を回すループはこの 4 つの書き方に限る。書き方を変えたり足したりしたら `fixed` と件数も直す。
 #[test]
 fn fixed_count_loops_are_fully_unrolled() {
     let c = code_only(MSL);

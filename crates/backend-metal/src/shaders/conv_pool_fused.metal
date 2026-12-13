@@ -87,7 +87,7 @@ kernel void conv1d_relu_add_max_f32(
 
     for (uint t0 = 0u; t0 < t_out; t0 += CPF_BN) {
         simdgroup_float8x8 acc[2][9];
-        // 回数が固定のループは常に完全展開し、acc・frag を添字の動的参照にしない。
+        // acc・frag を回すループ（2・9・5 回）は完全展開し、添字を動的参照にしない。
         #pragma clang loop unroll(full)
         for (uint r = 0u; r < 2u; r++) {
             #pragma clang loop unroll(full)
