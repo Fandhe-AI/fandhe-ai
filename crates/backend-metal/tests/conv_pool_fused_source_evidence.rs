@@ -20,14 +20,14 @@ fn pos(code: &str, needle: &str) -> usize {
 #[test]
 fn tile_constants_match_host_model() {
     let m = code_only(MODEL);
-    for (name, v) in [("BM", 32), ("BN", 144), ("TG_THREADS", 128)] {
+    for (name, v) in [("BM", 64), ("BN", 144), ("TG_THREADS", 256)] {
         assert!(
             m.contains(&format!("const {name}: usize = {v};")),
             "{name} の値が変わった"
         );
     }
     for d in [
-        "#define CPF_BM 32u",
+        "#define CPF_BM 64u",
         "#define CPF_BN 144u",
         "#define CPF_BK 16u",
     ] {
@@ -48,7 +48,7 @@ fn every_device_access_is_bounds_checked() {
         assert!(pos(&c, guard) < pos(&c, access), "{access} の前に {guard}");
     }
     assert!(
-        pos(&c, "if (has_bias != 0u) {\n                bv = bias[co]") > 0,
+        pos(&c, "bv = bias[co]") > pos(&c, "if (has_bias != 0u) {"),
         "bias の読みは has_bias で守る"
     );
 }

@@ -1,7 +1,7 @@
 // conv1d → relu → マスク加算 → 時間軸 max・argmax を 1 dispatch で求める融合カーネル（イシュー #5090）。
 //
-// 1 threadgroup = 128 スレッド = 4 simdgroup（行 2 × 列 2）が、1 バッチ n の 32 出力チャネル（o）を
-// 受け持つ。時間位置 t は 144 ずつのタイルで回す（1 dispatch のまま任意の T_out を扱う）。
+// 1 threadgroup = 256 スレッド = 8 simdgroup（行 4 × 列 2）が、1 バッチ n の 64 出力チャネル（o）を
+// 受け持つ（後段は 32 チャネルずつ 2 回）。時間位置 t は 144 ずつのタイルで回す（1 dispatch のまま任意の T_out を扱う）。
 // x は im2col せず窓として直接読む（`kidx = ci * k + j` の昇順 = eager の k-major im2col の行順）。
 //
 // bit 一致の対象（eager の統合 GEMM 経路。`im2col.metal::conv_cols_to_nchw_f32` と `elementwise.metal`）:
@@ -16,7 +16,8 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-#define CPF_BM 32u
+#define CPF_BM 64u
+#define CPF_TG 256u
 #define CPF_BN 144u
 #define CPF_BK 16u
 #define CPF_LDA 20u
@@ -68,7 +69,7 @@ kernel void conv1d_relu_add_max_f32(
     uint k_g = c * k;
 
     // A（BM×LDA）→ B（BK×LDB）の順に使い、K ループの後は C（BM×LDC）として使い回す。
-    threadgroup float sh[CPF_BM * CPF_LDC];
+    threadgroup float sh[(CPF_BM / 2u) * CPF_LDC];
     threadgroup float* tile_a = sh;
     threadgroup float* tile_b = sh + CPF_BM * CPF_LDA;
     threadgroup float* tile_c = sh;
@@ -98,7 +99,7 @@ kernel void conv1d_relu_add_max_f32(
 
         for (uint k0 = 0u; k0 < k_g; k0 += CPF_BK) {
             // A: w[co, kidx]。範囲外は 0。
-            for (uint idx = tid; idx < CPF_BM * CPF_BK; idx += 128u) {
+            for (uint idx = tid; idx < CPF_BM * CPF_BK; idx += CPF_TG) {
                 uint r = idx / CPF_BK;
                 uint cc = idx % CPF_BK;
                 uint co = co0 + r;
@@ -113,7 +114,7 @@ kernel void conv1d_relu_add_max_f32(
                 tile_a[r * CPF_LDA + cc] = v;
             }
             // B: 窓 x[n, ci, t0 + col + j - pad]。1 行（kidx）= 1 simdgroup で、ci・j は行ごとに 1 回だけ求める。
-            for (uint kk = sg; kk < CPF_BK; kk += 4u) {
+            for (uint kk = sg; kk < CPF_BK; kk += 8u) {
                 uint kidx = k0 + kk;
                 bool row_ok = kidx < k_g;
                 uint ci = row_ok ? (kidx / k) : 0u;
@@ -163,60 +164,37 @@ kernel void conv1d_relu_add_max_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        #pragma clang loop unroll(full)
-        for (uint r = 0u; r < 2u; r++) {
+        // C は 32 行ぶんしか置けないので、行を 32 行ずつ 2 回に分けて後段へ回す（acc は 2 回の間保持する）。
+        for (uint pass = 0u; pass < 2u; pass++) {
+            if (sg_row / 2u == pass) {
             #pragma clang loop unroll(full)
-            for (uint cc = 0u; cc < 9u; cc++) {
-                simdgroup_store(acc[r][cc], tile_c + (sg_row * 16u + r * 8u) * CPF_LDC + sg_col * 72u + cc * 8u, CPF_LDC);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 後段: simdgroup が 8 行ずつ受け持ち、lane が t = lane + 32m を担当する。
-        for (uint i = 0u; i < 8u; i++) {
-            uint row = sg * 8u + i;
-            uint co = co0 + row;
-            // co は simdgroup 内で一様なので、simd_* の一様性を壊さない。
-            if (co >= o) {
-                continue;
-            }
-            float bv = 0.0f;
-            if (has_bias != 0u) {
-                bv = bias[co];
-            }
-            uint local_key = cpf_key(0xFF800000u);
-            #pragma clang loop unroll(full)
-            for (uint m = 0u; m < 5u; m++) {
-                uint col = lane + 32u * m;
-                uint tt = t0 + col;
-                if (col < CPF_BN && tt < t_out) {
-                    float v = tile_c[row * CPF_LDC + col];
-                    if (has_bias != 0u) {
-                        v = v + bv;
-                    }
-                    float r = v > 0.0f ? v : 0.0f;
-                    ulong mi = ((ulong)n_i * (ulong)mask_o + (ulong)(mask_o == 1u ? 0u : co)) * (ulong)t_out + (ulong)tt;
-                    float mv = (mi < (ulong)mask_len) ? mask[mi] : 0.0f;
-                    uint zb = as_type<uint>(r + mv);
-                    if (!cpf_is_nan(zb)) {
-                        uint kz = cpf_key(zb);
-                        if (kz > local_key) {
-                            local_key = kz;
-                        }
-                    }
+            for (uint r = 0u; r < 2u; r++) {
+                #pragma clang loop unroll(full)
+                for (uint cc = 0u; cc < 9u; cc++) {
+                    simdgroup_store(acc[r][cc], tile_c + ((sg_row % 2u) * 16u + r * 8u) * CPF_LDC + sg_col * 72u + cc * 8u, CPF_LDC);
                 }
             }
-            uint tile_key = simd_max(local_key);
-            // 厳密な大なりのときだけ差し替える（タイルをまたぐ first-match を保つ）。
-            if (tile_key > best_key[i]) {
-                float mx = as_type<float>(cpf_unkey(tile_key));
-                uint cand = CPF_NONE;
-                uint cand_gate = 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 後段: simdgroup が 4 行ずつ受け持ち、lane が t = lane + 32m を担当する。
+            for (uint i = 0u; i < 4u; i++) {
+                uint row = sg * 4u + i;
+                uint co = co0 + pass * 32u + row;
+                // co は simdgroup 内で一様なので、simd_* の一様性を壊さない。
+                if (co >= o) {
+                    continue;
+                }
+                float bv = 0.0f;
+                if (has_bias != 0u) {
+                    bv = bias[co];
+                }
+                uint local_key = cpf_key(0xFF800000u);
                 #pragma clang loop unroll(full)
                 for (uint m = 0u; m < 5u; m++) {
                     uint col = lane + 32u * m;
                     uint tt = t0 + col;
-                    if (col < CPF_BN && tt < t_out && cand == CPF_NONE) {
+                    if (col < CPF_BN && tt < t_out) {
                         float v = tile_c[row * CPF_LDC + col];
                         if (has_bias != 0u) {
                             v = v + bv;
@@ -224,25 +202,53 @@ kernel void conv1d_relu_add_max_f32(
                         float r = v > 0.0f ? v : 0.0f;
                         ulong mi = ((ulong)n_i * (ulong)mask_o + (ulong)(mask_o == 1u ? 0u : co)) * (ulong)t_out + (ulong)tt;
                         float mv = (mi < (ulong)mask_len) ? mask[mi] : 0.0f;
-                        if (r + mv == mx) {
-                            cand = tt;
-                            cand_gate = (v > 0.0f) ? 1u : 0u;
+                        uint zb = as_type<uint>(r + mv);
+                        if (!cpf_is_nan(zb)) {
+                            uint kz = cpf_key(zb);
+                            if (kz > local_key) {
+                                local_key = kz;
+                            }
                         }
                     }
                 }
-                uint at = simd_min(cand);
-                uint gate = simd_max((cand == at && cand != CPF_NONE) ? cand_gate : 0u);
-                best_key[i] = tile_key;
-                best_at[i] = at;
-                best_gate[i] = gate;
+                uint tile_key = simd_max(local_key);
+                // 厳密な大なりのときだけ差し替える（タイルをまたぐ first-match を保つ）。
+                if (tile_key > best_key[pass * 4u + i]) {
+                    float mx = as_type<float>(cpf_unkey(tile_key));
+                    uint cand = CPF_NONE;
+                    uint cand_gate = 0u;
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < 5u; m++) {
+                        uint col = lane + 32u * m;
+                        uint tt = t0 + col;
+                        if (col < CPF_BN && tt < t_out && cand == CPF_NONE) {
+                            float v = tile_c[row * CPF_LDC + col];
+                            if (has_bias != 0u) {
+                                v = v + bv;
+                            }
+                            float r = v > 0.0f ? v : 0.0f;
+                            ulong mi = ((ulong)n_i * (ulong)mask_o + (ulong)(mask_o == 1u ? 0u : co)) * (ulong)t_out + (ulong)tt;
+                            float mv = (mi < (ulong)mask_len) ? mask[mi] : 0.0f;
+                            if (r + mv == mx) {
+                                cand = tt;
+                                cand_gate = (v > 0.0f) ? 1u : 0u;
+                            }
+                        }
+                    }
+                    uint at = simd_min(cand);
+                    uint gate = simd_max((cand == at && cand != CPF_NONE) ? cand_gate : 0u);
+                    best_key[pass * 4u + i] = tile_key;
+                    best_at[pass * 4u + i] = at;
+                    best_gate[pass * 4u + i] = gate;
+                }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (lane == 0u) {
         for (uint i = 0u; i < 8u; i++) {
-            uint co = co0 + sg * 8u + i;
+            uint co = co0 + (i / 4u) * 32u + sg * 4u + (i % 4u);
             ulong oi = (ulong)n_i * (ulong)o + (ulong)co;
             if (co < o && oi < (ulong)n * (ulong)o) {
                 pooled[oi] = as_type<float>(cpf_unkey(best_key[i]));

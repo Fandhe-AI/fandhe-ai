@@ -13,10 +13,10 @@ use fandhe_ai_tensor_core::{Activation, Conv2dParams, ShapeError};
 
 use crate::conv_forward_model::{ConvSimdgroupGate, ViewSpec, plan_conv2d_forward_device};
 
-/// threadgroup のスレッド数（4 simdgroup = 行 2 × 列 2）。
-pub(crate) const TG_THREADS: usize = 128;
+/// threadgroup のスレッド数（8 simdgroup = 行 4 × 列 2）。
+pub(crate) const TG_THREADS: usize = 256;
 /// 1 threadgroup が受け持つ出力チャネル数（o）。
-pub(crate) const BM: usize = 32;
+pub(crate) const BM: usize = 64;
 /// 1 タイルが受け持つ時間位置の数（t）。
 pub(crate) const BN: usize = 144;
 /// K（`C * k`）の 1 塊の幅。
@@ -163,7 +163,7 @@ pub(crate) fn plan_fused_forward(
     }
     if gate.simd_width != SIMD_WIDTH || gate.max_threads < TG_THREADS {
         return Err(unsupported(
-            "パイプラインが simdgroup 幅 32・128 スレッドを満たさない",
+            "パイプラインが simdgroup 幅 32・256 スレッドを満たさない",
         ));
     }
     if !gate.simdgroup_enabled || !gate.resident_enabled {
@@ -253,7 +253,7 @@ mod tests {
             let p = c3(64, 128, 64, 135, k, OK_GATE).unwrap();
             assert_eq!(p.t_out, 135);
             assert_eq!(p.mask_o, 1);
-            assert_eq!(p.grid(), (4, 64));
+            assert_eq!(p.grid(), (2, 64));
             assert!(p.has_bias);
         }
         let p = plan_fused_forward(

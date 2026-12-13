@@ -280,6 +280,10 @@ fn fused_matches_eager_bits_c3_and_edges() {
         compare(base(2, 8, t, 8, 1, 0), &format!("t_out={t}"));
     }
     compare(base(3, 8, 40, 40, 3, 1), "o=40 (32 の端数)");
+    // 1 threadgroup は 64 チャネル（32 チャネルずつ 2 回に分けて後段へ回す）。2 回目が空・半端・満杯の組。
+    for o in [8usize, 32, 64, 72, 96, 136] {
+        compare(base(3, 8, 150, o, 3, 1), &format!("o={o} (64 ブロック)"));
+    }
     compare(base(3, 3, 20, 8, 8, 2), "K_g=24・偶数 k");
     compare(base(3, 8, 10, 8, 4, 6), "大きい pad");
     // dX は 1 スレッドが 4 チャネルを受け持つ。満杯の組と端数の組が混ざる C。
