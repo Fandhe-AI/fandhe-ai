@@ -1,0 +1,12 @@
+段 2a（#5060）の判断材料: 0.18.0 の Metal 経路の GPU 稼働とホスト側の時間。計測前に固定する。
+対象: v0.18.0（be9a4ffd6）。Mac mini（Apple M4）・T=135・batch 64・層 0・mask add・warmup 10・計測 40 step。製品コードは変えない。
+記録: gpu-trace-4972 の手順（Metal System Trace だけ・Thread Activity なし）。経路は public（conv1d_relu_masked_max）と off（通常の合成）。
+順序: round ごとに public off off public（3 round・計 12 run）。前後に ps ゲート。hw-lock を全体で持つ。
+記録なしの step（観測負荷の確認）: public・off を各 3 回（60 step）。
+有効な run: step 数 50／50、intact 15 以上、周期の中央値と jsonl の差 5% 以内、all_finite・pad_row_zero、loss_first が全 run で一致。
+値: run 内は warmup を除く intact step の中央値、経路の値は 6 run の中央値。
+判定（public の GPU 稼働 G。比べる相手は §30.2 の CPU の公開メソッド 5.55 ms。CPU は測り直さない）:
+- G > 5.55 ms: カーネルを変えない段 2a は、待ちとホスト処理を 0 にしても M4 では CPU より速くならない → 「M4 では着手を勧めない」
+- G <= 5.55 ms: 試作で上限を測る価値がある
+参考（判定に使わない）: 周期 − G（段 2a で削れる分の上限）、cb ごとの GPU 時間、MLX GPU 6.56 ms との比。
+前提: GPU 稼働は待ち方を変えても縮まない（設計記録 §2.1: eager 17.41 ms と、同じカーネルを 1 cb にまとめた s2_cur_dbhost 17.61 ms）。M5 には当てはめない。
