@@ -34,6 +34,9 @@ pub(crate) struct FusedBackwardPlan {
 /// dX カーネルの 1 スレッドが受け持つチャネル数（シェーダの `DX_CPT` と一致させる）。
 pub(crate) const DX_CPT: usize = 4;
 
+/// dW・db の threadgroup 版カーネルが threadgroup memory に持てる N の上限（シェーダの `DWT_MAX_N` と一致させる）。
+pub(crate) const DWT_MAX_N: usize = 256;
+
 fn unsupported(why: &str) -> BackendError {
     BackendError::Unsupported(format!("conv1d_relu_add_max_backward(metal): {why}"))
 }
@@ -80,6 +83,30 @@ impl FusedBackwardPlan {
             u(self.ptr_len),
             u(hit_len),
             u(self.x_len),
+        ]
+    }
+
+    /// dW・db を threadgroup 版カーネルで求められるか（`arg`・`g` の列が threadgroup memory に収まる）。
+    pub(crate) fn dwdb_tg_fits(&self) -> bool {
+        self.n <= DWT_MAX_N
+    }
+
+    /// threadgroup 版カーネルの `constant uint&`（index 5 から連番）。`want_db` が偽なら db を書かない。
+    pub(crate) fn dwdb_tg_args(&self, want_db: bool) -> [u32; 13] {
+        [
+            u(self.n),
+            u(self.c),
+            u(self.t),
+            u(self.o),
+            u(self.k),
+            u(self.pad),
+            u(self.t_out),
+            u(self.x_len),
+            u(self.arg_len),
+            u(self.arg_len),
+            u(self.dw_len),
+            u(self.o),
+            u32::from(want_db),
         ]
     }
 
@@ -317,6 +344,75 @@ pub(crate) fn dx_model(
 }
 
 #[cfg(test)]
+/// `conv1d_relu_add_max_dwdb_tg_f32` の逐語モデル。threadgroup memory へ読む段と、各出力要素の段を分けて模す。
+pub(crate) fn dwdb_tg_model(
+    plan: &FusedBackwardPlan,
+    x: &[f32],
+    arg: &[i32],
+    g: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let nn = plan.n.min(DWT_MAX_N);
+    let n_over = plan.n > DWT_MAX_N;
+    let ck = plan.c * plan.k;
+    let mut dw = vec![0f32; plan.dw_len];
+    let mut db = vec![0f32; plan.o];
+    for oi in 0..plan.o {
+        let tg: Vec<(i32, f32)> = (0..nn)
+            .map(|n_i| {
+                let ai = n_i * plan.o + oi;
+                if ai < arg.len() && ai < g.len() {
+                    let a = arg[ai];
+                    let ok = a == -1 || (a >= 0 && (a as usize) < plan.t_out);
+                    (if ok { a } else { -2 }, g[ai])
+                } else {
+                    (-2, 0.0)
+                }
+            })
+            .collect();
+        for e in 0..=ck {
+            let mut acc = soft_f64::widen_f32_bits(0);
+            let mut bad = n_over;
+            for (n_i, &(tp, gv)) in tg.iter().enumerate() {
+                if tp == -1 {
+                    continue;
+                }
+                if tp == -2 {
+                    bad = true;
+                    continue;
+                }
+                let term = if e < ck {
+                    let (ci, kw) = (e / plan.k, e % plan.k);
+                    let i = tp as i64 + kw as i64 - plan.pad as i64;
+                    if i < 0 || i >= plan.t as i64 {
+                        continue;
+                    }
+                    let xi = (n_i * plan.c + ci) * plan.t + i as usize;
+                    if xi >= x.len() {
+                        bad = true;
+                        continue;
+                    }
+                    gv * x[xi]
+                } else {
+                    gv
+                };
+                acc = soft_f64::add_f64_bits(acc, soft_f64::widen_f32_bits(term.to_bits()));
+            }
+            let v = f32::from_bits(if bad {
+                QNAN
+            } else {
+                soft_f64::narrow_f64_bits(acc)
+            });
+            if e < ck {
+                dw[oi * ck + e] = v;
+            } else {
+                db[oi] = v;
+            }
+        }
+    }
+    (dw, db)
+}
+
+#[cfg(test)]
 /// `conv1d_relu_add_max_db_f32` の逐語モデル（1 チャネル = 1 スレッド）。
 pub(crate) fn db_model(plan: &FusedBackwardPlan, arg: &[i32], g: &[f32]) -> Vec<f32> {
     (0..plan.o)
@@ -422,6 +518,9 @@ mod tests {
             tag,
         );
         same(&db_model(&plan, &arg, &gs), db.as_slice().unwrap(), tag);
+        let (tdw, tdb) = dwdb_tg_model(&plan, &xs, &arg, &gs);
+        same(&tdw, dw.as_slice().unwrap(), &format!("{tag} tg dW"));
+        same(&tdb, db.as_slice().unwrap(), &format!("{tag} tg db"));
         let hits = build_dx_hits(&plan, &arg).unwrap();
         let dx = dx_model(&plan, &ws, &gs, &hits, f32::mul_add);
         same(&dx, r.dx.unwrap().as_slice().unwrap(), &format!("{tag} dX"));
@@ -758,6 +857,48 @@ mod tests {
                 assert!(seen.iter().all(|&v| v == 1), "c={c} n={n} t={t}");
             }
         }
+    }
+
+    #[test]
+    fn dwt_max_n_matches_shader() {
+        let src = include_str!("shaders/conv_pool_fused_backward.metal");
+        let want = format!("constant constexpr uint DWT_MAX_N = {DWT_MAX_N}u;");
+        assert_eq!(src.matches(want.as_str()).count(), 1, "{want}");
+    }
+
+    #[test]
+    fn dwdb_tg_model_matches_per_element_models_on_bad_input() {
+        let plan = plan_fused_backward(&[3, 2, 6], &[4, 2, 3], 1).unwrap();
+        let mut r = Lcg(7);
+        let xs: Vec<f32> = (0..plan.x_len).map(|_| r.val()).collect();
+        let gs: Vec<f32> = (0..plan.arg_len).map(|_| r.val()).collect();
+        for arg in [
+            vec![0, -1, 2, 5, -1, -1, 3, 1, 4, 0, -1, 2],
+            vec![0, -2, 2, 5, -1, 6, 3, 1, 4, 0, -7, 2],
+        ] {
+            let (tdw, tdb) = dwdb_tg_model(&plan, &xs, &arg, &gs);
+            same(&tdw, &dw_model(&plan, &xs, &arg, &gs), "dW");
+            same(&tdb, &db_model(&plan, &arg, &gs), "db");
+            // 実長が足りない入力（ホスト検査済みで到達しない想定）も同じ出力になる。
+            let (sdw, sdb) = dwdb_tg_model(&plan, &xs[..10], &arg[..7], &gs);
+            same(
+                &sdw,
+                &dw_model(&plan, &xs[..10], &arg[..7], &gs),
+                "short dW",
+            );
+            same(&sdb, &db_model(&plan, &arg[..7], &gs), "short db");
+        }
+    }
+
+    #[test]
+    fn dwdb_tg_fits_only_up_to_the_threadgroup_limit() {
+        let fits = |n| {
+            plan_fused_backward(&[n, 2, 6], &[4, 2, 3], 1)
+                .unwrap()
+                .dwdb_tg_fits()
+        };
+        assert!(fits(DWT_MAX_N));
+        assert!(!fits(DWT_MAX_N + 1));
     }
 
     #[test]

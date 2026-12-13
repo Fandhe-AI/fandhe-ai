@@ -13,9 +13,11 @@
 //               （行 n * t_out + tp、o 昇順）。o 方向を f32 の `fma` にするのは、eager の GEMM と
 //               非正規化数の扱いを揃えるため（soft-f64 にすると非正規化数が残る）
 // 加算が 1 回だけでも bit コピーへ近道しない（`+0 + (-0) = +0`）。NaN は quiet NaN に正規化する。
-// dW・db は 1 スレッド 1 出力要素、dX は 1 スレッドが同じ (n, s) の連続 DX_CPT チャネルを受け持つ
-// （当たり表と g の読み出しを共有。各チャネルの演算列は 1 要素ずつの場合と同じ）。
-// barrier・threadgroup memory・atomic・simdgroup は使わない。
+// 配置（各出力要素の演算列はどれも同じ）:
+// - dW・db: 1 threadgroup が 1 つの出力チャネル o を受け持つ（`_tg_`。arg・g の列を threadgroup memory へ
+//   1 回だけ読む。N <= DWT_MAX_N のとき）。収まらない形は 1 スレッド 1 出力要素のカーネルを使う
+// - dX: 1 スレッドが同じ (n, s) の連続 DX_CPT チャネルを受け持つ（当たり表と g の読み出しを共有）
+// barrier は `_tg_` の読み込み直後の 1 回だけ。atomic・simdgroup は使わない。
 //
 // 境界検査（REQ-8）: arg・g・x・w・当たり表の各読み出し前に `ulong` で添字を実長と比べる。pad で外れる位置は正常で飛ばす。
 // 実長超過・不正な arg はホスト検査済みで到達しない想定で、その出力を quiet NaN にする。
@@ -112,6 +114,109 @@ kernel void conv1d_relu_add_max_db_f32(
         acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(g[ai])));
     }
     db[gid] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc));
+}
+
+constant constexpr uint DWT_MAX_N = 256u;
+
+// dW（と want_db のとき db）を出力チャネル o ごとに 1 threadgroup で求める。
+// tg_tp は arg を検査済みの値で持つ: -1 は当たりなし、-2 は不正（実長超過・範囲外の arg）。
+kernel void conv1d_relu_add_max_dwdb_tg_f32(
+    device const float* x [[buffer(0)]],
+    device const int* arg [[buffer(1)]],
+    device const float* g [[buffer(2)]],
+    device float* dw [[buffer(3)]],
+    device float* db [[buffer(4)]],
+    constant uint& n [[buffer(5)]],
+    constant uint& c [[buffer(6)]],
+    constant uint& t [[buffer(7)]],
+    constant uint& o [[buffer(8)]],
+    constant uint& k [[buffer(9)]],
+    constant uint& pad [[buffer(10)]],
+    constant uint& t_out [[buffer(11)]],
+    constant uint& x_len [[buffer(12)]],
+    constant uint& arg_len [[buffer(13)]],
+    constant uint& g_len [[buffer(14)]],
+    constant uint& dw_len [[buffer(15)]],
+    constant uint& db_len [[buffer(16)]],
+    constant uint& want_db [[buffer(17)]],
+    uint oi [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tgs [[threads_per_threadgroup]]
+) {
+    threadgroup int tg_tp[DWT_MAX_N];
+    threadgroup float tg_g[DWT_MAX_N];
+    if (oi >= o) {
+        return;
+    }
+    // N がこのカーネルの上限を超える形はホストが旧カーネルへ回す。到達したら全出力を quiet NaN にする。
+    bool n_over = n > DWT_MAX_N;
+    uint nn = min(n, DWT_MAX_N);
+    for (uint n_i = lid; n_i < nn; n_i += tgs) {
+        ulong ai = (ulong)n_i * (ulong)o + (ulong)oi;
+        int tp = -2;
+        float gv = 0.0f;
+        if (ai < (ulong)arg_len && ai < (ulong)g_len) {
+            int a = arg[ai];
+            if (a == -1 || (a >= 0 && (uint)a < t_out)) {
+                tp = a;
+            }
+            gv = g[ai];
+        }
+        tg_tp[n_i] = tp;
+        tg_g[n_i] = gv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint ck = c * k;
+    uint total = ck + (want_db != 0u ? 1u : 0u);
+    for (uint e = lid; e < total; e += tgs) {
+        ulong acc = ebc_f64_widen(0u);
+        bool bad = n_over;
+        if (e < ck) {
+            uint ci = e / k;
+            uint kw = e % k;
+            for (uint n_i = 0u; n_i < nn; ++n_i) {
+                int tp = tg_tp[n_i];
+                if (tp == -1) {
+                    continue;
+                }
+                if (tp == -2) {
+                    bad = true;
+                    continue;
+                }
+                long i = (long)tp + (long)kw - (long)pad;
+                if (i < 0 || i >= (long)t) {
+                    continue;
+                }
+                ulong xi = ((ulong)n_i * (ulong)c + (ulong)ci) * (ulong)t + (ulong)i;
+                if (xi >= (ulong)x_len) {
+                    bad = true;
+                    continue;
+                }
+                float term = tg_g[n_i] * x[xi];
+                acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(term)));
+            }
+            ulong wi = (ulong)oi * (ulong)ck + (ulong)e;
+            if (wi < (ulong)dw_len) {
+                dw[wi] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc));
+            }
+        } else {
+            for (uint n_i = 0u; n_i < nn; ++n_i) {
+                int tp = tg_tp[n_i];
+                if (tp == -1) {
+                    continue;
+                }
+                if (tp == -2) {
+                    bad = true;
+                    continue;
+                }
+                acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(tg_g[n_i])));
+            }
+            if (oi < db_len) {
+                db[oi] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc));
+            }
+        }
+    }
 }
 
 constant constexpr uint DX_CPT = 4u;

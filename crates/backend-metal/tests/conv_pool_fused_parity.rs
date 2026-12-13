@@ -286,6 +286,9 @@ fn fused_matches_eager_bits_c3_and_edges() {
     compare(base(3, 5, 30, 8, 8, 3), "C=5");
     compare(base(3, 6, 30, 16, 4, 2), "C=6");
     compare(base(2, 1, 30, 8, 8, 3), "C=1");
+    // dW・db は N <= 256 で threadgroup 版、超えると 1 スレッド 1 要素のカーネル。
+    compare(base(256, 2, 12, 8, 4, 1), "N=256（threadgroup 版）");
+    compare(base(257, 2, 12, 8, 4, 1), "N=257（旧カーネル）");
     compare(
         Case {
             bias: false,
@@ -511,8 +514,16 @@ fn backward_dx_cancellation_matches_eager_bits() {
     );
 }
 
-fn direct_inputs() -> (Tensor<f32>, Tensor<f32>, Tensor<i32>, Tensor<f32>, usize) {
-    let (n, c, t, o, k, pad) = (5usize, 8usize, 12usize, 8usize, 3usize, 1usize);
+type DirectInputs = (Tensor<f32>, Tensor<f32>, Tensor<i32>, Tensor<f32>, usize);
+
+fn direct_inputs() -> DirectInputs {
+    direct_inputs_with((5, 8, 12, 8, 3, 1))
+}
+
+/// 非有限値と当たりなしを混ぜた直接呼び出しの入力。`n * c * t > 41`・`n * o > 18` を前提にする。
+fn direct_inputs_with(
+    (n, c, t, o, k, pad): (usize, usize, usize, usize, usize, usize),
+) -> DirectInputs {
     let t_out = t + 2 * pad + 1 - k;
     let mut xs = rnd(21, n * c * t, 2.0);
     let mut gs = rnd(22, n * o, 2.0);
@@ -574,6 +585,49 @@ fn backward_direct_call_matches_reference_with_non_finite() {
             assert_eq!(a.is_some(), wanted, "need={mask}: {name} の Some／None");
             if let (Some(a), Some(b)) = (a, b) {
                 same(&bits(a), &bits(b), &format!("need={mask}: {name}"));
+            }
+        }
+    }
+}
+
+/// dW・db の threadgroup 版と今のカーネルの使い分けの境界（N=256・257）と、1 スレッドが複数要素を
+/// 受け持つ `c * k + 1 > 1024` の形で、全ての need の組み合わせを参照核と bit 比較する。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存"]
+fn backward_direct_call_matches_reference_across_dwdb_layouts() {
+    use fandhe_ai_tensor_core::BackendOps;
+    use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolNeed, sparse_backward_ref};
+    let _l = serialize();
+    let ops = MetalBackendOps::new();
+    for shape in [
+        (256, 2, 12, 8, 4, 1),
+        (257, 2, 12, 8, 4, 1),
+        (3, 130, 20, 8, 8, 3),
+    ] {
+        let (x, w, arg, g, pad) = direct_inputs_with(shape);
+        for mask in 1u8..8 {
+            let need = ConvPoolNeed {
+                dx: mask & 1 != 0,
+                dw: mask & 2 != 0,
+                db: mask & 4 != 0,
+            };
+            let got = ops
+                .conv1d_relu_add_max_backward(&x, &w, &arg, &g, pad, need)
+                .unwrap();
+            let want = sparse_backward_ref(&x, &w, &arg, &g, pad, need).unwrap();
+            for (name, a, b) in [
+                ("dx", &got.dx, &want.dx),
+                ("dw", &got.dw, &want.dw),
+                ("db", &got.db, &want.db),
+            ] {
+                assert_eq!(a.is_some(), b.is_some(), "{shape:?} need={mask}: {name}");
+                if let (Some(a), Some(b)) = (a, b) {
+                    same(
+                        &bits(a),
+                        &bits(b),
+                        &format!("{shape:?} need={mask}: {name}"),
+                    );
+                }
             }
         }
     }
