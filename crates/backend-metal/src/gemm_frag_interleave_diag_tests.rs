@@ -60,6 +60,7 @@ fn fill(m: usize, n: usize, k: usize) -> (Vec<f32>, Vec<f32>) {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_on_off_bit_match_all_candidates() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let (off, on) = pair(&ctx);
     let mut shapes: Vec<(usize, usize, usize)> = SIZES.iter().map(|&s| (s, s, s)).collect();
@@ -98,6 +99,7 @@ fn frag_interleave_on_off_bit_match_all_candidates() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_on_off_bit_match_dispatch_auto() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let (off, on) = pair(&ctx);
     let mut shapes: Vec<(usize, usize, usize)> = SIZES.iter().map(|&s| (s, s, s)).collect();
@@ -159,6 +161,7 @@ fn frag_interleave_on_off_bit_match_dispatch_auto() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_on_off_bit_match_transposed() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let (off, on) = pair(&ctx);
     const SIZE: usize = 1024;
@@ -210,6 +213,7 @@ fn frag_interleave_on_off_bit_match_transposed() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_on_off_bit_match_nan_inf() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let (off, on) = pair(&ctx);
     for idx in [1usize, 2, 3] {
@@ -243,6 +247,7 @@ fn frag_interleave_on_off_bit_match_nan_inf() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_combinations_bit_match() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     for (unroll_load, fine_barrier) in [(false, false), (true, false), (false, true), (true, true)]
     {
@@ -272,6 +277,7 @@ fn frag_interleave_combinations_bit_match() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_matches_cpu_reference() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     use fandhe_ai_backend_cpu::parity::{assert_parity, matmul_reference_fma};
 
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
@@ -302,6 +308,7 @@ fn frag_interleave_matches_cpu_reference() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_gate_is_forwarded() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let (off, on) = pair(&ctx);
     for g in [&off, &on] {

@@ -79,6 +79,7 @@ const CANDIDATE_CONFIGS: [CoopLoadConfig; 6] = [
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn coop_load_kernel_gpu_ab_production_sizes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
 
     // 6 候補すべての `MetalGemm` を先に構築する（`new_with_coop_load` は

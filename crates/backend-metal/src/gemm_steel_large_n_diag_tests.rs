@@ -235,6 +235,7 @@ fn print_device(ctx: &MetalContext) {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn steel_large_n_default_is_on() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let g = MetalGemm::new(&ctx).expect("構築に失敗した");
     assert!(g.steel_large_n_enabled());
@@ -247,6 +248,7 @@ fn steel_large_n_default_is_on() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn steel_large_n_reach_trace() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let g = build(&ctx);
     print_device(&ctx);
@@ -283,6 +285,7 @@ fn steel_large_n_reach_trace() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn steel_large_n_bit_identity() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let g = build(&ctx);
     for &n in &SIZES {
@@ -312,6 +315,7 @@ fn steel_large_n_bit_identity() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn steel_large_n_prereq_parity() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     use fandhe_ai_backend_cpu::parity::{compare, matmul_reference_fma};
 
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
@@ -346,6 +350,7 @@ fn steel_large_n_prereq_parity() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn steel_large_n_kernel_gpu() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let g = build(&ctx);
     let num = ALL_ARMS.len();
@@ -428,6 +433,7 @@ fn injected(ctx: &MetalContext, mode: SteelFailureMode) -> MetalGemm {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn steel_large_n_fallback_injected_returns_to_table() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     use fandhe_ai_backend_cpu::parity::matmul_reference_fma;
 
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
@@ -532,6 +538,7 @@ fn steel_large_n_fallback_injected_returns_to_table() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn steel_large_n_fallback_out_of_scope_unchanged() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let cur = MetalGemm::new_with_steel_large_n(&ctx, false).expect("cur の構築に失敗した");
     for &n in &[256usize, 512] {

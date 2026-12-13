@@ -173,6 +173,7 @@ fn probe_compile_both_lang_conditions(device: &crate::context::MtlDevice, label:
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn p0_device_attributes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let device = ctx.device();
 
@@ -193,6 +194,7 @@ fn p0_device_attributes() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn p1_bfloat_scalar_compile_probe() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     probe_compile_both_lang_conditions(ctx.device(), "p1_bfloat_scalar", P1_BFLOAT_SCALAR_SRC);
 }
@@ -202,6 +204,7 @@ fn p1_bfloat_scalar_compile_probe() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn p2_simdgroup_bfloat_mma_compile_probe() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     probe_compile_both_lang_conditions(
         ctx.device(),
@@ -215,6 +218,7 @@ fn p2_simdgroup_bfloat_mma_compile_probe() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn p3_simdgroup_store_bfloat_compile_probe() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     probe_compile_both_lang_conditions(
         ctx.device(),
@@ -264,6 +268,7 @@ fn p4_probe_inputs() -> Vec<f32> {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn p4_bfloat_roundtrip_numeric_smoke() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let device = ctx.device();
 

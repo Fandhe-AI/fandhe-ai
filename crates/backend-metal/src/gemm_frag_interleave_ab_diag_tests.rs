@@ -245,6 +245,7 @@ fn pair(ctx: &MetalContext) -> (MetalGemm, MetalGemm) {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_ab_reach_trace() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let (off, on) = pair(&ctx);
     let device = ctx.verified_tile_table_device();
@@ -284,6 +285,7 @@ fn frag_interleave_ab_reach_trace() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_ab_prereq_parity() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     use fandhe_ai_backend_cpu::parity::{compare, matmul_reference_fma};
 
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
@@ -331,6 +333,7 @@ fn frag_interleave_ab_prereq_parity() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_ab_bitident_report() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let (off, on) = pair(&ctx);
     for &n in &SIZES {
@@ -374,6 +377,7 @@ fn frag_interleave_ab_bitident_report() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn frag_interleave_ab_kernel_gpu() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let (off, on) = pair(&ctx);
     for &n in &SIZES {

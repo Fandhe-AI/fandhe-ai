@@ -227,6 +227,7 @@ fn params(c: &Case) -> Conv2dParams {
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn index32_matches_index64_and_cpu() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = cached_context().expect("ctx");
     let im2col = cached_im2col(&ctx).expect("im2col");
     let cpu = CpuBackendOps::new();
@@ -307,6 +308,7 @@ fn index32_matches_index64_and_cpu() {
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn resident_encode_paths_use_index32_and_match_index64() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = cached_context().expect("ctx");
     let im2col = cached_im2col(&ctx).expect("im2col");
     let mut ran = 0usize;

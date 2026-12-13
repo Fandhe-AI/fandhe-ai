@@ -635,6 +635,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn pooled_alloc_zeroed_records_logical_bytes_via_shared_context() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context_cache::cached_context()
             .expect("singleton MetalContext の取得に失敗した（実機依存）");
         let mem = MetalMemory::from_shared(ctx);

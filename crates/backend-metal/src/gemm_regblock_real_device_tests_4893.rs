@@ -126,6 +126,7 @@ fn check(c: &Case) {
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn regblock_matches_baseline_and_loop_bit_for_bit() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let shapes = [
         (1, 1, 1, 1, 1),
         (1, 1, 65, 17, 17),
@@ -155,6 +156,7 @@ fn regblock_matches_baseline_and_loop_bit_for_bit() {
 #[test]
 #[ignore = "Metal 実機のみ"]
 fn regblock_matches_on_c3_backward_shapes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     for ks in [3usize, 5, 7] {
         check(&Case {
             count_n: 64,

@@ -471,6 +471,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn probe_gpu_core_count_returns_positive_value_on_apple_silicon() {
+        let _gpu = crate::test_gpu_lock::shared();
         let count = probe_gpu_core_count();
         println!("probe_gpu_core_count() = {count:?}");
         match count {
@@ -491,6 +492,7 @@ mod tests {
     #[test]
     #[ignore = "Apple Silicon 実機（sysctl machdep.cpu.brand_string）依存。CI では実行しない"]
     fn probe_soc_brand_string_returns_apple_prefixed_value_on_apple_silicon() {
+        let _gpu = crate::test_gpu_lock::shared();
         // `crate::tile::verify_m4_max` が GPU コア数と組み合わせる SoC ブランド文字列の
         // 実測が、Apple Silicon 実機で妥当な形（`"Apple "` プレフィックス）
         // を返すことを固定する。
@@ -514,6 +516,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_occupancy_info_reports_smem_upper_bound_at_least_32kib() {
+        let _gpu = crate::test_gpu_lock::shared();
         use objc2_metal::MTLCopyAllDevices;
 
         let devices = MTLCopyAllDevices().to_vec();

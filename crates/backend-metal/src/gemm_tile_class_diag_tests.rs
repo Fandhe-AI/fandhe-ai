@@ -61,6 +61,7 @@ const MAX_THREADS_PER_TG_ESTIMATE: u32 = 1024;
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn tile_class_kernel_gpu_ab_production_sizes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
 
     let base_gemm = MetalGemm::new_with_tile_class(&ctx, TileClassMode::Legacy)
@@ -306,6 +307,7 @@ fn tile_class_kernel_gpu_ab_production_sizes() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn tile_class_production_select_kernel_gpu_ab() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
 
     let base_gemm = MetalGemm::new_with_tile_class(&ctx, TileClassMode::Legacy)

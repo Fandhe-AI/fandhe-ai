@@ -126,6 +126,7 @@ fn validate_hfrag_cfg(ctx: &MetalContext, cfg: TileConfig) {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn hfrag_kernel_gpu_sweep_all_staged_candidates() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
 
@@ -211,6 +212,7 @@ fn hfrag_kernel_gpu_sweep_all_staged_candidates() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn hfrag_kernel_gpu_ab_same_tile_vs_f32() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
 
@@ -248,6 +250,7 @@ fn hfrag_kernel_gpu_ab_same_tile_vs_f32() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn hfrag_kernel_gpu_ab_best_vs_production_select() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
 
@@ -288,6 +291,7 @@ fn hfrag_kernel_gpu_ab_best_vs_production_select() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn hfrag_smoke_rounded_inputs_pass_composite_vs_f32() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     const N: usize = 512;
 
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");

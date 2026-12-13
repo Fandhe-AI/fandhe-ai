@@ -338,6 +338,7 @@ fn assert_same(label: &str, got: &(Vec<f32>, Vec<f32>), want: &(Vec<f32>, Vec<f3
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存"]
 fn fused_matches_three_dispatch_bits() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let env = env();
     let nan = f32::NAN;
     // (b, c, t): T=1・T<32・T=32・T=33・大きい T・lane 数が端数・C3 形。
@@ -485,6 +486,7 @@ fn breakdown(env: &Env, kind: Kind) {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存（診断）"]
 fn c3_breakdown_diag() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let env = env();
     breakdown(&env, Kind::AddMaskRhs);
     breakdown(&env, Kind::Fill);

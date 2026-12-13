@@ -339,6 +339,7 @@ fn c3_shapes() -> Vec<Shape> {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存"]
 fn c3_fwd_new_matches_old_and_host_reference() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let _s = serialize();
     let _g = SwitchGuard::new();
     let ops = MetalBackendOps::new();
@@ -372,6 +373,7 @@ fn c3_fwd_new_matches_old_and_host_reference() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存"]
 fn c3_dx_new_matches_old_and_host_reference() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let _s = serialize();
     let _g = SwitchGuard::new();
     let ops = MetalBackendOps::new();
@@ -394,6 +396,7 @@ fn c3_dx_new_matches_old_and_host_reference() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存"]
 fn ineligible_shapes_fall_back_for_fwd_and_dx() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let _s = serialize();
     let _g = SwitchGuard::new();
     let ops = MetalBackendOps::new();
@@ -439,6 +442,7 @@ fn ineligible_shapes_fall_back_for_fwd_and_dx() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存"]
 fn special_values_and_negative_zero_new_matches_old() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let _s = serialize();
     let _g = SwitchGuard::new();
     let ops = MetalBackendOps::new();
@@ -542,6 +546,7 @@ fn special_values_and_negative_zero_new_matches_old() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存（診断）"]
 fn gpu_time_per_dispatch_diag() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     const ROUNDS: usize = 5;
     const WARMUP: usize = 10;
     const MEASURE: usize = 60;

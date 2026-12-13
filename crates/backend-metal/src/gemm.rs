@@ -6579,6 +6579,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn run_tiled_bias_act_f32_increments_fused_launch_counter() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
@@ -6603,6 +6604,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn run_tiled_bias_act_f32_k_zero_does_not_increment_fused_launch_counter() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
@@ -6768,6 +6770,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn unroll_acc_effective_matches_candidate_acc_product_threshold() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_unroll_acc(&ctx, false)
@@ -6806,6 +6809,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn unroll_acc_on_off_bit_match_all_candidates() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_unroll_acc(&ctx, false)
@@ -6899,6 +6903,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn unroll_acc_on_off_bit_match_dispatch_auto() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_unroll_acc(&ctx, false)
@@ -6941,6 +6946,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn source_specialized_on_off_bit_match_all_candidates() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_source_specialization(&ctx, false)
@@ -7034,6 +7040,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn source_specialized_route_populates_only_spec_cache() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_source_specialization(&ctx, false)
@@ -7082,6 +7089,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn source_specialized_on_off_bit_match_dispatch_auto() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_source_specialization(&ctx, false)
@@ -7127,6 +7135,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn frag_load_on_off_bit_match_all_candidates() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_frag_load(&ctx, tile::FRAG_LOAD_CONFIG)
@@ -7243,6 +7252,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn frag_load_tgp_vs_device_same_shape_bit_match() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_frag_load(&ctx, tile::FRAG_LOAD_CONFIG)
@@ -7356,6 +7366,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn frag_load_on_off_bit_match_dispatch_auto() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_frag_load(&ctx, tile::FRAG_LOAD_CONFIG)
@@ -7400,6 +7411,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn frag_load_transposed_bit_match() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_frag_load(&ctx, tile::FRAG_LOAD_CONFIG)
@@ -7571,6 +7583,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn coop_load_bit_match_all_candidates() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_coop_load(&ctx, tile::COOP_LOAD_CONFIG)
@@ -7665,6 +7678,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn coop_load_bit_match_dispatch_auto() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_coop_load(&ctx, tile::COOP_LOAD_CONFIG)
@@ -7707,6 +7721,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn coop_load_transposed_bit_match() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_coop_load(&ctx, tile::COOP_LOAD_CONFIG)
@@ -7823,6 +7838,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn coop_load_bit_match_boundary_shape() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_coop_load(&ctx, tile::COOP_LOAD_CONFIG)
@@ -7890,6 +7906,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn coop_load_f16_path_is_noop() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_coop_load(&ctx, tile::COOP_LOAD_CONFIG)
@@ -7976,6 +7993,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn coop_load_default_matches_production_constants() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
@@ -8045,6 +8063,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn smem_swizzle_bit_match_all_candidates() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = smem_swizzle_base_gemm(&ctx);
@@ -8144,6 +8163,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn smem_swizzle_bit_match_dispatch_auto() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = smem_swizzle_base_gemm(&ctx);
@@ -8184,6 +8204,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn smem_swizzle_transposed_bit_match() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = smem_swizzle_base_gemm(&ctx);
@@ -8298,6 +8319,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn smem_swizzle_bit_match_boundary_shape() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = smem_swizzle_base_gemm(&ctx);
@@ -8365,6 +8387,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn smem_swizzle_f16_path_is_noop() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = smem_swizzle_base_gemm(&ctx);
@@ -8452,6 +8475,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn smem_swizzle_default_matches_production_constants() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
@@ -8474,6 +8498,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn tile_class_split_bit_match_all_candidates() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_tile_class(&ctx, tile::TileClassMode::Legacy)
@@ -8576,6 +8601,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn tile_class_split_bit_match_edge_shapes() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_tile_class(&ctx, tile::TileClassMode::Legacy)
@@ -8654,6 +8680,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn tile_class_split_bit_match_dispatch_auto() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base_gemm = MetalGemm::new_with_tile_class(&ctx, tile::TileClassMode::Legacy)
@@ -8693,6 +8720,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn tile_class_default_matches_production_constants() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
@@ -8717,6 +8745,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn dispatch_hfrag_tiled_unverified_nn_matches_cpu_reference_small_shape() {
+        let _gpu = crate::test_gpu_lock::shared();
         use bench_harness::rng::Xorshift64Star;
         use fandhe_ai_backend_cpu::parity::assert_parity;
 
@@ -8756,6 +8785,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn diag_encode_tiled_hfrag_nn_matches_cpu_reference_small_shape() {
+        let _gpu = crate::test_gpu_lock::shared();
         use bench_harness::rng::Xorshift64Star;
         use fandhe_ai_backend_cpu::parity::assert_parity;
 
@@ -8810,6 +8840,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn all_staged_candidates_match_hfrag_cpu_reference_512_nn() {
+        let _gpu = crate::test_gpu_lock::shared();
         use bench_harness::rng::Xorshift64Star;
         use fandhe_ai_backend_cpu::parity::assert_parity;
 
@@ -8873,6 +8904,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn mma_frag_load_accessor_reflects_constructor_argument() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let base = MetalGemm::new(&ctx).expect("base GEMM パイプラインの構築に失敗した");
@@ -8890,6 +8922,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn te_layout_probe_matches_model() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
@@ -8924,6 +8957,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn all_staged_candidates_match_te_cpu_reference_512_nn() {
+        let _gpu = crate::test_gpu_lock::shared();
         use bench_harness::rng::Xorshift64Star;
         use fandhe_ai_backend_cpu::parity::assert_parity;
 

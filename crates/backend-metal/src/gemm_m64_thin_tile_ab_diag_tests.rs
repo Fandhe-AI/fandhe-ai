@@ -359,6 +359,7 @@ fn cells() -> Vec<(Orient, usize, usize, usize)> {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn m64_thin_reach_trace() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("MetalGemm::new に失敗した");
     let device = ctx.verified_tile_table_device();
@@ -397,6 +398,7 @@ fn m64_thin_reach_trace() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn m64_thin_candidates_match_cpu_reference() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     use fandhe_ai_backend_cpu::parity::{compare, matmul_reference_fma};
 
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
@@ -476,6 +478,7 @@ fn m64_thin_candidates_match_cpu_reference() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn m64_thin_prereq_bitident_report() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("MetalGemm::new に失敗した");
     let mut cur_unresolved = false;
@@ -544,6 +547,7 @@ fn m64_thin_prereq_bitident_report() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn m64_thin_candidates_kernel_gpu() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("MetalGemm::new に失敗した");
     let arms = all_arms();

@@ -105,6 +105,7 @@ fn run_tiled(
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn tile_select_trace_square_sizes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let gemm = MetalGemm::new_with_steel_large_n(&ctx, false).expect("MetalGemm の構築に失敗した");
     // #4219: 意図的に旧入口（M4 Max 表のみ）。理由はファイル冒頭「位置づけ」を参照。
@@ -150,6 +151,7 @@ fn tile_select_trace_square_sizes() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn tile_candidates_match_cpu_reference() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     use fandhe_ai_backend_cpu::parity::{assert_parity, matmul_reference_fma};
 
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
@@ -190,6 +192,7 @@ fn tile_candidates_match_cpu_reference() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn tile_candidates_kernel_gpu_square_sizes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
     let gemm = MetalGemm::new_with_steel_large_n(&ctx, false).expect("MetalGemm の構築に失敗した");
     // #4219: 意図的に旧入口（M4 Max 表のみ）。理由はファイル冒頭「位置づけ」を参照。

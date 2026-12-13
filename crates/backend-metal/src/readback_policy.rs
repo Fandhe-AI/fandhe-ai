@@ -290,6 +290,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn metal_buffer_read_to_vec_bit_identical_across_policies() {
+        let _gpu = crate::test_gpu_lock::shared();
         use crate::buffer::MetalBuffer;
         use crate::context::MetalContext;
         let ctx = MetalContext::new().expect("Metal 初期化に失敗した");

@@ -91,6 +91,7 @@ fn checksum_f64(values: &[f32]) -> f64 {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn xor_swizzle_kernel_gpu_ab_production_sizes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal デバイス・コマンドキューの初期化に失敗した");
 
     // 7 arm すべての `MetalGemm` を先に構築する（`new_with_smem_swizzle` は

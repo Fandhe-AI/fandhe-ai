@@ -90,6 +90,7 @@ const NN_SHAPES: &[(usize, usize, usize)] = &[
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn m64_thin_candidates_nn_bit_identical_to_current() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("GEMM 構築に失敗した");
     let mut checked = 0usize;
@@ -127,6 +128,7 @@ fn transpose_dense(logical: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn m64_thin_candidates_strided_nt_tn_bit_identical_to_current() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = MetalContext::new().expect("Metal 初期化に失敗した");
     let gemm = MetalGemm::new(&ctx).expect("GEMM 構築に失敗した");
     // 8 の倍数形状（strided tiled の適格条件）。L1 d_input = NT、dW = TN の向き。

@@ -408,6 +408,7 @@ fn run_size(n: usize) {
 #[test]
 #[ignore]
 fn gemm_reuse_phase_diag_production_batch() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     for n in SIZES {
         run_size(n);
     }
@@ -425,6 +426,7 @@ fn gemm_reuse_phase_diag_production_batch() {
 #[test]
 #[ignore]
 fn gpu_timestamps_within_commit_wait_window() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     const N: usize = 1024;
     const TRIALS: usize = 5;
 
@@ -451,6 +453,7 @@ fn gpu_timestamps_within_commit_wait_window() {
 #[test]
 #[ignore]
 fn gemm_window_phase_diag_small_sizes() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     for n in SMALL_SIZES {
         run_size(n);
     }
@@ -477,6 +480,7 @@ fn route_kind(route: &tile::GemmRoute) -> &'static str {
 #[test]
 #[ignore]
 fn gemm_window_route_precheck() {
+    let _gpu = crate::test_gpu_lock::exclusive();
     let ctx = cached_context().expect("Metal device (system default) must be available");
     let gemm = cached_gemm(&ctx).expect("MetalGemm construction must succeed");
     let device = ctx.verified_tile_table_device();

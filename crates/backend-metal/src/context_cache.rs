@@ -755,6 +755,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn cached_context_returns_same_instance_across_calls() {
+        let _gpu = crate::test_gpu_lock::shared();
         let first = cached_context().expect("Metal context available on test host");
         let second = cached_context().expect("cache hit");
         assert!(
@@ -767,6 +768,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn cached_gemm_returns_same_instance_across_calls() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = cached_context().expect("Metal context available on test host");
         let first = cached_gemm(&ctx).expect("gemm suite builds");
         let second = cached_gemm(&ctx).expect("cache hit");
@@ -786,6 +788,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn cached_scalar_unary_pipeline_second_call_reuses_cache_for_transcendental_kind() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = cached_context().expect("Metal context available on test host");
         let first = cached_scalar_unary_pipeline(&ctx, ScalarUnaryOp::Log)
             .expect("Log is implemented")
@@ -815,6 +818,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn cached_scalar_unary_pipeline_second_call_reuses_cache_for_clamp_regardless_of_payload() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = cached_context().expect("Metal context available on test host");
         let first = cached_scalar_unary_pipeline(&ctx, ScalarUnaryOp::Clamp { min: 0.0, max: 1.0 })
             .expect("Clamp is implemented")

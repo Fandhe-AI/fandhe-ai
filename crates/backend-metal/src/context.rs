@@ -929,6 +929,7 @@ mod debug_label_tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn batch_label_is_first_dispatch_label() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = MetalContext::new().expect("metal context");
         let before = ctx.diagnostic_batch_counters();
         noop("label_a", &ctx);
@@ -945,6 +946,7 @@ mod debug_label_tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn new_batch_after_synchronize_gets_new_label() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = MetalContext::new().expect("metal context");
         noop("label_a", &ctx);
         ctx.synchronize().expect("sync");
@@ -956,6 +958,7 @@ mod debug_label_tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn auto_flush_opens_batch_with_next_label() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = MetalContext::new().expect("metal context");
         for _ in 0..batch_state::MAX_DISPATCHES_PER_BATCH {
             noop("full", &ctx);
@@ -968,6 +971,7 @@ mod debug_label_tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn dispatch_sync_closes_open_batch() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = MetalContext::new().expect("metal context");
         noop("label_a", &ctx);
         ctx.dispatch_sync(|_| {}).expect("dispatch_sync");
@@ -977,6 +981,7 @@ mod debug_label_tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn commit_open_batch_commits_without_waiting() {
+        let _gpu = crate::test_gpu_lock::shared();
         let ctx = MetalContext::new().expect("metal context");
         let before = ctx.diagnostic_batch_counters();
         noop("label_a", &ctx);
