@@ -282,6 +282,10 @@ fn fused_matches_eager_bits_c3_and_edges() {
     compare(base(3, 8, 40, 40, 3, 1), "o=40 (32 の端数)");
     compare(base(3, 3, 20, 8, 8, 2), "K_g=24・偶数 k");
     compare(base(3, 8, 10, 8, 4, 6), "大きい pad");
+    // dX は 1 スレッドが 4 チャネルを受け持つ。満杯の組と端数の組が混ざる C。
+    compare(base(3, 5, 30, 8, 8, 3), "C=5");
+    compare(base(3, 6, 30, 16, 4, 2), "C=6");
+    compare(base(2, 1, 30, 8, 8, 3), "C=1");
     compare(
         Case {
             bias: false,
