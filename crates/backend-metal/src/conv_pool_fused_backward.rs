@@ -139,7 +139,7 @@ impl MetalConvPoolFusedBackward {
                 set_buffer_arg(encoder, hit_b.raw(), 3);
                 set_buffer_arg(encoder, dxb.raw(), 4);
                 set_u32_args(encoder, &plan.dx_args(*hit_len), 5);
-                dispatch_elements(encoder, &self.dx, plan.x_len);
+                dispatch_elements(encoder, &self.dx, plan.dx_threads());
             }
             if let (Some(xb), Some(ab), Some(dwb)) = (&x_buf, &a_buf, &dw_buf) {
                 encoder.setComputePipelineState(&self.dw);
@@ -172,7 +172,7 @@ impl MetalConvPoolFusedBackward {
     }
 }
 
-/// 1 スレッド 1 要素の 1 次元ディスパッチ。
+/// `n` スレッドの 1 次元ディスパッチ。
 fn dispatch_elements(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     pipeline: &MtlPipeline,
