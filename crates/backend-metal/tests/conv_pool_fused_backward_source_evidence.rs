@@ -80,7 +80,7 @@ fn dx_is_kw_ascending_soft_f64_over_a_single_f32_fma_chain() {
     let c = code_only(MSL);
     let dx = kernel(&c, "conv1d_relu_add_max_dx_f32");
     assert!(dx.contains("for (uint kw = 0u; kw < k; ++kw)"), "kw 昇順");
-    assert!(dx.contains("acc[j] = ebc_f64_widen(0u);"), "+0 始まり");
+    assert!(dx.contains("acc[j] = ebc_x_init();"), "+0 始まり");
     assert!(dx.contains("dcol[j] = 0.0f;"), "dcol は +0 始まり");
     assert_eq!(dx.matches("fma(").count(), 1, "fma は 1 箇所");
     assert!(
@@ -88,9 +88,10 @@ fn dx_is_kw_ascending_soft_f64_over_a_single_f32_fma_chain() {
         "オペランド順は w, g, dcol"
     );
     assert_eq!(dx.matches("ebc_f64_narrow(").count(), 1, "narrow は 1 回");
-    assert!(dx.contains("acc[j] = ebc_f64_add(acc[j], ebc_f64_widen(as_type<uint>(dcol[j])));"));
+    assert!(dx.contains("ebc_f64_narrow(ebc_x_f64(acc[j]))"));
+    assert!(dx.contains("ebc_x_add(acc[j], as_type<uint>(dcol[j]));"));
     // 当たり 0 件でも加算を省かない（加算は kw ループ直下で、当たりの有無の分岐の外）。
-    assert!(pos(dx, "acc[j] = ebc_f64_add") > pos(dx, "for (ulong h = begin; h < end; ++h)"));
+    assert!(pos(dx, "ebc_x_add(acc[j]") > pos(dx, "for (ulong h = begin; h < end; ++h)"));
 }
 
 #[test]
@@ -103,7 +104,7 @@ fn accumulation_is_ascending_soft_f64_with_single_narrow() {
             "{name}: n 昇順"
         );
         assert!(
-            k.contains("ulong acc = ebc_f64_widen(0u);"),
+            k.contains("EbcXAcc acc = ebc_x_init();"),
             "{name}: +0 始まり"
         );
         assert_eq!(
@@ -111,7 +112,8 @@ fn accumulation_is_ascending_soft_f64_with_single_narrow() {
             1,
             "{name}: narrow は 1 回"
         );
-        assert!(k.contains("ebc_f64_add(acc, ebc_f64_widen("), "{name}");
+        assert!(k.contains("ebc_x_add(acc, as_type<uint>("), "{name}");
+        assert!(k.contains("ebc_f64_narrow(ebc_x_f64(acc))"), "{name}");
     }
 }
 
@@ -128,7 +130,7 @@ fn banned_constructs_are_absent() {
     .to_lowercase();
     assert!(!dwdb.contains("fma("), "dW・db に fma");
     let c = all.to_lowercase();
-    for banned in ["xacc", "fast::", "atomic", "simdgroup", "half"] {
+    for banned in ["fast::", "atomic", "simdgroup", "half"] {
         assert!(!c.contains(banned), "禁止構文 {banned}");
     }
     // threadgroup memory と barrier は threadgroup 版カーネルにだけ許す。

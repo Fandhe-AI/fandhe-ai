@@ -504,6 +504,7 @@ pub mod log_softmax_backward;
 // #1952）。`reduce_model` と同じ設計判断で `objc2` 系 FFI に触れない
 // ため `cfg(target_os = "macos")` を付けず、Linux（本実装環境・CI）
 // でも単体テストが回る。
+pub mod exact_sum;
 pub mod log_softmax_backward_model;
 pub mod soft_f64;
 // dtype 変換（`fandhe_ai_tensor_core::cast::CastOps`。イシュー #1751・

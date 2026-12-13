@@ -204,6 +204,128 @@ inline uint ebc_f64_narrow(ulong bits) {
 }
 
 // 1 スレッド `out` の 1 要素（`gid < v * d`）。`out` は全要素を上書きする（加算ではない）。
+// ---- f32 項の binary64 逐次和（途中の和が正確な間は整数で足す）。ホスト逐語モデルは `exact_sum.rs`----
+// 和を「奇数 i × 2^e」で正確に持ち、有効桁が 53 bit を超える項か NaN・inf の項でその直前の和を binary64 に
+// 直して `ebc_f64_add` へ移る。結果は `ebc_f64_add` だけの逐次和と bit 一致する。
+struct EbcXAcc {
+    long i;
+    int e;
+    uint slow;
+    ulong f;
+};
+
+inline uint ebc_x_bitlen(ulong x) {
+    return 64u - ebc_f64_clz64(x);
+}
+
+inline uint ebc_x_ctz64(ulong x) {
+    uint lo = (uint)x;
+    return (lo != 0u) ? ctz(lo) : (32u + ctz((uint)(x >> 32)));
+}
+
+inline ulong ebc_x_mag(long v) {
+    return (v < 0l) ? (0ul - as_type<ulong>(v)) : as_type<ulong>(v);
+}
+
+inline long ebc_x_shl(long v, uint d) {
+    return as_type<long>(as_type<ulong>(v) << d);
+}
+
+// 奇数 × 2^e（|i| < 2^53）を binary64 の bit 列へ。0 は +0。
+inline ulong ebc_x_to_f64(long i, int e) {
+    if (i == 0l) {
+        return 0ul;
+    }
+    ulong sign = (i < 0l) ? EBC_F64_SIGN : 0ul;
+    ulong a = ebc_x_mag(i);
+    uint p = ebc_x_bitlen(a) - 1u;
+    ulong exp = (ulong)((int)p + e + 1023);
+    ulong frac = (a << (52u - p)) & EBC_F64_FRAC_MASK;
+    return sign | (exp << 52) | frac;
+}
+
+inline EbcXAcc ebc_x_init() {
+    EbcXAcc a;
+    a.i = 0l;
+    a.e = 0;
+    a.slow = 0u;
+    a.f = 0ul;
+    return a;
+}
+
+// 整数経路で足せたら true（a を更新）。足せなければ a を変えず false。
+inline bool ebc_x_try(thread EbcXAcc& a, uint bits) {
+    uint exp = (bits >> 23) & 0xFFu;
+    uint frac = bits & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        return false;
+    }
+    uint m = (exp == 0u) ? frac : (frac | 0x800000u);
+    int e = (exp == 0u) ? -149 : ((int)exp - 150);
+    if (m == 0u) {
+        return true;
+    }
+    uint tz = ctz(m);
+    m >>= tz;
+    e += (int)tz;
+    long t = ((bits >> 31) != 0u) ? -(long)m : (long)m;
+    if (a.i == 0l) {
+        a.i = t;
+        a.e = e;
+        return true;
+    }
+    long x;
+    long y;
+    int lo;
+    if (e >= a.e) {
+        uint d = (uint)(e - a.e);
+        if (ebc_x_bitlen((ulong)m) + d > 62u) {
+            return false;
+        }
+        x = a.i;
+        y = ebc_x_shl(t, d);
+        lo = a.e;
+    } else {
+        uint d = (uint)(a.e - e);
+        if (ebc_x_bitlen(ebc_x_mag(a.i)) + d > 62u) {
+            return false;
+        }
+        x = ebc_x_shl(a.i, d);
+        y = t;
+        lo = e;
+    }
+    long s = x + y;
+    if (s == 0l) {
+        a.i = 0l;
+        a.e = 0;
+        return true;
+    }
+    ulong mag = ebc_x_mag(s);
+    uint sz = ebc_x_ctz64(mag);
+    mag >>= sz;
+    if (ebc_x_bitlen(mag) > 53u) {
+        return false;
+    }
+    a.i = (s < 0l) ? -(long)mag : (long)mag;
+    a.e = lo + (int)sz;
+    return true;
+}
+
+inline void ebc_x_add(thread EbcXAcc& a, uint bits) {
+    if (a.slow == 0u) {
+        if (ebc_x_try(a, bits)) {
+            return;
+        }
+        a.slow = 1u;
+        a.f = ebc_x_to_f64(a.i, a.e);
+    }
+    a.f = ebc_f64_add(a.f, ebc_f64_widen(bits));
+}
+
+inline ulong ebc_x_f64(EbcXAcc a) {
+    return (a.slow != 0u) ? a.f : ebc_x_to_f64(a.i, a.e);
+}
+
 kernel void embedding_bwd_csr_f32(
     device const float* g [[buffer(0)]],
     device const uint* perm [[buffer(1)]],
@@ -245,7 +367,7 @@ kernel void embedding_bwd_csr_f32(
     }
     // padding 行は出力が +0 固定のため加算だけを省く（範囲検査は残す）。
     bool skip_add = (has_pad != 0u && r == pad);
-    ulong acc = ebc_f64_widen(0u);
+    EbcXAcc acc = ebc_x_init();
     bool bad = false;
     for (uint k = start; k < end; ++k) {
         uint i = perm[k];
@@ -259,7 +381,7 @@ kernel void embedding_bwd_csr_f32(
             continue;
         }
         if (!skip_add) {
-            acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(g[g_idx])));
+            ebc_x_add(acc, as_type<uint>(g[g_idx]));
         }
     }
     if (bad) {
@@ -271,5 +393,5 @@ kernel void embedding_bwd_csr_f32(
         out[gid] = as_type<float>(0u);
         return;
     }
-    out[gid] = as_type<float>(ebc_f64_narrow(acc));
+    out[gid] = as_type<float>(ebc_f64_narrow(ebc_x_f64(acc)));
 }

@@ -138,3 +138,80 @@ fn embedding_tape_backward_matches_cpu_tape() {
         }
     }
 }
+
+/// 整数経路（`ebc_x_*`）の切り替え・相殺・桁差・非正規化数・±0・非有限を突く 8 項の列（#5153）。
+fn exact_sum_probe_sequences() -> Vec<[f32; 8]> {
+    let p = |e: i32| 2f32.powi(e);
+    let s = f32::from_bits;
+    vec![
+        [1.0, p(-60), 3.0, -1.0, 0.5, -3.0, p(-60), 1.0],
+        [p(48), p(24), 1.0, -p(48), -p(24), 0.25, -1.0, 2.0],
+        [1.0, p(-52), p(-53), -1.0, p(-53), 4.0, -4.0, 0.0],
+        [
+            f32::MAX,
+            f32::MAX,
+            -f32::MAX,
+            -f32::MAX,
+            1.0,
+            -1.0,
+            0.0,
+            0.0,
+        ],
+        [
+            s(1),
+            s(1),
+            s(3),
+            -s(5),
+            s(0x7F_FFFF),
+            s(1),
+            -f32::MIN_POSITIVE,
+            0.0,
+        ],
+        [-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
+        [1.5, -1.5, -0.0, 0.0, -0.0, 2.0, -2.0, -0.0],
+        [1.0, f32::INFINITY, 2.0, -3.0, 0.0, 1.0, 1.0, 1.0],
+        [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+        [1.0, f32::NAN, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1e30, 1.0, -1e30, 1e-30, -1.0, 3.0, 1e-20, -3.0],
+        [0.1, 0.2, 0.3, -0.6, 1e-8, 7.0, -7.0, 0.1],
+        [3.0, 5.0, -8.0, 0.125, 1024.0, -1024.0, 0.0625, -0.1875],
+        [1e-10, 1.0, -1.0, 1e-10, 1e10, -1e10, 2e-10, 1.0],
+        [-2.5, p(30), p(-30), -p(30), 2.5, -p(-30), 1.0, -1.0],
+        [
+            f32::MIN_POSITIVE,
+            -s(1),
+            p(-100),
+            p(100),
+            -p(100),
+            -p(-100),
+            1.0,
+            0.0,
+        ],
+    ]
+}
+
+/// 同じ id の 8 行を足す列ごとに、切り替え・相殺・非有限の列を当てる（列 = 1 つの和）。
+#[test]
+#[ignore = "Apple Silicon 実機（Metal）が必要"]
+fn exact_sum_switch_sequences_match_cpu() {
+    let seqs = exact_sum_probe_sequences();
+    let dim = seqs.len();
+    let ids = vec![2i32; 8];
+    let mut g = vec![0.0f32; 8 * dim];
+    for (col, s) in seqs.iter().enumerate() {
+        for (row, &v) in s.iter().enumerate() {
+            g[row * dim + col] = v;
+        }
+    }
+    assert_parity(&ids, dim, g.clone(), 5, None);
+    assert_parity(&ids, dim, g, 5, Some(4));
+}

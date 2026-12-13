@@ -87,11 +87,12 @@ fn kernel_keeps_bounds_checks_and_forbidden_constructs_are_absent() {
         body.matches("atomic_store_explicit(").count(),
         body.matches(store).count()
     );
-    // 区間だけを昇順に soft-f64 加算し、最後に 1 回 narrow。bit コピーへ近道しない。
+    // 区間だけを昇順に binary64 逐次和（`ebc_x_*`）で足し、最後に 1 回 narrow。bit コピーへ近道しない。
     assert!(body.contains("for (uint k = start; k < end; ++k)"));
-    assert!(body.contains("acc = ebc_f64_add(acc, ebc_f64_widen("));
+    assert!(body.contains("ebc_x_add(acc, as_type<uint>(g[g_idx]));"));
     assert_eq!(body.matches("ebc_f64_narrow(").count(), 1);
-    assert!(body.contains("ulong acc = ebc_f64_widen(0u);"));
+    assert!(body.contains("EbcXAcc acc = ebc_x_init();"));
+    assert!(body.contains("ebc_f64_narrow(ebc_x_f64(acc))"));
     assert!(body.contains("out[gid] = as_type<float>(0u);"));
 }
 
@@ -104,9 +105,9 @@ fn padding_row_skips_only_the_add_and_keeps_range_checks() {
     assert!(body.find(skip).unwrap() < loop_at);
     // 加算だけが `!skip_add` の内側で、範囲検査（`bad = true`）は外側にある。
     let guard = body.find("if (!skip_add) {").expect("加算のガードなし");
-    let add = body.find("acc = ebc_f64_add(").unwrap();
+    let add = body.find("ebc_x_add(acc").unwrap();
     assert!(guard < add && add < body[guard..].find('}').unwrap() + guard);
-    assert_eq!(body.matches("acc = ebc_f64_add(").count(), 1);
+    assert_eq!(body.matches("ebc_x_add(").count(), 1);
     assert_eq!(body.matches("bad = true;").count(), 2);
     assert!(body.find("i >= n").unwrap() < guard);
     assert!(body.find("g_idx >= (ulong)g_end").unwrap() < guard);
