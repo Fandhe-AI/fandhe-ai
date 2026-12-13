@@ -6579,7 +6579,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn run_tiled_bias_act_f32_increments_fused_launch_counter() {
-        let _gpu = crate::test_gpu_lock::shared();
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");
@@ -6604,7 +6604,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn run_tiled_bias_act_f32_k_zero_does_not_increment_fused_launch_counter() {
-        let _gpu = crate::test_gpu_lock::shared();
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ctx = crate::context::MetalContext::new()
             .expect("Metal デバイス・コマンドキューの初期化に失敗した");
         let gemm = MetalGemm::new(&ctx).expect("GEMM パイプラインの構築に失敗した");

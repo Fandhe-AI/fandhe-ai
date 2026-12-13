@@ -9345,7 +9345,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_resident_lhs_transposed_b_does_not_increment_repack_counter() {
-        let _gpu = crate::test_gpu_lock::shared();
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ops = MetalBackendOps::new();
         let mem = ops
             .memory_ops()
@@ -9385,7 +9385,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_nt_transposed_b_does_not_increment_repack_counter() {
-        let _gpu = crate::test_gpu_lock::shared();
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ops = MetalBackendOps::new();
         let (m, k, n) = (4usize, 8usize, 5usize);
         let a = Tensor::new((0..m * k).map(|i| i as f32 * 0.1).collect(), &[m, k]).unwrap();
@@ -9413,7 +9413,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_tn_transposed_a_does_not_increment_repack_counter() {
-        let _gpu = crate::test_gpu_lock::shared();
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ops = MetalBackendOps::new();
         let (m, k, n) = (4usize, 8usize, 5usize);
         // TN: `a` が転置 view（元 [k, m] 行優先データを転置して [m, k] として
@@ -9440,7 +9440,7 @@ mod tests {
     #[test]
     #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
     fn gemm_tt_both_transposed_increments_repack_counter_twice() {
-        let _gpu = crate::test_gpu_lock::shared();
+        let _gpu = crate::test_gpu_lock::exclusive();
         let ops = MetalBackendOps::new();
         let (m, k, n) = (4usize, 8usize, 5usize);
         // TT（両方転置）は NT/TN 分岐の対象外（`la.transposed != lb.transposed`
