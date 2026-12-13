@@ -243,6 +243,8 @@ kernel void embedding_bwd_csr_f32(
         out[gid] = as_type<float>(0x7FC00000u);
         return;
     }
+    // padding 行は出力が +0 固定のため加算だけを省く（範囲検査は残す）。
+    bool skip_add = (has_pad != 0u && r == pad);
     ulong acc = ebc_f64_widen(0u);
     bool bad = false;
     for (uint k = start; k < end; ++k) {
@@ -256,14 +258,16 @@ kernel void embedding_bwd_csr_f32(
             bad = true;
             continue;
         }
-        acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(g[g_idx])));
+        if (!skip_add) {
+            acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(g[g_idx])));
+        }
     }
     if (bad) {
         atomic_store_explicit(status, 1u, memory_order_relaxed);
         out[gid] = as_type<float>(0x7FC00000u);
         return;
     }
-    if (has_pad != 0u && r == pad) {
+    if (skip_add) {
         out[gid] = as_type<float>(0u);
         return;
     }

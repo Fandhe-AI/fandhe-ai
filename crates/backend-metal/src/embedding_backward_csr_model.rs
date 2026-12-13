@@ -150,17 +150,17 @@ pub fn backward_csr_model(plan: &CsrLaunch, g: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; plan.vocab * plan.dim];
     for (gid, o) in out.iter_mut().enumerate() {
         let (r, col) = (gid / plan.dim, gid % plan.dim);
+        // padding 行は出力が +0 固定のため加算を省く（カーネルは範囲検査だけ回す）。
+        if plan.padding_idx == Some(r) {
+            continue;
+        }
         let mut acc = soft_f64::widen_f32_bits(0);
         let (s, e) = (plan.offsets[r] as usize, plan.offsets[r + 1] as usize);
         for &i in &plan.perm[s..e] {
             let v = g[i as usize * plan.dim + col].to_bits();
             acc = soft_f64::add_f64_bits(acc, soft_f64::widen_f32_bits(v));
         }
-        *o = if plan.padding_idx == Some(r) {
-            0.0
-        } else {
-            f32::from_bits(soft_f64::narrow_f64_bits(acc))
-        };
+        *o = f32::from_bits(soft_f64::narrow_f64_bits(acc));
     }
     out
 }
@@ -236,6 +236,19 @@ mod tests {
         ];
         check(&ids, 1, g.clone(), 6, None);
         check(&ids, 1, g, 6, Some(1));
+    }
+
+    #[test]
+    fn padding_row_ignores_nan_inf_and_stays_positive_zero() {
+        let ids = [0, 1, 1, 2];
+        let g = vec![1.0, f32::NAN, f32::INFINITY, -0.0];
+        check(&ids, 1, g.clone(), 3, Some(1));
+        let plan = plan_embedding_backward_csr(&[4, 1], &ids, &[4, 1], 3, Some(1)).unwrap();
+        let CsrPlan::Launch(l) = plan else {
+            panic!("launch expected");
+        };
+        let out = backward_csr_model(&l, &g);
+        assert_eq!(out[1].to_bits(), 0);
     }
 
     #[test]

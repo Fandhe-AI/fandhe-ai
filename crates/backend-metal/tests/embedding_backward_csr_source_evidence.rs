@@ -96,6 +96,27 @@ fn kernel_keeps_bounds_checks_and_forbidden_constructs_are_absent() {
 }
 
 #[test]
+fn padding_row_skips_only_the_add_and_keeps_range_checks() {
+    let body = kernel_body();
+    let skip = "bool skip_add = (has_pad != 0u && r == pad);";
+    assert!(body.contains(skip));
+    let loop_at = body.find("for (uint k = start; k < end; ++k)").unwrap();
+    assert!(body.find(skip).unwrap() < loop_at);
+    // 加算だけが `!skip_add` の内側で、範囲検査（`bad = true`）は外側にある。
+    let guard = body.find("if (!skip_add) {").expect("加算のガードなし");
+    let add = body.find("acc = ebc_f64_add(").unwrap();
+    assert!(guard < add && add < body[guard..].find('}').unwrap() + guard);
+    assert_eq!(body.matches("acc = ebc_f64_add(").count(), 1);
+    assert_eq!(body.matches("bad = true;").count(), 2);
+    assert!(body.find("i >= n").unwrap() < guard);
+    assert!(body.find("g_idx >= (ulong)g_end").unwrap() < guard);
+    // 早期 return で範囲検査ごと省かない。padding 行の判定はループ後の +0 書き出しだけ。
+    assert_eq!(body.matches("skip_add").count(), 3);
+    let tail = &body[body.find("if (bad) {").unwrap()..];
+    assert!(tail.contains("if (skip_add) {\n        out[gid] = as_type<float>(0u);"));
+}
+
+#[test]
 fn host_plans_before_context_and_launch() {
     let start = OPS.find("fn embedding_backward(").expect("fn なし");
     let rest = &OPS[start..];
