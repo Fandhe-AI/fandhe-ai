@@ -72,3 +72,28 @@ fn host_has_no_unsafe_and_uses_shared_wiring() {
     assert!(h.contains("set_buffer_arg(") && h.contains("set_u32_args("));
     assert!(!h.contains("setThreadgroupMemoryLength"));
 }
+
+/// acc・frag を回すループはこの 4 つの書き方に限る。書き方を変えたり足したりしたら `fixed` と件数も直す。
+#[test]
+fn fixed_count_loops_are_fully_unrolled() {
+    let c = code_only(MSL);
+    let lines: Vec<&str> = c.lines().map(str::trim).collect();
+    let fixed = [
+        "for (uint r = 0u; r < 2u; r++) {",
+        "for (uint cc = 0u; cc < 9u; cc++) {",
+        "for (uint kf = 0u; kf < 2u; kf++) {",
+        "for (uint m = 0u; m < 5u; m++) {",
+    ];
+    let mut n = 0;
+    for (i, l) in lines.iter().enumerate() {
+        if fixed.contains(l) {
+            n += 1;
+            assert!(
+                i > 0 && lines[i - 1] == "#pragma clang loop unroll(full)",
+                "固定回数ループに unroll(full) が無い: {l}"
+            );
+        }
+    }
+    assert_eq!(n, 12, "固定回数ループの数");
+    assert_eq!(c.matches("#pragma clang loop unroll(full)").count(), 12);
+}

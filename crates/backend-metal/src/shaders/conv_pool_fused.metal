@@ -87,7 +87,10 @@ kernel void conv1d_relu_add_max_f32(
 
     for (uint t0 = 0u; t0 < t_out; t0 += CPF_BN) {
         simdgroup_float8x8 acc[2][9];
+        // acc・frag を回すループ（2・9・5 回）は完全展開し、添字を動的参照にしない。
+        #pragma clang loop unroll(full)
         for (uint r = 0u; r < 2u; r++) {
+            #pragma clang loop unroll(full)
             for (uint cc = 0u; cc < 9u; cc++) {
                 acc[r][cc] = simdgroup_float8x8(0.0f);
             }
@@ -115,6 +118,7 @@ kernel void conv1d_relu_add_max_f32(
                 bool row_ok = kidx < k_g;
                 uint ci = row_ok ? (kidx / k) : 0u;
                 uint j = row_ok ? (kidx % k) : 0u;
+                #pragma clang loop unroll(full)
                 for (uint m = 0u; m < 5u; m++) {
                     uint col = lane + 32u * m;
                     if (col < CPF_BN) {
@@ -134,17 +138,22 @@ kernel void conv1d_relu_add_max_f32(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
             for (uint kf = 0u; kf < 2u; kf++) {
                 if (k0 + kf * 8u < k_g) {
                     simdgroup_float8x8 a_frag[2];
                     simdgroup_float8x8 b_frag[9];
+                    #pragma clang loop unroll(full)
                     for (uint r = 0u; r < 2u; r++) {
                         simdgroup_load(a_frag[r], tile_a + (sg_row * 16u + r * 8u) * CPF_LDA + kf * 8u, CPF_LDA);
                     }
+                    #pragma clang loop unroll(full)
                     for (uint cc = 0u; cc < 9u; cc++) {
                         simdgroup_load(b_frag[cc], tile_b + (kf * 8u) * CPF_LDB + sg_col * 72u + cc * 8u, CPF_LDB);
                     }
+                    #pragma clang loop unroll(full)
                     for (uint r = 0u; r < 2u; r++) {
+                        #pragma clang loop unroll(full)
                         for (uint cc = 0u; cc < 9u; cc++) {
                             simdgroup_multiply_accumulate(acc[r][cc], a_frag[r], b_frag[cc], acc[r][cc]);
                         }
@@ -154,7 +163,9 @@ kernel void conv1d_relu_add_max_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
+        #pragma clang loop unroll(full)
         for (uint r = 0u; r < 2u; r++) {
+            #pragma clang loop unroll(full)
             for (uint cc = 0u; cc < 9u; cc++) {
                 simdgroup_store(acc[r][cc], tile_c + (sg_row * 16u + r * 8u) * CPF_LDC + sg_col * 72u + cc * 8u, CPF_LDC);
             }
@@ -174,6 +185,7 @@ kernel void conv1d_relu_add_max_f32(
                 bv = bias[co];
             }
             uint local_key = cpf_key(0xFF800000u);
+            #pragma clang loop unroll(full)
             for (uint m = 0u; m < 5u; m++) {
                 uint col = lane + 32u * m;
                 uint tt = t0 + col;
@@ -200,6 +212,7 @@ kernel void conv1d_relu_add_max_f32(
                 float mx = as_type<float>(cpf_unkey(tile_key));
                 uint cand = CPF_NONE;
                 uint cand_gate = 0u;
+                #pragma clang loop unroll(full)
                 for (uint m = 0u; m < 5u; m++) {
                     uint col = lane + 32u * m;
                     uint tt = t0 + col;
