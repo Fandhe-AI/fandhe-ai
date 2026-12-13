@@ -35,8 +35,9 @@ hard 条件: 全 run で all_finite=true・pad_row_zero=true。同じ device の
 - 条件: T=135・batch 64・層 0・mask add・--fused-pool public・warmup 10・60 steps・5 round（奇数 round は順、偶数 round は逆順）。MLX は 0.32.2。
 - 0. 正しさ（new）: conv_pool_fused_parity・embedding_backward_csr_parity（--include-ignored）は rc=0。--verify-fused 60 は cpu・metal とも rc=0（k/summary.txt・k/verify-*.jsonl）。
 - 事後ゲートで捨てて取り直した run: 0 件。中断なし。
-- 手順・判定規則は上の本文から変えていない。
-- hard 条件: 全 run で all_finite=true・pad_row_zero=true。loss_first は new と old で device ごとに一致（2.198837）。MLX は別実装のため比較対象外。round は 5。成立。
+- 判定規則は上の本文から変えていない。手順との違いは 1 つで、ps ゲートは old の run でも new の ps_gate_c3_4833.sh を使った（driver.sh の SC）。scripts/bench/framework-compare/ と c3_train_breakdown.rs は be9a4ffd6 と d97a525f5 で同一なので、結果は変わらない。
+- rec.sh: d97a525f5 の run_gpu_trace_c3_4972.sh に rec.sh.patch を当てたもの。sha256 は 7e22ac6a8e2673ffc91165b43cb6ffff4da010d0849fb7345a34785c43a61af8（`patch rec.sh < rec.sh.patch` で再現することを確認した）。
+- hard 条件: all_finite=true は MLX を含む全 run、pad_row_zero=true は new・old の全 run（MLX の出力にこの項目は無い）。loss_first は new と old で device ごとに一致（2.198837）。MLX は別実装のため比較対象外。round は 5。成立。
 - 判定の結果と表は docs/perf/train-c3-step-breakdown.md §34。
 - commit したログ: steps/*.jsonl、driver.log、bin-sha256.txt、k/summary.txt・k/verify-*.jsonl、trace/public-add-r*/example.jsonl・cb.tsv.gz、trace/summary10.txt。commit しないもの: .trace の原本・xml の export・ビルドログ・ゲートのログ・stdout（匿名化の手間のため）。
 - 匿名化: ユーザー名・ホスト名・/Users/・IPv4 の grep は 0 件。

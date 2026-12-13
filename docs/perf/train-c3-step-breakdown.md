@@ -2122,10 +2122,10 @@ Phase 8（#5146。#5147〜#5153）の Metal カーネル高速化を入れた後
 **結論: Metal の 1 step は 16.16 ms から 11.18 ms になり（−30.8%）、判定は短縮。CPU（対照）は差なし。GPU 稼働は 4.31 ms で、同じ回の CPU の step 5.53 ms を下回った。** 採否（段 2a の再検討など）はここでは決めない。
 
 - 条件: Apple M4（Mac mini）・2026-12-13 UTC 16:26Z〜17:15Z（hw-lock を 1 回取って保持）・T=135・batch 64・層 0・mask add・`--fused-pool public`・warmup 10・60 step・5 round（奇数 round は順、偶数 round は逆順）。1 round は new-metal・new-cpu・old-metal・old-cpu・MLX 4 種の 8 run。MLX は 0.32.2。
-- 手順・判定規則は計測前に `remeasure-5154/PROCEDURE.txt` へ固定し、後から変えていない。駆動は `driver.sh d97a525f5`。2 つのバイナリの sha256 は異なる（`bin-sha256.txt`）。
+- 手順・判定規則は計測前に `remeasure-5154/PROCEDURE.txt` へ固定した。判定規則は後から変えていない（手順との違いは同ファイルの実施記録）。駆動は `driver.sh d97a525f5`。2 つのバイナリの sha256 は異なる（`bin-sha256.txt`）。
 - 正しさ（Step 0）: `conv_pool_fused_parity`・`embedding_backward_csr_parity`（ignored 込み）は rc=0。`--verify-fused 60` は cpu・metal とも rc=0（`k/summary.txt`）。
 - 事後ゲートで捨てて取り直した run は 0 件。
-- hard 条件（all_finite・pad_row_zero・loss_first の new と old の一致・round >= 3）は成立した（loss_first は device ごとに 2.198837。MLX は別実装で 2.19276 のため比較対象外）。
+- hard 条件（all_finite・pad_row_zero・loss_first の new と old の一致・round >= 3）は成立した（loss_first は device ごとに 2.198837。MLX は別実装で 2.19276 のため比較対象外。pad_row_zero は new・old だけの項目）。
 - 出典: `docs/perf/logs/train-c3-breakdown-4701/remeasure-5154/`（`steps/`・`k/`・`trace/`・`driver.log`・`bin-sha256.txt`）。
 
 ### 34.1 step 時間（ms。5 round の中央値、括弧は min–max）
