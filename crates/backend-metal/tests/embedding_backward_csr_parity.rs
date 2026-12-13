@@ -74,6 +74,24 @@ fn special_values_match_cpu() {
     assert_parity(&ids, 1, g, 6, Some(1));
 }
 
+/// padding 行の勾配に NaN・inf があっても出力は +0（CPU と bit 一致）。
+#[test]
+#[ignore = "Apple Silicon 実機（Metal）が必要"]
+fn padding_row_with_nan_inf_is_positive_zero() {
+    let ids = [0, 1, 1, 1, 2];
+    let g = vec![1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0];
+    assert_parity(&ids, 1, g.clone(), 4, Some(1));
+    let out = MetalBackendOps::new()
+        .embedding_backward(
+            &expand(&ids, 1),
+            &Tensor::new(g, &[5, 1]).unwrap(),
+            4,
+            Some(1),
+        )
+        .expect("metal");
+    assert_eq!(out.host_slice()[1].to_bits(), 0);
+}
+
 #[test]
 #[ignore = "Apple Silicon 実機（Metal）が必要"]
 fn edge_shapes_and_errors_do_not_panic() {
