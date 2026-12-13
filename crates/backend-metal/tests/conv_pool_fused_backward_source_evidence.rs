@@ -127,18 +127,14 @@ fn banned_constructs_are_absent() {
     )
     .to_lowercase();
     assert!(!dwdb.contains("fma("), "dW・db に fma");
-    // threadgroup memory と barrier は threadgroup 版カーネルにだけ許す。
-    let c = all.replace(tg, "").to_lowercase();
-    for banned in [
-        "xacc",
-        "fast::",
-        "barrier",
-        "atomic",
-        "threadgroup",
-        "simdgroup",
-        "half",
-    ] {
+    let c = all.to_lowercase();
+    for banned in ["xacc", "fast::", "atomic", "simdgroup", "half"] {
         assert!(!c.contains(banned), "禁止構文 {banned}");
+    }
+    // threadgroup memory と barrier は threadgroup 版カーネルにだけ許す。
+    let rest = all.replace(tg, "").to_lowercase();
+    for banned in ["barrier", "threadgroup"] {
+        assert!(!rest.contains(banned), "禁止構文 {banned}");
     }
 }
 
