@@ -2157,8 +2157,10 @@ Phase 8（#5146。#5147〜#5153）の Metal カーネル高速化を入れた後
 | fandhe-ai（new・層 0） | ms | ÷ MLX step | ÷ MLX step_compile |
 | --- | --- | --- | --- |
 | Metal（÷ MLX GPU） | 11.183 | 1.71 | 2.15 |
-| CPU（÷ MLX GPU） | 5.533 | 0.85 | 1.06 |
+| CPU（÷ MLX CPU） | 5.533 | 0.28 | 0.26 |
+| 参考: CPU（÷ MLX GPU） | 5.533 | 0.85 | 1.06 |
 
+- 判定規則（`PROCEDURE.txt`）どおり、Metal は MLX GPU、CPU は MLX CPU で割った。CPU ÷ MLX GPU は規則に無い参考の行。
 - new の CPU は MLX GPU の step より速く、step_compile より 0.33 ms 遅い。
 - new の CPU は MLX CPU の step の 3.6 倍速い（20.111 ÷ 5.533）。
 - Metal の MLX GPU 比は、§28.3（2026-12-11・`882c05c79`）の step 3.17 倍・step_compile 4.02 倍から、step 1.71 倍・step_compile 2.15 倍になった（別の日・別の版の値の比較）。
