@@ -49,7 +49,7 @@ kernel void conv1d_relu_add_max_dw_f32(
     uint rem = (uint)((ulong)gid % ck);
     uint ci = rem / k;
     uint kw = rem % k;
-    ulong acc = ebc_f64_widen(0u);
+    EbcXAcc acc = ebc_x_init();
     bool bad = false;
     for (uint n_i = 0u; n_i < n; ++n_i) {
         ulong ai = (ulong)n_i * (ulong)o + (ulong)oi;
@@ -75,9 +75,9 @@ kernel void conv1d_relu_add_max_dw_f32(
             continue;
         }
         float term = g[ai] * x[xi];
-        acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(term)));
+        ebc_x_add(acc, as_type<uint>(term));
     }
-    dw[gid] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc));
+    dw[gid] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(ebc_x_f64(acc)));
 }
 
 kernel void conv1d_relu_add_max_db_f32(
@@ -95,7 +95,7 @@ kernel void conv1d_relu_add_max_db_f32(
     if (gid >= o || gid >= db_len) {
         return;
     }
-    ulong acc = ebc_f64_widen(0u);
+    EbcXAcc acc = ebc_x_init();
     bool bad = false;
     for (uint n_i = 0u; n_i < n; ++n_i) {
         ulong ai = (ulong)n_i * (ulong)o + (ulong)gid;
@@ -111,9 +111,9 @@ kernel void conv1d_relu_add_max_db_f32(
             bad = true;
             continue;
         }
-        acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(g[ai])));
+        ebc_x_add(acc, as_type<uint>(g[ai]));
     }
-    db[gid] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc));
+    db[gid] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(ebc_x_f64(acc)));
 }
 
 constant constexpr uint DWT_MAX_N = 256u;
@@ -170,7 +170,7 @@ kernel void conv1d_relu_add_max_dwdb_tg_f32(
     uint ck = c * k;
     uint total = ck + (want_db != 0u ? 1u : 0u);
     for (uint e = lid; e < total; e += tgs) {
-        ulong acc = ebc_f64_widen(0u);
+        EbcXAcc acc = ebc_x_init();
         bool bad = n_over;
         if (e < ck) {
             uint ci = e / k;
@@ -194,11 +194,11 @@ kernel void conv1d_relu_add_max_dwdb_tg_f32(
                     continue;
                 }
                 float term = tg_g[n_i] * x[xi];
-                acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(term)));
+                ebc_x_add(acc, as_type<uint>(term));
             }
             ulong wi = (ulong)oi * (ulong)ck + (ulong)e;
             if (wi < (ulong)dw_len) {
-                dw[wi] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc));
+                dw[wi] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(ebc_x_f64(acc)));
             }
         } else {
             for (uint n_i = 0u; n_i < nn; ++n_i) {
@@ -210,10 +210,10 @@ kernel void conv1d_relu_add_max_dwdb_tg_f32(
                     bad = true;
                     continue;
                 }
-                acc = ebc_f64_add(acc, ebc_f64_widen(as_type<uint>(tg_g[n_i])));
+                ebc_x_add(acc, as_type<uint>(tg_g[n_i]));
             }
             if (oi < db_len) {
-                db[oi] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc));
+                db[oi] = bad ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(ebc_x_f64(acc)));
             }
         }
     }
@@ -253,11 +253,11 @@ kernel void conv1d_relu_add_max_dx_f32(
     uint n_i = rest / groups;
     uint nch = min(DX_CPT, c - c0);
     ulong ck = (ulong)c * (ulong)k;
-    ulong acc[DX_CPT];
+    EbcXAcc acc[DX_CPT];
     bool bad[DX_CPT];
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < DX_CPT; ++j) {
-        acc[j] = ebc_f64_widen(0u);
+        acc[j] = ebc_x_init();
         bad[j] = false;
     }
     for (uint kw = 0u; kw < k; ++kw) {
@@ -314,14 +314,14 @@ kernel void conv1d_relu_add_max_dx_f32(
         }
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < DX_CPT; ++j) {
-            acc[j] = ebc_f64_add(acc[j], ebc_f64_widen(as_type<uint>(dcol[j])));
+            ebc_x_add(acc[j], as_type<uint>(dcol[j]));
         }
     }
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < DX_CPT; ++j) {
         ulong di = ((ulong)n_i * (ulong)c + (ulong)c0 + (ulong)j) * (ulong)t + (ulong)s;
         if (j < nch && di < (ulong)dx_len) {
-            dx[di] = bad[j] ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(acc[j]));
+            dx[di] = bad[j] ? as_type<float>(0x7FC00000u) : as_type<float>(ebc_f64_narrow(ebc_x_f64(acc[j])));
         }
     }
 }

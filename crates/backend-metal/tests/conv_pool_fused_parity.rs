@@ -750,3 +750,159 @@ fn capability_query_agrees_with_forward_rejection() {
         }
     }
 }
+
+/// 整数経路（`ebc_x_*`）の切り替え・相殺・桁差・非正規化数・±0・非有限を突く 8 項の列（#5153）。
+fn exact_sum_probe_sequences() -> Vec<[f32; 8]> {
+    let p = |e: i32| 2f32.powi(e);
+    let s = f32::from_bits;
+    vec![
+        [1.0, p(-60), 3.0, -1.0, 0.5, -3.0, p(-60), 1.0],
+        [p(48), p(24), 1.0, -p(48), -p(24), 0.25, -1.0, 2.0],
+        [1.0, p(-52), p(-53), -1.0, p(-53), 4.0, -4.0, 0.0],
+        [
+            f32::MAX,
+            f32::MAX,
+            -f32::MAX,
+            -f32::MAX,
+            1.0,
+            -1.0,
+            0.0,
+            0.0,
+        ],
+        [
+            s(1),
+            s(1),
+            s(3),
+            -s(5),
+            s(0x7F_FFFF),
+            s(1),
+            -f32::MIN_POSITIVE,
+            0.0,
+        ],
+        [-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
+        [1.5, -1.5, -0.0, 0.0, -0.0, 2.0, -2.0, -0.0],
+        [1.0, f32::INFINITY, 2.0, -3.0, 0.0, 1.0, 1.0, 1.0],
+        [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+        [1.0, f32::NAN, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1e30, 1.0, -1e30, 1e-30, -1.0, 3.0, 1e-20, -3.0],
+        [0.1, 0.2, 0.3, -0.6, 1e-8, 7.0, -7.0, 0.1],
+        [3.0, 5.0, -8.0, 0.125, 1024.0, -1024.0, 0.0625, -0.1875],
+        [1e-10, 1.0, -1.0, 1e-10, 1e10, -1e10, 2e-10, 1.0],
+        [-2.5, p(30), p(-30), -p(30), 2.5, -p(-30), 1.0, -1.0],
+        [
+            f32::MIN_POSITIVE,
+            -s(1),
+            p(-100),
+            p(100),
+            -p(100),
+            -p(-100),
+            1.0,
+            0.0,
+        ],
+    ]
+}
+
+/// `keep(name, index)` が true の要素だけを参照核と bit 比較する（全要素が外れた出力は比べない）。
+fn check_against_ref(
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    arg: &Tensor<i32>,
+    g: &Tensor<f32>,
+    pad: usize,
+    tag: &str,
+    keep: &dyn Fn(&str, usize) -> bool,
+) {
+    use fandhe_ai_tensor_core::BackendOps;
+    use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolNeed, sparse_backward_ref};
+    let need = ConvPoolNeed {
+        dx: true,
+        dw: true,
+        db: true,
+    };
+    let got = MetalBackendOps::new()
+        .conv1d_relu_add_max_backward(x, w, arg, g, pad, need)
+        .unwrap();
+    let want = sparse_backward_ref(x, w, arg, g, pad, need).unwrap();
+    for (name, a, b) in [
+        ("dx", &got.dx, &want.dx),
+        ("dw", &got.dw, &want.dw),
+        ("db", &got.db, &want.db),
+    ] {
+        let pick = |t: &Tensor<f32>| -> Vec<u32> {
+            bits(t)
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| keep(name, *i))
+                .map(|(_, v)| v)
+                .collect()
+        };
+        let (a, b) = (pick(a.as_ref().unwrap()), pick(b.as_ref().unwrap()));
+        if !a.is_empty() {
+            same(&a, &b, &format!("{tag}: {name}"));
+        }
+    }
+}
+
+/// 列に非正規化数を含むか。GPU の f32 積（dW の `g * x`・dX の `fma`）は非正規化数を 0 に落としうるため、
+/// 積を通る dW・dX ではこの列を参照核（CPU）と比べない（設計記録 §9。db と embedding は積を通らず全件比べる）。
+fn has_subnormal(s: &[f32; 8]) -> bool {
+    s.iter().any(|v| v.is_subnormal())
+}
+
+/// dW・db: n 方向の和（x = 1 なので項は g）に、列ごとに切り替え・相殺・非有限の列を当てる。
+/// dX: kw 方向の和に同じ列を当てる（o_j が kw = j にだけ当たり、w[o_j, ci, j] が列の j 番目）。
+/// N = 8 は threadgroup 版、N = 300 は旧カーネル（列を繰り返す）。非正規化数の列は db だけで比べる。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存"]
+fn backward_exact_sum_switch_sequences_match_reference() {
+    let _l = serialize();
+    let seqs = exact_sum_probe_sequences();
+    let o = seqs.len();
+    for n in [8usize, 300] {
+        let (c, t, k, pad) = (8usize, 4usize, 1usize, 0usize);
+        let x = Tensor::new(vec![1.0f32; n * c * t], &[n, c, t]).unwrap();
+        let w = Tensor::new(rnd(31, o * c * k, 2.0), &[o, c, k]).unwrap();
+        let arg = Tensor::new(vec![0i32; n * o], &[n, o]).unwrap();
+        let mut gv = vec![0.0f32; n * o];
+        for ni in 0..n {
+            for (oi, s) in seqs.iter().enumerate() {
+                gv[ni * o + oi] = s[ni % 8];
+            }
+        }
+        let g = Tensor::new(gv, &[n, o]).unwrap();
+        // dX は列を当てていない（o 方向の f32 fma に非正規化数の g が入る）ので比べない。
+        let keep = |name: &str, i: usize| match name {
+            "db" => true,
+            "dw" => !has_subnormal(&seqs[i / (c * k)]),
+            _ => false,
+        };
+        check_against_ref(&x, &w, &arg, &g, pad, &format!("dW・db n={n}"), &keep);
+    }
+    let (n, c, t, o, k, pad) = (2usize, seqs.len(), 16usize, 8usize, 8usize, 3usize);
+    let s0 = 6usize;
+    let mut wv = vec![0.0f32; o * c * k];
+    for (ci, s) in seqs.iter().enumerate() {
+        for j in 0..k {
+            wv[(j * c + ci) * k + j] = s[j];
+        }
+    }
+    let arg: Vec<i32> = (0..n * o).map(|i| (s0 + pad - i % o) as i32).collect();
+    check_against_ref(
+        &Tensor::new(rnd(32, n * c * t, 2.0), &[n, c, t]).unwrap(),
+        &Tensor::new(wv, &[o, c, k]).unwrap(),
+        &Tensor::new(arg, &[n, o]).unwrap(),
+        &Tensor::new(vec![1.0f32; n * o], &[n, o]).unwrap(),
+        pad,
+        "dX",
+        &|name, i| name == "dx" && !has_subnormal(&seqs[(i / t) % c]),
+    );
+}
