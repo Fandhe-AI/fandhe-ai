@@ -1,4 +1,5 @@
 注意: 位置の名前は cb 16 個の並びを前提にしたもので、cb 13 個の public には当てはまらない。off は conv 逆伝播の cb の GPU 区間が重なるので、GPU 稼働は summary の gpu_busy_us（重なりを除いた値）を使う。
+測った版は v0.18.0（be9a4ffd6）の git archive。トレースの前後の ps ゲートは、driver.sh が呼ぶ rec.sh（run_gpu_trace_c3_4972.sh に rec.sh.patch を当てたもの）の中で動く。
 
 == off-add-r1-a intact_steps=40 found=50 executed=50 n_cb/step=16
 wall_us=21754.5 jsonl_step_us=21761.0 gpu_busy_us=10040.5 gpu_idle_us=11698.8
