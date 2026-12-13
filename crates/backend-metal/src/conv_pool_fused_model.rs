@@ -363,6 +363,34 @@ mod tests {
                 ..OK_GATE
             },
         ));
+        // 256 スレッド未満のパイプラインは受理しない（境界の 255・旧配置の 128）。
+        for max_threads in [128usize, 255] {
+            un(c3(
+                64,
+                128,
+                64,
+                135,
+                3,
+                FusedGate {
+                    max_threads,
+                    ..OK_GATE
+                },
+            ));
+        }
+        assert!(
+            c3(
+                64,
+                128,
+                64,
+                135,
+                3,
+                FusedGate {
+                    max_threads: 256,
+                    ..OK_GATE
+                },
+            )
+            .is_ok()
+        );
         // i32 超過（t が極端に大きい）
         un(plan_fused_forward(
             &[2, 8, i32::MAX as usize],
