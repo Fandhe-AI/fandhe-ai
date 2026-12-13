@@ -1,0 +1,92 @@
+2026-12-13T16:26:39Z lock acquired
+2026-12-13T16:28:11Z test metal_parity rc=0
+2026-12-13T16:28:13Z verify cpu rc=0
+2026-12-13T16:28:16Z verify metal rc=0
+2026-12-13T16:31:08Z start r1 new-metal try=0
+2026-12-13T16:31:39Z done r1 new-metal
+2026-12-13T16:32:09Z start r1 new-cpu try=0
+2026-12-13T16:32:39Z done r1 new-cpu
+2026-12-13T16:33:09Z start r1 old-metal try=0
+2026-12-13T16:33:41Z done r1 old-metal
+2026-12-13T16:34:11Z start r1 old-cpu try=0
+2026-12-13T16:34:42Z done r1 old-cpu
+2026-12-13T16:35:12Z start r1 mlx-cpu-step try=0
+2026-12-13T16:35:44Z done r1 mlx-cpu-step
+2026-12-13T16:36:14Z start r1 mlx-cpu-step_compile try=0
+2026-12-13T16:36:46Z done r1 mlx-cpu-step_compile
+2026-12-13T16:37:16Z start r1 mlx-gpu-step try=0
+2026-12-13T16:37:47Z done r1 mlx-gpu-step
+2026-12-13T16:38:17Z start r1 mlx-gpu-step_compile try=0
+2026-12-13T16:38:47Z done r1 mlx-gpu-step_compile
+2026-12-13T16:39:18Z start r2 mlx-gpu-step_compile try=0
+2026-12-13T16:39:48Z done r2 mlx-gpu-step_compile
+2026-12-13T16:40:18Z start r2 mlx-gpu-step try=0
+2026-12-13T16:40:49Z done r2 mlx-gpu-step
+2026-12-13T16:41:19Z start r2 mlx-cpu-step_compile try=0
+2026-12-13T16:41:51Z done r2 mlx-cpu-step_compile
+2026-12-13T16:42:21Z start r2 mlx-cpu-step try=0
+2026-12-13T16:42:53Z done r2 mlx-cpu-step
+2026-12-13T16:43:23Z start r2 old-cpu try=0
+2026-12-13T16:43:53Z done r2 old-cpu
+2026-12-13T16:44:23Z start r2 old-metal try=0
+2026-12-13T16:44:55Z done r2 old-metal
+2026-12-13T16:45:25Z start r2 new-cpu try=0
+2026-12-13T16:45:56Z done r2 new-cpu
+2026-12-13T16:46:26Z start r2 new-metal try=0
+2026-12-13T16:46:57Z done r2 new-metal
+2026-12-13T16:47:27Z start r3 new-metal try=0
+2026-12-13T16:47:58Z done r3 new-metal
+2026-12-13T16:48:28Z start r3 new-cpu try=0
+2026-12-13T16:48:58Z done r3 new-cpu
+2026-12-13T16:49:29Z start r3 old-metal try=0
+2026-12-13T16:50:00Z done r3 old-metal
+2026-12-13T16:50:30Z start r3 old-cpu try=0
+2026-12-13T16:51:01Z done r3 old-cpu
+2026-12-13T16:51:31Z start r3 mlx-cpu-step try=0
+2026-12-13T16:52:02Z done r3 mlx-cpu-step
+2026-12-13T16:52:33Z start r3 mlx-cpu-step_compile try=0
+2026-12-13T16:53:04Z done r3 mlx-cpu-step_compile
+2026-12-13T16:53:34Z start r3 mlx-gpu-step try=0
+2026-12-13T16:54:05Z done r3 mlx-gpu-step
+2026-12-13T16:54:35Z start r3 mlx-gpu-step_compile try=0
+2026-12-13T16:55:06Z done r3 mlx-gpu-step_compile
+2026-12-13T16:55:36Z start r4 mlx-gpu-step_compile try=0
+2026-12-13T16:56:07Z done r4 mlx-gpu-step_compile
+2026-12-13T16:56:37Z start r4 mlx-gpu-step try=0
+2026-12-13T16:57:08Z done r4 mlx-gpu-step
+2026-12-13T16:57:38Z start r4 mlx-cpu-step_compile try=0
+2026-12-13T16:58:09Z done r4 mlx-cpu-step_compile
+2026-12-13T16:58:40Z start r4 mlx-cpu-step try=0
+2026-12-13T16:59:11Z done r4 mlx-cpu-step
+2026-12-13T16:59:41Z start r4 old-cpu try=0
+2026-12-13T17:00:12Z done r4 old-cpu
+2026-12-13T17:00:42Z start r4 old-metal try=0
+2026-12-13T17:01:13Z done r4 old-metal
+2026-12-13T17:01:44Z start r4 new-cpu try=0
+2026-12-13T17:02:14Z done r4 new-cpu
+2026-12-13T17:02:44Z start r4 new-metal try=0
+2026-12-13T17:03:15Z done r4 new-metal
+2026-12-13T17:03:45Z start r5 new-metal try=0
+2026-12-13T17:04:16Z done r5 new-metal
+2026-12-13T17:04:47Z start r5 new-cpu try=0
+2026-12-13T17:05:17Z done r5 new-cpu
+2026-12-13T17:05:47Z start r5 old-metal try=0
+2026-12-13T17:06:19Z done r5 old-metal
+2026-12-13T17:06:49Z start r5 old-cpu try=0
+2026-12-13T17:07:19Z done r5 old-cpu
+2026-12-13T17:07:49Z start r5 mlx-cpu-step try=0
+2026-12-13T17:08:21Z done r5 mlx-cpu-step
+2026-12-13T17:08:51Z start r5 mlx-cpu-step_compile try=0
+2026-12-13T17:09:23Z done r5 mlx-cpu-step_compile
+2026-12-13T17:09:53Z start r5 mlx-gpu-step try=0
+2026-12-13T17:10:24Z done r5 mlx-gpu-step
+2026-12-13T17:10:54Z start r5 mlx-gpu-step_compile try=0
+2026-12-13T17:11:25Z done r5 mlx-gpu-step_compile
+2026-12-13T17:11:25Z start trace r1 a
+2026-12-13T17:12:01Z start trace r1 b
+2026-12-13T17:12:42Z start trace r2 a
+2026-12-13T17:13:23Z start trace r2 b
+2026-12-13T17:14:05Z start trace r3 a
+2026-12-13T17:14:36Z start trace r3 b
+2026-12-13T17:15:07Z ALL DONE
+2026-12-13T17:15:07Z lock released

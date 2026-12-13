@@ -1,0 +1,44 @@
+Phase 8（#5146。#5147〜#5153）の後の C3 学習 step を Mac mini で測り直し、CPU の公開メソッド・MLX と同じ回に並べる手順と判定規則（イシュー #5154）。計測前に固定する。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§34）に記録する。
+
+版:
+- new: #5160 のマージ後の main（Phase 8 の #5147〜#5153 をすべて含む）。sha は実施記録に書く。
+- old: v0.18.0（be9a4ffd6）。Phase 8 の前。§30・§32 と同じ版で、同じ回の対照に使う。
+- 測定器 crates/facade/examples/c3_train_breakdown.rs と scripts/bench/framework-compare/ は各版のものを使う。rec.sh は new の run_gpu_trace_c3_4972.sh に同じディレクトリの rec.sh.patch を当てたもの（gpu-busy-5060・kernel-gpu-5149 と同じ）。
+
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0・マスク add・経路は公開メソッド（--fused-pool public）・release。step 時間は warmup 10・計測 60 step・5 round。M5・M4 Max・CUDA・fill は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。
+全体を UTC の同じ 1 暦日に、hw-lock（~/work/.fandhe-hw-lock。mkdir と owner、trap で解放）を 1 回取って測る。駆動は同じディレクトリの driver.sh。
+
+0. 正しさ（new）: conv_pool_fused_parity・embedding_backward_csr_parity（--include-ignored --test-threads=1）と、`--fused-pool public --verify-fused 60` を cpu・metal で流す。不一致・失敗があれば測らずに止めて所有者に戻す。
+1. step 時間（同じ回）: 1 round = new-metal・new-cpu・old-metal・old-cpu・MLX（cpu step・cpu step_compile・gpu step・gpu step_compile）の 8 run。奇数 round はこの順、偶数 round は逆順。各 run の前後に ps_gate_c3_4833.sh を通す（gate_outer.log）。Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。上限 30 分。pgrep -f は使わない）を各 run の前に置く。
+   fandhe-ai の run は `<bin> --device <metal|cpu> --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --out <jsonl>`。MLX は ~/mlx-c3/c3_bench.py を ~/mlx-venv の python で `--device <cpu|gpu> --mode <step|step_compile>`（既定 60 step・warmup 10・T=135）。
+2. GPU 稼働（new のみ）: gpu-busy-5060 と同じ記録（Metal System Trace だけ・Thread Activity なし・warmup 10・計測 40 step・public）を 6 run（3 round × 2）。前後に ps ゲート（rec.sh の中）。
+   有効な run: step 数 50／50、intact 15 以上、周期の中央値と jsonl の差 5% 以内、all_finite・pad_row_zero、loss_first が全 run で一致、cb 数/step が全 run で同じ。
+   値: run 内は warmup を除く intact step の中央値（summarize_gpu_trace_c3_4972.py summary 10）、経路の値は 6 run の中央値。
+
+判定（丸め前の µs。round ごとの値の中央値 med と min–max で集計する）:
+- Phase 8 の効果: device ごとに Δ = med(old) − med(new)（正なら短縮）、S_pair = max(old の最大−最小, new の同じ値)。短縮 = Δ > S_pair、悪化 = Δ < −S_pair、差なし = どちらでもない、判定不能 = round が 3 未満または hard 条件の不成立。閾値は置かない。CPU は Phase 8 が変えないので対照とする。
+- MLX 比 = new の med ÷ MLX の med。Metal は MLX GPU、CPU は MLX CPU で割る。step と step_compile の両方を書く。
+- GPU 稼働 G（new・public）を、同じ回の new-cpu の med と、§30.2 の 5.55 ms の両方と比べ、下回ったかどうかを書く。
+- 段 2a の材料（採否は決めない）: G が CPU の med 以下なら「待ちとホスト処理を減らす段 2a で CPU を下回る余地がある（試作で上限を測る価値がある）」、上回るなら「段 2a では CPU を下回らない」。参考として 周期 − G（段 2a で削れる分の上限）と、G と MLX GPU の step の比を書く。
+- #5038 の「段階ごとの見込み」（Phase 8 は約 12.9 ms）は実測と別の列に書き、推定値で実測の穴を埋めない。
+hard 条件: 全 run で all_finite=true・pad_row_zero=true。同じ device の loss_first が new と old で一致（相対 1e-3 未満 または 絶対 1e-5 未満）。round が 3 以上。不成立は判定不能として記録する。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（最大 40 分）。事後ゲートが発火した run は値を捨てて取り直す（同じ run を最大 3 回）。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・hard 条件の不成立・同じ日に測り終えられない場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。推定値・合成値で穴を埋めない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep で 0 件を確かめる。.trace の原本と未匿名の export は commit しない。
+範囲外: 層 a・b・d、fill、カーネル別のプローブ、M5/M4 Max/CUDA、段 2a の試作。fandhe-edge-model#895 への投稿は所有者が行う（本記録は材料だけを書く）。
+
+実施記録（測定後に追記する）:
+- 版: new = d97a525f5（#5160 のマージ後の main）、old = v0.18.0（be9a4ffd6）。バイナリの sha256 は bin-sha256.txt（新旧で異なる）。
+- 機体・日時: Mac mini（Apple M4）、2026-12-13 UTC の 16:26Z 開始〜17:15Z 完了。hw-lock を 1 回取って保持した。駆動は driver.sh d97a525f5（driver.log）。
+- 条件: T=135・batch 64・層 0・mask add・--fused-pool public・warmup 10・60 steps・5 round（奇数 round は順、偶数 round は逆順）。MLX は 0.32.2。
+- 0. 正しさ（new）: conv_pool_fused_parity・embedding_backward_csr_parity（--include-ignored）は rc=0。--verify-fused 60 は cpu・metal とも rc=0（k/summary.txt・k/verify-*.jsonl）。
+- 事後ゲートで捨てて取り直した run: 0 件。中断なし。
+- 判定規則は上の本文から変えていない。手順との違いは 1 つで、ps ゲートは old の run でも new の ps_gate_c3_4833.sh を使った（driver.sh の SC）。scripts/bench/framework-compare/ と c3_train_breakdown.rs は be9a4ffd6 と d97a525f5 で同一なので、結果は変わらない。
+- rec.sh: d97a525f5 の run_gpu_trace_c3_4972.sh に rec.sh.patch を当てたもの。sha256 は 7e22ac6a8e2673ffc91165b43cb6ffff4da010d0849fb7345a34785c43a61af8（`patch rec.sh < rec.sh.patch` で再現することを確認した）。
+- hard 条件: all_finite=true は MLX を含む全 run、pad_row_zero=true は new・old の全 run（MLX の出力にこの項目は無い）。loss_first は new と old で device ごとに一致（2.198837）。MLX は別実装のため比較対象外。round は 5。成立。
+- 判定の結果と表は docs/perf/train-c3-step-breakdown.md §34。
+- commit したログ: steps/*.jsonl、driver.log、bin-sha256.txt、k/summary.txt・k/verify-*.jsonl、trace/public-add-r*/example.jsonl・cb.tsv.gz、trace/summary10.txt。commit しないもの: .trace の原本・xml の export・ビルドログ・ゲートのログ・stdout（匿名化の手間のため）。
+- 匿名化: ユーザー名・ホスト名・/Users/・IPv4 の grep は 0 件。
+- 範囲外のまま: 採否の判断と次の手（段 2a の再検討など）は所有者が決める。

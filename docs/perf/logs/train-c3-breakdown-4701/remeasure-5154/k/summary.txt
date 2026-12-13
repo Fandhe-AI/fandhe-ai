@@ -1,0 +1,3 @@
+metal_parity rc=0
+verify-cpu rc=0
+verify-metal rc=0

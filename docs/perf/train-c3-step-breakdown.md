@@ -2114,3 +2114,99 @@ Phase 8 の残りの改善（#5150〜#5153）に進むかを決めるため、ma
   - conv の重みは学習前の初期値。
   - 影響を受けやすいのは dX（当たり表の形）だが、3 本同時の照合は 1% 以内で合っている。
 - **値の扱い**: M4 だけの結果。値は `82d8610a8` の時点のもので、未マージの試作の A/B（16.21 → 13.14 ms など）とは比べない。
+
+## 34. Phase 8 の後の C3 学習 step の測り直しと MLX との比、GPU 稼働（#5154）
+
+Phase 8（#5146。#5147〜#5153）の Metal カーネル高速化を入れた後の main `d97a525f5`（#5160 のマージ後）と、入れる前の v0.18.0（`be9a4ffd6`）を、CPU の公開メソッド・MLX と同じ回に Mac mini で測り直した。あわせて new の GPU 稼働を Metal System Trace で測った。
+
+**結論: Metal の 1 step は 16.16 ms から 11.18 ms になり（−30.8%）、判定は短縮。CPU（対照）は差なし。GPU 稼働は 4.31 ms で、同じ回の CPU の step 5.53 ms を下回った。** 採否（段 2a の再検討など）はここでは決めない。
+
+- 条件: Apple M4（Mac mini）・2026-12-13 UTC 16:26Z〜17:15Z（hw-lock を 1 回取って保持）・T=135・batch 64・層 0・mask add・`--fused-pool public`・warmup 10・60 step・5 round（奇数 round は順、偶数 round は逆順）。1 round は new-metal・new-cpu・old-metal・old-cpu・MLX 4 種の 8 run。MLX は 0.32.2。
+- 手順・判定規則は計測前に `remeasure-5154/PROCEDURE.txt` へ固定した。判定規則は後から変えていない（手順との違いは同ファイルの実施記録）。駆動は `driver.sh d97a525f5`。2 つのバイナリの sha256 は異なる（`bin-sha256.txt`）。
+- 正しさ（Step 0）: `conv_pool_fused_parity`・`embedding_backward_csr_parity`（ignored 込み）は rc=0。`--verify-fused 60` は cpu・metal とも rc=0（`k/summary.txt`）。
+- 事後ゲートで捨てて取り直した run は 0 件。
+- hard 条件（all_finite・pad_row_zero・loss_first の new と old の一致・round >= 3）は成立した（loss_first は device ごとに 2.198837。MLX は別実装で 2.19276 のため比較対象外。pad_row_zero は new・old だけの項目）。
+- 出典: `docs/perf/logs/train-c3-breakdown-4701/remeasure-5154/`（`steps/`・`k/`・`trace/`・`driver.log`・`bin-sha256.txt`）。
+
+### 34.1 step 時間（ms。5 round の中央値、括弧は min–max）
+
+| device | old（v0.18.0） | new（`d97a525f5`） |
+| --- | --- | --- |
+| Metal | 16.160（16.071–16.260） | 11.183（11.168–11.199） |
+| CPU | 5.543（5.497–5.565） | 5.533（5.522–5.545） |
+
+### 34.2 対ごとの差と判定
+
+| device | Δ = old − new（µs） | S_pair（µs） | 判定 |
+| --- | --- | --- | --- |
+| Metal | 4977.0（−30.8%） | 189.3 | 短縮 |
+| CPU（対照） | 10.6 | 68.3 | 差なし |
+
+- S_pair は old・new の round の範囲の大きい方（Metal は max(189.3, 31.2)、CPU は max(68.3, 23.3)）。
+- CPU は Phase 8 で変わらないので対照で、差なしだった。
+
+### 34.3 MLX との比（同じ回・同じ機体）
+
+| MLX 0.32.2 | ms（min–max） |
+| --- | --- |
+| GPU step | 6.536（6.530–6.549） |
+| GPU step（`mx.compile`） | 5.199（5.182–5.209） |
+| CPU step | 20.111（20.035–20.388） |
+| CPU step（`mx.compile`） | 21.470（21.455–21.839） |
+
+| fandhe-ai（new・層 0） | ms | ÷ MLX step | ÷ MLX step_compile |
+| --- | --- | --- | --- |
+| Metal（÷ MLX GPU） | 11.183 | 1.71 | 2.15 |
+| CPU（÷ MLX CPU） | 5.533 | 0.28 | 0.26 |
+| 参考: CPU（÷ MLX GPU） | 5.533 | 0.85 | 1.06 |
+
+- 判定規則（`PROCEDURE.txt`）どおり、Metal は MLX GPU、CPU は MLX CPU で割った。CPU ÷ MLX GPU は規則に無い参考の行。
+- new の CPU は MLX GPU の step より速く、step_compile より 0.33 ms 遅い。
+- new の CPU は MLX CPU の step の 3.6 倍速い（20.111 ÷ 5.533）。
+- Metal の MLX GPU 比は、§28.3（2026-12-11・`882c05c79`）の step 3.17 倍・step_compile 4.02 倍から、step 1.71 倍・step_compile 2.15 倍になった（別の日・別の版の値の比較）。
+
+### 34.4 GPU 稼働（new・public・Metal System Trace）
+
+条件は §32 と同じ（Thread Activity なし・warmup 10・計測 40 step）。6 run を記録し、`summarize_gpu_trace_c3_4972.py summary 10` で集計した（`trace/summary10.txt`）。
+
+| 1 step | 値 |
+| --- | --- |
+| GPU 稼働 G（6 run の中央値） | **4.314 ms**（run 別 4.309・4.314・4.320・4.312・4.315・4.318） |
+| wall（同じ trace） | 11.46〜12.00 ms |
+| GPU の空き | 7.15〜7.65 ms |
+| cb の数 | 13 |
+
+- 上位の cb の GPU 時間（r1-a）: pos0 約 1.00 ms・pos1 約 0.73 ms・pos7 約 0.65 ms・pos6 約 0.50 ms・pos2 約 0.46 ms。
+- G は §32 の 9.17 ms から縮んだ。G を同じ回の new-cpu（5.53 ms）と §30.2 の 5.55 ms と比べると、どちらも下回った。
+- 段 2a（待ちとホスト処理を減らす。§32）の材料として、次の事実がある。段 2a は以前、GPU 稼働 9.17 ms が CPU の 5.55 ms を超えたため見送った。
+  - G は CPU の step を下回った。
+  - step 11.18 ms と G 4.31 ms の差の約 6.9 ms は、GPU の空き時間（cb の間の待ち・投入の間隔）である。
+  - G と MLX GPU の step の比は 0.66（4.314 ÷ 6.536）。
+- 採否は決めない。決めるのは所有者。
+
+### 34.5 #5038 の「段階ごとの見込み」との突き合わせ
+
+見込みは推定で、実測とは別の列に書く。推定で実測の穴は埋めない。
+
+| 段 | #5038 の見込み（M4・add） | 実測（M4・add） | 出典 |
+| --- | --- | --- | --- |
+| Phase 8 | 約 12.9 ms（推定） | 11.18 ms | 本節 §34.1 |
+
+### 34.6 Phase 8 の各段の A/B（参考）
+
+各 PR の A/B の値で、本節と同じ回の測定ではない。本節の値とは比べない。
+
+| 段 | Metal の step（ms） |
+| --- | --- |
+| 開始 | 16.21 |
+| #5147・#5148 | 13.14 |
+| #5150 | 12.74 |
+| #5151 | 12.58 |
+| #5152 | 11.78 |
+| #5153 | 11.19 |
+
+### 34.7 制約
+
+- 機体は Mac mini（M4）1 台・1 回・5 round。M5・M4 Max・CUDA・fill・層 a・b・d・カーネル別のプローブは測っていない。
+- 段 2a の試作は範囲外。採否と次の手は所有者が決める。
+- MLX の loss_first は別実装のため new・old との一致は見ていない。

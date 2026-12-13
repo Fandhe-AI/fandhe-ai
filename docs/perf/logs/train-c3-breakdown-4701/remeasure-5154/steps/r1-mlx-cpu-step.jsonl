@@ -1,0 +1,1 @@
+{"device": "cpu", "mode": "step", "seq_len": 135, "mlx": "0.32.2", "step_us_median": 20081.999246031046, "step_us_q1": 20062.37511523068, "step_us_q3": 20134.135149419308, "step_us_min": 20010.500214993954, "step_us_max": 21529.7918766737, "n": 60, "loss_first": 2.1927595138549805, "loss_last": 2.2381067276000977, "all_finite": true}
