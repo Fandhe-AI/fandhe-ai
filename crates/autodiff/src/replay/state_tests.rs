@@ -476,6 +476,50 @@ fn export_fails_when_token_is_set() {
 }
 
 #[test]
+fn export_failure_poisons_state() {
+    let ops = StateTestOps::new();
+    let mut st = state(&ops, true);
+    let token = DispatchFailureCell::new();
+    token.set(BackendError::Unsupported("x".into()));
+    let mut o = adamw(true, 1e-3, 0.01);
+    assert!(st.export_to_host(&ops, &token, &mut o).is_err());
+    // 失敗は消費済みでも、再 export・prepare・commit・restore は拒否される。
+    assert!(!token.is_set());
+    assert!(
+        st.export_to_host(&ops, &DispatchFailureCell::new(), &mut o)
+            .is_err()
+    );
+    assert!(st.prepare_adamw(1e-3, 0.0).is_err());
+    assert!(st.snapshot_reserve(&ops, &token).is_err());
+}
+
+#[test]
+fn commit_rejects_poisoned_state() {
+    let ops = StateTestOps::new();
+    let mut st = state(&ops, true);
+    let pending = st.prepare_adamw(1e-3, 0.0).unwrap();
+    let token = DispatchFailureCell::new();
+    token.set(BackendError::Unsupported("x".into()));
+    let mut o = adamw(true, 1e-3, 0.01);
+    assert!(st.export_to_host(&ops, &token, &mut o).is_err());
+    let before = st.scalars();
+    assert!(st.commit_adamw(pending).is_err());
+    assert_eq!(st.scalars(), before);
+}
+
+#[test]
+fn committed_step_invalidates_reserve() {
+    let ops = StateTestOps::new();
+    let mut st = state(&ops, true);
+    let token = DispatchFailureCell::new();
+    st.snapshot_reserve(&ops, &token).unwrap();
+    let pending = st.prepare_adamw(1e-3, 0.0).unwrap();
+    st.encode_adamw(&ops, &pending, &token).unwrap();
+    st.commit_adamw(pending).unwrap();
+    assert!(st.restore_reserve(&ops, &token).is_err());
+}
+
+#[test]
 fn fails_closed_without_required_capabilities() {
     let key = OptimizerKey::from_adamw(&adamw(true, 1e-3, 0.01));
     let no_mem = StateTestOps {

@@ -7,8 +7,10 @@
 //!   呼び出し元（#5175）が確定する。step を捨てるときは `commit_adamw` を呼ばず `restore_reserve` で戻す。
 //! - 予備からの復元は `transpose_copy_tracked` 経由のため NaN のペイロードは保証の外（有限値は bit 一致）。
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fandhe_ai_tensor_core::{
     AdamStepConfig, AdamStepKind, AdamStepSegment, BackendError, BackendOps, Device, DeviceBuffer,
@@ -135,8 +137,12 @@ impl PendingAdamW {
     }
 }
 
+static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 struct Reserve {
+    /// 予備を取った時点の `step_count`。ずれた予備は復元しない。
+    step_count: u64,
     params: DeviceBuffer<f32>,
     m: DeviceBuffer<f32>,
     v: DeviceBuffer<f32>,
@@ -145,6 +151,8 @@ struct Reserve {
 /// 形ごとの計画で共有する常駐状態。
 #[derive(Debug)]
 pub(crate) struct ResidentState {
+    /// `PlanBuffers` が自分の確保元の状態かを照合するための識別子。
+    id: u64,
     device: Device,
     generation: u64,
     key: OptimizerKey,
@@ -155,7 +163,8 @@ pub(crate) struct ResidentState {
     v: DeviceBuffer<f32>,
     grads: DeviceBuffer<f32>,
     reserve: Option<Reserve>,
-    poisoned: bool,
+    /// 失敗の検出（export の遅延失敗を含む）で立て、以後の操作を拒否する。
+    poisoned: Cell<bool>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -208,6 +217,7 @@ impl ResidentState {
         let v = flat_zeroed(ops, n)?;
         let grads = flat_zeroed(ops, n)?;
         Ok(Self {
+            id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             device: params.device(),
             generation: params.generation(),
             key,
@@ -222,7 +232,7 @@ impl ResidentState {
             v,
             grads,
             reserve: None,
-            poisoned: false,
+            poisoned: Cell::new(false),
             _not_send: PhantomData,
         })
     }
@@ -248,12 +258,17 @@ impl ResidentState {
         &mut self.grads
     }
 
-    fn usable(&self, ops: &dyn BackendOps) -> Result<(), AutodiffError> {
-        if self.poisoned {
+    fn check_not_poisoned(&self) -> Result<(), AutodiffError> {
+        if self.poisoned.get() {
             return Err(invalid(
                 "replay state: poisoned by a failed write".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn usable(&self, ops: &dyn BackendOps) -> Result<(), AutodiffError> {
+        self.check_not_poisoned()?;
         if ops.device() != self.device {
             return Err(BackendError::DeviceMismatch.into());
         }
@@ -347,7 +362,7 @@ impl ResidentState {
             write(flat_p, &mut self.params)?;
             let rest = write(flat_m, &mut self.m).and_then(|()| write(flat_v, &mut self.v));
             if let Err(e) = rest {
-                self.poisoned = true;
+                self.poisoned.set(true);
                 return Err(e);
             }
         }
@@ -369,9 +384,12 @@ impl ResidentState {
         self.check_key(opt)?;
         ops.synchronize_device()?;
         if let Some(e) = token.take() {
+            // 失敗を消費したので、同じ状態からの再 export で失敗済みの更新を取り出せないよう封じる。
+            self.poisoned.set(true);
             return Err(e.into());
         }
         if token.is_set() {
+            self.poisoned.set(true);
             return Err(invalid(
                 "replay state export: failure token is poisoned".to_string(),
             ));
@@ -447,11 +465,7 @@ impl ResidentState {
         lr: f32,
         weight_decay: f32,
     ) -> Result<PendingAdamW, AutodiffError> {
-        if self.poisoned {
-            return Err(invalid(
-                "replay state: poisoned by a failed write".to_string(),
-            ));
-        }
+        self.check_not_poisoned()?;
         if !(lr.is_finite() && lr >= 0.0) || !(weight_decay.is_finite() && weight_decay >= 0.0) {
             return Err(invalid(format!(
                 "replay state: lr and weight_decay must be finite and >= 0.0, got {lr}, {weight_decay}"
@@ -524,10 +538,13 @@ impl ResidentState {
 
     /// 待ちと失敗トークンの検査が通った後にだけ呼ぶ。
     pub(crate) fn commit_adamw(&mut self, pending: PendingAdamW) -> Result<(), AutodiffError> {
+        self.check_not_poisoned()?;
         if pending.base_step != self.scalars.step_count {
             return Err(invalid("replay state: stale PendingAdamW".to_string()));
         }
         self.scalars = pending.next;
+        // 確定した step より前の予備は、戻すと params・m・v とスカラーが食い違うので捨てる。
+        self.reserve = None;
         Ok(())
     }
 
@@ -541,11 +558,13 @@ impl ResidentState {
         if self.reserve.is_none() {
             let n = self.layout.total();
             self.reserve = Some(Reserve {
+                step_count: self.scalars.step_count,
                 params: flat_zeroed(ops, n)?,
                 m: flat_zeroed(ops, n)?,
                 v: flat_zeroed(ops, n)?,
             });
         }
+        let step_count = self.scalars.step_count;
         let Self {
             params,
             m,
@@ -556,6 +575,7 @@ impl ResidentState {
         let Some(r) = reserve.as_mut() else {
             return Err(invalid("replay state: reserve is missing".to_string()));
         };
+        r.step_count = step_count;
         let res = copy_flat(ops, token, params, &mut r.params)
             .and_then(|()| copy_flat(ops, token, m, &mut r.m))
             .and_then(|()| copy_flat(ops, token, v, &mut r.v));
@@ -573,6 +593,7 @@ impl ResidentState {
         token: &DispatchFailureCell,
     ) -> Result<(), AutodiffError> {
         self.usable(ops)?;
+        let step_count = self.scalars.step_count;
         let Self {
             params,
             m,
@@ -586,11 +607,16 @@ impl ResidentState {
                 "replay state: no reserve to restore from".to_string(),
             ));
         };
+        if r.step_count != step_count {
+            return Err(invalid(
+                "replay state: reserve is stale (taken at a different step)".to_string(),
+            ));
+        }
         let res = copy_flat(ops, token, &r.params, params)
             .and_then(|()| copy_flat(ops, token, &r.m, m))
             .and_then(|()| copy_flat(ops, token, &r.v, v));
         if res.is_err() {
-            *poisoned = true;
+            poisoned.set(true);
         }
         res
     }
@@ -599,6 +625,7 @@ impl ResidentState {
 /// 計画ごとの中間値。`Params`／`Grads` の種類は `ResidentState` を指すので確保しない。
 #[derive(Debug)]
 pub(crate) struct PlanBuffers {
+    state_id: u64,
     kinds: Vec<SlotKind>,
     bufs: Vec<Option<DeviceBuffer<f32>>>,
     _not_send: PhantomData<*const ()>,
@@ -611,6 +638,15 @@ impl PlanBuffers {
         state: &ResidentState,
     ) -> Result<Self, AutodiffError> {
         state.usable(ops)?;
+        if plan.key.device != state.device
+            || plan.key.device_generation != state.generation
+            || plan.key.optimizer != state.key
+        {
+            return Err(invalid(
+                "replay state: plan device, generation or optimizer differs from the state"
+                    .to_string(),
+            ));
+        }
         if ParamLayout::from_plan(plan)? != state.layout {
             return Err(invalid(
                 "replay state: plan params differ from the resident layout".to_string(),
@@ -651,10 +687,21 @@ impl PlanBuffers {
             }
         }
         Ok(Self {
+            state_id: state.id,
             kinds,
             bufs,
             _not_send: PhantomData,
         })
+    }
+
+    /// 確保元の状態であり、使える（poison でない）ことを確かめる。
+    fn check_state(&self, state: &ResidentState) -> Result<(), AutodiffError> {
+        if state.id != self.state_id {
+            return Err(invalid(
+                "replay state: buffers belong to a different resident state".to_string(),
+            ));
+        }
+        state.check_not_poisoned()
     }
 
     fn index(&self, slot: SlotId) -> Result<usize, AutodiffError> {
@@ -673,6 +720,7 @@ impl PlanBuffers {
         state: &'a ResidentState,
         slot: SlotId,
     ) -> Result<&'a DeviceBuffer<f32>, AutodiffError> {
+        self.check_state(state)?;
         let i = self.index(slot)?;
         match self.kinds[i] {
             SlotKind::Params => Ok(&state.params),
@@ -688,6 +736,7 @@ impl PlanBuffers {
         state: &'a mut ResidentState,
         slot: SlotId,
     ) -> Result<&'a mut DeviceBuffer<f32>, AutodiffError> {
+        self.check_state(state)?;
         let i = self.index(slot)?;
         match self.kinds[i] {
             SlotKind::Params => Ok(&mut state.params),

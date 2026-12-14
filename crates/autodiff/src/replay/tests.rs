@@ -502,4 +502,15 @@ fn plan_buffers_follow_plan_slots() {
     // 別の形の layout の状態には確保しない。
     let other = ResidentState::new(&ops, ParamLayout::for_shapes(&[vec![3]]), s.opt).unwrap();
     assert!(PlanBuffers::alloc(&ops, &plan, &other).is_err());
+
+    // 同じ layout でも別の状態では取り出せない。
+    let mut st2 = ResidentState::new(&ops, ParamLayout::from_plan(&plan).unwrap(), s.opt).unwrap();
+    assert!(bufs.get(&st2, plan.params_slot).is_err());
+    assert!(bufs.get_mut(&mut st2, plan.params_slot).is_err());
+
+    // optimizer 構成が違う状態には確保しない。
+    let mut other_opt = s.opt;
+    other_opt.eps_bits ^= 1;
+    let st3 = ResidentState::new(&ops, ParamLayout::from_plan(&plan).unwrap(), other_opt).unwrap();
+    assert!(PlanBuffers::alloc(&ops, &plan, &st3).is_err());
 }
