@@ -170,7 +170,7 @@ pub(super) fn gemm_nn_auto(
     out_offset: usize,
 ) -> Result<(), BackendError> {
     let GemmNnDims { m, n, k } = dims;
-    if a.numel() != mul(m, k)? || b.numel() != mul(k, n)? {
+    if a.shape() != [m, k] || b.shape() != [k, n] {
         return Err(shape_mismatch(a.shape(), b.shape()));
     }
     let (a_shape, b_shape) = ([m, k], [k, n]);
@@ -250,10 +250,11 @@ pub(super) fn conv_backward(
     if args.g.shape() != [n, o] {
         return Err(shape_mismatch(args.g.shape(), &[n, o]));
     }
-    let t_out = add(mul(args.padding, 2)?, t)?
+    let padded = add(mul(args.padding, 2)?, t)?;
+    let t_out = padded
         .checked_sub(k)
         .and_then(|v| v.checked_add(1))
-        .ok_or_else(overflow)?;
+        .ok_or_else(|| shape_mismatch(args.x.shape(), args.w.shape()))?;
     // dw・db を要求しない場合も grad のデバイス・ハンドル型を検査する。
     check_region(grad, 0, 0)?;
     // 出力区間（dW・db は grad 内、dX は dx バッファ内）。
@@ -281,6 +282,17 @@ pub(super) fn conv_backward(
         .map(|v| v.to_bits() as i32)
         .collect();
     // 当たり表は arg から一意に決まる。ずれた表は CPU の結果を変えないので、ここで検出する。
+    // dx_hits の有無に関わらず、全要素が -1 または [0, t_out) に収まることを書き込み前に確かめる。
+    if let Some(&bad) = arg_i32
+        .iter()
+        .find(|&&a| a != -1 && usize::try_from(a).map_or(true, |tp| tp >= t_out))
+    {
+        return Err(BackendError::ShapeMismatch(ShapeError::IndexOutOfRange {
+            dim: 1,
+            index: i64::from(bad),
+            dim_size: t_out,
+        }));
+    }
     if let Some(h) = args.dx_hits {
         let want = dx_hits_from_arg(&arg_i32, n, o, t_out)?;
         if h.ptr != want.ptr.as_slice() || h.hit_o != want.hit_o.as_slice() {
@@ -545,6 +557,41 @@ mod tests {
         assert!(conv_backward(a, &mut grad, Some((&mut dx, 0))).is_err());
         untouched(&ops, &grad);
         untouched(&ops, &dx);
+    }
+
+    #[test]
+    fn conv_backward_rejects_out_of_range_arg_without_dx_hits() {
+        let ops = CpuBackendOps::new();
+        let (n, c, t, o, k) = (2usize, 1usize, 4usize, 1usize, 3usize);
+        let x = buf(&ops, vec![1.0; n * c * t], &[n, c, t]);
+        let w = buf(&ops, vec![1.0; o * c * k], &[o, c, k]);
+        let g = buf(&ops, vec![1.0; n * o], &[n, o]);
+        // t_out = 2。2 は範囲外、-2 も範囲外。
+        for bad in [2i32, -2, i32::MAX] {
+            let arg = buf(
+                &ops,
+                vec![f32::from_bits(0), f32::from_bits(bad as u32)],
+                &[n, o],
+            );
+            let mut grad = buf(&ops, vec![SENT; 4], &[4]);
+            let a = ConvPoolBackwardDeviceArgs {
+                x: view(&x),
+                w: view(&w),
+                arg: view(&arg),
+                g: view(&g),
+                padding: 0,
+                need: ConvPoolNeed {
+                    dx: false,
+                    dw: true,
+                    db: true,
+                },
+                dw_offset: Some(0),
+                db_offset: Some(3),
+                dx_hits: None,
+            };
+            assert!(conv_backward(a, &mut grad, None).is_err());
+            untouched(&ops, &grad);
+        }
     }
 
     #[test]

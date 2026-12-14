@@ -522,9 +522,8 @@ fn embedding_csr_matches_eager() {
             &mut grad2,
             &tok,
         );
-        if r.is_ok() {
-            same(&got, &host(&ops, &grad2), "vs device_tracked");
-        }
+        r.unwrap();
+        same(&got, &host(&ops, &grad2), "vs device_tracked");
     }
     assert!(!tok.is_set());
 }
