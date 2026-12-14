@@ -14,10 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fandhe_ai_tensor_core::{
     AdamStepConfig, AdamStepKind, AdamStepSegment, BackendError, BackendOps, Device, DeviceBuffer,
-    DeviceBufferView, DispatchFailureCell, LambMoments, Tensor,
+    DeviceBufferView, DispatchFailureCell, LambMoments, RowFill, Tensor,
 };
 
 use super::OptimizerKey;
+use super::key::StructKey;
 use super::lower::{ReplayPlan, SlotId, SlotKind};
 use crate::error::AutodiffError;
 use crate::eval::dense_vec_ref;
@@ -266,12 +267,56 @@ impl ResidentState {
         &self.params
     }
 
+    /// 更新後の非有限検査用に m・v を読む。
+    pub(crate) fn moments(&self) -> (&DeviceBuffer<f32>, &DeviceBuffer<f32>) {
+        (&self.m, &self.v)
+    }
+
     pub(crate) fn grads(&self) -> &DeviceBuffer<f32> {
         &self.grads
     }
 
     pub(crate) fn grads_mut(&mut self) -> &mut DeviceBuffer<f32> {
         &mut self.grads
+    }
+
+    /// params（読み）と grads（書き）を同時に借りる。
+    pub(crate) fn split_params_grads(
+        &mut self,
+    ) -> Result<(&DeviceBuffer<f32>, &mut DeviceBuffer<f32>), AutodiffError> {
+        self.check_not_poisoned()?;
+        Ok((&self.params, &mut self.grads))
+    }
+
+    /// 以後の操作を拒否する（再生ループが書き込み後の失敗で使う）。
+    pub(crate) fn poison(&self) {
+        self.poisoned.set(true);
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned.get()
+    }
+
+    /// 平坦バッファ上の `i` 番目の params の先頭位置。範囲外は `None`。
+    pub(crate) fn param_offset(&self, i: usize) -> Option<usize> {
+        self.layout.offsets.get(i).copied()
+    }
+
+    /// `i` 番目の params の形。範囲外は `None`。
+    pub(crate) fn param_shape(&self, i: usize) -> Option<&[usize]> {
+        self.layout.shapes.get(i).map(Vec::as_slice)
+    }
+
+    /// params の行範囲を定数で上書きする encode。待たない。呼び出し後の失敗は呼び出し元が `poison` する。
+    pub(crate) fn encode_fill_rows(
+        &mut self,
+        ops: &dyn BackendOps,
+        rows: RowFill,
+        token: &DispatchFailureCell,
+    ) -> Result<(), AutodiffError> {
+        self.usable(ops)?;
+        ops.fill_rows_tracked(&mut self.params, rows, token)?;
+        Ok(())
     }
 
     fn check_not_poisoned(&self) -> Result<(), AutodiffError> {
@@ -646,7 +691,9 @@ impl ResidentState {
 #[derive(Debug)]
 pub(crate) struct PlanBuffers {
     state_id: u64,
+    key: StructKey,
     kinds: Vec<SlotKind>,
+    lens: Vec<usize>,
     bufs: Vec<Option<DeviceBuffer<f32>>>,
     _not_send: PhantomData<*const ()>,
 }
@@ -706,9 +753,12 @@ impl PlanBuffers {
                 }
             }
         }
+        let lens = plan.buffers.iter().map(|b| b.len).collect();
         Ok(Self {
             state_id: state.id,
+            key: plan.key.clone(),
             kinds,
+            lens,
             bufs,
             _not_send: PhantomData,
         })
@@ -733,6 +783,95 @@ impl PlanBuffers {
                 slot.0
             )))
         }
+    }
+
+    /// 出力バッファを取り出す（`Params`／`Grads` は状態側にあるため不可）。戻し忘れた slot は次の
+    /// `get` が Err になる（fail-closed）。取り出している間も、ほかの slot は `get` で借りられる。
+    pub(crate) fn take(&mut self, slot: SlotId) -> Result<DeviceBuffer<f32>, AutodiffError> {
+        let i = self.index(slot)?;
+        if matches!(self.kinds[i], SlotKind::Params | SlotKind::Grads) {
+            return Err(invalid(
+                "replay state: params and grads slots cannot be taken".to_string(),
+            ));
+        }
+        self.bufs[i]
+            .take()
+            .ok_or_else(|| invalid("replay state: slot has no buffer".to_string()))
+    }
+
+    /// `take` したバッファを戻す。要素数が slot と違うバッファ、または空でない slot への書き込みは拒否する。
+    pub(crate) fn put(
+        &mut self,
+        slot: SlotId,
+        buf: DeviceBuffer<f32>,
+    ) -> Result<(), AutodiffError> {
+        let i = self.index(slot)?;
+        if matches!(self.kinds[i], SlotKind::Params | SlotKind::Grads) || self.bufs[i].is_some() {
+            return Err(invalid(
+                "replay state: slot is not empty (put without take)".to_string(),
+            ));
+        }
+        if buf.numel() != self.lens[i] {
+            return Err(invalid(
+                "replay state: put buffer length differs from the slot".to_string(),
+            ));
+        }
+        self.bufs[i] = Some(buf);
+        Ok(())
+    }
+
+    /// 確保元の状態で、poison でないことを確かめる（`slot`・`slot_mut`・`take` は状態を引数に取らないため、
+    /// 呼び出し元が使う前にこれで確かめる）。
+    pub(crate) fn validate(&self, state: &ResidentState) -> Result<(), AutodiffError> {
+        self.check_state(state)
+    }
+
+    /// この確保が `plan` と `state` に対応することを確かめる（別計画・別状態のバッファを拒否する）。
+    pub(crate) fn validate_for(
+        &self,
+        plan: &ReplayPlan,
+        state: &ResidentState,
+    ) -> Result<(), AutodiffError> {
+        self.check_state(state)?;
+        let same_shape = self.kinds.len() == plan.buffers.len()
+            && plan
+                .buffers
+                .iter()
+                .zip(self.kinds.iter().zip(&self.lens))
+                .all(|(b, (&k, &l))| b.kind == k && b.len == l);
+        if self.key != plan.key || !same_shape {
+            return Err(invalid(
+                "replay state: buffers were allocated for a different plan".to_string(),
+            ));
+        }
+        if plan.key.device != state.device
+            || plan.key.device_generation != state.generation
+            || plan.key.optimizer != state.key
+            || ParamLayout::from_plan(plan)? != state.layout
+        {
+            return Err(invalid(
+                "replay state: plan differs from the resident state".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 計画の中間値（`Value`／`Grad`／`Aux`）の読み取り。状態を借りない。
+    pub(crate) fn slot(&self, slot: SlotId) -> Result<&DeviceBuffer<f32>, AutodiffError> {
+        let i = self.index(slot)?;
+        self.bufs[i]
+            .as_ref()
+            .ok_or_else(|| invalid("replay state: slot has no buffer".to_string()))
+    }
+
+    pub(crate) fn slot_mut(
+        &mut self,
+        slot: SlotId,
+    ) -> Result<&mut DeviceBuffer<f32>, AutodiffError> {
+        let i = self.index(slot)?;
+        self.bufs[i]
+            .as_mut()
+            .ok_or_else(|| invalid("replay state: slot has no buffer".to_string()))
     }
 
     pub(crate) fn get<'a>(

@@ -16,7 +16,7 @@ use crate::test_support::{FusedBwdMode, FusedFwdMode, fused_pool_test_ops};
 use crate::var::{Reduction, Var};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Extra {
+pub(super) enum Extra {
     None,
     Relu,
     Custom,
@@ -26,20 +26,20 @@ enum Extra {
 }
 
 #[derive(Clone)]
-struct Cfg {
-    b: usize,
-    t: usize,
-    d: usize,
-    o: usize,
-    ks: Vec<usize>,
-    vocab: usize,
-    classes: usize,
-    p: f32,
-    padding_idx: Option<usize>,
-    seed: usize,
-    mode: FusedFwdMode,
-    extra: Extra,
-    public_first: bool,
+pub(super) struct Cfg {
+    pub(super) b: usize,
+    pub(super) t: usize,
+    pub(super) d: usize,
+    pub(super) o: usize,
+    pub(super) ks: Vec<usize>,
+    pub(super) vocab: usize,
+    pub(super) classes: usize,
+    pub(super) p: f32,
+    pub(super) padding_idx: Option<usize>,
+    pub(super) seed: usize,
+    pub(super) mode: FusedFwdMode,
+    pub(super) extra: Extra,
+    pub(super) public_first: bool,
 }
 
 impl Default for Cfg {
@@ -96,12 +96,12 @@ impl CustomFunction for Ident {
     }
 }
 
-fn tape_of(mode: FusedFwdMode) -> Tape {
+pub(super) fn tape_of(mode: FusedFwdMode) -> Tape {
     Tape::new_with_ops(fused_pool_test_ops(mode, FusedBwdMode::Ref))
 }
 
 /// 縮小した C3 型の step を積み、逆伝播まで流す。返り値は (params, loss)。
-fn build(tape: &Tape, c: &Cfg) -> (Vec<NodeId>, NodeId) {
+pub(super) fn build(tape: &Tape, c: &Cfg) -> (Vec<NodeId>, NodeId) {
     let mut params = Vec::new();
     let mut leaf = |t: &Tensor<f32>| {
         let v = tape.var(t);
@@ -180,7 +180,7 @@ fn build(tape: &Tape, c: &Cfg) -> (Vec<NodeId>, NodeId) {
     (params, loss.node_id())
 }
 
-fn adamw(bias_correction: bool, lr: f32, wd: f32) -> AdamW {
+pub(super) fn adamw(bias_correction: bool, lr: f32, wd: f32) -> AdamW {
     AdamW::new(AdamWConfig {
         lr,
         weight_decay: wd,
@@ -190,18 +190,18 @@ fn adamw(bias_correction: bool, lr: f32, wd: f32) -> AdamW {
     .with_bias_correction(bias_correction)
 }
 
-struct Spec {
-    params: Vec<NodeId>,
-    loss: NodeId,
-    opt: OptimizerKey,
-    p: Option<f32>,
-    lowering: Lowering,
-    generation: u64,
-    create_graph: bool,
+pub(super) struct Spec {
+    pub(super) params: Vec<NodeId>,
+    pub(super) loss: NodeId,
+    pub(super) opt: OptimizerKey,
+    pub(super) p: Option<f32>,
+    pub(super) lowering: Lowering,
+    pub(super) generation: u64,
+    pub(super) create_graph: bool,
 }
 
 impl Spec {
-    fn new(params: Vec<NodeId>, loss: NodeId, c: &Cfg) -> Self {
+    pub(super) fn new(params: Vec<NodeId>, loss: NodeId, c: &Cfg) -> Self {
         Spec {
             params,
             loss,
@@ -212,7 +212,7 @@ impl Spec {
             create_graph: false,
         }
     }
-    fn rec(&self) -> RecordSpec<'_> {
+    pub(super) fn rec(&self) -> RecordSpec<'_> {
         RecordSpec {
             params: &self.params,
             loss: self.loss,
