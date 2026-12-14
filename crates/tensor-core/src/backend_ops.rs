@@ -5027,6 +5027,160 @@ pub trait BackendOps {
         ))
     }
 
+    /// rank 3 の `src [B,P,Q]` の末尾 2 軸を入れ替え、`out[out_offset..][..B*P*Q]` を `[B,Q,P]` で上書きする。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    fn transpose_copy_tracked(
+        &self,
+        _src: DeviceBufferView<'_>,
+        _out: &mut DeviceBuffer<f32>,
+        _out_offset: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "transpose_copy_tracked: not supported by this backend".into(),
+        ))
+    }
+
+    /// 融合順伝播（[`Self::conv1d_relu_add_max_forward`] の encode-only 版）。`pooled[..N*O]`・`arg[..N*O]` を上書きする。
+    /// `arg` は i32 のビット列（`f32::from_bits(a as u32)`、閉じた lane は `-1`）で、値として演算しない
+    /// （download がビットを保つ前提。表現はバックエンド実装で確定する）。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    fn conv1d_relu_add_max_forward_tracked(
+        &self,
+        _args: crate::replay_parts::ConvPoolForwardDeviceArgs<'_>,
+        _pooled: &mut DeviceBuffer<f32>,
+        _arg: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "conv1d_relu_add_max_forward_tracked: not supported by this backend".into(),
+        ))
+    }
+
+    /// `src [N,w]` を `out[out_offset..]` の `[N,W]` の列区間へ書く。`mask [N,W]` が 0 の位置は +0 で上書きし、
+    /// それ以外は `src * mask`（乗算 1 回）。`col_offset + w <= W` を検査する。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    fn concat_dropout_tracked(
+        &self,
+        _src: DeviceBufferView<'_>,
+        _mask: DeviceBufferView<'_>,
+        _block: crate::replay_parts::ColumnBlock,
+        _out: &mut DeviceBuffer<f32>,
+        _out_offset: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "concat_dropout_tracked: not supported by this backend".into(),
+        ))
+    }
+
+    /// 待たない NN GEMM。同じバックエンドの [`Self::gemm`] と同じ経路判断で `to_bits` 一致する。
+    /// 同じ経路にできない形は書き込み前に `Unsupported` にする。`a.numel()==m*k`・`b.numel()==k*n` を検査する。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    fn gemm_nn_auto_tracked(
+        &self,
+        _a: DeviceBufferView<'_>,
+        _b: DeviceBufferView<'_>,
+        _dims: crate::replay_parts::GemmNnDims,
+        _out: &mut DeviceBuffer<f32>,
+        _out_offset: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "gemm_nn_auto_tracked: not supported by this backend".into(),
+        ))
+    }
+
+    /// dropout と concat の VJP。`out[out_offset + n*width + j] = g[n, col_offset+j] * mask[n, col_offset+j]`
+    /// （+0 の上書きはしない）。`g`・`mask` は `[N,W]`。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    #[allow(clippy::too_many_arguments)] // 入力 3 ＋ 幅 ＋ 出力 2 ＋ token。契約を 1 か所に保つ。
+    fn split_dropout_backward_tracked(
+        &self,
+        _g: DeviceBufferView<'_>,
+        _mask: DeviceBufferView<'_>,
+        _block: crate::replay_parts::ColumnBlock,
+        _width: usize,
+        _out: &mut DeviceBuffer<f32>,
+        _out_offset: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "split_dropout_backward_tracked: not supported by this backend".into(),
+        ))
+    }
+
+    /// 疎な逆伝播（[`Self::conv1d_relu_add_max_backward`] の encode-only 版）。dW は `grad[dw_offset..][..O*C*k]`、
+    /// db は `grad[db_offset..][..O]`、dX は `dx` の `(buffer, offset)` を上書きする。
+    /// 加算順は n 昇順の f64 逐次和で最後に 1 回だけ f32 へ丸める。`dx_hits` は単調性と範囲を検査する。
+    /// `N < 2` と `need` が全部 false は `Unsupported`。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    fn conv1d_relu_add_max_backward_tracked(
+        &self,
+        _args: crate::replay_parts::ConvPoolBackwardDeviceArgs<'_>,
+        _grad: &mut DeviceBuffer<f32>,
+        _dx: Option<(&mut DeviceBuffer<f32>, usize)>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "conv1d_relu_add_max_backward_tracked: not supported by this backend".into(),
+        ))
+    }
+
+    /// CSR 版の embedding 逆伝播。意味論は [`Self::embedding_backward_device_tracked`] と同じ
+    /// （範囲を 0 にし、f64 で `i` 昇順に足して 1 回だけ f32 へ丸める。`padding_idx` の行は +0）。
+    /// `offsets` の単調性・`offsets[V]==N`・`perm[i] < N` を検査する。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    fn embedding_backward_csr_tracked(
+        &self,
+        _csr: crate::replay_parts::EmbeddingCsr<'_>,
+        _g: DeviceBufferView<'_>,
+        _target: EmbeddingGradTarget,
+        _grad: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "embedding_backward_csr_tracked: not supported by this backend".into(),
+        ))
+    }
+
+    /// 指定した行を定数で上書きする（範囲は [`crate::replay_parts::RowFill`]）。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    fn fill_rows_tracked(
+        &self,
+        _dst: &mut DeviceBuffer<f32>,
+        _rows: crate::replay_parts::RowFill,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "fill_rows_tracked: not supported by this backend".into(),
+        ))
+    }
+
     /// REQ-14 の明示解放 API。このバックエンドのデバイスメモリプールがアイドル保持している
     /// バッファを全て解放する。CUDA で `has_async_alloc()` が真の環境では、自作プール層の解放に
     /// 加え driver 側 memory pool のトリム（`cuMemPoolTrimTo(0)` 相当）・2 回の対象 stream 同期を
@@ -7136,6 +7290,98 @@ mod tests {
             ),
             Err(BackendError::Unsupported(_))
         ));
+        assert!(!token.is_set());
+    }
+
+    /// イシュー #5170: 記録と再生の encode-only 部品の既定は `Unsupported`（token 不触）。
+    #[test]
+    fn replay_parts_default_to_unsupported() {
+        use crate::conv_pool_ref::ConvPoolNeed;
+        use crate::replay_parts::*;
+        let ops = MockOps(Device::Cpu);
+        let b = empty_device_buffer(Device::Cpu);
+        let v = DeviceBufferView::new(&b, 0, &[1]).unwrap();
+        let mut out = empty_device_buffer(Device::Cpu);
+        let mut out2 = empty_device_buffer(Device::Cpu);
+        let token = DispatchFailureCell::new();
+        let blk = ColumnBlock {
+            col_offset: 0,
+            total_cols: 1,
+        };
+        let u = |r: Result<(), BackendError>| matches!(r, Err(BackendError::Unsupported(_)));
+        assert!(u(ops.transpose_copy_tracked(v, &mut out, 0, &token)));
+        assert!(u(ops.conv1d_relu_add_max_forward_tracked(
+            ConvPoolForwardDeviceArgs {
+                x: v,
+                w: v,
+                b: None,
+                mask: v,
+                padding: 0
+            },
+            &mut out,
+            &mut out2,
+            &token
+        )));
+        assert!(u(ops.concat_dropout_tracked(v, v, blk, &mut out, 0, &token)));
+        assert!(u(ops.gemm_nn_auto_tracked(
+            v,
+            v,
+            GemmNnDims { m: 1, n: 1, k: 1 },
+            &mut out,
+            0,
+            &token
+        )));
+        assert!(u(ops.split_dropout_backward_tracked(
+            v, v, blk, 1, &mut out, 0, &token
+        )));
+        assert!(u(ops.conv1d_relu_add_max_backward_tracked(
+            ConvPoolBackwardDeviceArgs {
+                x: v,
+                w: v,
+                arg: v,
+                g: v,
+                padding: 0,
+                need: ConvPoolNeed {
+                    dx: false,
+                    dw: true,
+                    db: true
+                },
+                dw_offset: Some(0),
+                db_offset: Some(0),
+                dx_hits: Some(ConvPoolDxHits {
+                    ptr: &[0, 1],
+                    hit_o: &[0]
+                }),
+            },
+            &mut out,
+            Some((&mut out2, 0)),
+            &token
+        )));
+        assert!(u(ops.embedding_backward_csr_tracked(
+            EmbeddingCsr {
+                offsets: &[0, 1],
+                perm: &[0]
+            },
+            v,
+            EmbeddingGradTarget {
+                offset: 0,
+                num_embeddings: 1,
+                padding_idx: None
+            },
+            &mut out,
+            &token
+        )));
+        assert!(u(ops.fill_rows_tracked(
+            &mut out,
+            RowFill {
+                offset: 0,
+                row_len: 1,
+                row_start: 0,
+                row_count: 1,
+                value: 0.0
+            },
+            &token
+        )));
         assert!(!token.is_set());
     }
 
