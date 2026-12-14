@@ -35,6 +35,15 @@
 //! `--steps`・`--warmup` は使わず、fill・層 a/b/d とは併用しない。
 //! `--verify-expect`（既定 fused）: fused は発火 3 回/step・戻り 0、fallback は発火 0・戻り 3 回/step。
 //! 集計行 `kind:"verify_fused"` を書いた後、不一致、または期待に届かないとき非 0 で終わる。
+//!
+//! `--replay off|on`（既定 off）: on は学習 step を診断入口 `__ReplayTrainer` の記録と再生で回す
+//! （待ち 2 回）。`--fused-pool public --mask-mode add --layer 0` かつ `--device cpu|metal` 限定で、
+//! `--verify-fused` とは併用しない。再生した step は融合入口を通らないため `fused_*` は eager と変わる。
+//! on のとき `kind:"step"` 行へ `replay*` キーを足す（off は出力不変）。環境変数は読まない。
+//!
+//! `--verify-replay N`（`--replay on` が必要・N は 2 以上）: N step、再生側と純 eager を同じシード・バッチで回し、
+//! loss・勾配・更新後 params・AdamW 状態を `to_bits` で比べる。集計行 `kind:"verify_replay"` の
+//! pass が偽（不一致・再生されない・待ちが 2 回でない・影の不一致など）なら非 0 で終わる。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -46,6 +55,11 @@ use fandhe_ai::optim::{AdamW, AdamWConfig, OptimizerStateDict};
 use fandhe_ai::{Tape, Tensor, Var};
 use fandhe_ai_autodiff::backward_breakdown::BackwardPhase;
 use fandhe_ai_autodiff::conv_pool_fused::{__conv_pool_fused_stats_take, ConvPoolFusedStats};
+use fandhe_ai_autodiff::{
+    __RecordArgs, __RecordOutcome, __ReplayCounters, __ReplayMasks, __ReplayStep,
+    __ReplayStepInput, __ReplayTrainer,
+};
+use fandhe_ai_tensor_core::BackendOps;
 use fandhe_ai_tensor_core::diag_timer::{DiagKind, DiagTimerSnapshot};
 
 type Err = Box<dyn std::error::Error>;
@@ -58,6 +72,8 @@ const KERNELS: [usize; 3] = [3, 5, 7];
 const CLASSES: usize = 9;
 const DROPOUT: f32 = 0.3;
 const PAD_NEG: f32 = -1e9;
+const LR: f32 = 1e-3;
+const WD: f32 = 1e-4;
 
 /// 詰め物マスクの書き方。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -298,6 +314,10 @@ struct StepResult {
     /// `capture` のときだけ: 勾配 9 個と、ゼロ戻し前の更新後 params 9 個。
     grads: Option<Vec<Tensor<f32>>>,
     updated_raw: Option<Vec<Tensor<f32>>>,
+    /// 記録した step の採否。
+    record: Option<__RecordOutcome>,
+    /// 記録にかかった時間（`step_us` には含めない）。
+    rec_us: f64,
 }
 
 /// 層 d の 1 step ぶん。
@@ -325,6 +345,12 @@ struct StepCfg {
     capture: bool,
 }
 
+/// eager の 1 step 後に再生の記録を行う口（`fused_pool == Public` 専用）。
+struct RecordHook<'a> {
+    tr: &'a mut __ReplayTrainer,
+    ops: &'a dyn BackendOps,
+}
+
 /// 1 step（データ準備 → 順伝播 → 逆伝播 → AdamW 更新 → padding 行のゼロ戻し）。
 fn train_step(
     mk_tape: &dyn Fn() -> Result<Tape, Err>,
@@ -332,6 +358,7 @@ fn train_step(
     opt: &mut AdamW,
     rng: &mut Rng,
     cfg: StepCfg,
+    rec: Option<RecordHook<'_>>,
 ) -> Result<StepResult, Err> {
     let StepCfg {
         t,
@@ -453,11 +480,47 @@ fn train_step(
     drop(grads);
     let mut teardown_us = t_td.elapsed().as_secs_f64() * 1e6;
     let loss_value = loss.to_tensor().get(&[]).ok_or("loss がスカラーでない")?;
+    // 記録は Tape が生きている間に行う。かかった時間は step_us から除く。
+    let mut rec_us = 0.0;
+    let record = match rec {
+        Some(h) => {
+            if fused_pool != FusedPool::Public || mask_mode != MaskMode::Add {
+                return Err("再生の記録は --fused-pool public かつ --mask-mode add 専用".into());
+            }
+            let t_rec = Instant::now();
+            let mut post = updated.clone();
+            zero_row0(&mut post[0])?;
+            let refs: Vec<&Var<'_>> = leaves.iter().collect();
+            let out = h.tr.try_record(
+                h.ops,
+                __RecordArgs {
+                    params: &refs,
+                    loss: &loss,
+                    dropout_p: Some(DROPOUT),
+                    eager_loss: loss_value,
+                    eager_grads: &g,
+                    post_params: &post,
+                    opt,
+                    input: __ReplayStepInput {
+                        ids: &batch.ids,
+                        masks: __ReplayMasks::Valid(batch.valid.as_ref()),
+                        targets: &batch.targets,
+                        lr: LR,
+                        weight_decay: WD,
+                    },
+                    zero_rows: &[(0, 0..1)],
+                },
+            )?;
+            rec_us = t_rec.elapsed().as_secs_f64() * 1e6;
+            Some(out)
+        }
+        None => None,
+    };
     drop((loss, logits, feat, pooled, x, emb, mask, leaves));
     let t_td = Instant::now();
     drop(tape);
     teardown_us += t_td.elapsed().as_secs_f64() * 1e6;
-    let step_us = t_start.elapsed().as_secs_f64() * 1e6;
+    let step_us = t_start.elapsed().as_secs_f64() * 1e6 - rec_us;
     let (grads_cap, updated_cap) = if capture {
         (Some(g.clone()), Some(updated.clone()))
     } else {
@@ -480,6 +543,8 @@ fn train_step(
         }),
         grads: grads_cap,
         updated_raw: updated_cap,
+        record,
+        rec_us,
     })
 }
 
@@ -511,6 +576,8 @@ struct Args {
     verify_fused: Option<usize>,
     verify_expect: Option<Expect>,
     channels: usize,
+    replay: bool,
+    verify_replay: Option<usize>,
 }
 
 fn parse_args() -> Result<Args, Err> {
@@ -530,6 +597,8 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
         verify_fused: None,
         verify_expect: None,
         channels: DEFAULT_CH,
+        replay: false,
+        verify_replay: None,
     };
     while let Some(k) = it.next() {
         let v = it.next().ok_or("引数の値がない")?;
@@ -548,6 +617,23 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
                 if a.channels == 0 {
                     return Err("--channels は 1 以上".into());
                 }
+            }
+            "--replay" => {
+                a.replay = match v.as_str() {
+                    "off" => false,
+                    "on" => true,
+                    _ => return Err(format!("未知の --replay {v}（off|on）").into()),
+                }
+            }
+            "--verify-replay" => {
+                let n: usize = v.parse()?;
+                if n < 2 {
+                    return Err(
+                        "--verify-replay は 2 以上（1 step 目は記録のため再生が 0 回になる）"
+                            .into(),
+                    );
+                }
+                a.verify_replay = Some(n);
             }
             "--verify-fused" => {
                 let n: usize = v.parse()?;
@@ -575,6 +661,23 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
     if a.verify_fused.is_some() && a.layer != "0" {
         return Err("--verify-fused は --layer 0 専用".into());
     }
+    if a.verify_replay.is_some() && !a.replay {
+        return Err("--verify-replay は --replay on と併用する".into());
+    }
+    if a.replay {
+        if a.fused_pool != FusedPool::Public || a.mask_mode != MaskMode::Add {
+            return Err("--replay on は --fused-pool public かつ --mask-mode add 専用".into());
+        }
+        if a.layer != "0" {
+            return Err("--replay on は --layer 0 専用".into());
+        }
+        if a.device != "cpu" && a.device != "metal" {
+            return Err("--replay on は --device cpu|metal 専用".into());
+        }
+        if a.verify_fused.is_some() {
+            return Err("--replay on は --verify-fused と併用できない".into());
+        }
+    }
     Ok(a)
 }
 
@@ -591,6 +694,16 @@ fn make_tape_fn(device: &str) -> Result<Box<dyn Fn() -> Result<Tape, Err>>, Err>
             Ok(Box::new(|| Ok(fandhe_ai::tape_for(Device::Cuda(0))?)))
         }
         other => Err(format!("このビルドで使えない device: {other}").into()),
+    }
+}
+
+/// 再生用の backend ops。Tape の ops とは別インスタンスで、同じ device を指す。
+fn make_replay_ops(device: &str) -> Result<Box<dyn BackendOps>, Err> {
+    match device {
+        "cpu" => Ok(Box::new(fandhe_ai_backend_cpu::CpuBackendOps::new())),
+        #[cfg(target_os = "macos")]
+        "metal" => Ok(Box::new(fandhe_ai_backend_metal::MetalBackendOps::new())),
+        other => Err(format!("--replay on で使えない device: {other}").into()),
     }
 }
 
@@ -729,8 +842,8 @@ fn channels_json(ch: usize) -> String {
 
 fn make_opt() -> Result<AdamW, Err> {
     Ok(AdamW::new(AdamWConfig {
-        lr: 1e-3,
-        weight_decay: 1e-4,
+        lr: LR,
+        weight_decay: WD,
         ..AdamWConfig::default()
     })?)
 }
@@ -950,6 +1063,7 @@ fn run_cand_step(
         &mut shadow,
         &mut rng,
         verify_cfg(ctx.t, fp),
+        None,
     )?;
     Ok((r, params, __conv_pool_fused_stats_take()))
 }
@@ -1058,6 +1172,7 @@ fn run_verify_core(
             &mut opt,
             &mut rng,
             verify_cfg(t, FusedPool::Off),
+            None,
         )?;
         let plain_clean = __conv_pool_fused_stats_take() == ConvPoolFusedStats::default();
 
@@ -1169,15 +1284,473 @@ fn run_verify(args: &Args, n: usize, mk_tape: &dyn Fn() -> Result<Tape, Err>) ->
     Ok(())
 }
 
+/// 再生の実行状態。`host_stale` は常駐状態が host の params より新しいとき真。
+struct ReplayRt {
+    tr: __ReplayTrainer,
+    ops: Box<dyn BackendOps>,
+    host_stale: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReplayPath {
+    /// 再生で進めた。
+    Replayed,
+    /// eager で進めて記録した（再生できなかった）。
+    Recorded,
+}
+
+struct ReplayStepOut {
+    step_us: f64,
+    loss: f32,
+    path: ReplayPath,
+    record: Option<__RecordOutcome>,
+    waits: usize,
+    batches: usize,
+}
+
+fn replay_fallback_needs_export(s: &__ReplayStep) -> Option<&'static str> {
+    match s {
+        __ReplayStep::Unsupported("state_not_imported") | __ReplayStep::Applied { .. } => None,
+        __ReplayStep::Unsupported(why) => Some(why),
+        __ReplayStep::Diverged => Some("diverged"),
+    }
+}
+
+/// 再生を 1 step 試み、戻りなら export → eager でやり直して記録する。エラーは eager に倒さない。
+/// 戻りのときは `rng` を起点へ戻し、グローバル dropout RNG は `seed` で再設定してから eager を流す
+/// （グローバル RNG の状態は読み出せないため、step 別シードで再生試行の消費を打ち消す）。
+fn replay_train_step(
+    mk_tape: &dyn Fn() -> Result<Tape, Err>,
+    rt: &mut ReplayRt,
+    params: &mut Vec<Tensor<f32>>,
+    opt: &mut AdamW,
+    rng: &mut Rng,
+    cfg: StepCfg,
+    seed: u64,
+) -> Result<ReplayStepOut, Err> {
+    let t_start = Instant::now();
+    let rng0 = rng.clone();
+    let batch = make_batch(rng, cfg.t, MaskForm::Valid)?;
+    fandhe_ai::manual_seed(seed);
+    let step = rt.tr.step(
+        &*rt.ops,
+        &__ReplayStepInput {
+            ids: &batch.ids,
+            masks: __ReplayMasks::Valid(batch.valid.as_ref()),
+            targets: &batch.targets,
+            lr: LR,
+            weight_decay: WD,
+        },
+    )?;
+    if let __ReplayStep::Applied { loss } = step {
+        let c = rt.tr.counters();
+        rt.host_stale = true;
+        return Ok(ReplayStepOut {
+            step_us: t_start.elapsed().as_secs_f64() * 1e6,
+            loss,
+            path: ReplayPath::Replayed,
+            record: None,
+            waits: c.waits_last_step,
+            batches: c.batches_last_step,
+        });
+    }
+    if replay_fallback_needs_export(&step).is_some() {
+        *params = rt.tr.export(&*rt.ops, opt)?;
+        rt.host_stale = false;
+    }
+    *rng = rng0;
+    fandhe_ai::manual_seed(seed);
+    let r = train_step(
+        mk_tape,
+        params,
+        opt,
+        rng,
+        cfg,
+        Some(RecordHook {
+            tr: &mut rt.tr,
+            ops: &*rt.ops,
+        }),
+    )?;
+    Ok(ReplayStepOut {
+        step_us: t_start.elapsed().as_secs_f64() * 1e6 - r.rec_us,
+        loss: r.loss,
+        path: ReplayPath::Recorded,
+        record: r.record,
+        waits: 0,
+        batches: 0,
+    })
+}
+
+/// `--replay on` の集計。
+#[derive(Default)]
+struct ReplayAgg {
+    applied: usize,
+    eager: usize,
+    waits: Option<(usize, usize)>,
+    batches: Option<(usize, usize)>,
+    records: BTreeMap<String, u64>,
+    counters: __ReplayCounters,
+}
+
+fn widen(r: &mut Option<(usize, usize)>, v: usize) {
+    *r = Some(r.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+}
+
+fn rec_key(o: __RecordOutcome) -> String {
+    match o {
+        __RecordOutcome::Accepted => "accepted".into(),
+        __RecordOutcome::Imported => "imported".into(),
+        __RecordOutcome::Rejected(w) => format!("rejected_{w}"),
+    }
+}
+
+impl ReplayAgg {
+    fn add_record(&mut self, o: Option<__RecordOutcome>) {
+        if let Some(o) = o {
+            *self.records.entry(rec_key(o)).or_insert(0) += 1;
+        }
+    }
+    /// 計測区間の step を数える。
+    fn add_measured(&mut self, o: &ReplayStepOut) {
+        match o.path {
+            ReplayPath::Replayed => {
+                self.applied += 1;
+                widen(&mut self.waits, o.waits);
+                widen(&mut self.batches, o.batches);
+            }
+            ReplayPath::Recorded => self.eager += 1,
+        }
+    }
+}
+
+fn kv_json<K: std::fmt::Display>(it: impl Iterator<Item = (K, u64)>) -> String {
+    let p: Vec<String> = it.map(|(k, v)| format!("\"{k}\":{v}")).collect();
+    format!("{{{}}}", p.join(","))
+}
+
+/// `step` 行へ足すキー（先頭にカンマ）。off（`None`）は空文字で出力を変えない。
+fn replay_json(a: Option<&ReplayAgg>) -> String {
+    let Some(a) = a else {
+        return String::new();
+    };
+    let (w, b) = (a.waits.unwrap_or((0, 0)), a.batches.unwrap_or((0, 0)));
+    let c = &a.counters;
+    format!(
+        ",\"replay\":\"on\",\"replay_applied_steps\":{},\"replay_eager_steps\":{},\"replay_waits_per_step_min\":{},\"replay_waits_per_step_max\":{},\"replay_batches_per_step_min\":{},\"replay_batches_per_step_max\":{},\"replay_steps_diverged\":{},\"replay_plans\":{},\"replay_shadows_matched\":{},\"replay_shadows_mismatched\":{},\"replay_fallbacks\":{},\"replay_record\":{}",
+        a.applied,
+        a.eager,
+        w.0,
+        w.1,
+        b.0,
+        b.1,
+        c.steps_diverged,
+        c.plans,
+        c.shadows_matched,
+        c.shadows_mismatched,
+        kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
+        kv_json(a.records.iter().map(|(k, v)| (k.as_str(), *v))),
+    )
+}
+
+/// `--verify-replay` の 1 step ぶん。
+struct ReplayVerifyStep {
+    path: ReplayPath,
+    why: Option<&'static str>,
+    record: Option<__RecordOutcome>,
+    waits: usize,
+    batches: usize,
+    loss_equal: bool,
+    grad_mismatch: Vec<usize>,
+    param_mismatch: Vec<usize>,
+    opt_mismatch: usize,
+    max_abs: f64,
+    max_ulp: u64,
+    finite: bool,
+    /// 比較側が融合入口を一度も通らなかった（純 eager だった）。
+    eager_pure: bool,
+}
+impl ReplayVerifyStep {
+    fn mismatches(&self) -> usize {
+        usize::from(!self.loss_equal)
+            + self.grad_mismatch.iter().sum::<usize>()
+            + self.param_mismatch.iter().sum::<usize>()
+            + self.opt_mismatch
+    }
+}
+
+struct ReplayVerifyReport {
+    steps: Vec<ReplayVerifyStep>,
+    counters: __ReplayCounters,
+}
+impl ReplayVerifyReport {
+    fn mismatches(&self) -> usize {
+        self.steps.iter().map(ReplayVerifyStep::mismatches).sum()
+    }
+    /// 合格の述語。eager だけで走った場合や、待ちが 2 回でない場合は偽（fail-closed）。
+    fn pass(&self) -> bool {
+        // 先頭は記録なので、再生を 1 回以上含むには 2 step 以上が要る。
+        let Some(first) = self.steps.first().filter(|_| self.steps.len() >= 2) else {
+            return false;
+        };
+        let c = &self.counters;
+        let fb_ok = c.fallbacks.len() == 1 && c.fallbacks[0] == ("state_not_imported", 1);
+        let replayed_ok = self
+            .steps
+            .iter()
+            .skip(1)
+            .all(|s| s.path == ReplayPath::Replayed && s.waits == 2 && s.batches == 2);
+        self.mismatches() == 0
+            && self.steps.iter().all(|s| s.finite && s.eager_pure)
+            && first.path == ReplayPath::Recorded
+            && first.record == Some(__RecordOutcome::Accepted)
+            && replayed_ok
+            && self.steps.iter().any(|s| s.path == ReplayPath::Replayed)
+            && c.shadows_mismatched == 0
+            && c.steps_diverged == 0
+            && fb_ok
+    }
+}
+
+/// N step、再生側と純 eager を同じシード・バッチで回して `to_bits` で照合し、JSONL を書く。
+/// 再生側は毎 step export → import して host の値を取り出す。
+fn run_verify_replay_core(
+    mk_tape: &dyn Fn() -> Result<Tape, Err>,
+    ops: Box<dyn BackendOps>,
+    n: usize,
+    t: usize,
+    device: &str,
+    channels: usize,
+    w: &mut dyn Write,
+) -> Result<ReplayVerifyReport, Err> {
+    let mut rt = ReplayRt {
+        tr: __ReplayTrainer::new(),
+        ops,
+        host_stale: false,
+    };
+    let mut pr = init_params(42, channels)?;
+    zero_row0(&mut pr[0])?;
+    let mut pe = pr.clone();
+    let (mut opt_r, mut opt_e) = (make_opt()?, make_opt()?);
+    let mut rng = Rng(99);
+    let head = format!(
+        "\"device\":\"{device}\",\"seq_len\":{t},\"mask_mode\":\"add\",\"fused_pool\":\"public\",\"mode\":\"verify_replay\"{}",
+        channels_json(channels)
+    );
+    let cfg = StepCfg {
+        t,
+        prof_on: false,
+        bd_on: false,
+        mask_mode: MaskMode::Add,
+        fused_pool: FusedPool::Public,
+        capture: true,
+    };
+    let mut steps = Vec::with_capacity(n);
+    for s in 0..n {
+        let seed = VERIFY_SEED_BASE + s as u64;
+        let start = rng.clone();
+        let batch = make_batch(&mut rng, t, MaskForm::Valid)?;
+        // 再生側。
+        fandhe_ai::manual_seed(seed);
+        let step = rt.tr.step(
+            &*rt.ops,
+            &__ReplayStepInput {
+                ids: &batch.ids,
+                masks: __ReplayMasks::Valid(batch.valid.as_ref()),
+                targets: &batch.targets,
+                lr: LR,
+                weight_decay: WD,
+            },
+        )?;
+        let (path, why, record, loss_r, grads_r, waits, batches);
+        if let __ReplayStep::Applied { loss } = step {
+            let c = rt.tr.counters();
+            (waits, batches) = (c.waits_last_step, c.batches_last_step);
+            loss_r = loss;
+            grads_r = rt.tr.last_grads(&*rt.ops)?;
+            pr = rt.tr.export(&*rt.ops, &mut opt_r)?;
+            rt.tr.import(&*rt.ops, &opt_r, &pr)?;
+            (path, why, record) = (ReplayPath::Replayed, None, None);
+        } else {
+            let w = match step {
+                __ReplayStep::Unsupported(w) => w,
+                _ => "diverged",
+            };
+            if replay_fallback_needs_export(&step).is_some() {
+                pr = rt.tr.export(&*rt.ops, &mut opt_r)?;
+            }
+            fandhe_ai::manual_seed(seed);
+            let mut rr = start.clone();
+            let r = train_step(
+                mk_tape,
+                &mut pr,
+                &mut opt_r,
+                &mut rr,
+                cfg,
+                Some(RecordHook {
+                    tr: &mut rt.tr,
+                    ops: &*rt.ops,
+                }),
+            )?;
+            loss_r = r.loss;
+            grads_r = r.grads.ok_or("grads なし")?;
+            (path, why, record) = (ReplayPath::Recorded, Some(w), r.record);
+            (waits, batches) = (0, 0);
+        }
+        // 純 eager。
+        fandhe_ai::manual_seed(seed);
+        let mut re_rng = start.clone();
+        // 比較側は融合入口を使わない純 eager（`fused_pool: Off`）で、統計で通っていないことも確かめる。
+        let _ = __conv_pool_fused_stats_take();
+        let cfg_e = StepCfg {
+            fused_pool: FusedPool::Off,
+            ..cfg
+        };
+        let re = train_step(mk_tape, &mut pe, &mut opt_e, &mut re_rng, cfg_e, None)?;
+        let es = __conv_pool_fused_stats_take();
+        let eager_pure = es.fwd_fused == 0
+            && es.fwd_eager.is_empty()
+            && es.bwd_sparse_backend == 0
+            && es.bwd_sparse_ref == 0
+            && es.bwd_dense.is_empty();
+
+        let (grad_mm, a1, u1) = compare_sets(&grads_r, re.grads.as_deref().ok_or("grads なし")?)?;
+        let (par_mm, a2, u2) = compare_sets(&pr, &pe)?;
+        let (want, got) = (opt_e.state_dict()?, opt_r.state_dict()?);
+        let (mut opt_mm, mut a3, mut u3) = (0usize, 0f64, 0u64);
+        if want.len() != got.len() {
+            opt_mm += want.len().max(got.len());
+        }
+        for (k, v) in &want {
+            match got.get(k) {
+                Some(g) => {
+                    let d = bits_diff(g, v)?;
+                    opt_mm += d.mismatched;
+                    a3 = a3.max(d.max_abs);
+                    u3 = u3.max(d.max_ulp);
+                }
+                None => opt_mm += 1,
+            }
+        }
+        let finite = loss_r.is_finite()
+            && re.loss.is_finite()
+            && pr.iter().chain(&pe).all(tensor_finite)
+            && grads_r.iter().all(tensor_finite);
+        let st = ReplayVerifyStep {
+            path,
+            why,
+            record,
+            waits,
+            batches,
+            loss_equal: loss_r.to_bits() == re.loss.to_bits(),
+            grad_mismatch: grad_mm,
+            param_mismatch: par_mm,
+            opt_mismatch: opt_mm,
+            max_abs: a1.max(a2).max(a3),
+            max_ulp: u1.max(u2).max(u3),
+            finite,
+            eager_pure,
+        };
+        writeln!(
+            w,
+            "{{\"kind\":\"verify_replay_step\",{head},\"step\":{s},\"seed\":{seed},\"path\":\"{}\",\"why\":{},\"record\":{},\"waits\":{},\"batches\":{},\"loss_replay_bits\":\"{:08x}\",\"loss_eager_bits\":\"{:08x}\",\"loss_bits_equal\":{},\"grad_mismatch\":{},\"param_mismatch\":{},\"opt_mismatch\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"eager_pure\":{}}}",
+            if st.path == ReplayPath::Replayed {
+                "replayed"
+            } else {
+                "recorded"
+            },
+            st.why.map_or("null".to_string(), |x| format!("\"{x}\"")),
+            st.record
+                .map_or("null".to_string(), |r| format!("\"{}\"", rec_key(r))),
+            st.waits,
+            st.batches,
+            loss_r.to_bits(),
+            re.loss.to_bits(),
+            st.loss_equal,
+            usize_arr(&st.grad_mismatch),
+            usize_arr(&st.param_mismatch),
+            st.opt_mismatch,
+            json_f64(st.max_abs),
+            st.max_ulp,
+            st.eager_pure,
+        )?;
+        steps.push(st);
+    }
+    let rep = ReplayVerifyReport {
+        steps,
+        counters: rt.tr.counters(),
+    };
+    let c = &rep.counters;
+    writeln!(
+        w,
+        "{{\"kind\":\"verify_replay\",{head},\"steps\":{n},\"mismatch_elems\":{},\"replayed_steps\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"all_finite\":{},\"replay_steps_diverged\":{},\"replay_shadows_matched\":{},\"replay_shadows_mismatched\":{},\"replay_plans\":{},\"replay_fallbacks\":{},\"pass\":{}}}",
+        rep.mismatches(),
+        rep.steps
+            .iter()
+            .filter(|s| s.path == ReplayPath::Replayed)
+            .count(),
+        json_f64(rep.steps.iter().fold(0.0, |m, s| f64::max(m, s.max_abs))),
+        rep.steps.iter().map(|s| s.max_ulp).max().unwrap_or(0),
+        rep.steps.iter().all(|s| s.finite),
+        c.steps_diverged,
+        c.shadows_matched,
+        c.shadows_mismatched,
+        c.plans,
+        kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
+        rep.pass(),
+    )?;
+    w.flush()?;
+    Ok(rep)
+}
+
+fn tensor_finite(t: &Tensor<f32>) -> bool {
+    t.as_slice()
+        .is_some_and(|s| s.iter().all(|x| x.is_finite()))
+}
+
+fn run_verify_replay(
+    args: &Args,
+    n: usize,
+    mk_tape: &dyn Fn() -> Result<Tape, Err>,
+) -> Result<(), Err> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&args.out)?);
+    let ops = make_replay_ops(&args.device)?;
+    let rep = run_verify_replay_core(
+        mk_tape,
+        ops,
+        n,
+        args.seq_len,
+        &args.device,
+        args.channels,
+        &mut out,
+    )?;
+    drop(out);
+    if !rep.pass() {
+        return Err(format!(
+            "--verify-replay 不合格（to_bits 不一致 {} 件・再生 {}/{} step）",
+            rep.mismatches(),
+            rep.steps
+                .iter()
+                .filter(|s| s.path == ReplayPath::Replayed)
+                .count(),
+            n.saturating_sub(1)
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Err> {
     let args = parse_args()?;
     let mk_tape = make_tape_fn(&args.device)?;
+    if let Some(n) = args.verify_replay {
+        return run_verify_replay(&args, n, &*mk_tape);
+    }
     if let Some(n) = args.verify_fused {
         return run_verify(&args, n, &*mk_tape);
     }
     let mut out = std::fs::File::create(&args.out)?;
-    fandhe_ai::manual_seed(1234);
     if args.layer == "b" {
+        fandhe_ai::manual_seed(1234);
         return layer_b(
             &*mk_tape,
             args.seq_len,
@@ -1187,6 +1760,20 @@ fn main() -> Result<(), Err> {
             args.channels,
         );
     }
+    run_train_core(&*mk_tape, &args, &mut out, args.replay)?;
+    Ok(())
+}
+
+/// 層 0・a・d の計測ループ。最終の params と step ごとの loss を返す。
+/// `per_step_seed` は各 step の前にグローバル dropout RNG を step 別シードへ設定する
+/// （`--replay on` は再生試行の消費を戻せないため常にこちら。off の既定経路は従来どおり 1 回だけ設定する）。
+fn run_train_core(
+    mk_tape: &dyn Fn() -> Result<Tape, Err>,
+    args: &Args,
+    out: &mut dyn Write,
+    per_step_seed: bool,
+) -> Result<(Vec<Tensor<f32>>, Vec<f32>), Err> {
+    fandhe_ai::manual_seed(1234);
     let prof_on = args.layer == "a";
     let bd_on = args.layer == "d";
     let mut bd_steps: Vec<BdStep> = Vec::new();
@@ -1199,21 +1786,44 @@ fn main() -> Result<(), Err> {
     let mut times = Vec::new();
     let mut sec_tot: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
     let mut losses = Vec::new();
-    for s in 0..args.warmup + args.steps {
-        let r = train_step(
-            &*mk_tape,
-            &mut params,
-            &mut opt,
-            &mut rng,
-            StepCfg {
-                t: args.seq_len,
-                prof_on,
-                bd_on,
-                mask_mode: args.mask_mode,
-                fused_pool: args.fused_pool,
-                capture: false,
+    let mut replay = if args.replay {
+        Some((
+            ReplayRt {
+                tr: __ReplayTrainer::new(),
+                ops: make_replay_ops(&args.device)?,
+                host_stale: false,
             },
-        )?;
+            ReplayAgg::default(),
+        ))
+    } else {
+        None
+    };
+    for s in 0..args.warmup + args.steps {
+        let cfg = StepCfg {
+            t: args.seq_len,
+            prof_on,
+            bd_on,
+            mask_mode: args.mask_mode,
+            fused_pool: args.fused_pool,
+            capture: false,
+        };
+        if let Some((rt, agg)) = replay.as_mut() {
+            let seed = VERIFY_SEED_BASE + s as u64;
+            let r = replay_train_step(mk_tape, rt, &mut params, &mut opt, &mut rng, cfg, seed)?;
+            let stats = __conv_pool_fused_stats_take();
+            losses.push(r.loss);
+            agg.add_record(r.record);
+            if s >= args.warmup {
+                fused.add(&stats);
+                agg.add_measured(&r);
+                times.push(r.step_us);
+            }
+            continue;
+        }
+        if per_step_seed {
+            fandhe_ai::manual_seed(VERIFY_SEED_BASE + s as u64);
+        }
+        let r = train_step(mk_tape, &mut params, &mut opt, &mut rng, cfg, None)?;
         let stats = __conv_pool_fused_stats_take();
         losses.push(r.loss);
         if s >= args.warmup {
@@ -1227,6 +1837,17 @@ fn main() -> Result<(), Err> {
             }
         }
     }
+    // 計時の外: 常駐状態を host へ戻してから padding 行を判定する。
+    if let Some((rt, _)) = replay.as_mut()
+        && rt.host_stale
+    {
+        params = rt.tr.export(&*rt.ops, &mut opt)?;
+        rt.host_stale = false;
+    }
+    let replay_agg = replay.map(|(rt, mut agg)| {
+        agg.counters = rt.tr.counters();
+        agg
+    });
     let pad_ok = params[0].as_slice().ok_or("emb 非 contiguous")?[..EMB]
         .iter()
         .all(|x| *x == 0.0);
@@ -1244,7 +1865,7 @@ fn main() -> Result<(), Err> {
     let sec_json = sec_json.trim_end_matches(',');
     writeln!(
         out,
-        "{{\"kind\":\"step\",\"layer\":\"{}\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{},\"step_us_median\":{:.1},\"step_us_q1\":{:.1},\"step_us_q3\":{:.1},\"sections_us_median\":{{{}}},\"sum_of_sections_us\":{:.1},\"loss_first\":{},\"loss_last\":{},\"all_finite\":{},\"pad_row_zero\":{},\"mask_mode\":\"{}\"{}{}}}",
+        "{{\"kind\":\"step\",\"layer\":\"{}\",\"device\":\"{}\",\"seq_len\":{},\"steps\":{},\"step_us_median\":{:.1},\"step_us_q1\":{:.1},\"step_us_q3\":{:.1},\"sections_us_median\":{{{}}},\"sum_of_sections_us\":{:.1},\"loss_first\":{},\"loss_last\":{},\"all_finite\":{},\"pad_row_zero\":{},\"mask_mode\":\"{}\"{}{}{}}}",
         args.layer,
         args.device,
         args.seq_len,
@@ -1260,12 +1881,13 @@ fn main() -> Result<(), Err> {
         pad_ok,
         args.mask_mode.as_str(),
         fused.json(args.fused_pool),
-        channels_json(args.channels)
+        channels_json(args.channels),
+        replay_json(replay_agg.as_ref())
     )?;
     if bd_on {
-        emit_bd(&mut out, &args, &bd_steps, pct(&sorted, 0.5))?;
+        emit_bd(out, args, &bd_steps, pct(&sorted, 0.5))?;
     }
-    Ok(())
+    Ok((params, losses))
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -1435,7 +2057,7 @@ mod tests {
             capture: false,
         };
         let mk: &dyn Fn() -> Result<Tape, Err> = &|| Ok(fandhe_ai::tape());
-        train_step(mk, &mut params, &mut opt, &mut rng, cfg)
+        train_step(mk, &mut params, &mut opt, &mut rng, cfg, None)
             .unwrap()
             .loss
     }
@@ -1564,7 +2186,7 @@ mod tests {
                 capture: false,
             };
             let mk: &dyn Fn() -> Result<Tape, Err> = &|| Ok(fandhe_ai::tape());
-            train_step(mk, &mut params, &mut opt, &mut rng, cfg)
+            train_step(mk, &mut params, &mut opt, &mut rng, cfg, None)
                 .unwrap()
                 .loss
         };
@@ -1633,6 +2255,212 @@ mod tests {
             __conv_pool_fused_stats_take(),
             ConvPoolFusedStats::default()
         );
+    }
+
+    const REPLAY_BASE: [&str; 10] = [
+        "--fused-pool",
+        "public",
+        "--replay",
+        "on",
+        "--seq-len",
+        "13",
+        "--channels",
+        "16",
+        "--out",
+        "x",
+    ];
+
+    fn replay_args(extra: &[&str]) -> Args {
+        let mut v: Vec<&str> = REPLAY_BASE.to_vec();
+        v.extend_from_slice(extra);
+        args(&v).unwrap()
+    }
+
+    #[test]
+    fn parse_args_validates_replay_flags() {
+        let d = args(&["--out", "x"]).unwrap();
+        assert!(!d.replay && d.verify_replay.is_none());
+        assert!(replay_args(&[]).replay);
+        let v = replay_args(&["--verify-replay", "3"]);
+        assert!(v.replay && v.verify_replay == Some(3));
+        assert!(!args(&["--replay", "off", "--out", "x"]).unwrap().replay);
+        for bad in [
+            &["--replay", "maybe", "--out", "x"][..],
+            &["--replay", "on", "--out", "x"],
+            &["--replay", "on", "--fused-pool", "on", "--out", "x"],
+            &["--replay", "on", "--fused-pool", "off", "--out", "x"],
+            &[
+                "--verify-replay",
+                "3",
+                "--fused-pool",
+                "public",
+                "--out",
+                "x",
+            ],
+            &[
+                "--verify-replay",
+                "1",
+                "--replay",
+                "on",
+                "--fused-pool",
+                "public",
+                "--out",
+                "x",
+            ],
+            &[
+                "--verify-replay",
+                "abc",
+                "--replay",
+                "on",
+                "--fused-pool",
+                "public",
+                "--out",
+                "x",
+            ],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+        for extra in [
+            &["--layer", "a"][..],
+            &["--layer", "b"],
+            &["--layer", "d"],
+            &["--device", "cuda"],
+            &["--mask-mode", "fill"],
+            &["--verify-fused", "3"],
+        ] {
+            let mut v: Vec<&str> = REPLAY_BASE.to_vec();
+            v.extend_from_slice(extra);
+            assert!(args(&v).is_err(), "{extra:?}");
+        }
+    }
+
+    fn core_args(replay: bool) -> Args {
+        let mut v = vec![
+            "--fused-pool",
+            "public",
+            "--seq-len",
+            "13",
+            "--channels",
+            "16",
+        ];
+        v.extend_from_slice(&["--steps", "4", "--warmup", "0", "--out", "x"]);
+        if replay {
+            v.extend_from_slice(&["--replay", "on"]);
+        }
+        args(&v).unwrap()
+    }
+
+    #[test]
+    fn replay_off_output_has_no_replay_keys() {
+        let _g = lock();
+        let mk = cpu_tape();
+        let mut buf = Vec::new();
+        run_train_core(&mk, &core_args(false), &mut buf, false).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("\"kind\":\"step\"") && !text.contains("replay"));
+        assert_eq!(replay_json(None), "");
+    }
+
+    #[test]
+    fn replay_on_matches_off_cpu() {
+        let _g = lock();
+        let mk = cpu_tape();
+        let (p_off, l_off) =
+            run_train_core(&mk, &core_args(false), &mut std::io::sink(), true).unwrap();
+        let mut buf = Vec::new();
+        let (p_on, l_on) = run_train_core(&mk, &core_args(true), &mut buf, true).unwrap();
+        let bits = |l: &[f32]| l.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&l_off), bits(&l_on));
+        for (a, b) in p_off.iter().zip(&p_on) {
+            assert_eq!(bits_diff(a, b).unwrap().mismatched, 0);
+        }
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("\"replay\":\"on\""), "{text}");
+        assert!(text.contains("\"replay_applied_steps\":3,\"replay_eager_steps\":1"));
+        assert!(text.contains("\"replay_waits_per_step_min\":2,\"replay_waits_per_step_max\":2"));
+        assert!(text.contains("\"replay_fallbacks\":{\"state_not_imported\":1}"));
+    }
+
+    #[test]
+    fn verify_replay_bits_equal_cpu() {
+        let _g = lock();
+        let mk = cpu_tape();
+        let mut buf = Vec::new();
+        let ops = make_replay_ops("cpu").unwrap();
+        let rep = run_verify_replay_core(&mk, ops, 3, 13, "cpu", 16, &mut buf).unwrap();
+        assert_eq!(rep.mismatches(), 0);
+        assert!(rep.pass());
+        let replayed = rep.steps.iter().filter(|s| s.path == ReplayPath::Replayed);
+        assert_eq!(replayed.count(), 2);
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("\"kind\":\"verify_replay\"") && text.contains("\"pass\":true"));
+    }
+
+    fn vstep(path: ReplayPath, waits: usize) -> ReplayVerifyStep {
+        let first = path == ReplayPath::Recorded;
+        ReplayVerifyStep {
+            path,
+            why: None,
+            record: first.then_some(__RecordOutcome::Accepted),
+            waits,
+            batches: waits,
+            loss_equal: true,
+            grad_mismatch: vec![0],
+            param_mismatch: vec![0],
+            opt_mismatch: 0,
+            max_abs: 0.0,
+            max_ulp: 0,
+            finite: true,
+            eager_pure: true,
+        }
+    }
+
+    fn good_report() -> ReplayVerifyReport {
+        ReplayVerifyReport {
+            steps: vec![
+                vstep(ReplayPath::Recorded, 0),
+                vstep(ReplayPath::Replayed, 2),
+            ],
+            counters: __ReplayCounters {
+                fallbacks: vec![("state_not_imported", 1)],
+                ..__ReplayCounters::default()
+            },
+        }
+    }
+
+    #[test]
+    fn verify_replay_pass_predicate() {
+        assert!(good_report().pass());
+        let mut r = good_report();
+        r.steps[1].waits = 3;
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.steps[1] = vstep(ReplayPath::Recorded, 0);
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.steps[1].loss_equal = false;
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.counters.shadows_mismatched = 1;
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.counters.steps_diverged = 1;
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.steps[1].finite = false;
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.steps[1].eager_pure = false;
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.steps.truncate(1);
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.steps[0].record = Some(__RecordOutcome::Rejected("backend"));
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.counters.fallbacks.clear();
+        assert!(!r.pass());
     }
 
     #[test]
