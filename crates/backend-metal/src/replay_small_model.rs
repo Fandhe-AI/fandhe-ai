@@ -314,6 +314,10 @@ pub fn plan_gemm_nn_pad(
             "gemm_nn_auto_tracked: zero-sized dimension cannot be written without a wait".into(),
         ));
     }
+    // pad8 の切り上げ乗算が overflow しないよう、先に各次元の u32 収容を確かめる。
+    for (what, v) in [("m", m), ("n", n), ("k", k)] {
+        to_u32(what, v)?;
+    }
     mul(m, k)?;
     mul(k, n)?;
     mul(m, n)?;
@@ -496,6 +500,21 @@ pub fn pad_copy_model(l: &PadCopyLaunch, src: &[u32], out: &mut [u32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_gemm_nn_pad_rejects_huge_dims_without_overflow() {
+        for (m, n, k) in [
+            (usize::MAX, 1, 1),
+            (1, usize::MAX, 1),
+            (1, 1, usize::MAX),
+            (u32::MAX as usize, 1, 1),
+        ] {
+            assert!(matches!(
+                plan_gemm_nn_pad(m, n, k, 0, 0),
+                Err(BackendError::Unsupported(_))
+            ));
+        }
+    }
     use crate::pad::{pad_matrix, unpad_matrix};
     use fandhe_ai_tensor_core::replay_ref::{
         concat_dropout_ref, split_dropout_backward_ref, transpose_copy_ref,

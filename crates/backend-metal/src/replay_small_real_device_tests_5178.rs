@@ -35,6 +35,13 @@ fn values(n: usize, seed: usize) -> Vec<f32> {
         .collect()
 }
 
+/// 決定的な有限値のみ（GEMM の bit 一致用。NaN・inf の伝播は別ケースで確かめる）。
+fn finite_values(n: usize, seed: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| ((i * 31 + seed) % 101) as f32 * 0.173 - 8.0)
+        .collect()
+}
+
 fn up(ops: &MetalBackendOps, data: Vec<f32>, shape: &[usize]) -> DeviceBuffer<f32> {
     let mem = ops.memory_ops().expect("memory_ops");
     mem.upload(&Tensor::new(data, shape).unwrap())
@@ -201,8 +208,8 @@ fn gemm_nn_auto_tracked_matches_eager_route_and_bits() {
         (128, 64, 4096, 0, 0),
         (64, 64, 2048, 0, 0),
     ] {
-        let a = values(a_off + m * k, m + k);
-        let b = values(k * n, n + k);
+        let a = finite_values(a_off + m * k, m + k);
+        let b = finite_values(k * n, n + k);
         let a_buf = up(&ops, a.clone(), &[a_off + m * k]);
         let b_buf = up(&ops, b.clone(), &[k * n]);
         let (a_shape, b_shape) = ([m, k], [k, n]);
@@ -246,8 +253,8 @@ fn gemm_nn_auto_tracked_does_not_wait_and_rejects_bad_ranges() {
     let _gpu = crate::test_gpu_lock::exclusive();
     let ops = MetalBackendOps::new();
     let (m, n, k) = (53usize, 9usize, 384usize);
-    let a_buf = up(&ops, values(m * k, 1), &[m, k]);
-    let b_buf = up(&ops, values(k * n, 2), &[k, n]);
+    let a_buf = up(&ops, finite_values(m * k, 1), &[m, k]);
+    let b_buf = up(&ops, finite_values(k * n, 2), &[k, n]);
     let (a_shape, b_shape) = ([m, k], [k, n]);
     let av = DeviceBufferView::new(&a_buf, 0, &a_shape).unwrap();
     let bv = DeviceBufferView::new(&b_buf, 0, &b_shape).unwrap();
