@@ -128,14 +128,17 @@ pub(crate) struct PendingAdamW {
 }
 
 impl PendingAdamW {
+    #[allow(dead_code, reason = "Metal の encode-only 結線が読む")]
     pub(crate) fn config(&self) -> &AdamStepConfig {
         &self.config
     }
 
+    #[allow(dead_code, reason = "Metal の encode-only 結線が読む")]
     pub(crate) fn segments(&self) -> &[AdamStepSegment] {
         &self.segments
     }
 
+    #[allow(dead_code, reason = "Metal の encode-only 結線が読む")]
     pub(crate) fn next(&self) -> AdamWScalars {
         self.next
     }
@@ -259,6 +262,7 @@ impl ResidentState {
         self.generation
     }
 
+    #[cfg(test)]
     pub(crate) fn scalars(&self) -> AdamWScalars {
         self.scalars
     }
@@ -295,6 +299,14 @@ impl ResidentState {
 
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned.get()
+    }
+
+    /// 計画のデバイス・世代・optimizer 構成・params の並びがこの状態と一致するか。
+    pub(crate) fn accepts_plan(&self, plan: &ReplayPlan) -> bool {
+        plan.key.device == self.device
+            && plan.key.device_generation == self.generation
+            && plan.key.optimizer == self.key
+            && ParamLayout::from_plan(plan).is_ok_and(|l| l == self.layout)
     }
 
     /// 平坦バッファ上の `i` 番目の params の先頭位置。範囲外は `None`。
@@ -874,6 +886,7 @@ impl PlanBuffers {
             .ok_or_else(|| invalid("replay state: slot has no buffer".to_string()))
     }
 
+    #[cfg(test)]
     pub(crate) fn get<'a>(
         &'a self,
         state: &'a ResidentState,
@@ -890,6 +903,7 @@ impl PlanBuffers {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn get_mut<'a>(
         &'a mut self,
         state: &'a mut ResidentState,

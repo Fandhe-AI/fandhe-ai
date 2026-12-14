@@ -1,0 +1,134 @@
+//! 形ごとの計画・影の突き合わせの単体テスト（合成 `BackendOps`）。bit 一致の正例は backend-cpu のテストが持つ。
+
+use fandhe_ai_tensor_core::Tensor;
+
+use super::diag::__ReplayTrainer;
+use super::run::{MaskInput, PostUpdate, StepInput};
+use super::run_tests::ReplayTestOps;
+use super::set::{RecordInput, RecordOutcome, ReplaySet, SetStep};
+use super::tests::{Cfg, adamw, build, tape_of};
+use crate::tape::{NodeId, Tape};
+
+struct Inputs {
+    tape: Tape,
+    params: Vec<NodeId>,
+    loss: NodeId,
+    ids: Tensor<i32>,
+    masks: Vec<Tensor<f32>>,
+    targets: Tensor<i32>,
+    zero_grads: Vec<Tensor<f32>>,
+    host_params: Vec<Tensor<f32>>,
+}
+
+fn inputs() -> Inputs {
+    let c = Cfg::default();
+    let tape = tape_of(c.mode);
+    let (params, loss) = build(&tape, &c);
+    let (host_params, masks) = {
+        let nodes = tape.nodes.borrow();
+        let hp: Vec<Tensor<f32>> = params
+            .iter()
+            .map(|id| nodes[id.0].value.get().expect("param").clone())
+            .collect();
+        let ms = nodes
+            .iter()
+            .filter(|n| matches!(n.op, crate::tape::Op::Leaf) && !n.requires_grad)
+            .map(|n| n.value.get().expect("mask").clone())
+            .collect();
+        (hp, ms)
+    };
+    let ids: Vec<i32> = (0..c.b * c.t)
+        .map(|i| ((i * 3 + c.seed) % c.vocab) as i32)
+        .collect();
+    let targets: Vec<i32> = (0..c.b).map(|i| (i % c.classes) as i32).collect();
+    let zero_grads = host_params
+        .iter()
+        .map(|p| Tensor::new(vec![0.0; p.shape().iter().product()], p.shape()).unwrap())
+        .collect();
+    Inputs {
+        tape,
+        params,
+        loss,
+        ids: Tensor::new(ids, &[c.b, c.t]).unwrap(),
+        masks,
+        targets: Tensor::new(targets, &[c.b]).unwrap(),
+        zero_grads,
+        host_params,
+    }
+}
+
+impl Inputs {
+    fn step_input(&self) -> StepInput<'_> {
+        StepInput {
+            ids: &self.ids,
+            masks: MaskInput::Additive(&self.masks),
+            targets: &self.targets,
+            lr: 1e-2,
+            weight_decay: 0.01,
+        }
+    }
+
+    fn record<'a>(&'a self, opt: &'a crate::nn::optim::AdamW) -> RecordInput<'a> {
+        RecordInput {
+            tape: &self.tape,
+            params: &self.params,
+            loss: self.loss,
+            dropout_p: Some(Cfg::default().p),
+            // 影の値とは一致しない eager の値（1 ビットでも違えば拒否される）。
+            eager_loss: 0.0,
+            eager_grads: &self.zero_grads,
+            post_params: &self.host_params,
+            opt,
+            input: self.step_input(),
+            post: PostUpdate::default(),
+        }
+    }
+}
+
+#[test]
+fn zero_plans_is_rejected() {
+    assert!(ReplaySet::new(0).is_err());
+    assert!(__ReplayTrainer::with_max_plans(0).is_err());
+    assert!(__ReplayTrainer::with_max_plans(1).is_ok());
+}
+
+#[test]
+fn a_step_without_a_state_writes_nothing() {
+    let ops = ReplayTestOps::new();
+    let i = inputs();
+    let mut set = ReplaySet::new(4).unwrap();
+    let step = set.step(&ops, &i.step_input()).unwrap();
+    assert_eq!(step, SetStep::Unsupported("state_not_imported"));
+    assert_eq!((ops.part_calls(), ops.sync_calls.get()), (0, 0));
+    let _ = set.step(&ops, &i.step_input());
+    let c = set.counters();
+    assert_eq!(c.fallbacks, vec![("state_not_imported", 2)]);
+}
+
+#[test]
+fn a_mismatching_shadow_is_rejected_without_adamw() {
+    let ops = ReplayTestOps::new();
+    let i = inputs();
+    let opt = adamw(true, 1e-2, 0.01);
+    let mut set = ReplaySet::new(4).unwrap();
+    let out = set.try_record(&ops, &i.record(&opt)).unwrap();
+    assert_eq!(out, RecordOutcome::Rejected("shadow_mismatch"));
+
+    let c = set.counters();
+    assert_eq!(
+        (c.plans, c.shadows_matched, c.shadows_mismatched),
+        (0, 0, 1)
+    );
+    assert_eq!(c.fallbacks, vec![("shadow_mismatch", 1)]);
+    // 影は逆伝播までで、AdamW も後処理も流さない。待ちは step の計数に入れない。
+    let calls = ops.calls.borrow();
+    assert!(!calls.contains(&"adam") && !calls.contains(&"fill_rows"));
+    assert_eq!((c.waits_total, ops.sync_calls.get()), (0, 2));
+    drop(calls);
+
+    // 同じ形の再記録は、影を流さずに拒否する。
+    let parts = ops.part_calls();
+    let out = set.try_record(&ops, &i.record(&opt)).unwrap();
+    assert_eq!(out, RecordOutcome::Rejected("shadow_mismatch_cached"));
+    assert_eq!(ops.part_calls(), parts);
+}

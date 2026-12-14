@@ -5,14 +5,18 @@
 //! - 計画は `!Send`（後続で `DeviceBuffer` を持つ。`unsafe impl Send` は足さない）。
 //!
 //! 常駐状態（params・m・v・grads・AdamW のスカラー・予備・計画ごとの中間値）は `state`。
-//! 再生ループは `run`。範囲外: 影の突き合わせ（#5176）・下ろし方 B（#5186）。
+//! 再生ループは `run`、形ごとの計画と影の突き合わせは `set`、診断入口は `diag`。範囲外: 下ろし方 B（#5186）。
 //! 設計は `docs/metal-train-step-single-wait-design.md` §4・§6・§11.1・§12・§13。
 
+pub(crate) mod diag;
+#[cfg(test)]
+mod diag_tests;
 mod key;
 mod lower;
 mod run;
 #[cfg(test)]
 mod run_tests;
+mod set;
 mod state;
 #[cfg(test)]
 mod state_tests;

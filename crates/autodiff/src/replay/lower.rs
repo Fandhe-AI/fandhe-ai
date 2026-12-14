@@ -149,7 +149,9 @@ pub(crate) struct ReplayPlan {
     pub(crate) backward: Vec<Part>,
     pub(crate) update: Vec<Part>,
     pub(crate) buffers: Vec<BufferSlot>,
+    #[allow(dead_code, reason = "#5186 の下ろし方 B が読む")]
     pub(crate) node_value: Vec<Option<SlotId>>,
+    #[allow(dead_code, reason = "#5186 の下ろし方 B が読む")]
     pub(crate) node_grad: Vec<Option<SlotId>>,
     pub(crate) params: Vec<ParamSlot>,
     pub(crate) params_slot: SlotId,
@@ -158,6 +160,7 @@ pub(crate) struct ReplayPlan {
 }
 
 /// 受け入れ条件の入口: 作れなければ `None`。
+#[cfg(test)]
 pub(crate) fn try_build_plan(tape: &Tape, spec: &RecordSpec<'_>) -> Option<ReplayPlan> {
     build_plan(tape, spec).ok()
 }
