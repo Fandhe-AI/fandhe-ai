@@ -120,6 +120,8 @@ enum Tweak {
     None,
     FlipLossBit,
     FlipGradBit,
+    /// 記録済みの形のまま、計画の組み立てが拒否される dropout_p を渡す。
+    WrongDropout,
 }
 
 /// eager の 1 step。`rec` があれば、更新後に `try_record` を呼ぶ（Tape が生きているうちに）。
@@ -176,7 +178,7 @@ fn eager(
         let mut grads_in = eager_grads.clone();
         let mut loss_in = loss_v;
         match tweak {
-            Tweak::None => {}
+            Tweak::None | Tweak::WrongDropout => {}
             Tweak::FlipLossBit => loss_in = f32::from_bits(loss_v.to_bits() ^ 1),
             Tweak::FlipGradBit => {
                 let mut g = contig(&grads_in[0]);
@@ -193,7 +195,11 @@ fn eager(
                 __RecordArgs {
                     params: &pv,
                     loss: &loss,
-                    dropout_p: Some(P),
+                    dropout_p: Some(if tweak == Tweak::WrongDropout {
+                        P + 0.25
+                    } else {
+                        P
+                    }),
                     eager_loss: loss_in,
                     eager_grads: &grads_in,
                     post_params: &m.params,
@@ -303,6 +309,28 @@ fn a_mismatching_shadow_drops_the_plan_and_eager_continues() {
         );
         assert_eq!(tr.counters().shadows_mismatched, 1);
     }
+}
+
+#[test]
+fn a_rejected_re_record_invalidates_the_old_plan_of_that_shape() {
+    let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let ops = CpuBackendOps::new();
+    let mut m = model();
+    let mut tr = __ReplayTrainer::new();
+    let b8 = batch(8, 1);
+    let (_, out) = eager(&mut m, &b8, 7, Some((&mut tr, &ops, Tweak::None)));
+    assert_eq!(out, Some(__RecordOutcome::Accepted));
+    assert_eq!(tr.counters().plans, 1);
+
+    // 同じ入力形の再記録が組み立てで拒否されたら、旧計画を残さず eager へ戻す。
+    m.params = tr.export(&ops, &mut m.opt).unwrap();
+    let (_, out) = eager(&mut m, &b8, 8, Some((&mut tr, &ops, Tweak::WrongDropout)));
+    assert!(matches!(out, Some(__RecordOutcome::Rejected(_))), "{out:?}");
+    assert_eq!(tr.counters().plans, 0);
+    assert!(matches!(
+        tr.step(&ops, &input(&b8)).unwrap(),
+        __ReplayStep::Unsupported(_)
+    ));
 }
 
 #[test]

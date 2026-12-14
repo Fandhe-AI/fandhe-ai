@@ -301,6 +301,8 @@ impl ReplaySet {
         let plan = match build_plan(a.tape, &spec) {
             Ok(p) => p,
             Err(r) => {
+                // 再記録を拒否した形の旧計画は、変更前の演算を再生するので捨てる（eager へ戻す）。
+                self.plans.retain(|p| !p.accepts(&a.input));
                 self.import_post(ops, a);
                 return Ok(self.reject(r.as_str()));
             }
@@ -321,6 +323,7 @@ impl ReplaySet {
             });
         }
         if self.rejected.contains(&plan.key) {
+            self.plans.retain(|p| !p.accepts(&a.input));
             self.import_post(ops, a);
             return Ok(self.reject("shadow_mismatch_cached"));
         }
