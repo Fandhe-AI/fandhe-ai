@@ -6,6 +6,11 @@
 //!   `try_record` を呼ぶ（`state_not_imported` は eager のまま `try_record` でよい）。
 //! - `Diverged`: `export` → eager でやり直す → `try_record`（既知の形なので import だけ行う）。
 //!
+//! `try_record` の規約: eager の 1 step を流した直後（`Tape` が生きている間）に呼ぶ。`params`・
+//! `eager_grads`・`post_params` は同じ順・同じ長さ。`zero_rows` の param 番号は `params` の添字、
+//! 行範囲は 2 軸 param の行数内（違反は `InvalidArgument`）。RNG は eager と同じ dropout 乱数を
+//! 使った記録でなければ影が不一致になる。詳細は `docs/metal-train-step-single-wait-design.md`。
+//!
 //! Metal の実際の cb 数・dispatch 数は backend-metal の `__diagnostic_batch_counters_snapshot`
 //! で読む（`BackendOps` にメソッドは足さない）。`__ReplayCounters::parts_last_step` は encode した
 //! 部品の呼び出し数、`batches_last_step` は待ちで区切った論理的な cb の数。
@@ -33,10 +38,13 @@ pub enum __ReplayMasks<'a> {
 pub struct __ReplayStepInput<'a> {
     /// `[B, T]`。
     pub ids: &'a Tensor<i32>,
+    /// マスク入力（加算または有効）。
     pub masks: __ReplayMasks<'a>,
     /// `[B]`。
     pub targets: &'a Tensor<i32>,
+    /// 学習率。
     pub lr: f32,
+    /// weight decay。
     pub weight_decay: f32,
 }
 
@@ -59,16 +67,20 @@ impl<'a> __ReplayStepInput<'a> {
 pub struct __RecordArgs<'a, 't> {
     /// optimizer の順に並べた学習対象の葉。
     pub params: &'a [&'a Var<'t>],
+    /// loss の変数。
     pub loss: &'a Var<'t>,
+    /// dropout 確率（なければ `None`）。
     pub dropout_p: Option<f32>,
+    /// eager の loss。
     pub eager_loss: f32,
+    /// eager の勾配（`params` の順・同じ長さ）。
     pub eager_grads: &'a [Tensor<f32>],
-    /// eager が更新した後の params。
+    /// eager が更新した後の params（`params` の順・同じ長さ）。
     pub post_params: &'a [Tensor<f32>],
     /// eager が 1 step 進めた後の optimizer。
     pub opt: &'a AdamW,
     pub input: __ReplayStepInput<'a>,
-    /// 更新後に 0 で埋める `(param の番号, 行の範囲)`。
+    /// 更新後に 0 で埋める `(param の番号〈params の添字〉, 行の範囲)`。範囲外は `InvalidArgument`。
     pub zero_rows: &'a [(usize, Range<usize>)],
 }
 

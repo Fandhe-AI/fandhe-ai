@@ -92,6 +92,26 @@ pub(crate) struct ReplaySet {
     counters: SetCounters,
 }
 
+/// 影を流す前の入力検査。違反は何も変えずに `InvalidArgument` で返す。
+fn validate_record(a: &RecordInput<'_>) -> Result<(), AutodiffError> {
+    let n = a.params.len();
+    if a.eager_grads.len() != n || a.post_params.len() != n {
+        return Err(invalid("eager_grads and post_params must match params"));
+    }
+    for z in &a.post.zero_rows {
+        let Some(p) = a.post_params.get(z.param) else {
+            return Err(invalid("post-update param is out of range"));
+        };
+        let [rows, _] = p.shape() else {
+            return Err(invalid("post-update param must be rank 2"));
+        };
+        if z.rows.start > z.rows.end || z.rows.end > *rows {
+            return Err(invalid("post-update rows are out of range"));
+        }
+    }
+    Ok(())
+}
+
 fn probe_generation(ops: &dyn fandhe_ai_tensor_core::BackendOps) -> Option<u64> {
     let mem = ops.memory_ops()?;
     mem.alloc_zeroed(&[1]).ok().map(|b| b.generation())
@@ -195,6 +215,7 @@ impl ReplaySet {
     fn drop_all(&mut self) {
         self.state = None;
         self.plans.clear();
+        self.rejected.clear();
         self.state_current = false;
     }
 
@@ -282,6 +303,7 @@ impl ReplaySet {
         ops: &dyn fandhe_ai_tensor_core::BackendOps,
         a: &RecordInput<'_>,
     ) -> Result<RecordOutcome, AutodiffError> {
+        validate_record(a)?;
         let generation = match self.state.as_ref() {
             Some(s) => s.generation(),
             None => match probe_generation(ops) {

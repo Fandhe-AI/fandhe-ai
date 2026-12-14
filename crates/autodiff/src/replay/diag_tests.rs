@@ -132,3 +132,27 @@ fn a_mismatching_shadow_is_rejected_without_adamw() {
     assert_eq!(out, RecordOutcome::Rejected("shadow_mismatch_cached"));
     assert_eq!(ops.part_calls(), parts);
 }
+
+#[test]
+fn invalid_post_rows_and_lengths_are_rejected_before_any_work() {
+    use super::run::ZeroRows;
+    let ops = ReplayTestOps::new();
+    let i = inputs();
+    let opt = adamw(true, 1e-2, 0.01);
+    let mut set = ReplaySet::new(4).unwrap();
+    for (param, rows) in [
+        (99usize, 0..1),
+        (0, std::ops::Range { start: 5, end: 2 }),
+        (0, 0..usize::MAX),
+    ] {
+        let mut r = i.record(&opt);
+        r.post = PostUpdate {
+            zero_rows: vec![ZeroRows { param, rows }],
+        };
+        assert!(set.try_record(&ops, &r).is_err());
+    }
+    let mut r = i.record(&opt);
+    r.eager_grads = &i.zero_grads[..1];
+    assert!(set.try_record(&ops, &r).is_err());
+    assert_eq!((ops.part_calls(), ops.sync_calls.get()), (0, 0));
+}
