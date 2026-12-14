@@ -67,6 +67,7 @@ pub mod grad_reduce_ref;
 #[doc(hidden)]
 pub mod pool_core;
 pub mod replay_parts;
+pub mod replay_ref;
 pub mod rng;
 pub mod row_norm_ref;
 mod tensor;
