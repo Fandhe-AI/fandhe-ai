@@ -1999,6 +1999,95 @@ impl BackendOps for CpuBackendOps {
         train_chain_parts::embedding_backward_device_core(ids, g, g_layout, target, grad)
     }
 
+    /// 再生部品 8 個（#5172）。本体は `replay_parts`。CPU は同期実行のため `token` に触れない。
+    fn transpose_copy_tracked(
+        &self,
+        src: DeviceBufferView<'_>,
+        out: &mut DeviceBuffer<f32>,
+        out_offset: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::transpose_copy(src, out, out_offset)
+    }
+
+    fn conv1d_relu_add_max_forward_tracked(
+        &self,
+        args: fandhe_ai_tensor_core::replay_parts::ConvPoolForwardDeviceArgs<'_>,
+        pooled: &mut DeviceBuffer<f32>,
+        arg: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::conv_forward(self, args, pooled, arg)
+    }
+
+    fn concat_dropout_tracked(
+        &self,
+        src: DeviceBufferView<'_>,
+        mask: DeviceBufferView<'_>,
+        block: fandhe_ai_tensor_core::replay_parts::ColumnBlock,
+        out: &mut DeviceBuffer<f32>,
+        out_offset: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::concat_dropout(src, mask, block, out, out_offset)
+    }
+
+    fn gemm_nn_auto_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        b: DeviceBufferView<'_>,
+        dims: fandhe_ai_tensor_core::replay_parts::GemmNnDims,
+        out: &mut DeviceBuffer<f32>,
+        out_offset: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::gemm_nn_auto(a, b, dims, out, out_offset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_dropout_backward_tracked(
+        &self,
+        g: DeviceBufferView<'_>,
+        mask: DeviceBufferView<'_>,
+        block: fandhe_ai_tensor_core::replay_parts::ColumnBlock,
+        width: usize,
+        out: &mut DeviceBuffer<f32>,
+        out_offset: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::split_dropout_backward(g, mask, block, width, out, out_offset)
+    }
+
+    fn conv1d_relu_add_max_backward_tracked(
+        &self,
+        args: fandhe_ai_tensor_core::replay_parts::ConvPoolBackwardDeviceArgs<'_>,
+        grad: &mut DeviceBuffer<f32>,
+        dx: Option<(&mut DeviceBuffer<f32>, usize)>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::conv_backward(args, grad, dx)
+    }
+
+    fn embedding_backward_csr_tracked(
+        &self,
+        csr: fandhe_ai_tensor_core::replay_parts::EmbeddingCsr<'_>,
+        g: DeviceBufferView<'_>,
+        target: fandhe_ai_tensor_core::EmbeddingGradTarget,
+        grad: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::embedding_backward_csr(csr, g, target, grad)
+    }
+
+    fn fill_rows_tracked(
+        &self,
+        dst: &mut DeviceBuffer<f32>,
+        rows: fandhe_ai_tensor_core::replay_parts::RowFill,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::fill_rows(dst, rows)
+    }
+
     /// dW の GEMM（bias 縮約の融合を含む）のデバイス版（#3253）。bit 一致の比較先はホストの
     /// `gemm_fp32_strict_into`＋`reduce_bias_grad_rows`。`bias` が `Some` なら必ず書いて `true` を返す。
     #[allow(clippy::too_many_arguments)]
@@ -6148,6 +6237,10 @@ mod resident_w_prepack_tests;
 // `linear_forward_device_core` を子モジュールとして参照するため `ops` 配下に置く。
 #[path = "ops_train_chain_parts.rs"]
 mod train_chain_parts;
+
+// 記録と再生の encode-only 部品（イシュー #5172）。
+#[path = "ops_replay_parts.rs"]
+mod replay_parts;
 
 // 常駐チェーンの MultiheadAttention forward（イシュー #4389）。`train_chain_parts` の検査ヘルパーを共有する。
 #[path = "ops_train_chain_mha.rs"]
