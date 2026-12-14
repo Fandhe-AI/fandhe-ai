@@ -79,7 +79,7 @@ fn block_check(block: ColumnBlock, width: usize) -> Result<(), BackendError> {
     if end > block.total_cols {
         return Err(shape_err(ShapeError::IndexOutOfRange {
             dim: 1,
-            index: end as i64,
+            index: i64::try_from(end).unwrap_or(i64::MAX),
             dim_size: block.total_cols,
         }));
     }
@@ -146,11 +146,14 @@ pub fn split_dropout_backward_ref(
 /// dX 用の当たり表（CSR）の所有版。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DxHitsBuf {
+    /// 行 `n*T_out+tp` ごとの区間の境界（長さ `N*T_out+1`）。
     pub ptr: Vec<u32>,
+    /// 区間内に昇順で並ぶ当たりの `o`。
     pub hit_o: Vec<u32>,
 }
 
 impl DxHitsBuf {
+    /// 借用版の当たり表 [`ConvPoolDxHits`] を返す。
     pub fn view(&self) -> ConvPoolDxHits<'_> {
         ConvPoolDxHits {
             ptr: &self.ptr,
