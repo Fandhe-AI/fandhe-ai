@@ -15,7 +15,7 @@ use std::ops::Range;
 use fandhe_ai_tensor_core::{BackendOps, Tensor};
 
 use super::run::{MaskInput, PostUpdate, StepInput, ZeroRows};
-use super::set::{DEFAULT_MAX_PLANS, RecordInput, RecordOutcome, ReplaySet, SetStep};
+use super::set::{RecordInput, RecordOutcome, ReplaySet, SetStep};
 use crate::error::AutodiffError;
 use crate::nn::optim::AdamW;
 use crate::var::Var;
@@ -118,7 +118,7 @@ impl __ReplayTrainer {
     /// 計画数の上限は 4。
     pub fn new() -> Self {
         Self {
-            set: ReplaySet::new(DEFAULT_MAX_PLANS).expect("DEFAULT_MAX_PLANS is at least 1"),
+            set: ReplaySet::with_default_plans(),
         }
     }
 

@@ -151,14 +151,23 @@ impl ReplaySet {
         if max_plans == 0 {
             return Err(invalid("max_plans must be at least 1"));
         }
-        Ok(Self {
+        Ok(Self::build(max_plans))
+    }
+
+    /// 既定の計画数上限（`DEFAULT_MAX_PLANS`）で作る。失敗しない。
+    pub(crate) fn with_default_plans() -> Self {
+        Self::build(DEFAULT_MAX_PLANS)
+    }
+
+    fn build(max_plans: usize) -> Self {
+        Self {
             state: None,
             plans: Vec::new(),
             max_plans,
             state_current: false,
             rejected: HashSet::new(),
             counters: SetCounters::default(),
-        })
+        }
     }
 
     pub(crate) fn counters(&self) -> SetCounters {
