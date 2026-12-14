@@ -55,6 +55,7 @@ pub(super) struct StateTestOps {
     pub(super) adam_calls: RefCell<Vec<(AdamStepConfig, Vec<AdamStepSegment>)>>,
     pub(super) sync_calls: Cell<usize>,
     pub(super) fail_sync: Cell<bool>,
+    pub(super) fail_upload: Cell<bool>,
 }
 
 impl StateTestOps {
@@ -66,6 +67,7 @@ impl StateTestOps {
             adam_calls: RefCell::new(Vec::new()),
             sync_calls: Cell::new(0),
             fail_sync: Cell::new(false),
+            fail_upload: Cell::new(false),
         }
     }
 }
@@ -92,6 +94,9 @@ impl MemoryOps for StateTestOps {
         dst: &mut DeviceBuffer<f32>,
         off: usize,
     ) -> Result<(), BackendError> {
+        if self.fail_upload.get() {
+            return Err(BackendError::Unsupported("upload failed".into()));
+        }
         let src = t.contiguous();
         let src = src.as_slice().unwrap_or(&[]);
         let d = data_mut(dst)?;
@@ -468,6 +473,46 @@ fn stale_pending_is_rejected() {
     assert!(st.commit_adamw(p2).is_err());
     assert!(st.prepare_adamw(f32::NAN, 0.0).is_err());
     assert!(st.prepare_adamw(1e-3, -1.0).is_err());
+}
+
+#[test]
+fn first_import_transfer_failure_poisons_state() {
+    let ops = StateTestOps::new();
+    let mut st = state(&ops, true);
+    ops.fail_upload.set(true);
+    assert!(
+        st.import_from_host(&ops, &adamw(true, 1e-3, 0.01), &init_params())
+            .is_err()
+    );
+    ops.fail_upload.set(false);
+    // 失敗済みの状態は、空トークンでの再 export・prepare・再 import も拒否する。
+    let mut o = adamw(true, 1e-3, 0.01);
+    assert!(
+        st.export_to_host(&ops, &DispatchFailureCell::new(), &mut o)
+            .is_err()
+    );
+    assert!(st.prepare_adamw(1e-3, 0.0).is_err());
+    assert!(
+        st.import_from_host(&ops, &adamw(true, 1e-3, 0.01), &init_params())
+            .is_err()
+    );
+}
+
+#[test]
+fn pending_is_bound_to_state_and_import_revision() {
+    let ops = StateTestOps::new();
+    let mut st = state(&ops, true);
+    let mut other = state(&ops, true);
+    let token = DispatchFailureCell::new();
+    let pending = st.prepare_adamw(1e-3, 0.0).unwrap();
+    assert!(other.encode_adamw(&ops, &pending, &token).is_err());
+    assert!(other.commit_adamw(pending).is_err());
+    // import 後は、step_count が同じでも旧 pending を拒否する。
+    let pending = st.prepare_adamw(1e-3, 0.0).unwrap();
+    st.import_from_host(&ops, &adamw(true, 1e-3, 0.01), &init_params())
+        .unwrap();
+    assert!(st.encode_adamw(&ops, &pending, &token).is_err());
+    assert!(st.commit_adamw(pending).is_err());
 }
 
 #[test]

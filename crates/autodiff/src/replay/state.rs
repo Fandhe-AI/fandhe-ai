@@ -121,6 +121,9 @@ pub(crate) struct PendingAdamW {
     segments: Vec<AdamStepSegment>,
     base_step: u64,
     next: AdamWScalars,
+    /// 生成元の状態 ID と import 世代。別状態・import 後の pending を拒否する。
+    state_id: u64,
+    import_rev: u64,
 }
 
 impl PendingAdamW {
@@ -165,6 +168,8 @@ pub(crate) struct ResidentState {
     reserve: Option<Reserve>,
     /// 失敗の検出（export の遅延失敗を含む）で立て、以後の操作を拒否する。
     poisoned: Cell<bool>,
+    /// import ごとに増やす世代（`PendingAdamW` の照合用）。
+    import_rev: u64,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -233,8 +238,19 @@ impl ResidentState {
             grads,
             reserve: None,
             poisoned: Cell::new(false),
+            import_rev: 0,
             _not_send: PhantomData,
         })
+    }
+
+    fn check_pending(&self, pending: &PendingAdamW) -> Result<(), AutodiffError> {
+        if pending.state_id != self.id
+            || pending.import_rev != self.import_rev
+            || pending.base_step != self.scalars.step_count
+        {
+            return Err(invalid("replay state: stale PendingAdamW".to_string()));
+        }
+        Ok(())
     }
 
     /// `RecordSpec::device_generation` の取得元。
@@ -358,15 +374,17 @@ impl ResidentState {
                     mem.upload_into(&t, dst, 0)?;
                     Ok(())
                 };
-            // 最初の書き込み前の失敗は状態を変えない。以降の失敗は poisoned にする。
-            write(flat_p, &mut self.params)?;
-            let rest = write(flat_m, &mut self.m).and_then(|()| write(flat_v, &mut self.v));
-            if let Err(e) = rest {
+            // 同期失敗が遅延して観測されうるため、どの書き込みの失敗も poisoned にする。
+            let all = write(flat_p, &mut self.params)
+                .and_then(|()| write(flat_m, &mut self.m))
+                .and_then(|()| write(flat_v, &mut self.v));
+            if let Err(e) = all {
                 self.poisoned.set(true);
                 return Err(e);
             }
         }
         self.scalars = scalars;
+        self.import_rev += 1;
         // import 前の予備は新しい状態と食い違うため無効化する。
         self.reserve = None;
         Ok(())
@@ -512,6 +530,8 @@ impl ResidentState {
             segments,
             base_step: self.scalars.step_count,
             next,
+            state_id: self.id,
+            import_rev: self.import_rev,
         })
     }
 
@@ -523,9 +543,7 @@ impl ResidentState {
         token: &DispatchFailureCell,
     ) -> Result<(), AutodiffError> {
         self.usable(ops)?;
-        if pending.base_step != self.scalars.step_count {
-            return Err(invalid("replay state: stale PendingAdamW".to_string()));
-        }
+        self.check_pending(pending)?;
         ops.adam_step_device_grouped_tracked(
             &mut self.params,
             &self.grads,
@@ -543,9 +561,7 @@ impl ResidentState {
     /// 待ちと失敗トークンの検査が通った後にだけ呼ぶ。
     pub(crate) fn commit_adamw(&mut self, pending: PendingAdamW) -> Result<(), AutodiffError> {
         self.check_not_poisoned()?;
-        if pending.base_step != self.scalars.step_count {
-            return Err(invalid("replay state: stale PendingAdamW".to_string()));
-        }
+        self.check_pending(&pending)?;
         self.scalars = pending.next;
         // 確定した step より前の予備は、戻すと params・m・v とスカラーが食い違うので捨てる。
         self.reserve = None;
