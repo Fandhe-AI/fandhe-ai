@@ -1,0 +1,405 @@
+//! 縮小版 C3 の学習 step を、eager（`Tape`・`AdamW`）と `__ReplayTrainer` の記録・再生で流し、
+//! 毎 step の loss・全勾配・更新後 params・AdamW の状態を `to_bits` で突き合わせる（設計 §10）。
+//! 縮小は出力チャネル・T・batch だけ。NaN のクラス一致の逃げ道は置かず、非有限は失敗にする。
+//! dropout は全体 RNG を使うので、テストは `Mutex` で直列化する。
+
+use std::sync::Mutex;
+
+use bench_harness::rng::Xorshift64Star;
+use fandhe_ai_autodiff::nn::optim::{AdamW, AdamWConfig, OptimizerStateDict};
+use fandhe_ai_autodiff::{
+    __RecordArgs, __RecordOutcome, __ReplayMasks, __ReplayStep, __ReplayStepInput, __ReplayTrainer,
+    Reduction, Tape, Var, manual_seed,
+};
+use fandhe_ai_backend_cpu::CpuBackendOps;
+use fandhe_ai_tensor_core::Tensor;
+
+const VOCAB: usize = 257;
+const EMB: usize = 64;
+const KS: [usize; 3] = [3, 5, 7];
+const CLASSES: usize = 9;
+const P: f32 = 0.3;
+const LR: f32 = 1e-3;
+const WD: f32 = 1e-4;
+const SEED_BASE: u64 = 4242;
+
+fn lock() -> &'static Mutex<()> {
+    static L: Mutex<()> = Mutex::new(());
+    &L
+}
+
+#[derive(Clone, Copy)]
+struct Dims {
+    ch: usize,
+    t: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    /// 再生 step の間に export も import もしない。
+    FreeRun,
+    /// 毎 step の後に export して eager と突き合わせ、import で戻す。
+    PerStepExport,
+    /// 毎 step の前に eager の更新前の値を import して、再生側を eager にそろえる。
+    Aligned,
+}
+
+fn new_opt(bias_correction: bool) -> AdamW {
+    AdamW::new(AdamWConfig {
+        lr: LR,
+        weight_decay: WD,
+        ..AdamWConfig::default()
+    })
+    .unwrap()
+    .with_bias_correction(bias_correction)
+}
+
+fn contig(t: &Tensor<f32>) -> Vec<f32> {
+    t.contiguous().as_slice().unwrap().to_vec()
+}
+
+struct Model {
+    params: Vec<Tensor<f32>>,
+    opt: AdamW,
+}
+
+fn init_params(d: &Dims) -> Vec<Tensor<f32>> {
+    let mut rng = Xorshift64Star::new(7);
+    let mut mk = |shape: &[usize]| {
+        let n: usize = shape.iter().product();
+        let v: Vec<f32> = rng.fill_vec(n).into_iter().map(|x| x * 0.1).collect();
+        Tensor::new(v, shape).unwrap()
+    };
+    let mut emb = contig(&mk(&[VOCAB, EMB]));
+    emb[..EMB].fill(0.0);
+    let mut params = vec![Tensor::new(emb, &[VOCAB, EMB]).unwrap()];
+    for &k in &KS {
+        params.push(mk(&[d.ch, EMB, k]));
+        params.push(mk(&[d.ch]));
+    }
+    params.push(mk(&[KS.len() * d.ch, CLASSES]));
+    params.push(mk(&[CLASSES]));
+    params
+}
+
+struct Batch {
+    ids: Tensor<i32>,
+    targets: Tensor<i32>,
+    valid: Tensor<bool>,
+}
+
+/// 0（padding_idx）を含む ids と、各行に無効な位置を含む有効マスク（位置 0 は常に有効）。
+fn batch(d: &Dims, b: usize, seed: u64) -> Batch {
+    let mut rng = Xorshift64Star::new(seed);
+    let ids: Vec<i32> = (0..b * d.t)
+        .map(|i| {
+            if i % 7 == 3 {
+                0
+            } else {
+                (rng.next_u64() % VOCAB as u64) as i32
+            }
+        })
+        .collect();
+    let targets: Vec<i32> = (0..b)
+        .map(|_| (rng.next_u64() % CLASSES as u64) as i32)
+        .collect();
+    let valid: Vec<bool> = (0..b * d.t)
+        .map(|i| i % d.t == 0 || !rng.next_u64().is_multiple_of(4))
+        .collect();
+    Batch {
+        ids: Tensor::new(ids, &[b, d.t]).unwrap(),
+        targets: Tensor::new(targets, &[b]).unwrap(),
+        valid: Tensor::new(valid, &[b, d.t]).unwrap(),
+    }
+}
+
+fn input(b: &Batch) -> __ReplayStepInput<'_> {
+    __ReplayStepInput {
+        ids: &b.ids,
+        masks: __ReplayMasks::Valid(Some(&b.valid)),
+        targets: &b.targets,
+        lr: LR,
+        weight_decay: WD,
+    }
+}
+
+struct StepOut {
+    loss: f32,
+    grads: Vec<Tensor<f32>>,
+    outcome: Option<__RecordOutcome>,
+}
+
+/// eager の 1 step（公開メソッドの経路）。`rec` があれば更新後に `try_record` を呼ぶ。
+fn eager(
+    m: &mut Model,
+    b: &Batch,
+    seed: u64,
+    rec: Option<(&mut __ReplayTrainer, &CpuBackendOps)>,
+) -> StepOut {
+    manual_seed(seed);
+    let tape = Tape::new_with_ops(Box::new(CpuBackendOps::new()));
+    let leaves: Vec<Var> = m.params.iter().map(|p| tape.var(p)).collect();
+    let x = leaves[0]
+        .embedding(&b.ids, Some(0))
+        .unwrap()
+        .transpose(1, 2)
+        .unwrap();
+    let pooled: Vec<Var> = KS
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| {
+            x.conv1d_relu_masked_max(
+                &leaves[1 + 2 * i],
+                Some(&leaves[2 + 2 * i]),
+                k / 2,
+                Some(&b.valid),
+            )
+            .unwrap()
+        })
+        .collect();
+    let h = Var::cat(&pooled, 1).unwrap().dropout(P, true).unwrap();
+    let n = leaves.len();
+    let logits = h
+        .matmul(&leaves[n - 2])
+        .unwrap()
+        .add(&leaves[n - 1])
+        .unwrap();
+    let loss = logits
+        .cross_entropy_loss(&b.targets, 1, Reduction::Mean)
+        .unwrap();
+    let grads = tape.backward(&loss).unwrap();
+    let grads: Vec<Tensor<f32>> = leaves
+        .iter()
+        .map(|v| grads.get(v).unwrap().unwrap().clone())
+        .collect();
+    let loss_v = contig(&loss.value())[0];
+    let pg: Vec<(&Tensor<f32>, &Tensor<f32>)> = m.params.iter().zip(&grads).collect();
+    let mut new = m.opt.step(&pg).unwrap();
+    let mut emb = contig(&new[0]);
+    emb[..EMB].fill(0.0);
+    new[0] = Tensor::new(emb, &[VOCAB, EMB]).unwrap();
+    m.params = new;
+
+    let outcome = rec.map(|(tr, ops)| {
+        let pv: Vec<&Var> = leaves.iter().collect();
+        tr.try_record(
+            ops,
+            __RecordArgs {
+                params: &pv,
+                loss: &loss,
+                dropout_p: Some(P),
+                eager_loss: loss_v,
+                eager_grads: &grads,
+                post_params: &m.params,
+                opt: &m.opt,
+                input: input(b),
+                zero_rows: &[(0, 0..1)],
+            },
+        )
+        .unwrap()
+    });
+    StepOut {
+        loss: loss_v,
+        grads,
+        outcome,
+    }
+}
+
+fn assert_same(ctx: &str, got: &Tensor<f32>, want: &Tensor<f32>) {
+    assert_eq!(got.shape(), want.shape(), "{ctx}: shape");
+    let (g, w) = (contig(got), contig(want));
+    for (i, (a, b)) in g.iter().zip(&w).enumerate() {
+        assert!(
+            a.is_finite() && b.is_finite(),
+            "{ctx}[{i}]: non-finite {a} / {b}"
+        );
+        assert_eq!(a.to_bits(), b.to_bits(), "{ctx}[{i}]: got {a} want {b}");
+    }
+}
+
+fn assert_loss(ctx: &str, got: f32, want: f32) {
+    assert!(got.is_finite() && want.is_finite(), "{ctx}: non-finite");
+    assert_eq!(
+        got.to_bits(),
+        want.to_bits(),
+        "{ctx}: got {got} want {want}"
+    );
+}
+
+fn assert_grads(ctx: &str, got: &[Tensor<f32>], want: &[Tensor<f32>]) {
+    assert_eq!(got.len(), want.len(), "{ctx}: grad count");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_same(&format!("{ctx} grad[{i}]"), g, w);
+    }
+}
+
+/// params と AdamW の状態（m・v・step 数・β の累乗）が eager と bit 一致するか。
+fn assert_state(ctx: &str, params: &[Tensor<f32>], opt: &AdamW, e: &Model) {
+    assert_eq!(params.len(), e.params.len(), "{ctx}: param count");
+    for (i, (g, w)) in params.iter().zip(&e.params).enumerate() {
+        assert_same(&format!("{ctx} param[{i}]"), g, w);
+    }
+    let (got, want) = (opt.state_dict().unwrap(), e.opt.state_dict().unwrap());
+    assert_eq!(got.len(), want.len(), "{ctx}: state_dict size");
+    for (k, v) in &want {
+        assert_same(&format!("{ctx} opt[{k}]"), &got[k], v);
+    }
+}
+
+fn run(bias_correction: bool, mode: Mode, d: &Dims, sched: &[usize]) {
+    let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let ops = CpuBackendOps::new();
+    let init = init_params(d);
+    let mut e = Model {
+        params: init.clone(),
+        opt: new_opt(bias_correction),
+    };
+    // 再生側の eager（記録 step と export の受け皿）。
+    let mut r = Model {
+        params: init,
+        opt: new_opt(bias_correction),
+    };
+    let mut tr = __ReplayTrainer::new();
+    let mut seen: Vec<usize> = Vec::new();
+
+    for (k, &bs) in sched.iter().enumerate() {
+        let ctx = format!("{mode:?} bc={bias_correction} step {k} (B={bs})");
+        let b = batch(d, bs, 1000 + k as u64);
+        let seed = SEED_BASE + k as u64;
+        let before = tr.counters().waits_total;
+        if mode == Mode::Aligned && k > 0 {
+            tr.import(&ops, &e.opt, &e.params).unwrap();
+        }
+        manual_seed(seed);
+        let s = tr.step(&ops, &input(&b)).unwrap();
+        match s {
+            __ReplayStep::Applied { loss } => {
+                assert!(seen.contains(&bs), "{ctx}: replayed an unrecorded shape");
+                let c = tr.counters();
+                assert_eq!(c.waits_last_step, 2, "{ctx}: waits");
+                assert_eq!(c.waits_total, before + 2, "{ctx}: waits_total");
+                assert_eq!(c.batches_last_step, 2, "{ctx}: batches");
+                assert!(c.parts_last_step > 0, "{ctx}: parts");
+                let grads = tr.last_grads(&ops).unwrap();
+                let eo = eager(&mut e, &b, seed, None);
+                assert_loss(&ctx, loss, eo.loss);
+                assert_grads(&ctx, &grads, &eo.grads);
+                if mode == Mode::Aligned {
+                    let params = tr.export(&ops, &mut r.opt).unwrap();
+                    assert_state(&ctx, &params, &r.opt, &e);
+                }
+            }
+            __ReplayStep::Unsupported(why) => {
+                assert!(
+                    !seen.contains(&bs),
+                    "{ctx}: fell back on a recorded shape: {why}"
+                );
+                assert_eq!(
+                    why,
+                    if k == 0 {
+                        "state_not_imported"
+                    } else {
+                        "new_shape"
+                    }
+                );
+                if mode == Mode::FreeRun && why == "new_shape" {
+                    // 形の切り替えで export する。eager の更新前の値と一致する。
+                    r.params = tr.export(&ops, &mut r.opt).unwrap();
+                    assert_state(&format!("{ctx} export"), &r.params, &r.opt, &e);
+                }
+                if mode == Mode::PerStepExport && why == "new_shape" {
+                    r.params = tr.export(&ops, &mut r.opt).unwrap();
+                    assert_state(&format!("{ctx} export"), &r.params, &r.opt, &e);
+                    tr.import(&ops, &r.opt, &r.params).unwrap();
+                }
+                if mode == Mode::Aligned {
+                    // E 自身の step で記録する（記録は更新後の値を常駐状態へ import する）。
+                    let eo = eager(&mut e, &b, seed, Some((&mut tr, &ops)));
+                    assert_eq!(eo.outcome, Some(__RecordOutcome::Accepted), "{ctx}");
+                } else {
+                    let eo = eager(&mut e, &b, seed, None);
+                    let ro = eager(&mut r, &b, seed, Some((&mut tr, &ops)));
+                    assert_eq!(ro.outcome, Some(__RecordOutcome::Accepted), "{ctx}");
+                    assert_loss(&ctx, ro.loss, eo.loss);
+                    assert_grads(&ctx, &ro.grads, &eo.grads);
+                    assert_state(&format!("{ctx} post"), &r.params, &r.opt, &e);
+                }
+                seen.push(bs);
+            }
+            other => panic!("{ctx}: unexpected {other:?}"),
+        }
+        if mode == Mode::PerStepExport {
+            r.params = tr.export(&ops, &mut r.opt).unwrap();
+            assert_state(&format!("{ctx} per-step export"), &r.params, &r.opt, &e);
+            tr.import(&ops, &r.opt, &r.params).unwrap();
+        }
+    }
+    if mode == Mode::FreeRun {
+        r.params = tr.export(&ops, &mut r.opt).unwrap();
+        assert_state("FreeRun final export", &r.params, &r.opt, &e);
+    }
+
+    let distinct = seen.len();
+    let c = tr.counters();
+    assert_eq!(c.plans, distinct);
+    assert_eq!(c.shadows_matched, distinct);
+    assert_eq!(c.shadows_mismatched, 0);
+    assert_eq!(c.steps_diverged, 0);
+    assert_eq!(c.steps_replayed, sched.len() - distinct);
+    let mut want: Vec<(&str, usize)> = vec![("state_not_imported", 1)];
+    if distinct > 1 {
+        want.push(("new_shape", distinct - 1));
+    }
+    let mut got = c.fallbacks.clone();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "fallbacks");
+}
+
+fn small() -> Dims {
+    Dims { ch: 16, t: 32 }
+}
+
+const SCHED: [usize; 10] = [8, 8, 8, 5, 5, 5, 8, 8, 8, 8];
+
+#[test]
+fn free_run_matches_eager_with_bias_correction() {
+    run(true, Mode::FreeRun, &small(), &SCHED);
+}
+
+#[test]
+fn free_run_matches_eager_without_bias_correction() {
+    run(false, Mode::FreeRun, &small(), &SCHED);
+}
+
+#[test]
+fn per_step_export_matches_eager_with_bias_correction() {
+    run(true, Mode::PerStepExport, &small(), &SCHED);
+}
+
+#[test]
+fn per_step_export_matches_eager_without_bias_correction() {
+    run(false, Mode::PerStepExport, &small(), &SCHED);
+}
+
+#[test]
+fn aligned_each_step_matches_eager_with_bias_correction() {
+    run(true, Mode::Aligned, &small(), &SCHED);
+}
+
+#[test]
+fn aligned_each_step_matches_eager_without_bias_correction() {
+    run(false, Mode::Aligned, &small(), &SCHED);
+}
+
+/// 実寸 C3（CH 128・T 256・B 64/53）。CI では流さない。`--release` で手動実行する。
+#[test]
+#[ignore = "実寸 C3。cargo test -p fandhe-ai-backend-cpu --release --test replay_c3_cpu -- --ignored"]
+fn full_size_free_run_matches_eager() {
+    run(
+        true,
+        Mode::FreeRun,
+        &Dims { ch: 128, t: 256 },
+        &[64, 64, 53, 53, 64],
+    );
+}
