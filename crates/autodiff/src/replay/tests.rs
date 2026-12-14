@@ -22,6 +22,7 @@ enum Extra {
     Custom,
     Checkpoint,
     Hook,
+    DerivedMask,
 }
 
 #[derive(Clone)]
@@ -147,7 +148,12 @@ fn build(tape: &Tape, c: &Cfg) -> (Vec<NodeId>, NodeId) {
             x.conv1d_relu_masked_max(w, Some(b), pad, Some(&valid))
                 .unwrap()
         } else {
-            let mask = tape.var_no_grad(&Tensor::new(m, &[c.b, 1, t_out]).unwrap());
+            let mask = if c.extra == Extra::DerivedMask {
+                let flat = tape.var_no_grad(&Tensor::new(m, &[c.b, t_out]).unwrap());
+                flat.reshape(&[c.b, 1, t_out]).unwrap()
+            } else {
+                tape.var_no_grad(&Tensor::new(m, &[c.b, 1, t_out]).unwrap())
+            };
             __conv1d_relu_add_max(&x, w, Some(b), &mask, pad).unwrap()
         };
         pooled.push(out);
@@ -320,6 +326,17 @@ fn rejects_unsupported_shapes() {
             |_| {}
         ),
         R::Custom
+    );
+    // 葉でない mask（導出ノード）は黙って落とさず拒否する。
+    assert_eq!(
+        reason(
+            &Cfg {
+                extra: Extra::DerivedMask,
+                ..c.clone()
+            },
+            |_| {}
+        ),
+        R::PatternMismatch
     );
     assert_eq!(
         reason(

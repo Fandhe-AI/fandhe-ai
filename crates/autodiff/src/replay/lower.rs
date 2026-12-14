@@ -374,6 +374,11 @@ impl<'a> Lowerer<'a> {
                 Some(b) => Some(self.param(*b, 1)?),
                 None => None,
             };
+            // mask は毎 step 差し替わる葉そのものだけを許す（導出ノードは再生で値が追従しない）。
+            let m = self.node(*mask)?;
+            if !matches!(m.op, Op::Leaf) || m.requires_grad {
+                return Err(R::PatternMismatch);
+            }
             self.mark(*mask);
             self.mark(cid);
             width = width.checked_add(o).ok_or(R::PatternMismatch)?;
