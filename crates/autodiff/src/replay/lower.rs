@@ -242,10 +242,9 @@ impl<'a> Lowerer<'a> {
 
     /// 消費者がちょうど `want` だけであること。
     fn only_consumer(&self, id: NodeId, want: &[usize]) -> Result<(), R> {
-        if self.consumers[id.0] == want {
-            Ok(())
-        } else {
-            Err(R::PatternMismatch)
+        match self.consumers.get(id.0) {
+            Some(c) if c == want => Ok(()),
+            _ => Err(R::PatternMismatch),
         }
     }
 
@@ -441,6 +440,8 @@ impl<'a> Lowerer<'a> {
             return Err(R::PatternMismatch);
         };
         let n = b.checked_mul(t).ok_or(R::PatternMismatch)?;
+        // `Var::embedding` は ids を `[n, 1]` から `[n, c]` へ broadcast して
+        // `Op::Embedding.index` に積むため、tape 上の index 形状は `[B*T, C]` になる。
         if e_node.shape != [n, c] || index.shape() != [n, c] {
             return Err(R::PatternMismatch);
         }
