@@ -286,8 +286,8 @@ fn tn_dw_k53_matches_eager() {
     let ops = MetalBackendOps::new();
     for rows in [53usize, 64] {
         let (inf, outf) = (384usize, 9usize);
-        let x = values(rows * inf, rows);
-        let g = values(rows * outf, rows + 1);
+        let x = finite_values(rows * inf, rows);
+        let g = finite_values(rows * outf, rows + 1);
         let xt = Tensor::new(x.clone(), &[rows, inf])
             .unwrap()
             .transpose(0, 1)
