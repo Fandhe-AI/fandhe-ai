@@ -54,6 +54,7 @@ pub(super) struct StateTestOps {
     pub(super) transpose: bool,
     pub(super) adam_calls: RefCell<Vec<(AdamStepConfig, Vec<AdamStepSegment>)>>,
     pub(super) sync_calls: Cell<usize>,
+    pub(super) fail_sync: Cell<bool>,
 }
 
 impl StateTestOps {
@@ -64,6 +65,7 @@ impl StateTestOps {
             transpose: true,
             adam_calls: RefCell::new(Vec::new()),
             sync_calls: Cell::new(0),
+            fail_sync: Cell::new(false),
         }
     }
 }
@@ -111,6 +113,9 @@ impl BackendOps for StateTestOps {
     }
     fn synchronize_device(&self) -> Result<(), BackendError> {
         self.sync_calls.set(self.sync_calls.get() + 1);
+        if self.fail_sync.get() {
+            return Err(BackendError::Unsupported("sync failed".into()));
+        }
         Ok(())
     }
     fn supports_grouped_optimizer_step(&self) -> bool {
@@ -491,6 +496,25 @@ fn export_failure_poisons_state() {
     );
     assert!(st.prepare_adamw(1e-3, 0.0).is_err());
     assert!(st.snapshot_reserve(&ops, &token).is_err());
+}
+
+#[test]
+fn export_sync_failure_poisons_state() {
+    let ops = StateTestOps::new();
+    let st = state(&ops, true);
+    let mut o = adamw(true, 1e-3, 0.01);
+    ops.fail_sync.set(true);
+    assert!(
+        st.export_to_host(&ops, &DispatchFailureCell::new(), &mut o)
+            .is_err()
+    );
+    // 同期が回復し別の空トークンでも、poison 済みのため export は拒否される。
+    ops.fail_sync.set(false);
+    assert!(
+        st.export_to_host(&ops, &DispatchFailureCell::new(), &mut o)
+            .is_err()
+    );
+    assert!(st.prepare_adamw(1e-3, 0.0).is_err());
 }
 
 #[test]

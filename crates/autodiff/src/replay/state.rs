@@ -382,7 +382,11 @@ impl ResidentState {
     ) -> Result<Vec<Tensor<f32>>, AutodiffError> {
         self.usable(ops)?;
         self.check_key(opt)?;
-        ops.synchronize_device()?;
+        if let Err(e) = ops.synchronize_device() {
+            // 待ちの失敗は遅延失敗の表面化であり、同じ状態からの再 export で不完全な更新を取り出せないよう封じる。
+            self.poisoned.set(true);
+            return Err(e.into());
+        }
         if let Some(e) = token.take() {
             // 失敗を消費したので、同じ状態からの再 export で失敗済みの更新を取り出せないよう封じる。
             self.poisoned.set(true);
