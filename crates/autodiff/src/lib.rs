@@ -343,9 +343,13 @@ pub mod margin_focal_loss_ops;
 pub mod merge_ops;
 pub mod stat_reduce_ops;
 mod tape;
-// 記録と再生（段 2a）の構造キー・再生計画。本番の呼び出し元は影の突き合わせ・診断入口（#5176）で入る（その時に許可を外す）。
-#[allow(dead_code, reason = "#5176 の診断入口が呼ぶまで本番の呼び出し元がない")]
+// 記録と再生（段 2a）。診断入口だけを `#[doc(hidden)]` で公開し、facade では再公開しない。
 mod replay;
+#[doc(hidden)]
+pub use replay::diag::{
+    __RecordArgs, __RecordOutcome, __ReplayCounters, __ReplayMasks, __ReplayStep,
+    __ReplayStepInput, __ReplayTrainer,
+};
 // double-VJP 法の実現可能性検証テスト（イシュー #2880。テスト専用で本番公開面なし）。
 #[cfg(test)]
 mod double_vjp_feasibility_tests;

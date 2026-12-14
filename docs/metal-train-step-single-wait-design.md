@@ -381,3 +381,12 @@
 - `relu_backward_mask_device` が `[B,C,T]` を受けられるか、amax の `g/k` の GPU とホストの bit 一致は未確認（試作の fill は CPU 参照との REQ-2 だけ確かめた）。
 - 2026-12-14 に、実装（VJP が padding 行を 0 にする）を確かめて §3 を訂正した。0 埋めを計画に持つ理由は、Tape の外の書き込みを再現するためである。更新後に 0 行目が 0 のまま保たれるか（AdamW の weight decay と m・v が 0 の場合）は実測していない。
 - CB_MAP の行番号は `b918be41a` 基準で、本書の `5a505572d` とは異なる。CB_MAP は E の前の記録で、E の後の cb ごとの対応は確かめていない（個数は add・fill とも 16 個）。
+
+## 15. 診断入口 `__ReplayTrainer` の呼び出し規約（#5176）
+
+`crates/autodiff/src/replay/diag.rs`（`#[doc(hidden)] pub`。facade では再公開しない。本番経路からは呼ばない）。
+
+- 順序: `step` が `Unsupported(why)` なら、`why != "state_not_imported"` のとき `export` してから eager を 1 step 流し、`try_record` を呼ぶ。`Diverged` は `export` → eager でやり直し → `try_record`（既知の形なら import のみ）。
+- `try_record` は eager の 1 step 直後、`Tape` が生きている間に呼ぶ。`params`・`eager_grads`・`post_params` は同じ順・同じ長さで、違反は `InvalidArgument`。
+- RNG: 影は記録した dropout 乱数で流すため、eager と同じ乱数で進めた step を渡す。違えば影が不一致になり拒否される。
+- `zero_rows` の `(param, rows)`: `param` は `params` の添字、`rows` は 2 軸 param の行数内の半開区間。範囲外・2 軸未満・`start > end` は影を流す前に `InvalidArgument`。

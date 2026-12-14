@@ -92,6 +92,13 @@ pub(crate) enum StepOutcome {
     Diverged { at: DivergePoint },
 }
 
+/// 影の結果。`grads` は params の並び（`ParamLayout`）の平坦な勾配。
+#[derive(Debug)]
+pub(crate) enum ShadowOutcome {
+    Ran { loss: f32, grads: Vec<f32> },
+    Diverged,
+}
+
 #[derive(Debug)]
 pub(crate) enum ReplayStepError {
     /// 書き込み前に止まった。計画も状態も無傷（RNG は dropout マスク生成後なら消費済み）。
@@ -106,6 +113,12 @@ pub(crate) struct ReplayCounters {
     pub(crate) waits_total: usize,
     pub(crate) steps_applied: usize,
     pub(crate) steps_diverged: usize,
+    /// 直前の step が encode した部品数（`restore_reserve` の 3 回の d2d コピーを含む）。
+    pub(crate) parts_last_step: usize,
+    /// 直前の step が待ちで区切った論理的な cb の数（通常 2・復元で 3）。
+    pub(crate) batches_last_step: usize,
+    /// 影の実行回数（待ちは `waits_*` に数えない）。
+    pub(crate) shadow_runs: usize,
 }
 
 /// 失敗を `NotRun`／`Poisoned` のどちらにするかを決める進行段階。
@@ -170,6 +183,24 @@ struct Layout {
     poff: Vec<usize>,
     pshape: Vec<Vec<usize>>,
     p: f32,
+}
+
+impl Layout {
+    /// cb1 が encode する部品数（embedding・転置・枝ごとの conv と concat・GEMM・bias の写し）。
+    fn parts_cb1(&self) -> usize {
+        4 + 2 * self.branches.len()
+    }
+
+    /// 逆伝播の部品数（dX・dW・枝ごとの split と conv 逆伝播・dX の合流・転置・CSR）。
+    fn parts_backward(&self) -> usize {
+        let k = self.branches.len();
+        4 + 2 * k + k.saturating_sub(1).max(1)
+    }
+
+    /// 更新・後処理の部品数（予備のコピー 3・grouped AdamW・行の埋め直し）。
+    fn parts_update(&self, post: &PostUpdate) -> usize {
+        4 + post.zero_rows.len()
+    }
 }
 
 fn bad_plan(what: &str) -> AutodiffError {
@@ -691,12 +722,18 @@ impl ReplayRunner {
         self.counters
     }
 
+    #[cfg(test)]
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned
     }
 
     pub(crate) fn plan(&self) -> &ReplayPlan {
         &self.plan
+    }
+
+    /// 更新後の後処理（構造キーには含まれないので、再利用時に照合する）。
+    pub(crate) fn post(&self) -> &PostUpdate {
+        &self.post
     }
 
     /// 直前の step が読んだ GEMM 出力と lin_b（テスト用）。
@@ -728,8 +765,12 @@ impl ReplayRunner {
             return Err(ReplayStepError::Poisoned(invalid("state is poisoned")));
         }
         self.counters.waits_last_step = 0;
+        self.counters.parts_last_step = 0;
+        self.counters.batches_last_step = 0;
         let mut stage = Stage::Pre;
-        match self.run(ops, state, input, &mut stage) {
+        let ran = self.run(ops, state, input, &mut stage);
+        self.counters.batches_last_step = self.counters.waits_last_step;
+        match ran {
             Ok(outcome) => {
                 match outcome {
                     StepOutcome::Applied { .. } => self.counters.steps_applied += 1,
@@ -755,6 +796,10 @@ impl ReplayRunner {
     fn wait(&mut self, ops: &dyn BackendOps) -> Result<(), AutodiffError> {
         self.counters.waits_last_step += 1;
         self.counters.waits_total += 1;
+        self.wait_uncounted(ops)
+    }
+
+    fn wait_uncounted(&mut self, ops: &dyn BackendOps) -> Result<(), AutodiffError> {
         ops.synchronize_device()?;
         if let Some(e) = self.token.take() {
             return Err(e.into());
@@ -861,40 +906,151 @@ impl ReplayRunner {
         input: &StepInput<'_>,
         stage: &mut Stage,
     ) -> Result<StepOutcome, AutodiffError> {
-        self.bufs.validate(state)?;
-        if ops.device() != self.plan.key.device {
-            return Err(BackendError::DeviceMismatch.into());
-        }
-        let prep = self.check_inputs(input)?;
+        let prep = self.begin(ops, state, input)?;
         let pending = state.prepare_adamw(input.lr, input.weight_decay)?;
 
         // dropout マスクは eager と同じ関数・同じ位置（グローバル RNG の消費順を保つ）で作る。
         let drop_mask = crate::grad::dropout_mask(&[self.lay.rows, self.lay.hidden], self.lay.p)?;
-        upload(ops, &prep.ids, &mut self.step.ids, 0)?;
-        for (m, buf) in prep.masks.iter().zip(self.step.masks.iter_mut()) {
-            upload(ops, m, buf, 0)?;
-        }
-        upload(ops, &drop_mask, self.bufs.slot_mut(self.lay.drop_mask)?, 0)?;
+        self.upload_inputs(ops, &prep, &drop_mask)?;
 
         *stage = Stage::FirstPart;
         self.encode_cb1(ops, state, stage)?;
+        self.counters.parts_last_step += self.lay.parts_cb1();
         self.wait(ops)?;
 
         let host = match self.host_phase(ops, state, input, &prep)? {
             Ok(h) => h,
             Err(at) => return Ok(StepOutcome::Diverged { at }),
         };
-        self.encode_cb2(ops, state, &prep, &host, &pending, stage)?;
+        self.encode_backward(ops, state, &prep, &host)?;
+        self.counters.parts_last_step += self.lay.parts_backward();
+        self.encode_update(ops, state, &pending, stage)?;
+        self.counters.parts_last_step += self.lay.parts_update(&self.post);
         self.wait(ops)?;
 
         if let Some(at) = self.check_after_wait2(ops, state)? {
             // 予備から戻し、戻しの完了を待つ（このときだけ待ちが 3 回になる）。
             state.restore_reserve(ops, &self.token)?;
+            self.counters.parts_last_step += 3;
             self.wait(ops)?;
             return Ok(StepOutcome::Diverged { at });
         }
         state.commit_adamw(pending)?;
         Ok(StepOutcome::Applied { loss: host.loss })
+    }
+
+    /// 状態・デバイスの照合と入力の検査（デバイスへは書かない）。
+    fn begin(
+        &self,
+        ops: &dyn BackendOps,
+        state: &ResidentState,
+        input: &StepInput<'_>,
+    ) -> Result<Prepared, AutodiffError> {
+        self.bufs.validate(state)?;
+        if ops.device() != self.plan.key.device {
+            return Err(BackendError::DeviceMismatch.into());
+        }
+        self.check_inputs(input)
+    }
+
+    fn upload_inputs(
+        &mut self,
+        ops: &dyn BackendOps,
+        prep: &Prepared,
+        drop_mask: &Tensor<f32>,
+    ) -> Result<(), AutodiffError> {
+        upload(ops, &prep.ids, &mut self.step.ids, 0)?;
+        for (m, buf) in prep.masks.iter().zip(self.step.masks.iter_mut()) {
+            upload(ops, m, buf, 0)?;
+        }
+        upload(ops, drop_mask, self.bufs.slot_mut(self.lay.drop_mask)?, 0)?;
+        Ok(())
+    }
+
+    /// 影: 更新前の params で 1 回流す（AdamW・後処理なし）。dropout マスクは呼び出し元が渡し、RNG は引かない。
+    /// - 状態: params・m・v・スカラーには書かない（grads は上書きする）。状態は poison しない
+    /// - 失敗: `step` と同じ段階分け（計画は poison しうる）
+    pub(crate) fn shadow(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+        input: &StepInput<'_>,
+        drop_mask: &Tensor<f32>,
+    ) -> Result<ShadowOutcome, ReplayStepError> {
+        if self.poisoned {
+            return Err(ReplayStepError::Poisoned(invalid("runner is poisoned")));
+        }
+        if state.is_poisoned() {
+            return Err(ReplayStepError::Poisoned(invalid("state is poisoned")));
+        }
+        self.counters.shadow_runs += 1;
+        let mut stage = Stage::Pre;
+        match self.run_shadow(ops, state, input, drop_mask, &mut stage) {
+            Ok(o) => Ok(o),
+            Err(e) => Err(match stage {
+                Stage::Pre | Stage::FirstPart => ReplayStepError::NotRun(e),
+                Stage::Active | Stage::StateDirty => {
+                    self.poisoned = true;
+                    ReplayStepError::Poisoned(e)
+                }
+            }),
+        }
+    }
+
+    fn run_shadow(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+        input: &StepInput<'_>,
+        drop_mask: &Tensor<f32>,
+        stage: &mut Stage,
+    ) -> Result<ShadowOutcome, AutodiffError> {
+        let prep = self.begin(ops, state, input)?;
+        if drop_mask.shape() != [self.lay.rows, self.lay.hidden] {
+            return Err(invalid(format!(
+                "dropout mask must be [{}, {}], got {:?}",
+                self.lay.rows,
+                self.lay.hidden,
+                drop_mask.shape()
+            )));
+        }
+        self.upload_inputs(ops, &prep, drop_mask)?;
+
+        *stage = Stage::FirstPart;
+        self.encode_cb1(ops, state, stage)?;
+        self.wait_uncounted(ops)?;
+        let host = match self.host_phase(ops, state, input, &prep)? {
+            Ok(h) => h,
+            Err(_) => return Ok(ShadowOutcome::Diverged),
+        };
+        self.encode_backward(ops, state, &prep, &host)?;
+        self.wait_uncounted(ops)?;
+        let mem = ops
+            .memory_ops()
+            .ok_or_else(|| BackendError::Unsupported("replay run: no MemoryOps".into()))?;
+        let grads = mem.download(state.grads())?;
+        Ok(ShadowOutcome::Ran {
+            loss: host.loss,
+            grads: dense_vec_ref(&grads).to_vec(),
+        })
+    }
+
+    /// 入力の形が計画と一致するか（値・デバイスには触れない）。形ごとの計画の選択に使う。
+    pub(crate) fn accepts(&self, input: &StepInput<'_>) -> bool {
+        let lay = &self.lay;
+        if input.ids.shape() != [lay.b, lay.t] || input.targets.shape() != [lay.rows] {
+            return false;
+        }
+        match input.masks {
+            MaskInput::Additive(ts) => {
+                ts.len() == lay.masks.len()
+                    && ts.iter().zip(&lay.masks).all(|(m, l)| m.shape() == l.shape)
+            }
+            MaskInput::Valid(valid) => lay.masks.iter().all(|l| match l.shape.as_slice() {
+                [n, 1, t_out] => valid.is_none_or(|v| v.shape() == [*n, *t_out]),
+                _ => false,
+            }),
+        }
     }
 
     fn encode_cb1(
@@ -1065,21 +1221,16 @@ impl ReplayRunner {
         Ok(Ok(HostValues { loss: loss_v, hits }))
     }
 
-    fn encode_cb2(
+    /// 逆伝播（logits の勾配から embedding の CSR まで）。更新・後処理は含まない。
+    fn encode_backward(
         &mut self,
         ops: &dyn BackendOps,
         state: &mut ResidentState,
         prep: &Prepared,
         host: &HostValues,
-        pending: &super::state::PendingAdamW,
-        stage: &mut Stage,
     ) -> Result<(), AutodiffError> {
         let Self {
-            bufs,
-            lay,
-            token,
-            post,
-            ..
+            bufs, lay, token, ..
         } = self;
         let token = &*token;
         let (rows, hidden, classes) = (lay.rows, lay.hidden, lay.classes);
@@ -1246,7 +1397,21 @@ impl ReplayRunner {
             )?;
         }
 
-        // 予備の取得から更新・後処理まで。
+        Ok(())
+    }
+
+    /// 予備の取得から AdamW・後処理まで。ここから状態を書き換える。
+    fn encode_update(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+        pending: &super::state::PendingAdamW,
+        stage: &mut Stage,
+    ) -> Result<(), AutodiffError> {
+        let Self {
+            lay, token, post, ..
+        } = self;
+        let token = &*token;
         state.snapshot_reserve(ops, token)?;
         *stage = Stage::StateDirty;
         state.encode_adamw(ops, pending, token)?;

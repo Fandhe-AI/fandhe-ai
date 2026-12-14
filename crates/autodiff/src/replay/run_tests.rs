@@ -112,18 +112,18 @@ enum Inject {
 }
 
 /// 部品ごとの呼び出しを記録し、待ちを数える合成バックエンド。
-struct ReplayTestOps {
-    sync_calls: Cell<usize>,
+pub(super) struct ReplayTestOps {
+    pub(super) sync_calls: Cell<usize>,
     implicit_waits: Cell<usize>,
     dirty: Cell<bool>,
-    calls: RefCell<Vec<&'static str>>,
+    pub(super) calls: RefCell<Vec<&'static str>>,
     fail: Cell<Option<(&'static str, usize, Kind)>>,
     inject: Cell<Option<Inject>>,
     fail_sync_at: Cell<Option<usize>>,
 }
 
 impl ReplayTestOps {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             sync_calls: Cell::new(0),
             implicit_waits: Cell::new(0),
@@ -135,7 +135,7 @@ impl ReplayTestOps {
         }
     }
 
-    fn part_calls(&self) -> usize {
+    pub(super) fn part_calls(&self) -> usize {
         self.calls.borrow().len()
     }
 
@@ -665,16 +665,6 @@ fn fixture(bias_correction: bool, post: PostUpdate) -> Fixture {
 }
 
 impl Fixture {
-    fn input(&self) -> StepInput<'_> {
-        StepInput {
-            ids: &self.ids,
-            masks: MaskInput::Additive(&self.masks),
-            targets: &self.targets,
-            lr: 1e-2,
-            weight_decay: 0.01,
-        }
-    }
-
     fn step(&mut self) -> Result<StepOutcome, ReplayStepError> {
         let input = StepInput {
             ids: &self.ids,
@@ -969,4 +959,15 @@ fn buffers_of_another_plan_are_rejected() {
     let bufs_a = PlanBuffers::alloc(&ops, &plan_a, &state).unwrap();
     let r = ReplayRunner::new(&ops, plan_b, bufs_a, &state, PostUpdate::default());
     assert!(r.is_err());
+}
+
+#[test]
+fn parts_and_batches_counters_match_the_encoded_work() {
+    let mut f = fixture(true, PostUpdate::default());
+    let before = f.ops.part_calls();
+    applied(f.step());
+    let c = f.runner.counters();
+    assert_eq!(c.parts_last_step, f.ops.part_calls() - before);
+    assert_eq!((c.batches_last_step, c.waits_last_step), (2, 2));
+    assert_eq!(c.shadow_runs, 0);
 }
