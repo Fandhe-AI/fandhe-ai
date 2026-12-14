@@ -343,6 +343,12 @@ pub mod margin_focal_loss_ops;
 pub mod merge_ops;
 pub mod stat_reduce_ops;
 mod tape;
+// 記録と再生（段 2a）の構造キー・再生計画。本番の呼び出し元は #5175 の再生ループで入る（その時に許可を外す）。
+#[allow(
+    dead_code,
+    reason = "#5175 の再生ループが呼ぶまで本番の呼び出し元がない"
+)]
+mod replay;
 // double-VJP 法の実現可能性検証テスト（イシュー #2880。テスト専用で本番公開面なし）。
 #[cfg(test)]
 mod double_vjp_feasibility_tests;
