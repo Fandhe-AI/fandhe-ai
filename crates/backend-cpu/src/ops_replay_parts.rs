@@ -244,13 +244,18 @@ pub(super) fn conv_backward(
     if args.w.shape()[1] != c {
         return Err(shape_mismatch(args.x.shape(), args.w.shape()));
     }
-    if args.arg.shape() != [n, o] || args.g.shape() != [n, o] {
+    if args.arg.shape() != [n, o] {
         return Err(shape_mismatch(args.arg.shape(), &[n, o]));
+    }
+    if args.g.shape() != [n, o] {
+        return Err(shape_mismatch(args.g.shape(), &[n, o]));
     }
     let t_out = add(mul(args.padding, 2)?, t)?
         .checked_sub(k)
         .and_then(|v| v.checked_add(1))
         .ok_or_else(overflow)?;
+    // dw・db を要求しない場合も grad のデバイス・ハンドル型を検査する。
+    check_region(grad, 0, 0)?;
     // 出力区間（dW・db は grad 内、dX は dx バッファ内）。
     let dw_len = mul(mul(o, c)?, k)?;
     let dx_len = mul(mul(n, c)?, t)?;
@@ -350,6 +355,9 @@ pub(super) fn embedding_backward_csr(
     }
     let len = mul(v, d)?;
     check_region(grad, target.offset, len)?;
+    if v == 0 || d == 0 {
+        return Ok(());
+    }
     let gs = view_slice(&g)?;
     let dst = region_mut(grad, target.offset, len)?;
     let mut acc = vec![0.0f64; d];
