@@ -294,7 +294,7 @@
 - 試作実測（表 F）は参考にし、目標・baseline にはしない（§11.1）。実装後は同じ手順（5 round・warmup 10・計測 60 step）で測り直す。
 - テスト:
   - 新カーネルごとに、ホストの逐語モデルと CPU 参照の bit 一致（Linux の CI）、Metal 実機での bit 一致（`#[ignore]`）。soft-f64 のカーネル（G1 の db・col2im）は既存の逐語モデル（`crates/backend-metal/src/soft_f64.rs`）の型にそろえる。
-  - CPU バックエンドにも同じ部品を実装し、記録と再生を CI で eager と突き合わせる（#3253 の前例。§11 の 11）。
+  - CPU バックエンドにも同じ部品を実装し、記録と再生を CI で eager と突き合わせる（#3253 の前例。§11 の 11）。 縮小版 C3 の end-to-end は `crates/backend-cpu/tests/replay_c3_cpu.rs`（#5177）。
   - 計画の組み立ての fail-closed（未対応の演算・hook・形の不一致で何も書かずに eager）、端数バッチの計画の切り替え、失敗トークンと poison の境界。
   - Metal 実機: C3 の数 step で、段 2a は loss・全勾配・更新後パラメータの bit 一致、段 2b は loss と勾配の REQ-2 とパラメータの観測。待ちの回数（診断カウンタ）が 2a で 2、2b で 1。
 - 計測: Mac mini（Apple M4）で 5 round・warmup 10・計測 60 step・round の中央値。add と fill を ABBA。判定規則と閾値は計測前に `PROCEDURE.txt` へ固定する。ps ゲート、loss の初回一致、all_finite・pad_row_zero を hard 条件にする（`train-c3-step-breakdown.md` §26 と同じ型）。Metal System Trace で cb の数と GPU 稼働も取る。
