@@ -352,6 +352,8 @@ impl ResidentState {
             }
         }
         self.scalars = scalars;
+        // import 前の予備は新しい状態と食い違うため無効化する。
+        self.reserve = None;
         Ok(())
     }
 
@@ -554,9 +556,14 @@ impl ResidentState {
         let Some(r) = reserve.as_mut() else {
             return Err(invalid("replay state: reserve is missing".to_string()));
         };
-        copy_flat(ops, token, params, &mut r.params)?;
-        copy_flat(ops, token, m, &mut r.m)?;
-        copy_flat(ops, token, v, &mut r.v)
+        let res = copy_flat(ops, token, params, &mut r.params)
+            .and_then(|()| copy_flat(ops, token, m, &mut r.m))
+            .and_then(|()| copy_flat(ops, token, v, &mut r.v));
+        if res.is_err() {
+            // 途中で失敗した予備は params・m・v の世代が揃わないので無効化する。
+            *reserve = None;
+        }
+        res
     }
 
     /// 予備から params・m・v を戻す。スカラーは `commit_adamw` を呼ばない限り step 前のまま。
