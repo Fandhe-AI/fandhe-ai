@@ -41,7 +41,7 @@
 //! `--verify-fused` とは併用しない。再生した step は融合入口を通らないため `fused_*` は eager と変わる。
 //! on のとき `kind:"step"` 行へ `replay*` キーを足す（off は出力不変）。環境変数は読まない。
 //!
-//! `--verify-replay N`（`--replay on` が必要）: N step、再生側と純 eager を同じシード・バッチで回し、
+//! `--verify-replay N`（`--replay on` が必要・N は 2 以上）: N step、再生側と純 eager を同じシード・バッチで回し、
 //! loss・勾配・更新後 params・AdamW 状態を `to_bits` で比べる。集計行 `kind:"verify_replay"` の
 //! pass が偽（不一致・再生されない・待ちが 2 回でない・影の不一致など）なら非 0 で終わる。
 
@@ -627,8 +627,11 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
             }
             "--verify-replay" => {
                 let n: usize = v.parse()?;
-                if n == 0 {
-                    return Err("--verify-replay は 1 以上".into());
+                if n < 2 {
+                    return Err(
+                        "--verify-replay は 2 以上（1 step 目は記録のため再生が 0 回になる）"
+                            .into(),
+                    );
                 }
                 a.verify_replay = Some(n);
             }
@@ -1314,7 +1317,8 @@ fn replay_fallback_needs_export(s: &__ReplayStep) -> Option<&'static str> {
 }
 
 /// 再生を 1 step 試み、戻りなら export → eager でやり直して記録する。エラーは eager に倒さない。
-/// 戻りのときは `rng` を起点へ戻してから eager を流すので、バッチと乱数の消費は eager と同じ。
+/// 戻りのときは `rng` を起点へ戻し、グローバル dropout RNG は `seed` で再設定してから eager を流す
+/// （グローバル RNG の状態は読み出せないため、step 別シードで再生試行の消費を打ち消す）。
 fn replay_train_step(
     mk_tape: &dyn Fn() -> Result<Tape, Err>,
     rt: &mut ReplayRt,
@@ -1322,10 +1326,12 @@ fn replay_train_step(
     opt: &mut AdamW,
     rng: &mut Rng,
     cfg: StepCfg,
+    seed: u64,
 ) -> Result<ReplayStepOut, Err> {
     let t_start = Instant::now();
     let rng0 = rng.clone();
     let batch = make_batch(rng, cfg.t, MaskForm::Valid)?;
+    fandhe_ai::manual_seed(seed);
     let step = rt.tr.step(
         &*rt.ops,
         &__ReplayStepInput {
@@ -1353,6 +1359,7 @@ fn replay_train_step(
         rt.host_stale = false;
     }
     *rng = rng0;
+    fandhe_ai::manual_seed(seed);
     let r = train_step(
         mk_tape,
         params,
@@ -1459,6 +1466,8 @@ struct ReplayVerifyStep {
     max_abs: f64,
     max_ulp: u64,
     finite: bool,
+    /// 比較側が融合入口を一度も通らなかった（純 eager だった）。
+    eager_pure: bool,
 }
 impl ReplayVerifyStep {
     fn mismatches(&self) -> usize {
@@ -1479,7 +1488,8 @@ impl ReplayVerifyReport {
     }
     /// 合格の述語。eager だけで走った場合や、待ちが 2 回でない場合は偽（fail-closed）。
     fn pass(&self) -> bool {
-        let Some(first) = self.steps.first() else {
+        // 先頭は記録なので、再生を 1 回以上含むには 2 step 以上が要る。
+        let Some(first) = self.steps.first().filter(|_| self.steps.len() >= 2) else {
             return false;
         };
         let c = &self.counters;
@@ -1490,10 +1500,11 @@ impl ReplayVerifyReport {
             .skip(1)
             .all(|s| s.path == ReplayPath::Replayed && s.waits == 2 && s.batches == 2);
         self.mismatches() == 0
-            && self.steps.iter().all(|s| s.finite)
+            && self.steps.iter().all(|s| s.finite && s.eager_pure)
             && first.path == ReplayPath::Recorded
             && first.record == Some(__RecordOutcome::Accepted)
             && replayed_ok
+            && self.steps.iter().any(|s| s.path == ReplayPath::Replayed)
             && c.shadows_mismatched == 0
             && c.steps_diverged == 0
             && fb_ok
@@ -1588,7 +1599,19 @@ fn run_verify_replay_core(
         // 純 eager。
         fandhe_ai::manual_seed(seed);
         let mut re_rng = start.clone();
-        let re = train_step(mk_tape, &mut pe, &mut opt_e, &mut re_rng, cfg, None)?;
+        // 比較側は融合入口を使わない純 eager（`fused_pool: Off`）で、統計で通っていないことも確かめる。
+        let _ = __conv_pool_fused_stats_take();
+        let cfg_e = StepCfg {
+            fused_pool: FusedPool::Off,
+            ..cfg
+        };
+        let re = train_step(mk_tape, &mut pe, &mut opt_e, &mut re_rng, cfg_e, None)?;
+        let es = __conv_pool_fused_stats_take();
+        let eager_pure = es.fwd_fused == 0
+            && es.fwd_eager.is_empty()
+            && es.bwd_sparse_backend == 0
+            && es.bwd_sparse_ref == 0
+            && es.bwd_dense.is_empty();
 
         let (grad_mm, a1, u1) = compare_sets(&grads_r, re.grads.as_deref().ok_or("grads なし")?)?;
         let (par_mm, a2, u2) = compare_sets(&pr, &pe)?;
@@ -1625,10 +1648,11 @@ fn run_verify_replay_core(
             max_abs: a1.max(a2).max(a3),
             max_ulp: u1.max(u2).max(u3),
             finite,
+            eager_pure,
         };
         writeln!(
             w,
-            "{{\"kind\":\"verify_replay_step\",{head},\"step\":{s},\"seed\":{seed},\"path\":\"{}\",\"why\":{},\"record\":{},\"waits\":{},\"batches\":{},\"loss_replay_bits\":\"{:08x}\",\"loss_eager_bits\":\"{:08x}\",\"loss_bits_equal\":{},\"grad_mismatch\":{},\"param_mismatch\":{},\"opt_mismatch\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{}}}",
+            "{{\"kind\":\"verify_replay_step\",{head},\"step\":{s},\"seed\":{seed},\"path\":\"{}\",\"why\":{},\"record\":{},\"waits\":{},\"batches\":{},\"loss_replay_bits\":\"{:08x}\",\"loss_eager_bits\":\"{:08x}\",\"loss_bits_equal\":{},\"grad_mismatch\":{},\"param_mismatch\":{},\"opt_mismatch\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"eager_pure\":{}}}",
             if st.path == ReplayPath::Replayed {
                 "replayed"
             } else {
@@ -1647,6 +1671,7 @@ fn run_verify_replay_core(
             st.opt_mismatch,
             json_f64(st.max_abs),
             st.max_ulp,
+            st.eager_pure,
         )?;
         steps.push(st);
     }
@@ -1735,15 +1760,18 @@ fn main() -> Result<(), Err> {
             args.channels,
         );
     }
-    run_train_core(&*mk_tape, &args, &mut out)?;
+    run_train_core(&*mk_tape, &args, &mut out, args.replay)?;
     Ok(())
 }
 
 /// 層 0・a・d の計測ループ。最終の params と step ごとの loss を返す。
+/// `per_step_seed` は各 step の前にグローバル dropout RNG を step 別シードへ設定する
+/// （`--replay on` は再生試行の消費を戻せないため常にこちら。off の既定経路は従来どおり 1 回だけ設定する）。
 fn run_train_core(
     mk_tape: &dyn Fn() -> Result<Tape, Err>,
     args: &Args,
     out: &mut dyn Write,
+    per_step_seed: bool,
 ) -> Result<(Vec<Tensor<f32>>, Vec<f32>), Err> {
     fandhe_ai::manual_seed(1234);
     let prof_on = args.layer == "a";
@@ -1780,7 +1808,8 @@ fn run_train_core(
             capture: false,
         };
         if let Some((rt, agg)) = replay.as_mut() {
-            let r = replay_train_step(mk_tape, rt, &mut params, &mut opt, &mut rng, cfg)?;
+            let seed = VERIFY_SEED_BASE + s as u64;
+            let r = replay_train_step(mk_tape, rt, &mut params, &mut opt, &mut rng, cfg, seed)?;
             let stats = __conv_pool_fused_stats_take();
             losses.push(r.loss);
             agg.add_record(r.record);
@@ -1790,6 +1819,9 @@ fn run_train_core(
                 times.push(r.step_us);
             }
             continue;
+        }
+        if per_step_seed {
+            fandhe_ai::manual_seed(VERIFY_SEED_BASE + s as u64);
         }
         let r = train_step(mk_tape, &mut params, &mut opt, &mut rng, cfg, None)?;
         let stats = __conv_pool_fused_stats_take();
@@ -2267,7 +2299,7 @@ mod tests {
             ],
             &[
                 "--verify-replay",
-                "0",
+                "1",
                 "--replay",
                 "on",
                 "--fused-pool",
@@ -2323,7 +2355,7 @@ mod tests {
         let _g = lock();
         let mk = cpu_tape();
         let mut buf = Vec::new();
-        run_train_core(&mk, &core_args(false), &mut buf).unwrap();
+        run_train_core(&mk, &core_args(false), &mut buf, false).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("\"kind\":\"step\"") && !text.contains("replay"));
         assert_eq!(replay_json(None), "");
@@ -2333,9 +2365,10 @@ mod tests {
     fn replay_on_matches_off_cpu() {
         let _g = lock();
         let mk = cpu_tape();
-        let (p_off, l_off) = run_train_core(&mk, &core_args(false), &mut std::io::sink()).unwrap();
+        let (p_off, l_off) =
+            run_train_core(&mk, &core_args(false), &mut std::io::sink(), true).unwrap();
         let mut buf = Vec::new();
-        let (p_on, l_on) = run_train_core(&mk, &core_args(true), &mut buf).unwrap();
+        let (p_on, l_on) = run_train_core(&mk, &core_args(true), &mut buf, true).unwrap();
         let bits = |l: &[f32]| l.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&l_off), bits(&l_on));
         for (a, b) in p_off.iter().zip(&p_on) {
@@ -2378,6 +2411,7 @@ mod tests {
             max_abs: 0.0,
             max_ulp: 0,
             finite: true,
+            eager_pure: true,
         }
     }
 
@@ -2414,6 +2448,12 @@ mod tests {
         assert!(!r.pass());
         let mut r = good_report();
         r.steps[1].finite = false;
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.steps[1].eager_pure = false;
+        assert!(!r.pass());
+        let mut r = good_report();
+        r.steps.truncate(1);
         assert!(!r.pass());
         let mut r = good_report();
         r.steps[0].record = Some(__RecordOutcome::Rejected("backend"));
