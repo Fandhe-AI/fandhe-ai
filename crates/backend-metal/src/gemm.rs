@@ -350,6 +350,30 @@ struct TiledClassPlan {
     dispatches: Vec<TiledDispatchSpec>,
 }
 
+/// [`MetalGemm::plan_auto_nn_padded`] の計画（待たない NN GEMM。実効次元で確定済み）。
+pub(crate) struct AutoNnPlan {
+    kind: AutoNnKind,
+    /// 実際に使う経路（`dispatch_auto_with_route` の報告と同じ規則）。
+    pub(crate) route: tile::GemmRoute,
+    dims: Dims,
+}
+
+enum AutoNnKind {
+    Classic {
+        plan: TiledClassPlan,
+        swizzle_enabled: bool,
+    },
+    SplitK {
+        pipeline1: Retained<MtlPipeline>,
+        pipeline2: Retained<MtlPipeline>,
+        tile: TileConfig,
+        params: SplitKParams,
+        scratch: MetalBuffer,
+        region: TileClassRegion,
+        strides: GemmStrides,
+    },
+}
+
 /// [`MetalGemm::plan_strided_tiled`] の結果（統合 GEMM の検査済み計画）。
 pub(crate) struct StridedTiledPlan {
     plan: TiledClassPlan,
@@ -2556,6 +2580,236 @@ impl MetalGemm {
             profile,
         )?;
         Ok(true)
+    }
+
+    /// [`Self::dispatch_auto`] と同じ経路判断を、待たずに encode するための計画（8 の倍数へ詰めた実効次元）。
+    /// - 判断: split-K の 3 段ゲート → 実効次元での経路選択 → classic（`classic_plan` は詰める前の次元）。
+    ///   split-K の構造上の不適格・スクラッチ桁あふれは eager と同じ classic へ落とす。
+    /// - エラー: スクラッチ確保・パイプライン構築の失敗は eager の実行時フォールバックと食い違うため、
+    ///   経路を黙って変えず書き込み前に `Err` で返す。
+    pub(crate) fn plan_auto_nn_padded(
+        &self,
+        ctx: &MetalContext,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<AutoNnPlan, MetalError> {
+        if m == 0 || n == 0 || k == 0 {
+            return Err(MetalError::ZeroDimension { m, n, k });
+        }
+        m.checked_mul(k).ok_or(MetalError::DimProductOverflow)?;
+        k.checked_mul(n).ok_or(MetalError::DimProductOverflow)?;
+        m.checked_mul(n).ok_or(MetalError::DimProductOverflow)?;
+        if m > u32::MAX as usize || n > u32::MAX as usize || k > u32::MAX as usize {
+            return Err(MetalError::DimensionExceedsU32 { m, n, k });
+        }
+        let (m_eff, n_eff, k_eff) = (pad8(m), pad8(n), pad8(k));
+        let dims = validate_effective_dims(m_eff, n_eff, k_eff)?;
+
+        let mut fallback_cfg: Option<TileConfig> = None;
+        if self.split_k_auto_gates_open()
+            && let Some(plan) = self.split_k_route_for_effective(ctx, m_eff, n_eff, k_eff)
+        {
+            match self.plan_split_k_nn(ctx, m_eff, n_eff, k_eff, dims, plan)? {
+                Ok(split) => return Ok(split),
+                Err(()) => {
+                    fallback_cfg = Some(tile::select_for_verified_device(
+                        m_eff,
+                        n_eff,
+                        k_eff,
+                        ctx.verified_tile_table_device(),
+                    ));
+                }
+            }
+        }
+        // eager の split-K フォールバックは Instance、通常の classic は `classic_plan` の組。
+        let (cfg, profile, reported) = match fallback_cfg {
+            Some(cfg) => (cfg, GateProfile::Instance, None),
+            None => {
+                let (cfg, profile) = self.classic_plan(ctx, m, n, k);
+                (cfg, profile, Some(cfg))
+            }
+        };
+        let (plan, resolved, _, _) = self.plan_classic_with_steel_fallback(
+            ctx,
+            (m_eff, n_eff, k_eff),
+            cfg,
+            profile,
+            |c, p| {
+                let plan =
+                    self.plan_tiled_by_class_with_profile(ctx, c, dims, TransposePattern::Nn, p)?;
+                let resolved = plan.resolved_cfg;
+                Ok((plan, resolved))
+            },
+        )?;
+        Ok(AutoNnPlan {
+            kind: AutoNnKind::Classic {
+                plan,
+                swizzle_enabled: self.swizzle_enabled,
+            },
+            route: tile::GemmRoute::Classic(reported.unwrap_or(resolved)),
+            dims,
+        })
+    }
+
+    /// split-K の計画。構造上の不適格・スクラッチ桁あふれは `Ok(Err(()))`（classic へ落とす）。
+    fn plan_split_k_nn(
+        &self,
+        ctx: &MetalContext,
+        m_eff: usize,
+        n_eff: usize,
+        k_eff: usize,
+        dims: Dims,
+        plan: tile::SplitKPlan,
+    ) -> Result<Result<AutoNnPlan, ()>, MetalError> {
+        let a_layout = MatrixLayout {
+            rows: m_eff,
+            cols: k_eff,
+            ld: k_eff,
+            transposed: false,
+        };
+        let b_layout = MatrixLayout {
+            rows: k_eff,
+            cols: n_eff,
+            ld: n_eff,
+            transposed: false,
+        };
+        let (_, strides) = validate_strided_dims(
+            m_eff * k_eff,
+            0,
+            a_layout,
+            k_eff * n_eff,
+            0,
+            b_layout,
+            m_eff * n_eff,
+            m_eff,
+            n_eff,
+            k_eff,
+        )?;
+        strided_tiled_eligibility(m_eff, n_eff, k_eff, a_layout, 0, b_layout, 0)?;
+        let bk = u64::from(plan.tile.bk);
+        let k_per = u64::from(plan.k_per_partition);
+        let partitions = u64::from(plan.partitions);
+        let structurally_valid = plan.partitions >= 2
+            && bk != 0
+            && k_per != 0
+            && k_per.is_multiple_of(bk)
+            && (partitions - 1) * k_per < k_eff as u64
+            && plan.tile.validate(1024, u32::MAX).is_ok();
+        if !structurally_valid {
+            return Ok(Err(()));
+        }
+        let total_elems = usize::try_from(plan.partitions)
+            .ok()
+            .and_then(|p| p.checked_mul(m_eff))
+            .and_then(|pm| pm.checked_mul(n_eff));
+        let Some(total_elems) = total_elems else {
+            return Ok(Err(()));
+        };
+        let scratch = MetalBuffer::alloc_uninit_pooled(ctx, total_elems)?;
+        let (pipeline1, resolved_tile) =
+            self.pipeline_for_tile_split_k(ctx, plan.tile, TransposePattern::Nn)?;
+        let region = TileClassRegion::full_grid(
+            (dims.m).div_ceil(resolved_tile.bm),
+            (dims.n).div_ceil(resolved_tile.bn),
+        );
+        Ok(Ok(AutoNnPlan {
+            kind: AutoNnKind::SplitK {
+                pipeline1,
+                pipeline2: Retained::clone(&self.pipeline_splitk_reduce),
+                tile: resolved_tile,
+                params: SplitKParams::from(plan),
+                scratch,
+                region,
+                strides,
+            },
+            route: tile::GemmRoute::SplitK(plan),
+            dims,
+        }))
+    }
+
+    /// [`Self::plan_auto_nn_padded`] の計画を待たずに積む（`a`・`b`・`c` は詰め済みの実効形で、`c` は全要素を書く）。
+    /// 記録だけで commit も待ちもしない。失敗は `token` へ回収される。
+    pub(crate) fn encode_auto_nn_padded_tracked(
+        &self,
+        ctx: &MetalContext,
+        plan: &AutoNnPlan,
+        a: &MetalBuffer,
+        b: &MetalBuffer,
+        c: &MetalBuffer,
+        token: &DispatchFailureCell,
+    ) -> Result<(), MetalError> {
+        let dims = plan.dims;
+        let (m, n, k) = (dims.m as usize, dims.n as usize, dims.k as usize);
+        if a.len() < m * k || b.len() < k * n || c.len() != m * n {
+            return Err(MetalError::ShapeMismatch {
+                detail: format!(
+                    "replay_gemm_nn_auto: padded buffer lengths ({}, {}, {}) are too short for ({m}, {n}, {k})",
+                    a.len(),
+                    b.len(),
+                    c.len()
+                ),
+            });
+        }
+        match &plan.kind {
+            AutoNnKind::Classic {
+                plan: classic,
+                swizzle_enabled,
+            } => ctx.encode(
+                "replay_gemm_nn_auto",
+                &[a.raw(), b.raw(), c.raw()],
+                Some(token),
+                |encoder| {
+                    Self::encode_tiled_plan(
+                        encoder,
+                        classic,
+                        a,
+                        0,
+                        b,
+                        0,
+                        c,
+                        dims,
+                        *swizzle_enabled,
+                        GemmStrides::nn(dims.k, dims.n),
+                        TransposePattern::Nn,
+                    );
+                },
+            ),
+            AutoNnKind::SplitK {
+                pipeline1,
+                pipeline2,
+                tile,
+                params,
+                scratch,
+                region,
+                strides,
+            } => ctx.encode(
+                "replay_gemm_nn_auto",
+                &[a.raw(), b.raw(), c.raw(), scratch.raw()],
+                Some(token),
+                |encoder| {
+                    encode_dispatch_tiled(
+                        encoder,
+                        pipeline1,
+                        a,
+                        0,
+                        b,
+                        0,
+                        scratch,
+                        dims,
+                        *tile,
+                        false,
+                        *strides,
+                        TransposePattern::Nn,
+                        tile.pad(),
+                        *region,
+                        tile::TileClass::Legacy,
+                        *params,
+                    );
+                    encode_splitk_reduce(encoder, pipeline2, scratch, c, dims, *params);
+                },
+            ),
+        }
     }
 
     /// Tape 経路の NN GEMM（`dispatch_auto`）が `(m, n, k)` を split-K 2 パス経路へ振り向けるかを返す
