@@ -18,6 +18,7 @@ use fandhe_ai_tensor_core::{
 };
 
 use super::OptimizerKey;
+use super::key::StructKey;
 use super::lower::{ReplayPlan, SlotId, SlotKind};
 use crate::error::AutodiffError;
 use crate::eval::dense_vec_ref;
@@ -685,6 +686,7 @@ impl ResidentState {
 #[derive(Debug)]
 pub(crate) struct PlanBuffers {
     state_id: u64,
+    key: StructKey,
     kinds: Vec<SlotKind>,
     lens: Vec<usize>,
     bufs: Vec<Option<DeviceBuffer<f32>>>,
@@ -749,6 +751,7 @@ impl PlanBuffers {
         let lens = plan.buffers.iter().map(|b| b.len).collect();
         Ok(Self {
             state_id: state.id,
+            key: plan.key.clone(),
             kinds,
             lens,
             bufs,
@@ -816,6 +819,36 @@ impl PlanBuffers {
     /// 呼び出し元が使う前にこれで確かめる）。
     pub(crate) fn validate(&self, state: &ResidentState) -> Result<(), AutodiffError> {
         self.check_state(state)
+    }
+
+    /// この確保が `plan` と `state` に対応することを確かめる（別計画・別状態のバッファを拒否する）。
+    pub(crate) fn validate_for(
+        &self,
+        plan: &ReplayPlan,
+        state: &ResidentState,
+    ) -> Result<(), AutodiffError> {
+        self.check_state(state)?;
+        let same_shape = self.kinds.len() == plan.buffers.len()
+            && plan
+                .buffers
+                .iter()
+                .zip(self.kinds.iter().zip(&self.lens))
+                .all(|(b, (&k, &l))| b.kind == k && b.len == l);
+        if self.key != plan.key || !same_shape {
+            return Err(invalid(
+                "replay state: buffers were allocated for a different plan".to_string(),
+            ));
+        }
+        if plan.key.device != state.device
+            || plan.key.device_generation != state.generation
+            || plan.key.optimizer != state.key
+            || ParamLayout::from_plan(plan)? != state.layout
+        {
+            return Err(invalid(
+                "replay state: plan differs from the resident state".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// 計画の中間値（`Value`／`Grad`／`Aux`）の読み取り。状態を借りない。

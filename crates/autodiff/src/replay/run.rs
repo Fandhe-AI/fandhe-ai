@@ -211,6 +211,9 @@ impl Layout {
                 other => rest.push(other),
             }
         }
+        if conv_fwd.is_empty() {
+            return Err(bad_plan("conv branches"));
+        }
         let [
             Part::ConcatDropout {
                 branches: cat_branches,
@@ -637,7 +640,7 @@ impl ReplayRunner {
         state: &ResidentState,
         post: PostUpdate,
     ) -> Result<Self, AutodiffError> {
-        bufs.validate(state)?;
+        bufs.validate_for(&plan, state)?;
         let lay = Layout::from_plan(&plan)?;
         for z in &post.zero_rows {
             let shape = lay
@@ -1173,13 +1176,14 @@ impl ReplayRunner {
 
         // dX の合流 `(s0 + s1) + s2`。
         let merge_shape = [mul(b, c)?, t];
-        let first = lay.branches[lay.order[0]].dx;
-        let acc = if lay.order.len() == 1 {
-            None
-        } else {
+        let Some((&first_i, rest)) = lay.order.split_first() else {
+            return Err(bad_plan("conv backward order"));
+        };
+        let first = lay.branches[first_i].dx;
+        let acc = if let Some((&second_i, tail)) = rest.split_first() {
             let mut acc = {
                 let a = view(bufs.slot(first)?, 0, &merge_shape)?;
-                let s1 = view(bufs.slot(lay.branches[lay.order[1]].dx)?, 0, &merge_shape)?;
+                let s1 = view(bufs.slot(lay.branches[second_i].dx)?, 0, &merge_shape)?;
                 ops.residual_add_device_tracked(
                     a,
                     DeviceMatrixLayout::RowMajor,
@@ -1188,7 +1192,7 @@ impl ReplayRunner {
                     token,
                 )?
             };
-            for &i in &lay.order[2..] {
+            for &i in tail {
                 let s = view(bufs.slot(lay.branches[i].dx)?, 0, &merge_shape)?;
                 let a = view(&acc, 0, &merge_shape)?;
                 acc = ops.residual_add_device_tracked(
@@ -1200,6 +1204,8 @@ impl ReplayRunner {
                 )?;
             }
             Some(acc)
+        } else {
+            None
         };
         match acc {
             Some(acc) => {

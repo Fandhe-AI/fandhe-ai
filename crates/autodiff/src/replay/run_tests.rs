@@ -939,3 +939,28 @@ fn post_update_zeroes_rows_but_keeps_the_moments() {
     assert!(m[d..2 * d].iter().any(|&b| b != 0));
     assert!(p[2 * d..3 * d].iter().any(|&b| b != 0));
 }
+
+#[test]
+fn buffers_of_another_plan_are_rejected() {
+    let plan_for = |c: &Cfg| {
+        let tape = tape_of(c.mode);
+        let (params, loss) = build(&tape, c);
+        let spec = Spec::new(params, loss, c);
+        try_build_plan(&tape, &spec.rec()).expect("plan")
+    };
+    let plan_a = plan_for(&Cfg::default());
+    let plan_b = plan_for(&Cfg {
+        t: 14,
+        ..Cfg::default()
+    });
+    let ops = ReplayTestOps::new();
+    let state = ResidentState::new(
+        &ops,
+        ParamLayout::from_plan(&plan_a).unwrap(),
+        plan_a.key.optimizer,
+    )
+    .unwrap();
+    let bufs_a = PlanBuffers::alloc(&ops, &plan_a, &state).unwrap();
+    let r = ReplayRunner::new(&ops, plan_b, bufs_a, &state, PostUpdate::default());
+    assert!(r.is_err());
+}
