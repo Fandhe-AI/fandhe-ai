@@ -5129,6 +5129,9 @@ pub trait BackendOps {
     /// db は `grad[db_offset..][..O]`、dX は `dx` の `(buffer, offset)` を上書きする。
     /// 加算順は n 昇順の f64 逐次和で最後に 1 回だけ f32 へ丸める。`dx_hits` は単調性と範囲を検査する。
     /// `N < 2` と `need` が全部 false は `Unsupported`。
+    /// 事前検査: `need.dw` と `need.db` を同時に指定するとき `grad` 内の 2 区間は重ならない。
+    /// `need.dx` に応じて `dx`・`dx_hits` は Some / None が整合する。
+    /// CSR の `ptr` は `ptr[0]==0`・単調で、末尾が `hit_o` の長さに一致する。
     /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
     /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
     /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
@@ -5147,7 +5150,7 @@ pub trait BackendOps {
 
     /// CSR 版の embedding 逆伝播。意味論は [`Self::embedding_backward_device_tracked`] と同じ
     /// （範囲を 0 にし、f64 で `i` 昇順に足して 1 回だけ f32 へ丸める。`padding_idx` の行は +0）。
-    /// `offsets` の単調性・`offsets[V]==N`・`perm[i] < N` を検査する。
+    /// `offsets` の先頭が 0（`offsets[0]==0`）・単調性・`offsets[V]==N`・`perm[i] < N` を検査する。
     /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
     /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
     /// `synchronize_device` で回収する。数値は同じバックエンドの eager 合成と `to_bits` 一致（NaN はクラス一致）。
