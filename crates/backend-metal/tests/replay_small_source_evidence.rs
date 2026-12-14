@@ -122,7 +122,7 @@ fn copy_kernels_keep_bits_and_dropout_is_a_single_multiply() {
         assert!(body.contains("uint"), "{name}: uint でない");
     }
     let c = kernel("replay_concat_dropout_f32");
-    assert!(c.contains("if (m != 0.0f)") && c.contains("src[s] * m"));
+    assert!(c.contains("if ((as_type<uint>(m) & 0x7fffffffu) != 0u)") && c.contains("src[s] * m"));
     let s = kernel("replay_split_dropout_bwd_f32");
     assert!(s.contains("out[o] = g[gi] * mask[mi];"));
     assert!(!s.contains("0.0f"), "split は +0 の上書きをしない");

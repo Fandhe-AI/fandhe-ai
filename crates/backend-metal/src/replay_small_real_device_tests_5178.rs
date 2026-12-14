@@ -66,6 +66,21 @@ fn same(got: &[f32], want: &[f32], what: &str) {
     }
 }
 
+/// 乗算を含むカーネルの参照照合用。GPU は非正規化数の積を符号付き 0 に丸めるので、参照側を同じく丸める。
+fn same_ftz(got: &[f32], want: &[f32], what: &str) {
+    let w: Vec<f32> = want
+        .iter()
+        .map(|&v| {
+            if v.is_subnormal() {
+                0.0f32.copysign(v)
+            } else {
+                v
+            }
+        })
+        .collect();
+    same(got, &w, what);
+}
+
 /// 呼び出しが待たず、token をバッチへ登録することを確かめる。
 fn assert_no_wait(f: impl FnOnce(&DispatchFailureCell)) {
     let ctx = context_cache::cached_context().expect("ctx");
@@ -129,7 +144,7 @@ fn small_kernels_match_reference_and_do_not_wait() {
     });
     let mut want = vec![9.0f32; rows * w_total];
     concat_dropout_ref(&a, rows, width, &mask, block, &mut want, 0).unwrap();
-    same(&down(&ops, &out), &want, "concat_dropout(ref)");
+    same_ftz(&down(&ops, &out), &want, "concat_dropout(ref)");
     // eager 合成（Metal の mul と mask==0 の +0 上書き）。
     let eager = ops
         .mul(
@@ -174,7 +189,7 @@ fn small_kernels_match_reference_and_do_not_wait() {
     });
     let mut want = vec![9.0f32; rows * width];
     split_dropout_backward_ref(&g_host, &mask, rows, block, width, &mut want, 0).unwrap();
-    same(&down(&ops, &out), &want, "split_dropout_backward");
+    same_ftz(&down(&ops, &out), &want, "split_dropout_backward");
 
     // fill_rows（-0 と NaN payload のビットを保つ）
     let mut dst = up(&ops, vec![1.0; 30], &[30]);

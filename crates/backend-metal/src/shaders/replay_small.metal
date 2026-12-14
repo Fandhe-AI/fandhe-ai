@@ -80,7 +80,8 @@ kernel void replay_concat_dropout_f32(
     }
     float m = mask[mi];
     float v = 0.0f;
-    if (m != 0.0f) {
+    // 0 判定はビットで行う（浮動小数の比較は非正規化数を 0 とみなし、ホスト側の `m == 0.0` とずれる）。
+    if ((as_type<uint>(m) & 0x7fffffffu) != 0u) {
         v = src[s] * m;
     }
     out[o] = v;
