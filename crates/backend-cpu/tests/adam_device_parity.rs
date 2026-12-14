@@ -12,7 +12,9 @@
 
 use fandhe_ai_autodiff::nn::optim::{Adam, AdamConfig, AdamW, AdamWConfig};
 use fandhe_ai_backend_cpu::CpuBackendOps;
-use fandhe_ai_tensor_core::{AdamStepConfig, AdamStepKind, BackendError, BackendOps, Tensor};
+use fandhe_ai_tensor_core::{
+    AdamStepConfig, AdamStepKind, AdamStepSegment, BackendError, BackendOps, LambMoments, Tensor,
+};
 
 fn assert_bits_eq(actual: f32, expected: f32, ctx: &str) {
     assert_eq!(
@@ -329,4 +331,105 @@ fn empty_tensor_adam_step_is_a_no_op() {
         .unwrap();
     let out = mem.download(&param_buf).unwrap();
     assert_eq!(out.numel(), 0);
+}
+
+/// grouped AdamW（複数 slot の平坦バッファ・slot ごとの segments）をホストの `AdamW::step` と
+/// 20 step `to_bits` 一致で突き合わせる。係数の式は `adamw.rs` の `bias_terms`・`slot_scalars` と同じ。
+fn run_grouped_adamw_parity(bias_correction: bool, lr: f32, weight_decay: f32) {
+    let ops = CpuBackendOps::new();
+    let mem = ops.memory_ops().unwrap();
+    let shapes: [&[usize]; 4] = [&[3, 2], &[4], &[1, 5], &[2]];
+    let numels: Vec<usize> = shapes.iter().map(|s| s.iter().product()).collect();
+    let total: usize = numels.iter().sum();
+    let cfg = AdamWConfig {
+        lr,
+        weight_decay,
+        ..AdamWConfig::default()
+    };
+    let (beta1, beta2, eps) = (cfg.beta1, cfg.beta2, cfg.eps);
+    let mut host = AdamW::new(cfg)
+        .unwrap()
+        .with_bias_correction(bias_correction);
+    let init: Vec<f32> = (0..total).map(|i| 0.17 * i as f32 - 0.9).collect();
+    let mut host_params: Vec<Tensor<f32>> = Vec::new();
+    let mut off = 0;
+    for (s, &n) in shapes.iter().zip(&numels) {
+        host_params.push(Tensor::new(init[off..off + n].to_vec(), s).unwrap());
+        off += n;
+    }
+    let mut param = mem.upload(&Tensor::new(init, &[total]).unwrap()).unwrap();
+    let mut m = mem.alloc_zeroed(&[total]).unwrap();
+    let mut v = mem.alloc_zeroed(&[total]).unwrap();
+    let (mut b1p, mut b2p) = (1.0f64, 1.0f64);
+
+    for step in 0..20 {
+        let g: Vec<f32> = (0..total)
+            .map(|i| 0.01 * (step as f32 + 1.0) * (i as f32 - 5.0) + 0.002 * i as f32)
+            .collect();
+        let mut host_grads = Vec::new();
+        let mut off = 0;
+        for (s, &n) in shapes.iter().zip(&numels) {
+            host_grads.push(Tensor::new(g[off..off + n].to_vec(), s).unwrap());
+            off += n;
+        }
+        let pg: Vec<_> = host_params.iter().zip(host_grads.iter()).collect();
+        host_params = host.step(&pg).unwrap();
+
+        b1p *= beta1 as f64;
+        b2p *= beta2 as f64;
+        let (bc1, bc2_sqrt) = if bias_correction {
+            (1.0 - b1p, (1.0 - b2p).sqrt() as f32)
+        } else {
+            (1.0, 1.0)
+        };
+        let step_size = (lr as f64 / bc1) as f32;
+        let decay_factor = 1.0 - lr * weight_decay;
+        let segments: Vec<AdamStepSegment> = numels
+            .iter()
+            .map(|&numel| AdamStepSegment {
+                numel,
+                step_size,
+                weight_decay,
+                decay_factor,
+            })
+            .collect();
+        let grad_buf = mem.upload(&Tensor::new(g, &[total]).unwrap()).unwrap();
+        ops.adam_step_device_grouped(
+            &mut param,
+            &grad_buf,
+            LambMoments {
+                m: &mut m,
+                v: &mut v,
+            },
+            &AdamStepConfig {
+                beta1,
+                beta2,
+                eps,
+                weight_decay,
+                decay_factor,
+                step_size,
+                bias_correction2_sqrt: bc2_sqrt,
+                kind: AdamStepKind::Decoupled,
+            },
+            &segments,
+        )
+        .unwrap();
+    }
+    let got = mem.download(&param).unwrap();
+    let got = got.as_slice().unwrap();
+    let want: Vec<f32> = host_params
+        .iter()
+        .flat_map(|t| t.as_slice().unwrap().to_vec())
+        .collect();
+    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+        assert_bits_eq(*a, *b, &format!("bc={bias_correction} index {i}"));
+    }
+}
+
+#[test]
+fn grouped_adamw_matches_host_with_and_without_bias_correction() {
+    for bc in [true, false] {
+        run_grouped_adamw_parity(bc, 1e-3, 0.01);
+        run_grouped_adamw_parity(bc, 3e-3, 0.0);
+    }
 }

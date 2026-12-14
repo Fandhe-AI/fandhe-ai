@@ -74,6 +74,25 @@ pub struct AdamW {
     states: Vec<SlotState>,
 }
 
+/// 補正係数 `(bias_correction1, bias_correction2_sqrt)`。補正なしは `(1.0, 1.0)`。
+/// ホスト経路と常駐経路（`replay::state`）が共有する唯一の導出式。
+pub(crate) fn bias_terms(bias_correction: bool, beta1_pow_t: f64, beta2_pow_t: f64) -> (f64, f32) {
+    if bias_correction {
+        let bias_correction2 = 1.0 - beta2_pow_t;
+        (1.0 - beta1_pow_t, (bias_correction2.sqrt()) as f32)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+/// スロットごとの `(step_size, decay_factor)`（[`bias_terms`] と同じく両経路で共有）。
+pub(crate) fn slot_scalars(lr: f32, weight_decay: f32, bias_correction1: f64) -> (f32, f32) {
+    (
+        (lr as f64 / bias_correction1) as f32,
+        1.0 - lr * weight_decay,
+    )
+}
+
 impl AdamW {
     /// ハイパーパラメータを検証して構築する。`lr`/`weight_decay` は
     /// 有限かつ非負、`beta1`/`beta2` は `[0, 1)`、`eps` は有限かつ正
@@ -291,12 +310,8 @@ impl AdamW {
         self.beta1_pow_t *= self.config.beta1 as f64;
         self.beta2_pow_t *= self.config.beta2 as f64;
         // 補正 OFF でも `beta*_pow_t` は進める（state_dict 形式を変えないため）。
-        let (bias_correction1, bias_correction2_sqrt) = if self.bias_correction {
-            let bias_correction2 = 1.0 - self.beta2_pow_t;
-            (1.0 - self.beta1_pow_t, (bias_correction2.sqrt()) as f32)
-        } else {
-            (1.0, 1.0)
-        };
+        let (bias_correction1, bias_correction2_sqrt) =
+            bias_terms(self.bias_correction, self.beta1_pow_t, self.beta2_pow_t);
 
         let mut out = Vec::with_capacity(params_and_grads.len());
         for ((slot, (param, grad)), hp) in self
@@ -309,8 +324,7 @@ impl AdamW {
             // `self.config.lr`／`self.config.weight_decay` と同値になり、
             // 元の `step()` が外側で 1 回だけ計算していた値と同じ結果
             // になる。イシュー #2173）。
-            let step_size = (hp.lr as f64 / bias_correction1) as f32;
-            let decay_factor = 1.0 - hp.lr * hp.weight_decay;
+            let (step_size, decay_factor) = slot_scalars(hp.lr, hp.weight_decay, bias_correction1);
 
             // `param`/`grad` は読み取り専用の走査のみ（m/v・new_param は
             // 別バッファへ積む）なので、contiguous 入力に対する

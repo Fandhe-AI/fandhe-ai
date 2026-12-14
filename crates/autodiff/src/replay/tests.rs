@@ -465,3 +465,52 @@ fn building_a_plan_does_not_touch_the_tape() {
     assert_eq!(before, snap(&tape));
     assert_eq!(grads_before, grads_of(&tape));
 }
+
+#[test]
+fn plan_buffers_follow_plan_slots() {
+    use super::state::{ParamLayout, PlanBuffers, ResidentState};
+    use super::state_tests::StateTestOps;
+    use crate::replay::lower::SlotKind;
+
+    let c = Cfg::default();
+    let tape = tape_of(c.mode);
+    let (params, loss) = build(&tape, &c);
+    let s = Spec::new(params, loss, &c);
+    let plan = try_build_plan(&tape, &s.rec()).expect("plan");
+    let ops = StateTestOps::new();
+    let layout = ParamLayout::from_plan(&plan).unwrap();
+    assert_eq!(layout.total(), plan.buffers[plan.params_slot.0].len);
+    let mut st = ResidentState::new(&ops, layout, s.opt).unwrap();
+    assert_eq!(st.generation(), 0);
+    let mut bufs = PlanBuffers::alloc(&ops, &plan, &st).unwrap();
+    for (i, b) in plan.buffers.iter().enumerate() {
+        let slot = super::lower::SlotId(i);
+        let got = bufs.get(&st, slot).unwrap();
+        assert_eq!(got.numel(), b.len);
+        match b.kind {
+            SlotKind::Params => assert!(std::ptr::eq(got, st.params())),
+            SlotKind::Grads => assert!(std::ptr::eq(got, st.grads())),
+            _ => {}
+        }
+        assert!(bufs.get_mut(&mut st, slot).is_ok());
+    }
+    assert!(
+        bufs.get(&st, super::lower::SlotId(plan.buffers.len()))
+            .is_err()
+    );
+
+    // 別の形の layout の状態には確保しない。
+    let other = ResidentState::new(&ops, ParamLayout::for_shapes(&[vec![3]]), s.opt).unwrap();
+    assert!(PlanBuffers::alloc(&ops, &plan, &other).is_err());
+
+    // 同じ layout でも別の状態では取り出せない。
+    let mut st2 = ResidentState::new(&ops, ParamLayout::from_plan(&plan).unwrap(), s.opt).unwrap();
+    assert!(bufs.get(&st2, plan.params_slot).is_err());
+    assert!(bufs.get_mut(&mut st2, plan.params_slot).is_err());
+
+    // optimizer 構成が違う状態には確保しない。
+    let mut other_opt = s.opt;
+    other_opt.eps_bits ^= 1;
+    let st3 = ResidentState::new(&ops, ParamLayout::from_plan(&plan).unwrap(), other_opt).unwrap();
+    assert!(PlanBuffers::alloc(&ops, &plan, &st3).is_err());
+}
