@@ -9174,7 +9174,7 @@ fn bce_loss_scale(g_value: f32, n: usize, reduction: Reduction) -> f32 {
 /// の log-sum-exp）と数式の実体を分離しない（`grad.rs` 冒頭 doc）。
 /// `targets` は非追跡のため戻り値は `logits` 側の勾配のみ（呼び出し元
 /// `vjp()` の `CrossEntropyLoss` 分岐参照）。
-fn cross_entropy_loss_vjp(
+pub(crate) fn cross_entropy_loss_vjp(
     logits: &Tensor<f32>,
     targets: &Tensor<i32>,
     class_dim: usize,

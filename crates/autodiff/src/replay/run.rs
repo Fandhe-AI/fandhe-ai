@@ -1,0 +1,1321 @@
+//! 再生ループ（設計 §4.3・§6・§11.1）: 計画と常駐状態で学習 1 step を流し、完了待ちを 2 回にする。
+//!
+//! 1 step の流れ: 入力検査 → ホスト準備（dropout マスク・CSR）→ cb1 の encode → 待ち 1 → ホストの CE →
+//! cb2 の encode（逆伝播・予備・grouped AdamW・後処理）→ 待ち 2 → 検査 → スカラー確定。
+//!
+//! 不変条件:
+//! - 入力の検査は、デバイスへ何かを書く前にすべて済ませる（失敗は `NotRun`）。
+//! - 最初の部品が encode される前の失敗は `NotRun`（計画・状態とも無傷）。以後の失敗は計画を、
+//!   `encode_adamw` 以降の失敗は状態も poison する。ホストへ黙って落とさない。
+//! - 非有限は `Diverged`（params・m・v・スカラーを step 前へ戻す。密な VJP への切替は再生に無い）。
+//! - `commit_adamw` は、待ち・失敗トークン・非有限の検査がすべて通った後にだけ呼ぶ。
+//! - dropout マスクはグローバル RNG から引く。`Diverged` や、マスク生成後の失敗でも消費は戻らない。
+
+use std::ops::Range;
+
+use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolNeed, PAD_FILL};
+use fandhe_ai_tensor_core::replay_ref::{DxHitsBuf, dx_hits_from_arg};
+use fandhe_ai_tensor_core::{
+    BackendError, BackendOps, ColumnBlock, ConvPoolBackwardDeviceArgs, ConvPoolForwardDeviceArgs,
+    DeviceBuffer, DeviceBufferView, DeviceMatrixLayout, DispatchFailureCell, EmbeddingCsr,
+    EmbeddingGradTarget, GemmNnDims, RowFill, Tensor,
+};
+
+use super::UnsupportedReason;
+use super::key::{KeyOp, LeafRole};
+use super::lower::{Part, ReplayPlan, SlotId};
+use super::state::{PlanBuffers, ResidentState};
+use crate::conv_pool_fused::additive_mask_from_valid;
+use crate::error::AutodiffError;
+use crate::eval::{dense_vec_i32, dense_vec_ref};
+use crate::var::Reduction;
+
+/// 埋め込み ids を f32 に符号化できる上限（`upload_embedding_ids_checked` と同じ）。
+const MAX_EXACT_ID: usize = 1 << 24;
+
+fn invalid(msg: impl Into<String>) -> AutodiffError {
+    AutodiffError::InvalidArgument(format!("replay run: {}", msg.into()))
+}
+
+fn mul(a: usize, b: usize) -> Result<usize, AutodiffError> {
+    a.checked_mul(b)
+        .ok_or_else(|| invalid("size overflows usize"))
+}
+
+fn all_finite(v: &[f32]) -> bool {
+    v.iter().fold(true, |ok, x| ok & x.is_finite())
+}
+
+/// 加算マスクの入力。
+#[derive(Clone, Copy)]
+pub(crate) enum MaskInput<'a> {
+    /// 加算マスク葉ごと（葉の `NodeId` 昇順）の `[N, M, T_out]`。値は `0.0` か `PAD_FILL` だけ。
+    Additive(&'a [Tensor<f32>]),
+    /// 有効マスク `[N, T_out]`（`None` は全位置が有効）。`conv1d_relu_masked_max` と同じ変換を行う。
+    Valid(Option<&'a Tensor<bool>>),
+}
+
+pub(crate) struct StepInput<'a> {
+    /// `[B, T]`。
+    pub(crate) ids: &'a Tensor<i32>,
+    pub(crate) masks: MaskInput<'a>,
+    /// `[B]`。
+    pub(crate) targets: &'a Tensor<i32>,
+    pub(crate) lr: f32,
+    pub(crate) weight_decay: f32,
+}
+
+/// 更新後に 0 で埋める params の行（`rows` は行番号の範囲）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZeroRows {
+    pub(crate) param: usize,
+    pub(crate) rows: Range<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PostUpdate {
+    pub(crate) zero_rows: Vec<ZeroRows>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DivergePoint {
+    AfterWait1Pooled,
+    HostCe,
+    AfterWait2Upstream,
+    AfterWait2Params,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum StepOutcome {
+    Applied { loss: f32 },
+    Diverged { at: DivergePoint },
+}
+
+#[derive(Debug)]
+pub(crate) enum ReplayStepError {
+    /// 書き込み前に止まった。計画も状態も無傷（RNG は dropout マスク生成後なら消費済み）。
+    NotRun(AutodiffError),
+    /// 書き込み後の失敗。計画（と、更新を始めていれば状態）は以後使えない。
+    Poisoned(AutodiffError),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReplayCounters {
+    pub(crate) waits_last_step: usize,
+    pub(crate) waits_total: usize,
+    pub(crate) steps_applied: usize,
+    pub(crate) steps_diverged: usize,
+}
+
+/// 失敗を `NotRun`／`Poisoned` のどちらにするかを決める進行段階。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// 入力検査・準備・アップロード。デバイスの計画・状態は変えていない。
+    Pre,
+    /// cb1 の encode 中で、まだ 1 つも部品を積んでいない。
+    FirstPart,
+    /// 部品を積んだ後（待ち 1 の後のホスト処理を含む）。計画は使えない。
+    Active,
+    /// `encode_adamw` 以降。状態も使えない。
+    StateDirty,
+}
+
+struct BranchInfo {
+    o: usize,
+    weight_param: usize,
+    bias_param: Option<usize>,
+    padding: usize,
+    pooled: SlotId,
+    arg: SlotId,
+    grad: SlotId,
+    dx: SlotId,
+    need: ConvPoolNeed,
+    block: ColumnBlock,
+    mask_ix: usize,
+    t_out: usize,
+}
+
+struct MaskLeaf {
+    shape: Vec<usize>,
+}
+
+/// 計画の部品列を、ループが使う形へ読み出したもの（部品の並びが想定と違えば作らない）。
+struct Layout {
+    emb_param: usize,
+    emb_out: SlotId,
+    n: usize,
+    b: usize,
+    t: usize,
+    c: usize,
+    vocab: usize,
+    t_out_slot: SlotId,
+    branches: Vec<BranchInfo>,
+    /// 逆伝播で出会う順の枝番号。
+    order: Vec<usize>,
+    rows: usize,
+    hidden: usize,
+    classes: usize,
+    drop_mask: SlotId,
+    drop_out: SlotId,
+    drop_grad: SlotId,
+    fcw_param: usize,
+    bias_param: usize,
+    mm_out: SlotId,
+    logits_grad: SlotId,
+    t_grad: SlotId,
+    emb_grad: SlotId,
+    padding_idx: Option<usize>,
+    masks: Vec<MaskLeaf>,
+    poff: Vec<usize>,
+    pshape: Vec<Vec<usize>>,
+    p: f32,
+}
+
+fn bad_plan(what: &str) -> AutodiffError {
+    invalid(format!(
+        "plan does not match the replay loop ({what}): {}",
+        UnsupportedReason::PatternMismatch.as_str()
+    ))
+}
+
+impl Layout {
+    fn from_plan(plan: &ReplayPlan) -> Result<Self, AutodiffError> {
+        let mut fwd = plan.forward.iter();
+        let Some(Part::EmbeddingForward {
+            table_param,
+            out: emb_out,
+            n,
+            d,
+        }) = fwd.next()
+        else {
+            return Err(bad_plan("embedding"));
+        };
+        let Some(Part::TransposeCopy {
+            src,
+            dst: t_out_slot,
+            b,
+            t,
+            c,
+        }) = fwd.next()
+        else {
+            return Err(bad_plan("transpose"));
+        };
+        if src != emb_out || *d != *c || mul(*b, *t)? != *n {
+            return Err(bad_plan("embedding shape"));
+        }
+        let mut conv_fwd = Vec::new();
+        let mut rest = Vec::new();
+        for part in fwd {
+            match part {
+                Part::ConvPoolForward { .. } if rest.is_empty() => conv_fwd.push(part),
+                other => rest.push(other),
+            }
+        }
+        let [
+            Part::ConcatDropout {
+                branches: cat_branches,
+                mask: drop_mask,
+                out: drop_out,
+                rows,
+            },
+            Part::GemmNn {
+                a,
+                b_param: fcw_param,
+                out: mm_out,
+                dims,
+            },
+            Part::HostBiasAddCe {
+                mm,
+                bias_param,
+                logits: _,
+                loss: _,
+            },
+        ] = rest.as_slice()
+        else {
+            return Err(bad_plan("forward tail"));
+        };
+        if a != drop_out || mm != mm_out || cat_branches.len() != conv_fwd.len() || *rows != *b {
+            return Err(bad_plan("forward wiring"));
+        }
+        let (hidden, classes) = (dims.k, dims.n);
+        if dims.m != *rows {
+            return Err(bad_plan("gemm dims"));
+        }
+
+        let mut bwd = plan.backward.iter();
+        let (
+            Some(Part::HostCeVjpBiasGrad {
+                grad: logits_grad,
+                bias_param: ce_bias,
+                ..
+            }),
+            Some(Part::LinearBackward {
+                input,
+                weight_param: lin_w,
+                grad_out,
+                dw_param,
+                dx: drop_grad,
+                dims: lin_dims,
+            }),
+            Some(Part::SplitDropoutBackward {
+                grad_in,
+                mask: split_mask,
+                branches: split_branches,
+            }),
+        ) = (bwd.next(), bwd.next(), bwd.next())
+        else {
+            return Err(bad_plan("backward head"));
+        };
+        if ce_bias != bias_param
+            || input != drop_out
+            || lin_w != fcw_param
+            || dw_param != fcw_param
+            || grad_out != logits_grad
+            || lin_dims != dims
+            || grad_in != drop_grad
+            || split_mask != drop_mask
+            || split_branches.len() != conv_fwd.len()
+        {
+            return Err(bad_plan("backward head wiring"));
+        }
+        let mut conv_bwd = Vec::new();
+        let mut tail = Vec::new();
+        for part in bwd {
+            match part {
+                Part::ConvPoolBackward { .. } if tail.is_empty() => conv_bwd.push(part),
+                other => tail.push(other),
+            }
+        }
+        let [
+            Part::MergeAdd { target, sources },
+            Part::TransposeBackward {
+                src: tb_src,
+                dst: emb_grad,
+                b: tb_b,
+                t: tb_t,
+                c: tb_c,
+            },
+            Part::EmbeddingBackwardCsr {
+                grad_in,
+                table_param: emb_table,
+                padding_idx,
+            },
+        ] = tail.as_slice()
+        else {
+            return Err(bad_plan("backward tail"));
+        };
+        if tb_src != target
+            || (tb_b, tb_t, tb_c) != (b, t, c)
+            || grad_in != emb_grad
+            || emb_table != table_param
+            || conv_bwd.len() != conv_fwd.len()
+        {
+            return Err(bad_plan("backward tail wiring"));
+        }
+        match plan.update.as_slice() {
+            [Part::AdamWGrouped { params }] if params.iter().copied().eq(0..plan.params.len()) => {}
+            _ => return Err(bad_plan("update")),
+        }
+
+        // 加算マスク葉と、枝ごとの葉の対応。
+        let nodes = &plan.key.nodes;
+        let mut leaf_nodes: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| matches!(n.op, KeyOp::Leaf(LeafRole::StepAddMask)))
+            .map(|(i, _)| i)
+            .collect();
+        leaf_nodes.sort_unstable();
+        let concat = nodes
+            .iter()
+            .find(|n| matches!(n.op, KeyOp::Concat { .. }))
+            .ok_or_else(|| bad_plan("concat node"))?;
+        if concat.inputs.len() != conv_fwd.len() {
+            return Err(bad_plan("concat inputs"));
+        }
+        let masks: Vec<MaskLeaf> = leaf_nodes
+            .iter()
+            .map(|&i| MaskLeaf {
+                shape: nodes[i].shape.clone(),
+            })
+            .collect();
+
+        let mut branches = Vec::with_capacity(conv_fwd.len());
+        for (i, part) in conv_fwd.iter().enumerate() {
+            let Part::ConvPoolForward {
+                branch,
+                input: fin,
+                weight_param,
+                bias_param: fb,
+                padding,
+                pooled,
+                arg,
+            } = part
+            else {
+                return Err(bad_plan("conv forward"));
+            };
+            if *branch != i || fin != t_out_slot || cat_branches[i].0 != *pooled {
+                return Err(bad_plan("conv forward wiring"));
+            }
+            let conv_node = nodes
+                .get(concat.inputs[i])
+                .ok_or_else(|| bad_plan("conv node"))?;
+            let mask_node = *conv_node
+                .inputs
+                .last()
+                .ok_or_else(|| bad_plan("conv mask"))?;
+            let mask_ix = leaf_nodes
+                .binary_search(&mask_node)
+                .map_err(|_| bad_plan("mask leaf"))?;
+            let ms = &masks[mask_ix].shape;
+            let o = plan
+                .params
+                .get(*weight_param)
+                .and_then(|p| p.shape.first().copied())
+                .ok_or_else(|| bad_plan("conv weight"))?;
+            let [mn, mm_dim, t_out] = ms.as_slice() else {
+                return Err(bad_plan("mask rank"));
+            };
+            if *mn != *b || (*mm_dim != 1 && *mm_dim != o) || *t_out == 0 {
+                return Err(bad_plan("mask shape"));
+            }
+            let Some(bp) = conv_bwd.iter().find_map(|p| match p {
+                Part::ConvPoolBackward {
+                    branch,
+                    need,
+                    input,
+                    weight_param: bw,
+                    bias_param: bb,
+                    arg: barg,
+                    grad,
+                    dx: Some(dx),
+                    padding: bpad,
+                } if *branch == i => Some((need, input, bw, bb, barg, grad, dx, bpad)),
+                _ => None,
+            }) else {
+                return Err(bad_plan("conv backward"));
+            };
+            let (need, binput, bw, bb, barg, grad, dx, bpad) = bp;
+            if binput != t_out_slot
+                || bw != weight_param
+                || bb != fb
+                || barg != arg
+                || bpad != padding
+                || split_branches[i].0 != *grad
+                || split_branches[i].1 != cat_branches[i].1
+                || !need.dw
+                || !need.dx
+                || need.db != fb.is_some()
+            {
+                return Err(bad_plan("conv backward wiring"));
+            }
+            branches.push(BranchInfo {
+                o,
+                weight_param: *weight_param,
+                bias_param: *fb,
+                padding: *padding,
+                pooled: *pooled,
+                arg: *arg,
+                grad: *grad,
+                dx: *dx,
+                need: *need,
+                block: cat_branches[i].1,
+                mask_ix,
+                t_out: *t_out,
+            });
+        }
+        let order: Vec<usize> = conv_bwd
+            .iter()
+            .map(|p| match p {
+                Part::ConvPoolBackward { branch, .. } => *branch,
+                _ => usize::MAX,
+            })
+            .collect();
+        let mut seen = vec![false; branches.len()];
+        for &i in &order {
+            match seen.get_mut(i) {
+                Some(s) if !*s => *s = true,
+                _ => return Err(bad_plan("conv backward order")),
+            }
+        }
+        if sources.len() != order.len()
+            || sources
+                .iter()
+                .zip(&order)
+                .any(|(s, &i)| *s != branches[i].dx)
+        {
+            return Err(bad_plan("merge sources"));
+        }
+        let width = branches.iter().try_fold(0usize, |a, br| {
+            a.checked_add(br.o).ok_or_else(|| bad_plan("width"))
+        })?;
+        if width != hidden || branches.iter().any(|br| br.block.total_cols != hidden) {
+            return Err(bad_plan("hidden width"));
+        }
+
+        // どの param の勾配も、この step でちょうど 1 回ずつ書かれる。
+        let mut written = vec![0u32; plan.params.len()];
+        let mut mark = |i: usize| -> Result<(), AutodiffError> {
+            *written.get_mut(i).ok_or_else(|| bad_plan("param index"))? += 1;
+            Ok(())
+        };
+        mark(*emb_table)?;
+        mark(*fcw_param)?;
+        mark(*bias_param)?;
+        for br in &branches {
+            mark(br.weight_param)?;
+            if let Some(bp) = br.bias_param {
+                mark(bp)?;
+            }
+        }
+        if written.iter().any(|&w| w != 1) {
+            return Err(bad_plan("gradient coverage"));
+        }
+
+        let vocab = plan
+            .params
+            .get(*table_param)
+            .and_then(|p| p.shape.first().copied())
+            .ok_or_else(|| bad_plan("embedding table"))?;
+        if vocab > MAX_EXACT_ID {
+            return Err(invalid("vocabulary is too large to encode ids as f32"));
+        }
+        let p = plan
+            .key
+            .dropout_p_bits
+            .map(f32::from_bits)
+            .ok_or_else(|| bad_plan("dropout p"))?;
+        Ok(Self {
+            emb_param: *table_param,
+            emb_out: *emb_out,
+            n: *n,
+            b: *b,
+            t: *t,
+            c: *c,
+            vocab,
+            t_out_slot: *t_out_slot,
+            branches,
+            order,
+            rows: *rows,
+            hidden,
+            classes,
+            drop_mask: *drop_mask,
+            drop_out: *drop_out,
+            drop_grad: *drop_grad,
+            fcw_param: *fcw_param,
+            bias_param: *bias_param,
+            mm_out: *mm_out,
+            logits_grad: *logits_grad,
+            t_grad: *target,
+            emb_grad: *emb_grad,
+            padding_idx: *padding_idx,
+            masks,
+            poff: plan.params.iter().map(|p| p.offset).collect(),
+            pshape: plan.params.iter().map(|p| p.shape.clone()).collect(),
+            p,
+        })
+    }
+}
+
+/// ループ専用のバッファ（計画のスロットに無い入力と bias の写し）。
+struct StepBuffers {
+    ids: DeviceBuffer<f32>,
+    masks: Vec<DeviceBuffer<f32>>,
+    bias_stage: DeviceBuffer<f32>,
+}
+
+/// 1 step のホスト準備の結果。
+struct Prepared {
+    ids: Tensor<f32>,
+    masks: Vec<Tensor<f32>>,
+    offsets: Vec<u32>,
+    perm: Vec<u32>,
+}
+
+/// ids から embedding 逆伝播の CSR を作る（計数ソート。行ごとの添字は昇順）。
+fn build_embedding_csr(ids: &[i32], vocab: usize) -> Result<(Vec<u32>, Vec<u32>), AutodiffError> {
+    u32::try_from(ids.len()).map_err(|_| invalid("too many ids for a CSR"))?;
+    let rows = vocab
+        .checked_add(1)
+        .filter(|&r| u32::try_from(r).is_ok())
+        .ok_or_else(|| invalid("vocabulary is too large for a CSR"))?;
+    let mut offsets = vec![0u32; rows];
+    let row_of = |id: i32| -> Result<usize, AutodiffError> {
+        usize::try_from(id)
+            .ok()
+            .filter(|&r| r < vocab)
+            .ok_or_else(|| invalid(format!("id {id} is outside 0..{vocab}")))
+    };
+    for &id in ids {
+        offsets[row_of(id)? + 1] += 1;
+    }
+    for r in 0..rows - 1 {
+        offsets[r + 1] += offsets[r];
+    }
+    let mut next = offsets.clone();
+    let mut perm = vec![0u32; ids.len()];
+    for (i, &id) in ids.iter().enumerate() {
+        let r = row_of(id)?;
+        let slot = perm
+            .get_mut(next[r] as usize)
+            .ok_or_else(|| invalid("CSR position is out of range"))?;
+        // `ids.len()` が u32 に収まることは確認済み。
+        *slot = i as u32;
+        next[r] += 1;
+    }
+    Ok((offsets, perm))
+}
+
+fn upload(
+    ops: &dyn BackendOps,
+    t: &Tensor<f32>,
+    dst: &mut DeviceBuffer<f32>,
+    offset: usize,
+) -> Result<(), AutodiffError> {
+    let mem = ops
+        .memory_ops()
+        .ok_or_else(|| BackendError::Unsupported("replay run: backend has no MemoryOps".into()))?;
+    mem.upload_into(t, dst, offset)?;
+    Ok(())
+}
+
+fn tensor(data: Vec<f32>, shape: &[usize]) -> Result<Tensor<f32>, AutodiffError> {
+    Ok(Tensor::new(data, shape)?)
+}
+
+/// `slots` の出力バッファを取り出して `f` に渡し、必ず戻す（`f` の失敗でも戻す）。
+fn with_taken<R>(
+    bufs: &mut PlanBuffers,
+    slots: &[SlotId],
+    f: impl FnOnce(&PlanBuffers, &mut [DeviceBuffer<f32>]) -> Result<R, AutodiffError>,
+) -> Result<R, AutodiffError> {
+    let mut taken = Vec::with_capacity(slots.len());
+    for &s in slots {
+        match bufs.take(s) {
+            Ok(b) => taken.push(b),
+            Err(e) => {
+                for (&s, b) in slots.iter().zip(taken) {
+                    bufs.put(s, b)?;
+                }
+                return Err(e);
+            }
+        }
+    }
+    let r = f(bufs, &mut taken);
+    for (&s, b) in slots.iter().zip(taken) {
+        bufs.put(s, b)?;
+    }
+    r
+}
+
+fn view<'a>(
+    b: &'a DeviceBuffer<f32>,
+    offset: usize,
+    shape: &'a [usize],
+) -> Result<DeviceBufferView<'a>, AutodiffError> {
+    Ok(DeviceBufferView::new(b, offset, shape)?)
+}
+
+/// 記録済みの 1 計画を再生する実行器。`!Send`。
+pub(crate) struct ReplayRunner {
+    plan: ReplayPlan,
+    bufs: PlanBuffers,
+    step: StepBuffers,
+    lay: Layout,
+    post: PostUpdate,
+    poisoned: bool,
+    counters: ReplayCounters,
+    token: DispatchFailureCell,
+}
+
+impl ReplayRunner {
+    /// 部品の並び・配線・勾配の被覆・後処理の範囲を検査し、ループ専用バッファを確保する。
+    pub(crate) fn new(
+        ops: &dyn BackendOps,
+        plan: ReplayPlan,
+        bufs: PlanBuffers,
+        state: &ResidentState,
+        post: PostUpdate,
+    ) -> Result<Self, AutodiffError> {
+        bufs.validate(state)?;
+        let lay = Layout::from_plan(&plan)?;
+        for z in &post.zero_rows {
+            let shape = lay
+                .pshape
+                .get(z.param)
+                .ok_or_else(|| invalid("post-update param is out of range"))?;
+            let [rows, _] = shape.as_slice() else {
+                return Err(invalid("post-update param must be rank 2"));
+            };
+            if z.rows.start > z.rows.end || z.rows.end > *rows {
+                return Err(invalid("post-update rows are out of range"));
+            }
+        }
+        let mem = ops.memory_ops().ok_or_else(|| {
+            BackendError::Unsupported("replay run: backend has no MemoryOps".into())
+        })?;
+        let alloc = |len: usize| -> Result<DeviceBuffer<f32>, AutodiffError> {
+            let b = mem.alloc_zeroed(&[len])?;
+            if b.device() != ops.device() || b.generation() != state.generation() {
+                return Err(BackendError::DeviceMismatch.into());
+            }
+            Ok(b)
+        };
+        let masks = lay
+            .masks
+            .iter()
+            .map(|m| alloc(m.shape.iter().try_fold(1usize, |a, &d| mul(a, d))?))
+            .collect::<Result<Vec<_>, _>>()?;
+        let step = StepBuffers {
+            ids: alloc(lay.n)?,
+            masks,
+            bias_stage: alloc(lay.classes)?,
+        };
+        Ok(Self {
+            plan,
+            bufs,
+            step,
+            lay,
+            post,
+            poisoned: false,
+            counters: ReplayCounters::default(),
+            token: DispatchFailureCell::new(),
+        })
+    }
+
+    pub(crate) fn counters(&self) -> ReplayCounters {
+        self.counters
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    pub(crate) fn plan(&self) -> &ReplayPlan {
+        &self.plan
+    }
+
+    /// 直前の step が読んだ GEMM 出力と lin_b（テスト用）。
+    #[cfg(test)]
+    pub(super) fn read_mm_and_bias(
+        &self,
+        ops: &dyn BackendOps,
+    ) -> Result<(Tensor<f32>, Tensor<f32>), AutodiffError> {
+        let mem = ops.memory_ops().ok_or_else(|| invalid("no MemoryOps"))?;
+        let mm = mem.download(self.bufs.slot(self.lay.mm_out)?)?;
+        let mm = tensor(
+            dense_vec_ref(&mm).to_vec(),
+            &[self.lay.rows, self.lay.classes],
+        )?;
+        Ok((mm, mem.download(&self.step.bias_stage)?))
+    }
+
+    /// 学習 1 step を流す。
+    pub(crate) fn step(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+        input: &StepInput<'_>,
+    ) -> Result<StepOutcome, ReplayStepError> {
+        if self.poisoned {
+            return Err(ReplayStepError::Poisoned(invalid("runner is poisoned")));
+        }
+        if state.is_poisoned() {
+            return Err(ReplayStepError::Poisoned(invalid("state is poisoned")));
+        }
+        self.counters.waits_last_step = 0;
+        let mut stage = Stage::Pre;
+        match self.run(ops, state, input, &mut stage) {
+            Ok(outcome) => {
+                match outcome {
+                    StepOutcome::Applied { .. } => self.counters.steps_applied += 1,
+                    StepOutcome::Diverged { .. } => self.counters.steps_diverged += 1,
+                }
+                Ok(outcome)
+            }
+            Err(e) => Err(match stage {
+                Stage::Pre | Stage::FirstPart => ReplayStepError::NotRun(e),
+                Stage::Active => {
+                    self.poisoned = true;
+                    ReplayStepError::Poisoned(e)
+                }
+                Stage::StateDirty => {
+                    self.poisoned = true;
+                    state.poison();
+                    ReplayStepError::Poisoned(e)
+                }
+            }),
+        }
+    }
+
+    fn wait(&mut self, ops: &dyn BackendOps) -> Result<(), AutodiffError> {
+        self.counters.waits_last_step += 1;
+        self.counters.waits_total += 1;
+        ops.synchronize_device()?;
+        if let Some(e) = self.token.take() {
+            return Err(e.into());
+        }
+        if self.token.is_set() {
+            return Err(invalid("failure token is poisoned"));
+        }
+        Ok(())
+    }
+
+    /// 入力の検査と、アップロードするホスト値の準備。デバイスには触れない。
+    fn check_inputs(&self, input: &StepInput<'_>) -> Result<Prepared, AutodiffError> {
+        let lay = &self.lay;
+        if input.ids.shape() != [lay.b, lay.t] {
+            return Err(invalid(format!(
+                "ids must be [{}, {}], got {:?}",
+                lay.b,
+                lay.t,
+                input.ids.shape()
+            )));
+        }
+        let ids = dense_vec_i32(input.ids);
+        if let Some(id) = ids
+            .iter()
+            .find(|&&id| usize::try_from(id).map_or(true, |r| r >= lay.vocab))
+        {
+            return Err(invalid(format!("id {id} is outside 0..{}", lay.vocab)));
+        }
+        if input.targets.shape() != [lay.rows] {
+            return Err(invalid(format!(
+                "targets must be [{}], got {:?}",
+                lay.rows,
+                input.targets.shape()
+            )));
+        }
+        if let Some(t) = dense_vec_i32(input.targets)
+            .iter()
+            .find(|&&t| usize::try_from(t).map_or(true, |c| c >= lay.classes))
+        {
+            return Err(invalid(format!("target {t} is outside 0..{}", lay.classes)));
+        }
+        let masks = match input.masks {
+            MaskInput::Additive(ts) => {
+                if ts.len() != lay.masks.len() {
+                    return Err(invalid(format!(
+                        "expected {} masks, got {}",
+                        lay.masks.len(),
+                        ts.len()
+                    )));
+                }
+                ts.to_vec()
+            }
+            MaskInput::Valid(valid) => {
+                let mut out = Vec::with_capacity(lay.masks.len());
+                for m in &lay.masks {
+                    let [n, 1, t_out] = m.shape.as_slice() else {
+                        return Err(invalid("a valid mask needs [N, 1, T_out] mask leaves"));
+                    };
+                    let too_large = || invalid("mask is too large");
+                    let data = additive_mask_from_valid(valid, *n, *t_out, &too_large)?;
+                    out.push(tensor(data, &m.shape)?);
+                }
+                out
+            }
+        };
+        for (m, leaf) in masks.iter().zip(&lay.masks) {
+            if m.shape() != leaf.shape.as_slice() {
+                return Err(invalid(format!(
+                    "mask must be {:?}, got {:?}",
+                    leaf.shape,
+                    m.shape()
+                )));
+            }
+            let t_out = leaf.shape[2];
+            let data = dense_vec_ref(m);
+            let (zero, pad) = (0.0f32.to_bits(), PAD_FILL.to_bits());
+            if data
+                .iter()
+                .any(|v| v.to_bits() != zero && v.to_bits() != pad)
+            {
+                return Err(invalid("mask values must be 0.0 or PAD_FILL"));
+            }
+            if data
+                .chunks_exact(t_out)
+                .any(|row| row.iter().all(|v| v.to_bits() == pad))
+            {
+                return Err(invalid("a mask row has no valid position"));
+            }
+        }
+        let (offsets, perm) = build_embedding_csr(&ids, lay.vocab)?;
+        let ids_f32 = tensor(ids.iter().map(|&i| i as f32).collect(), &[lay.n])?;
+        Ok(Prepared {
+            ids: ids_f32,
+            masks,
+            offsets,
+            perm,
+        })
+    }
+
+    fn run(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+        input: &StepInput<'_>,
+        stage: &mut Stage,
+    ) -> Result<StepOutcome, AutodiffError> {
+        self.bufs.validate(state)?;
+        if ops.device() != self.plan.key.device {
+            return Err(BackendError::DeviceMismatch.into());
+        }
+        let prep = self.check_inputs(input)?;
+        let pending = state.prepare_adamw(input.lr, input.weight_decay)?;
+
+        // dropout マスクは eager と同じ関数・同じ位置（グローバル RNG の消費順を保つ）で作る。
+        let drop_mask = crate::grad::dropout_mask(&[self.lay.rows, self.lay.hidden], self.lay.p)?;
+        upload(ops, &prep.ids, &mut self.step.ids, 0)?;
+        for (m, buf) in prep.masks.iter().zip(self.step.masks.iter_mut()) {
+            upload(ops, m, buf, 0)?;
+        }
+        upload(ops, &drop_mask, self.bufs.slot_mut(self.lay.drop_mask)?, 0)?;
+
+        *stage = Stage::FirstPart;
+        self.encode_cb1(ops, state, stage)?;
+        self.wait(ops)?;
+
+        let host = match self.host_phase(ops, state, input, &prep)? {
+            Ok(h) => h,
+            Err(at) => return Ok(StepOutcome::Diverged { at }),
+        };
+        self.encode_cb2(ops, state, &prep, &host, &pending, stage)?;
+        self.wait(ops)?;
+
+        if let Some(at) = self.check_after_wait2(ops, state)? {
+            // 予備から戻し、戻しの完了を待つ（このときだけ待ちが 3 回になる）。
+            state.restore_reserve(ops, &self.token)?;
+            self.wait(ops)?;
+            return Ok(StepOutcome::Diverged { at });
+        }
+        state.commit_adamw(pending)?;
+        Ok(StepOutcome::Applied { loss: host.loss })
+    }
+
+    fn encode_cb1(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &ResidentState,
+        stage: &mut Stage,
+    ) -> Result<(), AutodiffError> {
+        let Self {
+            bufs,
+            step,
+            lay,
+            token,
+            ..
+        } = self;
+        let token = &*token;
+        let (n, d, b, t, c) = (lay.n, lay.c, lay.b, lay.t, lay.c);
+        let params = state.params();
+
+        // Embedding。`_into` は出力の形が `[n, d]` であることを要るため付け替え、
+        // 未対応なら確保版へ進む（どちらもデバイス上の部品）。
+        let w = view(params, lay.poff[lay.emb_param], &lay.pshape[lay.emb_param])?;
+        let ids_shape = [n];
+        let ids = view(&step.ids, 0, &ids_shape)?;
+        with_taken(bufs, &[lay.emb_out], |_, outs| {
+            outs[0].reshape_in_place(&[n, d])?;
+            match ops.embedding_forward_device_into_tracked(ids, w, &mut outs[0], token) {
+                Ok(()) => Ok(()),
+                Err(BackendError::Unsupported(_)) => {
+                    outs[0] = ops.embedding_forward_device_tracked(ids, w, token)?;
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
+        })?;
+        *stage = Stage::Active;
+
+        let src_shape = [b, t, c];
+        with_taken(bufs, &[lay.t_out_slot], |bufs, outs| {
+            let src = view(bufs.slot(lay.emb_out)?, 0, &src_shape)?;
+            ops.transpose_copy_tracked(src, &mut outs[0], 0, token)?;
+            Ok(())
+        })?;
+
+        let x_shape = [b, c, t];
+        for br in &lay.branches {
+            let w = view(
+                params,
+                lay.poff[br.weight_param],
+                &lay.pshape[br.weight_param],
+            )?;
+            let bias = br
+                .bias_param
+                .map(|i| view(params, lay.poff[i], &lay.pshape[i]))
+                .transpose()?;
+            let mshape = &lay.masks[br.mask_ix].shape;
+            let mask = view(&step.masks[br.mask_ix], 0, mshape)?;
+            with_taken(bufs, &[br.pooled, br.arg], |bufs, outs| {
+                let x = view(bufs.slot(lay.t_out_slot)?, 0, &x_shape)?;
+                let args = ConvPoolForwardDeviceArgs {
+                    x,
+                    w,
+                    b: bias,
+                    mask,
+                    padding: br.padding,
+                };
+                let [pooled, arg] = outs else {
+                    return Err(invalid("conv outputs"));
+                };
+                ops.conv1d_relu_add_max_forward_tracked(args, pooled, arg, token)?;
+                Ok(())
+            })?;
+        }
+
+        let drop_shape = [lay.rows, lay.hidden];
+        for br in &lay.branches {
+            let pshape = [lay.rows, br.o];
+            with_taken(bufs, &[lay.drop_out], |bufs, outs| {
+                let src = view(bufs.slot(br.pooled)?, 0, &pshape)?;
+                let mask = view(bufs.slot(lay.drop_mask)?, 0, &drop_shape)?;
+                ops.concat_dropout_tracked(src, mask, br.block, &mut outs[0], 0, token)?;
+                Ok(())
+            })?;
+        }
+
+        let (kshape, nshape) = ([lay.hidden, lay.classes], [lay.rows, lay.hidden]);
+        let fcw = view(params, lay.poff[lay.fcw_param], &kshape)?;
+        let dims = GemmNnDims {
+            m: lay.rows,
+            n: lay.classes,
+            k: lay.hidden,
+        };
+        with_taken(bufs, &[lay.mm_out], |bufs, outs| {
+            let a = view(bufs.slot(lay.drop_out)?, 0, &nshape)?;
+            ops.gemm_nn_auto_tracked(a, fcw, dims, &mut outs[0], 0, token)?;
+            Ok(())
+        })?;
+
+        // lin_b の現在値を小さなバッファへ写し、待ち 1 の後の読み出しに含める（待ちを増やさない）。
+        let bshape = [1, lay.classes, 1];
+        let bsrc = view(params, lay.poff[lay.bias_param], &bshape)?;
+        ops.transpose_copy_tracked(bsrc, &mut step.bias_stage, 0, token)?;
+        Ok(())
+    }
+
+    /// 待ち 1 の後: 読み出し・非有限の検査・ホストの CE・当たり表。非有限は `Err(at)`（状態は書いていない）。
+    fn host_phase(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+        input: &StepInput<'_>,
+        _prep: &Prepared,
+    ) -> Result<Result<HostValues, DivergePoint>, AutodiffError> {
+        let Self {
+            bufs, step, lay, ..
+        } = self;
+        let mem = ops
+            .memory_ops()
+            .ok_or_else(|| BackendError::Unsupported("replay run: no MemoryOps".into()))?;
+        let k = lay.branches.len();
+        let mut reads: Vec<&DeviceBuffer<f32>> = Vec::with_capacity(2 * k + 2);
+        for br in &lay.branches {
+            reads.push(bufs.slot(br.pooled)?);
+        }
+        for br in &lay.branches {
+            reads.push(bufs.slot(br.arg)?);
+        }
+        reads.push(bufs.slot(lay.mm_out)?);
+        reads.push(&step.bias_stage);
+        let got = mem.download_many(&reads)?;
+        if got.len() != reads.len() {
+            return Err(invalid("download_many returned a wrong count"));
+        }
+        for t in &got[..k] {
+            if !all_finite(&dense_vec_ref(t)) {
+                return Ok(Err(DivergePoint::AfterWait1Pooled));
+            }
+        }
+        let mut hits = Vec::with_capacity(k);
+        for (br, t) in lay.branches.iter().zip(&got[k..2 * k]) {
+            let arg: Vec<i32> = dense_vec_ref(t)
+                .iter()
+                .map(|v| v.to_bits() as i32)
+                .collect();
+            hits.push(dx_hits_from_arg(&arg, lay.rows, br.o, br.t_out)?);
+        }
+        let mm = tensor(
+            dense_vec_ref(&got[2 * k]).to_vec(),
+            &[lay.rows, lay.classes],
+        )?;
+        let bias = tensor(dense_vec_ref(&got[2 * k + 1]).to_vec(), &[lay.classes])?;
+
+        // CE は autodiff の既存関数をそのまま呼ぶ（式を写さない）。
+        let logits = crate::eval::add(&mm, &bias);
+        let loss = crate::eval::cross_entropy_loss(&logits, input.targets, 1, Reduction::Mean);
+        let loss_v = dense_vec_ref(&loss).first().copied().unwrap_or(f32::NAN);
+        let seed = Tensor::full(loss.shape(), 1.0f32)?;
+        let dlogits =
+            crate::grad::cross_entropy_loss_vjp(&logits, input.targets, 1, Reduction::Mean, &seed);
+        if !loss_v.is_finite() || !all_finite(&dense_vec_ref(&dlogits)) {
+            return Ok(Err(DivergePoint::HostCe));
+        }
+        let bias_grad = tensor(crate::eval::reduce_bias_grad_rows(&dlogits), &[lay.classes])?;
+
+        // cb2 の前に書く（待ち 1 の後で実行中の仕事はない）。
+        upload(ops, &dlogits, bufs.slot_mut(lay.logits_grad)?, 0)?;
+        upload(ops, &bias_grad, state.grads_mut(), lay.poff[lay.bias_param])?;
+        Ok(Ok(HostValues { loss: loss_v, hits }))
+    }
+
+    fn encode_cb2(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+        prep: &Prepared,
+        host: &HostValues,
+        pending: &super::state::PendingAdamW,
+        stage: &mut Stage,
+    ) -> Result<(), AutodiffError> {
+        let Self {
+            bufs,
+            lay,
+            token,
+            post,
+            ..
+        } = self;
+        let token = &*token;
+        let (rows, hidden, classes) = (lay.rows, lay.hidden, lay.classes);
+        let (b, t, c) = (lay.b, lay.t, lay.c);
+        let drop_shape = [rows, hidden];
+        let g_shape = [rows, classes];
+        let w_shape = [hidden, classes];
+
+        // linear の dX（drop_grad）と dW（grads の fc_w 区間）。
+        {
+            let (params, _) = state.split_params_grads()?;
+            let fcw = view(params, lay.poff[lay.fcw_param], &w_shape)?;
+            with_taken(bufs, &[lay.drop_grad], |bufs, outs| {
+                let g = view(bufs.slot(lay.logits_grad)?, 0, &g_shape)?;
+                ops.gemm_fp32_strict_into_device_tracked(
+                    g,
+                    DeviceMatrixLayout::RowMajor,
+                    fcw,
+                    DeviceMatrixLayout::Transposed,
+                    &mut outs[0],
+                    0,
+                    None,
+                    token,
+                )?;
+                Ok(())
+            })?;
+        }
+        {
+            let a = view(bufs.slot(lay.drop_out)?, 0, &drop_shape)?;
+            let g = view(bufs.slot(lay.logits_grad)?, 0, &g_shape)?;
+            ops.gemm_fp32_strict_into_device_tracked(
+                a,
+                DeviceMatrixLayout::Transposed,
+                g,
+                DeviceMatrixLayout::RowMajor,
+                state.grads_mut(),
+                lay.poff[lay.fcw_param],
+                None,
+                token,
+            )?;
+        }
+
+        for br in &lay.branches {
+            with_taken(bufs, &[br.grad], |bufs, outs| {
+                let g = view(bufs.slot(lay.drop_grad)?, 0, &drop_shape)?;
+                let mask = view(bufs.slot(lay.drop_mask)?, 0, &drop_shape)?;
+                ops.split_dropout_backward_tracked(
+                    g,
+                    mask,
+                    br.block,
+                    br.o,
+                    &mut outs[0],
+                    0,
+                    token,
+                )?;
+                Ok(())
+            })?;
+        }
+
+        let x_shape = [b, c, t];
+        for &i in &lay.order {
+            let br = &lay.branches[i];
+            let og = [rows, br.o];
+            let hit = host
+                .hits
+                .get(i)
+                .ok_or_else(|| invalid("missing hits for a branch"))?;
+            let (params, grads) = state.split_params_grads()?;
+            let w = view(
+                params,
+                lay.poff[br.weight_param],
+                &lay.pshape[br.weight_param],
+            )?;
+            with_taken(bufs, &[br.dx], |bufs, outs| {
+                let args = ConvPoolBackwardDeviceArgs {
+                    x: view(bufs.slot(lay.t_out_slot)?, 0, &x_shape)?,
+                    w,
+                    arg: view(bufs.slot(br.arg)?, 0, &og)?,
+                    g: view(bufs.slot(br.grad)?, 0, &og)?,
+                    padding: br.padding,
+                    need: br.need,
+                    dw_offset: br.need.dw.then(|| lay.poff[br.weight_param]),
+                    db_offset: br.bias_param.filter(|_| br.need.db).map(|i| lay.poff[i]),
+                    dx_hits: Some(hit.view()),
+                };
+                ops.conv1d_relu_add_max_backward_tracked(
+                    args,
+                    grads,
+                    Some((&mut outs[0], 0)),
+                    token,
+                )?;
+                Ok(())
+            })?;
+        }
+
+        // dX の合流 `(s0 + s1) + s2`。
+        let merge_shape = [mul(b, c)?, t];
+        let first = lay.branches[lay.order[0]].dx;
+        let acc = if lay.order.len() == 1 {
+            None
+        } else {
+            let mut acc = {
+                let a = view(bufs.slot(first)?, 0, &merge_shape)?;
+                let s1 = view(bufs.slot(lay.branches[lay.order[1]].dx)?, 0, &merge_shape)?;
+                ops.residual_add_device_tracked(
+                    a,
+                    DeviceMatrixLayout::RowMajor,
+                    s1,
+                    DeviceMatrixLayout::RowMajor,
+                    token,
+                )?
+            };
+            for &i in &lay.order[2..] {
+                let s = view(bufs.slot(lay.branches[i].dx)?, 0, &merge_shape)?;
+                let a = view(&acc, 0, &merge_shape)?;
+                acc = ops.residual_add_device_tracked(
+                    a,
+                    DeviceMatrixLayout::RowMajor,
+                    s,
+                    DeviceMatrixLayout::RowMajor,
+                    token,
+                )?;
+            }
+            Some(acc)
+        };
+        match acc {
+            Some(acc) => {
+                let _old = bufs.take(lay.t_grad)?;
+                bufs.put(lay.t_grad, acc)?;
+            }
+            None => {
+                let flat = [1, mul(mul(b, c)?, t)?, 1];
+                with_taken(bufs, &[lay.t_grad], |bufs, outs| {
+                    let src = view(bufs.slot(first)?, 0, &flat)?;
+                    ops.transpose_copy_tracked(src, &mut outs[0], 0, token)?;
+                    Ok(())
+                })?;
+            }
+        }
+        with_taken(bufs, &[lay.emb_grad], |bufs, outs| {
+            let src = view(bufs.slot(lay.t_grad)?, 0, &x_shape)?;
+            ops.transpose_copy_tracked(src, &mut outs[0], 0, token)?;
+            Ok(())
+        })?;
+        {
+            let g_shape = [lay.n, lay.c];
+            let g = view(bufs.slot(lay.emb_grad)?, 0, &g_shape)?;
+            ops.embedding_backward_csr_tracked(
+                EmbeddingCsr {
+                    offsets: &prep.offsets,
+                    perm: &prep.perm,
+                },
+                g,
+                EmbeddingGradTarget {
+                    offset: lay.poff[lay.emb_param],
+                    num_embeddings: lay.vocab,
+                    padding_idx: lay.padding_idx,
+                },
+                state.grads_mut(),
+                token,
+            )?;
+        }
+
+        // 予備の取得から更新・後処理まで。
+        state.snapshot_reserve(ops, token)?;
+        *stage = Stage::StateDirty;
+        state.encode_adamw(ops, pending, token)?;
+        for z in &post.zero_rows {
+            let row_len = lay.pshape[z.param][1];
+            state.encode_fill_rows(
+                ops,
+                RowFill {
+                    offset: lay.poff[z.param],
+                    row_len,
+                    row_start: z.rows.start,
+                    row_count: z.rows.end - z.rows.start,
+                    value: 0.0,
+                },
+                token,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 待ち 2 の後: 枝ごとの上流勾配と、更新後の params 全体の非有限を調べる。
+    fn check_after_wait2(
+        &self,
+        ops: &dyn BackendOps,
+        state: &ResidentState,
+    ) -> Result<Option<DivergePoint>, AutodiffError> {
+        let mem = ops
+            .memory_ops()
+            .ok_or_else(|| BackendError::Unsupported("replay run: no MemoryOps".into()))?;
+        let k = self.lay.branches.len();
+        let mut reads: Vec<&DeviceBuffer<f32>> = Vec::with_capacity(k + 1);
+        for br in &self.lay.branches {
+            reads.push(self.bufs.slot(br.grad)?);
+        }
+        reads.push(state.params());
+        let got = mem.download_many(&reads)?;
+        if got.len() != reads.len() {
+            return Err(invalid("download_many returned a wrong count"));
+        }
+        if got[..k].iter().any(|t| !all_finite(&dense_vec_ref(t))) {
+            return Ok(Some(DivergePoint::AfterWait2Upstream));
+        }
+        if !all_finite(&dense_vec_ref(&got[k])) {
+            return Ok(Some(DivergePoint::AfterWait2Params));
+        }
+        Ok(None)
+    }
+}
+
+struct HostValues {
+    loss: f32,
+    hits: Vec<DxHitsBuf>,
+}
+
+#[cfg(test)]
+mod csr_tests {
+    use super::build_embedding_csr;
+
+    #[test]
+    fn csr_is_ascending_and_covers_every_index() {
+        let ids = [2, 0, 2, 1, 0, 2];
+        let (off, perm) = build_embedding_csr(&ids, 4).unwrap();
+        assert_eq!(off, vec![0, 2, 3, 6, 6]);
+        assert_eq!(perm, vec![1, 4, 3, 0, 2, 5]);
+    }
+
+    #[test]
+    fn csr_rejects_out_of_range_ids() {
+        assert!(build_embedding_csr(&[0, 4], 4).is_err());
+        assert!(build_embedding_csr(&[-1], 4).is_err());
+    }
+
+    #[test]
+    fn csr_of_no_ids_is_all_zero() {
+        let (off, perm) = build_embedding_csr(&[], 3).unwrap();
+        assert_eq!(off, vec![0, 0, 0, 0]);
+        assert!(perm.is_empty());
+    }
+}

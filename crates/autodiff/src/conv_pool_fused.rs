@@ -182,35 +182,50 @@ impl<'t> Var<'t> {
         if !fits(&[n, o, t_out]) || !fits(&[n, c, k, t_out]) {
             return Err(too_large());
         }
-        let cells = n * t_out;
-        let mut additive: Vec<f32> = Vec::new();
-        let mut reserve = || additive.try_reserve_exact(cells).map_err(|_| too_large());
-        match valid_mask {
-            None => {
-                reserve()?;
-                additive.resize(cells, 0.0);
-            }
-            Some(m) => {
-                if m.shape() != [n, t_out] {
-                    return Err(bad(format!(
-                        "mask は [{n}, {t_out}] が必要 (実際 {:?})",
-                        m.shape()
-                    )));
-                }
-                let host = m.host_slice();
-                if let Some(row) = host.chunks(t_out).position(|r| !r.contains(&true)) {
-                    return Err(bad(format!("行 {row} に有効な位置がない")));
-                }
-                reserve()?;
-                additive.extend(host.iter().map(|&v| if v { 0.0 } else { PAD_FILL }));
-            }
-        }
+        let additive = additive_mask_from_valid(valid_mask, n, t_out, &too_large)?;
         let additive = Tensor::new(additive, &[n, 1, t_out]).map_err(AutodiffError::Shape)?;
         let mask = self.tape().var_no_grad(&additive);
         let out = conv1d_relu_add_max_core(self, weight, bias, &mask, padding, 1, 1, 1)?;
         self.tape().nodes.borrow_mut()[out.node_id().0].no_create_graph = true;
         Ok(out)
     }
+}
+
+/// 有効マスク `[n, t_out]`（`None` は全位置が有効）を加算マスク `[n, 1, t_out]` の平坦データにする
+/// （有効は `0.0`、無効は `PAD_FILL`）。有効な位置が 1 つもない行は拒否する。
+/// 公開メソッドと再生ループが同じ変換を使う。
+pub(crate) fn additive_mask_from_valid(
+    valid_mask: Option<&Tensor<bool>>,
+    n: usize,
+    t_out: usize,
+    too_large: &dyn Fn() -> AutodiffError,
+) -> Result<Vec<f32>, AutodiffError> {
+    let bad =
+        |msg: String| AutodiffError::InvalidArgument(format!("conv1d_relu_masked_max: {msg}"));
+    let cells = n.checked_mul(t_out).ok_or_else(too_large)?;
+    let mut additive: Vec<f32> = Vec::new();
+    let mut reserve = || additive.try_reserve_exact(cells).map_err(|_| too_large());
+    match valid_mask {
+        None => {
+            reserve()?;
+            additive.resize(cells, 0.0);
+        }
+        Some(m) => {
+            if m.shape() != [n, t_out] {
+                return Err(bad(format!(
+                    "mask は [{n}, {t_out}] が必要 (実際 {:?})",
+                    m.shape()
+                )));
+            }
+            let host = m.host_slice();
+            if let Some(row) = host.chunks(t_out).position(|r| !r.contains(&true)) {
+                return Err(bad(format!("行 {row} に有効な位置がない")));
+            }
+            reserve()?;
+            additive.extend(host.iter().map(|&v| if v { 0.0 } else { PAD_FILL }));
+        }
+    }
+    Ok(additive)
 }
 
 /// eager 合成。戻し先は 1 か所に限る。
