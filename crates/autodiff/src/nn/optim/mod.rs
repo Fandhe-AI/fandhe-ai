@@ -55,6 +55,7 @@ pub use adagrad::{Adagrad, AdagradConfig};
 pub use adam::{Adam, AdamConfig};
 pub use adamax::{Adamax, AdamaxConfig};
 pub use adamw::{AdamW, AdamWConfig};
+pub(crate) use adamw::{bias_terms, slot_scalars};
 pub use asgd::{Asgd, AsgdConfig};
 // イシュー #2173（親 #2131）: param groups（層別学習率・weight decay）。
 // `ParamGroup`／`ParamGroupStep` は #2553 で facade（`fandhe_ai::optim`）へ
