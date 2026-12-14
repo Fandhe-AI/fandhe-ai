@@ -108,6 +108,7 @@ enum Inject {
     Pooled,
     Upstream,
     Params,
+    Moments,
 }
 
 /// 部品ごとの呼び出しを記録し、待ちを数える合成バックエンド。
@@ -264,6 +265,10 @@ impl BackendOps for ReplayTestOps {
         }
         if self.take_inject(Inject::Params) {
             p[0] = f32::NAN;
+        }
+        if self.take_inject(Inject::Moments) {
+            // 有限な params のまま v だけが overflow した状態。
+            v[0] = f32::INFINITY;
         }
         self.leave(tf, token);
         Ok(())
@@ -756,6 +761,7 @@ fn non_finite_values_diverge_and_restore_the_state() {
         (Inject::Pooled, DivergePoint::AfterWait1Pooled, 1),
         (Inject::Upstream, DivergePoint::AfterWait2Upstream, 3),
         (Inject::Params, DivergePoint::AfterWait2Params, 3),
+        (Inject::Moments, DivergePoint::AfterWait2Moments, 3),
     ] {
         let mut f = fixture(true, PostUpdate::default());
         applied(f.step());

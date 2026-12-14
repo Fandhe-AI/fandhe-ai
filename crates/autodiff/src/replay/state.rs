@@ -267,6 +267,11 @@ impl ResidentState {
         &self.params
     }
 
+    /// 更新後の非有限検査用に m・v を読む。
+    pub(crate) fn moments(&self) -> (&DeviceBuffer<f32>, &DeviceBuffer<f32>) {
+        (&self.m, &self.v)
+    }
+
     pub(crate) fn grads(&self) -> &DeviceBuffer<f32> {
         &self.grads
     }

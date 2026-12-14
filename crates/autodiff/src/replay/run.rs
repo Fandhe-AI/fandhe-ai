@@ -83,6 +83,7 @@ pub(crate) enum DivergePoint {
     HostCe,
     AfterWait2Upstream,
     AfterWait2Params,
+    AfterWait2Moments,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1266,7 +1267,7 @@ impl ReplayRunner {
         Ok(())
     }
 
-    /// 待ち 2 の後: 枝ごとの上流勾配と、更新後の params 全体の非有限を調べる。
+    /// 待ち 2 の後: 枝ごとの上流勾配と、更新後の params・m・v の非有限を調べる。
     fn check_after_wait2(
         &self,
         ops: &dyn BackendOps,
@@ -1276,11 +1277,14 @@ impl ReplayRunner {
             .memory_ops()
             .ok_or_else(|| BackendError::Unsupported("replay run: no MemoryOps".into()))?;
         let k = self.lay.branches.len();
-        let mut reads: Vec<&DeviceBuffer<f32>> = Vec::with_capacity(k + 1);
+        let mut reads: Vec<&DeviceBuffer<f32>> = Vec::with_capacity(k + 3);
         for br in &self.lay.branches {
             reads.push(self.bufs.slot(br.grad)?);
         }
         reads.push(state.params());
+        let (m, v) = state.moments();
+        reads.push(m);
+        reads.push(v);
         let got = mem.download_many(&reads)?;
         if got.len() != reads.len() {
             return Err(invalid("download_many returned a wrong count"));
@@ -1290,6 +1294,10 @@ impl ReplayRunner {
         }
         if !all_finite(&dense_vec_ref(&got[k])) {
             return Ok(Some(DivergePoint::AfterWait2Params));
+        }
+        // v の overflow は params を有限に保ったまま以後の更新を止めるため、m・v も確定前に検査する。
+        if got[k + 1..].iter().any(|t| !all_finite(&dense_vec_ref(t))) {
+            return Ok(Some(DivergePoint::AfterWait2Moments));
         }
         Ok(None)
     }
