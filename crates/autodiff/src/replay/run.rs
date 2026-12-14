@@ -731,6 +731,11 @@ impl ReplayRunner {
         &self.plan
     }
 
+    /// 更新後の後処理（構造キーには含まれないので、再利用時に照合する）。
+    pub(crate) fn post(&self) -> &PostUpdate {
+        &self.post
+    }
+
     /// 直前の step が読んだ GEMM 出力と lin_b（テスト用）。
     #[cfg(test)]
     pub(super) fn read_mm_and_bias(

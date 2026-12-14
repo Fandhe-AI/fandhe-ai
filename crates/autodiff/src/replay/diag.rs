@@ -135,6 +135,9 @@ impl __ReplayTrainer {
         ops: &dyn BackendOps,
         args: __RecordArgs<'_, '_>,
     ) -> Result<__RecordOutcome, AutodiffError> {
+        for v in args.params {
+            v.check_same_tape(args.loss)?;
+        }
         let params: Vec<_> = args.params.iter().map(|v| v.node_id()).collect();
         let post = PostUpdate {
             zero_rows: args

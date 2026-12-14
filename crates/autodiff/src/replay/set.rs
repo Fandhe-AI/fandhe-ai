@@ -118,7 +118,10 @@ fn recorded_dropout_mask(tape: &Tape) -> Option<Tensor<f32>> {
 
 /// 影の loss・全勾配が eager と `to_bits` で一致するか。長さ・形の不一致も不一致。
 fn shadow_matches(state: &ResidentState, loss: f32, grads: &[f32], a: &RecordInput<'_>) -> bool {
-    if loss.to_bits() != a.eager_loss.to_bits() || a.eager_grads.len() != a.params.len() {
+    if !loss.is_finite()
+        || loss.to_bits() != a.eager_loss.to_bits()
+        || a.eager_grads.len() != a.params.len()
+    {
         return false;
     }
     let mut covered = 0usize;
@@ -137,7 +140,7 @@ fn shadow_matches(state: &ResidentState, loss: f32, grads: &[f32], a: &RecordInp
             || mine
                 .iter()
                 .zip(eager.iter())
-                .any(|(x, y)| x.to_bits() != y.to_bits())
+                .any(|(x, y)| !x.is_finite() || x.to_bits() != y.to_bits())
         {
             return false;
         }
@@ -302,6 +305,14 @@ impl ReplaySet {
                 return Ok(self.reject(r.as_str()));
             }
         };
+        // 後処理（zero_rows）は構造キーに入らない。違う後処理なら旧い計画を捨てて作り直す。
+        if let Some(i) = self
+            .plans
+            .iter()
+            .position(|r| r.plan().key == plan.key && *r.post() != a.post)
+        {
+            self.plans.remove(i);
+        }
         if self.plans.iter().any(|r| r.plan().key == plan.key) {
             return Ok(if self.import_post(ops, a) {
                 RecordOutcome::Imported
@@ -386,8 +397,13 @@ impl ReplaySet {
         };
         if created && self.plans.is_empty() {
             self.state = None;
-        } else {
-            self.import_post(ops, a);
+        } else if !self.import_post(ops, a) && outcome == RecordOutcome::Accepted {
+            // 更新後の値を書けなかった計画は採らない。
+            self.plans.pop();
+            if created && self.plans.is_empty() {
+                self.state = None;
+            }
+            return Ok(self.reject("import_failed"));
         }
         Ok(outcome)
     }
@@ -428,7 +444,12 @@ impl ReplaySet {
             return Err(invalid("no resident state to import into"));
         };
         self.state_current = false;
-        state.import_from_host(ops, opt, params)?;
+        if let Err(e) = state.import_from_host(ops, opt, params) {
+            if state.is_poisoned() {
+                self.drop_all();
+            }
+            return Err(e);
+        }
         self.state_current = true;
         Ok(())
     }
