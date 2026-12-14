@@ -66,6 +66,7 @@ pub mod tolerance;
 pub mod grad_reduce_ref;
 #[doc(hidden)]
 pub mod pool_core;
+pub mod replay_parts;
 pub mod rng;
 pub mod row_norm_ref;
 mod tensor;
@@ -104,6 +105,10 @@ pub use pad_modes::{PadMode, PadModeError};
 pub use paged_kv::{
     PAGED_ATTENTION_MAX_WORKSPACE_ELEMS, PAGED_KV_MAX_BLOCK_SIZE, PagedAttentionArgs,
     PagedAttentionPlan, PagedKvLayout, validate_paged_attention, validate_paged_kv_append,
+};
+pub use replay_parts::{
+    ColumnBlock, ConvPoolBackwardDeviceArgs, ConvPoolDxHits, ConvPoolForwardDeviceArgs,
+    EmbeddingCsr, GemmNnDims, RowFill,
 };
 pub use stat_reduce::{QuantileInterpolation, StatReduceError};
 // `half::f16`／`half::bf16` の再エクスポート。`Scalar` は `f32`／`f64`／`f16`／`bf16` に
