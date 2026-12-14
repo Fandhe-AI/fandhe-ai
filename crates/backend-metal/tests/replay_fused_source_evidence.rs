@@ -46,10 +46,7 @@ fn bindings_go_through_checked_args() {
         let tracked = &code[code
             .find("fn encode_tracked(")
             .unwrap_or_else(|| panic!("{name}: encode_tracked が無い"))..];
-        assert!(
-            tracked.contains("set_buffer_arg_at(") || name == "embedding_backward_csr",
-            "{name}"
-        );
+        assert!(tracked.contains("set_buffer_arg_at("), "{name}");
         assert!(!tracked.contains("dispatch_sync("), "{name}");
     }
 }
