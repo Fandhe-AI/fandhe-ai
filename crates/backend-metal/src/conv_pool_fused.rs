@@ -14,7 +14,7 @@ use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, 
 use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
 use crate::conv_pool_fused_model::{FusedGate, FusedPlan, TG_THREADS, plan_fused_forward};
-use crate::encoder_args::{set_buffer_arg, set_u32_args};
+use crate::encoder_args::{CheckedBufferArg, set_buffer_arg, set_buffer_arg_at, set_u32_args};
 use crate::error::MetalError;
 use crate::index_buffer::MetalIndexBuffer;
 use crate::ops::checked_bytes_for;
@@ -174,6 +174,25 @@ impl MetalConvPoolFused {
             set_buffer_arg(encoder, b.raw(), i);
         }
         set_buffer_arg(encoder, arg.raw(), 5);
+        self.finish(encoder, plan);
+    }
+
+    /// 検査済みの結線（x・w・bias・mask・pooled・arg の index 0〜5）で積む。待たない（#5179）。
+    pub(crate) fn encode_tracked(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        plan: &FusedPlan,
+        bufs: &[CheckedBufferArg<'_>],
+    ) {
+        encoder.setComputePipelineState(&self.fwd);
+        for b in bufs {
+            set_buffer_arg_at(encoder, b);
+        }
+        self.finish(encoder, plan);
+    }
+
+    /// スカラー引数（index 6 から）と dispatch。
+    fn finish(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, plan: &FusedPlan) {
         set_u32_args(encoder, &plan.u32_args(), 6);
         let (gx, gy) = plan.grid();
         encoder.dispatchThreadgroups_threadsPerThreadgroup(

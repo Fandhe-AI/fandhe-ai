@@ -10,13 +10,14 @@ use fandhe_ai_tensor_core::{BackendError, Tensor};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLSize};
 
-use crate::buffer::MetalBuffer;
+use crate::buffer::{MetalBuffer, MtlBuffer};
 use crate::context::MetalContext;
 use crate::conv_pool_fused_backward_model::{FusedBackwardPlan, build_dx_hits};
-use crate::encoder_args::{set_buffer_arg, set_u32_args};
+use crate::encoder_args::{CheckedBufferArg, set_buffer_arg, set_buffer_arg_at, set_u32_args};
 use crate::error::MetalError;
 use crate::index_buffer::MetalIndexBuffer;
 use crate::pipeline::{self, MtlPipeline};
+use crate::replay_fused_model::BackwardSelect;
 
 const MSL_SRC: &str = concat!(
     include_str!("shaders/embedding_backward_csr.metal"),
@@ -193,6 +194,69 @@ impl MetalConvPoolFusedBackward {
         let dw = to_tensor(dw_buf, &[plan.o, plan.c, plan.k])?;
         let db = to_tensor(db_buf, &[plan.o])?;
         Ok(ConvPoolGrads { dx, dw, db })
+    }
+}
+
+/// 待たない版の結線。各 `Vec` は [`crate::encoder_args::check_buffer_args`] を通した値（index はカーネルの宣言順）。
+pub(crate) struct TrackedBindings<'a> {
+    /// dX: w(0)・g(1)・dX(4)。`ptr`・`hit_o` は index 2・3。
+    pub dx: Vec<CheckedBufferArg<'a>>,
+    pub hits: Option<(&'a MtlBuffer, &'a MtlBuffer, usize)>,
+    /// dwdb_tg か dw: x(0)・arg(1)・g(2)・dW(3)（tg は db(4) も）。
+    pub main: Vec<CheckedBufferArg<'a>>,
+    /// db 専用: arg(0)・g(1)・db(2)。
+    pub db: Vec<CheckedBufferArg<'a>>,
+    pub want_db: bool,
+}
+
+impl MetalConvPoolFusedBackward {
+    /// `sel` に従い dX → dW（と db）→ db の順で積む。eager の `run` と同じ引数列・同じ dispatch 形で、待たない（#5179）。
+    /// - 前提: `sel` は `BackwardSelect::new(need, plan.dwdb_tg_fits())`、`b` は選ばれたカーネルぶんだけ構築済み
+    pub(crate) fn encode_tracked(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        sel: BackwardSelect,
+        plan: &FusedBackwardPlan,
+        b: &TrackedBindings<'_>,
+    ) {
+        if let (true, Some((ptr_b, hit_b, hit_len))) = (sel.dx, b.hits) {
+            encoder.setComputePipelineState(&self.dx);
+            for a in &b.dx {
+                set_buffer_arg_at(encoder, a);
+            }
+            set_buffer_arg(encoder, ptr_b, 2);
+            set_buffer_arg(encoder, hit_b, 3);
+            set_u32_args(encoder, &plan.dx_args(hit_len), 5);
+            dispatch_elements(encoder, &self.dx, plan.dx_threads());
+        }
+        if sel.dwdb_tg {
+            encoder.setComputePipelineState(&self.dwdb_tg);
+            for a in &b.main {
+                set_buffer_arg_at(encoder, a);
+            }
+            set_u32_args(encoder, &plan.dwdb_tg_args(b.want_db), 5);
+            dispatch_per_channel(
+                encoder,
+                &self.dwdb_tg,
+                plan.o,
+                plan.c * plan.k + usize::from(b.want_db),
+            );
+        } else if sel.dw {
+            encoder.setComputePipelineState(&self.dw);
+            for a in &b.main {
+                set_buffer_arg_at(encoder, a);
+            }
+            set_u32_args(encoder, &plan.dw_args(), 4);
+            dispatch_elements(encoder, &self.dw, plan.dw_len);
+        }
+        if sel.db {
+            encoder.setComputePipelineState(&self.db);
+            for a in &b.db {
+                set_buffer_arg_at(encoder, a);
+            }
+            set_u32_args(encoder, &plan.db_args(), 3);
+            dispatch_elements(encoder, &self.db, plan.o);
+        }
     }
 }
 

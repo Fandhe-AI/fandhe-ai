@@ -583,6 +583,14 @@ pub(crate) mod replay_small;
 // 再生部品と待たない NN GEMM の実機確認（`#[ignore]`）。`pub(crate)` 面へ到達するため兄弟モジュールとして置く。
 #[cfg(all(test, target_os = "macos"))]
 mod replay_small_real_device_tests_5178;
+// 融合 Op（順伝播・疎な逆伝播）と embedding CSR の encode-only 部品の検査・計画（cfg なし）。
+pub mod replay_fused_model;
+// 同部品の起動 API（`replay_fused.rs`。macOS 限定。公開面は増やさない）。
+#[cfg(target_os = "macos")]
+pub(crate) mod replay_fused;
+// 同部品の実機確認（`#[ignore]`）。
+#[cfg(all(test, target_os = "macos"))]
+mod replay_fused_real_device_tests_5179;
 // 同部品の起動 API（`embedding_resident.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod embedding_resident;

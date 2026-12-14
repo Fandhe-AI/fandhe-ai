@@ -46,7 +46,7 @@ use crate::memory::{MetalBufferHandle, MetalMemory, map_metal_error};
 use crate::row_kernel::{self, plan_dtype_is_f32};
 
 /// 融合 conv プールの装置・切り替えの条件（順伝播と形の問い合わせが共有する）。
-fn fused_pool_device_enabled(ctx: &crate::context::MetalContext) -> bool {
+pub(crate) fn fused_pool_device_enabled(ctx: &crate::context::MetalContext) -> bool {
     ctx.caps().metal_apple7_supported
         && crate::conv_simdgroup_runtime::enabled()
         && crate::conv_forward_resident_runtime::conv_forward_resident_enabled()
@@ -5789,6 +5789,37 @@ impl BackendOps for MetalBackendOps {
         token: &DispatchFailureCell,
     ) -> Result<(), BackendError> {
         crate::replay_small::fill_rows_tracked_impl(dst, rows, token)
+    }
+
+    fn conv1d_relu_add_max_forward_tracked(
+        &self,
+        args: fandhe_ai_tensor_core::replay_parts::ConvPoolForwardDeviceArgs<'_>,
+        pooled: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        arg: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_fused::conv_forward_tracked_impl(args, pooled, arg, token)
+    }
+
+    fn conv1d_relu_add_max_backward_tracked(
+        &self,
+        args: fandhe_ai_tensor_core::replay_parts::ConvPoolBackwardDeviceArgs<'_>,
+        grad: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        dx: Option<(&mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, usize)>,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_fused::conv_backward_tracked_impl(args, grad, dx, token)
+    }
+
+    fn embedding_backward_csr_tracked(
+        &self,
+        csr: fandhe_ai_tensor_core::replay_parts::EmbeddingCsr<'_>,
+        g: DeviceBufferView<'_>,
+        target: fandhe_ai_tensor_core::EmbeddingGradTarget,
+        grad: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_fused::embedding_backward_csr_tracked_impl(csr, g, target, grad, token)
     }
 
     /// 行ごとの argmax の Metal オーバーライド（イシュー #4376。常駐チェーンの検証が予測クラスだけを

@@ -9,10 +9,10 @@
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLSize};
 
-use crate::buffer::MetalBuffer;
+use crate::buffer::{MetalBuffer, MtlBuffer};
 use crate::context::MetalContext;
 use crate::embedding_backward_csr_model::CsrLaunch;
-use crate::encoder_args::{set_buffer_arg, set_u32_args};
+use crate::encoder_args::{CheckedBufferArg, set_buffer_arg, set_buffer_arg_at, set_u32_args};
 use crate::error::MetalError;
 use crate::index_buffer::MetalIndexBuffer;
 use crate::pipeline::{self, MtlPipeline};
@@ -117,6 +117,54 @@ impl MetalEmbeddingBackwardCsr {
             ));
         }
         Ok(out_buf.read_to_vec())
+    }
+}
+
+/// 待たない版の起動引数（`[V, D]` の出力区間に対する論理長）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TrackedLaunch {
+    pub vocab: usize,
+    pub dim: usize,
+    pub n: usize,
+    pub padding_idx: Option<usize>,
+}
+
+impl MetalEmbeddingBackwardCsr {
+    /// 検査済みの g（index 0）・出力区間（index 3）と、perm・offsets・status を結線して積む（#5179）。
+    /// - 前提: 呼び出し元が `plan_csr_tracked` を通し、各値が u32 に収まる
+    /// - 失敗: カーネルが範囲違反を検出すると `status` が立ち、`encode_with_status` の token だけが失敗する
+    pub(crate) fn encode_tracked(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        l: &TrackedLaunch,
+        checked: &[CheckedBufferArg<'_>],
+        (perm, offsets, status): (&MtlBuffer, &MtlBuffer, &MtlBuffer),
+    ) {
+        let u = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        let total = l.vocab.saturating_mul(l.dim);
+        encoder.setComputePipelineState(&self.pipeline);
+        for b in checked {
+            set_buffer_arg_at(encoder, b);
+        }
+        set_buffer_arg(encoder, perm, 1);
+        set_buffer_arg(encoder, offsets, 2);
+        set_buffer_arg(encoder, status, 4);
+        set_u32_args(
+            encoder,
+            &[
+                u(l.vocab),
+                u(l.dim),
+                u(l.n),
+                u32::from(l.padding_idx.is_some()),
+                u(l.padding_idx.unwrap_or(0)),
+                u(l.n.saturating_mul(l.dim)),
+                u(l.n),
+                u(l.vocab + 1),
+                u(total),
+            ],
+            5,
+        );
+        dispatch_elements(encoder, &self.pipeline, total);
     }
 }
 
