@@ -126,6 +126,11 @@ impl AdamW {
         &self.config
     }
 
+    /// 補正の有無（再生の構造キー用。公開面には出さない）。
+    pub(crate) fn bias_correction(&self) -> bool {
+        self.bias_correction
+    }
+
     /// 補正（bias correction）の有無を切り替えた AdamW を返す（ビルダー。イシュー #4703）。
     ///
     /// `true`（[`AdamW::new`] の既定）は torch 式の補正で、従来と bit 一致。`false` は MLX の
