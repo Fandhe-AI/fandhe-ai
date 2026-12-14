@@ -5730,6 +5730,67 @@ impl BackendOps for MetalBackendOps {
         self.cross_entropy_loss_device_impl(logits, targets, token)
     }
 
+    /// 再生部品（`crate::replay_small`）への薄い委譲。契約は各トレイトメソッドの doc に従う。
+    fn transpose_copy_tracked(
+        &self,
+        src: DeviceBufferView<'_>,
+        out: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        out_offset: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_small::transpose_copy_tracked_impl(src, out, out_offset, token)
+    }
+
+    fn concat_dropout_tracked(
+        &self,
+        src: DeviceBufferView<'_>,
+        mask: DeviceBufferView<'_>,
+        block: fandhe_ai_tensor_core::replay_parts::ColumnBlock,
+        out: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        out_offset: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_small::concat_dropout_tracked_impl(src, mask, block, out, out_offset, token)
+    }
+
+    fn gemm_nn_auto_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        b: DeviceBufferView<'_>,
+        dims: fandhe_ai_tensor_core::replay_parts::GemmNnDims,
+        out: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        out_offset: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_small::gemm_nn_auto_tracked_impl(a, b, dims, out, out_offset, token)
+            .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)] // トレイトのシグネチャに合わせる。
+    fn split_dropout_backward_tracked(
+        &self,
+        g: DeviceBufferView<'_>,
+        mask: DeviceBufferView<'_>,
+        block: fandhe_ai_tensor_core::replay_parts::ColumnBlock,
+        width: usize,
+        out: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        out_offset: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_small::split_dropout_backward_tracked_impl(
+            g, mask, block, width, out, out_offset, token,
+        )
+    }
+
+    fn fill_rows_tracked(
+        &self,
+        dst: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        rows: fandhe_ai_tensor_core::replay_parts::RowFill,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_small::fill_rows_tracked_impl(dst, rows, token)
+    }
+
     /// 行ごとの argmax の Metal オーバーライド（イシュー #4376。常駐チェーンの検証が予測クラスだけを
     /// 読み出す部品）。encode のみで待たない。検査順は device → 形状（`argmax_rows_plan`）→ downcast →
     /// context → 確保 → encode。**Mac 実機では未検証**（Linux では `cargo check --target

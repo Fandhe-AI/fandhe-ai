@@ -575,6 +575,14 @@ pub mod embedding_backward_csr_model;
 // 同カーネルの起動 API（`embedding_backward_csr.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod embedding_backward_csr;
+// 再生用の小カーネル（transpose・dropout・fill・0 詰めコピー）の起動計画と逐語ホストモデル（cfg なし）。
+pub mod replay_small_model;
+// 同カーネルと再生部品の起動 API（`replay_small.rs`。macOS 限定。公開面は増やさない）。
+#[cfg(target_os = "macos")]
+pub(crate) mod replay_small;
+// 再生部品と待たない NN GEMM の実機確認（`#[ignore]`）。`pub(crate)` 面へ到達するため兄弟モジュールとして置く。
+#[cfg(all(test, target_os = "macos"))]
+mod replay_small_real_device_tests_5178;
 // 同部品の起動 API（`embedding_resident.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod embedding_resident;

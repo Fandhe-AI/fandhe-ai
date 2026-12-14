@@ -251,6 +251,18 @@ pub(crate) fn cached_embedding_backward_csr(
     })
 }
 
+/// [`crate::replay_small::MetalReplaySmall`] をプロセス内キャッシュから取得する（`cached_argmax_rows` と同型）。
+pub(crate) fn cached_replay_small(
+    ctx: &Arc<MetalContext>,
+) -> Result<Arc<crate::replay_small::MetalReplaySmall>, MetalError> {
+    static CACHE: OnceLock<Mutex<Option<Arc<crate::replay_small::MetalReplaySmall>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    get_or_build(cache, on_poison, || {
+        crate::replay_small::MetalReplaySmall::new(ctx)
+    })
+}
+
 /// [`crate::argmax_rows::MetalArgmaxRows`] をプロセス内キャッシュから取得する（イシュー #4376。
 /// `cached_cross_entropy` と同型）。`ops::MetalBackendOps::argmax_rows_device_tracked` の唯一の呼び出し先。
 pub(crate) fn cached_argmax_rows(
