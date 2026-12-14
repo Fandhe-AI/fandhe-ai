@@ -5782,6 +5782,19 @@ impl BackendOps for MetalBackendOps {
         )
     }
 
+    fn embed_conv_pool_multi_forward_tracked(
+        &self,
+        args: fandhe_ai_tensor_core::replay_parts::EmbedConvPoolMultiForwardArgs<'_>,
+        pooled3: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        info: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        bits: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_c3_fused::embed_conv_pool_multi_forward_tracked_impl(
+            args, pooled3, info, bits, token,
+        )
+    }
+
     fn fill_rows_tracked(
         &self,
         dst: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,

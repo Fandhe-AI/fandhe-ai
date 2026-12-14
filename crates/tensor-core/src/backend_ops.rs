@@ -5063,6 +5063,33 @@ pub trait BackendOps {
         ))
     }
 
+    /// embedding の表から ids で gather し、最大 3 枝の `conv1d → relu → マスク加算 → 時間軸 max` を 1 dispatch で求める
+    /// （[`Self::conv1d_relu_add_max_forward_tracked`] を枝ごとに流した結果と同じ値）。出力は
+    /// [`crate::replay_parts::multi_forward_layout`] の配置:
+    /// - `pooled3 [N, ΣO]`: 枝 b の列は、その枝を単独で流した pooled と `to_bits` 一致する
+    /// - `info [3, N, ΣO]`（u32 のビット列を f32 の格納に入れ、値として演算しない）: 面 0 = arg（`-1` は閉じた lane）、
+    ///   面 1 = 一致数（`z` が NaN でなく、そのビットが pooled と等しい t の数。同点の観測値で勾配の意味は持たない）、
+    ///   面 2 = 有効ビット（arg が 0 以上なら 1）
+    /// - `bits`: 疎な逆伝播向けの当たり表（配置は `MultiForwardLayout` の doc）
+    ///
+    /// 非有限の pooled の旗は出さない。待った後に呼び出し側が `pooled3` を読んで判定する。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致・出力どうしと入力の別名は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する（不正な id は遅れて `InvalidArgument`）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    fn embed_conv_pool_multi_forward_tracked(
+        &self,
+        _args: crate::replay_parts::EmbedConvPoolMultiForwardArgs<'_>,
+        _pooled3: &mut DeviceBuffer<f32>,
+        _info: &mut DeviceBuffer<f32>,
+        _bits: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "embed_conv_pool_multi_forward_tracked: not supported by this backend".into(),
+        ))
+    }
+
     /// `src [N,w]` を `out[out_offset..]` の `[N,W]` の列区間へ書く。`mask [N,W]` が 0 の位置は +0 で上書きし、
     /// それ以外は `src * mask`（乗算 1 回）。`col_offset + w <= W` を検査する。
     /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
@@ -7323,6 +7350,24 @@ mod tests {
             },
             &mut out,
             &mut out2,
+            &token
+        )));
+        let br = [ConvPoolBranchDeviceArgs {
+            w: v,
+            b: None,
+            mask: v,
+            padding: 0,
+        }];
+        let mut out3 = empty_device_buffer(Device::Cpu);
+        assert!(u(ops.embed_conv_pool_multi_forward_tracked(
+            EmbedConvPoolMultiForwardArgs {
+                ids: v,
+                table: v,
+                branches: &br
+            },
+            &mut out,
+            &mut out2,
+            &mut out3,
             &token
         )));
         assert!(u(ops.concat_dropout_tracked(v, v, blk, &mut out, 0, &token)));
