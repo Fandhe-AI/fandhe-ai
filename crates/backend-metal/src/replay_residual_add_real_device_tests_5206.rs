@@ -114,7 +114,7 @@ fn residual_add_matches_host_and_cpu_and_does_not_wait() {
                 let mut got = None;
                 assert_no_wait(|t| {
                     got = Some(
-                        ops.residual_add_device_tracked(va, la, vb, lb, t)
+                        ops.residual_merge_add_device_tracked(va, la, vb, lb, t)
                             .expect("add"),
                     );
                 });
@@ -171,10 +171,10 @@ fn residual_add_merge_chain_matches_eager_accumulate() {
     let view = |i: usize| DeviceBufferView::new(&bufs[i], 0, &shape).unwrap();
     let token = DispatchFailureCell::new();
     let acc = ops
-        .residual_add_device_tracked(view(0), RM, view(1), RM, &token)
+        .residual_merge_add_device_tracked(view(0), RM, view(1), RM, &token)
         .expect("first");
     let acc = ops
-        .residual_add_device_tracked(
+        .residual_merge_add_device_tracked(
             DeviceBufferView::new(&acc, 0, &shape).unwrap(),
             RM,
             view(2),
@@ -262,4 +262,40 @@ fn residual_add_contract_errors_do_not_encode() {
     assert_eq!(out.numel(), 0);
     assert_eq!(ctx.diagnostic_batch_counters().encode_calls, before);
     assert!(!token.is_set());
+}
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn residual_add_forward_matches_metal_add_including_subnormals() {
+    let _gpu = crate::test_gpu_lock::exclusive();
+    let ops = MetalBackendOps::new();
+    let (m, n) = (4usize, 8usize);
+    let mut da = values(m * n, 21);
+    let mut db = values(m * n, 22);
+    da[0] = f32::from_bits(0x0000_0003);
+    db[0] = f32::from_bits(0x0000_0001);
+    da[1] = f32::from_bits(0x0080_0000);
+    db[1] = f32::from_bits(0x8000_0001);
+    let (ba, bb) = (up(&ops, da.clone(), &[m, n]), up(&ops, db.clone(), &[m, n]));
+    let shape = [m, n];
+    let token = DispatchFailureCell::new();
+    let got = ops
+        .residual_add_device_tracked(
+            DeviceBufferView::new(&ba, 0, &shape).unwrap(),
+            RM,
+            DeviceBufferView::new(&bb, 0, &shape).unwrap(),
+            RM,
+            &token,
+        )
+        .expect("forward");
+    let got = down(&ops, &got);
+    assert!(!token.is_set());
+    let want = ops
+        .add(
+            &Tensor::new(da, &[m, n]).unwrap(),
+            &Tensor::new(db, &[m, n]).unwrap(),
+        )
+        .expect("add");
+    let want = want.contiguous().as_slice().unwrap().to_vec();
+    same(&got, &want, "forward vs BackendOps::add");
 }

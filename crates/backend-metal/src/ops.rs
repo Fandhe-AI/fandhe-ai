@@ -5795,7 +5795,7 @@ impl BackendOps for MetalBackendOps {
         )
     }
 
-    /// 待たない残差加算（#5206）。eager の勾配合流（ホストの f32 加算）と bit 一致する。
+    /// 待たない残差加算（forward 用。#5206）。`BackendOps::add`（ネイティブ f32 加算）と bit 一致する。
     /// `_into_tracked` は既定の `Unsupported` のまま置き、呼び出し側が確保版へ落ちる。
     fn residual_add_device_tracked(
         &self,
@@ -5805,7 +5805,21 @@ impl BackendOps for MetalBackendOps {
         b_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
         token: &DispatchFailureCell,
     ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
-        crate::replay_residual_add::residual_add_tracked_impl(a, a_layout, b, b_layout, token)
+        crate::replay_residual_add::residual_add_tracked_impl(
+            false, a, a_layout, b, b_layout, token,
+        )
+    }
+
+    /// 待たない残差加算（勾配合流用。#5206）。eager の勾配合流（ホストの f32 加算）と bit 一致する。
+    fn residual_merge_add_device_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        a_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        b: DeviceBufferView<'_>,
+        b_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        crate::replay_residual_add::residual_add_tracked_impl(true, a, a_layout, b, b_layout, token)
     }
 
     fn conv_pool_multi_backward_tracked(

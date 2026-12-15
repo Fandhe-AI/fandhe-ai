@@ -4242,10 +4242,10 @@ pub trait BackendOps {
     ///
     /// # 既定実装
     /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU と Metal（待たない確保版だけ。#5206）が
-    /// 実装する（CUDA・ROCm は未実装。デバイス入出力の起動経路に `unsafe` が要るため。
-    /// `docs/compat-gpu-fit-entry-decision.md` §14・§17）。Metal の数値はホストの f32 加算（Tape の勾配合流）と
-    /// bit 一致で、ネイティブ加算の `BackendOps::add` とは非正規化数で一致する保証がない。**forward を実装するバックエンドは合流にも同じ部品が要る**（呼び出し側は forward 用と
-    /// 合流用で能力のラッチを分けるため、片方だけ実装すると書き込み後に `Unsupported` が出うる）。
+    /// 実装する（CUDA・ROCm は未実装。`docs/compat-gpu-fit-entry-decision.md` §14・§17）。
+    /// 本フックは forward 用で、数値は同じバックエンドの `BackendOps::add`（Tape の順伝播）と bit 一致する。
+    /// 勾配合流は [`Self::residual_merge_add_device_tracked`] を使う。**forward を実装するバックエンドは合流にも
+    /// 同じ部品が要る**（能力のラッチを分けるため、片方だけ実装すると書き込み後に `Unsupported` が出うる）。
     fn residual_add_device_tracked(
         &self,
         _a: DeviceBufferView<'_>,
@@ -4257,6 +4257,20 @@ pub trait BackendOps {
         Err(BackendError::Unsupported(
             "residual_add_device_tracked: not supported by this backend".to_string(),
         ))
+    }
+
+    /// 勾配合流用の残差加算（`a + b`）。契約は [`Self::residual_add_device_tracked`] と同じで、数値だけが
+    /// eager の勾配合流（`accumulate`）と bit 一致する。ネイティブ加算と合流の加算が異なるバックエンド
+    /// （Metal: 非正規化数）はこちらを別実装にする。既定は forward 用フックへの委譲。
+    fn residual_merge_add_device_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        a_layout: DeviceMatrixLayout,
+        b: DeviceBufferView<'_>,
+        b_layout: DeviceMatrixLayout,
+        token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.residual_add_device_tracked(a, a_layout, b, b_layout, token)
     }
 
     /// [`Self::residual_add_device_tracked`] を既存の出力 `out`（行優先 `[m, n]`）へ書き込む版（`out` の

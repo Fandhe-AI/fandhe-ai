@@ -3,7 +3,7 @@
 //!
 //! - 順序: device 一致 → `plan_residual_add`（形・区間・u32 上限）→ 確保 → encode 1 回。
 //!   encode より前の失敗はすべて `Err` で、出力は返さない。待たず、完了と失敗は `token` で回収する。
-//! - 数値は eager の勾配合流（ホストの f32 加算）と `to_bits` 一致する契約。
+//! - 数値: 合流用は eager の勾配合流（ホストの f32 加算）、forward 用は `BackendOps::add` と `to_bits` 一致する契約。
 //! - 結線は `encoder_args` の安全ヘルパだけを使い、新規 `unsafe` を持たない。
 
 use objc2_metal::MTLComputeCommandEncoder;
@@ -35,6 +35,7 @@ const THREADGROUP_WIDTH: usize = 256;
 /// カーネルのコンパイル済みパイプライン。
 pub struct MetalReplayResidualAdd {
     add: objc2::rc::Retained<MtlPipeline>,
+    native: objc2::rc::Retained<MtlPipeline>,
 }
 
 impl MetalReplayResidualAdd {
@@ -43,6 +44,11 @@ impl MetalReplayResidualAdd {
         let library = pipeline::compile_source(ctx.device(), MSL_SRC)?;
         Ok(Self {
             add: pipeline::make_pipeline(ctx.device(), &library, "replay_residual_add_f32")?,
+            native: pipeline::make_pipeline(
+                ctx.device(),
+                &library,
+                "replay_residual_add_native_f32",
+            )?,
         })
     }
 }
@@ -56,7 +62,9 @@ fn view_spec<'a>(v: &DeviceBufferView<'a>, len: usize) -> ViewSpec<'a> {
 }
 
 /// 残差加算の本体。戻り値は行優先 `[m, n]` の新規バッファ。
+/// `merge` が真なら勾配合流（soft-f64）、偽なら forward（ネイティブ加算）。
 pub(crate) fn residual_add_tracked_impl(
+    merge: bool,
     a: DeviceBufferView<'_>,
     a_layout: DeviceMatrixLayout,
     b: DeviceBufferView<'_>,
@@ -81,8 +89,9 @@ pub(crate) fn residual_add_tracked_impl(
     let out_buf: &MetalBuffer =
         raw_of(metal_handle(&out, "residual_add out")?, "residual_add out")?;
     let status = new_status(&ctx)?;
+    let pso = if merge { &k.add } else { &k.native };
     let width = THREADGROUP_WIDTH
-        .min(k.add.maxTotalThreadsPerThreadgroup())
+        .min(pso.maxTotalThreadsPerThreadgroup())
         .max(1);
     ctx.encode_with_status(
         "replay_residual_add",
@@ -90,7 +99,7 @@ pub(crate) fn residual_add_tracked_impl(
         token,
         status,
         |encoder, status_raw| {
-            encoder.setComputePipelineState(&k.add);
+            encoder.setComputePipelineState(pso);
             set_buffer_arg(encoder, a_buf.raw(), 0);
             set_buffer_arg(encoder, b_buf.raw(), 1);
             set_buffer_arg(encoder, out_buf.raw(), 2);
