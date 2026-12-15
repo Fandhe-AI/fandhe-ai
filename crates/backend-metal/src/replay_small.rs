@@ -41,7 +41,7 @@ pub struct MetalReplaySmall {
     pad_copy: objc2::rc::Retained<MtlPipeline>,
 }
 
-fn launch_err(e: MetalError) -> BackendError {
+pub(crate) fn launch_err(e: MetalError) -> BackendError {
     BackendError::KernelLaunchFailed(e.to_string())
 }
 
@@ -215,7 +215,7 @@ impl MetalReplaySmall {
 
 // ---- DeviceBuffer の取り出し ----
 
-fn metal_handle<'a>(
+pub(crate) fn metal_handle<'a>(
     buf: &'a DeviceBuffer<f32>,
     what: &str,
 ) -> Result<&'a MetalBufferHandle, BackendError> {
@@ -226,11 +226,14 @@ fn metal_handle<'a>(
         .ok_or_else(|| BackendError::DeviceAllocationFailed(format!("{what}: not a Metal buffer")))
 }
 
-fn handle_len(h: &MetalBufferHandle) -> usize {
+pub(crate) fn handle_len(h: &MetalBufferHandle) -> usize {
     h.buffer.as_ref().map_or(0, MetalBuffer::len)
 }
 
-fn raw_of<'a>(h: &'a MetalBufferHandle, what: &str) -> Result<&'a MetalBuffer, BackendError> {
+pub(crate) fn raw_of<'a>(
+    h: &'a MetalBufferHandle,
+    what: &str,
+) -> Result<&'a MetalBuffer, BackendError> {
     h.buffer.as_ref().ok_or_else(|| {
         BackendError::DeviceAllocationFailed(format!(
             "{what}: buffer has numel > 0 but no device allocation"
@@ -238,7 +241,7 @@ fn raw_of<'a>(h: &'a MetalBufferHandle, what: &str) -> Result<&'a MetalBuffer, B
     })
 }
 
-fn buf_id(b: &MetalBuffer) -> usize {
+pub(crate) fn buf_id(b: &MetalBuffer) -> usize {
     std::ptr::from_ref(b.raw()).cast::<()>() as usize
 }
 
@@ -261,7 +264,7 @@ fn not_aliased(out: &MetalBuffer, inputs: &[(&str, &MetalBuffer)]) -> Result<(),
     Ok(())
 }
 
-fn new_status(ctx: &MetalContext) -> Result<MetalIndexBuffer, BackendError> {
+pub(crate) fn new_status(ctx: &MetalContext) -> Result<MetalIndexBuffer, BackendError> {
     MetalIndexBuffer::new_with_u32(ctx, &[0u32]).map_err(launch_err)
 }
 
@@ -280,7 +283,7 @@ fn spec<'a>(v: &DeviceBufferView<'a>, h: &MetalBufferHandle) -> ViewSpec<'a> {
     }
 }
 
-fn view_handle<'a>(
+pub(crate) fn view_handle<'a>(
     v: &DeviceBufferView<'a>,
     what: &str,
 ) -> Result<&'a MetalBufferHandle, BackendError> {
