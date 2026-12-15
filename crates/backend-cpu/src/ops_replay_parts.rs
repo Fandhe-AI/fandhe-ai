@@ -602,6 +602,8 @@ pub(super) fn conv_pool_multi_backward(
     {
         return Err(invalid("merge_order が 0..枝数 の置換でない".into()));
     }
+    // dW・db が全枝で無くても grad のデバイス・ハンドル型は検査する。
+    check_region(grad, 0, 0)?;
     let mut shapes = Vec::with_capacity(nb);
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for br in args.branches {

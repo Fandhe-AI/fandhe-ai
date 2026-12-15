@@ -26,6 +26,11 @@ fn mul(a: usize, b: usize) -> Result<usize, BackendError> {
         .ok_or_else(|| shape_err(ShapeError::ElementCountOverflow))
 }
 
+fn add(a: usize, b: usize) -> Result<usize, BackendError> {
+    a.checked_add(b)
+        .ok_or_else(|| shape_err(ShapeError::ElementCountOverflow))
+}
+
 fn len_eq(actual: usize, expected: usize) -> Result<(), BackendError> {
     if actual == expected {
         Ok(())
@@ -242,8 +247,13 @@ pub fn multi_forward_bits_ref(
                 })
             })?;
         let (n_i, co) = (i / branch.o, i % branch.o);
-        let idx =
-            (n_i * branch.blocks + co / MULTI_FORWARD_BITS_BLOCK) * branch.words_per_row + tp / 32;
+        let idx = add(
+            mul(
+                add(mul(n_i, branch.blocks)?, co / MULTI_FORWARD_BITS_BLOCK)?,
+                branch.words_per_row,
+            )?,
+            tp / 32,
+        )?;
         let word = bits
             .get_mut(idx)
             .ok_or_else(|| shape_err(ShapeError::ElementCountOverflow))?;
