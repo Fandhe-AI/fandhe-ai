@@ -577,6 +577,14 @@ pub mod embedding_backward_csr_model;
 pub(crate) mod embedding_backward_csr;
 // 再生用の小カーネル（transpose・dropout・fill・0 詰めコピー）の起動計画と逐語ホストモデル（cfg なし）。
 pub mod replay_small_model;
+// 3 枝の embedding gather 融合順伝播の起動計画と逐語ホストモデル（cfg なし）。
+pub(crate) mod replay_c3_fused_model;
+// 同カーネルの起動 API（`replay_c3_fused.rs`。macOS 限定。公開面は増やさない）。
+#[cfg(target_os = "macos")]
+pub(crate) mod replay_c3_fused;
+// 同カーネルの実機確認（`#[ignore]`）。
+#[cfg(all(test, target_os = "macos"))]
+mod replay_c3_fused_real_device_tests_5184;
 // 同カーネルと再生部品の起動 API（`replay_small.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod replay_small;
