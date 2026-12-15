@@ -4241,9 +4241,10 @@ pub trait BackendOps {
     ///   違反は型付きエラー。`Err` のとき出力は作らない。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU だけが実装する（CUDA・Metal・
-    /// ROCm は未実装。デバイス入出力の起動経路に `unsafe` が要るため。`docs/compat-gpu-fit-entry-decision.md`
-    /// §14・§17）。**forward を実装するバックエンドは合流にも同じ部品が要る**（呼び出し側は forward 用と
+    /// [`BackendError::Unsupported`]（ホストへ黙って落とさない。A08）。CPU と Metal（待たない確保版だけ。#5206）が
+    /// 実装する（CUDA・ROCm は未実装。デバイス入出力の起動経路に `unsafe` が要るため。
+    /// `docs/compat-gpu-fit-entry-decision.md` §14・§17）。Metal の数値はホストの f32 加算（Tape の勾配合流）と
+    /// bit 一致で、ネイティブ加算の `BackendOps::add` とは非正規化数で一致する保証がない。**forward を実装するバックエンドは合流にも同じ部品が要る**（呼び出し側は forward 用と
     /// 合流用で能力のラッチを分けるため、片方だけ実装すると書き込み後に `Unsupported` が出うる）。
     fn residual_add_device_tracked(
         &self,

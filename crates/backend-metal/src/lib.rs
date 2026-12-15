@@ -593,6 +593,14 @@ pub(crate) mod replay_c3_backward;
 // 同カーネルの実機確認（`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]
 mod replay_c3_backward_real_device_tests_5185;
+// 残差加算の起動計画と逐語ホストモデル（cfg なし）。
+pub mod replay_residual_add_model;
+// 同カーネルの起動 API（`replay_residual_add.rs`。macOS 限定。公開面は増やさない）。
+#[cfg(target_os = "macos")]
+pub(crate) mod replay_residual_add;
+// 同カーネルの実機確認（`#[ignore]`）。
+#[cfg(all(test, target_os = "macos"))]
+mod replay_residual_add_real_device_tests_5206;
 // 同カーネルと再生部品の起動 API（`replay_small.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod replay_small;
