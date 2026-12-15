@@ -2,14 +2,13 @@
 
 ## Overview
 
-Rust 製 AI/ML ライブラリの実装リポジトリ（v2）。Burn 依存を排した**完全自作コア**（テンソル・autodiff・演算グラフ／カーネル融合機構・計算カーネル・バックエンド抽象層）で実装する。仕様の正本は [Fandhe-AI/fandhe-ai-spec](https://github.com/Fandhe-AI/fandhe-ai-spec)（`docs/spec` submodule）にあり、本リポでは編集しない。本リポジトリ自体は **public** で、CI は GitHub ホステッド `ubuntu-latest` が既定（ai-review の gate / preflight / post_feedback と軽量の job だけ org の軽量ランナー `gha-light-public` 可〔承認済み 2026-12-09・2026-12-10。条件は Fandhe-AI/actions の `docs/runner-policy.md` §3〕。self-hosted の再導入は `runner-policy` ジョブが fail-closed で検知する。詳細 → `.claude/rules/ci.md`）。仕様 submodule（`docs/spec`）と旧実装（v1）は private を維持する（README「位置づけ」節）。
+Rust 製 AI/ML ライブラリの実装リポジトリ（v2）。Burn 依存を排した**完全自作コア**（テンソル・autodiff・演算グラフ／カーネル融合機構・計算カーネル・バックエンド抽象層）で実装する。仕様の正本は [Fandhe-AI/fandhe-ai-spec](https://github.com/Fandhe-AI/fandhe-ai-spec)（`docs/spec` submodule）にあり、本リポでは編集しない。本リポジトリ自体は **public** で、CI は GitHub ホステッド `ubuntu-latest` が既定（self-hosted は ai-review の専用 runner と `gha-light-public` の限定例外のみ。再導入は `runner-policy` ジョブが fail-closed で検知する。詳細 → `.claude/rules/ci.md`）。仕様 submodule（`docs/spec`）と旧実装（v1）は private を維持する（README「位置づけ」節）。
 
-- 想定クレート 10 個（ほかに非公開の `docs-site`、v0.14.0 で初回公開した `hf-hub`・`backend-rocm`）: `tensor-core`・`autodiff`・`backend-cpu`・`backend-cuda`・`backend-metal`・`onnx-interop`・`guardrail`・`self-repair`・`bench-harness`・`facade`（composition root。compat 公開面〈`compat::array`・`compat::Sequential`〉を持つ）に加え、GitHub Pages 公開ツリー向けの開発者・CI 専用 SSG クレート `docs-site`（11 個目・`publish = false`）・`hf-hub`（12 個目・`publish = true`。v0.14.0〈2026-11-05〉で crates.io へ初回公開。HF Hub 連携の補助クレートで、facade の公開 API だけを使い、`docs/compat-api-scope.md` §0 の限定例外として公開面に限りサポートされる。`docs/hf-hub-integration-design.md` §9・§10）・`backend-rocm`（13 個目・`publish = true`。v0.14.0〈2026-11-05〉で crates.io へ初回公開。実機 parity は未実測のまま所有者判断で公開。ROCm〈AMD GPU〉バックエンドの雛形。HIP を `libloading`〈第 12 区分〉で実行時に動的ロードし、ROCm 非搭載でもビルドが通る。`docs/backend-rocm-hip-ffi-decision.md`）。**`facade` が唯一のサポートされる公開 API 面**であり `tensor-core`・`autodiff`・`backend-*` は内部クレート（範囲の正は `docs/compat-api-scope.md` §0）。上記の名称はディレクトリ名（`crates/<name>`）であり変更しない
-- crates.io 公開済みは 9 クレート（`facade`・`tensor-core`・`autodiff`・`backend-cpu`・`backend-cuda`・`backend-metal`・`onnx-interop`・`hf-hub`・`backend-rocm`）で、`[package] name` は `fandhe-ai` prefix 付きの公開名（`docs/crates-io-naming-decision.md`）。`onnx-interop` は 7 クレート目として v0.10.0（2026-10-03）で初回公開済み。`guardrail`・`self-repair`・`bench-harness`・`docs-site` は非公開。公開対象（`publish = true`・`release.yml` の `crate: all` の一覧）は 9 クレートで、すべて公開済み。うち `hf-hub`・`backend-rocm` は v0.14.0（2026-11-05）で初回公開した（#3771 承認。backend-rocm の ROCm 実機 parity は未実測のまま所有者判断で公開）。facade からの ONNX import／export・safetensors save／load の公開範囲は `docs/facade-onnx-import-exposure-decision.md`・`docs/facade-onnx-export-exposure-decision.md`・`docs/facade-safetensors-exposure-decision.md` を正とする
-- crates.io への公開は `.github/workflows/release.yml` 1 本で行う。Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（`@latest`）を呼び、`crate: all`（workflow_dispatch 1 回・environment `crates-io-release` 承認 1 回で公開クレートを依存順に publish）を基本、単一クレートの指定を再実行・復旧に使う（認証は crates.io の Trusted Publishing〈`auth: oidc`。長期トークンは使わない。Fandhe-AI/actions#421〉・`mode: publish` は `expected_sha` と main からの実行が必須・新規クレートの初回公開は `release.yml` では行えず所有者の手順〈`docs/crates-io-publishing-order.md` §9.6〉による。旧 `release-all.yml` は `crate: all` に統合した。Fandhe-AI/actions#413）。手順・版数運用・公開履歴（v0.3.0〜v0.18.0）の正は `docs/crates-io-publishing-order.md` §9〜11・`.claude/rules/ci.md`
-- 依存は許容 12 区分のみ（本体 workspace の直接依存は第 1〜8・第 10〜12 区分の 11 区分、第 9 区分はベンチ比較対象の独立ハーネス限定）・`=x.y.z` 完全固定（`.claude/rules/deps-policy.md`）。禁止リスト（`burn` 系・`cubecl`・`candle`・`tch`・`ndarray`）は CI で機械検査
+- クレートは `crates/<name>`（名称はディレクトリ名であり変更しない。一覧は `Cargo.toml`・`ls crates/`）。**`facade` が唯一のサポートされる公開 API 面**であり `tensor-core`・`autodiff`・`backend-*` は内部クレート（範囲の正は `docs/compat-api-scope.md` §0）。`docs-site` は開発者・CI 専用の SSG（`publish = false`）、`hf-hub` は facade の公開 API だけを使う補助クレート（§0 の限定例外。`docs/hf-hub-integration-design.md` §9・§10）、`backend-rocm` は ROCm の雛形（実機 parity は未実測のまま所有者判断で公開。`docs/backend-rocm-hip-ffi-decision.md`）
+- crates.io へ公開するのは `publish = true` の 9 クレートで、`[package] name` は `fandhe-ai` prefix 付きの公開名（`docs/crates-io-naming-decision.md`）。`guardrail`・`self-repair`・`bench-harness`・`docs-site` は非公開。facade からの ONNX import／export・safetensors save／load の公開範囲は `docs/facade-onnx-import-exposure-decision.md`・`docs/facade-onnx-export-exposure-decision.md`・`docs/facade-safetensors-exposure-decision.md` を正とする
+- crates.io への公開は `.github/workflows/release.yml` 1 本（workflow_dispatch・Trusted Publishing で長期トークンは使わない）。新規クレートの初回公開は `release.yml` では行えず所有者の手順（`docs/crates-io-publishing-order.md` §9.6）による。手順・版数運用・公開履歴の正は同 §9〜11・`.claude/rules/ci.md`
+- 依存は許容 12 区分のみ・`=x.y.z` 完全固定。禁止リスト（`burn` 系・`cubecl`・`candle`・`tch`・`ndarray`）は CI で機械検査（`.claude/rules/deps-policy.md`）
 - バックエンド切替は feature フラグなしの cfg ベース（PoC-v2-5 実証構成）
-- 現状 M0 完了（workspace Cargo.toml・クレート雛形・依存禁止検査・deny.toml・license-matrix.md）。crates.io 公開済み（最新 v0.18.0）・GitHub Pages 公開済み（`crates/docs-site` + `site/` + `.github/workflows/docs-site.yml`）。CI・Makefile の cargo 系チェック（fmt / clippy / test / deny / deps-forbidden）は全て有効化済み
 
 ## Repository Structure
 
@@ -24,15 +23,12 @@ fandhe-ai/
 ├── .editorconfig            # インデント・改行規約
 ├── Dockerfile / compose.yaml # 環境非依存の開発コンテナ（CPU バックエンドのみ）
 ├── skills-lock.json         # 導入スキルのハッシュ管理（npx skills）
-├── Cargo.toml                # workspace 定義（本体 10 クレート + docs-site〈開発ツール〉+ hf-hub〈v0.14.0 で公開済みの補助クレート〉+ backend-rocm〈v0.14.0 で公開済み・ROCm 雛形〉・本体 workspace の許容直接依存〈第 1〜8・第 10〜12 区分〉を =x.y.z 固定）
+├── Cargo.toml               # workspace 定義（許容直接依存を =x.y.z 固定。deps-policy.md）
 ├── Cargo.lock                # 依存解決の完全固定（deps-policy.md）
 ├── rust-toolchain.toml       # toolchain 単一真実源（stable + rustfmt/clippy。rust-base-ci 前提）
 ├── deny.toml                 # cargo-deny 設定（licenses 許可リスト・sources = crates.io 限定〈TASK-1.3〉+ advisories / bans）
 ├── guardrail.toml             # guardrail 判定閾値の確定設定（TASK-4.3c。default プリセット）
-├── crates/                  # tensor-core・autodiff・backend-cpu・backend-cuda・backend-metal・
-│                             # onnx-interop・guardrail・self-repair・bench-harness・facade（composition root・compat 公開面）・
-│                             # docs-site（GitHub Pages 公開ツリー向け SSG。開発者・CI 専用）・
-│                             # hf-hub（HF Hub 連携の補助クレート。v0.14.0 で crates.io へ初回公開）・backend-rocm（ROCm 雛形。v0.14.0 で crates.io へ初回公開）
+├── crates/                  # 各クレート（役割は Overview、一覧は `ls crates/`）
 ├── scripts/
 │   ├── lib.sh / help.sh / setup.sh / rustup.sh / hooks.sh / lint.sh / deny.sh / doc-warnings.sh # Makefile の入口が呼ぶ共通ヘルパーと環境構築・品質チェック
 │   ├── build-cross.sh / build-no-cuda.sh / check-cross.sh / test-ignored.sh / bench-harness.sh / ci-checks.sh # 同上（クロスビルド・実機テスト・計測・CI 共用検査の一括実行）
@@ -55,16 +51,7 @@ fandhe-ai/
 │       ├── gemm_bench_torch_cpu_f32.py # PyTorch CPU f32 GEMM 参照計測
 │       ├── gemm_bench_mlx_f32.py # MLX f32 GEMM 計測
 │       └── framework-compare/parity_torch_truth.py # PyTorch GEMM の parity fail 要素を厳密真値と突合する診断専用ツール（`parity_dump_truth.py` 同型。`bench_py.py` と同じ入力・参照・複合判定を再現し c／線形 K・√K 形の救済表を出力。`--self-test` は torch 不在で torch 経路 skip）
-├── .github/workflows/
-│   ├── ci.yml               # rust-ci（Fandhe-AI/actions rust-base-ci 呼び出し: fmt / clippy / test / deny）+ 固有ジョブ（build / build-no-cuda-toolkit / deps-forbidden / runner-policy / guardrail-regression / verification-gates）+ ci-complete
-│   ├── ai-review.yml        # ai-review（codex・antigravity ほか）による PR 自動レビュー wrapper（Fandhe-AI/actions の `ai-review-multi.yml` を `@latest` 呼び出し。`post-feedback-runner` / `gate-runner` は `ubuntu-latest` または `gha-light-public`）
-│   ├── verification-gate-bench.yml # bench ゲート（schedule／workflow_dispatch。TASK-6.1c）
-│   ├── guardrail-regression-schedule.yml # guardrail 2 層検証の schedule 定期実行・失敗時 Issue 可視化（TASK-6.1b）
-│   ├── clippy-nocache-schedule.yml # キャッシュなしフルビルド clippy の定期検証・失敗時 Issue 可視化
-│   ├── release.yml          # crates.io publish（workflow_dispatch・Fandhe-AI/actions `crates-release.yml` を `@latest` で呼び出し・Trusted Publishing（OIDC）・environment `crates-io-release` 承認ゲート。単体と `crate: all`。手順は `docs/crates-io-publishing-order.md` §9〜11・`.claude/rules/ci.md` release.yml 節）
-│   ├── update-external.yml  # docs/spec・.claude/skills の自動追従
-│   ├── main-red-notify.yml  # main の CI（push）が success 以外なら Issue で通知・緑に戻ったら close（workflow_run。Fandhe-AI/actions main-red-issue を `@latest` 呼び出し）
-│   └── docs-site.yml        # GitHub Pages ビルド・デプロイ（Fandhe-AI/actions `pages-deploy.yml` 呼び出し）
+├── .github/workflows/       # CI・ai-review・release・docs-site ほか（一覧は `ls .github/workflows/`、規約は `.claude/rules/ci.md`・`github-actions.md`）
 ├── site/                    # GitHub Pages 公開原稿（`nav.toml` + Markdown。`docs/spec` の内容は含めない）
 ├── .claude/
 │   ├── agents/              # research / implement / testing / quality / docs / specialists（スペシャリスト skill の相談用 sub-agent。init-claude-specialist が生成）
@@ -76,10 +63,6 @@ fandhe-ai/
     ├── README.md            # docs/ 配下（設計判断記録・perf 実測記録・perf/logs 実測ログ）の注釈付き索引。doc の新設・追記に伴う索引更新は本ファイルに対して行い CLAUDE.md には書かない（CLAUDE.md から逐語移設）
     ├── perf/                # 性能実測・下限確定の記録群（`performance-floor-decision.md` ほか。GEMM 最適化の実測記録を含む。個々の doc の索引は `docs/README.md`）
     └── spec/                # 正本 submodule（fandhe-ai-spec。編集禁止）
-        ├── 04-behavior/        # ビヘイビア定義（SSOT。旧 REQ-1〜14 は archive/ に保存）
-        ├── 05-tasks.md         # TASK 一覧（4h 粒度）
-        ├── 06-roadmap.md       # M0〜M5・全 51 タスク
-        └── 03-poc/             # PoC 実測（v2 系は poc-v2-*）
 ```
 
 ## 委譲方針（必読）
@@ -159,5 +142,4 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 
 ## hooks（settings.json）
 
-- **SessionStart**: 日本語・委譲・完全自作コア・CI は GitHub ホステッド・Conventional Commits のリマインダーを表示する
-- **PostToolUse**（Edit|Write）: `.rs` 編集時に rustfmt を自動適用する（Cargo.toml の edition を検出。未追加時は 2021 フォールバック）
+- **SessionStart** / **PostToolUse**（Edit|Write で `.rs` に rustfmt）は `.claude/settings.json` を参照
