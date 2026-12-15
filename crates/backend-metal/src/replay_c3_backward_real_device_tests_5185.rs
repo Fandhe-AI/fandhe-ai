@@ -354,6 +354,7 @@ fn matches_single_branch_backward_on_c3_shapes() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn matches_across_block_edges_orders_and_need_variants() {
+    // 形は順伝播の融合が受ける範囲（o と c*k が 8 の倍数）に限る。
     for order in [
         [0, 1, 2],
         [0, 2, 1],
@@ -362,31 +363,31 @@ fn matches_across_block_edges_orders_and_need_variants() {
         [2, 0, 1],
         [2, 1, 0],
     ] {
-        run(&case(5, 7, 40, &[sp(72, 3), sp(64, 5), sp(9, 7)], &order));
+        run(&case(5, 8, 40, &[sp(72, 3), sp(64, 5), sp(16, 7)], &order));
     }
-    run(&case(3, 5, 33, &[sp(65, 1)], &[0]));
-    let mut a = sp(70, 3);
+    run(&case(3, 8, 33, &[sp(136, 1)], &[0]));
+    let mut a = sp(72, 3);
     a.dw = false;
-    let mut b = sp(9, 5);
+    let mut b = sp(16, 5);
     b.db = false;
     let mut c = sp(8, 3);
     c.dw = false;
     c.db = false;
-    run(&case(4, 6, 20, &[a, b, c], &[1, 2, 0]));
-    run(&case(2, 3, 5, &[sp(8, 5)], &[0]));
+    run(&case(4, 8, 20, &[a, b, c], &[1, 2, 0]));
+    run(&case(2, 8, 5, &[sp(8, 5)], &[0]));
 }
 
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn matches_with_cancellation_special_values_and_no_hits() {
-    let specs = [sp(72, 3), sp(8, 5), sp(10, 3)];
-    let mut cs = case(5, 5, 20, &specs, &[2, 0, 1]);
+    let specs = [sp(72, 3), sp(8, 5), sp(16, 3)];
+    let mut cs = case(5, 8, 20, &specs, &[2, 0, 1]);
     cs.cancel = true;
     run(&cs);
-    let mut cs = case(6, 5, 20, &specs, &[1, 2, 0]);
+    let mut cs = case(6, 8, 20, &specs, &[1, 2, 0]);
     cs.specials = true;
     run(&cs);
-    let mut cs = case(4, 5, 20, &specs, &[0, 1, 2]);
+    let mut cs = case(4, 8, 20, &specs, &[0, 1, 2]);
     cs.bias = -1.0e4;
     run(&cs);
 }
@@ -447,4 +448,57 @@ fn contract_errors_leave_outputs_untouched() {
         (bits_of(down(&ops, &grad)), bits_of(down(&ops, &dx)))
     );
     assert!(!tok.is_set());
+}
+
+/// 不正な id は dW の要否・arg の値によらず、同期後に token へ登録される。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn invalid_ids_are_reported_without_dw_or_hits() {
+    let _gpu = crate::test_gpu_lock::exclusive();
+    let ops = MetalBackendOps::new();
+    let ctx = context_cache::cached_context().expect("ctx");
+    let (n, c, t, v, o, k) = (4usize, 3usize, 10usize, 5usize, 8usize, 3usize);
+    let l = multi_forward_layout(n, &[(o, t)]).unwrap();
+    let mut bad = vec![1.0f32; n * t];
+    bad[5] = f32::NAN;
+    bad[9] = 5.0;
+    let ids_b = up(&ops, bad, &[n, t]);
+    let tab_b = up(&ops, rnd(1, v * c, 2.0), &[v, c]);
+    let w_b = up(&ops, rnd(2, o * c * k, 2.0), &[o, c, k]);
+    let g_b = up(&ops, rnd(3, n * o, 2.0), &[n, o]);
+    let (is, ts, ws, gs) = ([n, t], [v, c], [o, c, k], [n, o]);
+    let (ils, bls) = ([l.info_len], [l.bits_len]);
+    let bits = up(&ops, vec![0.0; l.bits_len], &[l.bits_len]);
+    // arg が全て 0（有効）で dW 不要の場合と、arg が全て -1（命中なし）で dW 要の場合。
+    let no_hit = f32::from_bits(-1i32 as u32);
+    for (fill, dw) in [(0.0f32, false), (no_hit, true)] {
+        let info = up(&ops, vec![fill; l.info_len], &[l.info_len]);
+        let br = [ConvPoolBranchBackwardArgs {
+            w: DeviceBufferView::new(&w_b, 0, &ws).unwrap(),
+            g: DeviceBufferView::new(&g_b, 0, &gs).unwrap(),
+            padding: 1,
+            need: ConvPoolNeed {
+                dx: true,
+                dw,
+                db: false,
+            },
+            dw_offset: dw.then_some(0),
+            db_offset: None,
+        }];
+        let args = ConvPoolMultiBackwardArgs {
+            ids: DeviceBufferView::new(&ids_b, 0, &is).unwrap(),
+            table: DeviceBufferView::new(&tab_b, 0, &ts).unwrap(),
+            info: DeviceBufferView::new(&info, 0, &ils).unwrap(),
+            bits: DeviceBufferView::new(&bits, 0, &bls).unwrap(),
+            branches: &br,
+            merge_order: &[0],
+        };
+        let mut grad = up(&ops, vec![SENTINEL; o * c * k], &[o * c * k]);
+        let mut dx = up(&ops, vec![SENTINEL; n * t * c], &[n * t * c]);
+        let tok = DispatchFailureCell::new();
+        ops.conv_pool_multi_backward_tracked(args, &mut grad, (&mut dx, 0), &tok)
+            .expect("encode ok");
+        ctx.synchronize().expect("sync");
+        assert!(tok.is_set(), "dw={dw}: 不正な id は token に登録される");
+    }
 }
