@@ -233,6 +233,10 @@ pub(crate) fn plan_multi_backward(
         cap: i.dx_cap,
     });
     check_regions(&regions)?;
+    // grad_len は u32 へ丸めて渡すため、書き込み終端が u32 に収まらない計画は事前に拒否する。
+    for &(_, end) in &spans {
+        u32::try_from(end).map_err(|_| unsupported("u32 添字に収まらない大きさ"))?;
+    }
     spans.sort_unstable();
     if spans.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err(invalid("grad 内の書き込み区間が枝の間で重なる"));
@@ -383,9 +387,6 @@ mod tests {
                 .unwrap();
             let b = &p.branches[br];
             let (has_dw, has_db) = (b.dw_offset.is_some(), b.db_offset.is_some());
-            if !has_dw && !has_db {
-                continue;
-            }
             let mut tg_tp = vec![-2i32; n];
             let mut tg_g = vec![0f32; n];
             for n_i in 0..n {
@@ -397,6 +398,9 @@ mod tests {
                         tg_tp[n_i] = a;
                     }
                     tg_g[n_i] = data[br].g[gi];
+                }
+                if tg_tp[n_i] == -2 {
+                    status = 1;
                 }
             }
             let order: Vec<usize> = if v.reverse_n {
@@ -1151,6 +1155,23 @@ mod tests {
     }
 
     #[test]
+    fn invalid_arg_sets_status_even_without_bits_or_dw_db() {
+        // 全枝で dW・db が不要・bits がすべて 0 でも、不正な arg は status に残る。
+        let mut b0 = br(9, 3, 1);
+        b0.dw = false;
+        b0.db = false;
+        let mut b1 = br(8, 5, 2);
+        b1.dw = false;
+        b1.db = false;
+        let cs = case(vec![b0, b1], vec![0, 1], 200);
+        let mut b = build(&cs);
+        b.bits.iter_mut().for_each(|w| *w = 0);
+        b.info[0] = -2i32 as u32;
+        let (_, _, st) = run_model(&b, None, Variant::default());
+        assert_eq!(st, 1);
+    }
+
+    #[test]
     fn writes_stay_inside_the_declared_regions() {
         let cs = case(
             vec![br(9, 3, 1), br(8, 5, 2), br(7, 3, 0)],
@@ -1275,6 +1296,11 @@ mod tests {
         assert!(unsup(try_plan(&pl, |s, _| s[0].need.dx = false)));
         assert!(unsup(try_plan(&pl, |s, _| s.clear())));
         assert!(unsup(try_plan(&pl, |_, i| i.max_threads = 128)));
+        // 書き込み終端が u32 に収まらない（grad_cap が u32::MAX を超えても事前に拒否する）。
+        assert!(unsup(try_plan(&pl, |s, i| {
+            i.grad_cap = u32::MAX as usize + 1000;
+            s[0].dw_offset = Some(u32::MAX as usize - 10);
+        })));
         assert!(inval(try_plan(&pl, |s, _| s[0].dw_offset = None)));
         assert!(inval(try_plan(&pl, |s, _| s[1].db_offset = Some(0))));
         assert!(inval(try_plan(&pl, |s, _| s[1].dw_offset = Some(10))));

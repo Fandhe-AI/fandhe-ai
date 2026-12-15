@@ -123,12 +123,18 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
         .iter()
         .map(|(w, g): &(InView<'_>, InView<'_>)| Ok((w.resolve()?, g.resolve()?)))
         .collect::<Result<Vec<_>, BackendError>>()?;
-    let grad_buf = raw_of(metal_handle(grad, "grad")?, "grad")?;
+    // dW・db を求める枝が無いときは grad を使わない（未割当の 0 要素でも失敗させない）。
+    let grad_needed = args.branches.iter().any(|b| b.need.dw || b.need.db);
+    let grad_buf = if grad_needed {
+        Some(raw_of(metal_handle(grad, "grad")?, "grad")?)
+    } else {
+        None
+    };
     let dx_buf = raw_of(metal_handle(dx_out, "dx")?, "dx")?;
 
     // 出力どうし・出力と入力が同じ MTLBuffer を指すなら拒否する。
-    let (grad_id, dx_id) = (buf_id(grad_buf), buf_id(dx_buf));
-    if grad_id == dx_id {
+    let (grad_id, dx_id) = (grad_buf.map(buf_id), buf_id(dx_buf));
+    if grad_id == Some(dx_id) {
         return Err(BackendError::InvalidArgument(
             "conv_pool_multi_backward: dx aliases grad".into(),
         ));
@@ -138,7 +144,7 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
         .chain(branch_views.iter().flat_map(|(w, g)| [&w.buf, &g.buf]));
     for b in inputs {
         let id = buf_id(b);
-        if id == grad_id || id == dx_id {
+        if grad_id == Some(id) || id == dx_id {
             return Err(BackendError::InvalidArgument(
                 "conv_pool_multi_backward: an output aliases an input buffer".into(),
             ));
@@ -153,14 +159,6 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
         input_arg(&info, 2),
         input_arg(&bits, 3),
         BufferArg {
-            buf: grad_buf,
-            offset_elems: 0,
-            numel: grad_cap,
-            elem_size: 4,
-            writable: true,
-            index: 10,
-        },
-        BufferArg {
             buf: dx_buf,
             offset_elems: dx_offset,
             numel: plan.dx_len,
@@ -169,6 +167,16 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
             index: 11,
         },
     ];
+    if let Some(buf) = grad_buf {
+        specs.push(BufferArg {
+            buf,
+            offset_elems: 0,
+            numel: grad_cap,
+            elem_size: 4,
+            writable: true,
+            index: 10,
+        });
+    }
     for (i, (w, g)) in branch_views.iter().enumerate() {
         specs.push(input_arg(w, 4 + 2 * i));
         specs.push(input_arg(g, 5 + 2 * i));
@@ -187,11 +195,11 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
         table.buf.raw(),
         info.buf.raw(),
         bits.buf.raw(),
-        grad_buf.raw(),
         dx_buf.raw(),
         params_buf.raw(),
         dummy.raw(),
     ];
+    resources.extend(grad_buf.map(|b| b.raw()));
     for (w, g) in &branch_views {
         resources.push(w.buf.raw());
         resources.push(g.buf.raw());

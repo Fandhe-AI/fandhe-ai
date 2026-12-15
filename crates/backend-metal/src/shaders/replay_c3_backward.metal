@@ -146,9 +146,6 @@ kernel void conv_pool_multi_backward(
         uint has_db = params[pb + RC3B_P_HASDB];
         uint db_off = params[pb + RC3B_P_DBOFF];
         device const float* g = br == 0u ? g0 : (br == 1u ? g1 : g2);
-        if (has_dw == 0u && has_db == 0u) {
-            return;
-        }
         // N がこのカーネルの上限を超える形はホストが拒否する。到達したら全出力を quiet NaN にする。
         bool n_over = n > RC3B_MAX_N;
         if (n_over) {
@@ -166,6 +163,9 @@ kernel void conv_pool_multi_backward(
                     tp = a;
                 }
                 gv = g[gi];
+            }
+            if (tp == -2) {
+                atomic_store_explicit(status, 1u, memory_order_relaxed);
             }
             tg_tp[n_i] = tp;
             tg_g[n_i] = gv;
