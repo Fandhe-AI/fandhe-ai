@@ -2020,6 +2020,27 @@ impl BackendOps for CpuBackendOps {
         replay_parts::conv_forward(self, args, pooled, arg)
     }
 
+    fn embed_conv_pool_multi_forward_tracked(
+        &self,
+        args: fandhe_ai_tensor_core::replay_parts::EmbedConvPoolMultiForwardArgs<'_>,
+        pooled3: &mut DeviceBuffer<f32>,
+        info: &mut DeviceBuffer<f32>,
+        bits: &mut DeviceBuffer<f32>,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::embed_conv_pool_multi_forward(self, args, pooled3, info, bits)
+    }
+
+    fn conv_pool_multi_backward_tracked(
+        &self,
+        args: fandhe_ai_tensor_core::replay_parts::ConvPoolMultiBackwardArgs<'_>,
+        grad: &mut DeviceBuffer<f32>,
+        dx: (&mut DeviceBuffer<f32>, usize),
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        replay_parts::conv_pool_multi_backward(args, grad, dx)
+    }
+
     fn concat_dropout_tracked(
         &self,
         src: DeviceBufferView<'_>,

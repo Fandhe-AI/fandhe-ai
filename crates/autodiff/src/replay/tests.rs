@@ -369,10 +369,20 @@ fn rejects_unsupported_shapes() {
     assert_eq!(reason(&c, |s| s.params[1] = s.params[0]), R::ParamMismatch);
     assert_eq!(reason(&c, |s| s.p = Some(0.25)), R::DropoutMismatch);
     assert_eq!(reason(&c, |s| s.p = None), R::DropoutMismatch);
+    // B は 4 枝以上を受けない（A は同じ Tape から計画を作れる）。
+    let four = Cfg {
+        ks: vec![3, 5, 3, 3],
+        ..c.clone()
+    };
     assert_eq!(
-        reason(&c, |s| s.lowering = Lowering::B),
-        R::LoweringNotImplemented
+        reason(&four, |s| s.lowering = Lowering::B),
+        R::LoweringUnsupported
     );
+    // B は N < 2 を受けない（A と同じく precheck 不成立で eager 合成へ戻る）。
+    assert!(matches!(
+        reason(&Cfg { b: 1, ..c.clone() }, |s| s.lowering = Lowering::B),
+        R::UnsupportedOp(_)
+    ));
     assert_eq!(R::Hook.as_str(), "hook");
 }
 
@@ -513,4 +523,135 @@ fn plan_buffers_follow_plan_slots() {
     other_opt.eps_bits ^= 1;
     let st3 = ResidentState::new(&ops, ParamLayout::from_plan(&plan).unwrap(), other_opt).unwrap();
     assert!(PlanBuffers::alloc(&ops, &plan, &st3).is_err());
+}
+
+fn plan_of(c: &Cfg, lowering: Lowering) -> super::lower::ReplayPlan {
+    let tape = tape_of(c.mode);
+    let (params, loss) = build(&tape, c);
+    let mut s = Spec::new(params, loss, c);
+    s.lowering = lowering;
+    try_build_plan(&tape, &s.rec()).expect("plan")
+}
+
+#[test]
+fn lowering_a_and_b_have_distinct_keys() {
+    use std::collections::HashSet;
+    let c = Cfg::default();
+    let (a, b) = (plan_of(&c, Lowering::A), plan_of(&c, Lowering::B));
+    assert_eq!(a.key.lowering, Lowering::A);
+    assert_eq!(b.key.lowering, Lowering::B);
+    assert_ne!(a.key, b.key);
+    // 値だけが違う Tape の B どうしは同じキー。
+    let b2 = plan_of(
+        &Cfg {
+            seed: 7,
+            ..c.clone()
+        },
+        Lowering::B,
+    );
+    assert_eq!(b.key, b2.key);
+    let a2 = plan_of(
+        &Cfg {
+            seed: 7,
+            ..c.clone()
+        },
+        Lowering::A,
+    );
+    assert_eq!(a.key, a2.key);
+    let set_a: HashSet<_> = [a.key.clone()].into();
+    let set_b: HashSet<_> = [b.key.clone()].into();
+    assert!(!set_a.contains(&b.key));
+    assert!(!set_b.contains(&a.key));
+    // B でも構造の違いはキーに出る。
+    for other in [
+        Cfg { t: 14, ..c.clone() },
+        Cfg { b: 5, ..c.clone() },
+        Cfg {
+            ks: vec![3, 3, 3],
+            ..c.clone()
+        },
+        Cfg {
+            padding_idx: Some(1),
+            ..c.clone()
+        },
+    ] {
+        assert_ne!(b.key, plan_of(&other, Lowering::B).key);
+    }
+}
+
+#[test]
+fn lowering_b_plan_has_fused_parts_and_no_transposed_intermediate() {
+    use fandhe_ai_tensor_core::replay_parts::multi_forward_layout;
+    let c = Cfg::default();
+    let plan = plan_of(&c, Lowering::B);
+    let k = c.ks.len();
+    assert_eq!(plan.forward.len(), 4);
+    assert_eq!(plan.backward.len(), 5);
+    assert_eq!(plan.update.len(), 1);
+    let (bits, info, merge) = match (&plan.forward[0], &plan.backward[3]) {
+        (
+            Part::EmbedConvPoolMultiForward {
+                branches,
+                info,
+                bits,
+                pooled3,
+                ..
+            },
+            Part::ConvPoolMultiBackward { merge_order, .. },
+        ) => {
+            assert_eq!(branches.len(), k);
+            assert_eq!(plan.buffers[pooled3.0].len, c.b * c.o * k);
+            (*bits, *info, merge_order.clone())
+        }
+        _ => panic!("unexpected parts"),
+    };
+    assert_eq!(merge, vec![2, 1, 0]);
+    let shapes: Vec<(usize, usize)> =
+        c.ks.iter()
+            .map(|&kk| (c.o, c.t + 2 * (kk / 2) + 1 - kk))
+            .collect();
+    let l = multi_forward_layout(c.b, &shapes).unwrap();
+    assert_eq!(plan.buffers[info.0].len, l.info_len);
+    assert_eq!(plan.buffers[bits.0].len, l.bits_len);
+    let banned = plan.forward.iter().chain(&plan.backward).any(|p| {
+        matches!(
+            p,
+            Part::TransposeCopy { .. }
+                | Part::MergeAdd { .. }
+                | Part::TransposeBackward { .. }
+                | Part::EmbeddingForward { .. }
+                | Part::ConvPoolForward { .. }
+                | Part::ConvPoolBackward { .. }
+        )
+    });
+    assert!(!banned);
+    // `[B,C,T]` の転置中間値のノード（Transpose）は値も勾配も持たない。
+    let tape = tape_of(c.mode);
+    build(&tape, &c);
+    let nodes = tape.nodes.borrow();
+    let t_ix = nodes
+        .iter()
+        .position(|n| matches!(n.op, crate::tape::Op::Transpose { .. }))
+        .unwrap();
+    assert!(plan.node_value[t_ix].is_none());
+    assert!(plan.node_grad[t_ix].is_none());
+}
+
+#[test]
+fn default_lowering_is_a() {
+    use super::diag::__ReplayLowering;
+    let set = super::set::ReplaySet::with_default_plans();
+    assert_eq!(set.lowering_for_test(), Lowering::A);
+    assert_eq!(
+        super::set::ReplaySet::new(2).unwrap().lowering_for_test(),
+        Lowering::A
+    );
+    assert_eq!(
+        super::set::ReplaySet::with_lowering(2, Lowering::B)
+            .unwrap()
+            .lowering_for_test(),
+        Lowering::B
+    );
+    assert!(super::diag::__ReplayTrainer::with_lowering(0, __ReplayLowering::B).is_err());
+    assert!(super::diag::__ReplayTrainer::with_lowering(1, __ReplayLowering::B).is_ok());
 }

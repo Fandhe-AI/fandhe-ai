@@ -19,6 +19,7 @@ use std::ops::Range;
 
 use fandhe_ai_tensor_core::{BackendOps, Tensor};
 
+use super::Lowering;
 use super::run::{MaskInput, PostUpdate, StepInput, ZeroRows};
 use super::set::{RecordInput, RecordOutcome, ReplaySet, SetStep};
 use crate::error::AutodiffError;
@@ -115,6 +116,13 @@ pub struct __ReplayCounters {
     pub fallbacks: Vec<(&'static str, usize)>,
 }
 
+/// 再生計画の下ろし方。`A` が既定、`B` は融合部品（明示したときだけ使う）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum __ReplayLowering {
+    A,
+    B,
+}
+
 /// 形ごとの計画と常駐状態を持つ診断用の入口。`!Send`。
 pub struct __ReplayTrainer {
     set: ReplaySet,
@@ -138,6 +146,17 @@ impl __ReplayTrainer {
     pub fn with_max_plans(n: usize) -> Result<Self, AutodiffError> {
         Ok(Self {
             set: ReplaySet::new(n)?,
+        })
+    }
+
+    /// 下ろし方と計画数の上限を指定する（0 は Err）。`new` と `with_max_plans` は A。
+    pub fn with_lowering(n: usize, lowering: __ReplayLowering) -> Result<Self, AutodiffError> {
+        let l = match lowering {
+            __ReplayLowering::A => Lowering::A,
+            __ReplayLowering::B => Lowering::B,
+        };
+        Ok(Self {
+            set: ReplaySet::with_lowering(n, l)?,
         })
     }
 

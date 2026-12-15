@@ -5,7 +5,7 @@
 //! - 計画は `!Send`（後続で `DeviceBuffer` を持つ。`unsafe impl Send` は足さない）。
 //!
 //! 常駐状態（params・m・v・grads・AdamW のスカラー・予備・計画ごとの中間値）は `state`。
-//! 再生ループは `run`、形ごとの計画と影の突き合わせは `set`、診断入口は `diag`。範囲外: 下ろし方 B（#5186）。
+//! 再生ループは `run`、形ごとの計画と影の突き合わせは `set`、診断入口は `diag`。下ろし方は A（既定）と B（融合部品。`ReplaySet::with_lowering` で明示）。
 //! 設計は `docs/metal-train-step-single-wait-design.md` §4・§6・§11.1・§12・§13。
 
 pub(crate) mod diag;
@@ -50,7 +50,7 @@ pub(crate) enum UnsupportedReason {
     ParamMismatch,
     DropoutMismatch,
     Backend,
-    LoweringNotImplemented,
+    LoweringUnsupported,
 }
 
 impl UnsupportedReason {
@@ -70,7 +70,7 @@ impl UnsupportedReason {
             Self::ParamMismatch => "param_mismatch",
             Self::DropoutMismatch => "dropout_mismatch",
             Self::Backend => "backend",
-            Self::LoweringNotImplemented => "lowering_not_implemented",
+            Self::LoweringUnsupported => "lowering_unsupported",
         }
     }
 }

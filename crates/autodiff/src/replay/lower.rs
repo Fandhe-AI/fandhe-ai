@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed;
+use fandhe_ai_tensor_core::replay_parts::multi_forward_layout;
 use fandhe_ai_tensor_core::{ColumnBlock, GemmNnDims};
 
 use super::key::StructKey;
@@ -139,6 +140,37 @@ pub(crate) enum Part {
     AdamWGrouped {
         params: Vec<usize>,
     },
+    /// 下ろし方 B: embedding の gather・転置・全枝の conv を 1 部品にする。
+    EmbedConvPoolMultiForward {
+        table_param: usize,
+        ids_shape: [usize; 2],
+        branches: Vec<MultiBranchPart>,
+        pooled3: SlotId,
+        info: SlotId,
+        bits: SlotId,
+    },
+    /// 下ろし方 B: 全枝の疎な逆伝播と dX の合流（`[N,T,C]` の `dx` へ書く）。
+    ConvPoolMultiBackward {
+        table_param: usize,
+        branches: Vec<MultiBranchPart>,
+        info: SlotId,
+        bits: SlotId,
+        merge_order: Vec<usize>,
+        dx: SlotId,
+    },
+}
+
+/// 下ろし方 B の 1 枝。`grad` は枝の上流勾配 `[rows, o]`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MultiBranchPart {
+    pub(crate) branch: usize,
+    pub(crate) weight_param: usize,
+    pub(crate) bias_param: Option<usize>,
+    pub(crate) padding: usize,
+    pub(crate) o: usize,
+    pub(crate) t_out: usize,
+    pub(crate) need: ConvPoolNeed,
+    pub(crate) grad: SlotId,
 }
 
 /// 再生計画。`!Send`（後続で `DeviceBuffer` を持つ）。
@@ -149,9 +181,9 @@ pub(crate) struct ReplayPlan {
     pub(crate) backward: Vec<Part>,
     pub(crate) update: Vec<Part>,
     pub(crate) buffers: Vec<BufferSlot>,
-    #[allow(dead_code, reason = "#5186 の下ろし方 B が読む")]
+    #[allow(dead_code, reason = "計画の検証テストが読む")]
     pub(crate) node_value: Vec<Option<SlotId>>,
-    #[allow(dead_code, reason = "#5186 の下ろし方 B が読む")]
+    #[allow(dead_code, reason = "計画の検証テストが読む")]
     pub(crate) node_grad: Vec<Option<SlotId>>,
     pub(crate) params: Vec<ParamSlot>,
     pub(crate) params_slot: SlotId,
@@ -167,9 +199,6 @@ pub(crate) fn try_build_plan(tape: &Tape, spec: &RecordSpec<'_>) -> Option<Repla
 
 pub(crate) fn build_plan(tape: &Tape, spec: &RecordSpec<'_>) -> Result<ReplayPlan, R> {
     let key = StructKey::from_tape(tape, spec)?;
-    if spec.lowering == Lowering::B {
-        return Err(R::LoweringNotImplemented);
-    }
     let nodes = tape.nodes.borrow();
     Lowerer::new(&nodes, spec, key)?.run()
 }
@@ -344,6 +373,8 @@ impl<'a> Lowerer<'a> {
             bias: Option<usize>,
             padding: usize,
             o: usize,
+            k: usize,
+            mask_t: usize,
             need: ConvPoolNeed,
         }
         let mut branches = Vec::new();
@@ -390,6 +421,8 @@ impl<'a> Lowerer<'a> {
                 bias: bias_param,
                 padding: *padding,
                 o,
+                k: w_shape[2],
+                mask_t: m.shape.last().copied().unwrap_or(0),
                 need: ConvPoolNeed {
                     dx: self.node(*input)?.requires_grad,
                     dw: self.node(*weight)?.requires_grad,
@@ -455,6 +488,29 @@ impl<'a> Lowerer<'a> {
         let padding_idx = *padding_idx;
         self.mark(e_id);
 
+        // 下ろし方 B の前提（満たさなければ計画を作らない）。
+        let is_b = self.spec.lowering == Lowering::B;
+        let mut multi = None;
+        if is_b {
+            let unsupported = || R::LoweringUnsupported;
+            if rows < 2 || branches.iter().any(|br| !br.need.dx) {
+                return Err(unsupported());
+            }
+            let mut shapes = Vec::with_capacity(branches.len());
+            for br in &branches {
+                let t_out = br
+                    .padding
+                    .checked_mul(2)
+                    .and_then(|p| t.checked_add(p))
+                    .and_then(|v| v.checked_sub(br.k))
+                    .and_then(|v| v.checked_add(1))
+                    .filter(|&v| v >= 1 && v == br.mask_t)
+                    .ok_or_else(unsupported)?;
+                shapes.push((br.o, t_out));
+            }
+            multi = Some(multi_forward_layout(rows, &shapes).map_err(|_| unsupported())?);
+        }
+
         // 使われないノード・使われない param があれば拒否する。
         for id in 0..self.nodes.len() {
             let is_param = self.param_ix.contains_key(&id);
@@ -487,12 +543,7 @@ impl<'a> Lowerer<'a> {
             self.node_grad[id.0] = Some(grads_slot);
         }
 
-        // 論理バッファ。
-        let emb_out = self.alloc(numel(&[n, c])?, SlotKind::Value);
-        self.node_value[e_id.0] = Some(emb_out);
-        self.node_value[r_id.0] = Some(emb_out);
-        let t_out = self.alloc_shape(&t_node.shape, SlotKind::Value)?;
-        self.node_value[t_id.0] = Some(t_out);
+        // 論理バッファ（A・B 共通）。
         let drop_out = self.alloc(numel(&[rows, hidden])?, SlotKind::Value);
         let drop_mask = self.alloc(numel(&[rows, hidden])?, SlotKind::Aux);
         self.node_value[drop_id.0] = Some(drop_out);
@@ -508,26 +559,13 @@ impl<'a> Lowerer<'a> {
         self.node_grad[mm_id.0] = Some(logits_grad);
         let drop_grad = self.alloc(numel(&[rows, hidden])?, SlotKind::Grad);
         self.node_grad[drop_id.0] = Some(drop_grad);
-        let t_grad = self.alloc_shape(&t_node.shape, SlotKind::Grad)?;
-        self.node_grad[t_id.0] = Some(t_grad);
         let emb_grad = self.alloc(numel(&[n, c])?, SlotKind::Grad);
         self.node_grad[e_id.0] = Some(emb_grad);
         self.node_grad[r_id.0] = Some(emb_grad);
 
         let mut blocks = Vec::new();
         let mut off = 0usize;
-        let mut branch_slots = Vec::new();
         for (i, br) in branches.iter().enumerate() {
-            let pooled = self.alloc(numel(&[rows, br.o])?, SlotKind::Value);
-            let arg = self.alloc(numel(&[rows, br.o])?, SlotKind::Aux);
-            let grad = self.alloc(numel(&[rows, br.o])?, SlotKind::Grad);
-            let dx = if br.need.dx {
-                Some(self.alloc_shape(&t_node.shape, SlotKind::Aux)?)
-            } else {
-                None
-            };
-            self.node_value[br.id.0] = Some(pooled);
-            self.node_grad[br.id.0] = Some(grad);
             blocks.push((
                 ColumnBlock {
                     col_offset: off,
@@ -536,117 +574,199 @@ impl<'a> Lowerer<'a> {
                 i,
             ));
             off += br.o;
-            branch_slots.push((pooled, arg, grad, dx));
         }
+        let branch_grads: Vec<SlotId> = branches
+            .iter()
+            .map(|br| self.alloc(rows * br.o, SlotKind::Grad))
+            .collect();
+        for (br, g) in branches.iter().zip(&branch_grads) {
+            self.node_grad[br.id.0] = Some(*g);
+        }
+        // eager の逆走査（id 降順）で出会う順に dX を `existing + contribution` で合流する。
+        let mut order: Vec<usize> = (0..branches.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(branches[i].id.0));
 
-        let mut forward = vec![
-            Part::EmbeddingForward {
-                table_param: emb_param,
-                out: emb_out,
-                n,
-                d: c,
-            },
-            Part::TransposeCopy {
-                src: emb_out,
-                dst: t_out,
-                b,
-                t,
-                c,
-            },
-        ];
-        for (i, br) in branches.iter().enumerate() {
-            forward.push(Part::ConvPoolForward {
-                branch: i,
-                input: t_out,
-                weight_param: br.weight,
-                bias_param: br.bias,
-                padding: br.padding,
-                pooled: branch_slots[i].0,
-                arg: branch_slots[i].1,
-            });
-        }
-        forward.push(Part::ConcatDropout {
-            branches: blocks
-                .iter()
-                .map(|(blk, i)| (branch_slots[*i].0, *blk))
-                .collect(),
-            mask: drop_mask,
-            out: drop_out,
-            rows,
-        });
         let gemm = GemmNnDims {
             m: rows,
             n: classes,
             k: hidden,
         };
-        forward.push(Part::GemmNn {
-            a: drop_out,
-            b_param: fcw_param,
-            out: mm_out,
-            dims: gemm,
-        });
-        forward.push(Part::HostBiasAddCe {
-            mm: mm_out,
-            bias_param,
-            logits: logits_out,
-            loss,
-        });
-
-        let mut backward = vec![
-            Part::HostCeVjpBiasGrad {
-                logits: logits_out,
-                grad: logits_grad,
-                bias_param,
-            },
-            Part::LinearBackward {
-                input: drop_out,
-                weight_param: fcw_param,
-                grad_out: logits_grad,
-                dw_param: fcw_param,
-                dx: drop_grad,
-                dims: gemm,
-            },
-            Part::SplitDropoutBackward {
-                grad_in: drop_grad,
-                mask: drop_mask,
+        let (mut forward, mut backward);
+        if let Some(layout) = multi {
+            // B: `[B,C,T]` の転置中間値・枝ごとの pooled／arg／dX は作らない。
+            let pooled3 = self.alloc(layout.pooled_len, SlotKind::Value);
+            let info = self.alloc(layout.info_len, SlotKind::Aux);
+            let bits = self.alloc(layout.bits_len, SlotKind::Aux);
+            self.node_value[concat_id.0] = Some(pooled3);
+            let parts: Vec<MultiBranchPart> = branches
+                .iter()
+                .enumerate()
+                .map(|(i, br)| MultiBranchPart {
+                    branch: i,
+                    weight_param: br.weight,
+                    bias_param: br.bias,
+                    padding: br.padding,
+                    o: br.o,
+                    t_out: layout.branches[i].t_out,
+                    need: br.need,
+                    grad: branch_grads[i],
+                })
+                .collect();
+            forward = vec![
+                Part::EmbedConvPoolMultiForward {
+                    table_param: emb_param,
+                    ids_shape: [b, t],
+                    branches: parts.clone(),
+                    pooled3,
+                    info,
+                    bits,
+                },
+                Part::ConcatDropout {
+                    branches: vec![(
+                        pooled3,
+                        ColumnBlock {
+                            col_offset: 0,
+                            total_cols: hidden,
+                        },
+                    )],
+                    mask: drop_mask,
+                    out: drop_out,
+                    rows,
+                },
+            ];
+            backward = Vec::new();
+            self.finish_head(
+                &mut forward,
+                &mut backward,
+                (
+                    drop_out,
+                    mm_out,
+                    logits_out,
+                    loss,
+                    logits_grad,
+                    drop_grad,
+                    drop_mask,
+                ),
+                (fcw_param, bias_param),
+                gemm,
+                blocks
+                    .iter()
+                    .map(|(blk, i)| (branch_grads[*i], *blk))
+                    .collect(),
+            );
+            backward.push(Part::ConvPoolMultiBackward {
+                table_param: emb_param,
+                branches: parts,
+                info,
+                bits,
+                merge_order: order,
+                dx: emb_grad,
+            });
+        } else {
+            let emb_out = self.alloc(numel(&[n, c])?, SlotKind::Value);
+            self.node_value[e_id.0] = Some(emb_out);
+            self.node_value[r_id.0] = Some(emb_out);
+            let t_out = self.alloc_shape(&t_node.shape, SlotKind::Value)?;
+            self.node_value[t_id.0] = Some(t_out);
+            let t_grad = self.alloc_shape(&t_node.shape, SlotKind::Grad)?;
+            self.node_grad[t_id.0] = Some(t_grad);
+            let mut branch_slots = Vec::new();
+            for (i, br) in branches.iter().enumerate() {
+                let pooled = self.alloc(numel(&[rows, br.o])?, SlotKind::Value);
+                let arg = self.alloc(numel(&[rows, br.o])?, SlotKind::Aux);
+                let dx = if br.need.dx {
+                    Some(self.alloc_shape(&t_node.shape, SlotKind::Aux)?)
+                } else {
+                    None
+                };
+                self.node_value[br.id.0] = Some(pooled);
+                branch_slots.push((pooled, arg, branch_grads[i], dx));
+            }
+            forward = vec![
+                Part::EmbeddingForward {
+                    table_param: emb_param,
+                    out: emb_out,
+                    n,
+                    d: c,
+                },
+                Part::TransposeCopy {
+                    src: emb_out,
+                    dst: t_out,
+                    b,
+                    t,
+                    c,
+                },
+            ];
+            for (i, br) in branches.iter().enumerate() {
+                forward.push(Part::ConvPoolForward {
+                    branch: i,
+                    input: t_out,
+                    weight_param: br.weight,
+                    bias_param: br.bias,
+                    padding: br.padding,
+                    pooled: branch_slots[i].0,
+                    arg: branch_slots[i].1,
+                });
+            }
+            forward.push(Part::ConcatDropout {
                 branches: blocks
+                    .iter()
+                    .map(|(blk, i)| (branch_slots[*i].0, *blk))
+                    .collect(),
+                mask: drop_mask,
+                out: drop_out,
+                rows,
+            });
+            backward = Vec::new();
+            self.finish_head(
+                &mut forward,
+                &mut backward,
+                (
+                    drop_out,
+                    mm_out,
+                    logits_out,
+                    loss,
+                    logits_grad,
+                    drop_grad,
+                    drop_mask,
+                ),
+                (fcw_param, bias_param),
+                gemm,
+                blocks
                     .iter()
                     .map(|(blk, i)| (branch_slots[*i].2, *blk))
                     .collect(),
-            },
-        ];
-        // eager の逆走査（id 降順）で出会う順に dX を `existing + contribution` で合流する。
-        let mut order: Vec<usize> = (0..branches.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(branches[i].id.0));
-        for &i in &order {
-            let br = &branches[i];
-            backward.push(Part::ConvPoolBackward {
-                branch: i,
-                need: br.need,
-                input: t_out,
-                weight_param: br.weight,
-                bias_param: br.bias,
-                arg: branch_slots[i].1,
-                grad: branch_slots[i].2,
-                dx: branch_slots[i].3,
-                padding: br.padding,
+            );
+            for &i in &order {
+                let br = &branches[i];
+                backward.push(Part::ConvPoolBackward {
+                    branch: i,
+                    need: br.need,
+                    input: t_out,
+                    weight_param: br.weight,
+                    bias_param: br.bias,
+                    arg: branch_slots[i].1,
+                    grad: branch_slots[i].2,
+                    dx: branch_slots[i].3,
+                    padding: br.padding,
+                });
+            }
+            let sources: Vec<SlotId> = order.iter().filter_map(|&i| branch_slots[i].3).collect();
+            if sources.is_empty() {
+                return Err(R::PatternMismatch);
+            }
+            backward.push(Part::MergeAdd {
+                target: t_grad,
+                sources,
+            });
+            backward.push(Part::TransposeBackward {
+                src: t_grad,
+                dst: emb_grad,
+                b,
+                t,
+                c,
             });
         }
-        let sources: Vec<SlotId> = order.iter().filter_map(|&i| branch_slots[i].3).collect();
-        if sources.is_empty() {
-            return Err(R::PatternMismatch);
-        }
-        backward.push(Part::MergeAdd {
-            target: t_grad,
-            sources,
-        });
-        backward.push(Part::TransposeBackward {
-            src: t_grad,
-            dst: emb_grad,
-            b,
-            t,
-            c,
-        });
         backward.push(Part::EmbeddingBackwardCsr {
             grad_in: emb_grad,
             table_param: emb_param,
@@ -669,6 +789,51 @@ impl<'a> Lowerer<'a> {
             grads_slot,
             _not_send: PhantomData,
         })
+    }
+
+    /// A・B 共通の部品: 順伝播の GEMM と bias＋CE、逆伝播の CE の VJP・linear・dropout の分配。
+    #[allow(clippy::type_complexity)]
+    fn finish_head(
+        &self,
+        forward: &mut Vec<Part>,
+        backward: &mut Vec<Part>,
+        slots: (SlotId, SlotId, SlotId, SlotId, SlotId, SlotId, SlotId),
+        params: (usize, usize),
+        gemm: GemmNnDims,
+        split: Vec<(SlotId, ColumnBlock)>,
+    ) {
+        let (drop_out, mm_out, logits_out, loss, logits_grad, drop_grad, drop_mask) = slots;
+        let (fcw_param, bias_param) = params;
+        forward.push(Part::GemmNn {
+            a: drop_out,
+            b_param: fcw_param,
+            out: mm_out,
+            dims: gemm,
+        });
+        forward.push(Part::HostBiasAddCe {
+            mm: mm_out,
+            bias_param,
+            logits: logits_out,
+            loss,
+        });
+        backward.push(Part::HostCeVjpBiasGrad {
+            logits: logits_out,
+            grad: logits_grad,
+            bias_param,
+        });
+        backward.push(Part::LinearBackward {
+            input: drop_out,
+            weight_param: fcw_param,
+            grad_out: logits_grad,
+            dw_param: fcw_param,
+            dx: drop_grad,
+            dims: gemm,
+        });
+        backward.push(Part::SplitDropoutBackward {
+            grad_in: drop_grad,
+            mask: drop_mask,
+            branches: split,
+        });
     }
 
     /// CE の targets の形（キーから読む）。

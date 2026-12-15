@@ -13,7 +13,9 @@
 
 use crate::device::BackendError;
 use crate::error::ShapeError;
-use crate::replay_parts::{ColumnBlock, ConvPoolDxHits};
+use crate::replay_parts::{
+    ColumnBlock, ConvPoolDxHits, MULTI_FORWARD_BITS_BLOCK, MultiBranchLayout,
+};
 
 fn shape_err(e: ShapeError) -> BackendError {
     BackendError::ShapeMismatch(e)
@@ -210,6 +212,44 @@ pub fn dx_hits_from_arg(
         }
     }
     Ok(DxHitsBuf { ptr, hit_o })
+}
+
+/// 3 枝融合順伝播の `bits` のうち 1 枝ぶん（`n * blocks * words_per_row` 語）を `arg: [N,O]` から作る。
+/// 配置は `MultiForwardLayout` の doc のとおり。`arg` は `-1` か `[0, t_out)` で、違反は `Err`。
+pub fn multi_forward_bits_ref(
+    arg: &[i32],
+    n: usize,
+    branch: &MultiBranchLayout,
+) -> Result<Vec<u32>, BackendError> {
+    len_eq(arg.len(), mul(n, branch.o)?)?;
+    let words = mul(mul(n, branch.blocks)?, branch.words_per_row)?;
+    let mut bits = vec![0u32; words];
+    if branch.o == 0 {
+        return Ok(bits);
+    }
+    for (i, &a) in arg.iter().enumerate() {
+        if a == -1 {
+            continue;
+        }
+        let tp = usize::try_from(a)
+            .ok()
+            .filter(|&tp| tp < branch.t_out)
+            .ok_or_else(|| {
+                shape_err(ShapeError::IndexOutOfRange {
+                    dim: 1,
+                    index: i64::from(a),
+                    dim_size: branch.t_out,
+                })
+            })?;
+        let (n_i, co) = (i / branch.o, i % branch.o);
+        let idx =
+            (n_i * branch.blocks + co / MULTI_FORWARD_BITS_BLOCK) * branch.words_per_row + tp / 32;
+        let word = bits
+            .get_mut(idx)
+            .ok_or_else(|| shape_err(ShapeError::ElementCountOverflow))?;
+        *word |= 1u32 << (tp % 32);
+    }
+    Ok(bits)
 }
 
 #[cfg(test)]
@@ -423,5 +463,29 @@ mod tests {
         assert!(dx_hits_from_arg(&[-2], 1, 1, 3).is_err());
         assert!(dx_hits_from_arg(&[0, 0], 1, 1, 3).is_err());
         assert!(dx_hits_from_arg(&[0], usize::MAX, 2, 3).is_err());
+    }
+
+    #[test]
+    fn multi_bits_follow_layout_and_reject_bad_arg() {
+        use crate::replay_parts::multi_forward_layout;
+        for t_out in [1usize, 32, 33] {
+            let l = multi_forward_layout(2, &[(72, t_out)]).unwrap();
+            let br = l.branches[0];
+            let mut arg = vec![-1i32; 2 * 72];
+            arg[70] = (t_out - 1) as i32;
+            arg[72 + 3] = 0;
+            let bits = multi_forward_bits_ref(&arg, 2, &br).unwrap();
+            assert_eq!(bits.len(), l.bits_len);
+            let last = t_out - 1;
+            let w = br.words_per_row;
+            assert_eq!(bits[w + last / 32], 1 << (last % 32));
+            assert_eq!(bits[2 * w], 1);
+            assert_eq!(bits.iter().map(|b| b.count_ones()).sum::<u32>(), 2);
+        }
+        let l = multi_forward_layout(1, &[(4, 3)]).unwrap();
+        let br = l.branches[0];
+        assert!(multi_forward_bits_ref(&[0, -1, 3, 0], 1, &br).is_err());
+        assert!(multi_forward_bits_ref(&[0, -2, 1, 0], 1, &br).is_err());
+        assert!(multi_forward_bits_ref(&[0, 1], 1, &br).is_err());
     }
 }

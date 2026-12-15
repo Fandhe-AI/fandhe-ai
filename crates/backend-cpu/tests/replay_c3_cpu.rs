@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_autodiff::nn::optim::{AdamW, AdamWConfig, OptimizerStateDict};
 use fandhe_ai_autodiff::{
-    __RecordArgs, __RecordOutcome, __ReplayMasks, __ReplayStep, __ReplayStepInput, __ReplayTrainer,
-    Reduction, Tape, Var, manual_seed,
+    __RecordArgs, __RecordOutcome, __ReplayLowering, __ReplayMasks, __ReplayStep,
+    __ReplayStepInput, __ReplayTrainer, Reduction, Tape, Var, manual_seed,
 };
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_tensor_core::Tensor;
@@ -247,6 +247,16 @@ fn assert_state(ctx: &str, params: &[Tensor<f32>], opt: &AdamW, e: &Model) {
 }
 
 fn run(bias_correction: bool, mode: Mode, d: &Dims, sched: &[usize]) {
+    run_with(__ReplayLowering::A, bias_correction, mode, d, sched);
+}
+
+fn run_with(
+    lowering: __ReplayLowering,
+    bias_correction: bool,
+    mode: Mode,
+    d: &Dims,
+    sched: &[usize],
+) {
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
     let ops = CpuBackendOps::new();
     let init = init_params(d);
@@ -259,7 +269,10 @@ fn run(bias_correction: bool, mode: Mode, d: &Dims, sched: &[usize]) {
         params: init,
         opt: new_opt(bias_correction),
     };
-    let mut tr = __ReplayTrainer::new();
+    let mut tr = match lowering {
+        __ReplayLowering::A => __ReplayTrainer::new(),
+        __ReplayLowering::B => __ReplayTrainer::with_lowering(4, lowering).unwrap(),
+    };
     let mut seen: Vec<usize> = Vec::new();
 
     for (k, &bs) in sched.iter().enumerate() {
@@ -279,7 +292,13 @@ fn run(bias_correction: bool, mode: Mode, d: &Dims, sched: &[usize]) {
                 assert_eq!(c.waits_last_step, 2, "{ctx}: waits");
                 assert_eq!(c.waits_total, before + 2, "{ctx}: waits_total");
                 assert_eq!(c.batches_last_step, 2, "{ctx}: batches");
-                assert!(c.parts_last_step > 0, "{ctx}: parts");
+                // 部品数: cb1 + 逆伝播 + 更新（予備 3・AdamW・zero_rows 1）。
+                let k = KS.len();
+                let want_parts = match lowering {
+                    __ReplayLowering::A => (4 + 2 * k) + (4 + 2 * k + (k - 1)) + 5,
+                    __ReplayLowering::B => 4 + (4 + k) + 5,
+                };
+                assert_eq!(c.parts_last_step, want_parts, "{ctx}: parts");
                 let grads = tr.last_grads(&ops).unwrap();
                 let eo = eager(&mut e, &b, seed, None);
                 assert_loss(&ctx, loss, eo.loss);
@@ -392,11 +411,39 @@ fn aligned_each_step_matches_eager_without_bias_correction() {
     run(false, Mode::Aligned, &small(), &SCHED);
 }
 
+const MODES: [Mode; 3] = [Mode::FreeRun, Mode::PerStepExport, Mode::Aligned];
+
+#[test]
+fn lowering_b_matches_eager_with_bias_correction() {
+    for mode in MODES {
+        run_with(__ReplayLowering::B, true, mode, &small(), &SCHED);
+    }
+}
+
+#[test]
+fn lowering_b_matches_eager_without_bias_correction() {
+    for mode in MODES {
+        run_with(__ReplayLowering::B, false, mode, &small(), &SCHED);
+    }
+}
+
 /// 実寸 C3（CH 128・T 256・B 64/53）。CI では流さない。`--release` で手動実行する。
 #[test]
 #[ignore = "実寸 C3。cargo test -p fandhe-ai-backend-cpu --release --test replay_c3_cpu -- --ignored"]
 fn full_size_free_run_matches_eager() {
     run(
+        true,
+        Mode::FreeRun,
+        &Dims { ch: 128, t: 256 },
+        &[64, 64, 53, 53, 64],
+    );
+}
+
+#[test]
+#[ignore = "実寸 C3（下ろし方 B）。cargo test -p fandhe-ai-backend-cpu --release --test replay_c3_cpu -- --ignored"]
+fn full_size_free_run_matches_eager_lowering_b() {
+    run_with(
+        __ReplayLowering::B,
         true,
         Mode::FreeRun,
         &Dims { ch: 128, t: 256 },
