@@ -1,0 +1,60 @@
+段 2a（記録と再生。Metal・下ろし方 A・既定 OFF の診断入口 `__ReplayTrainer`）の C3 学習 step を Mac mini で測り、同じ回の eager（公開メソッド）・CPU・MLX と並べる手順と判定規則（イシュー #5182。設計 docs/metal-train-step-single-wait-design.md §11 の #2(b)）。計測前に固定する。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§35）に記録する。
+試作の実測値（3.47 ms など）は baseline にも目標にもしない。判定の根拠は、同じ回に同じバイナリで測った eager と再生の値だけ。速くならなかった場合も採否を決めず、結果を記録する。採否と次の手は所有者が決める（#5183）。fandhe-edge-model#895 には投稿しない（fandhe-edge-model には書かない）。
+
+版: main の `b7050b6f4`（#5208 のマージ後。#5178・#5179・#5180・#5181 を含む）。測定器は同じ版の crates/facade/examples/c3_train_breakdown.rs。eager と再生は同じバイナリ（フラグ `--replay on` だけが違う）。下ろし方は A（`__ReplayTrainer::new()`。B〔#5187〕は範囲外）。
+- 測定の途中で main が進んでも、測る版は変えない。
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0・マスク add・経路は公開メソッド（--fused-pool public）・release。step 時間は warmup 10・計測 60 step・5 round。M5・M4 Max・CUDA・fill・下ろし方 B・CPU 再生は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。caffeinate は使わない。
+全体を UTC の同じ 1 暦日に、hw-lock（~/work/.fandhe-hw-lock。mkdir と owner、trap で解放）を 1 回取って測る。UTC の暦日が変わったら中断する。駆動は同じディレクトリの driver.sh。hw-lock は開始時に owner が `claude-i5182`（メインのセッション）なら引き継ぎ、ほかの owner なら待つ（消さない）。終了時は自分の owner のときだけ解放する。
+
+動作確認（値は使わない・規則に影響しない）: 手順を固める前に、同じバイナリで `--replay on --verify-replay 10` と、eager・再生の Metal System Trace を 1 本ずつ流し、次を確かめた。
+- summarize_gpu_trace_c3_4972.py の step 区切り（GPU 時間 30 µs 未満の cb が 3 個以上続く区間の直後）は、再生の step（cb 2 個）に当てはまらず、`summary` は "too few intact steps" で終わる。eager の trace は従来どおり集計できる。
+- このため再生の trace だけ、同じ `extract` の出力（cb.tsv.gz）を同じディレクトリの summarize_replay_5182.py で集計する（規則は 2.）。scripts/ は変えない。
+- 範囲外: 上の区切りの再生対応。必要なら所有者が別 issue で判断する。
+
+測る対象（1 round = 7 run。奇数 round はこの順、偶数 round は逆順）:
+- eager-metal: `<bin> --device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --out <jsonl>`
+- replay-metal: 上に `--replay on` を足したもの
+- cpu: `--device cpu` で上と同じ（`--replay` なし。公開メソッド）
+- MLX: ~/mlx-c3/c3_bench.py を ~/mlx-venv の python で `--device <cpu|gpu> --mode <step|step_compile>`（既定 60 step・warmup 10・T=135）。4 run（cpu step・cpu step_compile・gpu step・gpu step_compile）。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。上限 30 分。pgrep -f は使わない）、前後に ps ゲートを通す。ゲートは 2 本で、どちらも通ったときだけ通過とする。
+- リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh（測る版のもの。窓 30 秒。祖先とゲート自身の子孫だけを除き、同じユーザーの別ジョブも検査する。remeasure-5154 と同じ）。
+- Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh（窓 10 秒。リポジトリ版より前の版で、同じユーザーの shell 系の名前だけを除く）。
+2 本の sha256 は bin-sha256.txt に書く。trace の rec.sh も内部で前者を通す。
+
+0. 正しさ（先行確認）: 次のどれかが不成立なら測らずに止めて所有者に戻す。
+- `cargo test --release --locked -p fandhe-ai --test replay_c3_metal -- --ignored --test-threads=1` が rc=0（6 ケース。出力 JSON は k/replay_c3_metal/）。
+- `--replay on --fused-pool public --verify-replay 60` を cpu・metal で流し、rc=0 かつ最終行 `kind:"verify_replay"` が `"pass":true`（k/verify-replay-*.jsonl）。
+
+1. step 時間: 5 round。各 run の値は jsonl の `step_us_median`（計測 60 step の中央値）。
+   hard 条件（run の値）:
+   - 全 fandhe-ai の run で all_finite=true・pad_row_zero=true、MLX の run で all_finite=true。
+   - round ごとに、replay-metal の loss_first が eager-metal と一致（相対 1e-3 未満 または 絶対 1e-5 未満。どちらも step 0 は seed 1234 で eager として流れるため一致するはず）。loss_last は比べない（`--replay on` は step ごとに dropout を再設定し、off は 1 回だけ設定するため軌跡が違う）。MLX は別実装のため比較対象外。
+   - 全 replay-metal の run で、replay_applied_steps=60・replay_eager_steps=0・replay_waits_per_step_min=max=2・replay_batches_per_step_min=max=2・replay_steps_diverged=0・replay_shadows_mismatched=0・replay_fallbacks が `{"state_not_imported":1}` だけ（step 0 の記録のため）。全 eager-metal の run は `replay` キーなし。
+   - 5 round がそろう（3 未満は判定不能）。
+   判定（丸め前の µs。round ごとの値の中央値 med と min–max で集計する。閾値は置かない）:
+   - Δ = med(eager-metal) − med(replay-metal)（正なら再生が短い）。S_pair = max(eager-metal の最大−最小, replay-metal の同じ値)。
+   - 短縮 = Δ > S_pair、悪化 = Δ < −S_pair、差なし = どちらでもない、判定不能 = round が 3 未満または hard 条件の不成立。
+   - 比（med ÷ med）: eager-metal と replay-metal を、cpu・MLX GPU step・MLX GPU step_compile で割る。cpu は MLX CPU step・MLX CPU step_compile でも割る（参考に MLX GPU でも）。
+   - 集計は aggregate_5182.py（同じディレクトリ）。
+
+2. GPU 稼働・cb 数（eager と再生。Metal System Trace だけ・Thread Activity なし・warmup 10・計測 40 step・public・add）: 各経路 6 run（3 round × 2。a・b）。順序は round 内で eager と再生を入れ替える（奇数 round は eager が先）。rec.sh は run_gpu_trace_c3_4972.sh に同じディレクトリの rec.sh.patch（remeasure-5154 の変更 + 環境変数 C3_REPLAY で `--replay` を足す）を当てたもの。sha256 は bin-sha256.txt。各 run は `extract` で cb.tsv.gz にし、xml は消す。
+   - eager の run: summarize_gpu_trace_c3_4972.py `summary 10`（remeasure-5154 と同じ）。有効: step 数 50／50、intact 15 以上、周期（wall）の中央値と jsonl の差 5% 以内、all_finite・pad_row_zero。値は warmup を除く intact step の gpu_busy の中央値と n_cb/step。
+   - 再生の run: summarize_replay_5182.py。K = jsonl の replay_batches_per_step（min=max）。計測区間の cb は提出時刻順の末尾 K×40 個で、K 個ずつを 1 step とする。周期 = 各 step の先頭 cb の提出時刻の間隔（39 個）の中央値。有効: 周期と jsonl の step_us_median の差が 5% 以内なのが、K を 1〜4 に振ったうち宣言した K だけ（cb が足りない K は無効とみなす）、replay_applied_steps=40・eager 0・待ち min=max=2・diverged 0・影の不一致 0・fallbacks が `{"state_not_imported":1}` だけ、all_finite・pad_row_zero。値は step ごとの「組内の cb の GPU 区間の和集合の長さ」の中央値（G）と K（cb 数/step）。
+   - 経路の値は 6 run の中央値。loss_first が全 run（経路ごと）で一致し、cb 数/step が全 run で同じこと。不成立の run は捨てて取り直す（最大 3 回）。取り直しても成立しない経路の G は「不成立」と書き、推定で埋めない。
+   - G と cpu の med・§30.2 の 5.55 ms の比較、cb 数/step、再生の G と eager の G の差を書く。待ち 2/step は jsonl の replay_waits_per_step で確認する（hard 条件）。
+
+3. 補正なしの対照: 実施しない。測定器 c3_train_breakdown.rs に AdamW の bias 補正を切る切替がない（`make_opt()` は既定の補正ありで固定。環境変数も読まない）。`with_bias_correction(false)` は crates/facade/tests/replay_c3_metal.rs にあるが、時間は測らない。Mac 上で測定器を書き換えたバイナリを作ると別の測定器になるため行わない。本計測は補正ありだけで、MLX の AdamW は補正なしの式のため、MLX との比は補正の差を含む。補正なしの時間の対照が要るなら、測定器へ切替を足す変更が別に要る（範囲外。所有者へ戻す）。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（最大 40 分）。事後ゲートが発火した run は値を捨てて取り直す（同じ run を最大 3 回）。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・hard 条件の不成立・UTC の暦日をまたぐ場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。推定値・合成値で穴を埋めない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep で 0 件を確かめる。.trace の原本と未匿名の export は commit しない。
+commit するもの: steps/*.jsonl、driver.log、bin-sha256.txt、k/ の summary・verify・テスト JSON、trace/<run>/example.jsonl・cb.tsv.gz、集計の出力。commit しないもの: .trace の原本・xml の export・ビルドログ・ゲートのログ・stdout。
+範囲外: 層 a・b・d、fill、下ろし方 B、カーネル別のプローブ、M5/M4 Max/CUDA、補正なしの時間、測定器・scripts/ の変更。
+
+制約（計測前に分かっているもの）:
+- eager の step_us は、step 後の更新反映と padding 行のゼロ戻し（「計時の外」）を含まない。再生の step_us は step 全体を測る。この非対称の大きさは測らない。
+- eager は dropout を 1 回だけ設定し、再生は step ごとに設定する。loss_last は比べない。
+- 測るのは Apple M4・1 台・1 日・5 round。
+
+実施記録（測定後に追記する）:
