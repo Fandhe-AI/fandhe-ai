@@ -320,6 +320,8 @@ fn contract_errors_and_deferred_invalid_id() {
     assert!(!token.is_set());
 
     // 出力の不足・別名は encode 前に型付きエラーで、出力は不変。
+    // info・bits は整数のビット列を f32 として持ち NaN の型も含むので、ビットで比べる。
+    let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
     let snapshot = (down(&ops, &p), down(&ops, &i), down(&ops, &b));
     let mut short = mk(l.pooled_len - 1);
     let t2 = DispatchFailureCell::new();
@@ -327,8 +329,8 @@ fn contract_errors_and_deferred_invalid_id() {
         ops.embed_conv_pool_multi_forward_tracked(args, &mut short, &mut i, &mut b, &t2),
         Err(BackendError::InvalidArgument(_))
     ));
-    assert_eq!(down(&ops, &i), snapshot.1);
-    assert_eq!(down(&ops, &b), snapshot.2);
+    assert_eq!(bits(down(&ops, &i)), bits(snapshot.1));
+    assert_eq!(bits(down(&ops, &b)), bits(snapshot.2));
     assert!(!t2.is_set());
 
     // 不正な id は同期後に token が InvalidArgument を返す。
