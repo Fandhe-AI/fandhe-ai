@@ -5795,6 +5795,16 @@ impl BackendOps for MetalBackendOps {
         )
     }
 
+    fn conv_pool_multi_backward_tracked(
+        &self,
+        args: fandhe_ai_tensor_core::replay_parts::ConvPoolMultiBackwardArgs<'_>,
+        grad: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        dx: (&mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, usize),
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_c3_backward::conv_pool_multi_backward_tracked_impl(args, grad, dx, token)
+    }
+
     fn fill_rows_tracked(
         &self,
         dst: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
