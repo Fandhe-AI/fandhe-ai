@@ -98,6 +98,34 @@ pub struct EmbedConvPoolMultiForwardArgs<'a> {
     pub branches: &'a [ConvPoolBranchDeviceArgs<'a>],
 }
 
+/// 3 枝融合逆伝播の 1 枝ぶんの入力。`w` は `[O_b,C,k_b]`、`g` は `[N,O_b]`。
+/// `dw_offset`／`db_offset` は `need.dw`／`need.db` のときだけ `Some`（共通の `grad` 内の要素 offset）。
+/// dX は合流のために常に求めるので `need.dx` は true を要求する。
+#[derive(Debug, Clone, Copy)]
+pub struct ConvPoolBranchBackwardArgs<'a> {
+    pub w: DeviceBufferView<'a>,
+    pub g: DeviceBufferView<'a>,
+    pub padding: usize,
+    pub need: ConvPoolNeed,
+    pub dw_offset: Option<usize>,
+    pub db_offset: Option<usize>,
+}
+
+/// 3 枝融合逆伝播の入力。`ids`・`table`・枝の並びは順伝播（[`EmbedConvPoolMultiForwardArgs`]）と同じ。
+/// `info`・`bits` は順伝播の出力（配置は [`multi_forward_layout`]。`info` は面 0 = arg だけを読む）。
+/// `merge_order` は dX を合流する枝の並び（`0..枝数` の置換）。先頭の枝の dX から始め、
+/// 以降は `既存 + 次の枝` を f32 の加算で重ねる（eager の勾配合流と同じ順）。
+/// dX は `[N,T,C]`（embedding 逆伝播の入力と同じ配置）で、合流済みの値を上書きする。
+#[derive(Debug, Clone, Copy)]
+pub struct ConvPoolMultiBackwardArgs<'a> {
+    pub ids: DeviceBufferView<'a>,
+    pub table: DeviceBufferView<'a>,
+    pub info: DeviceBufferView<'a>,
+    pub bits: DeviceBufferView<'a>,
+    pub branches: &'a [ConvPoolBranchBackwardArgs<'a>],
+    pub merge_order: &'a [usize],
+}
+
 /// 1 枝ぶんの出力の配置。`col_off` は `pooled3`・`info` の列、`bits_off` は `bits` の語単位の offset。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MultiBranchLayout {

@@ -34,7 +34,7 @@ pub struct MetalReplayC3Fused {
     fwd: objc2::rc::Retained<MtlPipeline>,
 }
 
-fn launch_err(e: MetalError) -> BackendError {
+pub(crate) fn launch_err(e: MetalError) -> BackendError {
     BackendError::KernelLaunchFailed(e.to_string())
 }
 
@@ -65,7 +65,7 @@ impl MetalReplayC3Fused {
     }
 }
 
-fn metal_handle<'a>(
+pub(crate) fn metal_handle<'a>(
     buf: &'a DeviceBuffer<f32>,
     what: &str,
 ) -> Result<&'a MetalBufferHandle, BackendError> {
@@ -76,7 +76,10 @@ fn metal_handle<'a>(
         .ok_or_else(|| BackendError::DeviceAllocationFailed(format!("{what}: not a Metal buffer")))
 }
 
-fn raw_of<'a>(h: &'a MetalBufferHandle, what: &str) -> Result<&'a MetalBuffer, BackendError> {
+pub(crate) fn raw_of<'a>(
+    h: &'a MetalBufferHandle,
+    what: &str,
+) -> Result<&'a MetalBuffer, BackendError> {
     h.buffer.as_ref().ok_or_else(|| {
         BackendError::DeviceAllocationFailed(format!(
             "{what}: buffer has numel > 0 but no device allocation"
@@ -84,19 +87,22 @@ fn raw_of<'a>(h: &'a MetalBufferHandle, what: &str) -> Result<&'a MetalBuffer, B
     })
 }
 
-fn buf_id(b: &MetalBuffer) -> usize {
+pub(crate) fn buf_id(b: &MetalBuffer) -> usize {
     std::ptr::from_ref(b.raw()).cast::<()>() as usize
 }
 
 /// 入力 view（device 一致と論理要素数だけ確認済み。実体バッファは計画の検査後に [`InView::resolve`] で取る）。
-struct InView<'a> {
+pub(crate) struct InView<'a> {
     handle: &'a MetalBufferHandle,
     offset: usize,
-    numel: usize,
+    pub(crate) numel: usize,
     what: &'static str,
 }
 
-fn in_view<'a>(v: &DeviceBufferView<'a>, what: &'static str) -> Result<InView<'a>, BackendError> {
+pub(crate) fn in_view<'a>(
+    v: &DeviceBufferView<'a>,
+    what: &'static str,
+) -> Result<InView<'a>, BackendError> {
     let handle = metal_handle(v.buffer(), what)?;
     let numel = v
         .shape()
@@ -114,14 +120,14 @@ fn in_view<'a>(v: &DeviceBufferView<'a>, what: &'static str) -> Result<InView<'a
 }
 
 /// 解決済みの入力（実体バッファ付き）。
-struct ResolvedIn<'a> {
-    buf: &'a MetalBuffer,
-    offset: usize,
-    numel: usize,
+pub(crate) struct ResolvedIn<'a> {
+    pub(crate) buf: &'a MetalBuffer,
+    pub(crate) offset: usize,
+    pub(crate) numel: usize,
 }
 
 impl<'a> InView<'a> {
-    fn resolve(&self) -> Result<ResolvedIn<'a>, BackendError> {
+    pub(crate) fn resolve(&self) -> Result<ResolvedIn<'a>, BackendError> {
         Ok(ResolvedIn {
             buf: raw_of(self.handle, self.what)?,
             offset: self.offset,
@@ -311,7 +317,7 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
     .map_err(launch_err)
 }
 
-fn input_arg<'a>(v: &ResolvedIn<'a>, index: usize) -> BufferArg<'a> {
+pub(crate) fn input_arg<'a>(v: &ResolvedIn<'a>, index: usize) -> BufferArg<'a> {
     BufferArg {
         buf: v.buf,
         offset_elems: v.offset,

@@ -5090,6 +5090,27 @@ pub trait BackendOps {
         ))
     }
 
+    /// 3 枝融合順伝播の疎な逆伝播。枝ごとの dW `[O_b,C,k_b]`・db `[O_b]`（`grad` 内の offset へ上書き）と、
+    /// 3 枝の dX を `merge_order` の順に f32 加算で合流した値（`dx` の `(buffer, offset)` へ `[N,T,C]` で上書き）を
+    /// 1 dispatch で求める。x は `ids`・`table` から gather するので転置した中間値は作らない。
+    /// 数値は枝ごとの [`Self::conv1d_relu_add_max_backward_tracked`] を流し、eager と同じ f32 加算で合流した結果と
+    /// `to_bits` 一致する（NaN はクラス一致。合流は非正規化数を保つ IEEE 加算）。
+    /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致・出力どうしと入力の別名は encode と書き込みより前に検査し、
+    /// 違反は型付きエラーにする（`Err` のとき出力を書かない）。待たず、完了と失敗は `token` と
+    /// `synchronize_device` で回収する（不正な id・arg は遅れて `InvalidArgument`）。
+    /// 既定は `Unsupported`（ホスト版へは委譲せず、`token` にも触れない）。
+    fn conv_pool_multi_backward_tracked(
+        &self,
+        _args: crate::replay_parts::ConvPoolMultiBackwardArgs<'_>,
+        _grad: &mut DeviceBuffer<f32>,
+        _dx: (&mut DeviceBuffer<f32>, usize),
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "conv_pool_multi_backward_tracked: not supported by this backend".into(),
+        ))
+    }
+
     /// `src [N,w]` を `out[out_offset..]` の `[N,W]` の列区間へ書く。`mask [N,W]` が 0 の位置は +0 で上書きし、
     /// それ以外は `src * mask`（乗算 1 回）。`col_offset + w <= W` を検査する。
     /// 共通契約: 形・長さ・offset（`checked_*`）・デバイス一致は encode と書き込みより前に検査し、
@@ -7368,6 +7389,31 @@ mod tests {
             &mut out,
             &mut out2,
             &mut out3,
+            &token
+        )));
+        let bbr = [ConvPoolBranchBackwardArgs {
+            w: v,
+            g: v,
+            padding: 0,
+            need: ConvPoolNeed {
+                dx: true,
+                dw: false,
+                db: false,
+            },
+            dw_offset: None,
+            db_offset: None,
+        }];
+        assert!(u(ops.conv_pool_multi_backward_tracked(
+            ConvPoolMultiBackwardArgs {
+                ids: v,
+                table: v,
+                info: v,
+                bits: v,
+                branches: &bbr,
+                merge_order: &[0]
+            },
+            &mut out,
+            (&mut out2, 0),
             &token
         )));
         assert!(u(ops.concat_dropout_tracked(v, v, blk, &mut out, 0, &token)));
