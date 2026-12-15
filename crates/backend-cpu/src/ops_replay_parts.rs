@@ -10,11 +10,13 @@
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::device::{BackendError, Device};
 use fandhe_ai_tensor_core::replay_parts::{
-    ColumnBlock, ConvPoolBackwardDeviceArgs, ConvPoolForwardDeviceArgs, EmbeddingCsr, GemmNnDims,
-    RowFill,
+    ColumnBlock, ConvPoolBackwardDeviceArgs, ConvPoolForwardDeviceArgs, ConvPoolMultiBackwardArgs,
+    EmbedConvPoolMultiForwardArgs, EmbeddingCsr, GemmNnDims, MULTI_FORWARD_MAX_BRANCHES, RowFill,
+    multi_forward_layout,
 };
 use fandhe_ai_tensor_core::replay_ref::{
-    concat_dropout_ref, dx_hits_from_arg, split_dropout_backward_ref, transpose_copy_ref,
+    concat_dropout_ref, dx_hits_from_arg, multi_forward_bits_ref, split_dropout_backward_ref,
+    transpose_copy_ref,
 };
 use fandhe_ai_tensor_core::{DeviceMatrixLayout, EmbeddingGradTarget, ShapeError, Tensor};
 
@@ -397,6 +399,318 @@ pub(super) fn fill_rows(dst: &mut DeviceBuffer<f32>, rows: RowFill) -> Result<()
     let start = add(rows.offset, mul(rows.row_start, rows.row_len)?)?;
     let len = mul(rows.row_count, rows.row_len)?;
     region_mut(dst, start, len)?.fill(rows.value);
+    Ok(())
+}
+
+/// ids `[N,T]`（f32 に符号化した行番号）を復号する。有限・整数・`0 <= id < v`・`<= 2^24` に限る（A03）。
+fn decode_ids(ids: &DeviceBufferView<'_>, v: usize) -> Result<Vec<usize>, BackendError> {
+    check_cpu_handle(ids)?;
+    view_slice(ids)?
+        .iter()
+        .map(|&f| {
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=16_777_216.0).contains(&f) {
+                let id = f as usize;
+                if id < v {
+                    return Ok(id);
+                }
+            }
+            Err(invalid(format!(
+                "embedding id {f} が不正（0 <= id < {v} の整数）"
+            )))
+        })
+        .collect()
+}
+
+/// `[N,T]` の行番号で表 `[V,C]` を引き、`[N,C,T]` の連続配置にする。
+fn gather_x(
+    ids: &[usize],
+    table: &[f32],
+    n: usize,
+    t: usize,
+    c: usize,
+) -> Result<Tensor<f32>, BackendError> {
+    let mut x = vec![0.0f32; mul(mul(n, c)?, t)?];
+    for ni in 0..n {
+        for ti in 0..t {
+            let id = *ids
+                .get(ni * t + ti)
+                .ok_or_else(|| invalid("ids の長さが不足".into()))?;
+            let row = table
+                .get(id * c..(id + 1) * c)
+                .ok_or_else(|| invalid("table の範囲外".into()))?;
+            for (ci, &val) in row.iter().enumerate() {
+                x[(ni * c + ci) * t + ti] = val;
+            }
+        }
+    }
+    Tensor::new(x, &[n, c, t]).map_err(BackendError::ShapeMismatch)
+}
+
+fn conv_t_out(t: usize, padding: usize, k: usize) -> Result<usize, BackendError> {
+    mul(padding, 2)
+        .and_then(|p| add(p, t))
+        .ok()
+        .and_then(|v| v.checked_sub(k))
+        .and_then(|v| v.checked_add(1))
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| invalid("t_out が 1 未満".into()))
+}
+
+fn check_branch_count(len: usize, what: &str) -> Result<(), BackendError> {
+    if len == 0 || len > MULTI_FORWARD_MAX_BRANCHES {
+        return Err(BackendError::Unsupported(format!(
+            "{what}: 枝数 {len} は 1..={MULTI_FORWARD_MAX_BRANCHES} の外"
+        )));
+    }
+    Ok(())
+}
+
+struct MultiHead {
+    n: usize,
+    t: usize,
+    c: usize,
+    v: usize,
+}
+
+fn multi_head(
+    ids: &DeviceBufferView<'_>,
+    table: &DeviceBufferView<'_>,
+    what: &str,
+) -> Result<MultiHead, BackendError> {
+    rank(ids.shape(), 2)?;
+    rank(table.shape(), 2)?;
+    let (n, t) = (ids.shape()[0], ids.shape()[1]);
+    let (v, c) = (table.shape()[0], table.shape()[1]);
+    if n < 2 {
+        return Err(BackendError::Unsupported(format!("{what}: N < 2")));
+    }
+    if v == 0 {
+        return Err(BackendError::Unsupported(format!("{what}: V = 0")));
+    }
+    Ok(MultiHead { n, t, c, v })
+}
+
+pub(super) fn embed_conv_pool_multi_forward(
+    ops: &super::CpuBackendOps,
+    args: EmbedConvPoolMultiForwardArgs<'_>,
+    pooled3: &mut DeviceBuffer<f32>,
+    info: &mut DeviceBuffer<f32>,
+    bits: &mut DeviceBuffer<f32>,
+) -> Result<(), BackendError> {
+    let what = "embed_conv_pool_multi_forward_tracked";
+    check_branch_count(args.branches.len(), what)?;
+    let MultiHead { n, t, c, v } = multi_head(&args.ids, &args.table, what)?;
+    let mut shapes = Vec::with_capacity(args.branches.len());
+    for br in args.branches {
+        rank(br.w.shape(), 3)?;
+        if br.w.shape()[1] != c {
+            return Err(shape_mismatch(br.w.shape(), args.table.shape()));
+        }
+        shapes.push((br.w.shape()[0], conv_t_out(t, br.padding, br.w.shape()[2])?));
+    }
+    let layout = multi_forward_layout(n, &shapes).map_err(BackendError::ShapeMismatch)?;
+    check_region(pooled3, 0, layout.pooled_len)?;
+    check_region(info, 0, layout.info_len)?;
+    check_region(bits, 0, layout.bits_len)?;
+    check_cpu_handle(&args.table)?;
+    let ids = decode_ids(&args.ids, v)?;
+    let x = gather_x(&ids, view_slice(&args.table)?, n, t, c)?;
+
+    let mut pooled_out = vec![0.0f32; layout.pooled_len];
+    let mut info_out = vec![0u32; layout.info_len];
+    let mut bits_out = vec![0u32; layout.bits_len];
+    let plane = layout.pooled_len;
+    for (br, bl) in args.branches.iter().zip(&layout.branches) {
+        let w = tensor_of(&br.w)?;
+        let b = br.b.as_ref().map(tensor_of).transpose()?;
+        let mask = tensor_of(&br.mask)?;
+        let r = crate::conv_pool_fused::forward(ops, &x, &w, b.as_ref(), &mask, br.padding)?;
+        let (_, z) = crate::conv_pool_fused::forward_composed_with_z(
+            ops,
+            &x,
+            &w,
+            b.as_ref(),
+            &mask,
+            br.padding,
+        )?;
+        let (p, a, z) = (r.pooled.contiguous(), r.arg.contiguous(), z.contiguous());
+        let (Some(ps), Some(az), Some(zs)) = (p.as_slice(), a.as_slice(), z.as_slice()) else {
+            return Err(invalid("multi forward result is not contiguous".into()));
+        };
+        let (o, t_out) = (bl.o, bl.t_out);
+        if ps.len() != mul(n, o)? || az.len() != ps.len() || zs.len() != mul(ps.len(), t_out)? {
+            return Err(invalid("multi forward result length mismatch".into()));
+        }
+        let bw = multi_forward_bits_ref(az, n, bl)?;
+        for ni in 0..n {
+            for co in 0..o {
+                let lane = ni * o + co;
+                let dst = ni * layout.sum_o + bl.col_off + co;
+                pooled_out[dst] = ps[lane];
+                info_out[dst] = az[lane] as u32;
+                info_out[2 * plane + dst] = u32::from(az[lane] >= 0);
+                let pb = ps[lane].to_bits();
+                let cnt = zs[lane * t_out..(lane + 1) * t_out]
+                    .iter()
+                    .filter(|z| !z.is_nan() && z.to_bits() == pb)
+                    .count();
+                info_out[plane + dst] = cnt as u32;
+            }
+        }
+        let end = bl.bits_off + bw.len();
+        bits_out
+            .get_mut(bl.bits_off..end)
+            .ok_or_else(|| invalid("bits 区間が範囲外".into()))?
+            .copy_from_slice(&bw);
+    }
+    region_mut(pooled3, 0, layout.pooled_len)?.copy_from_slice(&pooled_out);
+    for (d, &u) in region_mut(info, 0, layout.info_len)?
+        .iter_mut()
+        .zip(&info_out)
+    {
+        *d = f32::from_bits(u);
+    }
+    for (d, &u) in region_mut(bits, 0, layout.bits_len)?
+        .iter_mut()
+        .zip(&bits_out)
+    {
+        *d = f32::from_bits(u);
+    }
+    Ok(())
+}
+
+pub(super) fn conv_pool_multi_backward(
+    args: ConvPoolMultiBackwardArgs<'_>,
+    grad: &mut DeviceBuffer<f32>,
+    dx: (&mut DeviceBuffer<f32>, usize),
+) -> Result<(), BackendError> {
+    let what = "conv_pool_multi_backward_tracked";
+    let nb = args.branches.len();
+    check_branch_count(nb, what)?;
+    let MultiHead { n, t, c, v } = multi_head(&args.ids, &args.table, what)?;
+    if args.branches.iter().any(|b| !b.need.dx) {
+        return Err(BackendError::Unsupported(format!(
+            "{what}: need.dx must be true"
+        )));
+    }
+    let mut seen = vec![false; nb];
+    if args.merge_order.len() != nb
+        || args
+            .merge_order
+            .iter()
+            .any(|&i| i >= nb || std::mem::replace(&mut seen[i], true))
+    {
+        return Err(invalid("merge_order が 0..枝数 の置換でない".into()));
+    }
+    // dW・db が全枝で無くても grad のデバイス・ハンドル型は検査する。
+    check_region(grad, 0, 0)?;
+    let mut shapes = Vec::with_capacity(nb);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for br in args.branches {
+        rank(br.w.shape(), 3)?;
+        if br.w.shape()[1] != c {
+            return Err(shape_mismatch(br.w.shape(), args.table.shape()));
+        }
+        let (o, k) = (br.w.shape()[0], br.w.shape()[2]);
+        if br.g.shape() != [n, o] {
+            return Err(shape_mismatch(br.g.shape(), &[n, o]));
+        }
+        if br.need.dw != br.dw_offset.is_some() || br.need.db != br.db_offset.is_some() {
+            return Err(invalid("need と offset が整合しない".into()));
+        }
+        shapes.push((o, conv_t_out(t, br.padding, k)?));
+        if let Some(off) = br.dw_offset {
+            let len = mul(mul(o, c)?, k)?;
+            check_region(grad, off, len)?;
+            ranges.push((off, add(off, len)?));
+        }
+        if let Some(off) = br.db_offset {
+            check_region(grad, off, o)?;
+            ranges.push((off, add(off, o)?));
+        }
+    }
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|p| p[1].0 < p[0].1) {
+        return Err(invalid("dW・db の区間が重なる".into()));
+    }
+    let layout = multi_forward_layout(n, &shapes).map_err(BackendError::ShapeMismatch)?;
+    let dx_len = mul(mul(n, t)?, c)?;
+    let (dx_buf, dx_off) = dx;
+    check_region(dx_buf, dx_off, dx_len)?;
+    check_cpu_handle(&args.info)?;
+    check_cpu_handle(&args.bits)?;
+    check_cpu_handle(&args.table)?;
+    let (info, bits) = (view_slice(&args.info)?, view_slice(&args.bits)?);
+    if info.len() != layout.info_len || bits.len() != layout.bits_len {
+        return Err(invalid("info／bits の長さが配置と一致しない".into()));
+    }
+    let ids = decode_ids(&args.ids, v)?;
+    let x = gather_x(&ids, view_slice(&args.table)?, n, t, c)?;
+
+    // arg を面 0 から復号し、bits が arg と一致することを書き込み前に確かめる。
+    let mut dx_sum: Option<Vec<f32>> = None;
+    let mut per_branch = Vec::with_capacity(nb);
+    for (br, bl) in args.branches.iter().zip(&layout.branches) {
+        let mut arg = Vec::with_capacity(mul(n, bl.o)?);
+        for ni in 0..n {
+            for co in 0..bl.o {
+                arg.push(info[ni * layout.sum_o + bl.col_off + co].to_bits() as i32);
+            }
+        }
+        let want = multi_forward_bits_ref(&arg, n, bl)?;
+        let got = bits
+            .get(bl.bits_off..bl.bits_off + want.len())
+            .ok_or_else(|| invalid("bits 区間が範囲外".into()))?;
+        if got.iter().zip(&want).any(|(g, w)| g.to_bits() != *w) {
+            return Err(invalid("bits が arg と一致しない".into()));
+        }
+        let w = tensor_of(&br.w)?;
+        let g = tensor_of(&br.g)?;
+        let arg_t = Tensor::new(arg, &[n, bl.o]).map_err(BackendError::ShapeMismatch)?;
+        let r =
+            crate::conv_pool_fused::sparse_backward_par(&x, &w, &arg_t, &g, br.padding, br.need)?;
+        let take = |t: Option<Tensor<f32>>, len: usize| -> Result<Vec<f32>, BackendError> {
+            let t = t
+                .ok_or_else(|| invalid("conv backward result missing".into()))?
+                .contiguous();
+            let s = t
+                .as_slice()
+                .filter(|s| s.len() == len)
+                .ok_or_else(|| invalid("conv backward result length mismatch".into()))?;
+            Ok(s.to_vec())
+        };
+        let dw = br
+            .dw_offset
+            .map(|_| take(r.dw, mul(mul(bl.o, c)?, br.w.shape()[2])?))
+            .transpose()?;
+        let db = br.db_offset.map(|_| take(r.db, bl.o)).transpose()?;
+        let dxb = take(r.dx, mul(mul(n, c)?, t)?)?;
+        per_branch.push((dw, db, dxb));
+    }
+    for &i in args.merge_order {
+        let b = &per_branch[i].2;
+        match dx_sum.as_mut() {
+            None => dx_sum = Some(b.clone()),
+            Some(acc) => {
+                for (a, &x) in acc.iter_mut().zip(b) {
+                    *a += x;
+                }
+            }
+        }
+    }
+    let dx_sum = dx_sum.ok_or_else(|| invalid("dx 合流が空".into()))?;
+    let mut dx_t = vec![0.0f32; dx_len];
+    transpose_copy_ref(&dx_sum, [n, c, t], &mut dx_t, 0)?;
+    for (br, (dw, db, _)) in args.branches.iter().zip(&per_branch) {
+        if let (Some(off), Some(vv)) = (br.dw_offset, dw) {
+            region_mut(grad, off, vv.len())?.copy_from_slice(vv);
+        }
+        if let (Some(off), Some(vv)) = (br.db_offset, db) {
+            region_mut(grad, off, vv.len())?.copy_from_slice(vv);
+        }
+    }
+    region_mut(dx_buf, dx_off, dx_len)?.copy_from_slice(&dx_t);
     Ok(())
 }
 

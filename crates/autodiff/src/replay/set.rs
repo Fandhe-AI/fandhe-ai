@@ -85,6 +85,8 @@ pub(crate) struct ReplaySet {
     state: Option<ResidentState>,
     plans: Vec<ReplayRunner>,
     max_plans: usize,
+    /// 記録で使う下ろし方（既定は A）。
+    lowering: Lowering,
     /// 常駐状態が eager の最新値と一致しているか。`false` の間は `step` が何も書かず戻る。
     state_current: bool,
     /// 影で不一致になった構造キー（同じ形の再記録を繰り返さない）。
@@ -174,23 +176,40 @@ impl ReplaySet {
         if max_plans == 0 {
             return Err(invalid("max_plans must be at least 1"));
         }
-        Ok(Self::build(max_plans))
+        Ok(Self::build(max_plans, Lowering::A))
+    }
+
+    /// 下ろし方を明示して作る（既定は [`Self::new`] の A）。
+    pub(crate) fn with_lowering(
+        max_plans: usize,
+        lowering: Lowering,
+    ) -> Result<Self, AutodiffError> {
+        if max_plans == 0 {
+            return Err(invalid("max_plans must be at least 1"));
+        }
+        Ok(Self::build(max_plans, lowering))
     }
 
     /// 既定の計画数上限（`DEFAULT_MAX_PLANS`）で作る。失敗しない。
     pub(crate) fn with_default_plans() -> Self {
-        Self::build(DEFAULT_MAX_PLANS)
+        Self::build(DEFAULT_MAX_PLANS, Lowering::A)
     }
 
-    fn build(max_plans: usize) -> Self {
+    fn build(max_plans: usize, lowering: Lowering) -> Self {
         Self {
             state: None,
             plans: Vec::new(),
             max_plans,
+            lowering,
             state_current: false,
             rejected: HashSet::new(),
             counters: SetCounters::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lowering_for_test(&self) -> Lowering {
+        self.lowering
     }
 
     pub(crate) fn counters(&self) -> SetCounters {
@@ -316,7 +335,7 @@ impl ReplaySet {
             loss: a.loss,
             optimizer: OptimizerKey::from_adamw(a.opt),
             dropout_p: a.dropout_p,
-            lowering: Lowering::A,
+            lowering: self.lowering,
             device_generation: generation,
             create_graph: false,
         };

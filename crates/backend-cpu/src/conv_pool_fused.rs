@@ -369,6 +369,19 @@ pub fn forward_composed(
     mask: &Tensor<f32>,
     padding: usize,
 ) -> Result<ConvPoolForward, BackendError> {
+    forward_composed_with_z(ops, x, w, b, mask, padding).map(|(f, _)| f)
+}
+
+/// [`forward_composed`] に加え、max の前の `z [N,O,T_out]` も返す（一致数の算出用）。
+#[doc(hidden)]
+pub fn forward_composed_with_z(
+    ops: &dyn BackendOps,
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    b: Option<&Tensor<f32>>,
+    mask: &Tensor<f32>,
+    padding: usize,
+) -> Result<(ConvPoolForward, Tensor<f32>), BackendError> {
     let Dims {
         n,
         c,
@@ -414,11 +427,14 @@ pub fn forward_composed(
     }
     let dense_bwd = ps.iter().any(|v| !v.is_finite());
     let arg = Tensor::new(arg, &[n, o]).map_err(shape_err)?;
-    Ok(ConvPoolForward {
-        pooled,
-        arg,
-        dense_bwd,
-    })
+    Ok((
+        ConvPoolForward {
+            pooled,
+            arg,
+            dense_bwd,
+        },
+        z,
+    ))
 }
 
 /// [`sparse_backward_ref`] と bit 一致する並列版（既定の分割・閾値）。

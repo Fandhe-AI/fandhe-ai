@@ -14,6 +14,10 @@
 use std::ops::Range;
 
 use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolNeed, PAD_FILL};
+use fandhe_ai_tensor_core::replay_parts::{
+    ConvPoolBranchBackwardArgs, ConvPoolBranchDeviceArgs, ConvPoolMultiBackwardArgs,
+    EmbedConvPoolMultiForwardArgs,
+};
 use fandhe_ai_tensor_core::replay_ref::{DxHitsBuf, dx_hits_from_arg};
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, ColumnBlock, ConvPoolBackwardDeviceArgs, ConvPoolForwardDeviceArgs,
@@ -21,10 +25,10 @@ use fandhe_ai_tensor_core::{
     EmbeddingGradTarget, GemmNnDims, RowFill, Tensor,
 };
 
-use super::UnsupportedReason;
 use super::key::{KeyOp, LeafRole};
 use super::lower::{Part, ReplayPlan, SlotId};
 use super::state::{PlanBuffers, ResidentState};
+use super::{Lowering, UnsupportedReason};
 use crate::conv_pool_fused::additive_mask_from_valid;
 use crate::error::AutodiffError;
 use crate::eval::{dense_vec_i32, dense_vec_ref};
@@ -139,10 +143,7 @@ struct BranchInfo {
     weight_param: usize,
     bias_param: Option<usize>,
     padding: usize,
-    pooled: SlotId,
-    arg: SlotId,
     grad: SlotId,
-    dx: SlotId,
     need: ConvPoolNeed,
     block: ColumnBlock,
     mask_ix: usize,
@@ -153,19 +154,42 @@ struct MaskLeaf {
     shape: Vec<usize>,
 }
 
+/// 下ろし方 A の枝ごとの中間スロット。
+#[derive(Clone, Copy)]
+struct ASlots {
+    pooled: SlotId,
+    arg: SlotId,
+    dx: SlotId,
+}
+
+/// 下ろし方ごとの前段（embedding から dX の合流まで）のスロット。
+enum Front {
+    A {
+        emb_out: SlotId,
+        t_out_slot: SlotId,
+        t_grad: SlotId,
+        slots: Vec<ASlots>,
+        /// 逆伝播で出会う順の枝番号。
+        order: Vec<usize>,
+    },
+    B {
+        pooled3: SlotId,
+        info: SlotId,
+        bits: SlotId,
+        merge_order: Vec<usize>,
+    },
+}
+
 /// 計画の部品列を、ループが使う形へ読み出したもの（部品の並びが想定と違えば作らない）。
 struct Layout {
     emb_param: usize,
-    emb_out: SlotId,
+    front: Front,
     n: usize,
     b: usize,
     t: usize,
     c: usize,
     vocab: usize,
-    t_out_slot: SlotId,
     branches: Vec<BranchInfo>,
-    /// 逆伝播で出会う順の枝番号。
-    order: Vec<usize>,
     rows: usize,
     hidden: usize,
     classes: usize,
@@ -176,7 +200,6 @@ struct Layout {
     bias_param: usize,
     mm_out: SlotId,
     logits_grad: SlotId,
-    t_grad: SlotId,
     emb_grad: SlotId,
     padding_idx: Option<usize>,
     masks: Vec<MaskLeaf>,
@@ -186,15 +209,23 @@ struct Layout {
 }
 
 impl Layout {
-    /// cb1 が encode する部品数（embedding・転置・枝ごとの conv と concat・GEMM・bias の写し）。
+    /// cb1 が encode する部品数。A は embedding・転置・枝ごとの conv と concat・GEMM・bias の写し、
+    /// B は融合順伝播・concat・GEMM・bias の写し。
     fn parts_cb1(&self) -> usize {
-        4 + 2 * self.branches.len()
+        match self.front {
+            Front::A { .. } => 4 + 2 * self.branches.len(),
+            Front::B { .. } => 4,
+        }
     }
 
-    /// 逆伝播の部品数（dX・dW・枝ごとの split と conv 逆伝播・dX の合流・転置・CSR）。
+    /// 逆伝播の部品数。A は dX・dW・枝ごとの split と conv 逆伝播・dX の合流・転置・CSR、
+    /// B は dX・dW・枝ごとの split・融合逆伝播・CSR。
     fn parts_backward(&self) -> usize {
         let k = self.branches.len();
-        4 + 2 * k + k.saturating_sub(1).max(1)
+        match self.front {
+            Front::A { .. } => 4 + 2 * k + k.saturating_sub(1).max(1),
+            Front::B { .. } => 4 + k,
+        }
     }
 
     /// 更新・後処理の部品数（予備のコピー 3・grouped AdamW・行の埋め直し）。
@@ -212,6 +243,13 @@ fn bad_plan(what: &str) -> AutodiffError {
 
 impl Layout {
     fn from_plan(plan: &ReplayPlan) -> Result<Self, AutodiffError> {
+        match plan.key.lowering {
+            Lowering::A => Self::from_plan_a(plan),
+            Lowering::B => Self::from_plan_b(plan),
+        }
+    }
+
+    fn from_plan_a(plan: &ReplayPlan) -> Result<Self, AutodiffError> {
         let mut fwd = plan.forward.iter();
         let Some(Part::EmbeddingForward {
             table_param,
@@ -376,6 +414,7 @@ impl Layout {
             .collect();
 
         let mut branches = Vec::with_capacity(conv_fwd.len());
+        let mut slots = Vec::with_capacity(conv_fwd.len());
         for (i, part) in conv_fwd.iter().enumerate() {
             let Part::ConvPoolForward {
                 branch,
@@ -449,14 +488,16 @@ impl Layout {
                 weight_param: *weight_param,
                 bias_param: *fb,
                 padding: *padding,
-                pooled: *pooled,
-                arg: *arg,
                 grad: *grad,
-                dx: *dx,
                 need: *need,
                 block: cat_branches[i].1,
                 mask_ix,
                 t_out: *t_out,
+            });
+            slots.push(ASlots {
+                pooled: *pooled,
+                arg: *arg,
+                dx: *dx,
             });
         }
         let order: Vec<usize> = conv_bwd
@@ -474,17 +515,55 @@ impl Layout {
             }
         }
         if sources.len() != order.len()
-            || sources
-                .iter()
-                .zip(&order)
-                .any(|(s, &i)| *s != branches[i].dx)
+            || sources.iter().zip(&order).any(|(s, &i)| *s != slots[i].dx)
         {
             return Err(bad_plan("merge sources"));
         }
+        Self::assemble(
+            plan,
+            Front::A {
+                emb_out: *emb_out,
+                t_out_slot: *t_out_slot,
+                t_grad: *target,
+                slots,
+                order,
+            },
+            branches,
+            masks,
+            Head {
+                table_param: *table_param,
+                n: *n,
+                b: *b,
+                t: *t,
+                c: *c,
+                rows: *rows,
+                hidden,
+                classes,
+                drop_mask: *drop_mask,
+                drop_out: *drop_out,
+                drop_grad: *drop_grad,
+                fcw_param: *fcw_param,
+                bias_param: *bias_param,
+                mm_out: *mm_out,
+                logits_grad: *logits_grad,
+                emb_grad: *emb_grad,
+                padding_idx: *padding_idx,
+            },
+        )
+    }
+
+    /// 前段（A・B 共通の後始末）: 幅・勾配の被覆・語彙・dropout の p を確かめて `Layout` にまとめる。
+    fn assemble(
+        plan: &ReplayPlan,
+        front: Front,
+        branches: Vec<BranchInfo>,
+        masks: Vec<MaskLeaf>,
+        h: Head,
+    ) -> Result<Self, AutodiffError> {
         let width = branches.iter().try_fold(0usize, |a, br| {
             a.checked_add(br.o).ok_or_else(|| bad_plan("width"))
         })?;
-        if width != hidden || branches.iter().any(|br| br.block.total_cols != hidden) {
+        if width != h.hidden || branches.iter().any(|br| br.block.total_cols != h.hidden) {
             return Err(bad_plan("hidden width"));
         }
 
@@ -494,9 +573,9 @@ impl Layout {
             *written.get_mut(i).ok_or_else(|| bad_plan("param index"))? += 1;
             Ok(())
         };
-        mark(*emb_table)?;
-        mark(*fcw_param)?;
-        mark(*bias_param)?;
+        mark(h.table_param)?;
+        mark(h.fcw_param)?;
+        mark(h.bias_param)?;
         for br in &branches {
             mark(br.weight_param)?;
             if let Some(bp) = br.bias_param {
@@ -509,7 +588,7 @@ impl Layout {
 
         let vocab = plan
             .params
-            .get(*table_param)
+            .get(h.table_param)
             .and_then(|p| p.shape.first().copied())
             .ok_or_else(|| bad_plan("embedding table"))?;
         if vocab > MAX_EXACT_ID {
@@ -521,35 +600,295 @@ impl Layout {
             .map(f32::from_bits)
             .ok_or_else(|| bad_plan("dropout p"))?;
         Ok(Self {
-            emb_param: *table_param,
-            emb_out: *emb_out,
-            n: *n,
-            b: *b,
-            t: *t,
-            c: *c,
+            emb_param: h.table_param,
+            front,
+            n: h.n,
+            b: h.b,
+            t: h.t,
+            c: h.c,
             vocab,
-            t_out_slot: *t_out_slot,
             branches,
-            order,
-            rows: *rows,
-            hidden,
-            classes,
-            drop_mask: *drop_mask,
-            drop_out: *drop_out,
-            drop_grad: *drop_grad,
-            fcw_param: *fcw_param,
-            bias_param: *bias_param,
-            mm_out: *mm_out,
-            logits_grad: *logits_grad,
-            t_grad: *target,
-            emb_grad: *emb_grad,
-            padding_idx: *padding_idx,
+            rows: h.rows,
+            hidden: h.hidden,
+            classes: h.classes,
+            drop_mask: h.drop_mask,
+            drop_out: h.drop_out,
+            drop_grad: h.drop_grad,
+            fcw_param: h.fcw_param,
+            bias_param: h.bias_param,
+            mm_out: h.mm_out,
+            logits_grad: h.logits_grad,
+            emb_grad: h.emb_grad,
+            padding_idx: h.padding_idx,
             masks,
             poff: plan.params.iter().map(|p| p.offset).collect(),
             pshape: plan.params.iter().map(|p| p.shape.clone()).collect(),
             p,
         })
     }
+
+    /// 加算マスク葉の一覧（葉の `NodeId` 昇順）と、Concat の入力数。
+    fn mask_leaves(plan: &ReplayPlan) -> Result<(Vec<usize>, Vec<MaskLeaf>, usize), AutodiffError> {
+        let nodes = &plan.key.nodes;
+        let mut leaf_nodes: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| matches!(n.op, KeyOp::Leaf(LeafRole::StepAddMask)))
+            .map(|(i, _)| i)
+            .collect();
+        leaf_nodes.sort_unstable();
+        let concat = nodes
+            .iter()
+            .find(|n| matches!(n.op, KeyOp::Concat { .. }))
+            .ok_or_else(|| bad_plan("concat node"))?;
+        let masks = leaf_nodes
+            .iter()
+            .map(|&i| MaskLeaf {
+                shape: nodes[i].shape.clone(),
+            })
+            .collect();
+        Ok((leaf_nodes, masks, concat.inputs.len()))
+    }
+
+    fn from_plan_b(plan: &ReplayPlan) -> Result<Self, AutodiffError> {
+        let [
+            Part::EmbedConvPoolMultiForward {
+                table_param,
+                ids_shape,
+                branches: fb,
+                pooled3,
+                info,
+                bits,
+            },
+            Part::ConcatDropout {
+                branches: cat_branches,
+                mask: drop_mask,
+                out: drop_out,
+                rows,
+            },
+            Part::GemmNn {
+                a,
+                b_param: fcw_param,
+                out: mm_out,
+                dims,
+            },
+            Part::HostBiasAddCe {
+                mm,
+                bias_param,
+                logits: _,
+                loss: _,
+            },
+        ] = plan.forward.as_slice()
+        else {
+            return Err(bad_plan("forward (B)"));
+        };
+        let [b, t] = *ids_shape;
+        let (hidden, classes) = (dims.k, dims.n);
+        if a != drop_out
+            || mm != mm_out
+            || *rows != b
+            || dims.m != *rows
+            || cat_branches.len() != 1
+            || cat_branches[0].0 != *pooled3
+            || cat_branches[0].1
+                != (ColumnBlock {
+                    col_offset: 0,
+                    total_cols: hidden,
+                })
+            || fb.is_empty()
+        {
+            return Err(bad_plan("forward wiring (B)"));
+        }
+        let [
+            Part::HostCeVjpBiasGrad {
+                grad: logits_grad,
+                bias_param: ce_bias,
+                ..
+            },
+            Part::LinearBackward {
+                input,
+                weight_param: lin_w,
+                grad_out,
+                dw_param,
+                dx: drop_grad,
+                dims: lin_dims,
+            },
+            Part::SplitDropoutBackward {
+                grad_in,
+                mask: split_mask,
+                branches: split_branches,
+            },
+            Part::ConvPoolMultiBackward {
+                table_param: bwd_table,
+                branches: bb,
+                info: b_info,
+                bits: b_bits,
+                merge_order,
+                dx: emb_grad,
+            },
+            Part::EmbeddingBackwardCsr {
+                grad_in: csr_in,
+                table_param: emb_table,
+                padding_idx,
+            },
+        ] = plan.backward.as_slice()
+        else {
+            return Err(bad_plan("backward (B)"));
+        };
+        if ce_bias != bias_param
+            || input != drop_out
+            || lin_w != fcw_param
+            || dw_param != fcw_param
+            || grad_out != logits_grad
+            || lin_dims != dims
+            || grad_in != drop_grad
+            || split_mask != drop_mask
+            || split_branches.len() != fb.len()
+            || bwd_table != table_param
+            || emb_table != table_param
+            || csr_in != emb_grad
+            || b_info != info
+            || b_bits != bits
+            || bb != fb
+        {
+            return Err(bad_plan("backward wiring (B)"));
+        }
+        match plan.update.as_slice() {
+            [Part::AdamWGrouped { params }] if params.iter().copied().eq(0..plan.params.len()) => {}
+            _ => return Err(bad_plan("update")),
+        }
+        let mut seen = vec![false; fb.len()];
+        if merge_order.len() != fb.len()
+            || merge_order.iter().any(|&i| match seen.get_mut(i) {
+                Some(s) if !*s => {
+                    *s = true;
+                    false
+                }
+                _ => true,
+            })
+        {
+            return Err(bad_plan("merge order"));
+        }
+
+        let nodes = &plan.key.nodes;
+        let (leaf_nodes, masks, concat_inputs) = Self::mask_leaves(plan)?;
+        if concat_inputs != fb.len() {
+            return Err(bad_plan("concat inputs"));
+        }
+        let concat = nodes
+            .iter()
+            .find(|n| matches!(n.op, KeyOp::Concat { .. }))
+            .ok_or_else(|| bad_plan("concat node"))?;
+        let mut branches = Vec::with_capacity(fb.len());
+        let mut off = 0usize;
+        for (i, br) in fb.iter().enumerate() {
+            let conv_node = nodes
+                .get(concat.inputs[i])
+                .ok_or_else(|| bad_plan("conv node"))?;
+            let mask_node = *conv_node
+                .inputs
+                .last()
+                .ok_or_else(|| bad_plan("conv mask"))?;
+            let mask_ix = leaf_nodes
+                .binary_search(&mask_node)
+                .map_err(|_| bad_plan("mask leaf"))?;
+            let o = plan
+                .params
+                .get(br.weight_param)
+                .and_then(|p| p.shape.first().copied())
+                .ok_or_else(|| bad_plan("conv weight"))?;
+            let [mn, mm_dim, t_out] = masks[mask_ix].shape.as_slice() else {
+                return Err(bad_plan("mask rank"));
+            };
+            if *mn != b
+                || (*mm_dim != 1 && *mm_dim != o)
+                || *t_out == 0
+                || br.branch != i
+                || br.o != o
+                || br.t_out != *t_out
+                || !br.need.dw
+                || !br.need.dx
+                || br.need.db != br.bias_param.is_some()
+                || split_branches[i].0 != br.grad
+                || split_branches[i].1
+                    != (ColumnBlock {
+                        col_offset: off,
+                        total_cols: hidden,
+                    })
+            {
+                return Err(bad_plan("conv wiring (B)"));
+            }
+            branches.push(BranchInfo {
+                o,
+                weight_param: br.weight_param,
+                bias_param: br.bias_param,
+                padding: br.padding,
+                grad: br.grad,
+                need: br.need,
+                block: split_branches[i].1,
+                mask_ix,
+                t_out: *t_out,
+            });
+            off = off.checked_add(o).ok_or_else(|| bad_plan("width"))?;
+        }
+        let n = mul(b, t)?;
+        let c = plan
+            .params
+            .get(*table_param)
+            .and_then(|p| p.shape.get(1).copied())
+            .ok_or_else(|| bad_plan("embedding table"))?;
+        Self::assemble(
+            plan,
+            Front::B {
+                pooled3: *pooled3,
+                info: *info,
+                bits: *bits,
+                merge_order: merge_order.clone(),
+            },
+            branches,
+            masks,
+            Head {
+                table_param: *table_param,
+                n,
+                b,
+                t,
+                c,
+                rows: *rows,
+                hidden,
+                classes,
+                drop_mask: *drop_mask,
+                drop_out: *drop_out,
+                drop_grad: *drop_grad,
+                fcw_param: *fcw_param,
+                bias_param: *bias_param,
+                mm_out: *mm_out,
+                logits_grad: *logits_grad,
+                emb_grad: *emb_grad,
+                padding_idx: *padding_idx,
+            },
+        )
+    }
+}
+
+/// `Layout::assemble` へ渡す、下ろし方に依らない部品の配線。
+struct Head {
+    table_param: usize,
+    n: usize,
+    b: usize,
+    t: usize,
+    c: usize,
+    rows: usize,
+    hidden: usize,
+    classes: usize,
+    drop_mask: SlotId,
+    drop_out: SlotId,
+    drop_grad: SlotId,
+    fcw_param: usize,
+    bias_param: usize,
+    mm_out: SlotId,
+    logits_grad: SlotId,
+    emb_grad: SlotId,
+    padding_idx: Option<usize>,
 }
 
 /// ループ専用のバッファ（計画のスロットに無い入力と bias の写し）。
@@ -1070,70 +1409,133 @@ impl ReplayRunner {
         let (n, d, b, t, c) = (lay.n, lay.c, lay.b, lay.t, lay.c);
         let params = state.params();
 
-        // Embedding。`_into` は出力の形が `[n, d]` であることを要るため付け替え、
-        // 未対応なら確保版へ進む（どちらもデバイス上の部品）。
-        let w = view(params, lay.poff[lay.emb_param], &lay.pshape[lay.emb_param])?;
-        let ids_shape = [n];
-        let ids = view(&step.ids, 0, &ids_shape)?;
-        with_taken(bufs, &[lay.emb_out], |_, outs| {
-            outs[0].reshape_in_place(&[n, d])?;
-            match ops.embedding_forward_device_into_tracked(ids, w, &mut outs[0], token) {
-                Ok(()) => Ok(()),
-                Err(BackendError::Unsupported(_)) => {
-                    outs[0] = ops.embedding_forward_device_tracked(ids, w, token)?;
+        match &lay.front {
+            Front::A {
+                emb_out,
+                t_out_slot,
+                slots,
+                ..
+            } => {
+                // Embedding。`_into` は出力の形が `[n, d]` であることを要るため付け替え、
+                // 未対応なら確保版へ進む（どちらもデバイス上の部品）。
+                let w = view(params, lay.poff[lay.emb_param], &lay.pshape[lay.emb_param])?;
+                let ids_shape = [n];
+                let ids = view(&step.ids, 0, &ids_shape)?;
+                with_taken(bufs, &[*emb_out], |_, outs| {
+                    outs[0].reshape_in_place(&[n, d])?;
+                    match ops.embedding_forward_device_into_tracked(ids, w, &mut outs[0], token) {
+                        Ok(()) => Ok(()),
+                        Err(BackendError::Unsupported(_)) => {
+                            outs[0] = ops.embedding_forward_device_tracked(ids, w, token)?;
+                            Ok(())
+                        }
+                        Err(e) => Err(e.into()),
+                    }
+                })?;
+                *stage = Stage::Active;
+
+                let src_shape = [b, t, c];
+                with_taken(bufs, &[*t_out_slot], |bufs, outs| {
+                    let src = view(bufs.slot(*emb_out)?, 0, &src_shape)?;
+                    ops.transpose_copy_tracked(src, &mut outs[0], 0, token)?;
                     Ok(())
+                })?;
+
+                let x_shape = [b, c, t];
+                for (br, sl) in lay.branches.iter().zip(slots) {
+                    let w = view(
+                        params,
+                        lay.poff[br.weight_param],
+                        &lay.pshape[br.weight_param],
+                    )?;
+                    let bias = br
+                        .bias_param
+                        .map(|i| view(params, lay.poff[i], &lay.pshape[i]))
+                        .transpose()?;
+                    let mshape = &lay.masks[br.mask_ix].shape;
+                    let mask = view(&step.masks[br.mask_ix], 0, mshape)?;
+                    with_taken(bufs, &[sl.pooled, sl.arg], |bufs, outs| {
+                        let x = view(bufs.slot(*t_out_slot)?, 0, &x_shape)?;
+                        let args = ConvPoolForwardDeviceArgs {
+                            x,
+                            w,
+                            b: bias,
+                            mask,
+                            padding: br.padding,
+                        };
+                        let [pooled, arg] = outs else {
+                            return Err(invalid("conv outputs"));
+                        };
+                        ops.conv1d_relu_add_max_forward_tracked(args, pooled, arg, token)?;
+                        Ok(())
+                    })?;
                 }
-                Err(e) => Err(e.into()),
+
+                let drop_shape = [lay.rows, lay.hidden];
+                for (br, sl) in lay.branches.iter().zip(slots) {
+                    let pshape = [lay.rows, br.o];
+                    with_taken(bufs, &[lay.drop_out], |bufs, outs| {
+                        let src = view(bufs.slot(sl.pooled)?, 0, &pshape)?;
+                        let mask = view(bufs.slot(lay.drop_mask)?, 0, &drop_shape)?;
+                        ops.concat_dropout_tracked(src, mask, br.block, &mut outs[0], 0, token)?;
+                        Ok(())
+                    })?;
+                }
             }
-        })?;
-        *stage = Stage::Active;
-
-        let src_shape = [b, t, c];
-        with_taken(bufs, &[lay.t_out_slot], |bufs, outs| {
-            let src = view(bufs.slot(lay.emb_out)?, 0, &src_shape)?;
-            ops.transpose_copy_tracked(src, &mut outs[0], 0, token)?;
-            Ok(())
-        })?;
-
-        let x_shape = [b, c, t];
-        for br in &lay.branches {
-            let w = view(
-                params,
-                lay.poff[br.weight_param],
-                &lay.pshape[br.weight_param],
-            )?;
-            let bias = br
-                .bias_param
-                .map(|i| view(params, lay.poff[i], &lay.pshape[i]))
-                .transpose()?;
-            let mshape = &lay.masks[br.mask_ix].shape;
-            let mask = view(&step.masks[br.mask_ix], 0, mshape)?;
-            with_taken(bufs, &[br.pooled, br.arg], |bufs, outs| {
-                let x = view(bufs.slot(lay.t_out_slot)?, 0, &x_shape)?;
-                let args = ConvPoolForwardDeviceArgs {
-                    x,
-                    w,
-                    b: bias,
-                    mask,
-                    padding: br.padding,
+            Front::B {
+                pooled3,
+                info,
+                bits,
+                ..
+            } => {
+                let ids_shape = [b, t];
+                let ids = view(&step.ids, 0, &ids_shape)?;
+                let table = view(params, lay.poff[lay.emb_param], &lay.pshape[lay.emb_param])?;
+                let views = lay
+                    .branches
+                    .iter()
+                    .map(|br| {
+                        let mshape = &lay.masks[br.mask_ix].shape;
+                        Ok(ConvPoolBranchDeviceArgs {
+                            w: view(
+                                params,
+                                lay.poff[br.weight_param],
+                                &lay.pshape[br.weight_param],
+                            )?,
+                            b: br
+                                .bias_param
+                                .map(|i| view(params, lay.poff[i], &lay.pshape[i]))
+                                .transpose()?,
+                            mask: view(&step.masks[br.mask_ix], 0, mshape)?,
+                            padding: br.padding,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, AutodiffError>>()?;
+                with_taken(bufs, &[*pooled3, *info, *bits], |_, outs| {
+                    let [p3, inf, bt] = outs else {
+                        return Err(invalid("multi forward outputs"));
+                    };
+                    let args = EmbedConvPoolMultiForwardArgs {
+                        ids,
+                        table,
+                        branches: &views,
+                    };
+                    ops.embed_conv_pool_multi_forward_tracked(args, p3, inf, bt, token)?;
+                    Ok(())
+                })?;
+                *stage = Stage::Active;
+                let drop_shape = [lay.rows, lay.hidden];
+                let block = ColumnBlock {
+                    col_offset: 0,
+                    total_cols: lay.hidden,
                 };
-                let [pooled, arg] = outs else {
-                    return Err(invalid("conv outputs"));
-                };
-                ops.conv1d_relu_add_max_forward_tracked(args, pooled, arg, token)?;
-                Ok(())
-            })?;
-        }
-
-        let drop_shape = [lay.rows, lay.hidden];
-        for br in &lay.branches {
-            let pshape = [lay.rows, br.o];
-            with_taken(bufs, &[lay.drop_out], |bufs, outs| {
-                let src = view(bufs.slot(br.pooled)?, 0, &pshape)?;
-                let mask = view(bufs.slot(lay.drop_mask)?, 0, &drop_shape)?;
-                ops.concat_dropout_tracked(src, mask, br.block, &mut outs[0], 0, token)?;
-                Ok(())
-            })?;
+                with_taken(bufs, &[lay.drop_out], |bufs, outs| {
+                    let src = view(bufs.slot(*pooled3)?, 0, &drop_shape)?;
+                    let mask = view(bufs.slot(lay.drop_mask)?, 0, &drop_shape)?;
+                    ops.concat_dropout_tracked(src, mask, block, &mut outs[0], 0, token)?;
+                    Ok(())
+                })?;
+            }
         }
 
         let (kshape, nshape) = ([lay.hidden, lay.classes], [lay.rows, lay.hidden]);
@@ -1172,36 +1574,49 @@ impl ReplayRunner {
             .ok_or_else(|| BackendError::Unsupported("replay run: no MemoryOps".into()))?;
         let k = lay.branches.len();
         let mut reads: Vec<&DeviceBuffer<f32>> = Vec::with_capacity(2 * k + 2);
-        for br in &lay.branches {
-            reads.push(bufs.slot(br.pooled)?);
+        match &lay.front {
+            Front::A { slots, .. } => {
+                for sl in slots {
+                    reads.push(bufs.slot(sl.pooled)?);
+                }
+                for sl in slots {
+                    reads.push(bufs.slot(sl.arg)?);
+                }
+            }
+            Front::B { pooled3, .. } => reads.push(bufs.slot(*pooled3)?),
         }
-        for br in &lay.branches {
-            reads.push(bufs.slot(br.arg)?);
-        }
+        let front_len = reads.len();
         reads.push(bufs.slot(lay.mm_out)?);
         reads.push(&step.bias_stage);
         let got = mem.download_many(&reads)?;
         if got.len() != reads.len() {
             return Err(invalid("download_many returned a wrong count"));
         }
-        for t in &got[..k] {
+        let pooled_n = match lay.front {
+            Front::A { .. } => k,
+            Front::B { .. } => 1,
+        };
+        for t in &got[..pooled_n] {
             if !all_finite(&dense_vec_ref(t)) {
                 return Ok(Err(DivergePoint::AfterWait1Pooled));
             }
         }
-        let mut hits = Vec::with_capacity(k);
-        for (br, t) in lay.branches.iter().zip(&got[k..2 * k]) {
-            let arg: Vec<i32> = dense_vec_ref(t)
-                .iter()
-                .map(|v| v.to_bits() as i32)
-                .collect();
-            hits.push(dx_hits_from_arg(&arg, lay.rows, br.o, br.t_out)?);
+        // 当たり表は A だけがホストで作る（B は GPU の `bits` が持つ）。
+        let mut hits = Vec::new();
+        if matches!(lay.front, Front::A { .. }) {
+            for (br, t) in lay.branches.iter().zip(&got[k..2 * k]) {
+                let arg: Vec<i32> = dense_vec_ref(t)
+                    .iter()
+                    .map(|v| v.to_bits() as i32)
+                    .collect();
+                hits.push(dx_hits_from_arg(&arg, lay.rows, br.o, br.t_out)?);
+            }
         }
         let mm = tensor(
-            dense_vec_ref(&got[2 * k]).to_vec(),
+            dense_vec_ref(&got[front_len]).to_vec(),
             &[lay.rows, lay.classes],
         )?;
-        let bias = tensor(dense_vec_ref(&got[2 * k + 1]).to_vec(), &[lay.classes])?;
+        let bias = tensor(dense_vec_ref(&got[front_len + 1]).to_vec(), &[lay.classes])?;
 
         // CE は autodiff の既存関数をそのまま呼ぶ（式を写さない）。
         let logits = crate::eval::add(&mm, &bias);
@@ -1290,94 +1705,152 @@ impl ReplayRunner {
             })?;
         }
 
-        let x_shape = [b, c, t];
-        for &i in &lay.order {
-            let br = &lay.branches[i];
-            let og = [rows, br.o];
-            let hit = host
-                .hits
-                .get(i)
-                .ok_or_else(|| invalid("missing hits for a branch"))?;
-            let (params, grads) = state.split_params_grads()?;
-            let w = view(
-                params,
-                lay.poff[br.weight_param],
-                &lay.pshape[br.weight_param],
-            )?;
-            with_taken(bufs, &[br.dx], |bufs, outs| {
-                let args = ConvPoolBackwardDeviceArgs {
-                    x: view(bufs.slot(lay.t_out_slot)?, 0, &x_shape)?,
-                    w,
-                    arg: view(bufs.slot(br.arg)?, 0, &og)?,
-                    g: view(bufs.slot(br.grad)?, 0, &og)?,
-                    padding: br.padding,
-                    need: br.need,
-                    dw_offset: br.need.dw.then(|| lay.poff[br.weight_param]),
-                    db_offset: br.bias_param.filter(|_| br.need.db).map(|i| lay.poff[i]),
-                    dx_hits: Some(hit.view()),
-                };
-                ops.conv1d_relu_add_max_backward_tracked(
-                    args,
-                    grads,
-                    Some((&mut outs[0], 0)),
-                    token,
-                )?;
-                Ok(())
-            })?;
-        }
+        match &lay.front {
+            Front::A {
+                t_out_slot,
+                t_grad,
+                slots,
+                order,
+                ..
+            } => {
+                let x_shape = [b, c, t];
+                for &i in order {
+                    let br = &lay.branches[i];
+                    let og = [rows, br.o];
+                    let hit = host
+                        .hits
+                        .get(i)
+                        .ok_or_else(|| invalid("missing hits for a branch"))?;
+                    let (params, grads) = state.split_params_grads()?;
+                    let w = view(
+                        params,
+                        lay.poff[br.weight_param],
+                        &lay.pshape[br.weight_param],
+                    )?;
+                    with_taken(bufs, &[slots[i].dx], |bufs, outs| {
+                        let args = ConvPoolBackwardDeviceArgs {
+                            x: view(bufs.slot(*t_out_slot)?, 0, &x_shape)?,
+                            w,
+                            arg: view(bufs.slot(slots[i].arg)?, 0, &og)?,
+                            g: view(bufs.slot(br.grad)?, 0, &og)?,
+                            padding: br.padding,
+                            need: br.need,
+                            dw_offset: br.need.dw.then(|| lay.poff[br.weight_param]),
+                            db_offset: br.bias_param.filter(|_| br.need.db).map(|i| lay.poff[i]),
+                            dx_hits: Some(hit.view()),
+                        };
+                        ops.conv1d_relu_add_max_backward_tracked(
+                            args,
+                            grads,
+                            Some((&mut outs[0], 0)),
+                            token,
+                        )?;
+                        Ok(())
+                    })?;
+                }
 
-        // dX の合流 `(s0 + s1) + s2`。
-        let merge_shape = [mul(b, c)?, t];
-        let Some((&first_i, rest)) = lay.order.split_first() else {
-            return Err(bad_plan("conv backward order"));
-        };
-        let first = lay.branches[first_i].dx;
-        let acc = if let Some((&second_i, tail)) = rest.split_first() {
-            let mut acc = {
-                let a = view(bufs.slot(first)?, 0, &merge_shape)?;
-                let s1 = view(bufs.slot(lay.branches[second_i].dx)?, 0, &merge_shape)?;
-                ops.residual_add_device_tracked(
-                    a,
-                    DeviceMatrixLayout::RowMajor,
-                    s1,
-                    DeviceMatrixLayout::RowMajor,
-                    token,
-                )?
-            };
-            for &i in tail {
-                let s = view(bufs.slot(lay.branches[i].dx)?, 0, &merge_shape)?;
-                let a = view(&acc, 0, &merge_shape)?;
-                acc = ops.residual_add_device_tracked(
-                    a,
-                    DeviceMatrixLayout::RowMajor,
-                    s,
-                    DeviceMatrixLayout::RowMajor,
-                    token,
-                )?;
-            }
-            Some(acc)
-        } else {
-            None
-        };
-        match acc {
-            Some(acc) => {
-                let _old = bufs.take(lay.t_grad)?;
-                bufs.put(lay.t_grad, acc)?;
-            }
-            None => {
-                let flat = [1, mul(mul(b, c)?, t)?, 1];
-                with_taken(bufs, &[lay.t_grad], |bufs, outs| {
-                    let src = view(bufs.slot(first)?, 0, &flat)?;
+                // dX の合流 `(s0 + s1) + s2`。
+                let merge_shape = [mul(b, c)?, t];
+                let Some((&first_i, rest)) = order.split_first() else {
+                    return Err(bad_plan("conv backward order"));
+                };
+                let first = slots[first_i].dx;
+                let acc = if let Some((&second_i, tail)) = rest.split_first() {
+                    let mut acc = {
+                        let a = view(bufs.slot(first)?, 0, &merge_shape)?;
+                        let s1 = view(bufs.slot(slots[second_i].dx)?, 0, &merge_shape)?;
+                        ops.residual_add_device_tracked(
+                            a,
+                            DeviceMatrixLayout::RowMajor,
+                            s1,
+                            DeviceMatrixLayout::RowMajor,
+                            token,
+                        )?
+                    };
+                    for &i in tail {
+                        let s = view(bufs.slot(slots[i].dx)?, 0, &merge_shape)?;
+                        let a = view(&acc, 0, &merge_shape)?;
+                        acc = ops.residual_add_device_tracked(
+                            a,
+                            DeviceMatrixLayout::RowMajor,
+                            s,
+                            DeviceMatrixLayout::RowMajor,
+                            token,
+                        )?;
+                    }
+                    Some(acc)
+                } else {
+                    None
+                };
+                match acc {
+                    Some(acc) => {
+                        let _old = bufs.take(*t_grad)?;
+                        bufs.put(*t_grad, acc)?;
+                    }
+                    None => {
+                        let flat = [1, mul(mul(b, c)?, t)?, 1];
+                        with_taken(bufs, &[*t_grad], |bufs, outs| {
+                            let src = view(bufs.slot(first)?, 0, &flat)?;
+                            ops.transpose_copy_tracked(src, &mut outs[0], 0, token)?;
+                            Ok(())
+                        })?;
+                    }
+                }
+                with_taken(bufs, &[lay.emb_grad], |bufs, outs| {
+                    let src = view(bufs.slot(*t_grad)?, 0, &x_shape)?;
                     ops.transpose_copy_tracked(src, &mut outs[0], 0, token)?;
                     Ok(())
                 })?;
             }
+            Front::B {
+                info,
+                bits,
+                merge_order,
+                ..
+            } => {
+                let ids_shape = [b, t];
+                let (params, grads) = state.split_params_grads()?;
+                let table = view(params, lay.poff[lay.emb_param], &lay.pshape[lay.emb_param])?;
+                let ids = view(&self.step.ids, 0, &ids_shape)?;
+                let og: Vec<[usize; 2]> = lay.branches.iter().map(|br| [rows, br.o]).collect();
+                let info_shape = [mul(3, mul(rows, hidden)?)?];
+                let bits_shape = [bufs.slot(*bits)?.numel()];
+                with_taken(bufs, &[lay.emb_grad], |bufs, outs| {
+                    let bwd = lay
+                        .branches
+                        .iter()
+                        .zip(&og)
+                        .map(|(br, og)| {
+                            Ok(ConvPoolBranchBackwardArgs {
+                                w: view(
+                                    params,
+                                    lay.poff[br.weight_param],
+                                    &lay.pshape[br.weight_param],
+                                )?,
+                                g: view(bufs.slot(br.grad)?, 0, og)?,
+                                padding: br.padding,
+                                need: br.need,
+                                dw_offset: br.need.dw.then(|| lay.poff[br.weight_param]),
+                                db_offset: br
+                                    .bias_param
+                                    .filter(|_| br.need.db)
+                                    .map(|i| lay.poff[i]),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, AutodiffError>>()?;
+                    let args = ConvPoolMultiBackwardArgs {
+                        ids,
+                        table,
+                        info: view(bufs.slot(*info)?, 0, &info_shape)?,
+                        bits: view(bufs.slot(*bits)?, 0, &bits_shape)?,
+                        branches: &bwd,
+                        merge_order,
+                    };
+                    ops.conv_pool_multi_backward_tracked(args, grads, (&mut outs[0], 0), token)?;
+                    Ok(())
+                })?;
+            }
         }
-        with_taken(bufs, &[lay.emb_grad], |bufs, outs| {
-            let src = view(bufs.slot(lay.t_grad)?, 0, &x_shape)?;
-            ops.transpose_copy_tracked(src, &mut outs[0], 0, token)?;
-            Ok(())
-        })?;
         {
             let g_shape = [lay.n, lay.c];
             let g = view(bufs.slot(lay.emb_grad)?, 0, &g_shape)?;

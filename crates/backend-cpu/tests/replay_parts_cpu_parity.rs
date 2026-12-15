@@ -551,3 +551,376 @@ fn fill_rows_writes_only_the_range() {
     same_bits(&h, &want, "fill");
     assert!(!tok.is_set());
 }
+
+/// 多枝融合部品（B）が、枝ごとの部品（A）の合成と `to_bits` 一致する。
+#[test]
+fn multi_parts_match_per_branch_parts() {
+    use fandhe_ai_tensor_core::replay_parts::{
+        ConvPoolBranchBackwardArgs, ConvPoolBranchDeviceArgs, ConvPoolMultiBackwardArgs,
+        EmbedConvPoolMultiForwardArgs, multi_forward_layout,
+    };
+    use fandhe_ai_tensor_core::replay_ref::transpose_copy_ref;
+
+    let ops = CpuBackendOps::new();
+    let tok = DispatchFailureCell::new();
+    let (n, tl, c, v, o) = (5usize, 9usize, 4usize, 6usize, 7usize);
+    let ids: Vec<f32> = (0..n * tl).map(|i| ((i * 5 + 1) % v) as f32).collect();
+    let table = vals(v * c, 3);
+    // x [N,C,T] を gather で作る（A 側の入力）。
+    let mut xd = vec![0.0f32; n * c * tl];
+    for ni in 0..n {
+        for ti in 0..tl {
+            for ci in 0..c {
+                xd[(ni * c + ci) * tl + ti] = table[ids[ni * tl + ti] as usize * c + ci];
+            }
+        }
+    }
+    let xb = up(&ops, xd, &[n, c, tl]);
+    let ids_b = up(&ops, ids, &[n, tl]);
+    let table_b = up(&ops, table, &[v, c]);
+    let need = ConvPoolNeed {
+        dx: true,
+        dw: true,
+        db: true,
+    };
+
+    for (ks, pads) in [
+        (vec![3usize], vec![0usize]),
+        (vec![3, 5], vec![1, 0]),
+        (vec![3, 5, 3], vec![0, 1, 1]),
+    ] {
+        let nb = ks.len();
+        let shapes: Vec<(usize, usize)> = ks
+            .iter()
+            .zip(&pads)
+            .map(|(&k, &p)| (o, tl + 2 * p + 1 - k))
+            .collect();
+        let layout = multi_forward_layout(n, &shapes).unwrap();
+        let ws: Vec<DeviceBuffer<f32>> = ks
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| up(&ops, vals(o * c * k, i), &[o, c, k]))
+            .collect();
+        let bs: Vec<DeviceBuffer<f32>> = (0..nb).map(|i| up(&ops, grid(o, i), &[o])).collect();
+        let ms: Vec<DeviceBuffer<f32>> = shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, to))| {
+                let m: Vec<f32> = (0..n * to)
+                    .map(|j| if (j + i) % 4 == 0 { -1e9 } else { 0.0 })
+                    .collect();
+                up(&ops, m, &[n, 1, to])
+            })
+            .collect();
+        let bargs: Vec<ConvPoolBranchDeviceArgs<'_>> = (0..nb)
+            .map(|i| ConvPoolBranchDeviceArgs {
+                w: view(&ws[i]),
+                b: Some(view(&bs[i])),
+                mask: view(&ms[i]),
+                padding: pads[i],
+            })
+            .collect();
+        let mut p3 = up(&ops, vec![123.5; layout.pooled_len], &[layout.pooled_len]);
+        let mut info = up(&ops, vec![123.5; layout.info_len], &[layout.info_len]);
+        let mut bits = up(&ops, vec![123.5; layout.bits_len], &[layout.bits_len]);
+        ops.embed_conv_pool_multi_forward_tracked(
+            EmbedConvPoolMultiForwardArgs {
+                ids: view(&ids_b),
+                table: view(&table_b),
+                branches: &bargs,
+            },
+            &mut p3,
+            &mut info,
+            &mut bits,
+            &tok,
+        )
+        .unwrap();
+        let (p3h, ih, bh) = (host(&ops, &p3), host(&ops, &info), host(&ops, &bits));
+        let plane = layout.pooled_len;
+        let mut args_i32: Vec<Vec<i32>> = Vec::new();
+        for (i, bl) in layout.branches.iter().enumerate() {
+            let mut pooled = up(&ops, vec![0.0; n * o], &[n, o]);
+            let mut arg = up(&ops, vec![0.0; n * o], &[n, o]);
+            ops.conv1d_relu_add_max_forward_tracked(
+                ConvPoolForwardDeviceArgs {
+                    x: view(&xb),
+                    w: view(&ws[i]),
+                    b: Some(view(&bs[i])),
+                    mask: view(&ms[i]),
+                    padding: pads[i],
+                },
+                &mut pooled,
+                &mut arg,
+                &tok,
+            )
+            .unwrap();
+            let (ph, ah) = (host(&ops, &pooled), host(&ops, &arg));
+            for ni in 0..n {
+                for co in 0..o {
+                    let d = ni * layout.sum_o + bl.col_off + co;
+                    assert_eq!(p3h[d].to_bits(), ph[ni * o + co].to_bits(), "pooled");
+                    assert_eq!(ih[d].to_bits(), ah[ni * o + co].to_bits(), "arg");
+                    let valid = (ah[ni * o + co].to_bits() as i32 >= 0) as u32;
+                    assert_eq!(ih[2 * plane + d].to_bits(), valid, "valid");
+                    // 一致数は 1 以上（arg 有効なら arg の位置は一致する）。
+                    if valid == 1 {
+                        assert!(ih[plane + d].to_bits() >= 1, "count");
+                    }
+                }
+            }
+            args_i32.push(ah.iter().map(|f| f.to_bits() as i32).collect());
+        }
+        // bits は arg から決まる。
+        let mut want = vec![0u32; layout.bits_len];
+        for (bl, a) in layout.branches.iter().zip(&args_i32) {
+            let w = fandhe_ai_tensor_core::replay_ref::multi_forward_bits_ref(a, n, bl).unwrap();
+            want[bl.bits_off..bl.bits_off + w.len()].copy_from_slice(&w);
+        }
+        for (g, w) in bh.iter().zip(&want) {
+            assert_eq!(g.to_bits(), *w, "bits");
+        }
+
+        // 逆伝播。dW・db の offset は枝ごとに詰める。
+        let gs: Vec<DeviceBuffer<f32>> = (0..nb)
+            .map(|i| up(&ops, vals(n * o, 7 + i), &[n, o]))
+            .collect();
+        let mut off = 1usize;
+        let mut offs = Vec::new();
+        for &k in &ks {
+            offs.push((off, off + o * c * k));
+            off += o * c * k + o;
+        }
+        let grad_len = off + 2;
+        let mut grad = up(&ops, vec![123.5; grad_len], &[grad_len]);
+        let dx_len = n * tl * c;
+        let mut dx = up(&ops, vec![123.5; dx_len + 1], &[dx_len + 1]);
+        let bw: Vec<ConvPoolBranchBackwardArgs<'_>> = (0..nb)
+            .map(|i| ConvPoolBranchBackwardArgs {
+                w: view(&ws[i]),
+                g: view(&gs[i]),
+                padding: pads[i],
+                need,
+                dw_offset: Some(offs[i].0),
+                db_offset: Some(offs[i].1),
+            })
+            .collect();
+        let merge: Vec<usize> = (0..nb).rev().collect();
+        ops.conv_pool_multi_backward_tracked(
+            ConvPoolMultiBackwardArgs {
+                ids: view(&ids_b),
+                table: view(&table_b),
+                info: view(&info),
+                bits: view(&bits),
+                branches: &bw,
+                merge_order: &merge,
+            },
+            &mut grad,
+            (&mut dx, 1),
+            &tok,
+        )
+        .unwrap();
+        let gh = host(&ops, &grad);
+        let mut acc: Option<Vec<f32>> = None;
+        for &i in &merge {
+            let (dw_len, k) = (o * c * ks[i], ks[i]);
+            let _ = k;
+            let arg_b = up(
+                &ops,
+                args_i32[i]
+                    .iter()
+                    .map(|&a| f32::from_bits(a as u32))
+                    .collect(),
+                &[n, o],
+            );
+            let hits = dx_hits_from_arg(&args_i32[i], n, o, layout.branches[i].t_out).unwrap();
+            let mut g1 = up(&ops, vec![123.5; dw_len + o], &[dw_len + o]);
+            let mut dx1 = up(&ops, vec![123.5; n * c * tl], &[n * c * tl]);
+            ops.conv1d_relu_add_max_backward_tracked(
+                ConvPoolBackwardDeviceArgs {
+                    x: view(&xb),
+                    w: view(&ws[i]),
+                    arg: view(&arg_b),
+                    g: view(&gs[i]),
+                    padding: pads[i],
+                    need,
+                    dw_offset: Some(0),
+                    db_offset: Some(dw_len),
+                    dx_hits: Some(hits.view()),
+                },
+                &mut g1,
+                Some((&mut dx1, 0)),
+                &tok,
+            )
+            .unwrap();
+            let g1h = host(&ops, &g1);
+            same_bits(&gh[offs[i].0..offs[i].0 + dw_len], &g1h[..dw_len], "dw");
+            same_bits(&gh[offs[i].1..offs[i].1 + o], &g1h[dw_len..], "db");
+            let d = host(&ops, &dx1);
+            acc = Some(match acc {
+                None => d,
+                Some(a) => a.iter().zip(&d).map(|(x, y)| x + y).collect(),
+            });
+        }
+        let mut want_dx = vec![0.0f32; dx_len];
+        transpose_copy_ref(&acc.unwrap(), [n, c, tl], &mut want_dx, 0).unwrap();
+        let dxh = host(&ops, &dx);
+        same_bits(&dxh[1..], &want_dx, "dx");
+        assert_eq!(dxh[0], 123.5);
+        assert_eq!(gh[0], 123.5);
+        assert_eq!(gh[grad_len - 1], 123.5);
+    }
+    assert!(!tok.is_set());
+}
+
+#[test]
+fn multi_parts_reject_invalid_inputs_without_writing() {
+    use fandhe_ai_tensor_core::replay_parts::{
+        ConvPoolBranchBackwardArgs, ConvPoolBranchDeviceArgs, ConvPoolMultiBackwardArgs,
+        EmbedConvPoolMultiForwardArgs, multi_forward_layout,
+    };
+    let ops = CpuBackendOps::new();
+    let tok = DispatchFailureCell::new();
+    let (n, tl, c, v, o, k) = (3usize, 6usize, 2usize, 4usize, 3usize, 3usize);
+    let to = tl - k + 1;
+    let ids_ok: Vec<f32> = (0..n * tl).map(|i| (i % v) as f32).collect();
+    let table = up(&ops, grid(v * c, 1), &[v, c]);
+    let w = up(&ops, grid(o * c * k, 2), &[o, c, k]);
+    let b = up(&ops, grid(o, 3), &[o]);
+    let m = up(&ops, vec![0.0; n * to], &[n, 1, to]);
+    let layout = multi_forward_layout(n, &[(o, to)]).unwrap();
+    let br = ConvPoolBranchDeviceArgs {
+        w: view(&w),
+        b: Some(view(&b)),
+        mask: view(&m),
+        padding: 0,
+    };
+    let run = |ids: Vec<f32>, nb: usize| {
+        let ids_b = up(&ops, ids, &[n, tl]);
+        let mut p3 = up(&ops, vec![123.5; layout.pooled_len], &[layout.pooled_len]);
+        let mut info = up(&ops, vec![123.5; layout.info_len], &[layout.info_len]);
+        let mut bits = up(&ops, vec![123.5; layout.bits_len], &[layout.bits_len]);
+        let brs = vec![br; nb];
+        let r = ops.embed_conv_pool_multi_forward_tracked(
+            EmbedConvPoolMultiForwardArgs {
+                ids: view(&ids_b),
+                table: view(&table),
+                branches: &brs,
+            },
+            &mut p3,
+            &mut info,
+            &mut bits,
+            &tok,
+        );
+        let untouched = [&p3, &info, &bits]
+            .iter()
+            .all(|b| host(&ops, b).iter().all(|&x| x == 123.5));
+        (r, untouched)
+    };
+    assert!(run(ids_ok.clone(), 1).0.is_ok());
+    for bad in [-1.0f32, 0.5, f32::NAN, v as f32, f32::INFINITY] {
+        let mut ids = ids_ok.clone();
+        ids[2] = bad;
+        let (r, untouched) = run(ids, 1);
+        assert!(r.is_err() && untouched, "id {bad}");
+    }
+    let (r, untouched) = run(ids_ok.clone(), 0);
+    assert!(r.is_err() && untouched);
+    let (r, untouched) = run(ids_ok.clone(), 4);
+    assert!(r.is_err() && untouched);
+
+    // 逆伝播: need.dx = false・置換でない merge_order・重なる dW／db。
+    let ids_b = up(&ops, ids_ok, &[n, tl]);
+    let (mut p3, mut info, mut bits) = (
+        up(&ops, vec![0.0; layout.pooled_len], &[layout.pooled_len]),
+        up(&ops, vec![0.0; layout.info_len], &[layout.info_len]),
+        up(&ops, vec![0.0; layout.bits_len], &[layout.bits_len]),
+    );
+    ops.embed_conv_pool_multi_forward_tracked(
+        EmbedConvPoolMultiForwardArgs {
+            ids: view(&ids_b),
+            table: view(&table),
+            branches: &[br],
+        },
+        &mut p3,
+        &mut info,
+        &mut bits,
+        &tok,
+    )
+    .unwrap();
+    let g = up(&ops, grid(n * o, 4), &[n, o]);
+    let full = ConvPoolNeed {
+        dx: true,
+        dw: true,
+        db: true,
+    };
+    let dw_len = o * c * k;
+    let back = |need: ConvPoolNeed, dw: Option<usize>, db: Option<usize>, merge: &[usize]| {
+        let mut grad = up(&ops, vec![123.5; dw_len + o], &[dw_len + o]);
+        let mut dx = up(&ops, vec![123.5; n * tl * c], &[n * tl * c]);
+        let bw = [ConvPoolBranchBackwardArgs {
+            w: view(&w),
+            g: view(&g),
+            padding: 0,
+            need,
+            dw_offset: dw,
+            db_offset: db,
+        }];
+        let r = ops.conv_pool_multi_backward_tracked(
+            ConvPoolMultiBackwardArgs {
+                ids: view(&ids_b),
+                table: view(&table),
+                info: view(&info),
+                bits: view(&bits),
+                branches: &bw,
+                merge_order: merge,
+            },
+            &mut grad,
+            (&mut dx, 0),
+            &tok,
+        );
+        let untouched = host(&ops, &grad).iter().all(|&x| x == 123.5)
+            && host(&ops, &dx).iter().all(|&x| x == 123.5);
+        (r, untouched)
+    };
+    assert!(back(full, Some(0), Some(dw_len), &[0]).0.is_ok());
+    let no_dx = ConvPoolNeed { dx: false, ..full };
+    let (r, u) = back(no_dx, Some(0), Some(dw_len), &[0]);
+    assert!(r.is_err() && u);
+    let (r, u) = back(full, Some(0), Some(dw_len), &[1]);
+    assert!(r.is_err() && u);
+    let (r, u) = back(full, Some(0), Some(dw_len), &[0, 0]);
+    assert!(r.is_err() && u);
+    let (r, u) = back(full, Some(0), Some(dw_len - 1), &[0]);
+    assert!(r.is_err() && u);
+    let (r, u) = back(full, Some(1), Some(dw_len), &[0]);
+    assert!(r.is_err() && u);
+    // bits が arg と食い違うと拒否する。
+    let mut bad_bits = host(&ops, &bits);
+    bad_bits[0] = f32::from_bits(bad_bits[0].to_bits() ^ 1);
+    let bits2 = up(&ops, bad_bits, &[layout.bits_len]);
+    let mut grad = up(&ops, vec![123.5; dw_len + o], &[dw_len + o]);
+    let mut dx = up(&ops, vec![123.5; n * tl * c], &[n * tl * c]);
+    let bw = [ConvPoolBranchBackwardArgs {
+        w: view(&w),
+        g: view(&g),
+        padding: 0,
+        need: full,
+        dw_offset: Some(0),
+        db_offset: Some(dw_len),
+    }];
+    let r = ops.conv_pool_multi_backward_tracked(
+        ConvPoolMultiBackwardArgs {
+            ids: view(&ids_b),
+            table: view(&table),
+            info: view(&info),
+            bits: view(&bits2),
+            branches: &bw,
+            merge_order: &[0],
+        },
+        &mut grad,
+        (&mut dx, 0),
+        &tok,
+    );
+    assert!(r.is_err());
+    assert!(host(&ops, &grad).iter().all(|&x| x == 123.5));
+}
