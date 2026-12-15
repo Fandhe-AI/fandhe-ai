@@ -88,15 +88,16 @@ fn buf_id(b: &MetalBuffer) -> usize {
     std::ptr::from_ref(b.raw()).cast::<()>() as usize
 }
 
-/// 入力 view の実体と、論理形ぶんの要素数。
+/// 入力 view（device 一致と論理要素数だけ確認済み。実体バッファは計画の検査後に [`InView::resolve`] で取る）。
 struct InView<'a> {
-    buf: &'a MetalBuffer,
+    handle: &'a MetalBufferHandle,
     offset: usize,
     numel: usize,
+    what: &'static str,
 }
 
-fn in_view<'a>(v: &DeviceBufferView<'a>, what: &str) -> Result<InView<'a>, BackendError> {
-    let h = metal_handle(v.buffer(), what)?;
+fn in_view<'a>(v: &DeviceBufferView<'a>, what: &'static str) -> Result<InView<'a>, BackendError> {
+    let handle = metal_handle(v.buffer(), what)?;
     let numel = v
         .shape()
         .iter()
@@ -105,26 +106,45 @@ fn in_view<'a>(v: &DeviceBufferView<'a>, what: &str) -> Result<InView<'a>, Backe
             ShapeError::ElementCountOverflow,
         ))?;
     Ok(InView {
-        buf: raw_of(h, what)?,
+        handle,
         offset: v.offset(),
         numel,
+        what,
     })
 }
 
+/// 解決済みの入力（実体バッファ付き）。
+struct ResolvedIn<'a> {
+    buf: &'a MetalBuffer,
+    offset: usize,
+    numel: usize,
+}
+
+impl<'a> InView<'a> {
+    fn resolve(&self) -> Result<ResolvedIn<'a>, BackendError> {
+        Ok(ResolvedIn {
+            buf: raw_of(self.handle, self.what)?,
+            offset: self.offset,
+            numel: self.numel,
+        })
+    }
+}
+
 /// 出力の実体。`required` 以上の長さ（論理長と実体長の小さい方）を要求する。
+/// 実体が無い（0 要素で未割当）ときの長さは 0 とみなし、不足は実体の取り出しより先に `InvalidArgument` にする。
 fn out_view<'a>(
     out: &'a DeviceBuffer<f32>,
     required: usize,
     what: &str,
 ) -> Result<&'a MetalBuffer, BackendError> {
     let h = metal_handle(out, what)?;
-    let buf = raw_of(h, what)?;
-    if out.numel().min(buf.len()) < required {
+    let real_len = h.buffer.as_ref().map_or(0, MetalBuffer::len);
+    if out.numel().min(real_len) < required {
         return Err(BackendError::InvalidArgument(format!(
             "{what}: buffer shorter than the required {required} elements"
         )));
     }
-    Ok(buf)
+    raw_of(h, what)
 }
 
 /// 3 枝融合順伝播の本体。
@@ -151,6 +171,7 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
 
     let ctx = context_cache::cached_context().map_err(map_metal_error)?;
     let k = context_cache::cached_replay_c3_fused(&ctx).map_err(launch_err)?;
+    // 計画（形・u32 の収まり・装置の判定）は実体バッファの取り出しより前に行う。
     let shapes: Vec<BranchShape<'_>> = args
         .branches
         .iter()
@@ -164,6 +185,20 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
     let plan: MultiPlan =
         plan_multi_forward(args.ids.shape(), args.table.shape(), &shapes, k.gate(&ctx))?;
     let l = &plan.layout;
+
+    // 形の検査を通ってから実体バッファを取り出す（0 要素で未割当の入力は ShapeMismatch 等が先に返る）。
+    let ids = ids.resolve()?;
+    let table = table.resolve()?;
+    let branch_views = branch_views
+        .iter()
+        .map(|(w, b, m)| {
+            Ok((
+                w.resolve()?,
+                b.as_ref().map(InView::resolve).transpose()?,
+                m.resolve()?,
+            ))
+        })
+        .collect::<Result<Vec<_>, BackendError>>()?;
 
     let pooled_buf = out_view(pooled3, l.pooled_len, "pooled3")?;
     let info_buf = out_view(info, l.info_len, "info")?;
@@ -276,7 +311,7 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
     .map_err(launch_err)
 }
 
-fn input_arg<'a>(v: &InView<'a>, index: usize) -> BufferArg<'a> {
+fn input_arg<'a>(v: &ResolvedIn<'a>, index: usize) -> BufferArg<'a> {
     BufferArg {
         buf: v.buf,
         offset_elems: v.offset,

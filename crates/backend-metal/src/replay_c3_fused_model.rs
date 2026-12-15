@@ -49,6 +49,8 @@ pub(crate) struct MultiPlan {
     pub table_len: usize,
     pub branches: Vec<BranchPlan>,
     pub layout: MultiForwardLayout,
+    params: Vec<u32>,
+    args: [u32; 12],
 }
 
 impl MultiPlan {
@@ -57,50 +59,40 @@ impl MultiPlan {
         (self.layout.total_blocks, self.n)
     }
 
-    /// 枝ごとの表（`PARAM_STRIDE` 個ずつ）。各値は [`plan_multi_forward`] が u32 に収まることを確認済み。
+    /// 枝ごとの表（`PARAM_STRIDE` 個ずつ）。[`plan_multi_forward`] が全値の u32 収まりを検査して作った値で、クランプはしない。
     pub(crate) fn params_u32(&self) -> Vec<u32> {
-        let u = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
-        let mut out = Vec::with_capacity(self.branches.len() * PARAM_STRIDE);
-        for b in &self.branches {
-            let f = &b.fused;
-            out.extend_from_slice(&[
-                u(f.o),
-                u(f.k),
-                u(f.pad),
-                u(f.t_out),
-                u(f.mask_o),
-                u32::from(f.has_bias),
-                u(f.w_len),
-                u(f.mask_len),
-                u(b.block_start),
-                u(b.col_off),
-                u(b.bits_off),
-                u(b.words_per_row),
-                if f.has_bias { u(f.o) } else { 0 },
-            ]);
-        }
-        out
+        self.params.clone()
     }
 
     /// シェーダの `constant uint&`（index 16 から連番）。順序は宣言と一致させる:
     /// `n, c, t, vocab, sum_o, nb, ids_len, table_len, pooled_len, info_len, bits_len, params_len`。
     pub(crate) fn u32_args(&self) -> [u32; 12] {
-        let u = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
-        [
-            u(self.n),
-            u(self.c),
-            u(self.t),
-            u(self.vocab),
-            u(self.layout.sum_o),
-            u(self.branches.len()),
-            u(self.ids_len),
-            u(self.table_len),
-            u(self.layout.pooled_len),
-            u(self.layout.info_len),
-            u(self.layout.bits_len),
-            u(self.branches.len() * PARAM_STRIDE),
-        ]
+        self.args
     }
+}
+
+/// 枝ごとの表を `usize` で並べる（順序は `PARAM_STRIDE` の doc と一致）。
+fn branch_params(plans: &[BranchPlan]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(plans.len() * PARAM_STRIDE);
+    for b in plans {
+        let f = &b.fused;
+        out.extend_from_slice(&[
+            f.o,
+            f.k,
+            f.pad,
+            f.t_out,
+            f.mask_o,
+            usize::from(f.has_bias),
+            f.w_len,
+            f.mask_len,
+            b.block_start,
+            b.col_off,
+            b.bits_off,
+            b.words_per_row,
+            if f.has_bias { f.o } else { 0 },
+        ]);
+    }
+    out
 }
 
 fn shape_err(e: ShapeError) -> BackendError {
@@ -121,7 +113,7 @@ fn rank2(shape: &[usize]) -> Result<(usize, usize), BackendError> {
     }
 }
 
-/// 形・切り替え・装置を検査して起動計画を返す（確保・シェーダのコンパイルより前に呼ぶ）。
+/// 形・切り替え・装置を検査して起動計画を返す（バッファの確保・実体の取り出しより前に呼ぶ。ゲート判定にパイプラインを使うため、コンパイル済みの核の後でよい）。
 /// - `ids`: `[N, T]`、`table`: `[V, C]`、各枝は `plan_fused_forward` の入力（`x` は `[N, C, T]`）
 /// - `ShapeMismatch`: rank・C・b・mask の不整合（`plan_fused_forward` の判定を含む）
 /// - `Unsupported`: 枝の数が 1〜3 でない、`V == 0`、u32 に収まらない大きさ、`plan_fused_forward` の不適格
@@ -161,27 +153,31 @@ pub(crate) fn plan_multi_forward(
             words_per_row: l.words_per_row,
         })
         .collect();
-    let u32_max = u32::MAX as usize;
-    let params_len = plans.len() * PARAM_STRIDE;
-    if [
+    let too_big = || unsupported("u32 添字に収まらない大きさ");
+    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| too_big());
+    let params = branch_params(&plans)
+        .into_iter()
+        .map(to_u32)
+        .collect::<Result<Vec<u32>, _>>()?;
+    let args = [
         n,
         c,
         t,
         vocab,
+        layout.sum_o,
+        plans.len(),
         ids_len,
         table_len,
-        layout.sum_o,
         layout.pooled_len,
         layout.info_len,
         layout.bits_len,
-        layout.total_blocks,
-        params_len,
-    ]
-    .iter()
-    .any(|&v| v > u32_max)
-    {
-        return Err(unsupported("u32 添字に収まらない大きさ"));
+        params.len(),
+    ];
+    let mut args_u32 = [0u32; 12];
+    for (d, v) in args_u32.iter_mut().zip(args) {
+        *d = to_u32(v)?;
     }
+    to_u32(layout.total_blocks)?;
     Ok(MultiPlan {
         n,
         c,
@@ -191,6 +187,8 @@ pub(crate) fn plan_multi_forward(
         table_len,
         branches: plans,
         layout,
+        params,
+        args: args_u32,
     })
 }
 
@@ -703,6 +701,30 @@ mod tests {
         ));
         // u32 超過（ids の要素数）
         assert!(plan_multi_forward(&[2, usize::MAX], &[10, 64], &[br], OK_GATE).is_err());
+    }
+
+    #[test]
+    fn branch_params_cover_param_stride() {
+        let specs = [sp(72, 3, 1, true, false), sp(8, 5, 2, false, true)];
+        let p = plan_of(4, 8, 20, 11, &specs);
+        assert_eq!(branch_params(&p.branches).len(), 2 * PARAM_STRIDE);
+        assert_eq!(p.params_u32().len(), 2 * PARAM_STRIDE);
+    }
+
+    #[test]
+    fn branch_values_beyond_u32_are_unsupported() {
+        // 枝ごとの w_len（o*c*k）だけが 2^32 を超える形（n・c・t・全体の長さは収まる）。
+        let (n, c, t, v) = (1usize, 1 << 16, 8usize, 2usize);
+        let w = [1 << 15, c, 8];
+        let mask = [n, 1, t + 1 - 8];
+        let b = BranchShape {
+            w: &w,
+            b: None,
+            mask: &mask,
+            padding: 0,
+        };
+        let r = plan_multi_forward(&[n, t], &[v, c], &[b], OK_GATE);
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
     }
 
     #[test]
