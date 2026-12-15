@@ -1284,7 +1284,7 @@ impl DeviceParamStore {
                 let b_view = DeviceBufferView::new(b_buf, 0, shape).map_err(|e| (e, written))?;
                 let rm = DeviceMatrixLayout::RowMajor;
                 let merged = ops
-                    .residual_add_device_tracked(a_view, rm, b_view, rm, token)
+                    .residual_merge_add_device_tracked(a_view, rm, b_view, rm, token)
                     .map_err(|e| match e {
                         BackendError::Unsupported(msg) if written => {
                             BackendError::KernelLaunchFailed(format!(
@@ -1354,6 +1354,7 @@ mod tests {
         calls: Mutex<Vec<String>>,
         gemm_dw: AtomicUsize,
         res: AtomicUsize,
+        merge_calls: AtomicUsize,
         /// `prepare_multihead_attention_device` の呼び出し（入力 shape・head 数・記録時点の forward 回数）。
         prepares: Mutex<Vec<(Vec<usize>, usize, usize)>>,
     }
@@ -1511,6 +1512,17 @@ mod tests {
                 return Err(BackendError::Unsupported("mock residual".into()));
             }
             Ok(buf(a.shape(), 0.5))
+        }
+        fn residual_merge_add_device_tracked(
+            &self,
+            a: DeviceBufferView<'_>,
+            a_layout: DeviceMatrixLayout,
+            b: DeviceBufferView<'_>,
+            b_layout: DeviceMatrixLayout,
+            token: &DispatchFailureCell,
+        ) -> Result<DeviceBuffer<f32>, BackendError> {
+            self.c.merge_calls.fetch_add(1, Ordering::SeqCst);
+            self.residual_add_device_tracked(a, a_layout, b, b_layout, token)
         }
         fn embedding_forward_device_tracked(
             &self,
@@ -2666,6 +2678,14 @@ mod tests {
         assert_eq!(count(&c.bwd) + count(&c.sgd), 0);
         assert_eq!(store.step_count, 0);
         assert!(!store.train_chain_grad_fresh);
+    }
+
+    /// 勾配合流は forward 用ではなく合流用フック（`residual_merge_add_device_tracked`）を 1 回呼ぶ（TEL 1 層）。
+    #[test]
+    fn gradient_merge_uses_merge_hook() {
+        let (_store, c, r) = tel_run(Fault::None);
+        r.unwrap();
+        assert_eq!(c.merge_calls.load(Ordering::SeqCst), 1);
     }
 
     /// 合流の残差が `Unsupported`（勾配書き込み後。forward 2 回の次の 3 回目）は `KernelLaunchFailed` へ変換し poison する。

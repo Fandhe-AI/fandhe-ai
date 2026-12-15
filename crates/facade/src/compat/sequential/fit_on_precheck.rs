@@ -885,8 +885,9 @@ pub(in crate::compat) const METAL_LN_MAX_HIDDEN: usize = 1 << 24;
 /// Metal の能力表（#4521）。`Device::Metal` は macOS でしか存在しないため、表を Linux CI でも
 /// 検査できるよう cfg を外した関数に切り出す（非テストの Linux ビルドでは dead_code を避けて除外）。
 /// 段階 2・3 の層（Conv2d・MaxPool2d・Flatten・LayerNorm・Embedding・MHA）は #4520 の Mac 実測で
-/// 同一デバイスの Tape と bit 一致したため開く。`transformer_encoder`・`mean` は Metal に部品
-/// （`residual_add_device_tracked`・`mean_seq_*`）がなく false のまま。活性化は #4606 で Sigmoid・Gelu
+/// 同一デバイスの Tape と bit 一致したため開く。`mean` は Metal に部品
+/// （`mean_seq_*`）がなく false のまま。`transformer_encoder` は残差部品が #5206 で入ったが、TEL の bit 一致の
+/// 実測を経ていないため false のまま。活性化は #4606 で Sigmoid・Gelu
 /// だけ開け（`resident_activations`）、Tanh は所有者決定（#4602）で拒否のまま（`resident_tanh = false`）。
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::compat) fn metal_fit_caps() -> DeviceFitCaps {

@@ -1759,7 +1759,7 @@ impl ReplayRunner {
                     let mut acc = {
                         let a = view(bufs.slot(first)?, 0, &merge_shape)?;
                         let s1 = view(bufs.slot(slots[second_i].dx)?, 0, &merge_shape)?;
-                        ops.residual_add_device_tracked(
+                        ops.residual_merge_add_device_tracked(
                             a,
                             DeviceMatrixLayout::RowMajor,
                             s1,
@@ -1770,7 +1770,7 @@ impl ReplayRunner {
                     for &i in tail {
                         let s = view(bufs.slot(slots[i].dx)?, 0, &merge_shape)?;
                         let a = view(&acc, 0, &merge_shape)?;
-                        acc = ops.residual_add_device_tracked(
+                        acc = ops.residual_merge_add_device_tracked(
                             a,
                             DeviceMatrixLayout::RowMajor,
                             s,

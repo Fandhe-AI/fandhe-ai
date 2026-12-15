@@ -1189,7 +1189,7 @@ fn ln_handle_of<'a>(v: &DeviceBufferView<'a>) -> Result<&'a MetalBufferHandle, B
 /// 受け取れるため、バッファ確保用の `MetalContext` とカーネルディスパッチ（`sgd.rs::MetalSgd::run` 等）が使う
 /// `MetalContext` を同一インスタンスに揃える（同 §3.3d「`XMemory` が持つ stream/context は必ず既存 `context_cache` 経由で
 /// 取得〈独自初期化禁止〉」）。`MetalMemory::new`（所有権を要求する既存の公開シグネチャ）は crates.io 公開済み API のため変更しない。
-fn static_metal_memory() -> Result<&'static MetalMemory, BackendError> {
+pub(crate) fn static_metal_memory() -> Result<&'static MetalMemory, BackendError> {
     use std::sync::{Mutex, OnceLock};
 
     static CACHE: OnceLock<Mutex<Option<&'static MetalMemory>>> = OnceLock::new();
@@ -5793,6 +5793,33 @@ impl BackendOps for MetalBackendOps {
         crate::replay_c3_fused::embed_conv_pool_multi_forward_tracked_impl(
             args, pooled3, info, bits, token,
         )
+    }
+
+    /// 待たない残差加算（forward 用。#5206）。`BackendOps::add`（ネイティブ f32 加算）と bit 一致する。
+    /// `_into_tracked` は既定の `Unsupported` のまま置き、呼び出し側が確保版へ落ちる。
+    fn residual_add_device_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        a_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        b: DeviceBufferView<'_>,
+        b_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        crate::replay_residual_add::residual_add_tracked_impl(
+            false, a, a_layout, b, b_layout, token,
+        )
+    }
+
+    /// 待たない残差加算（勾配合流用。#5206）。eager の勾配合流（ホストの f32 加算）と bit 一致する。
+    fn residual_merge_add_device_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        a_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        b: DeviceBufferView<'_>,
+        b_layout: fandhe_ai_tensor_core::DeviceMatrixLayout,
+        token: &DispatchFailureCell,
+    ) -> Result<fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>, BackendError> {
+        crate::replay_residual_add::residual_add_tracked_impl(true, a, a_layout, b, b_layout, token)
     }
 
     fn conv_pool_multi_backward_tracked(

@@ -3189,7 +3189,9 @@ impl DeviceParamStore {
                     &mut |o| {
                         ops.residual_add_device_into_tracked(a_view, rm, b_view, b_layout, o, token)
                     },
-                    &mut || ops.residual_add_device_tracked(a_view, rm, b_view, b_layout, token),
+                    &mut || {
+                        ops.residual_merge_add_device_tracked(a_view, rm, b_view, b_layout, token)
+                    },
                 )
                 .map_err(|e| match e {
                     BackendError::Unsupported(msg) if written => {

@@ -1279,3 +1279,10 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
   テスト（`fit_on_adam_reason_tests_4659.rs`）に期待表を直書きして固定する。
 - 利用者向けの optimizer の文で `FitOnLayerPlan::summary()` を使わない（空の名前の原因）。`summary()` は Dense 経路の
   `check_chain_static` の理由文に残り、その「結線計画」は本件の対象外とする。
+
+## #5206 の実装結果（Metal の残差加算を forward 用と合流用に分ける。規範ではない）
+
+- **部品**: tensor-core に `BackendOps::residual_merge_add_device_tracked`（既定は `residual_add_device_tracked` への委譲）を足した。autodiff の勾配合流（`train_chain.rs` の `PART_RES_MERGE`・`replay/run.rs` の dX 合流）だけがこちらを呼ぶ。CPU・CUDA・ROCm は委譲のままで挙動は不変。
+- **Metal の数値方式**: forward 用（`residual_add_device_tracked`）は GPU のネイティブ f32 加算で `MetalBackendOps::add` と bit 一致する。合流用は binary64 へ広げて足し 1 回だけ f32 へ丸める soft-f64（`ebc_f64_*` を共有）で、eager の勾配合流（ホストの f32 加算）と bit 一致する。両者は非正規化数で異なるため部品を分けた。いずれも encode-only の確保版だけで、`_into_tracked` は既定の `Unsupported` のまま（呼び出し側が確保版へ落ちる）。
+- **TEL は閉じたまま**: `metal_fit_caps().transformer_encoder` は false を維持する。TEL の Metal 学習が Tape と bit 一致することは実測していないため。`mean` も部品なしで false。
+- **検証**: `replay_residual_add_real_device_tests_5206.rs`（`#[ignore]`・Mac 実機）が、合流用のホスト・CPU 一致、forward 用の `BackendOps::add` 一致（非正規化数を含む）、契約エラー時に encode しないことを固定する。実機の実行は main セッションの担当。
