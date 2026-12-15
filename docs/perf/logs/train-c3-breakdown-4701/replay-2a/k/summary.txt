@@ -1,0 +1,3 @@
+replay_c3_metal rc=0
+verify-replay-cpu rc=0 pass=true
+verify-replay-metal rc=0 pass=true
