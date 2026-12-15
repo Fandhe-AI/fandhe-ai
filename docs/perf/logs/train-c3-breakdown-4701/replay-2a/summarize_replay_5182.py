@@ -86,7 +86,12 @@ def summarize(run):
     for i in range(n):
         for p in range(k):
             j = i * k + p
-            prev = tail[j - 1] if j > 0 else cbs[len(cbs) - k * n - 1]
+            if j > 0:
+                prev = tail[j - 1]
+            elif len(cbs) > k * n:
+                prev = cbs[len(cbs) - k * n - 1]
+            else:
+                continue
             gaps.append((p, (tail[j][2] - (prev[2] + prev[3])) / 1000.0))
     gap_pos = [statistics.median([v for pp, v in gaps if pp == p]) for p in range(k)]
     return {"run": os.path.basename(run.rstrip("/")), "cb_total": len(cbs), "k": k, "n": n,
