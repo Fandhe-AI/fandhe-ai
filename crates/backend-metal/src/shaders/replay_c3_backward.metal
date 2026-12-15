@@ -119,6 +119,17 @@ kernel void conv_pool_multi_backward(
         return;
     }
 
+    // ids 全要素の検証は dW の要否・arg の値に依存させない（threadgroup 0 が分担して走査する）。
+    if (tg == 0u) {
+        for (ulong ii = (ulong)lid; ii < (ulong)ids_len; ii += (ulong)tgs) {
+            uint row_id = 0u;
+            bool oob = ii >= (ulong)ids_len;
+            if (!oob && !rc3_decode_id(ids[ii], vocab, row_id)) {
+                atomic_store_explicit(status, 1u, memory_order_relaxed);
+            }
+        }
+    }
+
     if (tg < sum_o) {
         uint br = nb;
         uint oi = 0u;
