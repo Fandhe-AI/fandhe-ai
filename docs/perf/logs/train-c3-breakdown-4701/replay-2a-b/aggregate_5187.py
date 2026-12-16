@@ -162,6 +162,10 @@ def main(root, sc):
                 bad.append("cb 数/step が run で異なる %s" % ncb)
             if len(set(losses)) != 1:
                 bad.append("loss_first が run で異なる %s" % sorted(set(losses)))
+        if bad or not rows:
+            # 不成立の経路は G を出さず、比・経路間差からも外す（PROCEDURE.txt §2）。
+            print("%s: G 不成立（推定で埋めない）" % path)
+        else:
             g = [r[0] for r in rows]
             w = [r[1] for r in rows]
             gmed[path] = statistics.median(g)
@@ -173,10 +177,11 @@ def main(root, sc):
             if "mlx-gpu-step" in med:
                 print("  G ÷ MLX GPU step = %.3f" % (gmed[path] / med["mlx-gpu-step"]))
         print("  trace の無効・不一致: %s" % (bad if bad else "なし"))
-    if "replaya" in gmed and "replayb" in gmed:
-        print("G(replaya) − G(replayb) = %.1f µs、G(replaya) − G(eager) = %.1f µs、G(replayb) − G(eager) = %.1f µs" % (
-            gmed["replaya"] - gmed["replayb"], gmed["replaya"] - gmed.get("eager", float("nan")),
-            gmed["replayb"] - gmed.get("eager", float("nan"))))
+    diffs = ["G(%s) − G(%s) = %.1f µs" % (x, y, gmed[x] - gmed[y])
+             for x, y in (("replaya", "replayb"), ("replaya", "eager"), ("replayb", "eager"))
+             if x in gmed and y in gmed]
+    if diffs:
+        print("、".join(diffs))
     return 0
 
 

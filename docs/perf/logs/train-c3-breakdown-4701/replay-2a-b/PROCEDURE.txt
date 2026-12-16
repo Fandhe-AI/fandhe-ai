@@ -68,7 +68,8 @@ commit するもの: steps/*.jsonl、driver.log、bin-sha256.txt、k/ の summar
 - 先行確認: replay_c3_metal は rc=0・ok 12 件（A・B 各 6 ケース。k/replay_c3_metal/ に 12 個の JSON）。`--verify-replay 60` は cpu・metal × a・b の 4 本とも rc=0・pass:true（不一致要素 0・再生 59 step。k/verify-replay-*.jsonl）。
 - hard 条件: 136／136 成立（aggregate.txt）。round は 5。
 - 事後ゲートで捨てて取り直した run: 0 件（step 時間・trace とも）。事前ゲートの発火 0 件。計測後に aggregate_5187.py で無効と判った trace: 0 件（取り直しなし）。中断なし。
-- 判定規則は上の本文から変えていない。集計スクリプトも計測後に変えていない。結果と表は docs/perf/train-c3-step-breakdown.md §36。
+- 判定規則は上の本文から変えていない。結果と表は docs/perf/train-c3-step-breakdown.md §36。
+- 集計スクリプトは計測後に 1 か所だけ直した。無効・不一致のある経路の G を「不成立」と表示し、比と経路間差から外すようにした（2. の規則に合わせた）。今回は無効な trace が 0 件でこの分岐に入らず、aggregate.txt は修正の前後で一致した。
 - 補正なしの対照は実施していない（3.）。
 - 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/・IPv4 の grep は、上の匿名化規則の文面 1 か所を除き 0 件。
 - 範囲外のまま: 採否と次の手（#5183）は所有者が決める。B の遅さの内訳（cb 内のカーネル別時間）は見ていない。
