@@ -44,6 +44,9 @@
 //! `--verify-replay N`（`--replay on` が必要・N は 2 以上）: N step、再生側と純 eager を同じシード・バッチで回し、
 //! loss・勾配・更新後 params・AdamW 状態を `to_bits` で比べる。集計行 `kind:"verify_replay"` の
 //! pass が偽（不一致・再生されない・待ちが 2 回でない・影の不一致など）なら非 0 で終わる。
+//!
+//! `--replay-lowering a|b`（既定 a。`--replay on` が必要・`--verify-replay` でも効く）: 再生計画の下ろし方。
+//! b のときだけ `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_lowering":"b"` を足す（a は出力不変）。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -56,7 +59,7 @@ use fandhe_ai::{Tape, Tensor, Var};
 use fandhe_ai_autodiff::backward_breakdown::BackwardPhase;
 use fandhe_ai_autodiff::conv_pool_fused::{__conv_pool_fused_stats_take, ConvPoolFusedStats};
 use fandhe_ai_autodiff::{
-    __RecordArgs, __RecordOutcome, __ReplayCounters, __ReplayMasks, __ReplayStep,
+    __RecordArgs, __RecordOutcome, __ReplayCounters, __ReplayLowering, __ReplayMasks, __ReplayStep,
     __ReplayStepInput, __ReplayTrainer,
 };
 use fandhe_ai_tensor_core::BackendOps;
@@ -578,6 +581,14 @@ struct Args {
     channels: usize,
     replay: bool,
     verify_replay: Option<usize>,
+    /// 明示されたときだけ `Some`（`--replay on` が必要）。
+    replay_lowering: Option<__ReplayLowering>,
+}
+
+impl Args {
+    fn lowering(&self) -> __ReplayLowering {
+        self.replay_lowering.unwrap_or(__ReplayLowering::A)
+    }
 }
 
 fn parse_args() -> Result<Args, Err> {
@@ -599,6 +610,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
         channels: DEFAULT_CH,
         replay: false,
         verify_replay: None,
+        replay_lowering: None,
     };
     while let Some(k) = it.next() {
         let v = it.next().ok_or("引数の値がない")?;
@@ -624,6 +636,13 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
                     "on" => true,
                     _ => return Err(format!("未知の --replay {v}（off|on）").into()),
                 }
+            }
+            "--replay-lowering" => {
+                a.replay_lowering = Some(match v.as_str() {
+                    "a" => __ReplayLowering::A,
+                    "b" => __ReplayLowering::B,
+                    _ => return Err(format!("未知の --replay-lowering {v}（a|b）").into()),
+                })
             }
             "--verify-replay" => {
                 let n: usize = v.parse()?;
@@ -663,6 +682,9 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
     }
     if a.verify_replay.is_some() && !a.replay {
         return Err("--verify-replay は --replay on と併用する".into());
+    }
+    if a.replay_lowering.is_some() && !a.replay {
+        return Err("--replay-lowering は --replay on と併用する".into());
     }
     if a.replay {
         if a.fused_pool != FusedPool::Public || a.mask_mode != MaskMode::Add {
@@ -1284,6 +1306,14 @@ fn run_verify(args: &Args, n: usize, mk_tape: &dyn Fn() -> Result<Tape, Err>) ->
     Ok(())
 }
 
+/// B の計画数の上限は A の既定（4）にそろえる。
+fn new_trainer(lowering: __ReplayLowering) -> Result<__ReplayTrainer, Err> {
+    match lowering {
+        __ReplayLowering::A => Ok(__ReplayTrainer::new()),
+        __ReplayLowering::B => Ok(__ReplayTrainer::with_lowering(4, lowering)?),
+    }
+}
+
 /// 再生の実行状態。`host_stale` は常駐状態が host の params より新しいとき真。
 struct ReplayRt {
     tr: __ReplayTrainer,
@@ -1390,6 +1420,7 @@ struct ReplayAgg {
     batches: Option<(usize, usize)>,
     records: BTreeMap<String, u64>,
     counters: __ReplayCounters,
+    lowering_b: bool,
 }
 
 fn widen(r: &mut Option<(usize, usize)>, v: usize) {
@@ -1428,6 +1459,14 @@ fn kv_json<K: std::fmt::Display>(it: impl Iterator<Item = (K, u64)>) -> String {
     format!("{{{}}}", p.join(","))
 }
 
+/// 下ろし方 b のときだけ足すキー（先頭にカンマ）。a は空文字で出力を変えない。
+fn lowering_json(l: __ReplayLowering) -> &'static str {
+    match l {
+        __ReplayLowering::A => "",
+        __ReplayLowering::B => ",\"replay_lowering\":\"b\"",
+    }
+}
+
 /// `step` 行へ足すキー（先頭にカンマ）。off（`None`）は空文字で出力を変えない。
 fn replay_json(a: Option<&ReplayAgg>) -> String {
     let Some(a) = a else {
@@ -1436,7 +1475,7 @@ fn replay_json(a: Option<&ReplayAgg>) -> String {
     let (w, b) = (a.waits.unwrap_or((0, 0)), a.batches.unwrap_or((0, 0)));
     let c = &a.counters;
     format!(
-        ",\"replay\":\"on\",\"replay_applied_steps\":{},\"replay_eager_steps\":{},\"replay_waits_per_step_min\":{},\"replay_waits_per_step_max\":{},\"replay_batches_per_step_min\":{},\"replay_batches_per_step_max\":{},\"replay_steps_diverged\":{},\"replay_plans\":{},\"replay_shadows_matched\":{},\"replay_shadows_mismatched\":{},\"replay_fallbacks\":{},\"replay_record\":{}",
+        ",\"replay\":\"on\",\"replay_applied_steps\":{},\"replay_eager_steps\":{},\"replay_waits_per_step_min\":{},\"replay_waits_per_step_max\":{},\"replay_batches_per_step_min\":{},\"replay_batches_per_step_max\":{},\"replay_steps_diverged\":{},\"replay_plans\":{},\"replay_shadows_matched\":{},\"replay_shadows_mismatched\":{},\"replay_fallbacks\":{},\"replay_record\":{}{}",
         a.applied,
         a.eager,
         w.0,
@@ -1449,6 +1488,11 @@ fn replay_json(a: Option<&ReplayAgg>) -> String {
         c.shadows_mismatched,
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         kv_json(a.records.iter().map(|(k, v)| (k.as_str(), *v))),
+        lowering_json(if a.lowering_b {
+            __ReplayLowering::B
+        } else {
+            __ReplayLowering::A
+        }),
     )
 }
 
@@ -1511,19 +1555,32 @@ impl ReplayVerifyReport {
     }
 }
 
+/// `--verify-replay` の実行条件。
+#[derive(Clone, Copy)]
+struct VerifyShape<'a> {
+    t: usize,
+    device: &'a str,
+    channels: usize,
+    lowering: __ReplayLowering,
+}
+
 /// N step、再生側と純 eager を同じシード・バッチで回して `to_bits` で照合し、JSONL を書く。
 /// 再生側は毎 step export → import して host の値を取り出す。
 fn run_verify_replay_core(
     mk_tape: &dyn Fn() -> Result<Tape, Err>,
     ops: Box<dyn BackendOps>,
     n: usize,
-    t: usize,
-    device: &str,
-    channels: usize,
+    shape: &VerifyShape<'_>,
     w: &mut dyn Write,
 ) -> Result<ReplayVerifyReport, Err> {
+    let VerifyShape {
+        t,
+        device,
+        channels,
+        lowering,
+    } = *shape;
     let mut rt = ReplayRt {
-        tr: __ReplayTrainer::new(),
+        tr: new_trainer(lowering)?,
         ops,
         host_stale: false,
     };
@@ -1682,7 +1739,7 @@ fn run_verify_replay_core(
     let c = &rep.counters;
     writeln!(
         w,
-        "{{\"kind\":\"verify_replay\",{head},\"steps\":{n},\"mismatch_elems\":{},\"replayed_steps\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"all_finite\":{},\"replay_steps_diverged\":{},\"replay_shadows_matched\":{},\"replay_shadows_mismatched\":{},\"replay_plans\":{},\"replay_fallbacks\":{},\"pass\":{}}}",
+        "{{\"kind\":\"verify_replay\",{head},\"steps\":{n},\"mismatch_elems\":{},\"replayed_steps\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"all_finite\":{},\"replay_steps_diverged\":{},\"replay_shadows_matched\":{},\"replay_shadows_mismatched\":{},\"replay_plans\":{},\"replay_fallbacks\":{},\"pass\":{}{}}}",
         rep.mismatches(),
         rep.steps
             .iter()
@@ -1697,6 +1754,7 @@ fn run_verify_replay_core(
         c.plans,
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         rep.pass(),
+        lowering_json(lowering),
     )?;
     w.flush()?;
     Ok(rep)
@@ -1718,9 +1776,12 @@ fn run_verify_replay(
         mk_tape,
         ops,
         n,
-        args.seq_len,
-        &args.device,
-        args.channels,
+        &VerifyShape {
+            t: args.seq_len,
+            device: &args.device,
+            channels: args.channels,
+            lowering: args.lowering(),
+        },
         &mut out,
     )?;
     drop(out);
@@ -1789,11 +1850,14 @@ fn run_train_core(
     let mut replay = if args.replay {
         Some((
             ReplayRt {
-                tr: __ReplayTrainer::new(),
+                tr: new_trainer(args.lowering())?,
                 ops: make_replay_ops(&args.device)?,
                 host_stale: false,
             },
-            ReplayAgg::default(),
+            ReplayAgg {
+                lowering_b: args.lowering() == __ReplayLowering::B,
+                ..ReplayAgg::default()
+            },
         ))
     } else {
         None
@@ -2334,6 +2398,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_args_validates_replay_lowering() {
+        assert_eq!(replay_args(&[]).lowering(), __ReplayLowering::A);
+        let b = replay_args(&["--replay-lowering", "b"]);
+        assert_eq!(b.lowering(), __ReplayLowering::B);
+        let a = replay_args(&["--replay-lowering", "a", "--verify-replay", "3"]);
+        assert_eq!(a.lowering(), __ReplayLowering::A);
+        assert_eq!(
+            replay_args(&["--verify-replay", "3", "--replay-lowering", "b"]).lowering(),
+            __ReplayLowering::B
+        );
+        for bad in [
+            &["--replay-lowering", "b", "--out", "x"][..],
+            &["--replay", "off", "--replay-lowering", "b", "--out", "x"],
+            &["--replay-lowering", "a", "--out", "x"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            args(&[
+                "--replay-lowering",
+                "c",
+                "--replay",
+                "on",
+                "--fused-pool",
+                "public",
+                "--out",
+                "x"
+            ])
+            .is_err()
+        );
+    }
+
     fn core_args(replay: bool) -> Args {
         let mut v = vec![
             "--fused-pool",
@@ -2387,13 +2484,70 @@ mod tests {
         let mk = cpu_tape();
         let mut buf = Vec::new();
         let ops = make_replay_ops("cpu").unwrap();
-        let rep = run_verify_replay_core(&mk, ops, 3, 13, "cpu", 16, &mut buf).unwrap();
+        let rep = run_verify_replay_core(&mk, ops, 3, &verify_shape(__ReplayLowering::A), &mut buf)
+            .unwrap();
         assert_eq!(rep.mismatches(), 0);
         assert!(rep.pass());
         let replayed = rep.steps.iter().filter(|s| s.path == ReplayPath::Replayed);
         assert_eq!(replayed.count(), 2);
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("\"kind\":\"verify_replay\"") && text.contains("\"pass\":true"));
+    }
+
+    fn verify_shape(lowering: __ReplayLowering) -> VerifyShape<'static> {
+        VerifyShape {
+            t: 13,
+            device: "cpu",
+            channels: 16,
+            lowering,
+        }
+    }
+
+    #[test]
+    fn verify_replay_lowering_b_bits_equal_cpu() {
+        let _g = lock();
+        let mk = cpu_tape();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (l, buf) in [(__ReplayLowering::A, &mut a), (__ReplayLowering::B, &mut b)] {
+            let ops = make_replay_ops("cpu").unwrap();
+            let rep = run_verify_replay_core(&mk, ops, 3, &verify_shape(l), buf).unwrap();
+            assert!(rep.pass() && rep.mismatches() == 0, "{l:?}");
+            // 部品数で下ろし方 B の計画が実際に使われたことを確かめる。
+            let k = KERNELS.len();
+            let parts = match l {
+                __ReplayLowering::A => (4 + 2 * k) + (4 + 2 * k + (k - 1)) + 5,
+                __ReplayLowering::B => 4 + (4 + k) + 5,
+            };
+            assert_eq!(rep.counters.parts_last_step, parts, "{l:?}");
+        }
+        let (a, b) = (String::from_utf8(a).unwrap(), String::from_utf8(b).unwrap());
+        assert!(!a.contains("replay_lowering"));
+        let key = "\"replay_lowering\":\"b\"";
+        let lines = |kind: &str| {
+            b.lines()
+                .filter(|l| l.contains(&format!("\"kind\":\"{kind}\"")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines("verify_replay").len(), 1);
+        assert!(lines("verify_replay")[0].contains(key));
+        assert!(!lines("verify_replay_step").is_empty());
+        assert!(lines("verify_replay_step").iter().all(|l| !l.contains(key)));
+    }
+
+    #[test]
+    fn replay_lowering_b_step_line_has_key() {
+        let _g = lock();
+        let mk = cpu_tape();
+        let mut v = core_args(true);
+        v.replay_lowering = Some(__ReplayLowering::B);
+        let mut buf = Vec::new();
+        run_train_core(&mk, &v, &mut buf, true).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("\"replay_applied_steps\":3"), "{text}");
+        assert!(
+            text.trim_end().ends_with("\"replay_lowering\":\"b\"}"),
+            "{text}"
+        );
     }
 
     fn vstep(path: ReplayPath, waits: usize) -> ReplayVerifyStep {

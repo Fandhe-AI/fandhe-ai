@@ -2,6 +2,7 @@
 //! 毎 step の loss・全勾配・更新後 params・AdamW の状態を `to_bits` で突き合わせる（設計 §10）。
 //! 雛形は `crates/backend-cpu/tests/replay_c3_cpu.rs`。NaN のクラス一致の逃げ道は置かず、非有限は失敗にする。
 //! dropout は全体 RNG を使うので、テストは `Mutex` で直列化する。
+//! 下ろし方 A と B（融合部品）の両方を同じ比較項目で回す。
 //! 環境変数 `REPLAY_C3_METAL_OUT` に出力先を渡すと、結果を JSON で書く。
 #![cfg(target_os = "macos")]
 
@@ -286,8 +287,20 @@ fn assert_state(ctx: &str, params: &[Tensor<f32>], opt: &AdamW, e: &Model) {
     }
 }
 
-fn run(bias_correction: bool, mode: Mode, d: &Dims, sched: &[usize]) -> Stats {
-    let lowering = __ReplayLowering::A;
+fn lowering_name(l: __ReplayLowering) -> &'static str {
+    match l {
+        __ReplayLowering::A => "a",
+        __ReplayLowering::B => "b",
+    }
+}
+
+fn run(
+    lowering: __ReplayLowering,
+    bias_correction: bool,
+    mode: Mode,
+    d: &Dims,
+    sched: &[usize],
+) -> Stats {
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
     STATS.with(|s| *s.borrow_mut() = Stats::default());
     let ops = MetalBackendOps::new();
@@ -308,7 +321,10 @@ fn run(bias_correction: bool, mode: Mode, d: &Dims, sched: &[usize]) -> Stats {
     let mut seen: Vec<usize> = Vec::new();
 
     for (k, &bs) in sched.iter().enumerate() {
-        let ctx = format!("{mode:?} bc={bias_correction} step {k} (B={bs})");
+        let ctx = format!(
+            "{} {mode:?} bc={bias_correction} step {k} (B={bs})",
+            lowering_name(lowering)
+        );
         let b = batch(d, bs, 1000 + k as u64);
         let seed = SEED_BASE + k as u64;
         let before = tr.counters().waits_total;
@@ -417,12 +433,16 @@ fn run(bias_correction: bool, mode: Mode, d: &Dims, sched: &[usize]) -> Stats {
 const FULL: Dims = Dims { ch: 128, t: 135 };
 const SCHED: [usize; 10] = [64, 64, 64, 53, 53, 53, 64, 64, 53, 64];
 
-fn json_case(name: &str, bc: bool, mode: Mode, st: &Stats) -> String {
+fn json_case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode, st: &Stats) -> String {
     let mut o = String::new();
     let waits_ok = st.waits.iter().all(|&w| w == 2);
     let _ = write!(
         o,
-        "{{\"case\":\"{name}\",\"mode\":\"{mode:?}\",\"bias_correction\":{bc},\"schedule\":{SCHED:?},\"ch\":{},\"t\":{},\"steps_replayed\":{},\"steps_recorded\":{},\"loss_bits_equal\":{},\"grad_tensors_equal\":{},\"grad_elems_equal\":{},\"param_tensors_equal\":{},\"param_elems_equal\":{},\"opt_tensors_equal\":{},\"opt_elems_equal\":{},\"mismatch\":0,\"waits_per_replayed_step\":{:?},\"waits_all_2\":{waits_ok}}}",
+        "{{\"case\":\"{name}\"{},\"mode\":\"{mode:?}\",\"bias_correction\":{bc},\"schedule\":{SCHED:?},\"ch\":{},\"t\":{},\"steps_replayed\":{},\"steps_recorded\":{},\"loss_bits_equal\":{},\"grad_tensors_equal\":{},\"grad_elems_equal\":{},\"param_tensors_equal\":{},\"param_elems_equal\":{},\"opt_tensors_equal\":{},\"opt_elems_equal\":{},\"mismatch\":0,\"waits_per_replayed_step\":{:?},\"waits_all_2\":{waits_ok}}}",
+        match lowering {
+            __ReplayLowering::A => "",
+            __ReplayLowering::B => ",\"lowering\":\"b\"",
+        },
         FULL.ch,
         FULL.t,
         st.steps_replayed,
@@ -439,10 +459,11 @@ fn json_case(name: &str, bc: bool, mode: Mode, st: &Stats) -> String {
     o
 }
 
-fn case(name: &str, bc: bool, mode: Mode) {
-    let st = run(bc, mode, &FULL, &SCHED);
+fn case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode) {
+    let st = run(lowering, bc, mode, &FULL, &SCHED);
+    // B の計画が使われたことは `run` の部品数（`parts_last_step`）と記録の採否で確かめる。
     assert!(st.steps_replayed > 0 && st.waits.iter().all(|&w| w == 2));
-    let line = json_case(name, bc, mode, &st);
+    let line = json_case(name, lowering, bc, mode, &st);
     println!("{line}");
     if let Ok(dir) = std::env::var("REPLAY_C3_METAL_OUT") {
         std::fs::create_dir_all(&dir).unwrap();
@@ -451,26 +472,85 @@ fn case(name: &str, bc: bool, mode: Mode) {
 }
 
 macro_rules! metal_case {
-    ($name:ident, $bc:expr, $mode:expr) => {
+    ($name:ident, $lowering:expr, $bc:expr, $mode:expr) => {
         #[test]
         #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
         fn $name() {
-            case(stringify!($name), $bc, $mode);
+            case(stringify!($name), $lowering, $bc, $mode);
         }
     };
 }
 
-metal_case!(free_run_with_bias_correction, true, Mode::FreeRun);
-metal_case!(free_run_without_bias_correction, false, Mode::FreeRun);
+metal_case!(
+    free_run_with_bias_correction,
+    __ReplayLowering::A,
+    true,
+    Mode::FreeRun
+);
+metal_case!(
+    free_run_without_bias_correction,
+    __ReplayLowering::A,
+    false,
+    Mode::FreeRun
+);
 metal_case!(
     per_step_export_with_bias_correction,
+    __ReplayLowering::A,
     true,
     Mode::PerStepExport
 );
 metal_case!(
     per_step_export_without_bias_correction,
+    __ReplayLowering::A,
     false,
     Mode::PerStepExport
 );
-metal_case!(aligned_with_bias_correction, true, Mode::Aligned);
-metal_case!(aligned_without_bias_correction, false, Mode::Aligned);
+metal_case!(
+    aligned_with_bias_correction,
+    __ReplayLowering::A,
+    true,
+    Mode::Aligned
+);
+metal_case!(
+    aligned_without_bias_correction,
+    __ReplayLowering::A,
+    false,
+    Mode::Aligned
+);
+
+metal_case!(
+    lowering_b_free_run_with_bias_correction,
+    __ReplayLowering::B,
+    true,
+    Mode::FreeRun
+);
+metal_case!(
+    lowering_b_free_run_without_bias_correction,
+    __ReplayLowering::B,
+    false,
+    Mode::FreeRun
+);
+metal_case!(
+    lowering_b_per_step_export_with_bias_correction,
+    __ReplayLowering::B,
+    true,
+    Mode::PerStepExport
+);
+metal_case!(
+    lowering_b_per_step_export_without_bias_correction,
+    __ReplayLowering::B,
+    false,
+    Mode::PerStepExport
+);
+metal_case!(
+    lowering_b_aligned_with_bias_correction,
+    __ReplayLowering::B,
+    true,
+    Mode::Aligned
+);
+metal_case!(
+    lowering_b_aligned_without_bias_correction,
+    __ReplayLowering::B,
+    false,
+    Mode::Aligned
+);
