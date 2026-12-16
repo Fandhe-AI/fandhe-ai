@@ -2512,6 +2512,13 @@ mod tests {
             let ops = make_replay_ops("cpu").unwrap();
             let rep = run_verify_replay_core(&mk, ops, 3, &verify_shape(l), buf).unwrap();
             assert!(rep.pass() && rep.mismatches() == 0, "{l:?}");
+            // 部品数で下ろし方 B の計画が実際に使われたことを確かめる。
+            let k = KERNELS.len();
+            let parts = match l {
+                __ReplayLowering::A => (4 + 2 * k) + (4 + 2 * k + (k - 1)) + 5,
+                __ReplayLowering::B => 4 + (4 + k) + 5,
+            };
+            assert_eq!(rep.counters.parts_last_step, parts, "{l:?}");
         }
         let (a, b) = (String::from_utf8(a).unwrap(), String::from_utf8(b).unwrap());
         assert!(!a.contains("replay_lowering"));
