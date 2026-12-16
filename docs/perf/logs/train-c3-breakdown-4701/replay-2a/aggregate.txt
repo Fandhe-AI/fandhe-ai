@@ -1,0 +1,41 @@
+## step 時間（ms。round の値の中央値、括弧は min–max。round [1, 2, 3, 4, 5]）
+| arm | med | min–max |
+| --- | --- | --- |
+| eager-metal | 11.124 | 11.087–11.147 |
+| replay-metal | 5.991 | 5.962–6.020 |
+| cpu | 5.463 | 5.430–5.492 |
+| mlx-cpu-step | 20.129 | 20.002–20.484 |
+| mlx-cpu-step_compile | 21.510 | 21.465–21.853 |
+| mlx-gpu-step | 6.537 | 6.528–6.552 |
+| mlx-gpu-step_compile | 5.203 | 5.192–5.213 |
+
+## round ごとの値（µs）
+| round | eager-metal | replay-metal | cpu | mlx-cpu-step | mlx-cpu-step_compile | mlx-gpu-step | mlx-gpu-step_compile |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 11086.8 | 6003.1 | 5487.5 | 20128.5 | 21852.7 | 6552.0 | 5204.7 |
+| 2 | 11123.8 | 5968.8 | 5441.7 | 20469.4 | 21464.5 | 6537.5 | 5212.6 |
+| 3 | 11146.6 | 5961.7 | 5491.5 | 20483.6 | 21482.8 | 6534.9 | 5193.8 |
+| 4 | 11107.6 | 5990.7 | 5463.4 | 20002.1 | 21510.0 | 6540.6 | 5191.6 |
+| 5 | 11133.0 | 6020.1 | 5429.7 | 20048.8 | 21833.3 | 6528.4 | 5203.4 |
+
+## 対ごとの差と判定
+Δ = med(eager) − med(replay) = 5133.1 µs（46.1%）、S_pair = 59.8 µs、判定 = 短縮
+（hard 条件が 1 つでも不成立なら判定不能。下の「hard 条件」を参照）
+
+## 比（同じ回・同じ機体。med ÷ med）
+eager-metal: ÷ cpu = 2.036  ÷ MLX GPU step = 1.702  ÷ MLX GPU step_compile = 2.138
+replay-metal: ÷ cpu = 1.097  ÷ MLX GPU step = 0.916  ÷ MLX GPU step_compile = 1.151
+cpu: ÷ MLX CPU step = 0.271  ÷ MLX CPU step_compile = 0.254  ÷ MLX GPU step = 0.836  ÷ MLX GPU step_compile = 1.050
+
+## hard 条件（step 時間の run）
+成立 101 / 101
+
+## GPU 稼働（Metal System Trace。run の値は intact step／組の中央値、経路の値は run の中央値）
+eager: run 6 本。G 中央値 4312.9 µs（min 4308.0・max 4316.9）、wall/周期 11803.6〜11958.2 µs、cb 数/step [13]、run 別 G ['4308.0', '4316.9', '4310.7', '4310.4', '4315.0', '4316.5']
+  G ÷ cpu med = 0.789（cpu med 5463.4 µs）、G ÷ 5550 µs（§30.2 の CPU）= 0.777
+  G ÷ MLX GPU step = 0.660
+  trace の無効・不一致: なし
+replay: run 6 本。G 中央値 4841.0 µs（min 4833.0・max 4844.1）、wall/周期 6150.4〜6320.0 µs、cb 数/step [2]、run 別 G ['4837.8', '4843.3', '4844.1', '4838.7', '4843.4', '4833.0']
+  G ÷ cpu med = 0.886（cpu med 5463.4 µs）、G ÷ 5550 µs（§30.2 の CPU）= 0.872
+  G ÷ MLX GPU step = 0.740
+  trace の無効・不一致: なし

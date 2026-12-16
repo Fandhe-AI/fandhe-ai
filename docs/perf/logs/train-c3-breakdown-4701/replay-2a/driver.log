@@ -1,0 +1,101 @@
+2026-12-15T11:00:50Z lock taken over from claude-i5182
+2026-12-15T11:00:50Z lock acquired start_day=2026-12-15
+2026-12-15T11:00:52Z test replay_c3_metal rc=0
+2026-12-15T11:00:54Z verify-replay cpu rc=0 pass=true
+2026-12-15T11:00:56Z verify-replay metal rc=0 pass=true
+2026-12-15T11:01:36Z start r1 eager-metal try=0
+2026-12-15T11:02:18Z done r1 eager-metal
+2026-12-15T11:02:58Z start r1 replay-metal try=0
+2026-12-15T11:03:39Z done r1 replay-metal
+2026-12-15T11:04:19Z start r1 cpu try=0
+2026-12-15T11:05:00Z done r1 cpu
+2026-12-15T11:05:40Z start r1 mlx-cpu-step try=0
+2026-12-15T11:06:22Z done r1 mlx-cpu-step
+2026-12-15T11:07:02Z start r1 mlx-cpu-step_compile try=0
+2026-12-15T11:07:44Z done r1 mlx-cpu-step_compile
+2026-12-15T11:08:24Z start r1 mlx-gpu-step try=0
+2026-12-15T11:09:05Z done r1 mlx-gpu-step
+2026-12-15T11:09:46Z start r1 mlx-gpu-step_compile try=0
+2026-12-15T11:10:26Z done r1 mlx-gpu-step_compile
+2026-12-15T11:11:07Z start r2 mlx-gpu-step_compile try=0
+2026-12-15T11:11:47Z done r2 mlx-gpu-step_compile
+2026-12-15T11:12:28Z start r2 mlx-gpu-step try=0
+2026-12-15T11:13:08Z done r2 mlx-gpu-step
+2026-12-15T11:13:49Z start r2 mlx-cpu-step_compile try=0
+2026-12-15T11:14:31Z done r2 mlx-cpu-step_compile
+2026-12-15T11:15:11Z start r2 mlx-cpu-step try=0
+2026-12-15T11:15:53Z done r2 mlx-cpu-step
+2026-12-15T11:16:33Z start r2 cpu try=0
+2026-12-15T11:17:14Z done r2 cpu
+2026-12-15T11:17:54Z start r2 replay-metal try=0
+2026-12-15T11:18:35Z done r2 replay-metal
+2026-12-15T11:19:15Z start r2 eager-metal try=0
+2026-12-15T11:19:56Z done r2 eager-metal
+2026-12-15T11:20:36Z start r3 eager-metal try=0
+2026-12-15T11:21:17Z done r3 eager-metal
+2026-12-15T11:21:58Z start r3 replay-metal try=0
+2026-12-15T11:22:39Z done r3 replay-metal
+2026-12-15T11:23:19Z start r3 cpu try=0
+2026-12-15T11:23:59Z done r3 cpu
+2026-12-15T11:24:40Z start r3 mlx-cpu-step try=0
+2026-12-15T11:25:22Z done r3 mlx-cpu-step
+2026-12-15T11:26:02Z start r3 mlx-cpu-step_compile try=0
+2026-12-15T11:26:44Z done r3 mlx-cpu-step_compile
+2026-12-15T11:27:24Z start r3 mlx-gpu-step try=0
+2026-12-15T11:28:05Z done r3 mlx-gpu-step
+2026-12-15T11:28:45Z start r3 mlx-gpu-step_compile try=0
+2026-12-15T11:29:26Z done r3 mlx-gpu-step_compile
+2026-12-15T11:30:06Z start r4 mlx-gpu-step_compile try=0
+2026-12-15T11:30:47Z done r4 mlx-gpu-step_compile
+2026-12-15T11:31:27Z start r4 mlx-gpu-step try=0
+2026-12-15T11:32:08Z done r4 mlx-gpu-step
+2026-12-15T11:32:48Z start r4 mlx-cpu-step_compile try=0
+2026-12-15T11:33:30Z done r4 mlx-cpu-step_compile
+2026-12-15T11:34:10Z start r4 mlx-cpu-step try=0
+2026-12-15T11:34:52Z done r4 mlx-cpu-step
+2026-12-15T11:35:33Z start r4 cpu try=0
+2026-12-15T11:36:13Z done r4 cpu
+2026-12-15T11:36:53Z start r4 replay-metal try=0
+2026-12-15T11:37:34Z done r4 replay-metal
+2026-12-15T11:38:15Z start r4 eager-metal try=0
+2026-12-15T11:38:56Z done r4 eager-metal
+2026-12-15T11:39:36Z start r5 eager-metal try=0
+2026-12-15T11:40:17Z done r5 eager-metal
+2026-12-15T11:40:57Z start r5 replay-metal try=0
+2026-12-15T11:41:38Z done r5 replay-metal
+2026-12-15T11:42:18Z start r5 cpu try=0
+2026-12-15T11:42:59Z done r5 cpu
+2026-12-15T11:43:39Z start r5 mlx-cpu-step try=0
+2026-12-15T11:44:21Z done r5 mlx-cpu-step
+2026-12-15T11:45:02Z start r5 mlx-cpu-step_compile try=0
+2026-12-15T11:45:43Z done r5 mlx-cpu-step_compile
+2026-12-15T11:46:24Z start r5 mlx-gpu-step try=0
+2026-12-15T11:47:05Z done r5 mlx-gpu-step
+2026-12-15T11:47:45Z start r5 mlx-gpu-step_compile try=0
+2026-12-15T11:48:26Z done r5 mlx-gpu-step_compile
+2026-12-15T11:49:06Z start trace eager-r1-a try=0
+2026-12-15T11:50:17Z done trace eager-r1-a
+2026-12-15T11:50:58Z start trace replay-r1-a try=0
+2026-12-15T11:52:08Z done trace replay-r1-a
+2026-12-15T11:52:48Z start trace eager-r1-b try=0
+2026-12-15T11:54:00Z done trace eager-r1-b
+2026-12-15T11:54:40Z start trace replay-r1-b try=0
+2026-12-15T11:55:51Z done trace replay-r1-b
+2026-12-15T11:56:31Z start trace replay-r2-a try=0
+2026-12-15T11:57:42Z done trace replay-r2-a
+2026-12-15T11:58:22Z start trace eager-r2-a try=0
+2026-12-15T11:59:33Z done trace eager-r2-a
+2026-12-15T12:00:13Z start trace replay-r2-b try=0
+2026-12-15T12:01:24Z done trace replay-r2-b
+2026-12-15T12:02:04Z start trace eager-r2-b try=0
+2026-12-15T12:03:16Z done trace eager-r2-b
+2026-12-15T12:03:56Z start trace eager-r3-a try=0
+2026-12-15T12:05:07Z done trace eager-r3-a
+2026-12-15T12:05:48Z start trace replay-r3-a try=0
+2026-12-15T12:06:58Z done trace replay-r3-a
+2026-12-15T12:07:38Z start trace eager-r3-b try=0
+2026-12-15T12:08:50Z done trace eager-r3-b
+2026-12-15T12:09:30Z start trace replay-r3-b try=0
+2026-12-15T12:10:41Z done trace replay-r3-b
+2026-12-15T12:10:41Z ALL DONE
+2026-12-15T12:10:41Z lock released
