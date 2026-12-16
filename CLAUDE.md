@@ -112,7 +112,7 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 | `.claude/rules/makefile.md` | Makefile は薄い入口・scripts/ の規約・ターゲット追加時の手順（`Makefile`・`scripts/**` 編集時のみ読み込み） |
 | `.claude/rules/github-actions.md` | ワークフローの発火条件・必須チェック・ジョブ追加チェックリスト・キャッシュ方針（上限 10GB・main 限定保存・キー設計・サイズ）・計測方法（`.github/workflows/**` 編集時のみ読み込み） |
 | `.claude/rules/git-hooks.md` | lefthook 編集ルール（pre-commit は通常コミットで 1 秒未満・CI と重複する検査は置かない・明示的な例外）。`lefthook.yml` 編集時のみ読み込み |
-| `.claude/rules/code-comment-style.md` | コメント規約（役割・契約・理由を短く。経緯は書かない） |
+| `.claude/rules/code-comment-style.md` | コメント規約（役割・契約・理由を短く。経緯は書かない）（`**/*.rs`・`**/*.ts` 等のソース〔glob は frontmatter〕の編集時のみ読み込み） |
 | `.claude/rules/out-of-scope-tracking.md` | 実装対象外の追跡規約（スコープ外事項を放置しない） |
 | `.claude/rules/core-guardrails.md` | 常時ロード。依存禁止リスト・`=x.y.z` 固定と人間承認・ライセンス要件・完全自作コア方針（`deps-policy.md`・`coding-rust.md` から節ごと移した。依存や方針の相談だけでも守る） |
 | `.claude/rules/context-budget.md` | context 予算（CLAUDE.md・`paths:` の無い rules・agents の上限と、書き足すときの原則） |
