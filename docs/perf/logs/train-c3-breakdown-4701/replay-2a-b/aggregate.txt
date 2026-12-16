@@ -1,0 +1,49 @@
+## step 時間（ms。round の値の中央値、括弧は min–max。round [1, 2, 3, 4, 5]）
+| arm | med | min–max |
+| --- | --- | --- |
+| eager-metal | 11.206 | 11.139–11.260 |
+| replay-a-metal | 5.982 | 5.975–5.996 |
+| replay-b-metal | 14.442 | 14.395–14.472 |
+| cpu | 5.455 | 5.436–5.460 |
+| mlx-cpu-step | 20.088 | 20.045–20.433 |
+| mlx-cpu-step_compile | 21.478 | 21.440–21.568 |
+| mlx-gpu-step | 6.574 | 6.551–6.582 |
+| mlx-gpu-step_compile | 5.222 | 5.212–5.234 |
+
+## round ごとの値（µs）
+| round | eager-metal | replay-a-metal | replay-b-metal | cpu | mlx-cpu-step | mlx-cpu-step_compile | mlx-gpu-step | mlx-gpu-step_compile |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 11259.8 | 5981.7 | 14442.0 | 5459.8 | 20045.3 | 21440.1 | 6581.5 | 5211.9 |
+| 2 | 11221.0 | 5996.0 | 14404.4 | 5449.8 | 20433.2 | 21568.0 | 6578.6 | 5214.4 |
+| 3 | 11149.1 | 5975.1 | 14395.4 | 5435.8 | 20147.5 | 21467.4 | 6573.8 | 5222.4 |
+| 4 | 11206.0 | 5980.5 | 14472.4 | 5454.7 | 20088.2 | 21518.2 | 6550.6 | 5230.2 |
+| 5 | 11138.8 | 5991.4 | 14447.7 | 5459.2 | 20064.4 | 21477.6 | 6567.8 | 5233.6 |
+
+## 対ごとの差と判定（hard 条件が 1 つでも不成立なら判定不能。下の「hard 条件」を参照）
+主: Δ = med(replay-a-metal) − med(replay-b-metal) = -8460.3 µs（-141.4%）、S_pair = 77.0 µs（replay-a-metal 20.9・replay-b-metal 77.0）、判定 = 悪化
+副: Δ = med(eager-metal) − med(replay-a-metal) = 5224.3 µs（46.6%）、S_pair = 121.0 µs（eager-metal 121.0・replay-a-metal 20.9）、判定 = 短縮
+副: Δ = med(eager-metal) − med(replay-b-metal) = -3236.0 µs（-28.9%）、S_pair = 121.0 µs（eager-metal 121.0・replay-b-metal 77.0）、判定 = 悪化
+
+## 比（同じ回・同じ機体。med ÷ med）
+eager-metal: ÷ cpu = 2.054  ÷ MLX GPU step = 1.705  ÷ MLX GPU step_compile = 2.146
+replay-a-metal: ÷ cpu = 1.097  ÷ MLX GPU step = 0.910  ÷ MLX GPU step_compile = 1.145
+replay-b-metal: ÷ cpu = 2.648  ÷ MLX GPU step = 2.197  ÷ MLX GPU step_compile = 2.765
+cpu: ÷ MLX CPU step = 0.272  ÷ MLX CPU step_compile = 0.254  ÷ MLX GPU step = 0.830  ÷ MLX GPU step_compile = 1.044
+
+## hard 条件（step 時間の run）
+成立 136 / 136
+
+## GPU 稼働（Metal System Trace。run の値は intact step／組の中央値、経路の値は run の中央値）
+eager: run 6 本。G 中央値 4315.5 µs（min 4311.7・max 4317.0）、wall/周期 11927.9〜12039.8 µs、cb 数/step [13]、run 別 G ['4317.0', '4313.7', '4311.7', '4316.5', '4314.5', '4316.9']
+  G ÷ cpu med = 0.791（cpu med 5454.7 µs）、G ÷ 5550 µs（§30.2 の CPU）= 0.778
+  G ÷ MLX GPU step = 0.656
+  trace の無効・不一致: なし
+replaya: run 6 本。G 中央値 4843.4 µs（min 4820.6・max 4851.4）、wall/周期 6064.2〜6206.7 µs、cb 数/step [2]、run 別 G ['4840.0', '4842.5', '4844.3', '4820.6', '4844.3', '4851.4']
+  G ÷ cpu med = 0.888（cpu med 5454.7 µs）、G ÷ 5550 µs（§30.2 の CPU）= 0.873
+  G ÷ MLX GPU step = 0.737
+  trace の無効・不一致: なし
+replayb: run 6 本。G 中央値 13539.0 µs（min 13499.2・max 13569.9）、wall/周期 14518.9〜14605.4 µs、cb 数/step [2]、run 別 G ['13555.3', '13569.9', '13536.3', '13499.2', '13541.8', '13520.9']
+  G ÷ cpu med = 2.482（cpu med 5454.7 µs）、G ÷ 5550 µs（§30.2 の CPU）= 2.439
+  G ÷ MLX GPU step = 2.060
+  trace の無効・不一致: なし
+G(replaya) − G(replayb) = -8695.6 µs、G(replaya) − G(eager) = 527.9 µs、G(replayb) − G(eager) = 9223.5 µs
