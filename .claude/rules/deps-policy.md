@@ -1,3 +1,14 @@
+---
+paths:
+  - "Cargo.toml"
+  - "**/Cargo.toml"
+  - "Cargo.lock"
+  - "**/Cargo.lock"
+  - "deny.toml"
+  - "scripts/check-forbidden-deps.sh"
+  - "scripts/check-fixture-locks.sh"
+---
+
 # 依存管理規約（REQ-1 v2）
 
 ## 許容依存 12 区分（これ以外の追加はユーザー承認必須）
