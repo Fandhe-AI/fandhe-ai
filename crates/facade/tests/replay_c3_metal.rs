@@ -438,8 +438,11 @@ fn json_case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode, st: &
     let waits_ok = st.waits.iter().all(|&w| w == 2);
     let _ = write!(
         o,
-        "{{\"case\":\"{name}\",\"lowering\":\"{}\",\"mode\":\"{mode:?}\",\"bias_correction\":{bc},\"schedule\":{SCHED:?},\"ch\":{},\"t\":{},\"steps_replayed\":{},\"steps_recorded\":{},\"loss_bits_equal\":{},\"grad_tensors_equal\":{},\"grad_elems_equal\":{},\"param_tensors_equal\":{},\"param_elems_equal\":{},\"opt_tensors_equal\":{},\"opt_elems_equal\":{},\"mismatch\":0,\"waits_per_replayed_step\":{:?},\"waits_all_2\":{waits_ok}}}",
-        lowering_name(lowering),
+        "{{\"case\":\"{name}\"{},\"mode\":\"{mode:?}\",\"bias_correction\":{bc},\"schedule\":{SCHED:?},\"ch\":{},\"t\":{},\"steps_replayed\":{},\"steps_recorded\":{},\"loss_bits_equal\":{},\"grad_tensors_equal\":{},\"grad_elems_equal\":{},\"param_tensors_equal\":{},\"param_elems_equal\":{},\"opt_tensors_equal\":{},\"opt_elems_equal\":{},\"mismatch\":0,\"waits_per_replayed_step\":{:?},\"waits_all_2\":{waits_ok}}}",
+        match lowering {
+            __ReplayLowering::A => "",
+            __ReplayLowering::B => ",\"lowering\":\"b\"",
+        },
         FULL.ch,
         FULL.t,
         st.steps_replayed,
@@ -458,7 +461,7 @@ fn json_case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode, st: &
 
 fn case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode) {
     let st = run(lowering, bc, mode, &FULL, &SCHED);
-    // B は形の適格条件（o と c*k が 8 の倍数など）を満たす実 C3 形で計画が使われ、再生が 0 step ではない。
+    // B の計画が使われたことは `run` の部品数（`parts_last_step`）と記録の採否で確かめる。
     assert!(st.steps_replayed > 0 && st.waits.iter().all(|&w| w == 2));
     let line = json_case(name, lowering, bc, mode, &st);
     println!("{line}");

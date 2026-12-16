@@ -1306,7 +1306,7 @@ fn run_verify(args: &Args, n: usize, mk_tape: &dyn Fn() -> Result<Tape, Err>) ->
     Ok(())
 }
 
-/// 下ろし方 A は既定の `new`、B は計画数の上限 4 で作る（`replay_c3_cpu.rs` と同じ）。
+/// B の計画数の上限は A の既定（4）にそろえる。
 fn new_trainer(lowering: __ReplayLowering) -> Result<__ReplayTrainer, Err> {
     match lowering {
         __ReplayLowering::A => Ok(__ReplayTrainer::new()),
@@ -1590,9 +1590,8 @@ fn run_verify_replay_core(
     let (mut opt_r, mut opt_e) = (make_opt()?, make_opt()?);
     let mut rng = Rng(99);
     let head = format!(
-        "\"device\":\"{device}\",\"seq_len\":{t},\"mask_mode\":\"add\",\"fused_pool\":\"public\",\"mode\":\"verify_replay\"{}{}",
-        channels_json(channels),
-        lowering_json(lowering)
+        "\"device\":\"{device}\",\"seq_len\":{t},\"mask_mode\":\"add\",\"fused_pool\":\"public\",\"mode\":\"verify_replay\"{}",
+        channels_json(channels)
     );
     let cfg = StepCfg {
         t,
@@ -1740,7 +1739,7 @@ fn run_verify_replay_core(
     let c = &rep.counters;
     writeln!(
         w,
-        "{{\"kind\":\"verify_replay\",{head},\"steps\":{n},\"mismatch_elems\":{},\"replayed_steps\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"all_finite\":{},\"replay_steps_diverged\":{},\"replay_shadows_matched\":{},\"replay_shadows_mismatched\":{},\"replay_plans\":{},\"replay_fallbacks\":{},\"pass\":{}}}",
+        "{{\"kind\":\"verify_replay\",{head},\"steps\":{n},\"mismatch_elems\":{},\"replayed_steps\":{},\"max_abs_diff\":{},\"max_ulp_diff\":{},\"all_finite\":{},\"replay_steps_diverged\":{},\"replay_shadows_matched\":{},\"replay_shadows_mismatched\":{},\"replay_plans\":{},\"replay_fallbacks\":{},\"pass\":{}{}}}",
         rep.mismatches(),
         rep.steps
             .iter()
@@ -1755,6 +1754,7 @@ fn run_verify_replay_core(
         c.plans,
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         rep.pass(),
+        lowering_json(lowering),
     )?;
     w.flush()?;
     Ok(rep)
@@ -2515,9 +2515,16 @@ mod tests {
         }
         let (a, b) = (String::from_utf8(a).unwrap(), String::from_utf8(b).unwrap());
         assert!(!a.contains("replay_lowering"));
-        assert!(
-            b.contains("\"kind\":\"verify_replay\"") && b.contains("\"replay_lowering\":\"b\"")
-        );
+        let key = "\"replay_lowering\":\"b\"";
+        let lines = |kind: &str| {
+            b.lines()
+                .filter(|l| l.contains(&format!("\"kind\":\"{kind}\"")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines("verify_replay").len(), 1);
+        assert!(lines("verify_replay")[0].contains(key));
+        assert!(!lines("verify_replay_step").is_empty());
+        assert!(lines("verify_replay_step").iter().all(|l| !l.contains(key)));
     }
 
     #[test]
