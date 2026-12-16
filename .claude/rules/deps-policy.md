@@ -5,8 +5,10 @@ paths:
     - "Cargo.lock"
     - "**/Cargo.lock"
     - "deny.toml"
+    - "**/deny.toml"
     - "scripts/check-forbidden-deps.sh"
     - "scripts/check-fixture-locks.sh"
+    - "docs/license-matrix.md"
 ---
 
 # 依存管理規約（REQ-1 v2）
@@ -42,16 +44,12 @@ paths:
 
 ## 依存禁止リスト（CI で機械検査。TASK-1.2）
 
-- `burn` 系一式（`burn`・`burn-core`・`burn-store`・`burn-onnx`・`burn-import` 等）
-- `cubecl`・`candle`・`tch`・`ndarray`
+本節は常時ロードの `.claude/rules/core-guardrails.md` へ移した。
 
 ## バージョン固定
 
-- 許容依存は `Cargo.toml` で **`=x.y.z` 完全固定**とし、`Cargo.lock` をコミットする
-- 依存の追加・更新は `docs/license-matrix.md` の更新とセットで行い、**AI 自律メンテナンスの自動適用対象外（人間承認必須）**とする（REQ-5）
+本節は常時ロードの `.claude/rules/core-guardrails.md` へ移した。
 
 ## ライセンス要件
 
-- 適合基準は MIT OR Apache-2.0 系（`objc2-metal` は Zlib OR Apache-2.0 OR MIT の三重ライセンス）
-- MPL-2.0 等コピーレフトの推移的混入は、feature 除外による回避を**推定で記述せず**、有効化しうる feature 組合せごとの `cargo tree` 実測で個別に適合確認する（旧 issue #2 の教訓）
-- 新規追加時は境界の判断軸 a〜e（`docs/spec/01-brainstorm.md`）に基づく判断理由を記録する
+本節は常時ロードの `.claude/rules/core-guardrails.md` へ移した。

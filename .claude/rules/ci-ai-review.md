@@ -1,6 +1,7 @@
 ---
 paths:
     - ".github/workflows/ai-review.yml"
+    - ".github/ai-review/prompts/review.md"
 ---
 
 # CI 規約（ai-review）

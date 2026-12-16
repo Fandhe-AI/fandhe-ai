@@ -1,6 +1,10 @@
 ---
 paths:
     - ".github/workflows/**"
+    - "scripts/check-workflow-runner-policy.sh"
+    - "scripts/check-workflow-runner-policy.py"
+    - "scripts/check-fixture-locks.sh"
+    - "rust-toolchain.toml"
 ---
 
 # CI 規約
