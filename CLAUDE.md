@@ -102,7 +102,10 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 | `.claude/rules/delegation-impl.md` | 作成・編集フェーズの委譲マッピング・実装フロー標準 |
 | `.claude/rules/coding-rust.md` | 完全自作コア方針・cfg ベースバックエンド・FMA 契約統一・品質基準（`crates/**/*.rs`・`crates/**/*.metal`・`scripts/bench/**/*.rs` の編集時のみ読み込み） |
 | `.claude/rules/deps-policy.md` | 許容依存 12 区分（本体直接依存は第 1〜8・第 10〜12 区分）・`=x.y.z` 完全固定・禁止リスト・ライセンス要件（`Cargo.toml`・`Cargo.lock`・`deny.toml`〔独立ハーネスのものを含む〕・依存検査スクリプト・`docs/license-matrix.md` の編集時のみ読み込み） |
-| `.claude/rules/ci.md` | **CI は GitHub ホステッド（`ubuntu-latest`）既定**（self-hosted の例外は別枠の 2 つだけ: ai-review の review ジョブ〔codex・antigravity ほか〕と、ai-review の gate / preflight / post_feedback および軽量の job の `gha-light-public`〔承認済み 2026-12-09・2026-12-10〕）・fork PR 対策・timeout 必須・SHA 固定・fail-closed 集約（`.github/workflows/**`・runner 方針の検査スクリプト・`rust-toolchain.toml` の編集時のみ読み込み。ai-review・release・main-red-notify の各 workflow の節は `ci-ai-review.md`・`ci-release.md`・`ci-main-red-notify.md` へ分け、その workflow の編集時だけ読み込む） |
+| `.claude/rules/ci.md` | **CI は GitHub ホステッド（`ubuntu-latest`）既定**（self-hosted の例外は別枠の 2 つだけ: ai-review の review ジョブ〔codex・antigravity ほか〕と、ai-review の gate / preflight / post_feedback および軽量の job の `gha-light-public`〔承認済み 2026-12-09・2026-12-10〕）・fork PR 対策・timeout 必須・SHA 固定・fail-closed 集約（`.github/workflows/**`・runner 方針の検査スクリプト・`scripts/check-fixture-locks.sh`・`rust-toolchain.toml` の編集時のみ読み込み。ai-review・release・main-red-notify の各 workflow の節は `ci-ai-review.md`・`ci-release.md`・`ci-main-red-notify.md` へ分け、その workflow の編集時だけ読み込む） |
+| `.claude/rules/ci-ai-review.md` | CI 規約（ai-review）（`.github/workflows/ai-review.yml`・`.github/ai-review/prompts/review.md` の編集時のみ読み込み） |
+| `.claude/rules/ci-release.md` | CI 規約（release.yml）（`.github/workflows/release.yml` の編集時のみ読み込み） |
+| `.claude/rules/ci-main-red-notify.md` | CI 規約（main-red-notify.yml）（`.github/workflows/main-red-notify.yml` の編集時のみ読み込み） |
 | `.claude/rules/security.md` | OWASP Top 10・秘密情報混入防止・自己修復ループのガードレール |
 | `.claude/rules/japanese-style.md` | 日本語出力スタイル |
 | `.claude/rules/conventional-commits.md` | Conventional Commits 詳細規約（`--no-verify` 禁止） |
