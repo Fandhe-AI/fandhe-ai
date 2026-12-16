@@ -1,6 +1,6 @@
 ---
 paths:
-  - ".github/workflows/main-red-notify.yml"
+    - ".github/workflows/main-red-notify.yml"
 ---
 
 # CI 規約（main-red-notify.yml）

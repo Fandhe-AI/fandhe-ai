@@ -1,12 +1,12 @@
 ---
 paths:
-  - "Cargo.toml"
-  - "**/Cargo.toml"
-  - "Cargo.lock"
-  - "**/Cargo.lock"
-  - "deny.toml"
-  - "scripts/check-forbidden-deps.sh"
-  - "scripts/check-fixture-locks.sh"
+    - "Cargo.toml"
+    - "**/Cargo.toml"
+    - "Cargo.lock"
+    - "**/Cargo.lock"
+    - "deny.toml"
+    - "scripts/check-forbidden-deps.sh"
+    - "scripts/check-fixture-locks.sh"
 ---
 
 # 依存管理規約（REQ-1 v2）

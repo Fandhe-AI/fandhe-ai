@@ -1,6 +1,6 @@
 ---
 paths:
-  - ".github/workflows/release.yml"
+    - ".github/workflows/release.yml"
 ---
 
 # CI 規約（release.yml）

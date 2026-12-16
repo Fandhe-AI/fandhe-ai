@@ -1,6 +1,6 @@
 ---
 paths:
-  - ".github/workflows/**"
+    - ".github/workflows/**"
 ---
 
 # CI 規約

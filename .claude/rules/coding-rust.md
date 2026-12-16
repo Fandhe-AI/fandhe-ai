@@ -1,6 +1,6 @@
 ---
 paths:
-  - "crates/**/*.rs"
+    - "crates/**/*.rs"
 ---
 
 # Rust コーディング規約
