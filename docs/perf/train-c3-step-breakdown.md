@@ -2221,7 +2221,7 @@ Phase 8（#5146。#5147〜#5153）の Metal カーネル高速化を入れた後
 - 手順・判定規則は計測前に `replay-2a/PROCEDURE.txt` へ固定し、先にコミットした（後から変えていない）。駆動は `driver.sh b7050b6f4`（`driver.log`）。バイナリ・rec.sh・ps ゲートの sha256 は `bin-sha256.txt`。
 - 正しさ（先行確認）: `replay_c3_metal`（Metal 実機の 6 ケース）は rc=0（`k/replay_c3_metal/`）。`--replay on --verify-replay 60` は cpu・metal とも rc=0・`"pass":true`（不一致要素 0・再生 59 step。`k/verify-replay-*.jsonl`）。
 - 事後ゲートで捨てて取り直した run は 0 件。中断なし。ps ゲートは 2 本（リポジトリ版と Mac 上の `ps_gate_allusers.sh`）をすべての run の前後に通し、発火は 0 件。
-- hard 条件はすべて成立した（`aggregate.txt`: 66／66）: all_finite・pad_row_zero・replay-metal と eager-metal の loss_first の一致（5 round とも 2.1988368。step 0 は seed 1234 の eager で記録するため一致する）・replay-metal の全 5 run で 60 step すべて再生・eager 戻り 0・待ち 2/step・batch 2/step・diverged 0・影の不一致 0・fallbacks は step 0 の `state_not_imported` 1 件だけ・round 5。
+- hard 条件はすべて成立した（`aggregate.txt`: 101／101）: all_finite・pad_row_zero・replay-metal と eager-metal の loss_first の一致（5 round とも 2.1988368。step 0 は seed 1234 の eager で記録するため一致する）・replay-metal の全 5 run で 60 step すべて再生・eager 戻り 0・待ち 2/step・batch 2/step・diverged 0・影の不一致 0・fallbacks は step 0 の `state_not_imported` 1 件だけ・round 5。
 - 出典: `docs/perf/logs/train-c3-breakdown-4701/replay-2a/`（`steps/`・`k/`・`trace/`・`driver.log`・`bin-sha256.txt`・`aggregate.txt`）。
 
 ### 35.1 step 時間（ms。5 round の中央値、括弧は min–max）

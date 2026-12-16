@@ -28,7 +28,7 @@ replay-metal: ÷ cpu = 1.097  ÷ MLX GPU step = 0.916  ÷ MLX GPU step_compile =
 cpu: ÷ MLX CPU step = 0.271  ÷ MLX CPU step_compile = 0.254  ÷ MLX GPU step = 0.836  ÷ MLX GPU step_compile = 1.050
 
 ## hard 条件（step 時間の run）
-成立 66 / 66
+成立 101 / 101
 
 ## GPU 稼働（Metal System Trace。run の値は intact step／組の中央値、経路の値は run の中央値）
 eager: run 6 本。G 中央値 4312.9 µs（min 4308.0・max 4316.9）、wall/周期 11803.6〜11958.2 µs、cb 数/step [13]、run 別 G ['4308.0', '4316.9', '4310.7', '4310.4', '4315.0', '4316.5']

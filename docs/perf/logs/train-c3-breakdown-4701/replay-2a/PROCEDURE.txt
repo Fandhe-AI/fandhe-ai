@@ -61,7 +61,7 @@ commit するもの: steps/*.jsonl、driver.log、bin-sha256.txt、k/ の summar
 - 版: main の b7050b6f4（#5208 のマージ後）。バイナリ・rec.sh・ps ゲートの sha256 は bin-sha256.txt。eager と再生は同じバイナリで、フラグ `--replay on` だけが違う。
 - 機体・日時: Mac mini（Apple M4）、2026-12-15 UTC の 11:00Z〜12:10Z。hw-lock を 1 回取って保持した。駆動は driver.sh b7050b6f4（driver.log）。
 - 先行確認: replay_c3_metal（Metal 実機 6 ケース）と `--replay on --verify-replay 60`（cpu・metal）は rc=0（k/）。
-- hard 条件: 66／66 成立（aggregate.txt）。round は 5。
+- hard 条件: 101／101 成立（aggregate.txt。計測 step 数が 60 であることの検査を計測後に足した。判定の数値は変わらない）。round は 5。
 - 事後ゲートで捨てて取り直した run: 0 件。中断なし。
 - 判定規則は上の本文から変えていない。結果と表は docs/perf/train-c3-step-breakdown.md §35。
 - 補正なしの対照は実施していない。測定器に補正を切る切替がなく、Mac 上で測定器を書き換えると別の測定器になるため（§35.5）。

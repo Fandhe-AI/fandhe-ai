@@ -56,12 +56,14 @@ def main(root, sc):
     need(len(rounds_ok) >= 3, "round が 3 以上（完了 %d）" % len(rounds_ok))
     for (r, a), m in sorted(data.items()):
         need(m.get("all_finite") is True, "r%d %s all_finite" % (r, a))
+        n_key = "n" if a.startswith("mlx") else "steps"
+        need(m.get(n_key) == 60, "r%d %s 計測 step 数が 60（%s=%s）" % (r, a, n_key, m.get(n_key)))
         if not a.startswith("mlx"):
             need(m.get("pad_row_zero") is True, "r%d %s pad_row_zero" % (r, a))
     for r in rounds_ok:
         e, p = data[(r, "eager-metal")], data[(r, "replay-metal")]
         need(loss_close(e["loss_first"], p["loss_first"]), "r%d loss_first eager=%s replay=%s" % (r, e["loss_first"], p["loss_first"]))
-        need(p.get("replay") == "on" and p.get("replay_applied_steps") == p["steps"] and p.get("replay_eager_steps") == 0
+        need(p.get("replay") == "on" and p.get("replay_applied_steps") == 60 and p.get("replay_eager_steps") == 0
              and p.get("replay_waits_per_step_min") == 2 and p.get("replay_waits_per_step_max") == 2
              and p.get("replay_batches_per_step_min") == 2 and p.get("replay_batches_per_step_max") == 2
              and p.get("replay_steps_diverged") == 0 and p.get("replay_shadows_mismatched") == 0
