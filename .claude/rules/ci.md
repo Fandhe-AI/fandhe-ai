@@ -1,3 +1,12 @@
+---
+paths:
+    - ".github/workflows/**"
+    - "scripts/check-workflow-runner-policy.sh"
+    - "scripts/check-workflow-runner-policy.py"
+    - "scripts/check-fixture-locks.sh"
+    - "rust-toolchain.toml"
+---
+
 # CI 規約
 
 ## runner（GitHub ホステッド既定。#457 Phase 1・イシュー #464 で public 区分へ反転）
@@ -24,13 +33,7 @@ fmt / clippy / test / cargo-deny の 4 ジョブ実体は Fandhe-AI/actions の 
 
 ## ai-review（PR 自動レビュー）
 
-`.github/workflows/ai-review.yml`（旧 `.github/workflows/codex-review.yml`）は Fandhe-AI/actions の `ai-review-multi.yml` を `@latest` で呼び出す薄い wrapper（イシュー #326・PR #350 で codex-review として導入、その後 ai-review〈provider: codex〉を経て、複数 provider の同時レビュー〈ai-review-multi〉へ移行。fandhe-backend / local-llm-server と同型）。ジョブ ID `ai-review` の下で呼び出し、provider ごとの子ジョブ（`ai-review / codex / review` 等。codex・antigravity と、local LLM の `ai-review / local-llm / *`）と集約ジョブ `ai-review / ai-review-gate` が HEAD へ報告される。**ruleset の required は `ai-review / ai-review-gate`（integration_id 15368）1 本だけ**（オーナー決定 2026-12-06・12-07）。gate は `needs` で codex・antigravity の成功を集約し、両方がレビューを実行して通ったときだけ成功する（fork の PR と `skip-branch-prefixes` の一致は除く）。local LLM は `needs` には入れず、gate のステップが同じ run の local-llm の結果（総括レビュー末尾の隠しマーカー）を最大 30 分待って読み、判定に含める。gate を落とすのは local LLM が最後まで完走して P0/P1 を出したときだけで、時間切れ・接続不可・未完了・失敗・取り消し・skipped・`local-llm: false`・結果が読めない・codex と antigravity の終了後 30 分以内に結果が出ないときは「未実施」として通す（2026-12-08 オーナー決定。Fandhe-AI/actions#512）。provider ごとの context は required に入れない（G0 との関係と `coveredChecks` の宣言は「ワークフロー設計」節の重複列挙の項）。
-
-- **Fandhe-AI/actions への `uses:` 参照は可変タグ `@latest` を使う**（他の reusable workflow・composite action と同じ方針、「ベースライン品質ゲート」節参照）
-- runner は**ジョブごとに分かれる**: review ジョブ（codex・antigravity・local LLM）は wrapper で runner を指定しない（呼び出し先が provider ごとの self-hosted 専用 runner〈ラベルは provider 名、local LLM は `llm`〉を持つ。「runner」節の例外 1）。`preflight`・`post_feedback` は共通の `post-feedback-runner` 入力に、集約の `ai-review-gate` は別入力の `gate-runner` に従う（`preflight` 専用の入力はない。gate は `post-feedback-runner` に従わず、`gate-runner` が空なら public は `ubuntu-latest`）。**`post-feedback-runner` は明示指定する**（`gate-runner` はホステッドのままなら省略してよい）。値は `ubuntu-latest`（GitHub ホステッド。資格情報に触れないため public 区分の既定）または `gha-light-public`（org のセルフホストの軽量ランナー〈public 用〉。「runner」節の例外 2。承認済み 2026-12-09。条件は Fandhe-AI/actions の `docs/runner-policy.md` §3 が正）。これは review ジョブの専用 runner の例外とは別枠で、wrapper のこの 2 入力に書く `gha-light-public` は gate / preflight / post_feedback に限った許可であり、review ジョブの runner や `runner`・`runner-label` は広げない（軽量の job の `runs-on` は例外 2 の (b)）。入力が空の場合の reusable workflow 側既定値はリポジトリ可視性依存〈private なら `self-hosted`〉のため、public 区分でも明示指定を省略しない
-- `skip-branch-prefixes: chore/skills-update-,chore/submodule-update-` を指定し、update-external.yml が生成する日次同期 PR の review をスキップする（上流取り込みそのもので当該 PR では直せないため。判定はブランチ名接頭辞のみで行う受容済み残留リスク。詳細は Fandhe-AI/actions の `ai-review/README.md` 参照）
-- 資格情報は各 provider のランナー内の決まったパスから読むため、有効化用の Actions variable / secret の設定は要らない（wrapper の冒頭コメント参照。旧 `CODEX_HOME_DIR` は使わない）
-- レビュー基準は `.github/ai-review/prompts/review.md`（カスタム版、イシュー #376。旧 `.github/codex/prompts/review.md` から移植）と `AGENTS.md`（リポジトリ観点の正。両者の優先度定義が矛盾する場合は AGENTS.md を優先）を正とする。CLAUDE.md・`.claude/rules/` から抽出したリポジトリ固有基準（P0/P1 格上げ項目）を両ファイルへ整合させて反映する方式。規約側（deps-policy / coding-rust / security / ci）を変更した際は prompt・AGENTS.md 双方との乖離を確認する。制御ファイルは PR の base コミットから読まれるため、変更はマージ後の PR から反映される（当の PR 自身のレビューには反映されない）
+本節は `.claude/rules/ci-ai-review.md` へ移した（`.github/workflows/ai-review.yml` の編集時に読み込まれる）。
 
 ## ワークフロー設計（Fandhe-AI/local-llm-server・fandhe-multi-platform と同一方針。本リポ固有ジョブに適用）
 
@@ -64,16 +67,7 @@ fmt / clippy / test / cargo-deny の 4 ジョブ実体は Fandhe-AI/actions の 
 
 ## release.yml（crates.io publish。イシュー #884・Fandhe-AI/actions#413）
 
-`.github/workflows/release.yml` は公開 9 クレートの crates.io 公開を担う唯一のワークフロー。処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（package / build / verify / precheck〔dry-run のときだけ〕/ publish〔publish のときだけ〕。設計の正は同リポジトリの `docs/crates-release.md`）で、`release.yml` は入力・権限・直列化・リポジトリ固有の検査だけを持つ。手順の正は `docs/crates-io-publishing-order.md` §9・§11・§12 とし、本節では CI 規約上の位置づけのみを記す。
-
-- **トリガーは `workflow_dispatch` のみ**（タグ push トリガーは不採用。#884・#885）。認証は crates.io の Trusted Publishing（`auth: oidc`。#884 ではトークンを採用していたが、Fandhe-AI/actions のツリー #394 の Phase 3〈Fandhe-AI/actions#421〉で OIDC に移した）。crates.io 側の登録（owner `Fandhe-AI`・repository `fandhe-ai`・workflow `release.yml`・environment `crates-io-release`）は公開 9 クレートにある。Trusted Publishing は既存のクレートにしか登録できないため、新規クレートの初回公開は `release.yml` では行えず、所有者の手順（`docs/crates-io-publishing-order.md` §9.6）による。入力は `crate`（公開 9 クレートの choice と `all`）・`version`・`mode`（既定 `dry-run-only`）・`expected_sha`。旧 `release-all.yml` は `crate: all` に統合した。Trusted Publishing の登録はファイル名 `release.yml` と environment `crates-io-release` で照合されるため、公開のワークフローを別ファイルに分けず、どちらの名前も変えない
-- **`uses:` は `@latest`**: `Fandhe-AI/actions` への参照は「ベースライン品質ゲート」節と同じく `@latest` で、例外はない（2026-12-06 に置いた 40 桁 SHA 固定の例外は、2026-12-11 のオーナー決定「Fandhe-AI org のものは安全とする」で撤回した）。共通側の変更は次の公開からそのまま取り込まれるため、公開前に dry-run（`mode: dry-run-only`）で確かめる。共通側の tools は `job.workflow_sha`（呼び出し時に解決された SHA）から取得するので、`@latest` で呼んでも解決後の SHA で動く
-- **`crates-io-owners`**: `release` の `with:` に crates.io の owner の集合（今は 9 クレートとも user の `aLiz-Nancy` だけ）を渡す。Trusted Publishing は crates.io の owner を確かめないため、共通側が publish の認証より前に、対象の全 owner がこの集合に含まれることを照合する（Fandhe-AI/actions の `docs/crates-release.md` §7.7。`auth: oidc` の `mode: publish` では必須で、空だと dry-run の `release / precheck` も失敗する）。crates.io の owner を変えたら同じ PR で更新する
-- **dry-run の `release / precheck`**: `mode: dry-run-only` のときだけ動き、publish ジョブの認証より前の検査を実 cargo で流す（`contents: read` だけ・トークンと environment なし。Fandhe-AI/actions#541・#543）。dry-run の run のジョブは `release / package`・`release / build (ubuntu-latest)`・`release / verify`・`release / precheck` が success、`release / publish` が skipped になる。全件が公開済みの版の dry-run は verify と precheck が失敗する（仕様どおり）
-- **権限**: トップレベルは `permissions: {}`。`release` ジョブ（`uses:`）の permissions がそのまま共通側の publish ジョブの権限になる（publish は自分では宣言しない。同設計 §7.5）ため、`auth: oidc` に合わせて `contents: read` と `id-token: write` だけにし、ほかの権限を足さない。`id-token: write` は `release` ジョブにだけ付け、`ref-guard` ジョブ（`permissions: {}`）などほかのジョブには付けない。渡し忘れると共通側の publish ジョブが認証より前に固定文で失敗する
-- **`mode: publish` の承認境界**: `ref-guard` ジョブが main 以外の ref からの `mode: publish` を明示的に失敗させ（`release` ジョブは `needs` で待つ）、共通側が `expected_sha` と実行コミットの一致を検査する。publish ジョブは environment `crates-io-release`（required reviewers・deployment branch は main のみ。GitHub 側の設定で、本ワークフロー自体では代替できない）の承認を経る
-- **秘密情報**: `release.yml` は secret を渡さない（`secrets:` も `secrets: inherit` も書かない）。公開に使う crates.io のトークンは、共通側の publish ジョブが ID トークンと交換して得る短期トークン（30 分有効）で、公開のステップにだけ入る。org secret `CARGO_REGISTRY_TOKEN` は参照しない（削除と旧トークンの失効は所有者の作業で、Fandhe-AI/actions#422 で扱う）。トークンの値をログ・docs に書かない
-- **PR の required status checks（ruleset `main-protection`）には含めない**: `workflow_dispatch` 専用のため PR 上では起動されず、required 化すると当該チェックが永久に pending 化しマージ不能になる
+本節は `.claude/rules/ci-release.md` へ移した（`.github/workflows/release.yml` の編集時に読み込まれる）。
 
 ## update-external.yml
 
@@ -81,13 +75,7 @@ fmt / clippy / test / cargo-deny の 4 ジョブ実体は Fandhe-AI/actions の 
 
 ## main-red-notify.yml
 
-- `.github/workflows/main-red-notify.yml` は、`ci.yml`（name: `CI`）の main への push の run が success 以外で終わったら Issue で知らせ、success に戻ったら close する。Fandhe-AI/actions の `main-red-issue` action を `@latest` で呼ぶ wrapper で、判定・Issue の管理（ラベル `main-red:<workflow_id>`）・前提条件は上流の `main-red-issue/README.md` を正とする
-- **新規 workflow を作らない（`github-actions.md` のチェックリスト）の例外**: `workflow_run` は監視する workflow の完了で別の workflow として起動する仕組みのため、`ci.yml` へのジョブ追加では作れない。`ci.yml` のジョブではないため `ci-complete` の `needs` に入れず、ruleset の required status checks にも登録しない（`workflow_run` の check-run は既定ブランチの commit に付き、PR の HEAD には出ない。品質ゲートではなく通知）
-- **権限**: トップレベルは `permissions: {}` とし、ジョブにだけ `actions: read`・`contents: read`・`issues: write` を付ける（Issue の起票・close とラベルの作成に `issues: write`、監視する workflow の run の一覧に `actions: read`、ブランチの ref の確認に `contents: read`。`github.token` だけを使い PAT は使わない）。`guardrail-regression-schedule.yml` などの `report` ジョブと同じく、Issue の操作に限って昇格する
-- **fork PR 対策（上の「ワークフロー設計」節）との関係**: `workflow_run` は `pull_request_target` と同じく既定ブランチの定義と権限で動くトリガーだが、この workflow は checkout も artifact の取得もせず（PR のコードを動かさない）、`secrets.*` を参照せず、`github.token`（ジョブ単位の上記 3 権限）だけを使い、ジョブの `if` で同じリポジトリの main への push の run に限る（fork PR の run は event が `pull_request` のため起動しない）。「secrets を渡す `workflow_run`」には当たらない。この条件（checkout しない・secrets を使わない・`if` で絞る）を崩さない
-- `concurrency` は付けない（同じ group の待機枠の置き換えで新しい run の完了通知が取り消され、取りこぼすため）。`runs-on: gha-light-public`（軽量の job。「runner」節の例外 2。2026-12-10。checkout も secrets も使わず `github.token` で Issue を操作するだけのため）・`timeout-minutes: 5`
-- 監視する workflow の ID（`327853482`）は、ジョブの `if` と `workflow-id` の両方に固定値で書く（`workflows:` は名前で購読するため）。`ci.yml` の作り直しで ID が変わったら両方を書き換え、`ci.yml` の `name:` を変えたら `workflows:` と `workflow-name` も合わせる。ID は `gh api repos/Fandhe-AI/fandhe-ai/actions/workflows/ci.yml --jq '.id, .name, .path'` で読む
-- 前提: `ci.yml` の `on.push` は `branches` で絞り、`tags` / `tags-ignore` を付けない（タグの push の run を見分けられないため）。`ci.yml` の push には `paths` / `paths-ignore` を付けない（main への push は Markdown のみの変更でも全体を検査する。組織の CI 方針 Fandhe-AI/actions#227）ため、main への push は必ず CI の run ができ、その最新の run の結果で判定する
+本節は `.claude/rules/ci-main-red-notify.md` へ移した（`.github/workflows/main-red-notify.yml` の編集時に読み込まれる）。
 
 ## 秘密情報
 
