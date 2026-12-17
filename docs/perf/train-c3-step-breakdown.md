@@ -2360,3 +2360,110 @@ Phase 8（#5146。#5147〜#5153）の Metal カーネル高速化を入れた後
 - eager の `step_us` は計時の外の処理を含まず、再生（A・B）の `step_us` は step 全体を測る。A と B の間にこの非対称は無い。
 - loss_last は比べていない（eager は dropout を 1 回だけ設定し、再生は step ごとに設定する）。
 - 採否と次の手（#5183）は決めていない。fandhe-edge-model には書いていない。
+
+## 37. 下ろし方 B の再生 cb2 のカーネル別の GPU 時間（#5221）
+
+段 2a の下ろし方 B の再生 step で、2 個目の cb（cb2。逆伝播・予備のコピー・AdamW・後処理）をカーネル別に Mac mini で測った。§36 で B が A より長かった分（cb2 の GPU 時間 A 約 3.1 ms → B 約 11.3 ms）が、どのカーネルにあるかを見るため。試作（`proto/c3-ideal-metal`）の値は baseline にも目標にもしていない（参考）。
+
+**結論: cb2 の 11.37 ms のうち 10.96 ms（96.4%）が融合逆伝播 `conv_pool_multi_backward`（#5185）1 本。残りは embedding 逆伝播 0.33 ms・AdamW 0.07 ms で、GEMM・split・予備のコピー・行の埋め直しは 0.01 ms 未満。同じ回の A の cb2 は 3.10 ms。融合逆伝播の dX 役は 1 step に `info` を 8,322 万回読んで比べるが、当たり（fma の項）は 194 万回で、読む回数は当たりの 42.8 倍（決定的な数え上げ）。** 試作 v12 の対応カーネル（`ci_dxdw` の dX 0.56 ms・dW と db 0.38 ms。計り方が違う参考値）との差の原因候補は 37.5。直し方は後続の issue（#5222 ほか）。
+
+- 条件: Apple M4（Mac mini）・2026-12-17 UTC 01:10Z〜01:53Z（hw-lock を 1 回取って保持）・T=135・batch 64・層 0・mask add・`--fused-pool public`・`--replay on`。Metal System Trace（Thread Activity なし）・warmup 10・計測 40 step。
+- 版: main `b3b078f7b` に手順を足した `79dbae929`（測定器は同じ版の `c3_train_breakdown`）。3 つのバイナリは run.rs に Mac の作業コピーでだけパッチを当てたものとの違いだけ（base: なし、split: `split.patch`＝cb2 の部品の間で `ops.submit_device_work()` を 7 か所呼んで cb を分ける、count: `count.patch`＝info の読み出し回数を数える）。リポジトリの crates/ は変えていない。
+- 手順・判定規則は計測前に `replay-2a-b-kernels/PROCEDURE.txt` へ固定し、先にコミットした（`a59d56803`）。1 回目の駆動はバイナリのファイル名を変えたため集計がプロセス名で cb を選べず、値を使う前に止めて駆動だけを直し（`79dbae929`）、全体を最初から取り直した（判定規則は変えていない）。
+- 正しさ: base・split とも `--verify-replay 60`（metal・B）が rc=0・`"pass":true`（不一致要素 0・再生 59 step。`k/`）。
+- 全 18 run が有効（全 step 再生・待ち 2・batch 2・diverged 0・影の不一致 0・40 組のラベルの並び・周期と jsonl の差 5% 以内）。loss_first は 3 経路とも 2.1988368。事後ゲートで捨てた run 0 件・取り直し 0 件。
+- 出典: `docs/perf/logs/train-c3-breakdown-4701/replay-2a-b-kernels/`（`aggregate.txt`・`trace/`・`count/`・`k/`・`driver.log`・`bin-sha256.txt`）。
+
+### 37.1 cb2 のカーネル別の GPU 時間（ms。run 内は 40 step の中央値、表は 6 run の中央値〔min–max〕）
+
+#5221 の受け入れ条件は「5 回の中央値」だが、経路の順を回す 3 round × 2 枠に合わせて 6 run にした（PROCEDURE.txt で計測前に固定。中央値は 6 run の中央 2 つの平均）。
+
+値は重なりを除いた GPU 時間（排他時間。cb 番号順に、それより前の cb の区間の和集合に含まれない部分だけを数える）。予備のコピーは依存が無いため前の cb と重なって走り、排他時間は 0 になる（区間の長さ 10.342 ms）。split も一部が重なる（区間の長さ 0.008 ms・排他 0.006 ms）。計測後に集計の誤りを直して再集計した（下の注）。
+
+| cb（split の分割単位） | 排他時間 | cb2 に占める割合 |
+| --- | --- | --- |
+| linear の dX（GEMM） | 0.005（0.004–0.005） | 0.0% |
+| linear の dW（GEMM） | 0.005（0.005–0.005） | 0.0% |
+| split_dropout_bwd × 3 | 0.006（0.006–0.006） | 0.1% |
+| **conv_pool_multi_backward** | **10.959（10.899–11.002）** | **96.4%** |
+| embedding_bwd_csr | 0.326（0.323–0.328） | 2.9% |
+| 予備のコピー（transpose × 3） | 0.000（0.000–0.000） | 0.0% |
+| adam_step × 9 | 0.066（0.060–0.069） | 0.6% |
+| fill_rows | 0.002（0.002–0.002） | 0.0% |
+| cb2 の和集合（分割版） | 11.370（11.317–11.401） | 100% |
+
+| 経路（非分割） | 1 個目の cb | cb2 | step_us_median（trace 下） |
+| --- | --- | --- | --- |
+| 下ろし方 B（bbase） | 2.210（2.206–2.214） | 11.333（11.313–11.360） | 14.553（14.476–14.594） |
+| 下ろし方 A（abase。参考） | 1.752（1.747–1.792） | 3.098（3.074–3.101） | 6.181（6.114–6.269） |
+
+- 分割の有効条件（計測前に固定）: cb2 の和集合は分割版 11.370・非分割 11.333 ms（差 +0.32%）、step 時間は 14.511・14.553 ms（差 −0.29%）で、どちらも 5% 以内。分割版のカーネル別の値を非分割の cb2 の内訳として使える。
+- 集計の訂正（計測後）: 当初の集計は前の cb の終わりを 1 点だけ持って重なりを除いたため、後の番号の cb が先に始まると、その間の隙間まで重なりとして除いていた。計上済みの区間の和集合との差をとる形に直し（`kernels_5221.py` の `exclusive`）、コミット済みの trace から再集計した。変わったのは split の排他時間（0.000→0.006 ms）と和集合（11.364→11.370 ms）・有効条件の差（+0.27%→+0.32%）だけで、融合逆伝播の値・割合と判定は変わらない。
+- B の cb2 から融合逆伝播を除くと約 0.4 ms。A の cb2（3.10 ms）は枝ごとの conv 逆伝播・dX の合流・転置を含む（A のカーネル別は測っていない）。
+
+### 37.2 融合逆伝播の dX 役が読む回数（count。1 step あたり。70 呼び出しの中央値〔min–max〕。2 回の実行で全行が一致）
+
+値はカーネル全体（dX 役のスレッド 64 × 16 × 135 = 138,240 本の和）。
+
+| 項目 | 回数 |
+| --- | --- |
+| 当たり表の語の検査（枝 × 有効な kw × 64 本の塊） | 4,106,240（一定） |
+| うちビットが立っていた | 1,300,280（31.7%） |
+| `info` を読んで比べた回数 | **83,217,920**（79.8M–87.2M） |
+| 当たり（fma の項。A の CSR・試作の `ctz` が回す回数と同じ） | **1,943,776**（1.93M–1.95M） |
+| 読む回数 ÷ 当たり | **42.8**（41.2–44.7） |
+| 1 スレッドあたり（読む・当たり） | 602.0・14.06 |
+| 詰め物位置（id = 0）の数・そこで読む回数 | 3,340／8,640 位置・341,504 |
+| 試作の方式で読む語の数（(枝, b, 32 本の塊, t)） | 8,212,480 |
+| dW 役の積の項（ids の解読と table の gather を伴う） | 7,775,104 |
+
+- 当たり数は arg から数えた値と全行で一致した。
+
+### 37.3 試作 v12（`PROTO_CI_SPLIT=1`。ms。3 run の中央値〔min–max〕。参考）
+
+| 区間 | ms |
+| --- | --- |
+| dx（`ci_dxdw` の dX 役） | 0.559（0.516–0.589） |
+| dw_db（`ci_dxdw` の dW・db 役。conv の AdamW を同じスレッドで行う） | 0.375（0.346–0.376） |
+| emb_sum（`ci_embsum`。embedding の AdamW を含む） | 0.037（0.035–0.037） |
+| 順伝播 fwd2・頭部 head | 1.159・0.075 |
+
+- 同じ hw-lock の中で 18 run の後に流した。試作の正しさの照合は省いた（`PROTO_CI_SKIP_VERIFY=1`）。値は cb の GPU 時間（GPUStartTime／GPUEndTime）で、37.1（Metal System Trace）と計り方が違う。v13_2a（段 2a の試作）は分割計測に対応していないため、同じ `ci_dxdw` を使う v12 で測った（dX の合流順の定義だけが違う）。試作の出力はコミットしていない。
+- 参考の比: main の融合逆伝播 10.96 ms に対し、試作の dx + dw_db は 0.93 ms。
+
+### 37.4 cb2 に積まれる dispatch（コードから読んだもの。main `79dbae929` 時点）
+
+cb2 は commit 1 回・compute encoder 1 つで、cb2 の途中に待ちはない（待ちは `crates/autodiff/src/replay/run.rs:1268` の 1 回）。下ろし方 B は 12 回の encode・20 dispatch。
+
+| # | 呼び出し（run.rs） | カーネル | grid × threadgroup（C3 の形） |
+| --- | --- | --- | --- |
+| 1 | linear の dX（`gemm_fp32_strict_into_device_tracked`。`[64,9]×[384,9]ᵀ`） | `gemm_tiled_bias_act`（`shaders/gemm.metal:349`） | 96 グループ × 256 |
+| 2 | linear の dW（`[64,384]ᵀ×[64,9]`） | 同上 | 24 グループ × 256 |
+| 3〜5 | `split_dropout_backward_tracked` × 3 枝 | `replay_split_dropout_bwd_f32`（`shaders/replay_small.metal:91`） | 各 32 グループ × 256 |
+| 6 | `conv_pool_multi_backward_tracked` | `conv_pool_multi_backward`（`shaders/replay_c3_backward.metal:82`） | dW・db 役 384 グループ（枝 × o = 3 × 128）＋ dX 役 540 グループ（64 × 16 × 135 スレッド）、各 256 |
+| 7 | `embedding_backward_csr_tracked` | `embedding_bwd_csr_f32`（`shaders/embedding_backward_csr.metal:329`） | 65 グループ × 256 |
+| 8〜10 | `snapshot_reserve`（予備のコピー） | `replay_transpose_f32` × 3 | 各 560 グループ × 256 |
+| 11 | grouped AdamW | `adam_step_f32` × 9 | 計 563 グループ × 256 |
+| 12 | 埋め込みの行 0 のゼロ戻し | `replay_fill_rows_u32` | 1 グループ |
+
+下ろし方 A は 6 の代わりに、枝ごとの `conv1d_relu_add_max_dx_f32`・`conv1d_relu_add_max_dwdb_tg_f32`（3 × 2）、dX の合流 `replay_residual_add_f32` × 2（各 552,960 スレッド）、転置 `replay_transpose_f32` × 1 を積む。
+
+### 37.5 試作との差分（遅さの原因候補。直し方は後続の issue）
+
+試作は `proto/c3-ideal-metal`（`14a96d0b9`）の `crates/backend-metal/src/proto_c3_stage2/ideal_msl.metal` の `ci_dxdw`（`dx4`・`dwdb_tg`）と `ci_embsum`。main は `crates/backend-metal/src/shaders/replay_c3_backward.metal`。
+
+1. dX の当たりの探し方（最有力。37.2 の回数で裏づけ。読む回数は当たりの 42.8 倍）: main の当たり表は (n, 64 本の o の塊) ごとの tp のビットで、ビットが立つと塊の 64 本すべての `info` を読んで比べる（`replay_c3_backward.metal:316–349`。表は順伝播 `replay_c3_fused.metal:422` が書く）。試作は (枝, b, 32 本の塊, t) ごとに当たりの co の集合を語で持ち、`ctz` で当たりだけを回す（`ideal_msl.metal:1277–1290`）。A はホストの CSR の当たり表（`conv_pool_fused_backward.metal:258–298`）。`ctz` は塊昇順・ビット昇順＝o 昇順に回るので、bit 一致の制約（o 昇順の f32 fma の連鎖 → kw 昇順の soft-f64）は試作の方式でも保てる。
+2. dX の書き込みがまとまらない: main は隣のスレッドが隣の s を受け持ち、出力 `[N,T,C]` へ c（64）要素おきに書く（`replay_c3_backward.metal:257–267`・`:383`）。試作は c を最も速く回し、隣のスレッドが隣のアドレスへ書く（`ideal_msl.metal:1255`・`:1310–1318`）。
+3. 詰め物位置: 試作は id = 0 の位置に 0 を書いて返す（`ideal_msl.metal:1257–1260`）。main は全位置を計算する（行 0 の勾配は捨てられる）。
+4. dW 役の読み方: main はスレッドが (c, kw)（c = e / k）を受け持ち、項ごとに ids を `rc3_decode_id` で解いて table を読む（`replay_c3_backward.metal:193–219`）。同じ id を 64 スレッドがそれぞれ解き、隣のスレッドは kw 違いで別の行を読む。threadgroup は 256 で、k=7（448 要素）は 2 周、k=3 は 64 スレッドが遊ぶ。試作は (b, j) ごとの id を threadgroup memory へ先に解き（`ideal_msl.metal:1131–1135`）、c を最も速く回して行を連続で読む（threadgroup 512）。`info` の並びも main は n が外側（`replay_c3_backward.metal:167`）、試作は b が最も速い。
+5. 形が実行時の値: main は形・パラメータを `params[]` から実行時に読み、添字ごとに境界検査をする。試作は `#define` の定数で展開する。境界検査は REQ-8 で外せない。
+6. 当たり 0 件の kw: main は +0 を soft-f64 へ足す（`replay_c3_backward.metal:365–368`）。試作は当たりが無ければ足さない（`ideal_msl.metal:1291`。初期値 +0 なので結果は同じ）。
+7. 精度の扱いは差がない: どちらも正確和の高速経路（main `ebc_x_*`・試作 XACC）を持ち、dX の合流順は eager に合わせる（試作 v13_2a も同じ。v12 は合流順の定義だけが違う）。
+
+### 37.6 制約
+
+- 機体は Mac mini（M4）1 台・1 日。M5・M4 Max・CUDA・fill・層 a・b・d は測っていない。
+- 融合逆伝播の中の dX 役と dW・db 役の時間は分けていない（1 dispatch のため。dX 役の仮説は #5222 の修正で確かめる）。37.2 は回数で、時間ではない。
+- split は cb の数が増える（1 step 2 個 → 9 個）。有効条件（和集合と step 時間の差 5% 以内）は満たした。
+- A のカーネル別は測っていない（cb2 の大きさだけ）。
+- 採否と次の手は決めていない。fandhe-edge-model には書いていない。

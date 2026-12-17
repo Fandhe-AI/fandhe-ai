@@ -1,0 +1,82 @@
+段 2a の下ろし方 B の再生 step で、2 個目の cb（cb2。逆伝播・予備・AdamW・後処理）をカーネル別に Mac mini で測る手順と判定規則（イシュー #5221）。型は ../replay-2a-b/PROCEDURE.txt（#5187）。計測前に固定してコミットする。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（判定値が変わらないことを示す）だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§37）に記録する。
+試作の実測値は baseline にも目標にもしない（比較の参考に限る）。本体のカーネル・公開面・依存・許容誤差・crates/・scripts/ は変えない。直し方は後続の issue（#5222 ほか）で扱う。fandhe-edge-model には書かない。
+
+版: main の計測前コミット（この PROCEDURE を入れたコミット。sha は driver.log と bin-sha256.txt）。測定器は同じ版の crates/facade/examples/c3_train_breakdown.rs。
+- 測定の途中で main が進んでも、測る版は変えない。
+- 3 つのバイナリを同じ版から作る。違いは crates/autodiff/src/replay/run.rs に Mac の作業コピーでだけ当てるパッチの有無だけ（リポジトリの crates/ は変えない）。
+  - base: パッチなし。
+  - split: 同じディレクトリの split.patch を当てたもの。cb2 の部品の間で `ops.submit_device_work()`（待たない commit。公開済みの BackendOps のメソッド）を 7 か所呼び、cb2 を部品ごとの cb に分ける。待ちの回数・計算・値は変えない（変わらないことは 1. と 2. で確かめる）。
+  - count: 同じディレクトリの count.patch を当てたもの。下ろし方 B の待ち 1 の後に info・bits を読み、融合逆伝播 `conv_pool_multi_backward`（crates/backend-metal/src/shaders/replay_c3_backward.metal）の dX 役・dW 役と同じ走査で回数を数え、環境変数 C3_5221_COUNT_OUT の指すファイルへ 1 呼び出し 1 行の JSON を追記する。時間は測らない（ダウンロードが増えるため）。
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0・マスク add・`--fused-pool public`・release・`--replay on`。M5・M4 Max・CUDA・fill は測らない。powermetrics・sudo・caffeinate は使わない。Mac mini の設定は変えない。
+全体を UTC の同じ 1 暦日に、hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5221-<pid>`、trap で解放）を 1 回取って測る。UTC の暦日が変わったら中断する。駆動は同じディレクトリの driver.sh。hw-lock をほかの owner が持っていれば待つ（消さない。最大 60 分）。終了時は自分の owner のときだけ解放する。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。上限 30 分。pgrep -f は使わない）、前後に ps ゲート 2 本（リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh〔窓 30 秒〕と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。sha256 は bin-sha256.txt。
+
+動作確認（値は使わない・規則に影響しない）: 手順を固める前に、#5221 の調査で base と split 相当（split.patch と同じ 7 か所）を Mac の作業コピーで 1 回ずつ流した（2026-12-17 UTC。hw-lock を取って実施。20 step・warmup 5 の Metal System Trace 各 1 本）。
+- split で cb2 が部品ごとの cb に分かれ、metal-gpu-intervals と metal-application-encoders-list から cb ごとの GPU 区間とラベルが取れること。
+- 予備のコピー（replay_transpose）の cb は依存が無いため前の cb と重なって走り、区間の長さは重なりを含むこと。そこで値は「重なりを除いた GPU 時間」とする（下の定義）。
+- このとき conv_pool_multi_backward の cb が約 10.9 ms、非分割の cb2 が約 11.3 ms と見た。規則はこの値を見て変えていない（有効条件の 5% は調査の計画で先に決めた値）。
+
+0. 正しさ（先行確認）: 次のどれかが不成立なら測らずに止めて所有者に戻す（tolerance は触らない）。
+- base と split のそれぞれで `--device metal --layer 0 --seq-len 135 --fused-pool public --replay on --replay-lowering b --verify-replay 60` が rc=0 かつ最終行 `kind:"verify_replay"` が `"pass":true`（k/verify-replay-metal-b-<base|split>.jsonl）。
+
+1. info の読み出し回数（count。決定的）: count バイナリで `--device metal --replay on --replay-lowering b --steps 60 --warmup 10`（他は上の条件）を 2 回流す（count/c1.jsonl・count/c2.jsonl）。
+- 2 回の行の並びが完全に一致すること（決定的であること）。不一致なら「判定不能」と書く。
+- 1 行の値は (n, s)〔batch 64 × T 135 = 8640 位置〕の和。dX 役のスレッド数はこの c_groups 倍（ceil(64/4)=16）で、カーネル全体の回数は値 × c_groups。
+  - bit_checks: dX 役の当たり表の語の検査回数（枝 × 有効な kw × 64 本の塊）
+  - bits_set: そのうちビットが立っていた回数
+  - info_reads: ビットが立った塊の中で info を読んで比べた回数（塊の o を全部回す）
+  - hits: そのうち info == tp だった回数（= fma の項数。試作・A の当たり表が回す回数と同じ）
+  - hits_from_arg: arg から数えた当たり数（hits と一致すること。不一致なら count パッチの不具合として「判定不能」）
+  - pad_positions・pad_info_reads・pad_hits: id が padding_idx の位置の分
+  - word32_reads: 試作の方式（(枝, b, 32 本の塊, t) の語を読む）なら読む語の数
+  - dw_terms: dW 役の積の項数（tp >= 0 かつ i が範囲内の (n, kw) × c）
+- 値: 全行の中央値と min–max。比 info_reads / hits を出す。
+
+2. カーネル別の GPU 時間（Metal System Trace だけ・Thread Activity なし・warmup 10・計測 40 step）:
+- 経路は bsplit（split・`--replay-lowering b`）・bbase（base・`--replay-lowering b`）・abase（base・下ろし方 A）の 3 つ。各 6 run（3 round × 2 枠）。6 枠を通し番号 s=0〜5 とし、枠 s では経路の順を s 個ずつ回転する（s=0: bsplit→bbase→abase、s=1: bbase→abase→bsplit、s=2: abase→bsplit→bbase、以降繰り返し）。
+- rec.sh は scripts/bench/framework-compare/run_gpu_trace_c3_4972.sh に ../replay-2a-b/rec.sh.patch（#5187 のもの）を当てたもの。環境変数 C3_NO_THREAD_ACTIVITY=1・C3_EXTRA_TABLES=metal-application-encoders-list・C3_FUSED_POOL=public・C3_REPLAY=on・C3_REPLAY_LOWERING=b（abase は空）。各 run は同じディレクトリの kernels_5221.py `extract` で cbk.tsv.gz（cb 番号・GPU 区間・ラベル）にし、xml は消す。
+- step の切り出し: プロセスの cb を cb 番号の昇順に並べ、最後の step の末尾ラベルより後ろの cb を除き、末尾から K 個ずつ 40 組を取る。各組のラベルの並びが次と一致すること（不一致の run は無効）。
+  - bsplit（K=9）: embed_conv_pool_multi_forward, gemm_weight_and_bias_grad, gemm_weight_and_bias_grad, replay_split_dropout_bwd, conv_pool_multi_backward, replay_embedding_bwd_csr, replay_transpose, adam_step_f32, replay_fill_rows
+  - bbase（K=2）: embed_conv_pool_multi_forward, gemm_weight_and_bias_grad
+  - abase（K=2）: <1 個目は run 内で 1 種類>, gemm_weight_and_bias_grad
+- 重なりを除いた GPU 時間（排他時間）: 組ごとに、E を 1 個目の cb の GPU 区間の終わりとし、2 個目以降の cb を cb 番号順に、その cb の区間（行が割れていれば開始順）ごとに max(0, 終わり − max(始まり, E)) を足して E を max(E, 終わり) へ進める。cb2 の和集合 U = 2 個目以降の排他時間の和（cb2 の部品が GPU を占めた長さ）。区間の長さ（重なりを含む）も参考に出す。
+- run の値: 40 組の中央値（位置ごとの排他時間・区間の長さ・U・1 個目の cb の長さ）。経路の値: 6 run の中央値と min–max。
+- run の有効条件（どれかが不成立なら無効。取り直し最大 3 回。取り直しても成立しない経路は「不成立」と書き、推定で埋めない）:
+  - example.jsonl: all_finite・pad_row_zero・steps=40・replay="on"・replay_applied_steps=40・replay_eager_steps=0・待ち min=max=2・batch min=max=2・diverged 0・影の不一致 0・replay_fallbacks が `{"state_not_imported":1}` だけ・bsplit／bbase は `"replay_lowering":"b"`、abase は replay_lowering キーなし。
+  - 40 組のラベルの並びが上と一致。
+  - 周期（隣り合う組の 1 個目の cb の GPU 開始の差の中央値）と jsonl の step_us_median の差が 5% 以内。
+  - loss_first が経路内の全 run で一致し、bsplit と bbase の間でも一致（分割は値を変えない）。
+- 分割の有効条件（経路間。両方満たすときだけ、bsplit のカーネル別の値を非分割の cb2 の内訳として使う）:
+  - |med(U, bsplit) − med(U, bbase)| ≤ 0.05 × med(U, bbase)
+  - |med(step_us_median, bsplit) − med(step_us_median, bbase)| ≤ 0.05 × med(step_us_median, bbase)（step_us_median は trace の run の jsonl の値）
+  満たさない場合は bsplit の値を「参考（分割の有効条件不成立）」と書く。
+- abase は A の cb2 の大きさを並べるための参考（A のカーネル別は測らない）。
+
+3. 試作（参考）: proto/c3-ideal-metal（14a96d0b9）を git archive で Mac のリポジトリ外のディレクトリへ置き、v12 を `PROTO_CI=1 PROTO_CI_VARS=v12 PROTO_CI_MASKS=add PROTO_CI_SPLIT=1 PROTO_CI_SKIP_VERIFY=1 PROTO_CI_WARMUP=10 PROTO_CI_STEPS=40 PROTO_CI_OUT=<リポジトリ外>` の `cargo test -p fandhe-ai-backend-metal --release --lib proto_c3_stage2::ideal -- --ignored --nocapture --test-threads=1` で 3 回流す（2. の後・同じ hw-lock の中）。
+- v13_2a（段 2a の試作）は分割計測に対応していない（eager 頭部の変種）。v12 の逆伝播前段 `ci_dxdw` は v13_2a と同じカーネルで、dX の合流順の定義だけが違う。
+- 値: 各 run の groups_ms（dx・dw_db・emb_sum など。cb の GPU 時間を MTLCommandBuffer の GPUStartTime／GPUEndTime で測ったもの）を 3 run の中央値と min–max で写す。計り方が 2. と違うので差は参考。試作の出力ファイルはコミットしない（ms の値だけを aggregate.txt に写す）。試作の proto-logs は使わない・引用しない。正しさの照合は省く（PROTO_CI_SKIP_VERIFY=1。値は参考のため）。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（最大 40 分）。事後ゲートが発火した run は値を捨てて取り直す（同じ run を最大 3 回）。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・UTC の暦日をまたぐ場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。推定値・合成値で穴を埋めない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep で 0 件を確かめる。.trace の原本と未匿名の export・ゲートのログ・ビルドログは commit しない。
+commit するもの: driver.log、bin-sha256.txt、k/ の verify、count/ の jsonl、trace/<run>/example.jsonl・cbk.tsv.gz、集計の出力 aggregate.txt。commit しないもの: .trace の原本・xml の export・ビルドログ・ゲートのログ・stdout・試作の出力。
+範囲外: 融合カーネルの中の dX 役と dW 役の時間の分離（プローブ）、A のカーネル別、層 a・b・d、fill、M5/M4 Max/CUDA、直し方の試作。
+
+制約（計測前に分かっているもの）:
+- split は cb の数が増えるため、cb ごとの開始待ちが増える。値の有効性は 2. の分割の有効条件で見る。
+- 1 個目の cb（順伝播）は分割していない。
+- 測るのは Apple M4・1 台・1 日。
+
+実施記録（測定後に追記する）:
+- 版: 手順の固定は `a59d56803`。測った版は `79dbae929`（駆動のバイナリの置き場所だけを直したもの。下記）。3 バイナリ・パッチ・集計・駆動・rec.sh・ps ゲートの sha256 は bin-sha256.txt（測った時点の `79dbae929` の split.patch・count.patch・kernels_5221.py・driver.sh と一致。kernels_5221.py と driver.sh は下の集計の訂正で後から変えた）。
+- 1 回目の駆動（2026-12-17 UTC 00:58Z〜01:08Z）は、バイナリを bin/<種類> というファイル名で置いたため、プロセス名で cb を選ぶ kernels_5221.py の extract が 0 行になった（bsplit-r1-a で判明）。値を使う前に駆動を止め（自分の駆動だけを TERM で止め、hw-lock は trap で解放）、置き場所を bin/<種類>/c3_train_breakdown に直してコミットし（`79dbae929`）、ビルドから全体を取り直した。判定規則・集計は変えていない。1 回目の出力は使わず、コミットしていない。
+- 機体・日時: Mac mini（Apple M4）、2026-12-17 UTC の 01:10Z〜01:53Z。hw-lock を 1 回取って保持した（開始時にほかの owner はいなかった）。駆動は driver.sh 79dbae929（driver.log）。
+- 先行確認: base・split とも `--verify-replay 60` が rc=0・pass:true（不一致要素 0・再生 59 step。k/）。
+- count: 2 回の 70 行が完全に一致（決定的）。hits と hits_from_arg は全行で一致。
+- trace: 18／18 run が有効。事後ゲートで捨てて取り直した run 0 件。事前ゲートの発火 0 件。中断なし（1 回目の駆動の停止は上記）。分割の有効条件は成立（和集合 +0.32%・step −0.29%。下の集計の訂正の後の値）。
+- 試作 v12: 3 run とも完了（losses_finite）。値は aggregate.txt の 3.（ms のみ）。
+- 判定規則は上の本文から変えていない。
+- 集計の訂正（計測後・PR レビューの指摘）: 上の排他時間の規則（E を 1 点だけ持って進める）は、後の番号の cb が先に始まると、その間の隙間まで重なりとして除く。kernels_5221.py の exclusive を「それより前の cb の区間の和集合に含まれない長さ」に直し、コミット済みの trace・k・count から 0.〜2. を再集計して aggregate.txt を差し替えた（3. の試作は入力をコミットしていないので元の値のまま）。変わったのは split_dropout_bwd の排他 0.000→0.006 ms・和集合 U 11.364→11.370 ms・有効条件の差 +0.27%→+0.32% だけで、融合逆伝播 10.959 ms・96.4% と判定は変わらない。driver.sh も集計の失敗を完了扱いにしないよう直した（測った版の駆動の動作には影響しない）。結果は docs/perf/train-c3-step-breakdown.md §37。
+- 匿名化: ユーザー名・ホスト名・/Users/・IPv4 の grep は、上の匿名化規則の文面 1 か所を除き 0 件。
+- 後片付け: Mac の作業ディレクトリを削除し、hw-lock が無いことを確かめた。

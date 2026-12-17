@@ -1,0 +1,83 @@
+== 0. 正しさ（--verify-replay 60・metal・下ろし方 B）
+base pass=True mismatch_elems=0 replayed_steps=59
+split pass=True mismatch_elems=0 replayed_steps=59
+
+== 1. info の読み出し回数（count。値は (n, s) 8640 位置の和。カーネル全体は × c_groups）
+決定的: 2 回の 70 行が完全に一致
+c_groups=16 positions=8640
+bit_checks med=256640 min=256640 max=256640（カーネル全体 med × c_groups = 4106240）
+bits_set med=81267 min=77935 max=85166（カーネル全体 med × c_groups = 1300280）
+info_reads med=5201120 min=4987840 max=5450624（カーネル全体 med × c_groups = 83217920）
+hits med=121486 min=120814 max=121899（カーネル全体 med × c_groups = 1943776）
+hits_from_arg med=121486 min=120814 max=121899（カーネル全体 med × c_groups = 1943776）
+pad_positions med=3340 min=2747 max=3777（カーネル全体 med × c_groups = 53440）
+pad_info_reads med=21344 min=15488 max=24128（カーネル全体 med × c_groups = 341504）
+pad_hits med=420 min=305 max=513（カーネル全体 med × c_groups = 6720）
+word32_reads med=513280 min=513280 max=513280（カーネル全体 med × c_groups = 8212480）
+active_lanes med=24300 min=24145 max=24390（カーネル全体 med × c_groups = 24300）
+dw_terms med=7775104 min=7732096 max=7801536（カーネル全体 med × c_groups = 7775104）
+hits == hits_from_arg（全行）: True
+info_reads / hits: med=42.78 min=41.22 max=44.71
+bits_set / bit_checks: med=0.317
+info_reads / 位置: med=602.0、hits / 位置: med=14.06
+
+== 2. カーネル別の GPU 時間（ms。run 内は 40 step の中央値、表は 6 run の中央値（min–max））
+bsplit-r1-a 有効 step=14.510 period=14.478 cb1=2.215 U=11.341 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r1-b 有効 step=14.536 period=14.513 cb1=2.214 U=11.374 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r2-a 有効 step=14.546 period=14.550 cb1=2.211 U=11.401 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r2-b 有効 step=14.511 period=14.501 cb1=2.211 U=11.369 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r3-a 有効 step=14.492 period=14.489 cb1=2.214 U=11.370 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r3-b 有効 step=14.396 period=14.400 cb1=2.213 U=11.317 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bbase-r1-a 有効 step=14.476 period=14.478 cb1=2.206 U=11.313 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bbase-r1-b 有効 step=14.557 period=14.557 cb1=2.209 U=11.347 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bbase-r2-a 有効 step=14.594 period=14.527 cb1=2.214 U=11.360 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bbase-r2-b 有効 step=14.533 period=14.535 cb1=2.213 U=11.324 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bbase-r3-a 有効 step=14.549 period=14.562 cb1=2.211 U=11.318 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bbase-r3-b 有効 step=14.588 period=14.578 cb1=2.208 U=11.343 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+abase-r1-a 有効 step=6.114 period=6.108 cb1=1.747 U=3.074 loss_first=2.1988368 first=embedding_fwd_f32
+abase-r1-b 有効 step=6.269 period=6.270 cb1=1.792 U=3.098 loss_first=2.1988368 first=embedding_fwd_f32
+abase-r2-a 有効 step=6.199 period=6.205 cb1=1.752 U=3.100 loss_first=2.1988368 first=embedding_fwd_f32
+abase-r2-b 有効 step=6.186 period=6.198 cb1=1.755 U=3.097 loss_first=2.1988368 first=embedding_fwd_f32
+abase-r3-a 有効 step=6.177 period=6.165 cb1=1.752 U=3.094 loss_first=2.1988368 first=embedding_fwd_f32
+abase-r3-b 有効 step=6.171 period=6.162 cb1=1.750 U=3.101 loss_first=2.1988368 first=embedding_fwd_f32
+loss_first: {'bsplit': [2.1988368], 'bbase': [2.1988368], 'abase': [2.1988368]}
+loss_first の一致（経路内・bsplit と bbase）: True
+
+-- bsplit（有効 6／6）
+step_us_median: 14.511（14.396–14.546）
+1 個目の cb（区間の長さ）: 2.214（2.211–2.215）
+cb2 の和集合 U: 11.370（11.317–11.401）
+linear dX GEMM: 排他 0.005（0.004–0.005）／区間の長さ 0.005（0.004–0.005）
+linear dW GEMM: 排他 0.005（0.005–0.005）／区間の長さ 0.005（0.005–0.005）
+split_dropout_bwd ×3: 排他 0.006（0.006–0.006）／区間の長さ 0.008（0.007–0.008）
+conv_pool_multi_backward: 排他 10.959（10.899–11.002）／区間の長さ 10.959（10.899–11.002）
+embedding_bwd_csr: 排他 0.326（0.323–0.328）／区間の長さ 0.326（0.323–0.328）
+予備のコピー（transpose ×3）: 排他 0.000（0.000–0.000）／区間の長さ 10.342（10.283–10.373）
+adam_step ×9: 排他 0.066（0.060–0.069）／区間の長さ 0.066（0.060–0.069）
+fill_rows: 排他 0.002（0.002–0.002）／区間の長さ 0.002（0.002–0.002）
+割合（排他の中央値 ÷ U の中央値）: linear dX GEMM 0.0%・linear dW GEMM 0.0%・split_dropout_bwd ×3 0.1%・conv_pool_multi_backward 96.4%・embedding_bwd_csr 2.9%・予備のコピー（transpose ×3） 0.0%・adam_step ×9 0.6%・fill_rows 0.0%
+
+-- bbase（有効 6／6）
+step_us_median: 14.553（14.476–14.594）
+1 個目の cb（区間の長さ）: 2.210（2.206–2.214）
+cb2 の和集合 U: 11.333（11.313–11.360）
+cb2: 排他 11.333（11.313–11.360）／区間の長さ 11.333（11.313–11.360）
+
+-- abase（有効 6／6）
+step_us_median: 6.181（6.114–6.269）
+1 個目の cb（区間の長さ）: 1.752（1.747–1.792）
+cb2 の和集合 U: 3.098（3.074–3.101）
+cb2: 排他 3.098（3.074–3.101）／区間の長さ 3.098（3.074–3.101）
+
+分割の有効条件: U bsplit 11.370 vs bbase 11.333（差 +0.32%）→ True、step bsplit 14.511 vs bbase 14.553（差 -0.29%）→ True → 有効
+
+== 3. 試作 v12（PROTO_CI_SPLIT=1。ms。3 run の中央値（min–max）。参考）
+run 数 3
+fwd2: 1.159（1.078–1.263）
+head: 0.075（0.072–0.079）
+dx: 0.559（0.516–0.589）
+dw_db: 0.375（0.346–0.376）
+emb_sum: 0.037（0.035–0.037）
+groups_sum_ms: 2.205（2.047–2.344）
+period_ms（分割下）: 2.567（2.398–2.678）
+losses_finite: [True, True, True]
