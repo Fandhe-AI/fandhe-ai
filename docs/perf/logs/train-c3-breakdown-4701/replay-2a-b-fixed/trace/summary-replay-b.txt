@@ -1,0 +1,42 @@
+== replayb-r1-a cb_total=113 cb/step=2 steps=40 valid_k_only=True
+jsonl_step_us=5939.9 period_us=5926.8 (K別 {1: 2730.4, 2: 5926.8})
+gpu_busy_us=4884.5 (min 4825.0 max 6187.7)
+pos	gpu_us	gap_before_us
+0	2213.0	601.1
+1	2670.4	478.6
+loss_first=2.1988368 all_finite=True pad_row_zero=True applied=40 eager=0 waits=(2, 2) diverged=0 shadows_mismatched=0 fallbacks={'state_not_imported': 1}
+== replayb-r1-b cb_total=113 cb/step=2 steps=40 valid_k_only=True
+jsonl_step_us=5904.8 period_us=5894.8 (K別 {1: 2644.3, 2: 5894.8})
+gpu_busy_us=4884.7 (min 4831.6 max 6231.8)
+pos	gpu_us	gap_before_us
+0	2212.4	583.9
+1	2675.4	448.8
+loss_first=2.1988368 all_finite=True pad_row_zero=True applied=40 eager=0 waits=(2, 2) diverged=0 shadows_mismatched=0 fallbacks={'state_not_imported': 1}
+== replayb-r2-a cb_total=113 cb/step=2 steps=40 valid_k_only=True
+jsonl_step_us=5925.0 period_us=5915.8 (K別 {1: 2665.4, 2: 5915.8})
+gpu_busy_us=4888.6 (min 2964.2 max 6319.7)
+pos	gpu_us	gap_before_us
+0	2215.5	577.6
+1	2680.9	434.7
+loss_first=2.1988368 all_finite=True pad_row_zero=True applied=40 eager=0 waits=(2, 2) diverged=0 shadows_mismatched=0 fallbacks={'state_not_imported': 1}
+== replayb-r2-b cb_total=113 cb/step=2 steps=40 valid_k_only=True
+jsonl_step_us=5981.2 period_us=5974.5 (K別 {1: 2667.9, 2: 5974.5})
+gpu_busy_us=4904.1 (min 4811.8 max 6399.6)
+pos	gpu_us	gap_before_us
+0	2226.5	598.4
+1	2682.0	485.4
+loss_first=2.1988368 all_finite=True pad_row_zero=True applied=40 eager=0 waits=(2, 2) diverged=0 shadows_mismatched=0 fallbacks={'state_not_imported': 1}
+== replayb-r3-a cb_total=113 cb/step=2 steps=40 valid_k_only=True
+jsonl_step_us=5914.0 period_us=5915.6 (K別 {1: 2711.5, 2: 5915.6})
+gpu_busy_us=4894.8 (min 4815.3 max 6340.4)
+pos	gpu_us	gap_before_us
+0	2215.4	566.4
+1	2683.4	464.5
+loss_first=2.1988368 all_finite=True pad_row_zero=True applied=40 eager=0 waits=(2, 2) diverged=0 shadows_mismatched=0 fallbacks={'state_not_imported': 1}
+== replayb-r3-b cb_total=113 cb/step=2 steps=40 valid_k_only=True
+jsonl_step_us=5913.0 period_us=5925.2 (K別 {1: 2730.8, 2: 5925.2})
+gpu_busy_us=4890.0 (min 4809.1 max 6298.3)
+pos	gpu_us	gap_before_us
+0	2215.0	567.4
+1	2681.8	436.3
+loss_first=2.1988368 all_finite=True pad_row_zero=True applied=40 eager=0 waits=(2, 2) diverged=0 shadows_mismatched=0 fallbacks={'state_not_imported': 1}

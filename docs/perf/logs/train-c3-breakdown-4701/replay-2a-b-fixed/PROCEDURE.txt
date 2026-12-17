@@ -60,3 +60,13 @@ commit するもの: steps/*.jsonl、driver.log、bin-sha256.txt、k/ の summar
 
 実施記録（測定後に追記する）:
 - 動作確認（手順を固める前・2026-12-17 UTC・hw-lock を取って実施・解放済み）: main `ea80d7fd9` を Mac mini に git archive で展開し release でビルドした。`--device metal --layer 0 --seq-len 135 --fused-pool public --replay on --replay-lowering b --verify-replay 60` は rc=0・最終行 `"pass":true`・`mismatch_elems`=0・`replayed_steps`=59・`max_abs_diff`=0・`max_ulp_diff`=0・fallbacks `{"state_not_imported":1}`。B の step 時間はこの確認では見ていない。正式な先行確認（0.）は driver.sh が改めて流し、k/ に置く。
+- 版: main の ea80d7fd9（#5224 のマージ後）。バイナリ・rec.sh・rec.sh.patch・ps ゲートの sha256 は bin-sha256.txt。eager・再生 A・再生 B は同じバイナリで、フラグだけが違う。Mac 上の driver.sh はコミット済みのもの（aba435e05）と sha256 が一致（c93333cd…）。集計スクリプトは計測前に aggregate_5187.py から 1 か所だけ変えた（読めない trace を無効扱い）。#5187 の既存データに当てて aggregate.txt と差分 0 であること、trace を壊した場合に G 不成立となることを確かめてからコミットした。
+- 機体・日時: Mac mini（Apple M4）、2026-12-17 UTC の 04:46Z〜06:20Z。hw-lock を 1 回取って保持した（開始時にほかの owner はいなかった）。駆動は driver.sh ea80d7fd9（driver.log）。
+- 先行確認: replay_c3_metal は rc=0・ok 12 件（A・B 各 6 ケース。k/replay_c3_metal/）。--verify-replay 60 は cpu・metal × a・b の 4 本とも rc=0・pass:true（不一致要素 0・再生 59 step。k/verify-replay-*.jsonl）。
+- hard 条件: 136／136 成立（aggregate.txt）。round は 5。
+- 事後ゲートで捨てて取り直した run: step 時間 2 件（round 1 の MLX CPU step_compile、round 2 の MLX GPU step。どちらも 1 回の取り直しで成立。捨てた値は steps/discarded-*.jsonl）、trace 0 件。事前ゲートの発火 2 件（round 1 の MLX CPU step_compile の前、trace eager-r2-b の前）。計測後に aggregate_5222.py で無効と判った trace: 0 件（取り直しなし）。中断なし。ほかのジョブは止めていない。
+- 判定規則は上の本文から変えていない。結果と表は docs/perf/train-c3-step-breakdown.md §38。
+- 補正なしの対照は実施していない（3.）。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/・IPv4 の grep（ユーザー名・ホスト名・コンピュータ名・ほかのユーザー名・/Users/・IPv4 の各文字列。ps ゲートのログ・.trace・stdout は commit していない）は、上の匿名化規則の文面 1 か所を除き 0 件（cb.tsv.gz の中身も zcat で同じ文字列を検索して 0 件）。
+- 範囲外のまま: 採否と次の手（#5183）は所有者が決める。B の cb 内のカーネル別時間は見ていない。
+- 後片付け: Mac mini の作業ディレクトリ（~/c3-5222m）を削除し、hw-lock は driver.sh が自分の owner のときだけ解放済み（終了時にロック無し）、自分のプロセスは残っていないことを確認した。
