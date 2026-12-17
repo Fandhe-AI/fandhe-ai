@@ -1,0 +1,71 @@
+段 2a の再生（記録と再生。Metal・既定 OFF の診断入口 `__ReplayTrainer`）の 1 step を、下ろし方 A・B で時間軸に分解し、GPU の空き（wall − G）を占めるものを測る手順と規則（イシュー #5228）。型は ../replay-2a-b-fixed/PROCEDURE.txt（#5222）。計測前に固定してコミットする。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（判定値が変わらないことを示す）だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§39）に記録する。
+試作（proto/c3-ideal-metal）の値・その proto-logs・#5224 や #5222 の PR で見た試しの値は baseline にも目標にもしない。比べるのは、この回に同じバイナリで測った A と B だけ。§38 の値（5.753／5.986 ms など）は別の日の値で、判定には使わない（記録の参考に並べるだけ）。本体の crates/・scripts/・公開面・依存・許容誤差は変えない。fandhe-edge-model には書かない。
+
+版: main の `312cdcda4`（#5227 のマージ後）。測定器は同じ版の crates/facade/examples/c3_train_breakdown.rs。測定の途中で main が進んでも、測る版は変えない。
+- base.bin: パッチなし。
+- stamp.bin: 同じ版に、Mac の作業コピーだけへ stamps.patch（同じディレクトリ。crates/autodiff/src/replay/run.rs のみ）を当てたもの。ReplayRunner::step の区間の境界 16 点（下の S0〜S15）で `Instant` を読み、1 step 完了ごとに環境変数 C3_5228_STAMPS の指すファイルへ 1 行（通し番号と 16 個の ns。run 内の同一時計）を書く。計算・待ちの回数・値は変えない（4 で loss_first の一致を、先行確認で --verify-replay を確かめる）。環境変数が無ければ書かない。リポジトリの crates/ は変えない。
+- 下ろし方は両方とも明示する（`--replay-lowering a|b`）。#5227 の自動選択（Metal は B）には依らない。測定器は未指定を A とするが、A の run にも `a` を渡す。
+- 計時の境界（stamps.patch の番号。いずれも ReplayRunner::run の中）:
+  S0 step の入口／S1 入力の検査（begin）後／S2 AdamW 準備・dropout マスク後／S3 入力のアップロード後／S4 cb1 の encode 後（待ち 1 に入る直前）／S5 待ち 1 の復帰／S6 host_phase の読み出し後／S7 ホストの CE・勾配後／S8 host_phase の終わり（入力の書き込み後）／S9 cb2 の逆伝播の encode 後／S10 cb2 の更新・後処理の encode 後（待ち 2 に入る直前）／S11 待ち 2 の復帰／S12 check_after_wait2 の読み出し後／S13 check_after_wait2 の終わり／S14 commit_adamw 後／S15 run の戻り後。stamp の書き込みは S15 の後（次の step の入口までの区間に入る。パッチの費用は 4 の規則で見る）。
+  step の入口の前（測定器のバッチ準備 make_batch・シード設定）は ReplayRunner の外で、「S14 → 次 step の S0」の区間に含まれる。
+
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0・マスク add・経路は公開メソッド（--fused-pool public）・`--replay on`・release。M5・M4 Max・CUDA・fill・eager・CPU・MLX は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。caffeinate は使わない。
+全体を UTC の同じ 1 暦日に、hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5228`、trap で解放）を 1 回取って測る。UTC の暦日が変わったら中断する。駆動は同じディレクトリの driver.sh（nohup で Mac 上で流し、ssh は監視だけ）。hw-lock をほかの owner が持っていれば待つ（消さない。最大 60 分）。終了時は自分の owner のときだけ解放する。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。上限 30 分。pgrep -f は使わない）、前後に ps ゲート 2 本（リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh〔窓 30 秒〕と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。trace の run は rec.sh が内部でも前者を通す。sha256 は bin-sha256.txt。
+
+動作確認（値は使わない・規則に影響しない）: 手順を固める前に、Mac（hw-lock を取って実施。owner は別名で解放済み）で次を 1 回ずつ流した。
+- main 312cdcda4 を git archive で Mac へ展開して base・stamp の 2 本を作り、stamp.bin で A・B の trace なしの run（60 step・warmup 10）と、rec.sh（C3_5228_STAMPS を --env で渡す版。rec.sh.patch）の trace の run（40 step・warmup 10）を各 1 本。stamps.tsv は trace なしが 69 行、trace ありが 49 行（step 0 は記録＝eager のため再生の run を通らない）。
+- 1 つの cb は encoder 1 個で、metal-application-command-buffer-submissions・metal-application-encoders-list・metal-gpu-intervals・metal-command-buffer-completed の 4 表が cb と 1 対 1 で結べること。encoders-list の start・duration は ホストが encoder を作ってから閉じるまで（CPU 側の encode 時間）で、command-buffer-submissions の start は cb の作成（≒ encoder 作成の直後）、duration は作成から commit の戻りまで。commit 自体は数 µs。
+- 時計の合わせ方（下の 1.）で O の推定が run 内で 0.5 µs 程度に収まること。この確認で規則を変えたものは無い（閾値は先に決めた値）。
+
+1. 時計の合わせ方（host の区間と trace を同じ時計にそろえる）
+- ホストの境界 S0〜S15 は run 内の `Instant`（ns）。trace の時刻は xctrace の ns。両者の対応は「trace 時刻 = O + ホスト時刻」（O は run ごとに 1 つ）。
+- O の推定: 計測 40 step の各 step の cb1・cb2 について、「encoder の終了時刻（encoders-list の start + duration）− S4（cb1）」「同 − S10（cb2）」を作る（1 run 80 個）。encoder の終了は S4・S10 の直前に当たり、差は数 µs 以内になる。O = 80 個の中央値。
+- 有効条件（run）:
+  - 80 個のうち、中央値から ±5 µs を超える推定を持つ step は対象外とする（cb1・cb2 のどちらかが外れた step）。
+  - cb1 側の推定の中央値と cb2 側の中央値の差が 2 µs 以内。
+  - ホストの境界の並びと trace の事象の順が合うこと。時計をまたぐ区間（完了通知 → 待ちの復帰、encode 後 → GPU 開始）が −2 µs より小さい step は対象外とする。区間の和が空きに一致すること（0.5 µs 以内。恒等式）。
+  - 対象外を除いた step が 36 以上（40 のうち）。
+- GPU 側（trace）の事象: cb の GPU 開始・終了（metal-gpu-intervals）、完了通知（metal-command-buffer-completed の timestamp）。cb 1 個につき行は 1 つずつ。
+
+2. 区間の定義（1 step を cb1 の GPU 開始から次の step の cb1 の GPU 開始までの 1 周期とする。µs）
+- G1・G2: cb1・cb2 の GPU 時間（GPU 区間の長さ）。gap1 = cb2 の GPU 開始 − cb1 の GPU 終了。gap0 = 次 step の cb1 の GPU 開始 − cb2 の GPU 終了（40 step のうち最後の step には次が無いため 39 個）。gap = gap0 + gap1。P = 次 step の cb1 の GPU 開始 − cb1 の GPU 開始。P = G1 + G2 + gap（恒等式）。
+- gap1 の内訳（時間順）: 完了通知（cb1 の GPU 終了 → 完了通知）／待ち 1 の復帰（完了通知 → S5）／host_phase の読み出し（S5→S6）／ホストの CE・勾配（S6→S7。A はホストの当たり表の構築を含む）／入力の書き込み（S7→S8）／cb2 の encode 逆伝播（S8→S9）／cb2 の encode 更新・後処理（S9→S10）／encode 後 → GPU 開始（S10 → cb2 の GPU 開始。commit と「CPU→GPU の開始遅延」を含む）。
+- gap0 の内訳（時間順）: 完了通知（cb2 の GPU 終了 → 完了通知）／待ち 2 の復帰（完了通知 → S11）／check_after_wait2 の読み出し（S11→S12）／検査（S12→S13）／commit_adamw（S13→S14）／step の終わり → 次 step の入口（S14 → 次の S0。run の戻り・stamp の書き込み・測定器のバッチ準備・シード設定）／入力の検査（S0→S1）／AdamW 準備・dropout マスク（S1→S2）／入力のアップロード（S2→S3）／cb1 の encode（S3→S4。encoder 作成前の準備を含む）／encode 後 → GPU 開始（S4 → cb1 の GPU 開始）。
+- 「cb1 の前」＝ gap0 のうち S14 以降〜cb1 の GPU 開始（準備・encode・commit）、「cb1 と cb2 の間」＝ gap1、「cb2 の後」＝ gap0 のうち cb2 の GPU 終了〜S14（完了通知・待ちの復帰・検査）。gap0 の内訳の行を、この 2 組へ分けて書く。
+- trace だけで切る粗い内訳（stamp が無くても取れる。base の trace との比較用）: 完了通知／完了通知 → 次の cb の encoder 作成（ホスト処理）／encoder の時間（encoders-list の duration）／encoder 終了 → GPU 開始。
+- ホストだけの区間（trace なしの stamp の run）: S0〜S15 の隣り合う差と、S15 → 次の S0。
+
+3. 手順（1 round = 8 run。奇数 round はこの順、偶数 round は逆順。5 round）
+- plain-a・plain-b: base.bin・trace なし。`--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --replay on --replay-lowering <a|b> --out <jsonl>`（steps/r<round>-plain-<a|b>.jsonl）。
+- stamp-a・stamp-b: stamp.bin・trace なし。上と同じ指定で C3_5228_STAMPS=<steps/r<round>-stamp-<a|b>.stamps.tsv>。
+- tbase-a・tbase-b: base.bin・Metal System Trace（rec.sh。Thread Activity なし・warmup 10・計測 40 step・public・add。C3_EXTRA_TABLES=metal-application-encoders-list）。trace/tbase-<a|b>-r<round>/。
+- tstamp-a・tstamp-b: stamp.bin・trace（rec.sh。C3_5228_STAMPS を --env で渡す）。trace/tstamp-<a|b>-r<round>/。主データ。
+- rec.sh は scripts/bench/framework-compare/run_gpu_trace_c3_4972.sh に rec.sh.patch（同じディレクトリ。#5222 の rec.sh.patch に、C3_5228_STAMPS が空でなければ xctrace へ --env を渡す 1 か所を足したもの）を当てたもの。
+- 各 trace の run は aggregate_5228.py `extract` で cbg.tsv.gz（cb ごとの 1 行）にし、xml は消す。.trace の原本は rec.sh が消す。
+- 集計は aggregate_5228.py `aggregate <このディレクトリ>`（標準ライブラリのみ・`python3 -I`）。値は丸め前の µs で判定し、表示だけ丸める。run の値 = 40 step（stamp なしは 60 step）の中央値。表の値 = 有効な run の中央値と min–max。A と B の差は「B − A」（中央値の差）で書く。
+
+4. hard 条件・有効条件
+- 全 run: jsonl の all_finite=true・pad_row_zero=true・steps（trace なし 60、trace 40）・replay="on"・replay_applied_steps=steps・replay_eager_steps=0・replay_waits_per_step_min=max=2・replay_batches_per_step_min=max=2・replay_steps_diverged=0・replay_shadows_mismatched=0・replay_fallbacks が `{"state_not_imported":1}` だけ。B の run は `"replay_lowering":"b"` があり、A の run には replay_lowering キーが無い。
+- 同じ round・同じ経路の全 run（plain・stamp・tbase・tstamp）で loss_first が一致（相対 1e-3 未満 または 絶対 1e-5 未満）。パッチが値を変えないことの確認。
+- stamp の run の stamps.tsv の行数: trace なし 69、trace あり 49。
+- trace の run: 末尾から数えた 40 組の cb で、cb2 のラベルが gemm_weight_and_bias_grad、B の cb1 のラベルが embed_conv_pool_multi_forward、A の cb1 のラベルは run 内で 1 種類（B のラベルと異なること）。cb あたりの encoder 行・GPU 行が 1。切り出しは、最後の gemm_weight_and_bias_grad のラベルの cb を終わりとする。
+- trace の run: 周期 P の中央値と jsonl の step_us_median の差が 5% 以内。
+- 1. の時計の有効条件（tstamp の run）。
+- 5 round がそろう（有効な run が 3 未満の経路は「不成立」と書く）。
+- パッチの影響: stamp-x と plain-x の step_us_median の中央値の比が 5% を超えたら、パッチの影響として記録し、表のホストの区間はパッチ入りの値であることを書く（パッチ無しの step 時間は plain が同じ回に測っている）。trace の影響は tbase・tstamp の step_us_median と plain の比で同様に書く。値の解釈は、plain の step 時間を wall、tstamp の trace から出した G を G とする §38 流の「wall − G」と、trace 内の周期 P から出した gap（P − G1 − G2）の両方を並べ、差を書く。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（最大 40 分）。事後ゲートが発火した run は値を捨てて取り直す（同じ run を最大 3 回。捨てた値は steps/discarded-*、trace/ 外の trace-discarded/）。計測後に aggregate_5228.py で無効と判った run は、同じ UTC 暦日のうちに driver.sh `<sha> retake <round> <arm>` で取り直す（同じ手順。元は discarded へ）。取り直しても成立しない経路・区間は「不成立」と書き、推定値・合成値で穴を埋めない。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・UTC の暦日をまたぐ場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。`pgrep -f` の待機ループは使わない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep で 0 件を確かめる（stamps.tsv・cbg.tsv.gz は数値とラベルだけ）。.trace の原本・未匿名の export・ps ゲートのログ・stdout は commit しない。
+commit するもの: steps/*.jsonl・steps/*.stamps.tsv、driver.log、bin-sha256.txt、k/ の summary・verify-replay、trace/<run>/example.jsonl・cbg.tsv.gz・stamps.tsv、集計の出力。commit しないもの: .trace の原本・xml・ビルドログ・ゲートのログ・stdout・rec.log。
+範囲外: eager・CPU・MLX、層 a・b・d、fill、cb 内のカーネル別時間（#5221 で測った）、M5/M4 Max/CUDA、測定器・scripts/・crates/ の変更、直し方の実装（候補と見込みの大きさを書くだけ。採否は所有者が決める #5183）。
+
+制約（計測前に分かっているもの）:
+- 測るのは Apple M4・1 台・1 日・5 round。
+- ホストの区間はパッチ入りの値で、stamp の書き込み（S15 の後の write 1 回）が「S14 → 次の S0」に入る。
+- trace の下では step が伸びる（周期は §35〜§38 でも trace が約 1〜5% 長い）。空きの内訳は trace 下の値で、trace なしの run の step 時間とは別に書く。
+- 「完了通知」は trace の metal-command-buffer-completed の時刻で、ホストの待ちの復帰（S5・S11）とは別の事象。両者の差が「待ちの復帰」。
+
+実施記録（測定後に追記する）:
