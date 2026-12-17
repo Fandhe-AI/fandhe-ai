@@ -15,7 +15,7 @@ use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_autodiff::nn::optim::{AdamW, AdamWConfig, OptimizerStateDict};
 use fandhe_ai_autodiff::{
     __RecordArgs, __RecordOutcome, __ReplayLowering, __ReplayMasks, __ReplayStep,
-    __ReplayStepInput, __ReplayTrainer, Reduction, Tape, Var, manual_seed,
+    __ReplayStepInput, __ReplaySubmit, __ReplayTrainer, Reduction, Tape, Var, manual_seed,
 };
 use fandhe_ai_backend_metal::MetalBackendOps;
 use fandhe_ai_tensor_core::Tensor;
@@ -51,11 +51,12 @@ struct Stats {
     encode_deltas: Vec<(u64, u64, usize)>,
 }
 
-/// encode の削減と非有限検査の置き場の切り替えを既定へ戻す。
+/// encode の削減・非有限検査の置き場・次 step の前倒しの切り替えを既定へ戻す。
 struct RestoreEncode;
 impl Drop for RestoreEncode {
     fn drop(&mut self) {
         fandhe_ai_autodiff::__set_replay_nonfinite_gpu(false);
+        fandhe_ai_autodiff::__set_replay_prefetch(false);
         fandhe_ai_backend_metal::__set_replay_encode_lean(
             fandhe_ai_backend_metal::replay_encode_runtime::REPLAY_ENCODE_LEAN_DEFAULT,
         );
@@ -869,6 +870,198 @@ fn gpu_check_diverges_like_the_host_check() {
             println!("{lowering:?} {inject:?}: {gpu:?}");
             assert_eq!(host.waits, waits, "{lowering:?} {inject:?} host waits");
             assert_eq!(host, gpu, "{lowering:?} {inject:?}");
+        }
+    }
+}
+
+/// 再生 step の呼び方。`Plain` 以外は次 step の準備の前倒し（診断スイッチ有効）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drive {
+    Plain,
+    /// `step_with_lookahead`。
+    Lookahead,
+    /// `step_submit` → `prefetch`・seed 設定 → `step_finish`。
+    Split,
+}
+
+fn drive_step(
+    tr: &mut __ReplayTrainer,
+    ops: &MetalBackendOps,
+    drive: Drive,
+    cur: &Batch,
+    next: Option<(&Batch, u64)>,
+) -> __ReplayStep {
+    match drive {
+        Drive::Plain => tr.step(ops, &input(cur)).unwrap(),
+        Drive::Lookahead => {
+            let n = next.map(|(b, _)| input(b));
+            tr.step_with_lookahead(ops, &input(cur), n.as_ref())
+                .unwrap()
+        }
+        Drive::Split => match tr.step_submit(ops, &input(cur)).unwrap() {
+            __ReplaySubmit::InFlight => {
+                if let Some((b, seed)) = next {
+                    tr.prefetch(&input(b)).unwrap();
+                    manual_seed(seed);
+                }
+                tr.step_finish(ops).unwrap()
+            }
+            __ReplaySubmit::Done(s) => s,
+        },
+    }
+}
+
+/// 6 step を eager と突き合わせ、再生 step ごとの（encode 数・cb 数・完了待ちの数）の増分を返す。
+fn prefetch_run(
+    lowering: __ReplayLowering,
+    drive: Drive,
+    gpu_check: bool,
+) -> Vec<(usize, usize, usize)> {
+    let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreEncode;
+    fandhe_ai_autodiff::__set_replay_nonfinite_gpu(gpu_check);
+    fandhe_ai_autodiff::__set_replay_prefetch(drive != Drive::Plain);
+    let d = Dims { ch: 16, t: 32 };
+    let ops = MetalBackendOps::new();
+    let init = init_params(&d);
+    let mut e = Model {
+        params: init.clone(),
+        opt: new_opt(true),
+    };
+    let mut r = Model {
+        params: init,
+        opt: new_opt(true),
+    };
+    let mut tr = __ReplayTrainer::with_lowering(4, lowering).unwrap();
+    let n = 6;
+    let batches: Vec<Batch> = (0..n).map(|k| batch(&d, 8, 1000 + k as u64)).collect();
+    let counts = || fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot().unwrap();
+
+    let eo = eager(&mut e, &batches[0], SEED_BASE, None);
+    let ro = eager(&mut r, &batches[0], SEED_BASE, Some((&mut tr, &ops)));
+    assert_eq!(ro.outcome, Some(__RecordOutcome::Accepted));
+    assert_loss("record", ro.loss, eo.loss);
+
+    let mut deltas = Vec::new();
+    for k in 1..n {
+        let ctx = format!("{lowering:?} {drive:?} gpu_check={gpu_check} step {k}");
+        let seed = SEED_BASE + k as u64;
+        manual_seed(seed);
+        let next = batches.get(k + 1).map(|b| (b, seed + 1));
+        let c0 = counts();
+        let s = drive_step(&mut tr, &ops, drive, &batches[k], next);
+        let c1 = counts();
+        let __ReplayStep::Applied { loss } = s else {
+            panic!("{ctx}: {s:?}");
+        };
+        let c = tr.counters();
+        assert_eq!((c.waits_last_step, c.batches_last_step), (2, 2), "{ctx}");
+        let grads = tr.last_grads(&ops).unwrap();
+        let eo = eager(&mut e, &batches[k], seed, None);
+        assert_loss(&ctx, loss, eo.loss);
+        assert_grads(&ctx, &grads, &eo.grads);
+        deltas.push((
+            c1.encode_calls - c0.encode_calls,
+            c1.command_buffers - c0.command_buffers,
+            c1.wait_until_completed - c0.wait_until_completed,
+        ));
+    }
+    let p = tr.prefetch_counters();
+    if drive != Drive::Plain {
+        assert_eq!((p.staged, p.hits), (n - 2, n - 2), "{lowering:?} {drive:?}");
+    }
+    let params = tr.export(&ops, &mut r.opt).unwrap();
+    assert_state("final export", &params, &r.opt, &e);
+    deltas
+}
+
+/// 前倒しを有効にしても、毎 step の loss・勾配・最終の params・AdamW の状態が eager と bit 一致し、
+/// 1 step の encode 数・cb 数・完了待ちの数は前倒しなしと同じ（早期投入で cb が増えない）。
+#[test]
+#[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
+fn prefetch_matches_eager_and_keeps_the_batch_counts() {
+    for lowering in [__ReplayLowering::A, __ReplayLowering::B] {
+        for gpu_check in [false, true] {
+            let plain = prefetch_run(lowering, Drive::Plain, gpu_check);
+            println!("{lowering:?} gpu_check={gpu_check} plain {plain:?}");
+            for drive in [Drive::Lookahead, Drive::Split] {
+                let got = prefetch_run(lowering, drive, gpu_check);
+                assert_eq!(got, plain, "{lowering:?} {drive:?} gpu_check={gpu_check}");
+            }
+        }
+    }
+}
+
+/// 非有限の step で、前倒しで用意した置き場が捨てられ、常駐状態が step 前へ戻り、続けて流せる。
+fn prefetch_diverge(lowering: __ReplayLowering, drive: Drive, params: bool) {
+    let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreEncode;
+    fandhe_ai_autodiff::__set_replay_prefetch(true);
+    let d = Dims { ch: 16, t: 32 };
+    let ops = MetalBackendOps::new();
+    let mut r = Model {
+        params: init_params(&d),
+        opt: new_opt(true),
+    };
+    let mut tr = __ReplayTrainer::with_lowering(4, lowering).unwrap();
+    let b = batch(&d, 8, 1000);
+    let ro = eager(&mut r, &b, SEED_BASE, Some((&mut tr, &ops)));
+    assert_eq!(ro.outcome, Some(__RecordOutcome::Accepted));
+
+    let mut bad_input = input(&b);
+    let mut bad = r.params.clone();
+    if params {
+        (bad_input.lr, bad_input.weight_decay) = (3.0e38, 100.0);
+    } else {
+        let n = contig(&bad[2]).len();
+        bad[2] = Tensor::new(vec![f32::INFINITY; n], &[n]).unwrap();
+        tr.import(&ops, &r.opt, &bad).unwrap();
+    }
+    let next = input(&b);
+    manual_seed(SEED_BASE + 1);
+    let s = match drive {
+        Drive::Split => match tr.step_submit(&ops, &bad_input).unwrap() {
+            __ReplaySubmit::InFlight => {
+                assert!(params, "only a wait-2 failure leaves a step in flight");
+                tr.prefetch(&next).unwrap();
+                tr.step_finish(&ops).unwrap()
+            }
+            __ReplaySubmit::Done(s) => s,
+        },
+        _ => tr
+            .step_with_lookahead(&ops, &bad_input, Some(&next))
+            .unwrap(),
+    };
+    assert!(matches!(s, __ReplayStep::Diverged), "{s:?}");
+    assert_eq!(tr.counters().waits_last_step, if params { 3 } else { 1 });
+    let p = tr.prefetch_counters();
+    assert_eq!((p.hits, p.staged), (0, usize::from(params)));
+    let dropped = p.discarded.iter().find(|(k, _)| *k == "diverged");
+    assert_eq!(dropped.map(|(_, n)| *n), params.then_some(1));
+
+    let mut opt = new_opt(true);
+    let restored = tr.export(&ops, &mut opt).unwrap();
+    assert_eq!(bits(&restored), bits(if params { &r.params } else { &bad }));
+
+    tr.import(&ops, &r.opt, &r.params).unwrap();
+    manual_seed(SEED_BASE + 2);
+    let loss = match tr.step(&ops, &input(&b)).unwrap() {
+        __ReplayStep::Applied { loss } => loss,
+        other => panic!("the step after Diverged must apply: {other:?}"),
+    };
+    assert_eq!(tr.prefetch_counters().hits, 0);
+    let eo = eager(&mut r, &b, SEED_BASE + 2, None);
+    assert_loss("after diverged", loss, eo.loss);
+}
+
+#[test]
+#[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
+fn prefetch_diverged_steps_drop_the_staged_input_and_restore_the_state() {
+    for lowering in [__ReplayLowering::A, __ReplayLowering::B] {
+        for drive in [Drive::Lookahead, Drive::Split] {
+            for params in [true, false] {
+                prefetch_diverge(lowering, drive, params);
+            }
         }
     }
 }

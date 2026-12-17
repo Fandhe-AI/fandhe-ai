@@ -9,7 +9,7 @@ use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_autodiff::nn::optim::{AdamW, AdamWConfig, OptimizerStateDict};
 use fandhe_ai_autodiff::{
     __RecordArgs, __RecordOutcome, __ReplayLowering, __ReplayMasks, __ReplayStep,
-    __ReplayStepInput, __ReplayTrainer, Reduction, Tape, Var, manual_seed,
+    __ReplayStepInput, __ReplaySubmit, __ReplayTrainer, Reduction, Tape, Var, manual_seed,
 };
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_tensor_core::Tensor;
@@ -260,6 +260,24 @@ fn run_with(
     run_entry(Some(lowering), lowering, bias_correction, mode, d, sched);
 }
 
+/// 再生 step の呼び方。`Plain` 以外は次 step の準備の前倒し（診断スイッチ有効）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drive {
+    Plain,
+    /// `step_with_lookahead`（次の入力を渡す）。
+    Lookahead,
+    /// `step_submit` → `prefetch`・seed 設定 → `step_finish`。
+    Split,
+}
+
+/// 診断スイッチを戻す（テストが失敗しても残さない）。
+struct RestorePrefetch;
+impl Drop for RestorePrefetch {
+    fn drop(&mut self) {
+        fandhe_ai_autodiff::__set_replay_prefetch(false);
+    }
+}
+
 /// `explicit` が `None` のときは下ろし方を指定しない入口（`new`）を使う。`lowering` は部品数で確かめる下ろし方。
 fn run_entry(
     explicit: Option<__ReplayLowering>,
@@ -269,7 +287,30 @@ fn run_entry(
     d: &Dims,
     sched: &[usize],
 ) {
+    run_drive(
+        explicit,
+        lowering,
+        bias_correction,
+        mode,
+        d,
+        sched,
+        Drive::Plain,
+    );
+}
+
+fn run_drive(
+    explicit: Option<__ReplayLowering>,
+    lowering: __ReplayLowering,
+    bias_correction: bool,
+    mode: Mode,
+    d: &Dims,
+    sched: &[usize],
+    drive: Drive,
+) {
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestorePrefetch;
+    assert!(!fandhe_ai_autodiff::__replay_prefetch());
+    fandhe_ai_autodiff::__set_replay_prefetch(drive != Drive::Plain);
     let ops = CpuBackendOps::new();
     let init = init_params(d);
     let mut e = Model {
@@ -286,6 +327,8 @@ fn run_entry(
         Some(l) => __ReplayTrainer::with_lowering(4, l).unwrap(),
     };
     let mut seen: Vec<usize> = Vec::new();
+    // 先読みを置き場へ載せられた回数（次の step の形に計画があるときだけ載る）。
+    let mut expected_staged = 0usize;
 
     for (k, &bs) in sched.iter().enumerate() {
         let ctx = format!("{mode:?} bc={bias_correction} step {k} (B={bs})");
@@ -296,10 +339,34 @@ fn run_entry(
             tr.import(&ops, &e.opt, &e.params).unwrap();
         }
         manual_seed(seed);
-        let s = tr.step(&ops, &input(&b)).unwrap();
+        let next = sched
+            .get(k + 1)
+            .map(|&nb| batch(d, nb, 1000 + (k + 1) as u64));
+        let s = match drive {
+            Drive::Plain => tr.step(&ops, &input(&b)).unwrap(),
+            Drive::Lookahead => {
+                let n = next.as_ref().map(input);
+                tr.step_with_lookahead(&ops, &input(&b), n.as_ref())
+                    .unwrap()
+            }
+            Drive::Split => match tr.step_submit(&ops, &input(&b)).unwrap() {
+                __ReplaySubmit::InFlight => {
+                    if let Some(n) = &next {
+                        tr.prefetch(&input(n)).unwrap();
+                        // 呼び出し元が窓の間に次の seed を設定してよい（finish は RNG を引かない）。
+                        manual_seed(SEED_BASE + (k + 1) as u64);
+                    }
+                    tr.step_finish(&ops).unwrap()
+                }
+                __ReplaySubmit::Done(s) => s,
+            },
+        };
         match s {
             __ReplayStep::Applied { loss } => {
                 assert!(seen.contains(&bs), "{ctx}: replayed an unrecorded shape");
+                if drive != Drive::Plain && sched.get(k + 1).is_some_and(|nb| seen.contains(nb)) {
+                    expected_staged += 1;
+                }
                 let c = tr.counters();
                 assert_eq!(c.waits_last_step, 2, "{ctx}: waits");
                 assert_eq!(c.waits_total, before + 2, "{ctx}: waits_total");
@@ -377,6 +444,28 @@ fn run_entry(
     assert_eq!(c.shadows_mismatched, 0);
     assert_eq!(c.steps_diverged, 0);
     assert_eq!(c.steps_replayed, sched.len() - distinct);
+    if drive != Drive::Plain {
+        let p = tr.prefetch_counters();
+        assert_eq!(p.staged, expected_staged, "staged");
+        assert!(expected_staged > 0);
+        let dropped = |why: &str| {
+            p.discarded
+                .iter()
+                .find(|(k, _)| *k == why)
+                .map_or(0, |(_, n)| *n)
+        };
+        if mode == Mode::FreeRun {
+            // 置き場は次の step が必ず使う（export・import で壊さない）。
+            assert_eq!(p.hits, expected_staged, "hits");
+            assert_eq!(dropped("mismatch"), 0);
+        } else {
+            // 毎 step の export が置き場を捨てる。
+            assert_eq!((p.hits, dropped("export")), (0, expected_staged));
+        }
+    } else {
+        let p = tr.prefetch_counters();
+        assert_eq!((p.staged, p.hits, p.discarded.len()), (0, 0, 0));
+    }
     let mut want: Vec<(&str, usize)> = vec![("state_not_imported", 1)];
     if distinct > 1 {
         want.push(("new_shape", distinct - 1));
@@ -481,6 +570,125 @@ fn lowering_b_matches_eager_without_bias_correction() {
     for mode in MODES {
         run_with(__ReplayLowering::B, false, mode, &small(), &SCHED);
     }
+}
+
+/// 前倒しを有効にしても、毎 step の loss・勾配・params・AdamW の状態が eager と bit 一致する
+/// （下ろし方 A・B、3 つの運用形、2 つの呼び方）。
+#[test]
+fn prefetch_matches_eager_in_every_drive_lowering_and_mode() {
+    for drive in [Drive::Lookahead, Drive::Split] {
+        for lowering in [__ReplayLowering::A, __ReplayLowering::B] {
+            for mode in MODES {
+                for bc in [true, false] {
+                    run_drive(Some(lowering), lowering, bc, mode, &small(), &SCHED, drive);
+                }
+            }
+        }
+    }
+}
+
+fn bits(ts: &[Tensor<f32>]) -> Vec<Vec<u32>> {
+    ts.iter()
+        .map(|t| contig(t).iter().map(|v| v.to_bits()).collect())
+        .collect()
+}
+
+/// 非有限の step で、前倒しで用意した次 step の置き場が捨てられ、常駐状態が step 前へ戻る。
+/// `params` は待ち 2 の後（待ち 3 回）、そうでなければ待ち 1 の後（cb2 を積む前）で止まる。
+fn prefetch_diverge(lowering: __ReplayLowering, drive: Drive, params: bool) {
+    let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestorePrefetch;
+    fandhe_ai_autodiff::__set_replay_prefetch(true);
+    let d = small();
+    let ops = CpuBackendOps::new();
+    let mut r = Model {
+        params: init_params(&d),
+        opt: new_opt(true),
+    };
+    let mut tr = __ReplayTrainer::with_lowering(4, lowering).unwrap();
+    let b = batch(&d, 8, 1000);
+    let ro = eager(&mut r, &b, SEED_BASE, Some((&mut tr, &ops)));
+    assert_eq!(ro.outcome, Some(__RecordOutcome::Accepted));
+
+    let mut bad_input = input(&b);
+    let mut bad = r.params.clone();
+    if params {
+        (bad_input.lr, bad_input.weight_decay) = (3.0e38, 100.0);
+    } else {
+        // 畳み込みの bias を +Inf にして、待ち 1 の後の pooled を非有限にする。
+        let n = contig(&bad[2]).len();
+        bad[2] = Tensor::new(vec![f32::INFINITY; n], &[n]).unwrap();
+        tr.import(&ops, &r.opt, &bad).unwrap();
+    }
+    let next = input(&b);
+    manual_seed(SEED_BASE + 1);
+    let s = match drive {
+        Drive::Split => match tr.step_submit(&ops, &bad_input).unwrap() {
+            __ReplaySubmit::InFlight => {
+                assert!(params, "only a wait-2 failure leaves a step in flight");
+                tr.prefetch(&next).unwrap();
+                tr.step_finish(&ops).unwrap()
+            }
+            __ReplaySubmit::Done(s) => s,
+        },
+        _ => tr
+            .step_with_lookahead(&ops, &bad_input, Some(&next))
+            .unwrap(),
+    };
+    assert!(matches!(s, __ReplayStep::Diverged), "{s:?}");
+    let c = tr.counters();
+    assert_eq!(c.waits_last_step, if params { 3 } else { 1 });
+    let p = tr.prefetch_counters();
+    assert_eq!(p.hits, 0);
+    assert_eq!(p.staged, usize::from(params));
+    let diverged = p.discarded.iter().find(|(k, _)| *k == "diverged");
+    assert_eq!(diverged.map(|(_, n)| *n), params.then_some(1));
+
+    // 常駐状態は step 前（params を差し替えた場合はその値）へ戻っている。
+    let mut opt = new_opt(true);
+    let restored = tr.export(&ops, &mut opt).unwrap();
+    assert_eq!(bits(&restored), bits(if params { &r.params } else { &bad }));
+
+    // 続けて流せ、捨てた置き場は使われず、eager と bit 一致する。
+    tr.import(&ops, &r.opt, &r.params).unwrap();
+    manual_seed(SEED_BASE + 2);
+    let loss = match tr.step(&ops, &input(&b)).unwrap() {
+        __ReplayStep::Applied { loss } => loss,
+        other => panic!("the step after Diverged must apply: {other:?}"),
+    };
+    assert_eq!(tr.prefetch_counters().hits, 0);
+    let eo = eager(&mut r, &b, SEED_BASE + 2, None);
+    assert_loss("after diverged", loss, eo.loss);
+}
+
+#[test]
+fn prefetch_diverged_steps_drop_the_staged_input_and_restore_the_state() {
+    for lowering in [__ReplayLowering::A, __ReplayLowering::B] {
+        for drive in [Drive::Lookahead, Drive::Split] {
+            for params in [true, false] {
+                prefetch_diverge(lowering, drive, params);
+            }
+        }
+    }
+}
+
+/// スイッチが無効（既定）の trainer では、新しい入口は `Err` で、`step` は今のまま。
+#[test]
+fn prefetch_entries_fail_closed_when_the_switch_is_off() {
+    let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!fandhe_ai_autodiff::__replay_prefetch());
+    let ops = CpuBackendOps::new();
+    let d = small();
+    let b = batch(&d, 8, 1000);
+    let mut tr = __ReplayTrainer::with_lowering(4, __ReplayLowering::A).unwrap();
+    assert!(tr.prefetch(&input(&b)).is_err());
+    assert!(tr.step_submit(&ops, &input(&b)).is_err());
+    assert!(tr.step_finish(&ops).is_err());
+    assert!(tr.step_with_lookahead(&ops, &input(&b), None).is_err());
+    assert_eq!(
+        tr.step(&ops, &input(&b)).unwrap(),
+        __ReplayStep::Unsupported("state_not_imported")
+    );
 }
 
 /// 実寸 C3（CH 128・T 256・B 64/53）。CI では流さない。`--release` で手動実行する。

@@ -21,7 +21,7 @@ use fandhe_ai_tensor_core::{BackendOps, Tensor};
 
 use super::Lowering;
 use super::run::{MaskInput, PostUpdate, StepInput, ZeroRows};
-use super::set::{RecordInput, RecordOutcome, ReplaySet, SetStep};
+use super::set::{PrefetchOutcome, RecordInput, RecordOutcome, ReplaySet, SetStep, SetSubmit};
 use crate::error::AutodiffError;
 use crate::nn::optim::AdamW;
 use crate::var::Var;
@@ -38,6 +38,20 @@ pub fn __set_replay_nonfinite_gpu(on: bool) {
 #[doc(hidden)]
 pub fn __replay_nonfinite_gpu() -> bool {
     super::nonfinite_switch::gpu()
+}
+
+/// 診断専用: 次 step の準備の前倒し（`prefetch`・`step_with_lookahead`・`step_submit`・`step_finish`）を
+/// 有効にする（既定 false。無効の間これらは `Err` を返し、`step` は今のままの経路を通る）。
+/// これから作る `__ReplayTrainer` にだけ効く。プロセス全体の値で、並列テストは呼び出し側で直列化する。
+#[doc(hidden)]
+pub fn __set_replay_prefetch(on: bool) {
+    super::prefetch_switch::set_on(on);
+}
+
+/// [`__set_replay_prefetch`] の現在値（テスト・診断専用）。
+#[doc(hidden)]
+pub fn __replay_prefetch() -> bool {
+    super::prefetch_switch::on()
 }
 
 /// 加算マスクの入力（`MaskInput` の公開用）。
@@ -111,6 +125,33 @@ pub enum __RecordOutcome {
     Accepted,
     Imported,
     Rejected(&'static str),
+}
+
+/// [`__ReplayTrainer::prefetch`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum __ReplayPrefetch {
+    /// 置き場に載せた。次の step の入口で入力と一致すれば使う。
+    Staged,
+    /// 載せなかった。次の step は入力から検査する。
+    Discarded(&'static str),
+}
+
+/// [`__ReplayTrainer::step_submit`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum __ReplaySubmit {
+    /// cb2 を投入した。`step_finish` で完了させる。
+    InFlight,
+    /// 投入せずに終わった。`step_finish` は不要。
+    Done(__ReplayStep),
+}
+
+/// 前倒しの診断カウンタ。`discarded` の鍵は `new_shape`・`state_not_imported`・`invalid_input`・`poisoned`・
+/// `replaced`・`mismatch`（指紋の不一致）・`stale`・`diverged`・`not_run`・`reset`・`record`・`import`・`export`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct __ReplayPrefetchCounters {
+    pub staged: usize,
+    pub hits: usize,
+    pub discarded: Vec<(&'static str, usize)>,
 }
 
 /// 診断カウンタ。`fallbacks` の鍵は `UnsupportedReason::as_str` の値と、
@@ -224,6 +265,85 @@ impl __ReplayTrainer {
             SetStep::Diverged => __ReplayStep::Diverged,
             SetStep::Unsupported(why) => __ReplayStep::Unsupported(why),
         })
+    }
+
+    /// 次の step の入力を先に検査して置き場へ載せる（デバイス・状態・RNG には触れない）。
+    /// - 前提: `__set_replay_prefetch(true)` の後に作った trainer。そうでなければ `Err`。
+    /// - 置き場は 1 つで、載せる前に古いものを捨てる。次の step の入口は入力と全ビットで突き合わせ、
+    ///   食い違えば捨てて入力から検査し直す。
+    /// - 検査に失敗した入力は載せず、`Err` にもしない（次の step の入口が `Err` にする）。
+    /// - `step_submit` と `step_finish` の間に呼ぶと GPU の実行と重なる。
+    pub fn prefetch(
+        &mut self,
+        input: &__ReplayStepInput<'_>,
+    ) -> Result<__ReplayPrefetch, AutodiffError> {
+        Ok(match self.set.prefetch(&input.to_inner())? {
+            PrefetchOutcome::Staged => __ReplayPrefetch::Staged,
+            PrefetchOutcome::Discarded(why) => __ReplayPrefetch::Discarded(why),
+        })
+    }
+
+    /// `step_submit` → 次 step の先読み → `step_finish` を続けて行う（先読みの最小形）。
+    /// - 前提・エラー: `prefetch` と同じ。`next` が `None` なら先読みしない。
+    /// - `Diverged`・失敗のとき先読みは捨てる。
+    pub fn step_with_lookahead(
+        &mut self,
+        ops: &dyn BackendOps,
+        input: &__ReplayStepInput<'_>,
+        next: Option<&__ReplayStepInput<'_>>,
+    ) -> Result<__ReplayStep, AutodiffError> {
+        let next = next.map(|n| n.to_inner());
+        Ok(
+            match self
+                .set
+                .step_with_lookahead(ops, &input.to_inner(), next.as_ref())?
+            {
+                SetStep::Applied { loss } => __ReplayStep::Applied { loss },
+                SetStep::Diverged => __ReplayStep::Diverged,
+                SetStep::Unsupported(why) => __ReplayStep::Unsupported(why),
+            },
+        )
+    }
+
+    /// `step` の前半: cb2 まで積んで投入し、待たずに戻る。
+    /// - 前提: `prefetch` と同じ。`InFlight` の間は `step`・`step_submit`・`try_record`・`export`・`import`・
+    ///   `last_grads` を状態を変えず `Err` で拒否し、`prefetch` と `step_finish` だけを受ける。
+    /// - 呼び出し元の seed 設定・バッチ準備は `InFlight` の間に行ってよい（`step_finish` は RNG を引かない）。
+    ///   `step_finish` が `Diverged` なら、その間に変えた RNG の状態を戻すのは呼び出し元。
+    pub fn step_submit(
+        &mut self,
+        ops: &dyn BackendOps,
+        input: &__ReplayStepInput<'_>,
+    ) -> Result<__ReplaySubmit, AutodiffError> {
+        Ok(match self.set.submit(ops, &input.to_inner())? {
+            SetSubmit::InFlight => __ReplaySubmit::InFlight,
+            SetSubmit::Done(SetStep::Applied { loss }) => {
+                __ReplaySubmit::Done(__ReplayStep::Applied { loss })
+            }
+            SetSubmit::Done(SetStep::Diverged) => __ReplaySubmit::Done(__ReplayStep::Diverged),
+            SetSubmit::Done(SetStep::Unsupported(why)) => {
+                __ReplaySubmit::Done(__ReplayStep::Unsupported(why))
+            }
+        })
+    }
+
+    /// `step_submit` が `InFlight` を返した step の待ち 2・検査・確定を行う。`InFlight` でなければ `Err`。
+    /// 失敗すると計画と状態が使えなくなる（`step` の待ち 2 以降の失敗と同じ）。
+    pub fn step_finish(&mut self, ops: &dyn BackendOps) -> Result<__ReplayStep, AutodiffError> {
+        Ok(match self.set.finish(ops)? {
+            SetStep::Applied { loss } => __ReplayStep::Applied { loss },
+            SetStep::Diverged => __ReplayStep::Diverged,
+            SetStep::Unsupported(why) => __ReplayStep::Unsupported(why),
+        })
+    }
+
+    pub fn prefetch_counters(&self) -> __ReplayPrefetchCounters {
+        let c = self.set.prefetch_counters();
+        __ReplayPrefetchCounters {
+            staged: c.staged,
+            hits: c.hits,
+            discarded: c.discarded,
+        }
     }
 
     /// 常駐状態を eager へ戻す。更新後の params を返し、`opt` を常駐状態の値へ更新する。

@@ -59,6 +59,12 @@
 //! `docs/metal-replay-nonfinite-gpu-check-design.md`）にするか。切り替えはプロセス全体で、これから作る計画に効く。
 //! 部品が未対応の経路はホスト検査へ戻らず、計画を作れない（再生されず `--verify-replay` は不合格になる）。
 //! gpu のときだけ `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_nonfinite":"gpu"` を足す（host は出力不変）。
+//!
+//! `--replay-prefetch off|l1|l2`（既定 off。`--replay on` が必要）: 次 step の準備を GPU の実行中に前倒しする
+//! （`docs/metal-replay-next-step-prefetch-design.md`）。l1 は次の入力を渡して先読み、l2 は submit と finish の間に
+//! 先読み・次のバッチと seed の準備も行う。切り替えはこれから作る trainer に効く。off 以外のときだけ
+//! `kind:"step"`・`kind:"verify_replay"` 行へ `replay_prefetch*` キー（モードと置き場の使用回数）を足す（off は出力不変）。
+//! `--verify-replay` では毎 step の export が置き場を捨てるため、import の後に先読みし直して使用経路も通す。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -71,8 +77,8 @@ use fandhe_ai::{Tape, Tensor, Var};
 use fandhe_ai_autodiff::backward_breakdown::BackwardPhase;
 use fandhe_ai_autodiff::conv_pool_fused::{__conv_pool_fused_stats_take, ConvPoolFusedStats};
 use fandhe_ai_autodiff::{
-    __RecordArgs, __RecordOutcome, __ReplayCounters, __ReplayLowering, __ReplayMasks, __ReplayStep,
-    __ReplayStepInput, __ReplayTrainer,
+    __RecordArgs, __RecordOutcome, __ReplayCounters, __ReplayLowering, __ReplayMasks,
+    __ReplayPrefetchCounters, __ReplayStep, __ReplayStepInput, __ReplaySubmit, __ReplayTrainer,
 };
 use fandhe_ai_tensor_core::BackendOps;
 use fandhe_ai_tensor_core::diag_timer::{DiagKind, DiagTimerSnapshot};
@@ -599,6 +605,29 @@ struct Args {
     replay_encode_legacy: bool,
     /// `--replay-nonfinite gpu`（非有限検査を GPU 側へ）。
     replay_nonfinite_gpu: bool,
+    /// `--replay-prefetch`（次 step の準備の前倒し）。
+    replay_prefetch: Prefetch,
+}
+
+/// 次 step の準備の前倒しの仕方。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Prefetch {
+    Off,
+    /// `step_with_lookahead`（次の入力を渡す）。
+    L1,
+    /// `step_submit` → 先読み・次のバッチと seed の準備 → `step_finish`。
+    L2,
+}
+
+impl Prefetch {
+    fn parse(v: &str) -> Result<Self, Err> {
+        Ok(match v {
+            "off" => Self::Off,
+            "l1" => Self::L1,
+            "l2" => Self::L2,
+            _ => return Err(format!("未知の --replay-prefetch {v}（off|l1|l2）").into()),
+        })
+    }
 }
 
 impl Args {
@@ -630,9 +659,11 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
         replay_lowering: None,
         replay_encode_legacy: false,
         replay_nonfinite_gpu: false,
+        replay_prefetch: Prefetch::Off,
     };
     let mut replay_encode_given = false;
     let mut replay_nonfinite_given = false;
+    let mut replay_prefetch_given = false;
     while let Some(k) = it.next() {
         let v = it.next().ok_or("引数の値がない")?;
         match k.as_str() {
@@ -681,6 +712,10 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
                     _ => return Err(format!("未知の --replay-nonfinite {v}（host|gpu）").into()),
                 }
             }
+            "--replay-prefetch" => {
+                replay_prefetch_given = true;
+                a.replay_prefetch = Prefetch::parse(&v)?;
+            }
             "--verify-replay" => {
                 let n: usize = v.parse()?;
                 if n < 2 {
@@ -728,6 +763,15 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
     }
     if replay_nonfinite_given && !a.replay {
         return Err("--replay-nonfinite は --replay on と併用する".into());
+    }
+    if replay_prefetch_given && !a.replay {
+        return Err("--replay-prefetch は --replay on と併用する".into());
+    }
+    if a.replay_prefetch != Prefetch::Off && a.verify_replay.is_some_and(|n| n < 3) {
+        return Err(
+            "--replay-prefetch off 以外と併用する --verify-replay は 3 以上（2 では置き場が一度も使われず不合格になる）"
+                .into(),
+        );
     }
     if a.replay_nonfinite_gpu && a.device != "metal" {
         return Err(
@@ -1355,8 +1399,16 @@ fn run_verify(args: &Args, n: usize, mk_tape: &dyn Fn() -> Result<Tape, Err>) ->
 }
 
 /// 計画数の上限は 4。下ろし方は常に明示する（`new` の既定には頼らない）。
-fn new_trainer(lowering: __ReplayLowering) -> Result<__ReplayTrainer, Err> {
+/// 前倒しの切り替えは、この trainer を作る時点の値で決まる。
+fn new_trainer(lowering: __ReplayLowering, prefetch: Prefetch) -> Result<__ReplayTrainer, Err> {
+    fandhe_ai_autodiff::__set_replay_prefetch(prefetch != Prefetch::Off);
     Ok(__ReplayTrainer::with_lowering(4, lowering)?)
+}
+
+/// 先に作った次 step のバッチ。`rng_before` はこのバッチを作る前の乱数の状態。
+struct Lookahead {
+    batch: Batch,
+    rng_before: Rng,
 }
 
 /// 再生の実行状態。`host_stale` は常駐状態が host の params より新しいとき真。
@@ -1364,6 +1416,68 @@ struct ReplayRt {
     tr: __ReplayTrainer,
     ops: Box<dyn BackendOps>,
     host_stale: bool,
+    prefetch: Prefetch,
+    /// 前の step が先に作った次のバッチ（再生で進んだときだけ持ち越す）。
+    carry: Option<Lookahead>,
+    /// 前の step の窓で設定済みの dropout seed（`--replay on` の計測ループ専用）。
+    pre_seeded: Option<u64>,
+}
+
+fn replay_input(b: &Batch) -> __ReplayStepInput<'_> {
+    __ReplayStepInput {
+        ids: &b.ids,
+        masks: __ReplayMasks::Valid(b.valid.as_ref()),
+        targets: &b.targets,
+        lr: LR,
+        weight_decay: WD,
+    }
+}
+
+/// 前倒しの有無に応じて再生 1 step を呼ぶ。次の step があれば（`next_seed`）そのバッチも先に作って返す。
+/// 呼び出し元は、再生で進まなかったとき返された `Lookahead` を捨て、`rng` を `rng_before` へ戻す。
+fn replay_call(
+    rt: &mut ReplayRt,
+    batch: &Batch,
+    rng: &mut Rng,
+    t: usize,
+    next_seed: Option<u64>,
+) -> Result<(__ReplayStep, Option<Lookahead>), Err> {
+    let mk_next = |rng: &mut Rng| -> Result<Option<Lookahead>, Err> {
+        next_seed
+            .map(|_| {
+                let rng_before = rng.clone();
+                Ok(Lookahead {
+                    batch: make_batch(rng, t, MaskForm::Valid)?,
+                    rng_before,
+                })
+            })
+            .transpose()
+    };
+    let input = replay_input(batch);
+    match rt.prefetch {
+        Prefetch::Off => Ok((rt.tr.step(&*rt.ops, &input)?, None)),
+        Prefetch::L1 => {
+            let next = mk_next(rng)?;
+            let ni = next.as_ref().map(|l| replay_input(&l.batch));
+            let step = rt.tr.step_with_lookahead(&*rt.ops, &input, ni.as_ref())?;
+            Ok((step, next))
+        }
+        Prefetch::L2 => match rt.tr.step_submit(&*rt.ops, &input)? {
+            __ReplaySubmit::Done(step) => Ok((step, None)),
+            __ReplaySubmit::InFlight => {
+                // GPU の実行中に、次の入力の先読み・次のバッチ・次の seed を用意する。
+                let next = mk_next(rng)?;
+                if let Some(l) = &next {
+                    rt.tr.prefetch(&replay_input(&l.batch))?;
+                }
+                if let Some(sd) = next_seed {
+                    fandhe_ai::manual_seed(sd);
+                    rt.pre_seeded = Some(sd);
+                }
+                Ok((rt.tr.step_finish(&*rt.ops)?, next))
+            }
+        },
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1401,23 +1515,23 @@ fn replay_train_step(
     opt: &mut AdamW,
     rng: &mut Rng,
     cfg: StepCfg,
-    seed: u64,
+    (seed, next_seed): (u64, Option<u64>),
 ) -> Result<ReplayStepOut, Err> {
     let t_start = Instant::now();
-    let rng0 = rng.clone();
-    let batch = make_batch(rng, cfg.t, MaskForm::Valid)?;
-    fandhe_ai::manual_seed(seed);
-    let step = rt.tr.step(
-        &*rt.ops,
-        &__ReplayStepInput {
-            ids: &batch.ids,
-            masks: __ReplayMasks::Valid(batch.valid.as_ref()),
-            targets: &batch.targets,
-            lr: LR,
-            weight_decay: WD,
-        },
-    )?;
+    let (batch, rng0) = match rt.carry.take() {
+        Some(l) => (l.batch, l.rng_before),
+        None => {
+            let rng0 = rng.clone();
+            (make_batch(rng, cfg.t, MaskForm::Valid)?, rng0)
+        }
+    };
+    // 前の step の窓で設定済みなら、呼び出しの前に設定し直さない。
+    if rt.pre_seeded.take() != Some(seed) {
+        fandhe_ai::manual_seed(seed);
+    }
+    let (step, next) = replay_call(rt, &batch, rng, cfg.t, next_seed)?;
     if let __ReplayStep::Applied { loss } = step {
+        rt.carry = next;
         let c = rt.tr.counters();
         rt.host_stale = true;
         return Ok(ReplayStepOut {
@@ -1433,6 +1547,7 @@ fn replay_train_step(
         *params = rt.tr.export(&*rt.ops, opt)?;
         rt.host_stale = false;
     }
+    rt.pre_seeded = None;
     *rng = rng0;
     fandhe_ai::manual_seed(seed);
     let r = train_step(
@@ -1468,6 +1583,7 @@ struct ReplayAgg {
     lowering_b: bool,
     encode_legacy: bool,
     nonfinite_gpu: bool,
+    prefetch: Option<(Prefetch, __ReplayPrefetchCounters)>,
 }
 
 fn widen(r: &mut Option<(usize, usize)>, v: usize) {
@@ -1532,6 +1648,20 @@ fn nonfinite_json(gpu: bool) -> &'static str {
     }
 }
 
+/// `--replay-prefetch` が off 以外のときだけ足すキー（先頭にカンマ）。モードと置き場の使用回数を出す。
+fn prefetch_json(p: &Option<(Prefetch, __ReplayPrefetchCounters)>) -> String {
+    match p {
+        Some((m, c)) if *m != Prefetch::Off => format!(
+            ",\"replay_prefetch\":\"{}\",\"replay_prefetch_staged\":{},\"replay_prefetch_hits\":{},\"replay_prefetch_discarded\":{}",
+            if *m == Prefetch::L1 { "l1" } else { "l2" },
+            c.staged,
+            c.hits,
+            kv_json(c.discarded.iter().map(|(k, v)| (*k, *v as u64))),
+        ),
+        _ => String::new(),
+    }
+}
+
 /// `step` 行へ足すキー（先頭にカンマ）。off（`None`）は空文字で出力を変えない。
 fn replay_json(a: Option<&ReplayAgg>) -> String {
     let Some(a) = a else {
@@ -1554,14 +1684,15 @@ fn replay_json(a: Option<&ReplayAgg>) -> String {
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         kv_json(a.records.iter().map(|(k, v)| (k.as_str(), *v))),
         format_args!(
-            "{}{}{}",
+            "{}{}{}{}",
             lowering_json(if a.lowering_b {
                 __ReplayLowering::B
             } else {
                 __ReplayLowering::A
             }),
             encode_json(a.encode_legacy),
-            nonfinite_json(a.nonfinite_gpu)
+            nonfinite_json(a.nonfinite_gpu),
+            prefetch_json(&a.prefetch)
         ),
     )
 }
@@ -1595,6 +1726,8 @@ impl ReplayVerifyStep {
 struct ReplayVerifyReport {
     steps: Vec<ReplayVerifyStep>,
     counters: __ReplayCounters,
+    /// off 以外のときだけ。使用回数が 0 なら、前倒しの経路を通っていないので不合格にする。
+    prefetch: Option<(Prefetch, __ReplayPrefetchCounters)>,
 }
 impl ReplayVerifyReport {
     fn mismatches(&self) -> usize {
@@ -1613,7 +1746,12 @@ impl ReplayVerifyReport {
             .iter()
             .skip(1)
             .all(|s| s.path == ReplayPath::Replayed && s.waits == 2 && s.batches == 2);
-        self.mismatches() == 0
+        let prefetch_ok = self
+            .prefetch
+            .as_ref()
+            .is_none_or(|(m, p)| *m == Prefetch::Off || p.hits > 0);
+        prefetch_ok
+            && self.mismatches() == 0
             && self.steps.iter().all(|s| s.finite && s.eager_pure)
             && first.path == ReplayPath::Recorded
             && first.record == Some(__RecordOutcome::Accepted)
@@ -1634,6 +1772,7 @@ struct VerifyShape<'a> {
     lowering: __ReplayLowering,
     encode_legacy: bool,
     nonfinite_gpu: bool,
+    prefetch: Prefetch,
 }
 
 /// N step、再生側と純 eager を同じシード・バッチで回して `to_bits` で照合し、JSONL を書く。
@@ -1652,11 +1791,15 @@ fn run_verify_replay_core(
         lowering,
         encode_legacy,
         nonfinite_gpu,
+        prefetch,
     } = *shape;
     let mut rt = ReplayRt {
-        tr: new_trainer(lowering)?,
+        tr: new_trainer(lowering, prefetch)?,
         ops,
         host_stale: false,
+        prefetch,
+        carry: None,
+        pre_seeded: None,
     };
     let mut pr = init_params(42, channels)?;
     zero_row0(&mut pr[0])?;
@@ -1678,20 +1821,17 @@ fn run_verify_replay_core(
     let mut steps = Vec::with_capacity(n);
     for s in 0..n {
         let seed = VERIFY_SEED_BASE + s as u64;
-        let start = rng.clone();
-        let batch = make_batch(&mut rng, t, MaskForm::Valid)?;
-        // 再生側。
+        let (batch, start) = match rt.carry.take() {
+            Some(l) => (l.batch, l.rng_before),
+            None => {
+                let start = rng.clone();
+                (make_batch(&mut rng, t, MaskForm::Valid)?, start)
+            }
+        };
+        // 再生側。窓で設定した seed は、純 eager の比較が RNG を使うので毎 step 設定し直す。
         fandhe_ai::manual_seed(seed);
-        let step = rt.tr.step(
-            &*rt.ops,
-            &__ReplayStepInput {
-                ids: &batch.ids,
-                masks: __ReplayMasks::Valid(batch.valid.as_ref()),
-                targets: &batch.targets,
-                lr: LR,
-                weight_decay: WD,
-            },
-        )?;
+        let next_seed = (s + 1 < n).then(|| VERIFY_SEED_BASE + s as u64 + 1);
+        let (step, next) = replay_call(&mut rt, &batch, &mut rng, t, next_seed)?;
         let (path, why, record, loss_r, grads_r, waits, batches);
         if let __ReplayStep::Applied { loss } = step {
             let c = rt.tr.counters();
@@ -1700,8 +1840,16 @@ fn run_verify_replay_core(
             grads_r = rt.tr.last_grads(&*rt.ops)?;
             pr = rt.tr.export(&*rt.ops, &mut opt_r)?;
             rt.tr.import(&*rt.ops, &opt_r, &pr)?;
+            // export・import は置き場を捨てるので、先読みし直して使用経路も通す。
+            if let Some(l) = &next {
+                rt.tr.prefetch(&replay_input(&l.batch))?;
+            }
+            rt.carry = next;
             (path, why, record) = (ReplayPath::Replayed, None, None);
         } else {
+            if let Some(l) = next {
+                rng = l.rng_before;
+            }
             let w = match step {
                 __ReplayStep::Unsupported(w) => w,
                 _ => "diverged",
@@ -1809,6 +1957,7 @@ fn run_verify_replay_core(
     let rep = ReplayVerifyReport {
         steps,
         counters: rt.tr.counters(),
+        prefetch: Some((prefetch, rt.tr.prefetch_counters())),
     };
     let c = &rep.counters;
     writeln!(
@@ -1829,10 +1978,11 @@ fn run_verify_replay_core(
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         rep.pass(),
         format_args!(
-            "{}{}{}",
+            "{}{}{}{}",
             lowering_json(lowering),
             encode_json(encode_legacy),
-            nonfinite_json(nonfinite_gpu)
+            nonfinite_json(nonfinite_gpu),
+            prefetch_json(&rep.prefetch)
         ),
     )?;
     w.flush()?;
@@ -1862,6 +2012,7 @@ fn run_verify_replay(
             lowering: args.lowering(),
             encode_legacy: args.replay_encode_legacy,
             nonfinite_gpu: args.replay_nonfinite_gpu,
+            prefetch: args.replay_prefetch,
         },
         &mut out,
     )?;
@@ -1935,9 +2086,12 @@ fn run_train_core(
     let mut replay = if args.replay {
         Some((
             ReplayRt {
-                tr: new_trainer(args.lowering())?,
+                tr: new_trainer(args.lowering(), args.replay_prefetch)?,
                 ops: make_replay_ops(&args.device)?,
                 host_stale: false,
+                prefetch: args.replay_prefetch,
+                carry: None,
+                pre_seeded: None,
             },
             ReplayAgg {
                 lowering_b: args.lowering() == __ReplayLowering::B,
@@ -1960,7 +2114,16 @@ fn run_train_core(
         };
         if let Some((rt, agg)) = replay.as_mut() {
             let seed = VERIFY_SEED_BASE + s as u64;
-            let r = replay_train_step(mk_tape, rt, &mut params, &mut opt, &mut rng, cfg, seed)?;
+            let next_seed = (s + 1 < args.warmup + args.steps).then(|| seed + 1);
+            let r = replay_train_step(
+                mk_tape,
+                rt,
+                &mut params,
+                &mut opt,
+                &mut rng,
+                cfg,
+                (seed, next_seed),
+            )?;
             let stats = __conv_pool_fused_stats_take();
             losses.push(r.loss);
             agg.add_record(r.record);
@@ -1997,6 +2160,7 @@ fn run_train_core(
     }
     let replay_agg = replay.map(|(rt, mut agg)| {
         agg.counters = rt.tr.counters();
+        agg.prefetch = Some((rt.prefetch, rt.tr.prefetch_counters()));
         agg
     });
     let pad_ok = params[0].as_slice().ok_or("emb 非 contiguous")?[..EMB]
@@ -2602,6 +2766,101 @@ mod tests {
         assert!(text.contains("\"replay_fallbacks\":{\"state_not_imported\":1}"));
     }
 
+    /// 前倒しスイッチを、テストが失敗しても既定へ戻す。
+    struct RestorePrefetch;
+    impl Drop for RestorePrefetch {
+        fn drop(&mut self) {
+            fandhe_ai_autodiff::__set_replay_prefetch(false);
+        }
+    }
+
+    #[test]
+    fn parse_args_validates_replay_prefetch() {
+        assert_eq!(replay_args(&[]).replay_prefetch, Prefetch::Off);
+        assert_eq!(
+            replay_args(&["--replay-prefetch", "l1"]).replay_prefetch,
+            Prefetch::L1
+        );
+        assert_eq!(
+            replay_args(&["--replay-prefetch", "l2", "--verify-replay", "3"]).replay_prefetch,
+            Prefetch::L2
+        );
+        for mode in ["l1", "l2"] {
+            let mut v: Vec<&str> = REPLAY_BASE.to_vec();
+            v.extend_from_slice(&["--replay-prefetch", mode, "--verify-replay", "2"]);
+            let e = args(&v).err().unwrap().to_string();
+            assert!(e.contains("3 以上"), "{mode}: {e}");
+        }
+        assert!(
+            replay_args(&["--replay-prefetch", "off", "--verify-replay", "2"])
+                .verify_replay
+                .is_some()
+        );
+        assert!(
+            replay_args(&["--replay-prefetch", "l1"])
+                .verify_replay
+                .is_none()
+        );
+        assert!(args(&["--replay-prefetch", "l1", "--out", "x"]).is_err());
+        assert!(args(&["--replay-prefetch", "off", "--out", "x"]).is_err());
+        let mut v: Vec<&str> = REPLAY_BASE.to_vec();
+        v.extend_from_slice(&["--replay-prefetch", "l3"]);
+        assert!(args(&v).is_err());
+        assert_eq!(prefetch_json(&None), "");
+        let c = __ReplayPrefetchCounters::default();
+        assert_eq!(prefetch_json(&Some((Prefetch::Off, c.clone()))), "");
+        assert!(prefetch_json(&Some((Prefetch::L2, c))).starts_with(",\"replay_prefetch\":\"l2\""));
+    }
+
+    /// 前倒しを有効にしても、loss・params は off と bit 一致し、置き場が実際に使われる。
+    #[test]
+    fn replay_prefetch_matches_off_cpu() {
+        let _g = lock();
+        let _restore = RestorePrefetch;
+        let mk = cpu_tape();
+        let (p_off, l_off) =
+            run_train_core(&mk, &core_args(true), &mut std::io::sink(), true).unwrap();
+        let bits = |l: &[f32]| l.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for mode in [Prefetch::L1, Prefetch::L2] {
+            let mut a = core_args(true);
+            a.replay_prefetch = mode;
+            let mut buf = Vec::new();
+            let (p_on, l_on) = run_train_core(&mk, &a, &mut buf, true).unwrap();
+            assert_eq!(bits(&l_off), bits(&l_on), "{mode:?}");
+            for (x, y) in p_off.iter().zip(&p_on) {
+                assert_eq!(bits_diff(x, y).unwrap().mismatched, 0, "{mode:?}");
+            }
+            let text = String::from_utf8(buf).unwrap();
+            assert!(text.contains("\"replay_applied_steps\":3"), "{text}");
+            assert!(
+                text.contains("\"replay_prefetch_hits\":2"),
+                "{mode:?} {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_replay_with_prefetch_is_bit_equal_and_uses_the_staged_input_cpu() {
+        let _g = lock();
+        let _restore = RestorePrefetch;
+        let mk = cpu_tape();
+        for mode in [Prefetch::L1, Prefetch::L2] {
+            let mut buf = Vec::new();
+            let ops = make_replay_ops("cpu").unwrap();
+            let shape = VerifyShape {
+                prefetch: mode,
+                ..verify_shape(__ReplayLowering::B)
+            };
+            let rep = run_verify_replay_core(&mk, ops, 4, &shape, &mut buf).unwrap();
+            assert_eq!(rep.mismatches(), 0, "{mode:?}");
+            assert!(rep.pass(), "{mode:?}");
+            let (_, pf) = rep.prefetch.as_ref().unwrap();
+            assert!(pf.hits >= 2, "{mode:?}: {pf:?}");
+            let text = String::from_utf8(buf).unwrap();
+            assert!(text.contains("\"replay_prefetch\":"), "{text}");
+        }
+    }
+
     #[test]
     fn verify_replay_bits_equal_cpu() {
         let _g = lock();
@@ -2626,6 +2885,7 @@ mod tests {
             lowering,
             encode_legacy: false,
             nonfinite_gpu: false,
+            prefetch: Prefetch::Off,
         }
     }
 
@@ -2705,6 +2965,7 @@ mod tests {
                 fallbacks: vec![("state_not_imported", 1)],
                 ..__ReplayCounters::default()
             },
+            prefetch: None,
         }
     }
 
@@ -2726,6 +2987,18 @@ mod tests {
         let mut r = good_report();
         r.counters.steps_diverged = 1;
         assert!(!r.pass());
+        // 前倒しを指定したのに置き場が一度も使われなければ不合格。
+        let mut r = good_report();
+        r.prefetch = Some((Prefetch::L1, __ReplayPrefetchCounters::default()));
+        assert!(!r.pass());
+        r.prefetch = Some((
+            Prefetch::L1,
+            __ReplayPrefetchCounters {
+                hits: 1,
+                ..__ReplayPrefetchCounters::default()
+            },
+        ));
+        assert!(r.pass());
         let mut r = good_report();
         r.steps[1].finite = false;
         assert!(!r.pass());
