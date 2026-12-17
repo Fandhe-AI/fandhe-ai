@@ -22,12 +22,12 @@ bits_set / bit_checks: med=0.317
 info_reads / 位置: med=602.0、hits / 位置: med=14.06
 
 == 2. カーネル別の GPU 時間（ms。run 内は 40 step の中央値、表は 6 run の中央値（min–max））
-bsplit-r1-a 有効 step=14.510 period=14.478 cb1=2.215 U=11.334 loss_first=2.1988368 first=embed_conv_pool_multi_forward
-bsplit-r1-b 有効 step=14.536 period=14.513 cb1=2.214 U=11.368 loss_first=2.1988368 first=embed_conv_pool_multi_forward
-bsplit-r2-a 有効 step=14.546 period=14.550 cb1=2.211 U=11.395 loss_first=2.1988368 first=embed_conv_pool_multi_forward
-bsplit-r2-b 有効 step=14.511 period=14.501 cb1=2.211 U=11.363 loss_first=2.1988368 first=embed_conv_pool_multi_forward
-bsplit-r3-a 有効 step=14.492 period=14.489 cb1=2.214 U=11.365 loss_first=2.1988368 first=embed_conv_pool_multi_forward
-bsplit-r3-b 有効 step=14.396 period=14.400 cb1=2.213 U=11.310 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r1-a 有効 step=14.510 period=14.478 cb1=2.215 U=11.341 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r1-b 有効 step=14.536 period=14.513 cb1=2.214 U=11.374 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r2-a 有効 step=14.546 period=14.550 cb1=2.211 U=11.401 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r2-b 有効 step=14.511 period=14.501 cb1=2.211 U=11.369 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r3-a 有効 step=14.492 period=14.489 cb1=2.214 U=11.370 loss_first=2.1988368 first=embed_conv_pool_multi_forward
+bsplit-r3-b 有効 step=14.396 period=14.400 cb1=2.213 U=11.317 loss_first=2.1988368 first=embed_conv_pool_multi_forward
 bbase-r1-a 有効 step=14.476 period=14.478 cb1=2.206 U=11.313 loss_first=2.1988368 first=embed_conv_pool_multi_forward
 bbase-r1-b 有効 step=14.557 period=14.557 cb1=2.209 U=11.347 loss_first=2.1988368 first=embed_conv_pool_multi_forward
 bbase-r2-a 有効 step=14.594 period=14.527 cb1=2.214 U=11.360 loss_first=2.1988368 first=embed_conv_pool_multi_forward
@@ -46,16 +46,16 @@ loss_first の一致（経路内・bsplit と bbase）: True
 -- bsplit（有効 6／6）
 step_us_median: 14.511（14.396–14.546）
 1 個目の cb（区間の長さ）: 2.214（2.211–2.215）
-cb2 の和集合 U: 11.364（11.310–11.395）
+cb2 の和集合 U: 11.370（11.317–11.401）
 linear dX GEMM: 排他 0.005（0.004–0.005）／区間の長さ 0.005（0.004–0.005）
 linear dW GEMM: 排他 0.005（0.005–0.005）／区間の長さ 0.005（0.005–0.005）
-split_dropout_bwd ×3: 排他 0.000（0.000–0.000）／区間の長さ 0.008（0.007–0.008）
+split_dropout_bwd ×3: 排他 0.006（0.006–0.006）／区間の長さ 0.008（0.007–0.008）
 conv_pool_multi_backward: 排他 10.959（10.899–11.002）／区間の長さ 10.959（10.899–11.002）
 embedding_bwd_csr: 排他 0.326（0.323–0.328）／区間の長さ 0.326（0.323–0.328）
 予備のコピー（transpose ×3）: 排他 0.000（0.000–0.000）／区間の長さ 10.342（10.283–10.373）
 adam_step ×9: 排他 0.066（0.060–0.069）／区間の長さ 0.066（0.060–0.069）
 fill_rows: 排他 0.002（0.002–0.002）／区間の長さ 0.002（0.002–0.002）
-割合（排他の中央値 ÷ U の中央値）: linear dX GEMM 0.0%・linear dW GEMM 0.0%・split_dropout_bwd ×3 0.0%・conv_pool_multi_backward 96.4%・embedding_bwd_csr 2.9%・予備のコピー（transpose ×3） 0.0%・adam_step ×9 0.6%・fill_rows 0.0%
+割合（排他の中央値 ÷ U の中央値）: linear dX GEMM 0.0%・linear dW GEMM 0.0%・split_dropout_bwd ×3 0.1%・conv_pool_multi_backward 96.4%・embedding_bwd_csr 2.9%・予備のコピー（transpose ×3） 0.0%・adam_step ×9 0.6%・fill_rows 0.0%
 
 -- bbase（有効 6／6）
 step_us_median: 14.553（14.476–14.594）
@@ -69,7 +69,7 @@ step_us_median: 6.181（6.114–6.269）
 cb2 の和集合 U: 3.098（3.074–3.101）
 cb2: 排他 3.098（3.074–3.101）／区間の長さ 3.098（3.074–3.101）
 
-分割の有効条件: U bsplit 11.364 vs bbase 11.333（差 +0.27%）→ True、step bsplit 14.511 vs bbase 14.553（差 -0.29%）→ True → 有効
+分割の有効条件: U bsplit 11.370 vs bbase 11.333（差 +0.32%）→ True、step bsplit 14.511 vs bbase 14.553（差 -0.29%）→ True → 有効
 
 == 3. 試作 v12（PROTO_CI_SPLIT=1。ms。3 run の中央値（min–max）。参考）
 run 数 3

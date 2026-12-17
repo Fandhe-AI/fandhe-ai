@@ -100,5 +100,5 @@ for r in 1 2 3; do
   done
   log "done proto r$r"
 done
-python3 -I "$HERE/kernels_5221.py" aggregate "$OUT" "$POUT" >"$OUT/aggregate.txt" 2>&1
+python3 -I "$HERE/kernels_5221.py" aggregate "$OUT" "$POUT" >"$OUT/aggregate.txt" 2>&1 || { log "ABORT aggregate rc=$?"; exit 7; }
 log "ALL DONE"; echo done >"$OUT/ALLDONE"

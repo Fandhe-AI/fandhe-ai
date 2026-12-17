@@ -124,15 +124,31 @@ def groups(cbs, pattern, n):
     return gs, ""
 
 
+def merge(segs):
+    """区間の和集合（開始順の重ならない列）。"""
+    out = []
+    for s, x in sorted(segs):
+        if out and s <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], x))
+        else:
+            out.append((s, x))
+    return out
+
+
+def covered(done, s, x):
+    """[s, x) のうち和集合 done に含まれる長さ。"""
+    return sum(max(0, min(x, b) - max(s, a)) for a, b in done)
+
+
 def exclusive(g):
     """組 g の 2 個目以降の cb の排他時間（ns）と区間の長さ（ns）、1 個目の長さ。"""
-    e = max(x for _, x in g[0][1])
+    done = merge(g[0][1])
     excl, raw = [], []
     for _, segs, _ in g[1:]:
         t = 0
         for s, x in segs:
-            t += max(0, x - max(s, e))
-            e = max(e, x)
+            t += (x - s) - covered(done, s, x)
+            done = merge(done + [(s, x)])
         excl.append(t)
         raw.append(sum(x - s for s, x in segs))
     return excl, raw, sum(x - s for s, x in g[0][1])
@@ -324,6 +340,9 @@ def self_test():
     assert excl == [8, 10, 4] and raw == [8, 17, 4] and c1 == 10, (excl, raw)
     g2 = [(1, [(0, 10)], "f"), (3, [(5, 8), (12, 15)], "x")]
     assert exclusive(g2)[0] == [3]
+    # 後の番号の cb が先に始まる: 隙間 (20, 25) を重なり扱いにしない。
+    g3 = [(1, [(0, 10)], "f"), (3, [(25, 30)], "x"), (5, [(12, 28)], "y")]
+    assert exclusive(g3)[0] == [5, 13], exclusive(g3)
     cbs = [(i, [(i, i + 1)], lab) for i, lab in enumerate(["e", "F", "G", "F", "G", "F", "G", "t"])]
     gs, why = groups(cbs, ["F", "G"], 3)
     assert gs is not None and [c[0] for c in gs[0]] == [1, 2], why
