@@ -2514,7 +2514,7 @@ cb2 は commit 1 回・compute encoder 1 つで、cb2 の途中に待ちはな�
 | cpu | 1.000 | 0.833 | 1.047 |
 
 - cpu は MLX CPU step の 0.271 倍・step_compile の 0.253 倍。
-- B は同じ回の cpu より 0.308 ms（5.4%）長い。MLX GPU step より 0.783 ms 短く、MLX GPU step_compile より 0.550 ms 長い。
+- B は同じ回の cpu より 0.308 ms（cpu 比 5.7%）長い。MLX GPU step より 0.783 ms 短く、MLX GPU step_compile より 0.550 ms 長い。
 
 ### 38.4 GPU 稼働と cb 数（Metal System Trace。warmup 10・計測 40 step・public・Thread Activity なし）
 
