@@ -11,17 +11,19 @@
 //   db[o]     : +0 から n 昇順に arg[n,o] >= 0 の g[n,o] を同様に加算する
 //   dX_b[n,s,c]: +0 から kw 昇順に、tp = s + pad - kw が [0, t_out) の項だけ dcol を加算する。dcol は +0 始まりで、
 //               arg[n,o] == tp の o を昇順に `fma(w[o,c,kw], g[n,o], dcol)`（f32）。当たりが 0 件でも +0 を足す。
-//               bits が立っていない o の塊（64 本）は飛ばす（当たりがないので dcol は変わらない）
+//               bits が立っていない o の塊（64 本）は当たりがないので飛ばす
 //   dX        : 枝を merge_order の順に並べ、先頭の d から始めて `既存 + d`（f32 の加算）を重ねる。加算は
 //               binary64 へ広げて足し 1 回だけ f32 へ丸める（f32 + f32 を binary64 で丸めてから f32 へ丸め直しても
 //               二重丸めの誤りは起きない。Metal のネイティブ f32 加算は非正規化数を落としうるので使わない）
 // 配置:
 // - threadgroup [0, sum_o): 出力チャネル 1 本（枝, o）の dW・db。arg・g の列を threadgroup memory へ 1 回だけ読む
-// - それ以降: 1 スレッドが (n, s, 連続する RC3B_DX_CPT チャネル) の dX（出力は [N,T,C]）
+// - それ以降: threadgroup が (n, s の組, チャネル組) の dX（出力は [N,T,C]）。1 スレッドは (s, 連続する RC3B_DX_CPT チャネル)。
+//   枝ごとに tile の tp の範囲の当たり語（tp ごと・o の 32 本ごと）を threadgroup memory へ組み、当たりの o だけを昇順に走る。
+//   o > RC3B_OMAX・k > RC3B_KMAX の枝は表を使わず、bits の塊ごとに info を走査する（値は同じ）
 //
 // 境界検査（REQ-8）: 添字はすべて ulong。ids・table・info・bits・w・g・params・grad・dx の各読み書きの前に実長と比べる。
 // 違反は status に 1 を立て、その出力を quiet NaN にする（書き込み先が範囲外なら書かない）。
-// 早期 return は threadgroup で一様。barrier は dW・db 役の読み込み直後の 1 回だけ。
+// 早期 return は threadgroup で一様（barrier の前後で threadgroup の一部だけが抜けない）。
 
 #define RC3B_PS 14u
 #define RC3B_P_O 0u
@@ -48,6 +50,7 @@
 #define RC3B_WORD 32u
 #define RC3B_NWMAX 8u
 #define RC3B_TPMAX 24u
+#define RC3B_ROWCAP 1024u
 #define RC3B_MAX_N 256u
 #define RC3B_QNAN 0x7FC00000u
 
@@ -123,6 +126,7 @@ kernel void conv_pool_multi_backward(
     threadgroup int tg_a[RC3B_OMAX];
     threadgroup uint tg_m[RC3B_TPMAX * RC3B_NWMAX];
     threadgroup uint tg_bad[RC3B_TPMAX * RC3B_NWMAX];
+    threadgroup int tg_row[RC3B_ROWCAP];
     // params 表（枝ごとの行 + merge_order）の長さ・枝数を検査する（threadgroup で一様）。
     if (nb == 0u || nb > 3u || (ulong)nb * (ulong)(RC3B_PS + 1u) > (ulong)params_len) {
         atomic_store_explicit(status, 1u, memory_order_relaxed);
@@ -195,6 +199,28 @@ kernel void conv_pool_multi_backward(
 
         uint ck = c * k;
         uint dw_n = has_dw != 0u ? ck : 0u;
+        // (n, kw) ごとの x の行 id を 1 回だけ復号して共有する（-1: 項なし、-2: 不正）。収まらない形は項ごとに復号する。
+        bool use_row = has_dw != 0u && vocab <= 0x7FFFFFFFu && (ulong)nn * (ulong)k <= (ulong)RC3B_ROWCAP;
+        if (use_row) {
+            for (uint idx = lid; idx < nn * k; idx += tgs) {
+                uint n_i = idx / k;
+                uint kw = idx % k;
+                int tp = tg_tp[n_i];
+                int r = -1;
+                long i = (long)tp + (long)kw - (long)pad;
+                if (tp >= 0 && i >= 0 && i < (long)t) {
+                    ulong ii = (ulong)n_i * (ulong)t + (ulong)i;
+                    uint row_id = 0u;
+                    if (ii >= (ulong)ids_len || !rc3_decode_id(ids[ii], vocab, row_id)) {
+                        r = -2;
+                    } else {
+                        r = (int)row_id;
+                    }
+                }
+                tg_row[idx] = r;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
         uint total = dw_n + (has_db != 0u ? 1u : 0u);
         for (uint e = lid; e < total; e += tgs) {
             EbcXAcc acc = ebc_x_init();
@@ -211,15 +237,27 @@ kernel void conv_pool_multi_backward(
                         bad = true;
                         continue;
                     }
-                    long i = (long)tp + (long)kw - (long)pad;
-                    if (i < 0 || i >= (long)t) {
-                        continue;
-                    }
-                    ulong ii = (ulong)n_i * (ulong)t + (ulong)i;
                     uint row_id = 0u;
-                    if (ii >= (ulong)ids_len || !rc3_decode_id(ids[ii], vocab, row_id)) {
-                        bad = true;
-                        continue;
+                    if (use_row) {
+                        int r = tg_row[n_i * k + kw];
+                        if (r == -1) {
+                            continue;
+                        }
+                        if (r == -2) {
+                            bad = true;
+                            continue;
+                        }
+                        row_id = (uint)r;
+                    } else {
+                        long i = (long)tp + (long)kw - (long)pad;
+                        if (i < 0 || i >= (long)t) {
+                            continue;
+                        }
+                        ulong ii = (ulong)n_i * (ulong)t + (ulong)i;
+                        if (ii >= (ulong)ids_len || !rc3_decode_id(ids[ii], vocab, row_id)) {
+                            bad = true;
+                            continue;
+                        }
                     }
                     ulong xi = (ulong)row_id * (ulong)c + (ulong)ci;
                     if (xi >= (ulong)table_len) {

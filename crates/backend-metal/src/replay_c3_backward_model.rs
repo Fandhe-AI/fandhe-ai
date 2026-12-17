@@ -31,6 +31,8 @@ pub(crate) const DX_OMAX: usize = 256;
 pub(crate) const DX_KMAX: usize = 9;
 /// 表の語（o の 32 本ぶん）の幅。
 pub(crate) const DX_WORD: usize = 32;
+/// dW 役が threadgroup memory に持つ x の行 id の個数の上限（`N * k` がこれ以下なら共有する）。
+pub(crate) const DX_ROWCAP: usize = 1024;
 
 /// 1 枝ぶんの入力の形。
 #[derive(Debug, Clone, Copy)]
@@ -488,6 +490,28 @@ mod tests {
                     status = 1;
                 }
             }
+            // (n, kw) ごとの x の行 id（-1: 項なし、-2: 不正）。収まらない形は項ごとに復号する。
+            let row_cache: Option<Vec<i64>> =
+                (has_dw && p.vocab <= i32::MAX as usize && n * b.k <= DX_ROWCAP).then(|| {
+                    (0..n * b.k)
+                        .map(|idx| {
+                            let (n_i, kw) = (idx / b.k, idx % b.k);
+                            let tp = tg_tp[n_i];
+                            let i = tp as i64 + kw as i64 - b.pad as i64;
+                            if tp < 0 || i < 0 || i >= t as i64 {
+                                return -1;
+                            }
+                            let ii = n_i * t + i as usize;
+                            match (ii < ids.len())
+                                .then(|| decode_id_model(ids[ii].to_bits(), p.vocab as u32))
+                                .flatten()
+                            {
+                                Some(row) => row as i64,
+                                None => -2,
+                            }
+                        })
+                        .collect()
+                });
             let order: Vec<usize> = if v.reverse_n {
                 (0..n).rev().collect()
             } else {
@@ -510,17 +534,29 @@ mod tests {
                     }
                     let term = if e < dw_n {
                         let (ci, kw) = (e / b.k, e % b.k);
-                        let i = tp as i64 + kw as i64 - b.pad as i64;
-                        if i < 0 || i >= t as i64 {
-                            continue;
-                        }
-                        let ii = n_i * t + i as usize;
-                        let Some(row) = (ii < ids.len())
-                            .then(|| decode_id_model(ids[ii].to_bits(), p.vocab as u32))
-                            .flatten()
-                        else {
-                            bad = true;
-                            continue;
+                        let row = if let Some(rc) = &row_cache {
+                            match rc[n_i * b.k + kw] {
+                                -1 => continue,
+                                -2 => {
+                                    bad = true;
+                                    continue;
+                                }
+                                r => r as u32,
+                            }
+                        } else {
+                            let i = tp as i64 + kw as i64 - b.pad as i64;
+                            if i < 0 || i >= t as i64 {
+                                continue;
+                            }
+                            let ii = n_i * t + i as usize;
+                            let Some(row) = (ii < ids.len())
+                                .then(|| decode_id_model(ids[ii].to_bits(), p.vocab as u32))
+                                .flatten()
+                            else {
+                                bad = true;
+                                continue;
+                            };
+                            row
                         };
                         let xi = row as usize * c + ci;
                         if xi >= table.len() {
@@ -1528,6 +1564,7 @@ mod tests {
             ("RC3B_WORD", DX_WORD),
             ("RC3B_NWMAX", DX_OMAX / DX_WORD),
             ("RC3B_TPMAX", DX_ST_MAX + DX_KMAX - 1),
+            ("RC3B_ROWCAP", DX_ROWCAP),
         ] {
             assert!(src.contains(&format!("#define {name} {v}u")), "{name}");
         }

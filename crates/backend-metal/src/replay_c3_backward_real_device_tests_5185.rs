@@ -404,6 +404,13 @@ fn matches_on_table_word_edges_and_fallback_branches() {
     ));
 }
 
+/// dW 役の行 id の共有（N * k <= 1024）に収まらない形は項ごとに復号する。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn matches_when_row_ids_do_not_fit_the_shared_cache() {
+    run(&case(256, 8, 20, &[sp(8, 5), sp(16, 3)], &[1, 0]));
+}
+
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn matches_with_cancellation_special_values_and_no_hits() {
