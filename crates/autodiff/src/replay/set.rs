@@ -9,15 +9,15 @@
 
 use std::collections::HashSet;
 
-use fandhe_ai_tensor_core::{DispatchFailureCell, Tensor};
+use fandhe_ai_tensor_core::{Device, DispatchFailureCell, Tensor};
 
 use super::key::StructKey;
-use super::lower::build_plan;
+use super::lower::{ReplayPlan, build_plan};
 use super::run::{
     PostUpdate, ReplayRunner, ReplayStepError, ShadowOutcome, StepInput, StepOutcome,
 };
 use super::state::{ParamLayout, PlanBuffers, ResidentState};
-use super::{Lowering, OptimizerKey, RecordSpec};
+use super::{Lowering, OptimizerKey, RecordSpec, UnsupportedReason};
 use crate::error::AutodiffError;
 use crate::eval::dense_vec_ref;
 use crate::nn::optim::AdamW;
@@ -81,12 +81,52 @@ pub(crate) struct SetCounters {
     pub(crate) fallbacks: Vec<(&'static str, usize)>,
 }
 
+/// 記録で使う下ろし方の選び方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoweringChoice {
+    /// 記録時の `ops` で決める。Metal は B（B が扱えない形は A）、ほかは A。
+    Auto,
+    /// 明示した下ろし方だけを使う。
+    Fixed(Lowering),
+}
+
+impl LoweringChoice {
+    /// 記録で最初に試す下ろし方。Metal 以外のバックエンドは A。
+    pub(super) fn first(self, device: Device) -> Lowering {
+        match self {
+            Self::Fixed(l) => l,
+            #[cfg(target_os = "macos")]
+            Self::Auto if device == Device::Metal => Lowering::B,
+            Self::Auto => {
+                let _ = device;
+                Lowering::A
+            }
+        }
+    }
+}
+
+/// 計画を作る。自動で選んだ B が扱えない形は、eager へ戻さず A で作り直す（`fallbacks` には数えない）。
+pub(super) fn build_plan_with_fallback(
+    tape: &Tape,
+    spec: &mut RecordSpec<'_>,
+    choice: LoweringChoice,
+) -> Result<ReplayPlan, UnsupportedReason> {
+    let built = build_plan(tape, spec);
+    if choice == LoweringChoice::Auto
+        && spec.lowering == Lowering::B
+        && matches!(built, Err(UnsupportedReason::LoweringUnsupported))
+    {
+        spec.lowering = Lowering::A;
+        return build_plan(tape, spec);
+    }
+    built
+}
+
 pub(crate) struct ReplaySet {
     state: Option<ResidentState>,
     plans: Vec<ReplayRunner>,
     max_plans: usize,
-    /// 記録で使う下ろし方（既定は A）。
-    lowering: Lowering,
+    lowering: LoweringChoice,
     /// 常駐状態が eager の最新値と一致しているか。`false` の間は `step` が何も書かず戻る。
     state_current: bool,
     /// 影で不一致になった構造キー（同じ形の再記録を繰り返さない）。
@@ -176,10 +216,10 @@ impl ReplaySet {
         if max_plans == 0 {
             return Err(invalid("max_plans must be at least 1"));
         }
-        Ok(Self::build(max_plans, Lowering::A))
+        Ok(Self::build(max_plans, LoweringChoice::Auto))
     }
 
-    /// 下ろし方を明示して作る（既定は [`Self::new`] の A）。
+    /// 下ろし方を明示して作る（[`Self::new`] は記録時に自動で決める）。
     pub(crate) fn with_lowering(
         max_plans: usize,
         lowering: Lowering,
@@ -187,15 +227,15 @@ impl ReplaySet {
         if max_plans == 0 {
             return Err(invalid("max_plans must be at least 1"));
         }
-        Ok(Self::build(max_plans, lowering))
+        Ok(Self::build(max_plans, LoweringChoice::Fixed(lowering)))
     }
 
     /// 既定の計画数上限（`DEFAULT_MAX_PLANS`）で作る。失敗しない。
     pub(crate) fn with_default_plans() -> Self {
-        Self::build(DEFAULT_MAX_PLANS, Lowering::A)
+        Self::build(DEFAULT_MAX_PLANS, LoweringChoice::Auto)
     }
 
-    fn build(max_plans: usize, lowering: Lowering) -> Self {
+    fn build(max_plans: usize, lowering: LoweringChoice) -> Self {
         Self {
             state: None,
             plans: Vec::new(),
@@ -208,7 +248,7 @@ impl ReplaySet {
     }
 
     #[cfg(test)]
-    pub(super) fn lowering_for_test(&self) -> Lowering {
+    pub(super) fn lowering_for_test(&self) -> LoweringChoice {
         self.lowering
     }
 
@@ -330,16 +370,16 @@ impl ReplaySet {
                 None => return Ok(self.reject("backend")),
             },
         };
-        let spec = RecordSpec {
+        let mut spec = RecordSpec {
             params: a.params,
             loss: a.loss,
             optimizer: OptimizerKey::from_adamw(a.opt),
             dropout_p: a.dropout_p,
-            lowering: self.lowering,
+            lowering: self.lowering.first(ops.device()),
             device_generation: generation,
             create_graph: false,
         };
-        let plan = match build_plan(a.tape, &spec) {
+        let plan = match build_plan_with_fallback(a.tape, &mut spec, self.lowering) {
             Ok(p) => p,
             Err(r) => {
                 // 再記録を拒否した形の旧計画は、変更前の演算を再生するので捨てる（eager へ戻す）。

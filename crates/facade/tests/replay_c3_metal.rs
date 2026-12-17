@@ -294,7 +294,9 @@ fn lowering_name(l: __ReplayLowering) -> &'static str {
     }
 }
 
+/// `explicit` が `None` のときは下ろし方を指定しない入口（`new`）を使う。`lowering` は部品数で確かめる下ろし方。
 fn run(
+    explicit: Option<__ReplayLowering>,
     lowering: __ReplayLowering,
     bias_correction: bool,
     mode: Mode,
@@ -314,9 +316,9 @@ fn run(
         params: init,
         opt: new_opt(bias_correction),
     };
-    let mut tr = match lowering {
-        __ReplayLowering::A => __ReplayTrainer::new(),
-        __ReplayLowering::B => __ReplayTrainer::with_lowering(4, lowering).unwrap(),
+    let mut tr = match explicit {
+        None => __ReplayTrainer::new(),
+        Some(l) => __ReplayTrainer::with_lowering(4, l).unwrap(),
     };
     let mut seen: Vec<usize> = Vec::new();
 
@@ -459,8 +461,9 @@ fn json_case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode, st: &
     o
 }
 
-fn case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode) {
-    let st = run(lowering, bc, mode, &FULL, &SCHED);
+fn case(name: &str, explicit: bool, lowering: __ReplayLowering, bc: bool, mode: Mode) {
+    let entry = explicit.then_some(lowering);
+    let st = run(entry, lowering, bc, mode, &FULL, &SCHED);
     // B の計画が使われたことは `run` の部品数（`parts_last_step`）と記録の採否で確かめる。
     assert!(st.steps_replayed > 0 && st.waits.iter().all(|&w| w == 2));
     let line = json_case(name, lowering, bc, mode, &st);
@@ -476,7 +479,18 @@ macro_rules! metal_case {
         #[test]
         #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
         fn $name() {
-            case(stringify!($name), $lowering, $bc, $mode);
+            case(stringify!($name), true, $lowering, $bc, $mode);
+        }
+    };
+}
+
+/// 下ろし方を指定しない入口。Metal では B になる（部品数が B の式）。
+macro_rules! metal_default_case {
+    ($name:ident, $bc:expr, $mode:expr) => {
+        #[test]
+        #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
+        fn $name() {
+            case(stringify!($name), false, __ReplayLowering::B, $bc, $mode);
         }
     };
 }
@@ -551,6 +565,17 @@ metal_case!(
 metal_case!(
     lowering_b_aligned_without_bias_correction,
     __ReplayLowering::B,
+    false,
+    Mode::Aligned
+);
+
+metal_default_case!(
+    default_entry_free_run_with_bias_correction,
+    true,
+    Mode::FreeRun
+);
+metal_default_case!(
+    default_entry_aligned_without_bias_correction,
     false,
     Mode::Aligned
 );

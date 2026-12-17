@@ -46,6 +46,7 @@
 //! pass が偽（不一致・再生されない・待ちが 2 回でない・影の不一致など）なら非 0 で終わる。
 //!
 //! `--replay-lowering a|b`（既定 a。`--replay on` が必要・`--verify-replay` でも効く）: 再生計画の下ろし方。
+//! 診断入口 `__ReplayTrainer::new` は記録時に下ろし方を自動で決める（Metal は b）が、この CLI は常に明示し、既定は過去の計測手順の再現のため a のまま。
 //! b のときだけ `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_lowering":"b"` を足す（a は出力不変）。
 
 use std::collections::BTreeMap;
@@ -586,6 +587,7 @@ struct Args {
 }
 
 impl Args {
+    /// 未指定は A。診断入口の自動選択とは別に据え置き、過去の計測 driver（フラグ無し＝A）を再現できるようにする。
     fn lowering(&self) -> __ReplayLowering {
         self.replay_lowering.unwrap_or(__ReplayLowering::A)
     }
@@ -1306,12 +1308,9 @@ fn run_verify(args: &Args, n: usize, mk_tape: &dyn Fn() -> Result<Tape, Err>) ->
     Ok(())
 }
 
-/// B の計画数の上限は A の既定（4）にそろえる。
+/// 計画数の上限は 4。下ろし方は常に明示する（`new` の既定には頼らない）。
 fn new_trainer(lowering: __ReplayLowering) -> Result<__ReplayTrainer, Err> {
-    match lowering {
-        __ReplayLowering::A => Ok(__ReplayTrainer::new()),
-        __ReplayLowering::B => Ok(__ReplayTrainer::with_lowering(4, lowering)?),
-    }
+    Ok(__ReplayTrainer::with_lowering(4, lowering)?)
 }
 
 /// 再生の実行状態。`host_stale` は常駐状態が host の params より新しいとき真。
