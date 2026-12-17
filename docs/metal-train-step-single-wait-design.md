@@ -392,5 +392,5 @@
 - `zero_rows` の `(param, rows)`: `param` は `params` の添字、`rows` は 2 軸 param の行数内の半開区間。範囲外・2 軸未満・`start > end` は影を流す前に `InvalidArgument`。
 - 下ろし方の選択（#5186・#5226）: `new`・`with_max_plans`・`ReplaySet::with_default_plans` は記録時に `ops` の device で決める。Metal は B、Metal 以外は A。自動で選んだ B が扱えない形（4 枝以上など。`lowering_unsupported`）は eager へ戻さず A で計画を作り、`fallbacks` には数えない。B の影の不一致・組み立て失敗は従来どおり eager へ戻す。`__ReplayTrainer::with_lowering(n, A|B)` で明示したときはその下ろし方だけを使う（B が扱えない形は拒否）。環境変数は読まない。構造キーの `lowering` が A と B を分け、別の下ろし方の計画・バッファを取り違えない。
 - B の部品列（#14(b) の適用箇所）: 順伝播は融合順伝播（`embed_conv_pool_multi_forward_tracked`）→ 全幅の `concat_dropout` → GEMM → bias の写し、逆伝播は dropout 以降の A と同じ部品の後に融合逆伝播（`conv_pool_multi_backward_tracked`。dX の合流を含む）→ CSR。`[B,C,T]` の転置中間値・枝ごとの pooled／arg／dX・`MergeAdd`・`TransposeBackward` は作らない。
-- B の前提: 枝数が 1〜3・全枝で `need.dx`・N >= 2・各枝の `T_out` が mask 葉と一致。満たさない Tape は `lowering_unsupported` で eager のまま（A へ黙って落とさない）。
+- B の前提: 枝数が 1〜3・全枝で `need.dx`・N >= 2・各枝の `T_out` が mask 葉と一致。満たさない Tape は、B を明示したときは `lowering_unsupported` で eager のまま（A へ黙って落とさない）、自動で選んだときは上のとおり A で計画を作る。
 - 検証: CPU は参照核で B を実装し、枝ごとの部品（A）の合成と、`replay_c3_cpu` の記録・再生が eager と `to_bits` 一致する（CI）。Metal 実機での B の bit 一致と計測は #5187。
