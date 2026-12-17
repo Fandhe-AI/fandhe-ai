@@ -69,3 +69,13 @@ commit するもの: steps/*.jsonl・steps/*.stamps.tsv、driver.log、bin-sha25
 - 「完了通知」は trace の metal-command-buffer-completed の時刻で、ホストの待ちの復帰（S5・S11）とは別の事象。両者の差が「待ちの復帰」。
 
 実施記録（測定後に追記する）:
+- 版: main の 312cdcda4（#5227 のマージ後）。バイナリ・パッチ・rec.sh・ps ゲート・駆動・集計の sha256 は bin-sha256.txt（driver.sh・stamps.patch・rec.sh.patch はコミット済みのものと一致。aggregate_5228.py は計測前にコミットした版〔5e38ed908〕を Mac に置いて使い、下の追加の前の版）。base と stamp は同じ作業コピーから続けて作り（base を作ってから stamps.patch を当てて stamp を作る）、リポジトリの crates/ は変えていない（`git diff --stat 312cdcda4 HEAD -- crates scripts` は空）。
+- 機体・日時: Mac mini（Apple M4）、2026-12-17 UTC の 09:51Z〜11:01Z（全体）、取り直しは 11:04Z〜11:13Z。hw-lock（owner claude-5228）を全体で 1 回、取り直しごとに 1 回取得し、自分の owner のときだけ解放した（開始時にほかの owner はいなかった）。
+- 先行確認: base・stamp × A・B の `--verify-replay 60`（metal）は 4 本とも rc=0・pass:true（k/）。
+- hard 条件: aggregate.txt の「hard 条件の不成立」は なし。loss_first は同じ round・同じ経路の全 run で一致。stamp の行数は trace なし 69・trace あり 49 で全 run 一致。時計の有効条件（80 個の推定のずれ・cb1 側と cb2 側の差）は全 tstamp run で成立（最大のずれ 4.62 µs が 1 本、ほかは 1.62 µs 以内）。
+- 事後ゲートで捨てて取り直した run: 1 件（round 1 の stamp-b。別ジョブの Chrome ヘルパ）。事前ゲートの発火: 1 件（round 5 の plain-a の前。同じ別ジョブ）。静まるまで待って流した。ほかのジョブは止めていない。
+- 計測後に aggregate_5228.py で無効と判った trace: 3 本（tbase-a round 1・tbase-b round 2・tstamp-b round 2。有効条件「cb あたりの encoder・GPU 行が 1」の不成立＝GPU 行が割れた cb）。driver.sh `retake` で同じ UTC 暦日のうちに取り直した（tstamp-b round 2 は 1 回目も不成立で 2 回目に成立）。元は trace-discarded/（tstamp-b round 2 の 1 回目は -posthoc1）。割れを許した集計は sensitivity.txt（判定には使っていない）。
+- 判定規則は上の本文から変えていない。集計へ計測後に足したもの（判定規則ではない）: (a) section 9（trace なしの run だけで切った空き）、(b) section 3 の cb1 の前・cb2 の後の和（r_pre・r_post）、(c) `sensitivity` 節、(d) section 番号の整理。足す前の判定値（section 1〜8）は変わっていない。結果と表は docs/perf/train-c3-step-breakdown.md §39。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/ の文字列・IPv4 を grep した結果は、上の匿名化規則の文面 1 か所を除き 0 件（stamps.tsv・cbg.tsv.gz の中身も gzip -dc で同じ検索をして 0 件）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log は commit していない。
+- 範囲外のまま: 採否と次の手（#5183）は所有者が決める。eager・CPU・MLX・cb 内のカーネル別時間は測っていない。
+- 後片付け: Mac mini の作業ディレクトリ（~/c3-5228）を削除し、hw-lock は自分の owner のときだけ解放済み（終了時にロック無し）、自分のプロセスは残っていないことを確認した。

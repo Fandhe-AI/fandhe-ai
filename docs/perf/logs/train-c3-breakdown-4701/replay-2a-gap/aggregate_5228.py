@@ -29,6 +29,7 @@ MIN_STEPS_OK = 36  # trace の run で残す step の最少数（40 のうち）
 PERIOD_TOL = 0.05
 ROUNDS = [1, 2, 3, 4, 5]
 LOW = ["a", "b"]
+ALLOW_SPLIT = False  # 感度確認だけ True（GPU 行が 2 つに割れた cb を許す。sensitivity 節）
 
 # 区間の名前（表の行）。gap1 は cb1 の GPU 終了 → cb2 の GPU 開始、gap0 は cb2 の GPU 終了 → 次 step の cb1 の GPU 開始。
 GAP1 = [
@@ -246,7 +247,7 @@ def cut_pairs(cbs, low, n):
         if low == "b" and c1["label"] != FWD_B:
             return None, "B の cb1 のラベル不一致（%s）" % c1["label"]
         first.add(c1["label"])
-        if c1["n_enc"] != 1 or c2["n_enc"] != 1 or c1["n_gpu"] != 1 or c2["n_gpu"] != 1:
+        if c1["n_enc"] != 1 or c2["n_enc"] != 1 or (not ALLOW_SPLIT and (c1["n_gpu"] != 1 or c2["n_gpu"] != 1)):
             return None, "cb あたりの encoder・GPU 行が 1 でない"
     if len(first) != 1:
         return None, "cb1 のラベルが複数（%s）" % sorted(first)
@@ -319,6 +320,8 @@ def step_values(c1, c2, c1n, s, sn, o, stamped):
             for k in ("g0_wake", "g0_start"):
                 if v[k] < -TOL_US:
                     bad.append(k)
+            v["r_post"] = sum(v[k] for k in ("g0_notify", "g0_wake", "g0_dl", "g0_chk", "g0_commit"))
+            v["r_pre"] = v["gap0"] - v["r_post"]
             # 区間の和が空きに一致すること（全体の恒等式。時計のずれに依らず成立する）
             if abs(sum(v[k] for k, _ in GAP0) - v["gap0"]) > 0.5:
                 bad.append("gap0 閉じない")
@@ -518,7 +521,9 @@ def aggregate(root):
                 diff = "%+.1f" % (meds[1] - meds[0])
             print("%-10s %-46s" % (k, name) + "".join(" | %-24s" % c for c in cols) + " | " + diff)
 
-    table("3. 合計（tstamp。µs）", TOTALS, ["tstamp-a", "tstamp-b"], None)
+    regions = [("r_pre", "cb1 の前（S14 以降の準備・encode・commit。gap0 の後半）"), ("gap1", "cb1 と cb2 の間（gap1）"),
+               ("r_post", "cb2 の後（完了通知・待ちの復帰・検査。gap0 の前半）")]
+    table("3. 合計（tstamp。µs）", TOTALS + regions, ["tstamp-a", "tstamp-b"], None)
     table("4. gap1 の内訳（tstamp。cb1 の GPU 終了 → cb2 の GPU 開始）", GAP1, ["tstamp-a", "tstamp-b"], None)
     table("5. gap0 の内訳（tstamp。cb2 の GPU 終了 → 次 step の cb1 の GPU 開始）", GAP0, ["tstamp-a", "tstamp-b"], None)
     table("6. trace だけで切る粗い内訳（stamp なしの tbase と tstamp を並べる。パッチの影響の確認）", COARSE + TOTALS,
@@ -547,7 +552,49 @@ def aggregate(root):
             xs = [t["med"][tk] for t in runs["tstamp-" + low] if t["valid"] and tk in t["med"]] if tk else []
             tcols.append(cell(xs) if tk else "-")
         print("%-10s %-40s" % (k, n) + "".join(" | %-22s" % c for c in cols) + " | " + " | ".join(tcols))
-    print("\n## 8. hard 条件の不成立")
+    # 9. trace なしの内訳（計測後に足した追加の集計。判定規則ではない。PROCEDURE の実施記録を参照）
+    print("\n## 9. trace なしの run だけで切った空き（stamp-a・stamp-b。wall = 境界の和、G は tstamp の trace の中央値）")
+    print("区分: cb1 の前のホスト = S14→次の S4（run の戻り〜cb1 の encode）、cb1 と cb2 の間のホスト = S5→S10、cb2 の後のホスト = S11→S15、")
+    print("待ちの上乗せ = （待ち − その cb の G）。待ち = S4→S5（cb1）・S10→S11（cb2）。空き = ホスト + 待ちの上乗せ")
+    groups = [("pre", "cb1 の前のホスト（S15→S4）", ["h_between", "h_begin", "h_prep", "h_upl", "h_enc1"]),
+              ("mid", "cb1 と cb2 の間のホスト（S5→S10）", ["h_dl1", "h_ce", "h_upl2", "h_encbw", "h_encupd"]),
+              ("post", "cb2 の後のホスト（S11→S15）", ["h_dl2", "h_chk", "h_commit", "h_tail"])]
+    nt = {}
+    for low in LOW:
+        hs = ho.get("stamp-" + low, [])
+        g1 = [t["med"]["G1"] for t in runs["tstamp-" + low] if t["valid"]]
+        g2 = [t["med"]["G2"] for t in runs["tstamp-" + low] if t["valid"]]
+        if not hs or not g1:
+            continue
+        G1, G2 = st.median(g1), st.median(g2)
+        rows = {}
+        for h in hs:
+            m = h["med"]
+            d = {gk: sum(m[x] for x in ks) for gk, _, ks in groups}
+            d["ov1"] = m["h_wait1"] - G1
+            d["ov2"] = m["h_wait2"] - G2
+            d["host"] = d["pre"] + d["mid"] + d["post"]
+            d["gap"] = d["host"] + d["ov1"] + d["ov2"]
+            d["wall"] = d["host"] + m["h_wait1"] + m["h_wait2"]
+            for k, v in d.items():
+                rows.setdefault(k, []).append(v)
+        nt[low] = rows
+    labels = [("pre", "cb1 の前のホスト"), ("mid", "cb1 と cb2 の間のホスト"), ("post", "cb2 の後のホスト"), ("host", "ホスト合計"),
+              ("ov1", "待ち 1 の上乗せ（待ち 1 − G1）"), ("ov2", "待ち 2 の上乗せ（待ち 2 − G2）"), ("gap", "空き（ホスト + 上乗せ）"),
+              ("wall", "wall（境界の和）")]
+    print("%-6s %-34s | %-24s | %-24s | B−A 中央値" % ("key", "区間", "stamp-a", "stamp-b"))
+    for k, n in labels:
+        a = nt.get("a", {}).get(k, [])
+        b = nt.get("b", {}).get(k, [])
+        diff = "%+.1f" % (st.median(b) - st.median(a)) if a and b else ""
+        print("%-6s %-34s | %-24s | %-24s | %s" % (k, n, cell(a), cell(b), diff))
+    for low in LOW:
+        pl = stepv.get("plain-" + low, [])
+        if pl and ("tstamp-" + low) in runs:
+            gs = [t["med"]["G1"] + t["med"]["G2"] for t in runs["tstamp-" + low] if t["valid"]]
+            if gs:
+                print("参考 %s: plain の step_us_median − G（§38 流）= %.1f µs（G1+G2 = %.1f）" % (low.upper(), st.median(pl) - st.median(gs), st.median(gs)))
+    print("\n## 10. hard 条件の不成立")
     print("\n".join(hard_fail) if hard_fail else "なし")
 
 
@@ -602,8 +649,28 @@ def self_test():
     print("self-test ok")
 
 
+def sensitivity(root):
+    """取り直しで捨てた trace（trace-discarded/）を、GPU 行の割れを許して集計する（捨てた判断の影響の確認。判定規則ではない）。"""
+    global ALLOW_SPLIT
+    ALLOW_SPLIT = True
+    base = os.path.join(root, "trace-discarded")
+    for name in sorted(os.listdir(base)):
+        d = os.path.join(base, name)
+        arm = name.rsplit("-r", 1)[0]
+        low = arm[-1]
+        t = trace_run(d, low, arm.startswith("tstamp"))
+        cbs = read_cbg(os.path.join(d, "cbg.tsv.gz"))
+        split = [(i, c["label"], c["n_gpu"]) for i, c in enumerate(cbs) if c["n_gpu"] != 1]
+        m = t["med"]
+        print("%-26s valid=%s 割れた cb=%s G1=%.1f G2=%.1f gap1=%.1f gap0=%.1f gap=%.1f P=%.1f %s" % (
+            name, t["valid"], split, m.get("G1", float("nan")), m.get("G2", float("nan")), m.get("gap1", float("nan")),
+            m.get("gap0", float("nan")), m.get("gap", float("nan")), m.get("P", float("nan")), ";".join(t["reasons"])))
+
+
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "extract":
+    if len(sys.argv) == 3 and sys.argv[1] == "sensitivity":
+        sensitivity(sys.argv[2])
+    elif len(sys.argv) >= 3 and sys.argv[1] == "extract":
         for d in sys.argv[2:]:
             extract(d)
     elif len(sys.argv) == 3 and sys.argv[1] == "aggregate":

@@ -1,0 +1,4 @@
+tbase-a-r1-posthoc         valid=True 割れた cb=[(65, 'embedding_fwd_f32', 2)] G1=1747.0 G2=3085.4 gap1=694.5 gap0=619.1 gap=1337.1 P=6165.4 
+tbase-b-r2-posthoc         valid=True 割れた cb=[(14, 'gemm_weight_and_bias_grad', 2), (23, 'embed_conv_pool_multi_forward', 3), (32, 'gemm_weight_and_bias_grad', 2), (41, 'embed_conv_pool_multi_forward', 3), (56, 'gemm_weight_and_bias_grad', 2), (67, 'embed_conv_pool_multi_forward', 2), (78, 'gemm_weight_and_bias_grad', 2)] G1=2216.1 G2=2675.7 gap1=433.0 gap0=589.4 gap=1030.2 P=5922.4 
+tstamp-b-r2-posthoc        valid=True 割れた cb=[(45, 'embed_conv_pool_multi_forward', 3), (65, 'embed_conv_pool_multi_forward', 2), (99, 'embed_conv_pool_multi_forward', 2)] G1=2213.9 G2=2687.9 gap1=444.0 gap0=596.4 gap=1060.8 P=5980.6 
+tstamp-b-r2-posthoc1       valid=True 割れた cb=[(110, 'gemm_weight_and_bias_grad', 2)] G1=2215.7 G2=2689.7 gap1=458.1 gap0=587.6 gap=1054.4 P=5957.3 

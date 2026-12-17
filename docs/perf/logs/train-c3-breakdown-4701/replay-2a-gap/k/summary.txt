@@ -1,0 +1,4 @@
+verify-replay-base-metal-a rc=0 pass=true
+verify-replay-base-metal-b rc=0 pass=true
+verify-replay-stamp-metal-a rc=0 pass=true
+verify-replay-stamp-metal-b rc=0 pass=true
