@@ -1,0 +1,53 @@
+2026-12-17T01:10:11Z lock acquired start_day=2026-12-17 sha=79dbae929
+2026-12-17T01:10:44Z built base
+2026-12-17T01:11:03Z built split
+2026-12-17T01:11:22Z built count
+2026-12-17T01:11:22Z built proto
+2026-12-17T01:13:06Z verify-replay-metal-b-base rc=0 pass=true
+2026-12-17T01:13:49Z verify-replay-metal-b-split rc=0 pass=true
+2026-12-17T01:14:31Z count c1 rc=0 lines=70
+2026-12-17T01:15:13Z count c2 rc=0 lines=70
+2026-12-17T01:16:03Z start trace bsplit-r1-a try=0
+2026-12-17T01:17:17Z done trace bsplit-r1-a
+2026-12-17T01:17:57Z start trace bbase-r1-a try=0
+2026-12-17T01:19:10Z done trace bbase-r1-a
+2026-12-17T01:19:51Z start trace abase-r1-a try=0
+2026-12-17T01:21:03Z done trace abase-r1-a
+2026-12-17T01:21:43Z start trace bbase-r1-b try=0
+2026-12-17T01:22:57Z done trace bbase-r1-b
+2026-12-17T01:23:37Z start trace abase-r1-b try=0
+2026-12-17T01:24:49Z done trace abase-r1-b
+2026-12-17T01:25:30Z start trace bsplit-r1-b try=0
+2026-12-17T01:26:43Z done trace bsplit-r1-b
+2026-12-17T01:27:23Z start trace abase-r2-a try=0
+2026-12-17T01:28:35Z done trace abase-r2-a
+2026-12-17T01:29:16Z start trace bsplit-r2-a try=0
+2026-12-17T01:30:29Z done trace bsplit-r2-a
+2026-12-17T01:31:10Z start trace bbase-r2-a try=0
+2026-12-17T01:32:23Z done trace bbase-r2-a
+2026-12-17T01:33:03Z start trace bsplit-r2-b try=0
+2026-12-17T01:34:17Z done trace bsplit-r2-b
+2026-12-17T01:34:57Z start trace bbase-r2-b try=0
+2026-12-17T01:36:11Z done trace bbase-r2-b
+2026-12-17T01:36:51Z start trace abase-r2-b try=0
+2026-12-17T01:38:03Z done trace abase-r2-b
+2026-12-17T01:38:43Z start trace bbase-r3-a try=0
+2026-12-17T01:39:57Z done trace bbase-r3-a
+2026-12-17T01:40:37Z start trace abase-r3-a try=0
+2026-12-17T01:41:49Z done trace abase-r3-a
+2026-12-17T01:42:30Z start trace bsplit-r3-a try=0
+2026-12-17T01:43:43Z done trace bsplit-r3-a
+2026-12-17T01:44:23Z start trace abase-r3-b try=0
+2026-12-17T01:45:35Z done trace abase-r3-b
+2026-12-17T01:46:16Z start trace bsplit-r3-b try=0
+2026-12-17T01:47:29Z done trace bsplit-r3-b
+2026-12-17T01:48:09Z start trace bbase-r3-b try=0
+2026-12-17T01:49:23Z done trace bbase-r3-b
+2026-12-17T01:50:03Z start proto r1 try=0
+2026-12-17T01:50:44Z done proto r1
+2026-12-17T01:51:25Z start proto r2 try=0
+2026-12-17T01:52:05Z done proto r2
+2026-12-17T01:52:45Z start proto r3 try=0
+2026-12-17T01:53:26Z done proto r3
+2026-12-17T01:53:26Z ALL DONE
+2026-12-17T01:53:26Z lock released

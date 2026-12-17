@@ -69,3 +69,13 @@ commit するもの: driver.log、bin-sha256.txt、k/ の verify、count/ の js
 - 測るのは Apple M4・1 台・1 日。
 
 実施記録（測定後に追記する）:
+- 版: 手順の固定は `a59d56803`。測った版は `79dbae929`（駆動のバイナリの置き場所だけを直したもの。下記）。3 バイナリ・パッチ・集計・駆動・rec.sh・ps ゲートの sha256 は bin-sha256.txt（コミット済みの split.patch・count.patch・kernels_5221.py・driver.sh と一致）。
+- 1 回目の駆動（2026-12-17 UTC 00:58Z〜01:08Z）は、バイナリを bin/<種類> というファイル名で置いたため、プロセス名で cb を選ぶ kernels_5221.py の extract が 0 行になった（bsplit-r1-a で判明）。値を使う前に駆動を止め（自分の駆動だけを TERM で止め、hw-lock は trap で解放）、置き場所を bin/<種類>/c3_train_breakdown に直してコミットし（`79dbae929`）、ビルドから全体を取り直した。判定規則・集計は変えていない。1 回目の出力は使わず、コミットしていない。
+- 機体・日時: Mac mini（Apple M4）、2026-12-17 UTC の 01:10Z〜01:53Z。hw-lock を 1 回取って保持した（開始時にほかの owner はいなかった）。駆動は driver.sh 79dbae929（driver.log）。
+- 先行確認: base・split とも `--verify-replay 60` が rc=0・pass:true（不一致要素 0・再生 59 step。k/）。
+- count: 2 回の 70 行が完全に一致（決定的）。hits と hits_from_arg は全行で一致。
+- trace: 18／18 run が有効。事後ゲートで捨てて取り直した run 0 件。事前ゲートの発火 0 件。中断なし（1 回目の駆動の停止は上記）。分割の有効条件は成立（和集合 +0.27%・step −0.29%）。
+- 試作 v12: 3 run とも完了（losses_finite）。値は aggregate.txt の 3.（ms のみ）。
+- 判定規則は上の本文から変えていない。集計スクリプトは計測後に変えていない（aggregate.txt はローカルでの再集計と 0.〜2. が一致）。結果は docs/perf/train-c3-step-breakdown.md §37。
+- 匿名化: ユーザー名・ホスト名・/Users/・IPv4 の grep は、上の匿名化規則の文面 1 か所を除き 0 件。
+- 後片付け: Mac の作業ディレクトリを削除し、hw-lock が無いことを確かめた。
