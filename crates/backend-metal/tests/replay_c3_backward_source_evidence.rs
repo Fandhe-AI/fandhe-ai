@@ -44,11 +44,12 @@ fn accumulation_shapes_follow_main() {
         "bad ? as_type<float>(RC3B_QNAN) : as_type<float>(ebc_f64_narrow(ebc_x_f64(acc)))"
     ));
     // tp の分岐（-1 は当たりなし・-2 は不正）。
-    let (a, b) = (
-        "int tp = tg_tp[n_i]; if (tp == -1) { continue; } if (tp == -2) { bad = true; continue; }",
-        "long i",
-    );
-    assert_eq!(slice(NEW, a, b), slice(MAIN, a, b));
+    let a =
+        "int tp = tg_tp[n_i]; if (tp == -1) { continue; } if (tp == -2) { bad = true; continue; }";
+    assert_eq!(slice(NEW, a, "uint row_id"), slice(MAIN, a, "long i"));
+    // 行 id は共有表（-1: 項なし、-2: 不正）か項ごとの復号のどちらでも、同じ条件で飛ばす・不正にする。
+    assert!(n.contains("int r = tg_row[n_i * k + kw]; if (r == -1) { continue; } if (r == -2) { bad = true; continue; } row_id = (uint)r;"));
+    assert!(n.contains("if (i < 0 || i >= (long)t) { continue; }"));
     // dX: o 方向は f32 の fma、kw ごとに +0 始まりの dcol を ebc_x_add で足す（当たり 0 件でも足す）。
     assert!(n.contains("dcol[j] = fma(w[wi], gv, dcol[j]);"));
     assert!(n.contains("ebc_x_add(acc[j], as_type<uint>(dcol[j]));"));
