@@ -2,7 +2,7 @@
 //! 毎 step の loss・全勾配・更新後 params・AdamW の状態を `to_bits` で突き合わせる（設計 §10）。
 //! 雛形は `crates/backend-cpu/tests/replay_c3_cpu.rs`。NaN のクラス一致の逃げ道は置かず、非有限は失敗にする。
 //! dropout は全体 RNG を使うので、テストは `Mutex` で直列化する。
-//! 下ろし方 A と B（融合部品）の両方を同じ比較項目で回す。
+//! 下ろし方 A と B（融合部品）の両方を同じ比較項目で回す。encode の削減（既定 ON）の有無も切り替えて回す。
 //! 環境変数 `REPLAY_C3_METAL_OUT` に出力先を渡すと、結果を JSON で書く。
 #![cfg(target_os = "macos")]
 
@@ -45,6 +45,22 @@ struct Stats {
     opt_tensors: usize,
     opt_elems: usize,
     waits: Vec<usize>,
+    /// 再生 step ごとの（小さな MTLBuffer の新規作成数, AdamW の encoder 設定の呼び出し数, encode 数）。
+    encode_deltas: Vec<(u64, u64, usize)>,
+}
+
+/// encode の削減の切り替えを既定へ戻す。
+struct RestoreEncode;
+impl Drop for RestoreEncode {
+    fn drop(&mut self) {
+        fandhe_ai_backend_metal::__set_replay_encode_lean(true);
+    }
+}
+
+fn encode_counts() -> (u64, u64, usize) {
+    let c = fandhe_ai_backend_metal::__diagnostic_replay_encode_counters();
+    let b = fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot().unwrap();
+    (c.small_buffers, c.adam_encoder_calls, b.encode_calls)
 }
 
 thread_local! {
@@ -295,15 +311,20 @@ fn lowering_name(l: __ReplayLowering) -> &'static str {
 }
 
 /// `explicit` が `None` のときは下ろし方を指定しない入口（`new`）を使う。`lowering` は部品数で確かめる下ろし方。
+/// `lean` は encode の削減の有無（`fandhe_ai_backend_metal::__set_replay_encode_lean`）。
+#[allow(clippy::too_many_arguments)]
 fn run(
     explicit: Option<__ReplayLowering>,
     lowering: __ReplayLowering,
+    lean: bool,
     bias_correction: bool,
     mode: Mode,
     d: &Dims,
     sched: &[usize],
 ) -> Stats {
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreEncode;
+    fandhe_ai_backend_metal::__set_replay_encode_lean(lean);
     STATS.with(|s| *s.borrow_mut() = Stats::default());
     let ops = MetalBackendOps::new();
     let init = init_params(d);
@@ -334,9 +355,15 @@ fn run(
             tr.import(&ops, &e.opt, &e.params).unwrap();
         }
         manual_seed(seed);
+        let c0 = encode_counts();
         let s = tr.step(&ops, &input(&b)).unwrap();
+        let c1 = encode_counts();
         match s {
             __ReplayStep::Applied { loss } => {
+                stat(|s| {
+                    s.encode_deltas
+                        .push((c1.0 - c0.0, c1.1 - c0.1, c1.2 - c0.2))
+                });
                 assert!(seen.contains(&bs), "{ctx}: replayed an unrecorded shape");
                 let c = tr.counters();
                 assert_eq!(c.waits_last_step, 2, "{ctx}: waits");
@@ -462,8 +489,19 @@ fn json_case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode, st: &
 }
 
 fn case(name: &str, explicit: bool, lowering: __ReplayLowering, bc: bool, mode: Mode) {
+    case_with(name, explicit, lowering, true, bc, mode);
+}
+
+fn case_with(
+    name: &str,
+    explicit: bool,
+    lowering: __ReplayLowering,
+    lean: bool,
+    bc: bool,
+    mode: Mode,
+) -> Stats {
     let entry = explicit.then_some(lowering);
-    let st = run(entry, lowering, bc, mode, &FULL, &SCHED);
+    let st = run(entry, lowering, lean, bc, mode, &FULL, &SCHED);
     // B の計画が使われたことは `run` の部品数（`parts_last_step`）と記録の採否で確かめる。
     assert!(st.steps_replayed > 0 && st.waits.iter().all(|&w| w == 2));
     let line = json_case(name, lowering, bc, mode, &st);
@@ -472,6 +510,7 @@ fn case(name: &str, explicit: bool, lowering: __ReplayLowering, bc: bool, mode: 
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(format!("{dir}/{name}.json"), format!("{line}\n")).unwrap();
     }
+    st
 }
 
 macro_rules! metal_case {
@@ -579,3 +618,75 @@ metal_default_case!(
     false,
     Mode::Aligned
 );
+
+/// encode の削減なし（従来経路）でも eager と bit 一致する。
+macro_rules! metal_legacy_encode_case {
+    ($name:ident, $lowering:expr, $bc:expr, $mode:expr) => {
+        #[test]
+        #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
+        fn $name() {
+            case_with(stringify!($name), true, $lowering, false, $bc, $mode);
+        }
+    };
+}
+
+metal_legacy_encode_case!(
+    legacy_encode_free_run_with_bias_correction,
+    __ReplayLowering::A,
+    true,
+    Mode::FreeRun
+);
+metal_legacy_encode_case!(
+    lowering_b_legacy_encode_free_run_with_bias_correction,
+    __ReplayLowering::B,
+    true,
+    Mode::FreeRun
+);
+metal_legacy_encode_case!(
+    lowering_b_legacy_encode_per_step_export_without_bias_correction,
+    __ReplayLowering::B,
+    false,
+    Mode::PerStepExport
+);
+metal_legacy_encode_case!(
+    lowering_b_legacy_encode_aligned_without_bias_correction,
+    __ReplayLowering::B,
+    false,
+    Mode::Aligned
+);
+
+/// 削減の有無で経路が実際に変わることを数で確かめる（B・C3 の形。設計記録 §6）。
+/// 最後の再生 step（params 表のキャッシュが温まった後）で、小さな MTLBuffer は 21 → 4（束 2・CSR 2）、
+/// AdamW の encoder 設定は 135 → 95、encode 数は変わらない。
+#[test]
+#[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
+fn lowering_b_encode_lean_changes_the_route() {
+    let legacy = case_with(
+        "lowering_b_encode_counts_legacy",
+        true,
+        __ReplayLowering::B,
+        false,
+        true,
+        Mode::FreeRun,
+    );
+    let lean = case_with(
+        "lowering_b_encode_counts_lean",
+        true,
+        __ReplayLowering::B,
+        true,
+        true,
+        Mode::FreeRun,
+    );
+    println!("legacy {:?}", legacy.encode_deltas);
+    println!("lean {:?}", lean.encode_deltas);
+    let (l, n) = (
+        *legacy.encode_deltas.last().unwrap(),
+        *lean.encode_deltas.last().unwrap(),
+    );
+    assert_eq!((l.0, n.0), (21, 4), "小さな MTLBuffer");
+    assert_eq!((l.1, n.1), (135, 95), "AdamW の encoder 設定");
+    assert_eq!(l.2, n.2, "encode 数");
+    for (a, b) in legacy.encode_deltas.iter().zip(&lean.encode_deltas) {
+        assert!(b.0 < a.0 && b.1 < a.1 && a.2 == b.2, "{a:?} / {b:?}");
+    }
+}
