@@ -272,6 +272,7 @@ def step_values(c1, c2, c1n, s, sn, o, stamped):
     g2e = c2["g_s"] + c2["g_d"]
     v, bad = {}, []
     v["G1"], v["G2"] = c1["g_d"] / us, c2["g_d"] / us
+    v["G12"] = v["G1"] + v["G2"]
     v["gap1"] = (c2["g_s"] - g1e) / us
     v["c1_notify"] = (c1["comp"] - g1e) / us
     v["c1_host"] = (c2["enc_s"] - c1["comp"]) / us
@@ -322,6 +323,11 @@ def step_values(c1, c2, c1n, s, sn, o, stamped):
                     bad.append(k)
             v["r_post"] = sum(v[k] for k in ("g0_notify", "g0_wake", "g0_dl", "g0_chk", "g0_commit"))
             v["r_pre"] = v["gap0"] - v["r_post"]
+            # cb の境界の固定的な遅れ（cb1・cb2 の 2 回ぶん）。和は step ごとに取ってから中央値にする
+            v["notify2"] = v["g1_notify"] + v["g0_notify"]
+            v["wake2"] = v["g1_wake"] + v["g0_wake"]
+            v["start2"] = v["g1_start"] + v["g0_start"]
+            v["fix"] = v["notify2"] + v["wake2"] + v["start2"]
             # 区間の和が空きに一致すること（全体の恒等式。時計のずれに依らず成立する）
             if abs(sum(v[k] for k, _ in GAP0) - v["gap0"]) > 0.5:
                 bad.append("gap0 閉じない")
@@ -394,10 +400,22 @@ def trace_run(run_dir, low, stamped, jsonl_steps=40):
     return out
 
 
-def host_only_run(path_stamps, path_jsonl, steps):
-    """trace なしの stamp の run。host の区間の中央値（µs）と待ち・step 間。"""
+def sec9_step(prev, s):
+    """section 9 の 1 step（前 step の S15 → この step の S15）の合計区間（µs）。和は境界時刻から直接取る。"""
+    us = 1000.0
+    v = {"pre": (s[4] - prev[15]) / us, "mid": (s[10] - s[5]) / us, "post": (s[15] - s[11]) / us,
+         "w1": (s[5] - s[4]) / us, "w2": (s[11] - s[10]) / us, "wall": (s[15] - prev[15]) / us,
+         "cand_mid": (s[8] - s[5]) / us, "cand_prep": (s[3] - prev[15]) / us,
+         "cand_enc": ((s[4] - s[3]) + (s[10] - s[8])) / us}
+    v["host"] = v["pre"] + v["mid"] + v["post"]
+    v["w12"] = v["w1"] + v["w2"]
+    return v
+
+
+def host_only_run(path_stamps, path_jsonl, steps, low):
+    """trace なしの stamp の run。host の区間の中央値（µs）と待ち・step 間。low は期待する下ろし方（hard 条件の検査に使う）。"""
     p = read_step(path_jsonl)
-    bad = jsonl_ok(p, None, steps)
+    bad = jsonl_ok(p, low, steps)
     out = {"valid": False, "reasons": list(bad), "med": {}, "jsonl": p}
     if bad:
         return out
@@ -414,6 +432,8 @@ def host_only_run(path_stamps, path_jsonl, steps):
         if i + 1 < steps:
             d["h_between"].append((rows[i + 1][0] - s[15]) / 1000.0)
     out["med"] = {k: st.median(v) for k, v in d.items()}
+    s9 = [sec9_step(rows[i - 1], rows[i]) for i in range(1, steps)]
+    out["sec9"] = {k: st.median(v[k] for v in s9) for k in s9[0]}
     out["valid"] = True
     return out
 
@@ -423,8 +443,23 @@ def rng(xs):
     return "%.1f〜%.1f" % (min(xs), max(xs))
 
 
+MIN_RUNS = 3  # 有効な run がこれ未満の経路・区間は「不成立」（PROCEDURE 4.）
+
+
+def med(xs):
+    """有効な run の中央値。MIN_RUNS 未満なら None（不成立。差・派生値へも伝播させる）。"""
+    return st.median(xs) if len(xs) >= MIN_RUNS else None
+
+
 def cell(xs):
-    return "%.1f [%s]" % (st.median(xs), rng(xs)) if xs else "不成立"
+    m = med(xs)
+    return "%.1f [%s]" % (m, rng(xs)) if m is not None else "不成立（n=%d）" % len(xs)
+
+
+def diff(hi, lo):
+    """中央値の差 hi − lo の表示。どちらかが不成立なら「不成立」。"""
+    a, b = med(hi), med(lo)
+    return "%+.1f" % (a - b) if a is not None and b is not None else "不成立"
 
 
 def aggregate(root):
@@ -445,12 +480,10 @@ def aggregate(root):
                 continue
             low = arm[-1]
             if arm.startswith("stamp"):
-                h = host_only_run(os.path.join(steps_dir, "r%d-%s.stamps.tsv" % (r, arm)), p, 60)
+                h = host_only_run(os.path.join(steps_dir, "r%d-%s.stamps.tsv" % (r, arm)), p, 60, low)
                 res[("h", arm, r)] = h
                 bad = h["reasons"]
                 jp = h["jsonl"]
-                if jp is not None and not bad:
-                    pass
             else:
                 jp = read_step(p)
                 bad = jsonl_ok(jp, low, 60)
@@ -463,10 +496,12 @@ def aggregate(root):
     for a in step_arms:
         print("%-8s n=%d  %s" % (a, len(stepv[a]), cell(stepv[a])))
     for low in LOW:
-        pl, sp = stepv["plain-" + low], stepv["stamp-" + low]
-        if pl and sp:
+        pl, sp = med(stepv["plain-" + low]), med(stepv["stamp-" + low])
+        if pl is not None and sp is not None:
             print("パッチの影響 %s: stamp/plain − 1 = %+.2f%%（5%% 超なら PROCEDURE の規則どおり記録）" %
-                  (low.upper(), 100 * (st.median(sp) / st.median(pl) - 1)))
+                  (low.upper(), 100 * (sp / pl - 1)))
+        else:
+            print("パッチの影響 %s: 不成立（有効な run が %d 未満）" % (low.upper(), MIN_RUNS))
     for r in ROUNDS:
         d = loss_first.get(r, {})
         vals = list(d.values())
@@ -506,28 +541,32 @@ def aggregate(root):
         sus = [t["jsonl"]["step_us_median"] for t in runs[arm] if t["jsonl"] and t["valid"]]
         print("%-9s step_us_median（trace 下）n=%d  %s" % (arm, len(sus), cell(sus)))
 
-    def table(title, defs, arms, key_arms):
+    def table(title, defs, arms, diffs):
+        """diffs: [(見出し, hi の列番号, lo の列番号)]。差は列の中央値の hi − lo。"""
         print("\n## %s" % title)
-        head = "%-10s %-46s" % ("key", "区間") + "".join(" | %-24s" % a for a in arms) + " | B−A 中央値"
-        print(head)
+        head = "%-10s %-46s" % ("key", "区間") + "".join(" | %-24s" % a for a in arms)
+        print(head + "".join(" | %s" % d[0] for d in diffs))
         for k, name in defs:
-            cols, meds = [], []
-            for a in arms:
-                xs = [t["med"][k] for t in runs[a] if t["valid"] and k in t["med"]]
-                cols.append(cell(xs))
-                meds.append(st.median(xs) if xs else None)
-            diff = ""
-            if len(meds) >= 2 and meds[0] is not None and meds[1] is not None:
-                diff = "%+.1f" % (meds[1] - meds[0])
-            print("%-10s %-46s" % (k, name) + "".join(" | %-24s" % c for c in cols) + " | " + diff)
+            xss = [[t["med"][k] for t in runs[a] if t["valid"] and k in t["med"]] for a in arms]
+            ds = [diff(xss[hi], xss[lo]) for _, hi, lo in diffs]
+            print("%-10s %-46s" % (k, name) + "".join(" | %-24s" % cell(xs) for xs in xss) +
+                  "".join(" | " + d for d in ds))
 
-    regions = [("r_pre", "cb1 の前（S14 以降の準備・encode・commit。gap0 の後半）"), ("gap1", "cb1 と cb2 の間（gap1）"),
-               ("r_post", "cb2 の後（完了通知・待ちの復帰・検査。gap0 の前半）")]
-    table("3. 合計（tstamp。µs）", TOTALS + regions, ["tstamp-a", "tstamp-b"], None)
-    table("4. gap1 の内訳（tstamp。cb1 の GPU 終了 → cb2 の GPU 開始）", GAP1, ["tstamp-a", "tstamp-b"], None)
-    table("5. gap0 の内訳（tstamp。cb2 の GPU 終了 → 次 step の cb1 の GPU 開始）", GAP0, ["tstamp-a", "tstamp-b"], None)
+    ba = [("B−A 中央値", 1, 0)]
+    regions = [("G12", "G1 + G2（step ごとの和）"),
+               ("r_pre", "cb1 の前（S14 以降の準備・encode・commit。gap0 の後半）"), ("gap1", "cb1 と cb2 の間（gap1）"),
+               ("r_post", "cb2 の後（完了通知・待ちの復帰・検査。gap0 の前半）"),
+               ("notify2", "完了通知の遅れ 2 回ぶん（g1_notify + g0_notify）"),
+               ("wake2", "待ちの復帰 2 回ぶん（g1_wake + g0_wake）"),
+               ("start2", "encode 後 → GPU 開始 2 回ぶん（g1_start + g0_start）"),
+               ("fix", "cb の境界の固定的な遅れ（上の 3 行の和）")]
+    print("\n（合計区間〔G12・gap・r_pre・r_post・notify2・wake2・start2・fix〕は step ごとに和を取ってから run 内中央値→run 間中央値）")
+    table("3. 合計（tstamp。µs）", TOTALS + regions, ["tstamp-a", "tstamp-b"], ba)
+    table("4. gap1 の内訳（tstamp。cb1 の GPU 終了 → cb2 の GPU 開始）", GAP1, ["tstamp-a", "tstamp-b"], ba)
+    table("5. gap0 の内訳（tstamp。cb2 の GPU 終了 → 次 step の cb1 の GPU 開始）", GAP0, ["tstamp-a", "tstamp-b"], ba)
     table("6. trace だけで切る粗い内訳（stamp なしの tbase と tstamp を並べる。パッチの影響の確認）", COARSE + TOTALS,
-          ["tbase-a", "tstamp-a", "tbase-b", "tstamp-b"], None)
+          ["tbase-a", "tstamp-a", "tbase-b", "tstamp-b"],
+          [("tstamp−tbase A 中央値", 1, 0), ("tstamp−tbase B 中央値", 3, 2)])
     # 7. host のみ
     print("\n## 7. ホスト区間（stamp、trace あり／なし。run 内は step の中央値）")
     ho = {}
@@ -554,46 +593,49 @@ def aggregate(root):
         print("%-10s %-40s" % (k, n) + "".join(" | %-22s" % c for c in cols) + " | " + " | ".join(tcols))
     # 9. trace なしの内訳（計測後に足した追加の集計。判定規則ではない。PROCEDURE の実施記録を参照）
     print("\n## 9. trace なしの run だけで切った空き（stamp-a・stamp-b。wall = 境界の和、G は tstamp の trace の中央値）")
-    print("区分: cb1 の前のホスト = S14→次の S4（run の戻り〜cb1 の encode）、cb1 と cb2 の間のホスト = S5→S10、cb2 の後のホスト = S11→S15、")
-    print("待ちの上乗せ = （待ち − その cb の G）。待ち = S4→S5（cb1）・S10→S11（cb2）。空き = ホスト + 待ちの上乗せ")
-    groups = [("pre", "cb1 の前のホスト（S15→S4）", ["h_between", "h_begin", "h_prep", "h_upl", "h_enc1"]),
-              ("mid", "cb1 と cb2 の間のホスト（S5→S10）", ["h_dl1", "h_ce", "h_upl2", "h_encbw", "h_encupd"]),
-              ("post", "cb2 の後のホスト（S11→S15）", ["h_dl2", "h_chk", "h_commit", "h_tail"])]
+    print("区分: cb1 の前のホスト = 前 step の S15→この step の S4（stamp の書き込み・バッチ準備〜cb1 の encode）、")
+    print("cb1 と cb2 の間のホスト = S5→S10、cb2 の後のホスト = S11→S15（run の戻りを含む）。1 step = 前 step の S15→S15（60 step のうち 59 個）")
+    print("待ちの上乗せ = （待ち − その cb の G）。待ち = S4→S5（cb1）・S10→S11（cb2）。空き = ホスト + 待ちの上乗せ = wall − (G1 + G2)")
+    print("合計区間は step ごとに境界時刻から取り、run 内中央値→run 間中央値。G は tstamp の G1・G2・G12（step ごとの和）の run 間中央値で定数")
     nt = {}
     for low in LOW:
         hs = ho.get("stamp-" + low, [])
-        g1 = [t["med"]["G1"] for t in runs["tstamp-" + low] if t["valid"]]
-        g2 = [t["med"]["G2"] for t in runs["tstamp-" + low] if t["valid"]]
-        if not hs or not g1:
-            continue
-        G1, G2 = st.median(g1), st.median(g2)
+        tr = [t for t in runs["tstamp-" + low] if t["valid"]]
+        G1 = med([t["med"]["G1"] for t in tr])
+        G2 = med([t["med"]["G2"] for t in tr])
+        G12 = med([t["med"]["G12"] for t in tr])
         rows = {}
         for h in hs:
-            m = h["med"]
-            d = {gk: sum(m[x] for x in ks) for gk, _, ks in groups}
-            d["ov1"] = m["h_wait1"] - G1
-            d["ov2"] = m["h_wait2"] - G2
-            d["host"] = d["pre"] + d["mid"] + d["post"]
-            d["gap"] = d["host"] + d["ov1"] + d["ov2"]
-            d["wall"] = d["host"] + m["h_wait1"] + m["h_wait2"]
+            m = h["sec9"]
+            d = {k: m[k] for k in ("pre", "mid", "post", "host", "wall", "cand_mid", "cand_prep", "cand_enc")}
+            # G が不成立なら上乗せ・空きも不成立（行に値を入れない）
+            if G1 is not None and G2 is not None and G12 is not None:
+                d["ov1"] = m["w1"] - G1
+                d["ov2"] = m["w2"] - G2
+                d["ov"] = m["w12"] - G12
+                d["gap"] = m["wall"] - G12
             for k, v in d.items():
                 rows.setdefault(k, []).append(v)
         nt[low] = rows
     labels = [("pre", "cb1 の前のホスト"), ("mid", "cb1 と cb2 の間のホスト"), ("post", "cb2 の後のホスト"), ("host", "ホスト合計"),
-              ("ov1", "待ち 1 の上乗せ（待ち 1 − G1）"), ("ov2", "待ち 2 の上乗せ（待ち 2 − G2）"), ("gap", "空き（ホスト + 上乗せ）"),
-              ("wall", "wall（境界の和）")]
-    print("%-6s %-34s | %-24s | %-24s | B−A 中央値" % ("key", "区間", "stamp-a", "stamp-b"))
+              ("ov1", "待ち 1 の上乗せ（待ち 1 − G1）"), ("ov2", "待ち 2 の上乗せ（待ち 2 − G2）"),
+              ("ov", "待ちの上乗せ合計（待ち 1 + 待ち 2 − G12）"), ("gap", "空き（wall − G12 = ホスト + 上乗せ）"),
+              ("wall", "wall（前 step の S15→S15）"),
+              ("cand_mid", "候補用: 読み出し・CE・書き込み（S5→S8）"),
+              ("cand_prep", "候補用: step 間・検査・準備・アップロード（前 S15→S3）"),
+              ("cand_enc", "候補用: encode の和（S3→S4 + S8→S10）")]
+    print("%-9s %-40s | %-24s | %-24s | B−A 中央値" % ("key", "区間", "stamp-a", "stamp-b"))
     for k, n in labels:
         a = nt.get("a", {}).get(k, [])
         b = nt.get("b", {}).get(k, [])
-        diff = "%+.1f" % (st.median(b) - st.median(a)) if a and b else ""
-        print("%-6s %-34s | %-24s | %-24s | %s" % (k, n, cell(a), cell(b), diff))
+        print("%-9s %-40s | %-24s | %-24s | %s" % (k, n, cell(a), cell(b), diff(b, a)))
     for low in LOW:
-        pl = stepv.get("plain-" + low, [])
-        if pl and ("tstamp-" + low) in runs:
-            gs = [t["med"]["G1"] + t["med"]["G2"] for t in runs["tstamp-" + low] if t["valid"]]
-            if gs:
-                print("参考 %s: plain の step_us_median − G（§38 流）= %.1f µs（G1+G2 = %.1f）" % (low.upper(), st.median(pl) - st.median(gs), st.median(gs)))
+        pl = med(stepv.get("plain-" + low, []))
+        g12 = med([t["med"]["G12"] for t in runs.get("tstamp-" + low, []) if t["valid"]])
+        if pl is not None and g12 is not None:
+            print("参考 %s: plain の step_us_median − G12（§38 流）= %.1f µs（G12 = %.1f）" % (low.upper(), pl - g12, g12))
+        else:
+            print("参考 %s: 不成立（有効な run が %d 未満）" % (low.upper(), MIN_RUNS))
     print("\n## 10. hard 条件の不成立")
     print("\n".join(hard_fail) if hard_fail else "なし")
 
@@ -646,6 +688,22 @@ def self_test():
     assert pr is not None, why
     pr, why = cut_pairs([dict(c1, label="x"), c2, c1, c2], "b", 2)
     assert pr is None
+    # 合計区間は step ごとの和: wall = ホスト + 待ち、和の中央値は中央値の和と一般に異なる
+    prev = [x - 5400000 for x in s]
+    q = sec9_step(prev, s)
+    assert abs(q["host"] + q["w12"] - q["wall"]) < 1e-9 and abs(q["wall"] - 5400.0) < 1e-9
+    xs, ys = [1.0, 2.0, 9.0], [9.0, 2.0, 1.0]
+    assert st.median([x + y for x, y in zip(xs, ys)]) != st.median(xs) + st.median(ys)
+    # 有効な run が 3 未満は不成立で、差にも伝播する
+    assert med([1.0, 2.0]) is None and med([1.0, 2.0, 3.0]) == 2.0
+    assert cell([1.0, 2.0]).startswith("不成立") and diff([1.0, 2.0], [1.0, 2.0, 3.0]) == "不成立"
+    # 下ろし方の hard 条件
+    ok = {"all_finite": True, "pad_row_zero": True, "steps": 60, "replay": "on", "replay_applied_steps": 60,
+          "replay_eager_steps": 0, "replay_waits_per_step_min": 2, "replay_waits_per_step_max": 2,
+          "replay_batches_per_step_min": 2, "replay_batches_per_step_max": 2, "replay_steps_diverged": 0,
+          "replay_shadows_mismatched": 0, "replay_fallbacks": dict(FALLBACK_OK)}
+    assert jsonl_ok(ok, "a", 60) == [] and jsonl_ok(ok, "b", 60) != []
+    assert jsonl_ok(dict(ok, replay_lowering="b"), "b", 60) == [] and jsonl_ok(dict(ok, replay_lowering="b"), "a", 60) != []
     print("self-test ok")
 
 

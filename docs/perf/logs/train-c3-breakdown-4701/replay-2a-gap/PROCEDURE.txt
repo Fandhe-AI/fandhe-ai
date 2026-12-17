@@ -79,3 +79,4 @@ commit するもの: steps/*.jsonl・steps/*.stamps.tsv、driver.log、bin-sha25
 - 匿名化: ユーザー名・ホスト名・コンピュータ名・ホーム配下の絶対パス（/Users/ で始まるもの）・IPv4 を grep した結果は、上の匿名化規則の文面（/Users/<名前> の表記）とこの行の説明を除き 0 件（stamps.tsv・cbg.tsv.gz の中身も gzip -dc で同じ検索をして 0 件）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log は commit していない。
 - 範囲外のまま: 採否と次の手（#5183）は所有者が決める。eager・CPU・MLX・cb 内のカーネル別時間は測っていない。
 - 後片付け: Mac mini の作業ディレクトリ（~/c3-5228）を削除し、hw-lock は自分の owner のときだけ解放済み（終了時にロック無し）、自分のプロセスは残っていないことを確認した。
+- レビュー指摘で集計を修正し再集計した（判定規則は不変・再計測なし）: 複数区間の合計（G1 + G2・section 9 の各行・境界の固定的な遅れの和）を区間ごとの中央値の和から step ごとの和の中央値に直し、section 6 の差を tstamp − tbase（経路ごと）に、有効な run が 3 未満を「不成立」（差へも伝播）に、stamp の run にも下ろし方の hard 条件の検査を入れた。section 1〜2 の判定（hard 条件・有効な run）は変わらず、section 9 の値が動いた（§39.5・39.8）。
