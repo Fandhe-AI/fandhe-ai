@@ -1,0 +1,49 @@
+diff --git a/crates/autodiff/src/replay/run.rs b/crates/autodiff/src/replay/run.rs
+index cd2f2cd55..5ba5681e0 100644
+--- a/crates/autodiff/src/replay/run.rs
++++ b/crates/autodiff/src/replay/run.rs
+@@ -1673,6 +1673,7 @@ impl ReplayRunner {
+                 Ok(())
+             })?;
+         }
++        ops.submit_device_work()?; // #5221 診断: cb を部品ごとに分ける
+         {
+             let a = view(bufs.slot(lay.drop_out)?, 0, &drop_shape)?;
+             let g = view(bufs.slot(lay.logits_grad)?, 0, &g_shape)?;
+@@ -1687,6 +1688,7 @@ impl ReplayRunner {
+                 token,
+             )?;
+         }
++        ops.submit_device_work()?; // #5221 診断: cb を部品ごとに分ける
+ 
+         for br in &lay.branches {
+             with_taken(bufs, &[br.grad], |bufs, outs| {
+@@ -1704,6 +1706,7 @@ impl ReplayRunner {
+                 Ok(())
+             })?;
+         }
++        ops.submit_device_work()?; // #5221 診断: cb を部品ごとに分ける
+ 
+         match &lay.front {
+             Front::A {
+@@ -1851,6 +1854,7 @@ impl ReplayRunner {
+                 })?;
+             }
+         }
++        ops.submit_device_work()?; // #5221 診断: cb を部品ごとに分ける
+         {
+             let g_shape = [lay.n, lay.c];
+             let g = view(bufs.slot(lay.emb_grad)?, 0, &g_shape)?;
+@@ -1885,9 +1889,12 @@ impl ReplayRunner {
+             lay, token, post, ..
+         } = self;
+         let token = &*token;
++        ops.submit_device_work()?; // #5221 診断: cb を部品ごとに分ける
+         state.snapshot_reserve(ops, token)?;
++        ops.submit_device_work()?; // #5221 診断: cb を部品ごとに分ける
+         *stage = Stage::StateDirty;
+         state.encode_adamw(ops, pending, token)?;
++        ops.submit_device_work()?; // #5221 診断: cb を部品ごとに分ける
+         for z in &post.zero_rows {
+             let row_len = lay.pshape[z.param][1];
+             state.encode_fill_rows(

@@ -1,0 +1,152 @@
+diff --git a/crates/autodiff/src/replay/run.rs b/crates/autodiff/src/replay/run.rs
+index cd2f2cd55..dedaaf6d1 100644
+--- a/crates/autodiff/src/replay/run.rs
++++ b/crates/autodiff/src/replay/run.rs
+@@ -1583,7 +1583,17 @@ impl ReplayRunner {
+                     reads.push(bufs.slot(sl.arg)?);
+                 }
+             }
+-            Front::B { pooled3, .. } => reads.push(bufs.slot(*pooled3)?),
++            Front::B {
++                pooled3,
++                info,
++                bits,
++                ..
++            } => {
++                reads.push(bufs.slot(*pooled3)?);
++                // #5221 診断: info・bits も読む（front_len に含めるので後続の添字は変わらない）。
++                reads.push(bufs.slot(*info)?);
++                reads.push(bufs.slot(*bits)?);
++            }
+         }
+         let front_len = reads.len();
+         reads.push(bufs.slot(lay.mm_out)?);
+@@ -1612,6 +1622,17 @@ impl ReplayRunner {
+                 hits.push(dx_hits_from_arg(&arg, lay.rows, br.o, br.t_out)?);
+             }
+         }
++        if matches!(lay.front, Front::B { .. })
++            && let Ok(path) = std::env::var("C3_5221_COUNT_OUT")
++        {
++            count_5221(
++                lay,
++                &dense_vec_ref(&got[1]),
++                &dense_vec_ref(&got[2]),
++                &dense_vec_i32(input.ids),
++                &path,
++            )?;
++        }
+         let mm = tensor(
+             dense_vec_ref(&got[front_len]).to_vec(),
+             &[lay.rows, lay.classes],
+@@ -1971,3 +1992,110 @@ mod csr_tests {
+         assert!(perm.is_empty());
+     }
+ }
++
++/// #5221 診断（Mac の作業コピーだけに当てる）: 融合逆伝播 `conv_pool_multi_backward` の dX 役が
++/// 1 step で行う `info` の読み出し回数・当たり数などを、シェーダ（replay_c3_backward.metal の dX 役・dW 役）
++/// と同じ走査で数え、`path` へ JSON 1 行を追記する。値は (n, s) ごとの和（スレッド数倍は集計側）。
++#[allow(clippy::too_many_lines)]
++fn count_5221(
++    lay: &Layout,
++    info: &[f32],
++    bits: &[f32],
++    ids: &[i32],
++    path: &str,
++) -> Result<(), AutodiffError> {
++    use std::io::Write;
++    let (n, t, c) = (lay.rows, lay.t, lay.c);
++    let shapes: Vec<(usize, usize)> = lay.branches.iter().map(|b| (b.o, b.t_out)).collect();
++    let l = fandhe_ai_tensor_core::replay_parts::multi_forward_layout(n, &shapes)
++        .map_err(|_| invalid("count_5221: layout"))?;
++    let at = |v: &[f32], i: usize| -> Result<u32, AutodiffError> {
++        v.get(i)
++            .map(|x| x.to_bits())
++            .ok_or_else(|| invalid("count_5221: index out of range"))
++    };
++    let (mut bit_checks, mut bits_set, mut info_reads, mut hits) = (0u64, 0u64, 0u64, 0u64);
++    let (mut pad_pos, mut pad_info_reads, mut pad_hits, mut word32_reads) = (0u64, 0u64, 0u64, 0u64);
++    for ni in 0..n {
++        for s in 0..t {
++            let id = *ids.get(ni * t + s).ok_or_else(|| invalid("count_5221: ids"))?;
++            let is_pad = lay
++                .padding_idx
++                .is_some_and(|p| id >= 0 && id as usize == p);
++            if is_pad {
++                pad_pos += 1;
++            }
++            for (bi, br) in lay.branches.iter().enumerate() {
++                let k = lay.pshape[br.weight_param][2];
++                let bl = &l.branches[bi];
++                for kw in 0..k {
++                    let tp = s as i64 + br.padding as i64 - kw as i64;
++                    if tp < 0 || tp >= bl.t_out as i64 {
++                        continue;
++                    }
++                    let tp = tp as usize;
++                    word32_reads += br.o.div_ceil(32) as u64;
++                    for blk in 0..bl.blocks {
++                        bit_checks += 1;
++                        let w = at(
++                            bits,
++                            bl.bits_off + (ni * bl.blocks + blk) * bl.words_per_row + tp / 32,
++                        )?;
++                        if (w >> (tp % 32)) & 1 == 0 {
++                            continue;
++                        }
++                        bits_set += 1;
++                        let lo = blk * 64;
++                        let hi = (lo + 64).min(br.o);
++                        for oi in lo..hi {
++                            info_reads += 1;
++                            if is_pad {
++                                pad_info_reads += 1;
++                            }
++                            if at(info, ni * l.sum_o + bl.col_off + oi)? as i32 == tp as i32 {
++                                hits += 1;
++                                if is_pad {
++                                    pad_hits += 1;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    // 当たり数の別計算（arg から数える。dX 役の hits と一致するはず）と、dW 役の積の項数。
++    let (mut hits_from_arg, mut dw_terms, mut active) = (0u64, 0u64, 0u64);
++    for (bi, br) in lay.branches.iter().enumerate() {
++        let k = lay.pshape[br.weight_param][2];
++        let bl = &l.branches[bi];
++        for oi in 0..br.o {
++            for ni in 0..n {
++                let a = at(info, ni * l.sum_o + bl.col_off + oi)? as i32;
++                if a < 0 {
++                    continue;
++                }
++                active += 1;
++                for kw in 0..k {
++                    let i = a as i64 + kw as i64 - br.padding as i64;
++                    if i >= 0 && i < t as i64 {
++                        hits_from_arg += 1;
++                        dw_terms += c as u64;
++                    }
++                }
++            }
++        }
++    }
++    let line = format!(
++        "{{\"kind\":\"count_5221\",\"n\":{n},\"t\":{t},\"c\":{c},\"c_groups\":{},\"positions\":{},\"bit_checks\":{bit_checks},\"bits_set\":{bits_set},\"info_reads\":{info_reads},\"hits\":{hits},\"hits_from_arg\":{hits_from_arg},\"pad_positions\":{pad_pos},\"pad_info_reads\":{pad_info_reads},\"pad_hits\":{pad_hits},\"word32_reads\":{word32_reads},\"active_lanes\":{active},\"dw_terms\":{dw_terms}}}",
++        c.div_ceil(4),
++        n * t
++    );
++    let mut f = std::fs::OpenOptions::new()
++        .create(true)
++        .append(true)
++        .open(path)
++        .map_err(|e| invalid(format!("count_5221: open: {e}")))?;
++    writeln!(f, "{line}").map_err(|e| invalid(format!("count_5221: write: {e}")))?;
++    Ok(())
++}
