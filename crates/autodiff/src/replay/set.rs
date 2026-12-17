@@ -127,6 +127,9 @@ pub(crate) struct ReplaySet {
     plans: Vec<ReplayRunner>,
     max_plans: usize,
     lowering: LoweringChoice,
+    /// 自動のときの最初の下ろし方を device によらず固定する（Linux で Metal の経路を通すため）。
+    #[cfg(test)]
+    pub(super) auto_first_for_test: Option<Lowering>,
     /// 常駐状態が eager の最新値と一致しているか。`false` の間は `step` が何も書かず戻る。
     state_current: bool,
     /// 影で不一致になった構造キー（同じ形の再記録を繰り返さない）。
@@ -241,10 +244,20 @@ impl ReplaySet {
             plans: Vec::new(),
             max_plans,
             lowering,
+            #[cfg(test)]
+            auto_first_for_test: None,
             state_current: false,
             rejected: HashSet::new(),
             counters: SetCounters::default(),
         }
+    }
+
+    fn first_lowering(&self, ops: &dyn fandhe_ai_tensor_core::BackendOps) -> Lowering {
+        #[cfg(test)]
+        if let (LoweringChoice::Auto, Some(l)) = (self.lowering, self.auto_first_for_test) {
+            return l;
+        }
+        self.lowering.first(ops.device())
     }
 
     #[cfg(test)]
@@ -375,7 +388,7 @@ impl ReplaySet {
             loss: a.loss,
             optimizer: OptimizerKey::from_adamw(a.opt),
             dropout_p: a.dropout_p,
-            lowering: self.lowering.first(ops.device()),
+            lowering: self.first_lowering(ops),
             device_generation: generation,
             create_graph: false,
         };

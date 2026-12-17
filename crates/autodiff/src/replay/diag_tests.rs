@@ -2,6 +2,7 @@
 
 use fandhe_ai_tensor_core::Tensor;
 
+use super::Lowering;
 use super::diag::__ReplayTrainer;
 use super::run::{MaskInput, PostUpdate, StepInput};
 use super::run_tests::ReplayTestOps;
@@ -21,7 +22,10 @@ struct Inputs {
 }
 
 fn inputs() -> Inputs {
-    let c = Cfg::default();
+    inputs_with(&Cfg::default())
+}
+
+fn inputs_with(c: &Cfg) -> Inputs {
     let tape = tape_of(c.mode);
     let (params, loss) = build(&tape, &c);
     let (host_params, masks) = {
@@ -155,4 +159,33 @@ fn invalid_post_rows_and_lengths_are_rejected_before_any_work() {
     r.eager_grads = &i.zero_grads[..1];
     assert!(set.try_record(&ops, &r).is_err());
     assert_eq!((ops.part_calls(), ops.sync_calls.get()), (0, 0));
+}
+
+/// 4 枝は B で下ろせない。自動（最初に B）は eager へ戻さず A で計画を作り、`lowering_unsupported` を数えない。
+#[test]
+fn auto_builds_an_a_plan_when_b_cannot_lower_the_shape() {
+    let four = Cfg {
+        ks: vec![3, 5, 3, 3],
+        ..Cfg::default()
+    };
+    let i = inputs_with(&four);
+    let opt = adamw(true, 1e-2, 0.01);
+
+    let ops = ReplayTestOps::new();
+    let mut auto = ReplaySet::new(4).unwrap();
+    auto.auto_first_for_test = Some(Lowering::B);
+    // 計画ができたので影まで進み、eager の値と合わず拒否される（`shadow_mismatch`）。
+    let out = auto.try_record(&ops, &i.record(&opt)).unwrap();
+    assert_eq!(out, RecordOutcome::Rejected("shadow_mismatch"));
+    assert_eq!(auto.counters().fallbacks, vec![("shadow_mismatch", 1)]);
+
+    // 明示した B は従来どおり、計画を作らず eager へ戻る。
+    let ops = ReplayTestOps::new();
+    let mut fixed = ReplaySet::with_lowering(4, Lowering::B).unwrap();
+    let out = fixed.try_record(&ops, &i.record(&opt)).unwrap();
+    assert_eq!(out, RecordOutcome::Rejected("lowering_unsupported"));
+    assert_eq!(
+        fixed.counters().fallbacks,
+        vec![("lowering_unsupported", 1)]
+    );
 }
