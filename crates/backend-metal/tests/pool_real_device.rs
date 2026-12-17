@@ -18,18 +18,27 @@
 //! 実行コマンド（Apple Silicon 実機）:
 //!
 //! ```sh
-//! cargo test -p fandhe-ai-backend-metal --test pool_real_device -- --ignored --nocapture --test-threads=1
+//! cargo test -p fandhe-ai-backend-metal --test pool_real_device -- --ignored --nocapture
 //! ```
 //!
-//! `--test-threads=1` が必須の理由: `crate::context_cache::cached_allocator`（本ファイルからは `MetalBackendOps`
-//! 経由でのみ触れる）はプロセスワイド singleton（`context_cache_bench.rs` と同じ理由）で、統計スナップショット
-//! （`device_memory_pool_stats()`）による `cached_bytes` の検証は他テストの並行確保・解放と競合するとフレーキーになる。
+//! `crate::context_cache::cached_allocator` はプロセスワイド singleton で、統計スナップショット
+//! （`device_memory_pool_stats()`）の前後比較は他テストの確保・解放・`release_cached_device_memory()` と競合する。
+//! 本ファイルの全テストは [`pool_lock`] で直列化するため、既定の並列実行のままで通る。
 
 #![cfg(target_os = "macos")]
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use fandhe_ai_backend_metal::MetalBackendOps;
 use fandhe_ai_tensor_core::BackendOps;
 use fandhe_ai_tensor_core::Tensor;
+
+static POOL_LOCK: Mutex<()> = Mutex::new(());
+
+/// プールを使う全テストの先頭で取り、関数末尾まで保持する（poison は吸収し、失敗は当該テストが報告する）。
+fn pool_lock() -> MutexGuard<'static, ()> {
+    POOL_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// `MemoryOps::alloc_zeroed` で確保したプール経由バッファを `Drop` した
 /// 後、`device_memory_pool_stats()` の `cached_bytes` がその確保に相当
@@ -41,13 +50,13 @@ use fandhe_ai_tensor_core::Tensor;
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn dropping_pooled_alloc_zeroed_returns_bytes_to_free_list() {
+    let _pool = pool_lock();
     let ops = MetalBackendOps::new();
     let mem = ops
         .memory_ops()
         .expect("Metal デバイス上で memory_ops が取得できるはず");
 
-    // 解放前の基準値（他テストとの並行実行を避けるため単独プロセスで
-    // 実行する前提だが、念のため差分で判定する）。
+    // 解放前の基準値（`pool_lock` で他テストを締め出した状態での差分判定）。
     let before = ops
         .device_memory_pool_stats()
         .expect("device_memory_pool_stats は Some を返すはず")
@@ -79,6 +88,7 @@ fn dropping_pooled_alloc_zeroed_returns_bytes_to_free_list() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn second_alloc_of_same_class_reuses_freed_handle() {
+    let _pool = pool_lock();
     let ops = MetalBackendOps::new();
     let mem = ops
         .memory_ops()
@@ -122,6 +132,7 @@ fn second_alloc_of_same_class_reuses_freed_handle() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn release_cached_device_memory_empties_free_list() {
+    let _pool = pool_lock();
     let ops = MetalBackendOps::new();
     let mem = ops
         .memory_ops()
@@ -152,6 +163,7 @@ fn release_cached_device_memory_empties_free_list() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn gemm_via_pooled_output_buffer_matches_expected() {
+    let _pool = pool_lock();
     let ops = MetalBackendOps::new();
     let a = Tensor::<f32>::new(vec![1.0, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
     let b = Tensor::<f32>::new(vec![5.0, 6.0, 7.0, 8.0], &[2, 2]).unwrap();
