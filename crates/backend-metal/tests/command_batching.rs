@@ -22,6 +22,13 @@
 use fandhe_ai_backend_metal::MetalBackendOps;
 use fandhe_ai_tensor_core::{BackendOps, DispatchFailureCell, SgdStepConfig, Tensor};
 
+/// コンテキスト（open バッチ・診断カウンタ・プールのフリーリスト）はプロセス共有のため、
+/// ファイル内の GPU テストを直列化する。
+fn serialize() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// REQ-2 の統一複合判定（相対誤差 1e-3 未満 または 絶対誤差 1e-5 未満。
 /// `.claude/rules/coding-rust.md`）。
 fn assert_close(actual: f32, expected: f32, ctx: &str) {
@@ -57,6 +64,7 @@ fn vanilla_sgd_expected(init: &[f32], grads: &[Vec<f32>], lr: f32) -> Vec<f32> {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn dependent_dispatches_in_one_batch_execute_in_order() {
+    let _gpu = serialize();
     let ops = MetalBackendOps::new();
     let mem = ops
         .memory_ops()
@@ -116,6 +124,7 @@ fn dependent_dispatches_in_one_batch_execute_in_order() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn sgd_batched_multi_param_matches_cpu_across_many_steps() {
+    let _gpu = serialize();
     let ops = MetalBackendOps::new();
     let mem = ops
         .memory_ops()
@@ -184,6 +193,7 @@ fn sgd_batched_multi_param_matches_cpu_across_many_steps() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn synchronize_after_auto_flush_at_limit() {
+    let _gpu = serialize();
     let ops = MetalBackendOps::new();
     let mem = ops
         .memory_ops()
@@ -257,6 +267,7 @@ fn dispatch_sync_callers_unchanged_regression_is_covered_elsewhere() {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn pool_reuse_zero_fill_does_not_synchronize_open_batch() {
+    let _gpu = serialize();
     let ops = MetalBackendOps::new();
     let mem = ops
         .memory_ops()
