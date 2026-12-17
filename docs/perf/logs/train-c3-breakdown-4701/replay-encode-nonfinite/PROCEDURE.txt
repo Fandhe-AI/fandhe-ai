@@ -76,7 +76,7 @@ commit するもの: steps/*.jsonl・steps/*.stamps.tsv、driver.log、bin-sha25
 - 機体・日時: Mac mini（Apple M4）、2026-12-17 UTC 19:08Z（lock 取得）〜21:03Z（全体）、取り直しは 21:32Z〜21:41Z。hw-lock（owner claude-5235）を全体で 1 回、取り直しごとに 1 回取得し、自分の owner のときだけ解放した。全体の終了直後に別の作業（owner claude-i5247）が lock を取り、取り直しはその解放を待った。
 - 先行確認: base・stamp × 4 腕の `--verify-replay 60`（metal・b）は 8 本とも rc=0・pass:true（k/）。
 - hard 条件: aggregate.txt の section 1 は「なし」。loss_first は同じ round の 12 run で一致。stamp の行数（69／49）と境界の順序は全 run で成立。
-- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した run: 6 回（round 1 の tstamp-lean-host・tstamp-lean-gpu・tstamp-legacy-gpu、round 3 の tstamp-lean-host・tstamp-lean-gpu〔2 回〕）。事前ゲートの発火: 7 回。どれも別ジョブ（node・Google Chrome のレンダラ）で、静まるまで待って流した。ほかのジョブは止めていない。
+- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した run: 6 回（round 1 の tstamp-lean-host・tstamp-lean-gpu・tstamp-legacy-gpu、round 3 の tstamp-lean-host・tstamp-lean-gpu〔2 回〕）。うち 4 回は記録が残り trace-discarded/*-0 に置いた（残り 2 回は記録の前に rec.sh の内部ゲートで止まり、データが無い）。事前ゲートの発火: 7 回。どれも別ジョブ（node・Google Chrome のレンダラ）で、静まるまで待って流した。ほかのジョブは止めていない。
 - 計測後に aggregate_5235.py で無効と判った trace: 3 本（tstamp-legacy-gpu round 2・tstamp-lean-host round 3・round 4。有効条件「cb あたりの encoder・GPU 行が 1」の不成立＝GPU 行が割れた cb）。driver.sh `retake` で同じ UTC 暦日のうちに取り直した（tstamp-legacy-gpu round 2 は 1 回目の取り直しも不成立で、2 回目に成立。最初の run は手で -posthoc1 に名前を変えてから 2 回目を流した）。元は trace-discarded/。
 - 判定規則・集計は上の本文と計測前のコミットから変えていない。結果と表は docs/perf/train-c3-step-breakdown.md §40。
 - 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/ で始まるパス・IPv4 を grep した結果は、上の匿名化規則の文面を除き 0 件（cbg.tsv.gz の中身も gzip -dc で同じ検索をして 0 件）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt は commit していない。

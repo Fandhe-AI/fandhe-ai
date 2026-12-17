@@ -2706,7 +2706,7 @@ encode の削減（#5254。R1〜R4。`--replay-encode lean|legacy`）と GPU 側
 | legacy-gpu | 5636.1（5612.4〜5640.7） | 5640.7・5628.2・5636.1・5637.0・5612.4 |
 
 - パッチの影響（stamp ÷ plain − 1）: +0.08〜+0.45%。trace の影響（tstamp ÷ plain − 1）: +1.66〜+3.60%（5% を超えない）。
-- §39 の B（plain 5748.5 µs・`312cdcda4`・別の日）は、この回の legacy-host と 7 µs の差（参考。判定には使わない）。
+- §39 の B（plain 5748.5 µs・`312cdcda4`・別の回・別の版）は、この回の legacy-host と 7 µs の差（参考。判定には使わない）。
 
 ### 40.2 判定（Δ = med(左) − med(右)。正なら右の腕が短い。S_pair は 2 腕の round の範囲の大きい方）
 
@@ -2720,7 +2720,8 @@ encode の削減（#5254。R1〜R4。`--replay-encode lean|legacy`）と GPU 側
 | 記録: 交互作用 (legacy-host − lean-host) − (legacy-gpu − lean-gpu) | −22.9 | — | （判定ではない） |
 
 - #5235 の主判定の S_pair は lean-host の round の範囲（5705.0〜5738.3）で決まり、round 3 の lean-host（5705.0）がほかの 4 round（5721.2〜5738.3）より 16 µs 以上短い。
-- 削減の効果は検査が GPU のとき（+32.6 µs）の方がホストのとき（+9.7 µs）より大きい。ホストのときは、40.4 のとおり lean-host の待ち 2 の後の読み出し（+9.5 µs）と CE の区間（+12.2 µs）が legacy-host より長く、encode の短縮を打ち消した。理由は見ていない。
+- #5235 は主判定（検査ホスト）が差なし、副判定（検査 GPU）が短縮で、2 つの判定が分かれた。交互作用 −22.9 µs は 2 つの S_pair（28.3・33.3 µs）より小さく、検査の方式で削減の効果が変わるとは言えない。lean-gpu と legacy-gpu の round の範囲も端で接している（5612.8 と 5612.4）。
+- 観察（原因は見ていない）: stamp の run では、lean-host の待ち 2 の後の読み出し（+9.5 µs）と S6→S7 の区間（+12.2 µs）が legacy-host より長い。S6→S7 は legacy-host（16.0 µs）だけがほかの 3 腕（23.2〜28.2 µs）より短い。ホスト処理の合計の差は −2.5 µs で、wall の差 +24.0 µs（legacy-host − lean-host）は主に待ち 1・待ち 2 の差から来ている。
 
 ### 40.3 GPU 稼働と空き（Metal System Trace。tstamp の 5 run の中央値〔min〜max〕。µs）
 
@@ -2740,8 +2741,8 @@ encode の削減（#5254。R1〜R4。`--replay-encode lean|legacy`）と GPU 側
 | gap0: 完了通知 → 次 cb1 の encoder 作成（ホスト処理。待ち 2 後の検査を含む） | 241.7（238.0〜255.7） | 221.9（182.7〜226.3） | 179.0（172.0〜190.6） | 191.2（190.6〜192.8） |
 | gap1: 完了通知 → cb2 の encoder 作成（ホスト処理） | 73.2（37.5〜76.5） | 63.0（24.4〜66.4） | 59.0（57.0〜63.6） | 72.1（71.0〜73.2） |
 
-- encode の削減（trace 下。legacy − lean）: encoder 時間の和が −41.4 µs（検査ホスト。enc1 −11.3・enc2 −32.9）、−25.6 µs（検査 GPU）。空き合計は −95.1 µs・−56.8 µs、G は −11.7 µs・−9.2 µs。trace 下では encode が trace なしより約 1.5〜1.9 倍長く（`cand_enc` の tstamp ÷ stamp。`aggregate.txt` の section 6・7）、差も大きく出る。
-- 非有限検査（trace 下。host − gpu）: 空き合計が −41.9 µs（lean）・−80.2 µs（legacy）、そのうち gap0 の「完了通知 → 次 cb1 の encoder 作成」が −42.9 µs・−50.5 µs。検査部品の dispatch を cb の最後に足したが、G はむしろ 30.0 µs・32.5 µs 短く（G2 が −34.2・−23.8 µs）、cb2 の GPU 終了から完了通知までも約 23〜27 µs 短い。検査部品の GPU 時間は同じ encoder の中で分けて測っていない。G2 と完了通知が短くなった理由は見ていない。
+- encode の削減（trace 下。lean − legacy）: encoder 時間の和が −41.4 µs（検査ホスト。enc1 −11.3・enc2 −32.9）、−25.6 µs（検査 GPU）。空き合計は −95.1 µs・−56.8 µs、G は −11.7 µs・−9.2 µs。trace 下では encode が trace なしより約 1.5〜1.9 倍長く（`cand_enc` の tstamp ÷ stamp。`aggregate.txt` の section 6・7）、差も大きく出る。
+- 非有限検査（trace 下。gpu − host）: 空き合計が −41.9 µs（lean）・−80.2 µs（legacy）、そのうち gap0 の「完了通知 → 次 cb1 の encoder 作成」が −42.9 µs・−50.5 µs。検査部品の dispatch を cb の最後に足したが、G はむしろ 30.0 µs・32.5 µs 短く（G2 が −34.2・−23.8 µs）、cb2 の GPU 終了から完了通知までも約 23〜27 µs 短い。検査部品の GPU 時間は同じ encoder の中で分けて測っていない。G2 と完了通知が短くなった理由は見ていない。
 - cb 数は全 run で 1 step 2 個（cb1 のラベル `embed_conv_pool_multi_forward`・cb2 のラベル `gemm_weight_and_bias_grad`、cb あたり encoder 1 個。検査部品は同じ encoder の中に積まれる）。
 - lean-host の round 4（取り直し後の run）は周期 5560.2 µs・空き 735.6 µs、legacy-host の round 1 は周期 5762.1 µs・空き 934.0 µs で、同じ腕のほかの run（lean-host 5809〜5861 µs、legacy-host 5936〜5962 µs）より短い。有効条件は満たすので除いていない。表は 5 run の中央値なので、この 1 本ずつの影響は小さい。
 
@@ -2764,14 +2765,14 @@ encode の削減（#5254。R1〜R4。`--replay-encode lean|legacy`）と GPU 側
 | ホスト処理の合計（wall − 待ち 1 − 待ち 2） | 267.0（264.0〜269.5） | 269.5（268.8〜275.0） | 222.5（219.1〜268.5） | 216.8（216.0〜223.0） |
 | wall（前 step の S15 → この step の S15） | 5768.0（5759.3〜5770.8） | 5743.9（5725.9〜5758.6） | 5609.5（5587.7〜5623.6） | 5635.6（5616.2〜5645.0） |
 
-- encode の区間の減り（trace なし。legacy − lean）: `cand_enc` が −17.0 µs（検査ホスト。cb1 −7.2・逆伝播 −5.1・更新 −4.5）、−11.1 µs（検査 GPU）。設計記録 §6 の見込み（約 10〜31 µs）の範囲。R1〜R4 の内訳と 1 個あたりの単価は、スイッチが 4 案をまとめて切り替えるため分けていない。
-- 検査の区間の減り（trace なし。host − gpu）: 待ち 2 後の検査の区間が −73.0 µs（lean）・−59.7 µs（legacy）、host_phase の読み出しが −6.2・−6.4 µs。検査部品の encode は約 2.1 µs 増えた。待ち 2 も −74.6 µs・−69.8 µs 短く、step の差（128.3・105.4 µs）は検査の区間と待ち 2 の短縮の両方から来ている。step の差が設計記録 §2.7 の上限（約 50〜62 µs）より大きいのは、待ち 2 も短くなったため。
+- encode の区間の減り（trace なし。lean − legacy）: `cand_enc` が −17.0 µs（検査ホスト。cb1 −7.2・逆伝播 −5.1・更新 −4.5）、−11.1 µs（検査 GPU）。設計記録 §6 の見込み（約 10〜31 µs）の範囲。R1〜R4 の内訳と 1 個あたりの単価は、スイッチが 4 案をまとめて切り替えるため分けていない。
+- 検査の区間の減り（trace なし。gpu − host）: 待ち 2 後の検査の区間が −73.0 µs（lean）・−59.7 µs（legacy）、host_phase の読み出しが −6.2・−6.4 µs。検査部品の encode は約 2.1 µs 増えた。待ち 2 も −74.6 µs・−69.8 µs 短く、step の差（128.3・105.4 µs）は検査の区間と待ち 2 の短縮の両方から来ている。step の差が設計記録 §2.7 の上限（約 50〜62 µs）より大きいのは、待ち 2 も短くなったため。
 - tstamp（trace 下）の同じ区間は `aggregate.txt` の section 7（`cand_enc` は legacy-host 140.2・lean-host 88.6 µs など。trace 下では encode が長い）。
 - lean-gpu の round 3 の stamp の run だけ cb1 の encode・逆伝播の encode が長い（29.3・56.4 µs。ほかの 4 run は 10.1〜10.4・37.4〜39.1 µs）。表は 5 run の中央値なので影響は小さい。
 
 ### 40.5 取り直し・中断
 
-- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した trace の run: 6 回（round 1 の tstamp-lean-host・tstamp-lean-gpu・tstamp-legacy-gpu、round 3 の tstamp-lean-host・tstamp-lean-gpu〔2 回〕）。どれも同じ run を取り直して通った（`trace-discarded/*-0`・`*-1`）。事前ゲートの発火は 7 回（ゲートの出力に別ジョブの node・Google Chrome のレンダラ〔STOP 行〕）。静まるまで待って流した。step 時間（plain・stamp）の取り直しは 0 件。ほかのジョブは止めていない。
+- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した trace の run: 6 回（round 1 の tstamp-lean-host・tstamp-lean-gpu・tstamp-legacy-gpu、round 3 の tstamp-lean-host・tstamp-lean-gpu〔2 回〕）。どれも同じ run を取り直して通った。このうち 4 回は記録が残り `trace-discarded/*-0` に置いた。round 3 の tstamp-lean-host の 1 回目と tstamp-lean-gpu の 2 回目は、記録の前に rec.sh の内部ゲートで止まり、データが無い。事前ゲートの発火は 7 回（ゲートの出力に別ジョブの node・Google Chrome のレンダラ〔STOP 行〕）。静まるまで待って流した。step 時間（plain・stamp）の取り直しは 0 件。ほかのジョブは止めていない。
 - 計測後に集計で無効と判った trace: 3 本（tstamp-legacy-gpu round 2・tstamp-lean-host round 3・同 round 4）。どれも「cb あたりの GPU 行が 1 でない」（GPU 区間の行が割れた cb がある）。規則どおり同じ UTC 暦日のうちに `driver.sh retake` で取り直した（tstamp-lean-host は 1 回、tstamp-legacy-gpu round 2 は 1 回目も割れて 2 回目で成立。元は `trace-discarded/*-posthoc1`〔最初の run〕・`*-posthoc`）。
 - 中断なし。
 
