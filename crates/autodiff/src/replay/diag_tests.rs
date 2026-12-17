@@ -27,7 +27,7 @@ fn inputs() -> Inputs {
 
 fn inputs_with(c: &Cfg) -> Inputs {
     let tape = tape_of(c.mode);
-    let (params, loss) = build(&tape, &c);
+    let (params, loss) = build(&tape, c);
     let (host_params, masks) = {
         let nodes = tape.nodes.borrow();
         let hp: Vec<Tensor<f32>> = params
