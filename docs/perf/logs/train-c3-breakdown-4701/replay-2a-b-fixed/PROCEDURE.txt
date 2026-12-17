@@ -1,0 +1,72 @@
+段 2a（記録と再生。Metal・既定 OFF の診断入口 `__ReplayTrainer`）の下ろし方 B を、融合逆伝播 `conv_pool_multi_backward` を直した版（#5224）で、同じ回・同じバイナリの下ろし方 A・eager（公開メソッド）・CPU・MLX と並べて Mac mini で測り直す手順と判定規則（イシュー #5222）。型は ../replay-2a-b/PROCEDURE.txt（#5187）。違いは版と出力先だけ。計測前に固定する。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（判定値が変わらないことを示す）だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§38）に記録する。
+試作の実測値（3.47 ms など）と、#5224 の PR で見た試しの値（B の step 5.88〜5.97 ms・cb2 2.66〜2.69 ms）は baseline にも目標にもしない。判定の根拠は、同じ回に同じバイナリで測った値だけ。B が速くならなかった場合も結果を記録して閉じる。採否と次の手は所有者が決める（#5183）。fandhe-edge-model（#895 を含む）には書かない。
+比べる前回値（§36。`24885aa9b`・2026-12-16）は別の版・別の日の値で、判定には使わない（記録の参考として並べるだけ）。
+
+版: main の `ea80d7fd9`（#5224 のマージ後）。測定器は同じ版の crates/facade/examples/c3_train_breakdown.rs。eager・再生 A・再生 B は同じバイナリで、フラグだけが違う（A は `--replay on`、B は `--replay on --replay-lowering b`）。
+- 測定の途中で main が進んでも、測る版は変えない。
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0・マスク add・経路は公開メソッド（--fused-pool public）・release。step 時間は warmup 10・計測 60 step・5 round。M5・M4 Max・CUDA・fill・CPU 再生の時間は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。caffeinate は使わない。
+全体を UTC の同じ 1 暦日に、hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5222m-<pid>`、trap で解放）を 1 回取って測る。UTC の暦日が変わったら中断する。駆動は同じディレクトリの driver.sh。hw-lock をほかの owner が持っていれば待つ（消さない。最大 60 分）。終了時は自分の owner のときだけ解放する。
+
+動作確認（値は使わない・規則に影響しない）: 手順を固める前に、Mac mini（hw-lock を取って実施）で #5224 の版のバイナリをビルドし、`--replay on --replay-lowering b --fused-pool public --verify-replay 60`（metal）を 1 本流した。結果は下の「実施記録」に書く。この確認で規則を変えたものは無い。判定規則は #5187 のものをそのまま A・B の対へ当てる。
+
+測る対象（1 round = 8 run。奇数 round はこの順、偶数 round は逆順）:
+- eager-metal: `<bin> --device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --out <jsonl>`
+- replay-a-metal: 上に `--replay on` を足したもの（#5182 の replay-metal と同じ指定）
+- replay-b-metal: 上に `--replay on --replay-lowering b` を足したもの
+- cpu: `--device cpu` で上と同じ（`--replay` なし。公開メソッド）
+- MLX: ~/mlx-c3/c3_bench.py を ~/mlx-venv の python で `--device <cpu|gpu> --mode <step|step_compile>`（既定 60 step・warmup 10・T=135）。4 run（cpu step・cpu step_compile・gpu step・gpu step_compile）。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。上限 30 分。pgrep -f は使わない）、前後に ps ゲートを通す。ゲートは 2 本で、どちらも通ったときだけ通過とする。
+- リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh（測る版のもの。窓 30 秒）。
+- Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh（窓 10 秒）。
+2 本の sha256 は bin-sha256.txt に書く。trace の rec.sh も内部で前者を通す。
+
+0. 正しさ（先行確認）: 次のどれかが不成立なら測らずに止めて所有者に戻す（tolerance は触らない）。
+- `ulimit -n 4096` のうえで `cargo test --release --locked -p fandhe-ai --test replay_c3_metal -- --ignored --test-threads=1` が rc=0 かつ `ok` が 12 件（A 6 ケース + B 6 ケース〔`lowering_b_` 接頭辞〕。出力 JSON は k/replay_c3_metal/）。
+- `--replay on --replay-lowering <a|b> --fused-pool public --verify-replay 60` を cpu・metal × a・b の 4 本流し、どれも rc=0 かつ最終行 `kind:"verify_replay"` が `"pass":true`（k/verify-replay-<device>-<a|b>.jsonl）。
+
+1. step 時間: 5 round。各 run の値は jsonl の `step_us_median`（計測 60 step の中央値）。
+   hard 条件（run の値）:
+   - 全 fandhe-ai の run で all_finite=true・pad_row_zero=true・steps=60、MLX の run で all_finite=true・n=60。
+   - round ごとに、replay-a-metal と replay-b-metal の loss_first がどちらも eager-metal と一致（相対 1e-3 未満 または 絶対 1e-5 未満。step 0 は seed 1234 で eager として流れるため一致するはず）。loss_last は比べない。MLX は別実装のため比較対象外。
+   - 全 replay-a-metal・replay-b-metal の run で、replay="on"・replay_applied_steps=60・replay_eager_steps=0・replay_waits_per_step_min=max=2・replay_batches_per_step_min=max=2・replay_steps_diverged=0・replay_shadows_mismatched=0・replay_fallbacks が `{"state_not_imported":1}` だけ。
+   - replay-b-metal の run は `"replay_lowering":"b"` があり、replay-a-metal の run には `replay_lowering` キーが無い。全 eager-metal の run は `replay` キーなし。
+   - 5 round がそろう（3 未満は判定不能）。
+   判定（丸め前の µs。round ごとの値の中央値 med と min–max で集計する。閾値は置かない）:
+   - 主判定: Δ_AB = med(replay-a-metal) − med(replay-b-metal)（正なら B が短い）。S_pair = max(replay-a-metal の最大−最小, replay-b-metal の同じ値)。
+     短縮 = Δ_AB > S_pair、悪化 = Δ_AB < −S_pair、差なし = どちらでもない、判定不能 = round が 3 未満または hard 条件の不成立。
+   - 副: eager-metal との差を同じ定義で 2 つ出す（Δ = med(eager-metal) − med(replay-a-metal)、Δ = med(eager-metal) − med(replay-b-metal)。S_pair はそれぞれの対の範囲の大きい方）。
+   - 比（med ÷ med）: eager-metal・replay-a-metal・replay-b-metal を、cpu・MLX GPU step・MLX GPU step_compile で割る。cpu は MLX CPU step・MLX CPU step_compile でも割る（参考に MLX GPU でも）。
+   - 集計は aggregate_5222.py（同じディレクトリ。aggregate_5187.py の写しで、違いは出力先の名前と、読めない trace を例外で落とさず無効として扱い G を推定で埋めない処理の 1 か所だけ）。
+
+2. GPU 稼働・cb 数（eager・再生 A・再生 B。Metal System Trace だけ・Thread Activity なし・warmup 10・計測 40 step・public・add）: 各経路 6 run（3 round × 2 枠。a・b）。6 枠を通し番号 s=0〜5 とし、枠 s では経路の順を s 個ずつ回転する（s=0: eager→replaya→replayb、s=1: replaya→replayb→eager、s=2: replayb→eager→replaya、s=3 以降は繰り返し）。rec.sh は run_gpu_trace_c3_4972.sh に同じディレクトリの rec.sh.patch を当てたもの。#5182 の rec.sh.patch（C3_SC・C3_FUSED_POOL・C3_REPLAY）に、環境変数 C3_REPLAY_LOWERING が空でなければ `--replay-lowering <値>` を足す 1 行を加えた（ほかは同じ）。sha256 は bin-sha256.txt。各 run は `extract` で cb.tsv.gz にし、xml は消す。
+   - eager の run（trace/eager-r<round>-<a|b>）: summarize_gpu_trace_c3_4972.py `summary 10`。有効: step 数 50／50、intact 15 以上、周期（wall）の中央値と jsonl の差 5% 以内、all_finite・pad_row_zero、`replay` キーなし。値は warmup を除く intact step の gpu_busy の中央値と n_cb/step。
+   - 再生の run（trace/replaya-…・trace/replayb-…）: ../replay-2a/summarize_replay_5182.py（#5182 の規則のまま）。K = jsonl の replay_batches_per_step（min=max）。有効: 周期と jsonl の step_us_median の差が 5% 以内なのが、K を 1〜4 に振ったうち宣言した K だけ、replay_applied_steps=40・eager 0・待ち min=max=2・diverged 0・影の不一致 0・fallbacks が `{"state_not_imported":1}` だけ、all_finite・pad_row_zero、replay_lowering は 1. と同じ（B は "b"、A は無し）。値は step ごとの「組内の cb の GPU 区間の和集合の長さ」の中央値（G）と K（cb 数/step）。
+   - 経路の値は 6 run の中央値。loss_first が全 run（経路ごと）で一致し、cb 数/step が全 run で同じこと。不成立の run は捨てて取り直す（最大 3 回）。driver.sh が自動で取り直すのは rec.sh の失敗と事後ゲートの発火だけで、有効性（周期・K・カウンタ）は計測後に aggregate_5222.py で判る。そこで無効と判った run は、同じ UTC 暦日のうちに hw-lock を取り直し、同じ手順（Spotlight 待ち・事前ゲート・同じ rec.sh と環境変数・事後ゲート・extract）でそのラベルだけ取り直し、元のディレクトリは trace-discarded/ へ移す。取り直しても成立しない経路の G は「不成立」と書き、推定で埋めない。
+   - G と cpu の med・§30.2 の 5.55 ms の比較、cb 数/step、G の経路間の差（A−B・A−eager・B−eager）を書く。待ち 2/step は jsonl の replay_waits_per_step で確認する（hard 条件）。
+
+3. 補正なしの対照: 実施しない（#5182 と同じ理由）。測定器 c3_train_breakdown.rs に AdamW の bias 補正を切る切替がなく（`make_opt()` は既定の補正ありで固定）、Mac 上で測定器を書き換えると別の測定器になるため。補正なしの正しさは replay_c3_metal の `*_without_bias_correction`（A・B。時間は測らない）で確かめる。MLX の AdamW は補正なしの式のため、MLX との比は補正の差を含む。範囲外（所有者へ戻す）。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（最大 40 分）。事後ゲートが発火した run は値を捨てて取り直す（同じ run を最大 3 回）。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・hard 条件の不成立・UTC の暦日をまたぐ場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。推定値・合成値で穴を埋めない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep で 0 件を確かめる。.trace の原本と未匿名の export は commit しない。
+commit するもの: steps/*.jsonl、driver.log、bin-sha256.txt、k/ の summary・verify・テスト JSON、trace/<run>/example.jsonl・cb.tsv.gz、集計の出力。commit しないもの: .trace の原本・xml の export・ビルドログ・テストログ・ゲートのログ・stdout。
+範囲外: 層 a・b・d、fill、カーネル別のプローブ、M5/M4 Max/CUDA、補正なしの時間、測定器・scripts/ の変更、B の内訳（cb 内のカーネル別時間）の分析。
+
+制約（計測前に分かっているもの）:
+- eager の step_us は、step 後の更新反映と padding 行のゼロ戻し（「計時の外」）を含まない。再生（A・B）の step_us は step 全体を測る。A と B の間ではこの非対称は無い。
+- eager は dropout を 1 回だけ設定し、再生は step ごとに設定する。loss_last は比べない。
+- 測るのは Apple M4・1 台・1 日・5 round。
+
+実施記録（測定後に追記する）:
+- 動作確認（手順を固める前・2026-12-17 UTC・hw-lock を取って実施・解放済み）: main `ea80d7fd9` を Mac mini に git archive で展開し release でビルドした。`--device metal --layer 0 --seq-len 135 --fused-pool public --replay on --replay-lowering b --verify-replay 60` は rc=0・最終行 `"pass":true`・`mismatch_elems`=0・`replayed_steps`=59・`max_abs_diff`=0・`max_ulp_diff`=0・fallbacks `{"state_not_imported":1}`。B の step 時間はこの確認では見ていない。正式な先行確認（0.）は driver.sh が改めて流し、k/ に置く。
+- 版: main の ea80d7fd9（#5224 のマージ後）。バイナリ・rec.sh・rec.sh.patch・ps ゲートの sha256 は bin-sha256.txt。eager・再生 A・再生 B は同じバイナリで、フラグだけが違う。Mac 上の driver.sh はコミット済みのもの（aba435e05）と sha256 が一致（c93333cd…）。集計スクリプトは計測前に aggregate_5187.py から 1 か所だけ変えた（読めない trace を無効扱い）。#5187 の既存データに当てて aggregate.txt と差分 0 であること、trace を壊した場合に G 不成立となることを確かめてからコミットした。
+- 機体・日時: Mac mini（Apple M4）、2026-12-17 UTC の 04:46Z〜06:20Z。hw-lock を 1 回取って保持した（開始時にほかの owner はいなかった）。駆動は driver.sh ea80d7fd9（driver.log）。
+- 先行確認: replay_c3_metal は rc=0・ok 12 件（A・B 各 6 ケース。k/replay_c3_metal/）。--verify-replay 60 は cpu・metal × a・b の 4 本とも rc=0・pass:true（不一致要素 0・再生 59 step。k/verify-replay-*.jsonl）。
+- hard 条件: 136／136 成立（aggregate.txt）。round は 5。
+- 事後ゲートで捨てて取り直した run: step 時間 2 件（round 1 の MLX CPU step_compile、round 2 の MLX GPU step。どちらも 1 回の取り直しで成立。捨てた値は steps/discarded-*.jsonl）、trace 0 件。事前ゲートの発火 2 件（round 1 の MLX CPU step_compile の前、trace eager-r2-b の前）。計測後に aggregate_5222.py で無効と判った trace: 0 件（取り直しなし）。中断なし。ほかのジョブは止めていない。
+- 判定規則は上の本文から変えていない。結果と表は docs/perf/train-c3-step-breakdown.md §38。
+- 補正なしの対照は実施していない（3.）。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/・IPv4 の grep（ユーザー名・ホスト名・コンピュータ名・ほかのユーザー名・/Users/・IPv4 の各文字列。ps ゲートのログ・.trace・stdout は commit していない）は、上の匿名化規則の文面 1 か所を除き 0 件（cb.tsv.gz の中身も zcat で同じ文字列を検索して 0 件）。
+- 範囲外のまま: 採否と次の手（#5183）は所有者が決める。B の cb 内のカーネル別時間は見ていない。
+- 後片付け: Mac mini の作業ディレクトリ（~/c3-5222m）を削除し、hw-lock は driver.sh が自分の owner のときだけ解放済み（終了時にロック無し）、自分のプロセスは残っていないことを確認した。

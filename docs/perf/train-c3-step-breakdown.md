@@ -2467,3 +2467,86 @@ cb2 は commit 1 回・compute encoder 1 つで、cb2 の途中に待ちはな�
 - split は cb の数が増える（1 step 2 個 → 9 個）。有効条件（和集合と step 時間の差 5% 以内）は満たした。
 - A のカーネル別は測っていない（cb2 の大きさだけ）。
 - 採否と次の手は決めていない。fandhe-edge-model には書いていない。
+
+## 38. 融合逆伝播を直した下ろし方 B の測り直し（#5222）
+
+§36 で遅かった下ろし方 B（`__ReplayTrainer`・Metal・非公開・既定 OFF）を、融合逆伝播 `conv_pool_multi_backward` の修正（#5224。dX 役を当たり語の走査にし、dW 役の行 id を共有）の後の main `ea80d7fd9` で、同じバイナリの下ろし方 A・eager（公開メソッド）・CPU の公開メソッド・MLX と同じ回に Mac mini で測り直した。試作の値（3.47 ms など）と #5224 の PR で見た試しの値（B の step 5.88〜5.97 ms・cb2 2.66〜2.69 ms）は baseline にも目標にもしていない。判定は同じ回・同じバイナリで測った値だけで行った。
+
+**結論: B の step は 5.753 ms で、A の 5.986 ms より 232.7 µs 短く（A 比 3.9%）、主判定は短縮（Δ_AB は S_pair 44.2 µs の約 5.3 倍）。eager（11.134 ms）より 5.381 ms 短く（副判定も短縮）、同じ回の CPU（5.445 ms）より 0.308 ms 長い（B ÷ cpu = 1.057）。GPU 稼働 G は B が 4.889 ms・A が 4.845 ms でほぼ同じ（B − A = +43.9 µs）。B の短縮は GPU の空き（wall − G）が A の約 1.35 ms から約 1.03 ms に減ったことに対応する。2 個目の cb の GPU 時間は §36 の 11.29〜11.36 ms から 2.67〜2.68 ms になった。待ちは 2 回/step・cb は 2 個/step で A と同じ。全 step の bit 一致（`replay_c3_metal` の B 6 ケース・`--verify-replay 60`）は成立した。** 採否と次の手は決めない（所有者が決める。#5183）。
+
+- 条件: Apple M4（Mac mini）・2026-12-17 UTC 04:46Z〜06:20Z（hw-lock を 1 回取って保持）・T=135・batch 64・層 0・mask add・`--fused-pool public`・warmup 10・60 step・5 round（奇数 round は順、偶数 round は逆順）。1 round は eager-metal・replay-a-metal（`--replay on`）・replay-b-metal（`--replay on --replay-lowering b`）・cpu・MLX 4 種の 8 run。MLX は 0.32.2（各 run の jsonl の `mlx`）。
+- 手順・判定規則は計測前に `replay-2a-b-fixed/PROCEDURE.txt` へ固定し、先にコミットした（`aba435e05`。判定規則は §36 と同じで、違いは版と出力先だけ。測った後に変えていない）。集計スクリプト `aggregate_5222.py` は `aggregate_5187.py` の写しで、読めない・欠けた trace を例外で落とさず無効として扱い G を推定で埋めない処理を計測前に足した（#5187 の既存データに当てて出力が一致すること、trace を壊した場合に「G 不成立」となり比と経路間差から外れることを確かめた）。駆動は `driver.sh ea80d7fd9`（`driver.log`）。バイナリ・rec.sh・ps ゲートの sha256 は `bin-sha256.txt`。
+- 正しさ（先行確認）: `replay_c3_metal`（Metal 実機。A・B 各 6 ケース＝補正あり・なし × FreeRun／PerStepExport／Aligned）は rc=0・12 件 ok（`k/replay_c3_metal/`）。`--verify-replay 60` は cpu・metal × a・b の 4 本とも rc=0・`"pass":true`（不一致要素 0・再生 59 step。`k/verify-replay-*.jsonl`。metal の B は `max_abs_diff`=0・`max_ulp_diff`=0）。
+- hard 条件はすべて成立した（`aggregate.txt`: 136／136）: all_finite・pad_row_zero・計測 step 数 60・loss_first の一致（eager・A・B とも 5 round で 2.1988368）・A と B の全 run で 60 step すべて再生・eager 戻り 0・待ち 2/step・batch 2/step・diverged 0・影の不一致 0・fallbacks は step 0 の `state_not_imported` 1 件だけ・B の run だけに `"replay_lowering":"b"`・round 5。
+- 出典: `docs/perf/logs/train-c3-breakdown-4701/replay-2a-b-fixed/`（`steps/`・`k/`・`trace/`・`driver.log`・`bin-sha256.txt`・`aggregate.txt`）。
+
+### 38.1 step 時間（ms。5 round の中央値、括弧は min–max）
+
+| arm | ms | §36（参考。`24885aa9b`・別の日。判定には使わない） |
+| --- | --- | --- |
+| eager-metal（公開メソッド） | 11.134（11.127–11.142） | 11.206 |
+| replay-a-metal（`--replay on`） | 5.986（5.970–6.008） | 5.982 |
+| replay-b-metal（`--replay on --replay-lowering b`） | **5.753**（5.734–5.778） | 14.442 |
+| cpu（公開メソッド） | 5.445（5.421–5.461） | 5.455 |
+| MLX GPU step | 6.536（6.509–6.556） | 6.574 |
+| MLX GPU step（`mx.compile`） | 5.203（5.166–5.383） | 5.222 |
+| MLX CPU step | 20.075（20.006–20.097） | 20.088 |
+| MLX CPU step（`mx.compile`） | 21.507（21.439–21.894） | 21.478 |
+
+### 38.2 対ごとの差と判定
+
+| 対 | Δ（µs） | S_pair（µs） | 判定 |
+| --- | --- | --- | --- |
+| 主: A − B（replay-a-metal − replay-b-metal） | 232.7（A 比 3.9%。正なら B が短い） | 44.2 | 短縮 |
+| 副: eager − A | 5147.8（eager 比 46.2%） | 37.9 | 短縮 |
+| 副: eager − B | 5380.5（eager 比 48.3%） | 44.2 | 短縮 |
+
+- 主の S_pair は replay-a-metal の round の範囲 37.9 µs と replay-b-metal の 44.2 µs の大きい方。Δ_AB は S_pair の約 5.3 倍。
+- round ごとの値は `aggregate.txt`。replay-b-metal は 5733.7〜5777.9 µs で、5 round とも replay-a-metal（5970.3〜6008.2 µs）より短い。
+
+### 38.3 MLX・CPU との比（同じ回・同じ機体。med ÷ med）
+
+| fandhe-ai | ÷ cpu | ÷ MLX GPU step | ÷ MLX GPU step_compile |
+| --- | --- | --- | --- |
+| eager-metal | 2.045 | 1.703 | 2.140 |
+| replay-a-metal | 1.099 | 0.916 | 1.150 |
+| replay-b-metal | 1.057 | 0.880 | 1.106 |
+| cpu | 1.000 | 0.833 | 1.047 |
+
+- cpu は MLX CPU step の 0.271 倍・step_compile の 0.253 倍。
+- B は同じ回の cpu より 0.308 ms（cpu 比 5.7%）長い。MLX GPU step より 0.783 ms 短く、MLX GPU step_compile より 0.550 ms 長い。
+
+### 38.4 GPU 稼働と cb 数（Metal System Trace。warmup 10・計測 40 step・public・Thread Activity なし）
+
+経路ごとに 6 run（3 round × 2 枠。枠ごとに経路の順を回転）。eager は `summarize_gpu_trace_c3_4972.py summary 10`（`trace/summary10-eager.txt`）、A・B は `replay-2a/summarize_replay_5182.py`（`trace/summary-replay-a.txt`・`trace/summary-replay-b.txt`）で集計した。全 18 run が有効（eager は intact 39〜40・step 数 50／50・周期と jsonl の差 5% 以内、A・B は周期の一致が宣言した K=2 だけ・全 40 step 再生・待ち 2）。
+
+| 1 step | eager | 再生 A | 再生 B |
+| --- | --- | --- | --- |
+| GPU 稼働 G（6 run の中央値） | 4.314 ms（4.304–4.318） | 4.845 ms（4.837–4.880） | **4.889 ms**（4.885–4.904） |
+| wall／周期（trace 下） | 11.31〜11.97 ms | 6.16〜6.32 ms | 5.89〜5.97 ms |
+| cb 数/step | 13 | 2 | 2 |
+| cb の GPU 時間（位置別。6 run の範囲） | — | 1 個目 1.750〜1.759・2 個目 3.086〜3.117 ms | 1 個目 2.212〜2.227・2 個目 2.670〜2.683 ms |
+| G ÷ 同じ回の cpu med（5.445 ms） | 0.792 | 0.890 | 0.898 |
+| G ÷ 5.55 ms（§30.2 の CPU） | 0.777 | 0.873 | 0.881 |
+| G ÷ MLX GPU step（6.536 ms） | 0.660 | 0.741 | 0.748 |
+
+- G の差: B − A = +43.9 µs、A − eager = 0.532 ms、B − eager = 0.576 ms。B は 1 個目の cb が A より約 0.46 ms 長く、2 個目の cb が約 0.41 ms 短い（位置別中央値）。合計の G はほぼ同じ。
+- wall／周期から G を引いた GPU の空きは、A が約 1.32〜1.44 ms（中央値 1.35 ms）、B が約 1.01〜1.07 ms（中央値 1.03 ms）。B の step が A より短いのは、この空きが減った分（約 0.3 ms）と対応する。空きが減った理由は見ていない。
+- 2 個目の cb の前の gap_before: A は 0.687〜0.737 ms、B は 0.435〜0.485 ms（run の値は `trace/summary-replay-*.txt`）。
+- 再生の trace の cb は A・B とも 1 run あたり計 113 個で全 run で同じ。
+- B の 2 個目の cb の中のカーネル別の時間は測っていない（範囲外。§37 は修正前の値）。
+
+### 38.5 事後ゲート・取り直し
+
+- 事後ゲートで捨てて取り直した run は 2 件（step 時間）: round 1 の MLX CPU step_compile と round 2 の MLX GPU step。どれも同じ run を 1 回取り直して通った（捨てた値は 21514.2 µs と 6544.4 µs。`steps/discarded-*.jsonl`。集計には使っていない）。round 1 の再取得前のゲート出力に、別ジョブの cargo・rustc（STOP 行）が出ていた。ほかのジョブは止めていない。
+- 事前ゲートの発火は 2 件（round 1 の MLX CPU step_compile の前、trace の eager-r2-b の前）。静まるまで待って流した。trace の取り直しは 0 件。中断なし。
+- 計測後に集計で無効と判った trace は 0 件。
+
+### 38.6 制約
+
+- 機体は Mac mini（M4）1 台・1 日・5 round。M5・M4 Max・CUDA・fill・層 a・b・d・CPU の再生の時間は測っていない。
+- 補正なし（AdamW の bias 補正を切る）の時間の対照は §35.5・§36.5 と同じ理由で実施していない（測定器に切替がない）。補正なしの正しさは `replay_c3_metal` の `*_without_bias_correction`（A・B）で確かめた。MLX との比は補正の差を含む。
+- eager の `step_us` は計時の外の処理を含まず、再生（A・B）の `step_us` は step 全体を測る。A と B の間にこの非対称は無い。
+- loss_last は比べていない（eager は dropout を 1 回だけ設定し、再生は step ごとに設定する）。
+- 修正（#5224）は dX 役と dW 役の両方に手を入れており、cb2 の短縮のうちどちらがどれだけかは分けていない（§37.6 の dX 役の仮説は、修正全体の効果としてだけ確かめられた）。
+- 採否と次の手（#5183）は決めていない。fandhe-edge-model には書いていない。
