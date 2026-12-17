@@ -377,6 +377,119 @@ fn matches_across_block_edges_orders_and_need_variants() {
     run(&case(2, 8, 5, &[sp(8, 5)], &[0]));
 }
 
+/// dX の当たり語（o の 32 本）の端数・表を使わない枝（o > 256・k > 9）・s の組をまたぐ時間長。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn matches_on_table_word_edges_and_fallback_branches() {
+    run(&case(
+        3,
+        8,
+        41,
+        &[sp(8, 3), sp(40, 5), sp(104, 3)],
+        &[1, 2, 0],
+    ));
+    run(&case(
+        3,
+        8,
+        41,
+        &[sp(72, 3), sp(264, 5), sp(8, 3)],
+        &[2, 0, 1],
+    ));
+    run(&case(
+        2,
+        8,
+        44,
+        &[sp(16, 11), sp(40, 9), sp(8, 3)],
+        &[0, 2, 1],
+    ));
+}
+
+/// 表の境界（o = 256・k = 9 は表で満杯、k = 10 は走査）と、タイルの端（c = 100 はスレッド 250 本、c = 1032 はチャネル組が 2 タイル）。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn matches_on_table_capacity_and_tile_edges() {
+    run(&case(
+        2,
+        8,
+        45,
+        &[sp(256, 9), sp(256, 10), sp(8, 3)],
+        &[2, 0, 1],
+    ));
+    run(&case(
+        2,
+        100,
+        25,
+        &[sp(8, 4), sp(40, 2), sp(72, 6)],
+        &[0, 2, 1],
+    ));
+    run(&case(2, 1032, 10, &[sp(8, 3), sp(16, 1)], &[1, 0]));
+}
+
+/// bits が全 1 でも、不正な arg を持つ n の dX だけが NaN になり、status に残る。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn invalid_arg_makes_dx_nan_for_its_sample_only() {
+    let _gpu = crate::test_gpu_lock::exclusive();
+    let ops = MetalBackendOps::new();
+    let ctx = context_cache::cached_context().expect("ctx");
+    let (n, c, t, v, o, k) = (4usize, 8usize, 10usize, 5usize, 8usize, 3usize);
+    let l = multi_forward_layout(n, &[(o, t)]).unwrap();
+    let ids_b = up(&ops, vec![1.0; n * t], &[n, t]);
+    let tab_b = up(&ops, rnd(1, v * c, 2.0), &[v, c]);
+    let w_b = up(&ops, rnd(2, o * c * k, 2.0), &[o, c, k]);
+    let g_b = up(&ops, rnd(3, n * o, 2.0), &[n, o]);
+    let (is, ts, ws, gs) = ([n, t], [v, c], [o, c, k], [n, o]);
+    let (ils, bls) = ([l.info_len], [l.bits_len]);
+    let bits = up(
+        &ops,
+        vec![f32::from_bits(u32::MAX); l.bits_len],
+        &[l.bits_len],
+    );
+    let mut arg = vec![f32::from_bits(0); l.info_len];
+    arg[0] = f32::from_bits(1000);
+    let info = up(&ops, arg, &[l.info_len]);
+    let br = [ConvPoolBranchBackwardArgs {
+        w: DeviceBufferView::new(&w_b, 0, &ws).unwrap(),
+        g: DeviceBufferView::new(&g_b, 0, &gs).unwrap(),
+        padding: 1,
+        need: ConvPoolNeed {
+            dx: true,
+            dw: false,
+            db: false,
+        },
+        dw_offset: None,
+        db_offset: None,
+    }];
+    let args = ConvPoolMultiBackwardArgs {
+        ids: DeviceBufferView::new(&ids_b, 0, &is).unwrap(),
+        table: DeviceBufferView::new(&tab_b, 0, &ts).unwrap(),
+        info: DeviceBufferView::new(&info, 0, &ils).unwrap(),
+        bits: DeviceBufferView::new(&bits, 0, &bls).unwrap(),
+        branches: &br,
+        merge_order: &[0],
+    };
+    let mut grad = up(&ops, vec![SENTINEL; 1], &[1]);
+    let mut dx = up(&ops, vec![SENTINEL; n * t * c], &[n * t * c]);
+    let tok = DispatchFailureCell::new();
+    ops.conv_pool_multi_backward_tracked(args, &mut grad, (&mut dx, 0), &tok)
+        .expect("encode ok");
+    ctx.synchronize().expect("sync");
+    assert!(tok.is_set(), "不正な arg は token に登録される");
+    let got = down(&ops, &dx);
+    for ni in 0..n {
+        for x in &got[ni * t * c..(ni + 1) * t * c] {
+            assert_eq!(x.is_nan(), ni == 0, "n={ni}: {x}");
+        }
+    }
+}
+
+/// dW 役の行 id の共有（N * k <= 1024）に収まらない形は項ごとに復号する。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn matches_when_row_ids_do_not_fit_the_shared_cache() {
+    run(&case(256, 8, 20, &[sp(8, 5), sp(16, 3)], &[1, 0]));
+}
+
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn matches_with_cancellation_special_values_and_no_hits() {

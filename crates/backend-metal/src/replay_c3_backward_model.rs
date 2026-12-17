@@ -23,6 +23,21 @@ pub(crate) const PARAM_STRIDE: usize = 14;
 /// 起動する threadgroup のスレッド数。
 pub(crate) const THREADS: usize = 256;
 
+/// dX 役の threadgroup が担う s の組数の上限。
+pub(crate) const DX_ST_MAX: usize = 16;
+/// dX 役が threadgroup 表で扱う枝の o の上限（これを超える枝は表を使わない走査へ回す）。
+#[cfg(test)]
+pub(crate) const DX_OMAX: usize = 256;
+/// 同じく カーネル幅 k の上限。
+#[cfg(test)]
+pub(crate) const DX_KMAX: usize = 9;
+/// 表の語（o の 32 本ぶん）の幅。
+#[cfg(test)]
+pub(crate) const DX_WORD: usize = 32;
+/// dW 役が threadgroup memory に持つ x の行 id の個数の上限（`N * k` がこれ以下なら共有する）。
+#[cfg(test)]
+pub(crate) const DW_ROWCAP: usize = 1024;
+
 /// 1 枝ぶんの入力の形。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BackwardBranchShape<'a> {
@@ -84,14 +99,22 @@ pub(crate) struct MultiBackwardPlan {
 }
 
 impl MultiBackwardPlan {
-    /// dX 役のスレッド総数（`N * ceil(C / DX_CPT) * T`）。
-    pub(crate) fn dx_threads(&self) -> usize {
-        self.n * self.c.div_ceil(DX_CPT) * self.t
+    /// dX 役の threadgroup が担う `(s の組数, チャネル組数)`。スレッド数は `THREADS` 以下。
+    pub(crate) fn dx_tile(&self) -> (usize, usize) {
+        let groups = self.c.div_ceil(DX_CPT);
+        let gw = groups.min(THREADS);
+        ((THREADS / gw).clamp(1, DX_ST_MAX), gw)
+    }
+
+    /// dX 役の threadgroup 数（`N * ceil(T / st) * ceil(groups / gw)`）。
+    pub(crate) fn dx_tiles(&self) -> usize {
+        let (st, gw) = self.dx_tile();
+        self.n * self.t.div_ceil(st) * self.c.div_ceil(DX_CPT).div_ceil(gw)
     }
 
     /// threadgroup 数。先頭の `sum_o` 個が dW・db 役、残りが dX 役。
     pub(crate) fn grid(&self) -> usize {
-        self.layout.sum_o + self.dx_threads().div_ceil(THREADS)
+        self.layout.sum_o + self.dx_tiles()
     }
 
     /// 枝ごとの行（`PARAM_STRIDE` 個ずつ）と `merge_order`。
@@ -323,7 +346,7 @@ pub(crate) fn plan_multi_backward(
         args,
     };
     to_u32(plan.grid())?;
-    to_u32(plan.dx_threads())?;
+    to_u32(plan.dx_tiles())?;
     Ok(plan)
 }
 
@@ -334,6 +357,7 @@ mod tests {
     use crate::soft_f64;
     use fandhe_ai_tensor_core::Tensor;
     use fandhe_ai_tensor_core::conv_pool_ref::sparse_backward_ref;
+    use fandhe_ai_tensor_core::replay_parts::MULTI_FORWARD_BITS_BLOCK;
 
     const QNAN: u32 = 0x7FC0_0000;
     const SENTINEL: f32 = 12345.678;
@@ -344,6 +368,77 @@ mod tests {
             soft_f64::widen_f32_bits(a),
             soft_f64::widen_f32_bits(b),
         ))
+    }
+
+    /// dX 役の threadgroup 表（1 枝・1 つの `(n, s の組)`）。tp ごと・o の 32 本ごとの当たり語と不正の印。
+    struct DxTables {
+        lo: usize,
+        nw: usize,
+        mask: Vec<u32>,
+        bad: Vec<bool>,
+    }
+
+    impl DxTables {
+        #[allow(clippy::too_many_arguments)] // シェーダの表の組み立ての逐語モデル
+        fn build(
+            p: &MultiBackwardPlan,
+            b: &BackwardBranchPlan,
+            br: usize,
+            n_i: usize,
+            s0: usize,
+            info: &[u32],
+            bits: &[u32],
+            data: &[BranchData],
+            skip_bits: bool,
+        ) -> Self {
+            let (st, _) = p.dx_tile();
+            // arg の行。範囲外の読みと不正な arg は -2。
+            let a_row: Vec<i32> = (0..b.o)
+                .map(|oi| {
+                    let ai = n_i * p.layout.sum_o + b.col_off + oi;
+                    let gi = n_i * b.o + oi;
+                    if ai >= info.len() || gi >= data[br].g.len() {
+                        return -2;
+                    }
+                    let a = info[ai] as i32;
+                    if a == -1 || (a >= 0 && (a as usize) < b.t_out) {
+                        a
+                    } else {
+                        -2
+                    }
+                })
+                .collect();
+            let lo = (s0 + b.pad).saturating_sub(b.k - 1);
+            let hi = (s0 + st - 1 + b.pad).min(b.t_out - 1);
+            let nt = if hi >= lo { hi - lo + 1 } else { 0 };
+            let nw = b.o.div_ceil(DX_WORD);
+            let mut mask = vec![0u32; nt * nw];
+            let mut bad = vec![false; nt * nw];
+            for ti in 0..nt {
+                let tp = lo + ti;
+                for w in 0..nw {
+                    let bi = b.bits_off
+                        + (n_i * b.blocks + w / (MULTI_FORWARD_BITS_BLOCK / DX_WORD))
+                            * b.words_per_row
+                        + tp / 32;
+                    if bi >= bits.len() {
+                        bad[ti * nw + w] = true;
+                        continue;
+                    }
+                    if !skip_bits && (bits[bi] >> (tp % 32)) & 1 == 0 {
+                        continue;
+                    }
+                    for l in 0..DX_WORD.min(b.o - w * DX_WORD) {
+                        match a_row[w * DX_WORD + l] {
+                            -2 => bad[ti * nw + w] = true,
+                            a if a == tp as i32 => mask[ti * nw + w] |= 1 << l,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Self { lo, nw, mask, bad }
+        }
     }
 
     /// `replay_c3_backward.metal` の逐語モデル。`Variant` は負の対照（契約を崩した変形）用。
@@ -403,6 +498,28 @@ mod tests {
                     status = 1;
                 }
             }
+            // (n, kw) ごとの x の行 id（-1: 項なし、-2: 不正）。収まらない形は項ごとに復号する。
+            let row_cache: Option<Vec<i64>> =
+                (has_dw && p.vocab <= i32::MAX as usize && n * b.k <= DW_ROWCAP).then(|| {
+                    (0..n * b.k)
+                        .map(|idx| {
+                            let (n_i, kw) = (idx / b.k, idx % b.k);
+                            let tp = tg_tp[n_i];
+                            let i = tp as i64 + kw as i64 - b.pad as i64;
+                            if tp < 0 || i < 0 || i >= t as i64 {
+                                return -1;
+                            }
+                            let ii = n_i * t + i as usize;
+                            match (ii < ids.len())
+                                .then(|| decode_id_model(ids[ii].to_bits(), p.vocab as u32))
+                                .flatten()
+                            {
+                                Some(row) => row as i64,
+                                None => -2,
+                            }
+                        })
+                        .collect()
+                });
             let order: Vec<usize> = if v.reverse_n {
                 (0..n).rev().collect()
             } else {
@@ -425,17 +542,29 @@ mod tests {
                     }
                     let term = if e < dw_n {
                         let (ci, kw) = (e / b.k, e % b.k);
-                        let i = tp as i64 + kw as i64 - b.pad as i64;
-                        if i < 0 || i >= t as i64 {
-                            continue;
-                        }
-                        let ii = n_i * t + i as usize;
-                        let Some(row) = (ii < ids.len())
-                            .then(|| decode_id_model(ids[ii].to_bits(), p.vocab as u32))
-                            .flatten()
-                        else {
-                            bad = true;
-                            continue;
+                        let row = if let Some(rc) = &row_cache {
+                            match rc[n_i * b.k + kw] {
+                                -1 => continue,
+                                -2 => {
+                                    bad = true;
+                                    continue;
+                                }
+                                r => r as u32,
+                            }
+                        } else {
+                            let i = tp as i64 + kw as i64 - b.pad as i64;
+                            if i < 0 || i >= t as i64 {
+                                continue;
+                            }
+                            let ii = n_i * t + i as usize;
+                            let Some(row) = (ii < ids.len())
+                                .then(|| decode_id_model(ids[ii].to_bits(), p.vocab as u32))
+                                .flatten()
+                            else {
+                                bad = true;
+                                continue;
+                            };
+                            row
                         };
                         let xi = row as usize * c + ci;
                         if xi >= table.len() {
@@ -466,94 +595,143 @@ mod tests {
                 }
             }
         }
-        // dX 役（1 スレッド = (n, s, 連続する DX_CPT チャネル)）。
+        // dX 役（threadgroup = (n, s の組 st 個, チャネル組 gw 個)。1 スレッド = (s, 連続する DX_CPT チャネル)）。
         let groups = c.div_ceil(DX_CPT);
-        for gid in 0..p.dx_threads() {
-            let s = gid % t;
-            let rest = gid / t;
-            let c0 = (rest % groups) * DX_CPT;
-            let n_i = rest / groups;
-            let nch = DX_CPT.min(c - c0);
-            let mut cur = [0u32; DX_CPT];
-            let mut bad = [false; DX_CPT];
+        let (st, gw) = p.dx_tile();
+        let (tiles_s, tiles_g) = (t.div_ceil(st), groups.div_ceil(gw));
+        for dtg in 0..p.dx_tiles() {
+            let n_i = dtg / (tiles_s * tiles_g);
+            let r = dtg % (tiles_s * tiles_g);
+            let (s0, g0) = ((r / tiles_g) * st, (r % tiles_g) * gw);
+            // item = スレッド。s・チャネル組が範囲外のスレッドは何も書かない。
+            let items: Vec<Option<(usize, usize)>> = (0..st * gw)
+                .map(|it| {
+                    let (s, grp) = (s0 + it / gw, g0 + it % gw);
+                    (s < t && grp < groups).then_some((s, grp * DX_CPT))
+                })
+                .collect();
+            let mut cur = vec![[0u32; DX_CPT]; items.len()];
+            let mut bad = vec![[false; DX_CPT]; items.len()];
             let mut have = false;
             for &br in &p.merge_order {
                 let b = &p.branches[br];
                 let ck = c * b.k;
-                let mut acc = [soft_f64::widen_f32_bits(0); DX_CPT];
-                for kw in 0..b.k {
-                    let tp = s as i64 + b.pad as i64 - kw as i64;
-                    if tp < 0 || tp >= b.t_out as i64 {
+                let tables = (b.o <= DX_OMAX && b.k <= DX_KMAX)
+                    .then(|| DxTables::build(p, b, br, n_i, s0, info, bits, data, v.skip_bits));
+                for (ix, item) in items.iter().enumerate() {
+                    let Some(&(s, c0)) = item.as_ref() else {
                         continue;
-                    }
-                    let tp = tp as usize;
-                    let mut dcol = [0f32; DX_CPT];
-                    for blk in 0..b.blocks {
-                        let bi = b.bits_off + (n_i * b.blocks + blk) * b.words_per_row + tp / 32;
-                        if bi >= bits.len() {
-                            bad = [true; DX_CPT];
+                    };
+                    let nch = DX_CPT.min(c - c0);
+                    let mut acc = [soft_f64::widen_f32_bits(0); DX_CPT];
+                    for kw in 0..b.k {
+                        let tp = s as i64 + b.pad as i64 - kw as i64;
+                        if tp < 0 || tp >= b.t_out as i64 {
                             continue;
                         }
-                        if !v.skip_bits && (bits[bi] >> (tp % 32)) & 1 == 0 {
-                            continue;
-                        }
-                        let o_lo = blk * 64;
-                        let o_hi = b.o.min(o_lo + 64);
-                        let range: Vec<usize> = if v.reverse_o {
-                            (o_lo..o_hi).rev().collect()
-                        } else {
-                            (o_lo..o_hi).collect()
-                        };
-                        for oi in range {
-                            let ai = n_i * sum_o + b.col_off + oi;
-                            let gi = n_i * b.o + oi;
-                            if ai >= info.len() || gi >= data[br].g.len() {
-                                bad = [true; DX_CPT];
-                                continue;
-                            }
-                            let a = info[ai] as i32;
-                            if a != tp as i32 {
-                                if a < -1 || a >= b.t_out as i32 {
-                                    bad = [true; DX_CPT];
-                                }
-                                continue;
-                            }
-                            let gv = data[br].g[gi];
-                            let wrow = oi * ck + c0 * b.k + kw;
-                            for j in 0..DX_CPT {
-                                let wi = wrow + j * b.k;
-                                if j < nch {
+                        let tp = tp as usize;
+                        let mut dcol = [0f32; DX_CPT];
+                        let hit =
+                            |oi: usize, dcol: &mut [f32; DX_CPT], bad: &mut [bool; DX_CPT]| {
+                                let gv = data[br].g[n_i * b.o + oi];
+                                let wrow = oi * ck + c0 * b.k + kw;
+                                for j in 0..nch {
+                                    let wi = wrow + j * b.k;
                                     if wi >= data[br].w.len() {
                                         bad[j] = true;
                                     } else {
                                         dcol[j] = data[br].w[wi].mul_add(gv, dcol[j]);
                                     }
                                 }
+                            };
+                        if let Some(tb) = &tables {
+                            let ti = tp - tb.lo;
+                            let mut ois = Vec::new();
+                            for w in 0..tb.nw {
+                                if tb.bad[ti * tb.nw + w] {
+                                    bad[ix] = [true; DX_CPT];
+                                }
+                                let mut word = tb.mask[ti * tb.nw + w];
+                                while word != 0 {
+                                    ois.push(w * DX_WORD + word.trailing_zeros() as usize);
+                                    word &= word - 1;
+                                }
                             }
+                            if v.reverse_o {
+                                ois.reverse();
+                            }
+                            for oi in ois {
+                                hit(oi, &mut dcol, &mut bad[ix]);
+                            }
+                        } else {
+                            for blk in 0..b.blocks {
+                                let bi =
+                                    b.bits_off + (n_i * b.blocks + blk) * b.words_per_row + tp / 32;
+                                if bi >= bits.len() {
+                                    bad[ix] = [true; DX_CPT];
+                                    continue;
+                                }
+                                if !v.skip_bits && (bits[bi] >> (tp % 32)) & 1 == 0 {
+                                    continue;
+                                }
+                                let o_lo = blk * 64;
+                                let o_hi = b.o.min(o_lo + 64);
+                                let range: Vec<usize> = if v.reverse_o {
+                                    (o_lo..o_hi).rev().collect()
+                                } else {
+                                    (o_lo..o_hi).collect()
+                                };
+                                for oi in range {
+                                    let ai = n_i * sum_o + b.col_off + oi;
+                                    let gi = n_i * b.o + oi;
+                                    if ai >= info.len() || gi >= data[br].g.len() {
+                                        bad[ix] = [true; DX_CPT];
+                                        continue;
+                                    }
+                                    let a = info[ai] as i32;
+                                    if a != tp as i32 {
+                                        if a < -1 || a >= b.t_out as i32 {
+                                            bad[ix] = [true; DX_CPT];
+                                        }
+                                        continue;
+                                    }
+                                    hit(oi, &mut dcol, &mut bad[ix]);
+                                }
+                            }
+                        }
+                        for j in 0..DX_CPT {
+                            acc[j] = soft_f64::add_f64_bits(
+                                acc[j],
+                                soft_f64::widen_f32_bits(dcol[j].to_bits()),
+                            );
                         }
                     }
                     for j in 0..DX_CPT {
-                        acc[j] = soft_f64::add_f64_bits(
-                            acc[j],
-                            soft_f64::widen_f32_bits(dcol[j].to_bits()),
-                        );
+                        let d = soft_f64::narrow_f64_bits(acc[j]);
+                        cur[ix][j] = if have {
+                            combine_f32_bits(cur[ix][j], d)
+                        } else {
+                            d
+                        };
                     }
-                }
-                for j in 0..DX_CPT {
-                    let d = soft_f64::narrow_f64_bits(acc[j]);
-                    cur[j] = if have { combine_f32_bits(cur[j], d) } else { d };
                 }
                 have = true;
             }
-            for j in 0..nch {
-                let di = (n_i * t + s) * c + c0 + j;
-                if bad[j] {
-                    status = 1;
-                }
-                if di < p.dx_len {
-                    dx[dx_off + di] = f32::from_bits(if bad[j] { QNAN } else { cur[j] });
-                } else {
-                    status = 1;
+            for (ix, item) in items.iter().enumerate() {
+                let Some(&(s, c0)) = item.as_ref() else {
+                    continue;
+                };
+                for j in 0..DX_CPT.min(c - c0) {
+                    let di = (n_i * t + s) * c + c0 + j;
+                    if bad[ix][j] {
+                        status = 1;
+                    }
+                    if di < p.dx_len {
+                        dx[dx_off + di] =
+                            f32::from_bits(if bad[ix][j] { QNAN } else { cur[ix][j] });
+                    } else {
+                        status = 1;
+                    }
                 }
             }
         }
@@ -970,6 +1148,63 @@ mod tests {
     }
 
     #[test]
+    fn table_edges_and_fallbacks_match_reference() {
+        // 表の語（o の 32 本）の端数・表を使わない枝（o > DX_OMAX・k > DX_KMAX）・s の組をまたぐ時間長。
+        for (i, os) in [[8usize, 40, 72], [104, 31, 33], [DX_OMAX + 1, 8, 32]]
+            .iter()
+            .enumerate()
+        {
+            let mut cs = case(
+                vec![br(os[0], 3, 1), br(os[1], 5, 2), br(os[2], 3, 0)],
+                vec![1, 2, 0],
+                120 + i as u64,
+            );
+            cs.n = 3;
+            cs.t = 41;
+            cs.c = 6;
+            check(&cs);
+        }
+        let mut cs = case(
+            vec![br(8, DX_KMAX + 2, 5), br(9, DX_KMAX, 4), br(8, 3, 1)],
+            vec![0, 2, 1],
+            130,
+        );
+        cs.n = 2;
+        cs.t = 40;
+        cs.c = 3;
+        check(&cs);
+        // 表の境界: o = DX_OMAX・k = DX_KMAX は表を使い（語数 8・tp 24 個で満杯）、k = DX_KMAX + 1 は走査へ回る。
+        for (i, k) in [DX_KMAX, DX_KMAX + 1].into_iter().enumerate() {
+            let mut cs = case(
+                vec![br(DX_OMAX, k, k / 2), br(DX_OMAX, 3, 1), br(8, 3, 1)],
+                vec![2, 0, 1],
+                150 + i as u64,
+            );
+            cs.n = 2;
+            cs.c = 8;
+            cs.t = 45;
+            check(&cs);
+        }
+        // s の組 × チャネル組がスレッド数に満たない（c = 100 は 25 組 × st = 10 で 250 スレッド）。
+        let mut cs = case(
+            vec![br(8, 4, 2), br(40, 2, 1), br(72, 3, 1)],
+            vec![0, 2, 1],
+            160,
+        );
+        cs.n = 2;
+        cs.c = 100;
+        cs.t = 25;
+        check(&cs);
+        // チャネル組が 1 つの threadgroup に収まらない（c > 4 * THREADS）。
+        let mut cs = case(vec![br(8, 3, 1), br(5, 3, 1)], vec![0, 1], 140);
+        cs.n = 2;
+        cs.t = 20;
+        cs.c = 4 * THREADS + 6;
+        cs.v = 4;
+        check(&cs);
+    }
+
+    #[test]
     fn full_batch_limit_matches_reference() {
         let mut cs = case(vec![br(4, 3, 1), br(3, 5, 2)], vec![1, 0], 80);
         cs.n = DWT_MAX_N;
@@ -1155,6 +1390,25 @@ mod tests {
     }
 
     #[test]
+    fn invalid_arg_makes_dx_nan_for_its_sample_only() {
+        // bits が全 1 でも、不正な arg を持つ n の dX だけが NaN になる（表を使う枝・走査へ回る枝の両方）。
+        for o in [9, DX_OMAX + 1] {
+            let cs = case(vec![br(o, 3, 1), br(8, 5, 2)], vec![0, 1], 210);
+            let mut b = build(&cs);
+            b.bits.iter_mut().for_each(|w| *w = u32::MAX);
+            b.info[0] = 1000;
+            let (_, dx, st) = run_model(&b, None, Variant::default());
+            assert_eq!(st, 1);
+            let (t, c) = (b.plan.t, b.plan.c);
+            for n_i in 0..b.plan.n {
+                for v in &dx[b.dx_off + n_i * t * c..b.dx_off + (n_i + 1) * t * c] {
+                    assert_eq!(v.is_nan(), n_i == 0, "o={o} n={n_i}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_arg_sets_status_even_without_bits_or_dw_db() {
         // 全枝で dW・db が不要・bits がすべて 0 でも、不正な arg は status に残る。
         let mut b0 = br(9, 3, 1);
@@ -1278,7 +1532,8 @@ mod tests {
         assert_eq!(a[10] as usize, p.params_u32().len());
         assert_eq!(a[11], 1000);
         assert_eq!(a[12] as usize, 4 * 10 * 3);
-        assert_eq!(p.grid(), 16 + (4usize * 10).div_ceil(THREADS));
+        // c = 3 は 1 組（gw = 1）・st = 16 の 1 組なので dX 役は N = 4 個。
+        assert_eq!(p.grid(), 16 + 4);
     }
 
     #[test]
@@ -1350,6 +1605,18 @@ mod tests {
         assert!(src.contains(&format!("#define RC3B_DX_CPT {DX_CPT}u")));
         assert!(src.contains(&format!("#define RC3B_MAX_N {DWT_MAX_N}u")));
         assert!(src.contains("#define RC3B_BLOCK 64u"));
+        for (name, v) in [
+            ("RC3B_THREADS", THREADS),
+            ("RC3B_ST_MAX", DX_ST_MAX),
+            ("RC3B_OMAX", DX_OMAX),
+            ("RC3B_KMAX", DX_KMAX),
+            ("RC3B_WORD", DX_WORD),
+            ("RC3B_NWMAX", DX_OMAX / DX_WORD),
+            ("RC3B_TPMAX", DX_ST_MAX + DX_KMAX - 1),
+            ("RC3B_ROWCAP", DW_ROWCAP),
+        ] {
+            assert!(src.contains(&format!("#define {name} {v}u")), "{name}");
+        }
         assert_eq!(
             64,
             fandhe_ai_tensor_core::replay_parts::MULTI_FORWARD_BITS_BLOCK
