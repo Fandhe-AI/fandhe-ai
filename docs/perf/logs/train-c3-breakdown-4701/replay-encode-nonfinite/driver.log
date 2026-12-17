@@ -1,0 +1,174 @@
+2026-12-17T19:08:34Z lock acquired start_day=2026-12-17 mode=full
+2026-12-17T19:08:57Z verify-replay-base-legacy-host rc=0 pass=true
+2026-12-17T19:08:59Z verify-replay-base-legacy-gpu rc=0 pass=true
+2026-12-17T19:09:00Z verify-replay-base-lean-host rc=0 pass=true
+2026-12-17T19:09:02Z verify-replay-base-lean-gpu rc=0 pass=true
+2026-12-17T19:09:04Z verify-replay-stamp-legacy-host rc=0 pass=true
+2026-12-17T19:09:06Z verify-replay-stamp-legacy-gpu rc=0 pass=true
+2026-12-17T19:09:07Z verify-replay-stamp-lean-host rc=0 pass=true
+2026-12-17T19:09:09Z verify-replay-stamp-lean-gpu rc=0 pass=true
+2026-12-17T19:11:00Z start r1 plain-legacy-host try=0
+2026-12-17T19:11:40Z done r1 plain-legacy-host
+2026-12-17T19:12:21Z start r1 plain-lean-host try=0
+2026-12-17T19:13:01Z done r1 plain-lean-host
+2026-12-17T19:13:42Z start r1 plain-lean-gpu try=0
+2026-12-17T19:14:22Z done r1 plain-lean-gpu
+2026-12-17T19:15:02Z start r1 plain-legacy-gpu try=0
+2026-12-17T19:15:43Z done r1 plain-legacy-gpu
+2026-12-17T19:16:23Z start r1 stamp-legacy-host try=0
+2026-12-17T19:17:04Z done r1 stamp-legacy-host
+2026-12-17T19:17:44Z start r1 stamp-lean-host try=0
+2026-12-17T19:18:25Z done r1 stamp-lean-host
+2026-12-17T19:19:05Z start r1 stamp-lean-gpu try=0
+2026-12-17T19:19:46Z done r1 stamp-lean-gpu
+2026-12-17T19:21:57Z start r1 stamp-legacy-gpu try=0
+2026-12-17T19:22:38Z done r1 stamp-legacy-gpu
+2026-12-17T19:23:18Z gate fired pre r1 tstamp-legacy-host
+2026-12-17T19:24:58Z start r1 tstamp-legacy-host try=0
+2026-12-17T19:26:11Z done r1 tstamp-legacy-host
+2026-12-17T19:26:41Z gate fired pre r1 tstamp-lean-host
+2026-12-17T19:28:12Z gate fired pre r1 tstamp-lean-host
+2026-12-17T19:29:52Z start r1 tstamp-lean-host try=0
+2026-12-17T19:30:54Z discard r1 tstamp-lean-host try=0
+2026-12-17T19:31:35Z start r1 tstamp-lean-host try=1
+2026-12-17T19:32:47Z done r1 tstamp-lean-host
+2026-12-17T19:33:27Z start r1 tstamp-lean-gpu try=0
+2026-12-17T19:34:29Z discard r1 tstamp-lean-gpu try=0
+2026-12-17T19:35:10Z start r1 tstamp-lean-gpu try=1
+2026-12-17T19:36:22Z done r1 tstamp-lean-gpu
+2026-12-17T19:36:52Z gate fired pre r1 tstamp-legacy-gpu
+2026-12-17T19:38:32Z start r1 tstamp-legacy-gpu try=0
+2026-12-17T19:39:45Z discard r1 tstamp-legacy-gpu try=0
+2026-12-17T19:40:25Z start r1 tstamp-legacy-gpu try=1
+2026-12-17T19:41:38Z done r1 tstamp-legacy-gpu
+2026-12-17T19:42:18Z start r2 tstamp-legacy-gpu try=0
+2026-12-17T19:43:30Z done r2 tstamp-legacy-gpu
+2026-12-17T19:44:10Z start r2 tstamp-lean-gpu try=0
+2026-12-17T19:45:23Z done r2 tstamp-lean-gpu
+2026-12-17T19:46:03Z start r2 tstamp-lean-host try=0
+2026-12-17T19:47:15Z done r2 tstamp-lean-host
+2026-12-17T19:47:56Z start r2 tstamp-legacy-host try=0
+2026-12-17T19:49:08Z done r2 tstamp-legacy-host
+2026-12-17T19:49:48Z start r2 stamp-legacy-gpu try=0
+2026-12-17T19:50:29Z done r2 stamp-legacy-gpu
+2026-12-17T19:51:09Z start r2 stamp-lean-gpu try=0
+2026-12-17T19:51:50Z done r2 stamp-lean-gpu
+2026-12-17T19:52:30Z start r2 stamp-lean-host try=0
+2026-12-17T19:53:11Z done r2 stamp-lean-host
+2026-12-17T19:53:51Z start r2 stamp-legacy-host try=0
+2026-12-17T19:54:32Z done r2 stamp-legacy-host
+2026-12-17T19:55:12Z start r2 plain-legacy-gpu try=0
+2026-12-17T19:55:53Z done r2 plain-legacy-gpu
+2026-12-17T19:56:33Z start r2 plain-lean-gpu try=0
+2026-12-17T19:57:14Z done r2 plain-lean-gpu
+2026-12-17T19:57:54Z start r2 plain-lean-host try=0
+2026-12-17T19:58:35Z done r2 plain-lean-host
+2026-12-17T19:59:15Z start r2 plain-legacy-host try=0
+2026-12-17T19:59:56Z done r2 plain-legacy-host
+2026-12-17T20:01:06Z start r3 plain-legacy-host try=0
+2026-12-17T20:01:47Z done r3 plain-legacy-host
+2026-12-17T20:02:27Z start r3 plain-lean-host try=0
+2026-12-17T20:03:08Z done r3 plain-lean-host
+2026-12-17T20:03:48Z start r3 plain-lean-gpu try=0
+2026-12-17T20:04:29Z done r3 plain-lean-gpu
+2026-12-17T20:05:09Z start r3 plain-legacy-gpu try=0
+2026-12-17T20:05:50Z done r3 plain-legacy-gpu
+2026-12-17T20:06:30Z start r3 stamp-legacy-host try=0
+2026-12-17T20:07:11Z done r3 stamp-legacy-host
+2026-12-17T20:07:51Z start r3 stamp-lean-host try=0
+2026-12-17T20:08:32Z done r3 stamp-lean-host
+2026-12-17T20:09:12Z gate fired pre r3 stamp-lean-gpu
+2026-12-17T20:10:53Z start r3 stamp-lean-gpu try=0
+2026-12-17T20:11:33Z done r3 stamp-lean-gpu
+2026-12-17T20:12:14Z gate fired pre r3 stamp-legacy-gpu
+2026-12-17T20:13:44Z gate fired pre r3 stamp-legacy-gpu
+2026-12-17T20:15:24Z start r3 stamp-legacy-gpu try=0
+2026-12-17T20:16:05Z done r3 stamp-legacy-gpu
+2026-12-17T20:16:45Z start r3 tstamp-legacy-host try=0
+2026-12-17T20:17:58Z done r3 tstamp-legacy-host
+2026-12-17T20:18:38Z start r3 tstamp-lean-host try=0
+2026-12-17T20:18:49Z discard r3 tstamp-lean-host try=0
+2026-12-17T20:19:29Z start r3 tstamp-lean-host try=1
+2026-12-17T20:20:41Z done r3 tstamp-lean-host
+2026-12-17T20:21:22Z start r3 tstamp-lean-gpu try=0
+2026-12-17T20:22:24Z discard r3 tstamp-lean-gpu try=0
+2026-12-17T20:23:04Z start r3 tstamp-lean-gpu try=1
+2026-12-17T20:23:14Z discard r3 tstamp-lean-gpu try=1
+2026-12-17T20:23:54Z start r3 tstamp-lean-gpu try=2
+2026-12-17T20:25:07Z done r3 tstamp-lean-gpu
+2026-12-17T20:25:47Z start r3 tstamp-legacy-gpu try=0
+2026-12-17T20:27:00Z done r3 tstamp-legacy-gpu
+2026-12-17T20:27:40Z start r4 tstamp-legacy-gpu try=0
+2026-12-17T20:28:53Z done r4 tstamp-legacy-gpu
+2026-12-17T20:29:33Z start r4 tstamp-lean-gpu try=0
+2026-12-17T20:30:46Z done r4 tstamp-lean-gpu
+2026-12-17T20:31:26Z start r4 tstamp-lean-host try=0
+2026-12-17T20:32:38Z done r4 tstamp-lean-host
+2026-12-17T20:33:19Z start r4 tstamp-legacy-host try=0
+2026-12-17T20:34:31Z done r4 tstamp-legacy-host
+2026-12-17T20:35:12Z start r4 stamp-legacy-gpu try=0
+2026-12-17T20:35:52Z done r4 stamp-legacy-gpu
+2026-12-17T20:36:33Z start r4 stamp-lean-gpu try=0
+2026-12-17T20:37:13Z done r4 stamp-lean-gpu
+2026-12-17T20:37:54Z start r4 stamp-lean-host try=0
+2026-12-17T20:38:34Z done r4 stamp-lean-host
+2026-12-17T20:39:15Z start r4 stamp-legacy-host try=0
+2026-12-17T20:39:55Z done r4 stamp-legacy-host
+2026-12-17T20:40:36Z start r4 plain-legacy-gpu try=0
+2026-12-17T20:41:16Z done r4 plain-legacy-gpu
+2026-12-17T20:41:57Z start r4 plain-lean-gpu try=0
+2026-12-17T20:42:37Z done r4 plain-lean-gpu
+2026-12-17T20:43:18Z start r4 plain-lean-host try=0
+2026-12-17T20:43:58Z done r4 plain-lean-host
+2026-12-17T20:44:39Z start r4 plain-legacy-host try=0
+2026-12-17T20:45:19Z done r4 plain-legacy-host
+2026-12-17T20:46:00Z start r5 plain-legacy-host try=0
+2026-12-17T20:46:40Z done r5 plain-legacy-host
+2026-12-17T20:47:21Z start r5 plain-lean-host try=0
+2026-12-17T20:48:01Z done r5 plain-lean-host
+2026-12-17T20:48:42Z start r5 plain-lean-gpu try=0
+2026-12-17T20:49:22Z done r5 plain-lean-gpu
+2026-12-17T20:50:03Z start r5 plain-legacy-gpu try=0
+2026-12-17T20:50:43Z done r5 plain-legacy-gpu
+2026-12-17T20:51:24Z start r5 stamp-legacy-host try=0
+2026-12-17T20:52:04Z done r5 stamp-legacy-host
+2026-12-17T20:52:45Z start r5 stamp-lean-host try=0
+2026-12-17T20:53:25Z done r5 stamp-lean-host
+2026-12-17T20:54:06Z start r5 stamp-lean-gpu try=0
+2026-12-17T20:54:46Z done r5 stamp-lean-gpu
+2026-12-17T20:55:27Z start r5 stamp-legacy-gpu try=0
+2026-12-17T20:56:07Z done r5 stamp-legacy-gpu
+2026-12-17T20:56:48Z start r5 tstamp-legacy-host try=0
+2026-12-17T20:58:00Z done r5 tstamp-legacy-host
+2026-12-17T20:58:40Z start r5 tstamp-lean-host try=0
+2026-12-17T20:59:53Z done r5 tstamp-lean-host
+2026-12-17T21:00:33Z start r5 tstamp-lean-gpu try=0
+2026-12-17T21:01:46Z done r5 tstamp-lean-gpu
+2026-12-17T21:02:26Z start r5 tstamp-legacy-gpu try=0
+2026-12-17T21:03:39Z done r5 tstamp-legacy-gpu
+2026-12-17T21:03:39Z ALL DONE
+2026-12-17T21:03:39Z lock released
+2026-12-17T21:32:47Z lock acquired start_day=2026-12-17 mode=retake
+2026-12-17T21:32:47Z retake r2 tstamp-legacy-gpu
+2026-12-17T21:33:28Z start r2 tstamp-legacy-gpu try=0
+2026-12-17T21:34:43Z done r2 tstamp-legacy-gpu
+2026-12-17T21:34:43Z RETAKE DONE
+2026-12-17T21:34:43Z lock released
+2026-12-17T21:34:43Z lock acquired start_day=2026-12-17 mode=retake
+2026-12-17T21:34:43Z retake r3 tstamp-lean-host
+2026-12-17T21:35:23Z start r3 tstamp-lean-host try=0
+2026-12-17T21:36:36Z done r3 tstamp-lean-host
+2026-12-17T21:36:36Z RETAKE DONE
+2026-12-17T21:36:36Z lock released
+2026-12-17T21:36:36Z lock acquired start_day=2026-12-17 mode=retake
+2026-12-17T21:36:36Z retake r4 tstamp-lean-host
+2026-12-17T21:37:16Z start r4 tstamp-lean-host try=0
+2026-12-17T21:38:29Z done r4 tstamp-lean-host
+2026-12-17T21:38:29Z RETAKE DONE
+2026-12-17T21:38:29Z lock released
+2026-12-17T21:39:29Z lock acquired start_day=2026-12-17 mode=retake
+2026-12-17T21:39:29Z retake r2 tstamp-legacy-gpu
+2026-12-17T21:40:09Z start r2 tstamp-legacy-gpu try=0
+2026-12-17T21:41:22Z done r2 tstamp-legacy-gpu
+2026-12-17T21:41:22Z RETAKE DONE
+2026-12-17T21:41:22Z lock released

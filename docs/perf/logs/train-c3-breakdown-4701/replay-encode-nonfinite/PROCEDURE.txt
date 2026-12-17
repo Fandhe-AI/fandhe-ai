@@ -72,3 +72,12 @@ commit するもの: steps/*.jsonl・steps/*.stamps.tsv、driver.log、bin-sha25
 - 設計記録の見込み（encode の削減 約 10〜31 µs、GPU 検査の上限 約 50〜62 µs）は S_pair（§38 では約 38〜44 µs）と同程度か小さい。「差なし」も正当な結果として記録する。
 
 実施記録（測定後に追記する）:
+- 版: main の ba13c1128。バイナリ・パッチ・rec.sh・ps ゲート・駆動・集計の sha256 は bin-sha256.txt（stamps.patch・rec.sh.patch・aggregate_5235.py・driver.sh は計測前のコミット 7bd70be6a のものと一致）。base と stamp は同じ展開から作り（stamp は写しにパッチを当て、別の target で build）、リポジトリの crates/ は変えていない。
+- 機体・日時: Mac mini（Apple M4）、2026-12-17 UTC 19:08Z（lock 取得）〜21:03Z（全体）、取り直しは 21:32Z〜21:41Z。hw-lock（owner claude-5235）を全体で 1 回、取り直しごとに 1 回取得し、自分の owner のときだけ解放した。全体の終了直後に別の作業（owner claude-i5247）が lock を取り、取り直しはその解放を待った。
+- 先行確認: base・stamp × 4 腕の `--verify-replay 60`（metal・b）は 8 本とも rc=0・pass:true（k/）。
+- hard 条件: aggregate.txt の section 1 は「なし」。loss_first は同じ round の 12 run で一致。stamp の行数（69／49）と境界の順序は全 run で成立。
+- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した run: 6 回（round 1 の tstamp-lean-host・tstamp-lean-gpu・tstamp-legacy-gpu、round 3 の tstamp-lean-host・tstamp-lean-gpu〔2 回〕）。事前ゲートの発火: 7 回。どれも別ジョブ（node・Google Chrome のレンダラ）で、静まるまで待って流した。ほかのジョブは止めていない。
+- 計測後に aggregate_5235.py で無効と判った trace: 3 本（tstamp-legacy-gpu round 2・tstamp-lean-host round 3・round 4。有効条件「cb あたりの encoder・GPU 行が 1」の不成立＝GPU 行が割れた cb）。driver.sh `retake` で同じ UTC 暦日のうちに取り直した（tstamp-legacy-gpu round 2 は 1 回目の取り直しも不成立で、2 回目に成立。最初の run は手で -posthoc1 に名前を変えてから 2 回目を流した）。元は trace-discarded/。
+- 判定規則・集計は上の本文と計測前のコミットから変えていない。結果と表は docs/perf/train-c3-step-breakdown.md §40。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/ で始まるパス・IPv4 を grep した結果は、上の匿名化規則の文面を除き 0 件（cbg.tsv.gz の中身も gzip -dc で同じ検索をして 0 件）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt は commit していない。
+- 後片付け: Mac mini の作業ディレクトリ（~/c3-5235）を削除し、hw-lock は自分の owner のときだけ解放済み、自分のプロセスは残っていないことを確認した。
