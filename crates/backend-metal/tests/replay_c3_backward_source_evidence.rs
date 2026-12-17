@@ -52,6 +52,9 @@ fn accumulation_shapes_follow_main() {
     // dX: o 方向は f32 の fma、kw ごとに +0 始まりの dcol を ebc_x_add で足す（当たり 0 件でも足す）。
     assert!(n.contains("dcol[j] = fma(w[wi], gv, dcol[j]);"));
     assert!(n.contains("ebc_x_add(acc[j], as_type<uint>(dcol[j]));"));
+    // dX の当たり語は o 昇順（ctz で最下位ビットから）に fma する。語どうしも昇順。
+    assert!(n.contains("uint oi = wd * RC3B_WORD + ctz(word); word &= word - 1u;"));
+    assert!(n.contains("for (uint wd = 0u; wd < nw; ++wd) {"));
     // 合流は binary64 を経由する。ネイティブ f32 の加算で合流しない。
     assert!(n.contains("ebc_f64_narrow(ebc_f64_add(ebc_f64_widen(cur[j]), ebc_f64_widen(d)))"));
     assert!(!n.contains("cur[j] + d"));
@@ -93,6 +96,21 @@ fn bounds_are_checked_before_access() {
     );
     before("wi >= (ulong)w_len", "w[wi]");
     before("di < (ulong)dx_len", "dx[di] =");
+    // dX 役の表: arg の行は info・g の実長を見てから読み、当たり語は bits の実長を見てから読む。
+    before(
+        "if (ai < (ulong)info_len && gi < (ulong)g_len) { int x = as_type<int>(info[ai]);",
+        "tg_a[oi] = a;",
+    );
+    before(
+        "if (bi >= (ulong)bits_len) { wbad = 1u; } else if (((bits[bi] >>",
+        "tg_m[it] = word;",
+    );
+    before("tp < tp_lo || tp > tp_hi", "uint word = tg_m[ix];");
+    before(
+        "if (gi >= (ulong)g_len) {",
+        "float gv = g[gi]; ulong wrow = (ulong)oi * ck + (ulong)c0 * (ulong)k + (ulong)kw; #pragma clang loop unroll(full) for (uint j = 0u; j < RC3B_DX_CPT; ++j) { ulong wi = wrow + (ulong)j * (ulong)k; if (j < nch) { if (wi >= (ulong)w_len) { bad[j] = true; } else { dcol[j] = fma(w[wi], gv, dcol[j]); } } } } } } else",
+    );
+    assert!(c.contains("tgs != RC3B_THREADS"));
     assert!(c.contains("rc3_decode_id(ids[ii], vocab, row_id)"));
 }
 

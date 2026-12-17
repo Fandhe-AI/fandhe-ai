@@ -377,6 +377,33 @@ fn matches_across_block_edges_orders_and_need_variants() {
     run(&case(2, 8, 5, &[sp(8, 5)], &[0]));
 }
 
+/// dX の当たり語（o の 32 本）の端数・表を使わない枝（o > 256・k > 9）・s の組をまたぐ時間長。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn matches_on_table_word_edges_and_fallback_branches() {
+    run(&case(
+        3,
+        8,
+        41,
+        &[sp(8, 3), sp(40, 5), sp(104, 3)],
+        &[1, 2, 0],
+    ));
+    run(&case(
+        3,
+        8,
+        41,
+        &[sp(72, 3), sp(264, 5), sp(8, 3)],
+        &[2, 0, 1],
+    ));
+    run(&case(
+        2,
+        8,
+        44,
+        &[sp(16, 11), sp(40, 9), sp(8, 3)],
+        &[0, 2, 1],
+    ));
+}
+
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn matches_with_cancellation_special_values_and_no_hits() {

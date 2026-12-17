@@ -41,6 +41,13 @@
 
 #define RC3B_BLOCK 64u
 #define RC3B_DX_CPT 4u
+#define RC3B_THREADS 256u
+#define RC3B_ST_MAX 16u
+#define RC3B_OMAX 256u
+#define RC3B_KMAX 9u
+#define RC3B_WORD 32u
+#define RC3B_NWMAX 8u
+#define RC3B_TPMAX 24u
 #define RC3B_MAX_N 256u
 #define RC3B_QNAN 0x7FC00000u
 
@@ -113,6 +120,9 @@ kernel void conv_pool_multi_backward(
 {
     threadgroup int tg_tp[RC3B_MAX_N];
     threadgroup float tg_g[RC3B_MAX_N];
+    threadgroup int tg_a[RC3B_OMAX];
+    threadgroup uint tg_m[RC3B_TPMAX * RC3B_NWMAX];
+    threadgroup uint tg_bad[RC3B_TPMAX * RC3B_NWMAX];
     // params 表（枝ごとの行 + merge_order）の長さ・枝数を検査する（threadgroup で一様）。
     if (nb == 0u || nb > 3u || (ulong)nb * (ulong)(RC3B_PS + 1u) > (ulong)params_len) {
         atomic_store_explicit(status, 1u, memory_order_relaxed);
@@ -254,18 +264,31 @@ kernel void conv_pool_multi_backward(
         return;
     }
 
-    // dX 役。スレッドは (n, チャネル組, s) の順で、隣のスレッドは隣の s を書く。
-    uint groups = (c + RC3B_DX_CPT - 1u) / RC3B_DX_CPT;
-    ulong gid = (ulong)(tg - sum_o) * (ulong)tgs + (ulong)lid;
-    ulong total_threads = (ulong)n * (ulong)groups * (ulong)t;
-    if (gid >= total_threads) {
+    // dX 役。threadgroup は (n, s の組 st 個, チャネル組 gw 個)。スレッドは lane がチャネル組で、隣のスレッドは
+    // 隣のチャネルを書く。枝ごとに、tile の tp の範囲の当たり語（tp ごと・o の 32 本ごと）を threadgroup memory へ
+    // 組み、各スレッドは当たりの o だけを昇順（ctz）に fma する。
+    if (tgs != RC3B_THREADS) {
+        atomic_store_explicit(status, 1u, memory_order_relaxed);
         return;
     }
-    uint s = (uint)(gid % (ulong)t);
-    ulong rest = gid / (ulong)t;
-    uint c0 = (uint)(rest % (ulong)groups) * RC3B_DX_CPT;
-    uint n_i = (uint)(rest / (ulong)groups);
-    uint nch = min(RC3B_DX_CPT, c - c0);
+    uint groups = (c + RC3B_DX_CPT - 1u) / RC3B_DX_CPT;
+    uint gw = min(groups, RC3B_THREADS);
+    uint st = clamp(RC3B_THREADS / gw, 1u, RC3B_ST_MAX);
+    uint tiles_s = (t + st - 1u) / st;
+    uint tiles_g = (groups + gw - 1u) / gw;
+    ulong dtg = (ulong)(tg - sum_o);
+    if (dtg >= (ulong)n * (ulong)tiles_s * (ulong)tiles_g) {
+        return;
+    }
+    uint n_i = (uint)(dtg / ((ulong)tiles_s * (ulong)tiles_g));
+    uint rtile = (uint)(dtg % ((ulong)tiles_s * (ulong)tiles_g));
+    uint s0 = (rtile / tiles_g) * st;
+    uint grp0 = (rtile % tiles_g) * gw;
+    uint s = s0 + lid / gw;
+    uint grp = grp0 + lid % gw;
+    bool active = lid < st * gw && s < t && grp < groups;
+    uint c0 = grp * RC3B_DX_CPT;
+    uint nch = active ? min(RC3B_DX_CPT, c - c0) : 0u;
 
     uint cur[RC3B_DX_CPT];
     bool bad[RC3B_DX_CPT];
@@ -298,12 +321,60 @@ kernel void conv_pool_multi_backward(
         device const float* w = br == 0u ? w0 : (br == 1u ? w1 : w2);
         device const float* g = br == 0u ? g0 : (br == 1u ? g1 : g2);
         ulong ck = (ulong)c * (ulong)k;
+
+        // 表を使う枝（o・k が小さい）。o が大きい枝は下の走査へ回す。条件は threadgroup で一様。
+        bool use_tab = o <= RC3B_OMAX && k <= RC3B_KMAX;
+        uint nw = (o + RC3B_WORD - 1u) / RC3B_WORD;
+        long tp_lo = max(0l, (long)s0 + (long)pad - (long)k + 1l);
+        long tp_hi = min((long)t_out - 1l, (long)s0 + (long)st - 1l + (long)pad);
+        uint nt = tp_hi >= tp_lo ? (uint)(tp_hi - tp_lo + 1l) : 0u;
+        if (use_tab) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint oi = lid; oi < o; oi += tgs) {
+                ulong ai = (ulong)n_i * (ulong)sum_o + (ulong)col_off + (ulong)oi;
+                ulong gi = (ulong)n_i * (ulong)o + (ulong)oi;
+                int a = -2;
+                if (ai < (ulong)info_len && gi < (ulong)g_len) {
+                    int x = as_type<int>(info[ai]);
+                    if (x == -1 || (x >= 0 && (uint)x < t_out)) {
+                        a = x;
+                    }
+                }
+                tg_a[oi] = a;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint it = lid; it < nt * nw; it += tgs) {
+                uint ti = it / nw;
+                uint wd = it % nw;
+                uint tp = (uint)tp_lo + ti;
+                ulong bi = (ulong)bits_off + ((ulong)n_i * (ulong)blocks + (ulong)(wd / 2u)) * (ulong)wpr + (ulong)(tp / 32u);
+                uint word = 0u;
+                uint wbad = 0u;
+                if (bi >= (ulong)bits_len) {
+                    wbad = 1u;
+                } else if (((bits[bi] >> (tp % 32u)) & 1u) != 0u) {
+                    uint nl = min(RC3B_WORD, o - wd * RC3B_WORD);
+                    for (uint l = 0u; l < nl; ++l) {
+                        int a = tg_a[wd * RC3B_WORD + l];
+                        if (a == -2) {
+                            wbad = 1u;
+                        } else if (a == (int)tp) {
+                            word |= 1u << l;
+                        }
+                    }
+                }
+                tg_m[it] = word;
+                tg_bad[it] = wbad;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
         EbcXAcc acc[RC3B_DX_CPT];
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
             acc[j] = ebc_x_init();
         }
-        for (uint kw = 0u; kw < k; ++kw) {
+        for (uint kw = 0u; active && kw < k; ++kw) {
             long tp = (long)s + (long)pad - (long)kw;
             if (tp < 0 || tp >= (long)t_out) {
                 continue;
@@ -313,50 +384,96 @@ kernel void conv_pool_multi_backward(
             for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
                 dcol[j] = 0.0f;
             }
-            for (uint blk = 0u; blk < blocks; ++blk) {
-                ulong bi = (ulong)bits_off + ((ulong)n_i * (ulong)blocks + (ulong)blk) * (ulong)wpr + (ulong)((uint)tp / 32u);
-                if (bi >= (ulong)bits_len) {
+            if (use_tab) {
+                if (tp < tp_lo || tp > tp_hi) {
                     #pragma clang loop unroll(full)
                     for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
                         bad[j] = true;
                     }
                     continue;
                 }
-                if (((bits[bi] >> ((uint)tp % 32u)) & 1u) == 0u) {
-                    continue;
+                uint ti = (uint)(tp - tp_lo);
+                for (uint wd = 0u; wd < nw; ++wd) {
+                    uint ix = ti * nw + wd;
+                    if (tg_bad[ix] != 0u) {
+                        #pragma clang loop unroll(full)
+                        for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
+                            bad[j] = true;
+                        }
+                    }
+                    uint word = tg_m[ix];
+                    while (word != 0u) {
+                        uint oi = wd * RC3B_WORD + ctz(word);
+                        word &= word - 1u;
+                        ulong gi = (ulong)n_i * (ulong)o + (ulong)oi;
+                        if (gi >= (ulong)g_len) {
+                            #pragma clang loop unroll(full)
+                            for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
+                                bad[j] = true;
+                            }
+                            continue;
+                        }
+                        float gv = g[gi];
+                        ulong wrow = (ulong)oi * ck + (ulong)c0 * (ulong)k + (ulong)kw;
+                        #pragma clang loop unroll(full)
+                        for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
+                            ulong wi = wrow + (ulong)j * (ulong)k;
+                            if (j < nch) {
+                                if (wi >= (ulong)w_len) {
+                                    bad[j] = true;
+                                } else {
+                                    dcol[j] = fma(w[wi], gv, dcol[j]);
+                                }
+                            }
+                        }
+                    }
                 }
-                uint o_lo = blk * RC3B_BLOCK;
-                uint o_hi = min(o, o_lo + RC3B_BLOCK);
-                for (uint oi = o_lo; oi < o_hi; ++oi) {
-                    ulong ai = (ulong)n_i * (ulong)sum_o + (ulong)col_off + (ulong)oi;
-                    ulong gi = (ulong)n_i * (ulong)o + (ulong)oi;
-                    if (ai >= (ulong)info_len || gi >= (ulong)g_len) {
+            } else {
+                for (uint blk = 0u; blk < blocks; ++blk) {
+                    ulong bi = (ulong)bits_off + ((ulong)n_i * (ulong)blocks + (ulong)blk) * (ulong)wpr + (ulong)((uint)tp / 32u);
+                    if (bi >= (ulong)bits_len) {
                         #pragma clang loop unroll(full)
                         for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
                             bad[j] = true;
                         }
                         continue;
                     }
-                    int a = as_type<int>(info[ai]);
-                    if (a != (int)tp) {
-                        if (a < -1 || a >= (int)t_out) {
+                    if (((bits[bi] >> ((uint)tp % 32u)) & 1u) == 0u) {
+                        continue;
+                    }
+                    uint o_lo = blk * RC3B_BLOCK;
+                    uint o_hi = min(o, o_lo + RC3B_BLOCK);
+                    for (uint oi = o_lo; oi < o_hi; ++oi) {
+                        ulong ai = (ulong)n_i * (ulong)sum_o + (ulong)col_off + (ulong)oi;
+                        ulong gi = (ulong)n_i * (ulong)o + (ulong)oi;
+                        if (ai >= (ulong)info_len || gi >= (ulong)g_len) {
                             #pragma clang loop unroll(full)
                             for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
                                 bad[j] = true;
                             }
+                            continue;
                         }
-                        continue;
-                    }
-                    float gv = g[gi];
-                    ulong wrow = (ulong)oi * ck + (ulong)c0 * (ulong)k + (ulong)kw;
-                    #pragma clang loop unroll(full)
-                    for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
-                        ulong wi = wrow + (ulong)j * (ulong)k;
-                        if (j < nch) {
-                            if (wi >= (ulong)w_len) {
-                                bad[j] = true;
-                            } else {
-                                dcol[j] = fma(w[wi], gv, dcol[j]);
+                        int a = as_type<int>(info[ai]);
+                        if (a != (int)tp) {
+                            if (a < -1 || a >= (int)t_out) {
+                                #pragma clang loop unroll(full)
+                                for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
+                                    bad[j] = true;
+                                }
+                            }
+                            continue;
+                        }
+                        float gv = g[gi];
+                        ulong wrow = (ulong)oi * ck + (ulong)c0 * (ulong)k + (ulong)kw;
+                        #pragma clang loop unroll(full)
+                        for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
+                            ulong wi = wrow + (ulong)j * (ulong)k;
+                            if (j < nch) {
+                                if (wi >= (ulong)w_len) {
+                                    bad[j] = true;
+                                } else {
+                                    dcol[j] = fma(w[wi], gv, dcol[j]);
+                                }
                             }
                         }
                     }
