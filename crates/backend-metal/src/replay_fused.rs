@@ -420,6 +420,7 @@ pub(crate) fn embedding_backward_csr_tracked_impl(
     let kernel = context_cache::cached_embedding_backward_csr(&ctx).map_err(launch_err)?;
     let perm = MetalIndexBuffer::new_with_u32(&ctx, csr.perm).map_err(launch_err)?;
     let offsets = MetalIndexBuffer::new_with_u32(&ctx, csr.offsets).map_err(launch_err)?;
+    // 2 個は CSR の perm と offsets。
     crate::replay_encode_runtime::record_small_buffers(2);
     let status = status_arg(&ctx)?;
     let launch = TrackedLaunch {

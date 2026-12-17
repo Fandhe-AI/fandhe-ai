@@ -53,7 +53,9 @@ struct Stats {
 struct RestoreEncode;
 impl Drop for RestoreEncode {
     fn drop(&mut self) {
-        fandhe_ai_backend_metal::__set_replay_encode_lean(true);
+        fandhe_ai_backend_metal::__set_replay_encode_lean(
+            fandhe_ai_backend_metal::replay_encode_runtime::REPLAY_ENCODE_LEAN_DEFAULT,
+        );
     }
 }
 

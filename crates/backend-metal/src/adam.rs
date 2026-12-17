@@ -218,7 +218,8 @@ impl MetalAdam {
             |encoder| {
                 // 削減あり（R4）: 2 個目以降の dispatch は、encoder が保つ pipeline と区間で不変の値を設定し直さない。
                 let lean = crate::replay_encode_runtime::lean();
-                let mut first = true;
+                // 直前に設定した pipeline 系の 4 値（ビット）。一致しない dispatch は全設定へ倒す。
+                let mut last: Option<[u32; 4]> = None;
                 let mut off = 0usize;
                 for (seg, flags) in segments {
                     if seg.numel == 0 {
@@ -232,6 +233,14 @@ impl MetalAdam {
                         use_coupled_wd: flags.use_coupled_wd,
                         ..*base
                     };
+                    let shared = [
+                        p.beta1.to_bits(),
+                        p.beta2.to_bits(),
+                        p.eps.to_bits(),
+                        p.bias_correction2_sqrt.to_bits(),
+                    ];
+                    let full =
+                        crate::replay_encode_runtime::adam_needs_full_setup(lean, last, shared);
                     encode_adam_dispatch(
                         encoder,
                         &self.adam_step_f32,
@@ -242,9 +251,9 @@ impl MetalAdam {
                         seg.numel as u32,
                         off * std::mem::size_of::<f32>(),
                         &p,
-                        first || !lean,
+                        full,
                     );
-                    first = false;
+                    last = Some(shared);
                     off += seg.numel;
                 }
             },

@@ -13,7 +13,7 @@ use fandhe_ai_tensor_core::buffer::DeviceBuffer;
 use fandhe_ai_tensor_core::device::BackendError;
 use fandhe_ai_tensor_core::replay_parts::ConvPoolMultiBackwardArgs;
 
-use crate::buffer::MetalBuffer;
+use crate::buffer::{MetalBuffer, MtlBuffer};
 use crate::context::MetalContext;
 use crate::context_cache;
 use crate::conv_pool_fused_backward::BACKWARD_ENABLED;
@@ -59,6 +59,12 @@ fn out_cap(out: &DeviceBuffer<f32>, what: &str) -> Result<usize, BackendError> {
     Ok(out
         .numel()
         .min(h.buffer.as_ref().map_or(0, MetalBuffer::len)))
+}
+
+/// 1 個のスロットの結線先。
+enum Slot<'a, 'b> {
+    Checked(&'a CheckedBufferArg<'b>),
+    Dummy(&'a MtlBuffer),
 }
 
 /// 3 枝融合逆伝播の本体。
@@ -213,6 +219,19 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
     let by_index = |i: usize| -> Option<&CheckedBufferArg<'_>> {
         bound.iter().position(|&x| x == i).map(|p| &checked[p])
     };
+    // slot 10（書き込み可能）は grad か専用 dummy だけを結線する。どちらも無ければ encode 前に失敗させる。
+    let bindings = (0..=11usize)
+        .map(|idx| match by_index(idx) {
+            Some(a) => Ok(Slot::Checked(a)),
+            None if idx == 10 => grad_dummy.as_deref().map(Slot::Dummy).ok_or_else(|| {
+                BackendError::InvalidArgument(
+                    "conv_pool_multi_backward: writable slot 10 has neither grad nor its own dummy"
+                        .into(),
+                )
+            }),
+            None => Ok(Slot::Dummy(&dummy)),
+        })
+        .collect::<Result<Vec<_>, BackendError>>()?;
     let grid = plan.grid();
 
     ctx.encode_with_status_at(
@@ -222,13 +241,10 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
         (status, 12),
         |encoder, status| {
             encoder.setComputePipelineState(&k.bwd);
-            for idx in 0..=11usize {
-                match by_index(idx) {
-                    Some(a) => set_buffer_arg_at(encoder, a),
-                    None if idx == 10 => {
-                        set_buffer_arg(encoder, grad_dummy.as_deref().unwrap_or(&dummy), idx);
-                    }
-                    None => set_buffer_arg(encoder, &dummy, idx),
+            for (idx, slot) in bindings.iter().enumerate() {
+                match slot {
+                    Slot::Checked(a) => set_buffer_arg_at(encoder, a),
+                    Slot::Dummy(d) => set_buffer_arg(encoder, d, idx),
                 }
             }
             status.bind(encoder);

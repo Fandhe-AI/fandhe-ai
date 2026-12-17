@@ -54,6 +54,13 @@ pub fn record_adam_encoder_calls(n: u64) {
     ADAM_ENCODER_CALLS.fetch_add(n, Ordering::Relaxed);
 }
 
+/// 区間版 AdamW の dispatch が pipeline と `beta1`・`beta2`・`eps`・`bias_correction2_sqrt` を設定し直す要否。
+///
+/// 削減なし、直前の dispatch が無い、または直前の 4 値（ビット）と異なるときは真（全設定へ倒す）。
+pub fn adam_needs_full_setup(lean: bool, last: Option<[u32; 4]>, now: [u32; 4]) -> bool {
+    !lean || last != Some(now)
+}
+
 /// 現在のカウンタ値。
 pub fn snapshot() -> ReplayEncodeCounters {
     ReplayEncodeCounters {
@@ -107,6 +114,19 @@ impl<V: Clone> BoundedContentTable<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adam_full_setup_unless_lean_and_bitwise_equal() {
+        let a = [1, 2, 3, 4];
+        assert!(adam_needs_full_setup(true, None, a));
+        assert!(!adam_needs_full_setup(true, Some(a), a));
+        assert!(adam_needs_full_setup(false, Some(a), a));
+        for i in 0..4 {
+            let mut b = a;
+            b[i] ^= 1;
+            assert!(adam_needs_full_setup(true, Some(a), b));
+        }
+    }
 
     #[test]
     fn table_hits_same_content_and_misses_other_content() {
