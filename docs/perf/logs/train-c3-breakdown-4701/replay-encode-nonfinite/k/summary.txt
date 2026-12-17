@@ -1,0 +1,8 @@
+verify-replay-base-legacy-host rc=0 pass=true
+verify-replay-base-legacy-gpu rc=0 pass=true
+verify-replay-base-lean-host rc=0 pass=true
+verify-replay-base-lean-gpu rc=0 pass=true
+verify-replay-stamp-legacy-host rc=0 pass=true
+verify-replay-stamp-legacy-gpu rc=0 pass=true
+verify-replay-stamp-lean-host rc=0 pass=true
+verify-replay-stamp-lean-gpu rc=0 pass=true

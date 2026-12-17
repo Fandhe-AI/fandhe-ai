@@ -1,0 +1,83 @@
+段 2a の再生（記録と再生。Metal・下ろし方 B）で、encode の削減（#5254。`--replay-encode lean|legacy`）と GPU 側の非有限検査（#5256。`--replay-nonfinite host|gpu`）を、2×2 の 4 腕として同じ回・同じバイナリで Mac mini で測る手順と判定規則（イシュー #5235・#5238）。型は ../replay-2a-gap/PROCEDURE.txt（#5228）と ../replay-2a-b-fixed/PROCEDURE.txt（#5222。判定規則）。計測前に固定してコミットする。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（判定値が変わらないことを示す）だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§40）に記録する。
+試作・診断の値（#5254・#5256 の PR で見た値、設計記録 docs/metal-replay-encode-reduction-design.md・docs/metal-replay-nonfinite-gpu-check-design.md の見込みと基準値〔cand_enc 73.7 µs など〕、§39 の値、下の動作確認の値）は baseline にも目標にもしない。比べるのは、この回に同じバイナリで測った 4 腕だけ。
+設計記録 docs/metal-replay-encode-reduction-design.md §6 の判定閾値の案（cand_enc −10 µs 以上・step +0.5% 以内）は承認されていない（同 §7 の 3）。本手順はその案を判定に使わない。判定はイシューの受け入れ条件どおり step 時間の Δ と S_pair だけで行い、cand_enc は記述として載せる。R1〜R4 の 1 個あたりの単価（設計 §6）は、R ごとのスイッチが無いため測らない。#5246・#5247（準備の前倒し）の後の測り直しも範囲外。
+本体の crates/・scripts/・公開面・依存・許容誤差は変えない。fandhe-edge-model には書かない。採否（既定を GPU 検査にするか等）は所有者が決める。
+
+版: main の `ba13c1128`（#5256 のマージ後。#5254 を含む）。測定器は同じ版の crates/facade/examples/c3_train_breakdown.rs。測定の途中で main が進んでも、測る版は変えない。
+- base.bin: パッチなし。
+- stamp.bin: 同じ版の写しに、Mac 上でだけ stamps.patch（同じディレクトリ。crates/autodiff/src/replay/run.rs のみ）を当てたもの。ReplayRunner::step・run の境界 18 点（下の S0〜S17）で `Instant` を読み、1 step 完了（Applied）ごとに環境変数 C3_5235_STAMPS の指すファイルへ 1 行（通し番号と 18 個の ns）を書く。計算・待ちの回数・値は変えない（4 の loss_first の一致と、先行確認の --verify-replay で確かめる）。環境変数が無ければ書かない。リポジトリの crates/ は変えない。
+- 4 腕（encode-nonfinite）: legacy-host（#5254 より前の相当）・lean-host（今の既定）・lean-gpu・legacy-gpu（交互作用を見るため）。全 run で `--replay on --replay-lowering b --replay-encode <lean|legacy> --replay-nonfinite <host|gpu>` を明示する（測定器の --replay-lowering の既定は a のため、b を必ず渡す。既定値の腕でもフラグを渡す）。
+- 計時の境界（stamps.patch の番号。#5228 の S0〜S15 と同じ位置に、2 点を足した）:
+  S0 step の入口／S1 begin 後／S2 AdamW 準備・dropout マスク後／S3 入力のアップロード後（gpu はフラグの 0 書きの後）／S16 encode_cb1 の後（gpu の待ち 1 側検査部品の encode の前）／S4 cb1 の encode の終わり（待ち 1 に入る直前）／S5 待ち 1 の復帰／S6 host_phase の読み出し後／S7 pooled の検査（gpu はフラグの判定）・CE・勾配の後／S8 host_phase の終わり／S9 cb2 の逆伝播の encode 後／S17 encode_update の後（gpu の待ち 2 側検査部品の encode の前）／S10 cb2 の encode の終わり（待ち 2 に入る直前）／S11 待ち 2 の復帰／S12 待ち 2 後の読み出し後（host は params・m・v・上流勾配、gpu はフラグ 1 語）／S13 待ち 2 後の検査の終わり／S14 commit_adamw 後／S15 run の戻り後。
+
+機体・条件: Apple M4（Mac mini）・T=135・batch 64・層 0・マスク add・--fused-pool public・release。M5・M4 Max・CUDA・CPU・eager・MLX・下ろし方 A は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。caffeinate は使わない。
+全体を UTC の同じ 1 暦日に、hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5235`、trap で解放）を 1 回取って測る。UTC の暦日が変わったら中断する。駆動は同じディレクトリの driver.sh（nohup で Mac 上で流し、ssh は監視だけ）。hw-lock をほかの owner が持っていれば待つ（消さない。最大 60 分）。終了時は自分の owner のときだけ解放する。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。上限 30 分。pgrep -f は使わない）、前後に ps ゲート 2 本（リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。trace の run は rec.sh が内部でも前者を通す。sha256 は bin-sha256.txt。
+
+動作確認（値は使わない・規則に影響しない）: 手順を固める前に、Mac（hw-lock を owner `claude-5235-shake` で取って実施。解放済み）で次を 1 回ずつ流した。
+- main ba13c1128 を git archive で Mac へ展開して base・stamp の 2 本を作り、4 腕の plain（60 step）・stamp（60 step）と、trace（rec.sh。40 step・warmup 10）を base で 4 腕・stamp で 2 腕。
+- 4 腕とも jsonl の hard 条件（下の 4）が成立し、loss_first は 4 腕で同じ。表示は legacy の腕だけ `"replay_encode":"legacy"`、gpu の腕だけ `"replay_nonfinite":"gpu"`、全腕に `"replay_lowering":"b"`。
+- trace は 4 腕とも cb が 1 run 113 個で、cb1 のラベル embed_conv_pool_multi_forward・cb2 のラベル gemm_weight_and_bias_grad、cb あたり encoder 1・GPU 行 1（gpu の検査部品は同じ encoder の中に積まれる）。
+- stamps.tsv の行数は trace なし 69・trace あり 49。境界の順序（S0≤S1≤S2≤S3≤S16≤S4≤…≤S9≤S17≤S10≤…≤S15）が全行で成立。aggregate_5235.py の trace_run・host_values がこのデータで通る。
+
+1. 区間の定義（µs）
+- trace（tstamp の run。末尾の 40 組の cb1・cb2。最後の gemm_weight_and_bias_grad のラベルの cb を終わりとする）:
+  G1・G2: cb1・cb2 の GPU 時間。G = G1 + G2（GPU 稼働）。gap1 = cb2 の GPU 開始 − cb1 の GPU 終了。gap0 = 次 step の cb1 の GPU 開始 − cb2 の GPU 終了（39 個）。gap = gap0 + gap1（GPU の空き）。P = 次 step の cb1 の GPU 開始 − cb1 の GPU 開始。
+  enc1・enc2: cb1・cb2 の encoder 時間（metal-application-encoders-list の duration。ホストが encoder を作ってから閉じるまで）。enc = enc1 + enc2（trace で見た encode の区間）。
+  粗い内訳: c1_notify（cb1 の GPU 終了 → 完了通知）・c1_host（完了通知 → cb2 の encoder 作成。ホスト処理）・c1_start（cb2 の encoder 終了 → GPU 開始）、gap0 側も同じく c0_notify・c0_host・c0_start。gap1 = c1_notify + c1_host + enc2 + c1_start（恒等式）、gap0 も同様。待ち 2 側の検査（host）は c0_host に入る。
+- ホスト（stamp・tstamp の run。stamps.tsv の末尾 steps 行）: 隣り合う境界の差（aggregate_5235.py の HOST）と合計。
+  cand_enc = (S4−S3) + (S10−S8)（#5233 §6 と同じ定義の encode の区間。gpu では検査部品の encode を含む）。検査部品の encode は S4−S16・S10−S17。
+  chk_w2 = S13−S11（待ち 2 後の読み出し＋検査）。chk_all = (S7−S5) + (S13−S11)（検査に関わる区間。S6→S7 は CE を含む）。
+  wall = S15 − 前 step の S15。host_total = wall − (S5−S4) − (S11−S10)。合計は step ごとに和を取ってから中央値にする。
+- run の値 = step の中央値（trace なし 60 step、trace 40 step）。表の値 = 有効な run の中央値と min–max。
+
+2. 手順（1 round = 12 run。奇数 round はこの順、偶数 round は逆順。5 round）
+- 順: plain-legacy-host・plain-lean-host・plain-lean-gpu・plain-legacy-gpu・stamp-（同じ 4 腕の順）・tstamp-（同じ 4 腕の順）。
+- plain-<腕>: base.bin・trace なし。`--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --replay on --replay-lowering b --replay-encode <e> --replay-nonfinite <n> --out steps/r<round>-plain-<腕>.jsonl`。判定に使う。
+- stamp-<腕>: stamp.bin・trace なし。同じ指定で C3_5235_STAMPS=steps/r<round>-stamp-<腕>.stamps.tsv。ホストの区間に使う。
+- tstamp-<腕>: stamp.bin・Metal System Trace（rec.sh。Thread Activity なし・warmup 10・計測 40 step・public・add・C3_EXTRA_TABLES=metal-application-encoders-list。C3_5235_STAMPS を --env で渡す）。trace/tstamp-<腕>-r<round>/。GPU 稼働・空き・encoder 時間に使う。
+- パッチなしの trace（#5228 の tbase）は取らない（UTC の 1 暦日に収めるため）。trace とパッチの影響は 4 の比で書く。
+- rec.sh は scripts/bench/framework-compare/run_gpu_trace_c3_4972.sh に rec.sh.patch（同じディレクトリ。#5228 の rec.sh.patch に --replay-encode・--replay-nonfinite の受け渡しを足し、環境変数名を C3_5235_STAMPS にしたもの）を当てたもの。
+- 各 trace の run は aggregate_5235.py `extract` で cbg.tsv.gz（cb ごとの 1 行）にし、xml は消す。.trace の原本は rec.sh が消す。
+- 先行確認: base・stamp × 4 腕の `--verify-replay 60`（metal・b）が rc=0・"pass":true。1 本でも不成立なら計測しない。
+- 集計は aggregate_5235.py `aggregate <このディレクトリ>`（標準ライブラリのみ・`python3 -I`）。値は丸め前の µs で判定し、表示だけ丸める。
+
+3. 判定（plain の step_us_median。round ごとの値の中央値 med と min–max。閾値は置かない）
+- Δ = med(左の腕) − med(右の腕)（正なら右の腕が短い）。S_pair = max(左の腕の round の最大−最小, 右の腕の同じ値)。
+  短縮 = Δ > S_pair、悪化 = Δ < −S_pair、差なし = どちらでもない、判定不能 = 有効な round が 3 未満または hard 条件の不成立。
+- #5235 主判定: legacy-host − lean-host（encode の削減。検査はホスト＝今の既定どうし）。副: legacy-gpu − lean-gpu。
+- #5238 主判定: lean-host − lean-gpu（非有限検査。encode は削減あり＝今の既定どうし）。副: legacy-host − legacy-gpu。
+- 記録だけ（判定ではない）: 交互作用 (legacy-host − lean-host) − (legacy-gpu − lean-gpu)、両方 legacy-host − lean-gpu。
+- trace とホストの区間（G・gap・enc・cand_enc・chk_w2 など）は、同じ対の中央値の差を記述として書く（判定には使わない）。
+
+4. hard 条件・有効条件
+- 全 run: jsonl の all_finite=true・pad_row_zero=true・steps（trace なし 60、trace 40）・replay="on"・replay_applied_steps=steps・replay_eager_steps=0・replay_waits_per_step_min=max=2・replay_batches_per_step_min=max=2・replay_steps_diverged=0・replay_shadows_mismatched=0・replay_fallbacks が `{"state_not_imported":1}` だけ・`"replay_lowering":"b"` がある・`"replay_encode":"legacy"` は legacy の腕だけにある・`"replay_nonfinite":"gpu"` は gpu の腕だけにある。
+- 同じ round の全 run（plain・stamp・tstamp の 4 腕）で loss_first が一致（相対 1e-3 未満 または 絶対 1e-5 未満）。
+- stamp の run の stamps.tsv: 行数が trace なし 69・trace あり 49、境界の順序が全 step で成立。
+- trace の run: 末尾から数えた 40 組の cb で、cb1 のラベル embed_conv_pool_multi_forward・cb2 のラベル gemm_weight_and_bias_grad、cb あたりの encoder 行・GPU 行が 1。区間（gap1・gap0 と粗い内訳）が −2 µs より小さい step は対象外とし、残る step が 36 以上。周期 P の中央値と jsonl の step_us_median の差が 5% 以内。
+- 有効な run が 3 未満の腕・区間は「不成立」と書き、差へも伝播させる。
+- 影響の記録: stamp と plain、tstamp と plain の step_us_median の中央値の比を腕ごとに書く（5% を超えたら、ホストの区間はパッチ入り・trace 下の値であることを強調して書く）。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（最大 40 分）。事後ゲートが発火した run は値を捨てて取り直す（同じ run を最大 3 回。捨てた値は steps/discarded-*、trace/ 外の trace-discarded/）。計測後に aggregate_5235.py で無効と判った run は、同じ UTC 暦日のうちに driver.sh `<sha> retake <round> <run>` で取り直す（同じ手順。元は discarded へ）。取り直しても成立しない腕・区間は「不成立」と書き、推定値・合成値で穴を埋めない。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・UTC の暦日をまたぐ場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。`pgrep -f` の待機ループは使わない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/<名前>・IPv4 アドレスを伏せ、grep で 0 件を確かめる（stamps.tsv・cbg.tsv.gz は数値とラベルだけ。.gz は gzip -dc で中身も確かめる）。.trace の原本・未匿名の export・ps ゲートのログ・stdout は commit しない。
+commit するもの: steps/*.jsonl・steps/*.stamps.tsv、driver.log、bin-sha256.txt、k/ の summary・verify-replay の jsonl、trace/<run>/example.jsonl・cbg.tsv.gz・stamps.tsv、集計の出力（aggregate.txt）。commit しないもの: .trace の原本・xml・ビルドログ・ゲートのログ・stdout・rec.log・record.log・env_info.txt。
+
+制約（計測前に分かっているもの）:
+- 測るのは Apple M4・1 台・1 日・5 round。
+- スイッチは R1〜R4 をまとめて切り替えるので、削減の効果は 4 案の合計だけが分かる。
+- ホストの区間はパッチ入りの値で、stamp の書き込み（S15 の後の write 1 回）が S15 → 次の S0 に入る。
+- trace の下では step が伸びる。GPU 稼働・空きは trace 下の値で、plain の step 時間とは別に書く。
+- 設計記録の見込み（encode の削減 約 10〜31 µs、GPU 検査の上限 約 50〜62 µs）は S_pair（§38 では約 38〜44 µs）と同程度か小さい。「差なし」も正当な結果として記録する。
+
+実施記録（測定後に追記する）:
+- 版: main の ba13c1128。バイナリ・パッチ・rec.sh・ps ゲート・駆動・集計の sha256 は bin-sha256.txt（stamps.patch・rec.sh.patch・aggregate_5235.py・driver.sh は計測前のコミット 7bd70be6a のものと一致）。base と stamp は同じ展開から作り（stamp は写しにパッチを当て、別の target で build）、リポジトリの crates/ は変えていない。
+- 機体・日時: Mac mini（Apple M4）、2026-12-17 UTC 19:08Z（lock 取得）〜21:03Z（全体）、取り直しは 21:32Z〜21:41Z。hw-lock（owner claude-5235）を全体で 1 回、取り直しごとに 1 回取得し、自分の owner のときだけ解放した。全体の終了直後に別の作業（owner claude-i5247）が lock を取り、取り直しはその解放を待った。
+- 先行確認: base・stamp × 4 腕の `--verify-replay 60`（metal・b）は 8 本とも rc=0・pass:true（k/）。
+- hard 条件: aggregate.txt の section 1 は「なし」。loss_first は同じ round の 12 run で一致。stamp の行数（69／49）と境界の順序は全 run で成立。
+- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した run: 6 回（round 1 の tstamp-lean-host・tstamp-lean-gpu・tstamp-legacy-gpu、round 3 の tstamp-lean-host・tstamp-lean-gpu〔2 回〕）。うち 4 回は記録が残り trace-discarded/*-0 に置いた（残り 2 回は記録の前に rec.sh の内部ゲートで止まり、データが無い）。事前ゲートの発火: 7 回。どれも別ジョブ（node・Google Chrome のレンダラ）で、静まるまで待って流した。ほかのジョブは止めていない。
+- 計測後に aggregate_5235.py で無効と判った trace: 3 本（tstamp-legacy-gpu round 2・tstamp-lean-host round 3・round 4。有効条件「cb あたりの encoder・GPU 行が 1」の不成立＝GPU 行が割れた cb）。driver.sh `retake` で同じ UTC 暦日のうちに取り直した（tstamp-legacy-gpu round 2 は 1 回目の取り直しも不成立で、2 回目に成立。最初の run は手で -posthoc1 に名前を変えてから 2 回目を流した）。元は trace-discarded/。
+- 判定規則・集計は上の本文と計測前のコミットから変えていない。結果と表は docs/perf/train-c3-step-breakdown.md §40。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・/Users/ で始まるパス・IPv4 を grep した結果は、上の匿名化規則の文面を除き 0 件（cbg.tsv.gz の中身も gzip -dc で同じ検索をして 0 件）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt は commit していない。
+- 後片付け: Mac mini の作業ディレクトリ（~/c3-5235）を削除し、hw-lock は自分の owner のときだけ解放済み、自分のプロセスは残っていないことを確認した。
