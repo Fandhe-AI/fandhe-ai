@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use fandhe_ai_tensor_core::buffer::{BufferHandle, MemoryOps};
 use fandhe_ai_tensor_core::conv_pool_ref::sparse_backward_ref;
+use fandhe_ai_tensor_core::replay_parts::{NONFINITE_RAN_BIT, NonFiniteRange};
 use fandhe_ai_tensor_core::replay_ref::{
     concat_dropout_ref, split_dropout_backward_ref, transpose_copy_ref,
 };
@@ -18,8 +19,8 @@ use fandhe_ai_tensor_core::{
 
 use super::lower::try_build_plan;
 use super::run::{
-    DivergePoint, MaskInput, PostUpdate, ReplayRunner, ReplayStepError, StepInput, StepOutcome,
-    ZeroRows,
+    DivergePoint, MaskInput, NonFiniteMode, PostUpdate, ReplayRunner, ReplayStepError, StepInput,
+    StepOutcome, ZeroRows,
 };
 use super::state::{ParamLayout, PlanBuffers, ResidentState};
 use super::tests::{Cfg, Spec, adamw, build, tape_of};
@@ -120,6 +121,10 @@ pub(super) struct ReplayTestOps {
     fail: Cell<Option<(&'static str, usize, Kind)>>,
     inject: Cell<Option<Inject>>,
     fail_sync_at: Cell<Option<usize>>,
+    /// 検査部品を未対応にする（空の呼び出しを含む）。
+    nonfinite_unsupported: Cell<bool>,
+    /// この語への検査を何も書かずに飛ばす（部品が走らなかった step の再現）。
+    nonfinite_skip: Cell<Option<usize>>,
 }
 
 impl ReplayTestOps {
@@ -132,6 +137,8 @@ impl ReplayTestOps {
             fail: Cell::new(None),
             inject: Cell::new(None),
             fail_sync_at: Cell::new(None),
+            nonfinite_unsupported: Cell::new(false),
+            nonfinite_skip: Cell::new(None),
         }
     }
 
@@ -553,6 +560,36 @@ impl BackendOps for ReplayTestOps {
         self.leave(tf, token);
         Ok(())
     }
+    fn nonfinite_flags_or_tracked(
+        &self,
+        ranges: &[NonFiniteRange<'_>],
+        flags: &mut DeviceBuffer<f32>,
+        word: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        if self.nonfinite_unsupported.get() {
+            return unsupported();
+        }
+        if ranges.iter().all(|r| r.src.numel() == 0) {
+            return Ok(());
+        }
+        let tf = self.enter("nonfinite")?;
+        if self.nonfinite_skip.get() != Some(word) {
+            let mut bits = 0u32;
+            for r in ranges {
+                if slice(&r.src)?.iter().any(|v| !v.is_finite()) {
+                    bits |= r.bits;
+                }
+            }
+            let cur = data(flags)?
+                .get(word)
+                .ok_or_else(|| invalid("flag word"))?
+                .to_bits();
+            data_mut(flags)?[word] = f32::from_bits(cur | bits | NONFINITE_RAN_BIT);
+        }
+        self.leave(tf, token);
+        Ok(())
+    }
     fn gemm(&self, _: &Tensor<f32>, _: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
         unsupported()
     }
@@ -615,6 +652,20 @@ struct Fixture {
 }
 
 fn fixture(bias_correction: bool, post: PostUpdate) -> Fixture {
+    try_fixture(bias_correction, post, NonFiniteMode::Host, |_| {}).expect("fixture")
+}
+
+fn gpu_fixture(bias_correction: bool, post: PostUpdate) -> Fixture {
+    try_fixture(bias_correction, post, NonFiniteMode::Gpu, |_| {}).expect("gpu fixture")
+}
+
+/// `prep` は runner の構築より前に合成バックエンドを調整する。
+fn try_fixture(
+    bias_correction: bool,
+    post: PostUpdate,
+    mode: NonFiniteMode,
+    prep: impl FnOnce(&ReplayTestOps),
+) -> Result<Fixture, crate::AutodiffError> {
     let c = Cfg::default();
     let tape = tape_of(c.mode);
     let (params, loss) = build(&tape, &c);
@@ -641,6 +692,7 @@ fn fixture(bias_correction: bool, post: PostUpdate) -> Fixture {
         .collect();
     let targets: Vec<i32> = (0..c.b).map(|i| (i % c.classes) as i32).collect();
     let ops = ReplayTestOps::new();
+    prep(&ops);
     let shapes: Vec<Vec<usize>> = plan.params.iter().map(|p| p.shape.clone()).collect();
     let mut state = ResidentState::new(
         &ops,
@@ -651,8 +703,8 @@ fn fixture(bias_correction: bool, post: PostUpdate) -> Fixture {
     let opt = adamw(bias_correction, 1e-2, 0.01);
     state.import_from_host(&ops, &opt, &host_params).unwrap();
     let bufs = PlanBuffers::alloc(&ops, &plan, &state).unwrap();
-    let runner = ReplayRunner::new(&ops, plan, bufs, &state, post).unwrap();
-    Fixture {
+    let runner = ReplayRunner::new_with_mode(&ops, plan, bufs, &state, post, mode)?;
+    Ok(Fixture {
         ops,
         state,
         runner,
@@ -661,7 +713,7 @@ fn fixture(bias_correction: bool, post: PostUpdate) -> Fixture {
         masks,
         targets: Tensor::new(targets, &[c.b]).unwrap(),
         shapes,
-    }
+    })
 }
 
 impl Fixture {
@@ -747,13 +799,18 @@ fn each_step_waits_exactly_twice() {
 
 #[test]
 fn non_finite_values_diverge_and_restore_the_state() {
-    for (inject, at, waits) in [
-        (Inject::Pooled, DivergePoint::AfterWait1Pooled, 1),
-        (Inject::Upstream, DivergePoint::AfterWait2Upstream, 3),
-        (Inject::Params, DivergePoint::AfterWait2Params, 3),
-        (Inject::Moments, DivergePoint::AfterWait2Moments, 3),
-    ] {
-        let mut f = fixture(true, PostUpdate::default());
+    for (mode, inject, at, waits) in [NonFiniteMode::Host, NonFiniteMode::Gpu]
+        .into_iter()
+        .flat_map(|m| {
+            [
+                (m, Inject::Pooled, DivergePoint::AfterWait1Pooled, 1),
+                (m, Inject::Upstream, DivergePoint::AfterWait2Upstream, 3),
+                (m, Inject::Params, DivergePoint::AfterWait2Params, 3),
+                (m, Inject::Moments, DivergePoint::AfterWait2Moments, 3),
+            ]
+        })
+    {
+        let mut f = try_fixture(true, PostUpdate::default(), mode, |_| {}).unwrap();
         applied(f.step());
         let before = f.snapshot().unwrap();
         f.ops.inject.set(Some(inject));
@@ -761,9 +818,13 @@ fn non_finite_values_diverge_and_restore_the_state() {
             Ok(StepOutcome::Diverged { at: got }) => assert_eq!(got, at),
             other => panic!("expected Diverged, got {other:?}"),
         }
-        assert_eq!(f.runner.counters().waits_last_step, waits);
+        assert_eq!(
+            f.runner.counters().waits_last_step,
+            waits,
+            "{mode:?} {at:?}"
+        );
         assert_eq!(f.runner.counters().steps_diverged, 1);
-        assert_eq!(f.snapshot().unwrap(), before, "{at:?}");
+        assert_eq!(f.snapshot().unwrap(), before, "{mode:?} {at:?}");
         assert!(!f.runner.is_poisoned() && !f.state.is_poisoned());
         applied(f.step());
         assert_eq!(f.state.scalars().step_count, 2);
@@ -970,4 +1031,140 @@ fn parts_and_batches_counters_match_the_encoded_work() {
     assert_eq!(c.parts_last_step, f.ops.part_calls() - before);
     assert_eq!((c.batches_last_step, c.waits_last_step), (2, 2));
     assert_eq!(c.shadow_runs, 0);
+}
+
+fn calls_named(f: &Fixture, name: &str) -> usize {
+    f.ops.calls.borrow().iter().filter(|&&n| n == name).count()
+}
+
+#[test]
+fn host_mode_never_calls_the_check_part_or_allocates_flags() {
+    let mut f = fixture(true, PostUpdate::default());
+    applied(f.step());
+    assert_eq!(f.runner.nonfinite_mode(), NonFiniteMode::Host);
+    assert_eq!(calls_named(&f, "nonfinite"), 0);
+    // 既定の検査は構築時に部品へ触れない（未対応のバックエンドでも構築できる）。
+    assert!(
+        try_fixture(true, PostUpdate::default(), NonFiniteMode::Host, |o| {
+            o.nonfinite_unsupported.set(true)
+        })
+        .is_ok()
+    );
+}
+
+#[test]
+fn gpu_mode_waits_twice_and_places_each_check_after_the_last_writer() {
+    let post = PostUpdate {
+        zero_rows: vec![ZeroRows {
+            param: 0,
+            rows: 0..1,
+        }],
+    };
+    let mut f = gpu_fixture(true, post);
+    for _ in 0..3 {
+        let (s0, i0) = (f.ops.sync_calls.get(), f.ops.implicit_waits.get());
+        let before = f.ops.part_calls();
+        let n0 = calls_named(&f, "nonfinite");
+        applied(f.step());
+        let c = f.runner.counters();
+        assert_eq!((c.waits_last_step, c.batches_last_step), (2, 2));
+        assert_eq!(f.ops.sync_calls.get() - s0, 2);
+        assert_eq!(f.ops.implicit_waits.get(), i0, "no implicit waits");
+        assert_eq!(c.parts_last_step, f.ops.part_calls() - before);
+        assert_eq!(calls_named(&f, "nonfinite") - n0, 2);
+        // cb2 の検査は fill_rows の後（最後の書き手の後）。
+        let calls = f.ops.calls.borrow();
+        assert_eq!(&calls[calls.len() - 2..], ["fill_rows", "nonfinite"]);
+    }
+    assert_eq!(f.state.scalars().step_count, 3);
+}
+
+#[test]
+fn gpu_mode_without_the_part_fails_closed_instead_of_checking_on_the_host() {
+    // 構築できない（計画は作られず、ホスト検査の再生にもならない）。
+    let r = try_fixture(true, PostUpdate::default(), NonFiniteMode::Gpu, |o| {
+        o.nonfinite_unsupported.set(true)
+    });
+    assert!(r.is_err());
+
+    // 構築後に部品が使えなくなったら、cb1 の最後で Poisoned（計画のみ）。
+    let mut f = gpu_fixture(true, PostUpdate::default());
+    f.ops.nonfinite_unsupported.set(true);
+    assert!(matches!(f.step(), Err(ReplayStepError::Poisoned(_))));
+    assert!(f.runner.is_poisoned() && !f.state.is_poisoned());
+}
+
+#[test]
+fn gpu_mode_never_reads_a_step_as_finite_when_the_check_did_not_run() {
+    // 待ち 1 側だけ飛ばす: 待ち 1 の直後に Poisoned（cb2 は積まない）。
+    let mut f = gpu_fixture(true, PostUpdate::default());
+    f.ops.nonfinite_skip.set(Some(0));
+    assert!(matches!(f.step(), Err(ReplayStepError::Poisoned(_))));
+    assert!(f.runner.is_poisoned() && !f.state.is_poisoned());
+    assert_eq!(f.runner.counters().waits_last_step, 1);
+
+    // cb1 側だけ走り cb2 側を飛ばす: 語ごとに「走った」ビットを持つので隠れない。状態も poison。
+    let mut f = gpu_fixture(true, PostUpdate::default());
+    f.ops.nonfinite_skip.set(Some(1));
+    assert!(matches!(f.step(), Err(ReplayStepError::Poisoned(_))));
+    assert!(f.runner.is_poisoned() && f.state.is_poisoned());
+    assert!(f.snapshot().is_err());
+}
+
+#[test]
+fn gpu_mode_check_failures_are_poisoned_like_other_parts() {
+    // cb1 の検査の積み込みが失敗: 計画のみ。
+    let mut f = gpu_fixture(true, PostUpdate::default());
+    f.ops.fail.set(Some(("nonfinite", 1, Kind::Err)));
+    assert!(matches!(f.step(), Err(ReplayStepError::Poisoned(_))));
+    assert!(f.runner.is_poisoned() && !f.state.is_poisoned());
+    // cb2 の検査の積み込みが失敗: AdamW の後なので状態も poison。
+    let mut f = gpu_fixture(true, PostUpdate::default());
+    f.ops.fail.set(Some(("nonfinite", 2, Kind::Err)));
+    assert!(matches!(f.step(), Err(ReplayStepError::Poisoned(_))));
+    assert!(f.runner.is_poisoned() && f.state.is_poisoned());
+    // 実行後にトークンへ失敗が載る場合は、待ちで回収して Poisoned。
+    let mut f = gpu_fixture(true, PostUpdate::default());
+    f.ops.fail.set(Some(("nonfinite", 1, Kind::Token)));
+    assert!(matches!(f.step(), Err(ReplayStepError::Poisoned(_))));
+}
+
+#[test]
+fn gpu_mode_flags_are_reset_every_step() {
+    // 待ち 2 側で Diverged した次の step が、古いビットで誤検出されない。
+    let mut f = gpu_fixture(true, PostUpdate::default());
+    f.ops.inject.set(Some(Inject::Params));
+    assert!(matches!(
+        f.step(),
+        Ok(StepOutcome::Diverged {
+            at: DivergePoint::AfterWait2Params
+        })
+    ));
+    applied(f.step());
+    applied(f.step());
+    // 待ち 1 側で Diverged した次の step（cb2 を積んでいないので語 1 は古いまま）も同様。
+    f.ops.inject.set(Some(Inject::Pooled));
+    assert!(matches!(
+        f.step(),
+        Ok(StepOutcome::Diverged {
+            at: DivergePoint::AfterWait1Pooled
+        })
+    ));
+    applied(f.step());
+}
+
+#[test]
+fn flag_words_are_validated_before_the_categories_are_read() {
+    use super::run::read_flag_word as read;
+    let t = |bits: u32| Tensor::new(vec![f32::from_bits(bits), 0.0], &[2]).unwrap();
+    // 走った印が無ければ、カテゴリが立っていなくても Err。
+    assert!(read(&t(0), (0, 7), true).is_err());
+    assert!(read(&t(0), (1, 7), true).is_err());
+    // 対象の無い側は印を要求せず有限として扱う。
+    assert_eq!(read(&t(0), (0, 7), false).unwrap(), 0);
+    // 既知のカテゴリだけを返し、未知のビットは Err。
+    assert_eq!(read(&t(NONFINITE_RAN_BIT | 5), (0, 7), true).unwrap(), 5);
+    assert!(read(&t(NONFINITE_RAN_BIT | 8), (0, 7), true).is_err());
+    // 語が足りなければ Err。
+    assert!(read(&t(NONFINITE_RAN_BIT), (2, 7), true).is_err());
 }

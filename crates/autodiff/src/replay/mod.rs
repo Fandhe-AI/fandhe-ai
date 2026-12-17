@@ -13,6 +13,7 @@ pub(crate) mod diag;
 mod diag_tests;
 mod key;
 mod lower;
+pub(crate) mod nonfinite_switch;
 mod run;
 #[cfg(test)]
 mod run_tests;

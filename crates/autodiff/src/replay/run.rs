@@ -10,13 +10,15 @@
 //! - 非有限は `Diverged`（params・m・v・スカラーを step 前へ戻す。密な VJP への切替は再生に無い）。
 //! - `commit_adamw` は、待ち・失敗トークン・非有限の検査がすべて通った後にだけ呼ぶ。
 //! - dropout マスクはグローバル RNG から引く。`Diverged` や、マスク生成後の失敗でも消費は戻らない。
+//! - 非有限の検査は [`NonFiniteMode`] で置き場を選ぶ（構築時に確定）。`Gpu` は検査部品がフラグへ立てた
+//!   ビットを読む。部品が `Unsupported`・失敗・「走った」ビット欠落ならホスト検査へ戻らず `Err` にする。
 
 use std::ops::Range;
 
 use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolNeed, PAD_FILL};
 use fandhe_ai_tensor_core::replay_parts::{
     ConvPoolBranchBackwardArgs, ConvPoolBranchDeviceArgs, ConvPoolMultiBackwardArgs,
-    EmbedConvPoolMultiForwardArgs,
+    EmbedConvPoolMultiForwardArgs, NONFINITE_RAN_BIT, NonFiniteRange,
 };
 use fandhe_ai_tensor_core::replay_ref::{DxHitsBuf, dx_hits_from_arg};
 use fandhe_ai_tensor_core::{
@@ -48,6 +50,58 @@ fn mul(a: usize, b: usize) -> Result<usize, AutodiffError> {
 
 fn all_finite(v: &[f32]) -> bool {
     v.iter().fold(true, |ok, x| ok & x.is_finite())
+}
+
+/// 非有限の検査の置き場。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NonFiniteMode {
+    /// 待ちの後に値をホストへ読み出して調べる（既定）。
+    Host,
+    /// 検査部品（`BackendOps::nonfinite_flags_or_tracked`）が cb の最後で調べ、ホストはフラグだけを読む。
+    Gpu,
+}
+
+impl NonFiniteMode {
+    /// 診断用の処理全体の切り替え（[`super::nonfinite_switch`]）から決める。
+    pub(crate) fn from_switch() -> Self {
+        if super::nonfinite_switch::gpu() {
+            Self::Gpu
+        } else {
+            Self::Host
+        }
+    }
+}
+
+/// フラグの語 0（待ち 1 側）とそのカテゴリ。
+const WORD_WAIT1: usize = 0;
+const BIT_POOLED: u32 = 1;
+/// フラグの語 1（待ち 2 側）とそのカテゴリ。
+const WORD_WAIT2: usize = 1;
+const BIT_UPSTREAM: u32 = 1;
+const BIT_PARAMS: u32 = 2;
+const BIT_MOMENTS: u32 = 4;
+const FLAG_WORDS: usize = 2;
+
+/// フラグの語を読み、カテゴリのビットだけを返す。
+/// - `expect_ran`: その側に検査対象があるとき真。「走った」ビットが無ければ `Err`（有限と読まない）。
+/// - 既知のカテゴリ以外のビットが立っていれば `Err`。
+pub(super) fn read_flag_word(
+    t: &Tensor<f32>,
+    (word, known): (usize, u32),
+    expect_ran: bool,
+) -> Result<u32, AutodiffError> {
+    let dense = dense_vec_ref(t);
+    let bits = dense
+        .get(word)
+        .ok_or_else(|| invalid("non-finite flags are shorter than expected"))?
+        .to_bits();
+    if expect_ran && bits & NONFINITE_RAN_BIT == 0 {
+        return Err(invalid("non-finite check did not run"));
+    }
+    if bits & !(known | NONFINITE_RAN_BIT) != 0 {
+        return Err(invalid("non-finite flags carry unknown bits"));
+    }
+    Ok(bits & known)
 }
 
 /// 加算マスクの入力。
@@ -231,6 +285,14 @@ impl Layout {
     /// 更新・後処理の部品数（予備のコピー 3・grouped AdamW・行の埋め直し）。
     fn parts_update(&self, post: &PostUpdate) -> usize {
         4 + post.zero_rows.len()
+    }
+}
+
+/// 待ち 1 の検査対象（A は枝ごとの pooled、B は pooled3）。
+fn pooled_slots(lay: &Layout) -> Vec<SlotId> {
+    match &lay.front {
+        Front::A { slots, .. } => slots.iter().map(|s| s.pooled).collect(),
+        Front::B { pooled3, .. } => vec![*pooled3],
     }
 }
 
@@ -1000,16 +1062,33 @@ pub(crate) struct ReplayRunner {
     poisoned: bool,
     counters: ReplayCounters,
     token: DispatchFailureCell,
+    mode: NonFiniteMode,
+    /// `Gpu` のときだけ持つ検査フラグ（語 0＝待ち 1 側・語 1＝待ち 2 側。`u32` のビット列）。
+    /// 失敗トークンとは別にし、`Diverged` と `Poisoned` の区別を保つ。
+    flags: Option<DeviceBuffer<f32>>,
 }
 
 impl ReplayRunner {
-    /// 部品の並び・配線・勾配の被覆・後処理の範囲を検査し、ループ専用バッファを確保する。
+    /// 非有限の検査の置き場は診断用の切り替え（既定は `Host`）から決める。
     pub(crate) fn new(
         ops: &dyn BackendOps,
         plan: ReplayPlan,
         bufs: PlanBuffers,
         state: &ResidentState,
         post: PostUpdate,
+    ) -> Result<Self, AutodiffError> {
+        Self::new_with_mode(ops, plan, bufs, state, post, NonFiniteMode::from_switch())
+    }
+
+    /// 部品の並び・配線・勾配の被覆・後処理の範囲を検査し、ループ専用バッファを確保する。
+    /// `Gpu` はフラグを確保し、検査部品の対応を空の呼び出しで確かめる（未対応は `Err`）。
+    pub(crate) fn new_with_mode(
+        ops: &dyn BackendOps,
+        plan: ReplayPlan,
+        bufs: PlanBuffers,
+        state: &ResidentState,
+        post: PostUpdate,
+        mode: NonFiniteMode,
     ) -> Result<Self, AutodiffError> {
         bufs.validate_for(&plan, state)?;
         let lay = Layout::from_plan(&plan)?;
@@ -1045,6 +1124,19 @@ impl ReplayRunner {
             masks,
             bias_stage: alloc(lay.classes)?,
         };
+        let flags = match mode {
+            NonFiniteMode::Host => None,
+            NonFiniteMode::Gpu => {
+                let mut f = alloc(FLAG_WORDS)?;
+                ops.nonfinite_flags_or_tracked(
+                    &[],
+                    &mut f,
+                    WORD_WAIT1,
+                    &DispatchFailureCell::new(),
+                )?;
+                Some(f)
+            }
+        };
         Ok(Self {
             plan,
             bufs,
@@ -1054,7 +1146,14 @@ impl ReplayRunner {
             poisoned: false,
             counters: ReplayCounters::default(),
             token: DispatchFailureCell::new(),
+            mode,
+            flags,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nonfinite_mode(&self) -> NonFiniteMode {
+        self.mode
     }
 
     pub(crate) fn counters(&self) -> ReplayCounters {
@@ -1247,27 +1346,42 @@ impl ReplayRunner {
     ) -> Result<StepOutcome, AutodiffError> {
         let prep = self.begin(ops, state, input)?;
         let pending = state.prepare_adamw(input.lr, input.weight_decay)?;
+        let gpu = self.mode == NonFiniteMode::Gpu;
 
         // dropout マスクは eager と同じ関数・同じ位置（グローバル RNG の消費順を保つ）で作る。
         let drop_mask = crate::grad::dropout_mask(&[self.lay.rows, self.lay.hidden], self.lay.p)?;
         self.upload_inputs(ops, &prep, &drop_mask)?;
+        if gpu {
+            self.reset_flags(ops)?;
+        }
 
         *stage = Stage::FirstPart;
         self.encode_cb1(ops, state, stage)?;
-        self.counters.parts_last_step += self.lay.parts_cb1();
+        if gpu {
+            self.encode_check_wait1(ops)?;
+        }
+        self.counters.parts_last_step += self.lay.parts_cb1() + usize::from(gpu);
         self.wait(ops)?;
 
-        let host = match self.host_phase(ops, state, input, &prep)? {
+        let host = match self.host_phase(ops, state, input, &prep, gpu)? {
             Ok(h) => h,
             Err(at) => return Ok(StepOutcome::Diverged { at }),
         };
         self.encode_backward(ops, state, &prep, &host)?;
         self.counters.parts_last_step += self.lay.parts_backward();
         self.encode_update(ops, state, &pending, stage)?;
-        self.counters.parts_last_step += self.lay.parts_update(&self.post);
+        if gpu {
+            self.encode_check_wait2(ops, state)?;
+        }
+        self.counters.parts_last_step += self.lay.parts_update(&self.post) + usize::from(gpu);
         self.wait(ops)?;
 
-        if let Some(at) = self.check_after_wait2(ops, state)? {
+        let diverged = if gpu {
+            self.check_after_wait2_gpu(ops, state)?
+        } else {
+            self.check_after_wait2(ops, state)?
+        };
+        if let Some(at) = diverged {
             // 予備から戻し、戻しの完了を待つ（このときだけ待ちが 3 回になる）。
             state.restore_reserve(ops, &self.token)?;
             self.counters.parts_last_step += 3;
@@ -1358,7 +1472,7 @@ impl ReplayRunner {
         *stage = Stage::FirstPart;
         self.encode_cb1(ops, state, stage)?;
         self.wait_uncounted(ops)?;
-        let host = match self.host_phase(ops, state, input, &prep)? {
+        let host = match self.host_phase(ops, state, input, &prep, false)? {
             Ok(h) => h,
             Err(_) => return Ok(ShadowOutcome::Diverged),
         };
@@ -1559,35 +1673,54 @@ impl ReplayRunner {
     }
 
     /// 待ち 1 の後: 読み出し・非有限の検査・ホストの CE・当たり表。非有限は `Err(at)`（状態は書いていない）。
+    /// `gpu` のとき pooled は読まず、検査フラグの語 0 を同じ `download_many` で読む。
     fn host_phase(
         &mut self,
         ops: &dyn BackendOps,
         state: &mut ResidentState,
         input: &StepInput<'_>,
         _prep: &Prepared,
+        gpu: bool,
     ) -> Result<Result<HostValues, DivergePoint>, AutodiffError> {
         let Self {
-            bufs, step, lay, ..
+            bufs,
+            step,
+            lay,
+            flags,
+            ..
         } = self;
         let mem = ops
             .memory_ops()
             .ok_or_else(|| BackendError::Unsupported("replay run: no MemoryOps".into()))?;
         let k = lay.branches.len();
-        let mut reads: Vec<&DeviceBuffer<f32>> = Vec::with_capacity(2 * k + 2);
+        let mut reads: Vec<&DeviceBuffer<f32>> = Vec::with_capacity(2 * k + 3);
         match &lay.front {
             Front::A { slots, .. } => {
-                for sl in slots {
-                    reads.push(bufs.slot(sl.pooled)?);
+                if !gpu {
+                    for sl in slots {
+                        reads.push(bufs.slot(sl.pooled)?);
+                    }
                 }
                 for sl in slots {
                     reads.push(bufs.slot(sl.arg)?);
                 }
             }
-            Front::B { pooled3, .. } => reads.push(bufs.slot(*pooled3)?),
+            Front::B { pooled3, .. } => {
+                if !gpu {
+                    reads.push(bufs.slot(*pooled3)?);
+                }
+            }
         }
         let front_len = reads.len();
         reads.push(bufs.slot(lay.mm_out)?);
         reads.push(&step.bias_stage);
+        if gpu {
+            reads.push(
+                flags
+                    .as_ref()
+                    .ok_or_else(|| invalid("non-finite flags are missing"))?,
+            );
+        }
         let got = mem.download_many(&reads)?;
         if got.len() != reads.len() {
             return Err(invalid("download_many returned a wrong count"));
@@ -1596,15 +1729,26 @@ impl ReplayRunner {
             Front::A { .. } => k,
             Front::B { .. } => 1,
         };
-        for t in &got[..pooled_n] {
-            if !all_finite(&dense_vec_ref(t)) {
+        if gpu {
+            let expect_ran = pooled_slots(lay)
+                .iter()
+                .any(|&s| bufs.slot(s).is_ok_and(|b| b.numel() > 0));
+            let bits = read_flag_word(&got[front_len + 2], (WORD_WAIT1, BIT_POOLED), expect_ran)?;
+            if bits & BIT_POOLED != 0 {
                 return Ok(Err(DivergePoint::AfterWait1Pooled));
+            }
+        } else {
+            for t in &got[..pooled_n] {
+                if !all_finite(&dense_vec_ref(t)) {
+                    return Ok(Err(DivergePoint::AfterWait1Pooled));
+                }
             }
         }
         // 当たり表は A だけがホストで作る（B は GPU の `bits` が持つ）。
         let mut hits = Vec::new();
         if matches!(lay.front, Front::A { .. }) {
-            for (br, t) in lay.branches.iter().zip(&got[k..2 * k]) {
+            let arg_start = if gpu { 0 } else { k };
+            for (br, t) in lay.branches.iter().zip(&got[arg_start..arg_start + k]) {
                 let arg: Vec<i32> = dense_vec_ref(t)
                     .iter()
                     .map(|v| v.to_bits() as i32)
@@ -1903,6 +2047,124 @@ impl ReplayRunner {
             )?;
         }
         Ok(())
+    }
+
+    /// 検査フラグの 2 語を 0 にする（上書きは GPU が止まっている cb の前だけ。`Gpu` 専用）。
+    fn reset_flags(&mut self, ops: &dyn BackendOps) -> Result<(), AutodiffError> {
+        let flags = self
+            .flags
+            .as_mut()
+            .ok_or_else(|| invalid("non-finite flags are missing"))?;
+        upload(
+            ops,
+            &tensor(vec![0.0; FLAG_WORDS], &[FLAG_WORDS])?,
+            flags,
+            0,
+        )
+    }
+
+    /// cb1 の最後に、pooled の非有限検査を積む（語 0。`Gpu` 専用）。
+    fn encode_check_wait1(&mut self, ops: &dyn BackendOps) -> Result<(), AutodiffError> {
+        let Self {
+            bufs,
+            lay,
+            flags,
+            token,
+            ..
+        } = self;
+        let flags = flags
+            .as_mut()
+            .ok_or_else(|| invalid("non-finite flags are missing"))?;
+        let slots = pooled_slots(lay);
+        let shapes = slots
+            .iter()
+            .map(|&s| Ok([bufs.slot(s)?.numel()]))
+            .collect::<Result<Vec<_>, AutodiffError>>()?;
+        let mut ranges = Vec::with_capacity(slots.len());
+        for (&s, shape) in slots.iter().zip(&shapes) {
+            ranges.push(NonFiniteRange {
+                src: view(bufs.slot(s)?, 0, shape)?,
+                bits: BIT_POOLED,
+            });
+        }
+        ops.nonfinite_flags_or_tracked(&ranges, flags, WORD_WAIT1, token)?;
+        Ok(())
+    }
+
+    /// cb2 の最後（`fill_rows` の後）に、上流勾配・params・m・v の非有限検査を積む（語 1。`Gpu` 専用）。
+    fn encode_check_wait2(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &ResidentState,
+    ) -> Result<(), AutodiffError> {
+        let Self {
+            bufs,
+            lay,
+            flags,
+            token,
+            ..
+        } = self;
+        let flags = flags
+            .as_mut()
+            .ok_or_else(|| invalid("non-finite flags are missing"))?;
+        let (m, v) = state.moments();
+        let mut targets: Vec<(&DeviceBuffer<f32>, u32)> =
+            Vec::with_capacity(lay.branches.len() + 3);
+        for br in &lay.branches {
+            targets.push((bufs.slot(br.grad)?, BIT_UPSTREAM));
+        }
+        targets.push((state.params(), BIT_PARAMS));
+        targets.push((m, BIT_MOMENTS));
+        targets.push((v, BIT_MOMENTS));
+        let shapes: Vec<[usize; 1]> = targets.iter().map(|(b, _)| [b.numel()]).collect();
+        let mut ranges = Vec::with_capacity(targets.len());
+        for ((b, bits), shape) in targets.iter().zip(&shapes) {
+            ranges.push(NonFiniteRange {
+                src: view(b, 0, shape)?,
+                bits: *bits,
+            });
+        }
+        ops.nonfinite_flags_or_tracked(&ranges, flags, WORD_WAIT2, token)?;
+        Ok(())
+    }
+
+    /// 待ち 2 の後: 検査フラグの語 1 を読む。`check_after_wait2` と同じ `DivergePoint`・同じ順で返す。
+    fn check_after_wait2_gpu(
+        &self,
+        ops: &dyn BackendOps,
+        state: &ResidentState,
+    ) -> Result<Option<DivergePoint>, AutodiffError> {
+        let mem = ops
+            .memory_ops()
+            .ok_or_else(|| BackendError::Unsupported("replay run: no MemoryOps".into()))?;
+        let flags = self
+            .flags
+            .as_ref()
+            .ok_or_else(|| invalid("non-finite flags are missing"))?;
+        let got = mem.download_many(&[flags])?;
+        let [word] = got.as_slice() else {
+            return Err(invalid("download_many returned a wrong count"));
+        };
+        let expect_ran = state.params().numel() > 0
+            || self
+                .lay
+                .branches
+                .iter()
+                .any(|br| self.bufs.slot(br.grad).is_ok_and(|b| b.numel() > 0));
+        let bits = read_flag_word(
+            word,
+            (WORD_WAIT2, BIT_UPSTREAM | BIT_PARAMS | BIT_MOMENTS),
+            expect_ran,
+        )?;
+        Ok(if bits & BIT_UPSTREAM != 0 {
+            Some(DivergePoint::AfterWait2Upstream)
+        } else if bits & BIT_PARAMS != 0 {
+            Some(DivergePoint::AfterWait2Params)
+        } else if bits & BIT_MOMENTS != 0 {
+            Some(DivergePoint::AfterWait2Moments)
+        } else {
+            None
+        })
     }
 
     /// 待ち 2 の後: 枝ごとの上流勾配と、更新後の params・m・v の非有限を調べる。
