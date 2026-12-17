@@ -56,7 +56,7 @@ fn encode_paths_register_the_token() {
     let host = code_only(HOST);
     assert!(host.contains("ctx.encode(\"replay_conv_pool_fwd\""));
     assert!(host.contains("ctx.encode(\"replay_conv_pool_bwd\""));
-    assert!(host.contains("ctx.encode_with_status("));
+    assert!(host.contains("ctx.encode_with_status_at("));
 }
 
 #[test]

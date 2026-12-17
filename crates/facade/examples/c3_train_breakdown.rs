@@ -48,6 +48,11 @@
 //! `--replay-lowering a|b`（既定 a。`--replay on` が必要・`--verify-replay` でも効く）: 再生計画の下ろし方。
 //! 診断入口 `__ReplayTrainer::new` は記録時に下ろし方を自動で決める（Metal は b）が、この CLI は常に明示し、既定は過去の計測手順の再現のため a のまま。
 //! b のときだけ `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_lowering":"b"` を足す（a は出力不変）。
+//!
+//! `--replay-encode lean|legacy`（既定 lean。`--replay on` が必要）: Metal の再生の encode の削減（R1〜R4。
+//! `docs/metal-replay-encode-reduction-design.md`）の有無。指定は `--replay on` 時に限るが、切り替えはプロセス全体の
+//! 設定で、再生以外の区間版 AdamW の dispatch（R4）にも効く。CPU では経路が変わらない。legacy のときだけ
+//! `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_encode":"legacy"` を足す（lean は出力不変）。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -584,6 +589,8 @@ struct Args {
     verify_replay: Option<usize>,
     /// 明示されたときだけ `Some`（`--replay on` が必要）。
     replay_lowering: Option<__ReplayLowering>,
+    /// `--replay-encode legacy`（削減なし）。
+    replay_encode_legacy: bool,
 }
 
 impl Args {
@@ -613,7 +620,9 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
         replay: false,
         verify_replay: None,
         replay_lowering: None,
+        replay_encode_legacy: false,
     };
+    let mut replay_encode_given = false;
     while let Some(k) = it.next() {
         let v = it.next().ok_or("引数の値がない")?;
         match k.as_str() {
@@ -645,6 +654,14 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
                     "b" => __ReplayLowering::B,
                     _ => return Err(format!("未知の --replay-lowering {v}（a|b）").into()),
                 })
+            }
+            "--replay-encode" => {
+                replay_encode_given = true;
+                a.replay_encode_legacy = match v.as_str() {
+                    "lean" => false,
+                    "legacy" => true,
+                    _ => return Err(format!("未知の --replay-encode {v}（lean|legacy）").into()),
+                }
             }
             "--verify-replay" => {
                 let n: usize = v.parse()?;
@@ -687,6 +704,9 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
     }
     if a.replay_lowering.is_some() && !a.replay {
         return Err("--replay-lowering は --replay on と併用する".into());
+    }
+    if replay_encode_given && !a.replay {
+        return Err("--replay-encode は --replay on と併用する".into());
     }
     if a.replay {
         if a.fused_pool != FusedPool::Public || a.mask_mode != MaskMode::Add {
@@ -1420,6 +1440,7 @@ struct ReplayAgg {
     records: BTreeMap<String, u64>,
     counters: __ReplayCounters,
     lowering_b: bool,
+    encode_legacy: bool,
 }
 
 fn widen(r: &mut Option<(usize, usize)>, v: usize) {
@@ -1466,6 +1487,15 @@ fn lowering_json(l: __ReplayLowering) -> &'static str {
     }
 }
 
+/// `--replay-encode legacy` のときだけ足すキー（先頭にカンマ）。lean は空文字で出力を変えない。
+fn encode_json(legacy: bool) -> &'static str {
+    if legacy {
+        ",\"replay_encode\":\"legacy\""
+    } else {
+        ""
+    }
+}
+
 /// `step` 行へ足すキー（先頭にカンマ）。off（`None`）は空文字で出力を変えない。
 fn replay_json(a: Option<&ReplayAgg>) -> String {
     let Some(a) = a else {
@@ -1487,11 +1517,15 @@ fn replay_json(a: Option<&ReplayAgg>) -> String {
         c.shadows_mismatched,
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         kv_json(a.records.iter().map(|(k, v)| (k.as_str(), *v))),
-        lowering_json(if a.lowering_b {
-            __ReplayLowering::B
-        } else {
-            __ReplayLowering::A
-        }),
+        format_args!(
+            "{}{}",
+            lowering_json(if a.lowering_b {
+                __ReplayLowering::B
+            } else {
+                __ReplayLowering::A
+            }),
+            encode_json(a.encode_legacy)
+        ),
     )
 }
 
@@ -1561,6 +1595,7 @@ struct VerifyShape<'a> {
     device: &'a str,
     channels: usize,
     lowering: __ReplayLowering,
+    encode_legacy: bool,
 }
 
 /// N step、再生側と純 eager を同じシード・バッチで回して `to_bits` で照合し、JSONL を書く。
@@ -1577,6 +1612,7 @@ fn run_verify_replay_core(
         device,
         channels,
         lowering,
+        encode_legacy,
     } = *shape;
     let mut rt = ReplayRt {
         tr: new_trainer(lowering)?,
@@ -1753,7 +1789,7 @@ fn run_verify_replay_core(
         c.plans,
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         rep.pass(),
-        lowering_json(lowering),
+        format_args!("{}{}", lowering_json(lowering), encode_json(encode_legacy)),
     )?;
     w.flush()?;
     Ok(rep)
@@ -1780,6 +1816,7 @@ fn run_verify_replay(
             device: &args.device,
             channels: args.channels,
             lowering: args.lowering(),
+            encode_legacy: args.replay_encode_legacy,
         },
         &mut out,
     )?;
@@ -1801,6 +1838,9 @@ fn run_verify_replay(
 
 fn main() -> Result<(), Err> {
     let args = parse_args()?;
+    // backend-metal は macOS だけの依存。他の OS では切り替える経路が無い。
+    #[cfg(target_os = "macos")]
+    fandhe_ai_backend_metal::__set_replay_encode_lean(!args.replay_encode_legacy);
     let mk_tape = make_tape_fn(&args.device)?;
     if let Some(n) = args.verify_replay {
         return run_verify_replay(&args, n, &*mk_tape);
@@ -1855,6 +1895,7 @@ fn run_train_core(
             },
             ReplayAgg {
                 lowering_b: args.lowering() == __ReplayLowering::B,
+                encode_legacy: args.replay_encode_legacy,
                 ..ReplayAgg::default()
             },
         ))
@@ -2430,6 +2471,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_args_validates_replay_encode() {
+        assert!(!replay_args(&[]).replay_encode_legacy);
+        assert!(!replay_args(&["--replay-encode", "lean"]).replay_encode_legacy);
+        assert!(
+            replay_args(&["--replay-encode", "legacy", "--verify-replay", "3"])
+                .replay_encode_legacy
+        );
+        assert!(args(&["--replay-encode", "legacy", "--out", "x"]).is_err());
+        assert!(args(&["--replay-encode", "lean", "--out", "x"]).is_err());
+        let mut v: Vec<&str> = REPLAY_BASE.to_vec();
+        v.extend_from_slice(&["--replay-encode", "thin"]);
+        assert!(args(&v).is_err());
+        assert_eq!(encode_json(false), "");
+        assert_eq!(encode_json(true), ",\"replay_encode\":\"legacy\"");
+    }
+
     fn core_args(replay: bool) -> Args {
         let mut v = vec![
             "--fused-pool",
@@ -2499,6 +2557,7 @@ mod tests {
             device: "cpu",
             channels: 16,
             lowering,
+            encode_legacy: false,
         }
     }
 

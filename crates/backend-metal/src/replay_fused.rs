@@ -31,7 +31,7 @@ use crate::replay_fused_model::{
     plan_csr_tracked,
 };
 use crate::replay_small::{
-    fill_rows_tracked_impl, handle_len, launch_err, metal_handle, new_status, raw_of, view_handle,
+    fill_rows_tracked_impl, handle_len, launch_err, metal_handle, raw_of, status_arg, view_handle,
 };
 
 /// バッファの `numel` と確保実体の長さの小さいほう。
@@ -420,7 +420,9 @@ pub(crate) fn embedding_backward_csr_tracked_impl(
     let kernel = context_cache::cached_embedding_backward_csr(&ctx).map_err(launch_err)?;
     let perm = MetalIndexBuffer::new_with_u32(&ctx, csr.perm).map_err(launch_err)?;
     let offsets = MetalIndexBuffer::new_with_u32(&ctx, csr.offsets).map_err(launch_err)?;
-    let status = new_status(&ctx)?;
+    // 2 個は CSR の perm と offsets。
+    crate::replay_encode_runtime::record_small_buffers(2);
+    let status = status_arg(&ctx)?;
     let launch = TrackedLaunch {
         vocab,
         dim,
@@ -428,17 +430,17 @@ pub(crate) fn embedding_backward_csr_tracked_impl(
         padding_idx: target.padding_idx,
     };
     let resources: [&MtlBuffer; 4] = [g_buf.raw(), out_buf.raw(), perm.raw(), offsets.raw()];
-    ctx.encode_with_status(
+    ctx.encode_with_status_at(
         "replay_embedding_bwd_csr",
         &resources,
         token,
-        status,
-        |encoder, status_raw| {
+        (status, 4),
+        |encoder, status| {
             kernel.encode_tracked(
                 encoder,
                 &launch,
                 &checked,
-                (perm.raw(), offsets.raw(), status_raw),
+                (perm.raw(), offsets.raw(), status),
             );
         },
     )

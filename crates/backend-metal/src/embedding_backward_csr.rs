@@ -10,7 +10,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLSize};
 
 use crate::buffer::{MetalBuffer, MtlBuffer};
-use crate::context::MetalContext;
+use crate::context::{MetalContext, StatusBinding};
 use crate::embedding_backward_csr_model::CsrLaunch;
 use crate::encoder_args::{CheckedBufferArg, set_buffer_arg, set_buffer_arg_at, set_u32_args};
 use crate::error::MetalError;
@@ -131,14 +131,14 @@ pub(crate) struct TrackedLaunch {
 
 impl MetalEmbeddingBackwardCsr {
     /// 検査済みの g（index 0）・出力区間（index 3）と、perm・offsets・status を結線して積む（#5179）。
-    /// - 前提: 呼び出し元が `plan_csr_tracked` を通し、各値が u32 に収まる
-    /// - 失敗: カーネルが範囲違反を検出すると `status` が立ち、`encode_with_status` の token だけが失敗する
+    /// - 前提: 呼び出し元が `plan_csr_tracked` を通し、各値が u32 に収まる。status は index 4 で受けた口
+    /// - 失敗: カーネルが範囲違反を検出すると `status` が立ち、`encode_with_status_at` の token だけが失敗する
     pub(crate) fn encode_tracked(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         l: &TrackedLaunch,
         checked: &[CheckedBufferArg<'_>],
-        (perm, offsets, status): (&MtlBuffer, &MtlBuffer, &MtlBuffer),
+        (perm, offsets, status): (&MtlBuffer, &MtlBuffer, &StatusBinding<'_>),
     ) {
         let u = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
         let total = l.vocab.saturating_mul(l.dim);
@@ -148,7 +148,7 @@ impl MetalEmbeddingBackwardCsr {
         }
         set_buffer_arg(encoder, perm, 1);
         set_buffer_arg(encoder, offsets, 2);
-        set_buffer_arg(encoder, status, 4);
+        status.bind(encoder);
         set_u32_args(
             encoder,
             &[

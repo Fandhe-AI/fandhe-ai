@@ -21,7 +21,7 @@ use crate::error::MetalError;
 use crate::memory::map_metal_error;
 use crate::pipeline::{self, MtlPipeline};
 use crate::replay_residual_add_model::plan_residual_add;
-use crate::replay_small::{handle_len, launch_err, metal_handle, new_status, raw_of, view_handle};
+use crate::replay_small::{handle_len, launch_err, metal_handle, raw_of, status_arg, view_handle};
 use objc2_metal::{MTLComputePipelineState, MTLSize};
 
 /// `embedding_backward_csr.metal` の soft-f64 部品を前置して共有する。
@@ -88,22 +88,22 @@ pub(crate) fn residual_add_tracked_impl(
     let out = mem.alloc_zeroed(&shape)?;
     let out_buf: &MetalBuffer =
         raw_of(metal_handle(&out, "residual_add out")?, "residual_add out")?;
-    let status = new_status(&ctx)?;
+    let status = status_arg(&ctx)?;
     let pso = if merge { &k.add } else { &k.native };
     let width = THREADGROUP_WIDTH
         .min(pso.maxTotalThreadsPerThreadgroup())
         .max(1);
-    ctx.encode_with_status(
+    ctx.encode_with_status_at(
         "replay_residual_add",
         &[a_buf.raw(), b_buf.raw(), out_buf.raw()],
         token,
-        status,
-        |encoder, status_raw| {
+        (status, 3),
+        |encoder, status| {
             encoder.setComputePipelineState(pso);
             set_buffer_arg(encoder, a_buf.raw(), 0);
             set_buffer_arg(encoder, b_buf.raw(), 1);
             set_buffer_arg(encoder, out_buf.raw(), 2);
-            set_buffer_arg(encoder, status_raw, 3);
+            status.bind(encoder);
             set_u32_args(
                 encoder,
                 &[
