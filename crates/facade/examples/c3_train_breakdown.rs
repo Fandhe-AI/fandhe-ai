@@ -767,6 +767,12 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
     if replay_prefetch_given && !a.replay {
         return Err("--replay-prefetch は --replay on と併用する".into());
     }
+    if a.replay_prefetch != Prefetch::Off && a.verify_replay.is_some_and(|n| n < 3) {
+        return Err(
+            "--replay-prefetch off 以外と併用する --verify-replay は 3 以上（2 では置き場が一度も使われず不合格になる）"
+                .into(),
+        );
+    }
     if a.replay_nonfinite_gpu && a.device != "metal" {
         return Err(
             "--replay-nonfinite gpu は --device metal 専用（部品は Metal だけが実装する）".into(),
@@ -2760,6 +2766,14 @@ mod tests {
         assert!(text.contains("\"replay_fallbacks\":{\"state_not_imported\":1}"));
     }
 
+    /// 前倒しスイッチを、テストが失敗しても既定へ戻す。
+    struct RestorePrefetch;
+    impl Drop for RestorePrefetch {
+        fn drop(&mut self) {
+            fandhe_ai_autodiff::__set_replay_prefetch(false);
+        }
+    }
+
     #[test]
     fn parse_args_validates_replay_prefetch() {
         assert_eq!(replay_args(&[]).replay_prefetch, Prefetch::Off);
@@ -2770,6 +2784,22 @@ mod tests {
         assert_eq!(
             replay_args(&["--replay-prefetch", "l2", "--verify-replay", "3"]).replay_prefetch,
             Prefetch::L2
+        );
+        for mode in ["l1", "l2"] {
+            let mut v: Vec<&str> = REPLAY_BASE.to_vec();
+            v.extend_from_slice(&["--replay-prefetch", mode, "--verify-replay", "2"]);
+            let e = args(&v).err().unwrap().to_string();
+            assert!(e.contains("3 以上"), "{mode}: {e}");
+        }
+        assert!(
+            replay_args(&["--replay-prefetch", "off", "--verify-replay", "2"])
+                .verify_replay
+                .is_some()
+        );
+        assert!(
+            replay_args(&["--replay-prefetch", "l1"])
+                .verify_replay
+                .is_none()
         );
         assert!(args(&["--replay-prefetch", "l1", "--out", "x"]).is_err());
         assert!(args(&["--replay-prefetch", "off", "--out", "x"]).is_err());
@@ -2786,6 +2816,7 @@ mod tests {
     #[test]
     fn replay_prefetch_matches_off_cpu() {
         let _g = lock();
+        let _restore = RestorePrefetch;
         let mk = cpu_tape();
         let (p_off, l_off) =
             run_train_core(&mk, &core_args(true), &mut std::io::sink(), true).unwrap();
@@ -2806,12 +2837,12 @@ mod tests {
                 "{mode:?} {text}"
             );
         }
-        fandhe_ai_autodiff::__set_replay_prefetch(false);
     }
 
     #[test]
     fn verify_replay_with_prefetch_is_bit_equal_and_uses_the_staged_input_cpu() {
         let _g = lock();
+        let _restore = RestorePrefetch;
         let mk = cpu_tape();
         for mode in [Prefetch::L1, Prefetch::L2] {
             let mut buf = Vec::new();
@@ -2828,7 +2859,6 @@ mod tests {
             let text = String::from_utf8(buf).unwrap();
             assert!(text.contains("\"replay_prefetch\":"), "{text}");
         }
-        fandhe_ai_autodiff::__set_replay_prefetch(false);
     }
 
     #[test]
