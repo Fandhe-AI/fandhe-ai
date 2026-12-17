@@ -552,6 +552,31 @@ fn fill_rows_writes_only_the_range() {
     assert!(!tok.is_set());
 }
 
+/// 非有限検査の部品は CPU では未対応（ホスト検査へは委譲せず、token にも触れない）。
+#[test]
+fn nonfinite_check_is_unsupported_on_cpu() {
+    use fandhe_ai_tensor_core::BackendError;
+    use fandhe_ai_tensor_core::replay_parts::NonFiniteRange;
+
+    let ops = CpuBackendOps::new();
+    let tok = DispatchFailureCell::new();
+    let src = up(&ops, vec![f32::NAN; 4], &[4]);
+    let mut flags = up(&ops, vec![0.0; 2], &[2]);
+    let shape = [4usize];
+    let ranges = [NonFiniteRange {
+        src: DeviceBufferView::new(&src, 0, &shape).unwrap(),
+        bits: 1,
+    }];
+    for r in [&ranges[..], &[]] {
+        assert!(matches!(
+            ops.nonfinite_flags_or_tracked(r, &mut flags, 0, &tok),
+            Err(BackendError::Unsupported(_))
+        ));
+    }
+    assert_eq!(host(&ops, &flags), vec![0.0; 2]);
+    assert!(!tok.is_set());
+}
+
 /// 多枝融合部品（B）が、枝ごとの部品（A）の合成と `to_bits` 一致する。
 #[test]
 fn multi_parts_match_per_branch_parts() {

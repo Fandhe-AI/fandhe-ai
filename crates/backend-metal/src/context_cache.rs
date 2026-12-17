@@ -299,6 +299,18 @@ pub(crate) fn cached_replay_residual_add(
     })
 }
 
+/// [`crate::replay_nonfinite::MetalReplayNonFinite`] をプロセス内キャッシュから取得する（`cached_replay_residual_add` と同型）。
+pub(crate) fn cached_replay_nonfinite(
+    ctx: &Arc<MetalContext>,
+) -> Result<Arc<crate::replay_nonfinite::MetalReplayNonFinite>, MetalError> {
+    static CACHE: OnceLock<Mutex<Option<Arc<crate::replay_nonfinite::MetalReplayNonFinite>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    get_or_build(cache, on_poison, || {
+        crate::replay_nonfinite::MetalReplayNonFinite::new(ctx)
+    })
+}
+
 /// [`crate::argmax_rows::MetalArgmaxRows`] をプロセス内キャッシュから取得する（イシュー #4376。
 /// `cached_cross_entropy` と同型）。`ops::MetalBackendOps::argmax_rows_device_tracked` の唯一の呼び出し先。
 pub(crate) fn cached_argmax_rows(

@@ -111,8 +111,8 @@ pub use replay_parts::{
     ColumnBlock, ConvPoolBackwardDeviceArgs, ConvPoolBranchBackwardArgs, ConvPoolBranchDeviceArgs,
     ConvPoolDxHits, ConvPoolForwardDeviceArgs, ConvPoolMultiBackwardArgs,
     EmbedConvPoolMultiForwardArgs, EmbeddingCsr, GemmNnDims, MULTI_FORWARD_BITS_BLOCK,
-    MULTI_FORWARD_MAX_BRANCHES, MultiBranchLayout, MultiForwardLayout, RowFill,
-    multi_forward_layout,
+    MULTI_FORWARD_MAX_BRANCHES, MultiBranchLayout, MultiForwardLayout, NONFINITE_RAN_BIT,
+    NonFiniteRange, RowFill, multi_forward_layout,
 };
 pub use stat_reduce::{QuantileInterpolation, StatReduceError};
 // `half::f16`／`half::bf16` の再エクスポート。`Scalar` は `f32`／`f64`／`f16`／`bf16` に
