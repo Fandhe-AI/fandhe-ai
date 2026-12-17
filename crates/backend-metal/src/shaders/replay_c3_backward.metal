@@ -385,7 +385,7 @@ kernel void conv_pool_multi_backward(
                 uint ti = it / nw;
                 uint wd = it % nw;
                 uint tp = (uint)tp_lo + ti;
-                ulong bi = (ulong)bits_off + ((ulong)n_i * (ulong)blocks + (ulong)(wd / 2u)) * (ulong)wpr + (ulong)(tp / 32u);
+                ulong bi = (ulong)bits_off + ((ulong)n_i * (ulong)blocks + (ulong)(wd / (RC3B_BLOCK / RC3B_WORD))) * (ulong)wpr + (ulong)(tp / 32u);
                 uint word = 0u;
                 uint wbad = 0u;
                 if (bi >= (ulong)bits_len) {
@@ -423,6 +423,7 @@ kernel void conv_pool_multi_backward(
                 dcol[j] = 0.0f;
             }
             if (use_tab) {
+                // 到達しない（tp は tile の範囲 [tp_lo, tp_hi] に入る）。表の添字の防御。
                 if (tp < tp_lo || tp > tp_hi) {
                     #pragma clang loop unroll(full)
                     for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
@@ -444,6 +445,7 @@ kernel void conv_pool_multi_backward(
                         uint oi = wd * RC3B_WORD + ctz(word);
                         word &= word - 1u;
                         ulong gi = (ulong)n_i * (ulong)o + (ulong)oi;
+                        // 到達しない（当たり語は g_len 内の o だけを立てる）。g の読みの防御。
                         if (gi >= (ulong)g_len) {
                             #pragma clang loop unroll(full)
                             for (uint j = 0u; j < RC3B_DX_CPT; ++j) {

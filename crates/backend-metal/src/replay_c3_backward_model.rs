@@ -26,13 +26,17 @@ pub(crate) const THREADS: usize = 256;
 /// dX 役の threadgroup が担う s の組数の上限。
 pub(crate) const DX_ST_MAX: usize = 16;
 /// dX 役が threadgroup 表で扱う枝の o の上限（これを超える枝は表を使わない走査へ回す）。
+#[cfg(test)]
 pub(crate) const DX_OMAX: usize = 256;
 /// 同じく カーネル幅 k の上限。
+#[cfg(test)]
 pub(crate) const DX_KMAX: usize = 9;
 /// 表の語（o の 32 本ぶん）の幅。
+#[cfg(test)]
 pub(crate) const DX_WORD: usize = 32;
 /// dW 役が threadgroup memory に持つ x の行 id の個数の上限（`N * k` がこれ以下なら共有する）。
-pub(crate) const DX_ROWCAP: usize = 1024;
+#[cfg(test)]
+pub(crate) const DW_ROWCAP: usize = 1024;
 
 /// 1 枝ぶんの入力の形。
 #[derive(Debug, Clone, Copy)]
@@ -353,6 +357,7 @@ mod tests {
     use crate::soft_f64;
     use fandhe_ai_tensor_core::Tensor;
     use fandhe_ai_tensor_core::conv_pool_ref::sparse_backward_ref;
+    use fandhe_ai_tensor_core::replay_parts::MULTI_FORWARD_BITS_BLOCK;
 
     const QNAN: u32 = 0x7FC0_0000;
     const SENTINEL: f32 = 12345.678;
@@ -412,7 +417,10 @@ mod tests {
             for ti in 0..nt {
                 let tp = lo + ti;
                 for w in 0..nw {
-                    let bi = b.bits_off + (n_i * b.blocks + w / 2) * b.words_per_row + tp / 32;
+                    let bi = b.bits_off
+                        + (n_i * b.blocks + w / (MULTI_FORWARD_BITS_BLOCK / DX_WORD))
+                            * b.words_per_row
+                        + tp / 32;
                     if bi >= bits.len() {
                         bad[ti * nw + w] = true;
                         continue;
@@ -492,7 +500,7 @@ mod tests {
             }
             // (n, kw) ごとの x の行 id（-1: 項なし、-2: 不正）。収まらない形は項ごとに復号する。
             let row_cache: Option<Vec<i64>> =
-                (has_dw && p.vocab <= i32::MAX as usize && n * b.k <= DX_ROWCAP).then(|| {
+                (has_dw && p.vocab <= i32::MAX as usize && n * b.k <= DW_ROWCAP).then(|| {
                     (0..n * b.k)
                         .map(|idx| {
                             let (n_i, kw) = (idx / b.k, idx % b.k);
@@ -1165,6 +1173,28 @@ mod tests {
         cs.t = 40;
         cs.c = 3;
         check(&cs);
+        // 表の境界: o = DX_OMAX・k = DX_KMAX は表を使い（語数 8・tp 24 個で満杯）、k = DX_KMAX + 1 は走査へ回る。
+        for (i, k) in [DX_KMAX, DX_KMAX + 1].into_iter().enumerate() {
+            let mut cs = case(
+                vec![br(DX_OMAX, k, k / 2), br(DX_OMAX, 3, 1), br(8, 3, 1)],
+                vec![2, 0, 1],
+                150 + i as u64,
+            );
+            cs.n = 2;
+            cs.c = 8;
+            cs.t = 45;
+            check(&cs);
+        }
+        // s の組 × チャネル組がスレッド数に満たない（c = 100 は 25 組 × st = 10 で 250 スレッド）。
+        let mut cs = case(
+            vec![br(8, 4, 2), br(40, 2, 1), br(72, 3, 1)],
+            vec![0, 2, 1],
+            160,
+        );
+        cs.n = 2;
+        cs.c = 100;
+        cs.t = 25;
+        check(&cs);
         // チャネル組が 1 つの threadgroup に収まらない（c > 4 * THREADS）。
         let mut cs = case(vec![br(8, 3, 1), br(5, 3, 1)], vec![0, 1], 140);
         cs.n = 2;
@@ -1357,6 +1387,25 @@ mod tests {
             Variant::default(),
         );
         assert_eq!(st, 1);
+    }
+
+    #[test]
+    fn invalid_arg_makes_dx_nan_for_its_sample_only() {
+        // bits が全 1 でも、不正な arg を持つ n の dX だけが NaN になる（表を使う枝・走査へ回る枝の両方）。
+        for o in [9, DX_OMAX + 1] {
+            let cs = case(vec![br(o, 3, 1), br(8, 5, 2)], vec![0, 1], 210);
+            let mut b = build(&cs);
+            b.bits.iter_mut().for_each(|w| *w = u32::MAX);
+            b.info[0] = 1000;
+            let (_, dx, st) = run_model(&b, None, Variant::default());
+            assert_eq!(st, 1);
+            let (t, c) = (b.plan.t, b.plan.c);
+            for n_i in 0..b.plan.n {
+                for v in &dx[b.dx_off + n_i * t * c..b.dx_off + (n_i + 1) * t * c] {
+                    assert_eq!(v.is_nan(), n_i == 0, "o={o} n={n_i}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1564,7 +1613,7 @@ mod tests {
             ("RC3B_WORD", DX_WORD),
             ("RC3B_NWMAX", DX_OMAX / DX_WORD),
             ("RC3B_TPMAX", DX_ST_MAX + DX_KMAX - 1),
-            ("RC3B_ROWCAP", DX_ROWCAP),
+            ("RC3B_ROWCAP", DW_ROWCAP),
         ] {
             assert!(src.contains(&format!("#define {name} {v}u")), "{name}");
         }
