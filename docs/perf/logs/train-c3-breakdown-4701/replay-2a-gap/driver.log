@@ -1,0 +1,114 @@
+2026-12-17T09:51:35Z lock acquired start_day=2026-12-17 mode=full
+2026-12-17T09:52:30Z verify-replay-base-metal-a rc=0 pass=true
+2026-12-17T09:52:32Z verify-replay-base-metal-b rc=0 pass=true
+2026-12-17T09:52:34Z verify-replay-stamp-metal-a rc=0 pass=true
+2026-12-17T09:52:35Z verify-replay-stamp-metal-b rc=0 pass=true
+2026-12-17T09:54:26Z start r1 plain-a try=0
+2026-12-17T09:55:07Z done r1 plain-a
+2026-12-17T09:55:48Z start r1 plain-b try=0
+2026-12-17T09:56:28Z done r1 plain-b
+2026-12-17T09:57:09Z start r1 stamp-a try=0
+2026-12-17T09:57:49Z done r1 stamp-a
+2026-12-17T09:58:30Z start r1 stamp-b try=0
+2026-12-17T09:59:10Z discard r1 stamp-b try=0
+2026-12-17T09:59:51Z start r1 stamp-b try=1
+2026-12-17T10:00:31Z done r1 stamp-b
+2026-12-17T10:01:12Z start r1 tbase-a try=0
+2026-12-17T10:02:25Z done r1 tbase-a
+2026-12-17T10:03:06Z start r1 tbase-b try=0
+2026-12-17T10:04:18Z done r1 tbase-b
+2026-12-17T10:04:59Z start r1 tstamp-a try=0
+2026-12-17T10:06:11Z done r1 tstamp-a
+2026-12-17T10:06:52Z start r1 tstamp-b try=0
+2026-12-17T10:08:04Z done r1 tstamp-b
+2026-12-17T10:08:45Z start r2 tstamp-b try=0
+2026-12-17T10:09:58Z done r2 tstamp-b
+2026-12-17T10:10:38Z start r2 tstamp-a try=0
+2026-12-17T10:11:51Z done r2 tstamp-a
+2026-12-17T10:12:31Z start r2 tbase-b try=0
+2026-12-17T10:13:44Z done r2 tbase-b
+2026-12-17T10:14:24Z start r2 tbase-a try=0
+2026-12-17T10:15:37Z done r2 tbase-a
+2026-12-17T10:16:17Z start r2 stamp-b try=0
+2026-12-17T10:16:58Z done r2 stamp-b
+2026-12-17T10:17:38Z start r2 stamp-a try=0
+2026-12-17T10:18:19Z done r2 stamp-a
+2026-12-17T10:18:59Z start r2 plain-b try=0
+2026-12-17T10:19:40Z done r2 plain-b
+2026-12-17T10:20:20Z start r2 plain-a try=0
+2026-12-17T10:21:01Z done r2 plain-a
+2026-12-17T10:21:41Z start r3 plain-a try=0
+2026-12-17T10:22:22Z done r3 plain-a
+2026-12-17T10:23:02Z start r3 plain-b try=0
+2026-12-17T10:23:43Z done r3 plain-b
+2026-12-17T10:24:23Z start r3 stamp-a try=0
+2026-12-17T10:25:04Z done r3 stamp-a
+2026-12-17T10:25:54Z start r3 stamp-b try=0
+2026-12-17T10:26:35Z done r3 stamp-b
+2026-12-17T10:27:15Z start r3 tbase-a try=0
+2026-12-17T10:28:29Z done r3 tbase-a
+2026-12-17T10:29:09Z start r3 tbase-b try=0
+2026-12-17T10:30:22Z done r3 tbase-b
+2026-12-17T10:31:02Z start r3 tstamp-a try=0
+2026-12-17T10:32:15Z done r3 tstamp-a
+2026-12-17T10:32:55Z start r3 tstamp-b try=0
+2026-12-17T10:34:08Z done r3 tstamp-b
+2026-12-17T10:34:48Z start r4 tstamp-b try=0
+2026-12-17T10:36:01Z done r4 tstamp-b
+2026-12-17T10:36:41Z start r4 tstamp-a try=0
+2026-12-17T10:37:54Z done r4 tstamp-a
+2026-12-17T10:38:34Z start r4 tbase-b try=0
+2026-12-17T10:39:47Z done r4 tbase-b
+2026-12-17T10:40:27Z start r4 tbase-a try=0
+2026-12-17T10:41:40Z done r4 tbase-a
+2026-12-17T10:42:21Z start r4 stamp-b try=0
+2026-12-17T10:43:01Z done r4 stamp-b
+2026-12-17T10:43:52Z start r4 stamp-a try=0
+2026-12-17T10:44:32Z done r4 stamp-a
+2026-12-17T10:45:13Z start r4 plain-b try=0
+2026-12-17T10:45:53Z done r4 plain-b
+2026-12-17T10:46:34Z start r4 plain-a try=0
+2026-12-17T10:47:15Z done r4 plain-a
+2026-12-17T10:47:45Z gate fired pre r5 plain-a
+2026-12-17T10:49:25Z start r5 plain-a try=0
+2026-12-17T10:50:06Z done r5 plain-a
+2026-12-17T10:50:46Z start r5 plain-b try=0
+2026-12-17T10:51:27Z done r5 plain-b
+2026-12-17T10:52:07Z start r5 stamp-a try=0
+2026-12-17T10:52:48Z done r5 stamp-a
+2026-12-17T10:53:28Z start r5 stamp-b try=0
+2026-12-17T10:54:09Z done r5 stamp-b
+2026-12-17T10:54:49Z start r5 tbase-a try=0
+2026-12-17T10:56:02Z done r5 tbase-a
+2026-12-17T10:56:42Z start r5 tbase-b try=0
+2026-12-17T10:57:55Z done r5 tbase-b
+2026-12-17T10:58:35Z start r5 tstamp-a try=0
+2026-12-17T10:59:48Z done r5 tstamp-a
+2026-12-17T11:00:28Z start r5 tstamp-b try=0
+2026-12-17T11:01:41Z done r5 tstamp-b
+2026-12-17T11:01:41Z ALL DONE
+2026-12-17T11:01:41Z lock released
+2026-12-17T11:04:02Z lock acquired start_day=2026-12-17 mode=retake
+2026-12-17T11:04:02Z retake r1 tbase-a
+2026-12-17T11:04:42Z start r1 tbase-a try=0
+2026-12-17T11:05:55Z done r1 tbase-a
+2026-12-17T11:05:55Z RETAKE DONE
+2026-12-17T11:05:55Z lock released
+2026-12-17T11:05:55Z lock acquired start_day=2026-12-17 mode=retake
+2026-12-17T11:05:55Z retake r2 tbase-b
+2026-12-17T11:06:36Z start r2 tbase-b try=0
+2026-12-17T11:07:48Z done r2 tbase-b
+2026-12-17T11:07:48Z RETAKE DONE
+2026-12-17T11:07:48Z lock released
+2026-12-17T11:07:48Z lock acquired start_day=2026-12-17 mode=retake
+2026-12-17T11:07:48Z retake r2 tstamp-b
+2026-12-17T11:08:29Z start r2 tstamp-b try=0
+2026-12-17T11:09:42Z done r2 tstamp-b
+2026-12-17T11:09:42Z RETAKE DONE
+2026-12-17T11:09:42Z lock released
+2026-12-17T11:11:29Z lock acquired start_day=2026-12-17 mode=retake
+2026-12-17T11:11:29Z retake r2 tstamp-b
+2026-12-17T11:12:09Z start r2 tstamp-b try=0
+2026-12-17T11:13:22Z done r2 tstamp-b
+2026-12-17T11:13:22Z RETAKE DONE
+2026-12-17T11:13:22Z lock released
