@@ -43,7 +43,7 @@
 
 `prepare_adamw` は `scalars`（`step_count`・`beta*_pow_t`）と lr・wd だけから `PendingAdamW` を作り、状態を変えない。`encode_adamw` は `check_pending`（`state.rs:250`）で `base_step == scalars.step_count` と状態 ID・`import_rev` を照合する。
 
-- **(a) 今の位置に残す（推奨）**: `commit_adamw` の後に呼ぶので、`base_step` の照合がそのまま効く。前倒しの対象から外れるが、§39.4 の「AdamW 準備・dropout マスク」41 µs のうち準備の分は小さい見込み（**分けて測っていない**）
+- **(a) 今の位置に残す（推奨）**: `commit_adamw` の後に呼ぶので、`base_step` の照合がそのまま効く。前倒しの対象から外れるが、§39.7 の「AdamW 準備と dropout マスク」41 µs（trace なし・区間ごとの中央値）のうち準備の分は小さい見込み（**分けて測っていない**）
 - **(b) 推測で先に求める**: N の `pending.next` から N+1 の pending を先に作り、N の `commit_adamw` の後に `check_pending` で確かめる。Diverged のときは `base_step` がずれて弾かれるので作り直す。同じスカラーと同じ lr・wd からの純粋計算なので bit は変わらない。ただし lr・wd は N+1 の入力から取るので L1・L2 でしか作れず、利得は小さい見込みで複雑さが増す
 
 41 µs を準備とマスクに割り振らない。分けて測ることを #5248 に申し送る（§6 の 5）。
@@ -103,7 +103,7 @@
 
 | 案 | 見込み（µs/step） | 根拠 |
 |---|---|---|
-| L1 | 約 33 | begin（§39.4 の 35.0。§39.5 の step ごとの和は 33）。`submit_device_work` を 1 回足す分は未測定 |
+| L1 | 約 33 | begin（§39.7 の 33 µs。trace なし・区間ごとの中央値。§39.4 は trace 下で 35.0）。`submit_device_work` を 1 回足す分は未測定 |
 | L2 | 約 33〜50 | L1 に、step 間 17 µs のうち呼び出し元のバッチ準備の分 |
 | L3 | L2 に +5〜7 | アップロード（§39.4 の 7.0） |
 | L4 | L3 に マスク分 | 「準備・マスク」41 µs の内訳は未測定 |
