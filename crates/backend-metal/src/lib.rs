@@ -374,6 +374,9 @@ pub mod conv_forward_model;
 // conv の統合 GEMM 経路（#5040）の切り替えと経路カウンタ。cfg なし（Linux でも既定値のテストが回る）。
 #[doc(hidden)]
 pub mod conv_simdgroup_runtime;
+// 再生の encode の削減（#5234）の切り替えとカウンタ。cfg なし（Linux でも既定値と表のテストが回る）。
+#[doc(hidden)]
+pub mod replay_encode_runtime;
 // `gemm_tiled_strided_batched`（バッチ軸 1 dispatch の GEMM。イシュー #4892）のホスト側の検査・分割モデル。
 pub mod gemm_batch_model;
 // 常駐チェーンの MaxPool2d（forward・backward）の検査・計画と backward カーネルのホスト逐語モデル（イシュー
@@ -604,6 +607,9 @@ mod replay_residual_add_real_device_tests_5206;
 // 同カーネルと再生部品の起動 API（`replay_small.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod replay_small;
+// 再生の融合カーネルが使う読み取り専用の小バッファ（dummy・params 表）の取得（macOS 限定）。
+#[cfg(target_os = "macos")]
+pub(crate) mod replay_shared;
 // 再生部品と待たない NN GEMM の実機確認（`#[ignore]`）。`pub(crate)` 面へ到達するため兄弟モジュールとして置く。
 #[cfg(all(test, target_os = "macos"))]
 mod replay_small_real_device_tests_5178;
@@ -896,6 +902,25 @@ pub fn __set_conv_simdgroup_enabled(enabled: bool) {
 #[doc(hidden)]
 pub fn __conv_simdgroup_enabled() -> bool {
     conv_simdgroup_runtime::enabled()
+}
+
+/// テスト・A/B 診断専用: 再生の encode の削減（R1〜R4。既定 ON）を切り替える。`#[doc(hidden)]` で
+/// `facade` の公開面には含めない。プロセスワイドのため並列テストは直列化する。
+#[doc(hidden)]
+pub fn __set_replay_encode_lean(on: bool) {
+    replay_encode_runtime::set_lean(on);
+}
+
+/// [`__set_replay_encode_lean`] の現在値 getter（テスト・診断専用）。
+#[doc(hidden)]
+pub fn __replay_encode_lean() -> bool {
+    replay_encode_runtime::lean()
+}
+
+/// 診断専用: 再生の encode が作った小さな `MTLBuffer` と AdamW の encoder 設定の呼び出しの回数。
+#[doc(hidden)]
+pub fn __diagnostic_replay_encode_counters() -> replay_encode_runtime::ReplayEncodeCounters {
+    replay_encode_runtime::snapshot()
 }
 
 /// 診断専用: conv の fwd・dX が通った経路の回数（統合 GEMM 経路／従来の経路）。

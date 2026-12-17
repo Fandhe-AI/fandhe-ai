@@ -177,6 +177,7 @@ impl MetalAdam {
                     numel as u32,
                     0,
                     params,
+                    true,
                 );
             },
         )?;
@@ -215,6 +216,9 @@ impl MetalAdam {
             &[param.raw(), grad.raw(), m.raw(), v.raw()],
             token,
             |encoder| {
+                // 削減あり（R4）: 2 個目以降の dispatch は、encoder が保つ pipeline と区間で不変の値を設定し直さない。
+                let lean = crate::replay_encode_runtime::lean();
+                let mut first = true;
                 let mut off = 0usize;
                 for (seg, flags) in segments {
                     if seg.numel == 0 {
@@ -238,7 +242,9 @@ impl MetalAdam {
                         seg.numel as u32,
                         off * std::mem::size_of::<f32>(),
                         &p,
+                        first || !lean,
                     );
+                    first = false;
                     off += seg.numel;
                 }
             },
@@ -253,6 +259,9 @@ impl MetalAdam {
 /// Adam カーネルのエンコード（バッファ結線 index 0〜3・スカラー
 /// index 4〜13・ディスパッチ）。[`MetalAdam::run`] が `ctx.encode` の
 /// クロージャから呼ぶ（`sgd.rs::encode_sgd_dispatch` と同型）。
+///
+/// `full` が偽なら pipeline と `beta1`・`beta2`・`eps`・`bias_correction2_sqrt`（index 5・6・7・11）を
+/// 設定しない。同じ encoder の直前の dispatch が同じ pipeline・同じ値を設定済みのときだけ偽にする。
 #[allow(clippy::too_many_arguments)]
 fn encode_adam_dispatch(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -264,8 +273,12 @@ fn encode_adam_dispatch(
     numel: u32,
     offset_bytes: usize,
     params: &AdamKernelParams,
+    full: bool,
 ) {
-    encoder.setComputePipelineState(pipeline);
+    if full {
+        encoder.setComputePipelineState(pipeline);
+    }
+    crate::replay_encode_runtime::record_adam_encoder_calls(if full { 15 } else { 10 });
 
     // SAFETY: FFI 境界 1/2。`setBuffer_offset_atIndex` は生存中の
     // `MTLBuffer` への参照を保持するのみで即座に読み書きしない
@@ -290,17 +303,21 @@ fn encode_adam_dispatch(
     // encode_sgd_dispatch` と同種のコメント参照）。
     unsafe {
         encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&numel).cast(), 4, 4);
-        encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&params.beta1).cast(), 4, 5);
-        encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&params.beta2).cast(), 4, 6);
-        encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&params.eps).cast(), 4, 7);
+        if full {
+            encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&params.beta1).cast(), 4, 5);
+            encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&params.beta2).cast(), 4, 6);
+            encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&params.eps).cast(), 4, 7);
+        }
         encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&params.weight_decay).cast(), 4, 8);
         encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&params.decay_factor).cast(), 4, 9);
         encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&params.step_size).cast(), 4, 10);
-        encoder.setBytes_length_atIndex(
-            std::ptr::NonNull::from(&params.bias_correction2_sqrt).cast(),
-            4,
-            11,
-        );
+        if full {
+            encoder.setBytes_length_atIndex(
+                std::ptr::NonNull::from(&params.bias_correction2_sqrt).cast(),
+                4,
+                11,
+            );
+        }
         encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&kind_decoupled_i).cast(), 4, 12);
         encoder.setBytes_length_atIndex(std::ptr::NonNull::from(&use_coupled_wd_i).cast(), 4, 13);
     }

@@ -21,7 +21,6 @@ use crate::encoder_args::{
     BufferArg, CheckedBufferArg, check_buffer_args, set_buffer_arg, set_buffer_arg_at, set_u32_args,
 };
 use crate::error::MetalError;
-use crate::index_buffer::MetalIndexBuffer;
 use crate::memory::map_metal_error;
 use crate::pipeline::{self, MtlPipeline};
 use crate::replay_c3_backward_model::{
@@ -152,7 +151,12 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
     }
 
     // 結線の検査（offset 付き・長さ・書き込み範囲の重なり）。
-    let dummy = MetalBuffer::new_with_data(&ctx, &[0.0f32]).map_err(launch_err)?;
+    let dummy = crate::replay_shared::readonly_dummy(&ctx).map_err(launch_err)?;
+    // grad（10）は書き込み可能なので、未使用でも共有の dummy を結線しない。
+    let grad_dummy = match grad_buf {
+        Some(_) => None,
+        None => Some(crate::replay_shared::writable_dummy(&ctx, &dummy).map_err(launch_err)?),
+    };
     let mut specs = vec![
         input_arg(&ids, 0),
         input_arg(&table, 1),
@@ -185,8 +189,8 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
         .map_err(|e| BackendError::InvalidArgument(format!("conv_pool_multi_backward: {e:?}")))?;
 
     let params_buf =
-        MetalIndexBuffer::new_with_u32(&ctx, &plan.params_u32()).map_err(launch_err)?;
-    let status = MetalIndexBuffer::new_with_u32(&ctx, &[0u32]).map_err(launch_err)?;
+        crate::replay_shared::params_table(&ctx, &plan.params_u32()).map_err(launch_err)?;
+    let status = crate::replay_small::status_arg(&ctx)?;
     let scalars = plan.u32_args();
 
     // 使わない枝の w・g は 1 要素のダミーを結線する（カーネルは枝の数を超えて読まない）。
@@ -196,10 +200,11 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
         info.buf.raw(),
         bits.buf.raw(),
         dx_buf.raw(),
-        params_buf.raw(),
-        dummy.raw(),
+        &*params_buf,
+        &*dummy,
     ];
     resources.extend(grad_buf.map(|b| b.raw()));
+    resources.extend(grad_dummy.as_deref());
     for (w, g) in &branch_views {
         resources.push(w.buf.raw());
         resources.push(g.buf.raw());
@@ -210,21 +215,24 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
     };
     let grid = plan.grid();
 
-    ctx.encode_with_status(
+    ctx.encode_with_status_at(
         "conv_pool_multi_backward",
         &resources,
         token,
-        status,
-        |encoder, status_raw| {
+        (status, 12),
+        |encoder, status| {
             encoder.setComputePipelineState(&k.bwd);
             for idx in 0..=11usize {
                 match by_index(idx) {
                     Some(a) => set_buffer_arg_at(encoder, a),
-                    None => set_buffer_arg(encoder, dummy.raw(), idx),
+                    None if idx == 10 => {
+                        set_buffer_arg(encoder, grad_dummy.as_deref().unwrap_or(&dummy), idx);
+                    }
+                    None => set_buffer_arg(encoder, &dummy, idx),
                 }
             }
-            set_buffer_arg(encoder, status_raw, 12);
-            set_buffer_arg(encoder, params_buf.raw(), 13);
+            status.bind(encoder);
+            set_buffer_arg(encoder, &params_buf, 13);
             set_u32_args(encoder, &scalars, 14);
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                 MTLSize {

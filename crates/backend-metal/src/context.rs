@@ -26,8 +26,11 @@ use objc2_metal::{
 };
 
 use crate::batch_state::{self, BatchMeta};
-use crate::buffer::MtlBuffer;
+use crate::buffer::{MetalBuffer, MtlBuffer};
 use crate::device::MetalOccupancyInfo;
+use crate::encoder_args::{
+    BufferArg, CheckedBufferArg, check_buffer_args, set_buffer_arg, set_buffer_arg_at,
+};
 use crate::error::MetalError;
 use crate::index_buffer::MetalIndexBuffer;
 use crate::pool_pending;
@@ -66,6 +69,11 @@ struct Batch {
     /// [`MetalContext::encode_with_status`]）。`tokens` と同じく `encode` と同一ロック区間で登録し、
     /// `synchronize_observed` が `waitUntilCompleted` 後に読んで該当トークンだけへ失敗を set する。
     status_checks: Vec<StatusCheck>,
+    /// status の束（R3。[`MetalContext::encode_with_status_at`] の削減ありが使う）。1 スロット 1 要素で、
+    /// 0 で確保し、バッチの寿命のあいだ使い回さない。最初のスロット要求で作る。
+    status_arena: Option<MetalBuffer>,
+    /// `status_arena` の使用済みスロット数（次に渡すスロットの位置）。
+    status_slots_used: usize,
 }
 
 /// テスト用: （コマンドバッファのラベル, エンコーダのラベル）。
@@ -74,9 +82,54 @@ type DebugLabels = (Option<String>, Option<String>);
 
 /// [`Batch::status_checks`] の 1 要素。GPU が非 0 を書いたら `token` へ `InvalidArgument` を登録する。
 struct StatusCheck {
-    status: MetalIndexBuffer,
+    status: StatusSource,
     token: DispatchFailureCell,
     label: &'static str,
+}
+
+/// [`StatusCheck`] が読む status の置き場所。
+enum StatusSource {
+    /// 呼び出しごとの 1 要素バッファ。
+    Owned(MetalIndexBuffer),
+    /// 同じバッチの [`Batch::status_arena`] の要素位置。
+    Slot(usize),
+}
+
+/// status の束の容量。スロットは dispatch 1 回に高々 1 個で、バッチはこの数で自動 flush する。
+const STATUS_ARENA_LEN: usize = batch_state::MAX_DISPATCHES_PER_BATCH;
+static STATUS_ARENA_ZEROS: [f32; STATUS_ARENA_LEN] = [0.0; STATUS_ARENA_LEN];
+
+/// [`MetalContext::encode_with_status_at`] へ渡す status。
+pub(crate) enum StatusArg {
+    /// 呼び出しごとの 1 要素バッファ（0 初期化済み）。
+    Owned(MetalIndexBuffer),
+    /// 開いているバッチの status の束の 1 スロット（同じロック区間で割り当てる）。
+    Slot,
+}
+
+/// encode のクロージャが status を結線する口（index は [`MetalContext::encode_with_status_at`] で決める）。
+pub(crate) struct StatusBinding<'a>(StatusBind<'a>);
+
+enum StatusBind<'a> {
+    Whole(&'a MtlBuffer, usize),
+    Slot(CheckedBufferArg<'a>),
+}
+
+impl StatusBinding<'_> {
+    /// status を結線する（dispatch より前に呼ぶ）。
+    pub(crate) fn bind(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        match &self.0 {
+            StatusBind::Whole(buf, index) => set_buffer_arg(encoder, buf, *index),
+            StatusBind::Slot(arg) => set_buffer_arg_at(encoder, arg),
+        }
+    }
+}
+
+/// [`MetalContext::encode_inner`] の status の受け取り方。
+enum StatusReq {
+    None,
+    Owned(MetalIndexBuffer),
+    Slot { index: usize },
 }
 
 // SAFETY: `MTLCommandBuffer`／`MTLComputeCommandEncoder`（objc2-metal
@@ -96,7 +149,8 @@ struct StatusCheck {
 // と同じ）。`StatusCheck` の push（`encode_inner`）・読み出し（`synchronize_observed`
 // の `read_to_vec_u32`）・drop（同ループ末尾。`MetalContext::drop` も `synchronize`
 // 経由）はすべて `batch` の `Mutex` のロック区間内で行い、`waitUntilCompleted()`
-// 後の読み出しのため GPU 書き込みとも競合しない。
+// 後の読み出しのため GPU 書き込みとも競合しない。`status_arena`（`MetalBuffer` の専有確保。中身は
+// `Retained<MTLBuffer>`）も同じ根拠で、確保・結線・読み出し・drop をすべて同じロック区間内で行う。
 unsafe impl Send for Batch {}
 
 /// [`MetalContext::batch`] が保持する開いているバッチ・commit 済みで
@@ -501,7 +555,9 @@ impl MetalContext {
     where
         F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
     {
-        self.encode_inner(label, resources, token, None, encode_fn)
+        self.encode_inner(label, resources, token, StatusReq::None, |encoder, _| {
+            encode_fn(encoder)
+        })
     }
 
     /// [`Self::encode`] に、カーネル内の境界検査失敗の通知先（`status`）を加えた版（イシュー #4365）。
@@ -530,9 +586,58 @@ impl MetalContext {
             label,
             resources,
             Some(token),
-            Some(status),
-            move |encoder| encode_fn(encoder, &raw),
+            StatusReq::Owned(status),
+            move |encoder, _| encode_fn(encoder, &raw),
         )
+    }
+
+    /// [`Self::encode_with_status`] の、status を結線する index を先に受け取る版（再生の部品が使う）。
+    ///
+    /// - `StatusArg::Owned`: 従来と同じ呼び出しごとのバッファを `status_index` へ結線する。
+    /// - `StatusArg::Slot`: 開いているバッチの status の束（0 で確保・使い回さない）の 1 要素を、同じロック区間で
+    ///   割り当てて offset 付きで結線する。完了時の判定と失敗の登録先（その `token` だけ）は `Owned` と同じ。
+    /// - `encode_fn` は受け取った [`StatusBinding::bind`] を dispatch より前に呼ぶ。
+    pub(crate) fn encode_with_status_at<F>(
+        &self,
+        label: &'static str,
+        resources: &[&MtlBuffer],
+        token: &DispatchFailureCell,
+        (status, status_index): (StatusArg, usize),
+        encode_fn: F,
+    ) -> Result<(), MetalError>
+    where
+        F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>, &StatusBinding<'_>),
+    {
+        match status {
+            StatusArg::Owned(status) => {
+                let raw = status.raw().retain();
+                self.encode_inner(
+                    label,
+                    resources,
+                    Some(token),
+                    StatusReq::Owned(status),
+                    move |encoder, _| {
+                        encode_fn(
+                            encoder,
+                            &StatusBinding(StatusBind::Whole(&raw, status_index)),
+                        );
+                    },
+                )
+            }
+            StatusArg::Slot => self.encode_inner(
+                label,
+                resources,
+                Some(token),
+                StatusReq::Slot {
+                    index: status_index,
+                },
+                move |encoder, binding| {
+                    if let Some(b) = binding {
+                        encode_fn(encoder, b);
+                    }
+                },
+            ),
+        }
     }
 
     /// [`Self::encode`]／[`Self::encode_with_status`] の共有本体（ロック区間・自動 flush・
@@ -542,11 +647,11 @@ impl MetalContext {
         label: &'static str,
         resources: &[&MtlBuffer],
         token: Option<&DispatchFailureCell>,
-        status: Option<MetalIndexBuffer>,
+        status: StatusReq,
         encode_fn: F,
     ) -> Result<(), MetalError>
     where
-        F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
+        F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>, Option<&StatusBinding<'_>>),
     {
         autoreleasepool(|_pool| {
             let mut slots = self.lock_batch("encode")?;
@@ -573,6 +678,8 @@ impl MetalContext {
                     in_flight: Vec::new(),
                     tokens: Vec::new(),
                     status_checks: Vec::new(),
+                    status_arena: None,
+                    status_slots_used: 0,
                 });
             }
             // 直前で `is_none()` なら新規構築し `Some` にしたばかりであり、
@@ -596,6 +703,11 @@ impl MetalContext {
                 encoder.setLabel(Some(&NSString::from_str(label)));
                 batch.encoder = Some(encoder);
             }
+            // スロットは encode より前に割り当てる（失敗なら何も積まずに返す）。
+            let slot = match &status {
+                StatusReq::Slot { .. } => Some(self.take_status_slot(batch)?),
+                _ => None,
+            };
             let encoder =
                 batch
                     .encoder
@@ -605,7 +717,35 @@ impl MetalContext {
                             .to_string(),
                     })?;
 
-            encode_fn(encoder);
+            match (&status, slot, batch.status_arena.as_ref()) {
+                (StatusReq::Slot { index }, Some(slot), Some(arena)) => {
+                    let arg = BufferArg {
+                        buf: arena,
+                        offset_elems: slot,
+                        numel: 1,
+                        elem_size: 4,
+                        writable: true,
+                        index: *index,
+                    };
+                    let mut checked = check_buffer_args(&[arg]).map_err(|e| {
+                        MetalError::BatchStateUnavailable {
+                            detail: format!("encode: status slot rejected: {e:?}"),
+                        }
+                    })?;
+                    let arg = checked
+                        .pop()
+                        .ok_or_else(|| MetalError::BatchStateUnavailable {
+                            detail: "encode: status slot check returned nothing".to_string(),
+                        })?;
+                    encode_fn(encoder, Some(&StatusBinding(StatusBind::Slot(arg))));
+                }
+                (StatusReq::Slot { .. }, _, _) => {
+                    return Err(MetalError::BatchStateUnavailable {
+                        detail: "encode: status arena missing after slot allocation".to_string(),
+                    });
+                }
+                _ => encode_fn(encoder, None),
+            }
 
             batch
                 .in_flight
@@ -613,7 +753,12 @@ impl MetalContext {
             if let Some(token) = token {
                 batch.tokens.push(token.clone());
             }
-            if let (Some(status), Some(token)) = (status, token) {
+            let source = match (status, slot) {
+                (StatusReq::Owned(status), _) => Some(StatusSource::Owned(status)),
+                (StatusReq::Slot { .. }, Some(slot)) => Some(StatusSource::Slot(slot)),
+                _ => None,
+            };
+            if let (Some(status), Some(token)) = (source, token) {
                 batch.status_checks.push(StatusCheck {
                     status,
                     token: token.clone(),
@@ -627,6 +772,23 @@ impl MetalContext {
             }
             Ok(())
         })
+    }
+
+    /// `batch` の status の束から次のスロット（要素位置）を割り当てる。束が無ければ 0 で作る。
+    /// バッチのロック区間内で呼ぶ（専有確保のためプール・バッチのロックを取らない）。
+    fn take_status_slot(&self, batch: &mut Batch) -> Result<usize, MetalError> {
+        if batch.status_slots_used >= STATUS_ARENA_LEN {
+            return Err(MetalError::BatchStateUnavailable {
+                detail: "encode: status arena exhausted".to_string(),
+            });
+        }
+        if batch.status_arena.is_none() {
+            batch.status_arena = Some(MetalBuffer::new_with_data(self, &STATUS_ARENA_ZEROS)?);
+            crate::replay_encode_runtime::record_small_buffers(1);
+        }
+        let slot = batch.status_slots_used;
+        batch.status_slots_used += 1;
+        Ok(slot)
     }
 
     /// 開いているバッチがあれば `endEncoding()` + `commit()` する
@@ -775,8 +937,22 @@ impl MetalContext {
                     // 内容が不定）。`waitUntilCompleted()` 済みのため GPU 書き込みは完了している。
                     // 非 0・長さ 0 は fail-closed で当該トークンだけへ失敗を登録し、`first_error` は
                     // 変えない（`synchronize()` は Ok のまま）。
+                    let arena = batch
+                        .status_checks
+                        .iter()
+                        .any(|c| matches!(c.status, StatusSource::Slot(_)))
+                        .then(|| batch.status_arena.as_ref().map(MetalBuffer::read_to_vec))
+                        .flatten();
                     for check in &batch.status_checks {
-                        let values = check.status.read_to_vec_u32();
+                        // 束が読めない・範囲外のスロットは空（＝失敗扱い）にする。
+                        let values = match &check.status {
+                            StatusSource::Owned(status) => status.read_to_vec_u32(),
+                            StatusSource::Slot(i) => arena
+                                .as_ref()
+                                .and_then(|a| a.get(*i))
+                                .map(|v| vec![v.to_bits()])
+                                .unwrap_or_default(),
+                        };
                         batch_state::apply_status_check(&check.token, check.label, &values);
                     }
                 }

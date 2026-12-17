@@ -22,7 +22,6 @@ use crate::encoder_args::{
     BufferArg, CheckedBufferArg, check_buffer_args, set_buffer_arg, set_buffer_arg_at, set_u32_args,
 };
 use crate::error::MetalError;
-use crate::index_buffer::MetalIndexBuffer;
 use crate::memory::{MetalBufferHandle, map_metal_error};
 use crate::pipeline::{self, MtlPipeline};
 use crate::replay_c3_fused_model::{BranchShape, MultiPlan, THREADS, plan_multi_forward};
@@ -237,7 +236,8 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
     }
 
     // 結線の検査（offset 付き・長さ・書き込み範囲の重なり）。
-    let dummy = MetalBuffer::new_with_data(&ctx, &[0.0f32]).map_err(launch_err)?;
+    // 未使用の結線（0〜10 の読み取り専用の枝・bias）にだけ使う。出力 11〜13 は常に実体。
+    let dummy = crate::replay_shared::readonly_dummy(&ctx).map_err(launch_err)?;
     let mut specs = vec![
         input_arg(&ids, 0),
         input_arg(&table, 1),
@@ -257,8 +257,8 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
     })?;
 
     let params = plan.params_u32();
-    let params_buf = MetalIndexBuffer::new_with_u32(&ctx, &params).map_err(launch_err)?;
-    let status = MetalIndexBuffer::new_with_u32(&ctx, &[0u32]).map_err(launch_err)?;
+    let params_buf = crate::replay_shared::params_table(&ctx, &params).map_err(launch_err)?;
+    let status = crate::replay_small::status_arg(&ctx)?;
     let scalars = plan.u32_args();
     let (gx, gy) = plan.grid();
 
@@ -269,8 +269,8 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
         pooled_buf.raw(),
         info_buf.raw(),
         bits_buf.raw(),
-        params_buf.raw(),
-        dummy.raw(),
+        &*params_buf,
+        &*dummy,
     ];
     for (w, b, m) in &branch_views {
         resources.push(w.buf.raw());
@@ -284,21 +284,21 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
         bound.iter().position(|&x| x == i).map(|p| &checked[p])
     };
 
-    ctx.encode_with_status(
+    ctx.encode_with_status_at(
         "embed_conv_pool_multi_forward",
         &resources,
         token,
-        status,
-        |encoder, status_raw| {
+        (status, 14),
+        |encoder, status| {
             encoder.setComputePipelineState(&k.fwd);
             for idx in 0..=13usize {
                 match by_index(idx) {
                     Some(a) => set_buffer_arg_at(encoder, a),
-                    None => set_buffer_arg(encoder, dummy.raw(), idx),
+                    None => set_buffer_arg(encoder, &dummy, idx),
                 }
             }
-            set_buffer_arg(encoder, status_raw, 14);
-            set_buffer_arg(encoder, params_buf.raw(), 15);
+            status.bind(encoder);
+            set_buffer_arg(encoder, &params_buf, 15);
             set_u32_args(encoder, &scalars, 16);
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                 MTLSize {
