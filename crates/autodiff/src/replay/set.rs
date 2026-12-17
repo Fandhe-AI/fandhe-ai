@@ -14,7 +14,8 @@ use fandhe_ai_tensor_core::{Device, DispatchFailureCell, Tensor};
 use super::key::StructKey;
 use super::lower::{ReplayPlan, build_plan};
 use super::run::{
-    PostUpdate, ReplayRunner, ReplayStepError, ShadowOutcome, StepInput, StepOutcome,
+    Launched, PostUpdate, ReplayRunner, ReplayStepError, ShadowOutcome, StagedInput, StepInput,
+    StepOutcome,
 };
 use super::state::{ParamLayout, PlanBuffers, ResidentState};
 use super::{Lowering, OptimizerKey, RecordSpec, UnsupportedReason};
@@ -81,6 +82,45 @@ pub(crate) struct SetCounters {
     pub(crate) fallbacks: Vec<(&'static str, usize)>,
 }
 
+/// 先読みの結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefetchOutcome {
+    /// 置き場に載せた。次の step の入口で指紋が一致すれば使う。
+    Staged,
+    /// 載せなかった（理由は `PrefetchCounters::discarded` の鍵と同じ）。次の step は入力から検査する。
+    Discarded(&'static str),
+}
+
+/// `submit` の結果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SetSubmit {
+    /// cb2 を積み終えた。`finish` を呼ぶまでほかの操作は拒否する。
+    InFlight,
+    /// 積まずに終わった（`Diverged`・`Unsupported`）。`finish` は不要。
+    Done(SetStep),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PrefetchCounters {
+    /// 置き場に載せた回数。
+    pub(crate) staged: usize,
+    /// 置き場を使った回数。
+    pub(crate) hits: usize,
+    /// 使わずに捨てた（載せなかった）理由ごとの回数。
+    pub(crate) discarded: Vec<(&'static str, usize)>,
+}
+
+struct StagedSlot {
+    input: StagedInput,
+    epoch: u64,
+}
+
+/// `submit` 済みで `finish` を待つ step。
+struct InFlightStep {
+    runner: u64,
+    waits_before: usize,
+}
+
 /// 記録で使う下ろし方の選び方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoweringChoice {
@@ -135,6 +175,13 @@ pub(crate) struct ReplaySet {
     /// 影で不一致になった構造キー（同じ形の再記録を繰り返さない）。
     rejected: HashSet<StructKey>,
     counters: SetCounters,
+    /// 前倒し（先読み・submit/finish）を使えるか。構築時に診断スイッチから決める。
+    prefetch: bool,
+    staged: Option<StagedSlot>,
+    /// 状態・計画が変わりうる操作のたびに進める。置き場はこれが一致するときだけ使う。
+    epoch: u64,
+    in_flight: Option<InFlightStep>,
+    prefetch_counters: PrefetchCounters,
 }
 
 /// 影を流す前の入力検査。違反は何も変えずに `InvalidArgument` で返す。
@@ -249,6 +296,72 @@ impl ReplaySet {
             state_current: false,
             rejected: HashSet::new(),
             counters: SetCounters::default(),
+            prefetch: super::prefetch_switch::on(),
+            staged: None,
+            epoch: 0,
+            in_flight: None,
+            prefetch_counters: PrefetchCounters::default(),
+        }
+    }
+
+    /// 前倒しの有無をスイッチによらず指定する（テスト用）。
+    #[cfg(test)]
+    pub(super) fn with_prefetch_for_test(mut self, on: bool) -> Self {
+        self.prefetch = on;
+        self
+    }
+
+    /// 構築済みの状態と実行器を置く（`try_record` の影の突き合わせを通さない。テスト用）。
+    #[cfg(test)]
+    pub(super) fn install_for_test(&mut self, state: ResidentState, runner: ReplayRunner) {
+        self.state = Some(state);
+        self.plans.push(runner);
+        self.state_current = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn state_for_test(&mut self) -> Option<&mut ResidentState> {
+        self.state.as_mut()
+    }
+
+    pub(crate) fn prefetch_counters(&self) -> PrefetchCounters {
+        self.prefetch_counters.clone()
+    }
+
+    fn count_discard(&mut self, why: &'static str) {
+        let d = &mut self.prefetch_counters.discarded;
+        match d.iter_mut().find(|(k, _)| *k == why) {
+            Some((_, n)) => *n += 1,
+            None => d.push((why, 1)),
+        }
+    }
+
+    /// 置き場があれば捨てて数える。
+    fn discard_staged(&mut self, why: &'static str) {
+        if self.staged.take().is_some() {
+            self.count_discard(why);
+        }
+    }
+
+    /// 状態・計画が変わりうる操作の前に呼ぶ。
+    fn invalidate_staged(&mut self, why: &'static str) {
+        self.epoch += 1;
+        self.discard_staged(why);
+    }
+
+    fn require_prefetch(&self) -> Result<(), AutodiffError> {
+        if self.prefetch {
+            Ok(())
+        } else {
+            Err(invalid("prefetch is off for this set"))
+        }
+    }
+
+    fn reject_in_flight(&self) -> Result<(), AutodiffError> {
+        if self.in_flight.is_some() {
+            Err(invalid("a submitted step is not finished"))
+        } else {
+            Ok(())
         }
     }
 
@@ -285,6 +398,8 @@ impl ReplaySet {
     }
 
     fn drop_all(&mut self) {
+        self.invalidate_staged("reset");
+        self.in_flight = None;
         self.state = None;
         self.plans.clear();
         self.rejected.clear();
@@ -310,26 +425,184 @@ impl ReplaySet {
     }
 
     /// 学習 1 step を再生する。状態が最新でない・知らない形は、何も書かずに `Unsupported` を返す。
+    /// 先読みの置き場があれば使う（指紋が一致したときだけ）。cb2 の commit は早めない。
     pub(crate) fn step(
         &mut self,
         ops: &dyn fandhe_ai_tensor_core::BackendOps,
         input: &StepInput<'_>,
     ) -> Result<SetStep, AutodiffError> {
+        self.reject_in_flight()?;
+        match self.launch(ops, input, false)? {
+            SetSubmit::Done(step) => Ok(step),
+            SetSubmit::InFlight => self.finish_inner(ops),
+        }
+    }
+
+    /// `step` の前半。cb2 を積んで投入し、待たずに戻る。`InFlight` なら `finish` で完了させる。
+    pub(crate) fn submit(
+        &mut self,
+        ops: &dyn fandhe_ai_tensor_core::BackendOps,
+        input: &StepInput<'_>,
+    ) -> Result<SetSubmit, AutodiffError> {
+        self.require_prefetch()?;
+        self.reject_in_flight()?;
+        self.launch(ops, input, true)
+    }
+
+    /// `submit` した step の待ち 2 以降を進める。
+    pub(crate) fn finish(
+        &mut self,
+        ops: &dyn fandhe_ai_tensor_core::BackendOps,
+    ) -> Result<SetStep, AutodiffError> {
+        self.require_prefetch()?;
+        self.finish_inner(ops)
+    }
+
+    /// `submit` → 次 step の先読み → `finish` を 1 回で行う。
+    pub(crate) fn step_with_lookahead(
+        &mut self,
+        ops: &dyn fandhe_ai_tensor_core::BackendOps,
+        input: &StepInput<'_>,
+        next: Option<&StepInput<'_>>,
+    ) -> Result<SetStep, AutodiffError> {
+        self.require_prefetch()?;
+        self.reject_in_flight()?;
+        match self.launch(ops, input, true)? {
+            SetSubmit::Done(step) => Ok(step),
+            SetSubmit::InFlight => {
+                if let Some(next) = next {
+                    self.prefetch(next)?;
+                }
+                self.finish_inner(ops)
+            }
+        }
+    }
+
+    /// 次の step の入力を先に検査して置き場へ載せる（デバイス・状態・RNG には触れない）。
+    /// - 置き場は 1 つだけ。載せる前に古い置き場を捨てる。
+    /// - 載せられない・検査に失敗した入力は載せず、エラーにもしない。次の step の入口が入力から検査し直す。
+    /// - `submit` から `finish` の間に呼ぶと、GPU の実行と重なる。
+    pub(crate) fn prefetch(
+        &mut self,
+        input: &StepInput<'_>,
+    ) -> Result<PrefetchOutcome, AutodiffError> {
+        self.require_prefetch()?;
+        self.discard_staged("replaced");
+        let ready = self.state_current && self.state.as_ref().is_some_and(|s| !s.is_poisoned());
+        let outcome = if !ready {
+            PrefetchOutcome::Discarded("state_not_imported")
+        } else if let Some(runner) = self.plans.iter().find(|r| r.accepts(input)) {
+            if runner.is_poisoned() {
+                PrefetchOutcome::Discarded("poisoned")
+            } else if let Some(input) = runner.stage_input(input) {
+                self.staged = Some(StagedSlot {
+                    input,
+                    epoch: self.epoch,
+                });
+                self.prefetch_counters.staged += 1;
+                PrefetchOutcome::Staged
+            } else {
+                PrefetchOutcome::Discarded("invalid_input")
+            }
+        } else {
+            PrefetchOutcome::Discarded("new_shape")
+        };
+        if let PrefetchOutcome::Discarded(why) = outcome {
+            self.count_discard(why);
+        }
+        Ok(outcome)
+    }
+
+    fn launch(
+        &mut self,
+        ops: &dyn fandhe_ai_tensor_core::BackendOps,
+        input: &StepInput<'_>,
+        early_commit: bool,
+    ) -> Result<SetSubmit, AutodiffError> {
         self.counters.waits_last_step = 0;
         self.counters.parts_last_step = 0;
         self.counters.batches_last_step = 0;
+        // 置き場は、使う・使わないにかかわらずこの step の入口で必ず消費する。
+        let staged = match self.staged.take() {
+            Some(slot) if slot.epoch == self.epoch => Some(slot.input),
+            Some(_) => {
+                self.count_discard("stale");
+                None
+            }
+            None => None,
+        };
+        let staged_given = staged.is_some();
         let Some(state) = self.state.as_mut().filter(|_| self.state_current) else {
-            return Ok(self.unsupported("state_not_imported"));
+            if staged_given {
+                self.count_discard("state_not_imported");
+            }
+            return Ok(SetSubmit::Done(self.unsupported("state_not_imported")));
         };
         let Some(idx) = self.plans.iter().position(|r| r.accepts(input)) else {
-            return Ok(self.unsupported("new_shape"));
+            if staged_given {
+                self.count_discard("new_shape");
+            }
+            return Ok(SetSubmit::Done(self.unsupported("new_shape")));
         };
         let runner = &mut self.plans[idx];
-        let before = runner.counters().waits_total;
-        let res = runner.step(ops, state, input);
-        let c = runner.counters();
+        let before = runner.counters();
+        let res = runner.submit(ops, state, input, staged, early_commit);
+        let after = runner.counters();
+        let serial = runner.serial();
+        if staged_given {
+            if after.staged_hits > before.staged_hits {
+                self.prefetch_counters.hits += 1;
+            } else if after.staged_mismatches > before.staged_mismatches {
+                self.count_discard("mismatch");
+            } else {
+                self.count_discard("not_run");
+            }
+        }
+        match res {
+            Ok(Launched::InFlight) => {
+                self.in_flight = Some(InFlightStep {
+                    runner: serial,
+                    waits_before: before.waits_total,
+                });
+                Ok(SetSubmit::InFlight)
+            }
+            Ok(Launched::Done(outcome)) => self
+                .conclude(idx, before.waits_total, Ok(outcome))
+                .map(SetSubmit::Done),
+            Err(e) => self
+                .conclude(idx, before.waits_total, Err(e))
+                .map(SetSubmit::Done),
+        }
+    }
+
+    fn finish_inner(
+        &mut self,
+        ops: &dyn fandhe_ai_tensor_core::BackendOps,
+    ) -> Result<SetStep, AutodiffError> {
+        let Some(info) = self.in_flight.take() else {
+            return Err(invalid("no submitted step to finish"));
+        };
+        let (Some(state), Some(idx)) = (
+            self.state.as_mut(),
+            self.plans.iter().position(|r| r.serial() == info.runner),
+        ) else {
+            self.drop_all();
+            return Err(invalid("the submitted step lost its plan or state"));
+        };
+        let res = self.plans[idx].finish(ops, state);
+        self.conclude(idx, info.waits_before, res)
+    }
+
+    /// 1 step の結末を数え、失敗なら計画（と状態）を捨てる。`Diverged`・失敗では置き場も捨てる。
+    fn conclude(
+        &mut self,
+        idx: usize,
+        waits_before: usize,
+        res: Result<StepOutcome, ReplayStepError>,
+    ) -> Result<SetStep, AutodiffError> {
+        let c = self.plans[idx].counters();
         self.counters.waits_last_step = c.waits_last_step;
-        self.counters.waits_total += c.waits_total - before;
+        self.counters.waits_total += c.waits_total - waits_before;
         self.counters.parts_last_step = c.parts_last_step;
         self.counters.batches_last_step = c.batches_last_step;
         match res {
@@ -339,10 +612,12 @@ impl ReplaySet {
             }
             Ok(StepOutcome::Diverged { .. }) => {
                 self.counters.steps_diverged += 1;
+                self.discard_staged("diverged");
                 Ok(SetStep::Diverged)
             }
             Err(ReplayStepError::NotRun(e)) => {
                 self.count("not_run");
+                self.discard_staged("not_run");
                 Err(e)
             }
             Err(ReplayStepError::Poisoned(e)) => {
@@ -350,6 +625,7 @@ impl ReplaySet {
                 if self.state.as_ref().is_some_and(|s| s.is_poisoned()) {
                     self.drop_all();
                 } else {
+                    self.discard_staged("poisoned");
                     self.plans.remove(idx);
                 }
                 Err(e)
@@ -363,6 +639,8 @@ impl ReplaySet {
         ops: &dyn fandhe_ai_tensor_core::BackendOps,
         a: &RecordInput<'_>,
     ) -> Result<RecordOutcome, AutodiffError> {
+        self.reject_in_flight()?;
+        self.invalidate_staged("record");
         let out = self.record_inner(ops, a);
         if self.state.as_ref().is_some_and(|s| s.is_poisoned()) {
             self.drop_all();
@@ -511,6 +789,8 @@ impl ReplaySet {
         ops: &dyn fandhe_ai_tensor_core::BackendOps,
         opt: &mut AdamW,
     ) -> Result<Vec<Tensor<f32>>, AutodiffError> {
+        self.reject_in_flight()?;
+        self.invalidate_staged("export");
         let Some(state) = self.state.as_ref() else {
             return Err(invalid("no resident state to export"));
         };
@@ -537,6 +817,8 @@ impl ReplaySet {
         opt: &AdamW,
         params: &[Tensor<f32>],
     ) -> Result<(), AutodiffError> {
+        self.reject_in_flight()?;
+        self.invalidate_staged("import");
         let Some(state) = self.state.as_mut() else {
             return Err(invalid("no resident state to import into"));
         };
@@ -556,6 +838,7 @@ impl ReplaySet {
         &self,
         ops: &dyn fandhe_ai_tensor_core::BackendOps,
     ) -> Result<Vec<Tensor<f32>>, AutodiffError> {
+        self.reject_in_flight()?;
         let state = self
             .state
             .as_ref()

@@ -10,7 +10,7 @@ use super::set::{RecordInput, RecordOutcome, ReplaySet, SetStep};
 use super::tests::{Cfg, adamw, build, tape_of};
 use crate::tape::{NodeId, Tape};
 
-struct Inputs {
+pub(super) struct Inputs {
     tape: Tape,
     params: Vec<NodeId>,
     loss: NodeId,
@@ -21,7 +21,7 @@ struct Inputs {
     host_params: Vec<Tensor<f32>>,
 }
 
-fn inputs() -> Inputs {
+pub(super) fn inputs() -> Inputs {
     inputs_with(&Cfg::default())
 }
 
@@ -72,7 +72,7 @@ impl Inputs {
         }
     }
 
-    fn record<'a>(&'a self, opt: &'a crate::nn::optim::AdamW) -> RecordInput<'a> {
+    pub(super) fn record<'a>(&'a self, opt: &'a crate::nn::optim::AdamW) -> RecordInput<'a> {
         RecordInput {
             tape: &self.tape,
             params: &self.params,

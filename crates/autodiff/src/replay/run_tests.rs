@@ -27,7 +27,7 @@ use super::tests::{Cfg, Spec, adamw, build, tape_of};
 use crate::nn::optim::{AdamW, OptimizerStateDict};
 use crate::var::Reduction;
 
-type Snapshot = (Vec<u32>, HashMap<String, Vec<u32>>);
+pub(super) type Snapshot = (Vec<u32>, HashMap<String, Vec<u32>>);
 type Edit = Box<dyn Fn(&mut Fixture)>;
 
 #[derive(Debug)]
@@ -105,7 +105,7 @@ enum Kind {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Inject {
+pub(super) enum Inject {
     Pooled,
     Upstream,
     Params,
@@ -119,8 +119,10 @@ pub(super) struct ReplayTestOps {
     dirty: Cell<bool>,
     pub(super) calls: RefCell<Vec<&'static str>>,
     fail: Cell<Option<(&'static str, usize, Kind)>>,
-    inject: Cell<Option<Inject>>,
-    fail_sync_at: Cell<Option<usize>>,
+    pub(super) inject: Cell<Option<Inject>>,
+    pub(super) fail_sync_at: Cell<Option<usize>>,
+    /// 待ち（`sync`）と早期投入（`submit`）の呼び出し順。
+    pub(super) log: RefCell<Vec<&'static str>>,
     /// 検査部品を未対応にする（空の呼び出しを含む）。
     nonfinite_unsupported: Cell<bool>,
     /// この語への検査を何も書かずに飛ばす（部品が走らなかった step の再現）。
@@ -137,6 +139,7 @@ impl ReplayTestOps {
             fail: Cell::new(None),
             inject: Cell::new(None),
             fail_sync_at: Cell::new(None),
+            log: RefCell::new(Vec::new()),
             nonfinite_unsupported: Cell::new(false),
             nonfinite_skip: Cell::new(None),
         }
@@ -233,10 +236,15 @@ impl BackendOps for ReplayTestOps {
     fn synchronize_device(&self) -> Result<(), BackendError> {
         let n = self.sync_calls.get() + 1;
         self.sync_calls.set(n);
+        self.log.borrow_mut().push("sync");
         self.dirty.set(false);
         if self.fail_sync_at.get() == Some(n) {
             return Err(BackendError::KernelLaunchFailed("sync failed".into()));
         }
+        Ok(())
+    }
+    fn submit_device_work(&self) -> Result<(), BackendError> {
+        self.log.borrow_mut().push("submit");
         Ok(())
     }
     fn supports_grouped_optimizer_step(&self) -> bool {
@@ -640,18 +648,18 @@ fn gemm_into(
     Ok(())
 }
 
-struct Fixture {
-    ops: ReplayTestOps,
-    state: ResidentState,
-    runner: ReplayRunner,
-    opt: AdamW,
-    ids: Tensor<i32>,
-    masks: Vec<Tensor<f32>>,
-    targets: Tensor<i32>,
+pub(super) struct Fixture {
+    pub(super) ops: ReplayTestOps,
+    pub(super) state: ResidentState,
+    pub(super) runner: ReplayRunner,
+    pub(super) opt: AdamW,
+    pub(super) ids: Tensor<i32>,
+    pub(super) masks: Vec<Tensor<f32>>,
+    pub(super) targets: Tensor<i32>,
     shapes: Vec<Vec<usize>>,
 }
 
-fn fixture(bias_correction: bool, post: PostUpdate) -> Fixture {
+pub(super) fn fixture(bias_correction: bool, post: PostUpdate) -> Fixture {
     try_fixture(bias_correction, post, NonFiniteMode::Host, |_| {}).expect("fixture")
 }
 
@@ -660,7 +668,7 @@ fn gpu_fixture(bias_correction: bool, post: PostUpdate) -> Fixture {
 }
 
 /// `prep` は runner の構築より前に合成バックエンドを調整する。
-fn try_fixture(
+pub(super) fn try_fixture(
     bias_correction: bool,
     post: PostUpdate,
     mode: NonFiniteMode,
@@ -730,39 +738,45 @@ impl Fixture {
 
     /// params・m・v・スカラーのビット列（`export_to_host` 経由）。
     fn snapshot(&mut self) -> Result<Snapshot, crate::AutodiffError> {
-        let token = DispatchFailureCell::new();
-        let out = self
-            .state
-            .export_to_host(&self.ops, &token, &mut self.opt)?;
-        let p = out
-            .iter()
-            .flat_map(|t| {
+        snapshot_of(&self.ops, &self.state, &mut self.opt)
+    }
+}
+
+/// params・m・v・スカラーのビット列（`export_to_host` 経由）。
+pub(super) fn snapshot_of(
+    ops: &ReplayTestOps,
+    state: &ResidentState,
+    opt: &mut AdamW,
+) -> Result<Snapshot, crate::AutodiffError> {
+    let token = DispatchFailureCell::new();
+    let out = state.export_to_host(ops, &token, opt)?;
+    let p = out
+        .iter()
+        .flat_map(|t| {
+            t.contiguous()
+                .as_slice()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let sd = opt
+        .state_dict()?
+        .into_iter()
+        .map(|(k, t)| {
+            (
+                k,
                 t.contiguous()
                     .as_slice()
                     .unwrap()
                     .iter()
                     .map(|v| v.to_bits())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let sd = self
-            .opt
-            .state_dict()?
-            .into_iter()
-            .map(|(k, t)| {
-                (
-                    k,
-                    t.contiguous()
-                        .as_slice()
-                        .unwrap()
-                        .iter()
-                        .map(|v| v.to_bits())
-                        .collect(),
-                )
-            })
-            .collect();
-        Ok((p, sd))
-    }
+                    .collect(),
+            )
+        })
+        .collect();
+    Ok((p, sd))
 }
 
 fn applied(o: Result<StepOutcome, ReplayStepError>) -> f32 {

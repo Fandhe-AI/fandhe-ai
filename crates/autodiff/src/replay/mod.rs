@@ -14,6 +14,9 @@ mod diag_tests;
 mod key;
 mod lower;
 pub(crate) mod nonfinite_switch;
+pub(crate) mod prefetch_switch;
+#[cfg(test)]
+mod prefetch_tests;
 mod run;
 #[cfg(test)]
 mod run_tests;

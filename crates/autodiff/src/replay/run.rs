@@ -3,8 +3,12 @@
 //! 1 step の流れ: 入力検査 → ホスト準備（dropout マスク・CSR）→ cb1 の encode → 待ち 1 → ホストの CE →
 //! cb2 の encode（逆伝播・予備・grouped AdamW・後処理）→ 待ち 2 → 検査 → スカラー確定。
 //!
+//! `step` は前半 `submit`（cb2 の encode まで。任意で早期投入）と後半 `finish`（待ち 2・検査・確定）に分かれ、
+//! 間に先読み（`StagedInput`）を挟める。`finish` までほかの `submit` は拒否する。
+//!
 //! 不変条件:
-//! - 入力の検査は、デバイスへ何かを書く前にすべて済ませる（失敗は `NotRun`）。
+//! - 入力の検査は、デバイスへ何かを書く前にすべて済ませる（失敗は `NotRun`）。先読みの結果は指紋が入力と
+//!   一致したときだけ使い、食い違えば捨てて検査し直す（検査を省く経路はない）。
 //! - 最初の部品が encode される前の失敗は `NotRun`（計画・状態とも無傷）。以後の失敗は計画を、
 //!   `encode_adamw` 以降の失敗は状態も poison する。ホストへ黙って落とさない。
 //! - 非有限は `Diverged`（params・m・v・スカラーを step 前へ戻す。密な VJP への切替は再生に無い）。
@@ -14,6 +18,7 @@
 //!   ビットを読む。部品が `Unsupported`・失敗・「走った」ビット欠落ならホスト検査へ戻らず `Err` にする。
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolNeed, PAD_FILL};
 use fandhe_ai_tensor_core::replay_parts::{
@@ -177,6 +182,9 @@ pub(crate) struct ReplayCounters {
     pub(crate) batches_last_step: usize,
     /// 影の実行回数（待ちは `waits_*` に数えない）。
     pub(crate) shadow_runs: usize,
+    /// 先読みの置き場を使った回数と、指紋の不一致で捨てた回数。
+    pub(crate) staged_hits: usize,
+    pub(crate) staged_mismatches: usize,
 }
 
 /// 失敗を `NotRun`／`Poisoned` のどちらにするかを決める進行段階。
@@ -981,6 +989,92 @@ struct Prepared {
     perm: Vec<u32>,
 }
 
+/// 先読みで検査済みの入力。`Prepared` は入力とレイアウトだけから決まる。
+/// - 使う前に `fp` を入力と全ビットで突き合わせる（ハッシュは使わない）。
+/// - 破棄の規則は `set.rs`。ここでは実行器の識別子と指紋だけを見る。
+pub(crate) struct StagedInput {
+    runner: u64,
+    fp: Fingerprint,
+    prepared: Prepared,
+}
+
+/// `check_inputs` が検証した入力の写し。`targets` は `Prepared` に入らないがここで検証済みなので含める。
+struct Fingerprint {
+    ids_shape: Vec<usize>,
+    ids: Vec<i32>,
+    targets_shape: Vec<usize>,
+    targets: Vec<i32>,
+    masks: MaskFingerprint,
+}
+
+enum MaskFingerprint {
+    /// `Prepared::masks` が入力のコピーなので、そちらと突き合わせる。
+    Additive,
+    Valid(Option<(Vec<usize>, Vec<bool>)>),
+}
+
+impl Fingerprint {
+    fn of(input: &StepInput<'_>) -> Self {
+        Self {
+            ids_shape: input.ids.shape().to_vec(),
+            ids: dense_vec_i32(input.ids),
+            targets_shape: input.targets.shape().to_vec(),
+            targets: dense_vec_i32(input.targets),
+            masks: match input.masks {
+                MaskInput::Additive(_) => MaskFingerprint::Additive,
+                MaskInput::Valid(v) => {
+                    MaskFingerprint::Valid(v.map(|m| (m.shape().to_vec(), m.host_slice().to_vec())))
+                }
+            },
+        }
+    }
+
+    fn matches(&self, prepared: &Prepared, input: &StepInput<'_>) -> bool {
+        let masks_match = match (&self.masks, input.masks) {
+            (MaskFingerprint::Additive, MaskInput::Additive(ts)) => {
+                ts.len() == prepared.masks.len()
+                    && ts.iter().zip(&prepared.masks).all(|(a, b)| {
+                        a.shape() == b.shape()
+                            && dense_vec_ref(a)
+                                .iter()
+                                .zip(dense_vec_ref(b).iter())
+                                .all(|(x, y)| x.to_bits() == y.to_bits())
+                    })
+            }
+            (MaskFingerprint::Valid(mine), MaskInput::Valid(theirs)) => match (mine, theirs) {
+                (None, None) => true,
+                (Some((shape, data)), Some(m)) => {
+                    m.shape() == shape.as_slice() && m.host_slice() == data.as_slice()
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        masks_match
+            && input.ids.shape() == self.ids_shape.as_slice()
+            && input.targets.shape() == self.targets_shape.as_slice()
+            && dense_vec_i32(input.ids) == self.ids
+            && dense_vec_i32(input.targets) == self.targets
+    }
+}
+
+/// `submit` の結果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Launched {
+    /// cb2 を積み終えた。`finish` で待ち 2 以降を進める。
+    InFlight,
+    /// 待ち 1 の後の `Diverged` で、cb2 を積まずに終わった。
+    Done(StepOutcome),
+}
+
+/// `submit` から `finish` の間に持ち越す値。
+struct InFlight {
+    _prep: Prepared,
+    host: HostValues,
+    pending: super::state::PendingAdamW,
+    gpu: bool,
+}
+
 /// ids から embedding 逆伝播の CSR を作る（計数ソート。行ごとの添字は昇順）。
 fn build_embedding_csr(ids: &[i32], vocab: usize) -> Result<(Vec<u32>, Vec<u32>), AutodiffError> {
     u32::try_from(ids.len()).map_err(|_| invalid("too many ids for a CSR"))?;
@@ -1079,7 +1173,11 @@ pub(crate) struct ReplayRunner {
     /// `Gpu` のときだけ持つ検査フラグ（語 0＝待ち 1 側・語 1＝待ち 2 側。`u32` のビット列）。
     /// 失敗トークンとは別にし、`Diverged` と `Poisoned` の区別を保つ。
     flags: Option<DeviceBuffer<f32>>,
+    serial: u64,
+    inflight: Option<InFlight>,
 }
+
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 impl ReplayRunner {
     /// 非有限の検査の置き場は診断用の切り替え（既定は `Host`）から決める。
@@ -1161,6 +1259,8 @@ impl ReplayRunner {
             token: DispatchFailureCell::new(),
             mode,
             flags,
+            serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
+            inflight: None,
         })
     }
 
@@ -1173,7 +1273,6 @@ impl ReplayRunner {
         self.counters
     }
 
-    #[cfg(test)]
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -1202,46 +1301,123 @@ impl ReplayRunner {
         Ok((mm, mem.download(&self.step.bias_stage)?))
     }
 
-    /// 学習 1 step を流す。
+    /// 学習 1 step を流す（テスト用）。cb2 の commit を早めず、先読みの置き場も使わない。
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         ops: &dyn BackendOps,
         state: &mut ResidentState,
         input: &StepInput<'_>,
     ) -> Result<StepOutcome, ReplayStepError> {
+        match self.submit(ops, state, input, None, false)? {
+            Launched::Done(outcome) => Ok(outcome),
+            Launched::InFlight => self.finish(ops, state),
+        }
+    }
+
+    /// 学習 1 step の前半（cb2 の encode まで）を流す。`InFlight` なら [`Self::finish`] で完了させる。
+    /// - `staged`: 先読みの結果。指紋が入力と一致したときだけ使い、食い違えば捨てて入力から検査し直す。
+    /// - `early_commit`: cb2 を待たずに投入する（`submit_device_work`）。
+    /// - 失敗: `step` と同じ段階分け。`InFlight` の間はほかの `submit` を `NotRun` で拒否する。
+    pub(crate) fn submit(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+        input: &StepInput<'_>,
+        staged: Option<StagedInput>,
+        early_commit: bool,
+    ) -> Result<Launched, ReplayStepError> {
         if self.poisoned {
             return Err(ReplayStepError::Poisoned(invalid("runner is poisoned")));
         }
         if state.is_poisoned() {
             return Err(ReplayStepError::Poisoned(invalid("state is poisoned")));
         }
+        if self.inflight.is_some() {
+            return Err(ReplayStepError::NotRun(invalid(
+                "a step is already in flight",
+            )));
+        }
         self.counters.waits_last_step = 0;
         self.counters.parts_last_step = 0;
         self.counters.batches_last_step = 0;
         let mut stage = Stage::Pre;
-        let ran = self.run(ops, state, input, &mut stage);
+        match self.run_first(ops, state, input, staged, early_commit, &mut stage) {
+            Ok(Launched::InFlight) => Ok(Launched::InFlight),
+            Ok(Launched::Done(outcome)) => {
+                self.counters.batches_last_step = self.counters.waits_last_step;
+                self.count_outcome(outcome);
+                Ok(Launched::Done(outcome))
+            }
+            Err(e) => {
+                self.counters.batches_last_step = self.counters.waits_last_step;
+                Err(self.fail(state, stage, e))
+            }
+        }
+    }
+
+    /// [`Self::submit`] が `InFlight` を返した step を、待ち 2・検査・確定まで進める。
+    /// 失敗は `StateDirty` 相当（計画と状態を poison する）。
+    pub(crate) fn finish(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+    ) -> Result<StepOutcome, ReplayStepError> {
+        let Some(fl) = self.inflight.take() else {
+            return Err(ReplayStepError::NotRun(invalid("no step is in flight")));
+        };
+        let ran = self.run_second(ops, state, fl);
         self.counters.batches_last_step = self.counters.waits_last_step;
         match ran {
             Ok(outcome) => {
-                match outcome {
-                    StepOutcome::Applied { .. } => self.counters.steps_applied += 1,
-                    StepOutcome::Diverged { .. } => self.counters.steps_diverged += 1,
-                }
+                self.count_outcome(outcome);
                 Ok(outcome)
             }
-            Err(e) => Err(match stage {
-                Stage::Pre | Stage::FirstPart => ReplayStepError::NotRun(e),
-                Stage::Active => {
-                    self.poisoned = true;
-                    ReplayStepError::Poisoned(e)
-                }
-                Stage::StateDirty => {
-                    self.poisoned = true;
-                    state.poison();
-                    ReplayStepError::Poisoned(e)
-                }
-            }),
+            Err(e) => Err(self.fail(state, Stage::StateDirty, e)),
         }
+    }
+
+    fn count_outcome(&mut self, outcome: StepOutcome) {
+        match outcome {
+            StepOutcome::Applied { .. } => self.counters.steps_applied += 1,
+            StepOutcome::Diverged { .. } => self.counters.steps_diverged += 1,
+        }
+    }
+
+    fn fail(
+        &mut self,
+        state: &mut ResidentState,
+        stage: Stage,
+        e: AutodiffError,
+    ) -> ReplayStepError {
+        match stage {
+            Stage::Pre | Stage::FirstPart => ReplayStepError::NotRun(e),
+            Stage::Active => {
+                self.poisoned = true;
+                ReplayStepError::Poisoned(e)
+            }
+            Stage::StateDirty => {
+                self.poisoned = true;
+                state.poison();
+                ReplayStepError::Poisoned(e)
+            }
+        }
+    }
+
+    /// 実行器の識別子（先読みの置き場がどの実行器向けかを照合する）。
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// 先読みした入力を検査し、使える形の置き場を作る。デバイス・状態・RNG には触れない。
+    /// 検査に失敗したら `None`（エラーは返さず、その step の入口が同じ検査をやり直して `NotRun` にする）。
+    pub(crate) fn stage_input(&self, input: &StepInput<'_>) -> Option<StagedInput> {
+        let prepared = self.check_inputs(input).ok()?;
+        Some(StagedInput {
+            runner: self.serial,
+            fp: Fingerprint::of(input),
+            prepared,
+        })
     }
 
     fn wait(&mut self, ops: &dyn BackendOps) -> Result<(), AutodiffError> {
@@ -1350,14 +1526,16 @@ impl ReplayRunner {
         })
     }
 
-    fn run(
+    fn run_first(
         &mut self,
         ops: &dyn BackendOps,
         state: &mut ResidentState,
         input: &StepInput<'_>,
+        staged: Option<StagedInput>,
+        early_commit: bool,
         stage: &mut Stage,
-    ) -> Result<StepOutcome, AutodiffError> {
-        let prep = self.begin(ops, state, input)?;
+    ) -> Result<Launched, AutodiffError> {
+        let prep = self.begin_with(ops, state, input, staged)?;
         let pending = state.prepare_adamw(input.lr, input.weight_decay)?;
         let gpu = self.mode == NonFiniteMode::Gpu;
 
@@ -1378,7 +1556,7 @@ impl ReplayRunner {
 
         let host = match self.host_phase(ops, state, input, &prep, gpu)? {
             Ok(h) => h,
-            Err(at) => return Ok(StepOutcome::Diverged { at }),
+            Err(at) => return Ok(Launched::Done(StepOutcome::Diverged { at })),
         };
         self.encode_backward(ops, state, &prep, &host)?;
         self.counters.parts_last_step += self.lay.parts_backward();
@@ -1387,9 +1565,28 @@ impl ReplayRunner {
             self.encode_check_wait2(ops, state)?;
         }
         self.counters.parts_last_step += self.lay.parts_update(&self.post) + usize::from(gpu);
+        if early_commit {
+            ops.submit_device_work()?;
+        }
+        // cb2 が読むホスト配列（CSR など）は `finish` まで手放さない。
+        self.inflight = Some(InFlight {
+            _prep: prep,
+            host,
+            pending,
+            gpu,
+        });
+        Ok(Launched::InFlight)
+    }
+
+    fn run_second(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &mut ResidentState,
+        fl: InFlight,
+    ) -> Result<StepOutcome, AutodiffError> {
         self.wait(ops)?;
 
-        let diverged = if gpu {
+        let diverged = if fl.gpu {
             self.check_after_wait2_gpu(ops, state)?
         } else {
             self.check_after_wait2(ops, state)?
@@ -1401,20 +1598,39 @@ impl ReplayRunner {
             self.wait(ops)?;
             return Ok(StepOutcome::Diverged { at });
         }
-        state.commit_adamw(pending)?;
-        Ok(StepOutcome::Applied { loss: host.loss })
+        state.commit_adamw(fl.pending)?;
+        Ok(StepOutcome::Applied { loss: fl.host.loss })
     }
 
     /// 状態・デバイスの照合と入力の検査（デバイスへは書かない）。
     fn begin(
-        &self,
+        &mut self,
         ops: &dyn BackendOps,
         state: &ResidentState,
         input: &StepInput<'_>,
     ) -> Result<Prepared, AutodiffError> {
+        self.begin_with(ops, state, input, None)
+    }
+
+    /// `begin` に先読みの置き場を足した版。照合（状態・デバイス）は置き場の有無によらず先に行う。
+    /// 置き場は、実行器が一致し指紋が入力と一致したときだけ使う。それ以外は捨て、`check_inputs` をやり直す。
+    fn begin_with(
+        &mut self,
+        ops: &dyn BackendOps,
+        state: &ResidentState,
+        input: &StepInput<'_>,
+        staged: Option<StagedInput>,
+    ) -> Result<Prepared, AutodiffError> {
         self.bufs.validate(state)?;
         if ops.device() != self.plan.key.device {
             return Err(BackendError::DeviceMismatch.into());
+        }
+        if let Some(s) = staged {
+            if s.runner == self.serial && s.fp.matches(&s.prepared, input) {
+                self.counters.staged_hits += 1;
+                return Ok(s.prepared);
+            }
+            self.counters.staged_mismatches += 1;
         }
         self.check_inputs(input)
     }
