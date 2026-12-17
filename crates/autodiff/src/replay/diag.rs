@@ -116,7 +116,7 @@ pub struct __ReplayCounters {
     pub fallbacks: Vec<(&'static str, usize)>,
 }
 
-/// 再生計画の下ろし方。`A` が既定、`B` は融合部品（明示したときだけ使う）。
+/// 再生計画の下ろし方。`with_lowering` で明示して選ぶ（`new` は記録時に自動で決める）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum __ReplayLowering {
     A,
@@ -135,21 +135,21 @@ impl Default for __ReplayTrainer {
 }
 
 impl __ReplayTrainer {
-    /// 計画数の上限は 4。
+    /// 計画数の上限は 4。下ろし方は記録時に決める（Metal は B、ほかと B が扱えない形は A）。
     pub fn new() -> Self {
         Self {
             set: ReplaySet::with_default_plans(),
         }
     }
 
-    /// 計画数の上限を指定する（0 は Err）。
+    /// 計画数の上限を指定する（0 は Err）。下ろし方は `new` と同じ自動。
     pub fn with_max_plans(n: usize) -> Result<Self, AutodiffError> {
         Ok(Self {
             set: ReplaySet::new(n)?,
         })
     }
 
-    /// 下ろし方と計画数の上限を指定する（0 は Err）。`new` と `with_max_plans` は A。
+    /// 下ろし方と計画数の上限を指定する（0 は Err）。指定した下ろし方だけを使う。
     pub fn with_lowering(n: usize, lowering: __ReplayLowering) -> Result<Self, AutodiffError> {
         let l = match lowering {
             __ReplayLowering::A => Lowering::A,

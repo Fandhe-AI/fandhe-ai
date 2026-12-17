@@ -257,6 +257,18 @@ fn run_with(
     d: &Dims,
     sched: &[usize],
 ) {
+    run_entry(Some(lowering), lowering, bias_correction, mode, d, sched);
+}
+
+/// `explicit` が `None` のときは下ろし方を指定しない入口（`new`）を使う。`lowering` は部品数で確かめる下ろし方。
+fn run_entry(
+    explicit: Option<__ReplayLowering>,
+    lowering: __ReplayLowering,
+    bias_correction: bool,
+    mode: Mode,
+    d: &Dims,
+    sched: &[usize],
+) {
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
     let ops = CpuBackendOps::new();
     let init = init_params(d);
@@ -269,9 +281,9 @@ fn run_with(
         params: init,
         opt: new_opt(bias_correction),
     };
-    let mut tr = match lowering {
-        __ReplayLowering::A => __ReplayTrainer::new(),
-        __ReplayLowering::B => __ReplayTrainer::with_lowering(4, lowering).unwrap(),
+    let mut tr = match explicit {
+        None => __ReplayTrainer::new(),
+        Some(l) => __ReplayTrainer::with_lowering(4, l).unwrap(),
     };
     let mut seen: Vec<usize> = Vec::new();
 
@@ -412,6 +424,16 @@ fn aligned_each_step_matches_eager_without_bias_correction() {
 }
 
 const MODES: [Mode; 3] = [Mode::FreeRun, Mode::PerStepExport, Mode::Aligned];
+
+/// CPU では、下ろし方を指定しない入口は A になる（部品数が A の式）。
+#[test]
+fn default_entry_lowers_as_a_on_cpu() {
+    for mode in MODES {
+        for bc in [true, false] {
+            run_entry(None, __ReplayLowering::A, bc, mode, &small(), &SCHED);
+        }
+    }
+}
 
 #[test]
 fn lowering_b_matches_eager_with_bias_correction() {

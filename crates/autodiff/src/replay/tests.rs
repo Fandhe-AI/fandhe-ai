@@ -638,20 +638,80 @@ fn lowering_b_plan_has_fused_parts_and_no_transposed_intermediate() {
 }
 
 #[test]
-fn default_lowering_is_a() {
+fn default_lowering_is_auto_and_explicit_is_fixed() {
     use super::diag::__ReplayLowering;
-    let set = super::set::ReplaySet::with_default_plans();
-    assert_eq!(set.lowering_for_test(), Lowering::A);
+    use super::set::{LoweringChoice, ReplaySet};
     assert_eq!(
-        super::set::ReplaySet::new(2).unwrap().lowering_for_test(),
-        Lowering::A
+        ReplaySet::with_default_plans().lowering_for_test(),
+        LoweringChoice::Auto
     );
     assert_eq!(
-        super::set::ReplaySet::with_lowering(2, Lowering::B)
-            .unwrap()
-            .lowering_for_test(),
-        Lowering::B
+        ReplaySet::new(2).unwrap().lowering_for_test(),
+        LoweringChoice::Auto
     );
-    assert!(super::diag::__ReplayTrainer::with_lowering(0, __ReplayLowering::B).is_err());
+    for l in [Lowering::A, Lowering::B] {
+        assert_eq!(
+            ReplaySet::with_lowering(2, l).unwrap().lowering_for_test(),
+            LoweringChoice::Fixed(l)
+        );
+    }
+    assert!(super::diag::__ReplayTrainer::with_lowering(0, __ReplayLowering::A).is_err());
     assert!(super::diag::__ReplayTrainer::with_lowering(1, __ReplayLowering::B).is_ok());
+}
+
+#[test]
+fn auto_picks_a_except_on_metal() {
+    use super::set::LoweringChoice::{Auto, Fixed};
+    use fandhe_ai_tensor_core::Device;
+    assert_eq!(Auto.first(Device::Cpu), Lowering::A);
+    assert_eq!(Auto.first(Device::Cuda(0)), Lowering::A);
+    #[cfg(target_os = "macos")]
+    assert_eq!(Auto.first(Device::Metal), Lowering::B);
+    for d in [Device::Cpu, Device::Cuda(0)] {
+        assert_eq!(Fixed(Lowering::A).first(d), Lowering::A);
+        assert_eq!(Fixed(Lowering::B).first(d), Lowering::B);
+    }
+}
+
+#[test]
+fn auto_falls_back_to_a_when_b_cannot_lower_the_shape() {
+    use super::set::{LoweringChoice, build_plan_with_fallback};
+    let fallback = |c: &Cfg, choice, first| {
+        let tape = tape_of(c.mode);
+        let (params, loss) = build(&tape, c);
+        let mut s = Spec::new(params, loss, c);
+        s.lowering = first;
+        let mut rec = s.rec();
+        build_plan_with_fallback(&tape, &mut rec, choice).map(|p| p.key.lowering)
+    };
+    let four = Cfg {
+        ks: vec![3, 5, 3, 3],
+        ..Cfg::default()
+    };
+    let (auto, fixed_b) = (LoweringChoice::Auto, LoweringChoice::Fixed(Lowering::B));
+    // 自動の B は A で作り直し、キーは実際に使った A になる。
+    assert_eq!(fallback(&four, auto, Lowering::B), Ok(Lowering::A));
+    // 明示した B は従来どおり拒否する。A の明示はそのまま A。
+    assert_eq!(
+        fallback(&four, fixed_b, Lowering::B),
+        Err(R::LoweringUnsupported)
+    );
+    assert_eq!(
+        fallback(&four, LoweringChoice::Fixed(Lowering::A), Lowering::A),
+        Ok(Lowering::A)
+    );
+    // B が扱える形は自動でも B のまま。
+    let c = Cfg::default();
+    assert_eq!(fallback(&c, auto, Lowering::B), Ok(Lowering::B));
+    // N < 2 は A でも作れない（前提検査で落ちる）。自動でも同じ理由を返す。
+    let one = Cfg { b: 1, ..c };
+    for (choice, first) in [
+        (auto, Lowering::B),
+        (LoweringChoice::Fixed(Lowering::A), Lowering::A),
+    ] {
+        assert!(matches!(
+            fallback(&one, choice, first),
+            Err(R::UnsupportedOp(_))
+        ));
+    }
 }
