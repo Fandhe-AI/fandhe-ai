@@ -296,6 +296,19 @@ fn pooled_slots(lay: &Layout) -> Vec<SlotId> {
     }
 }
 
+/// いずれかのスロットが空でないか。スロットの取得失敗は `Err` で返す（空と同一視しない）。
+fn any_slot_nonempty(
+    bufs: &PlanBuffers,
+    slots: impl IntoIterator<Item = SlotId>,
+) -> Result<bool, AutodiffError> {
+    for s in slots {
+        if bufs.slot(s)?.numel() > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn bad_plan(what: &str) -> AutodiffError {
     invalid(format!(
         "plan does not match the replay loop ({what}): {}",
@@ -1730,9 +1743,7 @@ impl ReplayRunner {
             Front::B { .. } => 1,
         };
         if gpu {
-            let expect_ran = pooled_slots(lay)
-                .iter()
-                .any(|&s| bufs.slot(s).is_ok_and(|b| b.numel() > 0));
+            let expect_ran = any_slot_nonempty(bufs, pooled_slots(lay))?;
             let bits = read_flag_word(&got[front_len + 2], (WORD_WAIT1, BIT_POOLED), expect_ran)?;
             if bits & BIT_POOLED != 0 {
                 return Ok(Err(DivergePoint::AfterWait1Pooled));
@@ -2146,11 +2157,7 @@ impl ReplayRunner {
             return Err(invalid("download_many returned a wrong count"));
         };
         let expect_ran = state.params().numel() > 0
-            || self
-                .lay
-                .branches
-                .iter()
-                .any(|br| self.bufs.slot(br.grad).is_ok_and(|b| b.numel() > 0));
+            || any_slot_nonempty(&self.bufs, self.lay.branches.iter().map(|br| br.grad))?;
         let bits = read_flag_word(
             word,
             (WORD_WAIT2, BIT_UPSTREAM | BIT_PARAMS | BIT_MOMENTS),

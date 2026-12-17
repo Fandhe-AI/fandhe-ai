@@ -1,4 +1,4 @@
-//! 再生の非有限検査（`shaders/replay_nonfinite.metal`）の起動計画と、カーネルの逐語ホストモデル。
+//! 再生の非有限検査（`shaders/replay_nonfinite.metal`）の起動計画と、カーネルの逐語ホストモデル（モデルはテスト限定）。
 //!
 //! - 役割: `replay_nonfinite.rs`（macOS 限定）が、結線・encode より前に [`plan_nonfinite`] を呼ぶ。
 //!   `objc2` に触れないので cfg なしで、Linux CI で単体テストが回る。
@@ -14,8 +14,9 @@ use fandhe_ai_tensor_core::replay_parts::NONFINITE_RAN_BIT;
 /// 1 回の dispatch が読む区間の最大数（カーネルの `s0`〜`s3`）。
 pub const GROUP_LANES: usize = 4;
 
-/// 指数部のマスク。
-pub const EXP_MASK: u32 = 0x7f80_0000;
+/// 指数部のマスク（テスト限定のモデル用）。
+#[cfg(test)]
+const EXP_MASK: u32 = 0x7f80_0000;
 
 /// 検査対象 1 区間（確保実体の論理長 `buf_len` の内側に `[offset, offset+len)` があること）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +47,9 @@ fn invalid(msg: String) -> BackendError {
     BackendError::InvalidArgument(msg)
 }
 
-/// 指数部のビットだけで非有限（NaN・±Inf）を判定する。
-pub fn is_non_finite_bits(bits: u32) -> bool {
+/// 指数部のビットだけで非有限（NaN・±Inf）を判定する（テスト限定のモデル）。
+#[cfg(test)]
+fn is_non_finite_bits(bits: u32) -> bool {
     bits & EXP_MASK == EXP_MASK
 }
 
@@ -116,8 +118,11 @@ pub fn plan_nonfinite(
     Ok(groups)
 }
 
-/// カーネル 1 スレッドの逐語モデル。`srcs[lane]` は区間の先頭から数えた `u32` 列（f32 のビット）。
-pub fn thread_model(g: &GroupLaunch, srcs: &[&[u32]; GROUP_LANES], gid: u32, flags: &mut u32) {
+/// カーネル 1 スレッドの逐語モデル（テスト限定。`plan_nonfinite` が作った計画と十分な長さの `srcs` を前提にする）。
+///
+/// `srcs[lane]` は区間の先頭から数えた `u32` 列（f32 のビット）。
+#[cfg(test)]
+fn thread_model(g: &GroupLaunch, srcs: &[&[u32]; GROUP_LANES], gid: u32, flags: &mut u32) {
     if gid >= g.total {
         return;
     }
@@ -141,13 +146,9 @@ pub fn thread_model(g: &GroupLaunch, srcs: &[&[u32]; GROUP_LANES], gid: u32, fla
     }
 }
 
-/// 全スレッド（末尾のスレッドグループの余りを含む）を流した後のフラグの語。
-pub fn run_model(
-    g: &GroupLaunch,
-    srcs: &[&[u32]; GROUP_LANES],
-    threadgroup: u32,
-    flags: u32,
-) -> u32 {
+/// 全スレッド（末尾のスレッドグループの余りを含む）を流した後のフラグの語（テスト限定。`threadgroup > 0` を前提にする）。
+#[cfg(test)]
+fn run_model(g: &GroupLaunch, srcs: &[&[u32]; GROUP_LANES], threadgroup: u32, flags: u32) -> u32 {
     let mut f = flags;
     let groups = g.total.div_ceil(threadgroup);
     for gid in 0..groups * threadgroup {
