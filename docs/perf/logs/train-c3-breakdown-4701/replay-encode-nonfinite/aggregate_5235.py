@@ -380,8 +380,11 @@ def cell(xs):
     return "%.1f [%s]" % (m, rng(xs)) if m is not None else "不成立（n=%d）" % len(xs)
 
 
-def judge(hi, lo):
-    """Δ = med(hi) − med(lo)、S_pair = max(hi の範囲, lo の範囲)。戻り値 (Δ, S_pair, 判定)。"""
+def judge(hi, lo, blocked=None):
+    """Δ = med(hi) − med(lo)、S_pair = max(hi の範囲, lo の範囲)。戻り値 (Δ, S_pair, 判定)。
+    blocked（hard 条件の不成立の文字列の一覧）があれば判定不能（PROCEDURE.txt 3.）。"""
+    if blocked:
+        return None, None, "判定不能（hard 条件の不成立: %s）" % "; ".join(blocked)
     if med(hi) is None or med(lo) is None:
         return None, None, "判定不能（有効な round が %d 未満）" % MIN_RUNS
     d = med(hi) - med(lo)
@@ -400,11 +403,14 @@ def aggregate(root):
     trace_dir = os.path.join(root, "trace")
     print("# aggregate_5235 の出力（値は µs。中央値 [min〜max]。run 内は step の中央値、表は有効な run の中央値）")
     hard_fail = []
-    plain = {a: [] for a in ARMS}
+    # 判定を止める hard 条件の不成立。腕ごと（jsonl・stamps.tsv の不成立）と round 全体（loss_first 不一致）。
+    # trace の質（cb の行数・周期など）の不成立は有効条件で、trace・ホストの記述だけから外す。
+    hard_arm = {a: [] for a in ARMS}
+    hard_round = {}
     plain_r = {a: {} for a in ARMS}
-    stamp = {a: [] for a in ARMS}
-    shost = {a: [] for a in ARMS}
-    tr = {a: [] for a in ARMS}
+    stamp_r = {a: {} for a in ARMS}
+    shost_r = {a: {} for a in ARMS}
+    tr_r = {a: {} for a in ARMS}
     loss_first = {}
     for r in ROUNDS:
         for a in ARMS:
@@ -413,8 +419,8 @@ def aggregate(root):
             bad = jsonl_ok(jp, a, STEPS_PLAIN)
             if bad:
                 hard_fail.append("plain-%s r%d: %s" % (a, r, ",".join(bad)))
+                hard_arm[a].append("plain r%d" % r)
             else:
-                plain[a].append(jp["step_us_median"])
                 plain_r[a][r] = jp["step_us_median"]
                 loss_first.setdefault(r, []).append(("plain-" + a, jp["loss_first"]))
             p = os.path.join(steps_dir, "r%d-stamp-%s.jsonl" % (r, a))
@@ -425,24 +431,45 @@ def aggregate(root):
                 bad = h["reasons"]
             if bad:
                 hard_fail.append("stamp-%s r%d: %s" % (a, r, ",".join(bad)))
+                hard_arm[a].append("stamp r%d" % r)
             else:
-                stamp[a].append(jp["step_us_median"])
-                shost[a].append(h["med"])
+                stamp_r[a][r] = jp["step_us_median"]
+                shost_r[a][r] = h["med"]
                 loss_first.setdefault(r, []).append(("stamp-" + a, jp["loss_first"]))
             d = os.path.join(trace_dir, "tstamp-%s-r%d" % (a, r))
             if not os.path.isdir(d):
                 hard_fail.append("tstamp-%s r%d: 欠け" % (a, r))
+                hard_arm[a].append("tstamp r%d 欠け" % r)
                 continue
+            tj = read_step(os.path.join(d, "example.jsonl"))
+            hbad = jsonl_ok(tj, a, STEPS_TRACE) or host_values(os.path.join(d, "stamps.tsv"), STEPS_TRACE)["reasons"]
+            if hbad:
+                hard_arm[a].append("tstamp r%d" % r)
+            else:
+                loss_first.setdefault(r, []).append(("tstamp-" + a, tj["loss_first"]))
             t = trace_run(d, a)
             if not t["valid"]:
                 hard_fail.append("tstamp-%s r%d: %s" % (a, r, ";".join(t["reasons"])))
                 continue
-            tr[a].append(t)
-            loss_first.setdefault(r, []).append(("tstamp-" + a, t["jsonl"]["loss_first"]))
+            tr_r[a][r] = t
     for r in ROUNDS:
         vals = loss_first.get(r, [])
         if vals and not all(loss_close(vals[0][1], x) for _, x in vals[1:]):
             hard_fail.append("loss_first 不一致 r%d: %s" % (r, vals))
+            hard_round[r] = "loss_first 不一致 r%d" % r
+    # hard 条件が不成立の round・腕は有効性から外す（round 全体の不成立は全腕）。
+    def valid(a, r):
+        return r not in hard_round and not any(x.split()[1] == "r%d" % r for x in hard_arm[a])
+    plain = {a: [plain_r[a][r] for r in sorted(plain_r[a]) if valid(a, r)] for a in ARMS}
+    plain_r = {a: {r: v for r, v in plain_r[a].items() if valid(a, r)} for a in ARMS}
+    stamp = {a: [stamp_r[a][r] for r in sorted(stamp_r[a]) if valid(a, r)] for a in ARMS}
+    shost = {a: [shost_r[a][r] for r in sorted(shost_r[a]) if valid(a, r)] for a in ARMS}
+    tr = {a: [tr_r[a][r] for r in sorted(tr_r[a]) if valid(a, r)] for a in ARMS}
+
+    def blocked_for(*arms):
+        """比較に使う腕の hard 条件の不成立（腕ごと＋round 全体）。"""
+        out = ["%s: %s" % (a, ",".join(hard_arm[a])) for a in arms if hard_arm[a]]
+        return out + sorted(hard_round.values())
 
     print("\n## 1. hard 条件・有効条件の不成立")
     print("\n".join(hard_fail) if hard_fail else "なし")
@@ -454,22 +481,26 @@ def aggregate(root):
 
     print("\n## 3. 判定（Δ = med(左) − med(右)。正なら右の腕が短い。S_pair = 2 腕の round の範囲の大きい方）")
     for name, hi, lo in PAIRS:
-        d, s, j = judge(plain[hi], plain[lo])
+        d, s, j = judge(plain[hi], plain[lo], blocked_for(hi, lo))
         if d is None:
             print("%s: %s − %s  %s" % (name, hi, lo, j))
         else:
             print("%s: %s − %s  Δ=%+.1f（%s 比 %+.2f%%）S_pair=%.1f  |Δ|/S_pair=%.2f  → %s" % (
                 name, hi, lo, d, hi, 100 * d / med(plain[hi]), s, abs(d) / s if s > 0 else float("inf"), j))
     for name, hi, lo in RECORD_PAIRS:
-        d, s, j = judge(plain[hi], plain[lo])
+        d, s, j = judge(plain[hi], plain[lo], blocked_for(hi, lo))
         if d is not None:
             print("%s: %s − %s  Δ=%+.1f  S_pair=%.1f（判定ではなく記録）" % (name, hi, lo, d, s))
+        elif blocked_for(hi, lo):
+            print("%s: %s − %s  %s" % (name, hi, lo, j))
     m = {a: med(plain[a]) for a in ARMS}
-    if all(v is not None for v in m.values()):
+    if all(v is not None for v in m.values()) and not blocked_for(*ARMS):
         e_host = m["legacy-host"] - m["lean-host"]
         e_gpu = m["legacy-gpu"] - m["lean-gpu"]
         print("交互作用（記録）: (legacy-host − lean-host) − (legacy-gpu − lean-gpu) = %+.1f − %+.1f = %+.1f" % (
             e_host, e_gpu, e_host - e_gpu))
+    elif blocked_for(*ARMS):
+        print("交互作用（記録）: 判定不能（hard 条件の不成立: %s）" % "; ".join(blocked_for(*ARMS)))
 
     print("\n## 4. パッチ・trace の影響（記録。step_us_median の中央値の比）")
     for a in ARMS:
@@ -542,6 +573,7 @@ def self_test():
     assert judge([1.0, 2.0, 3.0, 4.0, 5.0], [10.0, 11.0, 12.0, 13.0, 14.0])[2] == "悪化"
     assert judge([1.0, 2.0, 3.0, 4.0, 9.0], [0.0, 1.0, 2.0, 3.0, 4.0])[2] == "差なし"
     assert judge([1.0, 2.0], [1.0, 2.0, 3.0])[2].startswith("判定不能")
+    assert judge([10.0, 11.0, 12.0, 13.0, 14.0], [1.0, 2.0, 3.0, 4.0, 5.0], ["x"])[2].startswith("判定不能")
     assert med([1.0, 2.0]) is None and cell([1.0, 2.0]).startswith("不成立")
     # 腕の表示の hard 条件
     ok = {"all_finite": True, "pad_row_zero": True, "steps": 60, "replay": "on", "replay_applied_steps": 60,
