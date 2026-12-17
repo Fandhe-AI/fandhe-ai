@@ -20,24 +20,34 @@ use std::ops::Range;
 use fandhe_ai_tensor_core::{BackendOps, Tensor};
 
 use super::Lowering;
-use super::run::{MaskInput, PostUpdate, StepInput, ZeroRows};
+use super::run::{MaskInput, NonFiniteMode, PostUpdate, StepInput, ZeroRows};
 use super::set::{PrefetchOutcome, RecordInput, RecordOutcome, ReplaySet, SetStep, SetSubmit};
 use crate::error::AutodiffError;
 use crate::nn::optim::AdamW;
 use crate::var::Var;
 
-/// 診断専用: 再生の非有限検査を GPU 側（検査部品）に切り替える（既定 false＝ホスト検査）。
-/// これから作る計画にだけ効く。部品が未対応のバックエンドでは計画を作れず eager のままになる（ホスト検査へは戻らない）。
+/// 診断専用: 再生の非有限検査の置き場を明示する（`true` は GPU 側の検査部品、`false` はホスト検査）。
+/// 未指定の既定は記録時のバックエンドで決まる（Metal は GPU 側、ほかはホスト。[`__reset_replay_nonfinite`] で戻す）。
+/// これから作る計画にだけ効く。明示した GPU 検査で部品が未対応のバックエンドは計画を作れず eager のままになる（ホスト検査へは戻らない）。
 /// プロセス全体の値で、並列テストは呼び出し側で直列化する。
 #[doc(hidden)]
 pub fn __set_replay_nonfinite_gpu(on: bool) {
     super::nonfinite_switch::set_gpu(on);
 }
 
-/// [`__set_replay_nonfinite_gpu`] の現在値（テスト・診断専用）。
+/// 診断専用: [`__set_replay_nonfinite_gpu`] の明示を外し、既定（バックエンドで決める）へ戻す。
 #[doc(hidden)]
-pub fn __replay_nonfinite_gpu() -> bool {
-    super::nonfinite_switch::gpu()
+pub fn __reset_replay_nonfinite() {
+    super::nonfinite_switch::reset();
+}
+
+/// [`__set_replay_nonfinite_gpu`] の現在の明示（テスト・診断専用）。未指定は `None`。
+#[doc(hidden)]
+pub fn __replay_nonfinite_gpu() -> Option<bool> {
+    match super::nonfinite_switch::choice() {
+        super::nonfinite_switch::NonFiniteChoice::Auto => None,
+        super::nonfinite_switch::NonFiniteChoice::Fixed(m) => Some(m == NonFiniteMode::Gpu),
+    }
 }
 
 /// 診断専用: 次 step の準備の前倒し（`prefetch`・`step_with_lookahead`・`step_submit`・`step_finish`）を
@@ -168,6 +178,8 @@ pub struct __ReplayCounters {
     pub shadows_matched: usize,
     pub shadows_mismatched: usize,
     pub plans: usize,
+    /// 非有限検査を GPU 側で行う計画の数（`plans` の内数）。
+    pub nonfinite_gpu_plans: usize,
     pub fallbacks: Vec<(&'static str, usize)>,
 }
 
@@ -382,6 +394,7 @@ impl __ReplayTrainer {
             shadows_matched: c.shadows_matched,
             shadows_mismatched: c.shadows_mismatched,
             plans: c.plans,
+            nonfinite_gpu_plans: c.nonfinite_gpu_plans,
             fallbacks: c.fallbacks,
         }
     }

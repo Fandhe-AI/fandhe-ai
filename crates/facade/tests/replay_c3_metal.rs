@@ -3,8 +3,8 @@
 //! 雛形は `crates/backend-cpu/tests/replay_c3_cpu.rs`。NaN のクラス一致の逃げ道は置かず、非有限は失敗にする。
 //! dropout は全体 RNG を使うので、テストは `Mutex` で直列化する。
 //! 下ろし方 A と B（融合部品）の両方を同じ比較項目で回す。encode の削減（既定 ON）の有無も切り替えて回す。
-//! 非有限検査を GPU 側（検査部品。既定はホスト検査）にした回も、同じ比較項目と、非有限の注入でホスト検査と
-//! 同じ結果になることを確かめる。
+//! 非有限検査は既定（未指定）で GPU 側（検査部品）になる。明示 host・明示 gpu の回も、同じ比較項目と、非有限の注入で
+//! ホスト検査と同じ結果になることを確かめる。
 //! 環境変数 `REPLAY_C3_METAL_OUT` に出力先を渡すと、結果を JSON で書く。
 #![cfg(target_os = "macos")]
 
@@ -55,11 +55,19 @@ struct Stats {
 struct RestoreEncode;
 impl Drop for RestoreEncode {
     fn drop(&mut self) {
-        fandhe_ai_autodiff::__set_replay_nonfinite_gpu(false);
+        fandhe_ai_autodiff::__reset_replay_nonfinite();
         fandhe_ai_autodiff::__set_replay_prefetch(false);
         fandhe_ai_backend_metal::__set_replay_encode_lean(
             fandhe_ai_backend_metal::replay_encode_runtime::REPLAY_ENCODE_LEAN_DEFAULT,
         );
+    }
+}
+
+/// 非有限検査の置き場を明示する。`None` は未指定（既定）。
+fn set_nonfinite(explicit: Option<bool>) {
+    match explicit {
+        Some(on) => fandhe_ai_autodiff::__set_replay_nonfinite_gpu(on),
+        None => fandhe_ai_autodiff::__reset_replay_nonfinite(),
     }
 }
 
@@ -318,12 +326,12 @@ fn lowering_name(l: __ReplayLowering) -> &'static str {
 
 /// `explicit` が `None` のときは下ろし方を指定しない入口（`new`）を使う。`lowering` は部品数で確かめる下ろし方。
 /// `lean` は encode の削減の有無（`fandhe_ai_backend_metal::__set_replay_encode_lean`）、
-/// `gpu_check` は非有限検査を GPU 側にするか（`fandhe_ai_autodiff::__set_replay_nonfinite_gpu`）。
+/// `gpu_check` は非有限検査の置き場の明示（`fandhe_ai_autodiff::__set_replay_nonfinite_gpu`。`None` は未指定で、Metal の既定は GPU 側）。
 #[allow(clippy::too_many_arguments)]
 fn run(
     explicit: Option<__ReplayLowering>,
     lowering: __ReplayLowering,
-    (lean, gpu_check): (bool, bool),
+    (lean, gpu_check): (bool, Option<bool>),
     bias_correction: bool,
     mode: Mode,
     d: &Dims,
@@ -332,8 +340,9 @@ fn run(
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
     let _restore = RestoreEncode;
     fandhe_ai_backend_metal::__set_replay_encode_lean(lean);
-    fandhe_ai_autodiff::__set_replay_nonfinite_gpu(gpu_check);
+    set_nonfinite(gpu_check);
     STATS.with(|s| *s.borrow_mut() = Stats::default());
+    let gpu_on = gpu_check.unwrap_or(true);
     let ops = MetalBackendOps::new();
     let init = init_params(d);
     let mut e = Model {
@@ -386,7 +395,7 @@ fn run(
                 let want_parts = match lowering {
                     __ReplayLowering::A => (4 + 2 * k) + (4 + 2 * k + (k - 1)) + 5,
                     __ReplayLowering::B => 4 + (4 + k) + 5,
-                } + 2 * usize::from(gpu_check);
+                } + 2 * usize::from(gpu_on);
                 assert_eq!(c.parts_last_step, want_parts, "{ctx}: parts");
                 let grads = tr.last_grads(&ops).unwrap();
                 let eo = eager(&mut e, &b, seed, None);
@@ -455,6 +464,11 @@ fn run(
     assert_eq!(c.shadows_mismatched, 0);
     assert_eq!(c.steps_diverged, 0);
     assert_eq!(c.steps_replayed, sched.len() - distinct);
+    assert_eq!(
+        c.nonfinite_gpu_plans,
+        if gpu_on { distinct } else { 0 },
+        "非有限検査の置き場"
+    );
     let mut want: Vec<(&str, usize)> = vec![("state_not_imported", 1)];
     if distinct > 1 {
         want.push(("new_shape", distinct - 1));
@@ -496,8 +510,9 @@ fn json_case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode, st: &
     o
 }
 
+/// 非有限検査は未指定（既定）のまま回す。
 fn case(name: &str, explicit: bool, lowering: __ReplayLowering, bc: bool, mode: Mode) {
-    case_with(name, explicit, lowering, true, bc, mode);
+    case_full(name, explicit, lowering, (true, None), bc, mode);
 }
 
 fn case_with(
@@ -508,14 +523,14 @@ fn case_with(
     bc: bool,
     mode: Mode,
 ) -> Stats {
-    case_full(name, explicit, lowering, (lean, false), bc, mode)
+    case_full(name, explicit, lowering, (lean, Some(false)), bc, mode)
 }
 
 fn case_full(
     name: &str,
     explicit: bool,
     lowering: __ReplayLowering,
-    switches: (bool, bool),
+    switches: (bool, Option<bool>),
     bc: bool,
     mode: Mode,
 ) -> Stats {
@@ -716,7 +731,14 @@ macro_rules! metal_gpu_check_case {
         #[test]
         #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
         fn $name() {
-            case_full(stringify!($name), true, $lowering, (true, true), $bc, $mode);
+            case_full(
+                stringify!($name),
+                true,
+                $lowering,
+                (true, Some(true)),
+                $bc,
+                $mode,
+            );
         }
     };
 }
@@ -760,7 +782,7 @@ fn gpu_check_adds_three_encodes_and_no_wait() {
         "gpu_check_encode_counts_host",
         true,
         __ReplayLowering::B,
-        (true, false),
+        (true, Some(false)),
         true,
         Mode::FreeRun,
     );
@@ -768,7 +790,7 @@ fn gpu_check_adds_three_encodes_and_no_wait() {
         "gpu_check_encode_counts_gpu",
         true,
         __ReplayLowering::B,
-        (true, true),
+        (true, Some(true)),
         true,
         Mode::FreeRun,
     );
@@ -779,6 +801,38 @@ fn gpu_check_adds_three_encodes_and_no_wait() {
     println!("host {:?} gpu {:?}", host.encode_deltas, gpu.encode_deltas);
     assert_eq!(g.2, h.2 + 3, "encode 数");
     assert!(host.waits.iter().chain(&gpu.waits).all(|&w| w == 2));
+}
+
+/// 未指定の既定は Metal では GPU 検査（明示 gpu と同じ encode 数・部品数・計画の置き場）。明示 host だけがホスト検査。
+/// 置き場は `run` が `nonfinite_gpu_plans` と部品数（GPU のとき +2）で確かめる。
+#[test]
+#[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
+fn default_nonfinite_check_is_gpu_on_metal() {
+    let run_b = |name: &str, gpu: Option<bool>| {
+        case_full(
+            name,
+            true,
+            __ReplayLowering::B,
+            (true, gpu),
+            true,
+            Mode::FreeRun,
+        )
+    };
+    let host = run_b("nonfinite_default_explicit_host", Some(false));
+    let gpu = run_b("nonfinite_default_explicit_gpu", Some(true));
+    let auto = run_b("nonfinite_default_unspecified", None);
+    let last = |s: &Stats| *s.encode_deltas.last().unwrap();
+    assert_eq!(
+        last(&auto).2,
+        last(&gpu).2,
+        "既定は明示 gpu と同じ encode 数"
+    );
+    assert_eq!(
+        last(&auto).2,
+        last(&host).2 + 3,
+        "既定は host より 3 encode 多い"
+    );
+    assert!(auto.waits.iter().all(|&w| w == 2));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -806,10 +860,10 @@ fn bits(ts: &[Tensor<f32>]) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn diverge_run(lowering: __ReplayLowering, gpu_check: bool, inject: Inject) -> Diverged {
+fn diverge_run(lowering: __ReplayLowering, gpu_check: Option<bool>, inject: Inject) -> Diverged {
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
     let _restore = RestoreEncode;
-    fandhe_ai_autodiff::__set_replay_nonfinite_gpu(gpu_check);
+    set_nonfinite(gpu_check);
     let d = Dims { ch: 16, t: 32 };
     let ops = MetalBackendOps::new();
     let mut r = Model {
@@ -865,11 +919,13 @@ fn diverge_run(lowering: __ReplayLowering, gpu_check: bool, inject: Inject) -> D
 fn gpu_check_diverges_like_the_host_check() {
     for lowering in [__ReplayLowering::A, __ReplayLowering::B] {
         for (inject, waits) in [(Inject::Pooled, 1), (Inject::Params, 3)] {
-            let host = diverge_run(lowering, false, inject);
-            let gpu = diverge_run(lowering, true, inject);
+            let host = diverge_run(lowering, Some(false), inject);
+            let gpu = diverge_run(lowering, Some(true), inject);
+            let auto = diverge_run(lowering, None, inject);
             println!("{lowering:?} {inject:?}: {gpu:?}");
             assert_eq!(host.waits, waits, "{lowering:?} {inject:?} host waits");
             assert_eq!(host, gpu, "{lowering:?} {inject:?}");
+            assert_eq!(host, auto, "{lowering:?} {inject:?} default");
         }
     }
 }

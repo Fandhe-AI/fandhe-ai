@@ -60,21 +60,10 @@ fn all_finite(v: &[f32]) -> bool {
 /// 非有限の検査の置き場。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NonFiniteMode {
-    /// 待ちの後に値をホストへ読み出して調べる（既定）。
+    /// 待ちの後に値をホストへ読み出して調べる（Metal 以外の既定）。
     Host,
-    /// 検査部品（`BackendOps::nonfinite_flags_or_tracked`）が cb の最後で調べ、ホストはフラグだけを読む。
+    /// 検査部品（`BackendOps::nonfinite_flags_or_tracked`）が cb の最後で調べ、ホストはフラグだけを読む（Metal の既定）。
     Gpu,
-}
-
-impl NonFiniteMode {
-    /// 診断用の処理全体の切り替え（[`super::nonfinite_switch`]）から決める。
-    pub(crate) fn from_switch() -> Self {
-        if super::nonfinite_switch::gpu() {
-            Self::Gpu
-        } else {
-            Self::Host
-        }
-    }
 }
 
 /// フラグの語 0（待ち 1 側）とそのカテゴリ。
@@ -1180,7 +1169,7 @@ pub(crate) struct ReplayRunner {
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 impl ReplayRunner {
-    /// 非有限の検査の置き場は診断用の切り替え（既定は `Host`）から決める。
+    /// 非有限の検査の置き場は診断用の切り替えと `ops` のバックエンドから決める（[`super::nonfinite_switch`]）。
     pub(crate) fn new(
         ops: &dyn BackendOps,
         plan: ReplayPlan,
@@ -1188,7 +1177,8 @@ impl ReplayRunner {
         state: &ResidentState,
         post: PostUpdate,
     ) -> Result<Self, AutodiffError> {
-        Self::new_with_mode(ops, plan, bufs, state, post, NonFiniteMode::from_switch())
+        let mode = super::nonfinite_switch::choice().resolve(ops.device());
+        Self::new_with_mode(ops, plan, bufs, state, post, mode)
     }
 
     /// 部品の並び・配線・勾配の被覆・後処理の範囲を検査し、ループ専用バッファを確保する。
@@ -1264,7 +1254,6 @@ impl ReplayRunner {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn nonfinite_mode(&self) -> NonFiniteMode {
         self.mode
     }

@@ -174,3 +174,4 @@ REQ-2 の複合判定・tolerance 定数・baseline は変えない。検査は�
 1. **`Unsupported` の扱い（§2.1 の差分）**: GPU 検査を選んだ再生で部品が `Unsupported` のバックエンドは、ホスト検査へ戻らず再生の計画を作らない（記録は `replay_setup` で Rejected）。ホスト検査は切替スイッチを戻したときの既定経路でだけ使う
 2. **CPU 実装なし（§4 の差分）**: CPU の参照核は足していない。CPU の部品は `Unsupported`（token 不触）を返し、CPU の再生は従来のホスト検査（既定）で動く
 3. **フラグのリセット（§2.5 の差分）**: 2 語のリセットは cb ごとではなく、step の先頭（cb1 の前）で 1 回にまとめた。待ち 2 側の語も同時に 0 にする
+4. **既定を Metal は GPU 検査にした（所有者の決定 2026-12-17）**: Mac mini の実測で GPU 検査は 1 step −128.3 µs（2.24%。`perf/train-c3-step-breakdown.md` §40）。これを受け、未指定の既定は記録時のバックエンドで決める（Metal は GPU 検査・ほかはホスト検査。下ろし方の自動選択 #5227 と同形）。`__set_replay_nonfinite_gpu`・`--replay-nonfinite host|gpu` の明示は従来どおり（明示 gpu で部品が未対応なら計画を作らない）。自動で GPU を選んだ後の失敗もホスト検査へは戻さず、構築後は `Poisoned`（#5238）
