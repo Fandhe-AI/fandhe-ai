@@ -50,7 +50,8 @@
 //! b のときだけ `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_lowering":"b"` を足す（a は出力不変）。
 //!
 //! `--replay-encode lean|legacy`（既定 lean。`--replay on` が必要）: Metal の再生の encode の削減（R1〜R4。
-//! `docs/metal-replay-encode-reduction-design.md`）の有無。CPU では経路が変わらない。legacy のときだけ
+//! `docs/metal-replay-encode-reduction-design.md`）の有無。指定は `--replay on` 時に限るが、切り替えはプロセス全体の
+//! 設定で、再生以外の区間版 AdamW の dispatch（R4）にも効く。CPU では経路が変わらない。legacy のときだけ
 //! `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_encode":"legacy"` を足す（lean は出力不変）。
 
 use std::collections::BTreeMap;

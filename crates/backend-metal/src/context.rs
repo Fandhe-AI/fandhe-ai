@@ -624,19 +624,29 @@ impl MetalContext {
                     },
                 )
             }
-            StatusArg::Slot => self.encode_inner(
-                label,
-                resources,
-                Some(token),
-                StatusReq::Slot {
-                    index: status_index,
-                },
-                move |encoder, binding| {
-                    if let Some(b) = binding {
-                        encode_fn(encoder, b);
-                    }
-                },
-            ),
+            StatusArg::Slot => {
+                // `encode_inner` は Slot 要求に必ず結線を渡す。崩れたら dispatch を省いたまま成功にせず Err にする。
+                let unbound = std::cell::Cell::new(false);
+                let unbound_ref = &unbound;
+                self.encode_inner(
+                    label,
+                    resources,
+                    Some(token),
+                    StatusReq::Slot {
+                        index: status_index,
+                    },
+                    move |encoder, binding| match binding {
+                        Some(b) => encode_fn(encoder, b),
+                        None => unbound_ref.set(true),
+                    },
+                )?;
+                if unbound.get() {
+                    return Err(MetalError::BatchStateUnavailable {
+                        detail: "encode_with_status_at: status slot binding missing".to_string(),
+                    });
+                }
+                Ok(())
+            }
         }
     }
 

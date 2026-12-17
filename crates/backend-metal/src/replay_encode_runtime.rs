@@ -57,6 +57,8 @@ pub fn record_adam_encoder_calls(n: u64) {
 /// 区間版 AdamW の dispatch が pipeline と `beta1`・`beta2`・`eps`・`bias_correction2_sqrt` を設定し直す要否。
 ///
 /// 削減なし、直前の dispatch が無い、または直前の 4 値（ビット）と異なるときは真（全設定へ倒す）。
+/// pipeline 自体は比べない。呼び出し側が、`last` を同じ encoder・同じ pipeline の dispatch 列
+/// （1 回の encode 内）に限って持ち回る前提である。
 pub fn adam_needs_full_setup(lean: bool, last: Option<[u32; 4]>, now: [u32; 4]) -> bool {
     !lean || last != Some(now)
 }
