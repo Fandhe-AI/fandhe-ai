@@ -1,0 +1,169 @@
+--- a/crates/autodiff/src/replay/run.rs
++++ b/crates/autodiff/src/replay/run.rs
+@@ -36,6 +36,55 @@
+ use crate::eval::{dense_vec_i32, dense_vec_ref};
+ use crate::var::Reduction;
+ 
++/// #5235・#5238 診断（Mac の作業コピーだけ）: step 内の区間の境界をホストの時計（`Instant`）で記録する。
++mod stamp5235 {
++    use std::cell::{Cell, RefCell};
++    use std::io::Write;
++    use std::sync::OnceLock;
++    use std::time::Instant;
++    pub(super) const N: usize = 18;
++    static EPOCH: OnceLock<Instant> = OnceLock::new();
++    thread_local! {
++        static S: Cell<[u64; N]> = const { Cell::new([0; N]) };
++        static F: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
++        static C: Cell<u64> = const { Cell::new(0) };
++    }
++    pub(super) fn at(i: usize) {
++        let e = EPOCH.get_or_init(Instant::now);
++        let v = e.elapsed().as_nanos() as u64;
++        S.with(|s| {
++            let mut a = s.get();
++            a[i] = v;
++            s.set(a);
++        });
++    }
++    pub(super) fn emit() {
++        let a = S.with(|s| s.get());
++        let n = C.with(|c| {
++            let v = c.get();
++            c.set(v + 1);
++            v
++        });
++        F.with(|f| {
++            let mut f = f.borrow_mut();
++            if f.is_none() {
++                if let Ok(p) = std::env::var("C3_5235_STAMPS") {
++                    *f = std::fs::File::create(p).ok();
++                }
++            }
++            if let Some(f) = f.as_mut() {
++                let mut line = n.to_string();
++                for v in a {
++                    line.push('\t');
++                    line.push_str(&v.to_string());
++                }
++                line.push('\n');
++                let _ = f.write_all(line.as_bytes());
++            }
++        });
++    }
++}
++
+ /// 埋め込み ids を f32 に符号化できる上限（`upload_embedding_ids_checked` と同じ）。
+ const MAX_EXACT_ID: usize = 1 << 24;
+ 
+@@ -1219,10 +1268,15 @@
+         self.counters.parts_last_step = 0;
+         self.counters.batches_last_step = 0;
+         let mut stage = Stage::Pre;
++        stamp5235::at(0);
+         let ran = self.run(ops, state, input, &mut stage);
+         self.counters.batches_last_step = self.counters.waits_last_step;
+         match ran {
+             Ok(outcome) => {
++                if matches!(outcome, StepOutcome::Applied { .. }) {
++                    stamp5235::at(15);
++                    stamp5235::emit();
++                }
+                 match outcome {
+                     StepOutcome::Applied { .. } => self.counters.steps_applied += 1,
+                     StepOutcome::Diverged { .. } => self.counters.steps_diverged += 1,
+@@ -1358,42 +1412,54 @@
+         stage: &mut Stage,
+     ) -> Result<StepOutcome, AutodiffError> {
+         let prep = self.begin(ops, state, input)?;
++        stamp5235::at(1);
+         let pending = state.prepare_adamw(input.lr, input.weight_decay)?;
+         let gpu = self.mode == NonFiniteMode::Gpu;
+ 
+         // dropout マスクは eager と同じ関数・同じ位置（グローバル RNG の消費順を保つ）で作る。
+         let drop_mask = crate::grad::dropout_mask(&[self.lay.rows, self.lay.hidden], self.lay.p)?;
++        stamp5235::at(2);
+         self.upload_inputs(ops, &prep, &drop_mask)?;
+         if gpu {
+             self.reset_flags(ops)?;
+         }
++        stamp5235::at(3);
+ 
+         *stage = Stage::FirstPart;
+         self.encode_cb1(ops, state, stage)?;
++        stamp5235::at(16);
+         if gpu {
+             self.encode_check_wait1(ops)?;
+         }
+         self.counters.parts_last_step += self.lay.parts_cb1() + usize::from(gpu);
++        stamp5235::at(4);
+         self.wait(ops)?;
++        stamp5235::at(5);
+ 
+         let host = match self.host_phase(ops, state, input, &prep, gpu)? {
+             Ok(h) => h,
+             Err(at) => return Ok(StepOutcome::Diverged { at }),
+         };
++        stamp5235::at(8);
+         self.encode_backward(ops, state, &prep, &host)?;
+         self.counters.parts_last_step += self.lay.parts_backward();
++        stamp5235::at(9);
+         self.encode_update(ops, state, &pending, stage)?;
++        stamp5235::at(17);
+         if gpu {
+             self.encode_check_wait2(ops, state)?;
+         }
+         self.counters.parts_last_step += self.lay.parts_update(&self.post) + usize::from(gpu);
++        stamp5235::at(10);
+         self.wait(ops)?;
++        stamp5235::at(11);
+ 
+         let diverged = if gpu {
+             self.check_after_wait2_gpu(ops, state)?
+         } else {
+             self.check_after_wait2(ops, state)?
+         };
++        stamp5235::at(13);
+         if let Some(at) = diverged {
+             // 予備から戻し、戻しの完了を待つ（このときだけ待ちが 3 回になる）。
+             state.restore_reserve(ops, &self.token)?;
+@@ -1402,6 +1468,7 @@
+             return Ok(StepOutcome::Diverged { at });
+         }
+         state.commit_adamw(pending)?;
++        stamp5235::at(14);
+         Ok(StepOutcome::Applied { loss: host.loss })
+     }
+ 
+@@ -1735,6 +1802,7 @@
+             );
+         }
+         let got = mem.download_many(&reads)?;
++        stamp5235::at(6);
+         if got.len() != reads.len() {
+             return Err(invalid("download_many returned a wrong count"));
+         }
+@@ -1784,6 +1852,7 @@
+             return Ok(Err(DivergePoint::HostCe));
+         }
+         let bias_grad = tensor(crate::eval::reduce_bias_grad_rows(&dlogits), &[lay.classes])?;
++        stamp5235::at(7);
+ 
+         // cb2 の前に書く（待ち 1 の後で実行中の仕事はない）。
+         upload(ops, &dlogits, bufs.slot_mut(lay.logits_grad)?, 0)?;
+@@ -2153,6 +2222,7 @@
+             .as_ref()
+             .ok_or_else(|| invalid("non-finite flags are missing"))?;
+         let got = mem.download_many(&[flags])?;
++        stamp5235::at(12);
+         let [word] = got.as_slice() else {
+             return Err(invalid("download_many returned a wrong count"));
+         };
+@@ -2193,6 +2263,7 @@
+         reads.push(m);
+         reads.push(v);
+         let got = mem.download_many(&reads)?;
++        stamp5235::at(12);
+         if got.len() != reads.len() {
+             return Err(invalid("download_many returned a wrong count"));
+         }
