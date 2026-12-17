@@ -26,7 +26,8 @@ trap release EXIT; trap 'log signal; exit 9' HUP INT TERM
 build() { # name [patch]
   if [ -n "${2:-}" ]; then ( cd "$S" && patch -p1 <"$HERE/$2" >/dev/null ) || { log "ABORT patch $2"; exit 7; }; fi
   ( cd "$S" && cargo build --release --locked -p fandhe-ai --example c3_train_breakdown >"$OUT/build-$1.log" 2>&1 ) || { log "ABORT build $1"; exit 7; }
-  cp "$S/target/release/examples/c3_train_breakdown" "$B/bin/$1"
+  # プロセス名で cb を選ぶため、ファイル名は c3_train_breakdown のまま置く（kernels_5221.py の PROC）。
+  mkdir -p "$B/bin/$1" && cp "$S/target/release/examples/c3_train_breakdown" "$B/bin/$1/c3_train_breakdown"
   if [ -n "${2:-}" ]; then ( cd "$S" && patch -R -p1 <"$HERE/$2" >/dev/null ) || { log "ABORT unpatch $2"; exit 7; }; fi
   log "built $1"
 }
@@ -34,7 +35,7 @@ build base; build split split.patch; build count count.patch
 ( cd "$B/proto" && cargo test --release --locked -p fandhe-ai-backend-metal --lib --no-run >"$OUT/build-proto.log" 2>&1 ) || { log "ABORT build proto"; exit 7; }
 log "built proto"
 cp "$SC/run_gpu_trace_c3_4972.sh" "$B/rec.sh" && patch "$B/rec.sh" <"$S/docs/perf/logs/train-c3-breakdown-4701/replay-2a-b/rec.sh.patch" >/dev/null || { log "ABORT patch rec.sh"; exit 7; }
-{ for b in base split count; do echo "$(shasum -a 256 "$B/bin/$b" | cut -d' ' -f1)  c3_train_breakdown $SHA ($b)"; done
+{ for b in base split count; do echo "$(shasum -a 256 "$B/bin/$b/c3_train_breakdown" | cut -d' ' -f1)  c3_train_breakdown $SHA ($b)"; done
   for f in split.patch count.patch kernels_5221.py driver.sh; do echo "$(shasum -a 256 "$HERE/$f" | cut -d' ' -f1)  $f"; done
   echo "$(shasum -a 256 "$B/rec.sh" | cut -d' ' -f1)  rec.sh (run_gpu_trace_c3_4972.sh + ../replay-2a-b/rec.sh.patch)"
   echo "$(shasum -a 256 "$SC/ps_gate_c3_4833.sh" | cut -d' ' -f1)  ps_gate_c3_4833.sh (repo)"
@@ -50,7 +51,7 @@ C=(--device metal --layer 0 --seq-len 135 --fused-pool public --replay on)
 fail=0
 for b in base split; do
   n="verify-replay-metal-b-$b"; day_check; calm; pre "$n"
-  "$B/bin/$b" "${C[@]}" --replay-lowering b --verify-replay 60 --out "$OUT/k/$n.jsonl" >"$OUT/k/$n.stdout" 2>&1; rc=$?
+  "$B/bin/$b/c3_train_breakdown" "${C[@]}" --replay-lowering b --verify-replay 60 --out "$OUT/k/$n.jsonl" >"$OUT/k/$n.stdout" 2>&1; rc=$?
   pass=false; tail -n 1 "$OUT/k/$n.jsonl" | grep -q '"kind":"verify_replay".*"pass":true' && pass=true
   log "$n rc=$rc pass=$pass"; { [ $rc -eq 0 ] && [ $pass = true ]; } || fail=1
 done
@@ -59,7 +60,7 @@ done
 # 1. info の読み出し回数（2 回）
 for c in c1 c2; do
   day_check; calm; pre "count $c"
-  C3_5221_COUNT_OUT=$OUT/count/$c.jsonl "$B/bin/count" "${C[@]}" --replay-lowering b --mask-mode add --steps 60 --warmup 10 \
+  C3_5221_COUNT_OUT=$OUT/count/$c.jsonl "$B/bin/count/c3_train_breakdown" "${C[@]}" --replay-lowering b --mask-mode add --steps 60 --warmup 10 \
     --out "$OUT/count/$c-step.jsonl" >"$OUT/count/$c.stdout" 2>&1; rc=$?
   log "count $c rc=$rc lines=$(wc -l <"$OUT/count/$c.jsonl" | tr -d ' ')"; [ $rc -eq 0 ] || { log "ABORT count"; exit 10; }
 done
@@ -68,7 +69,7 @@ done
 free() { df -g "$HOME" | awk 'NR==2{print $4}'; }
 trace_one() { # label arm
   local lab=$1 arm=$2 try=0 bin lw=b
-  case $arm in bsplit) bin=$B/bin/split ;; bbase) bin=$B/bin/base ;; abase) bin=$B/bin/base; lw="" ;; esac
+  case $arm in bsplit) bin=$B/bin/split/c3_train_breakdown ;; bbase) bin=$B/bin/base/c3_train_breakdown ;; abase) bin=$B/bin/base/c3_train_breakdown; lw="" ;; esac
   while :; do
     day_check; [ "$(free)" -ge 10 ] || { log "ABORT disk"; exit 8; }
     calm; pre "trace $lab"; log "start trace $lab try=$try"
