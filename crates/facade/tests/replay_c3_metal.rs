@@ -3,6 +3,8 @@
 //! 雛形は `crates/backend-cpu/tests/replay_c3_cpu.rs`。NaN のクラス一致の逃げ道は置かず、非有限は失敗にする。
 //! dropout は全体 RNG を使うので、テストは `Mutex` で直列化する。
 //! 下ろし方 A と B（融合部品）の両方を同じ比較項目で回す。encode の削減（既定 ON）の有無も切り替えて回す。
+//! 非有限検査を GPU 側（検査部品。既定はホスト検査）にした回も、同じ比較項目と、非有限の注入でホスト検査と
+//! 同じ結果になることを確かめる。
 //! 環境変数 `REPLAY_C3_METAL_OUT` に出力先を渡すと、結果を JSON で書く。
 #![cfg(target_os = "macos")]
 
@@ -49,10 +51,11 @@ struct Stats {
     encode_deltas: Vec<(u64, u64, usize)>,
 }
 
-/// encode の削減の切り替えを既定へ戻す。
+/// encode の削減と非有限検査の置き場の切り替えを既定へ戻す。
 struct RestoreEncode;
 impl Drop for RestoreEncode {
     fn drop(&mut self) {
+        fandhe_ai_autodiff::__set_replay_nonfinite_gpu(false);
         fandhe_ai_backend_metal::__set_replay_encode_lean(
             fandhe_ai_backend_metal::replay_encode_runtime::REPLAY_ENCODE_LEAN_DEFAULT,
         );
@@ -313,12 +316,13 @@ fn lowering_name(l: __ReplayLowering) -> &'static str {
 }
 
 /// `explicit` が `None` のときは下ろし方を指定しない入口（`new`）を使う。`lowering` は部品数で確かめる下ろし方。
-/// `lean` は encode の削減の有無（`fandhe_ai_backend_metal::__set_replay_encode_lean`）。
+/// `lean` は encode の削減の有無（`fandhe_ai_backend_metal::__set_replay_encode_lean`）、
+/// `gpu_check` は非有限検査を GPU 側にするか（`fandhe_ai_autodiff::__set_replay_nonfinite_gpu`）。
 #[allow(clippy::too_many_arguments)]
 fn run(
     explicit: Option<__ReplayLowering>,
     lowering: __ReplayLowering,
-    lean: bool,
+    (lean, gpu_check): (bool, bool),
     bias_correction: bool,
     mode: Mode,
     d: &Dims,
@@ -327,6 +331,7 @@ fn run(
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
     let _restore = RestoreEncode;
     fandhe_ai_backend_metal::__set_replay_encode_lean(lean);
+    fandhe_ai_autodiff::__set_replay_nonfinite_gpu(gpu_check);
     STATS.with(|s| *s.borrow_mut() = Stats::default());
     let ops = MetalBackendOps::new();
     let init = init_params(d);
@@ -375,12 +380,12 @@ fn run(
                 });
                 assert_eq!(c.waits_total, before + 2, "{ctx}: waits_total");
                 assert_eq!(c.batches_last_step, 2, "{ctx}: batches");
-                // 部品数: cb1 + 逆伝播 + 更新（予備 3・AdamW・zero_rows 1）。
+                // 部品数: cb1 + 逆伝播 + 更新（予備 3・AdamW・zero_rows 1）。GPU 検査は cb ごとに 1 部品。
                 let k = KS.len();
                 let want_parts = match lowering {
                     __ReplayLowering::A => (4 + 2 * k) + (4 + 2 * k + (k - 1)) + 5,
                     __ReplayLowering::B => 4 + (4 + k) + 5,
-                };
+                } + 2 * usize::from(gpu_check);
                 assert_eq!(c.parts_last_step, want_parts, "{ctx}: parts");
                 let grads = tr.last_grads(&ops).unwrap();
                 let eo = eager(&mut e, &b, seed, None);
@@ -502,8 +507,19 @@ fn case_with(
     bc: bool,
     mode: Mode,
 ) -> Stats {
+    case_full(name, explicit, lowering, (lean, false), bc, mode)
+}
+
+fn case_full(
+    name: &str,
+    explicit: bool,
+    lowering: __ReplayLowering,
+    switches: (bool, bool),
+    bc: bool,
+    mode: Mode,
+) -> Stats {
     let entry = explicit.then_some(lowering);
-    let st = run(entry, lowering, lean, bc, mode, &FULL, &SCHED);
+    let st = run(entry, lowering, switches, bc, mode, &FULL, &SCHED);
     // B の計画が使われたことは `run` の部品数（`parts_last_step`）と記録の採否で確かめる。
     assert!(st.steps_replayed > 0 && st.waits.iter().all(|&w| w == 2));
     let line = json_case(name, lowering, bc, mode, &st);
@@ -690,5 +706,169 @@ fn lowering_b_encode_lean_changes_the_route() {
     assert_eq!(l.2, n.2, "encode 数");
     for (a, b) in legacy.encode_deltas.iter().zip(&lean.encode_deltas) {
         assert!(b.0 < a.0 && b.1 < a.1 && a.2 == b.2, "{a:?} / {b:?}");
+    }
+}
+
+/// 非有限検査を GPU 側にした回も、eager と bit 一致し、待ちが 2 回のまま（部品数は cb ごとに 1 増える）。
+macro_rules! metal_gpu_check_case {
+    ($name:ident, $lowering:expr, $bc:expr, $mode:expr) => {
+        #[test]
+        #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
+        fn $name() {
+            case_full(stringify!($name), true, $lowering, (true, true), $bc, $mode);
+        }
+    };
+}
+
+metal_gpu_check_case!(
+    gpu_check_free_run_with_bias_correction,
+    __ReplayLowering::A,
+    true,
+    Mode::FreeRun
+);
+metal_gpu_check_case!(
+    gpu_check_aligned_without_bias_correction,
+    __ReplayLowering::A,
+    false,
+    Mode::Aligned
+);
+metal_gpu_check_case!(
+    gpu_check_lowering_b_free_run_with_bias_correction,
+    __ReplayLowering::B,
+    true,
+    Mode::FreeRun
+);
+metal_gpu_check_case!(
+    gpu_check_lowering_b_per_step_export_with_bias_correction,
+    __ReplayLowering::B,
+    true,
+    Mode::PerStepExport
+);
+metal_gpu_check_case!(
+    gpu_check_lowering_b_aligned_without_bias_correction,
+    __ReplayLowering::B,
+    false,
+    Mode::Aligned
+);
+
+/// GPU 検査で足す encode は、待ち 1 側が 1 回・待ち 2 側が 2 回（区間 6 個を 4 個ずつ束ねる）。待ちは増えない。
+#[test]
+#[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
+fn gpu_check_adds_three_encodes_and_no_wait() {
+    let host = case_full(
+        "gpu_check_encode_counts_host",
+        true,
+        __ReplayLowering::B,
+        (true, false),
+        true,
+        Mode::FreeRun,
+    );
+    let gpu = case_full(
+        "gpu_check_encode_counts_gpu",
+        true,
+        __ReplayLowering::B,
+        (true, true),
+        true,
+        Mode::FreeRun,
+    );
+    let (h, g) = (
+        *host.encode_deltas.last().unwrap(),
+        *gpu.encode_deltas.last().unwrap(),
+    );
+    println!("host {:?} gpu {:?}", host.encode_deltas, gpu.encode_deltas);
+    assert_eq!(g.2, h.2 + 3, "encode 数");
+    assert!(host.waits.iter().chain(&gpu.waits).all(|&w| w == 2));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Inject {
+    /// 畳み込みの bias を +Inf にする（待ち 1 の後の pooled が非有限）。
+    Pooled,
+    /// 重み減衰の係数を -Inf にする（待ち 2 の後の params が非有限）。
+    Params,
+}
+
+/// 注入した step の結果。ホスト検査と GPU 検査で全項目が一致する。
+#[derive(Debug, PartialEq)]
+struct Diverged {
+    waits: usize,
+    /// 戻した後の常駐状態（export した params の bit 列）。
+    restored: Vec<Vec<u32>>,
+    /// 次の健全な step の loss の bit。
+    next_loss: u32,
+    steps_diverged: usize,
+}
+
+fn bits(ts: &[Tensor<f32>]) -> Vec<Vec<u32>> {
+    ts.iter()
+        .map(|t| contig(t).iter().map(|v| v.to_bits()).collect())
+        .collect()
+}
+
+fn diverge_run(lowering: __ReplayLowering, gpu_check: bool, inject: Inject) -> Diverged {
+    let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreEncode;
+    fandhe_ai_autodiff::__set_replay_nonfinite_gpu(gpu_check);
+    let d = Dims { ch: 16, t: 32 };
+    let ops = MetalBackendOps::new();
+    let mut r = Model {
+        params: init_params(&d),
+        opt: new_opt(true),
+    };
+    let mut tr = __ReplayTrainer::with_lowering(4, lowering).unwrap();
+    let b = batch(&d, 8, 1000);
+    let ro = eager(&mut r, &b, SEED_BASE, Some((&mut tr, &ops)));
+    assert_eq!(ro.outcome, Some(__RecordOutcome::Accepted));
+
+    let mut bad = r.params.clone();
+    let (mut lr, mut wd) = (LR, WD);
+    match inject {
+        Inject::Pooled => {
+            let n = contig(&bad[2]).len();
+            bad[2] = Tensor::new(vec![f32::INFINITY; n], &[n]).unwrap();
+        }
+        Inject::Params => {
+            lr = 3.0e38;
+            wd = 100.0;
+        }
+    }
+    tr.import(&ops, &r.opt, &bad).unwrap();
+    manual_seed(SEED_BASE + 1);
+    let mut inp = input(&b);
+    (inp.lr, inp.weight_decay) = (lr, wd);
+    let s = tr.step(&ops, &inp).unwrap();
+    assert!(matches!(s, __ReplayStep::Diverged), "{inject:?}: {s:?}");
+    let waits = tr.counters().waits_last_step;
+    let mut opt = new_opt(true);
+    let restored = tr.export(&ops, &mut opt).unwrap();
+    assert_eq!(bits(&restored), bits(&bad), "{inject:?}: state is restored");
+
+    tr.import(&ops, &r.opt, &r.params).unwrap();
+    manual_seed(SEED_BASE + 2);
+    let next_loss = match tr.step(&ops, &input(&b)).unwrap() {
+        __ReplayStep::Applied { loss } => loss.to_bits(),
+        other => panic!("{inject:?}: the step after Diverged must apply: {other:?}"),
+    };
+    Diverged {
+        waits,
+        restored: bits(&restored),
+        next_loss,
+        steps_diverged: tr.counters().steps_diverged,
+    }
+}
+
+/// 非有限を注入した step は、ホスト検査と GPU 検査で同じ結果（同じ step で Diverged・同じ待ちの回数・戻した状態・
+/// 次の step が Applied）になる。`DivergePoint` の一致は合成バックエンドのテスト（`run_tests.rs`）が担保する。
+#[test]
+#[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
+fn gpu_check_diverges_like_the_host_check() {
+    for lowering in [__ReplayLowering::A, __ReplayLowering::B] {
+        for (inject, waits) in [(Inject::Pooled, 1), (Inject::Params, 3)] {
+            let host = diverge_run(lowering, false, inject);
+            let gpu = diverge_run(lowering, true, inject);
+            println!("{lowering:?} {inject:?}: {gpu:?}");
+            assert_eq!(host.waits, waits, "{lowering:?} {inject:?} host waits");
+            assert_eq!(host, gpu, "{lowering:?} {inject:?}");
+        }
     }
 }

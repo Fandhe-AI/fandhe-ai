@@ -26,6 +26,20 @@ use crate::error::AutodiffError;
 use crate::nn::optim::AdamW;
 use crate::var::Var;
 
+/// 診断専用: 再生の非有限検査を GPU 側（検査部品）に切り替える（既定 false＝ホスト検査）。
+/// これから作る計画にだけ効く。部品が未対応のバックエンドでは計画を作れず eager のままになる（ホスト検査へは戻らない）。
+/// プロセス全体の値で、並列テストは呼び出し側で直列化する。
+#[doc(hidden)]
+pub fn __set_replay_nonfinite_gpu(on: bool) {
+    super::nonfinite_switch::set_gpu(on);
+}
+
+/// [`__set_replay_nonfinite_gpu`] の現在値（テスト・診断専用）。
+#[doc(hidden)]
+pub fn __replay_nonfinite_gpu() -> bool {
+    super::nonfinite_switch::gpu()
+}
+
 /// 加算マスクの入力（`MaskInput` の公開用）。
 #[derive(Clone, Copy)]
 pub enum __ReplayMasks<'a> {

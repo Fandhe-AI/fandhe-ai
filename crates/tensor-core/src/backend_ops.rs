@@ -5247,6 +5247,25 @@ pub trait BackendOps {
         ))
     }
 
+    /// 再生の非有限検査（GPU 側）。`ranges` の要素が NaN か ±Inf（`!is_finite()` と同値）なら `flags[word]` へ `bits` を OR する。
+    /// - 前提: `flags` は検査対象と別のバッファで、呼び出し側が 0 にしておく（`u32` のビット列として扱う）。
+    /// - 走った印: 区間があれば最後の dispatch が [`crate::replay_parts::NONFINITE_RAN_BIT`] を OR する。
+    ///   `ranges` が空か全て長さ 0 なら何も積まず `Ok`（対応の探り）。
+    /// - エラー: 各区間は全長を検査し切り詰めない。範囲外・不正な `bits`・別名・デバイス不一致は書く前に型付きエラー。
+    ///
+    /// 待たず、完了と失敗は `token` で回収する。既定は `Unsupported`（`token` 不触）。
+    fn nonfinite_flags_or_tracked(
+        &self,
+        _ranges: &[crate::replay_parts::NonFiniteRange<'_>],
+        _flags: &mut DeviceBuffer<f32>,
+        _word: usize,
+        _token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "nonfinite_flags_or_tracked: not supported by this backend".into(),
+        ))
+    }
+
     /// REQ-14 の明示解放 API。このバックエンドのデバイスメモリプールがアイドル保持している
     /// バッファを全て解放する。CUDA で `has_async_alloc()` が真の環境では、自作プール層の解放に
     /// 加え driver 側 memory pool のトリム（`cuMemPoolTrimTo(0)` 相当）・2 回の対象 stream 同期を
@@ -7491,6 +7510,13 @@ mod tests {
             },
             &token
         )));
+        assert!(u(ops.nonfinite_flags_or_tracked(
+            &[NonFiniteRange { src: v, bits: 1 }],
+            &mut out2,
+            0,
+            &token
+        )));
+        assert!(u(ops.nonfinite_flags_or_tracked(&[], &mut out2, 0, &token)));
         assert!(!token.is_set());
     }
 

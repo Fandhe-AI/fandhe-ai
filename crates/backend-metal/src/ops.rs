@@ -5841,6 +5841,16 @@ impl BackendOps for MetalBackendOps {
         crate::replay_small::fill_rows_tracked_impl(dst, rows, token)
     }
 
+    fn nonfinite_flags_or_tracked(
+        &self,
+        ranges: &[fandhe_ai_tensor_core::replay_parts::NonFiniteRange<'_>],
+        flags: &mut fandhe_ai_tensor_core::buffer::DeviceBuffer<f32>,
+        word: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        crate::replay_nonfinite::nonfinite_flags_or_tracked_impl(ranges, flags, word, token)
+    }
+
     fn conv1d_relu_add_max_forward_tracked(
         &self,
         args: fandhe_ai_tensor_core::replay_parts::ConvPoolForwardDeviceArgs<'_>,

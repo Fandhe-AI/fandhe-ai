@@ -604,6 +604,14 @@ pub(crate) mod replay_residual_add;
 // 同カーネルの実機確認（`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]
 mod replay_residual_add_real_device_tests_5206;
+// 再生の非有限検査の起動計画と逐語ホストモデル（cfg なし）。
+pub mod replay_nonfinite_model;
+// 同カーネルの起動 API（`replay_nonfinite.rs`。macOS 限定。公開面は増やさない）。
+#[cfg(target_os = "macos")]
+pub(crate) mod replay_nonfinite;
+// 同カーネルの実機確認（`#[ignore]`）。
+#[cfg(all(test, target_os = "macos"))]
+mod replay_nonfinite_real_device_tests_5237;
 // 同カーネルと再生部品の起動 API（`replay_small.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod replay_small;

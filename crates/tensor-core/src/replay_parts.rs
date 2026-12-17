@@ -73,6 +73,19 @@ pub struct RowFill {
     pub value: f32,
 }
 
+/// 非有限検査の「走った」ビット。検査部品が、dispatch を積んだ呼び出しの最後に 1 度だけフラグへ立てる。
+/// カテゴリのビット（[`NonFiniteRange::bits`]）はこのビットを含められない。
+pub const NONFINITE_RAN_BIT: u32 = 1 << 31;
+
+/// 非有限検査の対象 1 区間。`src` の `numel()` 要素（先頭は `src.offset()`）を全て読む。
+/// 要素が NaN か ±Inf（`f32::is_finite()` が偽）なら、フラグへ `bits` を OR する。
+#[derive(Debug, Clone, Copy)]
+pub struct NonFiniteRange<'a> {
+    pub src: DeviceBufferView<'a>,
+    /// 立てるカテゴリのビット。0 と [`NONFINITE_RAN_BIT`] を含む値は拒否される。
+    pub bits: u32,
+}
+
 /// 3 枝融合順伝播（[`EmbedConvPoolMultiForwardArgs`]）が受け付ける枝の最大数。
 pub const MULTI_FORWARD_MAX_BRANCHES: usize = 3;
 

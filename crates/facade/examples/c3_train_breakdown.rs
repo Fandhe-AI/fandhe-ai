@@ -53,6 +53,12 @@
 //! `docs/metal-replay-encode-reduction-design.md`）の有無。指定は `--replay on` 時に限るが、切り替えはプロセス全体の
 //! 設定で、再生以外の区間版 AdamW の dispatch（R4）にも効く。CPU では経路が変わらない。legacy のときだけ
 //! `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_encode":"legacy"` を足す（lean は出力不変）。
+//!
+//! `--replay-nonfinite host|gpu`（既定 host。`--replay on` が必要。`--device metal` 専用）: 再生の非有限検査を、
+//! 待ちの後のホスト検査（host）にするか、cb の最後に積む検査部品とフラグ読み出し（gpu。
+//! `docs/metal-replay-nonfinite-gpu-check-design.md`）にするか。切り替えはプロセス全体で、これから作る計画に効く。
+//! 部品が未対応の経路はホスト検査へ戻らず、計画を作れない（再生されず `--verify-replay` は不合格になる）。
+//! gpu のときだけ `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_nonfinite":"gpu"` を足す（host は出力不変）。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -591,6 +597,8 @@ struct Args {
     replay_lowering: Option<__ReplayLowering>,
     /// `--replay-encode legacy`（削減なし）。
     replay_encode_legacy: bool,
+    /// `--replay-nonfinite gpu`（非有限検査を GPU 側へ）。
+    replay_nonfinite_gpu: bool,
 }
 
 impl Args {
@@ -621,8 +629,10 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
         verify_replay: None,
         replay_lowering: None,
         replay_encode_legacy: false,
+        replay_nonfinite_gpu: false,
     };
     let mut replay_encode_given = false;
+    let mut replay_nonfinite_given = false;
     while let Some(k) = it.next() {
         let v = it.next().ok_or("引数の値がない")?;
         match k.as_str() {
@@ -661,6 +671,14 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
                     "lean" => false,
                     "legacy" => true,
                     _ => return Err(format!("未知の --replay-encode {v}（lean|legacy）").into()),
+                }
+            }
+            "--replay-nonfinite" => {
+                replay_nonfinite_given = true;
+                a.replay_nonfinite_gpu = match v.as_str() {
+                    "host" => false,
+                    "gpu" => true,
+                    _ => return Err(format!("未知の --replay-nonfinite {v}（host|gpu）").into()),
                 }
             }
             "--verify-replay" => {
@@ -707,6 +725,14 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
     }
     if replay_encode_given && !a.replay {
         return Err("--replay-encode は --replay on と併用する".into());
+    }
+    if replay_nonfinite_given && !a.replay {
+        return Err("--replay-nonfinite は --replay on と併用する".into());
+    }
+    if a.replay_nonfinite_gpu && a.device != "metal" {
+        return Err(
+            "--replay-nonfinite gpu は --device metal 専用（部品は Metal だけが実装する）".into(),
+        );
     }
     if a.replay {
         if a.fused_pool != FusedPool::Public || a.mask_mode != MaskMode::Add {
@@ -1441,6 +1467,7 @@ struct ReplayAgg {
     counters: __ReplayCounters,
     lowering_b: bool,
     encode_legacy: bool,
+    nonfinite_gpu: bool,
 }
 
 fn widen(r: &mut Option<(usize, usize)>, v: usize) {
@@ -1496,6 +1523,15 @@ fn encode_json(legacy: bool) -> &'static str {
     }
 }
 
+/// `--replay-nonfinite gpu` のときだけ足すキー（先頭にカンマ）。host は空文字で出力を変えない。
+fn nonfinite_json(gpu: bool) -> &'static str {
+    if gpu {
+        ",\"replay_nonfinite\":\"gpu\""
+    } else {
+        ""
+    }
+}
+
 /// `step` 行へ足すキー（先頭にカンマ）。off（`None`）は空文字で出力を変えない。
 fn replay_json(a: Option<&ReplayAgg>) -> String {
     let Some(a) = a else {
@@ -1518,13 +1554,14 @@ fn replay_json(a: Option<&ReplayAgg>) -> String {
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         kv_json(a.records.iter().map(|(k, v)| (k.as_str(), *v))),
         format_args!(
-            "{}{}",
+            "{}{}{}",
             lowering_json(if a.lowering_b {
                 __ReplayLowering::B
             } else {
                 __ReplayLowering::A
             }),
-            encode_json(a.encode_legacy)
+            encode_json(a.encode_legacy),
+            nonfinite_json(a.nonfinite_gpu)
         ),
     )
 }
@@ -1596,6 +1633,7 @@ struct VerifyShape<'a> {
     channels: usize,
     lowering: __ReplayLowering,
     encode_legacy: bool,
+    nonfinite_gpu: bool,
 }
 
 /// N step、再生側と純 eager を同じシード・バッチで回して `to_bits` で照合し、JSONL を書く。
@@ -1613,6 +1651,7 @@ fn run_verify_replay_core(
         channels,
         lowering,
         encode_legacy,
+        nonfinite_gpu,
     } = *shape;
     let mut rt = ReplayRt {
         tr: new_trainer(lowering)?,
@@ -1789,7 +1828,12 @@ fn run_verify_replay_core(
         c.plans,
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         rep.pass(),
-        format_args!("{}{}", lowering_json(lowering), encode_json(encode_legacy)),
+        format_args!(
+            "{}{}{}",
+            lowering_json(lowering),
+            encode_json(encode_legacy),
+            nonfinite_json(nonfinite_gpu)
+        ),
     )?;
     w.flush()?;
     Ok(rep)
@@ -1817,6 +1861,7 @@ fn run_verify_replay(
             channels: args.channels,
             lowering: args.lowering(),
             encode_legacy: args.replay_encode_legacy,
+            nonfinite_gpu: args.replay_nonfinite_gpu,
         },
         &mut out,
     )?;
@@ -1841,6 +1886,7 @@ fn main() -> Result<(), Err> {
     // backend-metal は macOS だけの依存。他の OS では切り替える経路が無い。
     #[cfg(target_os = "macos")]
     fandhe_ai_backend_metal::__set_replay_encode_lean(!args.replay_encode_legacy);
+    fandhe_ai_autodiff::__set_replay_nonfinite_gpu(args.replay_nonfinite_gpu);
     let mk_tape = make_tape_fn(&args.device)?;
     if let Some(n) = args.verify_replay {
         return run_verify_replay(&args, n, &*mk_tape);
@@ -1896,6 +1942,7 @@ fn run_train_core(
             ReplayAgg {
                 lowering_b: args.lowering() == __ReplayLowering::B,
                 encode_legacy: args.replay_encode_legacy,
+                nonfinite_gpu: args.replay_nonfinite_gpu,
                 ..ReplayAgg::default()
             },
         ))
@@ -2488,6 +2535,26 @@ mod tests {
         assert_eq!(encode_json(true), ",\"replay_encode\":\"legacy\"");
     }
 
+    #[test]
+    fn parse_args_validates_replay_nonfinite() {
+        let mut v: Vec<&str> = REPLAY_BASE.to_vec();
+        assert!(!replay_args(&[]).replay_nonfinite_gpu);
+        assert!(!replay_args(&["--replay-nonfinite", "host"]).replay_nonfinite_gpu);
+        // gpu は Metal 専用（CPU の部品は未対応）。--replay on も要る。
+        assert!(args(&["--replay-nonfinite", "host", "--out", "x"]).is_err());
+        assert!(args(&["--replay-nonfinite", "gpu", "--out", "x"]).is_err());
+        v.extend_from_slice(&["--replay-nonfinite", "gpu"]);
+        assert!(args(&v).is_err(), "cpu では gpu を選べない");
+        let mut m = v.clone();
+        m.extend_from_slice(&["--device", "metal"]);
+        assert!(args(&m).unwrap().replay_nonfinite_gpu);
+        let mut bad: Vec<&str> = REPLAY_BASE.to_vec();
+        bad.extend_from_slice(&["--replay-nonfinite", "both"]);
+        assert!(args(&bad).is_err());
+        assert_eq!(nonfinite_json(false), "");
+        assert_eq!(nonfinite_json(true), ",\"replay_nonfinite\":\"gpu\"");
+    }
+
     fn core_args(replay: bool) -> Args {
         let mut v = vec![
             "--fused-pool",
@@ -2558,6 +2625,7 @@ mod tests {
             channels: 16,
             lowering,
             encode_legacy: false,
+            nonfinite_gpu: false,
         }
     }
 

@@ -348,7 +348,7 @@ mod replay;
 #[doc(hidden)]
 pub use replay::diag::{
     __RecordArgs, __RecordOutcome, __ReplayCounters, __ReplayLowering, __ReplayMasks, __ReplayStep,
-    __ReplayStepInput, __ReplayTrainer,
+    __ReplayStepInput, __ReplayTrainer, __replay_nonfinite_gpu, __set_replay_nonfinite_gpu,
 };
 // double-VJP 法の実現可能性検証テスト（イシュー #2880。テスト専用で本番公開面なし）。
 #[cfg(test)]
