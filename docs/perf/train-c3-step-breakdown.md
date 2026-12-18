@@ -2880,3 +2880,113 @@ encode の削減（#5254。R1〜R4。`--replay-encode lean|legacy`）と GPU 側
 - ホストの区間はパッチ入りの値（stamp ÷ plain は +0.16〜+0.46%）。stamp の書き込みが S16 → 次の S0 に入る。GPU 稼働・空きは trace 下の値（step が 2.7〜3.0% 伸びる）で、plain の step 時間とは別に書いた。tstamp の wall は off 5759.5・l1 5720.5・l2 5711.5 µs で、stamp より長い。
 - 指紋の突き合わせ（`fp_match`）は stamp の積算で測った値で、パッチ入り。l2 の `fp_match`（3.1 µs）が l1（1.9 µs）より長いこと、l2 の dropout マスクの区間（46.7 µs）が off・l1（40.9 µs）より 5.8 µs 長いこと（tstamp では 3 腕とも 48.3〜49.4 µs で差なし）、l1・l2 の gap1 が off より 2.4〜7.0 µs 長いことの理由は見ていない。
 - AdamW 準備の前倒し（設計記録 §1.1 の (b)）は #5258 に無いので測っていない。
+
+## 42. 全部入りの再生を MLX の step_compile と同じ回で測る（#5249）
+
+encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step の準備の前倒し（#5258。l2）をすべて入れた再生（段 2a・Metal・下ろし方 B。以下 allin）を、同じバイナリの default（前倒しだけ off）・b38（§38 の B 相当）・eager、同じ回に測った MLX 0.32.2 の step・step_compile と並べて測った。main `8d0c63853`（#5261 の後。crates/・scripts/ は #5260 の後の `e70e3bfb1` と同じ）・Apple M4（Mac mini）・T=135・batch 64・層 0・mask add・`--fused-pool public`・warmup 10・60 step・5 round。CE の GPU 化は #5232 の所有者の判断で行わない（測っていない）。コード（crates/・scripts/・公開面・依存・許容誤差）は変えていない。
+
+**結論: 主判定（#5249）は「allin が長い」。allin の step 時間は 5555.9 µs で、MLX GPU step_compile の 5222.5 µs より Δ +333.4 µs（mlx_compile 比 +6.38%）長く、S_pair 45.9 µs の約 7.3 倍。5 round とも allin のほうが長い（差は +310.7〜+346.3 µs）。記録の対では、allin は MLX GPU step（6574.1 µs）より 1018.2 µs（15.5%）短く、b38（§38 の B 相当。5757.3 µs）より 201.4 µs（3.5%）短く、default（前倒しだけ off。5596.4 µs）より 40.5 µs（0.72%）短く〔S_pair 21.0 µs の約 1.9 倍〕、eager（11239.0 µs）より 5683.1 µs（50.6%）短い。ratio は allin ÷ mlx_step 0.845・÷ mlx_compile 1.064。GPU 稼働 G は allin が 4843.8 µs（trace 下）で、mlx_compile の step の 0.927 倍。allin の GPU の空き（gap0 + gap1）は 847.3 µs（周期 P の 14.9%）で、b38 の 1042.5 µs から 195.2 µs 減った。空きの約 67% は cb の境界ごとの固定的な遅れ（完了通知 299.7 µs・encoder 終了から GPU 開始 252.5 µs）で、ホスト処理は約 22%（180.0 µs）、encoder 時間は約 11%（89.4 µs）。** 数字の出典は `docs/perf/logs/train-c3-breakdown-4701/allin-vs-mlx/aggregate.txt`。採否と次の手は決めない（所有者が決める）。
+
+- 条件: Apple M4（Mac mini）・2026-12-18 UTC 03:54Z〜06:40Z（hw-lock〔owner `claude-5249`〕を全体で 1 回取得。ほかの owner はいなかった）、取り直しは 06:42Z〜06:44Z（1 回。取り直しごとに取得）・5 round。1 round は plain の 6 run（allin・default・b38・eager・mlx_step・mlx_compile。腕の順は固定表で round ごとに替えた）と trace の 2 run（allin・b38。round 1・3・5 は allin → b38、2・4 は逆）。trace は warmup 10・計測 40 step・Thread Activity なし。
+- 腕のフラグ（fandhe-ai は共通の `--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public` の後）: allin は `--replay on --replay-lowering b --replay-prefetch l2`（encode は lean・非有限検査は GPU の既定）、default は `--replay on --replay-lowering b --replay-prefetch off`、b38 は `--replay on --replay-lowering b --replay-encode legacy --replay-nonfinite host --replay-prefetch off`（§40 の legacy-host と同じ指定）、eager は `--replay off`。MLX は `~/mlx-c3/c3_bench.py --device gpu --mode step|step_compile`（§38 と同じ呼び出し。0.32.2）。
+- 手順・区間の定義・判定規則は計測前に `allin-vs-mlx/PROCEDURE.txt` へ固定し、先にコミットした（`74143a251`。測った後に規則を変えていない。集計は計測後に 1 点だけ直した〔42.7〕。バイナリ・駆動・集計の sha256 は `bin-sha256.txt`〔集計は Mac で流した版のもの〕。Mac で流した `driver.sh`・`aggregate_5249.py`・`rec.sh.patch` は 74143a251 のコミット済みの版と一致）。駆動 `driver.sh`・集計 `aggregate_5249.py`・`rec.sh.patch`・先行確認（`k/`）も同じ場所。固定の前に、同じ driver.sh を 1 round 流す動作確認をした（値は使っていない。1 回目は MLX の `--mode` を作る `$(case ... esac)` が Mac の bash 3.2 で構文エラーになったので関数に直した）。
+- 正しさ（先行確認）: allin・default・b38 の `--verify-replay 60`（metal）は 3 本とも rc=0・`"pass":true`・`mismatch_elems` 0・`max_abs_diff` 0・再生 59 step。allin の置き場の使用回数は staged 116・hits 58・discarded `{"export":58}`、default・b38 は `replay_prefetch*` のキーなし（`k/summary.txt`・`k/verify-replay-*.jsonl`。毎 step の行は `*.full.jsonl.gz`）。
+- hard 条件はすべて成立した（`aggregate.txt` の section 1 は「なし」）: all_finite・pad_row_zero・step 数・allin・default・b38 の全 step の再生・待ち 2/step・batch 2/step・diverged 0・影の不一致 0・fallbacks は `state_not_imported` 1 件だけ・`"replay_lowering":"b"`・allin と default は `replay_encode` のキーなし・`"replay_nonfinite":"gpu"`、b38 は `"replay_encode":"legacy"` で `replay_nonfinite` のキーなし・allin だけ `"replay_prefetch":"l2"`（plain は staged = hits = 68・discarded `{}`、trace は 48・48・`{}`）・eager に `replay*` のキーなし・MLX は device=gpu・mode が腕のとおり・n=60・同じ round の fandhe-ai の 4 腕（plain と trace）で loss_first が一致（2.1988368。MLX は別実装なので比べない）。
+- 比べているもの: allin − b38 の Δ は 3 候補（encode・GPU 検査・前倒し）の合算で、内訳は分からない（個別の効果は #5235・#5238・#5248 の回〔§40・§41〕）。allin − default は前倒し（早期投入と先読み）の効果の記録。
+
+### 42.1 step 時間（µs。plain。5 round の中央値、括弧は min–max）
+
+| 腕 | step | round（r1〜r5） |
+|---|---|---|
+| allin（全部入り。l2） | 5555.9（5545.8〜5566.8） | 5564.7・5555.9・5545.8・5566.8・5547.8 |
+| default（前倒しだけ off） | 5596.4（5594.0〜5613.9） | 5613.9・5596.4・5611.7・5595.9・5594.0 |
+| b38（§38 の B 相当） | 5757.3（5750.6〜5769.5） | 5757.3・5750.6・5769.5・5754.8・5759.6 |
+| eager（公開メソッド） | 11239.0（11226.8〜11334.4） | 11239.0・11245.7・11226.8・11334.4・11234.2 |
+| MLX GPU step | 6574.1（6564.9〜6610.7） | 6610.7・6564.9・6566.3・6574.1・6580.1 |
+| MLX GPU step（`mx.compile`） | 5222.5（5210.2〜5256.1） | 5218.4・5222.5・5230.6・5256.1・5210.2 |
+
+- 参考（別の日・別の版の値。この回の判定には使っていない）: §38 の B は 5753 µs（`ea80d7fd9`）、MLX GPU step は 6536 µs・step_compile は 5203 µs、§41 の l2 は 5560.5 µs（`e70e3bfb1`）。
+
+### 42.2 判定（Δ = med(allin) − med(右)。負なら allin が短い。S_pair は 2 腕の round の範囲の大きい方で、round は除かない）
+
+| 対 | Δ（µs） | S_pair（µs） | \|Δ\|/S_pair | 判定 |
+|---|---|---|---|---|
+| **主: allin − mlx_compile** | **+333.4**（mlx_compile 比 +6.38%） | 45.9 | 7.26 | **allin が長い** |
+| 記録: allin − default | −40.5（default 比 −0.72%） | 21.0 | 1.93 | allin が短い（記録） |
+| 記録: allin − b38 | −201.4（b38 比 −3.50%） | 21.0 | 9.59 | allin が短い（記録） |
+| 記録: allin − eager | −5683.1（eager 比 −50.57%） | 107.6 | 52.82 | allin が短い（記録） |
+| 記録: allin − mlx_step | −1018.2（mlx_step 比 −15.49%） | 45.8 | 22.23 | allin が短い（記録） |
+
+- 主判定の S_pair は mlx_compile の round の範囲（5210.2〜5256.1 の 45.9 µs）で決まり、allin の範囲（21.0 µs）より広い。round ごとの allin − mlx_compile は +346.3・+333.4・+315.2・+310.7・+337.6 µs で、5 round とも正。
+- 参考（判定ではない）: round ごとの allin − default は −49.2・−40.5・−65.9・−29.1・−46.2、allin − b38 は −192.6・−194.7・−223.7・−188.0・−211.8 µs で、どちらも 5 round とも負。
+- 判定の語は PROCEDURE の 3.（allin と MLX は別実装なので、前後の比較の語〔短縮・悪化〕でなく「allin が長い／差なし／allin が短い」）。
+
+### 42.3 比（同じ回・同じ機体。med ÷ med）
+
+| fandhe-ai | ÷ MLX GPU step | ÷ MLX GPU step_compile |
+|---|---|---|
+| allin | 0.845 | 1.064 |
+| default | 0.851 | 1.072 |
+| b38 | 0.876 | 1.102 |
+| eager | 1.710 | 2.152 |
+
+- allin は MLX GPU step より 1018.2 µs 速く、step_compile より 333.4 µs 遅い。
+- 補足: MLX の AdamW は bias 補正なしの式で、fandhe-ai は補正ありなので、MLX との比は補正の差を含む（補正を切る切替は測定器になく、補正なしの対照は行っていない。§35.5・§38.6 と同じ）。eager の `step_us` は計時の外の処理を含まず、再生の `step_us` は step 全体を測る（§35.5・§38.6 と同じ）。
+
+### 42.4 GPU 稼働と空きの内訳（Metal System Trace。allin・b38 各 5 run の中央値〔min〜max〕。µs。パッチなし・warmup 10・計測 40 step）
+
+| 区間 | allin | b38 |
+|---|---|---|
+| G1（cb1 の GPU 時間） | 2203.2（2197.8〜2211.4） | 2216.4（2214.3〜2219.2） |
+| G2（cb2 の GPU 時間） | 2634.8（2614.7〜2645.1） | 2688.3（2674.7〜2699.2） |
+| GPU 稼働 G = G1 + G2 | 4843.8（4809.5〜4848.4） | 4896.6（4879.0〜4900.8） |
+| gap1（cb1 と cb2 の間の空き） | 407.9（370.6〜411.7） | 444.6（438.2〜452.1） |
+| gap0（cb2 の後〜次 cb1 の前の空き。step の間） | 429.9（363.5〜438.8） | 578.2（563.4〜605.8） |
+| 空き合計 gap0 + gap1 | 847.3（732.1〜857.9） | 1042.5（1007.2〜1048.1） |
+| 周期 P | 5684.2（5536.4〜5690.3） | 5929.2（5898.7〜5950.2） |
+| encoder 時間の和 enc（enc1 + enc2） | 88.6（83.0〜102.1） | 116.6（111.6〜122.2） |
+| gap1: GPU 終了 → 完了通知（`c1_notify`） | 144.4（120.2〜145.6） | 147.3（142.3〜148.9） |
+| gap1: 完了通知 → cb2 の encoder 作成（ホスト。`c1_host`） | 60.1（27.0〜65.5） | 76.0（74.8〜76.1） |
+| gap1: encoder 終了 → GPU 開始（`c1_start`） | 126.7（124.6〜130.3） | 128.7（126.0〜130.4） |
+| gap0: GPU 終了 → 完了通知（`c0_notify`） | 155.3（126.5〜157.8） | 182.8（175.8〜183.9） |
+| gap0: 完了通知 → 次 cb1 の encoder 作成（ホスト。`c0_host`） | 119.9（84.3〜120.9） | 232.0（229.5〜238.8） |
+| gap0: encoder 終了 → GPU 開始（`c0_start`） | 125.8（121.9〜130.6） | 126.5（125.5〜128.9） |
+| trace 下の step（jsonl の step_us_median） | 5684.3（5552.6〜5696.9） | 5931.1（5907.5〜5939.2） |
+
+- trace の影響（trace 下 ÷ plain − 1）: allin +2.31%・b38 +3.02%（どちらも 5% 以内）。10 run とも有効条件（cb の行数・周期と jsonl の差 5% 以内。差は −0.29〜+0.20%）を満たした。gap0・gap・P・`c0_*` は次 step の cb1 を使うので 39 step 分（定義）、G・gap1・enc・`c1_*` は 40 step 分。
+- allin − b38（trace 下の中央値の差。記述）: G −52.8（G1 −13.1・G2 −53.5。理由は見ていない）・gap0 −148.3（`c0_host` −112.2・`c0_notify` −27.5）・gap1 −36.8（`c1_host` −15.9）・空き合計 −195.2・enc −28.0・周期 P −245.0 µs。plain の step の差（−201.4 µs）と同じ向き。
+- allin の round 1 の trace だけ gap0 363.5・gap1 370.6・P 5536.4 µs で、round 2〜5（gap0 418.0〜438.8・gap1 402.8〜411.7・P 5674.6〜5690.3 µs）より短い（`c1_host` 27.0、`c0_host` 84.3 µs も短い）。有効条件は満たすので除いていない。除くと allin の gap0 は約 430・gap1 は約 409 µs になる（記述。表は 5 run の中央値）。
+- trace の G の比: allin の G ÷ mlx_compile の step = 0.927、÷ mlx_step = 0.737（b38 は 0.938・0.745）。MLX 側の GPU 稼働は測っていない。
+
+**allin の残る空き（trace 下の中央値。記述）**: gap1 407.9 µs = 完了通知 144.4 + ホスト 60.1 + encoder（enc2）68.9 + GPU 開始 126.7、gap0 429.9 µs = 完了通知 155.3 + ホスト 119.9 + encoder（enc1）20.5 + GPU 開始 125.8。区間ごとの中央値の和は 821.6 µs（gap の 847.3 µs と、中央値が加法的でないぶんの 25.7 µs ずれる）。その内訳（和に対する割合）は、cb の境界ごとの固定的な遅れ（完了通知の 2 回と GPU 開始の 2 回）552.2 µs（67%）・ホスト 180.0 µs（22%）・encoder 89.4 µs（11%）。
+
+### 42.5 次に減らせる候補（見込みは推定で、判定ではない）
+
+以下は 42.4 の trace 下の値から見積もった上限の目安で、実装・測定していない（採否は所有者）。ホストの中身の分解（入口の検査・dropout マスク・アップロードなど）は、この回はパッチを当てていないので測っていない。
+
+| 候補 | 見込み（allin の trace 下の区間から） | 条件・注意 |
+|---|---|---|
+| cb を 1 step 2 個から 1 個へ（CE・dlogits を GPU へ移す。段 2b 相当） | 上限 約 271〜331 µs（gap1 の完了通知 144.4 + GPU 開始 126.7 = 271.1。ホスト `c1_host` 60.1 を足すと 331.2） | CE の GPU 化は #5232 の所有者の判断で行わない。encode と GPU 側の CE の時間は残る。trace 下の区間から見積もった値で、plain の Δ（mlx_compile との差 333.4 µs）とは測り方が違い、そのまま差し引けない |
+| 完了通知・GPU 開始の遅れ（cb の境界ごとの固定的な遅れ。2 境界ぶんで 552.2 µs） | cb の個数を減らす以外に手がかりがない（§39.7 と同じ） | 1 行目の候補と重なる（同じ境界の遅れ） |
+| `c0_host` 119.9 µs（待ち 2 の後の読み出し・検査・`commit_adamw`・AdamW 準備・dropout マスク・アップロード・cb1 の前のホスト処理） | この回は分解していない（パッチ入りの測定が要る） | dropout マスク・アップロードの前倒し（L3・L4）は #5258 に入っていない。cb2 の逆伝播がマスクを読むため二重バッファが要る（§39.7 の条件と同じ）。参考として、§41.4 の l2 の値（別の回・パッチ入り。この回の内訳にも判定にも使っていない）では dropout マスクが 46.7 µs、アップロードが 7.3 µs |
+
+- 1 行目の上限は plain の Δ と同じ大きさ（約 270〜330 µs）だが、重なり・実装の費用・到達できるかは見ていない。到達できる値ではなく、MLX の step_compile に並べるという判定でもない。
+
+### 42.6 取り直し・中断・ゲート
+
+- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した run: 4 件。plain の b38 が round 2 と round 4（別ジョブの cargo・rustc が STOP に出た。捨てた値は `steps/discarded-*`〔commit していない〕）、trace の allin が round 5 で 2 回（別ジョブの Chrome の Renderer ヘルパが 12〜101% の CPU。3 回目で成立）。どれも規則どおり同じ run を取り直して成立した。
+- 事前ゲートの発火: 65 回（`driver.log` の `gate fired`）。別ジョブの Chrome のヘルパ（約 100% の CPU を断続的に使う）が主で、静まるまで待った。最長は round 5 の trace で、allin は 3 回の待ち（04:56Z から 05:57Z まで約 1 時間。途中に捨てた 2 回の取り直しがある）、b38 は 1 回の待ち（05:59Z〜06:39Z の約 40 分）。PROCEDURE は「最大 40 分」としたが、driver.sh の実際の上限は 1 回の待ちあたり発火 40 回（約 60 分）で、b38 の待ちはその文面の上限（40 分）に達していた。この文面と駆動の差は逸脱として記録する。round 5 の trace は plain の後 1〜1.7 時間かけて取った（判定に使う plain には影響しない。trace の記述にだけ関わる）。ほかのジョブは止めていない・kill していない。
+- 計測後に集計で無効と判った trace: 1 本（trace-b38 round 3。「cb あたりの encoder・GPU 行が 1 でない」＝GPU 区間の行が割れた cb がある）。規則どおり同じ UTC 暦日のうちに `driver.sh retake 3 trace-b38` で取り直し、成立した（元は `trace-discarded/` に置き commit していない）。取り直し前は b38 の trace が 4 run で、gap0 は 565.5 µs、空き合計は 1013.8 µs だった。
+- 中断なし。
+
+### 42.7 制約・未解明
+
+- 機体は Mac mini（M4）1 台・1 日・5 round。M5・M4 Max・CUDA・CPU・下ろし方 A・fill・層 a・b・d は測っていない。MLX 側の GPU 稼働・空きは測っていない。
+- ホストの区間（stamp）は測っていない。allin の `c0_host`・`c1_host` の中身は分からない（§41.4 の値は別の回・別のパッチ入りの値で、この回の内訳にも判定にも使っていない）。
+- 3 候補を 1 つの腕に入れているので、allin − b38 は合算で内訳は分からない。allin − default は前倒し（早期投入と先読み）の合算。
+- MLX の AdamW は bias 補正なしの式、eager の `step_us` は計時の外の処理を含まない（42.3）。loss は MLX と比べていない（別実装）。
+- 計測後に足した記述（PROCEDURE.txt の規則にはなく、判定には使っていない。`aggregate.txt` の値からの手計算）: 42.2 の round ごとの対の差、42.4 の allin の round 1 を除いた gap0・gap1 と、残る空きの内訳（固定的な遅れ 552.2・ホスト 180.0・encoder 89.4 µs の和と割合）、42.5 の見積もり。結論の割合（約 67%・22%・11%）も同じ手計算で、`aggregate.txt` の section 5.2 の区間の値の和。
+- 計測後に集計の hard 条件の伝播を直した（レビュー指摘）: trace の run の `example.jsonl` の hard 条件の違反（all_finite・再生条件など）と trace の run の欠けが、記録と trace の除外だけで腕の hard 条件に登録されず、その腕を含む比較を判定不能にしていなかった。登録して判定不能にした（cb の行数・周期など trace の質の不成立は従来どおり trace の記述から外すだけ）。この回は hard 条件の不成立が 0 件なので、判定・`aggregate.txt`・42.1〜42.6 の値は変わらない（再集計して同一）。集計の self-test に伝播のケースを足した。
+- trace は allin・b38 だけ（default・eager・MLX は取っていない）。trace の下では step が 2.3〜3.0% 伸びる。GPU 稼働・空きは trace 下の値で、plain の step 時間とは別に書いた。
+- 未解明: allin の G が b38 より 52.8 µs（G2 は 53.5 µs）小さい理由、allin の round 1 の trace だけ空きが短い理由、allin のほうが長い 333.4 µs のうち MLX の step_compile が持たない部分の内訳（MLX のカーネル構成・GPU の空きを測っていない）。
+- 採否と次の手は決めていない。fandhe-edge-model には書いていない。
