@@ -80,6 +80,8 @@ pub(crate) struct SetCounters {
     pub(crate) plans: usize,
     /// 非有限検査を GPU 側で行う計画の数。
     pub(crate) nonfinite_gpu_plans: usize,
+    /// 待ちを spin で行う計画の数。
+    pub(crate) spin_wait_plans: usize,
     /// 計画を使わなかった（または採らなかった）理由ごとの回数。
     pub(crate) fallbacks: Vec<(&'static str, usize)>,
 }
@@ -179,6 +181,8 @@ pub(crate) struct ReplaySet {
     counters: SetCounters,
     /// 前倒し（先読み・submit/finish）を使えるか。構築時に診断スイッチから決める。
     prefetch: bool,
+    /// 待ちを spin で行うか。構築時に確定し、これから作る計画へ渡す。
+    wait_spin: bool,
     staged: Option<StagedSlot>,
     /// 状態・計画が変わりうる操作のたびに進める。置き場はこれが一致するときだけ使う。
     epoch: u64,
@@ -299,6 +303,7 @@ impl ReplaySet {
             rejected: HashSet::new(),
             counters: SetCounters::default(),
             prefetch: super::prefetch_switch::on(),
+            wait_spin: super::wait_switch::spin(),
             staged: None,
             epoch: 0,
             in_flight: None,
@@ -310,6 +315,13 @@ impl ReplaySet {
     #[cfg(test)]
     pub(super) fn with_prefetch_for_test(mut self, on: bool) -> Self {
         self.prefetch = on;
+        self
+    }
+
+    /// 待ち方をスイッチによらず指定する（テスト用）。
+    #[cfg(test)]
+    pub(super) fn with_wait_spin_for_test(mut self, spin: bool) -> Self {
+        self.wait_spin = spin;
         self
     }
 
@@ -388,6 +400,7 @@ impl ReplaySet {
                 .iter()
                 .filter(|r| r.nonfinite_mode() == NonFiniteMode::Gpu)
                 .count(),
+            spin_wait_plans: self.plans.iter().filter(|r| r.wait_spin()).count(),
             ..self.counters.clone()
         }
     }
@@ -742,7 +755,8 @@ impl ReplaySet {
         let built = state
             .import_from_host(ops, a.opt, &pre)
             .and_then(|()| PlanBuffers::alloc(ops, &plan, state))
-            .and_then(|bufs| ReplayRunner::new(ops, plan, bufs, state, a.post.clone()));
+            .and_then(|bufs| ReplayRunner::new(ops, plan, bufs, state, a.post.clone()))
+            .map(|r| r.with_wait_spin(self.wait_spin));
         let mut runner = match built {
             Ok(r) => r,
             Err(_) => {

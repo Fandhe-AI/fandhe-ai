@@ -121,6 +121,10 @@ pub(super) struct ReplayTestOps {
     fail: Cell<Option<(&'static str, usize, Kind)>>,
     pub(super) inject: Cell<Option<Inject>>,
     pub(super) fail_sync_at: Cell<Option<usize>>,
+    /// `synchronize_device_spin` の呼び出し回数（`synchronize_device` は数えない）。
+    pub(super) spin_calls: Cell<usize>,
+    /// 待ち（wait と spin を通した通し番号）のこの回で失敗させる。
+    pub(super) fail_any_wait_at: Cell<Option<usize>>,
     /// 待ち（`sync`）と早期投入（`submit`）の呼び出し順。
     pub(super) log: RefCell<Vec<&'static str>>,
     /// 検査部品を未対応にする（空の呼び出しを含む）。
@@ -139,6 +143,8 @@ impl ReplayTestOps {
             fail: Cell::new(None),
             inject: Cell::new(None),
             fail_sync_at: Cell::new(None),
+            spin_calls: Cell::new(0),
+            fail_any_wait_at: Cell::new(None),
             log: RefCell::new(Vec::new()),
             nonfinite_unsupported: Cell::new(false),
             nonfinite_skip: Cell::new(None),
@@ -238,8 +244,22 @@ impl BackendOps for ReplayTestOps {
         self.sync_calls.set(n);
         self.log.borrow_mut().push("sync");
         self.dirty.set(false);
+        if self.fail_any_wait_at.get() == Some(n + self.spin_calls.get()) {
+            return Err(BackendError::KernelLaunchFailed("sync failed".into()));
+        }
         if self.fail_sync_at.get() == Some(n) {
             return Err(BackendError::KernelLaunchFailed("sync failed".into()));
+        }
+        Ok(())
+    }
+    fn synchronize_device_spin(&self) -> Result<(), BackendError> {
+        let n = self.spin_calls.get() + 1;
+        self.spin_calls.set(n);
+        self.log.borrow_mut().push("spin");
+        self.dirty.set(false);
+        let any = self.sync_calls.get() + n;
+        if self.fail_any_wait_at.get() == Some(any) {
+            return Err(BackendError::KernelLaunchFailed("spin failed".into()));
         }
         Ok(())
     }
@@ -1181,4 +1201,167 @@ fn flag_words_are_validated_before_the_categories_are_read() {
     assert!(read(&t(NONFINITE_RAN_BIT | 8), (0, 7), true).is_err());
     // 語が足りなければ Err。
     assert!(read(&t(NONFINITE_RAN_BIT), (2, 7), true).is_err());
+}
+
+// 待ち方（wait｜spin）。spin は待ちの primitive だけを替え、確認・検査・commit の順序は変えない。
+
+fn spin_fixture(mode: NonFiniteMode) -> Fixture {
+    let mut f = try_fixture(true, PostUpdate::default(), mode, |_| {}).unwrap();
+    f.runner = f.runner.with_wait_spin(true);
+    f
+}
+
+/// 部品の呼び出しと、待ち（`sync`・`spin`）・`submit` の並び。
+fn calls_and_waits(f: &Fixture) -> (Vec<&'static str>, Vec<&'static str>) {
+    (f.ops.calls.borrow().clone(), f.ops.log.borrow().clone())
+}
+
+#[test]
+fn wait_mode_never_calls_the_spin_primitive() {
+    let mut f = fixture(true, PostUpdate::default());
+    for _ in 0..3 {
+        applied(f.step());
+    }
+    assert_eq!(f.ops.spin_calls.get(), 0);
+    assert_eq!(f.ops.sync_calls.get(), 6);
+    assert!(!f.runner.wait_spin());
+}
+
+#[test]
+fn spin_mode_replaces_both_waits_and_keeps_the_count() {
+    for mode in [NonFiniteMode::Host, NonFiniteMode::Gpu] {
+        let mut f = spin_fixture(mode);
+        for _ in 0..4 {
+            let (s0, p0, i0) = (
+                f.ops.sync_calls.get(),
+                f.ops.spin_calls.get(),
+                f.ops.implicit_waits.get(),
+            );
+            assert!(applied(f.step()).is_finite());
+            assert_eq!(f.ops.spin_calls.get() - p0, 2, "{mode:?}");
+            assert_eq!(f.ops.sync_calls.get(), s0, "{mode:?}");
+            assert_eq!(f.ops.implicit_waits.get(), i0, "{mode:?}");
+            assert_eq!(f.runner.counters().waits_last_step, 2);
+        }
+        assert_eq!(f.runner.counters().waits_total, 8);
+        assert_eq!(f.state.scalars().step_count, 4);
+    }
+}
+
+#[test]
+fn spin_mode_keeps_the_order_of_wait_mode() {
+    for mode in [NonFiniteMode::Host, NonFiniteMode::Gpu] {
+        let mut w = try_fixture(true, PostUpdate::default(), mode, |_| {}).unwrap();
+        let mut s = spin_fixture(mode);
+        for _ in 0..3 {
+            // dropout 乱数がプロセス共有のため、値の bit 一致は見ない（eager との一致は実機の verify-replay）。
+            applied(w.step());
+            applied(s.step());
+        }
+        let (wc, wl) = calls_and_waits(&w);
+        let (sc, sl) = calls_and_waits(&s);
+        assert_eq!(wc, sc, "{mode:?}: part calls");
+        let spun: Vec<_> = wl
+            .iter()
+            .map(|&e| if e == "sync" { "spin" } else { e })
+            .collect();
+        assert_eq!(spun, sl, "{mode:?}: wait order");
+    }
+}
+
+#[test]
+fn spin_failure_at_wait_one_poisons_the_plan_only() {
+    let mut f = spin_fixture(NonFiniteMode::Host);
+    f.ops.fail_any_wait_at.set(Some(1));
+    assert!(matches!(f.step(), Err(ReplayStepError::Poisoned(_))));
+    assert!(f.runner.is_poisoned() && !f.state.is_poisoned());
+    assert_eq!(f.runner.counters().waits_last_step, 1);
+    assert_eq!(f.state.scalars().step_count, 0);
+    assert!(f.snapshot().is_ok());
+}
+
+#[test]
+fn spin_failure_at_wait_two_poisons_the_state_without_commit() {
+    for mode in [NonFiniteMode::Host, NonFiniteMode::Gpu] {
+        let mut f = spin_fixture(mode);
+        applied(f.step());
+        f.ops.fail_any_wait_at.set(Some(f.ops.spin_calls.get() + 2));
+        assert!(
+            matches!(f.step(), Err(ReplayStepError::Poisoned(_))),
+            "{mode:?}"
+        );
+        assert!(f.runner.is_poisoned() && f.state.is_poisoned(), "{mode:?}");
+        assert_eq!(f.state.scalars().step_count, 1, "{mode:?}");
+        assert!(f.snapshot().is_err(), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_deferred_token_failure_is_collected_after_the_spin() {
+    let mut f = spin_fixture(NonFiniteMode::Host);
+    f.ops.fail.set(Some(("conv_fwd", 1, Kind::Token)));
+    assert!(matches!(f.step(), Err(ReplayStepError::Poisoned(_))));
+    assert!(f.runner.is_poisoned() && !f.state.is_poisoned());
+    assert_eq!(f.ops.spin_calls.get(), 1);
+    assert_eq!(f.ops.sync_calls.get(), 0);
+}
+
+#[test]
+fn non_finite_values_diverge_and_restore_under_spin() {
+    for (mode, inject, at, waits) in [NonFiniteMode::Host, NonFiniteMode::Gpu]
+        .into_iter()
+        .flat_map(|m| {
+            [
+                (m, Inject::Pooled, DivergePoint::AfterWait1Pooled, 1),
+                (m, Inject::Upstream, DivergePoint::AfterWait2Upstream, 3),
+                (m, Inject::Params, DivergePoint::AfterWait2Params, 3),
+                (m, Inject::Moments, DivergePoint::AfterWait2Moments, 3),
+            ]
+        })
+    {
+        let mut f = spin_fixture(mode);
+        applied(f.step());
+        let before = f.snapshot().unwrap();
+        let p0 = f.ops.spin_calls.get();
+        f.ops.inject.set(Some(inject));
+        match f.step() {
+            Ok(StepOutcome::Diverged { at: got }) => assert_eq!(got, at),
+            other => panic!("expected Diverged, got {other:?}"),
+        }
+        assert_eq!(
+            f.runner.counters().waits_last_step,
+            waits,
+            "{mode:?} {at:?}"
+        );
+        assert_eq!(f.ops.spin_calls.get() - p0, waits, "{mode:?} {at:?}");
+        assert_eq!(f.state.scalars().step_count, 1, "{mode:?} {at:?}");
+        assert_eq!(f.snapshot().unwrap(), before, "{mode:?} {at:?}");
+        assert!(!f.runner.is_poisoned() && !f.state.is_poisoned());
+        applied(f.step());
+        assert_eq!(f.state.scalars().step_count, 2);
+    }
+}
+
+#[test]
+fn submit_and_finish_spin_each_wait_and_submit_comes_before_the_second() {
+    let mut f = spin_fixture(NonFiniteMode::Gpu);
+    let input = StepInput {
+        ids: &f.ids,
+        masks: MaskInput::Additive(&f.masks),
+        targets: &f.targets,
+        lr: 1e-2,
+        weight_decay: 0.01,
+    };
+    let launched = f
+        .runner
+        .submit(&f.ops, &mut f.state, &input, None, true)
+        .unwrap();
+    assert!(matches!(launched, super::run::Launched::InFlight));
+    assert_eq!(f.ops.spin_calls.get(), 1);
+    assert!(f.ops.log.borrow().last() == Some(&"submit"));
+    assert_eq!(f.state.scalars().step_count, 0);
+    f.runner.finish(&f.ops, &mut f.state).unwrap();
+    assert_eq!(f.ops.log.borrow().as_slice(), ["spin", "submit", "spin"]);
+    assert_eq!(f.ops.sync_calls.get(), 0);
+    assert_eq!(f.state.scalars().step_count, 1);
 }

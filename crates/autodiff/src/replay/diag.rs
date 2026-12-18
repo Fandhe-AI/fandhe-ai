@@ -64,6 +64,20 @@ pub fn __replay_prefetch() -> bool {
     super::prefetch_switch::on()
 }
 
+/// 診断専用: 再生の 2 回の待ちの待ち方を選ぶ（`true` は `synchronize_device_spin`、`false` は `synchronize_device`。既定 false）。
+/// 待ち方だけを替え、確認・非有限検査・状態の commit の順序は変えない。これから作る `__ReplayTrainer` にだけ効く。
+/// プロセス全体の値で、並列テストは呼び出し側で直列化する。
+#[doc(hidden)]
+pub fn __set_replay_wait(spin: bool) {
+    super::wait_switch::set_spin(spin);
+}
+
+/// [`__set_replay_wait`] の現在値（テスト・診断専用）。
+#[doc(hidden)]
+pub fn __replay_wait() -> bool {
+    super::wait_switch::spin()
+}
+
 /// 加算マスクの入力（`MaskInput` の公開用）。
 #[derive(Clone, Copy)]
 pub enum __ReplayMasks<'a> {
@@ -180,6 +194,8 @@ pub struct __ReplayCounters {
     pub plans: usize,
     /// 非有限検査を GPU 側で行う計画の数（`plans` の内数）。
     pub nonfinite_gpu_plans: usize,
+    /// 待ちを spin で行う計画の数（`plans` の内数）。
+    pub spin_wait_plans: usize,
     pub fallbacks: Vec<(&'static str, usize)>,
 }
 
@@ -395,6 +411,7 @@ impl __ReplayTrainer {
             shadows_mismatched: c.shadows_mismatched,
             plans: c.plans,
             nonfinite_gpu_plans: c.nonfinite_gpu_plans,
+            spin_wait_plans: c.spin_wait_plans,
             fallbacks: c.fallbacks,
         }
     }

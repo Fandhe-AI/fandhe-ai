@@ -189,3 +189,30 @@ fn auto_builds_an_a_plan_when_b_cannot_lower_the_shape() {
         vec![("lowering_unsupported", 1)]
     );
 }
+
+/// 待ち方は集合の構築時に確定し、記録で作る計画（影の待ちを含む）へ渡る。既定は wait。
+#[test]
+fn the_wait_mode_of_a_set_reaches_the_shadow_waits() {
+    let i = inputs();
+    let opt = adamw(true, 1e-2, 0.01);
+    for (spin, want) in [(false, (0, 2)), (true, (2, 0))] {
+        let ops = ReplayTestOps::new();
+        let mut set = ReplaySet::new(4).unwrap().with_wait_spin_for_test(spin);
+        let out = set.try_record(&ops, &i.record(&opt)).unwrap();
+        assert_eq!(out, RecordOutcome::Rejected("shadow_mismatch"));
+        assert_eq!((ops.spin_calls.get(), ops.sync_calls.get()), want, "{spin}");
+    }
+}
+
+/// 計画が spin の待ちを使うかが計数に出る（診断 JSON の `replay_wait` の根拠）。
+#[test]
+fn counters_report_the_plans_that_wait_by_spin() {
+    for spin in [false, true] {
+        let super::run_tests::Fixture { state, runner, .. } =
+            super::run_tests::fixture(true, super::run::PostUpdate::default());
+        let mut set = ReplaySet::new(4).unwrap();
+        set.install_for_test(state, runner.with_wait_spin(spin));
+        let c = set.counters();
+        assert_eq!((c.plans, c.spin_wait_plans), (1, usize::from(spin)));
+    }
+}

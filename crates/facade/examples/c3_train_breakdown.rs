@@ -66,6 +66,12 @@
 //! 先読み・次のバッチと seed の準備も行う。切り替えはこれから作る trainer に効く。off 以外のときだけ
 //! `kind:"step"`・`kind:"verify_replay"` 行へ `replay_prefetch*` キー（モードと置き場の使用回数）を足す（off は出力不変）。
 //! `--verify-replay` では毎 step の export が置き場を捨てるため、import の後に先読みし直して使用経路も通す。
+//!
+//! `--replay-wait wait|spin`（既定 wait。`--replay on` が必要。spin は `--device metal` 専用）: 再生の 2 回の待ちを
+//! `waitUntilCompleted`（wait）にするか、status の spin（spin。`docs/metal-replay-wait-spin-design.md` 段階 1）にするか。
+//! 確認・非有限検査・状態の commit の順序は変わらない。切り替えはこれから作る trainer に効く。実際に spin の計画が
+//! 使われたときだけ `kind:"step"`・`kind:"verify_replay"` 行へ `"replay_wait":"spin"` を足す（wait は出力不変。
+//! Metal では spin で待った cb 数・予算超過でフォールバックした cb 数も `replay_spin_waits`・`replay_spin_fallbacks` に出す）。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -608,6 +614,8 @@ struct Args {
     replay_nonfinite: Option<bool>,
     /// `--replay-prefetch`（次 step の準備の前倒し）。
     replay_prefetch: Prefetch,
+    /// `--replay-wait spin`（待ちを status の spin で行う）。
+    replay_wait_spin: bool,
 }
 
 /// 次 step の準備の前倒しの仕方。
@@ -661,10 +669,12 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
         replay_encode_legacy: false,
         replay_nonfinite: None,
         replay_prefetch: Prefetch::Off,
+        replay_wait_spin: false,
     };
     let mut replay_encode_given = false;
     let mut replay_nonfinite_given = false;
     let mut replay_prefetch_given = false;
+    let mut replay_wait_given = false;
     while let Some(k) = it.next() {
         let v = it.next().ok_or("引数の値がない")?;
         match k.as_str() {
@@ -717,6 +727,14 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
                 replay_prefetch_given = true;
                 a.replay_prefetch = Prefetch::parse(&v)?;
             }
+            "--replay-wait" => {
+                replay_wait_given = true;
+                a.replay_wait_spin = match v.as_str() {
+                    "wait" => false,
+                    "spin" => true,
+                    _ => return Err(format!("未知の --replay-wait {v}（wait|spin）").into()),
+                }
+            }
             "--verify-replay" => {
                 let n: usize = v.parse()?;
                 if n < 2 {
@@ -767,6 +785,15 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, Err> {
     }
     if replay_prefetch_given && !a.replay {
         return Err("--replay-prefetch は --replay on と併用する".into());
+    }
+    if replay_wait_given && !a.replay {
+        return Err("--replay-wait は --replay on と併用する".into());
+    }
+    if a.replay_wait_spin && a.device != "metal" {
+        return Err(
+            "--replay-wait spin は --device metal 専用（spin の待ちは Metal だけが実装する）"
+                .into(),
+        );
     }
     if a.replay_prefetch != Prefetch::Off && a.verify_replay.is_some_and(|n| n < 3) {
         return Err(
@@ -1648,6 +1675,34 @@ fn nonfinite_json(gpu: bool) -> &'static str {
     }
 }
 
+/// spin の待ちを使う計画があるときだけ足すキー（先頭にカンマ）。wait は空文字で出力を変えない。
+/// `spin` は Metal の spin 待ちの診断カウンタ（spin で待った cb 数・フォールバックした cb 数）。
+fn wait_json(spin_plans: usize, spin: Option<(usize, usize)>) -> String {
+    if spin_plans == 0 {
+        return String::new();
+    }
+    let mut out = String::from(",\"replay_wait\":\"spin\"");
+    if let Some((waits, fallbacks)) = spin {
+        out.push_str(&format!(
+            ",\"replay_spin_waits\":{waits},\"replay_spin_fallbacks\":{fallbacks}"
+        ));
+    }
+    out
+}
+
+/// Metal の spin 待ちの診断カウンタ。Metal 以外・取得できない環境は `None`。
+fn spin_counters() -> Option<(usize, usize)> {
+    #[cfg(target_os = "macos")]
+    {
+        let c = fandhe_ai_backend_metal::__diagnostic_spin_counters_snapshot().ok()?;
+        Some((c.spin_waits, c.spin_fallbacks))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// `--replay-prefetch` が off 以外のときだけ足すキー（先頭にカンマ）。モードと置き場の使用回数を出す。
 fn prefetch_json(p: &Option<(Prefetch, __ReplayPrefetchCounters)>) -> String {
     match p {
@@ -1684,7 +1739,7 @@ fn replay_json(a: Option<&ReplayAgg>) -> String {
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         kv_json(a.records.iter().map(|(k, v)| (k.as_str(), *v))),
         format_args!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
             lowering_json(if a.lowering_b {
                 __ReplayLowering::B
             } else {
@@ -1692,7 +1747,8 @@ fn replay_json(a: Option<&ReplayAgg>) -> String {
             }),
             encode_json(a.encode_legacy),
             nonfinite_json(a.counters.nonfinite_gpu_plans > 0),
-            prefetch_json(&a.prefetch)
+            prefetch_json(&a.prefetch),
+            wait_json(a.counters.spin_wait_plans, spin_counters())
         ),
     )
 }
@@ -1976,11 +2032,12 @@ fn run_verify_replay_core(
         kv_json(c.fallbacks.iter().map(|(k, v)| (*k, *v as u64))),
         rep.pass(),
         format_args!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
             lowering_json(lowering),
             encode_json(encode_legacy),
             nonfinite_json(c.nonfinite_gpu_plans > 0),
-            prefetch_json(&rep.prefetch)
+            prefetch_json(&rep.prefetch),
+            wait_json(c.spin_wait_plans, spin_counters())
         ),
     )?;
     w.flush()?;
@@ -2034,6 +2091,7 @@ fn main() -> Result<(), Err> {
     // backend-metal は macOS だけの依存。他の OS では切り替える経路が無い。
     #[cfg(target_os = "macos")]
     fandhe_ai_backend_metal::__set_replay_encode_lean(!args.replay_encode_legacy);
+    fandhe_ai_autodiff::__set_replay_wait(args.replay_wait_spin);
     match args.replay_nonfinite {
         Some(gpu) => fandhe_ai_autodiff::__set_replay_nonfinite_gpu(gpu),
         None => fandhe_ai_autodiff::__reset_replay_nonfinite(),
@@ -2719,6 +2777,28 @@ mod tests {
         assert!(args(&bad).is_err());
         assert_eq!(nonfinite_json(false), "");
         assert_eq!(nonfinite_json(true), ",\"replay_nonfinite\":\"gpu\"");
+    }
+
+    #[test]
+    fn parse_args_validates_replay_wait() {
+        assert!(!replay_args(&[]).replay_wait_spin);
+        assert!(!replay_args(&["--replay-wait", "wait"]).replay_wait_spin);
+        // --replay on が要る。spin は Metal 専用（wait は CPU でも可）。
+        assert!(args(&["--replay-wait", "wait", "--out", "x"]).is_err());
+        let mut v: Vec<&str> = REPLAY_BASE.to_vec();
+        v.extend_from_slice(&["--replay-wait", "spin"]);
+        assert!(args(&v).is_err(), "cpu では spin を選べない");
+        v.extend_from_slice(&["--device", "metal"]);
+        assert!(args(&v).unwrap().replay_wait_spin);
+        let mut bad: Vec<&str> = REPLAY_BASE.to_vec();
+        bad.extend_from_slice(&["--replay-wait", "both"]);
+        assert!(args(&bad).is_err());
+        assert_eq!(wait_json(0, Some((9, 9))), "");
+        assert_eq!(wait_json(1, None), ",\"replay_wait\":\"spin\"");
+        assert_eq!(
+            wait_json(2, Some((4, 1))),
+            ",\"replay_wait\":\"spin\",\"replay_spin_waits\":4,\"replay_spin_fallbacks\":1"
+        );
     }
 
     fn core_args(replay: bool) -> Args {
