@@ -62,18 +62,18 @@ h_chk2 S14→S15 待ち 2 後の読み出し＋検査                           
 h_commit S15→S16 commit_adamw                             1.1 [1.1〜1.2]                 1.1 [1.1〜1.2]                 1.2 [1.1〜1.2]                 
 cand_enc encode の区間 S4→S5 + S9→S11（cb1・逆伝播・更新）            67.0 [66.5〜70.8]              68.5 [66.0〜71.3]              68.4 [67.9〜68.5]              
 to_w2 cb2 の encode の終わり→待ち 2 の復帰 S11→S14（投入・重ねた仕事・残りの待ち）  2912.7 [2909.9〜2919.3]        2915.2 [2911.6〜2926.6]        2912.8 [2909.5〜2920.2]        
-host_total ホスト処理の合計（wall − 待ち 1 − 待ち 2 S13→S14）           218.9 [216.7〜221.0]           226.2 [223.8〜231.4]           234.2 [233.7〜237.1]           
-host_exposed GPU と重ならないホスト処理（wall − 待ち 1 − S11→S14）       218.7 [216.6〜220.8]           184.6 [182.1〜189.6]           177.6 [177.5〜181.0]           
-caller 呼び出し側（前 step の S16 → この step の S0。バッチ準備・seed・集計・set34.9 [32.1〜36.0]              34.5 [34.0〜35.8]              19.2 [19.0〜19.4]              
-wall 前 step の S16 → この step の S16                         5612.7 [5585.8〜5629.0]        5580.5 [5564.1〜5590.4]        5568.8 [5562.8〜5572.7]        
+host_total ホスト処理の合計（wall − 待ち 1 − 待ち 2 S13→S14）           218.9 [216.9〜221.0]           227.0 [223.9〜232.4]           234.3 [233.9〜237.2]           
+host_exposed GPU と重ならないホスト処理（wall − 待ち 1 − S11→S14）       218.7 [216.7〜220.9]           185.3 [182.2〜190.0]           178.0 [177.7〜181.1]           
+caller 呼び出し側（前 step の S16 → この step の S0。バッチ準備・seed・集計・set34.8 [32.9〜36.0]              33.9 [33.7〜35.7]              19.3 [19.0〜19.3]              
+wall 前 step の S16 → この step の S16                         5613.8 [5586.4〜5631.3]        5580.6 [5565.1〜5590.4]        5570.1 [5563.4〜5573.8]        
 pf_total 先読み（stage_input）の合計（l1・l2 のみ。GPU 実行中）            0.0 [0.0〜0.0]                 39.2 [38.6〜39.3]              40.7 [40.6〜41.1]              
 pf_fp うち指紋の作成（Fingerprint::of）                            0.0 [0.0〜0.0]                 1.4 [1.3〜1.4]                 1.3 [1.3〜1.3]                 
 fp_match 入口の指紋の突き合わせ（fp.matches。先読みが使われたときだけ）             0.0 [0.0〜0.0]                 1.9 [1.9〜2.0]                 3.1 [2.8〜3.2]                 
 ci 入口の check_inputs（先読みが使われなかったとき）                        32.9 [32.6〜33.1]              0.0 [0.0〜0.0]                 0.0 [0.0〜0.0]                 
 差（中央値の差。記述だけ）:
-  主 off−l1（off − l1）: h_begin +30.9  cand_enc -1.5  h_early -4.5  h_overlap -39.4  h_wait2 +40.3  to_w2 -2.5  h_chk2 +0.0  host_total -7.3  host_exposed +34.1  caller +0.4  h_wait1 -2.6  wall +32.2
-  主 off−l2（off − l2）: h_begin +29.5  cand_enc -1.3  h_early -4.5  h_overlap -53.3  h_wait2 +57.0  to_w2 -0.2  h_chk2 +0.0  host_total -15.2  host_exposed +41.1  caller +15.7  h_wait1 -5.8  wall +43.8
-  記録 l1−l2（l1 − l2）: h_begin -1.4  cand_enc +0.1  h_early +0.0  h_overlap -13.9  h_wait2 +16.7  to_w2 +2.4  h_chk2 -0.0  host_total -8.0  host_exposed +7.0  caller +15.3  h_wait1 -3.2  wall +11.7
+  主 off−l1（off − l1）: h_begin +30.9  cand_enc -1.5  h_early -4.5  h_overlap -39.4  h_wait2 +40.3  to_w2 -2.5  h_chk2 +0.0  host_total -8.1  host_exposed +33.4  caller +0.9  h_wait1 -2.6  wall +33.2
+  主 off−l2（off − l2）: h_begin +29.5  cand_enc -1.3  h_early -4.5  h_overlap -53.3  h_wait2 +57.0  to_w2 -0.2  h_chk2 +0.0  host_total -15.4  host_exposed +40.7  caller +15.5  h_wait1 -5.8  wall +43.7
+  記録 l1−l2（l1 − l2）: h_begin -1.4  cand_enc +0.1  h_early +0.0  h_overlap -13.9  h_wait2 +16.7  to_w2 +2.4  h_chk2 -0.0  host_total -7.3  host_exposed +7.3  caller +14.6  h_wait1 -3.2  wall +10.5
 
 ## 7. ホストの区間（tstamp。trace 下・40 step）
 区間                                                        off                           l1                            l2                            
@@ -95,15 +95,15 @@ h_chk2 S14→S15 待ち 2 後の読み出し＋検査                           
 h_commit S15→S16 commit_adamw                             0.4 [0.3〜0.6]                 0.5 [0.4〜0.5]                 0.5 [0.4〜0.5]                 
 cand_enc encode の区間 S4→S5 + S9→S11（cb1・逆伝播・更新）            96.1 [94.2〜98.3]              94.9 [90.2〜108.4]             98.3 [94.8〜103.5]             
 to_w2 cb2 の encode の終わり→待ち 2 の復帰 S11→S14（投入・重ねた仕事・残りの待ち）  2985.0 [2896.6〜2992.0]        2993.9 [2976.4〜2998.7]        2987.3 [2978.8〜3002.5]        
-host_total ホスト処理の合計（wall − 待ち 1 − 待ち 2 S13→S14）           226.6 [215.3〜232.9]           243.5 [231.1〜250.2]           241.5 [239.0〜245.8]           
-host_exposed GPU と重ならないホスト処理（wall − 待ち 1 − S11→S14）       226.4 [215.0〜232.7]           200.2 [189.7〜207.0]           185.1 [180.7〜187.8]           
-caller 呼び出し側（前 step の S16 → この step の S0。バッチ準備・seed・集計・set24.6 [21.6〜25.8]              24.3 [23.5〜25.3]              9.1 [8.1〜10.2]                
-wall 前 step の S16 → この step の S16                         5759.1 [5613.1〜5761.4]        5712.5 [5711.0〜5740.8]        5710.2 [5705.1〜5729.0]        
+host_total ホスト処理の合計（wall − 待ち 1 − 待ち 2 S13→S14）           229.1 [217.6〜238.7]           245.4 [232.5〜257.3]           242.8 [240.1〜247.3]           
+host_exposed GPU と重ならないホスト処理（wall − 待ち 1 − S11→S14）       228.9 [217.3〜238.5]           200.9 [189.8〜211.1]           185.7 [181.2〜188.5]           
+caller 呼び出し側（前 step の S16 → この step の S0。バッチ準備・seed・集計・set24.1 [21.7〜25.6]              24.4 [23.5〜25.4]              9.1 [8.1〜9.8]                 
+wall 前 step の S16 → この step の S16                         5759.5 [5615.0〜5763.1]        5720.5 [5711.4〜5740.9]        5711.5 [5705.3〜5729.4]        
 pf_total 先読み（stage_input）の合計（l1・l2 のみ。GPU 実行中）            0.0 [0.0〜0.0]                 40.3 [39.9〜43.9]              41.3 [40.6〜42.1]              
 pf_fp うち指紋の作成（Fingerprint::of）                            0.0 [0.0〜0.0]                 1.4 [1.2〜1.4]                 1.3 [1.3〜1.4]                 
 fp_match 入口の指紋の突き合わせ（fp.matches。先読みが使われたときだけ）             0.0 [0.0〜0.0]                 2.5 [2.2〜2.6]                 2.3 [2.2〜2.4]                 
 ci 入口の check_inputs（先読みが使われなかったとき）                        39.3 [36.9〜39.9]              0.0 [0.0〜0.0]                 0.0 [0.0〜0.0]                 
 差（中央値の差。記述だけ）:
-  主 off−l1（off − l1）: h_begin +36.7  cand_enc +1.2  h_early -5.5  h_overlap -40.5  h_wait2 +38.3  to_w2 -8.8  h_chk2 +0.0  host_total -16.9  host_exposed +26.1  caller +0.3  h_wait1 -0.5  wall +46.6
-  主 off−l2（off − l2）: h_begin +36.9  cand_enc -2.2  h_early -5.8  h_overlap -55.0  h_wait2 +67.4  to_w2 -2.3  h_chk2 +0.1  host_total -15.0  host_exposed +41.2  caller +15.5  h_wait1 -4.1  wall +48.8
-  記録 l1−l2（l1 − l2）: h_begin +0.3  cand_enc -3.4  h_early -0.3  h_overlap -14.5  h_wait2 +29.0  to_w2 +6.5  h_chk2 +0.1  host_total +1.9  host_exposed +15.1  caller +15.2  h_wait1 -3.6  wall +2.2
+  主 off−l1（off − l1）: h_begin +36.7  cand_enc +1.2  h_early -5.5  h_overlap -40.5  h_wait2 +38.3  to_w2 -8.8  h_chk2 +0.0  host_total -16.3  host_exposed +28.0  caller -0.3  h_wait1 -0.5  wall +39.0
+  主 off−l2（off − l2）: h_begin +36.9  cand_enc -2.2  h_early -5.8  h_overlap -55.0  h_wait2 +67.4  to_w2 -2.3  h_chk2 +0.1  host_total -13.7  host_exposed +43.2  caller +15.1  h_wait1 -4.1  wall +48.0
+  記録 l1−l2（l1 − l2）: h_begin +0.3  cand_enc -3.4  h_early -0.3  h_overlap -14.5  h_wait2 +29.0  to_w2 +6.5  h_chk2 +0.1  host_total +2.6  host_exposed +15.2  caller +15.3  h_wait1 -3.6  wall +9.0

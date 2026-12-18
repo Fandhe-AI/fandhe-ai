@@ -415,7 +415,7 @@ def host_step(prev, s):
 
 
 def host_values(path, steps):
-    """stamps.tsv の末尾 steps 行の区間。行数（steps + 9）・境界の順序（ORDER で単調非減少）を確かめる。"""
+    """stamps.tsv の末尾 steps 行の区間（wall・caller の prev は直前の行）。行数（steps + 9）・境界の順序（ORDER で単調非減少）を確かめる。"""
     out = {"reasons": [], "med": {}}
     if not os.path.exists(path):
         out["reasons"].append("stamps.tsv.gz なし")
@@ -424,12 +424,12 @@ def host_values(path, steps):
     if len(rows) != steps + WARMUP_ROWS:
         out["reasons"].append("stamp 行数 %d（期待 %d）" % (len(rows), steps + WARMUP_ROWS))
         return out
-    rows = rows[-steps:]
+    rows = rows[-steps - 1:]  # 先頭は直前（warmup 最後）の行。wall・caller の差の prev にだけ使う
     for s in rows:
         if any(s[ORDER[i]] > s[ORDER[i + 1]] for i in range(len(ORDER) - 1)) or any(x < 0 for x in s):
             out["reasons"].append("stamp の境界の順序が逆")
             return out
-    vs = [host_step(rows[i - 1] if i > 0 else None, rows[i]) for i in range(steps)]
+    vs = [host_step(rows[i], rows[i + 1]) for i in range(steps)]
     keys = [k for k, *_ in HOST] + [k for k, *_ in HOST_SUMS] + [k for k, _ in DURS]
     out["med"] = {k: st.median(v[k] for v in vs if k in v) for k in keys}
     return out
