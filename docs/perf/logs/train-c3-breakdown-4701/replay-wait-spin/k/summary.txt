@@ -1,0 +1,2 @@
+verify-replay-allin_wait rc=0 pass=true
+verify-replay-allin_spin rc=0 pass=true

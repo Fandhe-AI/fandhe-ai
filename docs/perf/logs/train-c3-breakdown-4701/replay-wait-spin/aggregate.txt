@@ -1,0 +1,80 @@
+# aggregate_5269 の出力（値は µs。中央値 [min〜max]。run 内は step の中央値、表は有効な run の中央値）
+
+## 1. hard 条件・有効条件の不成立
+なし
+spin の待ち（replay_spin_waits・replay_spin_fallbacks。run ごと）: plain r1=140/0  plain r2=140/0  plain r3=140/0  plain r4=140/0  plain r5=140/0  trace r1=100/0  trace r2=100/0  trace r3=100/0  trace r4=100/0  trace r5=100/0
+spin のフォールバックの合計: 0（run 10 本）
+
+## 2. step 時間 step_us_median（plain。trace なし・60 step・5 round）
+allin_wait   n=5  5563.8 [5558.2〜5579.2]   round: r1=5563.8 r2=5568.0 r3=5579.2 r4=5561.7 r5=5558.2
+allin_spin   n=5  5326.9 [5324.4〜5338.0]   round: r1=5338.0 r2=5330.6 r3=5325.4 r4=5324.4 r5=5326.9
+mlx_step     n=5  6536.0 [6510.7〜6552.7]   round: r1=6552.7 r2=6510.7 r3=6534.9 r4=6536.0 r5=6546.6
+mlx_compile  n=5  5206.0 [5177.4〜5214.9]   round: r1=5204.0 r2=5177.4 r3=5207.4 r4=5206.0 r5=5214.9
+
+## 3. 判定（Δ = med(左) − med(右)。負なら左が短い。S_pair = 2 腕の round の範囲の大きい方）
+判定 1 spin−wait: allin_spin − allin_wait  Δ=-236.9（allin_wait 比 -4.26%）S_pair=21.0  |Δ|/S_pair=11.28  → spin が短い
+    round ごとの差（記述）: r1=-225.8 r2=-237.4 r3=-253.8 r4=-237.3 r5=-231.3
+判定 2 spin−mlx_compile: allin_spin − mlx_compile  Δ=+120.9（mlx_compile 比 +2.32%）S_pair=37.5  |Δ|/S_pair=3.22  → spin が長い
+    round ごとの差（記述）: r1=+134.0 r2=+153.2 r3=+118.0 r4=+118.4 r5=+112.0
+記録 wait−mlx_compile: allin_wait − mlx_compile  Δ=+357.8（mlx_compile 比 +6.87%）S_pair=37.5  |Δ|/S_pair=9.53  → 規則の結果 wait が長い（判定ではなく記録）
+    round ごとの差（記述）: r1=+359.8 r2=+390.6 r3=+371.8 r4=+355.7 r5=+343.3
+記録 spin−mlx_step: allin_spin − mlx_step  Δ=-1209.1（mlx_step 比 -18.50%）S_pair=42.0  |Δ|/S_pair=28.80  → 規則の結果 spin が短い（判定ではなく記録）
+    round ごとの差（記述）: r1=-1214.7 r2=-1180.1 r3=-1209.5 r4=-1211.6 r5=-1219.7
+記録 wait−mlx_step: allin_wait − mlx_step  Δ=-972.2（mlx_step 比 -14.88%）S_pair=42.0  |Δ|/S_pair=23.16  → 規則の結果 wait が短い（判定ではなく記録）
+    round ごとの差（記述）: r1=-988.9 r2=-942.7 r3=-955.7 r4=-974.3 r5=-988.4
+
+## 4. 比（同じ回・同じ機体。med ÷ med）
+            ÷ mlx_step    ÷ mlx_compile 
+allin_wait  0.851         1.069         
+allin_spin  0.815         1.023         
+
+## 5. trace（warmup 10・計測 40 step。run 内は step の中央値、表は有効な run の中央値）
+区間                                                        allin_wait                    allin_spin                    
+G1 cb1 の GPU 時間                                           2205.5 [2204.3〜2208.0]        2194.9 [2191.1〜2195.4]        
+G2 cb2 の GPU 時間                                           2631.4 [2628.1〜2636.4]        2607.1 [2602.7〜2614.7]        
+G GPU 稼働 G = G1 + G2                                      4836.4 [4833.8〜4840.3]        4800.4 [4799.5〜4810.7]        
+gap1 gap1（cb1 と cb2 の間の空き）                                407.0 [401.4〜416.4]           298.0 [295.4〜298.9]           
+gap0 gap0（cb2 の後〜次 cb1 の前の空き）                             427.2 [420.3〜436.0]           313.8 [308.5〜317.2]           
+gap 空き合計 gap0 + gap1                                      846.5 [814.5〜862.0]           613.6 [605.1〜614.1]           
+P 周期（cb1 の GPU 開始の間隔）                                     5692.3 [5668.2〜5701.5]        5414.0 [5406.4〜5432.2]        
+enc1 cb1 の encoder 時間（encoders-list の duration）           21.6 [20.3〜25.0]              17.4 [15.8〜18.6]              
+enc2 cb2 の encoder 時間                                     68.6 [67.8〜77.7]              56.0 [54.8〜56.5]              
+enc encoder 時間の和 enc1 + enc2                              90.3 [88.8〜102.0]             73.9 [70.7〜74.6]              
+c1_notify gap1: GPU 終了 → 完了通知                             145.0 [139.8〜147.4]           111.5 [111.2〜111.8]           
+c1_host gap1: 完了通知 → cb2 の encoder 作成（ホスト処理）              58.8 [54.9〜61.2]              11.0 [10.6〜11.2]              
+c1_start gap1: encoder 終了 → GPU 開始                        129.6 [125.4〜131.1]           119.0 [116.4〜119.7]           
+c0_notify gap0: GPU 終了 → 完了通知                             155.5 [153.6〜156.2]           121.0 [118.5〜122.8]           
+c0_host gap0: 完了通知 → 次 cb1 の encoder 作成（ホスト処理）            118.8 [117.6〜123.6]           57.1 [56.9〜57.7]              
+c0_start gap0: encoder 終了 → GPU 開始                        127.0 [122.9〜129.7]           116.4 [113.5〜117.4]           
+c1_nh gap1: GPU 終了 → cb2 の encoder 作成（notify + host）      203.7 [200.5〜213.0]           122.6 [122.6〜122.8]           
+c0_nh gap0: GPU 終了 → 次 cb1 の encoder 作成（notify + host）    276.8 [275.5〜284.8]           179.6 [178.5〜182.2]           
+fixed 固定的な遅れ c1_notify + c1_start + c0_notify + c0_start  563.0 [552.8〜586.7]           468.5 [460.0〜470.1]           
+trace 下の step_us_median（jsonl）: allin_wait 5688.9 [5656.7〜5703.6]  allin_spin 5415.8 [5407.2〜5430.5]
+trace/plain − 1（step_us_median の中央値の比）: allin_wait +2.25%  allin_spin +1.67%
+除いた step 数（run ごと。区間が −2 µs 未満）: allin_wait r1=0  allin_wait r2=0  allin_wait r3=0  allin_wait r4=0  allin_wait r5=0  allin_spin r1=0  allin_spin r2=0  allin_spin r3=0  allin_spin r4=0  allin_spin r5=0
+周期と jsonl の差（run ごと）: allin_wait r1=+0.20%  allin_wait r2=-0.04%  allin_wait r3=+0.03%  allin_wait r4=-0.04%  allin_wait r5=+0.06%  allin_spin r1=-0.12%  allin_spin r2=-0.03%  allin_spin r3=+0.05%  allin_spin r4=+0.03%  allin_spin r5=-0.01%
+
+### 5.1 trace の差（spin − wait の中央値の差。記述だけ）
+G1 -10.7  G2 -24.3  G -36.0  gap1 -109.0  gap0 -113.5  gap -232.9  P -278.3  enc1 -4.2  enc2 -12.7  enc -16.4  c1_notify -33.5  c1_host -47.8  c1_start -10.6  c0_notify -34.5  c0_host -61.6  c0_start -10.6  c1_nh -81.1  c0_nh -97.2  fixed -94.5
+
+### 5.2 空きの内訳（trace の中央値。記述だけ。P − G = gap0 + gap1）
+allin_wait: G=4836.4 gap1=407.0（notify 145.0 + host 58.8 + enc2 68.6 + start 129.6） gap0=427.2（notify 155.5 + host 118.8 + enc1 21.6 + start 127.0） gap=846.5  P=5692.3  gap/P=14.9%  fixed=563.0
+allin_spin: G=4800.4 gap1=298.0（notify 111.5 + host 11.0 + enc2 56.0 + start 119.0） gap0=313.8（notify 121.0 + host 57.1 + enc1 17.4 + start 116.4） gap=613.6  P=5414.0  gap/P=11.3%  fixed=468.5
+
+### 5.3 GPU 稼働 G と step の比（記述だけ）
+allin_wait: G ÷ mlx_step の step = 0.740
+allin_wait: G ÷ mlx_compile の step = 0.929
+allin_spin: G ÷ mlx_step の step = 0.734
+allin_spin: G ÷ mlx_compile の step = 0.922
+
+## 6. CPU 時間（plain の run。/usr/bin/time -l の user + sys。プロセス全体〔起動・準備・warmup を含む〕。記述だけ）
+分解能 10 ms（70 step で割ると約 143 µs/step）。per-step = (user + sys) ÷ 70
+allin_wait   n=5  user+sys(s) 0.04 [0.04〜0.04]  real(s) 0.45 [0.43〜0.45]  (user+sys)/real 0.089 [0.089〜0.093]  per-step(µs) 571.4 [571.4〜571.4]
+    round（user+sys/real 秒）: r1=0.04/0.45 r2=0.04/0.45 r3=0.04/0.43 r4=0.04/0.45 r5=0.04/0.45
+allin_spin   n=5  user+sys(s) 0.41 [0.41〜0.41]  real(s) 0.43 [0.43〜0.43]  (user+sys)/real 0.953 [0.953〜0.953]  per-step(µs) 5857.1 [5857.1〜5857.1]
+    round（user+sys/real 秒）: r1=0.41/0.43 r2=0.41/0.43 r3=0.41/0.43 r4=0.41/0.43 r5=0.41/0.43
+mlx_step     n=5  user+sys(s) 0.15 [0.14〜0.15]  real(s) 0.56 [0.55〜0.56]  (user+sys)/real 0.268 [0.250〜0.273]  per-step(µs) 2142.9 [2000.0〜2142.9]
+    round（user+sys/real 秒）: r1=0.15/0.56 r2=0.15/0.56 r3=0.15/0.56 r4=0.15/0.55 r5=0.14/0.56
+mlx_compile  n=5  user+sys(s) 0.11 [0.11〜0.12]  real(s) 0.46 [0.45〜0.47]  (user+sys)/real 0.244 [0.234〜0.261]  per-step(µs) 1571.4 [1571.4〜1714.3]
+    round（user+sys/real 秒）: r1=0.12/0.47 r2=0.11/0.47 r3=0.11/0.45 r4=0.11/0.46 r5=0.12/0.46
+spin − wait の per-step（同じ round の対。µs/step）: 5285.7 [5285.7〜5285.7]   round: r1=+5285.7 r2=+5285.7 r3=+5285.7 r4=+5285.7 r5=+5285.7

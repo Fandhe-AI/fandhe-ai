@@ -1,0 +1,101 @@
+全部入りの再生（段 2a・Metal・下ろし方 B・encode lean・GPU 側の非有限検査・前倒し l2。§42 の allin）の待ち方 wait（waitUntilCompleted）と spin（status の spin。docs/metal-replay-wait-spin-design.md の段階 1）を、同じ回・同じバイナリで MLX GPU の step・step_compile と並べて Mac mini で測る手順と判定規則（イシュー #5269）。型は ../allin-vs-mlx/PROCEDURE.txt（#5249・§42）。計測前に固定してコミットする。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（理由と判定への影響を明記する）だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§43）に記録する。
+試作・診断の値（設計記録 §1.2 の「core を温める約 −120 µs」など）、過去の節（§42 ほか）の値、下の動作確認の値は baseline にも目標にも閾値にもしない。比べるのは、この回に同じバイナリで測った腕と、同じ回に測った MLX だけ。
+段階 2（形 (ii)。event の時点で読む）は測らない・実装しない。この回の結果は、段階 2 を所有者に提案するかの材料として記述するだけで、提案・採否（既定の待ち方をどうするか）は所有者が決める。本体の crates/・scripts/・公開面・依存・許容誤差は変えない。fandhe-edge-model には書かない。
+
+版: main の `0bff5f4f4`（#5272〜#5275 を含む。spin の待ちとスイッチ `--replay-wait wait|spin` が入った版）。測定器は同じ版の crates/facade/examples/c3_train_breakdown.rs。測定の途中で main が進んでも、測る版は変えない。バイナリは 1 本（base.bin。パッチなし）。
+- 腕（--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public は全 fandhe-ai の腕で共通）:
+  1. allin_wait: `--replay on --replay-lowering b --replay-prefetch l2 --replay-wait wait`（§42 の allin と同じ引数に `--replay-wait wait` を足したもの。wait は既定なので出力の JSON は §42 の allin と同じ形）。
+  2. allin_spin: `--replay on --replay-lowering b --replay-prefetch l2 --replay-wait spin`（spin は cb 1 個あたり 20 ms の予算を超えたら waitUntilCompleted に戻る。JSON に `"replay_wait":"spin"`・`replay_spin_waits`・`replay_spin_fallbacks`）。
+  3. mlx_step: ~/mlx-c3/c3_bench.py を ~/mlx-venv/bin/python で `--device gpu --mode step`（既定 60 step・warmup 10・T=135）。
+  4. mlx_compile: 同じスクリプトで `--device gpu --mode step_compile`。
+  MLX は §42 の driver と同じ呼び出し（スクリプトのあるディレクトリへ cd して実行・stdout が jsonl）。新たに pip install しない。MLX のバージョンは各 run の jsonl の `mlx` と bin-sha256.txt に残す。
+
+機体・条件: Apple M4（Mac mini）・T=135・batch 64・層 0・マスク add・--fused-pool public・release。M5・M4 Max・CUDA・CPU・下ろし方 A は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。caffeinate は使わない。
+全体を hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5269`、trap で解放）を 1 回取った連続した区間で測る（作業先 ~/work/w5269）。§42 の「UTC の同じ 1 暦日」は、開始が 16Z 台で暦日をまたぐおそれがあるため、「最初の lock 取得から 10 時間以内（driver.sh の elapsed_check。超えたら中断）」に置き換える。中断したときは全体を取り直し、別の区間の run を混ぜない。計測後の取り直し（下の retake）も同じ起点から 10 時間以内に限る。駆動は同じディレクトリの driver.sh（nohup で Mac 上で流し、ssh は監視だけ）。hw-lock をほかの owner が持っていれば待つ（消さない。driver.sh は 10 秒間隔で最大 360 回＝約 60 分）。終了時は自分の owner のときだけ解放する。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。10 秒間隔で最大 180 回＝約 30 分。pgrep -f は使わない）、前後に ps ゲート 2 本（リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。事前ゲートの待ちは、発火のたびに 60 秒待って再試行し、1 回の待ちあたり発火 40 回で中断する（ゲート自体の窓を含めて約 60〜70 分。§42 で本文〔40 分〕と駆動の上限がずれたので、本文を駆動に合わせて書く）。trace の run は rec.sh が内部でも前者を通す。sha256 は bin-sha256.txt。
+
+動作確認（値は使わない・規則に影響しない）: 手順を固める前に、Mac（hw-lock を owner `claude-5269` で取って実施）で、本計測と同じ driver.sh を C3_5269_ROUNDS=1 で 1 round だけ流し、aggregate_5269.py に通す（spin の表示キーと回数・spin の下で待ち 2/step・fallbacks が変わらないこと・MLX の jsonl の形・spin の trace で c1_host・c0_host が負にならず除外 step が出ないこと・/usr/bin/time -l の行の取り出しを確かめるため）。結果は下の「動作確認の結果」に書く。
+
+動作確認の結果（2026-12-18 16:10Z〜16:22Z。main 0bff5f4f4 を git archive で Mac へ展開。値は使わない）:
+- 1 回目で 1 round（plain 4・trace 2）が完走した。driver.sh・aggregate_5269.py・rec.sh.patch は直していない（このコミットの版と同じ）。
+- 先行確認（allin_wait・allin_spin の --verify-replay 60）は 2 本とも rc=0・pass:true。spin は replay_wait=spin・replay_spin_waits > 0・replay_spin_fallbacks 0、wait は replay_wait・replay_spin* のキーなし。
+- spin の下でも待ち 2/step・batch 2/step・replay_fallbacks {"state_not_imported":1}・置き場の使用回数（plain 68・68・{}、trace 48・48・{}）は wait と同じだった（4. の hard 条件にそのまま入れた）。replay_spin_waits は warmup を含む step 数の 2 倍（plain 140・trace 100）で、spin のフォールバックは 0。
+- spin の trace で c1_host・c0_host は負にならず、−2 µs 未満で除いた step は 0（wait も 0）。周期と jsonl の差は 5% 以内。完了通知の timestamp を使う §42 の定義のまま扱えるので、有効条件は変えない（境界に頑健な和 c1_nh・c0_nh は記述として足したまま）。
+- /usr/bin/time -l の `real user sys` の行は 4 腕とも .time に取り出せた。プロセス全体の real は 1 秒未満で、user + sys は 10 ms 単位で出る（1. の分解能のとおり。wait の腕の user + sys は数十 ms で、相対の分解能は粗い）。
+- 集計は self-test（腕ごとの ok・not-ok、hard 条件の伝播、ゲートの記録なし、CPU の記録なし）と、この 1 round の実データで確かめた。
+
+1. 区間の定義（µs）
+- trace（allin_wait・allin_spin の run。末尾の 40 組の cb1・cb2。最後の gemm_weight_and_bias_grad のラベルの cb を終わりとする。§42 と同じ定義）:
+  G1・G2: cb1・cb2 の GPU 時間。G = G1 + G2（GPU 稼働）。gap1 = cb2 の GPU 開始 − cb1 の GPU 終了。gap0 = 次 step の cb1 の GPU 開始 − cb2 の GPU 終了。gap = gap0 + gap1（GPU の空き）。P = 次 step の cb1 の GPU 開始 − cb1 の GPU 開始。gap0・gap・P・c0_*・fixed は次 step の cb1 を使うので 39 step 分（定義）。G・gap1・enc・c1_* は 40 step 分。
+  enc1・enc2: cb1・cb2 の encoder 時間（metal-application-encoders-list の duration）。enc = enc1 + enc2。
+  粗い内訳（§42 と同じ）: c1_notify（cb1 の GPU 終了 → 完了通知〔metal-command-buffer-completed の timestamp〕）・c1_host（完了通知 → cb2 の encoder 作成）・c1_start（cb2 の encoder 終了 → GPU 開始）、gap0 側も同じく c0_notify・c0_host・c0_start。gap1 = c1_notify + c1_host + enc2 + c1_start（恒等式）、gap0 も同様（enc1 を使う）。
+  「完了通知の遅れ」は c1_notify・c0_notify、「GPU 開始の遅れ」は c1_start・c0_start（§42 の固定的な遅れ。fixed = c1_notify + c1_start + c0_notify + c0_start）。
+  境界に頑健な和（この回で足す。完了通知の timestamp は trace の記録する時刻で、spin のホストが status の変化に気づく時刻と同じとは限らないため）: c1_nh = cb2 の encoder 作成 − cb1 の GPU 終了（= c1_notify + c1_host）、c0_nh = 次 cb1 の encoder 作成 − cb2 の GPU 終了（= c0_notify + c0_host）。spin の効果は c*_notify だけでなく c*_nh にも出るとみて、両方を並べて書く。
+- 区間は run ごとに step の中央値。表の値 = 有効な run の中央値と min–max。
+- plain の step 時間は jsonl の `step_us_median`（計測 60 step の中央値）。MLX も同じ名前のキー。MLX の AdamW は bias 補正なしの式のため、MLX との比は補正の差を含む（補正なしの対照は行わない。§42 と同じ）。
+- CPU 時間: plain の全 run（MLX を含む）を `/usr/bin/time -l` の下で流し、その出力（.stdout に入る）の `real user sys` の行を driver.sh が `steps/r<round>-<腕>.time`（`real=.. user=.. sys=..`。秒）へ書く。プロセス全体の値で、起動・Metal の準備・warmup 10 step を含む。step あたりは (user + sys) ÷ 70（warmup 10 + 計測 60）とし、起動・準備の分は wait と spin で同じとみなす（差 spin − wait ÷ 70 が spin の待ちの step あたりの費用の目安）。分解能は 10 ms（70 で割ると約 143 µs/step）。(user + sys) ÷ real も書く。MLX は同じ式で参考に書く（MLX は compile の時間も含む）。trace の run の CPU 時間は測らない。電力・発熱は測らない。
+
+2. 手順（1 round = plain 4 run + trace 2 run。5 round）
+- plain-<腕>: 上の 4 腕。fandhe-ai の腕は `/usr/bin/time -l base.bin <共通> <腕のフラグ> --out steps/r<round>-<腕>.jsonl`、MLX の腕は `/usr/bin/time -l python c3_bench.py ...` の stdout を steps/r<round>-<腕>.jsonl へ。判定に使う。
+- 順（固定表。round ごとに替える。spin が wait の前の round と後の round を両方入れる。spin は待ちの間 1 core を使い切るので、次の腕への熱の持ち越しを片寄らせないため）:
+  round 1: allin_wait allin_spin mlx_step mlx_compile
+  round 2: allin_spin mlx_compile mlx_step allin_wait
+  round 3: mlx_step mlx_compile allin_wait allin_spin
+  round 4: mlx_compile allin_spin allin_wait mlx_step
+  round 5: allin_spin allin_wait mlx_compile mlx_step
+  （wait が spin より前は round 1・3、後は round 2・4・5。plain の 4 run の後に、同じ round の trace を流す。）
+- trace-<腕>（allin_wait・allin_spin）: base.bin・Metal System Trace（rec.sh。Thread Activity なし・warmup 10・計測 40 step・public・add・C3_EXTRA_TABLES=metal-application-encoders-list）。trace/trace-<腕>-r<round>/。順は round 1・3・5 が wait → spin、round 2・4 が spin → wait。GPU 稼働・空きの内訳・encoder 時間・完了通知と GPU 開始の遅れに使う（記述だけ。判定には使わない）。
+- rec.sh は scripts/bench/framework-compare/run_gpu_trace_c3_4972.sh に rec.sh.patch（同じディレクトリ。§42 の rec.sh.patch に C3_REPLAY_WAIT → `--replay-wait` の受け渡しを 1 行足したもの）を当てたもの。
+- 各 trace の run は aggregate_5269.py `extract` で cbg.tsv.gz（cb ごとの 1 行）にし、xml は消す。.trace の原本は rec.sh が消す。
+- 先行確認: allin_wait・allin_spin の `--verify-replay 60`（metal。上と同じ腕のフラグ）が rc=0・"pass":true・mismatch_elems 0・replayed_steps 59・置き場の使用回数 staged 116・hits 58・discarded {"export":58}（§42 の allin と同じ）。allin_wait は `replay_wait`・`replay_spin*` のキーなし、allin_spin は `"replay_wait":"spin"`・`replay_spin_waits` > 0・`replay_spin_fallbacks` のキーがある。1 本でも不成立なら計測しない。集計も同じ条件を hard 条件として確かめ、不成立の腕を含む比較は全 round で判定不能にする。
+- 集計は aggregate_5269.py `aggregate <このディレクトリ>`（標準ライブラリのみ・`python3 -I`）。値は丸め前の µs で判定し、表示だけ丸める。
+
+3. 判定（plain の step_us_median。round ごとの値の中央値 med と min–max。閾値は置かない）
+- Δ = med(左) − med(右)（負なら左が短い）。S_pair = max(左の round の最大−最小, 右の腕の同じ値)。round は除かない。
+  Δ > S_pair → 「<左> が長い」、Δ < −S_pair → 「<左> が短い」、どちらでもない → 「差なし」、有効な round が 3 未満または hard 条件の不成立 → 「判定不能」。
+- 判定 1: Δ = med(allin_spin) − med(allin_wait)（語は「spin が長い／差なし／spin が短い」）。
+- 判定 2: Δ = med(allin_spin) − med(mlx_compile)（語は「spin が長い／差なし／spin が短い」。spin と MLX は別の実装どうし）。
+- 記録（判定ではない）: allin_wait − mlx_compile（§42 の主判定と同じ形）・allin_spin − mlx_step・allin_wait − mlx_step の 3 対（Δ・S_pair・規則の結果を載せる）。round ごとの対の差も記述として出す。
+- 比（med ÷ med）: allin_wait・allin_spin を mlx_step・mlx_compile で割る。
+- trace の値は spin − wait の中央値の差を記述として書く（判定には使わない）。とくに完了通知の遅れ（c1_notify・c0_notify）・GPU 開始の遅れ（c1_start・c0_start）・その和 fixed・境界に頑健な和 c1_nh・c0_nh・空き gap。
+- CPU 時間は腕ごとの中央値〔min〜max〕と、同じ round の spin − wait の step あたりの差の中央値を記述として書く（判定には使わない）。
+- 段階 2 の材料（記述）: spin の残る空きのうち c*_notify・c*_nh が占める量。見込みを付けても推定であり判定ではないと明記する。
+
+4. hard 条件・有効条件
+- 全 fandhe-ai の run: jsonl の all_finite=true・pad_row_zero=true・steps（plain 60、trace 40）・replay="on"・replay_applied_steps=steps・replay_eager_steps=0・replay_waits_per_step_min=max=2・replay_batches_per_step_min=max=2・replay_steps_diverged=0・replay_shadows_mismatched=0・replay_fallbacks が `{"state_not_imported":1}` だけ・`"replay_lowering":"b"`・`replay_encode` のキーなし・`"replay_nonfinite":"gpu"`・`"replay_prefetch":"l2"`・`replay_prefetch_staged` = `replay_prefetch_hits` = warmup 10 + steps − 2（plain 68・trace 48）・`replay_prefetch_discarded` = {}。
+  - allin_wait: `replay_wait`・`replay_spin` で始まるキーが無い（wait は出力不変）。
+  - allin_spin: `"replay_wait":"spin"`・`replay_spin_waits` が 0 より大きい整数・`replay_spin_fallbacks` が 0 以上の整数（値は記録する。0 でなくても hard 条件の不成立にはしない。spin が予算を超えて wait に戻った cb の数として結果に書く）。
+- MLX の run: all_finite=true・n=60・device="gpu"・mode が腕のとおり（mlx_step は step、mlx_compile は step_compile）。MLX の loss は別実装なので比べない。
+- 前後の ps ゲートの通過: 集計に使う run（plain・trace）ごとに driver.log に `done r<round> <run>` の行がある（driver.sh は事前・事後ゲートを通った run だけに書く）。無ければ hard 条件の不成立。
+- 同じ round の fandhe-ai の全 run（plain 2 腕・trace 2 腕）で loss_first が一致（相対 1e-3 未満 または 絶対 1e-5 未満）。
+- trace の run: 末尾から数えた 40 組の cb で、cb1 のラベル embed_conv_pool_multi_forward・cb2 のラベル gemm_weight_and_bias_grad、cb あたりの encoder 行・GPU 行が 1。区間（gap1・gap0 と粗い内訳）が −2 µs より小さい step は対象外とし、残る step が 36 以上。周期 P の中央値と jsonl の step_us_median の差が 5% 以内。
+- CPU 時間: `.time` が無い・壊れている run は CPU の節だけから外す（step 時間の判定は止めない）。有効な run が 3 未満の腕は CPU の節で「不成立」。
+- 判定に使う条件（jsonl・先行確認・ゲートの通過・loss_first）が不成立の run・腕・round は有効性から外し、その腕を含む比較は「判定不能」と書く（推定値・合成値で穴を埋めない）。trace の質（cb の行数・周期・負の区間）の不成立は有効条件で、trace の記述だけから外す。trace の run の欠けと trace の jsonl の hard 条件の違反は腕の hard 条件に登録する（§42 の計測後の修正を最初から入れる）。有効な run が 3 未満の腕・区間は「不成立」と書き、差へも伝播させる。
+- 影響の記録: trace 下の step_us_median と plain の中央値の比を、両腕について書く。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（上の上限まで）。事後ゲートが発火した run は値を捨てて取り直す（同じ run を最大 3 回。捨てた値は steps/discarded-*、trace/ 外の trace-discarded/。commit しない）。計測後に aggregate_5269.py で無効と判った run は、最初の lock 取得から 10 時間以内に driver.sh `<sha> retake <round> <run>` で取り直す（同じ手順。元は discarded へ）。取り直しても成立しない腕・区間は「不成立」と書く。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・10 時間を超える場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。`pgrep -f` の待機ループは使わない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・/Users/<名前>・IPv4 アドレスを伏せ、grep で 0 件を確かめる（cbg.tsv.gz は数値とラベルだけ。.gz は gzip -dc で中身も確かめる。MLX の jsonl・verify の jsonl・.time も含む）。.trace の原本・未匿名の export・ps ゲートのログ・stdout は commit しない。
+commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt、k/ の summary・verify-replay の jsonl（最終行だけ。全文は .full.jsonl.gz〔gzip -n〕）、trace/<run>/example.jsonl・cbg.tsv.gz、集計の出力（aggregate.txt）。commit しないもの: .trace の原本・xml・ビルドログ・ゲートのログ・stdout・rec.log・record.log・env_info.txt・discarded・trace-discarded・START・ALLDONE。差分は 300 KB 未満に収める。
+
+制約（計測前に分かっているもの）:
+- 測るのは Apple M4・1 台・1 区間・5 round。
+- ホストの区間（stamp）は測らない。空きの内訳は trace の粗い内訳（notify・host・encoder・start）だけ。
+- spin と wait の差は step 時間と trace の区間で見るだけで、spin が「core を温める」効果と「早く気づく」効果の切り分けはしない。
+- CPU 時間はプロセス全体で 10 ms の分解能。spin の電力・発熱・ほかのプロセスとの競合は測らない。
+- MLX の bias 補正なし（上の 1.）を含む。MLX 側の GPU 稼働・空きは測らない。
+- trace の下では step が伸びる。GPU 稼働・空きは trace 下の値で、plain の step 時間とは別に書く。
+
+実施記録（測定後に追記する）:
+- 版: main の 0bff5f4f4。バイナリ・駆動・集計・rec.sh・ps ゲート・MLX スクリプトの sha256 は bin-sha256.txt（driver.sh・aggregate_5269.py・rec.sh.patch は計測前のコミット 2b5b20032 のものと一致。Mac へは git show で取り出したコミット済みの版を送った）。base.bin はパッチなしで、リポジトリの crates/・scripts/ は変えていない。MLX は 0.32.2。
+- 機体・日時: Mac mini（Apple M4）、2026-12-18 UTC 16:22Z（lock 取得）〜17:08Z（全体）、取り直しは 17:08Z〜17:10Z。hw-lock（owner claude-5269）を全体で 1 回、取り直しで 1 回取得し、自分の owner のときだけ解放した。ほかの owner はいなかった。最初の lock 取得から 10 時間の上限には達していない（UTC の暦日もまたいでいない）。
+- 先行確認: allin_wait・allin_spin の `--verify-replay 60`（metal）は 2 本とも rc=0・pass:true（k/）。置き場の使用回数は 2. の値と一致。spin は replay_spin_waits 120・replay_spin_fallbacks 0。
+- hard 条件: aggregate.txt の section 1 は「なし」。spin の replay_spin_waits は plain 140・trace 100（10 run とも）、replay_spin_fallbacks は 10 run とも 0。loss_first は同じ round の fandhe-ai の 4 run（plain 2・trace 2）で一致。
+- ゲート: 事前ゲートの発火 0 回、事後ゲート（または rec.sh の内部ゲート）で捨てた run 0 件。
+- 計測後に aggregate_5269.py で無効と判った trace: 1 本（trace-allin_spin round 1。有効条件「cb あたりの encoder・GPU 行が 1」の不成立＝GPU 行が割れた cb）。driver.sh `retake 1 trace-allin_spin` で同じ起点から 10 時間以内に取り直し、成立した（取り直しは round 5 の後の 17:09Z に流したので、この run だけ round 1 の中の順に入っていない。元は trace-discarded/ へ。commit していない）。
+- 判定規則は上の本文と計測前のコミットから変えていない。集計は計測後に表示だけ直した: CPU の節（6.）の [min〜max] が小数 1 桁に丸められて 0.04 が 0.0 と出ていたので、値と同じ桁で出すようにし、run ごとの user+sys と real の行を足した。判定・step 時間・trace の値は直す前と同一（再集計して section 1〜5 が一致）。直した後の aggregate_5269.py の sha256 は 92cfd6d5dbd7b91fd55abc25d81b4b000db547e543a1d40edde15098f2e79069（bin-sha256.txt の値は Mac で流した版のまま）。結果と表は docs/perf/train-c3-step-breakdown.md §43。
+- 計測後に足した記述（規則にはなく、判定に使っていない。aggregate.txt の値からの手計算）: §43.4 の trace 下の step の差、spin の残る空きの内訳の和・割合、§43.6 の見込み。
+- commit の整理（規則の変更ではない）: k/ の verify-replay の jsonl は、集計が読む最終行だけを `.jsonl` に残し、毎 step の行を含む全文は `.full.jsonl.gz`（gzip -n）にした。aggregate.txt は整理の前後で同一。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・ホームの絶対パス・IPv4 を grep した結果は、匿名化の規則の文面（語としてのパスの接頭辞で、実際のパスではない）を除き 0 件（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・全 .gz〔gzip -dc で中身〕・driver.log・bin-sha256.txt・aggregate.txt を対象）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt・export.err.log・discarded・trace-discarded は commit していない。
+- 後片付け: Mac mini の作業ディレクトリ（~/work/w5269。動作確認の出力 out-shake を含む）を削除し、hw-lock は自分の owner のときだけ解放済み、自分のプロセスは残っていないことを確認した。
