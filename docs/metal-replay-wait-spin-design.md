@@ -79,7 +79,7 @@
 | 事象 | 検出 | 扱い |
 |------|------|------|
 | cb が Error | spin のループが一定回数ごとに status を読み、`Error` を見たら spin を抜けて既存の確認（`synchronize_observed` の status・`error()`・失敗トークンの伝播）へ入る | 今と同じ `Err`（C2）。event は Error の cb では signal されない見込みだが**試験していない**ので、検出を event の到着に依存させない |
-| event 不着（signal が来ない・signal を積み忘れ） | spin に上限（予算）を置く。超えたら spin を捨てて今の `waitUntilCompleted` へ落とし、完了を確認する | **失敗ではなくフォールバック**（今と同じ待ち。C5）。落ちた回数は診断カウンタで数える。**status が Completed なのに event が未到着**は食い違いなので `Err`（fail-closed。イベントを積まなかった実装の欠陥を握りつぶさない） |
+| event 不着（signal が来ない・signal を積み忘れ） | spin に上限（予算）を置く。超えたら spin を捨てて今の `waitUntilCompleted` へ落とし、完了を確認する | **失敗ではなくフォールバック**（今と同じ待ち。C5）。落ちた回数は診断カウンタで数える。**status が Completed なのに event が未到着**は食い違いなので `Err`（fail-closed）。status の Completed（フォールバックの待ちの後も）を見た後に `signaledValue` を読み直し、なお届かないときだけ `Err`（読みの間の競合で誤検出しない） |
 | タイムアウト | 上の予算超過。値は実装で決め測定で確かめる（CPU を燃やす上限であり、成否の判定には使わない） | フォールバック。成功と推定しない |
 | 失敗トークン・status の束（#4365） | 確認（reap）の側でだけ読む。status の束は cb が成功したときだけ有効なので event の時点では読まない | 今と同じ。確認の位置が変わるだけ |
 | 非有限（Diverged） | flag の読みは `commit_adamw` の前（今と同じ） | Diverged の返却・`restore_reserve`・待ち 3 は**すべて確認の後**。確認が `Err` なら Diverged でなく `Err`（`host_phase` が `HostCe`・`AfterWait1Pooled` を `Launched::Done(Diverged)` で返す経路にも確認を入れる） |
@@ -89,7 +89,7 @@
 
 - **wait 1**: event を観測 → `host_phase` が cb1 の出力を読み（確認なし）→ CE・dlogits をホストで計算 → **dlogits・bias 勾配の upload の前に cb1 を確認**（status が Completed になるまで spin。多くは既に Completed）→ upload → `encode_backward`・`encode_update`（`snapshot_reserve`・`StateDirty` はこれより後）。確認が `host_phase` の中・状態へ書く前にあるので、cb1 の失敗は今と同じ C3（`Stage::Active`）のまま。`host_phase` が Diverged で早期に返る前にも確認する
   - 候補としたもう 1 つの位置「cb2 の commit の前」は採らない: `encode_update` の後なので cb1 の失敗が `StateDirty` に変わり C3 を崩す。`upload_into` の同期を通せば確認済みで no-op になるので、upload 用の「未確認で書く」変種も要らない
-- **不変条件 I（backend-metal）**: 未確認の committed が残る間は、次の commit（`flush_locked`。256 dispatch の自動 flush を含む）の前に必ず確認する。呼び出し側の配線の誤りがあっても cb2 の一部が cb1 の確認前に走らない。`flush_locked` が `Result` を返す形へ変わる
+- **不変条件 I（backend-metal）**: `observe_event` で読みを許し status を未確認のバッチが残る間は、次の commit（`flush_locked`。自動 flush を含む）の前にそのバッチを確認する。対象はこのバッチだけで committed 全般ではない（`synchronize_coalesced` の待ち 1 回の契約と衝突させない）。呼び出し側の配線の誤りがあっても cb2 の一部が cb1 の確認前に走らない。`flush_locked` が `Result` を返す形へ変わる
 - **wait 2**: event を使わず、status を spin で待って確認 → 非有限 flag の読み → `commit_adamw`（(i) と同じ）
 
 ### 2.5 AdamW 状態・StateDirty との整合（まとめ）
@@ -136,7 +136,7 @@
 
 ### 4.4 再生の外から同じ context に入る呼び出し
 
-プロセス共有の context（`context_cache`）なので、再生の外（eager・別スレッド）の `synchronize`・`download_many`・`upload_into` は従来どおり `waitUntilCompleted` で待つ（spin しない・未確認で読まない）。spin と未確認の読みは再生が**明示的に**呼ぶ入口だけで有効にし、context の暗黙の状態（「event 観測済みなら同期を省く」）にはしない。不変条件 I は、再生の外から未確認の committed が見えたときの安全網でもある。
+プロセス共有の context（`context_cache`）なので、再生の外（eager・別スレッド）の `synchronize`・`download_many`・`upload_into` は従来どおり `waitUntilCompleted` で待つ（spin しない・未確認で読まない）。spin と未確認の読みは再生が**明示的に**呼ぶ入口だけで有効にし、context の暗黙の状態（「event 観測済みなら同期を省く」）にはしない。不変条件 I は、再生の外から event 観測済み・未確認のバッチが見えたときの安全網でもある。
 
 ## 5. unsafe・依存・公開 API・数値契約の確認
 
@@ -184,6 +184,6 @@
 ## 9. 制約・セキュリティ・出典
 
 - **制約**: 試作は合成カーネル 2 個の 2 cb 構成で、実機の C3 の cb（多数の dispatch・複数 encoder）・失敗系（cb エラー・signal 不着）・電力・発熱は未検証。約 110 µs は 1 round のゲートなしの probe。(ii) の「確認が CE の後までに終わる」・同一スレッドの status spin の値は未測定。MLX の GPU 側 spin 機構は一次確認しておらず根拠にしない
-- **OWASP**: A08（整合性）— cb の成功確認の前に結果を durable にしない（C1〜C4）・Diverged に失敗を化けさせない・不変条件 I・タイムアウトで成功を推定しない。A04 — event 不着は fail-closed（Completed で未到着は `Err`）／予算超過は今の待ちへ落とす。A06 — 依存を足さない。秘密情報・実機ホスト名・個人のパスは書いていない
+- **OWASP**: A08（整合性）— cb の成功確認の前に結果を durable にしない（C1〜C4）・Diverged に失敗を化けさせない・不変条件 I・タイムアウトで成功を推定しない。A04 — event 不着は fail-closed（Completed で未到着は `Err`）／予算超過は今の待ちへ落とす。A06 — 依存を足さない
 - **出典（Apple）**: [`encodeSignalEvent(_:value:)`](https://developer.apple.com/documentation/metal/mtlcommandbuffer/encodesignalevent(_:value:))（signal は encoder の外でだけ積める。「GPU が cb の先行する commands を終えた後に event を更新する」）・[`MTLSharedEvent.signaledValue`](https://developer.apple.com/documentation/metal/mtlsharedevent/signaledvalue)（現在の signal 値。大きい値でだけ更新される）・[`MTLCommandBuffer.status`](https://developer.apple.com/documentation/metal/mtlcommandbuffer/status)・[`MTLCommandBuffer.error`](https://developer.apple.com/documentation/metal/mtlcommandbuffer/error)（`Completed`／`Error` が終端。`error` は GPU が cb を実行できなかったときだけ非 nil）・[`MTLSharedEvent`](https://developer.apple.com/documentation/metal/mtlsharedevent)・[About synchronization events](https://developer.apple.com/documentation/metal/about-synchronization-events)（`MTLSharedEvent` は `MTLEvent` より overhead が高い。CPU からの signal・観測には `MTLSharedEvent` が要る）
 - **スコープ外**: GPU 側の spin カーネル・cb 構造の変更・CE の GPU 化は扱わない（#5232 の判断・設計調査の見込みなし）。実装・実測は本記録の承認後に別イシュー
