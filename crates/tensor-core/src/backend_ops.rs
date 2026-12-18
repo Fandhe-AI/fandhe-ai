@@ -4861,6 +4861,17 @@ pub trait BackendOps {
         ))
     }
 
+    /// [`Self::synchronize_device`] と同じ完了保証・エラー伝播で、待ちを spin に替えた版
+    /// （設計記録 `docs/metal-replay-wait-spin-design.md` 段階 1。イシュー #5266）。
+    ///
+    /// # デフォルト実装
+    /// `synchronize_device()` を呼ぶ（待ちの結果は同じ。spin に意味が無い CPU・CUDA・ROCm は上書き不要）。
+    /// `synchronize_device` の既定（`Unsupported`）と違い自前で fail-closed にしないのは、委譲で成否が変わらないため。
+    /// spin は 1 core を使い切る opt-in の待ちで、Metal だけが上書きする。
+    fn synchronize_device_spin(&self) -> Result<(), BackendError> {
+        self.synchronize_device()
+    }
+
     /// encode-only で積んだ仕事を**待たずに**デバイスへ投入する（性能ヒント。イシュー #5007）。
     ///
     /// 積んだ直後に呼ぶと、次のホスト処理と GPU の計算が重なる。後続の同期
@@ -7810,6 +7821,90 @@ mod tests {
         let ops = MockOps(Device::Cpu);
         assert!(matches!(
             ops.synchronize_device(),
+            Err(BackendError::Unsupported(_))
+        ));
+    }
+
+    /// [`BackendOps::synchronize_device_spin`] の既定実装が `synchronize_device` を 1 回だけ呼び、
+    /// その成否をそのまま返す（イシュー #5266）。
+    #[test]
+    fn synchronize_device_spin_default_delegates_to_synchronize_device() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SyncOps {
+            calls: AtomicUsize,
+            fail: bool,
+        }
+        impl BackendOps for SyncOps {
+            fn device(&self) -> Device {
+                Device::Cpu
+            }
+            fn gemm(
+                &self,
+                _a: &Tensor<f32>,
+                _b: &Tensor<f32>,
+            ) -> Result<Tensor<f32>, BackendError> {
+                Err(BackendError::Unsupported("mock: gemm".into()))
+            }
+            fn add(&self, _a: &Tensor<f32>, _b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+                Err(BackendError::Unsupported("mock: add".into()))
+            }
+            fn mul(&self, _a: &Tensor<f32>, _b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+                Err(BackendError::Unsupported("mock: mul".into()))
+            }
+            fn relu(&self, _a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+                Err(BackendError::Unsupported("mock: relu".into()))
+            }
+            fn exp(&self, _a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+                Err(BackendError::Unsupported("mock: exp".into()))
+            }
+            fn tanh(&self, _a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+                Err(BackendError::Unsupported("mock: tanh".into()))
+            }
+            fn sum(
+                &self,
+                _a: &Tensor<f32>,
+                _dim: Option<usize>,
+            ) -> Result<Tensor<f32>, BackendError> {
+                Err(BackendError::Unsupported("mock: sum".into()))
+            }
+            fn max(
+                &self,
+                _a: &Tensor<f32>,
+                _dim: Option<usize>,
+            ) -> Result<Tensor<f32>, BackendError> {
+                Err(BackendError::Unsupported("mock: max".into()))
+            }
+            fn synchronize_device(&self) -> Result<(), BackendError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail {
+                    Err(BackendError::KernelLaunchFailed("mock: sync".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let ok = SyncOps {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        };
+        assert!(ok.synchronize_device_spin().is_ok());
+        assert_eq!(ok.calls.load(Ordering::Relaxed), 1);
+
+        let ng = SyncOps {
+            calls: AtomicUsize::new(0),
+            fail: true,
+        };
+        assert!(matches!(
+            ng.synchronize_device_spin(),
+            Err(BackendError::KernelLaunchFailed(_))
+        ));
+        assert_eq!(ng.calls.load(Ordering::Relaxed), 1);
+
+        // 既定の `synchronize_device`（`Unsupported`）もそのまま伝わる。
+        assert!(matches!(
+            MockOps(Device::Cpu).synchronize_device_spin(),
             Err(BackendError::Unsupported(_))
         ));
     }
