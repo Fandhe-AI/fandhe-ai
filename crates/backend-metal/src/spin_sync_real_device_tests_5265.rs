@@ -147,9 +147,10 @@ fn zero_budget_falls_back_to_wait_and_still_succeeds() {
             .expect("spin");
     });
     assert_eq!(spin.out, wait.out);
-    // commit 直後は未完了のため、最初の反復の時計判定で必ず切り替わる。
+    // 最初の status 確認までに cb が完了していれば切り替わらないため、回数は上限だけを見る。
+    // 予算 0 で必ず切り替わることは `batch_state::spin_until` の単体テストで見る。
     assert!(spin.spin_waits >= 1);
-    assert_eq!(spin.spin_fallbacks, spin.spin_waits);
+    assert!(spin.spin_fallbacks <= spin.spin_waits);
     assert_eq!(spin.waits, spin.spin_fallbacks);
 }
 
