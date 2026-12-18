@@ -13,6 +13,8 @@
 //! `read_to_vec`／`zero_fill` を呼ぶと、GPU が書き込み中のバッファを読む・実行中のバッファへ上書きする
 //! 未定義動作になる（UMA が保証するのは物理メモリ共有のみで、CPU/GPU 間の実行順序は
 //! コマンドバッファの完了同期に依存する）。
+//! 読み・`upload_into`・`with_host_view` の同期点は `MetalContext::synchronize_host`（既定は `synchronize`。
+//! `set_host_sync_spin(true)` で status の spin 待ち。完了保証・エラー伝播は同じ）を通る。`zero_fill` は常に `synchronize`。
 
 use std::any::Any;
 use std::mem::size_of;
@@ -337,9 +339,9 @@ impl MetalMemory {
     // readback 宛先ポリシー（`crate::readback_policy`。イシュー #2112。既定 OFF）の対象になる。
     fn download_inner(&self, buffer: &DeviceBuffer<f32>) -> Result<Tensor<f32>, MetalError> {
         // ホスト実体化の同期点（イシュー #1017）: `read_to_vec` の前に
-        // `context.rs::MetalContext::synchronize` を挟み、コマンドバッファ
+        // `context.rs::MetalContext::synchronize_host` を挟み、コマンドバッファ
         // 共有バッチに積まれた dispatch の GPU 完了を待つ。
-        self.context.synchronize()?;
+        self.context.synchronize_host()?;
         self.read_synchronized(buffer)
     }
 
@@ -402,7 +404,7 @@ impl MemoryOps for MetalMemory {
         self.download_inner(buffer).map_err(map_metal_error)
     }
 
-    /// 先に 1 回だけ `context.synchronize()` で GPU 完了を待ち、その後で全バッファを読む
+    /// 先に 1 回だけ `context.synchronize_host_coalesced()` で GPU 完了を待ち、その後で全バッファを読む
     /// （イシュー #4376。決定記録 `docs/compat-gpu-fit-entry-decision.md` §12 の「正常終了時の
     /// ホスト待ち ≤ 1」）。`download_inner` を逐次に呼ぶと各呼び出しが `synchronize` を挟むため、
     /// 本メソッドは同期呼び出しを 1 回に束ねる。検査は [`Self::download`] と同じ（ハンドル型）。
@@ -421,7 +423,7 @@ impl MemoryOps for MetalMemory {
         // 複数のコマンドバッファに分かれていても待ちは最後の 1 個に集約する（完了とエラー伝播は
         // `synchronize` と同じ。`MetalContext::synchronize_coalesced`）。
         self.context
-            .synchronize_coalesced()
+            .synchronize_host_coalesced()
             .map_err(map_metal_error)?;
         // 同期は上の 1 回だけ。以降は同期なしの `read_synchronized` で読む。
         buffers
@@ -439,7 +441,7 @@ impl MemoryOps for MetalMemory {
     /// `ops::MetalBackendOps::gemm_fp32_strict_into_with_bias_reduce_tracked` が d_weight と同一の
     /// `ctx.encode` 内で書くため、この経路を通らない。
     ///
-    /// 書き込み前に `self.context.synchronize()` を挟む（`zero_fill`〈`buffer.rs`〉と同じ理由）。
+    /// 書き込み前に `self.context.synchronize_host()` を挟む（`zero_fill`〈`buffer.rs`〉と同じ理由）。
     /// `StorageModeShared` は物理メモリ共有のみを保証し、GPU の未完了書き込み
     /// （直前に同じ `dst` の別オフセットへ積まれた d_weight dispatch 等）と host 書き込みの
     /// 実行順序は保証しない。この同期は bias の `upload_into` 時点で 1 回だけ発生し、以降の
@@ -477,7 +479,7 @@ impl MemoryOps for MetalMemory {
         }
         // GPU 側の未完了書き込みとの競合を避けるための同期
         // （本メソッド doc 参照）。範囲検査の後・書き込み前に行う。
-        self.context.synchronize().map_err(map_metal_error)?;
+        self.context.synchronize_host().map_err(map_metal_error)?;
         let handle = dst
             .downcast_handle_mut::<MetalBufferHandle>()
             .ok_or(BackendError::DeviceMismatch)?;
@@ -497,7 +499,7 @@ impl MemoryOps for MetalMemory {
 
     /// [`MemoryOps::with_host_view`] の Metal 実装。
     ///
-    /// `download_inner` と同じ同期契約（`self.context.synchronize()` を `contents()` 借用の前に
+    /// `download_inner` と同じ同期契約（`self.context.synchronize_host()` を `contents()` 借用の前に
     /// 必ず挟む。モジュール冒頭コメント参照）のまま、`MetalBuffer::as_host_slice` で
     /// `StorageModeShared` バッファの CPU 可視アドレスを直接借用し、`read_to_vec`
     /// （`Vec` 確保 + memcpy）を経由しない。`numel == 0`（`handle.buffer == None`）は空スライスを渡す。
@@ -514,10 +516,10 @@ impl MemoryOps for MetalMemory {
         let handle = buffer
             .downcast_handle::<MetalBufferHandle>()
             .ok_or(BackendError::DeviceMismatch)?;
-        self.context.synchronize().map_err(map_metal_error)?;
+        self.context.synchronize_host().map_err(map_metal_error)?;
         match &handle.buffer {
             None => f(&[]),
-            // SAFETY: 直上で `synchronize()` 済み（`as_host_slice` 契約
+            // SAFETY: 直上で `synchronize_host()` 済み（`as_host_slice` 契約
             // (1)）。返す借用は `f` の呼び出し区間にのみ生存し、その間
             // 本メソッドは `buf` への他の書き込みを発行しない（契約
             // (2)）。`f` 自身が同じ `buffer` へ GPU dispatch を発行しない

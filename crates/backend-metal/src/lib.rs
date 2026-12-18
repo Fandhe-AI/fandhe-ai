@@ -615,6 +615,9 @@ mod replay_nonfinite_real_device_tests_5237;
 // `MetalContext::synchronize_spin`（status の spin で cb の完了を待つ同期）の実機確認（`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]
 mod spin_sync_real_device_tests_5265;
+// `memory.rs` の同期点の spin 待ち（`MetalContext::set_host_sync_spin`）の実機確認（`#[ignore]`）。
+#[cfg(all(test, target_os = "macos"))]
+mod host_sync_spin_real_device_tests_5266;
 // 同カーネルと再生部品の起動 API（`replay_small.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod replay_small;
@@ -886,6 +889,16 @@ pub fn __diagnostic_batch_counters_snapshot() -> Result<context::BatchCountersSn
 {
     let ctx = context_cache::cached_context()?;
     Ok(ctx.diagnostic_batch_counters())
+}
+
+/// 診断・内部専用: プロセス共有 context の `memory.rs` 同期点（読み・書き）を status の spin で
+/// 待つか切り替える（イシュー #5266。既定 false＝従来の `waitUntilCompleted`）。
+/// `#[doc(hidden)]` で `facade` の公開面には含めない。プロセスワイドのため並列テストは直列化する。
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn __set_host_sync_spin(enabled: bool) -> Result<(), MetalError> {
+    context_cache::cached_context()?.set_host_sync_spin(enabled);
+    Ok(())
 }
 
 /// テスト・A/B 診断専用: train forward の encode-only 合流（イシュー #2113。

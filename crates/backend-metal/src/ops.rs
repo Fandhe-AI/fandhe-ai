@@ -4407,6 +4407,16 @@ impl BackendOps for MetalBackendOps {
             .map_err(crate::memory::map_metal_error)
     }
 
+    /// [`Self::synchronize_device`] と同じ完了保証・エラー伝播で、待ちを status の spin に替える
+    /// （イシュー #5266。`BackendOps::synchronize_device_spin` の Metal 実装）。
+    /// 予算超過時は `waitUntilCompleted` へ落ちる（`MetalContext::synchronize_spin`）。
+    fn synchronize_device_spin(&self) -> Result<(), BackendError> {
+        crate::context_cache::cached_context()
+            .map_err(crate::memory::map_metal_error)?
+            .synchronize_spin()
+            .map_err(crate::memory::map_metal_error)
+    }
+
     /// 積んだコマンドバッファを待たずに commit する（イシュー #5007。
     /// `BackendOps::submit_device_work` の Metal 実装）。
     fn submit_device_work(&self) -> Result<(), BackendError> {

@@ -12,7 +12,7 @@
 //! （coding-rust.md「本番経路で unwrap/expect を使わない」）。
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use fandhe_ai_tensor_core::DispatchFailureCell;
@@ -290,6 +290,9 @@ pub struct MetalContext {
     diag_spin_waits: AtomicUsize,
     /// spin が予算を超えて `waitUntilCompleted` へ切り替えた cb の数（`diag_spin_waits` の内数）。
     diag_spin_fallbacks: AtomicUsize,
+    /// ホスト実体化の同期点（`memory.rs` の読み・書き）を spin で待つか（既定 false。
+    /// [`Self::set_host_sync_spin`]）。`encode`／`synchronize*` 自体の挙動は変えない。
+    host_sync_spin: AtomicBool,
 }
 
 /// 完了待ちの primitive（[`MetalContext::synchronize_observed`] が選ぶ）。待ったあとの確認は共通。
@@ -388,6 +391,7 @@ impl MetalContext {
             diag_wait_until_completed: AtomicUsize::new(0),
             diag_spin_waits: AtomicUsize::new(0),
             diag_spin_fallbacks: AtomicUsize::new(0),
+            host_sync_spin: AtomicBool::new(false),
         })
     }
 
@@ -907,6 +911,41 @@ impl MetalContext {
     #[doc(hidden)]
     pub fn synchronize_spin_with_budget(&self, budget: Duration) -> Result<(), MetalError> {
         self.synchronize_observed(false, WaitMode::Spin { budget }, |_cmd_buf, _meta| {})
+    }
+
+    /// `memory.rs` の同期点用に spin の有効・無効を切り替える（プロセス共有 context 単位）。
+    /// 無効（既定）では [`Self::synchronize_host`] は [`Self::synchronize`] と同じ。
+    #[doc(hidden)]
+    pub fn set_host_sync_spin(&self, enabled: bool) {
+        self.host_sync_spin.store(enabled, Ordering::Relaxed);
+    }
+
+    /// [`Self::set_host_sync_spin`] の現在値。
+    #[doc(hidden)]
+    pub fn host_sync_spin(&self) -> bool {
+        self.host_sync_spin.load(Ordering::Relaxed)
+    }
+
+    /// ホスト実体化の同期点（`memory.rs`）の待ち。spin 無効なら [`Self::synchronize`]、有効なら
+    /// [`Self::synchronize_spin`]。完了保証・エラー伝播はどちらも同じ。
+    pub(crate) fn synchronize_host(&self) -> Result<(), MetalError> {
+        if self.host_sync_spin() {
+            self.synchronize_spin()
+        } else {
+            self.synchronize()
+        }
+    }
+
+    /// [`Self::synchronize_host`] の [`Self::synchronize_coalesced`] 版（`download_many` 用）。
+    pub(crate) fn synchronize_host_coalesced(&self) -> Result<(), MetalError> {
+        let wait = if self.host_sync_spin() {
+            WaitMode::Spin {
+                budget: batch_state::SPIN_DEFAULT_BUDGET,
+            }
+        } else {
+            WaitMode::Block
+        };
+        self.synchronize_observed(true, wait, |_cmd_buf, _meta| {})
     }
 
     /// [`Self::synchronize`] と同じ完了保証・エラー伝播で、複数のコマンドバッファに分かれた
