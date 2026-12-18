@@ -75,3 +75,13 @@ commit するもの: steps/*.jsonl・steps/*.stamps.tsv.gz、driver.log、bin-sh
 - AdamW 準備と dropout マスクは S1→S2・S2→S3 で分けて測る（設計記録 §6 の 5）。前倒ししないので、腕の間の差は記述にとどまる。
 
 実施記録（測定後に追記する）:
+- 版: main の e70e3bfb1。バイナリ・パッチ・rec.sh・ps ゲート・駆動・集計の sha256 は bin-sha256.txt（stamps.patch・rec.sh.patch・aggregate_5248.py・driver.sh は計測前のコミット a80085b83 のものと一致。Mac へは git show で取り出したコミット済みの版を送った）。base と stamp は同じ展開から作り（stamp は写しにパッチを当て、別の target で build）、リポジトリの crates/ は変えていない。
+- 機体・日時: Mac mini（Apple M4）、2026-12-18 UTC 01:19Z（lock 取得）〜02:32Z（全体）、取り直しは 02:33Z〜02:36Z。hw-lock（owner claude-5248）を全体で 1 回、取り直しで 1 回取得し、自分の owner のときだけ解放した。ほかの owner はいなかった。
+- 先行確認: base・stamp × 3 腕の `--verify-replay 60`（metal・b）は 6 本とも rc=0・pass:true（k/）。置き場の使用回数は上の動作確認の値と一致（l1・l2: staged 116・hits 58・discarded {"export":58}。off: キーなし）。
+- hard 条件: aggregate.txt の section 1 は「なし」。loss_first は同じ round の 9 run で一致。stamp の行数（69／49）と境界の順序は全 run で成立。置き場の使用回数は plain・stamp の l1・l2 が staged 68・hits 68・discarded {}、trace の l1・l2 が 48・48・{}。
+- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した run: 0 件。事前ゲートの発火: 0 回。ps ゲートの STOP: 事前・事後とも 0 回。
+- 計測後に aggregate_5248.py で無効と判った trace: 1 本（tstamp-off round 2。有効条件「cb あたりの encoder・GPU 行が 1」の不成立＝GPU 行が割れた cb）。driver.sh `retake 2 tstamp-off` で同じ UTC 暦日のうちに取り直し、成立した（元は trace-discarded/ へ。commit しない）。
+- 判定規則・集計は上の本文と計測前のコミットから変えていない。結果と表は docs/perf/train-c3-step-breakdown.md §41。
+- commit の整理（規則の変更ではない）: k/ の verify-replay の jsonl は、集計が読む最終行（pass・置き場の使用回数）だけを `.jsonl` に残し、毎 step の行を含む全文は `.full.jsonl.gz`（gzip -n）にした。aggregate.txt は整理の前後で同一（再実行して差分なしを確認）。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・/Users/ で始まるパス・IPv4 を grep した結果は、上の匿名化規則の文面を除き 0 件（stamps.tsv.gz・cbg.tsv.gz・k/*.full.jsonl.gz の中身も gzip -dc で同じ検索をして 0 件）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt・export.err.log は commit していない。
+- 後片付け: Mac mini の作業ディレクトリ（~/c3-5248・動作確認の ~/c3-5248-shake）を削除し、hw-lock は自分の owner のときだけ解放済み、自分のプロセスは残っていないことを確認した。

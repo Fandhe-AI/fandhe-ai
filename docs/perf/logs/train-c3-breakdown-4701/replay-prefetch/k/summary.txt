@@ -1,0 +1,6 @@
+verify-replay-base-off rc=0 pass=true
+verify-replay-base-l1 rc=0 pass=true
+verify-replay-base-l2 rc=0 pass=true
+verify-replay-stamp-off rc=0 pass=true
+verify-replay-stamp-l1 rc=0 pass=true
+verify-replay-stamp-l2 rc=0 pass=true
