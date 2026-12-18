@@ -2990,3 +2990,114 @@ encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step �
 - trace は allin・b38 だけ（default・eager・MLX は取っていない）。trace の下では step が 2.3〜3.0% 伸びる。GPU 稼働・空きは trace 下の値で、plain の step 時間とは別に書いた。
 - 未解明: allin の G が b38 より 52.8 µs（G2 は 53.5 µs）小さい理由、allin の round 1 の trace だけ空きが短い理由、allin のほうが長い 333.4 µs のうち MLX の step_compile が持たない部分の内訳（MLX のカーネル構成・GPU の空きを測っていない）。
 - 採否と次の手は決めていない。fandhe-edge-model には書いていない。
+
+## 43. 再生の spin の待ちを MLX の step_compile と同じ回で測る（#5269）
+
+§42 の全部入りの再生（段 2a・Metal・下ろし方 B・encode lean・GPU 側の非有限検査・前倒し l2）の待ち方を、`waitUntilCompleted`（wait）と status の spin（spin。`docs/metal-replay-wait-spin-design.md` の段階 1・形 (i)。cb 1 個あたり 20 ms の予算を超えたら wait に戻る）の 2 腕にして、同じ回に測った MLX 0.32.2 の step・step_compile と並べた。main `0bff5f4f4`（#5272〜#5275 の後）・Apple M4（Mac mini）・T=135・batch 64・層 0・mask add・`--fused-pool public`・warmup 10・60 step・5 round。コード（crates/・scripts/・公開面・依存・許容誤差）は変えていない。段階 2（形 (ii)）は測っていない。
+
+**結論: 判定 1（spin − wait）は「spin が短い」。allin_spin の step 時間は 5326.9 µs で、allin_wait の 5563.8 µs より Δ −236.9 µs（wait 比 −4.26%）短く、S_pair 21.0 µs の約 11.3 倍。5 round とも spin のほうが短い（差は −225.8〜−253.8 µs）。判定 2（spin − mlx_compile）は「spin が長い」。spin は MLX GPU step_compile の 5206.0 µs より Δ +120.9 µs（+2.32%）長く、S_pair 37.5 µs の約 3.2 倍（5 round とも正。+112.0〜+153.2 µs）。同じ回の wait − mlx_compile は +357.8 µs（記録）なので、MLX step_compile との差は約 3 分の 1 になった。trace 下では、完了通知の遅れ（c1_notify・c0_notify）は 145.0・155.5 → 111.5・121.0 µs（各 −33.5・−34.5）、GPU 開始の遅れ（c1_start・c0_start）は 129.6・127.0 → 119.0・116.4 µs（各 −10.6）で、4 つの和（固定的な遅れ）は 563.0 → 468.5 µs（−94.5）。完了通知の後のホスト処理（c1_host・c0_host）も −47.8・−61.6 µs 減り、GPU の空き（gap0 + gap1）は 846.5 → 613.6 µs（−232.9）。代わりに CPU 時間はプロセス全体で 0.04 → 0.41 s（user + sys。real に対し 8.9% → 95.3%）で、spin は待ちの間 1 core をほぼ使い切る。** 数字の出典は `docs/perf/logs/train-c3-breakdown-4701/replay-wait-spin/aggregate.txt`。採否（既定の待ち方）と段階 2 は決めない（所有者が決める）。
+
+- 条件: Apple M4（Mac mini）・2026-12-18 UTC 16:22Z〜17:08Z（hw-lock〔owner `claude-5269`〕を全体で 1 回取得。ほかの owner はいなかった）、取り直しは 17:08Z〜17:10Z（1 回）・5 round。1 round は plain の 4 run（allin_wait・allin_spin・mlx_step・mlx_compile。腕の順は固定表で round ごとに替え、wait が spin より前の round〔1・3〕と後の round〔2・4・5〕を両方入れた）と trace の 2 run（allin_wait・allin_spin。round 1・3・5 は wait → spin、2・4 は逆）。trace は warmup 10・計測 40 step・Thread Activity なし。
+- 腕のフラグ（fandhe-ai は共通の `--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public` の後）: allin_wait は `--replay on --replay-lowering b --replay-prefetch l2 --replay-wait wait`（§42 の allin と同じ引数に `--replay-wait wait` を足したもの）、allin_spin は同じく `--replay-wait spin`。MLX は `~/mlx-c3/c3_bench.py --device gpu --mode step|step_compile`（§42 と同じ呼び出し。0.32.2）。plain の全 run（MLX を含む）は `/usr/bin/time -l` の下で流した。
+- 手順・区間の定義・判定規則は計測前に `replay-wait-spin/PROCEDURE.txt` へ固定し、先にコミットした（`2b5b20032`。測った後に規則を変えていない。集計は計測後に CPU の節の表示だけ直した〔43.7〕。バイナリ・駆動・集計の sha256 は `bin-sha256.txt`〔集計は Mac で流した版のもの〕）。§42 との違い: 暦日の条件を「最初の lock 取得から 10 時間以内」に置き換えた（開始が 16Z 台のため）、事前ゲートの待ちの上限を駆動の実際の値（発火 40 回・約 60〜70 分）で書いた、ps ゲートの通過（driver.log の `done` 行）と trace の run の欠け・jsonl の違反を最初から hard 条件にした、trace の内訳に境界に頑健な和（`c1_nh`・`c0_nh`）と固定的な遅れの和（`fixed`）を足した。固定の前に、同じ driver.sh を 1 round 流す動作確認をした（値は使っていない。spin の trace でも `c1_host`・`c0_host` が負にならないことを確かめ、§42 の定義のまま扱った）。
+- 正しさ（先行確認）: allin_wait・allin_spin の `--verify-replay 60`（metal）は 2 本とも rc=0・`"pass":true`・`mismatch_elems` 0・再生 59 step・置き場の使用回数 staged 116・hits 58・discarded `{"export":58}`。spin は `replay_spin_waits` 120・`replay_spin_fallbacks` 0（`k/`）。正しさの詳しい確認は #5268（`replay-wait-spin-check-5268/`）。
+- hard 条件はすべて成立した（`aggregate.txt` の section 1 は「なし」）: all_finite・pad_row_zero・step 数・全 step の再生・待ち 2/step・batch 2/step・diverged 0・影の不一致 0・fallbacks は `state_not_imported` 1 件だけ・`"replay_lowering":"b"`・`replay_encode` のキーなし・`"replay_nonfinite":"gpu"`・`"replay_prefetch":"l2"`（plain は staged = hits = 68・discarded `{}`、trace は 48・48・`{}`）・allin_wait に `replay_wait`・`replay_spin*` のキーなし・allin_spin は `"replay_wait":"spin"`・`replay_spin_waits` > 0（plain 140・trace 100。warmup を含む step 数の 2 倍）・`replay_spin_fallbacks` は 10 run とも 0（予算 20 ms の超過なし）・MLX は device=gpu・mode が腕のとおり・n=60・全 run の前後の ps ゲートの通過・同じ round の fandhe-ai の 4 run（plain と trace）で loss_first が一致（2.1988368）。
+
+### 43.1 step 時間（µs。plain。5 round の中央値、括弧は min–max）
+
+| 腕 | step | round（r1〜r5） |
+|---|---|---|
+| allin_wait（全部入り・wait） | 5563.8（5558.2〜5579.2） | 5563.8・5568.0・5579.2・5561.7・5558.2 |
+| allin_spin（全部入り・spin） | 5326.9（5324.4〜5338.0） | 5338.0・5330.6・5325.4・5324.4・5326.9 |
+| MLX GPU step | 6536.0（6510.7〜6552.7） | 6552.7・6510.7・6534.9・6536.0・6546.6 |
+| MLX GPU step（`mx.compile`） | 5206.0（5177.4〜5214.9） | 5204.0・5177.4・5207.4・5206.0・5214.9 |
+
+- 参考（別の回の値。この回の判定には使っていない）: §42 の allin は 5555.9 µs、MLX GPU step は 6574.1 µs・step_compile は 5222.5 µs。設計記録 §1.2 の試作の診断値（core を温める効果 約 −120 µs など）は合成の構成の値で、この回の基準にも閾値にもしていない。
+
+### 43.2 判定（Δ = med(左) − med(右)。負なら左が短い。S_pair は 2 腕の round の範囲の大きい方で、round は除かない）
+
+| 対 | Δ（µs） | S_pair（µs） | \|Δ\|/S_pair | 判定 |
+|---|---|---|---|---|
+| **判定 1: allin_spin − allin_wait** | **−236.9**（wait 比 −4.26%） | 21.0 | 11.28 | **spin が短い** |
+| **判定 2: allin_spin − mlx_compile** | **+120.9**（mlx_compile 比 +2.32%） | 37.5 | 3.22 | **spin が長い** |
+| 記録: allin_wait − mlx_compile | +357.8（mlx_compile 比 +6.87%） | 37.5 | 9.53 | wait が長い（記録） |
+| 記録: allin_spin − mlx_step | −1209.1（mlx_step 比 −18.50%） | 42.0 | 28.80 | spin が短い（記録） |
+| 記録: allin_wait − mlx_step | −972.2（mlx_step 比 −14.88%） | 42.0 | 23.16 | wait が短い（記録） |
+
+- round ごとの差（記述）: spin − wait は −225.8・−237.4・−253.8・−237.3・−231.3 µs、spin − mlx_compile は +134.0・+153.2・+118.0・+118.4・+112.0 µs で、どちらも 5 round とも同じ符号。spin − wait は wait が先の round（1・3）と後の round（2・4・5）で同じ向き・同じ程度。
+- 判定 1 の S_pair は wait の round の範囲（21.0 µs）、判定 2 の S_pair は mlx_compile の範囲（37.5 µs）で決まる。
+- 判定の語は PROCEDURE の 3.（spin と MLX は別実装なので「長い／差なし／短い」で書く）。
+
+### 43.3 比（同じ回・同じ機体。med ÷ med）
+
+| fandhe-ai | ÷ MLX GPU step | ÷ MLX GPU step_compile |
+|---|---|---|
+| allin_wait | 0.851 | 1.069 |
+| allin_spin | 0.815 | 1.023 |
+
+- 補足: MLX の AdamW は bias 補正なしの式で、fandhe-ai は補正ありなので、MLX との比は補正の差を含む（補正なしの対照は行っていない。§42.3 と同じ）。
+
+### 43.4 GPU 稼働と空きの内訳（Metal System Trace。各 5 run の中央値〔min〜max〕。µs。パッチなし・warmup 10・計測 40 step）
+
+| 区間 | allin_wait | allin_spin | spin − wait |
+|---|---|---|---|
+| G1（cb1 の GPU 時間） | 2205.5（2204.3〜2208.0） | 2194.9（2191.1〜2195.4） | −10.7 |
+| G2（cb2 の GPU 時間） | 2631.4（2628.1〜2636.4） | 2607.1（2602.7〜2614.7） | −24.3 |
+| GPU 稼働 G = G1 + G2 | 4836.4（4833.8〜4840.3） | 4800.4（4799.5〜4810.7） | −36.0 |
+| gap1（cb1 と cb2 の間の空き） | 407.0（401.4〜416.4） | 298.0（295.4〜298.9） | −109.0 |
+| gap0（cb2 の後〜次 cb1 の前の空き） | 427.2（420.3〜436.0） | 313.8（308.5〜317.2） | −113.5 |
+| 空き合計 gap0 + gap1 | 846.5（814.5〜862.0） | 613.6（605.1〜614.1） | −232.9 |
+| 周期 P | 5692.3（5668.2〜5701.5） | 5414.0（5406.4〜5432.2） | −278.3 |
+| encoder 時間の和 enc（enc1 + enc2） | 90.3（88.8〜102.0） | 73.9（70.7〜74.6） | −16.4 |
+| gap1: GPU 終了 → 完了通知（`c1_notify`。完了通知の遅れ） | 145.0（139.8〜147.4） | 111.5（111.2〜111.8） | −33.5 |
+| gap1: 完了通知 → cb2 の encoder 作成（ホスト。`c1_host`） | 58.8（54.9〜61.2） | 11.0（10.6〜11.2） | −47.8 |
+| gap1: encoder 終了 → GPU 開始（`c1_start`。GPU 開始の遅れ） | 129.6（125.4〜131.1） | 119.0（116.4〜119.7） | −10.6 |
+| gap0: GPU 終了 → 完了通知（`c0_notify`。完了通知の遅れ） | 155.5（153.6〜156.2） | 121.0（118.5〜122.8） | −34.5 |
+| gap0: 完了通知 → 次 cb1 の encoder 作成（ホスト。`c0_host`） | 118.8（117.6〜123.6） | 57.1（56.9〜57.7） | −61.6 |
+| gap0: encoder 終了 → GPU 開始（`c0_start`。GPU 開始の遅れ） | 127.0（122.9〜129.7） | 116.4（113.5〜117.4） | −10.6 |
+| gap1: GPU 終了 → cb2 の encoder 作成（`c1_nh` = notify + host） | 203.7（200.5〜213.0） | 122.6（122.6〜122.8） | −81.1 |
+| gap0: GPU 終了 → 次 cb1 の encoder 作成（`c0_nh` = notify + host） | 276.8（275.5〜284.8） | 179.6（178.5〜182.2） | −97.2 |
+| 固定的な遅れ `fixed`（c1_notify + c1_start + c0_notify + c0_start） | 563.0（552.8〜586.7） | 468.5（460.0〜470.1） | −94.5 |
+| trace 下の step（jsonl の step_us_median） | 5688.9（5656.7〜5703.6） | 5415.8（5407.2〜5430.5） | −273.1 |
+
+- trace の影響（trace 下 ÷ plain − 1）: wait +2.25%・spin +1.67%。10 run とも有効条件（cb の行数・周期と jsonl の差 5% 以内〔差は −0.12〜+0.20%〕・−2 µs 未満の区間で除いた step 0）を満たした。gap0・gap・P・`c0_*`・`fixed` は次 step の cb1 を使うので 39 step 分（定義）、G・gap1・enc・`c1_*` は 40 step 分。表の差（spin − wait）は中央値どうしの差。
+- 完了通知の遅れ（`c*_notify`）の減り（各 約 34 µs）と GPU 開始の遅れ（`c*_start`）の減り（各 約 11 µs）は、どちらも trace の記録する時刻で測った値。`c*_notify` の終点は trace の完了の timestamp で、spin のホストが status の変化に気づく時刻と同じとは限らないので、境界に頑健な和 `c*_nh`（GPU 終了 → 次の encoder 作成）も並べた。`c1_nh` は −81.1・`c0_nh` は −97.2 µs で、`c*_notify` の減りより大きい（spin ではホストが完了の記録から約 11 µs〔`c1_host`〕で次の encode に入る）。
+- 空きの減り（−232.9 µs）は plain の step の差（−236.9 µs）と同じ程度。G も −36.0 µs 減った（G1 −10.7・G2 −24.3。理由は見ていない）。
+- spin の残る空き（trace 下の中央値。記述）: gap1 298.0 µs = 完了通知 111.5 + ホスト 11.0 + encoder（enc2）56.0 + GPU 開始 119.0、gap0 313.8 µs = 完了通知 121.0 + ホスト 57.1 + encoder（enc1）17.4 + GPU 開始 116.4。区間ごとの中央値の和は 609.4 µs で、その内訳は固定的な遅れ（完了通知 2 回 232.5・GPU 開始 2 回 235.4）467.9 µs（77%）・ホスト 68.1 µs（11%）・encoder 73.4 µs（12%）。
+- trace の G の比: spin の G ÷ mlx_compile の step = 0.922（wait は 0.929）。MLX 側の GPU 稼働は測っていない。
+
+### 43.5 CPU 費用（plain の run。`/usr/bin/time -l` の user + sys。プロセス全体〔起動・Metal の準備・warmup 10 step を含む〕。5 run の中央値〔min〜max〕）
+
+| 腕 | user + sys（s） | real（s） | (user + sys) ÷ real | ÷ 70 step（µs/step） |
+|---|---|---|---|---|
+| allin_wait | 0.04（0.04〜0.04） | 0.45（0.43〜0.45） | 0.089（0.089〜0.093） | 571.4 |
+| allin_spin | 0.41（0.41〜0.41） | 0.43（0.43〜0.43） | 0.953（0.953〜0.953） | 5857.1 |
+| MLX GPU step（参考） | 0.15（0.14〜0.15） | 0.56（0.55〜0.56） | 0.268 | 2142.9 |
+| MLX GPU step_compile（参考） | 0.11（0.11〜0.12） | 0.46（0.45〜0.47） | 0.244 | 1571.4 |
+
+- 同じ round の spin − wait は 5 round とも +0.37 s（step あたり +5285.7 µs）。step の時間（5326.9 µs）とほぼ同じで、spin は待ちの間（1 step の大半）1 core をほぼ使い切る。設計記録 §3 の見込み（spin の間 1 core を使い切る）と同じ向き。
+- 分解能は 10 ms（70 で割ると約 143 µs/step）。wait の user + sys（0.04 s）は分解能に対して粗い。電力・発熱・ほかのプロセスとの競合は測っていない。MLX の値は compile の時間を含む参考値。
+
+### 43.6 結論と次の候補（段階 2 を所有者に提案するかの材料。見込みは推定で、判定ではない）
+
+- spin（段階 1）で、全部入りの再生は wait より 236.9 µs 短くなり、MLX GPU step_compile との差は +357.8 µs（wait）から +120.9 µs（spin）に縮んだが、step_compile より長い（判定 2）。費用は 1 core 分の CPU 時間（43.5）。
+- spin の下でも、cb の境界ごとの固定的な遅れは 468.5 µs（完了通知の遅れ 111.5・121.0 µs、GPU 開始の遅れ 119.0・116.4 µs）残り、空きの約 77% を占める。
+
+| 候補 | 見込み（spin の trace 下の区間から） | 条件・注意 |
+|---|---|---|
+| 段階 2（形 (ii)。event の時点で読み、status の確認を後ろへ回す） | 完了通知の遅れ（`c1_notify` 111.5・`c0_notify` 121.0 µs）のうち、event が status の Completed より先に来るぶん。設計記録 §1.2 の試作では event が約 70 µs 先（2 境界で上限 約 140 µs の目安。合成の構成の値で、この回は測っていない） | 段階 2 は読み順の変更を含み、入る前に所有者の承認が要る（設計記録 §0.1・§7 の 1）。この回の値は形 (i) の値で、形 (ii) の効果は測っていない。spin と同じく CPU を使う |
+| cb を 1 step 2 個から 1 個へ（段 2b 相当） | gap1 の完了通知 111.5 + GPU 開始 119.0 = 230.5 µs（ホスト 11.0 を足すと 241.5 µs）が上限の目安 | CE の GPU 化は #5232 の所有者の判断で行わない。段階 2 と同じ境界の遅れに重なる |
+| GPU 開始の遅れ（`c*_start` 各 約 116〜119 µs） | spin では各 約 11 µs しか減らない。cb の個数を減らす以外に手がかりがない（§42.5 と同じ） | 上の 2 行と重なる |
+
+- 上の見込みは trace 下の区間からの目安で、plain の Δ（spin − mlx_compile の +120.9 µs）とは測り方が違い、そのまま差し引けない。到達できる値でも、MLX の step_compile に並ぶという判定でもない。段階 2 の提案・採否は所有者が決める（この記録では提案しない）。
+
+### 43.7 取り直し・中断・ゲート・制約
+
+- 事前ゲートの発火 0 回、事後ゲートで捨てた run 0 件。中断なし。
+- 計測後に集計で無効と判った trace: 1 本（trace-allin_spin round 1。「cb あたりの encoder・GPU 行が 1 でない」＝GPU 区間の行が割れた cb がある）。規則どおり `driver.sh retake 1 trace-allin_spin` で取り直し、成立した（取り直しは round 5 の後〔17:09Z〕に流したので、この run だけ round 1 の中の順〔wait → spin〕に入っていない。trace の記述だけに関わる。元は `trace-discarded/` に置き commit していない）。
+- 計測後に集計の表示だけ直した: CPU の節の [min〜max] が小数 1 桁に丸められて 0.04 が 0.0 と出ていたので値と同じ桁で出し、run ごとの user + sys・real の行を足した。判定・step 時間・trace の値は直す前と同一（再集計して確認）。
+- 計測後に足した記述（PROCEDURE.txt の規則にはなく、判定には使っていない。`aggregate.txt` の値からの手計算）: 43.4 の表の trace 下の step の差（−273.1 µs）、spin の残る空きの内訳の和と割合（609.4 µs・77%・11%・12%）、43.6 の見込み。
+- 機体は Mac mini（M4）1 台・1 区間・5 round。M5・M4 Max・CUDA・CPU・下ろし方 A・段階 2・A'（sleep してから最後だけ spin）は測っていない。MLX 側の GPU 稼働・空きは測っていない。ホストの区間（stamp）は測っていない。
+- spin の効果のうち「core を温める」ぶんと「早く気づく」ぶんの切り分けはしていない。G が spin で 36.0 µs 小さい理由、`c*_start` が約 10 µs 減る理由は見ていない。
+- CPU 時間はプロセス全体の値で、分解能 10 ms。spin の電力・発熱・ほかのプロセスとの競合は測っていない。
+- 採否と次の手は決めていない。fandhe-edge-model には書いていない。

@@ -88,3 +88,14 @@ commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt�
 - trace の下では step が伸びる。GPU 稼働・空きは trace 下の値で、plain の step 時間とは別に書く。
 
 実施記録（測定後に追記する）:
+- 版: main の 0bff5f4f4。バイナリ・駆動・集計・rec.sh・ps ゲート・MLX スクリプトの sha256 は bin-sha256.txt（driver.sh・aggregate_5269.py・rec.sh.patch は計測前のコミット 2b5b20032 のものと一致。Mac へは git show で取り出したコミット済みの版を送った）。base.bin はパッチなしで、リポジトリの crates/・scripts/ は変えていない。MLX は 0.32.2。
+- 機体・日時: Mac mini（Apple M4）、2026-12-18 UTC 16:22Z（lock 取得）〜17:08Z（全体）、取り直しは 17:08Z〜17:10Z。hw-lock（owner claude-5269）を全体で 1 回、取り直しで 1 回取得し、自分の owner のときだけ解放した。ほかの owner はいなかった。最初の lock 取得から 10 時間の上限には達していない（UTC の暦日もまたいでいない）。
+- 先行確認: allin_wait・allin_spin の `--verify-replay 60`（metal）は 2 本とも rc=0・pass:true（k/）。置き場の使用回数は 2. の値と一致。spin は replay_spin_waits 120・replay_spin_fallbacks 0。
+- hard 条件: aggregate.txt の section 1 は「なし」。spin の replay_spin_waits は plain 140・trace 100（10 run とも）、replay_spin_fallbacks は 10 run とも 0。loss_first は同じ round の fandhe-ai の 4 run（plain 2・trace 2）で一致。
+- ゲート: 事前ゲートの発火 0 回、事後ゲート（または rec.sh の内部ゲート）で捨てた run 0 件。
+- 計測後に aggregate_5269.py で無効と判った trace: 1 本（trace-allin_spin round 1。有効条件「cb あたりの encoder・GPU 行が 1」の不成立＝GPU 行が割れた cb）。driver.sh `retake 1 trace-allin_spin` で同じ起点から 10 時間以内に取り直し、成立した（取り直しは round 5 の後の 17:09Z に流したので、この run だけ round 1 の中の順に入っていない。元は trace-discarded/ へ。commit していない）。
+- 判定規則は上の本文と計測前のコミットから変えていない。集計は計測後に表示だけ直した: CPU の節（6.）の [min〜max] が小数 1 桁に丸められて 0.04 が 0.0 と出ていたので、値と同じ桁で出すようにし、run ごとの user+sys と real の行を足した。判定・step 時間・trace の値は直す前と同一（再集計して section 1〜5 が一致）。直した後の aggregate_5269.py の sha256 は 92cfd6d5dbd7b91fd55abc25d81b4b000db547e543a1d40edde15098f2e79069（bin-sha256.txt の値は Mac で流した版のまま）。結果と表は docs/perf/train-c3-step-breakdown.md §43。
+- 計測後に足した記述（規則にはなく、判定に使っていない。aggregate.txt の値からの手計算）: §43.4 の trace 下の step の差、spin の残る空きの内訳の和・割合、§43.6 の見込み。
+- commit の整理（規則の変更ではない）: k/ の verify-replay の jsonl は、集計が読む最終行だけを `.jsonl` に残し、毎 step の行を含む全文は `.full.jsonl.gz`（gzip -n）にした。aggregate.txt は整理の前後で同一。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・ホームの絶対パス・IPv4 を grep した結果は、匿名化の規則の文面（語としてのパスの接頭辞で、実際のパスではない）を除き 0 件（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・全 .gz〔gzip -dc で中身〕・driver.log・bin-sha256.txt・aggregate.txt を対象）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt・export.err.log・discarded・trace-discarded は commit していない。
+- 後片付け: Mac mini の作業ディレクトリ（~/work/w5269。動作確認の出力 out-shake を含む）を削除し、hw-lock は自分の owner のときだけ解放済み、自分のプロセスは残っていないことを確認した。

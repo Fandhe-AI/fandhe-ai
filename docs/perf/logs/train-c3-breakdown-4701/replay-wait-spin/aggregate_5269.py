@@ -395,8 +395,8 @@ def trace_run(run_dir, arm, steps=STEPS_TRACE):
 
 
 # ---------------------------------------------------------------- 全体
-def rng(xs):
-    return "%.1f〜%.1f" % (min(xs), max(xs))
+def rng(xs, f="%.1f"):
+    return (f + "〜" + f) % (min(xs), max(xs))
 
 
 def med(xs):
@@ -406,7 +406,7 @@ def med(xs):
 
 def cell(xs, f="%.1f"):
     m = med(xs)
-    return (f + " [%s]") % (m, rng(xs)) if m is not None else "不成立（n=%d）" % len(xs)
+    return (f + " [%s]") % (m, rng(xs, f)) if m is not None else "不成立（n=%d）" % len(xs)
 
 
 def judge(a, b, blocked=None, names=("左", "右")):
@@ -592,6 +592,7 @@ def aggregate(root):
         util = [c / w for c, w in zip(cpu, real) if w > 0]
         print("%-12s n=%d  user+sys(s) %s  real(s) %s  (user+sys)/real %s  per-step(µs) %s" % (
             a, len(cpu), cell(cpu, "%.2f"), cell(real, "%.2f"), cell(util, "%.3f"), cell([c / CPU_DIV * 1e6 for c in cpu])))
+        print("    round（user+sys/real 秒）: " + " ".join("r%d=%.2f/%.2f" % (r, c, w) for r, c, w in zip(rs, cpu, real)))
     rs = sorted(set(cpu_r["allin_spin"]) & set(cpu_r["allin_wait"]))
     dd = [((cpu_r["allin_spin"][r]["user"] + cpu_r["allin_spin"][r]["sys"])
            - (cpu_r["allin_wait"][r]["user"] + cpu_r["allin_wait"][r]["sys"])) / CPU_DIV * 1e6 for r in rs]
@@ -766,7 +767,7 @@ def self_test():
     assert "allin_wait: trace r1" in pair_line(out, "判定 1 spin−wait")
     out = run_agg(drop_time=("allin_spin", 2))  # CPU 時間の欠けは CPU の節だけから外す（判定は止めない）
     assert all("判定不能" not in pair_line(out, n) for n in names) and "allin_spin r2: CPU 時間の記録なし" in out
-    assert "allin_spin   n=4  user+sys(s)" in out
+    assert "allin_spin   n=4  user+sys(s) 3.20 [3.20〜3.20]" in out and "r1=3.20/3.00" in out
     out = run_agg(plain_mut=(("allin_wait", 2), lambda x: dict(x, loss_first=3.0)))  # loss_first 不一致は round 全体
     assert "判定不能" in pair_line(out, "判定 1 spin−wait") and "loss_first 不一致 r2" in pair_line(out, "判定 2 spin−mlx_compile")
     print("self-test ok")

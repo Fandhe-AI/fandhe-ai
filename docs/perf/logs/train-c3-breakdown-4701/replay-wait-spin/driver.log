@@ -1,0 +1,71 @@
+2026-12-18T16:22:31Z lock acquired start=2026-12-18T16:22:31Z mode=full
+2026-12-18T16:22:33Z verify-replay-allin_wait rc=0 pass=true
+2026-12-18T16:22:35Z verify-replay-allin_spin rc=0 pass=true
+2026-12-18T16:23:16Z start r1 allin_wait try=0
+2026-12-18T16:23:56Z done r1 allin_wait
+2026-12-18T16:24:37Z start r1 allin_spin try=0
+2026-12-18T16:25:17Z done r1 allin_spin
+2026-12-18T16:25:58Z start r1 mlx_step try=0
+2026-12-18T16:26:38Z done r1 mlx_step
+2026-12-18T16:27:19Z start r1 mlx_compile try=0
+2026-12-18T16:27:59Z done r1 mlx_compile
+2026-12-18T16:28:40Z start r1 trace-allin_wait try=0
+2026-12-18T16:29:52Z done r1 trace-allin_wait
+2026-12-18T16:30:32Z start r1 trace-allin_spin try=0
+2026-12-18T16:31:45Z done r1 trace-allin_spin
+2026-12-18T16:32:25Z start r2 allin_spin try=0
+2026-12-18T16:33:06Z done r2 allin_spin
+2026-12-18T16:33:46Z start r2 mlx_compile try=0
+2026-12-18T16:34:27Z done r2 mlx_compile
+2026-12-18T16:35:07Z start r2 mlx_step try=0
+2026-12-18T16:35:48Z done r2 mlx_step
+2026-12-18T16:36:28Z start r2 allin_wait try=0
+2026-12-18T16:37:09Z done r2 allin_wait
+2026-12-18T16:37:49Z start r2 trace-allin_spin try=0
+2026-12-18T16:39:02Z done r2 trace-allin_spin
+2026-12-18T16:39:42Z start r2 trace-allin_wait try=0
+2026-12-18T16:40:54Z done r2 trace-allin_wait
+2026-12-18T16:41:34Z start r3 mlx_step try=0
+2026-12-18T16:42:15Z done r3 mlx_step
+2026-12-18T16:42:56Z start r3 mlx_compile try=0
+2026-12-18T16:43:36Z done r3 mlx_compile
+2026-12-18T16:44:17Z start r3 allin_wait try=0
+2026-12-18T16:44:57Z done r3 allin_wait
+2026-12-18T16:45:38Z start r3 allin_spin try=0
+2026-12-18T16:46:18Z done r3 allin_spin
+2026-12-18T16:46:59Z start r3 trace-allin_wait try=0
+2026-12-18T16:48:11Z done r3 trace-allin_wait
+2026-12-18T16:48:51Z start r3 trace-allin_spin try=0
+2026-12-18T16:50:04Z done r3 trace-allin_spin
+2026-12-18T16:50:44Z start r4 mlx_compile try=0
+2026-12-18T16:51:25Z done r4 mlx_compile
+2026-12-18T16:52:05Z start r4 allin_spin try=0
+2026-12-18T16:52:45Z done r4 allin_spin
+2026-12-18T16:53:26Z start r4 allin_wait try=0
+2026-12-18T16:54:06Z done r4 allin_wait
+2026-12-18T16:54:47Z start r4 mlx_step try=0
+2026-12-18T16:55:28Z done r4 mlx_step
+2026-12-18T16:56:08Z start r4 trace-allin_spin try=0
+2026-12-18T16:57:20Z done r4 trace-allin_spin
+2026-12-18T16:58:01Z start r4 trace-allin_wait try=0
+2026-12-18T16:59:13Z done r4 trace-allin_wait
+2026-12-18T16:59:53Z start r5 allin_spin try=0
+2026-12-18T17:00:34Z done r5 allin_spin
+2026-12-18T17:01:14Z start r5 allin_wait try=0
+2026-12-18T17:01:55Z done r5 allin_wait
+2026-12-18T17:02:35Z start r5 mlx_compile try=0
+2026-12-18T17:03:16Z done r5 mlx_compile
+2026-12-18T17:03:56Z start r5 mlx_step try=0
+2026-12-18T17:04:37Z done r5 mlx_step
+2026-12-18T17:05:17Z start r5 trace-allin_wait try=0
+2026-12-18T17:06:30Z done r5 trace-allin_wait
+2026-12-18T17:07:10Z start r5 trace-allin_spin try=0
+2026-12-18T17:08:22Z done r5 trace-allin_spin
+2026-12-18T17:08:22Z ALL DONE
+2026-12-18T17:08:22Z lock released
+2026-12-18T17:08:56Z lock acquired start=2026-12-18T16:22:31Z mode=retake
+2026-12-18T17:08:56Z retake r1 trace-allin_spin
+2026-12-18T17:09:36Z start r1 trace-allin_spin try=0
+2026-12-18T17:10:49Z done r1 trace-allin_spin
+2026-12-18T17:10:49Z RETAKE DONE
+2026-12-18T17:10:49Z lock released
