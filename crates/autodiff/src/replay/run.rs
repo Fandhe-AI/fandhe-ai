@@ -1164,6 +1164,8 @@ pub(crate) struct ReplayRunner {
     flags: Option<DeviceBuffer<f32>>,
     serial: u64,
     inflight: Option<InFlight>,
+    /// 待ちを `synchronize_device_spin` で行うか（構築後に `with_wait_spin` で確定する）。
+    wait_spin: bool,
 }
 
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -1251,7 +1253,18 @@ impl ReplayRunner {
             flags,
             serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
             inflight: None,
+            wait_spin: false,
         })
+    }
+
+    /// 待ち方を指定する。確認・検査・commit の順序は変わらず、待ちの primitive だけが替わる。
+    pub(crate) fn with_wait_spin(mut self, spin: bool) -> Self {
+        self.wait_spin = spin;
+        self
+    }
+
+    pub(crate) fn wait_spin(&self) -> bool {
+        self.wait_spin
     }
 
     pub(crate) fn nonfinite_mode(&self) -> NonFiniteMode {
@@ -1416,7 +1429,11 @@ impl ReplayRunner {
     }
 
     fn wait_uncounted(&mut self, ops: &dyn BackendOps) -> Result<(), AutodiffError> {
-        ops.synchronize_device()?;
+        if self.wait_spin {
+            ops.synchronize_device_spin()?;
+        } else {
+            ops.synchronize_device()?;
+        }
         if let Some(e) = self.token.take() {
             return Err(e.into());
         }

@@ -891,6 +891,15 @@ pub fn __diagnostic_batch_counters_snapshot() -> Result<context::BatchCountersSn
     Ok(ctx.diagnostic_batch_counters())
 }
 
+/// 診断専用: プロセス共有コンテキストの spin 待ちの診断カウンタ（spin で待った cb 数・予算超過でフォールバックした cb 数）。
+/// `#[doc(hidden)]` で `facade` の公開面には含めない。
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn __diagnostic_spin_counters_snapshot() -> Result<context::SpinCountersSnapshot, MetalError> {
+    let ctx = context_cache::cached_context()?;
+    Ok(ctx.diagnostic_spin_counters())
+}
+
 /// テスト・A/B 診断専用: train forward の encode-only 合流（イシュー #2113。
 /// 既定 OFF）を切り替える。`#[doc(hidden)]` で `facade` の公開面には含めない
 /// （`docs/compat-api-scope.md` §0）。プロセスワイドのため並列テストは直列化する。

@@ -26,6 +26,7 @@ mod state;
 mod state_tests;
 #[cfg(test)]
 mod tests;
+pub(crate) mod wait_switch;
 
 use crate::nn::optim::AdamW;
 use crate::tape::NodeId;
