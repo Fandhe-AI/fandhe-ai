@@ -612,6 +612,9 @@ pub(crate) mod replay_nonfinite;
 // 同カーネルの実機確認（`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]
 mod replay_nonfinite_real_device_tests_5237;
+// `MetalContext::synchronize_spin`（status の spin で cb の完了を待つ同期）の実機確認（`#[ignore]`）。
+#[cfg(all(test, target_os = "macos"))]
+mod spin_sync_real_device_tests_5265;
 // 同カーネルと再生部品の起動 API（`replay_small.rs`。macOS 限定。公開面は増やさない）。
 #[cfg(target_os = "macos")]
 pub(crate) mod replay_small;

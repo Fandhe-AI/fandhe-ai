@@ -13,6 +13,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use fandhe_ai_tensor_core::DispatchFailureCell;
 use fandhe_ai_tensor_core::dispatch::DeviceCaps;
@@ -285,6 +286,29 @@ pub struct MetalContext {
     diag_encode_calls: AtomicUsize,
     diag_command_buffers: AtomicUsize,
     diag_wait_until_completed: AtomicUsize,
+    /// [`Self::synchronize_spin`] 系で spin により待ち始めた cb の数（`diag_wait_until_completed` と同じ粒度）。
+    diag_spin_waits: AtomicUsize,
+    /// spin が予算を超えて `waitUntilCompleted` へ切り替えた cb の数（`diag_spin_waits` の内数）。
+    diag_spin_fallbacks: AtomicUsize,
+}
+
+/// 完了待ちの primitive（[`MetalContext::synchronize_observed`] が選ぶ）。待ったあとの確認は共通。
+#[derive(Debug, Clone, Copy)]
+enum WaitMode {
+    /// `waitUntilCompleted`（既定）。
+    Block,
+    /// `status()` が `Completed`／`Error` になるまで spin する。`budget` は cb 1 個あたり。
+    Spin { budget: Duration },
+}
+
+/// [`MetalContext::diagnostic_spin_counters`] が返す spin 待ちの診断カウンタ（テスト・診断専用）。
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpinCountersSnapshot {
+    /// spin で待った cb の数（ループの反復数ではない）。
+    pub spin_waits: usize,
+    /// 予算超過で `waitUntilCompleted` に切り替えた cb の数（`spin_waits` の内数）。
+    pub spin_fallbacks: usize,
 }
 
 /// [`MetalContext::diagnostic_batch_counters`] が返す、ある時点での
@@ -362,6 +386,8 @@ impl MetalContext {
             diag_encode_calls: AtomicUsize::new(0),
             diag_command_buffers: AtomicUsize::new(0),
             diag_wait_until_completed: AtomicUsize::new(0),
+            diag_spin_waits: AtomicUsize::new(0),
+            diag_spin_fallbacks: AtomicUsize::new(0),
         })
     }
 
@@ -376,6 +402,15 @@ impl MetalContext {
             encode_calls: self.diag_encode_calls.load(Ordering::Relaxed),
             command_buffers: self.diag_command_buffers.load(Ordering::Relaxed),
             wait_until_completed: self.diag_wait_until_completed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// spin 待ち（[`Self::synchronize_spin`]）の診断カウンタ。`Relaxed` 読みで診断専用。
+    #[doc(hidden)]
+    pub fn diagnostic_spin_counters(&self) -> SpinCountersSnapshot {
+        SpinCountersSnapshot {
+            spin_waits: self.diag_spin_waits.load(Ordering::Relaxed),
+            spin_fallbacks: self.diag_spin_fallbacks.load(Ordering::Relaxed),
         }
     }
 
@@ -855,7 +890,23 @@ impl MetalContext {
     /// 本番経路は `Self::synchronize_observed`（private）を no-op オブザーバで
     /// 呼ぶ薄いラッパー。
     pub fn synchronize(&self) -> Result<(), MetalError> {
-        self.synchronize_observed(false, |_cmd_buf, _meta| {})
+        self.synchronize_observed(false, WaitMode::Block, |_cmd_buf, _meta| {})
+    }
+
+    /// [`Self::synchronize`] と同じ完了保証・エラー伝播で、待ちだけを spin に替えた opt-in 版
+    /// （設計記録 `docs/metal-replay-wait-spin-design.md` 段階 1）。
+    ///
+    /// - 各 cb の `status()` が `Completed`／`Error` になるまで spin し、確認の尾は `synchronize` と共通。
+    /// - cb 1 個あたり 20 ms の予算を超えたら `waitUntilCompleted` へ切り替える。失敗でも成功の推定でもない。
+    /// - ロックは待ちの間保持し、spin 中は 1 core を使い切る。カウンタは [`Self::diagnostic_spin_counters`]。
+    pub fn synchronize_spin(&self) -> Result<(), MetalError> {
+        self.synchronize_spin_with_budget(batch_state::SPIN_DEFAULT_BUDGET)
+    }
+
+    /// [`Self::synchronize_spin`] の予算指定版（`Duration::ZERO` ならフォールバックの試験ができる）。
+    #[doc(hidden)]
+    pub fn synchronize_spin_with_budget(&self, budget: Duration) -> Result<(), MetalError> {
+        self.synchronize_observed(false, WaitMode::Spin { budget }, |_cmd_buf, _meta| {})
     }
 
     /// [`Self::synchronize`] と同じ完了保証・エラー伝播で、複数のコマンドバッファに分かれた
@@ -869,7 +920,7 @@ impl MetalContext {
     /// 分だけ従来どおり `waitUntilCompleted()` する（順序前提が崩れても完了とエラー伝播は
     /// `synchronize` と同じ。待ちの回数だけが増える）。既存の `synchronize` の挙動・待ち回数は不変。
     pub fn synchronize_coalesced(&self) -> Result<(), MetalError> {
-        self.synchronize_observed(true, |_cmd_buf, _meta| {})
+        self.synchronize_observed(true, WaitMode::Block, |_cmd_buf, _meta| {})
     }
 
     /// [`Self::synchronize`] の本体（イシュー #1276 で切り出し）。
@@ -886,7 +937,12 @@ impl MetalContext {
     /// timestamps`）が `MTLCommandBuffer::GPUStartTime`/`GPUEndTime` を
     /// ここから読む。本番 `synchronize()` は no-op オブザーバを渡すため
     /// 追加の FFI 呼び出しはゼロ（AC-2 の性能非後退根拠）。
-    fn synchronize_observed<F>(&self, coalesce: bool, mut observe: F) -> Result<(), MetalError>
+    fn synchronize_observed<F>(
+        &self,
+        coalesce: bool,
+        wait: WaitMode,
+        mut observe: F,
+    ) -> Result<(), MetalError>
     where
         F: FnMut(&MtlCommandBuffer, &BatchMeta),
     {
@@ -899,13 +955,7 @@ impl MetalContext {
             let batch_count = batches.len();
             // `coalesce`（`synchronize_coalesced`）: 最後のバッチだけを先に待つ。
             if coalesce && let Some(last) = batches.last() {
-                let diag = fandhe_ai_tensor_core::diag_timer::start(
-                    fandhe_ai_tensor_core::diag_timer::DiagKind::DeviceWait,
-                );
-                last.cmd_buf.waitUntilCompleted();
-                fandhe_ai_tensor_core::diag_timer::finish(diag, 0);
-                self.diag_wait_until_completed
-                    .fetch_add(1, Ordering::Relaxed);
+                self.wait_command_buffer(&last.cmd_buf, wait);
             }
             for (index, batch) in batches.into_iter().enumerate() {
                 let already_waited = coalesce && index + 1 == batch_count;
@@ -917,15 +967,7 @@ impl MetalContext {
                             MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
                         ));
                 if !skip_wait {
-                    let diag = fandhe_ai_tensor_core::diag_timer::start(
-                        fandhe_ai_tensor_core::diag_timer::DiagKind::DeviceWait,
-                    );
-                    batch.cmd_buf.waitUntilCompleted();
-                    fandhe_ai_tensor_core::diag_timer::finish(diag, 0);
-                    // イシュー #1099 診断カウンタ: `waitUntilCompleted()` の
-                    // 呼び出し回数（バッチ 1 個の完了待ちごとに 1）。
-                    self.diag_wait_until_completed
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.wait_command_buffer(&batch.cmd_buf, wait);
                 }
                 if batch.cmd_buf.status() == MTLCommandBufferStatus::Error {
                     let message = batch
@@ -944,7 +986,7 @@ impl MetalContext {
                     }
                 } else {
                     // イシュー #4365: コマンドバッファが成功したときだけステータスを読む（失敗時は
-                    // 内容が不定）。`waitUntilCompleted()` 済みのため GPU 書き込みは完了している。
+                    // 内容が不定）。待ちの後は終端状態（`Completed`）を確認済みで GPU 書き込みは完了している。
                     // 非 0・長さ 0 は fail-closed で当該トークンだけへ失敗を登録し、`first_error` は
                     // 変えない（`synchronize()` は Ok のまま）。
                     let arena = batch
@@ -971,8 +1013,8 @@ impl MetalContext {
                 // 完了済みのタイムスタンプを読める最後の地点）。
                 observe(&batch.cmd_buf, &batch.meta);
                 // `batch`（`in_flight` の retain 列を含む）はこのループの
-                // 末尾で drop される。GPU 実行は `waitUntilCompleted()`
-                // 直後の時点で完了済みのため、ここで解放してよい。
+                // 末尾で drop される。GPU 実行は待ちの後（終端状態の確認後）の
+                // 時点で完了済みのため、ここで解放してよい。
             }
 
             // フェーズ (i) の合流（イシュー #1021・設計文書 §3.3
@@ -999,6 +1041,47 @@ impl MetalContext {
                 None => Ok(()),
             }
         })
+    }
+
+    /// `cmd_buf` の完了（`Completed`／`Error`）まで待つ。呼び出し後の確認は呼び出し元が行う。
+    ///
+    /// - `Block`: `waitUntilCompleted()` 1 回（`diag_wait_until_completed` を 1 加算）。
+    /// - `Spin`: 終端状態まで spin。予算超過なら `Block` と同じ待ちへ切り替え、`diag_wait_until_completed` と
+    ///   `diag_spin_fallbacks` を加算する。いずれの腕も `DeviceWait` の計測区間で囲む。
+    fn wait_command_buffer(&self, cmd_buf: &MtlCommandBuffer, wait: WaitMode) {
+        let diag = fandhe_ai_tensor_core::diag_timer::start(
+            fandhe_ai_tensor_core::diag_timer::DiagKind::DeviceWait,
+        );
+        match wait {
+            WaitMode::Block => self.block_until_completed(cmd_buf),
+            WaitMode::Spin { budget } => {
+                self.diag_spin_waits.fetch_add(1, Ordering::Relaxed);
+                let started = Instant::now();
+                let outcome = batch_state::spin_until(
+                    || {
+                        matches!(
+                            cmd_buf.status(),
+                            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                        )
+                    },
+                    || started.elapsed(),
+                    budget,
+                    batch_state::SPIN_CLOCK_CHECK_INTERVAL,
+                );
+                if outcome == batch_state::SpinOutcome::BudgetExceeded {
+                    self.diag_spin_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    self.block_until_completed(cmd_buf);
+                }
+            }
+        }
+        fandhe_ai_tensor_core::diag_timer::finish(diag, 0);
+    }
+
+    /// `waitUntilCompleted()` を呼び、診断カウンタ（イシュー #1099。呼び出し回数）を 1 加算する。
+    fn block_until_completed(&self, cmd_buf: &MtlCommandBuffer) {
+        cmd_buf.waitUntilCompleted();
+        self.diag_wait_until_completed
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// 診断・ベンチ専用: [`Self::synchronize_observed`] を GPU タイムスタンプ収集
@@ -1035,7 +1118,7 @@ impl MetalContext {
     #[cfg(any(test, feature = "internal-diagnostics"))]
     fn synchronize_with_gpu_timestamps_impl(&self) -> Result<Vec<BatchGpuTimestamps>, MetalError> {
         let mut collected = Vec::new();
-        let result = self.synchronize_observed(false, |cmd_buf, meta| {
+        let result = self.synchronize_observed(false, WaitMode::Block, |cmd_buf, meta| {
             // SAFETY ではなく単純な safe メソッド呼び出し: `GPUStartTime`/
             // `GPUEndTime`（objc2-metal =0.3.2 生成コード
             // `MTLCommandBuffer.rs:407-416`）は `unsafe fn` ではない
