@@ -10,11 +10,14 @@
 規則は PROCEDURE.txt が正。判定は plain の step 時間だけで行い（Δ と S_pair）、trace の値は記述だけに使う。
 判定は丸め前の µs で行い、表示だけを丸める。
 """
+import contextlib
 import gzip
+import io
 import json
 import os
 import statistics as st
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 MAX_XML_BYTES = 256 * 1024 * 1024
@@ -433,9 +436,13 @@ def aggregate(root):
             d = os.path.join(trace_dir, "trace-%s-r%d" % (a, r))
             if not os.path.isdir(d):
                 hard_fail.append("trace-%s r%d: 欠け" % (a, r))
+                hard_arm[a].append("trace r%d 欠け" % r)
                 continue
             t = trace_run(d, a)
-            if t["jsonl"] is not None and not jsonl_ok(t["jsonl"], a, STEPS_TRACE):
+            jbad = jsonl_ok(t["jsonl"], a, STEPS_TRACE)
+            if jbad:
+                hard_arm[a].append("trace r%d" % r)  # jsonl 由来の hard 条件（all_finite・再生条件など）。比較を判定不能にする
+            else:
                 loss_first.setdefault(r, []).append(("trace-" + a, t["jsonl"]["loss_first"]))
             if not t["valid"]:
                 hard_fail.append("trace-%s r%d: %s" % (a, r, ";".join(t["reasons"])))
@@ -453,7 +460,7 @@ def aggregate(root):
         return not any(x.split()[1] == "r%d" % r for x in hard_arm[a])
     plain = {a: [plain_r[a][r] for r in sorted(plain_r[a]) if valid(a, r)] for a in ARMS}
     plain_r = {a: {r: v for r, v in plain_r[a].items() if valid(a, r)} for a in ARMS}
-    tr = {a: [tr_r[a][r] for r in sorted(tr_r[a]) if r not in hard_round] for a in TARMS}
+    tr = {a: [tr_r[a][r] for r in sorted(tr_r[a]) if valid(a, r)] for a in TARMS}
 
     def blocked_for(*arms):
         """比較に使う腕の hard 条件の不成立（腕ごと＋fandhe-ai の腕が含まれるときは round 全体）。"""
@@ -609,6 +616,57 @@ def self_test():
     assert verify_ok(dict(vd, pass_=1, replayed_steps=58), "default") != [] and verify_ok(None, "b38") != []
     assert verify_ok(dict(v0, pass_=1, mismatch_elems=1, replay_nonfinite="gpu"), "default") != []
     assert verify_ok(dict(vd, **{"pass": False}), "default") != []
+    # aggregate の hard 条件の伝播（trace の jsonl の違反も hard_arm へ届き、その腕を含む比較を判定不能にする）
+    pf40 = dict(replay_prefetch="l2", replay_prefetch_staged=48, replay_prefetch_hits=48, replay_prefetch_discarded={})
+    plain = {"allin": allin, "default": default, "b38": b38, "eager": eager, "mlx_step": mlx,
+             "mlx_compile": dict(mlx, mode="step_compile")}
+    trace = {"allin": dict(allin, steps=40, replay_applied_steps=40, **pf40), "b38": dict(b38, steps=40, replay_applied_steps=40)}
+    base = {"allin": 5000.0, "default": 5100.0, "b38": 5200.0, "eager": 9000.0, "mlx_step": 6000.0, "mlx_compile": 6500.0}
+
+    def put(path, rec):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(json.dumps(dict(rec, kind="step") if "device" not in rec else rec) + "\n")
+
+    def run_agg(trace_mut=None, missing=None):
+        """全 run が成立する固定入力から、trace の run（(腕, round)）だけを変えて aggregate を流し、標準出力を返す。"""
+        with tempfile.TemporaryDirectory() as root:
+            for a, rec in (("allin", va), ("default", vd), ("b38", vb)):
+                os.makedirs(os.path.join(root, "k"), exist_ok=True)
+                with open(os.path.join(root, "k", "verify-replay-%s.jsonl" % a), "w") as f:
+                    f.write(json.dumps(rec) + "\n")
+            for r in ROUNDS:
+                for a in ARMS:
+                    put(os.path.join(root, "steps", "r%d-%s.jsonl" % (r, a)),
+                        dict(plain[a], step_us_median=base[a] + r, loss_first=2.0))
+                for a in TARMS:
+                    if missing == (a, r):
+                        continue
+                    rec = dict(trace[a], step_us_median=base[a] + r, loss_first=2.0)
+                    if trace_mut and trace_mut[0] == (a, r):
+                        rec = trace_mut[1](rec)
+                    put(os.path.join(root, "trace", "trace-%s-r%d" % (a, r), "example.jsonl"), rec)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                aggregate(root)
+            return buf.getvalue()
+
+    def pair_line(out, name):
+        return [ln for ln in out.splitlines() if ln.startswith(name)][0]
+    ok = run_agg()  # trace に cbg.tsv.gz が無い（trace の質の不成立）だけ。判定は止めない
+    assert "allin が短い" in pair_line(ok, "主 allin−mlx_compile") and "判定不能" not in ok.split("## 4.")[0].split("## 3.")[1]
+    assert "trace-allin r1: cbg.tsv.gz なし" in ok
+    for mut, why in ((lambda x: dict(x, all_finite=False), "all_finite"),
+                     (lambda x: dict(x, replay_applied_steps=39), "replay 適用"),
+                     (lambda x: dict(x, replay_shadows_mismatched=1), "diverged/shadow")):
+        out = run_agg((("allin", 2), mut))
+        assert "判定不能" in pair_line(out, "主 allin−mlx_compile") and "allin: trace r2" in pair_line(out, "主 allin−mlx_compile"), why
+        assert all("判定不能" in pair_line(out, n) for n in ("記録 allin−default", "記録 allin−b38", "記録 allin−eager", "記録 allin−mlx_step"))
+    out = run_agg((("b38", 3), lambda x: dict(x, all_finite=False)))  # b38 の trace だけ。allin−b38 は止め、b38 を含まない主判定は止めない
+    assert "判定不能" in pair_line(out, "記録 allin−b38") and "b38: trace r3" in pair_line(out, "記録 allin−b38")
+    assert "allin が短い" in pair_line(out, "主 allin−mlx_compile") and "判定不能" not in pair_line(out, "記録 allin−default")
+    out = run_agg(missing=("allin", 4))  # trace の run の欠けも hard 条件
+    assert "allin: trace r4 欠け" in pair_line(out, "主 allin−mlx_compile")
     print("self-test ok")
 
 
