@@ -86,9 +86,10 @@ commit するもの: steps/*.jsonl、driver.log、bin-sha256.txt、k/ の summar
 - 機体・日時: Mac mini（Apple M4）、2026-12-18 UTC 03:54Z（lock 取得）〜06:40Z（全体）、取り直しは 06:42Z〜06:44Z。hw-lock（owner claude-5249）を全体で 1 回、取り直しで 1 回取得し、自分の owner のときだけ解放した。ほかの owner はいなかった。
 - 先行確認: allin・default・b38 の `--verify-replay 60`（metal）は 3 本とも rc=0・pass:true（k/）。置き場の使用回数は PROCEDURE 2. の値と一致。
 - hard 条件: aggregate.txt の section 1 は「なし」。loss_first は同じ round の fandhe-ai の 6 run（plain 4・trace 2）で一致（2.1988368）。
-- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した run: 4 件（plain の b38 の round 2・4〔別ジョブの cargo・rustc〕、trace の allin の round 5 を 2 回〔別ジョブの Chrome のヘルパ。3 回目で成立〕）。事前ゲートの発火: 65 回（別ジョブの Chrome のヘルパほか。静まるまで待った。最長は約 40 分）。ps ゲートの STOP の原因はすべて別ジョブで、止めても kill してもいない。
+- 事後ゲート（または rec.sh の内部ゲート）で捨てて取り直した run: 4 件（plain の b38 の round 2・4〔別ジョブの cargo・rustc〕、trace の allin の round 5 を 2 回〔別ジョブの Chrome のヘルパ。3 回目で成立〕）。事前ゲートの発火: 65 回（別ジョブの Chrome のヘルパほか。静まるまで待った。最長は trace の allin の round 5 で 04:56Z〜05:57Z〔3 回の待ち。途中に捨てた 2 回の取り直し〕、trace の b38 の round 5 は 05:59Z〜06:39Z の約 40 分。本文の「最大 40 分」と driver.sh の実際の上限〔1 回の待ちあたり発火 40 回、約 60 分〕に差があった。逸脱として記録する）。ps ゲートの STOP の原因はすべて別ジョブで、止めても kill してもいない。
 - 計測後に aggregate_5249.py で無効と判った trace: 1 本（trace-b38 round 3。有効条件「cb あたりの encoder・GPU 行が 1」の不成立＝GPU 行が割れた cb）。driver.sh `retake 3 trace-b38` で同じ UTC 暦日のうちに取り直し、成立した（元は trace-discarded/ へ。commit しない）。
 - 判定規則・集計は上の本文と計測前のコミットから変えていない（計測後に集計を直していない）。結果と表は docs/perf/train-c3-step-breakdown.md §42。
 - commit の整理（規則の変更ではない）: k/ の verify-replay の jsonl は、集計が読む最終行だけを `.jsonl` に残し、毎 step の行を含む全文は `.full.jsonl.gz`（gzip -n）にした。aggregate.txt は整理の前後で同一。
-- 匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・/Users/ で始まるパス・IPv4 を grep した結果は、上の匿名化規則の文面（/Users/<名前> の 1 か所）を除き 0 件（steps/*.jsonl〔MLX を含む〕・k/*.jsonl・全 .gz〔gzip -dc で中身〕・driver.log・bin-sha256.txt・aggregate.txt を対象）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt・export.err.log・discarded・trace-discarded は commit していない。
+- 計測後に足した記述（規則にはなく、判定に使っていない。aggregate.txt の値からの手計算）: §42.2 の round ごとの対の差、§42.4 の allin の round 1 を除いた gap と残る空きの内訳の和・割合、§42.5 の見積もり。
+- 匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・/Users/ で始まるパス・IPv4 を grep した結果は、匿名化の規則の文面と、この実施記録のこの項の文面（どちらも語としての `/Users/` だけで、実際のパスではない）を除き 0 件（steps/*.jsonl〔MLX を含む〕・k/*.jsonl・全 .gz〔gzip -dc で中身〕・driver.log・bin-sha256.txt・aggregate.txt を対象）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt・export.err.log・discarded・trace-discarded は commit していない。
 - 後片付け: Mac mini の作業ディレクトリ（~/c3-5249・動作確認の ~/c3-5249-shake）を削除し、hw-lock は自分の owner のときだけ解放済み、自分のプロセスは残っていないことを確認した。
