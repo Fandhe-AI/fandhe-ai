@@ -20,6 +20,8 @@
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+use std::time::Duration;
+
 use fandhe_ai_tensor_core::DispatchFailureCell;
 use fandhe_ai_tensor_core::device::BackendError;
 
@@ -117,6 +119,45 @@ pub(crate) fn apply_status_check(token: &DispatchFailureCell, label: &'static st
             "{label}: kernel bounds check failed (invalid input detected on device, e.g. a \
              class target outside [0, C))"
         )));
+    }
+}
+
+/// spin 待ち 1 回（コマンドバッファ 1 個）あたりの既定の予算。
+/// 再生の cb（約 2〜3 ms）より十分長く定常ではフォールバックせず、長い cb では CPU を燃やし続けないための上限。
+/// 成否の判定には使わない（超過は `waitUntilCompleted` への切り替えで、成功を推定しない。設計記録 §2.3）。
+pub(crate) const SPIN_DEFAULT_BUDGET: Duration = Duration::from_millis(20);
+
+/// spin ループが経過時間を見る間隔（反復数）。1 反復ごとの時計の読みで待ちを遅らせないための間引き。
+pub(crate) const SPIN_CLOCK_CHECK_INTERVAL: u32 = 256;
+
+/// [`spin_until`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpinOutcome {
+    /// `is_terminal` が真になった（完了または失敗。区別は呼び出し側の確認が行う）。
+    Terminal,
+    /// 予算を超えた。呼び出し側が従来の待ちへ切り替える（失敗ではない）。
+    BudgetExceeded,
+}
+
+/// `is_terminal` が真になるまで spin する。`check_interval` 反復ごと（最初の反復を含む）に `elapsed` を見て、
+/// `budget` 以上なら [`SpinOutcome::BudgetExceeded`] を返す。終端の判定は常に時計より先に行う。
+pub(crate) fn spin_until(
+    mut is_terminal: impl FnMut() -> bool,
+    mut elapsed: impl FnMut() -> Duration,
+    budget: Duration,
+    check_interval: u32,
+) -> SpinOutcome {
+    let interval = check_interval.max(1);
+    let mut iteration: u32 = 0;
+    loop {
+        if is_terminal() {
+            return SpinOutcome::Terminal;
+        }
+        if iteration.is_multiple_of(interval) && elapsed() >= budget {
+            return SpinOutcome::BudgetExceeded;
+        }
+        iteration = iteration.wrapping_add(1);
+        std::hint::spin_loop();
     }
 }
 
@@ -221,5 +262,106 @@ mod tests {
     #[test]
     fn propagate_failure_on_empty_tokens_is_noop() {
         propagate_failure(&[], "unreachable");
+    }
+
+    #[test]
+    fn spin_returns_terminal_immediately_without_reading_clock() {
+        let mut clock_reads = 0;
+        let out = spin_until(
+            || true,
+            || {
+                clock_reads += 1;
+                Duration::ZERO
+            },
+            Duration::ZERO,
+            SPIN_CLOCK_CHECK_INTERVAL,
+        );
+        assert_eq!(out, SpinOutcome::Terminal);
+        assert_eq!(clock_reads, 0);
+    }
+
+    #[test]
+    fn spin_polls_until_terminal_within_budget() {
+        let mut polls = 0;
+        let out = spin_until(
+            || {
+                polls += 1;
+                polls == 1000
+            },
+            || Duration::ZERO,
+            Duration::from_secs(1),
+            SPIN_CLOCK_CHECK_INTERVAL,
+        );
+        assert_eq!(out, SpinOutcome::Terminal);
+        assert_eq!(polls, 1000);
+    }
+
+    #[test]
+    fn spin_checks_clock_on_first_iteration_so_zero_budget_falls_back_deterministically() {
+        let mut polls = 0;
+        let out = spin_until(
+            || {
+                polls += 1;
+                false
+            },
+            || Duration::ZERO,
+            Duration::ZERO,
+            SPIN_CLOCK_CHECK_INTERVAL,
+        );
+        assert_eq!(out, SpinOutcome::BudgetExceeded);
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn spin_clock_is_read_only_every_interval() {
+        let mut polls = 0u32;
+        let mut clock_reads = 0u32;
+        let out = spin_until(
+            || {
+                polls += 1;
+                false
+            },
+            || {
+                clock_reads += 1;
+                if clock_reads == 3 {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                }
+            },
+            Duration::from_millis(1),
+            4,
+        );
+        assert_eq!(out, SpinOutcome::BudgetExceeded);
+        // 反復 0・4・8 で時計を読み、3 回目に超過する。
+        assert_eq!(clock_reads, 3);
+        assert_eq!(polls, 9);
+    }
+
+    #[test]
+    fn spin_terminal_at_the_same_iteration_as_budget_wins() {
+        let out = spin_until(
+            || true,
+            || Duration::from_secs(10),
+            Duration::ZERO,
+            SPIN_CLOCK_CHECK_INTERVAL,
+        );
+        assert_eq!(out, SpinOutcome::Terminal);
+    }
+
+    #[test]
+    fn spin_zero_interval_is_treated_as_one() {
+        let mut clock_reads = 0u32;
+        let out = spin_until(
+            || false,
+            || {
+                clock_reads += 1;
+                Duration::from_secs(u64::from(clock_reads >= 2))
+            },
+            Duration::from_millis(1),
+            0,
+        );
+        assert_eq!(out, SpinOutcome::BudgetExceeded);
+        assert_eq!(clock_reads, 2);
     }
 }
