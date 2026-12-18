@@ -1,0 +1,213 @@
+diff --git a/crates/autodiff/src/replay/run.rs b/crates/autodiff/src/replay/run.rs
+index 3fc86a83d..e7f8ed5f7 100644
+--- a/crates/autodiff/src/replay/run.rs
++++ b/crates/autodiff/src/replay/run.rs
+@@ -41,6 +41,70 @@ use crate::error::AutodiffError;
+ use crate::eval::{dense_vec_i32, dense_vec_ref};
+ use crate::var::Reduction;
+ 
++/// #5248 診断（Mac の作業コピーだけ）: step 内の区間の境界をホストの時計（`Instant`）で記録する。
++mod stamp5248 {
++    use std::cell::{Cell, RefCell};
++    use std::io::Write;
++    use std::sync::OnceLock;
++    use std::time::Instant;
++    /// 境界の数（S0〜S16）と、積算の列の数（pf_total・pf_fp・fp_match・check_inputs）。
++    pub(super) const N: usize = 17;
++    pub(super) const D: usize = 4;
++    static EPOCH: OnceLock<Instant> = OnceLock::new();
++    thread_local! {
++        static S: Cell<[u64; N]> = const { Cell::new([0; N]) };
++        static A: Cell<[u64; D]> = const { Cell::new([0; D]) };
++        static F: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
++        static C: Cell<u64> = const { Cell::new(0) };
++    }
++    pub(super) fn now() -> u64 {
++        EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
++    }
++    pub(super) fn at(i: usize) {
++        let v = now();
++        S.with(|s| {
++            let mut a = s.get();
++            a[i] = v;
++            s.set(a);
++        });
++    }
++    /// 積算の列 `i` に、`t0`（`now()`）からの経過 ns を足す。
++    pub(super) fn add_since(i: usize, t0: u64) {
++        let d = now().saturating_sub(t0);
++        A.with(|a| {
++            let mut x = a.get();
++            x[i] += d;
++            a.set(x);
++        });
++    }
++    pub(super) fn emit() {
++        let a = S.with(|s| s.get());
++        let d = A.with(|x| x.replace([0; D]));
++        let n = C.with(|c| {
++            let v = c.get();
++            c.set(v + 1);
++            v
++        });
++        F.with(|f| {
++            let mut f = f.borrow_mut();
++            if f.is_none() {
++                if let Ok(p) = std::env::var("C3_5248_STAMPS") {
++                    *f = std::fs::File::create(p).ok();
++                }
++            }
++            if let Some(f) = f.as_mut() {
++                let mut line = n.to_string();
++                for v in a.iter().chain(d.iter()) {
++                    line.push('\t');
++                    line.push_str(&v.to_string());
++                }
++                line.push('\n');
++                let _ = f.write_all(line.as_bytes());
++            }
++        });
++    }
++}
++
+ /// 埋め込み ids を f32 に符号化できる上限（`upload_embedding_ids_checked` と同じ）。
+ const MAX_EXACT_ID: usize = 1 << 24;
+ 
+@@ -1330,6 +1394,7 @@ impl ReplayRunner {
+         self.counters.waits_last_step = 0;
+         self.counters.parts_last_step = 0;
+         self.counters.batches_last_step = 0;
++        stamp5248::at(0);
+         let mut stage = Stage::Pre;
+         match self.run_first(ops, state, input, staged, early_commit, &mut stage) {
+             Ok(Launched::InFlight) => Ok(Launched::InFlight),
+@@ -1401,10 +1466,15 @@ impl ReplayRunner {
+     /// 先読みした入力を検査し、使える形の置き場を作る。デバイス・状態・RNG には触れない。
+     /// 検査に失敗したら `None`（エラーは返さず、その step の入口が同じ検査をやり直して `NotRun` にする）。
+     pub(crate) fn stage_input(&self, input: &StepInput<'_>) -> Option<StagedInput> {
++        let t0 = stamp5248::now();
+         let prepared = self.check_inputs(input).ok()?;
++        let t1 = stamp5248::now();
++        let fp = Fingerprint::of(input);
++        stamp5248::add_since(1, t1);
++        stamp5248::add_since(0, t0);
+         Some(StagedInput {
+             runner: self.serial,
+-            fp: Fingerprint::of(input),
++            fp,
+             prepared,
+         })
+     }
+@@ -1525,15 +1595,19 @@ impl ReplayRunner {
+         stage: &mut Stage,
+     ) -> Result<Launched, AutodiffError> {
+         let prep = self.begin_with(ops, state, input, staged)?;
++        stamp5248::at(1);
+         let pending = state.prepare_adamw(input.lr, input.weight_decay)?;
++        stamp5248::at(2);
+         let gpu = self.mode == NonFiniteMode::Gpu;
+ 
+         // dropout マスクは eager と同じ関数・同じ位置（グローバル RNG の消費順を保つ）で作る。
+         let drop_mask = crate::grad::dropout_mask(&[self.lay.rows, self.lay.hidden], self.lay.p)?;
++        stamp5248::at(3);
+         self.upload_inputs(ops, &prep, &drop_mask)?;
+         if gpu {
+             self.reset_flags(ops)?;
+         }
++        stamp5248::at(4);
+ 
+         *stage = Stage::FirstPart;
+         self.encode_cb1(ops, state, stage)?;
+@@ -1541,22 +1615,28 @@ impl ReplayRunner {
+             self.encode_check_wait1(ops)?;
+         }
+         self.counters.parts_last_step += self.lay.parts_cb1() + usize::from(gpu);
++        stamp5248::at(5);
+         self.wait(ops)?;
++        stamp5248::at(6);
+ 
+         let host = match self.host_phase(ops, state, input, &prep, gpu)? {
+             Ok(h) => h,
+             Err(at) => return Ok(Launched::Done(StepOutcome::Diverged { at })),
+         };
++        stamp5248::at(9);
+         self.encode_backward(ops, state, &prep, &host)?;
+         self.counters.parts_last_step += self.lay.parts_backward();
++        stamp5248::at(10);
+         self.encode_update(ops, state, &pending, stage)?;
+         if gpu {
+             self.encode_check_wait2(ops, state)?;
+         }
+         self.counters.parts_last_step += self.lay.parts_update(&self.post) + usize::from(gpu);
++        stamp5248::at(11);
+         if early_commit {
+             ops.submit_device_work()?;
+         }
++        stamp5248::at(12);
+         // cb2 が読むホスト配列（CSR など）は `finish` まで手放さない。
+         self.inflight = Some(InFlight {
+             _prep: prep,
+@@ -1573,13 +1653,16 @@ impl ReplayRunner {
+         state: &mut ResidentState,
+         fl: InFlight,
+     ) -> Result<StepOutcome, AutodiffError> {
++        stamp5248::at(13);
+         self.wait(ops)?;
++        stamp5248::at(14);
+ 
+         let diverged = if fl.gpu {
+             self.check_after_wait2_gpu(ops, state)?
+         } else {
+             self.check_after_wait2(ops, state)?
+         };
++        stamp5248::at(15);
+         if let Some(at) = diverged {
+             // 予備から戻し、戻しの完了を待つ（このときだけ待ちが 3 回になる）。
+             state.restore_reserve(ops, &self.token)?;
+@@ -1588,6 +1671,8 @@ impl ReplayRunner {
+             return Ok(StepOutcome::Diverged { at });
+         }
+         state.commit_adamw(fl.pending)?;
++        stamp5248::at(16);
++        stamp5248::emit();
+         Ok(StepOutcome::Applied { loss: fl.host.loss })
+     }
+ 
+@@ -1615,13 +1700,19 @@ impl ReplayRunner {
+             return Err(BackendError::DeviceMismatch.into());
+         }
+         if let Some(s) = staged {
+-            if s.runner == self.serial && s.fp.matches(&s.prepared, input) {
++            let t0 = stamp5248::now();
++            let same = s.runner == self.serial && s.fp.matches(&s.prepared, input);
++            stamp5248::add_since(2, t0);
++            if same {
+                 self.counters.staged_hits += 1;
+                 return Ok(s.prepared);
+             }
+             self.counters.staged_mismatches += 1;
+         }
+-        self.check_inputs(input)
++        let t0 = stamp5248::now();
++        let prepared = self.check_inputs(input);
++        stamp5248::add_since(3, t0);
++        prepared
+     }
+ 
+     fn upload_inputs(
+@@ -1940,6 +2031,7 @@ impl ReplayRunner {
+             );
+         }
+         let got = mem.download_many(&reads)?;
++        stamp5248::at(7);
+         if got.len() != reads.len() {
+             return Err(invalid("download_many returned a wrong count"));
+         }
+@@ -1989,6 +2081,7 @@ impl ReplayRunner {
+             return Ok(Err(DivergePoint::HostCe));
+         }
+         let bias_grad = tensor(crate::eval::reduce_bias_grad_rows(&dlogits), &[lay.classes])?;
++        stamp5248::at(8);
+ 
+         // cb2 の前に書く（待ち 1 の後で実行中の仕事はない）。
+         upload(ops, &dlogits, bufs.slot_mut(lay.logits_grad)?, 0)?;
