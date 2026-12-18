@@ -674,6 +674,26 @@ fn auto_picks_a_except_on_metal() {
 }
 
 #[test]
+fn nonfinite_auto_is_gpu_only_on_metal_and_explicit_is_fixed() {
+    use super::nonfinite_switch::NonFiniteChoice::{Auto, Fixed};
+    use super::run::NonFiniteMode::{Gpu, Host};
+    use fandhe_ai_tensor_core::Device;
+    assert_eq!(Auto.resolve(Device::Cpu), Host);
+    assert_eq!(Auto.resolve(Device::Cuda(0)), Host);
+    #[cfg(target_os = "macos")]
+    assert_eq!(Auto.resolve(Device::Metal), Gpu);
+    for d in [Device::Cpu, Device::Cuda(0)] {
+        assert_eq!(Fixed(Host).resolve(d), Host);
+        assert_eq!(Fixed(Gpu).resolve(d), Gpu);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(Fixed(Host).resolve(Device::Metal), Host);
+        assert_eq!(Fixed(Gpu).resolve(Device::Metal), Gpu);
+    }
+}
+
+#[test]
 fn auto_falls_back_to_a_when_b_cannot_lower_the_shape() {
     use super::set::{LoweringChoice, build_plan_with_fallback};
     let fallback = |c: &Cfg, choice, first| {

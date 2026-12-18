@@ -14,8 +14,8 @@ use fandhe_ai_tensor_core::{Device, DispatchFailureCell, Tensor};
 use super::key::StructKey;
 use super::lower::{ReplayPlan, build_plan};
 use super::run::{
-    Launched, PostUpdate, ReplayRunner, ReplayStepError, ShadowOutcome, StagedInput, StepInput,
-    StepOutcome,
+    Launched, NonFiniteMode, PostUpdate, ReplayRunner, ReplayStepError, ShadowOutcome, StagedInput,
+    StepInput, StepOutcome,
 };
 use super::state::{ParamLayout, PlanBuffers, ResidentState};
 use super::{Lowering, OptimizerKey, RecordSpec, UnsupportedReason};
@@ -78,6 +78,8 @@ pub(crate) struct SetCounters {
     pub(crate) shadows_matched: usize,
     pub(crate) shadows_mismatched: usize,
     pub(crate) plans: usize,
+    /// 非有限検査を GPU 側で行う計画の数。
+    pub(crate) nonfinite_gpu_plans: usize,
     /// 計画を使わなかった（または採らなかった）理由ごとの回数。
     pub(crate) fallbacks: Vec<(&'static str, usize)>,
 }
@@ -381,6 +383,11 @@ impl ReplaySet {
     pub(crate) fn counters(&self) -> SetCounters {
         SetCounters {
             plans: self.plans.len(),
+            nonfinite_gpu_plans: self
+                .plans
+                .iter()
+                .filter(|r| r.nonfinite_mode() == NonFiniteMode::Gpu)
+                .count(),
             ..self.counters.clone()
         }
     }

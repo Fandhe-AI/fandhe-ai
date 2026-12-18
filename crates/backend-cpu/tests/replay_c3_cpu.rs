@@ -514,23 +514,27 @@ fn aligned_each_step_matches_eager_without_bias_correction() {
 
 const MODES: [Mode; 3] = [Mode::FreeRun, Mode::PerStepExport, Mode::Aligned];
 
-/// 診断スイッチで検査を GPU 側にしても、部品が未対応の CPU はホスト検査の再生へ戻らず計画を作らない。
-/// スイッチを戻せば既定の経路は変わらず記録できる。
+/// 明示で検査を GPU 側にすると、部品が未対応の CPU はホスト検査の再生へ戻らず計画を作らない。
+/// 未指定（既定）と明示 host は CPU ではホスト検査で記録できる。
 #[test]
 fn gpu_nonfinite_switch_on_cpu_does_not_fall_back_to_the_host_check() {
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
-            fandhe_ai_autodiff::__set_replay_nonfinite_gpu(false);
+            fandhe_ai_autodiff::__reset_replay_nonfinite();
         }
     }
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
     let _restore = Restore;
-    assert!(!fandhe_ai_autodiff::__replay_nonfinite_gpu());
+    fandhe_ai_autodiff::__reset_replay_nonfinite();
+    assert_eq!(fandhe_ai_autodiff::__replay_nonfinite_gpu(), None);
     let ops = CpuBackendOps::new();
     let d = small();
-    let record = |on: bool| {
-        fandhe_ai_autodiff::__set_replay_nonfinite_gpu(on);
+    let record = |explicit: Option<bool>| {
+        match explicit {
+            Some(on) => fandhe_ai_autodiff::__set_replay_nonfinite_gpu(on),
+            None => fandhe_ai_autodiff::__reset_replay_nonfinite(),
+        }
         let mut m = Model {
             params: init_params(&d),
             opt: new_opt(true),
@@ -539,13 +543,17 @@ fn gpu_nonfinite_switch_on_cpu_does_not_fall_back_to_the_host_check() {
         let b = batch(&d, 8, 1000);
         let eo = eager(&mut m, &b, SEED_BASE, Some((&mut tr, &ops)));
         let c = tr.counters();
-        (eo.outcome, c.fallbacks.clone())
+        (eo.outcome, c.fallbacks.clone(), c.nonfinite_gpu_plans)
     };
-    let (on, counters) = record(true);
+    let (on, fallbacks, gpu_plans) = record(Some(true));
     assert_eq!(on, Some(__RecordOutcome::Rejected("replay_setup")));
-    assert!(counters.iter().any(|(k, _)| *k == "replay_setup"));
-    let (off, _) = record(false);
-    assert_eq!(off, Some(__RecordOutcome::Accepted));
+    assert!(fallbacks.iter().any(|(k, _)| *k == "replay_setup"));
+    assert_eq!(gpu_plans, 0);
+    for explicit in [None, Some(false)] {
+        let (out, _, gpu_plans) = record(explicit);
+        assert_eq!(out, Some(__RecordOutcome::Accepted), "{explicit:?}");
+        assert_eq!(gpu_plans, 0, "{explicit:?}: CPU のホスト検査");
+    }
 }
 
 /// CPU では、下ろし方を指定しない入口は A になる（部品数が A の式）。
