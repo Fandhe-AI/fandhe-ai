@@ -1,0 +1,3 @@
+verify-replay-allin rc=0 pass=true
+verify-replay-default rc=0 pass=true
+verify-replay-b38 rc=0 pass=true
