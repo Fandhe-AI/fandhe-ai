@@ -188,7 +188,12 @@ members = [
 # v0.18.0（2026-12）: 0.17.3 公開（2026-12-11）以降の変更を含める lockstep バンプ。facade 経由で
 # 使える `Var::conv1d_relu_masked_max` の追加（#5134）が中心で、Metal の conv 経路の変更などを含む。
 # 破壊的変更はない。変更点の網羅は `docs/migration/0.18.0.md` を正とする。
-version = "0.18.0"
+#
+# v0.18.1（2026-12）: 0.18.0 公開（2026-12-12）後のパッチリリース。融合 Op
+# （`Var::conv1d_relu_masked_max`）と Embedding 逆伝播の Metal カーネルの高速化（#5155・#5156・#5158・
+# #5159・#5162・#5164）が中心で、facade の公開 API の変更・破壊的変更はない。変更点は
+# `docs/migration/0.18.1.md` を正とする。
+version = "0.18.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
