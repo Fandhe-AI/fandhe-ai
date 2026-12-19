@@ -72,3 +72,13 @@ commit するもの: PROCEDURE.txt・split.patch・extra.patch・rec.sh.patch・
 - 重なって隠れる 2 部品は排他時間がほぼ 0 になる（上）。
 - 追加 dispatch は、同じカーネルを単独で流した時間（役ごと・枝ごと）で、同じ dispatch の中で動くときの時間（共存して走る分）とは違う。和 ÷ 全体で差を見る。
 - 測るのは Apple M4・1 台・1 日・5 round。
+
+実施記録（測定後に追記する）:
+- 版: 手順の固定は 88e1a7536。測った版はその git archive（crates/ は main fe9d9511b と同じ）。3 バイナリ・パッチ・集計・ビルド・rec.sh の sha256 は bin-sha256.txt（ビルド時のもの）。
+- 機体・日時: Mac mini（Apple M4）、2026-12-19 UTC。ビルドは 11:16Z〜11:17Z（owner claude-5282-build）。測定は 11:31Z〜12:20Z（owner claude-5282。ほかの owner は測定中にいなかった）。ビルド待ち・lock 待ちは別担当の run が lock を持っていたため約 35 分あった（lock は消さず待った）。
+- 1 回目の駆動（11:17Z〜11:27Z）: verify 4 本は rc=0・pass:true だったが、verify xdiag-cycle の事後ゲートが別ジョブ（他ユーザーの Docker・Chrome）で発火し、driver.sh が事後ゲートの発火を correctness の失敗として扱って止まった。ほかのジョブは止めていない。出力は commit していない。
+- driver.sh の直し（規則は変えていない）: 事後ゲートが発火した verify は捨てて取り直す（最大 3 回。本文の「事後ゲートが発火した run は値を捨てて取り直す」と同じ）。直した driver.sh の sha256 は 7826800762e1e84b0bf41b5271fb7298c786773dcfb412be274dd94da3bf1f18（bin-sha256.txt の driver.sh の値はビルド時の直す前のもの）。直したあと全体を最初から取り直した（2 回目の駆動 11:31Z〜12:20Z。これが記録の値）。
+- 2 回目の駆動: verify 4 本 rc=0・pass:true（verify xdiag は事後ゲートの発火で 1 回取り直した）。trace 15 本はすべて有効（取り直し 0 件）。事前ゲートの発火は 8 回（すべて verify xdiag の前）。分割の有効条件は成立（cb1 +0.11%・cb2 −0.24%）。xdiag の制御は split と 5% 以内（U1 +1.17%・U2 +0.40%）。
+- 判定規則・集計は本文から変えていない。結果は docs/perf/train-c3-step-breakdown.md §46。
+- 匿名化: ユーザー名・ホスト名・ホームディレクトリのパス・IPv4 の grep は 0 件。
+- 後片付け: Mac の作業ディレクトリ（~/work/i5282-w・~/work/i5282-m）を削除し、hw-lock が自分の owner で残っていないことを確かめる。

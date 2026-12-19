@@ -41,12 +41,15 @@ elapsed_check() { [ $(( $(date -u +%s) - START )) -le $MAX_ELAPSED ] || { log "A
 
 # 0. 正しさ（verify 4 本）。xdiag-cycle は追加 dispatch ありのバイナリ（値は変わらない）。
 fail=0
-v() { # 名前 バイナリ 環境
-  local n=$1 bin=$2 e=$3
-  elapsed_check; calm; pre "verify $n"
-  ( ulimit -n 4096; env $e "$bin" --device metal --layer 0 --seq-len 135 --fused-pool public "${FLAGS[@]}" --verify-replay 60 --out "$OUT/k/verify-replay-$n.jsonl" >"$OUT/k/verify-replay-$n.stdout" 2>&1 ); local rc=$?
-  gates "post verify $n" || { log "post gate fired verify $n"; fail=1; }
-  local pass=false; tail -n 1 "$OUT/k/verify-replay-$n.jsonl" | grep -q '"kind":"verify_replay".*"pass":true' && pass=true
+v() { # 名前 バイナリ 環境。事後ゲートが発火したら捨てて取り直す（最大 3 回）。bit 一致の成否は負荷に依らないが、規則どおり取り直す。
+  local n=$1 bin=$2 e=$3 try=0 rc pass
+  while :; do
+    elapsed_check; calm; pre "verify $n"
+    ( ulimit -n 4096; env $e "$bin" --device metal --layer 0 --seq-len 135 --fused-pool public "${FLAGS[@]}" --verify-replay 60 --out "$OUT/k/verify-replay-$n.jsonl" >"$OUT/k/verify-replay-$n.stdout" 2>&1 ); rc=$?
+    pass=false; tail -n 1 "$OUT/k/verify-replay-$n.jsonl" | grep -q '"kind":"verify_replay".*"pass":true' && pass=true
+    if gates "post verify $n"; then break; fi
+    log "post gate fired verify $n try=$try"; try=$((try+1)); [ $try -ge 3 ] && { log "ABORT verify retries $n"; exit 5; }
+  done
   log "verify $n rc=$rc pass=$pass"; { [ $rc -eq 0 ] && [ $pass = true ]; } || fail=1; }
 v base "$B/bin/base/c3_train_breakdown" "X=1"
 v split "$B/bin/split/c3_train_breakdown" "X=1"

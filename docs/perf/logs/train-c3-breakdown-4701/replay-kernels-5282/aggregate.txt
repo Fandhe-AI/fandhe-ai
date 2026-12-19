@@ -1,0 +1,75 @@
+== 0. 正しさ（--verify-replay 60・metal・全部入り spin）
+base pass=True mismatch_elems=0 replayed_steps=59 spin_fallbacks=0
+split pass=True mismatch_elems=0 replayed_steps=59 spin_fallbacks=0
+xdiag pass=True mismatch_elems=0 replayed_steps=59 spin_fallbacks=0
+xdiag（C3_5282_EXTRA=cycle・追加 dispatch あり） pass=True mismatch_elems=0 replayed_steps=59
+
+== 1. run の有効性（trace。計測 80 step・5 round）
+base-r1 有効 step=5406.8 period=5405.5 loss_first=2.1988368
+base-r2 有効 step=5412.8 period=5415.0 loss_first=2.1988368
+base-r3 有効 step=5407.9 period=5406.6 loss_first=2.1988368
+base-r4 有効 step=5415.1 period=5418.0 loss_first=2.1988368
+base-r5 有効 step=5413.4 period=5415.2 loss_first=2.1988368
+split-r1 有効 step=5438.2 period=5439.0 loss_first=2.1988368
+split-r2 有効 step=5431.4 period=5426.5 loss_first=2.1988368
+split-r3 有効 step=5438.2 period=5436.3 loss_first=2.1988368
+split-r4 有効 step=5464.2 period=5457.8 loss_first=2.1988368
+split-r5 有効 step=5428.9 period=5424.3 loss_first=2.1988368
+xdiag-r1 有効 step=8393.8 period=8390.1 loss_first=2.1988368
+xdiag-r2 有効 step=8359.9 period=8343.6 loss_first=2.1988368
+xdiag-r3 有効 step=8345.8 period=8353.3 loss_first=2.1988368
+xdiag-r4 有効 step=8359.6 period=8363.7 loss_first=2.1988368
+xdiag-r5 有効 step=8333.6 period=8336.0 loss_first=2.1988368
+loss_first（全 run）: [2.1988368] → 一致 True
+有効 run 数: base 5／5・split 5／5・xdiag 5／5
+
+== 2. 分割なし（base）の cb の GPU 時間（µs。5 run の中央値（min–max））
+G1（cb1）: 2194.4（2192.4–2194.9）
+G2（cb2）: 2603.7（2601.2–2607.8）
+G = G1 + G2: 4798.1（4795.3–4802.7）
+gap1: 296.2（295.8–299.5）
+gap0: 310.8（310.2–316.7）
+周期 P: 5415.0（5405.5–5418.0）
+step_us_median（trace 下）: 5412.8（5406.8–5415.1）
+
+== 3. 分割あり（split）の部品別（µs。排他時間。5 run の中央値（min–max））
+cb1: 融合順伝播 embed_conv_pool_multi_forward: 排他 2177.5（2173.9–2181.2）／区間の長さ 2177.5（2173.9–2181.2）／U 比 45.4%
+cb1: concat_dropout: 排他 4.5（4.4–4.5）／区間の長さ 4.5（4.4–4.5）／U 比 0.1%
+cb1: logits の GEMM（pad_copy + gemm_nn_auto）: 排他 14.4（14.4–14.7）／区間の長さ 14.4（14.4–14.7）／U 比 0.3%
+cb1: bias の写し（transpose）: 排他 0.0（0.0–0.0）／区間の長さ 88.8（86.9–89.9）／U 比 0.0%
+cb1: 非有限検査 1: 排他 0.0（0.0–0.0）／区間の長さ 3.5（3.4–3.6）／U 比 0.0%
+cb2: linear dX の GEMM: 排他 4.4（4.3–4.4）／区間の長さ 4.4（4.3–4.4）／U 比 0.1%
+cb2: linear dW の GEMM: 排他 5.2（5.2–5.2）／区間の長さ 5.2（5.2–5.2）／U 比 0.1%
+cb2: split_dropout_bwd ×3: 排他 7.0（6.8–7.3）／区間の長さ 7.5（7.3–7.7）／U 比 0.1%
+cb2: 融合逆伝播 conv_pool_multi_backward: 排他 2224.5（2221.5–2229.9）／区間の長さ 2224.5（2221.5–2229.9）／U 比 46.4%
+cb2: embedding_bwd_csr: 排他 308.2（307.5–311.9）／区間の長さ 308.2（307.5–311.9）／U 比 6.4%
+cb2: 予備のコピー（snapshot_reserve）: 排他 0.0（0.0–0.0）／区間の長さ 2058.8（2055.8–2065.2）／U 比 0.0%
+cb2: AdamW（adam_step）: 排他 33.0（32.6–34.0）／区間の長さ 33.0（32.6–34.0）／U 比 0.7%
+cb2: fill_rows: 排他 1.5（1.5–1.5）／区間の長さ 1.5（1.5–1.5）／U 比 0.0%
+cb2: 非有限検査 2: 排他 15.1（15.0–15.2）／区間の長さ 15.1（15.0–15.2）／U 比 0.3%
+U1（cb1 の和）: 2196.9（2192.9–2200.4）
+U2（cb2 の和）: 2597.5（2592.5–2610.5）
+U = U1 + U2: 4791.5（4787.0–4810.9）
+step_us_median（trace 下）: 5438.2（5428.9–5464.2）
+
+== 4. 分割による伸び（分割あり ÷ 分割なし。PROCEDURE.txt の規則 5%）
+cb1: U1 2196.9 ÷ G1 2194.4 = 1.0011（+0.11%）
+cb2: U2 2597.5 ÷ G2 2603.7 = 0.9976（-0.24%）
+合計: U 4794.4 ÷ G 4798.1 = 0.9992（-0.08%）
+step（trace 下）: split 5438.2 ÷ base 5412.8 = 1.0047（+0.47%）
+分割の有効条件（|cb1 の伸び| ≤ 5% かつ |cb2 の伸び| ≤ 5%）: 成立（部品別の値を非分割の内訳として使う）
+部品の差の和（U − G）: cb1 +2.5 µs、cb2 -6.2 µs
+
+== 5. 融合カーネルの中（xdiag。追加 dispatch 4 回。µs）
+制御（追加なし）の U1: xdiag 2222.7 vs split 2196.9（+1.17%）、U2: xdiag 2607.9 vs split 2597.5（+0.40%）
+融合順伝播 全体（追加なしの step の排他時間）: 2194.5（2193.9–2195.9）
+  +b0x4: 1 回あたり 532.4（531.1–533.2）（追加あり 4325.4（4318.9–4327.1） の cb／step 数 min 10）
+  +b1x4: 1 回あたり 744.0（742.5–745.0）（追加あり 5171.4（5165.9–5174.3） の cb／step 数 min 10）
+  +b2x4: 1 回あたり 977.2（975.1–978.7）（追加あり 6103.1（6095.9–6108.8） の cb／step 数 min 10）
+融合逆伝播 全体（追加なしの step の排他時間）: 2222.2（2220.0–2222.6）
+  +dw4: 1 回あたり 818.8（817.7–819.4）（追加あり 5497.5（5491.8–5498.5） の cb／step 数 min 10）
+  +dx4: 1 回あたり 1406.9（1405.4–1413.3）（追加あり 7848.4（7843.8–7875.6） の cb／step 数 min 10）
+  +null4: 1 回あたり 2.5（0.4–4.2）（追加あり 2232.4（2224.1–2236.8） の cb／step 数 min 10）
+枝 3 本の単独の和 2252.4（2251.6–2255.1） ÷ 全体 2194.5（2193.9–2195.9） = 1.026
+dW・db 役 + dX 役の単独の和 2225.9（2223.9–2232.4） ÷ 全体 2222.2（2220.0–2222.6） = 1.002
+空の dispatch 1 回（直列の固定費）: 2.5（0.4–4.2）
