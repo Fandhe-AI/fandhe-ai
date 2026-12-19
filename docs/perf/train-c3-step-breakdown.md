@@ -3101,3 +3101,112 @@ encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step �
 - spin の効果のうち「core を温める」ぶんと「早く気づく」ぶんの切り分けはしていない。G が spin で 36.0 µs 小さい理由、`c*_start` が約 10 µs 減る理由は見ていない。
 - CPU 時間はプロセス全体の値で、分解能 10 ms。spin の電力・発熱・ほかのプロセスとの競合は測っていない。
 - 採否と次の手は決めていない。fandhe-edge-model には書いていない。
+
+## 44. 待ちの変形 A′・G・段階 2 の試作を spin・wait・MLX の step_compile と同じ回で測る（#5270）
+
+§43 の全部入りの再生（段 2a・Metal・下ろし方 B・encode lean・GPU 側の非有限検査・前倒し l2）の待ちに、push しないローカルの試作で 3 つの変形を入れ、main の wait・spin と同じ回の MLX 0.32.2 GPU step_compile と並べた。A′ は予想完了時刻まで sleep してから spin、G は cb を作った直後に `enqueue` する、段階 2 は `MTLSharedEvent` の時点で cb1 の出力を読み、cb の確認は dlogits の upload の前に回す形（設計記録 `docs/metal-replay-wait-spin-design.md` の形 (ii)）。main `c16ef1ad3`・試作 `41a7fb7e5`（ローカルのブランチ `proto/5270-wait-variants`）・Apple M4（Mac mini）・T=135・batch 64・層 0・mask add・`--fused-pool public`・warmup 10・60 step・5 round。**値はすべて試作の診断値で、baseline にしない。** main の crates/・scripts/・公開面・依存・許容誤差は変えていない。
+
+**結論: 3 つの変形のどれも spin より短くならなかった。G は spin と差なし（Δ −3.2 µs・S_pair 28.5 µs）。段階 2 は spin より Δ +26.7 µs 長い（S_pair 7.5 µs。5 round とも +22.1〜+31.9 µs）。A′ は step が 7235.5 µs〔5416.6〜9381.9〕と大きく揺れ、判定は規則どおり「差なし」（S_pair 3965.3 µs が A′ 自身の揺れで決まる）だが、5 round とも spin より長い（+84.7〜+4053.9 µs）。A′ の CPU 時間は spin の 0.41 s から 0.09 s（real に対し 95.3% → 17.0%）に下がった。sleep の起き遅れ（狙った時刻から起きるまで）が 1 回あたり平均 875〜1394 µs あり、余裕 200 µs では吸収できず、cb の完了を寝過ごして GPU の空きが伸びた。段階 2 の一致検査は 3413 step・2,003,431 要素で不一致 0。すべての step で、event は cb の status が Completed になる前に観測され、読み出しも status が終端状態になる前に始まっていた（確認前の読みが実際に起きた step の一致）。** 数字の出典は `docs/perf/logs/train-c3-breakdown-4701/wait-variants-5270/aggregate.txt`。採否・本実装・段階 2 に進むかは所有者が決める。実装の issue は起票していない。
+
+- 条件: Apple M4（Mac mini）・2026-12-19 UTC 03:04Z〜05:39Z（hw-lock〔owner `claude-5270`〕を全体で 1 回取得。ほかの owner はいなかった）。1 round は plain の 8 run（wait・spin・spin_p・aprime・g・stage2・stage2check・mlx_compile。腕の順は固定表で round ごとに替えた）。trace は取っていない。
+- 腕（fandhe-ai は共通の `--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --replay on --replay-lowering b --replay-prefetch l2` の後）: wait・spin は main のバイナリで `--replay-wait wait`・`spin`（§43 の allin_wait・allin_spin と同じ）。spin_p は試作のバイナリで `--replay-wait spin`（試作のスイッチを全部 off にした対照）。aprime・g・stage2・stage2check は試作のバイナリで `--replay-wait sleepspin`・`enqueue`・`stage2`・`stage2check`。A′・G・段階 2 の待ち 2 は main の spin のまま。stage2check は段階 2 に一致検査を足したもので、時間は記録だけ。MLX は `~/mlx-c3/c3_bench.py --device gpu --mode step_compile`（§43 と同じ）。全 run を `/usr/bin/time -l` の下で流した。
+- G の定義: 設計記録にも #5269 までの記録にも G の節は見当たらなかった。そこで issue 本文の「cb の enqueue を先に出しておく変形」を字義どおり、「cb を作った直後（encode の前）に `MTLCommandBuffer::enqueue()` を呼び、commit の位置は変えない」形に定義した。spin・段階 2 と比べる軸を揃えるため、spin に重ねた。
+- A′ の規則: その cb の commit 時刻 + 予想の所要 − 余裕 200 µs − 起き遅れの推定 まで `std::thread::sleep` し、残りを spin で待つ。予想の所要は cb1・cb2 で別に持ち、前回の「commit → 終端状態の検出」とする。寝過ごした回は「commit → 起きた時刻」で頭打ちにする。起き遅れの推定は 1/8 の指数移動平均。この規則は動作確認で 2 回直し（PROCEDURE の「動作確認の結果」）、計測の前に固定した。余裕は 200 µs の 1 点だけを測った。
+- 手順・判定規則・駆動・集計は計測前に `wait-variants-5270/PROCEDURE.txt` へ固定し、先にコミットした（`e9c782a78`。測った後に規則も集計も変えていない）。
+- 正しさ（先行確認）: 7 腕の `--verify-replay 60`（metal。eager と照合）は全部 rc=0・`"pass":true`・`mismatch_elems` 0・再生 59 step・置き場の使用回数 staged 116・hits 58・discarded `{"export":58}`（`k/`）。
+- hard 条件はすべて成立した（`aggregate.txt` の section 1 は「なし」）。条件は §43 と同じ jsonl の条件に、腕ごとの試作の条件を足したもの。
+  - A′: sleeps > 0。
+  - G: enqueued > 0。
+  - 段階 2: signal と event 待ちが毎 step ある・event_waits = 確認前の読み = s2_steps・フォールバック（Error・予算・signal なし）0・event 不着 0・確認前の読みから同期への落ち 0。
+  - 共通: 不変条件 I の違反 0、同じ round の fandhe-ai の 7 run で loss_first が一致、全 run の前後の ps ゲートを通過。
+- ゲート: 事前ゲートが 63 回発火した（別のユーザーのプロセスが 1 core を使い切っていた）。事後ゲートで捨てた run は 4 本（r2 aprime・r2 spin・r3 stage2・r3 wait）で、同じ位置で取り直して成立した。
+
+### 44.1 step 時間（µs。plain。5 round の中央値〔min〜max〕）
+
+| 腕 | step | round（r1〜r5） |
+|---|---|---|
+| wait（main） | 5550.3〔5548.7〜5565.1〕 | 5550.3・5565.1・5548.7・5549.8・5550.3 |
+| spin（main） | 5332.0〔5328.0〜5334.2〕 | 5334.2・5332.0・5331.9・5328.0・5334.2 |
+| spin_p（試作・スイッチ off） | 5341.0〔5328.2〜5357.6〕 | 5341.0・5342.0・5329.8・5357.6・5328.2 |
+| aprime（A′） | 7235.5〔5416.6〜9381.9〕 | 5789.5・8919.9・5416.6・9381.9・7235.5 |
+| g（G） | 5328.8〔5303.0〜5331.5〕 | 5326.1・5303.0・5331.5・5329.6・5328.8 |
+| stage2（段階 2） | 5358.7〔5356.3〜5363.8〕 | 5356.3・5358.1・5363.8・5358.7・5360.3 |
+| stage2check（段階 2 + 一致検査。記録） | 5360.0〔5357.6〜5368.0〕 | 5362.0・5357.8・5360.0・5357.6・5368.0 |
+| MLX GPU step_compile | 5246.9〔5232.4〜5516.7〕 | 5256.0・5236.7・5516.7・5232.4・5246.9 |
+
+### 44.2 判定（Δ = med(左) − med(右)。S_pair は 2 腕の round の範囲の大きい方）
+
+| 対 | Δ（µs） | S_pair（µs） | 判定 | round ごとの差 |
+|---|---|---|---|---|
+| **aprime − spin** | +1903.5（+35.70%） | 3965.3 | 差なし | +455.3・+3587.9・+84.7・+4053.9・+1901.3 |
+| **g − spin** | −3.2（−0.06%） | 28.5 | 差なし | −8.1・−29.0・−0.4・+1.6・−5.4 |
+| **stage2 − spin** | +26.7（+0.50%） | 7.5 | **stage2 が長い** | +22.1・+26.1・+31.9・+30.7・+26.1 |
+| aprime − mlx_compile | +1988.6 | 3965.3 | 差なし | +533.5・+3683.2・−100.1・+4149.5・+1988.6 |
+| g − mlx_compile | +81.9（+1.56%） | 284.4 | 差なし | +70.1・+66.3・−185.2・+97.2・+81.9 |
+| stage2 − mlx_compile | +111.8（+2.13%） | 284.4 | 差なし | +100.3・+121.4・−152.9・+126.3・+113.4 |
+| 記録: spin − wait | −218.3（−3.93%） | 16.4 | spin が短い | −216.1・−233.1・−216.8・−221.8・−216.1 |
+| 記録: spin − mlx_compile | +85.1（+1.62%） | 284.4 | 差なし | +78.2・+95.3・−184.8・+95.6・+87.3 |
+| 記録: wait − mlx_compile | +303.4（+5.78%） | 284.4 | wait が長い | +294.3・+328.4・+32.0・+317.4・+303.4 |
+| 記録: spin_p − spin | +9.0 | 29.4 | 差なし | +6.8・+10.0・−2.1・+29.6・−6.0 |
+| 記録: stage2check − stage2 | +1.3 | 10.4 | 差なし | +5.7・−0.3・−3.8・−1.1・+7.7 |
+
+- MLX の round 3（5516.7 µs）が他の round より約 270 µs 長い。このため MLX との対の S_pair は 284.4 µs になり、round 3 以外では正の差（spin − mlx_compile は +78.2〜+95.6 µs）でも、判定は「差なし」になった（規則どおり。round は除かない）。§43 の判定 2（spin が長い・+120.9 µs）と同じ向き。
+- spin − wait（−218.3 µs）は §43 の −236.9 µs と同じ向き・同じ程度。spin_p は main の spin と差なしで、試作のバイナリはスイッチ off では main の spin と同じとみてよい（記録）。
+- 一致検査の費用（stage2check − stage2）は差なし。
+
+### 44.3 CPU 時間（plain の run。`/usr/bin/time -l` の user + sys。プロセス全体。5 run の中央値〔min〜max〕）
+
+| 腕 | user + sys（s） | (user + sys) ÷ real | ÷ 70 step（µs/step） | 同じ round の − spin（µs/step） |
+|---|---|---|---|---|
+| wait | 0.04〔0.04〜0.05〕 | 0.089 | 571.4 | −5285.7 |
+| spin | 0.41〔0.41〜0.42〕 | 0.953 | 5857.1 | 0 |
+| spin_p | 0.41〔0.41〜0.42〕 | 0.953 | 5857.1 | 0.0〔−142.9〜142.9〕 |
+| aprime | 0.09〔0.06〜0.13〕 | 0.170〔0.136〜0.188〕 | 1285.7 | −4571.4〔−5000.0〜−4000.0〕 |
+| g | 0.41〔0.40〜0.42〕 | 0.953 | 5857.1 | 0.0〔−142.9〜142.9〕 |
+| stage2 | 0.42〔0.41〜0.42〕 | 0.955 | 6000.0 | 0.0〔0.0〜142.9〕 |
+| stage2check | 0.41〔0.41〜0.42〕 | 0.932 | 5857.1 | 0.0〔0.0〜142.9〕 |
+| MLX GPU step_compile（参考） | 0.12〔0.12〜0.17〕 | 0.261 | 1714.3 | — |
+
+- 分解能は 10 ms（約 143 µs/step）。fandhe-ai の腕は上限時間用の perl を挟んで流した（全腕に同じだけ入る）。G と段階 2 の CPU 時間は spin と同じで、どちらも待ちの間 1 core を使う。
+
+### 44.4 A′ の sleep（plain の run ごと。sleep 1 回あたりの平均。`proto5270_counters` から）
+
+| round | sleep 回数 | sleep の平均（µs） | 起き遅れの平均（µs） | 寝過ごし（起きた時点で既に終端状態） | step（µs） |
+|---|---|---|---|---|---|
+| r1 | 138 | 2067.8 | 1020.3 | 45（32.6%） | 5789.5 |
+| r2 | 138 | 2667.9 | 1330.3 | 78（56.5%） | 8919.9 |
+| r3 | 138 | 1726.9 | 875.3 | 23（16.7%） | 5416.6 |
+| r4 | 138 | 2783.9 | 1394.1 | 78（56.5%） | 9381.9 |
+| r5 | 138 | 2267.4 | 1126.9 | 50（36.2%） | 7235.5 |
+
+- 起き遅れと寝過ごしの割合が大きい round ほど step が長い（記述。round は 5 個だけ）。`std::thread::sleep` が狙った時刻から平均 約 0.9〜1.4 ms 遅れて戻り、推定（指数移動平均）で埋めても外れる分が、cb の完了の後に GPU の空きとして残った（推定。trace は取っていない）。
+
+### 44.5 段階 2 の一致検査（event の時点で読んだ値と、確認の後に読み直した値の `to_bits` 比較）
+
+| run | step | 要素 | 不一致 | 読む直前に cb1 が終端状態の前だった step | event を status の Completed より先に観測 |
+|---|---|---|---|---|---|
+| plain の stage2check（5 本） | 345（各 69） | 202,515（各 40,503） | 0 | 345 | 345／345 |
+| 長い検査（warmup 10・3000 step・1 本） | 3009 | 1,766,283 | 0 | 3009 | 3009／3009 |
+| 先行確認の stage2check（`--verify-replay 60`） | 59 | 34,633 | 0 | 59 | 59／59 |
+| **合計** | **3413** | **2,003,431** | **0** | **3413** | **3413／3413** |
+
+- 読むのは、この C3 の cb1 の出力のうち host_phase がホストへ下ろすバッファで、mm 出力・bias・非有限フラグの 1 step 587 要素。下ろし方 B・GPU 検査では pooled は読まない。step 数は warmup と記録の step を含み、各 run の再生の step の数。
+- 検査なしの stage2 でも、すべての step で event は status の Completed より先に届き、読みは cb1 が終端状態になる前に始まった（5 本 × 69 step）。cb の失敗系（Error の cb・signal 不着）は試験していない。
+
+### 44.6 各変形の見込みと、本実装に要る承認事項（見込みは推定で、判定ではない）
+
+| 変形 | この回の結果 | 採る価値の見込み | 本実装に要る承認事項（試作で分かったこと） |
+|---|---|---|---|
+| A′（sleep してから spin） | CPU は spin の約 2 割まで下がるが、step は 5 round とも spin より長く（中央値 +1903.5 µs）、大きく揺れる | **低い**（この形では）。`std::thread::sleep` の起き遅れ（平均 約 1 ms）が cb 1 個の GPU 時間（約 2.2〜2.6 ms）に対して大きすぎる。もっと正確な待ち（短い sleep の繰り返し・`mach_wait_until`・スレッドの時間制約ポリシーなど）なら違う可能性はあるが、試していない | 新しい `unsafe` は 0（`std::thread::sleep` だけ）。ほかの待ちの primitive を使うなら FFI の `unsafe` と、スレッドのスケジューリング方針の変更が要りうる（未調査）。spin と同じく opt-in の CPU・遅延の取引（設計記録 §7 の 2・5） |
+| G（cb の enqueue の先出し） | spin と差なし（−3.2 µs） | **ない**（この形では効果が見えない） | 新しい `unsafe` 0・依存なし（`enqueue` は safe）。enqueue 済みで commit されない cb があると同じ queue の後続が止まるので、cb を作る全経路が必ず commit することを不変条件にする要がある（今の経路は `encode_inner` の 1 か所で、Drop も flush する） |
+| 段階 2（event の時点で読み、確認は upload の前） | 一致検査は全件一致（2,003,431 要素・不一致 0）で、確認前の読みは毎 step 実際に起きた。それでも step は spin より +26.7 µs 長い | **低い**（この構成では）。確認（status の spin）は upload の前に残るので、得られるのは「event の到着 → status の Completed」の差のうち、読み・CE が重なる分だけ。それに対し、cb ごとの signal の encode と確認の手順の費用が上回ったとみられる（推定。signal だけを足した腕・trace は測っていない） | 新しい `unsafe` ブロックは 0。ただし `buffer.rs` の `read_to_vec` の SAFETY 前提（書き込み完了の同期は呼び出し元契約）を「event の観測済み」で満たす形に変える要がある（設計記録 §4.1・§7 の 1。security-auditor の監査）。tensor-core の `BackendOps`・`MemoryOps` への既定実装つきメソッドが 3 個（内部クレート・facade 不変。§7 の 4）。`flush_locked` の不変条件 I を `Result` で返す形へ変える（試作は違反を数えるだけ）。`MetalContext` が event を持っても `Send + Sync` は成り立った（`unsafe impl` の追加なし） |
+
+- 3 つとも、MLX の step_compile との差（spin で +85.1 µs〔記録・差なし〕）を縮める手がかりにはならなかった。§43.6 の候補のうち残るのは cb の個数を減らす方向（段 2b 相当。#5232 の所有者の判断で CE の GPU 化は行わない）で、この回では測っていない。
+
+### 44.7 制約・取り直し・試作の扱い
+
+- 試作はローカルのブランチ `proto/5270-wait-variants`（main `c16ef1ad3` に 3 コミット。push しない・PR にしない）。このディレクトリに試作のパッチは載せず、要約は `PROCEDURE.txt` の「試作の要約」に書いた。試作の diff には、`unsafe` を含む追加行が 0 件だった（`git diff origin/main -- crates | grep '^+.*unsafe'`）。
+- 試作の値で、本実装は違う形になりうる。A′ の予想は 1 規則・余裕は 200 µs の 1 点、G は 1 形だけを測った。段階 2 の効果を signal の費用と読みの重なりに分けていない（trace を取っていない）。
+- 機体は Mac mini（M4）1 台・1 区間・5 round。M5・M4 Max・CUDA・CPU・下ろし方 A は測っていない。CPU 時間はプロセス全体の値で分解能 10 ms。電力・発熱・ほかのプロセスとの競合は測っていない。
+- 取り直し（retake）は無し。事後ゲートで捨てた 4 本は駆動が同じ位置で取り直した（commit していない）。
+- 採否と次の手は決めていない。fandhe-edge-model には書いていない。
