@@ -101,7 +101,8 @@ commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt�
 - 先行確認: 7 腕の `--verify-replay 60` は全部 rc=0・pass:true・mismatch_elems 0（k/）。
 - hard 条件: aggregate.txt の section 1 は「なし」（長い一致検査を含む）。replay_spin_fallbacks は plain・長い検査の全 run で 0。
 - ゲート: 事前ゲートの発火 63 回（別のユーザーのプロセス。driver.log の `gate fired`）、事後ゲートで捨てた run 4 本（r2 aprime・r2 spin・r3 stage2・r3 wait。各 1 回で、取り直しは同じ位置で成立。値は steps/discarded-* で commit していない）。発火の待ちのため、round 2・3 は round 1・4・5 より長い時間に広がった（round の中の順は表のとおり）。
-- 判定規則は本文と計測前のコミットから変えていない。集計の直しもない。
+- 判定規則（閾値・判定式）は本文と計測前のコミットから変えていない。
+- 計測後の集計の修正（aggregate_5270.py。計測前のコミット e9c782a78 の版から 2 点）: (1) 無効な長い一致検査（r0 long）・verify の stage2check の件数を、注記だけ付けて合計へ加えていたのを、無効理由だけ出して合計から除外するようにした。(2) loss_first が欠落・非数値・非有限の run を、除いたまま残りだけで比較していたのを、その腕の hard 条件の不成立にした。同じ生ログ（steps/・k/・driver.log）から再集計した結果は aggregate.txt と一致し、判定は変わらない（hard 条件の不成立は元から「なし」・loss_first は全 run が有限の数値で、長い一致検査・verify も有効だったため）。self-test に両方のケースを足した。
 - 計測後に足した記述（規則にはなく判定に使っていない。aggregate.txt・steps/ の値からの手計算・推定）: §44 の「段階 2 が長い理由の見立て」、stage2 − spin_p・g − spin_p の 2 行（同じ試作のバイナリどうしの対照）、A′ の起き遅れ ÷ sleep の長さ（0.493〜0.507）と sleep の平均が cb の GPU 時間と同程度であることの記述、各変形の見込みと承認事項。
 - 匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・ホームの絶対パス・IPv4 を grep した結果は、匿名化の規則の文面を除き 0 件（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・k/*.gz〔gzip -dc で中身〕・driver.log・bin-sha256.txt・aggregate.txt を対象）。ゲートのログ・stdout・ビルドログ・discarded・動作確認の出力・試作のパッチは commit していない。
 - 後片付け: Mac mini の作業ディレクトリ（~/work/w5270。ビルド 4 本分・動作確認の出力 out-shake1〜3・確認の 1 本 dbg を含む）を削除し、hw-lock は自分の owner のときだけ解放済み、自分のプロセスが残っていないことを確かめた。

@@ -4,6 +4,7 @@
         python3 -I aggregate_5270.py self-test
 標準ライブラリだけを使う。値は丸め前の µs で判定し、表示だけ丸める。"""
 import json
+import math
 import os
 import re
 import statistics as st
@@ -68,6 +69,10 @@ def read_done(path):
 def loss_close(a, b):
     d = abs(a - b)
     return d < 1e-5 or d / max(abs(a), abs(b), 1e-30) < 1e-3
+
+
+def is_loss(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
 def is_count(x):
@@ -244,7 +249,10 @@ def collect(root):
             t = read_time(os.path.join(sd, "r%d-%s.time" % (r, a)))
             if t is not None:
                 cpu[a][r] = t
-        vals = [v for v in losses.values() if isinstance(v, (int, float))]
+        for a in losses:
+            if not is_loss(losses[a]):
+                hard[a].append("r%d %s: loss_first が有限の数値でない（%r）" % (r, a, losses[a]))
+        vals = [v for v in losses.values() if is_loss(v)]
         if vals and not all(loss_close(vals[0], v) for v in vals):
             for a in losses:
                 hard[a].append("r%d loss_first 不一致 %s" % (r, losses))
@@ -364,7 +372,10 @@ def aggregate(root):
     tot = {"chk_steps": 0, "chk_steps_mismatch": 0, "chk_elems": 0, "chk_elems_mismatch": 0,
            "chk_steps_pre_terminal": 0}
 
-    def add_chk(label, p):
+    def add_chk(label, p, bad=None):
+        if bad:
+            w("- %s: 無効（%s）。件数は合計に加えない" % (label, ", ".join(bad)))
+            return
         c = (p or {}).get("proto5270_counters") or {}
         if not c:
             w("- %s: 記録なし" % label)
@@ -378,8 +389,8 @@ def aggregate(root):
     for r in ROUNDS:
         if r in recs["stage2check"]:
             add_chk("r%d stage2check（plain）" % r, recs["stage2check"][r])
-    add_chk("r0 long（stage2check・%d step）%s" % (LONG_STEPS, "" if not lbad else "〔hard 不成立〕"), lp)
-    add_chk("verify stage2check", verify["stage2check"][0])
+    add_chk("r0 long（stage2check・%d step）" % LONG_STEPS, lp, lbad)
+    add_chk("verify stage2check", verify["stage2check"][0], verify["stage2check"][1])
     w("- 合計: steps %d（不一致 %d・読む直前に終端状態の前 %d）・要素 %d（不一致 %d）" % (
         tot["chk_steps"], tot["chk_steps_mismatch"], tot["chk_steps_pre_terminal"], tot["chk_elems"],
         tot["chk_elems_mismatch"]))
@@ -463,6 +474,41 @@ def self_test():
         f.write("\n".join(x for x in log if "r2 stage2 " not in x + " ") + "\n")
     s = aggregate(d)
     assert "r2 stage2: driver.log に done なし" in s, s
+    # loss_first の欠落・非有限は該当腕の hard 不成立（比較から黙って外さない）。
+    for bad_loss in (None, "x", float("nan"), True):
+        p = fa("g", us=5301.0)
+        p["loss_first"] = bad_loss
+        with open(os.path.join(d, "steps", "r1-g.jsonl"), "w") as f:
+            f.write(json.dumps(p) + "\n")
+        s = aggregate(d)
+        assert "r1 g: loss_first が有限の数値でない" in s and "| 判定 | g − spin | — | — | — | 判定不能" in s, s
+    p = fa("g", us=5301.0)
+    del p["loss_first"]
+    with open(os.path.join(d, "steps", "r1-g.jsonl"), "w") as f:
+        f.write(json.dumps(p) + "\n")
+    assert "r1 g: loss_first が有限の数値でない（None）" in aggregate(d)
+    # 長い一致検査・verify の stage2check が無効なら件数を合計に加えない。
+    p = fa("g", us=5301.0)
+    with open(os.path.join(d, "steps", "r1-g.jsonl"), "w") as f:
+        f.write(json.dumps(p) + "\n")
+    with open(os.path.join(d, "driver.log"), "w") as f:
+        f.write("\n".join(log) + "\n")
+    s = aggregate(d)
+    assert "合計: steps 3423（" in s, s
+    lp = fa("stage2check", steps=LONG_STEPS)
+    lp["all_finite"] = False
+    with open(os.path.join(d, "steps", "r0-long.jsonl"), "w") as f:
+        f.write(json.dumps(lp) + "\n")
+    s = aggregate(d)
+    assert "r0 long（stage2check・3000 step）: 無効（all_finite）。件数は合計に加えない" in s, s
+    assert "合計: steps 414（" in s, s
+    v = json.loads(open(os.path.join(d, "k", "verify-replay-stage2check.jsonl")).read())
+    v["mismatch_elems"] = 1
+    with open(os.path.join(d, "k", "verify-replay-stage2check.jsonl"), "w") as f:
+        f.write(json.dumps(v) + "\n")
+    s = aggregate(d)
+    assert "verify stage2check: 無効（mismatch/replayed）。件数は合計に加えない" in s, s
+    assert "合計: steps 345（" in s, s
     # wait に試作のキーがあれば不成立。
     p = fa("wait")
     p["proto5270"] = "x"
