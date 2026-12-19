@@ -71,3 +71,11 @@ commit するもの: steps/*.jsonl、driver.log、bin-sha256.txt、k/ の summar
 - ps ゲートは MLX（python）の run でも各 run の前後で通過した。xctrace の記録は 1 本あたり約 75 秒、plain は約 40 秒（ゲートと待ちを含む）。
 
 実施記録（測定後に追記する）:
+- 版: main の fe9d9511b。バイナリ・駆動・集計・rec.sh・ps ゲート・MLX スクリプトの sha256 は bin-sha256.txt（driver.sh・aggregate_5281.py は計測前のコミット 1bc06cf25 のものと一致。Mac へは git show で取り出したコミット済みの版を送った）。base.bin はパッチなし。MLX は 0.32.2。
+- 機体・日時: Mac mini（Apple M4）、2026-12-19 UTC。ビルド 10:19Z〜10:20Z、動作確認 10:20Z〜10:28Z、本計測 10:42Z〜11:16Z（lock 取得 10:42:16Z。別の担当〔claude-5282〕が持っていたので 10:30Z 台から待ち、解放後に取得）。hw-lock（owner claude-5281）を 3 回取得し、自分の owner のときだけ解放した。最初の lock 取得から 10 時間の上限には達していない。
+- 先行確認: allin_spin の `--verify-replay 60`（metal）は rc=0・pass:true（k/）。
+- hard 条件・有効条件: aggregate.txt の section 1 は「なし」。ゲート: 事前ゲートの発火 0 回、事後ゲートで捨てた run 0 件。計測後に無効と判った run 0 本（取り直し 0）。
+- 判定・解釈の規則は本文と計測前のコミットから変えていない。集計・駆動は計測後に直していない。k/ の verify-replay の jsonl は、集計が読む最終行だけを `.jsonl` に残し、毎 step の行を含む全文は `.full.jsonl.gz`（gzip -n）にした（規則の変更ではない。aggregate.txt は整理の前後で同一）。
+- 計測後に足した記述（規則にはなく、判定に使っていない。aggregate.txt の値からの手計算）: §45.4 の推定（plain の step − trace 下の G）、§45.2 の run ごとの平均の差。結果と表は docs/perf/train-c3-step-breakdown.md §45。
+- 匿名化: ユーザー名・ホスト名・ssh の別名・/Users/・/home/・IPv4 を grep した結果は、匿名化の規則の文面（語としてのパスの接頭辞で、実際のパスではない）を除き 0 件（steps/*.jsonl〔MLX を含む〕・k/・全 .gz〔gzip -dc で中身〕・driver.log・bin-sha256.txt・aggregate.txt・procs.txt を対象）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt は commit していない。
+- 後片付け: Mac mini の作業ディレクトリ（~/work/i5281-w。probe の出力を含む）を削除し、hw-lock は自分の owner のときだけ解放済み、自分のプロセスは残っていないことを確認した。

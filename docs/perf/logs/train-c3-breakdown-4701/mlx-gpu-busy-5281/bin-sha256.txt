@@ -1,0 +1,11 @@
+9555db84aed9671d89b5a68fe264746959ea2d89fb1dbe9e495e3482d65e27c1  base.bin (c3_train_breakdown fe9d9511b, patch なし)
+4480cd9f29a8a9a5e32b954d354fbef75f1afbc15d59713cfa220b21dc4ef678  rec.sh (run_gpu_trace_c3_4972.sh + rec.sh.patch)
+df82e7a35ea9b339befa8a56b0d4b4b65be718e5e1cc781cb038a8f9b12f9f76  rec.sh.patch
+17b864025d9d42e0d2eb45ba4b549003be3e0a7a0c58467e66f38c4975d996fc  aggregate_5281.py
+8d7cd271d897828c88b8613de910e37c4eafb07af440eb826a634ef640f86ca8  driver.sh
+929b0275da1a272d8a445edf36072516ac8bfb540c19d56b7d1b7571bed70008  c3_bench.py (MLX。Mac 上の ~/mlx-c3)
+feac13889a8e86fd5e68504ce1c939d6c5eee57373527d9a113b217eff5b21be  ps_gate_c3_4833.sh (repo)
+031b644cbfbf1c4a3e270338f78013e23067a2863a30fbeeb4192a2b26a743aa  ps_gate_allusers.sh (local)
+mlx 0.32.2
+93929f77b7778da2f55b0828e03ab8925c48790ade8ab58d3506ceb16b3a270d  aggregate_5281.py (full 開始時点)
+7f5f23dd6099604adfa357f0f5fdca441cf5b91d597b94b14770365d61aff5fa  driver.sh (full 開始時点)

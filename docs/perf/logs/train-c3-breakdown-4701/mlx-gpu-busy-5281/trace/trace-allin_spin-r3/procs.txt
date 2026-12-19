@@ -1,0 +1,5 @@
+metal-application-command-buffer-submissions	base.bin	113
+metal-application-encoders-list	base.bin	113
+metal-command-buffer-completed	?	115
+metal-gpu-intervals	WindowServer	12
+metal-gpu-intervals	base.bin	114

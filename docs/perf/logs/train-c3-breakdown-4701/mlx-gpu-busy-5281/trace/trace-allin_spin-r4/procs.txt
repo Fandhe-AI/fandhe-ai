@@ -1,0 +1,4 @@
+metal-application-command-buffer-submissions	base.bin	113
+metal-application-encoders-list	base.bin	113
+metal-command-buffer-completed	?	113
+metal-gpu-intervals	base.bin	113

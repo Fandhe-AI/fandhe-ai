@@ -1,0 +1,5 @@
+metal-application-command-buffer-submissions	python	154
+metal-application-encoders-list	python	153
+metal-command-buffer-completed	?	156
+metal-gpu-intervals	WindowServer	12
+metal-gpu-intervals	python	153
