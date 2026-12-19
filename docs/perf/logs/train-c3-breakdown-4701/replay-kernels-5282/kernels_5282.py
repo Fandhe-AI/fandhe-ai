@@ -347,11 +347,15 @@ def aggregate(out):
     if need["xdiag"]:
         v = vals["xdiag"]
         ux1, ux2 = med([x["u1c"] for x in v]), med([x["u2c"] for x in v])
+        diffs = None
         if need["split"]:
             s = vals["split"]
             us1, us2 = med([x["u1"] for x in s]), med([x["u2"] for x in s])
             print("制御（追加 dispatch のない組だけ）の U1: xdiag %.1f vs split %.1f（%+.2f%%）、U2: xdiag %.1f vs split %.1f（%+.2f%%）" % (
                 ux1, us1, 100 * (ux1 / us1 - 1), ux2, us2, 100 * (ux2 / us2 - 1)))
+            diffs = (ux1 / us1 - 1, ux2 / us2 - 1)
+        note = control_note(diffs)
+        print("制御の有効条件（U1・U2 とも差 5%% 以内）: %s" % (note or "成立"))
         per_run = {}
         for ix, modes, whole in ((IX_FWD, FWD_MODES, "融合順伝播"), (IX_BWD, BWD_MODES, "融合逆伝播")):
             ctl = [x["modes"][(ix, "")][0] for x in v]
@@ -361,18 +365,36 @@ def aggregate(out):
                 nn = [x["modes"][(ix, m)][1] for x in v]
                 per_run[(ix, m)] = t
                 print("  %s: 1 回あたり %s（追加あり %s の cb／step 数 min %d）" % (
-                    m, cell(t), cell([x["modes"][(ix, m)][0] for x in v]), min(nn)))
+                    m, alone_cell([t], note), cell([x["modes"][(ix, m)][0] for x in v]), min(nn)))
         f = [per_run[(IX_FWD, m)] for m in FWD_MODES]
-        fs = [sum(a) for a in zip(*f)]
         fw = [x["modes"][(IX_FWD, "")][0] for x in v]
-        print("枝 3 本の単独の和 %s ÷ 全体 %s = %.3f" % (cell(fs), cell(fw), med(fs) / med(fw)))
+        print_sum("枝 3 本の単独の和", f, fw, note)
         dw, dx = per_run[(IX_BWD, "+dw4")], per_run[(IX_BWD, "+dx4")]
         bw = [x["modes"][(IX_BWD, "")][0] for x in v]
-        both = [a + b for a, b in zip(dw, dx)]
-        print("dW・db 役 + dX 役の単独の和 %s ÷ 全体 %s = %.3f" % (cell(both), cell(bw), med(both) / med(bw)))
-        print("空の dispatch 1 回（直列の固定費）: %s" % cell(per_run[(IX_BWD, "+null4")]))
+        print_sum("dW・db 役 + dX 役の単独の和", [dw, dx], bw, note)
+        print("空の dispatch 1 回（直列の固定費）: %s" % alone_cell([per_run[(IX_BWD, "+null4")]], note))
     else:
         print("不成立（有効 run が足りない）")
+
+
+def print_sum(name, ts, whole, note):
+    c = alone_cell(ts, note)
+    ratio = "判定不能" if c == "判定不能" else "%.3f" % (med([sum(a) for a in zip(*ts)]) / med(whole))
+    print("%s %s ÷ 全体 %s = %s" % (name, c, cell(whole), ratio))
+
+
+def control_note(diffs):
+    """制御と split の差（比 − 1）の判定。不成立・判定不能なら、単独の時間に付ける注記を返す（PROCEDURE.txt 4.）。"""
+    if diffs is None:
+        return "参考（制御を確認できない）"
+    return "" if all(abs(d) <= GATE_LIMIT for d in diffs) else "参考（制御の不一致）"
+
+
+def alone_cell(ts, note):
+    """単独の時間の表示。中央値が 0 以下のものを含めば「判定不能」。ts は系列（run ごとの値）のリストで、和を表示する。"""
+    if any(med(t) <= 0 for t in ts):
+        return "判定不能"
+    return cell([sum(a) for a in zip(*ts)]) + note
 
 
 def self_test():
@@ -390,6 +412,12 @@ def self_test():
     gs, _ = groups(cbs2, ["a", "b"], 1)
     assert gs is not None
     assert base_label("conv_pool_multi_backward+null4") == "conv_pool_multi_backward"
+    assert control_note((0.05, -0.05)) == "" and control_note((0.051, 0.0)) == "参考（制御の不一致）"
+    assert control_note(None) == "参考（制御を確認できない）"
+    assert alone_cell([[1.0, 2.0, 3.0]], "") == cell([1.0, 2.0, 3.0])
+    assert alone_cell([[1.0, 2.0, 3.0]], "参考（制御の不一致）").endswith("参考（制御の不一致）")
+    assert alone_cell([[0.0, 0.0, 1.0]], "") == "判定不能"
+    assert alone_cell([[5.0, 5.0, 5.0], [-1.0, -1.0, 2.0]], "") == "判定不能"
     print("self-test ok")
 
 
