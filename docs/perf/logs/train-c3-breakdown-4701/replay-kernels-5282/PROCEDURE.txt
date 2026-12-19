@@ -1,0 +1,87 @@
+全部入りの再生（段 2a・Metal・下ろし方 B・encode lean・GPU 側の非有限検査・前倒し l2・待ち spin）の 1 step の GPU 時間（cb1・cb2）を、カーネル別に Mac mini で測る手順と有効条件・取り直しの規則（イシュー #5282）。型は ../replay-2a-b-kernels/PROCEDURE.txt（#5221）と ../replay-wait-spin/PROCEDURE.txt（#5269）。計測前に固定してコミットする。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（理由と判定への影響を明記する）だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の §46 に記録する（§45 は別の担当が使う。番号が飛んでよい）。
+値はすべて診断値で、baseline にも目標にもしない。本体の crates/・scripts/・公開面・依存・許容誤差は変えない（計測用のパッチは Mac の作業コピーにだけ当て、同じディレクトリに置く）。削減案の実装・試作はしない。fandhe-edge-model には書かない。
+
+版: main の fe9d9511b（crates/ は #5274〜#5277 の後と同じ。0.18.1 のバンプを含む）に、この手順・パッチ・駆動を足した docs だけのコミット。3 つのバイナリは同じ版から作る。測定の途中で main が進んでも測る版は変えない。
+- base: パッチなし。
+- split: 同じディレクトリの split.patch を crates/autodiff/src/replay/run.rs に当てたもの。cb1・cb2 の部品の間で `ops.submit_device_work()`（待たない commit。公開済みの BackendOps のメソッド）を 12 か所呼び、1 step の cb を 14 個に分ける。待ちの回数・計算・値は変えない。
+- xdiag: split.patch に extra.patch（Metal の融合順伝播・融合逆伝播の起動側とシェーダ）を重ねたもの。環境変数 C3_5282_EXTRA=cycle のとき、融合カーネルの呼び出しごとに（呼び出し番号 % 8 で）次の追加 dispatch を同じ encoder の中へ 4 回足す。env なしなら追加なし（ただしシェーダに buffer 引数が 1 つ増える）。
+  - 融合順伝播（embed_conv_pool_multi_forward）: 番号 1・2・3 で、枝 0・1・2（k=3・5・7）の threadgroup だけの dispatch を 4 回（ラベル接尾 +b0x4・+b1x4・+b2x4）。番号 0・4〜7 は追加なし。
+  - 融合逆伝播（conv_pool_multi_backward）: 番号 4・5・6 で、dW・db 役の threadgroup だけ（+dw4）・dX 役の threadgroup だけ（+dx4）・何もしない空の dispatch（+null4。threadgroup 番号を範囲外にして先頭で return）を 4 回。番号 0〜3・7 は追加なし。
+  - どの追加 dispatch も、本体と同じカーネルを threadgroup 番号の下駄（diag_base）だけずらして呼ぶ。出力は同じ値を書き直すだけ（べき等。dW・dX・pooled・info・bits はどれも「書く」で、足し込まない）なので、結果の値は変わらない。変わらないことは 0. で確かめる。
+  - dX 役の中の枝別（1 スレッドが 3 枝を merge_order で合流する）は grid では分けられない。分けない。
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0・マスク add・--fused-pool public・release。全 fandhe-ai の run で `--replay on --replay-lowering b --replay-prefetch l2 --replay-wait spin`（§43 の allin_spin と同じ。encode lean・GPU 検査は既定）。M5・M4 Max・CUDA・CPU・fill・A・wait は測らない。powermetrics・sudo・caffeinate は使わない。Mac mini の設定は変えない。
+
+hw-lock（~/work/.fandhe-hw-lock。mkdir と owner、trap で解放）: ビルドは build.sh が owner `claude-5282-build` で取って終わったら放す。測定は driver.sh が owner `claude-5282` で 1 回取り、verify と全 trace を連続して測る（作業先 ~/work/i5282-w）。ほかの owner が持っていれば待つ（消さない。10 秒間隔で最大 360 回）。終了時は自分の owner のときだけ解放する。最初の lock 取得から 10 時間を超えたら中断する。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。上限 30 分。pgrep -f は使わない）、前後に ps ゲート 2 本（scripts/bench/framework-compare/ps_gate_c3_4833.sh〔窓 30 秒〕と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。事前ゲートは発火のたびに 60 秒待って再試行し、40 回で中断する。測定中に同じ機体で自分の別コマンドを走らせない。ほかのユーザーのプロセスは止めない。
+
+動作確認（値は使わない・規則の閾値には影響しない）: 手順を固める前に、同じ build.sh・driver.sh（sanity モード）を hw-lock の中で 1 回流した（2026-12-19 UTC。verify 4 本と、各腕の trace 1 本）。確かめたことと、そこから決めた構造だけを使う。
+- verify 4 本（base・split・xdiag・xdiag の追加 dispatch あり）は rc=0・pass:true。trace の各腕は jsonl の hard 条件を満たした。
+- 1 step の cb の並びは 14 個: 融合順伝播 / concat_dropout / pad_copy（logits の GEMM の cb） / transpose（bias の写し） / 非有限検査 1 / GEMM / GEMM / split_dropout_bwd / 融合逆伝播 / embedding_bwd_csr / transpose（予備のコピー） / adam_step / fill_rows / 非有限検査 2。ラベルは cb の先頭の dispatch の名前。
+- 依存のない cb は前の cb と重なって走る: bias の写し（transpose）は融合順伝播と、予備のコピーは融合逆伝播・embedding_bwd_csr と重なり、区間の長さが重なりを含む（予備のコピーで約 2 ms）。そこで値は「それより前の cb の区間の和集合に含まれない長さ」（排他時間）とし、区間の長さ（重なりを含む）も参考に出す。重なって隠れた 2 部品（bias の写し・予備のコピー）の分割なしでの直列の費用は、部品別には分けられない。残差（下の 4.）として書く。
+- jsonl の replay_batches_per_step は分割しても 2（再生の論理上の数）。replay_spin_waits は cb の数に応じて増える（base 180・split 1255）。
+
+0. 正しさ（先行確認。1 本でも不成立なら測らずに止めて所有者に戻す。tolerance は触らない）
+- base・split・xdiag の 3 バイナリの `--verify-replay 60`（metal・上のフラグ）が rc=0 かつ最終行 `kind:"verify_replay"` が `"pass":true`・mismatch_elems 0（k/verify-replay-<base|split|xdiag>.jsonl）。
+- xdiag を C3_5282_EXTRA=cycle で流した `--verify-replay 60` も同じ（k/verify-replay-xdiag-cycle.jsonl。追加 dispatch が値を変えないことの確認）。
+- 各 verify の後に ps ゲートを通す。
+
+1. 測定（trace だけ。Metal System Trace・Thread Activity なし・warmup 10・計測 80 step。rec.sh は run_gpu_trace_c3_4972.sh に rec.sh.patch〔#5269 のものと同じ〕を当てたもの）
+- 腕は base・split・xdiag の 3 つ。5 round。1 round は 3 腕を 1 run ずつ。腕の順は固定表: round 1 base→split→xdiag、2 split→xdiag→base、3 xdiag→base→split、4 xdiag→split→base、5 split→base→xdiag。
+- xdiag の trace は、C3_5282_EXTRA=cycle を渡して実バイナリを exec するだけの薄い wrapper を使う（driver.sh が作る。プロセスは c3_train_breakdown のまま）。
+- 各 run は kernels_5282.py `extract` で cbk.tsv.gz（cb 番号・GPU 区間・ラベル）にし、xml は消す。
+
+2. 集計（kernels_5282.py `aggregate`。python3 -I・標準ライブラリのみ。値は µs。丸め前の値で判定し、表示だけ丸める）
+- step の切り出し: プロセスの cb を cb 番号の昇順に並べ、最後の step の末尾ラベルより後ろの cb を除き、末尾から K 個ずつ 80 組を取る。K は base が 2（融合順伝播・GEMM）、split・xdiag が 14（上の並び）。各組のラベルの並びが一致すること（診断の接尾 +b0x4 などは除いて先頭一致。不一致の run は無効）。
+- base の値（run 内は 80 step の中央値）: G1・G2（cb の GPU 区間の長さ）、G = G1 + G2、gap1（cb1 終了→cb2 開始）、gap0（cb2 終了→次の cb1 開始）、周期（隣り合う組の 1 個目の cb の GPU 開始の差の中央値）。
+- split・xdiag の値: 組ごとに、14 個の cb を cb 番号の順に見て、各 cb の排他時間（その cb の区間のうち、それより前の cb の区間の和集合に含まれない長さ）と区間の長さを求める。run 内は 80 組の中央値。U1 = 部品 1〜5 の排他時間の和（cb1）、U2 = 部品 6〜14 の和（cb2）。
+- xdiag の追加 dispatch: 融合順伝播の cb（部品 1）と融合逆伝播の cb（部品 9）を、ラベルの接尾で分ける。接尾なしの組を「制御」とし、接尾ごとの組との排他時間の差を 4 で割った値を 1 回あたりの単独の時間とする（run 内は組の中央値どうしの差。表は 5 run の中央値と min–max）。
+  - 順伝播の枝 0・1・2 の単独の時間と、その和 ÷ 制御の全体。
+  - 逆伝播の dW・db 役・dX 役の単独の時間と、その和 ÷ 制御の全体（1 より大きいほど、2 つの役が同じ dispatch の中で重なって走っている）。
+  - 空の dispatch 1 回の時間（同じ encoder の中で dispatch を 1 つ足したときの直列の固定費）。
+
+3. run の有効条件（どれかが不成立なら無効。取り直し最大 3 回。取り直しても成立しない腕は「不成立」と書き、推定で埋めない）
+- example.jsonl: all_finite・pad_row_zero・steps=80・replay="on"・replay_applied_steps=80・replay_eager_steps=0・待ち min=max=2・batches min=max=2・diverged 0・影の不一致 0・replay_fallbacks が `{"state_not_imported":1}` だけ・"replay_lowering":"b"・"replay_nonfinite":"gpu"・"replay_prefetch":"l2"・prefetch の hits = staged・discarded {}・"replay_wait":"spin"・replay_spin_fallbacks 0・replay_spin_waits > 0。
+- 80 組のラベルの並びが上と一致。
+- 周期と jsonl の step_us_median の差が 5% 以内。
+- loss_first が全 run（3 腕）で一致（2.1988368。分割・追加 dispatch は値を変えない）。
+- xdiag の各接尾の組が 3 組以上ある。
+- ゲート: 各 run の前後の ps ゲートの通過（事後で発火した run は捨てて取り直す）。
+
+4. 分割の伸びと有効条件（経路間。両方満たすときだけ、split の部品別の排他時間を非分割の cb の内訳として使う）
+- 伸び: cb1 は U1 ÷ G1（base）− 1、cb2 は U2 ÷ G2（base）− 1。合計 U ÷ G − 1、step（trace 下の jsonl の中央値）の split ÷ base − 1 も記録する。
+- 有効条件: |cb1 の伸び| ≤ 5% かつ |cb2 の伸び| ≤ 5%。
+- 不成立のときの書き方（計測前に決める）: 部品別の値を「分割下の参考」と書き、非分割の内訳としては使わない。部品の割合は U に対するものだけを書き、削減案の見込みは「割合 × G」の推定と明記する。
+- 残差（U − G）: 重なって隠れた部品（bias の写し・予備のコピー）の分割なしでの直列の費用と、dispatch の間の隙間・cb ごとの起動の差の和を含む。部品には割り振らない。
+- xdiag の制御（追加なし）の U1・U2 が split の U1・U2 と 5% 以内であること（追加 dispatch の準備だけで時間が変わっていないこと）。不成立なら xdiag の単独の時間は「参考（制御の不一致）」と書く。
+- xdiag の単独の時間が 0 以下の項目は「判定不能」と書く（推定で埋めない）。
+
+5. 削減案の見込みの導き方（記録 §46 で使う。判定ではない）
+- 見込みは、測った排他時間・単独の時間と、コードの読みから出す。「何を変えるか・bit 一致を保てる根拠・見込み・導き方・費用・リスク」を 1 案ずつ書き、見込みは推定と明記する。
+- bit 一致の根拠は、シェーダ冒頭の契約（replay_c3_fused.metal・replay_c3_backward.metal）に 1 案ずつ照らす: K 昇順の MMA 蓄積、n 昇順の binary64 逐次和、o 昇順の fma 連鎖、kw 昇順、merge_order、first-match の argmax。これらの順序に触れる案（結合順の変更・近似・打ち切り）は別枠に列挙するだけにする。
+- 過去に試して不採用・採用済みの案（#5155・#5156・#5158・#5159・#5162・#5164・#5224 の PR 本文と §33〜§44）と重複しない。重複したら「既出」と書いて外す。
+
+6. 中断と取り直し: 事前ゲートが発火したら静まるまで待つ（上限 40 回）。事後ゲートが発火した run は値を捨てて取り直す（同じ run を最大 3 回）。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・10 時間超過は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。推定値・合成値で穴を埋めない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・ホームディレクトリのパス・IPv4 アドレスを伏せ（rec.sh が trace の export を伏せる）、grep で 0 件を確かめる。.trace の原本・未匿名の export・ゲートのログ・ビルドログ・stdout は commit しない。
+commit するもの: PROCEDURE.txt・split.patch・extra.patch・rec.sh.patch・build.sh・driver.sh・kernels_5282.py、測定後に driver.log・bin-sha256.txt・k/ の verify の jsonl・trace/<run>/example.jsonl と cbk.tsv.gz・aggregate.txt。commit しないもの: .trace の原本・xml の export・ビルドログ・ゲートのログ・stdout・record.log・env_info.txt。
+範囲外: dX 役の中の枝別・内訳（計算の読みと推定だけ）、A・wait・CPU、M5/M4 Max/CUDA、層 a・b・d、fill、削減案の試作。
+
+制約（計測前に分かっているもの）:
+- split は cb が 14 個になるため、cb ごとの起動の遅れが増える。部品の排他時間は GPU 区間の長さで、遅れは含まない（遅れは gap・step の比で別に見る）。
+- 重なって隠れる 2 部品は排他時間がほぼ 0 になる（上）。
+- 追加 dispatch は、同じカーネルを単独で流した時間（役ごと・枝ごと）で、同じ dispatch の中で動くときの時間（共存して走る分）とは違う。和 ÷ 全体で差を見る。
+- 測るのは Apple M4・1 台・1 日・5 round。
+
+実施記録（測定後に追記する）:
+- 版: 手順の固定は 88e1a7536。測った版はその git archive（crates/ は main fe9d9511b と同じ）。3 バイナリ・パッチ・集計・ビルド・rec.sh の sha256 は bin-sha256.txt（ビルド時のもの）。
+- 機体・日時: Mac mini（Apple M4）、2026-12-19 UTC。ビルドは 11:16Z〜11:17Z（owner claude-5282-build）。測定は 11:31Z〜12:20Z（owner claude-5282。ほかの owner は測定中にいなかった）。ビルド待ち・lock 待ちは別担当の run が lock を持っていたため約 35 分あった（lock は消さず待った）。
+- 1 回目の駆動（11:17Z〜11:27Z）: verify 4 本は rc=0・pass:true だったが、verify xdiag-cycle の事後ゲートが別ジョブ（他ユーザーの Docker・Chrome）で発火し、driver.sh が事後ゲートの発火を correctness の失敗として扱って止まった。ほかのジョブは止めていない。出力は commit していない。
+- driver.sh の直し（規則は変えていない）: 事後ゲートが発火した verify は捨てて取り直す（最大 3 回。本文の「事後ゲートが発火した run は値を捨てて取り直す」と同じ）。直した driver.sh の sha256 は 7826800762e1e84b0bf41b5271fb7298c786773dcfb412be274dd94da3bf1f18（bin-sha256.txt の driver.sh の値はビルド時の直す前のもの）。直したあと全体を最初から取り直した（2 回目の駆動 11:31Z〜12:20Z。これが記録の値）。
+- 2 回目の駆動: verify 4 本 rc=0・pass:true（verify xdiag は事後ゲートの発火で 1 回取り直した）。trace 15 本はすべて有効（取り直し 0 件）。事前ゲートの発火は 8 回（すべて verify xdiag の前）。分割の有効条件は成立（cb1 +0.11%・cb2 −0.24%）。xdiag の制御は split と 5% 以内（追加 dispatch のない組だけで U1 +0.77%・U2 −0.03%。下の集計の訂正を参照）。
+- 計測後の集計の訂正（判定規則は不変）: xdiag の制御の U1・U2 を、最初は追加 dispatch のある組も含めた 80 組の中央値で split と比べていた（U1 +1.17%・U2 +0.40%）。本文の 4.（制御＝追加なしの組）に合わせ、追加 dispatch のない組だけ（cb1 は順伝播の cb に接尾がない組、cb2 は逆伝播の cb に接尾がない組）で出し直した（U1 +0.77%・U2 −0.03%）。コミット済みの trace/ から再集計し、5% 以内の判定は変わらない。kernels_5282.py と aggregate.txt を差し替えた。
+- 計測後の集計の訂正 2（PR のレビューの指摘。判定規則は不変）: 本文の 4. の「制御が 5% を超えたら参考と書く」「単独の時間が 0 以下なら判定不能と書く」を集計の表示に入れていなかったので、kernels_5282.py に足して aggregate.txt を出し直した。この回の値はどちらにも当たらず、増えたのは「制御の有効条件: 成立」の 1 行だけで、数値は変わらない。
+- 逸脱の記録: 直した driver.sh を測定の前にコミットしていない（2 回目の駆動は転送した版で流した）。測定の間も ssh で進み具合を見ていた。詳細は §46.6。
+- 判定規則・集計は本文から変えていない。結果は docs/perf/train-c3-step-breakdown.md §46。
+- 匿名化: ユーザー名・ホスト名・ホームディレクトリのパス・IPv4 の grep は 0 件。
+- 後片付け: Mac の作業ディレクトリ（~/work/i5282-w・~/work/i5282-m）を削除し、hw-lock が自分の owner で残っていないことを確かめる。

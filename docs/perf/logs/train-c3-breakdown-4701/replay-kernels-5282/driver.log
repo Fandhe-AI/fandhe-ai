@@ -1,0 +1,46 @@
+2026-12-19T11:31:58Z lock acquired mode=full
+2026-12-19T11:33:21Z verify base rc=0 pass=true
+2026-12-19T11:34:43Z verify split rc=0 pass=true
+2026-12-19T11:35:13Z gate fired pre verify xdiag
+2026-12-19T11:36:54Z gate fired pre verify xdiag
+2026-12-19T11:38:34Z gate fired pre verify xdiag
+2026-12-19T11:40:14Z gate fired pre verify xdiag
+2026-12-19T11:41:55Z gate fired pre verify xdiag
+2026-12-19T11:43:35Z gate fired pre verify xdiag
+2026-12-19T11:45:57Z post gate fired verify xdiag try=0
+2026-12-19T11:46:27Z gate fired pre verify xdiag
+2026-12-19T11:48:08Z gate fired pre verify xdiag
+2026-12-19T11:50:30Z verify xdiag rc=0 pass=true
+2026-12-19T11:51:52Z verify xdiag-cycle rc=0 pass=true
+2026-12-19T11:52:33Z start trace base-r1 try=0
+2026-12-19T11:53:46Z done trace base-r1
+2026-12-19T11:54:27Z start trace split-r1 try=0
+2026-12-19T11:55:40Z done trace split-r1
+2026-12-19T11:56:20Z start trace xdiag-r1 try=0
+2026-12-19T11:57:34Z done trace xdiag-r1
+2026-12-19T11:58:14Z start trace split-r2 try=0
+2026-12-19T11:59:28Z done trace split-r2
+2026-12-19T12:00:08Z start trace xdiag-r2 try=0
+2026-12-19T12:01:23Z done trace xdiag-r2
+2026-12-19T12:02:03Z start trace base-r2 try=0
+2026-12-19T12:03:16Z done trace base-r2
+2026-12-19T12:03:56Z start trace xdiag-r3 try=0
+2026-12-19T12:05:10Z done trace xdiag-r3
+2026-12-19T12:05:50Z start trace base-r3 try=0
+2026-12-19T12:07:03Z done trace base-r3
+2026-12-19T12:07:44Z start trace split-r3 try=0
+2026-12-19T12:08:57Z done trace split-r3
+2026-12-19T12:09:38Z start trace xdiag-r4 try=0
+2026-12-19T12:10:51Z done trace xdiag-r4
+2026-12-19T12:11:32Z start trace split-r4 try=0
+2026-12-19T12:12:45Z done trace split-r4
+2026-12-19T12:13:26Z start trace base-r4 try=0
+2026-12-19T12:14:39Z done trace base-r4
+2026-12-19T12:15:19Z start trace split-r5 try=0
+2026-12-19T12:16:33Z done trace split-r5
+2026-12-19T12:17:13Z start trace base-r5 try=0
+2026-12-19T12:18:26Z done trace base-r5
+2026-12-19T12:19:06Z start trace xdiag-r5 try=0
+2026-12-19T12:20:20Z done trace xdiag-r5
+2026-12-19T12:20:20Z ALL DONE
+2026-12-19T12:20:20Z lock released
