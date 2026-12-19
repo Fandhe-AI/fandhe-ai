@@ -1,0 +1,98 @@
+全部入りの再生（段 2a・Metal・下ろし方 B・encode lean・GPU 側の非有限検査・前倒し l2。§42・§43 の allin）の待ちの変形 A′（予想完了時刻まで sleep してから spin）・G（cb の enqueue の先出し）・段階 2（MTLSharedEvent の時点で cb1 の出力を読み、cb の確認は後ろ）を、push しないローカルの試作で作り、main の wait・spin・同じ回の MLX GPU step_compile と並べて Mac mini で測る手順と判定規則（イシュー #5270）。型は ../replay-wait-spin/PROCEDURE.txt（#5269・§43）。計測前に固定してコミットする。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（理由と判定への影響を明記する）だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§44）に記録する。
+値はすべて診断値で、baseline にも目標にも閾値にもしない（試作のコードの値で、本実装の値ではない）。比べるのは、この回に測った腕と、同じ回に測った MLX だけ。過去の節（§42・§43）・設計記録 §1.2 の値は参考に引くだけ。
+本体の crates/・scripts/・公開面・依存・許容誤差は main 向けには変えない。試作はローカルのブランチ proto/5270-wait-variants（push しない・PR にしない）で、このディレクトリには試作のパッチを載せず、要約だけを書く（下の「試作の要約」）。採否・本実装・段階 2 に進むかは所有者が決める（所有者の判断 2026-12-19、#5270 のコメント）。実装の issue は起票しない。fandhe-edge-model には書かない。
+
+版:
+- main: `c16ef1ad3`（#5272〜#5276 を含む。spin の待ちとスイッチ `--replay-wait wait|spin` が入った版）。base.bin はこの版の crates/facade/examples/c3_train_breakdown.rs をパッチなしで build したもの。
+- 試作: `41a7fb7e5`（ローカルのブランチ proto/5270-wait-variants。main `c16ef1ad3` に試作 3 コミット。2・3 コミット目は動作確認で A′ の予想の規則を直したもの。下の「動作確認の結果」）。proto.bin はこの版の同じ example を build したもの。
+- 測定の途中で main が進んでも、測る版は変えない。
+
+試作の要約（コードはこのディレクトリに載せない）:
+- スイッチはどれも既定 off で、off のときは試作の経路（signal の encode・enqueue・commit 時刻の記録・sleep）を通らない（atomic の読みだけが増える）。CLI は `--replay-wait` の値に sleepspin・enqueue・stage2・stage2check を足しただけ（どれも spin の変形として扱い、待ち 2 は main の spin のまま）。
+- A′（`--replay-wait sleepspin`）: backend-metal の spin の待ち（cb 1 個ごと）の前に、予想完了時刻 = その cb の commit 時刻 + 予想の所要 − 余裕 200 µs − 起き遅れの推定 まで `std::thread::sleep` し、残りを main と同じ status の spin で待つ。予想の所要は cb の最初の dispatch のラベル（cb1・cb2 で別）ごとに、寝過ごさなかった前回の「commit → spin が終端状態を見た時刻」。起きた時点で既に終端状態（寝過ごし）だった回は、真の所要が「commit → 起きた時刻」以下と分かるだけなので、予想をその値で頭打ちにする（min を取る）。起き遅れの推定は「起きた時刻 − 狙った時刻」の 1/8 の指数移動平均（全 cb 共通）。最初の 1 回（予想なし）は sleep しない。余裕 200 µs は計測前に固定した（設計記録 §3 の「残りの 100〜300 µs だけ spin」の中ほど。動作確認でも選び直していない）。
+- G（`--replay-wait enqueue`）: cb を作った直後（`commandBuffer()` の直後。encode の前）に `MTLCommandBuffer::enqueue()` を呼び、queue の中の位置を先に確保する。commit の位置・待ち方（spin）は main の spin と同じ。設計記録（docs/metal-replay-wait-spin-design.md）・#5269 までの記録には G の節が見当たらなかったので、issue 本文の「cb の enqueue を先に出しておく変形」を字義どおりこの形に定義した。G を spin に重ねたのは、spin・段階 2 と比べる軸を揃えるため。cb を作る経路は backend-metal の 1 か所（`MetalContext::encode_inner`）だけで、作った cb は必ず flush（commit）されることを grep で確かめた（enqueue 済みで未 commit の cb が残ると後続の cb が完了しないため）。
+- 段階 2（`--replay-wait stage2`）: 設計記録 §2.4・§4 の形 (ii)。context が `MTLSharedEvent` を 1 個持ち、`flush_locked` が endEncoding の後・commit の前に単調増加の値で `encodeSignalEvent_value` する（自動 flush の cb にも積む）。待ち 1 は「commit して、最後の cb の値が `signaledValue` に届くまで spin」（256 反復ごとに status の Error と予算 20 ms を見て、どちらかなら main の spin の待ちと確認へ落ちる。落ちた後に Completed で event が届いていなければ Err）。host_phase は確認前に読む変種（open な batch が無く、event を観測済みで、committed の全 signal が届いているときだけ同期を省き、そうでなければ main の download_many に落ちる）で cb1 の出力を読み、CE・dlogits をホストで計算した後、dlogits・bias 勾配の upload の前に cb1 を確認する（status の spin・確認の尾・失敗トークン）。Diverged の早期 return（2 か所）と非有限フラグの読みの失敗の前にも確認する。待ち 2 は main の spin のまま。待ちの回数のカウンタは 2/step のまま。不変条件 I（未確認の batch があるうちに次の cb を commit しない）は試作では違反の回数を数えるだけ（0 を hard 条件にする）。
+- 一致検査（`--replay-wait stage2check`）: 段階 2 と同じで、確認の直後（upload・cb2 の encode の前）に同じバッファを main の download_many で読み直し、event の時点で読んだ値と全要素を `to_bits` で比べ、step 数・要素数・不一致数を数える。読む直前に cb1 の status がまだ終端状態の前だった step の数も数える（その step では「確認前に読んだ」ことが実際に起きている。終端状態の後に読んだ step の一致は、event の時点の読みの検査にならない）。event を status の Completed より先に観測した回数も数える。
+- 新しい `unsafe` ブロックは 0（`git diff origin/main -- crates | grep '^+.*unsafe'` で 0 件）。段階 2 の確認前の読みは既存の `MetalBuffer::read_to_vec`（buffer.rs の既存の unsafe）を、SAFETY 文の前提（書き込み完了の同期は呼び出し元契約）を「event の観測済み」で満たす形で通る。依存は足していない（objc2-metal =0.3.2 の既定 feature の `newSharedEvent`・`encodeSignalEvent_value`・`signaledValue`・`enqueue` はどれも safe なメソッド）。`MetalContext` が event を持っても `Send + Sync` は成り立った（darwin 向けの cargo check で確認。`unsafe impl` は足していない）。
+- 試作は tensor-core の `BackendOps`・`MemoryOps` に既定実装つきの `#[doc(hidden)]` メソッドを 3 個（`proto_wait_device_event`・`proto_confirm_device_wait`・`proto_download_many_unconfirmed`）、backend-metal・autodiff に `#[doc(hidden)] pub` の切り替えと診断カウンタを足した。facade の公開面は変えていない。
+
+腕（fandhe-ai は共通の `--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --replay on --replay-lowering b --replay-prefetch l2` の後に `--replay-wait <値>`）:
+  1. wait: base.bin・`--replay-wait wait`（main と同じ。§43 の allin_wait と同じ引数）。
+  2. spin: base.bin・`--replay-wait spin`（main と同じ。§43 の allin_spin と同じ引数）。
+  3. spin_p: proto.bin・`--replay-wait spin`（試作のバイナリでスイッチを全部 off にした spin。試作の build がスイッチ off で main の spin と同じかを見る対照。記録だけ）。
+  4. aprime: proto.bin・`--replay-wait sleepspin`（A′）。
+  5. g: proto.bin・`--replay-wait enqueue`（G）。
+  6. stage2: proto.bin・`--replay-wait stage2`（段階 2。一致検査なし。判定はこの腕の時間で行う）。
+  7. stage2check: proto.bin・`--replay-wait stage2check`（段階 2 と一致検査。時間は記録だけ）。
+  8. mlx_compile: ~/mlx-c3/c3_bench.py を ~/mlx-venv/bin/python で `--device gpu --mode step_compile`（§43 と同じ呼び出し。新たに pip install しない）。
+  MLX GPU step（compile なし）とトレース（Metal System Trace）は測らない（この issue の受け入れ条件は step 時間と CPU 使用。GPU の空きの内訳は §43.4 を参照するだけ）。
+
+機体・条件: Apple M4（Mac mini）・T=135・batch 64・層 0・マスク add・--fused-pool public・release。M5・M4 Max・CUDA・CPU・下ろし方 A は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。caffeinate は使わない。
+全体を hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5270`、trap で解放）を 1 回取った連続した区間で測る（作業先 ~/work/w5270）。最初の lock 取得から 10 時間を超えたら中断する（driver.sh の elapsed_check）。中断したときは全体を取り直し、別の区間の run を混ぜない。計測後の取り直し（下の retake）も同じ起点から 10 時間以内に限る。駆動は同じディレクトリの driver.sh（nohup で Mac 上で流し、ssh は監視だけ）。hw-lock をほかの owner が持っていれば待つ（消さない。10 秒間隔で最大 360 回＝約 60 分）。終了時は自分の owner のときだけ解放する。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。10 秒間隔で最大 180 回。pgrep -f は使わない）、前後に ps ゲート 2 本（リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh〔main の版〕と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。事前ゲートは発火のたびに 60 秒待って再試行し、発火 40 回で中断する。fandhe-ai の各 run（先行確認を含む）は perl の alarm で 180 秒の上限を付ける（試作が固まっても hw-lock を持ったまま止まらないため。perl は exec で置き換わるので同じプロセス）。sha256 は bin-sha256.txt。
+
+動作確認（値は使わない・規則に影響しない）: 手順を固める前に、Mac（hw-lock を owner `claude-5270` で取って実施）で、本計測と同じ driver.sh を C3_5270_ROUNDS=1・C3_5270_LONG=300 で流し（build 2 本・先行確認 7 本・長い検査 300 step・1 round）、aggregate_5270.py に通す。結果は下の「動作確認の結果」に書く。
+
+動作確認の結果（2026-12-19 01:36Z〜03:02Z。値は使わない）:
+- 1 回目（試作 `ea3179d9e`）: build 2 本と先行確認 7 本は rc=0・pass:true。A′ は先行確認で sleep 118 回のうち 114 回が寝過ごし（起きた時点で既に終端状態）だった。予想を「寝過ごさなかった前回の所要」だけで更新し、寝過ごしで 50 µs 縮める規則では、起き遅れ（平均 約 1.1〜1.3 ms）を埋められず予想が戻らなかった。長い検査の前の事前ゲートが別のユーザーのプロセス（ブラウザの描画プロセスが 1 core を使い切る）で発火し続けたので、自分の駆動を止めた（lock は trap で解放）。
+- 2 回目（試作 `55a844cbc`。起き遅れの推定を足した）: 先行確認の A′ で寝過ごしが 117／118 回のまま。最初の 1 回の所要（予想なし）が大きいと、寝過ごしの回で予想が更新されないので戻らないと分かった。駆動を止めた。
+- 3 回目（試作 `41a7fb7e5`。寝過ごしの回は予想を「commit → 起きた時刻」で頭打ちにする）: 確認のため lock を取って spin と A′ を 1 本ずつ流し（ゲートなし・値は使わない）、A′ の寝過ごしが 138 回中 17 回に減ったことを見てから、本計測と同じ driver.sh を C3_5270_ROUNDS=1・C3_5270_LONG=300 で流した。事前ゲートの発火（同じ別ユーザーのプロセス）と事後ゲートでの破棄を挟んで 1 round が完走した（発火・破棄は driver.log で 41 行）。
+  - 先行確認 7 本は rc=0・pass:true・mismatch_elems 0。spin・spin_p・A′・G・段階 2 は replay_spin_waits 120・replay_spin_fallbacks 0。A′ は sleeps 118・寝過ごし 63。G は enqueued 1093（先行確認は eager の cb を含む）。段階 2 は event_waits = s2_steps = unconfirmed_reads = 59、event を status の Completed より先に観測 59／59、読む直前に cb1 が終端状態の前 59／59、フォールバック 0。stage2check の一致検査は 59 step・34633 要素で不一致 0。
+  - 長い検査（300 step）は rc=0。309 step・181383 要素で不一致 0、読む直前に終端状態の前 309／309。
+  - 1 round の plain 8 run は 4. の hard 条件を満たした（loss_first の一致を含む）。CPU の `.time` は 8 run とも取れた。A′ は plain で sleeps 138・寝過ごし 45・起き遅れの平均 約 1.1 ms だった（規則は直さない。余裕 200 µs は固定のまま）。
+  - aggregate_5270.py は 1 round の実データで動いた（5 round に満たない腕は「不成立」）。A′ の sleep の平均・起き遅れ・寝過ごし率を節 6 に出す行を足した（判定には使わない）。
+- 3 回の試作の違いは A′ の予想の規則だけで、G・段階 2・一致検査・CLI は同じ。本計測は 3 回目の試作 `41a7fb7e5` で行う。
+
+1. 値の定義
+- step 時間は jsonl の `step_us_median`（計測 60 step の中央値）。MLX も同じ名前のキー。MLX の AdamW は bias 補正なしの式のため、MLX との比は補正の差を含む（§42・§43 と同じ）。
+- CPU 時間: plain の全 run を `/usr/bin/time -l` の下で流し、`real user sys` の行を driver.sh が `steps/r<round>-<腕>.time` へ書く。プロセス全体の値（起動・Metal の準備・warmup 10 step を含む）。fandhe-ai の腕は perl の alarm を挟む（perl の起動の分が全 fandhe-ai の腕に同じだけ入る）。step あたりは (user + sys) ÷ 70。同じ round の 腕 − spin も step あたりで書く。分解能は 10 ms（約 143 µs/step）。MLX は参考。
+- 試作のカウンタ（jsonl の `proto5270_counters`。プロセス全体の累計。warmup と記録の step を含む）: sleeps（A′ が sleep した回数）・sleep_us_total・overshoots（起きたとき既に終端状態）・no_prediction・enqueued（G）・signals・event_waits・event_seen_before_completed（event を status の Completed より先に観測）・event_fallback_*・event_missing_after_complete・unconfirmed_reads・unconfirmed_reads_pre_terminal・unconfirmed_fallbacks・invariant_i_violations・s2_steps・s2_steps_pre_terminal・chk_*（一致検査）。
+
+2. 手順（先行確認 → 長い一致検査 → 1 round = plain 8 run・5 round）
+- 先行確認: 7 腕（wait・spin・spin_p・aprime・g・stage2・stage2check）の `--verify-replay 60`（metal。eager と再生を同じ入力で流して照合する既存のモード。腕のフラグは上と同じ）。rc=0・"pass":true・mismatch_elems 0・replayed_steps 59・置き場の使用回数 staged 116・hits 58・discarded {"export":58}・4. の腕ごとのキーとカウンタ。1 本でも不成立なら計測しない。
+- 長い一致検査（round 0。run 名 long）: stage2check を warmup 10・3000 step で 1 本（一致検査の件数を増やすため。時間は判定にも記録にも使わない）。
+- plain-<腕>: 上の 8 腕。順（固定表。round ごとに替える）:
+  round 1: wait spin spin_p aprime g stage2 stage2check mlx_compile
+  round 2: mlx_compile stage2check stage2 g aprime spin_p spin wait
+  round 3: aprime g stage2 mlx_compile wait spin stage2check spin_p
+  round 4: spin_p stage2check spin wait mlx_compile stage2 g aprime
+  round 5: stage2 mlx_compile g spin wait aprime spin_p stage2check
+  （round 2 は round 1 の逆順。wait が spin より前は round 1・3、後は round 2・4・5。）
+- 集計は aggregate_5270.py `aggregate <out>`（標準ライブラリのみ・`python3 -I`）。値は丸め前の µs で判定し、表示だけ丸める。
+
+3. 判定（plain の step_us_median。round ごとの値の中央値 med と min–max。閾値は置かない）
+- Δ = med(左) − med(右)（負なら左が短い）。S_pair = max(左の round の最大−最小, 右の同じ値)。round は除かない。Δ > S_pair → 「<左> が長い」、Δ < −S_pair → 「<左> が短い」、どちらでもない → 「差なし」、有効な round が 3 未満または hard 条件の不成立 → 「判定不能」。
+- 判定: aprime − spin・g − spin・stage2 − spin（変形の効果）、aprime − mlx_compile・g − mlx_compile・stage2 − mlx_compile。
+- 記録（判定ではない）: spin − wait・spin − mlx_compile・wait − mlx_compile（§43 の再現）・spin_p − spin（試作のバイナリの対照）・aprime − wait・g − wait・stage2 − wait・stage2check − stage2（一致検査の費用）。
+- CPU 時間は腕ごとの中央値〔min〜max〕と、同じ round の 腕 − spin の step あたりの差を記述として書く（判定には使わない）。A′ は「CPU をどれだけ減らし、step 時間をどれだけ戻したか」を両方書く。
+- 段階 2 の一致検査は、plain の stage2check 5 本・長い検査 1 本・先行確認の stage2check 1 本の合計の step 数・要素数・不一致数と、そのうち読む直前に cb1 がまだ終端状態の前だった step の数を書く。不一致が 1 件でもあれば、その事実を結論の先頭に書く（hard 条件にはしない。結果そのもの）。
+
+4. hard 条件・有効条件
+- 全 fandhe-ai の run: §43 と同じ（all_finite・pad_row_zero・steps・replay="on"・replay_applied_steps=steps・replay_eager_steps=0・待ち 2/step・batch 2/step・diverged 0・影の不一致 0・replay_fallbacks が {"state_not_imported":1} だけ・replay_lowering b・replay_encode のキーなし・replay_nonfinite gpu・replay_prefetch l2・staged = hits = warmup + steps − 2・discarded {}）。
+  - wait: replay_wait・replay_spin* のキーなし・試作のキー（proto5270*）なし。
+  - spin・spin_p: replay_wait=spin・replay_spin_waits > 0・replay_spin_fallbacks の記録あり（値は記録。0 でなくても不成立にしない）・試作のキーなし。
+  - aprime: proto5270=sleepspin・sleeps > 0・enqueued = signals = 0・invariant_i_violations 0。
+  - g: proto5270=enqueue・enqueued > 0・sleeps = signals = 0・invariant_i_violations 0。
+  - stage2・stage2check: proto5270 が腕のとおり・signals > 0・event_waits > 0・event_waits = s2_steps・unconfirmed_reads = s2_steps・event_fallback_*（error・budget・nosignal）= 0・event_missing_after_complete 0・unconfirmed_fallbacks 0・invariant_i_violations 0・sleeps = enqueued = 0。stage2check は chk_steps = s2_steps（毎 step 検査した）、stage2 は chk_steps = 0。
+- MLX の run: all_finite=true・n=60・device="gpu"・mode="step_compile"。
+- 前後の ps ゲートの通過: run ごとに driver.log に `done r<round> <run>` の行がある。無ければ不成立。
+- 同じ round の fandhe-ai の 7 run で loss_first が一致（相対 1e-3 未満 または 絶対 1e-5 未満）。
+- 長い一致検査の run の hard 条件の不成立は、一致検査の件数の記録だけから外す（腕の判定には入れない）。
+- CPU 時間: `.time` が無い・壊れている run は CPU の節だけから外す。有効な run が 3 未満の腕は CPU の節で「不成立」。
+- 判定に使う条件の不成立の run・腕は有効性から外し、その腕を含む比較は「判定不能」と書く（推定値・合成値で穴を埋めない）。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（上の上限まで）。事後ゲートが発火した run・上限 180 秒で止まった run は値を捨てて取り直す（同じ run を最大 3 回。捨てた値は steps/discarded-*。commit しない）。計測後に aggregate_5270.py で無効と判った run は、最初の lock 取得から 10 時間以内に driver.sh `<main> <proto> retake <round> <run>` で取り直す（元は discarded へ）。取り直しても成立しない腕は「不成立」と書く。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・10 時間を超える場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。`pgrep -f` の待機ループは使わない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・/Users/<名前>・IPv4 アドレスを伏せ、grep で 0 件を確かめる（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・driver.log・bin-sha256.txt・aggregate.txt）。ps ゲートのログ・stdout・ビルドログは commit しない。
+commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt、k/ の summary・verify-replay の jsonl（最終行だけ。全文は .full.jsonl.gz〔gzip -n〕）、集計の出力（aggregate.txt）。commit しないもの: 試作のパッチ・ビルドログ・ゲートのログ・stdout・discarded・START・ALLDONE・動作確認の出力。差分は 300 KB 未満に収める。
+
+制約（計測前に分かっているもの）:
+- 測るのは Apple M4・1 台・1 区間・5 round。試作のコードの値で、本実装は違う形になりうる。
+- A′ の予想は単純な規則（前回の所要・寝過ごしで縮める）1 通りで、余裕は 200 µs の 1 点だけ。ほかの予想・余裕は測らない。
+- G は「作った直後に enqueue」の 1 形だけ。
+- 段階 2 の一致検査は、この C3 の cb1 の出力（pooled・arg・mm・bias・非有限フラグ）だけ。cb の失敗系（Error の cb・signal 不着）は試験しない（設計記録 §6 の 3 は本実装の試験）。
+- trace は取らないので、変形の効果を完了通知の遅れ・GPU 開始の遅れに分けない。
+- CPU 時間はプロセス全体で 10 ms の分解能。電力・発熱・ほかのプロセスとの競合は測らない。
+
+実施記録（測定後に追記する）:
