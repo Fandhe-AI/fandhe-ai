@@ -76,9 +76,10 @@ commit するもの: steps/*.jsonl、driver.log、bin-sha256.txt、k/ の summar
 - 先行確認: allin_spin の `--verify-replay 60`（metal）は rc=0・pass:true（k/）。
 - hard 条件・有効条件: aggregate.txt の section 1 は「なし」。ゲート: 事前ゲートの発火 0 回、事後ゲートで捨てた run 0 件。計測後に無効と判った run 0 本（取り直し 0）。
 - 判定・解釈の規則は本文と計測前のコミットから変えていない。集計・駆動は計測後に直していない。k/ の verify-replay の jsonl は、集計が読む最終行だけを `.jsonl` に残し、毎 step の行を含む全文は `.full.jsonl.gz`（gzip -n）にした（規則の変更ではない。aggregate.txt は整理の前後で同一）。
-- 計測後に足した記述（規則にはなく、判定に使っていない。aggregate.txt の値からの手計算）: §45.4 の推定 1（plain の step − trace 下の G）・推定 2（trace による P の伸びを G と空きにどう割り振っても ΔG ≥ 約 +274 µs・Δgap ≤ 約 −124 µs）、§45.2 の run ごとの平均の差。
+- 計測後に足した記述（規則にはなく、判定に使っていない。aggregate.txt の値からの手計算）: §45.4 の推定（plain の step − trace 下の G）、§45.2 の run ごとの平均の差。
 - 窓の検査の下限 33: 動作確認で MLX の窓が 36 だったのを見て、36 から 33 に下げてから計測前にコミットした（コミット前の変更。判定の閾値ではなく trace の形の一貫性の確認）。本計測の MLX は round 2・5 の窓が 35 で、36 のままなら無効だった。
 - bin-sha256.txt の driver.sh・aggregate_5281.py は 2 組ある。上の組はビルド時（コミット前の版）、「full 開始時点」の組が本計測で使ったコミット版（1bc06cf25）。
 - 手順の前後: 本計測の前に別の担当（claude-5282）の lock を約 12 分待った。後片付けの削除は、その担当がビルドで lock を持っている間に lock なしで行った（自分のファイルだけ）。本計測中、ssh でログの末尾を読む監視を並行して流した。probe はコミット前の driver.sh で流し、コミット版の full モードは事前には動かしていない（本計測が初回で、完走した）。結果と表は docs/perf/train-c3-step-breakdown.md §45。
 - 匿名化: Mac の実際のユーザー名・ホスト名・コンピュータ名（それぞれ hostname -s・scutil --get ComputerName・id -un の値）、ssh の別名、/Users/・/home/・IPv4 を grep した結果は、匿名化の規則の文面（語としてのパスの接頭辞で、実際のパスではない）を除き 0 件（追加差分と全 .gz の中身を、除外フィルタなしで確かめた）（steps/*.jsonl〔MLX を含む〕・k/・全 .gz〔gzip -dc で中身〕・driver.log・bin-sha256.txt・aggregate.txt・procs.txt を対象）。.trace の原本・xml・ps ゲートのログ・stdout・ビルドログ・rec.log・record.log・env_info.txt は commit していない。
 - 後片付け: Mac mini の作業ディレクトリ（~/work/i5281-w。probe の出力を含む）を削除し、hw-lock は自分の owner のときだけ解放済み、自分のプロセスは残っていないことを確認した。
+- aggregate_5281.py の既知の不備: 先頭に流用元の未使用・重複の定数と、trace の値を判定に使わないとする古い docstring が残っている。判定は PROCEDURE.txt 3. と実装のとおり trace 下の G・gap・P にも行った。計測に使った版のハッシュ（bin-sha256.txt）を保つため、スクリプトは直していない。
