@@ -246,6 +246,11 @@ def analyze_run(run, arm):
     res["u1"] = med([sum(x[0][:N_CB1]) for x in per]) / 1000.0
     res["u2"] = med([sum(x[0][N_CB1:]) for x in per]) / 1000.0
     if arm == "xdiag":
+        # 制御の U1・U2: 追加 dispatch のない組だけ（cb1 は順伝播の cb、cb2 は逆伝播の cb に接尾がない組）。
+        c1 = [x for g, x in zip(gs, per) if "+" not in g[IX_FWD][2]]
+        c2 = [x for g, x in zip(gs, per) if "+" not in g[IX_BWD][2]]
+        res["u1c"] = med([sum(x[0][:N_CB1]) for x in c1]) / 1000.0
+        res["u2c"] = med([sum(x[0][N_CB1:]) for x in c2]) / 1000.0
         sel = {}
         for ix, modes in ((IX_FWD, FWD_MODES), (IX_BWD, BWD_MODES)):
             for m in [""] + modes:
@@ -341,11 +346,11 @@ def aggregate(out):
     print("\n== 5. 融合カーネルの中（xdiag。追加 dispatch %d 回。µs）" % EXTRA_R)
     if need["xdiag"]:
         v = vals["xdiag"]
-        ux1, ux2 = med([x["u1"] for x in v]), med([x["u2"] for x in v])
+        ux1, ux2 = med([x["u1c"] for x in v]), med([x["u2c"] for x in v])
         if need["split"]:
             s = vals["split"]
             us1, us2 = med([x["u1"] for x in s]), med([x["u2"] for x in s])
-            print("制御（追加なし）の U1: xdiag %.1f vs split %.1f（%+.2f%%）、U2: xdiag %.1f vs split %.1f（%+.2f%%）" % (
+            print("制御（追加 dispatch のない組だけ）の U1: xdiag %.1f vs split %.1f（%+.2f%%）、U2: xdiag %.1f vs split %.1f（%+.2f%%）" % (
                 ux1, us1, 100 * (ux1 / us1 - 1), ux2, us2, 100 * (ux2 / us2 - 1)))
         per_run = {}
         for ix, modes, whole in ((IX_FWD, FWD_MODES, "融合順伝播"), (IX_BWD, BWD_MODES, "融合逆伝播")):
