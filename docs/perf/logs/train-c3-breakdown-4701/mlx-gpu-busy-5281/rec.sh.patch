@@ -1,0 +1,45 @@
+--- run_gpu_trace_c3_4972.sh
++++ rec.sh
+@@ -31,7 +31,7 @@
+ [[ -x "$BIN" ]] || { echo "bin not executable" >&2; exit 2; }
+ 
+ DEV=/Applications/Xcode.app/Contents/Developer
+-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++HERE=${C3_SC:?}
+ RUN="$OUT/$LABEL"
+ # RUN は新規ディレクトリとして排他的に作る（既存パス・シンボリックリンクは trap 登録前に拒否し、
+ # 今回作っていないデータを EXIT trap が消さないようにする）。
+@@ -63,6 +63,13 @@
+ 
+ args=(--device metal --layer "$LAYER" --seq-len 135 --steps "$STEPS" --warmup "$WARMUP" --out "$RUN/example.jsonl")
+ [[ "$MODE" == "none" ]] || args+=(--mask-mode "$MODE")
++[[ -z "${C3_FUSED_POOL:-}" ]] || args+=(--fused-pool "$C3_FUSED_POOL")
++[[ -z "${C3_REPLAY:-}" ]] || args+=(--replay "$C3_REPLAY")
++[[ -z "${C3_REPLAY_LOWERING:-}" ]] || args+=(--replay-lowering "$C3_REPLAY_LOWERING")
++[[ -z "${C3_REPLAY_ENCODE:-}" ]] || args+=(--replay-encode "$C3_REPLAY_ENCODE")
++[[ -z "${C3_REPLAY_NONFINITE:-}" ]] || args+=(--replay-nonfinite "$C3_REPLAY_NONFINITE")
++[[ -z "${C3_REPLAY_PREFETCH:-}" ]] || args+=(--replay-prefetch "$C3_REPLAY_PREFETCH")
++[[ -z "${C3_REPLAY_WAIT:-}" ]] || args+=(--replay-wait "$C3_REPLAY_WAIT")
+ 
+ # C3_NO_THREAD_ACTIVITY=1: Thread Activity を足さず（観測負荷の切り分け用）、thread-state も export しない。
+ instr=(--instrument 'Thread Activity')
+@@ -75,8 +82,19 @@
+ # 表名と同じく英数字・- ・_ だけを許す。
+ case "${C3_EXTRA_TABLES:-}" in *[!A-Za-z0-9_\ -]*) echo "bad extra tables" >&2; exit 2 ;; esac
+ tables="$tables ${C3_EXTRA_TABLES:-}"
++# C3_MLX_PY・C3_MLX_SCRIPT・C3_MLX_MODE（step|step_compile）: MLX の c3_bench.py を同じ記録で測る（#5281）。
++# 起動する対象と引数だけを替え（BIN・args は使わない）、対象の stdout（JSON 1 行）を example.jsonl へ受ける。
++if [[ -n "${C3_MLX_PY:-}" ]]; then
++  case "${C3_MLX_MODE:-}" in step|step_compile) ;; *) echo "bad mlx mode" >&2; exit 2 ;; esac
++  [[ -x "$C3_MLX_PY" && -f "${C3_MLX_SCRIPT:?}" ]] || { echo "bad mlx path" >&2; exit 2; }
++  TMPDIR="$XT" DEVELOPER_DIR="$DEV" xcrun xctrace record --template 'Metal System Trace' ${instr[@]+"${instr[@]}"} \
++    --time-limit 120s --output "$TRACE" --target-stdout "$RUN/example.jsonl" \
++    --launch -- "$C3_MLX_PY" "$C3_MLX_SCRIPT" --device gpu --mode "$C3_MLX_MODE" --steps "$STEPS" --warmup "$WARMUP" \
++    >"$RUN/record.log" 2>&1 || true
++else
+ TMPDIR="$XT" DEVELOPER_DIR="$DEV" xcrun xctrace record --template 'Metal System Trace' ${instr[@]+"${instr[@]}"} \
+   --time-limit 120s --output "$TRACE" --launch -- "$BIN" "${args[@]}" >"$RUN/record.log" 2>&1 || true
++fi
+ anon <"$RUN/record.log" >"$RUN/record.log.anon"
+ mv "$RUN/record.log.anon" "$RUN/record.log"
+ 

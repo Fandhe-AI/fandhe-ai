@@ -1,0 +1,47 @@
+2026-12-19T10:19:39Z lock acquired start=2026-12-19T10:19:39Z mode=build
+2026-12-19T10:20:13Z BUILD DONE
+2026-12-19T10:20:13Z lock released
+2026-12-19T10:42:16Z lock acquired start=2026-12-19T10:42:16Z mode=full
+2026-12-19T10:42:18Z verify-replay-allin_spin rc=0 pass=true
+2026-12-19T10:42:58Z start r1 allin_spin try=0
+2026-12-19T10:43:39Z done r1 allin_spin
+2026-12-19T10:44:19Z start r1 mlx_compile try=0
+2026-12-19T10:45:00Z done r1 mlx_compile
+2026-12-19T10:47:11Z start r1 trace-allin_spin try=0
+2026-12-19T10:48:24Z done r1 trace-allin_spin
+2026-12-19T10:49:04Z start r1 trace-mlx_compile try=0
+2026-12-19T10:50:17Z done r1 trace-mlx_compile
+2026-12-19T10:50:57Z start r2 mlx_compile try=0
+2026-12-19T10:51:38Z done r2 mlx_compile
+2026-12-19T10:52:18Z start r2 allin_spin try=0
+2026-12-19T10:52:59Z done r2 allin_spin
+2026-12-19T10:53:39Z start r2 trace-mlx_compile try=0
+2026-12-19T10:54:52Z done r2 trace-mlx_compile
+2026-12-19T10:55:32Z start r2 trace-allin_spin try=0
+2026-12-19T10:56:44Z done r2 trace-allin_spin
+2026-12-19T10:57:25Z start r3 allin_spin try=0
+2026-12-19T10:58:05Z done r3 allin_spin
+2026-12-19T10:58:46Z start r3 mlx_compile try=0
+2026-12-19T10:59:27Z done r3 mlx_compile
+2026-12-19T11:00:07Z start r3 trace-allin_spin try=0
+2026-12-19T11:01:19Z done r3 trace-allin_spin
+2026-12-19T11:02:00Z start r3 trace-mlx_compile try=0
+2026-12-19T11:03:12Z done r3 trace-mlx_compile
+2026-12-19T11:03:52Z start r4 mlx_compile try=0
+2026-12-19T11:04:33Z done r4 mlx_compile
+2026-12-19T11:05:13Z start r4 allin_spin try=0
+2026-12-19T11:05:54Z done r4 allin_spin
+2026-12-19T11:06:34Z start r4 trace-mlx_compile try=0
+2026-12-19T11:07:47Z done r4 trace-mlx_compile
+2026-12-19T11:08:27Z start r4 trace-allin_spin try=0
+2026-12-19T11:09:40Z done r4 trace-allin_spin
+2026-12-19T11:10:20Z start r5 allin_spin try=0
+2026-12-19T11:11:01Z done r5 allin_spin
+2026-12-19T11:11:41Z start r5 mlx_compile try=0
+2026-12-19T11:12:22Z done r5 mlx_compile
+2026-12-19T11:13:02Z start r5 trace-allin_spin try=0
+2026-12-19T11:14:15Z done r5 trace-allin_spin
+2026-12-19T11:14:55Z start r5 trace-mlx_compile try=0
+2026-12-19T11:16:08Z done r5 trace-mlx_compile
+2026-12-19T11:16:08Z ALL DONE
+2026-12-19T11:16:08Z lock released
