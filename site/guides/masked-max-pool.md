@@ -94,3 +94,7 @@ let z = x.conv1d_relu_masked_max(&w, Some(&b), 1, Some(&mask))?; // [N, O]
 release ビルド、60 step の中央値を 5 回測った中央値（2026-12-12）。出典は
 [`train-c3-step-breakdown.md`](https://github.com/Fandhe-AI/fandhe-ai/blob/main/docs/perf/train-c3-step-breakdown.md)
 §30 です。モデルの形や詰め物の割合が違えば、短くなる幅も変わります。
+
+0.18.1 では Metal の計算を速くしました。上の表とは別の回に同じ条件で測ると、Apple M4・Metal の
+`conv1d_relu_masked_max` は 0.18.0 の 16.16 ms に対して 11.18 ms です（0.18.1 と同じ高速化を入れた
+開発版での値。出典は同じ記録の §34）。同じ機材では、CPU のほうが Metal より速いことは変わりません。

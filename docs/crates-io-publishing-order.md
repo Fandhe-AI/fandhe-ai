@@ -845,6 +845,20 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > コミット `be9a4ffd6` を指し、2026-12-12 に push 済み（タグ object `49c150c9b`）。framework-compare の
 > ピン `fandhe-ai =0.17.1` は本公開では変えていない。
 
+> **追補（2026-12-19・v0.18.1 公開完了）**: `.github/workflows/release.yml`
+> （`crate: all`・`version: 0.18.1`・`mode: publish`・`expected_sha` `fe9d9511b32e0b3768ec07913e115156f172eb04`。
+> run 50471963929。事前の dry-run は run 50470263216〈成功〉。公開 ref は main の
+> `fe9d9511b`＝#5279 のマージ）により、公開対象 9 クレート（`fandhe-ai-tensor-core`・
+> `fandhe-ai-autodiff`・`fandhe-ai-backend-cpu`・`fandhe-ai-backend-cuda`・`fandhe-ai-backend-metal`・
+> `fandhe-ai-backend-rocm`・`fandhe-ai-onnx-interop`・`fandhe-ai-hf-hub`・`fandhe-ai`）の
+> **v0.18.1 の公開を完了した**（9 クレートとも sparse index で `0.18.1`・`yanked=false` を確認済み）。
+> 認証は crates.io の Trusted Publishing（`auth: oidc`）。公開版の確認として、`fandhe-ai = "=0.18.1"` と
+> `fandhe-ai-hf-hub = "=0.18.1"` だけを依存に持つ crate で `site/guides/masked-max-pool.md` の例を動かし、
+> `conv1d_relu_masked_max` の出力と勾配が通常の合成と bit 一致することを確かめた（Linux x86_64・CPU。
+> 公開版の Metal は動かしていない）。リリースタグ `v0.18.1` は注釈付きタグでコミット `fe9d9511b` を指し、
+> 2026-12-19 に push 済み（タグ object `fe333fc3b`）。framework-compare のピン `fandhe-ai =0.17.1` は
+> 本公開では変えていない。
+
 > **追補（2026-12-07・v0.16.0 のタグの後付け）**: v0.16.0 は 2026-12-01 に旧
 > `crates.io release (all crates)` ワークフローの run 46588440699（head `bf0cf3dcf`）で 9 クレートとも
 > 公開済みだったが、リリースタグを付けていなかった。§11 の手順 4 に合わせ、注釈付きタグ `v0.16.0` を
@@ -1367,6 +1381,13 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2026-12-19（v0.18.1 公開完了）: `release.yml`（`crate: all`・`version: 0.18.1`・`mode: publish`・
+  `expected_sha` `fe9d9511b32e0b3768ec07913e115156f172eb04`〈#5279 のマージ〉。run 50471963929。事前の
+  dry-run は run 50470263216〈成功〉）で公開対象 9 クレートの v0.18.1 の公開を完了した（9 クレートとも
+  sparse index で `0.18.1`・`yanked=false` を確認済み）。認証は Trusted Publishing（`auth: oidc`）。注釈付きタグ
+  `v0.18.1` は `fe9d9511b`（タグ object `fe333fc3b`）。§10 の追補に記録した。framework-compare のピン
+  `=0.17.1` は変えていない。
+
 - 2026-12-19（v0.18.1 パッチリリース・バンプ）: 公開対象 9 クレートを lockstep で
   0.18.0 → 0.18.1 に上げた（所有者の指示 2026-12-19）。目的は、v0.18.0 以降の Metal の性能改善
   （`Var::conv1d_relu_masked_max` と Embedding の逆伝播。#5155・#5156・#5158・#5159・#5162・#5164）を
@@ -1376,7 +1397,8 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   メンバー 5 件の版だけ）、テスト fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。
   外部依存の版・checksum・source の変更はない。framework-compare のピン `=0.17.1` は変えていない
   （承認なし）。記録と再生（段 2a）は非公開・既定 OFF のまま含まれ、公開 API からは使えない。移行ノート
-  `docs/migration/0.18.1.md` を新設した。publish と注釈付きタグ `v0.18.1` は未実施。
+  `docs/migration/0.18.1.md` を新設した。publish と注釈付きタグ `v0.18.1` は未実施。（追補: 2026-12-19 に
+  `release.yml` run 50471963929 で公開し、注釈付きタグ `v0.18.1` を `fe9d9511b` に付けた。上の「v0.18.1 公開完了」の項）
 
 - 2026-12-12（v0.18.0 公開完了）: `release.yml`（`crate: all`・`version: 0.18.0`・`mode: publish`・
   `expected_sha` `be9a4ffd6b1ca3f875e51f923e3252d2b7b3e572`〈#5143 のマージ〉。run 48978216162。事前の
