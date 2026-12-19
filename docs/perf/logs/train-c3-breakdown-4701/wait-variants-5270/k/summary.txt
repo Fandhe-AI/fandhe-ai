@@ -1,0 +1,7 @@
+verify-replay-wait rc=0 pass=true
+verify-replay-spin rc=0 pass=true
+verify-replay-spin_p rc=0 pass=true
+verify-replay-aprime rc=0 pass=true
+verify-replay-g rc=0 pass=true
+verify-replay-stage2 rc=0 pass=true
+verify-replay-stage2check rc=0 pass=true

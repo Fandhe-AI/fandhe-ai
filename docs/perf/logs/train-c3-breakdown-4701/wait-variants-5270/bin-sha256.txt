@@ -1,0 +1,8 @@
+93033eabc8e2d805c480964e91de67d96ed4df75e7c3c1bfbac234c01d987272  base.bin (c3_train_breakdown c16ef1ad3, main のまま)
+45e49cc3689cf593f01bf2e06f8d7a9699fde66b47fbbdb88fa7776fc0b1ec61  proto.bin (c3_train_breakdown 41a7fb7e5, 試作。push しない)
+3f602d997213e28ad71e90d0af244fbb2886ead15f0ee24b1a4761af6318a893  aggregate_5270.py
+a1942655b48e54ee378cbbb665ca4df72fede11c786f22ff4c37a7d359887c5f  driver.sh
+929b0275da1a272d8a445edf36072516ac8bfb540c19d56b7d1b7571bed70008  c3_bench.py (MLX。Mac 上の ~/mlx-c3)
+feac13889a8e86fd5e68504ce1c939d6c5eee57373527d9a113b217eff5b21be  ps_gate_c3_4833.sh (repo)
+031b644cbfbf1c4a3e270338f78013e23067a2863a30fbeeb4192a2b26a743aa  ps_gate_allusers.sh (local)
+mlx 0.32.2
