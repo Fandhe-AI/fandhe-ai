@@ -3216,6 +3216,82 @@ encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step �
 - 取り直し（retake）は無し。事後ゲートで捨てた 4 本は駆動が同じ位置で取り直した（commit していない）。
 - 採否と次の手は決めていない。fandhe-edge-model には書いていない。
 
+## 45. MLX step_compile の GPU 稼働・空きを trace で測り、再生 spin と並べる（#5281）
+
+§43 で残った差（spin が MLX GPU step_compile より +120.9 µs 長い）が GPU 稼働と空きのどちらにあるかを分けるため、MLX 0.32.2 の GPU step_compile と全部入りの再生の spin（§43 の allin_spin）を、同じ回・同じ機体・同じ Metal System Trace で測って並べた。main `fe9d9511b`（`crates/` の `.rs` と `scripts/bench` は §43 の版 `0bff5f4f4` から変わらず、`Cargo.toml`・README の版数だけが 0.18.1）・Apple M4（Mac mini）・T=135・batch 64・層 0・mask add・`--fused-pool public`・warmup 10・5 round。コード（crates/・scripts/・公開面・依存・許容誤差）と MLX のスクリプトは変えていない。値はすべて診断値で baseline にしない。
+
+**結論: この回の plain でも spin は MLX step_compile より長い（Δ +96.7 µs・mlx_compile 比 +1.85%・S_pair 28.6 µs の約 3.4 倍・5 round とも +88.9〜+114.1 µs）。規則（PROCEDURE の 3.）どおりの分解は「両方にある」で、向きが逆だった。trace 下の GPU 稼働 G は spin が MLX より +379.5 µs 大きく（spin 4809.0・MLX 4429.5 µs。S = 104.2 の約 3.6 倍・5 round とも +297〜+398 µs）、GPU の空き gap は spin が MLX より −394.6 µs 小さい（spin 616.0・MLX 1010.7 µs。S = 55.5 の約 7.1 倍・5 round とも −353〜−406 µs）。ただし trace 下の周期 P の差（ΔP）は −69.0 µs（差なし。符号が plain と逆）で plain の差を再現せず（残差 +165.7 µs）、規則の整合の確認は「説明しきれない（分けられない分が大きい）」だった。MLX は trace で step が +5.0%（spin は +2.0%）伸びるが、その伸びが G と空きのどちらに載ったかは分けられない。plain での稼働・空きの差の量と符号は、この回の記録からは確定しない。このため、残る +96.7 µs は「空きにある」とも「稼働にある」とも言い切れない。** 数字の出典は `docs/perf/logs/train-c3-breakdown-4701/mlx-gpu-busy-5281/aggregate.txt`。採否と次の手は決めない（所有者が決める）。
+
+- 条件: Apple M4（Mac mini）・2026-12-19 UTC 10:42Z〜11:16Z（hw-lock〔owner `claude-5281`〕を本計測で 1 回取得。ビルド・動作確認でも各 1 回取得して解放した）・5 round。1 round は plain の 2 run（allin_spin・mlx_compile）と trace の 2 run（同じ 2 腕）。腕の順は round 1・3・5 が allin_spin → mlx_compile、2・4 が逆（plain・trace とも）。trace は warmup 10・計測 40 step・Thread Activity なし。
+- 腕のフラグ: allin_spin は `--replay on --replay-lowering b --replay-prefetch l2 --replay-wait spin`（共通の `--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public` の後）。MLX は `~/mlx-c3/c3_bench.py --device gpu --mode step_compile`（§43 と同じ呼び出し）。trace では MLX も `xctrace record --launch` で同じ記録（stdout を `--target-stdout` で受ける。`rec.sh.patch` に分岐を足した）。
+- 手順・区間の定義・判定と解釈の規則・有効条件は計測前に `mlx-gpu-busy-5281/PROCEDURE.txt` へ固定し、先にコミットした（`1bc06cf25`。測った後に規則を変えていない。集計・駆動の sha256 は `bin-sha256.txt`〔full 開始時点の行〕とコミット済みの版が一致）。バイナリ（base.bin）は main `fe9d9511b` を git archive で Mac へ展開して `--locked` でビルドしたもの（sha256 は `bin-sha256.txt`）。固定の前に、同じ駆動の probe（plain と trace を 1 本ずつ）で MLX の trace の形を確かめ、値は使っていない。
+- 区間の定義（両腕で同じ。PROCEDURE.txt 1.）: trace の run の末尾 40 step を、1 step = cb k 個の窓に区切る（k は spin 2・MLX 3。MLX の cb にラベルは無く、step の境界は trace から直接は分からない）。窓 i の P = 次の窓の先頭 cb の GPU 開始 − 窓 i の先頭 cb の GPU 開始、G = GPU 行の長さの和、gap = P − G（39 窓）。k = 3 は probe で見た形と、窓の検査（P と位置ごとの GPU 時間が中央値から外れない窓が 39 のうち 33 以上）で確かめた。G・gap・P・cb 数は窓の位相に依らないが、窓内の「位置」はどの cb が step の先頭かを確定しないので参考にとどめた。
+- hard 条件・有効条件はすべて成立した（`aggregate.txt` の section 1 は「なし」）: 先行確認（allin_spin の `--verify-replay 60`〔metal〕rc=0・pass:true）、fandhe-ai の jsonl の条件（§43 と同じ。`replay_spin_waits` は plain 140・trace 100、`replay_spin_fallbacks` は 10 run とも 0）、MLX の device=gpu・mode=step_compile・n・all_finite、全 run の前後の ps ゲートの通過、同じ round の fandhe-ai の plain・trace で loss_first が一致、trace の有効条件（P と jsonl の差 5% 以内〔−0.25〜+0.88%〕・窓の検査・GPU 区間の重なりなし・spin の末尾 80 cb のラベルが cb1・cb2 の交互）。
+
+### 45.1 step 時間（µs。plain。5 round の中央値、括弧は min–max）
+
+| 腕 | step | round（r1〜r5） |
+|---|---|---|
+| allin_spin | 5328.5（5325.8〜5334.7） | 5325.8・5326.3・5331.2・5328.5・5334.7 |
+| MLX GPU step_compile | 5231.8（5217.1〜5245.8） | 5235.2・5228.9・5217.1・5231.8・5245.8 |
+
+### 45.2 判定（Δ = med(spin) − med(mlx_compile)。正なら spin が大きい。S は 2 腕の round の範囲の大きい方で、round は除かない）
+
+| 量 | Δ（µs） | S（µs） | \|Δ\|/S | 判定 | round ごとの Δ（r1〜r5） |
+|---|---|---|---|---|---|
+| plain の step 時間 | **+96.7**（mlx_compile 比 +1.85%・比 1.018） | 28.6 | 3.38 | spin が大きい | +90.6・+97.4・+114.1・+96.7・+88.9 |
+| trace 下 G（GPU 稼働） | **+379.5** | 104.2 | 3.64 | spin が大きい | +371.2・+376.0・+397.6・+387.0・+297.1 |
+| trace 下 gap（空き） | **−394.6** | 55.5 | 7.11 | spin が小さい | −394.6・−406.3・−353.3・−400.4・−356.2 |
+| trace 下 P（周期） | −69.0 | 167.7 | 0.41 | 差なし | −69.0・−67.0・+44.4・−50.2・−134.1 |
+
+- 判定の語は PROCEDURE の 3.。S の「2 腕の round の範囲」は run の中央値の範囲で、MLX の P（5390.3〜5558.1 µs）の範囲が大きいため ΔP の S が大きい。
+- 恒等式 P = G + gap は run ごとの窓の中央値では成り立たず、中央値の中央値の ΔG + Δgap（−15.2 µs）と ΔP（−69.0 µs）の差（−53.8 µs）は中央値を取ったことによる。run ごとの平均で見ると G は spin 4844.8・MLX 4492.3、gap は spin 634.8・MLX 994.2、P は spin 5479.2・MLX 5491.2 µs で、ΔG +352.5・Δgap −359.4・ΔP −12.0 µs（向きは同じで、MLX の外れ step が平均を引き上げる）。
+- 整合の確認（PROCEDURE の 3.）: trace 下の ΔP（−69.0）は plain の Δ（+96.7）と符号が違い、残差（plain − trace。分けられない分）は +165.7 µs で |plain Δ| の半分を超える。規則どおり「trace の分解は plain の差を説明しきれない」と書く。
+- 参考（別の回の値。この回の判定には使っていない）: §43 の trace の spin の G は 4800.4 µs・gap 613.6 µs・P 5414.0 µs で、この回の spin（4809.0・616.0・5433.8 µs）と同程度。
+
+### 45.3 trace の内訳（Metal System Trace。各 5 run の中央値〔min〜max〕。µs。パッチなし・warmup 10・計測 40 step の末尾 40 step・39 窓）
+
+| 区間 | allin_spin | MLX step_compile | spin − MLX |
+|---|---|---|---|
+| cb 数 / step | 2 | 3 | −1 |
+| GPU 稼働 G（GPU 行の長さの和） | 4809.0（4799.2〜4817.7） | 4429.5（4411.4〜4515.5） | **+379.5** |
+| 空き gap = P − G | 616.0（612.0〜620.9） | 1010.7（971.7〜1027.2） | **−394.6** |
+| 周期 P | 5433.8（5424.0〜5437.7） | 5502.8（5390.3〜5558.1） | −69.0 |
+| encoder 時間の和 | 74.5（73.1〜75.9） | 262.0（251.1〜279.2） | −187.5 |
+| trace 下の step（jsonl の step_us_median）÷ plain − 1 | +2.0%（+1.6〜+2.2） | +5.0%（+3.4〜+5.5） | |
+| P と trace 下の jsonl の差 | +0.01%（−0.10〜+0.09） | +0.11%（−0.25〜+0.88） | |
+
+- 位置ごと（窓内の位置。run の末尾から数えた順で、MLX の step の先頭 cb がどれかは trace から確定しない。spin は cb1・cb2 の順をラベルで確認済み。最後の位置の後の空きは次 step の先頭 cb まで）:
+
+| 腕 | 位置 0 の cb の GPU 時間 → その後の空き | 位置 1 | 位置 2 |
+|---|---|---|---|
+| allin_spin | 2195.1 → 299.6 | 2610.8 → 314.0 | |
+| MLX step_compile | 1702.6 → 0.5 | 1063.4 → 478.6 | 1650.6 → 537.0 |
+
+- MLX の cb は 1 step 3 個で、うち 1 つの境界は空きが約 0.5 µs（cb が先行して投入されている。5 µs 未満の窓の割合は 5 run とも 1.00）。残る 2 つの境界の空きは 478.6・537.0 µs。そのどちらが step の間のホスト処理にあたるかは、step の先頭 cb が分からないので確定しない。spin の空きは 299.6・314.0 µs（§43 の gap1・gap0 と同程度）。
+- MLX の run は P が中央値の ±10% に入る窓が 39 のうち 35〜39（r2・r5 が 35）で、数 step だけ形が崩れる。spin は 37〜39。GPU 行が割れた cb は spin の round 2 で 4 個・round 3 で 1 個、MLX は 0 個（G は行の長さの和なので影響しない。割れ目の空きは gap に入る）。
+- encoder 時間の和は MLX が spin の約 3.5 倍（262.0 対 74.5 µs）だが、MLX は cb を先行して投入するので、encoder の時間と GPU の空きは対応しない（記述だけ）。
+- 自プロセス以外の GPU 区間（WindowServer の 12 行ほど）は数えていない。trace 下の他プロセスの GPU 利用は除去できない。
+
+### 45.4 差の分解と解釈（見込みは推定で、判定ではない）
+
+- 規則どおりの分解（trace 下）: 差は GPU 稼働（spin が +379.5 µs 大きい）と空き（spin が −394.6 µs 小さい）の両方にあり、符号が逆で打ち消し合う。ΔP に占める割合は、ΔP が小さい（−69.0 µs）ため意味を持たない（稼働 −550%・空き +572%）。
+- 推定（規則の外・計測後に足した手計算。判定に使っていない）: trace が G を変えないと仮定し、plain の step 時間から trace 下の G を引いて「plain の空き」とみなすと、spin 5328.5 − 4809.0 = 519.5 µs、MLX 5231.8 − 4429.5 = 802.3 µs で、差は −282.8 µs。これと ΔG（+379.5 µs）の和は plain の Δ（+96.7 µs）になる（定義による）。この仮定は測っていない。
+- 読み方: trace 下では、spin の GPU 稼働は MLX より多く、空きは MLX より少ない。plain でも同じ向き・同じ量かは、trace の伸びの載り方が分からないので確定しない。空きを縮める候補（§43.6。段階 2・cb 1 個化）は、数値の上では spin の空きを plain の差（96.7 µs）以上縮めれば MLX に並ぶが、並ぶかどうかは MLX 側の空きと trace の観測負荷の分け方に依存し、この回では確定しない。採否・提案はこの記録では行わない。
+- 稼働の差の中身（どのカーネルが MLX より長いか）は測っていない。MLX の cb 3 個と spin の cb 2 個は、カーネルの構成が違うので、cb 単位の対応は付けていない。
+
+### 45.5 取り直し・中断・ゲート・制約・未解明
+
+- 事前ゲートの発火 0 回、事後ゲートで捨てた run 0 件、計測後に無効と判った run 0 本。取り直し（retake）・中断なし。集計の規則・スクリプトは計測後に直していない。
+- 計測後に足した記述（PROCEDURE.txt の規則にはなく、判定に使っていない）: 45.2 の run ごとの平均の値、45.4 の推定、45.3 の位置ごとの表の整理。
+- 窓の検査の下限（39 窓のうち 33）は、動作確認（値は使っていない）で MLX の窓が 36 ちょうどだったのを見て、36 から 33 に下げてから計測前に固定した（コミット前の変更）。本計測の MLX は round 2・5 の窓が 35 で、36 のままなら無効だった。この下限は trace の形が一貫しているかの確認で、判定の閾値ではない。
+- 手順の前後: 本計測の前に別の担当（#5282）の hw-lock を約 12 分待った。動作確認は `probe` モード（コミット前の版）で流し、コミット版の `full` モード（先行確認・round の繰り返し）は事前には動かしていない（本計測が初回で、問題なく完走した）。後片付け（自分の作業ディレクトリの削除）は #5282 がビルドで lock を持っている間に lock なしで行った（`find -delete` で自分のファイルだけ）。本計測中の ssh は、ログの末尾を読むだけの監視を並行して流した。
+- 機体は Mac mini（M4）1 台・1 区間・5 round。M5・M4 Max・CUDA・CPU・下ろし方 A・allin_wait・MLX step（compile なし）は測っていない。spin の CPU 時間は測っていない。
+- trace の観測負荷は腕ごとに違い（step が spin +2.0%・MLX +5.0%）、MLX の伸びがどこ（G か空きか）に載ったかは分けていない。そのため trace 下の ΔP は plain の差を再現せず、残差 +165.7 µs は分けられなかった。
+- MLX の step の先頭 cb・cb ごとのカーネル構成・cb 境界の空きの内訳（ホスト処理・完了通知・GPU 開始の遅れ）は測っていない（cb が先行して投入され、spin の §43 の分解は当てはまらない）。
+- MLX の AdamW は bias 補正なしで、step の範囲も fandhe-ai と完全には同じでない（§42・§43 と同じ前提。補正なしの対照は行っていない）。G が腕ごとにどれだけ違うか（GPU の周波数・電力・熱）は測っていない。
+- 採否と次の手は決めていない。fandhe-edge-model には書いていない。
+
 ## 46. 全部入りの再生（Metal・B・spin）の GPU 時間のカーネル別の内訳と、減らせる候補（#5282）
 
 §43.4 の全部入りの再生（段 2a・Metal・下ろし方 B・encode lean・GPU 側の非有限検査・前倒し l2・spin）の GPU 稼働 約 4.8 ms（cb1 2194.9・cb2 2607.1 µs）を、カーネル別に分けた。融合順伝播・融合逆伝播の中は、同じカーネルを threadgroup の範囲違いで追加 dispatch して、枝別・役別に分けた。そのうえで、結果を bit 一致のまま減らせる案と見込みを洗い出した。値はすべて診断値で baseline にしない。本体の `crates/`・公開面・依存・許容誤差は変えていない。削減案の実装・試作はしていない。
