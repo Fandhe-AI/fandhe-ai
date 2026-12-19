@@ -1367,6 +1367,17 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2026-12-19（v0.18.1 パッチリリース・バンプ）: 公開対象 9 クレートを lockstep で
+  0.18.0 → 0.18.1 に上げた（所有者の指示 2026-12-19）。目的は、v0.18.0 以降の Metal の性能改善
+  （`Var::conv1d_relu_masked_max` と Embedding の逆伝播。#5155・#5156・#5158・#5159・#5162・#5164）を
+  公開版へ届けること。facade の公開 API の追加・破壊的変更はないため版は 0.18.1。変えたもの: ルート
+  `Cargo.toml` の `workspace.version`、内部依存の `version = "=0.18.1"` 16 箇所、ルート `Cargo.lock`
+  （workspace メンバー 13 件の版だけ）、`scripts/bench/oss-gemm-compare/Cargo.lock`（path 依存の
+  メンバー 5 件の版だけ）、テスト fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。
+  外部依存の版・checksum・source の変更はない。framework-compare のピン `=0.17.1` は変えていない
+  （承認なし）。記録と再生（段 2a）は非公開・既定 OFF のまま含まれ、公開 API からは使えない。移行ノート
+  `docs/migration/0.18.1.md` を新設した。publish と注釈付きタグ `v0.18.1` は未実施。
+
 - 2026-12-12（v0.18.0 公開完了）: `release.yml`（`crate: all`・`version: 0.18.0`・`mode: publish`・
   `expected_sha` `be9a4ffd6b1ca3f875e51f923e3252d2b7b3e572`〈#5143 のマージ〉。run 48978216162。事前の
   dry-run は run 48976682321〈成功〉）で公開対象 9 クレートの v0.18.0 の公開を完了した（9 クレートとも
