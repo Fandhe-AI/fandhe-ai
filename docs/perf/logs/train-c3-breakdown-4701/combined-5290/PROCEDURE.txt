@@ -8,11 +8,11 @@
 - main: `9aadeab0d`（docs だけの版。crates/ は試作の分岐元 `54acc4399` と同じ）。base.bin はこの版の crates/facade/examples/c3_train_breakdown.rs をパッチなしで build したもの。
 - 統合: `fcbcaf229`（ローカルのブランチ `proto/5278-all`。tree `905607ee009497348bc5f79f07e7d96fc2f655bc`。main `9aadeab0d` に 3 つの試作ブランチを merge したもの。下の要約）。int.bin はこの版の同じ example を build したもの。
 - 統合ブランチは push していない。#5291 は main のローカルの ref `proto/5278-all` が `fcbcaf229` を指していることを `git rev-parse` で確かめてから `git archive fcbcaf229` で Mac へ送る（別の sha なら測らない）。
-- バイナリの sha256 は bin-sha256.txt（動作確認の build の値）。build は Mac 上のパスを含むので、#5291 が同じ commit から作り直した値は一致するとは限らない。同一性は commit sha と tree で決め、#5291 は自分の build の sha256 を実施記録に書く（不一致は不成立にしない）。
+- バイナリの sha256 は bin-sha256.txt（動作確認の build の値）。同じ commit から作り直したバイナリの sha256 が一致するかは確かめていない（原因は未確認）。同一性は commit sha と tree で決め、#5291 は自分の build の sha256 を実施記録に書く（動作確認の値との不一致は不成立にしない）。
 
 統合ブランチの要約（コードはこのディレクトリに載せない）:
-- 取り込んだ試作（main `54acc4399` から分かれたローカルブランチ）: `proto/5285-a-pre-encode`（cb2 を CE の前に encode し commit だけ後に回す。スイッチ `--replay-pre-encode off|on`）・`proto/5288-d-kernels`（融合逆伝播カーネルの変種。`--replay-bwd-kernel base|p3|p4|p3p4`）・`proto/5287-c1-mask`（次 step の dropout マスクの先読み。`--replay-prefetch-mask off|on`。`--replay-prefetch l2` が前提）。3 つとも既定は off（base）で、off のときは main と同じ経路。
-- 衝突: `crates/facade/examples/c3_train_breakdown.rs`（スイッチ・出力のキー・テスト）と `crates/autodiff/src/lib.rs`・`replay/mod.rs`・`replay/run.rs` の import・カウンタの並び。どれも両側を残して解いた（意味の衝突ではなく並び）。`--replay-pre-encode`・`--replay-bwd-kernel`・`--replay-prefetch-mask` は独立に効き、同時に on にできる（example の引数のテストで確認）。`step`・`verify_replay` 行の format の `{}` は 6 から 7 に増やした（3 つの試作が各 1 つ足したため）。
+- 取り込んだ試作（main `54acc4399` から分かれたローカルブランチ）: `proto/5285-a-pre-encode`（cb2 を CE の前に encode し commit だけ後に回す。スイッチ `--replay-pre-encode off|on`）・`proto/5288-d-kernels`（融合逆伝播カーネルの変種。`--replay-bwd-kernel base|p3|p4|p3p4`）・`proto/5287-c1-mask`（次 step の dropout マスクの先読み。`--replay-prefetch-mask off|on`。`--replay-prefetch l2` が前提）。3 つとも既定は off（base）で、各試作の要約では off のとき試作の経路を通らない。off で残る差は、(1) example の l2 の窓の順を「次の seed を設定 → 先読み」に替えたこと（#5287。先読みはグローバル RNG に触れないので乱数列は変わらない。先行確認の loss ビット列の sha256 が off・main の spin と一致することで見る）、(2) 出力のキー・カウンタの読み・テスト用の部品の追加。腕 off と main の spin の差はこの回の記録（off − spin）に出る。
+- 衝突: `crates/facade/examples/c3_train_breakdown.rs`（スイッチ・出力のキー・テスト）と `crates/autodiff/src/lib.rs`・`replay/mod.rs`・`replay/run.rs` の import・カウンタの並び。どれも両側を残して解いた（意味の衝突ではなく並び）。`--replay-pre-encode`・`--replay-bwd-kernel`・`--replay-prefetch-mask` は独立に効き、同時に on にできる（example の引数のテストで確認）。`step`・`verify_replay` 行の format の `{}` は 5 から 7 に増やした（#5285 と #5288 が各 1 つ足したため。#5287 は足していない）。
 - 試作の先行 encode のコミットで足されたキー（`replay_pre_encode_probe_*`）に追従していなかった example のテスト `parse_args_validates_replay_pre_encode` の期待値を直した（p5285 単体でも落ちていた）。
 - 逆伝播シェーダーの字句の証跡テスト `crates/backend-metal/tests/replay_c3_backward_source_evidence.rs` の 2 件が P3 のシェーダー変更に追従しておらず p5288 単体でも落ちていた（復号の直後の関数・dX の合流の変数名）ので、期待を直した（既定が soft-f64 合流であることの検査は残した）。
 - 新しい `unsafe` は 0（`git diff origin/main -- crates | grep '^+.*unsafe'` が 0 件）。依存は足していない。tensor-core の `Xorshift64Star` に `Clone`・`PartialEq`・`Eq` が付いている（#5287 の試作。内部クレート。本実装に要る承認は設計記録 §8 の 2）。公開 API・数値契約・許容誤差は変えていない。
@@ -31,7 +31,7 @@
 
 腕の構成の決め（理由）:
 - P4 は時間の腕に入れない。#5288 の実測（proto-bwd-kernels-5288）で P4 の効果は判別できず、P3+P4 は P3 単独と同程度だった。同じ回の時間の腕を 1 本増やしても、5 round の S_pair（数十 µs）では P4 の差を分けられない見込みが高く、全部 on を P3 だけで組めば単独の腕と突き合わせて読める。ただし 3 つのスイッチを組み合わせて使えることの確認として、P4・P3+P4 の `--verify-replay 60`（bit 一致）は先行確認に入れる。
-- 全部 on の腕（all）を入れる。設計記録 §7: A は cb2 の完了から CE の間（gap1）、C1 は cb2 の GPU 実行中の窓（gap0）、P3 は cb2 の GPU 時間そのもの（G）で、区間が重ならないので同時に効く可能性があり、全部 on の step 時間を MLX と並べるのが #5278 の問い。
+- 全部 on の腕（all）を入れる。設計記録 §7: 設計記録 §1 の区間で、A は gap1（cb1 と cb2 の間）、C1 は gap0（cb2 の後〜次の cb1）、P3 は GPU 稼働 G で、区間が重ならないので同時に効く可能性があり、全部 on の step 時間を MLX と並べるのが #5278 の問い。
 - 2 つ組の腕は入れない。理由: (1) 区間が重ならないので 2 つ組で見たいのは相互作用の有無だが、判定は「単独 − off」と「all − off」で足りる。(2) 3 本増える（1 round 11 run になり、全体が約 4 割長くなる）のに、数十 µs の S_pair では 2 つ組の相互作用を分けられない。(3) 計測後に腕を足さない規則（上）なので、必要なら別イシューで別の回に測る。all − off と、3 つの単独 Δ の和の差は「加算性の記録」として出す（判定にも予想にも使わない）。
 - 候補の腕はすべて spin（各試作の手順と同じ。#5285 の参考計測も spin）。wait は main のバイナリで 1 腕だけ（§43 の再現）。
 - 対照は 2 つ: off（同じバイナリ。試作の build がスイッチ off で main の spin と同じ値になるかを見る）と spin（main）。単独・all の判定は off を基準にする。
@@ -76,12 +76,13 @@
 - MLX の run: all_finite=true・n=60・device="gpu"・mode="step_compile"。
 - 前後の ps ゲートの通過: run ごとに driver.log に `done r<round> <run>` の行がある。無ければ不成立。
 - 同じ round の fandhe-ai の 7 run で loss_first が一致（相対 1e-3 未満 または 絶対 1e-5 未満。有限の数値でなければ不成立）。
-- 先行確認の 9 腕の loss ビット列の sha256 が全腕で一致（不一致・欠落は全腕の不成立）。先行確認の p4・p3p4 の不成立は集計に出す（時間の判定には入れない。rc≠0・pass:false は駆動が止める）。
+- 先行確認の 9 腕の loss ビット列の sha256 が全腕で一致（不一致・欠落は全腕の不成立）。先行確認の事後ゲートが発火しても値は捨てない（bit 一致の確認で時間は使わないため。driver.log に発火だけ記録する）。先行確認の p4・p3p4 の不成立は集計に出す（時間の判定には入れない。rc≠0・pass:false は駆動が止める）。
 - CPU 時間: `.time` が無い・壊れている run は CPU の節だけから外す。有効な run が 3 未満の腕は CPU の節で「不成立」。
 - 判定に使う条件の不成立の run・腕は有効性から外し、その腕を含む比較は「判定不能」と書く（推定値・合成値で穴を埋めない）。
 
 中断と取り直し: 事前ゲートが発火したら静まるまで待つ（上の上限まで）。事後ゲートが発火した run・上限 180 秒で止まった run は値を捨てて取り直す（同じ run を最大 3 回。捨てた値は steps/discarded-*。commit しない）。計測後に aggregate_5290.py で無効と判った run は、最初の lock 取得から 10 時間以内に driver.sh `<main> <int> retake <round> <run>` で取り直す（元は discarded へ）。取り直しても成立しない腕は「不成立」と書く。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・10 時間を超える場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。`pgrep -f` の待機ループは使わない。
 匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・ホームディレクトリの絶対パス・IPv4 アドレスを伏せ、grep で 0 件を確かめる（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・k/*.sha256・driver.log・bin-sha256.txt・aggregate.txt）。ps ゲートのログ・stdout・ビルドログ・.trace は commit しない。
+k/ の全文（.full.jsonl）は driver が書き、commit する gzip（`gzip -n`）は手作業で作る。
 commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt、k/ の summary・verify-replay の jsonl（最終行だけ。全文は .full.jsonl.gz〔gzip -n〕）と lossbits.sha256、集計の出力（aggregate.txt）。commit しないもの: 試作のパッチ・ビルドログ・ゲートのログ・stdout・discarded・START・ALLDONE。差分は 300 KB 未満に収める。
 
 制約（計測前に分かっているもの）:
@@ -92,7 +93,7 @@ commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt�
 - CPU 時間はプロセス全体で 10 ms の分解能。電力・発熱・ほかのプロセスとの競合は測らない。
 
 動作確認の結果（2026-12-20。ここで出た値は判定にも予想にも使わない。#5291 の測定とは別の区間で、規則に影響しない。結果は shakedown/、バイナリの sha256 は bin-sha256.txt）:
-- Linux（統合 `fcbcaf229`）: `cargo fmt --all --check`・`cargo clippy --workspace --all-targets -- -D warnings`（警告 0。Metal の cfg で Linux に dead_code は出ない）。autodiff・tensor-core・backend-metal・backend-cpu の `cargo test --no-fail-fast` と facade の全テスト（`cargo test -p fandhe-ai --no-fail-fast`。example の 30 件を含む）は全部通る。
+- Linux（統合 `fcbcaf229`）: `cargo fmt --all --check`・`cargo clippy --workspace --all-targets -- -D warnings`（警告 0。Metal の cfg で Linux に dead_code は出ない）。autodiff・tensor-core・backend-metal・backend-cpu の `cargo test --no-fail-fast`（証跡テストを直した後に全体を流し直した）と facade の全テスト（`cargo test -p fandhe-ai --no-fail-fast`。example の 30 件を含む）は全部通る。
 - Mac mini（Apple M4。hw-lock owner `claude-5278all`・ps ゲート前後・`ulimit -n 4096`・`--release --locked`）:
   - 先行確認（統合 `e6f028735` の build。字句の証跡テスト 1 ファイルだけ `fcbcaf229` と違い、コードは同じ）: main の spin・全部 off・先行 encode 単独・マスク単独・P3・P4・P3+P4・全部 on（P3・P3+P4）の `--verify-replay 60` は全部 rc=0・pass:true・不一致 0・replayed_steps 59。step ごとの loss ビット列の sha256 は全腕で一致。on の腕は commits 59・fallbacks 0・deferred_commits 59・probe_max_waits 0、マスクの使用 58（staged 116・export で 58 を捨てる）、dispatches は腕の変種だけ 60。
   - テスト（`e6f028735`）: autodiff lib・tensor-core lib・example・facade の `replay_c3_metal`（通常と `--ignored`）・backend-metal の `--ignored`（lib 241 件を含む。P3・P4 の実機の bit 一致テストを含む）は全部通る。backend-metal の通常テストは字句の証跡テスト 2 件が落ちた（上の統合ブランチの要約。P3 のシェーダー変更への追従漏れ。p5288 単体でも同じ）ので、期待を直した `fcbcaf229` で backend-metal の通常テスト（`--no-fail-fast`）・autodiff lib・example を流し直して全部通った。
