@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """#5290 の集計（PROCEDURE.txt の判定規則）。型は ../wait-variants-5270/aggregate_5270.py。
 使い方: python3 -I aggregate_5290.py aggregate <dir>   （<dir> は driver.sh の out。steps/・k/・driver.log）
+        python3 -I aggregate_5290.py verify-check <dir>   （先行確認 9 腕の hard 条件・loss ビット列。不成立なら終了コード 1。driver.sh が plain の前に呼ぶ）
         python3 -I aggregate_5290.py self-test
 標準ライブラリだけを使う。値は丸め前の µs で判定し、表示だけ丸める。"""
+import gzip
+import hashlib
 import json
 import math
 import os
@@ -11,6 +14,8 @@ import statistics as st
 import sys
 
 FALLBACK_OK = {"state_not_imported": 1}
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()  # 空入力のハッシュ（0 件で書かれても受け付けない）
+LOSSBITS_N = 60  # --verify-replay 60 の loss_replay_bits の件数
 ROUNDS = [1, 2, 3, 4, 5]
 MIN_RUNS = 3
 STEPS_PLAIN = 60
@@ -41,7 +46,10 @@ def read_last(path):
         for line in f:
             line = line.strip()
             if line.startswith("{"):
-                last = json.loads(line)
+                try:
+                    last = json.loads(line)
+                except ValueError:
+                    last = {"_malformed": True}
     return last
 
 
@@ -177,8 +185,10 @@ def verify_ok(p, arm):
         return ["jsonl なし"]
     n = VERIFY_STEPS
     bad = []
-    if p.get("kind") != "verify_replay" or p.get("pass") is not True:
-        bad.append("pass")
+    if p.get("_malformed"):
+        return ["jsonl の行が壊れている"]
+    if p.get("kind") != "verify_replay" or p.get("pass") is not True or p.get("steps") != n:
+        bad.append("pass・steps")
     if p.get("mismatch_elems") != 0 or p.get("replayed_steps") != n - 1 or p.get("all_finite") is not True:
         bad.append("mismatch/replayed")
     bad += keys_ok(p, arm, (2 * (n - 2), n - 2, {"export": n - 2}), n - 1)
@@ -191,6 +201,10 @@ def jsonl_ok(p, arm, steps):
         return ["jsonl なし"]
     if p.get("all_finite") is not True:
         bad.append("all_finite")
+    if p.get("_malformed"):
+        return bad + ["jsonl の行が壊れている"]
+    if not is_loss(p.get("step_us_median")) or p["step_us_median"] <= 0:
+        bad.append("step_us_median が正の有限な数でない")
     if arm in MARMS:
         if p.get("n") != steps:
             bad.append("n")
@@ -245,6 +259,64 @@ def judge(a, b, blocked=None, names=("左", "右")):
     return d, s, j
 
 
+def parse_lossbits(text):
+    """lossbits.sha256 の内容「<sha256 の 64 桁> <件数>」。(ハッシュ, 件数, 理由)。"""
+    parts = (text or "").split()
+    if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]) or not parts[1].isdigit():
+        return None, None, "形式が不正（<sha256> <件数> でない）"
+    h, n = parts[0], int(parts[1])
+    if h == EMPTY_SHA256:
+        return None, None, "空入力の sha256（loss_replay_bits が 0 件）"
+    if n != LOSSBITS_N:
+        return None, None, "件数 %d（期待 %d）" % (n, LOSSBITS_N)
+    return h, n, None
+
+
+def recompute_lossbits(root, arm):
+    """k/ に全文（.full.jsonl か .full.jsonl.gz）があれば、loss_replay_bits の列から (sha256, 件数) を作り直す。"""
+    base = os.path.join(root, "k", "verify-replay-%s.full.jsonl" % arm)
+    if os.path.exists(base):
+        data = open(base, "rb").read().decode("utf-8", "replace")
+    elif os.path.exists(base + ".gz"):
+        data = gzip.open(base + ".gz", "rb").read().decode("utf-8", "replace")
+    else:
+        return None
+    bits = re.findall(r'"loss_replay_bits":"[0-9a-f]*"', data)
+    return hashlib.sha256(("\n".join(bits) + "\n").encode()).hexdigest(), len(bits)
+
+
+def collect_verify(root):
+    """先行確認 9 腕の hard 条件（カウンタを含む）と loss ビット列の一致。駆動は plain の前にも呼ぶ。"""
+    verify, hashes, vhard = {}, {}, {}
+    problems = []
+    for a in FARMS + VERIFY_EXTRA:
+        p = read_last(os.path.join(root, "k", "verify-replay-%s.jsonl" % a))
+        bad = verify_ok(p, a)
+        h, _n, why = parse_lossbits(read_text(os.path.join(root, "k", "verify-replay-%s.lossbits.sha256" % a)))
+        if why:
+            problems.append("%s: %s" % (a, why))
+        rc = recompute_lossbits(root, a)
+        if rc is not None and h is not None and rc != (h, _n):
+            problems.append("%s: 全文から作り直したハッシュ・件数が lossbits の記録と違う" % a)
+        hashes[a] = h
+        verify[a] = (p, bad)
+        if bad:
+            vhard[a] = ["verify %s: %s" % (a, ", ".join(bad))]
+    hv = {a: h for a, h in hashes.items() if h}
+    if len(set(hv.values())) > 1:
+        problems.append("loss ビット列のハッシュが腕で違う: %s" % json.dumps(hv, sort_keys=True))
+    return verify, hashes, problems, vhard
+
+
+def verify_check(root):
+    """駆動が plain の前に呼ぶ。不成立の一覧（空なら成立）。"""
+    _v, _h, problems, vhard = collect_verify(root)
+    out = list(problems)
+    for a in vhard:
+        out.extend(vhard[a])
+    return out
+
+
 def collect(root):
     sd = os.path.join(root, "steps")
     done = read_done(os.path.join(root, "driver.log"))
@@ -276,24 +348,9 @@ def collect(root):
         if vals and not all(loss_close(vals[0], v) for v in vals):
             for a in losses:
                 hard[a].append("r%d loss_first 不一致 %s" % (r, losses))
-    verify = {}
-    hashes = {}
-    for a in FARMS + VERIFY_EXTRA:
-        p = read_last(os.path.join(root, "k", "verify-replay-%s.jsonl" % a))
-        bad = verify_ok(p, a)
-        h = read_text(os.path.join(root, "k", "verify-replay-%s.lossbits.sha256" % a))
-        hashes[a] = h
-        verify[a] = (p, bad)
-        if bad:
-            hard.setdefault(a, []).append("verify %s: %s" % (a, ", ".join(bad)))
-    # 先行確認の loss ビット列は全腕で一致する（スイッチは数値を変えない契約）。
-    hv = {a: h for a, h in hashes.items() if h}
-    missing = [a for a in FARMS + VERIFY_EXTRA if not hashes[a]]
-    hash_bad = []
-    if missing:
-        hash_bad.append("loss ビット列のハッシュなし: %s" % ",".join(missing))
-    if len(set(hv.values())) > 1:
-        hash_bad.append("loss ビット列のハッシュが腕で違う: %s" % json.dumps(hv, sort_keys=True))
+    verify, hashes, hash_bad, vhard = collect_verify(root)
+    for a, bad in vhard.items():
+        hard.setdefault(a, []).extend(bad)
     for a in FARMS:
         if hash_bad:
             hard[a].append("verify loss ビット列: " + "; ".join(hash_bad))
@@ -472,7 +529,7 @@ def self_test():
     for a in FARMS + VERIFY_EXTRA:
         wr("k/verify-replay-%s.jsonl" % a, fv(a))
         with open(os.path.join(d, "k", "verify-replay-%s.lossbits.sha256" % a), "w") as f:
-            f.write("e96efc3f27a4ebea86c144d01d4343e9\n")
+            f.write("%s %d\n" % ("a" * 64, LOSSBITS_N))
     with open(os.path.join(d, "driver.log"), "w") as f:
         f.write("\n".join(log) + "\n")
     s = aggregate(d)
@@ -525,13 +582,62 @@ def self_test():
         s = aggregate(d)
         assert "r1 p3: loss_first が有限の数値でない" in s and "| 判定 | p3 − off | — | — | — | 判定不能" in s, s
     wr("steps/r1-p3.jsonl", fa("p3", us=5301.0))
-    # 先行確認の loss ビット列が腕で違えば全腕の不成立。
-    with open(os.path.join(d, "k", "verify-replay-p4.lossbits.sha256"), "w") as f:
-        f.write("deadbeef\n")
+    # 先行確認の loss ビット列が腕で違えば全腕の不成立（駆動の verify-check も同じ）。
+    lb = lambda a: os.path.join(d, "k", "verify-replay-%s.lossbits.sha256" % a)
+    good = "%s %d\n" % ("a" * 64, LOSSBITS_N)
+
+    def setlb(a, text):
+        with open(lb(a), "w") as f:
+            f.write(text)
+    assert verify_check(d) == []
+    setlb("p4", "%s %d\n" % ("b" * 64, LOSSBITS_N))
     s = aggregate(d)
     assert "loss ビット列のハッシュが腕で違う" in s and "| 判定 | all − off | — | — | — | 判定不能" in s, s
-    os.remove(os.path.join(d, "k", "verify-replay-p3p4.lossbits.sha256"))
-    assert "loss ビット列のハッシュなし: p3p4" in aggregate(d)
+    assert any("ハッシュが腕で違う" in x for x in verify_check(d))
+    # 空入力のハッシュ（0 件）・件数不足・形式不正・欠落は全腕が一致していても不成立。
+    for text, why in (("%s 0\n" % EMPTY_SHA256, "空入力の sha256"), ("%s 0\n" % ("a" * 64), "件数 0"),
+                      ("%s 59\n" % ("a" * 64), "件数 59"), ("deadbeef\n", "形式が不正"), ("", "形式が不正")):
+        for a in FARMS + VERIFY_EXTRA:
+            setlb(a, text)
+        assert any(why in x for x in verify_check(d)), (why, verify_check(d))
+        assert "判定不能" in aggregate(d)
+    for a in FARMS + VERIFY_EXTRA:
+        setlb(a, good)
+    os.remove(lb("p3p4"))
+    assert any("p3p4" in x and "形式が不正" in x for x in verify_check(d))
+    setlb("p3p4", good)
+    # 全文があれば作り直した値と照合する（記録の改ざん・取り違えを拒否）。
+    with open(os.path.join(d, "k", "verify-replay-off.full.jsonl"), "w") as f:
+        f.write('{"loss_replay_bits":"400cb9be"}\n' * LOSSBITS_N)
+    assert any("作り直した" in x for x in verify_check(d))
+    os.remove(os.path.join(d, "k", "verify-replay-off.full.jsonl"))
+    # 先行確認のカウンタ条件（効いていない on）・壊れた行は駆動が止める。
+    v = fv("pre")
+    v["replay_pre_encode_commits"] = 1
+    wr("k/verify-replay-pre.jsonl", v)
+    assert any("verify pre" in x for x in verify_check(d))
+    wr("k/verify-replay-pre.jsonl", fv("pre"))
+    v = fv("p4")
+    v["replay_bwd_kernel_dispatches"]["p4"] = 0
+    wr("k/verify-replay-p4.jsonl", v)
+    assert any("verify p4" in x for x in verify_check(d))
+    wr("k/verify-replay-p4.jsonl", fv("p4"))
+    with open(os.path.join(d, "k", "verify-replay-all.jsonl"), "w") as f:
+        f.write("{壊れ\n")
+    assert any("verify all" in x for x in verify_check(d))
+    wr("k/verify-replay-all.jsonl", fv("all"))
+    assert verify_check(d) == []
+    # plain: step_us_median の欠落・非有限・壊れた行は不成立（stats に混ぜない）。
+    for bad_us in (None, float("nan"), float("inf"), -1.0, "5000"):
+        p = fa("p3", us=5301.0)
+        p["step_us_median"] = bad_us
+        wr("steps/r1-p3.jsonl", p)
+        assert "r1 p3: step_us_median が正の有限な数でない" in aggregate(d)
+    with open(os.path.join(d, "steps", "r1-p3.jsonl"), "w") as f:
+        f.write("{壊れ\n")
+    assert "r1 p3: " in aggregate(d)
+    wr("steps/r1-p3.jsonl", fa("p3", us=5301.0))
+    assert "## 1. hard 条件の不成立\n- なし" in aggregate(d)
     for root, _dirs, files in os.walk(d, topdown=False):
         for fn in files:
             os.remove(os.path.join(root, fn))
@@ -542,6 +648,11 @@ def self_test():
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "self-test":
         self_test()
+    elif len(sys.argv) == 3 and sys.argv[1] == "verify-check":
+        bad = verify_check(sys.argv[2])
+        for b in bad:
+            print("FAIL " + b)
+        sys.exit(1 if bad else 0)
     elif len(sys.argv) == 3 and sys.argv[1] == "aggregate":
         sys.stdout.write(aggregate(sys.argv[2]))
     else:

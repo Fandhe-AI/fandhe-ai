@@ -37,7 +37,7 @@
 - 対照は 2 つ: off（同じバイナリ。試作の build がスイッチ off で main の spin と同じ値になるかを見る）と spin（main）。単独・all の判定は off を基準にする。
 
 機体・条件: Apple M4（Mac mini）・T=135・batch 64・層 0・マスク add・--fused-pool public・release。M5・M4 Max・CUDA・CPU・下ろし方 A は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。caffeinate は使わない。
-全体を hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5290`、trap で解放）を 1 回取った連続した区間で測る（作業先 ~/work/w5290）。最初の lock 取得から 10 時間を超えたら中断する（driver.sh の elapsed_check）。中断したときは全体を取り直し、別の区間の run を混ぜない。計測後の取り直し（下の retake）も同じ起点から 10 時間以内に限る。駆動は同じディレクトリの driver.sh（nohup で Mac 上で流し、ssh は監視だけ）。hw-lock をほかの owner が持っていれば待つ（消さない。10 秒間隔で最大 360 回＝約 60 分）。終了時は自分の owner のときだけ解放する。
+全体を hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5290`、trap で解放）を 1 回取った連続した区間で測る（作業先 ~/work/w5290）。最初の lock 取得から 10 時間を超えたら中断する（driver.sh の elapsed_check。ビルドごと・先行確認の各腕の前後・Spotlight 待ちと事前ゲートの待機ループの各回・各 run の直前と直後で確かめる）。全体（full）の取り直しは新しい出力先で行い、出力先に前の区間の START があれば full は流さない（別の区間の run を混ぜない。終了コード 12）。中断したときは全体を取り直し、別の区間の run を混ぜない。計測後の取り直し（下の retake）も同じ起点から 10 時間以内に限る。駆動は同じディレクトリの driver.sh（nohup で Mac 上で流し、ssh は監視だけ）。hw-lock をほかの owner が持っていれば待つ（消さない。10 秒間隔で最大 360 回＝約 60 分）。終了時は自分の owner のときだけ解放する。
 各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。10 秒間隔で最大 180 回。pgrep -f は使わない）、前後に ps ゲート 2 本（リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh〔main の版〕と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。事前ゲートは発火のたびに 60 秒待って再試行し、発火 40 回で中断する。fandhe-ai の各 run（先行確認を含む）は perl の alarm で 180 秒の上限を付ける（試作が固まっても hw-lock を持ったまま止まらないため。perl は exec で置き換わるので同じプロセス）。autodiff・example のテストと run は `ulimit -n 4096`。
 
 動作確認（値は使わない・規則に影響しない）の結果は末尾の「動作確認の結果」。
@@ -48,7 +48,7 @@
 - スイッチのカウンタ（jsonl のキー。プロセス全体の累計。warmup と記録の step を含む）: `replay_pre_encode`・`replay_pre_encode_commits`・`_discards`・`_fallbacks`・`replay_deferred_commits`・`_discards`・`replay_pre_encode_probe_steps`・`_probe_max_waits`（先行 encode の開始から待ち 1 の直前までの完了待ちの増分の測った step 数と最大）、`replay_prefetch_mask`・`_staged`・`_used`・`_discarded`、`replay_bwd_kernel`・`replay_bwd_kernel_dispatches`（変種ごとの dispatch の encode 回数）。
 
 2. 手順（先行確認 → 1 round = plain 8 run・5 round）
-- 先行確認: 9 腕（wait・spin・off・pre・mask・p3・all・p4・p3p4）の `--verify-replay 60`（metal。eager と再生を同じ入力で流して照合する既存のモード。腕のフラグは上と同じ）。rc=0・"pass":true・mismatch_elems 0・replayed_steps 59・置き場の使用回数 staged 116・hits 58・discarded {"export":58}・4. の腕ごとのキーとカウンタ。さらに 9 腕の step ごとの `loss_replay_bits` の列（60 個）の sha256 が全腕で一致すること（スイッチは数値を変えない契約。driver.sh が k/verify-replay-<腕>.lossbits.sha256 に書く）。1 本でも不成立なら計測しない。
+- 先行確認: 9 腕（wait・spin・off・pre・mask・p3・all・p4・p3p4）の `--verify-replay 60`（metal。eager と再生を同じ入力で流して照合する既存のモード。腕のフラグは上と同じ）。rc=0・"pass":true・mismatch_elems 0・replayed_steps 59・置き場の使用回数 staged 116・hits 58・discarded {"export":58}・4. の腕ごとのキーとカウンタ。さらに 9 腕の step ごとの `loss_replay_bits` の列（60 個）の sha256 が全腕で一致すること（スイッチは数値を変えない契約。driver.sh が k/verify-replay-<腕>.lossbits.sha256 に「<sha256> <件数>」の形で書く。件数が 60 でない〔0 件を含む〕ときはハッシュを書かず fail にする）。先行確認の 9 本が終わったら、driver.sh は plain を始める前に `aggregate_5290.py verify-check <out>` を流し、9 腕すべての hard 条件（カウンタ条件を含む。p4・p3p4 も）と loss ビット列の一致（空入力の sha256・件数不足・形式不正・欠落・腕による不一致・全文があれば作り直した値との不一致）を確かめる。1 つでも成り立たなければ停止する（終了コード 10。k/verify-check.txt に理由）。1 本でも不成立なら計測しない。
 - plain-<腕>: 上の 8 腕。順（固定表。round ごとに替える。位置の合計は 14〜21 に収まり、wait が spin より前は round 1・4・5、off が all より前は round 1・3）:
   round 1: wait spin mlx_compile off all pre p3 mask
   round 2: mask p3 pre all off mlx_compile spin wait
@@ -76,7 +76,7 @@
 - MLX の run: all_finite=true・n=60・device="gpu"・mode="step_compile"。
 - 前後の ps ゲートの通過: run ごとに driver.log に `done r<round> <run>` の行がある。無ければ不成立。
 - 同じ round の fandhe-ai の 7 run で loss_first が一致（相対 1e-3 未満 または 絶対 1e-5 未満。有限の数値でなければ不成立）。
-- 先行確認の 9 腕の loss ビット列の sha256 が全腕で一致（不一致・欠落は全腕の不成立）。先行確認の事後ゲートが発火しても値は捨てない（bit 一致の確認で時間は使わないため。driver.log に発火だけ記録する）。先行確認の p4・p3p4 の不成立は集計に出す（時間の判定には入れない。rc≠0・pass:false は駆動が止める）。
+- 先行確認の 9 腕の loss ビット列の sha256 が全腕で一致（不一致・欠落は全腕の不成立）。先行確認の事後ゲートが発火しても値は捨てない（bit 一致の確認で時間は使わないため。driver.log に発火だけ記録する）。先行確認の不成立（p4・p3p4 を含む）は plain の前に駆動が止める（上の verify-check）。集計にも出し、p4・p3p4 の不成立は時間の判定には入れない。
 - CPU 時間: `.time` が無い・壊れている run は CPU の節だけから外す。有効な run が 3 未満の腕は CPU の節で「不成立」。
 - 判定に使う条件の不成立の run・腕は有効性から外し、その腕を含む比較は「判定不能」と書く（推定値・合成値で穴を埋めない）。
 
@@ -84,6 +84,12 @@
 匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・ホームディレクトリの絶対パス・IPv4 アドレスを伏せ、grep で 0 件を確かめる（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・k/*.sha256・driver.log・bin-sha256.txt・aggregate.txt）。ps ゲートのログ・stdout・ビルドログ・.trace は commit しない。
 k/ の全文（.full.jsonl）は driver が書き、commit する gzip（`gzip -n`）は手作業で作る。
 commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt、k/ の summary・verify-replay の jsonl（最終行だけ。全文は .full.jsonl.gz〔gzip -n〕）と lossbits.sha256、集計の出力（aggregate.txt）。commit しないもの: 試作のパッチ・ビルドログ・ゲートのログ・stdout・discarded・START・ALLDONE。差分は 300 KB 未満に収める。
+
+レビュー指摘を受けて、測る前に厳しくした点（判定式・閾値・腕・round の順は変えていない。動作確認の値は見直していない）:
+- 先行確認の停止判定は、終了コード・pass に加えて 9 腕すべての hard 条件（カウンタを含む）と loss ビット列の一致を、plain の前に集計側の規則（verify-check）で確かめる形にした。
+- 10 時間の確認を、ビルド・先行確認・待機ループの中・各 run の直前と直後へ広げた（以前は Spotlight 待ちと事前ゲートの前だけ）。
+- loss ビット列のハッシュは件数が 60 のときだけ書く。集計側も空入力の sha256・件数不足・形式不正を拒否し、全文があれば作り直した値と照合する。あわせて集計は step_us_median が正の有限な数でない run・壊れた jsonl の行を hard 条件の不成立にし、先行確認も steps = 60 を要求する。full の取り直しの guard を足した。
+- 動作確認（shakedown/）はこの修正の前の driver.sh・aggregate_5290.py で流した（bin-sha256.txt の driver.sh・aggregate_5290.py の行は `6f3012d59` の版の値。Mac では流し直していない）。shakedown/k/ の lossbits.sha256 は新しい形式（<sha256> <件数>）に、保存してある全文から作り直した（ハッシュの値は元と同じ）。修正後の集計を shakedown/ に流した結果は、前と変わらない（aggregate.txt と一致）。
 
 制約（計測前に分かっているもの）:
 - 測るのは Apple M4・1 台・1 区間・5 round。試作のコードの値で、本実装は違う形になりうる。
