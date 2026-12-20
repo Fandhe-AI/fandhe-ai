@@ -23,11 +23,20 @@ sha256 は bin-sha256.txt に残す（build は driver 外。lock を取って 1
             replay_deferred_commits >= commits（効いていない on を測定に入れない）
    出す値: 腕ごとの step_us_median の中央値と最小・最大、round ごとの on − off（同じ round の対）の符号の数。
    中央値どうしの差を足し引きして幅を導かない。分解能は書けない（5 round の対しかないため）。
-3. hw-lock: ~/work/.fandhe-hw-lock を mkdir で取り（owner claude-5285）、全体（verify と time）を 1 回の lock で流す。
+3. 実機テスト（時間は使わない）: 測定の前に、ビルドと同じ lock の中で順に流す（ulimit -n 4096・release・--locked）。
+     a. backend-metal の ignored 全件: cargo test --release -p fandhe-ai-backend-metal -- --ignored --test-threads=1
+        （強化後のプール返却テスト pool_buffers_dropped_while_deferred_are_not_reused と、既存の全件）
+     b. facade の ignored 全件: cargo test --release -p fandhe-ai --test replay_c3_metal -- --ignored --test-threads=1
+        （先行 encode の中に完了待ちが入らないことの探り〔prefetch_run の probe 断言〕と、既存の回帰を含む）
+     c. autodiff の replay: cargo test --release -p fandhe-ai-autodiff --lib replay
+   各ログは Mac の作業先にだけ置き、コミットするのは通ったテスト名と test result の行だけ（tests-result.txt）。
+   先行 encode の中の待ち: begin_deferred_work の直後から待ち 1 の直前までの Metal の完了待ち（waitUntilCompleted と spin の待ち）
+   の増分が 0。先行 encode 中に同期（予備の確保など）が入ると待ち 1 が 0 回になり効果が消えるが、待ちの合計は 2 のままで
+   waits_per_step == 2 では検出できないため、探り（__set_replay_pre_encode_wait_probe）で測る。example は on のとき
+   replay_pre_encode_probe_steps（測った step 数）と replay_pre_encode_probe_max_waits（増分の最大）を出す。
+   有効条件に足す（on の verify と time の run）: probe_steps >= replay_pre_encode_commits かつ probe_max_waits == 0。
+4. hw-lock: ~/work/.fandhe-hw-lock を mkdir で取り（owner claude-5285）、全体（ビルド・実機テスト・verify・time）を 1 回の lock で流す。
    ほかの owner が持っていれば消さずに 10 秒間隔で待つ。trap で自分の owner のときだけ解放する。10 時間を超えたら中断。
    ps ゲート: scripts/bench/framework-compare/ps_gate_c3_4833.sh（試作と同じ版）と ~/c3-yardstick/sc2/ps_gate_allusers.sh（窓 10 秒）。
    測っている間は自分の別コマンド（ssh の進み具合の確認を含む）を流さない。完了は ssh コマンドの終了で知る。
 
-申し送り（Mac で測るときの追加確認）: on の run で、begin_deferred_work から待ち 1 の直前までの waitUntilCompleted
-（spin なら spin の待ち）の増分が 0 であること。先行 encode 中に同期（予備の確保など）が入ると待ち 1 が 0 回になり効果が消えるが、
-待ちの合計は 2 のままなので既存の有効条件（waits_per_step == 2）では検出できない。

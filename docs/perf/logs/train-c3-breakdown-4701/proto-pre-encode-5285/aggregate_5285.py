@@ -60,6 +60,17 @@ def time_run_problems(arm, rc, row):
             p.append("fallbacks が 0 でない")
         if row.get("replay_deferred_commits", 0) < commits:
             p.append("Metal 側の commit が計画側より少ない")
+        p += probe_problems(row, commits)
+    return p
+
+
+def probe_problems(row, commits):
+    """先行 encode の中の完了待ちの探り（begin から待ち 1 の直前までの増分が 0）。"""
+    p = []
+    if row.get("replay_pre_encode_probe_steps", 0) < commits:
+        p.append("探りが測った step 数が commits より少ない")
+    if row.get("replay_pre_encode_probe_max_waits", 1) != 0:
+        p.append("先行 encode の中に完了待ちが入っている（増分が 0 でない）")
     return p
 
 
@@ -81,6 +92,7 @@ def verify_problems(arm, rc, row):
             p.append("fallbacks が 0 でない")
         if row.get("replay_deferred_commits", 0) < commits:
             p.append("Metal 側の commit が計画側より少ない")
+        p += probe_problems(row, commits)
     elif "replay_pre_encode" in row:
         p.append("off なのに replay_pre_encode がある")
     return p
@@ -94,7 +106,8 @@ def aggregate(d):
         pr = verify_problems(arm, read_rc(os.path.join(k, f"verify-{arm}.rc")), row)
         keys = {x: row.get(x) for x in ("pass", "mismatch_elems", "replayed_steps", "replay_pre_encode_commits",
                                         "replay_pre_encode_discards", "replay_pre_encode_fallbacks",
-                                        "replay_deferred_commits", "replay_deferred_discards")} if row else {}
+                                        "replay_deferred_commits", "replay_deferred_discards",
+                                        "replay_pre_encode_probe_steps", "replay_pre_encode_probe_max_waits")} if row else {}
         out.append(f"verify {arm}: {'OK' if not pr else 'NG ' + '; '.join(pr)} {keys}")
     vals = {"off": {}, "on": {}}
     for r in ROUNDS:
@@ -122,20 +135,25 @@ def self_test():
     ok = {"kind": "step", "step_us_median": 1.0, "replay_applied_steps": 69, "replay_waits_per_step_min": 2,
           "replay_waits_per_step_max": 2}
     on = dict(ok, replay_pre_encode="on", replay_pre_encode_commits=69, replay_pre_encode_discards=0,
-              replay_pre_encode_fallbacks=0, replay_deferred_commits=69)
+              replay_pre_encode_fallbacks=0, replay_deferred_commits=69,
+              replay_pre_encode_probe_steps=69, replay_pre_encode_probe_max_waits=0)
     assert time_run_problems("off", 0, ok) == []
     assert time_run_problems("on", 0, on) == []
     assert time_run_problems("on", 0, ok), "on なのに効いていない run を通した"
     assert time_run_problems("on", 0, dict(on, replay_pre_encode_commits=3))
     assert time_run_problems("on", 0, dict(on, replay_pre_encode_fallbacks=1))
     assert time_run_problems("on", 0, dict(on, replay_deferred_commits=0))
+    assert time_run_problems("on", 0, dict(on, replay_pre_encode_probe_max_waits=1)), "待ちが入った on を通した"
+    assert time_run_problems("on", 0, dict(on, replay_pre_encode_probe_steps=0))
     assert time_run_problems("off", 0, on), "off に on のキーがある run を通した"
     assert time_run_problems("off", 1, ok) and time_run_problems("off", 0, dict(ok, replay_waits_per_step_max=3))
     assert time_run_problems("off", 0, dict(ok, replay_applied_steps=3))
     vok = {"kind": "verify_replay", "pass": True, "mismatch_elems": 0}
     von = dict(vok, replay_pre_encode="on", replay_pre_encode_commits=58, replay_pre_encode_fallbacks=0,
-               replay_deferred_commits=58)
+               replay_deferred_commits=58, replay_pre_encode_probe_steps=58,
+               replay_pre_encode_probe_max_waits=0)
     assert verify_problems("off", 0, vok) == [] and verify_problems("on", 0, von) == []
+    assert verify_problems("on", 0, dict(von, replay_pre_encode_probe_max_waits=1))
     assert verify_problems("on", 0, vok), "効いていない on の verify を通した"
     assert verify_problems("on", 0, dict(von, **{"pass": False}))
     print("self-test OK")
