@@ -27,3 +27,7 @@ sha256 は bin-sha256.txt に残す（build は driver 外。lock を取って 1
    ほかの owner が持っていれば消さずに 10 秒間隔で待つ。trap で自分の owner のときだけ解放する。10 時間を超えたら中断。
    ps ゲート: scripts/bench/framework-compare/ps_gate_c3_4833.sh（試作と同じ版）と ~/c3-yardstick/sc2/ps_gate_allusers.sh（窓 10 秒）。
    測っている間は自分の別コマンド（ssh の進み具合の確認を含む）を流さない。完了は ssh コマンドの終了で知る。
+
+申し送り（Mac で測るときの追加確認）: on の run で、begin_deferred_work から待ち 1 の直前までの waitUntilCompleted
+（spin なら spin の待ち）の増分が 0 であること。先行 encode 中に同期（予備の確保など）が入ると待ち 1 が 0 回になり効果が消えるが、
+待ちの合計は 2 のままなので既存の有効条件（waits_per_step == 2）では検出できない。

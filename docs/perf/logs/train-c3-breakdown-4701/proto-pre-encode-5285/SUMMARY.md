@@ -49,19 +49,20 @@ Linux（`CARGO_BUILD_JOBS=3`）:
 - `cargo test --locked -p fandhe-ai-autodiff --lib`: 2563 passed（新規 1: A の計画で on にしても従来経路・部品の呼び出し順と待ちが同じ・fallbacks が数えられる）。example の単体テスト 26 passed（新規 1）
 
 Mac mini（Apple M4。hw-lock owner claude-5285。ほかのエージェントの lock は待った）:
-- backend-metal 実機テスト 5 本（`deferred_batch_real_device_tests_5285`・`#[ignore]`）全通過:
+- backend-metal 実機テスト 5 本（`deferred_batch_real_device_tests_5285`・`#[ignore]`）。うち 4 本は良い版で通過。5 本目（プール返却）は 512 個確保の形へ強めた後、**良い版での通過は未確認**（強化後の版が変異で落ちることだけ確認した）:
   - 待ち 1 に当たる同期（`synchronize_device`・spin・`download_many`・`download`・`with_host_view`・`upload_into`・`commit_open_batch`・`synchronize_coalesced`）が**未 commit の保留を commit せず**、commit 後の同期で初めて実行されること（受け入れ条件）
   - 別 thread の encode（300 件で自動 flush まで含む）が保留へ混ざらず、別 thread の begin・commit・discard が `Err` になること
   - 保留は自動 flush されず、257 個目が `Err`・cb は 1 個だけ増える
   - discard 後は出力が 0 のまま・token 未設定・次の encode と再度の保留が正常
-  - 保留中に手放したプールバッファ（512 個確保で空きを使い切る）が再利用されない
-- 検出力の確認（変異）: プール返却の保護を外す／同期が保留を commit する／別 thread の encode を保留へ入れる、の各変異で該当テストが失敗することを確認した後、変異は戻した
+  - 保留中に手放したプールバッファ（512 個確保で空きを使い切る）が再利用されない（上記のとおり、強化後の良い版での通過は未確認）
+- 検出力の確認（変異）: プール返却の保護を外す／同期が保留を commit する／別 thread の encode を保留へ入れる、の各変異で該当テストが失敗することを確認した後、変異は戻した（保護を外した変異では、強化前のテストは落ちなかった）
 - facade 実機テスト（`replay_c3_metal`・`#[ignore]`）: 既存を含む 32 本全通過。新規 3 本:
   - `pre_encode_matches_eager_and_keeps_the_batch_counts`: A・B × host・gpu 検査 × Plain・Lookahead・Split で、毎 step の loss・勾配・最終の params・AdamW が eager と bit 一致、1 step の encode 数・cb 数・`waitUntilCompleted` の増分が off と同じ。B は commits = 再生 step 数・Metal 側 commit も同数・discards 0。A は fallbacks = 再生 step 数
   - `pre_encode_diverges_like_the_usual_path_and_discards_before_commit`: pooled・ホスト CE・待ち 2 の後の params の Diverged で、待ちの回数・戻した状態・次の step の loss が off と同一。待ち 1 の後は discards 1・commits 0、待ち 2 の後は commits 1・discards 0。次の step は commit される（受け入れ条件「Diverged のとき cb2 を commit せずに捨て、状態が壊れない」）
   - `pre_encode_faults_discard_the_deferred_batch_and_keep_the_state`: 先行 encode の 5 つの位置で注入した Err が、discards 1・commits 0・計画だけ消失・export が step 前の params と bit 一致・次の step は eager・記録し直した計画の再生が eager と bit 一致（捨てた後に次の再生と eager が続く）
 - autodiff の replay 98 passed・example 26 passed（Mac）
-- **未実施**: `--verify-replay 60`（off・on）、参考計測
+- Linux 追加: `cargo clippy --locked -p fandhe-ai-backend-metal --all-targets -- -D warnings` 警告 0・`cargo fmt --check` 通過・`cargo test --locked -p fandhe-ai-tensor-core --lib` 1178 passed
+- **未実施**: `--verify-replay 60`（off・on）、参考計測、backend-metal の既存 `--ignored` 全件（`cargo test --release -p fandhe-ai-backend-metal -- --ignored`。`encode_inner` は全経路が通るので off 不変の根拠として必要）、強化後のプール返却テストの良い版での実行。「off は main と同じ」の実機での根拠は、いまのところ facade の既存 29 本の通過まで
 
 ## 増えるメモリ
 
@@ -76,7 +77,10 @@ Mac mini（Apple M4。hw-lock owner claude-5285。ほかのエージェントの
 
 ## 分からなかったこと
 
+- **先行 encode の中に同期が入らないか**（grep のみ・実機未確認）。cb2 の部品（`*_tracked`）に synchronize・ホスト書き込みは無い。`encode_update` の `snapshot_reserve` は毎 step `alloc_zeroed` を 3 回呼ぶが、`ops.memory_ops()` は `static_metal_memory()`（`MetalMemory`。`PooledMemory<MetalMemory>` ではない）で、`PoolZeroFill::zero_fill`（`context.synchronize()` を呼ぶ）は通らない。`MetalMemory::alloc_zeroed` は `alloc_zeroed_pooled` を使い、プールの再利用経路は同期しない（`pool.rs` のコメント）。ただし OOM フォールバックの `release_cached()` は除く。同期が入れば正しさは崩れないが先行 encode が cb1 を待ち効果が消える。「待ち・cb 数が off と同じ」のテストでは、encode 中に 1 回待つと待ち 1 が 0 回になり合計は 2 のままなので検出できない。Mac で測るときは「begin から待ち 1 の直前までの `waitUntilCompleted`（spin なら spin の待ち）の増分が 0」を確認項目にする
+
 - **効果（step 時間）は未測定**。見込み（encode 約 56 µs）が実際に出るか、cb2 の encode が cb1 の GPU 実行と重なっているかは、Mac で測るまで分からない（待ち回数・cb 数が off と同じことだけは実機テストで確認済み）
 - `--verify-replay 60`（受け入れ条件）は未確認（上記）
 - `ReplaySet` の計数は計画ごとの合計なので、計画が poison で消えると commits・discards も消える（失敗注入のテストは Metal 側の計数で確認した）
+- Mac で残っている確認: verify の off・on、参考計測、backend-metal の `--ignored` 全件、強化後のプール返却テスト、上の同期の増分の確認。`driver.sh`・`aggregate_5285.py` は実データで未使用
 - Mac に作業コピー `~/work/i5285-bm`（src・target・p5285.tgz の展開物）を残している（所有者の指示で ssh できないため片付けていない）
