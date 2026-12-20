@@ -1,0 +1,92 @@
+diff --git a/crates/autodiff/src/replay/run.rs b/crates/autodiff/src/replay/run.rs
+index a08577f51..891bdb593 100644
+--- a/crates/autodiff/src/replay/run.rs
++++ b/crates/autodiff/src/replay/run.rs
+@@ -1873,6 +1873,7 @@ impl ReplayRunner {
+                     Ok(())
+                 })?;
+                 *stage = Stage::Active;
++                ops.submit_device_work()?; // #5282 診断
+                 let drop_shape = [lay.rows, lay.hidden];
+                 let block = ColumnBlock {
+                     col_offset: 0,
+@@ -1887,6 +1888,7 @@ impl ReplayRunner {
+             }
+         }
+ 
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         let (kshape, nshape) = ([lay.hidden, lay.classes], [lay.rows, lay.hidden]);
+         let fcw = view(params, lay.poff[lay.fcw_param], &kshape)?;
+         let dims = GemmNnDims {
+@@ -1900,10 +1902,12 @@ impl ReplayRunner {
+             Ok(())
+         })?;
+ 
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         // lin_b の現在値を小さなバッファへ写し、待ち 1 の後の読み出しに含める（待ちを増やさない）。
+         let bshape = [1, lay.classes, 1];
+         let bsrc = view(params, lay.poff[lay.bias_param], &bshape)?;
+         ops.transpose_copy_tracked(bsrc, &mut step.bias_stage, 0, token)?;
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         Ok(())
+     }
+ 
+@@ -2050,6 +2054,7 @@ impl ReplayRunner {
+                 Ok(())
+             })?;
+         }
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         {
+             let a = view(bufs.slot(lay.drop_out)?, 0, &drop_shape)?;
+             let g = view(bufs.slot(lay.logits_grad)?, 0, &g_shape)?;
+@@ -2065,6 +2070,7 @@ impl ReplayRunner {
+             )?;
+         }
+ 
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         for br in &lay.branches {
+             with_taken(bufs, &[br.grad], |bufs, outs| {
+                 let g = view(bufs.slot(lay.drop_grad)?, 0, &drop_shape)?;
+@@ -2082,6 +2088,7 @@ impl ReplayRunner {
+             })?;
+         }
+ 
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         match &lay.front {
+             Front::A {
+                 t_out_slot,
+@@ -2228,6 +2235,7 @@ impl ReplayRunner {
+                 })?;
+             }
+         }
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         {
+             let g_shape = [lay.n, lay.c];
+             let g = view(bufs.slot(lay.emb_grad)?, 0, &g_shape)?;
+@@ -2246,6 +2254,7 @@ impl ReplayRunner {
+                 token,
+             )?;
+         }
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+ 
+         Ok(())
+     }
+@@ -2263,8 +2272,10 @@ impl ReplayRunner {
+         } = self;
+         let token = &*token;
+         state.snapshot_reserve(ops, token)?;
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         *stage = Stage::StateDirty;
+         state.encode_adamw(ops, pending, token)?;
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         for z in &post.zero_rows {
+             let row_len = lay.pshape[z.param][1];
+             state.encode_fill_rows(
+@@ -2279,6 +2290,7 @@ impl ReplayRunner {
+                 token,
+             )?;
+         }
++        ops.submit_device_work()?; // #5282 診断: cb を部品ごとに分ける
+         Ok(())
+     }
+ 

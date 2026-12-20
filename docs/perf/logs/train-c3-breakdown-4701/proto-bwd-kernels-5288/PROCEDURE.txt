@@ -1,0 +1,53 @@
+融合逆伝播カーネル（conv_pool_multi_backward）の変種 P3・P4・P3+P4 の GPU 時間を、変種導入前（base）と同じ回に Mac mini で測る手順と有効条件（イシュー #5288・試作）。型は ../replay-kernels-5282/PROCEDURE.txt（#5282）。計測前に固定してコミットする。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（理由と判定への影響を明記する）だけを行う。
+値はすべて診断値で、baseline にも目標にもしない。本体の crates/・scripts/・公開面・依存・許容誤差は変えない（試作コードは別のローカルブランチ proto/5288-d-kernels にあり、push しない）。docs/perf/train-c3-step-breakdown.md への書き込みはしない（要約は ../proto-bwd-kernels-5288/SUMMARY.md だけ）。
+
+何を測るか: 全部入りの再生（段 2a・Metal・下ろし方 B・encode lean・GPU 側の非有限検査・前倒し l2・spin。§43 の allin_spin と同じ）の 1 step で、cb2 の GPU 時間と、cb を 14 個に分けたときの融合逆伝播（conv_pool_multi_backward）の排他時間。変種は example の `--replay-bwd-kernel base|p3|p4|p3p4`（既定 base。base は引数を渡さない）で切り替える。P3 は dX の枝合流を、両項が 0 または指数部 27〜254 の正規数のときだけネイティブ f32 加算にする。P4 は dW・db 役の lane を kw 一定・ci 連続にし、k=5 で要素が 256 を超える枝の threadgroup を要素の範囲で 2 つに分ける。要素ごとの n 昇順の binary64 逐次和・枝の合流順は変えない。
+
+版: 試作ブランチ proto/5288-d-kernels（main の 54acc4399 に試作の差分を足したローカルコミット）の git archive に、この手順のディレクトリだけを足した作業コピー。2 つのバイナリは同じ版から作る。
+- plain（腕の接頭辞 b）: パッチなし。cb は 1 step で 2 個（cb1・cb2）。
+- split（腕の接頭辞 s）: 同じディレクトリの split.patch を crates/autodiff/src/replay/run.rs に当てたもの（#5282 と同じパッチ）。cb1・cb2 の部品の間で `ops.submit_device_work()`（待たない commit）を 12 か所呼び、1 step の cb を 14 個に分ける。待ちの回数・計算・値は変えない。
+腕は 8 つ: b-base・b-p3・b-p4・b-p3p4・s-base・s-p3・s-p4・s-p3p4。
+機体・条件: Apple M4（Mac mini）・T=135 固定・batch 64・層 0・マスク add・--fused-pool public・release。全 run で `--replay on --replay-lowering b --replay-prefetch l2 --replay-wait spin`（encode lean・GPU 検査は既定）に、base 以外は `--replay-bwd-kernel <変種>`。Metal System Trace（Thread Activity なし。rec.sh は run_gpu_trace_c3_4972.sh に rec.sh.patch を当てたもの。rec.sh.patch は #5282 のものに環境変数 C3_REPLAY_BWD_KERNEL の 1 行を足した）。warmup 10・計測 80 step。M5・M4 Max・CUDA・CPU・fill・A・wait は測らない。powermetrics・sudo・caffeinate は使わない。Mac mini の設定は変えない。
+
+hw-lock（~/work/.fandhe-hw-lock。mkdir と owner、trap で解放）: build.sh は owner claude-5288-build で、driver.sh は呼び出しごとに owner claude-5288 で取る。verify は 1 回、trace は round ごとに 1 回（8 run を続けて測る。1 回の保持は約 30 分）。ほかの owner が持っていれば待つ（消さない。10 秒間隔で最大 720 回）。終了時は自分の owner のときだけ解放する。1 回の呼び出しの保持が 4 時間を超えたら中断する。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。上限 30 分。pgrep -f は使わない）、前後に ps ゲート 2 本（scripts/bench/framework-compare/ps_gate_c3_4833.sh〔窓 30 秒〕と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。事前ゲートは発火のたびに 60 秒待って再試行し、40 回で中断する。測定中は同じ機体で自分の別コマンド（ssh での進み具合の確認を含む）を流さず、完了は ssh コマンドの終了で知る。ほかのユーザーのプロセスは止めない。
+
+0. 正しさ（先行確認。1 本でも不成立なら測らずに止めて所有者に戻す。tolerance は触らない）
+- driver.sh verify: 8 腕それぞれの `--verify-replay 60`（metal・上のフラグ）が rc=0 かつ最終行 `kind:"verify_replay"` が `"pass":true`・mismatch_elems 0（k/verify-replay-<腕>.jsonl）。base 以外は、jsonl の `replay_bwd_kernel` が腕の変種で、`replay_bwd_kernel_dispatches` の自分の変種の値が 0 でなく、ほかの変種が 0。base はこれらのキーが出ない。各 verify の事後ゲートが発火したら捨てて取り直す（最大 3 回）。
+- カーネルの出力が base と bit 一致することは、別に実機テスト（backend-metal の #[ignore] テスト）で確かめる。その結果は SUMMARY.md に書く（この手順の対象外）。
+
+1. 測定（trace だけ）
+- 5 round。1 round は 8 腕を 1 run ずつ。腕の順は固定表:
+  round 1: b-base b-p3 b-p4 b-p3p4 s-base s-p3 s-p4 s-p3p4
+  round 2: b-p4 b-p3p4 s-base s-p3 s-p4 s-p3p4 b-base b-p3
+  round 3: s-base s-p3 s-p4 s-p3p4 b-base b-p3 b-p4 b-p3p4
+  round 4: s-p4 s-p3p4 b-base b-p3 b-p4 b-p3p4 s-base s-p3
+  round 5: s-p3p4 s-p4 s-p3 s-base b-p3p4 b-p4 b-p3 b-base
+- 各 run は kernels_5288.py `extract` で cbk.tsv.gz（cb 番号・GPU 区間・ラベル）にし、xml は消す。
+
+2. 集計（kernels_5288.py `aggregate`。python3 -I・標準ライブラリのみ。値は µs。丸め前の値で判定し、表示だけ丸める）
+- step の切り出し: プロセスの cb を cb 番号の昇順に並べ、最後の step の末尾ラベルより後ろの cb を除き、末尾から K 個ずつ 80 組を取る。K は b が 2（融合順伝播・GEMM）、s が 14（#5282 と同じ並び）。各組のラベルの並びが一致すること（不一致の run は無効）。
+- b の値（run 内は 80 step の中央値）: G1・G2（cb の GPU 区間の長さ。G2 が cb2 の GPU 時間）、G = G1 + G2、step（jsonl の step_us_median）、周期。
+- s の値: 組ごとに 14 個の cb の排他時間（その cb の区間のうち、それより前の cb の区間の和集合に含まれない長さ）を求め、run 内は 80 組の中央値。融合逆伝播（部品 9）の排他時間・U1 = 部品 1〜5 の和・U2 = 部品 6〜14 の和。
+- 表は腕ごとに 5 run の中央値（min–max）。base との比較は「変種の中央値 − base の中央値」と、round ごとの差（同じ round の変種 − base）の並び、その向き（全 round で減／増／割れる）を書く。差の足し引きで幅は導かない。目安として §44.2 の同じ実装どうしの比較の分解能 S_pair 29.4 µs を並べるが、判定規則ではない（判定は #5290 で行う）。
+- 分割の伸び: 変種ごとに s の U2 ÷ b の G2。有効条件は |U2 ÷ G2 − 1| ≤ 5%。不成立の変種は、融合逆伝播の排他時間を「分割下の参考」と書く。
+
+3. run の有効条件（どれかが不成立なら無効。取り直し最大 3 回。取り直しても成立しない腕は「不成立」と書き、推定で埋めない）
+- example.jsonl: all_finite・pad_row_zero・steps=80・replay="on"・replay_applied_steps=80・replay_eager_steps=0・待ち min=max=2・batches min=max=2・diverged 0・影の不一致 0・replay_fallbacks が `{"state_not_imported":1}` だけ・"replay_lowering":"b"・"replay_nonfinite":"gpu"・"replay_prefetch":"l2"・prefetch の hits = staged・discarded {}・"replay_wait":"spin"・replay_spin_fallbacks 0・replay_spin_waits > 0。
+- 変種が効いている: base 以外は `replay_bwd_kernel` が腕の変種、`replay_bwd_kernel_dispatches` の自分の変種が 80 以上・ほかが 0。base はキーが出ない（出ていたら無効）。
+- 80 組のラベルの並びが上と一致。周期と jsonl の step_us_median の差が 5% 以内。
+- loss_first が全 run（8 腕）で一致（どの変種も出力は bit 一致なので学習の軌跡は同じ）。
+- ゲート: 各 run の前後の ps ゲートの通過（事後で発火した run は捨てて取り直す）。
+
+4. 中断と取り直し: 事前ゲートが発火したら静まるまで待つ（上限 40 回）。事後ゲートが発火した run は値を捨てて取り直す（同じ run を最大 3 回）。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・4 時間超過は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。推定値・合成値で穴を埋めない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・ホームディレクトリのパス・IPv4 アドレスを伏せ（rec.sh が trace の export を伏せる）、grep で 0 件を確かめる。.trace の原本・未匿名の export・ゲートのログ・ビルドログ・stdout は commit しない。
+commit するもの: PROCEDURE.txt・split.patch・rec.sh.patch・build.sh・driver.sh・kernels_5288.py・SUMMARY.md、測定後に driver.log・bin-sha256.txt・k/ の verify の jsonl・trace/<run>/example.jsonl と cbk.tsv.gz・aggregate.txt。commit しないもの: .trace の原本・xml の export・ビルドログ・ゲートのログ・stdout・record.log・env_info.txt。
+範囲外: dX 役の中・dW・db 役の中の内訳、P1・P2・P5〜P7、A・wait・CPU、M5/M4 Max/CUDA、層 a・b・d、fill、本実装。
+
+制約（計測前に分かっているもの）:
+- s は cb が 14 個になるため、cb ごとの起動の遅れが増える。排他時間は GPU 区間の長さで、遅れは含まない。
+- 測るのは Apple M4・1 台・5 round。8 腕が 1 つの round に入るため、round の中の時間は 1 時間弱に及び、機体の状態が round の中で動く可能性がある（腕の順を替えて偏りを均す）。
+- P3 の速い経路に入る要素の割合は実データでは測っていない（実機テストの乱数入力では全群が条件を満たす）。効果が小さい場合の理由は、この割合が低いこと・合流の命令が dX 役の中で小さいことの両方がありうる。
+
+実施記録（測定後に追記する）:
