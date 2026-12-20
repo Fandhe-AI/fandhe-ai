@@ -1,0 +1,29 @@
+#5285 試作（cb2 を CE の前に encode し、commit だけ後にする）の確認と参考計測の手順。測る前に固定してコミットする。
+値はすべて診断値で、baseline にも目標にも判定にも使わない。正式な時間の比較は #5290・#5291 が同じ回に測る。ここでの時間は
+「on で効いたか・悪化していないか」の目安だけで、SUMMARY には「参考・判定に使わない」と書く。
+
+版: 試作はローカルのブランチ proto/5285-a-pre-encode（push しない・PR にしない）。main は 54acc4399。測るバイナリは 1 本
+（試作を載せた crates/facade/examples/c3_train_breakdown.rs を release build。スイッチ `--replay-pre-encode off|on` だけを替える）。
+sha256 は bin-sha256.txt に残す（build は driver 外。lock を取って 1 回）。
+
+腕（共通: --device metal --layer 0 --seq-len 135 --mask-mode add --fused-pool public --replay on --replay-lowering b
+        --replay-prefetch l2 --replay-wait spin）:
+  off: --replay-pre-encode off（main と同じ動き）
+  on : --replay-pre-encode on
+
+1. 確認（verify。時間は使わない）: 各腕 `--verify-replay 60`。rc=0・最終行 kind:"verify_replay" の "pass":true・不一致 0。
+   on は replay_pre_encode_commits >= 1 かつ replay_pre_encode_fallbacks == 0 かつ replay_deferred_commits >= commits。
+   事後ゲートが発火したら捨てて取り直す（最大 3 回。bit 一致は負荷に依らないが規則どおり）。
+2. 参考計測（time）: --steps 60 --warmup 10 を 5 round。round ごとの順は off→on, on→off, off→on, on→off, off→on。
+   各 run の前に Spotlight 待ち、前後に ps ゲート 2 本。事後ゲートが発火した run は捨てて取り直す（最大 3 回）。
+   有効条件（aggregate_5285.py が判定。1 つでも外れた run は集計に入れず、腕の有効 run が 3 未満なら「不成立」）:
+     - rc=0・最終行 kind:"step"・replay_applied_steps >= 59・replay_waits_per_step_min == replay_waits_per_step_max == 2
+     - off: replay_pre_encode キーが無い
+     - on : replay_pre_encode == "on"・commits >= replay_applied_steps・discards == 0・fallbacks == 0・
+            replay_deferred_commits >= commits（効いていない on を測定に入れない）
+   出す値: 腕ごとの step_us_median の中央値と最小・最大、round ごとの on − off（同じ round の対）の符号の数。
+   中央値どうしの差を足し引きして幅を導かない。分解能は書けない（5 round の対しかないため）。
+3. hw-lock: ~/work/.fandhe-hw-lock を mkdir で取り（owner claude-5285）、全体（verify と time）を 1 回の lock で流す。
+   ほかの owner が持っていれば消さずに 10 秒間隔で待つ。trap で自分の owner のときだけ解放する。10 時間を超えたら中断。
+   ps ゲート: scripts/bench/framework-compare/ps_gate_c3_4833.sh（試作と同じ版）と ~/c3-yardstick/sc2/ps_gate_allusers.sh（窓 10 秒）。
+   測っている間は自分の別コマンド（ssh の進み具合の確認を含む）を流さない。完了は ssh コマンドの終了で知る。
