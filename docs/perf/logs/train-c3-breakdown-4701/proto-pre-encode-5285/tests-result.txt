@@ -1,0 +1,19 @@
+# 実機テストの結果（ログは載せず、結果の行だけ。Apple M4・release・--locked・ulimit -n 4096）
+== metal rc=0
+test result の行 149 本の合計: passed=713 failed=0 ignored=0
+== facade rc=0
+test result の行 1 本の合計: passed=32 failed=0 ignored=0
+== autodiff rc=0
+test result の行 1 本の合計: passed=99 failed=0 ignored=1
+== 名前を挙げて確認したテスト（すべて ok）
+test deferred_batch_real_device_tests_5285::deferred_batch_has_no_auto_flush_and_errs_at_the_limit ... ok
+test deferred_batch_real_device_tests_5285::discard_leaves_state_intact_and_later_work_runs ... ok
+test deferred_batch_real_device_tests_5285::other_threads_do_not_mix_into_or_commit_the_deferred_batch ... ok
+test deferred_batch_real_device_tests_5285::pool_buffers_dropped_while_deferred_are_not_reused ... ok
+test deferred_batch_real_device_tests_5285::syncs_and_memory_ops_never_commit_the_deferred_batch ... ok
+test gpu_check_adds_three_encodes_and_no_wait ... ok
+test pre_encode_diverges_like_the_usual_path_and_discards_before_commit ... ok
+test pre_encode_faults_discard_the_deferred_batch_and_keep_the_state ... ok
+test pre_encode_matches_eager_and_keeps_the_batch_counts ... ok
+test prefetch_diverged_steps_drop_the_staged_input_and_restore_the_state ... ok
+test prefetch_matches_eager_and_keeps_the_batch_counts ... ok

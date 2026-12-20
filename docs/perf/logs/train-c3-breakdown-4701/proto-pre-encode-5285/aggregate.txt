@@ -1,0 +1,5 @@
+verify off: OK {'pass': True, 'mismatch_elems': 0, 'replayed_steps': 59, 'replay_pre_encode_commits': None, 'replay_pre_encode_discards': None, 'replay_pre_encode_fallbacks': None, 'replay_deferred_commits': None, 'replay_deferred_discards': None, 'replay_pre_encode_probe_steps': None, 'replay_pre_encode_probe_max_waits': None}
+verify on: OK {'pass': True, 'mismatch_elems': 0, 'replayed_steps': 59, 'replay_pre_encode_commits': 59, 'replay_pre_encode_discards': 0, 'replay_pre_encode_fallbacks': 0, 'replay_deferred_commits': 59, 'replay_deferred_discards': 0, 'replay_pre_encode_probe_steps': 59, 'replay_pre_encode_probe_max_waits': 0}
+time off: n=5 median=5330.8us min=5321.6 max=5332.2 （参考・判定に使わない）
+time on: n=5 median=5290.6us min=5287.1 max=5291.5 （参考・判定に使わない）
+同じ round の対 5 組のうち on が off より短い: 5 組（差の大きさは足し引きしない）
