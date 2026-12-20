@@ -1,0 +1,9 @@
+verify-replay-wait rc=0 pass=true
+verify-replay-spin rc=0 pass=true
+verify-replay-off rc=0 pass=true
+verify-replay-pre rc=0 pass=true
+verify-replay-mask rc=0 pass=true
+verify-replay-p3 rc=0 pass=true
+verify-replay-all rc=0 pass=true
+verify-replay-p4 rc=0 pass=true
+verify-replay-p3p4 rc=0 pass=true

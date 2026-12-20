@@ -1,0 +1,111 @@
+全部入りの再生（段 2a・Metal・下ろし方 B・encode lean・GPU 側の非有限検査・前倒し l2・spin。§42〜§46 の allin_spin）に、3 つの試作（#5285 先行 encode・#5287 マスクの前倒し・#5288 融合逆伝播カーネルの P3）を単独で・全部 on で載せ、main の wait・spin・同じ回の MLX GPU step_compile と並べて Mac mini で測る手順と判定規則（イシュー #5290。測るのは #5291）。型は ../wait-variants-5270/PROCEDURE.txt（#5270）。計測前に固定してコミットする。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（理由と判定への影響を明記する）だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§47）に記録する（#5291）。
+値はすべて診断値で、baseline にも目標にも閾値にもしない（試作のコードの値で、本実装の値ではない）。比べるのは、この回に測った腕と、同じ回に測った MLX だけ。過去の節の値・設計記録（docs/metal-replay-remaining-gap-candidates-design.md）の見込みは参考に引くだけで、判定にも予想値にも使わない（単独の見込みの和を組み合わせの予想値に使わない。設計記録 §7）。
+本体の crates/・scripts/・公開面・依存・許容誤差は main 向けには変えない。試作はローカルのブランチ（push しない・PR にしない）で、このディレクトリには試作のパッチを載せず、要約だけを書く（下の「統合ブランチの要約」）。採否・本実装は所有者が決める。実装の issue は起票しない。fandhe-edge-model には書かない。
+
+版（測る版は固定。測定の途中で main が進んでも変えない）:
+- main: `9aadeab0d`（docs だけの版。crates/ は試作の分岐元 `54acc4399` と同じ）。base.bin はこの版の crates/facade/examples/c3_train_breakdown.rs をパッチなしで build したもの。
+- 統合: `fcbcaf229`（ローカルのブランチ `proto/5278-all`。tree `905607ee009497348bc5f79f07e7d96fc2f655bc`。main `9aadeab0d` に 3 つの試作ブランチを merge したもの。下の要約）。int.bin はこの版の同じ example を build したもの。
+- 統合ブランチは push していない。#5291 は main のローカルの ref `proto/5278-all` が `fcbcaf229` を指していることを `git rev-parse` で確かめてから `git archive fcbcaf229` で Mac へ送る（別の sha なら測らない）。
+- バイナリの sha256 は bin-sha256.txt（動作確認の build の値）。同じ commit から作り直したバイナリの sha256 が一致するかは確かめていない（原因は未確認）。同一性は commit sha と tree で決め、#5291 は自分の build の sha256 を実施記録に書く（動作確認の値との不一致は不成立にしない）。
+
+統合ブランチの要約（コードはこのディレクトリに載せない）:
+- 取り込んだ試作（main `54acc4399` から分かれたローカルブランチ）: `proto/5285-a-pre-encode`（cb2 を CE の前に encode し commit だけ後に回す。スイッチ `--replay-pre-encode off|on`）・`proto/5288-d-kernels`（融合逆伝播カーネルの変種。`--replay-bwd-kernel base|p3|p4|p3p4`）・`proto/5287-c1-mask`（次 step の dropout マスクの先読み。`--replay-prefetch-mask off|on`。`--replay-prefetch l2` が前提）。3 つとも既定は off（base）で、各試作の要約では off のとき試作の経路を通らない。off で残る差は、(1) example の l2 の窓の順を「次の seed を設定 → 先読み」に替えたこと（#5287。先読みはグローバル RNG に触れないので乱数列は変わらない。先行確認の loss ビット列の sha256 が off・main の spin と一致することで見る）、(2) 出力のキー・カウンタの読み・テスト用の部品の追加。腕 off と main の spin の差はこの回の記録（off − spin）に出る。
+- 衝突: `crates/facade/examples/c3_train_breakdown.rs`（スイッチ・出力のキー・テスト）と `crates/autodiff/src/lib.rs`・`replay/mod.rs`・`replay/run.rs` の import・カウンタの並び。どれも両側を残して解いた（意味の衝突ではなく並び）。`--replay-pre-encode`・`--replay-bwd-kernel`・`--replay-prefetch-mask` は独立に効き、同時に on にできる（example の引数のテストで確認）。`step`・`verify_replay` 行の format の `{}` は 5 から 7 に増やした（#5285 と #5288 が各 1 つ足したため。#5287 は足していない）。
+- 試作の先行 encode のコミットで足されたキー（`replay_pre_encode_probe_*`）に追従していなかった example のテスト `parse_args_validates_replay_pre_encode` の期待値を直した（p5285 単体でも落ちていた）。
+- 逆伝播シェーダーの字句の証跡テスト `crates/backend-metal/tests/replay_c3_backward_source_evidence.rs` の 2 件が P3 のシェーダー変更に追従しておらず p5288 単体でも落ちていた（復号の直後の関数・dX の合流の変数名）ので、期待を直した（既定が soft-f64 合流であることの検査は残した）。
+- 新しい `unsafe` は 0（`git diff origin/main -- crates | grep '^+.*unsafe'` が 0 件）。依存は足していない。tensor-core の `Xorshift64Star` に `Clone`・`PartialEq`・`Eq` が付いている（#5287 の試作。内部クレート。本実装に要る承認は設計記録 §8 の 2）。公開 API・数値契約・許容誤差は変えていない。
+
+腕（共通: `--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --replay on --replay-lowering b --replay-prefetch l2`。下の「腕ごとの引数」を後ろに足す）:
+  1. wait: base.bin・`--replay-wait wait`（main と同じ。§42〜§46 の allin_wait と同じ引数）。
+  2. spin: base.bin・`--replay-wait spin`（main と同じ。allin_spin と同じ引数）。
+  3. off: int.bin・`--replay-wait spin`（統合のバイナリでスイッチを全部 off にした対照。#5278 の判定の基準。設計記録 §7）。
+  4. pre: int.bin・off に `--replay-pre-encode on`（#5285 の A 単独）。
+  5. mask: int.bin・off に `--replay-prefetch-mask on`（#5287 の C1 単独）。
+  6. p3: int.bin・off に `--replay-bwd-kernel p3`（#5288 の P3 単独）。
+  7. all: int.bin・off に `--replay-pre-encode on --replay-prefetch-mask on --replay-bwd-kernel p3`（3 つ全部 on）。
+  8. mlx_compile: ~/mlx-c3/c3_bench.py を ~/mlx-venv/bin/python で `--device gpu --mode step_compile`（§43 と同じ呼び出し。新たに pip install しない）。
+  先行確認だけの腕（時間は測らない）: p4（`--replay-bwd-kernel p4`）・p3p4（`--replay-bwd-kernel p3p4`）。
+  MLX GPU step（compile なし）とトレースは測らない。
+
+腕の構成の決め（理由）:
+- P4 は時間の腕に入れない。#5288 の実測（proto-bwd-kernels-5288）で P4 の効果は判別できず、P3+P4 は P3 単独と同程度だった。同じ回の時間の腕を 1 本増やしても、5 round の S_pair（数十 µs）では P4 の差を分けられない見込みが高く、全部 on を P3 だけで組めば単独の腕と突き合わせて読める。ただし 3 つのスイッチを組み合わせて使えることの確認として、P4・P3+P4 の `--verify-replay 60`（bit 一致）は先行確認に入れる。
+- 全部 on の腕（all）を入れる。設計記録 §7: 設計記録 §1 の区間で、A は gap1（cb1 と cb2 の間）、C1 は gap0（cb2 の後〜次の cb1）、P3 は GPU 稼働 G で、区間が重ならないので同時に効く可能性があり、全部 on の step 時間を MLX と並べるのが #5278 の問い。
+- 2 つ組の腕は入れない。理由: (1) 区間が重ならないので 2 つ組で見たいのは相互作用の有無だが、判定は「単独 − off」と「all − off」で足りる。(2) 3 本増える（1 round 11 run になり、全体が約 4 割長くなる）のに、数十 µs の S_pair では 2 つ組の相互作用を分けられない。(3) 計測後に腕を足さない規則（上）なので、必要なら別イシューで別の回に測る。all − off と、3 つの単独 Δ の和の差は「加算性の記録」として出す（判定にも予想にも使わない）。
+- 候補の腕はすべて spin（各試作の手順と同じ。#5285 の参考計測も spin）。wait は main のバイナリで 1 腕だけ（§43 の再現）。
+- 対照は 2 つ: off（同じバイナリ。試作の build がスイッチ off で main の spin と同じ値になるかを見る）と spin（main）。単独・all の判定は off を基準にする。
+
+機体・条件: Apple M4（Mac mini）・T=135・batch 64・層 0・マスク add・--fused-pool public・release。M5・M4 Max・CUDA・CPU・下ろし方 A は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。caffeinate は使わない。
+全体を hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5290`、trap で解放）を 1 回取った連続した区間で測る（作業先 ~/work/w5290）。最初の lock 取得から 10 時間を超えたら中断する（driver.sh の elapsed_check。ビルドごと・先行確認の各腕の前後・Spotlight 待ちと事前ゲートの待機ループの各回・各 run の直前と直後で確かめる）。全体（full）の取り直しは新しい出力先で行い、出力先に前の区間の START があれば full は流さない（別の区間の run を混ぜない。終了コード 12）。中断したときは全体を取り直し、別の区間の run を混ぜない。計測後の取り直し（下の retake）も同じ起点から 10 時間以内に限る。駆動は同じディレクトリの driver.sh（nohup で Mac 上で流し、ssh は監視だけ）。hw-lock をほかの owner が持っていれば待つ（消さない。10 秒間隔で最大 360 回＝約 60 分）。終了時は自分の owner のときだけ解放する。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。10 秒間隔で最大 180 回。pgrep -f は使わない）、前後に ps ゲート 2 本（リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh〔main の版〕と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。事前ゲートは発火のたびに 60 秒待って再試行し、発火 40 回で中断する。fandhe-ai の各 run（先行確認を含む）は perl の alarm で 180 秒の上限を付ける（試作が固まっても hw-lock を持ったまま止まらないため。perl は exec で置き換わるので同じプロセス）。autodiff・example のテストと run は `ulimit -n 4096`。
+
+動作確認（値は使わない・規則に影響しない）の結果は末尾の「動作確認の結果」。
+
+1. 値の定義
+- step 時間は jsonl の `step_us_median`（計測 60 step の中央値）。MLX も同じ名前のキー。MLX の AdamW は bias 補正なしの式のため、MLX との比は補正の差を含む（§42・§43 と同じ）。
+- CPU 時間: plain の全 run を `/usr/bin/time -l` の下で流し、`real user sys` の行を driver.sh が `steps/r<round>-<腕>.time` へ書く。プロセス全体の値（起動・Metal の準備・warmup 10 step を含む）。step あたりは (user + sys) ÷ 70。同じ round の 腕 − off も step あたりで書く。分解能は 10 ms（約 143 µs/step）。MLX は参考。
+- スイッチのカウンタ（jsonl のキー。プロセス全体の累計。warmup と記録の step を含む）: `replay_pre_encode`・`replay_pre_encode_commits`・`_discards`・`_fallbacks`・`replay_deferred_commits`・`_discards`・`replay_pre_encode_probe_steps`・`_probe_max_waits`（先行 encode の開始から待ち 1 の直前までの完了待ちの増分の測った step 数と最大）、`replay_prefetch_mask`・`_staged`・`_used`・`_discarded`、`replay_bwd_kernel`・`replay_bwd_kernel_dispatches`（変種ごとの dispatch の encode 回数）。
+
+2. 手順（先行確認 → 1 round = plain 8 run・5 round）
+- 先行確認: 9 腕（wait・spin・off・pre・mask・p3・all・p4・p3p4）の `--verify-replay 60`（metal。eager と再生を同じ入力で流して照合する既存のモード。腕のフラグは上と同じ）。rc=0・"pass":true・mismatch_elems 0・replayed_steps 59・置き場の使用回数 staged 116・hits 58・discarded {"export":58}・4. の腕ごとのキーとカウンタ。さらに 9 腕の step ごとの `loss_replay_bits` の列（60 個）の sha256 が全腕で一致すること（スイッチは数値を変えない契約。driver.sh が k/verify-replay-<腕>.lossbits.sha256 に「<sha256> <件数>」の形で書く。件数が 60 でない〔0 件を含む〕ときはハッシュを書かず fail にする）。先行確認の 9 本が終わったら、driver.sh は plain を始める前に `aggregate_5290.py verify-check <out>` を流し、9 腕すべての hard 条件（カウンタ条件を含む。p4・p3p4 も）と loss ビット列の一致（空入力の sha256・件数不足・形式不正・欠落・腕による不一致・全文があれば作り直した値との不一致）を確かめる。1 つでも成り立たなければ停止する（終了コード 10。k/verify-check.txt に理由）。1 本でも不成立なら計測しない。
+- plain-<腕>: 上の 8 腕。順（固定表。round ごとに替える。位置の合計は 14〜21 に収まり、wait が spin より前は round 1・4・5、off が all より前は round 1・3）:
+  round 1: wait spin mlx_compile off all pre p3 mask
+  round 2: mask p3 pre all off mlx_compile spin wait
+  round 3: pre mask off p3 spin all wait mlx_compile
+  round 4: mlx_compile wait all spin p3 off mask pre
+  round 5: p3 all mask mlx_compile pre wait off spin
+  （round 2 は round 1 の逆順。round 4 は round 3 の逆順。）
+- 集計は aggregate_5290.py `aggregate <out>`（標準ライブラリのみ・`python3 -I`）。値は丸め前の µs で判定し、表示だけ丸める。
+
+3. 判定（plain の step_us_median。round ごとの値の中央値 med と min–max。閾値は置かない）
+- Δ = med(左) − med(右)（負なら左が短い）。S_pair = max(左の round の最大−最小, 右の同じ値)。round は除かない。Δ > S_pair → 「<左> が長い」、Δ < −S_pair → 「<左> が短い」、どちらでもない → 「差なし」、有効な round が 3 未満または hard 条件の不成立 → 「判定不能」。
+- 判定: pre − off・mask − off・p3 − off・all − off（各スイッチの効果と全部 on の効果。基準は同じバイナリの全部 off）、all − spin（main との差）、all − mlx_compile（MLX との差）。
+- 記録（判定ではない）: off − spin（統合のバイナリの対照）・spin − wait・spin − mlx_compile・wait − mlx_compile（§43 の再現）・off − mlx_compile・pre − spin・mask − spin・p3 − spin・all − wait。round ごとの差と、左が短かった round の数（符号の数）。加算性の記録（all − off と、pre − off・mask − off・p3 − off の測った Δ の和。判定にも予想にも使わない）。
+- CPU 時間は腕ごとの中央値〔min〜max〕と、同じ round の 腕 − off の step あたりの差を記述として書く（判定には使わない）。
+- 分解能の目安: 設計記録 §6 の S_pair 29.4 µs（§44.2 の spin_p − spin）。これより小さい効果は「差なし」になりうる。「差なし」は効果が無いことを意味しない（5 round・1 台の分解能の限界）と結論に書く。
+
+4. hard 条件・有効条件
+- 全 fandhe-ai の run: §43 と同じ（all_finite・pad_row_zero・steps・replay="on"・replay_applied_steps=steps・replay_eager_steps=0・待ち 2/step・batch 2/step・diverged 0・影の不一致 0・replay_fallbacks が {"state_not_imported":1} だけ・replay_lowering b・replay_encode のキーなし・replay_nonfinite gpu・replay_prefetch l2・staged = hits = warmup + steps − 2・discarded {}）。
+  - wait: replay_wait・replay_spin* のキーなし。
+  - spin・off・pre・mask・p3・all: replay_wait=spin・replay_spin_waits > 0・replay_spin_fallbacks の記録あり（値は記録。0 でなくても不成立にしない）。
+  - スイッチのキー（効いていない on を測定に入れない・off に試作のキーを混ぜない）:
+    - 先行 encode（pre・all）: replay_pre_encode="on"・commits ≥ 適用 step 数（plain は 60）・discards 0・fallbacks 0・replay_deferred_commits ≥ commits・deferred_discards 0・probe_steps > 0・probe_max_waits 0（先行 encode の中に完了待ちが入らない）。それ以外の腕は replay_pre_encode*・replay_deferred* のキーなし。
+    - マスク（mask・all）: replay_prefetch_mask="on"・mask_staged = replay_prefetch_staged・mask_used = replay_prefetch_hits（> 0）・mask_discarded = replay_prefetch_discarded。それ以外の腕は replay_prefetch_mask* のキーなし。
+    - 逆伝播カーネル（p3・all は "p3"。先行確認の p4・p3p4 は各変種）: replay_bwd_kernel が腕のとおり・dispatches の腕の変種 ≥ 適用 step 数・ほかの変種 0。それ以外の腕は replay_bwd_kernel* のキーなし。
+- MLX の run: all_finite=true・n=60・device="gpu"・mode="step_compile"。
+- 前後の ps ゲートの通過: run ごとに driver.log に `done r<round> <run>` の行がある。無ければ不成立。
+- 同じ round の fandhe-ai の 7 run で loss_first が一致（相対 1e-3 未満 または 絶対 1e-5 未満。有限の数値でなければ不成立）。
+- 先行確認の 9 腕の loss ビット列の sha256 が全腕で一致（不一致・欠落は全腕の不成立）。先行確認の事後ゲートが発火しても値は捨てない（bit 一致の確認で時間は使わないため。driver.log に発火だけ記録する）。先行確認の不成立（p4・p3p4 を含む）は plain の前に駆動が止める（上の verify-check）。集計にも出し、p4・p3p4 の不成立は時間の判定には入れない。
+- CPU 時間: `.time` が無い・壊れている run は CPU の節だけから外す。有効な run が 3 未満の腕は CPU の節で「不成立」。
+- 判定に使う条件の不成立の run・腕は有効性から外し、その腕を含む比較は「判定不能」と書く（推定値・合成値で穴を埋めない）。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（上の上限まで）。事後ゲートが発火した run・上限 180 秒で止まった run は値を捨てて取り直す（同じ run を最大 3 回。捨てた値は steps/discarded-*。commit しない）。計測後に aggregate_5290.py で無効と判った run は、最初の lock 取得から 10 時間以内に driver.sh `<main> <int> retake <round> <run>` で取り直す（元は discarded へ）。取り直しても成立しない腕は「不成立」と書く。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・10 時間を超える場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。`pgrep -f` の待機ループは使わない。
+匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・ホームディレクトリの絶対パス・IPv4 アドレスを伏せ、grep で 0 件を確かめる（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・k/*.sha256・driver.log・bin-sha256.txt・aggregate.txt）。ps ゲートのログ・stdout・ビルドログ・.trace は commit しない。
+k/ の全文（.full.jsonl）は driver が書き、commit する gzip（`gzip -n`）は手作業で作る。
+commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt、k/ の summary・verify-replay の jsonl（最終行だけ。全文は .full.jsonl.gz〔gzip -n〕）と lossbits.sha256、集計の出力（aggregate.txt）。commit しないもの: 試作のパッチ・ビルドログ・ゲートのログ・stdout・discarded・START・ALLDONE。差分は 300 KB 未満に収める。
+
+レビュー指摘を受けて、測る前に厳しくした点（判定式・閾値・腕・round の順は変えていない。動作確認の値は見直していない）:
+- 先行確認の停止判定は、終了コード・pass に加えて 9 腕すべての hard 条件（カウンタを含む）と loss ビット列の一致を、plain の前に集計側の規則（verify-check）で確かめる形にした。
+- 10 時間の確認を、ビルド・先行確認・待機ループの中・各 run の直前と直後へ広げた（以前は Spotlight 待ちと事前ゲートの前だけ）。
+- loss ビット列のハッシュは件数が 60 のときだけ書く。集計側も空入力の sha256・件数不足・形式不正を拒否し、全文があれば作り直した値と照合する。あわせて集計は step_us_median が正の有限な数でない run・壊れた jsonl の行を hard 条件の不成立にし、先行確認も steps = 60 を要求する。full の取り直しの guard を足した。
+- 動作確認（shakedown/）はこの修正の前の driver.sh・aggregate_5290.py で流した（bin-sha256.txt の driver.sh・aggregate_5290.py の行は `6f3012d59` の版の値。Mac では流し直していない）。shakedown/k/ の lossbits.sha256 は新しい形式（<sha256> <件数>）に、保存してある全文から作り直した（ハッシュの値は元と同じ）。修正後の集計を shakedown/ に流した結果は、前と変わらない（aggregate.txt と一致）。
+
+制約（計測前に分かっているもの）:
+- 測るのは Apple M4・1 台・1 区間・5 round。試作のコードの値で、本実装は違う形になりうる。
+- 単独 3 つと全部 on の 1 通り。2 つ組・P4 の時間は測らない。
+- 各試作の「効いたか」の参考値（#5285: on が off より −30〜−45 µs の参考計測、#5288: P3 が cb2 の GPU 時間で −175 µs）は、この回の判定に使わない。
+- trace は取らないので、効果を GPU 時間・空き時間に分けない。
+- CPU 時間はプロセス全体で 10 ms の分解能。電力・発熱・ほかのプロセスとの競合は測らない。
+
+動作確認の結果（2026-12-20。ここで出た値は判定にも予想にも使わない。#5291 の測定とは別の区間で、規則に影響しない。結果は shakedown/、バイナリの sha256 は bin-sha256.txt）:
+- Linux（統合 `fcbcaf229`）: `cargo fmt --all --check`・`cargo clippy --workspace --all-targets -- -D warnings`（警告 0。Metal の cfg で Linux に dead_code は出ない）。autodiff・tensor-core・backend-metal・backend-cpu の `cargo test --no-fail-fast`（証跡テストを直した後に全体を流し直した）と facade の全テスト（`cargo test -p fandhe-ai --no-fail-fast`。example の 30 件を含む）は全部通る。
+- Mac mini（Apple M4。hw-lock owner `claude-5278all`・ps ゲート前後・`ulimit -n 4096`・`--release --locked`）:
+  - 先行確認（統合 `e6f028735` の build。字句の証跡テスト 1 ファイルだけ `fcbcaf229` と違い、コードは同じ）: main の spin・全部 off・先行 encode 単独・マスク単独・P3・P4・P3+P4・全部 on（P3・P3+P4）の `--verify-replay 60` は全部 rc=0・pass:true・不一致 0・replayed_steps 59。step ごとの loss ビット列の sha256 は全腕で一致。on の腕は commits 59・fallbacks 0・deferred_commits 59・probe_max_waits 0、マスクの使用 58（staged 116・export で 58 を捨てる）、dispatches は腕の変種だけ 60。
+  - テスト（`e6f028735`）: autodiff lib・tensor-core lib・example・facade の `replay_c3_metal`（通常と `--ignored`）・backend-metal の `--ignored`（lib 241 件を含む。P3・P4 の実機の bit 一致テストを含む）は全部通る。backend-metal の通常テストは字句の証跡テスト 2 件が落ちた（上の統合ブランチの要約。P3 のシェーダー変更への追従漏れ。p5288 単体でも同じ）ので、期待を直した `fcbcaf229` で backend-metal の通常テスト（`--no-fail-fast`）・autodiff lib・example を流し直して全部通った。
+  - driver.sh を `C3_5290_ROUNDS=1` で流した（`fcbcaf229` と main `9aadeab0d` の build 2 本・先行確認 9 本・round 1 の plain 8 run。ゲートの発火・捨てた run は 0）。先行確認 9 本は全部 pass・loss ビット列の sha256 一致。round 1 の 8 腕（wait・spin・off・pre・mask・p3・all・mlx_compile）は全部動き、4. の hard 条件の不成立は round 1 に 0 件（aggregate_5290.py の出力。5 round に満たないので判定は「不成立」で、round 2〜5 が無いことの不成立は出る）。on の腕のカウンタは効いていた（plain の run で commits・deferred 69、マスクの使用 68、dispatches 70）。
+  - 集計は aggregate_5290.py の self-test と、この 1 round の実データで動いた。
+- 動作確認の値（shakedown/ の steps・aggregate.txt の step 時間・CPU 時間）は 1 round・1 回の値で、判定に使わない。#5291 は取り直す。
+
+実施記録（#5291 が測定後に追記する）:
+（未実施）

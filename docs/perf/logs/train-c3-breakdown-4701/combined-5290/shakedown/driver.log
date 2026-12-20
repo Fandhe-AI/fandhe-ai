@@ -1,0 +1,28 @@
+2026-12-20T21:11:20Z lock acquired start=2026-12-20T21:11:20Z mode=full
+2026-12-20T21:12:14Z verify-replay-wait rc=0 pass=true
+2026-12-20T21:13:37Z verify-replay-spin rc=0 pass=true
+2026-12-20T21:14:59Z verify-replay-off rc=0 pass=true
+2026-12-20T21:16:22Z verify-replay-pre rc=0 pass=true
+2026-12-20T21:17:44Z verify-replay-mask rc=0 pass=true
+2026-12-20T21:19:07Z verify-replay-p3 rc=0 pass=true
+2026-12-20T21:20:29Z verify-replay-all rc=0 pass=true
+2026-12-20T21:21:51Z verify-replay-p4 rc=0 pass=true
+2026-12-20T21:23:14Z verify-replay-p3p4 rc=0 pass=true
+2026-12-20T21:24:34Z start r1 wait try=0
+2026-12-20T21:25:15Z done r1 wait
+2026-12-20T21:25:55Z start r1 spin try=0
+2026-12-20T21:26:36Z done r1 spin
+2026-12-20T21:27:16Z start r1 mlx_compile try=0
+2026-12-20T21:27:57Z done r1 mlx_compile
+2026-12-20T21:28:38Z start r1 off try=0
+2026-12-20T21:29:18Z done r1 off
+2026-12-20T21:29:59Z start r1 all try=0
+2026-12-20T21:30:39Z done r1 all
+2026-12-20T21:31:19Z start r1 pre try=0
+2026-12-20T21:32:00Z done r1 pre
+2026-12-20T21:32:40Z start r1 p3 try=0
+2026-12-20T21:33:21Z done r1 p3
+2026-12-20T21:34:01Z start r1 mask try=0
+2026-12-20T21:34:42Z done r1 mask
+2026-12-20T21:34:42Z ALL DONE
+2026-12-20T21:34:42Z lock released
