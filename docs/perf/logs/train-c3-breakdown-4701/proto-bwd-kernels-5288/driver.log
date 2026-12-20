@@ -1,0 +1,107 @@
+2026-12-20T17:49:10Z lock acquired mode=verify round=0
+2026-12-20T17:50:32Z verify b-base rc=0 pass=true
+2026-12-20T17:51:54Z verify b-p3 rc=0 pass=true
+2026-12-20T17:53:17Z verify b-p4 rc=0 pass=true
+2026-12-20T17:54:39Z verify b-p3p4 rc=0 pass=true
+2026-12-20T17:56:02Z verify s-base rc=0 pass=true
+2026-12-20T17:57:24Z verify s-p3 rc=0 pass=true
+2026-12-20T17:58:46Z verify s-p4 rc=0 pass=true
+2026-12-20T18:00:09Z verify s-p3p4 rc=0 pass=true
+2026-12-20T18:00:09Z VERIFY DONE
+2026-12-20T18:00:09Z lock released
+2026-12-20T18:00:09Z lock acquired mode=round round=1
+2026-12-20T18:00:49Z start trace b-base-r1 try=0
+2026-12-20T18:02:04Z done trace b-base-r1
+2026-12-20T18:02:44Z start trace b-p3-r1 try=0
+2026-12-20T18:03:57Z done trace b-p3-r1
+2026-12-20T18:04:38Z start trace b-p4-r1 try=0
+2026-12-20T18:05:51Z done trace b-p4-r1
+2026-12-20T18:06:31Z start trace b-p3p4-r1 try=0
+2026-12-20T18:07:44Z done trace b-p3p4-r1
+2026-12-20T18:08:25Z start trace s-base-r1 try=0
+2026-12-20T18:09:38Z done trace s-base-r1
+2026-12-20T18:10:19Z start trace s-p3-r1 try=0
+2026-12-20T18:11:32Z done trace s-p3-r1
+2026-12-20T18:12:12Z start trace s-p4-r1 try=0
+2026-12-20T18:13:26Z done trace s-p4-r1
+2026-12-20T18:14:06Z start trace s-p3p4-r1 try=0
+2026-12-20T18:15:21Z done trace s-p3p4-r1
+2026-12-20T18:15:21Z ROUND 1 DONE
+2026-12-20T18:15:21Z lock released
+2026-12-20T18:15:21Z lock acquired mode=round round=2
+2026-12-20T18:16:01Z start trace b-p4-r2 try=0
+2026-12-20T18:17:14Z done trace b-p4-r2
+2026-12-20T18:17:55Z start trace b-p3p4-r2 try=0
+2026-12-20T18:19:08Z done trace b-p3p4-r2
+2026-12-20T18:19:48Z start trace s-base-r2 try=0
+2026-12-20T18:21:02Z done trace s-base-r2
+2026-12-20T18:21:42Z start trace s-p3-r2 try=0
+2026-12-20T18:22:56Z done trace s-p3-r2
+2026-12-20T18:23:36Z start trace s-p4-r2 try=0
+2026-12-20T18:24:50Z done trace s-p4-r2
+2026-12-20T18:25:30Z start trace s-p3p4-r2 try=0
+2026-12-20T18:26:44Z done trace s-p3p4-r2
+2026-12-20T18:27:24Z start trace b-base-r2 try=0
+2026-12-20T18:28:38Z done trace b-base-r2
+2026-12-20T18:29:18Z start trace b-p3-r2 try=0
+2026-12-20T18:30:31Z done trace b-p3-r2
+2026-12-20T18:30:31Z ROUND 2 DONE
+2026-12-20T18:30:31Z lock released
+2026-12-20T18:30:31Z lock acquired mode=round round=3
+2026-12-20T18:31:11Z start trace s-base-r3 try=0
+2026-12-20T18:32:25Z done trace s-base-r3
+2026-12-20T18:33:06Z start trace s-p3-r3 try=0
+2026-12-20T18:34:20Z done trace s-p3-r3
+2026-12-20T18:35:00Z start trace s-p4-r3 try=0
+2026-12-20T18:36:14Z done trace s-p4-r3
+2026-12-20T18:36:54Z start trace s-p3p4-r3 try=0
+2026-12-20T18:38:08Z done trace s-p3p4-r3
+2026-12-20T18:38:48Z start trace b-base-r3 try=0
+2026-12-20T18:40:02Z done trace b-base-r3
+2026-12-20T18:40:42Z start trace b-p3-r3 try=0
+2026-12-20T18:41:55Z done trace b-p3-r3
+2026-12-20T18:42:36Z start trace b-p4-r3 try=0
+2026-12-20T18:43:49Z done trace b-p4-r3
+2026-12-20T18:44:29Z start trace b-p3p4-r3 try=0
+2026-12-20T18:45:43Z done trace b-p3p4-r3
+2026-12-20T18:45:43Z ROUND 3 DONE
+2026-12-20T18:45:43Z lock released
+2026-12-20T18:45:43Z lock acquired mode=round round=4
+2026-12-20T18:46:23Z start trace s-p4-r4 try=0
+2026-12-20T18:47:37Z done trace s-p4-r4
+2026-12-20T18:48:17Z start trace s-p3p4-r4 try=0
+2026-12-20T18:49:31Z done trace s-p3p4-r4
+2026-12-20T18:50:11Z start trace b-base-r4 try=0
+2026-12-20T18:51:25Z done trace b-base-r4
+2026-12-20T18:52:05Z start trace b-p3-r4 try=0
+2026-12-20T18:53:19Z done trace b-p3-r4
+2026-12-20T18:53:59Z start trace b-p4-r4 try=0
+2026-12-20T18:55:12Z done trace b-p4-r4
+2026-12-20T18:55:52Z start trace b-p3p4-r4 try=0
+2026-12-20T18:57:06Z done trace b-p3p4-r4
+2026-12-20T18:57:46Z start trace s-base-r4 try=0
+2026-12-20T18:59:00Z done trace s-base-r4
+2026-12-20T18:59:40Z start trace s-p3-r4 try=0
+2026-12-20T19:00:54Z done trace s-p3-r4
+2026-12-20T19:00:54Z ROUND 4 DONE
+2026-12-20T19:00:54Z lock released
+2026-12-20T19:00:54Z lock acquired mode=round round=5
+2026-12-20T19:01:34Z start trace s-p3p4-r5 try=0
+2026-12-20T19:02:48Z done trace s-p3p4-r5
+2026-12-20T19:03:28Z start trace s-p4-r5 try=0
+2026-12-20T19:04:42Z done trace s-p4-r5
+2026-12-20T19:05:22Z start trace s-p3-r5 try=0
+2026-12-20T19:06:36Z done trace s-p3-r5
+2026-12-20T19:07:17Z start trace s-base-r5 try=0
+2026-12-20T19:08:30Z done trace s-base-r5
+2026-12-20T19:09:11Z start trace b-p3p4-r5 try=0
+2026-12-20T19:10:24Z done trace b-p3p4-r5
+2026-12-20T19:11:04Z start trace b-p4-r5 try=0
+2026-12-20T19:12:17Z done trace b-p4-r5
+2026-12-20T19:12:58Z start trace b-p3-r5 try=0
+2026-12-20T19:14:11Z done trace b-p3-r5
+2026-12-20T19:14:51Z start trace b-base-r5 try=0
+2026-12-20T19:16:05Z done trace b-base-r5
+2026-12-20T19:16:05Z ROUND 5 DONE
+2026-12-20T19:16:05Z lock released
+2026-12-20T19:16:05Z aggregate done

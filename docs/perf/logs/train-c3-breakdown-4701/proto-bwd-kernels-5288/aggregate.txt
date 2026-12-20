@@ -1,0 +1,79 @@
+== 0. 正しさ（--verify-replay 60・metal・全部入り spin。不一致 0・pass・変種の計数が 0 でない）
+b-base ok=True pass=True mismatch_elems=0 replayed_steps=59 dispatches=None
+b-p3 ok=True pass=True mismatch_elems=0 replayed_steps=59 dispatches={'base': 0, 'p3': 60, 'p4': 0, 'p3p4': 0}
+b-p4 ok=True pass=True mismatch_elems=0 replayed_steps=59 dispatches={'base': 0, 'p3': 0, 'p4': 60, 'p3p4': 0}
+b-p3p4 ok=True pass=True mismatch_elems=0 replayed_steps=59 dispatches={'base': 0, 'p3': 0, 'p4': 0, 'p3p4': 60}
+s-base ok=True pass=True mismatch_elems=0 replayed_steps=59 dispatches=None
+s-p3 ok=True pass=True mismatch_elems=0 replayed_steps=59 dispatches={'base': 0, 'p3': 60, 'p4': 0, 'p3p4': 0}
+s-p4 ok=True pass=True mismatch_elems=0 replayed_steps=59 dispatches={'base': 0, 'p3': 0, 'p4': 60, 'p3p4': 0}
+s-p3p4 ok=True pass=True mismatch_elems=0 replayed_steps=59 dispatches={'base': 0, 'p3': 0, 'p4': 0, 'p3p4': 60}
+
+== 1. run の有効性（trace。計測 80 step・5 round）
+b-base-r1 有効 step=5416.5 period=5413.5 loss_first=2.1988368
+b-base-r2 有効 step=5412.8 period=5411.2 loss_first=2.1988368
+b-base-r3 有効 step=5412.4 period=5412.0 loss_first=2.1988368
+b-base-r4 有効 step=5423.5 period=5425.8 loss_first=2.1988368
+b-base-r5 有効 step=5413.3 period=5411.5 loss_first=2.1988368
+b-p3-r1 有効 step=5238.5 period=5234.7 loss_first=2.1988368
+b-p3-r2 有効 step=5238.4 period=5239.0 loss_first=2.1988368
+b-p3-r3 有効 step=5230.5 period=5231.1 loss_first=2.1988368
+b-p3-r4 有効 step=5232.2 period=5227.1 loss_first=2.1988368
+b-p3-r5 有効 step=5243.7 period=5245.0 loss_first=2.1988368
+b-p4-r1 有効 step=5411.9 period=5408.1 loss_first=2.1988368
+b-p4-r2 有効 step=5408.1 period=5406.9 loss_first=2.1988368
+b-p4-r3 有効 step=5412.5 period=5410.5 loss_first=2.1988368
+b-p4-r4 有効 step=5413.6 period=5408.9 loss_first=2.1988368
+b-p4-r5 有効 step=5414.9 period=5416.0 loss_first=2.1988368
+b-p3p4-r1 有効 step=5246.5 period=5246.4 loss_first=2.1988368
+b-p3p4-r2 有効 step=5234.7 period=5234.5 loss_first=2.1988368
+b-p3p4-r3 有効 step=5260.4 period=5258.1 loss_first=2.1988368
+b-p3p4-r4 有効 step=5237.9 period=5241.9 loss_first=2.1988368
+b-p3p4-r5 有効 step=5246.9 period=5246.6 loss_first=2.1988368
+s-base-r1 有効 step=5439.5 period=5440.1 loss_first=2.1988368
+s-base-r2 有効 step=5432.7 period=5436.5 loss_first=2.1988368
+s-base-r3 有効 step=5426.8 period=5426.7 loss_first=2.1988368
+s-base-r4 有効 step=5426.4 period=5423.0 loss_first=2.1988368
+s-base-r5 有効 step=5432.4 period=5433.1 loss_first=2.1988368
+s-p3-r1 有効 step=5247.7 period=5247.6 loss_first=2.1988368
+s-p3-r2 有効 step=5260.1 period=5259.9 loss_first=2.1988368
+s-p3-r3 有効 step=5256.8 period=5254.4 loss_first=2.1988368
+s-p3-r4 有効 step=5261.7 period=5263.4 loss_first=2.1988368
+s-p3-r5 有効 step=5251.0 period=5250.2 loss_first=2.1988368
+s-p4-r1 有効 step=5427.8 period=5429.7 loss_first=2.1988368
+s-p4-r2 有効 step=5440.5 period=5433.8 loss_first=2.1988368
+s-p4-r3 有効 step=5436.3 period=5444.2 loss_first=2.1988368
+s-p4-r4 有効 step=5431.6 period=5430.8 loss_first=2.1988368
+s-p4-r5 有効 step=5434.9 period=5433.6 loss_first=2.1988368
+s-p3p4-r1 有効 step=5277.0 period=5276.8 loss_first=2.1988368
+s-p3p4-r2 有効 step=5266.7 period=5264.3 loss_first=2.1988368
+s-p3p4-r3 有効 step=5266.8 period=5261.7 loss_first=2.1988368
+s-p3p4-r4 有効 step=5261.0 period=5264.4 loss_first=2.1988368
+s-p3p4-r5 有効 step=5256.2 period=5257.6 loss_first=2.1988368
+loss_first（全 run）: [2.1988368] → 一致 True
+有効 run 数: b-base 5／5・b-p3 5／5・b-p4 5／5・b-p3p4 5／5・s-base 5／5・s-p3 5／5・s-p4 5／5・s-p3p4 5／5
+
+== 2. 分割なし（b）の cb の GPU 時間（µs。5 run の中央値（min–max））
+b-base: G2（cb2）2602.0（2597.4–2611.9）／G1（cb1）2195.6（2193.0–2196.1）／G 4797.8（4791.0–4808.0）／step 5413.3（5412.4–5423.5）
+b-p3: G2（cb2）2426.8（2423.7–2432.7）／G1（cb1）2194.9（2192.8–2196.3）／G 4621.3（4617.0–4628.1）／step 5238.4（5230.5–5243.7）
+b-p4: G2（cb2）2599.8（2599.2–2601.1）／G1（cb1）2195.0（2193.9–2197.9）／G 4794.4（4793.2–4798.3）／step 5412.5（5408.1–5414.9）
+b-p3p4: G2（cb2）2431.2（2430.3–2435.5）／G1（cb1）2194.0（2192.4–2200.3）／G 4626.3（4624.3–4635.1）／step 5246.5（5234.7–5260.4）
+-- base との差（変種の中央値 − base の中央値。幅は導かない。目安 29.4 µs は §44.2 の S_pair で判定ではない）
+b-p3: g2 -175.2（round 別の差 [-180.9, -175.0, -173.6, -187.7, -169.4]・全 round で減）／g -176.6（round 別の差 [-183.0, -171.7, -172.4, -191.0, -169.7]・全 round で減）／step -174.9（round 別の差 [-178.0, -174.4, -181.9, -191.3, -169.6]・全 round で減）
+b-p4: g2 -2.2（round 別の差 [-8.1, -2.4, +3.8, -12.1, -2.8]・向きが割れる）／g -3.4（round 別の差 [-5.9, -0.3, +5.4, -14.0, -4.7]・向きが割れる）／step -0.8（round 別の差 [-4.6, -4.7, +0.1, -9.9, +1.6]・向きが割れる）
+b-p3p4: g2 -170.9（round 別の差 [-177.7, -171.5, -162.5, -176.4, -170.9]・全 round で減）／g -171.5（round 別の差 [-177.9, -170.5, -155.9, -180.1, -172.8]・全 round で減）／step -166.8（round 別の差 [-170.0, -178.1, -152.0, -185.6, -166.4]・全 round で減）
+
+== 3. 分割あり（s）の融合逆伝播の排他時間と cb2 の和（µs。5 run の中央値（min–max））
+s-base: 融合逆伝播 2218.8（2216.6–2228.3）／U2（cb2 の和）2595.5（2592.0–2600.1）／U1 2195.1（2194.4–2196.5）／step 5432.4（5426.4–5439.5）
+s-p3: 融合逆伝播 2048.1（2041.3–2049.2）／U2（cb2 の和）2424.2（2418.4–2427.3）／U1 2195.4（2194.0–2197.0）／step 5256.8（5247.7–5261.7）
+s-p4: 融合逆伝播 2224.4（2217.8–2225.3）／U2（cb2 の和）2593.2（2589.8–2596.6）／U1 2195.3（2193.7–2196.5）／step 5434.9（5427.8–5440.5）
+s-p3p4: 融合逆伝播 2054.1（2047.7–2056.8）／U2（cb2 の和）2429.0（2421.2–2435.2）／U1 2195.6（2194.6–2198.5）／step 5266.7（5256.2–5277.0）
+-- base との差（変種の中央値 − base の中央値。幅は導かない）
+s-p3: bwd -170.8（round 別の差 [-173.0, -180.2, -169.6, -168.0, -175.7]・全 round で減）／u2 -171.3（round 別の差 [-176.2, -175.8, -164.7, -169.1, -177.1]・全 round で減）／step -175.6（round 別の差 [-191.8, -172.6, -170.0, -164.7, -181.4]・全 round で減）
+s-p4: bwd +5.6（round 別の差 [+0.4, -3.9, +6.4, +1.1, +8.3]・向きが割れる）／u2 -2.3（round 別の差 [-0.9, -10.3, +4.6, -3.4, -2.3]・向きが割れる）／step +2.5（round 別の差 [-11.7, +7.8, +9.5, +5.2, +2.5]・向きが割れる）
+s-p3p4: bwd -164.8（round 別の差 [-162.3, -174.2, -168.1, -161.6, -169.3]・全 round で減）／u2 -166.6（round 別の差 [-167.2, -164.9, -164.6, -164.6, -174.3]・全 round で減）／step -165.7（round 別の差 [-162.5, -166.0, -160.0, -165.4, -176.2]・全 round で減）
+
+== 4. 分割による伸び（s の U2 ÷ b の G2。規則 5%。変種ごと）
+base: U2 2595.5 ÷ G2 2602.0 = 0.9975（-0.25%）→ 成立
+p3: U2 2424.2 ÷ G2 2426.8 = 0.9990（-0.10%）→ 成立
+p4: U2 2593.2 ÷ G2 2599.8 = 0.9975（-0.25%）→ 成立
+p3p4: U2 2429.0 ÷ G2 2431.2 = 0.9991（-0.09%）→ 成立
