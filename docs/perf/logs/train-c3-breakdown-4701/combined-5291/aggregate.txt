@@ -1,0 +1,96 @@
+# #5290 集計（aggregate_5290.py。診断値・baseline にしない）
+
+## 1. hard 条件の不成立
+- なし
+
+## 2. 先行確認（--verify-replay 60）
+- wait: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+- spin: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+- off: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+- pre: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_deferred_commits": 59, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 59, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 59}
+- mask: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {"export": 58}, "replay_prefetch_mask_staged": 116, "replay_prefetch_mask_used": 58}
+- p3: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 60, "p3p4": 0, "p4": 0}}
+- all: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 60, "p3p4": 0, "p4": 0}, "replay_deferred_commits": 59, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 59, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 59, "replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {"export": 58}, "replay_prefetch_mask_staged": 116, "replay_prefetch_mask_used": 58}
+- p4: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_bwd_kernel": "p4", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 0, "p3p4": 0, "p4": 60}}
+- p3p4: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_bwd_kernel": "p3p4", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 0, "p3p4": 60, "p4": 0}}
+
+## 3. step 時間（µs。plain の step_us_median。5 round の中央値〔min〜max〕）
+| 腕 | step | r1〜r5 |
+|---|---|---|
+| wait | 5554.7〔5537.6〜5565.2〕 | 5552.6・5565.2・5554.7・5561.2・5537.6 |
+| spin | 5329.4〔5325.6〜5340.1〕 | 5340.1・5335.5・5325.6・5329.4・5328.9 |
+| off | 5326.3〔5321.3〜5330.8〕 | 5324.5・5330.8・5326.3・5321.3・5330.0 |
+| pre | 5292.3〔5282.3〜5295.3〕 | 5282.3・5292.9・5295.3・5282.8・5292.3 |
+| mask | 5288.0〔5285.3〜5291.0〕 | 5286.5・5289.8・5291.0・5285.3・5288.0 |
+| p3 | 5151.0〔5149.0〜5154.1〕 | 5151.0・5152.8・5149.0・5150.5・5154.1 |
+| all | 5067.1〔5059.2〜5068.9〕 | 5068.7・5061.0・5067.1・5059.2・5068.9 |
+| mlx_compile | 5185.6〔5176.4〜5208.6〕 | 5185.6・5180.7・5176.4・5190.1・5208.6 |
+
+## 4. 判定（Δ = med(左) − med(右)。S_pair は 2 腕の round の範囲の大きい方）
+| 種別 | 対 | Δ（µs） | 右比 | S_pair | 判定 | round ごとの差 |
+|---|---|---|---|---|---|---|
+| 判定 | pre − off | -34.0 | -0.64% | 13.0 | pre が短い | -42.2・-37.9・-31.0・-38.5・-37.7（左が短い round 5/5） |
+| 判定 | mask − off | -38.3 | -0.72% | 9.5 | mask が短い | -38.0・-41.0・-35.3・-36.0・-42.0（左が短い round 5/5） |
+| 判定 | p3 − off | -175.3 | -3.29% | 9.5 | p3 が短い | -173.5・-178.0・-177.3・-170.8・-175.9（左が短い round 5/5） |
+| 判定 | all − off | -259.2 | -4.87% | 9.7 | all が短い | -255.8・-269.8・-259.2・-262.1・-261.1（左が短い round 5/5） |
+| 判定 | all − spin | -262.3 | -4.92% | 14.5 | all が短い | -271.4・-274.5・-258.5・-270.2・-260.0（左が短い round 5/5） |
+| 判定 | all − mlx_compile | -118.5 | -2.28% | 32.2 | all が短い | -116.9・-119.7・-109.3・-130.9・-139.7（左が短い round 5/5） |
+| 記録 | off − spin | -3.1 | -0.06% | 14.5 | 差なし | -15.6・-4.7・+0.7・-8.1・+1.1（左が短い round 3/5） |
+| 記録 | spin − wait | -225.3 | -4.06% | 27.6 | spin が短い | -212.5・-229.7・-229.1・-231.8・-208.7（左が短い round 5/5） |
+| 記録 | spin − mlx_compile | +143.8 | +2.77% | 32.2 | spin が長い | +154.5・+154.8・+149.2・+139.3・+120.3（左が短い round 0/5） |
+| 記録 | wait − mlx_compile | +369.1 | +7.12% | 32.2 | wait が長い | +367.0・+384.5・+378.3・+371.1・+329.0（左が短い round 0/5） |
+| 記録 | off − mlx_compile | +140.7 | +2.71% | 32.2 | off が長い | +138.9・+150.1・+149.9・+131.2・+121.4（左が短い round 0/5） |
+| 記録 | pre − spin | -37.1 | -0.70% | 14.5 | pre が短い | -57.8・-42.6・-30.3・-46.6・-36.6（左が短い round 5/5） |
+| 記録 | mask − spin | -41.4 | -0.78% | 14.5 | mask が短い | -53.6・-45.7・-34.6・-44.1・-40.9（左が短い round 5/5） |
+| 記録 | p3 − spin | -178.4 | -3.35% | 14.5 | p3 が短い | -189.1・-182.7・-176.6・-178.9・-174.8（左が短い round 5/5） |
+| 記録 | all − wait | -487.6 | -8.78% | 27.6 | all が短い | -483.9・-504.2・-487.6・-502.0・-468.7（左が短い round 5/5） |
+
+加算性の記録（判定ではない。測った Δ だけ。単独の見込みの和は使わない）: all − off = -259.2 µs、pre − off・mask − off・p3 − off の和 = -247.6 µs（差 -11.6 µs）
+
+## 5. CPU 時間（/usr/bin/time -l の user + sys。プロセス全体。中央値〔min〜max〕）
+| 腕 | user+sys（s） | real（s） | (user+sys)/real | ÷ 70 step（µs/step） | 同じ round の − off（µs/step） | n |
+|---|---|---|---|---|---|---|
+| wait | 0.04〔0.04〜0.04〕 | 0.46〔0.45〜0.46〕 | 0.087〔0.087〜0.089〕 | 571.4 | -5285.7〔-5285.7〜-5285.7〕 | 5 |
+| spin | 0.41〔0.41〜0.41〕 | 0.43〔0.43〜0.43〕 | 0.953〔0.953〜0.953〕 | 5857.1 | 0.0〔0.0〜0.0〕 | 5 |
+| off | 0.41〔0.41〜0.41〕 | 0.43〔0.43〜0.43〕 | 0.953〔0.953〜0.953〕 | 5857.1 | 0.0〔0.0〜0.0〕 | 5 |
+| pre | 0.41〔0.40〜0.41〕 | 0.43〔0.42〜0.43〕 | 0.953〔0.952〜0.953〕 | 5857.1 | 0.0〔-142.9〜0.0〕 | 5 |
+| mask | 0.41〔0.41〜0.41〕 | 0.43〔0.43〜0.43〕 | 0.953〔0.953〜0.953〕 | 5857.1 | 0.0〔0.0〜0.0〕 | 5 |
+| p3 | 0.40〔0.40〜0.40〕 | 0.42〔0.42〜0.42〕 | 0.952〔0.952〜0.952〕 | 5714.3 | -142.9〔-142.9〜-142.9〕 | 5 |
+| all | 0.39〔0.39〜0.39〕 | 0.41〔0.41〜0.41〕 | 0.951〔0.951〜0.951〕 | 5571.4 | -285.7〔-285.7〜-285.7〕 | 5 |
+| mlx_compile | 0.12〔0.11〜0.12〕 | 0.47〔0.45〜0.48〕 | 0.250〔0.244〜0.255〕 | 1714.3 | -4142.9〔-4285.7〜-4142.9〕 | 5 |
+
+## 6. スイッチのカウンタ（plain の run ごと。プロセス全体の累計）
+- r1 pre: spin_waits=140 spin_fallbacks=0 {"replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69}
+- r2 pre: spin_waits=140 spin_fallbacks=0 {"replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69}
+- r3 pre: spin_waits=140 spin_fallbacks=0 {"replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69}
+- r4 pre: spin_waits=140 spin_fallbacks=0 {"replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69}
+- r5 pre: spin_waits=140 spin_fallbacks=0 {"replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69}
+- r1 mask: spin_waits=140 spin_fallbacks=0 {"replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r2 mask: spin_waits=140 spin_fallbacks=0 {"replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r3 mask: spin_waits=140 spin_fallbacks=0 {"replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r4 mask: spin_waits=140 spin_fallbacks=0 {"replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r5 mask: spin_waits=140 spin_fallbacks=0 {"replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r1 p3: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}}
+- r2 p3: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}}
+- r3 p3: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}}
+- r4 p3: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}}
+- r5 p3: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}}
+- r1 all: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}, "replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69, "replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r2 all: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}, "replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69, "replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r3 all: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}, "replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69, "replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r4 all: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}, "replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69, "replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r5 all: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}, "replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69, "replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+
+spin の腕（spin・off・pre・mask・p3・all）の replay_spin_fallbacks（予算超過で wait に落ちた cb の数）:
+- spin: [0, 0, 0, 0, 0]
+- off: [0, 0, 0, 0, 0]
+- pre: [0, 0, 0, 0, 0]
+- mask: [0, 0, 0, 0, 0]
+- p3: [0, 0, 0, 0, 0]
+- all: [0, 0, 0, 0, 0]

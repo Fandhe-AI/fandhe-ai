@@ -3457,3 +3457,101 @@ encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step �
   - 測定の間も、ssh で駆動の進み具合を見ていた（60 秒間隔の完了待ち・約 3 分ごとの `tail`・ゲート待ちの間の `ps` 1 回）。測定中に同じ機体で別コマンドを走らせない規則に触れる。trace の run のゲート発火は 0 回で、base の G1 の範囲は 2192.4〜2194.9 µs と狭く、影響は見えない。
   - 手順に書いた名前から変えた点が 2 つある: ビルドの lock の owner は `claude-5282-build`（PROCEDURE.txt に書いたとおり。依頼文の `claude-5282` から分けた）、本計測の作業先は `~/work/i5282-m`（動作確認の `~/work/i5282-w` と分けた）。
 - 採否と次の手は決めていない。fandhe-edge-model には書いていない。
+
+## 47. 試作 3 つ（先行 encode・マスクの前倒し・P3）を単独・全部 on で spin・wait・MLX の step_compile と同じ回に測る（#5291）
+
+§43 の全部入りの再生（段 2a・Metal・下ろし方 B・encode lean・GPU 側の非有限検査・前倒し l2・spin）に、push しないローカルの試作 3 つ（#5285 の cb2 の先行 encode〔A〕・#5287 の次 step の dropout マスクの前倒し〔C1〕・#5288 の融合逆伝播カーネルの P3）を、単独と全部 on で載せ、main の wait・spin と、同じ回の MLX 0.32.2 GPU step_compile と並べた（#5290 で固定した手順）。統合はローカルのブランチ `proto/5278-all`（`fcbcaf229`。main `9aadeab0d` に 3 つの試作を merge したもの）。Apple M4（Mac mini）・T=135・batch 64・層 0・mask add・`--fused-pool public`・warmup 10・60 step・5 round。**値はすべて試作の診断値で、baseline にしない。** main の crates/・scripts/・公開面・依存・許容誤差は変えていない。
+
+**結論（事前の規則どおりの判定）: 3 つの試作は単独でも全部 on でも、同じバイナリの全部 off（off）より短いと判定された。全 round で短い（5/5）。off との差は、先行 encode が −34.0 µs（S_pair 13.0）・マスクの前倒しが −38.3 µs（9.5）・P3 が −175.3 µs（9.5）・全部 on が −259.2 µs（−4.87%・9.7）。全部 on（5067.1 µs）は main の spin（5329.4 µs）より −262.3 µs（14.5）短く、同じ回の MLX GPU step_compile（5185.6 µs）より −118.5 µs（−2.28%・S_pair 32.2）短い。同じ回の spin は MLX より +143.8 µs 長かった（記録）。** 統合のバイナリの全部 off は main の spin と差なし（−3.1 µs・14.5。記録）。全 9 腕の `--verify-replay 60` は不一致 0・step ごとの loss の bit 列は全腕で一致。MLX の AdamW は bias 補正なしの式で、MLX との比は補正の差を含む（§42・§43 と同じ）。数字の出典は `docs/perf/logs/train-c3-breakdown-4701/combined-5291/aggregate.txt`。採否・本実装は所有者が決める。実装の issue は起票していない。
+
+- 条件: Apple M4（Mac mini）・2026-12-20 UTC 22:27Z〜23:37Z（hw-lock〔owner `claude-5290`〕を全体で 1 回取得。ほかの owner はいなかった。10 時間の上限には達していない）。1 round は plain の 8 run（wait・spin・off・pre・mask・p3・all・mlx_compile）で、順は `combined-5290/PROCEDURE.txt` の固定表。trace は取っていない。
+- 腕（fandhe-ai は共通の `--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --replay on --replay-lowering b --replay-prefetch l2` の後）: wait・spin は main のバイナリで `--replay-wait wait`・`spin`。off は統合のバイナリで `--replay-wait spin`（スイッチ全部 off の対照。判定の基準）。pre は off に `--replay-pre-encode on`、mask は `--replay-prefetch-mask on`、p3 は `--replay-bwd-kernel p3`、all は 3 つ全部。MLX は `~/mlx-c3/c3_bench.py --device gpu --mode step_compile`（既存の venv）。全 run を `/usr/bin/time -l` の下で流した。P4・2 つ組の腕は時間では測っていない（理由は PROCEDURE。P4・P3+P4 は先行確認だけ）。
+- 版: main `9aadeab0d`（base.bin）・統合 `fcbcaf229`（tree `905607ee009497348bc5f79f07e7d96fc2f655bc`。ローカルの `proto/5278-all` が `fcbcaf229` を指していることを測る前に確かめた）。手順・駆動・集計は main の `6472355c4` の版（`combined-5290/`）で、測り始めてから規則は変えていない。sha256 は `combined-5291/bin-sha256.txt`: driver.sh `4325ce916c8e16878fe05d658cb836cd19bbb593a2d6a27e92e0924ffe4f1815`・aggregate_5290.py `41500e86b6fdd572bd3e225bf161f519b642686d09a61b4498b49f0074cc1572`・base.bin `9555db84…27c1`・int.bin `ac3d2360…10a7`。base.bin・int.bin は動作確認（#5290）の build と同じ sha256 だった。
+- hard 条件はすべて成立した（`aggregate.txt` の section 1 は「なし」）。先行確認の 9 腕は plain の前に駆動の verify-check（hard 条件・loss ビット列の一致）を通過した。on の腕のカウンタは効いていた（先行 encode: commits・deferred 69・discards・fallbacks 0・完了待ち 0。マスク: 使用 68 = staged 68。P3: dispatch 70）。全 run の replay_spin_fallbacks は 0。
+- ゲート: 事前・事後ゲートの発火は 0 回、捨てた run・取り直しは 0 本。
+
+### 47.1 step 時間（µs。plain。5 round の中央値〔min〜max〕）
+
+| 腕 | step | round（r1〜r5） |
+|---|---|---|
+| wait（main） | 5554.7〔5537.6〜5565.2〕 | 5552.6・5565.2・5554.7・5561.2・5537.6 |
+| spin（main） | 5329.4〔5325.6〜5340.1〕 | 5340.1・5335.5・5325.6・5329.4・5328.9 |
+| off（統合・スイッチ全部 off） | 5326.3〔5321.3〜5330.8〕 | 5324.5・5330.8・5326.3・5321.3・5330.0 |
+| pre（先行 encode） | 5292.3〔5282.3〜5295.3〕 | 5282.3・5292.9・5295.3・5282.8・5292.3 |
+| mask（マスクの前倒し） | 5288.0〔5285.3〜5291.0〕 | 5286.5・5289.8・5291.0・5285.3・5288.0 |
+| p3（P3） | 5151.0〔5149.0〜5154.1〕 | 5151.0・5152.8・5149.0・5150.5・5154.1 |
+| all（3 つ全部 on） | 5067.1〔5059.2〜5068.9〕 | 5068.7・5061.0・5067.1・5059.2・5068.9 |
+| MLX GPU step_compile | 5185.6〔5176.4〜5208.6〕 | 5185.6・5180.7・5176.4・5190.1・5208.6 |
+
+### 47.2 判定（Δ = med(左) − med(右)。負なら左が短い。S_pair は 2 腕の round の範囲の大きい方で、round は除かない）
+
+| 対 | Δ（µs） | 右比 | S_pair（µs） | 判定 | round ごとの差（左が短い round） |
+|---|---|---|---|---|---|
+| **pre − off** | −34.0 | −0.64% | 13.0 | **pre が短い** | −42.2・−37.9・−31.0・−38.5・−37.7（5/5） |
+| **mask − off** | −38.3 | −0.72% | 9.5 | **mask が短い** | −38.0・−41.0・−35.3・−36.0・−42.0（5/5） |
+| **p3 − off** | −175.3 | −3.29% | 9.5 | **p3 が短い** | −173.5・−178.0・−177.3・−170.8・−175.9（5/5） |
+| **all − off** | −259.2 | −4.87% | 9.7 | **all が短い** | −255.8・−269.8・−259.2・−262.1・−261.1（5/5） |
+| **all − spin** | −262.3 | −4.92% | 14.5 | **all が短い** | −271.4・−274.5・−258.5・−270.2・−260.0（5/5） |
+| **all − mlx_compile** | −118.5 | −2.28% | 32.2 | **all が短い** | −116.9・−119.7・−109.3・−130.9・−139.7（5/5） |
+| 記録: off − spin（統合のバイナリの対照） | −3.1 | −0.06% | 14.5 | 差なし | −15.6・−4.7・+0.7・−8.1・+1.1（3/5） |
+| 記録: spin − wait | −225.3 | −4.06% | 27.6 | spin が短い | −212.5・−229.7・−229.1・−231.8・−208.7（5/5） |
+| 記録: spin − mlx_compile | +143.8 | +2.77% | 32.2 | spin が長い | +154.5・+154.8・+149.2・+139.3・+120.3（0/5） |
+| 記録: wait − mlx_compile | +369.1 | +7.12% | 32.2 | wait が長い | +367.0・+384.5・+378.3・+371.1・+329.0（0/5） |
+| 記録: off − mlx_compile | +140.7 | +2.71% | 32.2 | off が長い | +138.9・+150.1・+149.9・+131.2・+121.4（0/5） |
+| 記録: pre − spin | −37.1 | −0.70% | 14.5 | pre が短い | −57.8・−42.6・−30.3・−46.6・−36.6（5/5） |
+| 記録: mask − spin | −41.4 | −0.78% | 14.5 | mask が短い | −53.6・−45.7・−34.6・−44.1・−40.9（5/5） |
+| 記録: p3 − spin | −178.4 | −3.35% | 14.5 | p3 が短い | −189.1・−182.7・−176.6・−178.9・−174.8（5/5） |
+| 記録: all − wait | −487.6 | −8.78% | 27.6 | all が短い | −483.9・−504.2・−487.6・−502.0・−468.7（5/5） |
+
+- 加算性の記録（判定ではない。測った Δ だけで、単独の見込みの和は使っていない）: all − off = −259.2 µs、pre − off・mask − off・p3 − off の和 = −247.6 µs（差 −11.6 µs）。区間が重ならない（設計記録 §7）という見立てと矛盾しない大きさだが、差の −11.6 µs は S_pair（約 10〜13 µs）と同程度で、足し算が成り立つとも言い切れない。
+- off は main の spin と差なし（−3.1 µs）で、統合のバイナリはスイッチ off では main の spin と同じとみてよい（記録）。
+- 各単独の Δ は、各試作の確認で得た参考値と同じ大きさだった（#5285 の参考計測 −30〜−45 µs、#5288 の P3 が cb2 の GPU 時間で −175.2 µs）。これらの参考値は判定には使っていない。マスクの前倒しは、設計記録 §5 の見込み（マスク生成 40.9〜46.7 µs）よりやや小さい −38.3 µs だった。
+- MLX との比（med ÷ med）: all 0.977・spin 1.028・off 1.027・wait 1.071。MLX との差は spin の +143.8 µs から、全部 on で −118.5 µs（MLX より短い側）に入った。MLX の AdamW は bias 補正なしの式で、この比は補正の差を含む。
+
+### 47.3 CPU 時間（plain の run。`/usr/bin/time -l` の user + sys。プロセス全体。5 run の中央値〔min〜max〕）
+
+| 腕 | user + sys（s） | (user + sys) ÷ real | ÷ 70 step（µs/step） | 同じ round の − off（µs/step） |
+|---|---|---|---|---|
+| wait | 0.04〔0.04〜0.04〕 | 0.087〔0.087〜0.089〕 | 571.4 | −5285.7 |
+| spin | 0.41〔0.41〜0.41〕 | 0.953 | 5857.1 | 0.0 |
+| off | 0.41〔0.41〜0.41〕 | 0.953 | 5857.1 | 0.0 |
+| pre | 0.41〔0.40〜0.41〕 | 0.953〔0.952〜0.953〕 | 5857.1 | 0.0〔−142.9〜0.0〕 |
+| mask | 0.41〔0.41〜0.41〕 | 0.953 | 5857.1 | 0.0 |
+| p3 | 0.40〔0.40〜0.40〕 | 0.952 | 5714.3 | −142.9 |
+| all | 0.39〔0.39〜0.39〕 | 0.951 | 5571.4 | −285.7 |
+| MLX GPU step_compile（参考） | 0.12〔0.11〜0.12〕 | 0.250〔0.244〜0.255〕 | 1714.3 | — |
+
+- 分解能は 10 ms（約 143 µs/step）。spin の腕はどれも待ちの間 1 core を使い（(user + sys) ÷ real が約 0.95）、試作 3 つはこれを減らさない。CPU 時間の差（p3 −142.9・all −285.7 µs/step）は、step が短くなった分に近く、分解能の 1〜2 単位。MLX は wait と同じく CPU が少ない側（wait の約 0.09 と spin の約 0.95 の間）。
+
+### 47.4 先行確認（`--verify-replay 60`。metal。eager と照合。時間は使わない）
+
+| 腕 | 引数 | rc・pass | 不一致 | 再生 step | 試作のカウンタ |
+|---|---|---|---|---|---|
+| wait | main・`--replay-wait wait` | 0・true | 0 | 59 | — |
+| spin | main・`--replay-wait spin` | 0・true | 0 | 59 | — |
+| off | 統合・スイッチ全部 off | 0・true | 0 | 59 | — |
+| pre | `--replay-pre-encode on` | 0・true | 0 | 59 | commits 59・deferred 59・discards・fallbacks 0・完了待ち 0 |
+| mask | `--replay-prefetch-mask on` | 0・true | 0 | 59 | staged 116・used 58・discarded {export: 58} |
+| p3 | `--replay-bwd-kernel p3` | 0・true | 0 | 59 | dispatch p3 60 |
+| all | 3 つ全部 | 0・true | 0 | 59 | 上の 3 つが同時に効いた |
+| p4（時間は測らない） | `--replay-bwd-kernel p4` | 0・true | 0 | 59 | dispatch p4 60 |
+| p3p4（時間は測らない） | `--replay-bwd-kernel p3p4` | 0・true | 0 | 59 | dispatch p3p4 60 |
+
+- 全 9 腕で置き場の使用回数は staged 116・hits 58・discarded {export: 58}。step ごとの `loss_replay_bits` の列（60 個）の sha256 は 9 腕で一致した（`k/*.lossbits.sha256`）。生の jsonl は `k/*.full.jsonl.gz`。
+
+### 47.5 候補ごとの採る価値の見込みと、本実装に要る承認（見込みは推定で、判定ではない。採否は決めていない）
+
+| 候補 | この回の結果（off 比） | 採る価値の見込み | 本実装に要る承認・確認 |
+|---|---|---|---|
+| 先行 encode（A・#5285） | −34.0 µs（−0.64%）・5/5 | 小さいが一貫して短い。cb2 の encode を CE と重ねる効果（gap1）。trace は取っていないので、重なりの内訳は未確認 | (1) `BackendOps` への 3 メソッドの追加（内部トレイト・既定実装つき。tensor-core は公開クレートなので `docs/compat-api-scope.md` §0 との突合）。(2) `Batch: Send` の SAFETY コメントが `Deferred` にも成り立つことの文面更新と security-auditor の確認。(3) `#[doc(hidden)]` の診断口（スイッチ・失敗注入・カウンタ）の扱い（失敗注入は外すか `cfg(test)` に限る）。新しい `unsafe`・数値契約・許容誤差・依存の変更はない |
+| マスクの前倒し（C1・#5287） | −38.3 µs（−0.72%）・5/5 | 小さいが一貫して短い。次 step のマスク生成を cb2 の GPU 実行中の窓へ移す効果（gap0）。呼び出し側が「次の seed を設定してから先読み」の順を守る前提（守らなければ毎回捨てるだけで正しさは損なわない） | tensor-core の `Xorshift64Star` への `Clone`・`PartialEq`・`Eq` の derive（内部クレート。facade は再公開しない。既存の `Generator::clone` のコメントが「`Xorshift64Star` に `Clone` を derive しない設計判断」と書いており、その判断の変更にあたる。`compat-api-scope.md` §0 との突合）。乱数の消費順は変えないので RNG 契約の承認は要らない（設計記録 §8 の 2） |
+| P3（#5288） | −175.3 µs（−3.29%）・5/5 | 3 つの中で最大。GPU 稼働の短縮（cb2 の GPU 時間で −175 µs という #5288 の値と同じ大きさ）。実データでの「速い経路に入る要素の割合」は測っていない | 証跡テスト `crates/backend-metal/tests/replay_c3_backward_source_evidence.rs` の `accumulation_shapes_follow_main`（「ネイティブ f32 の加算で合流しない」検査）を、P3 の条件つきネイティブ合流（`rc3b_native_ok` のときだけ）に合わせて変える承認。あわせて、逐語モデル `replay_c3_backward_model.rs` を P3 の合流まで広げる。数値契約・許容誤差・`unsafe`・公開 API・依存は変えていない（実機の bit 一致テストと `--verify-replay` で bit 一致） |
+| P4（#5288） | 時間は測っていない（先行確認だけ。不一致 0） | #5288 で効果が判別できず、本実装に進めない | — |
+| 3 つ全部 on | −259.2 µs（−4.87%）・5/5。MLX step_compile より −118.5 µs | 区間が重ならず、ほぼ足し算で効いた（加算性の記録 −11.6 µs 差）。MLX の step_compile を下回る側に入るが、spin は待ちの間 1 core を使う（opt-in の CPU・遅延の取引は変わらない） | 上の 3 候補の承認がそれぞれ要る。組み合わせて使うときの追加の承認は見つかっていない（3 スイッチの独立と bit 一致は統合ブランチで確認済み） |
+
+### 47.6 取り直し・ゲート・制約・手順からの逸脱
+
+- 取り直し・捨てた run は 0 本。事前・事後ゲートの発火は 0 回。先行確認 9 本・plain 40 本（5 round × 8 腕）はすべて成立した。計測前に固定した手順・判定規則・腕の順は、測り始めてから変えていない（`combined-5290/PROCEDURE.txt` の「実施記録」）。
+- 手順からの逸脱: なし。作業ディレクトリは `~/work/i5291`（手順の既定の `~/work/w5290` の代わり。環境変数 `C3_5290_DIR` で指定）。測っている間は Mac に追加の ssh をしていない（起動した 1 本の ssh で駆動のログを流した）。計測の終了後に、結果の取得と後片付けの ssh をした。
+- 制約: 試作のコードの値で、本実装は違う形になりうる。単独 3 つと全部 on の 1 通りで、2 つ組・P4 の時間は測っていない。Apple M4・1 台・1 区間・5 round。M5・M4 Max・CUDA・CPU・下ろし方 A は測っていない。trace は取っていないので、効果を完了通知の遅れ・GPU 開始の遅れ・GPU 稼働に分けていない。CPU 時間はプロセス全体の値で分解能 10 ms。電力・発熱・ほかのプロセスとの競合は測っていない。MLX との比は bias 補正の差を含む。
+- 試作のブランチ（`proto/5285-a-pre-encode`・`proto/5287-c1-mask`・`proto/5288-d-kernels`・`proto/5278-all`）は push していない。試作の diff の `unsafe` を含む追加行は 0 件（`git diff origin/main -- crates | grep '^+.*unsafe'`）。fandhe-edge-model には書いていない。
