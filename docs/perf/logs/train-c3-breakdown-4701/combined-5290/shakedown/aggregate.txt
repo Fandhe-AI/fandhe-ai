@@ -1,0 +1,111 @@
+# #5290 集計（aggregate_5290.py。診断値・baseline にしない）
+
+## 1. hard 条件の不成立
+- r2 wait: jsonl なし, driver.log に done なし（ゲート未通過）
+- r3 wait: jsonl なし, driver.log に done なし（ゲート未通過）
+- r4 wait: jsonl なし, driver.log に done なし（ゲート未通過）
+- r5 wait: jsonl なし, driver.log に done なし（ゲート未通過）
+- r2 spin: jsonl なし, driver.log に done なし（ゲート未通過）
+- r3 spin: jsonl なし, driver.log に done なし（ゲート未通過）
+- r4 spin: jsonl なし, driver.log に done なし（ゲート未通過）
+- r5 spin: jsonl なし, driver.log に done なし（ゲート未通過）
+- r2 off: jsonl なし, driver.log に done なし（ゲート未通過）
+- r3 off: jsonl なし, driver.log に done なし（ゲート未通過）
+- r4 off: jsonl なし, driver.log に done なし（ゲート未通過）
+- r5 off: jsonl なし, driver.log に done なし（ゲート未通過）
+- r2 pre: jsonl なし, driver.log に done なし（ゲート未通過）
+- r3 pre: jsonl なし, driver.log に done なし（ゲート未通過）
+- r4 pre: jsonl なし, driver.log に done なし（ゲート未通過）
+- r5 pre: jsonl なし, driver.log に done なし（ゲート未通過）
+- r2 mask: jsonl なし, driver.log に done なし（ゲート未通過）
+- r3 mask: jsonl なし, driver.log に done なし（ゲート未通過）
+- r4 mask: jsonl なし, driver.log に done なし（ゲート未通過）
+- r5 mask: jsonl なし, driver.log に done なし（ゲート未通過）
+- r2 p3: jsonl なし, driver.log に done なし（ゲート未通過）
+- r3 p3: jsonl なし, driver.log に done なし（ゲート未通過）
+- r4 p3: jsonl なし, driver.log に done なし（ゲート未通過）
+- r5 p3: jsonl なし, driver.log に done なし（ゲート未通過）
+- r2 all: jsonl なし, driver.log に done なし（ゲート未通過）
+- r3 all: jsonl なし, driver.log に done なし（ゲート未通過）
+- r4 all: jsonl なし, driver.log に done なし（ゲート未通過）
+- r5 all: jsonl なし, driver.log に done なし（ゲート未通過）
+- r2 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）
+- r3 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）
+- r4 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）
+- r5 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）
+
+## 2. 先行確認（--verify-replay 60）
+- wait: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+- spin: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+- off: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+- pre: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_deferred_commits": 59, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 59, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 59}
+- mask: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {"export": 58}, "replay_prefetch_mask_staged": 116, "replay_prefetch_mask_used": 58}
+- p3: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 60, "p3p4": 0, "p4": 0}}
+- all: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 60, "p3p4": 0, "p4": 0}, "replay_deferred_commits": 59, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 59, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 59, "replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {"export": 58}, "replay_prefetch_mask_staged": 116, "replay_prefetch_mask_used": 58}
+- p4: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_bwd_kernel": "p4", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 0, "p3p4": 0, "p4": 60}}
+- p3p4: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_bwd_kernel": "p3p4", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 0, "p3p4": 60, "p4": 0}}
+
+## 3. step 時間（µs。plain の step_us_median。5 round の中央値〔min〜max〕）
+| 腕 | step | r1〜r5 |
+|---|---|---|
+| wait | 不成立（n=1） | 5576.1・—・—・—・— |
+| spin | 不成立（n=1） | 5337.0・—・—・—・— |
+| off | 不成立（n=1） | 5321.2・—・—・—・— |
+| pre | 不成立（n=1） | 5287.1・—・—・—・— |
+| mask | 不成立（n=1） | 5288.8・—・—・—・— |
+| p3 | 不成立（n=1） | 5156.8・—・—・—・— |
+| all | 不成立（n=1） | 5066.9・—・—・—・— |
+| mlx_compile | 不成立（n=1） | 5211.1・—・—・—・— |
+
+## 4. 判定（Δ = med(左) − med(右)。S_pair は 2 腕の round の範囲の大きい方）
+| 種別 | 対 | Δ（µs） | 右比 | S_pair | 判定 | round ごとの差 |
+|---|---|---|---|---|---|---|
+| 判定 | pre − off | — | — | — | 判定不能（hard 条件の不成立: r2 pre: jsonl なし, driver.log に done なし（ゲート未通過）; r3 pre: jsonl なし, driver.log に done なし（ゲート未通過）; r4 pre: jsonl なし, driver.log に done なし（ゲート未通過）; r5 pre: jsonl なし, driver.log に done なし（ゲート未通過）; r2 off: jsonl なし, driver.log に done なし（ゲート未通過）; r3 off: jsonl なし, driver.log に done なし（ゲート未通過）; r4 off: jsonl なし, driver.log に done なし（ゲート未通過）; r5 off: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 判定 | mask − off | — | — | — | 判定不能（hard 条件の不成立: r2 mask: jsonl なし, driver.log に done なし（ゲート未通過）; r3 mask: jsonl なし, driver.log に done なし（ゲート未通過）; r4 mask: jsonl なし, driver.log に done なし（ゲート未通過）; r5 mask: jsonl なし, driver.log に done なし（ゲート未通過）; r2 off: jsonl なし, driver.log に done なし（ゲート未通過）; r3 off: jsonl なし, driver.log に done なし（ゲート未通過）; r4 off: jsonl なし, driver.log に done なし（ゲート未通過）; r5 off: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 判定 | p3 − off | — | — | — | 判定不能（hard 条件の不成立: r2 p3: jsonl なし, driver.log に done なし（ゲート未通過）; r3 p3: jsonl なし, driver.log に done なし（ゲート未通過）; r4 p3: jsonl なし, driver.log に done なし（ゲート未通過）; r5 p3: jsonl なし, driver.log に done なし（ゲート未通過）; r2 off: jsonl なし, driver.log に done なし（ゲート未通過）; r3 off: jsonl なし, driver.log に done なし（ゲート未通過）; r4 off: jsonl なし, driver.log に done なし（ゲート未通過）; r5 off: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 判定 | all − off | — | — | — | 判定不能（hard 条件の不成立: r2 all: jsonl なし, driver.log に done なし（ゲート未通過）; r3 all: jsonl なし, driver.log に done なし（ゲート未通過）; r4 all: jsonl なし, driver.log に done なし（ゲート未通過）; r5 all: jsonl なし, driver.log に done なし（ゲート未通過）; r2 off: jsonl なし, driver.log に done なし（ゲート未通過）; r3 off: jsonl なし, driver.log に done なし（ゲート未通過）; r4 off: jsonl なし, driver.log に done なし（ゲート未通過）; r5 off: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 判定 | all − spin | — | — | — | 判定不能（hard 条件の不成立: r2 all: jsonl なし, driver.log に done なし（ゲート未通過）; r3 all: jsonl なし, driver.log に done なし（ゲート未通過）; r4 all: jsonl なし, driver.log に done なし（ゲート未通過）; r5 all: jsonl なし, driver.log に done なし（ゲート未通過）; r2 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r3 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r4 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r5 spin: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 判定 | all − mlx_compile | — | — | — | 判定不能（hard 条件の不成立: r2 all: jsonl なし, driver.log に done なし（ゲート未通過）; r3 all: jsonl なし, driver.log に done なし（ゲート未通過）; r4 all: jsonl なし, driver.log に done なし（ゲート未通過）; r5 all: jsonl なし, driver.log に done なし（ゲート未通過）; r2 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r3 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r4 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r5 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 記録 | off − spin | — | — | — | 判定不能（hard 条件の不成立: r2 off: jsonl なし, driver.log に done なし（ゲート未通過）; r3 off: jsonl なし, driver.log に done なし（ゲート未通過）; r4 off: jsonl なし, driver.log に done なし（ゲート未通過）; r5 off: jsonl なし, driver.log に done なし（ゲート未通過）; r2 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r3 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r4 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r5 spin: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 記録 | spin − wait | — | — | — | 判定不能（hard 条件の不成立: r2 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r3 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r4 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r5 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r2 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r3 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r4 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r5 wait: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 記録 | spin − mlx_compile | — | — | — | 判定不能（hard 条件の不成立: r2 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r3 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r4 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r5 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r2 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r3 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r4 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r5 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 記録 | wait − mlx_compile | — | — | — | 判定不能（hard 条件の不成立: r2 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r3 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r4 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r5 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r2 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r3 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r4 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r5 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 記録 | off − mlx_compile | — | — | — | 判定不能（hard 条件の不成立: r2 off: jsonl なし, driver.log に done なし（ゲート未通過）; r3 off: jsonl なし, driver.log に done なし（ゲート未通過）; r4 off: jsonl なし, driver.log に done なし（ゲート未通過）; r5 off: jsonl なし, driver.log に done なし（ゲート未通過）; r2 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r3 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r4 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）; r5 mlx_compile: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 記録 | pre − spin | — | — | — | 判定不能（hard 条件の不成立: r2 pre: jsonl なし, driver.log に done なし（ゲート未通過）; r3 pre: jsonl なし, driver.log に done なし（ゲート未通過）; r4 pre: jsonl なし, driver.log に done なし（ゲート未通過）; r5 pre: jsonl なし, driver.log に done なし（ゲート未通過）; r2 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r3 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r4 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r5 spin: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 記録 | mask − spin | — | — | — | 判定不能（hard 条件の不成立: r2 mask: jsonl なし, driver.log に done なし（ゲート未通過）; r3 mask: jsonl なし, driver.log に done なし（ゲート未通過）; r4 mask: jsonl なし, driver.log に done なし（ゲート未通過）; r5 mask: jsonl なし, driver.log に done なし（ゲート未通過）; r2 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r3 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r4 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r5 spin: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 記録 | p3 − spin | — | — | — | 判定不能（hard 条件の不成立: r2 p3: jsonl なし, driver.log に done なし（ゲート未通過）; r3 p3: jsonl なし, driver.log に done なし（ゲート未通過）; r4 p3: jsonl なし, driver.log に done なし（ゲート未通過）; r5 p3: jsonl なし, driver.log に done なし（ゲート未通過）; r2 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r3 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r4 spin: jsonl なし, driver.log に done なし（ゲート未通過）; r5 spin: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+| 記録 | all − wait | — | — | — | 判定不能（hard 条件の不成立: r2 all: jsonl なし, driver.log に done なし（ゲート未通過）; r3 all: jsonl なし, driver.log に done なし（ゲート未通過）; r4 all: jsonl なし, driver.log に done なし（ゲート未通過）; r5 all: jsonl なし, driver.log に done なし（ゲート未通過）; r2 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r3 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r4 wait: jsonl なし, driver.log に done なし（ゲート未通過）; r5 wait: jsonl なし, driver.log に done なし（ゲート未通過）） | — |
+
+加算性の記録: 判定不能（いずれかの Δ が出ない）
+
+## 5. CPU 時間（/usr/bin/time -l の user + sys。プロセス全体。中央値〔min〜max〕）
+| 腕 | user+sys（s） | real（s） | (user+sys)/real | ÷ 70 step（µs/step） | 同じ round の − off（µs/step） | n |
+|---|---|---|---|---|---|---|
+| wait | 不成立（n=1） | | | | | 1 |
+| spin | 不成立（n=1） | | | | | 1 |
+| off | 不成立（n=1） | | | | | 1 |
+| pre | 不成立（n=1） | | | | | 1 |
+| mask | 不成立（n=1） | | | | | 1 |
+| p3 | 不成立（n=1） | | | | | 1 |
+| all | 不成立（n=1） | | | | | 1 |
+| mlx_compile | 不成立（n=1） | | | | | 1 |
+
+## 6. スイッチのカウンタ（plain の run ごと。プロセス全体の累計）
+- r1 pre: spin_waits=140 spin_fallbacks=0 {"replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69}
+- r1 mask: spin_waits=140 spin_fallbacks=0 {"replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+- r1 p3: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}}
+- r1 all: spin_waits=140 spin_fallbacks=0 {"replay_bwd_kernel": "p3", "replay_bwd_kernel_dispatches": {"base": 0, "p3": 70, "p3p4": 0, "p4": 0}, "replay_deferred_commits": 69, "replay_deferred_discards": 0, "replay_pre_encode": "on", "replay_pre_encode_commits": 69, "replay_pre_encode_discards": 0, "replay_pre_encode_fallbacks": 0, "replay_pre_encode_probe_max_waits": 0, "replay_pre_encode_probe_steps": 69, "replay_prefetch_mask": "on", "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68}
+
+spin の腕（spin・off・pre・mask・p3・all）の replay_spin_fallbacks（予算超過で wait に落ちた cb の数）:
+- spin: [0]
+- off: [0]
+- pre: [0]
+- mask: [0]
+- p3: [0]
+- all: [0]

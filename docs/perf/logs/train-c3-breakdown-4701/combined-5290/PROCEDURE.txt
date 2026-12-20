@@ -91,8 +91,14 @@ commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt�
 - trace は取らないので、効果を GPU 時間・空き時間に分けない。
 - CPU 時間はプロセス全体で 10 ms の分解能。電力・発熱・ほかのプロセスとの競合は測らない。
 
-動作確認の結果（2026-12-20。値は判定に使わない。結果は shakedown/）:
-（動作確認の後に書く）
+動作確認の結果（2026-12-20。ここで出た値は判定にも予想にも使わない。#5291 の測定とは別の区間で、規則に影響しない。結果は shakedown/、バイナリの sha256 は bin-sha256.txt）:
+- Linux（統合 `fcbcaf229`）: `cargo fmt --all --check`・`cargo clippy --workspace --all-targets -- -D warnings`（警告 0。Metal の cfg で Linux に dead_code は出ない）。autodiff・tensor-core・backend-metal・backend-cpu の `cargo test --no-fail-fast` と facade の全テスト（`cargo test -p fandhe-ai --no-fail-fast`。example の 30 件を含む）は全部通る。
+- Mac mini（Apple M4。hw-lock owner `claude-5278all`・ps ゲート前後・`ulimit -n 4096`・`--release --locked`）:
+  - 先行確認（統合 `e6f028735` の build。字句の証跡テスト 1 ファイルだけ `fcbcaf229` と違い、コードは同じ）: main の spin・全部 off・先行 encode 単独・マスク単独・P3・P4・P3+P4・全部 on（P3・P3+P4）の `--verify-replay 60` は全部 rc=0・pass:true・不一致 0・replayed_steps 59。step ごとの loss ビット列の sha256 は全腕で一致。on の腕は commits 59・fallbacks 0・deferred_commits 59・probe_max_waits 0、マスクの使用 58（staged 116・export で 58 を捨てる）、dispatches は腕の変種だけ 60。
+  - テスト（`e6f028735`）: autodiff lib・tensor-core lib・example・facade の `replay_c3_metal`（通常と `--ignored`）・backend-metal の `--ignored`（lib 241 件を含む。P3・P4 の実機の bit 一致テストを含む）は全部通る。backend-metal の通常テストは字句の証跡テスト 2 件が落ちた（上の統合ブランチの要約。P3 のシェーダー変更への追従漏れ。p5288 単体でも同じ）ので、期待を直した `fcbcaf229` で backend-metal の通常テスト（`--no-fail-fast`）・autodiff lib・example を流し直して全部通った。
+  - driver.sh を `C3_5290_ROUNDS=1` で流した（`fcbcaf229` と main `9aadeab0d` の build 2 本・先行確認 9 本・round 1 の plain 8 run。ゲートの発火・捨てた run は 0）。先行確認 9 本は全部 pass・loss ビット列の sha256 一致。round 1 の 8 腕（wait・spin・off・pre・mask・p3・all・mlx_compile）は全部動き、4. の hard 条件の不成立は round 1 に 0 件（aggregate_5290.py の出力。5 round に満たないので判定は「不成立」で、round 2〜5 が無いことの不成立は出る）。on の腕のカウンタは効いていた（plain の run で commits・deferred 69、マスクの使用 68、dispatches 70）。
+  - 集計は aggregate_5290.py の self-test と、この 1 round の実データで動いた。
+- 動作確認の値（shakedown/ の steps・aggregate.txt の step 時間・CPU 時間）は 1 round・1 回の値で、判定に使わない。#5291 は取り直す。
 
 実施記録（#5291 が測定後に追記する）:
 （未実施）
