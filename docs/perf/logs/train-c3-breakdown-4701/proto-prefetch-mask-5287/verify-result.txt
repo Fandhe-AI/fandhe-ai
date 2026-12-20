@@ -1,0 +1,10 @@
+verify-base-noprefetch rc=0 pass=true
+verify-prefetch-l2-maskoff rc=0 pass=true
+verify-prefetch-l2-maskoff-explicit rc=0 pass=true
+verify-prefetch-l2-maskon rc=0 pass=true
+autodiff-replay rc=0
+example rc=0
+replay_c3_metal rc=0
+test result: ok. 99 passed; 0 failed; 1 ignored; 0 measured; 2499 filtered out; finished in 0.03s
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.19s
