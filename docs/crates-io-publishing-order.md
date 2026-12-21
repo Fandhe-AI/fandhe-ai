@@ -872,6 +872,18 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > （タグ object `0f186245bfb1bbb96c1387f94639a8ed7ca6dd51`）。framework-compare のピン `fandhe-ai =0.17.1` は
 > 本公開では変えていない。
 
+> **追補（2026-12-21・v0.18.3 公開完了）**: `.github/workflows/release.yml`
+> （`crate: all`・`version: 0.18.3`・`mode: publish`・`expected_sha` `d918b8359c90ed46eb88dedbe07d465fc3f516f8`。
+> run 50794549206。事前の dry-run は run 50793810301〈成功・publish は skipped〉。公開 ref は main の
+> `d918b8359`＝#5321 の版上げ PR のマージ）により、公開対象 9 クレートの **v0.18.3 の公開を完了した**
+> （9 クレートとも sparse index で `0.18.3`・`yanked=false` を確認済み）。認証は crates.io の Trusted
+> Publishing（`auth: oidc`）。含まれる変更は、Metal の `fit_on` が `TransformerEncoderLayer` を受け付ける
+> #5320、公開の融合 Op で C3 型モデルを手組みする example `text_cnn_masked_max` と site のガイド節 #5317、
+> Metal 再生の encode legacy 経路の削除 #5318、コメント修正 #5316。facade の公開 API の形は 0.18.2 から変わらない。
+> リリースタグ `v0.18.3` は注釈付きタグでコミット `d918b8359` を指し、2026-12-21 に push 済み
+> （タグ object `7d997c65c46e0d89ca4be173efd1b849db7e0491`）。framework-compare のピン `fandhe-ai =0.17.1` は
+> 本公開では変えていない。
+
 > **追補（2026-12-07・v0.16.0 のタグの後付け）**: v0.16.0 は 2026-12-01 に旧
 > `crates.io release (all crates)` ワークフローの run 46588440699（head `bf0cf3dcf`）で 9 クレートとも
 > 公開済みだったが、リリースタグを付けていなかった。§11 の手順 4 に合わせ、注釈付きタグ `v0.16.0` を
@@ -1394,6 +1406,13 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2026-12-21（v0.18.3 公開完了）: `release.yml`（`crate: all`・`version: 0.18.3`・`mode: publish`・
+  `expected_sha` `d918b8359c90ed46eb88dedbe07d465fc3f516f8`〈#5321 の版上げ PR のマージ〉。run 50794549206。事前の
+  dry-run は run 50793810301〈成功〉）で公開対象 9 クレートの v0.18.3 の公開を完了した（9 クレートとも
+  sparse index で `0.18.3`・`yanked=false` を確認済み）。認証は Trusted Publishing（`auth: oidc`）。注釈付きタグ
+  `v0.18.3` は `d918b8359`（タグ object `7d997c65c46e0d89ca4be173efd1b849db7e0491`）。§10 の追補に記録した。
+  framework-compare のピン `=0.17.1` は変えていない。
+
 - 2026-12-21（v0.18.3 パッチリリース・バンプ）: 公開対象 9 クレートを lockstep で
   0.18.2 → 0.18.3 に上げた（所有者の公開指示 2026-12-21）。目的は、v0.18.2 以降の facade の変更
   （Metal の `fit_on` が `TransformerEncoderLayer` を受け付ける #5320〈MSE・SGD の範囲〉、公開の融合 Op で
@@ -1405,7 +1424,8 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。外部依存の版・checksum・source の変更はない。
   framework-compare のピン `=0.17.1` は変えていない（承認なし）。学習 step の再生は非公開・既定 OFF の
   まま。移行ノート `docs/migration/0.18.3.md` を新設した。公開（`release.yml`）と注釈付きタグ
-  `v0.18.3` の結果は、公開完了の記録に残す。
+  `v0.18.3` の結果は、公開完了の記録に残す。（追補: 2026-12-21 に `release.yml` run 50794549206 で公開し、
+  注釈付きタグ `v0.18.3` を `d918b8359` に付けた。上の「v0.18.3 公開完了」の項）
 
 - 2026-12-21（v0.18.2 公開完了）: `release.yml`（`crate: all`・`version: 0.18.2`・`mode: publish`・
   `expected_sha` `184fdf8292469d8a72a7e8e27d85ce7f9a0579d0`〈#5313 のマージ〉。run 50755229654。事前の
