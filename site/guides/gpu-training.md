@@ -74,7 +74,7 @@ ROCm は `Unsupported` です。
 
 ## 段階 3: `LayerNorm`・`Embedding`・`MultiheadAttention`（CPU・CUDA・Metal）
 
-`add_transformer_encoder`・`Mean` を除き、CUDA と Metal も CPU と同じ構成を SGD（`momentum = 0`）で学習できます（Metal の `LayerNorm` の `hidden` は 2^24 まで）。
+`Mean` を除き、Metal も CPU と同じ構成を SGD（`momentum = 0`）で学習できます（Metal の `LayerNorm` の `hidden` は 2^24 まで）。CUDA は `add_transformer_encoder`・`Mean` を除きます。
 
 | 構成 | 対応 |
 |---|---|
@@ -82,7 +82,7 @@ ROCm は `Unsupported` です。
 | 先頭が `LayerNorm`（x は rank 2 か rank 3）→ `Linear`・`LayerNorm` の列 | 対応（同上） |
 | `MultiheadAttention`（`batch_first = true`）だけの列（x・y は rank 3） | 対応（SGD・`Mse` のみ） |
 | `MultiheadAttention` と `Linear`・`LayerNorm`・`Embedding`・`Flatten` の混在（例: `Embedding → MultiheadAttention → Flatten → Linear`） | 対応（SGD・`Mse`。`Flatten` は `(1, 2)` を 1 回だけ置け、`Flatten` を含むモデルは検証データなし。この列の `Linear` の活性化は `ReLU` だけ） |
-| `add_transformer_encoder`（層型 `TransformerEncoderLayer`。`Mean` を含まない構成。例: `TransformerEncoder → Flatten → Linear`） | 対応（CPU だけ。SGD の `momentum = 0`・`Mse`・検証データなし。`Flatten` の後ろには置けない。CUDA・Metal は `Unsupported`） |
+| `add_transformer_encoder`（層型 `TransformerEncoderLayer`。`Mean` を含まない構成。例: `TransformerEncoder → Flatten → Linear`） | 対応（CPU・Metal。SGD の `momentum = 0`・`Mse`・検証データなし。`Flatten` の後ろには置けない。CUDA は `Unsupported`） |
 | `Mean`（系列平均。`add_mean(1, false)` だけ）を含むモデル（例: `Embedding → TransformerEncoder → Mean → Linear`） | 対応（CPU だけ。`MultiheadAttention`・`add_transformer_encoder` の後ろに 1 回だけ置け、`Flatten` とは同じモデルに置けません。SGD の `momentum = 0`・`Mse`・検証データなし。`dim = 1` 以外・`keepdim = true`・`MultiheadAttention` を含まないモデルの `Mean` は未対応） |
 | 系列出力（rank 3）や `MultiheadAttention` 列と `CrossEntropy` の組合せ（`Mean` を含むハンズオンの分類器の形も同じで、`CrossEntropy` での学習は未対応） | 未対応 |
 | `Adam`・`AdamW` | `MultiheadAttention` を含むモデルは未対応。それ以外は CPU だけ（CUDA・Metal では未対応。SGD の `momentum = 0` だけ） |
@@ -146,7 +146,7 @@ GPU 推論の入口を足すには新しい公開 API が要るため、別途�
 - 層: 上の表にない層すべて。`Conv2d`・`MaxPool2d`・`Flatten`（段階 2）と
   `LayerNorm`・`Embedding`・`MultiheadAttention`（段階 3）は **CPU・CUDA・Metal だけ**、上の構成に限って対応しています。
   ROCm では `Unsupported` です。Metal の `Tanh` は引き続き `Unsupported` です
-  `add_transformer_encoder` と `Mean` は CPU だけ、上の段階 3 の表の構成に限って対応します（`Mean` は上の表のとおり `MultiheadAttention`・`add_transformer_encoder` の後ろだけ対応）。`gelu_tanh` は対象外です
+  `add_transformer_encoder` は CPU・Metal、`Mean` は CPU だけ、上の段階 3 の表の構成に限って対応します（`Mean` は上の表のとおり `MultiheadAttention`・`add_transformer_encoder` の後ろだけ対応）。`gelu_tanh` は対象外です
 - モデルの形: 空モデル、先頭の活性化、連続する活性化、活性化のない中間 `Linear`（`Linear → Linear`）、
   最終出力幅 0 の `Linear`、再パラメータ化した `Linear`、パラメータなしの `add_module`、
   p > 0 の Dropout 系

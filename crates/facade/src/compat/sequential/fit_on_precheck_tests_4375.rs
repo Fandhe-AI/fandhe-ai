@@ -681,7 +681,7 @@ fn stage3_layers_follow_fit_on_node_rules() {
     }
     // TransformerEncoder（#4498）: ノード経路で受理する。残差を eval チェーンが受けないため検証データ付きは
     // 拒否し（`eval_chain_is_buildable` が偽）、パラメータ数は q・k・v・out・linear1・linear2・norm1・norm2 の
-    // 16 個。CPU は通し、CUDA は専用フラグ（`transformer_encoder`。残差部品なし）で拒否する。
+    // 16 個。CPU・Metal は通し、CUDA は専用フラグ（`transformer_encoder`。残差部品なし）で拒否する。
     for (name, m) in [
         (
             "TEL",
@@ -715,6 +715,7 @@ fn stage3_layers_follow_fit_on_node_rules() {
         assert!(!plan.eval_chain_is_buildable(), "{name}");
         assert_eq!(plan.param_count(), m.trainable_parameters().len(), "{name}");
         assert!(plan.check_device_layers(Device::Cpu, CTX).is_ok(), "{name}");
+        assert!(metal_layers(&plan).is_ok(), "{name}");
         match plan.check_device_layers(Device::Cuda(0), CTX) {
             Err(BackendError::Unsupported(msg)) => {
                 // 先頭の LayerNorm・Embedding は #4510 で CUDA でも通るため、拒否の理由は常に TEL（残差部品なし）。
@@ -1027,7 +1028,7 @@ fn mean_after_attention_is_accepted_on_cpu_only() {
 }
 
 /// デバイスの層フラグ（CPU → CUDA → Metal の順に段階解除。CUDA は LayerNorm・Embedding・MHA・CNN を
-/// 解除し、TEL・Mean・ノード経路の Adam は閉じたまま）。
+/// 解除し、TEL・Mean・ノード経路の Adam は閉じたまま。Metal は TEL も開く）。
 /// 公開入口は `resolve_ops` が CI で CUDA・Metal を落とすため、純関数を直接呼んで固定する。
 #[test]
 fn device_layer_flags_open_cuda_and_metal_for_stage23() {
@@ -1052,12 +1053,12 @@ fn device_layer_flags_open_cuda_and_metal_for_stage23() {
             && !r.node_chain_adam,
         "Rocm"
     );
-    // Metal は #4521 で LayerNorm・Embedding・MHA・CNN を開き、#4606 で Sigmoid・Gelu の活性化を開いた。
-    // TEL・Mean・Adam・Tanh（所有者決定 #4602）は閉じたまま。
+    // Metal は #4521 で LayerNorm・Embedding・MHA・CNN を開き、#4606 で Sigmoid・Gelu の活性化を開き、
+    // 残差部品がある TEL も開いた。Mean・Adam・Tanh（所有者決定 #4602）は閉じたまま。
     // 表は cfg を外した `metal_fit_caps` で Linux CI でも固定する。
     let c = super::fit_on_precheck::metal_fit_caps();
     assert!(c.layer_norm && c.embedding && c.multihead_attention && c.cnn_layers);
-    assert!(!c.transformer_encoder && !c.mean && !c.node_chain_adam);
+    assert!(c.transformer_encoder && !c.mean && !c.node_chain_adam);
     assert!(c.resident_activations && !c.resident_tanh);
     assert!(device_fit_caps(Device::Cpu).resident_tanh && cu.resident_tanh && !r.resident_tanh);
     assert!(c.memory_ops);
@@ -1130,7 +1131,7 @@ fn metal_layers(plan: &FitOnLayerPlan) -> Result<(), BackendError> {
 }
 
 #[test]
-fn metal_caps_accept_stage23_layers_and_reject_tel_and_mean() {
+fn metal_caps_accept_stage23_layers_and_tel_and_reject_mean() {
     // CNN。
     let cnn_model = Sequential::new()
         .add_conv2d(1, 1, [1, 1], [1, 1], [0, 0], [1, 1], 1, 1)
@@ -1145,16 +1146,24 @@ fn metal_caps_accept_stage23_layers_and_reject_tel_and_mean() {
     assert!(metal_layers(&seq.fit_on_layer_plan(CTX).unwrap()).is_ok());
     // Embedding → MHA → Flatten → Linear。
     assert!(metal_layers(&emb_mha_flatten_linear().fit_on_layer_plan(CTX).unwrap()).is_ok());
-    // TEL は Metal の fit が未検証（`transformer_encoder: false`）のため層名つきで拒否する。
+    // TEL は残差部品があるため受理する（Mean は部品がなく層名つきで拒否のまま）。
     let tel = Sequential::new()
         .add_transformer_encoder(4, 2, 8, 3)
         .unwrap()
         .add_flatten(1, 2)
         .add_linear(8, 2, 4)
         .unwrap();
-    match metal_layers(&tel.fit_on_layer_plan(CTX).unwrap()) {
-        Err(BackendError::Unsupported(msg)) => assert!(msg.contains("TransformerEncoder"), "{msg}"),
-        other => panic!("TEL の拒否を期待: {other:?}"),
+    assert!(metal_layers(&tel.fit_on_layer_plan(CTX).unwrap()).is_ok());
+    let tel_mean = Sequential::new()
+        .add_transformer_encoder(4, 2, 8, 3)
+        .unwrap()
+        .add_mean(1, false)
+        .unwrap()
+        .add_linear(4, 2, 4)
+        .unwrap();
+    match metal_layers(&tel_mean.fit_on_layer_plan(CTX).unwrap()) {
+        Err(BackendError::Unsupported(msg)) => assert!(msg.contains("Mean"), "{msg}"),
+        other => panic!("Mean の拒否を期待: {other:?}"),
     }
 }
 

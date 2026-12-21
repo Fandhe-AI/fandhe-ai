@@ -891,7 +891,8 @@ fn sensitivity_changing_one_id_changes_the_trained_params() {
 // ---------------------------------------------------------------- 同一デバイスの Tape 参照（#4521）
 
 /// Tape 参照経路が層ごとに組む演算。葉の消費数は Emb 1・Lin 2（重み・bias）・Ln 2（γ・β）・Mha 8
-/// （q・k・v・out の各 重み・bias）・Relu／Flatten 0（`trainable_parameters` の層順と同じ）。
+/// （q・k・v・out の各 重み・bias）・Tel 16（self_attn 8・linear1 2・linear2 2・norm1 2・norm2 2。
+/// `named_parameters` の順）・Relu／Flatten 0（`trainable_parameters` の層順と同じ）。
 #[derive(Clone, Copy)]
 pub(super) enum RefLayer {
     Emb(Option<usize>),
@@ -901,6 +902,8 @@ pub(super) enum RefLayer {
     Gelu,
     Ln(f32),
     Mha(usize),
+    /// TransformerEncoderLayer（post-norm・FFN は ReLU・dropout なし。引数は head 数）。
+    Tel(usize),
     Flatten,
 }
 
@@ -970,6 +973,45 @@ fn ref_forward_spec<'t>(
                     .expect("mha vars");
                 slot += 8;
                 mha.forward(&h, &h, &h, None, false).expect("mha forward")
+            }
+            (RefLayer::Tel(heads), Some(h)) => {
+                let lin = |i: usize| LinearVars {
+                    weight: v[slot + i],
+                    bias: Some(v[slot + i + 1]),
+                };
+                let mha = MultiheadAttentionVars::new(heads, lin(0), lin(2), lin(4), lin(6))
+                    .expect("mha vars");
+                let eps = fandhe_ai_autodiff::nn::LAYER_NORM_DEFAULT_EPS;
+                // MHA → 残差（skip が左辺）→ LayerNorm → FFN（reshape→matmul→add→ReLU→…）→ 残差 → LayerNorm。
+                let attn = mha.forward(&h, &h, &h, None, false).expect("mha forward");
+                let x1 = h
+                    .add(&attn)
+                    .expect("residual 1")
+                    .layer_norm(Some(&v[slot + 12]), Some(&v[slot + 13]), eps)
+                    .expect("norm1");
+                let shape = x1.to_tensor().shape().to_vec();
+                let rows: usize = shape[..2].iter().product();
+                // FFN の Linear は `[B*L, 入力幅]` へ reshape してから matmul → bias（rank 3 の matmul を避ける）。
+                let project = |x: &crate::Var<'t>, w: usize| {
+                    let width = *x.to_tensor().shape().last().expect("rank >= 1");
+                    x.reshape(&[rows, width])
+                        .expect("reshape")
+                        .matmul(&v[w])
+                        .expect("matmul")
+                        .add(&v[w + 1])
+                        .expect("bias")
+                };
+                let activated = project(&x1, slot + 8).relu();
+                let out = project(&activated, slot + 10)
+                    .reshape(&shape)
+                    .expect("reshape back");
+                let y = x1
+                    .add(&out)
+                    .expect("residual 2")
+                    .layer_norm(Some(&v[slot + 14]), Some(&v[slot + 15]), eps)
+                    .expect("norm2");
+                slot += 16;
+                y
             }
             (RefLayer::Flatten, Some(h)) => h.flatten(1, 2).expect("flatten"),
         };
