@@ -1394,6 +1394,19 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2026-12-21（v0.18.3 パッチリリース・バンプ）: 公開対象 9 クレートを lockstep で
+  0.18.2 → 0.18.3 に上げた（所有者の公開指示 2026-12-21）。目的は、v0.18.2 以降の facade の変更
+  （Metal の `fit_on` が `TransformerEncoderLayer` を受け付ける #5320〈MSE・SGD の範囲〉、公開の融合 Op で
+  C3 型モデルを手組みする example `text_cnn_masked_max` と site のガイド節 #5317）と、Metal 再生の
+  encode legacy 経路の削除（#5318。内部クレート・数値は不変）を公開版へ届けること。facade の公開 API の
+  形の変更・破壊的変更はないため版は 0.18.3。変えたもの: ルート `Cargo.toml` の `workspace.version`、
+  内部依存の `version = "=0.18.3"` 16 箇所、ルート `Cargo.lock`（workspace メンバー 13 件の版だけ）、
+  `scripts/bench/oss-gemm-compare/Cargo.lock`（path 依存のメンバー 5 件の版だけ）、テスト fixture の
+  独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。外部依存の版・checksum・source の変更はない。
+  framework-compare のピン `=0.17.1` は変えていない（承認なし）。学習 step の再生は非公開・既定 OFF の
+  まま。移行ノート `docs/migration/0.18.3.md` を新設した。公開（`release.yml`）と注釈付きタグ
+  `v0.18.3` の結果は、公開完了の記録に残す。
+
 - 2026-12-21（v0.18.2 公開完了）: `release.yml`（`crate: all`・`version: 0.18.2`・`mode: publish`・
   `expected_sha` `184fdf8292469d8a72a7e8e27d85ce7f9a0579d0`〈#5313 のマージ〉。run 50755229654。事前の
   dry-run は run 50754593656〈成功〉）で公開対象 9 クレートの v0.18.2 の公開を完了した（9 クレートとも
