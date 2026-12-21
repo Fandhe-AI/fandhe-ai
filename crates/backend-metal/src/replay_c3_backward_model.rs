@@ -706,12 +706,19 @@ mod tests {
                             );
                         }
                     }
+                    let d: [u32; DX_CPT] =
+                        std::array::from_fn(|j| soft_f64::narrow_f64_bits(acc[j]));
+                    // シェーダと同じく、4 チャネルとも両項が条件を満たすときだけネイティブ加算（そうでなければ 4 本とも binary64 経由）。
+                    let native = have
+                        && (0..DX_CPT)
+                            .all(|j| merge_native_ok(cur[ix][j]) && merge_native_ok(d[j]));
                     for j in 0..DX_CPT {
-                        let d = soft_f64::narrow_f64_bits(acc[j]);
-                        cur[ix][j] = if have {
-                            combine_f32_bits(cur[ix][j], d)
+                        cur[ix][j] = if native {
+                            merge_add_native(cur[ix][j], d[j])
+                        } else if have {
+                            combine_f32_bits(cur[ix][j], d[j])
                         } else {
-                            d
+                            d[j]
                         };
                     }
                 }

@@ -62,6 +62,8 @@ fn accumulation_shapes_follow_main() {
     assert!(n.contains("bool native = have;"));
     assert!(n.contains("native = native && rc3b_native_ok(cur[j]) && rc3b_native_ok(dj[j]);"));
     assert!(n.contains("if (native) {"));
+    assert!(n.contains("return (b & 0x7FFFFFFFu) == 0u || (e >= 27u && e <= 254u);"));
+    assert!(n.contains("return as_type<uint>(as_type<float>(a) + as_type<float>(b));"));
     assert!(n.contains("cur[j] = rc3b_add_native(cur[j], dj[j]);"));
     assert!(!n.contains("cur[j] + d"));
     assert!(!n.contains("cur[j] += "));

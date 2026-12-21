@@ -223,9 +223,8 @@ fn down(ops: &MetalBackendOps, b: &DeviceBuffer<f32>) -> Vec<f32> {
         .to_vec()
 }
 
-/// 出力（grad ビット列・dx ビット列）。
+/// 出力（dx ビット列と status の有無）。
 struct Out {
-    grad: Vec<u32>,
     dx: Vec<u32>,
     status_set: bool,
 }
@@ -318,7 +317,7 @@ fn exec(ops: &MetalBackendOps, inp: &Inputs, sel: &[usize], order: &[usize]) -> 
     let tok = DispatchFailureCell::new();
     conv_pool_multi_backward_tracked_impl(args, &mut grad, (&mut dx, dx_off), &tok)
         .expect("multi backward");
-    let (g, d) = (down(ops, &grad), down(ops, &dx));
+    let d = down(ops, &dx);
     let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
     assert!(
         d[..dx_off].iter().all(|x| *x == SENTINEL)
@@ -326,7 +325,6 @@ fn exec(ops: &MetalBackendOps, inp: &Inputs, sel: &[usize], order: &[usize]) -> 
         "dx の外側を書いた"
     );
     Out {
-        grad: bits(&g),
         dx: bits(&d[dx_off..dx_off + dx_len]),
         status_set: tok.is_set(),
     }
@@ -375,11 +373,17 @@ fn same(a: &[u32], b: &[u32], what: &str) {
 fn check(ops: &MetalBackendOps, label: &str, inp: &Inputs, order: &[usize]) -> (usize, usize) {
     let all: Vec<usize> = (0..inp.specs.len()).collect();
     let got = exec(ops, inp, &all, order);
-    let singles: Vec<Vec<u32>> = all.iter().map(|&b| exec(ops, inp, &[b], &[0]).dx).collect();
+    let singles: Vec<Vec<u32>> = all
+        .iter()
+        .map(|&b| {
+            let one = exec(ops, inp, &[b], &[0]);
+            assert!(!one.status_set, "{label}: 単独の枝 {b} で status が立った");
+            one.dx
+        })
+        .collect();
     let (model, native, fallback) = host_merge(&singles, order, inp.c);
-    if !got.status_set {
-        same(&model, &got.dx, &format!("{label} dx vs model"));
-    }
+    assert!(!got.status_set, "{label}: status が立った");
+    same(&model, &got.dx, &format!("{label} dx vs model"));
     println!(
         "{label}: order={order:?} native_groups={native} fallback_groups={fallback} dx_len={}",
         got.dx.len()
@@ -416,7 +420,7 @@ fn merge_matches_model_on_random_and_c3_shapes() {
             30,
             &[(8, 5), (8, 3), (8, 5)],
         );
-        check(&ops, &format!("split edge c={c}"), &inp, &[0, 2, 1]);
+        check(&ops, &format!("256 境目 c={c}"), &inp, &[0, 2, 1]);
     }
 }
 
