@@ -848,8 +848,8 @@ pub(in crate::compat) struct DeviceFitCaps {
     /// 常駐チェーンの MultiheadAttention ノードを実装するか。
     pub(in crate::compat) multihead_attention: bool,
     /// TransformerEncoderLayer（MHA → 残差 → LayerNorm → FFN → 残差 → LayerNorm の内部合成。#4498）を
-    /// 実装するか。残差部品（`ResidentChainNode::Residual`。`residual_add_device_tracked`）は CPU だけ
-    /// 実装のため CPU だけ true（CUDA は #4510 で MHA・LayerNorm が開いても残差部品がなく false のまま）。
+    /// 実装するか。残差部品（`ResidentChainNode::Residual`。`residual_add_device_tracked`）は CPU・Metal に
+    /// あるが、Metal は TEL の fit を未検証のため CPU だけ true（CUDA は残差部品がなく false）。
     /// `multihead_attention && layer_norm` から導出しない（CUDA・Metal の MHA・LayerNorm フラグが
     /// 開いたとき、残差部品のない TEL まで黙って開かないため）。
     pub(in crate::compat) transformer_encoder: bool,
@@ -886,8 +886,8 @@ pub(in crate::compat) const METAL_LN_MAX_HIDDEN: usize = 1 << 24;
 /// 検査できるよう cfg を外した関数に切り出す（非テストの Linux ビルドでは dead_code を避けて除外）。
 /// 段階 2・3 の層（Conv2d・MaxPool2d・Flatten・LayerNorm・Embedding・MHA）は #4520 の Mac 実測で
 /// 同一デバイスの Tape と bit 一致したため開く。`mean` は Metal に部品
-/// （`mean_seq_*`）がなく false のまま。`transformer_encoder` は残差部品が #5206 で入ったが、TEL の bit 一致の
-/// 実測を経ていないため false のまま。活性化は #4606 で Sigmoid・Gelu
+/// （`mean_seq_*`）がなく false のまま。`transformer_encoder` は残差部品があるが、TEL の fit が同一デバイスの Tape と
+/// bit 一致するか未検証のため false のまま。活性化は #4606 で Sigmoid・Gelu
 /// だけ開け（`resident_activations`）、Tanh は所有者決定（#4602）で拒否のまま（`resident_tanh = false`）。
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::compat) fn metal_fit_caps() -> DeviceFitCaps {
