@@ -3563,3 +3563,13 @@ encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step �
 - 手順からの逸脱: なし。作業ディレクトリは `~/work/i5291`（手順の既定の `~/work/w5290` の代わり。環境変数 `C3_5290_DIR` で指定）。測っている間は Mac に追加の ssh をしていない（起動した 1 本の ssh で駆動のログを流した）。計測の終了後に、結果の取得と後片付けの ssh をした。
 - 制約: 試作のコードの値で、本実装は違う形になりうる。単独 3 つと全部 on の 1 通りで、2 つ組・P4 の時間は測っていない。Apple M4・1 台・1 区間・5 round。M5・M4 Max・CUDA・CPU・下ろし方 A は測っていない。trace は取っていないので、効果を完了通知の遅れ・GPU 開始の遅れ・GPU 稼働に分けていない。CPU 時間はプロセス全体の値で分解能 10 ms。電力・発熱・ほかのプロセスとの競合は測っていない。MLX との比は bias 補正の差を含む。
 - 試作のブランチ（`proto/5285-a-pre-encode`・`proto/5287-c1-mask`・`proto/5288-d-kernels`・`proto/5278-all`）は push していない。試作の diff の `unsafe` を含む追加行は 0 件（`git diff origin/main -- crates | grep '^+.*unsafe'`）。fandhe-edge-model には書いていない。
+
+## 48. P3（融合逆伝播の dX 合流の条件つきネイティブ加算）の本実装（#5306）
+
+§47 の P3（#5288）を、切り替えの口を持たない唯一の経路として `crates/backend-metal` へ入れた。§47 の測定値は試作の診断値で、本節は値を足さない（既定の wait での効果は別 issue で測る）。
+
+- 内容: `shaders/replay_c3_backward.metal` の dX 合流（枝を merge_order で重ねる加算）を、4 チャネルとも両項が `rc3b_native_ok`（0、または指数部 27〜254 の正規数）のときだけ `rc3b_add_native`（ネイティブ f32 加算）にし、それ以外は 4 本とも従来の binary64 経由にする。条件の下では非零の和も非正規化数にならず、GPU の非正規化数の 0 扱いに触れないので、結果は binary64 経由と bit 一致する。
+- 入れなかったもの: P4（dW・db 役の lane 割り当てと k=5 の分割。効果を判別できず進まない決定〔`metal-replay-remaining-gap-candidates-design.md` §11〕）、変種の切り替え（`__set_replay_bwd_kernel`・`--replay-bwd-kernel`）、診断カウンタ。公開 API・`unsafe`・依存・数値契約・許容誤差は変えていない。
+- 証跡テスト `accumulation_shapes_follow_main`（承認済み・#5292）: 「ネイティブ f32 の加算で合流しない」検査を、条件つきネイティブ加算（`native` の判定・`rc3b_native_ok`・`rc3b_add_native` の字句）の検査に広げた。binary64 経由の合流の字句と、`cur[j] + d`・`cur[j] += ` の不在の検査は残している。ほかの証跡テストは変えていない。
+- 逐語ホストモデル（`replay_c3_backward_model.rs` のテスト）: 条件つき合流が binary64 経由の合流と bit 一致することを、指数部の境目（0・1・26〜29・254・255）・桁落ち・相殺・overflow の境目・ゼロの符号の対で確かめる。
+- 実機テスト（`replay_c3_backward_merge_real_device_tests_5306.rs`・`#[ignore]`）: 融合逆伝播の出力を、枝を 1 本ずつ流した dX を合流順に binary64 経由で足したモデルと `to_bits` で突き合わせる。乱数・C3 の実形・境目・相殺・overflow・非正規化数・NaN・inf・ゼロ行を含み、ネイティブ加算に入る群と戻る群の両方が存在することも確かめる。
