@@ -2,7 +2,7 @@
 //! 毎 step の loss・全勾配・更新後 params・AdamW の状態を `to_bits` で突き合わせる（設計 §10）。
 //! 雛形は `crates/backend-cpu/tests/replay_c3_cpu.rs`。NaN のクラス一致の逃げ道は置かず、非有限は失敗にする。
 //! dropout は全体 RNG を使うので、テストは `Mutex` で直列化する。
-//! 下ろし方 A と B（融合部品）の両方を同じ比較項目で回す。encode の削減（既定 ON）の有無も切り替えて回す。
+//! 下ろし方 A と B（融合部品）の両方を同じ比較項目で回す。encode の削減（R1〜R4）は常に有効。
 //! 非有限検査は既定（未指定）で GPU 側（検査部品）になる。明示 host・明示 gpu の回も、同じ比較項目と、非有限の注入で
 //! ホスト検査と同じ結果になることを確かめる。
 //! 環境変数 `REPLAY_C3_METAL_OUT` に出力先を渡すと、結果を JSON で書く。
@@ -51,15 +51,12 @@ struct Stats {
     encode_deltas: Vec<(u64, u64, usize)>,
 }
 
-/// encode の削減・非有限検査の置き場・次 step の前倒しの切り替えを既定へ戻す。
+/// 非有限検査の置き場・次 step の前倒しの切り替えを既定へ戻す。
 struct RestoreEncode;
 impl Drop for RestoreEncode {
     fn drop(&mut self) {
         fandhe_ai_autodiff::__reset_replay_nonfinite();
         fandhe_ai_autodiff::__set_replay_prefetch(false);
-        fandhe_ai_backend_metal::__set_replay_encode_lean(
-            fandhe_ai_backend_metal::replay_encode_runtime::REPLAY_ENCODE_LEAN_DEFAULT,
-        );
     }
 }
 
@@ -325,13 +322,12 @@ fn lowering_name(l: __ReplayLowering) -> &'static str {
 }
 
 /// `explicit` が `None` のときは下ろし方を指定しない入口（`new`）を使う。`lowering` は部品数で確かめる下ろし方。
-/// `lean` は encode の削減の有無（`fandhe_ai_backend_metal::__set_replay_encode_lean`）、
 /// `gpu_check` は非有限検査の置き場の明示（`fandhe_ai_autodiff::__set_replay_nonfinite_gpu`。`None` は未指定で、Metal の既定は GPU 側）。
 #[allow(clippy::too_many_arguments)]
 fn run(
     explicit: Option<__ReplayLowering>,
     lowering: __ReplayLowering,
-    (lean, gpu_check): (bool, Option<bool>),
+    gpu_check: Option<bool>,
     bias_correction: bool,
     mode: Mode,
     d: &Dims,
@@ -339,7 +335,6 @@ fn run(
 ) -> Stats {
     let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
     let _restore = RestoreEncode;
-    fandhe_ai_backend_metal::__set_replay_encode_lean(lean);
     set_nonfinite(gpu_check);
     STATS.with(|s| *s.borrow_mut() = Stats::default());
     let gpu_on = gpu_check.unwrap_or(true);
@@ -512,30 +507,30 @@ fn json_case(name: &str, lowering: __ReplayLowering, bc: bool, mode: Mode, st: &
 
 /// 非有限検査は未指定（既定）のまま回す。
 fn case(name: &str, explicit: bool, lowering: __ReplayLowering, bc: bool, mode: Mode) {
-    case_full(name, explicit, lowering, (true, None), bc, mode);
+    case_full(name, explicit, lowering, None, bc, mode);
 }
 
-fn case_with(
+/// 非有限検査をホスト側にして回す（encode 数の絶対値の確認用）。
+fn case_host_check(
     name: &str,
     explicit: bool,
     lowering: __ReplayLowering,
-    lean: bool,
     bc: bool,
     mode: Mode,
 ) -> Stats {
-    case_full(name, explicit, lowering, (lean, Some(false)), bc, mode)
+    case_full(name, explicit, lowering, Some(false), bc, mode)
 }
 
 fn case_full(
     name: &str,
     explicit: bool,
     lowering: __ReplayLowering,
-    switches: (bool, Option<bool>),
+    gpu_check: Option<bool>,
     bc: bool,
     mode: Mode,
 ) -> Stats {
     let entry = explicit.then_some(lowering);
-    let st = run(entry, lowering, switches, bc, mode, &FULL, &SCHED);
+    let st = run(entry, lowering, gpu_check, bc, mode, &FULL, &SCHED);
     // B の計画が使われたことは `run` の部品数（`parts_last_step`）と記録の採否で確かめる。
     assert!(st.steps_replayed > 0 && st.waits.iter().all(|&w| w == 2));
     let line = json_case(name, lowering, bc, mode, &st);
@@ -653,76 +648,23 @@ metal_default_case!(
     Mode::Aligned
 );
 
-/// encode の削減なし（従来経路）でも eager と bit 一致する。
-macro_rules! metal_legacy_encode_case {
-    ($name:ident, $lowering:expr, $bc:expr, $mode:expr) => {
-        #[test]
-        #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
-        fn $name() {
-            case_with(stringify!($name), true, $lowering, false, $bc, $mode);
-        }
-    };
-}
-
-metal_legacy_encode_case!(
-    legacy_encode_free_run_with_bias_correction,
-    __ReplayLowering::A,
-    true,
-    Mode::FreeRun
-);
-metal_legacy_encode_case!(
-    lowering_b_legacy_encode_free_run_with_bias_correction,
-    __ReplayLowering::B,
-    true,
-    Mode::FreeRun
-);
-metal_legacy_encode_case!(
-    lowering_b_legacy_encode_per_step_export_without_bias_correction,
-    __ReplayLowering::B,
-    false,
-    Mode::PerStepExport
-);
-metal_legacy_encode_case!(
-    lowering_b_legacy_encode_aligned_without_bias_correction,
-    __ReplayLowering::B,
-    false,
-    Mode::Aligned
-);
-
-/// 削減の有無で経路が実際に変わることを数で確かめる（B・C3 の形。設計記録 §6）。
-/// 最後の再生 step（params 表のキャッシュが温まった後）で、小さな MTLBuffer は 21 → 4（束 2・CSR 2）、
-/// AdamW の encoder 設定は 135 → 95、encode 数は変わらない。
+/// encode の削減が効いていることを数で確かめる（B・C3 の形。設計記録 §6）。
+/// 最後の再生 step（params 表のキャッシュが温まった後）で、小さな MTLBuffer は 4（束 2・CSR 2）、
+/// AdamW の encoder 設定は 95。
 #[test]
 #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
-fn lowering_b_encode_lean_changes_the_route() {
-    let legacy = case_with(
-        "lowering_b_encode_counts_legacy",
-        true,
-        __ReplayLowering::B,
-        false,
-        true,
-        Mode::FreeRun,
-    );
-    let lean = case_with(
-        "lowering_b_encode_counts_lean",
+fn lowering_b_encode_counts() {
+    let st = case_host_check(
+        "lowering_b_encode_counts",
         true,
         __ReplayLowering::B,
         true,
-        true,
         Mode::FreeRun,
     );
-    println!("legacy {:?}", legacy.encode_deltas);
-    println!("lean {:?}", lean.encode_deltas);
-    let (l, n) = (
-        *legacy.encode_deltas.last().unwrap(),
-        *lean.encode_deltas.last().unwrap(),
-    );
-    assert_eq!((l.0, n.0), (21, 4), "小さな MTLBuffer");
-    assert_eq!((l.1, n.1), (135, 95), "AdamW の encoder 設定");
-    assert_eq!(l.2, n.2, "encode 数");
-    for (a, b) in legacy.encode_deltas.iter().zip(&lean.encode_deltas) {
-        assert!(b.0 < a.0 && b.1 < a.1 && a.2 == b.2, "{a:?} / {b:?}");
-    }
+    println!("{:?}", st.encode_deltas);
+    let last = *st.encode_deltas.last().unwrap();
+    assert_eq!(last.0, 4, "小さな MTLBuffer");
+    assert_eq!(last.1, 95, "AdamW の encoder 設定");
 }
 
 /// 非有限検査を GPU 側にした回も、eager と bit 一致し、待ちが 2 回のまま（部品数は cb ごとに 1 増える）。
@@ -735,7 +677,7 @@ macro_rules! metal_gpu_check_case {
                 stringify!($name),
                 true,
                 $lowering,
-                (true, Some(true)),
+                Some(true),
                 $bc,
                 $mode,
             );
@@ -782,7 +724,7 @@ fn gpu_check_adds_three_encodes_and_no_wait() {
         "gpu_check_encode_counts_host",
         true,
         __ReplayLowering::B,
-        (true, Some(false)),
+        Some(false),
         true,
         Mode::FreeRun,
     );
@@ -790,7 +732,7 @@ fn gpu_check_adds_three_encodes_and_no_wait() {
         "gpu_check_encode_counts_gpu",
         true,
         __ReplayLowering::B,
-        (true, Some(true)),
+        Some(true),
         true,
         Mode::FreeRun,
     );
@@ -809,14 +751,7 @@ fn gpu_check_adds_three_encodes_and_no_wait() {
 #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --test replay_c3_metal -- --ignored"]
 fn default_nonfinite_check_is_gpu_on_metal() {
     let run_b = |name: &str, gpu: Option<bool>| {
-        case_full(
-            name,
-            true,
-            __ReplayLowering::B,
-            (true, gpu),
-            true,
-            Mode::FreeRun,
-        )
+        case_full(name, true, __ReplayLowering::B, gpu, true, Mode::FreeRun)
     };
     let host = run_b("nonfinite_default_explicit_host", Some(false));
     let gpu = run_b("nonfinite_default_explicit_gpu", Some(true));

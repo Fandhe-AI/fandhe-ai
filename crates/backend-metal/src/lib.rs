@@ -930,19 +930,6 @@ pub fn __conv_simdgroup_enabled() -> bool {
     conv_simdgroup_runtime::enabled()
 }
 
-/// テスト・A/B 診断専用: 再生の encode の削減（R1〜R4。既定 ON）を切り替える。`#[doc(hidden)]` で
-/// `facade` の公開面には含めない。プロセスワイドのため並列テストは直列化する。
-#[doc(hidden)]
-pub fn __set_replay_encode_lean(on: bool) {
-    replay_encode_runtime::set_lean(on);
-}
-
-/// [`__set_replay_encode_lean`] の現在値 getter（テスト・診断専用）。
-#[doc(hidden)]
-pub fn __replay_encode_lean() -> bool {
-    replay_encode_runtime::lean()
-}
-
 /// 診断専用: 再生の encode が作った小さな `MTLBuffer` と AdamW の encoder 設定の呼び出しの回数。
 #[doc(hidden)]
 pub fn __diagnostic_replay_encode_counters() -> replay_encode_runtime::ReplayEncodeCounters {

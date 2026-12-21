@@ -15,15 +15,13 @@ use fandhe_ai_tensor_core::device::{BackendError, Device};
 use fandhe_ai_tensor_core::replay_parts::{ColumnBlock, GemmNnDims, RowFill};
 
 use crate::buffer::MetalBuffer;
-use crate::context::{MetalContext, StatusArg};
+use crate::context::MetalContext;
 use crate::context_cache;
 use crate::conv_forward_model::ViewSpec;
 use crate::encoder_args::{set_buffer_arg, set_u32_args};
 use crate::error::MetalError;
-use crate::index_buffer::MetalIndexBuffer;
 use crate::memory::{MetalBufferHandle, map_metal_error};
 use crate::pipeline::{self, MtlPipeline};
-use crate::replay_encode_runtime;
 use crate::replay_small_model::{
     DropoutLaunch, FillLaunch, OutSpec, PadCopyLaunch, TransposeLaunch, plan_concat_dropout,
     plan_fill_rows, plan_gemm_nn_pad, plan_pad_copy, plan_split_dropout_backward, plan_transpose,
@@ -94,14 +92,13 @@ impl MetalReplaySmall {
         ctx: &MetalContext,
         (src, out): (&MetalBuffer, &MetalBuffer),
         l: &TransposeLaunch,
-        status: StatusArg,
         token: &DispatchFailureCell,
     ) -> Result<(), MetalError> {
         ctx.encode_with_status_at(
             "replay_transpose",
             &[src.raw(), out.raw()],
             token,
-            (status, 2),
+            2,
             |encoder, status| {
                 encoder.setComputePipelineState(&self.transpose);
                 set_buffer_arg(encoder, src.raw(), 0);
@@ -125,14 +122,13 @@ impl MetalReplaySmall {
         (label, pipeline): (&'static str, &MtlPipeline),
         (a, mask, out): (&MetalBuffer, &MetalBuffer, &MetalBuffer),
         l: &DropoutLaunch,
-        status: StatusArg,
         token: &DispatchFailureCell,
     ) -> Result<(), MetalError> {
         ctx.encode_with_status_at(
             label,
             &[a.raw(), mask.raw(), out.raw()],
             token,
-            (status, 3),
+            3,
             |encoder, status| {
                 encoder.setComputePipelineState(pipeline);
                 set_buffer_arg(encoder, a.raw(), 0);
@@ -157,14 +153,13 @@ impl MetalReplaySmall {
         ctx: &MetalContext,
         dst: &MetalBuffer,
         (l, value_bits): (&FillLaunch, u32),
-        status: StatusArg,
         token: &DispatchFailureCell,
     ) -> Result<(), MetalError> {
         ctx.encode_with_status_at(
             "replay_fill_rows",
             &[dst.raw()],
             token,
-            (status, 1),
+            1,
             |encoder, status| {
                 encoder.setComputePipelineState(&self.fill_rows);
                 set_buffer_arg(encoder, dst.raw(), 0);
@@ -180,14 +175,13 @@ impl MetalReplaySmall {
         ctx: &MetalContext,
         (src, out): (&MetalBuffer, &MetalBuffer),
         l: &PadCopyLaunch,
-        status: StatusArg,
         token: &DispatchFailureCell,
     ) -> Result<(), MetalError> {
         ctx.encode_with_status_at(
             "replay_pad_copy",
             &[src.raw(), out.raw()],
             token,
-            (status, 2),
+            2,
             |encoder, status| {
                 encoder.setComputePipelineState(&self.pad_copy);
                 set_buffer_arg(encoder, src.raw(), 0);
@@ -265,20 +259,6 @@ fn not_aliased(out: &MetalBuffer, inputs: &[(&str, &MetalBuffer)]) -> Result<(),
     Ok(())
 }
 
-/// 呼び出しごとの 1 要素の status（0 初期化）。
-pub(crate) fn new_status(ctx: &MetalContext) -> Result<MetalIndexBuffer, BackendError> {
-    replay_encode_runtime::record_small_buffers(1);
-    MetalIndexBuffer::new_with_u32(ctx, &[0u32]).map_err(launch_err)
-}
-
-/// 再生の部品へ渡す status（削減ありはバッチの束のスロット、なしは呼び出しごとのバッファ）。
-pub(crate) fn status_arg(ctx: &MetalContext) -> Result<StatusArg, BackendError> {
-    if replay_encode_runtime::lean() {
-        return Ok(StatusArg::Slot);
-    }
-    new_status(ctx).map(StatusArg::Owned)
-}
-
 fn kernel(
     ctx: &std::sync::Arc<MetalContext>,
 ) -> Result<std::sync::Arc<MetalReplaySmall>, BackendError> {
@@ -320,8 +300,7 @@ pub(crate) fn transpose_copy_tracked_impl(
     not_aliased(out_buf, &[("src", src_buf)])?;
     let ctx = context_cache::cached_context().map_err(map_metal_error)?;
     let k = kernel(&ctx)?;
-    let status = status_arg(&ctx)?;
-    k.encode_transpose(&ctx, (src_buf, out_buf), &l, status, token)
+    k.encode_transpose(&ctx, (src_buf, out_buf), &l, token)
         .map_err(launch_err)
 }
 
@@ -350,13 +329,11 @@ pub(crate) fn concat_dropout_tracked_impl(
     not_aliased(out_buf, &[("src", src_buf), ("mask", mask_buf)])?;
     let ctx = context_cache::cached_context().map_err(map_metal_error)?;
     let k = kernel(&ctx)?;
-    let status = status_arg(&ctx)?;
     k.encode_dropout(
         &ctx,
         ("replay_concat_dropout", &k.concat_dropout),
         (src_buf, mask_buf, out_buf),
         &l,
-        status,
         token,
     )
     .map_err(launch_err)
@@ -389,13 +366,11 @@ pub(crate) fn split_dropout_backward_tracked_impl(
     not_aliased(out_buf, &[("g", g_buf), ("mask", mask_buf)])?;
     let ctx = context_cache::cached_context().map_err(map_metal_error)?;
     let k = kernel(&ctx)?;
-    let status = status_arg(&ctx)?;
     k.encode_dropout(
         &ctx,
         ("replay_split_dropout_bwd", &k.split_dropout_bwd),
         (g_buf, mask_buf, out_buf),
         &l,
-        status,
         token,
     )
     .map_err(launch_err)
@@ -414,8 +389,7 @@ pub(crate) fn fill_rows_tracked_impl(
     let dst_buf = raw_of(h, "fill_rows dst")?;
     let ctx = context_cache::cached_context().map_err(map_metal_error)?;
     let k = kernel(&ctx)?;
-    let status = status_arg(&ctx)?;
-    k.encode_fill(&ctx, dst_buf, (&l, rows.value.to_bits()), status, token)
+    k.encode_fill(&ctx, dst_buf, (&l, rows.value.to_bits()), token)
         .map_err(launch_err)
 }
 
@@ -494,29 +468,14 @@ pub(crate) fn gemm_nn_auto_tracked_impl(
     let a_tmp = a_pad.map(|_| alloc(pp.a_pad_len)).transpose()?;
     let b_tmp = b_pad.map(|_| alloc(pp.b_pad_len)).transpose()?;
     let c_tmp = alloc(pp.c_pad_len)?;
-    // 削減なしは従来どおり 3 個を先に作る（詰めない側の 1 個は使われない）。削減ありは使う分だけ。
-    let mut pre = if replay_encode_runtime::lean() {
-        [None, None, None]
-    } else {
-        [
-            Some(new_status(&ctx)?),
-            Some(new_status(&ctx)?),
-            Some(new_status(&ctx)?),
-        ]
-    };
-    let mut status_for = |i: usize| match pre[i].take() {
-        Some(s) => Ok(StatusArg::Owned(s)),
-        None => status_arg(&ctx),
-    };
-
     if let (Some(l), Some(t)) = (a_pad.as_ref(), a_tmp.as_ref()) {
         k_small
-            .encode_pad_copy(&ctx, (a_buf, t), l, status_for(0)?, token)
+            .encode_pad_copy(&ctx, (a_buf, t), l, token)
             .map_err(launch_err)?;
     }
     if let (Some(l), Some(t)) = (b_pad.as_ref(), b_tmp.as_ref()) {
         k_small
-            .encode_pad_copy(&ctx, (b_buf, t), l, status_for(1)?, token)
+            .encode_pad_copy(&ctx, (b_buf, t), l, token)
             .map_err(launch_err)?;
     }
     gemm.encode_auto_nn_padded_tracked(
@@ -529,7 +488,7 @@ pub(crate) fn gemm_nn_auto_tracked_impl(
     )
     .map_err(launch_err)?;
     k_small
-        .encode_pad_copy(&ctx, (&c_tmp, out_buf), &c_copy, status_for(2)?, token)
+        .encode_pad_copy(&ctx, (&c_tmp, out_buf), &c_copy, token)
         .map_err(launch_err)?;
     // 一時バッファは各 encode の resources に保持され、プールへの返却は GPU 完了まで保留される。
     Ok(plan.route)
@@ -543,14 +502,6 @@ mod status_slot_tests {
 
     use super::*;
     use crate::replay_encode_runtime as rt;
-
-    /// 既定（削減あり）へ戻す。
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            rt::set_lean(rt::REPLAY_ENCODE_LEAN_DEFAULT);
-        }
-    }
 
     /// `ok` は dst[0..2]（範囲内）、偽なら dst[2..6]（4 要素の dst を越えるので status が立つ）を埋める。
     fn fill(
@@ -573,13 +524,11 @@ mod status_slot_tests {
                 dst_end: 4,
             }
         };
-        let status = status_arg(ctx).unwrap();
-        k.encode_fill(ctx, dst, (&l, 7.0f32.to_bits()), status, token)
+        k.encode_fill(ctx, dst, (&l, 7.0f32.to_bits()), token)
             .unwrap();
     }
 
-    fn run(lean: bool) -> u64 {
-        rt::set_lean(lean);
+    fn run() -> u64 {
         // 専有の context: 他のテストの encode・同期がバッチの境界を動かさない。
         let ctx = MetalContext::new().unwrap();
         let k = kernel(&context_cache::cached_context().unwrap()).unwrap();
@@ -595,17 +544,17 @@ mod status_slot_tests {
         let made = rt::snapshot().small_buffers - before;
         for (i, (ok, t)) in pattern.iter().zip(&tokens).enumerate() {
             if *ok {
-                assert!(!t.is_set(), "lean={lean} #{i}: 成功の token が失敗になった");
+                assert!(!t.is_set(), "#{i}: 成功の token が失敗になった");
             } else {
                 assert!(
                     matches!(t.take(), Some(BackendError::InvalidArgument(_))),
-                    "lean={lean} #{i}: 失敗が付かない"
+                    "#{i}: 失敗が付かない"
                 );
             }
         }
         // 範囲内の書き込みは行われ、範囲外は書かれない。
         let got: Vec<u32> = dst.read_to_vec().iter().map(|v| v.to_bits()).collect();
-        assert_eq!(got, vec![7.0f32.to_bits(); 4], "lean={lean}");
+        assert_eq!(got, vec![7.0f32.to_bits(); 4]);
         made
     }
 
@@ -613,18 +562,14 @@ mod status_slot_tests {
     #[ignore = "Metal 実機"]
     fn failures_land_only_on_their_own_token() {
         let _gpu = crate::test_gpu_lock::exclusive();
-        let _restore = Restore;
-        // 削減なしは呼び出しごとに 1 個、削減ありはバッチの束 1 個だけを作る。
-        assert_eq!(run(false), 5);
-        assert_eq!(run(true), 1);
+        // 呼び出しごとのバッファは作らず、バッチの束 1 個だけを作る。
+        assert_eq!(run(), 1);
     }
 
     #[test]
     #[ignore = "Metal 実機"]
     fn slots_span_auto_flushed_batches() {
         let _gpu = crate::test_gpu_lock::exclusive();
-        let _restore = Restore;
-        rt::set_lean(true);
         // 専有の context: 他のテストの encode・同期がバッチの境界を動かさない。
         let ctx = MetalContext::new().unwrap();
         let k = kernel(&context_cache::cached_context().unwrap()).unwrap();

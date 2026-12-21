@@ -216,8 +216,7 @@ impl MetalAdam {
             &[param.raw(), grad.raw(), m.raw(), v.raw()],
             token,
             |encoder| {
-                // 削減あり（R4）: 2 個目以降の dispatch は、encoder が保つ pipeline と区間で不変の値を設定し直さない。
-                let lean = crate::replay_encode_runtime::lean();
+                // 2 個目以降の dispatch は、encoder が保つ pipeline と区間で不変の値を設定し直さない（R4）。
                 // 直前に設定した pipeline 系の 4 値（ビット）。一致しない dispatch は全設定へ倒す。
                 let mut last: Option<[u32; 4]> = None;
                 let mut off = 0usize;
@@ -239,8 +238,7 @@ impl MetalAdam {
                         p.eps.to_bits(),
                         p.bias_correction2_sqrt.to_bits(),
                     ];
-                    let full =
-                        crate::replay_encode_runtime::adam_needs_full_setup(lean, last, shared);
+                    let full = crate::replay_encode_runtime::adam_needs_full_setup(last, shared);
                     encode_adam_dispatch(
                         encoder,
                         &self.adam_step_f32,

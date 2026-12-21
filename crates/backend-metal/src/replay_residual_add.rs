@@ -21,7 +21,7 @@ use crate::error::MetalError;
 use crate::memory::map_metal_error;
 use crate::pipeline::{self, MtlPipeline};
 use crate::replay_residual_add_model::plan_residual_add;
-use crate::replay_small::{handle_len, launch_err, metal_handle, raw_of, status_arg, view_handle};
+use crate::replay_small::{handle_len, launch_err, metal_handle, raw_of, view_handle};
 use objc2_metal::{MTLComputePipelineState, MTLSize};
 
 /// `embedding_backward_csr.metal` の soft-f64 部品を前置して共有する。
@@ -88,7 +88,6 @@ pub(crate) fn residual_add_tracked_impl(
     let out = mem.alloc_zeroed(&shape)?;
     let out_buf: &MetalBuffer =
         raw_of(metal_handle(&out, "residual_add out")?, "residual_add out")?;
-    let status = status_arg(&ctx)?;
     let pso = if merge { &k.add } else { &k.native };
     let width = THREADGROUP_WIDTH
         .min(pso.maxTotalThreadsPerThreadgroup())
@@ -97,7 +96,7 @@ pub(crate) fn residual_add_tracked_impl(
         "replay_residual_add",
         &[a_buf.raw(), b_buf.raw(), out_buf.raw()],
         token,
-        (status, 3),
+        3,
         |encoder, status| {
             encoder.setComputePipelineState(pso);
             set_buffer_arg(encoder, a_buf.raw(), 0);

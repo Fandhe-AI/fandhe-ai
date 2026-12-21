@@ -2686,6 +2686,8 @@ trace は encode を伸ばす（39.1）ため、空きの内訳は trace なし�
 
 ## 40. 再生 B の encode 削減と GPU 側の非有限検査の測定（#5235・#5238）
 
+> **注記（2026-12-21）**: 本節の legacy 腕（`--replay-encode legacy`）の経路は削除済みで、lean が唯一の経路である。本節と `replay-encode-nonfinite/` の手順は、削除前の main でのみ再現できる。
+
 encode の削減（#5254。R1〜R4。`--replay-encode lean|legacy`）と GPU 側の非有限検査（#5256。`--replay-nonfinite host|gpu`）を、2×2 の 4 腕（legacy-host・lean-host・lean-gpu・legacy-gpu）として同じ回・同じバイナリで測った。main `ba13c1128`（#5256 の後）・Apple M4（Mac mini）・T=135・batch 64・層 0・mask add・`--fused-pool public`・`--replay on --replay-lowering b`（全 run で明示）・5 round。コード（crates/・scripts/・公開面・依存・許容誤差）は変えていない。
 
 **結論: GPU 側の非有限検査は step を短くし（#5238 の主判定は短縮。lean-host 5731.8 → lean-gpu 5603.5 µs、Δ 128.3 µs〔2.24%〕は S_pair 33.3 µs の約 3.9 倍）、encode の削減は、検査がホストの今の既定どうしでは step を変えなかった（#5235 の主判定は差なし。legacy-host 5741.5 → lean-host 5731.8 µs、Δ 9.7 µs は S_pair 33.3 µs の 0.29 倍）。encode の区間そのものは減った（trace なしの `cand_enc` 75.1 → 58.0 µs〔−17.0〕、trace の encoder 時間 121.3 → 79.9 µs〔−41.4〕）が、trace なしの step ではほかの区間の差に埋もれた。検査が GPU のときは削減の差が S_pair を超えた（副判定は短縮。Δ 32.6 µs・S_pair 28.3 µs）。GPU 検査では待ち 2 の後の検査の区間が 74.4 → 1.5 µs（−73.0）になり、待ち 2 も 74.6 µs 短くなった。両方を入れた lean-gpu は #5254 より前の相当（legacy-host）より 138.0 µs 短い（記録）。** 数字の出典は `docs/perf/logs/train-c3-breakdown-4701/replay-encode-nonfinite/aggregate.txt`。採否（GPU 検査を既定にするか）は所有者が決める（設計記録 `docs/metal-replay-nonfinite-gpu-check-design.md` §6 の 1）。
