@@ -3586,7 +3586,7 @@ encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step �
 
 ## 50. 本実装後の main（P3・マスクの前倒し）を本実装前の main と spin・wait・MLX の step_compile と同じ回に測る（#5309）
 
-§47 の試作から本実装した 2 つ（#5306 の P3・#5307 のマスクの前倒し）が入った main `2373223fd`（after）を、入る前の main `af9700a40`（before。crates/ は §47 の base と同じコード）と、spin・wait の 2 通りで、同じ回の MLX 0.32.2 GPU step_compile と並べた（手順は測る前にコミットした `docs/perf/logs/train-c3-breakdown-4701/after-impl-5309/PROCEDURE.txt`〔`d7509d892`〕）。Apple M4（Mac mini）・T=135・batch 64・層 0・mask add・`--fused-pool public`・`--replay on --replay-lowering b --replay-prefetch l2`・warmup 10・60 step・5 round。**値はすべて診断値で、baseline にしない。** crates/・数値契約・許容誤差・依存は変えていない（測っただけ）。
+§47 の試作から本実装した 2 つ（#5306 の P3・#5307 のマスクの前倒し）が入った main `2373223fd`（after）を、入る前の main `af9700a40`（before。crates/ は §47 の base と同じコード）と、spin・wait の 2 通りで、同じ回の MLX 0.32.2 GPU step_compile と並べた（手順は測る前にコミットした `docs/perf/logs/train-c3-breakdown-4701/after-impl-5309/PROCEDURE.txt`〔`d7509d892`〔PR #5312 のコミット一覧に残り、squash 後も PR から辿れる〕〕）。Apple M4（Mac mini）・T=135・batch 64・層 0・mask add・`--fused-pool public`・`--replay on --replay-lowering b --replay-prefetch l2`・warmup 10・60 step・5 round。**値はすべて診断値で、baseline にしない。** crates/・数値契約・許容誤差・依存は変えていない（測っただけ）。
 
 **結論（事前の規則どおりの判定）: 既定の wait での本実装の効果は −224.1 µs（−4.04%）で、after_wait が短いと判定された（S_pair 85.4。5/5 の round で短い）。spin でも −222.5 µs（−4.17%・S_pair 16.4・5/5）。本実装後の spin は MLX step_compile より −98.1 µs（−1.89%・S_pair 36.9・5/5）短く、本実装後の既定の wait は MLX より +122.4 µs（+2.35%・S_pair 36.9・0/5）長い。** 先行確認の 4 腕（before・after の spin・wait）は `--verify-replay 60` の不一致 0・step ごとの loss の bit 列の sha256 が全腕で一致（本実装は数値を変えない）。MLX の AdamW は bias 補正なしの式で、MLX との比は補正の差を含む（§42・§43・§47 と同じ）。数字の出典は `docs/perf/logs/train-c3-breakdown-4701/after-impl-5309/aggregate.txt`。
 
