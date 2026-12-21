@@ -1168,7 +1168,7 @@ PR #4416 の 6 件（P2-1〜P2-6。`https://github.com/Fandhe-AI/fandhe-ai/issue
     - TEL→TEL: 26 / 7・5.96e-8 / 7.45e-9
     - LayerNorm→TEL: 1 / 4・4.66e-10 / 1.86e-9
   - CPU の `fit` との短い学習（`cpu_fit_short_run_tel`）: 6 構成とも REQ-2 で `req2_fail = 0`、最大絶対誤差は 1.19e-7。
-  - 長い学習の観測（`long_run_observation_tel`。5 epoch × 3 batch。観測のみで合否に使わない）: 全 12 ケースで `req2_fail = 0`。最大は TEL→Flatten→Linear・shuffle = false の final_params で最大絶対誤差 5.36e-6・最大相対誤差 3.18e-4。
+  - 長い学習の観測（`long_run_observation_tel`。15 epoch（11 サンプル・batch 4 で 1 epoch 3 batch）。観測のみで合否に使わない）: 全 12 ケースで `req2_fail = 0`。最大は TEL→Flatten→Linear・shuffle = false の final_params で最大絶対誤差 5.36e-6・最大相対誤差 3.18e-4。
   - テスト: `fit_on_parity_tests_4523::metal` 12 passed、`compat_sequential_fit_on_transformer_encoder` 2 passed、lib の `fit_on` フィルタ `--ignored` 42 passed。
 - **登録**: `REQ2_MEASURED_4523` に上の 3 構成 × shuffle 2 通り = 6 組を `metal:Apple M4` で追加した（計 14 組）。CPU（#4497）と同じく、skip 元より前にパラメータがある構成（Embedding→TEL・LayerNorm→TEL・TEL→TEL）が REQ-2 になる。理由は CPU（#4497）と同じ残差の勾配の結合順の違いと見ている（CPU では Tape が `((g_R + dv) + dk) + dq`、チェーンが `g_R + ((dv + dk) + dq)`。Metal 側の和の順の個別確認はしていない）。想定外の不一致（CPU で bit 一致の構成が不一致、REQ-2 外れ）は出ていない。tolerance 定数・判定式・MSE・SGD 以外の拒否は変えていない。未実測機材（M4 Max・unknown 等）は bit 一致のまま。
 
