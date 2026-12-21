@@ -193,7 +193,11 @@ members = [
 # （`Var::conv1d_relu_masked_max`）と Embedding 逆伝播の Metal カーネルの高速化（#5155・#5156・#5158・
 # #5159・#5162・#5164）が中心で、facade の公開 API の変更・破壊的変更はない。変更点は
 # `docs/migration/0.18.1.md` を正とする。
-version = "0.18.1"
+#
+# v0.18.2（2026-12）: 0.18.1 公開（2026-12-19）後のパッチリリース。学習 step の「記録と再生」（非公開・
+# 既定 OFF）の Metal 融合逆伝播の dX 合流（#5311）と次 step の dropout マスクの先読み（#5310）が中心で、
+# facade の公開 API の変更・破壊的変更はない。変更点は `docs/migration/0.18.2.md` を正とする。
+version = "0.18.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
