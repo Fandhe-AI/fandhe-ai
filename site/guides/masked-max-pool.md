@@ -79,6 +79,42 @@ let z = x.conv1d_relu_masked_max(&w, Some(&b), 1, Some(&mask))?; // [N, O]
   CPU と Metal でも、対応しない形では同じです（`N` が 1 のときや、Metal で `O` か `C * k` が
   8 の倍数でないときなど）。エラーにはならず、速さは順に書いたときと同じ程度です。
 
+## C3 型のモデルを手組みする
+
+テキスト分類の小さな CNN（幅の違う `conv1d` を 3 本並べ、それぞれ時間方向の最大値を取り、`concat` して
+`dropout`・`linear`・交差エントロピーへ進むモデル）は、このメソッドを枝ごとに 1 回呼んで組めます。
+
+```rust
+// x: [N, C, T]。valid: [N, T] の bool（true が本物のデータ）。k は奇数、padding は k / 2。
+let mut pooled = Vec::new();
+for (i, k) in [3, 5, 7].iter().enumerate() {
+    let (w, b) = (&leaves[1 + 2 * i], &leaves[2 + 2 * i]);
+    pooled.push(x.conv1d_relu_masked_max(w, Some(b), k / 2, Some(&valid))?);
+}
+let feat = Var::cat(&pooled, 1)?.dropout(0.2, true)?; // [N, 3 * O]
+```
+
+- **mask の渡し方**: `valid` は系列ごとの有効位置を `true` にした `[N, T]` の `bool` です。`padding` が
+  `k / 2`（`k` は奇数）なら `T_out` が `T` に等しいので、3 本の枝で同じ mask を使い回せます。
+- **使いどころ**: 長さの違う系列を詰め物で揃えて最大値プーリングするとき。mask を足す側の
+  `-1e9` を自分で作る必要がなくなり、CPU と Metal では専用の計算で速くなります。
+- **対象外**: 二階微分は使えません（前節）。
+- **前提が崩れたとき**: 専用の計算に合わない形や CUDA では、エラーにせず 4 つの計算を順に行う
+  合成へ戻ります。結果は同じで、速さだけが変わります。
+
+最後まで動く例は `crates/facade/examples/text_cnn_masked_max.rs` です。公開面だけで合成データを数 step 学習し、
+loss が下がることを表示します。
+
+```
+cargo run --release -p fandhe-ai --example text_cnn_masked_max
+```
+
+引数に `metal`（macOS）か `cuda` を渡すと、その機材で動かします。
+
+> **学習 step の再生による高速化は、現時点で公開していません。** Metal で 1 step の計算をまとめて流す
+> 内部の仕組みはありますが、診断用でサポート対象外です。公開されている範囲で速くするには、
+> このメソッドのような融合 Op を使います。
+
 ## 速さ
 
 バイト列を読む小さな CNN の学習 1 step（順伝播・逆伝播・AdamW の更新まで）で、この部分だけを
