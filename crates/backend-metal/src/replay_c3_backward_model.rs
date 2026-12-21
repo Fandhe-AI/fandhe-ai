@@ -1598,6 +1598,130 @@ mod tests {
         assert!(unsup(try_plan(&no_vocab, |_, _| {})));
     }
 
+    /// シェーダの `rc3b_native_ok`（ビットで判定。浮動小数の比較は使わない）。
+    fn merge_native_ok(b: u32) -> bool {
+        let e = (b >> 23) & 0xFF;
+        (b & 0x7FFF_FFFF) == 0 || (27..=254).contains(&e)
+    }
+
+    /// シェーダの `rc3b_add_native`。f32 加算はホストの IEEE 754 加算で代用する（GPU の加算が同じ値を返すことは実機テストで確かめる）。
+    fn merge_add_native(a: u32, b: u32) -> u32 {
+        if (a & 0x7FFF_FFFF) == 0 {
+            return if (b & 0x7FFF_FFFF) == 0 { a & b } else { b };
+        }
+        if (b & 0x7FFF_FFFF) == 0 {
+            return a;
+        }
+        (f32::from_bits(a) + f32::from_bits(b)).to_bits()
+    }
+
+    /// 合流（シェーダの dX 合流の 2 項版）: 条件が成り立つときだけネイティブ、そうでなければ soft-f64（今の経路）。
+    fn merge_combine(a: u32, b: u32) -> u32 {
+        if merge_native_ok(a) && merge_native_ok(b) {
+            merge_add_native(a, b)
+        } else {
+            combine_f32_bits(a, b)
+        }
+    }
+
+    fn merge_pairs() -> Vec<(u32, u32)> {
+        let mut rng = Lcg(11);
+        // 指数部の境目（0・1・26・27・28・254・255）× 仮数の端 × 符号。
+        let exps = [
+            0u32, 1, 2, 26, 27, 28, 29, 100, 126, 127, 128, 253, 254, 255,
+        ];
+        let mants = [0u32, 1, 2, 0x40_0000, 0x7F_FFFE, 0x7F_FFFF];
+        let mut vals: Vec<u32> = Vec::new();
+        for &e in &exps {
+            for &m in &mants {
+                for s in [0u32, 0x8000_0000] {
+                    vals.push(s | (e << 23) | m);
+                }
+            }
+        }
+        let mut pairs = Vec::new();
+        for &a in &vals {
+            for &b in &vals {
+                pairs.push((a, b));
+            }
+        }
+        for _ in 0..200_000 {
+            // 指数部を 20〜36 に寄せたランダム（境目の前後で桁落ち・繰り上がり・相殺を起こす）。
+            let mk = |r: &mut Lcg| {
+                let e = 20 + (r.next() % 17);
+                ((r.next() & 1) << 31) | (e << 23) | (r.next() & 0x7F_FFFF)
+            };
+            let a = mk(&mut rng);
+            let b = mk(&mut rng);
+            pairs.push((a, b));
+            // 相殺（a と ほぼ逆符号で同じ大きさ）。
+            pairs.push((a, a ^ 0x8000_0000 ^ (b & 0x7)));
+            pairs.push((a, a ^ 0x8000_0000));
+        }
+        // overflow の境目: FLT_MAX + 2^103（tie で inf）・その 1 ulp 手前・同符号の最大どうし。
+        let max = f32::MAX.to_bits();
+        for add in [
+            2f32.powi(103).to_bits(),
+            (2f32.powi(103) * (1.0 - f32::EPSILON)).to_bits(),
+            max,
+            2f32.powi(104).to_bits(),
+        ] {
+            pairs.push((max, add));
+            pairs.push((max | 0x8000_0000, add | 0x8000_0000));
+            pairs.push((max, add | 0x8000_0000));
+        }
+        pairs
+    }
+
+    #[test]
+    fn merge_combine_matches_soft_combine_bitwise() {
+        let (mut native, mut soft, mut zero_pairs) = (0usize, 0usize, 0usize);
+        for (a, b) in merge_pairs() {
+            let want = combine_f32_bits(a, b);
+            let got = merge_combine(a, b);
+            assert_eq!(want, got, "{a:#010x} + {b:#010x}");
+            if merge_native_ok(a) && merge_native_ok(b) {
+                native += 1;
+                if (a | b) & 0x7FFF_FFFF == 0 || a & 0x7FFF_FFFF == 0 || b & 0x7FFF_FFFF == 0 {
+                    zero_pairs += 1;
+                }
+            } else {
+                soft += 1;
+            }
+        }
+        // 速い経路・戻る経路・ゼロを含む対のどれも空振りしていない。
+        assert!(
+            native > 0 && soft > 0 && zero_pairs > 0,
+            "{native} {soft} {zero_pairs}"
+        );
+    }
+
+    #[test]
+    fn merge_zero_signs_follow_ieee() {
+        let (pz, nz) = (0u32, 0x8000_0000u32);
+        assert_eq!(merge_combine(pz, pz), pz);
+        assert_eq!(merge_combine(pz, nz), pz);
+        assert_eq!(merge_combine(nz, pz), pz);
+        assert_eq!(merge_combine(nz, nz), nz);
+        // 桁落ちで 0 になる和は +0。
+        let x = (30u32 << 23) | 0x12345;
+        assert_eq!(merge_combine(x, x | 0x8000_0000), pz);
+        assert_eq!(merge_combine(x | 0x8000_0000, x), pz);
+    }
+
+    #[test]
+    fn merge_predicate_boundaries() {
+        let at = |e: u32| e << 23;
+        assert!(!merge_native_ok(at(26) | 1));
+        assert!(merge_native_ok(at(27)));
+        assert!(merge_native_ok(at(28)));
+        assert!(merge_native_ok(at(254) | 0x7F_FFFF));
+        assert!(!merge_native_ok(at(255)));
+        assert!(!merge_native_ok(at(255) | 1));
+        assert!(!merge_native_ok(1)); // 非正規化数
+        assert!(merge_native_ok(0) && merge_native_ok(0x8000_0000));
+    }
+
     #[test]
     fn constants_match_shader() {
         let src = include_str!("shaders/replay_c3_backward.metal");

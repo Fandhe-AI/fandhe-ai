@@ -14,7 +14,9 @@
 //               bits が立っていない o の塊（64 本）は当たりがないので飛ばす
 //   dX        : 枝を merge_order の順に並べ、先頭の d から始めて `既存 + d`（f32 の加算）を重ねる。加算は
 //               binary64 へ広げて足し 1 回だけ f32 へ丸める（f32 + f32 を binary64 で丸めてから f32 へ丸め直しても
-//               二重丸めの誤りは起きない。Metal のネイティブ f32 加算は非正規化数を落としうるので使わない）
+//               二重丸めの誤りは起きない）。Metal のネイティブ f32 加算は非正規化数を落としうるので、4 チャネルとも
+//               両項が `rc3b_native_ok`（0 または指数部 27〜254 の正規数）のときだけ `rc3b_add_native` を使い、
+//               そうでなければ 4 チャネルとも binary64 経由にする（どちらも同じ bit 列になる）
 // 配置:
 // - threadgroup [0, sum_o): 出力チャネル 1 本（枝, o）の dW・db。arg・g の列を threadgroup memory へ 1 回だけ読む
 // - それ以降: threadgroup が (n, s の組, チャネル組) の dX（出力は [N,T,C]）。1 スレッドは (s, 連続する RC3B_DX_CPT チャネル)。
@@ -53,6 +55,26 @@
 #define RC3B_ROWCAP 1024u
 #define RC3B_MAX_N 256u
 #define RC3B_QNAN 0x7FC00000u
+
+// 合流の 2 項（f32 のビット列）がネイティブ加算に回せるか。0（±0）または指数部 27〜254 の正規数。
+// 指数部 27 は絶対値 2^-100 以上で、非零の和は 2^-123 の倍数（>= 2^-126）になり、入力にも出力にも非正規化数が出ない
+// （GPU の非正規化数の 0 扱いに触れない）。NaN・inf（指数部 255）・非正規化数（指数部 0）は含めない。判定はビットで行う。
+inline bool rc3b_native_ok(uint b) {
+    uint e = (b >> 23) & 0xFFu;
+    return (b & 0x7FFFFFFFu) == 0u || (e >= 27u && e <= 254u);
+}
+
+// `rc3b_native_ok` が両項で真のときの合流（f32 + f32 を 1 回だけ丸める。binary64 経由と bit 一致）。
+// ゼロはビットで処理する（両方 0 のときだけ符号ビットの AND。片方が 0 ならもう片方）。非零どうしだけが f32 加算。
+inline uint rc3b_add_native(uint a, uint b) {
+    if ((a & 0x7FFFFFFFu) == 0u) {
+        return ((b & 0x7FFFFFFFu) == 0u) ? (a & b) : b;
+    }
+    if ((b & 0x7FFFFFFFu) == 0u) {
+        return a;
+    }
+    return as_type<uint>(as_type<float>(a) + as_type<float>(b));
+}
 
 inline bool rc3_decode_id(float tf, uint c, thread uint &idx) {
     uint b = as_type<uint>(tf);
@@ -524,13 +546,30 @@ kernel void conv_pool_multi_backward(
                 ebc_x_add(acc[j], as_type<uint>(dcol[j]));
             }
         }
+        uint dj[RC3B_DX_CPT];
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
-            uint d = ebc_f64_narrow(ebc_x_f64(acc[j]));
-            if (!have) {
-                cur[j] = d;
-            } else {
-                cur[j] = ebc_f64_narrow(ebc_f64_add(ebc_f64_widen(cur[j]), ebc_f64_widen(d)));
+            dj[j] = ebc_f64_narrow(ebc_x_f64(acc[j]));
+        }
+        // 4 チャネルとも両項が条件を満たすときだけネイティブ加算（そうでなければ 4 本とも binary64 経由）。
+        bool native = have;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
+            native = native && rc3b_native_ok(cur[j]) && rc3b_native_ok(dj[j]);
+        }
+        if (native) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
+                cur[j] = rc3b_add_native(cur[j], dj[j]);
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < RC3B_DX_CPT; ++j) {
+                if (!have) {
+                    cur[j] = dj[j];
+                } else {
+                    cur[j] = ebc_f64_narrow(ebc_f64_add(ebc_f64_widen(cur[j]), ebc_f64_widen(dj[j])));
+                }
             }
         }
         have = true;

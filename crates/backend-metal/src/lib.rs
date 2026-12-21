@@ -596,6 +596,9 @@ pub(crate) mod replay_c3_backward;
 // 同カーネルの実機確認（`#[ignore]`）。
 #[cfg(all(test, target_os = "macos"))]
 mod replay_c3_backward_real_device_tests_5185;
+// 同カーネルの dX 合流（条件つきネイティブ加算）の実機確認（`#[ignore]`）。
+#[cfg(all(test, target_os = "macos"))]
+mod replay_c3_backward_merge_real_device_tests_5306;
 // 残差加算の起動計画と逐語ホストモデル（cfg なし）。
 pub mod replay_residual_add_model;
 // 同カーネルの起動 API（`replay_residual_add.rs`。macOS 限定。公開面は増やさない）。
