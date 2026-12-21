@@ -54,6 +54,14 @@ fn new_opt(bias_correction: bool) -> AdamW {
     .with_bias_correction(bias_correction)
 }
 
+/// グローバル RNG の次の 4 個（状態の指紋。引くので呼ぶと状態が進む）。
+fn probe() -> Vec<u32> {
+    contig(&fandhe_ai_tensor_core::rng::rand(&[4]).unwrap())
+        .iter()
+        .map(|v| v.to_bits())
+        .collect()
+}
+
 fn contig(t: &Tensor<f32>) -> Vec<f32> {
     t.contiguous().as_slice().unwrap().to_vec()
 }
@@ -266,7 +274,7 @@ enum Drive {
     Plain,
     /// `step_with_lookahead`（次の入力を渡す）。
     Lookahead,
-    /// `step_submit` → `prefetch`・seed 設定 → `step_finish`。
+    /// `step_submit` → 次の seed 設定 → `prefetch` → `step_finish`（次の dropout マスクの先読みが使われる呼び方）。
     Split,
 }
 
@@ -352,9 +360,9 @@ fn run_drive(
             Drive::Split => match tr.step_submit(&ops, &input(&b)).unwrap() {
                 __ReplaySubmit::InFlight => {
                     if let Some(n) = &next {
-                        tr.prefetch(&input(n)).unwrap();
-                        // 呼び出し元が窓の間に次の seed を設定してよい（finish は RNG を引かない）。
+                        // マスクの先読みは RNG の写しを取るので、次の seed を先に設定する（finish は RNG を引かない）。
                         manual_seed(SEED_BASE + (k + 1) as u64);
+                        tr.prefetch(&input(n)).unwrap();
                     }
                     tr.step_finish(&ops).unwrap()
                 }
@@ -379,7 +387,13 @@ fn run_drive(
                 };
                 assert_eq!(c.parts_last_step, want_parts, "{ctx}: parts");
                 let grads = tr.last_grads(&ops).unwrap();
+                // step 後のグローバル RNG の状態（次の 4 個）が eager と一致する（消費順・量が同じ）。
+                // 窓で次の seed を設定する呼び方では、step 後の状態は見えない（`mask_run` が 2 step 目で確かめる）。
+                let replay_probe = matches!(drive, Drive::Plain | Drive::Lookahead).then(probe);
                 let eo = eager(&mut e, &b, seed, None);
+                if let Some(p) = replay_probe {
+                    assert_eq!(p, probe(), "{ctx}: global rng after the step");
+                }
                 assert_loss(&ctx, loss, eo.loss);
                 assert_grads(&ctx, &grads, &eo.grads);
                 if mode == Mode::Aligned {
@@ -454,17 +468,43 @@ fn run_drive(
                 .find(|(k, _)| *k == why)
                 .map_or(0, |(_, n)| *n)
         };
+        let mask_dropped = |why: &str| {
+            p.mask_discarded
+                .iter()
+                .find(|(k, _)| *k == why)
+                .map_or(0, |(_, n)| *n)
+        };
         if mode == Mode::FreeRun {
             // 置き場は次の step が必ず使う（export・import で壊さない）。
             assert_eq!(p.hits, expected_staged, "hits");
             assert_eq!(dropped("mismatch"), 0);
+            // マスクは置き場と同じ回数載る。次の seed を先に設定する呼び方（Split）では毎回照合に通って使われ、
+            // seed を後から設定する呼び方（Lookahead）では毎回 RNG の状態が合わず捨てる。
+            assert_eq!(p.mask_staged, expected_staged, "mask staged");
+            if drive == Drive::Split {
+                assert_eq!(p.mask_used, expected_staged, "mask used");
+                assert!(p.mask_discarded.is_empty(), "{:?}", p.mask_discarded);
+            } else {
+                assert_eq!(p.mask_used, 0, "mask used");
+                assert_eq!(mask_dropped("rng_mismatch"), expected_staged);
+            }
         } else {
-            // 毎 step の export が置き場を捨てる。
+            // 毎 step の export が置き場とマスクを捨てる。
             assert_eq!((p.hits, dropped("export")), (0, expected_staged));
+            assert_eq!(p.mask_staged, expected_staged, "mask staged");
+            assert_eq!(
+                (p.mask_used, mask_dropped("export")),
+                (0, expected_staged),
+                "mask discarded by export"
+            );
         }
     } else {
         let p = tr.prefetch_counters();
         assert_eq!((p.staged, p.hits, p.discarded.len()), (0, 0, 0));
+        assert_eq!(
+            (p.mask_staged, p.mask_used, p.mask_discarded.len()),
+            (0, 0, 0)
+        );
     }
     let mut want: Vec<(&str, usize)> = vec![("state_not_imported", 1)];
     if distinct > 1 {
@@ -676,6 +716,127 @@ fn prefetch_diverged_steps_drop_the_staged_input_and_restore_the_state() {
             for params in [true, false] {
                 prefetch_diverge(lowering, drive, params);
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Disturb {
+    /// 何もしない。
+    None,
+    /// 窓の後・次の step の前に、グローバル RNG から別の値を引く。
+    ForeignDraw,
+    /// 窓の後・次の step の前に、別の seed を設定する。
+    Reseed,
+    /// 次の step の前に export → import する（置き場を捨てる）。
+    ExportImport,
+    /// 先読みを挟む step が `Diverged` になる。
+    Diverged,
+}
+
+struct MaskRun {
+    /// 各 step の loss のビットと、2 step 目の勾配・RNG の次の 4 個。
+    bits: Vec<u32>,
+    grads: Vec<Vec<u32>>,
+    staged: usize,
+    used: usize,
+    discarded: Vec<(&'static str, usize)>,
+}
+
+/// 記録 → 1 step 目（窓で次の seed 設定 →〈`prefetch` なら〉先読み）→ 乱し → 2 step 目、を流す。
+/// `prefetch` なしが前倒しなしの参照になる。
+fn mask_run(prefetch: bool, lowering: __ReplayLowering, kind: Disturb) -> MaskRun {
+    let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestorePrefetch;
+    fandhe_ai_autodiff::__set_replay_prefetch(true);
+    let d = small();
+    let ops = CpuBackendOps::new();
+    let mut r = Model {
+        params: init_params(&d),
+        opt: new_opt(true),
+    };
+    let mut tr = __ReplayTrainer::with_lowering(4, lowering).unwrap();
+    let b = batch(&d, 8, 1000);
+    let ro = eager(&mut r, &b, SEED_BASE, Some((&mut tr, &ops)));
+    assert_eq!(ro.outcome, Some(__RecordOutcome::Accepted));
+
+    let mut first = input(&b);
+    if matches!(kind, Disturb::Diverged) {
+        (first.lr, first.weight_decay) = (3.0e38, 100.0);
+    }
+    let mut bits = Vec::new();
+    manual_seed(SEED_BASE + 1);
+    let s = match tr.step_submit(&ops, &first).unwrap() {
+        __ReplaySubmit::InFlight => {
+            manual_seed(SEED_BASE + 2);
+            if prefetch {
+                tr.prefetch(&input(&b)).unwrap();
+            }
+            tr.step_finish(&ops).unwrap()
+        }
+        __ReplaySubmit::Done(s) => s,
+    };
+    match (kind, s) {
+        (Disturb::Diverged, __ReplayStep::Diverged) => {}
+        (Disturb::Diverged, other) => panic!("expected Diverged: {other:?}"),
+        (_, __ReplayStep::Applied { loss }) => bits.push(loss.to_bits()),
+        (_, other) => panic!("expected Applied: {other:?}"),
+    }
+    match kind {
+        Disturb::ForeignDraw => {
+            fandhe_ai_tensor_core::rng::rand(&[3]).unwrap();
+        }
+        Disturb::Reseed => manual_seed(999),
+        Disturb::ExportImport => {
+            let mut opt = new_opt(true);
+            let p = tr.export(&ops, &mut opt).unwrap();
+            tr.import(&ops, &opt, &p).unwrap();
+        }
+        Disturb::None | Disturb::Diverged => {}
+    }
+    let loss = match tr.step(&ops, &input(&b)).unwrap() {
+        __ReplayStep::Applied { loss } => loss,
+        other => panic!("the second step must apply: {other:?}"),
+    };
+    bits.push(loss.to_bits());
+    bits.extend(probe());
+    let grads = bits_of(&tr.last_grads(&ops).unwrap());
+    let c = tr.prefetch_counters();
+    MaskRun {
+        bits,
+        grads,
+        staged: c.mask_staged,
+        used: c.mask_used,
+        discarded: c.mask_discarded,
+    }
+}
+
+fn bits_of(ts: &[Tensor<f32>]) -> Vec<Vec<u32>> {
+    bits(ts)
+}
+
+/// マスクの前倒しは、使ったとき・外れたとき・捨てたときのどれでも、loss・勾配・step 後の RNG の状態が
+/// 前倒しなし（先読みを呼ばない）と bit 一致する。使用・捨てた回数は場合ごとの期待どおり。
+#[test]
+fn mask_prefetch_matches_no_prefetch_in_every_case() {
+    for lowering in [__ReplayLowering::A, __ReplayLowering::B] {
+        for (kind, used, discarded) in [
+            (Disturb::None, 1, None),
+            (Disturb::ForeignDraw, 0, Some("rng_mismatch")),
+            (Disturb::Reseed, 0, Some("rng_mismatch")),
+            (Disturb::ExportImport, 0, Some("export")),
+            (Disturb::Diverged, 0, Some("diverged")),
+        ] {
+            let off = mask_run(false, lowering, kind);
+            let on = mask_run(true, lowering, kind);
+            let ctx = format!("{lowering:?} {kind:?}");
+            assert_eq!(off.bits, on.bits, "{ctx}: loss と RNG の状態");
+            assert_eq!(off.grads, on.grads, "{ctx}: 勾配");
+            assert_eq!((off.staged, off.used), (0, 0), "{ctx}");
+            assert!(off.discarded.is_empty(), "{ctx}");
+            assert_eq!((on.staged, on.used), (1, used), "{ctx}");
+            let want: Vec<(&str, usize)> = discarded.map(|k| (k, 1)).into_iter().collect();
+            assert_eq!(on.discarded, want, "{ctx}");
         }
     }
 }

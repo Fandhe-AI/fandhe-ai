@@ -337,3 +337,27 @@ fn try_record_drops_the_staged_input_and_is_rejected_while_in_flight() {
     let _ = r.set.try_record(&r.ops, &rec.record(&opt));
     assert_eq!(discarded(&r, "record"), 1);
 }
+
+/// マスクの先読みはホストの置き場に載せるだけで、デバイスの部品も待ちも早期投入も呼ばない
+/// （`prefetch` は `BackendOps` を受け取らない。実行中の cb が読むバッファへは書かない）。
+/// グローバル RNG の値は並列テストと共有されるため、一致の検査は backend-cpu の `replay_c3_cpu` が持つ。
+#[test]
+fn the_mask_prefetch_only_fills_the_host_slot_and_never_calls_the_device() {
+    let mut r = rig(true);
+    let inp = mk(&r.ids, &r.masks, &r.targets, 1e-2);
+    assert_eq!(r.set.submit(&r.ops, &inp).unwrap(), SetSubmit::InFlight);
+    let (parts, log) = (r.ops.part_calls(), r.ops.log.borrow().clone());
+    assert_eq!(r.set.prefetch(&inp).unwrap(), PrefetchOutcome::Staged);
+    assert_eq!(r.ops.part_calls(), parts, "no device part");
+    assert_eq!(*r.ops.log.borrow(), log, "no wait and no submit");
+    let c = r.set.prefetch_counters();
+    assert_eq!((c.mask_staged, c.mask_used), (1, 0));
+    applied(r.set.finish(&r.ops).unwrap());
+    // 載せたマスクは次の step の入口で消費される（使うか捨てるかは RNG の状態次第）。
+    applied(r.set.step(&r.ops, &inp).unwrap());
+    let c = r.set.prefetch_counters();
+    assert_eq!(
+        c.mask_used + c.mask_discarded.iter().map(|(_, n)| n).sum::<usize>(),
+        1
+    );
+}

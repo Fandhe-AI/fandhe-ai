@@ -3564,7 +3564,17 @@ encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step �
 - 制約: 試作のコードの値で、本実装は違う形になりうる。単独 3 つと全部 on の 1 通りで、2 つ組・P4 の時間は測っていない。Apple M4・1 台・1 区間・5 round。M5・M4 Max・CUDA・CPU・下ろし方 A は測っていない。trace は取っていないので、効果を完了通知の遅れ・GPU 開始の遅れ・GPU 稼働に分けていない。CPU 時間はプロセス全体の値で分解能 10 ms。電力・発熱・ほかのプロセスとの競合は測っていない。MLX との比は bias 補正の差を含む。
 - 試作のブランチ（`proto/5285-a-pre-encode`・`proto/5287-c1-mask`・`proto/5288-d-kernels`・`proto/5278-all`）は push していない。試作の diff の `unsafe` を含む追加行は 0 件（`git diff origin/main -- crates | grep '^+.*unsafe'`）。fandhe-edge-model には書いていない。
 
-## 48. P3（融合逆伝播の dX 合流の条件つきネイティブ加算）の本実装（#5306）
+## 48. 次 step の dropout マスクの前倒しを本実装した（#5307）
+
+§47 の試作 C1（#5287）を、診断スイッチなしで本実装した。試作の測定値の節（§47）は書き換えていない。この節に新しい測定値はない（既定の wait での効果は Phase 2 で確かめる）。
+
+- 先読み（`step_with_lookahead`・`prefetch`）が置き場へ載せるとき、次の dropout マスクもグローバル RNG の写しから作って載せる。先読みは RNG を進めない。次の step の入口で「グローバル RNG の状態が写しと同じ」ときだけ、状態をマスク生成後へ置き換えてマスクを使う。違えば捨てて、前倒しなしと同じ手順で引く。乱数の消費順・量・マスクの値・step ごとの loss は前倒しなしと変わらない。
+- マスクはホストのメモリだけに置く。実行中の cb が読むデバイスのバッファへは書かず、アップロードは入口の `upload_inputs`（前倒しなしと同じ位置）で行う（二重バッファの契約。`crates/autodiff/src/replay/prefetch_mask.rs` の冒頭）。
+- 利益が出るのは、呼び出し側が「次の seed を設定してから先読み」の順にしたとき（`step_submit` → `manual_seed` → `prefetch` → `step_finish`。c3_train_breakdown の `--replay-prefetch l2`）。`step_with_lookahead`（l1）は先読みの後に seed を設定するので毎回捨てるだけで、正しさは損なわない。
+- 診断口: `__ReplayPrefetchCounters` の `mask_staged`・`mask_used`・`mask_discarded`（捨てた理由。`rng_mismatch` は RNG の状態が合わなかった場合）。c3_train_breakdown の先読みの行に `replay_prefetch_mask_*` として出る。on/off のスイッチと `--replay-prefetch-mask` は持たない。
+- 承認事項: `Xorshift64Star` への `Clone`・`PartialEq`・`Eq` の derive（#5292）。`fandhe_ai_autodiff` と facade はこの型を再公開していない（`facade_does_not_expose_rng_internal_types` が機械検査）。
+
+## 49. P3（融合逆伝播の dX 合流の条件つきネイティブ加算）の本実装（#5306）
 
 §47 の P3（#5288）を、切り替えの口を持たない唯一の経路として `crates/backend-metal` へ入れた。§47 の測定値は試作の診断値で、本節は値を足さない（既定の wait での効果は別 issue で測る）。
 

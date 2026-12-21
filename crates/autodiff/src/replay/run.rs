@@ -34,6 +34,7 @@ use fandhe_ai_tensor_core::{
 
 use super::key::{KeyOp, LeafRole};
 use super::lower::{Part, ReplayPlan, SlotId};
+use super::prefetch_mask::StagedMask;
 use super::state::{PlanBuffers, ResidentState};
 use super::{Lowering, UnsupportedReason};
 use crate::conv_pool_fused::additive_mask_from_valid;
@@ -174,6 +175,9 @@ pub(crate) struct ReplayCounters {
     /// 先読みの置き場を使った回数と、指紋の不一致で捨てた回数。
     pub(crate) staged_hits: usize,
     pub(crate) staged_mismatches: usize,
+    /// 先読みしたマスクを使った回数と、グローバル RNG の状態が合わず捨てた回数。
+    pub(crate) mask_hits: usize,
+    pub(crate) mask_mismatches: usize,
 }
 
 /// 失敗を `NotRun`／`Poisoned` のどちらにするかを決める進行段階。
@@ -985,6 +989,14 @@ pub(crate) struct StagedInput {
     runner: u64,
     fp: Fingerprint,
     prepared: Prepared,
+    /// 先読みした dropout マスク。入力の指紋とは独立に、入口でグローバル RNG の状態で照合する。
+    mask: Option<StagedMask>,
+}
+
+impl StagedInput {
+    pub(crate) fn has_mask(&self) -> bool {
+        self.mask.is_some()
+    }
 }
 
 /// `check_inputs` が検証した入力の写し。`targets` は `Prepared` に入らないがここで検証済みなので含める。
@@ -1411,14 +1423,17 @@ impl ReplayRunner {
         self.serial
     }
 
-    /// 先読みした入力を検査し、使える形の置き場を作る。デバイス・状態・RNG には触れない。
+    /// 先読みした入力を検査し、使える形の置き場を作る。デバイスと状態には触れず、RNG は進めない。
     /// 検査に失敗したら `None`（エラーは返さず、その step の入口が同じ検査をやり直して `NotRun` にする）。
+    /// グローバル RNG の写しから次の dropout マスクも作って置く（グローバルは進めない。`prefetch_mask` の契約）。
     pub(crate) fn stage_input(&self, input: &StepInput<'_>) -> Option<StagedInput> {
         let prepared = self.check_inputs(input).ok()?;
+        let mask = StagedMask::stage(&[self.lay.rows, self.lay.hidden], self.lay.p);
         Some(StagedInput {
             runner: self.serial,
             fp: Fingerprint::of(input),
             prepared,
+            mask,
         })
     }
 
@@ -1541,12 +1556,13 @@ impl ReplayRunner {
         early_commit: bool,
         stage: &mut Stage,
     ) -> Result<Launched, AutodiffError> {
-        let prep = self.begin_with(ops, state, input, staged)?;
+        let (prep, staged_mask) = self.begin_with(ops, state, input, staged)?;
         let pending = state.prepare_adamw(input.lr, input.weight_decay)?;
         let gpu = self.mode == NonFiniteMode::Gpu;
 
-        // dropout マスクは eager と同じ関数・同じ位置（グローバル RNG の消費順を保つ）で作る。
-        let drop_mask = crate::grad::dropout_mask(&[self.lay.rows, self.lay.hidden], self.lay.p)?;
+        // dropout マスクは eager と同じ位置（グローバル RNG の消費順を保つ）で得る。
+        // 先読み済みなら、この位置の照合で一致したときだけそれを使い、違えば今と同じ手順で引く。
+        let drop_mask = self.take_drop_mask(staged_mask)?;
         self.upload_inputs(ops, &prep, &drop_mask)?;
         if gpu {
             self.reset_flags(ops)?;
@@ -1615,7 +1631,22 @@ impl ReplayRunner {
         state: &ResidentState,
         input: &StepInput<'_>,
     ) -> Result<Prepared, AutodiffError> {
-        self.begin_with(ops, state, input, None)
+        self.begin_with(ops, state, input, None).map(|(p, _)| p)
+    }
+
+    /// この step の dropout マスク。先読みしたマスクはグローバル RNG の状態が一致したときだけ使い、
+    /// 一致しなければ捨てて `dropout_mask` で引く（消費の位置・順・量は先読みなしと同じ）。
+    fn take_drop_mask(&mut self, staged: Option<StagedMask>) -> Result<Tensor<f32>, AutodiffError> {
+        if let Some(m) = staged {
+            match m.claim() {
+                Some(t) => {
+                    self.counters.mask_hits += 1;
+                    return Ok(t);
+                }
+                None => self.counters.mask_mismatches += 1,
+            }
+        }
+        crate::grad::dropout_mask(&[self.lay.rows, self.lay.hidden], self.lay.p)
     }
 
     /// `begin` に先読みの置き場を足した版。照合（状態・デバイス）は置き場の有無によらず先に行う。
@@ -1626,7 +1657,7 @@ impl ReplayRunner {
         state: &ResidentState,
         input: &StepInput<'_>,
         staged: Option<StagedInput>,
-    ) -> Result<Prepared, AutodiffError> {
+    ) -> Result<(Prepared, Option<StagedMask>), AutodiffError> {
         self.bufs.validate(state)?;
         if ops.device() != self.plan.key.device {
             return Err(BackendError::DeviceMismatch.into());
@@ -1634,11 +1665,11 @@ impl ReplayRunner {
         if let Some(s) = staged {
             if s.runner == self.serial && s.fp.matches(&s.prepared, input) {
                 self.counters.staged_hits += 1;
-                return Ok(s.prepared);
+                return Ok((s.prepared, s.mask));
             }
             self.counters.staged_mismatches += 1;
         }
-        self.check_inputs(input)
+        Ok((self.check_inputs(input)?, None))
     }
 
     fn upload_inputs(
