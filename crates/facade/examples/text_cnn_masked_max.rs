@@ -175,8 +175,8 @@ fn main() -> Result<(), Err> {
     }
     let (head, tail) = head_tail_mean(&losses);
     println!("loss 平均: 先頭 5 step {head:.4} → 末尾 5 step {tail:.4}");
-    if tail >= head {
-        return Err("loss が下がらなかった".into());
+    if !losses.iter().all(|l| l.is_finite()) || tail >= head {
+        return Err("loss が有限のまま下がらなかった".into());
     }
     Ok(())
 }
