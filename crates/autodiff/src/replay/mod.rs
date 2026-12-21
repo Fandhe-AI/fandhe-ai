@@ -14,6 +14,7 @@ mod diag_tests;
 mod key;
 mod lower;
 pub(crate) mod nonfinite_switch;
+mod prefetch_mask;
 pub(crate) mod prefetch_switch;
 #[cfg(test)]
 mod prefetch_tests;

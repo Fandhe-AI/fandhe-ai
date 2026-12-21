@@ -35,6 +35,10 @@ use crate::tensor::{Tensor, checked_numel_for};
 /// （`docs/spec/03-poc/poc-v2-5-backend-numeric-parity/code/rust/src/rng.rs`）。
 /// `bench-harness` 版は層構造上の理由（`autodiff::nn::init` モジュール冒頭コメント参照）で
 /// 意図的に独立させており、本モジュールでは統合しない。
+///
+/// `Clone`・`PartialEq`・`Eq` は、グローバル RNG の状態を写して先に値を作っておき、後で状態の一致を
+/// 確かめて採用する用途（`autodiff` の再生が次 step の dropout マスクを前倒しする）のために持つ。
+#[derive(Clone, PartialEq, Eq)]
 pub struct Xorshift64Star {
     state: u64,
 }

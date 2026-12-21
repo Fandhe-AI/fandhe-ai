@@ -112,6 +112,11 @@ pub(crate) struct PrefetchCounters {
     pub(crate) hits: usize,
     /// 使わずに捨てた（載せなかった）理由ごとの回数。
     pub(crate) discarded: Vec<(&'static str, usize)>,
+    /// dropout マスクを置き場へ載せた回数・使った回数・使わずに捨てた理由ごとの回数
+    /// （理由の鍵は `discarded` と同じに、グローバル RNG の状態が合わなかった `rng_mismatch` を足す）。
+    pub(crate) mask_staged: usize,
+    pub(crate) mask_used: usize,
+    pub(crate) mask_discarded: Vec<(&'static str, usize)>,
 }
 
 struct StagedSlot {
@@ -350,10 +355,21 @@ impl ReplaySet {
         }
     }
 
-    /// 置き場があれば捨てて数える。
+    fn count_mask_discard(&mut self, why: &'static str) {
+        let d = &mut self.prefetch_counters.mask_discarded;
+        match d.iter_mut().find(|(k, _)| *k == why) {
+            Some((_, n)) => *n += 1,
+            None => d.push((why, 1)),
+        }
+    }
+
+    /// 置き場があれば捨てて数える（マスクを載せていればそれも）。グローバル RNG は進んでいないので戻すものはない。
     fn discard_staged(&mut self, why: &'static str) {
-        if self.staged.take().is_some() {
+        if let Some(slot) = self.staged.take() {
             self.count_discard(why);
+            if slot.input.has_mask() {
+                self.count_mask_discard(why);
+            }
         }
     }
 
@@ -498,7 +514,8 @@ impl ReplaySet {
         }
     }
 
-    /// 次の step の入力を先に検査して置き場へ載せる（デバイス・状態・RNG には触れない）。
+    /// 次の step の入力を先に検査して置き場へ載せる（デバイスと状態には触れず、RNG は進めない）。
+    /// - 次の dropout マスクもグローバル RNG の写しから作って載せる（使う条件は `prefetch_mask` の契約）。
     /// - 置き場は 1 つだけ。載せる前に古い置き場を捨てる。
     /// - 載せられない・検査に失敗した入力は載せず、エラーにもしない。次の step の入口が入力から検査し直す。
     /// - `submit` から `finish` の間に呼ぶと、GPU の実行と重なる。
@@ -515,6 +532,9 @@ impl ReplaySet {
             if runner.is_poisoned() {
                 PrefetchOutcome::Discarded("poisoned")
             } else if let Some(input) = runner.stage_input(input) {
+                if input.has_mask() {
+                    self.prefetch_counters.mask_staged += 1;
+                }
                 self.staged = Some(StagedSlot {
                     input,
                     epoch: self.epoch,
@@ -545,22 +565,32 @@ impl ReplaySet {
         // 置き場は、使う・使わないにかかわらずこの step の入口で必ず消費する。
         let staged = match self.staged.take() {
             Some(slot) if slot.epoch == self.epoch => Some(slot.input),
-            Some(_) => {
+            Some(slot) => {
                 self.count_discard("stale");
+                if slot.input.has_mask() {
+                    self.count_mask_discard("stale");
+                }
                 None
             }
             None => None,
         };
         let staged_given = staged.is_some();
+        let mask_given = staged.as_ref().is_some_and(|s| s.has_mask());
         let Some(state) = self.state.as_mut().filter(|_| self.state_current) else {
             if staged_given {
                 self.count_discard("state_not_imported");
+            }
+            if mask_given {
+                self.count_mask_discard("state_not_imported");
             }
             return Ok(SetSubmit::Done(self.unsupported("state_not_imported")));
         };
         let Some(idx) = self.plans.iter().position(|r| r.accepts(input)) else {
             if staged_given {
                 self.count_discard("new_shape");
+            }
+            if mask_given {
+                self.count_mask_discard("new_shape");
             }
             return Ok(SetSubmit::Done(self.unsupported("new_shape")));
         };
@@ -576,6 +606,17 @@ impl ReplaySet {
                 self.count_discard("mismatch");
             } else {
                 self.count_discard("not_run");
+            }
+        }
+        if mask_given {
+            if after.mask_hits > before.mask_hits {
+                self.prefetch_counters.mask_used += 1;
+            } else if after.mask_mismatches > before.mask_mismatches {
+                self.count_mask_discard("rng_mismatch");
+            } else if after.staged_mismatches > before.staged_mismatches {
+                self.count_mask_discard("mismatch");
+            } else {
+                self.count_mask_discard("not_run");
             }
         }
         match res {
