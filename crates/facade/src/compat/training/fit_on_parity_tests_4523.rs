@@ -67,7 +67,12 @@ const RETRIES: usize = 16;
 /// （#5319）の範囲で、Mac mini の実測で裏付けてからマージする前提の登録。CPU で同じ構成が REQ-2 だった
 /// （skip 元より前にパラメータがあり、残差の勾配の結合順が Tape と違う。
 /// `backend-cpu/tests/transformer_encoder_train_chain_parity.rs`）ことは根拠にしない。
-/// Metal の不一致件数・最大誤差は実測ログ（`FIT_ON_PARITY ... judge=req2`）から追記する（未記入）。
+/// Mac mini（M4）の実測（commit d947d1ed8・`--release`・`--test-threads=1`）で、いずれも `req2_fail = 0`。
+/// final_params の bit 不一致件数（shuffle=false / true）と最大絶対誤差:
+/// - `tel_emb_flat_lin`: 46 / 13・5.96e-8 / 1.49e-8
+/// - `tel_x2`: 26 / 7・5.96e-8 / 7.45e-9
+/// - `tel_ln_tel`: 1 / 4・4.66e-10 / 1.86e-9
+///
 /// 全量 bit 一致だった構成は登録から外す。
 const REQ2_MEASURED_4523: &[(&str, &str)] = &[
     ("cuda:NVIDIA GB10:sm_121", "cnn_ce_val_acc_shuffle=false"),
