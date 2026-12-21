@@ -1145,7 +1145,7 @@ fn metal_caps_accept_stage23_layers_and_reject_tel_and_mean() {
     assert!(metal_layers(&seq.fit_on_layer_plan(CTX).unwrap()).is_ok());
     // Embedding → MHA → Flatten → Linear。
     assert!(metal_layers(&emb_mha_flatten_linear().fit_on_layer_plan(CTX).unwrap()).is_ok());
-    // TEL は Metal に残差部品がないため層名つきで拒否する。
+    // TEL は Metal の fit が未検証（`transformer_encoder: false`）のため層名つきで拒否する。
     let tel = Sequential::new()
         .add_transformer_encoder(4, 2, 8, 3)
         .unwrap()
