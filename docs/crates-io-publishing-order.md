@@ -859,6 +859,19 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > 2026-12-19 に push 済み（タグ object `fe333fc3b`）。framework-compare のピン `fandhe-ai =0.17.1` は
 > 本公開では変えていない。
 
+> **追補（2026-12-21・v0.18.2 公開完了）**: `.github/workflows/release.yml`
+> （`crate: all`・`version: 0.18.2`・`mode: publish`・`expected_sha` `184fdf8292469d8a72a7e8e27d85ce7f9a0579d0`。
+> run 50755229654。事前の dry-run は run 50754593656〈成功・publish は skipped〉。公開 ref は main の
+> `184fdf829`＝#5313 のマージ）により、公開対象 9 クレート（`fandhe-ai-tensor-core`・
+> `fandhe-ai-autodiff`・`fandhe-ai-backend-cpu`・`fandhe-ai-backend-cuda`・`fandhe-ai-backend-metal`・
+> `fandhe-ai-backend-rocm`・`fandhe-ai-onnx-interop`・`fandhe-ai-hf-hub`・`fandhe-ai`）の
+> **v0.18.2 の公開を完了した**（9 クレートとも sparse index で `0.18.2`・`yanked=false` を確認済み）。
+> 認証は crates.io の Trusted Publishing（`auth: oidc`）。公開版の動作確認（利用者側の crate での実行）は
+> 行っていない（0.18.2 の変更は非公開・既定 OFF の記録と再生の内側だけで、公開 API は 0.18.1 から変わらない）。
+> リリースタグ `v0.18.2` は注釈付きタグでコミット `184fdf829` を指し、2026-12-21 に push 済み
+> （タグ object `0f186245bfb1bbb96c1387f94639a8ed7ca6dd51`）。framework-compare のピン `fandhe-ai =0.17.1` は
+> 本公開では変えていない。
+
 > **追補（2026-12-07・v0.16.0 のタグの後付け）**: v0.16.0 は 2026-12-01 に旧
 > `crates.io release (all crates)` ワークフローの run 46588440699（head `bf0cf3dcf`）で 9 クレートとも
 > 公開済みだったが、リリースタグを付けていなかった。§11 の手順 4 に合わせ、注釈付きタグ `v0.16.0` を
@@ -1381,6 +1394,13 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2026-12-21（v0.18.2 公開完了）: `release.yml`（`crate: all`・`version: 0.18.2`・`mode: publish`・
+  `expected_sha` `184fdf8292469d8a72a7e8e27d85ce7f9a0579d0`〈#5313 のマージ〉。run 50755229654。事前の
+  dry-run は run 50754593656〈成功〉）で公開対象 9 クレートの v0.18.2 の公開を完了した（9 クレートとも
+  sparse index で `0.18.2`・`yanked=false` を確認済み）。認証は Trusted Publishing（`auth: oidc`）。注釈付きタグ
+  `v0.18.2` は `184fdf829`（タグ object `0f186245bfb1bbb96c1387f94639a8ed7ca6dd51`）。§10 の追補に記録した。
+  framework-compare のピン `=0.17.1` は変えていない。
+
 - 2026-12-21（v0.18.2 パッチリリース・バンプ）: 公開対象 9 クレートを lockstep で
   0.18.1 → 0.18.2 に上げた（所有者の指示 2026-12-21）。目的は、v0.18.1 以降の記録と再生の Metal 経路の
   高速化（融合逆伝播の dX 合流 #5311・次 step の dropout マスクの前倒し #5310）を公開版へ届けること。
@@ -1390,7 +1410,8 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。外部依存の版・checksum・source の
   変更はない。framework-compare のピン `=0.17.1` は変えていない（承認なし）。記録と再生は非公開・既定 OFF の
   まま含まれ、公開 API からは使えない。移行ノート `docs/migration/0.18.2.md` を新設した。publish と
-  注釈付きタグ `v0.18.2` は未実施。
+  注釈付きタグ `v0.18.2` は未実施。（追補: 2026-12-21 に
+  `release.yml` run 50755229654 で公開し、注釈付きタグ `v0.18.2` を `184fdf829` に付けた。上の「v0.18.2 公開完了」の項）
 
 - 2026-12-19（v0.18.1 公開完了）: `release.yml`（`crate: all`・`version: 0.18.1`・`mode: publish`・
   `expected_sha` `fe9d9511b32e0b3768ec07913e115156f172eb04`〈#5279 のマージ〉。run 50471963929。事前の
