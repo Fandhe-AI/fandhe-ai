@@ -3573,3 +3573,13 @@ encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step �
 - 利益が出るのは、呼び出し側が「次の seed を設定してから先読み」の順にしたとき（`step_submit` → `manual_seed` → `prefetch` → `step_finish`。c3_train_breakdown の `--replay-prefetch l2`）。`step_with_lookahead`（l1）は先読みの後に seed を設定するので毎回捨てるだけで、正しさは損なわない。
 - 診断口: `__ReplayPrefetchCounters` の `mask_staged`・`mask_used`・`mask_discarded`（捨てた理由。`rng_mismatch` は RNG の状態が合わなかった場合）。c3_train_breakdown の先読みの行に `replay_prefetch_mask_*` として出る。on/off のスイッチと `--replay-prefetch-mask` は持たない。
 - 承認事項: `Xorshift64Star` への `Clone`・`PartialEq`・`Eq` の derive（#5292）。`fandhe_ai_autodiff` と facade はこの型を再公開していない（`facade_does_not_expose_rng_internal_types` が機械検査）。
+
+## 49. P3（融合逆伝播の dX 合流の条件つきネイティブ加算）の本実装（#5306）
+
+§47 の P3（#5288）を、切り替えの口を持たない唯一の経路として `crates/backend-metal` へ入れた。§47 の測定値は試作の診断値で、本節は値を足さない（既定の wait での効果は別 issue で測る）。
+
+- 内容: `shaders/replay_c3_backward.metal` の dX 合流（枝を merge_order で重ねる加算）を、4 チャネルとも両項が `rc3b_native_ok`（0、または指数部 27〜254 の正規数）のときだけ `rc3b_add_native`（ネイティブ f32 加算）にし、それ以外は 4 本とも従来の binary64 経由にする。条件の下では非零の和も非正規化数にならず、GPU の非正規化数の 0 扱いに触れないので、結果は binary64 経由と bit 一致する。
+- 入れなかったもの: P4（dW・db 役の lane 割り当てと k=5 の分割。効果を判別できず進まない決定〔`metal-replay-remaining-gap-candidates-design.md` §11〕）、変種の切り替え（`__set_replay_bwd_kernel`・`--replay-bwd-kernel`）、診断カウンタ。公開 API・`unsafe`・依存・数値契約・許容誤差は変えていない。
+- 証跡テスト `accumulation_shapes_follow_main`（承認済み・#5292）: 「ネイティブ f32 の加算で合流しない」検査を、条件つきネイティブ加算（`native` の判定・`rc3b_native_ok`・`rc3b_add_native` の字句）の検査に広げた。binary64 経由の合流の字句と、`cur[j] + d`・`cur[j] += ` の不在の検査は残している。ほかの証跡テストは変えていない。
+- 逐語ホストモデル（`replay_c3_backward_model.rs` のテスト）: dX 合流をシェーダと同じ形（4 チャネルとも条件を満たすときだけネイティブ加算、そうでなければ 4 本とも binary64 経由）に広げた。2 項の条件つき合流が binary64 経由の合流と bit 一致することを、指数部の境目（0・1・26〜29・254・255）・桁落ち・相殺・overflow の境目・ゼロの符号の対で確かめる。
+- 実機テスト（`replay_c3_backward_merge_real_device_tests_5306.rs`・`#[ignore]`）: 融合逆伝播の出力を、枝を 1 本ずつ流した dX を合流順に binary64 経由で足したモデルと `to_bits` で突き合わせる。乱数・C3 の実形・境目・相殺・overflow・非正規化数・NaN・inf・ゼロ行を含み、ネイティブ加算に入る群と戻る群の両方が存在することも確かめる。

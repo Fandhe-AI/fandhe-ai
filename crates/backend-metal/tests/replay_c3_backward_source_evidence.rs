@@ -56,8 +56,15 @@ fn accumulation_shapes_follow_main() {
     // dX の当たり語は o 昇順（ctz で最下位ビットから）に fma する。語どうしも昇順。
     assert!(n.contains("uint oi = wd * RC3B_WORD + ctz(word); word &= word - 1u;"));
     assert!(n.contains("for (uint wd = 0u; wd < nw; ++wd) {"));
-    // 合流は binary64 を経由する。ネイティブ f32 の加算で合流しない。
-    assert!(n.contains("ebc_f64_narrow(ebc_f64_add(ebc_f64_widen(cur[j]), ebc_f64_widen(d)))"));
+    // 合流は既定で binary64 を経由する。ネイティブ f32 の加算は、4 チャネルとも両項が `rc3b_native_ok`
+    // （0 または指数部 27〜254 の正規数）のときだけ `rc3b_add_native` で行う（それ以外は 4 本とも binary64 経由）。
+    assert!(n.contains("ebc_f64_narrow(ebc_f64_add(ebc_f64_widen(cur[j]), ebc_f64_widen(dj[j])))"));
+    assert!(n.contains("bool native = have;"));
+    assert!(n.contains("native = native && rc3b_native_ok(cur[j]) && rc3b_native_ok(dj[j]);"));
+    assert!(n.contains("if (native) {"));
+    assert!(n.contains("return (b & 0x7FFFFFFFu) == 0u || (e >= 27u && e <= 254u);"));
+    assert!(n.contains("return as_type<uint>(as_type<float>(a) + as_type<float>(b));"));
+    assert!(n.contains("cur[j] = rc3b_add_native(cur[j], dj[j]);"));
     assert!(!n.contains("cur[j] + d"));
     assert!(!n.contains("cur[j] += "));
 }

@@ -4,6 +4,8 @@
 //! - 順序: device 一致 → 計画（`replay_c3_backward_model::plan_multi_backward`）→ 別名 → 結線の検査 → encode 1 回。
 //!   encode より前の失敗はすべて `Err` で、出力には書かない。待たず、完了と失敗は `token` で回収する。
 //! - 数値は枝ごとの `conv_pool_fused_backward` を流し eager と同じ f32 加算で合流した結果と `to_bits` 一致する契約。
+//! - dX の合流は、両項が 0 または指数部 27〜254 の正規数のときだけ GPU のネイティブ f32 加算で行い、それ以外は
+//!   binary64 経由で足す。どちらも同じ bit 列になる（条件はシェーダ冒頭の契約）。
 //! - 結線は `encoder_args` の安全ヘルパだけを使い、新規 `unsafe` を持たない。
 
 use objc2_metal::{MTLComputeCommandEncoder, MTLSize};
