@@ -176,6 +176,11 @@ pub struct __ReplayPrefetchCounters {
     pub staged: usize,
     pub hits: usize,
     pub discarded: Vec<(&'static str, usize)>,
+    /// 次の dropout マスクの先読み。置き場へ載せた回数・使った回数・捨てた理由ごとの回数
+    /// （鍵は `discarded` と同じに `rng_mismatch`〈グローバル RNG の状態が合わなかった〉を足す）。
+    pub mask_staged: usize,
+    pub mask_used: usize,
+    pub mask_discarded: Vec<(&'static str, usize)>,
 }
 
 /// 診断カウンタ。`fallbacks` の鍵は `UnsupportedReason::as_str` の値と、
@@ -295,11 +300,14 @@ impl __ReplayTrainer {
         })
     }
 
-    /// 次の step の入力を先に検査して置き場へ載せる（デバイス・状態・RNG には触れない）。
+    /// 次の step の入力を先に検査して置き場へ載せる（デバイスと状態には触れない）。
+    /// 次の dropout マスクも、そのときのグローバル RNG の写しから作って載せる（RNG は進めない）。
     /// - 前提: `__set_replay_prefetch(true)` の後に作った trainer。そうでなければ `Err`。
     /// - 置き場は 1 つで、載せる前に古いものを捨てる。次の step の入口は入力と全ビットで突き合わせ、
     ///   食い違えば捨てて入力から検査し直す。
     /// - 検査に失敗した入力は載せず、`Err` にもしない（次の step の入口が `Err` にする）。
+    /// - マスクが使われるのは、次の step の入口でグローバル RNG の状態が載せたときと同じ場合だけ。
+    ///   次の seed を先に設定してから呼べば使われ、後から設定すると捨てて今と同じに引く（値・消費順は不変）。
     /// - `step_submit` と `step_finish` の間に呼ぶと GPU の実行と重なる。
     pub fn prefetch(
         &mut self,
@@ -371,6 +379,9 @@ impl __ReplayTrainer {
             staged: c.staged,
             hits: c.hits,
             discarded: c.discarded,
+            mask_staged: c.mask_staged,
+            mask_used: c.mask_used,
+            mask_discarded: c.mask_discarded,
         }
     }
 

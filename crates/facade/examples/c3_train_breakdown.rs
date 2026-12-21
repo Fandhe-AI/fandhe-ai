@@ -67,6 +67,11 @@
 //! `kind:"step"`・`kind:"verify_replay"` 行へ `replay_prefetch*` キー（モードと置き場の使用回数）を足す（off は出力不変）。
 //! `--verify-replay` では毎 step の export が置き場を捨てるため、import の後に先読みし直して使用経路も通す。
 //!
+//! 先読み（l1・l2）は次 step の dropout マスクも、グローバル RNG の写しから作っておく（ホストの置き場だけ。
+//! デバイスへのアップロードは今の位置のまま）。次の step の入口で RNG の状態が写しと一致したときだけ使うので、
+//! 乱数列・消費順は変わらない。l2 の窓は「次の seed を設定 → 先読み」の順にして一致させる（l1 は先読みの後に
+//! seed を設定するため毎回捨てる）。`replay_prefetch_mask*` キー（載せた・使った・捨てた回数）を足す。
+//!
 //! `--replay-wait wait|spin`（既定 wait。`--replay on` が必要。spin は `--device metal` 専用）: 再生の 2 回の待ちを
 //! `waitUntilCompleted`（wait）にするか、status の spin（spin。`docs/metal-replay-wait-spin-design.md` 段階 1）にするか。
 //! 確認・非有限検査・状態の commit の順序は変わらない。切り替えはこれから作る trainer に効く。実際に spin の計画が
@@ -1494,13 +1499,14 @@ fn replay_call(
             __ReplaySubmit::Done(step) => Ok((step, None)),
             __ReplaySubmit::InFlight => {
                 // GPU の実行中に、次の入力の先読み・次のバッチ・次の seed を用意する。
+                // 次の seed を先に設定する（マスクの先読みはこの状態を写す。先読みは RNG を進めない）。
                 let next = mk_next(rng)?;
-                if let Some(l) = &next {
-                    rt.tr.prefetch(&replay_input(&l.batch))?;
-                }
                 if let Some(sd) = next_seed {
                     fandhe_ai::manual_seed(sd);
                     rt.pre_seeded = Some(sd);
+                }
+                if let Some(l) = &next {
+                    rt.tr.prefetch(&replay_input(&l.batch))?;
                 }
                 Ok((rt.tr.step_finish(&*rt.ops)?, next))
             }
@@ -1706,15 +1712,27 @@ fn spin_counters() -> Option<(usize, usize)> {
 /// `--replay-prefetch` が off 以外のときだけ足すキー（先頭にカンマ）。モードと置き場の使用回数を出す。
 fn prefetch_json(p: &Option<(Prefetch, __ReplayPrefetchCounters)>) -> String {
     match p {
-        Some((m, c)) if *m != Prefetch::Off => format!(
-            ",\"replay_prefetch\":\"{}\",\"replay_prefetch_staged\":{},\"replay_prefetch_hits\":{},\"replay_prefetch_discarded\":{}",
-            if *m == Prefetch::L1 { "l1" } else { "l2" },
-            c.staged,
-            c.hits,
-            kv_json(c.discarded.iter().map(|(k, v)| (*k, *v as u64))),
-        ),
+        Some((m, c)) if *m != Prefetch::Off => {
+            format!(
+                ",\"replay_prefetch\":\"{}\",\"replay_prefetch_staged\":{},\"replay_prefetch_hits\":{},\"replay_prefetch_discarded\":{}",
+                if *m == Prefetch::L1 { "l1" } else { "l2" },
+                c.staged,
+                c.hits,
+                kv_json(c.discarded.iter().map(|(k, v)| (*k, *v as u64))),
+            ) + &prefetch_mask_json(c)
+        }
         _ => String::new(),
     }
+}
+
+/// 先読みのときに足すキー（先頭にカンマ）。マスクを載せた・使った・捨てた回数。
+fn prefetch_mask_json(c: &__ReplayPrefetchCounters) -> String {
+    format!(
+        ",\"replay_prefetch_mask_staged\":{},\"replay_prefetch_mask_used\":{},\"replay_prefetch_mask_discarded\":{}",
+        c.mask_staged,
+        c.mask_used,
+        kv_json(c.mask_discarded.iter().map(|(k, v)| (*k, *v as u64))),
+    )
 }
 
 /// `step` 行へ足すキー（先頭にカンマ）。off（`None`）は空文字で出力を変えない。
@@ -1895,7 +1913,11 @@ fn run_verify_replay_core(
             pr = rt.tr.export(&*rt.ops, &mut opt_r)?;
             rt.tr.import(&*rt.ops, &opt_r, &pr)?;
             // export・import は置き場を捨てるので、先読みし直して使用経路も通す。
+            // マスクの先読みは RNG の状態を写すので、先に次の seed を設定する（次の step の頭で同じ seed を設定し直す）。
             if let Some(l) = &next {
+                if let Some(sd) = next_seed {
+                    fandhe_ai::manual_seed(sd);
+                }
                 rt.tr.prefetch(&replay_input(&l.batch))?;
             }
             rt.carry = next;
@@ -2854,6 +2876,40 @@ mod tests {
         fn drop(&mut self) {
             fandhe_ai_autodiff::__set_replay_prefetch(false);
         }
+    }
+
+    /// l2 の先読みで loss・params・勾配が先読みなしと bit 一致し、次の dropout マスクが実際に使われる。
+    #[test]
+    fn verify_replay_with_l2_prefetch_is_bit_equal_and_uses_the_mask_cpu() {
+        let _g = lock();
+        let _restore = RestorePrefetch;
+        let mk = cpu_tape();
+        let mut counts = Vec::new();
+        for prefetch in [Prefetch::Off, Prefetch::L2] {
+            let mut buf = Vec::new();
+            let ops = make_replay_ops("cpu").unwrap();
+            let shape = VerifyShape {
+                prefetch,
+                ..verify_shape(__ReplayLowering::B)
+            };
+            let rep = run_verify_replay_core(&mk, ops, 5, &shape, &mut buf).unwrap();
+            assert_eq!(rep.mismatches(), 0, "{prefetch:?}");
+            assert!(rep.pass(), "{prefetch:?}");
+            let text = String::from_utf8(buf).unwrap();
+            assert_eq!(
+                text.contains("replay_prefetch_mask"),
+                prefetch != Prefetch::Off,
+                "mask keys only with a prefetch: {text}"
+            );
+            let (_, pf) = rep.prefetch.as_ref().unwrap();
+            counts.push((pf.mask_staged, pf.mask_used, pf.mask_discarded.clone()));
+        }
+        assert_eq!(counts[0], (0, 0, vec![]), "先読みなしは計数 0");
+        let (staged, used, _) = &counts[1];
+        assert!(
+            *staged >= 3 && *used >= 3,
+            "マスクが使われている: {counts:?}"
+        );
     }
 
     #[test]
