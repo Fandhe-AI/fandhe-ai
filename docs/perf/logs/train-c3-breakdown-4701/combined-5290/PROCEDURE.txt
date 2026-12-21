@@ -108,4 +108,11 @@ commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt�
 - 動作確認の値（shakedown/ の steps・aggregate.txt の step 時間・CPU 時間）は 1 round・1 回の値で、判定に使わない。#5291 は取り直す。
 
 実施記録（#5291 が測定後に追記する）:
-（未実施）
+- 版: main の `9aadeab0d`（base.bin）と統合 `fcbcaf229`（int.bin。ローカルの `proto/5278-all` が `fcbcaf229` を指すことを測る前に確かめた）。手順・駆動・集計は main `6472355c4` の版。sha256 は combined-5291/bin-sha256.txt（driver.sh `4325ce91…1815`・aggregate_5290.py `41500e86…1572`。base.bin・int.bin は動作確認の build と同じ値）。
+- 機体・日時: Mac mini（Apple M4）、2026-12-20 UTC 22:27Z（lock 取得）〜23:37Z（ALL DONE）。hw-lock（owner `claude-5290`）を全体で 1 回取得し、自分の owner のときだけ解放した。ほかの owner はいなかった。作業先は ~/work/i5291（`C3_5290_DIR`）。取り直し（retake）はしていない。
+- 先行確認: 9 腕すべて rc=0・pass:true・不一致 0・loss ビット列の sha256 一致。plain の前の verify-check も通過した（combined-5291/k/）。
+- hard 条件: aggregate.txt の section 1 は「なし」。ゲートの発火 0 回・捨てた run 0 本。
+- 判定規則（閾値・判定式）は本文と計測前のコミットから変えていない。集計スクリプトも測定後に変えていない。
+- 匿名化: ユーザー名・ホスト名・ssh の別名・ホームの絶対パス・IPv4 を grep した結果は 0 件（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・k/*.gz〔gzip -dc で中身〕・k/*.sha256・driver.log・bin-sha256.txt・aggregate.txt を対象）。ゲートのログ・stdout・ビルドログは commit していない。
+- 後片付け: Mac の作業ディレクトリを削除し、hw-lock の解放と自分のプロセスが残っていないことを確かめた。
+- 結果は train-c3-step-breakdown.md §47。

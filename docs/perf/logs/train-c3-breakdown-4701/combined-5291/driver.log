@@ -1,0 +1,93 @@
+2026-12-20T22:27:03Z lock acquired start=2026-12-20T22:27:03Z mode=full
+2026-12-20T22:31:45Z verify-replay-wait rc=0 pass=true
+2026-12-20T22:33:07Z verify-replay-spin rc=0 pass=true
+2026-12-20T22:34:30Z verify-replay-off rc=0 pass=true
+2026-12-20T22:35:52Z verify-replay-pre rc=0 pass=true
+2026-12-20T22:37:15Z verify-replay-mask rc=0 pass=true
+2026-12-20T22:38:37Z verify-replay-p3 rc=0 pass=true
+2026-12-20T22:40:00Z verify-replay-all rc=0 pass=true
+2026-12-20T22:41:22Z verify-replay-p4 rc=0 pass=true
+2026-12-20T22:42:45Z verify-replay-p3p4 rc=0 pass=true
+2026-12-20T22:43:25Z verify-check ok（9 腕の hard 条件・loss ビット列の一致）
+2026-12-20T22:44:06Z start r1 wait try=0
+2026-12-20T22:44:46Z done r1 wait
+2026-12-20T22:45:27Z start r1 spin try=0
+2026-12-20T22:46:07Z done r1 spin
+2026-12-20T22:46:48Z start r1 mlx_compile try=0
+2026-12-20T22:47:28Z done r1 mlx_compile
+2026-12-20T22:48:09Z start r1 off try=0
+2026-12-20T22:48:49Z done r1 off
+2026-12-20T22:49:30Z start r1 all try=0
+2026-12-20T22:50:10Z done r1 all
+2026-12-20T22:50:51Z start r1 pre try=0
+2026-12-20T22:51:31Z done r1 pre
+2026-12-20T22:52:12Z start r1 p3 try=0
+2026-12-20T22:52:52Z done r1 p3
+2026-12-20T22:53:33Z start r1 mask try=0
+2026-12-20T22:54:13Z done r1 mask
+2026-12-20T22:54:54Z start r2 mask try=0
+2026-12-20T22:55:34Z done r2 mask
+2026-12-20T22:56:15Z start r2 p3 try=0
+2026-12-20T22:56:55Z done r2 p3
+2026-12-20T22:57:36Z start r2 pre try=0
+2026-12-20T22:58:16Z done r2 pre
+2026-12-20T22:58:57Z start r2 all try=0
+2026-12-20T22:59:37Z done r2 all
+2026-12-20T23:00:18Z start r2 off try=0
+2026-12-20T23:00:58Z done r2 off
+2026-12-20T23:01:39Z start r2 mlx_compile try=0
+2026-12-20T23:02:19Z done r2 mlx_compile
+2026-12-20T23:03:00Z start r2 spin try=0
+2026-12-20T23:03:40Z done r2 spin
+2026-12-20T23:04:21Z start r2 wait try=0
+2026-12-20T23:05:01Z done r2 wait
+2026-12-20T23:05:42Z start r3 pre try=0
+2026-12-20T23:06:22Z done r3 pre
+2026-12-20T23:07:03Z start r3 mask try=0
+2026-12-20T23:07:43Z done r3 mask
+2026-12-20T23:08:24Z start r3 off try=0
+2026-12-20T23:09:04Z done r3 off
+2026-12-20T23:09:45Z start r3 p3 try=0
+2026-12-20T23:10:25Z done r3 p3
+2026-12-20T23:11:06Z start r3 spin try=0
+2026-12-20T23:11:46Z done r3 spin
+2026-12-20T23:12:27Z start r3 all try=0
+2026-12-20T23:13:07Z done r3 all
+2026-12-20T23:13:48Z start r3 wait try=0
+2026-12-20T23:14:28Z done r3 wait
+2026-12-20T23:15:09Z start r3 mlx_compile try=0
+2026-12-20T23:15:49Z done r3 mlx_compile
+2026-12-20T23:16:30Z start r4 mlx_compile try=0
+2026-12-20T23:17:11Z done r4 mlx_compile
+2026-12-20T23:17:51Z start r4 wait try=0
+2026-12-20T23:18:32Z done r4 wait
+2026-12-20T23:19:12Z start r4 all try=0
+2026-12-20T23:19:53Z done r4 all
+2026-12-20T23:20:33Z start r4 spin try=0
+2026-12-20T23:21:14Z done r4 spin
+2026-12-20T23:21:54Z start r4 p3 try=0
+2026-12-20T23:22:35Z done r4 p3
+2026-12-20T23:23:15Z start r4 off try=0
+2026-12-20T23:23:56Z done r4 off
+2026-12-20T23:24:36Z start r4 mask try=0
+2026-12-20T23:25:17Z done r4 mask
+2026-12-20T23:25:57Z start r4 pre try=0
+2026-12-20T23:26:38Z done r4 pre
+2026-12-20T23:27:18Z start r5 p3 try=0
+2026-12-20T23:27:59Z done r5 p3
+2026-12-20T23:28:39Z start r5 all try=0
+2026-12-20T23:29:20Z done r5 all
+2026-12-20T23:30:00Z start r5 mask try=0
+2026-12-20T23:30:41Z done r5 mask
+2026-12-20T23:31:21Z start r5 mlx_compile try=0
+2026-12-20T23:32:02Z done r5 mlx_compile
+2026-12-20T23:32:42Z start r5 pre try=0
+2026-12-20T23:33:23Z done r5 pre
+2026-12-20T23:34:03Z start r5 wait try=0
+2026-12-20T23:34:44Z done r5 wait
+2026-12-20T23:35:24Z start r5 off try=0
+2026-12-20T23:36:05Z done r5 off
+2026-12-20T23:36:45Z start r5 spin try=0
+2026-12-20T23:37:26Z done r5 spin
+2026-12-20T23:37:26Z ALL DONE
+2026-12-20T23:37:26Z lock released

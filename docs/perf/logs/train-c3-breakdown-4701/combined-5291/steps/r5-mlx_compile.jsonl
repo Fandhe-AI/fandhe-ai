@@ -1,0 +1,1 @@
+{"device": "gpu", "mode": "step_compile", "seq_len": 135, "mlx": "0.32.2", "step_us_median": 5208.62452685833, "step_us_q1": 5151.229677721858, "step_us_q3": 5419.4999393075705, "step_us_min": 5071.4584067463875, "step_us_max": 6172.667257487774, "n": 60, "loss_first": 2.1927595138549805, "loss_last": 2.238105297088623, "all_finite": true}
