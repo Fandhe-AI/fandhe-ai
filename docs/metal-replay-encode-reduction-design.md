@@ -2,6 +2,8 @@
 
 イシュー #5233・親 #5232（Phase 10: 再生 B の GPU の空きを減らす）。実装は #5234、測定は #5235。書式は [`decision-record-template.md`](decision-record-template.md) に従う。
 
+> **注記（2026-12-21）**: 再生の encode の legacy 経路（`__set_replay_encode_lean`・`--replay-encode lean|legacy`・§6 の切り替えスイッチ）は所有者承認のうえ削除済みで、lean（R1〜R4）が唯一の経路である。`perf/logs/` 配下の `--replay-encode legacy` を使う手順は、削除前の main でのみ再現できる。
+
 ## 0. 位置づけ・承認根拠・境界・推奨
 
 - **承認根拠: なし**。本記録はコードと既存の計時を読んだ設計の記録までで、実際に得ていない承認は書かない。`crates/`・`docs/spec/`・公開面・依存・許容誤差・数値の契約は変えない

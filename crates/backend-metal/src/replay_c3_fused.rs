@@ -258,7 +258,6 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
 
     let params = plan.params_u32();
     let params_buf = crate::replay_shared::params_table(&ctx, &params).map_err(launch_err)?;
-    let status = crate::replay_small::status_arg(&ctx)?;
     let scalars = plan.u32_args();
     let (gx, gy) = plan.grid();
 
@@ -288,7 +287,7 @@ pub(crate) fn embed_conv_pool_multi_forward_tracked_impl(
         "embed_conv_pool_multi_forward",
         &resources,
         token,
-        (status, 14),
+        14,
         |encoder, status| {
             encoder.setComputePipelineState(&k.fwd);
             for idx in 0..=13usize {

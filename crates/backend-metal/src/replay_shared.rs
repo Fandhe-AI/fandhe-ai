@@ -1,7 +1,6 @@
 //! 再生の融合カーネルが使う読み取り専用の小バッファ（dummy・params 表）の取得（macOS 限定。R1・R2）。
 //!
-//! - 削減あり（[`crate::replay_encode_runtime::lean`]）: スレッドごとの常駐 dummy 1 個と、params 表の
-//!   内容をキーにした有界の表から返す。削減なし: 呼び出しごとに作る（従来経路）。
+//! - スレッドごとの常駐 dummy 1 個と、params 表の内容をキーにした有界の表から返す。
 //! - 返すバッファはカーネルが `device const` でしか読まない結線にだけ使う。書き込み可能なスロットへ
 //!   結線してはならない（共有されているため）。
 //! - `MTLBuffer` は `Send`／`Sync` でないため、共有はスレッドローカルに閉じる（新しい `unsafe` を持たない）。
@@ -66,9 +65,6 @@ fn with_shared<T>(
 
 /// 未使用スロットへ結線する 1 要素の dummy（読み取り専用の結線に限る）。
 pub(crate) fn readonly_dummy(ctx: &MetalContext) -> Result<Retained<MtlBuffer>, MetalError> {
-    if !rt::lean() {
-        return new_dummy(ctx);
-    }
     with_shared(ctx, |_, s| Ok(s.dummy.clone()))
 }
 
@@ -77,9 +73,6 @@ pub(crate) fn params_table(
     ctx: &MetalContext,
     params: &[u32],
 ) -> Result<Retained<MtlBuffer>, MetalError> {
-    if !rt::lean() {
-        return new_params(ctx, params);
-    }
     with_shared(ctx, |ctx, s| {
         s.params
             .get_or_make(params, || new_params(ctx, params))
@@ -87,15 +80,7 @@ pub(crate) fn params_table(
     })
 }
 
-/// 書き込み可能なスロット（`device float*`）の未使用時に結線する 1 要素の dummy。共有しない。
-///
-/// 削減なしでは [`readonly_dummy`] が呼び出しごとの 1 個なので、従来どおりそれを使い回す。
-pub(crate) fn writable_dummy(
-    ctx: &MetalContext,
-    readonly: &Retained<MtlBuffer>,
-) -> Result<Retained<MtlBuffer>, MetalError> {
-    if !rt::lean() {
-        return Ok(readonly.clone());
-    }
+/// 書き込み可能なスロット（`device float*`）の未使用時に結線する 1 要素の dummy。共有せず呼び出しごとに作る。
+pub(crate) fn writable_dummy(ctx: &MetalContext) -> Result<Retained<MtlBuffer>, MetalError> {
     new_dummy(ctx)
 }

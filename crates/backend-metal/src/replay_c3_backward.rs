@@ -163,7 +163,7 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
     // grad（10）は書き込み可能なので、未使用でも共有の dummy を結線しない。
     let grad_dummy = match grad_buf {
         Some(_) => None,
-        None => Some(crate::replay_shared::writable_dummy(&ctx, &dummy).map_err(launch_err)?),
+        None => Some(crate::replay_shared::writable_dummy(&ctx).map_err(launch_err)?),
     };
     let mut specs = vec![
         input_arg(&ids, 0),
@@ -198,7 +198,6 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
 
     let params_buf =
         crate::replay_shared::params_table(&ctx, &plan.params_u32()).map_err(launch_err)?;
-    let status = crate::replay_small::status_arg(&ctx)?;
     let scalars = plan.u32_args();
 
     // 使わない枝の w・g は 1 要素のダミーを結線する（カーネルは枝の数を超えて読まない）。
@@ -240,7 +239,7 @@ pub(crate) fn conv_pool_multi_backward_tracked_impl(
         "conv_pool_multi_backward",
         &resources,
         token,
-        (status, 12),
+        12,
         |encoder, status| {
             encoder.setComputePipelineState(&k.bwd);
             for (idx, slot) in bindings.iter().enumerate() {
