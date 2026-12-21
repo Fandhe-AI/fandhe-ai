@@ -1381,6 +1381,17 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2026-12-21（v0.18.2 パッチリリース・バンプ）: 公開対象 9 クレートを lockstep で
+  0.18.1 → 0.18.2 に上げた（所有者の指示 2026-12-21）。目的は、v0.18.1 以降の記録と再生の Metal 経路の
+  高速化（融合逆伝播の dX 合流 #5311・次 step の dropout マスクの前倒し #5310）を公開版へ届けること。
+  facade の公開 API の追加・破壊的変更はないため版は 0.18.2。変えたもの: ルート `Cargo.toml` の
+  `workspace.version`、内部依存の `version = "=0.18.2"` 16 箇所、ルート `Cargo.lock`（workspace メンバー
+  13 件の版だけ）、`scripts/bench/oss-gemm-compare/Cargo.lock`（path 依存のメンバー 5 件の版だけ）、テスト
+  fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の依存例。外部依存の版・checksum・source の
+  変更はない。framework-compare のピン `=0.17.1` は変えていない（承認なし）。記録と再生は非公開・既定 OFF の
+  まま含まれ、公開 API からは使えない。移行ノート `docs/migration/0.18.2.md` を新設した。publish と
+  注釈付きタグ `v0.18.2` は未実施。
+
 - 2026-12-19（v0.18.1 公開完了）: `release.yml`（`crate: all`・`version: 0.18.1`・`mode: publish`・
   `expected_sha` `fe9d9511b32e0b3768ec07913e115156f172eb04`〈#5279 のマージ〉。run 50471963929。事前の
   dry-run は run 50470263216〈成功〉）で公開対象 9 クレートの v0.18.1 の公開を完了した（9 クレートとも
