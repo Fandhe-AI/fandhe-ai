@@ -1,0 +1,79 @@
+本実装後の main（P3 の本実装 #5306・次 step の dropout マスクの前倒しの本実装 #5307 を含む）の C3 の再生（Metal・B・前倒し l2）を、本実装前の main と、spin・wait の 2 通りで、同じ回の MLX step_compile と並べて Mac mini で測る手順と判定規則（イシュー #5309。測るのは同じイシューの測定の作業）。型は ../combined-5290/PROCEDURE.txt（#5290）・結果の型は ../combined-5291/。計測前に固定してコミットする。
+規則は測った後に変えない。測った後は末尾の「実施記録」への追記と、計測後に見つかった集計の不具合の修正（理由と判定への影響を明記する）だけを行う。
+節番号: docs/perf/train-c3-step-breakdown.md の最終節の次（§50）に記録する。
+値はすべて診断値で、baseline にも目標にも閾値にもしない。比べるのは、この回に測った腕と、同じ回に測った MLX だけ。過去の節の値（§47 の試作の値・設計記録 docs/metal-replay-remaining-gap-candidates-design.md の見込み）は参考に引くだけで、判定にも予想値にも使わない。数値契約・許容誤差・依存・公開面・crates/ は変えない（測るだけ）。試作の追加・本実装の追加は対象外（結果で必要になったら別 issue）。spin を既定にすることも対象外（opt-in のまま）。fandhe-edge-model には書かない。
+
+版（測る版は固定。測定の途中で main が進んでも変えない）:
+- 本実装前（before）: `af9700a40`（docs だけの版。crates/ は `6472355c4` と同じで、#5291 の base.bin〔`9aadeab0d`〕と crates/ が同じコード。before.bin はこの版の crates/facade/examples/c3_train_breakdown.rs を build したもの）。
+- 本実装後（after）: `2373223fd`（origin/main の先頭。#5306 の P3〔#5311〕と #5307 のマスク前倒し〔#5310〕を含む。after.bin はこの版の同じ example を build したもの）。
+- 2 つの版の差（crates/）: 次 step の dropout マスクの前倒し（autodiff の再生の先読み・`Xorshift64Star` の `Clone`・`PartialEq`・`Eq`）、P3（融合逆伝播の dX 合流の条件つきネイティブ加算。`replay_c3_backward.metal`）、example の l2 の窓の順（「次の seed を設定 → 先読み」）とマスクのカウンタの出力。スイッチ（`--replay-prefetch-mask`・`--replay-bwd-kernel`・`--replay-pre-encode`）は両方のバイナリに無く、本実装後は常に有効。
+- Mac へは `git archive <sha>` で送る。バイナリの sha256 は bin-sha256.txt に測定で書く。before.bin の sha256 が #5291 の base.bin（`9555db84aed9671d89b5a68fe264746959ea2d89fb1dbe9e495e3482d65e27c1`）と一致するかは記録だけにする（条件にしない。同じ commit から作り直したバイナリの sha256 が一致するとは限らない）。P3 の経路には実行時の証跡キー（カウンタ）が無いので、P3 が効いていることは commit sha と before.bin ≠ after.bin の sha256 で示す（駆動は 2 つが同じ sha256 なら中断する）。
+
+腕（共通: `--device metal --layer 0 --seq-len 135 --steps 60 --warmup 10 --mask-mode add --fused-pool public --replay on --replay-lowering b --replay-prefetch l2`。下の引数を後ろに足す）:
+  1. before_spin: before.bin・`--replay-wait spin`（#5291 の spin と同じ引数）。
+  2. before_wait: before.bin・`--replay-wait wait`（#5291 の wait と同じ引数。既定）。
+  3. after_spin: after.bin・`--replay-wait spin`。
+  4. after_wait: after.bin・`--replay-wait wait`（既定。このイシューの主な問い）。
+  5. mlx_compile: ~/mlx-c3/c3_bench.py を ~/mlx-venv/bin/python で `--device gpu --mode step_compile`（#5291 と同じ呼び出し。新たに pip install しない）。
+  MLX GPU step（compile なし）とトレースは測らない。腕の追加・削除はこのコミットで先に決めた 5 つだけ（測った後に足さない）。
+
+機体・条件: Apple M4（Mac mini）・T=135・batch 64・層 0・マスク add・--fused-pool public・release。M5・M4 Max・CUDA・CPU・下ろし方 A は測らない。powermetrics・sudo は使わない。Mac mini の設定は変えない。caffeinate は使わない。
+全体を hw-lock（~/work/.fandhe-hw-lock。mkdir と owner `claude-5309`、trap で解放）を 1 回取った連続した区間で測る（作業先 ~/work/i5309）。最初の lock 取得から 10 時間を超えたら中断する（driver.sh の elapsed_check。ビルドごと・先行確認の各腕の前後・Spotlight 待ちと事前ゲートの待機ループの各回・各 run の直前と直後で確かめる）。全体（full）の取り直しは新しい出力先で行い、出力先に前の区間の START があれば full は流さない（別の区間の run を混ぜない。終了コード 12）。中断したときは全体を取り直し、別の区間の run を混ぜない。計測後の取り直し（下の retake）も同じ起点から 10 時間以内に限る。駆動は同じディレクトリの driver.sh（nohup で Mac 上で流し、ssh は 1 本で駆動の終了を待つだけ。測っている間に追加の ssh をしない）。hw-lock をほかの owner が持っていれば待つ（消さない。10 秒間隔で最大 360 回＝約 60 分）。終了時は自分の owner のときだけ解放する。
+各 run の前に Spotlight 待ち（ps -axo の名前一致で mds_stores・mdworker_shared の CPU 合計 5% 未満。10 秒間隔で最大 180 回。pgrep -f は使わない）、前後に ps ゲート 2 本（リポジトリの scripts/bench/framework-compare/ps_gate_c3_4833.sh〔after の版。before の版と同じ sha256〕と Mac 上の ~/c3-yardstick/sc2/ps_gate_allusers.sh〔窓 10 秒〕。どちらも通ったときだけ通過）。事前ゲートは発火のたびに 60 秒待って再試行し、発火 40 回で中断する。fandhe-ai の各 run（先行確認を含む）は perl の alarm で 180 秒の上限を付ける。`ulimit -n 4096` で run する。rm -rf は使わない。
+
+1. 値の定義
+- step 時間は jsonl の `step_us_median`（計測 60 step の中央値）。MLX も同じ名前のキー。MLX の AdamW は bias 補正なしの式のため、MLX との比は補正の差を含む（§42・§43・§47 と同じ）。
+- CPU 時間: plain の全 run を `/usr/bin/time -l` の下で流し、`real user sys` の行を driver.sh が `steps/r<round>-<腕>.time` へ書く。プロセス全体の値（起動・Metal の準備・warmup 10 step を含む）。step あたりは (user + sys) ÷ 70。after_* の差は同じ round の同じ待ち方の before_* との差。分解能は 10 ms（約 143 µs/step）。記述だけで判定に使わない。MLX は参考。
+- 診断口のカウンタ（jsonl のキー。プロセス全体の累計。warmup と記録の step を含む）: 本実装後は `replay_prefetch_mask_staged`・`replay_prefetch_mask_used`・`replay_prefetch_mask_discarded`（マスクを載せた・使った・捨てた回数。捨てた理由別）を出す。本実装前は出さない。
+
+2. 手順（先行確認 → 1 round = plain 5 run・5 round）
+- 先行確認: 4 腕（before_spin・before_wait・after_spin・after_wait）の `--verify-replay 60`（metal。eager と再生を同じ入力で流して照合する既存のモード。腕のフラグは上と同じ）。rc=0・"pass":true・mismatch_elems 0・replayed_steps 59・置き場の使用回数 staged 116・hits 58・discarded {"export":58}・steps 60・all_finite。after_* はマスクのカウンタが staged 116・used 58・discarded {"export":58}（置き場と同じ）。さらに 4 腕の step ごとの `loss_replay_bits` の列（60 個）の sha256 が全腕で一致すること（本実装は数値を変えない契約。driver.sh が k/verify-replay-<腕>.lossbits.sha256 に「<sha256> <件数>」の形で書く。件数が 60 でない〔0 件を含む〕ときはハッシュを書かず fail にする）。先行確認の 4 本が終わったら、driver.sh は plain を始める前に `aggregate_5309.py verify-check <out>` を流し、4 腕すべての hard 条件（カウンタ条件を含む）と loss ビット列の一致（空入力の sha256・件数不足・形式不正・欠落・腕による不一致・全文があれば作り直した値との不一致）を確かめる。1 つでも成り立たなければ停止する（終了コード 10。k/verify-check.txt に理由）。1 本でも不成立なら計測しない。
+- plain-<腕>: 上の 5 腕。順（固定表。5 腕が 5 round の各位置を 1 回ずつ通る。比較の 6 対〔after_spin–before_spin・after_wait–before_wait・after_spin–mlx_compile・after_wait–mlx_compile・before_spin–before_wait・after_spin–after_wait〕のどれも、左が右より前の round が 2〜3 round になる）:
+  round 1: before_spin before_wait after_spin after_wait mlx_compile
+  round 2: before_wait before_spin after_wait mlx_compile after_spin
+  round 3: after_spin mlx_compile before_spin before_wait after_wait
+  round 4: after_wait after_spin mlx_compile before_spin before_wait
+  round 5: mlx_compile after_wait before_wait after_spin before_spin
+- 集計は aggregate_5309.py `aggregate <out>`（標準ライブラリのみ・`python3 -I`）。値は丸め前の µs で判定し、表示だけ丸める。
+
+3. 判定（plain の step_us_median。round ごとの値の中央値 med と min–max。閾値は置かない）
+- Δ = med(左) − med(右)（負なら左が短い）。S_pair = max(左の round の最大−最小, 右の同じ値)。round は除かない。Δ > S_pair → 「<左> が長い」、Δ < −S_pair → 「<左> が短い」、どちらでもない → 「差なし」、有効な round が 3 未満または hard 条件の不成立 → 「判定不能」。
+- 判定する 4 対:
+  (a) after_wait − before_wait（既定の wait での本実装の効果。このイシューの主な問い）
+  (b) after_spin − before_spin（spin での本実装の効果）
+  (c) after_spin − mlx_compile（本実装後の spin と MLX の差）
+  (d) after_wait − mlx_compile（本実装後の既定の wait と MLX の差）
+- 記録（判定ではない）: before_spin − mlx_compile・before_wait − mlx_compile・before_spin − before_wait・after_spin − after_wait。round ごとの差と、左が短かった round の数（符号の数）。効果の大きさの記録（after_wait − before_wait と after_spin − before_spin の Δ とその差。判定にも予想にも使わない）。
+- CPU 時間は腕ごとの中央値〔min〜max〕と、同じ round の同じ待ち方の before との差を記述として書く（判定には使わない）。
+- 分解能の目安: S_pair は #5291 の spin の腕で 9.5〜14.5 µs、wait の腕を含む対では 27.6 µs だった（参考。判定には使わない）。これより小さい効果は「差なし」になりうる。「差なし」は効果が無いことを意味しない（5 round・1 台の分解能の限界）と結論に書く。
+
+4. hard 条件・有効条件
+- 全 fandhe-ai の run: #5290 と同じ（all_finite・pad_row_zero・steps・replay="on"・replay_applied_steps=steps・replay_eager_steps=0・待ち 2/step・batch 2/step・diverged 0・影の不一致 0・replay_fallbacks が {"state_not_imported":1} だけ・replay_lowering b・replay_encode のキーなし・replay_nonfinite gpu・replay_prefetch l2・staged = hits = warmup + steps − 2・discarded {}・step_us_median が正の有限な数）。
+  - *_wait: replay_wait・replay_spin* のキーなし。*_spin: replay_wait=spin・replay_spin_waits > 0・replay_spin_fallbacks の記録あり（値は記録。0 でなくても不成立にしない）。
+  - before_*: `replay_prefetch_mask*` のキーが 1 つも無い。
+  - after_*: `replay_prefetch_mask_staged`・`_used`・`_discarded` の 3 キーだけがあり、staged = replay_prefetch_staged・used = replay_prefetch_hits（> 0。効いていること）・discarded = replay_prefetch_discarded。
+  - 全腕: `replay_prefetch_mask`（スイッチ）・`replay_pre_encode*`・`replay_deferred*`・`replay_bwd_kernel*` のキーが無い（スイッチは本実装後の main に無い）。
+- MLX の run: all_finite=true・n=60・device="gpu"・mode="step_compile"。
+- 前後の ps ゲートの通過: run ごとに driver.log に `done r<round> <run>` の行がある。無ければ不成立。
+- 同じ round の fandhe-ai の 4 run で loss_first が一致（相対 1e-3 未満 または 絶対 1e-5 未満。有限の数値でなければ不成立）。
+- 先行確認の 4 腕の loss ビット列の sha256 が全腕で一致（不一致・欠落は全腕の不成立）。先行確認の事後ゲートが発火しても値は捨てない（bit 一致の確認で時間は使わないため。driver.log に発火だけ記録する）。先行確認の不成立は plain の前に駆動が止める（上の verify-check）。
+- CPU 時間: `.time` が無い・壊れている run は CPU の節だけから外す。有効な run が 3 未満の腕は CPU の節で「不成立」。
+- 判定に使う条件の不成立の run・腕は有効性から外し、その腕を含む比較は「判定不能」と書く（推定値・合成値で穴を埋めない）。
+
+中断と取り直し: 事前ゲートが発火したら静まるまで待つ（上の上限まで）。事後ゲートが発火した run・上限 180 秒で止まった run は値を捨てて取り直す（同じ run を最大 3 回。捨てた値は steps/discarded-*。commit しない）。計測後に aggregate_5309.py で無効と判った run は、最初の lock 取得から 10 時間以内に driver.sh `<before> <after> retake <round> <run>` で取り直す（元は discarded へ）。取り直しても成立しない腕は「不成立」と書く。ssh 不達・Spotlight が 30 分で収まらない・ビルド失敗・先行確認の不成立・10 時間を超える場合は中断を記録する。他ジョブは止めず kill もしない。kill してよいのは自分が起動したプロセスだけ。`pgrep -f` の待機ループは使わない。取り直し・捨てた run・逸脱は全部 §50 に書く。
+匿名化: ユーザー名・ホスト名・コンピュータ名・ssh の別名・ホームディレクトリの絶対パス・IPv4 アドレスを伏せ、grep で 0 件を確かめる（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・k/*.gz〔gzip -dc の中身〕・k/*.sha256・driver.log・bin-sha256.txt・aggregate.txt）。ps ゲートのログ・stdout・ビルドログ・.trace・discarded は commit しない。
+k/ の全文（.full.jsonl）は driver が書き、commit する gzip（`gzip -n`）は手作業で作る。
+commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt、k/ の summary・verify-replay の jsonl（最終行だけ。全文は .full.jsonl.gz〔gzip -n〕）と lossbits.sha256、集計の出力（aggregate.txt）。commit しないもの: ビルドログ・ゲートのログ・stdout・discarded・START・ALLDONE。差分は 300 KB 未満に収める。
+
+制約（計測前に分かっているもの）:
+- 測るのは Apple M4・1 台・1 区間・5 round。2 つの版の差は P3 とマスクの前倒しの 2 つ（と example の l2 の窓の順）で、効果をこの 2 つに分けない（腕を分けられるスイッチは本実装後に無い）。
+- trace は取らないので、効果を GPU 時間・空き時間に分けない。
+- CPU 時間はプロセス全体で 10 ms の分解能。電力・発熱・ほかのプロセスとの競合は測らない。
+- before の spin・wait は #5291 の spin・wait と同じコードだが別の回の値で、§47 の値と直接は比べない（比べるのは同じ回の腕だけ）。
+
+動作確認の結果（ここで出た値は判定にも予想にも使わない。測定の区間とは別で、規則に影響しない）:
+- 2026-12-21（測定の区間とは別。Mac mini M4。hw-lock owner `claude-5309s`・作業先 ~/work/i5309 の `out-shakedown`・`C3_5309_ROUNDS=1`）: 駆動（driver.sh）と集計（aggregate_5309.py）の下書きを、`af9700a40`・`2373223fd` の git archive を送って流した。build 2 本・先行確認 4 本・round 1 の plain 5 run（ゲートの発火・捨てた run は 0）。先行確認 4 腕は rc=0・pass:true・不一致 0・replayed_steps 59、step ごとの loss ビット列の sha256 は 4 腕で一致、after_* のマスクのカウンタは staged 116・used 58・discarded {export: 58}（置き場と同じ）、before_* にマスクのキーなし。集計の hard 条件の不成立は round 1 に 0 件（round 2〜5 が無いことの不成立だけ）。before.bin の sha256 は #5291 の base.bin と一致した（`9555db84…27c1`）。この 1 round の step 時間を見た（値は判定にも予想にも使わず、規則はこの値で変えていない）。
+- Linux（`2373223fd`）で after の example を CPU バックエンドで流し、plain と `--verify-replay 60` のマスクのカウンタのキー・関係（staged = 置き場の staged・used = hits・discarded = 置き場の discarded）を確かめてから hard 条件を書いた。aggregate_5309.py の self-test・`bash -n`・shellcheck は通る。この動作確認の出力は commit しない。
+- 測定の前に、Mac へ送った driver.sh・aggregate_5309.py の sha256 がこのコミットの版と一致することを確かめる（bin-sha256.txt の行と `git show` の値の突き合わせ。実施記録に書く）。
+
+実施記録（測定後に追記する）:
