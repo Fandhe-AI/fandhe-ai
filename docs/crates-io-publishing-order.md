@@ -845,19 +845,6 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > コミット `be9a4ffd6` を指し、2026-12-12 に push 済み（タグ object `49c150c9b`）。framework-compare の
 > ピン `fandhe-ai =0.17.1` は本公開では変えていない。
 
-> **追補（2026-12-21・v0.18.2 公開完了）**: `.github/workflows/release.yml`
-> （`crate: all`・`version: 0.18.2`・`mode: publish`・`expected_sha` `184fdf8292469d8a72a7e8e27d85ce7f9a0579d0`。
-> run 50755229654。事前の dry-run は run 50754593656〈成功・publish は skipped〉。公開 ref は main の
-> `184fdf829`＝#5313 のマージ）により、公開対象 9 クレート（`fandhe-ai-tensor-core`・
-> `fandhe-ai-autodiff`・`fandhe-ai-backend-cpu`・`fandhe-ai-backend-cuda`・`fandhe-ai-backend-metal`・
-> `fandhe-ai-backend-rocm`・`fandhe-ai-onnx-interop`・`fandhe-ai-hf-hub`・`fandhe-ai`）の
-> **v0.18.2 の公開を完了した**（9 クレートとも sparse index で `0.18.2`・`yanked=false` を確認済み）。
-> 認証は crates.io の Trusted Publishing（`auth: oidc`）。公開版の動作確認（利用者側の crate での実行）は
-> 行っていない（0.18.2 の変更は非公開・既定 OFF の記録と再生の内側だけで、公開 API は 0.18.1 から変わらない）。
-> リリースタグ `v0.18.2` は注釈付きタグでコミット `184fdf829` を指し、2026-12-21 に push 済み
-> （タグ object `0f186245bfb1bbb96c1387f94639a8ed7ca6dd51`）。framework-compare のピン `fandhe-ai =0.17.1` は
-> 本公開では変えていない。
-
 > **追補（2026-12-19・v0.18.1 公開完了）**: `.github/workflows/release.yml`
 > （`crate: all`・`version: 0.18.1`・`mode: publish`・`expected_sha` `fe9d9511b32e0b3768ec07913e115156f172eb04`。
 > run 50471963929。事前の dry-run は run 50470263216〈成功〉。公開 ref は main の
@@ -870,6 +857,19 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > `conv1d_relu_masked_max` の出力と勾配が通常の合成と bit 一致することを確かめた（Linux x86_64・CPU。
 > 公開版の Metal は動かしていない）。リリースタグ `v0.18.1` は注釈付きタグでコミット `fe9d9511b` を指し、
 > 2026-12-19 に push 済み（タグ object `fe333fc3b`）。framework-compare のピン `fandhe-ai =0.17.1` は
+> 本公開では変えていない。
+
+> **追補（2026-12-21・v0.18.2 公開完了）**: `.github/workflows/release.yml`
+> （`crate: all`・`version: 0.18.2`・`mode: publish`・`expected_sha` `184fdf8292469d8a72a7e8e27d85ce7f9a0579d0`。
+> run 50755229654。事前の dry-run は run 50754593656〈成功・publish は skipped〉。公開 ref は main の
+> `184fdf829`＝#5313 のマージ）により、公開対象 9 クレート（`fandhe-ai-tensor-core`・
+> `fandhe-ai-autodiff`・`fandhe-ai-backend-cpu`・`fandhe-ai-backend-cuda`・`fandhe-ai-backend-metal`・
+> `fandhe-ai-backend-rocm`・`fandhe-ai-onnx-interop`・`fandhe-ai-hf-hub`・`fandhe-ai`）の
+> **v0.18.2 の公開を完了した**（9 クレートとも sparse index で `0.18.2`・`yanked=false` を確認済み）。
+> 認証は crates.io の Trusted Publishing（`auth: oidc`）。公開版の動作確認（利用者側の crate での実行）は
+> 行っていない（0.18.2 の変更は非公開・既定 OFF の記録と再生の内側だけで、公開 API は 0.18.1 から変わらない）。
+> リリースタグ `v0.18.2` は注釈付きタグでコミット `184fdf829` を指し、2026-12-21 に push 済み
+> （タグ object `0f186245bfb1bbb96c1387f94639a8ed7ca6dd51`）。framework-compare のピン `fandhe-ai =0.17.1` は
 > 本公開では変えていない。
 
 > **追補（2026-12-07・v0.16.0 のタグの後付け）**: v0.16.0 は 2026-12-01 に旧
