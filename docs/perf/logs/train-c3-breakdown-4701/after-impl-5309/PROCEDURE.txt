@@ -77,7 +77,7 @@ commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt�
 - 測定の前に、Mac へ送った driver.sh・aggregate_5309.py の sha256 がこのコミットの版と一致することを確かめる（bin-sha256.txt の行と `git show` の値の突き合わせ。実施記録に書く）。
 
 実施記録（測定後に追記した）:
-- 版: before `af9700a40`・after `2373223fd`（どちらも git archive で Mac へ送った）。手順・駆動・集計は main の手順のコミット `d7509d892` の版（driver.sh `ba1c859a…7f25`・aggregate_5309.py `5aca1b2b…ecfd`。Mac へ送った版の sha256 は測定の前に ssh で確かめ、コミットの版と一致した）。before.bin `9555db84…27c1`（#5291 の base.bin と一致）・after.bin `1375848e…23f0`。
+- 版: before `af9700a40`・after `2373223fd`（どちらも git archive で Mac へ送った）。手順・駆動・集計は、ブランチ `docs/5309-after-impl-measure` 上の手順のコミット `d7509d892`（測定の時点で未 push。main のコミットではない）の版（driver.sh `ba1c859a…7f25`・aggregate_5309.py `5aca1b2b…ecfd`。Mac へ送った版の sha256 は測定の前に ssh で確かめ、コミットの版と一致した）。before.bin `9555db84…27c1`（#5291 の base.bin と一致）・after.bin `1375848e…23f0`。
 - 機体・日時: Mac mini（Apple M4）、2026-12-21 UTC 03:57Z（lock 取得）〜04:36Z（ALL DONE）。hw-lock（owner `claude-5309`）を全体で 1 回取得し、自分の owner のときだけ解放した。ほかの owner はいなかった。作業先は ~/work/i5309。ゲートの発火 0 回・捨てた run 0 本・取り直し（retake）0 本。
 - 先行確認: 4 腕すべて rc=0・pass:true・不一致 0・replayed_steps 59・loss ビット列の sha256 一致。plain の前の verify-check も通過した。
 - hard 条件: aggregate.txt の section 1 は「なし」。
@@ -86,3 +86,4 @@ commit するもの: steps/*.jsonl・steps/*.time、driver.log、bin-sha256.txt�
 - 匿名化: ユーザー名・ホスト名・ssh の別名・ホームの絶対パス・IPv4 を grep した結果は 0 件（steps/*.jsonl〔MLX を含む〕・steps/*.time・k/*.jsonl・k/*.gz〔gzip -dc の中身〕・k/*.sha256・driver.log・bin-sha256.txt・aggregate.txt）。ゲートのログ・stdout・ビルドログは commit していない。k/ の全文は gzip -n。
 - 後片付け: Mac の作業ディレクトリを find -delete で消し、hw-lock が無いこと・自分のプロセスが残っていないことを確かめた。
 - 結果は train-c3-step-breakdown.md §50。
+- 逸脱（依頼の「測る前に値を見ない」からの）: 手順のコミットの前に、駆動と集計の下書きを Mac で 1 round だけ動作確認し（owner `claude-5309s`・`out-shakedown`。build 2 本はこの区間で済ませ、測定の区間では cargo が再 build しなかった）、集計の先頭 40 行まで（先行確認・step 時間の before_spin 5341.7・before_wait 5571.1・after_spin 5108.9 µs の 1 round 分。after_wait・MLX は見ていない）の値を見てからコミットした。型にした #5290 にも前例のある手順だが、依頼の文言からは逸脱である。見た値で規則・腕・round の順・駆動・集計を変えていない証拠として、動作確認の時点の driver.sh `ba1c859a…7f25`・aggregate_5309.py `5aca1b2b…ecfd` は手順のコミットの版と同じ sha256 だった（動作確認の out-shakedown/bin-sha256.txt と測定の bin-sha256.txt が一致）。
