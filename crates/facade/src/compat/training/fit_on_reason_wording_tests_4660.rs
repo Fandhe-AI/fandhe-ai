@@ -191,24 +191,36 @@ fn rank3_output_without_mha_keeps_the_rank_sentence() {
 }
 
 #[test]
-fn tel_and_mean_say_cpu_only_without_internal_words() {
-    let cases = [
-        (tel(), "層 0（TransformerEncoder）"),
-        (mha_mean(), "層 1（Mean）"),
-    ];
-    for (m, want) in cases {
-        let m = compile(m, Loss::Mse);
-        for caps in [device_fit_caps(Device::Cuda(0)), metal_fit_caps()] {
-            let (msg, ls) = lines_with(&m, caps, &[8, 3, D], want);
-            assert_eq!(ls.len(), 1, "{msg}");
-            let l = &ls[0];
-            assert!(l.contains("CPU だけ"), "{l}");
-            assert!(l.contains("fit_on(Device::Cpu)"), "{l}");
-            for bad in ["常駐チェーン", "開いていない", "部品", "実装しない"] {
-                assert!(!l.contains(bad), "{bad}: {l}");
-            }
+fn mean_says_cpu_only_and_tel_says_cpu_metal_without_internal_words() {
+    let bad_words = ["常駐チェーン", "開いていない", "部品", "実装しない"];
+    // Mean は CUDA・Metal とも CPU だけ。
+    let m = compile(mha_mean(), Loss::Mse);
+    for caps in [device_fit_caps(Device::Cuda(0)), metal_fit_caps()] {
+        let (msg, ls) = lines_with(&m, caps, &[8, 3, D], "層 1（Mean）");
+        assert_eq!(ls.len(), 1, "{msg}");
+        let l = &ls[0];
+        assert!(l.contains("CPU だけ"), "{l}");
+        assert!(l.contains("fit_on(Device::Cpu)"), "{l}");
+        for bad in bad_words {
+            assert!(!l.contains(bad), "{bad}: {l}");
         }
     }
+    // TransformerEncoder は Metal が受けるため、拒否される CUDA の文だけが CPU・Metal を挙げる。
+    let m = compile(tel(), Loss::Mse);
+    let (msg, ls) = lines_with(
+        &m,
+        device_fit_caps(Device::Cuda(0)),
+        &[8, 3, D],
+        "層 0（TransformerEncoder）",
+    );
+    assert_eq!(ls.len(), 1, "{msg}");
+    let l = &ls[0];
+    assert!(l.contains("CPU・Metal で対応"), "{l}");
+    assert!(!l.contains("CPU だけ"), "{l}");
+    for bad in bad_words {
+        assert!(!l.contains(bad), "{bad}: {l}");
+    }
+    assert!(run_check(&m, metal_fit_caps(), &[8, 3, D]).is_ok());
 }
 
 #[test]
@@ -265,6 +277,9 @@ fn layer_device_support_matches_the_capability_tables() {
             Some("CPU だけ") => {
                 assert!(f(&cpu) && !f(&cuda) && !f(&metal), "{kind}");
             }
+            Some("CPU・Metal") => {
+                assert!(f(&cpu) && !f(&cuda) && f(&metal) && !f(&rocm), "{kind}");
+            }
             Some("CPU・CUDA・Metal") => {
                 assert!(f(&cpu) && f(&cuda) && f(&metal) && !f(&rocm), "{kind}");
             }
@@ -289,6 +304,7 @@ fn verdicts_are_unchanged() {
     assert!(run_check(&mha_mse, cpu, &[8, 3, D]).is_ok());
     assert!(run_check(&tel_mse, cuda, &[8, 3, D]).is_err());
     assert!(run_check(&tel_mse, cpu, &[8, 3, D]).is_ok());
+    assert!(run_check(&tel_mse, metal_fit_caps(), &[8, 3, D]).is_ok());
     assert!(run_check(&ln_ce, cuda, &[8, 3, D]).is_err());
     assert!(run_check(&ln_mse, device_fit_caps(Device::Rocm(0)), &[8, 3]).is_err());
 }

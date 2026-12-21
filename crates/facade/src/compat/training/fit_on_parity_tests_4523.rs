@@ -12,7 +12,8 @@
 //! - 同一デバイスの Tape 参照との比較（既定 bit 一致。`REQ2_MEASURED_4523` に載った（機材キー, 構成）だけ REQ-2）。
 //!   系列モデルは検証データつきで `val_loss`・検証 logits・step loss まで比べる。
 //! - ホストの CPU `fit` との比較（短い学習は REQ-2 が合否、長い学習は観測のみ。決定 4）。
-//! - 拒否の固定（TEL・Mean・CNN／ノード経路の Adam・MHA 列の CE・Flatten 計画の検証データ・Metal の Tanh）。
+//! - 拒否の固定（CUDA の TEL・Mean・CNN／ノード経路の Adam・MHA／TEL 列の CE・TEL の Adam・Flatten→TEL・
+//!   TEL／Flatten 計画の検証データ・Metal の Tanh）。
 //!   GPU の部品がなく parity を測れないため、E1 が store 生成前に `Unsupported` で拒否し、パラメータが
 //!   bit 不変であることだけを固定する。
 //! - Metal の転送・待ち回数の記録（記録のみ。合否にしない）。CUDA の転送記録は本ファイルの範囲外（RULE 8）で、
@@ -61,6 +62,18 @@ const RETRIES: usize = 16;
 /// - GB10 `seq_a_..._ce_val_shuffle=true`: step_loss 1/9・val_loss 1/3・final_params 24/153・val_logits 28/54、最大絶対誤差 1.34e-7（val_logits）。
 /// - M4 `cnn_ce_val_acc_shuffle=true`: step_loss 7/9・loss 3/3・val_loss 2/3・final_params 11/116・val_logits 20/45、最大絶対誤差 1.19e-7。
 /// - M4 `seq_a_..._ce_val_shuffle=true`: step_loss 3/9・loss 1/3・val_loss 3/3・final_params 28/153・val_logits 29/54、最大絶対誤差 1.49e-7（val_logits）。
+///
+/// TEL（#5319）: M4 の `tel_emb_flat_lin`・`tel_x2`・`tel_ln_tel`（各 `_mse_shuffle=false|true`）は、所有者承認
+/// （#5319）の範囲で、Mac mini の実測で裏付けてからマージする前提の登録。CPU で同じ構成が REQ-2 だった
+/// （skip 元より前にパラメータがあり、残差の勾配の結合順が Tape と違う。
+/// `backend-cpu/tests/transformer_encoder_train_chain_parity.rs`）ことは根拠にしない。
+/// Mac mini（M4）の実測（commit d947d1ed8・`--release`・`--test-threads=1`）で、いずれも `req2_fail = 0`。
+/// final_params の bit 不一致件数（shuffle=false / true）と最大絶対誤差:
+/// - `tel_emb_flat_lin`: 46 / 13・5.96e-8 / 1.49e-8
+/// - `tel_x2`: 26 / 7・5.96e-8 / 7.45e-9
+/// - `tel_ln_tel`: 1 / 4・4.66e-10 / 1.86e-9
+///
+/// 全量 bit 一致だった構成は登録から外す。
 const REQ2_MEASURED_4523: &[(&str, &str)] = &[
     ("cuda:NVIDIA GB10:sm_121", "cnn_ce_val_acc_shuffle=false"),
     (
@@ -79,6 +92,12 @@ const REQ2_MEASURED_4523: &[(&str, &str)] = &[
     ),
     ("metal:Apple M4", "cnn_ce_val_acc_shuffle=true"),
     ("metal:Apple M4", "seq_a_emb_lin_ln_lin_ce_val_shuffle=true"),
+    ("metal:Apple M4", "tel_emb_flat_lin_mse_shuffle=false"),
+    ("metal:Apple M4", "tel_emb_flat_lin_mse_shuffle=true"),
+    ("metal:Apple M4", "tel_x2_mse_shuffle=false"),
+    ("metal:Apple M4", "tel_x2_mse_shuffle=true"),
+    ("metal:Apple M4", "tel_ln_tel_mse_shuffle=false"),
+    ("metal:Apple M4", "tel_ln_tel_mse_shuffle=true"),
 ];
 
 fn mode_for_key(key: &str, label: &str) -> Mode {
@@ -561,6 +580,125 @@ fn run_seq_cases(kind: Kind) {
     }
 }
 
+// ---------------------------------------------------------------- 系列（TransformerEncoderLayer）
+
+fn tel_only() -> Sequential {
+    Sequential::new()
+        .add_transformer_encoder(4, 2, 8, 401)
+        .unwrap()
+}
+
+fn tel_flat_linear() -> Sequential {
+    tel_only().add_flatten(1, 2).add_linear(12, 2, 406).unwrap()
+}
+
+fn tel_flat_mlp() -> Sequential {
+    tel_only()
+        .add_flatten(1, 2)
+        .add_linear(12, 6, 452)
+        .unwrap()
+        .add_relu()
+        .add_linear(6, 2, 453)
+        .unwrap()
+}
+
+fn emb_tel_flat_linear() -> Sequential {
+    Sequential::new()
+        .add_embedding(9, 4, None, 461)
+        .unwrap()
+        .add_transformer_encoder(4, 2, 8, 462)
+        .unwrap()
+        .add_flatten(1, 2)
+        .add_linear(12, 2, 463)
+        .unwrap()
+}
+
+fn tel_tel() -> Sequential {
+    tel_only().add_transformer_encoder(4, 2, 8, 472).unwrap()
+}
+
+fn layer_norm_tel() -> Sequential {
+    Sequential::new()
+        .add_layer_norm(4, 1e-5)
+        .unwrap()
+        .add_transformer_encoder(4, 2, 8, 481)
+        .unwrap()
+}
+
+/// TEL の構成名。先頭 3 つは skip 元より前にパラメータがなく、CPU では Tape と bit 一致する
+/// （`backend-cpu/tests/transformer_encoder_train_chain_parity.rs`）。残りは skip 元より前にパラメータがあり、
+/// 残差の勾配の結合順が Tape と違うため CPU でも bit 一致しない（REQ-2 で比べる）。
+const TEL_LEADING: [&str; 3] = ["tel_only", "tel_flat_lin", "tel_flat_mlp"];
+const TEL_UPSTREAM: [&str; 3] = ["tel_emb_flat_lin", "tel_x2", "tel_ln_tel"];
+
+/// TEL の構成のうち `names` に載るものを、MSE・SGD・検証データなし（残差を eval チェーンが受けないため）で
+/// shuffle あり・なしの両方、`kind` の相手と比べる。ラベルは `{name}_mse_shuffle=..` で REQ2 登録の鍵にもなる。
+fn run_tel_cases(kind: Kind, names: &[&str]) {
+    use RefLayer::*;
+    let epochs = if kind == Kind::LongRun { 15 } else { 3 };
+    let seq = fdata(&[11, 3, 4], 0.1);
+    let seq_y = fdata(&[11, 3, 4], 0.2);
+    let cls_y = fdata(&[11, 2], 0.3);
+    type Case<'a> = (
+        &'static str,
+        fn() -> Sequential,
+        Vec<RefLayer>,
+        Tensor<f32>,
+        &'a Tensor<f32>,
+    );
+    let ids_x = ids(&[11, 3], 0);
+    let cases: Vec<Case<'_>> = vec![
+        ("tel_only", tel_only, vec![Tel(2)], seq.clone(), &seq_y),
+        (
+            "tel_flat_lin",
+            tel_flat_linear,
+            vec![Tel(2), Flatten, Lin],
+            seq.clone(),
+            &cls_y,
+        ),
+        (
+            "tel_flat_mlp",
+            tel_flat_mlp,
+            vec![Tel(2), Flatten, Lin, Relu, Lin],
+            seq.clone(),
+            &cls_y,
+        ),
+        (
+            "tel_emb_flat_lin",
+            emb_tel_flat_linear,
+            vec![Emb(None), Tel(2), Flatten, Lin],
+            ids_x,
+            &cls_y,
+        ),
+        ("tel_x2", tel_tel, vec![Tel(2), Tel(2)], seq.clone(), &seq_y),
+        (
+            "tel_ln_tel",
+            layer_norm_tel,
+            vec![Ln(1e-5), Tel(2)],
+            seq.clone(),
+            &seq_y,
+        ),
+    ];
+    for (name, build, spec, x, y) in &cases {
+        if !names.contains(name) {
+            continue;
+        }
+        for shuffle in [false, true] {
+            seq_case(
+                &format!("{name}_mse_shuffle={shuffle}"),
+                *build,
+                spec,
+                Loss::Mse,
+                x,
+                y,
+                None,
+                FitConfig::new(epochs, 4).shuffle(shuffle),
+                kind,
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 拒否の固定
 
 /// 1 件の拒否: モデル・損失・optimizer・入力・検証データの有無と、期待する拒否が GPU 限定か。
@@ -570,6 +708,8 @@ struct Reject {
     gpu_only: bool,
     /// Metal だけが拒否する構成（CUDA では回さない）。
     metal_only: bool,
+    /// CUDA（・ROCm）だけが拒否する構成（Metal では回さない。Metal は受理する）。
+    cuda_only: bool,
     model: Sequential,
     opt: Optimizer,
     loss: Loss,
@@ -586,11 +726,8 @@ enum RejectY {
 fn reject_table() -> Vec<Reject> {
     let sgd = || Optimizer::Sgd(SgdConfig::new(0.05));
     let seq_x = fdata(&[8, 3, 4], 0.1);
-    let tel = || {
-        Sequential::new()
-            .add_transformer_encoder(4, 2, 8, 401)
-            .unwrap()
-    };
+    let tel = tel_only;
+    let tel_flat_lin = tel_flat_linear;
     let mha_flat = || {
         Sequential::new()
             .add_multihead_attention(4, 2, 411)
@@ -604,6 +741,7 @@ fn reject_table() -> Vec<Reject> {
             name: "rejected_transformer_encoder",
             gpu_only: true,
             metal_only: false,
+            cuda_only: true,
             model: tel(),
             opt: sgd(),
             loss: Loss::Mse,
@@ -615,6 +753,7 @@ fn reject_table() -> Vec<Reject> {
             name: "rejected_mean",
             gpu_only: true,
             metal_only: false,
+            cuda_only: false,
             model: Sequential::new()
                 .add_multihead_attention(4, 2, 421)
                 .unwrap()
@@ -632,6 +771,7 @@ fn reject_table() -> Vec<Reject> {
             name: "rejected_cnn_adam",
             gpu_only: true,
             metal_only: false,
+            cuda_only: false,
             model: cnn(2),
             opt: Optimizer::Adam(AdamConfig::default()),
             loss: Loss::Mse,
@@ -643,6 +783,7 @@ fn reject_table() -> Vec<Reject> {
             name: "rejected_mha_ce",
             gpu_only: false,
             metal_only: false,
+            cuda_only: false,
             model: mha_flat(),
             opt: sgd(),
             loss: Loss::CrossEntropy,
@@ -654,6 +795,7 @@ fn reject_table() -> Vec<Reject> {
             name: "rejected_flatten_val",
             gpu_only: false,
             metal_only: false,
+            cuda_only: false,
             model: mha_flat(),
             opt: sgd(),
             loss: Loss::Mse,
@@ -665,6 +807,7 @@ fn reject_table() -> Vec<Reject> {
             name: "rejected_tel_val",
             gpu_only: false,
             metal_only: false,
+            cuda_only: false,
             model: tel(),
             opt: sgd(),
             loss: Loss::Mse,
@@ -673,9 +816,51 @@ fn reject_table() -> Vec<Reject> {
             val: true,
         },
         Reject {
+            name: "rejected_tel_ce",
+            gpu_only: false,
+            metal_only: false,
+            cuda_only: false,
+            model: tel_flat_lin(),
+            opt: sgd(),
+            loss: Loss::CrossEntropy,
+            x: seq_x.clone(),
+            y: RejectY::I(labels(8, 2)),
+            val: false,
+        },
+        Reject {
+            name: "rejected_tel_adam",
+            gpu_only: false,
+            metal_only: false,
+            cuda_only: false,
+            model: tel_flat_lin(),
+            opt: Optimizer::Adam(AdamConfig::default()),
+            loss: Loss::Mse,
+            x: seq_x.clone(),
+            y: RejectY::F(fdata(&[8, 2], 0.2)),
+            val: false,
+        },
+        Reject {
+            name: "rejected_flatten_tel",
+            gpu_only: false,
+            metal_only: false,
+            cuda_only: false,
+            model: Sequential::new()
+                .add_multihead_attention(4, 2, 441)
+                .unwrap()
+                .add_flatten(1, 2)
+                .add_transformer_encoder(12, 2, 8, 442)
+                .unwrap(),
+            opt: sgd(),
+            loss: Loss::Mse,
+            x: seq_x.clone(),
+            y: RejectY::F(fdata(&[8, 12], 0.2)),
+            val: false,
+        },
+        Reject {
             name: "rejected_metal_activation",
             gpu_only: true,
             metal_only: true,
+            cuda_only: false,
             model: Sequential::new()
                 .add_layer_norm(4, 1e-5)
                 .unwrap()
@@ -701,6 +886,9 @@ fn run_rejections(device: Device) {
             continue;
         }
         if r.metal_only && !device_name_is_metal(device) {
+            continue;
+        }
+        if r.cuda_only && device_name_is_metal(device) {
             continue;
         }
         let Reject {
@@ -810,6 +998,20 @@ fn cpu_seq_fit_on_matches_same_device_tape_reference_bit_exact() {
     on_device(Device::Cpu, || run_seq_cases(Kind::Tape));
 }
 
+/// TEL の Tape 参照（`RefLayer::Tel`）の結線を CI で固定する: skip 元より前にパラメータがない 3 構成は bit 一致。
+#[test]
+fn cpu_tel_fit_on_matches_same_device_tape_reference_bit_exact() {
+    on_device(Device::Cpu, || run_tel_cases(Kind::Tape, &TEL_LEADING));
+}
+
+#[test]
+fn cpu_tel_fit_on_matches_cpu_fit_short_run() {
+    on_device(Device::Cpu, || {
+        run_tel_cases(Kind::CpuFit, &TEL_LEADING);
+        run_tel_cases(Kind::CpuFit, &TEL_UPSTREAM);
+    });
+}
+
 #[test]
 fn cpu_cnn_fit_on_matches_cpu_fit_short_run() {
     on_device(Device::Cpu, || run_cnn_cases(Kind::CpuFit));
@@ -835,8 +1037,8 @@ fn cpu_rejections_that_hold_on_every_device_are_fixed() {
 
 #[test]
 fn req2_measured_table_is_fixed_to_recorded_pairs_and_other_keys_default_to_bits() {
-    // 登録は実測記録済みの 8 組だけ（足す・外すは人間の承認。RULE 6）。
-    let expected: [(&str, &str); 8] = [
+    // 登録は実測記録済みの 8 組と、TEL（#5319）の M4 の 6 組だけ（足す・外すは人間の承認。RULE 6）。
+    let expected: [(&str, &str); 14] = [
         ("cuda:NVIDIA GB10:sm_121", "cnn_ce_val_acc_shuffle=false"),
         (
             "cuda:NVIDIA GB10:sm_121",
@@ -854,12 +1056,44 @@ fn req2_measured_table_is_fixed_to_recorded_pairs_and_other_keys_default_to_bits
         ),
         ("metal:Apple M4", "cnn_ce_val_acc_shuffle=true"),
         ("metal:Apple M4", "seq_a_emb_lin_ln_lin_ce_val_shuffle=true"),
+        ("metal:Apple M4", "tel_emb_flat_lin_mse_shuffle=false"),
+        ("metal:Apple M4", "tel_emb_flat_lin_mse_shuffle=true"),
+        ("metal:Apple M4", "tel_x2_mse_shuffle=false"),
+        ("metal:Apple M4", "tel_x2_mse_shuffle=true"),
+        ("metal:Apple M4", "tel_ln_tel_mse_shuffle=false"),
+        ("metal:Apple M4", "tel_ln_tel_mse_shuffle=true"),
     ];
     assert_eq!(REQ2_MEASURED_4523, &expected[..]);
     for (key, label) in expected {
         assert_eq!(mode_for_key(key, label), Mode::Req2, "{key} {label}");
     }
     // MSE 構成は全量 bit 一致のため登録しない。
+    // TEL は skip 元より前にパラメータがない 3 構成を登録しない（CPU で bit 一致）。GB10 も登録しない。
+    for label in ["tel_only", "tel_flat_lin", "tel_flat_mlp"] {
+        for shuffle in [false, true] {
+            let label = format!("{label}_mse_shuffle={shuffle}");
+            assert_eq!(
+                mode_for_key("metal:Apple M4", &label),
+                Mode::Bits,
+                "{label}"
+            );
+        }
+    }
+    for label in ["tel_emb_flat_lin", "tel_x2", "tel_ln_tel"] {
+        for shuffle in [false, true] {
+            let label = format!("{label}_mse_shuffle={shuffle}");
+            assert_eq!(
+                mode_for_key("metal:Apple M4", &label),
+                Mode::Req2,
+                "{label}"
+            );
+            assert_eq!(
+                mode_for_key("cuda:NVIDIA GB10:sm_121", &label),
+                Mode::Bits,
+                "{label}"
+            );
+        }
+    }
     for key in ["cuda:NVIDIA GB10:sm_121", "metal:Apple M4"] {
         assert_eq!(mode_for_key(key, "cnn_mse_shuffle=false"), Mode::Bits);
         assert_eq!(mode_for_key(key, "cnn_mse_val_shuffle=false"), Mode::Bits);
@@ -1021,6 +1255,53 @@ mod metal {
         on_device(Device::Metal, || {
             run_cnn_cases(Kind::CpuFit);
             run_seq_cases(Kind::CpuFit);
+        });
+    }
+
+    /// TEL: skip 元より前にパラメータがない 3 構成。CPU は Tape と bit 一致するため bit 一致を期待する。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない。"]
+    fn same_device_tape_tel_leading() {
+        on_device(Device::Metal, || run_tel_cases(Kind::Tape, &TEL_LEADING));
+    }
+
+    /// TEL: skip 元より前にパラメータがある 3 構成（CPU は REQ-2）。構成ごとに別テストにして、
+    /// 1 構成が失敗しても残りの実測ログ（`FIT_ON_PARITY ...`）を取れるようにする。
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない。"]
+    fn same_device_tape_tel_emb_flat_lin() {
+        on_device(Device::Metal, || {
+            run_tel_cases(Kind::Tape, &["tel_emb_flat_lin"])
+        });
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない。"]
+    fn same_device_tape_tel_x2() {
+        on_device(Device::Metal, || run_tel_cases(Kind::Tape, &["tel_x2"]));
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない。"]
+    fn same_device_tape_tel_ln_tel() {
+        on_device(Device::Metal, || run_tel_cases(Kind::Tape, &["tel_ln_tel"]));
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない。"]
+    fn cpu_fit_short_run_tel() {
+        on_device(Device::Metal, || {
+            run_tel_cases(Kind::CpuFit, &TEL_LEADING);
+            run_tel_cases(Kind::CpuFit, &TEL_UPSTREAM);
+        });
+    }
+
+    #[test]
+    #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない。"]
+    fn long_run_observation_tel() {
+        on_device(Device::Metal, || {
+            run_tel_cases(Kind::LongRun, &TEL_LEADING);
+            run_tel_cases(Kind::LongRun, &TEL_UPSTREAM);
         });
     }
 

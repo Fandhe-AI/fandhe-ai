@@ -3373,7 +3373,8 @@ impl Sequential {
     /// MHA の後ろにだけ置け、Flatten を含むモデルは検証データ付きだと `Unsupported`。
     /// 次は `Unsupported`: 系列出力（rank 3）の `CrossEntropy`、MHA 列の `CrossEntropy`（出力が rank 2 でも。
     /// トークン単位 CE は #4537 の範囲外）、MHA 列の Adam・AdamW、CUDA・Metal の Adam・AdamW、
-    /// CUDA・Metal の `TransformerEncoder`・`Mean`、ROCm（CPU の `TransformerEncoder`・`Mean` は所定の構成〈Mse・SGD・検証データなし〉に対応する）。
+    /// CUDA の `TransformerEncoder`・`Mean`、Metal の `Mean`、ROCm（CPU は `TransformerEncoder`・`Mean`、Metal は
+    /// `TransformerEncoder` を所定の構成〈Mse・SGD・検証データなし〉で受ける）。
     /// 受理するのは SGD〈momentum = 0〉と `Mse`、MHA を含まない出力が rank 2 の構成の `CrossEntropy` だけ。
     ///
     /// `Err` のとき、それまでに `ModelCheckpoint` が書いたファイルは残り、戻されたホストモデルより

@@ -10,8 +10,8 @@
 //!   skip 元より前にパラメータがある構成（Embedding・LayerNorm・TEL の前置）はチェーンが bit 一致しない
 //!   （#4497 の実測。REQ-2 で比べる）。
 //! - (b) 拒否: 検証データ・`validation_split`・CrossEntropy・Adam・momentum != 0 の SGD・
-//!   Flatten → TEL は store 生成前に `Unsupported`（パラメータは bit 不変）。CUDA・ROCm・Metal は
-//!   `DeviceFitCaps::transformer_encoder` が false のまま E1 が拒否する。
+//!   Flatten → TEL は store 生成前に `Unsupported`（パラメータは bit 不変）。CUDA・ROCm は
+//!   `DeviceFitCaps::transformer_encoder` が false のまま E1 が拒否し、Metal は true（残差部品あり）で受理する。
 //! - (c) ホストと同じ形状エラー・P5 の公開入口は TEL を拒否したまま。
 //!
 //! # 範囲外
@@ -281,31 +281,114 @@ fn tel_after_flatten_is_rejected() {
     assert!(plan.is_err(), "{plan:?}");
 }
 
-/// CUDA・ROCm（・Metal）は `DeviceFitCaps::transformer_encoder` が false のまま、層名つきで拒否する
+/// CUDA・ROCm は `DeviceFitCaps::transformer_encoder` が false のまま、層名つきで拒否する
 /// （CI で実機なしでも純関数として固定する）。
 #[test]
-fn non_cpu_devices_reject_transformer_encoder_by_caps() {
+fn cuda_and_rocm_reject_transformer_encoder_by_caps() {
     let model = tel_flatten_linear();
     let plan = model
         .fit_on_layer_plan("Sequential::fit_on")
         .expect("TEL → Flatten → Linear は E1 の層判定を通る");
     assert!(plan.check_device_layers(Device::Cpu, "ctx").is_ok());
-    // Metal は macOS でだけ列に入れる。cfg ごとに配列を宣言し、可変束縛と
-    // Linux での unused_mut を避ける。
-    #[cfg(not(target_os = "macos"))]
-    let devices = [Device::Cuda(0)];
-    #[cfg(target_os = "macos")]
-    let devices = [Device::Cuda(0), Device::Metal];
-    for d in devices {
-        let msg = match plan.check_device_layers(d, "ctx") {
-            Err(BackendError::Unsupported(m)) => m,
-            other => panic!("{d:?}: Unsupported を期待したが {other:?}"),
-        };
-        assert!(msg.contains("TransformerEncoder"), "{d:?}: {msg}");
-    }
-    // 未登録のデバイス（ROCm 等）は fail-closed の既定。
+    let msg = match plan.check_device_layers(Device::Cuda(0), "ctx") {
+        Err(BackendError::Unsupported(m)) => m,
+        other => panic!("CUDA: Unsupported を期待したが {other:?}"),
+    };
+    assert!(msg.contains("TransformerEncoder"), "{msg}");
     let caps = crate::compat::sequential::fit_on_precheck::device_fit_caps(Device::Cuda(0));
     assert!(!caps.transformer_encoder);
+    // 未登録のデバイス（ROCm 等）は fail-closed の既定。
+    let caps = crate::compat::sequential::fit_on_precheck::device_fit_caps(Device::Rocm(0));
+    assert!(!caps.transformer_encoder);
+}
+
+/// Metal は残差部品があるため TEL を受理する（能力表を `metal_fit_caps` で Linux CI でも固定する）。
+/// 別判定の拒否（Adam・CE・検証データ）は他デバイスと同じで、Mean は能力表で拒否のまま。
+#[test]
+fn metal_caps_accept_transformer_encoder_and_keep_other_rejections() {
+    use crate::compat::sequential::fit_on_precheck::metal_fit_caps;
+    let caps = metal_fit_caps();
+    assert!(caps.transformer_encoder && !caps.mean && !caps.node_chain_adam);
+    for (name, model) in [
+        ("TEL", tel_only()),
+        ("TEL→Flatten→Linear", tel_flatten_linear()),
+        ("TEL→Flatten→MLP", tel_flatten_mlp()),
+        ("Embedding→TEL→Flatten→Linear", emb_tel_flatten_linear()),
+        ("TEL→TEL", tel_tel()),
+        ("LayerNorm→TEL", layer_norm_tel()),
+    ] {
+        let plan = model
+            .fit_on_layer_plan("Sequential::fit_on")
+            .unwrap_or_else(|e| panic!("{name}: 計画は通るはず: {e:?}"));
+        assert!(
+            plan.check_device_layers_with_caps(caps, "ctx").is_ok(),
+            "{name}"
+        );
+        // 検証データ付きは残差を eval チェーンが受けないため拒否のまま。
+        assert!(!plan.eval_chain_is_buildable(), "{name}");
+        // Adam 系は MHA・TEL の更新段が SGD 専用のため caps によらず拒否。
+        let adam = plan.check_device_optimizer_with_caps(caps, true, "ctx");
+        assert!(
+            matches!(adam, Err(BackendError::Unsupported(_))),
+            "{name}: Adam は拒否のはず: {adam:?}"
+        );
+        assert!(
+            plan.check_device_optimizer_with_caps(caps, false, "ctx")
+                .is_ok(),
+            "{name}: SGD は通るはず"
+        );
+    }
+    // Mean は Metal に部品がなく、TEL が開いても層名つきで拒否のまま。
+    let tel_mean = Sequential::new()
+        .add_transformer_encoder(D, 2, 8, 361)
+        .unwrap()
+        .add_mean(1, false)
+        .unwrap()
+        .add_linear(D, CLASSES, 362)
+        .unwrap();
+    let plan = tel_mean.fit_on_layer_plan("Sequential::fit_on").unwrap();
+    match plan.check_device_layers_with_caps(caps, "ctx") {
+        Err(BackendError::Unsupported(msg)) => assert!(msg.contains("Mean"), "{msg}"),
+        other => panic!("Mean の拒否を期待: {other:?}"),
+    }
+}
+
+/// Metal の能力表で静的事前検査の入口を通し、MSE・SGD・検証データなしだけが通ることを固定する
+/// （CE・Adam・検証データは Metal でも拒否のまま）。
+#[test]
+fn metal_static_check_accepts_only_mse_sgd_without_validation() {
+    use crate::compat::sequential::fit_on_precheck::{FitOnInputShapes, metal_fit_caps};
+    let check = |opt: Optimizer, loss: Loss, val: bool| {
+        let m = compiled(tel_flatten_linear(), opt, loss);
+        let c = m.compiled.as_ref().expect("compile 済み");
+        m.fit_on_static_check(
+            metal_fit_caps(),
+            "fit_on",
+            &FitConfig::new(1, 4),
+            c,
+            &[],
+            FitOnInputShapes {
+                train_x: &[8, SEQ, D],
+                validation_x: val.then_some(&[4, SEQ, D][..]),
+            },
+            false,
+        )
+        .map(|_| ())
+    };
+    assert!(check(sgd(), Loss::Mse, false).is_ok());
+    for (what, r) in [
+        ("validation", check(sgd(), Loss::Mse, true)),
+        ("CE", check(sgd(), Loss::CrossEntropy, false)),
+        (
+            "Adam",
+            check(Optimizer::Adam(AdamConfig::default()), Loss::Mse, false),
+        ),
+    ] {
+        assert!(
+            matches!(r, Err(BackendError::Unsupported(_))),
+            "{what}: Unsupported を期待したが {r:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------- (c) 形状エラー・P5 の入口
