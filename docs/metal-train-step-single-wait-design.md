@@ -352,9 +352,23 @@
 - **R4**: fill の経路（マスクを masked_fill で表す合成 Tape）は、P0 では計画を作らず eager に戻す。扱いは別 issue（#5188）で所有者が判断する。
 - **試作値の扱い**: 試作の実測値（3.47 ms など）はリポジトリ外の試作による参考値で、baseline にも目標にもしない。採否は本実装を同じ回に測った結果で所有者が決める（#5182・#5183）。
 
+### 11.2 所有者の決定（2026-12-21）: P0 を維持し、手本を整える
+
+`Sequential::fit` へ再生を内部で自動適用して公開面を増やさずに速くする案を検討したが、成立しない。
+
+- `Sequential` は 3 枝＋concat＋padding マスクを組めない（C3 型モデルを表せない）。
+- `fit` のテープは CPU 固定で、Metal の `fit_on` の途中で Tape を切り替えることは `docs/compat-gpu-fit-entry-decision.md` が禁じている。
+- 再生は AdamW と CE（Mean）に固定で、`fit` の optimizer・損失の選択と合わない。
+
+決定は次のとおり。
+
+- **P0 を維持する。** 再生は診断入口だけで公開しない。
+- 代わりに、公開済みの融合 Op `Var::conv1d_relu_masked_max` で C3 型モデルを手組みする手本を整える。example は `crates/facade/examples/text_cnn_masked_max.rs`、ガイドは `site/guides/masked-max-pool.md`。
+- 融合ブロック層（P2。#4702 の案 D と同じ論点）や P1 は、需要が確定した時点で所有者が判断する。
+
 ## 12. 保守・運用チェックリスト
 
-- 公開形: P0 では facade の公開面・`api_surface.rs` を変えない。P1・P2 を採るときは `docs/compat-api-scope.md` §5 の手続きと適用記録、`docs/compat-matrix-ari-tracker.md` の更新が要る。
+- 公開形（2026-12-21 に P0 維持を再確認。§11.2）: P0 では facade の公開面・`api_surface.rs` を変えない。P1・P2 を採るときは `docs/compat-api-scope.md` §5 の手続きと適用記録、`docs/compat-matrix-ari-tracker.md` の更新が要る。
 - エラー型: 新しい variant は足さず既存の `BackendError` を使う。encode 前に分かる未対応は `Unsupported` で eager に戻し、encode 後の失敗は黙ってホストへ落とさずエラーで返す（必要なら poison）。
 - 数値契約: §6。tolerance・baseline・FMA 契約・f64 長軸縮約の契約は変えない。
 - ベンチ: 既定は OFF のまま。既定 ON は事前登録した規則の判定の後に別 PR で決める。
