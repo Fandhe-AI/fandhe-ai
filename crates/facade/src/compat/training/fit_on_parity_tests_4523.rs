@@ -62,6 +62,13 @@ const RETRIES: usize = 16;
 /// - GB10 `seq_a_..._ce_val_shuffle=true`: step_loss 1/9・val_loss 1/3・final_params 24/153・val_logits 28/54、最大絶対誤差 1.34e-7（val_logits）。
 /// - M4 `cnn_ce_val_acc_shuffle=true`: step_loss 7/9・loss 3/3・val_loss 2/3・final_params 11/116・val_logits 20/45、最大絶対誤差 1.19e-7。
 /// - M4 `seq_a_..._ce_val_shuffle=true`: step_loss 3/9・loss 1/3・val_loss 3/3・final_params 28/153・val_logits 29/54、最大絶対誤差 1.49e-7（val_logits）。
+///
+/// TEL（#5319）: M4 の `tel_emb_flat_lin`・`tel_x2`・`tel_ln_tel`（各 `_mse_shuffle=false|true`）は、所有者承認
+/// （#5319）の範囲で、Mac mini の実測で裏付けてからマージする前提の登録。CPU で同じ構成が REQ-2 だった
+/// （skip 元より前にパラメータがあり、残差の勾配の結合順が Tape と違う。
+/// `backend-cpu/tests/transformer_encoder_train_chain_parity.rs`）ことは根拠にしない。
+/// Metal の不一致件数・最大誤差は実測ログ（`FIT_ON_PARITY ... judge=req2`）から追記する（未記入）。
+/// 全量 bit 一致だった構成は登録から外す。
 const REQ2_MEASURED_4523: &[(&str, &str)] = &[
     ("cuda:NVIDIA GB10:sm_121", "cnn_ce_val_acc_shuffle=false"),
     (
@@ -80,6 +87,12 @@ const REQ2_MEASURED_4523: &[(&str, &str)] = &[
     ),
     ("metal:Apple M4", "cnn_ce_val_acc_shuffle=true"),
     ("metal:Apple M4", "seq_a_emb_lin_ln_lin_ce_val_shuffle=true"),
+    ("metal:Apple M4", "tel_emb_flat_lin_mse_shuffle=false"),
+    ("metal:Apple M4", "tel_emb_flat_lin_mse_shuffle=true"),
+    ("metal:Apple M4", "tel_x2_mse_shuffle=false"),
+    ("metal:Apple M4", "tel_x2_mse_shuffle=true"),
+    ("metal:Apple M4", "tel_ln_tel_mse_shuffle=false"),
+    ("metal:Apple M4", "tel_ln_tel_mse_shuffle=true"),
 ];
 
 fn mode_for_key(key: &str, label: &str) -> Mode {
@@ -1019,8 +1032,8 @@ fn cpu_rejections_that_hold_on_every_device_are_fixed() {
 
 #[test]
 fn req2_measured_table_is_fixed_to_recorded_pairs_and_other_keys_default_to_bits() {
-    // 登録は実測記録済みの 8 組だけ（足す・外すは人間の承認。RULE 6）。
-    let expected: [(&str, &str); 8] = [
+    // 登録は実測記録済みの 8 組と、TEL（#5319）の M4 の 6 組だけ（足す・外すは人間の承認。RULE 6）。
+    let expected: [(&str, &str); 14] = [
         ("cuda:NVIDIA GB10:sm_121", "cnn_ce_val_acc_shuffle=false"),
         (
             "cuda:NVIDIA GB10:sm_121",
@@ -1038,12 +1051,44 @@ fn req2_measured_table_is_fixed_to_recorded_pairs_and_other_keys_default_to_bits
         ),
         ("metal:Apple M4", "cnn_ce_val_acc_shuffle=true"),
         ("metal:Apple M4", "seq_a_emb_lin_ln_lin_ce_val_shuffle=true"),
+        ("metal:Apple M4", "tel_emb_flat_lin_mse_shuffle=false"),
+        ("metal:Apple M4", "tel_emb_flat_lin_mse_shuffle=true"),
+        ("metal:Apple M4", "tel_x2_mse_shuffle=false"),
+        ("metal:Apple M4", "tel_x2_mse_shuffle=true"),
+        ("metal:Apple M4", "tel_ln_tel_mse_shuffle=false"),
+        ("metal:Apple M4", "tel_ln_tel_mse_shuffle=true"),
     ];
     assert_eq!(REQ2_MEASURED_4523, &expected[..]);
     for (key, label) in expected {
         assert_eq!(mode_for_key(key, label), Mode::Req2, "{key} {label}");
     }
     // MSE 構成は全量 bit 一致のため登録しない。
+    // TEL は skip 元より前にパラメータがない 3 構成を登録しない（CPU で bit 一致）。GB10 も登録しない。
+    for label in ["tel_only", "tel_flat_lin", "tel_flat_mlp"] {
+        for shuffle in [false, true] {
+            let label = format!("{label}_mse_shuffle={shuffle}");
+            assert_eq!(
+                mode_for_key("metal:Apple M4", &label),
+                Mode::Bits,
+                "{label}"
+            );
+        }
+    }
+    for label in ["tel_emb_flat_lin", "tel_x2", "tel_ln_tel"] {
+        for shuffle in [false, true] {
+            let label = format!("{label}_mse_shuffle={shuffle}");
+            assert_eq!(
+                mode_for_key("metal:Apple M4", &label),
+                Mode::Req2,
+                "{label}"
+            );
+            assert_eq!(
+                mode_for_key("cuda:NVIDIA GB10:sm_121", &label),
+                Mode::Bits,
+                "{label}"
+            );
+        }
+    }
     for key in ["cuda:NVIDIA GB10:sm_121", "metal:Apple M4"] {
         assert_eq!(mode_for_key(key, "cnn_mse_shuffle=false"), Mode::Bits);
         assert_eq!(mode_for_key(key, "cnn_mse_val_shuffle=false"), Mode::Bits);
