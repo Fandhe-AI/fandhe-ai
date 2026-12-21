@@ -143,3 +143,9 @@ test = true
 [[example]]
 name = "c3_train_breakdown"
 test = true
+
+# 融合 Op `Var::conv1d_relu_masked_max` で C3 型モデルを手組みする手本。内の `#[test]`
+# （CPU で loss が下がる回帰検査）を `cargo test --workspace` で実行させる。
+[[example]]
+name = "text_cnn_masked_max"
+test = true
