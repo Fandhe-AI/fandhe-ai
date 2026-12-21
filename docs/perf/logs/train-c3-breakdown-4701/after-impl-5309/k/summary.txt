@@ -1,0 +1,4 @@
+verify-replay-before_spin rc=0 pass=true
+verify-replay-before_wait rc=0 pass=true
+verify-replay-after_spin rc=0 pass=true
+verify-replay-after_wait rc=0 pass=true

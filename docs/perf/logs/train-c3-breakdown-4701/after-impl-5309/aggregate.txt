@@ -1,0 +1,72 @@
+# #5309 集計（aggregate_5309.py。診断値・baseline にしない）
+
+## 1. hard 条件の不成立
+- なし
+
+## 2. 先行確認（--verify-replay 60）
+- before_spin: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_prefetch": "l2", "replay_prefetch_discarded": {"export": 58}, "replay_prefetch_hits": 58, "replay_prefetch_staged": 116, "replay_spin_fallbacks": 0, "replay_spin_waits": 120, "replay_wait": "spin"}
+- before_wait: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_prefetch": "l2", "replay_prefetch_discarded": {"export": 58}, "replay_prefetch_hits": 58, "replay_prefetch_staged": 116}
+- after_spin: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_prefetch": "l2", "replay_prefetch_discarded": {"export": 58}, "replay_prefetch_hits": 58, "replay_prefetch_mask_discarded": {"export": 58}, "replay_prefetch_mask_staged": 116, "replay_prefetch_mask_used": 58, "replay_prefetch_staged": 116, "replay_spin_fallbacks": 0, "replay_spin_waits": 120, "replay_wait": "spin"}
+- after_wait: pass=True mismatch_elems=0 replayed_steps=59 loss ビット列 sha256=35d31d8aa0e4ed92 違反=なし
+  {"replay_prefetch": "l2", "replay_prefetch_discarded": {"export": 58}, "replay_prefetch_hits": 58, "replay_prefetch_mask_discarded": {"export": 58}, "replay_prefetch_mask_staged": 116, "replay_prefetch_mask_used": 58, "replay_prefetch_staged": 116}
+
+## 3. step 時間（µs。plain の step_us_median。5 round の中央値〔min〜max〕）
+| 腕 | step | r1〜r5 |
+|---|---|---|
+| before_spin | 5330.3〔5325.6〜5342.0〕 | 5327.0・5330.3・5331.9・5325.6・5342.0 |
+| before_wait | 5552.4〔5486.2〜5571.6〕 | 5486.2・5552.4・5571.6・5558.3・5550.7 |
+| after_spin | 5107.8〔5103.5〜5112.0〕 | 5109.0・5112.0・5103.5・5107.8・5105.2 |
+| after_wait | 5328.3〔5321.5〜5345.5〕 | 5345.5・5328.3・5323.9・5334.1・5321.5 |
+| mlx_compile | 5205.9〔5185.6〜5222.5〕 | 5222.5・5205.9・5200.9・5185.6・5209.0 |
+
+## 4. 判定（Δ = med(左) − med(右)。S_pair は 2 腕の round の範囲の大きい方）
+| 種別 | 対 | Δ（µs） | 右比 | S_pair | 判定 | round ごとの差 |
+|---|---|---|---|---|---|---|
+| 判定 | after_spin − before_spin | -222.5 | -4.17% | 16.4 | after_spin が短い | -218.0・-218.3・-228.4・-217.8・-236.8（左が短い round 5/5） |
+| 判定 | after_wait − before_wait | -224.1 | -4.04% | 85.4 | after_wait が短い | -140.7・-224.1・-247.7・-224.2・-229.2（左が短い round 5/5） |
+| 判定 | after_spin − mlx_compile | -98.1 | -1.89% | 36.9 | after_spin が短い | -113.5・-93.9・-97.4・-77.8・-103.8（左が短い round 5/5） |
+| 判定 | after_wait − mlx_compile | +122.4 | +2.35% | 36.9 | after_wait が長い | +123.0・+122.4・+123.0・+148.5・+112.5（左が短い round 0/5） |
+| 記録 | before_spin − mlx_compile | +124.4 | +2.39% | 36.9 | before_spin が長い | +104.5・+124.4・+131.0・+140.0・+133.0（左が短い round 0/5） |
+| 記録 | before_wait − mlx_compile | +346.5 | +6.66% | 85.4 | before_wait が長い | +263.7・+346.5・+370.7・+372.7・+341.7（左が短い round 0/5） |
+| 記録 | before_spin − before_wait | -222.1 | -4.00% | 85.4 | before_spin が短い | -159.2・-222.1・-239.7・-232.7・-208.7（左が短い round 5/5） |
+| 記録 | after_spin − after_wait | -220.5 | -4.14% | 24.0 | after_spin が短い | -236.5・-216.3・-220.4・-226.3・-216.3（左が短い round 5/5） |
+
+効果の大きさの記録（判定ではない）: after_wait − before_wait = -224.1 µs、after_spin − before_spin = -222.5 µs（差 wait − spin = -1.6 µs）
+
+## 5. CPU 時間（/usr/bin/time -l の user + sys。プロセス全体。中央値〔min〜max〕）
+| 腕 | user+sys（s） | real（s） | (user+sys)/real | ÷ 70 step（µs/step） | 同じ round の − 本実装前の同じ待ち方（µs/step） | n |
+|---|---|---|---|---|---|---|
+| before_spin | 0.41〔0.41〜0.42〕 | 0.43〔0.43〜0.44〕 | 0.953〔0.953〜0.955〕 | 5857.1 | — | 5 |
+| before_wait | 0.04〔0.04〜0.04〕 | 0.45〔0.43〜0.46〕 | 0.089〔0.087〜0.093〕 | 571.4 | — | 5 |
+| after_spin | 0.40〔0.40〜0.40〕 | 0.42〔0.42〜0.42〕 | 0.952〔0.952〜0.952〕 | 5714.3 | -142.9〔-285.7〜-142.9〕 | 5 |
+| after_wait | 0.04〔0.04〜0.04〕 | 0.44〔0.44〜0.44〕 | 0.091〔0.091〜0.091〕 | 571.4 | 0.0〔0.0〜0.0〕 | 5 |
+| mlx_compile | 0.11〔0.11〜0.12〕 | 0.47〔0.45〜0.47〕 | 0.244〔0.234〜0.255〕 | 1571.4 | — | 5 |
+
+## 6. 診断口のカウンタ（plain の run ごと。プロセス全体の累計）
+- r1 before_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r2 before_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r3 before_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r4 before_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r5 before_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r1 before_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r2 before_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r3 before_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r4 before_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r5 before_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_staged": 68}
+- r1 after_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+- r2 after_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+- r3 after_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+- r4 after_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+- r5 after_spin: spin_waits=140 spin_fallbacks=0 {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+- r1 after_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+- r2 after_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+- r3 after_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+- r4 after_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+- r5 after_wait: spin_waits=None spin_fallbacks=None {"replay_prefetch": "l2", "replay_prefetch_discarded": {}, "replay_prefetch_hits": 68, "replay_prefetch_mask_discarded": {}, "replay_prefetch_mask_staged": 68, "replay_prefetch_mask_used": 68, "replay_prefetch_staged": 68}
+
+spin の腕（before_spin・after_spin）の replay_spin_fallbacks（予算超過で wait に落ちた cb の数）:
+- before_spin: [0, 0, 0, 0, 0]
+- after_spin: [0, 0, 0, 0, 0]
