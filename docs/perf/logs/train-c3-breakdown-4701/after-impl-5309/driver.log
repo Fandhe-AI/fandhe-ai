@@ -1,0 +1,58 @@
+2026-12-21T03:57:07Z lock acquired start=2026-12-21T03:57:07Z mode=full
+2026-12-21T03:57:50Z verify-replay-before_spin rc=0 pass=true
+2026-12-21T03:59:12Z verify-replay-before_wait rc=0 pass=true
+2026-12-21T04:00:35Z verify-replay-after_spin rc=0 pass=true
+2026-12-21T04:01:57Z verify-replay-after_wait rc=0 pass=true
+2026-12-21T04:02:37Z verify-check ok（4 腕の hard 条件・loss ビット列の一致）
+2026-12-21T04:03:18Z start r1 before_spin try=0
+2026-12-21T04:03:58Z done r1 before_spin
+2026-12-21T04:04:39Z start r1 before_wait try=0
+2026-12-21T04:05:19Z done r1 before_wait
+2026-12-21T04:06:00Z start r1 after_spin try=0
+2026-12-21T04:06:40Z done r1 after_spin
+2026-12-21T04:07:21Z start r1 after_wait try=0
+2026-12-21T04:08:01Z done r1 after_wait
+2026-12-21T04:08:42Z start r1 mlx_compile try=0
+2026-12-21T04:09:22Z done r1 mlx_compile
+2026-12-21T04:10:03Z start r2 before_wait try=0
+2026-12-21T04:10:43Z done r2 before_wait
+2026-12-21T04:11:24Z start r2 before_spin try=0
+2026-12-21T04:12:04Z done r2 before_spin
+2026-12-21T04:12:45Z start r2 after_wait try=0
+2026-12-21T04:13:25Z done r2 after_wait
+2026-12-21T04:14:06Z start r2 mlx_compile try=0
+2026-12-21T04:14:46Z done r2 mlx_compile
+2026-12-21T04:15:27Z start r2 after_spin try=0
+2026-12-21T04:16:07Z done r2 after_spin
+2026-12-21T04:16:48Z start r3 after_spin try=0
+2026-12-21T04:17:28Z done r3 after_spin
+2026-12-21T04:18:09Z start r3 mlx_compile try=0
+2026-12-21T04:18:49Z done r3 mlx_compile
+2026-12-21T04:19:30Z start r3 before_spin try=0
+2026-12-21T04:20:10Z done r3 before_spin
+2026-12-21T04:20:51Z start r3 before_wait try=0
+2026-12-21T04:21:31Z done r3 before_wait
+2026-12-21T04:22:12Z start r3 after_wait try=0
+2026-12-21T04:22:52Z done r3 after_wait
+2026-12-21T04:23:33Z start r4 after_wait try=0
+2026-12-21T04:24:13Z done r4 after_wait
+2026-12-21T04:24:54Z start r4 after_spin try=0
+2026-12-21T04:25:34Z done r4 after_spin
+2026-12-21T04:26:15Z start r4 mlx_compile try=0
+2026-12-21T04:26:55Z done r4 mlx_compile
+2026-12-21T04:27:36Z start r4 before_spin try=0
+2026-12-21T04:28:16Z done r4 before_spin
+2026-12-21T04:28:57Z start r4 before_wait try=0
+2026-12-21T04:29:37Z done r4 before_wait
+2026-12-21T04:30:18Z start r5 mlx_compile try=0
+2026-12-21T04:30:58Z done r5 mlx_compile
+2026-12-21T04:31:39Z start r5 after_wait try=0
+2026-12-21T04:32:19Z done r5 after_wait
+2026-12-21T04:33:00Z start r5 before_wait try=0
+2026-12-21T04:33:40Z done r5 before_wait
+2026-12-21T04:34:21Z start r5 after_spin try=0
+2026-12-21T04:35:01Z done r5 after_spin
+2026-12-21T04:35:42Z start r5 before_spin try=0
+2026-12-21T04:36:22Z done r5 before_spin
+2026-12-21T04:36:22Z ALL DONE
+2026-12-21T04:36:22Z lock released

@@ -3583,3 +3583,75 @@ encode の削減（#5254）・GPU 側の非有限検査（#5256）・次 step �
 - 証跡テスト `accumulation_shapes_follow_main`（承認済み・#5292）: 「ネイティブ f32 の加算で合流しない」検査を、条件つきネイティブ加算（`native` の判定・`rc3b_native_ok`・`rc3b_add_native` の字句）の検査に広げた。binary64 経由の合流の字句と、`cur[j] + d`・`cur[j] += ` の不在の検査は残している。ほかの証跡テストは変えていない。
 - 逐語ホストモデル（`replay_c3_backward_model.rs` のテスト）: dX 合流をシェーダと同じ形（4 チャネルとも条件を満たすときだけネイティブ加算、そうでなければ 4 本とも binary64 経由）に広げた。2 項の条件つき合流が binary64 経由の合流と bit 一致することを、指数部の境目（0・1・26〜29・254・255）・桁落ち・相殺・overflow の境目・ゼロの符号の対で確かめる。
 - 実機テスト（`replay_c3_backward_merge_real_device_tests_5306.rs`・`#[ignore]`）: 融合逆伝播の出力を、枝を 1 本ずつ流した dX を合流順に binary64 経由で足したモデルと `to_bits` で突き合わせる。乱数・C3 の実形・境目・相殺・overflow・非正規化数・NaN・inf・ゼロ行を含み、ネイティブ加算に入る群と戻る群の両方が存在することも確かめる。
+
+## 50. 本実装後の main（P3・マスクの前倒し）を本実装前の main と spin・wait・MLX の step_compile と同じ回に測る（#5309）
+
+§47 の試作から本実装した 2 つ（#5306 の P3・#5307 のマスクの前倒し）が入った main `2373223fd`（after）を、入る前の main `af9700a40`（before。crates/ は §47 の base と同じコード）と、spin・wait の 2 通りで、同じ回の MLX 0.32.2 GPU step_compile と並べた（手順は測る前にコミットした `docs/perf/logs/train-c3-breakdown-4701/after-impl-5309/PROCEDURE.txt`〔`d7509d892`〔PR #5312 のコミット一覧に残り、squash 後も PR から辿れる〕〕）。Apple M4（Mac mini）・T=135・batch 64・層 0・mask add・`--fused-pool public`・`--replay on --replay-lowering b --replay-prefetch l2`・warmup 10・60 step・5 round。**値はすべて診断値で、baseline にしない。** crates/・数値契約・許容誤差・依存は変えていない（測っただけ）。
+
+**結論（事前の規則どおりの判定）: 既定の wait での本実装の効果は −224.1 µs（−4.04%）で、after_wait が短いと判定された（S_pair 85.4。5/5 の round で短い）。spin でも −222.5 µs（−4.17%・S_pair 16.4・5/5）。本実装後の spin は MLX step_compile より −98.1 µs（−1.89%・S_pair 36.9・5/5）短く、本実装後の既定の wait は MLX より +122.4 µs（+2.35%・S_pair 36.9・0/5）長い。** 先行確認の 4 腕（before・after の spin・wait）は `--verify-replay 60` の不一致 0・step ごとの loss の bit 列の sha256 が全腕で一致（本実装は数値を変えない）。MLX の AdamW は bias 補正なしの式で、MLX との比は補正の差を含む（§42・§43・§47 と同じ）。数字の出典は `docs/perf/logs/train-c3-breakdown-4701/after-impl-5309/aggregate.txt`。
+
+- 条件: Apple M4（Mac mini）・2026-12-21 UTC 03:57Z〜04:36Z（hw-lock〔owner `claude-5309`〕を全体で 1 回取得。ほかの owner はいなかった）。1 round は plain の 5 run（before_spin・before_wait・after_spin・after_wait・mlx_compile）で、順は PROCEDURE の固定表（5 腕が各位置を 1 回ずつ通る）。全 run を `/usr/bin/time -l` の下で流した。trace は取っていない。
+- 腕: before_* は `af9700a40`（`--replay-wait spin|wait`）、after_* は `2373223fd`（同じ引数）。スイッチ（`--replay-prefetch-mask`・`--replay-bwd-kernel`）は両方のバイナリに無く、after は常に P3・マスクの前倒しが有効。2 つの版の差を P3 とマスクに分ける腕は無い（分けていない）。
+- 版・sha256（`bin-sha256.txt`）: before.bin `9555db84…27c1`（§47 の base.bin と同じ sha256）・after.bin `1375848e…23f0`・driver.sh `ba1c859a…7f25`・aggregate_5309.py `5aca1b2b…ecfd`。手順・駆動・集計は測定前のコミット `d7509d892` のもので、測り始めてから規則は変えていない。
+- hard 条件はすべて成立した（`aggregate.txt` の section 1 は「なし」）。after のマスクのカウンタは plain の全 run で staged = used = 68・discarded {}（置き場と同じ）、before にマスクのキーは無い。spin の全 run で replay_spin_fallbacks は 0。
+- ゲート: 事前・事後ゲートの発火は 0 回、捨てた run・取り直しは 0 本。
+
+### 50.1 step 時間（µs。plain。5 round の中央値〔min〜max〕）
+
+| 腕 | step | round（r1〜r5） |
+|---|---|---|
+| before_spin（本実装前・spin） | 5330.3〔5325.6〜5342.0〕 | 5327.0・5330.3・5331.9・5325.6・5342.0 |
+| before_wait（本実装前・wait。既定） | 5552.4〔5486.2〜5571.6〕 | 5486.2・5552.4・5571.6・5558.3・5550.7 |
+| after_spin（本実装後・spin） | 5107.8〔5103.5〜5112.0〕 | 5109.0・5112.0・5103.5・5107.8・5105.2 |
+| after_wait（本実装後・wait。既定） | 5328.3〔5321.5〜5345.5〕 | 5345.5・5328.3・5323.9・5334.1・5321.5 |
+| MLX GPU step_compile | 5205.9〔5185.6〜5222.5〕 | 5222.5・5205.9・5200.9・5185.6・5209.0 |
+
+### 50.2 判定（Δ = med(左) − med(右)。負なら左が短い。S_pair は 2 腕の round の範囲の大きい方で、round は除かない）
+
+| 対 | Δ（µs） | 右比 | S_pair（µs） | 判定 | round ごとの差（左が短い round） |
+|---|---|---|---|---|---|
+| **after_wait − before_wait**（既定の wait での効果） | −224.1 | −4.04% | 85.4 | **after_wait が短い** | −140.7・−224.1・−247.7・−224.2・−229.2（5/5） |
+| **after_spin − before_spin** | −222.5 | −4.17% | 16.4 | **after_spin が短い** | −218.0・−218.3・−228.4・−217.8・−236.8（5/5） |
+| **after_spin − mlx_compile** | −98.1 | −1.89% | 36.9 | **after_spin が短い** | −113.5・−93.9・−97.4・−77.8・−103.8（5/5） |
+| **after_wait − mlx_compile** | +122.4 | +2.35% | 36.9 | **after_wait が長い** | +123.0・+122.4・+123.0・+148.5・+112.5（0/5） |
+| 記録: before_spin − mlx_compile | +124.4 | +2.39% | 36.9 | before_spin が長い | +104.5・+124.4・+131.0・+140.0・+133.0（0/5） |
+| 記録: before_wait − mlx_compile | +346.5 | +6.66% | 85.4 | before_wait が長い | +263.7・+346.5・+370.7・+372.7・+341.7（0/5） |
+| 記録: before_spin − before_wait | −222.1 | −4.00% | 85.4 | before_spin が短い | −159.2・−222.1・−239.7・−232.7・−208.7（5/5） |
+| 記録: after_spin − after_wait | −220.5 | −4.14% | 24.0 | after_spin が短い | −236.5・−216.3・−220.4・−226.3・−216.3（5/5） |
+
+- 効果の大きさの記録（判定ではない）: wait −224.1 µs と spin −222.5 µs で、差は −1.6 µs（wait の方がわずかに大きい）。効果は待ち方によらずほぼ同じ大きさだった。
+- MLX との比（med ÷ med）: after_spin 0.981・after_wait 1.024・before_spin 1.024・before_wait 1.067。
+- wait の対の S_pair（85.4 µs）は before_wait の round 1（5486.2 µs。ほかの round は 5550.7〜5571.6）が広げている。規則どおり round は除かず、この値で判定した（判定は S_pair が 85.4 でも −224.1 が超える）。round 1 の before_wait が低かった原因は調べていない（未解明。ゲートの発火・取り直しは無かった）。この round を除くと wait の Δ は −229.3 µs で同じ大きさになるが、判定には使っていない。
+- 事前に登録していない観察（判定ではない）: after_wait の med（5328.3 µs）は before_spin の med（5330.3 µs）とほぼ同じだった。本実装により、既定の wait が本実装前の spin と同じ step 時間になっている。
+- 参考（判定に使っていない）: §47 の試作の off 比は P3 −175.3 µs・マスク −38.3 µs（和 −213.6 µs。spin）で、この回の spin の −222.5 µs はそれより 8.9 µs 大きい。同じ回の測定ではなく、本実装は試作と違う形でもあるので、突き合わせの結論は出さない。
+
+### 50.3 CPU 時間（plain の run。`/usr/bin/time -l` の user + sys。プロセス全体。5 run の中央値〔min〜max〕）
+
+| 腕 | user + sys（s） | (user + sys) ÷ real | ÷ 70 step（µs/step） | 同じ round の − 本実装前の同じ待ち方（µs/step） |
+|---|---|---|---|---|
+| before_spin | 0.41〔0.41〜0.42〕 | 0.953 | 5857.1 | — |
+| before_wait | 0.04〔0.04〜0.04〕 | 0.089 | 571.4 | — |
+| after_spin | 0.40〔0.40〜0.40〕 | 0.952 | 5714.3 | −142.9〔−285.7〜−142.9〕 |
+| after_wait | 0.04〔0.04〜0.04〕 | 0.091 | 571.4 | 0.0〔0.0〜0.0〕 |
+| MLX GPU step_compile（参考） | 0.11〔0.11〜0.12〕 | 0.244 | 1571.4 | — |
+
+- 分解能は 10 ms（約 143 µs/step）。spin は待ちの間 1 core を使い（約 0.95）、wait は CPU が少ない（約 0.09）。この取引は本実装でも変わらない。after_spin の差（−142.9 µs/step）は分解能の 1 単位で、step が短くなった分に近い。after_wait は差なし。
+
+### 50.4 先行確認（`--verify-replay 60`。metal。eager と照合。時間は使わない）
+
+| 腕 | rc・pass | 不一致 | 再生 step | 置き場 staged・hits・discarded | マスクのカウンタ（staged・used・discarded） |
+|---|---|---|---|---|---|
+| before_spin | 0・true | 0 | 59 | 116・58・{export: 58} | —（キーなし） |
+| before_wait | 0・true | 0 | 59 | 同上 | — |
+| after_spin | 0・true | 0 | 59 | 同上 | 116・58・{export: 58} |
+| after_wait | 0・true | 0 | 59 | 同上 | 116・58・{export: 58} |
+
+- 4 腕の step ごとの `loss_replay_bits` の列（60 個）の sha256 は一致した（`k/*.lossbits.sha256`。生の jsonl は `k/*.full.jsonl.gz`）。
+
+### 50.5 取り直し・ゲート・制約・手順からの逸脱
+
+- 取り直し・捨てた run は 0 本。事前・事後ゲートの発火は 0 回。先行確認 4 本・plain 25 本（5 round × 5 腕）はすべて成立した。計測前に固定した手順・判定規則・腕・round の順・集計は、測り始めてから変えていない（`after-impl-5309/PROCEDURE.txt` の「実施記録」）。
+- 手順からの逸脱（1）: 手順のコミット（`d7509d892`。ブランチ `docs/5309-after-impl-measure` 上のコミットで、測定の時点で未 push）の前に、駆動と集計の下書きを Mac で 1 round だけ動作確認し（別の区間・owner `claude-5309s`。build はこの区間で済んでいた）、集計の先頭 40 行まで（先行確認と before_spin 5341.7・before_wait 5571.1・after_spin 5108.9 µs の 1 round 分。after_wait・MLX は見ていない）の値を見てからコミットした。依頼の「測る前に値を見ない」からの逸脱で、#5290 に前例がある。見た値で規則・腕・round の順・駆動・集計は変えていない（動作確認時の driver.sh・aggregate_5309.py の sha256 は手順のコミットの版と同じ。`PROCEDURE.txt` の「動作確認の結果」と「実施記録」）。測定ではコミットの版を使い、Mac の sha256 の一致を確かめた。
+- 手順からの逸脱（2）: 測定後の取得の作業中に、ローカルの作業用ディレクトリ（結果の取り出し先）を `rm -rf` で 1 回消した（Mac では使っていない。結果・Mac の作業先には影響しない）。
+- 上の 2 件のほかの手順からの逸脱: なし。作業ディレクトリは `~/work/i5309`。測っている間は Mac に追加の ssh をしていない（駆動の終了を待つ 1 本だけ）。
+- 制約: Apple M4・1 台・1 区間・5 round。本実装前後の差を P3 とマスクに分けていない（切り替えが無い）。trace は取っていないので、効果を GPU 時間・空き時間に分けていない。CPU 時間はプロセス全体で分解能 10 ms。電力・発熱・ほかのプロセスとの競合は測っていない。MLX との比は bias 補正の差を含む。M5・M4 Max・CUDA・CPU・下ろし方 A は測っていない。spin は opt-in のまま（既定にしない決定は変えていない）。
