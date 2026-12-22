@@ -46,11 +46,7 @@ fandhe-ai/
 │   ├── report-clippy-nocache-schedule-result.sh # キャッシュなしフルビルド clippy 定期検証の失敗時 Issue 起票・復旧クローズ
 │   ├── testdata/             # 上記の self-test 用固定 fixture
 │   └── bench/
-│       ├── oss-gemm-compare/ # CPU GEMM OSS 直接比較ハーネス（本体 workspace 外の独立 Cargo パッケージ。matrixmultiply・gemm crate）
-│       ├── gemm_bench_torch_mps_f16.py／gemm_bench_torch_mps_f32.py # PyTorch MPS 参照計測
-│       ├── gemm_bench_torch_cpu_f32.py # PyTorch CPU f32 GEMM 参照計測
-│       ├── gemm_bench_mlx_f32.py # MLX f32 GEMM 計測
-│       └── framework-compare/parity_torch_truth.py # PyTorch GEMM の parity fail 要素を厳密真値と突合する診断専用ツール（`parity_dump_truth.py` 同型。`bench_py.py` と同じ入力・参照・複合判定を再現し c／線形 K・√K 形の救済表を出力。`--self-test` は torch 不在で torch 経路 skip）
+│       └── （内訳は docs/claude-md-details.md）
 ├── .github/workflows/       # CI・ai-review・release・docs-site ほか（一覧は `ls .github/workflows/`、規約は `.claude/rules/ci.md`・`github-actions.md`）
 ├── site/                    # GitHub Pages 公開原稿（`nav.toml` + Markdown。`docs/spec` の内容は含めない）
 ├── .claude/
@@ -117,6 +113,7 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 | `.claude/rules/core-guardrails.md` | 常時ロード。依存禁止リスト・`=x.y.z` 固定と人間承認・ライセンス要件・完全自作コア方針（`deps-policy.md`・`coding-rust.md` から節ごと移した。依存や方針の相談だけでも守る） |
 | `.claude/rules/context-budget.md` | context 予算（CLAUDE.md・`paths:` の無い rules・agents の上限と、書き足すときの原則） |
 | `.claude/rules/specialist-delegation.md` | スペシャリストの専門領域の相談は該当 sub-agent へ委譲する（init-claude-specialist が生成） |
+| `.claude/rules/worktree.md` | worktree を作成・削除・棚卸しする前に必ず読む（`paths:` 付き。置き場は `_/worktrees/`、操作は `manage-worktrees`） |
 
 ### paths 付き rules を作業前に読む（自動ロードされない場面の索引）
 
@@ -134,6 +131,7 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 - **スキル管理**: init-claude・update-claude・contribute-skill・sync-skills-lock・init-claude-specialist
 - **スペシャリスト**（Fandhe-AI/agent-specialist-skills）: engineer-architecture
 - **技術リファレンス**: rust・nvidia-cuda・apple-silicon・amd-rocm・lefthook・editorconfig・commitlint・github-docs・make
+- **運用・原則**: manage-worktrees・dev-principles
 
 ## Specialist Agents
 
@@ -150,6 +148,7 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 - implement-issue は計画のユーザー承認後に実装する
 - スコープ外事項は `out-of-scope-tracking.md` の規約に沿って Issue で追跡する
 - `docs/` の doc 新設・イシュー別追記は**各 doc 本文と `docs/README.md`（索引）へ書き、CLAUDE.md には書かない**。CLAUDE.md は毎セッション自動ロードされるため、イシュー別の履歴を積むとコンテキストを圧迫する（`.claude/rules/` も同様に自動ロードされるので規約以外を置かない）
+- 開発原則: 設計・実装・レビュー・デバッグで判断に迷ったら、`dev-principles` の索引から場面に合う原則を選び、`references/<群>.md` の該当節だけを読む（本書と rules の規約が優先）
 
 ## hooks（settings.json）
 
