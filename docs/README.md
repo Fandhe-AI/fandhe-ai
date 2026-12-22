@@ -820,3 +820,5 @@ docs/
     ├── train-step-resident-parts-design.md # 学習ステップ常駐化（1 同期チェーン #3248）の内部部品の設計決定記録（イシュー #3217・親 #3216）。`BackendOps` へ足す既定 `Unsupported` のデフォルトメソッド（MSE fwd／bwd・ReLU マスク選択・dW のデバイス入力 GEMM・d_input の resident lhs GEMM。推奨シグネチャ・未実装）、公開 API 非接触の根拠、bit 一致の基準、`_tracked` 失敗トークン契約（CrossEntropy 部品は Metal のみトークン登録・CUDA はホスト検証＋NaN 化の多層防御・backward の非有限 `scale` は `InvalidArgument` で拒否。所有者承認 2026-11-24・#4364・#4365）、活性化 fwd／bwd 部品（#4371・#4372。Sigmoid・Tanh・GELU。CPU・CUDA 実装・Metal 未実装）・CUDA dW の明示同期（設計判断 A）を永続ワークスペースで外す方針、「CUDA／Metal は `gemm_fp32_strict_into` 未対応」という古い記述の訂正、所有者確認が要る項目 #4387 で LayerNorm 部品（forward・backward とその `_into`。CPU のみ実装）を部品表に追記。 #4388 で Embedding 部品（forward・`_into`・backward。CPU のみ実装）を追記。
     └── unique-facade-exposure-decision.md # unique（`torch.unique(input, sorted=True)` の values のみ。非微分演算・出力形状が入力値に依存して動的に決まる）の設計判断（`Var::unique` が detached な `Tensor<f32>` を返す案 A の採用理由・facade 新規公開面なしの根拠・3 バックエンド実装記録〈CPU 参照実装・CUDA／Metal ビットニックソート方式・bit 完全一致契約〉・CUDA／Metal 実機は未実測のまま GB10／Mac セッションへ申し送り。イシュー #1734）
 ```
+
+- [`claude-md-details.md`](claude-md-details.md): `CLAUDE.md` から移した詳細（`scripts/bench/` の内訳）
