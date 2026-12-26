@@ -131,7 +131,7 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 - **スキル管理**: init-claude・update-claude・contribute-skill・sync-skills-lock・init-claude-specialist
 - **スペシャリスト**（Fandhe-AI/agent-specialist-skills）: engineer-architecture
 - **技術リファレンス**: rust・nvidia-cuda・apple-silicon・amd-rocm・lefthook・editorconfig・commitlint・github-docs・make
-- **運用・原則**: manage-worktrees・dev-principles
+- **運用・原則**: manage-worktrees・dev-principles・decide-before-ask
 
 ## Specialist Agents
 
@@ -149,6 +149,7 @@ main はコンテキスト消費を抑えるため判断と統合に専念し、
 - スコープ外事項は `out-of-scope-tracking.md` の規約に沿って Issue で追跡する
 - `docs/` の doc 新設・イシュー別追記は**各 doc 本文と `docs/README.md`（索引）へ書き、CLAUDE.md には書かない**。CLAUDE.md は毎セッション自動ロードされるため、イシュー別の履歴を積むとコンテキストを圧迫する（`.claude/rules/` も同様に自動ロードされるので規約以外を置かない）
 - 開発原則: 設計・実装・レビュー・デバッグで判断に迷ったら、`dev-principles` の索引から場面に合う原則を選び、`references/<群>.md` の該当節だけを読む（本書と rules の規約が優先）
+- 確認の前: ユーザーに質問・確認する前に `decide-before-ask` の手順で判定し、判断記録と判断軸で決まるものは決めて報告する（計画承認・安全上の確認・手順や規約が定める確認は省かない）
 
 ## hooks（settings.json）
 
