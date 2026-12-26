@@ -560,6 +560,108 @@ impl<'t> PReluVars<'t> {
     }
 }
 
+// ---------------------------------------------------------------------
+// イシュー #2649: SELU・CELU・Softsign・Hardsigmoid・LogSigmoid
+// ---------------------------------------------------------------------
+
+/// SELU。`crate::activation_scalar_ops::selu` の薄いラッパー（イシュー #2649）。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Selu;
+
+impl Selu {
+    /// `input` に SELU を適用する。[`Silu::forward`] と同じ shape・エラー契約。
+    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
+        crate::activation_scalar_ops::selu(input)
+    }
+
+    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
+    pub(crate) fn op(&self) -> ScalarUnaryOp {
+        ScalarUnaryOp::Selu
+    }
+}
+
+/// CELU（`alpha` を保持）。`crate::activation_scalar_ops::celu` の薄い
+/// ラッパー（イシュー #2649）。
+#[derive(Debug, Clone, Copy)]
+pub struct Celu {
+    alpha: f32,
+}
+
+impl Celu {
+    /// `alpha` を指定して構築する。`alpha == 0`・非有限は
+    /// `AutodiffError::InvalidArgument`（負は PyTorch と同じく受理）。
+    pub fn new(alpha: f32) -> Result<Self, AutodiffError> {
+        crate::activation_scalar_ops::validate_celu_alpha(alpha, "Celu::new")?;
+        Ok(Self { alpha })
+    }
+
+    /// `input` に CELU を適用する。[`Silu::forward`] と同じ shape・エラー契約。
+    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
+        crate::activation_scalar_ops::celu(input, self.alpha)
+    }
+
+    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
+    pub(crate) fn op(&self) -> ScalarUnaryOp {
+        ScalarUnaryOp::Celu { alpha: self.alpha }
+    }
+}
+
+impl Default for Celu {
+    /// PyTorch `torch.nn.CELU` の既定 `alpha=1.0`。検査を通る既知定数のため
+    /// 本番経路 `expect` 禁止規約に従いフィールドを直接構築する。
+    fn default() -> Self {
+        Self { alpha: 1.0 }
+    }
+}
+
+/// Softsign。`crate::activation_scalar_ops::softsign` の薄いラッパー（イシュー #2649）。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Softsign;
+
+impl Softsign {
+    /// `input` に Softsign を適用する。[`Silu::forward`] と同じ契約。
+    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
+        crate::activation_scalar_ops::softsign(input)
+    }
+
+    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
+    pub(crate) fn op(&self) -> ScalarUnaryOp {
+        ScalarUnaryOp::Softsign
+    }
+}
+
+/// Hardsigmoid。`crate::activation_scalar_ops::hardsigmoid` の薄いラッパー（イシュー #2649）。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Hardsigmoid;
+
+impl Hardsigmoid {
+    /// `input` に Hardsigmoid を適用する。[`Silu::forward`] と同じ契約。
+    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
+        crate::activation_scalar_ops::hardsigmoid(input)
+    }
+
+    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
+    pub(crate) fn op(&self) -> ScalarUnaryOp {
+        ScalarUnaryOp::Hardsigmoid
+    }
+}
+
+/// LogSigmoid。`crate::activation_scalar_ops::log_sigmoid` の薄いラッパー（イシュー #2649）。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LogSigmoid;
+
+impl LogSigmoid {
+    /// `input` に LogSigmoid を適用する。[`Silu::forward`] と同じ契約。
+    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
+        crate::activation_scalar_ops::log_sigmoid(input)
+    }
+
+    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
+    pub(crate) fn op(&self) -> ScalarUnaryOp {
+        ScalarUnaryOp::LogSigmoid
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! `nn::activation` 各構造体の `forward` が、対応する `Var` メソッド
@@ -862,107 +964,5 @@ mod tests {
     #[test]
     fn elu_default_matches_pytorch_alpha() {
         assert_eq!(Elu::default().alpha, 1.0);
-    }
-}
-
-// ---------------------------------------------------------------------
-// イシュー #2649: SELU・CELU・Softsign・Hardsigmoid・LogSigmoid
-// ---------------------------------------------------------------------
-
-/// SELU。`crate::activation_scalar_ops::selu` の薄いラッパー（イシュー #2649）。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Selu;
-
-impl Selu {
-    /// `input` に SELU を適用する。[`Silu::forward`] と同じ shape・エラー契約。
-    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
-        crate::activation_scalar_ops::selu(input)
-    }
-
-    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
-    pub(crate) fn op(&self) -> ScalarUnaryOp {
-        ScalarUnaryOp::Selu
-    }
-}
-
-/// CELU（`alpha` を保持）。`crate::activation_scalar_ops::celu` の薄い
-/// ラッパー（イシュー #2649）。
-#[derive(Debug, Clone, Copy)]
-pub struct Celu {
-    alpha: f32,
-}
-
-impl Celu {
-    /// `alpha` を指定して構築する。`alpha == 0`・非有限は
-    /// `AutodiffError::InvalidArgument`（負は PyTorch と同じく受理）。
-    pub fn new(alpha: f32) -> Result<Self, AutodiffError> {
-        crate::activation_scalar_ops::validate_celu_alpha(alpha, "Celu::new")?;
-        Ok(Self { alpha })
-    }
-
-    /// `input` に CELU を適用する。[`Silu::forward`] と同じ shape・エラー契約。
-    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
-        crate::activation_scalar_ops::celu(input, self.alpha)
-    }
-
-    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
-    pub(crate) fn op(&self) -> ScalarUnaryOp {
-        ScalarUnaryOp::Celu { alpha: self.alpha }
-    }
-}
-
-impl Default for Celu {
-    /// PyTorch `torch.nn.CELU` の既定 `alpha=1.0`。検査を通る既知定数のため
-    /// 本番経路 `expect` 禁止規約に従いフィールドを直接構築する。
-    fn default() -> Self {
-        Self { alpha: 1.0 }
-    }
-}
-
-/// Softsign。`crate::activation_scalar_ops::softsign` の薄いラッパー（イシュー #2649）。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Softsign;
-
-impl Softsign {
-    /// `input` に Softsign を適用する。[`Silu::forward`] と同じ契約。
-    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
-        crate::activation_scalar_ops::softsign(input)
-    }
-
-    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
-    pub(crate) fn op(&self) -> ScalarUnaryOp {
-        ScalarUnaryOp::Softsign
-    }
-}
-
-/// Hardsigmoid。`crate::activation_scalar_ops::hardsigmoid` の薄いラッパー（イシュー #2649）。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Hardsigmoid;
-
-impl Hardsigmoid {
-    /// `input` に Hardsigmoid を適用する。[`Silu::forward`] と同じ契約。
-    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
-        crate::activation_scalar_ops::hardsigmoid(input)
-    }
-
-    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
-    pub(crate) fn op(&self) -> ScalarUnaryOp {
-        ScalarUnaryOp::Hardsigmoid
-    }
-}
-
-/// LogSigmoid。`crate::activation_scalar_ops::log_sigmoid` の薄いラッパー（イシュー #2649）。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LogSigmoid;
-
-impl LogSigmoid {
-    /// `input` に LogSigmoid を適用する。[`Silu::forward`] と同じ契約。
-    pub fn forward<'t>(&self, input: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
-        crate::activation_scalar_ops::log_sigmoid(input)
-    }
-
-    /// [`Silu::op`] と同じ理由のクレート内アクセサ。
-    pub(crate) fn op(&self) -> ScalarUnaryOp {
-        ScalarUnaryOp::LogSigmoid
     }
 }
