@@ -199,20 +199,6 @@ fn use_owned_download(numel: usize) -> bool {
     numel > RESIDENT_COPY_DOWNLOAD_MAX_BYTES / std::mem::size_of::<f32>()
 }
 
-#[cfg(test)]
-mod size_branch_tests {
-    use super::use_owned_download;
-
-    #[test]
-    fn threshold_boundary_is_inclusive_copy() {
-        assert!(!use_owned_download(0));
-        assert!(!use_owned_download(256 * 256)); // N=256 正方 = 262144 B は copy
-        assert!(use_owned_download(256 * 256 + 1));
-        assert!(use_owned_download(512 * 512)); // N=512 は owned
-        assert!(use_owned_download(usize::MAX));
-    }
-}
-
 /// 学習ステップのチェーン（`DeviceParamStore::train_step_device_chain`）が積んだ loss への
 /// 不透明なハンドル（イシュー #3251。決定記録 `docs/compat-resident-train-step-decision.md`
 /// §4 の P6 `ResidentLoss` の autodiff 内部側）。
@@ -243,5 +229,19 @@ impl TrainStepLoss {
 
     pub(super) fn generation(&self) -> u64 {
         self.generation
+    }
+}
+
+#[cfg(test)]
+mod size_branch_tests {
+    use super::use_owned_download;
+
+    #[test]
+    fn threshold_boundary_is_inclusive_copy() {
+        assert!(!use_owned_download(0));
+        assert!(!use_owned_download(256 * 256)); // N=256 正方 = 262144 B は copy
+        assert!(use_owned_download(256 * 256 + 1));
+        assert!(use_owned_download(512 * 512)); // N=512 は owned
+        assert!(use_owned_download(usize::MAX));
     }
 }

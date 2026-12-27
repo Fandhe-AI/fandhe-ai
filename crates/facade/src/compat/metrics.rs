@@ -286,9 +286,9 @@ impl ConfusionAccumulator {
             }
         }
         let classes = c.max(1) as f64;
-        let precision = need_precision.then(|| (precision_sum / classes) as f32);
-        let recall = need_recall.then(|| (recall_sum / classes) as f32);
-        let f1 = need_f1.then(|| (f1_sum / classes) as f32);
+        let precision = need_precision.then_some((precision_sum / classes) as f32);
+        let recall = need_recall.then_some((recall_sum / classes) as f32);
+        let f1 = need_f1.then_some((f1_sum / classes) as f32);
 
         let confusion_matrix = want(Metrics::ConfusionMatrix).then(|| self.counts.clone());
 
