@@ -7151,8 +7151,19 @@ impl BackendOps for MetalBackendOps {
         Tensor::new(out, &out_shape).map_err(BackendError::ShapeMismatch)
     }
 
+    /// `BackendOps::embedding_forward` の Metal 実装。入力も出力もホストにある純粋な行コピーなので、
+    /// GPU の gather（転送と完了待ち）を通さずホストで写す。結果は `gather` と bit 一致。
+    fn embedding_forward(
+        &self,
+        weight: &Tensor<f32>,
+        ids: &Tensor<i32>,
+    ) -> Result<Tensor<f32>, BackendError> {
+        crate::embedding_device_model::embedding_forward_host(weight, ids)
+    }
+
     /// `BackendOps::embedding_backward` の Metal 実装（#4838）。
-    /// 区間（CSR）をホストで作り、id ごとの区間だけを走査するカーネルで重み勾配 `[V, D]` を返す。
+    /// 区間（CSR）をホストで作り、重み勾配 `[V, D]` を返す。`N * D` が `HOST_MAX_ELEMS` 以下なら
+    /// GPU の完了待ちを省いてホストで足し、超えればカーネルを使う（どちらも CPU 本体と bit 一致）。
     /// 検査は `plan_embedding_backward_csr` が確保・起動より前に行う（`Unsupported` は汎用経路へ落とされる）。
     fn embedding_backward(
         &self,
@@ -7161,7 +7172,9 @@ impl BackendOps for MetalBackendOps {
         num_embeddings: usize,
         padding_idx: Option<usize>,
     ) -> Result<Tensor<f32>, BackendError> {
-        use crate::embedding_backward_csr_model::{CsrPlan, plan_embedding_backward_csr};
+        use crate::embedding_backward_csr_model::{
+            CsrPlan, HOST_MAX_ELEMS, backward_csr_host, plan_embedding_backward_csr,
+        };
         let idx = index.host_slice();
         let plan = plan_embedding_backward_csr(
             index.shape(),
@@ -7172,6 +7185,10 @@ impl BackendOps for MetalBackendOps {
         )?;
         let (out, dim) = match plan {
             CsrPlan::Zeros { vocab, dim } => (vec![0.0f32; vocab * dim], dim),
+            CsrPlan::Launch(launch) if upstream.numel() <= HOST_MAX_ELEMS => (
+                backward_csr_host(&launch, &upstream.host_slice()),
+                launch.dim,
+            ),
             CsrPlan::Launch(launch) => {
                 let g = upstream.host_slice();
                 let ctx = context_cache::cached_context().map_err(map_metal_error)?;
