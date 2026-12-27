@@ -1,4 +1,4 @@
-//! #4838: `BackendOps::embedding_backward` の Metal 実装（CSR カーネル）と CPU 本体の bit 一致検証。
+//! #4838: `BackendOps::embedding_backward` の Metal 実装（小さければホスト計算、超えれば CSR カーネル）と CPU 本体の bit 一致検証。
 //!
 //! macOS 実機でのみコンパイル・実行する（`#[ignore]`）。NaN のみクラス一致
 //! （`soft_f64::f32_bits_match`）。tolerance・判定は変更しない。
@@ -12,8 +12,10 @@
 use bench_harness::rng::Xorshift64Star;
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_backend_metal::MetalBackendOps;
+use fandhe_ai_backend_metal::embedding_backward_csr_model::HOST_MAX_ELEMS;
 use fandhe_ai_backend_metal::soft_f64::f32_bits_match;
 use fandhe_ai_tensor_core::device::BackendError;
+use fandhe_ai_tensor_core::diag_timer::{self, DiagKind};
 use fandhe_ai_tensor_core::{BackendOps, Tensor};
 
 fn expand(ids: &[i32], dim: usize) -> Tensor<i32> {
@@ -24,7 +26,23 @@ fn expand(ids: &[i32], dim: usize) -> Tensor<i32> {
     Tensor::new(v, &[ids.len(), dim]).unwrap()
 }
 
+/// 元の大きさ（ホスト計算）と、ゼロ勾配の行を足して `HOST_MAX_ELEMS` を超えさせた大きさ（カーネル）の両方で比べる。
 fn assert_parity(ids: &[i32], dim: usize, g: Vec<f32>, vocab: usize, pad: Option<usize>) {
+    assert_same_as_cpu(ids, dim, g.clone(), vocab, pad);
+    if dim == 0 {
+        return;
+    }
+    // 足す行は新しい id に散らす（1 行に集めるとカーネルの逐次加算が長くなる）。
+    const EXTRA_VOCAB: usize = 4096;
+    let extra = HOST_MAX_ELEMS / dim + 1;
+    let mut big_ids = ids.to_vec();
+    big_ids.extend((0..extra).map(|i| (vocab + i % EXTRA_VOCAB) as i32));
+    let mut big_g = g;
+    big_g.resize(big_ids.len() * dim, 0.0);
+    assert_same_as_cpu(&big_ids, dim, big_g, vocab + EXTRA_VOCAB, pad);
+}
+
+fn assert_same_as_cpu(ids: &[i32], dim: usize, g: Vec<f32>, vocab: usize, pad: Option<usize>) {
     let idx = expand(ids, dim);
     let gt = Tensor::new(g, &[ids.len(), dim]).unwrap();
     let cpu = CpuBackendOps::new()
@@ -214,4 +232,32 @@ fn exact_sum_switch_sequences_match_cpu() {
     }
     assert_parity(&ids, dim, g.clone(), 5, None);
     assert_parity(&ids, dim, g, 5, Some(4));
+}
+
+/// C3 の大きさの embedding の順・逆が、GPU の完了待ちを 1 回も起こさない。上限を超えた逆伝播は GPU で待つ。
+#[test]
+#[ignore = "Apple Silicon 実機（Metal）が必要"]
+fn small_embedding_does_not_wait_for_gpu() {
+    let _guard = diag_timer::override_for_scope(true);
+    let ops = MetalBackendOps::new();
+    let waits = |f: &dyn Fn()| {
+        let before = diag_timer::snapshot();
+        f();
+        diag_timer::snapshot().delta_since(&before).count[DiagKind::DeviceWait as usize]
+    };
+    let (vocab, dim) = (6000usize, 64usize);
+    let w = Tensor::new(Xorshift64Star::new(4).fill_vec(vocab * dim), &[vocab, dim]).unwrap();
+    let ids = ids_mod(64 * 135, vocab, 7919);
+    let ids_t = Tensor::new(ids.clone(), &[ids.len()]).unwrap();
+    assert_eq!(
+        waits(&|| drop(ops.embedding_forward(&w, &ids_t).unwrap())),
+        0
+    );
+    let backward = |ids: &[i32]| {
+        let g = Tensor::new(vec![0.5f32; ids.len() * dim], &[ids.len(), dim]).unwrap();
+        let idx = expand(ids, dim);
+        waits(&|| drop(ops.embedding_backward(&idx, &g, vocab, Some(0)).unwrap()))
+    };
+    assert_eq!(backward(&ids), 0);
+    assert!(backward(&ids_mod(HOST_MAX_ELEMS / dim + 1, vocab, 7919)) > 0);
 }

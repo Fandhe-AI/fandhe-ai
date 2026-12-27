@@ -4353,7 +4353,7 @@ pub trait BackendOps {
     /// - rank 違い・要素数の overflow・範囲外 id は書き込み前に検査し、`Unsupported` 以外で返す（REQ-8）。
     ///
     /// # 既定実装
-    /// [`BackendError::Unsupported`]（A08）。CPU だけが実装し、呼び出し側は汎用 gather へ落とす。
+    /// [`BackendError::Unsupported`]（A08）。CPU・Metal が実装し、呼び出し側は汎用 gather へ落とす。
     fn embedding_forward(
         &self,
         _weight: &Tensor<f32>,

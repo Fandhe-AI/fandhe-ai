@@ -19,9 +19,10 @@
 //! `status = 1` を立てる（同期完了時に `token` へ `InvalidArgument` が登録されチェーンは poison する）。
 
 use fandhe_ai_tensor_core::device::BackendError;
-use fandhe_ai_tensor_core::{DeviceMatrixLayout, EmbeddingGradTarget, ShapeError};
+use fandhe_ai_tensor_core::{DeviceMatrixLayout, EmbeddingGradTarget, ShapeError, Tensor};
 
 use crate::conv_forward_model::ViewSpec;
+use crate::gather_scatter_model::validate_index_range;
 use crate::soft_f64;
 
 /// 各寸法・offset・要素数の上限（`thread_position_in_grid` が `uint` のため `i32::MAX` に揃える。
@@ -423,6 +424,38 @@ pub fn backward_rowscan_model(
         }
     }
     (out, status)
+}
+
+/// tape の Embedding 順伝播のホスト本体。1 次元 `ids` の順に `weight` の行を `[N, D]` へ写す。
+/// 検査（rank・要素数の overflow・id の範囲）は確保より前に行い、エラー型は CPU 本体に揃える（REQ-8）。
+pub fn embedding_forward_host(
+    weight: &Tensor<f32>,
+    ids: &Tensor<i32>,
+) -> Result<Tensor<f32>, BackendError> {
+    let rank = |expected, actual| {
+        BackendError::ShapeMismatch(ShapeError::RankMismatch { expected, actual })
+    };
+    let &[vocab, dim] = weight.shape() else {
+        return Err(rank(2, weight.shape().len()));
+    };
+    let &[n] = ids.shape() else {
+        return Err(rank(1, ids.shape().len()));
+    };
+    let numel = n
+        .checked_mul(dim)
+        .filter(|&x| x <= isize::MAX as usize / std::mem::size_of::<f32>())
+        .ok_or(BackendError::ShapeMismatch(
+            ShapeError::ElementCountOverflow,
+        ))?;
+    let ids = ids.host_slice();
+    validate_index_range(&ids, 0, vocab).map_err(BackendError::ShapeMismatch)?;
+    let w = weight.host_slice();
+    let mut out = Vec::with_capacity(numel);
+    for &id in ids.iter() {
+        let start = id as usize * dim;
+        out.extend_from_slice(&w[start..start + dim]);
+    }
+    Tensor::new(out, &[n, dim]).map_err(BackendError::ShapeMismatch)
 }
 
 #[cfg(test)]
@@ -1067,6 +1100,45 @@ mod tests {
                 assert!(gs);
                 assert_same(&got, &want, &format!("shrunk tr={transposed} {ends:?}"));
             }
+        }
+    }
+
+    /// ホストの順伝播が CPU 本体と bit 一致し（NaN の payload・符号付きゼロも）、異常系のエラー型も揃う。
+    #[test]
+    fn forward_host_matches_cpu_bits_and_error_classes() {
+        let bits =
+            |t: &Tensor<f32>| -> Vec<u32> { t.host_slice().iter().map(|v| v.to_bits()).collect() };
+        let mut w: Vec<f32> = (0..15).map(|i| i as f32 * 0.37 - 2.0).collect();
+        w[0] = -0.0;
+        w[4] = f32::from_bits(0x7fc0_1234);
+        w[7] = f32::NEG_INFINITY;
+        // 連続でない重み（転置 view）も含める。
+        let dense = Tensor::new(w, &[5, 3]).unwrap();
+        let view = dense.transpose(0, 1).unwrap();
+        for (weight, ids) in [
+            (&dense, vec![4, 0, 0, 2]),
+            (&dense, vec![]),
+            (&view, vec![2, 1, 2]),
+        ] {
+            let ids = Tensor::new(ids.clone(), &[ids.len()]).unwrap();
+            let got = embedding_forward_host(weight, &ids).unwrap();
+            let want = CpuBackendOps.embedding_forward(weight, &ids).unwrap();
+            assert_eq!(got.shape(), want.shape());
+            assert_eq!(bits(&got), bits(&want));
+        }
+        let ids = |v: Vec<i32>, shape: &[usize]| Tensor::new(v, shape).unwrap();
+        for (weight, bad) in [
+            (&dense, ids(vec![5], &[1])),
+            (&dense, ids(vec![-1], &[1])),
+            (&dense, ids(vec![0, 1], &[1, 2])),
+            (
+                &Tensor::new(vec![0.0f32; 3], &[3]).unwrap(),
+                ids(vec![0], &[1]),
+            ),
+        ] {
+            let got = embedding_forward_host(weight, &bad).unwrap_err();
+            let want = CpuBackendOps.embedding_forward(weight, &bad).unwrap_err();
+            assert_eq!(format!("{got:?}"), format!("{want:?}"));
         }
     }
 }

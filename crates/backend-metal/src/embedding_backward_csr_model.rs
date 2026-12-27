@@ -144,6 +144,35 @@ pub fn plan_embedding_backward_csr(
     }))
 }
 
+/// ホストで計算する `n * dim` の上限。これ以下は GPU の起動と完了待ちの方が高くつく。
+pub const HOST_MAX_ELEMS: usize = 1 << 21;
+
+/// 重み勾配 `[vocab, dim]` のホスト計算。行ごとに `perm` の順で `f64` へ加え、最後に 1 回 `f32` へ丸める。
+///
+/// - 前提: `plan` は検査済みで、`g` は `[n, dim]` の行優先。
+/// - 数値: カーネル・CPU 本体と bit 一致（NaN はクラス一致）。`padding_idx` の行は `+0.0`。
+pub fn backward_csr_host(plan: &CsrLaunch, g: &[f32]) -> Vec<f32> {
+    let dim = plan.dim;
+    let mut out = vec![0.0f32; plan.vocab * dim];
+    let mut acc = vec![0.0f64; dim];
+    for (r, row) in out.chunks_exact_mut(dim).enumerate() {
+        if plan.padding_idx == Some(r) {
+            continue;
+        }
+        acc.fill(0.0);
+        for &i in &plan.perm[plan.offsets[r] as usize..plan.offsets[r + 1] as usize] {
+            let i = i as usize;
+            for (a, &v) in acc.iter_mut().zip(&g[i * dim..(i + 1) * dim]) {
+                *a += f64::from(v);
+            }
+        }
+        for (o, &a) in row.iter_mut().zip(&acc) {
+            *o = a as f32;
+        }
+    }
+    out
+}
+
 /// `embedding_bwd_csr_f32` の逐語ホストモデル（検査済みプランを前提に終端検査を省く）。
 /// `g` は `[n, dim]` の行優先。
 pub fn backward_csr_model(plan: &CsrLaunch, g: &[f32]) -> Vec<f32> {
@@ -184,7 +213,17 @@ mod tests {
         let plan = plan_embedding_backward_csr(&[n, dim], &idx, &[n, dim], vocab, pad).unwrap();
         let got = match &plan {
             CsrPlan::Zeros { vocab, dim } => vec![0.0; vocab * dim],
-            CsrPlan::Launch(l) => backward_csr_model(l, &g),
+            CsrPlan::Launch(l) => {
+                let host = backward_csr_host(l, &g);
+                let model = backward_csr_model(l, &g);
+                assert!(
+                    host.iter()
+                        .zip(&model)
+                        .all(|(a, b)| soft_f64::f32_bits_match(*a, *b)),
+                    "ホスト計算とカーネルのモデルが不一致"
+                );
+                host
+            }
         };
         let it = Tensor::new(idx, &[n, dim]).unwrap();
         let gt = Tensor::new(g, &[n, dim]).unwrap();
