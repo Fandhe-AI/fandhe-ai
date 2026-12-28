@@ -620,7 +620,10 @@ impl Tape {
                 }
             }
             let mut convs = conv2d_backward_resident_finish_many(self.ops(), convs)?.into_iter();
-            let mut fused = conv_pool_backward_defer::finish_many(self.ops(), fused)?.into_iter();
+            let mut fused = conv_pool_backward_defer::finish_many(self.ops(), fused, |id| {
+                grads[id.0].is_none()
+            })?
+            .into_iter();
             {
                 let nodes = self.nodes.borrow();
                 sink.end_vjp_extra(&nodes[first].op, m);

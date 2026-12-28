@@ -14,7 +14,7 @@ use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolForward, ConvPoolGrads, ConvP
 use fandhe_ai_tensor_core::replay_parts::ConvPoolBackwardDeviceArgs;
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, Device, DeviceBuffer, DeviceBufferView,
-    DispatchFailureCell, MemoryOps, Tensor,
+    DeviceMatrixLayout, DispatchFailureCell, MemoryOps, Tensor,
 };
 
 fn fill(seed: u64, n: usize) -> Vec<f32> {
@@ -185,6 +185,17 @@ impl BackendOps for Gated {
     ) -> Result<(), BackendError> {
         self.inner
             .conv1d_relu_add_max_backward_tracked(args, grad, dx, token)
+    }
+    fn residual_merge_add_device_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        a_layout: DeviceMatrixLayout,
+        b: DeviceBufferView<'_>,
+        b_layout: DeviceMatrixLayout,
+        token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.inner
+            .residual_merge_add_device_tracked(a, a_layout, b, b_layout, token)
     }
     fn conv2d_backward_weight_device_tracked(
         &self,
@@ -481,11 +492,11 @@ fn run_fused(device: Device, shape: Fused, defer: bool) -> (usize, usize, usize,
 
 #[test]
 fn fused_backwards_share_one_wait() {
-    // (形, `download_many` の回数, バッファ数)。
+    // (形, `download_many` の回数, バッファ数)。dX は合流済みの 1 本だけを読み戻す。
     for (shape, calls, buffers) in [
-        (Fused::Three, 1, 6),
+        (Fused::Three, 1, 4),
         (Fused::WeightOnly, 1, 3),
-        (Fused::Shared, 1, 6),
+        (Fused::Shared, 1, 4),
     ] {
         let (_, _, submits_off, want) = run_fused(spoof(), shape, false);
         let _ = __conv_pool_fused_stats_take();

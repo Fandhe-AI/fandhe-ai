@@ -9,7 +9,9 @@ use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolNeed;
 use fandhe_ai_tensor_core::replay_parts::ConvPoolBackwardDeviceArgs;
 use fandhe_ai_tensor_core::replay_ref::dx_hits_from_arg;
-use fandhe_ai_tensor_core::{BackendError, BackendOps, DispatchFailureCell, ShapeError, Tensor};
+use fandhe_ai_tensor_core::{
+    BackendError, BackendOps, DeviceMatrixLayout, DispatchFailureCell, ShapeError, Tensor,
+};
 
 use crate::error::AutodiffError;
 use crate::grad::ConvTargets;
@@ -152,13 +154,55 @@ pub(crate) fn begin(
     }))
 }
 
+/// 同じ入力への dX を GPU 上で作成順に足し、先頭の 1 本へ集める（読み戻しとホスト加算を減らす）。
+///
+/// - 行き先が空（`fresh`）で、全件が同じ入力のときだけ。それ以外と未対応では何も変えない。
+/// - `Conv2d` の入力は 4 次元なので、3 次元のこの入力へ直接は寄与せず、足し算の順は変わらない。
+/// - 戻り値: 積んだ加算が読む途中の buffer。完了待ちまで呼び出し側が保持する。
+fn merge_dx(
+    ops: &dyn BackendOps,
+    pendings: &mut [FusedBackwardPending],
+    fresh: impl Fn(NodeId) -> bool,
+) -> Result<Vec<DeviceBuffer<f32>>, AutodiffError> {
+    let Some((first, rest)) = pendings.split_first_mut() else {
+        return Ok(Vec::new());
+    };
+    let x = first.targets.input;
+    let only_dx = |p: &FusedBackwardPending| p.targets.input == x && p.targets.weight != x;
+    if first.dx.is_none() || !fresh(x) || !only_dx(first) || !rest.iter().all(only_dx) {
+        return Ok(Vec::new());
+    }
+    let shape = [first.x_shape[0] * first.x_shape[1], first.x_shape[2]];
+    let mut sums: Vec<DeviceBuffer<f32>> = Vec::with_capacity(rest.len());
+    for p in rest.iter() {
+        let (Some(acc), Some(dx)) = (sums.last().or(first.dx.as_ref()), &p.dx) else {
+            return Ok(sums);
+        };
+        let row = DeviceMatrixLayout::RowMajor;
+        let a = DeviceBufferView::new(acc, 0, &shape).map_err(AutodiffError::Backend)?;
+        let b = DeviceBufferView::new(dx, 0, &shape).map_err(AutodiffError::Backend)?;
+        match ops.residual_merge_add_device_tracked(a, row, b, row, &first.token) {
+            Ok(sum) => sums.push(sum),
+            Err(BackendError::Unsupported(_)) => return Ok(sums),
+            Err(e) => return Err(AutodiffError::Backend(e)),
+        }
+    }
+    if let Some(sum) = sums.pop() {
+        sums.extend(first.dx.replace(sum));
+        sums.extend(rest.iter_mut().filter_map(|p| p.dx.take()));
+    }
+    Ok(sums)
+}
+
 /// 全件を完了待ち 1 回（`download_many` 1 回）で読み戻し、件ごとの寄与を入力順に返す。
 ///
-/// - 寄与は dX → dW → db の順で、勾配を要するものだけ。
+/// - 寄与は dX → dW → db の順で、勾配を要するものだけ。合流できた dX は先頭の件にだけ載る。
+/// - `fresh`: ノードの勾配がまだ空か。
 /// - 失敗はホストへ落とさず `Err`。
 pub(crate) fn finish_many(
     ops: &dyn BackendOps,
-    pendings: Vec<FusedBackwardPending>,
+    mut pendings: Vec<FusedBackwardPending>,
+    fresh: impl Fn(NodeId) -> bool,
 ) -> Result<Vec<Contributions>, AutodiffError> {
     if pendings.is_empty() {
         return Ok(Vec::new());
@@ -167,6 +211,7 @@ pub(crate) fn finish_many(
     let mem = ops
         .memory_ops()
         .ok_or_else(|| broken("memory_ops unavailable at finish"))?;
+    let _in_flight = merge_dx(ops, &mut pendings, fresh)?;
     let bufs: Vec<_> = pendings
         .iter()
         .flat_map(|p| std::iter::once(&p.grad).chain(&p.dx))
