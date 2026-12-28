@@ -239,33 +239,43 @@ fn finish(
     if host.len() != bufs.len() {
         return Err(contract_err("conv_pool deferred: missing readback".into()));
     }
-    for ((i, _), [pooled, arg]) in group.iter().zip(host.as_chunks::<2>().0) {
-        let bits = arg.host_slice();
-        let index = bits.iter().map(|v| v.to_bits() as i32).collect();
-        let arg = Tensor::new(index, arg.shape()).map_err(AutodiffError::Shape)?;
-        let fwd = ConvPoolForward {
-            pooled: pooled.clone(),
-            arg,
-            dense_bwd: false,
-        };
-        store(nodes, NodeId(*i), fwd)?;
+    // 組の 1 本でも契約に反したら全本を失敗にするため、全本の検査が済んでから書く。
+    let accepted = group
+        .iter()
+        .zip(host.as_chunks::<2>().0)
+        .map(|((i, _), [pooled, arg])| accept(nodes, NodeId(*i), pooled, arg))
+        .collect::<Result<Vec<_>, _>>()?;
+    for ((i, _), (pooled, aux)) in group.iter().zip(accepted) {
+        let node = &nodes[*i];
+        if let Op::Conv1dReluAddMax { fwd, .. } = &node.op {
+            let _ = fwd.aux.set(aux);
+            let _ = node.value.set(pooled);
+        }
     }
     Ok(())
 }
 
-/// 契約を検査してからノードへ確定する。
-fn store(nodes: &[TapeNode], id: NodeId, fwd: ConvPoolForward) -> Result<(), AutodiffError> {
+/// 読み戻した 1 本の契約を検査する。ノードへは書かない。
+fn accept(
+    nodes: &[TapeNode],
+    id: NodeId,
+    pooled: &Tensor<f32>,
+    arg: &Tensor<f32>,
+) -> Result<(Tensor<f32>, ForwardAux), AutodiffError> {
     let node = &nodes[id.0];
-    let Op::Conv1dReluAddMax {
-        mask, fwd: state, ..
-    } = &node.op
-    else {
-        return Ok(());
+    let Op::Conv1dReluAddMax { mask, .. } = &node.op else {
+        return Err(contract_err(
+            "conv_pool deferred: 融合ノードではない".into(),
+        ));
+    };
+    let bits = arg.host_slice();
+    let index = bits.iter().map(|v| v.to_bits() as i32).collect();
+    let fwd = ConvPoolForward {
+        pooled: pooled.clone(),
+        arg: Tensor::new(index, arg.shape()).map_err(AutodiffError::Shape)?,
+        dense_bwd: false,
     };
     // mask は `[N, 1 か O, T_out]`（入口の precheck が保証）。
     let t_out = nodes[mask.0].shape.last().copied().unwrap_or(0);
-    let (pooled, aux) = accept_forward(fwd, &node.shape, t_out)?;
-    let _ = state.aux.set(aux);
-    let _ = node.value.set(pooled);
-    Ok(())
+    accept_forward(fwd, &node.shape, t_out)
 }

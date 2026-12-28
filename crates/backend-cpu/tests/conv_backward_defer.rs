@@ -52,6 +52,8 @@ enum Forward {
     Ok,
     /// 幅 5 の 1 本が GPU 上で失敗する（積むのは成功し、token にだけ残る）。
     FailsLater,
+    /// 幅 5 の 1 本が、範囲外の位置を成功として返す（backend の契約違反）。
+    BreaksContract,
 }
 
 struct Counters {
@@ -171,8 +173,14 @@ impl BackendOps for Gated {
         if self.forward == Forward::FailsLater && args.w.shape()[2] == 5 {
             token.set(BackendError::KernelLaunchFailed("gpu fault".into()));
         }
+        let broken = self.forward == Forward::BreaksContract && args.w.shape()[2] == 5;
         self.inner
-            .conv1d_relu_add_max_forward_tracked(args, pooled, arg, token)
+            .conv1d_relu_add_max_forward_tracked(args, pooled, arg, token)?;
+        if broken {
+            let out_of_range = Tensor::from_shape_fill(arg.shape(), |_| f32::from_bits(1 << 20));
+            *arg = self.inner.upload(&out_of_range.unwrap())?;
+        }
+        Ok(())
     }
     fn supports_conv1d_relu_add_max_forward(
         &self,
@@ -694,4 +702,25 @@ fn forward_failure_surfaces_from_backward() {
         ),
         "{err:?}"
     );
+}
+
+/// 組の途中の 1 本が契約違反の結果を返したら、先に検査が通った 1 本目も値を確定させない。
+#[test]
+fn contract_violation_in_one_forward_fails_the_whole_group() {
+    let (tape, _) = forward_tape(Forward::BreaksContract);
+    let x = embedding(&tape).transpose(1, 2).unwrap();
+    let ys = three_forwards(&tape, &x, &mut vec![]);
+    assert_ne!(KS[0], 5, "契約違反は 2 本目以降");
+    let err = ys[1].sum(None).err().unwrap();
+    assert!(
+        matches!(
+            &err,
+            AutodiffError::Backend(BackendError::KernelLaunchFailed(_))
+        ),
+        "{err:?}"
+    );
+    for y in &ys {
+        assert!(y.to_tensor().host_slice().iter().all(|v| v.is_nan()));
+        assert!(y.sum(None).is_err());
+    }
 }
