@@ -18,11 +18,13 @@
 //! 「学習経路はスコープ外のまま FP32」契約に反するため区別する。`eval::matmul` は
 //! `NaiveOps`／`TestOps`（compat・テスト経路）に限り使われる。
 
+use fandhe_ai_tensor_core::buffer::DeviceBufferView;
 use fandhe_ai_tensor_core::fft;
 use fandhe_ai_tensor_core::{
-    Activation, BackendError, BackendOps, BatchNormTrainOutput, BceKind, CastElement, HuberKind,
-    KlDivTarget, Pool2dParams, ScalarBinaryOp, ScalarUnaryOp, ScatterReduce, ShapeError, Tensor,
-    UniqueExtOutput, VectorNormOrd, adaptive_window, batch_norm_layout, row_norm_layout,
+    Activation, BackendError, BackendOps, BatchNormTrainOutput, BceKind, CastElement,
+    DeviceMatrixLayout, DispatchFailureCell, HuberKind, KlDivTarget, Pool2dParams, ScalarBinaryOp,
+    ScalarUnaryOp, ScatterReduce, ShapeError, Tensor, UniqueExtOutput, VectorNormOrd,
+    adaptive_window, batch_norm_layout, row_norm_layout,
 };
 
 use crate::error::AutodiffError;
@@ -6739,6 +6741,9 @@ fn matmul_vjp(
     g: &Tensor<f32>,
 ) -> Result<(Tensor<f32>, Tensor<f32>), AutodiffError> {
     if a.shape().len() == 2 && b.shape().len() == 2 {
+        if let Some(grads) = matmul_vjp_one_wait(ops, a, b, g).map_err(AutodiffError::Backend)? {
+            return Ok(grads);
+        }
         let b_t = transpose2d(b);
         let a_t = transpose2d(a);
         let da = ops
@@ -6772,6 +6777,64 @@ fn matmul_vjp(
     let da = reduce_batch_axes_f64(&da_full, a.shape())?;
     let db = reduce_batch_axes_f64(&db_full, b.shape())?;
     Ok((da, db))
+}
+
+/// [`matmul_vjp_one_wait`] の戻り値 `(dA, dB)`。
+type MatmulVjpOutput = (Tensor<f32>, Tensor<f32>);
+
+/// rank 2 の [`matmul_vjp`] の 2 本を積み、完了待ち 1 回で読み戻す。
+///
+/// 積む GEMM は `gemm_fp32_strict` の片側転置と同じカーネルなので `to_bits` 一致する。別のカーネルに
+/// なりうる形（連続でない view・長さ 1 以下の次元）と、常駐 forward を使わない backend・未対応の
+/// backend では `None` を返し、呼び出し側が 1 本ずつ待つ。
+fn matmul_vjp_one_wait(
+    ops: &dyn BackendOps,
+    a: &Tensor<f32>,
+    b: &Tensor<f32>,
+    g: &Tensor<f32>,
+) -> Result<Option<MatmulVjpOutput>, BackendError> {
+    let same_kernel = [a, b, g]
+        .iter()
+        .all(|t| t.is_contiguous() && t.shape().iter().all(|&d| d > 1));
+    let Some(mem) = ops.memory_ops().filter(|_| {
+        same_kernel
+            && crate::conv_backward_resident::defer_enabled()
+            && ops.conv2d_forward_prefers_resident()
+    }) else {
+        return Ok(None);
+    };
+    let (a_dev, b_dev, g_dev) = (mem.upload(a)?, mem.upload(b)?, mem.upload(g)?);
+    let mut da = mem.alloc_zeroed(a.shape())?;
+    let mut db = mem.alloc_zeroed(b.shape())?;
+    let token = DispatchFailureCell::new();
+    let (row, trans) = (DeviceMatrixLayout::RowMajor, DeviceMatrixLayout::Transposed);
+    let a_view = DeviceBufferView::new(&a_dev, 0, a.shape())?;
+    let b_view = DeviceBufferView::new(&b_dev, 0, b.shape())?;
+    let g_view = DeviceBufferView::new(&g_dev, 0, g.shape())?;
+    let encoded = ops
+        .gemm_fp32_strict_into_device_tracked(g_view, row, b_view, trans, &mut da, 0, None, &token)
+        .and_then(|_| {
+            ops.gemm_fp32_strict_into_device_tracked(
+                a_view, trans, g_view, row, &mut db, 0, None, &token,
+            )
+        });
+    match encoded {
+        Ok(_) => {}
+        // 片方だけ積まれていても、書き先は捨てるこの 2 本だけ。
+        Err(BackendError::Unsupported(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let host = mem.download_many(&[&da, &db])?;
+    if let Some(e) = token.take() {
+        return Err(e);
+    }
+    let [da, db] = <[_; 2]>::try_from(host).map_err(|h| {
+        BackendError::KernelLaunchFailed(format!(
+            "matmul VJP: download_many returned {} tensors",
+            h.len()
+        ))
+    })?;
+    Ok(Some((da, db)))
 }
 
 /// [`matmul_vjp`] の rank≥3 経路が使う、末尾 2 軸のみを転置する

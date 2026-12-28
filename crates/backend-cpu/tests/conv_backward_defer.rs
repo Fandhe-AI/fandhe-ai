@@ -42,6 +42,35 @@ struct Gated {
     submits: Arc<AtomicUsize>,
     /// 融合順伝播も待たずに積むか。
     forward: Forward,
+    /// 小さい演算（matmul の逆伝播）のふるまい。
+    small: Small,
+}
+
+/// 待たない小さい演算のふるまい。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Small {
+    Ok,
+    Unsupported(Part),
+    /// 積むのは成功し、token にだけ失敗が残る。
+    FailsLater(Part),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    /// matmul の逆伝播の 2 本目（右辺の勾配）。
+    MatmulVjp,
+}
+
+impl Gated {
+    fn small(&self, part: Part, token: &DispatchFailureCell) -> Result<(), BackendError> {
+        if self.small == Small::Unsupported(part) {
+            return Err(BackendError::Unsupported("test".into()));
+        }
+        if self.small == Small::FailsLater(part) {
+            token.set(BackendError::KernelLaunchFailed("small fault".into()));
+        }
+        Ok(())
+    }
 }
 
 /// 融合順伝播の待たない版のふるまい。
@@ -75,6 +104,7 @@ fn gated(device: Device) -> (Gated, Counters) {
             many_buffers: buffers.clone(),
             submits: submits.clone(),
             forward: Forward::Off,
+            small: Small::Ok,
         },
         Counters {
             calls,
@@ -181,6 +211,24 @@ impl BackendOps for Gated {
             *arg = self.inner.upload(&out_of_range.unwrap())?;
         }
         Ok(())
+    }
+    fn gemm_fp32_strict_into_device_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        a_layout: DeviceMatrixLayout,
+        b: DeviceBufferView<'_>,
+        b_layout: DeviceMatrixLayout,
+        out: &mut DeviceBuffer<f32>,
+        out_offset: usize,
+        bias: Option<(usize, usize)>,
+        token: &DispatchFailureCell,
+    ) -> Result<bool, BackendError> {
+        if a_layout == DeviceMatrixLayout::Transposed {
+            self.small(Part::MatmulVjp, token)?;
+        }
+        self.inner.gemm_fp32_strict_into_device_tracked(
+            a, a_layout, b, b_layout, out, out_offset, bias, token,
+        )
     }
     fn supports_conv1d_relu_add_max_forward(
         &self,
@@ -783,4 +831,67 @@ fn contract_violation_in_one_forward_fails_the_whole_group() {
         assert!(y.to_tensor().host_slice().iter().all(|v| v.is_nan()));
         assert!(y.sum(None).is_err());
     }
+}
+
+/// (逆伝播の間の `download_many` の回数, 両辺の勾配の bit 列)。両辺とも確定済みの葉。
+fn matmul_grads(
+    dims: [usize; 3],
+    transposed: bool,
+    forward: Forward,
+    small: Small,
+) -> Result<(usize, Vec<Vec<u32>>), AutodiffError> {
+    let [m, k, n] = dims;
+    let (mut ops, c) = gated(spoof());
+    (ops.forward, ops.small) = (forward, small);
+    let tape = Tape::new_with_ops(Box::new(ops));
+    let b = tape.var(&Tensor::new(fill(2, k * n), &[k, n]).unwrap());
+    let (a, lhs);
+    if transposed {
+        a = tape.var(&Tensor::new(fill(1, m * k), &[k, m]).unwrap());
+        lhs = a.transpose(0, 1).unwrap();
+    } else {
+        a = tape.var(&Tensor::new(fill(1, m * k), &[m, k]).unwrap());
+        lhs = a;
+    }
+    let y = lhs.matmul(&b).unwrap();
+    let grads = tape.backward(&y.mul(&y).unwrap().sum(None).unwrap())?;
+    let bits = [a, b].map(|v| bits_of(grads.get(&v).unwrap().unwrap()));
+    Ok((c.calls.load(Ordering::SeqCst), bits.to_vec()))
+}
+
+/// rank 2 の matmul の逆伝播 2 本は 1 回の読み戻しで済み、1 本ずつ待つ版と bit 一致する。
+#[test]
+fn matmul_backward_shares_one_wait() {
+    // (形, 左辺が転置の view か, まとめて読み戻す回数)。別のカーネルになりうる形はまとめない。
+    for (dims, transposed, calls) in [
+        ([64, 384, 4], false, 1),
+        ([7, 5, 3], false, 1),
+        ([7, 5, 3], true, 0),
+        ([1, 5, 3], false, 0),
+        ([7, 1, 3], false, 0),
+        ([7, 5, 1], false, 0),
+        ([1, 1, 1], false, 0),
+    ] {
+        let run = |forward, small| matmul_grads(dims, transposed, forward, small).unwrap();
+        let (none, want) = run(Forward::Off, Small::Ok);
+        assert_eq!(none, 0);
+        assert_eq!(
+            run(Forward::Ok, Small::Ok),
+            (calls, want.clone()),
+            "{dims:?}"
+        );
+        let unsupported = run(Forward::Ok, Small::Unsupported(Part::MatmulVjp));
+        assert_eq!(unsupported, (0, want), "{dims:?}");
+    }
+}
+
+/// 2 本のどちらかの GPU の失敗は `backward` の `Err` になる。
+#[test]
+fn matmul_backward_failure_surfaces() {
+    let small = Small::FailsLater(Part::MatmulVjp);
+    let err = matmul_grads([7, 5, 3], false, Forward::Ok, small).unwrap_err();
+    assert!(
+        matches!(&err, AutodiffError::Backend(BackendError::KernelLaunchFailed(m)) if m == "small fault"),
+        "{err:?}"
+    );
 }

@@ -1,6 +1,6 @@
 //! Metal で conv 逆伝播 3 本の読み戻しを遅らせた走査（`backward_run` の保留・一括読み戻し）が、
 //! 遅らせない従来の走査と全 Var の勾配で bit 一致することを固定する（イシュー #5006）。
-//! 融合 Op（`conv1d_relu_masked_max`）3 本は、順伝播・逆伝播それぞれの完了待ちが 1 回になることも固定する。
+//! 融合 Op（`conv1d_relu_masked_max`）3 本と全結合の逆伝播は、完了待ちの回数も固定する。
 //! CPU テープとは REQ-2 統一複合判定で突合する（参考）。
 //!
 //! ```sh
@@ -16,6 +16,19 @@ use fandhe_ai_autodiff::conv_pool_fused::__conv_pool_fused_stats_take;
 const CONV_DIMS: (usize, usize, usize, usize) = (4, 24, 8, 6);
 const FUSED_DIMS: (usize, usize, usize, usize) = (64, 135, 64, 128);
 const KS: [usize; 3] = [3, 5, 7];
+
+/// 完了待ちの計数はプロセス全体なので、数える試験を 1 件ずつ流す。
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// GPU の完了待ちの累計。
+fn waits() -> usize {
+    fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot()
+        .unwrap()
+        .wait_until_completed
+}
 
 fn fill(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -67,11 +80,6 @@ fn run(device: Device, defer: bool, fused: bool) -> (Vec<Vec<f32>>, usize) {
     // 遅延評価の順伝播が残す待ちを、逆伝播の計数へ混ぜない。
     let _ = loss.value();
     let _guard = __conv_backward_defer_scope(defer);
-    let waits = || {
-        fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot()
-            .unwrap()
-            .wait_until_completed
-    };
     let before = waits();
     let grads = tape.backward(&loss).unwrap();
     let waited = waits() - before;
@@ -111,6 +119,7 @@ fn bits(v: &[Vec<f32>]) -> Vec<Vec<u32>> {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn deferred_conv_backward_matches_immediate_bit_exact_metal() {
+    let _serial = serial();
     for fused in [false, true] {
         let (deferred, waits_on) = run(Device::Metal, true, fused);
         let (immediate, waits_off) = run(Device::Metal, false, fused);
@@ -135,11 +144,6 @@ fn run_forward(defer: bool) -> (Vec<Vec<u32>>, usize) {
     let emb = tape.var(&t(1, &[n, l, e]));
     let x = emb.transpose(1, 2).unwrap();
     let mut vars = vec![emb];
-    let waits = || {
-        fandhe_ai_backend_metal::__diagnostic_batch_counters_snapshot()
-            .unwrap()
-            .wait_until_completed
-    };
     let before = waits();
     let ys: Vec<_> = KS
         .iter()
@@ -166,8 +170,45 @@ fn run_forward(defer: bool) -> (Vec<Vec<u32>>, usize) {
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn deferred_fused_forward_matches_immediate_bit_exact_metal() {
+    let _serial = serial();
     let (want, waits_off) = run_forward(false);
     let (got, waits_on) = run_forward(true);
     assert_eq!(got, want, "出力・損失・全 Var の勾配");
     assert_eq!((waits_off, waits_on), (3, 1), "融合順伝播 3 本の完了待ち");
+}
+
+/// 全結合の逆伝播の両辺の勾配の bit と、完了待ちの回数を返す。
+fn run_matmul(defer: bool, [m, k, n]: [usize; 3]) -> (Vec<Vec<u32>>, usize) {
+    let tape = fandhe_ai::tape_for(Device::Metal).unwrap();
+    let _guard = __conv_backward_defer_scope(defer);
+    let (a, b) = (tape.var(&t(1, &[m, k])), tape.var(&t(2, &[k, n])));
+    let y = a.matmul(&b).unwrap();
+    let loss = y.mul(&y).unwrap().sum(None).unwrap();
+    loss.value();
+    let before = waits();
+    let grads = tape.backward(&loss).unwrap();
+    let waited = waits() - before;
+    let out = [a, b].map(|v| {
+        let g = grads.get(&v).unwrap().unwrap().contiguous();
+        g.as_slice().unwrap().to_vec()
+    });
+    (bits(&out), waited)
+}
+
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn deferred_matmul_backward_matches_immediate_bit_exact_metal() {
+    let _serial = serial();
+    // C3 の全結合・8 の倍数でない形・大きい形・長さ 1 の次元（まとめない）。
+    for (dims, waits_on) in [
+        ([64, 384, 4], 1),
+        ([7, 5, 3], 1),
+        ([256, 512, 130], 1),
+        ([5, 1, 3], 2),
+    ] {
+        let (want, waits_off) = run_matmul(false, dims);
+        let (got, waited) = run_matmul(true, dims);
+        assert_eq!(got, want, "{dims:?}");
+        assert_eq!((waits_off, waited), (2, waits_on), "{dims:?}");
+    }
 }
