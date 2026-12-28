@@ -136,16 +136,17 @@ fn deferred_conv_backward_matches_immediate_bit_exact_metal() {
     }
 }
 
-/// 融合順伝播 3 本を続けて積み、連結した出力・損失・全勾配の bit と、順伝播の完了待ちの回数を返す。
+/// 融合順伝播 3 本と、そのうち 1 本への dropout を続けて積み、連結した出力・損失・全勾配の bit と、順伝播の完了待ちの回数を返す。
 fn run_forward(defer: bool) -> (Vec<Vec<u32>>, usize) {
     let (n, l, e, cout) = FUSED_DIMS;
     let tape = fandhe_ai::tape_for(Device::Metal).unwrap();
     let _guard = __conv_backward_defer_scope(defer);
+    fandhe_ai_autodiff::manual_seed(7);
     let emb = tape.var(&t(1, &[n, l, e]));
     let x = emb.transpose(1, 2).unwrap();
     let mut vars = vec![emb];
     let before = waits();
-    let ys: Vec<_> = KS
+    let mut ys: Vec<_> = KS
         .iter()
         .map(|&k| {
             let w = tape.var(&t(10 + k as u64, &[cout, e, k]));
@@ -154,6 +155,7 @@ fn run_forward(defer: bool) -> (Vec<Vec<u32>>, usize) {
             x.conv1d_relu_masked_max(&w, Some(&b), k / 2, None).unwrap()
         })
         .collect();
+    ys[0] = ys[0].dropout(0.5, true).unwrap();
     let cat = fandhe_ai::Var::cat(&ys, 1).unwrap();
     let waited = waits() - before;
     let loss = cat.mul(&cat).unwrap().sum(None).unwrap();
@@ -174,7 +176,7 @@ fn deferred_fused_forward_matches_immediate_bit_exact_metal() {
     let (want, waits_off) = run_forward(false);
     let (got, waits_on) = run_forward(true);
     assert_eq!(got, want, "出力・損失・全 Var の勾配");
-    assert_eq!((waits_off, waits_on), (3, 1), "融合順伝播 3 本の完了待ち");
+    assert_eq!((waits_off, waits_on), (4, 1), "順伝播の完了待ち");
 }
 
 /// 全結合の逆伝播の両辺の勾配の bit と、完了待ちの回数を返す。

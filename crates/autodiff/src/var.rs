@@ -4568,6 +4568,9 @@ impl<'t> Var<'t> {
         mask: fandhe_ai_tensor_core::Tensor<f32>,
     ) -> Result<Var<'t>, AutodiffError> {
         let out_shape = self.shape();
+        if let Some(id) = crate::conv_pool_forward_defer::dropout(self.tape, self.id, &mask)? {
+            return Ok(Var::from_raw(self.tape, id));
+        }
         let x_val = {
             let nodes = self.tape.nodes.borrow();
             materialize_fallible(&nodes, self.tape.ops(), self.id)?.clone()

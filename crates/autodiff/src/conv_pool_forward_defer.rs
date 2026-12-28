@@ -1,8 +1,11 @@
-//! 融合 Op（`Op::Conv1dReluAddMax`）の順伝播を、積む段と読み戻す段に分ける経路。
+//! 融合 Op（`Op::Conv1dReluAddMax`）と、その結果だけを読む小さい演算の順伝播を、積む段と読み戻す段に
+//! 分ける経路。
 //!
 //! 積んだノードは値を空のまま持ち、どれか 1 本の値が要る時点で、同じテープの保留分を完了待ち 1 回で
-//! まとめて読み戻す。数値は `BackendOps::conv1d_relu_add_max_forward` と `to_bits` 一致（NaN はクラス一致）。
+//! まとめて読み戻す。数値は待つ経路と `to_bits` 一致（NaN はクラス一致）。
 //!
+//! - 続けて積む演算: 未確定の結果を読む `dropout`。前段の device buffer を読むので、確定を待たない。
+//!   積めない形・backend では `None` を返し、呼び出し側が入力を確定させて待つ経路へ進む。
 //! - 置き場所: `DeviceBuffer` は `Send` でなく、`Tape: Send` は公開の契約なので、保留分はテープでなく
 //!   スレッドごとの表に置く。ノードは札（`Arc`）だけを持ち、札が消えた保留分は次に表へ触れたとき捨てる。
 //!   `Var` は `Send` でないので、保留ノードを読むのは積んだスレッドに限られる。
@@ -15,12 +18,12 @@ use std::sync::{Arc, Weak};
 
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward;
-use fandhe_ai_tensor_core::replay_parts::ConvPoolForwardDeviceArgs;
+use fandhe_ai_tensor_core::replay_parts::{ColumnBlock, ConvPoolForwardDeviceArgs};
 use fandhe_ai_tensor_core::{BackendError, BackendOps, DispatchFailureCell, Tensor};
 
 use crate::conv_pool_fused::{accept_forward, contract_err};
 use crate::error::AutodiffError;
-use crate::tape::{NodeId, Op, TapeNode, poisoned_err};
+use crate::tape::{NodeId, Op, Tape, TapeNode, poisoned_err};
 
 /// 順伝播が値と一緒に確定し、逆伝播が読むもの。
 #[derive(Debug, Clone)]
@@ -56,12 +59,20 @@ impl ForwardState {
 /// 積み終えて読み戻しを残した順伝播 1 本。入力側の device buffer も完了まで保持する。
 struct Pending {
     ticket: Weak<()>,
-    x_dev: Rc<DeviceBuffer<f32>>,
-    _inputs: Vec<DeviceBuffer<f32>>,
-    pooled: DeviceBuffer<f32>,
-    /// i32 のビット列を f32 の格納に入れた形。
-    arg: DeviceBuffer<f32>,
+    work: Work,
+    _inputs: Vec<Rc<DeviceBuffer<f32>>>,
     token: DispatchFailureCell,
+}
+
+enum Work {
+    Pool {
+        x_dev: Rc<DeviceBuffer<f32>>,
+        pooled: Rc<DeviceBuffer<f32>>,
+        /// i32 のビット列を f32 の格納に入れた形。
+        arg: DeviceBuffer<f32>,
+    },
+    /// 出力が値そのものの演算（`dropout`）。
+    Value(Rc<DeviceBuffer<f32>>),
 }
 
 thread_local! {
@@ -115,9 +126,12 @@ pub(crate) fn begin(
         Some(x) => x,
         None => Rc::new(mem.upload(args.x)?),
     };
-    let mut inputs = vec![mem.upload(args.w)?, mem.upload(args.mask)?];
+    let mut inputs = vec![
+        Rc::new(mem.upload(args.w)?),
+        Rc::new(mem.upload(args.mask)?),
+    ];
     if let Some(b) = args.b {
-        inputs.push(mem.upload(b)?);
+        inputs.push(Rc::new(mem.upload(b)?));
     }
     let out = [args.x.shape()[0], args.w.shape()[0]];
     let mut pooled = mem.alloc_zeroed(&out)?;
@@ -141,17 +155,95 @@ pub(crate) fn begin(
     }
     // 次の分岐のホスト処理と GPU の計算を重ねる。
     ops.submit_device_work()?;
+    let pooled = Rc::new(pooled);
+    Ok(enter(Work::Pool { x_dev, pooled, arg }, inputs, token))
+}
+
+/// 積み終えた 1 本を表に置いて札を返す。置けなければ（TLS の破棄中）`None`。
+fn enter(
+    work: Work,
+    inputs: Vec<Rc<DeviceBuffer<f32>>>,
+    token: DispatchFailureCell,
+) -> Option<Ticket> {
     let ticket = Arc::new(());
     let entry = Pending {
         ticket: Arc::downgrade(&ticket),
-        x_dev,
+        work,
         _inputs: inputs,
-        pooled,
-        arg,
         token,
     };
-    // 表に置けなければ（TLS の破棄中）待つ版へ進む。
-    Ok(with_table(|t| t.push(entry)).map(|()| ticket))
+    with_table(|t| t.push(entry)).map(|()| ticket)
+}
+
+/// 値が未確定のノードの結果が入る device buffer。確定済み・汚染済みは `None`。
+fn device_value(nodes: &[TapeNode], id: NodeId) -> Option<Rc<DeviceBuffer<f32>>> {
+    let node = &nodes[id.0];
+    if node.value.get().is_some() || node.recompute_failed.get() || node.shape.contains(&0) {
+        return None;
+    }
+    node.ticket.as_ref()?;
+    with_table(|t| match &t[position(t, node)?].work {
+        Work::Pool { pooled: v, .. } | Work::Value(v) => Some(Rc::clone(v)),
+    })
+    .flatten()
+}
+
+/// `inputs` を読む演算 1 本を積み、ノードを登録する。`encode` が未対応を返したら `None`。
+fn follow(
+    tape: &Tape,
+    (op, shape): (Op, Vec<usize>),
+    inputs: Vec<Rc<DeviceBuffer<f32>>>,
+    encode: impl FnOnce(
+        &[Rc<DeviceBuffer<f32>>],
+        &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError>,
+) -> Result<Option<NodeId>, AutodiffError> {
+    let token = DispatchFailureCell::new();
+    let out = match encode(&inputs, &token) {
+        Ok(out) => Rc::new(out),
+        Err(BackendError::Unsupported(_) | BackendError::ShapeMismatch(_)) => return Ok(None),
+        Err(e) => return Err(AutodiffError::Backend(e)),
+    };
+    Ok(enter(Work::Value(out), inputs, token).map(|t| tape.push_deferred(op, shape, Some(t))))
+}
+
+/// 未確定の結果への `dropout`。
+pub(crate) fn dropout(
+    tape: &Tape,
+    input: NodeId,
+    mask: &Tensor<f32>,
+) -> Result<Option<NodeId>, AutodiffError> {
+    let ops = tape.ops();
+    let (src, shape) = {
+        let nodes = tape.nodes.borrow();
+        let Some(src) = device_value(&nodes, input) else {
+            return Ok(None);
+        };
+        (src, nodes[input.0].shape.clone())
+    };
+    let Some(mem) = ops.memory_ops().filter(|_| mask.shape() == shape) else {
+        return Ok(None);
+    };
+    let packed = mask.contiguous();
+    let inputs = vec![
+        src,
+        Rc::new(mem.upload(&packed).map_err(AutodiffError::Backend)?),
+    ];
+    let op = Op::Dropout {
+        input,
+        mask: mask.clone(),
+    };
+    follow(tape, (op, shape.clone()), inputs, |bufs, token| {
+        let mut out = mem.alloc_zeroed(&shape)?;
+        let src = DeviceBufferView::new(&bufs[0], 0, &shape)?;
+        let mask = DeviceBufferView::new(&bufs[1], 0, &shape)?;
+        let block = ColumnBlock {
+            col_offset: 0,
+            total_cols: shape[1],
+        };
+        ops.concat_dropout_tracked(src, mask, block, &mut out, 0, token)?;
+        Ok(out)
+    })
 }
 
 /// 同じ入力ノードの保留分が送った device buffer（ノードの値は不変なので共有できる）。
@@ -162,7 +254,10 @@ fn shared_x(nodes: &[TapeNode], input: NodeId) -> Option<Rc<DeviceBuffer<f32>>> 
         }
         nodes.iter().rev().find_map(|n| match &n.op {
             Op::Conv1dReluAddMax { input: i, .. } if *i == input => {
-                position(t, n).map(|k| Rc::clone(&t[k].x_dev))
+                match &t[position(t, n)?].work {
+                    Work::Pool { x_dev, .. } => Some(Rc::clone(x_dev)),
+                    _ => None,
+                }
             }
             _ => None,
         })
@@ -170,7 +265,7 @@ fn shared_x(nodes: &[TapeNode], input: NodeId) -> Option<Rc<DeviceBuffer<f32>>> 
     .flatten()
 }
 
-/// 札を持つノード `id` の値と [`ForwardAux`] を確定する。ほかのノードと確定済みでは何もしない。
+/// 札を持つノード `id` の値（融合ノードは [`ForwardAux`] も）を確定する。ほかのノードと確定済みでは何もしない。
 ///
 /// 同じテープの保留分は完了待ち 1 回（`download_many` 1 回）でまとめて確定する。
 pub(crate) fn settle(
@@ -227,7 +322,10 @@ fn finish(
         .ok_or_else(|| contract_err("conv_pool deferred: memory_ops unavailable".into()))?;
     let bufs: Vec<_> = group
         .iter()
-        .flat_map(|(_, p)| [&p.pooled, &p.arg])
+        .flat_map(|(_, p)| match &p.work {
+            Work::Pool { pooled, arg, .. } => vec![&**pooled, arg],
+            Work::Value(v) => vec![&**v],
+        })
         .collect();
     let host = mem.download_many(&bufs).map_err(AutodiffError::Backend)?;
     if let Some(e) = group.iter().find_map(|(_, p)| p.token.take()) {
@@ -237,17 +335,31 @@ fn finish(
         return Err(contract_err("conv_pool deferred: missing readback".into()));
     }
     // 組の 1 本でも契約に反したら全本を失敗にするため、全本の検査が済んでから書く。
-    let accepted = group
-        .iter()
-        .zip(host.as_chunks::<2>().0)
-        .map(|((i, _), [pooled, arg])| accept(nodes, NodeId(*i), pooled, arg))
-        .collect::<Result<Vec<_>, _>>()?;
-    for ((i, _), (pooled, aux)) in group.iter().zip(accepted) {
-        let node = &nodes[*i];
-        if let Op::Conv1dReluAddMax { fwd, .. } = &node.op {
-            let _ = fwd.aux.set(aux);
-            let _ = node.value.set(pooled);
+    let mut host = host.iter();
+    let mut next = || {
+        host.next()
+            .ok_or_else(|| contract_err("conv_pool deferred: missing readback".into()))
+    };
+    let mut accepted = Vec::with_capacity(group.len());
+    for (i, p) in group {
+        let checked = match &p.work {
+            Work::Pool { .. } => {
+                let (value, aux) = accept(nodes, NodeId(*i), next()?, next()?)?;
+                (value, Some(aux))
+            }
+            Work::Value(_) => (next()?.clone(), None),
+        };
+        if checked.0.shape() != nodes[*i].shape {
+            return Err(contract_err("deferred: 読み戻した形が違う".into()));
         }
+        accepted.push((*i, checked));
+    }
+    for (i, (value, aux)) in accepted {
+        let node = &nodes[i];
+        if let (Op::Conv1dReluAddMax { fwd, .. }, Some(aux)) = (&node.op, aux) {
+            let _ = fwd.aux.set(aux);
+        }
+        let _ = node.value.set(value);
     }
     Ok(())
 }
