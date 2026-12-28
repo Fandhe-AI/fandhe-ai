@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fandhe_ai_autodiff::Tape;
 use fandhe_ai_autodiff::conv_backward_resident::__conv_backward_defer_scope;
+use fandhe_ai_autodiff::conv_pool_fused::__conv_pool_fused_stats_take;
 use fandhe_ai_backend_cpu::CpuBackendOps;
+use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolForward, ConvPoolGrads, ConvPoolNeed};
+use fandhe_ai_tensor_core::replay_parts::ConvPoolBackwardDeviceArgs;
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, Device, DeviceBuffer, DeviceBufferView,
     DispatchFailureCell, MemoryOps, Tensor,
@@ -138,6 +141,50 @@ impl BackendOps for Gated {
     }
     fn conv2d_backward_prefers_resident(&self) -> bool {
         true
+    }
+    fn supports_conv1d_relu_add_max_forward(
+        &self,
+        x: &[usize],
+        w: &[usize],
+        b: Option<&[usize]>,
+        mask: &[usize],
+        padding: usize,
+    ) -> bool {
+        self.inner
+            .supports_conv1d_relu_add_max_forward(x, w, b, mask, padding)
+    }
+    fn conv1d_relu_add_max_forward(
+        &self,
+        x: &Tensor<f32>,
+        w: &Tensor<f32>,
+        b: Option<&Tensor<f32>>,
+        mask: &Tensor<f32>,
+        padding: usize,
+    ) -> Result<ConvPoolForward, BackendError> {
+        self.inner
+            .conv1d_relu_add_max_forward(x, w, b, mask, padding)
+    }
+    fn conv1d_relu_add_max_backward(
+        &self,
+        x: &Tensor<f32>,
+        w: &Tensor<f32>,
+        arg: &Tensor<i32>,
+        g: &Tensor<f32>,
+        padding: usize,
+        need: ConvPoolNeed,
+    ) -> Result<ConvPoolGrads, BackendError> {
+        self.inner
+            .conv1d_relu_add_max_backward(x, w, arg, g, padding, need)
+    }
+    fn conv1d_relu_add_max_backward_tracked(
+        &self,
+        args: ConvPoolBackwardDeviceArgs<'_>,
+        grad: &mut DeviceBuffer<f32>,
+        dx: Option<(&mut DeviceBuffer<f32>, usize)>,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .conv1d_relu_add_max_backward_tracked(args, grad, dx, token)
     }
     fn conv2d_backward_weight_device_tracked(
         &self,
@@ -360,4 +407,112 @@ fn submits_once_per_deferred_conv() {
     assert_eq!(subs_on, 3);
     assert_eq!(calls_on, 1);
     assert_eq!(got, want);
+}
+
+/// 融合 Op の枝の並び。
+#[derive(Clone, Copy, PartialEq)]
+enum Fused {
+    /// k = 3・5・7 の融合 3 本（C3 形）。
+    Three,
+    /// 入力は勾配追跡なし、bias なし。
+    WeightOnly,
+    /// 重みと bias を 3 本で共有する。
+    Shared,
+    /// 2 本目だけ融合しない conv1d。入力へ view 経由の寄与が割り込む。
+    Mixed,
+    /// 2 本目の上流勾配が非有限で、密な再計算へ落ちる。
+    NonFinite,
+}
+
+/// (`download_many` の回数, 引数バッファ総数, submit の回数, 全 Var の勾配の bit 列)。
+fn run_fused(device: Device, shape: Fused, defer: bool) -> (usize, usize, usize, Vec<Vec<u32>>) {
+    let (ops, c) = gated(device);
+    let tape = Tape::new_with_ops(Box::new(ops));
+    let t =
+        |seed: u64, dims: &[usize]| Tensor::new(fill(seed, dims.iter().product()), dims).unwrap();
+    let emb = if shape == Fused::WeightOnly {
+        tape.var_no_grad(&t(1, &[N, L, E]))
+    } else {
+        tape.var(&t(1, &[N, L, E]))
+    };
+    // 葉は先に登録する（未確定の葉を走査が踏むと、その前に読み戻すため）。
+    let mut vars = vec![emb];
+    for k in KS {
+        vars.push(tape.var(&t(10 + k as u64, &[COUT, E, k])));
+        vars.push(tape.var(&t(20 + k as u64, &[COUT])));
+    }
+    let x = emb.transpose(1, 2).unwrap();
+    let mut loss = None;
+    for (i, &k) in KS.iter().enumerate() {
+        let (i, k) = if shape == Fused::Shared {
+            (0, 3)
+        } else {
+            (i, k)
+        };
+        let (w, b) = (vars[1 + 2 * i], vars[2 + 2 * i]);
+        let b = (shape != Fused::WeightOnly).then_some(&b);
+        let mut y = if shape == Fused::Mixed && i == 1 {
+            let y = x.conv1d(&w, b, 1, k / 2, 1, 1).unwrap();
+            y.relu().max(Some(2)).unwrap()
+        } else {
+            x.conv1d_relu_masked_max(&w, b, k / 2, None).unwrap()
+        };
+        if shape == Fused::NonFinite && i == 1 {
+            let inf = Tensor::new(vec![f32::INFINITY; N * COUT], &[N, COUT]).unwrap();
+            y = y.mul(&tape.var_no_grad(&inf)).unwrap();
+        }
+        let s = y.sum(None).unwrap();
+        loss = Some(loss.map_or(s, |a: fandhe_ai_autodiff::Var<'_>| a.add(&s).unwrap()));
+    }
+    vars.push(x);
+    let _guard = __conv_backward_defer_scope(defer);
+    let grads = tape.backward(&loss.unwrap()).unwrap();
+    let bit = |f: &f32| if f.is_nan() { u32::MAX } else { f.to_bits() };
+    let bits = vars
+        .iter()
+        .map(|v| match grads.get(v) {
+            Ok(Some(g)) => g.contiguous().as_slice().unwrap().iter().map(bit).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let load = |a: &AtomicUsize| a.load(Ordering::SeqCst);
+    (load(&c.calls), load(&c.buffers), load(&c.submits), bits)
+}
+
+#[test]
+fn fused_backwards_share_one_wait() {
+    // (形, `download_many` の回数, バッファ数)。
+    for (shape, calls, buffers) in [
+        (Fused::Three, 1, 6),
+        (Fused::WeightOnly, 1, 3),
+        (Fused::Shared, 1, 6),
+    ] {
+        let (_, _, submits_off, want) = run_fused(spoof(), shape, false);
+        let _ = __conv_pool_fused_stats_take();
+        let (got_calls, got_buffers, submits, got) = run_fused(spoof(), shape, true);
+        let stats = __conv_pool_fused_stats_take();
+        assert_eq!((got_calls, got_buffers), (calls, buffers));
+        assert_eq!((submits_off, submits), (0, 3));
+        assert_eq!((stats.fwd_fused, stats.bwd_sparse_backend), (3, 3));
+        assert_eq!(got, want);
+        assert!(want.iter().any(|v| !v.is_empty()));
+    }
+}
+
+#[test]
+fn fused_backwards_keep_bits_with_other_paths_between() {
+    // `Device::Cpu` の conv1d は前処理が view になり、保留した view の合流を通る。
+    for (device, shape) in [
+        (Device::Cpu, Fused::Mixed),
+        (spoof(), Fused::Mixed),
+        (spoof(), Fused::NonFinite),
+    ] {
+        let (_, _, _, want) = run_fused(device, shape, false);
+        let _ = __conv_pool_fused_stats_take();
+        let (_, _, submits, got) = run_fused(device, shape, true);
+        let stats = __conv_pool_fused_stats_take();
+        assert_eq!(stats.bwd_sparse_backend, 2);
+        assert_eq!(submits, if shape == Fused::Mixed { 3 } else { 2 });
+        assert_eq!(got, want);
+    }
 }

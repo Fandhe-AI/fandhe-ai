@@ -13,9 +13,14 @@
 //! 「学習ループでの運用」・`docs/public-api-design.md` §3.1.1）。`reset()` を挟んだ後の
 //! `Gradients` は世代番号（`Gradients::epoch`）により無効化される（`Gradients::get` 参照）。
 
+use std::rc::Rc;
+
+use fandhe_ai_tensor_core::buffer::DeviceBuffer;
 use fandhe_ai_tensor_core::{BackendOps, Tensor};
 
 use crate::backward_breakdown::{ActiveSink, BackwardPhase, BreakdownSink, NoopSink};
+use crate::conv_backward_resident::{ConvBackwardPending, conv2d_backward_resident_finish_many};
+use crate::conv_pool_backward_defer::{self, FusedBackwardPending};
 use crate::error::AutodiffError;
 use crate::grad;
 use crate::tape::{NodeId, Op, ResidentResolver, Tape, TapeId};
@@ -344,7 +349,7 @@ impl Tape {
 
     /// ノード `id` 1 個ぶんの逆伝播（勾配の取り出し→hook→VJP→蓄積→checkpoint 再解放）。
     ///
-    /// `defer` が `Some` のとき、`Op::Conv2d` は積む段だけを行い寄与を保留へ回す。
+    /// `defer` が `Some` のとき、`Op::Conv2d` と `Op::Conv1dReluAddMax` は積む段だけを行い寄与を保留へ回す。
     fn backward_step<S: BreakdownSink>(
         &self,
         id: usize,
@@ -411,15 +416,27 @@ impl Tape {
             sink.end(BackwardPhase::NodeMaterialize, m_mat);
             let m_vjp = sink.mark();
             let begun = match defer.as_deref_mut() {
-                Some(_) => {
-                    grad::conv2d_begin_for_backward(&node.op, &nodes, self.ops(), &upstream)?
+                Some(d) => {
+                    if let Some(p) = conv_pool_backward_defer::begin(
+                        &node.op,
+                        &nodes,
+                        self.ops(),
+                        &upstream,
+                        |input| d.shared_x(input),
+                    )? {
+                        d.push(&nodes, id, p.targets, DeferredWork::Fused(p));
+                        self.ops().submit_device_work()?;
+                        grad::ConvBegin::Composite(Vec::new())
+                    } else {
+                        grad::conv2d_begin_for_backward(&node.op, &nodes, self.ops(), &upstream)?
+                    }
                 }
                 None => grad::ConvBegin::NotConv,
             };
             let contributions = match begun {
                 grad::ConvBegin::Deferred(targets, pending) => {
                     if let Some(d) = defer.as_deref_mut() {
-                        d.push(&nodes, id, targets, *pending);
+                        d.push(&nodes, id, targets, DeferredWork::Conv(targets, *pending));
                         // 積んだ分を待たずに投入し、次の分岐のホスト処理と GPU 実行を重ねる。
                         self.ops().submit_device_work()?;
                     }
@@ -516,6 +533,7 @@ impl Tape {
     ///
     /// - 勾配が未確定の view は保留する（入力側も未確定になる）。
     /// - view 以外の未確定ノード、または未確定の行き先を持つ `Conv2d` の前では先に読み戻す。
+    /// - 融合 Op は、行き先へ流れる view を保留しているときだけ先に読み戻す。
     fn defer_gate<S: BreakdownSink>(
         &self,
         d: &mut DeferState,
@@ -549,6 +567,19 @@ impl Tape {
                     .flatten()
                     .any(|t| d.is_dirty(t));
                 (false, hit)
+            } else if let Op::Conv1dReluAddMax {
+                input,
+                weight,
+                bias,
+                ..
+            } = &node.op
+            {
+                // 保留中の寄与どうしは作成順に入るが、保留した view の寄与はその後になる。
+                let hit = [Some(*input), Some(*weight), *bias]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| d.parked_feeds(&nodes, t));
+                (false, hit)
             } else {
                 (false, false)
             }
@@ -559,10 +590,10 @@ impl Tape {
         Ok(park)
     }
 
-    /// 保留した conv の読み戻しを完了待ち 1 回でまとめ、寄与を作成順に蓄積してから、
+    /// 保留した conv・融合 Op の読み戻しをまとめ、寄与を作成順に蓄積してから、
     /// 保留した view を id 降順で処理し直す。
     ///
-    /// 計測: 待ちは 1 回のため、先頭の conv の `Conv2d` ラベルへ時間を足す（回数は増やさない）。
+    /// 完了待ちは種類ごとに 1 回。待ちの時間は先頭のノードのラベルへ足す（回数は増やさない）。
     fn flush_deferred<S: BreakdownSink>(
         &self,
         d: &mut DeferState,
@@ -575,18 +606,35 @@ impl Tape {
         d.clear_dirty();
         if let Some(first) = pending.first().map(|p| p.node) {
             let m = sink.mark();
-            let (metas, bufs): (Vec<_>, Vec<_>) =
-                pending.into_iter().map(|p| (p.targets, p.pending)).unzip();
-            let results = crate::conv_backward_resident::conv2d_backward_resident_finish_many(
-                self.ops(),
-                bufs,
-            )?;
+            let (mut order, mut convs, mut fused) = (Vec::new(), Vec::new(), Vec::new());
+            for p in pending {
+                match p.work {
+                    DeferredWork::Conv(targets, c) => {
+                        order.push(Some(targets));
+                        convs.push(c);
+                    }
+                    DeferredWork::Fused(f) => {
+                        order.push(None);
+                        fused.push(f);
+                    }
+                }
+            }
+            let mut convs = conv2d_backward_resident_finish_many(self.ops(), convs)?.into_iter();
+            let mut fused = conv_pool_backward_defer::finish_many(self.ops(), fused)?.into_iter();
             {
                 let nodes = self.nodes.borrow();
                 sink.end_vjp_extra(&nodes[first].op, m);
             }
-            for (targets, result) in metas.into_iter().zip(results) {
-                let contributions = grad::conv2d_resident_contributions(targets, result);
+            for conv_targets in order {
+                let contributions = match conv_targets {
+                    Some(t) => convs
+                        .next()
+                        .map(|r| grad::conv2d_resident_contributions(t, r)),
+                    None => fused.next(),
+                };
+                let contributions = contributions.ok_or_else(|| {
+                    AutodiffError::Backward("保留した逆伝播の読み戻しが足りない".into())
+                })?;
                 self.accumulate_contributions(grads, contributions, sink)?;
             }
         }
@@ -597,19 +645,24 @@ impl Tape {
     }
 }
 
-/// 積んだ conv（読み戻し待ち）。
-struct DeferredConv {
-    node: usize,
-    targets: grad::ConvTargets,
-    pending: crate::conv_backward_resident::ConvBackwardPending,
+/// 積んだ逆伝播（読み戻し待ち）の中身。
+enum DeferredWork {
+    Conv(grad::ConvTargets, ConvBackwardPending),
+    Fused(FusedBackwardPending),
 }
 
-/// conv 逆伝播の読み戻しを遅らせる走査の保留状態（`backward_run` のローカル。`Tape` へは持たせない）。
+/// 積んだノード 1 個（読み戻し待ち）。
+struct Deferred {
+    node: usize,
+    work: DeferredWork,
+}
+
+/// conv・融合 Op の逆伝播の読み戻しを遅らせる走査の保留状態（`backward_run` のローカル。`Tape` へは持たせない）。
 ///
 /// - `dirty[i]`: ノード `i` の勾配が、保留中の寄与を足すまで確定しない。
 /// - `parked`: 勾配が未確定のため処理を後回しにした view（id 降順）。
 struct DeferState {
-    pending: Vec<DeferredConv>,
+    pending: Vec<Deferred>,
     parked: Vec<usize>,
     dirty: Vec<bool>,
 }
@@ -643,7 +696,7 @@ impl DeferState {
         nodes: &[crate::tape::TapeNode],
         node: usize,
         targets: grad::ConvTargets,
-        pending: crate::conv_backward_resident::ConvBackwardPending,
+        work: DeferredWork,
     ) {
         for t in [Some(targets.input), Some(targets.weight), targets.bias]
             .into_iter()
@@ -651,11 +704,24 @@ impl DeferState {
         {
             self.mark(nodes, t);
         }
-        self.pending.push(DeferredConv {
-            node,
-            targets,
-            pending,
-        });
+        self.pending.push(Deferred { node, work });
+    }
+
+    /// 保留中の融合 Op が同じ入力ノードを読んでいれば、送り済みの入力を返す。
+    fn shared_x(&self, input: NodeId) -> Option<Rc<DeviceBuffer<f32>>> {
+        self.pending.iter().find_map(|p| match &p.work {
+            DeferredWork::Fused(f) if f.targets.input == input => Some(f.x_dev.clone()),
+            _ => None,
+        })
+    }
+
+    /// 保留した view のどれかが `target` へ寄与するか。
+    fn parked_feeds(&self, nodes: &[crate::tape::TapeNode], target: NodeId) -> bool {
+        let mut hit = false;
+        for node in self.parked.iter().filter_map(|&p| nodes.get(p)) {
+            node.op.for_each_input(|i| hit |= i == target);
+        }
+        hit
     }
 
     fn park(&mut self, nodes: &[crate::tape::TapeNode], id: usize) {

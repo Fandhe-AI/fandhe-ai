@@ -51,6 +51,11 @@ fn bump(f: impl FnOnce(&mut ConvPoolFusedStats)) {
     });
 }
 
+/// backend の疎な逆伝播を 1 回数える。
+pub(crate) fn count_sparse_backend() {
+    bump(|s| s.bwd_sparse_backend += 1);
+}
+
 fn bump_eager(key: &'static str) {
     bump(|s| *s.fwd_eager.entry(key).or_insert(0) += 1);
 }
@@ -434,7 +439,7 @@ pub(crate) fn backward_contributions(
     let grads: ConvPoolGrads =
         match ops.conv1d_relu_add_max_backward(xv, wv, arg, upstream, padding, need) {
             Ok(g) => {
-                bump(|s| s.bwd_sparse_backend += 1);
+                count_sparse_backend();
                 g
             }
             Err(BackendError::Unsupported(_)) => {
