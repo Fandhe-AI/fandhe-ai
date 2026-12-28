@@ -4,7 +4,8 @@
 //! 積んだノードは値を空のまま持ち、どれか 1 本の値が要る時点で、同じテープの保留分を完了待ち 1 回で
 //! まとめて読み戻す。数値は待つ経路と `to_bits` 一致（NaN はクラス一致）。
 //!
-//! - 続けて積む演算: 未確定の結果を読む `dropout`。前段の device buffer を読むので、確定を待たない。
+//! - 続けて積む演算: 未確定の融合ノードを読む列方向の `cat` と `dropout`。前段の device buffer を読むので、
+//!   確定を待たない。
 //!   積めない形・backend では `None` を返し、呼び出し側が入力を確定させて待つ経路へ進む。
 //! - 置き場所: `DeviceBuffer` は `Send` でなく、`Tape: Send` は公開の契約なので、保留分はテープでなく
 //!   スレッドごとの表に置く。ノードは札（`Arc`）だけを持ち、札が消えた保留分は次に表へ触れたとき捨てる。
@@ -13,6 +14,7 @@
 //!   値を一度も読まずに捨てたノードの失敗は、結果を誰も使わないので報告しない。
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -71,6 +73,8 @@ enum Work {
         /// i32 のビット列を f32 の格納に入れた形。
         arg: DeviceBuffer<f32>,
     },
+    /// 列方向の `cat`。GPU では計算せず、読み戻した入力からホストで連結する。
+    Cat,
     /// 出力が値そのものの演算（`dropout`）。
     Value(Rc<DeviceBuffer<f32>>),
 }
@@ -175,7 +179,7 @@ fn enter(
     with_table(|t| t.push(entry)).map(|()| ticket)
 }
 
-/// 値が未確定のノードの結果が入る device buffer。確定済み・汚染済みは `None`。
+/// 値が未確定のノードの結果が入る device buffer。確定済み・汚染済み・`cat` は `None`。
 fn device_value(nodes: &[TapeNode], id: NodeId) -> Option<Rc<DeviceBuffer<f32>>> {
     let node = &nodes[id.0];
     if node.value.get().is_some() || node.recompute_failed.get() || node.shape.contains(&0) {
@@ -183,7 +187,9 @@ fn device_value(nodes: &[TapeNode], id: NodeId) -> Option<Rc<DeviceBuffer<f32>>>
     }
     node.ticket.as_ref()?;
     with_table(|t| match &t[position(t, node)?].work {
-        Work::Pool { pooled: v, .. } | Work::Value(v) => Some(Rc::clone(v)),
+        Work::Pool { pooled, .. } => Some(Rc::clone(pooled)),
+        Work::Value(v) => Some(Rc::clone(v)),
+        Work::Cat => None,
     })
     .flatten()
 }
@@ -207,41 +213,67 @@ fn follow(
     Ok(enter(Work::Value(out), inputs, token).map(|t| tape.push_deferred(op, shape, Some(t))))
 }
 
-/// 未確定の結果への `dropout`。
+/// 未確定の結果だけを列方向につなぐ `cat`。値の計算は確定のときに行う。
+pub(crate) fn cat(tape: &Tape, inputs: &[NodeId], dim: usize, shape: &[usize]) -> Option<NodeId> {
+    {
+        let nodes = tape.nodes.borrow();
+        if dim != 1 || shape.len() != 2 || inputs.iter().any(|&i| device_value(&nodes, i).is_none())
+        {
+            return None;
+        }
+    }
+    let ticket = enter(Work::Cat, Vec::new(), DispatchFailureCell::new())?;
+    let inputs = inputs.to_vec();
+    Some(tape.push_deferred(Op::Concat { inputs, dim }, shape.to_vec(), Some(ticket)))
+}
+
+/// 未確定の結果、または未確定の `cat` への `dropout`。
 pub(crate) fn dropout(
     tape: &Tape,
     input: NodeId,
     mask: &Tensor<f32>,
 ) -> Result<Option<NodeId>, AutodiffError> {
     let ops = tape.ops();
-    let (src, shape) = {
+    let (mut inputs, widths, shape) = {
         let nodes = tape.nodes.borrow();
-        let Some(src) = device_value(&nodes, input) else {
+        let node = &nodes[input.0];
+        if node.ticket.is_none() || node.value.get().is_some() || node.recompute_failed.get() {
             return Ok(None);
+        }
+        let parts = match &node.op {
+            Op::Concat { inputs, .. } => inputs.clone(),
+            _ => vec![input],
         };
-        (src, nodes[input.0].shape.clone())
+        let bufs: Option<Vec<_>> = parts.iter().map(|&i| device_value(&nodes, i)).collect();
+        let Some(bufs) = bufs else { return Ok(None) };
+        let widths: Vec<usize> = parts.iter().map(|i| nodes[i.0].shape[1]).collect();
+        (bufs, widths, node.shape.clone())
     };
     let Some(mem) = ops.memory_ops().filter(|_| mask.shape() == shape) else {
         return Ok(None);
     };
     let packed = mask.contiguous();
-    let inputs = vec![
-        src,
-        Rc::new(mem.upload(&packed).map_err(AutodiffError::Backend)?),
-    ];
+    inputs.push(Rc::new(
+        mem.upload(&packed).map_err(AutodiffError::Backend)?,
+    ));
     let op = Op::Dropout {
         input,
         mask: mask.clone(),
     };
     follow(tape, (op, shape.clone()), inputs, |bufs, token| {
         let mut out = mem.alloc_zeroed(&shape)?;
-        let src = DeviceBufferView::new(&bufs[0], 0, &shape)?;
-        let mask = DeviceBufferView::new(&bufs[1], 0, &shape)?;
-        let block = ColumnBlock {
-            col_offset: 0,
-            total_cols: shape[1],
-        };
-        ops.concat_dropout_tracked(src, mask, block, &mut out, 0, token)?;
+        let mask = DeviceBufferView::new(&bufs[widths.len()], 0, &shape)?;
+        let mut col_offset = 0;
+        for (src, w) in bufs.iter().zip(&widths) {
+            let src_shape = [shape[0], *w];
+            let src = DeviceBufferView::new(src, 0, &src_shape)?;
+            let block = ColumnBlock {
+                col_offset,
+                total_cols: shape[1],
+            };
+            ops.concat_dropout_tracked(src, mask, block, &mut out, 0, token)?;
+            col_offset += w;
+        }
         Ok(out)
     })
 }
@@ -324,6 +356,7 @@ fn finish(
         .iter()
         .flat_map(|(_, p)| match &p.work {
             Work::Pool { pooled, arg, .. } => vec![&**pooled, arg],
+            Work::Cat => Vec::new(),
             Work::Value(v) => vec![&**v],
         })
         .collect();
@@ -340,7 +373,8 @@ fn finish(
         host.next()
             .ok_or_else(|| contract_err("conv_pool deferred: missing readback".into()))
     };
-    let mut accepted = Vec::with_capacity(group.len());
+    // ノードの番号順なので、`cat` の入力は必ず先に入っている。
+    let mut accepted: BTreeMap<usize, (Tensor<f32>, Option<ForwardAux>)> = BTreeMap::new();
     for (i, p) in group {
         let checked = match &p.work {
             Work::Pool { .. } => {
@@ -348,11 +382,12 @@ fn finish(
                 (value, Some(aux))
             }
             Work::Value(_) => (next()?.clone(), None),
+            Work::Cat => (concat(nodes, ops, *i, &accepted)?, None),
         };
         if checked.0.shape() != nodes[*i].shape {
             return Err(contract_err("deferred: 読み戻した形が違う".into()));
         }
-        accepted.push((*i, checked));
+        accepted.insert(*i, checked);
     }
     for (i, (value, aux)) in accepted {
         let node = &nodes[i];
@@ -362,6 +397,24 @@ fn finish(
         let _ = node.value.set(value);
     }
     Ok(())
+}
+
+/// 検査の済んだ入力から `cat` の値を作る（待つ経路と同じ関数）。
+fn concat(
+    nodes: &[TapeNode],
+    ops: &dyn BackendOps,
+    i: usize,
+    accepted: &BTreeMap<usize, (Tensor<f32>, Option<ForwardAux>)>,
+) -> Result<Tensor<f32>, AutodiffError> {
+    let Op::Concat { inputs, dim } = &nodes[i].op else {
+        return Err(contract_err("deferred: cat ではない".into()));
+    };
+    let parts: Option<Vec<_>> = inputs
+        .iter()
+        .map(|n| Some(&accepted.get(&n.0)?.0))
+        .collect();
+    let parts = parts.ok_or_else(|| contract_err("deferred: cat の入力が無い".into()))?;
+    crate::grad::concat_with_fallback(ops, &parts, *dim, &nodes[i].shape)
 }
 
 /// 読み戻した 1 本の契約を検査する。ノードへは書かない。

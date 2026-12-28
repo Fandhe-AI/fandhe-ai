@@ -1,6 +1,6 @@
 //! Metal で conv 逆伝播 3 本の読み戻しを遅らせた走査（`backward_run` の保留・一括読み戻し）が、
 //! 遅らせない従来の走査と全 Var の勾配で bit 一致することを固定する（イシュー #5006）。
-//! 融合 Op（`conv1d_relu_masked_max`）3 本と全結合の逆伝播は、完了待ちの回数も固定する。
+//! 融合 Op（`conv1d_relu_masked_max`）3 本と続く cat・dropout、全結合の逆伝播は、完了待ちの回数も固定する。
 //! CPU テープとは REQ-2 統一複合判定で突合する（参考）。
 //!
 //! ```sh
@@ -136,47 +136,59 @@ fn deferred_conv_backward_matches_immediate_bit_exact_metal() {
     }
 }
 
-/// 融合順伝播 3 本と、そのうち 1 本への dropout を続けて積み、連結した出力・損失・全勾配の bit と、順伝播の完了待ちの回数を返す。
-fn run_forward(defer: bool) -> (Vec<Vec<u32>>, usize) {
+/// 融合順伝播 3 本 → cat → dropout（C3 の分類器の形）を流し、途中の値・損失・全勾配の bit と、
+/// (出力を読むまで, 逆伝播) の完了待ちの回数を返す。
+fn run_forward(defer: bool) -> (Vec<Vec<u32>>, (usize, usize)) {
     let (n, l, e, cout) = FUSED_DIMS;
     let tape = fandhe_ai::tape_for(Device::Metal).unwrap();
     let _guard = __conv_backward_defer_scope(defer);
     fandhe_ai_autodiff::manual_seed(7);
     let emb = tape.var(&t(1, &[n, l, e]));
     let x = emb.transpose(1, 2).unwrap();
-    let mut vars = vec![emb];
-    let before = waits();
-    let mut ys: Vec<_> = KS
+    let params: Vec<_> = KS
         .iter()
         .map(|&k| {
             let w = tape.var(&t(10 + k as u64, &[cout, e, k]));
-            let b = tape.var(&t(20 + k as u64, &[cout]));
-            vars.extend([w, b]);
-            x.conv1d_relu_masked_max(&w, Some(&b), k / 2, None).unwrap()
+            (k, w, tape.var(&t(20 + k as u64, &[cout])))
         })
         .collect();
-    ys[0] = ys[0].dropout(0.5, true).unwrap();
+    let mut vars = vec![emb];
+    vars.extend(params.iter().flat_map(|&(_, w, b)| [w, b]));
+    let before = waits();
+    let ys: Vec<_> = params
+        .iter()
+        .map(|(k, w, b)| x.conv1d_relu_masked_max(w, Some(b), k / 2, None).unwrap())
+        .collect();
     let cat = fandhe_ai::Var::cat(&ys, 1).unwrap();
-    let waited = waits() - before;
-    let loss = cat.mul(&cat).unwrap().sum(None).unwrap();
+    let y = cat.dropout(0.5, true).unwrap();
+    y.to_tensor();
+    let forward = waits() - before;
+    let loss = y.mul(&y).unwrap().sum(None).unwrap();
+    loss.value();
+    let before = waits();
     let grads = tape.backward(&loss).unwrap();
-    let mut out = vec![cat.to_tensor().contiguous(), loss.to_tensor().contiguous()];
+    let backward = waits() - before;
+    let mut out: Vec<_> = [cat, y, loss]
+        .iter()
+        .map(|v| v.to_tensor().contiguous())
+        .collect();
     out.extend(
         vars.iter()
             .map(|v| grads.get(v).unwrap().unwrap().contiguous()),
     );
     let out: Vec<_> = out.iter().map(|t| t.as_slice().unwrap().to_vec()).collect();
-    (bits(&out), waited)
+    (bits(&out), (forward, backward))
 }
 
 #[test]
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
-fn deferred_fused_forward_matches_immediate_bit_exact_metal() {
+fn deferred_classifier_forward_matches_immediate_bit_exact_metal() {
     let _serial = serial();
     let (want, waits_off) = run_forward(false);
     let (got, waits_on) = run_forward(true);
-    assert_eq!(got, want, "出力・損失・全 Var の勾配");
-    assert_eq!((waits_off, waits_on), (4, 1), "順伝播の完了待ち");
+    assert_eq!(got, want, "途中の値・損失・全 Var の勾配");
+    // 順伝播は融合 3 本と dropout、逆伝播は融合 3 本が、それぞれ 1 回にまとまる。
+    assert_eq!((waits_off, waits_on), ((4, 3), (1, 1)), "(順伝播, 逆伝播)");
 }
 
 /// 全結合の逆伝播の両辺の勾配の bit と、完了待ちの回数を返す。
