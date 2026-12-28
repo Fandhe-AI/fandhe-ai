@@ -281,6 +281,8 @@ pub(crate) fn dropout(
 }
 
 /// 左辺が未確定の rank 2 の `matmul`。右辺は先に確定させる。
+///
+/// 右辺が詰まった行優先でないとき（転置 view など）は、待つ版が別のカーネルを使いうるので積まない。
 pub(crate) fn matmul(
     tape: &Tape,
     lhs: NodeId,
@@ -295,12 +297,16 @@ pub(crate) fn matmul(
         if n == 0 || device_value(&nodes, lhs).is_none() {
             return Ok(None);
         }
-        let b = materialize_fallible(&nodes, ops, rhs)?.contiguous();
+        let b = materialize_fallible(&nodes, ops, rhs)?;
         // 右辺も保留分なら、いまの確定で左辺の値も決まっている。
         let Some(a) = device_value(&nodes, lhs) else {
             return Ok(None);
         };
-        (a, b, GemmNnDims { m, n, k })
+        // `is_contiguous()` は長さ 1 の軸を見ないので、`[k, 1]` の転置 view を通してしまう。
+        if b.strides() != [n as isize, 1] {
+            return Ok(None);
+        }
+        (a, b.clone(), GemmNnDims { m, n, k })
     };
     let Some(mem) = ops.memory_ops() else {
         return Ok(None);

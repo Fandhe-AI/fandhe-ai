@@ -137,16 +137,21 @@ fn deferred_conv_backward_matches_immediate_bit_exact_metal() {
 }
 
 /// 融合順伝播 3 本 → cat → dropout → 全結合（C3 の分類器の形）を流し、途中の値・損失・全勾配の bit と、
-/// (出力を読むまで, 逆伝播) の完了待ちの回数を返す。
-fn run_forward(defer: bool) -> (Vec<Vec<u32>>, (usize, usize)) {
+/// (出力を読むまで, 逆伝播) の完了待ちの回数を返す。`transposed` は全結合の重みを転置 view で渡す。
+fn run_forward(defer: bool, classes: usize, transposed: bool) -> (Vec<Vec<u32>>, (usize, usize)) {
     let (n, l, e, cout) = FUSED_DIMS;
     let tape = fandhe_ai::tape_for(Device::Metal).unwrap();
     let _guard = __conv_backward_defer_scope(defer);
     fandhe_ai_autodiff::manual_seed(7);
     let emb = tape.var(&t(1, &[n, l, e]));
     let x = emb.transpose(1, 2).unwrap();
-    let head_w = tape.var(&t(30, &[3 * cout, 4]));
-    let head_b = tape.var(&t(31, &[4]));
+    let head_w = if transposed {
+        let w = tape.var(&t(30, &[classes, 3 * cout]));
+        w.transpose(0, 1).unwrap()
+    } else {
+        tape.var(&t(30, &[3 * cout, classes]))
+    };
+    let head_b = tape.var(&t(31, &[classes]));
     let params: Vec<_> = KS
         .iter()
         .map(|&k| {
@@ -188,11 +193,24 @@ fn run_forward(defer: bool) -> (Vec<Vec<u32>>, (usize, usize)) {
 #[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
 fn deferred_classifier_forward_matches_immediate_bit_exact_metal() {
     let _serial = serial();
-    let (want, waits_off) = run_forward(false);
-    let (got, waits_on) = run_forward(true);
+    let (want, waits_off) = run_forward(false, 4, false);
+    let (got, waits_on) = run_forward(true, 4, false);
     assert_eq!(got, want, "途中の値・損失・全 Var の勾配");
     // 順伝播は 1 回。逆伝播は全結合の 2 本が 1 回、融合逆伝播の 3 本が 1 回にまとまる。
     assert_eq!((waits_off, waits_on), ((6, 5), (1, 2)), "(順伝播, 逆伝播)");
+}
+
+/// 待つ版の行列積は、右辺が転置 view のとき別のカーネルを使う。続けて積まず、その経路に任せる。
+#[test]
+#[ignore = "Metal 実機（Apple Silicon）依存。CI では実行しない"]
+fn transposed_weight_matches_immediate_bit_exact_metal() {
+    let _serial = serial();
+    // 1 列の転置 view は `is_contiguous()` が真になる。
+    for classes in [4, 1, 32] {
+        let (want, _) = run_forward(false, classes, true);
+        let (got, _) = run_forward(true, classes, true);
+        assert!(got == want, "{classes} 列");
+    }
 }
 
 /// 全結合の逆伝播の両辺の勾配の bit と、完了待ちの回数を返す。

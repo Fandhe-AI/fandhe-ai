@@ -893,6 +893,10 @@ enum Head {
     ReluAfter,
     /// 右辺も同じ組の未確定の値。
     PendingRhs,
+    /// 右辺が確定済みの転置 view。
+    TransposedRhs,
+    /// 右辺が 1 列の転置 view（`is_contiguous()` は真）。
+    TransposedColumn,
     /// 全結合までを checkpoint 区間に入れる。
     Checkpoint,
 }
@@ -921,12 +925,18 @@ fn head<'t>(tape: &'t Tape, x: &Var<'t>, head: Head, vars: &mut Vec<Var<'t>>) ->
     } else {
         cat.dropout(0.5, true).unwrap()
     };
-    let w = if head == Head::PendingRhs {
-        h.transpose(0, 1).unwrap()
-    } else {
-        t(40, &[if head == Head::Single { COUT } else { 3 * COUT }, 5])
+    let k = if head == Head::Single { COUT } else { 3 * COUT };
+    let n = match head {
+        Head::PendingRhs => N,
+        Head::TransposedColumn => 1,
+        _ => 5,
     };
-    let b = t(41, &[if head == Head::PendingRhs { N } else { 5 }]);
+    let w = match head {
+        Head::PendingRhs => h.transpose(0, 1).unwrap(),
+        Head::TransposedRhs | Head::TransposedColumn => t(40, &[n, k]).transpose(0, 1).unwrap(),
+        _ => t(40, &[k, n]),
+    };
+    let b = t(41, &[n]);
     vars.extend([w, b]);
     let m = h.matmul(&w).unwrap();
     if head == Head::ReadBetween {
@@ -996,6 +1006,17 @@ fn small_ops_after_fused_forwards_share_the_wait() {
             let (_, got) = run_head(shape, Forward::Ok, Small::Unsupported(part));
             assert_eq!(got, want, "{shape:?} {part:?}");
         }
+    }
+}
+
+/// 転置 view の右辺は、待つ版が別のカーネルを使いうるので、続けて積まない。
+#[test]
+fn matmul_with_a_transposed_rhs_is_not_deferred() {
+    for shape in [Head::TransposedRhs, Head::TransposedColumn] {
+        let (_, want) = run_head(shape, Forward::Off, Small::Ok);
+        // 積んでいれば失敗が残り、`run_head` の中の読み出しが失敗する。
+        let (calls, got) = run_head(shape, Forward::Ok, Small::FailsLater(Part::Matmul));
+        assert_eq!((calls, got), (1, want), "{shape:?}");
     }
 }
 
