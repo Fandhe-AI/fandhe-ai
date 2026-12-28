@@ -654,6 +654,66 @@ fn reset_discards_unread_forwards() {
     assert_eq!(c.buffers.load(Ordering::SeqCst), 6);
 }
 
+/// 保留分を残した `Tape` を別スレッドへ移すと、`Var` は移せないので保留ノードは読めず、結果は捨てられる。
+/// 移した先の計算（同じ葉を入力に使うものも含む）と、移した元のスレッドの別のテープには混ざらない。
+#[test]
+fn moving_a_tape_with_unread_forwards_keeps_both_threads_correct() {
+    let input = || Tensor::new(fill(1, N * L * E), &[N, E, L]).unwrap();
+    let step = |tape: &Tape, x: &Var<'_>| {
+        let mut vars = vec![];
+        let ys = three_forwards(tape, x, &mut vars);
+        let cat = Var::cat(&ys, 1).unwrap();
+        let loss = cat.mul(&cat).unwrap().sum(None).unwrap();
+        let grads = tape.backward(&loss).unwrap();
+        let mut out = vec![bits_of(&cat.to_tensor())];
+        out.push(bits_of(grads.get(x).unwrap().unwrap()));
+        out.extend(vars.iter().map(|v| bits_of(grads.get(v).unwrap().unwrap())));
+        out
+    };
+    let (plain, _) = forward_tape(Forward::Off);
+    let want = step(&plain, &plain.var(&input()));
+
+    let (tape, moved) = forward_tape(Forward::Ok);
+    let x = tape.var(&input());
+    three_forwards(&tape, &x, &mut vec![]);
+    let calls = moved.calls.clone();
+    let got = std::thread::spawn(move || {
+        // 取り直せるのは葉だけで、全部読んでも保留分の読み戻しは起きない。
+        let leaves: Vec<_> = (0..tape.len()).filter_map(|i| tape.leaf(i)).collect();
+        assert!((1..tape.len()).contains(&leaves.len()));
+        leaves.iter().for_each(|v| drop(v.to_tensor()));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        step(&tape, &tape.leaf(0).unwrap())
+    })
+    .join()
+    .unwrap();
+    assert_eq!(got, want);
+    // 移した先の 1 step だけが読み戻す（移す前の 3 本は混ざらない）。
+    let read = moved.buffers.load(Ordering::SeqCst);
+
+    let (here, stayed) = forward_tape(Forward::Ok);
+    assert_eq!(step(&here, &here.var(&input())), want);
+    assert_eq!(stayed.buffers.load(Ordering::SeqCst), read);
+}
+
+/// GPU の失敗を残した保留分ごと `Tape` を移しても、移した先の計算は失敗を引き継がない。
+#[test]
+fn failure_of_unread_forwards_does_not_follow_a_moved_tape() {
+    let (tape, _) = forward_tape(Forward::FailsLater);
+    let x = tape.var(&Tensor::new(fill(1, N * L * E), &[N, E, L]).unwrap());
+    three_forwards(&tape, &x, &mut vec![]);
+    std::thread::spawn(move || {
+        let x = tape.leaf(0).unwrap();
+        let w = tape.var(&Tensor::new(fill(2, COUT * E * 3), &[COUT, E, 3]).unwrap());
+        let y = x.conv1d_relu_masked_max(&w, None, 1, None).unwrap();
+        let loss = y.sum(None).unwrap();
+        assert!(loss.to_tensor().host_slice()[0].is_finite());
+        tape.backward(&loss).unwrap();
+    })
+    .join()
+    .unwrap();
+}
+
 /// GPU の失敗は、最初に値を使う演算が `Err` で返し、同じ組のほかの出力も以後は使えない。
 #[test]
 fn forward_failure_surfaces_at_first_use() {
