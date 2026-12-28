@@ -34,12 +34,12 @@ fn fill(seed: u64, n: usize) -> Vec<f32> {
 /// ゲートを `true` にし、`download_many` の呼び出しを数える CPU ラッパー。
 struct Gated {
     inner: CpuBackendOps,
+    /// 装置上の加算を未対応にする（dX を合流できない backend）。
+    no_device_add: bool,
     device: Device,
     many_calls: Arc<AtomicUsize>,
     many_buffers: Arc<AtomicUsize>,
     submits: Arc<AtomicUsize>,
-    /// 装置上の加算を未対応にする（dX を合流できない backend）。
-    no_device_add: bool,
 }
 
 struct Counters {
@@ -55,11 +55,11 @@ fn gated(device: Device) -> (Gated, Counters) {
     (
         Gated {
             inner: CpuBackendOps::new(),
+            no_device_add: false,
             device,
             many_calls: calls.clone(),
             many_buffers: buffers.clone(),
             submits: submits.clone(),
-            no_device_add: false,
         },
         Counters {
             calls,
