@@ -3110,6 +3110,10 @@ impl<'t> Var<'t> {
         let shapes: Vec<Vec<usize>> = vars.iter().map(|v| v.shape()).collect();
         let shape_refs: Vec<&[usize]> = shapes.iter().map(|s| s.as_slice()).collect();
         let out_shape = concat_out_shape(&shape_refs, dim).map_err(AutodiffError::Shape)?;
+        let ids: Vec<NodeId> = vars.iter().map(|v| v.id).collect();
+        if let Some(id) = crate::conv_pool_forward_defer::cat(first.tape, &ids, dim, &out_shape) {
+            return Ok(Var::from_raw(first.tape, id));
+        }
 
         // `Tape::push_eager` に渡す forward 値を計算するため、全入力を
         // 層 1 で実体化してから所有値として持ち出す（`nodes` の
@@ -3127,13 +3131,9 @@ impl<'t> Var<'t> {
         let refs: Vec<&Tensor<f32>> = materialized.iter().collect();
         let value = concat_with_fallback(first.tape.ops(), &refs, dim, &out_shape)?;
 
-        let id = first.tape.push_eager(
-            Op::Concat {
-                inputs: vars.iter().map(|v| v.id).collect(),
-                dim,
-            },
-            value,
-        );
+        let id = first
+            .tape
+            .push_eager(Op::Concat { inputs: ids, dim }, value);
         Ok(Var::from_raw(first.tape, id))
     }
 

@@ -688,8 +688,9 @@ fn fused_forwards_share_one_wait() {
         let load = |a: &AtomicUsize| a.load(Ordering::SeqCst);
         let pushed = (load(&c.calls), load(&c.submits));
         let cat = Var::cat(&ys, 1).unwrap();
-        let read = (load(&c.calls), load(&c.buffers));
+        assert_eq!(load(&c.calls), 0, "cat は値を読まない");
         let loss = cat.mul(&cat).unwrap().sum(None).unwrap();
+        let read = (load(&c.calls), load(&c.buffers));
         let grads = tape.backward(&loss).unwrap();
         let mut out = vec![bits_of(&loss.to_tensor()), bits_of(&cat.to_tensor())];
         out.extend(vars.iter().map(|v| bits_of(grads.get(v).unwrap().unwrap())));
@@ -784,12 +785,13 @@ fn forward_failure_surfaces_at_first_use() {
     let (tape, _) = forward_tape(Forward::FailsLater);
     let x = embedding(&tape).transpose(1, 2).unwrap();
     let ys = three_forwards(&tape, &x, &mut vec![]);
-    let err = Var::cat(&ys, 1).err().unwrap();
+    let cat = Var::cat(&ys, 1).unwrap();
+    let err = cat.sum(None).err().unwrap();
     assert!(
         matches!(&err, AutodiffError::Backend(BackendError::KernelLaunchFailed(m)) if m == "gpu fault"),
         "{err:?}"
     );
-    for y in &ys {
+    for y in ys.iter().chain([&cat]) {
         assert!(y.sum(None).is_err());
         assert!(y.relu().sum(None).is_err());
     }
@@ -849,10 +851,14 @@ fn contract_violation_in_one_forward_fails_the_whole_group() {
     }
 }
 
-/// 融合 1 本に dropout を続ける形。
+/// 分類器の順伝播の形。
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Head {
-    /// そのまま続ける。
+    /// cat → dropout（C3 形）。
+    Full,
+    /// 推論と同じく dropout なし。
+    NoDropout,
+    /// 融合 1 本だけに dropout。
     Single,
     /// 途中の値を読みながら進む。
     ReadBetween,
@@ -870,13 +876,21 @@ fn head<'t>(tape: &'t Tape, x: &Var<'t>, head: Head, vars: &mut Vec<Var<'t>>) ->
     let _rng = RNG.lock().unwrap_or_else(|e| e.into_inner());
     fandhe_ai_autodiff::manual_seed(7);
     let ys = three_forwards(tape, x, vars);
-    let src = ys[0];
+    let cat = if head == Head::Single {
+        ys[0]
+    } else {
+        Var::cat(&ys, 1).unwrap()
+    };
     if head == Head::ReadBetween {
-        src.to_tensor();
+        cat.to_tensor();
     }
-    let h = src.dropout(0.5, true).unwrap();
+    let h = if head == Head::NoDropout {
+        cat
+    } else {
+        cat.dropout(0.5, true).unwrap()
+    };
     let out = if head == Head::ReluAfter { h.relu() } else { h };
-    vec![src, h, out]
+    vec![cat, h, out]
 }
 
 /// (損失を求めた時点の `download_many` の回数, 途中の値・損失・全勾配の bit 列)。
@@ -912,14 +926,17 @@ fn run_head(shape: Head, forward: Forward, small: Small) -> (usize, Vec<Vec<u32>
     (calls, out)
 }
 
-/// 融合順伝播に続く dropout は前段の確定を待たず、値と全勾配は待つ版と bit 一致する。
+/// 融合順伝播に続く cat・dropout は前段の確定を待たず、値と全勾配は待つ版と bit 一致する。
 #[test]
 fn small_ops_after_fused_forwards_share_the_wait() {
-    for shape in [
-        Head::Single,
-        Head::ReadBetween,
-        Head::ReluAfter,
-        Head::Checkpoint,
+    // (形, 勾配を持たない Var の数)。Single は使わない 2 枝の重みと bias。
+    for (shape, no_grad) in [
+        (Head::Full, 0),
+        (Head::NoDropout, 0),
+        (Head::Single, 4),
+        (Head::ReadBetween, 0),
+        (Head::ReluAfter, 0),
+        (Head::Checkpoint, 0),
     ] {
         let (none, want) = run_head(shape, Forward::Off, Small::Ok);
         assert_eq!(none, 0);
@@ -927,7 +944,7 @@ fn small_ops_after_fused_forwards_share_the_wait() {
         assert_eq!(calls, 1, "{shape:?}");
         assert_eq!(got, want, "{shape:?}");
         let empty = want.iter().filter(|v| v.is_empty()).count();
-        assert_eq!(empty, 4, "使わない 2 枝の重みと bias: {shape:?}");
+        assert_eq!(empty, no_grad, "{shape:?}");
         let (_, got) = run_head(shape, Forward::Ok, Small::Unsupported(Part::Dropout));
         assert_eq!(got, want, "{shape:?} dropout 未対応");
     }
@@ -936,27 +953,29 @@ fn small_ops_after_fused_forwards_share_the_wait() {
 /// 続けて積んだ演算の失敗も最初に値が要る演算の `Err` になり、同じ組のどのノードも以後は使えない。
 #[test]
 fn failure_of_a_small_op_fails_the_whole_group() {
-    for read_first in [false, true] {
-        let (mut ops, _) = gated(spoof());
-        (ops.forward, ops.small) = (Forward::Ok, Small::FailsLater(Part::Dropout));
-        let tape = Tape::new_with_ops(Box::new(ops));
-        let x = embedding(&tape).transpose(1, 2).unwrap();
-        let nodes = head(&tape, &x, Head::Single, &mut vec![]);
-        let y = nodes[2];
-        if read_first {
-            assert!(y.to_tensor().host_slice().iter().all(|v| v.is_nan()));
-        } else {
-            let err = y.sum(None).err().unwrap();
-            assert!(
-                matches!(&err, AutodiffError::Backend(BackendError::KernelLaunchFailed(m)) if m == "small fault"),
-                "{err:?}"
-            );
-        }
-        for v in &nodes {
-            assert!(v.sum(None).is_err());
-            assert!(v.relu().sum(None).is_err());
-            assert!(tape.backward(v).is_err());
-            assert!(v.to_tensor().host_slice().iter().all(|v| v.is_nan()));
+    for part in [Part::Dropout] {
+        for read_first in [false, true] {
+            let (mut ops, _) = gated(spoof());
+            (ops.forward, ops.small) = (Forward::Ok, Small::FailsLater(part));
+            let tape = Tape::new_with_ops(Box::new(ops));
+            let x = embedding(&tape).transpose(1, 2).unwrap();
+            let nodes = head(&tape, &x, Head::Full, &mut vec![]);
+            let y = nodes[2];
+            if read_first {
+                assert!(y.to_tensor().host_slice().iter().all(|v| v.is_nan()));
+            } else {
+                let err = y.sum(None).err().unwrap();
+                assert!(
+                    matches!(&err, AutodiffError::Backend(BackendError::KernelLaunchFailed(m)) if m == "small fault"),
+                    "{part:?} {err:?}"
+                );
+            }
+            for v in &nodes {
+                assert!(v.sum(None).is_err(), "{part:?}");
+                assert!(v.relu().sum(None).is_err(), "{part:?}");
+                assert!(tape.backward(v).is_err(), "{part:?}");
+                assert!(v.to_tensor().host_slice().iter().all(|v| v.is_nan()));
+            }
         }
     }
 }
