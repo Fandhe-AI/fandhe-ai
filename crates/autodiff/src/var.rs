@@ -359,6 +359,9 @@ impl<'t> Var<'t> {
         let lhs_shape = self.shape();
         let rhs_shape = other.shape();
         matmul_out_shape(&lhs_shape, &rhs_shape)?;
+        if let Some(id) = crate::conv_pool_forward_defer::matmul(self.tape, self.id, other.id)? {
+            return Ok(Var::from_raw(self.tape, id));
+        }
         let (lhs_val, rhs_val) = {
             let nodes = self.tape.nodes.borrow();
             let lhs_val = materialize_fallible(&nodes, self.tape.ops(), self.id)?.clone();
@@ -603,6 +606,11 @@ impl<'t> Var<'t> {
         let lhs_shape = self.shape();
         let rhs_shape = other.shape();
         let out_shape = broadcast_shape(&lhs_shape, &rhs_shape)?;
+        if let Some(id) =
+            crate::conv_pool_forward_defer::add(self.tape, self.id, other.id, &out_shape)?
+        {
+            return Ok(Var::from_raw(self.tape, id));
+        }
         // fan-in 事前実体化:
         // 2 本の未実体化枝を合流させる前に、合流後サイズが上限を超える
         // なら大きい方の枝を先に実体化する（`Tape::

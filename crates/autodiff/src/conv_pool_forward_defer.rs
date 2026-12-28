@@ -4,8 +4,8 @@
 //! 積んだノードは値を空のまま持ち、どれか 1 本の値が要る時点で、同じテープの保留分を完了待ち 1 回で
 //! まとめて読み戻す。数値は待つ経路と `to_bits` 一致（NaN はクラス一致）。
 //!
-//! - 続けて積む演算: 未確定の融合ノードを読む列方向の `cat` と `dropout`。前段の device buffer を読むので、
-//!   確定を待たない。
+//! - 続けて積む演算: 未確定の融合ノードを読む列方向の `cat`・`dropout`・rank 2 の `matmul` と、その
+//!   `matmul` に確定済みの値を足す `add`。どれも前段の device buffer を読むので、確定を待たない。
 //!   積めない形・backend では `None` を返し、呼び出し側が入力を確定させて待つ経路へ進む。
 //! - 置き場所: `DeviceBuffer` は `Send` でなく、`Tape: Send` は公開の契約なので、保留分はテープでなく
 //!   スレッドごとの表に置く。ノードは札（`Arc`）だけを持ち、札が消えた保留分は次に表へ触れたとき捨てる。
@@ -20,12 +20,14 @@ use std::sync::{Arc, Weak};
 
 use fandhe_ai_tensor_core::buffer::{DeviceBuffer, DeviceBufferView};
 use fandhe_ai_tensor_core::conv_pool_ref::ConvPoolForward;
-use fandhe_ai_tensor_core::replay_parts::{ColumnBlock, ConvPoolForwardDeviceArgs};
-use fandhe_ai_tensor_core::{BackendError, BackendOps, DispatchFailureCell, Tensor};
+use fandhe_ai_tensor_core::replay_parts::{ColumnBlock, ConvPoolForwardDeviceArgs, GemmNnDims};
+use fandhe_ai_tensor_core::{
+    BackendError, BackendOps, DeviceMatrixLayout, DispatchFailureCell, Tensor,
+};
 
 use crate::conv_pool_fused::{accept_forward, contract_err};
 use crate::error::AutodiffError;
-use crate::tape::{NodeId, Op, Tape, TapeNode, poisoned_err};
+use crate::tape::{NodeId, Op, Tape, TapeNode, materialize_fallible, poisoned_err};
 
 /// 順伝播が値と一緒に確定し、逆伝播が読むもの。
 #[derive(Debug, Clone)]
@@ -75,7 +77,7 @@ enum Work {
     },
     /// 列方向の `cat`。GPU では計算せず、読み戻した入力からホストで連結する。
     Cat,
-    /// 出力が値そのものの演算（`dropout`）。
+    /// 出力が値そのものの演算（`dropout`・`matmul`・`add`）。
     Value(Rc<DeviceBuffer<f32>>),
 }
 
@@ -276,6 +278,93 @@ pub(crate) fn dropout(
         }
         Ok(out)
     })
+}
+
+/// 左辺が未確定の rank 2 の `matmul`。右辺は先に確定させる。
+///
+/// 右辺が詰まった行優先でないとき（転置 view など）は、待つ版が別のカーネルを使いうるので積まない。
+pub(crate) fn matmul(
+    tape: &Tape,
+    lhs: NodeId,
+    rhs: NodeId,
+) -> Result<Option<NodeId>, AutodiffError> {
+    let ops = tape.ops();
+    let (a, b, dims) = {
+        let nodes = tape.nodes.borrow();
+        let (&[m, k], &[_, n]) = (&nodes[lhs.0].shape[..], &nodes[rhs.0].shape[..]) else {
+            return Ok(None);
+        };
+        if n == 0 || device_value(&nodes, lhs).is_none() {
+            return Ok(None);
+        }
+        let b = materialize_fallible(&nodes, ops, rhs)?;
+        // 右辺も保留分なら、いまの確定で左辺の値も決まっている。
+        let Some(a) = device_value(&nodes, lhs) else {
+            return Ok(None);
+        };
+        // `is_contiguous()` は長さ 1 の軸を見ないので、`[k, 1]` の転置 view を通してしまう。
+        if b.strides() != [n as isize, 1] {
+            return Ok(None);
+        }
+        (a, b.clone(), GemmNnDims { m, n, k })
+    };
+    let Some(mem) = ops.memory_ops() else {
+        return Ok(None);
+    };
+    let inputs = vec![a, Rc::new(mem.upload(&b).map_err(AutodiffError::Backend)?)];
+    let shape = [dims.m, dims.n];
+    follow(
+        tape,
+        (Op::MatMul(lhs, rhs), shape.to_vec()),
+        inputs,
+        |bufs, token| {
+            let mut out = mem.alloc_zeroed(&shape)?;
+            let a_shape = [dims.m, dims.k];
+            let a = DeviceBufferView::new(&bufs[0], 0, &a_shape)?;
+            let b = DeviceBufferView::new(&bufs[1], 0, b.shape())?;
+            ops.gemm_nn_auto_tracked(a, b, dims, &mut out, 0, token)?;
+            Ok(out)
+        },
+    )
+}
+
+/// 未確定の `matmul` に、確定済みの値（bias）を足す `add`。
+pub(crate) fn add(
+    tape: &Tape,
+    lhs: NodeId,
+    rhs: NodeId,
+    shape: &[usize],
+) -> Result<Option<NodeId>, AutodiffError> {
+    let ops = tape.ops();
+    let (a, b) = {
+        let nodes = tape.nodes.borrow();
+        let (l, r) = (&nodes[lhs.0], &nodes[rhs.0]);
+        if !matches!(l.op, Op::MatMul(..)) || l.shape != shape || r.recompute_failed.get() {
+            return Ok(None);
+        }
+        let (Some(a), Some(b)) = (device_value(&nodes, lhs), r.value.get()) else {
+            return Ok(None);
+        };
+        (a, b.broadcast_to(shape).map_err(AutodiffError::Shape)?)
+    };
+    let Some(mem) = ops.memory_ops() else {
+        return Ok(None);
+    };
+    let b = mem
+        .upload(&b.contiguous())
+        .map_err(AutodiffError::Backend)?;
+    let op = Op::Add(lhs, rhs);
+    follow(
+        tape,
+        (op, shape.to_vec()),
+        vec![a, Rc::new(b)],
+        |bufs, token| {
+            let layout = DeviceMatrixLayout::RowMajor;
+            let a = DeviceBufferView::new(&bufs[0], 0, shape)?;
+            let b = DeviceBufferView::new(&bufs[1], 0, shape)?;
+            ops.residual_add_device_tracked(a, layout, b, layout, token)
+        },
+    )
 }
 
 /// 同じ入力ノードの保留分が送った device buffer（ノードの値は不変なので共有できる）。
