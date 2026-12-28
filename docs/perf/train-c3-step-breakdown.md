@@ -3798,7 +3798,8 @@ CPU はこの経路に入らない（`conv2d_backward_prefers_resident` が偽�
 
 - 条件: Apple M5（10 コア）・macOS 26.6.2・電源接続・低電力モードオフ。1 本ごとに 1 分 load average が 7 未満になるのを待ち、
   前後を交互に測った。
-- 直す前は `d3179f5bd`。利用側と同じ形のループ（T=135・batch 64・40 epoch・seed 42〜44）を使った。
+- 直す前は `d3179f5bd`、直した後は #5336（`5389c96ce`）。利用側と同じ形のループ（T=135・batch 64・40 epoch・
+  seed 42〜44）を使った。
 - 値は診断値で、baseline にしない。
 
 ### 53.1 1 step の内訳
