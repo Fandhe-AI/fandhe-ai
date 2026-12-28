@@ -361,8 +361,9 @@ pub(crate) fn conv1d_relu_add_max_core<'t>(
     let begun =
         conv_pool_forward_defer::begin(&tape.nodes.borrow(), tape.ops(), x.node_id(), &inputs)
             .map_err(AutodiffError::Backend)?;
-    if let Some(state) = begun {
-        let id = tape.push_deferred(op(state, xv), out_shape.to_vec());
+    if let Some(ticket) = begun {
+        let op = op(ForwardState::default(), xv);
+        let id = tape.push_deferred(op, out_shape.to_vec(), Some(ticket));
         bump(|s| s.fwd_fused += 1);
         return Ok(Var::from_raw(tape, id));
     }

@@ -31,18 +31,19 @@ pub(crate) struct ForwardAux {
     pub(crate) dense_bwd: bool,
 }
 
-/// 融合ノードの順伝播の状態。`aux` は値と同時に確定する。`ticket` は保留分の札（待つ版では `None`）。
+/// 融合ノードの順伝播の状態。`aux` は値と同時に確定する。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ForwardState {
     aux: OnceCell<ForwardAux>,
-    ticket: Option<Arc<()>>,
 }
+
+/// 保留分を指す札。ノード（`TapeNode::ticket`）が持ち、ノードが消えれば保留分も捨てられる。
+pub(crate) type Ticket = Arc<()>;
 
 impl ForwardState {
     pub(crate) fn ready(aux: ForwardAux) -> Self {
         Self {
             aux: OnceCell::from(aux),
-            ticket: None,
         }
     }
 
@@ -79,7 +80,8 @@ fn with_table<R>(f: impl FnOnce(&mut Vec<Pending>) -> R) -> Option<R> {
         .flatten()
 }
 
-fn position(table: &[Pending], ticket: &Arc<()>) -> Option<usize> {
+fn position(table: &[Pending], node: &TapeNode) -> Option<usize> {
+    let ticket = node.ticket.as_ref()?;
     table
         .iter()
         .position(|e| std::ptr::eq(e.ticket.as_ptr(), Arc::as_ptr(ticket)))
@@ -103,7 +105,7 @@ pub(crate) fn begin(
     ops: &dyn BackendOps,
     input: NodeId,
     args: &ForwardInputs<'_>,
-) -> Result<Option<ForwardState>, BackendError> {
+) -> Result<Option<Ticket>, BackendError> {
     let Some(mem) = ops.memory_ops().filter(|_| {
         crate::conv_backward_resident::defer_enabled() && ops.conv2d_forward_prefers_resident()
     }) else {
@@ -149,10 +151,7 @@ pub(crate) fn begin(
         token,
     };
     // 表に置けなければ（TLS の破棄中）待つ版へ進む。
-    Ok(with_table(|t| t.push(entry)).map(|()| ForwardState {
-        aux: OnceCell::new(),
-        ticket: Some(ticket),
-    }))
+    Ok(with_table(|t| t.push(entry)).map(|()| ticket))
 }
 
 /// 同じ入力ノードの保留分が送った device buffer（ノードの値は不変なので共有できる）。
@@ -162,8 +161,8 @@ fn shared_x(nodes: &[TapeNode], input: NodeId) -> Option<Rc<DeviceBuffer<f32>>> 
             return None;
         }
         nodes.iter().rev().find_map(|n| match &n.op {
-            Op::Conv1dReluAddMax { input: i, fwd, .. } if *i == input => {
-                position(t, fwd.ticket.as_ref()?).map(|k| Rc::clone(&t[k].x_dev))
+            Op::Conv1dReluAddMax { input: i, .. } if *i == input => {
+                position(t, n).map(|k| Rc::clone(&t[k].x_dev))
             }
             _ => None,
         })
@@ -171,7 +170,7 @@ fn shared_x(nodes: &[TapeNode], input: NodeId) -> Option<Rc<DeviceBuffer<f32>>> 
     .flatten()
 }
 
-/// 値の空いた融合ノード `id` の値と [`ForwardAux`] を確定する。ほかのノードと確定済みでは何もしない。
+/// 札を持つノード `id` の値と [`ForwardAux`] を確定する。ほかのノードと確定済みでは何もしない。
 ///
 /// 同じテープの保留分は完了待ち 1 回（`download_many` 1 回）でまとめて確定する。
 pub(crate) fn settle(
@@ -180,16 +179,14 @@ pub(crate) fn settle(
     id: NodeId,
 ) -> Result<(), AutodiffError> {
     let node = &nodes[id.0];
-    if !matches!(node.op, Op::Conv1dReluAddMax { .. }) || node.value.get().is_some() {
+    if node.ticket.is_none() || node.value.get().is_some() {
         return Ok(());
     }
     poisoned_err(node)?;
     let group: Vec<(usize, Pending)> = with_table(|t| {
         let mut group = Vec::new();
         for (i, n) in nodes.iter().enumerate() {
-            if let Op::Conv1dReluAddMax { fwd, .. } = &n.op
-                && let Some(k) = fwd.ticket.as_ref().and_then(|k| position(t, k))
-            {
+            if let Some(k) = position(t, n) {
                 group.push((i, t.remove(k)));
             }
         }
