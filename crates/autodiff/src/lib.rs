@@ -207,6 +207,7 @@ pub mod conv_backward_resident;
 #[doc(hidden)]
 pub mod conv_forward_resident;
 mod conv_pool_backward_defer;
+mod conv_pool_forward_defer;
 // conv1d→relu→マスク加算→max の内部融合 Op の入口と診断（facade へは再公開しない）。
 #[doc(hidden)]
 pub mod conv_pool_fused;

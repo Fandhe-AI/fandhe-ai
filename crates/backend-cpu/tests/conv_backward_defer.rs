@@ -1,4 +1,4 @@
-//! conv 逆伝播の読み戻しの遅延（`backward_run` の保留・一括読み戻し）の CPU 検証。
+//! conv 逆伝播の読み戻しの遅延（`backward_run` の保留・一括読み戻し）と、融合順伝播の読み戻しの遅延の CPU 検証。
 //!
 //! 能力ゲートを `true` にした CPU ラッパーで、`download_many` の呼び出し回数と
 //! 勾配の bit 一致（遅延あり／なし）を確かめる。
@@ -6,12 +6,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use fandhe_ai_autodiff::Tape;
 use fandhe_ai_autodiff::conv_backward_resident::__conv_backward_defer_scope;
 use fandhe_ai_autodiff::conv_pool_fused::__conv_pool_fused_stats_take;
+use fandhe_ai_autodiff::{AutodiffError, Tape, Var};
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolForward, ConvPoolGrads, ConvPoolNeed};
-use fandhe_ai_tensor_core::replay_parts::ConvPoolBackwardDeviceArgs;
+use fandhe_ai_tensor_core::replay_parts::{ConvPoolBackwardDeviceArgs, ConvPoolForwardDeviceArgs};
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, Device, DeviceBuffer, DeviceBufferView,
     DeviceMatrixLayout, DispatchFailureCell, MemoryOps, Tensor,
@@ -38,6 +38,18 @@ struct Gated {
     many_calls: Arc<AtomicUsize>,
     many_buffers: Arc<AtomicUsize>,
     submits: Arc<AtomicUsize>,
+    /// 融合順伝播も待たずに積むか。
+    forward: Forward,
+}
+
+/// 融合順伝播の待たない版のふるまい。
+#[derive(Clone, Copy, PartialEq)]
+enum Forward {
+    /// 能力ゲートが偽（待つ版を使う）。
+    Off,
+    Ok,
+    /// 幅 5 の 1 本が GPU 上で失敗する（積むのは成功し、token にだけ残る）。
+    FailsLater,
 }
 
 struct Counters {
@@ -57,6 +69,7 @@ fn gated(device: Device) -> (Gated, Counters) {
             many_calls: calls.clone(),
             many_buffers: buffers.clone(),
             submits: submits.clone(),
+            forward: Forward::Off,
         },
         Counters {
             calls,
@@ -141,6 +154,22 @@ impl BackendOps for Gated {
     }
     fn conv2d_backward_prefers_resident(&self) -> bool {
         true
+    }
+    fn conv2d_forward_prefers_resident(&self) -> bool {
+        self.forward != Forward::Off
+    }
+    fn conv1d_relu_add_max_forward_tracked(
+        &self,
+        args: ConvPoolForwardDeviceArgs<'_>,
+        pooled: &mut DeviceBuffer<f32>,
+        arg: &mut DeviceBuffer<f32>,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        if self.forward == Forward::FailsLater && args.w.shape()[2] == 5 {
+            token.set(BackendError::KernelLaunchFailed("gpu fault".into()));
+        }
+        self.inner
+            .conv1d_relu_add_max_forward_tracked(args, pooled, arg, token)
     }
     fn supports_conv1d_relu_add_max_forward(
         &self,
@@ -526,4 +555,124 @@ fn fused_backwards_keep_bits_with_other_paths_between() {
         assert_eq!(submits, if shape == Fused::Mixed { 3 } else { 2 });
         assert_eq!(got, want);
     }
+}
+
+/// 融合 3 本を続けて積む。
+fn three_forwards<'t>(tape: &'t Tape, x: &Var<'t>, vars: &mut Vec<Var<'t>>) -> Vec<Var<'t>> {
+    KS.iter()
+        .map(|&k| {
+            let t = |seed: u64, dims: &[usize]| {
+                tape.var(&Tensor::new(fill(seed, dims.iter().product()), dims).unwrap())
+            };
+            let (w, b) = (t(10 + k as u64, &[COUT, E, k]), t(20 + k as u64, &[COUT]));
+            vars.extend([w, b]);
+            x.conv1d_relu_masked_max(&w, Some(&b), k / 2, None).unwrap()
+        })
+        .collect()
+}
+
+fn forward_tape(forward: Forward) -> (Tape, Counters) {
+    let (mut ops, c) = gated(spoof());
+    ops.forward = forward;
+    (Tape::new_with_ops(Box::new(ops)), c)
+}
+
+fn embedding(tape: &Tape) -> Var<'_> {
+    tape.var(&Tensor::new(fill(1, N * L * E), &[N, L, E]).unwrap())
+}
+
+fn bits_of(t: &Tensor<f32>) -> Vec<u32> {
+    t.host_slice().iter().map(|f| f.to_bits()).collect()
+}
+
+/// 待ちは最初に値が要る演算の 1 回だけで、出力と全勾配は待つ版と bit 一致する。
+#[test]
+fn fused_forwards_share_one_wait() {
+    let run = |forward| {
+        let (tape, c) = forward_tape(forward);
+        let emb = embedding(&tape);
+        let x = emb.transpose(1, 2).unwrap();
+        let mut vars = vec![emb];
+        let ys = three_forwards(&tape, &x, &mut vars);
+        let load = |a: &AtomicUsize| a.load(Ordering::SeqCst);
+        let pushed = (load(&c.calls), load(&c.submits));
+        let cat = Var::cat(&ys, 1).unwrap();
+        let read = (load(&c.calls), load(&c.buffers));
+        let loss = cat.mul(&cat).unwrap().sum(None).unwrap();
+        let grads = tape.backward(&loss).unwrap();
+        let mut out = vec![bits_of(&loss.to_tensor()), bits_of(&cat.to_tensor())];
+        out.extend(vars.iter().map(|v| bits_of(grads.get(v).unwrap().unwrap())));
+        (pushed, read, out)
+    };
+    let (pushed, read, want) = run(Forward::Off);
+    assert_eq!((pushed, read), ((0, 0), (0, 0)));
+    let (pushed, read, got) = run(Forward::Ok);
+    assert_eq!((pushed, read), ((0, 3), (1, 6)));
+    assert_eq!(got, want);
+}
+
+/// 値を読む前に `reset` したテープの保留分は、次の読み戻しに混ざらない。
+#[test]
+fn reset_discards_unread_forwards() {
+    let (mut tape, c) = forward_tape(Forward::Ok);
+    three_forwards(
+        &tape,
+        &embedding(&tape).transpose(1, 2).unwrap(),
+        &mut vec![],
+    );
+    tape.reset();
+    let x = embedding(&tape).transpose(1, 2).unwrap();
+    let ys = three_forwards(&tape, &x, &mut vec![]);
+    ys[0].sum(None).unwrap();
+    assert_eq!(c.buffers.load(Ordering::SeqCst), 6);
+}
+
+/// GPU の失敗は、最初に値を使う演算が `Err` で返し、同じ組のほかの出力も以後は使えない。
+#[test]
+fn forward_failure_surfaces_at_first_use() {
+    let (tape, _) = forward_tape(Forward::FailsLater);
+    let x = embedding(&tape).transpose(1, 2).unwrap();
+    let ys = three_forwards(&tape, &x, &mut vec![]);
+    let err = Var::cat(&ys, 1).err().unwrap();
+    assert!(
+        matches!(&err, AutodiffError::Backend(BackendError::KernelLaunchFailed(m)) if m == "gpu fault"),
+        "{err:?}"
+    );
+    for y in &ys {
+        assert!(y.sum(None).is_err());
+        assert!(y.relu().sum(None).is_err());
+    }
+}
+
+/// `Err` を返せない `to_tensor` は NaN を返し、続く演算と逆伝播は `Err` になる。
+#[test]
+fn forward_failure_is_visible_through_to_tensor() {
+    let (tape, _) = forward_tape(Forward::FailsLater);
+    let x = embedding(&tape).transpose(1, 2).unwrap();
+    let ys = three_forwards(&tape, &x, &mut vec![]);
+    for y in &ys {
+        assert!(y.to_tensor().host_slice().iter().all(|v| v.is_nan()));
+        assert!(y.relu().to_tensor().shape() == [N, COUT]);
+        assert!(y.sum(None).is_err());
+    }
+}
+
+/// 間に演算を挟まず逆伝播を始めても、失敗は `backward` の `Err` になる。
+#[test]
+fn forward_failure_surfaces_from_backward() {
+    let _ = __conv_pool_fused_stats_take();
+    let (tape, _) = forward_tape(Forward::FailsLater);
+    let x = embedding(&tape).transpose(1, 2).unwrap();
+    let w = tape.var(&Tensor::new(fill(2, COUT * E * 5), &[COUT, E, 5]).unwrap());
+    let y = x.conv1d_relu_masked_max(&w, None, 2, None).unwrap();
+    let stats = __conv_pool_fused_stats_take();
+    assert_eq!(stats.fwd_fused, 1, "{stats:?}");
+    let err = tape.backward(&y).err();
+    assert!(
+        matches!(
+            &err,
+            Some(AutodiffError::Backend(BackendError::KernelLaunchFailed(_)))
+        ),
+        "{err:?}"
+    );
 }

@@ -589,9 +589,9 @@ pub(crate) enum Op {
     /// conv1d → relu → マスク加算 → 時間軸 max の融合ノード（内部 Op。`crate::conv_pool_fused`・
     /// 設計 `docs/autodiff-conv-pool-fused-op-design.md`）。値は pooled `[N, O]`。
     ///
-    /// - 常に実体化済み（`push_eager`）。`mask` は勾配を持たない（入口が拒否する）
-    /// - `arg`: `[N, O]` の first-match 時間位置。relu のゲートが閉じた lane は `-1`
-    /// - `dense_bwd`: pooled に非有限がある、または backend が申告した（密な逆伝播〈層 B〉で eager と同じ VJP を再計算する合図）
+    /// - `mask` は勾配を持たない（入口が拒否する）
+    /// - `fwd`: 逆伝播が読む `arg`・`dense_bwd`。待たずに積んだノードは値とともに空で、最初に値が要る
+    ///   時点で確定する（`crate::conv_pool_forward_defer`）
     /// - `x_packed`: `input` の値を行優先の連続バッファにしたもの。同じ `input` の融合ノードと逆伝播で共有する
     /// - checkpoint 非適格・create_graph 非対応（子テープで再生できる演算列を持たない）
     Conv1dReluAddMax {
@@ -600,8 +600,7 @@ pub(crate) enum Op {
         bias: Option<NodeId>,
         mask: NodeId,
         padding: usize,
-        arg: Tensor<i32>,
-        dense_bwd: bool,
+        fwd: crate::conv_pool_forward_defer::ForwardState,
         x_packed: Tensor<f32>,
     },
     /// `Var::reshape` が記録する view ノード（親 #1043「カーネル融合・autodiff 実行モデルの強化」）。出力 shape は
@@ -1789,7 +1788,7 @@ impl Op {
     /// 値が空の本 Op のノードが遅延ノード（`is_deferred_node`）。
     /// 設計: `docs/autodiff-fill-relu-masked-fill-amax-fusion-decision.md` §3 案 (a)。
     pub(crate) fn is_deferred_eager(&self) -> bool {
-        matches!(self, Op::MaskedFill { .. })
+        matches!(self, Op::MaskedFill { .. } | Op::Conv1dReluAddMax { .. })
     }
 
     /// `grad::vjp` の該当分岐が自ノードの出力値（`out_value`）を読むか。
@@ -4139,20 +4138,26 @@ fn release_checkpoint_region(nodes: &mut [TapeNode], lo: usize, output: usize) {
     }
 }
 
-/// 値が空の遅延ノード（`Op::is_deferred_eager`）か。`MaskedFill` は checkpoint 非適格で値が解放
-/// されないため、値が空なら遅延ノードに限られる（`is_checkpoint_eligible` の `MaskedFill` 行と対）。
+/// 値が空の遅延ノード（`Op::is_deferred_eager`）か。どの該当 Op も checkpoint 非適格で値が解放
+/// されないため、値が空なら遅延ノードに限られる（`is_checkpoint_eligible` と対）。
 pub(crate) fn is_deferred_node(node: &TapeNode) -> bool {
     node.op.is_deferred_eager() && node.value.get().is_none() && !node.recompute
 }
 
-/// 遅延ノード（`Op::MaskedFill`）を入力から実体化して自ノードの `OnceCell` へ設定する（層 1）。
-/// eager 経路（`Var::masked_fill`）と同じ関数・同じ順で計算するため値は bit 一致。
+/// 遅延ノードを実体化して自ノードの `OnceCell` へ設定する（層 1）。値は eager 経路と bit 一致。
+/// `MaskedFill` は入力から計算し、`Conv1dReluAddMax` は積んだ結果を読み戻す。
 pub(crate) fn materialize_deferred_fallible<'a>(
     nodes: &'a [TapeNode],
     ops: &dyn BackendOps,
     id: NodeId,
 ) -> Result<&'a Tensor<f32>, AutodiffError> {
     let node = &nodes[id.0];
+    if matches!(node.op, Op::Conv1dReluAddMax { .. }) {
+        crate::conv_pool_forward_defer::settle(nodes, ops, id)?;
+        return node.value.get().ok_or_else(|| {
+            AutodiffError::Backward("materialize_deferred: 融合順伝播が未確定".into())
+        });
+    }
     let Op::MaskedFill { input, mask, value } = &node.op else {
         return Err(AutodiffError::Backward(
             "materialize_deferred: 遅延ノードが MaskedFill ではない（契約違反）".into(),
@@ -4262,7 +4267,7 @@ fn lazy_leaf_value(nodes: &[TapeNode], ops: &dyn BackendOps, n: usize) -> Tensor
 /// 実体化結果」として信頼せず `Err` を返す。呼び出し元（[`recompute_value`]・[`materialize_fallible`]・
 /// [`lazy_leaf_value_fallible`]・`value_of`（fallible 版）の 4 箇所すべて）はこのノードの
 /// キャッシュ済み値を読む前に本関数で検査する契約とする。
-fn poisoned_err(node: &TapeNode) -> Result<(), AutodiffError> {
+pub(crate) fn poisoned_err(node: &TapeNode) -> Result<(), AutodiffError> {
     if node.recompute_failed.get() {
         return Err(AutodiffError::Backward(
             "materialize: checkpoint 解放済みノードの再計算が過去にバックエンド実行失敗を\
@@ -4901,6 +4906,10 @@ pub(crate) fn materialize_non_fallible<'a>(
     ops: &dyn BackendOps,
     id: NodeId,
 ) -> &'a Tensor<f32> {
+    // 融合順伝播の確定は自ノードの `OnceCell` へ書くため、再入しないよう `get_or_init` の外で済ませる。
+    if matches!(nodes[id.0].op, Op::Conv1dReluAddMax { .. }) {
+        crate::conv_pool_forward_defer::settle_or_nan(nodes, ops, id);
+    }
     // `OnceCell::get_or_init`（設計書 §3.5.3 のスケッチどおり）は非
     // fallible なクロージャを取り `&self` のみで完結するため、層 1
     // （`materialize_fallible`）のような手動 set/get の 2 段階処理・
@@ -4972,7 +4981,9 @@ fn elementwise_leaves_poisoned(nodes: &[TapeNode], id: NodeId) -> bool {
     // `id` は本走査における「葉」そのもの（実体化済み、または対象外の
     // Op）であり、子孫を辿らず自身のフラグだけを見て即返せばよい。
     let is_unresolved_lazy_elementwise = |node: &TapeNode| -> bool {
-        node.value.get().is_none() && (node.op.is_lazy_elementwise() || node.op.is_deferred_eager())
+        node.value.get().is_none()
+            && !node.recompute_failed.get()
+            && (node.op.is_lazy_elementwise() || node.op.is_deferred_eager())
     };
 
     if !is_unresolved_lazy_elementwise(&nodes[id.0]) {

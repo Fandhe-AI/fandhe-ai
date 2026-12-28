@@ -9,12 +9,14 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use fandhe_ai_tensor_core::conv_pool_ref::{
-    ConvPoolGrads, ConvPoolNeed, ConvPoolPrecheckArgs, PAD_FILL, precheck, sparse_backward_ref,
+    ConvPoolForward, ConvPoolGrads, ConvPoolNeed, ConvPoolPrecheckArgs, PAD_FILL, precheck,
+    sparse_backward_ref,
 };
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, ScalarDType, Tensor, conv2d_out_shape,
 };
 
+use crate::conv_pool_forward_defer::{self, ForwardAux, ForwardInputs, ForwardState};
 use crate::error::AutodiffError;
 use crate::grad::{ConvTargets, conv2d_vjp_dispatch};
 use crate::tape::{NodeId, Op, TapeNode, materialize_fallible};
@@ -105,6 +107,10 @@ impl<'t> Var<'t> {
     ///   `T_out` が 1 以上にならないとき、大きすぎて確保できないとき、有効な位置が 1 つもない行があるとき（`AutodiffError::InvalidArgument`）。
     ///
     /// いずれもノードを積む前に返す。
+    ///
+    /// GPU の実行失敗は、Metal では戻り値の値を最初に使う演算か `backward` が `Err` で返す
+    /// （続けて呼んだ本メソッドの完了待ちを 1 回にまとめるため）。演算を挟まず `to_tensor` で読むと、
+    /// 失敗時の値は全要素 NaN になる。
     ///
     /// # 二階微分
     ///
@@ -269,7 +275,7 @@ fn packed_input(nodes: &[TapeNode], input: NodeId, value: &Tensor<f32>) -> Tenso
         .unwrap_or_else(|| value.contiguous())
 }
 
-fn contract_err(msg: String) -> AutodiffError {
+pub(crate) fn contract_err(msg: String) -> AutodiffError {
     AutodiffError::Backend(BackendError::KernelLaunchFailed(msg))
 }
 
@@ -334,6 +340,32 @@ pub(crate) fn conv1d_relu_add_max_core<'t>(
         bump_eager(reason.as_str());
         return eager(x, w, b, mask, padding, stride, dilation, groups);
     }
+    let op = |fwd, x_packed| Op::Conv1dReluAddMax {
+        input: x.node_id(),
+        weight: w.node_id(),
+        bias: b.map(Var::node_id),
+        mask: mask.node_id(),
+        padding,
+        fwd,
+        x_packed,
+    };
+    let out_shape = [xv.shape()[0], wv.shape()[0]];
+    // 待たずに積めるなら、値は最初に読まれる時点で確定する（`conv_pool_forward_defer`）。
+    let inputs = ForwardInputs {
+        x: &xv,
+        w: &wv,
+        b: bv.as_ref(),
+        mask: &mv,
+        padding,
+    };
+    let begun =
+        conv_pool_forward_defer::begin(&tape.nodes.borrow(), tape.ops(), x.node_id(), &inputs)
+            .map_err(AutodiffError::Backend)?;
+    if let Some(state) = begun {
+        let id = tape.push_deferred(op(state, xv), out_shape.to_vec());
+        bump(|s| s.fwd_fused += 1);
+        return Ok(Var::from_raw(tape, id));
+    }
     // 層 A′: backend の能力。
     let fwd = match tape
         .ops()
@@ -350,18 +382,29 @@ pub(crate) fn conv1d_relu_add_max_core<'t>(
         }
         Err(other) => return Err(AutodiffError::Backend(other)),
     };
-    let (n, o) = (xv.shape()[0], wv.shape()[0]);
     let t_out = xv.shape()[2]
         .checked_add(padding.saturating_mul(2))
         .and_then(|v| v.checked_sub(wv.shape()[2]))
         .and_then(|v| v.checked_add(1))
         .ok_or_else(|| contract_err("conv1d_relu_add_max_forward: T_out overflow".into()))?;
-    if fwd.pooled.shape() != [n, o] || fwd.arg.shape() != [n, o] {
+    let (pooled, aux) = accept_forward(fwd, &out_shape, t_out)?;
+    let id = tape.push_eager(op(ForwardState::ready(aux), xv), pooled);
+    bump(|s| s.fwd_fused += 1);
+    Ok(Var::from_raw(tape, id))
+}
+
+/// backend の順伝播の結果を検査し、ノードの値と [`ForwardAux`] に分ける。形が `out_shape` でない、
+/// `arg` が `-1..t_out` の外なら契約違反の `Err`。
+pub(crate) fn accept_forward(
+    fwd: ConvPoolForward,
+    out_shape: &[usize],
+    t_out: usize,
+) -> Result<(Tensor<f32>, ForwardAux), AutodiffError> {
+    if fwd.pooled.shape() != out_shape || fwd.arg.shape() != out_shape {
         return Err(contract_err(format!(
-            "conv1d_relu_add_max_forward: shape contract violation (pooled={:?}, arg={:?}, expected={:?})",
+            "conv1d_relu_add_max_forward: shape contract violation (pooled={:?}, arg={:?}, expected={out_shape:?})",
             fwd.pooled.shape(),
             fwd.arg.shape(),
-            [n, o]
         )));
     }
     if fwd
@@ -376,21 +419,11 @@ pub(crate) fn conv1d_relu_add_max_core<'t>(
     }
     // 層 B の合図は backend の申告と実測の OR（安全側）。
     let dense_bwd = fwd.dense_bwd || fwd.pooled.host_slice().iter().any(|v| !v.is_finite());
-    let id = tape.push_eager(
-        Op::Conv1dReluAddMax {
-            input: x.node_id(),
-            weight: w.node_id(),
-            bias: b.map(Var::node_id),
-            mask: mask.node_id(),
-            padding,
-            arg: fwd.arg,
-            dense_bwd,
-            x_packed: xv,
-        },
-        fwd.pooled,
-    );
-    bump(|s| s.fwd_fused += 1);
-    Ok(Var::from_raw(tape, id))
+    let aux = ForwardAux {
+        arg: fwd.arg,
+        dense_bwd,
+    };
+    Ok((fwd.pooled, aux))
 }
 
 /// `Op::Conv1dReluAddMax` の VJP。寄与は dX → dW → db の順で、勾配を要するものだけ返す（mask は無し）。
@@ -408,8 +441,7 @@ pub(crate) fn backward_contributions(
     bias: Option<NodeId>,
     mask: NodeId,
     padding: usize,
-    arg: &Tensor<i32>,
-    dense_bwd: bool,
+    fwd: &ForwardState,
     x_packed: &Tensor<f32>,
 ) -> Result<Vec<(NodeId, Tensor<f32>)>, AutodiffError> {
     let need = ConvPoolNeed {
@@ -420,6 +452,9 @@ pub(crate) fn backward_contributions(
     if !(need.dx || need.dw || need.db) {
         return Ok(Vec::new());
     }
+    let &ForwardAux { ref arg, dense_bwd } = fwd
+        .aux()
+        .ok_or_else(|| contract_err("conv1d_relu_add_max: 順伝播が未確定".into()))?;
     let reason = if dense_bwd {
         Some("dense_bwd")
     } else if upstream.host_slice().iter().any(|v| !v.is_finite()) {
