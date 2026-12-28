@@ -12,7 +12,7 @@ use fandhe_ai_autodiff::{AutodiffError, Tape, Var};
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolForward, ConvPoolGrads, ConvPoolNeed};
 use fandhe_ai_tensor_core::replay_parts::{
-    ColumnBlock, ConvPoolBackwardDeviceArgs, ConvPoolForwardDeviceArgs,
+    ColumnBlock, ConvPoolBackwardDeviceArgs, ConvPoolForwardDeviceArgs, GemmNnDims,
 };
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, Device, DeviceBuffer, DeviceBufferView,
@@ -44,7 +44,7 @@ struct Gated {
     submits: Arc<AtomicUsize>,
     /// 融合順伝播も待たずに積むか。
     forward: Forward,
-    /// 小さい演算（dropout・matmul の逆伝播）のふるまい。
+    /// 小さい演算（dropout・matmul・add と、matmul の逆伝播）のふるまい。
     small: Small,
 }
 
@@ -60,6 +60,8 @@ enum Small {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Part {
     Dropout,
+    Matmul,
+    Add,
     /// matmul の逆伝播の 2 本目（右辺の勾配）。
     MatmulVjp,
 }
@@ -228,6 +230,19 @@ impl BackendOps for Gated {
         self.inner
             .concat_dropout_tracked(src, mask, block, out, out_offset, token)
     }
+    fn gemm_nn_auto_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        b: DeviceBufferView<'_>,
+        dims: GemmNnDims,
+        out: &mut DeviceBuffer<f32>,
+        out_offset: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.small(Part::Matmul, token)?;
+        self.inner
+            .gemm_nn_auto_tracked(a, b, dims, out, out_offset, token)
+    }
     fn gemm_fp32_strict_into_device_tracked(
         &self,
         a: DeviceBufferView<'_>,
@@ -245,6 +260,18 @@ impl BackendOps for Gated {
         self.inner.gemm_fp32_strict_into_device_tracked(
             a, a_layout, b, b_layout, out, out_offset, bias, token,
         )
+    }
+    fn residual_add_device_tracked(
+        &self,
+        a: DeviceBufferView<'_>,
+        a_layout: DeviceMatrixLayout,
+        b: DeviceBufferView<'_>,
+        b_layout: DeviceMatrixLayout,
+        token: &DispatchFailureCell,
+    ) -> Result<DeviceBuffer<f32>, BackendError> {
+        self.small(Part::Add, token)?;
+        self.inner
+            .residual_add_device_tracked(a, a_layout, b, b_layout, token)
     }
     fn supports_conv1d_relu_add_max_forward(
         &self,
@@ -854,17 +881,19 @@ fn contract_violation_in_one_forward_fails_the_whole_group() {
 /// 分類器の順伝播の形。
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Head {
-    /// cat → dropout（C3 形）。
+    /// cat → dropout → 全結合（C3 形）。
     Full,
     /// 推論と同じく dropout なし。
     NoDropout,
-    /// 融合 1 本だけに dropout。
+    /// 融合 1 本だけに dropout → 全結合。
     Single,
     /// 途中の値を読みながら進む。
     ReadBetween,
-    /// 後に、融合される elementwise が続く。
+    /// 全結合の後に、融合される elementwise が続く。
     ReluAfter,
-    /// 全体を checkpoint 区間に入れる。
+    /// 右辺も同じ組の未確定の値。
+    PendingRhs,
+    /// 全結合までを checkpoint 区間に入れる。
     Checkpoint,
 }
 
@@ -875,6 +904,9 @@ static RNG: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn head<'t>(tape: &'t Tape, x: &Var<'t>, head: Head, vars: &mut Vec<Var<'t>>) -> Vec<Var<'t>> {
     let _rng = RNG.lock().unwrap_or_else(|e| e.into_inner());
     fandhe_ai_autodiff::manual_seed(7);
+    let t = |seed: u64, dims: &[usize]| {
+        tape.var(&Tensor::new(fill(seed, dims.iter().product()), dims).unwrap())
+    };
     let ys = three_forwards(tape, x, vars);
     let cat = if head == Head::Single {
         ys[0]
@@ -889,8 +921,22 @@ fn head<'t>(tape: &'t Tape, x: &Var<'t>, head: Head, vars: &mut Vec<Var<'t>>) ->
     } else {
         cat.dropout(0.5, true).unwrap()
     };
-    let out = if head == Head::ReluAfter { h.relu() } else { h };
-    vec![cat, h, out]
+    let w = if head == Head::PendingRhs {
+        h.transpose(0, 1).unwrap()
+    } else {
+        t(40, &[if head == Head::Single { COUT } else { 3 * COUT }, 5])
+    };
+    let b = t(41, &[if head == Head::PendingRhs { N } else { 5 }]);
+    vars.extend([w, b]);
+    let m = h.matmul(&w).unwrap();
+    if head == Head::ReadBetween {
+        m.to_tensor();
+    }
+    let mut out = m.add(&b).unwrap();
+    if head == Head::ReluAfter {
+        out = out.relu();
+    }
+    vec![cat, h, m, out]
 }
 
 /// (損失を求めた時点の `download_many` の回数, 途中の値・損失・全勾配の bit 列)。
@@ -906,14 +952,14 @@ fn run_head(shape: Head, forward: Forward, small: Small) -> (usize, Vec<Vec<u32>
         let mut inner = vec![];
         let out = tape.checkpoint(|| {
             mids = head(&tape, &x, shape, &mut inner);
-            Ok(mids[2])
+            Ok(mids[3])
         });
         out.unwrap();
         vars.extend(inner);
     } else {
         mids = head(&tape, &x, shape, &mut vars);
     }
-    let y = mids[2];
+    let y = mids[3];
     let loss = y.mul(&y).unwrap().sum(None).unwrap();
     let calls = c.calls.load(Ordering::SeqCst);
     let grads = tape.backward(&loss).unwrap();
@@ -926,7 +972,7 @@ fn run_head(shape: Head, forward: Forward, small: Small) -> (usize, Vec<Vec<u32>
     (calls, out)
 }
 
-/// 融合順伝播に続く cat・dropout は前段の確定を待たず、値と全勾配は待つ版と bit 一致する。
+/// 融合順伝播に続く cat・dropout・matmul・add は前段の確定を待たず、値と全勾配は待つ版と bit 一致する。
 #[test]
 fn small_ops_after_fused_forwards_share_the_wait() {
     // (形, 勾配を持たない Var の数)。Single は使わない 2 枝の重みと bias。
@@ -936,6 +982,7 @@ fn small_ops_after_fused_forwards_share_the_wait() {
         (Head::Single, 4),
         (Head::ReadBetween, 0),
         (Head::ReluAfter, 0),
+        (Head::PendingRhs, 0),
         (Head::Checkpoint, 0),
     ] {
         let (none, want) = run_head(shape, Forward::Off, Small::Ok);
@@ -945,22 +992,24 @@ fn small_ops_after_fused_forwards_share_the_wait() {
         assert_eq!(got, want, "{shape:?}");
         let empty = want.iter().filter(|v| v.is_empty()).count();
         assert_eq!(empty, no_grad, "{shape:?}");
-        let (_, got) = run_head(shape, Forward::Ok, Small::Unsupported(Part::Dropout));
-        assert_eq!(got, want, "{shape:?} dropout 未対応");
+        for part in [Part::Dropout, Part::Matmul, Part::Add] {
+            let (_, got) = run_head(shape, Forward::Ok, Small::Unsupported(part));
+            assert_eq!(got, want, "{shape:?} {part:?}");
+        }
     }
 }
 
 /// 続けて積んだ演算の失敗も最初に値が要る演算の `Err` になり、同じ組のどのノードも以後は使えない。
 #[test]
 fn failure_of_a_small_op_fails_the_whole_group() {
-    for part in [Part::Dropout] {
+    for part in [Part::Dropout, Part::Matmul, Part::Add] {
         for read_first in [false, true] {
             let (mut ops, _) = gated(spoof());
             (ops.forward, ops.small) = (Forward::Ok, Small::FailsLater(part));
             let tape = Tape::new_with_ops(Box::new(ops));
             let x = embedding(&tape).transpose(1, 2).unwrap();
             let nodes = head(&tape, &x, Head::Full, &mut vec![]);
-            let y = nodes[2];
+            let y = nodes[3];
             if read_first {
                 assert!(y.to_tensor().host_slice().iter().all(|v| v.is_nan()));
             } else {
