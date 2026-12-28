@@ -7,7 +7,8 @@ use fandhe_ai_tensor_core::{BackendError, BackendOps, Tensor, reduce_out_shape};
 
 use crate::error::AutodiffError;
 use crate::tape::{
-    NodeId, TapeNode, build_lazy_plan, finish_materialize_with_plan, materialize_fallible,
+    NodeId, TapeNode, build_lazy_plan, finish_materialize_with_plan, is_deferred_node,
+    materialize_fallible,
 };
 
 /// `id` の値と、取得できれば `dim` 方向の max を返す。
@@ -21,11 +22,7 @@ pub(crate) fn materialize_input_and_try_fused_max(
     dim: Option<usize>,
 ) -> Result<(Tensor<f32>, Option<Tensor<f32>>), AutodiffError> {
     let node = &nodes[id.0];
-    if node.value.get().is_some()
-        || node.op.is_view()
-        || node.recompute
-        || node.op.is_deferred_eager()
-    {
+    if node.value.get().is_some() || node.op.is_view() || node.recompute || is_deferred_node(node) {
         let v = materialize_fallible(nodes, ops, id)?.clone();
         return Ok((v, None));
     }

@@ -4489,6 +4489,7 @@ impl<'t> Var<'t> {
                     value,
                 },
                 out_shape,
+                None,
             );
             return Ok(Var::from_raw(self.tape, id));
         }

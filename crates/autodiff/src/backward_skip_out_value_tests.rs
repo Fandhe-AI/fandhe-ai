@@ -40,6 +40,7 @@ fn leaf_node(value: Tensor<f32>) -> TapeNode {
         fp32_strict: false,
         low_precision: false,
         no_create_graph: false,
+        ticket: None,
     }
 }
 
