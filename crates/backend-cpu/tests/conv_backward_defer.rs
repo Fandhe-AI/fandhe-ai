@@ -38,6 +38,8 @@ struct Gated {
     many_calls: Arc<AtomicUsize>,
     many_buffers: Arc<AtomicUsize>,
     submits: Arc<AtomicUsize>,
+    /// 装置上の加算を未対応にする（dX を合流できない backend）。
+    no_device_add: bool,
 }
 
 struct Counters {
@@ -57,6 +59,7 @@ fn gated(device: Device) -> (Gated, Counters) {
             many_calls: calls.clone(),
             many_buffers: buffers.clone(),
             submits: submits.clone(),
+            no_device_add: false,
         },
         Counters {
             calls,
@@ -194,6 +197,9 @@ impl BackendOps for Gated {
         b_layout: DeviceMatrixLayout,
         token: &DispatchFailureCell,
     ) -> Result<DeviceBuffer<f32>, BackendError> {
+        if self.no_device_add {
+            return Err(BackendError::Unsupported("test".into()));
+        }
         self.inner
             .residual_merge_add_device_tracked(a, a_layout, b, b_layout, token)
     }
@@ -433,11 +439,16 @@ enum Fused {
     Mixed,
     /// 2 本目の上流勾配が非有限で、密な再計算へ落ちる。
     NonFinite,
+    /// 3 本の逆伝播より前に、別の演算の寄与が入力へ入る。
+    Preloaded,
+    /// 装置上の加算が未対応。
+    NoDeviceAdd,
 }
 
 /// (`download_many` の回数, 引数バッファ総数, submit の回数, 全 Var の勾配の bit 列)。
 fn run_fused(device: Device, shape: Fused, defer: bool) -> (usize, usize, usize, Vec<Vec<u32>>) {
-    let (ops, c) = gated(device);
+    let (mut ops, c) = gated(device);
+    ops.no_device_add = shape == Fused::NoDeviceAdd;
     let tape = Tape::new_with_ops(Box::new(ops));
     let t =
         |seed: u64, dims: &[usize]| Tensor::new(fill(seed, dims.iter().product()), dims).unwrap();
@@ -475,6 +486,11 @@ fn run_fused(device: Device, shape: Fused, defer: bool) -> (usize, usize, usize,
         let s = y.sum(None).unwrap();
         loss = Some(loss.map_or(s, |a: fandhe_ai_autodiff::Var<'_>| a.add(&s).unwrap()));
     }
+    if shape == Fused::Preloaded {
+        // 後に積んだ演算ほど先に逆伝播する。
+        let s = x.mul(&x).unwrap().sum(None).unwrap();
+        loss = Some(loss.unwrap().add(&s).unwrap());
+    }
     vars.push(x);
     let _guard = __conv_backward_defer_scope(defer);
     let grads = tape.backward(&loss.unwrap()).unwrap();
@@ -492,11 +508,14 @@ fn run_fused(device: Device, shape: Fused, defer: bool) -> (usize, usize, usize,
 
 #[test]
 fn fused_backwards_share_one_wait() {
-    // (形, `download_many` の回数, バッファ数)。dX は合流済みの 1 本だけを読み戻す。
+    // (形, `download_many` の回数, バッファ数)。dX は合流済みの 1 本だけを読み戻し、
+    // 合流しない形（下の 2 つ）では 3 本とも読み戻して作成順に足す。
     for (shape, calls, buffers) in [
         (Fused::Three, 1, 4),
         (Fused::WeightOnly, 1, 3),
         (Fused::Shared, 1, 4),
+        (Fused::Preloaded, 1, 6),
+        (Fused::NoDeviceAdd, 1, 6),
     ] {
         let (_, _, submits_off, want) = run_fused(spoof(), shape, false);
         let _ = __conv_pool_fused_stats_take();
