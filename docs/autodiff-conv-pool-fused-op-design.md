@@ -87,6 +87,19 @@
 - `dense_bwd` か非有限の上流を持つ逆伝播は層 B（密な再計算）で行う。max の値は pooled でなく再計算した値を使う（eager の合成とだけ整合させるため）。
 - facade の `api_surface.rs` の create_graph 拒否表（`CG_REJECT_OPS`・`CG_FACADE_REJECT_MAP`）へ `Conv1dReluAddMax` を facade 未到達として加えた。
 
+### 6.1 順伝播の読み戻しの遅延（#5035）
+
+続けて呼んだ融合 Op の完了待ちを 1 回にするため、順伝播を「積む」と「読み戻す」に分ける（`conv_pool_forward_defer.rs`）。
+
+- 使う条件: `conv2d_forward_prefers_resident()` が真の装置（いまは Metal）だけ。積む前に未対応と判れば待つ版で計算する。CPU・CUDA は待つ版のまま。
+- 確定の時点: どれか 1 本の値が最初に要るとき。同じテープの保留分を `download_many` 1 回でまとめて読み戻す。
+  値・`arg`・`dense_bwd` は待つ版と同じ検査を通し、同時に確定する。
+- buffer の寿命: `DeviceBuffer` は `Send` でなく、`Tape: Send` は公開の契約なので、保留分はテープでなくスレッドごとの表に置く。
+  ノードは札（`Arc`）だけを持つ。ノードが消えて札が切れた分は、次に表へ触れたときに捨てる。
+- 失敗の範囲: まとめて読み戻した組の 1 本でも失敗したら、組の全本を失敗扱い（`recompute_failed`）にする。ホストでの計算し直しはしない。
+- 失敗の返し方: 値を最初に使う演算か `backward` が `Err` を返す。`Err` を返せない `to_tensor` で直接読むと全要素 NaN になり、
+  以後の演算と `backward` は `Err` になる。値を一度も読まずに捨てたノードの失敗は報告しない。
+
 ## 7. 進む・打ち切る基準
 
 RULE.txt を正とする。正しさは K1（CPU の to_bits 不一致 1 件で打ち切り）・K2（Metal・CUDA の不一致はその能力を `Unsupported` のまま）・K3（C3 の戻り 0・発火 3 回/step）。性能の対象は CPU・C1（中間確認点）・Metal・CUDA・実データ。測定手順は PROCEDURE.txt。
