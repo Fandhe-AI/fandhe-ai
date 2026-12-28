@@ -182,12 +182,13 @@ impl StructKey {
                     bias,
                     mask,
                     padding,
-                    dense_bwd,
+                    fwd,
                     x_packed,
-                    ..
                 } => {
+                    // 順伝播が未確定なら密な逆伝播と同じく拒否する（fail-closed）。
+                    let dense_bwd = fwd.aux().is_none_or(|a| a.dense_bwd);
                     check_conv(
-                        tape, &nodes, *input, *weight, *bias, *mask, *padding, *dense_bwd, x_packed,
+                        tape, &nodes, *input, *weight, *bias, *mask, *padding, dense_bwd, x_packed,
                     )?;
                     KeyOp::Conv1dReluAddMax {
                         padding: *padding,

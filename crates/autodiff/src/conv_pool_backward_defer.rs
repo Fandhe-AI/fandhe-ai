@@ -13,6 +13,7 @@ use fandhe_ai_tensor_core::{
     BackendError, BackendOps, DeviceMatrixLayout, DispatchFailureCell, ShapeError, Tensor,
 };
 
+use crate::conv_pool_forward_defer::ForwardAux;
 use crate::error::AutodiffError;
 use crate::grad::ConvTargets;
 use crate::tape::{NodeId, Op, TapeNode, materialize_fallible};
@@ -51,12 +52,15 @@ pub(crate) fn begin(
         weight,
         bias,
         padding,
-        arg,
-        dense_bwd,
+        fwd,
         x_packed,
         ..
     } = op
     else {
+        return Ok(None);
+    };
+    // 損失の値が確定済みなので、勾配が届くノードは確定している。未確定なら通常の `vjp` がエラーにする。
+    let Some(ForwardAux { arg, dense_bwd }) = fwd.aux() else {
         return Ok(None);
     };
     let need = ConvPoolNeed {

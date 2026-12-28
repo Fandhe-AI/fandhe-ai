@@ -831,8 +831,7 @@ fn op_meta_properties() {
         bias,
         mask: NodeId(3),
         padding: 0,
-        arg: Tensor::new(vec![0], &[1, 1]).unwrap(),
-        dense_bwd: false,
+        fwd: Default::default(),
         x_packed: Tensor::new(vec![0.0], &[1, 1, 1]).unwrap(),
     };
     assert!(!mk(None).is_checkpoint_eligible());
