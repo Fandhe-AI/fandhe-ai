@@ -11,7 +11,9 @@ use fandhe_ai_autodiff::conv_pool_fused::__conv_pool_fused_stats_take;
 use fandhe_ai_autodiff::{AutodiffError, Tape, Var};
 use fandhe_ai_backend_cpu::CpuBackendOps;
 use fandhe_ai_tensor_core::conv_pool_ref::{ConvPoolForward, ConvPoolGrads, ConvPoolNeed};
-use fandhe_ai_tensor_core::replay_parts::{ConvPoolBackwardDeviceArgs, ConvPoolForwardDeviceArgs};
+use fandhe_ai_tensor_core::replay_parts::{
+    ColumnBlock, ConvPoolBackwardDeviceArgs, ConvPoolForwardDeviceArgs,
+};
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, Device, DeviceBuffer, DeviceBufferView,
     DeviceMatrixLayout, DispatchFailureCell, MemoryOps, Tensor,
@@ -42,7 +44,7 @@ struct Gated {
     submits: Arc<AtomicUsize>,
     /// 融合順伝播も待たずに積むか。
     forward: Forward,
-    /// 小さい演算（matmul の逆伝播）のふるまい。
+    /// 小さい演算（dropout・matmul の逆伝播）のふるまい。
     small: Small,
 }
 
@@ -57,6 +59,7 @@ enum Small {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Part {
+    Dropout,
     /// matmul の逆伝播の 2 本目（右辺の勾配）。
     MatmulVjp,
 }
@@ -211,6 +214,19 @@ impl BackendOps for Gated {
             *arg = self.inner.upload(&out_of_range.unwrap())?;
         }
         Ok(())
+    }
+    fn concat_dropout_tracked(
+        &self,
+        src: DeviceBufferView<'_>,
+        mask: DeviceBufferView<'_>,
+        block: ColumnBlock,
+        out: &mut DeviceBuffer<f32>,
+        out_offset: usize,
+        token: &DispatchFailureCell,
+    ) -> Result<(), BackendError> {
+        self.small(Part::Dropout, token)?;
+        self.inner
+            .concat_dropout_tracked(src, mask, block, out, out_offset, token)
     }
     fn gemm_fp32_strict_into_device_tracked(
         &self,
@@ -830,6 +846,118 @@ fn contract_violation_in_one_forward_fails_the_whole_group() {
     for y in &ys {
         assert!(y.to_tensor().host_slice().iter().all(|v| v.is_nan()));
         assert!(y.sum(None).is_err());
+    }
+}
+
+/// 融合 1 本に dropout を続ける形。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Head {
+    /// そのまま続ける。
+    Single,
+    /// 途中の値を読みながら進む。
+    ReadBetween,
+    /// 後に、融合される elementwise が続く。
+    ReluAfter,
+    /// 全体を checkpoint 区間に入れる。
+    Checkpoint,
+}
+
+/// 大域の乱数を使う間、ほかの試験を待たせる。
+static RNG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 途中のノードと、損失の前のノードを返す。
+fn head<'t>(tape: &'t Tape, x: &Var<'t>, head: Head, vars: &mut Vec<Var<'t>>) -> Vec<Var<'t>> {
+    let _rng = RNG.lock().unwrap_or_else(|e| e.into_inner());
+    fandhe_ai_autodiff::manual_seed(7);
+    let ys = three_forwards(tape, x, vars);
+    let src = ys[0];
+    if head == Head::ReadBetween {
+        src.to_tensor();
+    }
+    let h = src.dropout(0.5, true).unwrap();
+    let out = if head == Head::ReluAfter { h.relu() } else { h };
+    vec![src, h, out]
+}
+
+/// (損失を求めた時点の `download_many` の回数, 途中の値・損失・全勾配の bit 列)。
+fn run_head(shape: Head, forward: Forward, small: Small) -> (usize, Vec<Vec<u32>>) {
+    let (mut ops, c) = gated(spoof());
+    (ops.forward, ops.small) = (forward, small);
+    let tape = Tape::new_with_ops(Box::new(ops));
+    let emb = embedding(&tape);
+    let x = emb.transpose(1, 2).unwrap();
+    let mut vars = vec![emb];
+    let mut mids = vec![];
+    if shape == Head::Checkpoint {
+        let mut inner = vec![];
+        let out = tape.checkpoint(|| {
+            mids = head(&tape, &x, shape, &mut inner);
+            Ok(mids[2])
+        });
+        out.unwrap();
+        vars.extend(inner);
+    } else {
+        mids = head(&tape, &x, shape, &mut vars);
+    }
+    let y = mids[2];
+    let loss = y.mul(&y).unwrap().sum(None).unwrap();
+    let calls = c.calls.load(Ordering::SeqCst);
+    let grads = tape.backward(&loss).unwrap();
+    let mut out: Vec<_> = mids.iter().map(|v| bits_of(&v.to_tensor())).collect();
+    out.push(bits_of(&loss.to_tensor()));
+    out.extend(
+        vars.iter()
+            .map(|v| grads.get(v).unwrap().map_or(vec![], bits_of)),
+    );
+    (calls, out)
+}
+
+/// 融合順伝播に続く dropout は前段の確定を待たず、値と全勾配は待つ版と bit 一致する。
+#[test]
+fn small_ops_after_fused_forwards_share_the_wait() {
+    for shape in [
+        Head::Single,
+        Head::ReadBetween,
+        Head::ReluAfter,
+        Head::Checkpoint,
+    ] {
+        let (none, want) = run_head(shape, Forward::Off, Small::Ok);
+        assert_eq!(none, 0);
+        let (calls, got) = run_head(shape, Forward::Ok, Small::Ok);
+        assert_eq!(calls, 1, "{shape:?}");
+        assert_eq!(got, want, "{shape:?}");
+        let empty = want.iter().filter(|v| v.is_empty()).count();
+        assert_eq!(empty, 4, "使わない 2 枝の重みと bias: {shape:?}");
+        let (_, got) = run_head(shape, Forward::Ok, Small::Unsupported(Part::Dropout));
+        assert_eq!(got, want, "{shape:?} dropout 未対応");
+    }
+}
+
+/// 続けて積んだ演算の失敗も最初に値が要る演算の `Err` になり、同じ組のどのノードも以後は使えない。
+#[test]
+fn failure_of_a_small_op_fails_the_whole_group() {
+    for read_first in [false, true] {
+        let (mut ops, _) = gated(spoof());
+        (ops.forward, ops.small) = (Forward::Ok, Small::FailsLater(Part::Dropout));
+        let tape = Tape::new_with_ops(Box::new(ops));
+        let x = embedding(&tape).transpose(1, 2).unwrap();
+        let nodes = head(&tape, &x, Head::Single, &mut vec![]);
+        let y = nodes[2];
+        if read_first {
+            assert!(y.to_tensor().host_slice().iter().all(|v| v.is_nan()));
+        } else {
+            let err = y.sum(None).err().unwrap();
+            assert!(
+                matches!(&err, AutodiffError::Backend(BackendError::KernelLaunchFailed(m)) if m == "small fault"),
+                "{err:?}"
+            );
+        }
+        for v in &nodes {
+            assert!(v.sum(None).is_err());
+            assert!(v.relu().sum(None).is_err());
+            assert!(tape.backward(v).is_err());
+            assert!(v.to_tensor().host_slice().iter().all(|v| v.is_nan()));
+        }
     }
 }
 
