@@ -1406,6 +1406,17 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2026-12-29（v0.19.0 マイナーリリース・バンプ）: 公開対象 9 クレートを lockstep で
+  0.18.3 → 0.19.0 に上げた（準備だけ。公開するかは所有者の判断待ち）。目的は、文章分類のモデルと学習器
+  `fandhe_ai::models::{TextCnnConfig, TextCnn, TextCnnTrainer}`（#5331）と、Metal の学習の完了待ちの削減
+  （#5035）を公開版へ届けること。facade の公開 API を足すため版は 0.19.0（既存の署名の変更はない）。
+  変えたもの: ルート `Cargo.toml` の `workspace.version`、内部依存の `version = "=0.19.0"` 16 箇所、
+  ルート `Cargo.lock`（workspace メンバー 13 件の版だけ）、`scripts/bench/oss-gemm-compare/Cargo.lock`
+  （path 依存のメンバー 5 件の版だけ）、テスト fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の
+  依存例。外部依存の版・checksum・source の変更はない。framework-compare のピン `=0.17.1` は変えていない
+  （承認なし）。移行ノート `docs/migration/0.19.0.md` を新設した。`release.yml` の実行（dry-run を含む）と
+  注釈付きタグ `v0.19.0` は未実施。
+
 - 2026-12-21（v0.18.3 公開完了）: `release.yml`（`crate: all`・`version: 0.18.3`・`mode: publish`・
   `expected_sha` `d918b8359c90ed46eb88dedbe07d465fc3f516f8`〈#5321 の版上げ PR のマージ〉。run 50794549206。事前の
   dry-run は run 50793810301〈成功〉）で公開対象 9 クレートの v0.18.3 の公開を完了した（9 クレートとも
