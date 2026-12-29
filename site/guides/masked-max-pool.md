@@ -111,9 +111,40 @@ cargo run --release -p fandhe-ai --example text_cnn_masked_max
 
 引数に `metal`（macOS）か `cuda` を渡すと、その機材で動かします。
 
-> **学習 step の再生による高速化は、現時点で公開していません。** Metal で 1 step の計算をまとめて流す
-> 内部の仕組みはありますが、診断用でサポート対象外です。公開されている範囲で速くするには、
-> このメソッドのような融合 Op を使います。
+## 組み立て済みのモデルを使う
+
+同じ形のモデルは `fandhe_ai::models::TextCnn` に用意してあります。学習器 `TextCnnTrainer` は、Metal では
+同じ形のバッチの 2 回目から、記録した 1 step の計算をまとめて GPU で流します。loss と重みは、上のように
+手組みして学習したときと 1 ビットも違いません。
+
+> **注意**: 0.18.3 以前には入っていません。
+
+```rust
+use fandhe_ai::models::{TextCnn, TextCnnConfig};
+use fandhe_ai::optim::{AdamW, AdamWConfig};
+
+let config = TextCnnConfig {
+    vocab_size: 257,
+    embed_dim: 64,
+    channels: 128,
+    kernel_sizes: vec![3, 5, 7],
+    num_classes: 4,
+    dropout: 0.2,
+    padding_idx: Some(0),
+};
+let mut trainer = TextCnn::new(config, 0)?.into_trainer(device, AdamW::new(AdamWConfig::default())?)?;
+let loss = trainer.step(&ids, Some(&valid), &targets)?; // ids・valid は [N, T]、targets は [N]
+let model = trainer.snapshot()?;
+let logits = model.predict(device, &ids, Some(&valid))?; // [N, num_classes]
+```
+
+- **CPU**: 使えます。毎回ふつうの計算で流します。
+- **Metal**: まとめて流せない形は、遅い計算に切り替えずエラーにします。dropout が 0、`embed_dim` か
+  `channels` が 8 の倍数でない、1 行だけのバッチ、`[N, T]` の組み合わせが 5 種類以上、のどれかに
+  当たるときです。長さは、いくつかの決まった値に揃えてください。
+- **CUDA・ROCm**: 学習には使えません。`into_trainer` がエラーを返します。
+
+損失は平均の交差エントロピー、更新は AdamW に固定です。ほかの組み合わせは、前の節のように手組みします。
 
 ## 速さ
 

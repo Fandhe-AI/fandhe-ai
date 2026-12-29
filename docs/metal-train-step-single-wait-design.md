@@ -366,9 +366,18 @@
 - 代わりに、公開済みの融合 Op `Var::conv1d_relu_masked_max` で C3 型モデルを手組みする手本を整える。example は `crates/facade/examples/text_cnn_masked_max.rs`、ガイドは `site/guides/masked-max-pool.md`。
 - 融合ブロック層（P2。#4702 の案 D と同じ論点）や P1 は、需要が確定した時点で所有者が判断する。
 
+### 11.3 所有者の決定（2026-12-29）: 文章分類モデルの中だけで使う
+
+[#5331](https://github.com/Fandhe-AI/fandhe-ai/issues/5331) で、`fandhe_ai::models` の `TextCnn`・`TextCnnTrainer` の中だけで記録と再生を使う形を選んだ。
+§11.2 の「公開しない」を、この範囲だけ置き換える。
+
+- 記録と再生そのもの（`__ReplayTrainer`・計画・任意の Tape を渡す入口）は、引き続き公開しない。
+- 下ろし方は B を明示する（`with_lowering`）。B で扱えない形は、A へも通常の計算へも落とさずエラーで断る。
+- 公開の形・断る所・spec の改定が要らない理由は `docs/reference-models-decision.md` §12。
+
 ## 12. 保守・運用チェックリスト
 
-- 公開形（2026-12-21 に P0 維持を再確認。§11.2）: P0 では facade の公開面・`api_surface.rs` を変えない。P1・P2 を採るときは `docs/compat-api-scope.md` §5 の手続きと適用記録、`docs/compat-matrix-ari-tracker.md` の更新が要る。
+- 公開形（2026-12-21 に P0 維持を再確認。§11.2。2026-12-29 に `models::TextCnnTrainer` の中だけで使う形を足した。§11.3）: P0 では facade の公開面・`api_surface.rs` を変えない。P1・P2 を採るときは `docs/compat-api-scope.md` §5 の手続きと適用記録、`docs/compat-matrix-ari-tracker.md` の更新が要る。
 - エラー型: 新しい variant は足さず既存の `BackendError` を使う。encode 前に分かる未対応は `Unsupported` で eager に戻し、encode 後の失敗は黙ってホストへ落とさずエラーで返す（必要なら poison）。
 - 数値契約: §6。tolerance・baseline・FMA 契約・f64 長軸縮約の契約は変えない。
 - ベンチ: 既定は OFF のまま。既定 ON は事前登録した規則の判定の後に別 PR で決める。
@@ -398,7 +407,7 @@
 
 ## 15. 診断入口 `__ReplayTrainer` の呼び出し規約（#5176）
 
-`crates/autodiff/src/replay/diag.rs`（`#[doc(hidden)] pub`。facade では再公開しない。本番経路からは呼ばない）。
+`crates/autodiff/src/replay/diag.rs`（`#[doc(hidden)] pub`。facade では再公開しない。本番経路で呼ぶのは `models::TextCnnTrainer` の Metal の学習だけ〈§11.3〉）。
 
 - 順序: `step` が `Unsupported(why)` なら、`why != "state_not_imported"` のとき `export` してから eager を 1 step 流し、`try_record` を呼ぶ。`Diverged` は `export` → eager でやり直し → `try_record`（既知の形なら import のみ）。
 - `try_record` は eager の 1 step 直後、`Tape` が生きている間に呼ぶ。`params`・`eager_grads`・`post_params` は同じ順・同じ長さで、違反は `InvalidArgument`。

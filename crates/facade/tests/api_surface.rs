@@ -45149,6 +45149,7 @@ fn text_usage_doctest_is_present_and_compiled() {
 // イシュー #2975（Phase 11-2）で `ResNet`／`ResNetBlock`／`TransformerClassifier`／
 // `TransformerClassifierConfig` へ拡張
 // （`docs/reference-models-decision.md` §11。承認: イシュー #2499 コメント 6097478475）。
+// イシュー #5331 で `TextCnn`／`TextCnnConfig`／`TextCnnTrainer` を足した（同 §12）。
 //
 // 検出範囲の限界（過剰に保証しない）: いずれもトークン走査で、マクロ生成・`use … as` 別名経由の
 // 到達は範囲外（別名・glob・分割は承認形の完全一致が拒否する。型レベルの到達性・署名は到達
@@ -45236,12 +45237,12 @@ fn models_is_public_and_submodules_stay_private() {
         .collect();
     assert!(
         nested.is_empty(),
-        "`models` 配下に pub mod が公開されている（フラットな 6 名のみ）: {nested:?}"
+        "`models` 配下に pub mod が公開されている（フラットな 9 名のみ）: {nested:?}"
     );
 }
 
-/// 正のガード: 公開は `models/mod.rs` の承認形 6 文（6 名）だけで、完全公開の項目は承認済みの
-/// 6 型と承認済みメソッド・構成値フィールドだけ。サブモジュールの公開・別名・glob・pub フィールド・
+/// 正のガード: 公開は `models/mod.rs` の承認形 9 文（9 名）だけで、完全公開の項目は承認済みの
+/// 9 型と承認済みメソッド・構成値フィールドだけ。サブモジュールの公開・別名・glob・pub フィールド・
 /// 未承認メソッド（PyTorch 対応表等）の公開はすべて拒否する。
 #[test]
 fn facade_exposes_models_items_only_in_approved_shape() {
@@ -45253,10 +45254,13 @@ fn facade_exposes_models_items_only_in_approved_shape() {
             "mlp::Mlp".to_string(),
             "resnet::ResNet".to_string(),
             "resnet::ResNetBlock".to_string(),
+            "text_cnn::TextCnn".to_string(),
+            "text_cnn::TextCnnConfig".to_string(),
+            "text_cnn::TextCnnTrainer".to_string(),
             "transformer_classifier::TransformerClassifier".to_string(),
             "transformer_classifier::TransformerClassifierConfig".to_string(),
         ],
-        "models の公開は models/mod.rs の承認形 6 文（6 名）のみ（決定記録 §11・§11.8）"
+        "models の公開は models/mod.rs の承認形 9 文（9 名）のみ（決定記録 §11・§11.8・§12）"
     );
 
     let mut expected: Vec<(String, String)> = Vec::new();
@@ -45332,12 +45336,44 @@ fn facade_exposes_models_items_only_in_approved_shape() {
             ],
         ),
         (
+            "models/text_cnn.rs",
+            vec![
+                "use:trainer",
+                "struct:TextCnnConfig",
+                "other:vocab_size",
+                "other:embed_dim",
+                "other:channels",
+                "other:kernel_sizes",
+                "other:num_classes",
+                "other:dropout",
+                "other:padding_idx",
+                "struct:TextCnn",
+                "fn:new",
+                "fn:from_parameters",
+                "fn:named_parameters",
+                "fn:predict",
+            ],
+        ),
+        (
+            "models/text_cnn/trainer.rs",
+            vec![
+                "struct:TextCnnTrainer",
+                "fn:into_trainer",
+                "fn:step",
+                "fn:set_lr",
+                "fn:snapshot",
+            ],
+        ),
+        (
             "models/mod.rs",
             vec![
                 "use:lenet",
                 "use:mlp",
                 "use:resnet",
                 "use:resnet",
+                "use:text_cnn",
+                "use:text_cnn",
+                "use:text_cnn",
                 "use:transformer_classifier",
                 "use:transformer_classifier",
             ],
@@ -45351,8 +45387,8 @@ fn facade_exposes_models_items_only_in_approved_shape() {
     assert_eq!(
         models_pub_items(&files),
         expected,
-        "models/ の完全公開項目は承認済みの 6 型・公開メソッド・構成値フィールド・`pub use` 6 文のみ\
-         （決定記録 §11・§11.8。`train_support.rs` は公開項目なし）"
+        "models/ の完全公開項目は承認済みの 9 型・公開メソッド・構成値フィールド・`pub use` 9 文のみ\
+         （決定記録 §11・§11.8・§12。`train_support.rs` と再生のつなぎ込みは公開項目なし）"
     );
 }
 
@@ -45402,7 +45438,7 @@ fn facade_exposes_models_items_only_in_approved_shape_detects_each_category() {
 ///   `to_row_tokens`）の識別子がない（examples に残す。決定記録 §11・§11.8）。
 ///   `cross_entropy_mean`／`scalar_of` は `models/train_support.rs` の非公開コピーが同名のため
 ///   識別子では拒否せず、公開されていないことを `pub` 項目インベントリの完全一致が担保する
-/// - `models/` の外に 6 型のいずれかを含む `pub use`（クレートルートへの再エクスポート）がない
+/// - `models/` の外に 9 型のいずれかを含む `pub use`（クレートルートへの再エクスポート）がない
 /// - `models/` 配下に保存経路が生じていない（`nn::Module` の実装・`sequential` アクセサ・
 ///   `state_dict` を新型に持たせない。`Mlp`／`LeNet` の `sequential` は承認済みの例外）
 #[test]
@@ -45447,6 +45483,9 @@ fn models_unapproved_paths_are_absent() {
                                 | "ResNetBlock"
                                 | "TransformerClassifier"
                                 | "TransformerClassifierConfig"
+                                | "TextCnn"
+                                | "TextCnnConfig"
+                                | "TextCnnTrainer"
                         )
                     })
                 {
@@ -45455,12 +45494,16 @@ fn models_unapproved_paths_are_absent() {
             }
         }
     }
-    // 保存経路の不在（R5）: ResNet／TransformerClassifier は `nn::Module` 実装・`state_dict`・
+    // 保存経路の不在（R5）: ResNet／TransformerClassifier／TextCnn は `nn::Module` 実装・`state_dict`・
     // `sequential` アクセサを持たない（`compat::save_model`／`load_model` へ渡す経路を作らない）。
+    // 学習器 `text_cnn/trainer.rs` は optimizer の `state_dict` を内部で使うため、公開項目の一覧で守る。
     for (rel, content) in &facade_src_files() {
         if !matches!(
             rel.as_str(),
-            "models/resnet.rs" | "models/transformer_classifier.rs" | "models/train_support.rs"
+            "models/resnet.rs"
+                | "models/transformer_classifier.rs"
+                | "models/train_support.rs"
+                | "models/text_cnn.rs"
         ) {
             continue;
         }
@@ -45480,16 +45523,17 @@ fn models_unapproved_paths_are_absent() {
     assert!(violations.is_empty(), "{violations:?}");
 }
 
-/// 正のプローブ: 公開 6 型が `fandhe_ai::models` パスだけで到達でき、メソッドの署名が
+/// 正のプローブ: 公開 9 型が `fandhe_ai::models` パスだけで到達でき、メソッドの署名が
 /// 承認形（決定記録 §11）に一致すること（コンパイルが通ること自体が検査）。
 #[test]
 fn models_items_are_reachable_via_facade_models_path() {
     use fandhe_ai::compat::Sequential;
     use fandhe_ai::models::{
-        LeNet, Mlp, ResNet, ResNetBlock, TransformerClassifier, TransformerClassifierConfig,
+        LeNet, Mlp, ResNet, ResNetBlock, TextCnn, TextCnnConfig, TextCnnTrainer,
+        TransformerClassifier, TransformerClassifierConfig,
     };
-    use fandhe_ai::optim::Adam;
-    use fandhe_ai::{AutodiffError, Tape, Tensor, Var};
+    use fandhe_ai::optim::{Adam, AdamW};
+    use fandhe_ai::{AutodiffError, Device, Tape, Tensor, Var};
 
     let _: fn(usize, &[usize], usize, f32) -> Result<Mlp, AutodiffError> = Mlp::new;
     type MlpWithSeed = fn(usize, &[usize], usize, f32, u64) -> Result<Mlp, AutodiffError>;
@@ -45554,6 +45598,30 @@ fn models_items_are_reachable_via_facade_models_path() {
     let _: TcTrainStep = TransformerClassifier::train_step;
     let _: fn(&TransformerClassifier) -> TransformerClassifierConfig =
         TransformerClassifier::config;
+
+    // TextCnn／TextCnnConfig／TextCnnTrainer（#5331）。
+    let _: fn(TextCnnConfig, u64) -> Result<TextCnn, AutodiffError> = TextCnn::new;
+    let _: fn(TextCnnConfig, Vec<Tensor<f32>>) -> Result<TextCnn, AutodiffError> =
+        TextCnn::from_parameters;
+    let _: NamedParams<'_, TextCnn> = TextCnn::named_parameters;
+    type TextPredict = fn(
+        &TextCnn,
+        Device,
+        &Tensor<i32>,
+        Option<&Tensor<bool>>,
+    ) -> Result<Tensor<f32>, AutodiffError>;
+    let _: TextPredict = TextCnn::predict;
+    let _: fn(TextCnn, Device, AdamW) -> Result<TextCnnTrainer, AutodiffError> =
+        TextCnn::into_trainer;
+    type TextStep = fn(
+        &mut TextCnnTrainer,
+        &Tensor<i32>,
+        Option<&Tensor<bool>>,
+        &Tensor<i32>,
+    ) -> Result<f32, AutodiffError>;
+    let _: TextStep = TextCnnTrainer::step;
+    let _: fn(&mut TextCnnTrainer, f32) -> Result<(), AutodiffError> = TextCnnTrainer::set_lr;
+    let _: fn(&mut TextCnnTrainer) -> Result<TextCnn, AutodiffError> = TextCnnTrainer::snapshot;
 }
 
 /// 正の doctest プローブ: `models/mod.rs` の利用例が `Mlp::new`・`LeNet::new`・`.predict(` を通す形で
@@ -45578,6 +45646,17 @@ fn models_usage_doctest_is_present_and_compiled() {
             "TransformerClassifierConfig::cifar10",
             ".predict(",
             ".train_step(",
+        ],
+    ));
+    v.extend(doctest_probe_violations(
+        "models/mod.rs モジュール doc（TextCnn）",
+        &doc,
+        &[
+            "TextCnn::new",
+            ".into_trainer(",
+            ".step(",
+            ".snapshot(",
+            ".predict(",
         ],
     ));
     assert!(v.is_empty(), "{v:?}");
