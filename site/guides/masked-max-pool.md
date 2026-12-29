@@ -123,15 +123,10 @@ cargo run --release -p fandhe-ai --example text_cnn_masked_max
 use fandhe_ai::models::{TextCnn, TextCnnConfig};
 use fandhe_ai::optim::{AdamW, AdamWConfig};
 
-let config = TextCnnConfig {
-    vocab_size: 257,
-    embed_dim: 64,
-    channels: 128,
-    kernel_sizes: vec![3, 5, 7],
-    num_classes: 4,
-    dropout: 0.2,
-    padding_idx: Some(0),
-};
+// 番号の種類 257・埋め込み 64・枝ごとのチャネル 128・核の幅 3 と 5 と 7・分類クラス 4
+let config = TextCnnConfig::new(257, 64, 128, vec![3, 5, 7], 4)
+    .with_dropout(0.2) // 指定しなければ 0
+    .with_padding_idx(0); // 指定しなければ詰め物なし
 let mut trainer = TextCnn::new(config, 0)?.into_trainer(device, AdamW::new(AdamWConfig::default())?)?;
 let loss = trainer.step(&ids, Some(&valid), &targets)?; // ids・valid は [N, T]、targets は [N]
 let model = trainer.snapshot()?;
