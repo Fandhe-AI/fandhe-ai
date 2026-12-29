@@ -96,6 +96,9 @@
 mod lenet;
 mod mlp;
 mod resnet;
+// 公開するまでは試験だけがコンパイルする（#5331）。
+#[cfg(test)]
+mod text_cnn;
 mod train_support;
 mod transformer_classifier;
 
