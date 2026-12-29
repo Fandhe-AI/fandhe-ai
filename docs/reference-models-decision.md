@@ -657,3 +657,5 @@ GPU の失敗で重みを読み戻せなくなったときは、以後の呼び�
 - `api_surface.rs`: §11.7 の正ガードを 9 名へ拡張（`pub use` 9 文・メソッドとフィールドの一覧・署名・doctest）
 
 CUDA・ROCm の実機では動かしていない（学習は断るので、対象は `predict` だけ）。
+
+速さの測定は `docs/perf/text-cnn-public-entry-5331.md`。
