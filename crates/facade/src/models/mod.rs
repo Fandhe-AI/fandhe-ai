@@ -18,7 +18,8 @@
 //! （`ResNet::{depth, width, num_classes, num_blocks, blocks}`・
 //! `TransformerClassifier::config`・`TransformerClassifierConfig::cifar10`）、`ResNetBlock` は
 //! `has_projection_shortcut` のみ。`TextCnn` は `new`・`from_parameters`・`named_parameters`・
-//! `predict`・`into_trainer`、`TextCnnTrainer` は `step`・`set_lr`・`snapshot`。
+//! `predict`・`into_trainer`、`TextCnnTrainer` は `step`・`set_lr`・`snapshot`、`TextCnnConfig` は
+//! `new`・`with_dropout`・`with_padding_idx`。
 //! `fandhe_ai::nn::Transformer`（エンコーダ・デコーダ）とは
 //! 別の型で、`use fandhe_ai::nn::*; use fandhe_ai::models::*;` を併用しても衝突しない。
 //! PyTorch との層対応表は公開せず examples 側に置く。
@@ -106,15 +107,10 @@
 //! use fandhe_ai::optim::{AdamW, AdamWConfig};
 //! use fandhe_ai::{Device, Tensor};
 //!
-//! let cfg = TextCnnConfig {
-//!     vocab_size: 16,
-//!     embed_dim: 8,
-//!     channels: 8,
-//!     kernel_sizes: vec![3, 5],
-//!     num_classes: 2,
-//!     dropout: 0.1,
-//!     padding_idx: Some(0),
-//! };
+//! // 番号の種類 16・埋め込み 8・枝ごとのチャネル 8・核の幅 3 と 5・分類クラス 2。
+//! let cfg = TextCnnConfig::new(16, 8, 8, vec![3, 5], 2)
+//!     .with_dropout(0.1)
+//!     .with_padding_idx(0);
 //! // 2 行 × 長さ 4。2 行目の後ろ 2 つは詰め物（番号 0・valid は false）。
 //! let ids = Tensor::<i32>::new(vec![3, 4, 5, 6, 7, 8, 0, 0], &[2, 4]).unwrap();
 //! let valid = Tensor::new(ids.host_slice().iter().map(|&i| i != 0).collect(), &[2, 4]).unwrap();

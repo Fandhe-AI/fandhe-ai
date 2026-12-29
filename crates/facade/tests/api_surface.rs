@@ -45347,6 +45347,9 @@ fn facade_exposes_models_items_only_in_approved_shape() {
                 "other:num_classes",
                 "other:dropout",
                 "other:padding_idx",
+                "fn:new",
+                "fn:with_dropout",
+                "fn:with_padding_idx",
                 "struct:TextCnn",
                 "fn:new",
                 "fn:from_parameters",
@@ -45600,6 +45603,9 @@ fn models_items_are_reachable_via_facade_models_path() {
         TransformerClassifier::config;
 
     // TextCnn／TextCnnConfig／TextCnnTrainer（#5331）。
+    let _: fn(usize, usize, usize, Vec<usize>, usize) -> TextCnnConfig = TextCnnConfig::new;
+    let _: fn(TextCnnConfig, f32) -> TextCnnConfig = TextCnnConfig::with_dropout;
+    let _: fn(TextCnnConfig, usize) -> TextCnnConfig = TextCnnConfig::with_padding_idx;
     let _: fn(TextCnnConfig, u64) -> Result<TextCnn, AutodiffError> = TextCnn::new;
     let _: fn(TextCnnConfig, Vec<Tensor<f32>>) -> Result<TextCnn, AutodiffError> =
         TextCnn::from_parameters;
@@ -45622,6 +45628,16 @@ fn models_items_are_reachable_via_facade_models_path() {
     let _: TextStep = TextCnnTrainer::step;
     let _: fn(&mut TextCnnTrainer, f32) -> Result<(), AutodiffError> = TextCnnTrainer::set_lr;
     let _: fn(&mut TextCnnTrainer) -> Result<TextCnn, AutodiffError> = TextCnnTrainer::snapshot;
+}
+
+/// `TextCnnConfig` の属性の固定。`#[non_exhaustive]` が外れると、項目の追加が破壊的変更になる。
+#[test]
+fn text_cnn_config_stays_non_exhaustive() {
+    let src = read_to_string_or_panic(&facade_crate_root().join("src/models/text_cnn.rs"));
+    assert_eq!(
+        attrs_before_pub_struct(&src, "TextCnnConfig").as_deref(),
+        Some("#[non_exhaustive]#[derive(Debug,Clone,PartialEq)]")
+    );
 }
 
 /// 正の doctest プローブ: `models/mod.rs` の利用例が `Mlp::new`・`LeNet::new`・`.predict(` を通す形で

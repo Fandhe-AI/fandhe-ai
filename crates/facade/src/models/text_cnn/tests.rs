@@ -14,6 +14,19 @@ pub(super) fn config() -> TextCnnConfig {
     }
 }
 
+/// `new` の既定と `with_*` が、全項目を書いた値と一致すること。
+#[test]
+fn config_new_matches_every_field() {
+    let base = TextCnnConfig::new(11, 4, 5, vec![3, 5, 7], 3);
+    let plain = TextCnnConfig {
+        dropout: 0.0,
+        padding_idx: None,
+        ..config()
+    };
+    assert_eq!(base, plain);
+    assert_eq!(base.with_dropout(0.3).with_padding_idx(0), config());
+}
+
 /// 末尾が詰め物（番号 0）の `[b, t]` の番号と、その有効マスク。
 pub(super) fn ids_and_valid(b: usize, t: usize, vocab: usize) -> (Tensor<i32>, Tensor<bool>) {
     let len = |row: usize| 1 + (row * 3 + t / 2) % t;
