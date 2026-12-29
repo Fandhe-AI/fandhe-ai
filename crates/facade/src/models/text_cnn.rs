@@ -19,6 +19,8 @@ use super::train_support::check_model_size;
 
 mod trainer;
 
+pub use trainer::TextCnnTrainer;
+
 /// 畳み込みの枝の数の上限（Metal の再生部品がまとめて扱える数）。
 const MAX_BRANCHES: usize = 3;
 
@@ -28,21 +30,21 @@ fn invalid(msg: impl Into<String>) -> AutodiffError {
 
 /// [`TextCnn`] の構成値。
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TextCnnConfig {
+pub struct TextCnnConfig {
     /// 番号の種類の数。入力の番号は `0..vocab_size`。
-    pub(crate) vocab_size: usize,
+    pub vocab_size: usize,
     /// 埋め込みの次元。
-    pub(crate) embed_dim: usize,
+    pub embed_dim: usize,
     /// 枝ごとの出力チャネル数。
-    pub(crate) channels: usize,
+    pub channels: usize,
     /// 枝ごとの核の幅。1〜3 個で、どれも奇数（出力の長さを入力と同じにするため）。
-    pub(crate) kernel_sizes: Vec<usize>,
+    pub kernel_sizes: Vec<usize>,
     /// 分類クラス数。
-    pub(crate) num_classes: usize,
+    pub num_classes: usize,
     /// 学習時の dropout 確率（`0.0` 以上 `1.0` 未満）。
-    pub(crate) dropout: f32,
+    pub dropout: f32,
     /// 詰め物の番号。この行の埋め込みには勾配を流さず、学習の更新のたびに 0 へ戻す。
-    pub(crate) padding_idx: Option<usize>,
+    pub padding_idx: Option<usize>,
 }
 
 impl TextCnnConfig {
@@ -125,7 +127,7 @@ impl TextCnnConfig {
 
 /// 文章分類の CNN。重みだけを持ち、デバイスには結びつかない。
 #[derive(Debug)]
-pub(crate) struct TextCnn {
+pub struct TextCnn {
     config: TextCnnConfig,
     /// 埋め込み、枝ごとの（重み, bias）、最後の全結合の（重み, bias）の順。
     params: Vec<Tensor<f32>>,
@@ -139,7 +141,7 @@ impl TextCnn {
     /// # Errors
     ///
     /// 構成値が範囲外のとき（`AutodiffError::InvalidArgument`）。
-    pub(crate) fn new(config: TextCnnConfig, seed: u64) -> Result<Self, AutodiffError> {
+    pub fn new(config: TextCnnConfig, seed: u64) -> Result<Self, AutodiffError> {
         config.validate()?;
         let emb = Embedding::new(
             config.vocab_size,
@@ -178,7 +180,7 @@ impl TextCnn {
     /// # Errors
     ///
     /// 構成値が範囲外のとき、`params` の数か形が構成値と合わないとき（`AutodiffError::InvalidArgument`）。
-    pub(crate) fn from_parameters(
+    pub fn from_parameters(
         config: TextCnnConfig,
         params: Vec<Tensor<f32>>,
     ) -> Result<Self, AutodiffError> {
@@ -206,7 +208,7 @@ impl TextCnn {
     /// 名前つきのパラメータ一覧。`embedding.weight` `[vocab_size, embed_dim]`、枝ごとの
     /// `convs.{i}.weight` `[channels, embed_dim, k]` と `convs.{i}.bias` `[channels]`、
     /// `fc.weight` `[channels * 枝の数, num_classes]`、`fc.bias` `[num_classes]` の順。
-    pub(crate) fn named_parameters(&self) -> Vec<(String, &Tensor<f32>)> {
+    pub fn named_parameters(&self) -> Vec<(String, &Tensor<f32>)> {
         self.config
             .param_specs()
             .into_iter()
@@ -224,7 +226,7 @@ impl TextCnn {
     ///
     /// デバイスが使えないとき（`AutodiffError::Backend`）、形・番号が範囲外のとき、有効な位置が
     /// ない行があるとき（`AutodiffError::InvalidArgument`）。
-    pub(crate) fn predict(
+    pub fn predict(
         &self,
         device: Device,
         ids: &Tensor<i32>,

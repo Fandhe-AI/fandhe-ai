@@ -601,3 +601,59 @@ exposure-decision.md` §13.5 の「承認取得後に実施する変更範囲」
 - 依存・tolerance・baseline・ガードレール閾値・`docs/spec/`・`unsafe`・CI は変更なし。
   `fandhe-ai =0.11.0` の既存公開 API は追加のみ
 - GPU parity は該当なし（新しいカーネル・演算を足していない。§10.7 と同じ理由）
+
+## 12. #5331（文章分類 `TextCnn` の公開）
+
+所有者が、記録と再生の公開の形として案 2（`models` に文章分類のモデルと学習器を足し、再生はその中だけで
+使う）を選んだ（2026-12-29）。案の比較は
+[比較のコメント](https://github.com/Fandhe-AI/fandhe-ai/issues/5331#issuecomment-8150117770)、範囲と PR の分け方は
+[計画のコメント](https://github.com/Fandhe-AI/fandhe-ai/issues/5331#issuecomment-8170368958)。
+
+### 12.1 公開した形
+
+- `TextCnnConfig`: 公開フィールド 7 個（`vocab_size`・`embed_dim`・`channels`・`kernel_sizes`・
+  `num_classes`・`dropout`・`padding_idx`）
+- `TextCnn`: `new`・`from_parameters`・`named_parameters`・`predict`・`into_trainer`
+- `TextCnnTrainer`: `step`・`set_lr`・`snapshot`。`Send` ではない
+- 損失は平均 cross entropy、optimizer は AdamW に固定。再生がこの組だけを扱うため
+- 保存の専用経路は持たない。重みは `named_parameters` で取り出し、`from_parameters` で戻す
+
+任意のモデルや計算を渡す入口（案 1）、記録と再生の型、再生したかどうかを返す口は公開しない。
+
+### 12.2 spec の改定が要らない理由
+
+- COMPAT-7 が対象外とするのは、`compile` のような入口を持つ汎用の JIT。`TextCnn` は構成が固定の
+  モデルで、利用者は計算グラフも計画も渡さない
+- 記録と再生は区分 B の延長として承認済み（`docs/metal-train-step-single-wait-design.md` §11.1 の #1）。
+  同 §5 が改定を要するとしたのは、案 1 にあたる利用者向けの入口
+- デバイスの指定は `Device` だけで、`BackendOps` の注入経路を作らない（REQ-12）
+- 既存の `models` の 6 型も、spec を変えずに `docs/compat-api-scope.md` §5 の手続きで公開している（§11）
+
+### 12.3 デバイスごとの流し方と断る所
+
+どのバックエンドでも、`Var` の公開メソッドで手組みした学習と loss・重みが `to_bits` で一致する。
+
+| デバイス | 学習 | 断る所 |
+| --- | --- | --- |
+| CPU | 毎 step を通常の計算で流す（記録と再生は使わない） | なし |
+| Metal | `[行数, 長さ]` ごとに最初の 1 step を記録し、次から GPU で再生する | 下の一覧 |
+| CUDA・ROCm | 対応しない | `into_trainer` |
+
+Metal で断るのは次のとき。通常の計算で続けることはしない。
+
+- `into_trainer`: dropout が 0。`embed_dim` か `channels` が 8 の倍数でない（Metal の融合カーネルが扱えず、
+  記録した計算が再生できる形にならない）
+- `step`: 1 行だけのバッチ。5 種類目の `[行数, 長さ]`（計画が GPU のメモリーを持ち続けるため 4 種類まで）。
+  記録の直後の確かめで、再生した loss か勾配が通常の計算と bit 一致しない形
+
+どのデバイスでも、範囲外の番号・ラベル、有効な位置のない行、loss・勾配・更新後の値が有限でない step は
+エラーにする。エラーを返した step は、重みにも optimizer にも反映しない（dropout の乱数の消費は戻らない）。
+GPU の失敗で重みを読み戻せなくなったときは、以後の呼び出しもエラーになる。
+
+### 12.4 試験
+
+- `crates/facade/src/models/text_cnn/` の単体試験: 手組みの学習・予測との bit 一致、断る条件、反映しない
+  こと。Metal の分は `#[ignore]` で、実機で回す
+- `api_surface.rs`: §11.7 の正ガードを 9 名へ拡張（`pub use` 9 文・メソッドとフィールドの一覧・署名・doctest）
+
+CUDA・ROCm の実機では動かしていない（学習は断るので、対象は `predict` だけ）。

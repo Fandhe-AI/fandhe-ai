@@ -1,6 +1,7 @@
 //! 診断入口 `__ReplayTrainer`（`#[doc(hidden)] pub`。facade では再公開しない）。
 //!
-//! 本番の経路からは呼ばない（既定 OFF）。環境変数も読まない。呼び出し元のループは次の形:
+//! 本番の経路で呼ぶのは facade の `models::TextCnnTrainer`（Metal）だけ。ほかは診断用で既定 OFF。
+//! 環境変数は読まない。呼び出し元のループは次の形:
 //! - `step` が `Applied` なら次の step へ。
 //! - `Unsupported(why)`: `why != "state_not_imported"` なら `export` してから eager の 1 step を流し、
 //!   `try_record` を呼ぶ（`state_not_imported` は eager のまま `try_record` でよい）。

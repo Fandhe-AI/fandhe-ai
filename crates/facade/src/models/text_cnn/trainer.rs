@@ -26,7 +26,14 @@ mod replay;
 ///   - [`TextCnnTrainer::step`]: 1 行だけのバッチ、5 種類目の `[行数, 長さ]`、再生した loss か勾配が
 ///     通常の計算と bit 一致しない形
 /// - CUDA・ROCm: [`TextCnn::into_trainer`] が断る。
-pub(crate) struct TextCnnTrainer {
+///
+/// GPU の状態を持つため、別のスレッドへは渡せない（`Send` ではない）。
+///
+/// ```compile_fail,E0277
+/// fn needs_send<T: Send>() {}
+/// needs_send::<fandhe_ai::models::TextCnnTrainer>();
+/// ```
+pub struct TextCnnTrainer {
     config: TextCnnConfig,
     device: Device,
     /// `replay` が `Some` のとき、最新の値は GPU 側にだけあることがある（[`Replay::pull`] で読み戻す）。
@@ -55,11 +62,7 @@ impl TextCnn {
     ///
     /// `device` が CPU でも Metal でもないとき、Metal で再生できない構成のとき（[`TextCnnTrainer`] を参照。
     /// 以上 `AutodiffError::InvalidArgument`）、Metal が使えないとき（`AutodiffError::Backend`）。
-    pub(crate) fn into_trainer(
-        self,
-        device: Device,
-        opt: AdamW,
-    ) -> Result<TextCnnTrainer, AutodiffError> {
+    pub fn into_trainer(self, device: Device, opt: AdamW) -> Result<TextCnnTrainer, AutodiffError> {
         let replay = match device {
             Device::Cpu => None,
             Device::Cuda(_) | Device::Rocm(_) => {
@@ -95,7 +98,7 @@ impl TextCnnTrainer {
     /// 形・番号が範囲外のとき、有効な位置がない行があるとき、Metal で断る形のとき、loss・勾配・更新後の
     /// 重みか optimizer の状態が有限でないとき（以上 `AutodiffError::InvalidArgument`）、
     /// バックエンドが失敗したとき。GPU の失敗で重みを読み戻せなくなると、以後の呼び出しもエラーになる。
-    pub(crate) fn step(
+    pub fn step(
         &mut self,
         ids: &Tensor<i32>,
         valid: Option<&Tensor<bool>>,
@@ -183,7 +186,7 @@ impl TextCnnTrainer {
     /// # Errors
     ///
     /// `lr` が負か有限でないとき（`AutodiffError::InvalidArgument`）。
-    pub(crate) fn set_lr(&mut self, lr: f32) -> Result<(), AutodiffError> {
+    pub fn set_lr(&mut self, lr: f32) -> Result<(), AutodiffError> {
         self.opt.set_lr(lr)
     }
 
@@ -193,7 +196,7 @@ impl TextCnnTrainer {
     ///
     /// GPU から重みを読み戻せないとき、読み戻した後に GPU での続きの準備に失敗したとき（このときは
     /// もう一度呼べば重みを取れる）。
-    pub(crate) fn snapshot(&mut self) -> Result<TextCnn, AutodiffError> {
+    pub fn snapshot(&mut self) -> Result<TextCnn, AutodiffError> {
         if let Some(r) = &mut self.replay {
             r.pull(&mut self.params, &mut self.opt)?;
             r.push(&self.params, &self.opt)?;
