@@ -17,6 +17,8 @@ use crate::{AutodiffError, Device, Tape, Tensor, Var};
 
 use super::train_support::check_model_size;
 
+mod trainer;
+
 /// 畳み込みの枝の数の上限（Metal の再生部品がまとめて扱える数）。
 const MAX_BRANCHES: usize = 3;
 

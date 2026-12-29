@@ -86,7 +86,7 @@ pub(super) fn composed_logits<'t>(
         .unwrap()
 }
 
-fn assert_invalid<T>(r: Result<T, AutodiffError>, part: &str) {
+pub(super) fn assert_invalid<T>(r: Result<T, AutodiffError>, part: &str) {
     match r {
         Err(AutodiffError::InvalidArgument(m)) => assert!(m.contains(part), "{m}"),
         Err(e) => panic!("別の種類のエラー: {e}"),
