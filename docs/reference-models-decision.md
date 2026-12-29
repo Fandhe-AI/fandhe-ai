@@ -612,7 +612,8 @@ exposure-decision.md` §13.5 の「承認取得後に実施する変更範囲」
 ### 12.1 公開した形
 
 - `TextCnnConfig`: 公開フィールド 7 個（`vocab_size`・`embed_dim`・`channels`・`kernel_sizes`・
-  `num_classes`・`dropout`・`padding_idx`）
+  `num_classes`・`dropout`・`padding_idx`）と `new`・`with_dropout`・`with_padding_idx`。
+  `#[non_exhaustive]`（§12.5）
 - `TextCnn`: `new`・`from_parameters`・`named_parameters`・`predict`・`into_trainer`
 - `TextCnnTrainer`: `step`・`set_lr`・`snapshot`。`Send` ではない
 - 損失は平均 cross entropy、optimizer は AdamW に固定。再生がこの組だけを扱うため
@@ -654,8 +655,28 @@ GPU の失敗で重みを読み戻せなくなったときは、以後の呼び�
 
 - `crates/facade/src/models/text_cnn/` の単体試験: 手組みの学習・予測との bit 一致、断る条件、反映しない
   こと。Metal の分は `#[ignore]` で、実機で回す
-- `api_surface.rs`: §11.7 の正ガードを 9 名へ拡張（`pub use` 9 文・メソッドとフィールドの一覧・署名・doctest）
+- `api_surface.rs`: §11.7 の正ガードを 9 名へ拡張（`pub use` 9 文・メソッドとフィールドの一覧・署名・doctest）。
+  `TextCnnConfig` の `#[non_exhaustive]` も固定する
 
 CUDA・ROCm の実機では動かしていない（学習は断るので、対象は `predict` だけ）。
 
 速さの測定は `docs/perf/text-cnn-public-entry-5331.md`。
+
+### 12.5 `TextCnnConfig` の形
+
+公開した後に項目を足しても利用側のコードが壊れないよう、`#[non_exhaustive]` を付け、作る入口を
+`new(vocab_size, embed_dim, channels, kernel_sizes, num_classes)` にした。残りは `with_dropout`・
+`with_padding_idx` かフィールドへの代入で変える。`generate::GenerateConfig` と同じ流儀。
+
+- `new` が取るのは、代わりの値を決められない 5 個。`dropout` は `0.0`、`padding_idx` は `None` で始まる
+  （どちらも「使わない」の意味で、`nn` の `RnnConfig` の `dropout` とも同じ）
+- 値の検査は `TextCnn::new`・`from_parameters` のまま。`new` は失敗しない
+- 後から足す項目は、`new` の既定がそれまでの動き（重みの並びと形を含む）と同じになるものに限る。`new` の
+  引数は増やさない
+
+採らなかった形:
+
+- 全項目を `new` で取る: 項目を足すたびに引数が変わり、直したい問題が残る
+- `Default` を付ける: `vocab_size` や `num_classes` に意味のある既定がない
+- フィールドを非公開にして読み出しメソッドを足す: 項目の追加には要らず、公開の口が 7 個増える
+- 構造体リテラルのまま（`TransformerClassifierConfig` と同じ）: 項目の追加が破壊的変更になる

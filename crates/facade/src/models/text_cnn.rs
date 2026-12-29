@@ -28,7 +28,11 @@ fn invalid(msg: impl Into<String>) -> AutodiffError {
     AutodiffError::InvalidArgument(msg.into())
 }
 
-/// [`TextCnn`] の構成値。
+/// [`TextCnn`] の構成値。[`TextCnnConfig::new`] で作り、`with_*` かフィールドへの代入で変える。
+///
+/// `#[non_exhaustive]`: 項目を後から足せるよう、クレートの外では構造体リテラルで作れない。
+/// 足す項目は、`new` の既定がそれまでの動きと同じになるものに限る。
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextCnnConfig {
     /// 番号の種類の数。入力の番号は `0..vocab_size`。
@@ -48,6 +52,40 @@ pub struct TextCnnConfig {
 }
 
 impl TextCnnConfig {
+    /// 必須の値から作る。`dropout` は `0.0`、`padding_idx` は `None`（詰め物なし）になる。
+    ///
+    /// 値はここでは検査せず、[`TextCnn::new`]・[`TextCnn::from_parameters`] が検査する。
+    /// Metal で学習するときは [`Self::with_dropout`] で 0 より大きい値が要る。
+    pub fn new(
+        vocab_size: usize,
+        embed_dim: usize,
+        channels: usize,
+        kernel_sizes: Vec<usize>,
+        num_classes: usize,
+    ) -> Self {
+        Self {
+            vocab_size,
+            embed_dim,
+            channels,
+            kernel_sizes,
+            num_classes,
+            dropout: 0.0,
+            padding_idx: None,
+        }
+    }
+
+    /// 学習時の dropout 確率を設定する。
+    pub fn with_dropout(mut self, dropout: f32) -> Self {
+        self.dropout = dropout;
+        self
+    }
+
+    /// 詰め物の番号を設定する。
+    pub fn with_padding_idx(mut self, padding_idx: usize) -> Self {
+        self.padding_idx = Some(padding_idx);
+        self
+    }
+
     fn validate(&self) -> Result<(), AutodiffError> {
         let dims = [
             self.vocab_size,
