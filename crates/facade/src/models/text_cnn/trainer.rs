@@ -5,17 +5,47 @@ use fandhe_ai_autodiff::Reduction;
 use crate::optim::{AdamW, OptimizerStateDict};
 use crate::{AutodiffError, Device, Tape, Tensor, Var};
 
-use super::{TextCnn, TextCnnConfig, check_ids, forward, invalid, read};
+use super::{TextCnn, TextCnnConfig, check_ids, forward, invalid};
+use replay::{EagerStep, Replay};
+
+mod replay;
 
 /// [`TextCnn`] を AdamW と平均 cross entropy で学習する。
 ///
 /// 重みと optimizer の状態を持ち、[`TextCnnTrainer::step`] のたびに両方を進める。エラーを返した
 /// step は重みにも optimizer にも反映しない（dropout の乱数の消費だけは戻らない）。
+///
+/// # デバイスごとの流し方
+///
+/// どちらも、同じ計算を `Var` の公開メソッドで手組みした学習と loss・重みが `to_bits` で一致する。
+///
+/// - CPU: 毎 step を通常の計算で流す（記録と再生は使わない。CPU では通常の計算のほうが速い）。
+/// - Metal: バッチの `[行数, 長さ]` ごとに、最初の 1 step を通常の計算で流して記録し、次からは記録を
+///   GPU で再生する。再生できない形は、通常の計算で続けずにエラーで断る。断るのは次のとき。
+///   - [`TextCnn::into_trainer`]: dropout が 0、`embed_dim` か `channels` が 8 の倍数でない構成
+///   - [`TextCnnTrainer::step`]: 1 行だけのバッチ、5 種類目の `[行数, 長さ]`、再生した loss か勾配が
+///     通常の計算と bit 一致しない形
+/// - CUDA・ROCm: [`TextCnn::into_trainer`] が断る。
 pub(crate) struct TextCnnTrainer {
     config: TextCnnConfig,
     device: Device,
+    /// `replay` が `Some` のとき、最新の値は GPU 側にだけあることがある（[`Replay::pull`] で読み戻す）。
     params: Vec<Tensor<f32>>,
     opt: AdamW,
+    replay: Option<Replay>,
+}
+
+/// 検査済みの 1 バッチ。
+struct Batch<'a> {
+    ids: &'a Tensor<i32>,
+    valid: &'a Tensor<bool>,
+    targets: &'a Tensor<i32>,
+}
+
+impl Batch<'_> {
+    fn shape(&self) -> [usize; 2] {
+        [self.ids.shape()[0], self.ids.shape()[1]]
+    }
 }
 
 impl TextCnn {
@@ -23,22 +53,32 @@ impl TextCnn {
     ///
     /// # Errors
     ///
-    /// `device` が CPU でないとき（`AutodiffError::InvalidArgument`）。
+    /// `device` が CPU でも Metal でもないとき、Metal で再生できない構成のとき（[`TextCnnTrainer`] を参照。
+    /// 以上 `AutodiffError::InvalidArgument`）、Metal が使えないとき（`AutodiffError::Backend`）。
     pub(crate) fn into_trainer(
         self,
         device: Device,
         opt: AdamW,
     ) -> Result<TextCnnTrainer, AutodiffError> {
-        if device != Device::Cpu {
-            return Err(invalid(format!(
-                "TextCnn::into_trainer: {device:?} での学習には対応していない"
-            )));
-        }
+        let replay = match device {
+            Device::Cpu => None,
+            Device::Cuda(_) | Device::Rocm(_) => {
+                return Err(invalid(format!(
+                    "TextCnn::into_trainer: {device:?} での学習には対応していない"
+                )));
+            }
+            // 残りは Metal だけ（`Device::Metal` は macOS にしかない）。
+            _ => {
+                Replay::check_config(&self.config)?;
+                Some(Replay::new(device)?)
+            }
+        };
         Ok(TextCnnTrainer {
             config: self.config,
             device,
             params: self.params,
             opt,
+            replay,
         })
     }
 }
@@ -52,9 +92,9 @@ impl TextCnnTrainer {
     ///
     /// # Errors
     ///
-    /// 形・番号が範囲外のとき、有効な位置がない行があるとき（計算の前に断る）、loss・勾配・更新後の
+    /// 形・番号が範囲外のとき、有効な位置がない行があるとき、Metal で断る形のとき、loss・勾配・更新後の
     /// 重みか optimizer の状態が有限でないとき（以上 `AutodiffError::InvalidArgument`）、
-    /// バックエンドが失敗したとき。
+    /// バックエンドが失敗したとき。GPU の失敗で重みを読み戻せなくなると、以後の呼び出しもエラーになる。
     pub(crate) fn step(
         &mut self,
         ids: &Tensor<i32>,
@@ -63,14 +103,34 @@ impl TextCnnTrainer {
     ) -> Result<f32, AutodiffError> {
         check_ids(&self.config, ids, valid)?;
         self.check_targets(ids.shape()[0], targets)?;
+        // 記録した形のマスクの有無が step ごとに変わらないよう、いつも渡す。
+        let all;
+        let valid = match valid {
+            Some(v) => v,
+            None => {
+                all = Tensor::new(vec![true; ids.numel()], ids.shape())?;
+                &all
+            }
+        };
+        let batch = Batch {
+            ids,
+            valid,
+            targets,
+        };
+        if let Some(r) = &mut self.replay
+            && let Some(loss) = r.step(&batch, &mut self.params, &mut self.opt)?
+        {
+            return Ok(loss);
+        }
+        self.eager_step(&batch)
+    }
 
+    /// 通常の計算で 1 step 進める。Metal ではその step を記録する。
+    fn eager_step(&mut self, batch: &Batch<'_>) -> Result<f32, AutodiffError> {
         let tape: Tape = crate::tape_for(self.device)?;
         let leaves: Vec<Var<'_>> = self.params.iter().map(|p| tape.var(p)).collect();
-        let loss = forward(&self.config, &leaves, ids, valid, true)?.cross_entropy_loss(
-            targets,
-            1,
-            Reduction::Mean,
-        )?;
+        let loss = forward(&self.config, &leaves, batch.ids, Some(batch.valid), true)?
+            .cross_entropy_loss(batch.targets, 1, Reduction::Mean)?;
         let grads = tape.backward(&loss)?;
         let grads = leaves
             .iter()
@@ -80,20 +140,42 @@ impl TextCnnTrainer {
                     .ok_or_else(|| invalid("TextCnnTrainer: 勾配のない重みがある"))
             })
             .collect::<Result<Vec<_>, AutodiffError>>()?;
-        let loss_tensor = read(&loss)?;
-        if !all_finite(&loss_tensor) || !grads.iter().all(all_finite) {
+        // `read` は記録するテープにノードを足すので使わない。読み出しの失敗は NaN になり、下で断る。
+        let loss_value = loss.to_tensor().host_slice()[0];
+        if !loss_value.is_finite() || !grads.iter().all(all_finite) {
             return Err(non_finite());
         }
 
         let before = self.opt.state_dict()?;
-        match self.updated(&grads) {
-            Ok(params) => self.params = params,
+        let next = self.updated(&grads).and_then(|updated| {
+            if let Some(r) = &mut self.replay {
+                r.record(&EagerStep {
+                    config: &self.config,
+                    batch,
+                    leaves: &leaves,
+                    loss: &loss,
+                    loss_value,
+                    grads: &grads,
+                    updated: &updated,
+                    opt: &self.opt,
+                })?;
+            }
+            Ok(updated)
+        });
+        match next {
+            Ok(params) => {
+                self.params = params;
+                Ok(loss_value)
+            }
             Err(e) => {
                 self.opt.load_state_dict(before)?;
-                return Err(e);
+                // 採らなかった更新後の値が GPU 側に残りうる。
+                if let Some(r) = &mut self.replay {
+                    r.forget()?;
+                }
+                Err(e)
             }
         }
-        Ok(loss_tensor.host_slice()[0])
     }
 
     /// 次の step からの学習率を変える。
@@ -109,8 +191,13 @@ impl TextCnnTrainer {
     ///
     /// # Errors
     ///
-    /// 重みを読み戻せないとき。
+    /// GPU から重みを読み戻せないとき、読み戻した後に GPU での続きの準備に失敗したとき（このときは
+    /// もう一度呼べば重みを取れる）。
     pub(crate) fn snapshot(&mut self) -> Result<TextCnn, AutodiffError> {
+        if let Some(r) = &mut self.replay {
+            r.pull(&mut self.params, &mut self.opt)?;
+            r.push(&self.params, &self.opt)?;
+        }
         Ok(TextCnn {
             config: self.config.clone(),
             params: self.params.clone(),

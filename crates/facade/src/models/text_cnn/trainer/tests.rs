@@ -21,9 +21,9 @@ pub(super) fn adamw(lr: f32) -> AdamW {
 }
 
 pub(super) struct Batch {
-    ids: Tensor<i32>,
-    valid: Tensor<bool>,
-    targets: Tensor<i32>,
+    pub(super) ids: Tensor<i32>,
+    pub(super) valid: Tensor<bool>,
+    pub(super) targets: Tensor<i32>,
 }
 
 pub(super) fn batch(c: &TextCnnConfig, b: usize, t: usize, shift: usize) -> Batch {
