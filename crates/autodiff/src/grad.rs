@@ -6819,7 +6819,8 @@ fn matmul_vjp_one_wait(
         });
     match encoded {
         Ok(_) => {}
-        // 片方だけ積まれていても、書き先は捨てるこの 2 本だけ。
+        // 1 本目だけ積まれていても書き先と token ごと捨ててよい。値は使わず待つ版で計算し直し、
+        // buffer は backend が完了まで保持する（docs/autodiff-conv-pool-fused-op-design.md §6.1）。
         Err(BackendError::Unsupported(_)) => return Ok(None),
         Err(e) => return Err(e),
     }
