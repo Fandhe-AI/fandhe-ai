@@ -331,6 +331,7 @@ fn check_ids(
 }
 
 /// 順伝播。`leaves` は `TextCnn::params` と同じ並び。
+/// 数が `1 + 2 × 枝の数 + 2` でなければ `AutodiffError::InvalidArgument`。
 fn forward<'t>(
     config: &TextCnnConfig,
     leaves: &[Var<'t>],
@@ -338,8 +339,12 @@ fn forward<'t>(
     valid: Option<&Tensor<bool>>,
     training: bool,
 ) -> Result<Var<'t>, AutodiffError> {
-    let [emb, convs @ .., fc_w, fc_b] = leaves else {
-        return Err(invalid("TextCnn: パラメータが足りない"));
+    let want = 1 + 2 * config.kernel_sizes.len() + 2;
+    let (true, [emb, convs @ .., fc_w, fc_b]) = (leaves.len() == want, leaves) else {
+        return Err(invalid(format!(
+            "TextCnn: パラメータは {want} 個が必要（実際 {} 個）",
+            leaves.len()
+        )));
     };
     let x = emb.embedding(ids, config.padding_idx)?.transpose(1, 2)?;
     let pooled = config
