@@ -554,11 +554,11 @@ fn accept(
 mod tests {
     use std::any::Any;
 
-    use fandhe_ai_tensor_core::Device;
-    use fandhe_ai_tensor_core::buffer::BufferHandle;
+    use fandhe_ai_tensor_core::buffer::{BufferHandle, MemoryOps};
+    use fandhe_ai_tensor_core::{BackendOps, Device};
 
     use super::*;
-    use crate::test_support::test_ops;
+    use crate::test_support::TestOps;
 
     #[derive(Debug)]
     struct Handle;
@@ -572,22 +572,81 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dropout_of_a_non_matrix_pending_node_is_not_queued() {
-        for shape in [vec![4], vec![2, 3, 4]] {
-            let tape = Tape::new_with_ops(test_ops());
-            let buf = DeviceBuffer::<f32>::new(Device::Cpu, shape.clone(), Box::new(Handle));
-            let ticket = enter(
-                Work::Value(Rc::new(buf)),
-                Vec::new(),
-                DispatchFailureCell::new(),
-            );
-            let id = tape.push_deferred(Op::Leaf, shape.clone(), ticket);
-            let mask = Tensor::from_shape_fill(&shape, |_| 1.0_f32).unwrap();
-            let before = tape.nodes.borrow().len();
+    /// `memory_ops` を持つ [`TestOps`]。確保と転送は必ず失敗するので、積もうとすれば `Err` になる。
+    struct NoAllocOps;
 
-            assert!(matches!(dropout(&tape, id, &mask), Ok(None)), "{shape:?}");
-            assert_eq!(tape.nodes.borrow().len(), before, "{shape:?}");
+    fn no_alloc<T>() -> Result<T, BackendError> {
+        Err(BackendError::Unsupported("test: NoAllocOps".into()))
+    }
+
+    impl MemoryOps for NoAllocOps {
+        fn alloc_zeroed(&self, _: &[usize]) -> Result<DeviceBuffer<f32>, BackendError> {
+            no_alloc()
         }
+        fn upload(&self, _: &Tensor<f32>) -> Result<DeviceBuffer<f32>, BackendError> {
+            no_alloc()
+        }
+        fn download(&self, _: &DeviceBuffer<f32>) -> Result<Tensor<f32>, BackendError> {
+            no_alloc()
+        }
+    }
+
+    impl BackendOps for NoAllocOps {
+        fn memory_ops(&self) -> Option<&dyn MemoryOps> {
+            Some(self)
+        }
+        fn device(&self) -> Device {
+            Device::Cpu
+        }
+        fn gemm(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.gemm(a, b)
+        }
+        fn add(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.add(a, b)
+        }
+        fn mul(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.mul(a, b)
+        }
+        fn relu(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.relu(a)
+        }
+        fn exp(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.exp(a)
+        }
+        fn tanh(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.tanh(a)
+        }
+        fn sum(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.sum(a, dim)
+        }
+        fn max(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.max(a, dim)
+        }
+    }
+
+    fn assert_dropout_not_queued(shape: &[usize]) {
+        let tape = Tape::new_with_ops(Box::new(NoAllocOps));
+        let buf = DeviceBuffer::<f32>::new(Device::Cpu, shape.to_vec(), Box::new(Handle));
+        let ticket = enter(
+            Work::Value(Rc::new(buf)),
+            Vec::new(),
+            DispatchFailureCell::new(),
+        );
+        let id = tape.push_deferred(Op::Leaf, shape.to_vec(), ticket);
+        let mask = Tensor::from_shape_fill(shape, |_| 1.0_f32).unwrap();
+        let before = tape.nodes.borrow().len();
+
+        assert!(matches!(dropout(&tape, id, &mask), Ok(None)));
+        assert_eq!(tape.nodes.borrow().len(), before);
+    }
+
+    #[test]
+    fn dropout_of_a_rank1_pending_node_is_not_queued() {
+        assert_dropout_not_queued(&[4]);
+    }
+
+    #[test]
+    fn dropout_of_a_rank3_pending_node_is_not_queued() {
+        assert_dropout_not_queued(&[2, 3, 4]);
     }
 }
