@@ -450,7 +450,7 @@ pub(crate) fn settle_or_nan(nodes: &[TapeNode], ops: &dyn BackendOps, id: NodeId
 ///
 /// - 前提: `group` は [`settle`] が作るノード番号の昇順。入力の番号は自分より小さいので、
 ///   `cat` の入力は `cat` より先に検査が済む。
-/// - 順が崩れたとき: panic せず [`concat`] が `Err` を返す。
+/// - 順が崩れたとき: panic せず [`concat()`] が `Err` を返す。
 fn finish(
     nodes: &[TapeNode],
     ops: &dyn BackendOps,
