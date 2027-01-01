@@ -180,6 +180,49 @@ fn from_parameters_keeps_values_and_rejects_mismatches() {
     );
 }
 
+/// `forward` はパラメータの数が `1 + 2 × 枝の数 + 2` と違えば断り、合えば logits を返す。
+#[test]
+fn forward_rejects_wrong_parameter_counts() {
+    let (ids, valid) = ids_and_valid(4, 9, 11);
+    let run = |c: &TextCnnConfig, params: &[Tensor<f32>]| {
+        let tape = crate::tape_for(Device::Cpu).unwrap();
+        let leaves: Vec<Var<'_>> = params.iter().map(|p| tape.var_no_grad(p)).collect();
+        forward(c, &leaves, &ids, Some(&valid), false).map(|v| v.to_tensor().shape().to_vec())
+    };
+    let branches = |kernel_sizes: Vec<usize>| TextCnnConfig {
+        kernel_sizes,
+        ..config()
+    };
+
+    let two = TextCnn::new(branches(vec![3, 5]), 3).unwrap().params;
+    let full = TextCnn::new(config(), 3).unwrap().params;
+    // `fc.weight` の直前に `extra` 個を足す。
+    let widen = |params: &[Tensor<f32>], extra: usize| {
+        let mut out = params.to_vec();
+        let at = out.len() - 2;
+        for _ in 0..extra {
+            out.insert(at, params[at - 1].clone());
+        }
+        out
+    };
+    for params in [
+        two.clone(),
+        widen(&two, 1),
+        widen(&full, 1),
+        widen(&full, 2),
+        full[..2].to_vec(),
+        Vec::new(),
+    ] {
+        assert_invalid(run(&config(), &params), "9 個");
+    }
+
+    for kernels in [vec![3], vec![3, 5], vec![3, 5, 7]] {
+        let c = branches(kernels);
+        let params = TextCnn::new(c.clone(), 3).unwrap().params;
+        assert_eq!(run(&c, &params).unwrap(), [4, 3]);
+    }
+}
+
 #[test]
 fn predict_rejects_bad_inputs() {
     let m = TextCnn::new(config(), 1).unwrap();
@@ -221,6 +264,19 @@ fn predict_matches_composition(device: Device) {
 #[test]
 fn predict_matches_composition_cpu() {
     predict_matches_composition(Device::Cpu);
+}
+
+/// `valid = None` の予測が、全要素 `true` のマスクを渡した予測と bit 一致する。
+#[test]
+fn predict_without_valid_matches_all_true_mask() {
+    let m = TextCnn::new(config(), 3).unwrap();
+    let (ids, padded) = ids_and_valid(4, 9, 11);
+    let all = Tensor::new(vec![true; 4 * 9], &[4, 9]).unwrap();
+    let predict = |valid| bits(&m.predict(Device::Cpu, &ids, valid).unwrap());
+    let none = predict(None);
+    assert_eq!(none, predict(Some(&all)));
+    // マスクの効く入力であること（詰め物を外すと値が変わる）。
+    assert_ne!(none, predict(Some(&padded)));
 }
 
 #[cfg(target_os = "macos")]
