@@ -884,6 +884,21 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 > （タグ object `7d997c65c46e0d89ca4be173efd1b849db7e0491`）。framework-compare のピン `fandhe-ai =0.17.1` は
 > 本公開では変えていない。
 
+> **追補（2027-01-01・v0.19.0 公開完了）**: `.github/workflows/release.yml`
+> （`crate: all`・`version: 0.19.0`・`mode: publish`・`expected_sha` `fac9623930da8e7b7aeec2a2e5f2eff0b5d89992`。
+> run 53125838358。事前の dry-run は run 53124924772〈`fac962393` で成功〉。それより前に、版上げ直後の
+> コミットでの dry-run run 52474680739 も成功している。公開 ref は main の `fac962393`＝#5374 のマージで、
+> 版上げは #5364〈`ddd30ffa6`〉）により、公開対象 9 クレートの **v0.19.0 の公開を完了した**
+> （9 クレートとも sparse index で `0.19.0`・`yanked=false` を確認済み）。認証は crates.io の Trusted
+> Publishing（`auth: oidc`）。environment `crates-io-release` の承認は aLiz-Nancy。所有者の公開指示は
+> 2027-01-01。これより前の publish の run 53125714654 は、`expected_sha` を渡し忘れたため入力検証
+> （Validate inputs）が失敗した（publish ジョブは動かず、何も公開されていない）。含まれる変更は、
+> 文章分類の `fandhe_ai::models::{TextCnnConfig, TextCnn, TextCnnTrainer}` #5331 と、Metal の学習の
+> 完了待ちの削減 #5035。利用者向けの変更点は `docs/migration/0.19.0.md`。
+> リリースタグ `v0.19.0` は注釈付きタグでコミット `fac962393` を指し、push 済み
+> （タグ object `85a571f96fc1798746a755e3995381647144e5c5`）。framework-compare のピン `fandhe-ai =0.17.1` は
+> 本公開では変えていない。
+
 > **追補（2026-12-07・v0.16.0 のタグの後付け）**: v0.16.0 は 2026-12-01 に旧
 > `crates.io release (all crates)` ワークフローの run 46588440699（head `bf0cf3dcf`）で 9 クレートとも
 > 公開済みだったが、リリースタグを付けていなかった。§11 の手順 4 に合わせ、注釈付きタグ `v0.16.0` を
@@ -1406,6 +1421,15 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
 
 ## 変更履歴
 
+- 2027-01-01（v0.19.0 公開完了）: `release.yml`（`crate: all`・`version: 0.19.0`・`mode: publish`・
+  `expected_sha` `fac9623930da8e7b7aeec2a2e5f2eff0b5d89992`〈#5374 のマージ。版上げは #5364〉。
+  run 53125838358。事前の dry-run は run 53124924772〈成功〉と、版上げ直後のコミットでの run 52474680739
+  〈成功〉。先の publish の run 53125714654 は `expected_sha` の渡し忘れで入力検証が失敗し、何も公開して
+  いない）で公開対象 9 クレートの v0.19.0 の公開を完了した（9 クレートとも sparse index で
+  `0.19.0`・`yanked=false` を確認済み）。認証は Trusted Publishing（`auth: oidc`）。注釈付きタグ
+  `v0.19.0` は `fac962393`（タグ object `85a571f96fc1798746a755e3995381647144e5c5`）。§10 の追補に記録した。
+  framework-compare のピン `=0.17.1` は変えていない。
+
 - 2026-12-29（v0.19.0 マイナーリリース・バンプ）: 公開対象 9 クレートを lockstep で
   0.18.3 → 0.19.0 に上げた（準備だけ。公開するかは所有者の判断待ち）。目的は、文章分類のモデルと学習器
   `fandhe_ai::models::{TextCnnConfig, TextCnn, TextCnnTrainer}`（#5331）と、Metal の学習の完了待ちの削減
@@ -1415,7 +1439,8 @@ dry-run の Verifying 段は、展開した `.crate` を ROCm 非搭載の環境
   （path 依存のメンバー 5 件の版だけ）、テスト fixture の独立 crate の `Cargo.lock` 2 件、各 crate README の
   依存例。外部依存の版・checksum・source の変更はない。framework-compare のピン `=0.17.1` は変えていない
   （承認なし）。移行ノート `docs/migration/0.19.0.md` を新設した。`release.yml` の実行（dry-run を含む）と
-  注釈付きタグ `v0.19.0` は未実施。
+  注釈付きタグ `v0.19.0` は未実施。（追補: 2027-01-01 に `release.yml` run 53125838358 で公開し、
+  注釈付きタグ `v0.19.0` を `fac962393` に付けた。上の「v0.19.0 公開完了」の項）
 
 - 2026-12-21（v0.18.3 公開完了）: `release.yml`（`crate: all`・`version: 0.18.3`・`mode: publish`・
   `expected_sha` `d918b8359c90ed46eb88dedbe07d465fc3f516f8`〈#5321 の版上げ PR のマージ〉。run 50794549206。事前の
