@@ -3,8 +3,8 @@
 //! 能力ゲートを `true` にした CPU ラッパーで、`download_many` の呼び出し回数と
 //! 勾配の bit 一致（遅延あり／なし）を確かめる。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fandhe_ai_autodiff::conv_backward_resident::__conv_backward_defer_scope;
 use fandhe_ai_autodiff::conv_pool_fused::__conv_pool_fused_stats_take;
@@ -16,7 +16,7 @@ use fandhe_ai_tensor_core::replay_parts::{
 };
 use fandhe_ai_tensor_core::{
     BackendError, BackendOps, Conv2dParams, Device, DeviceBuffer, DeviceBufferView,
-    DeviceMatrixLayout, DispatchFailureCell, MemoryOps, Tensor,
+    DeviceMatrixLayout, DispatchFailureCell, FusedOpKind, FusionPlan, MemoryOps, Tensor,
 };
 
 fn fill(seed: u64, n: usize) -> Vec<f32> {
@@ -46,6 +46,23 @@ struct Gated {
     forward: Forward,
     /// 小さい演算（dropout・matmul・add と、matmul の逆伝播）のふるまい。
     small: Small,
+    /// 融合される要素ごとの演算のふるまい。
+    elementwise: Elementwise,
+    /// `run_fused` に渡った計画の演算列。
+    plans: Plans,
+}
+
+type Plans = Arc<Mutex<Vec<Vec<FusedOpKind>>>>;
+
+/// 融合される要素ごとの演算を、どの段で計算するか。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Elementwise {
+    /// 融合カーネルなし。1 演算ずつ計算する。
+    PerOp,
+    /// 融合カーネルで計算する。
+    Fused,
+    /// relu は 1 演算ずつでも計算できない（`to_tensor` は autodiff の参照実装へ落ちる）。
+    ReluUnsupported,
 }
 
 /// 待たない小さい演算のふるまい。
@@ -94,12 +111,14 @@ struct Counters {
     calls: Arc<AtomicUsize>,
     buffers: Arc<AtomicUsize>,
     submits: Arc<AtomicUsize>,
+    plans: Plans,
 }
 
 fn gated(device: Device) -> (Gated, Counters) {
     let calls = Arc::new(AtomicUsize::new(0));
     let buffers = Arc::new(AtomicUsize::new(0));
     let submits = Arc::new(AtomicUsize::new(0));
+    let plans = Plans::default();
     (
         Gated {
             inner: CpuBackendOps::new(),
@@ -110,11 +129,14 @@ fn gated(device: Device) -> (Gated, Counters) {
             submits: submits.clone(),
             forward: Forward::Off,
             small: Small::Ok,
+            elementwise: Elementwise::PerOp,
+            plans: plans.clone(),
         },
         Counters {
             calls,
             buffers,
             submits,
+            plans,
         },
     )
 }
@@ -171,7 +193,21 @@ impl BackendOps for Gated {
         self.inner.mul(a, b)
     }
     fn relu(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+        if self.elementwise == Elementwise::ReluUnsupported {
+            return Err(BackendError::Unsupported("test".into()));
+        }
         self.inner.relu(a)
+    }
+    fn run_fused(
+        &self,
+        plan: &FusionPlan,
+        leaves: &[&Tensor<f32>],
+    ) -> Result<Tensor<f32>, BackendError> {
+        self.plans.lock().unwrap().push(plan.ops().collect());
+        if self.elementwise != Elementwise::Fused {
+            return Err(BackendError::Unsupported("test".into()));
+        }
+        self.inner.run_fused(plan, leaves)
     }
     fn exp(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
         self.inner.exp(a)
@@ -1006,6 +1042,44 @@ fn small_ops_after_fused_forwards_share_the_wait() {
             let (_, got) = run_head(shape, Forward::Ok, Small::Unsupported(part));
             assert_eq!(got, want, "{shape:?} {part:?}");
         }
+    }
+}
+
+/// 札を持つ `add` に続く relu を最初に読むと、融合計画は `add` を取り込まず葉として読む。
+/// どの段で計算しても、値と全勾配は待つ版と bit 一致する。
+#[test]
+fn elementwise_after_a_ticketed_node_reads_it_as_a_leaf() {
+    let run = |forward, elementwise| {
+        let (mut ops, c) = gated(spoof());
+        (ops.forward, ops.elementwise) = (forward, elementwise);
+        let tape = Tape::new_with_ops(Box::new(ops));
+        let emb = embedding(&tape);
+        let x = emb.transpose(1, 2).unwrap();
+        let mut vars = vec![emb];
+        let y = head(&tape, &x, Head::ReluAfter, &mut vars)[3];
+        let value = bits_of(&y.to_tensor());
+        let plans = c.plans.lock().unwrap().clone();
+        let calls = c.calls.load(Ordering::SeqCst);
+        let grads = tape.backward(&y.sum(None).unwrap()).unwrap();
+        let mut out = vec![value];
+        out.extend(vars.iter().map(|v| bits_of(grads.get(v).unwrap().unwrap())));
+        (calls, plans, out)
+    };
+    let leaf_then_relu = [
+        FusedOpKind::Input { leaf_index: 0 },
+        FusedOpKind::Relu { input: 0 },
+    ];
+    for elementwise in [
+        Elementwise::PerOp,
+        Elementwise::Fused,
+        Elementwise::ReluUnsupported,
+    ] {
+        let (_, _, want) = run(Forward::Off, elementwise);
+        let (calls, plans, got) = run(Forward::Ok, elementwise);
+        assert_eq!(calls, 1, "{elementwise:?}");
+        assert_eq!(plans, [leaf_then_relu], "{elementwise:?}");
+        assert_eq!(got, want, "{elementwise:?}");
+        assert!(want[0].iter().any(|&b| b != 0), "{elementwise:?}");
     }
 }
 
