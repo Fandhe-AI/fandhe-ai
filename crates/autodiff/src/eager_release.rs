@@ -23,6 +23,8 @@
 //! 呼ぶ。`matmul_fp32_strict`・`matmul_low_precision`・その他 op は候補を更新しない。
 //! `Tape::reset`・`rollback_to` が候補を消す。GPU（CPU 以外の device）は対象外。ゲート定数の
 //! 反転は ADOPT 後の #3227 でのみ行う。
+//! `Var::matmul` が GPU に続けて積む経路（`conv_pool_forward_defer`）はどちらも呼ばない
+//! （その経路を使う実 backend は CPU 以外で、解放の対象外のため）。
 //!
 //! # 出力サイズゲート
 //!

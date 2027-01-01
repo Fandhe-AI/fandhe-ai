@@ -96,7 +96,7 @@ pub(crate) enum Op {
     /// にはなるが、それ自体の入力ノードは持たない。常に実体化済み
     /// （`push_eager`。TASK-12.1d・#164）。
     Leaf,
-    /// 非 elementwise。常に実体化済み（`push_eager`）。
+    /// 非 elementwise。常に実体化済み（`push_eager`）。例外は札付きの遅延ノード（`Tape::push_deferred`）。
     MatMul(NodeId, NodeId),
     /// elementwise binary。遅延評価対象（`push_lazy`。TASK-12.1d・#164）。
     Add(NodeId, NodeId),
@@ -995,7 +995,7 @@ pub(crate) enum Op {
     /// `Permute` 等と異なり**コピーを伴う**ため view ノードではなく
     /// `push_eager` で登録する（`BackendOps` に対応メソッド `concat`
     /// があるため融合対象外——`Op::is_lazy_elementwise` の elementwise
-    /// 5 演算には含めない）。
+    /// 5 演算には含めない）。例外は札付きの遅延ノード（`Tape::push_deferred`）。
     ///
     /// VJP（`grad.rs`）は入力 `i` ごとに `upstream.narrow(dim, off_i,
     /// len_i)`（zero-copy view）を返す（「Concat の VJP は Narrow」）。
@@ -1088,7 +1088,7 @@ pub(crate) enum Op {
     /// 値は `keep` 位置（一様乱数 `u >= p`）で `scale = 1.0 / (1.0 - p)`、`drop` 位置で `0.0`
     /// （`p == 1.0` は `scale = inf` だが keep 位置が存在しないため出力へは現れない。
     /// `docs/rng-global-contract-design.md` §8 のマスク契約）。`BackendOps::mul` に対応メソッドがあるため
-    /// 非融合対象（`push_eager` で常に実体化）。
+    /// 非融合対象（`push_eager` で常に実体化。例外は札付きの遅延ノード `Tape::push_deferred`）。
     ///
     /// VJP（`grad.rs`）: `d_input = upstream ⊙ mask`（`Op::Mul` と同じ elementwise 積。`mask` は `input` と
     /// 同 shape のため broadcast 縮約は不要）。高階微分（`create_graph`）は対応済み（決定記録 §35/§56。
