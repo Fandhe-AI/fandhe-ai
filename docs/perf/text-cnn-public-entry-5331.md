@@ -35,6 +35,16 @@ Metal 23 組・CPU 23 組（標準 9・小 7・大 7）すべてで一致した�
 - 1 分 load average が、開始時と終了時の両方で 7 未満の回だけを数えた（3.16〜6.96。標準の大きさの CPU で 3 回を除外）
 - 秒数は、バッチの組み立てから最後の重みの読み戻しまで。デバイスの初期化と予測は含まない
 
+## 各回の値
+
+各回の値は `docs/perf/logs/text-cnn-public-entry-5331/runs.txt`（92 回分と見出し行）。
+[#5363 のコメント](https://github.com/Fandhe-AI/fandhe-ai/issues/5363#issuecomment-8172159730)の表を
+転記したもの。学習データの中身は載せていない。
+
+- 列の `old` は手組み、`new` は `TextCnnTrainer`。秒は学習の合計、load は開始時と終了時の 1 分 load average
+- 集計から除いた基準は、開始か終了で load が 7 以上の回。該当は標準の大きさの CPU の 3 行（手組みの
+  0 回目と 8 回目、`TextCnnTrainer` の 1 回目）。除いた回も `runs.txt` には残してある
+
 ## 確かめていないこと
 
 - CUDA・ROCm（学習には対応しない。`predict` も実機では動かしていない）

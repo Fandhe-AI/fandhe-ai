@@ -668,6 +668,11 @@ CUDA・ROCm の実機では動かしていない（学習は断るので、対�
 `new(vocab_size, embed_dim, channels, kernel_sizes, num_classes)` にした。残りは `with_dropout`・
 `with_padding_idx` かフィールドへの代入で変える。`generate::GenerateConfig` と同じ流儀。
 
+この形の承認の記録は、開発担当（yu-doly）による 2026-12-29 の
+[#5365 のコメント](https://github.com/Fandhe-AI/fandhe-ai/pull/5365#issuecomment-8177754895)。
+同じコメントは、`new` の引数の並び・`dropout` の既定・フィールドを公開のまま残す点を、公開（publish）の前に
+持ち主がもう一度見るとしている。
+
 - `new` が取るのは、代わりの値を決められない 5 個。`dropout` は `0.0`、`padding_idx` は `None` で始まる
   （どちらも「使わない」の意味で、`nn` の `RnnConfig` の `dropout` とも同じ）
 - 値の検査は `TextCnn::new`・`from_parameters` のまま。`new` は失敗しない
