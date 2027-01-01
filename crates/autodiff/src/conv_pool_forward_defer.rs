@@ -230,7 +230,7 @@ pub(crate) fn cat(tape: &Tape, inputs: &[NodeId], dim: usize, shape: &[usize]) -
     Some(tape.push_deferred(Op::Concat { inputs, dim }, shape.to_vec(), Some(ticket)))
 }
 
-/// 未確定の結果、または未確定の `cat` への `dropout`。
+/// 未確定の結果、または未確定の `cat` への `dropout`。入力が 2 次元でなければ積まない。
 pub(crate) fn dropout(
     tape: &Tape,
     input: NodeId,
@@ -243,15 +243,27 @@ pub(crate) fn dropout(
         if node.ticket.is_none() || node.value.get().is_some() || node.recompute_failed.get() {
             return Ok(None);
         }
+        let &[rows, total_cols] = &node.shape[..] else {
+            return Ok(None);
+        };
         let parts = match &node.op {
             Op::Concat { inputs, .. } => inputs.clone(),
             _ => vec![input],
         };
-        let bufs: Option<Vec<_>> = parts.iter().map(|&i| device_value(&nodes, i)).collect();
-        let Some(bufs) = bufs else { return Ok(None) };
-        let widths: Vec<usize> = parts.iter().map(|i| nodes[i.0].shape[1]).collect();
-        (bufs, widths, node.shape.clone())
+        let parts: Option<Vec<_>> = parts
+            .iter()
+            .map(|&i| {
+                let &[_, width] = &nodes[i.0].shape[..] else {
+                    return None;
+                };
+                Some((device_value(&nodes, i)?, width))
+            })
+            .collect();
+        let Some(parts) = parts else { return Ok(None) };
+        let (bufs, widths): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+        (bufs, widths, [rows, total_cols])
     };
+    let [rows, total_cols] = shape;
     let Some(mem) = ops.memory_ops().filter(|_| mask.shape() == shape) else {
         return Ok(None);
     };
@@ -263,16 +275,16 @@ pub(crate) fn dropout(
         input,
         mask: mask.clone(),
     };
-    follow(tape, (op, shape.clone()), inputs, |bufs, token| {
+    follow(tape, (op, shape.to_vec()), inputs, |bufs, token| {
         let mut out = mem.alloc_zeroed(&shape)?;
         let mask = DeviceBufferView::new(&bufs[widths.len()], 0, &shape)?;
         let mut col_offset = 0;
         for (src, w) in bufs.iter().zip(&widths) {
-            let src_shape = [shape[0], *w];
+            let src_shape = [rows, *w];
             let src = DeviceBufferView::new(src, 0, &src_shape)?;
             let block = ColumnBlock {
                 col_offset,
-                total_cols: shape[1],
+                total_cols,
             };
             ops.concat_dropout_tracked(src, mask, block, &mut out, 0, token)?;
             col_offset += w;
@@ -390,6 +402,7 @@ fn shared_x(nodes: &[TapeNode], input: NodeId) -> Option<Rc<DeviceBuffer<f32>>> 
 /// 札を持つノード `id` の値（融合ノードは [`ForwardAux`] も）を確定する。ほかのノードと確定済みでは何もしない。
 ///
 /// 同じテープの保留分は完了待ち 1 回（`download_many` 1 回）でまとめて確定する。
+/// 組は表へ入れた順でなくノードの番号順に作る。[`finish`] はこの順に頼る。
 pub(crate) fn settle(
     nodes: &[TapeNode],
     ops: &dyn BackendOps,
@@ -434,6 +447,11 @@ pub(crate) fn settle_or_nan(nodes: &[TapeNode], ops: &dyn BackendOps, id: NodeId
     }
 }
 
+/// 組を読み戻して契約を検査し、全本が通ればノードへ書く。
+///
+/// - 前提: `group` は [`settle`] が作るノード番号の昇順。入力の番号は自分より小さいので、
+///   `cat` の入力は `cat` より先に検査が済む。
+/// - 順が崩れたとき: panic せず [`concat()`] が `Err` を返す。
 fn finish(
     nodes: &[TapeNode],
     ops: &dyn BackendOps,
@@ -463,7 +481,6 @@ fn finish(
         host.next()
             .ok_or_else(|| contract_err("conv_pool deferred: missing readback".into()))
     };
-    // ノードの番号順なので、`cat` の入力は必ず先に入っている。
     let mut accepted: BTreeMap<usize, (Tensor<f32>, Option<ForwardAux>)> = BTreeMap::new();
     for (i, p) in group {
         let checked = match &p.work {
@@ -475,7 +492,9 @@ fn finish(
             Work::Cat => (concat(nodes, ops, *i, &accepted)?, None),
         };
         if checked.0.shape() != nodes[*i].shape {
-            return Err(contract_err("deferred: 読み戻した形が違う".into()));
+            return Err(contract_err(
+                "conv_pool deferred: 読み戻した形が違う".into(),
+            ));
         }
         accepted.insert(*i, checked);
     }
@@ -497,13 +516,13 @@ fn concat(
     accepted: &BTreeMap<usize, (Tensor<f32>, Option<ForwardAux>)>,
 ) -> Result<Tensor<f32>, AutodiffError> {
     let Op::Concat { inputs, dim } = &nodes[i].op else {
-        return Err(contract_err("deferred: cat ではない".into()));
+        return Err(contract_err("conv_pool deferred: cat ではない".into()));
     };
     let parts: Option<Vec<_>> = inputs
         .iter()
         .map(|n| Some(&accepted.get(&n.0)?.0))
         .collect();
-    let parts = parts.ok_or_else(|| contract_err("deferred: cat の入力が無い".into()))?;
+    let parts = parts.ok_or_else(|| contract_err("conv_pool deferred: cat の入力が無い".into()))?;
     crate::grad::concat_with_fallback(ops, &parts, *dim, &nodes[i].shape)
 }
 
@@ -530,4 +549,105 @@ fn accept(
     // mask は `[N, 1 か O, T_out]`（入口の precheck が保証）。
     let t_out = nodes[mask.0].shape.last().copied().unwrap_or(0);
     accept_forward(fwd, &node.shape, t_out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+
+    use fandhe_ai_tensor_core::buffer::{BufferHandle, MemoryOps};
+    use fandhe_ai_tensor_core::{BackendOps, Device};
+
+    use super::*;
+    use crate::test_support::TestOps;
+
+    #[derive(Debug)]
+    struct Handle;
+
+    impl BufferHandle for Handle {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    /// `memory_ops` を持つ [`TestOps`]。確保と転送は必ず失敗するので、積もうとすれば `Err` になる。
+    struct NoAllocOps;
+
+    fn no_alloc<T>() -> Result<T, BackendError> {
+        Err(BackendError::Unsupported("test: NoAllocOps".into()))
+    }
+
+    impl MemoryOps for NoAllocOps {
+        fn alloc_zeroed(&self, _: &[usize]) -> Result<DeviceBuffer<f32>, BackendError> {
+            no_alloc()
+        }
+        fn upload(&self, _: &Tensor<f32>) -> Result<DeviceBuffer<f32>, BackendError> {
+            no_alloc()
+        }
+        fn download(&self, _: &DeviceBuffer<f32>) -> Result<Tensor<f32>, BackendError> {
+            no_alloc()
+        }
+    }
+
+    impl BackendOps for NoAllocOps {
+        fn memory_ops(&self) -> Option<&dyn MemoryOps> {
+            Some(self)
+        }
+        fn device(&self) -> Device {
+            Device::Cpu
+        }
+        fn gemm(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.gemm(a, b)
+        }
+        fn add(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.add(a, b)
+        }
+        fn mul(&self, a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.mul(a, b)
+        }
+        fn relu(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.relu(a)
+        }
+        fn exp(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.exp(a)
+        }
+        fn tanh(&self, a: &Tensor<f32>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.tanh(a)
+        }
+        fn sum(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.sum(a, dim)
+        }
+        fn max(&self, a: &Tensor<f32>, dim: Option<usize>) -> Result<Tensor<f32>, BackendError> {
+            TestOps.max(a, dim)
+        }
+    }
+
+    fn assert_dropout_not_queued(shape: &[usize]) {
+        let tape = Tape::new_with_ops(Box::new(NoAllocOps));
+        let buf = DeviceBuffer::<f32>::new(Device::Cpu, shape.to_vec(), Box::new(Handle));
+        let ticket = enter(
+            Work::Value(Rc::new(buf)),
+            Vec::new(),
+            DispatchFailureCell::new(),
+        );
+        let id = tape.push_deferred(Op::Leaf, shape.to_vec(), ticket);
+        let mask = Tensor::from_shape_fill(shape, |_| 1.0_f32).unwrap();
+        let before = tape.nodes.borrow().len();
+
+        assert!(matches!(dropout(&tape, id, &mask), Ok(None)));
+        assert_eq!(tape.nodes.borrow().len(), before);
+    }
+
+    #[test]
+    fn dropout_of_a_rank1_pending_node_is_not_queued() {
+        assert_dropout_not_queued(&[4]);
+    }
+
+    #[test]
+    fn dropout_of_a_rank3_pending_node_is_not_queued() {
+        assert_dropout_not_queued(&[2, 3, 4]);
+    }
 }
