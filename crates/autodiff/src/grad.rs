@@ -6796,11 +6796,10 @@ fn matmul_vjp_one_wait(
     let same_kernel = [a, b, g]
         .iter()
         .all(|t| t.is_contiguous() && t.shape().iter().all(|&d| d > 1));
-    let Some(mem) = ops.memory_ops().filter(|_| {
-        same_kernel
-            && crate::conv_backward_resident::defer_enabled()
-            && ops.conv2d_forward_prefers_resident()
-    }) else {
+    let Some(mem) = ops
+        .memory_ops()
+        .filter(|_| same_kernel && crate::conv_backward_resident::batched_readback_enabled(ops))
+    else {
         return Ok(None);
     };
     let (a_dev, b_dev, g_dev) = (mem.upload(a)?, mem.upload(b)?, mem.upload(g)?);

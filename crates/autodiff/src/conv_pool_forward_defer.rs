@@ -123,9 +123,10 @@ pub(crate) fn begin(
     input: NodeId,
     args: &ForwardInputs<'_>,
 ) -> Result<Option<Ticket>, BackendError> {
-    let Some(mem) = ops.memory_ops().filter(|_| {
-        crate::conv_backward_resident::defer_enabled() && ops.conv2d_forward_prefers_resident()
-    }) else {
+    let Some(mem) = ops
+        .memory_ops()
+        .filter(|_| crate::conv_backward_resident::batched_readback_enabled(ops))
+    else {
         return Ok(None);
     };
     let x_dev = match shared_x(nodes, input) {
