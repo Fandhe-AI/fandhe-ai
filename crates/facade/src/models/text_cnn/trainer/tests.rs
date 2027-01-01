@@ -264,3 +264,15 @@ fn snapshot_after_failed_rewrite_returns_weights() {
     assert_invalid(tr.snapshot(), "no resident state");
     assert_same_params(&tr.snapshot().unwrap(), &want, "2 回目");
 }
+
+#[test]
+fn empty_loss_is_an_error() {
+    let empty = Tensor::<f32>::new(Vec::new(), &[0]).unwrap();
+    assert_invalid(scalar_loss(&empty), "loss が空");
+}
+
+#[test]
+fn embedding_param_points_at_the_embedding() {
+    let m = TextCnn::new(config(), 5).unwrap();
+    assert_eq!(m.named_parameters()[EMBEDDING_PARAM].0, "embedding.weight");
+}

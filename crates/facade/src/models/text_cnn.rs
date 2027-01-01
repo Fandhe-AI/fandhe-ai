@@ -24,6 +24,9 @@ pub use trainer::TextCnnTrainer;
 /// 畳み込みの枝の数の上限（Metal の再生部品がまとめて扱える数）。
 const MAX_BRANCHES: usize = 3;
 
+/// `TextCnn::params` の並びでの埋め込みの位置。
+const EMBEDDING_PARAM: usize = 0;
+
 fn invalid(msg: impl Into<String>) -> AutodiffError {
     AutodiffError::InvalidArgument(msg.into())
 }

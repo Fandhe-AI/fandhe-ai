@@ -13,7 +13,7 @@ use fandhe_ai_tensor_core::BackendOps;
 use crate::optim::AdamW;
 use crate::{AutodiffError, Device, Tensor, Var};
 
-use super::super::{TextCnnConfig, invalid};
+use super::super::{EMBEDDING_PARAM, TextCnnConfig, invalid};
 use super::{Batch, non_finite};
 
 /// 計画を持てる `[行数, 長さ]` の種類の数。
@@ -126,7 +126,7 @@ impl Replay {
             .config
             .padding_idx
             .iter()
-            .map(|&p| (0, p..p + 1))
+            .map(|&p| (EMBEDDING_PARAM, p..p + 1))
             .collect();
         let outcome = self.trainer.try_record(
             &*self.ops,
