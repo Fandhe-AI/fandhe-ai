@@ -340,20 +340,16 @@ impl<'t> Var<'t> {
         Ok(Var::from_raw(target, id))
     }
 
-    /// `matmul`（rank≥2。バッチ次元は NumPy 互換ブロードキャスト。
-    /// `docs/public-api-design.md` §3.2・spec REQ-9
-    /// Tier 1「バッチ行列積」・`docs/compat-api-scope.md` §1.2。
-    /// rank 2 同士は `ops.gemm` を呼ぶため既存の bit 一致契約〈`tape_matmul_cpu_bit_exact.rs`・
-    /// repack カウンタテスト〉は不変）。
+    /// 行列積 `matmul`（rank≥2。バッチ次元は NumPy 互換ブロードキャスト。`docs/compat-api-scope.md` §1.2）。
     ///
-    /// **TASK-12.1d（#164）**: 非 elementwise のため常に実体化済みで
-    /// 返る（`push_eager`）。実行は `eval.rs` 直接呼び出しから
-    /// `matmul_forward`（`BackendOps` 経由。rank 2 は `ops.gemm`・
-    /// rank≥3 を含む場合は `ops.gemm_batched` へ分岐）へ置き換えた
-    /// （TASK-1.9「backend 経由実行への置き換え」・設計書 §3.5.2）。
-    /// 入力が elementwise の遅延グラフであった場合は
-    /// `materialize_fallible`（層 1）で自身の実行の一部として実体化
-    /// する。
+    /// - 計算: rank 2 同士は `ops.gemm`（bit 一致契約は `tape_matmul_cpu_bit_exact.rs`）、rank≥3 を含むと
+    ///   `ops.gemm_batched`。未実体化の入力は先に実体化する。
+    /// - 戻り値: 通常は計算済み。例外として、Metal で `self` が読み戻し前の [`Var::conv1d_relu_masked_max`] の
+    ///   結果か、それに続けて積んだ演算の結果（`cat` は除く）なら、両辺 rank 2 のとき積んだだけで `Ok` を返すことがある。
+    /// - エラー: 積んだ計算の失敗は、値を読んで `Err` を返せる演算か `backward` が `Err` で返す。`to_tensor`・`value`
+    ///   （`sigmoid` などが内部で読む場合を含む）で先に読むと全要素 NaN になる
+    ///   （`docs/autodiff-conv-pool-fused-op-design.md` §6.1）。
+    /// - 続けて積むときは `eager_release` の解放（既定 OFF・実 backend では CPU 限定）を通らない。
     pub fn matmul(&self, other: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         self.check_same_tape(other)?;
         let lhs_shape = self.shape();
@@ -599,8 +595,12 @@ impl<'t> Var<'t> {
     /// で fan-in 事前実体化を行う（2 本の未実体化枝の合流が単独で上限を超えるなら大きい方を先に
     /// 実体化する。push 後の自己実体化だけでは fan-in を防げない）。続けて `push_lazy` の `at_limit` が
     /// `true`（`lazy_chain_size` が `MAX_FUSED_CHAIN_LEN` に到達）なら層 1（`materialize_fallible`）で
-    /// その場実体化する。いずれかの実体化が起きた場合、`Ok` は「バックエンド実行も成功した」
-    /// ことまで意味する（`matmul`/`sum`/`max` と同型）。実体化失敗は `?` で伝播する。
+    /// その場実体化する。いずれかの実体化が起きた場合、その実体化の失敗は `?` で伝播する。
+    ///
+    /// **続けて積む場合**: Metal で `self` が読み戻し前の `matmul` の結果（出力は `self` と同じ形、`other` は
+    /// 値が確定済み）なら、GPU に積んだだけで `Ok` を返すことがある。上の事前実体化と連鎖長上限は通らず、
+    /// `Ok` は計算の成功を意味しない。`other` の転送の失敗は `Err`、計算の失敗の見え方は [`Var::matmul`] の
+    /// 「エラー」と同じ。
     pub fn add(&self, other: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         self.check_same_tape(other)?;
         let lhs_shape = self.shape();
@@ -627,7 +627,7 @@ impl<'t> Var<'t> {
 
     /// ブロードキャスト付き要素ごとの乗算。elementwise 5 演算の 1 つ
     /// （`add` と同じ遅延契約・fan-in 事前実体化契約・連鎖長上限での
-    /// 自己実体化契約。`Ok` の意味の拡張も `add` と同型。
+    /// 自己実体化契約。`add` の「続けて積む場合」は持たない。
     /// TASK-12.1d・#164・#404）。
     pub fn mul(&self, other: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         self.check_same_tape(other)?;
@@ -1092,8 +1092,7 @@ impl<'t> Var<'t> {
     }
 
     /// `dim` に沿った縮約和。`dim: None` は全軸縮約（スカラー）。
-    /// 非 elementwise のため常に実体化済みで返る（`matmul` と同じ
-    /// TASK-12.1d の置き換え方針。実行は `self.tape.ops().sum` 経由）。
+    /// 非 elementwise のため常に実体化済みで返る（実行は `self.tape.ops().sum` 経由）。
     ///
     /// `BackendOps::sum` が `BackendError::Unsupported` を返した場合も
     /// ホスト参照実装へは**フォールバックせず**、`AutodiffError::Backend`
@@ -3098,6 +3097,10 @@ impl<'t> Var<'t> {
     /// 個別 variant で報告）→ ④全入力を層 1 で実体化 → ⑤
     /// `Tape::push_eager` で記録する（`Op::Concat` doc 参照）。
     ///
+    /// 例外: Metal で rank 2・`dim == 1`・全入力が読み戻し前の結果（[`Var::matmul`] の「戻り値」。
+    /// `cat` の結果は含まない）なら、④⑤を行わず未確定のまま `Ok` を返すことがある。値は読み戻し時に
+    /// ホストで連結する。入力の計算の失敗の見え方は [`Var::matmul`] の「エラー」と同じ。
+    ///
     /// forward 値は `grad::concat_with_fallback`（`ops.concat` →
     /// `Unsupported` のときのみ `eval::concat`）で計算する。VJP
     /// （`grad.rs`）は各入力へ `upstream.narrow` を zero-copy に分配
@@ -4545,6 +4548,12 @@ impl<'t> Var<'t> {
     /// # エラー
     ///
     /// `p` が非有限、または `[0, 1]` の範囲外の場合 [`AutodiffError::InvalidArgument`]。
+    ///
+    /// # 未確定のまま返る場合
+    ///
+    /// Metal で `self` が読み戻し前の結果（[`Var::matmul`] の「戻り値」）か、それらの未確定の `cat` なら、
+    /// GPU に積んだだけで `Ok` を返すことがある。マスクの転送の失敗はここで `Err`、積んだ計算の失敗の
+    /// 見え方は [`Var::matmul`] の「エラー」と同じ。
     pub fn dropout(&self, p: f32, training: bool) -> Result<Var<'t>, AutodiffError> {
         if !p.is_finite() || !(0.0..=1.0).contains(&p) {
             return Err(AutodiffError::InvalidArgument(format!(
