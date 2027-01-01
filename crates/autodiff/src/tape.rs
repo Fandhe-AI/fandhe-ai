@@ -1784,8 +1784,9 @@ impl Op {
         )
     }
 
-    /// 値を空のまま push でき、最初の読み出しで実体化する eager 演算か（`Tape::push_deferred`）。
-    /// 値が空の本 Op のノードが遅延ノード（`is_deferred_node`）。
+    /// 値を空のまま push でき、最初の読み出しで入力から計算する eager 演算（`MaskedFill`）か。
+    /// 遅延ノードの 2 系統の片方だけを見る。もう片方は読み戻し待ちの札（`TapeNode::ticket`）を持つ
+    /// ノードで、演算の種類では決まらない。ノードの判定には `is_deferred_node` を使う。
     /// 設計: `docs/autodiff-fill-relu-masked-fill-amax-fusion-decision.md` §3 案 (a)。
     pub(crate) fn is_deferred_eager(&self) -> bool {
         matches!(self, Op::MaskedFill { .. })
@@ -3708,10 +3709,11 @@ impl Tape {
         id
     }
 
-    /// 値を持たない遅延ノード（`Op::is_deferred_eager`）を登録する。`requires_grad`・poison は
-    /// `push_eager` と同じ規則で入力から集約する。値は最初の読み出し（`materialize_*`）か
-    /// 融合入口（`fused_fill_max`）が確定する。
-    /// 積み終えた計算の読み戻しを待つノードは `ticket` を渡す（`conv_pool_forward_defer`）。
+    /// 値を持たない遅延ノードを登録する。`requires_grad`・poison は `push_eager` と同じ規則で入力から
+    /// 集約し、値は最初の読み出し（`materialize_*`）が確定する。系統は 2 つ（判定は `is_deferred_node`）:
+    /// - `MaskedFill`（`Op::is_deferred_eager`）: `ticket` は `None`。融合入口（`fused_fill_max`）も確定する。
+    /// - 積み終えた計算の読み戻しを待つノード: `ticket` を渡す。演算の種類は問わない
+    ///   （`conv_pool_forward_defer`）。
     pub(crate) fn push_deferred(
         &self,
         op: Op,
