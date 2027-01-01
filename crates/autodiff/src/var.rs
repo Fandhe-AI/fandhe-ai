@@ -346,8 +346,9 @@ impl<'t> Var<'t> {
     ///   `ops.gemm_batched`。未実体化の入力は先に実体化する。
     /// - 戻り値: 通常は計算済み。例外として、Metal で `self` が読み戻し前の [`Var::conv1d_relu_masked_max`] の
     ///   結果か、それに続けて積んだ演算の結果（`cat` は除く）なら、両辺 rank 2 のとき積んだだけで `Ok` を返すことがある。
-    /// - エラー: 積んだ計算の失敗は、値を最初に使う演算か `backward` が `Err` で返す。`to_tensor` で直接読むと
-    ///   全要素 NaN になる（`docs/autodiff-conv-pool-fused-op-design.md` §6.1）。
+    /// - エラー: 積んだ計算の失敗は、値を読んで `Err` を返せる演算か `backward` が `Err` で返す。`to_tensor`・`value`
+    ///   （`sigmoid` などが内部で読む場合を含む）で先に読むと全要素 NaN になる
+    ///   （`docs/autodiff-conv-pool-fused-op-design.md` §6.1）。
     /// - 続けて積むときは `eager_release` の解放（既定 OFF・実 backend では CPU 限定）を通らない。
     pub fn matmul(&self, other: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         self.check_same_tape(other)?;
@@ -598,8 +599,8 @@ impl<'t> Var<'t> {
     ///
     /// **続けて積む場合**: Metal で `self` が読み戻し前の `matmul` の結果（出力は `self` と同じ形、`other` は
     /// 値が確定済み）なら、GPU に積んだだけで `Ok` を返すことがある。上の事前実体化と連鎖長上限は通らず、
-    /// `Ok` は計算の成功を意味しない。`other` の転送の失敗は `Err`、計算の失敗の見え方は [`Var::matmul`] と同じ
-    /// （値を最初に使う演算か `backward` が `Err`）。
+    /// `Ok` は計算の成功を意味しない。`other` の転送の失敗は `Err`、計算の失敗の見え方は [`Var::matmul`] の
+    /// 「エラー」と同じ。
     pub fn add(&self, other: &Var<'t>) -> Result<Var<'t>, AutodiffError> {
         self.check_same_tape(other)?;
         let lhs_shape = self.shape();
@@ -3098,7 +3099,7 @@ impl<'t> Var<'t> {
     ///
     /// 例外: Metal で rank 2・`dim == 1`・全入力が読み戻し前の結果（[`Var::matmul`] の「戻り値」。
     /// `cat` の結果は含まない）なら、④⑤を行わず未確定のまま `Ok` を返すことがある。値は読み戻し時に
-    /// ホストで連結し、入力の計算の失敗は値を最初に使う演算か `backward` が `Err` で返す。
+    /// ホストで連結する。入力の計算の失敗の見え方は [`Var::matmul`] の「エラー」と同じ。
     ///
     /// forward 値は `grad::concat_with_fallback`（`ops.concat` →
     /// `Unsupported` のときのみ `eval::concat`）で計算する。VJP
@@ -4551,8 +4552,8 @@ impl<'t> Var<'t> {
     /// # 未確定のまま返る場合
     ///
     /// Metal で `self` が読み戻し前の結果（[`Var::matmul`] の「戻り値」）か、それらの未確定の `cat` なら、
-    /// GPU に積んだだけで `Ok` を返すことがある。マスクの転送の失敗はここで `Err`、積んだ計算の失敗は
-    /// 値を最初に使う演算か `backward` が `Err` で返す（`to_tensor` で直接読むと全要素 NaN）。
+    /// GPU に積んだだけで `Ok` を返すことがある。マスクの転送の失敗はここで `Err`、積んだ計算の失敗の
+    /// 見え方は [`Var::matmul`] の「エラー」と同じ。
     pub fn dropout(&self, p: f32, training: bool) -> Result<Var<'t>, AutodiffError> {
         if !p.is_finite() || !(0.0..=1.0).contains(&p) {
             return Err(AutodiffError::InvalidArgument(format!(
