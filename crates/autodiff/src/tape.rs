@@ -98,7 +98,7 @@ pub(crate) enum Op {
     Leaf,
     /// 非 elementwise。常に実体化済み（`push_eager`）。例外は札付きの遅延ノード（`Tape::push_deferred`）。
     MatMul(NodeId, NodeId),
-    /// elementwise binary。遅延評価対象（`push_lazy`。TASK-12.1d・#164）。
+    /// elementwise binary。遅延評価対象（`push_lazy`。TASK-12.1d・#164）。例外は札付きの遅延ノード（`Tape::push_deferred`）。
     Add(NodeId, NodeId),
     /// elementwise binary。遅延評価対象。
     Mul(NodeId, NodeId),
