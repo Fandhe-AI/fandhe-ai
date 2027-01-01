@@ -1,7 +1,7 @@
 //! Metal 実機で、記録と再生を使う学習が手組みと bit 一致することと、断る形の試験。
 //! `cargo test -p fandhe-ai --release --lib text_cnn -- --ignored` で流す。
 
-use super::super::super::tests::{assert_invalid, config as small};
+use super::super::super::tests::{assert_invalid, bits, config as small};
 use super::super::super::{TextCnn, TextCnnConfig};
 use super::super::TextCnnTrainer;
 use super::super::tests::{
@@ -193,4 +193,36 @@ fn a_trainer_that_lost_its_weights_keeps_failing() {
     assert!(step(&mut tr, 4, 9).is_err());
     assert_invalid(step(&mut tr, 4, 9), "もう使えない");
     assert_invalid(tr.snapshot(), "もう使えない");
+}
+
+#[test]
+#[ignore = "Metal 実機。cargo test -p fandhe-ai --release --lib text_cnn -- --ignored"]
+fn training_continues_after_a_failed_rewrite() {
+    let _g = rng_lock();
+    let c = config();
+    let weights =
+        |m: TextCnn| -> Vec<_> { m.named_parameters().iter().map(|(_, p)| bits(p)).collect() };
+    let two_steps = |tr: &mut TextCnnTrainer| -> Vec<u32> {
+        (0..2).map(|_| step(tr, 4, 9).unwrap().to_bits()).collect()
+    };
+
+    let mut control = trainer(&c);
+    crate::manual_seed(3);
+    let first = two_steps(&mut control);
+    let middle = weights(control.snapshot().unwrap());
+    let second = two_steps(&mut control);
+    let end = weights(control.snapshot().unwrap());
+
+    let mut tr = trainer(&c);
+    crate::manual_seed(3);
+    assert_eq!(two_steps(&mut tr), first);
+    // 読み戻した後で GPU 側の状態を失わせ、書き直しだけを失敗させる。
+    let r = tr.replay.as_mut().unwrap();
+    r.pull(&mut tr.params, &mut tr.opt).unwrap();
+    r.trainer = new_trainer().unwrap();
+    assert_invalid(tr.snapshot(), "no resident state");
+    assert_eq!(weights(tr.snapshot().unwrap()), middle);
+    assert_eq!(two_steps(&mut tr), second);
+    assert_eq!(weights(tr.snapshot().unwrap()), end);
+    assert_eq!(replayed(&tr), 1);
 }
