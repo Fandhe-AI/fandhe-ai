@@ -247,3 +247,32 @@ fn into_trainer_rejects_unsupported_devices() {
         assert_invalid(m.into_trainer(device, adamw(1e-2)), "into_trainer");
     }
 }
+
+#[test]
+fn snapshot_after_failed_rewrite_returns_weights() {
+    let _g = rng_lock();
+    let c = config();
+    let b = batch(&c, 2, 5, 0);
+    let model = TextCnn::new(c, 5).unwrap();
+    let mut tr = model.into_trainer(Device::Cpu, adamw(1e-2)).unwrap();
+    tr.step(&b.ids, Some(&b.valid), &b.targets).unwrap();
+    let want = tr.params.clone();
+    // Metal がなくても走るよう、CPU の演算で作った再生の状態を差し込む。
+    let mut replay = Replay::new(Device::Cpu).unwrap();
+    replay.plan_without_state([2, 5]);
+    tr.replay = Some(replay);
+    assert_invalid(tr.snapshot(), "no resident state");
+    assert_same_params(&tr.snapshot().unwrap(), &want, "2 回目");
+}
+
+#[test]
+fn empty_loss_is_an_error() {
+    let empty = Tensor::<f32>::new(Vec::new(), &[0]).unwrap();
+    assert_invalid(scalar_loss(&empty), "loss が空");
+}
+
+#[test]
+fn embedding_param_points_at_the_embedding() {
+    let m = TextCnn::new(config(), 5).unwrap();
+    assert_eq!(m.named_parameters()[EMBEDDING_PARAM].0, "embedding.weight");
+}

@@ -5,7 +5,7 @@ use fandhe_ai_autodiff::Reduction;
 use crate::optim::{AdamW, OptimizerStateDict};
 use crate::{AutodiffError, Device, Tape, Tensor, Var};
 
-use super::{TextCnn, TextCnnConfig, check_ids, forward, invalid};
+use super::{EMBEDDING_PARAM, TextCnn, TextCnnConfig, check_ids, forward, invalid};
 use replay::{EagerStep, Replay};
 
 mod replay;
@@ -55,6 +55,19 @@ impl Batch<'_> {
     }
 }
 
+/// `device` が `Device::Metal` か（この種類は macOS にしかない）。
+fn is_metal(device: Device) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(device, Device::Metal)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = device;
+        false
+    }
+}
+
 impl TextCnn {
     /// `device` で学習する学習器にする。`opt` は状態を読み込んだ続きのものでもよい。
     ///
@@ -65,15 +78,15 @@ impl TextCnn {
     pub fn into_trainer(self, device: Device, opt: AdamW) -> Result<TextCnnTrainer, AutodiffError> {
         let replay = match device {
             Device::Cpu => None,
-            Device::Cuda(_) | Device::Rocm(_) => {
+            d if is_metal(d) => {
+                Replay::check_config(&self.config)?;
+                Some(Replay::new(d)?)
+            }
+            // `Device` は `#[non_exhaustive]`。知らない種類も対応外にする。
+            _ => {
                 return Err(invalid(format!(
                     "TextCnn::into_trainer: {device:?} での学習には対応していない"
                 )));
-            }
-            // 残りは Metal だけ（`Device::Metal` は macOS にしかない）。
-            _ => {
-                Replay::check_config(&self.config)?;
-                Some(Replay::new(device)?)
             }
         };
         Ok(TextCnnTrainer {
@@ -144,7 +157,7 @@ impl TextCnnTrainer {
             })
             .collect::<Result<Vec<_>, AutodiffError>>()?;
         // `read` は記録するテープにノードを足すので使わない。読み出しの失敗は NaN になり、下で断る。
-        let loss_value = loss.to_tensor().host_slice()[0];
+        let loss_value = scalar_loss(&loss.to_tensor())?;
         if !loss_value.is_finite() || !grads.iter().all(all_finite) {
             return Err(non_finite());
         }
@@ -213,11 +226,15 @@ impl TextCnnTrainer {
         let mut params = self.opt.step(&pairs)?;
         if let Some(row) = self.config.padding_idx {
             let dim = self.config.embed_dim;
-            let mut emb = params[0].contiguous().host_slice().into_owned();
+            let mut emb = params[EMBEDDING_PARAM]
+                .contiguous()
+                .host_slice()
+                .into_owned();
             emb[row * dim..(row + 1) * dim].fill(0.0);
-            params[0] = Tensor::new(emb, &[self.config.vocab_size, dim])?;
+            params[EMBEDDING_PARAM] = Tensor::new(emb, &[self.config.vocab_size, dim])?;
         }
-        // state_dict の回数・累乗の項は有限な符号で入るので、まとめて調べてよい。
+        // state_dict の値のうち、回数と beta の累乗は 0〜65535 の整数 4 語で入るので常に有限。
+        // 非有限になりうるのは m と v だけなので、分けずに全部を調べてよい。
         if !params.iter().all(all_finite) || !self.opt.state_dict()?.values().all(all_finite) {
             return Err(non_finite());
         }
@@ -244,6 +261,14 @@ impl TextCnnTrainer {
         }
         Ok(())
     }
+}
+
+/// loss の値を取り出す。空なら `Err`。
+fn scalar_loss(loss: &Tensor<f32>) -> Result<f32, AutodiffError> {
+    loss.host_slice()
+        .first()
+        .copied()
+        .ok_or_else(|| invalid("TextCnnTrainer: loss が空"))
 }
 
 fn all_finite(t: &Tensor<f32>) -> bool {

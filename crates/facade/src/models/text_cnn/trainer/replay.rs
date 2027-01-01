@@ -13,7 +13,7 @@ use fandhe_ai_tensor_core::BackendOps;
 use crate::optim::AdamW;
 use crate::{AutodiffError, Device, Tensor, Var};
 
-use super::super::{TextCnnConfig, invalid};
+use super::super::{EMBEDDING_PARAM, TextCnnConfig, invalid};
 use super::{Batch, non_finite};
 
 /// 計画を持てる `[行数, 長さ]` の種類の数。
@@ -126,7 +126,7 @@ impl Replay {
             .config
             .padding_idx
             .iter()
-            .map(|&p| (0, p..p + 1))
+            .map(|&p| (EMBEDDING_PARAM, p..p + 1))
             .collect();
         let outcome = self.trainer.try_record(
             &*self.ops,
@@ -157,8 +157,8 @@ impl Replay {
 
     /// 計画と GPU 側の状態を捨てる。最新の値がホストにあるときに呼ぶ。
     pub(super) fn forget(&mut self) -> Result<(), AutodiffError> {
-        self.trainer = new_trainer()?;
         self.shapes.clear();
+        self.trainer = new_trainer()?;
         Ok(())
     }
 
@@ -183,16 +183,30 @@ impl Replay {
     }
 
     /// [`Replay::pull`] の後に、同じ値で GPU での続きを始められるようにする。
+    /// 失敗したときは計画を捨てる（最新の値はホストに残り、次の step は記録からやり直す）。
     pub(super) fn push(
         &mut self,
         params: &[Tensor<f32>],
         opt: &AdamW,
     ) -> Result<(), AutodiffError> {
-        if !self.shapes.is_empty() {
-            self.trainer.import(&*self.ops, opt, params)?;
-            self.latest = Latest::Device;
+        if self.shapes.is_empty() {
+            return Ok(());
         }
+        if let Err(e) = self.trainer.import(&*self.ops, opt, params) {
+            // 計画を残すと、次の呼び出しも同じ書き直しで失敗する。
+            self.forget()?;
+            return Err(e);
+        }
+        self.latest = Latest::Device;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Replay {
+    /// 試験用。GPU 側の状態がないまま `shape` の計画がある形にする（書き直しが失敗する）。
+    pub(super) fn plan_without_state(&mut self, shape: [usize; 2]) {
+        self.shapes.push(shape);
     }
 }
 
