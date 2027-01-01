@@ -260,6 +260,15 @@ pub(crate) fn defer_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// 演算を待たずに積み、読み戻しを 1 回にまとめてよいか（畳み込み以外の演算も使う）。
+///
+/// - `conv2d_forward_prefers_resident` を流用する理由: 待たない版を既定で使う装置（Metal）を表す
+///   能力が、公開 trait にはこれしか無い。
+/// - 前提: 真を返す backend は、積んだ演算の buffer を完了まで保持する。
+pub(crate) fn batched_readback_enabled(ops: &dyn BackendOps) -> bool {
+    defer_enabled() && ops.conv2d_forward_prefers_resident()
+}
+
 /// 能力ゲートを迂回する一括検証入口（`begin_unchecked` → `finish`。内部用）。
 ///
 /// - `Ok(None)`: encode 前に判る未対応。

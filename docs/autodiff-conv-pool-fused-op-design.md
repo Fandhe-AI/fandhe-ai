@@ -91,7 +91,7 @@
 
 続けて呼んだ融合 Op の完了待ちを 1 回にするため、順伝播を「積む」と「読み戻す」に分ける（`conv_pool_forward_defer.rs`）。
 
-- 使う条件: `conv2d_forward_prefers_resident()` が真の装置（いまは Metal）だけ。積む前に未対応と判れば待つ版で計算する。CPU・CUDA は待つ版のまま。
+- 使う条件: `conv2d_forward_prefers_resident()` が真の装置（いまは Metal）だけ（判定は `batched_readback_enabled`）。積む前に未対応と判れば待つ版で計算する。CPU・CUDA は待つ版のまま。
 - 確定の時点: どれか 1 本の値が最初に要るとき。同じテープの保留分を `download_many` 1 回でまとめて読み戻す。
   値・`arg`・`dense_bwd` は待つ版と同じ検査を通し、同時に確定する。
 - 続く小さい演算: 未確定の結果だけを読む `cat`（列方向）・`dropout`・rank 2 の `matmul` と、その `matmul` に確定済みの値を足す
@@ -102,6 +102,15 @@
   - 積めない形・未対応の backend では、入力を確定させて待つ版で計算する。
 - `matmul` の逆伝播（#5035）: rank 2 の 2 本（`g Bᵀ`・`Aᵀ g`）も同じ条件のときに続けて積み、`download_many` 1 回で読み戻す
   （`grad.rs` の `matmul_vjp_one_wait`）。長さ 1 以下の次元と連続でない view は、別のカーネルになりうるのでまとめない。
+  - 1 本目だけ積めて 2 本目が未対応なら、完了を待たず書き先と token を捨て、待つ版で 2 本とも計算し直す。
+  - 寿命: Metal は `commandBuffer()` と `Batch::in_flight` が buffer の参照を持ち、プールへの返却も
+    完了待ちの後まで遅らせる（`backend-metal-command-batching-design.md` §3.4・§8.1）。
+    この経路を有効にする backend は、同じ保持を満たすこと。
+  - 失敗: 捨てた 1 本の値は誰も読まないので token は見ない。Metal では続く待つ版の `synchronize` が
+    未完了の全バッチを調べるため、通常はそこで `Err` になる。別スレッドが先に失敗を受け取ったときは
+    報告しないが、勾配は計算し直した値なので誤らない。
+  - 2 本とも積めたときは、どちらの失敗も共有の token に残り、`backward` が `Err` を返す。
+  - 今の Metal では、この形（NT・TN、全次元が 2 以上）で 2 本目だけが未対応になることは無い。
 - buffer の寿命: `DeviceBuffer` は `Send` でなく、`Tape: Send` は公開の契約なので、保留分はテープでなくスレッドごとの表に置く。
   ノードは札（`Arc`。`TapeNode::ticket`）だけを持つ。ノードが消えて札が切れた分は、次に表へ触れたときに捨てる。
 - 失敗の範囲: まとめて読み戻した組の 1 本でも失敗したら、組の全本を失敗扱い（`recompute_failed`）にする。ホストでの計算し直しはしない。

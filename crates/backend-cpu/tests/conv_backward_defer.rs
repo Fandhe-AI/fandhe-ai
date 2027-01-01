@@ -72,6 +72,8 @@ enum Small {
     Unsupported(Part),
     /// 積むのは成功し、token にだけ失敗が残る。
     FailsLater(Part),
+    /// matmul の逆伝播の 1 本目は積めて後で失敗し、2 本目は未対応。
+    LhsFailsRhsUnsupported,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -79,16 +81,19 @@ enum Part {
     Dropout,
     Matmul,
     Add,
+    /// matmul の逆伝播の 1 本目（左辺の勾配）。
+    MatmulVjpLhs,
     /// matmul の逆伝播の 2 本目（右辺の勾配）。
-    MatmulVjp,
+    MatmulVjpRhs,
 }
 
 impl Gated {
     fn small(&self, part: Part, token: &DispatchFailureCell) -> Result<(), BackendError> {
-        if self.small == Small::Unsupported(part) {
+        let partial = self.small == Small::LhsFailsRhsUnsupported;
+        if self.small == Small::Unsupported(part) || (partial && part == Part::MatmulVjpRhs) {
             return Err(BackendError::Unsupported("test".into()));
         }
-        if self.small == Small::FailsLater(part) {
+        if self.small == Small::FailsLater(part) || (partial && part == Part::MatmulVjpLhs) {
             token.set(BackendError::KernelLaunchFailed("small fault".into()));
         }
         Ok(())
@@ -290,9 +295,12 @@ impl BackendOps for Gated {
         bias: Option<(usize, usize)>,
         token: &DispatchFailureCell,
     ) -> Result<bool, BackendError> {
-        if a_layout == DeviceMatrixLayout::Transposed {
-            self.small(Part::MatmulVjp, token)?;
-        }
+        let part = if a_layout == DeviceMatrixLayout::Transposed {
+            Part::MatmulVjpRhs
+        } else {
+            Part::MatmulVjpLhs
+        };
+        self.small(part, token)?;
         self.inner.gemm_fp32_strict_into_device_tracked(
             a, a_layout, b, b_layout, out, out_offset, bias, token,
         )
@@ -1171,18 +1179,30 @@ fn matmul_backward_shares_one_wait() {
             (calls, want.clone()),
             "{dims:?}"
         );
-        let unsupported = run(Forward::Ok, Small::Unsupported(Part::MatmulVjp));
-        assert_eq!(unsupported, (0, want), "{dims:?}");
+        // 1 本目だけ積まれた場合は、捨てた 1 本の失敗も結果に影響しない。
+        for small in [
+            Small::Unsupported(Part::MatmulVjpLhs),
+            Small::Unsupported(Part::MatmulVjpRhs),
+            Small::LhsFailsRhsUnsupported,
+        ] {
+            assert_eq!(
+                run(Forward::Ok, small),
+                (0, want.clone()),
+                "{dims:?} {small:?}"
+            );
+        }
     }
 }
 
 /// 2 本のどちらかの GPU の失敗は `backward` の `Err` になる。
 #[test]
 fn matmul_backward_failure_surfaces() {
-    let small = Small::FailsLater(Part::MatmulVjp);
-    let err = matmul_grads([7, 5, 3], false, Forward::Ok, small).unwrap_err();
-    assert!(
-        matches!(&err, AutodiffError::Backend(BackendError::KernelLaunchFailed(m)) if m == "small fault"),
-        "{err:?}"
-    );
+    for part in [Part::MatmulVjpLhs, Part::MatmulVjpRhs] {
+        let small = Small::FailsLater(part);
+        let err = matmul_grads([7, 5, 3], false, Forward::Ok, small).unwrap_err();
+        assert!(
+            matches!(&err, AutodiffError::Backend(BackendError::KernelLaunchFailed(m)) if m == "small fault"),
+            "{part:?}: {err:?}"
+        );
+    }
 }
