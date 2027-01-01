@@ -266,6 +266,19 @@ fn predict_matches_composition_cpu() {
     predict_matches_composition(Device::Cpu);
 }
 
+/// `valid = None` の予測が、全要素 `true` のマスクを渡した予測と bit 一致する。
+#[test]
+fn predict_without_valid_matches_all_true_mask() {
+    let m = TextCnn::new(config(), 3).unwrap();
+    let (ids, padded) = ids_and_valid(4, 9, 11);
+    let all = Tensor::new(vec![true; 4 * 9], &[4, 9]).unwrap();
+    let predict = |valid| bits(&m.predict(Device::Cpu, &ids, valid).unwrap());
+    let none = predict(None);
+    assert_eq!(none, predict(Some(&all)));
+    // マスクの効く入力であること（詰め物を外すと値が変わる）。
+    assert_ne!(none, predict(Some(&padded)));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Metal 実機。cargo test -p fandhe-ai --release --lib text_cnn -- --ignored"]
