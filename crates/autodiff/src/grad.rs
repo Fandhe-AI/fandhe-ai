@@ -6796,11 +6796,10 @@ fn matmul_vjp_one_wait(
     let same_kernel = [a, b, g]
         .iter()
         .all(|t| t.is_contiguous() && t.shape().iter().all(|&d| d > 1));
-    let Some(mem) = ops.memory_ops().filter(|_| {
-        same_kernel
-            && crate::conv_backward_resident::defer_enabled()
-            && ops.conv2d_forward_prefers_resident()
-    }) else {
+    let Some(mem) = ops
+        .memory_ops()
+        .filter(|_| same_kernel && crate::conv_backward_resident::batched_readback_enabled(ops))
+    else {
         return Ok(None);
     };
     let (a_dev, b_dev, g_dev) = (mem.upload(a)?, mem.upload(b)?, mem.upload(g)?);
@@ -6820,7 +6819,8 @@ fn matmul_vjp_one_wait(
         });
     match encoded {
         Ok(_) => {}
-        // 片方だけ積まれていても、書き先は捨てるこの 2 本だけ。
+        // 1 本目だけ積まれていても書き先と token ごと捨ててよい。値は使わず待つ版で計算し直し、
+        // buffer は backend が完了まで保持する（docs/autodiff-conv-pool-fused-op-design.md §6.1）。
         Err(BackendError::Unsupported(_)) => return Ok(None),
         Err(e) => return Err(e),
     }
