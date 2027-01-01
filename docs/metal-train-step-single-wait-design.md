@@ -377,7 +377,7 @@
 
 ## 12. 保守・運用チェックリスト
 
-- 公開形（2026-12-21 に P0 維持を再確認。§11.2。2026-12-29 に `models::TextCnnTrainer` の中だけで使う形を足した。§11.3）: P0 では facade の公開面・`api_surface.rs` を変えない。P1・P2 を採るときは `docs/compat-api-scope.md` §5 の手続きと適用記録、`docs/compat-matrix-ari-tracker.md` の更新が要る。
+- 公開形（2026-12-21 に P0 維持を再確認。§11.2。2026-12-29 に `models::TextCnnTrainer` の中だけで使う形を足した。§11.3）: P0 では facade の公開面・`api_surface.rs` を変えない。例外は §11.3 の `models::TextCnn`・`TextCnnConfig`・`TextCnnTrainer` で、この 3 型は公開面と `api_surface.rs` に足した。記録と再生そのものは、ここでも公開しない。P1・P2 を採るときは `docs/compat-api-scope.md` §5 の手続きと適用記録、`docs/compat-matrix-ari-tracker.md` の更新が要る。
 - エラー型: 新しい variant は足さず既存の `BackendError` を使う。encode 前に分かる未対応は `Unsupported` で eager に戻し、encode 後の失敗は黙ってホストへ落とさずエラーで返す（必要なら poison）。
 - 数値契約: §6。tolerance・baseline・FMA 契約・f64 長軸縮約の契約は変えない。
 - ベンチ: 既定は OFF のまま。既定 ON は事前登録した規則の判定の後に別 PR で決める。

@@ -122,21 +122,44 @@ cargo run --release -p fandhe-ai --example text_cnn_masked_max
 ```rust
 use fandhe_ai::models::{TextCnn, TextCnnConfig};
 use fandhe_ai::optim::{AdamW, AdamWConfig};
+use fandhe_ai::{Device, Tensor};
 
-// 番号の種類 257・埋め込み 64・枝ごとのチャネル 128・核の幅 3 と 5 と 7・分類クラス 4
-let config = TextCnnConfig::new(257, 64, 128, vec![3, 5, 7], 4)
-    .with_dropout(0.2) // 指定しなければ 0
-    .with_padding_idx(0); // 指定しなければ詰め物なし
-let mut trainer = TextCnn::new(config, 0)?.into_trainer(device, AdamW::new(AdamWConfig::default())?)?;
-let loss = trainer.step(&ids, Some(&valid), &targets)?; // ids・valid は [N, T]、targets は [N]
-let model = trainer.snapshot()?;
-let logits = model.predict(device, &ids, Some(&valid))?; // [N, num_classes]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let device = Device::Cpu; // macOS では Device::Metal も選べます
+
+    // N = 2、T = 4。番号 0 は詰め物で、2 行目は先頭の 2 つだけが本物のデータ。
+    let ids = Tensor::<i32>::new(vec![3, 4, 5, 6, 7, 8, 0, 0], &[2, 4])?;
+    let valid = vec![true, true, true, true, true, true, false, false];
+    let valid = Tensor::new(valid, &[2, 4])?;
+    let targets = Tensor::<i32>::new(vec![0, 1], &[2])?; // 行ごとの正解のクラス番号
+
+    // 番号の種類 257・埋め込み 64・枝ごとのチャネル 128・核の幅 3 と 5 と 7・分類クラス 4
+    let config = TextCnnConfig::new(257, 64, 128, vec![3, 5, 7], 4)
+        .with_dropout(0.2) // 指定しなければ 0
+        .with_padding_idx(0); // 指定しなければ詰め物なし
+    let opt = AdamW::new(AdamWConfig::default())?;
+    let mut trainer = TextCnn::new(config, 0)?.into_trainer(device, opt)?;
+    for _ in 0..3 {
+        let loss = trainer.step(&ids, Some(&valid), &targets)?;
+        println!("loss = {loss}");
+    }
+
+    let model = trainer.snapshot()?;
+    let logits = model.predict(device, &ids, Some(&valid))?; // [N, num_classes]
+    println!("{:?}", logits.shape());
+    Ok(())
+}
 ```
 
 - **CPU**: 使えます。毎回ふつうの計算で流します。
-- **Metal**: まとめて流せない形は、遅い計算に切り替えずエラーにします。dropout が 0、`embed_dim` か
-  `channels` が 8 の倍数でない、1 行だけのバッチ、`[N, T]` の組み合わせが 5 種類以上、のどれかに
-  当たるときです。長さは、いくつかの決まった値に揃えてください。
+- **Metal**: まとめて流せない形は、遅い計算に切り替えずエラーにします。断るのは次のときです。
+  - `into_trainer`: dropout が 0 のとき。`embed_dim` か `channels` が 8 の倍数でないとき。
+  - `step`: 1 行だけのバッチ。5 種類目の `[N, T]`（行数と長さの組み合わせ）。記録の直後の確かめで、
+    再生した loss か勾配が通常の計算と bit 一致しない形。
+- **Metal の長さの揃え方**: `[N, T]` の組み合わせごとに、最初の 1 step を記録して計算の計画を作ります。
+  計画は GPU のメモリーを持ち続けるので、組み合わせは 4 種類までで、5 種類目を渡すと `step` が
+  エラーを返します。長さは、いくつかの決まった値に揃えてください。行数も数に入るため、行数の違う
+  最後の端数のバッチも 1 種類と数えます。
 - **CUDA・ROCm**: 学習には使えません。`into_trainer` がエラーを返します。
 
 損失は平均の交差エントロピー、更新は AdamW に固定です。ほかの組み合わせは、前の節のように手組みします。
